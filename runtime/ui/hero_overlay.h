@@ -1,0 +1,44 @@
+#ifndef GDL_UI_HERO_OVERLAY_H
+#define GDL_UI_HERO_OVERLAY_H
+// Display-only overlays of the PC front end (docs/pc_front_end.md, "Hero panels"):
+//  - on the arcade's own character-select screen (game state 0x400A), an info panel for each
+//    selecting player beside (never over) the arcade's picture: class, the statistics the game
+//    uses for the choice under the cursor, a one-line description and the player's colour;
+//  - on the title screen, "Your Heroes": cards of the heroes saved in the cabinet's NVRAM, with a
+//    picture of their last adventure (captured by the host when the game saves the hero).
+// Neither ever filters, delays or injects game input: the select panel takes no input at all, and
+// the title cards only see events while the title screen is up (the game gets no input then).
+// Data: runtime/hero_roster.* (read-only guest RAM / NVRAM).
+
+#include <SDL3/SDL_events.h>
+#include <string>
+
+namespace gdl {
+class Platform;
+namespace hero_overlay {
+
+// True while a select-screen panel is to be drawn (UI thread, any frame).
+bool select_wanted();
+// Inside an ImGui frame. `side_bands`: the arcade picture is a centred 4:3 (aspect "original" or
+// widescreen), so the space beside it is free.
+void draw_select(float ui_scale, bool side_bands);
+// The title's hero cards (inside the title's ImGui frame, after FrontEnd::draw). `visibility` is
+// the title's idle fade (0..1).
+void draw_title(float ui_scale, float visibility);
+// The title's couch-join slots (FrontEnd::slot_area), set before draw_title: the column ends above
+// them when they sit beside the picture, and starts below them when they are a row along the top.
+void set_title_slot_area(bool on, bool sides, float top, float bottom);
+// Title-screen events (keyboard Tab / I, controller LB / RB / Y, the mouse over the cards).
+// True: consumed (the details view is modal while open).
+bool title_process_event(const SDL_Event &event);
+bool title_details_open();
+void close_details();
+// UI thread, once per loop: thumbnail captures, sidecar notes, diagnostic pictures
+// (GDL_HERO_UI_CAPTURE=DIR saves DIR/hero_select_<n>p.ppm, DIR/hero_title.ppm, DIR/hero_title_details.ppm).
+void service(Platform &platform);
+// Where thumbnails live: <save folder>/heroes (empty: none are stored).
+std::string heroes_folder();
+
+}
+}
+#endif

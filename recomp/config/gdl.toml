@@ -1,0 +1,13 @@
+# N64Recomp config for Gauntlet Dark Legacy (Midway Vegas, MIPS R5000, little-endian)
+[input]
+vegas_mode = true
+# Guest PCs at which generated code calls gdl_pc_event(ctx, rdram, pc)
+# (runtime/recomp.h). 0x80015528: return of MBDrawFrame in the main loop.
+# 0x800FB548: the grBufferSwap call on the vblank path (interrupt context).
+# 0x800DD24C: the grBufferSwap call in the system-text wrapper.
+# 0x800136B8: return of MBDrawFrame in the loading helper FUN_800135D8 (frames drawn during loads).
+vegas_event_pcs = [0x80015528, 0x800FB548, 0x800DD24C, 0x800136B8]
+symbols_file_path = "gdl_syms.toml"
+rom_file_path = "../../extract/gauntdl_text_be.bin"
+output_func_path = "../generated"
+functions_per_output_file = 64

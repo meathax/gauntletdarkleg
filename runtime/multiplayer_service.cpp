@@ -1,0 +1,910 @@
+#include "multiplayer_service.h"
+
+#include "eos_multiplayer.h"
+#include "lan_multiplayer.h"
+#include "network_checkpoint.h"
+
+#include <algorithm>
+#include <array>
+#include <cctype>
+#include <cstdlib>
+#include <mutex>
+#include <unordered_map>
+#include <utility>
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#endif
+
+namespace gdl::net {
+namespace {
+
+constexpr std::array<std::uint8_t,8> kStartReadyPacket{'G','D','L','R','D','1',0,0};
+constexpr std::array<std::uint8_t,8> kStartRequestPacket{'G','D','L','R','Q','1',0,0};
+constexpr std::array<std::uint8_t,8> kStartBeginPacket{'G','D','L','B','G','1',0,0};
+constexpr std::uint64_t kPingIntervalMs=500;
+constexpr std::uint64_t kStallNoticeMs=1500;     // "Waiting for <player>" toast
+constexpr std::uint64_t kPeerTimeoutMs=8000;     // host drops a silent player
+constexpr std::uint64_t kHostTimeoutMs=15000;    // guest gives up on a silent host
+constexpr std::uint64_t kSyncTimeoutMs=60000;    // whole-party checkpoint transfer
+constexpr std::size_t kMaxOutbound=1024;
+
+std::string trimmed(std::string value) {
+    while(!value.empty()&&std::isspace(static_cast<unsigned char>(value.front())))value.erase(value.begin());
+    while(!value.empty()&&std::isspace(static_cast<unsigned char>(value.back())))value.pop_back();
+    return value;
+}
+
+std::string default_player_name() {
+    const char* value=std::getenv("USERNAME");
+    auto result=trimmed(value?value:"Player");
+    if(result.empty())result="Player";
+    if(result.size()>63)result.resize(63);
+    return result;
+}
+
+std::filesystem::path eos_config_path() {
+    if(const char* override_path=std::getenv("GDL_EOS_CONFIG");override_path&&*override_path)
+        return override_path;
+    const char* data=std::getenv("GDL_DATA_ROOT");
+    if(!data||!*data)data=std::getenv("RECOMPLAUNCHER_DATA");
+    if(data&&*data)return std::filesystem::u8path(data)/"eos.ini";
+    std::filesystem::path user_config;
+    if(const char* app_data=std::getenv("LOCALAPPDATA");app_data&&*app_data) {
+        user_config=std::filesystem::path(app_data)/"GauntletDL"/"eos.ini";
+        if(std::filesystem::is_regular_file(user_config))return user_config;
+    }
+#ifdef _WIN32
+    std::array<wchar_t,32768> executable{};
+    const auto length=GetModuleFileNameW(nullptr,executable.data(),
+                                         static_cast<DWORD>(executable.size()));
+    if(length&&length<executable.size()) {
+        const auto bundled=std::filesystem::path(executable.data()).parent_path()/"eos.ini";
+        if(std::filesystem::is_regular_file(bundled))return bundled;
+    }
+#endif
+    return user_config;
+}
+
+bool same_control(const std::vector<std::uint8_t>& bytes,const std::array<std::uint8_t,8>& control) {
+    return bytes==std::vector<std::uint8_t>(control.begin(),control.end());
+}
+
+// Fallback display name the EOS roster uses before a member publishes theirs.
+bool placeholder_name(const std::string& id,const std::string& name) {
+    return !id.empty()&&name==id.substr(0,std::min<std::size_t>(8,id.size()));
+}
+
+}
+
+struct MultiplayerService::Impl {
+    enum class Transport {None,Lan,Eos};
+
+    mutable std::mutex mutex;
+    std::string build_id,player_name=default_player_name(),status="Choose LAN or Internet multiplayer";
+    std::string error;
+    Transport transport=Transport::None;
+    LanMultiplayer lan;
+#ifdef GDL_HAS_EOS
+    std::unique_ptr<EosMultiplayer> eos;
+    bool eos_attempted=false;
+#endif
+    MultiplayerRuntime runtime;
+    bool launched_=false,launch_request_=false,launch_waiting_=false;
+    bool lan_start_announced_=false,lan_open=false;
+    std::unordered_map<std::string,bool> ready_peers;
+    std::unordered_map<std::string,unsigned> runtime_peers;
+    std::vector<MultiplayerPacket> outbound;
+    uint64_t last_pump_ms=0;
+    std::unordered_map<std::string,std::string> observed_members;
+    std::unordered_map<std::string,unsigned> observed_slots; // arcade slot of each remote member
+    std::unordered_map<std::string,std::uint64_t> unnamed_since; // joins waiting for a published name
+    std::string observed_room,observed_owner;
+    std::vector<MultiplayerNotification> notifications;
+
+    // Link quality and liveness. Probes run host<->guest, the same star the input uses.
+    struct PeerLink {
+        std::uint64_t last_heard=0;
+        double srtt=-1,rttvar=0;
+    };
+    std::unordered_map<std::string,PeerLink> links;
+    std::uint64_t next_ping_ms=0;
+    std::uint64_t delay_lower_since=0,delay_changed_ms=0;
+    std::uint64_t blocked_since=0;   // advance() has refused the next tick since this pump time
+    bool stall_notified=false;
+    std::unordered_map<std::string,bool> timed_out;
+    int lan_port=-1;                 // tests only: -1 = default discovery port, 0 = any free port
+
+    struct RosterEntry {std::string id,name;unsigned player=0;bool local=false,owner=false;};
+    std::vector<RosterEntry> roster_entries() const {
+        std::vector<RosterEntry> result;
+        if(transport==Transport::Lan)
+            for(const auto& m:lan.members())result.push_back({m.id,m.name,m.player,m.local,m.owner});
+#ifdef GDL_HAS_EOS
+        if(transport==Transport::Eos&&eos)
+            for(const auto& m:eos->members())result.push_back({m.id,m.name,m.player,m.local,m.owner});
+#endif
+        return result;
+    }
+    std::string member_name(const std::string& id) const {
+        for(const auto& m:roster_entries())if(m.id==id)return m.name.empty()?"A player":m.name;
+        const auto old=observed_members.find(id);
+        return old!=observed_members.end()?old->second:std::string("A player");
+    }
+    std::string host_peer_id() const {
+        for(const auto& m:roster_entries())if(m.owner)return m.id;
+        return {};
+    }
+    int ping_ms(const std::string& id) const {
+        const auto found=links.find(id);
+        return found==links.end()||found->second.srtt<0?-1:int(found->second.srtt+0.5);
+    }
+    // Ticks of local input delay that keep a guest ahead of its round trip to the
+    // host. Each probe already includes one UI frame of handling on both ends, the
+    // same path an input and its authoritative tick take.
+    std::uint64_t wanted_input_delay() const {
+        if(hosting_unlocked())return kMinInputDelayTicks;
+        const auto found=links.find(host_peer_id());
+        if(found==links.end()||found->second.srtt<0)return kMinInputDelayTicks;
+        const double budget_ms=found->second.srtt+2*found->second.rttvar+8.0;
+        const auto ticks=std::uint64_t(budget_ms*kTicksPerSecond/1000.0)+1;
+        return std::clamp<std::uint64_t>(ticks,kMinInputDelayTicks,kMaxInputDelayTicks);
+    }
+    void record_rtt(const std::string& peer,std::uint64_t sent,std::uint64_t now) {
+        if(sent>now||now-sent>10000)return;
+        auto& link=links[peer];
+        const double sample=double(now-sent);
+        if(link.srtt<0){link.srtt=sample;link.rttvar=sample/2;}
+        else {
+            link.rttvar=0.75*link.rttvar+0.25*std::abs(link.srtt-sample);
+            link.srtt=0.875*link.srtt+0.125*sample;
+        }
+    }
+    void send_probe(const std::string& peer,bool pong,std::uint64_t stamp) {
+        transport_send(peer,encode_sync({pong?SyncMessage::Pong:SyncMessage::Ping,0,0,0,stamp}),false);
+    }
+    // Transport facade for the shared gameplay-sync handshake.
+    std::string transport_room() const {
+        if(transport==Transport::Lan)return lan.room_id();
+#ifdef GDL_HAS_EOS
+        if(transport==Transport::Eos&&eos)return eos->lobby_id();
+#endif
+        return {};
+    }
+    bool transport_send(const std::string& peer,const std::vector<std::uint8_t>& bytes,bool reliable) {
+        if(transport==Transport::Lan)return lan.send(peer,bytes,reliable);
+#ifdef GDL_HAS_EOS
+        if(transport==Transport::Eos&&eos)return eos->send(peer,bytes,reliable);
+#endif
+        return false;
+    }
+    bool transport_kick(const std::string& peer) {
+        if(transport==Transport::Lan)return lan.remove_member(peer);
+#ifdef GDL_HAS_EOS
+        if(transport==Transport::Eos&&eos)return eos->remove_member(peer);
+#endif
+        return false;
+    }
+    void service_links(std::uint64_t now) {
+        const auto roster=roster_entries();
+        for(auto it=links.begin();it!=links.end();)
+            if(std::none_of(roster.begin(),roster.end(),[&](const RosterEntry& m){return m.id==it->first;}))it=links.erase(it);
+            else ++it;
+        if(now<next_ping_ms)return;
+        next_ping_ms=now+kPingIntervalMs;
+        const bool host=hosting_unlocked();
+        for(const auto& m:roster)
+            if(!m.local&&(host||m.owner))send_probe(m.id,false,now);
+    }
+    // Guests follow their measured round trip: raise the delay at once, lower it one
+    // tick at a time after three seconds of headroom so a jittery link does not flap.
+    void adapt_input_delay(std::uint64_t now) {
+        if(!runtime.active()||runtime.host())return;
+        const auto wanted=wanted_input_delay(),current=runtime.input_delay();
+        if(wanted>current) {
+            runtime.set_input_delay(wanted);delay_lower_since=0;delay_changed_ms=now;
+        } else if(wanted<current) {
+            if(!delay_lower_since)delay_lower_since=now;
+            else if(now-delay_lower_since>=3000&&now-delay_changed_ms>=1000) {
+                runtime.set_input_delay(current-1);delay_changed_ms=now;
+            }
+        } else delay_lower_since=0;
+    }
+    void reset_session_tracking() {
+        blocked_since=0;stall_notified=false;delay_lower_since=delay_changed_ms=0;timed_out.clear();
+    }
+    void mark_links_alive(std::uint64_t now) {
+        for(const auto& m:roster_entries())if(!m.local)links[m.id].last_heard=now;
+    }
+    // Lockstep stalls on the slowest link: tell the party who it is waiting for, and
+    // drop a player (or leave a host) that has gone silent instead of freezing forever.
+    void service_watchdogs(std::uint64_t now) {
+        if(!launched_||!runtime.active())return;
+        if(syncing)return;
+        if(blocked_since&&!stall_notified&&now-blocked_since>=kStallNoticeMs) {
+            std::string names;
+            for(const auto& id:runtime.waiting_on())names+=(names.empty()?"":", ")+member_name(id);
+            if(!names.empty()){notify("Waiting for "+names+"...",Kind::Warning);stall_notified=true;}
+        }
+        if(hosting_unlocked()) {
+            for(const auto& [id,player]:runtime_peers) {
+                if(player==local_player_unlocked()||timed_out.count(id))continue;
+                const auto link=links.find(id);
+                if(link==links.end()||!link->second.last_heard||now-link->second.last_heard<kPeerTimeoutMs)continue;
+                timed_out[id]=true;
+                notify(member_name(id)+" lost connection",Kind::LostConnection,member_name(id),member_slot(id));
+                // Removing the member from the room neutralizes the slot without a resync.
+                transport_kick(id);
+            }
+        } else {
+            const auto link=links.find(host_peer_id());
+            if(link!=links.end()&&link->second.last_heard&&now-link->second.last_heard>=kHostTimeoutMs) {
+                notify("Lost connection to the host - session ended",Kind::Warning);
+                end_session("Lost connection to the host");
+            }
+        }
+    }
+    void end_session(const std::string& reason) {
+        sync_cancel();
+#ifdef GDL_HAS_EOS
+        if(transport==Transport::Eos&&eos)eos->leave();
+#endif
+        if(transport==Transport::Lan)lan.leave();
+        runtime.stop();runtime_peers.clear();outbound.clear();
+        launched_=false;launch_request_=false;launch_waiting_=false;
+        lan_start_announced_=false;ready_peers.clear();reset_session_tracking();
+        status=reason;
+    }
+
+    using Kind=MultiplayerNotification::Kind;
+    void notify(std::string message,Kind kind=Kind::Info,std::string name={},int player=-1) {
+        if(notifications.size()>=8)notifications.erase(notifications.begin());
+        notifications.push_back({kind,std::move(message),std::move(name),player});
+    }
+    int member_slot(const std::string& id) const {
+        for(const auto& m:roster_entries())if(m.id==id)return int(m.player);
+        const auto old=observed_slots.find(id);
+        return old!=observed_slots.end()?int(old->second):-1;
+    }
+
+    void observe_membership(std::uint64_t now) {
+        std::string room,owner,owner_name;
+        bool local_owner=false;
+        std::unordered_map<std::string,std::string> members;
+        std::unordered_map<std::string,unsigned> slots;
+        for(const auto& member:roster_entries()) {
+            auto name=member.name.empty()?std::string("Player"):member.name.substr(0,63);
+            for(auto& c:name)if(static_cast<unsigned char>(c)<32)c=' ';
+            if(member.owner){owner=member.id;owner_name=name;local_owner=member.local;}
+            if(!member.local){slots.emplace(member.id,member.player);members.emplace(member.id,std::move(name));}
+        }
+        if(transport==Transport::Lan)room=lan.room_id();
+#ifdef GDL_HAS_EOS
+        if(transport==Transport::Eos&&eos)room=eos->lobby_id();
+#endif
+        if(room!=observed_room) {
+            if(!room.empty())notify("Joined multiplayer lobby");
+            else if(!observed_room.empty())notify("Left multiplayer lobby");
+            observed_room=room;observed_owner=owner;
+            observed_members=std::move(members);observed_slots=std::move(slots);unnamed_since.clear();
+            return;
+        }
+        if(room.empty())return;
+        // Sort names so simultaneous changes have stable display order.
+        std::vector<MultiplayerNotification> changes;
+        for(const auto& member:observed_members)
+            if(!members.count(member.first)&&!unnamed_since.erase(member.first)) {
+                const auto slot=observed_slots.find(member.first);
+                const bool dropped=timed_out.count(member.first)!=0;
+                changes.push_back({dropped?Kind::LostConnection:Kind::Left,
+                                   member.second+(dropped?" dropped out":" left the party"),member.second,
+                                   slot!=observed_slots.end()?int(slot->second):-1});
+            }
+        for(auto& member:members) {
+            const auto pending=unnamed_since.find(member.first);
+            if(observed_members.count(member.first)&&pending==unnamed_since.end())continue;
+            // A new EOS member shows an ID fragment until its name attribute arrives:
+            // announce the real name, or the fragment after three seconds.
+            if(placeholder_name(member.first,member.second)) {
+                if(pending==unnamed_since.end()){unnamed_since.emplace(member.first,now);continue;}
+                if(now-pending->second<3000)continue;
+            }
+            if(pending!=unnamed_since.end())unnamed_since.erase(pending);
+            const auto slot=slots.find(member.first);
+            changes.push_back({launched_?Kind::DroppedIn:Kind::Joined,member.second+(launched_?" dropped in":" joined the party"),
+                               member.second,slot!=slots.end()?int(slot->second):-1});
+        }
+        std::sort(changes.begin(),changes.end(),[](const auto& x,const auto& y){return x.text<y.text;});
+        for(auto& change:changes)notify(std::move(change.text),change.kind,std::move(change.name),change.player);
+        if(!owner.empty()&&!observed_owner.empty()&&owner!=observed_owner) {
+            if(local_owner)notify("You are now the host",Kind::Host);
+            else {
+                const auto slot=slots.find(owner);
+                notify(owner_name+" is now the host",Kind::Host,owner_name,slot!=slots.end()?int(slot->second):-1);
+            }
+        }
+        if(!owner.empty())observed_owner=owner;
+        observed_members=std::move(members);observed_slots=std::move(slots);
+    }
+
+#include "multiplayer_live_sync.inc"
+    bool presence_watch=false;
+    std::uint64_t presence_next_ms=0,presence_seen_ms=0;
+    unsigned presence_generation=0;
+    MultiplayerPresence presence;
+    void service_presence(std::uint64_t now_ms) {
+#ifdef GDL_HAS_EOS
+        constexpr std::uint64_t kRefreshMs=20000,kRetryMs=60000,kStaleMs=90000;
+        if(eos&&eos->search_generation()!=presence_generation) {
+            presence_generation=eos->search_generation();presence_seen_ms=now_ms;
+            MultiplayerPresence next;next.available=true;
+            for(const auto& room:eos->rooms()) {
+                next.players+=room.members;
+                if(!room.compatible)continue;
+                ++next.games;
+                if(room.members<room.max_members)++next.joinable_games;
+            }
+            presence=next;
+        }
+        if(presence.available&&now_ms>presence_seen_ms+kStaleMs)presence=MultiplayerPresence{};
+        if(!presence_watch||now_ms<presence_next_ms)return;
+        // Only while no party is forming or running: never touch a room the player is in.
+        const bool idle=!launched_&&!syncing&&!launch_waiting_&&!runtime.active()&&
+            (transport==Transport::None||(transport==Transport::Lan&&lan.room_id().empty())||
+             (transport==Transport::Eos&&eos&&eos->lobby_id().empty()));
+        if(!idle)return;
+        if(transport!=Transport::Eos||!eos) {
+            presence_next_ms=now_ms+kRetryMs;
+            const auto kept_status=status,kept_error=error;
+            if(!ensure_eos()){status=kept_status;error=kept_error;return;} // offline fallback: stay hidden
+            if(transport==Transport::Lan)lan.leave();
+            transport=Transport::Eos;
+            outbound.clear();runtime_peers.clear();ready_peers.clear();reset_session_tracking();
+        }
+        if(eos->busy()){presence_next_ms=now_ms+1000;return;}
+        presence_next_ms=now_ms+kRefreshMs;
+        eos->search();
+#else
+        (void)now_ms;
+#endif
+    }
+
+    bool ensure_lan() {
+        if(lan_open)return true;
+        std::string detail;
+        if(!lan.open(player_name,build_id,detail,lan_port<0?kLanDefaultPort:std::uint16_t(lan_port))) {
+            error=detail;status=detail;return false;
+        }
+        lan_open=true;error.clear();return true;
+    }
+
+#ifdef GDL_HAS_EOS
+    bool ensure_eos() {
+        if(eos&&eos_attempted)return true;
+        auto config=eos_config_path();
+        // A per-user or GDL_EOS_CONFIG file overrides; otherwise use the shipped Game Client.
+        if((config.empty()||!std::filesystem::is_regular_file(config))&&EosMultiplayer::has_builtin_config())
+            config.clear();
+        else if(config.empty()||!std::filesystem::is_regular_file(config)) {
+            error="Internet multiplayer needs an EOS configuration file at "+config.string()+
+                  " (or set GDL_EOS_CONFIG).";
+            status=error;return false;
+        }
+        eos=std::make_unique<EosMultiplayer>();
+        eos_attempted=true;
+        std::string detail;
+        if(!eos->open(config,player_name,build_id,detail)) {
+            error=detail;status=detail;eos.reset();eos_attempted=false;return false;
+        }
+        error.clear();return true;
+    }
+#else
+    bool ensure_eos() {
+        error="This build does not include Epic Online Services.";
+        status=error;return false;
+    }
+#endif
+
+    std::vector<MultiplayerPeer> peers() const {
+        std::vector<MultiplayerPeer> result;
+        if(transport==Transport::Lan) {
+            for(const auto& member:lan.members())
+                result.push_back({member.id,member.player,member.owner});
+        }
+#ifdef GDL_HAS_EOS
+        else if(transport==Transport::Eos&&eos) {
+            for(const auto& member:eos->members())
+                result.push_back({member.id,member.player,member.owner});
+        }
+#endif
+        return result;
+    }
+
+    unsigned local_player_unlocked() const {
+        if(transport==Transport::Lan)return lan.local_player();
+#ifdef GDL_HAS_EOS
+        if(transport==Transport::Eos&&eos)return eos->local_player();
+#endif
+        return 0;
+    }
+
+    bool hosting_unlocked() const {
+        if(transport==Transport::Lan)return lan.hosting();
+#ifdef GDL_HAS_EOS
+        if(transport==Transport::Eos&&eos)return eos->hosting();
+#endif
+        return false;
+    }
+
+    bool initialize_runtime() {
+        if(runtime.active())return true;
+        auto roster=peers();
+        if(roster.empty()) {
+            status="Waiting for the room roster...";
+            return false;
+        }
+        std::string detail;
+        const bool ok=hosting_unlocked()
+            ?runtime.begin_host(roster,local_player_unlocked(),kMinInputDelayTicks,&detail)
+            :runtime.begin_client(roster,local_player_unlocked(),wanted_input_delay(),&detail);
+        if(!ok) {
+            error=detail;status=detail;return false;
+        }
+        for(const auto& peer:roster)runtime_peers.emplace(peer.id,peer.player);
+        reset_session_tracking();mark_links_alive(last_pump_ms);
+        error.clear();return true;
+    }
+
+    void queue_outbound() {
+        auto packets=runtime.take_outbound();
+        outbound.insert(outbound.end(),std::make_move_iterator(packets.begin()),
+                        std::make_move_iterator(packets.end()));
+    }
+
+    // Sends immediately; only packets the transport refused stay queued. Receivers
+    // ignore duplicates, and the cap bounds the queue for a peer that is going away.
+    void flush_outbound() {
+        std::vector<MultiplayerPacket> failed;
+        for(auto& packet:outbound) {
+            bool sent=false;
+            // Every input carries its epoch so a checkpoint never mixes timelines.
+            const auto wrapped=encode_sync({SyncMessage::Input,sync_epoch,0,0,0,packet.bytes});
+            if(transport==Transport::Lan) {
+                sent=packet.broadcast?lan.broadcast(wrapped,packet.reliable)
+                                     :lan.send(packet.peer,wrapped,packet.reliable);
+            }
+#ifdef GDL_HAS_EOS
+            else if(transport==Transport::Eos&&eos) {
+                sent=packet.broadcast?eos->broadcast(wrapped,packet.reliable)
+                                     :eos->send(packet.peer,wrapped,packet.reliable);
+            }
+#endif
+            if(!sent)failed.push_back(std::move(packet));
+        }
+        if(failed.size()>kMaxOutbound)failed.erase(failed.begin(),failed.end()-std::ptrdiff_t(kMaxOutbound));
+        outbound.swap(failed);
+        if(!outbound.empty())status="Retrying network input...";
+    }
+
+    void accept_packet(const std::string& peer,const std::vector<std::uint8_t>& bytes) {
+        links[peer].last_heard=last_pump_ms;
+        if(const auto decoded=decode_sync(bytes)) {
+            if(decoded->kind==SyncMessage::Ping)send_probe(peer,true,decoded->hash);
+            else if(decoded->kind==SyncMessage::Pong)record_rtt(peer,decoded->hash,last_pump_ms);
+            else sync_packet(peer,*decoded,last_pump_ms);
+            return;
+        }
+        if(transport!=Transport::Lan)return;
+        // LAN pre-launch start barrier (raw control packets).
+        if(same_control(bytes,kStartRequestPacket)) {
+            if(!hosting_unlocked())send_ready();
+            return;
+        }
+        if(same_control(bytes,kStartReadyPacket)) {
+            if(hosting_unlocked()&&launch_waiting_) {
+                ready_peers[peer]=true;
+                maybe_begin();
+            }
+            return;
+        }
+        if(same_control(bytes,kStartBeginPacket)) {
+            if(!hosting_unlocked()&&initialize_runtime())publish_launch();
+            return;
+        }
+    }
+
+    void send_control(const std::vector<std::uint8_t>& bytes,bool broadcast) {
+        if(transport==Transport::Lan) {
+            if(broadcast)lan.broadcast(bytes,true);
+            else lan.send(lan_peer_id(lan.room_id(),0),bytes,true);
+        }
+#ifdef GDL_HAS_EOS
+        else if(transport==Transport::Eos&&eos) {
+            if(broadcast)eos->broadcast(bytes,true);
+            else {
+                for(const auto& member:eos->members())if(member.owner) {
+                    eos->send(member.id,bytes,true);
+                    break;
+                }
+            }
+        }
+#endif
+    }
+
+    void send_ready() {
+        if(launched_||launch_waiting_)return;
+        send_control(std::vector<std::uint8_t>(kStartReadyPacket.begin(),kStartReadyPacket.end()),false);
+        launch_waiting_=true;lan_start_announced_=true;
+        status="Ready - waiting for the host...";
+    }
+
+    void publish_launch() {
+        launched_=true;launch_waiting_=false;launch_request_=true;
+        lan_start_announced_=true;
+        // LAN start barrier: epoch 0 is the running epoch; later joins rebase from it.
+        sync_authority=owner_id();applied_roster_key=roster_key();applied_members.clear();
+        for(const auto& m:roster_entries())applied_members.emplace(m.id,m.player);
+        status="Multiplayer session started";
+    }
+
+    void maybe_begin() {
+        if(!hosting_unlocked()||!launch_waiting_)return;
+
+        const auto roster=peers();
+        const bool everybody_ready=std::all_of(roster.begin(),roster.end(),[&](const MultiplayerPeer& peer){
+            return peer.player==0||ready_peers.count(peer.id)!=0;
+        });
+        if(!everybody_ready)return;
+        if(!initialize_runtime())return;
+        send_control(std::vector<std::uint8_t>(kStartBeginPacket.begin(),kStartBeginPacket.end()),true);
+        publish_launch();
+    }
+
+};
+
+MultiplayerService::MultiplayerService(std::string build_id):impl_(std::make_unique<Impl>()) {
+    impl_->build_id=std::move(build_id);
+}
+MultiplayerService::~MultiplayerService()=default;
+
+void MultiplayerService::set_player_name(std::string name) {
+    std::lock_guard lock(impl_->mutex);
+    auto next=trimmed(std::move(name));
+    if(next.empty())next="Player";
+    if(next.size()>63)next.resize(63);
+    if(next==impl_->player_name)return;
+    impl_->player_name=std::move(next);
+    impl_->status="Player name updated";
+}
+
+std::string MultiplayerService::player_name() const {
+    std::lock_guard lock(impl_->mutex);
+    return impl_->player_name;
+}
+
+bool MultiplayerService::host_lan() {
+    std::lock_guard lock(impl_->mutex);
+    if(!impl_->ensure_lan())return false;
+#ifdef GDL_HAS_EOS
+    if(impl_->transport==Impl::Transport::Eos&&impl_->eos)impl_->eos->leave();
+#endif
+    if(impl_->transport==Impl::Transport::Lan&&!impl_->lan.room_id().empty())return false;
+    impl_->transport=Impl::Transport::Lan;
+    impl_->sync_cancel();impl_->runtime.stop();impl_->runtime_peers.clear();impl_->outbound.clear();
+    impl_->launched_=false;impl_->launch_request_=false;impl_->launch_waiting_=false;
+    impl_->lan_start_announced_=false;impl_->ready_peers.clear();impl_->reset_session_tracking();
+    return impl_->lan.host();
+}
+
+bool MultiplayerService::search_lan() {
+    std::lock_guard lock(impl_->mutex);
+    if(!impl_->ensure_lan())return false;
+#ifdef GDL_HAS_EOS
+    if(impl_->transport==Impl::Transport::Eos&&impl_->eos)impl_->eos->leave();
+#endif
+    if(impl_->transport==Impl::Transport::Lan&&!impl_->lan.room_id().empty())return false;
+    impl_->transport=Impl::Transport::Lan;
+    impl_->sync_cancel();impl_->runtime.stop();impl_->runtime_peers.clear();impl_->outbound.clear();
+    impl_->launched_=false;impl_->launch_request_=false;impl_->launch_waiting_=false;
+    impl_->lan_start_announced_=false;impl_->ready_peers.clear();impl_->reset_session_tracking();
+    return impl_->lan.search();
+}
+
+bool MultiplayerService::host_eos(const std::string& room_name) {
+    std::lock_guard lock(impl_->mutex);
+#ifdef GDL_HAS_EOS
+    if(!impl_->ensure_eos())return false;
+    if(impl_->transport==Impl::Transport::Lan)impl_->lan.leave();
+    if(impl_->transport==Impl::Transport::Eos&&impl_->eos&&!impl_->eos->lobby_id().empty())return false;
+    impl_->transport=Impl::Transport::Eos;
+    impl_->sync_cancel();impl_->runtime.stop();impl_->runtime_peers.clear();impl_->outbound.clear();
+    impl_->launched_=false;impl_->launch_request_=false;impl_->launch_waiting_=false;
+    impl_->lan_start_announced_=false;impl_->ready_peers.clear();impl_->reset_session_tracking();
+    return impl_->eos->host(room_name);
+#else
+    return impl_->ensure_eos();
+#endif
+}
+
+bool MultiplayerService::search_eos() {
+    std::lock_guard lock(impl_->mutex);
+#ifdef GDL_HAS_EOS
+    if(!impl_->ensure_eos())return false;
+    if(impl_->transport==Impl::Transport::Lan)impl_->lan.leave();
+    if(impl_->transport==Impl::Transport::Eos)return impl_->eos->search();
+    impl_->transport=Impl::Transport::Eos;
+    impl_->sync_cancel();impl_->runtime.stop();impl_->runtime_peers.clear();impl_->outbound.clear();
+    impl_->launched_=false;impl_->launch_request_=false;impl_->launch_waiting_=false;
+    impl_->lan_start_announced_=false;impl_->ready_peers.clear();impl_->reset_session_tracking();
+    return impl_->eos->search();
+#else
+    return impl_->ensure_eos();
+#endif
+}
+
+bool MultiplayerService::join(const std::string& room_id) {
+    std::lock_guard lock(impl_->mutex);
+    if(impl_->transport==Impl::Transport::Lan)return impl_->lan.join(room_id);
+#ifdef GDL_HAS_EOS
+    if(impl_->transport==Impl::Transport::Eos&&impl_->eos)return impl_->eos->join(room_id);
+#endif
+    impl_->status="Search for a room before joining";
+    return false;
+}
+
+bool MultiplayerService::join_endpoint(const std::string& endpoint) {
+    std::lock_guard lock(impl_->mutex);
+    if(!impl_->ensure_lan())return false;
+    // Same transport switch as search_lan: leave an Internet lobby and drop its session state,
+    // so a stale EOS lobby or runtime does not stay attached to the new LAN room.
+    if(impl_->transport==Impl::Transport::Eos) {
+        impl_->sync_cancel();
+#ifdef GDL_HAS_EOS
+        if(impl_->eos)impl_->eos->leave();
+#endif
+        impl_->runtime.stop();impl_->runtime_peers.clear();impl_->outbound.clear();
+        impl_->launched_=false;impl_->launch_request_=false;impl_->launch_waiting_=false;
+        impl_->lan_start_announced_=false;impl_->ready_peers.clear();impl_->reset_session_tracking();
+    }
+    impl_->transport=Impl::Transport::Lan;
+    return impl_->lan.join(endpoint);
+}
+
+bool MultiplayerService::launch() {
+    std::lock_guard lock(impl_->mutex);
+    if(!impl_->hosting_unlocked()||impl_->launched_||impl_->launch_waiting_)return false;
+#ifdef GDL_HAS_EOS
+    if(impl_->transport==Impl::Transport::Eos&&impl_->eos) {
+        if(impl_->syncing)return false;
+        impl_->sync_begin(impl_->last_pump_ms);
+        return true;
+    }
+#endif
+    impl_->ready_peers.clear();impl_->launch_waiting_=true;
+    // A failed start must not leave launch_waiting_ set: launch() would refuse every retry.
+    if(impl_->transport==Impl::Transport::Lan&&!impl_->lan.start()){impl_->launch_waiting_=false;return false;}
+#ifdef GDL_HAS_EOS
+    if(impl_->transport==Impl::Transport::Eos&&impl_->eos)
+        impl_->eos->broadcast(
+            std::vector<std::uint8_t>(kStartRequestPacket.begin(),kStartRequestPacket.end()),true);
+#endif
+    impl_->status="Waiting for players...";
+    impl_->maybe_begin();
+    return true;
+}
+
+void MultiplayerService::leave() {
+    std::lock_guard lock(impl_->mutex);
+    impl_->sync_cancel();
+    if(impl_->transport==Impl::Transport::Lan)impl_->lan.leave();
+#ifdef GDL_HAS_EOS
+    if(impl_->transport==Impl::Transport::Eos&&impl_->eos)impl_->eos->leave();
+#endif
+    impl_->runtime.stop();
+    impl_->runtime_peers.clear();
+    impl_->outbound.clear();impl_->launched_=false;impl_->launch_request_=false;
+    impl_->launch_waiting_=false;impl_->lan_start_announced_=false;impl_->ready_peers.clear();
+    impl_->reset_session_tracking();
+    impl_->status="Left multiplayer room";
+}
+
+void MultiplayerService::close() {
+    std::lock_guard lock(impl_->mutex);
+    impl_->sync_cancel();
+    impl_->lan.close();
+#ifdef GDL_HAS_EOS
+    if(impl_->eos)impl_->eos->close();
+#endif
+    impl_->lan_open=false;impl_->transport=Impl::Transport::None;
+    impl_->runtime.stop();impl_->outbound.clear();
+    impl_->runtime_peers.clear();
+    impl_->launched_=false;impl_->launch_request_=false;
+    impl_->launch_waiting_=false;impl_->lan_start_announced_=false;impl_->ready_peers.clear();
+}
+
+void MultiplayerService::pump(std::uint64_t now_ms) {
+    std::lock_guard lock(impl_->mutex);
+    impl_->last_pump_ms=now_ms;
+    if(impl_->transport==Impl::Transport::Lan) {
+        impl_->lan.tick(now_ms);
+        if(!impl_->syncing)impl_->status=impl_->lan.status();
+        // The host left or timed out: a guest cannot continue without it.
+        if((impl_->launched_||impl_->runtime.active()||impl_->launch_waiting_)&&impl_->lan.room_id().empty()) {
+            const auto reason=impl_->lan.status();
+            impl_->end_session(reason.empty()?"The host ended the session":reason);
+            impl_->notify("The host ended the session",Impl::Kind::Warning);
+        }
+        if(!impl_->hosting_unlocked()&&impl_->lan.started()&&!impl_->lan_start_announced_)
+            impl_->send_ready();
+        impl_->flush_outbound();
+        for(const auto& packet:impl_->lan.take_packets())
+            impl_->accept_packet(packet.from,packet.bytes);
+        impl_->sync_pump(now_ms);
+    }
+#ifdef GDL_HAS_EOS
+    if(impl_->transport==Impl::Transport::Eos&&impl_->eos) {
+        impl_->eos->tick(now_ms);
+        impl_->eos->set_in_game(impl_->launched_||impl_->syncing);
+        impl_->sync_pump(now_ms);
+        if(!impl_->syncing)impl_->status=impl_->eos->status();
+        impl_->flush_outbound();
+        for(const auto& packet:impl_->eos->take_packets())
+            impl_->accept_packet(packet.from,packet.bytes);
+    }
+#endif
+    impl_->service_presence(now_ms);
+    impl_->service_links(now_ms);
+    impl_->adapt_input_delay(now_ms);
+    impl_->service_watchdogs(now_ms);
+    impl_->observe_membership(now_ms);
+    impl_->queue_outbound();
+    impl_->flush_outbound();
+}
+
+std::vector<MultiplayerNotification> MultiplayerService::take_notifications() {
+    std::lock_guard lock(impl_->mutex);
+    std::vector<MultiplayerNotification> result;
+    result.swap(impl_->notifications);
+    return result;
+}
+
+bool MultiplayerService::take_launch_request() {
+    std::lock_guard lock(impl_->mutex);
+    const bool result=impl_->launch_request_;
+    impl_->launch_request_=false;
+    return result;
+}
+
+MultiplayerServiceSnapshot MultiplayerService::snapshot() const {
+    std::lock_guard lock(impl_->mutex);
+    MultiplayerServiceSnapshot result;
+    result.player_name=impl_->player_name;
+    result.status=impl_->status;
+    result.lan_available=true;
+#ifdef GDL_HAS_EOS
+    result.eos_available=true;
+#else
+    result.eos_available=false;
+#endif
+    result.hosting=impl_->hosting_unlocked();
+    result.in_game=impl_->launched_||impl_->syncing;
+    result.input_delay_ticks=unsigned(impl_->runtime.input_delay());
+    if(impl_->transport==Impl::Transport::Lan) {
+        result.room_id=impl_->lan.room_id();
+        result.busy=impl_->syncing;
+        for(const auto& room:impl_->lan.rooms())
+            result.rooms.push_back({room.id,room.name,room.members,room.max_members,room.compatible,true,room.in_progress,room.ping_ms});
+        for(const auto& member:impl_->lan.members())
+            result.members.push_back({member.id,member.name,member.player,member.local,member.owner,
+                                      member.local?-1:impl_->ping_ms(member.id)});
+    }
+#ifdef GDL_HAS_EOS
+    if(impl_->transport==Impl::Transport::Eos&&impl_->eos) {
+        result.room_id=impl_->eos->lobby_id();
+        result.busy=impl_->eos->busy()||impl_->syncing;
+        for(const auto& room:impl_->eos->rooms())
+            result.rooms.push_back({room.id,room.name,room.members,room.max_members,room.compatible,false,room.in_progress,room.ping_ms});
+        for(const auto& member:impl_->eos->members())
+            result.members.push_back({member.id,member.name,member.player,member.local,member.owner,
+                                      member.local?-1:impl_->ping_ms(member.id)});
+    }
+#endif
+    return result;
+}
+
+bool MultiplayerService::synchronizing() const {
+    std::lock_guard lock(impl_->mutex);
+    return impl_->syncing;
+}
+void MultiplayerService::checkpoint_work(const std::function<std::vector<uint8_t>()>& capture,
+                                         const std::function<void(const std::vector<uint8_t>&)>& restore) {
+    std::unique_lock lock(impl_->mutex);
+    if(!impl_->syncing||impl_->sync_failed||impl_->sync_guest_ready)return;
+    const bool host=impl_->hosting_unlocked();
+    if(!host&&!impl_->sync_receiver.complete())return;
+    const auto epoch=impl_->sync_epoch;
+    const auto authority=impl_->sync_authority;
+    auto bytes=host?std::vector<uint8_t>{}:impl_->sync_receiver.bytes();
+    // Never run guest callbacks while holding the UI service mutex. LiveInput
+    // has its own mutex and the UI takes these locks in the opposite order.
+    lock.unlock();
+    try {
+        // The wire carries the run-length stream; the guest unpacks it before restoring.
+        if(host) {
+            const auto raw=capture();
+            if(raw.empty()||raw.size()>StateArchive::limit)throw std::runtime_error("Invalid machine checkpoint size");
+            bytes=compress_checkpoint(raw);
+        } else restore(decompress_checkpoint(bytes));
+        if(bytes.empty()||bytes.size()>StateArchive::limit)throw std::runtime_error("Invalid machine checkpoint size");
+        lock.lock();
+        if(!impl_->syncing||impl_->sync_epoch!=epoch||impl_->sync_authority!=authority)return;
+        if(host) {
+            impl_->sync_state=std::move(bytes);
+            impl_->sync_hash=checkpoint_hash(impl_->sync_state);
+            impl_->sync_captured=impl_->sync_guest_ready=true;
+        } else impl_->sync_guest_ready=true;
+    } catch(const std::exception& ex) {
+        if(!lock.owns_lock())lock.lock();
+        if(!impl_->syncing||impl_->sync_epoch!=epoch||impl_->sync_authority!=authority)return;
+        impl_->sync_failed=true;impl_->error=std::string("State synchronization failed: ")+ex.what();
+        impl_->notify(impl_->error,Impl::Kind::Warning);
+    }
+}
+bool MultiplayerService::active() const {
+    std::lock_guard lock(impl_->mutex);
+    return impl_->runtime.active();
+}
+
+bool MultiplayerService::launched() const {
+    std::lock_guard lock(impl_->mutex);
+    return impl_->launched_;
+}
+
+unsigned MultiplayerService::local_player() const {
+    std::lock_guard lock(impl_->mutex);
+    return impl_->runtime.active()?impl_->runtime.local_player():impl_->local_player_unlocked();
+}
+
+std::uint64_t MultiplayerService::next_tick() const {
+    std::lock_guard lock(impl_->mutex);
+    return impl_->runtime.next_tick();
+}
+
+std::optional<TickInputs> MultiplayerService::advance(std::uint64_t tick,const PadState& local_pad) {
+    std::lock_guard lock(impl_->mutex);
+    const bool due=impl_->runtime.active()&&tick==impl_->runtime.next_tick();
+    auto result=impl_->runtime.advance(tick,local_pad);
+    // Send this tick's input (guest) or authoritative tick (host) now, not at the next
+    // UI pump: waiting for the pump added up to two frames per network hop.
+    impl_->queue_outbound();
+    impl_->flush_outbound();
+    if(result) {
+        if(impl_->stall_notified)impl_->notify("Connection recovered",Impl::Kind::Recovered);
+        impl_->blocked_since=0;impl_->stall_notified=false;
+    } else if(due&&!impl_->blocked_since)impl_->blocked_since=std::max<std::uint64_t>(1,impl_->last_pump_ms);
+    return result;
+}
+
+void MultiplayerService::set_presence_watch(bool watch) {
+    std::lock_guard lock(impl_->mutex);
+    if(watch&&!impl_->presence_watch)impl_->presence_next_ms=0; // back on the menu: refresh now
+    impl_->presence_watch=watch;
+}
+
+MultiplayerPresence MultiplayerService::presence() const {
+    std::lock_guard lock(impl_->mutex);
+    return impl_->presence;
+}
+
+void MultiplayerService::set_lan_port(std::uint16_t port) {
+    std::lock_guard lock(impl_->mutex);
+    impl_->lan_port=port;
+}
+
+std::string MultiplayerService::last_error() const {
+    std::lock_guard lock(impl_->mutex);
+    return impl_->error;
+}
+
+} // namespace gdl::net

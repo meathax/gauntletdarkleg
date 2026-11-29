@@ -1,0 +1,78 @@
+{
+  "reference": "MAME0.289 local pinned source files",
+  "source_tree": "D:\\Arcade\\AI\\mame289",
+  "files": [
+    {
+      "source_path": "src/lib/util/endianness.h",
+      "vendored_path": "upstream/endianness.h",
+      "sha256": "2e6fd1a922a4888d9e6518e6f9cc8e9269815519fa1bc25711e0ba2dabfc4f45",
+      "license": "BSD-3-Clause"
+    },
+    {
+      "source_path": "src/lib/util/palette.h",
+      "vendored_path": "upstream/palette.h",
+      "sha256": "d1983ad5fdfd715499cb43708d97790e70bd95cd264762d9c8a1f26b9b29b3b4",
+      "license": "BSD-3-Clause"
+    },
+    {
+      "source_path": "src/devices/video/poly.h",
+      "vendored_path": "upstream/video/poly.h",
+      "sha256": "9966d2d54b649b0f3b2a7b406f7e0a216841b218e9dc584825e0fb0dea30c4c4",
+      "license": "BSD-3-Clause"
+    },
+    {
+      "source_path": "src/emu/video/rgbutil.cpp",
+      "vendored_path": "upstream/video/rgbutil.cpp",
+      "sha256": "11c65395192eb1f0fad015ead50dbb02db5ae57267ddebc8a1712c7cb05d55e4",
+      "license": "BSD-3-Clause"
+    },
+    {
+      "source_path": "src/emu/video/rgbutil.h",
+      "vendored_path": "upstream/video/rgbutil.h",
+      "sha256": "e13560b9e11c93edd919113977b63a7cf047081a650a4e9334acb2b91c3ebeb7",
+      "license": "BSD-3-Clause"
+    },
+    {
+      "source_path": "src/devices/video/voodoo_regs.h",
+      "vendored_path": "upstream/voodoo_regs.h",
+      "sha256": "888f9ef12fb609105c7e113b7553efd767caf48099d06e7513fe868762c2f426",
+      "license": "BSD-3-Clause"
+    },
+    {
+      "source_path": "src/devices/video/voodoo_render.cpp",
+      "vendored_path": "upstream/voodoo_render.cpp",
+      "sha256": "54ce39d1042cef782c24d213711f7d4816acf4b9a36435e019ed966a80019085",
+      "license": "BSD-3-Clause"
+    },
+    {
+      "source_path": "src/devices/video/voodoo_render.h",
+      "vendored_path": "upstream/voodoo_render.h",
+      "sha256": "6f6a8ee28b24560f98aca29a05fc9db09136202fc693ba0535c28da2c97f04b1",
+      "license": "BSD-3-Clause"
+    },
+    {
+      "source_path": "src/devices/video/voodoo.cpp",
+      "vendored_path": "reference/voodoo.cpp",
+      "sha256": "acaf60548571708a799fdd9778aacec9f52650f3f1b6c319841ce58cff58901b",
+      "license": "BSD-3-Clause"
+    },
+    {
+      "source_path": "src/devices/video/voodoo.h",
+      "vendored_path": "reference/voodoo.h",
+      "sha256": "8a260e2648f0b6f32453a5c81623c05036f4c4923739933a7f7b278992296965",
+      "license": "BSD-3-Clause"
+    },
+    {
+      "source_path": "src/devices/video/voodoo_2.cpp",
+      "vendored_path": "reference/voodoo_2.cpp",
+      "sha256": "b118216991080f46a54aa67e1422df2d75f6cfe81625e1507dce3778223b63fc",
+      "license": "BSD-3-Clause"
+    },
+    {
+      "source_path": "src/devices/video/voodoo_2.h",
+      "vendored_path": "reference/voodoo_2.h",
+      "sha256": "82eaa04564e94e1f8bf6c2f18bdc83814da7e30c9f5b00239f8bc8e87c85e5d8",
+      "license": "BSD-3-Clause"
+    }
+  ]
+}

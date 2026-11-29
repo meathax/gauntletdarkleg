@@ -1,0 +1,70 @@
+# Standalone build of the Direct3D 12 scene renderer and its tool. Not part of the game build.
+#   cmake -S runtime/scene_render -B build/agent_decomp/scene_render -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake_minimum_required(VERSION 3.20)
+project(gdl_scene_render CXX)
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
+add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/../scene ${CMAKE_CURRENT_BINARY_DIR}/scene)
+
+add_executable(gdl_scene_render
+    gdl_scene_render.cpp
+    scene_driver.cpp
+    scene_material.cpp
+    scene_renderer.cpp
+    scene_state.cpp
+    ../fsys.cpp)
+target_include_directories(gdl_scene_render PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/..)
+target_compile_options(gdl_scene_render PRIVATE -Wall -Wextra -Wno-missing-field-initializers)
+target_link_libraries(gdl_scene_render PRIVATE gdl_scene d3d12 dxgi dxguid d3dcompiler_47 windowscodecs ole32 -static)
+
+# Offline player of a recorded scene stream through SceneDriver (docs/scene_render.md section 12).
+add_executable(gdl_scene_play
+    gdl_scene_play.cpp
+    scene_driver.cpp
+    scene_material.cpp
+    scene_renderer.cpp
+    scene_state.cpp
+    ../fsys.cpp)
+target_include_directories(gdl_scene_play PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/..)
+target_compile_options(gdl_scene_play PRIVATE -Wall -Wextra -Wno-missing-field-initializers)
+target_link_libraries(gdl_scene_play PRIVATE gdl_scene d3d12 dxgi dxguid d3dcompiler_47 windowscodecs ole32 -static)
+
+# DLSS / DLSS Ray Reconstruction for gdl_scene_play --upscale (runtime/upscale, docs/raytracing.md)
+set(GDL_THIRD_PARTY "${CMAKE_CURRENT_SOURCE_DIR}/../../third_party" CACHE PATH "folder with streamline, fidelityfx, xess")
+add_library(gdl_upscale_offline STATIC ../upscale/upscaler.cpp ../upscale/sl_device.cpp ../upscale/up_fsr.cpp ../upscale/up_xess.cpp)
+target_include_directories(gdl_upscale_offline PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/../upscale)
+target_include_directories(gdl_upscale_offline SYSTEM PRIVATE "${GDL_THIRD_PARTY}/streamline/include" "${GDL_THIRD_PARTY}/fidelityfx/ffx-api/include" "${GDL_THIRD_PARTY}/xess/inc")
+target_compile_definitions(gdl_upscale_offline PRIVATE UNICODE _UNICODE NOMINMAX)
+target_compile_options(gdl_upscale_offline PRIVATE -Wno-unused-parameter -Wno-missing-field-initializers)
+target_link_libraries(gdl_upscale_offline PUBLIC d3d12 dxgi dxguid d3dcompiler_47 wintrust crypt32 version)
+target_link_libraries(gdl_scene_play PRIVATE gdl_upscale_offline)
+find_package(Python3 COMPONENTS Interpreter)
+if(Python3_FOUND)
+    add_custom_command(TARGET gdl_scene_play POST_BUILD
+        COMMAND ${Python3_EXECUTABLE} -I "${CMAKE_CURRENT_SOURCE_DIR}/../../tools/upscale/stage_dlls.py" "${GDL_THIRD_PARTY}" "$<TARGET_FILE_DIR:gdl_scene_play>/runtime_dlls" --techniques dlss
+        COMMENT "Staging DLSS DLLs into runtime_dlls")
+endif()
+
+# Cinematic title camera (title_camera.h): deterministic path / containment / cut / ease tests. Exit code 0 = pass.
+add_executable(gdl_title_camera_tests title_camera_tests.cpp)
+target_include_directories(gdl_title_camera_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/..)
+target_link_libraries(gdl_title_camera_tests PRIVATE gdl_scene -static)
+
+# HD texture packs naming .webp images (runtime/import/texture_cache.h): libwebp for the renderer tools.
+include(${CMAKE_CURRENT_SOURCE_DIR}/../import/texture_webp.cmake)
+if(TARGET gdl_texture_webp)
+    target_link_libraries(gdl_scene_render PRIVATE gdl_texture_webp)
+    target_link_libraries(gdl_scene_play PRIVATE gdl_texture_webp)
+endif()
+
+# Host check of the sky option's height fog contract (never touches the playfield, never exceeds the realm cap).
+add_executable(gdl_sky_fog_tests sky_fog_tests.cpp)
+target_include_directories(gdl_sky_fog_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/..)
+target_compile_options(gdl_sky_fog_tests PRIVATE -Wall -Wextra -Wno-missing-field-initializers)
+target_link_libraries(gdl_sky_fog_tests PRIVATE d3d12 dxgi dxguid d3dcompiler_47 -static)
+
+# Ray-traced world admission rule (rt_world_policy.h): deterministic CPU tests. Exit code 0 = pass.
+add_executable(gdl_rt_world_tests rt_world_policy_tests.cpp)
+target_include_directories(gdl_rt_world_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/..)
+target_link_libraries(gdl_rt_world_tests PRIVATE gdl_scene -static)

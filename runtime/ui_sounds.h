@@ -1,0 +1,38 @@
+#ifndef GDL_UI_SOUNDS_H
+#define GDL_UI_SOUNDS_H
+// Quiet front-end sounds (docs/pc_front_end.md, "Sounds"): a soft stone tap when the
+// cursor moves, a struck bronze bell when an item is chosen, a lower muted bell for
+// Back, and a bell per player when a player joins from the title. Synthesised once in
+// memory (no files, nothing from the game) and played on their own SDL audio device
+// stream, so the game's DCS audio, its capture (audio.gdlpcm) and the host pause of
+// the game's stream are untouched: the sounds also play while the game is paused.
+// GDL_MENU_SOUNDS=0 turns them off. UI thread only.
+#include <cstddef>
+#include <vector>
+
+namespace gdl {
+
+enum class UiSound { Move, Select, Back, Join1, Join2, Join3, Join4, Count };
+
+// The samples of one sound: 48 kHz interleaved stereo float, peak below 0.2.
+std::vector<float> synthesise_ui_sound(UiSound sound);
+
+class UiSounds {
+public:
+    UiSounds()=default;
+    ~UiSounds();
+    UiSounds(const UiSounds&)=delete;
+    UiSounds &operator=(const UiSounds&)=delete;
+    // Opens the device on first use (never throws); `volume` is the settings volume (0..1).
+    void play(UiSound sound,float volume);
+    static constexpr int kRate=48000;
+private:
+    bool open();
+    unsigned device_=0;
+    void *streams_[size_t(UiSound::Count)]={};
+    std::vector<float> pcm_[size_t(UiSound::Count)];
+    bool tried_=false,ok_=false;
+};
+
+}
+#endif

@@ -1,0 +1,7 @@
+{"version": 1, "notes": "fxbalance2 (from fxcore5 build/agent_fxcore5/fx/map/45_powershot.json): the class throw objects take their own part while the owner holds a kind-5 shot power-up (+0xF4 bits from item_effects.c powerup_event, verified in the DEVBOARD replays tests/fx_replays/shot/). First holding entry wins: 5way, 3way, rapid, reflect. W1 each (plan §4 D). SUPER SHOT and HAMMER draw their own art and need no condition. Recipes: assets/fx/tune/shot.json (part shot_3way / shot_5way / shot_rapid / shot_reflect).",
+ "entries": [
+  {"match": "regex", "name": "^(AXE|SWD|STF|BOW|HAM|BOM|MAC|WND)_THROW", "dir": "/players/*/sfx*", "category": "shot", "tier": "shot", "part": "shot_5way", "weight": 1, "while_power": "0x400000"},
+  {"match": "regex", "name": "^(AXE|SWD|STF|BOW|HAM|BOM|MAC|WND)_THROW", "dir": "/players/*/sfx*", "category": "shot", "tier": "shot", "part": "shot_3way", "weight": 1, "while_power": "0x80000"},
+  {"match": "regex", "name": "^(AXE|SWD|STF|BOW|HAM|BOM|MAC|WND)_THROW", "dir": "/players/*/sfx*", "category": "shot", "tier": "shot", "part": "shot_rapid", "weight": 1, "while_power": "0x20000000"},
+  {"match": "regex", "name": "^(AXE|SWD|STF|BOW|HAM|BOM|MAC|WND)_THROW", "dir": "/players/*/sfx*", "category": "shot", "tier": "shot", "part": "shot_reflect", "weight": 1, "while_power": "0x200000"}
+ ]}

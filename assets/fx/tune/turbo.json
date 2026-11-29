@@ -1,0 +1,2878 @@
+{
+ "version": 1,
+ "recipes": [
+  {
+   "category": "turbo",
+   "class": "war",
+   "tier": "A",
+   "particles": [
+    {
+     "kind": "ember",
+     "share": 0.5
+    },
+    {
+     "kind": "spark_streak",
+     "share": 0.3
+    },
+    {
+     "kind": "flame_lick",
+     "share": 0.2
+    }
+   ],
+   "decal": "scorch",
+   "count": 1.0,
+   "light_intensity": 1.0,
+   "light_radius": 1.0,
+   "decal_size": 1.0,
+   "ring": 0.6,
+   "flash": 0.0,
+   "echo": 0,
+   "size": 1.827,
+   "life": 1.827,
+   "emissive": 1.0,
+   "move_particles": 4,
+   "move_decals": 2,
+   "move_rings": 2
+  },
+  {
+   "category": "turbo",
+   "class": "war",
+   "tier": "A_throw",
+   "particles": [
+    {
+     "kind": "ember",
+     "share": 0.5
+    },
+    {
+     "kind": "spark_streak",
+     "share": 0.3
+    },
+    {
+     "kind": "flame_lick",
+     "share": 0.2
+    }
+   ],
+   "decal": "scorch",
+   "count": 1.0,
+   "light_intensity": 1.0,
+   "light_radius": 1.0,
+   "decal_size": 1.0,
+   "ring": 0.5,
+   "flash": 0.0,
+   "echo": 0,
+   "ribbon": 1,
+   "ribbon_length": 1.0,
+   "size": 2.0,
+   "life": 2.0,
+   "emissive": 1.0,
+   "move_particles": 4,
+   "move_decals": 4,
+   "move_rings": 4,
+   "normalize": 1.0,
+   "ribbon_min_px": 3.0,
+   "floor": 1.0,
+   "ribbon_width": 2.0,
+   "cap_boost": 1.5,
+   "min_px": 1.5
+  },
+  {
+   "category": "turbo",
+   "class": "war",
+   "tier": "B",
+   "particles": [
+    {
+     "kind": "ember",
+     "share": 0.5
+    },
+    {
+     "kind": "spark_streak",
+     "share": 0.3
+    },
+    {
+     "kind": "flame_lick",
+     "share": 0.2
+    }
+   ],
+   "decal": "scorch",
+   "count": 0.402,
+   "light_intensity": 0.402,
+   "light_radius": 0.7,
+   "decal_size": 1.0,
+   "ring": 0.8,
+   "flash": 0.6,
+   "echo": 0,
+   "size": 1.482,
+   "life": 1.482,
+   "emissive": 0.402,
+   "move_particles": 3,
+   "move_decals": 1,
+   "move_rings": 1
+  },
+  {
+   "category": "turbo",
+   "class": "war",
+   "tier": "C",
+   "particles": [
+    {
+     "kind": "ember",
+     "share": 0.5
+    },
+    {
+     "kind": "spark_streak",
+     "share": 0.3
+    },
+    {
+     "kind": "flame_lick",
+     "share": 0.2
+    }
+   ],
+   "decal": "scorch",
+   "count": 0.542,
+   "light_intensity": 0.542,
+   "light_radius": 0.8,
+   "decal_size": 1.0,
+   "ring": 1.0,
+   "haze": 0.6,
+   "flash": 0.8,
+   "echo": 1,
+   "size": 1.474,
+   "life": 1.474,
+   "emissive": 0.542,
+   "move_particles": 2,
+   "move_decals": 1,
+   "move_rings": 1
+  },
+  {
+   "category": "turbo",
+   "class": "val",
+   "tier": "A",
+   "particles": [
+    {
+     "kind": "ice_shard",
+     "share": 0.4
+    },
+    {
+     "kind": "feather",
+     "share": 0.3
+    },
+    {
+     "kind": "light_mote",
+     "share": 0.3
+    }
+   ],
+   "decal": "frost_crystals",
+   "count": 1.0,
+   "light_intensity": 1.0,
+   "light_radius": 1.0,
+   "decal_size": 1.0,
+   "ring": 0.6,
+   "flash": 0.0,
+   "echo": 0,
+   "size": 1.543,
+   "life": 1.543,
+   "emissive": 1.0,
+   "move_particles": 3,
+   "move_decals": 1,
+   "move_rings": 1
+  },
+  {
+   "category": "turbo",
+   "class": "val",
+   "tier": "A_throw",
+   "particles": [
+    {
+     "kind": "ice_shard",
+     "share": 0.4
+    },
+    {
+     "kind": "feather",
+     "share": 0.3
+    },
+    {
+     "kind": "light_mote",
+     "share": 0.3
+    }
+   ],
+   "decal": "frost_crystals",
+   "count": 1.0,
+   "light_intensity": 1.0,
+   "light_radius": 1.0,
+   "decal_size": 1.0,
+   "ring": 0.5,
+   "flash": 0.0,
+   "echo": 0,
+   "ribbon": 1,
+   "ribbon_length": 1.0,
+   "size": 2.0,
+   "life": 2.0,
+   "emissive": 1.0,
+   "move_particles": 4,
+   "move_decals": 2,
+   "move_rings": 2,
+   "ribbon_min_px": 3.0,
+   "min_px": 1.5,
+   "normalize": 1.0
+  },
+  {
+   "category": "turbo",
+   "class": "val",
+   "tier": "B",
+   "particles": [
+    {
+     "kind": "ice_shard",
+     "share": 0.4
+    },
+    {
+     "kind": "feather",
+     "share": 0.3
+    },
+    {
+     "kind": "light_mote",
+     "share": 0.3
+    }
+   ],
+   "decal": "frost_crystals",
+   "count": 0.266,
+   "light_intensity": 0.266,
+   "light_radius": 0.7,
+   "decal_size": 0.939,
+   "ring": 0.8,
+   "flash": 0.6,
+   "echo": 0,
+   "size": 1.0,
+   "life": 1.0,
+   "notes": "emissive lift off: the original art is already bright, L1 alone exceeded the class mean",
+   "emissive": 0.266
+  },
+  {
+   "category": "turbo",
+   "class": "val",
+   "tier": "C",
+   "particles": [
+    {
+     "kind": "ice_shard",
+     "share": 0.4
+    },
+    {
+     "kind": "feather",
+     "share": 0.3
+    },
+    {
+     "kind": "light_mote",
+     "share": 0.3
+    }
+   ],
+   "decal": "frost_crystals",
+   "count": 0.347,
+   "light_intensity": 0.347,
+   "light_radius": 0.8,
+   "decal_size": 0.93,
+   "ring": 1.0,
+   "haze": 0.6,
+   "flash": 0.8,
+   "echo": 0,
+   "size": 1.265,
+   "life": 1.265,
+   "notes": "emissive lift off: the original art is already bright, L1 alone exceeded the class mean",
+   "emissive": 0.347,
+   "move_particles": 2
+  },
+  {
+   "category": "turbo",
+   "class": "wiz",
+   "tier": "A",
+   "particles": [
+    {
+     "kind": "glyph",
+     "share": 0.4
+    },
+    {
+     "kind": "mote",
+     "share": 0.4
+    },
+    {
+     "kind": "twinkle",
+     "share": 0.2
+    }
+   ],
+   "decal": "glyph_ring",
+   "count": 1.0,
+   "light_intensity": 1.0,
+   "light_radius": 1.0,
+   "decal_size": 1.0,
+   "ring": 0.6,
+   "flash": 0.0,
+   "echo": 0,
+   "size": 1.703,
+   "life": 1.703,
+   "emissive": 1.0,
+   "move_particles": 4,
+   "move_decals": 2,
+   "move_rings": 2
+  },
+  {
+   "category": "turbo",
+   "class": "wiz",
+   "tier": "A_throw",
+   "particles": [
+    {
+     "kind": "glyph",
+     "share": 0.4
+    },
+    {
+     "kind": "mote",
+     "share": 0.4
+    },
+    {
+     "kind": "twinkle",
+     "share": 0.2
+    }
+   ],
+   "decal": "glyph_ring",
+   "count": 1.0,
+   "light_intensity": 1.0,
+   "light_radius": 1.0,
+   "decal_size": 1.0,
+   "ring": 0.5,
+   "flash": 0.0,
+   "echo": 0,
+   "ribbon": 1,
+   "ribbon_length": 1.0,
+   "size": 2.0,
+   "life": 2.0,
+   "emissive": 1.0,
+   "move_particles": 4,
+   "move_decals": 2,
+   "move_rings": 2,
+   "ribbon_min_px": 3.0,
+   "min_px": 1.5
+  },
+  {
+   "category": "turbo",
+   "class": "wiz",
+   "tier": "B",
+   "particles": [
+    {
+     "kind": "glyph",
+     "share": 0.4
+    },
+    {
+     "kind": "mote",
+     "share": 0.4
+    },
+    {
+     "kind": "twinkle",
+     "share": 0.2
+    }
+   ],
+   "decal": "glyph_ring",
+   "count": 0.331,
+   "light_intensity": 0.331,
+   "light_radius": 0.7,
+   "decal_size": 1.0,
+   "ring": 0.5,
+   "flash": 0.5,
+   "echo": 0,
+   "size": 1.0,
+   "life": 1.0,
+   "notes": "emissive lift off: the original art is already bright, L1 alone exceeded the class mean",
+   "haze": 0,
+   "emissive": 0.331
+  },
+  {
+   "category": "turbo",
+   "class": "wiz",
+   "tier": "C",
+   "particles": [
+    {
+     "kind": "glyph",
+     "share": 0.4
+    },
+    {
+     "kind": "mote",
+     "share": 0.4
+    },
+    {
+     "kind": "twinkle",
+     "share": 0.2
+    }
+   ],
+   "decal": "glyph_ring",
+   "count": 0.05,
+   "light_intensity": 0.05,
+   "light_radius": 0.8,
+   "decal_size": 0.552,
+   "ring": 0.5,
+   "haze": 0.3,
+   "flash": 0.5,
+   "echo": 0,
+   "size": 1.0,
+   "life": 1.0,
+   "notes": "emissive lift off: the original art is already bright, L1 alone exceeded the class mean",
+   "emissive": 0.05
+  },
+  {
+   "category": "turbo",
+   "class": "arc",
+   "tier": "A",
+   "particles": [
+    {
+     "kind": "leaf",
+     "share": 0.45
+    },
+    {
+     "kind": "pollen",
+     "share": 0.35
+    },
+    {
+     "kind": "petal",
+     "share": 0.2
+    }
+   ],
+   "decal": "flattened_grass",
+   "count": 0.856,
+   "light_intensity": 0.856,
+   "light_radius": 1.0,
+   "decal_size": 1.0,
+   "ring": 0.6,
+   "flash": 0.0,
+   "echo": 0,
+   "size": 1.958,
+   "life": 1.958,
+   "emissive": 0.856,
+   "move_particles": 4,
+   "move_decals": 2,
+   "move_rings": 2
+  },
+  {
+   "category": "turbo",
+   "class": "arc",
+   "tier": "A_throw",
+   "particles": [
+    {
+     "kind": "leaf",
+     "share": 0.45
+    },
+    {
+     "kind": "pollen",
+     "share": 0.35
+    },
+    {
+     "kind": "petal",
+     "share": 0.2
+    }
+   ],
+   "decal": "flattened_grass",
+   "count": 1.0,
+   "light_intensity": 1.0,
+   "light_radius": 1.0,
+   "decal_size": 1.0,
+   "ring": 0.5,
+   "flash": 0.0,
+   "echo": 0,
+   "ribbon": 1,
+   "ribbon_length": 1.0,
+   "size": 2.0,
+   "life": 2.0,
+   "emissive": 1.0,
+   "move_particles": 4,
+   "move_decals": 4,
+   "move_rings": 4,
+   "normalize": 1.0,
+   "ribbon_min_px": 3.0,
+   "min_px": 1.5,
+   "floor": 1.0,
+   "ribbon_width": 2.0,
+   "cap_boost": 1.2
+  },
+  {
+   "category": "turbo",
+   "class": "arc",
+   "tier": "B",
+   "particles": [
+    {
+     "kind": "leaf",
+     "share": 0.45
+    },
+    {
+     "kind": "pollen",
+     "share": 0.35
+    },
+    {
+     "kind": "petal",
+     "share": 0.2
+    }
+   ],
+   "decal": "flattened_grass",
+   "count": 0.834,
+   "light_intensity": 0.834,
+   "light_radius": 0.7,
+   "decal_size": 1.0,
+   "ring": 0.8,
+   "flash": 0.6,
+   "echo": 0,
+   "size": 2.0,
+   "life": 2.0,
+   "emissive": 0.834,
+   "move_particles": 4,
+   "move_decals": 2,
+   "move_rings": 2
+  },
+  {
+   "category": "turbo",
+   "class": "arc",
+   "tier": "C",
+   "particles": [
+    {
+     "kind": "leaf",
+     "share": 0.45
+    },
+    {
+     "kind": "pollen",
+     "share": 0.35
+    },
+    {
+     "kind": "petal",
+     "share": 0.2
+    }
+   ],
+   "decal": "flattened_grass",
+   "count": 0.47,
+   "light_intensity": 0.47,
+   "light_radius": 0.8,
+   "decal_size": 1.0,
+   "ring": 1.0,
+   "haze": 0.6,
+   "flash": 0.8,
+   "echo": 0,
+   "size": 1.106,
+   "life": 1.106,
+   "emissive": 0.47,
+   "move_particles": 2
+  },
+  {
+   "category": "turbo",
+   "class": "dwf",
+   "tier": "A",
+   "particles": [
+    {
+     "kind": "rock_chip",
+     "share": 0.45
+    },
+    {
+     "kind": "lava_drip",
+     "share": 0.3
+    },
+    {
+     "kind": "smoke_puff",
+     "share": 0.25
+    }
+   ],
+   "decal": "glowing_cracks",
+   "count": 0.25,
+   "light_intensity": 0.25,
+   "light_radius": 1.0,
+   "decal_size": 0.5,
+   "ring": 0.6,
+   "flash": 0.0,
+   "echo": 0,
+   "size": 1.346,
+   "life": 1.346,
+   "emissive": 0.25,
+   "move_particles": 3,
+   "move_decals": 1,
+   "move_rings": 1
+  },
+  {
+   "category": "turbo",
+   "class": "dwf",
+   "tier": "A_throw",
+   "particles": [
+    {
+     "kind": "rock_chip",
+     "share": 0.45
+    },
+    {
+     "kind": "lava_drip",
+     "share": 0.3
+    },
+    {
+     "kind": "smoke_puff",
+     "share": 0.25
+    }
+   ],
+   "decal": "glowing_cracks",
+   "count": 1.0,
+   "light_intensity": 1.0,
+   "light_radius": 1.0,
+   "decal_size": 1.0,
+   "ring": 0.5,
+   "flash": 0.0,
+   "echo": 0,
+   "ribbon": 1,
+   "ribbon_length": 1.0,
+   "size": 2.0,
+   "life": 2.0,
+   "emissive": 1.0,
+   "move_particles": 4,
+   "move_decals": 4,
+   "move_rings": 4,
+   "normalize": 1.0,
+   "ribbon_min_px": 3.0,
+   "floor": 1.0,
+   "ribbon_width": 2.0,
+   "cap_boost": 1.5,
+   "min_px": 1.5
+  },
+  {
+   "category": "turbo",
+   "class": "dwf",
+   "tier": "B",
+   "particles": [
+    {
+     "kind": "rock_chip",
+     "share": 0.45
+    },
+    {
+     "kind": "lava_drip",
+     "share": 0.3
+    },
+    {
+     "kind": "smoke_puff",
+     "share": 0.25
+    }
+   ],
+   "decal": "glowing_cracks",
+   "count": 0.475,
+   "light_intensity": 0.475,
+   "light_radius": 0.7,
+   "decal_size": 1.0,
+   "ring": 0.8,
+   "flash": 0.6,
+   "echo": 0,
+   "size": 1.523,
+   "life": 1.523,
+   "emissive": 0.475,
+   "move_particles": 3,
+   "move_decals": 1,
+   "move_rings": 1
+  },
+  {
+   "category": "turbo",
+   "class": "dwf",
+   "tier": "C",
+   "particles": [
+    {
+     "kind": "ember",
+     "share": 0.4
+    },
+    {
+     "kind": "lava_drip",
+     "share": 0.35
+    },
+    {
+     "kind": "rock_chip",
+     "share": 0.25
+    }
+   ],
+   "decal": "glowing_cracks_hot",
+   "count": 1.0,
+   "light_intensity": 1.0,
+   "light_radius": 1.0,
+   "decal_size": 1.0,
+   "ring": 1.0,
+   "haze": 1.0,
+   "flash": 0.8,
+   "echo": 0,
+   "size": 2.0,
+   "life": 2.0,
+   "emissive": 1.0,
+   "move_particles": 4,
+   "move_decals": 8,
+   "move_rings": 4,
+   "normalize": 1.0,
+   "floor": 1.0,
+   "cap_boost": 1.5
+  },
+  {
+   "category": "turbo",
+   "class": "kni",
+   "tier": "A",
+   "particles": [
+    {
+     "kind": "metal_glint",
+     "share": 0.5
+    },
+    {
+     "kind": "steel_spark",
+     "share": 0.5
+    }
+   ],
+   "decal": "metal_gouges",
+   "count": 0.721,
+   "light_intensity": 0.721,
+   "light_radius": 1.0,
+   "decal_size": 1.0,
+   "ring": 0.6,
+   "flash": 0.0,
+   "echo": 0,
+   "size": 1.426,
+   "life": 1.426,
+   "emissive": 0.721,
+   "move_particles": 2,
+   "move_decals": 1,
+   "move_rings": 1
+  },
+  {
+   "category": "turbo",
+   "class": "kni",
+   "tier": "A_throw",
+   "particles": [
+    {
+     "kind": "spark_streak",
+     "share": 0.5
+    },
+    {
+     "kind": "steel_spark",
+     "share": 0.3
+    },
+    {
+     "kind": "metal_glint",
+     "share": 0.2
+    }
+   ],
+   "decal": "metal_gouges",
+   "count": 1.0,
+   "light_intensity": 1.0,
+   "light_radius": 1.0,
+   "decal_size": 0.3,
+   "ring": 0.5,
+   "flash": 0.0,
+   "echo": 0,
+   "ribbon": 1,
+   "ribbon_length": 1.0,
+   "size": 2.0,
+   "life": 2.0,
+   "emissive": 1.0,
+   "move_particles": 4,
+   "move_decals": 4,
+   "move_rings": 4,
+   "normalize": 1.0,
+   "ribbon_min_px": 3.0,
+   "floor": 1.0,
+   "ribbon_width": 2.0,
+   "cap_boost": 1.5,
+   "min_px": 1.5
+  },
+  {
+   "category": "turbo",
+   "class": "kni",
+   "tier": "B",
+   "particles": [
+    {
+     "kind": "metal_glint",
+     "share": 0.5
+    },
+    {
+     "kind": "steel_spark",
+     "share": 0.5
+    }
+   ],
+   "decal": "metal_gouges",
+   "count": 0.633,
+   "light_intensity": 0.633,
+   "light_radius": 0.7,
+   "decal_size": 0.84,
+   "ring": 0.8,
+   "flash": 0.6,
+   "echo": 0,
+   "size": 1.507,
+   "life": 1.507,
+   "emissive": 0.633,
+   "move_particles": 2,
+   "move_decals": 1,
+   "move_rings": 1
+  },
+  {
+   "category": "turbo",
+   "class": "kni",
+   "tier": "C",
+   "particles": [
+    {
+     "kind": "spark",
+     "share": 0.45
+    },
+    {
+     "kind": "steel_spark",
+     "share": 0.35
+    },
+    {
+     "kind": "metal_glint",
+     "share": 0.2
+    }
+   ],
+   "decal": "metal_gouges",
+   "count": 1.0,
+   "light_intensity": 1.0,
+   "light_radius": 1.0,
+   "decal_size": 1.0,
+   "ring": 1.0,
+   "haze": 1.0,
+   "flash": 0.8,
+   "echo": 0,
+   "size": 2.0,
+   "life": 2.0,
+   "move_particles": 4,
+   "move_decals": 8,
+   "move_rings": 4,
+   "emissive": 1.0,
+   "normalize": 1.0,
+   "floor": 1.0,
+   "cap_boost": 1.5
+  },
+  {
+   "category": "turbo",
+   "class": "sor",
+   "tier": "A",
+   "particles": [
+    {
+     "kind": "spore",
+     "share": 0.55
+    },
+    {
+     "kind": "acid_drip",
+     "share": 0.45
+    }
+   ],
+   "decal": "acid_stain",
+   "count": 1.0,
+   "light_intensity": 1.0,
+   "light_radius": 1.0,
+   "decal_size": 1.0,
+   "ring": 1.0,
+   "flash": 0.0,
+   "echo": 0,
+   "size": 2.0,
+   "life": 2.0,
+   "emissive": 1.0,
+   "move_particles": 4,
+   "move_decals": 4,
+   "move_rings": 4,
+   "normalize": 1.0,
+   "floor": 1.0,
+   "cap_boost": 1.5
+  },
+  {
+   "category": "turbo",
+   "class": "sor",
+   "tier": "A_throw",
+   "particles": [
+    {
+     "kind": "spore",
+     "share": 0.55
+    },
+    {
+     "kind": "acid_drip",
+     "share": 0.45
+    }
+   ],
+   "decal": "acid_stain",
+   "count": 1.0,
+   "light_intensity": 1.0,
+   "light_radius": 1.0,
+   "decal_size": 1.0,
+   "ring": 0.5,
+   "flash": 0.0,
+   "echo": 0,
+   "ribbon": 1,
+   "ribbon_length": 1.0,
+   "size": 2.0,
+   "life": 2.0,
+   "emissive": 1.0,
+   "ribbon_min_px": 3.0,
+   "min_px": 1.5,
+   "floor": 1.0,
+   "move_particles": 4,
+   "move_decals": 4,
+   "move_rings": 4,
+   "ribbon_width": 2.0
+  },
+  {
+   "category": "turbo",
+   "class": "sor",
+   "tier": "B",
+   "particles": [
+    {
+     "kind": "spore",
+     "share": 0.55
+    },
+    {
+     "kind": "acid_drip",
+     "share": 0.45
+    }
+   ],
+   "decal": "acid_stain",
+   "count": 0.903,
+   "light_intensity": 0.903,
+   "light_radius": 0.7,
+   "decal_size": 1.0,
+   "ring": 0.8,
+   "flash": 0.6,
+   "echo": 0,
+   "size": 1.933,
+   "life": 1.933,
+   "emissive": 0.903,
+   "move_particles": 4,
+   "move_decals": 2,
+   "move_rings": 2
+  },
+  {
+   "category": "turbo",
+   "class": "sor",
+   "tier": "C",
+   "particles": [
+    {
+     "kind": "spore",
+     "share": 0.55
+    },
+    {
+     "kind": "acid_drip",
+     "share": 0.45
+    }
+   ],
+   "decal": "acid_stain",
+   "count": 0.85,
+   "light_intensity": 0.85,
+   "light_radius": 0.8,
+   "decal_size": 1.0,
+   "ring": 1.0,
+   "haze": 0.6,
+   "flash": 0.8,
+   "echo": 0,
+   "size": 1.342,
+   "life": 1.342,
+   "move_particles": 2,
+   "move_decals": 2,
+   "emissive": 0.85
+  },
+  {
+   "category": "turbo",
+   "class": "jes",
+   "tier": "A",
+   "particles": [
+    {
+     "kind": "cel_puff",
+     "share": 0.4
+    },
+    {
+     "kind": "comic_star",
+     "share": 0.35
+    },
+    {
+     "kind": "confetti",
+     "share": 0.25
+    }
+   ],
+   "decal": "bam_star",
+   "count": 0.67,
+   "light_intensity": 0.67,
+   "light_radius": 1.0,
+   "decal_size": 1.0,
+   "ring": 0.6,
+   "flash": 0.0,
+   "echo": 0,
+   "notes": "cartoon register: cel puffs, stars, confetti; no realistic fire",
+   "size": 1.0,
+   "life": 1.0,
+   "emissive": 0.67
+  },
+  {
+   "category": "turbo",
+   "class": "jes",
+   "tier": "A_throw",
+   "particles": [
+    {
+     "kind": "cel_puff",
+     "share": 0.4
+    },
+    {
+     "kind": "comic_star",
+     "share": 0.35
+    },
+    {
+     "kind": "confetti",
+     "share": 0.25
+    }
+   ],
+   "decal": "bam_star",
+   "count": 0.83,
+   "light_intensity": 0.83,
+   "light_radius": 1.0,
+   "decal_size": 1.0,
+   "ring": 0.5,
+   "flash": 0.0,
+   "echo": 0,
+   "ribbon": 1,
+   "ribbon_length": 1.0,
+   "notes": "cartoon register: cel puffs, stars, confetti; no realistic fire",
+   "size": 1.0,
+   "life": 1.0,
+   "emissive": 0.83,
+   "ribbon_min_px": 3.0,
+   "min_px": 1.5
+  },
+  {
+   "category": "turbo",
+   "class": "jes",
+   "tier": "B",
+   "particles": [
+    {
+     "kind": "cel_puff",
+     "share": 0.4
+    },
+    {
+     "kind": "comic_star",
+     "share": 0.35
+    },
+    {
+     "kind": "confetti",
+     "share": 0.25
+    }
+   ],
+   "decal": "bam_star",
+   "count": 0.326,
+   "light_intensity": 0.326,
+   "light_radius": 0.7,
+   "decal_size": 0.954,
+   "ring": 0.8,
+   "flash": 0.6,
+   "echo": 0,
+   "notes": "cartoon register: cel puffs, stars, confetti; no realistic fire",
+   "size": 1.478,
+   "life": 1.478,
+   "emissive": 0.326,
+   "move_particles": 3,
+   "move_decals": 1,
+   "move_rings": 1
+  },
+  {
+   "category": "turbo",
+   "class": "jes",
+   "tier": "C",
+   "particles": [
+    {
+     "kind": "cel_puff",
+     "share": 0.4
+    },
+    {
+     "kind": "comic_star",
+     "share": 0.35
+    },
+    {
+     "kind": "confetti",
+     "share": 0.25
+    }
+   ],
+   "decal": "bam_star",
+   "count": 0.314,
+   "light_intensity": 0.314,
+   "light_radius": 0.8,
+   "decal_size": 0.953,
+   "ring": 1.0,
+   "haze": 0.6,
+   "flash": 0.8,
+   "echo": 0,
+   "notes": "cartoon register: cel puffs, stars, confetti; no realistic fire",
+   "size": 1.053,
+   "life": 1.053,
+   "emissive": 0.314,
+   "move_particles": 2
+  },
+  {
+   "category": "turbo",
+   "class": "war",
+   "tier": "shot",
+   "particles": [
+    {
+     "kind": "ember",
+     "share": 0.5
+    },
+    {
+     "kind": "spark_streak",
+     "share": 0.3
+    },
+    {
+     "kind": "flame_lick",
+     "share": 0.2
+    }
+   ],
+   "decal": "scorch",
+   "count": 1.0,
+   "light_intensity": 1.0,
+   "light_radius": 1.0,
+   "decal_size": 1.0,
+   "ring": 0.5,
+   "flash": 0.0,
+   "echo": 0,
+   "ribbon": 1,
+   "ribbon_length": 1.0,
+   "size": 2.0,
+   "life": 2.0,
+   "part": "projectile",
+   "notes": "class projectile while its owner runs a turbo (context owner_action keeps tier shot)",
+   "emissive": 1.0,
+   "move_particles": 4,
+   "move_decals": 4,
+   "move_rings": 4,
+   "normalize": 1.0,
+   "ribbon_min_px": 3.0,
+   "floor": 1.0,
+   "ribbon_width": 2.0,
+   "cap_boost": 1.5,
+   "min_px": 1.5
+  },
+  {
+   "category": "turbo",
+   "class": "val",
+   "tier": "shot",
+   "particles": [
+    {
+     "kind": "ice_shard",
+     "share": 0.4
+    },
+    {
+     "kind": "feather",
+     "share": 0.3
+    },
+    {
+     "kind": "light_mote",
+     "share": 0.3
+    }
+   ],
+   "decal": "frost_crystals",
+   "count": 1.0,
+   "light_intensity": 1.0,
+   "light_radius": 1.0,
+   "decal_size": 1.0,
+   "ring": 0.5,
+   "flash": 0.0,
+   "echo": 0,
+   "ribbon": 1,
+   "ribbon_length": 1.0,
+   "size": 2.0,
+   "life": 2.0,
+   "part": "projectile",
+   "notes": "class projectile while its owner runs a turbo (context owner_action keeps tier shot)",
+   "emissive": 1.0,
+   "move_particles": 4,
+   "move_decals": 2,
+   "move_rings": 2,
+   "ribbon_min_px": 3.0,
+   "min_px": 1.5,
+   "normalize": 1.0
+  },
+  {
+   "category": "turbo",
+   "class": "wiz",
+   "tier": "shot",
+   "particles": [
+    {
+     "kind": "glyph",
+     "share": 0.4
+    },
+    {
+     "kind": "mote",
+     "share": 0.4
+    },
+    {
+     "kind": "twinkle",
+     "share": 0.2
+    }
+   ],
+   "decal": "glyph_ring",
+   "count": 1.0,
+   "light_intensity": 1.0,
+   "light_radius": 1.0,
+   "decal_size": 1.0,
+   "ring": 0.5,
+   "flash": 0.0,
+   "echo": 0,
+   "ribbon": 1,
+   "ribbon_length": 1.0,
+   "size": 2.0,
+   "life": 2.0,
+   "part": "projectile",
+   "notes": "class projectile while its owner runs a turbo (context owner_action keeps tier shot)",
+   "emissive": 1.0,
+   "move_particles": 4,
+   "move_decals": 2,
+   "move_rings": 2,
+   "ribbon_min_px": 3.0,
+   "min_px": 1.5
+  },
+  {
+   "category": "turbo",
+   "class": "arc",
+   "tier": "shot",
+   "particles": [
+    {
+     "kind": "leaf",
+     "share": 0.45
+    },
+    {
+     "kind": "pollen",
+     "share": 0.35
+    },
+    {
+     "kind": "petal",
+     "share": 0.2
+    }
+   ],
+   "decal": "flattened_grass",
+   "count": 1.0,
+   "light_intensity": 1.0,
+   "light_radius": 1.0,
+   "decal_size": 1.0,
+   "ring": 0.5,
+   "flash": 0.0,
+   "echo": 0,
+   "ribbon": 1,
+   "ribbon_length": 1.0,
+   "size": 2.0,
+   "life": 2.0,
+   "part": "projectile",
+   "notes": "class projectile while its owner runs a turbo (context owner_action keeps tier shot)",
+   "emissive": 1.0,
+   "move_particles": 4,
+   "move_decals": 4,
+   "move_rings": 4,
+   "normalize": 1.0,
+   "ribbon_min_px": 3.0,
+   "min_px": 1.5,
+   "floor": 1.0,
+   "ribbon_width": 2.0,
+   "cap_boost": 1.2
+  },
+  {
+   "category": "turbo",
+   "class": "dwf",
+   "tier": "shot",
+   "particles": [
+    {
+     "kind": "rock_chip",
+     "share": 0.45
+    },
+    {
+     "kind": "lava_drip",
+     "share": 0.3
+    },
+    {
+     "kind": "smoke_puff",
+     "share": 0.25
+    }
+   ],
+   "decal": "glowing_cracks",
+   "count": 1.0,
+   "light_intensity": 1.0,
+   "light_radius": 1.0,
+   "decal_size": 1.0,
+   "ring": 0.5,
+   "flash": 0.0,
+   "echo": 0,
+   "ribbon": 1,
+   "ribbon_length": 1.0,
+   "size": 2.0,
+   "life": 2.0,
+   "part": "projectile",
+   "notes": "class projectile while its owner runs a turbo (context owner_action keeps tier shot)",
+   "emissive": 1.0,
+   "move_particles": 4,
+   "move_decals": 4,
+   "move_rings": 4,
+   "normalize": 1.0,
+   "ribbon_min_px": 3.0,
+   "floor": 1.0,
+   "ribbon_width": 2.0,
+   "cap_boost": 1.5,
+   "min_px": 1.5
+  },
+  {
+   "category": "turbo",
+   "class": "kni",
+   "tier": "shot",
+   "particles": [
+    {
+     "kind": "spark_streak",
+     "share": 0.5
+    },
+    {
+     "kind": "steel_spark",
+     "share": 0.3
+    },
+    {
+     "kind": "metal_glint",
+     "share": 0.2
+    }
+   ],
+   "decal": "metal_gouges",
+   "count": 1.0,
+   "light_intensity": 1.0,
+   "light_radius": 1.0,
+   "decal_size": 0.3,
+   "ring": 0.5,
+   "flash": 0.0,
+   "echo": 0,
+   "ribbon": 1,
+   "ribbon_length": 1.0,
+   "size": 2.0,
+   "life": 2.0,
+   "part": "projectile",
+   "notes": "class projectile while its owner runs a turbo (context owner_action keeps tier shot)",
+   "emissive": 1.0,
+   "move_particles": 4,
+   "move_decals": 4,
+   "move_rings": 4,
+   "normalize": 1.0,
+   "ribbon_min_px": 3.0,
+   "floor": 1.0,
+   "ribbon_width": 2.0,
+   "cap_boost": 1.5,
+   "min_px": 1.5
+  },
+  {
+   "category": "turbo",
+   "class": "sor",
+   "tier": "shot",
+   "particles": [
+    {
+     "kind": "spore",
+     "share": 0.55
+    },
+    {
+     "kind": "acid_drip",
+     "share": 0.45
+    }
+   ],
+   "decal": "acid_stain",
+   "count": 1.0,
+   "light_intensity": 1.0,
+   "light_radius": 1.0,
+   "decal_size": 1.0,
+   "ring": 0.5,
+   "flash": 0.0,
+   "echo": 0,
+   "ribbon": 1,
+   "ribbon_length": 1.0,
+   "size": 2.0,
+   "life": 2.0,
+   "part": "projectile",
+   "notes": "class projectile while its owner runs a turbo (context owner_action keeps tier shot)",
+   "emissive": 1.0,
+   "ribbon_min_px": 3.0,
+   "min_px": 1.5,
+   "floor": 1.0,
+   "move_particles": 4,
+   "move_decals": 4,
+   "move_rings": 4,
+   "ribbon_width": 2.0
+  },
+  {
+   "category": "turbo",
+   "class": "jes",
+   "tier": "shot",
+   "particles": [
+    {
+     "kind": "cel_puff",
+     "share": 0.4
+    },
+    {
+     "kind": "comic_star",
+     "share": 0.35
+    },
+    {
+     "kind": "confetti",
+     "share": 0.25
+    }
+   ],
+   "decal": "bam_star",
+   "count": 0.83,
+   "light_intensity": 0.83,
+   "light_radius": 1.0,
+   "decal_size": 1.0,
+   "ring": 0.5,
+   "flash": 0.0,
+   "echo": 0,
+   "ribbon": 1,
+   "ribbon_length": 1.0,
+   "notes": "class projectile while its owner runs a turbo (context owner_action keeps tier shot)",
+   "size": 1.0,
+   "life": 1.0,
+   "part": "projectile",
+   "emissive": 0.83,
+   "ribbon_min_px": 3.0,
+   "min_px": 1.5
+  },
+  {
+   "category": "turbo",
+   "class": "war",
+   "tier": "aura",
+   "part": "rage30",
+   "particles": [
+    {
+     "kind": "ember",
+     "share": 0.5
+    },
+    {
+     "kind": "spark_streak",
+     "share": 0.3
+    },
+    {
+     "kind": "flame_lick",
+     "share": 0.2
+    }
+   ],
+   "count": 0.038,
+   "light_intensity": 0.084,
+   "light_radius": 0.8,
+   "size": 0.8,
+   "speed": 0.6,
+   "hero_rim": 0.038,
+   "notes": "rage aura W0: hero rim light (body) + slow element wisps; levels stack 30<60<100, pulses mark each crossing",
+   "emissive": 0.112,
+   "decal_size": 0.945
+  },
+  {
+   "category": "turbo",
+   "class": "war",
+   "tier": "aura",
+   "part": "rage60",
+   "particles": [
+    {
+     "kind": "ember",
+     "share": 0.5
+    },
+    {
+     "kind": "spark_streak",
+     "share": 0.3
+    },
+    {
+     "kind": "flame_lick",
+     "share": 0.2
+    }
+   ],
+   "count": 0.065,
+   "light_intensity": 0.131,
+   "light_radius": 0.8,
+   "size": 0.8,
+   "speed": 0.6,
+   "hero_rim": 0.078,
+   "notes": "rage aura W0: hero rim light (body) + slow element wisps; levels stack 30<60<100, pulses mark each crossing",
+   "emissive": 0.174
+  },
+  {
+   "category": "turbo",
+   "class": "war",
+   "tier": "aura",
+   "part": "rage100",
+   "particles": [
+    {
+     "kind": "ember",
+     "share": 0.5
+    },
+    {
+     "kind": "spark_streak",
+     "share": 0.3
+    },
+    {
+     "kind": "flame_lick",
+     "share": 0.2
+    }
+   ],
+   "count": 0.098,
+   "light_intensity": 0.122,
+   "light_radius": 0.8,
+   "size": 0.8,
+   "speed": 0.6,
+   "hero_rim": 0.122,
+   "notes": "rage aura W0: hero rim light (body) + slow element wisps; levels stack 30<60<100, pulses mark each crossing",
+   "emissive": 0.163,
+   "decal_size": 0.954
+  },
+  {
+   "category": "turbo",
+   "class": "war",
+   "tier": "aura",
+   "part": "rage30_pulse",
+   "particles": [
+    {
+     "kind": "ember",
+     "share": 0.5
+    },
+    {
+     "kind": "spark_streak",
+     "share": 0.3
+    },
+    {
+     "kind": "flame_lick",
+     "share": 0.2
+    }
+   ],
+   "count": 0.084,
+   "light_intensity": 0.084,
+   "light_radius": 0.8,
+   "size": 0.8,
+   "speed": 0.6,
+   "hero_rim": 0.068,
+   "notes": "rage aura W0: hero rim light (body) + slow element wisps; levels stack 30<60<100, pulses mark each crossing",
+   "emissive": 0.112,
+   "decal_size": 0.945
+  },
+  {
+   "category": "turbo",
+   "class": "war",
+   "tier": "aura",
+   "part": "rage60_pulse",
+   "particles": [
+    {
+     "kind": "ember",
+     "share": 0.5
+    },
+    {
+     "kind": "spark_streak",
+     "share": 0.3
+    },
+    {
+     "kind": "flame_lick",
+     "share": 0.2
+    }
+   ],
+   "count": 0.131,
+   "light_intensity": 0.131,
+   "light_radius": 0.8,
+   "size": 0.8,
+   "speed": 0.6,
+   "hero_rim": 0.117,
+   "notes": "rage aura W0: hero rim light (body) + slow element wisps; levels stack 30<60<100, pulses mark each crossing",
+   "emissive": 0.174
+  },
+  {
+   "category": "turbo",
+   "class": "war",
+   "tier": "aura",
+   "part": "rage100_pulse",
+   "particles": [
+    {
+     "kind": "ember",
+     "share": 0.5
+    },
+    {
+     "kind": "spark_streak",
+     "share": 0.3
+    },
+    {
+     "kind": "flame_lick",
+     "share": 0.2
+    }
+   ],
+   "count": 0.122,
+   "light_intensity": 0.122,
+   "light_radius": 0.8,
+   "size": 0.8,
+   "speed": 0.6,
+   "hero_rim": 0.122,
+   "notes": "rage aura W0: hero rim light (body) + slow element wisps; levels stack 30<60<100, pulses mark each crossing",
+   "emissive": 0.163,
+   "decal_size": 0.954
+  },
+  {
+   "category": "turbo",
+   "class": "val",
+   "tier": "aura",
+   "part": "rage30",
+   "particles": [
+    {
+     "kind": "ice_shard",
+     "share": 0.4
+    },
+    {
+     "kind": "feather",
+     "share": 0.3
+    },
+    {
+     "kind": "light_mote",
+     "share": 0.3
+    }
+   ],
+   "count": 0.05,
+   "light_intensity": 0.15,
+   "light_radius": 0.8,
+   "size": 0.8,
+   "speed": 0.6,
+   "hero_rim": 0.052,
+   "notes": "rage aura W0: hero rim light (body) + slow element wisps; levels stack 30<60<100, pulses mark each crossing",
+   "emissive": 0.15
+  },
+  {
+   "category": "turbo",
+   "class": "val",
+   "tier": "aura",
+   "part": "rage60",
+   "particles": [
+    {
+     "kind": "ice_shard",
+     "share": 0.4
+    },
+    {
+     "kind": "feather",
+     "share": 0.3
+    },
+    {
+     "kind": "light_mote",
+     "share": 0.3
+    }
+   ],
+   "count": 0.079,
+   "light_intensity": 0.159,
+   "light_radius": 0.8,
+   "size": 0.8,
+   "speed": 0.6,
+   "hero_rim": 0.095,
+   "notes": "rage aura W0: hero rim light (body) + slow element wisps; levels stack 30<60<100, pulses mark each crossing",
+   "emissive": 0.159
+  },
+  {
+   "category": "turbo",
+   "class": "val",
+   "tier": "aura",
+   "part": "rage100",
+   "particles": [
+    {
+     "kind": "ice_shard",
+     "share": 0.4
+    },
+    {
+     "kind": "feather",
+     "share": 0.3
+    },
+    {
+     "kind": "light_mote",
+     "share": 0.3
+    }
+   ],
+   "count": 0.112,
+   "light_intensity": 0.139,
+   "light_radius": 0.8,
+   "size": 0.8,
+   "speed": 0.6,
+   "hero_rim": 0.139,
+   "notes": "rage aura W0: hero rim light (body) + slow element wisps; levels stack 30<60<100, pulses mark each crossing",
+   "emissive": 0.139,
+   "decal_size": 0.956
+  },
+  {
+   "category": "turbo",
+   "class": "val",
+   "tier": "aura",
+   "part": "rage30_pulse",
+   "particles": [
+    {
+     "kind": "ice_shard",
+     "share": 0.4
+    },
+    {
+     "kind": "feather",
+     "share": 0.3
+    },
+    {
+     "kind": "light_mote",
+     "share": 0.3
+    }
+   ],
+   "count": 0.15,
+   "light_intensity": 0.15,
+   "light_radius": 0.8,
+   "size": 0.8,
+   "speed": 0.6,
+   "hero_rim": 0.119,
+   "notes": "rage aura W0: hero rim light (body) + slow element wisps; levels stack 30<60<100, pulses mark each crossing",
+   "emissive": 0.15
+  },
+  {
+   "category": "turbo",
+   "class": "val",
+   "tier": "aura",
+   "part": "rage60_pulse",
+   "particles": [
+    {
+     "kind": "ice_shard",
+     "share": 0.4
+    },
+    {
+     "kind": "feather",
+     "share": 0.3
+    },
+    {
+     "kind": "light_mote",
+     "share": 0.3
+    }
+   ],
+   "count": 0.159,
+   "light_intensity": 0.159,
+   "light_radius": 0.8,
+   "size": 0.8,
+   "speed": 0.6,
+   "hero_rim": 0.143,
+   "notes": "rage aura W0: hero rim light (body) + slow element wisps; levels stack 30<60<100, pulses mark each crossing",
+   "emissive": 0.159
+  },
+  {
+   "category": "turbo",
+   "class": "val",
+   "tier": "aura",
+   "part": "rage100_pulse",
+   "particles": [
+    {
+     "kind": "ice_shard",
+     "share": 0.4
+    },
+    {
+     "kind": "feather",
+     "share": 0.3
+    },
+    {
+     "kind": "light_mote",
+     "share": 0.3
+    }
+   ],
+   "count": 0.139,
+   "light_intensity": 0.139,
+   "light_radius": 0.8,
+   "size": 0.8,
+   "speed": 0.6,
+   "hero_rim": 0.139,
+   "notes": "rage aura W0: hero rim light (body) + slow element wisps; levels stack 30<60<100, pulses mark each crossing",
+   "emissive": 0.139,
+   "decal_size": 0.956
+  },
+  {
+   "category": "turbo",
+   "class": "wiz",
+   "tier": "aura",
+   "part": "rage30",
+   "particles": [
+    {
+     "kind": "glyph",
+     "share": 0.4
+    },
+    {
+     "kind": "mote",
+     "share": 0.4
+    },
+    {
+     "kind": "twinkle",
+     "share": 0.2
+    }
+   ],
+   "count": 0.055,
+   "light_intensity": 0.185,
+   "light_radius": 0.8,
+   "size": 0.8,
+   "speed": 0.6,
+   "hero_rim": 0.065,
+   "notes": "rage aura W0: hero rim light (body) + slow element wisps; levels stack 30<60<100, pulses mark each crossing",
+   "emissive": 0.185
+  },
+  {
+   "category": "turbo",
+   "class": "wiz",
+   "tier": "aura",
+   "part": "rage60",
+   "particles": [
+    {
+     "kind": "glyph",
+     "share": 0.4
+    },
+    {
+     "kind": "mote",
+     "share": 0.4
+    },
+    {
+     "kind": "twinkle",
+     "share": 0.2
+    }
+   ],
+   "count": 0.096,
+   "light_intensity": 0.096,
+   "light_radius": 0.8,
+   "size": 0.8,
+   "speed": 0.6,
+   "hero_rim": 0.096,
+   "notes": "rage aura W0: hero rim light (body) + slow element wisps; levels stack 30<60<100, pulses mark each crossing",
+   "emissive": 0.096,
+   "decal_size": 0.722
+  },
+  {
+   "category": "turbo",
+   "class": "wiz",
+   "tier": "aura",
+   "part": "rage100",
+   "particles": [
+    {
+     "kind": "glyph",
+     "share": 0.4
+    },
+    {
+     "kind": "mote",
+     "share": 0.4
+    },
+    {
+     "kind": "twinkle",
+     "share": 0.2
+    }
+   ],
+   "count": 0.166,
+   "light_intensity": 0.207,
+   "light_radius": 0.8,
+   "size": 0.8,
+   "speed": 0.6,
+   "hero_rim": 0.207,
+   "notes": "rage aura W0: hero rim light (body) + slow element wisps; levels stack 30<60<100, pulses mark each crossing",
+   "emissive": 0.207,
+   "decal_size": 1.0
+  },
+  {
+   "category": "turbo",
+   "class": "wiz",
+   "tier": "aura",
+   "part": "rage30_pulse",
+   "particles": [
+    {
+     "kind": "glyph",
+     "share": 0.4
+    },
+    {
+     "kind": "mote",
+     "share": 0.4
+    },
+    {
+     "kind": "twinkle",
+     "share": 0.2
+    }
+   ],
+   "count": 0.185,
+   "light_intensity": 0.185,
+   "light_radius": 0.8,
+   "size": 0.8,
+   "speed": 0.6,
+   "hero_rim": 0.148,
+   "notes": "rage aura W0: hero rim light (body) + slow element wisps; levels stack 30<60<100, pulses mark each crossing",
+   "emissive": 0.185
+  },
+  {
+   "category": "turbo",
+   "class": "wiz",
+   "tier": "aura",
+   "part": "rage60_pulse",
+   "particles": [
+    {
+     "kind": "glyph",
+     "share": 0.4
+    },
+    {
+     "kind": "mote",
+     "share": 0.4
+    },
+    {
+     "kind": "twinkle",
+     "share": 0.2
+    }
+   ],
+   "count": 0.096,
+   "light_intensity": 0.096,
+   "light_radius": 0.8,
+   "size": 0.8,
+   "speed": 0.6,
+   "hero_rim": 0.096,
+   "notes": "rage aura W0: hero rim light (body) + slow element wisps; levels stack 30<60<100, pulses mark each crossing",
+   "emissive": 0.096,
+   "decal_size": 0.722
+  },
+  {
+   "category": "turbo",
+   "class": "wiz",
+   "tier": "aura",
+   "part": "rage100_pulse",
+   "particles": [
+    {
+     "kind": "glyph",
+     "share": 0.4
+    },
+    {
+     "kind": "mote",
+     "share": 0.4
+    },
+    {
+     "kind": "twinkle",
+     "share": 0.2
+    }
+   ],
+   "count": 0.207,
+   "light_intensity": 0.207,
+   "light_radius": 0.8,
+   "size": 0.8,
+   "speed": 0.6,
+   "hero_rim": 0.207,
+   "notes": "rage aura W0: hero rim light (body) + slow element wisps; levels stack 30<60<100, pulses mark each crossing",
+   "emissive": 0.207,
+   "decal_size": 1.0
+  },
+  {
+   "category": "turbo",
+   "class": "arc",
+   "tier": "aura",
+   "part": "rage30",
+   "particles": [
+    {
+     "kind": "leaf",
+     "share": 0.45
+    },
+    {
+     "kind": "pollen",
+     "share": 0.35
+    },
+    {
+     "kind": "petal",
+     "share": 0.2
+    }
+   ],
+   "count": 0.038,
+   "light_intensity": 0.126,
+   "light_radius": 0.8,
+   "size": 0.8,
+   "speed": 0.6,
+   "hero_rim": 0.044,
+   "notes": "rage aura W0: hero rim light (body) + slow element wisps; levels stack 30<60<100, pulses mark each crossing",
+   "emissive": 0.168
+  },
+  {
+   "category": "turbo",
+   "class": "arc",
+   "tier": "aura",
+   "part": "rage60",
+   "particles": [
+    {
+     "kind": "leaf",
+     "share": 0.45
+    },
+    {
+     "kind": "pollen",
+     "share": 0.35
+    },
+    {
+     "kind": "petal",
+     "share": 0.2
+    }
+   ],
+   "count": 0.063,
+   "light_intensity": 0.126,
+   "light_radius": 0.8,
+   "size": 0.8,
+   "speed": 0.6,
+   "hero_rim": 0.076,
+   "notes": "rage aura W0: hero rim light (body) + slow element wisps; levels stack 30<60<100, pulses mark each crossing",
+   "emissive": 0.168
+  },
+  {
+   "category": "turbo",
+   "class": "arc",
+   "tier": "aura",
+   "part": "rage100",
+   "particles": [
+    {
+     "kind": "leaf",
+     "share": 0.45
+    },
+    {
+     "kind": "pollen",
+     "share": 0.35
+    },
+    {
+     "kind": "petal",
+     "share": 0.2
+    }
+   ],
+   "count": 0.129,
+   "light_intensity": 0.161,
+   "light_radius": 0.8,
+   "size": 0.8,
+   "speed": 0.6,
+   "hero_rim": 0.161,
+   "notes": "rage aura W0: hero rim light (body) + slow element wisps; levels stack 30<60<100, pulses mark each crossing",
+   "emissive": 0.215
+  },
+  {
+   "category": "turbo",
+   "class": "arc",
+   "tier": "aura",
+   "part": "rage30_pulse",
+   "particles": [
+    {
+     "kind": "leaf",
+     "share": 0.45
+    },
+    {
+     "kind": "pollen",
+     "share": 0.35
+    },
+    {
+     "kind": "petal",
+     "share": 0.2
+    }
+   ],
+   "count": 0.126,
+   "light_intensity": 0.126,
+   "light_radius": 0.8,
+   "size": 0.8,
+   "speed": 0.6,
+   "hero_rim": 0.101,
+   "notes": "rage aura W0: hero rim light (body) + slow element wisps; levels stack 30<60<100, pulses mark each crossing",
+   "emissive": 0.168
+  },
+  {
+   "category": "turbo",
+   "class": "arc",
+   "tier": "aura",
+   "part": "rage60_pulse",
+   "particles": [
+    {
+     "kind": "leaf",
+     "share": 0.45
+    },
+    {
+     "kind": "pollen",
+     "share": 0.35
+    },
+    {
+     "kind": "petal",
+     "share": 0.2
+    }
+   ],
+   "count": 0.126,
+   "light_intensity": 0.126,
+   "light_radius": 0.8,
+   "size": 0.8,
+   "speed": 0.6,
+   "hero_rim": 0.113,
+   "notes": "rage aura W0: hero rim light (body) + slow element wisps; levels stack 30<60<100, pulses mark each crossing",
+   "emissive": 0.168
+  },
+  {
+   "category": "turbo",
+   "class": "arc",
+   "tier": "aura",
+   "part": "rage100_pulse",
+   "particles": [
+    {
+     "kind": "leaf",
+     "share": 0.45
+    },
+    {
+     "kind": "pollen",
+     "share": 0.35
+    },
+    {
+     "kind": "petal",
+     "share": 0.2
+    }
+   ],
+   "count": 0.161,
+   "light_intensity": 0.161,
+   "light_radius": 0.8,
+   "size": 0.8,
+   "speed": 0.6,
+   "hero_rim": 0.161,
+   "notes": "rage aura W0: hero rim light (body) + slow element wisps; levels stack 30<60<100, pulses mark each crossing",
+   "emissive": 0.215
+  },
+  {
+   "category": "turbo",
+   "class": "dwf",
+   "tier": "aura",
+   "part": "rage30",
+   "particles": [
+    {
+     "kind": "rock_chip",
+     "share": 0.45
+    },
+    {
+     "kind": "lava_drip",
+     "share": 0.3
+    },
+    {
+     "kind": "smoke_puff",
+     "share": 0.25
+    }
+   ],
+   "count": 0.05,
+   "light_intensity": 0.119,
+   "light_radius": 0.8,
+   "size": 0.8,
+   "speed": 0.6,
+   "hero_rim": 0.05,
+   "notes": "rage aura W0: hero rim light (body) + slow element wisps; levels stack 30<60<100, pulses mark each crossing",
+   "emissive": 0.119
+  },
+  {
+   "category": "turbo",
+   "class": "dwf",
+   "tier": "aura",
+   "part": "rage60",
+   "particles": [
+    {
+     "kind": "rock_chip",
+     "share": 0.45
+    },
+    {
+     "kind": "lava_drip",
+     "share": 0.3
+    },
+    {
+     "kind": "smoke_puff",
+     "share": 0.25
+    }
+   ],
+   "count": 0.077,
+   "light_intensity": 0.155,
+   "light_radius": 0.8,
+   "size": 0.8,
+   "speed": 0.6,
+   "hero_rim": 0.093,
+   "notes": "rage aura W0: hero rim light (body) + slow element wisps; levels stack 30<60<100, pulses mark each crossing",
+   "emissive": 0.155
+  },
+  {
+   "category": "turbo",
+   "class": "dwf",
+   "tier": "aura",
+   "part": "rage100",
+   "particles": [
+    {
+     "kind": "rock_chip",
+     "share": 0.45
+    },
+    {
+     "kind": "lava_drip",
+     "share": 0.3
+    },
+    {
+     "kind": "smoke_puff",
+     "share": 0.25
+    }
+   ],
+   "count": 0.123,
+   "light_intensity": 0.154,
+   "light_radius": 0.8,
+   "size": 0.8,
+   "speed": 0.6,
+   "hero_rim": 0.154,
+   "notes": "rage aura W0: hero rim light (body) + slow element wisps; levels stack 30<60<100, pulses mark each crossing",
+   "emissive": 0.154
+  },
+  {
+   "category": "turbo",
+   "class": "dwf",
+   "tier": "aura",
+   "part": "rage30_pulse",
+   "particles": [
+    {
+     "kind": "rock_chip",
+     "share": 0.45
+    },
+    {
+     "kind": "lava_drip",
+     "share": 0.3
+    },
+    {
+     "kind": "smoke_puff",
+     "share": 0.25
+    }
+   ],
+   "count": 0.119,
+   "light_intensity": 0.119,
+   "light_radius": 0.8,
+   "size": 0.8,
+   "speed": 0.6,
+   "hero_rim": 0.096,
+   "notes": "rage aura W0: hero rim light (body) + slow element wisps; levels stack 30<60<100, pulses mark each crossing",
+   "emissive": 0.119
+  },
+  {
+   "category": "turbo",
+   "class": "dwf",
+   "tier": "aura",
+   "part": "rage60_pulse",
+   "particles": [
+    {
+     "kind": "rock_chip",
+     "share": 0.45
+    },
+    {
+     "kind": "lava_drip",
+     "share": 0.3
+    },
+    {
+     "kind": "smoke_puff",
+     "share": 0.25
+    }
+   ],
+   "count": 0.155,
+   "light_intensity": 0.155,
+   "light_radius": 0.8,
+   "size": 0.8,
+   "speed": 0.6,
+   "hero_rim": 0.139,
+   "notes": "rage aura W0: hero rim light (body) + slow element wisps; levels stack 30<60<100, pulses mark each crossing",
+   "emissive": 0.155
+  },
+  {
+   "category": "turbo",
+   "class": "dwf",
+   "tier": "aura",
+   "part": "rage100_pulse",
+   "particles": [
+    {
+     "kind": "rock_chip",
+     "share": 0.45
+    },
+    {
+     "kind": "lava_drip",
+     "share": 0.3
+    },
+    {
+     "kind": "smoke_puff",
+     "share": 0.25
+    }
+   ],
+   "count": 0.154,
+   "light_intensity": 0.154,
+   "light_radius": 0.8,
+   "size": 0.8,
+   "speed": 0.6,
+   "hero_rim": 0.154,
+   "notes": "rage aura W0: hero rim light (body) + slow element wisps; levels stack 30<60<100, pulses mark each crossing",
+   "emissive": 0.154
+  },
+  {
+   "category": "turbo",
+   "class": "kni",
+   "tier": "aura",
+   "part": "rage30",
+   "particles": [
+    {
+     "kind": "metal_glint",
+     "share": 0.5
+    },
+    {
+     "kind": "steel_spark",
+     "share": 0.5
+    }
+   ],
+   "count": 0.05,
+   "light_intensity": 0.078,
+   "light_radius": 0.8,
+   "size": 0.8,
+   "speed": 0.6,
+   "hero_rim": 0.05,
+   "notes": "rage aura W0: hero rim light (body) + slow element wisps; levels stack 30<60<100, pulses mark each crossing",
+   "emissive": 0.078,
+   "decal_size": 0.921
+  },
+  {
+   "category": "turbo",
+   "class": "kni",
+   "tier": "aura",
+   "part": "rage60",
+   "particles": [
+    {
+     "kind": "metal_glint",
+     "share": 0.5
+    },
+    {
+     "kind": "steel_spark",
+     "share": 0.5
+    }
+   ],
+   "count": 0.05,
+   "light_intensity": 0.1,
+   "light_radius": 0.8,
+   "size": 0.8,
+   "speed": 0.6,
+   "hero_rim": 0.06,
+   "notes": "rage aura W0: hero rim light (body) + slow element wisps; levels stack 30<60<100, pulses mark each crossing",
+   "emissive": 0.1,
+   "decal_size": 0.947
+  },
+  {
+   "category": "turbo",
+   "class": "kni",
+   "tier": "aura",
+   "part": "rage100",
+   "particles": [
+    {
+     "kind": "metal_glint",
+     "share": 0.5
+    },
+    {
+     "kind": "steel_spark",
+     "share": 0.5
+    }
+   ],
+   "count": 0.081,
+   "light_intensity": 0.102,
+   "light_radius": 0.8,
+   "size": 0.8,
+   "speed": 0.6,
+   "hero_rim": 0.102,
+   "notes": "rage aura W0: hero rim light (body) + slow element wisps; levels stack 30<60<100, pulses mark each crossing",
+   "emissive": 0.102,
+   "decal_size": 0.956
+  },
+  {
+   "category": "turbo",
+   "class": "kni",
+   "tier": "aura",
+   "part": "rage30_pulse",
+   "particles": [
+    {
+     "kind": "metal_glint",
+     "share": 0.5
+    },
+    {
+     "kind": "steel_spark",
+     "share": 0.5
+    }
+   ],
+   "count": 0.078,
+   "light_intensity": 0.078,
+   "light_radius": 0.8,
+   "size": 0.8,
+   "speed": 0.6,
+   "hero_rim": 0.063,
+   "notes": "rage aura W0: hero rim light (body) + slow element wisps; levels stack 30<60<100, pulses mark each crossing",
+   "emissive": 0.078,
+   "decal_size": 0.921
+  },
+  {
+   "category": "turbo",
+   "class": "kni",
+   "tier": "aura",
+   "part": "rage60_pulse",
+   "particles": [
+    {
+     "kind": "metal_glint",
+     "share": 0.5
+    },
+    {
+     "kind": "steel_spark",
+     "share": 0.5
+    }
+   ],
+   "count": 0.1,
+   "light_intensity": 0.1,
+   "light_radius": 0.8,
+   "size": 0.8,
+   "speed": 0.6,
+   "hero_rim": 0.09,
+   "notes": "rage aura W0: hero rim light (body) + slow element wisps; levels stack 30<60<100, pulses mark each crossing",
+   "emissive": 0.1,
+   "decal_size": 0.947
+  },
+  {
+   "category": "turbo",
+   "class": "kni",
+   "tier": "aura",
+   "part": "rage100_pulse",
+   "particles": [
+    {
+     "kind": "metal_glint",
+     "share": 0.5
+    },
+    {
+     "kind": "steel_spark",
+     "share": 0.5
+    }
+   ],
+   "count": 0.102,
+   "light_intensity": 0.102,
+   "light_radius": 0.8,
+   "size": 0.8,
+   "speed": 0.6,
+   "hero_rim": 0.102,
+   "notes": "rage aura W0: hero rim light (body) + slow element wisps; levels stack 30<60<100, pulses mark each crossing",
+   "emissive": 0.102,
+   "decal_size": 0.956
+  },
+  {
+   "category": "turbo",
+   "class": "sor",
+   "tier": "aura",
+   "part": "rage30",
+   "particles": [
+    {
+     "kind": "spore",
+     "share": 0.55
+    },
+    {
+     "kind": "acid_drip",
+     "share": 0.45
+    }
+   ],
+   "count": 0.057,
+   "light_intensity": 0.19,
+   "light_radius": 0.8,
+   "size": 0.8,
+   "speed": 0.6,
+   "hero_rim": 0.067,
+   "notes": "rage aura W0: hero rim light (body) + slow element wisps; levels stack 30<60<100, pulses mark each crossing",
+   "emissive": 0.19
+  },
+  {
+   "category": "turbo",
+   "class": "sor",
+   "tier": "aura",
+   "part": "rage60",
+   "particles": [
+    {
+     "kind": "spore",
+     "share": 0.55
+    },
+    {
+     "kind": "acid_drip",
+     "share": 0.45
+    }
+   ],
+   "count": 0.124,
+   "light_intensity": 0.249,
+   "light_radius": 0.8,
+   "size": 0.8,
+   "speed": 0.6,
+   "hero_rim": 0.149,
+   "notes": "rage aura W0: hero rim light (body) + slow element wisps; levels stack 30<60<100, pulses mark each crossing",
+   "emissive": 0.249
+  },
+  {
+   "category": "turbo",
+   "class": "sor",
+   "tier": "aura",
+   "part": "rage100",
+   "particles": [
+    {
+     "kind": "spore",
+     "share": 0.55
+    },
+    {
+     "kind": "acid_drip",
+     "share": 0.45
+    }
+   ],
+   "count": 0.198,
+   "light_intensity": 0.248,
+   "light_radius": 0.8,
+   "size": 0.8,
+   "speed": 0.6,
+   "hero_rim": 0.248,
+   "notes": "rage aura W0: hero rim light (body) + slow element wisps; levels stack 30<60<100, pulses mark each crossing",
+   "emissive": 0.248
+  },
+  {
+   "category": "turbo",
+   "class": "sor",
+   "tier": "aura",
+   "part": "rage30_pulse",
+   "particles": [
+    {
+     "kind": "spore",
+     "share": 0.55
+    },
+    {
+     "kind": "acid_drip",
+     "share": 0.45
+    }
+   ],
+   "count": 0.19,
+   "light_intensity": 0.19,
+   "light_radius": 0.8,
+   "size": 0.8,
+   "speed": 0.6,
+   "hero_rim": 0.152,
+   "notes": "rage aura W0: hero rim light (body) + slow element wisps; levels stack 30<60<100, pulses mark each crossing",
+   "emissive": 0.19
+  },
+  {
+   "category": "turbo",
+   "class": "sor",
+   "tier": "aura",
+   "part": "rage60_pulse",
+   "particles": [
+    {
+     "kind": "spore",
+     "share": 0.55
+    },
+    {
+     "kind": "acid_drip",
+     "share": 0.45
+    }
+   ],
+   "count": 0.249,
+   "light_intensity": 0.249,
+   "light_radius": 0.8,
+   "size": 0.8,
+   "speed": 0.6,
+   "hero_rim": 0.223,
+   "notes": "rage aura W0: hero rim light (body) + slow element wisps; levels stack 30<60<100, pulses mark each crossing",
+   "emissive": 0.249
+  },
+  {
+   "category": "turbo",
+   "class": "sor",
+   "tier": "aura",
+   "part": "rage100_pulse",
+   "particles": [
+    {
+     "kind": "spore",
+     "share": 0.55
+    },
+    {
+     "kind": "acid_drip",
+     "share": 0.45
+    }
+   ],
+   "count": 0.248,
+   "light_intensity": 0.248,
+   "light_radius": 0.8,
+   "size": 0.8,
+   "speed": 0.6,
+   "hero_rim": 0.248,
+   "notes": "rage aura W0: hero rim light (body) + slow element wisps; levels stack 30<60<100, pulses mark each crossing",
+   "emissive": 0.248
+  },
+  {
+   "category": "turbo",
+   "class": "jes",
+   "tier": "aura",
+   "part": "rage30",
+   "particles": [
+    {
+     "kind": "cel_puff",
+     "share": 0.4
+    },
+    {
+     "kind": "comic_star",
+     "share": 0.35
+    },
+    {
+     "kind": "confetti",
+     "share": 0.25
+    }
+   ],
+   "count": 0.05,
+   "light_intensity": 0.113,
+   "light_radius": 0.8,
+   "size": 0.8,
+   "speed": 0.6,
+   "hero_rim": 0.05,
+   "notes": "rage aura W0: hero rim light (body) + slow element wisps; levels stack 30<60<100, pulses mark each crossing",
+   "emissive": 0.113,
+   "decal_size": 0.958
+  },
+  {
+   "category": "turbo",
+   "class": "jes",
+   "tier": "aura",
+   "part": "rage60",
+   "particles": [
+    {
+     "kind": "cel_puff",
+     "share": 0.4
+    },
+    {
+     "kind": "comic_star",
+     "share": 0.35
+    },
+    {
+     "kind": "confetti",
+     "share": 0.25
+    }
+   ],
+   "count": 0.072,
+   "light_intensity": 0.143,
+   "light_radius": 0.8,
+   "size": 0.8,
+   "speed": 0.6,
+   "hero_rim": 0.086,
+   "notes": "rage aura W0: hero rim light (body) + slow element wisps; levels stack 30<60<100, pulses mark each crossing",
+   "emissive": 0.143
+  },
+  {
+   "category": "turbo",
+   "class": "jes",
+   "tier": "aura",
+   "part": "rage100",
+   "particles": [
+    {
+     "kind": "cel_puff",
+     "share": 0.4
+    },
+    {
+     "kind": "comic_star",
+     "share": 0.35
+    },
+    {
+     "kind": "confetti",
+     "share": 0.25
+    }
+   ],
+   "count": 0.148,
+   "light_intensity": 0.185,
+   "light_radius": 0.8,
+   "size": 0.8,
+   "speed": 0.6,
+   "hero_rim": 0.185,
+   "notes": "rage aura W0: hero rim light (body) + slow element wisps; levels stack 30<60<100, pulses mark each crossing",
+   "emissive": 0.185
+  },
+  {
+   "category": "turbo",
+   "class": "jes",
+   "tier": "aura",
+   "part": "rage30_pulse",
+   "particles": [
+    {
+     "kind": "cel_puff",
+     "share": 0.4
+    },
+    {
+     "kind": "comic_star",
+     "share": 0.35
+    },
+    {
+     "kind": "confetti",
+     "share": 0.25
+    }
+   ],
+   "count": 0.113,
+   "light_intensity": 0.113,
+   "light_radius": 0.8,
+   "size": 0.8,
+   "speed": 0.6,
+   "hero_rim": 0.091,
+   "notes": "rage aura W0: hero rim light (body) + slow element wisps; levels stack 30<60<100, pulses mark each crossing",
+   "emissive": 0.113,
+   "decal_size": 0.958
+  },
+  {
+   "category": "turbo",
+   "class": "jes",
+   "tier": "aura",
+   "part": "rage60_pulse",
+   "particles": [
+    {
+     "kind": "cel_puff",
+     "share": 0.4
+    },
+    {
+     "kind": "comic_star",
+     "share": 0.35
+    },
+    {
+     "kind": "confetti",
+     "share": 0.25
+    }
+   ],
+   "count": 0.143,
+   "light_intensity": 0.143,
+   "light_radius": 0.8,
+   "size": 0.8,
+   "speed": 0.6,
+   "hero_rim": 0.129,
+   "notes": "rage aura W0: hero rim light (body) + slow element wisps; levels stack 30<60<100, pulses mark each crossing",
+   "emissive": 0.143
+  },
+  {
+   "category": "turbo",
+   "class": "jes",
+   "tier": "aura",
+   "part": "rage100_pulse",
+   "particles": [
+    {
+     "kind": "cel_puff",
+     "share": 0.4
+    },
+    {
+     "kind": "comic_star",
+     "share": 0.35
+    },
+    {
+     "kind": "confetti",
+     "share": 0.25
+    }
+   ],
+   "count": 0.185,
+   "light_intensity": 0.185,
+   "light_radius": 0.8,
+   "size": 0.8,
+   "speed": 0.6,
+   "hero_rim": 0.185,
+   "notes": "rage aura W0: hero rim light (body) + slow element wisps; levels stack 30<60<100, pulses mark each crossing",
+   "emissive": 0.185
+  },
+  {
+   "category": "turbo",
+   "class": "dwf",
+   "tier": "final",
+   "particles": [
+    {
+     "kind": "ember",
+     "share": 0.4
+    },
+    {
+     "kind": "lava_drip",
+     "share": 0.35
+    },
+    {
+     "kind": "rock_chip",
+     "share": 0.25
+    }
+   ],
+   "decal": "glowing_cracks_hot",
+   "count": 1.0,
+   "light_intensity": 1.0,
+   "light_radius": 1.0,
+   "decal_size": 1.0,
+   "ring": 1.0,
+   "haze": 1.0,
+   "flash": 0.0,
+   "echo": 0,
+   "size": 2.0,
+   "life": 2.0,
+   "emissive": 1.0,
+   "part": "finisher",
+   "notes": "extra C finisher burst (trigger turbo_c_finisher_*), no flash (the move already flashes)",
+   "move_particles": 4,
+   "normalize": 1.0,
+   "floor": 1.0,
+   "move_decals": 4,
+   "cap_boost": 1.5
+  },
+  {
+   "category": "turbo",
+   "class": "kni",
+   "tier": "final",
+   "particles": [
+    {
+     "kind": "spark",
+     "share": 0.45
+    },
+    {
+     "kind": "steel_spark",
+     "share": 0.35
+    },
+    {
+     "kind": "metal_glint",
+     "share": 0.2
+    }
+   ],
+   "decal": "metal_gouges",
+   "count": 1.0,
+   "light_intensity": 1.0,
+   "light_radius": 1.0,
+   "decal_size": 1.0,
+   "ring": 1.0,
+   "haze": 1.0,
+   "flash": 0.0,
+   "echo": 0,
+   "size": 2.0,
+   "life": 2.0,
+   "emissive": 1.0,
+   "part": "finisher",
+   "notes": "extra C finisher burst (trigger turbo_c_finisher_*), no flash (the move already flashes)",
+   "move_particles": 4,
+   "normalize": 1.0,
+   "floor": 1.0,
+   "move_decals": 4,
+   "cap_boost": 1.5
+  },
+  {
+   "category": "turbo",
+   "class": "sor",
+   "tier": "final",
+   "particles": [
+    {
+     "kind": "spore",
+     "share": 0.55
+    },
+    {
+     "kind": "acid_drip",
+     "share": 0.45
+    }
+   ],
+   "decal": "acid_stain",
+   "count": 1.0,
+   "light_intensity": 1.0,
+   "light_radius": 0.8,
+   "decal_size": 1.0,
+   "ring": 1.0,
+   "haze": 0.6,
+   "flash": 0.0,
+   "echo": 0,
+   "size": 1.5,
+   "life": 1.2,
+   "emissive": 1.0,
+   "part": "finisher",
+   "notes": "extra C finisher burst (trigger turbo_c_finisher_*), no flash (the move already flashes)"
+  },
+  {
+   "category": "turbo",
+   "class": "dwf",
+   "tier": "A",
+   "part": "prop_ground",
+   "particles": [
+    {
+     "kind": "rock_chip",
+     "share": 0.45
+    },
+    {
+     "kind": "lava_drip",
+     "share": 0.3
+    },
+    {
+     "kind": "smoke_puff",
+     "share": 0.25
+    }
+   ],
+   "decal": "glowing_cracks",
+   "count": 1.0,
+   "light_intensity": 1.0,
+   "light_radius": 1.0,
+   "decal_size": 1.0,
+   "ring": 0.6,
+   "flash": 0.0,
+   "echo": 0,
+   "size": 2.0,
+   "life": 2.0,
+   "emissive": 1.0,
+   "move_particles": 4,
+   "move_decals": 2,
+   "move_rings": 2,
+   "floor": 1.0,
+   "palette": {
+    "core": [
+     1.0,
+     0.775,
+     0.71
+    ]
+   },
+   "notes": "fxbalance2: Dwarf A med ground slam (DWF_POWERA2GROU, own part via map/turbo.json): the dwf A recipe at its caps plus floor; core of the art's own hue so the light stays on the art (rim hue)"
+  }
+ ]
+}

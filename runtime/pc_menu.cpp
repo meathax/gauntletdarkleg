@@ -1,0 +1,2194 @@
+#include "pc_menu.h"
+#include "front_end.h"
+#include "ui/layout.h"
+#include "gamepad_bindings.h"
+#include "menu_theme.h"
+#include "settings_transaction.h"
+#include "ui.h"
+#include "ui/graphics_options.h"
+#include "ui/option_previews.h"
+#include "ui/performance_estimate.h"
+#include "quality_detect.h"
+#include "settings_profiles.h"
+#include "ui_gdl.h"
+#include <SDL3/SDL.h>
+#include <algorithm>
+#include <cctype>
+#include <array>
+#include <atomic>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <functional>
+#include <iostream>
+#include <mutex>
+#include <optional>
+#include <sstream>
+#include <stdexcept>
+#include <unordered_map>
+#include <utility>
+
+namespace {
+namespace theme=gdl::menu_theme;
+namespace previews=gdl::previews;
+// Legacy page IDs 0..15 stay valid (select_page, GDL_MENU_PAGE) and map onto the tabs; 16 is the Cheats tab.
+constexpr int page_count=17;
+enum Tab {TGeneral,TEnhancements,TAudio,TControls,TCheats,tab_count};
+constexpr const char *tab_names[]={"General","Enhancements","Audio","Controls","Cheats"};
+constexpr int map_legacy_page(unsigned page){
+    constexpr int table[page_count]={
+        TGeneral,      // 0 Display
+        TControls,     // 1 Controls
+        TAudio,        // 2 Audio
+        TGeneral,      // 3 About
+        TEnhancements, // 4 Graphics
+        TEnhancements, // 5 Presets
+        TEnhancements, // 6 Upscaling
+        TEnhancements, // 7 CRT & HDR
+        TGeneral,      // 8 Data
+        TGeneral,      // 9 Gameplay
+        TGeneral,      // 10 Accessibility
+        TEnhancements, // 11 Lighting
+        TEnhancements, // 12 Surfaces
+        TEnhancements, // 13 Effects
+        TEnhancements, // 14 Post
+        TGeneral,      // 15 Advanced
+        TCheats        // 16 Cheats (2026-11-26)
+    };
+    return page<page_count?table[page]:TGeneral;
+}
+
+// ---- The Enhancements tab's quality preset: Off, Low, Medium, High (High = every enhancement at its maximum).
+constexpr int enhancement_levels=4;
+void apply_enhancement_level(gdl::PcSettings &s,int level){
+    using P=gdl::EnhancementPreset;
+    if(level<0||level>=enhancement_levels)return;
+    gdl::apply_enhancement_preset(s,level==0?P::Off:level==1?P::Low:level==2?P::High:P::PathTraced);
+    if(level!=3)return;
+    // Maximum quality: the strongest choice of every enhancement. Motion blur is a taste filter, not quality.
+    for(const auto &option:gdl::graphics_options())
+        if(std::strcmp(option.key,"motion_blur")!=0)s.*option.member=option.choices.back().value;
+    s.rt_world_geometry="full";s.rt_shadow_lights="16";s.anisotropy=16;
+    s.material_remaster=true;s.pbr_texture_detail="derived";s.material_maps="high";s.transparent_surfaces="enhanced";
+    s.realm_atmosphere=s.ground_mist=s.battle_marks=s.projectile_feedback="on";
+}
+int matching_enhancement_level(const gdl::PcSettings &s){
+    for(int level=0;level<enhancement_levels;++level){
+        gdl::PcSettings probe=s;apply_enhancement_level(probe,level);
+        if(probe==s)return level;
+    }
+    return -1;
+}
+// ---- Options extras (agent options_extras, 2026-11-26): which options each tab shows, for Revert tab and Restore
+// defaults for this tab (pc_menu_copy_tab). Every keyed row of a tab is covered (tests/pc_menu_layout_tests.cpp checks it),
+// with the companions that row's control sets.
+void copy_preview_fields(gdl::PcSettings &to,const gdl::PcSettings &from);
+bool copy_tab_fields(gdl::PcSettings &to,const gdl::PcSettings &from,int tab){
+    switch(tab){
+    case 0: // General: screen, interface, accessibility
+        to.window_mode=from.window_mode;to.width=from.width;to.height=from.height;to.fullscreen_refresh=from.fullscreen_refresh;
+        to.widescreen=from.widescreen;to.aspect_ratio=from.aspect_ratio;to.ambient_light=from.ambient_light;to.vsync=from.vsync;
+        to.render_cap=from.render_cap;to.gamma=from.gamma;to.hdr=from.hdr;to.hdr_peak=from.hdr_peak;to.hdr_paper_white=from.hdr_paper_white;
+        to.ui_scale=from.ui_scale;to.show_performance=from.show_performance;to.pause_unfocused=from.pause_unfocused;to.skip_boot=from.skip_boot;to.update_check=from.update_check;
+        to.console_saves=from.console_saves;to.free_play=from.free_play;to.health_gold_cost=from.health_gold_cost;
+        to.continue_countdown=from.continue_countdown;to.skip_code_entry=from.skip_code_entry;
+        to.colour_assist=from.colour_assist;to.hud_opacity=from.hud_opacity;to.menu_high_contrast=from.menu_high_contrast;
+        return true;
+    case 1: // Enhancements: the preset's options, upscaling and frame rate, HUD style, CRT look
+        for(const auto &option:gdl::graphics_options())to.*option.member=from.*option.member;
+        {const std::string assist=to.colour_assist;const unsigned opacity=to.hud_opacity;
+         copy_preview_fields(to,from);to.colour_assist=assist;to.hud_opacity=opacity;}
+        to.aa_mode=from.aa_mode;to.interpolation=from.interpolation;to.frame_generation=from.frame_generation;
+        to.low_latency=from.low_latency;to.scene_source=from.scene_source;to.preset=from.preset;
+        return true;
+    case 2: // Audio
+        to.volume=from.volume;to.audio_boost_db=from.audio_boost_db;to.audio_device=from.audio_device;
+        to.audio_spatial=from.audio_spatial;to.audio_dynamics=from.audio_dynamics;to.audio_reverb=from.audio_reverb;
+        to.audio_sound_design=from.audio_sound_design;
+        to.audio_resampler=from.audio_resampler;
+        to.audio_music=from.audio_music;to.audio_voice=from.audio_voice;to.audio_ducking=from.audio_ducking;
+        return true;
+    case 3: // Controls: every player, bindings, cabinet switches, prompts
+        to.gamepad_devices=from.gamepad_devices;to.analog_deadzone=from.analog_deadzone;to.smooth_analog=from.smooth_analog;
+        to.rumble=from.rumble;to.rumble_strength=from.rumble_strength;to.hold_to_attack=from.hold_to_attack;
+        to.hold_to_attack_rate=from.hold_to_attack_rate;to.keys=from.keys;to.gamepad_bindings=from.gamepad_bindings;
+        to.operator_keys=from.operator_keys;to.operator_pad=from.operator_pad;to.axis_deadzone=from.axis_deadzone;
+        to.stick_sensitivity=from.stick_sensitivity;to.joystick_mode=from.joystick_mode;
+        to.glyph_style=from.glyph_style;to.start_opens_pause=from.start_opens_pause;
+        return true;
+    default:return false;
+    }
+}
+int g_tab=0;
+std::function<bool(const std::string&,float)> &gallery_hook(){static std::function<bool(const std::string&,float)> hook;return hook;}
+constexpr unsigned operator_player=4;
+gdl::PcMenuHostInfo &host_info(){static gdl::PcMenuHostInfo info;return info;}
+std::atomic<unsigned> operator_inputs{0};
+constexpr const char *actions[]={"Up","Down","Left","Right","Fight","Magic","Turbo","Start","Coin"};
+constexpr int trigger_threshold=16000;
+float available_width(){return std::max(40.0f,ImGui::GetContentRegionAvail().x/ui::scale());}
+void words(const std::string &text,ImU32 color,float size=ui::size::kBody){
+    ui::text(text.c_str(),ui::Font::Regular,size,color,ImGui::GetContentRegionAvail().x);
+}
+
+// ---- Synced companion settings for consolidated enhancement controls.
+void sync_companions(gdl::PcSettings &s,const std::string &key){
+    if(key=="material_model"){
+        const bool pbr=s.material_model=="pbr";
+        s.material_remaster=pbr;
+        s.pbr_texture_detail=pbr?"derived":"original";
+        s.material_maps=pbr?"high":"standard";
+        s.transparent_surfaces=pbr?"enhanced":"original";
+    }else if(key=="sky_quality"){
+        s.realm_atmosphere=s.sky_quality!="off"?"on":"off";
+        s.ground_mist=s.sky_quality=="ultra"?"on":"off";
+    }else if(key=="damage_reactions"){
+        s.projectile_feedback=s.damage_reactions;
+    }else if(key=="decals"){
+        s.battle_marks=s.decals!="off"?"on":"off";
+    }else if(key=="widescreen"){
+        if(s.widescreen&&s.aspect_ratio=="4:3")s.aspect_ratio="auto";
+    }else if(key=="crt_preset"){
+        if(s.crt_preset!="off"&&s.scene_source)s.crt_source="high_res";
+    }
+}
+
+// ---- When a change takes effect (pc_menu_apply_timing; audited 2026-11-26, agent options_nextgen).
+// Every table option (graphics_options.h) is re-read by the scene renderer through scene_source_apply on Apply (a change
+// recreates it; the paused capture is drawn again with the new renderer, which builds its textures itself), anisotropy
+// (GDL_SCENE_ANISO), the CRT look (presenter stage) and the HUD style (request_hud) likewise. Display mode rows ask to keep
+// or revert. A catalogue note that says "next start" (skip_boot, renderer, joystick_mode) marks what is read once.
+const char *apply_timing_of(const std::string &key){
+    if(key=="window_mode"||key=="resolution"||key=="width"||key=="height"||key=="fullscreen_refresh")return "confirm";
+    if(key=="ui_scale"||key=="menu_high_contrast")return "instant";
+    if(key=="colour_assist"||key=="hud_opacity")return "preview";   // presenter options (options extras)
+    if(const auto *option=gdl::graphics_option(key.c_str())){
+        if(option->apply==gdl::OptionApply::Restart)return "restart";
+        return gdl::graphics_previews_paused(*option)?"preview":"play";
+    }
+    if(key=="anisotropy"||key=="crt_preset"||key=="hud_style")return "preview";
+    if(const auto *info=gdl::setting_info(key);info&&info->note&&std::strstr(info->note,"next start"))return "restart";
+    return "apply";
+}
+// What a preview sends: the saved settings with every option the scene renderer and the presenter's CRT / HUD stages
+// re-read taken from the draft (the table options, their companions set by the preset and consolidated rows, filtering,
+// CRT look and HUD style). Everything else (display mode, upscaler, frame generation, audio, controls) stays as saved.
+void copy_preview_fields(gdl::PcSettings &to,const gdl::PcSettings &from){
+    for(const auto &option:gdl::graphics_options())if(option.apply==gdl::OptionApply::Live)to.*option.member=from.*option.member;
+    to.anisotropy=from.anisotropy;
+    to.material_remaster=from.material_remaster;to.pbr_texture_detail=from.pbr_texture_detail;to.material_maps=from.material_maps;
+    to.transparent_surfaces=from.transparent_surfaces;to.realm_atmosphere=from.realm_atmosphere;to.ground_mist=from.ground_mist;
+    to.projectile_feedback=from.projectile_feedback;to.battle_marks=from.battle_marks;to.floor_arrows=from.floor_arrows;
+    to.rt_world_geometry=from.rt_world_geometry;to.rt_shadow_lights=from.rt_shadow_lights;to.delit_albedo=from.delit_albedo;
+    to.crt_preset=from.crt_preset;to.crt_source=from.crt_source;to.hud_style=from.hud_style;
+    to.colour_assist=from.colour_assist;to.hud_opacity=from.hud_opacity;
+}
+
+#define GDL_MENU_FIELDS(X) \
+    X("smooth_analog",smooth_analog) X("cheat_unlock_characters",cheat_unlock_characters) \
+    X("console_saves",console_saves) X("free_play",free_play) X("health_gold_cost",health_gold_cost) X("continue_countdown",continue_countdown) X("skip_code_entry",skip_code_entry) \
+    X("window_mode",window_mode) X("fullscreen_refresh",fullscreen_refresh) \
+    X("ui_scale",ui_scale) X("show_performance",show_performance) X("pause_unfocused",pause_unfocused) X("skip_boot",skip_boot) X("update_check",update_check) X("volume",volume) \
+    X("audio_boost_db",audio_boost_db) X("widescreen",widescreen) X("ambient_light",ambient_light) \
+    X("hud_style",hud_style) X("renderer",renderer) X("internal_scale",internal_scale) \
+    X("scene_source",scene_source) X("anisotropy",anisotropy) \
+    X("gamma",gamma) X("aa_mode",aa_mode) X("interpolation",interpolation) \
+    X("frame_generation",frame_generation) X("low_latency",low_latency) X("vsync",vsync) \
+    X("vrr",vrr) X("render_cap",render_cap) X("crt_preset",crt_preset) \
+    X("hdr",hdr) X("hdr_paper_white",hdr_paper_white) X("hdr_peak",hdr_peak) X("start_opens_pause",start_opens_pause) \
+    X("glyph_style",glyph_style) X("rumble_strength",rumble_strength) X("audio_device",audio_device) \
+    X("audio_dynamics",audio_dynamics) X("audio_spatial",audio_spatial) X("audio_reverb",audio_reverb) X("audio_sound_design",audio_sound_design) \
+    X("audio_music",audio_music) X("audio_voice",audio_voice) X("audio_ducking",audio_ducking) \
+    X("ray_traced_lighting",ray_traced_lighting) X("ray_traced_gi",ray_traced_gi) X("draw_distance",draw_distance) \
+    X("motion_blur",motion_blur) X("gpu_fx",gpu_fx) X("decals",decals) X("path_tracing",path_tracing) \
+    X("special_fx",special_fx) X("special_fx_flash",special_fx_flash) X("special_fx_distortion",special_fx_distortion) X("reduced_motion",reduced_motion) \
+    X("contact_shadows",contact_shadows) X("parallax_relief",parallax_relief) X("water_quality",water_quality) \
+    X("volumetric_lighting",volumetric_lighting) X("scene_depth_of_field",scene_depth_of_field) X("title_cinematic_camera",title_cinematic_camera) \
+    X("keep_hero_weapon",keep_hero_weapon) X("summoning_effects",summoning_effects) X("dismemberment",dismemberment) X("damage_reactions",damage_reactions) \
+    X("death_spectacle",death_spectacle) X("living_dungeons",living_dungeons) X("particle_quality",particle_quality) \
+    X("material_model",material_model) X("environment_lighting",environment_lighting) X("sky_quality",sky_quality) \
+    X("geometry_detail",geometry_detail) X("character_shading",character_shading) X("pickup_models",pickup_models) X("select_3d_models",select_3d_models) /* select3d */ \
+    X("hd_world_textures",hd_world_textures) X("hd_hud_textures",hd_hud_textures) X("hd_movies",hd_movies) X("gore",gore) \
+    X("colour_assist",colour_assist) X("hud_opacity",hud_opacity) X("menu_high_contrast",menu_high_contrast)
+#define GDL_MENU_PLAYER_FIELDS(X) \
+    X("p.device",gamepad_devices) X("p.threshold",analog_deadzone) X("p.hold",hold_to_attack) X("p.hold_rate",hold_to_attack_rate) \
+    X("p.rumble",rumble)
+
+std::string shown(const std::string &v){return v.empty()?std::string("(empty)"):v;}
+std::string shown(bool v){return v?"on":"off";}
+std::string shown(unsigned v){return std::to_string(v);}
+std::string shown(int v){return std::to_string(v);}
+std::string shown(float v){char text[32];std::snprintf(text,sizeof(text),"%.3g",double(v));return text;}
+
+std::string row_value(const gdl::PcSettings &s,const std::string &key,int player){
+#define GDL_VALUE(name,field) if(key==name)return shown(s.field);
+    GDL_MENU_FIELDS(GDL_VALUE)
+#undef GDL_VALUE
+#define GDL_PLAYER_VALUE(name,field) if(key==name)return shown(s.field[size_t(std::clamp(player,0,3))]);
+    GDL_MENU_PLAYER_FIELDS(GDL_PLAYER_VALUE)
+#undef GDL_PLAYER_VALUE
+    if(key=="resolution")return std::to_string(s.width)+" x "+std::to_string(s.height);
+    return {};
+}
+
+void row_reset(gdl::PcSettings &s,const std::string &key,int player){
+    const gdl::PcSettings d;
+#define GDL_RESET(name,field) if(key==name){s.field=d.field;sync_companions(s,key);return;}
+    GDL_MENU_FIELDS(GDL_RESET)
+#undef GDL_RESET
+#define GDL_PLAYER_RESET(name,field) if(key==name){const size_t p=size_t(std::clamp(player,0,3));s.field[p]=d.field[p];return;}
+    GDL_MENU_PLAYER_FIELDS(GDL_PLAYER_RESET)
+#undef GDL_PLAYER_RESET
+    if(key=="resolution"){s.width=d.width;s.height=d.height;}
+}
+
+const char *row_effect(const std::string &key){
+    static const std::pair<const char*,const char*> effects[]={
+        {"aa_mode","DLSS, FSR and XeSS boost FPS; MSAA and DLAA smooth edges at native resolution."},
+        {"interpolation","Renders smooth intermediate 3D frames up to your monitor's refresh rate."},
+        {"frame_generation","Multiplies displayed frame rate; automatically disabled in menus and pause."},
+        {"low_latency","Reduces input latency on NVIDIA GPUs."},
+        {"vsync","Prevents tearing; turn off on G-SYNC / FreeSync monitors for lowest latency."},
+        {"render_cap","Limits presented FPS to save power without changing game logic speed."},
+        {"anisotropy","GPU anisotropic filtering costs virtually nothing on modern graphics cards."},
+        {"hdr","Requires an HDR monitor with Windows HDR enabled."},
+        {"window_mode","Borderless switches apps instantly; Exclusive fullscreen can lower latency."},
+    };
+    for(const auto &effect:effects)if(key==effect.first)return effect.second;
+    return "";
+}
+
+void log_row(const char *key,const char *label,bool usable){
+    static const char *path=std::getenv("GDL_MENU_ROWS_LOG");
+    if(!path||!*path)return;
+    static std::unordered_map<std::string,bool> seen;
+    const char *tab=tab_names[std::clamp(g_tab,0,int(tab_count)-1)];
+    const std::string id=std::string(key?key:"-")+"\t"+label+"\t"+tab;
+    static std::unordered_map<std::string,int> frame_of;
+    const int frame=ImGui::GetCurrentContext()?ImGui::GetFrameCount():0;
+    auto &last=frame_of[id];
+    if(last==frame&&frame!=0)if(FILE *f=std::fopen(path,"ab")){std::fprintf(f,"!duplicate\t%s\t0\t%s\n",label,tab);std::fclose(f);}
+    last=frame;
+    if(seen.count(id))return;
+    seen[id]=true;
+    if(FILE *f=std::fopen(path,"ab")){std::fprintf(f,"%s\t%s\t%d\t%s\n",key?key:"-",label,usable?1:0,tab);std::fclose(f);}
+}
+
+struct RowInfo {
+    std::string key,label,text;
+    int player=0;
+    bool usable=true,changed=false,non_default=false;
+    std::string value,default_value;
+    gdl::GpuCost cost=gdl::GpuCost::None;
+    const char *timing="";  // apply_timing_of(key); empty for rows without a setting (buttons)
+};
+// Labels of the keyed rows drawn so far (the note after Apply names the options that wait for the next start).
+std::unordered_map<std::string,std::string> &row_labels(){static std::unordered_map<std::string,std::string> labels;return labels;}
+bool &restart_tags_enabled(){static bool on=true;return on;}
+
+gdl::GpuCost hand_drawn_cost(const std::string &key,const gdl::PcSettings &s){
+    using gdl::GpuCost;
+    if(key=="aa_mode"){
+        if(s.aa_mode=="msaa2")return GpuCost::Low;
+        if(s.aa_mode=="msaa4"||s.aa_mode=="dlaa")return GpuCost::Medium;
+        if(s.aa_mode=="msaa8")return GpuCost::High;
+        return GpuCost::None;
+    }
+    if(key=="frame_generation")return s.frame_generation=="off"?GpuCost::None:GpuCost::Low;
+    if(key=="interpolation")return s.interpolation?GpuCost::Low:GpuCost::None;
+    if(key=="anisotropy")return s.anisotropy>=8?GpuCost::Low:GpuCost::None;
+    if(key=="crt_preset")return s.crt_preset=="off"?GpuCost::None:(s.crt_preset=="arcade_cabinet"||s.crt_preset=="royale"||s.crt_preset=="kurozumi"||s.crt_preset=="guest"||s.crt_preset=="guest_hd")?GpuCost::Medium:GpuCost::Low;
+    return GpuCost::None;
+}
+
+struct Rows {
+    const gdl::PcSettings *draft=nullptr,*saved=nullptr;
+    int player=0;
+    std::vector<std::string> keys;
+    RowInfo focus,hover;
+    bool have_focus=false,have_hover=false;
+    float focus_top=0,focus_bottom=-1;
+    float next_top=0,next_bottom=-1;
+    ImGuiID focus_window=0,next_window=0;
+    bool focus_first=false;
+};
+Rows &rows(){static Rows value;return value;}
+
+const char *current_tab_name(){return tab_names[std::clamp(g_tab,0,int(tab_count)-1)];}
+void nav_log(char kind,const std::string &label){
+    static const char *path=std::getenv("GDL_UI_NAV_LOG");
+    if(!path||!*path)return;
+    static std::unordered_map<std::string,bool> seen;
+    const std::string line=std::string(1,kind)+"\t"+current_tab_name()+"\t"+label;
+    if(seen.count(line))return;
+    seen[line]=true;
+    if(FILE *f=std::fopen(path,"ab")){std::fprintf(f,"%s\n",line.c_str());std::fclose(f);}
+}
+
+void section(const char *title){
+    const auto &p=ui::palette();
+    ui::gap(10);
+    gdl::ui_layout::Hideable hide;hide.begin();
+    const ImVec2 at=ImGui::GetCursorScreenPos();
+    const float width=ImGui::GetContentRegionAvail().x;
+    std::string upper=title;for(auto &ch:upper)ch=char(std::toupper(static_cast<unsigned char>(ch)));
+    const ImVec2 e=gdl::ui_layout::text(ImGui::GetWindowDrawList(),"body",std::string("section:")+title,at,upper,ui::Font::Semibold,ui::size::kDetail,p.accent,width);
+    ImGui::GetWindowDrawList()->AddLine(ImVec2(at.x+e.x+ui::px(12),at.y+e.y*0.55f),ImVec2(at.x+width,at.y+e.y*0.55f),ui::fade(p.accent,0.25f),std::max(1.0f,ui::scale()));
+    ImGui::Dummy(ImVec2(width,e.y));
+    hide.end(at.y,at.y+e.y,std::string("section:")+title);
+    ui::gap(3);
+}
+
+void note(const std::string &text,ImU32 color){
+    gdl::ui_layout::Hideable hide;hide.begin();
+    const ImVec2 at=ImGui::GetCursorScreenPos();
+    const float width=ImGui::GetContentRegionAvail().x;
+    const ImVec2 e=ui::text_size(text.c_str(),ui::Font::Regular,ui::size::kDetail,width);
+    ui::text(text.c_str(),ui::Font::Regular,ui::size::kDetail,color,width);
+    gdl::ui_layout::item("body","note:"+text.substr(0,24),ImRect(at,at+ImVec2(std::min(e.x,width),e.y)),std::min(e.x,width),width);
+    hide.end(at.y,at.y+e.y,"note:"+text.substr(0,24));
+    ui::gap(6);
+}
+
+template<class Control>
+void row(const char *label,const char *description,Control control,const char *key=nullptr,bool usable=true){
+    log_row(key,label,usable);
+    auto &r=rows();
+    const auto &p=ui::palette();
+    ImGui::PushID(label);
+    gdl::ui_layout::Hideable hide;hide.begin();
+    ImGuiWindow *window=ImGui::GetCurrentWindow();
+    const float top=ImGui::GetCursorPosY();
+    const ImVec2 screen_top=ImGui::GetCursorScreenPos();
+    RowInfo info;info.label=label;info.text=description?description:"";info.player=r.player;info.usable=usable;
+    if(key&&r.draft&&r.saved){
+        info.key=key;info.value=row_value(*r.draft,key,r.player);
+        info.changed=info.value!=row_value(*r.saved,key,r.player);
+        info.default_value=row_value(gdl::PcSettings{},key,r.player);
+        info.non_default=info.value!=info.default_value;
+        if(usable)r.keys.push_back(key);
+        info.timing=apply_timing_of(key);
+        row_labels()[key]=label;
+        if(const auto *option=gdl::graphics_option(key))info.cost=gdl::graphics_cost(*option,*r.draft);
+        else info.cost=hand_drawn_cost(key,*r.draft);
+    }
+    const float width=ImGui::GetContentRegionAvail().x;
+    if(r.focus_bottom>r.focus_top&&r.focus_window==window->ID&&std::fabs(r.focus_top-top)<0.5f)
+        gdl::ui_layout::focus_bar(window->DrawList,ImRect(ImVec2(screen_top.x-ui::px(10),screen_top.y),ImVec2(screen_top.x+width+ui::px(4),screen_top.y+(r.focus_bottom-r.focus_top))),ui::scale());
+    const float gutter=ui::px(14),pad=ui::px(3);
+    const float label_w=std::floor(width*0.46f)-gutter,control_x=std::floor(width*0.48f),control_w=width-control_x;
+    ImGui::SetCursorScreenPos(ImVec2(screen_top.x+control_x,screen_top.y+pad));
+    ImGui::BeginGroup();
+    control(control_w/ui::scale());
+    const bool operable=usable&&!(GImGui->LastItemData.ItemFlags&ImGuiItemFlags_Disabled);
+    if(r.focus_first&&operable&&GImGui->LastItemData.ID){ImGui::SetFocusID(GImGui->LastItemData.ID,window);GImGui->NavCursorVisible=true;r.focus_first=false;}
+    ImGui::EndGroup();
+    if(operable)nav_log('D',label);
+    const bool control_focused=ImGui::IsItemFocused()||ImGui::IsItemActive();
+    gdl::ui_layout::last_item("body",std::string("control:")+label);
+    const ImRect control_rect(ImGui::GetItemRectMin(),ImGui::GetItemRectMax());
+    const float first_line=control_rect.GetHeight()<=ui::px(40)?control_rect.GetHeight():ui::px(36);
+    {
+        const ImVec2 e=ui::text_size(label,ui::Font::Semibold,ui::size::kBody);
+        const float mid=control_rect.GetHeight()>1?control_rect.Min.y+first_line*0.5f:screen_top.y+pad+ui::px(11);
+        const ImVec2 at(screen_top.x+gutter,std::round(mid-e.y*0.5f));
+        if(info.changed)theme::gem(window->DrawList,ImVec2(screen_top.x+ui::px(4),at.y+e.y*0.5f),ui::px(4.5f),p.accent);
+        gdl::ui_layout::text(window->DrawList,"body",std::string("label:")+label,at,label,ui::Font::Semibold,ui::size::kBody,
+            usable?(info.changed?p.accent:p.text):ui::fade(p.text,0.45f),label_w);
+        // Right end of the label column: the GPU cost as three small gems (1 Low, 2 Medium, 3 High; nothing when free) and,
+        // left of it, a "Restart" tag on options that wait for the next start. Each is left out when the label needs the room.
+        float right=screen_top.x+std::floor(width*0.47f)-ui::px(6);
+        const float min_left=at.x+e.x+ui::px(12);
+        if(info.cost!=gdl::GpuCost::None&&usable){
+            const float r=std::max(2.5f,ui::px(4.2f)),step=std::round(r*2.6f),w=step*2+r*2;
+            if(right-w>=min_left){
+                const float cy=std::round(mid);
+                const int filled=int(info.cost);
+                for(int i=0;i<3;++i){
+                    const ImVec2 c(right-w+r+step*float(i),cy);
+                    if(i<filled)theme::gem(window->DrawList,c,r,ui::fade(p.accent,0.9f));
+                    else{
+                        const ImVec2 q[4]={c+ImVec2(0,-r),c+ImVec2(r*0.8f,0),c+ImVec2(0,r),c+ImVec2(-r*0.8f,0)};
+                        window->DrawList->AddPolyline(q,4,ui::fade(p.tertiary,0.55f),std::max(1.0f,r*0.28f),ImDrawFlags_Closed);
+                    }
+                }
+                gdl::ui_layout::item("body",std::string("cost:")+label,ImRect(ImVec2(right-w,cy-r),ImVec2(right,cy+r)));
+                right-=w+ui::px(10);
+            }
+        }
+        if(usable&&restart_tags_enabled()&&std::strcmp(info.timing,"restart")==0){
+            const char *tag="Restart";
+            const ImVec2 te=ui::text_size(tag,ui::Font::Regular,ui::size::kDetail);
+            const float padx=ui::px(6),h=std::round(te.y+ui::px(3)),w=te.x+padx*2;
+            if(right-w>=min_left){
+                const ImVec2 a(std::round(right-w),std::round(mid-h*0.5f)),b(std::round(right),std::round(mid+h*0.5f));
+                window->DrawList->AddRectFilled(a,b,ui::fade(p.tertiary,0.10f),h*0.5f);
+                window->DrawList->AddRect(a,b,ui::fade(p.tertiary,0.55f),h*0.5f,std::max(1.0f,ui::scale()));
+                gdl::ui_layout::text(window->DrawList,"body",std::string("restart:")+label,ImVec2(a.x+padx,std::round(mid-te.y*0.5f)),tag,ui::Font::Regular,ui::size::kDetail,p.tertiary);
+            }
+        }
+    }
+    const float bottom_screen=std::max(control_rect.Max.y,screen_top.y+pad+ui::px(22))+pad;
+    ImGui::SetCursorScreenPos(ImVec2(screen_top.x,bottom_screen));
+    ImGui::Dummy(ImVec2(width,0));
+    hide.end(screen_top.y,bottom_screen,std::string("row:")+label);
+    const float bottom=top+(bottom_screen-screen_top.y);
+    ImGuiContext &g=*GImGui;
+    bool here=control_focused;
+    if(!here&&g.NavWindow==window&&g.NavId){
+        const ImRect nav=ImGui::WindowRectRelToAbs(window,window->NavRectRel[0]);
+        const float mid=(nav.Min.y+nav.Max.y)*0.5f;
+        here=mid>=screen_top.y&&mid<screen_top.y+(bottom-top);
+    }
+    if(here){r.focus=info;r.have_focus=true;r.next_top=top;r.next_bottom=bottom;r.next_window=window->ID;if(g.NavCursorVisible)nav_log('V',label);}
+    if(ImGui::IsWindowHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem)&&ImGui::IsMouseHoveringRect(ImVec2(window->Pos.x,screen_top.y),ImVec2(window->Pos.x+window->Size.x,screen_top.y+(bottom-top)),false)){
+        r.hover=info;r.have_hover=true;
+    }
+    // Diagnostic (headless captures of the help strip, docs/option_previews.md): GDL_MENU_HELP_KEY=KEY shows that row's help
+    // as if the pointer were over it.
+    if(static const char *const help_key=std::getenv("GDL_MENU_HELP_KEY");help_key&&key&&std::strcmp(help_key,key)==0){r.hover=r.focus=info;r.have_hover=r.have_focus=true;}
+    ImGui::PopID();
+}
+
+template<class Control>
+void field(float width,Control control){
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding,ImVec2(ui::px(10),ui::px(6)));
+    ImGui::PushStyleColor(ImGuiCol_FrameBg,ui::palette().control);
+    ImGui::PushStyleColor(ImGuiCol_FrameBgHovered,ui::palette().control_hover);
+    ImGui::PushStyleColor(ImGuiCol_FrameBgActive,ui::palette().control_active);
+    ImGui::PushStyleColor(ImGuiCol_SliderGrab,ui::palette().primary);
+    ImGui::PushStyleColor(ImGuiCol_SliderGrabActive,ui::palette().primary_hover);
+    ImGui::SetNextItemWidth(ui::px(width));control();
+    ImGui::PopStyleColor(5);ImGui::PopStyleVar();
+}
+
+template<class Control>
+void dimmed(bool dim,Control control){
+    ImDrawList *list=ImGui::GetWindowDrawList();const int first=list->VtxBuffer.Size;
+    ImGui::BeginDisabled(dim);control();ImGui::EndDisabled();
+    if(!dim)return;
+    for(int i=first;i<list->VtxBuffer.Size;++i){
+        ImU32 &color=list->VtxBuffer[i].col;
+        const ImU32 alpha=((color>>IM_COL32_A_SHIFT)&0xffu)*45u/100u;
+        color=(color&~IM_COL32_A_MASK)|(alpha<<IM_COL32_A_SHIFT);
+    }
+}
+
+template<class Control>
+void setting_row(const char *key,const char *label,const char *description,Control control,const std::string &blocked={}){
+    const auto *info=gdl::setting_info(key);
+    const bool stored=info&&info->status==gdl::SettingStatus::Stored;
+    if(stored&&!std::getenv("GDL_MENU_SHOW_HIDDEN"))return;
+    std::string text=description?description:"";
+    if(stored)text=std::string("Not available yet: ")+info->note+".";
+    else if(!blocked.empty())text=std::string("Not available: ")+blocked+".";
+    else if(std::strcmp(apply_timing_of(key),"restart")==0)text+=std::string(text.empty()?"":" ")+"Takes effect at the next start of the game.";
+    row(label,text.c_str(),[&](float width){dimmed(stored||!blocked.empty(),[&]{control(width);});},key,!stored&&blocked.empty());
+}
+
+int index_of(const std::vector<const char*> &values,const std::string &value){
+    for(size_t i=0;i<values.size();++i)if(value==values[i])return int(i);
+    return 0;
+}
+
+bool choice(const char *id,const std::vector<const char*> &values,const std::vector<std::string> &names,std::string &value,float width){
+    int index=index_of(values,value);
+    if(!ui::dropdown(id,names,index,width))return false;
+    value=values[size_t(index)];return true;
+}
+
+bool has_dll(const gdl::PcMenuHostInfo &info,const char *name){
+    return std::any_of(info.runtime_dlls.begin(),info.runtime_dlls.end(),[&](const std::string &file){
+        if(file.size()!=std::strlen(name))return false;
+        for(size_t i=0;i<file.size();++i)if(std::tolower(static_cast<unsigned char>(file[i]))!=std::tolower(static_cast<unsigned char>(name[i])))return false;
+        return true;
+    });
+}
+
+bool escape_event(const SDL_Event &event){
+    return (event.type==SDL_EVENT_KEY_DOWN&&!event.key.repeat&&(event.key.scancode==SDL_SCANCODE_ESCAPE||event.key.scancode==SDL_SCANCODE_F1))||
+        (event.type==SDL_EVENT_GAMEPAD_BUTTON_DOWN&&event.gbutton.button==SDL_GAMEPAD_BUTTON_GUIDE)||gdl::is_menu_chord(event);
+}
+
+theme::Pad pad_kind(SDL_GamepadType type){
+    switch(type){
+    case SDL_GAMEPAD_TYPE_PS3:case SDL_GAMEPAD_TYPE_PS4:case SDL_GAMEPAD_TYPE_PS5:return theme::Pad::PlayStation;
+    case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_PRO:case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_LEFT:
+    case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_RIGHT:case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_PAIR:return theme::Pad::Nintendo;
+    case SDL_GAMEPAD_TYPE_XBOX360:case SDL_GAMEPAD_TYPE_XBOXONE:return theme::Pad::Xbox;
+    default:return theme::Pad::Generic;
+    }
+}
+}
+
+namespace gdl {
+bool is_menu_chord(const SDL_Event &event){
+    if(event.type!=SDL_EVENT_GAMEPAD_BUTTON_DOWN)return false;
+    const auto button=event.gbutton.button;
+    if(button!=SDL_GAMEPAD_BUTTON_LEFT_STICK&&button!=SDL_GAMEPAD_BUTTON_RIGHT_STICK)return false;
+    SDL_Gamepad *pad=SDL_GetGamepadFromID(event.gbutton.which);
+    return pad&&SDL_GetGamepadButton(pad,button==SDL_GAMEPAD_BUTTON_LEFT_STICK?SDL_GAMEPAD_BUTTON_RIGHT_STICK:SDL_GAMEPAD_BUTTON_LEFT_STICK);
+}
+
+struct PcMenu::Impl {
+    enum class BindingDialog { None,Choose,Waiting };
+    PcMenuCallbacks host;
+    SettingsTransaction transaction;
+    bool opened=false,request_focus=false;
+    int page=0,player=0;
+    BindingDialog binding_dialog=BindingDialog::None;
+    unsigned binding_player=0,binding_action=0;
+    bool binding_gamepad=false,open_binding_popup=false;
+    uint32_t capture_instance=0;
+    std::unordered_map<uint32_t,std::array<bool,2>> trigger_armed;
+    std::vector<MenuGamepad> devices;
+    std::string feedback,error;
+    float previous_volume=1.0f;
+    std::array<ImGuiID,tab_count> page_focus{};
+    ImGuiWindow *content_window=nullptr;
+    bool focus_content=false,nav_in_content=false,busy_last=false;
+    int shown_page=-1,open_frames=0;
+    bool open_on_page=false;
+    RowInfo last_focus;bool last_focus_valid=false;
+    bool gamepad_last=false;
+    theme::Pad pad_style=theme::Pad::Xbox;
+
+    // ======== Live preview, before / after compare and the performance readout (2026-11-26, agent options_nextgen) ========
+    // The host shows `previewed` on the paused scene (nullopt: the saved settings). The target is the saved settings with
+    // the draft's preview-class options (pc_menu_preview_settings), or the highlighted entry of an open list after it has
+    // been highlighted for a moment, or the saved settings while Before is held. Back, Revert and closing return to the
+    // saved settings; Apply hands the scene over to the applied settings.
+    enum class Peek { None,Before,After };
+    Peek peek=Peek::None;
+    bool preview_failed=false;
+    std::optional<PcSettings> previewed,highlight;
+    std::string highlight_key;double highlight_since=0,preview_sent_at=-10;
+    bool highlight_seen=false;
+    MenuPerformance perf;bool perf_valid=false;double perf_at=-10;
+    std::string restart_note;
+    // Diagnostics for headless pictures of the in-game states (docs: build receipts only): GDL_MENU_TEST_SCENE=FILE.ppm draws
+    // that picture as the paused game behind the menu and makes the menu behave as in a game session (previews go nowhere);
+    // GDL_MENU_TEST_PERF="play_fps=..;play_ms=..;ms=..;hz=..;w=..;h=..;vram_gb=..;budget_gb=..;gpu=NAME" stands in for the host's
+    // measurements; GDL_MENU_TEST_PEEK=before|after holds the compare.
+    ImTextureData *test_scene=nullptr;bool test_scene_tried=false;
+    static const char *test_env(const char *name){const char *v=std::getenv(name);return v&&*v?v:nullptr;}
+    bool scene_behind()const{return host_info().game_session||test_scene;}
+    // The fullscreen live preview on the paused game (and its Before / After compare) was removed 2026-11-29: recreating the
+    // renderer while options changed crashed the game. Options now take effect only with Apply.
+    bool can_preview()const{return false;}
+    void load_test_scene(){
+        if(test_scene_tried)return;
+        test_scene_tried=true;
+        const char *path=test_env("GDL_MENU_TEST_SCENE");
+        if(!path)return;
+        std::ifstream in(std::filesystem::u8path(path),std::ios::binary);
+        std::string magic;int w=0,h=0,maxv=0;
+        in>>magic>>w>>h>>maxv;in.get();
+        if(!in||magic!="P6"||w<=0||h<=0||w>8192||h>8192||maxv!=255){std::cout<<"GDL_MENU_TEST_SCENE: not a binary PPM: "<<path<<std::endl;return;}
+        std::vector<unsigned char> rgb(size_t(w)*size_t(h)*3);
+        in.read(reinterpret_cast<char*>(rgb.data()),std::streamsize(rgb.size()));
+        if(!in){std::cout<<"GDL_MENU_TEST_SCENE: short file: "<<path<<std::endl;return;}
+        auto *tex=new ImTextureData();
+        tex->Create(ImTextureFormat_RGBA32,w,h);
+        unsigned char *px=static_cast<unsigned char*>(tex->GetPixels());
+        for(size_t i=0;i<size_t(w)*size_t(h);++i){px[i*4]=rgb[i*3];px[i*4+1]=rgb[i*3+1];px[i*4+2]=rgb[i*3+2];px[i*4+3]=255;}
+        tex->UseColors=true;
+        ImGui::RegisterUserTexture(tex);
+        test_scene=tex;
+    }
+    void draw_test_scene(ImDrawList *bg,ImVec2 display){
+        if(!test_scene)return;
+        // Cover the window, keeping the picture's shape (as the game fills a widescreen window).
+        const float sw=float(test_scene->Width),sh=float(test_scene->Height);
+        const float k=std::max(display.x/sw,display.y/sh);
+        const ImVec2 size(sw*k,sh*k),a((display.x-size.x)*0.5f,(display.y-size.y)*0.5f);
+        bg->AddImage(test_scene->GetTexRef(),a,a+size);
+    }
+    void read_performance(){
+        if(ImGui::GetTime()-perf_at<0.5)return;
+        perf_at=ImGui::GetTime();
+        if(const char *spec=test_env("GDL_MENU_TEST_PERF")){
+            MenuPerformance t;std::stringstream in(spec);std::string item;
+            while(std::getline(in,item,';')){
+                const auto eq=item.find('=');if(eq==std::string::npos)continue;
+                const std::string k=item.substr(0,eq),v=item.substr(eq+1);const double x=std::atof(v.c_str());
+                if(k=="play_fps")t.play_fps=x;else if(k=="play_ms")t.play_scene_gpu_ms=x;else if(k=="ms")t.scene_gpu_ms=x;
+                else if(k=="hz")t.refresh_hz=x;else if(k=="w")t.output_width=uint32_t(x);else if(k=="h")t.output_height=uint32_t(x);
+                else if(k=="vram_gb")t.vram_used=uint64_t(x*1073741824.0);else if(k=="budget_gb")t.vram_budget=uint64_t(x*1073741824.0);
+                else if(k=="gpu")t.gpu_name=v;
+            }
+            perf=t;perf_valid=true;return;
+        }
+        if(!host.performance){perf_valid=false;return;}
+        try{perf=host.performance();perf_valid=true;}catch(const std::exception&){perf_valid=false;}
+    }
+    PcSettings preview_target()const{
+        const auto &saved=transaction.saved();
+        if(peek==Peek::Before)return saved;
+        const bool dwelt=highlight&&ImGui::GetTime()-highlight_since>=0.35;
+        return pc_menu_preview_settings(saved,dwelt?*highlight:transaction.draft());
+    }
+    void send_preview(const PcSettings &target){
+        const bool restoring=target==transaction.saved();
+        if(!preview_failed||restoring){
+            try{
+                if(host.preview)host.preview(target);
+            }catch(const std::exception &e){
+                preview_failed=true;error=std::string("Live preview stopped: ")+e.what();
+            }
+        }
+        preview_sent_at=ImGui::GetTime();
+        if(restoring)previewed.reset();else previewed=target;
+    }
+    void update_preview(){
+        if(quality_run)return;   // options extras: the detection shows its own candidates
+        if(!highlight_seen)highlight.reset();
+        highlight_seen=false;
+        if(!can_preview()){if(previewed)send_preview(transaction.saved());return;}
+        const PcSettings target=preview_target();
+        if(target==(previewed?*previewed:transaction.saved()))return;
+        // A held compare switches at once; edits are sent at most every 0.15 s (the renderer is recreated each time).
+        if(peek==Peek::None&&ImGui::GetTime()-preview_sent_at<0.15)return;
+        send_preview(target);
+    }
+    void end_preview(){if(previewed)send_preview(transaction.saved());highlight.reset();peek=Peek::None;}
+    // The highlighted entry of the open list of the dropdown just drawn (`id`), as a whole draft with it chosen.
+    void note_highlight(const char *id,const std::string &key,const std::function<void(PcSettings&,int)> &choose){
+        const int index=ui::dropdown_highlight(id);
+        if(index<0)return;
+        PcSettings candidate=transaction.draft();
+        choose(candidate,index);
+        if(!highlight||highlight_key!=key||!(*highlight==candidate)){highlight=candidate;highlight_key=key;highlight_since=ImGui::GetTime();}
+        highlight_seen=true;
+    }
+    // Apply & save, then the note on what waits for the next start. A display preview pending confirmation is not
+    // touched; otherwise Apply (or its failed restore) leaves the session on one of the full settings, so no preview remains.
+    SettingsTransaction::Result apply_and_save(){
+        const bool blocked=transaction.requires_revert();
+        // options extras: once the player saves anything, the first-start quality detection never runs on its own
+        if(!blocked&&transaction.changed()&&transaction.draft().quality_source=="default")transaction.draft().quality_source="player";
+        const PcSettings before=transaction.saved();
+        const auto result=transaction.apply_and_save();
+        if(blocked)return result;
+        previewed.reset();highlight.reset();
+        if(result==SettingsTransaction::Result::Saved||result==SettingsTransaction::Result::Confirm){
+            std::string names;
+#define GDL_RESTART(name,field) if(std::strcmp(apply_timing_of(name),"restart")==0&&!(before.field==transaction.draft().field)){ \
+                const auto found=row_labels().find(name);const auto *info=setting_info(name); \
+                const std::string label=found!=row_labels().end()?found->second:info?std::string(info->label):std::string(name); \
+                names+=(names.empty()?"":", ")+label;}
+            GDL_MENU_FIELDS(GDL_RESTART)
+#undef GDL_RESTART
+            restart_note=names.empty()?std::string():"Next start: "+names;
+        }
+        return result;
+    }
+    // The performance readout under the preset (Enhancements): measured frame rate and GPU time, video memory, and the
+    // estimate for the draft settings against the display's refresh rate, in one recessed stone strip.
+    struct ReadoutLine { std::string id,label,value;ImU32 color;bool wide=false; };
+    void readout_block(const std::vector<ReadoutLine> &lines){
+        const auto &p=ui::palette();
+        ui::gap(2);
+        gdl::ui_layout::Hideable hide;hide.begin();
+        const ImVec2 at=ImGui::GetCursorScreenPos();
+        const float width=ImGui::GetContentRegionAvail().x,gutter=ui::px(14),pad=ui::px(7),gap=ui::px(3);
+        const float control_x=std::floor(width*0.48f),control_w=width-control_x-ui::px(10);
+        const float size=ui::size::kDetail+1.0f;
+        const float line_h=ui::text_size("Ag",ui::Font::Regular,size).y;
+        const float h=pad*2+line_h*float(lines.size())+gap*float(lines.size()>0?lines.size()-1:0);
+        ImDrawList *list=ImGui::GetWindowDrawList();
+        theme::stone_panel(list,ImVec2(at.x+ui::px(4),at.y),ImVec2(at.x+width,at.y+h),4*ui::scale(),false,scene_behind()?0.75f:1.0f);
+        float y=at.y+pad;
+        for(const auto &l:lines){
+            if(!l.wide)gdl::ui_layout::text(list,"body","readout:"+l.id,ImVec2(at.x+gutter,y),l.label,ui::Font::Semibold,size,p.secondary,control_x-gutter*2);
+            const float x=l.wide?at.x+gutter:at.x+control_x+ui::px(2);
+            gdl::ui_layout::text(list,"body","note:readout_"+l.id,ImVec2(x,y),l.value,ui::Font::Regular,size,l.color,l.wide?width-gutter*2:control_w);
+            y+=line_h+gap;
+        }
+        ImGui::Dummy(ImVec2(width,h));
+        hide.end(at.y,at.y+h,"readout");
+        ui::gap(2);
+    }
+    static std::string fixed(double v,int digits){char t[32];std::snprintf(t,sizeof t,"%.*f",digits,v);return t;}
+    void performance_readout(){
+        read_performance();
+        const auto &p=ui::palette();
+        const PcSettings &draft=transaction.draft(),&saved=transaction.saved();
+        const bool session=scene_behind();
+        const bool settled=ImGui::GetTime()-preview_sent_at>0.8||test_env("GDL_MENU_TEST_PERF");
+        std::vector<ReadoutLine> lines;
+        // Measured in play (the saved settings, before the menu paused the game).
+        if(session&&perf_valid&&perf.play_fps>0){
+            std::string v=fixed(perf.play_fps,0)+" FPS";
+            if(perf.play_scene_gpu_ms>0)v+="  \xC2\xB7  3D scene "+fixed(perf.play_scene_gpu_ms,1)+" ms per frame";
+            lines.push_back({"measured","Measured in play",v,p.text});
+        }else lines.push_back({"measured","Measured in play",session?std::string("Not measured yet: play a few seconds, then open the options."):
+                               std::string("Open the options from the game to measure this PC."),p.tertiary});
+        if(session&&perf_valid&&perf.vram_budget>0)
+            lines.push_back({"vram","Video memory",fixed(double(perf.vram_used)/1073741824.0,1)+" GB in use of "+fixed(double(perf.vram_budget)/1073741824.0,1)+" GB available",p.text});
+        // The estimate for the draft. With the whole draft on the paused game (nothing but preview options changed) and the
+        // picture settled, the scene's own GPU time now is the answer. Otherwise this session's measurement of the saved
+        // settings plus the measured cost difference (scaled by this PC's speed when the saved settings cost enough to tell),
+        // or, without a measurement, the RTX 4090 figures alone.
+        uint32_t w=perf_valid?perf.output_width:0,h=perf_valid?perf.output_height:0;
+        uint32_t saved_w=w,saved_h=h;
+        if(!saved_w||!saved_h){saved_w=uint32_t(saved.width);saved_h=uint32_t(saved.height);}
+        if(!w||!h||((draft.width!=saved.width||draft.height!=saved.height)&&draft.window_mode!="borderless")){w=uint32_t(draft.width);h=uint32_t(draft.height);}
+        if(!perf::estimate_covers(draft)){
+            lines.push_back({"estimate","Estimate for these settings","Not estimated with MSAA: there is no measurement of it.",p.tertiary});
+            readout_block(lines);return;
+        }
+        const double model_draft=perf::scene_gpu_ms(draft,double(w)*double(h));
+        double ms=model_draft;std::string basis="RTX 4090 figures";
+        const bool whole_draft_shown=previewed&&!highlight&&*previewed==draft&&peek==Peek::None;
+        if(session&&perf_valid&&perf.scene_gpu_ms>0&&whole_draft_shown&&settled){ms=perf.scene_gpu_ms;basis="measured now";}
+        else if(session&&perf_valid&&perf.play_scene_gpu_ms>0&&perf::estimate_covers(saved)){
+            const double model_saved=perf::scene_gpu_ms(saved,double(saved_w)*double(saved_h));
+            const double k=model_saved>=1.5?std::clamp(perf.play_scene_gpu_ms/model_saved,0.5,6.0):1.0;
+            ms=std::max(0.05,perf.play_scene_gpu_ms+(model_draft-model_saved)*k);basis="from this PC";
+            if(session&&perf.scene_gpu_ms>0&&previewed&&settled&&!whole_draft_shown&&peek==Peek::None)
+                lines.push_back({"preview","Preview now","3D scene "+fixed(perf.scene_gpu_ms,1)+" ms per frame on the paused game",p.text});
+        }
+        lines.push_back({"estimate","Estimate for these settings","About "+fixed(ms,1)+" ms per frame at "+std::to_string(w)+" x "+std::to_string(h)+" ("+basis+")",p.secondary});
+        const double hz=perf_valid&&perf.refresh_hz>0?perf.refresh_hz:draft.window_mode=="fullscreen"&&draft.fullscreen_refresh?double(draft.fullscreen_refresh):0.0;
+        // Frames the scene draws each second: one per refresh with smooth motion, the arcade's 60 without; the frame cap limits both.
+        double need=draft.interpolation?hz:(hz>0?std::min(hz,60.0):60.0);
+        if(draft.render_cap)need=need>0?std::min(need,double(draft.render_cap)):double(draft.render_cap);
+        if(need>0){
+            const double budget=1000.0/need;
+            const std::string rate=hz>0&&need==hz?fixed(hz,0)+" Hz":fixed(need,0)+" FPS";
+            if(ms>budget*1.02)
+                lines.push_back({"warning","","Over the "+fixed(budget,1)+" ms a "+rate+" frame allows: about "+fixed(std::floor(1000.0/ms),0)+" FPS. Try a lower preset or DLSS, FSR or XeSS.",p.danger,true});
+            else lines.push_back({"fits","","Within the "+fixed(budget,1)+" ms a "+rate+" frame allows (the 3D scene; the HUD and upscaling add a little).",p.tertiary,true});
+        }
+        readout_block(lines);
+    }
+
+    Impl(const PcSettings &initial,PcMenuCallbacks callbacks):host(std::move(callbacks)),
+        transaction(initial,host.apply,host.save),previous_volume(initial.volume>0?initial.volume:1.0f){}
+
+    void read_devices(){
+        try{devices=host.devices?host.devices():std::vector<MenuGamepad>{};}
+        catch(const std::exception &e){error=std::string("Could not read controllers: ")+e.what();devices.clear();}
+    }
+    void edit_binding(unsigned action,bool gamepad){
+        binding_player=static_cast<unsigned>(player);binding_action=action;binding_gamepad=gamepad;
+        binding_dialog=BindingDialog::Choose;open_binding_popup=true;feedback.clear();
+    }
+    bool operator_binding()const{return binding_player==operator_player;}
+    std::string &binding(){
+        auto &s=transaction.draft();
+        if(operator_binding())return binding_gamepad?s.operator_pad[binding_action]:s.operator_keys[binding_action];
+        return binding_gamepad?s.gamepad_bindings[binding_player][binding_action]:s.keys[binding_player][binding_action];
+    }
+    std::string device_choice()const{return operator_binding()?std::string("auto"):transaction.draft().gamepad_devices[binding_player];}
+    void set_binding(std::string value){
+        bool swapped=false;
+        auto assign=[&](auto &bindings){
+            const auto previous=bindings[binding_action];
+            if(!value.empty())for(unsigned a=0;a<bindings.size();++a)if(a!=binding_action&&bindings[a]==value){bindings[a]=previous;swapped=true;}
+            bindings[binding_action]=std::move(value);
+        };
+        auto &draft=transaction.draft();
+        if(operator_binding()){if(binding_gamepad)assign(draft.operator_pad);else assign(draft.operator_keys);}
+        else if(binding_gamepad)assign(draft.gamepad_bindings[binding_player]);
+        else assign(draft.keys[binding_player]);
+        binding_dialog=BindingDialog::None;
+        set_feedback(swapped?"Binding updated; the previous action was swapped":"Binding updated");
+        transaction.clear_message();error.clear();
+    }
+    void start_capture(){
+        binding_dialog=BindingDialog::Waiting;capture_instance=0;trigger_armed.clear();read_devices();
+        const auto chosen=device_choice();
+        for(const auto &device:devices){
+            if(!operator_binding()&&(chosen==device.id||(chosen=="auto"&&device.assigned_player==int(binding_player))))capture_instance=device.instance_id;
+            std::array<bool,2> armed{{true,true}};
+            if(auto *pad=SDL_GetGamepadFromID(device.instance_id)){
+                armed[0]=SDL_GetGamepadAxis(pad,SDL_GAMEPAD_AXIS_LEFT_TRIGGER)<trigger_threshold;
+                armed[1]=SDL_GetGamepadAxis(pad,SDL_GAMEPAD_AXIS_RIGHT_TRIGGER)<trigger_threshold;
+            }
+            trigger_armed.emplace(device.instance_id,armed);
+        }
+    }
+    bool accepts_device(uint32_t instance)const{
+        const auto chosen=device_choice();
+        if(chosen=="none")return false;
+        if(capture_instance)return instance==capture_instance;
+        if(chosen=="auto")return true;
+        for(const auto &device:devices)if(device.instance_id==instance&&device.id==chosen)return true;
+        return false;
+    }
+    bool close(){
+        binding_dialog=BindingDialog::None;
+        quality_run.reset();profile_dialog=ProfileDialog::None;profiles_listed=false;
+        end_preview();
+        if(!transaction.cancel())return false;
+        opened=false;
+        if(ImGui::GetCurrentContext()&&!ImGui::GetCurrentContext()->OpenPopupStack.empty())ImGui::ClosePopupToLevel(0,true);
+        return true;
+    }
+    bool process_event(const SDL_Event &event){
+        if(!opened)return false;
+        if(event.type==SDL_EVENT_GAMEPAD_BUTTON_DOWN||(event.type==SDL_EVENT_GAMEPAD_AXIS_MOTION&&std::abs(int(event.gaxis.value))>16000)) {
+            gamepad_last=true;
+            pad_style=pad_kind(SDL_GetGamepadTypeForID(event.type==SDL_EVENT_GAMEPAD_BUTTON_DOWN?event.gbutton.which:event.gaxis.which));
+            if(const int forced=prompt_style_override();forced>=0)pad_style=forced==1?theme::Pad::PlayStation:forced==2?theme::Pad::Nintendo:theme::Pad::Xbox;
+        }
+        else if(event.type==SDL_EVENT_KEY_DOWN||event.type==SDL_EVENT_MOUSE_BUTTON_DOWN||event.type==SDL_EVENT_MOUSE_WHEEL)gamepad_last=false;
+        if(escape_event(event)){
+            if(binding_dialog!=BindingDialog::None){binding_dialog=BindingDialog::None;set_feedback("Binding edit cancelled");return true;}
+            if(transaction.requires_revert()){transaction.revert();return true;}
+            if(event.type==SDL_EVENT_KEY_DOWN&&event.key.scancode==SDL_SCANCODE_ESCAPE&&ImGui::GetCurrentContext()){
+                if(ImGui::IsPopupOpen(nullptr,ImGuiPopupFlags_AnyPopupId|ImGuiPopupFlags_AnyPopupLevel)){
+                    ImGui::ClosePopupToLevel(0,true);return true;
+                }
+                if(ImGui::GetActiveID()){ImGui::ClearActiveID();return true;}
+                back();return true;
+            }
+            return false;
+        }
+        if(binding_dialog!=BindingDialog::Waiting)return false;
+        if(event.type==SDL_EVENT_GAMEPAD_REMOVED&&capture_instance==event.gdevice.which){
+            binding_dialog=BindingDialog::None;set_feedback("Controller disconnected; binding unchanged");return false;
+        }
+        if(event.type==SDL_EVENT_KEY_DOWN){
+            if(!binding_gamepad&&!event.key.repeat&&event.key.scancode!=SDL_SCANCODE_UNKNOWN){
+                const char *name=SDL_GetScancodeName(event.key.scancode);
+                if(name&&*name)set_binding(name);
+            }
+            return true;
+        }
+        if(event.type==SDL_EVENT_GAMEPAD_BUTTON_DOWN){
+            if(binding_gamepad&&accepts_device(event.gbutton.which)){
+                if(const char *token=gamepad_binding_token(event.gbutton.button))set_binding(token);
+            }
+            return true;
+        }
+        if(event.type==SDL_EVENT_GAMEPAD_AXIS_MOTION){
+            if(binding_gamepad&&accepts_device(event.gaxis.which)&&
+                (event.gaxis.axis==SDL_GAMEPAD_AXIS_LEFT_TRIGGER||event.gaxis.axis==SDL_GAMEPAD_AXIS_RIGHT_TRIGGER)){
+                const unsigned axis=event.gaxis.axis==SDL_GAMEPAD_AXIS_LEFT_TRIGGER?0:1;
+                auto found=trigger_armed.find(event.gaxis.which);
+                if(found==trigger_armed.end())found=trigger_armed.emplace(event.gaxis.which,std::array<bool,2>{{true,true}}).first;
+                if(event.gaxis.value<4000)found->second[axis]=true;
+                if(found->second[axis]&&event.gaxis.value>trigger_threshold)set_binding(axis==0?"left_trigger":"right_trigger");
+            }
+            return true;
+        }
+        return event.type==SDL_EVENT_TEXT_INPUT;
+    }
+
+    // ======== 1. General: screen, interface, game and system ========
+    void general_page(){
+        auto &s=transaction.draft();
+        const auto &info=host_info();
+        profile_rows();          // options extras: profiles at the top of General
+        section("Screen");
+        row("Window mode","Windowed, borderless fullscreen (instant app switching) or exclusive fullscreen (lowest display latency).",[&](float width){
+            const std::vector<std::string> names={"Windowed","Borderless fullscreen","Exclusive fullscreen"};
+            int index=s.window_mode=="borderless"?1:s.window_mode=="fullscreen"?2:0;
+            if(ui::dropdown("##mode",names,index,width))s.window_mode=index==1?"borderless":index==2?"fullscreen":"windowed";
+        },"window_mode");
+        if(s.window_mode!="borderless")row("Resolution","Screen resolution. The 3D scene renders at this size; the upscalers in Enhancements trade it for speed.",[&](float width){
+            std::vector<std::array<int,2>> sizes={{1280,720},{1600,900},{1920,1080},{2560,1080},{2560,1440},{3440,1440},{3840,2160},{1024,768},{1280,960},{1600,1200},{1920,1440}};
+            if(host.display_capabilities){try{const auto caps=host.display_capabilities();for(const auto &m:caps.modes)
+                if(std::none_of(sizes.begin(),sizes.end(),[&](const std::array<int,2> &v){return v[0]==m.width&&v[1]==m.height;}))sizes.push_back({m.width,m.height});}catch(const std::exception&){}}
+            std::vector<std::string> names;int index=-1;
+            for(size_t i=0;i<sizes.size();++i){names.push_back(std::to_string(sizes[i][0])+" x "+std::to_string(sizes[i][1]));if(s.width==sizes[i][0]&&s.height==sizes[i][1])index=int(i);}
+            if(index<0){names.push_back(std::to_string(s.width)+" x "+std::to_string(s.height)+" (custom)");index=int(names.size()-1);}
+            if(ui::dropdown("##resolution",names,index,width)&&index<int(sizes.size())){s.width=sizes[size_t(index)][0];s.height=sizes[size_t(index)][1];}
+        },"resolution");
+        else note("Borderless fullscreen uses your desktop resolution.",ui::palette().tertiary);
+        if(s.window_mode=="fullscreen")row("Refresh rate","Exclusive fullscreen refresh rate. Automatic uses the monitor's preferred rate.",[&](float width){
+            static constexpr unsigned rates[]={0,60,75,90,100,120,144,165,180,200,240,360};
+            std::vector<std::string> names={"Automatic","60 Hz","75 Hz","90 Hz","100 Hz","120 Hz","144 Hz","165 Hz","180 Hz","200 Hz","240 Hz","360 Hz"};
+            int index=0;for(unsigned i=0;i<12;++i)if(s.fullscreen_refresh==rates[i])index=int(i);
+            if(ui::dropdown("##refresh",names,index,width))s.fullscreen_refresh=rates[index];
+        },"fullscreen_refresh");
+        if(scene_ok())setting_row("widescreen","Widescreen","Fills the width of your display with the 3D view; the HUD and gameplay stay true to the arcade.",[&](float){
+            if(ui::toggle("##widescreen",s.widescreen)){
+                s.widescreen=!s.widescreen;
+                sync_companions(s,"widescreen");
+                if(s.widescreen)need_scene();
+            }
+        });
+        setting_row("ambient_light","Ambient light","Lights the black borders beside the 4:3 picture with a soft glow of its colours.",[&](float){
+            if(ui::toggle("##ambient_light",s.ambient_light))s.ambient_light=!s.ambient_light;
+        });
+        setting_row("vsync","VSync","Prevents tearing. Turn off on G-SYNC or FreeSync monitors for the lowest latency.",[&](float){if(ui::toggle("##vsync",s.vsync))s.vsync=!s.vsync;});
+        setting_row("render_cap","Frame rate limit","Caps the displayed frame rate to save power and heat. Game speed never changes.",[&](float width){
+            static constexpr unsigned caps[]={0,30,60,90,120,144,165,240,360};
+            std::vector<std::string> names={"Unlimited","30 FPS","60 FPS","90 FPS","120 FPS","144 FPS","165 FPS","240 FPS","360 FPS"};
+            int index=-1;for(unsigned i=0;i<9;++i)if(s.render_cap==caps[i])index=int(i);
+            if(index<0){names.push_back(std::to_string(s.render_cap)+" FPS (custom)");index=9;}
+            if(ui::dropdown("##cap",names,index,width)&&index<9)s.render_cap=caps[index];
+        });
+        setting_row("gamma","Brightness","1.00 is the original arcade brightness; higher brightens dark corridors.",[&](float width){
+            field(width,[&]{ImGui::SliderFloat("##gamma",&s.gamma,.5f,2.5f,"%.2f",ImGuiSliderFlags_AlwaysClamp);});
+        });
+        setting_row("hdr","HDR","High dynamic range output. Needs an HDR display with Windows HDR on.",[&](float){if(ui::toggle("##hdr",s.hdr))s.hdr=!s.hdr;});
+        if(s.hdr){
+            setting_row("hdr_peak","HDR peak brightness","Match your display's peak brightness in nits.",[&](float width){
+                int nits=int(s.hdr_peak);
+                field(width,[&]{if(ImGui::SliderInt("##peak",&nits,400,10000,"%d nits",ImGuiSliderFlags_AlwaysClamp))s.hdr_peak=unsigned(std::max(nits,int(s.hdr_paper_white)));});
+            });
+            setting_row("hdr_paper_white","HDR menu & HUD brightness","Brightness of menus, text and the HUD in HDR.",[&](float width){
+                int nits=int(s.hdr_paper_white);
+                field(width,[&]{if(ImGui::SliderInt("##paper",&nits,80,500,"%d nits",ImGuiSliderFlags_AlwaysClamp)){s.hdr_paper_white=unsigned(nits);s.hdr_peak=std::max(s.hdr_peak,s.hdr_paper_white);}});
+            });
+        }
+
+        section("Interface");
+        row("Menu text size","Size of this menu and the overlays.",[&](float width){
+            int index=s.ui_scale<0.87f?0:s.ui_scale<1.12f?1:s.ui_scale<1.37f?2:3;
+            if(ui::dropdown("##uiscale",{"Small","Normal","Large","Largest"},index,width))s.ui_scale=0.75f+0.25f*float(index);
+        },"ui_scale");
+        row("Show FPS","Shows the frame rate and game speed in the corner.",[&](float){
+            if(ui::toggle("##perf",s.show_performance))s.show_performance=!s.show_performance;
+        },"show_performance");
+        row("Pause when unfocused","Pauses the game and sound when you switch to another window.",[&](float){
+            if(ui::toggle("##focus_pause",s.pause_unfocused))s.pause_unfocused=!s.pause_unfocused;
+        },"pause_unfocused");
+        row("Skip start-up screens","Goes straight to the title and attract mode instead of the arcade self-tests. Takes effect at the next start of the game.",[&](float){
+            if(ui::toggle("##skip_boot",s.skip_boot))s.skip_boot=!s.skip_boot;
+        },"skip_boot");
+        row("Check for updates","On the title screen, shows a small note when a newer version is released.",[&](float){
+            if(ui::toggle("##update_check",s.update_check))s.update_check=!s.update_check;
+        },"update_check");
+        accessibility_rows();    // options extras: under Interface
+
+        section("Play style");
+        row("Save progress automatically","Your heroes are saved every minute in a level, when you pause and when you close the game, not only at exits and game over.",[&](float){
+            if(ui::toggle("##console_saves",s.console_saves))s.console_saves=!s.console_saves;
+        },"console_saves");
+        row("Free play","No coins: start, join and continue whenever you like. Off uses the arcade's coin pricing.",[&](float){
+            if(ui::toggle("##free_play",s.free_play))s.free_play=!s.free_play;
+        },"free_play");
+        if(s.free_play)row("Health cost in gold","Gold per health point when you buy health or continue. A top-up needs the full price. A continue you can pay for brings you back at full health; without the gold it is free at half health. 0 makes health free.",[&](float width){
+            field(width,[&]{ImGui::SliderFloat("##health_gold",&s.health_gold_cost,0.0f,4.0f,s.health_gold_cost>0.0f?"%.2f gold":"Free",ImGuiSliderFlags_AlwaysClamp);});
+        },"health_gold_cost");
+        row("Continue countdown","When on, a fallen hero's continue offer runs out after a few seconds, as in the arcade.",[&](float){
+            if(ui::toggle("##continue_countdown",s.continue_countdown))s.continue_countdown=!s.continue_countdown;
+        },"continue_countdown");
+        row("Remember each player's hero","Every player continues their own hero with no name or password to enter. A new player types initials once. Off uses the arcade's initials and password.",[&](float){
+            if(ui::toggle("##skip_code_entry",s.skip_code_entry))s.skip_code_entry=!s.skip_code_entry;
+        },"skip_code_entry");
+        if(s.skip_code_entry&&!info.save_folder.empty())row("Start new heroes","At the next join each player types initials again; saved heroes are kept and come back with the same initials.",[&](float width){
+            if(ui::button("Start new heroes",ui::Kind::Secondary,width,true)){
+                try{
+                    const auto marker=std::filesystem::u8path(info.save_folder)/"forget_hero_slots";
+                    std::ofstream out(marker,std::ios::binary|std::ios::trunc);out<<"Written by the settings menu: every player slot starts a new hero.\n";
+                    if(!out)throw std::runtime_error("cannot write "+marker.u8string());
+                    set_feedback("Each player types initials at the next join");
+                }catch(const std::exception &e){error=std::string("Could not reset the player heroes: ")+e.what();}
+            }
+        });
+
+        section("Game & System");
+        const bool operator_ok=info.game_session&&bool(host.host_action);
+        if(operator_ok)row("Arcade operator menu","The original cabinet service menu: difficulty, free play and starting lives.",[&](float width){
+            if(ui::button("Open operator menu",ui::Kind::Secondary,width,operator_ok))host_action("operator_menu");
+        });
+        if(host.host_action)row("Achievements","Your 36 achievements: progress, unlock dates and points.",[&](float width){
+            if(ui::button("View achievements",ui::Kind::Secondary,width,bool(host.host_action)))host_action("achievements");
+        });
+        if(host.host_action)row("Set up game files","Runs the ROM and disk setup again.",[&](float width){
+            if(ui::button("Run setup again",ui::Kind::Secondary,width,bool(host.host_action)))host_action("reimport");
+        });
+        if(!info.save_folder.empty())row("Reset saves","Backs up your saves to a dated folder and starts fresh at the next launch.",[&](float width){
+            const bool armed=ImGui::GetTime()-reset_saves_armed<5.0;
+            if(ui::button(armed?"Press again to confirm":"Reset saves",armed?ui::Kind::Primary:ui::Kind::Secondary,width,!info.save_folder.empty())){
+                if(!armed)reset_saves_armed=ImGui::GetTime();
+                else{
+                    reset_saves_armed=-10.0;
+                    try{
+                        const auto marker=std::filesystem::u8path(info.save_folder)/"reset_on_next_start";
+                        std::ofstream out(marker,std::ios::binary|std::ios::trunc);out<<"Written by the settings menu: the next start moves saves into backup-<date>.\n";
+                        if(!out)throw std::runtime_error("cannot write "+marker.u8string());
+                        set_feedback("Saves will be backed up and reset at next start");
+                    }catch(const std::exception &e){error=std::string("Could not mark saves for reset: ")+e.what();}
+                }
+            }
+        });
+        row("Reset all settings","Restores every option and control to its default. Apply to save.",[&](float width){
+            if(ui::button("Reset all settings",ui::Kind::Secondary,width)){
+                auto &d=transaction.draft();const PcSettings defaults;const auto unknown=d.unknown_keys;d=defaults;d.unknown_keys=unknown;
+                set_feedback("All settings restored to defaults; apply to save");transaction.clear_message();
+            }
+        });
+        if(s.renderer!="gpu_fast"||!s.scene_source)
+            note("This settings file selects a reference renderer; Reset all settings restores the fast GPU renderer.",ui::palette().tertiary);
+
+        section("About");
+        if(!info.save_folder.empty())note("Saves: "+info.save_folder,ui::palette().tertiary);
+        if(!info.disk_image.empty())note("Disk: "+info.disk_image,ui::palette().tertiary);
+        note(info.build.empty()?std::string("Gauntlet Dark Legacy PC port"):info.build,ui::palette().tertiary);
+        if(pc_menu_ships_nvidia(info))note("NVIDIA, DLSS, GeForce RTX and NVIDIA Reflex are trademarks of NVIDIA Corporation.",ui::palette().tertiary);
+    }
+
+    // ======== 2. Enhancements (Unified Tab + Single Top Preset) ========
+    bool scene_ok()const{return scene_source_block().empty();}
+    void need_scene(){
+        auto &s=transaction.draft();
+        if(!s.scene_source&&scene_ok()){s.scene_source=true;set_feedback("Native 3D GPU pipeline enabled for this enhancement");}
+    }
+    void clear_msaa_if_needed(const char *for_what){
+        auto &s=transaction.draft();
+        if(s.aa_mode.compare(0,4,"msaa")==0){
+            s.aa_mode="off";
+            set_feedback(std::string("MSAA turned off for ")+for_what);
+        }
+    }
+    void enable_ray_tracing(){
+        need_scene();
+        clear_msaa_if_needed("ray tracing");
+    }
+    std::string ray_tracing_block()const{
+        const auto status=pc_menu_ray_tracing_status();
+        return status.available?std::string():status.reason;
+    }
+    std::string option_block(const GraphicsOption &option){
+        const auto &s=transaction.draft();
+        if(option.needs==OptionNeeds::RayTracing)
+            if(auto reason=ray_tracing_block();!reason.empty())return reason;
+        if(std::strcmp(option.key,"ray_traced_gi")==0&&s.path_tracing!="off")
+            return "path tracing is active and handles bounce lighting";
+        return {};
+    }
+    void option_row(const char *key){
+        const GraphicsOption *option=graphics_option(key);
+        if(!option)return;
+        auto &s=transaction.draft();
+        setting_row(key,option->label,option->tooltip,[&](float width){
+            std::vector<const char*> values;std::vector<std::string> names;
+            for(const auto &entry:option->choices){values.push_back(entry.value);names.emplace_back(entry.label);}
+            std::string &value=s.*option->member;
+            const std::string before=value;
+            const std::string id=std::string("##")+key;
+            if(choice(id.c_str(),values,names,value,width)&&value!=before){
+                sync_companions(s,key);
+                if(value!=option->choices.front().value){
+                    if(option->needs==OptionNeeds::RayTracing){
+                        enable_ray_tracing();
+                        if(std::strcmp(key,"volumetric_lighting")==0&&s.ray_traced_lighting=="off"&&s.ray_traced_gi=="off"){
+                            s.ray_traced_lighting="low";
+                            set_feedback("Ray-traced lighting set to Low (needed for volumetric fog)");
+                        }
+                    }else if(option->needs==OptionNeeds::Scene){
+                        need_scene();
+                        if(std::strcmp(key,"water_quality")==0||std::strcmp(key,"contact_shadows")==0)
+                            clear_msaa_if_needed(option->label);
+                        // Water quality needs the material pack's water classes (green swamp water fails the colour rule), which
+                        // load only with PBR materials (lesson 60548), as surface relief does.
+                        if((std::strcmp(key,"parallax_relief")==0||std::strcmp(key,"water_quality")==0)&&s.material_model=="original"){
+                            s.material_model="pbr";
+                            sync_companions(s,"material_model");
+                            set_feedback(std::string("PBR materials enabled for ")+option->label);
+                        }
+                    }
+                }
+            }
+            // Preview the entry highlighted in the open list (the same companions a choice sets).
+            note_highlight(id.c_str(),key,[&](PcSettings &c,int i){
+                c.*option->member=values[size_t(i)];sync_companions(c,key);
+                if(std::strcmp(key,"volumetric_lighting")==0&&values[size_t(i)]!=std::string("off")&&c.ray_traced_lighting=="off"&&c.ray_traced_gi=="off")c.ray_traced_lighting="low";
+                if(std::strcmp(key,"parallax_relief")==0&&values[size_t(i)]!=std::string("off")&&c.material_model=="original"){c.material_model="pbr";sync_companions(c,"material_model");}
+            });
+        },option_block(*option));
+    }
+
+    // The best native-resolution anti-aliasing this PC can run (High preset); empty when none can.
+    std::string best_native_aa(){
+        for(const char *mode:{"dlaa","fsr_native","xess_native"})if(technique(mode).available)return mode;
+        return {};
+    }
+    void enhancements_page(){
+        auto &s=transaction.draft();
+        if(!scene_ok()){
+            section("Enhancements unavailable");
+            note("Visual enhancements need the native 3D GPU renderer: "+scene_source_block()+".",ui::palette().tertiary);
+            return;
+        }
+        section("Quality preset");
+        quality_rows();          // options extras: Detect best settings
+        row("Preset","Off is the original arcade look. High turns every enhancement on at maximum quality. Changing any option below shows Custom.",[&](float width){
+            static const std::vector<std::string> labels={"Off","Low","Medium","High"};
+            int index=matching_enhancement_level(s);
+            if(ui::dropdown("##enhancement_preset",labels,index,width,"Custom")){
+                apply_enhancement_level(s,index);
+                if(index>0){
+                    need_scene();
+                    if(index==3)if(const auto aa=best_native_aa();!aa.empty()&&(s.aa_mode=="off"||s.aa_mode.compare(0,4,"msaa")==0))s.aa_mode=aa;
+                    if(const auto reason=ray_tracing_block();!reason.empty()&&graphics_disable_ray_tracing(s))
+                        set_feedback("Ray-traced options kept off: "+reason);
+                    else if(s.ray_traced_lighting!="off"||s.ray_traced_gi!="off"||s.path_tracing!="off"||s.water_quality!="off")
+                        clear_msaa_if_needed("the selected preset");
+                }
+            }
+            note_highlight("##enhancement_preset","preset",[&](PcSettings &c,int i){
+                apply_enhancement_level(c,i);
+                if(!ray_tracing_block().empty())graphics_disable_ray_tracing(c);
+            });
+        });
+        performance_readout();
+
+        section("Resolution & Frame Rate");
+        setting_row("aa_mode","Anti-aliasing & upscaling","DLAA and native AA smooth edges at full resolution; DLSS, FSR and XeSS render lower and upscale for more FPS.",[&](float width){
+            const bool selected=technique_choice("##aamode",
+                {"off","dlaa","fsr_native","xess_native","dlss_quality","dlss_balanced","dlss_performance","dlss_ultra_performance",
+                 "fsr_quality","fsr_balanced","fsr_performance","fsr_ultra_performance",
+                 "xess_ultra_quality","xess_quality","xess_balanced","xess_performance","msaa2","msaa4","msaa8"},
+                {"Off","NVIDIA DLAA (best)","FSR Native AA","XeSS Native AA","DLSS Quality","DLSS Balanced","DLSS Performance","DLSS Ultra Performance",
+                 "FSR Quality","FSR Balanced","FSR Performance","FSR Ultra Performance",
+                 "XeSS Ultra Quality","XeSS Quality","XeSS Balanced","XeSS Performance","MSAA 2x (no ray tracing)","MSAA 4x (no ray tracing)","MSAA 8x (no ray tracing)"},s.aa_mode,width);
+            if(selected&&s.aa_mode!="off")need_scene();
+            if(selected&&s.aa_mode.compare(0,4,"msaa")==0&&(s.ray_traced_lighting!="off"||s.ray_traced_gi!="off"||s.path_tracing!="off")){
+                s.ray_traced_lighting=s.ray_traced_gi=s.path_tracing=s.volumetric_lighting="off";
+                set_feedback("Ray tracing turned off for MSAA (use DLAA or an upscaler to combine with ray tracing).");
+            }
+        });
+        // One control for smooth high frame rates: built-in motion interpolation, optionally with vendor frame generation.
+        setting_row("frame_generation","Smooth frame rate","Smooth motion draws extra 3D frames up to your refresh rate at true arcade speed; frame generation doubles it again.",[&](float width){
+            const std::vector<const char*> values={"arcade","smooth","dlss_g","fsr_fg"};
+            const std::vector<std::string> names={"Off (arcade frame rate)","Smooth motion","Smooth motion + DLSS Frame Generation","Smooth motion + FSR Frame Generation"};
+            std::vector<std::string> shown=names;
+            for(size_t i=2;i<values.size();++i)if(!technique(values[i]).available)shown[i]+="  (not available)";
+            int index=s.frame_generation=="dlss_g"?2:s.frame_generation=="fsr_fg"?3:s.interpolation?1:0;
+            if(ui::dropdown("##framerate",shown,index,width)){
+                const std::string chosen=values[size_t(index)];
+                if(index>=2&&!technique(chosen).available)set_feedback(names[size_t(index)]+" is not available: "+technique(chosen).reason);
+                else{
+                    s.interpolation=index>0;
+                    s.frame_generation=index>=2?chosen:"off";
+                    if(index>0)need_scene();
+                }
+            }
+        });
+        if(technique("reflex").available)setting_row("low_latency","NVIDIA Reflex","Lowers input latency on NVIDIA graphics cards.",[&](float){
+            if(ui::toggle("##reflex",s.low_latency))s.low_latency=!s.low_latency;
+        });
+
+        section("Lighting & Ray Tracing");
+        if(const auto reason=ray_tracing_block();!reason.empty())
+            note("Ray tracing is not available on this graphics card ("+reason+").",ui::palette().tertiary);
+        option_row("ray_traced_lighting");
+        option_row("ray_traced_gi");
+        option_row("path_tracing");
+        option_row("volumetric_lighting");
+        option_row("contact_shadows");
+        option_row("environment_lighting");
+
+        section("World & Textures");
+        option_row("material_model");
+        option_row("parallax_relief");
+        option_row("geometry_detail");
+        option_row("character_shading");
+        option_row("pickup_models");
+        option_row("hd_world_textures");
+        option_row("hd_hud_textures");
+        option_row("hd_movies");   // HD cinematics (movie_playback.h)
+        setting_row("anisotropy","Texture filtering","Keeps floor and wall textures sharp at steep angles. Costs almost nothing.",[&](float width){
+            static constexpr unsigned levels[]={1,2,4,8,16};
+            int index=0;for(unsigned i=0;i<5;++i)if(s.anisotropy==levels[i])index=int(i);
+            if(ui::dropdown("##aniso",{"Off","2x","4x","8x","16x"},index,width))s.anisotropy=levels[index];
+            note_highlight("##aniso","anisotropy",[&](PcSettings &c,int i){c.anisotropy=levels[size_t(i)];});
+        });
+        option_row("water_quality");
+        option_row("sky_quality");
+        option_row("draw_distance");
+
+        section("Combat & Effects");
+        option_row("particle_quality");
+        option_row("gpu_fx");
+        option_row("damage_reactions");
+        option_row("death_spectacle");
+        option_row("dismemberment");
+        option_row("summoning_effects");
+        option_row("living_dungeons");
+        option_row("keep_hero_weapon");
+        option_row("decals");
+        option_row("special_fx");
+        option_row("special_fx_flash");
+        option_row("special_fx_distortion");
+        option_row("reduced_motion");
+        option_row("gore");
+
+        section("Camera & Screen Filters");
+        option_row("scene_depth_of_field");
+        option_row("title_cinematic_camera");   // [title camera]
+        option_row("motion_blur");
+        setting_row("hud_style","HUD","Sharp draws the HUD and text at screen resolution; Original keeps the arcade's 512x384 pixels.",[&](float width){
+            std::vector<const char*> values={"high_res","original_pixels"};
+            std::vector<std::string> names={"Sharp (recommended)","Original arcade pixels"};
+            if(s.hud_style=="inline"){values.push_back("inline");names.emplace_back("Inside the 3D picture");}
+            choice("##hudstyle",values,names,s.hud_style,width);
+            note_highlight("##hudstyle","hud_style",[&](PcSettings &c,int i){c.hud_style=values[size_t(i)];});
+        });
+        setting_row("crt_preset","CRT filter","Optional retro CRT tube and scanline look.",[&](float width){
+            std::vector<const char*> looks={"off","royale","kurozumi","guest","guest_hd","lottes","zfast"};
+            std::vector<std::string> names={"Off","CRT Royale","CRT Royale Kurozumi","CRT Guest Advanced","CRT Guest Advanced HD","CRT Lottes","zfast CRT"};
+            if(s.crt_preset=="arcade_cabinet"){looks.push_back("arcade_cabinet");names.emplace_back("Arcade cabinet");}
+            else if(s.crt_preset=="consumer_tv"){looks.push_back("consumer_tv");names.emplace_back("Consumer TV");}
+            else if(s.crt_preset=="clean"){looks.push_back("clean");names.emplace_back("Clean");}
+            else if(s.crt_preset=="custom"){looks.push_back("custom");names.emplace_back("Custom (.slangp)");}
+            if(choice("##crt",looks,names,s.crt_preset,width))sync_companions(s,"crt_preset");
+            note_highlight("##crt","crt_preset",[&](PcSettings &c,int i){c.crt_preset=looks[size_t(i)];sync_companions(c,"crt_preset");});
+        });
+        preview_images_row();
+    }
+
+    // ======== 3. Audio ========
+    void audio_page(){
+        auto &s=transaction.draft();
+        section("Sound");
+        row("Master volume","Overall game volume.",[&](float width){
+            float percent=s.volume*100.0f;
+            field(width,[&]{if(ImGui::SliderFloat("##volume",&percent,0.0f,100.0f,"%.0f%%",ImGuiSliderFlags_AlwaysClamp)){s.volume=percent/100.0f;if(s.volume>0)previous_volume=s.volume;}});
+        },"volume");
+        setting_row("audio_boost_db","Loudness boost","Raises the quiet arcade mix with a peak limiter so loud moments never clip.",[&](float width){
+            field(width,[&]{ImGui::SliderFloat("##boost",&s.audio_boost_db,0.0f,24.0f,"+%.0f dB",ImGuiSliderFlags_AlwaysClamp);});
+        });
+        setting_row("audio_device","Output device","Playback device. System default follows Windows.",[&](float width){
+            std::vector<std::string> names={"System default"},values={""};
+            if(host.audio_devices){try{for(auto &n:host.audio_devices()){values.push_back(n);names.push_back(n);}}catch(const std::exception&){}}
+            int index=0;for(size_t i=0;i<values.size();++i)if(values[i]==s.audio_device)index=int(i);
+            if(index==0&&!s.audio_device.empty()){values.push_back(s.audio_device);names.push_back(s.audio_device+" (not connected)");index=int(values.size()-1);}
+            if(ui::dropdown("##audiodevice",names,index,width))s.audio_device=values[size_t(index)];
+        });
+
+        section("Audio Mixing");
+        setting_row("audio_spatial","Speaker layout","Headphones places stereo sound naturally in front of you; Surround upmixes on 5.1/7.1 devices.",[&](float width){
+            choice("##spatial",{"stereo","wide","headphones","surround_5_1","surround_7_1"},{"Stereo","Wide stereo","Headphones (3D)","Surround 5.1","Surround 7.1"},s.audio_spatial,width);
+        });
+        setting_row("audio_dynamics","Dynamic range","Full keeps arcade dynamics; TV and Night balance quiet and loud effects.",[&](float width){
+            choice("##dynamics",{"full","tv","night"},{"Full","TV","Night"},s.audio_dynamics,width);
+        });
+        setting_row("audio_sound_design","HD sound","Enhanced: the HD sound pack - deep gothic impacts, creature voices, fire, stone and magic placed around you, and a living ambience for every realm under the music. Original: the arcade sound and music only.",[&](float width){
+            choice("##sounddesign",{"original","enhanced"},{"Original","Enhanced (HD)"},s.audio_sound_design,width);
+        });
+        setting_row("audio_music","Music","Enhanced: the music is decoded apart from the effects by a second sound board and brought to the device rate with a wider, fuller sound. Original: the arcade mix. Turning Enhanced on needs a restart of the game.",[&](float width){
+            choice("##music",{"original","enhanced"},{"Original","Enhanced"},s.audio_music,width);
+        });
+        setting_row("audio_voice","Voices","Enhanced: narrator and character voices are cleaned up and levelled so they cut through the mix. Original: the arcade mix. Turning Enhanced on needs a restart of the game.",[&](float width){
+            choice("##voices",{"original","enhanced"},{"Original","Enhanced"},s.audio_voice,width);
+        });
+        setting_row("audio_ducking","Music ducking","Lowers the music a little while the narrator speaks.",[&](float width){
+            choice("##ducking",{"off","on"},{"Off","On"},s.audio_ducking,width);
+        });
+        setting_row("audio_reverb","Room ambience","Subtle acoustic space, or automatic hall/cavern/outdoor reverb matching each realm.",[&](float width){
+            choice("##reverb",{"off","subtle","realm"},{"Off","Subtle","Match current realm"},s.audio_reverb,width);
+        });
+    }
+
+    // ======== 4. Controls ========
+    void player_selector(){
+        gdl::ui_layout::Hideable hide;hide.begin();
+        const float top_y=ImGui::GetCursorScreenPos().y;
+        const float width=available_width();
+        const float button_width=std::max(40.0f,(width-24.0f)/4.0f);
+        for(int p=0;p<4;++p){
+            if(p)ImGui::SameLine(0,ui::px(8));
+            const auto label="Player "+std::to_string(p+1);
+            if(ui::button(label.c_str(),player==p?ui::Kind::Primary:ui::Kind::Secondary,button_width,true,34.0f))player=p;
+            gdl::ui_layout::last_item("body","player"+std::to_string(p+1));
+        }
+        hide.end(top_y,ImGui::GetItemRectMax().y,"players");
+        ui::gap(4);
+    }
+    std::string device_line(){
+        const auto active=std::find_if(devices.begin(),devices.end(),[&](const MenuGamepad &d){return d.assigned_player==player;});
+        return active!=devices.end()?"Active controller: "+active->name:"No controller assigned (keyboard active)";
+    }
+    void controls_page(){
+        auto &s=transaction.draft();read_devices();
+        player_selector();
+        rows().player=player;
+        section("Controller & Feel");
+        row("Controller","Controller assigned to this player. Unplugged saved controllers reconnect to the same slot automatically.",[&](float width){
+            std::vector<std::string> ids={"auto","none"},names={"Automatic (next free)","Keyboard only"};
+            for(size_t i=0;i<devices.size();++i){
+                auto label=devices[i].name.empty()?"Controller":devices[i].name;
+                const auto duplicates=std::count_if(devices.begin(),devices.end(),[&](const MenuGamepad &d){return d.name==devices[i].name;});
+                if(duplicates>1)label+=" #"+std::to_string(i+1);
+                ids.push_back(devices[i].id);names.push_back(label);
+            }
+            auto found=std::find(ids.begin(),ids.end(),s.gamepad_devices[player]);
+            if(found==ids.end()){ids.push_back(s.gamepad_devices[player]);names.emplace_back("Saved controller (unplugged)");found=std::prev(ids.end());}
+            int index=int(found-ids.begin());
+            if(ui::dropdown("##device",names,index,width)){
+                const auto old=s.gamepad_devices[player],chosen=ids[static_cast<size_t>(index)];
+                if(chosen!="auto"&&chosen!="none")for(unsigned p=0;p<4;++p)if(int(p)!=player&&s.gamepad_devices[p]==chosen){s.gamepad_devices[p]=old;set_feedback("Controllers swapped between players");}
+                s.gamepad_devices[player]=chosen;
+            }
+        },"p.device");
+        note(device_line(),ui::palette().secondary);
+        if(host.host_action)row("Controller join screen","Let each player press a button on their pad to claim a slot.",[&](float width){
+            if(ui::button("Open join screen",ui::Kind::Secondary,width,bool(host.host_action)))host_action("players");
+        });
+        setting_row("smooth_analog","Smooth analog movement","360-degree stick steering with walk-to-run speed control. Off uses classic 8-way arcade movement.",[&](float){
+            if(ui::toggle("##smoothanalog",s.smooth_analog))s.smooth_analog=!s.smooth_analog;
+        });
+        row("Stick dead zone","Stick travel ignored near the centre to prevent drift.",[&](float width){
+            float percent=100.0f*s.analog_deadzone[player]/32767.0f;
+            field(width,[&]{if(ImGui::SliderFloat("##threshold",&percent,0.0f,3000000.0f/32767.0f,"%.0f%%",ImGuiSliderFlags_AlwaysClamp))s.analog_deadzone[player]=std::clamp(int(std::lround(percent*32767.0f/100.0f)),0,30000);});
+        },"p.threshold");
+        row("Vibration","Controller rumble when taking damage.",[&](float){if(ui::toggle("##rumble",s.rumble[player]))s.rumble[player]=!s.rumble[player];},"p.rumble");
+        if(s.rumble[player])setting_row("rumble_strength","Vibration strength","Rumble intensity across all players with vibration enabled.",[&](float width){
+            float percent=s.rumble_strength*100.0f;
+            const bool test=bool(host.host_action);
+            const float half=test?std::max(40.0f,(width-8.0f)*0.6f):width;
+            field(half,[&]{if(ImGui::SliderFloat("##rumblestrength",&percent,0.0f,100.0f,"%.0f%%",ImGuiSliderFlags_AlwaysClamp))s.rumble_strength=percent/100.0f;});
+            if(test){ImGui::SameLine(0,ui::px(8));if(ui::button("Test",ui::Kind::Ghost,width-half-8.0f))host_action("rumble_test:"+std::to_string(player)+":"+std::to_string(int(std::lround(s.rumble_strength*100.0f))));}
+        });
+        row("Hold Fight to repeat","Automatically repeats attacks while Fight is held down.",[&](float){if(ui::toggle("##hold",s.hold_to_attack[player]))s.hold_to_attack[player]=!s.hold_to_attack[player];},"p.hold");
+        if(s.hold_to_attack[player])row("Repeat rate","Attacks per second while Fight is held.",[&](float width){
+            int rate=int(s.hold_to_attack_rate[player]);
+            field(width,[&]{if(ImGui::SliderInt("##holdrate",&rate,2,30,"%d / sec",ImGuiSliderFlags_AlwaysClamp))s.hold_to_attack_rate[player]=unsigned(rate);});
+        },"p.hold_rate");
+
+        section("Button Mapping");
+        chip_header();
+        for(unsigned a=0;a<9;++a)binding_row(a);
+        row("Reset buttons","Restores default keyboard and controller bindings for this player.",[&](float width){
+            if(ui::button("Reset to defaults",ui::Kind::Secondary,width)){
+                const PcSettings defaults;s.keys[player]=defaults.keys[player];s.gamepad_bindings[player]=defaults.gamepad_bindings[player];
+                set_feedback("Player "+std::to_string(player+1)+" buttons reset; apply to keep");transaction.clear_message();
+            }
+        });
+
+        section("Menu & Prompts");
+        setting_row("glyph_style","Button prompts","Automatic matches the controller you touched last.",[&](float width){
+            choice("##glyphs",{"auto","xbox","playstation","nintendo"},{"Automatic","Xbox","PlayStation","Nintendo"},s.glyph_style,width);
+        });
+        row("Start button pauses","On: controller Start opens Pause and South/A joins or starts. Off: Start acts only as arcade Start.",[&](float){
+            if(ui::toggle("##start_pause",s.start_opens_pause))s.start_opens_pause=!s.start_opens_pause;
+        },"start_opens_pause");
+    }
+
+    void chip_header(){
+        gdl::ui_layout::Hideable hide;hide.begin();
+        const ImVec2 at=ImGui::GetCursorScreenPos();
+        const float width=ImGui::GetContentRegionAvail().x,control_x=std::floor(width*0.48f),control_w=width-control_x;
+        const float half=std::max(ui::px(40),(control_w-ui::px(8))*0.5f);
+        const auto &p=ui::palette();
+        const ImVec2 e=gdl::ui_layout::text(ImGui::GetWindowDrawList(),"body","column:keyboard",ImVec2(at.x+control_x+ui::px(10),at.y),"Keyboard",ui::Font::Semibold,ui::size::kDetail,p.tertiary,half-ui::px(10));
+        gdl::ui_layout::text(ImGui::GetWindowDrawList(),"body","column:controller",ImVec2(at.x+control_x+half+ui::px(18),at.y),"Controller",ui::Font::Semibold,ui::size::kDetail,p.tertiary,half-ui::px(10));
+        ImGui::Dummy(ImVec2(width,e.y+ui::px(2)));
+        hide.end(at.y,at.y+e.y,"columns");
+    }
+
+    void binding_row(unsigned a){
+        auto &s=transaction.draft();
+        const std::string help=std::string("Select Keyboard or Controller to rebind; assigning an already-used input swaps them automatically.")+
+            (a==7&&s.start_opens_pause?" With 'Start button pauses' on, A also starts and joins.":"");
+        row(actions[a],help.c_str(),[&](float width){
+            const float half=std::max(40.0f,(width-8.0f)*0.5f);
+            ImRect rect;
+            const auto key=s.keys[player][a].empty()?std::string("None"):s.keys[player][a];
+            auto label=ui::fit_end(key,ui::Font::Regular,ui::size::kDetail+0.5f,ui::px(half-20));
+            if(ui::key_chip("##key",label.c_str(),false,half,rect))edit_binding(a,false);
+            gdl::ui_layout::last_item("body",std::string("key:")+actions[a]);
+            ImGui::SameLine(0,ui::px(8));
+            std::string pad=gamepad_binding_label(s.gamepad_bindings[player][a]);
+            if(s.gamepad_bindings[player][a].empty())pad="None";
+            label=ui::fit_end(pad,ui::Font::Regular,ui::size::kDetail+0.5f,ui::px(half-20));
+            if(ui::key_chip("##pad",label.c_str(),false,half,rect))edit_binding(a,true);
+        });
+    }
+
+    MenuTechniqueStatus technique(const std::string &name)const{
+        if(host.technique_status){try{return host.technique_status(name);}catch(const std::exception &e){return {false,e.what()};}}
+        return pc_menu_technique_status(name,host_info());
+    }
+    std::string scene_source_block()const{
+        const auto &info=host_info();
+        if(info.scene_source_switchable||info.scene_source_from_environment)return {};
+        return "this build starts the scene renderer only when GDL_SCENE_SOURCE=1 is set before the program starts";
+    }
+    bool technique_choice(const char *id,const std::vector<const char*> &values,const std::vector<std::string> &names,std::string &value,float width){
+        std::vector<std::string> shown=names;
+        for(size_t i=0;i<values.size();++i)if(!technique(values[i]).available)shown[i]+="  (not available)";
+        int index=index_of(values,value);
+        if(ui::dropdown(id,shown,index,width)){
+            const auto status=technique(values[size_t(index)]);
+            if(status.available){value=values[size_t(index)];return true;}
+            set_feedback(names[size_t(index)]+" is not available: "+status.reason);
+        }
+        if(const auto status=technique(value);!status.available){ui::gap(5);words(names[size_t(index_of(values,value))]+" is not available: "+status.reason+".",ui::palette().tertiary,ui::size::kDetail);}
+        return false;
+    }
+    double reset_saves_armed=-10.0;
+    void host_action(const std::string &action){
+        try{if(host.host_action)host.host_action(action);}
+        catch(const std::exception &e){error=e.what();}
+    }
+
+    void binding_popup(){
+        if(open_binding_popup){ImGui::OpenPopup("Edit binding##gdl");open_binding_popup=false;}
+        const auto screen=ImGui::GetIO().DisplaySize;
+        ImGui::SetNextWindowSizeConstraints(ImVec2(std::min(ui::px(420),screen.x-ui::px(24)),0),ImVec2(std::max(120.0f,screen.x-ui::px(24)),std::max(100.0f,screen.y-ui::px(24))));
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding,ImVec2(ui::px(20),ui::px(20)));
+        ImGui::SetNextWindowPos(ImVec2(screen.x*0.5f,screen.y*0.5f),ImGuiCond_Always,ImVec2(0.5f,0.5f));
+        if(ImGui::BeginPopupModal("Edit binding##gdl",nullptr,ImGuiWindowFlags_AlwaysAutoResize|ImGuiWindowFlags_NoSavedSettings|ImGuiWindowFlags_NoTitleBar|ImGuiWindowFlags_NoMove)){
+            {ImGuiWindow *w=ImGui::GetCurrentWindow();gdl::ui_layout::region("modal",ImRect(w->Pos,w->Pos+w->Size));}
+            if(binding_dialog==BindingDialog::None){ImGui::CloseCurrentPopup();}
+            else{
+                const auto title=operator_binding()?std::string("Cabinet / ")+operator_switch_bindings[binding_action].label:
+                    "Player "+std::to_string(binding_player+1)+" / "+actions[binding_action];
+                ui::text(title.c_str(),ui::Font::Semibold,ui::size::kLead,ui::palette().text);ui::gap(12);
+                if(binding_dialog==BindingDialog::Choose){
+                    const auto current=binding_gamepad?std::string(gamepad_binding_label(binding())):binding().empty()?std::string("Unbound"):binding();
+                    words(std::string(binding_gamepad?"Controller: ":"Keyboard: ")+current,ui::palette().secondary);ui::gap(16);
+                    const bool has_device=!binding_gamepad||device_choice()!="none";
+                    if(!has_device){words("Choose a controller in Controller to bind a gamepad button.",ui::palette().secondary,ui::size::kDetail);ui::gap(10);}
+                    if(ui::button("Change binding",ui::Kind::Primary,available_width(),has_device))start_capture();
+                    ImGui::SetItemDefaultFocus();ui::gap(8);
+                    if(ui::button("Clear binding",ui::Kind::Secondary,available_width()))set_binding({});
+                    ui::gap(8);
+                    if(ui::button("Cancel",ui::Kind::Ghost,available_width())||ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight,false))binding_dialog=BindingDialog::None;
+                }else{
+                    words(binding_gamepad?"Press a controller button or trigger.":"Press the keyboard key you want to use.",ui::palette().accent);ui::gap(10);
+                    words("Escape, F1, Guide or L3 + R3 cancels. Release a held trigger before pressing it again.",ui::palette().secondary,ui::size::kDetail);ui::gap(16);
+                    if(ui::button("Cancel capture",ui::Kind::Secondary,available_width()))binding_dialog=BindingDialog::None;
+                }
+                if(binding_dialog==BindingDialog::None)ImGui::CloseCurrentPopup();
+            }
+            ImGui::EndPopup();
+        }
+        ImGui::PopStyleVar();
+    }
+
+    void confirmation_popup(){
+        if(transaction.requires_revert()&&!ImGui::IsPopupOpen("Display settings##gdl"))ImGui::OpenPopup("Display settings##gdl");
+        const auto screen=ImGui::GetIO().DisplaySize;
+        ImGui::SetNextWindowSizeConstraints(ImVec2(std::min(ui::px(440),screen.x-ui::px(24)),0),ImVec2(std::max(120.0f,screen.x-ui::px(24)),std::max(100.0f,screen.y-ui::px(24))));
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding,ImVec2(ui::px(20),ui::px(20)));
+        if(ImGui::BeginPopupModal("Display settings##gdl",nullptr,ImGuiWindowFlags_AlwaysAutoResize|ImGuiWindowFlags_NoSavedSettings)){
+            if(!transaction.requires_revert())ImGui::CloseCurrentPopup();
+            else{
+                if(transaction.rollback_failed()){
+                    ui::text("Restore previous settings",ui::Font::Semibold,ui::size::kLead,ui::palette().text);ui::gap(10);
+                    words(transaction.error(),ui::palette().danger);ui::gap(16);
+                    if(ui::button("Retry restore",ui::Kind::Primary,available_width()))transaction.revert();
+                }else{
+                    ui::text("Keep these display settings?",ui::Font::Semibold,ui::size::kLead,ui::palette().text);ui::gap(10);
+                    words("Reverting in "+std::to_string(transaction.remaining())+" seconds.",ui::palette().secondary);ui::gap(14);
+                    ui::progress_bar(ImGui::GetID("##timer"),float(transaction.remaining())/SettingsTransaction::confirm_seconds,available_width(),5);ui::gap(18);
+                    if(ui::button("Keep and save",ui::Kind::Primary,available_width()))transaction.confirm();
+                    ImGui::SetItemDefaultFocus();ui::gap(8);
+                    if(ui::button("Revert",ui::Kind::Secondary,available_width())||ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight,false))transaction.revert();
+                }
+                if(!transaction.requires_revert())ImGui::CloseCurrentPopup();
+            }
+            ImGui::EndPopup();
+        }
+        ImGui::PopStyleVar();
+    }
+
+    // ======== 5. Cheats (docs/cheats.md) ========
+    void cheats_page(){
+        auto &s=transaction.draft();
+        note("Cheats change how the game plays. They are off by default.",ui::palette().tertiary);
+        section("Characters");
+        // Peers do not exchange settings: a network session always keeps the original roster rule.
+        const std::string blocked=gdl::pc_menu_multiplayer()?"paused during online and LAN play, so every player keeps the same roster":"";
+        setting_row("cheat_unlock_characters","Unlock all characters",
+            "Every hidden hero can be chosen, as if each class had reached level 10. Hold Turbo while choosing a class on the character select screen.",
+            [&](float){if(ui::toggle("##unlock_characters",s.cheat_unlock_characters))s.cheat_unlock_characters=!s.cheat_unlock_characters;},blocked);
+    }
+
+    // ======== Frame: 5-Tab Header, Scrollable Page, Help Strip, Footer ========
+    bool request_back=false,open_leave_popup=false,close_after=false;
+    float tab_glide=-1;
+    void step_page(int direction){
+        page=(page+direction+tab_count)%tab_count;
+        focus_content=true;
+    }
+    gdl::ui_layout::Device prompt_device()const{
+        gdl::ui_layout::Device d=gdl::ui_layout::device(gamepad_last,pad_style);
+        gdl::ui_layout::forced_device(d);
+        return d;
+    }
+    void hairline(ImDrawList *list,float x0,float x1,float y){
+        list->AddLine(ImVec2(x0,std::round(y)+0.5f),ImVec2(x1,std::round(y)+0.5f),ui::fade(ui::palette().accent,0.22f),1.0f);
+    }
+    void header(ImDrawList *list,const ImRect &band,float s){
+        const auto &c=ui::palette();
+        const float tab_h=std::round(32*s),y=band.Max.y-tab_h-std::round(5*s);
+        const float room=band.GetWidth();
+        std::array<float,tab_count> widths{};float total=0,tab_size=ui::size::kLead+1.0f,pad=std::round(22*s);
+        for(int attempt=0;attempt<4;++attempt){
+            float text=0;for(int t=0;t<tab_count;++t)text+=ui::text_size(tab_names[t],ui::Font::Semibold,tab_size).x;
+            pad=std::clamp(std::floor((room-text)/(2.0f*tab_count)),std::round(6*s),std::round(24*s));
+            total=0;for(int t=0;t<tab_count;++t){widths[size_t(t)]=ui::text_size(tab_names[t],ui::Font::Semibold,tab_size).x+2*pad;total+=widths[size_t(t)];}
+            if(total<=room)break;
+            tab_size-=1.0f;
+        }
+        float x=std::max(std::round(band.Min.x+(band.GetWidth()-total)*0.5f),band.Min.x);
+        const float tabs_x=x;
+        ImGui::PushItemFlag(ImGuiItemFlags_NoNav,true);
+        for(int t=0;t<tab_count;++t){
+            const ImRect r(ImVec2(x,y),ImVec2(x+widths[size_t(t)],y+tab_h));
+            ImGui::SetCursorScreenPos(r.Min);
+            ImGui::PushID(t);
+            if(ImGui::InvisibleButton("##tab",r.GetSize())&&page!=t){page=t;focus_content=true;}
+            const bool hovered=ImGui::IsItemHovered();
+            ImGui::PopID();
+            const bool active=page==t;
+            const ImVec2 e=ui::text_size(tab_names[t],ui::Font::Semibold,tab_size);
+            gdl::ui_layout::text(list,"header",std::string("tab:")+tab_names[t],ImVec2(r.Min.x+pad,r.Min.y+std::round((tab_h-e.y)*0.5f)),tab_names[t],ui::Font::Semibold,tab_size,
+                active?c.accent:hovered?c.text:c.secondary);
+            x+=widths[size_t(t)];
+        }
+        ImGui::PopItemFlag();
+        float ux=tabs_x;for(int t=0;t<page;++t)ux+=widths[size_t(t)];
+        if(tab_glide<0)tab_glide=ux;
+        tab_glide+=(ux-tab_glide)*std::min(1.0f,ImGui::GetIO().DeltaTime*18.0f);
+        list->AddRectFilled(ImVec2(tab_glide+pad*0.5f,y+tab_h-std::max(2.0f,2*s)),ImVec2(tab_glide+widths[size_t(page)]-pad*0.5f,y+tab_h),c.accent,s);
+        hairline(list,band.Min.x,band.Max.x,band.Max.y-1);
+    }
+
+    static std::vector<std::string> two_lines(const std::string &text,float width,ui::Font font,float size){
+        std::vector<std::string> out;std::string rest=text;
+        while(!rest.empty()&&out.size()<2){
+            if(ui::text_size(rest.c_str(),font,size).x<=width||out.size()==1){
+                out.push_back(out.size()==1?ui::fit_end(rest,font,size,width):rest);break;
+            }
+            size_t cut=rest.size();
+            while(cut>0){cut=rest.rfind(' ',cut-1);if(cut==std::string::npos){cut=0;break;}if(ui::text_size(rest.substr(0,cut).c_str(),font,size).x<=width)break;}
+            if(cut==0){out.push_back(ui::fit_end(rest,font,size,width));break;}
+            out.push_back(rest.substr(0,cut));rest=rest.substr(cut+1);
+        }
+        return out;
+    }
+
+    // ======== Option preview images (runtime/ui/option_previews.h, docs/option_previews.md) ========
+    // The help strip of an Enhancements option shows its "off" and strongest pictures side by side when the player's PC
+    // has made them ("Generate preview images" at the end of the Enhancements page). Drawn at whole pixels: shrunk with an
+    // area filter to the size that fits, or doubled with nearest sampling on large displays, never stretched.
+    struct PreviewPictures {
+        ImTextureData *texture=nullptr;   // off | on, side by side, at the drawn size
+        std::string loaded;               // option|size|generation the texture holds
+        int w=0,h=0;bool ok=false;
+        std::filesystem::path folder;std::string version;previews::Manifest manifest;
+        double checked=-10;unsigned generation=0;bool any=false;
+    } pictures;
+    void preview_refresh(){
+        const auto &info=host_info();
+        const unsigned generation=previews::job_generation();
+        if(ImGui::GetTime()-pictures.checked<1.0&&generation==pictures.generation)return;
+        pictures.checked=ImGui::GetTime();pictures.generation=generation;
+        pictures.folder=previews::cache_folder(info.settings_file);
+        pictures.version=previews::cache_version(info.build);
+        previews::load_manifest(pictures.folder,pictures.manifest);
+        const auto state=previews::job_status().state;
+        pictures.any=pictures.manifest.version==pictures.version||state==previews::JobState::Running||state==previews::JobState::Cancelling;
+    }
+    // Whether the Enhancements help strip is drawn tall enough for the pictures.
+    bool preview_band(){
+        if(page!=TEnhancements)return false;
+        preview_refresh();
+        return pictures.any;
+    }
+    // Draws the pictures of `key` at the right of `band`; returns the width they take (0: none) and sets `note` to the
+    // line that stands in for them (being prepared, skipped and why).
+    float preview_images(ImDrawList *list,const ImRect &band,float s,const std::string &key,std::string &note){
+        note.clear();
+        if(key.empty()||!graphics_option(key.c_str())||!preview_band())return 0;
+        const bool running=previews::job_status().state==previews::JobState::Running;
+        const auto p=previews::preview_for(key,pictures.folder,pictures.version,pictures.manifest,running);
+        note=p.note;
+        if(p.status!=previews::OptionPreview::Status::Ready)return 0;
+        const auto &c=ui::palette();
+        const float label=ui::text_size("Off",ui::Font::Semibold,ui::size::kDetail).y;
+        const float room=band.GetHeight()-std::round(12*s)-label-std::round(22*s);   // clear of the footer rule
+        int h=int(room);
+        if(h>=2*previews::kThumbH)h=2*previews::kThumbH;else if(h>=previews::kThumbH)h=previews::kThumbH;
+        if(h<36)return 0;
+        const int w=h*previews::kThumbW/previews::kThumbH;
+        const std::string want=key+"|"+std::to_string(h)+"|"+std::to_string(pictures.generation);
+        if(pictures.loaded!=want){
+            pictures.loaded=want;pictures.ok=false;
+            previews::Image off,on;
+            if(previews::read_png(p.off,off)&&previews::read_png(p.on,on)){
+                const auto fit=[&](const previews::Image &im){
+                    if(h==2*previews::kThumbH){ // nearest 2x
+                        previews::Image out;out.w=w;out.h=h;out.rgba.resize(size_t(w)*size_t(h));
+                        for(int y=0;y<h;++y)for(int x=0;x<w;++x)out.rgba[size_t(y)*size_t(w)+size_t(x)]=im.rgba[size_t(y/2)*size_t(im.w)+size_t(x/2)];
+                        return out;
+                    }
+                    return h==im.h?im:previews::downscale(im,w,h);
+                };
+                const previews::Image a=fit(off),b=fit(on);
+                if(!pictures.texture){
+                    pictures.texture=IM_NEW(ImTextureData)();
+                    pictures.texture->Create(ImTextureFormat_RGBA32,4*previews::kThumbW,2*previews::kThumbH);
+                    ImGui::RegisterUserTexture(pictures.texture);
+                }
+                ImTextureData *t=pictures.texture;
+                for(int y=0;y<h;++y){
+                    std::memcpy(t->GetPixelsAt(0,y),&a.rgba[size_t(y)*size_t(w)],size_t(w)*4);
+                    std::memcpy(t->GetPixelsAt(w,y),&b.rgba[size_t(y)*size_t(w)],size_t(w)*4);
+                }
+                if(t->Status==ImTextureStatus_OK){
+                    const ImTextureRect r{0,0,uint16_t(2*w),uint16_t(h)};
+                    t->Updates.push_back(r);t->UpdateRect=r;t->SetStatus(ImTextureStatus_WantUpdates);
+                }else if(t->Status!=ImTextureStatus_WantCreate)t->SetStatus(ImTextureStatus_WantCreate);
+                pictures.w=w;pictures.h=h;pictures.ok=true;
+            }
+        }
+        if(!pictures.ok||!pictures.texture)return 0;
+        const float gap=std::round(10*s),rim=std::max(1.0f,std::round(2*s));
+        const float total=2*(w+2*rim)+gap;
+        const float x0=std::round(band.Max.x-total),y0=std::round(band.Min.y+std::round(12*s));
+        const float tw=float(pictures.texture->Width),th=float(pictures.texture->Height);
+        for(int k=0;k<2;++k){
+            const float x=x0+k*(w+2*rim+gap);
+            const std::string &name=k?p.on_label:p.off_label;
+            gdl::ui_layout::text(list,"help",std::string("preview_label")+char('0'+k),ImVec2(x,y0),name,ui::Font::Semibold,ui::size::kDetail,k?c.accent:c.secondary,float(w));
+            const ImVec2 a(x+rim,std::round(y0+label+std::round(4*s))+rim),b(a.x+w,a.y+h);
+            list->AddRect(a-ImVec2(rim*2,rim*2),b+ImVec2(rim*2,rim*2),IM_COL32(0,0,0,220),0,rim*2);
+            list->AddRect(a-ImVec2(rim,rim),b+ImVec2(rim,rim),IM_COL32(150,142,160,255),0,rim);
+            list->AddImage(pictures.texture->GetTexRef(),a,b,ImVec2(k*w/tw,0),ImVec2((k+1)*w/tw,h/th));
+            gdl::ui_layout::item("help",std::string("preview_image")+char('0'+k),ImRect(a,b),float(w),float(w));
+        }
+        return total+std::round(16*s);
+    }
+    // The Enhancements page's button: start, stop or resume the background job.
+    void preview_images_row(){
+        const auto &info=host_info();
+        const auto status=previews::job_status();
+        const bool running=status.state==previews::JobState::Running||status.state==previews::JobState::Cancelling;
+        preview_refresh();
+        std::string text="Renders each option off and at its strongest on a few sample levels of your own game, in the background "
+                         "(a few minutes, no window). The pictures stay on this PC beside your settings.";
+        if(running)text=status.message+" ("+std::to_string(status.done)+" of "+std::to_string(status.total)+" pictures). You can keep playing.";
+        else if(status.state==previews::JobState::Failed||status.state==previews::JobState::Cancelled||status.state==previews::JobState::Finished)text=status.message+".";
+        else if(pictures.manifest.version==pictures.version&&pictures.manifest.complete)text="Preview images are ready. Generate again to remake them.";
+        section("Preview images");
+        row("Option preview images",text.c_str(),[&](float width){
+            const char *label=status.state==previews::JobState::Cancelling?"Stopping...":running?"Stop":"Generate preview images";
+            if(ui::button(label,running?ui::Kind::Ghost:ui::Kind::Secondary,width,status.state!=previews::JobState::Cancelling&&!info.executable.empty())){
+                if(running)previews::cancel_job();
+                else{
+                    previews::JobConfig config;
+                    config.executable=info.executable;config.settings_file=info.settings_file;config.build=info.build;
+                    const auto rt=pc_menu_ray_tracing_status();
+                    config.hardware.ray_tracing=rt.available?-1:0;config.hardware.ray_tracing_reason=rt.reason;
+                    if(const char *root=std::getenv("GDL_DATA_ROOT"))config.data_root=root;
+                    config.disk_image=info.disk_image;config.rom_archive=info.rom_archive;
+                    std::string why;
+                    if(previews::start_job(config,&why))set_feedback("Preparing preview images in the background");
+                    else error="Could not start preview images: "+why;
+                    pictures.checked=-10;
+                }
+            }
+        });
+    }
+
+    void help_strip(ImDrawList *list,const ImRect &band,float s){
+        auto &r=rows();const auto &c=ui::palette();
+        ImGuiContext &g=*GImGui;
+        hairline(list,band.Min.x,band.Max.x,band.Min.y+std::round(4*s));
+        const bool use_focus=r.have_focus&&(g.NavCursorVisible||ImGui::GetActiveID()!=0);
+        const RowInfo *info=use_focus?&r.focus:r.have_hover?&r.hover:nullptr;
+        std::string status;ImU32 status_color=c.secondary;
+        if(!transaction.error().empty()){status=transaction.error();status_color=c.danger;}
+        else if(!error.empty()){status=error;status_color=c.danger;}
+        else if(!feedback.empty()&&ImGui::GetTime()-feedback_time<6.0)status=feedback;
+        else if(!transaction.notice().empty()){status=transaction.notice();status_color=c.success;}
+        else if(transaction.changed()){status="Unsaved changes";status_color=c.accent;}
+        std::string detail,cost;
+        if(info&&!info->key.empty()&&info->usable){
+            const std::string t=info->timing;
+            if(t=="preview")detail=can_preview()?"Previewed live on the paused game":"Applies with Apply";
+            else if(t=="play")detail="Applies with Apply; seen in play";
+            else if(t=="restart")detail="Applies at next start";
+            else if(t=="confirm")detail="Asks to keep or revert";
+            else if(t=="apply")detail="Applies with Apply";
+            if(info->cost!=GpuCost::None)cost=std::string("GPU cost: ")+gpu_cost_name(info->cost);
+        }
+        std::string picture_note;
+        const float pictures_w=info&&info->usable?preview_images(list,band,s,info->key,picture_note):0.0f;
+        if(!picture_note.empty())cost=picture_note;   // the cost chip is also on the row label
+        const float top=band.Min.y+std::round(12*s),right_w=std::round((band.GetWidth()-pictures_w)*0.30f);
+        const float left_w=band.GetWidth()-pictures_w-right_w-std::round(16*s);
+        std::string body=info?(info->text.empty()?info->label:info->text):std::string(gamepad_last?"Select an option to see details. LB / RB switches tabs.":"Hover or select an option for details. Click tabs or press Q / E to switch.");
+        if(info&&info->text.size()<90){const char *effect=row_effect(info->key);if(*effect&&body.find(effect)==std::string::npos)body+=std::string(" ")+effect;}
+        const auto lines=two_lines(body,left_w,ui::Font::Regular,ui::size::kDetail+0.5f);
+        float y=top;
+        for(size_t i=0;i<lines.size();++i){
+            const ImVec2 e=gdl::ui_layout::text(list,"help","help"+std::to_string(i),ImVec2(band.Min.x,y),lines[i],ui::Font::Regular,ui::size::kDetail+0.5f,info?c.text:c.tertiary,left_w);
+            y+=e.y+std::round(3*s);
+        }
+        const float rx=band.Max.x-pictures_w-right_w;
+        float ry=top;
+        auto right_text=[&](const std::string &id,const std::string &value,ImU32 color,ui::Font font){
+            const ImVec2 full=ui::text_size(value.c_str(),font,ui::size::kDetail+0.5f);
+            const float w=std::min(full.x,right_w);
+            const ImVec2 e=gdl::ui_layout::text(list,"help",id,ImVec2(rx+right_w-w,ry),value,font,ui::size::kDetail+0.5f,color,right_w);
+            ry+=e.y+std::round(3*s);
+        };
+        // Two lines at most: the status (or else when the option takes effect), then its default when it differs
+        // (or else its GPU cost, or else when it takes effect).
+        const bool show_default=info&&!info->key.empty()&&info->usable&&info->non_default&&picture_note.empty();
+        if(!status.empty())right_text("status",status,status_color,ui::Font::Semibold);
+        else if(!detail.empty())right_text("detail",detail,c.tertiary,ui::Font::Regular);
+        if(show_default)right_text("default","Default: "+info->default_value,c.tertiary,ui::Font::Regular);
+        else if(!cost.empty())right_text("cost",cost,c.tertiary,ui::Font::Regular);
+        else if(!status.empty()&&!detail.empty())right_text("detail",detail,c.tertiary,ui::Font::Regular);
+    }
+
+    void footer(ImDrawList *list,const ImRect &band,float s){
+        const auto d=prompt_device();
+        const bool changed=transaction.changed();
+        enum Act{ASelect,ABack,APage,AApply,ARevert,ADefault,ACompare,ARevertTab};
+        std::vector<gdl::ui_layout::Prompt> items;std::vector<Act> acts;
+        items.push_back({theme::Prompt::Confirm,-1,"Enter",nullptr,"Select"});acts.push_back(ASelect);
+        items.push_back({theme::Prompt::Back,-1,"Esc",nullptr,host.close_label=="Resume game"?"Resume":"Back"});acts.push_back(ABack);
+        items.push_back({theme::Prompt::PagePrev,int(theme::Prompt::PageNext),"Q","E","Tab"});acts.push_back(APage);
+        if(changed){
+            // options extras: Revert tab (this tab's changes), and Revert all when other tabs have changes too
+            const bool here=tab_changed(page),elsewhere=changes_elsewhere();
+            items.push_back({theme::Prompt::Alternate,-1,"Ctrl+S",nullptr,"Apply & Save"});acts.push_back(AApply);
+            items.push_back({theme::Prompt::Select,-1,"Ctrl+Z",nullptr,here?"Revert tab":"Revert all"});acts.push_back(here?ARevertTab:ARevert);
+            if(here&&elsewhere){items.push_back({theme::Prompt::Start,-1,"Ctrl+Shift+Z",nullptr,"Revert all"});acts.push_back(ARevert);}
+        }
+        // Hold to compare the paused game with the saved settings (Before) and with the changes (After).
+        if(can_preview()&&(page==TEnhancements||previewed)){items.push_back({theme::Prompt::Before,int(theme::Prompt::After),"C","V","Before / After"});acts.push_back(ACompare);}
+        if(last_focus_valid&&last_focus.non_default&&last_focus.usable&&!last_focus.key.empty()){items.push_back({theme::Prompt::Extra,-1,"Del",nullptr,"Default"});acts.push_back(ADefault);}
+        const float ph=std::round(24*s);
+        std::vector<ImRect> rects;
+        const float used=gdl::ui_layout::prompts(list,ImVec2(band.Min.x,band.Min.y+std::round((band.GetHeight()-ph)*0.5f)),ph,band.GetWidth(),items,d,false,&rects);
+        peek_prompt_valid=false;
+        for(size_t i=0;i<rects.size();++i)if(acts[i]==ACompare){peek_prompt=rects[i];peek_prompt_valid=true;}
+        // After Apply: what waits for the next start, at the right end of the footer.
+        if(!restart_note.empty()){
+            const float gap=std::round(24*s),room=band.GetWidth()-used-gap;
+            const ImVec2 e=ui::text_size(restart_note.c_str(),ui::Font::Regular,ui::size::kDetail+0.5f);
+            if(room>std::round(80*s)){
+                const float w=std::min(e.x,room);
+                gdl::ui_layout::text(list,"footer","note:restart",ImVec2(band.Max.x-w,std::round(band.Min.y+(band.GetHeight()-e.y)*0.5f)),restart_note,ui::Font::Regular,ui::size::kDetail+0.5f,ui::palette().accent,room);
+            }
+        }
+        hairline(list,band.Min.x,band.Max.x,band.Min.y);
+        if(transaction.requires_revert()||binding_dialog!=BindingDialog::None)return;
+        const int clicked=gdl::ui_layout::prompt_clicks(rects);
+        if(clicked<0)return;
+        switch(acts[size_t(clicked)]){
+        case ABack:request_back=true;break;
+        case APage:step_page(ImGui::GetIO().MousePos.x>(rects[size_t(clicked)].Min.x+rects[size_t(clicked)].Max.x)*0.5f?1:-1);break;
+        case AApply:feedback.clear();error.clear();apply_and_save();break;
+        case ARevert:revert_all();break;
+        case ARevertTab:revert_tab();break;
+        case ADefault:reset_focused();break;
+        default:break;
+        }
+    }
+
+    void revert_all(){transaction.cancel();transaction.clear_message();set_feedback("Changes reverted");error.clear();}
+    void reset_focused(){
+        if(last_focus_valid&&!last_focus.key.empty()&&last_focus.usable&&last_focus.non_default){
+            row_reset(transaction.draft(),last_focus.key,last_focus.player);
+            set_feedback(last_focus.label+" reset to default");transaction.clear_message();
+        }
+    }
+    double feedback_time=-10;
+    void set_feedback(std::string text){feedback=std::move(text);feedback_time=ImGui::GetTime();}
+
+    void leave_dialog(){
+        if(open_leave_popup){ImGui::OpenPopup("Unsaved changes##gdl");open_leave_popup=false;}
+        const auto screen=ImGui::GetIO().DisplaySize;
+        ImGui::SetNextWindowPos(ImVec2(screen.x*0.5f,screen.y*0.5f),ImGuiCond_Always,ImVec2(0.5f,0.5f));
+        ImGui::SetNextWindowSize(ImVec2(std::min(ui::px(420),screen.x-ui::px(24)),0));
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding,ImVec2(ui::px(22),ui::px(20)));
+        if(ImGui::BeginPopupModal("Unsaved changes##gdl",nullptr,ImGuiWindowFlags_NoTitleBar|ImGuiWindowFlags_NoSavedSettings|ImGuiWindowFlags_NoMove)){
+            ImGuiWindow *w=ImGui::GetCurrentWindow();
+            gdl::ui_layout::region("modal",ImRect(w->Pos,w->Pos+w->Size));
+            ui::text("Keep your changes?",ui::Font::Semibold,ui::size::kLead,ui::palette().text);ui::gap(14);
+            const float bw=available_width();
+            if(ui::button("Apply and leave",ui::Kind::Primary,bw)){apply_and_save();ImGui::CloseCurrentPopup();if(!transaction.changed())close_after=true;}
+            ImGui::SetItemDefaultFocus();ui::gap(8);
+            if(ui::button("Discard and leave",ui::Kind::Secondary,bw)){ImGui::CloseCurrentPopup();close_after=true;}
+            ui::gap(8);
+            if(ui::button("Keep editing",ui::Kind::Ghost,bw)||ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight,false)||ImGui::IsKeyPressed(ImGuiKey_Escape,false))ImGui::CloseCurrentPopup();
+            ImGui::EndPopup();
+        }
+        ImGui::PopStyleVar();
+    }
+
+    void back(){
+        if(transaction.changed()){open_leave_popup=true;return;}
+        close();
+    }
+
+    int walk_frame=0,walk_steps=0,walk_tab_start=-1;std::string walk_last;int walk_same=0;
+    int walk_button=-1;bool walk_done=false;
+    void walk(){
+        static const bool on=[]{const char *v=std::getenv("GDL_UI_NAV_WALK");return v&&*v=='1';}();
+        if(!on)return;
+        static SDL_Joystick *pad=[]{
+            SDL_VirtualJoystickDesc desc{};SDL_INIT_INTERFACE(&desc);
+            desc.type=SDL_JOYSTICK_TYPE_GAMEPAD;desc.vendor_id=0x045e;desc.product_id=0x028e;
+            desc.naxes=SDL_GAMEPAD_AXIS_COUNT;desc.nbuttons=SDL_GAMEPAD_BUTTON_COUNT;
+            desc.axis_mask=(1u<<SDL_GAMEPAD_AXIS_COUNT)-1;desc.button_mask=(1u<<SDL_GAMEPAD_BUTTON_COUNT)-1;
+            desc.name="GDL menu walk controller";
+            const SDL_JoystickID id=SDL_AttachVirtualJoystick(&desc);
+            SDL_Joystick *j=id?SDL_OpenJoystick(id):nullptr;
+            std::cout<<"Nav walk: virtual controller "<<(j?"attached":"FAILED")<<std::endl;
+            return j;
+        }();
+        if(!pad)return;
+        ++walk_frame;if(walk_frame<8)return;
+        if(walk_tab_start<0)walk_tab_start=page;
+        const int phase=walk_frame%3;
+        const std::string now=rows().have_focus?rows().focus.label:std::string();
+        if(phase==0){
+            if(now==walk_last)++walk_same;else{walk_same=0;walk_last=now;}
+            if(walk_same>=4||walk_steps>200){
+                walk_same=0;walk_steps=0;walk_last.clear();
+                if((page+1)%tab_count==walk_tab_start){if(!walk_done){walk_done=true;std::cout<<"Nav walk: done"<<std::endl;}return;}
+                SDL_SetJoystickVirtualButton(pad,SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER,true);walk_button=SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER;
+                return;
+            }
+            ++walk_steps;SDL_SetJoystickVirtualButton(pad,SDL_GAMEPAD_BUTTON_DPAD_DOWN,true);walk_button=SDL_GAMEPAD_BUTTON_DPAD_DOWN;
+        }else if(phase==1&&walk_button>=0){SDL_SetJoystickVirtualButton(pad,walk_button,false);walk_button=-1;}
+    }
+
+    ImRect peek_prompt;bool peek_prompt_valid=false;
+    void read_peek(){
+        peek=Peek::None;
+        if(const char *forced=test_env("GDL_MENU_TEST_PEEK");forced&&can_preview()){peek=std::string(forced)=="before"?Peek::Before:Peek::After;return;}
+        if(!can_preview()||busy_last||transaction.requires_revert()||binding_dialog!=BindingDialog::None||
+           ImGui::IsPopupOpen(nullptr,ImGuiPopupFlags_AnyPopupId|ImGuiPopupFlags_AnyPopupLevel))return;
+        const auto &io=ImGui::GetIO();
+        const bool keys=!io.WantTextInput&&!io.KeyCtrl&&!io.KeyAlt;
+        if(ImGui::IsKeyDown(ImGuiKey_GamepadL2)||(keys&&ImGui::IsKeyDown(ImGuiKey_C)))peek=Peek::Before;
+        else if(ImGui::IsKeyDown(ImGuiKey_GamepadR2)||(keys&&ImGui::IsKeyDown(ImGuiKey_V)))peek=Peek::After;
+        else if(peek_prompt_valid&&ImGui::IsMouseDown(ImGuiMouseButton_Left)&&peek_prompt.Contains(io.MousePos)&&peek_prompt.Contains(io.MouseClickedPos[0]))
+            peek=io.MousePos.x<(peek_prompt.Min.x+peek_prompt.Max.x)*0.5f?Peek::Before:Peek::After;
+    }
+    // The plaque shown at the top while Before / After is held.
+    void peek_banner(const gdl::ui_layout::Frame &f,float s){
+        ImDrawList *fg=ImGui::GetForegroundDrawList();
+        const auto &c=ui::palette();
+        const char *title=peek==Peek::Before?"Before":"After";
+        const bool same=pc_menu_preview_settings(transaction.saved(),transaction.draft())==transaction.saved();
+        const std::string sub=same?std::string("No changes to compare yet"):peek==Peek::Before?std::string("The saved settings"):std::string("Your changes");
+        const auto device=prompt_device();
+        const char *other=device==gdl::ui_layout::Device::Keyboard?(peek==Peek::Before?"V":"C"):
+            device==gdl::ui_layout::Device::PlayStation?(peek==Peek::Before?"R2":"L2"):device==gdl::ui_layout::Device::Nintendo?(peek==Peek::Before?"ZR":"ZL"):(peek==Peek::Before?"RT":"LT");
+        const std::string hint=std::string("Hold ")+other+(peek==Peek::Before?" for After":" for Before")+", release to return to the options";
+        const float title_px=std::round(30*s),pad=std::round(22*s),gap=std::round(4*s);
+        const ImVec2 te=theme::title_font()->CalcTextSizeA(title_px,FLT_MAX,0,title);
+        const ImVec2 se=ui::text_size(sub.c_str(),ui::Font::Semibold,ui::size::kBody),he=ui::text_size(hint.c_str(),ui::Font::Regular,ui::size::kDetail);
+        const float w=std::max({te.x,se.x,he.x})+pad*2,h=te.y+se.y+he.y+gap*2+pad*1.2f;
+        const ImVec2 a(std::round(f.display.x*0.5f-w*0.5f),f.safe.Min.y),b(a.x+w,a.y+h);
+        theme::stone_panel(fg,a,b,6*s,true,0.92f);
+        theme::frame(fg,a,b);
+        float y=a.y+pad*0.6f;
+        gdl::ui_layout::title(fg,"modal","peek:title",ImVec2(std::round(f.display.x*0.5f-te.x*0.5f),y),title,title_px,c.accent);
+        y+=te.y+gap;
+        gdl::ui_layout::text(fg,"modal","peek:sub",ImVec2(std::round(f.display.x*0.5f-se.x*0.5f),y),sub,ui::Font::Semibold,ui::size::kBody,c.text);
+        y+=se.y+gap;
+        gdl::ui_layout::text(fg,"modal","peek:hint",ImVec2(std::round(f.display.x*0.5f-he.x*0.5f),y),hint,ui::Font::Regular,ui::size::kDetail,c.secondary);
+    }
+    void draw(){
+        if(!opened)return;
+        transaction.tick();
+        const auto display=ImGui::GetIO().DisplaySize;
+        if(display.x<=0||display.y<=0)return;
+        ImGuiContext &g=*GImGui;
+        theme::ensure_loaded(host_info().disk_image);
+        theme::apply();
+        if(high_contrast())ui::set_palette(&contrast_palette());   // options extras: high-contrast menu text
+        const float s=gdl::ui_layout::menu_scale_for(display,transaction.draft().ui_scale);
+        ui::set_dark(true);ui::apply_style(s);ui::begin_frame(ImGui::GetIO().DeltaTime);
+        g_tab=page;
+        if(draw_gallery(s))return;
+        walk();
+        auto &r=rows();
+        r.draft=&transaction.draft();r.saved=&transaction.saved();r.player=player;r.keys.clear();
+        r.focus_top=r.next_top;r.focus_window=r.next_window;r.focus_bottom=r.have_focus&&(g.NavCursorVisible||ImGui::GetActiveID()!=0)?r.next_bottom:-1.0f;
+        r.have_focus=r.have_hover=false;r.next_bottom=-1;
+        const int drawn_page=page;
+        if(!busy_last&&!transaction.requires_revert()&&binding_dialog==BindingDialog::None){
+            auto &io=ImGui::GetIO();
+            int direction=int(ImGui::IsKeyPressed(ImGuiKey_GamepadR1,false))-int(ImGui::IsKeyPressed(ImGuiKey_GamepadL1,false));
+            if(!io.WantTextInput&&!io.KeyCtrl)direction+=int(ImGui::IsKeyPressed(ImGuiKey_E,false))-int(ImGui::IsKeyPressed(ImGuiKey_Q,false));
+            if(io.KeyCtrl&&ImGui::IsKeyPressed(ImGuiKey_Tab,false))direction+=io.KeyShift?-1:1;
+            if(direction)step_page(direction>0?1:-1);
+            const bool reset=ImGui::IsKeyPressed(ImGuiKey_GamepadFaceUp,false)||(!io.WantTextInput&&ImGui::IsKeyPressed(ImGuiKey_Delete,false));
+            if(reset)reset_focused();
+            // options extras: View / Ctrl+Z revert this tab (or all when it has none), Start (Menu) / Ctrl+Shift+Z revert all
+            const bool every=ImGui::IsKeyPressed(ImGuiKey_GamepadStart,false)||(io.KeyCtrl&&io.KeyShift&&!io.WantTextInput&&ImGui::IsKeyPressed(ImGuiKey_Z,false));
+            const bool revert=!every&&(ImGui::IsKeyPressed(ImGuiKey_GamepadBack,false)||(io.KeyCtrl&&!io.WantTextInput&&ImGui::IsKeyPressed(ImGuiKey_Z,false)));
+            if(every&&transaction.changed())revert_all();
+            else if(revert&&transaction.changed())revert_smart();
+            const bool apply=ImGui::IsKeyPressed(ImGuiKey_GamepadFaceLeft,false)||(io.KeyCtrl&&ImGui::IsKeyPressed(ImGuiKey_S,false));
+            if(apply&&transaction.changed()){feedback.clear();error.clear();apply_and_save();}
+            if(ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight,false))request_back=true;
+        }
+        if(request_back){request_back=false;if(!ImGui::IsPopupOpen(nullptr,ImGuiPopupFlags_AnyPopupId|ImGuiPopupFlags_AnyPopupLevel))back();if(!opened)return;}
+        load_test_scene();
+        read_peek();
+        gdl::ui_layout::begin((std::string("options:")+tab_names[page]).c_str(),display);
+        const auto f=gdl::ui_layout::make_frame(display,s,42,46,preview_band()?136.0f:48.0f);
+        const ImRect col_header=gdl::ui_layout::column(f.header,1120,s),col_body=gdl::ui_layout::column(f.body,1120,s);
+        const ImRect col_help=gdl::ui_layout::column(f.help,1120,s),col_footer=gdl::ui_layout::column(f.footer,1120,s);
+        const ImRect col_list(col_body.Min,ImVec2(col_body.Max.x,col_body.Max.y-std::round(14*s)));
+        gdl::ui_layout::region("header",col_header);gdl::ui_layout::region("body",col_body);
+        gdl::ui_layout::region("help",col_help);gdl::ui_layout::region("footer",col_footer);
+        // In a game session the paused scene stays visible: a soft dim instead of the opaque backdrop, a translucent shell as
+        // wide as the column (the scene shows at both sides), and nothing at all while Before / After is held.
+        const bool game_behind=scene_behind();
+        draw_test_scene(ImGui::GetBackgroundDrawList(),display);
+        if(peek==Peek::None)gdl::ui_layout::backdrop(ImGui::GetBackgroundDrawList(),display,game_behind?(high_contrast()?215:150):255);
+        ImGui::SetNextWindowPos(ImVec2(0,0));ImGui::SetNextWindowSize(display);
+        if(request_focus&&open_frames==0)ImGui::SetNextWindowFocus();
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding,ImVec2(0,0));
+        ImGui::Begin("PC settings##gdl-root",nullptr,ImGuiWindowFlags_NoDecoration|ImGuiWindowFlags_NoMove|ImGuiWindowFlags_NoSavedSettings|ImGuiWindowFlags_NoScrollWithMouse|ImGuiWindowFlags_NoBackground|ImGuiWindowFlags_NoScrollbar);
+        ImGuiWindow *root=ImGui::GetCurrentWindow();
+        const float shell_inset=std::round(10*s);
+        ImRect area=f.safe;
+        if(game_behind){
+            const float side=std::round(24*s);
+            area=ImRect(ImVec2(std::max(f.safe.Min.x,col_body.Min.x-side),f.safe.Min.y),ImVec2(std::min(f.safe.Max.x,col_body.Max.x+side),f.safe.Max.y));
+        }
+        const ImRect shell(area.Min-ImVec2(shell_inset,shell_inset),area.Max+ImVec2(shell_inset,shell_inset));
+        theme::stone_panel(root->DrawList,shell.Min,shell.Max,6*s,true,game_behind?(high_contrast()?0.98f:0.9f):1.0f);
+        theme::frame(root->DrawList,shell.Min,shell.Max);
+        ImGui::BeginDisabled(transaction.requires_revert()||binding_dialog!=BindingDialog::None);
+        header(root->DrawList,col_header,s);
+
+        const float inset=std::round(12*s);
+        const bool show_scrollbar=display.x>=640.0f;
+        ImGui::SetCursorScreenPos(col_list.Min);
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding,ImVec2(inset,std::round(6*s)));
+        ImGui::PushStyleVar(ImGuiStyleVar_ScrollbarSize,std::max(4.0f,std::round(6*s)));
+        ImGui::PushStyleColor(ImGuiCol_ChildBg,IM_COL32(0,0,0,0));
+        ImGui::PushStyleColor(ImGuiCol_ScrollbarBg,IM_COL32(0,0,0,0));
+        ImGui::PushStyleColor(ImGuiCol_ScrollbarGrab,ui::fade(ui::palette().secondary,0.45f));
+        ImGui::PushStyleColor(ImGuiCol_ScrollbarGrabHovered,ui::fade(ui::palette().accent,0.75f));
+        ImGui::PushStyleColor(ImGuiCol_ScrollbarGrabActive,ui::palette().accent);
+        ImGui::BeginChild("##page-content",col_list.GetSize(),ImGuiChildFlags_AlwaysUseWindowPadding|ImGuiChildFlags_NavFlattened,
+            show_scrollbar?ImGuiWindowFlags_None:ImGuiWindowFlags_NoScrollbar);
+        content_window=ImGui::GetCurrentWindow();
+        if(page!=drawn_page||page!=shown_page){ImGui::SetScrollY(0);shown_page=page;}
+        if(static const char *const scroll=std::getenv("GDL_MENU_SCROLL");scroll)ImGui::SetScrollY(ui::px(float(std::atof(scroll))));
+        if(request_focus&&open_frames<=1)focus_content=true;
+        if(focus_content){
+            focus_content=false;
+            if(const ImGuiID remembered=page_focus[size_t(page)]){ImGui::SetFocusID(remembered,content_window);g.NavCursorVisible=true;}
+            else rows().focus_first=true;
+        }
+        if(auto &draft=transaction.draft();draft.preset!="custom"&&!preset_matches(draft,draft.preset))draft.preset="custom";
+        g_tab=page;
+        switch(page){
+            case TEnhancements:enhancements_page();break;
+            case TAudio:audio_page();break;
+            case TControls:controls_page();break;
+            case TCheats:cheats_page();break;
+            default:general_page();break;
+        }
+        tab_tools_rows();        // options extras: Restore defaults for this tab
+        ui::gap(18);
+        const float scroll_y=ImGui::GetScrollY(),scroll_max=ImGui::GetScrollMaxY();
+        const ImVec2 page_min=content_window->Pos,page_max=content_window->Pos+content_window->Size;
+        ImGui::EndChild();
+        ImGui::PopStyleColor(5);ImGui::PopStyleVar(2);
+
+        {
+            ImDrawList *cue=root->DrawList;const ImU32 shade=IM_COL32(8,5,10,230),clear=IM_COL32(8,5,10,0);const float band=std::round(26*s);
+            if(scroll_max-scroll_y>1.0f){
+                cue->AddRectFilledMultiColor(ImVec2(page_min.x,page_max.y-band),page_max,clear,clear,shade,shade);
+                const float mid=(page_min.x+page_max.x)*0.5f,w=std::round(7*s),y=page_max.y-std::round(8*s);
+                cue->AddTriangleFilled(ImVec2(mid-w,y-w*0.6f),ImVec2(mid+w,y-w*0.6f),ImVec2(mid,y+w*0.4f),ui::fade(ui::palette().accent,0.8f));
+            }
+            if(scroll_y>1.0f)cue->AddRectFilledMultiColor(page_min,ImVec2(page_max.x,page_min.y+band),shade,shade,clear,clear);
+        }
+        help_strip(root->DrawList,col_help,s);
+        ImGui::EndDisabled();
+        footer(root->DrawList,col_footer,s);
+        binding_popup();confirmation_popup();leave_dialog();profile_popup();quality_tick();
+        if(close_after){close_after=false;close();}
+        nav_in_content=g.NavWindow&&in_window(g.NavWindow,content_window);
+        if(nav_in_content&&g.NavId)page_focus[size_t(page)]=g.NavId;
+        busy_last=ImGui::IsPopupOpen(nullptr,ImGuiPopupFlags_AnyPopupId|ImGuiPopupFlags_AnyPopupLevel)||ImGui::GetActiveID()!=0||ImGui::GetIO().WantTextInput;
+        last_focus=r.focus;last_focus_valid=r.have_focus&&g.NavCursorVisible;
+        if(!last_focus_valid&&r.have_hover){last_focus=r.hover;last_focus_valid=true;}
+        if(opened)update_preview();
+        if(peek!=Peek::None){
+            // Held compare: the menu is still laid out (focus and scroll stay where they are) but drawn fully transparent.
+            for(ImDrawList *list:{root->DrawList,content_window?content_window->DrawList:nullptr})
+                if(list)for(int i=0;i<list->VtxBuffer.Size;++i)list->VtxBuffer[i].col&=~IM_COL32_A_MASK;
+            peek_banner(f,s);
+        }
+        ImGui::End();ImGui::PopStyleVar();
+        gdl::ui_layout::end();
+        if(++open_frames>=2)request_focus=false;
+    }
+
+    bool in_window(ImGuiWindow *window,ImGuiWindow *ancestor)const{
+        for(;window;window=window->ParentWindow)if(window==ancestor)return true;
+        return false;
+    }
+
+    bool draw_gallery(float s){
+        static const std::string which=[]{const char *v=std::getenv("GDL_UI_GALLERY");return std::string(v?v:"");}();
+        if(which.empty()||which.rfind("options",0)==0)return false;
+        static FrontEnd front;
+        static bool shown=false;
+        if(which=="title"||which=="pause"||which=="pause_confirm"){
+            if(!shown){shown=true;if(which=="title"){front.show_title();front.set_game_ready(true);}else front.show_pause(0,true);}
+            if(which=="pause_confirm"&&!front.confirming()){SDL_Event e{};e.type=SDL_EVENT_KEY_DOWN;e.key.scancode=SDL_SCANCODE_UP;front.process_event(e);front.process_event(e);
+                e.key.scancode=SDL_SCANCODE_RETURN;front.process_event(e);}
+            ImGui::GetBackgroundDrawList()->AddRectFilled(ImVec2(0,0),ImGui::GetIO().DisplaySize,IM_COL32(40,34,30,255));
+            front.draw(transaction.draft().ui_scale);
+            gallery_walk_front(front);
+            return true;
+        }
+        if(gallery_hook()&&gallery_hook()(which,transaction.draft().ui_scale))return true;
+        (void)s;return false;
+    }
+
+    void gallery_walk_front(FrontEnd &front){
+        static const bool on=[]{const char *v=std::getenv("GDL_UI_NAV_WALK");return v&&*v=='1';}();
+        if(!on)return;
+        static int frame=0;static int moves=0;
+        if(++frame<4||(frame&1)||moves>=8)return;
+        nav_log('V',front.selected_label());
+        SDL_Event e{};e.type=SDL_EVENT_GAMEPAD_BUTTON_DOWN;e.gbutton.button=SDL_GAMEPAD_BUTTON_DPAD_DOWN;front.process_event(e);++moves;
+    }
+
+#include "pc_menu_extras.inc"
+};
+
+PcMenu::PcMenu(const PcSettings &initial,PcMenuCallbacks callbacks):impl(std::make_unique<Impl>(initial,std::move(callbacks))){}
+PcMenu::~PcMenu()=default;
+void PcMenu::open(){
+    if(impl->opened)return;
+    impl->transaction.cancel();impl->transaction.clear_message();impl->feedback.clear();impl->error.clear();impl->opened=true;impl->request_focus=true;
+    impl->previewed.reset();impl->highlight.reset();impl->peek=Impl::Peek::None;impl->restart_note.clear();impl->perf_at=-10;
+    impl->shown_page=-1;impl->open_frames=0;impl->open_on_page=false;impl->busy_last=false;impl->last_focus_valid=false;
+    menu_theme::ensure_loaded(host_info().disk_image);
+    if(const char *prompts=std::getenv("GDL_MENU_PROMPTS")){
+        const std::string v=prompts;impl->gamepad_last=v!="keyboard";
+        impl->pad_style=v=="playstation"?menu_theme::Pad::PlayStation:v=="nintendo"?menu_theme::Pad::Nintendo:menu_theme::Pad::Xbox;
+    }
+    if(const char *focus=std::getenv("GDL_MENU_FOCUS");focus&&std::string(focus)=="page")impl->focus_content=impl->open_on_page=true;
+    if(const char *start=std::getenv("GDL_MENU_PAGE")){const int number=std::atoi(start);if(number>=0&&number<page_count)impl->page=map_legacy_page(unsigned(number));}
+    if(const char *tab=std::getenv("GDL_MENU_TAB")){const int number=std::atoi(tab);if(number>=0&&number<tab_count)impl->page=number;}
+    impl->focus_content=true;
+    // Diagnostics for headless pictures (with GDL_MENU_TEST_SCENE, see Impl): GDL_MENU_TEST_DRAFT_LEVEL=0..3 puts that
+    // enhancement preset into the draft (unsaved changes, previewed); GDL_MENU_TEST_RESTART_NOTE=1 changes Skip start-up
+    // screens and applies, so the footer shows what waits for the next start.
+    if(const char *level=Impl::test_env("GDL_MENU_TEST_DRAFT_LEVEL")){
+        apply_enhancement_level(impl->transaction.draft(),std::atoi(level));
+        impl->transaction.draft().scene_source=true;
+    }
+    if(Impl::test_env("GDL_MENU_TEST_RESTART_NOTE")){
+        impl->transaction.draft().skip_boot=!impl->transaction.draft().skip_boot;
+        impl->apply_and_save();
+    }
+    if(const char *g=std::getenv("GDL_UI_GALLERY");g&&std::string(g)=="options_remap"){
+        impl->page=TControls;impl->player=0;impl->edit_binding(4,true);impl->binding_dialog=Impl::BindingDialog::Waiting;
+    }
+}
+bool PcMenu::close(){return impl->close();}
+bool PcMenu::is_open()const{return impl->opened;}
+void PcMenu::set_player_devices(const std::array<std::string,4> &ids){
+    impl->transaction.draft().gamepad_devices=ids;impl->feedback.clear();impl->error.clear();
+    impl->apply_and_save();
+    impl->set_feedback(impl->transaction.error().empty()?"Players assigned and saved":"");
+}
+namespace{std::atomic<int> g_prompt_style{-1};}
+void set_prompt_style(const std::string &style){g_prompt_style.store(style=="xbox"?0:style=="playstation"?1:style=="nintendo"?2:-1);}
+int prompt_style_override(){return g_prompt_style.load();}
+bool PcMenu::capturing()const{return impl->binding_dialog==Impl::BindingDialog::Waiting;}
+bool PcMenu::confirmation_pending()const{return impl->transaction.requires_revert();}
+const PcSettings &PcMenu::saved_settings()const{return impl->transaction.saved();}
+void PcMenu::adopt_settings(const PcSettings &settings){impl->transaction.adopt(settings);}
+bool PcMenu::process_event(const SDL_Event &event){return impl->process_event(event);}
+void PcMenu::tick(){if(impl->opened)impl->transaction.tick();}
+void PcMenu::draw(){impl->draw();}
+// ---- Options extras (agent options_extras, 2026-11-26)
+void pc_menu_apply_enhancement_level(PcSettings &s,int level){apply_enhancement_level(s,level);}
+bool pc_menu_copy_tab(PcSettings &to,const PcSettings &from,int tab){return copy_tab_fields(to,from,tab);}
+bool pc_menu_tab_differs(const PcSettings &a,const PcSettings &b,int tab){
+    PcSettings probe=a;
+    return copy_tab_fields(probe,b,tab)&&probe!=a;
+}
+bool PcMenu::apply_and_save(const PcSettings &next,std::string &error){
+    impl->transaction.draft()=next;
+    const auto result=impl->apply_and_save();
+    error=impl->transaction.error();
+    return result==SettingsTransaction::Result::Saved||result==SettingsTransaction::Result::Unchanged||result==SettingsTransaction::Result::Confirm;
+}
+bool PcMenu::apply_and_save_for_test(const PcSettings &draft,std::string &error){
+    impl->transaction.draft()=draft;
+    auto result=impl->apply_and_save();
+    if(result==SettingsTransaction::Result::Confirm)result=impl->transaction.confirm();
+    error=impl->transaction.error();
+    return result==SettingsTransaction::Result::Saved||result==SettingsTransaction::Result::Unchanged;
+}
+void PcMenu::select_page(unsigned page){
+    if(page>=unsigned(page_count))throw std::out_of_range("unknown settings page");
+    impl->page=map_legacy_page(page);
+    impl->focus_content=true;
+}
+void set_ui_gallery_hook(std::function<bool(const std::string&,float)> hook){gallery_hook()=std::move(hook);}
+int pc_menu_enhancement_level(const PcSettings &settings){return matching_enhancement_level(settings);}
+void pc_menu_set_enhancement_level(PcSettings &settings,int level){apply_enhancement_level(settings,level);}
+const char *pc_menu_apply_timing(const std::string &key){return apply_timing_of(key);}
+PcSettings pc_menu_preview_settings(const PcSettings &saved,const PcSettings &draft){
+    PcSettings out=saved;copy_preview_fields(out,draft);return out;
+}
+void PcMenu::set_close_label(const std::string &label){impl->host.close_label=label;}
+void set_pc_menu_host_info(PcMenuHostInfo info){host_info()=std::move(info);}
+const PcMenuHostInfo &pc_menu_host_info(){return host_info();}
+void publish_operator_inputs(unsigned held){operator_inputs.store(held,std::memory_order_relaxed);}
+bool pc_menu_ships_nvidia(const PcMenuHostInfo &info){
+    return has_dll(info,"nvngx_dlss.dll")||has_dll(info,"nvngx_dlssg.dll")||has_dll(info,"sl.dlss.dll")||has_dll(info,"sl.reflex.dll");
+}
+namespace {
+struct RayTracingState {std::mutex lock;bool reported=false,supported=true;std::string reason;};
+RayTracingState &ray_tracing_state(){static RayTracingState state;return state;}
+}
+namespace {std::atomic<bool> multiplayer_session{false};}
+void set_pc_menu_multiplayer(bool active){multiplayer_session.store(active,std::memory_order_relaxed);}
+bool pc_menu_multiplayer(){return multiplayer_session.load(std::memory_order_relaxed);}
+void set_pc_menu_ray_tracing(bool supported,const std::string &reason){
+    auto &state=ray_tracing_state();std::lock_guard<std::mutex> hold(state.lock);
+    state.reported=true;state.supported=supported;state.reason=supported?std::string():(reason.empty()?std::string("this graphics card cannot trace rays"):reason);
+}
+MenuTechniqueStatus pc_menu_ray_tracing_status(){
+    auto &state=ray_tracing_state();std::lock_guard<std::mutex> hold(state.lock);
+    if(!state.reported||state.supported)return {};
+    return {false,state.reason};
+}
+MenuTechniqueStatus pc_menu_technique_status(const std::string &name,const PcMenuHostInfo &info){
+    if(name=="ray_tracing")return pc_menu_ray_tracing_status();
+    if(name=="off"||name.compare(0,4,"msaa")==0)return {};
+    const char *missing=nullptr;
+    if(name=="dlaa"||name.compare(0,5,"dlss_")==0) {
+        if(name=="dlss_g"){
+            if(!has_dll(info,"sl.interposer.dll")||!has_dll(info,"sl.common.dll")||!has_dll(info,"sl.dlss.dll")||
+               !has_dll(info,"nvngx_dlss.dll")||!has_dll(info,"sl.dlss_g.dll")||!has_dll(info,"nvngx_dlssg.dll")||
+               !has_dll(info,"sl.reflex.dll")||!has_dll(info,"sl.pcl.dll"))missing="the NVIDIA DLSS Frame Generation files are not in runtime_dlls";
+        }
+        else if(!has_dll(info,"nvngx_dlss.dll")||!has_dll(info,"sl.dlss.dll"))missing="the NVIDIA DLSS files are not in runtime_dlls";
+    }
+    else if(name.compare(0,4,"fsr_")==0){if(!has_dll(info,"amd_fidelityfx_dx12.dll"))missing="the AMD FidelityFX file is not in runtime_dlls";}
+    else if(name.compare(0,5,"xess_")==0){if(!has_dll(info,"libxess.dll"))missing="the Intel XeSS file is not in runtime_dlls";}
+    else if(name=="reflex"){if(!has_dll(info,"sl.reflex.dll"))missing="the NVIDIA Reflex files are not in runtime_dlls";}
+    else return {false,"unknown technique"};
+    if(missing)return {false,missing};
+    if(name=="dlss_g"||name=="fsr_fg"||name=="reflex")return {};
+    if(upscaler_variable_value(name).empty())return {false,"unknown upscaler quality"};
+    return {};
+}
+}

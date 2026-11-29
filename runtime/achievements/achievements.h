@@ -1,0 +1,70 @@
+#pragma once
+// Achievements (docs/achievements.md). The tracker reads guest RAM once per logic frame (never writes it),
+// keeps lifetime statistics in <saves>/achievements.ini, and reports each unlock to RecompLauncher as an
+// event over its RL_SESSION pipe (Recomp Achievements protocol, "events" source; runtime/achievements/rl_client.h).
+// The platform shows a pop-up for each new unlock and an Achievements screen listing them all.
+#include <array>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <vector>
+
+namespace gdl::achievements {
+
+enum class Tier : uint8_t { Quick, Medium, Long, Epic };
+const char *tier_name(Tier tier);
+
+struct Definition {
+    int id;                  // stable id in the hosted Recomp Achievements list
+    const char *key;         // event name sent to RecompLauncher ("ach_" + key)
+    const char *title;
+    const char *description;
+    int points;              // 5, 10, 25 or 50 (Recomp Achievements rule)
+    Tier tier;
+    uint32_t target;         // progress target; 1 = a single moment
+    const char *type;        // "progression", "win", "missable" or "" (hosted list field)
+};
+const std::vector<Definition> &definitions();
+
+struct Entry {
+    const Definition *def = nullptr;
+    bool unlocked = false;
+    int64_t unlocked_at = 0; // unix seconds
+    uint32_t progress = 0;   // clamped to target
+};
+struct Snapshot {
+    std::vector<Entry> entries;
+    int unlocked = 0, points = 0, total_points = 0;
+    bool tracking = true;    // false: cheats, replays or tests are running (nothing is recorded)
+    std::string paused_reason;
+};
+
+// Guest RAM reader: little-endian 32-bit word at a guest virtual address; 0 when unmapped.
+using ReadWord = std::function<uint32_t(uint32_t)>;
+
+class Tracker {
+public:
+    Tracker();
+    ~Tracker();
+    // `file` is <saves>/achievements.ini. Missing file = fresh profile. Starts the launcher client.
+    void load(const std::string &file, const std::string &version);
+    // Called from the simulation thread after each run slice (cheap when the logic frame did not advance).
+    void poll(const ReadWord &read);
+    // Tracking off while a cheat, replay or test runs; the reason is shown on the Achievements screen.
+    void set_tracking(bool on, const std::string &reason = {});
+    // UI thread.
+    Snapshot snapshot() const;
+    std::vector<const Definition *> take_new_unlocks();
+    void flush();            // save now if anything changed
+
+private:
+    struct State;
+    std::unique_ptr<State> s_;
+    mutable std::mutex mutex_;
+};
+
+Tracker &tracker();          // process-wide instance
+
+}  // namespace gdl::achievements

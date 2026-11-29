@@ -1,0 +1,1026 @@
+{
+ "version": 1,
+ "recipes": [
+  {
+   "category": "combo",
+   "class": "*",
+   "tier": "*",
+   "part": "*",
+   "decal": "none",
+   "ring": 0.5,
+   "flash": 0.0,
+   "echo": true,
+   "notes": "combo fallback: no decal, small ring, no flash; echo where the layer finds a launched partner"
+  },
+  {
+   "category": "combo",
+   "class": -1,
+   "tier": "setup",
+   "part": "sphere",
+   "layers": {
+    "decals": false
+   },
+   "particles": [
+    {
+     "kind": "mote",
+     "share": 0.6
+    },
+    {
+     "kind": "twinkle",
+     "share": 0.4
+    }
+   ],
+   "count": 0.35,
+   "size": 0.8,
+   "life": 0.8,
+   "speed": 0.7,
+   "light_intensity": 0.6,
+   "light_radius": 0.6,
+   "ring": 0.5,
+   "flash": 0.0,
+   "notes": "COMBO_SPH grab sphere W3: emissive core, one modest light, motes and twinkles drawn in to the grab",
+   "ribbon": false,
+   "tether": true,
+   "tether_width": 0.6
+  },
+  {
+   "category": "combo",
+   "class": -1,
+   "tier": "setup",
+   "part": "card_red",
+   "layers": {
+    "decals": false,
+    "distortion": false
+   },
+   "particles": [
+    {
+     "kind": "twinkle",
+     "share": 1.0
+    }
+   ],
+   "count": 0.05,
+   "size": 0.8,
+   "light_intensity": 0.089,
+   "light_radius": 0.5,
+   "ring": 0.0,
+   "flash": 0.0,
+   "notes": "P3 card: ten screen-long ray meshes, each an emitter; already the brightest card, so no HDR lift, almost no light (equalised to the W3 setup target)",
+   "ribbon": false,
+   "tether": true,
+   "tether_width": 0.6,
+   "emissive": 0.111
+  },
+  {
+   "category": "combo",
+   "class": -1,
+   "tier": "setup",
+   "part": "card_blu",
+   "layers": {
+    "decals": false,
+    "distortion": false
+   },
+   "particles": [
+    {
+     "kind": "arc",
+     "share": 0.6
+    },
+    {
+     "kind": "spark",
+     "share": 0.4
+    }
+   ],
+   "count": 0.06,
+   "size": 0.8,
+   "light_intensity": 0.12,
+   "light_radius": 0.45,
+   "ring": 0.0,
+   "flash": 0.0,
+   "notes": "P2 card: lightning bolts across the screen; a few arcs along them, light cut to stop the deck-wide haze",
+   "ribbon": false,
+   "tether": true,
+   "tether_width": 0.6,
+   "emissive": 0.35
+  },
+  {
+   "category": "combo",
+   "class": -1,
+   "tier": "setup",
+   "part": "card_yel",
+   "layers": {
+    "decals": false,
+    "distortion": false
+   },
+   "particles": [
+    {
+     "kind": "twinkle",
+     "share": 0.6
+    },
+    {
+     "kind": "mote",
+     "share": 0.4
+    }
+   ],
+   "count": 0.794,
+   "size": 2.0,
+   "light_intensity": 0.794,
+   "light_radius": 1.0,
+   "ring": 0.0,
+   "flash": 0.0,
+   "notes": "P1 card: soft pale rays, the weakest card; keep the HDR lift and a light so it reaches the setup target",
+   "ribbon": false,
+   "tether": true,
+   "tether_width": 0.6,
+   "life": 1.842,
+   "emissive": 0.794,
+   "lift_floor": 0.5,
+   "decal_size": 0.891
+  },
+  {
+   "category": "combo",
+   "class": -1,
+   "tier": "setup",
+   "part": "card_grn",
+   "layers": {
+    "decals": false,
+    "distortion": false
+   },
+   "particles": [
+    {
+     "kind": "twinkle",
+     "share": 0.6
+    },
+    {
+     "kind": "mote",
+     "share": 0.4
+    }
+   ],
+   "count": 1.0,
+   "size": 1.0,
+   "light_intensity": 1.0,
+   "light_radius": 0.7,
+   "ring": 0.0,
+   "flash": 0.0,
+   "notes": "P4 card: four meshes, mid strength",
+   "ribbon": false,
+   "tether": true,
+   "tether_width": 0.6,
+   "emissive": 0.842
+  },
+  {
+   "category": "combo",
+   "class": "war",
+   "tier": "*",
+   "part": "class_prop",
+   "particles": [
+    {
+     "kind": "ember",
+     "share": 0.6
+    },
+    {
+     "kind": "flame_lick",
+     "share": 0.25
+    },
+    {
+     "kind": "spark",
+     "share": 0.15
+    }
+   ],
+   "count": 1.0,
+   "size": 1.872,
+   "life": 1.755,
+   "light_intensity": 1.0,
+   "light_radius": 0.8,
+   "ribbon": true,
+   "ribbon_width": 1.3,
+   "ribbon_length": 1.0,
+   "decal": "scorch",
+   "decal_size": 0.9,
+   "ring": 0.8,
+   "echo": true,
+   "notes": "Pinball Legend: fire trail (WAR_COMBO2TFXCT) on the bouncing partner, embers, scorch where it hits",
+   "tether": true,
+   "tether_width": 0.7,
+   "flash": 0.0,
+   "emissive": 1.0,
+   "move_particles": 2,
+   "normalize": 1.0
+  },
+  {
+   "category": "combo",
+   "class": "war",
+   "tier": "final",
+   "part": "class_prop",
+   "particles": [
+    {
+     "kind": "ember",
+     "share": 0.65
+    },
+    {
+     "kind": "spark",
+     "share": 0.35
+    }
+   ],
+   "count": 1.0,
+   "size": 2.0,
+   "life": 2.0,
+   "speed": 1.2,
+   "light_intensity": 1.0,
+   "light_radius": 1.0,
+   "decal": "scorch_hot",
+   "decal_size": 1.0,
+   "ring": 1.0,
+   "haze": 0.6,
+   "flash": 0.8,
+   "echo": true,
+   "notes": "WAR_COMBO3 finisher W4: strongest light, ring + haze, hot scorch, 3-frame flash, molten echo; count 0.8: at 1.0 the large WAR_COMBO3 footprint filled the deck with particles",
+   "tether": true,
+   "tether_width": 0.7,
+   "emissive": 1.0,
+   "move_particles": 4,
+   "normalize": 1.0
+  },
+  {
+   "category": "combo",
+   "class": "val",
+   "tier": "*",
+   "part": "class_prop",
+   "particles": [
+    {
+     "kind": "feather",
+     "share": 0.55
+    },
+    {
+     "kind": "mote",
+     "share": 0.3
+    },
+    {
+     "kind": "ice_shard",
+     "share": 0.15
+    }
+   ],
+   "count": 1.0,
+   "size": 1.485,
+   "life": 1.379,
+   "light_intensity": 1.0,
+   "light_radius": 0.8,
+   "decal": "frost_crystals",
+   "decal_size": 0.8,
+   "ring": 0.8,
+   "echo": true,
+   "notes": "Spin Kick: COMBOXPWING sheds feathers and light motes, pale-gold light",
+   "tether": true,
+   "tether_width": 0.7,
+   "flash": 0.0,
+   "shafts": true,
+   "shafts_strength": 0.8,
+   "emissive": 1.0
+  },
+  {
+   "category": "combo",
+   "class": "wiz",
+   "tier": "*",
+   "part": "class_prop",
+   "particles": [
+    {
+     "kind": "glyph",
+     "share": 0.55
+    },
+    {
+     "kind": "mote",
+     "share": 0.45
+    }
+   ],
+   "count": 0.628,
+   "size": 1.0,
+   "life": 1.0,
+   "light_intensity": 1.0,
+   "light_radius": 0.8,
+   "decal": "glyph_ring",
+   "decal_size": 0.2,
+   "ring": 0.6,
+   "echo": true,
+   "notes": "Wizard carry: glyph motes and gold dust, rotating glyph ring under the pair",
+   "tether": true,
+   "tether_width": 0.7,
+   "flash": 0.0,
+   "emissive": 1.0
+  },
+  {
+   "category": "combo",
+   "class": "dwf",
+   "tier": "*",
+   "part": "class_prop",
+   "particles": [
+    {
+     "kind": "rock_chip",
+     "share": 0.5
+    },
+    {
+     "kind": "lava_drip",
+     "share": 0.25
+    },
+    {
+     "kind": "ember",
+     "share": 0.25
+    }
+   ],
+   "count": 1.0,
+   "size": 2.0,
+   "life": 2.0,
+   "light_intensity": 1.0,
+   "light_radius": 1.0,
+   "decal": "glowing_cracks",
+   "decal_size": 1.0,
+   "ring": 1.0,
+   "echo": true,
+   "notes": "Super Charge: the ridden shield (DWF_COMBO2XNSHI) kicks rock chips and lava drips, glowing cracks",
+   "tether": true,
+   "tether_width": 0.7,
+   "flash": 0.0,
+   "speed": 1.2,
+   "emissive": 1.0,
+   "move_particles": 4,
+   "normalize": 1.0,
+   "floor": 1.0,
+   "move_decals": 8,
+   "move_rings": 4,
+   "palette": {
+    "core": [
+     1.0,
+     0.8,
+     0.7
+    ]
+   },
+   "cap_boost": 1.5
+  },
+  {
+   "category": "combo",
+   "class": "dwf",
+   "tier": "final",
+   "part": "class_prop",
+   "particles": [
+    {
+     "kind": "rock_chip",
+     "share": 0.5
+    },
+    {
+     "kind": "lava_drip",
+     "share": 0.3
+    },
+    {
+     "kind": "ember",
+     "share": 0.2
+    }
+   ],
+   "count": 1.0,
+   "size": 2.0,
+   "light_intensity": 1.0,
+   "light_radius": 1.0,
+   "decal": "",
+   "decal_size": 1.0,
+   "ring": 1.0,
+   "haze": 1.0,
+   "flash": 0.6,
+   "echo": true,
+   "notes": "DWF_COMBO3 finisher W4 (the art is never drawn in play; COMBODWF3 needs the action-keyed emitter)",
+   "tether": true,
+   "tether_width": 0.7,
+   "emissive": 1.0,
+   "life": 2.0,
+   "move_particles": 4,
+   "normalize": 1.0,
+   "floor": 1.0,
+   "move_decals": 8,
+   "move_rings": 4,
+   "palette": {
+    "core": [
+     1.0,
+     0.8,
+     0.7
+    ]
+   },
+   "cap_boost": 1.5
+  },
+  {
+   "category": "combo",
+   "class": "kni",
+   "tier": "*",
+   "part": "class_prop",
+   "particles": [
+    {
+     "kind": "metal_glint",
+     "share": 0.5
+    },
+    {
+     "kind": "steel_spark",
+     "share": 0.5
+    }
+   ],
+   "count": 0.479,
+   "size": 1.0,
+   "life": 1.0,
+   "light_intensity": 0.479,
+   "light_radius": 0.8,
+   "decal": "metal_gouges",
+   "decal_size": 0.294,
+   "ring": 0.6,
+   "echo": true,
+   "notes": "Knight carry: KNI_COMBO1LOFTE sweep keeps its L1 lift (the main term, about 0.6 added); steel sparks, glints and blue-white light kept modest",
+   "tether": true,
+   "tether_width": 0.7,
+   "flash": 0.0,
+   "emissive": 0.384
+  },
+  {
+   "category": "combo",
+   "class": "sor",
+   "tier": "*",
+   "part": "class_prop",
+   "particles": [
+    {
+     "kind": "spore",
+     "share": 0.55
+    },
+    {
+     "kind": "acid_drip",
+     "share": 0.45
+    }
+   ],
+   "count": 1.0,
+   "size": 1.657,
+   "life": 1.275,
+   "light_intensity": 1.0,
+   "light_radius": 0.8,
+   "decal": "acid_stain",
+   "decal_size": 0.8,
+   "ring": 0.8,
+   "echo": true,
+   "notes": "Sorceress carry: spores and drips off SOR_COMBO1GROUP, venom-green light, acid stain",
+   "tether": true,
+   "tether_width": 0.7,
+   "flash": 0.0,
+   "emissive": 1.0,
+   "move_particles": 2,
+   "normalize": 1.0
+  },
+  {
+   "category": "combo",
+   "class": "jes",
+   "tier": "*",
+   "part": "class_prop",
+   "particles": [
+    {
+     "kind": "confetti",
+     "share": 0.5
+    },
+    {
+     "kind": "comic_star",
+     "share": 0.3
+    },
+    {
+     "kind": "cel_puff",
+     "share": 0.2
+    }
+   ],
+   "count": 0.856,
+   "size": 1.0,
+   "life": 1.0,
+   "light_intensity": 0.9,
+   "light_radius": 0.7,
+   "decal": "bam_star",
+   "decal_size": 0.578,
+   "ring": 0.5,
+   "echo": true,
+   "notes": "Cannonball: confetti and comic stars (cartoon register, no realistic fire), BAM star decal",
+   "tether": true,
+   "tether_width": 0.7,
+   "flash": 0.0,
+   "emissive": 0.9
+  },
+  {
+   "category": "combo",
+   "class": "*",
+   "tier": "*",
+   "part": "landing_war",
+   "particles": [
+    {
+     "kind": "ember",
+     "share": 0.5
+    },
+    {
+     "kind": "rock_chip",
+     "share": 0.3
+    },
+    {
+     "kind": "smoke",
+     "share": 0.2
+    }
+   ],
+   "decal": "scorch",
+   "decal_size": 0.6,
+   "count": 0.7,
+   "size": 1.0,
+   "life": 0.9,
+   "speed": 1.2,
+   "light_intensity": 0.7,
+   "light_radius": 0.8,
+   "ring": 0.7,
+   "flash": 0.0,
+   "ribbon": false,
+   "echo": false,
+   "notes": "Warrior combo landing: embers and chips, scorch"
+  },
+  {
+   "category": "combo",
+   "class": "*",
+   "tier": "*",
+   "part": "landing_val",
+   "particles": [
+    {
+     "kind": "feather",
+     "share": 0.5
+    },
+    {
+     "kind": "ice_shard",
+     "share": 0.3
+    },
+    {
+     "kind": "mote",
+     "share": 0.2
+    }
+   ],
+   "decal": "frost_crystals",
+   "decal_size": 0.6,
+   "count": 0.7,
+   "size": 1.0,
+   "life": 0.9,
+   "speed": 1.2,
+   "light_intensity": 0.7,
+   "light_radius": 0.8,
+   "ring": 0.7,
+   "flash": 0.0,
+   "ribbon": false,
+   "echo": false,
+   "notes": "Valkyrie combo landing: feathers and ice, frost"
+  },
+  {
+   "category": "combo",
+   "class": "*",
+   "tier": "*",
+   "part": "landing_wiz",
+   "particles": [
+    {
+     "kind": "glyph",
+     "share": 0.5
+    },
+    {
+     "kind": "mote",
+     "share": 0.5
+    }
+   ],
+   "decal": "glyph_ring",
+   "decal_size": 0.6,
+   "count": 0.7,
+   "size": 1.0,
+   "life": 0.9,
+   "speed": 1.2,
+   "light_intensity": 0.7,
+   "light_radius": 0.8,
+   "ring": 0.7,
+   "flash": 0.0,
+   "ribbon": false,
+   "echo": false,
+   "notes": "Wizard combo landing: glyph motes, glyph ring"
+  },
+  {
+   "category": "combo",
+   "class": "*",
+   "tier": "*",
+   "part": "landing_arc",
+   "particles": [
+    {
+     "kind": "leaf",
+     "share": 0.5
+    },
+    {
+     "kind": "petal",
+     "share": 0.3
+    },
+    {
+     "kind": "pollen",
+     "share": 0.2
+    }
+   ],
+   "decal": "flattened_grass",
+   "decal_size": 0.8,
+   "count": 1.0,
+   "size": 1.0,
+   "life": 0.9,
+   "speed": 1.2,
+   "light_intensity": 0.7,
+   "light_radius": 0.8,
+   "ring": 0.7,
+   "flash": 0.0,
+   "ribbon": false,
+   "echo": false,
+   "notes": "Archer combo landing: leaves and petals, flattened grass"
+  },
+  {
+   "category": "combo",
+   "class": "*",
+   "tier": "*",
+   "part": "landing_dwf",
+   "particles": [
+    {
+     "kind": "rock_chip",
+     "share": 0.6
+    },
+    {
+     "kind": "lava_drip",
+     "share": 0.2
+    },
+    {
+     "kind": "smoke",
+     "share": 0.2
+    }
+   ],
+   "decal": "glowing_cracks",
+   "decal_size": 0.6,
+   "count": 0.7,
+   "size": 1.0,
+   "life": 0.9,
+   "speed": 1.2,
+   "light_intensity": 0.7,
+   "light_radius": 0.8,
+   "ring": 0.7,
+   "flash": 0.0,
+   "ribbon": false,
+   "echo": false,
+   "notes": "Dwarf shield-ride end: rock chips, glowing cracks"
+  },
+  {
+   "category": "combo",
+   "class": "*",
+   "tier": "*",
+   "part": "landing_kni",
+   "particles": [
+    {
+     "kind": "steel_spark",
+     "share": 0.6
+    },
+    {
+     "kind": "metal_glint",
+     "share": 0.4
+    }
+   ],
+   "decal": "metal_gouges",
+   "decal_size": 0.6,
+   "count": 0.7,
+   "size": 1.0,
+   "life": 0.9,
+   "speed": 1.2,
+   "light_intensity": 0.7,
+   "light_radius": 0.8,
+   "ring": 0.7,
+   "flash": 0.0,
+   "ribbon": false,
+   "echo": false,
+   "notes": "Knight combo landing: steel sparks, gouges"
+  },
+  {
+   "category": "combo",
+   "class": "*",
+   "tier": "*",
+   "part": "landing_sor",
+   "particles": [
+    {
+     "kind": "spore",
+     "share": 0.5
+    },
+    {
+     "kind": "acid_drip",
+     "share": 0.5
+    }
+   ],
+   "decal": "acid_stain",
+   "decal_size": 0.6,
+   "count": 0.7,
+   "size": 1.0,
+   "life": 0.9,
+   "speed": 1.2,
+   "light_intensity": 0.7,
+   "light_radius": 0.8,
+   "ring": 0.7,
+   "flash": 0.0,
+   "ribbon": false,
+   "echo": false,
+   "notes": "Sorceress combo landing: spores and drips, acid stain"
+  },
+  {
+   "category": "combo",
+   "class": "*",
+   "tier": "*",
+   "part": "landing_jes",
+   "particles": [
+    {
+     "kind": "cel_puff",
+     "share": 0.5
+    },
+    {
+     "kind": "comic_star",
+     "share": 0.3
+    },
+    {
+     "kind": "confetti",
+     "share": 0.2
+    }
+   ],
+   "decal": "bam_star",
+   "decal_size": 0.5,
+   "count": 0.15,
+   "size": 1.0,
+   "life": 0.9,
+   "speed": 1.2,
+   "light_intensity": 0.7,
+   "light_radius": 0.8,
+   "ring": 0.7,
+   "flash": 0.0,
+   "ribbon": false,
+   "echo": false,
+   "notes": "Cannonball landing: cel puffs, comic stars, BAM star"
+  },
+  {
+   "category": "combo",
+   "class": "*",
+   "tier": "*",
+   "part": "wall_bounce",
+   "particles": [
+    {
+     "kind": "ember",
+     "share": 0.5
+    },
+    {
+     "kind": "spark",
+     "share": 0.5
+    }
+   ],
+   "count": 0.4,
+   "size": 0.9,
+   "life": 0.6,
+   "speed": 1.4,
+   "light_intensity": 0.5,
+   "light_radius": 0.6,
+   "ring": 0.5,
+   "decal": "scorch",
+   "decal_size": 0.4,
+   "flash": 0.0,
+   "ribbon": false,
+   "echo": false,
+   "notes": "COMBOWAR2 pinball wall bounce: a short spark spray and small ring"
+  },
+  {
+   "category": "combo",
+   "class": "*",
+   "tier": "final",
+   "part": "war3_finish",
+   "particles": [
+    {
+     "kind": "ember",
+     "share": 0.5
+    },
+    {
+     "kind": "spark",
+     "share": 0.3
+    },
+    {
+     "kind": "flame_lick",
+     "share": 0.2
+    }
+   ],
+   "count": 1.0,
+   "size": 2.0,
+   "life": 2.0,
+   "speed": 1.3,
+   "light_intensity": 1.0,
+   "light_radius": 1.0,
+   "ring": 1.0,
+   "haze": 0.6,
+   "flash": 0.8,
+   "decal": "scorch_hot",
+   "decal_size": 1.0,
+   "ribbon": false,
+   "echo": true,
+   "notes": "COMBOWAR3 finisher W4 burst: full light, ring + haze, hot scorch, flash",
+   "emissive": 1.0,
+   "move_particles": 4,
+   "normalize": 1.0
+  },
+  {
+   "category": "combo",
+   "class": "*",
+   "tier": "final",
+   "part": "crevice",
+   "particles": [
+    {
+     "kind": "rock_chip",
+     "share": 0.5
+    },
+    {
+     "kind": "lava_drip",
+     "share": 0.3
+    },
+    {
+     "kind": "ember",
+     "share": 0.2
+    }
+   ],
+   "count": 1.0,
+   "size": 2.0,
+   "life": 2.0,
+   "speed": 1.3,
+   "light_intensity": 1.0,
+   "light_radius": 1.0,
+   "ring": 1.0,
+   "haze": 0.6,
+   "flash": 0.6,
+   "decal": "",
+   "decal_size": 1.0,
+   "ribbon": false,
+   "echo": true,
+   "notes": "COMBODWF3 finisher W4: ground crevices glow, chips and lava thrown up, ring + haze, flash",
+   "emissive": 1.0,
+   "move_particles": 4,
+   "normalize": 1.0
+  },
+  {
+   "category": "combo",
+   "class": "arc",
+   "tier": "*",
+   "part": "projectile",
+   "particles": [
+    {
+     "kind": "leaf",
+     "share": 0.5
+    },
+    {
+     "kind": "pollen",
+     "share": 0.3
+    },
+    {
+     "kind": "spark",
+     "share": 0.2
+    }
+   ],
+   "count": 1.0,
+   "size": 2.0,
+   "life": 0.937,
+   "light_intensity": 1.0,
+   "light_radius": 0.5,
+   "ribbon": true,
+   "ribbon_width": 1.0,
+   "ribbon_length": 1.0,
+   "ring": 0.0,
+   "decal": "none",
+   "flash": 0.0,
+   "echo": false,
+   "notes": "Arial Twirl arrow fan (BOW_THROW1ARC_A in combo context): thin nature-green ribbons, a few leaves; many arrows so a low count (match: turbo.json context_part \"projectile\" with context owner_action)",
+   "move_particles": 4,
+   "emissive": 1.0
+  },
+  {
+   "category": "combo",
+   "class": "jes",
+   "tier": "*",
+   "part": "projectile",
+   "particles": [
+    {
+     "kind": "cel_puff",
+     "share": 0.5
+    },
+    {
+     "kind": "comic_star",
+     "share": 0.5
+    }
+   ],
+   "count": 0.33,
+   "size": 1.0,
+   "life": 0.8,
+   "light_intensity": 0.9,
+   "light_radius": 0.6,
+   "ribbon": true,
+   "ribbon_width": 0.7,
+   "ring": 0.0,
+   "decal": "none",
+   "flash": 0.0,
+   "echo": false,
+   "notes": "Cannonball bombs (BOM_THROW1CF_BO in combo context): cel puffs and stars (same)",
+   "emissive": 0.9
+  },
+  {
+   "category": "combo",
+   "class": "*",
+   "tier": "thrown",
+   "part": "shield_ride",
+   "particles": [
+    {
+     "kind": "rock_chip",
+     "share": 0.45
+    },
+    {
+     "kind": "ember",
+     "share": 0.3
+    },
+    {
+     "kind": "lava_drip",
+     "share": 0.25
+    }
+   ],
+   "count": 1.0,
+   "size": 2.0,
+   "life": 2.0,
+   "speed": 1.0,
+   "light_intensity": 1.0,
+   "light_radius": 0.8,
+   "decal": "none",
+   "ring": 0.0,
+   "flash": 0.0,
+   "ribbon": true,
+   "ribbon_width": 2.0,
+   "ribbon_length": 1.0,
+   "echo": true,
+   "notes": "Super Charge ride: chips, embers and lava drips kicked off the shield, a molten ribbon behind it, deep-orange light",
+   "emissive": 1.0,
+   "move_particles": 4,
+   "normalize": 1.0,
+   "hold": 1.0
+  },
+  {
+   "category": "combo",
+   "class": "*",
+   "tier": "thrown",
+   "part": "arc_twirl",
+   "particles": [
+    {
+     "kind": "leaf",
+     "share": 0.5
+    },
+    {
+     "kind": "petal",
+     "share": 0.3
+    },
+    {
+     "kind": "pollen",
+     "share": 0.2
+    }
+   ],
+   "count": 1.0,
+   "size": 1.871,
+   "life": 1.337,
+   "speed": 1.2,
+   "light_intensity": 1.0,
+   "light_radius": 0.7,
+   "decal": "none",
+   "ring": 0.0,
+   "flash": 0.0,
+   "ribbon": false,
+   "echo": true,
+   "notes": "Arial Twirl: leaves and petals spun off the twirling pair, leaf-green light",
+   "emissive": 1.0,
+   "hold": 1.0
+  },
+  {
+   "category": "combo",
+   "class": "sor",
+   "tier": "setup",
+   "part": "card_yel",
+   "layers": {
+    "decals": false,
+    "distortion": false
+   },
+   "particles": [
+    {
+     "kind": "twinkle",
+     "share": 0.6
+    },
+    {
+     "kind": "mote",
+     "share": 0.4
+    }
+   ],
+   "count": 0.03,
+   "size": 2.0,
+   "light_intensity": 0.03,
+   "light_radius": 1.0,
+   "ring": 0.0,
+   "flash": 0.0,
+   "notes": "fxfinal: Sorceress setup card trimmed (+66 % over the W3 mean)",
+   "ribbon": false,
+   "tether": true,
+   "tether_width": 0.6,
+   "life": 1.842,
+   "emissive": 0.03,
+   "lift_floor": 0.5,
+   "decal_size": 0.891
+  }
+ ]
+}

@@ -1,0 +1,191 @@
+{
+  "reference": "MAME0.289",
+  "adaptations": [
+    "Class/namespace and register access API",
+    "Host-independent integral-attosecond timer adapter",
+    "Side-effect-disabled reads parameter",
+    "Optional completed-byte diagnostic sink; original bit output is retained for loopback"
+  ],
+  "excerpts": [
+    {
+      "source": "ins8250.cpp",
+      "function": "ins8250_uart_device::update_interrupt",
+      "sha256": "a3934af69ceea0738813d13fef328256a891e354ecf94fd648e20707d9ce87ea"
+    },
+    {
+      "source": "ins8250.cpp",
+      "function": "ins8250_uart_device::trigger_int",
+      "sha256": "34cf9893433187a9b924e2769bc52514b31d1eb41fe1fc66f3e286139b575efe"
+    },
+    {
+      "source": "ins8250.cpp",
+      "function": "ins8250_uart_device::clear_int",
+      "sha256": "ec44f38fe01ba89a88734a08b92500f8dffed0af8b2501be45fc1daca117312b"
+    },
+    {
+      "source": "ins8250.cpp",
+      "function": "ins8250_uart_device::update_baud_rate",
+      "sha256": "a6cbcafc7d9cccfa48a638509a37c7e5634c73daf2d632463911b2b56400434e"
+    },
+    {
+      "source": "ins8250.cpp",
+      "function": "ins8250_uart_device::ins8250_w",
+      "sha256": "e61e4e00186f4d906e721d5b00ccadbfdf70c7ae9eb7a20e56db5dbed9bd9af6"
+    },
+    {
+      "source": "ins8250.cpp",
+      "function": "ins8250_uart_device::ins8250_r",
+      "sha256": "6e44aea97579c3786393e75c11686f0859682b0aa39d132c803c4ea857a2b6d7"
+    },
+    {
+      "source": "ins8250.cpp",
+      "function": "ns16550_device::rcv_complete",
+      "sha256": "f88488a2eb076290a6047f6723ec595d0e4eeae904977d98634ab01858cb5beb"
+    },
+    {
+      "source": "ins8250.cpp",
+      "function": "ns16550_device::tra_complete",
+      "sha256": "0a4097ac6dc59600971ec90c61eaa5ed86d855c5094b49a1448b459351ae9aeb"
+    },
+    {
+      "source": "ins8250.cpp",
+      "function": "ins8250_uart_device::rcv_complete",
+      "sha256": "248889d467277f991df3e02e8f70cd95b2fe7606816c808620c900aa731f0b9e"
+    },
+    {
+      "source": "ins8250.cpp",
+      "function": "ins8250_uart_device::tra_complete",
+      "sha256": "3ba8dbf9f0779f12b0de92477c05ae7cdb804dc6b0a3d50e277e4d3284471138"
+    },
+    {
+      "source": "ins8250.cpp",
+      "function": "ins8250_uart_device::tra_callback",
+      "sha256": "d3f535402bed2ff9d1e26f0d5caccd6814236d72ab2ad724a94a6300bb078c2b"
+    },
+    {
+      "source": "ins8250.cpp",
+      "function": "ins8250_uart_device::update_msr",
+      "sha256": "3c34b545603301d70982dfb02ed5d4209b9ede0dbc0095e9e699826628cf9a5d"
+    },
+    {
+      "source": "ins8250.cpp",
+      "function": "ins8250_uart_device::dcd_w",
+      "sha256": "36a08b24bfb992ff618546a08fd91a0c75a8d2a0ec4f5955ea08c2eb61cfc251"
+    },
+    {
+      "source": "ins8250.cpp",
+      "function": "ins8250_uart_device::dsr_w",
+      "sha256": "2d145c9125dd8d52f5b8588357c460a026c9e02fdfbd2b57f6a14e84a606c001"
+    },
+    {
+      "source": "ins8250.cpp",
+      "function": "ins8250_uart_device::ri_w",
+      "sha256": "7d61b01092374fbfc8833b8b670128f74e88811beffba17cc3bde3a86c5726a8"
+    },
+    {
+      "source": "ins8250.cpp",
+      "function": "ins8250_uart_device::cts_w",
+      "sha256": "02c1f659dcdfb320f6ff82b488c08d397607ca0dbdc188b9e8f607081d16732b"
+    },
+    {
+      "source": "ins8250.cpp",
+      "function": "ins8250_uart_device::rx_w",
+      "sha256": "816edc4e6452eef17128da661d154f00ba46d4c8e0057ea40f3597dec11548a9"
+    },
+    {
+      "source": "ins8250.cpp",
+      "function": "ins8250_uart_device::device_reset",
+      "sha256": "a4ec2ac03935503653b52cf9a5cf03c8e03be7e1ece24c8d3ea57934d0c24c22"
+    },
+    {
+      "source": "ins8250.cpp",
+      "function": "ns16550_device::device_reset",
+      "sha256": "d22d6216d31b0b6dd0e322241012d29774ab2c59fa316316b1cee8617a96c549"
+    },
+    {
+      "source": "ins8250.cpp",
+      "function": "ns16550_device::push_tx",
+      "sha256": "e7727ae29d20428a98e0fc919d55b1cf06cbdce2f55a65192295aa59b371f9c4"
+    },
+    {
+      "source": "ins8250.cpp",
+      "function": "ns16550_device::pop_rx",
+      "sha256": "7118fb0956932ecb3788d77d12037cc31e08a76b2c476ae0ff2d9e4c1b6d4749"
+    },
+    {
+      "source": "ins8250.cpp",
+      "function": "ns16550_device::set_fcr",
+      "sha256": "53a1d7e4a2f9c6dc7969a26e0901987d6d440e4488dd319e60864c7eb37b10bd"
+    },
+    {
+      "source": "diserial.cpp",
+      "function": "device_serial_interface::set_rcv_rate",
+      "sha256": "e0411653e9127e2dd800453d9c87dfb131b28aefdff2c6275f5d2ec626e5a4f7"
+    },
+    {
+      "source": "diserial.cpp",
+      "function": "device_serial_interface::set_tra_rate",
+      "sha256": "5d4d0b5d120a5e57345d19fb7558a0a566b8e5274ea1e21ee1c8bdff1e4112bb"
+    },
+    {
+      "source": "diserial.cpp",
+      "function": "device_serial_interface::rcv_edge",
+      "sha256": "86ad97e8905e394f1addbe1ed2b54a21bdca0fc8d6b0eb87e983f000c1c2ad9f"
+    },
+    {
+      "source": "diserial.cpp",
+      "function": "device_serial_interface::tx_clock_w",
+      "sha256": "e0924173565d00746a90d06e195f59efde843775b44deb2f8c8e1c1f8ee51988"
+    },
+    {
+      "source": "diserial.cpp",
+      "function": "device_serial_interface::rx_clock_w",
+      "sha256": "4945293b3c8aa6f441b639ff32cbb89ddcd0dd3304963032a6a53a843f045545"
+    },
+    {
+      "source": "diserial.cpp",
+      "function": "device_serial_interface::set_data_frame",
+      "sha256": "a3a3846db587ff49330bc76e981ffef445205df222fe04e68522924be7442d3b"
+    },
+    {
+      "source": "diserial.cpp",
+      "function": "device_serial_interface::receive_register_reset",
+      "sha256": "8af9f1e0c683f1c4827b3d519aa8fe554f0016b08e543fecac4294d1a20a220f"
+    },
+    {
+      "source": "diserial.cpp",
+      "function": "device_serial_interface::receive_register_update_bit",
+      "sha256": "bdc7b2d0fc9a0fb67477c8303fc5c141e8ebd1203403341beeffc484b847a2ff"
+    },
+    {
+      "source": "diserial.cpp",
+      "function": "device_serial_interface::receive_register_extract",
+      "sha256": "f0e8985a29b44121186b6e152a73f433f08777fb02e0635301b3bf5ab22345d0"
+    },
+    {
+      "source": "diserial.cpp",
+      "function": "device_serial_interface::transmit_register_reset",
+      "sha256": "f15e89a2fdc9a60692beed20318859965918c0652c2e0398d7189ee290638ffc"
+    },
+    {
+      "source": "diserial.cpp",
+      "function": "device_serial_interface::transmit_register_add_bit",
+      "sha256": "ab2af550cb51ffcaabc2b117fdf6f8025fe3780eb7abfc452d38d0c3040bc7aa"
+    },
+    {
+      "source": "diserial.cpp",
+      "function": "device_serial_interface::transmit_register_get_data_bit",
+      "sha256": "fdcb76aae66da7264381a823df9dbeef0b964d41d564ecf5ef5ffdab76729f85"
+    },
+    {
+      "source": "diserial.cpp",
+      "function": "device_serial_interface::rx_w",
+      "sha256": "a49256c9ed75799445cb78ddbc1deb52308ada685463872d69c2bdd309968c6d"
+    },
+    {
+      "source": "diserial.cpp",
+      "function": "device_serial_interface::transmit_register_setup",
+      "sha256": "dc506cfabd22b84d0ad2b31425722cb62e860a9b8b2745b8b499cabd47e37c0e"
+    }
+  ]
+}

@@ -1,0 +1,10 @@
+	switch (RSREG)
+	{
+		case 0x00:  // MFCz
+		case 0x01:  // DMFCz
+			if (RDREG == COP0_Count)
+				desc.cycles += MIPS3_COUNT_READ_CYCLES;
+			if (RDREG == COP0_Cause)
+				desc.cycles += MIPS3_CAUSE_READ_CYCLES;
+			desc.set_r_modified(RTREG);
+			return true;

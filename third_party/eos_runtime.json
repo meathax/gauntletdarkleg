@@ -1,0 +1,6 @@
+{
+  "version": "",
+  "sha256": "ab25af350c48856633d671a16e8469277f9acee39186d69fe5b2a26100d738e8",
+  "origin": "https://dev.epicgames.com/docs/epic-online-services/platforms/windows",
+  "source": "Existing project-configured EOS SDK 1.19.2.1; shipping Windows x64 runtime"
+}

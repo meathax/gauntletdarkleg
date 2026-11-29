@@ -1,0 +1,72 @@
+#pragma once
+
+#include "netplay.h"
+
+#include <cstddef>
+#include <cstdint>
+#include <deque>
+#include <optional>
+#include <string>
+#include <vector>
+
+namespace gdl::net {
+
+inline constexpr std::uint64_t kDefaultInputDelayTicks=2;
+// The host pre-fills this many neutral ticks for every active player at the start
+// of each session/epoch. It is a protocol constant, independent of any peer's own
+// input delay, so every peer knows where its first real input must land.
+inline constexpr std::uint64_t kInitialBufferTicks=kDefaultInputDelayTicks;
+inline constexpr std::uint64_t kMinInputDelayTicks=kInitialBufferTicks;
+inline constexpr std::uint64_t kMaxInputDelayTicks=8;
+
+enum class SessionRole {
+    Host,
+    Client
+};
+
+struct OutboundSessionPacket {
+    std::vector<std::uint8_t> bytes;
+    bool reliable=true;
+};
+
+class NetworkSession {
+public:
+    NetworkSession(SessionRole role,unsigned local_player,std::uint16_t active_players,
+                   std::uint64_t input_delay_ticks=kDefaultInputDelayTicks);
+
+    SessionRole role() const noexcept {return role_;}
+    unsigned local_player() const noexcept {return local_player_;}
+    std::uint64_t input_delay_ticks() const noexcept {return input_delay_ticks_;}
+    // Changes the local input delay without breaking the timeline: a larger delay
+    // repeats the next local input into the gap, a smaller one skips local samples
+    // until the requested tick passes the last one already sent. Clamped to
+    // kMinInputDelayTicks..kMaxInputDelayTicks.
+    void set_input_delay(std::uint64_t ticks) noexcept;
+    std::uint16_t active_players() const noexcept {return active_players_;}
+
+    bool submit_local(std::uint64_t input_tick,const PadState& pad,std::string& error);
+    bool receive_input(unsigned sender_player,const std::vector<std::uint8_t>& bytes,std::string& error);
+    bool receive_host_tick(const std::vector<std::uint8_t>& bytes,std::string& error);
+    std::optional<InputPacket> make_authoritative_tick(std::uint64_t tick,std::string& error);
+    std::optional<TickInputs> take(std::uint64_t tick);
+    void set_active_players(std::uint16_t mask);
+    void disconnect_player(unsigned player);
+    std::vector<OutboundSessionPacket> take_outbound_packets();
+    std::size_t queued_authoritative_ticks() const;
+    bool waiting_for_host_inputs(std::uint64_t tick) const;
+    // Host only: active players whose input for this tick has not arrived yet.
+    std::uint16_t missing_players(std::uint64_t tick) const;
+
+private:
+    SessionRole role_;
+    unsigned local_player_;
+    std::uint64_t input_delay_ticks_;
+    std::uint16_t active_players_;
+    InputBuffer host_inputs_;
+    std::deque<InputPacket> authoritative_;
+    std::uint64_t next_host_tick_=0;
+    std::uint64_t last_local_target_=kInitialBufferTicks-1; // highest tick holding a local input
+    std::vector<OutboundSessionPacket> outbound_;
+};
+
+} // namespace gdl::net

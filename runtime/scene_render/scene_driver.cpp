@@ -1,0 +1,271 @@
+// SceneDriver: captures in, displayed frames out. See scene_driver.h and docs/scene_render.md section 12.
+#include "scene_driver.h"
+#include "scene_draw_distance.h"
+
+#include <algorithm>
+#include <cmath>
+
+namespace gdl::scene_render {
+
+using namespace gdl::scene;
+
+namespace {
+inline uint64_t origin_key(uint64_t serial, int index) { return ((serial + 1) << 16) | static_cast<uint64_t>(index & 0xFFFF); }
+}
+
+void object_origins(const SceneFrame& f, const std::vector<ObjectInterpInfo>* info, uint64_t serial_a, uint64_t serial_b,
+                    std::vector<ObjectOrigin>& out) {
+    out.resize(f.objects.size());
+    for (size_t i = 0; i < f.objects.size(); ++i) {
+        ObjectOrigin o;
+        o.node = f.objects[i].node;
+        o.generation = f.objects[i].generation;
+        if (info && i < info->size()) {
+            if ((*info)[i].index_a >= 0) o.key_a = origin_key(serial_a, (*info)[i].index_a);
+            if ((*info)[i].index_b >= 0) o.key_b = origin_key(serial_b, (*info)[i].index_b);
+        } else {
+            o.key_b = origin_key(serial_b, static_cast<int>(i));
+        }
+        out[i] = o;
+    }
+}
+
+uint32_t pair_with_previous(const std::vector<ObjectOrigin>& cur, const std::vector<ObjectOrigin>& prev, std::vector<int>& index) {
+    // Once per displayed frame on the presenter thread: sorted (key, index) tables in reused storage instead of three
+    // hash maps rebuilt with one node allocation per object. A key held by several objects resolves to the lowest
+    // index, as the first emplace() into a map did.
+    using Entry = std::pair<uint64_t, int>;
+    static thread_local std::vector<Entry> map_a, map_b, map_node;
+    map_a.clear(); map_b.clear(); map_node.clear();
+    for (size_t i = 0; i < prev.size(); ++i) {
+        const ObjectOrigin& o = prev[i];
+        if (o.key_a) map_a.emplace_back(o.key_a, static_cast<int>(i));
+        if (o.key_b) map_b.emplace_back(o.key_b, static_cast<int>(i));
+        map_node.emplace_back((static_cast<uint64_t>(o.node) << 32) | o.generation, static_cast<int>(i));
+    }
+    std::sort(map_a.begin(), map_a.end()); std::sort(map_b.begin(), map_b.end()); std::sort(map_node.begin(), map_node.end());
+    auto find = [](const std::vector<Entry>& m, uint64_t key) {
+        if (!key) return -1;
+        const auto it = std::lower_bound(m.begin(), m.end(), key, [](const Entry& e, uint64_t k) { return e.first < k; });
+        return it != m.end() && it->first == key ? it->second : -1;
+    };
+    index.assign(cur.size(), -1);
+    uint32_t found = 0;
+    for (size_t i = 0; i < cur.size(); ++i) {
+        const ObjectOrigin& o = cur[i];
+        int j = find(map_b, o.key_b);                  // same capture on the newer side (same pair, or the same single capture)
+        if (j < 0) j = find(map_b, o.key_a);           // this pair starts where the previous one ended
+        if (j < 0) j = find(map_a, o.key_a);           // same pair, object only in A
+        if (j < 0) j = find(map_a, o.key_b);
+        if (j < 0) j = find(map_node, (static_cast<uint64_t>(o.node) << 32) | o.generation);   // consecutive single captures
+        index[i] = j;
+        if (j >= 0) ++found;
+    }
+    return found;
+}
+
+SceneDriver::SceneDriver(SceneRenderer* renderer, const DriverOptions& options) : renderer_(renderer), opt_(options) {
+    for (Held& h : held_) h.frame.reserve_default();
+    cur_.reserve_default(); prev_.reserve_default(); scratch_.reserve_default();
+}
+
+void SceneDriver::reset() {
+    count_ = 0;
+    pending_gap_ = false;
+    cut_ab_ = cut_ha_ = 0;
+    boundaries_.clear();
+    have_prev_ = cur_valid_ = false;
+    hit_reactor_.reset();
+    content_ = -1e300;
+    last_seq_a_ = last_seq_b_ = 0;
+    last_t_ = -1.0f;
+    last_kind_ = 0;
+}
+
+void SceneDriver::submit(const SceneFrame& frame, uint64_t sequence, uint32_t vbl_count, uint32_t gaps_before, const GuestRam* ram,
+                         uint32_t prev_present_vbl) {
+    ++stats_.submitted;
+    if (count_ > 0 && prev_present_vbl && opt_.use_present_time) {
+        // the capture submitted before this one was shown at that field
+        Held& b = held(0);
+        present_offset_ = static_cast<double>(prev_present_vbl) - static_cast<double>(b.vbl);
+        b.time = prev_present_vbl;
+    }
+    if (count_ > 0) {
+        const Held& b = held(0);
+        if (gaps_before != 0 || vbl_count - b.vbl > opt_.gap_fields || frame.serial != b.frame.serial + 1) {
+            // frames were presented between the two captures that did not pass the capture point:
+            // nothing pairs across it, the older captures are of no use any more
+            ++stats_.gaps;
+            if (renderer_) renderer_->rt_world_gap();
+            count_ = 0;
+            pending_gap_ = true;
+            boundaries_.clear();
+            content_ = -1e300;
+        }
+    }
+    newest_ = (newest_ + 1) % 3;
+    Held& h = held(0);
+    h.frame = frame;
+    h.sequence = sequence;
+    h.vbl = vbl_count;
+    h.time = static_cast<double>(vbl_count) + present_offset_;
+    if (opt_.rt_world_radius > 0.0f) collect_rt_world(ram, h.frame, opt_.rt_world_radius, opt_.rt_world_max, false, opt_.aspect);
+    if (opt_.draw_distance > 0 && ram) {
+        select_draw_distance(*ram, h.frame, opt_.wide_cull ? opt_.aspect : 4.0f / 3.0f, opt_.wide_cull ? opt_.cull_margin : 1.0f, opt_.wide_cull && opt_.fill_hud_band,
+                             opt_.draw_distance);
+    } else if (opt_.wide_cull && ram) {
+        select_wide(*ram, h.frame, opt_.aspect, nullptr, opt_.cull_margin, opt_.fill_hud_band);
+    } else {
+        // a capture made with include_culled carries the objects the game culled; without the port-side
+        // cull only what the game drew is kept (the renderer draws every object it is given)
+        size_t w = 0;
+        for (size_t i = 0; i < h.frame.objects.size(); ++i)
+            if (h.frame.objects[i].vis & 0x10) { if (w != i) h.frame.objects[w] = h.frame.objects[i]; ++w; }
+        if (w != h.frame.objects.size()) { h.frame.objects.resize(w); rebuild_draw_order(h.frame); }
+    }
+    count_ = std::min<uint32_t>(count_ + 1, 3);
+    cut_ha_ = cut_ab_;
+    cut_ab_ = 0;
+    if (count_ >= 2) evaluate_pair();
+}
+
+// Once per pair of consecutive captures: the whole-frame exclusion test and the per-object rules.
+void SceneDriver::evaluate_pair() {
+    const Held &a = held(1), &b = held(0);
+    pair_interp_.options = opt_.interp;
+    pair_interp_.options.require_consecutive = true;
+    const InterpResult r = pair_interp_.interpolate(a.frame, b.frame, 0.5f, scratch_);
+    cut_ab_ = r.cut;
+    ++stats_.pairs;
+    if (r.cut) {
+        ++stats_.pairs_cut;
+        for (int k = 0; k < 10; ++k) if (r.cut & (1u << k)) ++stats_.cut_reason[k];
+        boundaries_.push_back(a.time + 0.5 * (b.time - a.time));
+        return;
+    }
+    const ViewState& v = scratch_.view;
+    const float game_w = 512.0f * opt_.aspect / (4.0f / 3.0f);
+    const float tan_h = v.xscale > 0 ? (game_w * 0.5f) / v.xscale : v.tan_h, cos_h = 1.0f / std::sqrt(1.0f + tan_h * tan_h);
+    const std::vector<ObjectInterpInfo>& infos = pair_interp_.object_info();
+    for (size_t k = 0; k < infos.size() && k < scratch_.objects.size(); ++k) {
+        if (infos[k].kind != kObjOnlyA && infos[k].kind != kObjOnlyB) continue;
+        const SceneObject& o = scratch_.objects[k];
+        const float x = o.model_view[9], y = o.model_view[10], z = o.model_view[11], r = o.radius, fx = z * tan_h, fy = z * v.tan_v;
+        if (z + r > v.near_z && (x + fx) * cos_h > -r && (fx - x) * cos_h > -r && (y + fy) * v.cos_v > -r && (fy - y) * v.cos_v > -r) ++stats_.one_sided_in_view;
+    }
+    for (const ObjectInterpInfo& i : infos) {
+        if (i.kind < 6) ++stats_.object_kind[i.kind];
+        if (i.reason && i.reason < 5) ++stats_.exclude_reason[i.reason];
+    }
+}
+
+const SceneFrame* SceneDriver::advance(double display_fields, DisplayedFrame& shown) {
+    shown = DisplayedFrame();
+    ++stats_.presented;
+    if (cur_valid_) {
+        std::swap(prev_, cur_);
+        std::swap(prev_origin_, cur_origin_);
+        have_prev_ = true;
+        cur_valid_ = false;
+    }
+    if (count_ == 0) { ++stats_.nothing; return nullptr; }
+
+    // ---- which captures, and where between them
+    const Held* a = nullptr;
+    const Held* b = &held(0);
+    double content = b->time, t = 1.0;
+    uint32_t cut = 0;
+    if (opt_.interpolate && count_ >= 2) {
+        const Held &A = held(1), &B = held(0);
+        const double interval = B.time - A.time;
+        double latency = opt_.latency_fields;
+        if (latency <= 0.0) latency = std::max(interval, count_ >= 3 ? A.time - held(2).time : 0.0);
+        double tau = display_fields - latency;
+        if (tau > B.time) ++stats_.starved;                 // the display ran past the newest capture: it is held
+        tau = std::min(std::max(tau, content_), B.time);    // never backwards, never beyond B
+        if (tau >= B.time || interval <= 0.0) {
+            content = B.time;                                // B as it is
+        } else if (tau >= A.time) {
+            a = &A; b = &B; t = (tau - A.time) / interval; cut = cut_ab_; content = tau;
+        } else if (count_ >= 3 && tau >= held(2).time && A.time > held(2).time) {
+            a = &held(2); b = &A; t = (tau - a->time) / (A.time - a->time); cut = cut_ha_; content = tau;
+        } else {
+            b = count_ >= 3 ? &held(2) : &A;                 // the display is behind everything held: the oldest capture
+            content = b->time;
+        }
+    }
+    if (opt_.snap_to_captures && a && t < 1.0) { t = 0.0; content = a->time; }
+    const float tf = static_cast<float>(t);
+
+    // ---- the frame
+    bool interpolated = false;
+    if (a && !cut) {
+        interp_.options = opt_.interp;
+        interp_.options.require_consecutive = true;
+        const InterpResult r = interp_.interpolate(a->frame, b->frame, tf, cur_);
+        cut = r.cut;
+        if (!r.cut) cur_.rt_world = b->frame.rt_world;      // the interpolated frame is built without it; the newest capture's world is current
+        object_origins(cur_, &interp_.object_info(), a->frame.serial, b->frame.serial, cur_origin_);
+        interpolated = !r.cut && tf > 0.0f && tf < 1.0f;
+    } else {
+        const Held* src = (a && tf < 0.5f) ? a : b;         // a cut shows A until the middle, then B
+        cur_ = src->frame;
+        object_origins(cur_, nullptr, 0, src->frame.serial, cur_origin_);
+    }
+    cur_valid_ = true;
+
+    shown.kind = interpolated ? DisplayedFrame::kInterpolated : DisplayedFrame::kCapture;
+    shown.cut = cut != 0;
+    shown.cut_reasons = cut;
+    shown.t = tf;
+    shown.sequence_a = a ? a->sequence : 0;
+    shown.sequence_b = b->sequence;
+    shown.content_fields = content;
+    shown.latency_fields = display_fields - content;
+    shown.objects = static_cast<uint32_t>(cur_.objects.size());
+
+    // ---- history: a gap or a cut passed since the previous displayed frame resets it
+    bool reset = !have_prev_;
+    if (pending_gap_) { shown.gap = true; reset = true; pending_gap_ = false; }
+    for (size_t i = 0; i < boundaries_.size();) {
+        if (boundaries_[i] <= content) { if (boundaries_[i] > content_) reset = true; boundaries_.erase(boundaries_.begin() + static_cast<std::ptrdiff_t>(i)); }
+        else ++i;
+    }
+    shown.reset_history = reset;
+    shown.repeat = !reset && shown.kind == last_kind_ && shown.sequence_a == last_seq_a_ && shown.sequence_b == last_seq_b_ && tf == last_t_;
+    last_reset_ = reset;
+    last_kind_ = shown.kind; last_seq_a_ = shown.sequence_a; last_seq_b_ = shown.sequence_b; last_t_ = tf;
+    content_ = content;
+
+    // ---- objects of this frame in the previous displayed frame (motion vectors)
+    prev_index_.assign(cur_.objects.size(), -1);
+    if (have_prev_ && !reset) shown.objects_with_history = pair_with_previous(cur_origin_, prev_origin_, prev_index_);
+
+    if (interpolated) { ++stats_.interpolated; ++stats_.t_histogram[std::min(9, static_cast<int>(tf * 10.0f))]; }
+    else { ++stats_.single; if (a && tf <= 0.0f) ++stats_.t_zero; else if (!a || tf >= 1.0f) ++stats_.t_one; }
+    if (shown.repeat) ++stats_.repeats;
+    if (reset) ++stats_.resets;
+    return &cur_;
+}
+
+bool SceneDriver::present(double display_fields, const GuestRam& ram, const OutputTargets& out, DisplayedFrame& shown) {
+    const SceneFrame* f = advance(display_fields, shown);
+    if (!f || !renderer_) return false;
+    if (f == &cur_) {
+        hit_reactor_.set_weight_scaling(renderer_ && renderer_->special_fx_level() > 0);   // special_fx: hit-stop / squash by move weight
+        hit_reactor_.apply(ram, cur_);
+    }
+    // [title camera] after every other change to the displayed frame; the result is next frame's motion-vector history.
+    // Camera cuts are found by the title camera itself (a driver cut can be a time step or state change with no new shot).
+    if (f == &cur_ && title_camera_.moving()) {
+        title_camera_.apply(cur_, display_fields / 60.3864734, false, renderer_ ? renderer_->game_width() : 512.0f, opt_.fill_hud_band);
+        shown.repeat = false;                  // the picture moves even on the same capture
+    }
+    if (renderer_) renderer_->set_title_finish(title_camera_.weight());
+    const SceneFrame* prev = previous();
+    renderer_->render(ram, *f, prev, prev ? &prev_index_ : nullptr, out, &shown.info);
+    return true;
+}
+
+} // namespace gdl::scene_render

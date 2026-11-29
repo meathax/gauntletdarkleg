@@ -1,0 +1,109 @@
+#pragma once
+
+#include "multiplayer_runtime.h"
+
+#include <cstdint>
+#include <functional>
+#include <filesystem>
+#include <memory>
+#include <optional>
+#include <string>
+#include <vector>
+
+namespace gdl::net {
+
+struct MultiplayerServiceRoom {
+    std::string id,name;
+    unsigned members=0,max_members=4;
+    bool compatible=true,lan=false;
+    bool in_progress=false; // the game is running; joining drops in
+    int ping_ms=-1; // round trip to the host; -1 until measured
+};
+
+// What the main menu shows about public Internet play (docs/multiplayer.md). Counts come from
+// the public lobby list: players seated in public lobbies (EOS gives clients no wider
+// head count) and lobbies of this build with a free seat. available=false hides it: no EOS
+// in this build, no configuration, offline, or no search answered in the last 90 s.
+struct MultiplayerPresence {
+    bool available=false;
+    unsigned players=0,games=0,joinable_games=0;
+};
+
+struct MultiplayerServiceMember {
+    std::string id,name;
+    unsigned player=0;
+    bool local=false,owner=false;
+    int ping_ms=-1; // measured round trip; -1 for the local player or before the first probe
+};
+
+// A party event for the in-game pop-ups. `text` is always a complete sentence; player events
+// also name the player and the arcade slot they hold.
+struct MultiplayerNotification {
+    enum class Kind {Info,Joined,DroppedIn,Left,LostConnection,Host,Warning,Recovered};
+    Kind kind=Kind::Info;
+    std::string text,name;
+    int player=-1; // arcade slot 0..3, -1 when unknown or not about a player
+};
+
+struct MultiplayerServiceSnapshot {
+    std::string player_name,status,room_id;
+    std::vector<MultiplayerServiceRoom> rooms;
+    std::vector<MultiplayerServiceMember> members;
+    bool hosting=false;
+    bool busy=false;
+    bool in_game=false; // the party's game is running or synchronizing: Start game no longer applies
+    bool lan_available=true,eos_available=true;
+    unsigned input_delay_ticks=0; // 0 outside a running session
+};
+
+class MultiplayerService {
+public:
+    explicit MultiplayerService(std::string build_id);
+    ~MultiplayerService();
+    MultiplayerService(const MultiplayerService&)=delete;
+    MultiplayerService& operator=(const MultiplayerService&)=delete;
+
+    void set_player_name(std::string name);
+    std::string player_name() const;
+
+    bool host_lan();
+    bool search_lan();
+    bool host_eos(const std::string& room_name = {});
+    bool search_eos();
+    bool join(const std::string& room_id);
+    bool join_endpoint(const std::string& endpoint);
+    bool launch();
+    void leave();
+    void close();
+
+    // Called by the UI thread to service asynchronous transports. This is
+    // deliberately separate from advance(), which runs on the guest thread.
+    void pump(std::uint64_t now_ms);
+    bool take_launch_request();
+    // While true (the main menu is up) and no party is active, pump() refreshes the public
+    // lobby list every 20 s for presence(). Retries an unavailable service once a minute.
+    void set_presence_watch(bool watch);
+    MultiplayerPresence presence() const;
+
+    MultiplayerServiceSnapshot snapshot() const;
+    // UI-thread consumption; each membership change is delivered once.
+    std::vector<MultiplayerNotification> take_notifications();
+    bool synchronizing() const;
+    void checkpoint_work(const std::function<std::vector<uint8_t>()>& capture,
+                         const std::function<void(const std::vector<uint8_t>&)>& restore);
+    bool active() const;
+    bool launched() const;
+    unsigned local_player() const;
+    std::uint64_t next_tick() const;
+    std::optional<TickInputs> advance(std::uint64_t tick,const PadState& local_pad);
+    std::string last_error() const;
+    // Tests only: bind the LAN transport to another UDP port (0 = any) so a host and a
+    // guest can share one machine. Call before the first LAN action.
+    void set_lan_port(std::uint16_t port);
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+} // namespace gdl::net

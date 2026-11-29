@@ -1,0 +1,14 @@
+{
+  "format": "GDLMAT01",
+  "entries": 1711,
+  "files": {
+    "materials.gdlmat": {
+      "bytes": 60640376,
+      "sha256": "c5d1c2c2d82cb679f2bcc54c79c4f0a58aa1efd5127a29b1e1ea74eb306640ab"
+    },
+    "materials.json": {
+      "bytes": 357970,
+      "sha256": "88ef2dd4a51d5870b6b60435e230192793279bdbd5e2106a22b18127d5a8ee22"
+    }
+  }
+}

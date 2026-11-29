@@ -1,0 +1,271 @@
+{
+  "format": 1,
+  "game": "gauntletdarklegacy",
+  "source": "events",
+  "achievements": [
+    {
+      "id": 1,
+      "title": "First Blood",
+      "description": "Slay your first enemy.",
+      "points": 5,
+      "event": "ach_first_blood",
+      "type": "progression"
+    },
+    {
+      "id": 2,
+      "title": "Spawn Killer",
+      "description": "Destroy 5 monster generators.",
+      "points": 5,
+      "event": "ach_spawn_killer"
+    },
+    {
+      "id": 3,
+      "title": "Needs Food, Badly!",
+      "description": "Eat food while your health is below 100.",
+      "points": 5,
+      "event": "ach_needs_food"
+    },
+    {
+      "id": 4,
+      "title": "Turn the Key",
+      "description": "Collect 10 keys.",
+      "points": 5,
+      "event": "ach_turn_the_key"
+    },
+    {
+      "id": 5,
+      "title": "Bottled Magic",
+      "description": "Collect 10 magic potions.",
+      "points": 5,
+      "event": "ach_bottled_magic"
+    },
+    {
+      "id": 6,
+      "title": "Through the Portal",
+      "description": "Complete your first level.",
+      "points": 5,
+      "event": "ach_through_the_portal",
+      "type": "progression"
+    },
+    {
+      "id": 7,
+      "title": "Crate Cracker",
+      "description": "Smash open 25 barrels or chests.",
+      "points": 5,
+      "event": "ach_crate_cracker"
+    },
+    {
+      "id": 8,
+      "title": "Power Trip",
+      "description": "Grab 10 power-ups.",
+      "points": 5,
+      "event": "ach_power_trip"
+    },
+    {
+      "id": 9,
+      "title": "Monster Masher",
+      "description": "Slay 1,000 enemies.",
+      "points": 10,
+      "event": "ach_monster_masher"
+    },
+    {
+      "id": 10,
+      "title": "Frenzy",
+      "description": "Slay 15 enemies within 5 seconds.",
+      "points": 10,
+      "event": "ach_frenzy"
+    },
+    {
+      "id": 11,
+      "title": "Giant Slayer",
+      "description": "Defeat a realm boss.",
+      "points": 10,
+      "event": "ach_giant_slayer",
+      "type": "progression"
+    },
+    {
+      "id": 12,
+      "title": "Treasure Hunter",
+      "description": "Pick up 500 treasures.",
+      "points": 10,
+      "event": "ach_treasure_hunter"
+    },
+    {
+      "id": 13,
+      "title": "Rune Seeker",
+      "description": "Find a hidden runestone.",
+      "points": 10,
+      "event": "ach_rune_seeker"
+    },
+    {
+      "id": 14,
+      "title": "Secret Seeker",
+      "description": "Discover a secret level.",
+      "points": 10,
+      "event": "ach_secret_seeker"
+    },
+    {
+      "id": 15,
+      "title": "Fellowship",
+      "description": "Complete a level with two or more heroes.",
+      "points": 10,
+      "event": "ach_fellowship"
+    },
+    {
+      "id": 16,
+      "title": "Close Call",
+      "description": "Finish a level with a hero on less than 50 health.",
+      "points": 10,
+      "event": "ach_close_call"
+    },
+    {
+      "id": 17,
+      "title": "Many Faces",
+      "description": "Play as 4 different heroes.",
+      "points": 10,
+      "event": "ach_many_faces"
+    },
+    {
+      "id": 18,
+      "title": "Battle-Hardened",
+      "description": "Raise a hero to level 20.",
+      "points": 10,
+      "event": "ach_battle_hardened"
+    },
+    {
+      "id": 19,
+      "title": "Lord of the Castle",
+      "description": "Complete every level of the Castle realm.",
+      "points": 25,
+      "event": "ach_lord_of_the_castle",
+      "type": "progression"
+    },
+    {
+      "id": 20,
+      "title": "King of the Mountain",
+      "description": "Complete every level of the Mountain realm.",
+      "points": 25,
+      "event": "ach_king_of_the_mountain",
+      "type": "progression"
+    },
+    {
+      "id": 21,
+      "title": "Sand Walker",
+      "description": "Complete every level of the Desert realm.",
+      "points": 25,
+      "event": "ach_sand_walker",
+      "type": "progression"
+    },
+    {
+      "id": 22,
+      "title": "Heart of the Forest",
+      "description": "Complete every level of the Forest realm.",
+      "points": 25,
+      "event": "ach_heart_of_the_forest",
+      "type": "progression"
+    },
+    {
+      "id": 23,
+      "title": "Town Crier",
+      "description": "Complete every level of the Town realm.",
+      "points": 25,
+      "event": "ach_town_crier",
+      "type": "progression"
+    },
+    {
+      "id": 24,
+      "title": "Frostbitten",
+      "description": "Complete every level of the Ice realm.",
+      "points": 25,
+      "event": "ach_frostbitten",
+      "type": "progression"
+    },
+    {
+      "id": 25,
+      "title": "Dream Walker",
+      "description": "Complete every level of the Dream realm.",
+      "points": 25,
+      "event": "ach_dream_walker",
+      "type": "progression"
+    },
+    {
+      "id": 26,
+      "title": "Head in the Clouds",
+      "description": "Complete every level of the Sky realm.",
+      "points": 25,
+      "event": "ach_head_in_the_clouds",
+      "type": "progression"
+    },
+    {
+      "id": 27,
+      "title": "Untouchable",
+      "description": "Complete a level lasting at least a minute without any hero taking a hit.",
+      "points": 25,
+      "event": "ach_untouchable"
+    },
+    {
+      "id": 28,
+      "title": "Iron Will",
+      "description": "Defeat a realm boss without any hero falling.",
+      "points": 25,
+      "event": "ach_iron_will"
+    },
+    {
+      "id": 29,
+      "title": "Bestiary",
+      "description": "Slay 20 different kinds of creature.",
+      "points": 25,
+      "event": "ach_bestiary"
+    },
+    {
+      "id": 30,
+      "title": "Keeper of the Runes",
+      "description": "Hold all 13 runestones with one hero.",
+      "points": 50,
+      "event": "ach_keeper_of_the_runes"
+    },
+    {
+      "id": 31,
+      "title": "Legend Slayer",
+      "description": "Defeat all 11 bosses.",
+      "points": 50,
+      "event": "ach_legend_slayer"
+    },
+    {
+      "id": 32,
+      "title": "Skorne Falls",
+      "description": "Defeat Skorne in his own lair.",
+      "points": 50,
+      "event": "ach_skorne_falls",
+      "type": "win"
+    },
+    {
+      "id": 33,
+      "title": "Vault Raider",
+      "description": "Enter all 9 secret levels.",
+      "points": 50,
+      "event": "ach_vault_raider"
+    },
+    {
+      "id": 34,
+      "title": "Army of One",
+      "description": "Slay 25,000 enemies.",
+      "points": 50,
+      "event": "ach_army_of_one"
+    },
+    {
+      "id": 35,
+      "title": "Dragon's Hoard",
+      "description": "Pick up 10,000 treasures.",
+      "points": 50,
+      "event": "ach_dragons_hoard"
+    },
+    {
+      "id": 36,
+      "title": "Living Legend",
+      "description": "Raise a hero to level 99.",
+      "points": 50,
+      "event": "ach_living_legend"
+    }
+  ]
+}

@@ -1,0 +1,18 @@
+	/* set the PC map variable */
+	const offs_t expc = desc->epc();
+	UML_MAPVAR(block, MAPVAR_PC, expc);                                             // mapvar  PC,expc
+
+	/* accumulate total cycles */
+	compiler.cycles += desc->cycles;
+
+	/* is this a hotspot? */
+	for (int hotnum = 0; hotnum < MIPS3_MAX_HOTSPOTS; hotnum++)
+		if (m_hotspot[hotnum].pc != 0 && desc->pc == m_hotspot[hotnum].pc && desc->opptr == m_hotspot[hotnum].opcode)
+		{
+			compiler.cycles += m_hotspot[hotnum].cycles;
+			break;
+		}
+
+	/* update the icount map variable */
+	UML_MAPVAR(block, MAPVAR_CYCLES, compiler.cycles);                             // mapvar  CYCLES,compiler.cycles
+

@@ -1,0 +1,65 @@
+#reference "../third_party/slang-shaders/crt/crt-guest-advanced.slangp"
+
+// Gauntlet Dark Legacy PC port: arcade medium-resolution monitor for HDR
+// displays (4K output).
+//
+// Same tube as arcade_medium_res.slangp (27" medium-resolution RGB monitor,
+// 25.0 kHz, 384 visible lines, progressive), on CRT-Guest-Advanced
+// (GPL-2.0-or-later, guest(r) and Dr. Venom). The difference: the mask and
+// scanlines are stronger and only lightly compensated, because an HDR
+// display has the light to spare. The preset itself renders an ordinary SDR
+// picture; the final pass of the post chain places SDR white at the
+// paper-white level and encodes HDR10 or scRGB.
+//
+// Use with: colour space HDR10 or scRGB, paper white about 570 nits (measured:
+// that gives the average light of the plain picture at 200 nits), peak = the
+// peak of the display. In SDR it works but is dark (0.35 of the light of the
+// plain picture).
+
+interm = "0.000000"
+
+// RGBX mask, 4 output pixels per triad, slot rows two pixels high.
+shadowMask = "10.000000"
+masksize = "1.000000"
+maskstr = "0.600000"
+mcut = "1.100000"
+maskboost = "1.000000"
+slotmask = "0.600000"
+slotmask1 = "0.600000"
+slotwidth = "4.000000"
+double_slot = "2.000000"
+slotms = "1.000000"
+smask_mit = "0.000000"
+
+// Scanlines: narrower beam than the SDR preset, still swelling on bright lines.
+gsl = "0.000000"
+scanline1 = "6.000000"
+scanline2 = "10.000000"
+beam_min = "1.300000"
+beam_max = "0.950000"
+beam_size = "0.600000"
+scans = "0.600000"
+
+h_sharp = "4.200000"
+s_sharp = "0.600000"
+
+// Light compensation only for dark pixels: the display supplies the rest.
+brightboost = "1.400000"
+brightboost1 = "1.150000"
+post_br = "1.000000"
+glow = "0.080000"
+halation = "0.050000"
+bloom = "0.100000"
+mask_bloom = "0.000000"
+
+warpX = "0.015000"
+warpY = "0.025000"
+c_shape = "0.250000"
+csize = "0.010000"
+bsize1 = "0.000000"
+
+deconrr = "0.250000"
+deconrb = "-0.250000"
+decons = "1.000000"
+
+AS = "0.150000"

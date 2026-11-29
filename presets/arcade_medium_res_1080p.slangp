@@ -1,0 +1,71 @@
+#reference "../third_party/slang-shaders/crt/crt-guest-advanced.slangp"
+
+// Gauntlet Dark Legacy PC port: "arcade medium-resolution monitor" (1080p / 1440p output).
+//
+// Target: the 27" medium-resolution RGB monitor of the dedicated cabinet,
+// driven at 25.0 kHz, 414 lines total / 384 visible, 60.39 Hz, progressive
+// (docs/post_chain.md has the evidence and what is not established).
+// Built on CRT-Guest-Advanced (GPL-2.0-or-later, guest(r) and Dr. Venom);
+// this file only sets parameters and stays a separate data file.
+//
+// Tuned for a 1440x1080 picture (4:3 inside 1920x1080): about 2.2 output
+// pixels per triad, so a 2-pixel mask and single-height slots.
+
+// 384 lines is above the shader's default interlace trigger (375). The game
+// is progressive: switch interlace handling off or every other line is lost.
+interm = "0.000000"
+
+// Slot-mask tube, about 0.8 mm pitch on a 27" 4:3 face = about 650 triads
+// across the picture = 2.2 output pixels per triad at 1440 wide: 2 px mask.
+shadowMask = "0.000000"
+masksize = "1.000000"
+maskstr = "0.350000"
+mcut = "1.100000"
+slotmask = "0.450000"
+slotmask1 = "0.450000"
+slotwidth = "2.000000"
+double_slot = "1.000000"
+slotms = "1.000000"
+smask_mit = "0.250000"
+
+// Scanlines: 384 lines on a medium-resolution tube leave a visible but
+// narrow gap; bright lines swell and nearly close it.
+gsl = "0.000000"
+scanline1 = "5.000000"
+scanline2 = "9.000000"
+beam_min = "1.250000"
+beam_max = "0.900000"
+beam_size = "0.700000"
+scans = "0.600000"
+scan_falloff = "1.000000"
+
+// Horizontal response of a 25 kHz monitor: 512 pixels are resolved but soft.
+h_sharp = "4.200000"
+s_sharp = "0.600000"
+ring = "0.000000"
+
+// Light output: compensate the mask, a little halation and glow from the glass.
+brightboost = "1.550000"
+brightboost1 = "1.250000"
+glow = "0.100000"
+halation = "0.050000"
+bloom = "0.150000"
+mask_bloom = "0.250000"
+maskboost = "1.300000"
+post_br = "1.100000"
+
+// Gently curved 27" face, no rounded corners beyond the tube mask.
+warpX = "0.015000"
+warpY = "0.025000"
+c_shape = "0.250000"
+csize = "0.010000"
+bsize1 = "0.000000"
+vigstr = "0.000000"
+
+// Slight convergence error, as on a real arcade tube.
+deconrr = "0.250000"
+deconrb = "-0.250000"
+decons = "1.000000"
+
+// Phosphor persistence stays short: the game presents 30 images per second.
+AS = "0.150000"

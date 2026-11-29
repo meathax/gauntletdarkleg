@@ -1,0 +1,321 @@
+#ifndef GDL_SETTINGS_H
+#define GDL_SETTINGS_H
+#include <array>
+#include <string>
+#include <cstdint>
+#include <utility>
+#include <vector>
+namespace gdl {
+class OutputPathGuard;
+// Cabinet switches on the IOASIC SYSTEM port that are not player controls.
+// Order of PcSettings::operator_keys / operator_pad; masks in gamepad_bindings.h.
+// No cabinet volume buttons: play mode locks the game volume (src/os/eeprom.c, gdl_cabinet_volume_locked).
+enum OperatorSwitch:unsigned { OperatorTest=0,OperatorService=1,OperatorTilt=2,OperatorSwitchCount=3 };
+struct PcSettings {
+    int width=1920,height=1080;
+    std::string window_mode="windowed";
+    std::string aspect_mode="original";
+    std::string joystick_mode="8way"; // GDL's reference DIP default; 49way uses calibrated axes.
+    bool vsync=true;
+    unsigned render_cap=0; // Zero means uncapped presentation; never changes game clock.
+    // Optional host graphics. Original rendering is retained by the defaults.
+    bool integer_scaling=false;
+    std::string scaling_filter="linear";
+    std::string anti_aliasing="off";
+    unsigned anisotropy=1;
+    // Source B owns enhanced texture filtering. Source A remains the original
+    // arcade framebuffer for readbacks and fallback; filtering it again on the
+    // simulation CPU cannot improve Source B's displayed textures.
+    unsigned arcade_anisotropy() const { return scene_source ? 1u : anisotropy; }
+    unsigned render_workers=0; // 0 automatic; 1 serial; 2-8 bounded workers.
+    unsigned fullscreen_refresh=0; // 0 selects the display's preferred refresh.
+    float gamma=1.0f,sharpness=0.0f,scanline_strength=0.0f;
+    bool show_performance=false,pause_unfocused=false;
+    bool skip_boot=true; // skip intro pages unseen; fade into the first actual attract gameplay
+    // Controller Start opens the pause menu; A gives the arcade START only while the
+    // player is not in play (docs/pc_front_end.md). Off: Start is the arcade START.
+    bool start_opens_pause=true;
+    bool update_check=true; // title screen: a small note when a newer release is published (runtime/update_check.h)
+    float volume=1.0f;
+    float audio_boost_db=12.0f; // host makeup gain with limiter (audio_output.h), 0..24 dB
+    // Host-only audio enhancement (audio_enhance.h, docs/AUDIO_ENHANCEMENTS.md).
+    // The defaults leave the host stream byte-identical to the unenhanced path.
+    std::string audio_resampler="high_quality"; // standard|high_quality (default high_quality since 2026-11-24, docs/AUDIO_ENHANCEMENTS.md)
+    std::string audio_dynamics="full";      // full|tv|night
+    std::string audio_spatial="stereo";     // stereo|wide|headphones|surround_5_1|surround_7_1
+    std::string audio_reverb="off";         // off|subtle|realm
+    std::string audio_music="enhanced";     // original|enhanced: the music is run apart from the effects and restored (docs/audio/STEMS.md)
+    std::string audio_voice="enhanced";     // original|enhanced: narrator and character voices are run apart and made clearer
+    std::string audio_ducking="on";         // off|on: the music dips under the narrator (needs audio_voice = enhanced)
+    std::string audio_sound_design="enhanced";  // original|enhanced: host sound engine with the gothic sound map (docs/audio/SOUND_ENGINE.md)
+    float ui_scale=1.0f;
+
+    // ---- Enhancement and GPU options. High-speed GPU gameplay is enabled by default,
+    // while visual enhancements start at Off and can be switched via EnhancementPreset.
+    std::string preset="custom";          // custom|off|low|medium|high|maximum|arcade_original|arcade_clean|enhanced|enhanced_crt
+    std::string renderer="gpu_fast";      // software|gpu_exact|gpu_fast
+    unsigned internal_scale=0;            // 1..8 multiples of 512x384; 0 matches the output height
+    std::string pixel_stats="fast";       // fast|exact (GPU renderer statistics registers)
+    std::string depth_buffer="auto";      // auto|16bit (GPU renderer above 1x)
+    std::string aa_mode="off";            // off|msaa2|msaa4|msaa8|dlaa|dlss_*|fsr_*|xess_*
+    std::string texture_filter="original";// original|bilinear|trilinear|anisotropic
+    std::string dither="original";        // original|off (remove the 16-bit ordered dither)
+    // Widescreen (2026-11-12): on, the 3D view of the scene source fills the display's width (aspect_ratio
+    // picks the shape; 4:3 there means automatic) and the HUD / 2D layer stays as at 4:3;
+    // off, the 3D view is 4:3 as on the arcade. A file without this key (earlier builds) reads aspect_ratio.
+    bool widescreen=true;
+    bool ambient_light=true;              // soft glow of the picture's edge colours in the black bars beside a 4:3 picture
+    // ---- Accessibility (agent options_extras, 2026-11-26; runtime/colour_assist.h, docs/pc_settings_menu.md "Accessibility").
+    std::string colour_assist="off";      // off|protanopia|deuteranopia|tritanopia: presenter colour transform of the final picture
+    unsigned hud_opacity=100;             // 40..100 percent: the 2D layer (HUD) over the 3D scene in play; 2D screens stay opaque
+    bool menu_high_contrast=false;        // brighter text and a darker backdrop in the options menu
+    // Who chose the enhancement settings: default (never chosen: a first start runs the quality detection), detected
+    // (the detection chose them), player (saved from the menu). A settings file without this key (written before it existed) is never
+    // detected over: main.cpp checks the file's text.
+    std::string quality_source="default";
+    std::string aspect_ratio="auto";      // 4:3|16:10|16:9|21:9|32:9|auto|custom
+    float custom_aspect=16.0f/9.0f;       // width/height when aspect_ratio=custom
+    // The 2D layer (HUD, text, menus of the game). GOAL.md 8b, 2026-11-11:
+    // original_pixels rasterises it at the arcade 512x384 grid and scales it
+    // without the upscaler, MSAA or interpolation; high_res draws it at output
+    // resolution. hud_scale: fit (non-integer, hud_filter) or integer.
+    std::string hud_style="high_res";       // original_pixels|high_res|inline (inside the 3D picture)
+    std::string hud_scale="fit";          // fit|integer (a number from an older file reads as fit)
+    std::string hud_filter="sharp";       // sharp (sharp bilinear)|nearest, for hud_scale=fit
+    float safe_area=1.0f;                 // legacy setting retained for old files
+    bool wide_activation=false;           // legacy setting; activation always stays arcade-identical
+    // Source B: the native scene renderer draws the 3D view on the GPU (docs/gpu_live.md).
+    bool scene_source=true;
+    bool interpolation=true;              // interpolate between logic frames (scene source)
+    std::string interpolation_latency="automatic"; // automatic|smoothest (3 fields)
+    std::string frame_generation="off";   // off|dlss_g|fsr_fg (vendor frame generation; an older file's "interpolation" sets interpolation=1)
+    std::string dlss_preset="auto";       // auto (M for DLAA)|j|k|l|m
+    bool low_latency=false;               // NVIDIA Reflex
+    bool vrr=true;                        // VRR-aware pacing
+    // CRT / post chain (docs/post_chain.md, "Presenter stage"): the look, its
+    // source mode and the native tube options. An older file's none and
+    // arcade_medium_res* load as off and arcade_cabinet.
+    std::string crt_preset="off";         // off|clean|arcade_cabinet|consumer_tv|custom
+    std::string crt_preset_path;          // a user .slangp when crt_preset=custom
+    std::string crt_source="native";      // native (384-line grid)|high_res (384-line scan structure)|as_is
+    float crt_curvature=0.0f;             // native tube curvature 0..1 (looks without a preset)
+    float crt_corner_radius=0.0f;         // rounded corners, fraction of the picture height
+    bool crt_bezel=false;                 // native plain bezel instead of black bars
+    bool crt_preset_curvature=false;       // false switches a preset's own curvature off
+    bool crt_hot_reload=false;            // developer: reload the preset when its files change
+    float beam_gain=0.7f;                 // beam simulation "brightness vs clarity", 0.5..1
+    bool beam_lcd_anti_retention=true;    // on for LCD, off for OLED
+    std::string hdr_sdr_decode="gamma22"; // gamma22|srgb: how the SDR picture is linearised for HDR
+    float brightness=0.0f;                // added, -1..1
+    float contrast=1.0f;                  // around mid grey, 0..2
+    // Preset parameter overrides, file lines "crt_param.<name>=<value>".
+    std::vector<std::pair<std::string,float>> crt_params;
+    bool beam_simulation=false;
+    unsigned beam_rate=0;                 // Hz; 0 follows the display
+    bool hdr=false;
+    unsigned hdr_paper_white=200,hdr_peak=1000; // nits
+    bool hardware_fog=false;              // signed fog fade as the chip documentation implies
+    bool arcade_slowdown=true;            // keep the arcade's slowdown under load
+    float saturation=1.0f;
+    std::string ray_traced_lighting="off"; // off|low|medium|high|ultra
+    std::string ray_traced_gi="off";       // off|low|medium|high
+    // World geometry that takes part in the ray-traced lighting: off (what the game drew), nearby (the level
+    // around the camera), full (the whole level). Inert while both ray-traced options are off (docs/NEXTGEN_OPTIONS_world.md).
+    std::string rt_world_geometry="nearby"; // off|nearby|full
+    std::string draw_distance="arcade";     // arcade|extended|max (docs/NEXTGEN_OPTIONS_drawdistance.md; scene renderer only)
+    // Motion blur from the scene renderer's own object and camera motion, a step of the upscale stage
+    // (docs/NEXTGEN_OPTIONS_motion.md). A taste option: no quality tier turns it on.
+    std::string motion_blur="off";        // off|low|high
+    // Ray-traced volumetric fog lit by the ray-traced lights. Four levels now; the former off|low|high files load unchanged
+    // (an old "high" is the new strongest level).
+    std::string volumetric_lighting="off"; // off|low|medium|high
+    // Path tracing: light sampled as area lights with a world-space radiance cache; supersedes the RTGI tier while on
+    // (the direct tier still selects shadows and ambient occlusion). Needs ray tracing hardware.
+    std::string path_tracing="off";        // off|low|medium|high
+    // De-lit albedo: with ray-traced lighting, GI or path tracing on, surfaces use their texture minus the painted light, and
+    // light-mapped surfaces blend the traced light with their baked light (docs/NEXTGEN_OPTIONS_delit.md). Inert without ray tracing.
+    std::string delit_albedo="auto";       // off|auto|strong
+    // Contact shadows and contact occlusion around characters, props and the ground: ray traced with ray-traced lighting,
+    // otherwise screen space (single-sample pictures only).
+    std::string contact_shadows="off";     // off|low|high
+    // Ray-traced shadows of the scene's lights (torches, spells, lava, effect lights): this many of the brightest lights at each
+    // spot cast their own shadow every frame, the rest share one sampled shadow. One shadow ray per pixel each.
+    std::string rt_shadow_lights="4";      // 1|2|3|4|6|8|12|16
+    std::string scene_depth_of_field="off"; // off|cinematic
+    std::string title_cinematic_camera="on"; // on|off: slow host-side camera drift, warm grade and soft background behind the title (scene renderer)
+    std::string particle_quality="original"; // original|enhanced|ultra
+    // GPU smoke and fire simulation, and projected persistent decals (RenderOptions::gpu_fx / decals).
+    std::string gpu_fx="off";             // off|standard|high
+    std::string decals="off";             // off|low|high
+    // Special-attack effects (docs/EFFECTS_OVERHAUL_PLAN.md, RenderOptions::special_fx): renderer only, never game state.
+    std::string special_fx="off";         // off|standard|high (enhancement tiers: Medium/High standard, Maximum high)
+    // Marker written with every file since special_fx joined the enhancement tiers (2026-11-28): a file without it
+    // was saved when the tiers left special_fx alone, so a tier that was complete then is completed on load.
+    bool special_fx_tiered=true;
+    std::string special_fx_flash="on";    // on|off: screen flash, camera kick and stop-time tint of heavy effects
+    std::string special_fx_distortion="on"; // on|off: heat haze, shockwave rings and shimmer
+    std::string reduced_motion="off";     // off|on: forces special_fx flash and distortion off
+    bool material_remaster=false;
+    std::string material_model="original"; // original|pbr
+    std::string pbr_texture_detail="original"; // original|derived
+    // Authored normal/roughness/metal/height/emissive maps from the optional materials pack
+    // (docs/NEXTGEN_OPTIONS_materials.md). Inert unless the PBR material model is on.
+    std::string material_maps="standard";  // off|standard|high
+    // Parallax relief on stone, brick, tile and ground; water surface rebuild (docs/NEXTGEN_OPTIONS_surfaces.md).
+    std::string parallax_relief="off";     // off|low|high
+    std::string water_quality="off";       // off|standard|enhanced|ultra (needs a single-sample picture)
+    std::string transparent_surfaces="original"; // original|enhanced
+    std::string environment_lighting="off"; // off|low|high
+    std::string sky_quality="off";         // off|enhanced|ultra (docs/NEXTGEN_OPTIONS_sky.md; scene renderer only)
+    std::string geometry_detail="original"; // original|smoothed|enhanced
+    // Per-texel skin / metal / cloth / hair / leather / gem shading of heroes, enemies and bosses (docs/NEXTGEN_OPTIONS_characters.md).
+    std::string character_shading="off";   // off|enhanced|ultra
+    // Keys, food and power-ups drawn as textured 3D models with PBR maps instead of the arcade's flat cards (docs/NEXTGEN_OPTIONS_props.md).
+    std::string pickup_models="off";       // off|on
+    std::string select_3d_models="off";     // off|on: 3D heroes on the character-select screen (runtime/select3d)
+    // HD world textures: the optional hd_textures pack beside the program (docs/HD_WORLD_TEXTURES.md); inert without the pack.
+    std::string hd_world_textures="original"; // original|enhanced (inert without the pack)
+    // HD HUD textures: the optional hd_hud pack (docs/HD_HUD_TEXTURES.md); only with the HUD drawn at output resolution.
+    std::string hd_hud_textures="original";   // original|enhanced (inert without the pack)
+    // HD movies (docs/HD_MOVIES.md): the SeedVR2-upscaled cinematics of the optional hd_movies pack beside the
+    // program, drawn in place of the movie blit with the game's own timing, fades and soundtrack; inert without the pack.
+    std::string hd_movies="enhanced";         // enhanced|original
+    std::string adaptive_quality="off"; // off|balanced|quality
+    std::string damage_reactions="off";
+    std::string projectile_feedback="off";
+    std::string keep_hero_weapon="off";    // on = the hero's own weapon stays drawn while a weapon power-up hides it (scene renderer only)
+    std::string dismemberment="off";       // on = dying enemies (never bosses) break into their real model parts (scene renderer only)
+    std::string summoning_effects="off";   // on = generators glow/pulse while charging and spawns materialise in a burst of light (scene renderer only)
+    std::string death_spectacle="off";
+    std::string living_dungeons="off";
+    std::string realm_atmosphere="off";
+    std::string battle_marks="off";
+    std::string ground_mist="off";
+    std::string floor_arrows="smooth";   // smooth|original: floor guide arrows without (smooth) or with the arcade wipe-on gaps
+    unsigned enhancement_mask() const {
+        return (damage_reactions == "on" ? 1u : 0u) | (death_spectacle == "on" ? 2u : 0u) |
+               (living_dungeons == "on" ? 4u : 0u) | (realm_atmosphere == "on" ? 8u : 0u) |
+               (battle_marks == "on" ? 16u : 0u) | (ground_mist == "on" ? 32u : 0u) |
+               (projectile_feedback == "on" ? 128u : 0u) | (keep_hero_weapon == "on" ? 256u : 0u) |
+               (summoning_effects == "on" ? 512u : 0u) | (dismemberment == "on" ? 1024u : 0u);
+    }
+    std::string gore="off";           // off|low|medium|high|extreme persistent per-enemy death remains
+
+    std::array<std::array<std::string,9>,4> keys{{
+        {{"W","S","A","D","J","K","L","Return","5"}},
+        {{"Up","Down","Left","Right","Keypad 1","Keypad 2","Keypad 3","Keypad Enter","6"}},
+        {{"","","","","","","","",""}},{{"","","","","","","","",""}}
+    }};
+    // Stable GDL tokens mapped explicitly to SDL enums by the host. Empty means
+    // unbound; left_trigger/right_trigger are digital trigger actions.
+    std::array<std::array<std::string,9>,4> gamepad_bindings{{
+        {{"dpad_up","dpad_down","dpad_left","dpad_right","south","east","west","start","back"}},
+        {{"dpad_up","dpad_down","dpad_left","dpad_right","south","east","west","start","back"}},
+        {{"dpad_up","dpad_down","dpad_left","dpad_right","south","east","west","start","back"}},
+        {{"dpad_up","dpad_down","dpad_left","dpad_right","south","east","west","start","back"}}
+    }};
+    // auto assigns an available pad, none disables the pad, and any other value
+    // is an opaque host device identity. One explicit identity owns one player.
+    std::array<std::string,4> gamepad_devices{{"auto","auto","auto","auto"}};
+    std::array<int,4> analog_deadzone{{12000,12000,12000,12000}};
+    bool smooth_analog=true;
+    // Cheats tab (docs/cheats.md): every hidden character class can be chosen on the
+    // character select screen, as if each class had reached level 10. Off by default;
+    // never applied in an online or LAN session.
+    bool cheat_unlock_characters=false;
+    // Play style (docs/console_play.md): home-game rules instead of the coin-op ones.
+    bool console_saves=true;        // save heroes at quit, at pause and every minute in a level (the game's own commit)
+    bool free_play=true;            // no coins: the I/O ASIC free-play bit is held set
+    float health_gold_cost=0.5f;    // gold per health point bought in free play (0: health is free, the arcade's free play)
+    bool continue_countdown=false;  // off: the continue offer waits (Fight still counts it down to give up)
+    bool skip_code_entry=true;      // after the initials the code is entered for the player (their saved hero's, or a new one)
+    // Cabinet switches: test, service credit, tilt.
+    // Keyboard names are SDL scancode names; pad tokens as above, any controller.
+    std::array<std::string,OperatorSwitchCount> operator_keys{{"F2","9",""}};
+    std::array<std::string,OperatorSwitchCount> operator_pad{{"","",""}};
+    // Hold Fight to repeat it `rate` times per second of game time.
+    std::array<bool,4> hold_to_attack{{false,false,false,false}};
+    std::array<unsigned,4> hold_to_attack_rate{{10,10,10,10}};
+    // 49-way mode only: stick travel below this reads as centred (0 = original calibration).
+    std::array<int,4> axis_deadzone{{0,0,0,0}};
+    // Stick travel multiplier before the 8-way threshold / 49-way reading (1 = the controller's own).
+    std::array<float,4> stick_sensitivity{{1.0f,1.0f,1.0f,1.0f}};
+    // Controller vibration when the player's character is hurt (docs/controls.md, "Rumble").
+    std::array<bool,4> rumble{{true,true,true,true}};
+    float rumble_strength=0.7f;
+    // Button prompts: auto follows the controller used last; xbox|playstation|nintendo force a style.
+    std::string glyph_style="auto";
+    // Playback device by SDL name; empty is the system default (follows Windows' choice).
+    std::string audio_device;
+    // Lines of the settings file this build does not know (a newer or older
+    // build's keys). Kept and written back so no build loses another's options.
+    std::vector<std::pair<std::string,std::string>> unknown_keys;
+
+    void validate() const;
+    bool operator==(const PcSettings &other) const;
+    bool operator!=(const PcSettings &other) const {return !(*this==other);}
+    static PcSettings load(const std::string &path);
+    // One key of the settings file (the same names and value syntax). Throws for
+    // an unknown key or unreadable value; call validate() afterwards.
+    void set(const std::string &key,const std::string &value);
+    // Write and flush a complete temporary file before replacing the target.
+    // Any validation, write, flush or replacement failure retains the old file.
+    void save(const std::string &path,const OutputPathGuard *guard=nullptr) const;
+};
+// What "Apply & save" may write to the user's file. `session` is what the
+// program was running with before the menu change (the file plus any
+// command-line overrides such as --width or --volume), `next` is what the menu
+// now asks for, `file` is what the user's file holds. A setting is taken from
+// `next` only where the user changed it in the menu (next differs from
+// session); every other setting keeps the file's value, so an override that
+// was only meant for one run never becomes the saved preference.
+PcSettings merge_menu_changes(const PcSettings &file,const PcSettings &session,const PcSettings &next);
+
+// ---- Presets (GOAL.md 5.1). A preset sets individual options; nothing else.
+struct PresetInfo { const char *id,*label,*summary; };
+const std::vector<PresetInfo> &preset_catalog();           // without "custom"
+// Sets the options of preset `id` in `settings` and names it in settings.preset.
+// Throws std::invalid_argument for an unknown id. "custom" changes nothing else.
+void apply_preset(PcSettings &settings,const std::string &id);
+// True when every option the preset sets has the preset's value.
+bool preset_matches(const PcSettings &settings,const std::string &id);
+
+// The enhancement presets at the top of the Enhancements tab (Off, Low, Medium, High, Maximum). A tier sets
+// the visual enhancement options and nothing else (window, upscaler, HDR, controls, GPU renderer stay as chosen).
+enum class EnhancementPreset { Custom=-1, Off=0, Low, Medium, High, Maximum, Ultra, PathTraced };
+void apply_enhancement_preset(PcSettings &settings,EnhancementPreset preset);
+EnhancementPreset matching_enhancement_preset(const PcSettings &settings);
+
+// ---- What the port does with each setting today.
+enum class SettingStatus { Live,Bridged,Stored };
+struct SettingInfo {
+    const char *key,*page,*label,*values,*default_text;
+    SettingStatus status;
+    const char *note; // for Stored: the short reason shown in the menu
+    // true: the option works but has deliberately no row in the options menu: the enhancement presets or a companion option set
+    // it, or it is an expert value kept in the settings file (the menu simplification of 2026-11-26). tools/boot/check_options.py
+    // and tests/pc_menu_layout_tests.cpp exempt these from "every working option is shown" and require that they stay hidden.
+    bool file_only=false;
+};
+const std::vector<SettingInfo> &setting_catalog();
+const SettingInfo *setting_info(const std::string &key); // null for an unknown key
+const char *setting_status_name(SettingStatus status);   // live|bridged|stored only
+// Markdown table of the catalogue (docs/pc_settings_menu.md is generated from it).
+std::string setting_catalog_markdown();
+
+// The GDL_SCENE_* variables of the options the scene renderer re-reads on Apply (scene_source_apply in
+// runtime/gpu/scene_source.cpp). explicit_values=false lists only what differs from the renderer's own default
+// (what renderer_environment sets at start); true lists every one, with the off value for a disabled option, so a
+// menu Apply can turn an option off again. Platform::apply_presentation_stages should use the explicit form.
+std::vector<std::pair<std::string,std::string>> scene_option_environment(const PcSettings &settings,bool explicit_values);
+
+// ---- Bridge to the renderer's start-up environment variables (docs/gpu_live.md).
+// Returns the variables the current renderer code reads, for these settings.
+// Software rendering with the scene source off returns none, so default
+// settings change nothing.
+std::vector<std::pair<std::string,std::string>> renderer_environment(const PcSettings &settings);
+// The GDL_UPSCALER value for an aa_mode ("none" for off and MSAA), or "" for
+// an unknown value (docs/pc_settings_menu.md).
+std::string upscaler_variable_value(const std::string &aa_mode);
+}
+#endif

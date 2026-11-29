@@ -1,0 +1,37 @@
+{
+  "schema": "gdl_mame_uart_sources_v1",
+  "reference": "MAME 0.289",
+  "license": "BSD-3-Clause",
+  "copyright_holders": [
+    "smf",
+    "Carl",
+    "Miodrag Milanovic",
+    "Vas Crabb"
+  ],
+  "files": [
+    {
+      "path": "reference/ins8250.cpp",
+      "source_path": "src/devices/machine/ins8250.cpp",
+      "bytes": 22386,
+      "sha256": "028448629c32c815cbf92c1339ebfad074e86e1932e802187c5d09927291926e"
+    },
+    {
+      "path": "reference/ins8250.h",
+      "source_path": "src/devices/machine/ins8250.h",
+      "bytes": 4624,
+      "sha256": "48c1143e04176f1ecb8d73c777975883de93a1bfc4cd3249cb7bbfc79e156c69"
+    },
+    {
+      "path": "reference/diserial.cpp",
+      "source_path": "src/emu/diserial.cpp",
+      "bytes": 13247,
+      "sha256": "e828380dc7b27c49c67e0407cf9e5c2292ac825a0d174f166d9e3aca8133a2e5"
+    },
+    {
+      "path": "reference/diserial.h",
+      "source_path": "src/emu/diserial.h",
+      "bytes": 7600,
+      "sha256": "957ec7d03cc6fdedf17d6131a45efe65b04e2050c106966a96c3b6af5808d6ea"
+    }
+  ]
+}

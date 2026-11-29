@@ -1,0 +1,7 @@
+	const uint32_t op = desc.opptr = m_mips3->m_pr32(desc.physpc);
+
+	// all instructions are 4 bytes and default to a single cycle each
+	desc.length = 4;
+	desc.cycles = 1;
+
+	// parse the instruction

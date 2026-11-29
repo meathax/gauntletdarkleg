@@ -1,0 +1,323 @@
+{
+  "schema": 1,
+  "purpose": "Exact upstream files required by the PC menu build; no network operation is part of normal CMake builds.",
+  "unmodified_files": [
+    {
+      "repo": "ocornut/imgui",
+      "revision": "f1cc2ae15e53a861a874c3034aae6798fde194ab",
+      "tag": "v1.92.9b",
+      "source_path": "LICENSE.txt",
+      "source_url": "https://raw.githubusercontent.com/ocornut/imgui/f1cc2ae15e53a861a874c3034aae6798fde194ab/LICENSE.txt",
+      "target_path": "third_party/imgui/LICENSE.txt",
+      "bytes": 1083,
+      "sha256": "173506a2d6f7fb67990d257fb2507f188690eca39060c39469ae7bef43aae2a3"
+    },
+    {
+      "repo": "ocornut/imgui",
+      "revision": "f1cc2ae15e53a861a874c3034aae6798fde194ab",
+      "tag": "v1.92.9b",
+      "source_path": "imconfig.h",
+      "source_url": "https://raw.githubusercontent.com/ocornut/imgui/f1cc2ae15e53a861a874c3034aae6798fde194ab/imconfig.h",
+      "target_path": "third_party/imgui/imconfig.h",
+      "bytes": 12699,
+      "sha256": "5755e1b8d6ab0d7811a9d7cac0f509878b51fc5ee77e09bd0f235bcb414971e7"
+    },
+    {
+      "repo": "ocornut/imgui",
+      "revision": "f1cc2ae15e53a861a874c3034aae6798fde194ab",
+      "tag": "v1.92.9b",
+      "source_path": "imgui.h",
+      "source_url": "https://raw.githubusercontent.com/ocornut/imgui/f1cc2ae15e53a861a874c3034aae6798fde194ab/imgui.h",
+      "target_path": "third_party/imgui/imgui.h",
+      "bytes": 433351,
+      "sha256": "0d8db1045db01d908853adfd26ae07c5bc5ab4789d4515f6ea34234a69ade0ca"
+    },
+    {
+      "repo": "ocornut/imgui",
+      "revision": "f1cc2ae15e53a861a874c3034aae6798fde194ab",
+      "tag": "v1.92.9b",
+      "source_path": "imgui_internal.h",
+      "source_url": "https://raw.githubusercontent.com/ocornut/imgui/f1cc2ae15e53a861a874c3034aae6798fde194ab/imgui_internal.h",
+      "target_path": "third_party/imgui/imgui_internal.h",
+      "bytes": 310755,
+      "sha256": "efba9bccc971cc49ec3da3168968ba412c7ea89745c104a7f5c004c8349bc71f"
+    },
+    {
+      "repo": "ocornut/imgui",
+      "revision": "f1cc2ae15e53a861a874c3034aae6798fde194ab",
+      "tag": "v1.92.9b",
+      "source_path": "imgui.cpp",
+      "source_url": "https://raw.githubusercontent.com/ocornut/imgui/f1cc2ae15e53a861a874c3034aae6798fde194ab/imgui.cpp",
+      "target_path": "third_party/imgui/imgui.cpp",
+      "bytes": 979959,
+      "sha256": "5a1e5128c0305f50b6556a77f71fde35836505883b74c1d6ae44723243f1e8de"
+    },
+    {
+      "repo": "ocornut/imgui",
+      "revision": "f1cc2ae15e53a861a874c3034aae6798fde194ab",
+      "tag": "v1.92.9b",
+      "source_path": "imgui_draw.cpp",
+      "source_url": "https://raw.githubusercontent.com/ocornut/imgui/f1cc2ae15e53a861a874c3034aae6798fde194ab/imgui_draw.cpp",
+      "target_path": "third_party/imgui/imgui_draw.cpp",
+      "bytes": 381779,
+      "sha256": "83d30419a8e06a5f0a8692ee6de186f7ecfddecdc33769e76244837e2975b400"
+    },
+    {
+      "repo": "ocornut/imgui",
+      "revision": "f1cc2ae15e53a861a874c3034aae6798fde194ab",
+      "tag": "v1.92.9b",
+      "source_path": "imgui_tables.cpp",
+      "source_url": "https://raw.githubusercontent.com/ocornut/imgui/f1cc2ae15e53a861a874c3034aae6798fde194ab/imgui_tables.cpp",
+      "target_path": "third_party/imgui/imgui_tables.cpp",
+      "bytes": 270549,
+      "sha256": "b5deabe5b569ab712c11b6556562a646bf88327320fc60a451071b2a36498d72"
+    },
+    {
+      "repo": "ocornut/imgui",
+      "revision": "f1cc2ae15e53a861a874c3034aae6798fde194ab",
+      "tag": "v1.92.9b",
+      "source_path": "imgui_widgets.cpp",
+      "source_url": "https://raw.githubusercontent.com/ocornut/imgui/f1cc2ae15e53a861a874c3034aae6798fde194ab/imgui_widgets.cpp",
+      "target_path": "third_party/imgui/imgui_widgets.cpp",
+      "bytes": 555245,
+      "sha256": "a8a0b2f65caa5711467d9e3ca4028fded48329ea65e11ec92a968293dc2aa231"
+    },
+    {
+      "repo": "ocornut/imgui",
+      "revision": "f1cc2ae15e53a861a874c3034aae6798fde194ab",
+      "tag": "v1.92.9b",
+      "source_path": "imstb_rectpack.h",
+      "source_url": "https://raw.githubusercontent.com/ocornut/imgui/f1cc2ae15e53a861a874c3034aae6798fde194ab/imstb_rectpack.h",
+      "target_path": "third_party/imgui/imstb_rectpack.h",
+      "bytes": 20346,
+      "sha256": "889b396795202d1457560a797a7242e96f6f132d4b88ca2d69be58bf05e1771f"
+    },
+    {
+      "repo": "ocornut/imgui",
+      "revision": "f1cc2ae15e53a861a874c3034aae6798fde194ab",
+      "tag": "v1.92.9b",
+      "source_path": "imstb_textedit.h",
+      "source_url": "https://raw.githubusercontent.com/ocornut/imgui/f1cc2ae15e53a861a874c3034aae6798fde194ab/imstb_textedit.h",
+      "target_path": "third_party/imgui/imstb_textedit.h",
+      "bytes": 60111,
+      "sha256": "a985f5fa0ed97353d493b497961e9eef52082edcd045cf6954b69990ec9d0741"
+    },
+    {
+      "repo": "ocornut/imgui",
+      "revision": "f1cc2ae15e53a861a874c3034aae6798fde194ab",
+      "tag": "v1.92.9b",
+      "source_path": "imstb_truetype.h",
+      "source_url": "https://raw.githubusercontent.com/ocornut/imgui/f1cc2ae15e53a861a874c3034aae6798fde194ab/imstb_truetype.h",
+      "target_path": "third_party/imgui/imstb_truetype.h",
+      "bytes": 199503,
+      "sha256": "c51a0f7e7ea760f2366bd3752635ec58e21fccfec4a832501639990ba6ce0528"
+    },
+    {
+      "repo": "ocornut/imgui",
+      "revision": "f1cc2ae15e53a861a874c3034aae6798fde194ab",
+      "tag": "v1.92.9b",
+      "source_path": "backends/imgui_impl_sdl3.cpp",
+      "source_url": "https://raw.githubusercontent.com/ocornut/imgui/f1cc2ae15e53a861a874c3034aae6798fde194ab/backends/imgui_impl_sdl3.cpp",
+      "target_path": "third_party/imgui/backends/imgui_impl_sdl3.cpp",
+      "bytes": 44853,
+      "sha256": "306060dffa276b574f0541194e8e079c1685c29c1095602a3972de0bb23171e7"
+    },
+    {
+      "repo": "ocornut/imgui",
+      "revision": "f1cc2ae15e53a861a874c3034aae6798fde194ab",
+      "tag": "v1.92.9b",
+      "source_path": "backends/imgui_impl_sdl3.h",
+      "source_url": "https://raw.githubusercontent.com/ocornut/imgui/f1cc2ae15e53a861a874c3034aae6798fde194ab/backends/imgui_impl_sdl3.h",
+      "target_path": "third_party/imgui/backends/imgui_impl_sdl3.h",
+      "bytes": 3901,
+      "sha256": "fa184f17d59d31e986df2e827ef964d7b3c28bcba7789643a4aaaed344cb868e"
+    },
+    {
+      "repo": "ocornut/imgui",
+      "revision": "f1cc2ae15e53a861a874c3034aae6798fde194ab",
+      "tag": "v1.92.9b",
+      "source_path": "backends/imgui_impl_sdlrenderer3.cpp",
+      "source_url": "https://raw.githubusercontent.com/ocornut/imgui/f1cc2ae15e53a861a874c3034aae6798fde194ab/backends/imgui_impl_sdlrenderer3.cpp",
+      "target_path": "third_party/imgui/backends/imgui_impl_sdlrenderer3.cpp",
+      "bytes": 17414,
+      "sha256": "8cb065251a41dcccfc181810b5fec979498c6ffe43fa389a3c86d4d5506e3ca5"
+    },
+    {
+      "repo": "ocornut/imgui",
+      "revision": "f1cc2ae15e53a861a874c3034aae6798fde194ab",
+      "tag": "v1.92.9b",
+      "source_path": "backends/imgui_impl_sdlrenderer3.h",
+      "source_url": "https://raw.githubusercontent.com/ocornut/imgui/f1cc2ae15e53a861a874c3034aae6798fde194ab/backends/imgui_impl_sdlrenderer3.h",
+      "target_path": "third_party/imgui/backends/imgui_impl_sdlrenderer3.h",
+      "bytes": 3024,
+      "sha256": "553cd6cd3efb8b887954e7f2d804a79538651a5332ef68c812effe27c5c577bc"
+    },
+    {
+      "repo": "tmcleroy/recomp-common",
+      "revision": "8997f5107edb4510ce0e3de5269650cc2dad7756",
+      "source_path": "launcher/src/ui.h",
+      "source_url": "https://raw.githubusercontent.com/tmcleroy/recomp-common/8997f5107edb4510ce0e3de5269650cc2dad7756/launcher/src/ui.h",
+      "target_path": "third_party/recomp_common_ui/ui.h",
+      "bytes": 4239,
+      "sha256": "bd2d75fedaa5aa9fb603e50a77f25f6faaabbc55d9041c79f990aab1f6ee8a49"
+    },
+    {
+      "repo": "tmcleroy/recomp-common",
+      "revision": "8997f5107edb4510ce0e3de5269650cc2dad7756",
+      "source_path": "launcher/src/ui.cpp",
+      "source_url": "https://raw.githubusercontent.com/tmcleroy/recomp-common/8997f5107edb4510ce0e3de5269650cc2dad7756/launcher/src/ui.cpp",
+      "target_path": "third_party/recomp_common_ui/upstream/ui.cpp",
+      "bytes": 30200,
+      "sha256": "bd1830a5868f3f8eb45c5883b019520d2910e790d098a2018bca2c6fb0b7b495"
+    },
+    {
+      "repo": "tmcleroy/recomp-common",
+      "revision": "8997f5107edb4510ce0e3de5269650cc2dad7756",
+      "source_path": "LICENSE",
+      "source_url": "https://raw.githubusercontent.com/tmcleroy/recomp-common/8997f5107edb4510ce0e3de5269650cc2dad7756/LICENSE",
+      "target_path": "third_party/recomp_common_ui/LICENSE",
+      "bytes": 35149,
+      "sha256": "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986"
+    },
+    {
+      "repo": "tmcleroy/recomp-common",
+      "revision": "8997f5107edb4510ce0e3de5269650cc2dad7756",
+      "source_path": "THIRD_PARTY_NOTICES.md",
+      "source_url": "https://raw.githubusercontent.com/tmcleroy/recomp-common/8997f5107edb4510ce0e3de5269650cc2dad7756/THIRD_PARTY_NOTICES.md",
+      "target_path": "third_party/recomp_common_ui/THIRD_PARTY_NOTICES.md",
+      "bytes": 4322,
+      "sha256": "45df29fb27a3fbcdb4fec51aaa7cae96ead79b40b7623e9c6f4642400cbe93d9"
+    },
+    {
+      "repo": "sabishii-bit/Gauntlet-Dark-Legacy-PC-Port",
+      "revision": "1abe4d96ef6e631e33f2300307a26396d6b2ffd0",
+      "source_path": "LICENSE",
+      "source_url": "https://raw.githubusercontent.com/sabishii-bit/Gauntlet-Dark-Legacy-PC-Port/1abe4d96ef6e631e33f2300307a26396d6b2ffd0/LICENSE",
+      "target_path": "third_party/gdl_video_settings_reference/LICENSE",
+      "bytes": 35084,
+      "sha256": "6783cb147bffcad81b1762a52cb39063f2e9fbca3ae5a2f09d29839496f835bd"
+    },
+    {
+      "repo": "sabishii-bit/Gauntlet-Dark-Legacy-PC-Port",
+      "revision": "1abe4d96ef6e631e33f2300307a26396d6b2ffd0",
+      "source_path": "src/game/menu/VideoSettings.cpp",
+      "source_url": "https://raw.githubusercontent.com/sabishii-bit/Gauntlet-Dark-Legacy-PC-Port/1abe4d96ef6e631e33f2300307a26396d6b2ffd0/src/game/menu/VideoSettings.cpp",
+      "target_path": "third_party/gdl_video_settings_reference/VideoSettings.cpp",
+      "bytes": 1610,
+      "sha256": "3341f46d9c0c1c1d92b2562df12abe4eb8f4dc447d22f78d40524cc6d97e6318"
+    },
+    {
+      "repo": "sabishii-bit/Gauntlet-Dark-Legacy-PC-Port",
+      "revision": "1abe4d96ef6e631e33f2300307a26396d6b2ffd0",
+      "source_path": "src/game/menu/VideoSettings.h",
+      "source_url": "https://raw.githubusercontent.com/sabishii-bit/Gauntlet-Dark-Legacy-PC-Port/1abe4d96ef6e631e33f2300307a26396d6b2ffd0/src/game/menu/VideoSettings.h",
+      "target_path": "third_party/gdl_video_settings_reference/VideoSettings.h",
+      "bytes": 901,
+      "sha256": "4363903abf4c8ae471ab570fa54151cece9031b83973d32f466be622db836f1e"
+    },
+    {
+      "repo": "google/fonts",
+      "revision": "199711f8c8d2cafc88f26c174152abfa18eb62c3",
+      "source_path": "ofl/alegreya/Alegreya[wght].ttf",
+      "source_url": "https://raw.githubusercontent.com/google/fonts/199711f8c8d2cafc88f26c174152abfa18eb62c3/ofl/alegreya/Alegreya[wght].ttf",
+      "target_path": "third_party/fonts/alegreya/Alegreya-Variable.ttf",
+      "bytes": 425288,
+      "sha256": "ba5564634b93a8f8ba57b48cd4f1ae7417d2b4656fbac779028679b00de3cf12"
+    },
+    {
+      "repo": "google/fonts",
+      "revision": "199711f8c8d2cafc88f26c174152abfa18eb62c3",
+      "source_path": "ofl/alegreya/OFL.txt",
+      "source_url": "https://raw.githubusercontent.com/google/fonts/199711f8c8d2cafc88f26c174152abfa18eb62c3/ofl/alegreya/OFL.txt",
+      "target_path": "third_party/fonts/alegreya/OFL.txt",
+      "bytes": 4395,
+      "sha256": "f6f60d5d4cf4f4b1fc4e41353c897a2f5a16e6396c0cd8fa8bdfd2f4586a9a68"
+    },
+    {
+      "repo": "google/fonts",
+      "revision": "199711f8c8d2cafc88f26c174152abfa18eb62c3",
+      "source_path": "ofl/cinzel/Cinzel[wght].ttf",
+      "source_url": "https://raw.githubusercontent.com/google/fonts/199711f8c8d2cafc88f26c174152abfa18eb62c3/ofl/cinzel/Cinzel[wght].ttf",
+      "target_path": "third_party/fonts/cinzel/Cinzel-Variable.ttf",
+      "bytes": 125468,
+      "sha256": "f4d83d34d1f6c741193e4acf4b3dff9531e5a67b6aa65228d00a7db72a4e0f34"
+    },
+    {
+      "repo": "google/fonts",
+      "revision": "199711f8c8d2cafc88f26c174152abfa18eb62c3",
+      "source_path": "ofl/cinzel/OFL.txt",
+      "source_url": "https://raw.githubusercontent.com/google/fonts/199711f8c8d2cafc88f26c174152abfa18eb62c3/ofl/cinzel/OFL.txt",
+      "target_path": "third_party/fonts/cinzel/OFL.txt",
+      "bytes": 4383,
+      "sha256": "f2b3029aba64c378bf0963b62945eee15e564fe4330b934c8f2eb058282b5e83"
+    },
+    {
+      "repo": "google/fonts",
+      "revision": "199711f8c8d2cafc88f26c174152abfa18eb62c3",
+      "source_path": "ofl/grenzegotisch/GrenzeGotisch[wght].ttf",
+      "source_url": "https://raw.githubusercontent.com/google/fonts/199711f8c8d2cafc88f26c174152abfa18eb62c3/ofl/grenzegotisch/GrenzeGotisch[wght].ttf",
+      "target_path": "third_party/fonts/grenze_gotisch/GrenzeGotisch-Variable.ttf",
+      "bytes": 193492,
+      "sha256": "701b299d8dc002a2b4bea2ff0f1272c0e4081a2835914354804565c410d0c637"
+    },
+    {
+      "repo": "google/fonts",
+      "revision": "199711f8c8d2cafc88f26c174152abfa18eb62c3",
+      "source_path": "ofl/grenzegotisch/OFL.txt",
+      "source_url": "https://raw.githubusercontent.com/google/fonts/199711f8c8d2cafc88f26c174152abfa18eb62c3/ofl/grenzegotisch/OFL.txt",
+      "target_path": "third_party/fonts/grenze_gotisch/OFL.txt",
+      "bytes": 4402,
+      "sha256": "bca29af2c3c9e142d11f523f414902ab8fb9ab8ffa3c34c63b6b72aa4e7d6acc"
+    },
+    {
+      "repo": "mackron/miniaudio",
+      "revision": "877ea4a7c2601c7b0f2a44e83dfac42e6470fea6",
+      "tag": "0.11.26",
+      "source_path": "miniaudio.h",
+      "source_url": "https://raw.githubusercontent.com/mackron/miniaudio/877ea4a7c2601c7b0f2a44e83dfac42e6470fea6/miniaudio.h",
+      "target_path": "third_party/miniaudio/miniaudio.h",
+      "bytes": 4161918,
+      "sha256": "6b376c7fbb1352ba1e0e432ab66069b335ea9405e45cb6c30b97ef0f3c9c3e0e"
+    },
+    {
+      "repo": "mackron/miniaudio",
+      "revision": "877ea4a7c2601c7b0f2a44e83dfac42e6470fea6",
+      "tag": "0.11.26",
+      "source_path": "extras/stb_vorbis.c",
+      "source_url": "https://raw.githubusercontent.com/mackron/miniaudio/877ea4a7c2601c7b0f2a44e83dfac42e6470fea6/extras/stb_vorbis.c",
+      "target_path": "third_party/miniaudio/stb_vorbis.c",
+      "bytes": 192790,
+      "sha256": "4c7cb2ff1f7011e9d67950446b7eb9ca044f2e464d76bfbb0b84dd2e23e65636"
+    },
+    {
+      "repo": "mackron/miniaudio",
+      "revision": "877ea4a7c2601c7b0f2a44e83dfac42e6470fea6",
+      "tag": "0.11.26",
+      "source_path": "LICENSE",
+      "source_url": "https://raw.githubusercontent.com/mackron/miniaudio/877ea4a7c2601c7b0f2a44e83dfac42e6470fea6/LICENSE",
+      "target_path": "third_party/miniaudio/LICENSE",
+      "bytes": 2597,
+      "sha256": "457f1b500e0adf6bc059edddfa78a2f62012e7c3bb43476c20e0bd23b25ba0eb"
+    }
+  ],
+  "adapted_files": [
+    {
+      "target_path": "third_party/recomp_common_ui/ui.cpp",
+      "bytes": 36129,
+      "sha256": "c0c252d05642e9d6e83f07ef777eb3a1031fbd311d79cb25f7074f2c4703e5e0",
+      "upstream_file": "third_party/recomp_common_ui/upstream/ui.cpp",
+      "upstream_sha256": "bd1830a5868f3f8eb45c5883b019520d2910e790d098a2018bca2c6fb0b7b495",
+      "changes": [
+        "Replace external Inter blobs with embedded ImGui ProggyForever vector font.",
+        "Both donor font roles use the same built-in typeface.",
+        "Replace launcher translation lookup with identity lookup of host-provided labels.",
+        "Reset per-context widget animation/font state during initialization.",
+        "Pass logical dropdown-row widths to avoid applying UI scaling twice.",
+        "Allow a dropdown preview that is not a selectable item.",
+        "Optional game palette, text-role fonts, rounding fraction and bevelled rims (ui_gdl.h) for the PC menu theme.",
+        "Load the embedded Alegreya and Cinzel OFL fonts when the build carries them (ProggyForever otherwise).",
+        "Report the entry highlighted in an open dropdown list (dropdown_highlight, ui_gdl.h) for the options menu's live preview."
+      ]
+    }
+  ]
+}

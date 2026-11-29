@@ -1,0 +1,21 @@
+# gdl_texture_webp: lets texture_cache.h decode .webp HD pack images (size-reduced packs, tools/textures/webp_pack.py)
+# with the vendored libwebp (BSD-3-Clause, third_party/libwebp, pinned in third_party/PINS.md).
+# Included by runtime/import/import.cmake (game build) and the standalone renderer tools; link the targets that
+# compile a texture_cache.h user. Without it .webp pack entries are skipped and the arcade originals stay.
+if(NOT TARGET gdl_texture_webp)
+  get_filename_component(GDL_TEXTURE_WEBP_DIR "${CMAKE_CURRENT_LIST_DIR}/../../third_party/libwebp" ABSOLUTE)
+  if(NOT TARGET webp AND EXISTS "${GDL_TEXTURE_WEBP_DIR}/CMakeLists.txt")
+    foreach(opt ANIM_UTILS CWEBP DWEBP GIF2WEBP IMG2WEBP VWEBP WEBPINFO LIBWEBPMUX WEBPMUX EXTRAS WEBP_JS FUZZTEST)
+      set(WEBP_BUILD_${opt} OFF CACHE BOOL "" FORCE)
+    endforeach()
+    add_subdirectory("${GDL_TEXTURE_WEBP_DIR}" "${CMAKE_BINARY_DIR}/libwebp" EXCLUDE_FROM_ALL)
+  endif()
+  if(TARGET webp)
+    add_library(gdl_texture_webp INTERFACE)
+    target_include_directories(gdl_texture_webp INTERFACE "${GDL_TEXTURE_WEBP_DIR}/src")
+    target_link_libraries(gdl_texture_webp INTERFACE webp)
+    target_compile_definitions(gdl_texture_webp INTERFACE GDL_TEXTURE_WEBP=1)
+  else()
+    message(STATUS "third_party/libwebp not found: .webp HD texture pack images are skipped")
+  endif()
+endif()

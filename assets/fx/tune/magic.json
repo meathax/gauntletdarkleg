@@ -1,0 +1,407 @@
+{
+ "version": 1,
+ "recipes": [
+  {
+   "category": "magic",
+   "class": "*",
+   "tier": "area",
+   "part": "blast_fire",
+   "particles": [
+    {
+     "kind": "ember",
+     "share": 0.45
+    },
+    {
+     "kind": "flame_lick",
+     "share": 0.25
+    },
+    {
+     "kind": "spark",
+     "share": 0.15
+    },
+    {
+     "kind": "smoke",
+     "share": 0.15
+    }
+   ],
+   "count": 1.0,
+   "size": 2.0,
+   "life": 2.0,
+   "speed": 2.0,
+   "light_intensity": 1.0,
+   "light_radius": 1.0,
+   "decal": "scorch_hot",
+   "decal_size": 1.0,
+   "ring": 1.0,
+   "flash": 0.6,
+   "notes": "fire blast W3: volumetric bloom (L1+L2), embers flung out to the ring, a heat-haze ring, a hot scorch",
+   "emissive": 1.0,
+   "move_particles": 3,
+   "normalize": 1.0,
+   "floor": 0.5
+  },
+  {
+   "category": "magic",
+   "class": "*",
+   "tier": "area",
+   "part": "blast_electric",
+   "particles": [
+    {
+     "kind": "arc",
+     "share": 0.45
+    },
+    {
+     "kind": "spark",
+     "share": 0.35
+    },
+    {
+     "kind": "mote",
+     "share": 0.2
+    }
+   ],
+   "count": 1.0,
+   "size": 2.0,
+   "life": 1.866,
+   "speed": 2.0,
+   "light_intensity": 1.0,
+   "light_radius": 1.0,
+   "palette": {
+    "core": [
+     0.95,
+     0.98,
+     1.0
+    ],
+    "rim": [
+     0.4,
+     0.55,
+     1.0
+    ]
+   },
+   "decal_size": 0.951,
+   "ring": 0.7,
+   "flash": 0.8,
+   "notes": "electric blast W3: large arcs on <= 2 strobes, ion sparks and motes; rim lifted from the art deep blue (229 deg) to a lighter blue of hue 225 deg so additive particles read on dark floors",
+   "move_particles": 2,
+   "emissive": 1.0
+  },
+  {
+   "category": "magic",
+   "class": "*",
+   "tier": "area",
+   "part": "blast_light",
+   "particles": [
+    {
+     "kind": "twinkle",
+     "share": 0.5
+    },
+    {
+     "kind": "mote",
+     "share": 0.35
+    },
+    {
+     "kind": "ring",
+     "share": 0.15
+    }
+   ],
+   "count": 1.0,
+   "size": 2.0,
+   "life": 2.0,
+   "speed": 2.0,
+   "light_intensity": 1.0,
+   "light_radius": 1.0,
+   "decal_size": 1.0,
+   "ring": 1.0,
+   "flash": 0.7,
+   "notes": "light blast W3: god-ray star burst (L8 shafts, full strength), star points and gold motes rising from the burst, the element glyph ring decal",
+   "shafts": true,
+   "shafts_strength": 1.0,
+   "move_particles": 4,
+   "emissive": 1.0,
+   "normalize": 1.0,
+   "floor": 1.0,
+   "move_decals": 8,
+   "move_rings": 4,
+   "cap_boost": 1.5
+  },
+  {
+   "category": "magic",
+   "class": "*",
+   "tier": "area",
+   "part": "blast_acid",
+   "particles": [
+    {
+     "kind": "fog",
+     "share": 0.4
+    },
+    {
+     "kind": "acid_drip",
+     "share": 0.35
+    },
+    {
+     "kind": "spore",
+     "share": 0.25
+    }
+   ],
+   "count": 0.69,
+   "size": 2.0,
+   "life": 1.6,
+   "speed": 2.0,
+   "light_intensity": 0.71,
+   "light_radius": 0.9,
+   "decal": "acid_stain",
+   "decal_size": 0.95,
+   "ring": 0.3,
+   "flash": 0.3,
+   "notes": "acid blast W3: low green fog, drips and spores, an acid stain; dim light (acid does not glow much)",
+   "emissive": 0.79
+  },
+  {
+   "category": "magic",
+   "class": "*",
+   "tier": "area",
+   "part": "cast_flash",
+   "particles": [
+    {
+     "kind": "twinkle",
+     "share": 1.0
+    }
+   ],
+   "count": 0.4,
+   "light_intensity": 0.6,
+   "light_radius": 0.8,
+   "notes": "cast flash W1 on the caster (all colours)"
+  },
+  {
+   "category": "magic",
+   "class": "*",
+   "tier": "area",
+   "part": "orbit",
+   "particles": [
+    {
+     "kind": "mote",
+     "share": 1.0
+    }
+   ],
+   "count": 1.0,
+   "light_intensity": 1.0,
+   "light_radius": 1.0,
+   "notes": "MP_LIGHTREVOLVE orbs W1: small moving light and a mote trail",
+   "size": 2.0,
+   "life": 2.0,
+   "floor": 1.0,
+   "cap_boost": 1.5
+  },
+  {
+   "category": "magic",
+   "class": "*",
+   "tier": "shot",
+   "part": "shot_fire",
+   "particles": [
+    {
+     "kind": "ember",
+     "share": 0.7
+    },
+    {
+     "kind": "spark",
+     "share": 0.3
+    }
+   ],
+   "ribbon": true,
+   "ribbon_width": 0.8,
+   "ribbon_length": 1.0,
+   "notes": "fire potion in flight W1: trail ribbon, moving light, embers"
+  },
+  {
+   "category": "magic",
+   "class": "*",
+   "tier": "shot",
+   "part": "shot_electric",
+   "particles": [
+    {
+     "kind": "spark",
+     "share": 0.7
+    },
+    {
+     "kind": "mote",
+     "share": 0.3
+    }
+   ],
+   "ribbon": true,
+   "ribbon_width": 0.8,
+   "ribbon_length": 1.0,
+   "notes": "electric potion in flight W1"
+  },
+  {
+   "category": "magic",
+   "class": "*",
+   "tier": "shot",
+   "part": "shot_light",
+   "particles": [
+    {
+     "kind": "twinkle",
+     "share": 0.5
+    },
+    {
+     "kind": "mote",
+     "share": 0.5
+    }
+   ],
+   "ribbon": true,
+   "ribbon_width": 0.8,
+   "ribbon_length": 1.0,
+   "notes": "light potion in flight W1"
+  },
+  {
+   "category": "magic",
+   "class": "*",
+   "tier": "shot",
+   "part": "shot_acid",
+   "particles": [
+    {
+     "kind": "acid_drip",
+     "share": 0.7
+    },
+    {
+     "kind": "spore",
+     "share": 0.3
+    }
+   ],
+   "ribbon": true,
+   "ribbon_width": 0.8,
+   "ribbon_length": 1.0,
+   "notes": "acid potion in flight W1"
+  },
+  {
+   "category": "magic",
+   "class": "*",
+   "tier": "shield",
+   "part": "ring_fire",
+   "particles": [
+    {
+     "kind": "ember",
+     "share": 0.6
+    },
+    {
+     "kind": "flame_lick",
+     "share": 0.4
+    }
+   ],
+   "count": 0.535,
+   "light_intensity": 0.535,
+   "decal": "none",
+   "notes": "Turbo+Magic ring W2 on the caster",
+   "emissive": 0.535
+  },
+  {
+   "category": "magic",
+   "class": "*",
+   "tier": "shield",
+   "part": "ring_electric",
+   "particles": [
+    {
+     "kind": "spark",
+     "share": 0.6
+    },
+    {
+     "kind": "arc",
+     "share": 0.4
+    }
+   ],
+   "count": 0.196,
+   "light_intensity": 0.281,
+   "decal": "none",
+   "notes": "Turbo+Magic ring W2",
+   "emissive": 0.252
+  },
+  {
+   "category": "magic",
+   "class": "*",
+   "tier": "shield",
+   "part": "ring_light",
+   "particles": [
+    {
+     "kind": "twinkle",
+     "share": 0.5
+    },
+    {
+     "kind": "mote",
+     "share": 0.5
+    }
+   ],
+   "count": 0.272,
+   "light_intensity": 0.435,
+   "decal": "none",
+   "notes": "Turbo+Magic ring W2",
+   "emissive": 0.354
+  },
+  {
+   "category": "magic",
+   "class": "*",
+   "tier": "shield",
+   "part": "ring_acid",
+   "particles": [
+    {
+     "kind": "acid_drip",
+     "share": 0.5
+    },
+    {
+     "kind": "spore",
+     "share": 0.5
+    }
+   ],
+   "count": 0.55,
+   "light_intensity": 0.55,
+   "decal": "none",
+   "notes": "Turbo+Magic ring W2",
+   "emissive": 0.55
+  },
+  {
+   "category": "magic",
+   "class": "*",
+   "tier": "pickup",
+   "part": "potion_got",
+   "particles": [
+    {
+     "kind": "mote",
+     "share": 0.6
+    },
+    {
+     "kind": "twinkle",
+     "share": 0.4
+    }
+   ],
+   "count": 1.0,
+   "notes": "potion collected W1 (trigger magic_potion_got): gold motes rising off the collector toward the HUD, a twinkle",
+   "speed": 1.2,
+   "life": 1.2,
+   "light_intensity": 0.6
+  },
+  {
+   "category": "death",
+   "class": "*",
+   "tier": "impact",
+   "part": "death",
+   "count": 1.0,
+   "size": 1.2,
+   "notes": "element deaths W1: the element's own mix (ash embers / acid dissolve / gold dissipation)"
+  },
+  {
+   "category": "death",
+   "class": "*",
+   "tier": "impact",
+   "part": "elec_death_flipbook",
+   "particles": [
+    {
+     "kind": "arc_burst",
+     "share": 0.3
+    },
+    {
+     "kind": "spark",
+     "share": 0.7
+    }
+   ],
+   "count": 1.0,
+   "notes": "electric death W1: one discharge and sparks"
+  }
+ ]
+}

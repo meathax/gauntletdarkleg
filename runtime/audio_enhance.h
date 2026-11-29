@@ -1,0 +1,103 @@
+#pragma once
+// Host-only audio enhancement (docs/AUDIO_ENHANCEMENTS.md).
+//
+// Runs on the PC playback path after the DCS samples have been written to any
+// PcmCapture (audio.gdlpcm), so captures, the emulated board and the replay
+// gate never see it. With every option at its default the platform does not
+// call this code at all and the host stream is byte-identical to the
+// unenhanced build. All filters and room responses are generated from
+// formulas at start-up; nothing derived from game data is stored or shipped.
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace gdl {
+
+struct AudioEnhanceOptions {
+    enum class Resampler : uint8_t { Standard, HighQuality };          // SDL's 12-tap / 128-tap polyphase Kaiser sinc
+    enum class Dynamics : uint8_t { Full, Tv, Night };                 // Full = the original limiter only
+    enum class Spatial : uint8_t { Stereo, Wide, Headphones, Surround51, Surround71 };
+    enum class Reverb : uint8_t { Off, Subtle, Realm };
+    // Music and voice stems (docs/audio/STEMS.md): the DCS board is run a second time per stem so music and voices can
+    // be treated apart from the effects. Original = arcade-exact (no shadow board runs, nothing here is invoked).
+    enum class Music : uint8_t { Original, Enhanced };
+    enum class Voice : uint8_t { Original, Enhanced };
+    enum class Ducking : uint8_t { Off, On };
+    Resampler resampler = Resampler::Standard;
+    Dynamics dynamics = Dynamics::Full;
+    Spatial spatial = Spatial::Stereo;
+    Reverb reverb = Reverb::Off;
+    Music music = Music::Original;
+    Voice voice = Voice::Original;
+    Ducking ducking = Ducking::Off;
+    bool stems() const { return music != Music::Original || voice != Voice::Original; }
+    bool active() const {
+        return resampler != Resampler::Standard || dynamics != Dynamics::Full || spatial != Spatial::Stereo || reverb != Reverb::Off ||
+               stems();
+    }
+    bool operator==(const AudioEnhanceOptions &o) const { return pack() == o.pack(); }
+    bool operator!=(const AudioEnhanceOptions &o) const { return !(*this == o); }
+    // Setting strings (runtime/settings.cpp lists the same values). Unknown text throws.
+    static AudioEnhanceOptions from_settings(const std::string &resampler, const std::string &dynamics,
+                                             const std::string &spatial, const std::string &reverb,
+                                             const std::string &music = "original", const std::string &voice = "original",
+                                             const std::string &ducking = "off");
+    uint64_t pack() const;
+    static AudioEnhanceOptions unpack(uint64_t);
+};
+
+// Process-wide selection (UI thread writes, audio thread reads).
+void set_host_audio_enhancement(const AudioEnhanceOptions &options);
+AudioEnhanceOptions host_audio_enhancement();
+
+// Acoustic character of the current level for reverb=realm. Set from the
+// simulation thread from guest level state; read by the audio thread.
+enum class AudioRoom : uint8_t { Unknown, OpenAir, Hall, Cavern, Chamber };
+void set_host_audio_room(AudioRoom room);
+AudioRoom host_audio_room();
+const char *audio_room_name(AudioRoom room);
+
+struct AudioEnhanceStats {
+    uint64_t input_frames = 0, output_frames = 0, limited_frames = 0;
+    double process_seconds = 0;       // wall time spent in process()
+    float peak_out = 0;
+};
+
+// One instance per output stream; not thread-safe (the audio thread owns it).
+class AudioEnhancer {
+public:
+    AudioEnhancer();
+    ~AudioEnhancer();
+    AudioEnhancer(const AudioEnhancer &) = delete;
+    AudioEnhancer &operator=(const AudioEnhancer &) = delete;
+    // device_rate/device_channels: what the playback device runs at. Surround
+    // modes fall back to stereo below 6 (5.1) or 8 (7.1) device channels.
+    // dither_bits: 16 adds TPDF dither at that word length (integer devices);
+    // 0 for float devices, where SDL performs no quantization.
+    void configure(const AudioEnhanceOptions &options, unsigned device_rate, unsigned device_channels, unsigned dither_bits = 0);
+    // in: interleaved L,R floats at source_rate_hz with unity scale (no host
+    // gain applied). gain_db is the host makeup gain. Appends interleaved
+    // output_channels() frames at output_rate(source) to out.
+    void process(const float *in, size_t frames, double source_rate_hz, float gain_db, std::vector<float> &out);
+    // Same, with the music and voice stems of the same block (unity-scaled interleaved L,R at the source rate; either may
+    // be null). The effects are `in` minus the stems; each stem is resampled and treated on its own, then the three are
+    // summed and take the common chain. With both stems null this is process().
+    void process_stems(const float *in, const float *music, const float *voice, size_t frames, double source_rate_hz,
+                       float gain_db, std::vector<float> &out);
+    unsigned output_channels() const;
+    // The stream rate of the output: the device rate with the high-quality
+    // resampler, otherwise the (nominal) source rate and SDL resamples.
+    bool resamples() const;
+    unsigned device_rate() const;
+    unsigned latency_frames() const;  // added delay at the output rate
+    const AudioEnhanceOptions &options() const;
+    AudioEnhanceStats stats() const;
+    void reset();
+private:
+    struct Impl;
+    Impl *impl;
+};
+
+}  // namespace gdl

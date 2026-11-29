@@ -1,0 +1,506 @@
+// Host-only audio enhancement; see audio_enhance.h and docs/AUDIO_ENHANCEMENTS.md.
+#include "audio_enhance.h"
+#include "audio_stems_dsp.h"
+#include "dcs_stems.h"
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cmath>
+#include <deque>
+#include <stdexcept>
+
+namespace gdl {
+namespace {
+constexpr double kPi = 3.14159265358979323846;
+
+std::atomic<uint64_t> g_options{0};
+std::atomic<uint8_t> g_room{uint8_t(AudioRoom::Unknown)};
+
+double bessel_i0(double x) {
+    double sum = 1, term = 1;
+    for (int k = 1; k < 64; ++k) {
+        term *= (x / (2 * k)) * (x / (2 * k));
+        sum += term;
+        if (term < sum * 1e-17) break;
+    }
+    return sum;
+}
+
+// ---------------------------------------------------------------------------
+// Polyphase windowed-sinc resampler: 128 taps, 512 phases with linear
+// interpolation between phase rows, Kaiser beta 10 (about 100 dB stopband).
+// The -6 dB point sits at 0.474 of the lower of the two rates, so the
+// transition band ends at the lower Nyquist frequency: imaging (upsampling) or
+// aliasing (downsampling) products are attenuated by about 100 dB. Delay is
+// half the kernel: 64 input samples.
+class Resampler {
+public:
+    static constexpr int kTaps = 128, kPhases = 512, kHalf = kTaps / 2;
+    void reset() {
+        for (auto &h : hist) h.assign(kHalf, 0.0f);
+        pos = kHalf;
+    }
+    void process(const float *in, size_t frames, double src, double dst, std::vector<float> &l, std::vector<float> &r) {
+        const double band = std::min(1.0, dst / src);
+        if (band != designed_band) design(band);
+        if (hist[0].empty()) reset();
+        for (size_t i = 0; i < frames; ++i) {
+            hist[0].push_back(in[2 * i]);
+            hist[1].push_back(in[2 * i + 1]);
+        }
+        const double step = src / dst;
+        const size_t size = hist[0].size();
+        alignas(32) float coef[kTaps];
+        while (true) {
+            const auto n = size_t(pos);
+            if (n + kHalf >= size) break;
+            const size_t base = n - kHalf + 1;
+            const double f = (pos - double(n)) * kPhases;
+            const int p = std::min(int(f), kPhases - 1);
+            const float fr = float(f - p);
+            const float *c0 = &table[size_t(p) * kTaps], *c1 = c0 + kTaps;
+            for (int k = 0; k < kTaps; ++k) coef[k] = c0[k] + fr * (c1[k] - c0[k]);
+            const float *x0 = &hist[0][base], *x1 = &hist[1][base];
+            float a[8] = {}, b[8] = {};
+            for (int k = 0; k < kTaps; k += 8)
+                for (int j = 0; j < 8; ++j) { a[j] += x0[k + j] * coef[k + j]; b[j] += x1[k + j] * coef[k + j]; }
+            l.push_back(((a[0] + a[4]) + (a[1] + a[5])) + ((a[2] + a[6]) + (a[3] + a[7])));
+            r.push_back(((b[0] + b[4]) + (b[1] + b[5])) + ((b[2] + b[6]) + (b[3] + b[7])));
+            pos += step;
+        }
+        const size_t keep_from = size_t(pos) - kHalf + 1;
+        for (auto &h : hist) h.erase(h.begin(), h.begin() + std::ptrdiff_t(keep_from));
+        pos -= double(keep_from);
+    }
+
+private:
+    void design(double band) {
+        designed_band = band;
+        const double fc = 0.474 * band, beta = 10.0, i0b = bessel_i0(beta);
+        table.assign(size_t(kPhases + 1) * kTaps, 0.0f);
+        for (int p = 0; p <= kPhases; ++p) {
+            double row[kTaps], sum = 0;
+            for (int k = 0; k < kTaps; ++k) {
+                const double tau = double(p) / kPhases + kHalf - 1 - k;   // input samples from the output instant
+                const double u = tau / kHalf;
+                const double w = std::abs(u) >= 1 ? 0 : bessel_i0(beta * std::sqrt(1 - u * u)) / i0b;
+                const double x = 2 * fc * tau;
+                const double s = x == 0 ? 1 : std::sin(kPi * x) / (kPi * x);
+                row[k] = 2 * fc * s * w;
+                sum += row[k];
+            }
+            for (int k = 0; k < kTaps; ++k) table[size_t(p) * kTaps + k] = float(row[k] / sum);  // unity DC on every phase
+        }
+    }
+    std::vector<float> table;
+    std::array<std::vector<float>, 2> hist;
+    double pos = kHalf, designed_band = -1;
+};
+
+// ---------------------------------------------------------------------------
+struct OnePole {      // y += a (x - y)
+    float a = 1, y = 0;
+    void lowpass(double hz, double fs) { a = float(1 - std::exp(-2 * kPi * hz / fs)); }
+    float lp(float x) { y += a * (x - y); return y; }
+    float hp(float x) { y += a * (x - y); return x - y; }
+};
+struct Biquad {
+    float b0 = 1, b1 = 0, b2 = 0, a1 = 0, a2 = 0, z1 = 0, z2 = 0;
+    void lowpass(double hz, double fs, double q = 0.7071) {
+        const double w = 2 * kPi * hz / fs, c = std::cos(w), al = std::sin(w) / (2 * q), a0 = 1 + al;
+        b0 = float((1 - c) / 2 / a0); b1 = float((1 - c) / a0); b2 = b0; a1 = float(-2 * c / a0); a2 = float((1 - al) / a0);
+    }
+    float run(float x) { const float y = b0 * x + z1; z1 = b1 * x - a1 * y + z2; z2 = b2 * x - a2 * y; return y; }
+};
+struct Delay {        // fractional delay line (power-of-two ring), linear interpolation
+    std::vector<float> buf; size_t w = 0, mask = 1;
+    void size(size_t n) { size_t p = 2; while (p < n) p <<= 1; buf.assign(p, 0.0f); mask = p - 1; w = 0; }
+    void push(float x) { buf[w] = x; w = (w + 1) & mask; }
+    float tap(double d) const {   // d samples ago; tap(0) is the last pushed sample
+        const double pos = double(w + buf.size() * 4) - 1 - d;
+        const auto i = size_t(pos); const float f = float(pos - double(i));
+        const float a = buf[i & mask], b = buf[(i + 1) & mask];
+        return a + f * (b - a);
+    }
+    float tapi(size_t d) const { return buf[(w + buf.size() - 1 - d) & mask]; }   // integer delay
+};
+
+// Feed-forward stereo-linked compressor with soft knee.
+struct Compressor {
+    float thr = 0, ratio = 1, knee = 1, makeup = 0, att = 0, rel = 0, env_db = -120, gain_db = 0;
+    bool on = false;
+    void setup(AudioEnhanceOptions::Dynamics d, double fs) {
+        on = d != AudioEnhanceOptions::Dynamics::Full;
+        const bool night = d == AudioEnhanceOptions::Dynamics::Night;
+        thr = night ? -30.0f : -24.0f; ratio = night ? 4.0f : 2.5f; knee = 8;
+        makeup = night ? 8.5f : 3.3f;   // keeps integrated loudness within ~0.3 LU of Full on the replay mix
+        att = float(1 - std::exp(-1 / ((night ? 0.008 : 0.015) * fs)));
+        rel = float(1 - std::exp(-1 / ((night ? 0.300 : 0.350) * fs)));
+    }
+    float curve(float x) const {   // gain reduction (dB, <= 0) for input level x dB
+        const float over = x - thr;
+        if (2 * over <= -knee) return 0;
+        if (2 * over >= knee) return over / ratio - over;
+        const float t = over + knee / 2;
+        return (1 / ratio - 1) * t * t / (2 * knee);
+    }
+    float gain(float peak) {
+        const float x = 20 * std::log10(peak + 1e-9f);
+        env_db += (x > env_db ? att : rel) * (x - env_db);
+        return std::pow(10.0f, (curve(env_db) + makeup) / 20);
+    }
+};
+
+// 8-line feedback delay network, Hadamard feedback, per-line damping.
+struct Reverb {
+    static constexpr int kLines = 8;
+    std::array<Delay, kLines> lines;
+    std::array<OnePole, kLines> damp;
+    std::array<double, kLines> len{};
+    std::array<size_t, kLines> ilen{}; std::array<size_t, 2> idiff{};
+    std::array<float, kLines> fb{};
+    Delay pre; double pre_samples = 0;
+    std::array<Delay, 2> diff; std::array<double, 2> diff_len{};
+    OnePole wet_hp_l, wet_hp_r;
+    float wet = 0, wet_target = 0, dn = 1e-20f; double fs = 48000;
+    AudioRoom applied = AudioRoom(255); bool fixed = true;
+    void setup(double rate) {
+        fs = rate;
+        static constexpr double ms[kLines] = {29.7, 34.1, 38.9, 42.8, 48.1, 52.9, 57.8, 62.7};
+        for (int i = 0; i < kLines; ++i) { ilen[i] = size_t(ms[i] * fs / 1000); len[i] = double(ilen[i]); lines[i].size(ilen[i] + 4); }
+        pre.size(size_t(0.05 * fs) + 4);
+        diff_len = {4.77 * fs / 1000, 3.59 * fs / 1000};
+        for (int i = 0; i < 2; ++i) { idiff[i] = size_t(diff_len[i]); diff[i].size(idiff[i] + 4); }
+        wet_hp_l.lowpass(140, fs); wet_hp_r.lowpass(140, fs);
+        applied = AudioRoom(255);
+    }
+    // Room character: RT60 seconds, damping corner Hz, wet gain dB, predelay ms.
+    void character(AudioRoom room) {
+        if (room == applied) return;
+        applied = room;
+        double rt = 0.7, corner = 5200, wet_db = -21, pre_ms = 12;
+        switch (room) {
+            case AudioRoom::OpenAir: rt = 0.35; corner = 3500; wet_db = -26; pre_ms = 6; break;
+            case AudioRoom::Chamber: rt = 0.65; corner = 5000; wet_db = -21; pre_ms = 10; break;
+            case AudioRoom::Hall: rt = 1.30; corner = 4500; wet_db = -19.5; pre_ms = 20; break;
+            case AudioRoom::Cavern: rt = 2.00; corner = 3000; wet_db = -18.5; pre_ms = 26; break;
+            case AudioRoom::Unknown: break;
+        }
+        for (int i = 0; i < kLines; ++i) { fb[i] = float(std::pow(10.0, -3 * len[i] / (rt * fs))); damp[i].lowpass(corner, fs); }
+        wet_target = float(std::pow(10.0, wet_db / 20));
+        pre_samples = pre_ms * fs / 1000;
+    }
+    void run(float l, float r, float &wl, float &wr) {
+        wet += (wet_target - wet) * 0.0005f;   // ~40 ms glide on room changes
+        pre.push(0.5f * (l + r));
+        float x = pre.tap(pre_samples);
+        for (int i = 0; i < 2; ++i) {   // input diffusion allpasses
+            const float d = diff[i].tapi(idiff[i] - 1), g = 0.6f;
+            const float v = x + g * d; diff[i].push(v); x = d - g * v;
+        }
+        float o[kLines];
+        // A -400 dB alternating offset keeps the decaying tail out of denormal
+        // floats (which are ~100x slower on x86). The thread's MXCSR is left
+        // alone on purpose: it is the simulation thread and guest FP depends on it.
+        dn = -dn;
+        for (int i = 0; i < kLines; ++i) o[i] = damp[i].lp(lines[i].tapi(ilen[i] - 1) + dn);
+        // Fast Walsh-Hadamard transform (orthogonal after 1/sqrt(8)).
+        float h[kLines]; std::copy(o, o + kLines, h);
+        for (int span = 1; span < kLines; span <<= 1)
+            for (int i = 0; i < kLines; i += 2 * span)
+                for (int j = i; j < i + span; ++j) { const float a = h[j], b = h[j + span]; h[j] = a + b; h[j + span] = a - b; }
+        constexpr float norm = 0.35355339f;
+        for (int i = 0; i < kLines; ++i) lines[i].push(fb[i] * h[i] * norm + ((i & 1) ? -x : x));
+        const float ol = (o[0] - o[2] + o[4] - o[6]) * 0.5f, orr = (o[1] - o[3] + o[5] - o[7]) * 0.5f;
+        wl = wet * wet_hp_l.hp(ol); wr = wet * wet_hp_r.hp(orr);
+    }
+};
+
+// Spherical-head (Brown-Duda) head-shadow filter, bilinear transform.
+struct HeadShadow {
+    float b0 = 1, b1 = 0, a1 = 0, x1 = 0, y1 = 0;
+    void setup(double theta_deg, double fs) {
+        const double amin = 0.1, theta_min = 150, w0 = 343.0 / 0.0875, K = 2 * fs;
+        const double alpha = (1 + amin / 2) + (1 - amin / 2) * std::cos(theta_deg / theta_min * kPi);
+        const double d = 2 * w0 + K;
+        b0 = float((2 * w0 + alpha * K) / d); b1 = float((2 * w0 - alpha * K) / d); a1 = float((2 * w0 - K) / d);
+    }
+    float run(float x) { const float y = b0 * x + b1 * x1 - a1 * y1; x1 = x; y1 = y; return y; }
+};
+
+struct Limiter {   // look-ahead peak limiter, linked over all channels
+    unsigned channels = 2, look = 48; float ceiling = 0.8912509f, rel = 0, env = 1;
+    std::vector<float> delay; size_t dw = 0;
+    std::deque<std::pair<size_t, float>> minq; size_t t = 0;
+    std::vector<float> box; size_t bw = 0; double box_sum = 0;
+    void setup(unsigned ch, double fs) {
+        channels = ch; look = std::max(2u, unsigned(fs * 0.001));
+        rel = float(1 - std::exp(-1 / (0.150 * fs)));
+        delay.assign(size_t(look - 1) * ch, 0.0f); dw = 0;   // look-1 frames: see run()
+        minq.clear(); t = 0; box.assign(look, 1.0f); bw = 0; box_sum = look; env = 1;
+    }
+    // frame: channels samples in/out (in place). Returns true when the gain is below 1.
+    bool run(float *frame) {
+        float peak = 0;
+        for (unsigned c = 0; c < channels; ++c) peak = std::max(peak, std::abs(frame[c]));
+        const float need = peak > ceiling ? ceiling / peak : 1.0f;
+        while (!minq.empty() && minq.back().second >= need) minq.pop_back();
+        minq.emplace_back(t, need);
+        while (minq.front().first + look <= t) minq.pop_front();
+        const float held = minq.front().second;
+        box_sum += held - box[bw]; box[bw] = held; bw = (bw + 1) % look;
+        const float smooth = std::min(1.0f, float(box_sum / look));
+        env = std::min(smooth, env + (1 - env) * rel);
+        // Delay the audio by look-1 frames.
+        const size_t frames = delay.size() / channels;
+        float *slot = &delay[dw * channels];
+        for (unsigned c = 0; c < channels; ++c) { const float out = slot[c]; slot[c] = frame[c]; frame[c] = out * env; }
+        dw = (dw + 1) % frames; ++t;
+        return env < 1.0f;
+    }
+};
+}  // namespace
+
+// ---------------------------------------------------------------------------
+AudioEnhanceOptions AudioEnhanceOptions::from_settings(const std::string &rs, const std::string &dy, const std::string &sp, const std::string &rv,
+                                                       const std::string &mu, const std::string &vo, const std::string &du) {
+    AudioEnhanceOptions o;
+    if (rs == "standard") o.resampler = Resampler::Standard; else if (rs == "high_quality") o.resampler = Resampler::HighQuality;
+    else throw std::invalid_argument("unknown audio_resampler: " + rs);
+    if (dy == "full") o.dynamics = Dynamics::Full; else if (dy == "tv") o.dynamics = Dynamics::Tv; else if (dy == "night") o.dynamics = Dynamics::Night;
+    else throw std::invalid_argument("unknown audio_dynamics: " + dy);
+    if (sp == "stereo") o.spatial = Spatial::Stereo; else if (sp == "wide") o.spatial = Spatial::Wide;
+    else if (sp == "headphones") o.spatial = Spatial::Headphones; else if (sp == "surround_5_1") o.spatial = Spatial::Surround51;
+    else if (sp == "surround_7_1") o.spatial = Spatial::Surround71;
+    else throw std::invalid_argument("unknown audio_spatial: " + sp);
+    if (rv == "off") o.reverb = Reverb::Off; else if (rv == "subtle") o.reverb = Reverb::Subtle; else if (rv == "realm") o.reverb = Reverb::Realm;
+    else throw std::invalid_argument("unknown audio_reverb: " + rv);
+    if (mu == "original") o.music = Music::Original; else if (mu == "enhanced") o.music = Music::Enhanced;
+    else throw std::invalid_argument("unknown audio_music: " + mu);
+    if (vo == "original") o.voice = Voice::Original; else if (vo == "enhanced") o.voice = Voice::Enhanced;
+    else throw std::invalid_argument("unknown audio_voice: " + vo);
+    if (du == "off") o.ducking = Ducking::Off; else if (du == "on") o.ducking = Ducking::On;
+    else throw std::invalid_argument("unknown audio_ducking: " + du);
+    return o;
+}
+uint64_t AudioEnhanceOptions::pack() const {
+    return uint64_t(resampler) | uint64_t(dynamics) << 8 | uint64_t(spatial) << 16 | uint64_t(reverb) << 24 |
+           uint64_t(music) << 32 | uint64_t(voice) << 40 | uint64_t(ducking) << 48;
+}
+AudioEnhanceOptions AudioEnhanceOptions::unpack(uint64_t v) {
+    AudioEnhanceOptions o;
+    o.resampler = Resampler(v & 0xFF); o.dynamics = Dynamics((v >> 8) & 0xFF);
+    o.spatial = Spatial((v >> 16) & 0xFF); o.reverb = Reverb((v >> 24) & 0xFF);
+    o.music = Music((v >> 32) & 0xFF); o.voice = Voice((v >> 40) & 0xFF); o.ducking = Ducking((v >> 48) & 0xFF);
+    return o;
+}
+void set_host_audio_enhancement(const AudioEnhanceOptions &o) { g_options.store(o.pack(), std::memory_order_relaxed); }
+AudioEnhanceOptions host_audio_enhancement() { return AudioEnhanceOptions::unpack(g_options.load(std::memory_order_relaxed)); }
+void set_host_audio_room(AudioRoom room) { g_room.store(uint8_t(room), std::memory_order_relaxed); }
+AudioRoom host_audio_room() { return AudioRoom(g_room.load(std::memory_order_relaxed)); }
+const char *audio_room_name(AudioRoom room) {
+    switch (room) {
+        case AudioRoom::OpenAir: return "open air"; case AudioRoom::Hall: return "hall";
+        case AudioRoom::Cavern: return "cavern"; case AudioRoom::Chamber: return "chamber"; default: return "unknown";
+    }
+}
+
+struct AudioEnhancer::Impl {
+    AudioEnhanceOptions opt;
+    unsigned dev_rate = 48000, dev_channels = 2, out_channels = 2, dither = 0;
+    double proc_rate = 0, last_src = 0;
+    Resampler resampler, music_resampler, voice_resampler;
+    std::vector<float> rl, rr, stage;
+    // Stems (process_stems)
+    std::vector<float> ml, mr, vl, vr, effects;
+    stemdsp::MusicChain music; stemdsp::VoiceChain voice; stemdsp::Ducker ducker;
+    double stem_rate = 0; uint64_t narrator_seen = 0, voice_seen = 0; double narrator_hold = 0, voice_hold = 0;
+    double stem_seconds = 0;
+    Compressor comp;
+    Reverb reverb;
+    OnePole side_hp;
+    std::array<HeadShadow, 2> ipsi, contra; Delay itd_l, itd_r; double itd = 0;
+    // Upmix state
+    float exy = 0, exx = 0, eyy = 0, coh_a = 0;
+    Biquad lfe; OnePole surr_lp_l, surr_lp_r, back_lp_l, back_lp_r; Delay sd_l, sd_r, bd_l, bd_r; double sdel = 0, bdel = 0;
+    Limiter limiter;
+    uint32_t rng = 0x12345678u;
+    AudioEnhanceStats stats;
+    float rand01() { rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5; return float(rng >> 8) * (1.0f / 16777216.0f); }
+
+    void prepare(double rate) {
+        proc_rate = rate;
+        comp.setup(opt.dynamics, rate); comp.env_db = -120;
+        reverb.setup(rate);
+        side_hp.lowpass(300, rate); side_hp.y = 0;
+        ipsi[0].setup(60, rate); ipsi[1].setup(60, rate); contra[0].setup(120, rate); contra[1].setup(120, rate);
+        itd = 0.0875 / 343.0 * (kPi / 6 + std::sin(kPi / 6)) * rate;   // Woodworth ITD for a speaker at 30 degrees
+        itd_l.size(size_t(itd) + 4); itd_r.size(size_t(itd) + 4);
+        coh_a = float(1 - std::exp(-1 / (0.05 * rate)));
+        exy = exx = eyy = 0;
+        lfe.lowpass(100, rate); lfe.z1 = lfe.z2 = 0;
+        surr_lp_l.lowpass(7000, rate); surr_lp_r.lowpass(7000, rate); back_lp_l.lowpass(5000, rate); back_lp_r.lowpass(5000, rate);
+        sdel = (out_channels == 8 ? 0.006 : 0.010) * rate; bdel = 0.016 * rate;
+        sd_l.size(size_t(sdel) + 4); sd_r.size(size_t(sdel) + 4); bd_l.size(size_t(bdel) + 4); bd_r.size(size_t(bdel) + 4);
+        limiter.setup(out_channels, rate);
+    }
+};
+
+AudioEnhancer::AudioEnhancer() : impl(new Impl) {}
+AudioEnhancer::~AudioEnhancer() { delete impl; }
+void AudioEnhancer::configure(const AudioEnhanceOptions &o, unsigned rate, unsigned channels, unsigned dither_bits) {
+    auto &m = *impl;
+    unsigned want = 2;
+    if (o.spatial == AudioEnhanceOptions::Spatial::Surround51 && channels >= 6) want = 6;
+    if (o.spatial == AudioEnhanceOptions::Spatial::Surround71) want = channels >= 8 ? 8 : channels >= 6 ? 6 : 2;
+    const bool same = m.opt == o && m.dev_rate == (rate ? rate : 48000) && m.out_channels == want && m.dither == dither_bits;
+    // The resamplers hold source-rate history, which stays valid when only the device rate changes (a device switch):
+    // they keep it, so the switch does not open a gap in the stream. They restart together, so that their outputs stay
+    // sample-aligned, only when the resampler choice or a stem option changes.
+    const bool restart = m.opt.resampler != o.resampler || m.opt.music != o.music || m.opt.voice != o.voice;
+    m.opt = o; m.dev_rate = rate ? rate : 48000; m.dev_channels = channels; m.out_channels = want; m.dither = dither_bits;
+    if (restart) { m.resampler.reset(); m.music_resampler.reset(); m.voice_resampler.reset(); }
+    if (!same) { m.proc_rate = 0; m.stem_rate = 0; }
+}
+unsigned AudioEnhancer::output_channels() const { return impl->out_channels; }
+bool AudioEnhancer::resamples() const { return impl->opt.resampler == AudioEnhanceOptions::Resampler::HighQuality || impl->opt.stems(); }
+unsigned AudioEnhancer::device_rate() const { return impl->dev_rate; }
+unsigned AudioEnhancer::latency_frames() const {
+    const double rs = resamples() && impl->last_src > 0 ? Resampler::kHalf * double(impl->dev_rate) / impl->last_src : 0;
+    return unsigned(std::lround(rs)) + impl->limiter.look - 1;
+}
+const AudioEnhanceOptions &AudioEnhancer::options() const { return impl->opt; }
+AudioEnhanceStats AudioEnhancer::stats() const { return impl->stats; }
+void AudioEnhancer::reset() { impl->resampler.reset(); impl->music_resampler.reset(); impl->voice_resampler.reset(); impl->proc_rate = 0; impl->stem_rate = 0; }
+
+void AudioEnhancer::process(const float *in, size_t frames, double src_rate, float gain_db, std::vector<float> &out) {
+    process_stems(in, nullptr, nullptr, frames, src_rate, gain_db, out);
+}
+
+void AudioEnhancer::process_stems(const float *in, const float *music, const float *voice, size_t frames, double src_rate,
+                                  float gain_db, std::vector<float> &out) {
+    if (frames && !in) throw std::invalid_argument("missing audio samples");
+    if (!(src_rate >= 8000 && src_rate <= 192000)) throw std::invalid_argument("audio source rate out of range");
+    const auto started = std::chrono::steady_clock::now();
+    auto &m = *impl;
+    m.last_src = src_rate;
+    using S = AudioEnhanceOptions::Spatial;
+    const float gain = gain_db > 0 ? std::pow(10.0f, gain_db / 20.0f) : 1.0f;
+    // 1. Rate: our resampler to the device rate, or stay at the source rate.
+    const float *x; size_t n;
+    double rate;
+    const bool use_music = music && m.opt.music != AudioEnhanceOptions::Music::Original;
+    // The voice stem is trusted only while a voice line is (recently) playing: the board adds the same occasional
+    // single-block glitch to every stem as to the mix, and that must not drive the voice chain or the ducker. A line
+    // started since the last block opens the gate for 6 s (the longest lines are about 5 s); outside it the stem stays
+    // in the effects (the sum is unchanged either way).
+    const uint64_t vseen = dcs_stem_stats.voice_plays.load(std::memory_order_relaxed);
+    if (vseen != m.voice_seen) { m.voice_seen = vseen; m.voice_hold = 6.0 * src_rate; }
+    const bool use_voice = voice && m.opt.voice != AudioEnhanceOptions::Voice::Original && m.voice_hold > 0;
+    m.voice_hold = std::max(0.0, m.voice_hold - double(frames));
+    if (resamples()) {
+        m.rl.clear(); m.rr.clear();
+        if (use_music || use_voice) {
+            // Effects = mix - stems (exact: the stems are integers of the same board mix); each part is resampled alone.
+            m.effects.resize(frames * 2);
+            for (size_t i = 0; i < frames * 2; ++i)
+                m.effects[i] = in[i] - (use_music ? music[i] : 0.0f) - (use_voice ? voice[i] : 0.0f);
+            m.resampler.process(m.effects.data(), frames, src_rate, m.dev_rate, m.rl, m.rr);
+            n = m.rl.size(); rate = m.dev_rate;
+            if (rate != m.stem_rate) {
+                m.stem_rate = rate;
+                m.music.setup(rate, true, true); m.voice.setup(rate); m.ducker.setup(rate, -4.5f);
+            }
+            m.ml.clear(); m.mr.clear(); m.vl.clear(); m.vr.clear();
+            if (use_music) m.music_resampler.process(music, frames, src_rate, m.dev_rate, m.ml, m.mr);
+            if (use_voice) m.voice_resampler.process(voice, frames, src_rate, m.dev_rate, m.vl, m.vr);
+            // A narrator line started since the last block: duck to the full depth for the next 4 s.
+            const uint64_t seen = dcs_stem_stats.narrator_plays.load(std::memory_order_relaxed);
+            if (seen != m.narrator_seen) { m.narrator_seen = seen; m.narrator_hold = 4.0 * rate; }
+            const bool duck = m.opt.ducking == AudioEnhanceOptions::Ducking::On && use_voice;
+            m.stage.resize(n * 2);
+            for (size_t i = 0; i < n; ++i) {
+                float el = m.rl[i], er = m.rr[i];
+                float vol = 0, vor = 0, mul = 0, mur = 0;
+                if (use_voice && i < m.vl.size()) { vol = m.vl[i]; vor = m.vr[i]; m.voice.run(vol, vor); }
+                if (use_music && i < m.ml.size()) {
+                    mul = m.ml[i]; mur = m.mr[i];
+                    if (m.opt.music == AudioEnhanceOptions::Music::Enhanced) m.music.run(mul, mur);
+                    if (duck) { const float g = m.ducker.run(std::max(std::abs(vol), std::abs(vor)), m.narrator_hold > 0); mul *= g; mur *= g; }
+                }
+                if (m.narrator_hold > 0) m.narrator_hold -= 1.0;
+                m.stage[2 * i] = el + mul + vol; m.stage[2 * i + 1] = er + mur + vor;
+            }
+            x = m.stage.data();
+        } else {
+            m.resampler.process(in, frames, src_rate, m.dev_rate, m.rl, m.rr);
+            n = m.rl.size(); rate = m.dev_rate;
+            m.stage.resize(n * 2);
+            for (size_t i = 0; i < n; ++i) { m.stage[2 * i] = m.rl[i]; m.stage[2 * i + 1] = m.rr[i]; }
+            x = m.stage.data();
+        }
+    } else {
+        x = in; n = frames; rate = std::round(src_rate);
+    }
+    if (rate != m.proc_rate) m.prepare(rate);
+    const AudioRoom room = m.opt.reverb == AudioEnhanceOptions::Reverb::Realm ? host_audio_room() : AudioRoom::Unknown;
+    if (m.opt.reverb != AudioEnhanceOptions::Reverb::Off) m.reverb.character(room);
+    const unsigned oc = m.out_channels;
+    const size_t base = out.size();
+    out.resize(base + n * oc);
+    float *o = out.data() + base;
+    const bool comp = m.comp.on, rev = m.opt.reverb != AudioEnhanceOptions::Reverb::Off;
+    const float lsb = m.dither ? std::ldexp(1.0f, 1 - int(m.dither)) : 0.0f;
+    constexpr float kRoot2 = 1.41421356f;
+    for (size_t i = 0; i < n; ++i) {
+        float l = x[2 * i] * gain, r = x[2 * i + 1] * gain;
+        if (comp) { const float g = m.comp.gain(std::max(std::abs(l), std::abs(r))); l *= g; r *= g; }
+        float wl = 0, wr = 0;
+        if (rev) m.reverb.run(l, r, wl, wr);
+        float *f = o + i * oc;
+        switch (m.opt.spatial) {
+            case S::Stereo: f[0] = l + wl; f[1] = r + wr; break;
+            case S::Wide: {
+                l += wl; r += wr;
+                const float mid = 0.5f * (l + r), side = 0.5f * (l - r);
+                const float s = side + 0.6f * m.side_hp.hp(side);   // about +4 dB side above 300 Hz; mono untouched
+                f[0] = mid + s; f[1] = mid - s; break;
+            }
+            case S::Headphones: {
+                l += wl; r += wr;
+                m.itd_l.push(m.contra[0].run(l)); m.itd_r.push(m.contra[1].run(r));
+                const float il = m.ipsi[0].run(l), ir = m.ipsi[1].run(r);
+                constexpr float g = 0.62f;   // loudness-matched to stereo on the replay mix (equal power would be 0.707)
+                f[0] = g * (il + m.itd_r.tap(m.itd)); f[1] = g * (ir + m.itd_l.tap(m.itd)); break;
+            }
+            case S::Surround51: case S::Surround71: {
+                if (oc == 2) { f[0] = l + wl; f[1] = r + wr; break; }
+                m.exy += m.coh_a * (l * r - m.exy); m.exx += m.coh_a * (l * l - m.exx); m.eyy += m.coh_a * (r * r - m.eyy);
+                const float avg = 0.5f * (m.exx + m.eyy);
+                const float coh = avg > 1e-12f ? std::clamp(m.exy / avg, 0.0f, 1.0f) : 0.0f;
+                const float c = 0.85f * coh, mid = 0.5f * (l + r), side = 0.5f * (l - r);
+                f[0] = l - c * mid + 0.3f * wl; f[1] = r - c * mid + 0.3f * wr;
+                f[2] = std::sqrt(2 * (2 * c - c * c)) * mid; (void)kRoot2;
+                f[3] = 0.35f * m.lfe.run(mid);
+                const float al = m.surr_lp_l.lp(side) * 0.5f + wl, ar = m.surr_lp_r.lp(-side) * 0.5f + wr;
+                m.sd_l.push(al); m.sd_r.push(ar);
+                if (oc == 6) { f[4] = m.sd_l.tap(m.sdel); f[5] = m.sd_r.tap(m.sdel); }
+                else {
+                    f[6] = 0.9f * m.sd_l.tap(m.sdel); f[7] = 0.9f * m.sd_r.tap(m.sdel);
+                    m.bd_l.push(m.back_lp_l.lp(al)); m.bd_r.push(m.back_lp_r.lp(ar));
+                    f[4] = 0.8f * m.bd_r.tap(m.bdel); f[5] = 0.8f * m.bd_l.tap(m.bdel);   // crossed for decorrelation
+                }
+                break;
+            }
+        }
+        if (m.limiter.run(f)) ++m.stats.limited_frames;
+        for (unsigned c = 0; c < oc; ++c) {
+            if (lsb != 0) f[c] += (m.rand01() - m.rand01()) * lsb;   // TPDF, +-1 LSB
+            m.stats.peak_out = std::max(m.stats.peak_out, std::abs(f[c]));
+        }
+    }
+    m.stats.input_frames += frames; m.stats.output_frames += n;
+    m.stats.process_seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+}
+
+}  // namespace gdl

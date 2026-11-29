@@ -1,0 +1,13 @@
+diff --git a/src/main.cpp b/src/main.cpp
+index 59e8f5f..e4c3552 100644
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -783,7 +783,7 @@ int main(int argc, char** argv) {
+             }
+             if (result == false) {
+                 fmt::print(stderr, "Error recompiling {}\n", func.name);
+-                std::exit(EXIT_FAILURE);
++                if (std::getenv("RECOMP_CONTINUE_ON_ERROR") == nullptr) std::exit(EXIT_FAILURE);
+             }
+         } else if (func.reimplemented) {
+             fmt::print(func_header_file,

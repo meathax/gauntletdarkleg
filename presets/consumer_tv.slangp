@@ -1,0 +1,67 @@
+#reference "../third_party/slang-shaders/crt/crt-guest-advanced.slangp"
+
+// Gauntlet Dark Legacy PC port: "consumer TV" look (4K and 1080p/1440p).
+//
+// An interpretation, not the cabinet: a typical late-1990s 27" home
+// television fed an RGB picture (SCART-style), as a player who ran the game
+// through a home setup would have seen it. Softer focus, a dot-triad shadow
+// mask, more glow and rounded corners. The arcade monitor is arcade_medium_res.slangp.
+// Built on CRT-Guest-Advanced (GPL-2.0-or-later, guest(r) and Dr. Venom);
+// this file only sets parameters and stays a separate data file.
+
+// 384 lines is above the shader's default interlace trigger (375). The game
+// is progressive (the post chain also forces this automatically).
+interm = "0.000000"
+
+// Dot-triad shadow mask ("very compressed TV style", Lottes type 1).
+shadowMask = "1.000000"
+masksize = "1.000000"
+maskDark = "0.600000"
+maskLight = "1.400000"
+mask_gamma = "2.400000"
+maskboost = "1.200000"
+smoothmask = "1.000000"
+
+// Scanlines softer and wider than the arcade tube: a TV electron spot is
+// larger, so 384 lines nearly merge in bright areas.
+gsl = "0.000000"
+scanline1 = "4.000000"
+scanline2 = "7.000000"
+beam_min = "1.500000"
+beam_max = "1.050000"
+beam_size = "0.600000"
+scans = "0.400000"
+
+// Softer horizontal response.
+h_sharp = "2.600000"
+s_sharp = "0.300000"
+ring = "0.000000"
+
+// Light output and glass: more glow and halation than an arcade tube.
+brightboost = "1.500000"
+brightboost1 = "1.150000"
+glow = "0.150000"
+bloom = "0.250000"
+halation = "0.150000"
+mask_bloom = "0.200000"
+post_br = "1.100000"
+
+// Rounder 4:3 face with rounded corners.
+warpX = "0.030000"
+warpY = "0.045000"
+c_shape = "0.250000"
+csize = "0.040000"
+bsize1 = "0.000000"
+vigstr = "0.000000"
+
+// A little more convergence error than the arcade preset.
+deconrr = "0.400000"
+deconrb = "-0.400000"
+decons = "1.000000"
+
+// Colour balance: the dot mask alone leaves blue 5% above red and green
+// against pass-through (tools/post/brightness.py); WP 10 evens it out.
+WP = "10.000000"
+
+// Phosphor persistence of a TV tube.
+AS = "0.200000"

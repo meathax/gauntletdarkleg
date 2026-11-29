@@ -1,0 +1,297 @@
+{
+  "$schema": "https://recomplauncher.com/schema/recomplauncher.json",
+  "format": 1,
+  "name": "Gauntlet Dark Legacy: Recompiled",
+  "repo": "meathax/gauntletdarkleg",
+  "inputs": [
+    {
+      "id": "disk",
+      "label": "Gauntlet Dark Legacy DL 2.52 hard disk: gauntdl.chd, or a raw gauntdl.img dump.",
+      "role": "disc",
+      "formats": [
+        { "type": "file", "extensions": ["chd", "img"] }
+      ]
+    },
+    {
+      "id": "rom-set",
+      "label": "The matching MAME ROM set gauntdl.zip, containing the DL 2.52 boot, sound and security ROMs.",
+      "role": "game",
+      "formats": [
+        { "type": "file", "extensions": ["zip"] }
+      ]
+    }
+  ],
+  "prepare": {
+    "program": ["GauntletDL.exe"],
+    "args": [
+      "--prepare",
+      "--disk", "{input:disk}",
+      "--rom-zip", "{input:rom-set}",
+      "--data", "{data}"
+    ],
+    "label": "Checking and importing the arcade disk and ROM set",
+    "done": [
+      "{data}/game/game_data.ini",
+      "{data}/game/gauntdl.zip",
+      "{data}/game/gauntdl.img",
+      "{data}/game/vmunix.elf"
+    ]
+  },
+  "start": {
+    "program": ["GauntletDL.exe"],
+    "args": ["--data", "{data}"]
+  },
+  "config": [
+    {
+      "id": "main",
+      "format": "ini",
+      "file": [{ "path": "{data}/gdl_settings.ini" }],
+      "new": {
+        "width": "1280",
+        "height": "720",
+        "window_mode": "windowed",
+        "aspect_mode": "original",
+        "widescreen": "0",
+        "aspect_ratio": "4:3",
+        "vsync": "1",
+        "render_cap": "0",
+        "renderer": "software",
+        "internal_scale": "1",
+        "aa_mode": "off",
+        "frame_generation": "off",
+        "vrr": "1",
+        "volume": "1",
+        "skip_boot": "1",
+        "glyph_style": "auto",
+        "p1_up": "W",
+        "p1_down": "S",
+        "p1_left": "A",
+        "p1_right": "D",
+        "p1_attack": "J",
+        "p1_magic": "K",
+        "p1_turbo": "L",
+        "p1_start": "Return",
+        "p1_coin": "5"
+      }
+    }
+  ],
+  "saves": ["{data}/saves"],
+  "folders": {
+    "saves": [{ "path": "{data}/saves" }],
+    "logs": [{ "path": "{data}/logs" }],
+    "cache": [{ "path": "{data}/cache" }],
+    "game": [{ "path": "{data}/game" }]
+  },
+  "actions": [
+    {
+      "id": "open-saves",
+      "label": "Saves",
+      "help": "Open your characters, high scores and cabinet save data.",
+      "open": "saves"
+    },
+    {
+      "id": "open-logs",
+      "label": "Logs",
+      "help": "Open the latest game logs for troubleshooting.",
+      "open": "logs"
+    },
+    {
+      "id": "clear-cache",
+      "label": "Clear shader cache",
+      "help": "Removes generated shaders. They are rebuilt the next time they are needed.",
+      "clear": "cache"
+    }
+  ],
+  "exit_codes": {
+    "0": "ok",
+    "1": "The game could not start. Check the latest log for the file or settings error.",
+    "3": "The supplied arcade disk or ROM set could not be verified. Pick valid DL 2.52 MAME files and set up again."
+  },
+  "settings": [
+    {
+      "id": "window",
+      "label": "Window mode",
+      "group": "Display",
+      "help": "Choose how the game fills the display.",
+      "choices": [
+        { "label": "Windowed", "set": { "window_mode": "windowed" } },
+        { "label": "Borderless fullscreen", "set": { "window_mode": "borderless" } },
+        { "label": "Exclusive fullscreen", "set": { "window_mode": "fullscreen" } }
+      ],
+      "defaults": { "window_mode": "windowed" }
+    },
+    {
+      "id": "resolution",
+      "label": "Resolution",
+      "group": "Display",
+      "help": "The size of the window, or the exclusive-fullscreen output.",
+      "choices": [
+        { "label": "1280 x 720", "set": { "width": "1280", "height": "720" } },
+        { "label": "1920 x 1080", "set": { "width": "1920", "height": "1080" } },
+        { "label": "2560 x 1440", "set": { "width": "2560", "height": "1440" } },
+        { "label": "3840 x 2160", "set": { "width": "3840", "height": "2160" } }
+      ],
+      "defaults": { "width": "1280", "height": "720" }
+    },
+    {
+      "id": "aspect",
+      "label": "Game view",
+      "group": "Display",
+      "help": "Original keeps the arcade 4:3 composition; widescreen expands only the 3D view.",
+      "choices": [
+        { "label": "Arcade 4:3", "set": { "widescreen": "0", "aspect_ratio": "4:3" } },
+        { "label": "16:10 widescreen", "set": { "widescreen": "1", "aspect_ratio": "16:10" } },
+        { "label": "16:9 widescreen", "set": { "widescreen": "1", "aspect_ratio": "16:9" } },
+        { "label": "21:9 widescreen", "set": { "widescreen": "1", "aspect_ratio": "21:9" } },
+        { "label": "32:9 widescreen", "set": { "widescreen": "1", "aspect_ratio": "32:9" } }
+      ],
+      "defaults": { "widescreen": "0", "aspect_ratio": "4:3" }
+    },
+    {
+      "id": "vsync",
+      "label": "V-Sync",
+      "group": "Display",
+      "help": "Wait for the display's vertical refresh to avoid tearing.",
+      "choices": [
+        { "label": "On", "set": { "vsync": "1" } },
+        { "label": "Off", "set": { "vsync": "0" } }
+      ],
+      "defaults": { "vsync": "1" }
+    },
+    {
+      "id": "frame-cap",
+      "label": "Render cap",
+      "group": "Display",
+      "help": "Limits presentation only; the arcade game's simulation speed does not change.",
+      "choices": [
+        { "label": "Uncapped", "set": { "render_cap": "0" } },
+        { "label": "60 FPS", "set": { "render_cap": "60" } },
+        { "label": "120 FPS", "set": { "render_cap": "120" } },
+        { "label": "144 FPS", "set": { "render_cap": "144" } }
+      ],
+      "defaults": { "render_cap": "0" }
+    },
+    {
+      "id": "renderer",
+      "label": "Renderer",
+      "group": "Graphics",
+      "help": "Software is the reference renderer. GPU renderers draw on Direct3D 12.",
+      "choices": [
+        { "label": "Software reference", "set": { "renderer": "software" } },
+        { "label": "GPU exact", "set": { "renderer": "gpu_exact" } },
+        { "label": "GPU fast", "set": { "renderer": "gpu_fast" } }
+      ],
+      "defaults": { "renderer": "software" }
+    },
+    {
+      "id": "upscaling",
+      "label": "Anti-aliasing and upscaling",
+      "group": "Graphics",
+      "help": "DLSS needs an NVIDIA RTX GPU; FSR and MSAA can work on other cards.",
+      "choices": [
+        { "label": "Off", "set": { "aa_mode": "off" } },
+        { "label": "MSAA 2x", "set": { "aa_mode": "msaa2" } },
+        { "label": "MSAA 4x", "set": { "aa_mode": "msaa4" } },
+        { "label": "FSR Quality", "set": { "aa_mode": "fsr_quality" } },
+        { "label": "DLSS Quality", "set": { "aa_mode": "dlss_quality" } },
+        { "label": "XeSS Quality", "set": { "aa_mode": "xess_quality" } }
+      ],
+      "defaults": { "aa_mode": "off" }
+    },
+    {
+      "id": "frame-generation",
+      "label": "Frame generation",
+      "group": "Graphics",
+      "help": "Adds interpolated display frames. It never changes the arcade simulation speed.",
+      "choices": [
+        { "label": "Off", "set": { "frame_generation": "off" } },
+        { "label": "FSR frame generation", "set": { "frame_generation": "fsr_fg" } },
+        { "label": "DLSS frame generation", "set": { "frame_generation": "dlss_g" } }
+      ],
+      "defaults": { "frame_generation": "off" }
+    },
+    {
+      "id": "vrr",
+      "label": "Variable refresh",
+      "group": "Graphics",
+      "help": "Present each completed frame when a compatible display is ready.",
+      "choices": [
+        { "label": "On", "set": { "vrr": "1" } },
+        { "label": "Off", "set": { "vrr": "0" } }
+      ],
+      "defaults": { "vrr": "1" }
+    },
+    {
+      "id": "volume",
+      "label": "Master volume",
+      "group": "Audio",
+      "slider": {
+        "key": "volume",
+        "min": 0,
+        "max": 1,
+        "step": 0.05,
+        "format": "%.2f"
+      },
+      "defaults": { "volume": "1" }
+    },
+    {
+      "id": "skip-boot",
+      "label": "Skip start-up screens",
+      "group": "Advanced",
+      "advanced": true,
+      "help": "Runs the unchanged boot sequence as fast as possible until the title screen is ready.",
+      "choices": [
+        { "label": "On", "set": { "skip_boot": "1" } },
+        { "label": "Off", "set": { "skip_boot": "0" } }
+      ],
+      "defaults": { "skip_boot": "1" }
+    },
+    {
+      "id": "p1-keys",
+      "label": "Player 1 keyboard",
+      "group": "Controls",
+      "bindings": {
+        "max": 1,
+        "actions": [
+          { "label": "Up", "key": "p1_up" },
+          { "label": "Down", "key": "p1_down" },
+          { "label": "Left", "key": "p1_left" },
+          { "label": "Right", "key": "p1_right" },
+          { "label": "Fight", "key": "p1_attack" },
+          { "label": "Magic", "key": "p1_magic" },
+          { "label": "Turbo", "key": "p1_turbo" },
+          { "label": "Start", "key": "p1_start" },
+          { "label": "Coin", "key": "p1_coin" }
+        ]
+      },
+      "defaults": {
+        "p1_up": "W",
+        "p1_down": "S",
+        "p1_left": "A",
+        "p1_right": "D",
+        "p1_attack": "J",
+        "p1_magic": "K",
+        "p1_turbo": "L",
+        "p1_start": "Return",
+        "p1_coin": "5"
+      }
+    }
+  ],
+  "groups": [
+    { "id": "Display" },
+    { "id": "Graphics" },
+    { "id": "Audio" },
+    { "id": "Controls" },
+    { "id": "Advanced", "advanced": true }
+  ],
+  "looks": {
+    "allowed": false,
+    "reason": "This port has integrated Direct3D 12 upscaling and CRT post-processing controls."
+  },
+  "system": {
+    "windows": {
+      "version": "10",
+      "graphics": { "d3d12": "12_0" }
+    }
+  }
+}

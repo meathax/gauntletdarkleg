@@ -1,0 +1,129 @@
+{
+  "schema": 1,
+  "reference": "MAME 0.289 pinned local source",
+  "license": "BSD-3-Clause",
+  "copyright_holders": [
+    "Aaron Giles"
+  ],
+  "scope": "Four Gauntlet Dark Legacy exact-PC/opcode additive charges; not full DRC timing",
+  "sources": [
+    {
+      "path": "src/devices/cpu/mips/mips3drc.cpp",
+      "sha256": "0ba19b505d42d33e93e52a98a21b8476d364dee3a877a4749c97a6d2f6917e8d",
+      "excerpts": [
+        {
+          "first_line": 1,
+          "last_line": 2,
+          "file": "reference/mips3drc_0001_0002.txt",
+          "sha256": "aba87234f87d6d9fe4f038c05eb70cfcc1f084cfcb7ce4add59e2c5193ce52a8"
+        },
+        {
+          "first_line": 201,
+          "last_line": 211,
+          "file": "reference/mips3drc_0201_0211.txt",
+          "sha256": "1ce062b4f41360117a8a9a394a828c4db33b8c48c102a5a7ab31846283434069"
+        },
+        {
+          "first_line": 1090,
+          "last_line": 1135,
+          "file": "reference/mips3drc_1090_1135.txt",
+          "sha256": "558c32a1b2a1f3a4c13f7f73170b08f2e4f37ac920665cb8aa7ee13a3f6b1f19"
+        },
+        {
+          "first_line": 1333,
+          "last_line": 1350,
+          "file": "reference/mips3drc_1333_1350.txt",
+          "sha256": "6dca0404a7abe649ca2c52a1a72f26f42cc3502b8413eb530b811567c0328d55"
+        },
+        {
+          "first_line": 1465,
+          "last_line": 1485,
+          "file": "reference/mips3drc_1465_1485.txt",
+          "sha256": "cc09c392162ee46cc6c0e24d751b6e0fb00763cc3b89d5bd2f73c73313b8937d"
+        }
+      ]
+    },
+    {
+      "path": "src/devices/cpu/mips/mips3fe.cpp",
+      "sha256": "d5b130648e8335bde7ae0816f7dd9255572c1520a75273488c2da4683f5acb68",
+      "excerpts": [
+        {
+          "first_line": 1,
+          "last_line": 2,
+          "file": "reference/mips3fe_0001_0002.txt",
+          "sha256": "aba87234f87d6d9fe4f038c05eb70cfcc1f084cfcb7ce4add59e2c5193ce52a8"
+        },
+        {
+          "first_line": 69,
+          "last_line": 75,
+          "file": "reference/mips3fe_0069_0075.txt",
+          "sha256": "5387de86ded42bf7688a0d7a99d6d8db87cbe7548e1e4c27ff9309a0498b5a0b"
+        },
+        {
+          "first_line": 379,
+          "last_line": 414,
+          "file": "reference/mips3fe_0379_0414.txt",
+          "sha256": "7f50dbbe952a37e1ee64d95f3c2d7fcbbf6d9b9e012e96b1da0009485d8059a1"
+        },
+        {
+          "first_line": 539,
+          "last_line": 548,
+          "file": "reference/mips3fe_0539_0548.txt",
+          "sha256": "ed960c558c3e3b4663797148ec5c2d6eb50b9ca35959adc01783336cb9ad213b"
+        }
+      ]
+    },
+    {
+      "path": "src/devices/cpu/mips/mips3.h",
+      "sha256": "2206c42a50333f7f467501c0dd03b11440bbe18d17846c040cefd883e2fcfb74",
+      "excerpts": []
+    },
+    {
+      "path": "src/mame/williams/vegas.cpp",
+      "sha256": "7b535a3a45b2ebca564e9f79b140b27a85e59e09ada03a509c70c846bd46a19a",
+      "excerpts": [
+        {
+          "first_line": 1,
+          "last_line": 2,
+          "file": "reference/vegas_0001_0002.txt",
+          "sha256": "aba87234f87d6d9fe4f038c05eb70cfcc1f084cfcb7ce4add59e2c5193ce52a8"
+        },
+        {
+          "first_line": 2724,
+          "last_line": 2731,
+          "file": "reference/vegas_2724_2731.txt",
+          "sha256": "97fdbbe2ba29b4f510fdca3a6b8de62c817c5ec0cd8eb3846216333fffeac26f"
+        }
+      ]
+    }
+  ],
+  "original_text": {
+    "path": "extract/gauntdl_text.bin",
+    "sha256": "def0cc1cd60bc826d0102125e93bcf0254abdbc6b7864896df7658928f3b54fb",
+    "base": "80000000",
+    "encoding": "little-endian",
+    "verified_guards": [
+      {
+        "virtual_pc": "800158B8",
+        "opcode": "8CC3CC40",
+        "extra_cycles": 250
+      },
+      {
+        "virtual_pc": "800158EC",
+        "opcode": "3C0C8022",
+        "extra_cycles": 250
+      },
+      {
+        "virtual_pc": "800D40C0",
+        "opcode": "8FA2004C",
+        "extra_cycles": 250
+      },
+      {
+        "virtual_pc": "800D4038",
+        "opcode": "8FA20024",
+        "extra_cycles": 250
+      }
+    ]
+  },
+  "packaging_script_sha256": "47b3dbf566be86dfe2b030ebf9566ff281d3bb9853e063a7566b5af0135c1406"
+}

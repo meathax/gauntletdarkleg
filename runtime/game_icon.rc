@@ -1,0 +1,6 @@
+#include "game_icon.h"
+
+GDL_GAME_ICON ICON "game_icon.ico"
+
+// UTF-8 active code page (runtime/gdl_port.manifest). 1 = CREATEPROCESS_MANIFEST_RESOURCE_ID, 24 = RT_MANIFEST.
+1 24 "gdl_port.manifest"

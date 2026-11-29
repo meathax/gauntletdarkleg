@@ -1,0 +1,251 @@
+{
+ "version": 1,
+ "entries": [
+  {
+   "match": "exact",
+   "name": "DWF_COMBO1XNSHI",
+   "dir": "/players/dwf/sfx*",
+   "category": "combo",
+   "element": "earth",
+   "class": 4,
+   "tier": "thrown",
+   "part": "class_prop",
+   "weight": 3,
+   "actions": [
+    "0x47",
+    "0x75"
+   ],
+   "flags": [],
+   "notes": "fxcombo trace (tests/fx_replays/combo/dwf_*): Dwarf-started combo, initiator slot set (sfxblu); frames 24-26 of COMBOACT1 / COMBODWF1, owned by the partner; texture CEDWATEX; slots B (initiator), Y/R partners"
+  },
+  {
+   "match": "exact",
+   "name": "DWF_COMBO2XNSHI",
+   "dir": "/players/dwf/sfx*",
+   "category": "combo",
+   "element": "earth",
+   "class": 4,
+   "tier": "thrown",
+   "part": "class_prop",
+   "weight": 3,
+   "actions": [
+    "0x47",
+    "0x48",
+    "0x75",
+    "0x76"
+   ],
+   "flags": [],
+   "notes": "fxcombo trace: the ridden shield, frames 27-155 (COMBOACT2 / COMBODWF2 carry, 120 frames), owned by the partner; texture CEDWATEX; flat additive slab"
+  },
+  {
+   "match": "exact",
+   "name": "DWF_COMBO3XNSHI",
+   "dir": "/players/dwf/sfx*",
+   "category": "combo",
+   "element": "earth",
+   "class": 4,
+   "tier": "final",
+   "part": "class_prop",
+   "weight": 4,
+   "actions": [],
+   "flags": [],
+   "notes": "fxcombo trace: NOT drawn in 3 Dwarf-started combos (COMBODWF3 0x77 frames 149-169 run, 10 s windows); kept at W4 by name; the W4 treatment of COMBODWF3 keys on the hero action"
+  },
+  {
+   "id": "combo_land_war",
+   "category": "combo",
+   "trigger": {
+    "action_exit": "0x71"
+   },
+   "tier": "thrown",
+   "part": "landing_war",
+   "element": "fire",
+   "weight": 3,
+   "anchor": "hero_feet",
+   "life": 0.45,
+   "cooldown": 1.0,
+   "notes": "fxcombo: the partner leaves the war team-combo action (lands); element of the thrower"
+  },
+  {
+   "id": "combo_land_val",
+   "category": "combo",
+   "trigger": {
+    "action_exit": "0x72"
+   },
+   "tier": "thrown",
+   "part": "landing_val",
+   "element": "holy",
+   "weight": 3,
+   "anchor": "hero_feet",
+   "life": 0.45,
+   "cooldown": 1.0,
+   "notes": "fxcombo: the partner leaves the val team-combo action (lands); element of the thrower"
+  },
+  {
+   "id": "combo_land_wiz",
+   "category": "combo",
+   "trigger": {
+    "action_exit": "0x73"
+   },
+   "tier": "thrown",
+   "part": "landing_wiz",
+   "element": "arcane",
+   "weight": 3,
+   "anchor": "hero_feet",
+   "life": 0.45,
+   "cooldown": 1.0,
+   "notes": "fxcombo: the partner leaves the wiz team-combo action (lands); element of the thrower"
+  },
+  {
+   "id": "combo_land_arc",
+   "category": "combo",
+   "trigger": {
+    "action_exit": "0x74"
+   },
+   "tier": "thrown",
+   "part": "landing_arc",
+   "element": "nature",
+   "weight": 3,
+   "anchor": "hero_feet",
+   "life": 0.45,
+   "cooldown": 1.0,
+   "notes": "fxcombo: the partner leaves the arc team-combo action (lands); element of the thrower"
+  },
+  {
+   "id": "combo_land_kni",
+   "category": "combo",
+   "trigger": {
+    "action_exit": "0x78"
+   },
+   "tier": "thrown",
+   "part": "landing_kni",
+   "element": "steel",
+   "weight": 3,
+   "anchor": "hero_feet",
+   "life": 0.45,
+   "cooldown": 1.0,
+   "notes": "fxcombo: the partner leaves the kni team-combo action (lands); element of the thrower"
+  },
+  {
+   "id": "combo_land_sor",
+   "category": "combo",
+   "trigger": {
+    "action_exit": "0x79"
+   },
+   "tier": "thrown",
+   "part": "landing_sor",
+   "element": "venom",
+   "weight": 3,
+   "anchor": "hero_feet",
+   "life": 0.45,
+   "cooldown": 1.0,
+   "notes": "fxcombo: the partner leaves the sor team-combo action (lands); element of the thrower"
+  },
+  {
+   "id": "combo_land_jes",
+   "category": "combo",
+   "trigger": {
+    "action_exit": "0x7A"
+   },
+   "tier": "thrown",
+   "part": "landing_jes",
+   "element": "cartoon",
+   "weight": 3,
+   "anchor": "hero_feet",
+   "life": 0.45,
+   "cooldown": 1.0,
+   "notes": "fxcombo: the partner leaves the jes team-combo action (lands); element of the thrower"
+  },
+  {
+   "id": "combo_land_dwf",
+   "category": "combo",
+   "trigger": {
+    "action_exit": "0x77"
+   },
+   "tier": "thrown",
+   "part": "landing_dwf",
+   "element": "earth",
+   "weight": 3,
+   "anchor": "hero_feet",
+   "life": 0.45,
+   "cooldown": 1.0,
+   "notes": "fxcombo: the partner leaves COMBODWF3 (end of the shield ride)"
+  },
+  {
+   "id": "combo_war_bounce",
+   "category": "combo",
+   "trigger": {
+    "bounce": 2.0,
+    "during": "0x70"
+   },
+   "tier": "thrown",
+   "part": "wall_bounce",
+   "element": "fire",
+   "weight": 3,
+   "anchor": "hero_centre",
+   "life": 0.25,
+   "cooldown": 0.3,
+   "notes": "fxcombo: COMBOWAR2 pinball wall bounce"
+  },
+  {
+   "id": "combo_dwf3_crevice",
+   "category": "combo",
+   "trigger": {
+    "action_enter": "0x77"
+   },
+   "tier": "final",
+   "part": "crevice",
+   "element": "earth",
+   "weight": 4,
+   "anchor": "hero_feet",
+   "life": 0.6,
+   "notes": "fxcombo: COMBODWF3 finisher draws no art; W4 crevice burst at the partner the Dwarf rides"
+  },
+  {
+   "id": "combo_war3_finish",
+   "category": "combo",
+   "trigger": {
+    "action_enter": "0x71"
+   },
+   "tier": "final",
+   "part": "war3_finish",
+   "element": "fire",
+   "weight": 4,
+   "anchor": "hero_centre",
+   "life": 0.5,
+   "notes": "fxcombo: COMBOWAR3 start (frame 150), W4 finisher burst on the pinball partner"
+  },
+  {
+   "id": "combo_dwf_ride",
+   "category": "combo",
+   "trigger": {
+    "action_enter": "0x76"
+   },
+   "tier": "thrown",
+   "part": "shield_ride",
+   "element": "earth",
+   "weight": 3,
+   "anchor": "hero_feet",
+   "follow": true,
+   "life": 4.0,
+   "cooldown": 1.0,
+   "notes": "fxcombo: COMBODWF2 shield ride (120 frames): the ridden slab is not additive and gets no L1, so a following W3 emitter carries the earth trail"
+  },
+  {
+   "id": "combo_arc_twirl",
+   "category": "combo",
+   "trigger": {
+    "action_enter": "0x74"
+   },
+   "tier": "thrown",
+   "part": "arc_twirl",
+   "element": "nature",
+   "weight": 3,
+   "anchor": "hero_centre",
+   "follow": true,
+   "life": 2.8,
+   "cooldown": 1.0,
+   "notes": "fxcombo: COMBOARC Arial Twirl has no class prop; a following W3 emitter carries the leaf swirl"
+  }
+ ]
+}

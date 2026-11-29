@@ -1,0 +1,157 @@
+#pragma once
+// Optional immutable HD pack (docs/HD_WORLD_TEXTURES.md): 4x images keyed by the content identity of the decoded
+// arcade texture, consumed ONLY by world texture uploads. Never HUD, lightmaps or anything the pack does not list.
+// A second, separate pack (hd_hud/, GDL_HUD_TEXTURE_DIR, docs/HD_HUD_TEXTURES.md) serves the 2D layer's own cache only
+// (HUD, text): it is looked up only by the HUD path, and only when that layer is drawn at output resolution.
+//
+// Pack folder (first that exists): GDL_TEXTURE_DIR, else <program folder>/hd_textures. It holds index.txt
+// ("<key> <jpg|png|webp>" per line), <key>.jpg (opaque) / <key>.png (cut-out) / <key>.webp (either; size-reduced packs,
+// tools/textures/webp_pack.py) at exactly 4x the source size, and optionally manifest.json (HUD pack: 4x, or 8x for
+// lettering). A CURRENT file naming a sub-folder is also accepted. PNG/JPG decode through WIC (Windows only); WebP
+// decodes through the vendored libwebp on every platform when the target links gdl_texture_webp (GDL_TEXTURE_WEBP=1).
+// The pack contains derived art only; the original texels still come from the player's own game data.
+#include <atomic>
+#include <cstdint>
+#include <cstdlib>
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <unordered_map>
+#include <vector>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <wincodec.h>
+#endif
+#if defined(GDL_TEXTURE_WEBP)
+#include "webp/decode.h"
+#endif
+namespace gdl::textures {
+inline std::atomic<bool> enabled{[] { const char* p=std::getenv("GDL_HD_TEXTURES"); return !(p&&std::string(p)=="0"); }()};
+inline std::atomic<bool> hud_enabled{[] { const char* p=std::getenv("GDL_HD_HUD"); return !(p&&std::string(p)=="0"); }()};
+inline std::atomic<uint64_t> revision{1},hits{0},misses{0},hud_hits{0};
+inline std::mutex path_mutex;
+inline std::filesystem::path root;       // set_folder() or GDL_TEXTURE_DIR; empty = <program folder>/hd_textures
+inline std::filesystem::path program_folder() {
+#ifdef _WIN32
+    wchar_t buffer[32768];const DWORD n=GetModuleFileNameW(nullptr,buffer,DWORD(sizeof(buffer)/sizeof(buffer[0])));
+    if(n&&n<sizeof(buffer)/sizeof(buffer[0]))return std::filesystem::path(buffer).parent_path();
+#endif
+    return std::filesystem::current_path();
+}
+// The pack folder holding index.txt, or empty.
+inline std::filesystem::path pack_path(bool hud=false) {
+    std::filesystem::path folder;
+    if(!hud){ std::lock_guard lock(path_mutex); folder=root; }
+    if(folder.empty()){
+        const char* p=std::getenv(hud?"GDL_HUD_TEXTURE_DIR":"GDL_TEXTURE_DIR");
+        folder=p?std::filesystem::u8path(p):program_folder()/(hud?"hd_hud":"hd_textures");
+    }
+    std::error_code ec;
+    if(std::filesystem::is_regular_file(folder/"index.txt",ec))return folder;
+    std::ifstream in(folder/"CURRENT");std::string name;std::getline(in,name);
+    if(name.empty()||name.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789-_.")!=std::string::npos)return {};
+    const auto p=folder/name;
+    return std::filesystem::is_regular_file(p/"index.txt",ec)?p:std::filesystem::path();
+}
+inline bool available() { return !pack_path().empty(); }
+inline void set_folder(const std::filesystem::path& folder) { std::lock_guard lock(path_mutex); root=folder; ++revision; }
+inline void select(bool value) { if(enabled.exchange(value)!=value)++revision; }
+inline void select_hud(bool value) { if(hud_enabled.exchange(value)!=value)++revision; }
+inline std::string identity(const uint8_t* rgba,uint32_t w,uint32_t h) {
+    uint64_t hash=14695981039346656037ull;
+    auto add=[&](uint8_t c){hash=(hash^c)*1099511628211ull;};
+    for(uint32_t v:{w,h})for(int b=0;b<4;++b)add(uint8_t(v>>(8*b)));
+    for(size_t i=0;i<size_t(w)*h*4;++i)add(rgba[i]);
+    char text[17];std::snprintf(text,sizeof(text),"%016llx",static_cast<unsigned long long>(hash));return text;
+}
+struct Index {
+    uint64_t revision=0;std::filesystem::path pack;std::unordered_map<std::string,char> files; // key -> 'j' | 'p' | 'w' (webp)
+};
+inline std::shared_ptr<const Index> index(bool hud=false) {
+    // Immortal on purpose: render and prepare threads may still upload textures while statics are destroyed at exit.
+    static std::mutex& m=*new std::mutex;static std::shared_ptr<const Index>* const currents=new std::shared_ptr<const Index>[2];
+    std::lock_guard lock(m);
+    std::shared_ptr<const Index>& current=currents[hud?1:0];
+    const uint64_t r=revision.load();
+    if(current&&current->revision==r)return current;
+    auto next=std::make_shared<Index>();next->revision=r;next->pack=pack_path(hud);
+    if(!next->pack.empty()){
+        std::ifstream in(next->pack/"index.txt");std::string key,ext;
+        while(in>>key>>ext)if(key.size()==16)next->files[key]=ext=="png"?'p':ext=="webp"?'w':'j';
+    }
+    current=next;return current;
+}
+// Decodes a .webp pack image to straight (non-premultiplied) RGBA, the same layout WIC's 32bppRGBA gives for PNG/JPG.
+// Returns false when the file is missing, not WebP, or not w*4 x h*4 (or 8x when allow8).
+inline bool decode_webp(const std::filesystem::path& file,uint32_t w,uint32_t h,bool allow8,std::vector<uint8_t>& result,uint32_t& factor) {
+#if defined(GDL_TEXTURE_WEBP)
+    std::ifstream in(file,std::ios::binary);if(!in)return false;
+    const std::vector<uint8_t> data((std::istreambuf_iterator<char>(in)),std::istreambuf_iterator<char>());
+    int iw=0,ih=0;
+    if(data.empty()||!WebPGetInfo(data.data(),data.size(),&iw,&ih)||iw<=0||ih<=0)return false;
+    const uint32_t rw=uint32_t(iw),rh=uint32_t(ih);
+    factor=allow8&&rw==w*8&&rh==h*8?8u:4u;
+    if(rw!=w*factor||rh!=h*factor)return false;
+    result.resize(size_t(rw)*rh*4);
+    return WebPDecodeRGBAInto(data.data(),data.size(),result.data(),result.size(),int(rw*4))!=nullptr;
+#else
+    (void)file;(void)w;(void)h;(void)allow8;(void)result;(void)factor;return false;
+#endif
+}
+// hud: the HUD pack and its switch (the 2D layer's cache); otherwise the world pack.
+// scale (optional) receives the factor of the image: 4, or for the HUD pack also 8 (lettering).
+inline bool replacement(const uint8_t* rgba,uint32_t w,uint32_t h,std::vector<uint8_t>& result,bool hud=false,uint32_t* scale=nullptr) {
+    if(!(hud?hud_enabled:enabled).load()||!w||!h||w>256||h>256)return false;
+#if defined(_WIN32)||defined(GDL_TEXTURE_WEBP)
+    if(hud&&std::getenv("GDL_HUD_TEXTURE_TRACE"))std::fprintf(stderr,"HUD texture: %s %ux%u\n",identity(rgba,w,h).c_str(),w,h);
+    const auto idx_ptr=index(hud);const Index& idx=*idx_ptr;
+    if(idx.files.empty())return false;
+    const std::string key=identity(rgba,w,h);
+    const auto found=idx.files.find(key);
+    if(found==idx.files.end()){if(hud)return false;++misses;if(std::getenv("GDL_TEXTURE_TRACE"))std::fprintf(stderr,"HD texture miss: %s %ux%u\n",key.c_str(),w,h);return false;}
+    auto active=[&]{if((hud?hud_hits:hits).fetch_add(1)==0)std::fprintf(stderr,hud?"HD HUD textures active: %s\n":"HD world textures active: %s\n",idx.pack.string().c_str());return true;};
+    if(found->second=='w'){
+        uint32_t factor=4;
+        if(decode_webp(idx.pack/(key+".webp"),w,h,hud&&scale,result,factor)){if(scale)*scale=factor;return active();}
+        if(std::getenv(hud?"GDL_HUD_TEXTURE_TRACE":"GDL_TEXTURE_TRACE"))std::fprintf(stderr,"HD texture webp rejected: %s %ux%u\n",key.c_str(),w,h);
+        if(!hud)++misses;
+        return false;
+    }
+#endif
+#ifdef _WIN32
+    const auto file=idx.pack/(key+(found->second=='p'?".png":".jpg"));
+    struct Wic {
+        IWICImagingFactory* factory=nullptr;bool com=false;
+        Wic(){HRESULT hr=CoInitializeEx(nullptr,COINIT_MULTITHREADED);com=SUCCEEDED(hr);CoCreateInstance(CLSID_WICImagingFactory,nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&factory));}
+        ~Wic(){if(factory)factory->Release();if(com)CoUninitialize();}
+    };
+    thread_local Wic wic;if(!wic.factory)return false;
+    IWICBitmapDecoder* dec=nullptr;IWICBitmapFrameDecode* frame=nullptr;IWICFormatConverter* conv=nullptr;
+    HRESULT hr=wic.factory->CreateDecoderFromFilename(file.c_str(),nullptr,GENERIC_READ,WICDecodeMetadataCacheOnLoad,&dec);
+    if(SUCCEEDED(hr))hr=dec->GetFrame(0,&frame);
+    UINT rw=0,rh=0;if(SUCCEEDED(hr))hr=frame->GetSize(&rw,&rh);
+    const uint32_t factor=hud&&scale&&rw==w*8&&rh==h*8?8u:4u;
+    if(SUCCEEDED(hr)&&(rw!=w*factor||rh!=h*factor))hr=E_INVALIDARG;
+    if(SUCCEEDED(hr)&&scale)*scale=factor;
+    if(SUCCEEDED(hr))hr=wic.factory->CreateFormatConverter(&conv);
+    if(SUCCEEDED(hr))hr=conv->Initialize(frame,GUID_WICPixelFormat32bppRGBA,WICBitmapDitherTypeNone,nullptr,0,WICBitmapPaletteTypeCustom);
+    if(SUCCEEDED(hr)){result.resize(size_t(rw)*rh*4);hr=conv->CopyPixels(nullptr,rw*4,UINT(result.size()),result.data());}
+    if(conv)conv->Release();if(frame)frame->Release();if(dec)dec->Release();
+    if(SUCCEEDED(hr))return active();
+    if(!hud)++misses;
+#elif !defined(GDL_TEXTURE_WEBP)
+    (void)rgba;(void)result;(void)hud;(void)scale;
+#endif
+    return false;
+}
+}
