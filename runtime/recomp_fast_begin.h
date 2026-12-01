@@ -14,6 +14,14 @@
 #pragma push_macro("gdl_store16")
 #pragma push_macro("gdl_store32")
 #pragma push_macro("gdl_store64")
+#undef gdl_load8
+#undef gdl_load16
+#undef gdl_load32
+#undef gdl_load64
+#undef gdl_store8
+#undef gdl_store16
+#undef gdl_store32
+#undef gdl_store64
 #define GDL_FAST_RAM(e,w) ((((uint32_t)(e)) & (UINT32_C(0xDF800000) | (uint32_t)((w)-1))) == UINT32_C(0x80000000))
 #define GDL_FAST_LOAD(T,e) __extension__ ({ const uint32_t gdl_le = (uint32_t)(e); T gdl_lv; \
     if (__builtin_expect(GDL_FAST_RAM(gdl_le, sizeof(T)), 1)) __builtin_memcpy(&gdl_lv, rdram + (gdl_le & UINT32_C(0x7FFFFF)), sizeof(T)); \
@@ -42,6 +50,14 @@
 #pragma push_macro("gdl_store16")
 #pragma push_macro("gdl_store32")
 #pragma push_macro("gdl_store64")
+#undef gdl_load8
+#undef gdl_load16
+#undef gdl_load32
+#undef gdl_load64
+#undef gdl_store8
+#undef gdl_store16
+#undef gdl_store32
+#undef gdl_store64
 #pragma push_macro("GDL_FPR_S")
 #pragma push_macro("GDL_FPR_D")
 #pragma push_macro("GDL_FPR_U32")

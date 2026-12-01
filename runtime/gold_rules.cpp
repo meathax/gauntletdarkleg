@@ -30,6 +30,7 @@ std::array<uint32_t,3> coins{}; // COIN_BRONZE / SILVER / GOLD definition addres
 bool coins_found=false;
 std::deque<Call> calls;
 std::vector<RankUp> rank_ups;
+std::vector<BountyNote> bounty_notes;
 Stats counters;
 Stats level_start;             // counters when the current level began (the per-level summary)
 uint32_t last_kill=0,last_kill_clock=0;
@@ -151,10 +152,11 @@ void set_active(bool v) {
 bool active(){return on;}
 void set_heroes(const std::array<Hero,4> &h){heroes=h;}
 void reset() {
-    primed=false;calls.clear();rank_ups.clear();level=0xFFFFFFFFu;deaths={};free_used={};
+    primed=false;calls.clear();rank_ups.clear();bounty_notes.clear();level=0xFFFFFFFFu;deaths={};free_used={};
     tiers.fill(-2);coins={};coins_found=false;last_kill=0;
     console::refresh_armed();
 }
+std::vector<BountyNote> take_bounties(){auto b=std::move(bounty_notes);bounty_notes.clear();return b;}
 std::vector<RankUp> take_rank_ups(){auto r=std::move(rank_ups);rank_ups.clear();return r;}
 Stats stats(){return counters;}
 
@@ -198,7 +200,11 @@ std::vector<std::string> poll(const Ram &ram) {
                 const int kills=int32_t(ram.u32(rec+kKills))-int32_t(ram.u32(rec+kKillsStart));
                 const int gens=int32_t(ram.u32(rec+kGenerators))-int32_t(ram.u32(rec+kGeneratorsStart));
                 const Bounty b=bounty(boss,secret,first,kills,gens,deaths[size_t(p)],perks(p).bounty);
-                if(b.total>0){award(ram,p,b.total);queue_popup(p,b.total);++counters.bounties;counters.bounty_gold+=b.total;}
+                if(b.total>0) {
+                    award(ram,p,b.total);queue_popup(p,b.total);++counters.bounties;counters.bounty_gold+=b.total;
+                    if(bounty_notes.size()>=kBountyNotes)bounty_notes.erase(bounty_notes.begin());
+                    bounty_notes.push_back({p,hero.name,level,b,first,boss,secret,kills,gens});
+                }
                 if(!hero.name.empty())treasury::mark_cleared(hero.name,hero.code,level);
                 std::ostringstream s;
                 s<<"Gold: player "<<p+1<<" cleared level "<<std::hex<<level<<std::dec<<(first?" (first clear)":" (replay)")<<": bounty "<<b.total

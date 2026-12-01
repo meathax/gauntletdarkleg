@@ -9,7 +9,7 @@ Steps (the same options as tools/build_clean_head.sh):
   2. export HEAD with "git archive" into build/NAME_src (fresh each time; the byte-exact vendor
      folders and the SDL3 / N64Recomp / vendor SDK junctions as in build_clean_head.sh);
   3. configure and build into build/NAME (Release, ThinLTO, SDL, game, no tests; generated
-     tree recomp/generated_agent_cpu5 unless --generated or GDL_GENERATED_DIR names another);
+     tree recomp/generated_agent_cpu6 unless --generated or GDL_GENERATED_DIR names another);
   4. stage beside the executable: runtime_dlls/ (tools/upscale/stage_dlls.py, the committed production bundle), librashader.dll / dxcompiler.dll / dxil.dll, and the CRT shader
      package (presets/, shaders/ from tools/post/make_shader_package.py);
   5. write build/NAME/SOURCE_COMMIT (full hash, date, generated tree) and remove the export.
@@ -217,7 +217,7 @@ def stage(out, source=None):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--name", default="play", help="folder under build/ (default play)")
-    ap.add_argument("--generated", default=os.environ.get("GDL_GENERATED_DIR", str(ROOT / "recomp/generated_agent_cpu5")))
+    ap.add_argument("--generated", default=os.environ.get("GDL_GENERATED_DIR", str(ROOT / "recomp/generated_agent_cpu6")))
     ap.add_argument("--jobs", type=int, default=int(os.environ.get("JOBS", "12")))
     ap.add_argument("--no-build", action="store_true", help="only stage into an existing build/NAME")
     ap.add_argument("--keep-export", action="store_true", help="keep build/NAME_src")

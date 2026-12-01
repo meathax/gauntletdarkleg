@@ -183,6 +183,7 @@ public:
     void rumble(int player,float low,float high,unsigned ms);
 private:
     void audio_feeder_main();
+    void push_audio_record(const uint32_t *header,size_t header_words,const uint32_t *payload,size_t payload_words);
     void feed_audio(const float *samples,size_t frames,unsigned source_rate,float frequency_ratio,unsigned channels);
     struct Impl;std::unique_ptr<Impl> impl;
 };

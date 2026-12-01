@@ -1,6 +1,7 @@
 // The save screens: see profile_screen.h and docs/save_game.md.
 #include "profile_screen.h"
 #include "treasury.h"
+#include "gold_hud.h"
 #include "hero_roster.h"
 #include "layout.h"
 #include "menu_theme.h"
@@ -198,9 +199,8 @@ void ProfileScreen::refresh_rows() {
         const auto sum = profile::summarize(h.block);
         r.detail = sum.valid && sum.best_class >= 0 ? std::string(hero_roster::class_info(sum.best_class).name) + "  \xC2\xB7  Level " + std::to_string(sum.best_level)
                                                     : std::string("New hero");
-        // The Hoard (docs/gold_economy.md): the hero's lifetime gold rank.
-        if (const uint64_t hoard = treasury::hoard(h.name, h.code); hoard > 0)
-            r.detail += std::string("  Â·  ") + treasury::rank_name(treasury::rank_of(hoard)) + " (" + std::to_string(hoard) + " gold)";
+        // The Hoard (docs/gold_economy.md): rank emblem, the way to the next rank and the levels cleared (gold_hud).
+        r.gold = gold_progress::of_hero(h.name, h.code);
         r.busy = std::find(busy_.begin(), busy_.end(), h.name) != busy_.end();
         rows_.push_back(std::move(r));
     }
@@ -466,7 +466,8 @@ void ProfileScreen::draw(float ui_scale) {
         }
     } else if (mode_ == Mode::List) {
         // ---- Heroes: name, best character and level, when last played.
-        const float rh = std::round(62 * s), rw = std::min(body.GetWidth(), std::round(620 * s)), x0 = cx - rw * 0.5f;
+        // A hero's row: the rank emblem, the name, the best character and when last played, and the Hoard line with its bar.
+        const float rh = std::round(96 * s), rw = std::min(body.GetWidth(), std::round(680 * s)), x0 = cx - rw * 0.5f;
         const float room = body.Max.y - y - std::round(30 * s);
         const int visible = std::max(1, int(room / rh));
         if (rows_.empty()) {
@@ -494,15 +495,20 @@ void ProfileScreen::draw(float ui_scale) {
                 const ImU32 ink = r.busy ? with_alpha(c.tertiary, in) : on ? with_alpha(c.accent, in) : with_alpha(r.add ? c.secondary : c.text, in);
                 const std::string label = r.add ? "+  New Hero" : r.name;
                 const ImVec2 e = theme::title_font()->CalcTextSizeA(tpx, FLT_MAX, 0, label.c_str());
-                L::title(list, "body", "row:" + label, ImVec2(x0 + std::round(18 * s), ry + (rh - e.y) * 0.5f), label.c_str(), tpx, ink, rw * 0.45f);
+                const float em = std::round(70 * s), lx = r.add ? x0 + std::round(18 * s) : x0 + std::round(16 * s) + em + std::round(14 * s);
+                if (!r.add) gold_hud::emblem(list, ImVec2(x0 + std::round(16 * s) + em * 0.5f, ry + rh * 0.5f), em, r.gold.rank, in * (r.busy ? 0.6f : 1.0f));
+                const float ty = r.add ? ry + (rh - e.y) * 0.5f : ry + std::round(10 * s);
+                L::title(list, "body", "row:" + label, ImVec2(lx, ty), label.c_str(), tpx, ink, rw * 0.42f - (lx - x0));
                 const std::string detail = r.busy ? std::string("Playing now") : r.detail;
                 const ImVec2 de = ui::text_size(detail.c_str(), ui::Font::Semibold, ui::size::kBody);
-                const float dx = x0 + rw * 0.48f;
-                L::text(list, "body", "detail:" + label, ImVec2(dx, ry + std::round(r.when.empty() ? (rh - de.y) * 0.5f : 11 * s)), detail,
-                        ui::Font::Semibold, ui::size::kBody, with_alpha(r.busy ? c.tertiary : c.secondary, in), rw * 0.5f);
+                const float dx = x0 + rw * 0.50f, dr = x0 + rw - std::round(14 * s) - dx;
+                L::text(list, "body", "detail:" + label, ImVec2(dx, ry + std::round(r.add ? (rh - de.y) * 0.5f : 9 * s)), detail,
+                        ui::Font::Semibold, ui::size::kBody, with_alpha(r.busy ? c.tertiary : c.secondary, in), dr);
                 if (!r.when.empty())
-                    L::text(list, "body", "when:" + label, ImVec2(dx, ry + std::round(33 * s)), "Played " + r.when, ui::Font::Regular, ui::size::kDetail,
-                            with_alpha(c.tertiary, in), rw * 0.5f);
+                    L::text(list, "body", "when:" + label, ImVec2(dx, ry + std::round(30 * s)), "Played " + r.when, ui::Font::Regular, ui::size::kDetail,
+                            with_alpha(c.tertiary, in), dr);
+                if (!r.add)
+                    gold_hud::progress_line(list, ImVec2(lx, ry + std::round(56 * s)), x0 + rw - std::round(14 * s) - lx, s, r.gold, in);
                 if (i + 1 < int(rows_.size())) L::rule(list, x0 + std::round(12 * s), x0 + rw - std::round(12 * s), ry + rh, 0.35f * in);
             }
             list->PopClipRect();

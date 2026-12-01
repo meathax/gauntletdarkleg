@@ -214,16 +214,32 @@ float wb_fbm(float2 p, int oct) {
     [loop] for (int i = 0; i < oct; ++i) { s += a * sky_vn2(p); n += a; p = float2(p.x * 1.73 + p.y * 1.02, p.y * 1.73 - p.x * 1.02) + 7.31; a *= 0.5; }
     return s / n;
 }
-// cloud height fraction at pattern position q (<= 0: a break in the clouds). Domain-warped fbm; a very low frequency field
-// opens wide clear lanes and closes dense banks.
+// billow cells: 1 - distance to the nearest of one jittered point per cell (inverted Worley): round domes with creases between
+float wb_cell(float2 p) {
+    const float2 i = floor(p), f = p - i;
+    float d = 8.0;
+    [loop] for (int k = 0; k < 9; ++k) {
+        const float2 o = float2(k % 3, k / 3) - 1.0;
+        const float2 c = i + o;
+        const float2 r = o + float2(sky_hash3(float3(c, 1.3)), sky_hash3(float3(c, 5.7))) * 0.8 + 0.1 - f;
+        d = min(d, dot(r, r));
+    }
+    return 1.0 - sqrt(d);
+}
+// cloud height fraction at pattern position q (<= 0: a break in the clouds). Domain-warped fbm masses (a very low frequency
+// field opens wide clear lanes and closes dense banks), scalloped and domed by two scales of billow cells (cumulus tops).
 float wb_cloud(float2 q, int oct) {
     q += float2(frame.z, frame.z * 0.37) * 0.010;
     const float2 w = float2(sky_vn2(q * 0.29 + 1.7), sky_vn2(q * 0.29 + 8.3)) - 0.5;
-    const float n = wb_fbm(q + w * 1.7, oct);
-    const float th = lerp(0.58, 0.36, smoothstep(0.22, 0.78, sky_vn2(q * 0.055 + 3.3)));
-    return (n - th) / 0.20;
+    const float n = wb_fbm(q + w * 1.7, min(oct, 3));
+    const float th = lerp(0.62, 0.44, smoothstep(0.20, 0.80, sky_vn2(q * 0.07 + 3.3)));
+    const float2 qc = q + w * 0.9;
+    float b = wb_cell(qc * 1.6);
+    if (oct > 2) b = b * 0.62 + wb_cell(qc * 3.9 + 7.7) * 0.38;
+    return (n - th) / 0.20 * 0.75 + (b - 0.45) * 1.6;
 }
-float wb_top(float h) { return sqrt(saturate(h)); }        // rounded domes
+static float wb_jit = 0.5;   // per-pixel sample offset of the cloud-sea march (set by PSSkyAerial)
+float wb_top(float h) { const float x = saturate(h); return x * (2.0 - x); }   // rounded domes, finite flank slope
 float3 sky_world_below(float3 d, float3 cam, float3 hz, float3 h0, float pa) {
     const float ref = 1.0 / screen.w;
     const float Hc = 0.55 * ref;                              // billow height
@@ -233,29 +249,13 @@ float3 sky_world_below(float3 d, float3 cam, float3 hz, float3 h0, float pa) {
     const float3 L = normalize(float3(sun.x, max(sun.y, 0.15), sun.z));
     const float3 band = max(skylut[16].z > 0.5 ? skylut[17].rgb : h0, h0);
     const float3 sunh = sun_col.rgb / max(max(sun_col.r, max(sun_col.g, sun_col.b)), 1e-3);
-    const float ta = max((yt - cam.y) / d.y, 0.0), tb = (yb - cam.y) / d.y;
+    // the level's own cloud colour: the measured far art below the horizon (the painted cloud-sea cards) at this elevation
+    const float3 art = lerp(h0, sky_lut(clamp(d.y, -0.9, -0.03)), skylut[16].z > 0.5 ? 0.75 : 0.0);
+    const float tb = (yb - cam.y) / d.y;
     const float foot = tb * pa * sc / max(-d.y, 0.04);       // cloud pattern cells per pixel
-    const int oct = foot < 0.03 ? 5 : (foot < 0.10 ? 4 : (foot < 0.35 ? 3 : 2));
-    // ---- cloud tops: linear march through the billow layer, refined by bisection
-    const int steps = frame.w > 1.5 ? 14 : 8;
-    float hit = -1.0, tp = ta;
-    [loop] for (int s = 1; s <= steps; ++s) {
-        const float t = lerp(ta, tb, s / (float)steps);
-        const float3 p = cam + d * t;
-        if (p.y < yb + Hc * wb_top(wb_cloud(p.xz * sc, oct))) {
-            float a0 = tp, a1 = t;
-            [loop] for (int b = 0; b < 4; ++b) {
-                const float m = 0.5 * (a0 + a1);
-                const float3 pm = cam + d * m;
-                if (pm.y < yb + Hc * wb_top(wb_cloud(pm.xz * sc, oct))) a1 = m; else a0 = m;
-            }
-            hit = a1;
-            break;
-        }
-        tp = t;
-    }
+    const int oct = foot < 0.06 ? 4 : (foot < 0.25 ? 3 : 2);
     // ---- the country far below, seen through the breaks
-    const float G = 9.0 * ref;
+    const float G = 6.0 * ref;
     const float tg = (yb - G - cam.y) / d.y;
     const float3 pg = cam + d * tg;
     const float gs = 0.20 * screen.w;                         // ground pattern cells per world unit (one = 5 reference depths)
@@ -264,8 +264,8 @@ float3 sky_world_below(float3 d, float3 cam, float3 hz, float3 h0, float pa) {
     const int go = gf < 0.02 ? 5 : (gf < 0.08 ? 4 : 3);
     const float det = 1.0 - smoothstep(0.08, 0.30, gf);       // fields and hedgerows (a third of a cell) fade before they alias
     const float cont = wb_fbm(g * 0.16 + 41.0, go);
-    const float sea = 1.0 - smoothstep(0.455, 0.465, cont);
-    const float el = saturate((cont - 0.46) / 0.22);
+    const float sea = 1.0 - smoothstep(0.425, 0.435, cont);
+    const float el = saturate((cont - 0.43) / 0.22);
     const float rid0 = 1.0 - abs(2.0 * wb_fbm(g * 0.5 + 13.0, go) - 1.0);
     const float mtn = smoothstep(0.30, 0.85, el) * rid0 * rid0;
     const float2 ls = normalize(L.xz + 1e-5) * 0.05;
@@ -279,52 +279,66 @@ float3 sky_world_below(float3 d, float3 cam, float3 hz, float3 h0, float pa) {
     field = lerp(float3(0.36, 0.40, 0.19), field, det);
     const float forest = smoothstep(0.50, 0.60, wb_fbm(g * 1.3 + 3.0, max(go - 1, 2)));
     float3 alb = lerp(field, float3(0.10, 0.19, 0.08), forest);
-    alb = lerp(alb, float3(0.72, 0.66, 0.48), (1.0 - smoothstep(0.0, 0.02, cont - 0.46)) * (1.0 - sea));   // beaches
+    alb = lerp(alb, float3(0.72, 0.66, 0.48), (1.0 - smoothstep(0.0, 0.02, cont - 0.43)) * (1.0 - sea));   // beaches
     alb = lerp(alb, float3(0.36, 0.34, 0.32), smoothstep(0.08, 0.35, mtn));                                // rock
     alb = lerp(alb, float3(0.92, 0.94, 0.98), smoothstep(0.38, 0.55, mtn));                                // snow
     const float rw = 0.007 + gf * 0.012;                                                                    // rivers: never thinner than a pixel
     const float river = (1.0 - smoothstep(rw * 0.6, rw, abs(wb_fbm(g * 0.42 + 77.0, go) - 0.5))) * (1.0 - smoothstep(0.2, 0.6, el)) * (0.007 / rw);
-    // cloud shadows on the ground (the layer's own pattern where the sun ray through the ground point crosses it)
-    const float3 pc = pg + L * ((yb + 0.5 * Hc - pg.y) / L.y);
-    const float csh = smoothstep(-0.15, 0.35, wb_cloud(pc.xz * sc, 3));
-    const float3 lg = lerp(h0 * 0.50, max(h0 * 1.15, band) * lerp(1.0, sunh, 0.3), saturate(dot(float3(0, 1, 0), L)) * (1.0 - 0.6 * csh));
-    float3 ground = alb * lg * 1.9 * relief;
+    const float csh = smoothstep(-0.15, 0.35, wb_cloud((pg.xz + L.xz * ((yb + 0.5 * Hc - pg.y) / L.y)) * sc, 3));   // cloud shadows on the ground
+    const float3 lg = lerp(h0 * 0.50, max(h0 * 1.15, band) * lerp(1.0, sunh, 0.3), saturate(L.y) * (1.0 - 0.6 * csh));
+    float3 ground = alb * lg * 2.3 * relief;
     // water: deep sea, lighter shallows, sky reflection and the sun's glitter
     const float3 rd = reflect(d, float3(0, 1, 0));
-    float3 water = lerp(float3(0.04, 0.12, 0.20), float3(0.10, 0.30, 0.32), smoothstep(0.40, 0.455, cont)) * lg * 1.9;
+    float3 water = lerp(float3(0.04, 0.12, 0.20), float3(0.10, 0.30, 0.32), smoothstep(0.37, 0.43, cont)) * lg * 1.9;
     water = lerp(water, h0 * 0.9, 0.25 + 0.35 * pow(1.0 - saturate(-d.y), 4.0));
     water += max(h0 * 1.2, band) * lerp(1.0, sunh, 0.5) * pow(saturate(dot(rd, L)), 90.0) * 3.0 * (1.0 - csh);
     ground = lerp(ground, water, max(sea, saturate(river)));
     // miles of air between the clouds and the ground: bluish, never black
     const float3 air = lerp(h0, h0 * float3(0.80, 0.90, 1.12), 0.6) * 1.02;
-    ground = lerp(ground, air, 0.42 + 0.48 * (1.0 - exp(-tg * screen.w / max(landp.z * 0.8, 1.0))));
-    float3 col = ground;
-    if (hit > 0.0) {
-        const float3 ph = cam + d * hit;
-        const float h = wb_cloud(ph.xz * sc, oct);
-        const float e = 0.30 / sc;
-        const float t0 = Hc * wb_top(h);
-        const float3 n = normalize(float3(-(Hc * wb_top(wb_cloud((ph.xz + float2(e, 0.0)) * sc, oct)) - t0) / e, 1.0,
-                                          -(Hc * wb_top(wb_cloud((ph.xz + float2(0.0, e)) * sc, oct)) - t0) / e));
-        // self shadow: is the cloud top higher than the sun ray a little way towards the sun?
-        const float3 ps = ph + L * (0.55 * Hc / L.y);
-        const float sh = 1.0 - 0.65 * saturate((yb + Hc * wb_top(wb_cloud(ps.xz * sc, max(oct - 1, 2))) - ps.y) / (0.35 * Hc));
-        const float lam = pow(saturate(dot(n, L) * 0.6 + 0.4), 1.6) * sh;
-        const float ao = lerp(0.45, 1.0, pow(saturate((ph.y - yb) / Hc), 0.7));
-        const float3 lit = max(h0 * 1.40, band * 1.25) * lerp(1.0, sunh, 0.55) * land.rgb;
-        const float3 shd = h0 * float3(0.56, 0.62, 0.84) * 0.62 * land.rgb;
-        float3 cc = lerp(shd, lit, lam) * ao;
-        // silver lining: thin rims and flanks lit from behind
-        const float fwd = saturate(sky_mie_phase(dot(d, L), 0.65) * 4.0);
-        const float rim = pow(1.0 - saturate(dot(n, -d)), 3.0);
-        cc += lit * (rim * 0.35 + (1.0 - saturate(h * 3.0)) * 0.30) * fwd * sh;
-        cc = min(cc, max(band * 1.5, h0 * 1.7));
-        col = lerp(ground, cc, smoothstep(0.0, 0.22, h) * (1.0 - smoothstep(0.6, 2.0, foot)) + smoothstep(0.6, 2.0, foot) * 0.85);
-    } else if (foot > 0.6) {
-        col = lerp(ground, lerp(h0 * 0.95, max(h0 * 1.2, band), 0.5) * land.rgb, 0.85 * smoothstep(0.6, 2.0, foot));   // sub-pixel billows: their average
+    ground = lerp(ground, air, 0.08 + 0.42 * (1.0 - exp(-tg * screen.w / max(landp.z * 2.0, 1.0))));
+    // ---- the cloud sea: a short volume march through the billow layer (NS samples, top to bottom; the soft puff edges are wider
+    // than the sample spacing, so steep views show no terraces). At each sample the column height of the cloud
+    // field says whether the sample is inside a cloud (soft edges); the light of the column (the same on every sample of it)
+    // comes from its slope against the column a step towards the sun and from whether that column rises above the sun ray.
+    // Composited front to back over the ground.
+    const float tm = (yb + 0.55 * Hc - cam.y) / d.y;
+    const float2 qh = (cam.xz + d.xz * tm) * sc * 0.12 + float2(frame.z * 0.004, 0.0);
+    const float3 drift = lerp(float3(1.16, 0.98, 0.84), float3(0.90, 0.95, 1.10), smoothstep(0.30, 0.70, sky_vn2(qh)));   // warm and cool patches
+    const float3 lit = max(art * 2.0, band * 1.25) * lerp(1.0, sunh, 0.70) * drift * land.rgb;
+    const float3 shd = art * float3(0.50, 0.53, 0.80) * 0.48 * land.rgb;
+    const float fwd = saturate(sky_mie_phase(dot(d, L), 0.65) * 4.0);
+    const int NS = frame.w > 1.5 ? 9 : 6;
+    // grazing rays cross the sample planes far apart and would show them as stacked layers: there the planes take a per-pixel
+    // offset (animated IGN, averaged by the temporal resolve like the cloud slab's); steep rays keep fixed planes (clean, stable)
+    const float jit = lerp(0.5, wb_jit, 1.0 - smoothstep(0.50, 0.80, -d.y));
+    float T = 1.0, tf = -1.0;
+    float3 C = 0.0;
+    [loop] for (int i = 0; i < NS; ++i) {
+        const float f = 1.0 - (i + jit) / NS;                 // sample level: 1 = the highest tops, 0 = the base
+        const float t = (yb + Hc * f - cam.y) / d.y;
+        if (t <= 0.0) continue;
+        const float3 p = cam + d * t;
+        const float top = wb_top(wb_cloud(p.xz * sc, oct));
+        // a puff, not a column: thin clouds sit high (their base rises as their top falls), so flanks round off instead of streaking
+        const float a = smoothstep(f - 0.14 - 0.6 / NS, f + 0.14, top) * smoothstep(-0.05, 0.20, f - 0.55 * (1.0 - top)) * (1.0 - exp(-4.5 / NS));
+        if (a < 0.004) continue;
+        const float3 ps = p + L * (0.45 * Hc / L.y);
+        const float tops = wb_top(wb_cloud(ps.xz * sc, oct));
+        const float slope = saturate(0.55 + (top - tops) * 2.2);
+        const float occ = saturate((tops - (top + 0.30)) / 0.30);
+        const float light = slope * (1.0 - 0.55 * occ);
+        float3 c = lerp(shd, lit, saturate(0.80 * light + 0.20 * f)) * lerp(0.55, 1.0, saturate(f * 1.3));
+        c += lit * fwd * (1.0 - smoothstep(0.0, 0.25, top)) * 0.55 * (1.0 - occ);          // silver lining on thin edges
+        c = min(c, max(band * 1.6, art * 2.0));
+        C += T * a * c;
+        T *= 1.0 - a;
+        if (tf < 0.0) tf = t;
+        if (T < 0.02) break;
     }
+    float3 col = C + T * ground;
+    col = lerp(col, lerp(ground, art * 1.15 * land.rgb, 0.85), smoothstep(0.25, 1.2, foot));  // sub-pixel billows: their average
     // the sea of cloud runs into the horizon
-    const float fog = 1.0 - exp(-max((hit > 0.0 ? hit : tb) - haze_tint.w, 0.0) * screen.w / max(landp.z, 0.5));
+    const float fog = 1.0 - exp(-max((tf > 0.0 ? tf : tb) - haze_tint.w, 0.0) * screen.w / max(landp.z, 0.5));
     return lerp(col, lerp(h0, hz, 0.25), fog);
 }
 // What lies beyond the map (docs/NEXTGEN_OPTIONS_horizon.md, third pass): the world does not end in a flat gradient. Below the
@@ -704,6 +718,7 @@ float4 PSSkyAerial(float4 pos : SV_Position) : SV_Target0 {
     if (!in_window(pos.xy)) discard;
     const int2 px = int2(pos.xy);
     const float dz = scene_depth(px);
+    wb_jit = sky_noise(pos.xy);
 #ifdef SKY_PANORAMA
     if (true) {
 #else
@@ -846,22 +861,26 @@ float4 PSSkyAerial(float4 pos : SV_Position) : SV_Target0 {
     const float tg = air.a * cl.a * shade;
     float3 src = (filtered * w * air.a * shade + air.rgb) * cl.a + cl.rgb;
     float keep = (1.0 - w) * tg;
+    // the colour beyond the map is evaluated once per pixel (sky_void is large): the card replacement and the edge / wall fades
+    // below only choose the ray it is seen along
+    float wb_r = 0.0;
+    float3 vray = 0.0;
     if (dbg.w > 0.0 && landp.x > 2.5 && landp.x < 3.5) {
         // sky decks: the stretched cloud-sea cards far below the decks become the world below (sky_world_below), the same
         // picture the empty pixels show along the same ray, so the cards and the void meet without a seam. Only surfaces
         // near the measured void height; decks, hulls and props hanging under them keep their art. The ultra cloud slab
         // between the deck and the sea still drifts in front of it.
         const float ref = 1.0 / screen.w;
-        const float py = haze.z - land.w * ref;
         const float sy = cam.y + dw.y;
-        const float r = dbg.w * (1.0 - smoothstep(py + 0.30 * land.w * ref, py + 0.55 * land.w * ref, sy)) * smoothstep(0.8 * ref, 1.4 * ref, dist);
-        if (r > 0.0) {
-            float lc;
-            const float3 wv = sky_void(dw / max(dist, 1e-4), lc);
-            src = src * (1.0 - r) + (wv * cl.a + cl.rgb) * r;
-            keep *= 1.0 - r;
-        }
+        // deep surfaces (well below the walking floor), or moderately deep and far (the rising rim of the cloud bowl); hulls and
+        // drums hanging just under a nearby deck keep their art
+        const float D = land.w * ref;                                  // floor to measured cloud-sea surface
+        const float deep = 1.0 - smoothstep(haze.z - min(1.4 * ref, 0.6 * D), haze.z - min(1.0 * ref, 0.45 * D), sy);
+        const float rim = (1.0 - smoothstep(haze.z - 0.45 * ref, haze.z - 0.2 * ref, sy)) * smoothstep(3.0 * ref, 4.5 * ref, dist);
+        const float r = dbg.w * max(deep, rim) * smoothstep(0.8 * ref, 1.4 * ref, dist);
+        if (r > 0.0) { wb_r = r; vray = dw / max(dist, 1e-4); }
     }
+    float ef = 0.0;
     if (edge.x > 0.0) {
         // map edge: a far surface that borders empty pixels dissolves into the horizon colour. The share of empty pixels around it
         // (24 taps on a Vogel disc of reach edge.z, weighted towards the pixel, fixed per-pixel rotation) says how close the edge
@@ -897,8 +916,6 @@ float4 PSSkyAerial(float4 pos : SV_Position) : SV_Target0 {
             }
             if (!near_void) fw = 0.0;
         }
-        float ef = 0.0;
-        float3 vc = 0.0;
         if (fw > 0.0) {
             float sv = 0.0, sw = 0.0;
             float2 cen = 0.0;
@@ -914,9 +931,9 @@ float4 PSSkyAerial(float4 pos : SV_Position) : SV_Target0 {
                 sw += wt;
             }
             ef = edge.x * fw * smoothstep(0.03, 0.45, sv / sw);
-            // the colour the void shows beyond this edge: what lies beyond the map along the ray through the centre of the empty taps
-            float lc;
-            if (ef > 0.0) vc = sky_void(sky_ray(cen / max(sv, 1e-4) + 0.5), lc);
+            // the colour the void shows beyond this edge: what lies beyond the map along the ray through the centre of the empty
+            // taps (over a replaced cloud-sea card: the pixel's own ray, the world below runs on unbroken)
+            if (ef > 0.0 && wb_r <= 0.0) vray = sky_ray(cen / max(sv, 1e-4) + 0.5);
         }
         if (wall > 0.0) {
             const float R = edge.z * 0.55;
@@ -939,7 +956,15 @@ float4 PSSkyAerial(float4 pos : SV_Position) : SV_Target0 {
                 }
             }
             const float ew = edge.x * wall * pow(saturate(1.0 - best / R), 1.6);
-            if (ew > ef) { float lc; vc = sky_void(sky_ray(bp + 0.5), lc); ef = ew; }
+            if (ew > ef && wb_r <= 0.0) { vray = sky_ray(bp + 0.5); ef = ew; }
+        }
+    }
+    if (wb_r > 0.0 || ef > 0.0) {
+        float lc;
+        const float3 vc = sky_void(vray, lc);
+        if (wb_r > 0.0) {
+            src = src * (1.0 - wb_r) + (vc * cl.a + cl.rgb) * wb_r;
+            keep *= 1.0 - wb_r;
         }
         if (ef > 0.0) {
             src = src * (1.0 - ef) + vc * ef;

@@ -80,14 +80,16 @@ bool MovieOverlay::want(MovieShown &out,bool decode) const {
     out=shown_;return true;
 }
 void MovieOverlay::submit(const MovieShown &s){
+    // GDL_MOVIE_LOG (launch switch, read once instead of per submitted frame): set = log, "2..." = also probes.
+    static const int movie_log=[]{const char *v=std::getenv("GDL_MOVIE_LOG");return !v?0:v[0]=='2'?2:1;}();
     std::lock_guard l(mutex_);
     if(s.valid&&(!shown_.valid||s.name!=shown_.name||s.elapsed!=last_elapsed_||s.frame!=shown_.frame)){last_change_=s.cycles;last_elapsed_=s.elapsed;}
     if(s.valid&&s.name!=last_name_){
         last_name_=s.name;
-        if(std::getenv("GDL_MOVIE_LOG"))std::cout<<"Movie shown: "<<s.name<<" frame "<<s.frame<<" at game time "<<double(s.cycles)/250000000.0<<" s"<<(s.text?" (with text: "+std::to_string(s.text_count)+" entries, boxes kept "+bands_text(s)+")":"")<<std::endl;
+        if(movie_log)std::cout<<"Movie shown: "<<s.name<<" frame "<<s.frame<<" at game time "<<double(s.cycles)/250000000.0<<" s"<<(s.text?" (with text: "+std::to_string(s.text_count)+" entries, boxes kept "+bands_text(s)+")":"")<<std::endl;
     }
     if(!s.valid)last_name_.clear();
-    if(const char *lv=std::getenv("GDL_MOVIE_LOG"))if(lv[0]=='2'&&(s.reject!=last_reject_||s.raw[1]!=last_raw_blit_)){
+    if(movie_log==2&&(s.reject!=last_reject_||s.raw[1]!=last_raw_blit_)){
         last_reject_=s.reject;last_raw_blit_=s.raw[1];
         std::cout<<"Movie probe: reject "<<s.reject<<" model "<<s.raw[0]<<" blit 0x"<<std::hex<<s.raw[1]<<std::dec<<" frame "<<int32_t(s.raw[2])<<" movie "<<int32_t(s.raw[3])<<" at "<<double(s.cycles)/250000000.0<<" s"<<std::endl;
     }

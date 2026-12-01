@@ -90,6 +90,13 @@ typedef struct recomp_context {
     uint64_t count_remainder, bus_remainder;
     void *runtime;
     gdl_quiet_state *quiet;
+    /* Nonzero only while Machine::run executes with no instruction trace open
+     * and at least 8 MiB of guest RAM. Generated code compiled with
+     * GDL_INLINE_RAM then reaches aligned KSEG0/KSEG1 RAM below 8 MiB in
+     * kernel mode (and with no LL bit, for stores) without the runtime call;
+     * that is exactly the runtime's direct path (store_fixed/load_fixed).
+     * Zero (the default) always takes the runtime call. */
+    uint8_t ram_direct;
 } recomp_context;
 
 #ifdef __cplusplus
@@ -775,6 +782,52 @@ static inline void gdl_do_sdr(recomp_context *c,uint8_t *m,gpr off,gpr reg,gpr v
 #define do_sdl(m,o,r,v) gdl_do_sdl(ctx,m,o,r,v)
 #define do_sdr(m,o,r,v) gdl_do_sdr(ctx,m,o,r,v)
 #define load_doubleword(m,r,o) gdl_load64(ctx,m,GDL_EA(r,o))
+
+/* Inline guest RAM accesses for translator output that defines GDL_INLINE_RAM
+ * (hooked companions and per-instruction code; fast blocks have their own
+ * GDL_FAST_* path). The test is a subset of the runtime's direct path
+ * (direct_ram_address + store_fixed in runtime.cpp): KSEG0/KSEG1, aligned,
+ * physical address below 8 MiB, kernel mode or EXL/ERL, ctx->ram_direct (no
+ * trace open, so no translated-code-write event is owed, and RAM >= 8 MiB)
+ * and, for stores, no LL bit (the runtime clears it on a store to the LL
+ * line). Everything else calls the runtime, which decides exactly as before.
+ * The memory helpers above (do_swl etc.) keep the runtime calls. */
+#if defined(GDL_INLINE_RAM) && GDL_INLINE_RAM
+static inline __attribute__((always_inline)) int gdl_ram_direct(const recomp_context *c, uint32_t e, uint32_t align) {
+    const uint32_t gdl_st = (uint32_t)c->cp0[12];
+    return ((e & (UINT32_C(0xDF800000) | align)) == UINT32_C(0x80000000)) & (c->ram_direct != 0) &
+           (((gdl_st & 6u) != 0) | ((gdl_st & 0x18u) == 0));
+}
+#define GDL_RAM_INLINE_LOAD(N, T) \
+static inline __attribute__((always_inline)) T gdl_ram_load##N(recomp_context *c, uint8_t *r, uint64_t a) { \
+    const uint32_t e = (uint32_t)a; T v; \
+    if (__builtin_expect(gdl_ram_direct(c, e, sizeof(T) - 1), 1)) __builtin_memcpy(&v, r + (e & UINT32_C(0x7FFFFF)), sizeof(T)); \
+    else v = gdl_load##N(c, r, a); \
+    return v; }
+#define GDL_RAM_INLINE_STORE(N, T) \
+static inline __attribute__((always_inline)) void gdl_ram_store##N(recomp_context *c, uint8_t *r, uint64_t a, uint64_t v) { \
+    const uint32_t e = (uint32_t)a; \
+    if (__builtin_expect(gdl_ram_direct(c, e, sizeof(T) - 1) & (c->llbit == 0), 1)) { const T x = (T)v; __builtin_memcpy(r + (e & UINT32_C(0x7FFFFF)), &x, sizeof(T)); } \
+    else gdl_store##N(c, r, a, v); }
+GDL_RAM_INLINE_LOAD(8, uint8_t)
+GDL_RAM_INLINE_LOAD(16, uint16_t)
+GDL_RAM_INLINE_LOAD(32, uint32_t)
+GDL_RAM_INLINE_LOAD(64, uint64_t)
+GDL_RAM_INLINE_STORE(8, uint8_t)
+GDL_RAM_INLINE_STORE(16, uint16_t)
+GDL_RAM_INLINE_STORE(32, uint32_t)
+GDL_RAM_INLINE_STORE(64, uint64_t)
+#undef GDL_RAM_INLINE_LOAD
+#undef GDL_RAM_INLINE_STORE
+#define gdl_load8(c,r,a) gdl_ram_load8((c),(r),(a))
+#define gdl_load16(c,r,a) gdl_ram_load16((c),(r),(a))
+#define gdl_load32(c,r,a) gdl_ram_load32((c),(r),(a))
+#define gdl_load64(c,r,a) gdl_ram_load64((c),(r),(a))
+#define gdl_store8(c,r,a,v) gdl_ram_store8((c),(r),(a),(v))
+#define gdl_store16(c,r,a,v) gdl_ram_store16((c),(r),(a),(v))
+#define gdl_store32(c,r,a,v) gdl_ram_store32((c),(r),(a),(v))
+#define gdl_store64(c,r,a,v) gdl_ram_store64((c),(r),(a),(v))
+#endif
 
 #define MUL_S(a,b) ((a)*(b))
 #define MUL_D(a,b) ((a)*(b))

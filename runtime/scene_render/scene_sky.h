@@ -313,7 +313,7 @@ public:
                 case 9: L(0.40f, 0.82f, 0.98f, 0.4f, 0.60f, 0.70f, 0.92f, 0.090f, 2, 1.50f, 11.0f, 1.0f); break;   // ice: polar sea, ice mountains
                 case 11: {                                                                                           // sky: the cloud sea goes on, distant cloud towers
                     const float depth = f.void_known ? std::max((floor_y - f.void_y) / ref, 0.5f) : 3.0f;
-                    L(1.00f, 1.00f, 1.04f, depth, 1.10f, 1.06f, 1.02f, 0.050f, 3, 0.60f, 16.0f, 0.0f); break;
+                    L(1.00f, 1.00f, 1.04f, depth, 1.10f, 1.06f, 1.02f, 0.050f, 3, 1.30f, 16.0f, 0.0f); break;
                 }
                 default: break;
             }

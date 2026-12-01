@@ -228,43 +228,6 @@ LONG_OK = {"dark_magic", "ethereal", "bells", "thunder", "lava", "braam", "magic
            "metal_mech", "gate", "wood_creak", "explosion", "rockfall", "dragon", "demon", "beast", "undead"}
 
 
-REALM_NAMES = {1: "castle", 2: "mountain", 3: "desert", 4: "forest", 5: "cathedral", 6: "hell", 7: "town",
-               8: "battlefield", 9: "ice", 10: "dream", 11: "sky", 12: "secret"}
-OGA_AMB = "opengameart/ambience/jc-sounds-nature-ambient-pack-vol-1/AMB_Nature_Pack_Vol_1_"
-AMBIENCE = [  # (realm, gain_db, files)
-    (1, -10, ["opengameart/ambience/loopable-dungeon-ambience/dungeon_ambient_1_0.ogg", "mixkit/ambience/damp-cavern-ambience.wav"]),
-    (1, -18, ["99sounds/water-sounds/99Sounds Water Sounds/WATRDrip_Fast Dripping Water 01_SLK_WATERSOUNDS.wav",
-              "bigsoundbank/cave_ambience_drips/cave-1-s2135.flac"]),
-    (1, -19, ["bigsoundbank/wind/wind-from-inside-1-s1714.flac"]),
-    (2, -11, ["sonniss/2026/344 Audio - Extreme Winds Vol. 1/WINDDsgn_EXT, Eye Of The Storm_344 Audio_Extreme Winds Vol 1.wav",
-              OGA_AMB + "Weather_Mountain_Peak.mp3"]),
-    (2, -20, ["bigsoundbank/wind/whistling-of-the-wind-2-s0155.wav"]),
-    (3, -11, [OGA_AMB + "Weather_Desert_Wind.mp3", "mixkit/ambience/desert-ambience.wav"]),
-    (3, -20, ["opengameart/superpowers-assets-sound-effects/sound effects/western-fps-2d/desert-ambience.ogg"]),
-    (4, -11, [OGA_AMB + "Forest_Enviroments_Spooky_Forest.mp3", "mixkit/ambience/scary-woods-at-night.wav",
-              OGA_AMB + "Forest_Enviroments_Forest_Night.mp3"]),
-    (4, -19, ["sonniss/2026/Epic Stock Media - Strange Game Ambient Loops 3/DSGNSynth_Dark Loop Mystic Forest Tonal Steady Synth_ESM_SGA3.wav"]),
-    (5, -12, ["bigsoundbank/wind/wind-from-inside-2-s1715.flac"]),
-    (5, -21, ["wikimedia/chant_choir/KevinMacLeod_-_Gregorian_Chant.ogg", "wikimedia/chant_choir/GloriaGregorianChant.ogg"]),
-    (5, -20, ["mixkit/cinematic/creepy-organ-drone.wav"]),
-    (6, -10, ["opengameart/ghost/horror-sound-effects-library/Ambience_Hell_00.wav",
-              "opengameart/ghost/horror-sound-effects-library/Ambience_Hell_01.wav",
-              "opengameart/ghost/horror-sound-effects-library/Ambience_Hell_02.wav"]),
-    (6, -16, ["mixkit/ambience/bubbling-volcano-lava.wav"]),
-    (6, -19, ["sonniss/2026/344 Audio - Haunting Ambiences Vol. 5/FIRECrkl_Fire Crackling, Popping, Witch's Cauldron_344 Audio_Haunting Ambiences Vol 5.wav"]),
-    (7, -12, ["bigsoundbank/wind/strong-wind-and-trees-1-s1450.flac", "bigsoundbank/night_forest_ambience/night-after-rain-s0621.wav"]),
-    (7, -22, ["sonniss/2026/Ivo Vicic - Church Bells/25 Church Bells, Far Distance, Rural Soundscape Distant, Hills Ridge, Spring 02.wav"]),
-    (8, -11, ["mixkit/ambience/evil-storm-atmosphere.wav"]),
-    (8, -18, ["sonniss/2026/344 Audio - Ghostly Presences Vol. 1/AMBDsgn_Evil Spell Ambience_344 Audio_Ghostly Presences.wav"]),
-    (9, -11, [OGA_AMB + "Weather_Winter_Wind.mp3", "archive_org/cold-winter-wind-sound-effect/Cold-winter-wind-sound-effect.mp3"]),
-    (9, -19, ["sonniss/2026/Alexander Kopeikin - 100 kHz Designed Ice/ice, movement, ice drift, ice field cracking up, initial, wide-001.wav"]),
-    (10, -12, ["sonniss/2026/Alexander Kopeikin - Emotion and Magic/magic, drone, tension, spellbound, evanescence-002.wav"]),
-    (10, -19, ["opengameart/ghost/ghostly-humming/ghostly_humming.ogg"]),
-    (11, -12, ["bigsoundbank/wind/whistling-of-the-wind-1-s0147.wav", "bigsoundbank/wind/wind-s0595.flac"]),
-    (11, -21, ["bigsoundbank/wind/masts-whistling-1-s2443.flac"]),
-    (12, -14, ["mixkit/ambience/cinematic-suspense-ambience.wav"]),
-    ("default", -14, ["opengameart/ambience/dark-ambient-1/dark_ambient.wav"]),
-]
 
 
 def words(entry):
@@ -419,16 +382,12 @@ def main():
             lines.append(f"{key} {mode} {gain} {pv} {opts} {quoted}")
         if used:
             designed.append((s, [f"{u} ({m})" for u, m in zip(used, [l[1] for l in layers if pools.get(l[0])])]))
-    lines += ["", "# Ambience beds per realm (in play only; 2.5 s crossfades): ambience REALM GAIN_DB [max=S] FILE..."]
-    lib = ROOT / "third_party/audio_library/sfx"
-    missing = []
-    for realm, gain, files in AMBIENCE:
-        ok = [f for f in files if (lib / f).exists()]
-        missing += [f for f in files if f not in ok]
-        if ok:
-            label = REALM_NAMES.get(realm, realm) if realm != "default" else "default"
-            lines.append(f"ambience {realm} {gain} max=24 " + " ".join(f'"../../../third_party/audio_library/sfx/{f}"' for f in ok)
-                         + f"  # {label}")
+    # Ambience: a soundscape per level (beds + positioned spots), designed in tools/audio/ambience/levels.py and
+    # calibrated to each level's loudness target by tools/audio/ambience/emit.py (docs/audio/AMBIENCE.md).
+    sys.path.insert(0, str(ROOT / "tools/audio/ambience"))
+    import emit as ambience_emit  # noqa: E402
+    amb_lines, missing = ambience_emit.ambience_lines()
+    lines += [""] + amb_lines
     if missing:
         print("MISSING AMBIENCE FILES:", *missing, sep="\n  ")
     MAP.parent.mkdir(parents=True, exist_ok=True)
@@ -442,8 +401,7 @@ def main():
         doc.append(f"### {name} ({len(files)})")
         doc += [f"- `{f['path'].split('/sfx/', 1)[-1]}` ({f['seconds']:.1f} s, {f['source']})" for f in files] or ["- (no match)"]
         doc.append("")
-    doc += ["## Ambience", "", "| realm | gain | beds |", "| --- | ---: | --- |"]
-    doc += [f"| {REALM_NAMES.get(r, r)} | {g} dB | {'; '.join(f.rsplit('/', 1)[-1] for f in fs)} |" for r, g, fs in AMBIENCE]
+    doc += ["## Ambience", "", "A soundscape per level: see `docs/audio/AMBIENCE.md` (tools/audio/ambience/levels.py).", ""]
     doc += ["", "## Designed sounds", "", "| sound | plays | layers |", "| --- | ---: | --- |"]
     doc += [f"| {s['bank']}/{s['name']} | {s['count']} | {', '.join(u)} |" for s, u in sorted(designed, key=lambda t: -t[0]['count'])]
     DOC.write_text("\n".join(doc) + "\n", encoding="utf-8", newline="\n")

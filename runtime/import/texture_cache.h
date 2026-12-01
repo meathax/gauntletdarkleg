@@ -113,16 +113,17 @@ inline bool decode_webp(const std::filesystem::path& file,uint32_t w,uint32_t h,
 inline bool replacement_key(const std::string& key,uint32_t w,uint32_t h,std::vector<uint8_t>& result,bool hud=false,uint32_t* scale=nullptr) {
     if(!(hud?hud_enabled:enabled).load()||!w||!h||w>256||h>256)return false;
 #if defined(_WIN32)||defined(GDL_TEXTURE_WEBP)
-    if(hud&&std::getenv("GDL_HUD_TEXTURE_TRACE"))std::fprintf(stderr,"HUD texture: %s %ux%u\n",key.c_str(),w,h);
+    static const bool trace=std::getenv("GDL_TEXTURE_TRACE")!=nullptr,hud_trace=std::getenv("GDL_HUD_TEXTURE_TRACE")!=nullptr;   // launch switches, read once
+    if(hud&&hud_trace)std::fprintf(stderr,"HUD texture: %s %ux%u\n",key.c_str(),w,h);
     const auto idx_ptr=index(hud);const Index& idx=*idx_ptr;
     if(idx.files.empty())return false;
     const auto found=idx.files.find(key);
-    if(found==idx.files.end()){if(hud)return false;++misses;if(std::getenv("GDL_TEXTURE_TRACE"))std::fprintf(stderr,"HD texture miss: %s %ux%u\n",key.c_str(),w,h);return false;}
+    if(found==idx.files.end()){if(hud)return false;++misses;if(trace)std::fprintf(stderr,"HD texture miss: %s %ux%u\n",key.c_str(),w,h);return false;}
     auto active=[&]{if((hud?hud_hits:hits).fetch_add(1)==0)std::fprintf(stderr,hud?"HD HUD textures active: %s\n":"HD world textures active: %s\n",idx.pack.string().c_str());return true;};
     if(found->second=='w'){
         uint32_t factor=4;
         if(decode_webp(idx.pack/(key+".webp"),w,h,hud&&scale,result,factor)){if(scale)*scale=factor;return active();}
-        if(std::getenv(hud?"GDL_HUD_TEXTURE_TRACE":"GDL_TEXTURE_TRACE"))std::fprintf(stderr,"HD texture webp rejected: %s %ux%u\n",key.c_str(),w,h);
+        if(hud?hud_trace:trace)std::fprintf(stderr,"HD texture webp rejected: %s %ux%u\n",key.c_str(),w,h);
         if(!hud)++misses;
         return false;
     }

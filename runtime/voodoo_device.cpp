@@ -339,7 +339,8 @@ struct VoodooDevice::Impl {
             gpu_scanout.width=info.width*live->scale();gpu_scanout.height=info.height*live->scale();
             gpu_scanout.sequence=info.sequence;gpu_scanout.bus_ticks=info.bus_ticks;
             gpu_scanout.refresh_attoseconds=info.refresh_attoseconds;
-            callbacks.frame(gpu_scanout);
+            if(callbacks.frame_owned)callbacks.frame_owned(gpu_scanout);   // may take the pixels (no copy)
+            else callbacks.frame(gpu_scanout);
         }
     }
     static inline std::atomic<Impl*> live_owner{nullptr};

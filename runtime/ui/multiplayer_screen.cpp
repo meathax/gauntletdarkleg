@@ -821,6 +821,8 @@ void MultiplayerScreen::draw_browser(float scale) {
     for (std::size_t i = 0; i < rooms.size(); ++i) {
         const auto &room = rooms[i];
         ImGui::PushID(room.id.c_str());
+        L::Hideable hide;   // a row cut by the table's edge is hidden whole (the edge fades)
+        hide.begin();
         const int id = nav(10 + int(i));
         const ImVec2 at = ImGui::GetCursorScreenPos();
         const ImRect r(at, ImVec2(at.x + ImGui::GetContentRegionAvail().x, at.y + row_h));
@@ -871,8 +873,15 @@ void MultiplayerScreen::draw_browser(float scale) {
                     IM_COL32(255, 240, 210, 255));
         }
         L::item("body", "room:" + room.id, r);
+        hide.end(r.Min.y, r.Max.y, "room:" + room.id);
         ImGui::PopID();
         if ((pressed || activated(id)) && joinable && idle) dispatch(Action::Join, room.id);
+    }
+    {   // More rows below / above: the edge fades instead of cutting a row.
+        const float sy = ImGui::GetScrollY(), smax = ImGui::GetScrollMaxY(), band = ui::px(28);
+        const ImU32 shade = IM_COL32(14, 10, 12, 240), clear = IM_COL32(14, 10, 12, 0);
+        if (smax - sy > 1.0f) rl->AddRectFilledMultiColor(ImVec2(inner.Min.x, inner.Max.y - band), inner.Max, clear, clear, shade, shade);
+        if (sy > 1.0f) rl->AddRectFilledMultiColor(inner.Min, ImVec2(inner.Max.x, inner.Min.y + band), shade, shade, clear, clear);
     }
     ImGui::EndChild();
 
@@ -998,7 +1007,7 @@ void MultiplayerScreen::draw_lobby(float scale) {
             const std::string initial(1, char(std::toupper(static_cast<unsigned char>(name[0]))));
             const float ipx = std::round(av * 1.05f);
             const ImVec2 ie = lettering->CalcTextSizeA(ipx, FLT_MAX, 0, initial.c_str());
-            L::title(list, "body", "initial:" + m->id, ImVec2(ac.x - ie.x * 0.5f, ac.y - ie.y * 0.52f), initial.c_str(), ipx, IM_COL32(250, 238, 214, 255));
+            L::title(list, "body", "cardline1:initial-" + m->id, ImVec2(ac.x - ie.x * 0.5f, ac.y - ie.y * 0.52f), initial.c_str(), ipx, IM_COL32(250, 238, 214, 255));
             // Name in the game's lettering, the hero under it, then Host / You.
             // Player names are typed by players: the UI font shows every character exactly (the lettering has no '_').
             const float npx = ui::size::kHeading - 6;
@@ -1007,7 +1016,7 @@ void MultiplayerScreen::draw_lobby(float scale) {
             const float name_w = r.Max.x - name_x - ui::px(12);
             const std::string shown = ui::fit_end(name, ui::Font::Semibold, npx, name_w);
             ImVec2 ne = ui::text_size(shown.c_str(), ui::Font::Semibold, npx);
-            L::text(list, "body", "name:" + m->id, ImVec2(narrow ? name_x : r.GetCenter().x - ne.x * 0.5f, name_y), shown, ui::Font::Semibold, npx, c.text, name_w);
+            L::text(list, "body", "cardtitle:name-" + m->id, ImVec2(narrow ? name_x : r.GetCenter().x - ne.x * 0.5f, name_y), shown, ui::Font::Semibold, npx, c.text, name_w);
             const char *hero = slot_hero(s);
             const float hw = text_width(hero, ui::Font::Regular, ui::size::kDetail);
             text_at(list, ImVec2(narrow ? name_x : r.GetCenter().x - hw * 0.5f, name_y + ne.y + ui::px(2)), hero, ui::Font::Regular, ui::size::kDetail, c.tertiary);
@@ -1025,7 +1034,7 @@ void MultiplayerScreen::draw_lobby(float scale) {
                 text_at(list, ImVec2(bx + ui::px(10), by + ui::px(3)), b.first, ui::Font::Semibold, ui::size::kSmall, b.second);
                 bx += bw + ui::px(8);
             }
-            L::item("body", "member:" + m->id, r);
+            L::item("body", "card:member-" + m->id, r);
         } else {
             // Open seat: a dark recess with a slowly breathing outline.
             const float pulse = 0.30f + 0.25f * (0.5f + 0.5f * std::sin(t * 2.0f + float(s)));

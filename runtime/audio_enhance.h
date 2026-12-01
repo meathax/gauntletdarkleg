@@ -65,6 +65,15 @@ struct AudioEnhanceStats {
     float peak_out = 0;
 };
 
+// The process-wide values one block reads (voice/narrator play counters from dcs_stems.h and the realm room). The
+// simulation thread snapshots them when it hands a block over, so the feeder thread that runs the chain sees exactly
+// the values the simulation thread would have read at that point (platform.cpp, audio_enhance_record.h).
+struct AudioEnhanceInputs {
+    uint64_t voice_plays = 0, narrator_plays = 0;
+    AudioRoom room = AudioRoom::Unknown;
+    static AudioEnhanceInputs current();   // the live values
+};
+
 // One instance per output stream; not thread-safe (the audio thread owns it).
 class AudioEnhancer {
 public:
@@ -86,6 +95,9 @@ public:
     // summed and take the common chain. With both stems null this is process().
     void process_stems(const float *in, const float *music, const float *voice, size_t frames, double source_rate_hz,
                        float gain_db, std::vector<float> &out);
+    // Same, with the process-wide inputs given explicitly instead of read live (identical result for equal inputs).
+    void process_stems(const float *in, const float *music, const float *voice, size_t frames, double source_rate_hz,
+                       float gain_db, const AudioEnhanceInputs &inputs, std::vector<float> &out);
     unsigned output_channels() const;
     // The stream rate of the output: the device rate with the high-quality
     // resampler, otherwise the (nominal) source rate and SDL resamples.

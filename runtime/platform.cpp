@@ -13,6 +13,7 @@
 #include "save_profile.h"
 #include "ui/achievements_screen.h"
 #include "ui/achievement_toasts.h"
+#include "ui/gold_hud.h"
 #include "ui_sounds.h"
 #include "attract_director.h"
 #include "platform.h"
@@ -74,6 +75,7 @@ void scene_source_set_title_camera(bool shown) GDL_OPTIONAL_STAGE;   // [title c
 #include <thread>
 #include <cstring>
 #include "audio_ring.h"
+#include "audio_enhance_record.h"
 #include <filesystem>
 #include <vector>
 #include <sstream>
@@ -212,7 +214,11 @@ struct Platform::Impl {
     std::chrono::steady_clock::time_point menu_opened_at{};
     bool sound_hooked=false;
     void refresh_join_context() {
-        if(!sound_hooked){sound_hooked=true;front.set_sound_hook([this](UiSound sound){ui_sounds.play(sound,settings.volume);});}
+        if(!sound_hooked){
+            sound_hooked=true;front.set_sound_hook([this](UiSound sound){ui_sounds.play(sound,settings.volume);});
+            // The pausing player's gold progress under the pause menu's choices (ui/gold_hud.h).
+            front.set_pause_extra([](ImDrawList *list,ImVec2 top,float width,float s,int player){return gold_hud::pause_card(list,top,width,s,player);});
+        }
         JoinContext context;
         // The title has no couch join any more (docs/save_game.md): players 2-4 join in the game, where they name themselves.
         context.enabled=false;
@@ -314,8 +320,14 @@ struct Platform::Impl {
             achievement_toasts::push(achievement_queue,d);
             ui_sounds.play(UiSound::Join1,settings.volume);
         }
+        if(gold_hud::take_chime())ui_sounds.play(UiSound::Join1,settings.volume);   // a Hoard rank-up banner
     }
     void draw_multiplayer_toasts() {
+        // Gold progress over the game (ui/gold_hud.h): the level-end bounty board, timed bounty cards, rank-up banners.
+        if(!(menu&&menu->is_open())&&!front.active()&&!screen) {
+            const auto* vp=ImGui::GetMainViewport();
+            gold_hud::draw(ImGui::GetForegroundDrawList(),vp->WorkPos,vp->WorkSize,settings.ui_scale,settings.aspect_mode=="original"||settings.widescreen,SDL_GetTicks());
+        }
         {
             const auto* vp=ImGui::GetMainViewport();
             achievement_toasts::draw(ImGui::GetForegroundDrawList(),vp->WorkPos,vp->WorkSize,settings.ui_scale,achievement_queue,SDL_GetTicks());
@@ -541,7 +553,9 @@ struct Platform::Impl {
     SDL_AudioStream *audio=nullptr;
     unsigned source_rate=0,source_channels=2;
     // Host-only enhancement chain (audio_enhance.h); used only while an option is on.
-    AudioEnhancer enhancer;std::vector<float> enhanced;
+    // Enhancement chain: owned by the audio feeder thread; the simulation thread only fills enhance_record
+    // (audio_enhance_record.h) and publishes it through audio_ring.
+    AudioEnhancer enhancer;std::vector<float> enhanced;std::vector<uint32_t> enhance_record;
     SDL_AudioFormat device_format=SDL_AUDIO_UNKNOWN;
     float applied_gain=-1.0f;
     bool audio_paused=false,audio_unavailable_warned=false;
@@ -965,7 +979,7 @@ struct Platform::Impl {
         }
         // GDL_PRESENT_REPORT_AT=seconds: an interim statistics report (to difference against the final one).
         if(report_at>0&&std::chrono::duration<double>(now-created).count()>=report_at){report_at=0;std::fprintf(stderr,"PRESENTER interim report%c%s",10,presenter_report().c_str());}
-        const bool wanted=(menu&&menu->is_open())||front.active()||front.transition_active()||settings.show_performance||(!focused&&!input_without_focus)||screen||!multiplayer_toasts.empty()||!achievement_queue.empty()||hero_overlay::select_wanted()||quality_plaque_active()||movies->active();
+        const bool wanted=(menu&&menu->is_open())||front.active()||front.transition_active()||settings.show_performance||(!focused&&!input_without_focus)||screen||!multiplayer_toasts.empty()||!achievement_queue.empty()||gold_hud::wanted(SDL_GetTicks())||hero_overlay::select_wanted()||quality_plaque_active()||movies->active();
         if(!wanted) {
             if(overlay_shown){presenter->set_overlay(nullptr);overlay_shown=false;}
             return;
@@ -1298,7 +1312,7 @@ struct Platform::Impl {
             front.set_game_ready((game_status.load(std::memory_order_relaxed)&Platform::StatusAttractReady)!=0);
             front.draw(settings.ui_scale);
             ImGui::Render();drawn=true;
-        }else if(settings.show_performance||(!focused&&!input_without_focus)||!multiplayer_toasts.empty()||!achievement_queue.empty()||hero_overlay::select_wanted()||quality_plaque_active()){
+        }else if(settings.show_performance||(!focused&&!input_without_focus)||!multiplayer_toasts.empty()||!achievement_queue.empty()||gold_hud::wanted(SDL_GetTicks())||hero_overlay::select_wanted()||quality_plaque_active()){
             const auto now=std::chrono::steady_clock::now();
             const double dt=std::chrono::duration<double>(now-metrics_time).count();
             if(dt>=.5){
@@ -1809,14 +1823,17 @@ void Platform::submit_audio(const float *stereo,size_t frames,unsigned source_ra
     const uint64_t bpf=uint64_t(channels)*4;
     if(source_rate<8000||source_rate>192000||frames>std::numeric_limits<int>::max()/bpf||
        !std::isfinite(frequency_ratio)||frequency_ratio<0.01f||frequency_ratio>100.0f)throw std::runtime_error("invalid audio buffer/rate");
+    uint32_t header[4]={uint32_t(frames),source_rate,channels,0};
+    std::memcpy(&header[3],&frequency_ratio,4);
+    push_audio_record(header,4,reinterpret_cast<const uint32_t*>(stereo),size_t(frames)*channels);
+}
+void Platform::push_audio_record(const uint32_t *header,size_t header_words,const uint32_t *payload,size_t payload_words) {
     if(impl->audio_failed.load(std::memory_order_acquire)){std::lock_guard lock(impl->audio_error_mutex);throw std::runtime_error(impl->audio_error);}
     if(!impl->audio_ring) {
         impl->audio_ring=std::make_unique<gdl::SpscWordRing>(size_t(1)<<21); // 8 MiB: over ten seconds of 48 kHz stereo
         impl->audio_feeder=std::thread([this]{audio_feeder_main();});
     }
-    uint32_t header[4]={uint32_t(frames),source_rate,channels,0};
-    std::memcpy(&header[3],&frequency_ratio,4);
-    if(!impl->audio_ring->push(header,4,reinterpret_cast<const uint32_t*>(stereo),size_t(frames)*channels))
+    if(!impl->audio_ring->push(header,header_words,payload,payload_words))
         throw std::runtime_error("host audio queue exceeded ten seconds; real-time scheduling is required");
 }
 void Platform::audio_feeder_main() {
@@ -1824,10 +1841,28 @@ void Platform::audio_feeder_main() {
     for(;;) {
         if(I.audio_ring->available()>=4) {
             I.audio_ring->peek(header,4);
-            const size_t words=size_t(header[0])*header[2];block.resize(words);
-            I.audio_ring->peek(reinterpret_cast<uint32_t*>(block.data()),words,4);I.audio_ring->pop(4+words);
-            float ratio;std::memcpy(&ratio,&header[3],4);
-            try{std::lock_guard lock(I.audio_feed_mutex);feed_audio(block.data(),header[0],header[1],ratio,header[2]);}
+            try{
+                if(header[2]==0) { // enhancement record: run the chain here, then feed its output
+                    uint32_t full[gdl::AudioEnhanceRecord::kHeaderWords];
+                    I.audio_ring->peek(full,gdl::AudioEnhanceRecord::kHeaderWords);
+                    const auto record=gdl::AudioEnhanceRecord::decode(full);
+                    const size_t words=record.payload_words();block.resize(words);
+                    I.audio_ring->peek(reinterpret_cast<uint32_t*>(block.data()),words,gdl::AudioEnhanceRecord::kHeaderWords);
+                    I.audio_ring->pop(gdl::AudioEnhanceRecord::kHeaderWords+words);
+                    record.run(I.enhancer,block.data(),I.enhanced);
+                    const unsigned channels=I.enhancer.output_channels();
+                    const size_t out_frames=I.enhanced.size()/channels;
+                    if(!out_frames)continue;
+                    std::lock_guard lock(I.audio_feed_mutex);
+                    if(I.enhancer.resamples())feed_audio(I.enhanced.data(),out_frames,I.enhancer.device_rate(),1.0f,channels);
+                    else feed_audio(I.enhanced.data(),out_frames,record.nominal_hz,record.frequency_ratio,channels);
+                    continue;
+                }
+                const size_t words=size_t(header[0])*header[2];block.resize(words);
+                I.audio_ring->peek(reinterpret_cast<uint32_t*>(block.data()),words,4);I.audio_ring->pop(4+words);
+                float ratio;std::memcpy(&ratio,&header[3],4);
+                std::lock_guard lock(I.audio_feed_mutex);feed_audio(block.data(),header[0],header[1],ratio,header[2]);
+            }
             catch(const std::exception &e){
                 {std::lock_guard lock(I.audio_error_mutex);I.audio_error=e.what();}
                 I.audio_failed.store(true,std::memory_order_release);return;
@@ -1980,21 +2015,28 @@ void Platform::submit_dcs_audio(const int16_t *samples,size_t frames,uint32_t nu
     }
     if(device_rate<8000||device_rate>192000)device_rate=48000;
     const unsigned dither=(format==SDL_AUDIO_S16LE||format==SDL_AUDIO_S16BE)?16u:0u;
-    impl->enhancer.configure(options,unsigned(device_rate),unsigned(std::max(device_channels,2)),dither);
-    auto stereo=host_pcm_to_stereo_unity(samples,frames,double(numerator)/denominator);
-    impl->enhanced.clear();
+    // This thread does the conversion (it mixes the combat contact voices and counts the input level) and snapshots
+    // every shared value the chain reads; the feeder thread runs the chain itself (resampler and effects) on that
+    // snapshot (audio_enhance_record.h), so the sound is bit-identical to running it here.
+    gdl::AudioEnhanceRecord record;
+    record.frames=uint32_t(frames);record.source_rate=double(numerator)/denominator;
+    if(!(record.source_rate>=8000&&record.source_rate<=192000))throw std::invalid_argument("audio source rate out of range");
+    if(frames>std::numeric_limits<uint32_t>::max()/8)throw std::runtime_error("invalid audio buffer/rate");
+    record.options=options;record.device_rate=unsigned(device_rate);record.device_channels=unsigned(std::max(device_channels,2));
+    record.dither=dither;record.nominal_hz=rate.nominal_hz;record.frequency_ratio=rate.frequency_ratio;
+    auto stereo=host_pcm_to_stereo_unity(samples,frames,record.source_rate);
+    std::vector<float> m,v;
     if(options.stems()&&(music||voice)) {
-        std::vector<float> m,v;
-        if(music&&options.music!=AudioEnhanceOptions::Music::Original)m=host_pcm_to_stereo_unity(music,frames,double(numerator)/denominator);
-        if(voice&&options.voice!=AudioEnhanceOptions::Voice::Original)v=host_pcm_to_stereo_unity(voice,frames,double(numerator)/denominator);
-        impl->enhancer.process_stems(stereo.data(),m.empty()?nullptr:m.data(),v.empty()?nullptr:v.data(),frames,
-                                     double(numerator)/denominator,host_output_gain_db(),impl->enhanced);
-    }else impl->enhancer.process(stereo.data(),frames,double(numerator)/denominator,host_output_gain_db(),impl->enhanced);
-    const unsigned channels=impl->enhancer.output_channels();
-    const size_t out_frames=impl->enhanced.size()/channels;
-    if(!out_frames)return;
-    if(impl->enhancer.resamples())submit_audio(impl->enhanced.data(),out_frames,impl->enhancer.device_rate(),1.0f,channels);
-    else submit_audio(impl->enhanced.data(),out_frames,rate.nominal_hz,rate.frequency_ratio,channels);
+        record.flags|=gdl::AudioEnhanceRecord::kStems;
+        if(music&&options.music!=AudioEnhanceOptions::Music::Original)m=host_pcm_to_stereo_unity(music,frames,record.source_rate);
+        if(voice&&options.voice!=AudioEnhanceOptions::Voice::Original)v=host_pcm_to_stereo_unity(voice,frames,record.source_rate);
+        if(!m.empty())record.flags|=gdl::AudioEnhanceRecord::kMusic;
+        if(!v.empty())record.flags|=gdl::AudioEnhanceRecord::kVoice;
+    }
+    record.gain_db=host_output_gain_db();
+    record.inputs=gdl::AudioEnhanceInputs::current();
+    record.encode(stereo.data(),m.data(),v.data(),impl->enhance_record);
+    push_audio_record(impl->enhance_record.data(),impl->enhance_record.size(),nullptr,0);
 }
 void Platform::set_title_music(std::vector<int16_t> pcm,unsigned rate,float normal) {
     if(pcm.size()<4||rate<8000)return;

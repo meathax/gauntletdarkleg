@@ -17,6 +17,7 @@
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <thread>
 #include <unordered_map>
@@ -35,6 +36,7 @@ constexpr float kPi = 3.14159265f;
 
 // Guest addresses (docs/game_state_map.md, src/audio/game_sound.h, src/audio/dcs_service_send.h).
 constexpr uint32_t kCamIndex = 0x8021CF04u, kCamBase = 0x8022C290u, kCamStride = 0x140u;
+constexpr uint32_t kLevelId = 0x8021CBE8u;  // realm << 8 | level index (docs/game_state_map.md)
 constexpr uint32_t kGsLoading = 0x8021CDD0u, kGsDcsStatus = 0x801540C4u, kDcsState = 0x8020E24Cu;
 
 struct GuestRam {
@@ -68,17 +70,82 @@ struct Rule {
 };
 
 // Looping ambience bed (sound map "ambience REALM ..."): plays while that realm is in play, crossfaded in and out.
+// A bed from a version 2 pack stays compressed: `ogg` holds its Ogg Vorbis stream (stereo, kRate, the first `nframes`
+// frames are the loop) and a playing bed decodes it as it goes (BedStream), so only the playing beds cost decoder
+// memory instead of every bed costing its whole PCM. Beds from a map or a version 1 pack are PCM.
 struct BedClip {
-    std::vector<int16_t> pcm;  // stereo, loop-crossfaded at load, at SoundEngine::kRate
-    size_t frames() const { return pcm.size() / 2; }
+    mutable std::vector<int16_t> pcm;  // stereo, loop-crossfaded, at SoundEngine::kRate (filled on demand for tools)
+    std::shared_ptr<const std::string> ogg;
+    size_t nframes = 0;
+    size_t frames() const { return ogg ? nframes : pcm.size() / 2; }
+    bool streamed() const { return ogg && pcm.empty(); }
+    const std::vector<int16_t> &decoded() const;  // the PCM, decoding a streamed clip once (pack tools, tests)
 };
+// Sequential decoder for one playing streamed bed. Logical frame L (0 = where the bed entered) is clip frame
+// (start + L) mod nframes; the last kRing decoded frames are kept, enough for any mix block.
+class BedStream {
+public:
+    static constexpr size_t kRing = 16384;
+    BedStream(const BedClip &c, size_t start) : n_(std::max<size_t>(1, c.nframes)), pos_(start % std::max<size_t>(1, c.nframes)) {
+        int err = 0;
+        v_ = stb_vorbis_open_memory(reinterpret_cast<const unsigned char *>(c.ogg->data()), int(c.ogg->size()), &err, nullptr);
+        if (v_ && pos_ && !stb_vorbis_seek(v_, unsigned(pos_))) { stb_vorbis_seek_start(v_); pos_ = 0; }
+        ring_.assign(kRing * 2, 0);
+    }
+    ~BedStream() { if (v_) stb_vorbis_close(v_); }
+    BedStream(const BedStream &) = delete;
+    BedStream &operator=(const BedStream &) = delete;
+    // Decodes until logical frame L is available; returns its two samples.
+    const int16_t *frame(uint64_t L) {
+        while (decoded_ <= L) fill();
+        return &ring_[size_t(L % kRing) * 2];
+    }
+private:
+    void fill() {
+        int16_t tmp[2048 * 2];
+        const size_t want = std::min<size_t>(2048, n_ - pos_);
+        size_t got = 0;
+        if (v_) got = size_t(std::max(0, stb_vorbis_get_samples_short_interleaved(v_, 2, tmp, int(want * 2))));
+        if (got == 0) { std::fill(tmp, tmp + want * 2, int16_t(0)); got = want; }  // damaged stream: silence, keep time
+        for (size_t f = 0; f < got; ++f) {
+            const size_t k = size_t((decoded_ + f) % kRing) * 2;
+            ring_[k] = tmp[f * 2]; ring_[k + 1] = tmp[f * 2 + 1];
+        }
+        decoded_ += got;
+        pos_ += got;
+        if (pos_ >= n_) { pos_ = 0; if (v_) stb_vorbis_seek_start(v_); }  // loop point (the clip is loop-crossfaded)
+    }
+    stb_vorbis *v_ = nullptr;
+    size_t n_, pos_;
+    uint64_t decoded_ = 0;
+    std::vector<int16_t> ring_;
+};
+const std::vector<int16_t> &BedClip::decoded() const {
+    if (!streamed()) return pcm;
+    std::vector<int16_t> out(nframes * 2, 0);
+    BedStream s(*this, 0);
+    for (size_t f = 0; f < nframes; ++f) { const int16_t *x = s.frame(f); out[f * 2] = x[0]; out[f * 2 + 1] = x[1]; }
+    pcm.swap(out);
+    return pcm;
+}
+// Ambience scope (beds and spots): REALM 0..255, kLevelScope | level id (0x8021CBE8, realm << 8 | index) for one
+// level, or -2 = default. The most specific scope with entries wins: level, then realm, then default.
+constexpr int kLevelScope = 0x10000;
 struct Bed {
-    int realm = -1;  // -2 = default (any realm without beds of its own)
+    int realm = -1;  // scope (see kLevelScope); -2 = default
     float gain = 1.f;
     std::vector<int> clips;
     int current = -1;
     double pos = 0;
     float level = 0;
+    std::shared_ptr<BedStream> stream;  // streamed clip: its decoder; pos is then the logical frame (BedStream)
+};
+// Ambience spot (sound map "ambspot ..."): a rule (bank AMBSPOT) whose one-shots play at random points around the
+// listener every MIN..MAX seconds while its scope is in play. Parameters travel in the rule name, so packs keep them.
+struct Spot {
+    int scope = -1, rule = -1;
+    float min_s = 5, max_s = 15, near_d = 10, far_d = 40;
+    double wait = -1;  // seconds until the next one-shot; < 0 = inactive
 };
 
 struct Voice {
@@ -179,7 +246,7 @@ void condition(std::vector<float> &pcm, unsigned ch, float max_seconds, bool tru
 }
 
 // Makes a stereo bed loopable: the last `fade` frames are crossfaded (equal power) into the start and dropped.
-// The whole bed is normalised to -20 dBFS RMS (peak at most -1 dBFS) so beds sit by their map gain alone.
+// The whole bed is normalised to -20 dBFS RMS (transients soft-limited below -1 dBFS) so beds sit by their map gain alone.
 bool make_bed(const std::vector<float> &stereo, std::vector<int16_t> &out) {
     const size_t n = stereo.size() / 2;
     const size_t fade = std::min<size_t>(SoundEngine::kRate * 2, n / 4);
@@ -190,7 +257,13 @@ bool make_bed(const std::vector<float> &stereo, std::vector<int16_t> &out) {
     double acc = 0;
     for (float v : stereo) acc += double(v) * v;
     const double rms = std::sqrt(acc / double(stereo.size()));
-    const float g = std::min(float(0.1 / std::max(rms, 1e-7)), 0.8913f / peak);
+    // Every bed reaches -20 dBFS RMS, so the alternatives of one bed line play at the same level; the rare transient
+    // that would then pass 0.7 is soft-limited (tanh knee, ceiling -1 dBFS) instead of turning the whole bed down.
+    const float g = float(0.1 / std::max(rms, 1e-7));
+    auto limit = [](float v) {
+        const float a = std::fabs(v);
+        return a <= .7f ? v : std::copysign(.7f + .1913f * std::tanh((a - .7f) / .1913f), v);
+    };
     const size_t body = n - fade;
     out.resize(body * 2);
     for (size_t f = 0; f < body; ++f)
@@ -200,8 +273,19 @@ bool make_bed(const std::vector<float> &stereo, std::vector<int16_t> &out) {
                 const float t = float(f) / float(fade);
                 v = v * std::sin(t * kPi / 2) + stereo[(body + f) * 2 + c] * std::cos(t * kPi / 2);
             }
-            out[f * 2 + c] = int16_t(std::clamp(v * g, -1.f, 1.f) * 32767.f);
+            out[f * 2 + c] = int16_t(std::clamp(limit(v * g), -1.f, 1.f) * 32767.f);
         }
+    return true;
+}
+
+// Ambience scope token: REALM (0..255), L<level id> (L0x201 = mountain level 1) or default.
+bool parse_scope(const std::string &t, int &scope) {
+    if (t == "default") { scope = -2; return true; }
+    const bool level = !t.empty() && (t[0] == 'L' || t[0] == 'l');
+    char *e = nullptr;
+    const long v = std::strtol(t.c_str() + (level ? 1 : 0), &e, 0);
+    if (!e || *e || e == t.c_str() + (level ? 1 : 0) || v < 0 || v > (level ? 0xFFFF : 255)) return false;
+    scope = level ? int(kLevelScope | v) : int(v);
     return true;
 }
 
@@ -216,6 +300,9 @@ struct SoundEngine::Impl {
     std::vector<BedClip> bed_clips;
     std::vector<Bed> beds;
     int ambience_realm = -1;  // realm whose beds play (-1: none, outside play)
+    int ambience_level = -1;  // level id (0x8021CBE8) while in play
+    std::vector<Spot> spots;
+    double spot_clock = 0;    // seconds of mixed audio (spot retrigger clock)
     float master = 1.f;
     float listener[3] = {0, 0, 0};
     float yaw = 0;
@@ -307,8 +394,51 @@ struct SoundEngine::Impl {
         st.rules = unsigned(rules.size());
         st.clips = unsigned(clips.size());
         for (const auto &x : clips) st.clip_bytes += x.pcm.size() * sizeof(int16_t);
-        for (const auto &x : bed_clips) st.clip_bytes += x.pcm.size() * sizeof(int16_t);
+        for (const auto &x : bed_clips) st.clip_bytes += x.streamed() ? x.ogg->size() : x.pcm.size() * sizeof(int16_t);
         st.beds = unsigned(beds.size());
+        spots.clear();
+        for (size_t i = 0; i < rules.size(); ++i) {
+            if (rules[i].bank != "AMBSPOT") continue;
+            Spot sp;
+            sp.rule = int(i);
+            if (std::sscanf(rules[i].name.c_str(), "S%d_%f_%f_%f_%f", &sp.scope, &sp.min_s, &sp.max_s, &sp.near_d, &sp.far_d) == 5 &&
+                sp.min_s > 0 && sp.max_s >= sp.min_s && sp.far_d >= sp.near_d)
+                spots.push_back(sp);
+        }
+    }
+
+    // The scope that plays for the current level: its own entries, else its realm's, else the default (-2).
+    template <class V, class Get> int active_scope(const V &v, Get get) const {
+        if (ambience_realm < 0) return -1;
+        bool realm = false, def = false;
+        for (const auto &x : v) {
+            const int s = get(x);
+            if (ambience_level >= 0 && s == (kLevelScope | ambience_level)) return s;
+            realm |= s == ambience_realm;
+            def |= s == -2;
+        }
+        return realm ? ambience_realm : def ? -2 : -1;
+    }
+
+    void run_spots(size_t frames) {
+        const double dt = double(frames) / mix_rate;
+        spot_clock += dt;
+        const int scope = active_scope(spots, [](const Spot &s) { return s.scope; });
+        for (auto &s : spots) {
+            if (s.scope != scope || scope == -1) { s.wait = -1; continue; }
+            if (s.wait < 0) { s.wait = s.min_s * .3 + double(rand01()) * s.max_s; continue; }  // entering: stagger
+            s.wait -= dt;
+            if (s.wait > 0) continue;
+            s.wait = s.min_s + double(rand01()) * (s.max_s - s.min_s);
+            SoundEvent e{};
+            const float a = rand01() * 2.f * kPi, dist = s.near_d + rand01() * (s.far_d - s.near_d);
+            e.has_pos = true;
+            e.pos[0] = listener[0] + std::cos(a) * dist;
+            e.pos[1] = listener[1] + (rand01() - .5f) * 4.f;
+            e.pos[2] = listener[2] + std::sin(a) * dist;
+            e.game_time = float(spot_clock);
+            start(s.rule, e);
+        }
     }
 
     void spatialise(const Voice &v, float &gl, float &gr, float &lp) const {
@@ -472,16 +602,34 @@ bool SoundEngine::load_map(const std::string &path, std::string &error, std::vec
             master = std::pow(10.f, std::strtof(tok[1].c_str(), nullptr) / 20.f);
             continue;
         }
-        if (tok[0] == "ambience") {  // ambience REALM|default GAIN_DB [max=S] FILE [FILE ...]
+        if (tok[0] == "ambspot") {  // ambspot SCOPE GAIN_DB MIN_S MAX_S NEAR FAR [pitch=P] [max=S] FILE [FILE ...]
+            if (tok.size() < 8) return fail("expected ambspot SCOPE GAIN_DB MIN_S MAX_S NEAR FAR [pitch=P] [max=S] FILE [FILE...]");
+            int scope = 0;
+            if (!parse_scope(tok[1], scope)) return fail("bad SCOPE (REALM 0..255, L<level id> or default)");
+            float v[5];
+            for (int i = 0; i < 5; ++i) {
+                char *e = nullptr;
+                v[i] = std::strtof(tok[size_t(2 + i)].c_str(), &e);
+                if (!e || *e || !std::isfinite(v[i])) return fail("bad number " + tok[size_t(2 + i)]);
+            }
+            if (v[1] < .5f || v[2] < v[1] || v[3] < 0 || v[4] < v[3]) return fail("ambspot needs 0.5 <= MIN <= MAX and 0 <= NEAR <= FAR");
+            char name[96];
+            std::snprintf(name, sizeof name, "AMBSPOT/S%d_%g_%g_%g_%g_%d", scope, double(v[1]), double(v[2]), double(v[3]), double(v[4]), lineno);
+            // Rewritten as an ordinary spatial layer rule: KEY layer GAIN pitch FILE... (max default 12 s).
+            std::vector<std::string> rt = {name, "layer", tok[2], "0.04"};
+            bool has_max = false;
+            for (size_t i = 7; i < tok.size(); ++i) {
+                if (tok[i].rfind("pitch=", 0) == 0) { rt[3] = tok[i].substr(6); continue; }
+                has_max |= tok[i].rfind("max=", 0) == 0;
+                rt.push_back(tok[i]);
+            }
+            if (!has_max) rt.insert(rt.begin() + 4, "max=12");
+            tok.swap(rt);
+        } else if (tok[0] == "ambience") {  // ambience REALM|default GAIN_DB [max=S] FILE [FILE ...]
             if (tok.size() < 4) return fail("expected ambience REALM|default GAIN_DB [max=S] FILE [FILE...]");
             Bed b;
             char *e = nullptr;
-            if (tok[1] == "default") b.realm = -2;
-            else {
-                const long v = std::strtol(tok[1].c_str(), &e, 0);
-                if (!e || *e || v < 0 || v > 255) return fail("bad REALM");
-                b.realm = int(v);
-            }
+            if (!parse_scope(tok[1], b.realm)) return fail("bad REALM (REALM 0..255, L<level id> or default)");
             const float db = std::strtof(tok[2].c_str(), &e);
             if (!e || *e || !std::isfinite(db)) return fail("bad GAIN_DB");
             b.gain = std::pow(10.f, db / 20.f);
@@ -493,6 +641,9 @@ bool SoundEngine::load_map(const std::string &path, std::string &error, std::vec
                     continue;
                 }
                 const std::string file = utf8_string(base / utf8_path(tok[i]));
+                // A file several beds share (palettes reused across levels) is decoded and stored once.
+                const std::string bed_key = "bed|" + file + "|" + std::to_string(max_s);
+                if (auto it = clip_by_key.find(bed_key); it != clip_by_key.end()) { b.clips.push_back(it->second); continue; }
                 DecodedAudio a;
                 std::string why;
                 if (!decode_audio_file(file, a, why, kRate, 2, uint64_t(max_s * kRate))) {
@@ -506,6 +657,7 @@ bool SoundEngine::load_map(const std::string &path, std::string &error, std::vec
                 }
                 bed_clips.push_back(std::move(c));
                 b.clips.push_back(int(bed_clips.size()) - 1);
+                clip_by_key[bed_key] = b.clips.back();
             }
             if (b.clips.empty()) {
                 if (warnings) warnings->push_back("ambience " + tok[1] + ": no playable file, bed dropped");
@@ -666,6 +818,23 @@ struct Reader {
         if (!in.read(j.ogg.data(), bytes)) { ok = false; return; }
         jobs->push_back(std::move(j));
     }
+    // Version 2 bed clip: kept as its Ogg stream. Checked here (opens, stereo at kRate, long enough) so a bad stream
+    // fails the load instead of playing silence.
+    void bed(BedClip &c) {
+        const uint32_t n = get<uint32_t>(), bytes = get<uint32_t>();
+        if (!ok || n < 4 || n % 2 || n > (1u << 28) || bytes > (1u << 28)) { ok = false; return; }
+        auto ogg = std::make_shared<std::string>(bytes, char(0));
+        if (!in.read(ogg->data(), bytes)) { ok = false; return; }
+        int err = 0;
+        stb_vorbis *v = stb_vorbis_open_memory(reinterpret_cast<const unsigned char *>(ogg->data()), int(bytes), &err, nullptr);
+        if (!v) { ok = false; return; }
+        const stb_vorbis_info info = stb_vorbis_get_info(v);
+        const unsigned total = stb_vorbis_stream_length_in_samples(v);
+        stb_vorbis_close(v);
+        if (info.channels != 2 || info.sample_rate != SoundEngine::kRate || total < n / 2) { ok = false; return; }
+        c.ogg = std::move(ogg);
+        c.nframes = n / 2;
+    }
 };
 }  // namespace
 
@@ -689,7 +858,7 @@ bool SoundEngine::save_pack(const std::string &path, std::string &error) const {
     w.u32(uint32_t(d.beds.size()));
     for (const auto &b : d.beds) { w.i32(b.realm); w.f32(b.gain); w.ids(b.clips); }
     w.u32(uint32_t(d.bed_clips.size()));
-    for (const auto &c : d.bed_clips) w.pcm(c.pcm);
+    for (const auto &c : d.bed_clips) w.pcm(c.decoded());
     o.write("END1", 4);
     o.close();
     if (!o) { error = "write failed: " + path; return false; }
@@ -741,7 +910,12 @@ bool SoundEngine::load_pack(const std::string &path, std::string &error) {
     const uint32_t nbed_clips = r.get<uint32_t>();
     std::vector<BedClip> bed_clips(r.ok && nbed_clips <= 4096 ? nbed_clips : 0);
     if (nbed_clips > 4096) r.ok = false;
-    for (auto &c : bed_clips) { if (!r.ok) break; r.pcm(c.pcm, 2); if (c.pcm.size() < 4 || c.pcm.size() % 2) r.ok = false; }
+    for (auto &c : bed_clips) {
+        if (!r.ok) break;
+        if (r.version == 2) { r.bed(c); continue; }  // stays compressed, streamed while it plays
+        r.pcm(c.pcm, 2);
+        if (c.pcm.size() < 4 || c.pcm.size() % 2) r.ok = false;
+    }
     for (const auto &b : beds) for (int id : b.clips) if (id < 0 || uint32_t(id) >= nbed_clips) r.ok = false;
     char end[4] = {};
     if (!r.ok || !in.read(end, 4) || std::memcmp(end, "END1", 4) != 0) { error = "corrupt or truncated sound pack: " + path; return false; }
@@ -756,7 +930,7 @@ std::vector<SoundEngine::ClipAudio> SoundEngine::clip_audio() const {
     std::lock_guard<std::mutex> lock(d.m);
     std::vector<ClipAudio> out;
     for (const auto &c : d.clips) out.push_back({c.channels, false, &c.pcm});
-    for (const auto &c : d.bed_clips) out.push_back({2u, true, &c.pcm});
+    for (const auto &c : d.bed_clips) out.push_back({2u, true, &c.decoded()});
     return out;
 }
 
@@ -859,8 +1033,11 @@ void SoundEngine::update(const uint8_t *ram, size_t size) {
     // Ambience follows the realm while in play; outside play (menus, map, loading) the beds fade out.
     const bool in_play = r.u32(sound_tap::kGameState) == 0x400Fu && r.u32(kGsLoading) == 0;
     const uint32_t realm = r.u32(sound_tap::kRealm);
+    const uint32_t level_id = r.u32(kLevelId);
     d.ambience_realm = in_play && realm < 256 ? int(realm) : -1;
+    d.ambience_level = d.ambience_realm >= 0 && level_id < 0x10000u ? int(level_id) : -1;
     d.st.ambience_realm = d.ambience_realm;
+    d.st.ambience_level = d.ambience_level;
     // Arm only in play, with no bank load, the board ready and not in monitor (download) mode.
     d.armed = d.any_replace && r.u32(sound_tap::kGameState) == 0x400Fu && r.u32(kGsLoading) == 0 &&
               int32_t(r.u32(kGsDcsStatus)) >= 0 && r.u32(kDcsState) != 4;
@@ -881,19 +1058,35 @@ void SoundEngine::mix(float *stereo, size_t frames, double rate) {
     d.verb_tail -= std::min(d.verb_tail, frames);
     d.bus.assign(frames * 2, 0.f);
     {
-        const bool own = std::any_of(d.beds.begin(), d.beds.end(), [&](const Bed &b) { return b.realm == d.ambience_realm; });
+        const int scope = d.active_scope(d.beds, [](const Bed &b) { return b.realm; });
         const float ramp = float(1.0 / (2.5 * d.mix_rate));  // 2.5 s fade in and out
         const double step = double(kRate) / d.mix_rate;
         for (auto &b : d.beds) {
-            const bool on = d.ambience_realm >= 0 && (b.realm == d.ambience_realm || (b.realm == -2 && !own));
+            const bool on = scope != -1 && b.realm == scope;
             const float target = on ? 1.f : 0.f;
-            if (b.level <= 0.f && target <= 0.f) { b.current = -1; continue; }
+            if (b.level <= 0.f && target <= 0.f) { b.current = -1; b.stream.reset(); continue; }
             if (b.current < 0) {  // entering: a random clip from a random point
                 b.current = b.clips[size_t(d.rand01() * float(b.clips.size())) % b.clips.size()];
                 b.pos = double(d.rand01()) * double(d.bed_clips[size_t(b.current)].frames());
+                const BedClip &e = d.bed_clips[size_t(b.current)];
+                if (e.streamed()) { b.stream = std::make_shared<BedStream>(e, size_t(b.pos)); b.pos -= std::floor(b.pos); }
             }
             const BedClip &c = d.bed_clips[size_t(b.current)];
             const size_t n = c.frames();
+            if (b.stream) {  // streamed: pos is the logical frame since entry and only grows
+                for (size_t f = 0; f < frames; ++f) {
+                    b.level = target > b.level ? std::min(target, b.level + ramp) : std::max(target, b.level - ramp);
+                    const uint64_t i = uint64_t(b.pos);
+                    const float t = float(b.pos - double(i)), g = b.gain * b.level * (1.f / 32767.f);
+                    const int16_t *x0 = b.stream->frame(i);
+                    const float l0 = float(x0[0]), r0 = float(x0[1]);
+                    const int16_t *x1 = b.stream->frame(i + 1);
+                    d.bus[2 * f] += g * (l0 * (1 - t) + float(x1[0]) * t);
+                    d.bus[2 * f + 1] += g * (r0 * (1 - t) + float(x1[1]) * t);
+                    b.pos += step;
+                }
+                continue;
+            }
             for (size_t f = 0; f < frames; ++f) {
                 b.level = target > b.level ? std::min(target, b.level + ramp) : std::max(target, b.level - ramp);
                 const size_t i = size_t(b.pos), j = (i + 1) % n;
@@ -905,6 +1098,7 @@ void SoundEngine::mix(float *stereo, size_t frames, double rate) {
             }
         }
     }
+    if (!d.spots.empty()) d.run_spots(frames);
     const float inv = 1.f / float(frames);
     d.send.assign(frames, 0.f);
     for (auto &v : d.voices) {
@@ -1022,13 +1216,13 @@ void write_stats(const SoundEngineStats &s) {
     std::fprintf(file,
                  "polls %u rules %u clips %u clip_mb %.1f events %llu matched %llu started %llu retrigger_skips %llu "
                  "chance_skips %llu stolen %llu voices %u armed %d suppressed_indices %u dcs_plays %llu "
-                 "dcs_suppressed %llu dcs_unsynced %llu beds %u ambience_realm %d boss_cues %llu\n",
+                 "dcs_suppressed %llu dcs_unsynced %llu beds %u ambience_realm %d ambience_level 0x%X boss_cues %llu\n",
                  polls, s.rules, s.clips, double(s.clip_bytes) / 1048576.0, (unsigned long long)s.events,
                  (unsigned long long)s.matched, (unsigned long long)s.started, (unsigned long long)s.skipped_retrigger,
                  (unsigned long long)s.skipped_chance, (unsigned long long)s.stolen, s.voices, int(s.armed),
                  s.suppressed_indices, (unsigned long long)dcs_suppression.plays.load(),
                  (unsigned long long)dcs_suppression.suppressed.load(), (unsigned long long)dcs_suppression.unsynced.load(),
-                 s.beds, s.ambience_realm, (unsigned long long)s.boss_cues);
+                 s.beds, s.ambience_realm, unsigned(s.ambience_level), (unsigned long long)s.boss_cues);
     std::fflush(file);
 }
 

@@ -44,12 +44,25 @@ inline bool cpu_frames_requested() {
 // Single latest immutable frame, never an unbounded producer/consumer queue.
 class FrameStore {
 public:
+    // Copies width*height pixels (rgba == nullptr: a GPU-resident frame without pixels).
+    // Single producer thread for publish and publish_swap.
     void publish(const uint32_t *rgba,uint32_t width,uint32_t height,
+        uint64_t sequence,uint64_t bus_ticks,uint64_t refresh_attoseconds);
+    // The same frame as publish(rgba.empty()?nullptr:rgba.data(),...), without the copy: the pixels are
+    // taken by swapping vectors. On return rgba holds a buffer for the producer to reuse (the pixels of a
+    // retired frame no consumer holds any more, or an empty vector); its contents are unspecified.
+    // A non-empty rgba must hold at least width*height pixels; only the first width*height are kept.
+    void publish_swap(std::vector<uint32_t> &rgba,uint32_t width,uint32_t height,
         uint64_t sequence,uint64_t bus_ticks,uint64_t refresh_attoseconds);
     std::shared_ptr<const VideoFrame> latest() const;
     bool save_last(const std::string &ppm_path,const OutputPathGuard *plan=nullptr) const;
 private:
+    std::shared_ptr<VideoFrame> make_frame(uint32_t width,uint32_t height,uint64_t sequence,uint64_t bus_ticks,uint64_t refresh_attoseconds) const;
+    void replace(std::shared_ptr<VideoFrame> frame);
     std::shared_ptr<const VideoFrame> latest_;
+    // Pixel storage of a retired frame nobody references (producer thread only): reused by the next
+    // publish, so a frame per scanout does not allocate (and page-fault) a new buffer every time.
+    std::vector<uint32_t> spare_;
 };
 // Optional diagnostic, owned by the simulation producer until it has stopped.
 // Keeps the first and each 300th observed scanout, without copying its pixels.

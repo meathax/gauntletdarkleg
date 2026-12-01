@@ -392,6 +392,8 @@ bool assign_setting(PcSettings &s,const std::string &key,const std::string &valu
         s.ray_traced_lighting="ultra";s.ray_traced_gi="high";
     }
     else if(key=="ray_traced_gi"&&value=="ultra")s.ray_traced_gi="high";
+    // Health got cheaper (docs/gold_economy.md): files still holding the former default 0.5 take the new 0.2.
+    else if(key=="health_gold_cost"&&value=="0.5")s.health_gold_cost=0.2f;
     // "extreme" was accepted by earlier files and --set, but the renderer's level parser
     // (gdl::rt::parse_level) has no such tier and read it as off. Ultra is the strongest tier.
     else if(key=="ray_traced_lighting"&&value=="extreme")s.ray_traced_lighting="ultra";
@@ -915,7 +917,7 @@ const std::vector<SettingInfo> &setting_catalog() {
         {"joystick_mode","Controls","Arcade stick type","8way, 49way","8way",S::Live,"a change made while the game runs applies at the next start",true},
         {"console_saves","Play style","Save progress automatically","0, 1","1",S::Live,"heroes in a level are saved with the game's own commit (PassportPlayerCommit) every minute, when the pause menu opens and when the window closes; the save files are written within 2 s of a change (docs/console_play.md)"},
         {"free_play","Play style","Free play","0, 1","1",S::Live,"holds the I/O ASIC free-play bit (0x8020E214 bit 0): starting, joining and continuing need no coins; off: the operator's pricing (coins); local play only"},
-        {"health_gold_cost","Play style","Health cost in gold","0-4 gold per health point","0.5",S::Live,"free play only: buying health and continuing cost this much gold per health point of one purchase (operator option, 300-1000 health); a top-up needs the full price; a continue with the price comes back at full health, without it free at half health; 0: free"},
+        {"health_gold_cost","Play style","Health cost in gold","0-4 gold per health point","0.2",S::Live,"free play only: buying health and continuing cost this much gold per health point of one purchase (operator option, 300-1000 health); a top-up needs the full price; a continue with the price comes back at full health, without it free at half health; 0: free"},
         {"boss_pace","Play style","Boss pace","arcade, balanced, fast","balanced",S::Live,"damage factor of each hero against bosses by heroes in play (table 0x801570B8, CritterHurt): arcade 1/0.5/0.3/0.2 for 1-4 players, balanced 2/0.9/0.55/0.4, fast 3/1.25/0.75/0.55; local play only (runtime/boss_pace.h)"},
         {"continue_countdown","Play style","Continue countdown","0, 1","0",S::Live,"off: the continue offer does not time out; Fight, Magic or Turbo still count it down to give up"},
         {"start_opens_pause","Controls","Controller Start opens the pause menu","0, 1","1",S::Live,"on: a controller's Start pauses and A presses the arcade START only while that player is not in play (joining, continue); off: Start is the arcade START"},

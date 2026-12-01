@@ -1,6 +1,6 @@
 """Profile-guided build of gdl_port (Clang IR PGO + ThinLTO).
 
-  python -I tools/pgo/build_pgo.py --out build/pgo [--generated-dir recomp/generated_agent_cpu5]
+  python -I tools/pgo/build_pgo.py --out build/pgo [--generated-dir recomp/generated_agent_cpu6]
                                    [--jobs 12] [--reuse-profile] [--no-gate]
 
 Steps, all inside --out (nothing else in the tree is written):
@@ -98,7 +98,7 @@ def replay(exe, out, extra_env=None, gate=True):
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--out", required=True)
-    p.add_argument("--generated-dir", default=str(ROOT / "recomp/generated_agent_cpu5"))
+    p.add_argument("--generated-dir", default=str(ROOT / "recomp/generated_agent_cpu6"))
     p.add_argument("--recompiler-build-dir", default=str(ROOT / "build/n64recomp"))
     p.add_argument("--toolchain", default=str(TOOLCHAIN))
     p.add_argument("--jobs", type=int, default=12)

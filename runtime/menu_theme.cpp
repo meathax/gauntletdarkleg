@@ -59,6 +59,13 @@ struct Loaded {
 Loaded &loaded(){static Loaded value;return value;}
 
 extern "C" { extern const unsigned char gdl_font_gothic[]; extern const unsigned gdl_font_gothic_size; }
+extern "C" { extern const unsigned char gdl_font_title[]; extern const unsigned gdl_font_title_size; }
+// The game's own 32-pixel bitmap lettering (FONT32) blurs when scaled to menu sizes on large screens; the menus use
+// New Rocker, a vector face in the same spirit (also the HD HUD's lettering). GDL_MENU_GAME_LETTERING=1 brings FONT32 back.
+bool game_lettering(){
+    static const bool on=[]{const char *v=std::getenv("GDL_MENU_GAME_LETTERING");return v&&std::string(v)=="1";}();
+    return on;
+}
 struct AtlasState {
     ImFontAtlas *atlas = nullptr;
     unsigned generation = 0;
@@ -256,8 +263,14 @@ void register_atlas(ImFontAtlas *atlas){
     s.rects.fill(ImFontAtlasRectId_Invalid);
     const auto &l=loaded();
     if(atlas->Locked)return;
-    // Title font: the game's lettering with Cinzel behind it, or Cinzel alone.
-    if(!l.title_alpha.empty()) {
+    // Title font: New Rocker (vector, sharp at any size) with Cinzel behind it for characters it lacks.
+    if(!game_lettering()&&gdl_font_title_size) {
+        ImFontConfig config;config.FontDataOwnedByAtlas=false;config.SizePixels=32;
+        std::snprintf(config.Name,sizeof(config.Name),"%s","New Rocker");
+        config.ExtraSizeScale=1.24f;   // its letters sit smaller in the em than FONT32's: the same sizes now read alike
+        s.title=atlas->AddFontFromMemoryTTF(const_cast<unsigned char*>(gdl_font_title),int(gdl_font_title_size),32,&config);
+    }else if(!l.title_alpha.empty()) {
+
         ImFontConfig config;config.FontLoader=&title_loader();config.SizePixels=32;
         std::snprintf(config.Name,sizeof(config.Name),"%s","Gauntlet Dark Legacy FONT32");
         s.title=atlas->AddFont(&config);

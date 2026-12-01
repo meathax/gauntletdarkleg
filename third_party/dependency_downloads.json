@@ -270,6 +270,24 @@
       "sha256": "bca29af2c3c9e142d11f523f414902ab8fb9ab8ffa3c34c63b6b72aa4e7d6acc"
     },
     {
+      "repo": "google/fonts",
+      "revision": "199711f8c8d2cafc88f26c174152abfa18eb62c3",
+      "source_path": "ofl/newrocker/NewRocker-Regular.ttf",
+      "source_url": "https://raw.githubusercontent.com/google/fonts/199711f8c8d2cafc88f26c174152abfa18eb62c3/ofl/newrocker/NewRocker-Regular.ttf",
+      "target_path": "third_party/fonts/new_rocker/NewRocker-Regular.ttf",
+      "bytes": 173224,
+      "sha256": "28a499ce5b8bcf0652f8b2e25135183eaddf0c3c8c3e251259b075c71d1ef14c"
+    },
+    {
+      "repo": "google/fonts",
+      "revision": "199711f8c8d2cafc88f26c174152abfa18eb62c3",
+      "source_path": "ofl/newrocker/OFL.txt",
+      "source_url": "https://raw.githubusercontent.com/google/fonts/199711f8c8d2cafc88f26c174152abfa18eb62c3/ofl/newrocker/OFL.txt",
+      "target_path": "third_party/fonts/new_rocker/OFL.txt",
+      "bytes": 4656,
+      "sha256": "942d51cf079299e83e9dd7a9a37eb92260524e8d1d576b2f0b3f7ca207c53f8e"
+    },
+    {
       "repo": "mackron/miniaudio",
       "revision": "877ea4a7c2601c7b0f2a44e83dfac42e6470fea6",
       "tag": "0.11.26",

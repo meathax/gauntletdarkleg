@@ -41,6 +41,9 @@ add_library(gdl_audio_output STATIC runtime/audio_output.cpp runtime/audio_enhan
 # HD sound packer (tools/audio/build_sound_pack.py): sound map -> hd_sound/sound_design.gdlsnd.
 add_executable(gdl_sound_pack tools/audio/sound_pack.cpp)
 target_link_libraries(gdl_sound_pack PRIVATE gdl_audio_output)
+# Per-level ambience preview (docs/audio/AMBIENCE.md): engine output for one level, beds and spots only, as a WAV.
+add_executable(gdl_ambience_preview tools/audio/ambience_preview.cpp)
+target_link_libraries(gdl_ambience_preview PRIVATE gdl_audio_output)
 target_include_directories(gdl_audio_output PUBLIC runtime)
 target_link_libraries(gdl_audio_output PUBLIC gdl_output_paths)
 add_library(gdl_video_output STATIC runtime/video_output.cpp)
@@ -49,7 +52,7 @@ target_link_libraries(gdl_video_output PUBLIC gdl_output_paths)
 add_library(gdl_analog_movement STATIC runtime/analog_movement.cpp)
 target_include_directories(gdl_analog_movement PUBLIC runtime)
 # The single save (runtime/save_profile.*, docs/save_game.md): heroes, names, seat tables. Shared by the runtime, the UI and the party service.
-add_library(gdl_save_profile STATIC runtime/save_profile.cpp runtime/treasury.cpp)
+add_library(gdl_save_profile STATIC runtime/save_profile.cpp runtime/treasury.cpp runtime/gold_progress.cpp)
 target_include_directories(gdl_save_profile PUBLIC runtime)
 set_target_properties(gdl_save_profile PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON)
 add_library(gdl_runtime STATIC runtime/runtime.cpp runtime/console_play.cpp runtime/gold_rules.cpp runtime/profile_play.cpp runtime/elf.cpp runtime/state_io.cpp runtime/mame_hotspots.cpp runtime/guest_interp.cpp)
@@ -300,7 +303,8 @@ if(GDL_ENABLE_SDL)
       IMGUI_DEFINE_MATH_OPERATORS IMGUI_DISABLE_OBSOLETE_FUNCTIONS
       IMGUI_DISABLE_DEMO_WINDOWS IMGUI_DISABLE_DEBUG_TOOLS)
     target_link_libraries(gdl_imgui PUBLIC SDL3::SDL3-static)
-    # The menu's OFL fonts (Alegreya text, Cinzel labels, Grenze Gotisch for the achievement pop-up), embedded so the
+    # The menu's OFL fonts (Alegreya text, Cinzel labels, New Rocker headings and choices, Grenze Gotisch for the
+    # achievement pop-up), embedded so the
     # program needs no font files beside it. Game art and the game's own font
     # are read from the user's disk image at run time (runtime/menu_theme.cpp).
     set(GDL_MENU_FONTS_CPP "${CMAKE_CURRENT_BINARY_DIR}/gdl_menu_fonts.cpp")
@@ -309,10 +313,12 @@ if(GDL_ENABLE_SDL)
         "gdl_font_body=${CMAKE_CURRENT_SOURCE_DIR}/third_party/fonts/alegreya/Alegreya-Variable.ttf"
         "gdl_font_label=${CMAKE_CURRENT_SOURCE_DIR}/third_party/fonts/cinzel/Cinzel-Variable.ttf"
         "gdl_font_gothic=${CMAKE_CURRENT_SOURCE_DIR}/third_party/fonts/grenze_gotisch/GrenzeGotisch-Variable.ttf"
+        "gdl_font_title=${CMAKE_CURRENT_SOURCE_DIR}/third_party/fonts/new_rocker/NewRocker-Regular.ttf"
       DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tools/embed_files.py"
         "${CMAKE_CURRENT_SOURCE_DIR}/third_party/fonts/alegreya/Alegreya-Variable.ttf"
         "${CMAKE_CURRENT_SOURCE_DIR}/third_party/fonts/cinzel/Cinzel-Variable.ttf"
         "${CMAKE_CURRENT_SOURCE_DIR}/third_party/fonts/grenze_gotisch/GrenzeGotisch-Variable.ttf"
+        "${CMAKE_CURRENT_SOURCE_DIR}/third_party/fonts/new_rocker/NewRocker-Regular.ttf"
       COMMENT "Embedding the PC menu fonts"
       VERBATIM)
     add_library(gdl_pc_menu STATIC runtime/pc_menu.cpp runtime/ui/option_previews.cpp runtime/gpu/scene_preview_capture.cpp runtime/quality_detect.cpp runtime/settings_profiles.cpp runtime/front_end.cpp runtime/menu_theme.cpp runtime/fsys.cpp runtime/ui/multiplayer_screen.cpp "${GDL_COMMON_UI_VENDOR}/ui.cpp" "${GDL_MENU_FONTS_CPP}")
@@ -320,6 +326,16 @@ if(GDL_ENABLE_SDL)
     target_include_directories(gdl_pc_menu PUBLIC runtime "${GDL_COMMON_UI_VENDOR}")
     target_link_libraries(gdl_pc_menu PUBLIC gdl_settings_transaction gdl_imgui)
     add_library(gdl_platform STATIC runtime/platform.cpp runtime/ui_sounds.cpp runtime/ui/achievements_screen.cpp runtime/ui/profile_screen.cpp runtime/update_check.cpp)
+    # Gold progress on screen (runtime/ui/gold_hud.*): our own HD rank emblems, coin and chest (tools/ui_art/make_gold_art.py),
+    # one lossless WebP atlas embedded like the menu fonts.
+    set(GDL_GOLD_ART_CPP "${CMAKE_CURRENT_BINARY_DIR}/gdl_gold_art.cpp")
+    add_custom_command(OUTPUT "${GDL_GOLD_ART_CPP}"
+      COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/embed_files.py" "${GDL_GOLD_ART_CPP}"
+        "gdl_gold_art=${CMAKE_CURRENT_SOURCE_DIR}/assets/ui/gold_art.webp"
+      DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tools/embed_files.py" "${CMAKE_CURRENT_SOURCE_DIR}/assets/ui/gold_art.webp"
+      COMMENT "Embedding the gold progress art"
+      VERBATIM)
+    target_sources(gdl_platform PRIVATE runtime/ui/gold_hud.cpp "${GDL_GOLD_ART_CPP}")
     # Title update check (runtime/update_check.h): the release tag this build is made from.
     if(NOT DEFINED GDL_RELEASE_VERSION)
       execute_process(COMMAND git describe --tags --abbrev=0 --match "v[0-9]*"
@@ -576,6 +592,9 @@ if(GDL_BUILD_TESTS)
   add_executable(gdl_video_output_tests tests/video_output_tests.cpp)
   target_link_libraries(gdl_video_output_tests PRIVATE gdl_video_output)
   add_test(NAME real_frame_handoff_capture COMMAND gdl_video_output_tests)
+  add_executable(gdl_strip_compare_tests tests/strip_compare_tests.cpp)
+  target_include_directories(gdl_strip_compare_tests PRIVATE runtime)
+  add_test(NAME present_pixel_strip_compare COMMAND gdl_strip_compare_tests)
   add_executable(gdl_voodoo_fifo_tests tests/voodoo_fifo_tests.cpp)
   target_link_libraries(gdl_voodoo_fifo_tests PRIVATE gdl_voodoo_fifo)
   set_target_properties(gdl_voodoo_fifo_tests PROPERTIES CXX_STANDARD 20)
@@ -897,6 +916,11 @@ if(GDL_BUILD_TESTS)
     set_tests_properties(pc_options_extras PROPERTIES TIMEOUT 30)
     add_executable(gdl_options_extras_capture EXCLUDE_FROM_ALL tests/options_extras_capture.cpp)
     target_link_libraries(gdl_options_extras_capture PRIVATE gdl_pc_menu)
+    if(TARGET gdl_platform)
+      # Headless pictures of the gold progress UI (runtime/ui/gold_hud.*): board, card, banner, pause card, Load Game rows.
+      add_executable(gdl_gold_hud_capture EXCLUDE_FROM_ALL tests/gold_hud_capture.cpp)
+      target_link_libraries(gdl_gold_hud_capture PRIVATE gdl_platform)
+    endif()
     # Option preview thumbnails: plan, cache keys, skip rules, manifest, resume and cancel of the job, capture director.
     add_executable(gdl_option_previews_tests tests/option_previews_tests.cpp)
     target_link_libraries(gdl_option_previews_tests PRIVATE gdl_pc_menu)
@@ -951,6 +975,7 @@ if(GDL_BUILD_TESTS)
     gdl_sound_engine_tests
     gdl_audio_stems_tests
     gdl_video_output_tests
+    gdl_strip_compare_tests
     gdl_voodoo_fifo_tests
     gdl_voodoo_raster_tests
     gdl_voodoo_device_tests

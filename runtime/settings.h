@@ -238,7 +238,7 @@ struct PcSettings {
     // Play style (docs/console_play.md): home-game rules instead of the coin-op ones.
     bool console_saves=true;        // save heroes at quit, at pause and every minute in a level (the game's own commit)
     bool free_play=true;            // no coins: the I/O ASIC free-play bit is held set
-    float health_gold_cost=0.5f;    // gold per health point bought in free play (0: health is free, the arcade's free play)
+    float health_gold_cost=0.2f;    // gold per health point bought in free play (0: health is free, the arcade's free play); 500 health = 100 gold
     bool continue_countdown=false;  // off: the continue offer waits (Fight still counts it down to give up)
     std::string boss_pace="balanced"; // arcade|balanced|fast: boss damage table by players in play (runtime/boss_pace.h)
     // Cabinet switches: test, service credit, tilt.

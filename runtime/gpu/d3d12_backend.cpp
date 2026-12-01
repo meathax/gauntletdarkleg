@@ -437,7 +437,9 @@ public:
         check(readback_->Map(0,&range,reinterpret_cast<void**>(&mapped)),"Map readback");
         const size_t out_w=size_t(width)*scale_;
         if(out_w!=w||size_t(height)*scale_!=h)std::fill(rgba.begin(),rgba.end(),0xff000000u);
-        for(uint32_t row=0;row<h;++row)
+        if(out_w==w&&readback_footprint_.Footprint.RowPitch==size_t(w)*4)
+            std::memcpy(rgba.data(),mapped,size_t(w)*4*h);   // packed rows: one copy, same bytes
+        else for(uint32_t row=0;row<h;++row)
             std::memcpy(rgba.data()+size_t(row)*out_w,mapped+size_t(row)*readback_footprint_.Footprint.RowPitch,size_t(w)*4);
         D3D12_RANGE none{0,0};
         readback_->Unmap(0,&none);

@@ -53,6 +53,10 @@ public:
         }
         const double step = src / dst;
         const size_t size = hist[0].size() - start;   // valid history is [start, end); indices below are relative to start
+        if (pos + kHalf < double(size)) {             // room for this block's outputs: no reallocation inside the loop
+            const size_t more = size_t((double(size) - kHalf - pos) / step) + 2;
+            l.reserve(l.size() + more); r.reserve(r.size() + more);
+        }
         alignas(32) float coef[kTaps];
         while (true) {
             const auto n = size_t(pos);
@@ -61,8 +65,9 @@ public:
             const double f = (pos - double(n)) * kPhases;
             const int p = std::min(int(f), kPhases - 1);
             const float fr = float(f - p);
-            const float *c0 = &table[size_t(p) * kTaps], *c1 = c0 + kTaps;
-            for (int k = 0; k < kTaps; ++k) coef[k] = c0[k] + fr * (c1[k] - c0[k]);
+            // delta[p] holds row p+1 minus row p, the same float difference the interpolation formed per tap before.
+            const float *c0 = &table[size_t(p) * kTaps], *d = &delta[size_t(p) * kTaps];
+            for (int k = 0; k < kTaps; ++k) coef[k] = c0[k] + fr * d[k];
             const float *x0 = &hist[0][start + base], *x1 = &hist[1][start + base];
             float a[8] = {}, b[8] = {};
             for (int k = 0; k < kTaps; k += 8)
@@ -99,8 +104,10 @@ private:
             }
             for (int k = 0; k < kTaps; ++k) table[size_t(p) * kTaps + k] = float(row[k] / sum);  // unity DC on every phase
         }
+        delta.assign(size_t(kPhases) * kTaps, 0.0f);
+        for (size_t i = 0; i < delta.size(); ++i) delta[i] = table[i + kTaps] - table[i];
     }
-    std::vector<float> table;
+    std::vector<float> table, delta;
     std::array<std::vector<float>, 2> hist;
     double pos = kHalf, designed_band = -1;
     size_t start = 0;
@@ -386,8 +393,21 @@ void AudioEnhancer::process(const float *in, size_t frames, double src_rate, flo
     process_stems(in, nullptr, nullptr, frames, src_rate, gain_db, out);
 }
 
+AudioEnhanceInputs AudioEnhanceInputs::current() {
+    AudioEnhanceInputs v;
+    v.voice_plays = dcs_stem_stats.voice_plays.load(std::memory_order_relaxed);
+    v.narrator_plays = dcs_stem_stats.narrator_plays.load(std::memory_order_relaxed);
+    v.room = host_audio_room();
+    return v;
+}
+
 void AudioEnhancer::process_stems(const float *in, const float *music, const float *voice, size_t frames, double src_rate,
                                   float gain_db, std::vector<float> &out) {
+    process_stems(in, music, voice, frames, src_rate, gain_db, AudioEnhanceInputs::current(), out);
+}
+
+void AudioEnhancer::process_stems(const float *in, const float *music, const float *voice, size_t frames, double src_rate,
+                                  float gain_db, const AudioEnhanceInputs &inputs, std::vector<float> &out) {
     if (frames && !in) throw std::invalid_argument("missing audio samples");
     if (!(src_rate >= 8000 && src_rate <= 192000)) throw std::invalid_argument("audio source rate out of range");
     const auto started = std::chrono::steady_clock::now();
@@ -403,7 +423,7 @@ void AudioEnhancer::process_stems(const float *in, const float *music, const flo
     // single-block glitch to every stem as to the mix, and that must not drive the voice chain or the ducker. A line
     // started since the last block opens the gate for 6 s (the longest lines are about 5 s); outside it the stem stays
     // in the effects (the sum is unchanged either way).
-    const uint64_t vseen = dcs_stem_stats.voice_plays.load(std::memory_order_relaxed);
+    const uint64_t vseen = inputs.voice_plays;
     if (vseen != m.voice_seen) { m.voice_seen = vseen; m.voice_hold = 6.0 * src_rate; }
     const bool use_voice = voice && m.opt.voice != AudioEnhanceOptions::Voice::Original && m.voice_hold > 0;
     m.voice_hold = std::max(0.0, m.voice_hold - double(frames));
@@ -424,7 +444,7 @@ void AudioEnhancer::process_stems(const float *in, const float *music, const flo
             if (use_music) m.music_resampler.process(music, frames, src_rate, m.dev_rate, m.ml, m.mr);
             if (use_voice) m.voice_resampler.process(voice, frames, src_rate, m.dev_rate, m.vl, m.vr);
             // A narrator line started since the last block: duck to the full depth for the next 4 s.
-            const uint64_t seen = dcs_stem_stats.narrator_plays.load(std::memory_order_relaxed);
+            const uint64_t seen = inputs.narrator_plays;
             if (seen != m.narrator_seen) { m.narrator_seen = seen; m.narrator_hold = 4.0 * rate; }
             const bool duck = m.opt.ducking == AudioEnhanceOptions::Ducking::On && use_voice;
             m.stage.resize(n * 2);
@@ -452,7 +472,7 @@ void AudioEnhancer::process_stems(const float *in, const float *music, const flo
         x = in; n = frames; rate = std::round(src_rate);
     }
     if (rate != m.proc_rate) m.prepare(rate);
-    const AudioRoom room = m.opt.reverb == AudioEnhanceOptions::Reverb::Realm ? host_audio_room() : AudioRoom::Unknown;
+    const AudioRoom room = m.opt.reverb == AudioEnhanceOptions::Reverb::Realm ? inputs.room : AudioRoom::Unknown;
     if (m.opt.reverb != AudioEnhanceOptions::Reverb::Off) m.reverb.character(room);
     const unsigned oc = m.out_channels;
     const size_t base = out.size();

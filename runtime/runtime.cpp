@@ -799,6 +799,9 @@ RunResult Machine::run(uint32_t entry,const RunOptions &run_options) {
     bus_clock_deferred=options.defer_bus_clock&&cp0_clock_deferred;
     deferred_bus_cycles=0;bus_quiet_cycles=0;
     active_context=&ctx;
+    // Generated code's inline RAM path (recomp.h GDL_INLINE_RAM) is the direct
+    // path of store_fixed/load_fixed only while no trace is open.
+    ctx.ram_direct=uint8_t(!trace&&ram.size()>=0x800000u);
     executing=true;
     RunResult result;
     try {
@@ -809,10 +812,10 @@ RunResult Machine::run(uint32_t entry,const RunOptions &run_options) {
         result.kind=s.kind; result.message=s.what(); result.pc=s.pc; result.address=s.address;
     } catch(...) {
         materialize_cpu_clock();cp0_clock_deferred=false;bus_clock_deferred=false;
-        executing=false; active_context=old; if(trace) std::fflush(trace); throw;
+        ctx.ram_direct=0;executing=false; active_context=old; if(trace) std::fflush(trace); throw;
     }
     materialize_cpu_clock();cp0_clock_deferred=false;bus_clock_deferred=false;
-    executing=false;
+    ctx.ram_direct=0;executing=false;
     active_context=old;
     result.instructions=ctx.instructions;
     result.cycles=ctx.cycles;

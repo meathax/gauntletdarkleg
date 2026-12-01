@@ -4,18 +4,20 @@ r"""Build the HD sound pack (docs/audio/SOUND_ENGINE.md) into <repo>/hd_sound/.
     python -I tools/audio/build_sound_pack.py [--packer build/play-current/gdl_sound_pack.exe]
 
 Regenerates tools/audio/maps/sound_design.map, packs it with gdl_sound_pack (every clip decoded, conditioned and
-stored as 16-bit PCM, so library files are never shipped loose) and writes:
+stored as 16-bit PCM, so library files are never shipped loose), compresses that to version 2 (every clip Ogg
+Vorbis, tools/audio/compress_sound_pack.py; --raw keeps version 1) and writes:
   hd_sound/sound_design.gdlsnd   the pack the player loads when Settings > Audio > HD sound is Enhanced
   hd_sound/index.txt             pack size and SHA-256 (tools/package/verify_package.py checks it)
   hd_sound/CREDITS.txt           attribution for every Creative Commons source the pack uses
 hd_sound/ is untracked, like hd_textures/; tools/package/make_package.py ships it when index.txt exists.
 """
-import argparse, hashlib, json, pathlib, re, subprocess, sys
+import argparse, hashlib, json, pathlib, re, shutil, subprocess, sys
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 LIB = ROOT / "third_party/audio_library/sfx"
 OUT = ROOT / "hd_sound"
 MAP = ROOT / "tools/audio/maps/sound_design.map"
+STAGE = ROOT / "build/hd_sound_raw"  # version 1 pack before compression (removed afterwards)
 
 
 def manifest_entries():
@@ -49,13 +51,19 @@ def credit_for(path, by_file):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--packer", default=str(ROOT / "build/play-current/gdl_sound_pack.exe"))
+    ap.add_argument("--raw", action="store_true", help="ship the version 1 (raw PCM) pack instead of compressing it")
     a = ap.parse_args()
+    a.packer = str(pathlib.Path(a.packer).resolve())
     subprocess.run([sys.executable, "-I", str(ROOT / "tools/audio/build_sound_map.py")], check=True)
-    OUT.mkdir(exist_ok=True)
-    pack = OUT / "sound_design.gdlsnd"
+    # The packer writes version 1 (raw PCM) into a staging folder; compress_sound_pack.py turns it into version 2
+    # (every clip Ogg Vorbis) in hd_sound/. The player decodes effect clips at load and streams ambience beds from
+    # the compressed data, so version 2 also keeps the beds out of memory (docs/audio/AMBIENCE.md).
+    out = OUT if a.raw else STAGE
+    out.mkdir(parents=True, exist_ok=True)
+    pack = out / "sound_design.gdlsnd"
     subprocess.run([a.packer, str(MAP), str(pack)], check=True)
     digest = hashlib.sha256(pack.read_bytes()).hexdigest()
-    (OUT / "index.txt").write_text(f"sound_design.gdlsnd {pack.stat().st_size} {digest}\n", encoding="ascii", newline="\n")
+    (out / "index.txt").write_text(f"sound_design.gdlsnd {pack.stat().st_size} {digest}\n", encoding="ascii", newline="\n")
     # Credits: every file the map uses, grouped by licence; CC BY sources need their attribution.
     files = sorted({(MAP.parent / f).resolve() for f in re.findall(r'"([^"]+)"', MAP.read_text(encoding="utf-8"))})
     by_file = manifest_entries()
@@ -85,8 +93,18 @@ def main():
         for name, text in sorted(groups[lic]):
             lines.append(f"  {name}" + (f"\n      {text}" if text else ""))
         lines.append("")
-    (OUT / "CREDITS.txt").write_text("\n".join(lines), encoding="utf-8", newline="\n")
-    print(f"hd_sound: {pack.stat().st_size / 1048576:.0f} MB pack, {len(files)} source files, credits for {len(groups)} licences")
+    (out / "CREDITS.txt").write_text("\n".join(lines), encoding="utf-8", newline="\n")
+    print(f"raw pack: {pack.stat().st_size / 1048576:.0f} MB, {len(files)} source files, credits for {len(groups)} licences")
+    if not a.raw:
+        OUT.mkdir(exist_ok=True)
+        subprocess.run([sys.executable, "-I", str(ROOT / "tools/audio/compress_sound_pack.py"), "--src", str(STAGE),
+                        "--out", str(OUT)], check=True)
+        shutil.rmtree(STAGE)
+        report = OUT / "compress_report.json"  # per-clip quality report: evidence, not part of the pack
+        if report.exists():
+            (ROOT / "build").mkdir(exist_ok=True)
+            shutil.move(str(report), str(ROOT / "build/hd_sound_compress_report.json"))
+        print(f"hd_sound: {(OUT / 'sound_design.gdlsnd').stat().st_size / 1048576:.0f} MB pack (version 2)")
     if unknown:
         print(f"{len(unknown)} files without a manifest licence (listed under UNKNOWN in CREDITS.txt):", *unknown[:20], sep="\n  ")
 

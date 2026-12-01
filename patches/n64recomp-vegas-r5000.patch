@@ -225,10 +225,16 @@ index 94f85c5..bfc0b18 100644
          Func,
          FuncWithRdram,
 diff --git a/src/config.cpp b/src/config.cpp
-index 1066aff..23d149d 100644
+index 1066aff..ca76c39 100644
 --- a/src/config.cpp
 +++ b/src/config.cpp
-@@ -360,6 +360,15 @@ N64Recomp::Config::Config(const char* path) {
+@@ -1,4 +1,5 @@
+ #include <iostream>
++#include <cstdlib>
+ 
+ #include <toml++/toml.hpp>
+ #include "fmt/format.h"
+@@ -360,6 +361,15 @@ N64Recomp::Config::Config(const char* path) {
              bss_section_suffix = ".bss";
          }
  
@@ -244,6 +250,19 @@ index 1066aff..23d149d 100644
          std::optional<bool> single_file_output_opt = input_data["single_file_output"].value<bool>();
          if (single_file_output_opt.has_value()) {
              single_file_output = single_file_output_opt.value();
+@@ -431,6 +441,12 @@ N64Recomp::Config::Config(const char* path) {
+         else {
+             recomp_include = "#include \"recomp.h\"";
+         }
++        // Vegas output reaches guest RAM inline outside fast blocks too
++        // (runtime/recomp.h GDL_INLINE_RAM; a compile with -DGDL_INLINE_RAM=0
++        // restores the runtime calls). GDL_INLINE_RAM=0 omits the define.
++        if (vegas_mode && !(std::getenv("GDL_INLINE_RAM") && std::string(std::getenv("GDL_INLINE_RAM")) == "0")) {
++            recomp_include = "#ifndef GDL_INLINE_RAM\n#define GDL_INLINE_RAM 1\n#endif\n" + recomp_include;
++        }
+ 
+         std::optional<int32_t> funcs_per_file_opt = input_data["functions_per_output_file"].value<int32_t>();
+         if (funcs_per_file_opt.has_value()) {
 diff --git a/src/config.h b/src/config.h
 index 7d6db23..28cf7e0 100644
 --- a/src/config.h

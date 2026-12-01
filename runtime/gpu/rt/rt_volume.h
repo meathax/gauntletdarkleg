@@ -319,6 +319,7 @@ private:
 
     Grid fill_constants(Cb& cb, const VolumeParams& p, uint32_t ring) {
         (void)ring;
+        static const bool vol_debug = std::getenv("GDL_SCENE_VOL_DEBUG") != nullptr;   // diagnostic launch switch: read once, not per frame
         std::memcpy(cb.viewp, p.viewp, 16);
         std::memcpy(cb.viewp_prev, p.viewp_prev, 16);
         std::memcpy(cb.screen, p.screen, 16);
@@ -373,10 +374,10 @@ private:
         const float far_z = std::clamp(ref * 3.0f, near_z * 8.0f, 1500.0f);
         cb.ext[0] = ref;
         cb.vol[0] = static_cast<float>(lv); cb.vol[1] = static_cast<float>(g.z); cb.vol[2] = near_z; cb.vol[3] = far_z;
-        if (std::getenv("GDL_SCENE_VOL_DEBUG"))
+        if (vol_debug)
             std::fprintf(stderr, "volume: tier %d grid %ux%ux%u range %.1f..%.1f scale %.2f key %.3f lights %u realm %d fog %d floor %d y %.1f ref %.1f raw %.1f\n", lv, g.x, g.y, g.z, near_z, far_z, s, kd,
                          p.light_count, p.realm, p.fog_on ? 1 : 0, p.has_floor ? 1 : 0, p.floor_y, ref, p.ref_depth);
-        if (std::getenv("GDL_SCENE_VOL_DEBUG"))
+        if (vol_debug)
             for (uint32_t i = 0; i < std::min<uint32_t>(p.light_count, 24); ++i)
                 std::fprintf(stderr, "  light %u pos %.1f %.1f %.1f range %.1f rgb %.2f %.2f %.2f energy %.2f\n", i, p.lights[i].position_range[0], p.lights[i].position_range[1],
                              p.lights[i].position_range[2], p.lights[i].position_range[3], p.lights[i].color_intensity[0], p.lights[i].color_intensity[1],

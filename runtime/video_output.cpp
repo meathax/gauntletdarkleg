@@ -74,15 +74,45 @@ void publish_new_file(const fs::path &source,const fs::path &target) {
 }
 void FrameStore::publish(const uint32_t *pixels,uint32_t width,uint32_t height,
     uint64_t sequence,uint64_t ticks,uint64_t period) {
-    const uint64_t count=uint64_t(width)*height;
     // pixels == nullptr: a GPU-resident frame (shown by the presenter without a CPU copy).
+    auto frame=make_frame(width,height,sequence,ticks,period);
+    if(pixels) {
+        frame->rgba.swap(spare_);   // reuse a retired frame's storage when there is one
+        frame->rgba.assign(pixels,pixels+uint64_t(width)*height);
+    }
+    replace(std::move(frame));
+}
+void FrameStore::publish_swap(std::vector<uint32_t> &rgba,uint32_t width,uint32_t height,
+    uint64_t sequence,uint64_t ticks,uint64_t period) {
+    auto frame=make_frame(width,height,sequence,ticks,period);
+    const size_t count=size_t(width)*height;
+    if(!rgba.empty()) {
+        if(rgba.size()<count)throw std::runtime_error("GPU frame handoff holds fewer pixels than its dimensions");
+        frame->rgba.swap(rgba);
+        frame->rgba.resize(count);   // no-op for an exact frame; never reallocates
+    }
+    replace(std::move(frame));
+    if(spare_.capacity()>rgba.capacity())rgba.swap(spare_);
+    rgba.clear();
+}
+std::shared_ptr<VideoFrame> FrameStore::make_frame(uint32_t width,uint32_t height,uint64_t sequence,uint64_t ticks,uint64_t period) const {
+    const uint64_t count=uint64_t(width)*height;
     if(!width||!height||width>16384||height>16384||count>16777216)
         throw std::runtime_error("GPU frame exceeds bounded host handoff dimensions");
     auto frame=std::make_shared<VideoFrame>();
     frame->width=width;frame->height=height;frame->sequence=sequence;
     frame->bus_ticks=ticks;frame->refresh_attoseconds=period;
-    if(pixels)frame->rgba.assign(pixels,pixels+count);
-    std::atomic_store_explicit(&latest_,std::shared_ptr<const VideoFrame>(std::move(frame)),std::memory_order_release);
+    return frame;
+}
+void FrameStore::replace(std::shared_ptr<VideoFrame> frame) {
+    std::shared_ptr<const VideoFrame> old=std::atomic_exchange_explicit(&latest_,std::shared_ptr<const VideoFrame>(std::move(frame)),std::memory_order_acq_rel);
+    // After the exchange no consumer can obtain the old frame from latest_. If this is the last
+    // reference, its pixel storage is reused (the object was created non-const by make_frame).
+    // The acquire fence orders after any consumer's release of its reference.
+    if(old&&old.use_count()==1&&!old->rgba.empty()&&old->rgba.capacity()>spare_.capacity()) {
+        std::atomic_thread_fence(std::memory_order_acquire);
+        spare_.swap(const_cast<VideoFrame&>(*old).rgba);
+    }
 }
 std::shared_ptr<const VideoFrame> FrameStore::latest() const {
     return std::atomic_load_explicit(&latest_,std::memory_order_acquire);

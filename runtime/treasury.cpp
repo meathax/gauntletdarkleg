@@ -123,5 +123,19 @@ void mark_cleared(const std::string &name,const std::string &code,uint32_t level
     std::lock_guard lock(mutex);
     if(get_locked(name,code).cleared.insert(level).second)write_locked();
 }
+bool counted_level(uint32_t level) {
+    // Levels in each realm (castle, mountain, desert, forest, temple, hell, town, battlefield, ice, dream, sky).
+    static constexpr uint8_t kRealmLevels[12]={0,6,6,5,5,2,2,5,4,5,6,5};
+    const uint32_t realm=level>>8,index=level&0xFFu;
+    return realm>=1&&realm<=11&&index<kRealmLevels[realm];
+}
+int cleared_count(const std::string &name,const std::string &code) {
+    std::lock_guard lock(mutex);
+    const Row *r=find_locked(name,code);
+    if(!r)return 0;
+    int n=0;
+    for(const uint32_t l:r->cleared)n+=counted_level(l)?1:0;
+    return n;
+}
 uint64_t generation(){return gen.load();}
 }

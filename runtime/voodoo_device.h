@@ -23,6 +23,10 @@ public:
         std::function<void(bool)> vblank;
         std::function<void(bool)> pci_irq;
         std::function<void(const Frame&)> frame;
+        // Optional, called instead of frame for frames whose pixels the device does not keep (GPU
+        // renderer frames): the callee may swap rgba with a buffer of its own, which the device then
+        // reuses for a later frame. frame must still be set (it enables frame delivery).
+        std::function<void(Frame&)> frame_owned;
     };
     struct Diagnostics {
         uint64_t bus_ticks=0,frames=0,draws=0,swaps=0,packets=0;

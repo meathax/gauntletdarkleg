@@ -79,6 +79,8 @@ unsigned host_render_workers=0,host_anisotropy=1;
 bool voodoo_pci_irq=false;
 void (*frame_callback)(const uint32_t*,uint32_t,uint32_t,uint64_t,uint64_t,uint64_t,void*)=nullptr;
 void* frame_opaque=nullptr;
+void (*frame_take_callback)(void*,uint32_t,uint32_t,uint64_t,uint64_t,uint64_t,void*)=nullptr;
+void* frame_take_opaque=nullptr;
 void (*pcm_callback)(const int16_t*,size_t,uint32_t,uint32_t,void*)=nullptr;
 void* pcm_opaque=nullptr;
 void (*stem_callback)(const int16_t*,const int16_t* const*,unsigned,size_t,uint32_t,uint32_t,void*)=nullptr;
@@ -356,7 +358,17 @@ void connect_voodoo(){
     callbacks.frame=[](const gdl::graphics::VoodooDevice::Frame &frame){
         note_callback();
         soak.frame(frame);
-        if(frame_callback)frame_callback(frame.rgba.data(),frame.width,frame.height,
+        // An empty pixel vector (a GPU-resident frame) may still have capacity: pass nullptr, never stale storage.
+        if(frame_callback)frame_callback(frame.rgba.empty()?nullptr:frame.rgba.data(),frame.width,frame.height,
+            frame.sequence,frame.bus_ticks,frame.refresh_attoseconds,frame_opaque);
+    };
+    // GPU renderer frames: the consumer may take the pixel vector instead of copying it.
+    callbacks.frame_owned=[](gdl::graphics::VoodooDevice::Frame &frame){
+        note_callback();
+        soak.frame(frame);
+        if(frame_take_callback)frame_take_callback(&frame.rgba,frame.width,frame.height,
+            frame.sequence,frame.bus_ticks,frame.refresh_attoseconds,frame_take_opaque);
+        else if(frame_callback)frame_callback(frame.rgba.empty()?nullptr:frame.rgba.data(),frame.width,frame.height,
             frame.sequence,frame.bus_ticks,frame.refresh_attoseconds,frame_opaque);
     };
     voodoo=std::make_unique<gdl::graphics::VoodooDevice>(std::move(callbacks));
@@ -1377,6 +1389,10 @@ bool gdl_hardware_copy_dcs_program(uint32_t* words,size_t count){
 void gdl_hardware_set_frame_callback(void (*callback)(const uint32_t*,uint32_t,uint32_t,uint64_t,uint64_t,uint64_t,void*),void* opaque){
     HardwareAccess access;access.checked();
     frame_callback=callback;frame_opaque=opaque;
+}
+void gdl_hardware_set_frame_take_callback(void (*callback)(void*,uint32_t,uint32_t,uint64_t,uint64_t,uint64_t,void*),void* opaque){
+    HardwareAccess access;access.checked();
+    frame_take_callback=callback;frame_take_opaque=opaque;
 }
 bool gdl_hardware_video_pci_irq(void){HardwareAccess access;access.checked();return voodoo_pci_irq;}
 bool gdl_hardware_set_render_options(unsigned workers,unsigned anisotropy){

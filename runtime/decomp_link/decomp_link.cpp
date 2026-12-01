@@ -1975,7 +1975,8 @@ LONG CALLBACK guard_handler(EXCEPTION_POINTERS *e) {
     if (e->ExceptionRecord->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && gdl_ram && e->ExceptionRecord->NumberParameters >= 2) {
         const uint8_t *a = (const uint8_t *)e->ExceptionRecord->ExceptionInformation[1];
         if (a >= gdl_ram + kRamBytes && a < gdl_ram + 0x20000000u) {
-            if (!std::getenv("GDL_MMIO_STRICT")) {
+            static const bool strict = std::getenv("GDL_MMIO_STRICT") != nullptr;   // launch switch: once, not per MMIO fault
+            if (!strict) {
                 const LONG r = mmio_emulate(e, (uint32_t)(a - gdl_ram));
                 if (r == EXCEPTION_CONTINUE_EXECUTION) return r;
                 const uint8_t *ip = (const uint8_t *)e->ContextRecord->Rip;

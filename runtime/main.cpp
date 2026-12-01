@@ -39,6 +39,7 @@
 #include "ui/hero_overlay.h"
 #include "select3d/select3d_overlay.h"   // select3d hook
 #include "ui/profile_screen.h"
+#include "ui/gold_hud.h"
 #include "input_adapter.h"
 #include "netplay.h"
 #include "host_pause.h"
@@ -447,19 +448,29 @@ public:
     explicit VideoRoute(gdl::Machine &owner,gdl::FrameGallery *gallery=nullptr):machine(owner),gallery_(gallery){
         gdl_hardware_set_frame_callback([](const uint32_t *pixels,uint32_t width,uint32_t height,
             uint64_t sequence,uint64_t ticks,uint64_t period,void *opaque){
-            auto &route=*static_cast<VideoRoute*>(opaque);
-            // The first published picture must come from a scanout after the reveal.
-            if(g_fast_boot.load(std::memory_order_acquire)&&!route.gallery_)return;
-            try{
-                route.frames.publish(pixels,width,height,sequence,ticks,period);
-                if(route.gallery_)route.gallery_->observe(route.frames.latest());
-            }
-            catch(const std::exception &e){throw gdl::Stop("video_output",e.what(),route.machine.ctx.pc,0);}
-            route.machine.trace_event("gpu_frame",route.machine.ctx.pc,width,(uint64_t(height)<<32)|uint32_t(sequence));
+            static_cast<VideoRoute*>(opaque)->deliver([&](gdl::FrameStore &frames){frames.publish(pixels,width,height,sequence,ticks,period);},width,height,sequence);
         },this);
+        // GPU renderer frames: the store takes the pixel vector (no per-scanout copy) and hands back a retired buffer.
+        try{
+            gdl_hardware_set_frame_take_callback([](void *rgba,uint32_t width,uint32_t height,
+                uint64_t sequence,uint64_t ticks,uint64_t period,void *opaque){
+                auto &pixels=*static_cast<std::vector<uint32_t>*>(rgba);
+                static_cast<VideoRoute*>(opaque)->deliver([&](gdl::FrameStore &frames){frames.publish_swap(pixels,width,height,sequence,ticks,period);},width,height,sequence);
+            },this);
+        }catch(...){gdl_hardware_set_frame_callback(nullptr,nullptr);throw;}
     }
-    ~VideoRoute(){gdl_hardware_set_frame_callback(nullptr,nullptr);}
+    ~VideoRoute(){gdl_hardware_set_frame_take_callback(nullptr,nullptr);gdl_hardware_set_frame_callback(nullptr,nullptr);}
 private:
+    template<class Publish> void deliver(Publish &&publish,uint32_t width,uint32_t height,uint64_t sequence){
+        // The first published picture must come from a scanout after the reveal.
+        if(g_fast_boot.load(std::memory_order_acquire)&&!gallery_)return;
+        try{
+            publish(frames);
+            if(gallery_)gallery_->observe(frames.latest());
+        }
+        catch(const std::exception &e){throw gdl::Stop("video_output",e.what(),machine.ctx.pc,0);}
+        machine.trace_event("gpu_frame",machine.ctx.pc,width,(uint64_t(height)<<32)|uint32_t(sequence));
+    }
     gdl::Machine &machine;
     gdl::FrameGallery *gallery_;
 };
@@ -1208,6 +1219,15 @@ static void console_play_poll(gdl::Machine &machine,PlaySaves &saves,gdl::Platfo
         for(int p=0;p<4;++p)if(const auto seat=gdl::profile_play::seat(p);seat.set&&!seat.online)heroes[size_t(p)]={seat.name,seat.code};
         gdl::gold::set_heroes(heroes);
         for(const auto &line:gdl::gold::poll(ram))std::cout<<line<<std::endl;
+    }
+    // Gold progress on screen (ui/gold_hud.h): the level-end bounty board, rank-up banners, the pause card's hero.
+    {
+        std::array<gdl::gold_hud::Seat,4> seats;
+        for(int p=0;p<4;++p) {
+            if(const auto seat=gdl::profile_play::seat(p);seat.set&&!seat.online){seats[size_t(p)].name=seat.name;seats[size_t(p)].code=seat.code;}
+            seats[size_t(p)].gold=int(ram.u32(gdl::console::record(p)+gdl::console::kGold));
+        }
+        gdl::gold_hud::feed(ram.u32(gdl::console::kGameState),seats,gdl::gold::take_bounties(),gdl::gold::take_rank_ups());
     }
     if(platform) {
         std::array<int,4> gold{};

@@ -82,6 +82,16 @@ std::vector<std::string> poll(const console::Ram &ram);
 // Rank-ups since the last call (player slot, rank) for a notice.
 struct RankUp { int player=-1; std::string name; int rank=0; };
 std::vector<RankUp> take_rank_ups();
+// Bounties paid since the last call, oldest first (the level-end board, runtime/ui/gold_hud.h). At most
+// kBountyNotes are kept; older ones are dropped.
+struct BountyNote {
+    int player=-1; std::string name;          // name: the saved hero ("" without one)
+    uint32_t level=0; Bounty parts;
+    bool first_clear=true, boss=false, secret=false;
+    int kills=0, generators=0;
+};
+constexpr size_t kBountyNotes=16;
+std::vector<BountyNote> take_bounties();
 // Forget everything about the running game (board reset, New Game, a party).
 void reset();
 

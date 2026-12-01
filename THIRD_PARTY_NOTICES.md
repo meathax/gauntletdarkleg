@@ -221,6 +221,15 @@ The PC menu also draws, at run time, the game's own logo, parchment scroll,
 pewter frames and title lettering, read from the user's disk image into memory.
 None of that art is part of this repository or of the program.
 
+## Menu lettering: New Rocker (SIL Open Font License 1.1)
+
+`third_party/fonts/new_rocker/NewRocker-Regular.ttf` (upstream `ofl/newrocker/NewRocker-Regular.ttf`) is an
+unmodified copy from `google/fonts` at commit `199711f8c8d2cafc88f26c174152abfa18eb62c3`. Copyright (c) 2011,
+Pablo Impallari, Brenda Gallo and Rodrigo Fuenzalida, with Reserved Font Name "New Rocker". Licensed under the SIL Open Font License, Version 1.1;
+the complete licence text is in `third_party/fonts/new_rocker/OFL.txt`. It is embedded in the program as a byte
+array by `tools/embed_files.py` and is not sold on its own. Hashes are pinned in
+`third_party/dependency_downloads.json`.
+
 ## Achievement pop-up font: Grenze Gotisch (SIL Open Font License 1.1)
 
 `third_party/fonts/grenze_gotisch/GrenzeGotisch-Variable.ttf` (upstream

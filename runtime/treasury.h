@@ -43,6 +43,10 @@ uint64_t hoard(const std::string &name,const std::string &code);
 int add_hoard(const std::string &name,const std::string &code,uint64_t gold);
 bool cleared(const std::string &name,const std::string &code,uint32_t level);
 void mark_cleared(const std::string &name,const std::string &code,uint32_t level);
+// The game's 51 levels (realms 1-11; the tutorial and the secret treasure rooms are extras): progress counts these.
+constexpr int kLevels=51;
+bool counted_level(uint32_t level);
+int cleared_count(const std::string &name,const std::string &code);
 uint64_t generation();                            // changes with every change (UI refresh)
 }
 #endif

@@ -11,7 +11,8 @@
 //
 // The player renders the engine on its own 48 kHz device stream (platform.cpp), so new sounds keep their full
 // bandwidth instead of passing through the 31.25 kHz DCS path; voices start after the DCS queue latency so layers
-// land with the original. "ambience REALM" lines add looping beds per realm, crossfaded as the realm changes.
+// land with the original. "ambience SCOPE" lines add looping beds per realm or level (L<id>), crossfaded as it changes;
+// "ambspot SCOPE" lines add one-shots placed at random around the listener (birds, drips, distant howls).
 // Guest RAM is only read; with no map nothing is armed, filtered or mixed.
 #include "sound_events.h"
 
@@ -28,7 +29,7 @@ struct SoundEngineStats {
     uint64_t events = 0, matched = 0, started = 0, skipped_retrigger = 0, skipped_chance = 0, stolen = 0;
     uint64_t boss_cues = 0;  // host-side boss cues raised by the move tap (silent ROAR/TAUNT moves)
     unsigned voices = 0, rules = 0, clips = 0, suppressed_indices = 0, beds = 0;
-    int ambience_realm = -1;
+    int ambience_realm = -1, ambience_level = -1;
     size_t clip_bytes = 0;
     bool armed = false;
 };

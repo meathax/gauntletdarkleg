@@ -175,7 +175,7 @@ void AchievementsScreen::draw(float ui_scale) {
         const int col = int(i) % cols, row = int(i) / cols;
         const ImVec2 a(std::round(body.Min.x + col * (card_w + gap)), std::round(body.Min.y + row * row_h_ - scroll_));
         const ImVec2 b(a.x + card_w, a.y + card_h);
-        if (b.y < body.Min.y || a.y > body.Max.y) continue;
+        if (a.y < body.Min.y - 0.5f || b.y > body.Max.y + 0.5f) continue;   // only whole cards (the list edge fades)
         const ImU32 tier = achievement_toasts::tier_colour(d.tier);
         theme::stone_panel(list, a, b, 6 * s, e.unlocked, e.unlocked ? 0.97f : 0.9f);
         if (e.unlocked) {

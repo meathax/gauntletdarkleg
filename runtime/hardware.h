@@ -113,6 +113,15 @@ bool gdl_hardware_copy_dcs_program(uint32_t *words,size_t count);
 void gdl_hardware_set_frame_callback(void (*callback)(const uint32_t *rgba,
     uint32_t width,uint32_t height,uint64_t sequence,uint64_t bus_ticks,
     uint64_t refresh_attoseconds,void*),void *opaque);
+/* Optional companion of the frame callback for frames the producer does not keep
+ * (GPU renderer scanouts): called instead of it with rgba_vector pointing to the
+ * frame's std::vector<uint32_t> (empty: GPU-resident, no pixels). The consumer may
+ * swap that vector with one of its own (no copy); whatever it leaves there is
+ * reused by the producer for a later frame. Other frames still use the frame
+ * callback. Clear before destroying opaque. */
+void gdl_hardware_set_frame_take_callback(void (*callback)(void *rgba_vector,
+    uint32_t width,uint32_t height,uint64_t sequence,uint64_t bus_ticks,
+    uint64_t refresh_attoseconds,void*),void *opaque);
 /* Diagnostic-only direct GPU interrupt state. The pinned Vegas wiring leaves
  * this pin unconnected; vblank reaches Nile through the genuine SIO route. */
 bool gdl_hardware_video_pci_irq(void);

@@ -477,7 +477,9 @@ void FrontEnd::draw_screen(FrontEndScreen which,float ui_scale,float fade,float 
             const ImVec2 top(std::round(left+col_w*0.5f),y+std::round((1.0f-logo_in)*-10.0f*s));
             const theme::Image logo=theme::image(theme::Art::Logo);
             ImVec2 lmin,lmax;bool drawn=false;
-            const float halo=0.6f+0.4f*float(std::sin(clock*1.3));
+            // A warm flare as the title first appears, then a slow breathing glow.
+            const float flare=smooth(age/0.35f)*std::exp(-std::max(0.0f,age-0.35f)*1.6f);
+            const float halo=(0.6f+0.4f*float(std::sin(clock*1.3)))*(1.0f+2.2f*flare);
             const ImVec2 hc(top.x,top.y+max_h*0.5f);
             for(int i=4;i>=1;--i)list->AddCircleFilled(hc,col_w*0.16f*float(i),IM_COL32(255,150,50,int(10*halo*logo_in)),48);
             if(logo.valid&&theme::draw_logo_pixel_perfect(list,top,col_w,max_h,alpha(IM_COL32_WHITE,logo_in),&lmin,&lmax))drawn=true;
@@ -493,11 +495,12 @@ void FrontEnd::draw_screen(FrontEndScreen which,float ui_scale,float fade,float 
                 y+=e.y;
             }
             y+=std::round(30*s);
-            L::rule(list,left,left+col_w,y,0.55f*logo_in);
+            const float rk=ease_out(std::clamp((age-0.3f)/0.55f,0.0f,1.0f)),mid=left+col_w*0.5f;   // drawn out from the middle
+            if(rk>0.0f)L::rule(list,mid-col_w*0.5f*rk,mid+col_w*0.5f*rk,y,0.55f*logo_in);
             y+=std::round(26*s);
         }
         // ---- The choices: one column, the game's lettering, gold under the cursor.
-        const float item_px=std::round(30*s),item_h=std::round(50*s),text_x=left+std::round(40*s);
+        const float item_px=std::round(33*s),item_h=std::round(52*s),text_x=left+std::round(40*s);
         const float hero_px=ui::size::kLead;
         // The focus band is as wide as the longest choice plus room for the gem, the same on every row.
         float widest=0;
@@ -662,7 +665,10 @@ void FrontEnd::draw_screen(FrontEndScreen which,float ui_scale,float fade,float 
     if(!line.empty()&&!confirm){
         const ImVec2 e=ui::text_size(line.c_str(),ui::Font::Regular,ui::size::kBody);
         L::text(list,"body","detail",ImVec2(cx-std::min(e.x,body.GetWidth())*0.5f,y),line,ui::Font::Regular,ui::size::kBody,alpha(c.secondary,in),body.GetWidth());
+        y+=e.y+std::round(8*s);
     }
+    // The pausing player's gold progress (set by the platform, ui/gold_hud.h), under the choices.
+    if(!title&&pause_extra_)y+=pause_extra_(list,ImVec2(cx,y+std::round(10*s)),body.GetWidth(),s,player_);
     // ---- Exit to Menu asks first (it ends the game in progress).
     if(confirm){
         const float pw=std::min(body.GetWidth(),std::round(560*s)),ph=std::round(170*s);

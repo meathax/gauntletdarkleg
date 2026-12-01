@@ -5,6 +5,7 @@
 #include "presenter_stages.h"
 #include "hud_layout.h"
 #include "presenter_picture.h"
+#include "strip_compare.h"
 #include <d3dcompiler.h>
 #include "../shader_disk_cache.h"
 #include <cstdlib>
@@ -1033,21 +1034,8 @@ private:
     void finish_strip(Strip& s) {
         if(s.row<0||!s.map)return;
         const size_t bytes=size_t(s.width)*(format_==DXGI_FORMAT_R16G16B16A16_FLOAT?8:4);
-        if(prev_strip_.size()==bytes*strip_rows) {
-            uint32_t differing=0;
-            for(unsigned r=0;r<strip_rows;++r) {
-                const uint8_t* a=s.map+s.fp.Offset+size_t(r)*s.fp.Footprint.RowPitch;
-                const uint8_t* b=prev_strip_.data()+size_t(r)*bytes;
-                if(!std::memcmp(a,b,bytes))continue;
-                for(size_t x=0;x<bytes;x+=4) {
-                    const int d0=std::abs(int(a[x])-int(b[x])),d1=std::abs(int(a[x+1])-int(b[x+1])),d2=std::abs(int(a[x+2])-int(b[x+2]));
-                    differing+=(d0>6)|(d1>6)|(d2>6);
-                }
-            }
-            if(size_t(s.row)<trace_.size())trace_[size_t(s.row)].pixels=int32_t(differing);
-        }
-        prev_strip_.resize(bytes*strip_rows);
-        for(unsigned r=0;r<strip_rows;++r)std::memcpy(prev_strip_.data()+size_t(r)*bytes,s.map+s.fp.Offset+size_t(r)*s.fp.Footprint.RowPitch,bytes);
+        const int64_t differing=strip_compare_update(s.map+s.fp.Offset,s.fp.Footprint.RowPitch,strip_rows,bytes,prev_strip_);
+        if(differing>=0&&size_t(s.row)<trace_.size())trace_[size_t(s.row)].pixels=int32_t(differing);
         s.row=-1;
     }
     // Measurement: host time at which the GPU finished each frame (fence value), from a helper thread.
