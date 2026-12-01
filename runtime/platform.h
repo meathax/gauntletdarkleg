@@ -113,6 +113,8 @@ public:
     // Play style (docs/console_play.md), simulation thread: the gold price of one health purchase
     // (-1: health costs a credit, the arcade rule) and each player's gold, for the pause menu.
     void set_health_offer(int price,const std::array<int,4> &gold);
+    // Simulation thread: each player's health and who is alive in a level (bit n = player n+1), for the Buy health hint.
+    void set_hint_players(const std::array<int,4> &health,unsigned in_level);
     uint32_t game_status() const;
     void show_title();                 // UI thread
     void hide_front_end();             // UI thread

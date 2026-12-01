@@ -321,7 +321,7 @@ if(GDL_ENABLE_SDL)
         "${CMAKE_CURRENT_SOURCE_DIR}/third_party/fonts/new_rocker/NewRocker-Regular.ttf"
       COMMENT "Embedding the PC menu fonts"
       VERBATIM)
-    add_library(gdl_pc_menu STATIC runtime/pc_menu.cpp runtime/ui/option_previews.cpp runtime/gpu/scene_preview_capture.cpp runtime/quality_detect.cpp runtime/settings_profiles.cpp runtime/front_end.cpp runtime/menu_theme.cpp runtime/fsys.cpp runtime/ui/multiplayer_screen.cpp "${GDL_COMMON_UI_VENDOR}/ui.cpp" "${GDL_MENU_FONTS_CPP}")
+    add_library(gdl_pc_menu STATIC runtime/pc_menu.cpp runtime/ui/option_previews.cpp runtime/gpu/scene_preview_capture.cpp runtime/quality_detect.cpp runtime/settings_profiles.cpp runtime/front_end.cpp runtime/menu_theme.cpp runtime/fsys.cpp runtime/ui/multiplayer_screen.cpp runtime/ui/health_hint.cpp "${GDL_COMMON_UI_VENDOR}/ui.cpp" "${GDL_MENU_FONTS_CPP}")
     add_dependencies(gdl_pc_menu gdl_pc_ui_verify)
     target_include_directories(gdl_pc_menu PUBLIC runtime "${GDL_COMMON_UI_VENDOR}")
     target_link_libraries(gdl_pc_menu PUBLIC gdl_settings_transaction gdl_imgui)

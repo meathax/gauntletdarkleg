@@ -639,15 +639,18 @@ float pad_glyph(ImDrawList *list,ImVec2 at,float height,Prompt prompt,Pad pad){
         static constexpr const char *letters[4]={"B","A","Y","X"};letter=letters[face];
     }else{
         static constexpr const char *letters[4]={"A","B","X","Y"};
-        static constexpr ImU32 fills[4]={IM_COL32(64,150,60,255),IM_COL32(186,52,46,255),IM_COL32(48,98,190,255),IM_COL32(200,160,34,255)};
-        letter=letters[face];fill=fills[face];ink=IM_COL32(255,255,255,255);
+        // As on the controller: a dark button with the letter in its colour (green A, red B, blue X, yellow Y).
+        static constexpr ImU32 inks[4]={IM_COL32(110,214,96,255),IM_COL32(236,84,72,255),IM_COL32(92,150,246,255),IM_COL32(250,206,64,255)};
+        letter=letters[face];fill=IM_COL32(30,26,26,255);ink=inks[face];
     }
     list->AddCircleFilled(c,r,IM_COL32(0,0,0,170),24);
     list->AddCircleFilled(c,r*0.9f,fill,24);
     list->AddCircle(c,r*0.9f,kPewter,24,std::max(1.0f,height*0.05f));
     if(letter){
-        const float size=height*0.56f;const ImVec2 text=font->CalcTextSizeA(size,FLT_MAX,0,letter);
-        list->AddText(font,size,ImVec2(std::round(c.x-text.x*0.5f),std::round(c.y-text.y*0.5f)),ink,letter);
+        const float size=height*0.6f;const ImVec2 text=font->CalcTextSizeA(size,FLT_MAX,0,letter);
+        const ImVec2 at(std::round(c.x-text.x*0.5f),std::round(c.y-text.y*0.5f));
+        list->AddText(font,size,at,ink,letter);
+        list->AddText(font,size,at+ImVec2(std::max(0.6f,height*0.03f),0),ink,letter);   // a heavier letter, legible when small
     }else{
         const float s=r*0.42f,t=std::max(1.0f,height*0.08f);
         switch(face){

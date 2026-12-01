@@ -100,7 +100,7 @@ bool copy_tab_fields(gdl::PcSettings &to,const gdl::PcSettings &from,int tab){
         to.render_cap=from.render_cap;to.gamma=from.gamma;to.hdr=from.hdr;to.hdr_peak=from.hdr_peak;to.hdr_paper_white=from.hdr_paper_white;
         to.ui_scale=from.ui_scale;to.show_performance=from.show_performance;to.pause_unfocused=from.pause_unfocused;to.skip_boot=from.skip_boot;to.update_check=from.update_check;
         to.console_saves=from.console_saves;to.free_play=from.free_play;to.health_gold_cost=from.health_gold_cost;
-        to.continue_countdown=from.continue_countdown;to.boss_pace=from.boss_pace;
+        to.continue_countdown=from.continue_countdown;to.boss_pace=from.boss_pace;to.health_hint=from.health_hint;
         to.colour_assist=from.colour_assist;to.hud_opacity=from.hud_opacity;to.menu_high_contrast=from.menu_high_contrast;
         return true;
     case 1: // Enhancements: the preset's options, upscaling and frame rate, HUD style, CRT look
@@ -195,7 +195,7 @@ void copy_preview_fields(gdl::PcSettings &to,const gdl::PcSettings &from){
 
 #define GDL_MENU_FIELDS(X) \
     X("smooth_analog",smooth_analog) X("cheat_unlock_characters",cheat_unlock_characters) \
-    X("console_saves",console_saves) X("free_play",free_play) X("health_gold_cost",health_gold_cost) X("continue_countdown",continue_countdown) X("boss_pace",boss_pace) \
+    X("console_saves",console_saves) X("free_play",free_play) X("health_gold_cost",health_gold_cost) X("continue_countdown",continue_countdown) X("boss_pace",boss_pace) X("health_hint",health_hint) \
     X("window_mode",window_mode) X("fullscreen_refresh",fullscreen_refresh) \
     X("ui_scale",ui_scale) X("show_performance",show_performance) X("pause_unfocused",pause_unfocused) X("skip_boot",skip_boot) X("update_check",update_check) X("volume",volume) \
     X("audio_boost_db",audio_boost_db) X("widescreen",widescreen) X("wide_gameplay",wide_gameplay) X("ambient_light",ambient_light) \
@@ -979,6 +979,11 @@ struct PcMenu::Impl {
         if(s.free_play)row("Health cost in gold","Gold per health point when you buy health or continue. A top-up needs the full price. A continue you can pay for brings you back at full health; without the gold it is free at half health. 0 makes health free.",[&](float width){
             field(width,[&]{ImGui::SliderFloat("##health_gold",&s.health_gold_cost,0.0f,4.0f,s.health_gold_cost>0.0f?"%.2f gold":"Free",ImGuiSliderFlags_AlwaysClamp);});
         },"health_gold_cost");
+        if(s.free_play)row("Buy health hint","Shows the button that buys health, with the price, above your plate in the HUD. Smart: only when your health is low and you can pay for it. Always: whenever you can pay.",[&](float width){
+            static const std::vector<const char*> values={"smart","always","off"};
+            static const std::vector<std::string> names={"Smart","Always","Off"};
+            choice("##health_hint",values,names,s.health_hint,width);
+        },"health_hint");
         row("Continue countdown","When on, a fallen hero's continue offer runs out after a few seconds, as in the arcade.",[&](float){
             if(ui::toggle("##continue_countdown",s.continue_countdown))s.continue_countdown=!s.continue_countdown;
         },"continue_countdown");

@@ -12,6 +12,7 @@
 #include "ui/players_screen.h"
 #include "save_profile.h"
 #include "ui/achievements_screen.h"
+#include "ui/health_hint.h"
 #include "ui/achievement_toasts.h"
 #include "ui/gold_hud.h"
 #include "ui_sounds.h"
@@ -203,6 +204,7 @@ struct Platform::Impl {
     bool settings_only=false;
     std::atomic<uint32_t> game_status{0};
     std::atomic<int> health_price{-1};std::array<std::atomic<int>,4> player_gold{};
+    std::array<std::atomic<int>,4> player_health{};std::atomic<unsigned> level_players{0};   // the Buy health hint (ui/health_hint.h)
     // A (South) held since it gave the arcade START: its normal action stays
     // off until it is released, so a join press never becomes a Fight press.
     std::array<bool,4> south_latch{};
@@ -322,11 +324,42 @@ struct Platform::Impl {
         }
         if(gold_hud::take_chime())ui_sounds.play(UiSound::Join1,settings.volume);   // a Hoard rank-up banner
     }
+    // Buy health hint (ui/health_hint.h): per player, what buys for them (their controller's face style, or the
+    // keyboard keys of players 1 and 2) and whether they are in a level with the gold for it.
+    health_hint::Device hint_device(int p) {
+        if(auto *d=device(assigned[size_t(p)]);d&&d->pad) {
+            int style=prompt_style_override();
+            if(style<0)switch(SDL_GetGamepadType(d->pad)) {
+                case SDL_GAMEPAD_TYPE_PS3:case SDL_GAMEPAD_TYPE_PS4:case SDL_GAMEPAD_TYPE_PS5:style=1;break;
+                case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_PRO:case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_LEFT:
+                case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_RIGHT:case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_PAIR:style=2;break;
+                default:style=0;break;
+            }
+            return style==1?health_hint::Device::PlayStation:style==2?health_hint::Device::Nintendo:health_hint::Device::Xbox;
+        }
+        return p==0?health_hint::Device::KeyboardP1:p==1?health_hint::Device::KeyboardP2:health_hint::Device::None;
+    }
+    void draw_health_hint(const ImGuiViewport *vp) {
+        std::array<health_hint::Seat,4> seats{};
+        const unsigned level=level_players.load(std::memory_order_relaxed);
+        const bool online=multiplayer&&multiplayer->active();
+        for(int p=0;p<4;++p) {
+            auto &s=seats[size_t(p)];
+            // Online only this PC's own seat gets a hint (the others buy on their own PCs).
+            s.in_level=((level>>p)&1u)&&(!online||p==int(multiplayer->local_player()));
+            s.health=player_health[size_t(p)].load(std::memory_order_relaxed);
+            s.gold=player_gold[size_t(p)].load(std::memory_order_relaxed);
+            s.device=hint_device(online?0:p);   // online this PC plays with player 1's controls
+        }
+        health_hint::draw(ImGui::GetForegroundDrawList(),vp->WorkPos,vp->WorkSize,settings.ui_scale,settings.aspect_mode=="original"||settings.widescreen,
+                          health_hint::mode_of(settings.health_hint.c_str()),health_price.load(std::memory_order_relaxed),seats,SDL_GetTicks());
+    }
     void draw_multiplayer_toasts() {
         // Gold progress over the game (ui/gold_hud.h): the level-end bounty board, timed bounty cards, rank-up banners.
         if(!(menu&&menu->is_open())&&!front.active()&&!screen) {
             const auto* vp=ImGui::GetMainViewport();
             gold_hud::draw(ImGui::GetForegroundDrawList(),vp->WorkPos,vp->WorkSize,settings.ui_scale,settings.aspect_mode=="original"||settings.widescreen,SDL_GetTicks());
+            draw_health_hint(vp);
         }
         {
             const auto* vp=ImGui::GetMainViewport();
@@ -979,7 +1012,7 @@ struct Platform::Impl {
         }
         // GDL_PRESENT_REPORT_AT=seconds: an interim statistics report (to difference against the final one).
         if(report_at>0&&std::chrono::duration<double>(now-created).count()>=report_at){report_at=0;std::fprintf(stderr,"PRESENTER interim report%c%s",10,presenter_report().c_str());}
-        const bool wanted=(menu&&menu->is_open())||front.active()||front.transition_active()||settings.show_performance||(!focused&&!input_without_focus)||screen||!multiplayer_toasts.empty()||!achievement_queue.empty()||gold_hud::wanted(SDL_GetTicks())||hero_overlay::select_wanted()||quality_plaque_active()||movies->active();
+        const bool wanted=(menu&&menu->is_open())||front.active()||front.transition_active()||settings.show_performance||(!focused&&!input_without_focus)||screen||!multiplayer_toasts.empty()||!achievement_queue.empty()||gold_hud::wanted(SDL_GetTicks())||health_hint::wanted(SDL_GetTicks())||hero_overlay::select_wanted()||quality_plaque_active()||movies->active();
         if(!wanted) {
             if(overlay_shown){presenter->set_overlay(nullptr);overlay_shown=false;}
             return;
@@ -1312,7 +1345,7 @@ struct Platform::Impl {
             front.set_game_ready((game_status.load(std::memory_order_relaxed)&Platform::StatusAttractReady)!=0);
             front.draw(settings.ui_scale);
             ImGui::Render();drawn=true;
-        }else if(settings.show_performance||(!focused&&!input_without_focus)||!multiplayer_toasts.empty()||!achievement_queue.empty()||gold_hud::wanted(SDL_GetTicks())||hero_overlay::select_wanted()||quality_plaque_active()){
+        }else if(settings.show_performance||(!focused&&!input_without_focus)||!multiplayer_toasts.empty()||!achievement_queue.empty()||gold_hud::wanted(SDL_GetTicks())||health_hint::wanted(SDL_GetTicks())||hero_overlay::select_wanted()||quality_plaque_active()){
             const auto now=std::chrono::steady_clock::now();
             const double dt=std::chrono::duration<double>(now-metrics_time).count();
             if(dt>=.5){
@@ -2126,6 +2159,10 @@ void Platform::set_virtual_button(uint32_t id,int button,bool down) {
     throw std::runtime_error("unknown virtual controller");
 }
 void Platform::set_game_status(uint32_t status){impl->game_status.store(status,std::memory_order_relaxed);}
+void Platform::set_hint_players(const std::array<int,4> &health,unsigned in_level){
+    for(size_t p=0;p<4;++p)impl->player_health[p].store(health[p],std::memory_order_relaxed);
+    impl->level_players.store(in_level&15u,std::memory_order_relaxed);
+}
 void Platform::set_health_offer(int price,const std::array<int,4> &gold){
     impl->health_price.store(price,std::memory_order_relaxed);
     for(size_t p=0;p<4;++p)impl->player_gold[p].store(gold[p],std::memory_order_relaxed);

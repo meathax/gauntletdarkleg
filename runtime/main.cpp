@@ -1233,6 +1233,13 @@ static void console_play_poll(gdl::Machine &machine,PlaySaves &saves,gdl::Platfo
         std::array<int,4> gold{};
         for(int p=0;p<4;++p)gold[size_t(p)]=int(ram.u32(gdl::console::record(p)+gdl::console::kGold));
         platform->set_health_offer(c.free_play&&gdl::console::free_play(ram)?gdl::console::health_price(ram,c.health_gold):-1,gold);
+        std::array<int,4> health{};unsigned in_level=0;
+        const bool level=(ram.u32(gdl::console::kGameState)&0xC000u)==0x4000u;
+        for(int p=0;p<4;++p) {
+            health[size_t(p)]=int(ram.f32(gdl::console::record(p)+gdl::console::kHealth));   // a float in the record
+            if(level&&((ram.u32(gdl::console::kInGame)>>p)&1u)&&ram.u32(gdl::console::record(p)+gdl::console::kState)==1u)in_level|=1u<<p;
+        }
+        platform->set_hint_players(health,in_level);
     }
     gdl::console::entries_poll(ram,false);
     for(const auto &note:gdl::console::take_entry_notes())

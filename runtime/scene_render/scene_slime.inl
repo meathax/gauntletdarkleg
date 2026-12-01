@@ -14,7 +14,7 @@
 // still while the game pauses, with jumps such as a reload or a hitch folded into at most 1/30 s; plus GDL_SCENE_FX_TEST_DT per
 // rendered frame offline). Each slime carries a small spring state integrated on a fixed 720 Hz grid of that clock from the
 // drawn (interpolated) card position: smooth velocity / heading, a crawl cycle advanced by the distance travelled, body swing on
-// turns, jelly lean and squash from the acceleration, a hit ring, lunge (a hero within reach), emerge (a new creature) and death
+// turns, jelly lean and squash from the acceleration, a hit ring, lunge (the game's contact attack, action 0xC / 0x10), emerge (a new creature) and death
 // collapse (health at zero). The same motion gives the same state at any frame rate. The shader only reads that state; every
 // pattern stays in world-anchored coordinates round the slime.
 
@@ -48,6 +48,8 @@
         float pos[3] = {};                // creature record +0x2C (world; y is its floor)
         SlimeMotion m;                    // animation state (scene_slime_motion.h)
         double lunge_ready = -1.0e9;      // slime clock from which it may lunge again
+        bool attacking = false;           // its current / requested action was a contact attack (0xC / 0x10) last frame
+        uint16_t hit_count = 0;           // creature record +0x2AA (players struck so far) last frame
         float health = 0.0f;
         bool dead = false;                // its health reached zero (collapsing)
         float anim_disp[2] = {};          // offline scripted motion: world x, z displacement of the drawn body
@@ -224,11 +226,32 @@
                     s.m.kick_hit(ev_t, k, hd[0] * l, hd[1] * l);
                 }
                 if (std::isfinite(health) && health <= 0.0f && !s.dead) { s.dead = true; s.m.start_death(ev_t); }
-                // lunge: a hero within reach of the goo (the slime's melee) and not lunged lately (the game's attack state is not
-                // known; reach is the attack range of a touching enemy)
-                if (!s.dead && hdist < s.R + 2.2f && slime_clock >= s.lunge_ready && s.m.emerge > 0.9f) {
-                    s.m.start_lunge(ev_t, hd[0], hd[1]);
-                    s.lunge_ready = slime_clock + 1.6;
+                // lunge: the game's own contact attack. CreatureContact (0x8002F64C, src/game/enemy_move.c) runs when the slime
+                // touches its player: it notes the struck player (+0x2A8), raises the hit count (+0x2AA) and requests action 0xC
+                // (0x10 on every eighth hit); the current / requested action is +0xB4 / +0xB8. A new attack (the action turning
+                // to 0xC / 0x10, or the hit count rising) surges towards the struck hero (else the nearest one).
+                if (ram.ok(cr, 0x2B0u)) {
+                    const uint32_t act = ram.u32(cr + 0xB4u), want = ram.u32(cr + 0xB8u);
+                    const bool attacking = act == 0xCu || act == 0x10u || want == 0xCu || want == 0x10u;
+                    const uint16_t hits = ram.u16(cr + 0x2AAu);   // raised by the sleeping dead's contact; harmless for the slime
+                    const bool strike = (attacking && !s.attacking) || hits != s.hit_count;
+                    if (strike && !s.dead && slime_clock >= s.lunge_ready && s.m.emerge > 0.9f) {
+                        float td[2] = {hd[0], hd[1]};
+                        const uint32_t who = ram.u16(cr + 0x2A8u);   // EN_CR_HIT_PLAYER: u16, the player struck
+                        if (who < 4u) {
+                            const uint32_t pl = 0x8021E3F0u + who * 0x964u;
+                            if (ram.ok(pl, 0xCCu)) {
+                                const float ax = ram.f32(pl + 0x34u) - pd[0], az = ram.f32(pl + 0x3Cu) - pd[2];
+                                if (std::isfinite(ax) && std::isfinite(az) && ax * ax + az * az < 400.0f) { td[0] = ax; td[1] = az; }
+                            }
+                        }
+                        if (td[0] * td[0] + td[1] * td[1] > 1e-6f) {
+                            s.m.start_lunge(ev_t, td[0], td[1]);
+                            s.lunge_ready = slime_clock + 0.45;      // one surge per blow, not one per frame of the attack action
+                        }
+                    }
+                    s.attacking = attacking;
+                    s.hit_count = hits;
                 }
                 if (std::isfinite(health)) s.health = health;
                 const float fp[2] = {pd[0], pd[2]};
