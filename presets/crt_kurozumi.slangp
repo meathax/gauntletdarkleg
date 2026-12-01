@@ -1,7 +1,0 @@
-#reference "../third_party/slang-shaders/presets/crt-royale-kurozumi.slangp"
-warpX = "0.0"
-warpY = "0.0"
-geom_mode_runtime = "0.0"
-CURVATURE = "0.0"
-border_size = "0.000000"
-g_vignette = "0.000000"

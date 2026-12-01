@@ -1,8 +1,8 @@
 """Make the public source commit: only what GitHub should hold.
 
 The local `main` branch is the full development tree (READY package, tests, notes). GitHub's `main` holds only:
-the README and the pictures it shows, the source and tools needed to build the game and its release packages,
-and the licence notices. This script filters HEAD's tree through ALLOW below and commits the result on the local
+the source code, the README and the pictures it shows, and the release manifest. This script filters HEAD's tree
+through is_source() below and commits the result on the local
 branch `public` (parent: the previous public commit, so pushes stay fast-forward). Push it with
     git push origin public:main
 Nothing in the working tree or the local `main` branch is changed.
@@ -21,17 +21,30 @@ ROOT = Path(__file__).resolve().parents[1]
 BRANCH = 'refs/heads/public'
 MAX_BYTES = 95 * 1024 * 1024  # GitHub refuses files over 100 MB
 
-# Files and folders kept (prefixes end with '/'). README pictures are added from README.md itself.
-ALLOW = [
-    '.gitignore', '.gitattributes', 'README.md', 'THIRD_PARTY_NOTICES.md', 'CMakeLists.txt', 'recomplauncher.json',
-    'docs/progress.svg',
-    'src/', 'runtime/', 'third_party/', 'patches/', 'recomp/config/', 'presets/', 'assets/', 'tools/',
-]
-# Inside the kept folders: development-only material that is not needed to build the game or a release.
+# GitHub holds SOURCE CODE only (user, 2026-12-01), plus the README with the pictures it shows and the release manifest
+# (recomplauncher.json). Art, models, fonts, shader presets, binaries and notes stay local. Licence texts of vendored
+# third-party source stay with that source (its licences require it).
+FILES = ['.gitignore', '.gitattributes', 'README.md', 'recomplauncher.json', 'CMakeLists.txt', 'THIRD_PARTY_NOTICES.md']
+SOURCE_DIRS = ['src/', 'runtime/', 'tools/', 'third_party/', 'patches/', 'recomp/config/']
+# what counts as source inside SOURCE_DIRS: code, build scripts and build configuration
+SOURCE_EXT = {'.c', '.h', '.cpp', '.cc', '.hpp', '.inl', '.inc', '.s', '.asm', '.hlsl', '.glsl', '.py', '.ps1', '.sh', '.bat',
+              '.cmake', '.am', '.ac', '.m4', '.in', '.mk', '.toml', '.json', '.patch', '.rc', '.manifest', '.def', '.lua'}
+LICENCE = re.compile(r'(^|/)(LICEN[CS]E[^/]*|COPYING[^/]*|PATENTS|NOTICE[^/]*|BSD-3-Clause)$', re.I)
 DENY = [
     re.compile(r'^tools/boot/'),                 # start-up measurement scripts
     re.compile(r'^tools/replay_[^/]*\.py$'),     # test fixture replays (tests/ is not published)
 ]
+
+
+def is_source(path):
+    if path in FILES or LICENCE.search(path):
+        return path in FILES or any(path.startswith(d) for d in SOURCE_DIRS)
+    if not any(path.startswith(d) for d in SOURCE_DIRS) or any(d.search(path) for d in DENY):
+        return False
+    name = path.rsplit('/', 1)[-1]
+    if name in ('CMakeLists.txt', 'package_version') or name.endswith('.Dockerfile'):   # build scripts / inputs read by them
+        return True
+    return os.path.splitext(name)[1].lower() in SOURCE_EXT
 
 
 def git(*args, env=None, data=None):
@@ -61,7 +74,7 @@ def main():
         entries[path] = (mode, kind, sha, size)
     keep = readme_pictures(entries)
     for path in entries:
-        if any(path == a or (a.endswith('/') and path.startswith(a)) for a in ALLOW) and not any(d.search(path) for d in DENY):
+        if is_source(path):
             keep.add(path)
     big = [p for p in keep if entries[p][3] != '-' and int(entries[p][3]) > MAX_BYTES]
     if big:
