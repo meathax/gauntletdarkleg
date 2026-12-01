@@ -53,8 +53,25 @@ int main(int argc, char **argv) {
         const size_t from = std::min(mix.size(), size_t(3.0 * gdl::SoundEngine::kRate) * 2);
         for (size_t i = from; i < mix.size(); ++i) { acc += double(mix[i]) * mix[i]; peak = std::max(peak, std::fabs(mix[i])); }
         const double rms = std::sqrt(acc / double(std::max<size_t>(1, mix.size() - from)));
-        std::printf("level 0x%X rms %.1f dBFS peak %.1f dBFS spots %llu\n", level, 20 * std::log10(std::max(rms, 1e-9)),
-                    20 * std::log10(std::max<double>(peak, 1e-9)), (unsigned long long)(e.stats().started - spots0));
+        // Loudness (ITU-R BS.1770 K-weighting at 48 kHz: high shelf, then RLB high-pass; ungated, both channels):
+        // rumble counts for little, as it does to the ear, so calibrating on it keeps levels perceptually even.
+        double ksum = 0;
+        for (int ch = 0; ch < 2; ++ch) {
+            double s1[2] = {0, 0}, s2[2] = {0, 0};
+            for (size_t i = from + size_t(ch); i < mix.size(); i += 2) {
+                const double x = mix[i];
+                const double y1 = 1.53512485958697 * x + s1[0];
+                s1[0] = -2.69169618940638 * x + 1.69065929318241 * y1 + s1[1];
+                s1[1] = 1.19839281085285 * x - 0.73248077421585 * y1;
+                const double y2 = y1 + s2[0];
+                s2[0] = -2.0 * y1 + 1.99004745483398 * y2 + s2[1];
+                s2[1] = y1 - 0.99007225036621 * y2;
+                ksum += y2 * y2;
+            }
+        }
+        const double lufs = -0.691 + 10 * std::log10(std::max(ksum / double(std::max<size_t>(1, (mix.size() - from) / 2)), 1e-12));
+        std::printf("level 0x%X rms %.1f dBFS peak %.1f dBFS spots %llu lufs %.1f\n", level, 20 * std::log10(std::max(rms, 1e-9)),
+                    20 * std::log10(std::max<double>(peak, 1e-9)), (unsigned long long)(e.stats().started - spots0), lufs);
         std::fflush(stdout);
         char path[1024];
         std::snprintf(path, sizeof path, argv[4], level);

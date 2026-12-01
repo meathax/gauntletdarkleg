@@ -73,8 +73,18 @@ def bed(gain, *files, max_s=40):
     return ("bed", gain, max_s, list(files))
 
 
-def spot(gain, lo, hi, files, near=12, far=45, pitch=.06, max_s=10):
-    return ("spot", gain, lo, hi, near, far, pitch, max_s, list(files))
+def spot(gain, lo, hi, files, near=12, far=45, pitch=.06, max_s=10, move=0):
+    return ("spot", gain, lo, hi, near, far, pitch, max_s, list(files), move)
+
+
+def fly(gain, lo, hi, files, speed=25, near=4, far=40, pitch=.08, max_s=8):
+    """A spot that travels past the listener: starts FAR away, passes NEAR beside them at SPEED units/s."""
+    return spot(gain, lo, hi, files, near=near, far=far, pitch=pitch, max_s=max_s, move=speed)
+
+
+def verb(rt60, damp, wet):
+    """The level's acoustic space: engine reverb decay (s), brightness (0..1) and level (0..1)."""
+    return ("verb", rt60, damp, wet)
 
 
 # ---- palettes ------------------------------------------------------------------------------------------------------
@@ -224,6 +234,82 @@ P = {
                bed(-5, S + "2020/AMBIENCE_THE_HAUNTING_LOOP_02.flac", S + "2016/Drone_Horror_Swirling Wind_01.flac"),
                spot(-5, 9, 20, CHIMES + GONGS, near=15, far=50, pitch=.15), spot(-7, 12, 28, GHOSTS)],
 }
+
+# ---- gothic pass: dread undertones, fly-bys, rare distant events, and a room per palette ----------------------------
+WHISPERS = [S + "2019/CREATURE GHOST Male, Whisper, Breathe, Language, Short, DRY 01.flac",
+            S + "2020/Male Ghostly Voice, Hide, Creepy, Air, Spirit, Ethereal, Wet.flac",
+            S + "2020/Female Ghostly Breath, Reverse, Exhale, Air, Spirit, Ethereal, Wet 4.flac"]
+GHOST_PASS = [S + "2020/SFX_Ghost_Whoosh_Female_05.flac", S + "2020/SFX_Ghost_Whoosh_Female_13.flac",
+              S + "2020/SFX_Ghost_Whoosh_Male_03.flac", S + "2020/SFX_Ghost_Whoosh_Male_10.flac",
+              S + "2017/GHOSTS Pass-By Witchery Shiver.LR.flac"]
+FAR_THUNDER = [S + "2015/Thunder_Rumble_Deep_Fienup_003.flac", S + "2018/thunder_mountainous_distant_03.flac",
+               S + "2023/THUN_InsJ_Thunder_Distant_01_EQ.flac"] + THUNDER[:2]
+QUAKE = [S + "2018/Earthquake 3 - Big.flac", S + "2024/Bluezone_BC0292_alien_tripod_debris_rock_collapse_earthquake_rumble_large_005.flac",
+         S + "2017/GHOSTS Tremor Disturbed Aura.LR.flac"]
+WINGS = ["soundbible/rat_bat_swarm/626-Wings-Flapping.wav", "soundbible/rat_bat_swarm/627-Flapping-Wings.wav",
+         "soundbible/rat_bat_swarm/628-Flapping-Wings-3.wav"]
+TOLL = [S26 + "Ivo Vicic - Church Bells/04 Church Bells, Near Distance, In Church Tower-3 Different Bell 02.wav",
+        B + "bells_gongs/bell-1-o-clock-s3446.flac", B + "bells_gongs/1-church-bell-s0830.wav"]
+WOLF_FIGHT = [S + "2020/155 Wolves_fight_autumn.flac"] + WOLVES
+D_WOLF_NIGHT = S + "2018/WINTER Forest night dark moon with distant wolves howls, North Laurentian Woods, Canada_LOOP.LR.flac"
+D_WEREWOLF = S + "2020/Werewolf Background Atmosphere_Loop.flac"
+D_DOOM = S + "2015/amb_doomdrones_statiq_01.flac"
+D_DOOM2 = S + "2015/amb_doomdrones_stream_09.flac"
+D_DOOM3 = S + "2015/amb_doomdrones_mood_repeater_04.flac"
+D_BOOMS = S + "2023/AMBDsgn_Underwater Echoes & Booms, Ominous, Ringing_344 Audio_Geophonic Design.flac"
+D_FLUTTER = S + "2015/Drone Fluttering Madness.flac"
+D_SANCTUARY = S + "2023/Dark Ambience Drone Sanctuary Of Death.flac"
+D_STORM = S + "2015/Thunderstorm_Distant_Fienup_001.flac"
+D_MONKS = S + "2019/monks on mars.flac"
+
+GOTHIC = {  # palette -> (room (rt60, damp, wet), extra layers)
+    "swamp": ((1.4, .35, .14), [bed(-11, D_DOOM3), fly(-6, 14, 30, WINGS + CROWS, speed=18), spot(-11, 30, 70, WHISPERS, near=25, far=50)]),
+    "forest_dark": ((1.6, .35, .16), [bed(-6, D_WOLF_NIGHT), bed(-11, D_WEREWOLF), fly(-6, 12, 26, WINGS, speed=16),
+                                       spot(-9, 40, 90, WOLF_FIGHT, near=50, far=90, max_s=12), spot(-11, 30, 70, WHISPERS, near=20, far=45)]),
+    "forest_day": ((1.1, .45, .12), [fly(-7, 10, 22, WINGS, speed=14)]),
+    "spider_wood": ((1.8, .30, .18), [bed(-9, D_FLUTTER), fly(-5, 5, 12, BUGS + INSECTS, speed=12, near=2, far=14),
+                                       spot(-11, 25, 60, WHISPERS, near=10, far=30)]),
+    "cave": ((4.5, .30, .34), [bed(-13, D_DOOM2), fly(-5, 16, 36, BATS, speed=24, near=3, far=30), spot(-8, 45, 100, QUAKE, near=40, far=90, max_s=12)]),
+    "dungeon": ((3.2, .32, .30), [bed(-13, D_BOOMS), spot(-7, 20, 45, WHISPERS, near=3, far=12), fly(-8, 25, 55, GHOST_PASS, speed=20, near=3, far=25),
+                                   spot(-9, 50, 110, QUAKE, near=40, far=90, max_s=12)]),
+    "castle_hall": ((3.8, .38, .30), [bed(-12, D_DOOM), spot(-9, 25, 55, WHISPERS, near=4, far=16), fly(-8, 30, 60, GHOST_PASS, speed=22, near=3, far=30)]),
+    "castle_yard": ((2.2, .40, .20), [bed(-7, D_WOLF_NIGHT), spot(-6, 35, 80, TOLL, near=60, far=110, max_s=14), fly(-6, 12, 26, WINGS, speed=16),
+                                       fly(-9, 35, 75, GHOST_PASS, speed=22, near=4, far=30)]),
+    "rampart_storm": ((1.2, .50, .12), [bed(-6, D_STORM), spot(-4, 15, 35, FAR_THUNDER, near=90, far=150, max_s=12), fly(-6, 6, 14, GUSTS, speed=40, near=3, far=30)]),
+    "cliffs": ((1.5, .55, .12), [fly(-7, 8, 18, GUSTS, speed=35, near=3, far=30), fly(-8, 14, 30, WINGS, speed=18), spot(-9, 40, 90, FAR_THUNDER, near=100, far=160, max_s=12)]),
+    "high_wind": ((0.8, .60, .08), [fly(-5, 5, 12, GUSTS, speed=45, near=3, far=35), spot(-7, 25, 60, FAR_THUNDER, near=100, far=160, max_s=12)]),
+    "lava_cave": ((3.5, .25, .28), [bed(-12, D_DOOM), spot(-6, 30, 70, QUAKE, near=40, far=90, max_s=12), fly(-9, 30, 60, GHOST_PASS, speed=24, near=4, far=30)]),
+    "desert": ((0.8, .60, .08), [fly(-6, 7, 16, GUSTS, speed=35, near=3, far=30), spot(-11, 40, 90, WHISPERS, near=25, far=50)]),
+    "desert_city": ((1.8, .50, .16), [bed(-11, D_DOOM3), fly(-7, 8, 18, GUSTS, speed=30), fly(-10, 35, 75, GHOST_PASS, speed=20, near=4, far=30)]),
+    "tomb": ((4.0, .30, .32), [bed(-13, D_BOOMS), spot(-7, 18, 40, WHISPERS, near=3, far=12), fly(-8, 25, 55, GHOST_PASS, speed=20, near=3, far=25)]),
+    "ice_out": ((1.4, .60, .14), [fly(-5, 6, 14, GUSTS, speed=40, near=3, far=30), spot(-9, 40, 90, WOLF_FIGHT, near=50, far=90, max_s=12)]),
+    "ice_docks": ((1.2, .55, .12), [fly(-6, 8, 18, GUSTS, speed=35), spot(-9, 45, 100, TOLL, near=60, far=110, max_s=14)]),
+    "ice_mine": ((3.6, .45, .30), [bed(-13, D_DOOM2), spot(-7, 40, 90, QUAKE, near=40, far=90, max_s=12)]),
+    "ice_cave": ((4.8, .55, .34), [bed(-14, D_BOOMS), spot(-7, 40, 90, QUAKE, near=40, far=90, max_s=12), fly(-9, 30, 60, GUSTS, speed=30, near=3, far=25)]),
+    "waterfall_cave": ((4.0, .40, .30), [fly(-6, 16, 36, BATS, speed=24, near=3, far=30)]),
+    "cathedral": ((6.0, .36, .38), [bed(-10, D_SANCTUARY), bed(-12, D_MONKS), spot(-4, 30, 70, TOLL, near=40, far=80, max_s=14),
+                                     spot(-8, 20, 45, WHISPERS, near=4, far=18), fly(-8, 30, 60, GHOST_PASS, speed=18, near=4, far=35)]),
+    "hell": ((3.0, .28, .30), [bed(-9, D_DOOM), spot(-5, 25, 55, QUAKE, near=40, far=90, max_s=12), fly(-6, 14, 30, GHOST_PASS, speed=30, near=3, far=30),
+                               spot(-8, 15, 35, WHISPERS, near=4, far=15)]),
+    "town": ((1.6, .45, .15), [spot(-6, 50, 110, TOLL, near=60, far=110, max_s=14), fly(-7, 12, 26, WINGS, speed=16)]),
+    "graveyard": ((1.8, .40, .18), [bed(-5, D_WOLF_NIGHT), spot(-5, 35, 75, TOLL, near=50, far=100, max_s=14), spot(-7, 18, 40, WHISPERS, near=3, far=14),
+                                     fly(-6, 20, 45, GHOST_PASS, speed=18, near=3, far=30), fly(-7, 14, 30, WINGS, speed=16)]),
+    "sewer": ((3.4, .35, .32), [bed(-14, D_BOOMS), spot(-8, 25, 55, WHISPERS, near=3, far=12)]),
+    "battle": ((1.6, .45, .14), [bed(-7, D_STORM), spot(-5, 18, 40, FAR_THUNDER, near=90, far=150, max_s=12), fly(-6, 10, 24, WINGS + CROWS, speed=18)]),
+    "war_tent": ((1.4, .40, .16), [bed(-10, D_DOOM3), spot(-7, 25, 55, FAR_THUNDER, near=90, far=150, max_s=12)]),
+    "carnival": ((2.6, .40, .24), [bed(-11, D_FLUTTER), fly(-7, 20, 45, GHOST_PASS, speed=20, pitch=.2), spot(-9, 25, 55, WHISPERS, near=5, far=20, pitch=.15)]),
+    "dream_void": ((5.5, .40, .36), [bed(-10, D_MONKS), fly(-7, 18, 40, GHOST_PASS, speed=18, pitch=.2), spot(-9, 25, 55, WHISPERS, near=5, far=25, pitch=.2)]),
+    "sky": ((1.0, .60, .10), [fly(-5, 6, 14, GUSTS, speed=45, near=3, far=35), spot(-6, 25, 55, FAR_THUNDER, near=100, far=160, max_s=12)]),
+    "office": ((0.9, .50, .10), [spot(-11, 45, 100, WHISPERS, near=4, far=14)]),
+    "space": ((6.0, .45, .35), [bed(-12, D_DOOM2), fly(-7, 14, 30, GHOST_PASS, speed=26, pitch=.25)]),
+    "airship": ((1.0, .55, .10), [fly(-5, 6, 14, GUSTS, speed=40, near=3, far=30), spot(-5, 25, 55, FAR_THUNDER, near=100, far=160, max_s=12),
+                                   bed(-8, D_STORM)]),
+    "harbour": ((1.4, .50, .12), [fly(-7, 10, 22, WINGS, speed=16), spot(-9, 50, 110, TOLL, near=60, far=110, max_s=14)]),
+    "trench": ((1.3, .50, .12), [bed(-8, D_STORM), fly(-6, 8, 18, GUSTS, speed=35), fly(-7, 14, 30, WINGS + CROWS, speed=18)]),
+    "secret": ((3.5, .35, .30), [bed(-12, D_DOOM), spot(-8, 20, 45, WHISPERS, near=4, far=16), fly(-8, 25, 50, GHOST_PASS, speed=22)]),
+}
+for _name, (_room, _extra) in GOTHIC.items():
+    P[_name] = P[_name] + _extra + [verb(*_room)]
 
 # ---- levels: id -> (name, palette, target RMS dBFS, extra layers) ---------------------------------------------------
 # Targets: the louder realms (hell, battle, storms, lava) sit hotter; halls and tombs quieter so their spots carry.

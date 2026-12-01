@@ -19,8 +19,9 @@ import levels as L  # noqa: E402
 
 LIB = ROOT / "third_party/audio_library/sfx"
 CAL = HERE / "calibration.json"
-MAIN_MAX, LAYER_MAX = 28, 16  # seconds decoded per bed file: main layer, other layers (memory, docs/audio/AMBIENCE.md)
+MAIN_MAX, LAYER_MAX = 45, 30  # seconds per bed file: main layer, other layers (beds stream from the pack, docs/audio/AMBIENCE.md)
 MASTER = "master_gain_db -3"  # as in the full map (build_sound_map.py): it scales the ambience too
+KOFFSET = 2.1  # level targets are in RMS-like dBFS; loudness target = target + KOFFSET (same average level)
 BASE = 20.0                   # beds are normalised to -20 dBFS RMS: a bed at gain g plays at about g - 20 dBFS
 
 
@@ -44,20 +45,21 @@ def lines_for(scope, items, trim, prefix, missing, lengths=None):
             if not ok:
                 continue
             m = MAIN_MAX if first_bed else LAYER_MAX
-            if not first_bed:
-                ok = ok[:1]  # one file per detail layer keeps memory in check; the main layer alternates
             first_bed = False
             if lengths is not None:
                 for f in ok:
                     lengths[f] = max(lengths.get(f, 0), m)
                 m = max(lengths.get(f, m) for f in ok)  # one decoded length per file: shared clips decode once
             out.append(f"ambience {scope} {gain + trim:.1f} max={m} " + " ".join(q(f, prefix) for f in ok))
+        elif e[0] == "verb":
+            out.append(f"ambverb {scope} {e[1]} {e[2]} {e[3]}")
         else:
-            _, gain, lo, hi, near, far, pitch, max_s, files = e
+            _, gain, lo, hi, near, far, pitch, max_s, files, move = e
             ok = [f for f in files if (LIB / f).exists()]
             missing.update(f for f in files if f not in ok)
             if ok:
-                out.append(f"ambspot {scope} {gain + trim:.1f} {lo} {hi} {near} {far} pitch={pitch} max={max_s} "
+                mv = f" move={move}" if move else ""
+                out.append(f"ambspot {scope} {gain + trim:.1f} {lo} {hi} {near} {far} pitch={pitch} max={max_s}{mv} "
                            + " ".join(q(f, prefix) for f in ok))
     return out
 
@@ -110,8 +112,8 @@ def calibrate(passes, seconds):
         if r.returncode:
             sys.exit(r.stderr)
         worst = 0.0
-        for m in re.finditer(r"level 0x([0-9A-F]+) rms (-?[\d.]+) dBFS peak (-?[\d.]+) dBFS spots (\d+)", r.stdout):
-            lid, rms = int(m.group(1), 16), float(m.group(2))
+        for m in re.finditer(r"level 0x([0-9A-F]+) rms (-?[\d.]+) dBFS peak (-?[\d.]+) dBFS spots (\d+) lufs (-?[\d.]+)", r.stdout):
+            lid, rms = int(m.group(1), 16), float(m.group(5)) - KOFFSET  # K-weighted loudness, on the target scale
             target = L.LEVELS[lid][2]
             cur = cal.get(f"0x{lid:X}", target + BASE - 3.0)
             cal[f"0x{lid:X}"] = round(cur + (target - rms) * .9, 1)

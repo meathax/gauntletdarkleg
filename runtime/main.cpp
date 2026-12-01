@@ -1249,8 +1249,10 @@ static void console_play_poll(gdl::Machine &machine,PlaySaves &saves,gdl::Platfo
         std::cout<<"Play style: continue "<<(counts.paid!=seen_continues.paid?"paid in gold, full health":"free, half health")<<std::endl;
         seen_continues=counts;
     }
-    if(const auto refusal=gdl::console::take_refusal();refusal.player>=0)
+    if(const auto refusal=gdl::console::take_refusal();refusal.player>=0) {
         std::cout<<"Play style: player "<<refusal.player+1<<" needs "<<refusal.price<<" gold for health and has "<<refusal.gold<<std::endl;
+        if(platform)platform->note_health_refusal(refusal.player,refusal.price,refusal.gold);
+    }
     static std::chrono::steady_clock::time_point next_autosave{};
     static uint64_t completed=0;
     if(c.saves) {

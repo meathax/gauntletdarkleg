@@ -18,6 +18,8 @@ namespace gdl::health_hint {
 
 constexpr int kLow = 400;     // health under this is "low" (heroes start at 884 and lose about 1 a second)
 constexpr int kRearm = 600;   // health back over this lets the next low spell beat again
+constexpr int kKeep = 480;    // a shown hint stays until health is back over this (no flicker around kLow)
+constexpr int kCritical = 150; // under this the heart keeps a slow beat and the hint does not dim
 
 enum class Device { None, Xbox, PlayStation, Nintendo, KeyboardP1, KeyboardP2 };
 enum class Mode { Off, Smart, Always };
@@ -34,6 +36,9 @@ struct Seat {
 // full height. Draws on `list`.
 void draw(ImDrawList *list, ImVec2 pos, ImVec2 size, float ui_scale, bool side_bands, Mode mode, int price,
           const std::array<Seat, 4> &seats, uint64_t now_ms);
+// A purchase the game refused for want of gold (console::take_refusal): that player's hint shows the price in red
+// with how much gold is missing, shaking once, for a moment. UI thread.
+void refused(int player, int price, int gold, uint64_t now_ms);
 // Something is shown or animating (keeps the overlay frame running).
 bool wanted(uint64_t now_ms);
 // Forget per-session state (a board reset / New Game): the next hint says "Buy health" again.

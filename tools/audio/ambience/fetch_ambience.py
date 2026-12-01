@@ -55,6 +55,17 @@ SONNISS = [
     (2017, "RT_office, heater tone 2.flac"), (2024, "MOD011.flac"), (2017, "Hvac,Cooling unit,Refrigerator,Int,Drone,Rattle,Roomtone,Loop.flac"),
     (2018, "Space_Ambiences_03.flac"), (2017, "SPDR - Jupiter - Massive, Heavy Wind, Big.flac"),
     (2019, "PM_COSTAL_SPAIN_11 Marina, Docks, Floating Pier, Deck, Waves, Wind, Sail Flap, Flags, Creaks"),
+    # gothic pass: dread undertones, distant events, fly-bys
+    (2018, "WINTER Forest night dark moon with distant wolves howls"), (2020, "Werewolf Background Atmosphere_Loop.flac"),
+    (2015, "amb_doomdrones_statiq_01.flac"), (2015, "amb_doomdrones_stream_09.flac"), (2015, "amb_doomdrones_mood_repeater_04.flac"),
+    (2017, "Sinister Moment 001.flac"), (2023, "AMBDsgn_Underwater Echoes & Booms, Ominous, Ringing"), (2015, "Drone Fluttering Madness.flac"),
+    (2015, "Thunderstorm_Distant_Fienup_001.flac"), (2015, "Thunder_Rumble_Deep_Fienup_003.flac"), (2018, "thunder_mountainous_distant_03.flac"),
+    (2023, "THUN_InsJ_Thunder_Distant_01_EQ.flac"), (2017, "GHOSTS Pass-By Witchery Shiver.LR.flac"), (2017, "GHOSTS Tremor Disturbed Aura.LR.flac"),
+    (2020, "SFX_Ghost_Whoosh_Female_05.flac"), (2020, "SFX_Ghost_Whoosh_Female_13.flac"), (2020, "SFX_Ghost_Whoosh_Male_03.flac"),
+    (2020, "SFX_Ghost_Whoosh_Male_10.flac"), (2019, "CREATURE GHOST Male, Whisper, Breathe, Language, Short, DRY 01.flac"),
+    (2020, "Male Ghostly Voice, Hide, Creepy, Air, Spirit, Ethereal, Wet.flac"), (2020, "Female Ghostly Breath, Reverse, Exhale, Air, Spirit, Ethereal, Wet 4.flac"),
+    (2020, "155 Wolves_fight_autumn.flac"), (2018, "Earthquake 3 - Big.flac"),
+    (2024, "Bluezone_BC0292_alien_tripod_debris_rock_collapse_earthquake_rumble_large_005.flac"), (2019, "monks on mars.flac"),
 ]
 BSB = {  # BigSoundBank id: title
     "0998": "Frogs 2", "1051": "Wind and tree squeaks", "1349": "Froux peat bogs", "2135": "Cave 1", "2136": "Cave 2",

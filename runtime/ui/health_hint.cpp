@@ -32,6 +32,8 @@ struct State {
     uint64_t bought = 0;         // when a purchase was seen (ms), 0: none
     int gain = 0;                // health it gave
     float pos_x = 0;             // last pill centre (for the purchase flash after it is hidden)
+    uint64_t refused = 0;        // when a purchase was refused (ms), 0: none
+    int missing = 0;             // gold it lacked
 };
 std::array<State, 4> g_state;
 bool g_labelled[4] = {};         // "Buy health" has been shown to this player this session
@@ -76,6 +78,13 @@ void reset() {
     for (bool &b : g_labelled) b = false;
 }
 
+void refused(int player, int price, int gold, uint64_t now_ms) {
+    if (player < 0 || player > 3) return;
+    g_state[size_t(player)].refused = now_ms ? now_ms : 1;
+    g_state[size_t(player)].missing = std::max(1, price - gold);
+    g_busy_until = std::max(g_busy_until, now_ms + 2200);
+}
+
 void mark_seen() { for (bool &b : g_labelled) b = true; }
 
 bool wanted(uint64_t now_ms) { return now_ms < g_busy_until; }
@@ -106,10 +115,15 @@ void draw(ImDrawList *list, ImVec2 pos, ImVec2 size, float ui_scale, bool side_b
         st.last_gold = seat.in_level ? seat.gold : -1;
 
         const bool can_buy = mode != Mode::Off && price >= 0 && seat.in_level && seat.device != Device::None && seat.gold >= price;
-        const bool low = seat.health < kLow;
+        // Low with hysteresis: a hint that is up stays until the health is clearly back (food, a top-up).
+        const bool low = seat.health < (st.since ? kKeep : kLow);
+        const bool critical = seat.health < kCritical;
         if (seat.health >= kRearm || !seat.in_level) st.armed = true;
         const bool recent_buy = st.bought && now - st.bought < 1400;
-        const bool want = can_buy && (mode == Mode::Always || low) && !recent_buy;
+        // Refused for want of gold: shown for a moment whatever the health (the player asked).
+        const bool refusing = st.refused && now - st.refused < 1900 && mode != Mode::Off && price > 0 && seat.in_level && seat.device != Device::None;
+        if (st.refused && !refusing && now - st.refused >= 1900) st.refused = 0;
+        const bool want = ((can_buy && (mode == Mode::Always || low)) || refusing) && !recent_buy;
         if (want && !st.since) { st.since = now; st.beat = st.armed && low; if (low) st.armed = false; }
         if (!want) st.since = 0;
         st.shown = std::clamp(st.shown + (want ? dt / 0.28f : -dt / 0.35f), 0.0f, 1.0f);
@@ -118,8 +132,10 @@ void draw(ImDrawList *list, ImVec2 pos, ImVec2 size, float ui_scale, bool side_b
         const float plate_l = pic.x + kPlateL[p] * pic_w, plate_r = pic.x + kPlateR[p] * pic_w, top = pic.y + kPlateTop * pic_h;
         const float h = std::round(46 * u), pad = std::round(14 * u), gap = std::round(9 * u);
         const float glyph_h = std::round(31 * u);
-        const bool label = !g_labelled[p] && mode != Mode::Off;
-        const std::string price_text = price > 0 ? std::to_string(price) : std::string("Free");
+        // Refused: the coin and how much gold is missing ("136 more") in place of the price, in red.
+        const bool label = !refusing && !g_labelled[p] && mode != Mode::Off;
+        const char *label_text = "Buy health";
+        const std::string price_text = refusing ? std::to_string(st.missing) + " more" : price > 0 ? std::to_string(price) : std::string("Free");
         const float text_px = std::round(25 * u), label_px = std::round(22 * u);
         float glyph_w = 0;
         const bool keyboard = seat.device == Device::KeyboardP1 || seat.device == Device::KeyboardP2;
@@ -127,7 +143,7 @@ void draw(ImDrawList *list, ImVec2 pos, ImVec2 size, float ui_scale, bool side_b
         const theme::Pad pad_style = seat.device == Device::PlayStation ? theme::Pad::PlayStation : seat.device == Device::Nintendo ? theme::Pad::Nintendo : theme::Pad::Xbox;
         glyph_w = keyboard ? theme::keycap(nullptr, ImVec2(), glyph_h, key) : theme::pad_glyph(nullptr, ImVec2(), glyph_h, theme::Prompt::Extra, pad_style);
         const ImVec2 pe = font->CalcTextSizeA(text_px, FLT_MAX, 0, price_text.c_str());
-        const ImVec2 le = font->CalcTextSizeA(label_px, FLT_MAX, 0, "Buy health");
+        const ImVec2 le = font->CalcTextSizeA(label_px, FLT_MAX, 0, label_text);
         const float heart_r = std::round(12 * u), coin_r = price > 0 ? std::round(10 * u) : 0.0f;
         float w = pad + glyph_w + gap + (label ? le.x + gap : 0.0f) + heart_r * 2 + gap + (coin_r > 0 ? coin_r * 2 + std::round(4 * u) : 0.0f) + pe.x + pad;
         const float cx = std::clamp(pic.x + kHealthX[p] * pic_w, plate_l + w * 0.5f + 2 * u, plate_r - w * 0.5f - 2 * u);
@@ -158,22 +174,37 @@ void draw(ImDrawList *list, ImVec2 pos, ImVec2 size, float ui_scale, bool side_b
         }
         if (st.shown <= 0.001f) continue;
         g_busy_until = std::max(g_busy_until, now + 400);
-        if (want && label && st.shown >= 1.0f && st.since && now - st.since > 2500) g_labelled[p] = true;   // seen: next time no words
+        if (want && label && !refusing && st.shown >= 1.0f && st.since && now - st.since > 2500) g_labelled[p] = true;   // seen: next time no words
 
         // ---- Visibility, rise, beats and dimming.
         const float age = st.since ? float(now - st.since) / 1000.0f : 10.0f;
         const float vis = ease_out(st.shown);
-        const float dim = (mode == Mode::Always && !low) ? 0.55f : age > 6.0f ? std::max(0.62f, 1.0f - (age - 6.0f) / 1.5f * 0.38f) : 1.0f;
+        float dim = (mode == Mode::Always && !low) ? 0.55f : age > 6.0f ? std::max(0.62f, 1.0f - (age - 6.0f) / 1.5f * 0.38f) : 1.0f;
+        if (critical || refusing) dim = std::max(dim, 0.9f);
         float beat = 0;
         if (st.beat && age < 2.0f) {   // two heartbeats ("lub-dub") then still
             auto bump = [&](float t0) { const float x = (age - t0) / 0.16f; return x > 0 && x < 1 ? std::sin(x * 3.14159f) : 0.0f; };
             beat = bump(0.30f) + 0.6f * bump(0.48f) + bump(1.10f) + 0.6f * bump(1.28f);
         }
+        // Critical health: the heart alone keeps a slow, quiet beat (the pill itself stays still).
+        float heart_beat = beat;
+        if (critical && age >= 2.0f) {
+            const float ph = std::fmod(float(now % 100000u) / 1000.0f, 1.25f) / 0.16f;
+            heart_beat = ph < 1.0f ? std::sin(ph * 3.14159f) * 0.8f : 0.0f;
+        }
+        // Refused: one quick shake.
+        float shake = 0;
+        if (refusing) {
+            const float rt = float(now - st.refused) / 1000.0f;
+            if (rt < 0.45f) shake = std::sin(rt * 48.0f) * (1.0f - rt / 0.45f) * 6.0f * u;
+        }
+        // Bought: a short bright pop as it goes.
+        const float flash = st.bought && now - st.bought < 260 ? 1.0f - float(now - st.bought) / 260.0f : 0.0f;
         const float a = vis * dim;
-        const float scale = 1.0f + 0.07f * beat;
+        const float scale = 1.0f + 0.07f * beat + 0.08f * flash;
         const float rise = std::round((1.0f - vis) * 8 * u);
         const float bw = w * scale, bh = h * scale;
-        const ImVec2 b0(std::round(cx - bw * 0.5f), std::round(top - std::round(12 * u) - bh + rise)), b1(b0.x + bw, b0.y + bh);
+        const ImVec2 b0(std::round(cx - bw * 0.5f + shake), std::round(top - std::round(12 * u) - bh + rise)), b1(b0.x + bw, b0.y + bh);
         const ImVec2 mid((b0.x + b1.x) * 0.5f, (b0.y + b1.y) * 0.5f);
 
         // Glow in the hero's colour behind it while it beats, a shadow below.
@@ -189,12 +220,14 @@ void draw(ImDrawList *list, ImVec2 pos, ImVec2 size, float ui_scale, bool side_b
                 col = (col & ~IM_COL32_A_MASK) | (ImU32(232 * a) << IM_COL32_A_SHIFT);
             }
         }
-        list->AddRect(b0, b1, alpha(mix(IM_COL32(150, 110, 54, 255), kGold, 0.4f + 0.6f * beat), a), bh * 0.5f, std::max(1.0f, 1.4f * u));
+        const ImU32 rim = refusing ? IM_COL32(214, 70, 52, 255) : mix(IM_COL32(150, 110, 54, 255), kGold, 0.4f + 0.6f * beat);
+        list->AddRect(b0, b1, alpha(rim, a), bh * 0.5f, std::max(1.0f, 1.4f * u));
+        if (flash > 0) list->AddRectFilled(b0, b1, IM_COL32(255, 236, 180, int(150 * flash)), bh * 0.5f);
         list->AddLine(ImVec2(b0.x + bh * 0.6f, b1.y - std::max(1.0f, u)), ImVec2(b1.x - bh * 0.6f, b1.y - std::max(1.0f, u)), alpha(kHero[p], 0.85f * a), std::max(1.0f, 1.6f * u));
         // A small caret pointing down at the HEALTH number.
         const float cr = std::round(5 * u);
         const float caret_x = std::clamp(pic.x + kHealthX[p] * pic_w, b0.x + bh * 0.6f, b1.x - bh * 0.6f);
-        list->AddTriangleFilled(ImVec2(caret_x - cr, b1.y - 1), ImVec2(caret_x + cr, b1.y - 1), ImVec2(caret_x, b1.y + cr), alpha(mix(IM_COL32(150, 110, 54, 255), kGold, 0.5f), a));
+        list->AddTriangleFilled(ImVec2(caret_x - cr, b1.y - 1), ImVec2(caret_x + cr, b1.y - 1), ImVec2(caret_x, b1.y + cr), alpha(refusing ? IM_COL32(214, 70, 52, 255) : mix(IM_COL32(150, 110, 54, 255), kGold, 0.5f), a));
 
         // Contents, left to right: the button, "Buy health" (first time), the heart, the coin and price.
         float x = b0.x + pad * scale;
@@ -211,15 +244,15 @@ void draw(ImDrawList *list, ImVec2 pos, ImVec2 size, float ui_scale, bool side_b
             x += glyph_w + gap;
         }
         if (label) {
-            list->AddText(font, label_px, ImVec2(std::round(x), std::round(mid.y - le.y * 0.5f)), alpha(kIvory, a), "Buy health");
+            list->AddText(font, label_px, ImVec2(std::round(x), std::round(mid.y - le.y * 0.5f)), alpha(refusing ? IM_COL32(240, 120, 100, 255) : kIvory, a), label_text);
             x += le.x + gap;
         }
-        heart(list, ImVec2(x + heart_r, mid.y + heart_r * 0.08f), heart_r * (1.0f + 0.18f * beat), kHero[p], a);
+        heart(list, ImVec2(x + heart_r, mid.y + heart_r * 0.08f), heart_r * (1.0f + 0.18f * heart_beat), refusing ? mix(kHero[p], IM_COL32(90, 84, 80, 255), 0.6f) : kHero[p], a);
         x += heart_r * 2 + gap;
         if (coin_r > 0) { coin(list, ImVec2(x + coin_r, mid.y), coin_r, a); x += coin_r * 2 + std::round(4 * u); }
         const ImVec2 tp(std::round(x), std::round(mid.y - pe.y * 0.5f));
         list->AddText(font, text_px, tp + ImVec2(u, u), IM_COL32(0, 0, 0, int(160 * a)), price_text.c_str());
-        list->AddText(font, text_px, tp, alpha(IM_COL32(255, 222, 140, 255), a), price_text.c_str());
+        list->AddText(font, text_px, tp, alpha(refusing ? IM_COL32(240, 104, 84, 255) : IM_COL32(255, 222, 140, 255), a), price_text.c_str());
     }
 }
 

@@ -115,6 +115,8 @@ public:
     void set_health_offer(int price,const std::array<int,4> &gold);
     // Simulation thread: each player's health and who is alive in a level (bit n = player n+1), for the Buy health hint.
     void set_hint_players(const std::array<int,4> &health,unsigned in_level);
+    // Simulation thread: the game refused a health purchase for want of gold (the hint shows what is missing).
+    void note_health_refusal(int player,int price,int gold);
     uint32_t game_status() const;
     void show_title();                 // UI thread
     void hide_front_end();             // UI thread

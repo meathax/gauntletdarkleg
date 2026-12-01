@@ -205,6 +205,7 @@ struct Platform::Impl {
     std::atomic<uint32_t> game_status{0};
     std::atomic<int> health_price{-1};std::array<std::atomic<int>,4> player_gold{};
     std::array<std::atomic<int>,4> player_health{};std::atomic<unsigned> level_players{0};   // the Buy health hint (ui/health_hint.h)
+    std::atomic<uint32_t> refusal_serial{0};std::atomic<int> refusal_player{-1},refusal_price{0},refusal_gold{0};uint32_t refusal_seen=0;
     // A (South) held since it gave the arcade START: its normal action stays
     // off until it is released, so a join press never becomes a Fight press.
     std::array<bool,4> south_latch{};
@@ -350,6 +351,11 @@ struct Platform::Impl {
             s.health=player_health[size_t(p)].load(std::memory_order_relaxed);
             s.gold=player_gold[size_t(p)].load(std::memory_order_relaxed);
             s.device=hint_device(online?0:p);   // online this PC plays with player 1's controls
+        }
+        if(const uint32_t serial=refusal_serial.load(std::memory_order_acquire);serial!=refusal_seen) {
+            refusal_seen=serial;
+            const int who=refusal_player.load(std::memory_order_relaxed);
+            health_hint::refused(online?(who==int(multiplayer->local_player())?who:-1):who,refusal_price.load(std::memory_order_relaxed),refusal_gold.load(std::memory_order_relaxed),SDL_GetTicks());
         }
         health_hint::draw(ImGui::GetForegroundDrawList(),vp->WorkPos,vp->WorkSize,settings.ui_scale,settings.aspect_mode=="original"||settings.widescreen,
                           health_hint::mode_of(settings.health_hint.c_str()),health_price.load(std::memory_order_relaxed),seats,SDL_GetTicks());
@@ -2162,6 +2168,10 @@ void Platform::set_game_status(uint32_t status){impl->game_status.store(status,s
 void Platform::set_hint_players(const std::array<int,4> &health,unsigned in_level){
     for(size_t p=0;p<4;++p)impl->player_health[p].store(health[p],std::memory_order_relaxed);
     impl->level_players.store(in_level&15u,std::memory_order_relaxed);
+}
+void Platform::note_health_refusal(int player,int price,int gold){
+    impl->refusal_player.store(player,std::memory_order_relaxed);impl->refusal_price.store(price,std::memory_order_relaxed);
+    impl->refusal_gold.store(gold,std::memory_order_relaxed);impl->refusal_serial.fetch_add(1,std::memory_order_release);
 }
 void Platform::set_health_offer(int price,const std::array<int,4> &gold){
     impl->health_price.store(price,std::memory_order_relaxed);

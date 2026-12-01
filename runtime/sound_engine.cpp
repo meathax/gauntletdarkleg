@@ -139,12 +139,19 @@ struct Bed {
     double pos = 0;
     float level = 0;
     std::shared_ptr<BedStream> stream;  // streamed clip: its decoder; pos is then the logical frame (BedStream)
+    // Swell: a slow, irregular level drift (two incommensurate sines) so layers rise and recede instead of sitting
+    // static; the main layer of a scope drifts +-1.5 dB, detail layers +-4 dB. Set at install.
+    float swell_db = 0, ph1 = 0, ph2 = 0, hz1 = .05f, hz2 = .031f;
 };
+// Ambience room (sound map "ambverb SCOPE RT60 DAMP WET"): the engine reverb settings while that scope plays, in place
+// of the realm's (kRealmVerb). Stored as a clip-less rule of bank AMBVERB whose name carries the values.
+struct AmbVerb { int scope = -1; float rt60 = 1.2f, damp = .45f, wet = .16f; };
 // Ambience spot (sound map "ambspot ..."): a rule (bank AMBSPOT) whose one-shots play at random points around the
 // listener every MIN..MAX seconds while its scope is in play. Parameters travel in the rule name, so packs keep them.
 struct Spot {
     int scope = -1, rule = -1;
     float min_s = 5, max_s = 15, near_d = 10, far_d = 40;
+    float move = 0;    // units per second: > 0 = the one-shot travels past the listener (fly-by) instead of standing
     double wait = -1;  // seconds until the next one-shot; < 0 = inactive
 };
 
@@ -156,6 +163,8 @@ struct Voice {
     float gain = 1;
     bool spatial = false, has_pos = false, started = false;
     float src[3] = {0, 0, 0};
+    float vel[3] = {0, 0, 0};  // units per second (moving ambience spots)
+    bool moving = false;
     uint32_t pos_addr = 0;
     float gl = 0, gr = 0, lp = 1;  // current (ramped) channel gains and low-pass coefficient
     float lp_state[2] = {0, 0};
@@ -302,6 +311,7 @@ struct SoundEngine::Impl {
     int ambience_realm = -1;  // realm whose beds play (-1: none, outside play)
     int ambience_level = -1;  // level id (0x8021CBE8) while in play
     std::vector<Spot> spots;
+    std::vector<AmbVerb> verbs;
     double spot_clock = 0;    // seconds of mixed audio (spot retrigger clock)
     float master = 1.f;
     float listener[3] = {0, 0, 0};
@@ -401,9 +411,26 @@ struct SoundEngine::Impl {
             if (rules[i].bank != "AMBSPOT") continue;
             Spot sp;
             sp.rule = int(i);
-            if (std::sscanf(rules[i].name.c_str(), "S%d_%f_%f_%f_%f", &sp.scope, &sp.min_s, &sp.max_s, &sp.near_d, &sp.far_d) == 5 &&
-                sp.min_s > 0 && sp.max_s >= sp.min_s && sp.far_d >= sp.near_d)
+            const int got = std::sscanf(rules[i].name.c_str(), "S%d_%f_%f_%f_%f_M%f", &sp.scope, &sp.min_s, &sp.max_s, &sp.near_d,
+                                        &sp.far_d, &sp.move);
+            if (got >= 5 && sp.min_s > 0 && sp.max_s >= sp.min_s && sp.far_d >= sp.near_d) {
+                if (got < 6) sp.move = 0;
                 spots.push_back(sp);
+            }
+        }
+        verbs.clear();
+        for (const auto &r : rules) {
+            AmbVerb v;
+            if (r.bank == "AMBVERB" && std::sscanf(r.name.c_str(), "S%d_%f_%f_%f", &v.scope, &v.rt60, &v.damp, &v.wet) == 4)
+                verbs.push_back(v);
+        }
+        std::vector<int> seen;
+        for (auto &b : beds) {
+            const bool main = std::find(seen.begin(), seen.end(), b.realm) == seen.end();
+            if (main) seen.push_back(b.realm);
+            b.swell_db = main ? 1.5f : 4.f;
+            b.ph1 = rand01() * 2 * kPi; b.ph2 = rand01() * 2 * kPi;
+            b.hz1 = .03f + .05f * rand01(); b.hz2 = .011f + .03f * rand01();
         }
     }
 
@@ -437,7 +464,21 @@ struct SoundEngine::Impl {
             e.pos[1] = listener[1] + (rand01() - .5f) * 4.f;
             e.pos[2] = listener[2] + std::sin(a) * dist;
             e.game_time = float(spot_clock);
+            float vel[3] = {0, 0, 0};
+            if (s.move > 0) {  // fly-by: from FAR on one side, passing NEAR beside the listener, out the other side
+                const float side = rand01() < .5f ? -1.f : 1.f;
+                e.pos[0] = listener[0] + std::cos(a) * s.far_d;
+                e.pos[2] = listener[2] + std::sin(a) * s.far_d;
+                const float px = listener[0] - std::sin(a) * side * s.near_d, pz = listener[2] + std::cos(a) * side * s.near_d;
+                const float dx = px - e.pos[0], dz = pz - e.pos[2], len = std::max(1e-3f, std::sqrt(dx * dx + dz * dz));
+                vel[0] = dx / len * s.move; vel[2] = dz / len * s.move;
+            }
+            const uint64_t before = serial;
             start(s.rule, e);
+            if (s.move > 0 && serial != before && !voices.empty() && voices.back().serial == serial) {
+                std::copy(vel, vel + 3, voices.back().vel);
+                voices.back().moving = true;
+            }
         }
     }
 
@@ -602,6 +643,27 @@ bool SoundEngine::load_map(const std::string &path, std::string &error, std::vec
             master = std::pow(10.f, std::strtof(tok[1].c_str(), nullptr) / 20.f);
             continue;
         }
+        if (tok[0] == "ambverb") {  // ambverb SCOPE RT60 DAMP WET: the engine reverb while SCOPE plays
+            int scope = 0;
+            if (tok.size() != 5 || !parse_scope(tok[1], scope)) return fail("expected ambverb SCOPE RT60 DAMP WET");
+            float v[3];
+            for (int i = 0; i < 3; ++i) {
+                char *e = nullptr;
+                v[i] = std::strtof(tok[size_t(2 + i)].c_str(), &e);
+                if (!e || *e || !std::isfinite(v[i])) return fail("bad number " + tok[size_t(2 + i)]);
+            }
+            if (v[0] < .1f || v[0] > 12 || v[1] < 0 || v[1] > 1 || v[2] < 0 || v[2] > 1) return fail("ambverb needs RT60 0.1..12, DAMP 0..1, WET 0..1");
+            char name[96];
+            std::snprintf(name, sizeof name, "AMBVERB/S%d_%g_%g_%g", scope, double(v[0]), double(v[1]), double(v[2]));
+            Rule r;
+            r.key = upper(name);
+            r.bank = "AMBVERB";
+            r.name = r.key.substr(8);
+            r.spatial = false;
+            by_key[r.key].push_back(int(rules.size()));
+            rules.push_back(std::move(r));
+            continue;
+        }
         if (tok[0] == "ambspot") {  // ambspot SCOPE GAIN_DB MIN_S MAX_S NEAR FAR [pitch=P] [max=S] FILE [FILE ...]
             if (tok.size() < 8) return fail("expected ambspot SCOPE GAIN_DB MIN_S MAX_S NEAR FAR [pitch=P] [max=S] FILE [FILE...]");
             int scope = 0;
@@ -614,12 +676,24 @@ bool SoundEngine::load_map(const std::string &path, std::string &error, std::vec
             }
             if (v[1] < .5f || v[2] < v[1] || v[3] < 0 || v[4] < v[3]) return fail("ambspot needs 0.5 <= MIN <= MAX and 0 <= NEAR <= FAR");
             char name[96];
-            std::snprintf(name, sizeof name, "AMBSPOT/S%d_%g_%g_%g_%g_%d", scope, double(v[1]), double(v[2]), double(v[3]), double(v[4]), lineno);
+            float move = 0;
+            for (size_t i = 7; i < tok.size(); ++i)
+                if (tok[i].rfind("move=", 0) == 0) {
+                    char *e = nullptr;
+                    move = std::strtof(tok[i].c_str() + 5, &e);
+                    if (!e || *e || move < 0 || move > 200) return fail("move= for ambspot must be 0..200 units per second");
+                }
+            if (move > 0)
+                std::snprintf(name, sizeof name, "AMBSPOT/S%d_%g_%g_%g_%g_M%g_%d", scope, double(v[1]), double(v[2]), double(v[3]), double(v[4]),
+                              double(move), lineno);
+            else
+                std::snprintf(name, sizeof name, "AMBSPOT/S%d_%g_%g_%g_%g_%d", scope, double(v[1]), double(v[2]), double(v[3]), double(v[4]), lineno);
             // Rewritten as an ordinary spatial layer rule: KEY layer GAIN pitch FILE... (max default 12 s).
             std::vector<std::string> rt = {name, "layer", tok[2], "0.04"};
             bool has_max = false;
             for (size_t i = 7; i < tok.size(); ++i) {
                 if (tok[i].rfind("pitch=", 0) == 0) { rt[3] = tok[i].substr(6); continue; }
+                if (tok[i].rfind("move=", 0) == 0) continue;
                 has_max |= tok[i].rfind("max=", 0) == 0;
                 rt.push_back(tok[i]);
             }
@@ -1073,6 +1147,14 @@ void SoundEngine::mix(float *stereo, size_t frames, double rate) {
             }
             const BedClip &c = d.bed_clips[size_t(b.current)];
             const size_t n = c.frames();
+            const float dt = float(double(frames) / d.mix_rate);
+            b.ph1 += 2 * kPi * b.hz1 * dt; b.ph2 += 2 * kPi * b.hz2 * dt;
+            if (b.ph1 > 2 * kPi) b.ph1 -= 2 * kPi;
+            if (b.ph2 > 2 * kPi) b.ph2 -= 2 * kPi;
+            const float swell = std::pow(10.f, b.swell_db * (.6f * std::sin(b.ph1) + .4f * std::sin(b.ph2)) / 20.f);
+            const float base_gain = b.gain;
+            b.gain = base_gain * swell;  // restored after this block
+            struct Restore { Bed &b; float g; ~Restore() { b.gain = g; } } restore{b, base_gain};
             if (b.stream) {  // streamed: pos is the logical frame since entry and only grows
                 for (size_t f = 0; f < frames; ++f) {
                     b.level = target > b.level ? std::min(target, b.level + ramp) : std::max(target, b.level - ramp);
@@ -1101,7 +1183,9 @@ void SoundEngine::mix(float *stereo, size_t frames, double rate) {
     if (!d.spots.empty()) d.run_spots(frames);
     const float inv = 1.f / float(frames);
     d.send.assign(frames, 0.f);
+    const float vdt = float(double(frames) / d.mix_rate);
     for (auto &v : d.voices) {
+        if (v.moving) for (int k = 0; k < 3; ++k) v.src[k] += v.vel[k] * vdt;
         float tl, tr, tlp;
         d.spatialise(v, tl, tr, tlp);
         // Reverb send: positional voices send more as they recede (more room, less direct), 2-D ones a little.
@@ -1135,6 +1219,10 @@ void SoundEngine::mix(float *stereo, size_t frames, double rate) {
         if (!d.fdn_ready) { d.fdn.init(); d.fdn_ready = true; }
         const int realm = d.ambience_realm >= 0 && d.ambience_realm < 13 ? d.ambience_realm : 0;
         const float *p = Impl::kRealmVerb[realm];
+        const int vs = d.active_scope(d.verbs, [](const AmbVerb &v) { return v.scope; });
+        float lv[3];
+        for (const auto &v : d.verbs)
+            if (vs != -1 && v.scope == vs) { lv[0] = v.rt60; lv[1] = v.damp; lv[2] = v.wet; p = lv; break; }
         const float glide = float(1.0 - std::exp(-double(frames) / (1.5 * d.mix_rate)));  // ~1.5 s
         d.fdn.set(p[0], p[1], p[2], d.mix_rate, glide);
         // Exact skip: an all-zero network fed only zeros outputs +0 for every frame (see Fdn::all_zero).
