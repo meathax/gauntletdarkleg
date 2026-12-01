@@ -25,7 +25,8 @@
 namespace gdl {
 
 enum class FrontEndScreen { None, Title, Pause };
-enum class FrontEndAction { None, StartGame, Multiplayer, Options, Exit, Resume, BuyHealth, ExitToMenu, Achievements };
+enum class FrontEndAction { None, StartGame, Multiplayer, Options, Exit, Resume, BuyHealth, ExitToMenu, Achievements,
+                            Continue, NewGame, LoadGame };   // the save (docs/save_game.md)
 
 // What the platform knows about the controllers for couch join (refreshed every pump).
 // The title's online note (docs/multiplayer.md): shown only when the service answered.
@@ -51,6 +52,7 @@ public:
     bool active() const {return screen_!=FrontEndScreen::None;}
     bool confirming() const {return confirm_;}
     int player() const {return player_;}
+    void set_player(int player){player_=player<0?0:player>3?3:player;}
     void set_game_ready(bool ready);
     void set_status(std::string text){status_=std::move(text);}
     // Pause menu: the health item's detail ("P1 - 250 gold (you have 900)"); empty: the arcade's "Add Health".
@@ -70,6 +72,11 @@ public:
 
     // ---- Couch join.
     void set_join_context(JoinContext context){join_context_=std::move(context);}
+    // The hero a player slot last played (empty: none). Shown on the title; lets "New Hero" appear.
+    // The save (docs/save_game.md): Continue is offered left of New Game while the save has a last hero.
+    void set_continue(std::string name){continue_=std::move(name);}
+    // The controller that chose the last title item (0: keyboard or mouse); it becomes player 1.
+    uint32_t chooser_pad() const {return chooser_pad_;}
     // Claims made since the last call (each also raised FrontEndAction::StartGame).
     std::vector<JoinRequest> take_join_requests(){return join_.take_requests();}
     // Host progress: the player being pressed in now (-1 none) and Platform::GameStatus.
@@ -96,6 +103,8 @@ public:
     struct SlotArea { bool on=false,sides=false; float top=0,bottom=0; };
     SlotArea slot_area(float ui_scale) const;
     void wake(){touch();}
+    // Diagnostic (tests/pc_menu_capture.cpp): the title as it is once the launch picture is up (no black, awake).
+    void skip_launch_gate();
     // The title has faded away for idleness (runtime/platform.cpp decides which inputs bring it back).
     bool asleep() const {return idle_hidden();}
 private:
@@ -146,6 +155,8 @@ private:
     // Couch join.
     TitleJoin join_;
     JoinContext join_context_;
+    std::string continue_;                    // the save's last hero (empty: no Continue)
+    uint32_t chooser_pad_=0;
     uint32_t menu_pad_=0;          // the controller that moved the cursor off Start Game
     bool starting_=false;          // a join began: the title goes to black
     // Transitions (steady-clock seconds).
@@ -153,6 +164,8 @@ private:
     bool hold_black_=false;        // keep black until the arcade is ready (boot, Exit to Menu)
     bool seen_not_ready_=false;    // Exit to Menu: the restart has been seen (stale "ready" ignored)
     double hold_since_=0;
+    bool boot_gate_=true,boot_lift_pending_=true; // the launch's first title (see set_game_ready)
+    uint64_t boot_b_=0;double boot_ready_at_=0,boot_b_seen_=0;
     bool exiting_=false;           // Exit to Menu: fading to black before the board reset
     double enter_at_=0;            // entrance of the current screen
     FrontEndScreen leaving_=FrontEndScreen::None; // the screen fading out after hide()

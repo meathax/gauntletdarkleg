@@ -333,7 +333,8 @@ private:
         const float sgn = p.cam_y_world[ax] >= 0 ? 1.0f : -1.0f;
         float up[3] = {p.view_rot[0 * 3 + ax] * sgn, p.view_rot[1 * 3 + ax] * sgn, p.view_rot[2 * 3 + ax] * sgn};
         norm3(up);
-        float ld[3] = {p.light_vec[0], p.light_vec[1], -p.light_vec[2]};
+        float ld[3];   // world direction of the game's directional light, rotated into the view (as RtLighting)
+        for (int r = 0; r < 3; ++r) ld[r] = p.view_rot[r * 3 + 0] * p.light_vec[0] + p.view_rot[r * 3 + 1] * p.light_vec[1] + p.view_rot[r * 3 + 2] * p.light_vec[2];
         norm3(ld);
         if (!(std::fabs(ld[0]) + std::fabs(ld[1]) + std::fabs(ld[2]) > 0.5f)) { ld[0] = up[0]; ld[1] = up[1]; ld[2] = up[2]; }
         float e = ld[0] * up[0] + ld[1] * up[1] + ld[2] * up[2];

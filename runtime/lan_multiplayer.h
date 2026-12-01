@@ -85,6 +85,8 @@ public:
     bool join(const LanEndpoint& endpoint);
     void leave();
     void close();
+    // The name later rooms show for this member (the hero's name, docs/save_game.md).
+    void set_player_name(const std::string& player_name);
     void tick(std::uint64_t now_ms);
     bool start();
     // Host: remove a guest (sync timeout / lost connection) and tell the others.

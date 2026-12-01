@@ -73,7 +73,6 @@ const std::vector<Recipe> &recipes() {
         {"special_fx_distortion","",Kind::None,"Seen in motion, around special attacks"},
         {"reduced_motion","",Kind::None,"Seen in motion, during special attacks"},
         {"summoning_effects","",Kind::None,"Seen while enemy generators spawn"},
-        {"living_dungeons","castle",Kind::Live,""},
         {"keep_hero_weapon","",Kind::None,"Seen only with a weapon power-up"},
         {"decals","",Kind::None,"Builds up during play"},
         {"gore","ice",Kind::Live,"",0.55},

@@ -1113,6 +1113,9 @@ void EosMultiplayer::leave() {
     impl_->begin_leave();
 }
 
+void EosMultiplayer::set_player_name(const std::string& name) {
+    if(!name.empty())impl_->player_name=name;
+}
 void EosMultiplayer::close() {
     if(impl_->searching)impl_->search_cancel_requested=true;
     else impl_->clear_search();

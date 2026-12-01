@@ -14,6 +14,9 @@ static uint8_t fx_texture_kind(std::string_view name) {
     auto is = [&](std::string_view word) { return name == word; };
     if (name.starts_with("BSPLAT") || has("DTH_BLOOD") || is("BLOOD")) return kFxBlood;
     if (is("SPLASH") || is("BIGSPLASH")) return kFxSplash;
+    // Sky deck chimney / engine smoke (SKYBLACKSMOKE, BLACKSMOKENEW, GREENSMOKE): bit 5 = the soft plume replaces the flat card
+    if (name.starts_with("SKYBLACKSMOKE") || is("BLACKSMOKENEW")) return kFxSmokeSrc | 32;   // not BLACKSMOKES (generic smoke source, below)
+    if (has("GREENSMOKE")) return kFxSmokeSrc | 16 | 32;
     if (is("SMOKE") || is("BLACKSMOKES")) return kFxSmokeSrc;   // VOLCAN_SMOKE and ICE_STEAM are huge flat backdrop art: left as authored
     if (name.starts_with("LAVA") || name.starts_with("FLAVA")) return kFxLava;
     if (has("FLAMEJET") || is("FIRE_WALL")) return kFxHazard;
@@ -49,11 +52,12 @@ void fx_init() {
     if (fxr.test_decals) fxr.test_reps = static_cast<unsigned>(std::clamp(std::atoi(std::getenv("GDL_SCENE_FX_TEST")), 1, 64));
     if (const char* step = std::getenv("GDL_SCENE_FX_TEST_DT")) fxr.test_dt = std::clamp(static_cast<float>(std::atof(step)), 0.0f, 0.05f);
     if (const char* boost = std::getenv("GDL_SCENE_FX_BOOST")) fxr.boost = std::clamp(static_cast<float>(std::atof(boost)), 0.0f, 100.0f);
-    if (opt.exact565 || (!opt.gpu_fx && !opt.decals)) return;
+    if (opt.exact565 || (!opt.gpu_fx && !opt.decals && !fx_chimney())) return;
     try {
         const auto t0 = std::chrono::steady_clock::now();
-        const unsigned pool = opt.gpu_fx >= 2 ? 24576u : 8192u;
-        fxr.gpu = std::make_unique<GpuFx>(device.get(), opt.msaa, pool, opt.gpu_fx > 0, opt.decals > 0, opt.shader_cache_dir);
+        // gpu_fx=0 runs only the chimney plumes (a few columns of ~60 puffs): a small pool instead of the full effects pool
+        const unsigned pool = opt.gpu_fx >= 2 ? 24576u : opt.gpu_fx >= 1 ? 8192u : 2048u;
+        fxr.gpu = std::make_unique<GpuFx>(device.get(), opt.msaa, pool, opt.gpu_fx > 0 || fx_chimney(), opt.decals > 0, opt.shader_cache_dir);
         fxr.decals.set_capacity(opt.decals >= 2 ? 192 : 64);
         if (fxr.debug) std::fprintf(stderr, "fx: created in %.1f ms (pool %u, msaa %u)\n", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(), pool, opt.msaa);
     } catch (const std::exception& e) {
@@ -62,6 +66,9 @@ void fx_init() {
     }
 }
 
+// Chimney / engine smoke columns drawn as soft simulated plumes by default (the arcade cards are flat grey slabs seen from above);
+// GDL_SCENE_CHIMNEY_SMOKE=0 or RenderOptions::chimney_smoke = false keeps the cards. Independent of gpu_fx.
+bool fx_chimney() const { static const bool off = [] { const char* e = std::getenv("GDL_SCENE_CHIMNEY_SMOKE"); return e && std::atoi(e) == 0; }(); return opt.chimney_smoke && !off; }
 bool fx_active() const { return fxr.gpu != nullptr && !opt.exact565; }
 // true when the GPU flame stands in for this flat flame batch this frame
 bool fx_replaces(uint32_t node, size_t batch) const { static const bool off = std::getenv("GDL_SCENE_FX_NOREPLACE") != nullptr; return !off && !fxr.replaced.empty() && fxr.replaced.count((static_cast<uint64_t>(node) << 8) | batch) != 0; }
@@ -194,7 +201,8 @@ void fx_group(FxKind kind, const float world[3], float radius, const float vel[3
 // Collects what this frame spawns and which marks it leaves. Runs once per frame, before the passes.
 void fx_gather(const GuestRam& ram, const SceneFrame& f, const ViewState& v) {
     const auto t_start = std::chrono::steady_clock::now();
-    const bool particles = opt.gpu_fx > 0 && fxr.gpu->has_particles();
+    const bool full = opt.gpu_fx > 0;
+    const bool particles = (full || fx_chimney()) && fxr.gpu->has_particles();
     const bool high = opt.gpu_fx >= 2;
     // marks belong to the level: no new decal is created in menus, the hub or movies (the pool is cleared on a level change)
     const bool want_decals = opt.decals > 0 && fxr.gpu->has_decals() && f.state.game_state == 0x400fu;
@@ -225,7 +233,7 @@ void fx_gather(const GuestRam& ram, const SceneFrame& f, const ViewState& v) {
             ev.size += q.size / std::max(v.xscale, 1.0f);
             ev.speed += std::sqrt(q.vel[0] * q.vel[0] + q.vel[1] * q.vel[1] + q.vel[2] * q.vel[2]);
             rgb_sum[0] += q.bgra[2] / 255.0f; rgb_sum[1] += q.bgra[1] / 255.0f; rgb_sum[2] += q.bgra[0] / 255.0f;
-            if (!particles) continue;
+            if (!particles || !full) continue;
             const float rgb[3] = {q.bgra[2] / 255.0f, q.bgra[1] / 255.0f, q.bgra[0] / 255.0f};
             const uint32_t seed = fx_hash(ps.psys, q.slot, fxr.frame);
             const float vel[3] = {q.vel[0] * 30.0f * 0.35f, q.vel[1] * 30.0f * 0.35f + 0.5f, q.vel[2] * 30.0f * 0.35f};
@@ -314,7 +322,7 @@ void fx_gather(const GuestRam& ram, const SceneFrame& f, const ViewState& v) {
             }
             auto rate = [&](uint64_t salt, float per_second) { return fxr.book.accumulate(key ^ salt, per_second * scale, dt, fxr.frame); };
             auto emit = [&](FxKind kind, uint32_t n, float spread_r, const float vel[3], float spread_v, const float* rgb, float heat, float size, float life, float opacity, uint32_t salt) {
-                if (!particles || !n) return;
+                if (!particles || !n || (!full && !(base == kFxSmokeSrc && (cls & 32u)))) return;   // gpu_fx=0: chimney plumes only
                 // a torch whose flat flame the GPU flame replaces keeps its emission when the frame's budget is spent: otherwise the
                 // flat flame would be gone and nothing drawn in its place (busy scenes lost every later torch)
                 const bool stands_in = kind == kFxFlame && replace_key && base == kFxTorch && high;
@@ -371,9 +379,14 @@ void fx_gather(const GuestRam& ram, const SceneFrame& f, const ViewState& v) {
                 break;
             }
             case kFxSmokeSrc: {
+                if (replace_key && particles && (cls & 32u)) fxr.replaced.insert(replace_key);
                 world[1] -= 0.35f * radius;                                  // the centre of a smoke column picture is mid-air: start at its foot
                 const float rise[3] = {0, 1.0f * su, 0};
-                emit(kFxSmoke, rate(0x99, high ? 9.0f : 5.0f), 0.3f * su, rise, 0.25f * su, acid ? cool : grey, 0.0f, 0.8f * su, 3.2f, 0.45f, 9u);
+                // a chimney plume (the card it replaces) is denser and darker than the generic smoke source: a steady column of black puffs
+                const bool plume = (cls & 32u) != 0;
+                const float soot[3] = {0.14f, 0.13f, 0.12f};
+                emit(kFxSmoke, rate(0x99, plume ? (high ? 16.0f : 11.0f) : (high ? 9.0f : 5.0f)), 0.3f * su, rise, 0.25f * su, acid ? cool : (plume ? soot : grey), 0.0f,
+                     (plume ? 1.0f : 0.8f) * su, plume ? 3.6f : 3.2f, plume ? 0.62f : 0.45f, 9u);
                 break;
             }
             case kFxMagic: {
@@ -501,7 +514,7 @@ void fx_gather(const GuestRam& ram, const SceneFrame& f, const ViewState& v) {
 
     // ---- elemental kills (Blood & Guts / death spectacle): real flames, embers and smoke over a burnt body, sparking
     // wisps over a lightning kill, a green vapour over an acid kill, a cold mist over a shattered frozen body
-    if (particles && f.state.game_state == 0x400fu) for (const ElementalDeath& e : f.gore.elemental) {
+    if (full && particles && f.state.game_state == 0x400fu) for (const ElementalDeath& e : f.gore.elemental) {
         const float age = f.state.game_time - e.born;
         if (age < 0.0f || age >= kElementalDeathLife || spent >= budget) continue;
         const uint64_t key = (uint64_t(e.seed) << 8) ^ e.element;
@@ -530,11 +543,7 @@ void fx_gather(const GuestRam& ram, const SceneFrame& f, const ViewState& v) {
             emit(kFxSmoke, 6.0f, 5, su, drift, 0.3f, grey, 0.0f, su, 1.8f, 0.45f);
             break;
         }
-        case 3: if (age < 0.8f) {
-            const float cold[3] = {0.78f, 0.86f, 0.95f};
-            emit(kFxSmoke, 14.0f, 6, su * 1.5f, drift, 0.6f, cold, 0.0f, su * 0.9f, 1.4f, 0.35f);
-            break;
-        }
+        case 3: break;   // no white cold mist over frozen kills (user, 2026-11-29: remove the white mist clouds totally)
         case 4: {
             const float vapour[3] = {0.45f, 0.85f, 0.25f};
             const float low[3] = {e.position[0], e.position[1] - e.height * 0.35f, e.position[2]};
@@ -626,7 +635,7 @@ FxConstants fx_constants(const SceneFrame& f, const ViewState& v, float jx, floa
     c.simp[0] = 0.35f; c.simp[1] = 0.0f; c.simp[2] = 0.15f; c.simp[3] = opt.gpu_fx >= 2 ? 1.35f : 1.1f;
     c.misc[0] = rt_frame && gbuf && material ? 1.0f : 0.0f;
     c.misc[2] = opt.gpu_fx >= 2 ? 0.22f : 0.16f;
-    c.misc[3] = static_cast<float>(opt.gpu_fx);
+    c.misc[3] = static_cast<float>(std::max(opt.gpu_fx, 1u));
     c.upv[0] = rows[0][1]; c.upv[1] = rows[1][1]; c.upv[2] = rows[2][1];
     c.upv[3] = f.gore.has_floor ? f.gore.floor_y : -1.0e9f;
     const float ambient = std::clamp(f.state.shade[1] / 255.0f, 0.14f, 0.55f);
@@ -749,7 +758,7 @@ void fx_decals(const SceneFrame& f, const ViewState& v, float jx, float jy,
 // Particles: simulation step, then the soft, lit quads over the finished scene (before the 2D layer).
 void fx_particles(const SceneFrame& f, const ViewState& v, float jx, float jy,
                   const D3D12_CPU_DESCRIPTOR_HANDLE* targets, const D3D12_CPU_DESCRIPTOR_HANDLE& dsv) {
-    if (!fx_active() || !opt.gpu_fx || !fxr.gpu->has_particles()) return;
+    if (!fx_active() || !(opt.gpu_fx || fx_chimney()) || !fxr.gpu->has_particles()) return;
     const bool active = !fxr.groups.empty() || fxr.now < fxr.live_until;
     if (!fxr.groups.empty()) fxr.live_until = fxr.now + 4.5f;
     if (!active && !fxr.reset_pool) return;

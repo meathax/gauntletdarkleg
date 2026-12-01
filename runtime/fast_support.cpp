@@ -28,11 +28,27 @@ extern "C" {
 
 /* Same mapping as Machine::find_function for ordinary translated code. The
  * installed exception vector and anything unknown stay with the dispatcher. */
+/* Direct-mapped memo in front of the binary searches below. The translated
+ * tables never change after start-up, and only successful lookups (never the
+ * installed exception vector, which is rejected first) are stored, so a hit
+ * returns exactly what the search would. Polymorphic call sites miss their
+ * own slot constantly; this keeps them off the ~15-step search. */
+#define GDL_LOOKUP_MEMO_BITS 13
+#define GDL_LOOKUP_MEMO_INDEX(pc) ((((pc) >> 2) ^ ((pc) >> 15)) & ((1u << GDL_LOOKUP_MEMO_BITS) - 1u))
+static struct { uint32_t pc; recomp_func_t *function; } gdl_chain_memo[1u << GDL_LOOKUP_MEMO_BITS];
 recomp_func_t *gdl_chain_lookup(gdl_chain_entry *slot, uint32_t pc) {
     static int sorted = -1;
     uint32_t address = pc;
     size_t low = 0, high = gdl_function_count;
     ++gdl_fast_stat.chain_lookups;
+    {
+        const unsigned memo = GDL_LOOKUP_MEMO_INDEX(pc);
+        if (gdl_chain_memo[memo].pc == pc && gdl_chain_memo[memo].function) {
+            slot->pc = pc;
+            slot->function = gdl_chain_memo[memo].function;
+            return slot->function;
+        }
+    }
     if (sorted < 0) {
         size_t i;
         sorted = 1;
@@ -49,6 +65,8 @@ recomp_func_t *gdl_chain_lookup(gdl_chain_entry *slot, uint32_t pc) {
     if (!low || address - gdl_functions[low - 1].start >= gdl_functions[low - 1].size) return 0;
     slot->pc = pc;
     slot->function = gdl_functions[low - 1].function;
+    gdl_chain_memo[GDL_LOOKUP_MEMO_INDEX(pc)].pc = pc;
+    gdl_chain_memo[GDL_LOOKUP_MEMO_INDEX(pc)].function = slot->function;
     return slot->function;
 }
 
@@ -74,10 +92,19 @@ static int gdl_block_compare(const void *a, const void *b) {
     const uint32_t x = ((const gdl_block_entry *)a)->pc, y = ((const gdl_block_entry *)b)->pc;
     return x < y ? -1 : x > y;
 }
+static struct { uint32_t pc; gdl_block_fn *function; } gdl_block_memo[1u << GDL_LOOKUP_MEMO_BITS];
 gdl_block_fn *gdl_block_lookup(gdl_block_entry *slot, uint32_t pc) {
     uint32_t address = pc;
     size_t low = 0, high = gdl_block_total;
     ++gdl_fast_stat.chain_lookups;
+    {
+        const unsigned memo = GDL_LOOKUP_MEMO_INDEX(pc);
+        if (gdl_block_memo[memo].pc == pc && gdl_block_memo[memo].function) {
+            slot->pc = pc;
+            slot->function = gdl_block_memo[memo].function;
+            return slot->function;
+        }
+    }
     if (!gdl_block_sorted) {
         size_t t, at = 0;
         if (!gdl_block_total) return 0;
@@ -98,6 +125,8 @@ gdl_block_fn *gdl_block_lookup(gdl_block_entry *slot, uint32_t pc) {
     if (low == gdl_block_total || gdl_block_sorted[low].pc != address) return 0;
     slot->pc = pc;
     slot->function = gdl_block_sorted[low].function;
+    gdl_block_memo[GDL_LOOKUP_MEMO_INDEX(pc)].pc = pc;
+    gdl_block_memo[GDL_LOOKUP_MEMO_INDEX(pc)].function = slot->function;
     return slot->function;
 }
 

@@ -88,6 +88,12 @@ int main(int argc, char** argv) {
     gdl::upscale::Quality up_quality = gdl::upscale::Quality::Quality;
     uint32_t up_w = 3840, up_h = 2160;
     ro.width = 1920; ro.height = 1080;
+    if (const char* features = std::getenv("GDL_SCENE_ENHANCEMENTS")) ro.enhancements = static_cast<unsigned>(std::atoi(features)) & kSceneEnhancementMask;
+    if (const char* g = std::getenv("GDL_SCENE_GORE")) {
+        const std::string level = g;
+        ro.gore_level = level == "low" ? 1u : level == "medium" ? 2u : level == "high" ? 3u : level == "extreme" ? 4u
+                      : static_cast<unsigned>(std::clamp(std::atoi(g), 0, 4));
+    }
     DriverOptions dopt;
     double title_on = -1, title_off = -1;       // [title camera]
     std::string title_log_path;
@@ -210,7 +216,7 @@ int main(int argc, char** argv) {
             off = std::make_unique<Offscreen>(renderer->device(), renderer->queue(), ro.width, ro.height);
         }
         SceneDriver driver(renderer.get(), dopt);
-        Series surf_relief, surf_water, fl_lava, fl_ice, fl_haze;
+        Series surf_relief, surf_water, fl_lava, fl_ice, key_morphs, key_mismatch;
         std::FILE* log = log_path.empty() ? nullptr : std::fopen(log_path.c_str(), "wb");
         if (log) std::fprintf(log, "n,seconds,kind,t,seq_a,seq_b,cut,gap,reset,repeat,objects,with_history,distinct,gpu_ms\n");
 
@@ -341,7 +347,8 @@ int main(int argc, char** argv) {
                     gpu_ms = renderer->stats().gpu_ms;
                     gpu.add(gpu_ms); cpu.add(renderer->stats().cpu_ms);
                     surf_relief.add(renderer->stats().relief_draws); surf_water.add(renderer->stats().water_batches);
-                    fl_lava.add(renderer->stats().lava_batches); fl_ice.add(renderer->stats().ice_batches); fl_haze.add(renderer->stats().haze_runs);
+                    key_morphs.add(renderer->stats().morphs); key_mismatch.add(renderer->stats().morph_mismatch);
+                    fl_lava.add(renderer->stats().lava_batches); fl_ice.add(renderer->stats().ice_batches);
                     fx_p.add(renderer->stats().fx_ms); fx_d.add(renderer->stats().fx_decal_ms);
                     vol_ms.add(renderer->stats().rt_volume_ms); con_ms.add(renderer->stats().rt_contact_ms); app_ms.add(renderer->stats().rt_volume_apply_ms);
                     if (ups) {
@@ -482,8 +489,10 @@ int main(int argc, char** argv) {
                         from, to, ro.width, ro.height, ro.msaa, ro.aniso, ro.aspect, static_cast<unsigned long long>(window_frames),
                         static_cast<unsigned long long>(window_interp), static_cast<unsigned long long>(window_repeat), static_cast<unsigned long long>(window_resets),
                         static_cast<unsigned long long>(flushes), gpu.mean(), gpu.pct(0.99), gpu.pct(1.0), cpu.mean());
-                if (fl_lava.mean() > 0 || fl_ice.mean() > 0 || fl_haze.mean() > 0)
-                    std::printf("  fluids: lava batches mean %.1f, ice batches mean %.1f, heat haze passes mean %.2f per frame\n", fl_lava.mean(), fl_ice.mean(), fl_haze.mean());
+                if (key_morphs.mean() > 0 || key_mismatch.mean() > 0)
+                    std::printf("  keyframe morph: blended draws mean %.2f, stepped (topology differs) mean %.2f per frame\n", key_morphs.mean(), key_mismatch.mean());
+                if (fl_lava.mean() > 0 || fl_ice.mean() > 0)
+                    std::printf("  fluids: lava batches mean %.1f, ice batches mean %.1f per frame\n", fl_lava.mean(), fl_ice.mean());
                 if (surf_relief.mean() > 0 || surf_water.mean() > 0)
                     std::printf("  surfaces: batches with relief mean %.1f, water batches mean %.2f per frame\n", surf_relief.mean(), surf_water.mean());
             std::printf("  texture scroll state changed by a new RAM record: %llu times\n", static_cast<unsigned long long>(refreshed));

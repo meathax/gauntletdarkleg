@@ -16,6 +16,7 @@ GOTHIC = 'NewRocker-Regular.ttf'
 # The small HUD font (INSERT COINS, BUY HEALTH, realm names, CREDITS, hint banners): Metal Mania (SIL OFL); New Rocker's
 # swash N / J / A read as 'IN SERT' and 'IOIN' at that size.
 GOTHIC_BODY = 'MetalMania-Regular.ttf'
+HERO_DISPLAY = 'GermaniaOne-Regular.ttf'  # SIL OFL blackletter display face for hero nameplates.
 NAMES = {'f3be3b6ea15b4aa1': 'Archer', 'f460173dd95d2805': 'Dwarf', '808472fb5bfdbe40': 'Falconess', '4431dff4d2e54dce': 'Hyena',
          '32a46ed80f59c5f1': 'Jackal', '24d235f143f20d0a': 'Jester', '42fa21e222282535': 'Knight', 'ce4511f0753c67fd': 'Medusa',
          '2c078db66ef2dd7d': 'Minotaur', '63eada1b8a55a4f9': 'Ogre', 'cc2a01dbec61746b': 'Sorceress', '925261c5cc677fb1': 'Tigress',
@@ -98,7 +99,7 @@ def nameplate(text, src):
     stroke = 6
     box_w, box_h = 100 * S, h * S - 4
     size = min(_name_size(n, box_w, box_h, stroke) for n in NAMES.values())
-    f = font(GOTHIC, size, 900)
+    f = font(HERO_DISPLAY, size)
     fill, full, _ = masks(text, f, stroke)
     fill, full = resize(fill, round(fill.shape[1] * NAME_SQUEEZE), fill.shape[0]), resize(full, round(full.shape[1] * NAME_SQUEEZE), full.shape[0])
     x = 56 * S - full.shape[1] // 2
@@ -117,9 +118,9 @@ NAME_SQUEEZE = 0.83
 
 def _name_size(text, box_w, box_h, stroke):
     if text not in _NAME_SIZE:
-        size = cap_size(GOTHIC, 900, box_h - 2 * stroke, ref=text[0])
+        size = cap_size(HERO_DISPLAY, None, box_h - 2 * stroke, ref=text[0])
         while True:
-            _, full, _ = masks(text, font(GOTHIC, size, 900), stroke)
+            _, full, _ = masks(text, font(HERO_DISPLAY, size), stroke)
             if full.shape[0] <= box_h and full.shape[1] * NAME_SQUEEZE <= box_w:
                 break
             size -= 1

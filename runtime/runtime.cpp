@@ -2,10 +2,12 @@
 #include "analog_movement.h"
 #include "cheats.h"
 #include "console_play.h"
+#include "profile_play.h"
 #include "host_fp_environment.h"
 #include "protected_outputs.h"
 #include "mame_hotspots.h"
 #include "guest_interp.h"
+#include "cp0_derived.h"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -130,16 +132,7 @@ void advance_derived_cpu_registers(recomp_context *ctx,uint64_t delta) {
     ctx->count_remainder=half%2;
     ctx->cp0[9]=(uint32_t)((uint32_t)ctx->cp0[9]+half/2);
     const unsigned wired=(unsigned)ctx->cp0[6]&63;
-    if(wired<48) {
-        const unsigned n=48-wired;
-        if(ctx->cp0[1]>=wired&&ctx->cp0[1]<=47&&delta<n) {
-            const unsigned phase=47-(unsigned)ctx->cp0[1]+(unsigned)delta;
-            ctx->cp0[1]=47-(phase>=n?phase-n:phase);
-        }else {
-            const unsigned phase=(unsigned)(47-ctx->cp0[1])%n;
-            ctx->cp0[1]=47-((phase+delta%n)%n);
-        }
-    }
+    if(wired<48)ctx->cp0[1]=gdl::cp0_random_after(ctx->cp0[1],wired,delta);
 }
 // Host C++ throws used for guest control transfers (GDL_CLOCK_STATS=1 prints them at exit). Each one
 // unwinds the native stack of generated code back to gdl_dispatch.
@@ -495,7 +488,11 @@ void Machine::attach_disk(const std::string &path) {
             uint64_t reservation=m.ctx.ll_address&~UINT64_C(31);
             if((uint64_t)physical<reservation+32&&(uint64_t)physical+length>reservation)m.ctx.llbit=0;
         }
-        m.trace_event("dma_write",m.ctx.pc,physical,length);
+        // IDE DMA now reports a run of words per call; keep the traced event
+        // stream at its original granularity of one event per 16-bit word.
+        if(!m.trace)return;
+        if(length<=2)m.trace_event("dma_write",m.ctx.pc,physical,length);
+        else for(size_t at=0;at<length;at+=2)m.trace_event("dma_write",m.ctx.pc,physical+uint32_t(at),2);
     },this);
     gdl_hardware_set_cpu_wait_callback([](uint32_t cycles,void *opaque){
         auto &m=*static_cast<Machine*>(opaque);
@@ -678,7 +675,16 @@ uint64_t Machine::read(uint64_t address,unsigned width) {
     uint32_t physical=translate(va,width,false);
     if((uint64_t)physical+width<=ram.size()) {
         uint64_t value=0;
-        for(unsigned i=0;i<width;i++) value|=(uint64_t)ram[physical+i]<<(i*8);
+        if constexpr(std::endian::native==std::endian::little){
+            const uint8_t *src=ram.data()+physical;
+            switch(width){
+                case 1:value=*src;break;
+                case 2:{uint16_t v;std::memcpy(&v,src,2);value=v;break;}
+                case 4:{uint32_t v;std::memcpy(&v,src,4);value=v;break;}
+                case 8:std::memcpy(&value,src,8);break;
+                default:for(unsigned i=0;i<width;i++) value|=(uint64_t)src[i]<<(i*8);break;
+            }
+        }else for(unsigned i=0;i<width;i++) value|=(uint64_t)ram[physical+i]<<(i*8);
         return value;
     }
     uint64_t value=0;
@@ -713,7 +719,16 @@ void Machine::write(uint64_t address,unsigned width,uint64_t value) {
             }
             if(modified)trace_event("translated_code_write",ctx.pc,physical,value);
         }
-        for(unsigned i=0;i<width;i++) ram[physical+i]=(uint8_t)(value>>(i*8));
+        if constexpr(std::endian::native==std::endian::little){
+            uint8_t *dst=ram.data()+physical;
+            switch(width){
+                case 1:*dst=uint8_t(value);break;
+                case 2:{const uint16_t v=uint16_t(value);std::memcpy(dst,&v,2);break;}
+                case 4:{const uint32_t v=uint32_t(value);std::memcpy(dst,&v,4);break;}
+                case 8:std::memcpy(dst,&value,8);break;
+                default:for(unsigned i=0;i<width;i++) dst[i]=(uint8_t)(value>>(i*8));break;
+            }
+        }else for(unsigned i=0;i<width;i++) ram[physical+i]=(uint8_t)(value>>(i*8));
         return;
     }
     if(mmio_observer)mmio_observer(*this,physical,width,true);
@@ -1678,6 +1693,8 @@ public:
 
 extern "C" {
 uint8_t gdl_cheat_unlock_characters=0;
+static gdl::cheats::TurboLatch g_cheat_turbo; // simulation thread only
+void gdl_cheat_turbo_reset(void){g_cheat_turbo={};}
 void gdl_step(recomp_context *ctx,uint32_t pc,uint32_t raw) {
     gdl_step_predecoded(ctx,pc,raw,GDL_INSTRUCTION_METADATA(raw));
 }
@@ -1696,10 +1713,17 @@ void gdl_step_predecoded(recomp_context *ctx,uint32_t pc,uint32_t raw,uint32_t m
     }
     // Cheats tab "Unlock all characters": the select screen's level-10 test sees
     // at least 10 (runtime/cheats.h). Off: no effect, the fast blocks run as before.
-    if(__builtin_expect(gdl_cheat_unlock_characters!=0,0))
+    if(__builtin_expect(gdl_cheat_unlock_characters!=0,0)) {
         ctx->r2=gdl::cheats::select_level(true,pc,raw,ctx->r2);
+        if(raw==gdl::cheats::kAndiV1Turbo)ctx->r3=gdl::cheats::select_turbo(g_cheat_turbo,pc,raw,ctx->r22,ctx->r3);
+        else if(raw==gdl::cheats::kAndiV0Turbo)ctx->r2=gdl::cheats::select_turbo(g_cheat_turbo,pc,raw,ctx->r22,ctx->r2);
+        else if(raw==gdl::cheats::kSltiV0S1Eight)gdl::cheats::select_wrap(g_cheat_turbo,pc,raw,ctx->r22,ctx->r17);
+    }
+    // Named heroes: entry fill, names, time limits (runtime/profile_play.h).
+    if(__builtin_expect(gdl_profile_hooks!=0,0))
+        gdl::profile_play::step(ctx,{m.ram.data(),m.ram.size()},pc,raw);
     // Console play: save injection at PlayerUpdate's entry, gold-priced health (runtime/console_play.h).
-    if(__builtin_expect((gdl_console_save_armed|gdl_console_gold_health)!=0,0))
+    if(__builtin_expect((gdl_console_save_armed|gdl_console_gold_health|gdl_gold_hooks)!=0,0))
         gdl::console::step(ctx,{m.ram.data(),m.ram.size()},pc,raw);
     if(!try_quiet_instruction_hook(m,ctx,pc,raw,metadata))
         step_predecoded<false>(ctx,pc,raw,metadata);

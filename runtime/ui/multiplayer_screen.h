@@ -92,6 +92,8 @@ public:
     enum class Dialog { None, Host, JoinAddress, Name, ConfirmLeave };
     void open_dialog(Dialog dialog);
     void select_network(bool lan);
+    // The name comes from the player's hero (docs/save_game.md): shown, not edited here.
+    void set_name_locked(bool locked) { name_locked_ = locked; }
 
 private:
     enum class Move { None, Up, Down, Left, Right, Next, Prev };
@@ -140,6 +142,7 @@ private:
     bool show_focus_ = true;       // the focus ring shows (pad / keyboard in use)
     bool dialog_fresh_ = false;    // the dialog draws for the first time
     bool lobby_focused_ = false;   // the lobby view has put the focus on its main button
+    bool browser_focused_ = false; // the browser has put the focus on Quick Play
     bool axis_up_ = false, axis_down_ = false, axis_left_ = false, axis_right_ = false;
 
     Dialog dialog_ = Dialog::None;
@@ -154,6 +157,7 @@ private:
     std::string hosted_name_;    // lobby name we asked for (until the browser lists it)
     std::vector<std::string> recent_addresses_;
     std::string saved_name_;
+    bool name_locked_ = false;
     std::uint64_t last_search_ms_ = 0;
     std::uint64_t list_updated_ms_ = 0;
     std::size_t last_room_count_ = 0;

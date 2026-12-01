@@ -50,6 +50,9 @@ public:
     void set_irq_callback(std::function<void(bool)> callback);
     // Called after each DMA write into guest RAM, with physical byte range.
     void set_dma_write_callback(std::function<void(uint32_t, size_t)> callback);
+    /* Optional bulk form: when set it receives each contiguous run of 16-bit DMA words
+     * (even length, at least 2) instead of one per-word call to the callback above. */
+    void set_dma_write_range_callback(std::function<void(uint32_t, size_t)> callback);
     // Direct logical-disk access for the native file service. These bypass ATA
     // timing, IRQs and DMA, but observe and update the same persistent overlay.
     void read_bytes(uint64_t offset, void* output, size_t length) const;
@@ -127,6 +130,7 @@ private:
     bool dma_last_ = false;
     std::function<void(bool)> irq_callback_;
     std::function<void(uint32_t, size_t)> dma_write_callback_;
+    std::function<void(uint32_t, size_t)> dma_write_range_callback_;
     std::string last_error_;
 
     static void valid_width(unsigned width);

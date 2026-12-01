@@ -25,6 +25,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <unordered_map>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -403,7 +404,7 @@ struct FxRuntime {
     std::vector<FxGroup> groups;
     std::vector<FxDecalGpu> decal_gpu;
     std::unordered_set<uint64_t> converted_marks;
-    std::map<uint32_t, std::vector<uint8_t>> kinds;     // texture model -> emitting class per texture index
+    std::unordered_map<uint32_t, std::vector<uint8_t>> kinds;     // texture model -> emitting class per texture index
     uint64_t epoch = 0;
     uint32_t frame = 0, head = 0, spawned = 0, decals_drawn = 0, light_count = 0;
     float last_time = -1.0e9f, dt = 0.0f, now = 0.0f, live_until = -1.0e9f;

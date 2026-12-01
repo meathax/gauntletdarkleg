@@ -10,6 +10,7 @@
 #include "quality_detect.h"
 #include "ui/quality_toast.h"
 #include "ui/players_screen.h"
+#include "save_profile.h"
 #include "ui/achievements_screen.h"
 #include "ui/achievement_toasts.h"
 #include "ui_sounds.h"
@@ -70,6 +71,9 @@ void scene_source_set_title_camera(bool shown) GDL_OPTIONAL_STAGE;   // [title c
 #include <iostream>
 #include <atomic>
 #include <mutex>
+#include <thread>
+#include <cstring>
+#include "audio_ring.h"
 #include <filesystem>
 #include <vector>
 #include <sstream>
@@ -165,6 +169,32 @@ struct Platform::Impl {
     std::vector<SDL_Scancode> keyboard_releases;
     bool backend_gamepads_blocked=false;
     bool input_without_focus=false; // diagnostic: controller input ignores window focus
+    // Until Windows first activates or deactivates the window, controllers stay live. The window is created hidden and
+    // shown after the black boot; Windows' foreground lock often refuses to activate it then, so it showed in front
+    // with no focus and every controller was ignored until the player Alt-Tabbed (no focus event had ever arrived).
+    bool focus_known=false;
+    void focus_event(bool gained){
+        focused=gained;if(!gained)release_latch=true;
+        if(!focus_known){focus_known=true;SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS,input_without_focus?"1":"0");}
+    }
+    // The OS pointer is hidden over the game picture, where nothing uses it, and
+    // shown wherever it can be used: the front end, the settings menu, host
+    // screens, and while another window has focus (so this one can be clicked
+    // back). ImGui would re-show the cursor on every frame it draws (the
+    // performance overlay etc.), so while it stays hidden ImGui is told to leave
+    // the cursor alone; with the pointer in use ImGui manages it as usual.
+    bool cursor_hidden=false;
+    void update_cursor() {
+        const bool hide=focused&&!((menu&&menu->is_open())||screen||front.active()||front.transition_active());
+        if(hide==cursor_hidden)return;
+        cursor_hidden=hide;
+        auto &io=ImGui::GetIO();
+        if(hide)io.ConfigFlags|=ImGuiConfigFlags_NoMouseCursorChange;
+        else io.ConfigFlags&=~ImGuiConfigFlags_NoMouseCursorChange;
+        if(hide)SDL_HideCursor();else SDL_ShowCursor();
+    }
+    // Sound waits for the picture: nothing plays while the window is hidden or the boot curtain is still black.
+    bool boot_revealed=false;
     // Front end (docs/pc_front_end.md): title screen and pause menu, drawn
     // under the settings menu when that is opened from them.
     FrontEnd front;
@@ -184,7 +214,8 @@ struct Platform::Impl {
     void refresh_join_context() {
         if(!sound_hooked){sound_hooked=true;front.set_sound_hook([this](UiSound sound){ui_sounds.play(sound,settings.volume);});}
         JoinContext context;
-        context.enabled=!settings_only&&!(multiplayer&&multiplayer->active());
+        // The title has no couch join any more (docs/save_game.md): players 2-4 join in the game, where they name themselves.
+        context.enabled=false;
         const std::string this_session=":session:"+session+":";
         for(unsigned p=0;p<4;++p) {
             const auto &v=settings.gamepad_devices[p];
@@ -362,6 +393,14 @@ struct Platform::Impl {
         for(unsigned p=0;p<4;++p)if(assigned[p]==id)return int(p);
         return 0;
     }
+    // Start pauses for a player in the game. A player who is not joins instead (docs/save_game.md): that press goes
+    // to the game, where the host asks for the player's name first.
+    bool start_pauses(int player) const {
+        const uint32_t status=game_status.load(std::memory_order_relaxed);
+        if(!(status&Platform::StatusValid)||!(status&Platform::StatusGameRunning))return true;
+        const int p=multiplayer&&multiplayer->active()?int(multiplayer->local_player()):player;   // online: this PC's seat
+        return ((status>>(4+(p&3)))&1u)!=0;
+    }
     void open_pause(int player) {
         const uint32_t status=game_status.load(std::memory_order_relaxed);
         const int price=health_price.load(std::memory_order_relaxed),gold=player_gold[size_t(player&3)].load(std::memory_order_relaxed);
@@ -384,6 +423,10 @@ struct Platform::Impl {
         case FrontEndAction::Resume:front.hide();release_latch=true;std::cout<<"Front end: resume"<<std::endl;break;
         case FrontEndAction::Exit:std::cout<<"Front end: exit"<<std::endl;quit=true;break;
         case FrontEndAction::StartGame:take_title_claims();front_action=action;break;
+        case FrontEndAction::Continue:case FrontEndAction::NewGame:case FrontEndAction::LoadGame:
+            // The controller that chose it plays player 1 (an automatic one moves there for this session).
+            if(const uint32_t pad=front.chooser_pad())swap_assignment(assigned,0,pad);
+            front_action=action;break;
         default:front_action=action;break;
         }
     }
@@ -397,7 +440,11 @@ struct Platform::Impl {
         multiplayer=std::make_unique<net::MultiplayerService>(
             pc_menu_host_info().build.empty()?std::string("GDLNative-0.1.0"):pc_menu_host_info().build);
         multiplayer_shared.store(multiplayer.get(),std::memory_order_release);
+        if(seat_sink)multiplayer->set_seat_table_sink(seat_sink);
+        // Online you are your hero (docs/save_game.md), from the first contact with the service on.
+        if(const auto hero=profile::last()){multiplayer->set_player_name(hero->name);multiplayer->set_local_hero(profile::encode_hero(*hero));}
     }
+    std::function<void(const std::vector<uint8_t>&)> seat_sink;   // the party's seat table (main.cpp: profile_play::apply_table)
     // The title's online note (docs/multiplayer.md). GDL_ONLINE_PRESENCE=0 turns it off
     // (tests, captures and players who never want the title to go online).
     static bool online_presence_enabled() {
@@ -420,8 +467,13 @@ struct Platform::Impl {
         front.set_update_available(wanted&&update_checker.available());
     }
     void open_multiplayer() {
+        // A party knows you by your hero's name (docs/save_game.md); without a hero the host asks for one first.
+        const auto hero=profile::last();
+        if(!hero){front_action=FrontEndAction::Multiplayer;std::cout<<"Multiplayer: the player names a hero first"<<std::endl;return;}
         ensure_multiplayer();
-        screen=std::make_shared<MultiplayerScreen>(
+        multiplayer->set_player_name(hero->name);
+        multiplayer->set_local_hero(profile::encode_hero(*hero));
+        auto lobby=std::make_shared<MultiplayerScreen>(
             [this,local_address=net::lan_local_address()]{
                 const auto state=multiplayer->snapshot();
                 MultiplayerScreenSnapshot result;
@@ -452,8 +504,10 @@ struct Platform::Impl {
                 case MultiplayerScreenActionType::Close:if(!multiplayer->launched()&&!multiplayer->synchronizing())multiplayer->leave();break;
                 }
             });
+        lobby->set_name_locked(true);
+        screen=std::move(lobby);
         release_latch=true;
-        std::cout<<"Multiplayer lobby opened"<<std::endl;
+        std::cout<<"Multiplayer lobby opened as "<<hero->name<<std::endl;
     }
     const std::string session=std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
     int texture_width=0,texture_height=0;
@@ -480,6 +534,9 @@ struct Platform::Impl {
     double display_fps=0,source_fps=0,game_speed=0;
     std::chrono::steady_clock::time_point metrics_time=std::chrono::steady_clock::now();
     std::atomic<float> desired_gain{1.0f};
+    // Attract sound off: the game's own sound (DCS and HD engine) is faded out while the title attract runs (UI thread).
+    std::atomic<float> attract_game_gain{0.0f};float attract_game_fade=1.0f;   // gain 0 until the boot picture showsfloat attract_game_fade=1.0f;
+    float game_gain() const {return desired_gain.load(std::memory_order_relaxed)*gdl::attract_curtain().audio_gain()*attract_game_gain.load(std::memory_order_relaxed);}
     // The stream and these fields have one owner: the simulation/audio thread.
     SDL_AudioStream *audio=nullptr;
     unsigned source_rate=0,source_channels=2;
@@ -506,11 +563,17 @@ struct Platform::Impl {
         SDL_PutAudioStreamData(stream,self.theme_buffer.data(),int(frames*4));
     }
     void update_title_music() {
-        if(theme.empty())return;
         const auto now=std::chrono::steady_clock::now();
         const float dt=theme_clock==std::chrono::steady_clock::time_point{}?0.0f:std::min(0.1f,std::chrono::duration<float>(now-theme_clock).count());
         theme_clock=now;
-        const bool want=!settings_only&&!audio_paused&&front.screen()==FrontEndScreen::Title;
+        // Attract sound off (default): the arcade attract audio is muted on the title and the theme plays alone,
+        // independent of the fly-over curtain, so it runs on through every dip to black.
+        if(!boot_revealed&&!wait_for_frame&&gdl::attract_curtain().value()<0.98f)boot_revealed=true;
+        const bool title_attract=!settings_only&&front.screen()==FrontEndScreen::Title&&settings.attract_sound=="off";
+        attract_game_fade=title_attract?std::max(0.0f,attract_game_fade-dt/0.3f):std::min(1.0f,attract_game_fade+dt/1.0f);
+        attract_game_gain.store(boot_revealed?attract_game_fade*attract_game_fade:0.0f,std::memory_order_relaxed);
+        if(theme.empty())return;
+        const bool want=boot_revealed&&title_attract&&!audio_paused;
         theme_fade=want?std::min(1.0f,theme_fade+dt/1.5f):std::max(0.0f,theme_fade-dt/1.0f);
         if(theme_fade<=0.0f) {
             // Silent: stop pulling; the next title starts the theme from its beginning.
@@ -523,9 +586,9 @@ struct Platform::Impl {
             if(!theme_audio){std::cerr<<"Title theme: no audio stream ("<<SDL_GetError()<<")\n";theme.clear();return;}
             theme_applied=-1;
         }
-        // Half the game's normal level: the player's volume and the same output boost the game stream gets.
+        // The game's normal level for the stream: the player's volume and the same output boost the game stream gets.
         const float t=theme_fade*theme_fade*(3.0f-2.0f*theme_fade);
-        const float level=std::min(0.5f*theme_normal*std::pow(10.0f,host_output_gain_db()/20.0f),theme_cap);
+        const float level=std::min(theme_normal*std::pow(10.0f,host_output_gain_db()/20.0f),theme_cap);
         const float gain=level*desired_gain.load(std::memory_order_relaxed)*t;
         if(std::abs(gain-theme_applied)>1e-4f){SDL_SetAudioStreamGain(theme_audio,gain);theme_applied=gain;}
         if(!theme_running){SDL_ResumeAudioStreamDevice(theme_audio);theme_running=true;}
@@ -570,7 +633,7 @@ struct Platform::Impl {
             engine_applied_gain=-1.0f;
             if(!audio_paused)SDL_ResumeAudioStreamDevice(engine_audio);
         }
-        const float gain=desired_gain.load(std::memory_order_relaxed)*gdl::attract_curtain().audio_gain();
+        const float gain=game_gain();
         if(gain!=engine_applied_gain){SDL_SetAudioStreamGain(engine_audio,gain);engine_applied_gain=gain;}
     }
     PlatformAudioDiagnostics audio_stats;
@@ -583,8 +646,21 @@ struct Platform::Impl {
     std::chrono::steady_clock::time_point audio_trace_origin=std::chrono::steady_clock::now();
     std::vector<std::pair<SDL_JoystickID,SDL_Joystick*>> virtual_pads;
     std::chrono::steady_clock::time_point next_audio_open_attempt{};
+    // Host audio hand-off: the simulation thread only publishes finished blocks into a lock-free SPSC ring
+    // (audio_ring.h); this feeder thread owns every SDL stream call (queue probe, cushion, trim, put), so
+    // the simulation never waits on the stream lock the platform audio thread holds while it resamples.
+    // audio_feed_mutex serialises the feeder with pause/diagnostics/teardown (rare), not with the simulation hot path.
+    std::unique_ptr<gdl::SpscWordRing> audio_ring;std::thread audio_feeder;
+    std::atomic<bool> audio_feeder_stop{false},audio_failed{false};
+    std::mutex audio_feed_mutex,audio_error_mutex;std::string audio_error;
+    std::atomic<int> dev_rate{0},dev_channels{0},dev_format{int(SDL_AUDIO_UNKNOWN)};
+    void stop_audio_feeder() {
+        if(!audio_feeder.joinable())return;
+        audio_feeder_stop.store(true,std::memory_order_release);audio_feeder.join();
+    }
 
     ~Impl() {
+        stop_audio_feeder();
         if(theme_audio){SDL_DestroyAudioStream(theme_audio);theme_audio=nullptr;}
         menu.reset();
         if(presenter&&std::getenv("GDL_PRESENT_LOG"))std::fprintf(stderr,"%s",presenter_report().c_str());
@@ -1126,7 +1202,9 @@ struct Platform::Impl {
                 if(binding=="south"&&south_latch[p])continue;
                 if(gameplay_binding(d,binding))s.buttons|=1u<<a;
             }
-            if(route&&south)s.buttons|=Start;
+            // Start of a player who is not in the game joins (docs/save_game.md); in the game it is the pause menu.
+            const bool start_button=pad&&SDL_GetGamepadButton(pad,SDL_GAMEPAD_BUTTON_START);
+            if(route&&(south||(start_button&&!start_pauses(int(p)))))s.buttons|=Start;
             s.digital_buttons=s.buttons;
             // select3d: the right stick turns this player's 3D hero on the select screen (host-only, never the game's input)
             select3d::set_turn(int(guest_player),pad&&!(menu&&menu->is_open())?float(SDL_GetGamepadAxis(pad,SDL_GAMEPAD_AXIS_RIGHTX))/32767.0f:0.0f);
@@ -1219,12 +1297,6 @@ struct Platform::Impl {
             new_frame(sdl_renderer);
             front.set_game_ready((game_status.load(std::memory_order_relaxed)&Platform::StatusAttractReady)!=0);
             front.draw(settings.ui_scale);
-            // Hero cards beside the title (runtime/ui/hero_overlay; display only).
-            if(front.screen()==FrontEndScreen::Title&&!front.confirming()&&(game_status.load(std::memory_order_relaxed)&Platform::StatusAttractReady)){
-                const auto slots=front.slot_area(settings.ui_scale);   // the hero column keeps clear of the join slots
-                hero_overlay::set_title_slot_area(slots.on,slots.sides,slots.top,slots.bottom);
-                hero_overlay::draw_title(settings.ui_scale,front.visibility());
-            }
             ImGui::Render();drawn=true;
         }else if(settings.show_performance||(!focused&&!input_without_focus)||!multiplayer_toasts.empty()||!achievement_queue.empty()||hero_overlay::select_wanted()||quality_plaque_active()){
             const auto now=std::chrono::steady_clock::now();
@@ -1348,7 +1420,10 @@ Platform::Platform(const PcSettings &settings,SaveSettings save,bool settings_on
         if(small)SendMessageW(hwnd,WM_SETICON,ICON_SMALL,reinterpret_cast<LPARAM>(small));
     }
 #endif
-    impl->focused=(SDL_GetWindowFlags(impl->window)&SDL_WINDOW_INPUT_FOCUS)!=0;
+    // A hidden window has no focus yet but has not lost it either: input stays live until the first focus event.
+    impl->focused=wait_for_frame||(SDL_GetWindowFlags(impl->window)&SDL_WINDOW_INPUT_FOCUS)!=0;
+    impl->focus_known=impl->focused&&!wait_for_frame;
+    if(!impl->focus_known)SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS,"1");
     if(settings.window_mode!="windowed")impl->apply_window(settings);
     probe_mark("window");
     // Presentation: the Direct3D 12 presenter when it is linked (Windows), the
@@ -1535,8 +1610,8 @@ bool Platform::pump() {
         if(event.type==SDL_EVENT_GAMEPAD_ADDED)impl->add(event.gdevice.which);
         if(event.type==SDL_EVENT_GAMEPAD_REMOVED){impl->remove(event.gdevice.which);impl->stick_clicks.erase(event.gdevice.which);}
         impl->track_stick_click(event);
-        if(event.type==SDL_EVENT_WINDOW_FOCUS_LOST&&event.window.windowID==SDL_GetWindowID(impl->window)){impl->focused=false;impl->release_latch=true;}
-        if(event.type==SDL_EVENT_WINDOW_FOCUS_GAINED&&event.window.windowID==SDL_GetWindowID(impl->window))impl->focused=true;
+        if(event.type==SDL_EVENT_WINDOW_FOCUS_LOST&&event.window.windowID==SDL_GetWindowID(impl->window))impl->focus_event(false);
+        if(event.type==SDL_EVENT_WINDOW_FOCUS_GAINED&&event.window.windowID==SDL_GetWindowID(impl->window))impl->focus_event(true);
         // Keyboard and controller input are ignored while another window has
         // focus. Say so where a player holding only a controller will see it.
         if(event.type==SDL_EVENT_WINDOW_FOCUS_LOST||event.type==SDL_EVENT_WINDOW_FOCUS_GAINED)
@@ -1571,10 +1646,22 @@ bool Platform::pump() {
         // In the game, Escape and (setting start_opens_pause) a controller Start
         // open the pause menu.
         const bool open_pause=!impl->settings_only&&!impl->menu->is_open()&&!impl->front.active()&&
-            (escape||(event.type==SDL_EVENT_GAMEPAD_BUTTON_DOWN&&event.gbutton.button==SDL_GAMEPAD_BUTTON_START&&impl->settings.start_opens_pause));
+            (escape||(event.type==SDL_EVENT_GAMEPAD_BUTTON_DOWN&&event.gbutton.button==SDL_GAMEPAD_BUTTON_START&&impl->settings.start_opens_pause&&
+                      impl->start_pauses(impl->player_of(event.gbutton.which))));
         if(open_pause) {
             impl->open_pause(event.type==SDL_EVENT_GAMEPAD_BUTTON_DOWN?impl->player_of(event.gbutton.which):0);
             impl->latch_navigation_release(event);continue;
+        }
+        // Buy health with gold: Y on a controller, H (player 1) or Keypad 4 (player 2) on the keyboard.
+        if(!impl->settings_only&&!impl->menu->is_open()&&!impl->front.active()&&impl->front_action==FrontEndAction::None) {
+            int buyer=-1;
+            if(event.type==SDL_EVENT_GAMEPAD_BUTTON_DOWN&&event.gbutton.button==SDL_GAMEPAD_BUTTON_NORTH)buyer=impl->player_of(event.gbutton.which);
+            else if(key_down&&event.key.scancode==SDL_SCANCODE_H)buyer=0;
+            else if(key_down&&event.key.scancode==SDL_SCANCODE_KP_4)buyer=1;
+            if(buyer>=0) {
+                const uint32_t status=impl->game_status.load(std::memory_order_relaxed);
+                if((status&Platform::StatusValid)&&((status>>(4+buyer))&1u)){impl->front.set_player(buyer);impl->front_action=FrontEndAction::BuyHealth;continue;}
+            }
         }
         if(f1||gamepad_toggle||(escape&&(impl->menu->is_open()||impl->settings_only))) {
             if(impl->menu->is_open()) {
@@ -1582,8 +1669,6 @@ bool Platform::pump() {
             }else impl->open_menu();
             impl->release_latch=true;impl->latch_navigation_release(event);continue;
         }
-        // Title only: the hero cards take their browse keys and the mouse over them (the game gets no input on the title).
-        if(!impl->menu->is_open()&&impl->front.screen()==FrontEndScreen::Title&&!impl->front.confirming()&&hero_overlay::title_process_event(event)){impl->front.wake();continue;}
         if(!impl->menu->is_open()&&impl->front.active()&&impl->front.process_event(event)){impl->handle_front_action();continue;}
         if(event.type==SDL_EVENT_KEY_DOWN&&std::find(impl->keyboard_releases.begin(),impl->keyboard_releases.end(),event.key.scancode)!=impl->keyboard_releases.end())continue;
         if(event.type==SDL_EVENT_TEXT_INPUT&&!impl->keyboard_releases.empty())continue;
@@ -1610,6 +1695,7 @@ bool Platform::pump() {
     impl->update_achievement_toasts();
     impl->play_rumble();
     impl->read_inputs();
+    impl->update_cursor();
     impl->sample_play_performance();
     impl->autodetect_tick();
     impl->update_title_camera();   // [title camera]
@@ -1720,12 +1806,47 @@ bool Platform::presentation_due()const {
 void Platform::submit_audio(const float *stereo,size_t frames,unsigned source_rate,float frequency_ratio,unsigned channels) {
     if(!stereo||!frames)return;
     if(channels!=2&&channels!=6&&channels!=8)throw std::runtime_error("invalid audio channel count");
+    const uint64_t bpf=uint64_t(channels)*4;
+    if(source_rate<8000||source_rate>192000||frames>std::numeric_limits<int>::max()/bpf||
+       !std::isfinite(frequency_ratio)||frequency_ratio<0.01f||frequency_ratio>100.0f)throw std::runtime_error("invalid audio buffer/rate");
+    if(impl->audio_failed.load(std::memory_order_acquire)){std::lock_guard lock(impl->audio_error_mutex);throw std::runtime_error(impl->audio_error);}
+    if(!impl->audio_ring) {
+        impl->audio_ring=std::make_unique<gdl::SpscWordRing>(size_t(1)<<21); // 8 MiB: over ten seconds of 48 kHz stereo
+        impl->audio_feeder=std::thread([this]{audio_feeder_main();});
+    }
+    uint32_t header[4]={uint32_t(frames),source_rate,channels,0};
+    std::memcpy(&header[3],&frequency_ratio,4);
+    if(!impl->audio_ring->push(header,4,reinterpret_cast<const uint32_t*>(stereo),size_t(frames)*channels))
+        throw std::runtime_error("host audio queue exceeded ten seconds; real-time scheduling is required");
+}
+void Platform::audio_feeder_main() {
+    auto &I=*impl;std::vector<float> block;uint32_t header[4];
+    for(;;) {
+        if(I.audio_ring->available()>=4) {
+            I.audio_ring->peek(header,4);
+            const size_t words=size_t(header[0])*header[2];block.resize(words);
+            I.audio_ring->peek(reinterpret_cast<uint32_t*>(block.data()),words,4);I.audio_ring->pop(4+words);
+            float ratio;std::memcpy(&ratio,&header[3],4);
+            try{std::lock_guard lock(I.audio_feed_mutex);feed_audio(block.data(),header[0],header[1],ratio,header[2]);}
+            catch(const std::exception &e){
+                {std::lock_guard lock(I.audio_error_mutex);I.audio_error=e.what();}
+                I.audio_failed.store(true,std::memory_order_release);return;
+            }
+            continue;
+        }
+        if(I.audio_feeder_stop.load(std::memory_order_acquire))return;
+        SDL_DelayNS(1000000); // 1 ms poll: the simulation thread never signals (no kernel call on its side)
+    }
+}
+void Platform::feed_audio(const float *stereo,size_t frames,unsigned source_rate,float frequency_ratio,unsigned channels) {
+    if(!stereo||!frames)return;
+    if(channels!=2&&channels!=6&&channels!=8)throw std::runtime_error("invalid audio channel count");
     const uint64_t bpf=uint64_t(channels)*4; // bytes per float frame (8 for stereo)
     if(source_rate<8000||source_rate>192000||frames>std::numeric_limits<int>::max()/bpf||
        !std::isfinite(frequency_ratio)||frequency_ratio<0.01f||frequency_ratio>100.0f)throw std::runtime_error("invalid audio buffer/rate");
     SDL_AudioSpec spec{};spec.format=SDL_AUDIO_F32;spec.channels=int(channels);spec.freq=int(source_rate);
     if(impl->audio&&impl->opened_audio_generation!=impl->audio_device_generation.load()) {
-        SDL_DestroyAudioStream(impl->audio);impl->audio=nullptr;impl->next_audio_open_attempt={};
+        SDL_DestroyAudioStream(impl->audio);impl->audio=nullptr;impl->dev_rate.store(0);impl->next_audio_open_attempt={};
         if(impl->engine_audio){SDL_DestroyAudioStream(impl->engine_audio);impl->engine_audio=nullptr;}
     }
     if(!impl->audio) {
@@ -1758,7 +1879,7 @@ void Platform::submit_audio(const float *stereo,size_t frames,unsigned source_ra
         impl->source_rate=source_rate;impl->source_channels=channels;impl->applied_gain=-1.0f;
         impl->audio_stats.device_opened=true;
         SDL_AudioSpec device{};
-        if(SDL_GetAudioStreamFormat(impl->audio,nullptr,&device)){impl->audio_stats.device_rate=device.freq;impl->audio_stats.device_channels=device.channels;impl->device_format=device.format;}
+        if(SDL_GetAudioStreamFormat(impl->audio,nullptr,&device)){impl->audio_stats.device_rate=device.freq;impl->audio_stats.device_channels=device.channels;impl->device_format=device.format;impl->dev_channels.store(device.channels);impl->dev_format.store(int(device.format));impl->dev_rate.store(device.freq);}
         if(!impl->audio_paused)check(SDL_ResumeAudioStreamDevice(impl->audio),"audio resume");
         if(impl->audio_unavailable_warned) {
             std::cerr<<"Host audio playback recovered; playing current DSP output without an outage backlog.\n";
@@ -1768,7 +1889,7 @@ void Platform::submit_audio(const float *stereo,size_t frames,unsigned source_ra
     }else if(source_rate!=impl->source_rate||channels!=impl->source_channels) {
         check(SDL_SetAudioStreamFormat(impl->audio,&spec,nullptr),"audio source rate");impl->source_rate=source_rate;impl->source_channels=channels;
     }
-    const float gain=impl->desired_gain.load(std::memory_order_relaxed)*gdl::attract_curtain().audio_gain();
+    const float gain=impl->game_gain();
     if(gain!=impl->applied_gain){check(SDL_SetAudioStreamGain(impl->audio,gain),"audio volume");impl->applied_gain=gain;}
     const int queued=SDL_GetAudioStreamQueued(impl->audio);
     if(queued<0)throw std::runtime_error(SDL_GetError());
@@ -1851,8 +1972,8 @@ void Platform::submit_dcs_audio(const int16_t *samples,size_t frames,uint32_t nu
     }
     // Enhancement chain (docs/AUDIO_ENHANCEMENTS.md): needs the device format;
     // before the stream opens, ask SDL for the default device's.
-    int device_rate=impl->audio?impl->audio_stats.device_rate:0,device_channels=impl->audio?impl->audio_stats.device_channels:0;
-    SDL_AudioFormat format=impl->audio?impl->device_format:SDL_AUDIO_UNKNOWN;
+    int device_rate=impl->dev_rate.load(),device_channels=device_rate>0?impl->dev_channels.load():0;
+    SDL_AudioFormat format=device_rate>0?SDL_AudioFormat(impl->dev_format.load()):SDL_AUDIO_UNKNOWN;
     if(device_rate<=0) {
         SDL_AudioSpec probe{};
         if(SDL_GetAudioDeviceFormat(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK,&probe,nullptr)){device_rate=probe.freq;device_channels=probe.channels;format=probe.format;}
@@ -1890,11 +2011,12 @@ void Platform::set_title_music(std::vector<int16_t> pcm,unsigned rate,float norm
 }
 void Platform::set_audio_paused(bool paused) {
     if(impl->audio_paused==paused)return;
+    std::lock_guard feed_lock(impl->audio_feed_mutex);
     if(impl->audio) {
         if(impl->engine_audio){if(paused)SDL_PauseAudioStreamDevice(impl->engine_audio);else SDL_ResumeAudioStreamDevice(impl->engine_audio);}
         if(paused)check(SDL_PauseAudioStreamDevice(impl->audio),"pause audio");
         else {
-            const float gain=impl->desired_gain.load(std::memory_order_relaxed)*gdl::attract_curtain().audio_gain();
+            const float gain=impl->game_gain();
             if(gain!=impl->applied_gain){check(SDL_SetAudioStreamGain(impl->audio,gain),"audio volume");impl->applied_gain=gain;}
             check(SDL_ResumeAudioStreamDevice(impl->audio),"resume audio");
         }
@@ -1904,7 +2026,7 @@ void Platform::set_audio_paused(bool paused) {
 void Platform::title(const std::string &text){check(SDL_SetWindowTitle(impl->window,text.c_str()),"window title");}
 void Platform::set_input_without_focus(bool enabled) {
     impl->input_without_focus=enabled;
-    SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS,enabled?"1":"0");
+    SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS,enabled||!impl->focus_known?"1":"0");
 }
 void Platform::hide(){SDL_HideWindow(impl->window);}
 void Platform::request_focus() {
@@ -1913,8 +2035,19 @@ void Platform::request_focus() {
     // hint makes SDL use the supported forced path. Failure is not fatal.
     SDL_SetHint(SDL_HINT_FORCE_RAISEWINDOW,"1");
     SDL_RaiseWindow(impl->window);
+#ifdef _WIN32
+    // Still not in front (the player clicked or typed elsewhere while the game loaded, so the launch's foreground
+    // right lapsed): one synthesized Alt tap makes this process the last to receive input, which Windows accepts.
+    if(const auto hwnd=static_cast<HWND>(SDL_GetPointerProperty(SDL_GetWindowProperties(impl->window),SDL_PROP_WINDOW_WIN32_HWND_POINTER,nullptr));
+       hwnd&&GetForegroundWindow()!=hwnd) {
+        INPUT alt[2]{};
+        alt[0].type=alt[1].type=INPUT_KEYBOARD;alt[0].ki.wVk=alt[1].ki.wVk=VK_MENU;alt[1].ki.dwFlags=KEYEVENTF_KEYUP;
+        SendInput(2,alt,sizeof(INPUT));
+        SetForegroundWindow(hwnd);
+    }
+#endif
 }
-PlatformAudioDiagnostics Platform::audio_diagnostics()const{return impl->audio_stats;}
+PlatformAudioDiagnostics Platform::audio_diagnostics()const{std::lock_guard lock(impl->audio_feed_mutex);return impl->audio_stats;}
 void Platform::show_error(const std::string &title,const std::string &text) noexcept {
     SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR,title.c_str(),text.c_str(),nullptr);
 }
@@ -2000,6 +2133,13 @@ std::optional<std::array<PadState,4>> Platform::multiplayer_inputs(
 void Platform::request_capture(const std::string &path){impl->capture_path=path;}
 void Platform::set_movie_shown(const MovieShown &shown){impl->movies->submit(shown);}
 std::string Platform::movie_showing() const {return impl->movies->showing();}
+void Platform::set_title_continue(const std::string &name){impl->front.set_continue(name);}
+void Platform::open_multiplayer_screen(){impl->open_multiplayer();}
+void Platform::play_ui_sound(UiSound sound){impl->ui_sounds.play(sound,impl->settings.volume);}
+void Platform::set_multiplayer_seat_sink(std::function<void(const std::vector<uint8_t>&)> sink){
+    impl->seat_sink=std::move(sink);
+    if(impl->multiplayer)impl->multiplayer->set_seat_table_sink(impl->seat_sink);
+}
 void Platform::show_screen(std::shared_ptr<HostScreen> screen){
     ImGui::SetCurrentContext(impl->imgui);
     auto &io=ImGui::GetIO();io.ClearEventsQueue();io.ClearInputKeys();io.ClearInputMouse();ImGui::ClearActiveID();

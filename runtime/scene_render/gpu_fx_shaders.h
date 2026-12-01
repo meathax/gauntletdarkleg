@@ -452,6 +452,14 @@ DPs PSDecal(DVs i
     // surface orientation: G-buffer normal when the ray-traced lighting provides it, else the depth derivatives
     float3 n;
     float rough = 0.9;
+    // geometric normal from the depth derivatives: where the decal lies on the surface (floor / wall split, angle fade) must not
+    // follow the normal-mapped G-buffer normal, whose floor relief cut swirling holes in decals (dark zebra patches under kills)
+    float3 ng = cross(dpy, dpx);
+    {
+        const float lng = length(ng);
+        ng = lng > 1e-12 ? ng / lng : float3(0, 0, -1);
+        if (dot(ng, vpos) > 0.0) ng = -ng;
+    }
     if (misc.x > 0.5) {
         float4 g = gbuf_tex.Load(int3(px, 0));
         float2 f = g.xy;
@@ -461,12 +469,9 @@ DPs PSDecal(DVs i
         n = normalize(n);
         rough = mat_tex.Load(int3(px, 0)).g;
     } else {
-        float3 nn = cross(dpy, dpx);
-        float ln = length(nn);
-        n = ln > 1e-12 ? nn / ln : float3(0, 0, -1);
-        if (dot(n, vpos) > 0.0) n = -n;
+        n = ng;
     }
-    float facing = dot(n, d.ay.xyz);                       // ay points up out of the surface (opposite to the projection)
+    float facing = dot(ng, d.ay.xyz);                       // ay points up out of the surface (opposite to the projection)
     float angle_fade = smoothstep(0.30, 0.62, facing);
     // Walls and step risers: the projection turns to the surface normal. The pattern is laid on the plane of the surface
     // (tangent x along the wall, y up the wall, origin above the decal's ground point) and fades with the distance of that
@@ -477,20 +482,20 @@ DPs PSDecal(DVs i
     float wall_gain = 0.0;
     if (facing < 0.62 && facing > -0.25 && (kind_id < 3.5 || kind_id > 5.5)) {
         const float3 up = d.ay.xyz;
-        float3 t2 = up - n * facing;
+        float3 t2 = up - ng * facing;
         const float lt2 = length(t2);
-        const float view_facing = dot(n, normalize(-vpos));        // grazing normals are silhouettes or noise: no wall decal
+        const float view_facing = dot(ng, normalize(-vpos));        // grazing normals are silhouettes or noise: no wall decal
         if (lt2 > 0.25 && view_facing > 0.12) {
             t2 /= lt2;
-            const float3 t1 = cross(t2, n);
+            const float3 t1 = cross(t2, ng);
             const float3 relg = vpos - (d.c.xyz + up * d.ext.z);
             const float2 uvw = float2(dot(relg, t1) / d.ax.w, dot(relg, t2) / d.az.w);
-            const float plane = 1.0 - smoothstep(0.35, 0.90, abs(dot(relg, n)) / d.ax.w);
+            const float plane = 1.0 - smoothstep(0.35, 0.90, abs(dot(relg, ng)) / d.ax.w);
             const float floor_w = smoothstep(0.42, 0.62, facing);
             // planarity: two neighbours two pixels away must lie on the plane of the normal. Curved actors, silhouettes and
             // depth steps fail this and keep no wall decal (the floor projection never needed it).
             const float3 e1 = decal_view_pos(int2(px) + int2(2, 0)) - vpos, e2 = decal_view_pos(int2(px) + int2(0, 2)) - vpos;
-            const float dev = 0.5 * (abs(dot(e1, n)) / max(length(e1), 1e-4) + abs(dot(e2, n)) / max(length(e2), 1e-4));
+            const float dev = 0.5 * (abs(dot(e1, ng)) / max(length(e1), 1e-4) + abs(dot(e2, ng)) / max(length(e2), 1e-4));
             const float planar = 1.0 - smoothstep(0.08, 0.30, dev);
             wall_gain = (1.0 - floor_w) * plane * planar * smoothstep(-0.25, 0.05, facing) * smoothstep(0.12, 0.30, view_facing);
             uv = lerp(uvw, uv, floor_w);

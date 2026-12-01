@@ -211,6 +211,7 @@ const SceneFrame* SceneDriver::advance(double display_fields, DisplayedFrame& sh
     } else {
         const Held* src = (a && tf < 0.5f) ? a : b;         // a cut shows A until the middle, then B
         cur_ = src->frame;
+        if (opt_.interpolate) apply_key_shapes(cur_);      // the keyframe shape the interpolated frames around it show
         object_origins(cur_, nullptr, 0, src->frame.serial, cur_origin_);
     }
     cur_valid_ = true;

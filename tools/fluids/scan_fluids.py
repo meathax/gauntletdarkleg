@@ -4,8 +4,8 @@
 
 Renders RAM dumps of build/cinematic-grade-states (627 dumps) at 480x270 with water_quality ultra and the material pack on, with
 GDL_SCENE_FLUID_LOG, and records per dump: batches of water-profile textures drawn translucent (water proper) and opaque
-(rivers, moats, frozen surfaces), lava-profile batches, and what the renderer drew (lava, ice and opaque-water batches, heat haze
-volumes). About 4 s a dump with three workers; --from re-scans only the dumps that showed a fluid in an earlier result (the first
+(rivers, moats, frozen surfaces), lava-profile batches, and what the renderer drew (lava, ice and opaque-water batches; the
+heat haze pass it once counted was removed). About 4 s a dump with three workers; --from re-scans only the dumps that showed a fluid in an earlier result (the first
 pass for 627 dumps took 44 minutes). The renderer is the build of runtime/scene_render with scene_fluids.inl (older builds ignore
 the log). In an agent worktree the dumps, the pack and the disk image are taken from the main checkout.
 """
@@ -48,9 +48,9 @@ def main():
         (work / (name + '.png')).unlink(missing_ok=True)
         txt = r.stdout + r.stderr
         d = {'name': name, 'rc': r.returncode, 'water_opaque': 0, 'water_translucent': 0, 'lava_opaque': 0, 'lava_translucent': 0}
-        m = re.search(r'fluids drawn: (\d+) lava batches, (\d+) ice batches, heat haze (\d+) pass\(es\) over (\d+)', txt)
+        m = re.search(r'fluids drawn: (\d+) lava batches, (\d+) ice batches', txt)
         if m:
-            d.update(zip(['lava_b', 'ice_b', 'haze', 'haze_vol'], map(int, m.groups())))
+            d.update(zip(['lava_b', 'ice_b'], map(int, m.groups())))
         w = re.search(r'(\d+) water batches', txt)
         if w:
             d['water_b'] = int(w.group(1))

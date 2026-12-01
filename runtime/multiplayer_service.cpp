@@ -3,6 +3,7 @@
 #include "eos_multiplayer.h"
 #include "lan_multiplayer.h"
 #include "network_checkpoint.h"
+#include "save_profile.h"
 
 #include <algorithm>
 #include <array>
@@ -70,6 +71,10 @@ std::filesystem::path eos_config_path() {
 bool same_control(const std::vector<std::uint8_t>& bytes,const std::array<std::uint8_t,8>& control) {
     return bytes==std::vector<std::uint8_t>(control.begin(),control.end());
 }
+// A control packet with data after it (the LAN start carries the party's seat table).
+bool starts_with_control(const std::vector<std::uint8_t>& bytes,const std::array<std::uint8_t,8>& control) {
+    return bytes.size()>=control.size()&&std::equal(control.begin(),control.end(),bytes.begin());
+}
 
 // Fallback display name the EOS roster uses before a member publishes theirs.
 bool placeholder_name(const std::string& id,const std::string& name) {
@@ -94,6 +99,20 @@ struct MultiplayerService::Impl {
     bool launched_=false,launch_request_=false,launch_waiting_=false;
     bool lan_start_announced_=false,lan_open=false;
     std::unordered_map<std::string,bool> ready_peers;
+    // Heroes (docs/save_game.md): this PC's, and each member's as their Request brought it (save_profile.h encode_hero).
+    std::vector<std::uint8_t> local_hero;
+    std::unordered_map<std::string,std::vector<std::uint8_t>> member_heroes;
+    std::function<void(const std::vector<std::uint8_t>&)> seat_sink;
+    // The seat table of the roster now: every member's hero at their player slot.
+    std::vector<std::uint8_t> seat_table() const {
+        std::vector<std::pair<int,std::vector<std::uint8_t>>> heroes;
+        for(const auto& m:roster_entries()) {
+            if(m.local){if(!local_hero.empty())heroes.emplace_back(int(m.player),local_hero);continue;}
+            const auto found=member_heroes.find(m.id);
+            if(found!=member_heroes.end()&&!found->second.empty())heroes.emplace_back(int(m.player),found->second);
+        }
+        return profile::encode_seat_table(heroes);
+    }
     std::unordered_map<std::string,unsigned> runtime_peers;
     std::vector<MultiplayerPacket> outbound;
     uint64_t last_pump_ms=0;
@@ -501,15 +520,21 @@ struct MultiplayerService::Impl {
             if(!hosting_unlocked())send_ready();
             return;
         }
-        if(same_control(bytes,kStartReadyPacket)) {
+        if(starts_with_control(bytes,kStartReadyPacket)) {
+            if(bytes.size()>kStartReadyPacket.size())member_heroes[peer].assign(bytes.begin()+std::ptrdiff_t(kStartReadyPacket.size()),bytes.end());
             if(hosting_unlocked()&&launch_waiting_) {
                 ready_peers[peer]=true;
                 maybe_begin();
             }
             return;
         }
-        if(same_control(bytes,kStartBeginPacket)) {
-            if(!hosting_unlocked()&&initialize_runtime())publish_launch();
+        if(starts_with_control(bytes,kStartBeginPacket)) {
+            if(!hosting_unlocked()&&initialize_runtime()) {
+                // The party's seat table (docs/save_game.md): every hero, before anyone presses Start.
+                const std::vector<std::uint8_t> table(bytes.begin()+std::ptrdiff_t(kStartBeginPacket.size()),bytes.end());
+                if(!table.empty()&&seat_sink)seat_sink(table);
+                publish_launch();
+            }
             return;
         }
     }
@@ -534,7 +559,9 @@ struct MultiplayerService::Impl {
 
     void send_ready() {
         if(launched_||launch_waiting_)return;
-        send_control(std::vector<std::uint8_t>(kStartReadyPacket.begin(),kStartReadyPacket.end()),false);
+        std::vector<std::uint8_t> ready(kStartReadyPacket.begin(),kStartReadyPacket.end());
+        ready.insert(ready.end(),local_hero.begin(),local_hero.end());   // this PC's hero for the seat table
+        send_control(ready,false);
         launch_waiting_=true;lan_start_announced_=true;
         status="Ready - waiting for the host...";
     }
@@ -557,7 +584,11 @@ struct MultiplayerService::Impl {
         });
         if(!everybody_ready)return;
         if(!initialize_runtime())return;
-        send_control(std::vector<std::uint8_t>(kStartBeginPacket.begin(),kStartBeginPacket.end()),true);
+        std::vector<std::uint8_t> begin(kStartBeginPacket.begin(),kStartBeginPacket.end());
+        const auto table=seat_table();
+        begin.insert(begin.end(),table.begin(),table.end());
+        send_control(begin,true);
+        if(seat_sink)seat_sink(table);
         publish_launch();
     }
 
@@ -568,6 +599,14 @@ MultiplayerService::MultiplayerService(std::string build_id):impl_(std::make_uni
 }
 MultiplayerService::~MultiplayerService()=default;
 
+void MultiplayerService::set_local_hero(std::vector<std::uint8_t> hero) {
+    std::lock_guard lock(impl_->mutex);
+    impl_->local_hero=std::move(hero);
+}
+void MultiplayerService::set_seat_table_sink(std::function<void(const std::vector<std::uint8_t>&)> sink) {
+    std::lock_guard lock(impl_->mutex);
+    impl_->seat_sink=std::move(sink);
+}
 void MultiplayerService::set_player_name(std::string name) {
     std::lock_guard lock(impl_->mutex);
     auto next=trimmed(std::move(name));
@@ -575,6 +614,11 @@ void MultiplayerService::set_player_name(std::string name) {
     if(next.size()>63)next.resize(63);
     if(next==impl_->player_name)return;
     impl_->player_name=std::move(next);
+    // Open transports take the new name for the rooms and lobbies made or joined from now on.
+    impl_->lan.set_player_name(impl_->player_name);
+#ifdef GDL_HAS_EOS
+    if(impl_->eos)impl_->eos->set_player_name(impl_->player_name);
+#endif
     impl_->status="Player name updated";
 }
 
@@ -826,16 +870,26 @@ void MultiplayerService::checkpoint_work(const std::function<std::vector<uint8_t
     const auto epoch=impl_->sync_epoch;
     const auto authority=impl_->sync_authority;
     auto bytes=host?std::vector<uint8_t>{}:impl_->sync_receiver.bytes();
+    // The party's seat table rides at the end of the machine state (docs/save_game.md).
+    const auto table=host?impl_->seat_table():std::vector<uint8_t>{};
+    const auto sink=impl_->seat_sink;
     // Never run guest callbacks while holding the UI service mutex. LiveInput
     // has its own mutex and the UI takes these locks in the opposite order.
     lock.unlock();
     try {
         // The wire carries the run-length stream; the guest unpacks it before restoring.
         if(host) {
-            const auto raw=capture();
+            auto raw=capture();
             if(raw.empty()||raw.size()>StateArchive::limit)throw std::runtime_error("Invalid machine checkpoint size");
+            profile::append_seat_table(raw,table);
             bytes=compress_checkpoint(raw);
-        } else restore(decompress_checkpoint(bytes));
+            if(sink)sink(table);
+        } else {
+            auto raw=decompress_checkpoint(bytes);
+            const auto seats=profile::take_seat_table(raw);
+            restore(raw);
+            if(seats&&sink)sink(*seats);
+        }
         if(bytes.empty()||bytes.size()>StateArchive::limit)throw std::runtime_error("Invalid machine checkpoint size");
         lock.lock();
         if(!impl_->syncing||impl_->sync_epoch!=epoch||impl_->sync_authority!=authority)return;

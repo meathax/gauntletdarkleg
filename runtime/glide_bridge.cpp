@@ -231,16 +231,43 @@ const std::array<RegisterInfo,256> register_map=[] {
     r[0x37c/4]={"nccTable1[10]","palette",0xffffffffu,6,true,true};
     r[0x380/4]={"nccTable1[11]","palette",0xffffffffu,6,true,true};
 // END PINNED REGISTER METADATA
+    {
+        static constexpr std::pair<const char*,RegisterHandler> names[]={
+            {"invalid",RegisterHandler::invalid},{"unimplemented",RegisterHandler::unimplemented},
+            {"passive",RegisterHandler::passive},{"fpassive_4",RegisterHandler::fpassive_4},{"fpassive_12",RegisterHandler::fpassive_12},
+            {"starts",RegisterHandler::starts},{"startt",RegisterHandler::startt},{"dsdx",RegisterHandler::dsdx},{"dtdx",RegisterHandler::dtdx},
+            {"dsdy",RegisterHandler::dsdy},{"dtdy",RegisterHandler::dtdy},{"fstarts",RegisterHandler::fstarts},{"fstartt",RegisterHandler::fstartt},
+            {"fdsdx",RegisterHandler::fdsdx},{"fdtdx",RegisterHandler::fdtdx},{"fdsdy",RegisterHandler::fdsdy},{"fdtdy",RegisterHandler::fdtdy},
+            {"startw",RegisterHandler::startw},{"dwdx",RegisterHandler::dwdx},{"dwdy",RegisterHandler::dwdy},{"fstartw",RegisterHandler::fstartw},
+            {"fdwdx",RegisterHandler::fdwdx},{"fdwdy",RegisterHandler::fdwdy},{"triangle",RegisterHandler::triangle},{"fastfill",RegisterHandler::fastfill},
+            {"begin_tri",RegisterHandler::begin_tri},{"draw_tri",RegisterHandler::draw_tri},{"texture",RegisterHandler::texture},
+            {"palette",RegisterHandler::palette},{"fogtable",RegisterHandler::fogtable},{"sargb",RegisterHandler::sargb},{"nop",RegisterHandler::nop},
+            {"swapbuffer",RegisterHandler::swapbuffer},{"fbiinit",RegisterHandler::fbiinit},{"fbiinit5_7",RegisterHandler::fbiinit5_7},
+            {"intrctrl",RegisterHandler::intrctrl},{"userintr",RegisterHandler::userintr},{"video2",RegisterHandler::video2},{"clut",RegisterHandler::clut},
+            {"dac",RegisterHandler::dac},{"cmdfifo",RegisterHandler::cmdfifo},{"cmdfifoptr",RegisterHandler::cmdfifoptr},
+            {"cmdfifodepth",RegisterHandler::cmdfifodepth},{"cmdfifoholes",RegisterHandler::cmdfifoholes}};
+        for(auto& info:r) {
+            info.id=RegisterHandler::other;
+            for(const auto& entry:names)if(std::strcmp(info.handler,entry.first)==0){info.id=entry.second;break;}
+        }
+    }
     return r;
 }();
 DecodeResult rejected(std::string reason,size_t needed=1) {
     DecodeResult r;r.status=DecodeResult::Status::rejected;r.error=std::move(reason);r.words_needed=needed;return r;
 }
-bool register_write(uint32_t target,uint32_t value,uint8_t available,RegisterWrite& out,std::string& error) {
+// Every rejection of a FIFO register target. The handler id is the table-build
+// result of comparing the handler name, so this is the former strcmp test.
+bool register_target_ok(uint32_t target,std::string& error) {
     if(target>0xfff){error="register target exceeds the 12-bit FIFO field";return false;}
     unsigned reg=target&255;const auto& info=register_map[reg];
     if(!info.writable){error="write to reserved/read-only Voodoo register "+hex(reg*4);return false;}
-    if(std::strcmp(info.handler,"unimplemented")==0){error="unimplemented reference register "+std::string(info.name);return false;}
+    if(info.id==RegisterHandler::unimplemented){error="unimplemented reference register "+std::string(info.name);return false;}
+    return true;
+}
+bool register_write(uint32_t target,uint32_t value,uint8_t available,RegisterWrite& out,std::string& error) {
+    if(!register_target_ok(target,error))return false;
+    unsigned reg=target&255;const auto& info=register_map[reg];
     uint8_t chips=uint8_t((target>>8)&15);if(!chips)chips=15;
     out.encoded_target=uint16_t(target);out.byte_offset=uint16_t(reg*4);
     out.chips=chips&available&info.chips;out.raw_value=value;out.value=value&info.mask;
@@ -263,7 +290,15 @@ DecodeStatus Decoder::decode_into(Packet& packet,const uint32_t* w,size_t count,
     auto result=decode_impl(w,count,address,&packet);
     return {result.status,result.words_needed,std::move(result.error)};
 }
-DecodeResult Decoder::decode_impl(const uint32_t* w,size_t count,uint32_t address,Packet* output) const {
+DecodeStatus Decoder::decode_into_header_only_payload(Packet& packet,const uint32_t* w,size_t count,uint32_t address) const {
+    auto result=decode_impl(w,count,address,&packet,Output::header_only_payload);
+    return {result.status,result.words_needed,std::move(result.error)};
+}
+DecodeStatus Decoder::validate_without_payload(const uint32_t* w,size_t count,uint32_t address) const {
+    auto result=decode_impl(w,count,address,nullptr,Output::validate_only);
+    return {result.status,result.words_needed,std::move(result.error)};
+}
+DecodeResult Decoder::decode_impl(const uint32_t* w,size_t count,uint32_t address,Packet* output,Output mode) const {
     if(address&3)return rejected("unaligned FIFO packet address");
     if(count==0)return {};
     if(!w)return rejected("null FIFO word buffer");
@@ -298,11 +333,52 @@ DecodeResult Decoder::decode_impl(const uint32_t* w,size_t count,uint32_t addres
     if(count<needed){DecodeResult r;r.words_needed=needed;return r;}
     if(uint64_t(address)+needed*4>uint64_t(std::numeric_limits<uint32_t>::max())+1)
         return rejected("FIFO packet address overflow",needed);
+    if(mode==Output::validate_only&&type!=3) {
+        // The same checks, in the same order, as the operation-building switch
+        // below; register payload values are never validated, so only the header
+        // (and the packet5 destination word) are read.
+        std::string error;
+        switch(type) {
+        case 1: {
+            uint32_t target=bits(h,3,12),inc=bits(h,15),n=h>>16;
+            if(n && uint64_t(target)+uint64_t(n-1)*inc>0xfff)return rejected("incrementing register packet crosses target field",needed);
+            for(uint32_t i=0;i<n;++i,target+=inc)if(!register_target_ok(target,error))return rejected(error,needed);
+            break;
+        }
+        case 2:
+            for(unsigned b=3;b<=31;++b)if(bits(h,b))if(!register_target_ok(0x100+0x2c0/4+b-3,error))return rejected(error,needed);
+            break;
+        case 4: {
+            uint32_t target=bits(h,3,12);
+            for(unsigned b=15;b<=28;++b,++target)if(bits(h,b))if(!register_target_ok(target,error))return rejected(error,needed);
+            break;
+        }
+        case 5: {
+            const uint32_t destination=w[1];
+            if(destination&3)return rejected("unaligned packet5 destination",needed);
+            if(destination&0xfe000000u)return rejected("packet5 destination exceeds the verified 25-bit port",needed);
+            if(uint64_t(destination)+uint64_t(bits(h,3,19))*4>0x2000000u)return rejected("packet5 write crosses the verified port bound",needed);
+            break;
+        }
+        default:break;
+        }
+        DecodeResult r;r.status=DecodeResult::Status::complete;r.words_needed=needed;return r;
+    }
     std::shared_ptr<Packet> owned;
     Packet* p=output;
-    if(p)p->operations.clear();
-    else {owned=std::make_shared<Packet>();p=owned.get();}
-    p->address=address;p->header=h;p->raw_words.assign(w,w+needed);
+    // Caller-owned scratch keeps the heap storage of the previous packet's vertex and
+    // memory-word lists, so steady-state decoding allocates nothing.
+    std::vector<Vertex> spare_vertices;
+    std::vector<uint32_t> spare_words;
+    if(p) {
+        for(auto& op:p->operations) {
+            if(auto* b=std::get_if<VertexBatch>(&op)){if(b->vertices.capacity()>spare_vertices.capacity())spare_vertices=std::move(b->vertices);}
+            else if(auto* m=std::get_if<MemoryWrite>(&op)){if(m->words.capacity()>spare_words.capacity())spare_words=std::move(m->words);}
+        }
+        p->operations.clear();
+    } else {owned=std::make_shared<Packet>();p=owned.get();}
+    const bool header_only=mode==Output::header_only_payload&&type==5;
+    p->address=address;p->header=h;p->raw_words.assign(w,w+(header_only?2:needed));
     size_t at=1;std::string error;
     auto reg=[&](uint32_t target) {
         RegisterWrite v;if(!register_write(target,w[at++],limits_.available_chips,v,error))return false;
@@ -321,6 +397,7 @@ DecodeResult Decoder::decode_impl(const uint32_t* w,size_t count,uint32_t addres
         break;
     case 3: {
         VertexBatch batch;batch.command=uint8_t(bits(h,3,3));batch.setup_mode=bits(h,10,8)|(bits(h,22,4)<<16);
+        batch.vertices=std::move(spare_vertices);batch.vertices.clear();
         batch.vertices.reserve(bits(h,6,4));
         for(unsigned n=0;n<bits(h,6,4);++n) {
             Vertex v;v.known=(1u<<Vertex::count)-1;
@@ -357,7 +434,8 @@ DecodeResult Decoder::decode_impl(const uint32_t* w,size_t count,uint32_t addres
         if(address&0xfe000000u)return rejected("packet5 destination exceeds the verified 25-bit port",needed);
         auto n=bits(h,3,19);
         if(uint64_t(address)+uint64_t(n)*4>0x2000000u)return rejected("packet5 write crosses the verified port bound",needed);
-        MemoryWrite m;m.space=MemorySpace(bits(h,30,2));m.address=address;m.words.assign(w+at,w+at+n);
+        MemoryWrite m;m.space=MemorySpace(bits(h,30,2));m.address=address;
+        if(!header_only){m.words=std::move(spare_words);m.words.assign(w+at,w+at+n);}
         p->operations.emplace_back(std::move(m));break;
     }
     }

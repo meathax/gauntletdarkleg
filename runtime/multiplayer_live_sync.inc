@@ -103,6 +103,7 @@
         const bool member=std::any_of(roster.begin(),roster.end(),[&](const RosterEntry& m){return m.id==peer&&!m.local;});
         if(!member)return;
         if(packet.kind==SyncMessage::Request) {
+            if(!packet.payload.empty()&&packet.payload.size()<=1024)member_heroes[peer]=packet.payload;
             if(hosting_unlocked()&&launched_&&!syncing&&(!runtime_peers.count(peer)||roster_key()!=applied_roster_key))sync_begin(now);
             return;
         }
@@ -152,7 +153,8 @@
         } else if(!syncing&&((launched_&&key!=applied_roster_key)||(!launched_&&now-sync_started>=1000))) {
             // New guests request the running owner's checkpoint. Pre-game hosts
             // ignore it until Start game; retries also cover notification races.
-            sync_started=now;transport_send(owner,encode_sync({SyncMessage::Request}),true);
+            // The Request carries this PC's hero for the party's seat table (docs/save_game.md).
+            sync_started=now;transport_send(owner,encode_sync({SyncMessage::Request,0,0,0,0,local_hero}),true);
             if(launched_){syncing=true;sync_guest_ready=false;runtime.stop();}
         } else if(syncing&&owner!=sync_authority&&!hosting_unlocked()) {
             sync_authority.clear();sync_epoch=0;sync_guest_ready=false;sync_captured=false;

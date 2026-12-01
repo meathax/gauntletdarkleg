@@ -593,10 +593,14 @@ struct PostChain::Impl {
         D3D12_GPU_DESCRIPTOR_HANDLE gpu = srv_heap->GetGPUDescriptorHandleForHeapStart();
         gpu.ptr += static_cast<UINT64>(slot) * srv_size;
         ID3D12Resource* srcs[3] = {a.src, a.src1 ? a.src1 : a.src, a.src2 ? a.src2 : a.src};
-        for (ID3D12Resource* r : srcs) {
-            device->CreateShaderResourceView(r, nullptr, cpu);
-            cpu.ptr += srv_size;
+        device->CreateShaderResourceView(srcs[0], nullptr, cpu);
+        for (int k = 1; k < 3; ++k) {
+            D3D12_CPU_DESCRIPTOR_HANDLE d = cpu;
+            d.ptr += static_cast<SIZE_T>(k) * srv_size;
+            if (srcs[k] == srcs[0]) device->CopyDescriptorsSimple(1, d, cpu, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            else device->CreateShaderResourceView(srcs[k], nullptr, d);
         }
+        cpu.ptr += static_cast<SIZE_T>(3) * srv_size;
 
         const Settings& s = settings;
         Constants c{};

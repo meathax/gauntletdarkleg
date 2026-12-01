@@ -46,6 +46,7 @@ struct PcSettings {
     std::string audio_reverb="off";         // off|subtle|realm
     std::string audio_music="enhanced";     // original|enhanced: the music is run apart from the effects and restored (docs/audio/STEMS.md)
     std::string audio_voice="enhanced";     // original|enhanced: narrator and character voices are run apart and made clearer
+    std::string attract_sound="off";        // off|on: off mutes the arcade attract audio and loops the castle theme over the title fly-overs
     std::string audio_ducking="on";         // off|on: the music dips under the narrator (needs audio_voice = enhanced)
     std::string audio_sound_design="enhanced";  // original|enhanced: host sound engine with the gothic sound map (docs/audio/SOUND_ENGINE.md)
     float ui_scale=1.0f;
@@ -83,7 +84,9 @@ struct PcSettings {
     std::string hud_scale="fit";          // fit|integer (a number from an older file reads as fit)
     std::string hud_filter="sharp";       // sharp (sharp bilinear)|nearest, for hud_scale=fit
     float safe_area=1.0f;                 // legacy setting retained for old files
-    bool wide_activation=false;           // legacy setting; activation always stays arcade-identical
+    bool wide_activation=false;           // legacy setting (files from before wide_gameplay); not read
+    bool wide_gameplay=true;              // widescreen: the game's 4:3 screen rules (enemy/generator activation, placed
+                                          // creatures, player screen limits, camera fit) follow the wide view's aspect
     // Source B: the native scene renderer draws the 3D view on the GPU (docs/gpu_live.md).
     bool scene_source=true;
     bool interpolation=true;              // interpolate between logic frames (scene source)
@@ -132,6 +135,14 @@ struct PcSettings {
     // Path tracing: light sampled as area lights with a world-space radiance cache; supersedes the RTGI tier while on
     // (the direct tier still selects shadows and ambient occlusion). Needs ray tracing hardware.
     std::string path_tracing="off";        // off|low|medium|high
+    // Bounce lighting of the ray-traced global illumination and path tracing: quality trades the bounce ray budget and
+    // cache update rate against GPU cost, depth is the number of indirect bounces carried by the path-tracing cache
+    // (docs/raytracing.md). Inert without ray-traced GI, path tracing or a ray-traced scene.
+    std::string bounce_quality="high";     // off|low|medium|high
+    std::string bounce_depth="2";          // 1|2|3|4
+    // Translucent objects (water, glass, fading and smoke cards) join the ray-traced shadows as partial occluders
+    // instead of being ignored. Inert without ray-traced lighting.
+    std::string translucent_shadows="off"; // off|low|high
     // De-lit albedo: with ray-traced lighting, GI or path tracing on, surfaces use their texture minus the painted light, and
     // light-mapped surfaces blend the traced light with their baked light (docs/NEXTGEN_OPTIONS_delit.md). Inert without ray tracing.
     std::string delit_albedo="auto";       // off|auto|strong
@@ -187,14 +198,15 @@ struct PcSettings {
     std::string dismemberment="off";       // on = dying enemies (never bosses) break into their real model parts (scene renderer only)
     std::string summoning_effects="off";   // on = generators glow/pulse while charging and spawns materialise in a burst of light (scene renderer only)
     std::string death_spectacle="off";
-    std::string living_dungeons="off";
     std::string realm_atmosphere="off";
     std::string battle_marks="off";
     std::string ground_mist="off";
     std::string floor_arrows="smooth";   // smooth|original: floor guide arrows without (smooth) or with the arcade wipe-on gaps
+    std::string living_slimes="on";      // on|off: GDL_SCENE_SLIME, floor slimes as wet goo with trails, splats and acid pools (scene renderer only)
+    std::string slime_generators="on";   // on|off: GDL_SCENE_SLIME_SPAWNERS, slime generators as bubbling goo bowls / nests (scene renderer only)
     unsigned enhancement_mask() const {
         return (damage_reactions == "on" ? 1u : 0u) | (death_spectacle == "on" ? 2u : 0u) |
-               (living_dungeons == "on" ? 4u : 0u) | (realm_atmosphere == "on" ? 8u : 0u) |
+               (realm_atmosphere == "on" ? 8u : 0u) |
                (battle_marks == "on" ? 16u : 0u) | (ground_mist == "on" ? 32u : 0u) |
                (projectile_feedback == "on" ? 128u : 0u) | (keep_hero_weapon == "on" ? 256u : 0u) |
                (summoning_effects == "on" ? 512u : 0u) | (dismemberment == "on" ? 1024u : 0u);
@@ -228,7 +240,7 @@ struct PcSettings {
     bool free_play=true;            // no coins: the I/O ASIC free-play bit is held set
     float health_gold_cost=0.5f;    // gold per health point bought in free play (0: health is free, the arcade's free play)
     bool continue_countdown=false;  // off: the continue offer waits (Fight still counts it down to give up)
-    bool skip_code_entry=true;      // after the initials the code is entered for the player (their saved hero's, or a new one)
+    std::string boss_pace="balanced"; // arcade|balanced|fast: boss damage table by players in play (runtime/boss_pace.h)
     // Cabinet switches: test, service credit, tilt.
     // Keyboard names are SDL scancode names; pad tokens as above, any controller.
     std::array<std::string,OperatorSwitchCount> operator_keys{{"F2","9",""}};

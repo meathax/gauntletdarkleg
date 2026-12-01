@@ -215,6 +215,9 @@ SceneCapture::Track* SceneCapture::track(uint32_t node) {
             t.node = node;
             t.generation = 0;
             t.last_drawn = 0;
+            t.key_lodrec = t.key_prev_lodrec = 0;
+            t.key_changed = 0;
+            t.key_period = 0;
             ++tracked_;
             return &t;
         }
@@ -404,6 +407,22 @@ void SceneCapture::visit(const GuestRam& s, SceneFrame& f, uint32_t node, const 
                             // identity (see docs/scene_capture.md, "Identity from RAM alone")
                             Track* t = track(node);
                             const bool continuous = t->generation != 0 && t->last_drawn + 1 == serial_;
+                            // keyframe flipbook: the next object of the same model under the same parent, drawn without a break
+                            if (!continuous) {
+                                t->key_prev_lodrec = 0; t->key_period = 0; t->key_changed = 0;
+                            } else if (t->obj_id != o.obj_id && (t->obj_id >> 16) == (o.obj_id >> 16) && t->parent == o.parent &&
+                                       t->key_lodrec && o.lodrec && t->key_lodrec != o.lodrec) {
+                                const uint64_t held = t->key_changed ? serial_ - t->key_changed : 1;
+                                t->key_period = static_cast<uint8_t>(held >= 2 ? 2 : 1);
+                                t->key_prev_lodrec = t->key_lodrec;
+                                t->key_changed = serial_;
+                            }
+                            t->key_lodrec = o.lodrec;
+                            if (t->key_prev_lodrec) {
+                                o.key_prev_lodrec = t->key_prev_lodrec;
+                                o.key_period = t->key_period;
+                                o.key_age = static_cast<uint8_t>(std::min<uint64_t>(serial_ - t->key_changed, 255));
+                            }
                             if (t->generation == 0) {
                                 t->generation = 1;
                             } else if (!continuous || t->obj_id != o.obj_id || t->parent != o.parent) {
@@ -690,8 +709,8 @@ void SceneCapture::capture(const uint8_t* ram, SceneFrame& f, bool include_culle
     read_special(s, f);
     read_heroes(s, f);
     gore_.observe(s, f.state, f.gore, f.objects);
-    limbs_.apply(gore_, f);
-    gore_.add_limb_bleed(limbs_.bleed(), f.gore);
+    limbs_.apply(gore_, f, s);
+    gore_.add_limb_bleed(limbs_.bleed(), f.gore, s);
 }
 
 // special_fx: the four player records (read-only; docs/EFFECTS_OVERHAUL_PLAN.md 6.1).

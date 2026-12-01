@@ -1,6 +1,7 @@
 // Dismemberment of qualifying deaths into the creature's real meshes. See scene_limbs.h.
 #include "scene_capture.h"
 #include "scene_geometry.h"
+#include "gore_ground.h"
 
 #include <algorithm>
 #include <cmath>
@@ -125,7 +126,7 @@ std::unique_ptr<Mesh> limb_submesh(const Mesh& mesh, uint8_t code) {
 }
 
 void LimbTracker::spawn(const DismemberEvent& ev, const SceneObject& part, float now, uint32_t seed,
-                        const float* piece, uint8_t code) {
+                        const float* piece, uint8_t code, const GuestRam& ram, const GroundProbe& ground) {
     if (limbs_.size() >= kMaxLimbs) limbs_.erase(limbs_.begin());
     Limb l;
     l.obj = part;
@@ -180,14 +181,36 @@ void LimbTracker::spawn(const DismemberEvent& ev, const SceneObject& part, float
     const float scale = len3(&l.basis[0]);
     const float local_r = piece && std::isfinite(piece[3]) && piece[3] > 0.0f ? piece[3] : part.radius;
     const float r = std::isfinite(local_r) ? local_r * (scale > 1e-6f ? scale : 1.0f) : 0.2f * h;
-    l.rest_y = ev.floor_y + std::clamp(r * 0.22f, 0.02f * h, 0.18f * h);
+    const float lift = std::clamp(r * 0.22f, 0.02f * h, 0.18f * h);
+    // The real floor under where the piece comes down (the creature's own floor without collision data).
+    float floor = ev.floor_y;
+    GroundHit hit;
+    const Ground landed = ground_arc(ground, l.origin, l.velocity, l.origin[1] + 0.5f, [&](float y) {
+        return contact(l.origin[1], l.velocity[1], l.gravity, y + lift);
+    }, hit);
+    if (landed == Ground::kHit) {
+        floor = hit.y;
+        if (hit.carrier && node_world(ram, hit.carrier, l.carrier_world)) l.carrier = hit.carrier;
+    } else if (landed == Ground::kVoid) {
+        floor = l.origin[1] - kGroundFallDepth;
+        l.falls = true;
+    }
+    l.rest_y = floor + lift;
     l.t1 = contact(l.origin[1], l.velocity[1], l.gravity, l.rest_y);
     const float vy_contact = l.velocity[1] - l.gravity * l.t1;
     l.bounce_vy = std::max(0.0f, -vy_contact * 0.28f);
     l.t2 = 2.0f * l.bounce_vy / l.gravity;
+    if (landed == Ground::kHit) {
+        // a bounce that would slide it off the edge or onto another level stops where it lands
+        GroundHit rest;
+        const float t = l.t1 + l.t2 * l.slide;
+        if (ground.probe(l.origin[0] + l.velocity[0] * t, l.origin[2] + l.velocity[2] * t, floor + 0.6f, rest) != Ground::kHit ||
+            std::fabs(rest.y - floor) > 0.35f)
+            l.slide = 0.0f;
+    }
     LimbBleed b;
     b.kind = ev.kind; b.element = ev.element; b.seed = seed ^ 0xB1EEDu;
-    b.height = ev.height; b.floor_y = ev.floor_y;
+    b.height = ev.height; b.floor_y = floor;
     b.born = now; b.flight = l.t1; b.settle = l.t1 + l.t2;
     for (int k = 0; k < 3; ++k) { b.origin[k] = l.origin[k]; b.velocity[k] = l.velocity[k]; }
     b.gravity = l.gravity;
@@ -231,11 +254,39 @@ Mat34 LimbTracker::pose(const Limb& l, float now) const {
     return m;
 }
 
-void LimbTracker::apply(const GoreTracker& gore, SceneFrame& f) {
+// Pieces lying on a moving floor (a lift, the Sky boat) ride it: the carrier's motion since the previous capture is
+// applied rigidly to the closed-form flight (start, velocity, death basis, tumble axis and floor height).
+void LimbTracker::carry(const GuestRam& ram) {
+    for (Limb& l : limbs_) {
+        if (!l.carrier) continue;
+        Mat34 now, inv;
+        if (!node_world(ram, l.carrier, now) || !affine_inverse(l.carrier_world, inv)) continue;
+        const Mat34 d = mat_concat(now, inv);
+        const float jump = std::fabs(now[9] - l.carrier_world[9]) + std::fabs(now[10] - l.carrier_world[10]) +
+                           std::fabs(now[11] - l.carrier_world[11]);
+        l.carrier_world = now;
+        if (jump > 8.0f) continue;    // a teleport or a reused node, not carried motion
+        float o[3];
+        const float rest[3] = {l.origin[0], l.rest_y, l.origin[2]};
+        mat_xform(d, rest, o);
+        l.rest_y = o[1];
+        mat_xform(d, l.origin, o); std::copy_n(o, 3, l.origin);
+        mat_xform(d, l.last, o); std::copy_n(o, 3, l.last);
+        mat_rotate(d, l.velocity, o); std::copy_n(o, 3, l.velocity);
+        mat_rotate(d, l.axis, o);
+        const float al = len3(o);
+        if (al > 1e-5f) for (int k = 0; k < 3; ++k) l.axis[k] = o[k] / al;
+        for (int c = 0; c < 3; ++c) { mat_rotate(d, &l.basis[c * 3], o); std::copy_n(o, 3, &l.basis[c * 3]); }
+    }
+}
+
+void LimbTracker::apply(const GoreTracker& gore, SceneFrame& f, const GuestRam& ram) {
     if (gore.level_epoch() != epoch_ || !gore.dismembers()) { clear(); epoch_ = gore.level_epoch(); }
     if (!gore.dismembers()) return;
     const float now = f.state.game_time;
     bleed_.clear();
+    carry(ram);
+    const GroundProbe ground(ram);
 
     for (const DismemberEvent& ev : gore.dismember_events()) {
         uint32_t seed = 0x6D2B79F5u ^ (ev.kind * 0x9E3779B9u) ^ (ev.slot * 0x85EBCA6Bu) ^
@@ -249,9 +300,10 @@ void LimbTracker::apply(const GoreTracker& gore, SceneFrame& f) {
                     // every piece starts under the original identity at the death pose (they all pair with the
                     // whole body of the previous capture, so the cut is seamless at any interpolation phase)
                     for (unsigned k = 0; k < pieces; ++k)
-                        spawn(ev, o, now, seed + j * 0x2545F491u + k * 0x9E3779B9u, ev.piece[j][k], limb_piece_code(pieces, k));
+                        spawn(ev, o, now, seed + j * 0x2545F491u + k * 0x9E3779B9u, ev.piece[j][k], limb_piece_code(pieces, k),
+                              ram, ground);
                 } else {
-                    spawn(ev, o, now, seed + j * 0x2545F491u, nullptr, 0);
+                    spawn(ev, o, now, seed + j * 0x2545F491u, nullptr, 0, ram, ground);
                 }
                 severed_.push_back({ev.parts[j], now + 40.0f});
                 break;
@@ -262,7 +314,9 @@ void LimbTracker::apply(const GoreTracker& gore, SceneFrame& f) {
                                   [&](const Severed& s) { return now >= s.until; }),
                    severed_.end());
     limbs_.erase(std::remove_if(limbs_.begin(), limbs_.end(),
-                                [&](const Limb& l) { return now - l.born > l.t1 + l.t2 + kRestLife + kFadeLife; }),
+                                [&](const Limb& l) {
+                                    return now - l.born > (l.falls ? l.t1 : l.t1 + l.t2 + kRestLife + kFadeLife);
+                                }),
                  limbs_.end());
     if (limbs_.empty() && severed_.empty()) return;
 

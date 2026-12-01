@@ -20,7 +20,10 @@
 //                                      draw's visible bit), or else the (wide) sphere test;
 //          CameraFitExtent 0x80056DF0 (camera fit): horizontal reach over half the width * play_extent;
 //          MBDrawFrame 0x800A6474     the draw wrapper above (once per frame);
-//        and one word: the placed-creature distance 50.0 at 0x8003F888 becomes 50 * view_extent.
+//        and one word: the placed-creature distance test at 0x8003F888 (50 from camera 0's target) jumps to a
+//        variant that measures the distance with the sideways part (along the camera's right axis) divided by
+//        view_extent: the reach grows only across the screen, never in depth (a round 50 * view_extent made
+//        creatures far up the screen, outside the picture, appear early; removed 2026-11-20 for that reason).
 //    The game's own render cull stays 4:3 (the Glide workload is unchanged); the wide picture comes from the
 //    scene source's port-side cull (docs/scene_render.md section 5).
 #include "widescreen_gameplay.h"
@@ -43,6 +46,8 @@ void gdl_set_pc_event_handler(void (*handler)(recomp_context*, uint8_t*, uint32_
 // it publishes it; without it the aspect comes from GDL_WIDE_ASPECT / GDL_SCENE_ASPECT / the offscreen or
 // primary display size.
 float gdl_scene_view_aspect(void) __attribute__((weak));
+// Latest value of a setting the menu applied at run time (scene source's store; startup environment otherwise).
+const char* gdl_scene_setting(const char* name) __attribute__((weak));
 }
 
 namespace gdl::widescreen {
@@ -71,6 +76,10 @@ constexpr uint32_t kCamDist = 0x8022C290u + 0x94u;  // camera 0 eye distance (G_
 constexpr uint32_t kEisW = kRegion + 0x100;        // EnemyIsOnScreen, wide
 constexpr uint32_t kDrawW = kRegion + 0x200;       // MBDrawFrame wrapper
 constexpr uint32_t kFitCopy = kRegion + 0x400;     // CameraFitExtent with the widened horizontal reach
+constexpr uint32_t kPlacedVar = kRegion + 0x700;   // placed-creature distance, elliptical (sideways reach widened)
+constexpr uint32_t kRight = kParam + 0x90;         // camera right axis (unit, world) x, y, z; +0xC: 1 - 1/view_extent^2
+constexpr uint32_t kCoef = kRight + 0xC;
+constexpr uint32_t kCntPlaced = kParam + 0x1C;
 
 // Patched functions: entry, word count, FNV-1a 64 of the original words (from the game image), first words.
 struct Target { uint32_t entry, words; uint64_t fnv; uint32_t w0, w1; uint32_t variant; const char* name; };
@@ -81,8 +90,12 @@ constexpr Target kTargets[] = {kEis, kFit, kDraw};
 constexpr uint32_t kFitDivPc = 0x80056F8Cu, kFitDivWord = 0x46011083u; // div.s $f2, $f2, $f1 (reach / half width)
 // Placed creatures (class-4 items, inline in EnemyUpdateAll 0x8003EA7C): a creature appears when its spot is in view
 // AND within 50 of camera 0's target: `lui $at, 0x4248` (50.0f) at 0x8003F888, a block leader (target of the bc1t at
-// 0x8003F874), so a changed word is seen by the translated code. Wide: 50 * view_extent (upper 16 bits, rounded).
-constexpr uint32_t kPlacedPc = 0x8003F888u, kPlacedWord = 0x3C014248u;
+// 0x8003F874; the live code-word check stops there and the interpreter runs the changed word). At that point $f2 is
+// the distance and 0x60..0x68($sp) hold target - spot (stored at 0x8003F840/50/78). Wide: `j kPlacedVar` (the
+// original delay slot `mtc1 $at, $f0` is harmless), the variant sets $f2 = sqrt(d^2 - c * lat^2), c = 1 - 1/k^2,
+// lat = (target - spot) . right, then `lui $at, 0x4248; j 0x8003F890; mtc1 $at, $f0` as the original.
+constexpr uint32_t kPlacedPc = 0x8003F888u, kPlacedWord = 0x3C014248u, kPlacedNext = 0x8003F890u;
+constexpr uint32_t kCurView = 0x8021D1F4u;         // current MBView pointer
 
 // ---- MIPS encoding
 enum : uint32_t { ZERO = 0, AT = 1, V0 = 2, V1 = 3, A0 = 4, A1 = 5, A2 = 6, A3 = 7, T0 = 8, T1 = 9, T2 = 10, S0 = 16, SP = 29, RA = 31 };
@@ -113,6 +126,10 @@ constexpr uint32_t add_s(uint32_t fd, uint32_t fs, uint32_t ft) { return fops(0,
 constexpr uint32_t mul_s(uint32_t fd, uint32_t fs, uint32_t ft) { return fops(2, fd, fs, ft); }
 constexpr uint32_t div_s(uint32_t fd, uint32_t fs, uint32_t ft) { return fops(3, fd, fs, ft); }
 constexpr uint32_t sqrt_s(uint32_t fd, uint32_t fs) { return fops(4, fd, fs, 0); }
+constexpr uint32_t sub_s(uint32_t fd, uint32_t fs, uint32_t ft) { return fops(1, fd, fs, ft); }
+constexpr uint32_t mov_s(uint32_t fd, uint32_t fs) { return fops(6, fd, fs, 0); }
+constexpr uint32_t c_lt_s(uint32_t fs, uint32_t ft) { return fops(0x3C, 0, fs, ft); }
+constexpr uint32_t bc1f(int32_t off) { return 0x11u << 26 | 0x08u << 21 | (uint32_t(off) & 0xFFFFu); }
 constexpr uint32_t kNop = 0;
 constexpr uint32_t hi(uint32_t a) { return (a + 0x8000u) >> 16; }
 constexpr int32_t lo(uint32_t a) { return int32_t(int16_t(a & 0xFFFFu)); }
@@ -206,6 +223,27 @@ std::vector<uint32_t> fit_wide(const uint32_t* words) {
     return out;
 }
 
+// Placed-creature distance, elliptical. Runs mid-EnemyUpdateAll on the interpreter: touches only $at, $f0, $f2 (dead
+// or set by the original block) and saves $t0, $f4, $f6 (64-bit) in its own frame.
+Code placed_wide() {
+    Code c{kPlacedVar, {}};
+    c(addiu(SP, SP, -0x20));
+    c(sdc1(4, 0x08, SP)); c(sdc1(6, 0x10, SP)); c(sd(T0, 0x18, SP));                            // full 64-bit registers
+    c.count(kCntPlaced);
+    c(lui(AT, hi(kRight)));
+    c(lwc1(0, 0x80, SP)); c(lwc1(4, lo(kRight), AT)); c(mul_s(6, 0, 4));                       // 0x60($sp) + 0x20
+    c(lwc1(0, 0x84, SP)); c(lwc1(4, lo(kRight + 4), AT)); c(mul_s(0, 0, 4)); c(add_s(6, 6, 0));
+    c(lwc1(0, 0x88, SP)); c(lwc1(4, lo(kRight + 8), AT)); c(mul_s(0, 0, 4)); c(add_s(6, 6, 0));
+    c(mul_s(6, 6, 6)); c(lwc1(4, lo(kCoef), AT)); c(mul_s(6, 6, 4));                           // c * lat^2
+    c(mul_s(0, 2, 2)); c(sub_s(0, 0, 6));                                                       // d^2 - c * lat^2
+    c(mtc1(ZERO, 4)); c(c_lt_s(0, 4)); c(bc1f(2)); c(kNop); c(mov_s(0, 4));                     // rounding: never < 0
+    c(sqrt_s(2, 0));
+    c(ldc1(4, 0x08, SP)); c(ldc1(6, 0x10, SP)); c(ld(T0, 0x18, SP));
+    c(addiu(SP, SP, 0x20));
+    c(kPlacedWord); c(j(kPlacedNext)); c(mtc1(AT, 0));
+    return c;
+}
+
 uint64_t fnv(const uint32_t* w, uint32_t n) {
     uint64_t h = 0xcbf29ce484222325ull;
     for (uint32_t i = 0; i < n; ++i)
@@ -229,10 +267,10 @@ struct State {
     FILE* log = nullptr;
     // census (GDL_WIDE_CENSUS or GDL_WIDE_LOG): creatures by where their centre is on screen
     double dist_sum = 0; uint64_t dist_n = 0;
-    uint64_t c_in43 = 0, c_in43_moving = 0, c_side = 0, c_side_moving = 0, c_beyond = 0, c_first_side = 0, c_first_43 = 0, p_side = 0;
+    uint64_t c_in43 = 0, c_in43_moving = 0, c_side = 0, c_side_moving = 0, c_beyond = 0, c_first_side = 0, c_first_43 = 0, c_first_beyond = 0, p_side = 0;
     float prev_pos[25][3] = {};
     uint32_t prev_node[25] = {};
-    uint32_t last_counters[4] = {};
+    uint32_t last_counters[5] = {};
 } g;
 
 uint32_t& word(uint8_t* rdram, uint32_t a) { return *reinterpret_cast<uint32_t*>(rdram + (a - kGuestBase)); }
@@ -258,17 +296,22 @@ float parse_aspect(const std::string& s) {
     return v > 1.3 && v < 4.0 ? float(v) : 4.0f / 3.0f;   // the scene source's rule (1.3 or less = 4:3)
 }
 
+bool flag(const char* v) { return v && *v && std::strcmp(v, "0") != 0; }
+
+// GDL_WIDE_ACTIVATION as the menu last applied it (live: Apply switches widescreen gameplay without a restart).
+bool requested_now() {
+    return flag(gdl_scene_setting ? gdl_scene_setting("GDL_WIDE_ACTIVATION") : std::getenv("GDL_WIDE_ACTIVATION"));
+}
+
 void configure() {
     g.configured = true;
-    const char* on = std::getenv("GDL_WIDE_ACTIVATION");
-    g.requested = on && std::strcmp(on, "0") != 0 && *on;
+    g.requested = requested_now();
     const char* census = std::getenv("GDL_WIDE_CENSUS");   // measurement only: reads guest RAM, writes nothing
     g.census = census && *census && std::strcmp(census, "0") != 0;
     // GDL_WIDE_MECHANISM_TEST=1 (diagnostic, with GDL_WIDE_ACTIVATION=1): install the variants with all extents 1, to
     // measure what the mechanism itself costs on an (almost) unchanged game.
     const char* mech = std::getenv("GDL_WIDE_MECHANISM_TEST");
     g.mech_test = mech && *mech && std::strcmp(mech, "0") != 0;
-    if (!g.requested && !g.census) return;
     const char* forced = std::getenv("GDL_WIDE_ASPECT");      // diagnostic override
     const char* scene = std::getenv("GDL_SCENE_ASPECT");
     g.aspect_text = forced && *forced ? forced : scene ? scene : "4:3";
@@ -277,9 +320,12 @@ void configure() {
     if (const char* p = std::getenv("GDL_WIDE_LOG")) g.log = std::fopen(p, "w");
 }
 
+// The aspect of the 3D view actually drawn. The scene source's live value wins (widescreen toggled, aspect changed or
+// the window resized at run time: gameplay never gets wider than the picture); 0 there means no wide view yet -> 4:3.
 float resolve_aspect() {
+    if (const char* forced = std::getenv("GDL_WIDE_ASPECT"); forced && *forced) return std::max(parse_aspect(forced), 4.0f / 3.0f);
+    if (gdl_scene_view_aspect) { const float a = gdl_scene_view_aspect(); return a > 1.0f ? std::max(a, 4.0f / 3.0f) : 4.0f / 3.0f; }
     if (g.fixed_aspect > 0.0f) return g.fixed_aspect;
-    if (gdl_scene_view_aspect) { const float a = gdl_scene_view_aspect(); if (a > 1.0f) return std::max(a, 4.0f / 3.0f); }
     if (const char* o = std::getenv("GDL_SCENE_OFFSCREEN")) {
         unsigned w = 0, h = 0;
         if (std::sscanf(o, "%ux%u", &w, &h) == 2 && h) return std::max(float(w) / float(h), 4.0f / 3.0f);
@@ -317,6 +363,9 @@ std::vector<uint32_t> build_image(uint8_t* rdram, std::string& why) {
     const std::vector<uint32_t> fit = fit_wide(&word(rdram, kFit.entry));
     if (kFitCopy + fit.size() * 4u > kRegionEnd) { why = "variant layout overflow (EnemyIsOnScreen " + std::to_string(e.w.size()) + " words, MBDrawFrame wrapper " + std::to_string(d.w.size()) + ")"; return {}; }
     put(kFitCopy, fit);
+    const Code pw = placed_wide();
+    if (pw.pc() > kRegionEnd || kFitCopy + fit.size() * 4u > kPlacedVar) { why = "variant layout overflow (placed-creature variant)"; return {}; }
+    put(kPlacedVar, pw.w);
     return img;
 }
 
@@ -336,7 +385,7 @@ void install(uint8_t* rdram) {
         return;
     }
     // Keep the counters of an earlier install.
-    if (magic == kMagic) for (uint32_t k = 3; k < 7; ++k) img[k] = word(rdram, kParam + k * 4u);
+    if (magic == kMagic) for (uint32_t k = 3; k < 8; ++k) img[k] = word(rdram, kParam + k * 4u);
     std::memcpy(rdram + (kRegion - kGuestBase), img.data(), img.size() * 4u);
     for (const Target& t : kTargets) {   // second word first: it is the delay slot of the entry jump
         word(rdram, t.entry + 4) = kNop;
@@ -412,7 +461,7 @@ void census(uint8_t* rdram) {
         const bool moving = !fresh && (std::fabs(pos[0] - g.prev_pos[i][0]) + std::fabs(pos[2] - g.prev_pos[i][2])) > 0.01f;
         if (where == 1) { ++g.c_in43; g.c_in43_moving += moving; if (fresh) ++g.c_first_43; }
         else if (where == 2) { ++g.c_side; g.c_side_moving += moving; if (fresh) ++g.c_first_side; }
-        else ++g.c_beyond;
+        else { ++g.c_beyond; if (fresh) ++g.c_first_beyond; }
         std::memcpy(g.prev_pos[i], pos, 12);
         g.prev_node[i] = node;
     }
@@ -441,6 +490,22 @@ void apply_views(uint8_t* rdram) {
     }
 }
 
+// Placed-creature reach: the current view's right axis (unit) and c = 1 - 1/k^2. Without a usable view c = 0, so the
+// variant gives the original round distance.
+void apply_placed(uint8_t* rdram) {
+    float r[3] = {0, 0, 0}, coef = 0.0f;
+    const uint32_t view = word(rdram, kCurView);
+    if (view >= 0x80000000u && view <= 0x80800000u - kViewStride && !(view & 3u)) {
+        const float* m = &fword(rdram, view + 0x94);
+        const float x = m[0], y = m[3], z = m[6], n = std::sqrt(x * x + y * y + z * z);
+        if (n > 1e-6f && n < 1e6f) { r[0] = x / n; r[1] = y / n; r[2] = z / n; coef = 1.0f - 1.0f / (g.vd.view_extent * g.vd.view_extent); }
+    }
+    std::memcpy(&fword(rdram, kRight), r, 12);
+    fword(rdram, kCoef) = coef;
+    const uint32_t want = j(kPlacedVar), cur = word(rdram, kPlacedPc);
+    if (cur == kPlacedWord || cur == g.placed_word) { word(rdram, kPlacedPc) = want; g.placed_word = want; }
+}
+
 void observe(uint8_t* rdram) {
     census(rdram);
     for (uint32_t p = 0; p < 4; ++p) {
@@ -465,24 +530,24 @@ void observe(uint8_t* rdram) {
         std::fflush(g.log);
     }
     if (word(rdram, kParam) == kMagic) {
-        g.last_counters[0] = word(rdram, kCntEis); g.last_counters[1] = word(rdram, kCntEisWide); g.last_counters[2] = word(rdram, kCntDraw); g.last_counters[3] = word(rdram, kCntFit);
+        g.last_counters[0] = word(rdram, kCntEis); g.last_counters[1] = word(rdram, kCntEisWide); g.last_counters[2] = word(rdram, kCntDraw); g.last_counters[3] = word(rdram, kCntFit); g.last_counters[4] = word(rdram, kCntPlaced);
     }
 }
 
 void report() {
     if (!g.requested && !g.census) return;
     std::fprintf(stderr, "WIDE census: creature-frames centre in 4:3 view %llu (moving %llu), in the wide side bands %llu (moving %llu), "
-                         "beyond %llu; creatures first seen in the side bands %llu, in 4:3 %llu; player-frames in the side bands %llu; mean camera distance %.3f\n",
+                         "beyond %llu; creatures first seen in the side bands %llu, in 4:3 %llu, outside the view %llu; player-frames in the side bands %llu; mean camera distance %.3f\n",
                  (unsigned long long)g.c_in43, (unsigned long long)g.c_in43_moving, (unsigned long long)g.c_side,
                  (unsigned long long)g.c_side_moving, (unsigned long long)g.c_beyond, (unsigned long long)g.c_first_side,
-                 (unsigned long long)g.c_first_43, (unsigned long long)g.p_side, g.dist_n ? g.dist_sum / double(g.dist_n) : 0.0);
+                 (unsigned long long)g.c_first_43, (unsigned long long)g.c_first_beyond, (unsigned long long)g.p_side, g.dist_n ? g.dist_sum / double(g.dist_n) : 0.0);
     std::fprintf(stderr, "WIDE gameplay: aspect %s -> %.4f view_extent %.4f play_extent %.4f safe_area %.2f frames %llu installs %llu "
                          "uninstalls %llu limits %d..%d (4:3 %d..%d) EnemyIsOnScreen calls %u wide-only %u wrapped draws %u CameraFitExtent calls %u "
-                         "player screen x %.1f..%.1f\n",
+                         "placed-creature tests %u player screen x %.1f..%.1f\n",
                  g.aspect_text.c_str(), g.vd.display_aspect, g.vd.view_extent, g.vd.play_extent, g.safe_area,
                  (unsigned long long)g.frames, (unsigned long long)g.installs, (unsigned long long)g.uninstalls, g.wide_left,
                  g.wide_right, g.base_left, g.base_right, g.last_counters[0], g.last_counters[1], g.last_counters[2], g.last_counters[3],
-                 g.player_min_x, g.player_max_x);
+                 g.last_counters[4], g.player_min_x, g.player_max_x);
     if (g.log) std::fclose(g.log), g.log = nullptr;
 }
 
@@ -490,8 +555,12 @@ void on_event(recomp_context*, uint8_t* rdram, uint32_t pc, void*) {
     if (!rdram) return;
     if (pc == kLoadFramePc) { if (g.installed) apply_views(rdram); return; }   // frames drawn by the loading helper
     if (pc != kFramePc) return;
-    if (!g.configured) { configure(); if (g.requested || g.census) std::atexit(report); }
-    if (!g.requested && !g.census) return;         // off: nothing is ever written
+    if (!g.configured) { configure(); std::atexit(report); }
+    else if ((g.frames & 15u) == 0) g.requested = requested_now();   // menu Apply, seen within 16 frames
+    if (!g.requested && !g.census) {               // off: nothing is written (and anything installed is taken out)
+        if (g.installed) uninstall(rdram);
+        return;
+    }
     ++g.frames;
     const float aspect = resolve_aspect();
     g.vd.display_aspect = aspect;
@@ -502,6 +571,7 @@ void on_event(recomp_context*, uint8_t* rdram, uint32_t pc, void*) {
     if (g.mech_test && g.requested) { g.vd.view_extent = g.vd.play_extent = 1.0f; g.vd.enabled = true; }
     if (!g.requested) { observe(rdram); return; }  // census only
     if (!g.vd.enabled) { if (g.installed) uninstall(rdram); observe(rdram); return; }
+    observe(rdram);                                // first: the views still hold the drawn (4:3) frustum here
     if (!g.installed || !entries_patched(rdram)) {
         if (g.installed) g.installed = false;      // the game reloaded its code: install again
         if (!g.refused) install(rdram);
@@ -509,17 +579,10 @@ void on_event(recomp_context*, uint8_t* rdram, uint32_t pc, void*) {
     if (g.installed) {
         fword(rdram, kViewK) = g.vd.view_extent;
         fword(rdram, kPlayK) = g.vd.play_extent;
-        {   // placed-creature appearance distance
-            float f = 50.0f * g.vd.view_extent;
-            uint32_t bits; std::memcpy(&bits, &f, 4);
-            const uint32_t want = lui(AT, (bits + 0x8000u) >> 16);
-            const uint32_t cur = word(rdram, kPlacedPc);
-            if (cur == kPlacedWord || cur == g.placed_word) { word(rdram, kPlacedPc) = want; g.placed_word = want; }
-        }
+        apply_placed(rdram);
         apply_limits(rdram);
         apply_views(rdram);
     }
-    observe(rdram);
 }
 
 struct Registrar { Registrar() { gdl_set_pc_event_handler(&on_event, nullptr); } } g_registrar;

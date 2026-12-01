@@ -40,7 +40,7 @@ struct JoinDevices {
     std::array<uint32_t,4> assigned{};                                   // device driving each player now (0 none)
 };
 
-struct JoinRequest { int slot=-1; uint32_t device=0; bool keyboard=false; };
+struct JoinRequest { int slot=-1; uint32_t device=0; bool keyboard=false; bool new_hero=false; };
 
 // Swaps `device` into `slot` (session-level): the controller that drove `slot` moves to
 // the slot `device` came from (or loses its slot when `device` had none). Returns true
@@ -72,22 +72,22 @@ public:
         for(int p=0;p<4;++p)if(devices.preference[size_t(p)]=="auto"&&slots_[size_t(p)].state==JoinSlotState::Open)return p;
         return -1;
     }
-    Result claim_pad(const JoinDevices &devices,uint32_t device,const std::string &key,const std::string &name,double now,const std::string &short_name={}){
+    Result claim_pad(const JoinDevices &devices,uint32_t device,const std::string &key,const std::string &name,double now,const std::string &short_name={},bool new_hero=false){
         for(int p=0;p<4;++p)if(slots_[size_t(p)].state!=JoinSlotState::Open&&!slots_[size_t(p)].keyboard&&slots_[size_t(p)].device==device)return {p,false};
         const int p=choose_pad_slot(devices,device,key);
         if(p<0)return {};
         auto &s=slots_[size_t(p)];
         s.state=JoinSlotState::Claimed;s.device=device;s.keyboard=false;s.name=name.empty()?"Controller":name;s.short_name=short_name.empty()?s.name:short_name;s.since=now;
-        requests_.push_back({p,device,false});
+        requests_.push_back({p,device,false,new_hero});
         return {p,true};
     }
     // A keyboard player's Start key (or Start Game chosen with the keyboard / mouse: player 1).
-    Result claim_keyboard(int player,double now){
+    Result claim_keyboard(int player,double now,bool new_hero=false){
         if(player<0||player>3)return {};
         auto &s=slots_[size_t(player)];
         if(s.state!=JoinSlotState::Open)return {player,false};
         s.state=JoinSlotState::Claimed;s.device=0;s.keyboard=true;s.name=s.short_name="Keyboard";s.since=now;
-        requests_.push_back({player,0,true});
+        requests_.push_back({player,0,true,new_hero});
         return {player,true};
     }
     std::vector<JoinRequest> take_requests(){auto r=std::move(requests_);requests_.clear();return r;}

@@ -130,6 +130,13 @@ public:
     void set_title_join_progress(int joining); // the player being pressed in now (-1 none)
     void release_title_join(int player);       // that player's join was given up
     std::array<JoinSlot,4> title_join_slots() const;
+    // ---- The save (docs/save_game.md). UI thread.
+    void set_title_continue(const std::string &name);   // Continue plays this hero; empty: no Continue
+    void open_multiplayer_screen();                    // the lobby, as the title's Multiplayer (it needs a hero)
+    void play_ui_sound(UiSound sound);
+    // Every machine checkpoint of a party carries its seat table (save_profile.h); the sink gets it on the
+    // simulation thread before play resumes, on the host too.
+    void set_multiplayer_seat_sink(std::function<void(const std::vector<uint8_t>&)> sink);
     // Diagnostic: the running front-end transition (FrontEnd::transition_phase).
     std::string front_end_transition(float *progress=nullptr) const;
     // Multiplayer input is authoritative only while a network session is active.
@@ -175,6 +182,8 @@ public:
     // without a controller, with rumble off for that player, or a pad without motors.
     void rumble(int player,float low,float high,unsigned ms);
 private:
+    void audio_feeder_main();
+    void feed_audio(const float *samples,size_t frames,unsigned source_rate,float frequency_ratio,unsigned channels);
     struct Impl;std::unique_ptr<Impl> impl;
 };
 }

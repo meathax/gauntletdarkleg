@@ -163,6 +163,7 @@
         s.has_floor = q.has_floor; s.floor_y = q.floor_y;
         for (int k = 0; k < 3; ++k) s.light_view[k] = f.state.light_vec[k];
         s.realm = q.realm;
+        s.level = static_cast<int>(ram.u32(0x8021CBE8u) & 255u);
         s.game_fog = opt.fog && f.state.fog_on;
         s.void_known = sky_table_valid && sky_table[16][3] > 0.5f; s.void_y = sky_table[17][3];
         s.distance_max = draw_mode >= kDrawMax;   // draw distance max: the aerial perspective is the distance fade

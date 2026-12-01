@@ -539,7 +539,7 @@ float gi_visible(float3 o, float3 xs_world) {
 bool gi_trace(float3 o, float3 d, out float3 xs, out float3 ns, out float3 lgi, out float3 lge) {
     RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> q;
     RayDesc r; r.Origin = o; r.Direction = d; r.TMin = 0.0; r.TMax = radii.y;
-    q.TraceRayInline(scene, RAY_FLAG_NONE, 0xFF, r);
+    q.TraceRayInline(scene, RAY_FLAG_NONE, RT_MASK_NO_TRANSLUCENT, r);
     while (q.Proceed()) {
         if (q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE &&
             alpha_pass(q.CandidateInstanceID(), q.CandidateGeometryIndex(), q.CandidatePrimitiveIndex(), q.CandidateTriangleBarycentrics()))

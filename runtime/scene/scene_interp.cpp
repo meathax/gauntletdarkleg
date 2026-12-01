@@ -161,6 +161,22 @@ uint32_t SceneInterpolator::cut_reasons(const SceneFrame& a, const SceneFrame& b
     return cut;
 }
 
+namespace {
+void set_morph(SceneObject& o, uint32_t other, float w_other) {
+    if (other && other != o.lodrec && w_other > 1e-3f) { o.morph_lodrec = other; o.morph_w = std::min(w_other, 1.0f); }
+    else { o.morph_lodrec = 0; o.morph_w = 0.0f; }
+}
+} // namespace
+
+float key_shape_weight(const SceneObject& o) {
+    if (!o.key_prev_lodrec || !o.key_period) return 1.0f;
+    return std::min(1.0f, static_cast<float>(o.key_age + 1) / static_cast<float>(o.key_period));
+}
+
+void apply_key_shapes(SceneFrame& f) {
+    for (SceneObject& o : f.objects) set_morph(o, o.key_prev_lodrec, 1.0f - key_shape_weight(o));
+}
+
 InterpResult SceneInterpolator::interpolate(const SceneFrame& a, const SceneFrame& b, float t, SceneFrame& out) {
     InterpResult res;
     const InterpOptions& opt = options;
@@ -175,10 +191,9 @@ InterpResult SceneInterpolator::interpolate(const SceneFrame& a, const SceneFram
             info_[i] = inf;
         }
     };
-    if (t <= 0.0f) { copy_frame(a, true); return res; }
-    if (t >= 1.0f) { copy_frame(b, false); return res; }
-    if (res.cut & ~static_cast<uint32_t>(kCutNotConsecutive)) { copy_frame(t < 0.5f ? a : b, t < 0.5f); return res; }
-    if (res.cut) { copy_frame(t < 0.5f ? a : b, t < 0.5f); return res; }
+    if (t <= 0.0f) { copy_frame(a, true); apply_key_shapes(out); return res; }
+    if (t >= 1.0f) { copy_frame(b, false); apply_key_shapes(out); return res; }
+    if (res.cut) { copy_frame(t < 0.5f ? a : b, t < 0.5f); apply_key_shapes(out); return res; }
 
     const bool first_half = t < 0.5f;
     out.clear();
@@ -279,6 +294,7 @@ InterpResult SceneInterpolator::interpolate(const SceneFrame& a, const SceneFram
         o.world = mat_concat(v.cam_matrix, o.model_view);
         o.sort_key = alpha_sort_key(o.model_view, o.flags);
         o.alpha_list = -1;
+        set_morph(o, o.key_prev_lodrec, 1.0f - key_shape_weight(o));   // held and one-sided draws keep their capture's shape
         ObjectInterpInfo inf;
         inf.kind = kind; inf.reason = reason; inf.index_a = static_cast<int16_t>(ia); inf.index_b = static_cast<int16_t>(ib);
         info_.push_back(inf);
@@ -336,6 +352,15 @@ InterpResult SceneInterpolator::interpolate(const SceneFrame& a, const SceneFram
         o.colour = lerp_colour(oa.colour, ob.colour, t);
         for (int k = 0; k < 3; ++k) o.scale[k] = lerp(oa.scale[k], ob.scale[k], t);
         for (int k = 0; k < 4; ++k) o.uv_anim[k] = lerp(oa.uv_anim[k], ob.uv_anim[k], t);
+        // keyframe morph: B's shape is the weight of its mesh against the key before it; A's shape in the same terms is
+        // its own weight while the key is unchanged and 0 (A draws B's previous key) across the switch
+        if (ob.key_prev_lodrec) {
+            const float wa = kind == kObjMatched ? (oa.key_prev_lodrec == ob.key_prev_lodrec ? key_shape_weight(oa) : 1.0f)
+                                                 : (oa.lodrec == ob.key_prev_lodrec ? 0.0f : 1.0f);
+            const float w = lerp(wa, key_shape_weight(ob), t);
+            if (o.lodrec == ob.lodrec) set_morph(o, ob.key_prev_lodrec, 1.0f - w);
+            else set_morph(o, ob.lodrec, w);
+        }
     }
     for (size_t ia = 0; ia < na; ++ia) {
         if (used_a_[ia]) continue;

@@ -204,7 +204,7 @@ void VoodooState::passive(uint32_t chipmask,uint32_t index,uint32_t value) {
 void VoodooState::write_register(uint32_t chipmask,uint32_t index,uint32_t value) {
     index&=255;
     const Handler handler=handlers()[index];
-    ++census.register_handler[uint32_t(handler)];
+    ++census.register_handler[unsigned(handler)];
     auto each_tmu=[&](auto&& f){if(chipmask&2)f(tmu_[0]);if(chipmask&4)f(tmu_[1]);};
     switch(handler) {
     case Handler::passive:passive(chipmask,index,value);break;
@@ -767,12 +767,12 @@ void VoodooState::flush_lfb() {
 
 std::string Census::json() const {
     std::ostringstream o;
-    auto map32=[&](const char* name,const std::map<uint32_t,uint64_t>& m) {
+    auto map32=[&](const char* name,const CountMap<uint32_t>& m) {
         o<<"\""<<name<<"\":{";bool first=true;
         for(const auto& [k,v]:m){o<<(first?"":",")<<"\""<<k<<"\":"<<v;first=false;}
         o<<"},\n";
     };
-    auto map64=[&](const char* name,const std::map<uint64_t,uint64_t>& m) {
+    auto map64=[&](const char* name,const CountMap<uint64_t>& m) {
         o<<"\""<<name<<"\":{";bool first=true;
         for(const auto& [k,v]:m){o<<(first?"":",")<<"\""<<k<<"\":"<<v;first=false;}
         o<<"},\n";
@@ -794,7 +794,7 @@ std::string Census::json() const {
     map32("tex_size0",tex_size[0]);map32("tex_size1",tex_size[1]);map32("trex_init1_0",trex_init1[0]);map32("trex_init1_1",trex_init1[1]);
     map32("fastfill_fbzmode",fastfill_fbzmode);map32("lfb_mode",lfb_mode);map32("lfb_fbzmode",lfb_fbzmode);map32("swap_command",swap_command);
     o<<"\"register_handler\":{";
-    {bool first=true;for(const auto& [k,v]:register_handler){o<<(first?"":",")<<"\""<<handler_names[k]<<"\":"<<v;first=false;}}
+    {bool first=true;for(unsigned k=0;k<std::size(register_handler);++k){const uint64_t v=register_handler[k];if(!v)continue;o<<(first?"":",")<<"\""<<handler_names[k]<<"\":"<<v;first=false;}}
     o<<"},\n";
     map64("clip",clip);map64("layouts",layouts);
     o<<"\"combos\":[\n";

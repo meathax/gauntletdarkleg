@@ -54,8 +54,16 @@ public:
     bool write_direct(uint32_t byte_offset,uint32_t value);
     // Absolute framebuffer byte address; false means no state/memory change.
     bool write_if_in_range(uint32_t byte_address,uint32_t value);
-    uint32_t peek(uint32_t offset_words=0)const;
-    void consume(uint32_t words);
+    // Inline: the device reads every command FIFO word through these two.
+    uint32_t peek(uint32_t offset_words=0)const{
+        if(offset_words>=state_.depth)throw std::underflow_error("Voodoo command FIFO peek exceeds available depth");
+        const uint8_t* at=framebuffer_.data()+size_t((state_.read_index+offset_words)&mask_)*4;
+        return uint32_t(at[0])|(uint32_t(at[1])<<8)|(uint32_t(at[2])<<16)|(uint32_t(at[3])<<24);
+    }
+    void consume(uint32_t words){
+        if(words>state_.depth)throw std::underflow_error("Voodoo command FIFO consume exceeds available depth");
+        state_.read_index+=words;state_.depth-=words;
+    }
     template<class Archive> void state(Archive& ar) {
         ar(state_);
         if(state_.depth>framebuffer_.size()/4)throw std::runtime_error("invalid command FIFO checkpoint");

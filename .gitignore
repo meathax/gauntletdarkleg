@@ -89,3 +89,9 @@ gdl_settings.ini.as-found-*
 
 !/docs/progress.svg
 !/tools/progress_grid.py
+
+# Local scratch: agent worktrees, promo renders, runtime UI state. Never tracked.
+/.claude/
+/*.mp4
+/*.ppm
+/whats_new_seen.ini

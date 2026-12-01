@@ -348,11 +348,14 @@ void HudNumbersDraw(int32_t player)
         }
         gdl_call_i4(FN_SS_SPRINTF, text, STR_SS_PCT_D, (uint32_t)value, 0);
     }
-    width = TextStringWidth(text, 4, 1.0f);
-    if (width < 0x20)
-        x = GVAR(uint16_t, SS_POPUP_X + (uint32_t)player * 2u) - (width - 0x23);
-    else
-        x = GVAR(uint16_t, SS_POPUP_X + (uint32_t)player * 2u) + 3;
+    x0 = GVAR(uint16_t, SS_POPUP_X + (uint32_t)player * 2u);
+    if (U8(U32(SS_HUD_E_ROW(6, player)) + 4) == 0) {
+        /* Negative X requests centered text. The label's ink center is 18 px into the slot. */
+        x = -(x0 + 18);
+    } else {
+        width = TextStringWidth(text, 4, 1.0f);
+        x = x0 + (width < 0x20 ? 0x23 - width : 3);
+    }
     if (I32(SS_LOWRES) != 0) {
         U32(frame + 0x10) = 0x3F4CCCCDu; /* 0.8 */
         U32(frame + 0x14) = text;
@@ -438,7 +441,10 @@ void KeyIcon(int32_t player)
         gdl_call_i4(FN_SS_SPRINTF, text, STR_SS_PCT_D, (uint32_t)(int32_t)GVAR(float, rec + 0x758), 0);
         width = (int32_t)gdl_call_i4(FN_SS_TEXT_STRING_WIDTH, text, 4, 0x3F800000u, 0);
         x = (int32_t)popup - (width - 0x5C);
-        if ((uint32_t)(I32(rec + 0xC8) - 4) < 2u && (uint32_t)(I32(rec + SS_REC_PANEL) - 1) >= 2u) {
+        if (U8(U32(SS_HUD_E_ROW(7, player)) + 4) == 0) {
+            /* The HEALTH sprite's visible lettering is centered at column + 71. */
+            x = -((int32_t)popup + 71);
+        } else if ((uint32_t)(I32(rec + 0xC8) - 4) < 2u && (uint32_t)(I32(rec + SS_REC_PANEL) - 1) >= 2u) {
             if (width < 0x20)
                 x = (int32_t)popup - (width - 0x23);
             else

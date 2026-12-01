@@ -26,14 +26,14 @@ namespace gdl::scene_render::realm_hub {
 inline bool hub_state(uint32_t game_state) { return game_state == 0x400Cu; }
 
 // The rotating rune wheel in front of the realm ring (model 9 objects 0x05..0x10, twelve stone segments around the
-// view centre, radius about 3.6) is not drawn with the hub enhancements on. GDL_HUB_HIDE=a-b[,c...] overrides the
-// hidden object indices (diagnostic; "none" keeps them all).
+// view centre, radius about 3.6) is part of the stage-select hub and is drawn with the hub enhancements on.
+// GDL_HUB_HIDE=a-b[,c...] hides the listed object indices (diagnostic; unset or "none" keeps them all).
 inline bool hub_hidden_object(uint32_t obj_id) {
     if ((obj_id >> 16) != 9u) return false;
     static const std::vector<std::pair<unsigned, unsigned>> ranges = [] {
         std::vector<std::pair<unsigned, unsigned>> r;
         const char* e = std::getenv("GDL_HUB_HIDE");
-        if (!e || !*e) { r.emplace_back(0x05u, 0x10u); return r; }
+        if (!e || !*e) return r;   // the rune wheel stays in the hub
         for (const char* q = e; *q;) {
             char* end = nullptr;
             const unsigned a = static_cast<unsigned>(std::strtoul(q, &end, 0));
@@ -246,7 +246,26 @@ inline bool spill_atmosphere(const Prim& p) {
     if (p.kind == Prim::kBeam) return std::max(p.size[0], p.size[1]) > kSpillGlow;
     return true;   // additive triangles: sheets / fans
 }
+// Every diorama keeps its own effects at full strength while the ring turns (facing() = 1), but the wide sky / fog
+// sheets that reach past kSpillFar (the sky realm's opaque sky curtain, the ice aurora and polar night, the mountain
+// overcast) fade by how squarely the camera faces their diorama: left on, they laid a pale sheet with a hard edge over
+// the neighbouring title views (mountain ridges washed grey-green, ice aurora over the desert).
 inline void fade_spill(const Ctx& c, Prim* first, Prim* last) {
+    const float sheet_face = facing_raw(c);
+    for (Prim* p = first; p != last; ++p) {
+        if (sheet_face < 0.999f && (p->layer == kSkyAlpha || p->layer == kSkyAdd || p->layer == kFogAlpha)) {
+            const int n = p->kind == Prim::kSprite ? 1 : p->kind == Prim::kBeam ? 2 : 3;
+            float reach = 0.0f;
+            for (int k = 0; k < n; ++k) {
+                const float d[3] = {p->p[k][0] - c.fr.o[0], p->p[k][1] - c.fr.o[1], p->p[k][2] - c.fr.o[2]};
+                const float lr = d[0] * c.fr.r[0] + d[2] * c.fr.r[2], lo = d[0] * c.fr.f[0] + d[2] * c.fr.f[2];
+                reach = std::max(reach, std::sqrt(lr * lr + lo * lo) + (p->kind == Prim::kSprite ? p->size[0] : p->kind == Prim::kBeam ? p->size[k] : 0.0f));
+            }
+            const float w = 1.0f + (sheet_face - 1.0f) * smooth01(kSpillNear, kSpillFar, reach);
+            p->rgba[0][3] *= w;
+            p->rgba[1][3] *= w;
+        }
+    }
     const float face = facing(c);
     if (face >= 0.999f) return;
     for (Prim* p = first; p != last; ++p) {

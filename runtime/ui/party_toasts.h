@@ -131,7 +131,7 @@ inline void draw(ImDrawList *list, ImVec2 view_pos, ImVec2 view_size, float ui_s
     const float width = std::min(std::round(600 * s), view_size.x - std::round(32 * s));
     const float cx = view_pos.x + view_size.x * 0.5f;
     float y = view_pos.y + std::round(28 * s);
-    ImFont *title = menu_theme::title_font();
+    ImFont *title = menu_theme::gothic_font();
     ImFont *body = ui::font(ui::Font::Semibold);
     ImFont *detail_font = ui::font(ui::Font::Regular);
     for (auto it = toasts.rbegin(); it != toasts.rend(); ++it) { // newest on top
@@ -150,27 +150,28 @@ inline void draw(ImDrawList *list, ImVec2 view_pos, ImVec2 view_size, float ui_s
         const float r = std::round(10 * s);
         const ImU32 accent = slot_color(person ? toast.player : -1);
 
-        // Shadow, stone body with a gradient, player-colour glow on the left and a gold rim.
+        // Slate and pewter match the achievement notification and bottom panel rail.
         for (int i = 3; i >= 1; --i) {
             const float g = float(i) * 4 * s;
             list->AddRectFilled(a + ImVec2(-g * 0.5f, g * 0.2f), b + ImVec2(g * 0.5f, g),
                                 IM_COL32(0, 0, 0, int(38 * alpha)), r + g);
         }
-        list->AddRectFilled(a, b, IM_COL32(20, 14, 26, int(242 * alpha)), r);
         const int first = list->VtxBuffer.Size;
         list->AddRectFilled(a, b, IM_COL32_WHITE, r);
-        ImGui::ShadeVertsLinearColorGradientKeepAlpha(list, first, list->VtxBuffer.Size, a, ImVec2(a.x, b.y),
-                                                      IM_COL32(48, 36, 58, 255), IM_COL32(20, 14, 26, 255));
-        for (int v = first; v < list->VtxBuffer.Size; ++v)
-            list->VtxBuffer[v].col = with_alpha(list->VtxBuffer[v].col, 0.95f * alpha);
+        ImGui::ShadeVertsLinearColorGradientKeepAlpha(list, first, list->VtxBuffer.Size, a, b,
+                                                      IM_COL32(49, 54, 67, 255), IM_COL32(15, 17, 25, 255));
+        for (int v = first; v < list->VtxBuffer.Size; ++v) {
+            ImU32 &colour = list->VtxBuffer[v].col;
+            const ImU32 opacity = ImU32(float(colour >> IM_COL32_A_SHIFT) * 0.98f * alpha);
+            colour = (colour & ~IM_COL32_A_MASK) | (opacity << IM_COL32_A_SHIFT);
+        }
         const float glow_w = std::round(width * 0.45f);
         list->AddRectFilledMultiColor(a + ImVec2(r * 0.5f, 3 * s), ImVec2(a.x + glow_w, b.y - 3 * s),
-                                      with_alpha(accent, 0.28f * alpha), IM_COL32(0, 0, 0, 0),
-                                      IM_COL32(0, 0, 0, 0), with_alpha(accent, 0.28f * alpha));
-        list->AddRectFilled(a, ImVec2(a.x + std::round(7 * s), b.y), with_alpha(accent, alpha), r,
-                            ImDrawFlags_RoundCornersLeft);
-        list->AddRect(a, b, IM_COL32(222, 172, 74, int(220 * alpha)), r, std::max(1.0f, std::round(2 * s)));
-        list->AddRect(a + ImVec2(3 * s, 3 * s), b - ImVec2(3 * s, 3 * s), IM_COL32(0, 0, 0, int(110 * alpha)),
+                                      with_alpha(accent, 0.14f * alpha), IM_COL32(0, 0, 0, 0),
+                                      IM_COL32(0, 0, 0, 0), with_alpha(accent, 0.14f * alpha));
+        list->AddRect(a, b, IM_COL32(7, 8, 12, int(255 * alpha)), r, std::max(2.0f, 5 * s));
+        list->AddRect(a, b, IM_COL32(150, 162, 173, int(230 * alpha)), r, std::max(1.0f, 2 * s));
+        list->AddRect(a + ImVec2(3 * s, 3 * s), b - ImVec2(3 * s, 3 * s), IM_COL32(96, 103, 115, int(200 * alpha)),
                       std::max(0.0f, r - 3 * s), std::max(1.0f, s));
 
         // Badge: the player's slot number in a ring of their colour (a gold gem for party messages).

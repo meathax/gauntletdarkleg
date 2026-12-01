@@ -62,6 +62,7 @@ cbuffer RtFrame : register(b0) {
     float4 c2w0, c2w1, c2w2;   // view -> world rows (rotation + camera position)
     float4 w2v0, w2v1, w2v2;   // world -> view rows
     float4 pt3;          // composite soft knee of the emitted light (path tracing), light bounce damping in the cache, crowd easing, unused
+    float4 pt4;          // bounce quality 0..3, bounce depth 1..4, translucent shadows level 0..2, reserved
 };
 // pass_flags: bit 0 filter shadow / AO (when direct RT is on), bit 1 filter the emitted light (src_dl -> dst_dl),
 //             bit 2 filter the bounce (when RTGI is on)
@@ -92,6 +93,10 @@ SamplerState s_wrap : register(s0);
 SamplerState s_clamp : register(s1);
 
 static const float PI = 3.14159265;
+// Instance mask for queries that are not shadow-visibility rays (AO, GI, path tracing, water): excludes the shadow-only translucent
+// instances (mask bit 8, translucent_shadows) so they never occlude; trace_visibility(..) alone treats them as pass-through. All other
+// instances carry bit 1 or 2, so with translucent shadows off this is identical to 0xFF.
+static const uint RT_MASK_NO_TRANSLUCENT = 0xF7u;
 
 // ---------------------------------------------------------------- helpers
 uint hash(uint x) { x ^= x >> 16; x *= 0x7feb352d; x ^= x >> 15; x *= 0x846ca68b; x ^= x >> 16; return x; }
@@ -123,6 +128,16 @@ float3 cosine_dir(float3 n, float u1, float u2) {
     float r = sqrt(u1), phi = 2.0 * PI * u2;
     float3 t, b; basis(n, t, b);
     return normalize(t * (r * cos(phi)) + b * (r * sin(phi)) + n * sqrt(max(0.0, 1.0 - u1)));
+}
+// GGX (Trowbridge-Reitz) importance-sampled half vector around n; the path-tracing bounce uses it for the specular lobe
+// (BSDF importance sampling of metal and glossy surfaces, docs/raytracing.md section 12). roughness is in [0, 1].
+float3 ggx_dir(float3 n, float roughness, float u1, float u2) {
+    const float a = max(roughness * roughness, 1e-3);
+    const float phi = 2.0 * PI * u1;
+    const float cos_theta = sqrt((1.0 - u2) / (1.0 + (a * a - 1.0) * u2));
+    const float sin_theta = sqrt(max(0.0, 1.0 - cos_theta * cos_theta));
+    float3 t, b; basis(n, t, b);
+    return normalize(t * (cos(phi) * sin_theta) + b * (sin(phi) * sin_theta) + n * cos_theta);
 }
 // two halves in a word (exact for values read from half-precision targets)
 uint pack_h2(float a, float b) { return f32tof16(a) | (f32tof16(b) << 16); }
@@ -338,8 +353,9 @@ bool alpha_pass(uint inst_id, uint geo, uint prim, float2 b) {
     return a > g.c0.y;
 }
 
-// visibility along a ray (any hit ends it); mask selects instance groups (1 = light-mapped world, 2 = other)
-float trace_visibility(float3 o, float3 d, float tmax, uint mask) {
+// visibility along a ray (any opaque hit ends it); mask selects instance groups (1 = light-mapped world, 2 = other, 8 = translucent)
+// Binary (any hit blocks). Used when translucent shadows are off; byte-identical to before.
+float trace_visibility_hard(float3 o, float3 d, float tmax, uint mask) {
     RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> q;
     RayDesc r; r.Origin = o; r.Direction = d; r.TMin = 0.0; r.TMax = tmax;
     q.TraceRayInline(scene, RAY_FLAG_NONE, mask, r);
@@ -350,12 +366,35 @@ float trace_visibility(float3 o, float3 d, float tmax, uint mask) {
     }
     return q.CommittedStatus() == COMMITTED_TRIANGLE_HIT ? 0.0 : 1.0;
 }
+// Soft visibility (translucent shadows): a translucent instance (mask bit 8, GeoRecord.tint.w > 1.5) lets a share of the
+// light through and the ray continues; an opaque or cut-out hit blocks it. Returns the surviving transmittance 0..1.
+float trace_visibility_soft(float3 o, float3 d, float tmax, uint mask) {
+    const float pass_through = pt4.z > 1.5 ? 0.4 : 0.7;   // high: 40% survives each translucent surface, low: 70%
+    float trans = 1.0;
+    RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> q;
+    RayDesc r; r.Origin = o; r.Direction = d; r.TMin = 0.0; r.TMax = tmax;
+    q.TraceRayInline(scene, RAY_FLAG_NONE, mask, r);
+    while (q.Proceed()) {
+        if (q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) {
+            if (!alpha_pass(q.CandidateInstanceID(), q.CandidateGeometryIndex(), q.CandidatePrimitiveIndex(), q.CandidateTriangleBarycentrics()))
+                continue;
+            GeoRecord g = geos[q.CandidateInstanceID() + q.CandidateGeometryIndex()];
+            if (g.tint.w > 1.5) { trans *= pass_through; continue; }   // translucent: pass through, keep marching
+            q.CommitNonOpaqueTriangleHit();
+            return 0.0;
+        }
+    }
+    return q.CommittedStatus() == COMMITTED_TRIANGLE_HIT ? 0.0 : trans;
+}
+float trace_visibility(float3 o, float3 d, float tmax, uint mask) {
+    return pt4.z > 0.5 ? trace_visibility_soft(o, d, tmax, mask) : trace_visibility_hard(o, d, tmax, mask);
+}
 
 // closest hit distance (or tmax) for ambient occlusion
 float trace_distance(float3 o, float3 d, float tmax) {
     RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> q;
     RayDesc r; r.Origin = o; r.Direction = d; r.TMin = 0.0; r.TMax = tmax;
-    q.TraceRayInline(scene, RAY_FLAG_NONE, 0xFF, r);
+    q.TraceRayInline(scene, RAY_FLAG_NONE, RT_MASK_NO_TRANSLUCENT, r);
     while (q.Proceed()) {
         if (q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE &&
             alpha_pass(q.CandidateInstanceID(), q.CandidateGeometryIndex(), q.CandidatePrimitiveIndex(), q.CandidateTriangleBarycentrics()))
@@ -636,7 +675,7 @@ float3 trace_radiance(float3 o, float3 d, float tmax, bool second_bounce, inout 
     emitted = 0.0;
     RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> q;
     RayDesc r; r.Origin = o; r.Direction = d; r.TMin = 0.0; r.TMax = tmax;
-    q.TraceRayInline(scene, RAY_FLAG_NONE, 0xFF, r);
+    q.TraceRayInline(scene, RAY_FLAG_NONE, RT_MASK_NO_TRANSLUCENT, r);
     while (q.Proceed()) {
         if (q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE &&
             alpha_pass(q.CandidateInstanceID(), q.CandidateGeometryIndex(), q.CandidatePrimitiveIndex(), q.CandidateTriangleBarycentrics()))
@@ -666,7 +705,7 @@ float3 trace_radiance(float3 o, float3 d, float tmax, bool second_bounce, inout 
         RayDesc r2;
         r2.Origin = hit_p + hit_n * max(up_dir.w * 0.02, 0.01);
         r2.Direction = second_dir; r2.TMin = 0.0; r2.TMax = radii.y;
-        q2.TraceRayInline(scene, RAY_FLAG_NONE, 0xFF, r2);
+        q2.TraceRayInline(scene, RAY_FLAG_NONE, RT_MASK_NO_TRANSLUCENT, r2);
         while (q2.Proceed()) {
             if (q2.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE &&
                 alpha_pass(q2.CandidateInstanceID(), q2.CandidateGeometryIndex(), q2.CandidatePrimitiveIndex(),
@@ -965,8 +1004,12 @@ void CSTemporal(uint3 id : SV_DispatchThreadID) {
     RWTexture2D<float4> o_ge = ResourceDescriptorHeap[u7.y];
     RWTexture2D<float4> o_em = ResourceDescriptorHeap[u7.z];
     float4 cur_zn = zn[px];
+    // No surface: nothing is accumulated. The history of such a pixel is never read again (the history taps of a later
+    // frame are rejected by the previous frame's zn, which says "no surface", and the a-trous tiles skip z < 0), so the
+    // five history writes and the raw read of the old path were pure bandwidth. The composite returns before reading the
+    // filtered targets for these pixels as well.
+    if (cur_zn.w < 0.5) return;
     float4 sa = raw_sa[px];
-    if (cur_zn.w < 0.5) { o_sa[px] = float4(1, 1, 0, 0); o_gi[px] = float4(0, 0, 0, 0); o_dl[px] = float4(0, 0, 0, 0); o_ge[px] = 0.0; o_em[px] = 0.0; return; }
     float3 n = oct_decode(cur_zn.yz);
     // ---- this frame's bounce and emissive-surface light at px
     // idle channels (RTGI off, no dynamic light) skip their reads
@@ -1096,6 +1139,7 @@ void CSTemporal(uint3 id : SV_DispatchThreadID) {
 groupshared float3 at_n[AT_T * AT_T];
 groupshared uint4 at_a[AT_T * AT_T];     // z, shadow | ao, bounce r | bounce g, b | samples, emitted r
 groupshared uint at_b[AT_T * AT_T];      // emitted g, b
+// at_b[0] doubles as the tile vote before the apron load overwrites it (a separate flag would exceed the 32 KB limit).
 [RootSignature(RS)]
 [numthreads(AT_G, AT_G, 1)]
 void CSAtrous(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
@@ -1112,6 +1156,18 @@ void CSAtrous(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
     const bool filter_gi = (pass_flags & 4u) != 0u;
     const int step = AT_STEP;      // pass_step of the root constants names the same step
     const int apron = 2 * step, tw = AT_T;
+    const int2 px = int2(window.xy) + int2(gid.xy) * AT_G + int2(gtid.xy);
+    const bool inside = px.x < (int)window.z && px.y < (int)window.w;
+    // Centre first. A pixel without a surface keeps whatever the target already holds: the composite returns before
+    // reading it, and the next pass skips such texels on its z < 0 test, so writing the copy was pure bandwidth.
+    // When the whole output tile has no surface the apron and the 25 taps are skipped too (identical picture).
+    float4 z0 = 0.0;
+    if (inside) z0 = zn[px];
+    if (gtid.x == 0 && gtid.y == 0) at_b[0] = 0u;
+    GroupMemoryBarrierWithGroupSync();
+    if (inside && z0.w >= 0.5) at_b[0] = 1u;
+    GroupMemoryBarrierWithGroupSync();
+    if (at_b[0] == 0u) return;
     const int2 origin = int2(window.xy) + int2(gid.xy) * AT_G - apron;
     for (uint e = gtid.y * AT_G + gtid.x; e < (uint)(tw * tw); e += AT_G * AT_G) {
         const int2 q = origin + int2(e % (uint)tw, e / (uint)tw);
@@ -1133,13 +1189,10 @@ void CSAtrous(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
         at_b[e] = pack_h2(d.y, d.z);
     }
     GroupMemoryBarrierWithGroupSync();
-    const int2 px = int2(window.xy) + int2(gid.xy) * AT_G + int2(gtid.xy);
-    if (px.x >= (int)window.z || px.y >= (int)window.w) return;
+    if (!inside || z0.w < 0.5) return;      // no surface (or outside the window): the target keeps its contents
     float4 c = src[px];
     float4 cg = src_gi[px];
-    float4 cd = src_dl[px];
-    float4 z0 = zn[px];
-    if (z0.w < 0.5) { dst[px] = c; dst_gi[px] = cg; dst_dl[px] = cd; return; }
+    float4 cd = filter_dl ? src_dl[px] : 0.0;
     float3 n0 = oct_decode(z0.yz);
     static const float k[3] = {3.0 / 8.0, 1.0 / 4.0, 1.0 / 16.0};
     float sum_shadow = 0, sum_ao = 0;
@@ -1183,7 +1236,9 @@ void CSAtrous(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
     dst[px] = filter_direct ? float4(sum_shadow / max(shadow_wsum, 1e-5),
                                      sum_ao / max(ao_wsum, 1e-5), c.z, c.w) : c;
     dst_gi[px] = wsum_gi > 1e-5 ? float4(sum_gi / wsum_gi, max(cg.w, 1.0)) : cg;
-    dst_dl[px] = (filter_dl && wsum_dl > 1e-5) ? float4(sum_dl / wsum_dl, cd.w) : cd;
+    // Only the passes that filter the emitted light write it: the last pass (step 4) has it disabled, where this used to
+    // be a full-resolution copy of the previous target. The composite reads the target of the last pass that filtered it.
+    if (filter_dl) dst_dl[px] = wsum_dl > 1e-5 ? float4(sum_dl / wsum_dl, cd.w) : cd;
 }
 
 // ---------------------------------------------------------------- pass 4: composite (dual-source blend: dst * src1 + src0)
@@ -1502,7 +1557,7 @@ void CSCacheUpdate(uint3 id : SV_DispatchThreadID) {
         float3 d = cosine_dir(vn, (k + rnd(seed)) / nrays, rnd(seed));
         RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> q;
         RayDesc r; r.Origin = o; r.Direction = d; r.TMin = 0.0; r.TMax = reach;
-        q.TraceRayInline(scene, RAY_FLAG_NONE, 0xFF, r);
+        q.TraceRayInline(scene, RAY_FLAG_NONE, RT_MASK_NO_TRANSLUCENT, r);
         while (q.Proceed()) {
             if (q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE &&
                 alpha_pass(q.CandidateInstanceID(), q.CandidateGeometryIndex(), q.CandidatePrimitiveIndex(), q.CandidateTriangleBarycentrics()))
@@ -1519,8 +1574,62 @@ void CSCacheUpdate(uint3 id : SV_DispatchThreadID) {
         float3 hit_e, hit_g;
         if (!pt_hit(hp, hit_n, true, hit_e, hit_g)) { hit_e = 0.0; hit_g = 0.0; }
         const float3 direct = pt_light_at(hp, hit_n, seed);
-        acc_g += radiance + albedo * hit_g * pt1.z;
-        acc_l += albedo * (direct + hit_e) * pt3.y + emitted * (PI * saturate(1.0 - t / reach));
+        const uint extra = (uint)max(pt4.y, 1.0) - 1u;
+        if (extra == 0u) {
+            acc_g += radiance + albedo * hit_g * pt1.z;
+            acc_l += albedo * (direct + hit_e) * pt3.y + emitted * (PI * saturate(1.0 - t / reach));
+        } else {
+            // Full multi-bounce (path tracing, docs/raytracing.md): follow the surface BSDF for up to (pt4.y - 1) more
+            // bounces. The cache value of a hit already holds all the light arriving there, so the explicit path REPLACES
+            // it at every vertex but the last one (only the path's end reads the cache). Adding both counted the same
+            // light twice per bounce: loop gain 0.62 * a * (1 + a) > 1 for the red channel of the lava levels, so the
+            // cache diverged to an overbright red. Each vertex carries its BSDF weight times the bounce damping
+            // (pt3.y emitted, pt1.z game-lit), exactly what the single-bounce recursion applies, so it stays bounded.
+            acc_g += radiance;
+            acc_l += albedo * direct * pt3.y + emitted * (PI * saturate(1.0 - t / reach));
+            float3 o2 = hp, n2 = hit_n, a_c = albedo, e_c = hit_e, g_c = hit_g;
+            float3 thr_l = 1.0, thr_g = 1.0;
+            bool tail = true;
+            GeoRecord gc = g;
+            for (uint b = 0; b < extra; ++b) {
+                const float rough = saturate(gc.material.y);
+                const float metal = saturate(gc.material.z);
+                const float spec_p = saturate(metal + (1.0 - rough) * 0.5);
+                const bool spec = rnd(seed) < spec_p;
+                const float3 d2 = spec ? ggx_dir(n2, rough, rnd(seed), rnd(seed)) : cosine_dir(n2, rnd(seed), rnd(seed));
+                const float3 w = spec ? lerp(a_c, float3(1.0, 1.0, 1.0), metal) : a_c;   // BSDF weight of this vertex
+                thr_l *= w * pt3.y; thr_g *= w * pt1.z;
+                RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> q2;
+                RayDesc r2; r2.Origin = o2; r2.Direction = d2; r2.TMin = 0.0; r2.TMax = reach;
+                q2.TraceRayInline(scene, RAY_FLAG_NONE, RT_MASK_NO_TRANSLUCENT, r2);
+                while (q2.Proceed()) {
+                    if (q2.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE &&
+                        alpha_pass(q2.CandidateInstanceID(), q2.CandidateGeometryIndex(), q2.CandidatePrimitiveIndex(), q2.CandidateTriangleBarycentrics()))
+                        q2.CommitNonOpaqueTriangleHit();
+                }
+                if (q2.CommittedStatus() != COMMITTED_TRIANGLE_HIT) { acc_g += thr_g * sky.rgb; tail = false; break; }
+                GeoRecord g2 = geos[q2.CommittedInstanceID() + q2.CommittedGeometryIndex()];
+                const float t2 = q2.CommittedRayT();
+                const float3 h2 = o2 + d2 * t2;
+                float3 a2, nrm2, em2;
+                const float3 rad2 = shade_hit(g2, q2.CommittedPrimitiveIndex(), q2.CommittedTriangleBarycentrics(), q2.CommittedObjectToWorld3x4(),
+                                              d2, h2, false, a2, nrm2, em2);
+                const float3 p2 = h2 + nrm2 * max(up_dir.w * 0.02, 0.01);
+                float3 e2, gb2;
+                if (!pt_hit(p2, nrm2, true, e2, gb2)) { e2 = 0.0; gb2 = 0.0; }
+                const float3 dir2 = pt_light_at(p2, nrm2, seed);
+                acc_g += thr_g * rad2;
+                acc_l += thr_l * (a2 * dir2 * pt3.y + em2 * (PI * saturate(1.0 - t2 / reach)));
+                a_c = a2; e_c = e2; g_c = gb2;
+                gc = g2; n2 = nrm2; o2 = p2;
+                if (lum(thr_l * a_c) < 0.02) break;
+            }
+            // the path's end: the cached light arriving there (the rest of the bounces)
+            if (tail) {
+                acc_l += thr_l * a_c * e_c * pt3.y;
+                acc_g += thr_g * a_c * g_c * pt1.z;
+            }
+        }
     }
     acc_l /= nrays; acc_g /= nrays;
     const float3 old_l = asfloat(cache.Load3(base + 32)), old_g = asfloat(cache.Load3(base + 48));

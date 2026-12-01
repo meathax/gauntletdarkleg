@@ -152,11 +152,34 @@ Adsp2104::Adsp2104(Adsp2104Bus& bus):bus_(bus),
 
  reset();
 }
-inline uint16_t Adsp2104::data_read(uint32_t address){return bus_.read_data(uint16_t(address&0x3fff));}
-inline void Adsp2104::data_write(uint32_t address,uint16_t data){bus_.write_data(uint16_t(address&0x3fff),data);}
-inline uint32_t Adsp2104::program_read(uint32_t address){return bus_.read_program(uint16_t(address&0x3fff));}
+inline uint16_t Adsp2104::data_read(uint32_t address){
+	const uint32_t a=address&0x3fff;
+	// Plain RAM published by the bus: identical value, no side effects.
+	if(const Adsp2104DataView* v=data_view_)if(const uint16_t* word=v->read[a])return *word;
+	return bus_.read_data(uint16_t(a));
+}
+inline void Adsp2104::data_write(uint32_t address,uint16_t data){
+	const uint32_t a=address&0x3fff;
+	if(const Adsp2104DataView* v=data_view_)if(uint16_t* word=v->write[a]){
+		if(*v->log)v->undo->push_back({word,*word});
+		*word=data;return;
+	}
+	bus_.write_data(uint16_t(a),data);
+}
+// Same contract as opcode fetches: the fetch view equals read_program exactly.
+inline uint32_t Adsp2104::fetch_word(uint32_t a){
+	if(const Adsp2104FetchView* v=fetch_view_){
+		if(a<v->program_words)return v->program[a];
+		if(a<0x800)return 0xffffffffu;
+		if(!*v->sram_enabled)return 0xffffffffu;
+		const uint32_t o=0x4800+2*(a-0x800);
+		if(o+1<v->sram_words)return uint32_t(v->sram[o])|(uint32_t(v->sram[o+1])<<16);
+	}
+	return bus_.read_program(uint16_t(a));
+}
+inline uint32_t Adsp2104::program_read(uint32_t address){return fetch_word(address&0x3fff);}
 inline void Adsp2104::program_write(uint32_t address,uint32_t data){bus_.write_program(uint16_t(address&0x3fff),data&0xffffff);}
-inline uint32_t Adsp2104::opcode_read(){return program_read(m_pc);}
+inline uint32_t Adsp2104::opcode_read(){return fetch_word(m_pc&0x3fff);}
 inline uint16_t Adsp2104::io_read(uint32_t){throw std::runtime_error("ADSP-2104 has no ADSP2181 I/O space");}
 inline void Adsp2104::io_write(uint32_t,uint16_t){throw std::runtime_error("ADSP-2104 has no ADSP2181 I/O space");}
 #include "adsp2104_ops.inc"
@@ -359,20 +382,13 @@ void Adsp2104::create_tables()
 		m_condition_table[i | 0xf00] = 1;
 	}
 }
-void Adsp2104::execute_run()
+// One instruction after its fetch: the original loop body, shared by
+// execute_run and execute_planned so both run identical code.
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((always_inline))
+#endif
+inline void Adsp2104::execute_op(uint32_t op)
 {
-	check_irqs();
-
-	do
-	{
-		// debugging
-		m_ppc = m_pc;   // copy PC to previous PC
-
-
-		// instruction fetch
-		uint32_t op = opcode_read();
-        if(trace)trace(*this,op);
-
 		// advance to the next instruction
 		if (m_pc != m_loop)
 			m_pc++;
@@ -1091,7 +1107,27 @@ void Adsp2104::execute_run()
 
 		++instructions_;
 		m_icount--;
+}
+void Adsp2104::execute_run()
+{
+	check_irqs();
+
+	do
+	{
+		// debugging
+		m_ppc = m_pc;   // copy PC to previous PC
+
+		// instruction fetch
+		uint32_t op = opcode_read();
+        if(trace)trace(*this,op);
+		execute_op(op);
 	} while (m_icount > 0);
+}
+unsigned Adsp2104::execute_planned(uint32_t op){
+ // speculation_plan proved: no trace hook and no eligible interrupt, so
+ // execute_run's check_irqs() would return at once; op is the word at pc.
+ m_icount=1;m_ppc=m_pc;execute_op(op);
+ return unsigned(1-m_icount);
 }
 unsigned Adsp2104::execute(unsigned cycles){
  if(!cycles)return 0;
@@ -1274,6 +1310,26 @@ Adsp2104::Plan Adsp2104::speculation_plan(uint32_t op,uint16_t& address)const no
  if(high<=0xaf){address=dag1(op);return Plan::DataWrite;}
  if(high<=0xbf){address=dag2(op);return Plan::DataWrite;}
  address=dag1(op);return Plan::DataRead; // 0xc0..0xff: DAG1 data + DAG2 program read
+}
+Adsp2104::SpecStop Adsp2104::run_planned(uint64_t budget,const SpecGate& gate,uint64_t& done,uint32_t& op,uint16_t& address){
+ // Same order of checks as the board's former per-instruction loop.
+ while(done<budget){
+  op=fetch_word(m_pc&0x3fff);
+  address=0;
+  const Plan plan=speculation_plan(op,address);
+  if(plan==Plan::Unsafe)return SpecStop::Unsafe;
+  if(plan==Plan::DataRead&&address==gate.poll_address)return SpecStop::Poll;
+  if(plan==Plan::ProgramWrite){
+   if(address<gate.program_guard)return SpecStop::Unsafe;
+  }else if(plan!=Plan::Private){
+   const bool write=plan==Plan::DataWrite;
+   if(!(write?gate.fast_write:gate.fast_read)[address&0x3fff]&&!gate.slow_private(gate.context,address,write))
+    return SpecStop::Data;
+  }
+  if(execute_planned(op)!=1)return SpecStop::Cycles;
+  ++done;
+ }
+ return SpecStop::Budget;
 }
 void Adsp2104::save(Snapshot& snapshot)const{
  const auto* first=reinterpret_cast<const unsigned char*>(&m_chip_type);

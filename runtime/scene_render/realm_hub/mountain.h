@@ -130,20 +130,26 @@ inline void mountain(Ctx& c) {
 
     // ---- sky: a dark ash overcast laid over the painted sky (behind the cone, in front of the sky panel), ember red
     // low down where the volcano lights it, charcoal above; soft-edged wide vertical bands, no flat sheet
-    for (int i = 0; i < 13; ++i) {
-        const float x = -15.0f + 2.5f * i;
-        const float edge = 1.0f - smooth01(9.0f, 15.5f, std::fabs(x - 0.8f));
+    // (out to x -20: the hard-edged green / yellow painted band of the backdrop left of the ridges stays covered)
+    for (int i = 0; i < 15; ++i) {
+        const float x = -20.0f + 2.5f * i;
+        const float edge = 1.0f - smooth01(x < 0.8f ? 14.0f : 9.0f, x < 0.8f ? 21.0f : 15.5f, std::fabs(x - 0.8f));
         const float glow = std::max(0.0f, 1.0f - std::fabs(x - 0.8f) / 9.0f);
         // two stacked bands: the lower behind the cone, the upper (above the summit) nearer, in front of an invisible
         // depth-writing card of the diorama that hides the sky panel between the crater and the title
         for (int layer2 = 0; layer2 < 2; ++layer2) {
             const float xo = x + 1.25f * layer2;
             // right of the cone the painted cloud band stands in front of the sky panel: the bands come forward there
-            const float zr = xo > 2.6f ? -7.0f : 3.6f, zu = xo > 2.6f ? -7.0f : 0.35f;
+            // (the lower band at 2.5, just behind the cone's front surface: at 3.6 the sky ring hid it at the sides and the
+            // upper band ended in a hard horizontal line over the bare painted sky)
+            // Clear of the cone (|x - 0.8| > 5) the lower band comes forward to the upper band's depth: the diorama's own
+            // painted backdrop cards there stand in front of 2.5, and their hard green / yellow edges showed through.
+            const float zr = xo > 2.6f ? -7.0f : (std::fabs(xo - 0.8f) > 5.0f ? 0.35f : 2.5f), zu = xo > 2.6f ? -7.0f : 0.35f;
             const float lo[3] = {xo, xo > 2.6f ? 3.2f : 1.5f, zr}, mid[3] = {xo, 6.15f, zr}, mid2[3] = {xo, 6.15f, zu}, hi[3] = {xo, 11.0f, zu};
             // fiery near the volcano (the dark ash column stands out against it), smouldering brown-black up and out
             const float g2 = std::exp(-std::fabs(xo - 1.6f) / 4.0f);   // the sky burns brightest behind the column
-            const float cl[4] = {0.62f + 0.25f * glow * heat, 0.16f + 0.05f * glow, 0.03f, (xo > 2.6f ? 0.0f : 0.40f) * edge};   // no hard foot over the ridges
+            const bool fwd = xo <= 2.6f && std::fabs(xo - 0.8f) > 5.0f;   // the forward lower band (in front of the ridges)
+            const float cl[4] = {0.62f + 0.25f * glow * heat, 0.16f + 0.05f * glow, 0.03f, (xo > 2.6f || fwd ? 0.0f : 0.40f) * edge};   // no hard foot over the ridges
             const float cm[4] = {0.40f + 0.45f * g2 * heat, 0.09f + 0.10f * g2, 0.025f, 0.60f * edge};
             const float ch[4] = {0.05f + 0.30f * g2, 0.022f + 0.05f * g2, 0.02f, 0.85f * edge};
             c.beam(kSkyAlpha, lo, mid, 2.4f, 2.4f, cl, cm);
@@ -182,22 +188,7 @@ inline void mountain(Ctx& c) {
                 0.0f, static_cast<uint32_t>(i + 1));
     }
 
-    // ---- black rock: the cone's flanks soot-dark away from the lava channel (soft dabs just in front of the surface)
-    for (int j = 1; j < kNY - 1; ++j) {
-        for (int i = 1; i < kNX - 1; ++i) {
-            const float z0 = kSurf[j][i];
-            if (z0 >= kNo || kSurf[j][i - 1] >= kNo || kSurf[j][i + 1] >= kNo || kSurf[j - 1][i] >= kNo || kSurf[j + 1][i] >= kNo) continue;
-            float x = kX0 + i * kStep, y = kY0 + j * kStep, z = z0;
-            float dmin = 9.0f;   // distance to the lava channel
-            for (int k = 0; k < kStripeN; ++k) dmin = std::min(dmin, std::hypot(x - kStripe[k].x, (y - kStripe[k].y) * 0.7f));
-            const float a = smooth01(0.30f, 0.9f, dmin);
-            if (a < 0.01f) continue;
-            lift(x, y, z, 0.10f);
-            c.sprite(kSolidAlpha, x, y, z, 0.48f, 0.40f, 0.0f, 0.0f, 0.0f, a, i * 1.3f + j);
-            c.sprite(kSolidAlpha, x + 0.12f, y - 0.1f, z, 0.36f, 0.30f, 0.01f, 0.008f, 0.008f, a, j * 0.7f + i);
-            c.sprite(kSolidAlpha, x - 0.15f, y + 0.12f, z, 0.30f, 0.26f, 0.0f, 0.0f, 0.0f, a, j + i * 0.4f);
-        }
-    }
+    // (no black-rock dabs on the cone: a grid of dark sprites over its HD rock texture read as rows of black dots)
 
     // ---- ash column: churning billows (procedural cloud puffs), dark grey-black, lit from inside by the lava at its
     // root and by the lightning; the oldest (highest, farthest) drawn first
@@ -466,22 +457,6 @@ inline void mountain(Ctx& c) {
         const float warm = std::max(0.0f, 1.0f - std::fabs(x - 0.9f) / 5.0f);
         const float hw = 2.5f + 2.0f * rnd(2109, i), hh = 0.6f + 0.4f * rnd(2111, i);
         c.sprite(kFogAlpha, x, y, z, hw, hh, 0.07f + 0.30f * warm * heat, 0.05f + 0.06f * warm, 0.05f, (0.30f + 0.15f * rnd(2113, i)) * edge);
-    }
-
-    // ---- heat haze: the air shimmers over the crater, the lava channel and the column's root
-    {
-        for (int i = 0; i < 5; ++i) {
-            const float ph = std::fmod(t * 0.45f + i * 0.21f, 1.0f);
-            c.sprite(kHaze, crater[0] + 0.15f * i - 0.2f, crater[1] + 0.7f + 0.7f * i, crater[2] - 0.6f, 0.9f + 0.3f * i, 0.8f + 0.25f * i,
-                     0.55f + 0.25f * erupt, ph, 0.4f + 0.1f * i, 0.85f);
-        }
-        for (int i = 0; i < 8; ++i) {
-            const float s = (i + 0.5f) / 8.0f;
-            P3 p = stripe_at(s);
-            float x = p.x, y = p.y + 0.45f, z = p.z;
-            lift(x, y, z, 0.6f);
-            c.sprite(kHaze, x, y, z, 0.7f, 0.75f, 0.22f, std::fmod(t * 0.5f + i * 0.37f, 1.0f), 0.7f, 0.7f);
-        }
     }
 
     // ---- grade: magenta and violet pulled to ember red and charcoal, a smoky dark rim; eruptions and lightning lift it

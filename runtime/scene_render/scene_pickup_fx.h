@@ -21,6 +21,12 @@
 // or in the exact arcade mode nothing here runs (nothing is created, nothing is hidden).
 // Debug: GDL_SCENE_PICKUP_FX=0 turns only the effects off (the arcade draws come back), GDL_SCENE_PICKUP_FX_LOG=1 prints
 // the matched items, their measured draws and the pass GPU time.
+//
+// Loot glint: keys (KEY, KEYRING, BOSSKEY) and every food item (BANANNA / BANANA, APPLE, GAPPLE, PINEAPPLE, POJOEGG,
+// CHICKEN, HAM, STEAK) get one more instance each beside their own effect (SparkleFx / kPfxSparkle): a shine
+// sweep (a diagonal band of light over the model read from its surface, with a faint warm breathing), four four-ray stars
+// flashing over it on their own slow cycles and a few drifting motes, so the small loot is easy to spot on a dark floor. It is added, never instead: a key keeps its treasure glints and hot
+// food its steam.
 
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -52,6 +58,7 @@ enum PickupFxKind : uint32_t {
     kPfxGrow = 0, kPfxShrink, kPfxBreathFire, kPfxBreathGas, kPfxBreathElec,
     kPfxFire, kPfxLight, kPfxAcid, kPfxElec,
     kPfxMulti, kPfxMulti5, kPfxRapid, kPfxReflect, kPfxBoost, kPfxBluePotion, kPfxTreasure,
+    kPfxSparkle,   // the glint that marks keys and food (SparkleFx; sits on the item's 3D model like the effects below)
     // effects on the 3D pickup models (their own placement, see ModelFx and the 'model effects' block of the shader)
     kPfxGem, kPfxPotion, kPfxRune, kPfxJewel, kPfxSand, kPfxSteam, kPfxGleam, kPfxKindCount
 };
@@ -86,6 +93,7 @@ inline const PickupFxStyle& pickup_fx_style(uint32_t k) {
         {"BOOSTICON",     0.55f, 0.50f, true,  {1.00f, 0.85f, 0.50f}, {1.00f, 0.97f, 0.88f}, 0.05f},   // wind past the winged boot
         {"POT_BLU",       0.62f, 0.45f, true,  {0.30f, 0.60f, 1.00f}, {0.85f, 0.95f, 1.00f}, 0.10f},   // lightning arcs round the 3D flask (the model took the arcade draw's place)
         {"TREAS_*",       0.80f, 0.50f, true,  {1.00f, 0.80f, 0.35f}, {1.00f, 0.97f, 0.85f}, 0.00f},   // glints on the surface of every treasure heap (its arcade mesh stays)
+        {"FX_SPARKLE",    1.00f, 0.50f, true,  {1.00f, 0.90f, 0.55f}, {1.00f, 0.99f, 0.90f}, 0.00f},   // keys and food: the glint of SparkleFx (added to the arcade draw or the 3D model)
         {"FX_GEM",        1.00f, 0.50f, true,  {1.00f, 1.00f, 1.00f}, {1.00f, 1.00f, 1.00f}, 0.00f},   // model effects: names never match an item, ModelFx finds them
         {"FX_POTION",     1.00f, 0.50f, true,  {1.00f, 1.00f, 1.00f}, {1.00f, 1.00f, 1.00f}, 0.00f},
         {"FX_RUNE",       1.00f, 0.50f, true,  {1.00f, 1.00f, 1.00f}, {1.00f, 1.00f, 1.00f}, 0.00f},
@@ -102,7 +110,7 @@ struct PickupFxGpuInst {          // HLSL Inst, 128 bytes
     float kind_seed[4] = {};      // kind, seed (0..1), 1 = the arcade draw is kept (effect added around it), visibility (0..1)
     float c0[4] = {};             // colour 0 rgb, intensity
     float c1[4] = {};             // colour 1 rgb, light pool strength
-    // model effects (kind >= kPfxFirstModelKind): c0.w = variant, c1.w = model height; the model's own axes and origin in
+    // model effects and the sparkle (kind >= kPfxSparkle): c0.w = variant, c1.w = model height; the model's own axes and origin in
     // view space (its normalised mesh: height 1, base at y 0, centred on x / z), exactly the matrix the model is drawn with
     float mx[4] = {}, my[4] = {}, mz[4] = {}, mo[4] = {};
 };
@@ -152,8 +160,38 @@ inline const ModelFx* model_fx_table(size_t& n) {
         {"QUEST_SOUL",  kPfxGleam,  8, 0.50f, 0.80f, {0.60f, 0.95f, 1.00f}, {0.92f, 1.00f, 1.00f}},
         {"TREAS_MISC1", kPfxGem,    0, 0.50f, 1.30f, {1.00f, 1.00f, 1.00f}, {1.00f, 1.00f, 1.00f}},
         {"TREAS_MISC2", kPfxGem,    1, 0.50f, 1.50f, {1.00f, 1.00f, 1.00f}, {1.00f, 1.00f, 1.00f}},
-        {"CHEST",       kPfxGem,    2, 0.50f, 1.40f, {1.00f, 1.00f, 1.00f}, {1.00f, 1.00f, 1.00f}},
-        {"CHESTG",      kPfxGem,    2, 0.50f, 1.40f, {1.00f, 1.00f, 1.00f}, {1.00f, 1.00f, 1.00f}},
+    };
+    n = sizeof t / sizeof t[0];
+    return t;
+}
+
+// The glint that marks the loot that is easy to miss on a dark floor: keys and every food item. It is an extra effect
+// beside the item's own (a key keeps its treasure glints, hot food its steam): a shine band sweeps over the
+// model's surface in the item's colour, four four-ray sparkles flash over it on their own slow cycles and tiny motes drift up. Colour 0 is the glint's warm
+// tint, colour 1 the near-white core it lifts to; the item type names are the disk image's (+0x28 of the type record).
+struct SparkleFx { const char* name; float c0[3], c1[3]; float variant; };   // variant: 0 metal (keys), 1 food, 2 glass (bottles), 3 magic (runes, jewels)
+inline const SparkleFx* sparkle_fx_table(size_t& n) {
+    static const SparkleFx t[] = {
+        {"KEY",       {0.95f, 0.80f, 0.38f}, {1.00f, 0.98f, 0.86f}, 0.0f},
+        {"KEYRING",   {0.95f, 0.80f, 0.38f}, {1.00f, 0.98f, 0.86f}, 0.0f},
+        {"BOSSKEY",   {1.00f, 0.76f, 0.30f}, {1.00f, 0.96f, 0.80f}, 0.0f},
+        {"BANANNA",   {1.00f, 0.92f, 0.50f}, {1.00f, 1.00f, 0.92f}, 1.0f},
+        {"BANANA",    {1.00f, 0.92f, 0.50f}, {1.00f, 1.00f, 0.92f}, 1.0f},   // the game's own string of the same item
+        {"APPLE",     {1.00f, 0.86f, 0.46f}, {1.00f, 1.00f, 0.90f}, 1.0f},
+        {"GAPPLE",    {1.00f, 0.86f, 0.46f}, {1.00f, 1.00f, 0.90f}, 1.0f},
+        {"PINEAPPLE", {1.00f, 0.90f, 0.48f}, {1.00f, 1.00f, 0.90f}, 1.0f},
+        {"POJOEGG",   {1.00f, 0.94f, 0.66f}, {1.00f, 1.00f, 0.94f}, 1.0f},
+        {"CHICKEN",   {1.00f, 0.86f, 0.56f}, {1.00f, 0.99f, 0.90f}, 1.0f},
+        {"HAM",       {1.00f, 0.88f, 0.62f}, {1.00f, 0.99f, 0.92f}, 1.0f},
+        {"STEAK",     {1.00f, 0.88f, 0.62f}, {1.00f, 0.99f, 0.92f}, 1.0f},
+        {"POT_RED",   {1.00f, 0.55f, 0.40f}, {1.00f, 0.92f, 0.88f}, 2.0f},
+        {"POT_YEL",   {1.00f, 0.88f, 0.35f}, {1.00f, 0.98f, 0.80f}, 2.0f},
+        {"POT_GRE",   {0.50f, 1.00f, 0.50f}, {0.90f, 1.00f, 0.90f}, 2.0f},
+        {"POT_BLU",   {0.50f, 0.75f, 1.00f}, {0.90f, 0.97f, 1.00f}, 2.0f},
+        {"TIMEICON",  {1.00f, 0.85f, 0.50f}, {1.00f, 0.98f, 0.88f}, 3.0f},
+        {"INVISICON", {0.80f, 0.70f, 1.00f}, {0.96f, 0.93f, 1.00f}, 3.0f},
+        {"INVULICON", {0.90f, 0.92f, 1.00f}, {1.00f, 1.00f, 1.00f}, 3.0f},
+        {"INVULGICON",{1.00f, 0.88f, 0.50f}, {1.00f, 0.98f, 0.85f}, 3.0f},
     };
     n = sizeof t / sizeof t[0];
     return t;
@@ -848,7 +886,7 @@ float4 fx_treasure(float2 q, float t, float seed, float3 c0, float3 c1) {
     return float4(col, 0.0);
 }
 
-// ---------------------------------------------------------------- model effects (kinds 16..22)
+// ---------------------------------------------------------------- model effects (kinds 16..23)
 // The 3D pickup models (scene_props.h) are opaque meshes placed by prop_world; the instance carries that matrix in view space
 // (g_mx / g_my / g_mz = the model axes, g_mo = the origin of its normalised mesh: height 1, base at y 0, centred on x / z).
 // Points are given in that model space. An effect either puts points of the model into the picture (mpt -> pixels: twinkles, bubbles,
@@ -1269,6 +1307,55 @@ float4 fx_gleam(float2 q, float t, float seed, float3 c0, float3 c1) {
     return float4(col, 0.0);
 }
 
+// Keys and food: a warm glint that makes the small loot easy to spot on a dark floor. A diagonal shine band sweeps over
+// the item's surface (read from the model, so it follows the model's turn and never spills onto the floor) with a faint breathing
+// of its colour, four four-ray sparkles flash over it (one just above its top, pinged at the end of each sweep, the others at its
+// sides and above, each on its own slow cycle) and a few motes drift up, so the item keeps catching the eye. Same star and bloom balance as the treasure glints.
+static const float3 kSparkPos[4] = {float3(0.02, 1.06, 0.04), float3(0.44, 0.50, 0.10), float3(-0.40, 0.28, -0.06), float3(0.10, 0.80, -0.10)};
+float4 fx_sparkle(float2 q, float t, float seed, float3 c0, float3 c1) {
+    float3 col = float3(0, 0, 0), m;
+    float food = step(0.5, g_var) * step(g_var, 1.5);
+    float pulse = 0.5 + 0.5 * sin(t * 1.7 + seed * TAU);
+    // one glint cycle: a diagonal band of light runs over the model (the 'shine' of a polished item), then a star pings at
+    // its top and the item rests until the next cycle
+    float cyc = 3.4 + 1.2 * frac(seed * 7.3);
+    float cph = frac(t / cyc + seed);
+    float sw = saturate(cph / 0.42);
+    if (surf(m)) {
+        float box = step(abs(m.x), 0.66) * step(abs(m.z), 0.66) * step(-0.05, m.y) * step(m.y, 1.08);
+        float d = (m.x * 0.6 + m.y * 0.8 - lerp(-0.75, 1.55, sw)) * 6.0;
+        float band = exp(-d * d) * sin(PI * sw) * (1.0 - 0.45 * food);
+        col += lerp(c0, c1, 0.55) * box * band * 0.62 * gain_k(0.95);
+        col += c0 * box * (0.045 + 0.055 * pulse) * (0.50 + 0.50 * saturate(m.y)) * gain_k(0.95);
+    }
+    [unroll] for (int k = 0; k < 4; ++k) {
+        float3 P = mpt(kSparkPos[k] + float3(0.018 * sin(t * 0.7 + seed * 9.0 + k * 2.1), 0.0, 0.0));
+        if (P.z <= 0.0) continue;
+        float per = 2.0 + 1.3 * k;
+        float ph = frac((t + seed * per * 1.7) / per + 0.41 * k);
+        float tw = 0.22 + 0.78 * pow(saturate(sin(PI * ph)), 5.0);
+        float big = 1.0;
+        if (k == 3) { tw *= 0.8; }
+        if (k == 0) { tw = 0.22 + 0.78 * pow(saturate(sin(PI * saturate((cph - 0.30) / 0.36))), 3.0); big = 1.25; }
+        float sz = max(px_len(P.z, g_hgt) * (0.15 - 0.025 * k) * big * (0.55 + 0.45 * tw), 0.9);
+        float2 dl = (g_pxy - to_px(P)) / sz;
+        float r2 = dot(dl, dl);
+        float3 sc = lerp(c0, c1, saturate(exp(-r2 * 2.5)));
+        col += (sc * (star_shape(dl) + exp(-r2 * 0.8) * 0.30) * tw * (1.0 - 0.14 * k) * vis_at(P, 0.14 * g_hgt)) * gain_k(0.92);
+    }
+    // a few tiny motes drifting up off the item, so the spot reads even while the stars rest
+    [unroll] for (int j = 0; j < 4; ++j) {
+        float mph = frac(t * 0.20 + j * 0.25 + seed * 3.1);
+        float2 hj = h22(float2(j + 1.0, floor(t * 0.20 + j * 0.25 + seed * 3.1)));
+        float3 P = mpt(float3((hj.x - 0.5) * 0.9, 0.15 + mph * 1.05, (hj.y - 0.5) * 0.5));
+        if (P.z <= 0.0) continue;
+        float sz = max(px_len(P.z, g_hgt) * 0.035, 0.8);
+        float2 dl = (g_pxy - to_px(P)) / sz;
+        col += lerp(c0, c1, 0.5) * exp(-dot(dl, dl) * 1.6) * sin(PI * mph) * 0.9 * vis_at(P, 0.14 * g_hgt) * gain_k(0.92);
+    }
+    return float4(col, 0.0);
+}
+
 float4 effect(uint kind, float2 q, float t, float seed, float3 c0, float3 c1) {
 #ifdef PFX_KIND
     kind = PFX_KIND;                  // one pipeline per kind: only that effect is compiled in
@@ -1289,13 +1376,14 @@ float4 effect(uint kind, float2 q, float t, float seed, float3 c0, float3 c1) {
     case 12u: return fx_reflect(q, t, seed, c0, c1);
     case 14u: return fx_blue_arcs(q, t, seed, c0, c1);
     case 15u: return fx_treasure(q, t, seed, c0, c1);
-    case 16u: return fx_gem(q, t, seed, c0, c1);
-    case 17u: return fx_potion(q, t, seed, c0, c1);
-    case 18u: return fx_rune(q, t, seed, c0, c1);
-    case 19u: return fx_jewel(q, t, seed, c0, c1);
-    case 20u: return fx_sand(q, t, seed, c0, c1);
-    case 21u: return fx_steam(q, t, seed, c0, c1);
-    case 22u: return fx_gleam(q, t, seed, c0, c1);
+    case 16u: return fx_sparkle(q, t, seed, c0, c1);
+    case 17u: return fx_gem(q, t, seed, c0, c1);
+    case 18u: return fx_potion(q, t, seed, c0, c1);
+    case 19u: return fx_rune(q, t, seed, c0, c1);
+    case 20u: return fx_jewel(q, t, seed, c0, c1);
+    case 21u: return fx_sand(q, t, seed, c0, c1);
+    case 22u: return fx_steam(q, t, seed, c0, c1);
+    case 23u: return fx_gleam(q, t, seed, c0, c1);
     default: return fx_boost(q, t, seed, c0, c1);
     }
 }
@@ -1327,7 +1415,7 @@ float4 shade(Vs i) {
     // soft edge of 0.1 radii; the flask's own surface and everything behind it leave them whole
     if (kind == 14u) soft = saturate((zs - (i.vc.z - 0.4 * rad)) / (0.1 * rad));
     soft = soft * soft * (3.0 - 2.0 * soft);
-    if (kind == 15u || (kind >= 16u && kind != 21u)) soft = 1.0;   // glints and model effects sit on the model itself and test the depth point by point (steam: the sphere test above)
+    if (kind == 15u || (kind >= 16u && kind != 22u)) soft = 1.0;   // glints, the sparkle and the model effects sit on the model itself and test the depth point by point (steam: the sphere test above)
     if (soft <= 0.002) discard;
     g_vpos = i.vc.xyz; g_up = i.ax.xy; g_rt = i.ax.zw;
     g_zs = zs; g_rad = rad; g_pxy = i.pos.xy; g_c0w = i.c0.w; g_c1w = i.c1.w; g_bloom = saturate((i.ks.z - 2.0) / 0.8);
@@ -1588,6 +1676,7 @@ public:
         uint32_t kind = 0, node = 0;
         uint32_t band = 0, gem = 0, gleam = 0;  // gleam: a key / coin model (glints over its height, narrow)
         int fx = -1;                 // row of model_fx_table(): an effect that sits on the item's 3D model
+        int sparkle = -1;            // row of sparkle_fx_table(): the extra glint of keys and food (beside fx, if any)
         std::vector<uint16_t> draws; // objects of the frame that belong to the item (for the model's placement)
         // treasure heaps: band = where the gold starts (tenths of the height: barrel heaps carry it on top), gem = 1 for stones (MISC2)
         float lo[3] = {1e30f, 1e30f, 1e30f}, hi[3] = {-1e30f, -1e30f, -1e30f};
@@ -1619,6 +1708,10 @@ public:
             size_t nfx = 0;
             const ModelFx* tab = model_fx_table(nfx);
             for (size_t k = 0; k < nfx; ++k) if (std::strcmp(name, tab[k].name) == 0) { fx = static_cast<int>(k); break; }
+            int sparkle = -1;                                // the glint of keys and food (an extra effect, beside fx)
+            size_t nsp = 0;
+            const SparkleFx* stab = sparkle_fx_table(nsp);
+            for (size_t k = 0; k < nsp; ++k) if (std::strcmp(name, stab[k].name) == 0) { sparkle = static_cast<int>(k); break; }
             if (cls != 1 && !(fx >= 0 && (cls == 2 || cls == 10) && tab[fx].kind == kPfxGem)) continue;
             int kind = -1;
             for (uint32_t k = 0; k < kPfxFirstModelKind; ++k) if (std::strcmp(name, pickup_fx_style(k).name) == 0) { kind = static_cast<int>(k); break; }
@@ -1626,9 +1719,10 @@ public:
             if (kind < 0 && (std::strcmp(name, "KEY") == 0 || std::strcmp(name, "KEYRING") == 0 || std::strcmp(name, "BOSSKEY") == 0 || std::strncmp(name, "COIN_", 5) == 0)) { kind = static_cast<int>(kPfxTreasure); gleam = true; }
             if (kind < 0 && std::strncmp(name, "TREAS_", 6) == 0 && std::strcmp(name, "TREAS_MISC2") != 0) kind = static_cast<int>(kPfxTreasure);   // TREAS_GOLD, MISC1, 3, 4 (the gem heap has facet twinkles instead)
             if (kind < 0 && fx >= 0) kind = static_cast<int>(tab[fx].kind);
+            if (kind < 0 && sparkle >= 0) kind = static_cast<int>(kPfxSparkle);   // a glint-only item still needs its record and draw bounds
             if (kind < 0) continue;
             const uint32_t idx = static_cast<uint32_t>(items_.size());
-            Item item; item.kind = static_cast<uint32_t>(kind); item.node = node; item.fx = fx;
+            Item item; item.kind = static_cast<uint32_t>(kind); item.node = node; item.fx = fx; item.sparkle = sparkle;
             item.gleam = gleam ? 1u : 0u;
             if (kind == static_cast<int>(kPfxTreasure) && !gleam) {
                 if (std::strcmp(name, "TREAS_MISC3") == 0) item.band = 7;

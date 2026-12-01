@@ -178,10 +178,13 @@ void HudUpdateItemIcons(void)
             if (U32(HUD_E(8, i)) != 0)
                 BLIT(U32(HUD_E(8, i)))->hidden = 0;
             count = PlayerItemBitCount(i);
-            /* the argument area of TextPrintf: the format, then the count */
-            GVAR(gaddr, frame + 0x10) = STR_X_D;
-            GVAR(int32_t, frame + 0x14) = count;
-            TextPrintf((int32_t)GVAR(uint16_t, G_POPUP_COLUMN_X + (uint32_t)i * 2u) + 0x10, 0x126, 1, 0x00FF00FFu, STR_X_D);
+            /* Center single- and double-digit counts in the same space beside the rune. */
+            const float scale = 1.10f;
+            GVAR(float, frame + 0x10) = scale;
+            GVAR(gaddr, frame + 0x14) = STR_X_D;
+            GVAR(int32_t, frame + 0x18) = count;
+            const int32_t centre = GVAR(uint16_t, G_POPUP_COLUMN_X + (uint32_t)i * 2u) + 0x17;
+            TextPrintfScaled(-centre, 0x126, 1, 0x00FF00FFu, scale, STR_X_D);
             for (int32_t k = 0; k < 8; k++) {
                 gaddr b = U32(G_HUD_BLITS_C + (uint32_t)i * 0x20u + (uint32_t)k * 4u);
                 if (b != 0)

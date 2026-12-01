@@ -17,6 +17,7 @@
 #include <imgui_internal.h>
 
 #include <algorithm>
+#include <cfloat>
 #include <array>
 #include <cctype>
 #include <cmath>
@@ -156,7 +157,7 @@ void MultiplayerScreen::refresh() {
         initialized_ = true;
         if (!state_.eos_available && state_.lan_available) lan_ = true;
         if (!state_.lan_available && state_.eos_available) lan_ = false;
-        if (!saved_name_.empty() && saved_name_ != state_.player_name) {
+        if (!name_locked_ && !saved_name_.empty() && saved_name_ != state_.player_name) {
             dispatch(Action::SetPlayerName, saved_name_);
             if (snapshot_) state_ = snapshot_();
         }
@@ -551,140 +552,144 @@ void MultiplayerScreen::draw_browser(float scale) {
     const auto &c = ui::palette();
     const ImVec2 display = ImGui::GetIO().DisplaySize;
     ImDrawList *list = ImGui::GetWindowDrawList();
-    const L::Frame frame = L::make_frame(display, scale, 92, 58);
-    const ImRect header = L::column(frame.header, 1120, scale);
-    const ImRect body = L::column(frame.body, 1120, scale);
-    const ImRect footer = L::column(frame.footer, 1120, scale);
+    const L::Frame frame = L::make_frame(display, scale, 64, 44);
+    const ImRect header = L::column(frame.header, 1180, scale);
+    const ImRect body = L::column(frame.body, 1180, scale);
+    const ImRect footer = L::column(frame.footer, 1180, scale);
     L::region("header", header);
     L::region("body", body);
     L::region("footer", footer);
     const bool show = show_focus_;
     const bool idle = !state_.busy;
+    const float cx = std::round(header.GetCenter().x);
 
-    // Header: title, status, and who you are playing as.
-    L::title(list, "header", "title", header.Min, "Multiplayer", std::round(34 * scale), c.text,
-             header.GetWidth() * 0.5f);
-    const std::string status = state_.status.empty() ? "Find a lobby or host your own." : state_.status;
-    if (state_.busy) ui::spinner(ImVec2(header.Min.x + ui::px(7), header.Min.y + ui::px(58)), ui::px(6), c.accent);
-    L::text(list, "header", "status", ImVec2(header.Min.x + (state_.busy ? ui::px(20) : 0), header.Min.y + ui::px(49)),
-            status, ui::Font::Regular, ui::size::kBody, state_.busy ? c.accent : c.secondary,
-            header.GetWidth() * 0.6f);
+    // ---- Header: the heading, and below it only what is happening right now (searching, an error).
     {
+        const ImVec2 e = L::heading(list, "header", "title", cx, header.Min.y, "Multiplayer", std::round(36 * scale), header.GetWidth() * 0.5f);
+        if (!state_.status.empty() || state_.busy) {
+            const std::string status = state_.status.empty() ? std::string(lan_ ? "Looking for games on your network" : "Searching for lobbies") : state_.status;
+            const float sw = text_width(status, ui::Font::Regular, ui::size::kDetail) + (state_.busy ? ui::px(20) : 0);
+            const float sy = header.Min.y + e.y + ui::px(4);
+            if (state_.busy) ui::spinner(ImVec2(cx - sw * 0.5f + ui::px(6), sy + ui::px(8)), ui::px(5), c.accent);
+            L::text(list, "header", "status", ImVec2(cx - sw * 0.5f + (state_.busy ? ui::px(20) : 0), sy), status, ui::Font::Regular,
+                    ui::size::kDetail, state_.busy ? c.accent : c.secondary, header.GetWidth() * 0.6f);
+        }
+    }
+
+    // ---- Network switch (left) and who you play as (right).
+    float y = body.Min.y + ui::px(4);
+    const float bar_h = ui::px(40);
+    {
+        const char *labels[2] = {"Online", "Local network"};
+        const bool available[2] = {state_.eos_available, state_.lan_available};
+        float tw[2];
+        for (int i = 0; i < 2; ++i) tw[i] = text_width(labels[i], ui::Font::Semibold, ui::size::kLead) + ui::px(44);
+        const ImRect seg(ImVec2(body.Min.x, y), ImVec2(body.Min.x + tw[0] + tw[1] + ui::px(8), y + bar_h));
+        list->AddRectFilled(seg.Min, seg.Max, IM_COL32(12, 9, 10, 230), bar_h * 0.5f);
+        list->AddRect(seg.Min, seg.Max, ui::fade(c.separator, 0.9f), bar_h * 0.5f, std::max(1.0f, ui::px(1)));
+        float x = seg.Min.x + ui::px(4);
+        for (int i = 0; i < 2; ++i) {
+            const bool lan = i == 1, selected = lan_ == lan;
+            const ImRect r(ImVec2(x, seg.Min.y + ui::px(4)), ImVec2(x + tw[i], seg.Max.y - ui::px(4)));
+            ImGui::SetCursorScreenPos(r.Min);
+            ImGui::PushID(labels[i]);
+            const int id = nav(1);
+            const bool pressed = ImGui::InvisibleButton("##net", r.GetSize());
+            track_hover(id);
+            ImGui::PopID();
+            const bool hot = ImGui::IsItemHovered() || (focused(id) && show);
+            if (selected) {
+                list->AddRectFilledMultiColor(r.Min + ImVec2(r.GetHeight() * 0.3f, 0), r.Max - ImVec2(r.GetHeight() * 0.3f, 0),
+                                              IM_COL32(120, 82, 34, 255), IM_COL32(120, 82, 34, 255), IM_COL32(74, 46, 18, 255), IM_COL32(74, 46, 18, 255));
+                list->AddRectFilled(r.Min, ImVec2(r.Min.x + r.GetHeight() * 0.6f, r.Max.y), IM_COL32(97, 64, 26, 255), r.GetHeight() * 0.5f, ImDrawFlags_RoundCornersLeft);
+                list->AddRectFilled(ImVec2(r.Max.x - r.GetHeight() * 0.6f, r.Min.y), r.Max, IM_COL32(97, 64, 26, 255), r.GetHeight() * 0.5f, ImDrawFlags_RoundCornersRight);
+                list->AddRect(r.Min, r.Max, ui::fade(c.accent, 0.85f), r.GetHeight() * 0.5f, std::max(1.0f, ui::px(1.2f)));
+            } else if (hot) list->AddRectFilled(r.Min, r.Max, IM_COL32(255, 220, 160, 18), r.GetHeight() * 0.5f);
+            const float lw = text_width(labels[i], ui::Font::Semibold, ui::size::kLead);
+            L::text(list, "body", std::string("network:") + labels[i], ImVec2(r.GetCenter().x - lw * 0.5f, r.Min.y + std::round((r.GetHeight() - ui::px(16)) * 0.5f)),
+                    labels[i], ui::Font::Semibold, ui::size::kLead,
+                    !available[i] ? ui::fade(c.tertiary, 0.6f) : selected ? IM_COL32(255, 238, 200, 255) : c.secondary);
+            if (focused(id) && show) ring(list, r, r.GetHeight() * 0.5f);
+            if ((pressed || activated(id)) && available[i] && idle) select_network(lan);
+            x += tw[i];
+        }
+        // Playing as: the name in gold, a quill to change it.
         const std::string name = state_.player_name.empty() ? "Player" : state_.player_name;
-        const float w = std::min(ui::px(300), std::max(ui::px(190), text_width(name, ui::Font::Semibold, ui::size::kBody) + ui::px(70)));
-        const ImRect chip(ImVec2(header.Max.x - w, header.Min.y + ui::px(8)), ImVec2(header.Max.x, header.Min.y + ui::px(56)));
+        const float nw = text_width(name, ui::Font::Semibold, ui::size::kLead);
+        const float lw = text_width("Playing as", ui::Font::Regular, ui::size::kDetail);
+        const float w = lw + nw + ui::px(name_locked_ ? 40 : 62);
+        const ImRect chip(ImVec2(body.Max.x - w, y), ImVec2(body.Max.x, y + bar_h));
         ImGui::SetCursorScreenPos(chip.Min);
-        const int id = nav(0);
+        const int id = nav(1);
         const bool pressed = ImGui::InvisibleButton("##name-chip", chip.GetSize());
         track_hover(id);
         const bool hot = ImGui::IsItemHovered() || (focused(id) && show);
-        list->AddRectFilled(chip.Min, chip.Max, hot ? IM_COL32(44, 32, 40, 235) : IM_COL32(26, 19, 28, 220), ui::px(10));
-        list->AddRect(chip.Min, chip.Max, ui::fade(c.separator, 0.9f), ui::px(10));
-        text_at(list, chip.Min + ImVec2(ui::px(14), ui::px(5)), "Playing as", ui::Font::Regular, ui::size::kSmall, c.tertiary);
-        text_at(list, chip.Min + ImVec2(ui::px(14), ui::px(22)), name, ui::Font::Semibold, ui::size::kBody, c.text,
-                chip.GetWidth() - ui::px(70));
-        text_at(list, ImVec2(chip.Max.x - ui::px(46), chip.Min.y + ui::px(22)), "Edit", ui::Font::Regular, ui::size::kDetail,
-                c.accent);
-        if (focused(id) && show) ring(list, chip, ui::px(10));
-        L::item("header", "player-name", chip);
-        if (pressed || activated(id)) open_dialog(Dialog::Name);
+        list->AddRectFilled(chip.Min, chip.Max, hot ? IM_COL32(48, 34, 28, 235) : IM_COL32(12, 9, 10, 210), bar_h * 0.5f);
+        list->AddRect(chip.Min, chip.Max, ui::fade(hot ? c.accent : c.separator, 0.9f), bar_h * 0.5f, std::max(1.0f, ui::px(1)));
+        const float ty = chip.Min.y + std::round((bar_h - ui::px(16)) * 0.5f);
+        text_at(list, ImVec2(chip.Min.x + ui::px(18), ty + ui::px(2)), "Playing as", ui::Font::Regular, ui::size::kDetail, c.tertiary);
+        text_at(list, ImVec2(chip.Min.x + ui::px(26) + lw, ty), name, ui::Font::Semibold, ui::size::kLead, c.accent);
+        if (!name_locked_) {   // a small quill
+            const ImVec2 q(chip.Max.x - ui::px(24), chip.GetCenter().y);
+            const float s = ui::px(7);
+            list->AddLine(q + ImVec2(-s, s), q + ImVec2(s * 0.8f, -s * 0.8f), hot ? c.accent : c.secondary, std::max(1.0f, ui::px(1.6f)));
+            list->AddTriangleFilled(q + ImVec2(-s, s), q + ImVec2(-s * 0.55f, s * 0.2f), q + ImVec2(-s * 0.2f, s * 0.55f), hot ? c.accent : c.secondary);
+        }
+        if (focused(id) && show) ring(list, chip, bar_h * 0.5f);
+        L::item("body", "player-name", chip);
+        if ((pressed || activated(id)) && !name_locked_) open_dialog(Dialog::Name);
+        y += bar_h + ui::px(18);
     }
 
-    // Network tabs + refresh.
-    float y = body.Min.y + ui::px(6);
+    // ---- What to do: Quick Play (the obvious choice, in gold), Host, Join by address (LAN).
+    int quick_id = -1;
     {
-        const float tab_w = 170, tab_h = 40;
-        auto tab = [&](const char *label, bool lan, bool available) {
-            const int id = nav(1);
-            const bool selected = lan_ == lan;
-            ImGui::PushID(label);
-            const bool pressed = ui::button(label, selected ? ui::Kind::Primary : ui::Kind::Ghost, tab_w, available && idle, tab_h);
-            track_hover(id);
-            const ImRect r(ImGui::GetItemRectMin(), ImGui::GetItemRectMax());
-            if (focused(id) && show) ring(list, r, r.GetHeight() * 0.5f);
-            L::item("body", std::string("network:") + label, r);
-            ImGui::PopID();
-            if ((pressed || activated(id)) && available && idle) select_network(lan);
-        };
-        const ImRect bar(ImVec2(body.Min.x, y), ImVec2(body.Min.x + ui::px(tab_w * 2 + 12), y + ui::px(tab_h + 8)));
-        list->AddRectFilled(bar.Min, bar.Max, IM_COL32(22, 16, 24, 220), bar.GetHeight() * 0.5f);
-        ImGui::SetCursorScreenPos(bar.Min + ImVec2(ui::px(4), ui::px(4)));
-        tab("Online", false, state_.eos_available);
-        ImGui::SameLine(0, ui::px(4));
-        tab("Local network", true, state_.lan_available);
-        // Refresh at the right, with when the list last changed.
-        const float refresh_w = 128;
-        ImGui::SetCursorScreenPos(ImVec2(body.Max.x - ui::px(refresh_w), y + ui::px(4)));
-        const int id = nav(1);
-        const bool pressed = ui::button(state_.busy ? "Searching##refresh" : "Refresh##refresh", ui::Kind::Secondary, refresh_w, idle, tab_h);
-        track_hover(id);
-        const ImRect r(ImGui::GetItemRectMin(), ImGui::GetItemRectMax());
-        if (focused(id) && show) ring(list, r, r.GetHeight() * 0.5f);
-        L::item("body", "button:Refresh", r);
-        if ((pressed || activated(id)) && idle) search();
-        const unsigned seconds = unsigned((SDL_GetTicks() - list_updated_ms_) / 1000);
-        const std::string when = lan_ ? std::string("Listening for games on your network")
-                                      : seconds < 3 ? std::string("Updated just now")
-                                                    : "Updated " + std::to_string(seconds) + "s ago";
-        const float ww = text_width(when, ui::Font::Regular, ui::size::kDetail);
-        text_at(list, ImVec2(r.Min.x - ww - ui::px(14), r.Min.y + ui::px(12)), when, ui::Font::Regular, ui::size::kDetail, c.tertiary);
-        y += ui::px(tab_h + 8) + ui::px(16);
-    }
-
-    // Action cards: Quick Play, Host, Join by address (LAN).
-    {
-        struct Card { const char *title, *detail; int kind; };
-        std::vector<Card> cards = {
-            {"Quick Play", lan_ ? "Join the best game on your network, or start one" : "Jump into the best open lobby, or start one", 0},
-            {"Host a lobby", lan_ ? "Start a game friends on your network can see" : "Open a public lobby anyone can join", 1},
-        };
-        if (lan_) cards.push_back({"Join by address", "Type a friend's IP address", 2});
-        const float h = ui::px(82), gap = ui::px(14);
+        struct Card { const char *title; int kind; };
+        std::vector<Card> cards = {{"Quick Play", 0}, {"Host a lobby", 1}};
+        if (lan_) cards.push_back({"Join by address", 2});
+        const float h = ui::px(62), gap = ui::px(14);
         const float w = (body.GetWidth() - gap * float(cards.size() - 1)) / float(cards.size());
         for (std::size_t i = 0; i < cards.size(); ++i) {
             const auto &card = cards[i];
-            const ImRect r(ImVec2(body.Min.x + float(i) * (w + gap), y), ImVec2(body.Min.x + float(i) * (w + gap) + w, y + h));
+            const ImRect r(ImVec2(std::round(body.Min.x + float(i) * (w + gap)), y), ImVec2(std::round(body.Min.x + float(i) * (w + gap) + w), y + h));
             ImGui::SetCursorScreenPos(r.Min);
             ImGui::PushID(int(i));
             const int id = nav(2);
+            if (card.kind == 0) quick_id = id;
             const bool pressed = ImGui::InvisibleButton("##card", r.GetSize());
             track_hover(id);
             const bool hot = ImGui::IsItemHovered() || (focused(id) && show);
             const bool enabled = idle;
             const float t = ui::animate(ImGui::GetItemID() + 1, hot ? 1.0f : 0.0f, 18.0f);
             if (card.kind == 0) {
-                const ImU32 top = ui::mix(IM_COL32(150, 92, 30, 255), IM_COL32(186, 118, 40, 255), t);
-                const ImU32 bottom = ui::mix(IM_COL32(96, 52, 18, 255), IM_COL32(124, 70, 24, 255), t);
-                list->AddRectFilled(r.Min, r.Max, bottom, ui::px(10));
-                list->AddRectFilled(r.Min, ImVec2(r.Max.x, r.GetCenter().y), top, ui::px(10), ImDrawFlags_RoundCornersTop);
-                list->AddRectFilledMultiColor(ImVec2(r.Min.x, r.GetCenter().y - ui::px(1)), ImVec2(r.Max.x, r.Max.y - ui::px(10)),
-                                              top, top, bottom, bottom);
-                list->AddRect(r.Min, r.Max, ui::fade(c.accent, 0.9f), ui::px(10), ui::px(1.5f));
+                const ImU32 top = ui::mix(IM_COL32(112, 74, 28, 255), IM_COL32(150, 100, 36, 255), t);
+                const ImU32 bottom = ui::mix(IM_COL32(52, 30, 12, 255), IM_COL32(76, 46, 16, 255), t);
+                list->AddRectFilled(r.Min, r.Max, bottom, ui::px(6));
+                list->AddRectFilledMultiColor(r.Min + ImVec2(ui::px(2), ui::px(2)), r.Max - ImVec2(ui::px(2), ui::px(2)), top, top, bottom, bottom);
+                list->AddRect(r.Min, r.Max, ui::fade(c.accent, 0.75f + 0.25f * t), ui::px(6), std::max(1.0f, ui::px(1.5f)));
             } else {
-                list->AddRectFilled(r.Min, r.Max, ui::mix(IM_COL32(26, 19, 28, 230), IM_COL32(44, 32, 40, 240), t), ui::px(10));
-                list->AddRect(r.Min, r.Max, ui::fade(hot ? c.accent : c.separator, hot ? 0.7f : 0.9f), ui::px(10));
+                theme::stone_panel(list, r.Min, r.Max, ui::px(6), true, 0.95f);
+                if (hot) list->AddRect(r.Min, r.Max, ui::fade(c.accent, 0.35f + 0.4f * t), ui::px(6), std::max(1.0f, ui::px(1.2f)));
             }
-            // Icon: a play triangle, a crown-like plus, or an arrow.
-            const ImVec2 ic(r.Min.x + ui::px(34), r.GetCenter().y);
-            const ImU32 ink = card.kind == 0 ? IM_COL32(255, 240, 214, 255) : c.accent;
-            const float s = ui::px(11);
+            // Icon: a play triangle, a banner plus, or an arrow; then the title in the game's lettering.
+            const ImVec2 ic(r.Min.x + ui::px(32), r.GetCenter().y);
+            const ImU32 ink = card.kind == 0 ? IM_COL32(255, 236, 196, 255) : c.accent;
+            const float s = ui::px(10);
             if (card.kind == 0) {
                 list->AddTriangleFilled(ic + ImVec2(-s * 0.7f, -s), ic + ImVec2(-s * 0.7f, s), ic + ImVec2(s, 0), ink);
             } else if (card.kind == 1) {
-                list->AddLine(ic - ImVec2(s, 0), ic + ImVec2(s, 0), ink, ui::px(3));
-                list->AddLine(ic - ImVec2(0, s), ic + ImVec2(0, s), ink, ui::px(3));
+                list->AddLine(ic - ImVec2(s, 0), ic + ImVec2(s, 0), ink, ui::px(2.5f));
+                list->AddLine(ic - ImVec2(0, s), ic + ImVec2(0, s), ink, ui::px(2.5f));
             } else {
-                list->AddLine(ic - ImVec2(s, 0), ic + ImVec2(s * 0.8f, 0), ink, ui::px(3));
+                list->AddLine(ic - ImVec2(s, 0), ic + ImVec2(s * 0.8f, 0), ink, ui::px(2.5f));
                 list->AddTriangleFilled(ic + ImVec2(s * 0.3f, -s * 0.7f), ic + ImVec2(s * 0.3f, s * 0.7f), ic + ImVec2(s * 1.2f, 0), ink);
             }
-            const float tx = r.Min.x + ui::px(66), tw = r.Max.x - tx - ui::px(12);
-            text_at(list, ImVec2(tx, r.Min.y + ui::px(18)), card.title, ui::Font::Semibold, ui::size::kLead + 3,
-                    card.kind == 0 ? IM_COL32(255, 244, 224, 255) : c.text, tw);
-            text_at(list, ImVec2(tx, r.Min.y + ui::px(46)), card.detail, ui::Font::Regular, ui::size::kDetail,
-                    card.kind == 0 ? IM_COL32(244, 220, 186, 255) : c.secondary, tw);
-            if (!enabled) list->AddRectFilled(r.Min, r.Max, IM_COL32(8, 6, 10, 120), ui::px(10));
-            if (focused(id) && show) ring(list, r, ui::px(10));
-            L::item("body", std::string("card:") + card.title, r);
+            const float tpx = std::round(23 * scale);
+            const ImVec2 te = theme::title_font()->CalcTextSizeA(tpx, FLT_MAX, 0, card.title);
+            L::title(list, "body", std::string("card:") + card.title, ImVec2(r.Min.x + ui::px(58), std::round(r.GetCenter().y - te.y * 0.5f)), card.title, tpx,
+                     card.kind == 0 ? IM_COL32(255, 240, 210, 255) : hot ? c.text : ui::fade(c.text, 0.88f), r.Max.x - r.Min.x - ui::px(70));
+            if (!enabled) list->AddRectFilled(r.Min, r.Max, IM_COL32(8, 6, 6, 130), ui::px(6));
+            if (focused(id) && show) ring(list, r, ui::px(6));
             ImGui::PopID();
             if ((pressed || activated(id)) && enabled) {
                 if (card.kind == 0) quick_play();
@@ -694,80 +699,125 @@ void MultiplayerScreen::draw_browser(float scale) {
         }
         y += h + ui::px(22);
     }
+    if (!browser_focused_ && quick_id >= 0) { default_focus_ = quick_id; browser_focused_ = true; }
 
-    // Lobby list: heading, search, filter, rows.
+    // ---- The lobby list: heading with a count, search, the full filter and refresh on the right.
     const auto rooms = visible_rooms();
     {
         unsigned total = 0;
         for (const auto &room : state_.rooms) total += room.lan == lan_ ? 1 : 0;
-        const std::string heading = lan_ ? "Games on your network" : "Public lobbies";
-        text_at(list, ImVec2(body.Min.x, y + ui::px(8)), heading, ui::Font::Semibold, ui::size::kLead + 2, c.text);
-        const float hw = text_width(heading, ui::Font::Semibold, ui::size::kLead + 2);
+        const char *heading = lan_ ? "Games on your network" : "Public lobbies";
+        const float hpx = std::round(22 * scale);
+        const ImVec2 he = theme::title_font()->CalcTextSizeA(hpx, FLT_MAX, 0, heading);
+        L::title(list, "body", "heading", ImVec2(body.Min.x, y + std::round((ui::px(36) - he.y) * 0.5f)), heading, hpx, c.text);
         const std::string count = std::to_string(rooms.size()) + (rooms.size() == total ? "" : " of " + std::to_string(total));
-        const ImRect badge(ImVec2(body.Min.x + hw + ui::px(10), y + ui::px(8)),
-                           ImVec2(body.Min.x + hw + ui::px(22) + text_width(count, ui::Font::Semibold, ui::size::kDetail), y + ui::px(28)));
-        list->AddRectFilled(badge.Min, badge.Max, ui::fade(c.accent, 0.2f), badge.GetHeight() * 0.5f);
-        text_at(list, badge.Min + ImVec2(ui::px(6), ui::px(3)), count, ui::Font::Semibold, ui::size::kDetail, c.accent);
+        const float cw = text_width(count, ui::Font::Semibold, ui::size::kDetail) + ui::px(16);
+        const ImRect badge(ImVec2(body.Min.x + he.x + ui::px(12), y + ui::px(8)), ImVec2(body.Min.x + he.x + ui::px(12) + cw, y + ui::px(28)));
+        list->AddRectFilled(badge.Min, badge.Max, ui::fade(c.accent, 0.16f), badge.GetHeight() * 0.5f);
+        list->AddRect(badge.Min, badge.Max, ui::fade(c.accent, 0.45f), badge.GetHeight() * 0.5f);
+        text_at(list, badge.Min + ImVec2(ui::px(8), ui::px(3)), count, ui::Font::Semibold, ui::size::kDetail, c.accent);
 
-        // Hide full toggle, then the search box, from the right.
-        const float search_w = std::min(320.0f, body.GetWidth() / scale * 0.32f);
-        const float toggle_w = 132;
-        ImGui::SetCursorScreenPos(ImVec2(body.Max.x - ui::px(search_w + toggle_w + 10), y));
-        int id = nav(3);
-        std::array<char, 96> buffer{};
-        std::snprintf(buffer.data(), buffer.size(), "%s", filter_.c_str());
-        const ImGuiID field = ImGui::GetCurrentWindow()->GetID("##lobby-search");
-        if (activated(id)) ImGui::SetKeyboardFocusHere();
-        if (release_text_ && ImGui::GetActiveID() == field) { ImGui::ClearActiveID(); release_text_ = false; }
-        if (ui::search_box("##lobby-search", buffer.data(), buffer.size(), "Search lobbies", search_w))
-            filter_ = buffer.data();
-        const ImRect sr(ImVec2(body.Max.x - ui::px(search_w + toggle_w + 10), y),
-                        ImVec2(body.Max.x - ui::px(toggle_w + 10), y + ui::px(36)));
-        if (ImGui::IsMouseHoveringRect(sr.Min, sr.Max) && ImGui::GetIO().MouseDelta.x != 0) focus_ = id;
-        if (focused(id) && show && ImGui::GetActiveID() != field) ring(list, sr, ui::px(10));
-        L::item("body", "lobby-search", sr);
-
-        ImGui::SetCursorScreenPos(ImVec2(body.Max.x - ui::px(toggle_w), y));
-        id = nav(3);
-        const bool pressed = ui::button(hide_full_ ? "Show all##full" : "Hide full##full", hide_full_ ? ui::Kind::Primary : ui::Kind::Secondary,
-                                        toggle_w, true, 36);
-        track_hover(id);
-        const ImRect tr(ImGui::GetItemRectMin(), ImGui::GetItemRectMax());
-        if (focused(id) && show) ring(list, tr, tr.GetHeight() * 0.5f);
-        L::item("body", "filter:full", tr);
-        if (pressed || activated(id)) hide_full_ = !hide_full_;
+        // From the right: refresh, hide full, search.
+        const float rh = 36, refresh_w = 36;
+        float right = body.Max.x;
+        ImGui::SetCursorScreenPos(ImVec2(right - ui::px(refresh_w), y));
+        int id;
+        {
+            const ImRect rr(ImVec2(right - ui::px(refresh_w), y), ImVec2(right, y + ui::px(rh)));
+            ImGui::SetCursorScreenPos(rr.Min);
+            const int rid = nav(3);
+            const bool pressed = ImGui::InvisibleButton("##refresh", rr.GetSize());
+            track_hover(rid);
+            const bool hot = ImGui::IsItemHovered() || (focused(rid) && show);
+            list->AddRectFilled(rr.Min, rr.Max, hot ? IM_COL32(48, 34, 28, 235) : IM_COL32(12, 9, 10, 210), rr.GetHeight() * 0.5f);
+            list->AddRect(rr.Min, rr.Max, ui::fade(hot ? c.accent : c.separator, 0.9f), rr.GetHeight() * 0.5f, std::max(1.0f, ui::px(1)));
+            // Circular arrow, turning while a search runs.
+            const ImVec2 cc = rr.GetCenter();
+            const float rad = ui::px(8), spin = state_.busy ? float(ImGui::GetTime()) * 6.0f : 0.0f;
+            list->PathArcTo(cc, rad, spin + 0.6f, spin + 5.4f, 18);
+            list->PathStroke(hot || state_.busy ? c.accent : c.secondary, std::max(1.0f, ui::px(1.8f)));
+            const ImVec2 tip(cc.x + rad * std::cos(spin + 0.6f), cc.y + rad * std::sin(spin + 0.6f));
+            list->AddTriangleFilled(tip + ImVec2(ui::px(-4), ui::px(-1)), tip + ImVec2(ui::px(4), ui::px(-1)), tip + ImVec2(0, ui::px(5)),
+                                    hot || state_.busy ? c.accent : c.secondary);
+            if (focused(rid) && show) ring(list, rr, rr.GetHeight() * 0.5f);
+            L::item("body", "button:Refresh", rr);
+            if ((pressed || activated(rid)) && idle) search();
+            right = rr.Min.x - ui::px(10);
+        }
+        {
+            const char *label = "Hide full";
+            const float tw = text_width(label, ui::Font::Semibold, ui::size::kBody) + ui::px(46);
+            const ImRect tr(ImVec2(right - tw, y), ImVec2(right, y + ui::px(rh)));
+            ImGui::SetCursorScreenPos(tr.Min);
+            id = nav(3);
+            const bool pressed = ImGui::InvisibleButton("##full", tr.GetSize());
+            track_hover(id);
+            const bool hot = ImGui::IsItemHovered() || (focused(id) && show);
+            list->AddRectFilled(tr.Min, tr.Max, hot ? IM_COL32(48, 34, 28, 235) : IM_COL32(12, 9, 10, 210), tr.GetHeight() * 0.5f);
+            list->AddRect(tr.Min, tr.Max, ui::fade(hide_full_ || hot ? c.accent : c.separator, 0.9f), tr.GetHeight() * 0.5f, std::max(1.0f, ui::px(1)));
+            // A check box: a gem when on.
+            const ImVec2 bc(tr.Min.x + ui::px(18), tr.GetCenter().y);
+            list->AddRect(bc - ImVec2(ui::px(6), ui::px(6)), bc + ImVec2(ui::px(6), ui::px(6)), hide_full_ ? c.accent : c.tertiary, ui::px(2), std::max(1.0f, ui::px(1.3f)));
+            if (hide_full_) theme::gem(list, bc, ui::px(4.5f), c.accent);
+            text_at(list, ImVec2(tr.Min.x + ui::px(32), tr.Min.y + std::round((tr.GetHeight() - ui::px(15)) * 0.5f)), label, ui::Font::Semibold, ui::size::kBody,
+                    hide_full_ ? c.text : c.secondary);
+            if (focused(id) && show) ring(list, tr, tr.GetHeight() * 0.5f);
+            L::item("body", "filter:full", tr);
+            if (pressed || activated(id)) hide_full_ = !hide_full_;
+            right = tr.Min.x - ui::px(10);
+        }
+        {
+            const float search_w = std::min(300.0f, (right - body.Min.x) / scale - he.x / scale - cw / scale - 40.0f);
+            const ImRect sr(ImVec2(right - ui::px(search_w), y), ImVec2(right, y + ui::px(rh)));
+            ImGui::SetCursorScreenPos(sr.Min);
+            id = nav(3);
+            std::array<char, 96> buffer{};
+            std::snprintf(buffer.data(), buffer.size(), "%s", filter_.c_str());
+            const ImGuiID field = ImGui::GetCurrentWindow()->GetID("##lobby-search");
+            if (activated(id)) ImGui::SetKeyboardFocusHere();
+            if (release_text_ && ImGui::GetActiveID() == field) { ImGui::ClearActiveID(); release_text_ = false; }
+            if (ui::search_box("##lobby-search", buffer.data(), buffer.size(), "Search", search_w)) filter_ = buffer.data();
+            if (ImGui::IsMouseHoveringRect(sr.Min, sr.Max) && ImGui::GetIO().MouseDelta.x != 0) focus_ = id;
+            if (focused(id) && show && ImGui::GetActiveID() != field) ring(list, sr, ui::px(10));
+            L::item("body", "lobby-search", sr);
+        }
         y += ui::px(48);
     }
+    // The table: a framed obsidian panel, quiet column titles, one row per lobby.
     const ImRect area(ImVec2(body.Min.x, y), ImVec2(body.Max.x, body.Max.y));
-    panel(list, area, ui::px(10), 0.7f);
-    // Column titles.
-    const float col_ping = area.Max.x - ui::px(490), col_players = area.Max.x - ui::px(380), col_status = area.Max.x - ui::px(220);
-    text_at(list, ImVec2(area.Min.x + ui::px(18), area.Min.y + ui::px(10)), "LOBBY", ui::Font::Semibold, ui::size::kSmall, c.tertiary);
-    text_at(list, ImVec2(col_ping, area.Min.y + ui::px(10)), "PING", ui::Font::Semibold, ui::size::kSmall, c.tertiary);
-    text_at(list, ImVec2(col_players, area.Min.y + ui::px(10)), "PLAYERS", ui::Font::Semibold, ui::size::kSmall, c.tertiary);
-    text_at(list, ImVec2(col_status, area.Min.y + ui::px(10)), "STATUS", ui::Font::Semibold, ui::size::kSmall, c.tertiary);
-    L::rule(list, area.Min.x + ui::px(12), area.Max.x - ui::px(12), area.Min.y + ui::px(32), 0.25f);
+    theme::stone_panel(list, area.Min, area.Max, ui::px(6), false, 0.92f);
+    theme::frame(list, area.Min, area.Max);
+    const float col_ping = area.Max.x - ui::px(500), col_players = area.Max.x - ui::px(390), col_status = area.Max.x - ui::px(232);
+    const ImU32 head_ink = ui::fade(c.tertiary, 0.95f);
+    text_at(list, ImVec2(area.Min.x + ui::px(26), area.Min.y + ui::px(14)), "LOBBY", ui::Font::Semibold, ui::size::kSmall, head_ink);
+    text_at(list, ImVec2(col_ping, area.Min.y + ui::px(14)), "PING", ui::Font::Semibold, ui::size::kSmall, head_ink);
+    text_at(list, ImVec2(col_players, area.Min.y + ui::px(14)), "HEROES", ui::Font::Semibold, ui::size::kSmall, head_ink);
+    text_at(list, ImVec2(col_status, area.Min.y + ui::px(14)), "STATUS", ui::Font::Semibold, ui::size::kSmall, head_ink);
+    L::rule(list, area.Min.x + ui::px(20), area.Max.x - ui::px(20), area.Min.y + ui::px(38), 0.3f);
 
-    const ImRect inner(ImVec2(area.Min.x + ui::px(6), area.Min.y + ui::px(38)), ImVec2(area.Max.x - ui::px(6), area.Max.y - ui::px(6)));
+    const ImRect inner(ImVec2(area.Min.x + ui::px(12), area.Min.y + ui::px(46)), ImVec2(area.Max.x - ui::px(12), area.Max.y - ui::px(12)));
     ImGui::SetCursorScreenPos(inner.Min);
     ImGui::BeginChild("##lobbies", inner.GetSize(), ImGuiChildFlags_None, ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoNav);
     ImDrawList *rl = ImGui::GetWindowDrawList();
     if (rooms.empty()) {
         const ImVec2 center = inner.GetCenter();
         std::string title, detail;
-        if (state_.busy) { title = lan_ ? "Looking for games..." : "Searching for lobbies..."; detail = "This only takes a moment."; }
+        if (state_.busy) { title = lan_ ? "Looking for games..." : "Searching for lobbies..."; }
         else if (!filter_.empty() || hide_full_) { title = "No lobbies match"; detail = "Clear the search or show full lobbies."; }
         else if (lan_ && !state_.lan_available) { title = "Local network unavailable"; detail = "Check your network connection."; }
         else if (!lan_ && !state_.eos_available) { title = "Online play unavailable"; detail = "Try Local network instead."; }
         else { title = lan_ ? "No games on your network yet" : "No public lobbies right now";
-               detail = "Host one and your friends will see it here."; }
-        if (state_.busy) ui::spinner(ImVec2(center.x, center.y - ui::px(40)), ui::px(12), c.accent);
-        const float tw = text_width(title, ui::Font::Semibold, ui::size::kLead + 2);
-        text_at(rl, ImVec2(center.x - tw * 0.5f, center.y - ui::px(18)), title, ui::Font::Semibold, ui::size::kLead + 2, c.text);
-        const float dw = text_width(detail, ui::Font::Regular, ui::size::kBody);
-        text_at(rl, ImVec2(center.x - dw * 0.5f, center.y + ui::px(10)), detail, ui::Font::Regular, ui::size::kBody, c.secondary);
+               detail = "Host one and others will see it here."; }
+        if (state_.busy) ui::spinner(ImVec2(center.x, center.y - ui::px(44)), ui::px(12), c.accent);
+        const float tpx = std::round(24 * scale);
+        const ImVec2 te = theme::title_font()->CalcTextSizeA(tpx, FLT_MAX, 0, title.c_str());
+        L::title(rl, "body", "empty", ImVec2(center.x - te.x * 0.5f, center.y - te.y), title.c_str(), tpx, c.text);
+        if (!detail.empty()) {
+            const float dw = text_width(detail, ui::Font::Regular, ui::size::kBody);
+            text_at(rl, ImVec2(center.x - dw * 0.5f, center.y + ui::px(8)), detail, ui::Font::Regular, ui::size::kBody, c.secondary);
+        }
     }
-    const float row_h = ui::px(58);
+    const float row_h = ui::px(50);
     for (std::size_t i = 0; i < rooms.size(); ++i) {
         const auto &room = rooms[i];
         ImGui::PushID(room.id.c_str());
@@ -779,67 +829,54 @@ void MultiplayerScreen::draw_browser(float scale) {
         if (focused(id) && scroll_to_focus_) ImGui::SetScrollHereY(0.5f);
         const bool joinable = multiplayer_room_joinable(room);
         const bool hot = ImGui::IsItemHovered() || (focused(id) && show);
-        const float t = ui::animate(ImGui::GetItemID() + 1, hot ? 1.0f : 0.0f, 20.0f);
-        rl->AddRectFilled(r.Min, r.Max, ui::mix(i % 2 ? IM_COL32(255, 255, 255, 6) : IM_COL32(0, 0, 0, 0),
-                                                 IM_COL32(120, 80, 40, 70), t), ui::px(8));
-        if (hot) rl->AddRectFilled(r.Min, ImVec2(r.Min.x + ui::px(3), r.Max.y), c.accent, ui::px(2));
+        if (i % 2) rl->AddRectFilled(r.Min, r.Max, IM_COL32(255, 230, 190, 7), ui::px(4));
+        if (hot) L::focus_bar(rl, r, scale, 0.9f);
         const ImU32 ink = joinable ? c.text : c.tertiary;
         const std::string name = room.name.empty() ? "Unnamed lobby" : room.name;
-        text_at(rl, r.Min + ImVec2(ui::px(14), ui::px(9)), name, ui::Font::Semibold, ui::size::kLead, ink,
-                col_ping - r.Min.x - ui::px(24));
-        const std::string sub = std::string(room.lan ? "Local network" : "Online") +
-                                (room.compatible ? "" : "  |  different game version");
-        text_at(rl, r.Min + ImVec2(ui::px(14), ui::px(32)), sub, ui::Font::Regular, ui::size::kDetail,
-                room.compatible ? c.tertiary : c.danger, col_ping - r.Min.x - ui::px(24));
-        // Ping to the host: bars and milliseconds ("..." while the first probe is out).
+        const float name_room = col_ping - r.Min.x - ui::px(30);
+        if (room.compatible) {
+            text_at(rl, ImVec2(r.Min.x + ui::px(16), r.GetCenter().y - ui::px(9)), name, ui::Font::Semibold, ui::size::kLead, ink, name_room);
+        } else {   // only a lobby that cannot be joined says why
+            text_at(rl, ImVec2(r.Min.x + ui::px(16), r.Min.y + ui::px(7)), name, ui::Font::Semibold, ui::size::kLead, ink, name_room);
+            text_at(rl, ImVec2(r.Min.x + ui::px(16), r.Min.y + ui::px(28)), "Different game version", ui::Font::Regular, ui::size::kDetail, c.danger, name_room);
+        }
+        // Ping to the host: bars, and the milliseconds once measured.
         ping_bars(rl, ImVec2(col_ping, r.GetCenter().y - ui::px(9)), ui::px(18), room.ping_ms);
-        text_at(rl, ImVec2(col_ping + ui::px(24), r.Min.y + ui::px(19)),
-                room.ping_ms >= 0 ? std::to_string(room.ping_ms) + " ms" : std::string(room.compatible ? "..." : "-"),
-                ui::Font::Regular, ui::size::kDetail, room.ping_ms >= 0 ? c.secondary : c.tertiary);
-        // Player pips, one per slot.
+        if (room.ping_ms >= 0)
+            text_at(rl, ImVec2(col_ping + ui::px(24), r.GetCenter().y - ui::px(8)), std::to_string(room.ping_ms) + " ms", ui::Font::Regular,
+                    ui::size::kDetail, c.secondary);
+        // One gem per seat, in the hero's colour when taken.
         const unsigned max = room.max == 0 ? kSlots : room.max;
         for (unsigned s = 0; s < std::min(max, 8u); ++s) {
-            const ImVec2 pc(col_players + ui::px(8) + float(s) * ui::px(20), r.GetCenter().y);
-            if (s < room.members) rl->AddCircleFilled(pc, ui::px(6.5f), slot_color(s, joinable ? 1.0f : 0.5f));
-            else rl->AddCircle(pc, ui::px(6), ui::fade(c.tertiary, 0.6f), 0, ui::px(1.5f));
+            const ImVec2 pc(col_players + ui::px(8) + float(s) * ui::px(22), r.GetCenter().y);
+            if (s < room.members) theme::gem(rl, pc, ui::px(7.5f), slot_color(s, joinable ? 1.0f : 0.5f));
+            else {
+                const ImVec2 p[4] = {pc + ImVec2(0, -ui::px(7)), pc + ImVec2(ui::px(5.6f), 0), pc + ImVec2(0, ui::px(7)), pc + ImVec2(-ui::px(5.6f), 0)};
+                rl->AddPolyline(p, 4, ui::fade(c.tertiary, 0.6f), std::max(1.0f, ui::px(1.2f)), ImDrawFlags_Closed);
+            }
         }
-        text_at(rl, ImVec2(col_players + ui::px(8) + float(std::min(max, 8u)) * ui::px(20), r.Min.y + ui::px(19)),
-                std::to_string(room.members) + "/" + std::to_string(max), ui::Font::Regular, ui::size::kDetail, c.secondary);
-        // Status pill.
+        // Status, in words and colour.
         const char *state_text = !room.compatible ? "Incompatible" : !joinable ? "Full" : room.in_progress ? "In game" : "Open";
         const ImU32 pill = !room.compatible ? c.danger : !joinable ? c.tertiary : room.in_progress ? c.accent : c.success;
-        const float pw = text_width(state_text, ui::Font::Semibold, ui::size::kDetail) + ui::px(20);
-        const ImRect pr(ImVec2(col_status, r.GetCenter().y - ui::px(11)), ImVec2(col_status + pw, r.GetCenter().y + ui::px(11)));
-        rl->AddRectFilled(pr.Min, pr.Max, ui::fade(pill, 0.18f), pr.GetHeight() * 0.5f);
-        rl->AddCircleFilled(ImVec2(pr.Min.x + ui::px(9), pr.GetCenter().y), ui::px(3), pill);
-        text_at(rl, ImVec2(pr.Min.x + ui::px(16), pr.Min.y + ui::px(3)), state_text, ui::Font::Semibold, ui::size::kDetail, pill);
-        // Join affordance.
-        if (joinable) {
+        rl->AddCircleFilled(ImVec2(col_status + ui::px(5), r.GetCenter().y), ui::px(3.5f), pill);
+        text_at(rl, ImVec2(col_status + ui::px(16), r.GetCenter().y - ui::px(8)), state_text, ui::Font::Semibold, ui::size::kBody, pill);
+        // Join: shown on the row under the cursor (the whole row is the button).
+        if (joinable && hot) {
             const char *join = room.in_progress ? "Drop in" : "Join";
-            const float jw = text_width(join, ui::Font::Semibold, ui::size::kBody) + ui::px(32);
-            const ImRect jr(ImVec2(r.Max.x - jw - ui::px(12), r.GetCenter().y - ui::px(16)), ImVec2(r.Max.x - ui::px(12), r.GetCenter().y + ui::px(16)));
-            rl->AddRectFilled(jr.Min, jr.Max, hot ? c.primary : ui::fade(c.primary, 0.0f), jr.GetHeight() * 0.5f);
-            rl->AddRect(jr.Min, jr.Max, ui::fade(c.accent, hot ? 1.0f : 0.55f), jr.GetHeight() * 0.5f, ui::px(1.5f));
-            text_at(rl, jr.Min + ImVec2(ui::px(16), ui::px(7)), join, ui::Font::Semibold, ui::size::kBody, hot ? c.primary_text : c.accent);
+            const float jw = text_width(join, ui::Font::Semibold, ui::size::kBody) + ui::px(36);
+            const ImRect jr(ImVec2(r.Max.x - jw - ui::px(10), r.GetCenter().y - ui::px(15)), ImVec2(r.Max.x - ui::px(10), r.GetCenter().y + ui::px(15)));
+            rl->AddRectFilledMultiColor(jr.Min, jr.Max, IM_COL32(150, 100, 36, 255), IM_COL32(150, 100, 36, 255), IM_COL32(92, 56, 20, 255), IM_COL32(92, 56, 20, 255));
+            rl->AddRect(jr.Min, jr.Max, c.accent, ui::px(3), std::max(1.0f, ui::px(1.2f)));
+            text_at(rl, jr.Min + ImVec2(ui::px(18), std::round((jr.GetHeight() - ui::px(15)) * 0.5f)), join, ui::Font::Semibold, ui::size::kBody,
+                    IM_COL32(255, 240, 210, 255));
         }
-        if (focused(id) && show) ring(rl, r, ui::px(8));
         L::item("body", "room:" + room.id, r);
         ImGui::PopID();
         if ((pressed || activated(id)) && joinable && idle) dispatch(Action::Join, room.id);
     }
     ImGui::EndChild();
 
-    // Footer: prompts and Back.
-    const float button_y = footer.Min.y + std::round((footer.GetHeight() - ui::px(36)) * 0.5f);
-    ImGui::SetCursorScreenPos(ImVec2(footer.Max.x - ui::px(110), button_y));
-    const int back_id = nav(1000);
-    const bool back = ui::button("Back##close", ui::Kind::Secondary, 110, true, 36);
-    track_hover(back_id);
-    const ImRect br(ImGui::GetItemRectMin(), ImGui::GetItemRectMax());
-    if (focused(back_id) && show) ring(list, br, br.GetHeight() * 0.5f);
-    L::item("footer", "button:Back", br);
-    if (back || activated(back_id)) close();
-
+    // ---- Footer: the prompts, centred; each is also a mouse target (Back closes).
     L::Device device = ui::gamepad_in_use() ? L::Device::Xbox : L::Device::Keyboard;
     L::forced_device(device);
     std::vector<L::Prompt> prompts = {
@@ -850,23 +887,32 @@ void MultiplayerScreen::draw_browser(float scale) {
         {theme::Prompt::Start, -1, "", nullptr, "Host"},
         {theme::Prompt::Back, -1, "Esc", nullptr, "Back"},
     };
-    if (device == L::Device::Keyboard) {
+    if (device == L::Device::Keyboard)
         prompts.erase(std::remove_if(prompts.begin(), prompts.end(), [](const L::Prompt &p) { return p.key && !*p.key; }), prompts.end());
-        prompts.insert(prompts.begin() + 1, {theme::Prompt::Select, -1, "Tab", nullptr, "Move"});
-    }
     const float ph = ui::px(24);
-    L::prompts(list, ImVec2(footer.Min.x, footer.Min.y + std::round((footer.GetHeight() - ph) * 0.5f)), ph,
-               std::max(0.0f, br.Min.x - footer.Min.x - ui::px(12)), prompts, device);
+    const float used = L::prompts(nullptr, ImVec2(), ph, footer.GetWidth(), prompts, device);
+    std::vector<ImRect> prompt_rects;
+    L::prompts(list, ImVec2(std::round(cx - used * 0.5f), footer.Min.y + std::round((footer.GetHeight() - ph) * 0.5f)), ph, footer.GetWidth(), prompts,
+               device, false, &prompt_rects);
+    const int clicked = L::prompt_clicks(prompt_rects);
+    if (clicked >= 0 && clicked < int(prompts.size()) && dialog_ == Dialog::None) {
+        const auto p = prompts[size_t(clicked)].glyph;
+        if (p == theme::Prompt::Back) close();
+        else if (p == theme::Prompt::Extra && idle) search();
+        else if (p == theme::Prompt::Alternate && idle) quick_play();
+        else if (p == theme::Prompt::Start && idle) open_dialog(Dialog::Host);
+        else if (p == theme::Prompt::PagePrev && idle) select_network(!lan_);
+    }
 }
 
 void MultiplayerScreen::draw_lobby(float scale) {
     const auto &c = ui::palette();
     const ImVec2 display = ImGui::GetIO().DisplaySize;
     ImDrawList *list = ImGui::GetWindowDrawList();
-    const L::Frame frame = L::make_frame(display, scale, 104, 58);
-    const ImRect header = L::column(frame.header, 1120, scale);
-    const ImRect body = L::column(frame.body, 1120, scale);
-    const ImRect footer = L::column(frame.footer, 1120, scale);
+    const L::Frame frame = L::make_frame(display, scale, 78, 58);
+    const ImRect header = L::column(frame.header, 1180, scale);
+    const ImRect body = L::column(frame.body, 1180, scale);
+    const ImRect footer = L::column(frame.footer, 1180, scale);
     L::region("header", header);
     L::region("body", body);
     L::region("footer", footer);
@@ -876,15 +922,20 @@ void MultiplayerScreen::draw_lobby(float scale) {
     for (const auto &room : state_.rooms)
         if (room.id == state_.current_room_id) lan_room = room.lan;
     const std::string room_name = current_room_name();
-    text_at(list, header.Min, state_.hosting ? "YOUR LOBBY" : "LOBBY", ui::Font::Semibold, ui::size::kSmall, c.accent);
-    L::title(list, "header", "title", header.Min + ImVec2(0, ui::px(18)), room_name.c_str(), std::round(34 * scale), c.text,
-             header.GetWidth() * 0.7f);
-    std::string where = lan_room ? "Local network" : "Online  |  Public";
-    if (state_.in_game) where += "  |  Game in progress";
-    const std::string status = state_.status.empty() ? where : where + "  |  " + state_.status;
-    if (state_.busy) ui::spinner(ImVec2(header.Min.x + ui::px(7), header.Min.y + ui::px(76)), ui::px(6), c.accent);
-    L::text(list, "header", "status", ImVec2(header.Min.x + (state_.busy ? ui::px(20) : 0), header.Min.y + ui::px(67)), status,
-            ui::Font::Regular, ui::size::kBody, c.secondary, header.GetWidth() * 0.75f);
+    // Heading: the lobby's name; one quiet line under it says where it is and what is happening.
+    const float hcx = std::round(header.GetCenter().x);
+    const ImVec2 he = L::heading(list, "header", "title", hcx, header.Min.y, room_name.c_str(), std::round(36 * scale), header.GetWidth() * 0.6f);
+    {
+        std::string where = lan_room ? "Local network" : "Online  \xC2\xB7  Public";
+        if (lan_room && state_.hosting && !state_.local_address.empty()) where += "  \xC2\xB7  " + state_.local_address;
+        if (state_.in_game) where += "  \xC2\xB7  Game in progress, players can drop in";
+        const std::string status = state_.status.empty() ? where : where + "  \xC2\xB7  " + state_.status;
+        const float sw = text_width(status, ui::Font::Regular, ui::size::kBody) + (state_.busy ? ui::px(20) : 0);
+        const float sy = header.Min.y + he.y + ui::px(6);
+        if (state_.busy) ui::spinner(ImVec2(hcx - sw * 0.5f + ui::px(6), sy + ui::px(9)), ui::px(5), c.accent);
+        L::text(list, "header", "status", ImVec2(hcx - sw * 0.5f + (state_.busy ? ui::px(20) : 0), sy), status, ui::Font::Regular, ui::size::kBody,
+                c.secondary, header.GetWidth() * 0.8f);
+    }
 
     // Four player slots.
     const MultiplayerMember *by_slot[kSlots] = {};
@@ -900,133 +951,119 @@ void MultiplayerScreen::draw_lobby(float scale) {
     for (auto *m : by_slot) filled += m ? 1 : 0;
 
     const bool narrow = body.GetWidth() < ui::px(760);
-    const float gap = ui::px(14);
+    const float gap = ui::px(18);
     const int cols = narrow ? 2 : 4;
     const float card_w = (body.GetWidth() - gap * float(cols - 1)) / float(cols);
-    const float room_h = body.GetHeight() - ui::px(12 + 6 + 66 + 16);
-    const float card_h = narrow ? std::clamp((room_h - gap) * 0.5f, ui::px(130), ui::px(200))
-                                : std::clamp(room_h, ui::px(200), ui::px(320));
-    const float top = body.Min.y + ui::px(12);
+    const bool lan_address_row = lan_room && state_.hosting && !state_.local_address.empty();
+    const float room_h = body.GetHeight() - ui::px(24) - (lan_address_row ? ui::px(60) : 0.0f);
+    const float card_h = narrow ? std::clamp((room_h - gap) * 0.5f, ui::px(130), ui::px(220))
+                                : std::clamp(room_h, ui::px(220), ui::px(380));
+    const float top = body.Min.y + std::round(std::max(ui::px(12), (room_h - (narrow ? card_h * 2 + gap : card_h)) * 0.4f));
     const float t = float(ImGui::GetTime());
+    ImFont *lettering = theme::title_font();
     for (unsigned s = 0; s < kSlots; ++s) {
         const int col = int(s) % cols, row = int(s) / cols;
-        const ImRect r(ImVec2(body.Min.x + float(col) * (card_w + gap), top + float(row) * (card_h + gap)),
-                       ImVec2(body.Min.x + float(col) * (card_w + gap) + card_w, top + float(row) * (card_h + gap) + card_h));
+        const ImRect r(ImVec2(std::round(body.Min.x + float(col) * (card_w + gap)), top + float(row) * (card_h + gap)),
+                       ImVec2(std::round(body.Min.x + float(col) * (card_w + gap) + card_w), top + float(row) * (card_h + gap) + card_h));
         const MultiplayerMember *m = by_slot[s];
-        const float rounding = ui::px(12);
+        const float rounding = ui::px(6);
+        // Seat label in the hero's colour at the top of every card.
+        const std::string seat = "Player " + std::to_string(s + 1);
         if (m) {
-            list->AddRectFilled(r.Min, r.Max, IM_COL32(24, 18, 26, 240), rounding);
-            // Hero colour band and glow.
-            const ImRect band(r.Min, ImVec2(r.Max.x, r.Min.y + ui::px(44)));
-            list->AddRectFilled(band.Min, band.Max, slot_color(s, 0.9f), rounding, ImDrawFlags_RoundCornersTop);
-            list->AddRectFilledMultiColor(ImVec2(r.Min.x, band.Max.y), ImVec2(r.Max.x, band.Max.y + ui::px(50)),
-                                          slot_color(s, 0.25f), slot_color(s, 0.25f), slot_color(s, 0.0f), slot_color(s, 0.0f));
-            list->AddRect(r.Min, r.Max, m->local ? slot_color(s) : ui::fade(c.separator, 0.9f), rounding,
-                          m->local ? ui::px(2) : ui::px(1));
-            text_at(list, band.Min + ImVec2(ui::px(14), ui::px(6)), "PLAYER " + std::to_string(s + 1), ui::Font::Semibold,
-                    ui::size::kDetail, IM_COL32(255, 255, 255, 235));
-            text_at(list, band.Min + ImVec2(ui::px(14), ui::px(23)), slot_hero(s), ui::Font::Regular, ui::size::kSmall,
-                    IM_COL32(255, 255, 255, 190));
+            theme::stone_panel(list, r.Min, r.Max, rounding, true, 0.96f);
+            // The hero's colour: a lit band along the top and a glow falling from it.
+            list->AddRectFilled(r.Min + ImVec2(ui::px(2), ui::px(2)), ImVec2(r.Max.x - ui::px(2), r.Min.y + ui::px(6)), slot_color(s, 0.95f), rounding,
+                                ImDrawFlags_RoundCornersTop);
+            list->AddRectFilledMultiColor(ImVec2(r.Min.x + ui::px(2), r.Min.y + ui::px(6)), ImVec2(r.Max.x - ui::px(2), r.Min.y + card_h * 0.45f),
+                                          slot_color(s, 0.22f), slot_color(s, 0.22f), slot_color(s, 0.0f), slot_color(s, 0.0f));
+            if (m->local) theme::frame(list, r.Min, r.Max);
+            else list->AddRect(r.Min, r.Max, ui::fade(slot_color(s), 0.45f), rounding, std::max(1.0f, ui::px(1)));
+            text_at(list, r.Min + ImVec2(ui::px(16), ui::px(16)), seat, ui::Font::Semibold, ui::size::kDetail, slot_color(s));
             if (!m->local && m->ping_ms >= 0) {
                 const std::string ms = std::to_string(m->ping_ms) + " ms";
                 const float mw = text_width(ms, ui::Font::Regular, ui::size::kSmall);
-                ping_bars(list, ImVec2(band.Max.x - ui::px(30), band.Min.y + ui::px(12)), ui::px(18), m->ping_ms);
-                text_at(list, ImVec2(band.Max.x - ui::px(38) - mw, band.Min.y + ui::px(14)), ms, ui::Font::Regular, ui::size::kSmall,
-                        IM_COL32(255, 255, 255, 220));
+                ping_bars(list, ImVec2(r.Max.x - ui::px(32), r.Min.y + ui::px(14)), ui::px(16), m->ping_ms);
+                text_at(list, ImVec2(r.Max.x - ui::px(40) - mw, r.Min.y + ui::px(16)), ms, ui::Font::Regular, ui::size::kSmall, c.secondary);
             }
-            // Avatar circle with the initial.
-            const float av = narrow ? ui::px(22) : std::clamp(card_h * 0.13f, ui::px(30), ui::px(42));
-            const float spare = r.Max.y - band.Max.y - (av * 2 + ui::px(64));
-            const ImVec2 ac(narrow ? r.Min.x + ui::px(14) + av : r.GetCenter().x,
-                            band.Max.y + (narrow ? ui::px(16) : std::max(ui::px(16), spare * 0.5f)) + av);
-            list->AddCircleFilled(ac, av, slot_color(s, 0.22f));
-            list->AddCircle(ac, av, slot_color(s), 0, ui::px(2));
+            // Emblem: a large gem in the hero's colour with the player's initial.
+            const float av = narrow ? ui::px(24) : std::clamp(card_h * 0.16f, ui::px(32), ui::px(52));
+            const ImVec2 ac(narrow ? r.Min.x + ui::px(18) + av : r.GetCenter().x, r.Min.y + (narrow ? ui::px(44) + av : card_h * 0.40f));
+            list->AddCircleFilled(ac, av * 1.9f, slot_color(s, 0.07f), 40);
+            const ImVec2 dia[4] = {ac + ImVec2(0, -av * 1.15f), ac + ImVec2(av * 0.95f, 0), ac + ImVec2(0, av * 1.15f), ac + ImVec2(-av * 0.95f, 0)};
+            list->AddConvexPolyFilled(dia, 4, IM_COL32(16, 12, 12, 245));
+            list->AddPolyline(dia, 4, slot_color(s), std::max(1.5f, ui::px(2.2f)), ImDrawFlags_Closed);
+            const ImVec2 inner[4] = {ac + ImVec2(0, -av * 0.92f), ac + ImVec2(av * 0.76f, 0), ac + ImVec2(0, av * 0.92f), ac + ImVec2(-av * 0.76f, 0)};
+            list->AddPolyline(inner, 4, slot_color(s, 0.4f), std::max(1.0f, ui::px(1)), ImDrawFlags_Closed);
             const std::string name = m->name.empty() ? "Player" : m->name;
             const std::string initial(1, char(std::toupper(static_cast<unsigned char>(name[0]))));
-            const float iw = text_width(initial, ui::Font::Semibold, ui::size::kHeading);
-            text_at(list, ac - ImVec2(iw * 0.5f, ui::px(17)), initial, ui::Font::Semibold, ui::size::kHeading, c.text);
-            const float name_y = narrow ? band.Max.y + ui::px(14) : ac.y + av + ui::px(12);
-            const float name_x = narrow ? ac.x + av + ui::px(12) : r.Min.x + ui::px(12);
+            const float ipx = std::round(av * 1.05f);
+            const ImVec2 ie = lettering->CalcTextSizeA(ipx, FLT_MAX, 0, initial.c_str());
+            L::title(list, "body", "initial:" + m->id, ImVec2(ac.x - ie.x * 0.5f, ac.y - ie.y * 0.52f), initial.c_str(), ipx, IM_COL32(250, 238, 214, 255));
+            // Name in the game's lettering, the hero under it, then Host / You.
+            // Player names are typed by players: the UI font shows every character exactly (the lettering has no '_').
+            const float npx = ui::size::kHeading - 6;
+            const float name_y = narrow ? r.Min.y + ui::px(40) : ac.y + av * 1.15f + ui::px(18);
+            const float name_x = narrow ? ac.x + av + ui::px(16) : r.Min.x + ui::px(12);
             const float name_w = r.Max.x - name_x - ui::px(12);
-            const std::string shown = ui::fit_end(name, ui::Font::Semibold, ui::size::kLead + 2, name_w);
-            const float nw = text_width(shown, ui::Font::Semibold, ui::size::kLead + 2);
-            text_at(list, ImVec2(narrow ? name_x : r.GetCenter().x - nw * 0.5f, name_y), shown, ui::Font::Semibold, ui::size::kLead + 2, c.text);
-            // Badges.
+            const std::string shown = ui::fit_end(name, ui::Font::Semibold, npx, name_w);
+            ImVec2 ne = ui::text_size(shown.c_str(), ui::Font::Semibold, npx);
+            L::text(list, "body", "name:" + m->id, ImVec2(narrow ? name_x : r.GetCenter().x - ne.x * 0.5f, name_y), shown, ui::Font::Semibold, npx, c.text, name_w);
+            const char *hero = slot_hero(s);
+            const float hw = text_width(hero, ui::Font::Regular, ui::size::kDetail);
+            text_at(list, ImVec2(narrow ? name_x : r.GetCenter().x - hw * 0.5f, name_y + ne.y + ui::px(2)), hero, ui::Font::Regular, ui::size::kDetail, c.tertiary);
             std::vector<std::pair<std::string, ImU32>> badges;
             if (m->owner) badges.push_back({"Host", c.accent});
             if (m->local) badges.push_back({"You", slot_color(s)});
             float bw_total = 0;
-            for (const auto &b : badges) bw_total += text_width(b.first, ui::Font::Semibold, ui::size::kSmall) + ui::px(18) + ui::px(6);
-            float bx = narrow ? name_x : r.GetCenter().x - (bw_total - ui::px(6)) * 0.5f;
-            const float by = name_y + ui::px(28);
+            for (const auto &b : badges) bw_total += text_width(b.first, ui::Font::Semibold, ui::size::kSmall) + ui::px(20) + ui::px(8);
+            float bx = narrow ? name_x : r.GetCenter().x - (bw_total - ui::px(8)) * 0.5f;
+            const float by = name_y + ne.y + ui::px(26);
             for (const auto &b : badges) {
-                const float bw = text_width(b.first, ui::Font::Semibold, ui::size::kSmall) + ui::px(18);
-                list->AddRectFilled(ImVec2(bx, by), ImVec2(bx + bw, by + ui::px(20)), ui::fade(b.second, 0.2f), ui::px(10));
-                text_at(list, ImVec2(bx + ui::px(9), by + ui::px(3)), b.first, ui::Font::Semibold, ui::size::kSmall, b.second);
-                bx += bw + ui::px(6);
+                const float bw = text_width(b.first, ui::Font::Semibold, ui::size::kSmall) + ui::px(20);
+                list->AddRectFilled(ImVec2(bx, by), ImVec2(bx + bw, by + ui::px(20)), ui::fade(b.second, 0.14f), ui::px(3));
+                list->AddRect(ImVec2(bx, by), ImVec2(bx + bw, by + ui::px(20)), ui::fade(b.second, 0.6f), ui::px(3));
+                text_at(list, ImVec2(bx + ui::px(10), by + ui::px(3)), b.first, ui::Font::Semibold, ui::size::kSmall, b.second);
+                bx += bw + ui::px(8);
             }
             L::item("body", "member:" + m->id, r);
         } else {
-            // Empty slot: dashed outline and a gentle pulse.
-            const float pulse = 0.35f + 0.25f * (0.5f + 0.5f * std::sin(t * 2.4f + float(s)));
-            list->AddRectFilled(r.Min, r.Max, IM_COL32(16, 12, 18, 160), rounding);
-            const float dash = ui::px(10), step = ui::px(18);
-            const ImU32 dc = ui::fade(c.tertiary, pulse);
-            for (float x = r.Min.x + rounding; x < r.Max.x - rounding; x += step) {
-                list->AddLine(ImVec2(x, r.Min.y), ImVec2(std::min(x + dash, r.Max.x - rounding), r.Min.y), dc, ui::px(1.5f));
-                list->AddLine(ImVec2(x, r.Max.y), ImVec2(std::min(x + dash, r.Max.x - rounding), r.Max.y), dc, ui::px(1.5f));
-            }
-            for (float yy = r.Min.y + rounding; yy < r.Max.y - rounding; yy += step) {
-                list->AddLine(ImVec2(r.Min.x, yy), ImVec2(r.Min.x, std::min(yy + dash, r.Max.y - rounding)), dc, ui::px(1.5f));
-                list->AddLine(ImVec2(r.Max.x, yy), ImVec2(r.Max.x, std::min(yy + dash, r.Max.y - rounding)), dc, ui::px(1.5f));
-            }
-            text_at(list, r.Min + ImVec2(ui::px(14), ui::px(12)), "PLAYER " + std::to_string(s + 1), ui::Font::Semibold,
-                    ui::size::kDetail, slot_color(s, 0.6f));
-            const std::string open = "Open slot";
-            const float ow = text_width(open, ui::Font::Semibold, ui::size::kLead);
-            text_at(list, ImVec2(r.GetCenter().x - ow * 0.5f, r.GetCenter().y - ui::px(14)), open, ui::Font::Semibold, ui::size::kLead, c.secondary);
-            const int dots = int(t * 2.0f) % 4;
-            const std::string waiting = std::string(state_.in_game ? "Can drop in" : "Waiting") + std::string(state_.in_game ? 0 : dots, '.');
-            const float ww = text_width(state_.in_game ? "Can drop in" : "Waiting...", ui::Font::Regular, ui::size::kDetail);
-            text_at(list, ImVec2(r.GetCenter().x - ww * 0.5f, r.GetCenter().y + ui::px(10)), waiting, ui::Font::Regular, ui::size::kDetail, c.tertiary);
+            // Open seat: a dark recess with a slowly breathing outline.
+            const float pulse = 0.30f + 0.25f * (0.5f + 0.5f * std::sin(t * 2.0f + float(s)));
+            theme::stone_panel(list, r.Min, r.Max, rounding, false, 0.7f);
+            list->AddRect(r.Min, r.Max, ui::fade(slot_color(s), pulse * 0.6f), rounding, std::max(1.0f, ui::px(1)));
+            text_at(list, r.Min + ImVec2(ui::px(16), ui::px(16)), seat, ui::Font::Semibold, ui::size::kDetail, slot_color(s, 0.55f));
+            const ImVec2 cc(r.GetCenter().x, r.Min.y + card_h * 0.40f);
+            const float av = narrow ? ui::px(20) : std::clamp(card_h * 0.13f, ui::px(26), ui::px(42));
+            const ImVec2 dia[4] = {cc + ImVec2(0, -av * 1.15f), cc + ImVec2(av * 0.95f, 0), cc + ImVec2(0, av * 1.15f), cc + ImVec2(-av * 0.95f, 0)};
+            list->AddPolyline(dia, 4, ui::fade(c.tertiary, pulse + 0.1f), std::max(1.0f, ui::px(1.5f)), ImDrawFlags_Closed);
+            const char *open = state_.in_game ? "Can drop in" : "Open seat";
+            const float opx = std::round(20 * scale);
+            const ImVec2 oe = lettering->CalcTextSizeA(opx, FLT_MAX, 0, open);
+            L::title(list, "body", "open:" + std::to_string(s), ImVec2(r.GetCenter().x - oe.x * 0.5f, cc.y + av * 1.15f + ui::px(18)), open, opx,
+                     ui::fade(c.secondary, 0.8f));
             ui::request_frames(1);
         }
     }
 
-    // How friends find you, under the slots.
-    float y = top + float(kSlots / cols) * (card_h + gap) + ui::px(6);
-    {
-        const ImRect info(ImVec2(body.Min.x, y), ImVec2(body.Max.x, y + ui::px(66)));
-        panel(list, info, ui::px(10), 0.6f);
-        std::string line1, line2;
-        if (lan_room) {
-            if (state_.hosting && !state_.local_address.empty()) {
-                line1 = "Friends on your network see this game under Local network.";
-                line2 = "Or they can choose Join by address and type " + state_.local_address;
-            } else {
-                line1 = "Everyone on this network can see this game under Local network.";
-                line2 = "Players can drop in after the game has started.";
-            }
-        } else {
-            line1 = state_.hosting ? "Your lobby is public: anyone can find \"" + room_name + "\" under Online."
-                                   : "You're in a public lobby. The host starts the game.";
-            line2 = "Players can drop in after the game has started.";
-        }
-        text_at(list, info.Min + ImVec2(ui::px(16), ui::px(13)), line1, ui::Font::Semibold, ui::size::kBody, c.text,
-                info.GetWidth() - ui::px(200));
-        text_at(list, info.Min + ImVec2(ui::px(16), ui::px(37)), line2, ui::Font::Regular, ui::size::kDetail, c.secondary,
-                info.GetWidth() - ui::px(200));
-        if (lan_room && state_.hosting && !state_.local_address.empty()) {
-            ImGui::SetCursorScreenPos(ImVec2(info.Max.x - ui::px(170), info.Min.y + ui::px(15)));
-            const int id = nav(5);
-            const bool pressed = ui::button("Copy address", ui::Kind::Secondary, 154, true, 36);
-            track_hover(id);
-            const ImRect r(ImGui::GetItemRectMin(), ImGui::GetItemRectMax());
-            if (focused(id) && show) ring(list, r, r.GetHeight() * 0.5f);
-            L::item("body", "button:Copy address", r);
-            if (pressed || activated(id)) ImGui::SetClipboardText(state_.local_address.c_str());
-        }
+    // LAN host: the address to give friends, with a copy button.
+    float y = top + float(narrow ? 2 : 1) * (card_h + gap);
+    if (lan_address_row) {
+        const std::string line = "Friends can join by address: " + state_.local_address;
+        const float lw = text_width(line, ui::Font::Semibold, ui::size::kBody);
+        const float bw = 154;
+        const float total = lw + ui::px(16) + ui::px(bw);
+        const float x0 = std::round(hcx - total * 0.5f);
+        text_at(list, ImVec2(x0, y + ui::px(10)), line, ui::Font::Semibold, ui::size::kBody, c.secondary);
+        ImGui::SetCursorScreenPos(ImVec2(x0 + lw + ui::px(16), y));
+        const int id = nav(5);
+        const bool pressed = ui::button("Copy address", ui::Kind::Secondary, bw, true, 36);
+        track_hover(id);
+        const ImRect r(ImGui::GetItemRectMin(), ImGui::GetItemRectMax());
+        if (focused(id) && show) ring(list, r, r.GetHeight() * 0.5f);
+        L::item("body", "button:Copy address", r);
+        if (pressed || activated(id)) ImGui::SetClipboardText(state_.local_address.c_str());
     }
+    (void)y;
 
     // Footer: Start game (host) or waiting, Leave.
     const float bh = 44;
@@ -1118,9 +1155,9 @@ void MultiplayerScreen::draw_dialog(float scale) {
                      ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoNav);
     ImDrawList *list = ImGui::GetWindowDrawList();
     const ImRect box(pos, pos + ImVec2(w, h));
-    list->AddRectFilled(box.Min + ImVec2(0, ui::px(6)), box.Max + ImVec2(0, ui::px(6)), IM_COL32(0, 0, 0, 120), ui::px(14));
-    list->AddRectFilled(box.Min, box.Max, IM_COL32(28, 21, 30, 252), ui::px(14));
-    list->AddRect(box.Min, box.Max, ui::fade(c.accent, 0.5f), ui::px(14));
+    list->AddRectFilled(box.Min + ImVec2(0, ui::px(8)), box.Max + ImVec2(0, ui::px(8)), IM_COL32(0, 0, 0, 140), ui::px(8));
+    theme::stone_panel(list, box.Min, box.Max, ui::px(6), true, 1.0f);
+    theme::frame(list, box.Min, box.Max);
     const float pad = ui::px(24);
     const float inner_w = (w - pad * 2) / ui::scale();
 
@@ -1157,7 +1194,9 @@ void MultiplayerScreen::draw_dialog(float scale) {
         return result;
     };
     auto heading = [&](const char *title, const std::string &detail) {
-        text_at(list, box.Min + ImVec2(pad, pad), title, ui::Font::Semibold, ui::size::kHeading - 4, c.text);
+        L::title(list, "modal", "dialog-title", box.Min + ImVec2(pad, pad - ui::px(4)), title, std::round(26 * ui::scale()), IM_COL32(244, 214, 150, 255),
+                 w - pad * 2);
+
         if (!detail.empty())
             text_at(list, box.Min + ImVec2(pad, pad + ui::px(34)), detail, ui::Font::Regular, ui::size::kBody, c.secondary, w - pad * 2);
     };

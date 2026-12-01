@@ -38,7 +38,8 @@ struct PresentOptions {
     AspectMode aspect=AspectMode::original_4_3;
     bool integer_scaling=false;
     // Ambient light (settings ambient_light): the black bars beside a 4:3 picture (or a 4:3 2D screen in widescreen) get a soft,
-    // time-smoothed glow of the picture's edge colours. No picture art is ever drawn outside the 4:3 area (2026-11-26).
+    // time-smoothed glow of the picture's edge colours. No picture art is ever drawn outside the 4:3 area (2026-11-26); a 2D
+    // screen (the game's art covering the whole 4:3 frame) keeps everything beside it black (2026-11-30).
     bool ambient_light=false;
     ScaleFilter filter=ScaleFilter::linear;
     float gamma=1.0f,scanline_strength=0.0f,sharpness=0.0f;

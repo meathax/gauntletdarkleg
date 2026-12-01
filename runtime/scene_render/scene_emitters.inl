@@ -167,7 +167,7 @@ void gather_dynamic_lights(const GuestRam& ram, const SceneFrame& f, const ViewS
     auto flash = [&](const GoreBurst& burst) {
         const float age = f.state.game_time - burst.born;
         const float life = burst.kind == 6 ? .24f : .72f;
-        if (burst.kind == kGoreMistBurst || burst.kind == kGoreHitPuff || age < 0 || age >= life) return; // spray mist and hit puffs are unlit
+        if (burst.kind != 6 || age < 0 || age >= life) return; // only the hit flash is drawn (soft clouds removed), so only it lights
         const float t = age / life;
         world(burst.origin, burst.colour, (boss ? 5.f : 3.f) * (1.f-t)*(1.f-t),
               std::max(scale, burst.radius * (1.5f+t)));

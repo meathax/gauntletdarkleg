@@ -177,6 +177,9 @@ double env_number(const char* name, double fallback) {
     const char* v = scene_getenv(name);
     return v && *v ? std::strtod(v, nullptr) : fallback;
 }
+// GDL_SCENE_PILLARBOX is a startup switch (no menu option sets it): read once, not under the environment lock every frame.
+bool backdrop_on() { static const bool on = env_number("GDL_SCENE_BACKDROP", 1) != 0; return on; }   // startup switch, read once
+bool pillarbox_off() { static const bool off = env_number("GDL_SCENE_PILLARBOX", 0) == 0; return off; }
 // Options that decide what the renderer builds (acceleration structures, shader variants, simulation and decal
 // resources, prepared texture maps) and so are read only when it is created. A change recreates the renderer, whose empty
 // caches make the preparation thread build everything again (create() sets forget_). The values come from
@@ -188,8 +191,10 @@ constexpr const char* kRecreateOptions[] = {
     "GDL_SCENE_SPECIAL_FX", "GDL_SCENE_SPFX_FLASH", "GDL_SCENE_SPFX_DISTORTION", "GDL_SCENE_REDUCED_MOTION",   // special_fx (renderer constructor)
     "GDL_SCENE_SKY",
     "GDL_SCENE_CHARACTER_SHADING", "GDL_SCENE_DELIT",
+    "GDL_SCENE_BOUNCE_QUALITY", "GDL_SCENE_BOUNCE_DEPTH", "GDL_SCENE_TRANSLUCENT_SHADOWS",   // bounce / shadow
     "GDL_SCENE_PROPS",    // 3D pickups: the pack is loaded when the renderer is created (load_props)
-    "GDL_SCENE_ARROWS"};  // smooth floor arrows (read by the renderer constructor)
+    "GDL_SCENE_ARROWS",   // smooth floor arrows (read by the renderer constructor)
+    "GDL_SCENE_SLIME", "GDL_SCENE_SLIME_SPAWNERS"};   // living slimes / slime generators: both change the scene shader source
 bool is_recreate_option(const std::string& name) {
     for (const char* key : kRecreateOptions) if (name == key) return true;
     return false;
@@ -202,6 +207,7 @@ std::string recreate_option_default(const std::string& name) {
     if (name == "GDL_SCENE_DRAW_DISTANCE") return "arcade";
     if (name == "GDL_SCENE_PROPS") return "0";          // 3D pickups: unset = off
     if (name == "GDL_SCENE_ARROWS") return "1";         // smooth floor arrows: unset = on
+    if (name == "GDL_SCENE_SLIME" || name == "GDL_SCENE_SLIME_SPAWNERS") return "1";   // slime shading: unset = on
     if (name == "GDL_SCENE_RT_SHADOW_LIGHTS") return "4";   // gdl::rt::kDefaultShadowLights
     if (name == "GDL_SCENE_MATERIAL_MAPS") {
         const char* materials = scene_getenv("GDL_SCENE_MATERIALS");
@@ -210,6 +216,9 @@ std::string recreate_option_default(const std::string& name) {
     if (name == "GDL_SCENE_GPU_FX" || name == "GDL_SCENE_DECALS") return "0";
     if (name == "GDL_SCENE_SPECIAL_FX" || name == "GDL_SCENE_REDUCED_MOTION") return "0";
     if (name == "GDL_SCENE_SPFX_FLASH" || name == "GDL_SCENE_SPFX_DISTORTION") return "1";
+    if (name == "GDL_SCENE_BOUNCE_QUALITY") return "3";     // unset = high
+    if (name == "GDL_SCENE_BOUNCE_DEPTH") return "2";        // unset = 2
+    if (name == "GDL_SCENE_TRANSLUCENT_SHADOWS") return "0";
     return "off";
 }
 float scene_aspect(const std::string& value) {
@@ -481,7 +490,11 @@ private:
     std::atomic<bool> rt_pending_{false};
 public:
     // Aspect of the 3D view this source draws ("window" resolved); 0 until the renderer was first created.
-    float view_aspect() const { return created_aspect_.load(std::memory_order_relaxed) ? current_aspect_.load(std::memory_order_relaxed) : 0.0f; }
+    // The drawn 3D view's aspect: 4:3 unless the wide view is on (0 before the first frame).
+    float view_aspect() const {
+        if (!created_aspect_.load(std::memory_order_relaxed)) return 0.0f;
+        return wide_.load(std::memory_order_relaxed) ? current_aspect_.load(std::memory_order_relaxed) : 4.0f / 3.0f;
+    }
     ~LiveSceneSource() override {
         gdl::gpu::set_scene_source(nullptr);
         stop_.store(true);
@@ -518,8 +531,13 @@ public:
             const auto t0 = Clock::now();
             row_.t0 = seconds_of(t0);
             if (g_force_a.load(std::memory_order_relaxed)) { g_last_result.store(6u, std::memory_order_relaxed); return false; }
-            const bool shown = frame(time, cmd, image);
+            bool shown = frame(time, cmd, image);
             if (shown && last_item_) g_last_cap_vbl.store(last_item_->vbl_count, std::memory_order_relaxed);
+            // No arcade scanout ever (user, 2026-11-29): whenever the scene source has nothing new (a level / screen change
+            // being prepared, a system-text swap, scanouts without a capture, the driver empty), the presenter keeps the last
+            // scene-renderer picture (HD, widescreen, HD HUD) instead of the 4:3 low-resolution source A; before the first
+            // picture it shows black. GDL_SCENE_SCANOUT_FALLBACK=1 restores the old hand-over.
+            if (!shown && !failed_ && scanout_fallback_ == 0) shown = hold(cmd, image);
             g_last_result.store(shown ? (row_.hold ? 5u : 0u) : row_.result, std::memory_order_relaxed);
             if (!trace_path_) return shown;
             row_.ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
@@ -1016,7 +1034,7 @@ private:
         // show scenery (HUD centring rule, docs/pc_graphics_options.md): the chosen shape is then the narrowest view and the
         // picture takes the window's shape. A window narrower than the shape still letterboxes. GDL_SCENE_PILLARBOX=1: the
         // exact shape with bars, as before.
-        if (aspect_ > 4.0f / 3.0f + 0.01f && window_aspect > aspect_ * 1.004f && env_number("GDL_SCENE_PILLARBOX", 0) == 0) aspect = window_aspect;
+        if (aspect_ > 4.0f / 3.0f + 0.01f && window_aspect > aspect_ * 1.004f && pillarbox_off()) aspect = window_aspect;
         uint32_t h = image.target_height, w = static_cast<uint32_t>(std::lround(h * double(aspect)));
         if (w > image.target_width) { w = image.target_width; h = static_cast<uint32_t>(std::lround(w / double(aspect))); }
         if (!w || !h) return false;
@@ -1209,9 +1227,13 @@ private:
             image.layer_filter = hud_style_ == HudStyle::original ? (hud_nearest_ ? 0 : 2) : 1;
             image.layer_integer = hud_style_ == HudStyle::original && hud_integer_;
             image.layer_aspect = layer_aspect_;
-            // a 2D screen (nothing of the 3D world drawn, something of the 2D layer): the presenter fills the wings beside the HUD layout
-            image.layer_backdrop = layer_aspect_ > 0.0f && renderer_->stats().objects == 0 && renderer_->stats().blits > 0 && env_number("GDL_SCENE_BACKDROP", 1) != 0;
-            image.layer_over_scene = renderer_->stats().objects > 0;
+            // a 2D screen: nothing of the 3D world drawn, or the game's own 2D art covers the whole 4:3 frame (the world
+            // behind it is then not part of the picture). The presenter keeps everything beside the 4:3 area black (or
+            // the ambient light glow) instead of showing the wide picture there.
+            const bool screen_2d = renderer_->stats().objects == 0 || renderer_->stats().full_frame_2d;
+            image.layer_backdrop = layer_aspect_ > 0.0f && screen_2d && renderer_->stats().blits > 0 &&
+                                   backdrop_on();
+            image.layer_over_scene = renderer_->stats().objects > 0 && !(layer_aspect_ > 0.0f && image.layer_backdrop);
             std::copy_n(shown.info.logo_rect, 4, image.layer_logo_rect);
         }
         if (in_window) {
@@ -1227,9 +1249,44 @@ private:
             if (first_ < 0) first_ = seconds;
             last_ = seconds;
         }
+        held_image_ = image;
         return true;
     }
     void count_fallback(bool in_window) { if (in_window) ++fallback_; }
+    // The last picture again (or black before the first one) in place of source A: what frame() leaves in colour_ / layer_ is
+    // the last presented picture (fallback paths draw nothing), so it is handed over exactly as the reuse path does.
+    bool hold(ID3D12GraphicsCommandList* cmd, GpuImage& image) {
+        if (!renderer_ || !colour_ || sampled_) return false;
+        const uint32_t tw = image.target_width, th = image.target_height;
+        gdl::gpu::UpscaleStage* const up = image.upscale;
+        const bool readable = image.inputs_readable;
+        if (held_image_) {
+            image = *held_image_;
+        } else {
+            // nothing shown yet: black picture, empty HUD layer
+            const float black[4] = {0, 0, 0, 1}, clear[4] = {0, 0, 0, 0};
+            cmd->ClearRenderTargetView(rtv(0), black, 0, nullptr);
+            if (layer_) cmd->ClearRenderTargetView(rtv(2), clear, 0, nullptr);
+            image = GpuImage{};
+            image.color = colour_; image.width = image.texture_width = width_; image.height = image.texture_height = height_;
+            image.format = DXGI_FORMAT_R8G8B8A8_UNORM; image.aspect = render_aspect_;
+            image.base_width = static_cast<uint32_t>(std::lround(384.0 * double(render_aspect_))); image.base_height = 384;
+            if (layer_) { image.layer = layer_; image.layer_width = layer_width_; image.layer_height = layer_height_; image.layer_aspect = layer_aspect_; }
+        }
+        image.target_width = tw; image.target_height = th; image.upscale = up; image.inputs_readable = readable;
+        image.fresh = false; image.reset_history = false; image.held = true;
+        image.temporal_inputs_valid = held_image_.has_value();
+        image.depth_state = inputs_in_read_ ? kInputRead : D3D12_RESOURCE_STATE_DEPTH_WRITE;
+        image.motion_state = inputs_in_read_ ? kInputRead : D3D12_RESOURCE_STATE_RENDER_TARGET;
+        transition(cmd, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        sampled_ = true;
+        row_.hold = 2;
+        ++scanout_holds_;
+        return true;
+    }
+    std::optional<GpuImage> held_image_;
+    const double scanout_fallback_ = env_number("GDL_SCENE_SCANOUT_FALLBACK", 0);
+    uint64_t scanout_holds_ = 0;
     static constexpr D3D12_RESOURCE_STATES kInputRead = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
     bool inputs_in_read_ = false;
     // depth and motion between their render states and `read` (to_read: render -> read, else read -> render)
@@ -1261,6 +1318,7 @@ private:
     }
     void release_targets() {
         reused_frame_.reset();
+        held_image_.reset();
         inputs_in_read_ = false;
         for (ID3D12Resource** r : {&colour_, &motion_, &depth_, &layer_, &mask_}) if (*r) { (*r)->Release(); *r = nullptr; }
         if (rtv_) { rtv_->Release(); rtv_ = nullptr; }
@@ -1307,6 +1365,9 @@ private:
         update_rt_world();                    // the environment may have changed with the options that recreate the renderer
         gdl::scene_render::RenderOptions ro;
         ro.rt_world = rt_world_mode_; ro.rt_world_radius = rt_world_view_radius_;
+        ro.bounce_quality = static_cast<int>(std::clamp(env_number("GDL_SCENE_BOUNCE_QUALITY", 3), 0.0, 3.0));
+        ro.bounce_depth = static_cast<int>(std::clamp(env_number("GDL_SCENE_BOUNCE_DEPTH", 2), 1.0, 4.0));
+        ro.translucent_shadows = static_cast<int>(std::clamp(env_number("GDL_SCENE_TRANSLUCENT_SHADOWS", 0), 0.0, 2.0));
         ro.width = w; ro.height = h; ro.aspect = aspect; ro.msaa = jitter_ ? 1 : msaa_;   // MSAA and a temporal upscaler do not go together
         ro.aniso = static_cast<unsigned>(std::clamp(env_number("GDL_SCENE_ANISO", 1), 1.0, 16.0));
         ro.layer_gamma = env_number("GDL_SCENE_LAYER_GAMMA", 1) != 0;
@@ -1445,6 +1506,7 @@ private:
         if (scene_getenv("GDL_SCENE_PREP_SPLIT"))
             std::fprintf(stderr, "SCENE LIGHTMAPS: thread-ms reading %.1f, preparing %.1f for %llu built\n", lm_read_ns_.load() * 1e-6, lm_prepare_ns_.load() * 1e-6, (unsigned long long)lm_built_.load());
         std::fprintf(stderr, "SCENE SOURCE: %llu refreshes showed the arcade scanout while a level change was prepared (GDL_SCENE_FLUSH_FALLBACK_MS=%.0f)\n", (unsigned long long)flush_fallbacks_, flush_fallback_ms_);
+        std::fprintf(stderr, "SCENE SOURCE: %llu refreshes held the last scene picture instead of the arcade scanout\n", (unsigned long long)scanout_holds_);
         std::fprintf(stderr,
             "SCENE SOURCE: load-loop captures=%llu, presents without a capture=%llu; %ux%u aspect %.3f MSAA %u interpolate=%d latency=%.1f prepare=%d disk=%s; captures=%llu (replaced before they were taken: %llu), level flushes=%llu, renderer creations=%llu; "
             "preparation ms per capture mean %.3f max %.3f; capture age when the presenter took it ms mean %.3f max %.3f%c"
@@ -1593,7 +1655,9 @@ private:
             for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
             return !(s == "off" || s == "0" || s == "false" || s == "none");
         };
-        const bool rt = on(scene_getenv("GDL_SCENE_RT")) || on(scene_getenv("GDL_SCENE_RT_GI"));
+        // path tracing alone also builds a ray-traced scene (the renderer creates it for any of the three), and needs
+        // the world geometry as much as the other two
+        const bool rt = on(scene_getenv("GDL_SCENE_RT")) || on(scene_getenv("GDL_SCENE_RT_GI")) || on(scene_getenv("GDL_SCENE_PT"));
         rt_world_mode_ = gdl::scene_render::rt_world_parse(scene_getenv("GDL_SCENE_RT_WORLD"));
         if (rt_world_mode_ < 0) rt_world_mode_ = 1;
         rt_world_view_radius_ = 140.0f;
@@ -1629,6 +1693,8 @@ extern "C" float gdl_scene_view_aspect(void) {
     const LiveSceneSource* s = g_live_source;
     return s ? s->view_aspect() : 0.0f;
 }
+// For runtime/widescreen_gameplay.cpp: a setting's latest applied value (menu Apply), else the startup environment.
+extern "C" const char* gdl_scene_setting(const char* name) { return scene_getenv(name); }
 namespace {
 struct Register {
     std::unique_ptr<LiveSceneSource> source;
@@ -1917,6 +1983,8 @@ void scene_source_apply(const std::vector<std::pair<std::string, std::string>>& 
         }
         break;
     }
+    for (const auto& v : variables)       // widescreen gameplay: read live by runtime/widescreen_gameplay.cpp
+        if (v.first == "GDL_WIDE_ACTIVATION") scene_putenv("GDL_WIDE_ACTIVATION", v.second);
     for (const auto& v : variables) {
         if (v.first != "GDL_SCENE_SOURCE") continue;
         scene_putenv("GDL_SCENE_SOURCE", v.second.c_str());

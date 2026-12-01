@@ -6,6 +6,7 @@
 //
 // Included from scene_capture.h after SceneObject, SceneFrame and GoreTracker are defined.
 
+#include <array>
 #include <cstdint>
 #include <memory>
 #include <vector>
@@ -31,8 +32,9 @@ std::unique_ptr<Mesh> limb_submesh(const Mesh& mesh, uint8_t code);
 class LimbTracker {
 public:
     // After GoreTracker::observe on the same capture: spawn pieces for this capture's deaths, hide the
-    // severed originals and add the flying pieces to f.objects / f.draw_order.
-    void apply(const GoreTracker& gore, SceneFrame& f);
+    // severed originals and add the flying pieces to f.objects / f.draw_order. Pieces land on the level's real
+    // floor (gore_ground.h), ride a moving one and fall away over a pit.
+    void apply(const GoreTracker& gore, SceneFrame& f, const GuestRam& ram);
     void clear() { limbs_.clear(); severed_.clear(); bleed_.clear(); }
     // flights of the pieces spawned by the last apply() (GoreTracker::add_limb_bleed makes them bleed)
     const std::vector<LimbBleed>& bleed() const { return bleed_; }
@@ -53,6 +55,9 @@ private:
         float pivot[3] = {};          // object-space point the piece tumbles about (its centre)
         uint32_t synthetic_node = 0;  // node used once the piece leaves its original identity
         bool synthetic = false;
+        bool falls = false;           // no floor under it: it drops out of the world and goes
+        uint32_t carrier = 0;         // moving collision node it landed on (0 = static floor)
+        std::array<float, 12> carrier_world{};
     };
     struct Severed { uint64_t identity; float until; };
     std::vector<Limb> limbs_;
@@ -60,7 +65,9 @@ private:
     std::vector<LimbBleed> bleed_;
     uint64_t epoch_ = ~0ull;
     uint32_t serial_ = 0;
-    void spawn(const DismemberEvent& ev, const SceneObject& part, float now, uint32_t seed, const float* piece, uint8_t code);
+    void spawn(const DismemberEvent& ev, const SceneObject& part, float now, uint32_t seed, const float* piece, uint8_t code,
+               const GuestRam& ram, const GroundProbe& ground);
+    void carry(const GuestRam& ram);
     Mat34 pose(const Limb& l, float now) const;
 };
 

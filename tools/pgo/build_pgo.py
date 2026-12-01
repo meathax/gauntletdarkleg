@@ -1,6 +1,6 @@
 """Profile-guided build of gdl_port (Clang IR PGO + ThinLTO).
 
-  python -I tools/pgo/build_pgo.py --out build/pgo [--generated-dir recomp/generated_agent_cpu4]
+  python -I tools/pgo/build_pgo.py --out build/pgo [--generated-dir recomp/generated_agent_cpu5]
                                    [--jobs 12] [--reuse-profile] [--no-gate]
 
 Steps, all inside --out (nothing else in the tree is written):
@@ -22,13 +22,15 @@ import argparse, hashlib, os, pathlib, shutil, subprocess, sys, time
 ROOT = pathlib.Path(__file__).resolve().parent.parent.parent
 TOOLCHAIN = pathlib.Path("C:/Users/meath/.local/share/retcomm/toolchains/cmake-clang-v1/latest/bin")
 PYTHON = pathlib.Path(os.environ.get("GDL_PYTHON", sys.executable)).resolve()
+# Gate = the output of a PLAIN (non-PGO) build of HEAD 75127ee6 (re-verified 2026-12-01: three runs, identical);
+# re-derive from a plain build whenever the game source changes the replay output.
 GATE = {
-    "final.snap": "3454cbe5c9b849c2017a5b76e747eb300b790856a838d7894ffa6f53d21057aa",
-    "audio.gdlpcm": "0bacdc86751390f79a0cee8c719f18f9599a2ddbaffa6a427692d0c6b535ebe0",
-    "frame.ppm": "87c9586e801f2dc71bfd870deb43427be0490fd2c09f52a0bef09957061fe6c5",
+    "final.snap": "fde7049b2f1cee788a8320c574ee1a6d95e4c2c3505cc0dc6ce3d1423d170f5c",
+    "audio.gdlpcm": "b09423b6fa07fc95e3238d921c353fe3d40708a940481fbda35d10d4b142c81f",
+    "frame.ppm": "d9eb87f24f46f21d45b7787637389ca7bc403bcd2930b0bfa83db2616989d274",
 }
-GATE_LINES = ("instructions=38603248514 cycles=40000000001",
-              "GPU actual frames=9353 draws=4042532 swaps=4564 packets=16361120")
+GATE_LINES = ("instructions=38603206869 cycles=40000000001",
+              "GPU actual frames=9353 draws=4035898 swaps=4564 packets=16329469")
 
 
 def run(cmd, log, env=None):
@@ -96,7 +98,7 @@ def replay(exe, out, extra_env=None, gate=True):
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--out", required=True)
-    p.add_argument("--generated-dir", default=str(ROOT / "recomp/generated_agent_cpu4"))
+    p.add_argument("--generated-dir", default=str(ROOT / "recomp/generated_agent_cpu5"))
     p.add_argument("--recompiler-build-dir", default=str(ROOT / "build/n64recomp"))
     p.add_argument("--toolchain", default=str(TOOLCHAIN))
     p.add_argument("--jobs", type=int, default=12)

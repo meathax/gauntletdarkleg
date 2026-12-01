@@ -33,8 +33,9 @@ struct GauntdlInputs {
     std::array<AnalogMovement,4> analog{}; // host-only, never changes cabinet port encoding
     bool unlock_characters=false;          // host-only: the Cheats tab's unlock (runtime/cheats.h), never a port bit
     // Host-only play style (runtime/console_play.h), never port bits.
-    bool free_play=false,continue_countdown=true,console_saves=false,skip_code_entry=false;
+    bool free_play=false,continue_countdown=true,console_saves=false;
     float health_gold=0.0f;
+    uint8_t boss_pace=0;                   // host-only (runtime/boss_pace.h): 0 arcade, 1 balanced, 2 fast
     uint16_t dips=0x7fff, system=0xffff;
     // Per-player active-high bits: up/down/left/right, fight, magic, turbo.
     std::array<uint8_t,4> pressed{};

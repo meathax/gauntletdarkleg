@@ -285,9 +285,31 @@ void gdl_site_register(uint32_t pc, const uint64_t *counter);
 extern uint8_t gdl_cheat_unlock_characters;
 extern uint8_t gdl_console_save_armed;  /* runtime/console_play.h */
 extern uint8_t gdl_console_gold_health;
+extern uint8_t gdl_gold_hooks;          /* runtime/gold_rules.h */
+extern uint8_t gdl_profile_hooks;       /* runtime/profile_play.h */
+extern uint8_t gdl_profile_no_timers;
 #ifdef __cplusplus
 }
 #endif
+/* Named heroes (runtime/profile_play.h): the blocks holding a hooked instruction. 1: with the hooks,
+ * 2: with the time limits held. Folded to 0 for every other block. */
+static inline __attribute__((always_inline)) int gdl_profile_block(uint32_t first_pc) {
+    switch (first_pc & ~UINT32_C(0x20000000)) {
+    case UINT32_C(0x8006594C): case UINT32_C(0x80066048):                              /* initials / password entry */
+    case UINT32_C(0x80048B3C): case UINT32_C(0x80048BA8): case UINT32_C(0x80048C80):   /* their voices */
+    case UINT32_C(0x800201F0):                                                         /* PlayerDrawInitials */
+    case UINT32_C(0x800171DC): case UINT32_C(0x800171F4):                              /* StatsDrawName */
+    case UINT32_C(0x80020D9C): case UINT32_C(0x80020DA8):                              /* the entries' countdown numbers */
+    case UINT32_C(0x80020F00): case UINT32_C(0x80020F0C):
+        return 1;
+    case UINT32_C(0x800838F0): case UINT32_C(0x80083C2C):                              /* select count-down */
+    case UINT32_C(0x80021044):                                                         /* in-game join's seconds */
+    case UINT32_C(0x800853A4): case UINT32_C(0x8008573C): case UINT32_C(0x80085A54):   /* realm map */
+        return 2;
+    default:
+        return 0;
+    }
+}
 #define GDL_SITE_PC(pc) do { static uint64_t gdl_site_count; if (!gdl_site_count++) gdl_site_register((pc), &gdl_site_count); } while (0)
 static __attribute__((noinline, cold)) void gdl_block_refused(const recomp_context *ctx, uint64_t total,
         int changed, int delay) {
@@ -383,19 +405,37 @@ _Static_assert(offsetof(recomp_context, previous_was_branch) == offsetof(recomp_
                offsetof(recomp_context, llbit) == offsetof(recomp_context, in_delay_slot) + 2,
                "gdl_block_enter3 tests previous_was_branch and llbit with one load");
 #endif
+/* Blocks that hold an instruction the runtime's per-instruction hook changes
+ * (enhancements, cheats, console play, gold rules, named heroes) while the
+ * feature is on: such a block only runs hooked. Constant-folded away for
+ * every other block. */
+static inline __attribute__((always_inline)) int gdl_block_hooked(uint32_t first_pc) {
+    // Accepted-instruction enhancement hooks: input decode (once per frame)
+    // and PlayerActionAnimate entry.
+    if(first_pc==UINT32_C(0x80019A74)||first_pc==UINT32_C(0x8006F820))return 1;
+    // Cheats tab: the select screen's two PassportClassLevel return sites run their
+    // hooked companion only while "Unlock all characters" is on (runtime/cheats.h).
+    // Also the Turbo tests at 0x8008418C / 0x8008425C (Turbo toggles the twin): every block starting
+    // in 0x80084170..0x8008427F holds one of the four hooked instructions.
+    if(gdl_cheat_unlock_characters&&((first_pc&~UINT32_C(0x20000000))-UINT32_C(0x80084170))<UINT32_C(0x110))return 1;
+    // Console play (runtime/console_play.h): PlayerUpdate's entry while a save is asked for or running,
+    // and the two in-game credit return sites while health costs gold.
+    if(first_pc==UINT32_C(0x80020280)&&gdl_console_save_armed)return 1;
+    if((first_pc==UINT32_C(0x8001841C)||first_pc==UINT32_C(0x8002115C))&&gdl_console_gold_health)return 1;
+    /* Gold rules (runtime/gold_rules.h): MissileHitCreature / MissileHitObject entries, for drops. */
+    if((first_pc==UINT32_C(0x8008D538)||first_pc==UINT32_C(0x8008D3D4))&&gdl_gold_hooks)return 1;
+    /* Named heroes (runtime/profile_play.h): entry fill, names, time limits. */
+    {
+        const int profile_block = gdl_profile_block(first_pc);
+        if (profile_block == 1 && gdl_profile_hooks) return 1;
+        if (profile_block == 2 && gdl_profile_no_timers) return 1;
+    }
+    return 0;
+}
 static inline __attribute__((always_inline)) int gdl_block_enter3(recomp_context *ctx, const uint8_t *rdram,
         uint32_t first_pc, uint32_t first_raw, uint32_t count, uint32_t prefix,
         uint32_t last_cost, uint32_t last_pc, uint32_t last_raw) {
-    // Accepted-instruction enhancement hooks: input decode (once per frame)
-    // and PlayerActionAnimate entry. Constant-folded away for other blocks.
-    if(first_pc==UINT32_C(0x80019A74)||first_pc==UINT32_C(0x8006F820))return 0;
-    // Cheats tab: the select screen's two PassportClassLevel return sites run their
-    // hooked companion only while "Unlock all characters" is on (runtime/cheats.h).
-    if((first_pc==UINT32_C(0x800841A4)||first_pc==UINT32_C(0x8008427C))&&gdl_cheat_unlock_characters)return 0;
-    // Console play (runtime/console_play.h): PlayerUpdate's entry while a save is asked for or running,
-    // and the two in-game credit return sites while health costs gold.
-    if(first_pc==UINT32_C(0x80020280)&&gdl_console_save_armed)return 0;
-    if((first_pc==UINT32_C(0x8001841C)||first_pc==UINT32_C(0x8002115C))&&gdl_console_gold_health)return 0;
+    if (gdl_block_hooked(first_pc)) return 0;
     gdl_quiet_state *const q = ctx->quiet;
     const uint64_t pending = ctx->pending_cycles, total = pending + prefix;
     uint32_t live, state;
@@ -415,6 +455,43 @@ static inline __attribute__((always_inline)) int gdl_block_enter3(recomp_context
     return 1;
 rare:
     return gdl_block_enter_rare(ctx, rdram, first_pc, first_raw, count, prefix, last_cost, last_pc, last_raw);
+}
+/* Continuation after a cold access (translator output that emits it).
+ * gdl_cold_load/store with back != 0 gave back the prepayment of every
+ * instruction after the access and left exactly the per-instruction hook
+ * state at the access (it is pending, previous_was_branch clear). The rest of
+ * the block, `count` instructions starting at first_pc, is then an ordinary
+ * block whose first instruction is about to be hooked: the hooked companion
+ * would run it from first_pc with one hook per instruction, and admitting it
+ * here applies the same decision and the same effects as gdl_block_enter2
+ * (no refusal statistics: a refusal continues in the companion exactly as
+ * before). `words` are the translated words of the whole remainder; all of
+ * them must still be in RAM, since the access may have run device code that
+ * wrote guest memory. `block_pc` is the leader whose admission ran, for the
+ * hooked-instruction test. */
+static __attribute__((noinline, cold)) int gdl_block_resume_admit(recomp_context *ctx, const uint8_t *rdram,
+        const uint32_t *words, uint32_t first_pc, uint32_t count, uint32_t prefix,
+        uint32_t last_cost, uint32_t last_pc, uint32_t last_raw) {
+    gdl_quiet_state *const q = ctx->quiet;
+    const uint64_t pending = ctx->pending_cycles, total = pending + prefix;
+    const uint32_t status = (uint32_t)ctx->cp0[12];
+    const int delay = ctx->previous_was_branch && first_pc + ctx->pc_bias == ctx->previous_pc + 4u;
+    if (!q->armed || total > q->quiet || delay || ctx->llbit || (status & 0x18u) ||
+        (!pending && (status & 7u) == 1u && ((uint32_t)ctx->cp0[13] & status & 0xff00u)) ||
+        __builtin_memcmp(rdram + (first_pc & UINT32_C(0x7FFFFF)), words, (size_t)count * 4u) != 0)
+        return 0;
+    ctx->cycles += total; q->quiet -= total; q->deferred += total;
+    ctx->pending_cycles = last_cost; ctx->instructions += count;
+    ctx->pc = last_pc; ctx->previous_pc = last_pc; ctx->previous_instruction = last_raw;
+    ctx->previous_was_branch = 0; ctx->in_delay_slot = 0; ctx->r0 = 0;
+    q->fast_instructions += count; ++q->fast_blocks;
+    return 1;
+}
+static inline __attribute__((always_inline)) int gdl_block_resume(recomp_context *ctx, const uint8_t *rdram,
+        uint32_t block_pc, const uint32_t *words, uint32_t first_pc, uint32_t count, uint32_t prefix,
+        uint32_t last_cost, uint32_t last_pc, uint32_t last_raw) {
+    if (gdl_block_hooked(block_pc)) return 0;
+    return gdl_block_resume_admit(ctx, rdram, words, first_pc, count, prefix, last_cost, last_pc, last_raw);
 }
 /* A branch-likely inside a fast block was not taken. The block prepaid for the
  * taken path (branch, then its delay slot as the pending last instruction).

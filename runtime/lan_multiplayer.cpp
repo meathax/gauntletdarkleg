@@ -751,6 +751,10 @@ void LanMultiplayer::leave() {
     self.reset_room();self.set_status("Left LAN room");
 }
 
+void LanMultiplayer::set_player_name(const std::string& player_name) {
+    const auto trimmed=trim_player_name(player_name);
+    if(!trimmed.empty()&&trimmed.size()<=63)impl_->player_name=trimmed;
+}
 void LanMultiplayer::close() {
     leave();impl_->packets.clear();impl_->public_rooms.clear();impl_->found.clear();
     impl_->close_socket();impl_->set_status("LAN transport closed");

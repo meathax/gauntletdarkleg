@@ -24,6 +24,11 @@
     // the velocity per second of game time, estimated from consecutive rendered frames, aligns the waves of flowing water
     float uv_prev_off[20][2] = {};
     float uv_vel[20][2] = {};            // fractions of 256 Glide units per second
+    // unwrapped scroll offset of each slot (same units as uv_vel * seconds): the exact position of the scrolling picture. A pattern advected with
+    // velocity * absolute game time jumps by (velocity change) * time every time the per-frame velocity estimate wobbles (render frames and logic ticks
+    // do not line up), which flickered the ice; the position itself is monotonic.
+    float uv_phase[20][2] = {};
+    double uv_step_time[20] = {-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};      // game time of the last offset step per slot
     double uv_prev_time = -1.0;
     int fluid_realm = -1;               // realm of the frame (9 = ice): opaque water of the ice realm is frozen
     void fluid_frame_begin(const GuestRam& ram, const SceneFrame& f, const ViewState& v, int realm) {
@@ -38,89 +43,56 @@
         const double now = st.game_time;
         if (uv_prev_time >= 0.0 && now < uv_prev_time - 1.0) { fluid_sticky.clear(); fluid_lava_mesh.clear(); lava_bounds_cache.clear(); }   // a new scene: forget what was learnt
         if (uv_prev_time >= 0.0 && now > uv_prev_time + 1e-4 && now < uv_prev_time + 0.5) {
-            const float dt = static_cast<float>(now - uv_prev_time);
-            for (int k = 0; k < 20; ++k)
-                for (int c = 0; c < 2; ++c) {
-                    float d = st.tex_uv_anim[k][1 + 2 * c] - uv_prev_off[k][c];
-                    d -= std::round(d);
-                    uv_vel[k][c] = d / dt;
+            // the offsets move in steps per logic tick: a velocity taken between two render frames is 0 on frames without a tick and a multiple on
+            // the others, which flipped the flow direction and speed; measure it from one step to the next instead and keep it between steps
+            for (int k = 0; k < 20; ++k) {
+                float d[2];
+                for (int c = 0; c < 2; ++c) { d[c] = st.tex_uv_anim[k][1 + 2 * c] - uv_prev_off[k][c]; d[c] -= std::round(d[c]); }
+                if (d[0] != 0.0f || d[1] != 0.0f) {
+                    const double span = now - uv_step_time[k];
+                    if (uv_step_time[k] >= 0.0 && span > 1e-4 && span < 0.5)
+                        for (int c = 0; c < 2; ++c) uv_vel[k][c] = static_cast<float>(d[c] / span);
+                    uv_step_time[k] = now;
+                } else if (uv_step_time[k] >= 0.0 && now - uv_step_time[k] > 0.5) {
+                    uv_vel[k][0] = uv_vel[k][1] = 0.0f;     // the scroll stopped
                 }
+            }
             if (!fluid_log_path.empty())
                 for (int k = 0; k < 20; ++k)
                     if (uv_vel[k][0] != 0.0f || uv_vel[k][1] != 0.0f)
                         std::fprintf(stderr, "fluid flow: slot %d velocity %.4f %.4f per second (game time %.3f)\n", k, uv_vel[k][0], uv_vel[k][1], now);
         } else if (uv_prev_time >= 0.0 && now != uv_prev_time) {
             std::memset(uv_vel, 0, sizeof(uv_vel));      // a jump in time (a new scene): no velocity known
+            for (double& s : uv_step_time) s = -1.0;
+        }
+        if (uv_prev_time >= 0.0 && now != uv_prev_time) {
+            for (int k = 0; k < 20; ++k)
+                for (int c = 0; c < 2; ++c) {
+                    float d = st.tex_uv_anim[k][1 + 2 * c] - uv_prev_off[k][c];
+                    d -= std::round(d);
+                    uv_phase[k][c] += d;
+                    // keep float precision over a long session: past 1024 texture repeats drop whole multiples of 256 (an integer
+                    // number of repeats of the texture and of every aspect reduction, so the picture itself never jumps; only the
+                    // advected noise of the surface shifts, once per several hours of an unbroken scroll)
+                    if (std::fabs(uv_phase[k][c]) > 1024.0f) uv_phase[k][c] = std::fmod(uv_phase[k][c], 256.0f);
+                }
         }
         if (now != uv_prev_time) {
             for (int k = 0; k < 20; ++k) { uv_prev_off[k][0] = st.tex_uv_anim[k][1]; uv_prev_off[k][1] = st.tex_uv_anim[k][3]; }
             uv_prev_time = now;
         }
         fluid_build_boxes(ram, f, v);
-        fluid_update_wake(f, now);
     }
 
-    // ---- wake of a moving hull on ocean water: the large object that moves over the lake (the Sky realm's boat sails to the dock) leaves a trail of points
-    // (world x, z, game time, speed) behind its stern; the shader draws a turbulent band and the two bow-wave lines along them (ocean_wake).
-    // Candidates: objects of the frame with a radius of 18 to 70 world units that move at least 1.8 units per second over the ground while ocean water is
-    // drawn (characters, items and projectiles are smaller; scenery does not move). The fastest one owns the trail.
-    struct WakePt { float x, z, t, spd; };
-    std::vector<WakePt> wake_trail;                         // oldest first
-    std::unordered_map<uint32_t, std::array<float, 3>> wake_pos;     // node -> last x, z, time
-    uint32_t wake_owner = 0;
-    float wake_head[4] = {0, 0, 0, 0};                      // the hull now: x, z (stern), speed, valid
-    double wake_now = 0.0;
-    uint32_t ocean_seen_frame = 0;
-    void fluid_update_wake(const SceneFrame& f, double now) {
-        wake_head[3] = 0.0f;
-        wake_now = now;
-        if (wake_trail.size() && (now < wake_trail.back().t - 1.0)) { wake_trail.clear(); wake_pos.clear(); wake_owner = 0; }
-        if (!water_on || water_level < 2 || !ocean_water_realm() || fluid_frame_no - ocean_seen_frame > 12) { if (wake_trail.size() && now > wake_trail.back().t + 8.0) wake_trail.clear(); return; }
-        float best = 0.0f; const SceneObject* hull = nullptr; float hvx = 0, hvz = 0;
-        for (const SceneObject& o : f.objects) {
-            if (o.radius < 18.0f || o.radius > 70.0f || o.step < 0.0f) continue;
-            auto it = wake_pos.find(o.node);
-            const float x = o.world[9], z = o.world[11];
-            if (it != wake_pos.end()) {
-                const float dt = static_cast<float>(now - it->second[2]);
-                if (dt > 1e-4f && dt < 0.5f) {
-                    const float vx = (x - it->second[0]) / dt, vz = (z - it->second[1]) / dt, s = std::sqrt(vx * vx + vz * vz);
-                    if (s > 1.8f && s < 60.0f && s > best) { best = s; hull = &o; hvx = vx; hvz = vz; }
-                }
-            }
-            if (wake_pos.size() > 512) wake_pos.clear();
-            wake_pos[o.node] = {x, z, static_cast<float>(now)};
-        }
-        if (hull) {
-            const float s = std::max(best, 1e-3f), hx = hvx / s, hz = hvz / s;
-            const float back = hull->radius * 0.42f;                   // the stern, behind the hull's centre
-            const float px = hull->world[9] - hx * back, pz = hull->world[11] - hz * back;
-            wake_head[0] = px; wake_head[1] = pz; wake_head[2] = std::min(s, 14.0f); wake_head[3] = 1.0f;
-            wake_owner = hull->node;
-            const bool far_enough = wake_trail.empty() || (std::hypot(px - wake_trail.back().x, pz - wake_trail.back().z) > 1.6f && now > wake_trail.back().t + 0.12);
-            if (far_enough) { wake_trail.push_back({px, pz, static_cast<float>(now), std::min(s, 14.0f)}); if (wake_trail.size() > 15) wake_trail.erase(wake_trail.begin()); }
-        }
-        while (!wake_trail.empty() && now > wake_trail.front().t + 7.0) wake_trail.erase(wake_trail.begin());
-    }
-    void fluid_fill_wake(FrameCB& fc) {
-        unsigned n = 0;
-        if (wake_head[3] > 0.5f) { fc.wake[n][0] = wake_head[0]; fc.wake[n][1] = wake_head[1]; fc.wake[n][2] = 0.0f; fc.wake[n][3] = wake_head[2]; ++n; }
-        for (size_t i = wake_trail.size(); i > 0 && n < 16; --i) {
-            const WakePt& w = wake_trail[i - 1];
-            const float age = static_cast<float>(wake_now - w.t);
-            if (age < 0.0f) continue;
-            fc.wake[n][0] = w.x; fc.wake[n][1] = w.z; fc.wake[n][2] = age; fc.wake[n][3] = w.spd; ++n;
-        }
-        fc.ocean[0] = n >= 2 ? static_cast<float>(n) : 0.0f;
-        stats.ocean_wake_points = n >= 2 ? n : 0;
-    }
     // uv velocity of a water batch's texture in the uv space of the shader (draw constant particle.xy)
     void fluid_flow(DrawCB& cb, const Tex* t0) {
         if (!t0 || !t0->valid || t0->uv_slot < 0 || t0->uv_slot >= 20) return;
         float vu = uv_vel[t0->uv_slot][0] * 256.0f, vv = uv_vel[t0->uv_slot][1] * 256.0f;
+        float pu = uv_phase[t0->uv_slot][0] * 256.0f, pv = uv_phase[t0->uv_slot][1] * 256.0f;
         static const float red[8] = {1, 1, 0.5f, 0.5f, 0.25f, 0.25f, 0.125f, 0.125f};
-        if (t0->aspect >= 2) { if (t0->aspect & 1) vv *= red[t0->aspect]; else vu *= red[t0->aspect]; }
+        if (t0->aspect >= 2) { if (t0->aspect & 1) { vv *= red[t0->aspect]; pv *= red[t0->aspect]; } else { vu *= red[t0->aspect]; pu *= red[t0->aspect]; } }
         cb.particle[0] = vu * cb.uvs[0]; cb.particle[1] = vv * cb.uvs[1];
+        cb.particle[2] = pu * cb.uvs[0]; cb.particle[3] = pv * cb.uvs[1];
     }
 
     // ---- classification of opaque fluid surfaces: 1 lava, 2 ice (water the game draws solid: a frozen lake). Sets the shader
@@ -133,7 +105,7 @@
         return mode != 0;
     }
     std::unordered_map<uint32_t, uint8_t> fluid_sticky;      // texture id -> kind once seen: animated frames (lava has 61) are not all in the pack or the hash list
-    // Goo: slime and sludge surfaces the game names (own material in the shader, rtpad2 bits 18..20: 1 slime, 2 sludge / tar). No static acid, poison, blood or
+    // Goo: sludge / tar surfaces the game names (own material in the shader, rtpad2 bits 18..20: 2 sludge / tar; slime is not shaded). No static acid, poison, blood or
     // tar surface exists in the recorded scenes (acid is GPU smoke, blood a decal): they are not named here.
     std::unordered_map<uint32_t, uint8_t> fluid_goo_names;
     uint32_t fluid_goo_kind(const GuestRam& ram, uint32_t tid) {
@@ -143,7 +115,8 @@
             std::string n = audit_tex_name(ram, tid);
             for (char& ch : n) ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
             uint8_t k = 0;
-            if (n != "?") { if (n.find("SLIME") != std::string::npos) k = 1; else if (n.find("SLUDGE") != std::string::npos || n.find("OOZE") != std::string::npos || n.find("TARPIT") != std::string::npos) k = 2; }
+            // slime is not shaded (its swell pattern jumped; removed at the user's request, 2026-11-30): the arcade texture stays
+            if (n != "?") { if (n.find("SLUDGE") != std::string::npos || n.find("OOZE") != std::string::npos || n.find("TARPIT") != std::string::npos) k = 2; }
             it = fluid_goo_names.emplace(tid, k).first;
         }
         return it->second;
@@ -178,13 +151,10 @@
         return kind;
     }
 
-    // ---- heat haze over lava: the hot air above every lava surface drawn this frame bends the picture behind it. The boxes are
-    // the world bounds of the lava batches (merged, at most 8); one full-screen resolve pass at the end of the objects measures
-    // the length of each pixel's view ray inside the haze volumes (shader heat_haze) and offsets the picture copy by a rising noise.
-    // Lava volumes (heat haze and the light lava throws on its surroundings): world boxes fitted to the lava triangles. The triangles of every
+    // Lava volumes (the light lava throws on its surroundings): world boxes fitted to the lava triangles. The triangles of every
     // lava texture of every drawn mesh are grouped in cells of 6 world units and 3 in height, each cell gets the tight bounds of its triangles, so
     // a walkway between pools carries no box; beyond 16 boxes the two nearest merge. Built before the objects are drawn (the Frame constants carry
-    // them: lava_n = count, glow, haze height, 0; lava_box = lo.x, lo.z, hi.x, hi.z; lava_top = top y).
+    // them: lava_n = count, glow, 0, 0; lava_box = lo.x, lo.z, hi.x, hi.z; lava_top = top y).
     struct FlBox { float lo[3], hi[3]; };
     FlBox fl_boxes[16];
     unsigned fl_box_n = 0;
@@ -205,8 +175,7 @@
         return false;
     }
     void fluid_build_boxes(const GuestRam& ram, const SceneFrame& f, const ViewState& v) {
-        static const bool haze_disabled = [] { const char* e = std::getenv("GDL_SCENE_FLUID_HAZE"); return e && e[0] == '0'; }();   // test switch
-        if (!water_on || water_level < 2 || haze_disabled) return;
+        if (!water_on || water_level < 2) return;
         struct Cell { float lo[3], hi[3]; };
         std::unordered_map<uint64_t, Cell> cells;
         for (auto index : f.draw_order) {
@@ -301,64 +270,21 @@
     }
     void fluid_fill_frame(FrameCB& fc) {
         ocean_sky_colours(fluid_realm, fc.ocean_h, fc.ocean_z);
-        fluid_fill_wake(fc);
         fc.lava_n[0] = static_cast<float>(fl_box_n);
         fc.lava_n[1] = (!rt_frame && water_level >= 2) ? 1.0f : 0.0f;         // glow thrown on the surroundings (ray-traced frames have the emission of the lava itself)
-        fc.lava_n[2] = 5.0f;                                                   // height of the hot air
+        fc.lava_n[2] = 0.0f;
         for (unsigned k = 0; k < fl_box_n; ++k) {
             fc.lava_box[k][0] = fl_boxes[k].lo[0]; fc.lava_box[k][1] = fl_boxes[k].lo[2]; fc.lava_box[k][2] = fl_boxes[k].hi[0]; fc.lava_box[k][3] = fl_boxes[k].hi[2];
             fc.lava_top[k >> 2][k & 3] = fl_boxes[k].hi[1];
         }
     }
-    uint32_t heat_haze_runs = 0;
-    void flush_heat_haze(const D3D12_CPU_DESCRIPTOR_HANDLE* targets, const D3D12_CPU_DESCRIPTOR_HANDLE& dsv, bool fog_on) {
-        if (!fl_box_n || !water_on || !pso_water_resolve) return;
-        if (rt_frame && !rt_applied) return;
-        ++heat_haze_runs; ++stats.haze_runs; stats.haze_boxes = fl_box_n;
-        copy_destination();
-        {
-            D3D12_RESOURCE_BARRIER b[2] = {transition(depth.get(), D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_COPY_SOURCE),
-                                           transition(water_depth.get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST)};
-            cmd->ResourceBarrier(2, b);
-            cmd->CopyResource(water_depth.get(), depth.get());
-            std::swap(b[0].Transition.StateBefore, b[0].Transition.StateAfter);
-            std::swap(b[1].Transition.StateBefore, b[1].Transition.StateAfter);
-            cmd->ResourceBarrier(2, b);
-        }
-        const D3D12_RESOURCE_STATES readable = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-        D3D12_RESOURCE_BARRIER b[3] = {transition(water_base.get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
-                                       transition(water_surf.get(), D3D12_RESOURCE_STATE_RENDER_TARGET, readable),
-                                       transition(water_geo.get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)};
-        cmd->ResourceBarrier(3, b);
-        const D3D12_CPU_DESCRIPTOR_HANDLE c = rtv(0);
-        cmd->OMSetRenderTargets(1, &c, FALSE, nullptr);
-        ID3D12PipelineState* const saved_override = override_pso;
-        override_pso = pso_water_resolve.get();
-        {
-            DrawCB cb{};
-            cb.relief[0] = static_cast<float>(water_level);
-            cb.relief[2] = 1.0f;                                   // heat haze mode of the resolve shader
-            Tex base_tex, surf_tex;
-            base_tex.valid = true; base_tex.srv = kSrvWaterBase; base_tex.mat_srv = kSrvWaterBlock;
-            surf_tex.valid = true; surf_tex.srv = kSrvWaterSurf;
-            DrawState state;
-            state.fog = true;
-            if (submit(state, cb, &base_tex, &surf_tex, false, fog_on)) {
-                bound_vb = -1;
-                cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-                cmd->DrawInstanced(3, 1, 0, 0);
-            }
-        }
-        override_pso = saved_override;
-        for (auto& x : b) std::swap(x.Transition.StateBefore, x.Transition.StateAfter);
-        cmd->ResourceBarrier(3, b);
-        cmd->OMSetRenderTargets(n_targets, targets, FALSE, &dsv);
-        refraction_copy_at = ~0u;
-    }
-
     // a texture the game itself names as water (WATER, RIVER*, LAKE*, MURKY*, *_SEA*, WHITECAPS; S1_MARSH is the marsh ground, not water): the pack and the hash
     // list know most of them, but not all (the town's WATER is in neither); cached per texture id
     std::unordered_map<uint32_t, uint8_t> fluid_water_names;
+    // the texture flush (a new level): every per-texture-id verdict above belongs to the textures that are going
+    void fluid_forget_textures() {
+        fluid_water_names.clear(); fluid_goo_names.clear(); fluid_sticky.clear(); lava_checked.clear();
+    }
     bool fluid_named_water(const GuestRam& ram, uint32_t tid) {
         if (tid == kNoTexture || !tsrc) return false;
         auto it = fluid_water_names.find(tid);
@@ -368,6 +294,7 @@
             const bool water = n != "?" && (n.find("WATER") != std::string::npos || n.find("RIVER") != std::string::npos || n.find("LAKE") != std::string::npos ||
                                             n.find("MURKY") != std::string::npos || n.find("_SEA") != std::string::npos ||
                                             n.find("WHITECAPS") != std::string::npos);
+            if (audit_name_unknown) return false;        // the slot's names are not readable yet: ask again later, do not keep "not water"
             it = fluid_water_names.emplace(tid, water ? 1 : 0).first;
         }
         return it->second != 0;

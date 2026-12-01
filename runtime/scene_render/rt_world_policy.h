@@ -52,7 +52,7 @@ struct Region {
     float sweep_min = 0.0f, sweep_k = 6.0f;             // a caster shadows ground within about sweep_min + sweep_k * its radius (small props: short)
 };
 
-// The direction toward the key light exactly as RtLighting::fill_constants derives it (the C-path convention, turned to come
+// The direction toward the key light exactly as RtLighting::fill_constants derives it (the world light rotated into the view, turned to come
 // from above, at least 35 degrees above the horizon). view_matrix: world -> view (Mat34: 3x3 rows then translation).
 inline void key_light_view(const float light_vec[3], const gdl::scene::Mat34& view_matrix, const float cam_y_world[3], float out[3]) {
     const auto norm = [](float* v) { const float l = std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]); if (l > 1e-12f) { v[0] /= l; v[1] /= l; v[2] /= l; } };
@@ -61,7 +61,8 @@ inline void key_light_view(const float light_vec[3], const gdl::scene::Mat34& vi
     const float sgn = cam_y_world[ax] >= 0 ? 1.0f : -1.0f;
     float up[3] = {view_matrix[ax * 3 + 0] * sgn, view_matrix[ax * 3 + 1] * sgn, view_matrix[ax * 3 + 2] * sgn};
     norm(up);
-    float ld[3] = {light_vec[0], light_vec[1], -light_vec[2]};
+    float ld[3];   // world direction of the game's directional light, rotated into the view (world-fixed shadows)
+    for (int r = 0; r < 3; ++r) ld[r] = view_matrix[0 * 3 + r] * light_vec[0] + view_matrix[1 * 3 + r] * light_vec[1] + view_matrix[2 * 3 + r] * light_vec[2];
     norm(ld);
     if (!(std::fabs(ld[0]) + std::fabs(ld[1]) + std::fabs(ld[2]) > 0.5f)) { ld[0] = up[0]; ld[1] = up[1]; ld[2] = up[2]; }
     float e = ld[0] * up[0] + ld[1] * up[1] + ld[2] * up[2];

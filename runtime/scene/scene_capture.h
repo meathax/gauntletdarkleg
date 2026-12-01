@@ -138,6 +138,17 @@ struct SceneObject {
     uint8_t uv_anim_slot = 0;      // node +0x2E, used when flag 0x10000000 is set
     uint8_t has_scale = 0;         // node flag 0x8
     uint8_t limb_piece = 0;        // port-side: 0 = whole mesh; a dismembered piece (scene_limbs.h limb_piece_code)
+    // Keyframe meshes (port-side). GDL creatures animate as flipbooks: the node switches to the next object of its
+    // model (one whole-body mesh per key) every one or two logic frames. key_prev_lodrec is the LOD record drawn before
+    // the last switch, key_age the captures since that switch, key_period the captures the previous key was held
+    // (1..2; 0 = no switch seen while the node was drawn continuously). SceneInterpolator turns them into a morph.
+    uint8_t key_age = 0;
+    uint8_t key_period = 0;
+    uint32_t key_prev_lodrec = 0;
+    // Set by SceneInterpolator only: draw the mesh with its vertex positions and normals blended towards the
+    // same-topology mesh of morph_lodrec by morph_w (0 = as it is). Renderers that cannot blend ignore it.
+    uint32_t morph_lodrec = 0;
+    float morph_w = 0;
     uint16_t depth = 0;            // tree depth
     int16_t alpha_list = -1;       // index into SceneFrame::alpha_entries of the entry the game stored, or -1
     float radius = 0;              // object record +4
@@ -330,7 +341,8 @@ public:
     uint64_t serial() const { return serial_; }
 
 private:
-    struct Track { uint32_t node, obj_id, generation, parent; uint64_t last_drawn; float pos[3]; };
+    struct Track { uint32_t node, obj_id, generation, parent; uint64_t last_drawn; float pos[3];
+                   uint32_t key_lodrec, key_prev_lodrec; uint64_t key_changed; uint8_t key_period; };
     static constexpr uint32_t kTrackSize = 16384;   // power of two; the node pool is far smaller
     std::vector<Track> track_;
     uint32_t tracked_ = 0;

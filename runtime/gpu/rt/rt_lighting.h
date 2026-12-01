@@ -127,6 +127,12 @@ struct Params {
     // gi_level must carry the same tier (the renderer sets both). pt_adaptive scales the sample budget by the GPU time.
     int pt_level = 0;
     bool pt_adaptive = false;
+    // Bounce lighting controls (docs/raytracing.md): bounce_quality 0..3 scales the bounce ray budget and cache update
+    // rate (0 = no bounce rays, 3 = the tier's own budget); bounce_depth 1..4 is the path-tracing indirect bounce count;
+    // translucent_shadows 0..2 makes blended objects partial shadow occluders instead of letting all light through.
+    int bounce_quality = 3;
+    int bounce_depth = 2;
+    int translucent_shadows = 0;
     // Shadowed lights: the brightest dynamic lights of each pixel (torches, spells, lava, effect lights) shaded exactly with their
     // own shadow ray every frame, so each of them casts its own shadow at once; the remaining lights share one sampled ray.
     // 1..16 (kMaxShadowLights); more costs one shadow ray per pixel each.
@@ -593,6 +599,7 @@ private:
         float c2w[3][4];    // camera (view) -> world rows
         float w2v[3][4];    // world -> camera (view) rows
         float pt3[4];       // composite knee of the emitted light, bounce damping of the lights in the cache, crowd easing
+        float pt4[4];       // bounce quality 0..3, bounce depth 1..4, translucent shadows level 0..2, reserved
     };
     struct PtLight { float pos_range[4], color_intensity[4], radius[4]; };      // t4: position + range, colour + intensity, emitter radius
     static_assert(sizeof(PtLight) == 48);
@@ -857,9 +864,12 @@ private:
         const float sgn = p.cam_y_world[ax] >= 0 ? 1.0f : -1.0f;
         float up[3] = {p.view_rot[0 * 3 + ax] * sgn, p.view_rot[1 * 3 + ax] * sgn, p.view_rot[2 * 3 + ax] * sgn};
         norm3(up);
-        // direction towards the light: the C-path shading convention (dot(r, (x, y, -z))), turned to come from above,
+        // direction towards the light: the game light (a world direction, see below), turned to come from above,
         // and kept at least 35 degrees above the horizon so that shadows fall on the ground near their casters
-        float ld[3] = {p.light_vec[0], p.light_vec[1], -p.light_vec[2]};
+        // the game's directional light is never taken through the view (MBLightsToView skips directional lights), so its
+        // vector is a world direction: rotate it into the view so that shadows stay fixed in the world as the camera moves
+        float ld[3];
+        for (int r = 0; r < 3; ++r) ld[r] = p.view_rot[r * 3 + 0] * p.light_vec[0] + p.view_rot[r * 3 + 1] * p.light_vec[1] + p.view_rot[r * 3 + 2] * p.light_vec[2];
         norm3(ld);
         if (!(std::fabs(ld[0]) + std::fabs(ld[1]) + std::fabs(ld[2]) > 0.5f)) { ld[0] = up[0]; ld[1] = up[1]; ld[2] = up[2]; }
         float e = ld[0] * up[0] + ld[1] * up[1] + ld[2] * up[2];
@@ -965,7 +975,9 @@ private:
         cb.emit[3] = interleave ? 1.0f : 0.0f;
         cb.u5[0] = slot(kRawDl); cb.u5[1] = slot(kRawGe);
         cb.u5[2] = slot(prv == 0 ? kHistDl0 : kHistDl1); cb.u5[3] = slot(cur == 0 ? kHistDl0 : kHistDl1);
-        cb.u6[0] = slot(p.external_denoiser ? kRawDl : kFiltDlA);
+        // The a-trous chain filters the emitted light in its first two passes only (pass_flags bit 1): with three passes
+        // (above Low) the result is FiltDlB, with two (Low) FiltDlA. The third pass no longer copies it to FiltDlA.
+        cb.u6[0] = slot(p.external_denoiser ? kRawDl : (p.level <= kLow ? kFiltDlA : kFiltDlB));
         cb.u6[1] = static_cast<uint32_t>(shadow_lights_);               // brightest lights shaded exactly, one shadow ray each
         cb.u6[2] = slot(kRawGe); cb.u6[3] = p.external_denoiser ? 1u : 0u;
         cb.u7[0] = slot(prv == 0 ? kHistGe0 : kHistGe1); cb.u7[1] = slot(cur == 0 ? kHistGe0 : kHistGe1);
@@ -975,6 +987,16 @@ private:
         fill_path_tracing(cb, p, pt);
         cb.pt3[0] = pt > 0 ? pt_env("GDL_SCENE_PT_KNEE", kPtKnee) : pt_env("GDL_SCENE_LIGHT_KNEE", kLightKnee);   // composite knee
         cb.pt3[2] = pt_env("GDL_SCENE_PT_CROWD", kLightCrowd);                                                      // all tiers
+        // Bounce lighting quality: scale the bounce ray budget of RTGI and path tracing (low = 1 ray, medium = 2,
+        // off = none: direct light and shadows only). Depth and translucent shadows travel in pt4.
+        const int bq = std::clamp(p.bounce_quality, 0, 3);
+        if (bq == 0) cb.counts[1] = 0.0f;
+        else if (bq == 1) cb.counts[1] = std::min(cb.counts[1], 1.0f);
+        else if (bq == 2) cb.counts[1] = std::min(cb.counts[1], 2.0f);
+        cb.pt4[0] = static_cast<float>(bq);
+        cb.pt4[1] = static_cast<float>(std::clamp(p.bounce_depth, 1, 4));
+        cb.pt4[2] = static_cast<float>(std::clamp(p.translucent_shadows, 0, 2));
+        cb.pt4[3] = 0.0f;
         history_ok_ = true;
     }
 
@@ -993,8 +1015,11 @@ private:
         static const float cand[4] = {0, 8, 12, 16}, rays[4] = {0, 2, 4, 8};
         static const uint32_t updates[4] = {0, 8192, 24576, 65536}, masks[4] = {0, (1u << 16) - 1, (1u << 17) - 1, (1u << 18) - 1};
         const float budget = pt_budget_;
+        const int bq = std::clamp(p.bounce_quality, 0, 3);
+        const float bq_ray = bq == 0 ? 0.0f : bq == 1 ? 0.25f : bq == 2 ? 0.5f : 1.0f;   // bounce quality: cache rays
+        const float bq_upd = bq == 0 ? 0.35f : bq == 1 ? 0.5f : bq == 2 ? 0.75f : 1.0f;  // and cache update rate
         cb.pt0[0] = static_cast<float>(pt); cb.pt0[1] = budget; cb.pt0[2] = pt_cell_; cb.pt0[3] = static_cast<float>(frame_ & 0xFFFFFF);
-        cb.pt1[0] = std::max(4.0f, std::round(cand[pt] * budget)); cb.pt1[1] = rays[pt];
+        cb.pt1[0] = std::max(4.0f, std::round(cand[pt] * budget)); cb.pt1[1] = std::max(1.0f, std::round(rays[pt] * bq_ray));
         cb.pt1[2] = pt_env("GDL_SCENE_PT_GIDAMP", 0.35f);          // game-lit radiance bounce through the cache: small, the light maps already hold the baked bounce
         cb.pt3[1] = 0.62f;                                          // bounce damping of the transported light (albedo per bounce < 1)
         const uint32_t n = std::min<uint32_t>(p.light_count, kMaxLights);
@@ -1004,7 +1029,7 @@ private:
         cb.pt2[2] = pt >= kPtMedium ? 1.0f : 0.9f; cb.pt2[3] = 8.0f;
         cb.pu0[0] = first_ + kCacheSlot; cb.pu0[1] = first_ + kGridSlot; cb.pu0[2] = masks[pt]; cb.pu0[3] = 0;
         cb.pu1[0] = kGridX; cb.pu1[1] = kGridY; cb.pu1[2] = kGridZ;
-        cb.pu1[3] = std::max(1024u, static_cast<uint32_t>(updates[pt] * budget) & ~63u);
+        cb.pu1[3] = std::max(1024u, static_cast<uint32_t>(updates[pt] * budget * bq_upd) & ~63u);
         for (int r = 0; r < 3; ++r) {
             cb.c2w[r][0] = p.cam_to_world[r]; cb.c2w[r][1] = p.cam_to_world[3 + r]; cb.c2w[r][2] = p.cam_to_world[6 + r]; cb.c2w[r][3] = p.cam_to_world[9 + r];
             cb.w2v[r][0] = p.world_to_view[r]; cb.w2v[r][1] = p.world_to_view[3 + r]; cb.w2v[r][2] = p.world_to_view[6 + r]; cb.w2v[r][3] = p.world_to_view[9 + r];

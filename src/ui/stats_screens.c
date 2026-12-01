@@ -387,6 +387,12 @@ static int32_t message_spacing(void)
     return 0;
 }
 
+static float continue_text_scale(int32_t message)
+{
+    int32_t width = TextMessageWidth(message, -1, 1.0f);
+    return width > 400 ? 448.0f / (float)width : 1.12f;
+}
+
 /* 0x80017D44  The continue text with the seconds left (not below 0):
  * "press start" when the game is on free play or a player has a credit,
  * otherwise the coins still missing for the best player (message 0xA9 when
@@ -422,8 +428,12 @@ void ContinueDrawText(void)
             nargs = 1;
         }
     }
+    const float scale = continue_text_scale(msg);
     frame_args(frame, 0x18, nargs, args);
+    const float previous_scale = GVAR(float, G_TEXT_SCALE);
+    GVAR(float, G_TEXT_SCALE) = scale;
     DrawStringTextMLines(-0x100, 0x10A0, spacing, 1, 0x160C03u, msg);
+    GVAR(float, G_TEXT_SCALE) = previous_scale;
     gdl_guest_frame_release();
 }
 
@@ -434,21 +444,24 @@ void ContinueStart(void)
 {
     GDL_SAVED_OWN(0x00030000u); /* raw SW/LW: s0 s1 (saved_width_own.py) */
     int32_t spacing = message_spacing();
-    uint32_t best = (uint32_t)CreditsMax();
-    int32_t msg, width, height;
+    int32_t width = 0, height = 0;
     gaddr box;
 
     I32(G_GAME_STATE) = 0x4013;
     I32(G_PAUSED) = 0;
     ContinueTimerReset();
-    if (call0(FN_IOASIC_COIN_MODE) == 0)
-        msg = MSG_CONTINUE_START;
-    else if (CreditsWhole(best) != 0)
-        msg = MSG_CONTINUE_START;
-    else
-        msg = MSG_CONTINUE_COINS;
-    width = TextMessageWidth(msg, -1, 1.0f) + 0x40;
-    height = TextMessageHeight(msg, -1, spacing, 1.0f) + 0x10;
+    /* Reserve the widest localized prompt up front. Credits can change during the countdown. */
+    for (int32_t msg = MSG_CONTINUE_COINS; msg <= MSG_CONTINUE_START; ++msg) {
+        if (msg == MSG_CONTINUE_N_COINS && I32(G_TEXT_LANGUAGE) == 1)
+            continue;
+        const float scale = continue_text_scale(msg);
+        const int32_t w = TextMessageWidth(msg, -1, scale);
+        const int32_t h = TextMessageHeight(msg, -1, spacing, scale);
+        if (w > width) width = w;
+        if (h > height) height = h;
+    }
+    width += 0x40;
+    height += 0x18;
     box = MBAddBlitByName(STR_TEXTSCROLL, (int16_t)(0x100 - width / 2), 0x180 - (0xA0 - height / 2));
     BLIT(box)->width = (int16_t)width;
     BLIT(box)->height = (int16_t)height;

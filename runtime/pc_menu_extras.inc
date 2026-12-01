@@ -111,9 +111,9 @@
         profile_name.fill(0);std::snprintf(profile_name.data(),profile_name.size(),"%s",initial.c_str());
     }
     void profile_rows(){
-        section("Profiles");
         const auto store=profile_store();
-        if(!store.available()){note("Profiles are kept beside the settings file; this session has none.",ui::palette().tertiary);return;}
+        if(!store.available())return;   // no settings file in this session: no section at all
+        section("Profiles");
         if(!profiles_listed)refresh_profiles();
         if(ImGui::GetTime()-matched_at>1.0){matched_profile=matching_profile();matched_at=ImGui::GetTime();}
         if(profile_target.empty()&&!matched_profile.empty())profile_target=matched_profile;

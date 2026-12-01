@@ -68,6 +68,18 @@ inline const std::vector<GraphicsOption> &graphics_options() {
          "Samples torches, lava, runes and spells as soft area lights with world-space bounce lighting. Overrides global illumination.",
          &PcSettings::path_tracing,R,L,
          {{"off","Off",C::None},{"low","Low",C::Medium},{"medium","Medium",C::High},{"high","High",C::High}}},
+        {"bounce_quality","lighting","Bounce lighting quality",
+         "Performance of ray-traced bounce light: how many bounce rays are cast and how fast the light cache updates. Off keeps direct light only.",
+         &PcSettings::bounce_quality,R,L,
+         {{"off","Off",C::None},{"low","Low",C::Low},{"medium","Medium",C::Medium},{"high","High",C::High}},"high"},
+        {"bounce_depth","lighting","Bounce depth",
+         "How many indirect bounces the path-traced light carries. More bounces light the scene more fully and cost more rays.",
+         &PcSettings::bounce_depth,R,L,
+         {{"1","1",C::Low},{"2","2",C::Medium},{"3","3",C::High},{"4","4",C::High}},"2"},
+        {"translucent_shadows","lighting","Translucent shadows",
+         "Water, glass and smoke cards cast partial shadows with their own transmittance instead of letting all light through.",
+         &PcSettings::translucent_shadows,R,L,
+         {{"off","Off",C::None},{"low","Subtle",C::Low},{"high","Deep",C::Low}}},
         {"volumetric_lighting","lighting","Volumetric fog",
          "Light shafts, torch halos and lava glow scattering through dungeon haze. Automatically enables ray-traced lighting if needed.",
          &PcSettings::volumetric_lighting,R,L,
@@ -150,13 +162,17 @@ inline const std::vector<GraphicsOption> &graphics_options() {
          "Dying enemies (never bosses) break into their real body parts, thrown by the blow and landing on the floor.",
          &PcSettings::dismemberment,S,L,
          {{"off","Off",C::None},{"on","On",C::Low}}},
+        {"living_slimes","effects","Living slimes",
+         "Floor slimes become wet, glowing goo with a glossy trail and a puddle when they die; acid pools get the same goo.",
+         &PcSettings::living_slimes,S,L,
+         {{"off","Off",C::None},{"on","On",C::Low}},"on"},   // measured about 0.01-0.1 ms at 1080p (scene_slime.inl)
+        {"slime_generators","effects","Slime generators",
+         "Slime generators become bubbling goo bowls and nests that breathe and pulse before a spawn and leave goo when broken.",
+         &PcSettings::slime_generators,S,L,
+         {{"off","Off",C::None},{"on","On",C::Low}},"on"},
         {"summoning_effects","effects","Summoning effects",
          "Enemy generators glow and draw in embers as spawns charge, with a burst of light when creatures materialise.",
          &PcSettings::summoning_effects,S,L,
-         {{"off","Off",C::None},{"on","On",C::Low}}},
-        {"living_dungeons","effects","Living dungeon",
-         "Ambient embers, dust motes, spores and wisps drifting through the air of each realm.",
-         &PcSettings::living_dungeons,S,L,
          {{"off","Off",C::None},{"on","On",C::Low}}},
         {"keep_hero_weapon","effects","Hero weapon with power-ups",
          "Keeps your hero's primary weapon visible alongside active weapon power-ups.",
@@ -205,7 +221,7 @@ inline const OptionChoice &graphics_choice(const GraphicsOption &option,const st
 // smoke, new decals and remains, power-up weapons) or outside play (depth of field), so the menu does not claim a preview.
 inline bool graphics_previews_paused(const GraphicsOption &option) {
     static const char *const in_play[]={"motion_blur","scene_depth_of_field","title_cinematic_camera","damage_reactions","death_spectacle","dismemberment","summoning_effects",
-        "living_dungeons","keep_hero_weapon","gpu_fx","decals","gore","special_fx","special_fx_flash","special_fx_distortion","reduced_motion"};
+        "keep_hero_weapon","gpu_fx","decals","gore","special_fx","special_fx_flash","special_fx_distortion","reduced_motion"};
     if(option.apply!=OptionApply::Live)return false;
     for(const char *key:in_play)if(std::strcmp(option.key,key)==0)return false;
     return true;

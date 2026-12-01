@@ -1,8 +1,6 @@
 #pragma once
-// Achievement pop-up: a carved obsidian slab with cut corners, a tier-metal rim and diamond studs that slides in at
-// the top-right, clear of GDL's bottom HUD band, the top-centre party pop-ups and the boss bars. A tier medallion
-// stamps into its recess with a shockwave and turning light rays, embers rise, a gold shimmer sweeps across, the
-// tier and points sit in a pointed tag and an ember line burns down the time left before it slides away.
+// Achievement pop-up with slate, a steel bevel and tier-coloured inlays. A medallion stamps into its recess,
+// the tier and points sit in a pointed tag, and a line burns down the time left before the card slides away.
 // Unlocks queue and show one at a time. Drawn on the foreground list (over the game, menus and host screens).
 // Header-only; also provides the medallion used by the Achievements screen.
 #include "achievements/achievements.h"
@@ -84,8 +82,11 @@ inline float ease_out_back(float t) {
     return 1.0f + (c + 1.0f) * u * u * u + c * u * u;
 }
 inline void set_alpha(ImDrawList *list, int first, float alpha) {
-    const ImU32 a = ImU32(std::clamp(int(255 * alpha), 0, 255)) << IM_COL32_A_SHIFT;
-    for (int v = first; v < list->VtxBuffer.Size; ++v) list->VtxBuffer[v].col = (list->VtxBuffer[v].col & ~IM_COL32_A_MASK) | a;
+    for (int v = first; v < list->VtxBuffer.Size; ++v) {
+        ImU32 &colour = list->VtxBuffer[v].col;
+        const ImU32 a = ImU32(float(colour >> IM_COL32_A_SHIFT) * alpha);
+        colour = (colour & ~IM_COL32_A_MASK) | (a << IM_COL32_A_SHIFT);
+    }
 }
 // Card outline: a rectangle with cut (chamfered) corners, like a carved slab.
 inline void slab_path(ImDrawList *list, ImVec2 a, ImVec2 b, float c) {
@@ -117,15 +118,13 @@ inline void spaced_text(ImDrawList *list, ImFont *f, float size, ImVec2 at, ImU3
 
 // Where the card goes: the top-right corner. GDL's own HUD is the full-width band across the bottom of the screen
 // (player panels + credits panel, the lowest ~21% of the picture), the multiplayer pop-ups take the top centre
-// (600 px wide at 1x) and the boss bar runs along the top of the 4:3 picture from its left edge to ~78% of its
-// width (measured on the Lich fight: 4:3 x 21..398 of 512, top ~11% of the height), so the card keeps right of all
-// of them. In a narrow window (no room beside the boss bar) it drops just below the boss-bar zone, still
-// right-aligned and far above the HUD band. The top-left corner is left to the stats overlay.
+// (600 px wide at 1x). Allow for a boss bar extending to 85% of the viewport, including its right emblem,
+// and for wider presentation modes that stretch the HUD. Where there is no room beside it, the card
+// drops below the boss-bar zone, right-aligned and above the HUD band. The top-left stays clear for the stats overlay.
 inline ImRect placement(ImVec2 view_pos, ImVec2 view_size, float s, float h) {
     const float margin = std::round(24 * s), want_w = std::round(600 * s);
-    const float frame_w = std::min(view_size.x, view_size.y * 4.0f / 3.0f);
     const float cx = view_pos.x + view_size.x * 0.5f;
-    const float guard = std::max(300.0f * s, frame_w * (398.0f / 512.0f - 0.5f)) + std::round(26 * s);
+    const float guard = std::max(300.0f * s, view_size.x * 0.35f) + std::round(26 * s);
     const float right = view_pos.x + view_size.x - margin;
     float w = std::min(want_w, right - (cx + guard)), y = view_pos.y + margin;
     if (w < std::round(420 * s)) {
@@ -174,9 +173,9 @@ inline void draw(ImDrawList *list, ImVec2 view_pos, ImVec2 view_size, float ui_s
             if (best == std::string::npos || (line_count == 2 && best != text.size())) {
                 std::string rest = text.substr(at);
                 if (!fits(rest)) {
-                    while (rest.size() > 3 && !fits(rest + "â¦")) rest.pop_back();
+                    while (rest.size() > 3 && !fits(rest + "Ã¢Â€Â¦")) rest.pop_back();
                     while (!rest.empty() && (rest.back() == ' ' || rest.back() == ',')) rest.pop_back();
-                    rest += "â¦";
+                    rest += "Ã¢Â€Â¦";
                 }
                 lines[line_count++] = rest;
                 break;
@@ -192,66 +191,36 @@ inline void draw(ImDrawList *list, ImVec2 view_pos, ImVec2 view_size, float ui_s
     const float mid = (a.y + b.y) * 0.5f;
     const ImU32 tier = tier_colour(d->tier);
     const float land = std::clamp(1.0f - std::fabs(age - 620.0f) / 420.0f, 0.0f, 1.0f);   // arrival flash
-    const float breathe = 0.5f + 0.5f * std::sin(age * 0.0042f);
-
-    // Drop shadow and a tier-coloured aura that flares as the card lands.
+    const ImU32 steel = IM_COL32(150, 162, 173, 255);
+    const ImU32 shadow = IM_COL32(7, 8, 12, 255);
+    const ImU32 gold = IM_COL32(225, 199, 145, 255);
     for (int i = 4; i >= 1; --i) {
         const float g = float(i) * 3.5f * s;
         slab_path(list, ImVec2(a.x - g * 0.4f, a.y + g * 0.5f), ImVec2(b.x + g * 0.4f, b.y + g * 1.2f), cut + g);
         list->PathFillConvex(IM_COL32(0, 0, 0, int(40 * alpha)));
     }
-    for (int i = 5; i >= 1; --i) {
-        const float g = float(i) * 2.6f * s;
-        slab_path(list, ImVec2(a.x - g, a.y - g), ImVec2(b.x + g, b.y + g), cut + g * 0.6f);
-        list->PathStroke(scaled(tier, 1.0f, alpha * (0.05f + 0.10f * land + 0.025f * breathe) * float(6 - i) / 5.0f), 2.6f * s, ImDrawFlags_Closed);
-    }
 
-    // Obsidian body: warm black at the top to near-black, with a blood-red ember glow behind the medallion.
-    {
-        const int first = list->VtxBuffer.Size;
-        slab_path(list, a, b, cut);
-        list->PathFillConvex(IM_COL32_WHITE);
-        ImGui::ShadeVertsLinearColorGradientKeepAlpha(list, first, list->VtxBuffer.Size, a, ImVec2(a.x, b.y),
-                                                      IM_COL32(40, 22, 28, 255), IM_COL32(9, 6, 9, 255));
-        set_alpha(list, first, 0.98f * alpha);
-    }
     const ImVec2 mc(std::round(a.x + cut + std::round(10 * s) + mr), std::round(mid));
-    list->PushClipRect(a + ImVec2(2 * s, 2 * s), b - ImVec2(2 * s, 2 * s), true);
-    list->AddRectFilledMultiColor(a, ImVec2(a.x + width * 0.55f, b.y), IM_COL32(120, 16, 22, int(70 * alpha)), IM_COL32(0, 0, 0, 0),
-                                  IM_COL32(0, 0, 0, 0), IM_COL32(120, 16, 22, int(70 * alpha)));
-    for (int i = 6; i >= 1; --i)
-        list->AddCircleFilled(mc, mr * (1.0f + 0.32f * float(i)), scaled(tier, 1.0f, alpha * (0.035f + 0.03f * land)), 48);
-    // Slowly turning holy-light rays behind the medallion, brightest on arrival.
-    {
-        const float rot = age * 0.00035f, ray_len = height * 1.25f;
-        const float ray_a = alpha * (0.07f + 0.20f * land + 0.03f * breathe);
-        for (int i = 0; i < 14; ++i) {
-            const float ang = rot + float(i) * 0.4487989f, hw = 0.075f;
-            list->AddTriangleFilled(mc, ImVec2(mc.x + std::cos(ang - hw) * ray_len, mc.y + std::sin(ang - hw) * ray_len),
-                                    ImVec2(mc.x + std::cos(ang + hw) * ray_len, mc.y + std::sin(ang + hw) * ray_len),
-                                    scaled(tier, 1.1f, ray_a * ((i & 1) ? 0.55f : 1.0f)));
-        }
+    const ImVec2 inset(4 * s, 4 * s);
+    const int surface = list->VtxBuffer.Size;
+    slab_path(list, a, b, cut);
+    list->PathFillConvex(IM_COL32_WHITE);
+    ImGui::ShadeVertsLinearColorGradientKeepAlpha(list, surface, list->VtxBuffer.Size, a, b,
+                                                   IM_COL32(49, 54, 67, 255), IM_COL32(15, 17, 25, 255));
+    set_alpha(list, surface, 0.98f * alpha);
+    list->PushClipRect(a + inset, b - inset, true);
+
+    // Fine slate grains, confined to the inset face.
+    for (std::uint32_t i = 0; i < 280; ++i) {
+        const float x = a.x + cut + (width - 2 * cut) * hash01(i * 3 + 1);
+        const float y = a.y + inset.y + (height - 2 * inset.y) * hash01(i * 3 + 2);
+        const float length = (1 + 5 * hash01(i * 3 + 3)) * s;
+        list->AddLine(ImVec2(x, y), ImVec2(x + length, y - length * 0.25f),
+                      scaled(i & 1 ? steel : shadow, 1.0f, alpha * (i & 1 ? 0.13f : 0.30f)));
     }
-    // Faint carved tracery: a row of pointed gothic arches along the lower edge.
-    {
-        const float arch_w = std::round(26 * s), arch_h = std::round(22 * s), base = b.y - std::round(5 * s);
-        const ImU32 ink = IM_COL32(255, 220, 190, int(12 * alpha));
-        for (float x = a.x + width * 0.42f; x + arch_w < b.x - cut; x += arch_w) {
-            list->PathLineTo(ImVec2(x, base));
-            list->PathBezierQuadraticCurveTo(ImVec2(x, base - arch_h * 0.7f), ImVec2(x + arch_w * 0.5f, base - arch_h), 8);
-            list->PathBezierQuadraticCurveTo(ImVec2(x + arch_w, base - arch_h * 0.7f), ImVec2(x + arch_w, base), 8);
-            list->PathStroke(ink, std::max(1.0f, s));
-        }
-    }
-    // Gold shimmer sweeping diagonally across once the card has settled.
-    const float sweep = (age - 760.0f) / 1000.0f;
-    if (sweep > 0.0f && sweep < 1.0f) {
-        const float x = a.x - height + (width + 2 * height) * sweep, skew = height * 0.45f;
-        for (int k = 0; k < 6; ++k) {
-            const float w1 = float(k + 1) * 9 * s, f = 1.0f - float(k) / 6.0f;
-            const ImU32 c = IM_COL32(255, 226, 160, int(40 * f * alpha));
-            list->AddQuadFilled(ImVec2(x - w1 + skew, a.y), ImVec2(x + w1 + skew, a.y), ImVec2(x + w1 - skew, b.y), ImVec2(x - w1 - skew, b.y), c);
-        }
+    for (int i = 5; i >= 1; --i) {
+        list->AddCircleFilled(mc, mr * (1.0f + 0.20f * float(i)),
+                              scaled(tier, 1.0f, alpha * (0.025f + 0.035f * land)), 48);
     }
     // Time-left ember line along the bottom edge.
     {
@@ -263,22 +232,27 @@ inline void draw(ImDrawList *list, ImVec2 view_pos, ImVec2 view_size, float ui_s
     }
     list->PopClipRect();
 
-    // Frame: black bevel, tier-metal rim, inner pewter line, diamond studs on the cut corners, a spiked crest.
+    // Polished bevel and pointed corner engraving echo the gameplay panel rail.
     slab_path(list, a, b, cut);
-    list->PathStroke(IM_COL32(0, 0, 0, int(230 * alpha)), std::max(2.0f, 3.5f * s), ImDrawFlags_Closed);
+    list->PathStroke(scaled(shadow, 1.0f, alpha), std::max(2.0f, 5 * s), ImDrawFlags_Closed);
     slab_path(list, a, b, cut);
-    list->PathStroke(scaled(tier, 1.0f, alpha * 0.95f), std::max(1.0f, 1.8f * s), ImDrawFlags_Closed);
-    slab_path(list, a + ImVec2(5 * s, 5 * s), b - ImVec2(5 * s, 5 * s), std::max(1.0f, cut - 3 * s));
-    list->PathStroke(scaled(IM_COL32(150, 132, 128, 255), 1.0f, alpha * 0.45f), std::max(1.0f, s), ImDrawFlags_Closed);
-    {
-        const float o = cut * 0.5f, dr = std::round(5 * s);
-        const ImU32 fill = scaled(tier, 1.0f, alpha), edge = IM_COL32(0, 0, 0, int(200 * alpha));
-        diamond(list, ImVec2(a.x + o, a.y + o), dr, fill, edge); diamond(list, ImVec2(b.x - o, a.y + o), dr, fill, edge);
-        diamond(list, ImVec2(a.x + o, b.y - o), dr, fill, edge); diamond(list, ImVec2(b.x - o, b.y - o), dr, fill, edge);
-        const float cx = std::round((a.x + b.x) * 0.5f);
-        list->AddTriangleFilled(ImVec2(cx - 10 * s, a.y + s), ImVec2(cx, a.y - 10 * s), ImVec2(cx + 10 * s, a.y + s), edge);
-        list->AddTriangleFilled(ImVec2(cx - 6.5f * s, a.y), ImVec2(cx, a.y - 7 * s), ImVec2(cx + 6.5f * s, a.y), fill);
-        diamond(list, ImVec2(cx, a.y + 2 * s), std::round(3.5f * s), fill, edge);
+    list->PathStroke(scaled(steel, 0.88f, alpha), std::max(1.0f, 2.4f * s), ImDrawFlags_Closed);
+    slab_path(list, a + inset, b - inset, std::max(1.0f, cut - 2 * s));
+    list->PathStroke(scaled(steel, 0.63f, alpha), std::max(1.0f, s), ImDrawFlags_Closed);
+    list->AddLine(ImVec2(a.x + cut, a.y), ImVec2(b.x - cut, a.y),
+                  scaled(steel, 1.28f, alpha), std::max(1.0f, s));
+    for (float dx : {-1.0f, 1.0f}) {
+        for (float dy : {-1.0f, 1.0f}) {
+            const ImVec2 corner(dx > 0 ? a.x : b.x, dy > 0 ? a.y : b.y);
+            const ImVec2 stud(corner.x + dx * cut * 0.55f, corner.y + dy * cut * 0.55f);
+            diamond(list, stud, 4.5f * s, scaled(tier, 0.82f, alpha), scaled(shadow, 1.0f, alpha));
+            list->PathLineTo(ImVec2(corner.x + dx * cut * 2.4f, corner.y + dy * 6 * s));
+            list->PathBezierQuadraticCurveTo(ImVec2(corner.x + dx * cut, corner.y + dy * 6 * s),
+                                              ImVec2(stud.x + dx * 5 * s, stud.y + dy * 5 * s), 8);
+            list->PathBezierQuadraticCurveTo(ImVec2(corner.x + dx * 6 * s, corner.y + dy * cut),
+                                              ImVec2(corner.x + dx * 6 * s, corner.y + dy * cut * 2.4f), 8);
+            list->PathStroke(scaled(steel, 0.83f, alpha), std::max(1.0f, s));
+        }
     }
 
     // Medallion set in a dark recess; it stamps down from larger, with a shockwave ring on impact.
@@ -297,22 +271,7 @@ inline void draw(ImDrawList *list, ImVec2 view_pos, ImVec2 view_size, float ui_s
     }
     medallion(list, mc, mr * stamp, d->tier, true, alpha * std::clamp((age - 80.0f) / 240.0f, 0.0f, 1.0f), 0.35f + 0.65f * land);
 
-    // Embers drifting up out of the card for the first few seconds.
-    if (age < 4200.0f) {
-        for (std::uint32_t i = 0; i < 18; ++i) {
-            const float delay = hash01(i * 3 + 1) * 1400.0f + 300.0f, life = 1400.0f + hash01(i * 3 + 2) * 1300.0f;
-            const float e = (age - delay) / life;
-            if (e <= 0.0f || e >= 1.0f) continue;
-            const float x0 = a.x + width * (0.04f + 0.92f * hash01(i * 7 + 5));
-            const float x = x0 + std::sin(e * 6.0f + float(i)) * 8.0f * s, y = b.y - e * (height * 1.15f + 40 * s);
-            const float fade = std::sin(e * 3.14159f) * alpha, rr = (1.2f + 1.6f * hash01(i * 11 + 3)) * s;
-            const ImU32 hot = (i % 3) ? IM_COL32(255, 150, 60, 255) : tier;
-            list->AddCircleFilled(ImVec2(x, y), rr * 2.6f, scaled(hot, 1.0f, fade * 0.18f), 12);
-            list->AddCircleFilled(ImVec2(x, y), rr, scaled(IM_COL32(255, 228, 170, 255), 1.0f, fade * 0.9f), 8);
-        }
-    }
-
-    // Text: header row (gothic, tier colour) with the tier and points tag at its right, a rule, the title in
+    // Text: engraved gold header with the tier and points tag at its right, a rule, the title in
     // Grenze Gotisch, then the description in the menu's serif, wrapped to up to three lines.
     auto shadowed = [&](ImFont *f, float size, ImVec2 at, ImU32 col, const std::string &text) {
         list->AddText(f, size, ImVec2(std::round(at.x + s), std::round(at.y + s * 1.5f)), IM_COL32(0, 0, 0, int(230 * alpha)), text.c_str());
@@ -341,7 +300,7 @@ inline void draw(ImDrawList *list, ImVec2 view_pos, ImVec2 view_size, float ui_s
         shadowed(gothic, psz, ImVec2(cb.x - tip * 0.9f - pt_w, ca.y + (chip_h - psz) * 0.5f - s), scaled(IM_COL32(255, 246, 224, 255), 1.0f, alpha), pts);
     }
     // header
-    shadowed(gothic, hsz, ImVec2(x0, hy), scaled(tier, 1.1f, alpha), "Achievement Unlocked");
+    shadowed(gothic, hsz, ImVec2(x0, hy), scaled(gold, 1.0f, alpha), "Achievement Unlocked");
     {
         const float ry = std::round(hy + hsz + 6 * s), th = std::max(1.0f, std::round(s)), gx = std::round(x0 + text_w * 0.5f);
         const ImU32 on = scaled(tier, 0.9f, alpha * 0.75f), off = scaled(tier, 0.9f, 0.0f);

@@ -37,7 +37,7 @@ METAL = {'25f21b25f70810c9', '67c7fbca011e4310', '8131802f3627339b', 'b2d924f9eb
 TRACE_FAMILY_FRAMES = False
 GUI_DIRS = {'select', 'shop', 'shop_lr', 'hiscore', 'bosstats', 'charbuild', 'bioscreens', 'credits', 'warning',
             'group1', 'group2', 'maps'}
-POWERUP_HUD = {'fefba4de8f742132', '1d95555c1f613d45', 'f8bd1cd0b00bcd89'}
+POWERUP_HUD = {'fefba4de8f742132', '1d95555c1f613d45', '005557139b9c6e2e', 'f8bd1cd0b00bcd89'}
 JAPANESE = {'7172972fe480155d', '91accbbd7616175d', '4aae4f129e58da5d', 'e01901a594e316b5', '8f1f510c5b86c1dd'}
 
 
@@ -56,7 +56,7 @@ def hud_record(r):
         return r['width'] >= 8 and r['height'] >= 8
     if any(d.startswith('/players/') for d in dirs):
         return r['fmt'] == 11 and size in ((128, 64), (128, 16))
-    if r['key'] in POWERUP_HUD:                   # the power-up timer hourglass and its sand (drawn on the 2D layer)
+    if r['key'] in POWERUP_HUD:                   # timed-level hourglass, sand and both stream frames
         return True
     if any(d.startswith('/monsters/') for d in dirs):
         return r['fmt'] == 9 and size == (256, 64)
@@ -414,8 +414,14 @@ def main():
             Image.fromarray(enhance(up, src_of(k)), 'RGBA').save(p)
         return np.asarray(Image.open(p).convert('RGBA'))
 
+    import hd_select_finish
+    import hd_gameplay_finish
+    import hd_gameplay_details
+    import hd_hud_shop_panels
     fam_of = {k: family(rows[k]) for k in set(keys) if family(rows[k])}
     frames = {}
+    finish_select_center = False
+    select_bases = []
     for k in sorted(set(keys)):
         if (a.out / f'{k}.png').exists():
             done.append(k); continue
@@ -463,12 +469,36 @@ def main():
                 out = hd_hud_trace.crisp_alpha(src, out)
         if k == hd_hud_skull_jaw.BAND:                 # select centre band: the repainted skull jaw (whole texture)
             out = hd_hud_skull_jaw.apply(k, out)
+            finish_select_center = True
         out = hd_hud_tally.apply(k, out, src)          # tally / shop page redraws (SDXL skull, piles, wraith; tally font), 4x
+        out = hd_select_finish.apply(k, out)
+        out = hd_gameplay_finish.apply(k, out)
+        out = hd_gameplay_details.apply(k, out, src, rows[k])
+        out = hd_hud_shop_panels.apply(k, out)          # tally/shop columns and bases: slate HUD surface
+        dirs = rows[k]['dirs']
+        if '/select' in dirs and '/shop' not in dirs and src.shape[:2] in ((256, 128), (64, 128), (256, 64), (64, 64)):
+            out = hd_select_finish.portrait_grade(out, base=src.shape[0] == 64)
+        if src.shape[:2] == (64, 128) and '/select' in dirs:
+            select_bases.append(k)
         out = clear_marker(src, out)                   # font row-height marker column: never drawn, bled in as a line
         assert out.shape[:2] in ((src.shape[0] * 4, src.shape[1] * 4), (src.shape[0] * 8, src.shape[1] * 8))
         Image.fromarray(out, 'RGBA').save(a.out / f'{k}.png', optimize=True)
         done.append(k)
         print(k, src.shape[1], src.shape[0], flush=True)
+    grille_path = a.out / f'{hd_select_finish.PLAYER_BAND}.png'
+    if select_bases and grille_path.is_file():
+        with Image.open(grille_path) as image:
+            grille = hd_select_finish.grille_backing(np.asarray(image.convert('RGBA')))
+        for k in select_bases:
+            path = a.out / f'{k}.png'
+            with Image.open(path) as image:
+                joined = hd_select_finish.portrait_base_join(np.asarray(image.convert('RGBA')), grille)
+            Image.fromarray(joined, 'RGBA').save(path, optimize=True)
+    if finish_select_center:
+        band = a.out / f'{hd_select_finish.CENTER_BAND}.png'
+        with Image.open(band) as image:
+            joined = hd_select_finish.finish_center(np.asarray(image.convert('RGBA')), a.out)
+        Image.fromarray(joined, 'RGBA').save(band, optimize=True)
     # Full-screen HUD pages finished by tools/textures/hd_scene_*.py (contest / contest2 sweepstakes pages):
     # build/hdscene/<set>/final/hud/<key>.png at 4x, taken as they are.
     import shutil
@@ -476,6 +506,12 @@ def main():
         shutil.copy2(f, a.out / f.name)
         if f.stem not in done:
             done.append(f.stem)
+    if not a.keys:
+        from hd_stage_hud import textures as stage_textures
+        for key, image in stage_textures():
+            image.save(a.out / f'{key}.png', optimize=True)
+            if key not in done:
+                done.append(key)
     (a.out / 'index.txt').write_bytes(''.join(f'{k} png\n' for k in done).encode())
     (a.out / 'manifest.json').write_bytes(json.dumps({'model': MODEL, 'model_sha256': MODEL_SHA256, 'scale': 4,
                                                        'textures': len(done)}, indent=1).encode())

@@ -14,6 +14,16 @@
 #include <vector>
 
 namespace gdl::glide {
+// Dense identifier of RegisterInfo::handler, filled once when the register table is built so
+// register dispatch switches on an integer instead of comparing handler names.
+enum class RegisterHandler : uint8_t {
+    invalid, unimplemented, passive, fpassive_4, fpassive_12,
+    starts, startt, dsdx, dtdx, dsdy, dtdy, fstarts, fstartt, fdsdx, fdtdx, fdsdy, fdtdy,
+    startw, dwdx, dwdy, fstartw, fdwdx, fdwdy,
+    triangle, fastfill, begin_tri, draw_tri, texture, palette, fogtable, sargb, nop, swapbuffer,
+    fbiinit, fbiinit5_7, intrctrl, userintr, video2, clut, dac, cmdfifo, cmdfifoptr, cmdfifodepth, cmdfifoholes,
+    other
+};
 struct RegisterInfo {
     const char* name = "reserved";
     const char* handler = "invalid";
@@ -21,6 +31,7 @@ struct RegisterInfo {
     uint8_t chips = 0;
     bool writable = false;
     bool fifo = false;
+    RegisterHandler id = RegisterHandler::invalid;
 };
 const RegisterInfo& register_info(uint16_t byte_offset);
 
@@ -88,8 +99,19 @@ public:
     // API above continues to return independent immutable shared snapshots.
     // Input words must not alias storage owned by the output Packet.
     DecodeStatus decode_into(Packet&, const uint32_t* words, size_t count, uint32_t address=0) const;
+    // As decode_into, but a memory-write (type 5) packet records no payload copy in the
+    // output (raw_words keeps only the header and destination words, the MemoryWrite word
+    // list stays empty) and only words[0..1] of such a packet are read. Validation and
+    // every error are identical. For callers that stream the payload from its source.
+    DecodeStatus decode_into_header_only_payload(Packet&, const uint32_t* words, size_t count, uint32_t address=0) const;
+    // Status, words_needed and error identical to decode_into, without building any
+    // output. For packet types 0, 1, 2 and 4 only words[0] is read and for type 5 only
+    // words[0..1] (register payload values are never validated); `count` is the
+    // number of words available in the stream. Type 3 is decoded in full.
+    DecodeStatus validate_without_payload(const uint32_t* words, size_t count, uint32_t address=0) const;
 private:
-    DecodeResult decode_impl(const uint32_t* words, size_t count, uint32_t address, Packet*) const;
+    enum class Output { full, header_only_payload, validate_only };
+    DecodeResult decode_impl(const uint32_t* words, size_t count, uint32_t address, Packet*, Output mode=Output::full) const;
     Limits limits_;
 };
 

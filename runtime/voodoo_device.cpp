@@ -15,6 +15,7 @@
 #include "emu.h"
 namespace voodoo { class save_proxy; }
 #include "voodoo_regs.h"
+#include <array>
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
@@ -68,19 +69,28 @@ bool raster_only_register(uint16_t target) {
     static const auto eligible=[] {
         std::array<bool,256> flags{};
         for(unsigned index=0;index<flags.size();++index) {
-            const std::string_view handler=glide::register_info(uint16_t(index*4)).handler;
-            for(const std::string_view name:{"passive","fpassive_4","fpassive_12",
-                "starts","startt","dsdx","dtdx","dsdy","dtdy",
-                "fstarts","fstartt","fdsdx","fdtdx","fdsdy","fdtdy",
-                "startw","dwdx","dwdy","fstartw","fdwdx","fdwdy",
-                "triangle","fastfill","begin_tri","draw_tri",
-                "texture","palette","fogtable","sargb","nop"})
-                if(handler==name){flags[index]=true;break;}
+            const auto handler=glide::register_info(uint16_t(index*4)).id;
+            flags[index]=handler>=glide::RegisterHandler::passive&&handler<=glide::RegisterHandler::nop;
         }
         return flags;
     }();
     return eligible[target&255];
 }
+// Register read handlers, resolved once from the generated reader names so a
+// read selects its handler without comparing strings.
+enum class Reader:uint8_t { status,fbiinit2,vretrace,hvretrace,cmdfifoptr,cmdfifodepth,cmdfifoholes,passive,stats,invalid,unknown };
+const std::array<Reader,256> reader_kinds=[] {
+    std::array<Reader,256> kinds{};
+    static constexpr std::pair<std::string_view,Reader> names[]={
+        {"status",Reader::status},{"fbiinit2",Reader::fbiinit2},{"vretrace",Reader::vretrace},{"hvretrace",Reader::hvretrace},
+        {"cmdfifoptr",Reader::cmdfifoptr},{"cmdfifodepth",Reader::cmdfifodepth},{"cmdfifoholes",Reader::cmdfifoholes},
+        {"passive",Reader::passive},{"stats",Reader::stats},{"invalid",Reader::invalid}};
+    for(unsigned index=0;index<256;++index) {
+        kinds[index]=Reader::unknown;
+        for(const auto& entry:names)if(std::string_view(raster_readers[index])==entry.first){kinds[index]=entry.second;break;}
+    }
+    return kinds;
+}();
 uint32_t bits(uint32_t x,unsigned start,unsigned count=1) {
     return (x>>start)&(count==32?~0u:((1u<<count)-1));
 }
@@ -247,11 +257,42 @@ struct VoodooDevice::Impl {
     glide::Decoder decoder;
     struct CommandDecodeScratch { std::vector<uint32_t> words;glide::Packet packet; } command_scratch;
     bool command_scratch_active=false;
+    // words_needed of the incomplete packet at the command FIFO read pointer. A
+    // header-only decode is a pure function of (header word, read pointer), so a
+    // matching key reuses it while the guest streams the rest of the packet.
+    struct PendingHeader { bool valid=false;uint32_t header=0,read_pointer=0;size_t needed=0; } pending_header;
     Time now{};
     // Recomputed after every architectural access or handled event. No GPU or
     // screen event can occur during a smaller advance than this lower bound.
-    bool deadline_cached=false;
-    uint64_t event_remaining=0;
+    // Mutable: quiet_bus_ticks() (const) fills the same cache advance_bus uses.
+    mutable bool deadline_cached=false;
+    mutable uint64_t event_remaining=0;
+    // Every input of next_event() and the clock it is measured from. A guest
+    // access that leaves all of them unchanged leaves the cached deadline exact.
+    struct EventInputs {
+        Time now,screen_end,scanline_zero;
+        std::optional<Time> blank_start,blank_stop,operation_end;
+        bool is_stalled=false;
+        bool operator==(const EventInputs&)const=default;
+    };
+    EventInputs event_inputs()const{return {now,screen_end,scanline_zero,blank_start,blank_stop,operation_end,is_stalled};}
+    // The deadline cache is invalid while an access runs (owner callbacks may
+    // advance the device and must recompute it, as before). Afterwards it is
+    // restored only when the access changed neither the clock nor any input of
+    // next_event(), so the restored value equals a fresh short_delta(next_event(),now).
+    struct DeadlineScope {
+        Impl& p;bool was_cached;uint64_t remaining;
+        explicit DeadlineScope(Impl& impl):p(impl),was_cached(impl.deadline_cached),remaining(impl.event_remaining) {
+            if(was_cached)before=p.event_inputs();
+            p.deadline_cached=false;
+        }
+        ~DeadlineScope() {
+            if(was_cached&&!p.deadline_cached&&p.event_inputs()==before){p.event_remaining=remaining;p.deadline_cached=true;}
+            else p.deadline_cached=false;
+        }
+        EventInputs before{};
+    };
+
     std::optional<Time> operation_end;
     std::optional<Time> blank_start,blank_stop;
     Time screen_end{0,second/57},scanline_zero{0,second/57};
@@ -570,20 +611,22 @@ struct VoodooDevice::Impl {
         if(!chipmask&&!normalized_chipmask)chipmask=7;
         const auto& info=glide::register_info(uint16_t(index*4));
         chipmask&=7u&info.chips;data&=info.mask;
-        const std::string_view handler=info.handler;
+        const glide::RegisterHandler handler=info.id;
         if(dump) {
             dump->pair(VoodooDump::reg,(chipmask<<8)|index,data);
             struct LayoutScope {
                 Impl& owner;bool active;
                 ~LayoutScope(){if(active)owner.dump_layout();}
-            } layout_scope{*this,handler=="fbiinit"||handler=="fbiinit5_7"||handler=="video2"};
+            } layout_scope{*this,handler==glide::RegisterHandler::fbiinit||handler==glide::RegisterHandler::fbiinit5_7||handler==glide::RegisterHandler::video2};
             return execute_register_body(index,chipmask,data,info,handler);
         }
         return execute_register_body(index,chipmask,data,info,handler);
     }
-    uint32_t execute_register_body(uint32_t index,uint32_t chipmask,uint32_t data,const glide::RegisterInfo& info,std::string_view handler) {
-        if(handler=="invalid"){++invalid_writes;return 0;}
-        if(handler=="unimplemented") {
+    uint32_t execute_register_body(uint32_t index,uint32_t chipmask,uint32_t data,const glide::RegisterInfo& info,glide::RegisterHandler handler) {
+        using H=glide::RegisterHandler;
+        switch(handler) {
+        case H::invalid:++invalid_writes;return 0;
+        case H::unimplemented: {
             // These exact GDL initialization transactions are independently
             // captured in MAME's error.log. Its reg_unimplemented_w logs and
             // ignores them without even storing a register. This is not a
@@ -593,7 +636,7 @@ struct VoodooDevice::Impl {
             if(known){++ignored_initialization_writes;return 0;}
             fail("unimplemented reference register write: "+std::string(info.name));
         }
-        if(handler=="fbiinit") {
+        case H::fbiinit:
             if((chipmask&1)&&(init_en&1)) {
                 store(index,data);
                 if(index==R::reg_fbiInit0) {
@@ -602,8 +645,7 @@ struct VoodooDevice::Impl {
                 if(index==R::reg_fbiInit0||index==R::reg_fbiInit4)recompute_memory_fifo();
             }
             return 0;
-        }
-        if(handler=="fbiinit5_7") {
+        case H::fbiinit5_7:
             if((chipmask&1)&&(init_en&1)) {
                 const uint32_t delta=reg(index)^data;
                 const bool layout=(index==R::reg_fbiInit5&&bits(delta,9,2))||(index==R::reg_fbiInit6&&bits(delta,30));
@@ -612,26 +654,22 @@ struct VoodooDevice::Impl {
                 command.set_count_holes(!bits(reg(R::reg_fbiInit7),10));
             }
             return 0;
-        }
-        if(handler=="intrctrl") {
+        case H::intrctrl:
             if(chipmask&1){store(index,data);if(data&0x80000000u)notify_irq(false);}return 0;
-        }
-        if(handler=="userintr") {
+        case H::userintr:
             pixels.flush();
             if(bits(reg(R::reg_intrCtrl),5)) {
                 store(R::reg_intrCtrl,(reg(R::reg_intrCtrl)&~0x800ff000u)|((data<<10)&0x000ff000u)|(1u<<11));notify_irq(true);
             }
             return 0;
-        }
-        if(handler=="video2") {if(chipmask&1){store(index,data);recompute_timing();}return 0;}
-        if(handler=="clut") {
+        case H::video2:if(chipmask&1){store(index,data);recompute_timing();}return 0;
+        case H::clut:
             if((chipmask&1)&&!bits(reg(R::reg_fbiInit1),8)) {
                 const uint32_t entry=data>>24;
                 if(entry<=32&&clut[entry]!=data){update_partial(int32_t(vpos()));clut[entry]=data;clut_dirty=true;}
             }
             return 0;
-        }
-        if(handler=="dac") {
+        case H::dac:
             if(chipmask&1) {
                 const uint32_t address=bits(data,8,3)+8*bits(data,12,2);
                 if(!bits(data,11))dac[address]=uint8_t(data);
@@ -641,8 +679,7 @@ struct VoodooDevice::Impl {
                 }
             }
             return 0;
-        }
-        if(handler=="cmdfifo") {
+        case H::cmdfifo:
             if(chipmask&1) {
                 store(index,data);
                 command.set_base(bits(reg(R::reg_cmdFifoBaseAddr),0,10)<<12);
@@ -650,24 +687,24 @@ struct VoodooDevice::Impl {
                 command.set_address_min(reg(R::reg_cmdFifoAMin));command.set_address_max(reg(R::reg_cmdFifoAMax));
             }
             return 0;
-        }
-        if(handler=="cmdfifoptr"||handler=="cmdfifodepth"||handler=="cmdfifoholes") {
+        case H::cmdfifoptr:case H::cmdfifodepth:case H::cmdfifoholes:
             if(chipmask&1) {
                 store(index,data);
-                if(handler=="cmdfifoptr")command.set_read_pointer(data);
-                else if(handler=="cmdfifodepth")command.set_depth(data);
+                if(handler==glide::RegisterHandler::cmdfifoptr)command.set_read_pointer(data);
+                else if(handler==glide::RegisterHandler::cmdfifodepth)command.set_depth(data);
                 else command.set_holes(data);
             }
             return 0;
-        }
-        if(handler=="swapbuffer") {
+        case H::swapbuffer:
             swap_pending=true;swap_command=data;
             if(!(data&1)){complete_swap();return 0;}
             return uint32_t((bits(data,1,8)+1)*gpu_hz/10);
+        default:
+            // Raster handlers (passive ... nop) and every other handler go to the
+            // pixel service. The raster public API uses zero to select all chips:
+            // encode an absent chip when the normalized hardware selection is zero.
+            return pixels.write_register(uint16_t(((chipmask?chipmask:8)<<8)|index),data);
         }
-        // The raster public API uses zero to select all chips. Encode an
-        // absent chip when the already-normalized hardware selection is zero.
-        return pixels.write_register(uint16_t(((chipmask?chipmask:8)<<8)|index),data);
     }
     uint32_t command_word(){uint32_t value=command.peek();command.consume(1);return value;}
     uint32_t execute_packet(const glide::Packet& decoded) {
@@ -739,16 +776,34 @@ struct VoodooDevice::Impl {
         } scope{command_scratch_active,std::exchange(command_scratch_active,true)};
         while(command.depth()) {
             if(command.depth()>command.word_mask()+1)fail("command FIFO depth exceeds physical RAM");
-            const uint32_t header=command.peek();
-            auto decoded=decoder.decode_into(scratch.packet,&header,1,command.read_pointer());
-            if(decoded.status==glide::DecodeResult::Status::rejected)fail(decoded.error);
-            if(command.depth()<decoded.words_needed)return 0;
-            if(decoded.words_needed>1) {
-                const size_t count=decoded.words_needed;
-                if(scratch.words.size()<count)scratch.words.resize(count);
-                scratch.words[0]=header;
-                for(uint32_t i=1;i<count;++i)scratch.words[i]=command.peek(i);
-                decoded=decoder.decode_into(scratch.packet,scratch.words.data(),count,command.read_pointer());
+            const uint32_t header=command.peek(),type=header&7,read_pointer=command.read_pointer();
+            size_t needed;
+            if(pending_header.valid&&pending_header.header==header&&pending_header.read_pointer==read_pointer)needed=pending_header.needed;
+            else {
+                // Only a vertex packet needs a built Packet; every other type is
+                // validated without operations (execute_packet reads the FIFO).
+                auto probe=type==3?decoder.decode_into(scratch.packet,&header,1,read_pointer):decoder.validate_without_payload(&header,1,read_pointer);
+                if(probe.status==glide::DecodeResult::Status::rejected)fail(probe.error);
+                needed=probe.words_needed;
+                if(probe.status==glide::DecodeResult::Status::need_more)pending_header={true,header,read_pointer,needed};
+                else if(command.depth()>=needed){
+                    // Complete single-word packet.
+                    const uint32_t cycles=execute_packet(scratch.packet);if(cycles)return cycles;
+                    continue;
+                }
+            }
+            if(command.depth()<needed)return 0;
+            glide::DecodeStatus decoded;
+            if(type==3) {
+                if(scratch.words.size()<needed)scratch.words.resize(needed);
+                for(uint32_t i=0;i<needed;++i)scratch.words[i]=command.peek(i);
+                decoded=decoder.decode_into(scratch.packet,scratch.words.data(),needed,read_pointer);
+            } else {
+                // Memory packets stream their payload straight from the FIFO in execute_packet and
+                // register packets read their values there too; validation needs only the header
+                // and, for a memory packet, the destination word.
+                const uint32_t words[2]={header,type==5?command.peek(1):0u};
+                decoded=decoder.validate_without_payload(words,needed,read_pointer);
             }
             if(decoded.status!=glide::DecodeResult::Status::complete)fail(decoded.error.empty()?"incomplete FIFO packet after depth check":decoded.error);
             const uint32_t cycles=execute_packet(scratch.packet);if(cycles)return cycles;
@@ -834,29 +889,34 @@ struct VoodooDevice::Impl {
         }
         const uint32_t index=(address/4)&255;
         ++read_counts[index];
-        const std::string_view reader=raster_readers[index];
+        const Reader reader=reader_kinds[index];
         uint32_t value=0,wait=0;
-        if(reader=="status"){value=status();wait=1000;}
-        else if(reader=="fbiinit2")value=init_en&4?dac_result:reg(index);
-        else if(reader=="vretrace") {
+        switch(reader) {
+        case Reader::status:value=status();wait=1000;break;
+        case Reader::fbiinit2:value=init_en&4?dac_result:reg(index);break;
+        case Reader::vretrace:
             // The reference charges this read before sampling the beam;
             // status does the reverse. The owner may advance all devices.
             if(callbacks.cpu_wait)callbacks.cpu_wait(2);
             value=is_vblank?0:vpos();
+            break;
+        case Reader::hvretrace:value=(hpos()<<16)|(is_vblank?0:vpos());break;
+        case Reader::cmdfifoptr:value=command.read_pointer();break;
+        case Reader::cmdfifodepth:value=command.depth();break;
+        case Reader::cmdfifoholes:value=command.holes();break;
+        case Reader::passive:value=reg(index);break;
+        case Reader::stats:
+            if(pixels.skipped_triangles()&&pixels.pixel_mode()==VoodooRaster::PixelMode::none)++unserved_statistics_reads;
+            value=pixels.read_register(uint16_t(index*4));stats_read_hash=(stats_read_hash^value^(uint64_t(index)<<32))*1099511628211ull;
+            // Diagnostic only (GDL_VOODOO_STATS_ZERO=mask): return zero for selected pixel statistics
+            // registers (bit0 fbiPixelsIn .. bit4 fbiPixelsOut) after the
+            // first GDL_VOODOO_STATS_ZERO_AFTER statistics reads, to measure how the guest depends on them.
+            ++stats_reads_seen;
+            if(index>=R::reg_fbiPixelsIn&&index<=R::reg_fbiPixelsOut&&stats_reads_seen>statistics_zero_after&&((statistics_zero_mask>>(index-R::reg_fbiPixelsIn))&1))value=statistics_forced_value;
+            break;
+        case Reader::invalid:++invalid_reads;break;
+        default:fail("unknown register read handler");
         }
-        else if(reader=="hvretrace")value=(hpos()<<16)|(is_vblank?0:vpos());
-        else if(reader=="cmdfifoptr")value=command.read_pointer();
-        else if(reader=="cmdfifodepth")value=command.depth();
-        else if(reader=="cmdfifoholes")value=command.holes();
-        else if(reader=="passive")value=reg(index);
-        else if(reader=="stats"){if(pixels.skipped_triangles()&&pixels.pixel_mode()==VoodooRaster::PixelMode::none)++unserved_statistics_reads;value=pixels.read_register(uint16_t(index*4));stats_read_hash=(stats_read_hash^value^(uint64_t(index)<<32))*1099511628211ull;}
-        else if(reader=="invalid")++invalid_reads;
-        else fail("unknown register read handler");
-        // Diagnostic only (GDL_VOODOO_STATS_ZERO=mask): return zero for selected pixel statistics
-        // registers (bit0 fbiPixelsIn .. bit4 fbiPixelsOut) after the
-        // first GDL_VOODOO_STATS_ZERO_AFTER statistics reads, to measure how the guest depends on them.
-        if(reader=="stats")++stats_reads_seen;
-        if(reader=="stats"&&index>=R::reg_fbiPixelsIn&&index<=R::reg_fbiPixelsOut&&stats_reads_seen>statistics_zero_after&&((statistics_zero_mask>>(index-R::reg_fbiPixelsIn))&1))value=statistics_forced_value;
         value&=glide::register_info(uint16_t(index*4)).mask;
         // Return the sampled value even if the wait callback advances devices.
         if(wait&&callbacks.cpu_wait)callbacks.cpu_wait(wait);
@@ -928,19 +988,13 @@ void VoodooDevice::reset(){auto cb=impl_->callbacks;impl_=std::make_unique<Impl>
 void VoodooDevice::advance(uint64_t ticks){impl_->advance_bus(ticks);}
 uint64_t VoodooDevice::quiet_bus_ticks()const noexcept{
     const auto& p=*impl_;
-    const uint64_t next=p.deadline_cached?p.event_remaining:short_delta(p.next_event(),p.now);
+    if(!p.deadline_cached){p.event_remaining=short_delta(p.next_event(),p.now);p.deadline_cached=true;}
+    const uint64_t next=p.event_remaining;
     return next?(next-1)/bus_tick:0;
 }
 void VoodooDevice::advance_attoseconds(uint64_t attoseconds){impl_->advance_to(impl_->now.plus_atto(attoseconds));}
-namespace {
-struct InvalidateDeadline {
-    bool& cached;
-    explicit InvalidateDeadline(bool& flag):cached(flag){cached=false;}
-    ~InvalidateDeadline(){cached=false;}
-};
-}
-uint32_t VoodooDevice::read(uint32_t offset,uint32_t){InvalidateDeadline guard(impl_->deadline_cached);return impl_->read(offset);}
-void VoodooDevice::write(uint32_t offset,uint32_t value,uint32_t mask){InvalidateDeadline guard(impl_->deadline_cached);impl_->write(offset,value,mask);}
+uint32_t VoodooDevice::read(uint32_t offset,uint32_t){Impl::DeadlineScope guard(*impl_);return impl_->read(offset);}
+void VoodooDevice::write(uint32_t offset,uint32_t value,uint32_t mask){Impl::DeadlineScope guard(*impl_);impl_->write(offset,value,mask);}
 void VoodooDevice::set_init_enable(uint32_t value,uint32_t mask){
     impl_->deadline_cached=false;impl_->init_en=(impl_->init_en&~mask)|(value&mask);
     if(impl_->dump)impl_->dump->record(VoodooDump::init_enable,{impl_->init_en});

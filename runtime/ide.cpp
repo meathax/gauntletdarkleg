@@ -154,6 +154,9 @@ void IdeController::set_irq_callback(std::function<void(bool)> callback) {
     irq_callback_ = std::move(callback);
     if (irq_callback_) irq_callback_(irq_output_);
 }
+void IdeController::set_dma_write_range_callback(std::function<void(uint32_t, size_t)> callback) {
+    dma_write_range_callback_ = std::move(callback);
+}
 void IdeController::set_dma_write_callback(std::function<void(uint32_t, size_t)> callback) {
     dma_write_callback_ = std::move(callback);
 }
@@ -556,6 +559,27 @@ void IdeController::pump_dma() {
         if (!dma_left_ && !load_prd()) break;
         const uint32_t address = dma_address_;
         if (to_ram) {
+            // Bulk the words that cannot change device state: read_data() only
+            // acts on the buffer end, so everything before the last word of
+            // the 512-byte buffer is a plain copy. That last word (and every
+            // case where read_data() would not deliver buffer bytes) keeps the
+            // word-at-a-time path and its exact ordering.
+            if (!eight_bit_ && attached() && selected() &&
+                (phase_ == Phase::Read || phase_ == Phase::Identify || phase_ == Phase::ReadBuffer) &&
+                !(buffer_offset_ & 1)) {
+                size_t bytes = std::min<size_t>(dma_left_, buffer_.size() - buffer_offset_) & ~size_t(1);
+                if (buffer_offset_ + bytes == buffer_.size()) bytes -= 2;
+                if (bytes >= 2) {
+                    std::memcpy(ram_ + address, buffer_.data() + buffer_offset_, bytes);
+                    buffer_offset_ += bytes;
+                    if (dma_write_range_callback_) dma_write_range_callback_(address, bytes);
+                    else if (dma_write_callback_)
+                        for (size_t at = 0; at < bytes; at += 2) dma_write_callback_(address + uint32_t(at), 2);
+                    dma_address_ += uint32_t(bytes); dma_left_ -= uint32_t(bytes);
+                    if (!dma_left_ && dma_last_) bm_status_ &= uint8_t(~1);
+                    continue;
+                }
+            }
             const auto word = read_data();
             ram_[address] = uint8_t(word); ram_[address + 1] = uint8_t(word >> 8);
             if (dma_write_callback_) dma_write_callback_(address, 2);

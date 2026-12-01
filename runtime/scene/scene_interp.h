@@ -87,6 +87,13 @@ private:
     float pair_step_ = -1, prev_step_ = -1;
 };
 
+// Keyframe meshes (SceneObject::key_*): the shape of an object in its own capture as the weight of its current mesh
+// against key_prev_lodrec (1 = the current mesh). A key held for two captures is spread over two captures, so the
+// body moves on every displayed frame instead of in steps; a key held for one capture is reached at its capture.
+float key_shape_weight(const SceneObject& o);
+// Sets morph_lodrec / morph_w of every object of a capture shown as it is, so it matches the interpolated frames.
+void apply_key_shapes(SceneFrame& f);
+
 // Matrix interpolation used for objects and the camera: rotation by slerp of the orthonormalised
 // basis, the residual stretch (scale / shear / reflection) linearly, translation linearly.
 // Reproduces a at t = 0 and b at t = 1 to float rounding.

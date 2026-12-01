@@ -156,6 +156,7 @@ const std::vector<StringField> &string_fields() {
         {"audio_music",&PcSettings::audio_music,{"original","enhanced"}},
         {"audio_voice",&PcSettings::audio_voice,{"original","enhanced"}},
         {"audio_ducking",&PcSettings::audio_ducking,{"off","on"}},
+        {"attract_sound",&PcSettings::attract_sound,{"off","on"}},
         {"audio_sound_design",&PcSettings::audio_sound_design,{"original","enhanced"}},
         {"ray_traced_lighting",&PcSettings::ray_traced_lighting,{"off","low","medium","high","ultra"}},
         {"ray_traced_gi",&PcSettings::ray_traced_gi,{"off","low","medium","high"}},
@@ -164,6 +165,9 @@ const std::vector<StringField> &string_fields() {
         {"motion_blur",&PcSettings::motion_blur,{"off","low","high"}},
         {"volumetric_lighting",&PcSettings::volumetric_lighting,{"off","low","medium","high"}},
         {"path_tracing",&PcSettings::path_tracing,{"off","low","medium","high"}},
+        {"bounce_quality",&PcSettings::bounce_quality,{"off","low","medium","high"}},
+        {"bounce_depth",&PcSettings::bounce_depth,{"1","2","3","4"}},
+        {"translucent_shadows",&PcSettings::translucent_shadows,{"off","low","high"}},
         {"delit_albedo",&PcSettings::delit_albedo,{"off","auto","strong"}},
         {"contact_shadows",&PcSettings::contact_shadows,{"off","low","high"}},
         {"rt_shadow_lights",&PcSettings::rt_shadow_lights,{"1","2","3","4","6","8","12","16"}},
@@ -194,14 +198,16 @@ const std::vector<StringField> &string_fields() {
         {"damage_reactions",&PcSettings::damage_reactions,{"off","on"}},
         {"projectile_feedback",&PcSettings::projectile_feedback,{"off","on"}},
         {"keep_hero_weapon",&PcSettings::keep_hero_weapon,{"off","on"}},
+        {"boss_pace",&PcSettings::boss_pace,{"arcade","balanced","fast"}},
         {"summoning_effects",&PcSettings::summoning_effects,{"off","on"}},
         {"dismemberment",&PcSettings::dismemberment,{"off","on"}},
         {"death_spectacle",&PcSettings::death_spectacle,{"off","on"}},
-        {"living_dungeons",&PcSettings::living_dungeons,{"off","on"}},
         {"realm_atmosphere",&PcSettings::realm_atmosphere,{"off","on"}},
         {"battle_marks",&PcSettings::battle_marks,{"off","on"}},
         {"ground_mist",&PcSettings::ground_mist,{"off","on"}},
         {"floor_arrows",&PcSettings::floor_arrows,{"smooth","original"}},
+        {"living_slimes",&PcSettings::living_slimes,{"off","on"}},
+        {"slime_generators",&PcSettings::slime_generators,{"off","on"}},
         {"gore",&PcSettings::gore,{"off","low","medium","high","extreme"}},
         {"colour_assist",&PcSettings::colour_assist,{"off","protanopia","deuteranopia","tritanopia"}},
         {"quality_source",&PcSettings::quality_source,{"default","detected","player"}},
@@ -211,9 +217,9 @@ const std::vector<StringField> &string_fields() {
 constexpr BoolField bool_fields[]={
     {"smooth_analog",&PcSettings::smooth_analog},
     {"cheat_unlock_characters",&PcSettings::cheat_unlock_characters},
-    {"console_saves",&PcSettings::console_saves},{"free_play",&PcSettings::free_play},{"continue_countdown",&PcSettings::continue_countdown},{"skip_code_entry",&PcSettings::skip_code_entry},
+    {"console_saves",&PcSettings::console_saves},{"free_play",&PcSettings::free_play},{"continue_countdown",&PcSettings::continue_countdown},
     {"material_remaster",&PcSettings::material_remaster},{"hdr",&PcSettings::hdr},{"hardware_fog",&PcSettings::hardware_fog},{"crt_hot_reload",&PcSettings::crt_hot_reload},{"start_opens_pause",&PcSettings::start_opens_pause},{"update_check",&PcSettings::update_check},
-    {"widescreen",&PcSettings::widescreen},{"ambient_light",&PcSettings::ambient_light},{"wide_activation",&PcSettings::wide_activation},{"low_latency",&PcSettings::low_latency},{"vrr",&PcSettings::vrr},
+    {"widescreen",&PcSettings::widescreen},{"ambient_light",&PcSettings::ambient_light},{"wide_activation",&PcSettings::wide_activation},{"wide_gameplay",&PcSettings::wide_gameplay},{"low_latency",&PcSettings::low_latency},{"vrr",&PcSettings::vrr},
     {"arcade_slowdown",&PcSettings::arcade_slowdown},{"scene_source",&PcSettings::scene_source},
     {"interpolation",&PcSettings::interpolation},{"crt_bezel",&PcSettings::crt_bezel},
     {"menu_high_contrast",&PcSettings::menu_high_contrast},
@@ -259,7 +265,7 @@ void set_preset_options(PcSettings &s,const std::string &id) {
         s.aa_mode="off";s.anti_aliasing="off";
         s.texture_filter=low?"bilinear":"anisotropic";s.anisotropy=low?1u:medium?8u:16u;s.dither="off";
         s.aspect_mode="original";s.aspect_ratio=low?"4:3":"auto";s.widescreen=!low;
-        s.wide_activation=false;
+        s.wide_activation=false;s.wide_gameplay=true;
         s.hud_style=low?"original_pixels":"high_res";s.hud_scale="fit";s.hud_filter="sharp";
         s.scene_source=!low;s.interpolation=!low;s.interpolation_latency="automatic";
         s.frame_generation="off";s.dlss_preset="auto";s.low_latency=high;
@@ -311,7 +317,7 @@ void set_preset_options(PcSettings &s,const std::string &id) {
     s.aspect_ratio=enhanced?"auto":"4:3";
     // Widescreen round (2026-11-12): Enhanced = full-width 3D, HUD kept in its 4:3 layout; Arcade = 4:3.
     s.widescreen=enhanced;
-    s.wide_activation=false;
+    s.wide_activation=false;s.wide_gameplay=true;
     // 2D layer: drawn at output resolution so the HD HUD pack applies (2026-11-26); the exact preset keeps arcade pixels.
     s.hud_style=enhanced?"high_res":"original_pixels";s.hud_scale="fit";s.hud_filter="sharp";
     // Source B (native scene renderer) for every preset but the exact one;
@@ -355,7 +361,7 @@ void set_preset_options(PcSettings &s,const std::string &id) {
 // does not know; throws for a value that cannot be read.
 bool assign_setting(PcSettings &s,const std::string &key,const std::string &value) {
     // Accept the retired key from older INI files and command lines.
-    if(key=="hud_anchor"||key=="moving_scenery")return true;   // retired: read and dropped
+    if(key=="hud_anchor"||key=="moving_scenery"||key=="living_dungeons"||key=="skip_code_entry")return true;   // retired: read and dropped
     if(key=="width")s.width=integer(value);
     else if(key=="height")s.height=integer(value);
     else if(key=="window_mode")s.window_mode=value;
@@ -733,7 +739,6 @@ static void visit_enhancement_preset(EnhancementPreset preset,Visit visit) {
     field(&PcSettings::summoning_effects,   "off",      "on",       "on",       "on",       "on",       "on",       "on");
     field(&PcSettings::death_spectacle,     "off",      "off",      "on",       "on",       "on",       "on",       "on");
     field(&PcSettings::dismemberment,       "off",      "off",      "on",       "on",       "on",       "on",       "on");
-    field(&PcSettings::living_dungeons,     "off",      "off",      "on",       "on",       "on",       "on",       "on");
     field(&PcSettings::realm_atmosphere,    "off",      "off",      "on",       "on",       "on",       "on",       "on");
     field(&PcSettings::battle_marks,        "off",      "off",      "on",       "on",       "on",       "on",       "on");
     field(&PcSettings::ground_mist,         "off",      "off",      "off",      "on",       "on",       "on",       "on");
@@ -743,6 +748,9 @@ static void visit_enhancement_preset(EnhancementPreset preset,Visit visit) {
     field(&PcSettings::draw_distance,       "arcade",   "arcade",   "extended", "max",      "max",      "max",      "max");
     field(&PcSettings::volumetric_lighting, "off",      "off",      "off",      "low",      "high",     "medium",   "high");
     field(&PcSettings::path_tracing,        "off",      "off",      "off",      "off",      "off",      "off",      "high");
+    field(&PcSettings::bounce_quality,      "high",     "low",      "medium",   "high",     "high",     "high",     "high");
+    field(&PcSettings::bounce_depth,        "2",        "1",        "2",        "2",        "3",        "3",        "4");
+    field(&PcSettings::translucent_shadows, "off",      "off",      "low",      "low",      "high",     "high",     "high");
     field(&PcSettings::contact_shadows,     "off",      "off",      "low",      "high",     "high",     "high",     "high");
     field(&PcSettings::scene_depth_of_field,"off",      "off",      "off",      "cinematic","cinematic","cinematic","cinematic");
     field(&PcSettings::particle_quality,    "original", "original", "enhanced", "enhanced", "ultra",    "ultra",    "ultra");
@@ -807,7 +815,8 @@ const std::vector<SettingInfo> &setting_catalog() {
         {"hud_scale","Display","HUD scaling","fit, integer","fit",S::Live,"with the scene source on; GDL_HUD_SCALE at start, re-read on Apply",true},
         {"hud_filter","Display","HUD filter (fit)","sharp, nearest","sharp",S::Live,"with the scene source on; GDL_HUD_FILTER at start, re-read on Apply",true},
         {"safe_area","Display","Legacy widescreen play area","0.5-1.0","1",S::Stored,"Retained for old settings files. Gameplay movement and enemy activation always use the arcade's 4:3 limits."},
-        {"wide_activation","Display","Legacy widescreen gameplay","0, 1","0",S::Stored,"Retained for old settings files. Enemy activation, generators and placed-creature distance always use the arcade's 4:3 gates."},
+        {"wide_activation","Display","Legacy widescreen gameplay","0, 1","0",S::Stored,"Retained for old settings files (replaced by wide_gameplay); not read."},
+        {"wide_gameplay","Display","Widescreen gameplay","0, 1","1",S::Live,"GDL_WIDE_ACTIVATION (live on Apply) with widescreen on and a view wider than 4:3: the game's own 4:3 screen rules follow the drawn view's aspect: enemies and generators activate, AI sees and aim assist targets across the whole wide view, placed creatures appear in the side bands (reach widened sideways only, never in depth), players walk to the wide screen edges and the camera fits them to the wide width (runtime/widescreen_gameplay.cpp, docs/widescreen_gameplay.md); off: the arcade's 4:3 rules"},
         {"ui_scale","Display","Interface size","0.75-2.0","1",S::Live,""},
         {"show_performance","Display","Performance overlay","0, 1","0",S::Live,""},
         {"pause_unfocused","Display","Pause when unfocused","0, 1","0",S::Live,""},
@@ -828,6 +837,9 @@ const std::vector<SettingInfo> &setting_catalog() {
         {"rt_world_geometry","Lighting","World geometry in ray tracing","off, nearby, full","nearby",S::Live,"GDL_SCENE_RT_WORLD (GDL_SCENE_RT_WORLD_RADIUS sets the nearby radius, 20-5000 world units, default 140). Which level geometry joins the ray-traced scene: off (what the game drew plus a few remembered props), nearby (the level around the camera: about +0.4 ms and +82 MB on an RTX 4090 at 1440p), full (the whole level: about +0.7 ms and +212 MB). Inert while ray-traced lighting and global illumination are both off.",true},
         {"draw_distance","Surfaces","Draw distance","arcade, extended, max","arcade",S::Live,"GDL_SCENE_DRAW_DISTANCE (arcade, extended, max). Scene renderer only; the game's own culling, spawning and AI are never changed. Arcade: the game's cull. Extended: objects are kept 25 percent beyond the edges of the view so nothing appears at the screen edge during camera moves or between interpolated frames, and level fog reaches 2.5 times farther. Max: 35 percent margin, the finest LOD and no draw-distance limit for every object, and the fog wall becomes a soft exponential haze in the level's fog colour. No object record of the game sets a draw distance or a second LOD and only the forest realm uses fog, so the visible change is the fog there and the screen edges in motion; cost below 0.1 ms. Changing it recreates the scene renderer on Apply."},
         {"path_tracing","Lighting","Path tracing","off, low, medium, high","off",S::Live,"GDL_SCENE_PT (off, low, medium, high; on = medium). Light sampled as area lights (every torch, lava pool, rune, gem, spell and emissive surface) with bounce rays ending in a world-space radiance cache. While on it supersedes the ray-traced global illumination tier (the saved GI value is kept); ray-traced lighting still selects key-light shadows and ambient occlusion and may be off. DLSS Ray Reconstruction takes over the denoising when active. Needs DXR 1.1 and the native scene renderer; the sample budget adapts to the measured GPU time (about 2.5 / 4 / 6 ms at 1440p on low / medium / high); 16 MB of video memory. A change from or to off recreates the scene renderer on Apply."},
+        {"bounce_quality","Lighting","Bounce lighting quality","off, low, medium, high","high",S::Live,"GDL_SCENE_BOUNCE_QUALITY (off, low, medium, high). Scales the ray-traced bounce: how many diffuse bounce rays each sample casts and how fast the world-space light cache updates. Off drops the bounce (direct ray-traced light and shadows stay), low is cheapest, high is the full tier. The performance knob for global illumination and path tracing; inert without a ray-traced scene."},
+        {"bounce_depth","Lighting","Bounce depth","1, 2, 3, 4","2",S::Live,"GDL_SCENE_BOUNCE_DEPTH (1-4). How many indirect bounces the path-tracing light cache carries (1 = one bounce, 4 = deepest); more bounces cost more rays per cache cell and light the scene more fully. Inert without path tracing."},
+        {"translucent_shadows","Lighting","Translucent shadows","off, low, high","off",S::Live,"GDL_SCENE_TRANSLUCENT_SHADOWS (off, low, high). Water, glass, fading and smoke cards join the ray-traced shadows as partial occluders: light passing through them is attenuated by their own transmittance instead of being ignored. Low keeps more light, high casts a deeper shadow. Inert without ray-traced lighting."},
         {"delit_albedo","Lighting","De-lit textures (ray tracing)","off, auto, strong","auto",S::Live,"GDL_SCENE_DELIT (off, auto, strong). With ray-traced lighting, ray-traced GI or path tracing on, opaque surfaces use a copy of their texture with the painted light, occlusion and highlights taken out (made at load from the game's own textures; nothing is stored), so the traced light is not counted twice; light-mapped surfaces take the traced light only where their baked light leaves room. Strong removes more and includes characters. Inert without ray tracing (the arcade textures are untouched). A change recreates the scene renderer on Apply.",true},
         {"contact_shadows","Lighting","Contact shadows","off, low, high","off",S::Live,"GDL_SCENE_CONTACT_SHADOWS (off, low, high). Contact shadows and occlusion on characters, props and the ground around them: ray traced while ray-traced lighting is on (low about 0.1 ms, high 0.15 ms at 1440p on an RTX 4090), otherwise screen space (0.1 / 0.2 ms; single-sample pictures only, so not with MSAA). Works with and without ray tracing. Changing it recreates the scene renderer on Apply."},
         {"rt_shadow_lights","Lighting","Shadow-casting lights","1, 2, 3, 4, 6, 8, 12, 16","4",S::Live,"GDL_SCENE_RT_SHADOW_LIGHTS (1-16). With ray-traced lighting or path tracing: the brightest scene lights at each spot (torches, braziers, lava, spells, effect lights) that cast their own shadow every frame, so a character between several torches throws one shadow per torch; the other lights share one sampled shadow. Each step costs one shadow ray per pixel. While ray-traced lighting is on, the game's round blob shadows under characters, enemies and items are left out: the traced shadows replace them. Changing it recreates the scene renderer on Apply.",true},
@@ -847,10 +859,11 @@ const std::vector<SettingInfo> &setting_catalog() {
         {"summoning_effects","Effects","Summoning effects","off, on","off",S::Live,"Enemy generators glow, pulse and draw in embers as their next spawn charges, and creatures materialise in a burst of light with a ground shockwave. Rendering only; gameplay never changes. Needs the native scene renderer."},
         {"death_spectacle","Effects","Spectacular deaths","off, on","off",S::Live,"Elemental death bursts with flying enemy-specific debris."},
         {"dismemberment","Effects","Dismemberment","off, on","off",S::Live,"Dying enemies break into their real body parts (head, limbs, weapon), which are thrown by the killing blow and land on the floor. Never bosses. Rendering only; gameplay never changes. Needs the native scene renderer."},
-        {"living_dungeons","Effects","Living dungeon","off, on","off",S::Live,"Moving airborne embers, dust, spores and wisps."},
         {"realm_atmosphere","Surfaces","Realm atmosphere","off, on","off",S::Live,"Give the air and mist a distinct palette based on the realm and its original lighting.",true},
         {"battle_marks","Effects","Persistent battle marks","off, on","off",S::Live,"Keep impact stains, ash and residue on the floor through the level.",true},
         {"floor_arrows","Effects","Floor guide arrows","smooth, original","smooth",S::Live,"GDL_SCENE_ARROWS. The red arrows on the floor that point the way. Original plays the arcade's wipe-on animation, in which sections of each arrow blink out and fill back in; Smooth keeps the arrow whole. Needs the native scene renderer.",true},
+        {"living_slimes","Effects","Living slimes","off, on","on",S::Live,"GDL_SCENE_SLIME. The small floor slimes become wet, translucent, glowing goo with a lobed outline, a wet glint and rim that read at the play camera, a contact shadow and green glow on the floor, a glossy trail that dries in a few seconds, and a puddle that soaks into the floor when one dies. Green-barrel acid pools get the same goo surface. Rendering only. Needs the native scene renderer. Changing it recreates the scene renderer on Apply."},
+        {"slime_generators","Effects","Slime generators","off, on","on",S::Live,"GDL_SCENE_SLIME_SPAWNERS. The generators of the slimes become bubbling goo bowls, wet shells and goo-soaked nests that breathe, pulse before a spawn and stain the floor; a broken one leaves a goo puddle. Rendering only. Needs the native scene renderer. Changing it recreates the scene renderer on Apply."},
         {"ground_mist","Surfaces","Layered ground mist","off, on","off",S::Live,"Animated world-space fog gathers near the floor in two layers.",true},
         {"gore","Effects","Blood & Guts","off, low, medium, high, extreme","off",S::Live,"GDL_SCENE_GORE. Off disables host-side remains. Low, Medium, High and Extreme increase material-specific chunks and spray. Surface splatter persists within bounded budgets; body stains fade over 30 seconds and gameplay state is never modified."},
         {"material_model","Surfaces","Material model","original, pbr","original",S::Live,"GDL_SCENE_MATERIALS. Original preserves the captured arcade material response; PBR uses physically based diffuse and specular response without changing geometry."},
@@ -858,13 +871,13 @@ const std::vector<SettingInfo> &setting_catalog() {
         {"pbr_texture_detail","Surfaces","PBR texture detail","original, derived","original",S::Live,"GDL_SCENE_PBR_TEXTURES. Derived locally reconstructs bounded normal, roughness and emissive detail from captured texels; it adds GPU texture samples and is intended for the PBR material model.",true},
         {"material_maps","Surfaces","Authored material maps","off, standard, high","standard",S::Live,"GDL_SCENE_MATERIAL_MAPS (GDL_SCENE_MATERIAL_PACK names another pack folder). Hand-tuned normal, roughness, metal, height and emissive maps from the optional materials pack (materials/materials.gdlmat beside the program) for stone, wood, metal, gold, water, lava, gems and runes; a texture the pack does not list keeps the derived look. Standard keeps maps up to 128 pixels (96 MB budget), High keeps them at full size (256 MB). Inert unless the PBR material model is on. Changing it recreates the scene renderer on Apply.",true},
         {"parallax_relief","Surfaces","Surface relief","off, low, high","off",S::Live,"GDL_SCENE_PARALLAX_RELIEF (off, low, high). Real depth for flat stone, brick, tile, timber and ground: joints, cracks and carved detail that shift with the viewing angle, with self-shadowing. High adds true displacement of close walls and floors. Uses the height maps of the authored material pack where there are any (needs the PBR model and material maps); stone without maps gets a cautious relief derived from the texture, and High has no displacement there. Characters, cloth, metal, foliage, particles and the HUD are never touched. Low costs 0.1-0.4 ms on an RTX 4090 in stone-heavy scenes, high about twice that. Changing it recreates the scene renderer on Apply."},
-        {"water_quality","Water","Water","off, standard, enhanced, ultra","off",S::Live,"GDL_SCENE_WATER_QUALITY (off, standard, enhanced, ultra). Rebuilds the water surface: layered waves, reflections of sky and shore, refraction that bends with the waves, colour that deepens with the real depth, foam shores and caustics on the bottom. Ultra traces the reflections and refraction when ray-traced lighting is on. Also covers rivers (flowing, with foam), lava (glowing crust, heat haze) and ice (glassy, reflective). Composed in one sample per pixel: with MSAA the water keeps the arcade look. Standard costs 0.1-0.5 ms with open water on screen, enhanced about 1.5 times that, ultra +0.3-0.6 ms more with ray tracing; scenes without water pay only about 24 MB (1440p) of video memory. Changing it recreates the scene renderer on Apply."},
+        {"water_quality","Water","Water","off, standard, enhanced, ultra","off",S::Live,"GDL_SCENE_WATER_QUALITY (off, standard, enhanced, ultra). Rebuilds the water surface: layered waves, reflections of sky and shore, refraction that bends with the waves, colour that deepens with the real depth, foam shores and caustics on the bottom. Ultra traces the reflections and refraction when ray-traced lighting is on. Also covers rivers (flowing, with foam), lava (glowing crust, heat haze) and ice (glassy, reflective). Composed in one sample per pixel: any water setting above off switches MSAA off (the upscaler modes still apply). Standard costs 0.1-0.5 ms with open water on screen, enhanced about 1.5 times that, ultra +0.3-0.6 ms more with ray tracing; scenes without water pay only about 24 MB (1440p) of video memory. Changing it recreates the scene renderer on Apply."},
         {"transparent_surfaces","Surfaces","Transparent surfaces","original, enhanced","original",S::Live,"GDL_SCENE_TRANSPARENCY. Enhanced adds screen-space refraction, absorption and Fresnel reflection for classified water and glass while Original preserves captured blend behavior.",true},
         {"environment_lighting","Lighting","Environment lighting","off, low, high","off",S::Live,"GDL_SCENE_ENVIRONMENT. Low adds restrained per-scene sky/ground material and reflection fill; High adds a stronger bounded response. Off keeps the captured lighting response."},
         {"sky_quality","Water","Sky and atmosphere","off, enhanced, ultra","off",S::Live,"GDL_SCENE_SKY (off, enhanced, ultra). Takes each level's sky colours from its own backdrop art: smooth, de-banded distant backdrops, height fog and aerial perspective so distant scenery fades into its horizon, an authored sun or moon per realm with glare, a high cloud layer, and that sky lighting ray-traced and environment lighting. Ultra adds ray-marched cloud banks over the void of the sky levels. Indoor levels get no sky. Off is the arcade picture."},
         {"geometry_detail","Surfaces","Geometry detail","original, smoothed, enhanced","original",S::Live,"GDL_SCENE_GEOMETRY (0, 1, 2). Original uses the exact triangle list, Smoothed improves eligible low-polygon silhouettes, and Enhanced enables the strongest bounded refinement. Collision and gameplay stay unchanged."},
         {"character_shading","Surfaces","Character shading","off, enhanced, ultra","off",S::Live,"GDL_SCENE_CHARACTER_SHADING (off, enhanced, ultra). Heroes, enemies and bosses get a shading model per painted region instead of one generic surface: skin with soft scattering past the shadow line, metal armour with sharp highlights and reflections, cloth with a soft sheen, hair and fur with strand highlights, leather, and gems that glint (Ultra). A rim light follows the scene light and keeps characters readable in dark dungeons. Works with ray-traced lighting on or off. Costs under 0.1 ms on an RTX 4090 at 1440p; changing it recreates the scene renderer on Apply."},
-        {"pickup_models","Surfaces","3D pickups","off, on","off",S::Live,"GDL_SCENE_PROPS (0, 1). Keys, apples and the hammer power-up are drawn as textured 3D models instead of the arcade's flat picture cards: gold, fruit skin, steel and wood with their own normal, roughness and metal maps, lit by the game's lights, casting and receiving ray-traced and path-traced light. They stand where the card stood, at its size, and turn like it. Other pickups keep their cards. Pickup behaviour is unchanged. No measurable cost on an RTX 4090; changing it recreates the scene renderer on Apply."},
+        {"pickup_models","Surfaces","3D pickups","off, on","off",S::Live,"GDL_SCENE_PROPS (0, 1). Keys, apples and the hammer power-up are drawn as textured 3D models instead of the arcade's flat picture cards: gold, fruit skin, steel and wood with their own normal, roughness and metal maps, lit by the game's lights, casting and receiving ray-traced and path-traced light. They stand where the card stood, at its size, and turn like it. Other pickups keep their cards. Keys, food, bottles and the time and invulnerability icons carry a glint (a light sweep over the model, four-ray sparkles and a few drifting motes) so they stand out on a dark floor. Pickup behaviour is unchanged. No measurable cost on an RTX 4090; changing it recreates the scene renderer on Apply."},
         {"select_3d_models","Surfaces","3D heroes on select screen (removed)","off, on","off",S::Stored,"the 3D heroes were removed; the select screen shows the redrawn 2D art whatever this says"},
         {"hd_world_textures","Surfaces","HD world textures","original, enhanced","enhanced",S::Live,"GDL_HD_TEXTURES (0, 1). Replaces terrain, building and object textures, spawners, breakable props, shots and pickup icons (never players, enemies or the HUD) with the 4x enhanced images of the optional hd_textures pack beside the program; a texture the pack does not list keeps the arcade original. Inert without the pack. The pack holds only derived art; the game still reads the player's own data. Switches on Apply."},
         {"hd_movies","Surfaces","HD cinematics","enhanced, original","enhanced",S::Live,"Shows the cinematics upscaled offline with SeedVR2-7B (optional hd_movies pack beside the program) in the 4:3 picture, with the game's own timing, fades and soundtrack; text the game prints over a movie stays the original. Original shows the arcade's 256 x 256 frames. Inert without the pack. The pack holds only derived art; the game still reads the player's own data. Arcade Original preset: original."},
@@ -877,7 +890,7 @@ const std::vector<SettingInfo> &setting_catalog() {
         {"saturation","Post & HDR","Saturation","0-2","1",S::Stored,post},
         {"brightness","Post & HDR","Brightness","-1-1","0",S::Stored,post},
         {"contrast","Post & HDR","Contrast","0-2","1",S::Stored,post},
-        {"aa_mode","Graphics","Anti-aliasing and upscaler","off, msaa2, msaa4, msaa8, dlaa, dlss_quality, dlss_balanced, dlss_performance, dlss_ultra_performance, fsr_native, fsr_quality, fsr_balanced, fsr_performance, fsr_ultra_performance, xess_native, xess_ultra_quality, xess_quality, xess_balanced, xess_performance","off",S::Live,"MSAA and upscalers switch on Apply in the native 3D renderer. Choosing MSAA in Options switches off ray-traced lighting and global illumination. If the GPU cannot use the requested sample count, the renderer uses a lower supported count."},
+        {"aa_mode","Graphics","Anti-aliasing and upscaler","off, msaa2, msaa4, msaa8, dlaa, dlss_quality, dlss_balanced, dlss_performance, dlss_ultra_performance, fsr_native, fsr_quality, fsr_balanced, fsr_performance, fsr_ultra_performance, xess_native, xess_ultra_quality, xess_quality, xess_balanced, xess_performance","off",S::Live,"MSAA and upscalers switch on Apply in the native 3D renderer. Choosing MSAA in Options switches off ray-traced lighting and global illumination; water above off switches MSAA off, and MSAA is not used on levels that have water. If the GPU cannot use the requested sample count, the renderer uses a lower supported count."},
         {"dlss_preset","Advanced","DLSS / DLAA preset","auto, j, k, l, m","auto",S::Live,"GDL_DLSS_PRESET at start (with a DLSS or DLAA choice), re-read on Apply",true},
         {"interpolation","Graphics","Interpolated frame rate","0, 1","1",S::Live,"GDL_SCENE_INTERPOLATE with the scene source on, re-read on Apply (request_scene); game logic keeps its own cadence",true},
         {"motion_blur","Graphics","Motion blur","off, low, high","off",S::Live,"GDL_MOTION_BLUR. A step of the upscale stage, from the scene renderer's own object and camera motion: low is a light smear (35% shutter, at most 1.2% of the picture height), high a 180 degree shutter (2.5%). Depth aware, never on the HUD, text or menus, never across a camera cut, sharp while paused. Needs the native scene renderer. Costs 0.2-0.5 ms of GPU time at 4K. Takes effect on the next frame."},
@@ -903,8 +916,8 @@ const std::vector<SettingInfo> &setting_catalog() {
         {"console_saves","Play style","Save progress automatically","0, 1","1",S::Live,"heroes in a level are saved with the game's own commit (PassportPlayerCommit) every minute, when the pause menu opens and when the window closes; the save files are written within 2 s of a change (docs/console_play.md)"},
         {"free_play","Play style","Free play","0, 1","1",S::Live,"holds the I/O ASIC free-play bit (0x8020E214 bit 0): starting, joining and continuing need no coins; off: the operator's pricing (coins); local play only"},
         {"health_gold_cost","Play style","Health cost in gold","0-4 gold per health point","0.5",S::Live,"free play only: buying health and continuing cost this much gold per health point of one purchase (operator option, 300-1000 health); a top-up needs the full price; a continue with the price comes back at full health, without it free at half health; 0: free"},
+        {"boss_pace","Play style","Boss pace","arcade, balanced, fast","balanced",S::Live,"damage factor of each hero against bosses by heroes in play (table 0x801570B8, CritterHurt): arcade 1/0.5/0.3/0.2 for 1-4 players, balanced 2/0.9/0.55/0.4, fast 3/1.25/0.75/0.55; local play only (runtime/boss_pace.h)"},
         {"continue_countdown","Play style","Continue countdown","0, 1","0",S::Live,"off: the continue offer does not time out; Fight, Magic or Turbo still count it down to give up"},
-        {"skip_code_entry","Play style","Remember each player's hero","0, 1","1",S::Live,"each player slot continues the hero it played last: the game's initials and code entries are filled in (saves/heroes.txt); a slot without one types initials once and the code is made for it; off: the arcade's initials and code entry"},
         {"start_opens_pause","Controls","Controller Start opens the pause menu","0, 1","1",S::Live,"on: a controller's Start pauses and A presses the arcade START only while that player is not in play (joining, continue); off: Start is the arcade START"},
         {"pN_gamepad_device","Controls","Player N controller","auto, none, a controller identity","auto",S::Live,"N is 1-4"},
         {"smooth_analog","Controls","Smooth analog movement","0, 1","1",S::Live,"Continuous stick direction and speed for local play; off restores arcade movement."},
@@ -922,7 +935,7 @@ const std::vector<SettingInfo> &setting_catalog() {
         {"key_service","Controls","Service credit (keyboard)","SDL key name or empty","9",S::Live,""},
         {"key_tilt","Controls","Tilt switch (keyboard)","SDL key name or empty","(empty)",S::Live,""},
         {"pad_test .. pad_tilt","Controls","Cabinet switches on any controller","button token or empty","(empty)",S::Live,""},
-        {"cheat_unlock_characters","Cheats","Unlock all characters","0, 1","0",S::Live,"the select screen's level-10 test (PassportClassLevel, 0x80064590, at 0x800841A4 and 0x8008427C) is answered true, so holding Turbo while choosing gives the class's hidden twin; read every frame, so it applies on the character select screen; ignored in online and LAN sessions (docs/cheats.md)"},
+        {"cheat_unlock_characters","Cheats","Unlock all characters","0, 1","0",S::Live,"the select screen's level-10 test (PassportClassLevel, 0x80064590, at 0x800841A4 and 0x8008427C) is answered true, and Left/Right past either end of the row (clamp at 0x80084174) or a Turbo press (tests at 0x8008418C and 0x8008425C) toggles the hidden twin, so the cursor cycles all sixteen heroes; read every frame, so it applies on the character select screen; ignored in online and LAN sessions (docs/cheats.md)"},
         {"volume","Audio","Master volume","0-1","1",S::Live,""},
         {"audio_device","Audio","Output device","a playback device name, empty for the system default","(empty)",S::Live,"switches on Apply; a device that is gone falls back to the system default"},
         {"audio_boost_db","Audio","Output boost","0-24 dB","12",S::Live,"makeup gain for the quiet arcade mix; a limiter prevents clipping; GDL_AUDIO_GAIN_DB in the environment wins"},
@@ -933,6 +946,7 @@ const std::vector<SettingInfo> &setting_catalog() {
         {"audio_reverb","Audio","Room ambience","off, subtle, realm","off",S::Live,"a quiet synthetic room; realm picks open air, hall, chamber or cavern from the current realm"},
         {"audio_music","Audio","Music","original, enhanced","enhanced",S::Live,"enhanced runs the board's music apart from the effects (a second sound board decodes it from your own game data) and resamples, widens and extends it at the device rate; original plays the arcade mix untouched (docs/audio/STEMS.md). Turning enhanced ON needs a restart of the game (the second sound board is created at start); switching to original applies at once"},
         {"audio_voice","Audio","Voices","original, enhanced","enhanced",S::Live,"enhanced runs the narrator and character voices apart from the effects and clears them up (rumble filter, presence, de-esser, level matching); original leaves them in the arcade mix. Turning enhanced ON needs a restart of the game (the second sound board is created at start); switching to original applies at once"},
+        {"attract_sound","Audio","Attract sound","off, on","off",S::Live,"off mutes the arcade's own attract audio (announcer, demo sound) on the title screen and plays the castle theme (castle1.s, from your own game data) without a break over every fly-over and transition; on plays the arcade attract audio"},
         {"audio_ducking","Audio","Music ducking","off, on","on",S::Live,"on lowers the music a few dB while the narrator speaks (character shouts dip it a third as far); needs Voices = enhanced"},
     };
     return catalog;
@@ -969,6 +983,11 @@ std::vector<std::pair<std::string,std::string>> scene_option_environment(const P
     add("GDL_SCENE_RT",settings.ray_traced_lighting,settings.ray_traced_lighting!="off");
     add("GDL_SCENE_RT_GI",settings.ray_traced_gi,settings.ray_traced_gi!="off");
     add("GDL_SCENE_PT",settings.path_tracing,settings.path_tracing!="off");
+    // Bounce lighting controls (numbers, the renderer reads them with atoi): quality scales the bounce ray/cache budget,
+    // depth is the path-tracing indirect bounce count. Translucent shadows and wind are read by the renderer/shader too.
+    add("GDL_SCENE_BOUNCE_QUALITY",settings.bounce_quality=="high"?"3":settings.bounce_quality=="medium"?"2":settings.bounce_quality=="low"?"1":"0",settings.bounce_quality!="high");
+    add("GDL_SCENE_BOUNCE_DEPTH",settings.bounce_depth,settings.bounce_depth!="2");
+    add("GDL_SCENE_TRANSLUCENT_SHADOWS",settings.translucent_shadows=="high"?"2":settings.translucent_shadows=="low"?"1":"0",settings.translucent_shadows!="off");
     // De-lit albedo: the renderer reads an unset variable as auto (on whenever a ray-traced scene exists).
     add("GDL_SCENE_DELIT",settings.delit_albedo,settings.delit_albedo!="auto");
     // The renderer reads an unset GDL_SCENE_RT_WORLD as nearby; it only matters with ray tracing on.
@@ -988,6 +1007,8 @@ std::vector<std::pair<std::string,std::string>> scene_option_environment(const P
     // The renderer reads these with atoi, so the value must be a number.
     add("GDL_SCENE_GPU_FX",settings.gpu_fx=="high"?"2":settings.gpu_fx=="standard"?"1":"0",settings.gpu_fx!="off");
     add("GDL_SCENE_ARROWS",settings.floor_arrows=="original"?"0":"1",settings.floor_arrows!="smooth");
+    add("GDL_SCENE_SLIME",settings.living_slimes=="off"?"0":"1",settings.living_slimes=="off");               // unset = on
+    add("GDL_SCENE_SLIME_SPAWNERS",settings.slime_generators=="off"?"0":"1",settings.slime_generators=="off"); // unset = on
     add("GDL_SCENE_DECALS",settings.decals=="high"?"2":settings.decals=="low"?"1":"0",settings.decals!="off");
     // special attack effects (numbers; the renderer also accepts off/standard/high and on/off words)
     add("GDL_SCENE_SPECIAL_FX",settings.special_fx=="high"?"2":settings.special_fx=="standard"?"1":"0",settings.special_fx!="off");
@@ -1075,8 +1096,9 @@ std::vector<std::pair<std::string,std::string>> renderer_environment(const PcSet
     variables.emplace_back("GDL_SCENE_ASPECT",aspect);
     const bool wide=settings.widescreen&&(settings.aspect_ratio=="custom"?settings.custom_aspect>4.0f/3.0f+0.01f:true);
     if(wide)variables.emplace_back("GDL_SCENE_CULL_MARGIN","1.15");
-    // Enemy activation, generators and placed-creature distance always retain the
-    // arcade's 4:3 gates. Widescreen changes presentation only.
+    // Widescreen gameplay (runtime/widescreen_gameplay.cpp): the game's 4:3 screen rules follow the drawn view's
+    // aspect, resolved live from the scene source; always emitted so Apply can switch it off again.
+    variables.emplace_back("GDL_WIDE_ACTIVATION",wide&&settings.wide_gameplay?"1":"0");
     return variables;
 }
 }

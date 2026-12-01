@@ -26,6 +26,8 @@ public:
     static constexpr size_t boot_rom_bytes=32768,dram_words=0x200000;
     explicit Dcs2(const uint8_t* boot_rom,size_t length);
     Dcs2(const Dcs2&)=delete;
+    Dcs2(Dcs2&&)=delete; // fetch_view_ points into this object's own members
+    Dcs2& operator=(Dcs2&&)=delete;
     Dcs2& operator=(const Dcs2&)=delete;
     bool advance_bus_ticks(uint64_t ticks);
     // Exclusive horizon: no observable DSP operation, timer or synchronization
@@ -159,6 +161,7 @@ private:
     } transfer_;
     std::array<uint8_t,boot_rom_bytes> boot_rom_{};
     std::array<uint32_t,512> program_{};
+    Adsp2104FetchView fetch_view_{};
     std::array<uint16_t,512> iram_{};
     std::array<uint16_t,65536> sram_{};
     std::vector<uint16_t> dram_;
@@ -263,7 +266,7 @@ private:
     mutable std::array<uint8_t,0x4000> quiet_prefix_count_{};
     // Run-ahead state. ahead_ counts DSP cycles of already executed work
     // that bus time has not reached; cycles_ always remains bus time.
-    struct Undo {uint16_t* word;uint16_t old;};
+    using Undo=Adsp2104UndoWord;
     bool run_ahead_=false,spec_guard_=false,spec_log_=false,spec_blocked_=false;
     uint64_t ahead_=0,spec_consumed_=0,spec_holdoff_=0;
     unsigned spec_cap_=64;
@@ -271,6 +274,14 @@ private:
     Adsp2104::Snapshot spec_snapshot_{};
     std::vector<Undo> spec_undo_;
     Stats stats_{};
+    // Derived only (never archived): direct pointers for the plain-RAM data
+    // addresses that read_data/write_data would serve without any side effect
+    // (SRAM/DRAM maps and unmapped IRAM; never ROM, the polling word or
+    // registers). Rebuilt by remap; DRAM entries follow dram_page_.
+    std::array<uint16_t*,0x4000> fast_read_{},fast_write_{};
+    struct DramRun {uint16_t start,offset,count;uint8_t table;};
+    std::vector<DramRun> dram_runs_;
+    Adsp2104DataView data_view_{};
     // Must follow board fields: the CPU's reset callback may inspect them.
     Adsp2104 cpu_;
     bool fail(const std::string& message);
@@ -280,6 +291,9 @@ private:
     void set_output_full(bool state);
     void remap();
     void update_bank_pointers();
+    uint16_t* fast_pointer(const Map& map,unsigned address)noexcept;
+    void rebuild_data_view()noexcept;
+    void refresh_dram_view()noexcept;
     uint16_t mapped_read(const Map& map)const;
     void mapped_write(const Map& map,uint16_t value);
     uint32_t peek_program(uint16_t address)const noexcept;

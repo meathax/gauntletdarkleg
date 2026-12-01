@@ -28,6 +28,9 @@
 #include "gore_stains.h"
 #include "gpu_fx.h"
 #include "scene_pickup_fx.h"
+#include "scene_slime_spawner.h"
+#include "scene_slime_spawner_shaders.h"
+#include "scene_slime_shaders.h"
 #include "hit_reaction.h"
 #include "special_fx/spfx_core.h"
 #include "special_fx/spfx_lights.h"
@@ -139,23 +142,31 @@ struct DrawCB {
     // special_fx L1 (special_fx/spfx_core.h): x emissive gain (0 = off), y soft-fade length (view units, 0 = shaft default),
     // z hot-texel threshold, w reserved
     float spfx[4];
+    float slime[9][4];                // living slime card (scene_slime.inl slime_batch; rtpad[2] bit 21)
 };
-static_assert(sizeof(DrawCB) == 608);
+static_assert(sizeof(DrawCB) == 752);
 struct FrameCB {
     float fogc[4], viewp[4], viewp_prev[4], screen[4], rt[4], light[4], shadeg[4];
     float fogt[64], gam[100], jit[4], smokep[4], lo[4], finish[4];
     float atmosphere[4], atmosphere_tint[4], world_x[4], world_y[4], world_z[4];
     float visual[4], performance[4];  // visual feature levels; adaptive sample scale and reserved diagnostics
     float bloom[4];                   // emissive bloom: strength, threshold, -, - (material model PBR)
-    float lava_n[4];                  // fluids (scene_fluids.inl): lava volume count, glow on the surroundings, haze height, -
+    float lava_n[4];                  // fluids (scene_fluids.inl): lava volume count, glow on the surroundings, -, -
     float lava_box[16][4];            // lava volumes: lo.x, lo.z, hi.x, hi.z (world)
     float lava_top[4][4];             // lava volumes: top y, four to a row
-    float ocean[4];                   // ocean water (scene_fluids.inl): wake point count, -, -, -
-    float wake[16][4];                // wake points of moving hulls: world x, z, age in seconds, speed, newest first
     float ocean_h[4], ocean_z[4];     // ocean water: horizon and zenith colour of the level's sky for the reflection (scene_fluids.inl ocean_sky_colours)
     float ocean_sun[4];               // ocean water: world direction towards the authored sun (scene_sky convention), strength
+    float sspawn_n[4];                // slime spawners (scene_slime_spawner.inl): floor glows, clock offset, debug, -
+    float sspawn[16][4];              // slime spawners: per floor glow world base + radius, glow rgb x strength + health
+    float slime_n[4];                 // living slimes (scene_slime.inl): glow count, strength, reach, -
+    float slime_glow[12][4];          // living slimes: view position of the glow, packed 8-bit rgb
+    float slime_m[4];                 // living slimes: trail groups, splats, clock, -
+    float slime_foot[12][4];          // living slimes: world floor centre + goo radius (same order as slime_glow)
+    float slime_trail[48][4];         // living slimes: 6 trails x 8 world points, w = 8 x width code + age (s); w < 0 unused
+    float slime_trail_b[6][4];        // living slimes: world bounding sphere of each trail
+    float slime_splat[8][4], slime_splat_p[8][4];   // death / generator goo splats: world centre + radius; age, seed, kind, packed rgb
 };
-static_assert(sizeof(FrameCB) <= 2048, "FrameCB is copied into a 2048-byte constant buffer (map_buffer(c.cb_frame, 2048))");
+static_assert(sizeof(FrameCB) <= 4096, "FrameCB is copied into a 4096-byte constant buffer (map_buffer(c.cb_frame, 4096))");
 constexpr uint32_t kDrawStride = 768, kMaxDraws = 32768;   // 592 bytes of constants (static_assert above), stride a multiple of 256
 constexpr uint32_t F_TEX0 = 1, F_TEX1 = 2, F_FOG = 4, F_AFFINE = 8, F_CLAMP_S0 = 16, F_CLAMP_T0 = 32, F_CLAMP_S1 = 64,
                    F_CLAMP_T1 = 128, F_A2C = 256, F_SCREEN = 512, F_FOG_ON = 1024, F_EXACT = 2048, F_NOJIT = 4096,
@@ -182,13 +193,24 @@ enum { kSpMask = 1000, kSpDeliver = 0, kSpSmoke, kSpAccum, kSpLayer, kSpDown, kS
        kSpLoRefresh = 1020, kSpNodeMask = 1021, kSpWaterSurfaceZ = 1022, kSpWaterSurfaceZNoCull = 1023 };   // Z: ocean water, writes the depth the arcade draw would have written
 constexpr unsigned kRtvLoCopy = 15;      // render target view of the arcade-grid destination copy (lo_copy)
 constexpr uint64_t kStaticVb = 64u << 20, kStaticIb = 32u << 20, kDynVb = 24u << 20;   // dynamic: 24 MiB holds Extreme gore at its caps
+constexpr size_t kMorphMaxVertices = 16384;   // keyframe morph: character meshes only (a CPU copy of their vertices is kept)
 constexpr DXGI_FORMAT kColour = DXGI_FORMAT_R8G8B8A8_UNORM, kMotion = DXGI_FORMAT_R16G16_FLOAT, kDepth = DXGI_FORMAT_D32_FLOAT,
                       kAccum = DXGI_FORMAT_R16G16B16A16_FLOAT;
 constexpr uint32_t kGoreTextureId = 0xFFFFFFFDu;
 constexpr unsigned kGoreTile = 32, kGoreAtlasWidth = 128, kGoreAtlasHeight = 96;
+constexpr unsigned kGoreDustTile = 10;   // soft-edged smooth dust patch for dry floor remains (bone, wood, stone, ice)
 
 unsigned gore_material_index(GoreMaterial material) {
     return std::min(static_cast<unsigned>(material), static_cast<unsigned>(GoreMaterial::kGlow));
+}
+
+// Floor patches of dry bodies and chunks sample the dust tile: the per-texel noise tiles of those materials are magnified
+// into a hard-edged, crawling grey speckle blob on the floor (chips and shards keep their own tile).
+unsigned gore_pool_tile(GoreMaterial material) {
+    switch (material) {
+        case GoreMaterial::kBone: case GoreMaterial::kWood: case GoreMaterial::kStone: case GoreMaterial::kIce: return kGoreDustTile;
+        default: return gore_material_index(material);
+    }
 }
 
 const std::array<uint8_t, kGoreAtlasWidth * kGoreAtlasHeight * 4>& gore_texture_atlas() {
@@ -251,6 +273,33 @@ const std::array<uint8_t, kGoreAtlasWidth * kGoreAtlasHeight * 4>& gore_texture_
                 }
             }
         }
+        // dust tile: lattice value noise (4 x 4 cells, smooth), full-strength centre fading to nothing at the rim
+        auto lattice = [](unsigned cx, unsigned cy) {
+            uint32_t h = (cx + 5u) * 0x9E3779B1u ^ (cy + 9u) * 0x85EBCA77u;
+            h ^= h >> 13; h *= 0xC2B2AE3Du; h ^= h >> 16;
+            return static_cast<float>(h & 255u) / 255.0f;
+        };
+        auto smooth_noise = [&](float u, float v) {
+            const float x = u * 4.0f, y = v * 4.0f;
+            const unsigned ix = static_cast<unsigned>(x), iy = static_cast<unsigned>(y);
+            float fx = x - static_cast<float>(ix), fy = y - static_cast<float>(iy);
+            fx = fx * fx * (3.0f - 2.0f * fx); fy = fy * fy * (3.0f - 2.0f * fy);
+            const float a = lattice(ix, iy), b = lattice(ix + 1u, iy), c = lattice(ix, iy + 1u), d = lattice(ix + 1u, iy + 1u);
+            return (a + (b - a) * fx) * (1.0f - fy) + (c + (d - c) * fx) * fy;
+        };
+        const unsigned dust_x = (kGoreDustTile & 3u) * kGoreTile, dust_y = (kGoreDustTile >> 2) * kGoreTile;
+        for (unsigned y = 0; y < kGoreTile; ++y) for (unsigned x = 0; x < kGoreTile; ++x) {
+            const float u = (x + 0.5f) / kGoreTile, v = (y + 0.5f) / kGoreTile;
+            const float du = u * 2.0f - 1.0f, dv = v * 2.0f - 1.0f;
+            const float r = std::sqrt(du * du + dv * dv);
+            const float t = std::clamp((r - 0.30f) / 0.60f, 0.0f, 1.0f);
+            const float edge = 1.0f - t * t * (3.0f - 2.0f * t);
+            const float cloud = 0.55f + 0.45f * smooth_noise(u * 0.75f, v * 0.75f);
+            const float shade = 0.84f + 0.16f * smooth_noise(0.2f + u * 0.7f, 0.3f + v * 0.7f);
+            const size_t offset = (static_cast<size_t>(dust_y + y) * kGoreAtlasWidth + dust_x + x) * 4u;
+            out[offset] = out[offset + 1] = out[offset + 2] = static_cast<uint8_t>(shade * 255.0f);
+            out[offset + 3] = static_cast<uint8_t>(std::clamp(edge * cloud, 0.0f, 1.0f) * 255.0f);
+        }
         return out;
     }();
     return pixels;
@@ -270,12 +319,19 @@ bool is_enemy_death_flash(const GuestRam& ram, const SceneObject& object) {
     return in_sequence(0x8021CF78u, 15) || in_sequence(0x8021CF8Cu, 10);
 }
 
-void gore_texture_uv(GoreMaterial material, float u, float v, float out[2]) {
-    const unsigned tile = gore_material_index(material);
+void gore_tile_uv(unsigned tile, float u, float v, float out[2]) {
     const float tx = static_cast<float>((tile & 3u) * kGoreTile);
     const float ty = static_cast<float>((tile >> 2) * kGoreTile);
     out[0] = (tx + 1.5f + std::clamp(u, 0.0f, 1.0f) * (kGoreTile - 3.0f)) / kGoreAtlasWidth;
     out[1] = (ty + 1.5f + std::clamp(v, 0.0f, 1.0f) * (kGoreTile - 3.0f)) / kGoreAtlasHeight;
+}
+
+void gore_texture_uv(GoreMaterial material, float u, float v, float out[2]) {
+    gore_tile_uv(gore_material_index(material), u, v, out);
+}
+
+void gore_pool_uv(GoreMaterial material, float u, float v, float out[2]) {
+    gore_tile_uv(gore_pool_tile(material), u, v, out);
 }
 
 // A level option: the explicit value (>= 0) or, with -1, the environment text (a name of the list or a digit); -1 / unknown = 0.
@@ -300,6 +356,7 @@ struct Tex {
     uint32_t srv = kSrvWhite; uint32_t w = 1, h = 1; bool clamp_s = false, clamp_t = false, valid = false;
     bool cutout = false;             // some texels have alpha below one half (ray-traced shadows test them)
     bool opaque = false;            // every texel has alpha 255 (safe for two-sided solid scenery)
+    bool hd_art = false;            // HD HUD pack art: authored as a finished display image, drawn past the DAC table
     float emitter_rgb[3] = {};
     float avg[3] = {0.5f, 0.5f, 0.5f};   // mean colour (ray-traced bounce of surfaces without a texture lookup)
     gdl::spfx::SpfxPalette spfx_pal;     // special_fx: palette of the art (core / rim / smoke), only while special_fx is on
@@ -319,8 +376,13 @@ struct Batch { uint32_t tex; int32_t lightmap; uint32_t first, count; float cent
 struct GpuMesh {
     uint32_t vbase = 0, vertex_count = 0;
     float bmin[3] = {0, 0, 0}, bmax[3] = {0, 0, 0};      // local bounding box (screen bounds of the water runs)
+    bool bounds_of_source = false;                       // bmin / bmax cover exactly the source Mesh's vertices (uploaded as is, not completed)
     std::vector<Batch> batches;
     unsigned shade = 0;
+    // keyframe morph (SceneObject::morph_lodrec): the uploaded vertices of character meshes and a hash of the index
+    // buffer, so two keys of one flipbook with the same topology can be blended into the dynamic buffer
+    std::vector<Vertex> cpu;
+    uint64_t topology = 0;
 };
 
 void rows_from(const Mat34& m, float out[3][4]) {
@@ -351,6 +413,7 @@ struct PreparedTexture {
     std::shared_ptr<const std::vector<uint8_t>> chr_texels;   // character shading: the texels of a small world texture
     uint64_t chr_hash = 0;
     bool installed = false;               // render thread: copied to the GPU and readable
+    bool hd_art = false;                  // the HUD pack replaced the arcade texels (Tex::hd_art)
     bool cutout = false;                  // some texels have alpha below one half
     bool opaque = false;
     float emitter_rgb[3] = {};
@@ -364,8 +427,10 @@ struct SceneRenderer::Impl {
     // DAC table set with set_dac_tables(): 33 knots per channel (r, g, b) at 8-bit inputs 0, 8, .., 256
     bool dac_set = false;
     float dac_knots[99] = {};
+    float gam_cache[99] = {}, gam_cache_g[3] = {};   // render(): gamma curve per channel for the last gamma value
+    bool gam_cache_valid[3] = {};
     TextureSource* tsrc;
-    std::map<uint32_t, std::vector<std::pair<TextureFinish, bool>>> texture_finishes;
+    std::unordered_map<uint32_t, std::vector<std::pair<TextureFinish, bool>>> texture_finishes;   // per model: looked up per batch
     std::pair<TextureFinish, bool> finish_for(const GuestRam& ram, uint32_t tid) {
         if (!tsrc || tid == kNoTexture) return {TextureFinish::Painted, false};
         auto [it, added] = texture_finishes.try_emplace(tid >> 16);
@@ -377,7 +442,7 @@ struct SceneRenderer::Impl {
     }
     // Texture names that say "glass": the one name evidence (besides the material pack) that a translucent grey draw is a pane
     // and not a shadow blob, a light shaft or a spirit effect (docs/scene_render.md section 19.8).
-    std::map<uint32_t, std::vector<bool>> texture_glass;
+    std::unordered_map<uint32_t, std::vector<bool>> texture_glass;
     bool named_glass(const GuestRam& ram, uint32_t tid) {
         if (!tsrc || tid == kNoTexture) return false;
         auto [it, added] = texture_glass.try_emplace(tid >> 16);
@@ -421,6 +486,9 @@ struct SceneRenderer::Impl {
     std::unordered_set<uint64_t> dumped_textures;
     Com<ID3D12Resource> neutral_tex[kMapCount];
     RenderStats stats;
+    // 2D screens (stats.full_frame_2d): an 8 x 6 coverage grid of the 4:3 frame, marked by this frame's opaque drawn
+    // blits and reset at its start.
+    uint64_t blit_cover_ = 0;
     float game_w = 512.0f, wide_dx = 0.0f;
     GeometryCache geo;
 
@@ -514,6 +582,8 @@ struct SceneRenderer::Impl {
     } spfx;
     bool spfx_palettes = false;           // prepare(): extract the special_fx palette of every texture
     bool no_motion = false;               // the draws being submitted own no motion vector (particles)
+    std::unordered_map<const Mesh*, std::pair<uint64_t, bool>> mask_card_cache;   // mask_card(): meshes with a two-texture alpha-mask triangle (signature, result)
+    std::unordered_map<const Mesh*, std::pair<uint64_t, bool>> glow_obj_cache;   // glow_obj(): meshes whose luminous cards dominate (signature, result)
     bool glow_overlay = false;            // a luminous glow card: blends its albedo / material into the G-buffer, keeps the rest (F_GLOW_CARD)
     bool cutout_overlay = false;          // an alpha-blended cut-out card: owns the G-buffer only where opaque (rtpad[2] bit 31)
     Com<ID3D12PipelineState> pso_down, pso_down_depth, pso_lo_exact, pso_lo_exact_noz, pso_ratio, pso_smooth, pso_apply, pso_lo_refresh;
@@ -574,7 +644,8 @@ struct SceneRenderer::Impl {
     std::vector<Com<ID3D12Resource>> textures;
     uint32_t next_srv = kSrvFirstTexture;
     std::unordered_map<uint32_t, Tex> tex_cache, hud_tex_cache, hud_hd_tex_cache;   // the HUD pack's own cache (hud_hd_on)
-    std::map<std::pair<uint32_t, uint32_t>, Tex> lm_cache;
+    struct LmKeyHash { size_t operator()(const std::pair<uint32_t, uint32_t>& k) const { return std::hash<uint64_t>()((static_cast<uint64_t>(k.first) << 32) | k.second); } };
+    std::unordered_map<std::pair<uint32_t, uint32_t>, Tex, LmKeyHash> lm_cache;   // looked up per batch
     std::unordered_map<const Mesh*, GpuMesh> mesh_cache;
     int bound_vb = -1;
     ID3D12PipelineState* bound_pso = nullptr;
@@ -586,12 +657,21 @@ struct SceneRenderer::Impl {
     std::string audit_buf;
     std::unordered_map<uint32_t, std::string> audit_names;
     bool audit_on() const { return !audit_path.empty(); }
+    // Model slots without a readable name directory yet (the level's models still loading): the name is not known, so it is
+    // not cached; the slot is read again at most every 30 frames until it answers (audit_name_unknown tells the callers)
+    std::unordered_map<uint32_t, uint32_t> audit_name_retry;   // model slot -> frame of the last empty answer
+    bool audit_name_unknown = false;                         // the last audit_tex_name call could not read the slot's names
     const char* audit_tex_name(const GuestRam& ram, uint32_t tid) {
+        audit_name_unknown = false;
         if (!tsrc || tid == kNoTexture) return "-";
         auto it = audit_names.find(tid);
         if (it == audit_names.end()) {
+            const uint32_t model = tid >> 16;
+            if (auto r = audit_name_retry.find(model); r != audit_name_retry.end() && fluid_frame_no - r->second < 30) { audit_name_unknown = true; return "?"; }
+            const auto names = tsrc->texture_names(ram, model);
+            if (names.empty()) { audit_name_retry[model] = fluid_frame_no; audit_name_unknown = true; return "?"; }
+            audit_name_retry.erase(model);
             std::string n = "?";
-            const auto names = tsrc->texture_names(ram, tid >> 16);
             if ((tid & 0xffff) < names.size() && !names[tid & 0xffff].empty()) n = names[tid & 0xffff];
             it = audit_names.emplace(tid, std::move(n)).first;
         }
@@ -623,6 +703,7 @@ struct SceneRenderer::Impl {
     std::vector<gdl::rt::MeshBatch> rt_batches;
     std::vector<float> rt_radii;
     std::vector<uint16_t> rt_order, rt_rest;
+    std::vector<std::pair<float, const SpriteNode*>> sprite_order;   // per-frame sorted sprites (capacity kept)
     // Off-screen casters: opaque objects drawn in recent frames that did not move are kept as instances for a while
     // after they leave the drawn set (the capture only holds what the game drew), at their last world placement.
     struct RtGhost { const Mesh* mesh = nullptr; Mat34 world{}; std::vector<gdl::rt::GeoRecord> recs; uint8_t mask = 2; bool cut = false;
@@ -646,7 +727,7 @@ struct SceneRenderer::Impl {
     float world_radius = 140.0f;
     std::unordered_map<uint64_t, WorldRes> world_res;
     std::vector<SceneObject> rt_extra_objs;                // extras to build this frame (model-view under the displayed view)
-    std::unordered_set<uint64_t> rt_drawn_keys;
+    std::vector<uint64_t> rt_drawn_keys;      // sorted node keys of the drawn objects (rt_world_prepass): no node allocations per frame
     uint32_t tex_gen = 1;                                  // bumped when a cached texture is replaced (cached records hold its slot)
     uint32_t world_emitted = 0, world_built = 0, world_cap = 0, world_blas_cap = 0;
     uint32_t world_hyst_kept = 0, world_dropped_cap = 0, world_deferred = 0;      // diagnostics of the admission (rt_world_policy.h)
@@ -676,11 +757,15 @@ struct SceneRenderer::Impl {
 
     Impl(const RenderOptions& o, TextureSource* t, const DeviceBinding& b) : opt(o), tsrc(t), binding(b) {
         if (opt.exact565) opt.msaa = 1;
+        if (const char* km = std::getenv("GDL_SCENE_KEYMORPH"); km && *km && std::atoi(km) == 0) smooth_keys = false;
         if (const char* arrows = std::getenv("GDL_SCENE_ARROWS"); opt.exact565 || (arrows && *arrows && std::atoi(arrows) == 0)) smooth_arrows = false;
         relief_level = opt.exact565 ? 0u : static_cast<unsigned>(choice_level(opt.parallax_relief, std::getenv("GDL_SCENE_PARALLAX_RELIEF"),
                                                                              {"off", "low", "high"}));
         water_level = opt.exact565 ? 0u : static_cast<unsigned>(choice_level(opt.water_quality, std::getenv("GDL_SCENE_WATER_QUALITY"),
                                                                             {"off", "standard", "enhanced", "ultra"}));
+        // the water is composed one sample per pixel: with MSAA it would silently keep the arcade look, so water above off wins
+        // over MSAA (as ray tracing does); the upscaler / AA of the chosen mode still applies
+        if (water_level > 0) opt.msaa = 1;
         rt_requested = opt.rt_level >= 0 ? opt.rt_level : gdl::rt::parse_level(std::getenv("GDL_SCENE_RT"));
         rt_gi_requested = opt.rt_gi_level >= 0 ? opt.rt_gi_level :
                           gdl::rt::parse_level(std::getenv("GDL_SCENE_RT_GI"));
@@ -820,7 +905,7 @@ struct SceneRenderer::Impl {
 
     Com<ID3DBlob> compile(const char* entry, const char* target, const char* extra_macro = nullptr) {
         // bytecode cache: <dir>/scene_<entry>_<fnv1a of the source>.cso
-        const std::string shader_src = sky_backdrop_source(character_shader_source());   // kSceneShader, plus the character code and the sky backdrop sampler when on
+        const std::string shader_src = slime_shader_source(ssp_source(sky_backdrop_source(character_shader_source())));   // + living slimes (scene_slime.inl)   // kSceneShader, plus the character code and the sky backdrop sampler when on (+ slime spawners)
         std::string cache;
         if (!opt.shader_cache_dir.empty()) {
             uint64_t h = 1469598103934665603ull;
@@ -851,6 +936,7 @@ struct SceneRenderer::Impl {
         if (relief_level) macros.push_back({"GDL_PARALLAX", "1"});
         if (relief_level > 1) macros.push_back({"GDL_DISPLACE", "1"});
         if (character_level) macros.push_back({"GDL_CHARACTER_SHADING", "1"});
+        if (slime_level) macros.push_back({"GDL_SLIME_GLOW", "1"});     // living slimes light their surroundings (scene_slime.inl)
         if (water_level) macros.push_back({"GDL_FLUIDS", "1"});
         if (extra_macro) macros.push_back({extra_macro, "1"});
         macros.push_back({nullptr, nullptr});
@@ -1062,7 +1148,7 @@ struct SceneRenderer::Impl {
         for (FrameCtx& c : ctx) {
             c.vb_dyn_p = map_buffer(c.vb_dyn, kDynVb, "dynamic vertices");
             c.cb_draw_p = map_buffer(c.cb_draw, static_cast<uint64_t>(kDrawStride) * kMaxDraws, "draw constants");
-            c.cb_frame_p = map_buffer(c.cb_frame, 2048, "frame constants");
+            c.cb_frame_p = map_buffer(c.cb_frame, 4096, "frame constants");
             c.query_buf = committed(buffer_desc(8 * (2 + kPassMarks)), D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, "query buffer");
         }
         pass_profiler_open();     // GDL_SCENE_GPU_PASSES (scene_perf.inl)
@@ -1108,6 +1194,7 @@ struct SceneRenderer::Impl {
         ps_mask = compile("PSMask", "ps_5_0");
         if (water_on) { ps_water = compile("PSWater", "ps_5_0"); ps_water_resolve = compile("PSWaterResolve", "ps_5_0"); static const char* const fk[4] = {nullptr, "GDL_FLUID_LAVA", "GDL_FLUID_ICE", "GDL_FLUID_MISC"};
             for (int k = 1; k < 4; ++k) { ps_fluid[k] = compile("PS", "ps_5_0", fk[k]); if (rt) ps_rt_fluid[k] = compile("PSRT", "ps_5_0", fk[k]); } }
+        if (slime_level) { ps_slime = compile("PS", "ps_5_0", "GDL_SLIME"); if (rt) ps_rt_slime = compile("PSRT", "ps_5_0", "GDL_SLIME"); }   // living slime cards (scene_slime.inl)
         if (soft_on || spfx.soft) ps_soft_depth = compile(opt.msaa > 1 ? "PSSoftDepthMS" : "PSSoftDepth", "ps_5_0");
         vs_post = compile("VSPost", "vs_5_0"); ps_accum = compile("PSAccum", "ps_5_0"); ps_smoke = compile("PSSmoke", "ps_5_0");
         ps_deliver = compile(opt.msaa > 1 ? "PSDeliverMS" : "PSDeliver", "ps_5_0");
@@ -1297,7 +1384,7 @@ struct SceneRenderer::Impl {
                              (rt_frame ? 0x2000u : 0) | (particle ? 0x4000u : 0) | (tess_draw ? 0x20000u : 0u) |
                              ((glow_overlay && rt_frame && st.zwrite) ? 0x40000u : 0u) |
                              ((cutout_overlay && !glow_overlay && rt_frame && st.zwrite) ? 0x80000u : 0u) |
-                             ((glow_overlay && !exact) ? 0x100000u : 0u) | (fluid_draw << 21);
+                             ((glow_overlay && !exact) ? 0x100000u : 0u) | (fluid_draw << 21) | (slime_draw ? 0x800000u : 0u);
         auto it = psos.find(key);
         if (it != psos.end()) return it->second.get();
         static const D3D12_INPUT_ELEMENT_DESC layout[] = {
@@ -1317,6 +1404,7 @@ struct SceneRenderer::Impl {
         if (particle && gs_particle) d.GS = {gs_particle->GetBufferPointer(), gs_particle->GetBufferSize()};
         ID3DBlob* pblob = rt_frame ? ps_rt.get() : ps.get();
         if (fluid_draw) { ID3DBlob* f = rt_frame ? ps_rt_fluid[fluid_draw].get() : ps_fluid[fluid_draw].get(); if (f) pblob = f; }
+        if (slime_draw) { ID3DBlob* f = rt_frame ? ps_rt_slime.get() : ps_slime.get(); if (f) pblob = f; }   // scene_slime.inl
         d.PS = {pblob->GetBufferPointer(), pblob->GetBufferSize()};
         if (tess_draw && hs_disp && ds_disp) {
             d.HS = {hs_disp->GetBufferPointer(), hs_disp->GetBufferSize()};
@@ -1378,7 +1466,8 @@ struct SceneRenderer::Impl {
         d.RasterizerState.FrontCounterClockwise = TRUE;   // front = counter-clockwise as seen on screen (Voodoo sign rule folded into the index order)
         d.RasterizerState.MultisampleEnable = opt.msaa > 1;
         d.DepthStencilState.DepthEnable = st.depth_test || st.zwrite;
-        d.DepthStencilState.DepthWriteMask = st.zwrite ? D3D12_DEPTH_WRITE_MASK_ALL : D3D12_DEPTH_WRITE_MASK_ZERO;
+        // a glow card never writes depth: its quad would z-fail the alpha-sorted water drawn behind it (water holes around lanterns)
+        d.DepthStencilState.DepthWriteMask = (st.zwrite && !(glow_overlay && !exact)) ? D3D12_DEPTH_WRITE_MASK_ALL : D3D12_DEPTH_WRITE_MASK_ZERO;
         d.DepthStencilState.DepthFunc = st.depth_test ? D3D12_COMPARISON_FUNC_GREATER_EQUAL : D3D12_COMPARISON_FUNC_ALWAYS;   // reverse-Z
         d.InputLayout = {layout, 5};
         d.PrimitiveTopologyType = (tess_draw && hs_disp) ? D3D12_PRIMITIVE_TOPOLOGY_TYPE_PATCH : D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
@@ -1672,9 +1761,11 @@ struct SceneRenderer::Impl {
         const uint8_t* const original=rgba;   // the decoded arcade texels: hashes and class maps are keyed by them
         std::vector<uint8_t> hd_replacement;
         uint32_t hd_scale=4;
-        if((world_texture||hud_hd)&&gdl::textures::replacement(rgba,w,h,hd_replacement,hud_hd&&!world_texture,&hd_scale)){rgba=hd_replacement.data();w*=hd_scale;h*=hd_scale;}
+        const bool hd_hud_art=(world_texture||hud_hd)&&gdl::textures::replacement(rgba,w,h,hd_replacement,hud_hd&&!world_texture,&hd_scale);
+        if(hd_hud_art){rgba=hd_replacement.data();w*=hd_scale;h*=hd_scale;}
         const auto prep_t0 = std::chrono::steady_clock::now();
         auto out = std::make_shared<PreparedTexture>();
+        out->hd_art = hd_hud_art && hud_hd && !world_texture;
         std::vector<std::vector<uint8_t>> levels;
         levels.emplace_back(rgba, rgba + static_cast<size_t>(w) * h * 4);
         uint32_t lw = w, lh = h;
@@ -1774,7 +1865,7 @@ struct SceneRenderer::Impl {
         t.srv = next_srv++;
         device->CreateShaderResourceView(pt.tex.get(), nullptr, srv_cpu(t.srv));
         t.w = pt.w; t.h = pt.h; t.clamp_s = (texture_mode & 0x40) != 0; t.clamp_t = (texture_mode & 0x80) != 0; t.valid = true;
-        t.cutout = pt.cutout; t.opaque = pt.opaque;
+        t.cutout = pt.cutout; t.opaque = pt.opaque; t.hd_art = pt.hd_art;
         t.content_hash = pt.content_hash;
         if (pt.material) install_material(pt.material, t);
         if (pt.delit) { const Tex d = install(*pt.delit, texture_mode); if (d.valid) t.delit_srv = d.srv; }   // de-lit copy (ray-traced frames)
@@ -1893,7 +1984,7 @@ struct SceneRenderer::Impl {
         adopt_textures.clear();
     }
     void forget_mesh(const Mesh* m) {
-        mesh_cache.erase(m);
+        mesh_cache.erase(m); mask_card_cache.erase(m);
         if (rt) rt->forget_mesh(m);
         for (auto it = rt_ghosts.begin(); it != rt_ghosts.end();) it = it->second.mesh == m ? rt_ghosts.erase(it) : std::next(it);
         for (auto it = world_res.begin(); it != world_res.end();) it = it->second.mesh == m ? world_res.erase(it) : std::next(it);
@@ -1927,6 +2018,7 @@ struct SceneRenderer::Impl {
     // texture name, until the flush). The filled-in copy of a frame lives in tex_cache under kArrowSolidKey | frame id.
     static constexpr uint32_t kArrowSolidKey = 0x40000000u;   // above every model << 16 | index, below the prop ids
     bool smooth_arrows = true;
+    bool smooth_keys = true;    // keyframe morph of creature flipbooks (GDL_SCENE_KEYMORPH=0: the arcade's stepped keys)
     std::unordered_map<uint32_t, bool> arrow_tids;
     bool arrow_texture(const GuestRam& ram, uint32_t tid) {
         auto it = arrow_tids.find(tid);
@@ -2039,6 +2131,24 @@ struct SceneRenderer::Impl {
             ++stats.textures_missing;
         }
         return cache.emplace(tid, t).first->second;
+    }
+
+    const Tex* stage_hud_art(int image) {
+        const uint32_t id = 0xfffe0000u | static_cast<uint32_t>(image);
+        const auto existing = hud_hd_tex_cache.find(id);
+        if (existing != hud_hd_tex_cache.end())
+            return existing->second.valid ? &existing->second : nullptr;
+        char key[17];
+        std::snprintf(key, sizeof(key), "a31e5e1ec70000%02x", static_cast<unsigned>(image));
+        std::vector<uint8_t> rgba;
+        uint32_t scale = 4;
+        const uint32_t height = image == 12 ? 18 : 32;
+        Tex art;
+        if (gdl::textures::replacement_key(key, 128, height, rgba, true, &scale))
+            art = upload(rgba.data(), 128 * scale, height * scale, 0, false);
+        art.hd_art = art.valid;   // pack art (stage titles / status plate): display colours
+        auto& stored = hud_hd_tex_cache.emplace(id, art).first->second;
+        return stored.valid ? &stored : nullptr;
     }
 
     const Tex& lightmap(const GuestRam& ram, const LightMapDesc& lm) {
@@ -2214,6 +2324,7 @@ struct SceneRenderer::Impl {
         gm.vbase = static_cast<uint32_t>(vb_static_used / sizeof(Vertex));
         for (int k = 0; k < 3; ++k) { gm.bmin[k] = 1e30f; gm.bmax[k] = -1e30f; }
         for (size_t i = 0; i < nv; ++i) for (int k = 0; k < 3; ++k) { gm.bmin[k] = std::min(gm.bmin[k], g.pos[3 * i + k]); gm.bmax[k] = std::max(gm.bmax[k], g.pos[3 * i + k]); }
+        gm.bounds_of_source = nv > 0 && g.pos.size() >= nv * 3 && &g == cache_key;
         std::vector<Vertex> vertices(nv);
         for (size_t i = 0; i < nv; ++i) {
             std::memcpy(vertices[i].pos, &g.pos[3 * i], 12);
@@ -2342,6 +2453,13 @@ struct SceneRenderer::Impl {
             if (!t.cull || !t.sign) append_winding(t.i0, t.i2, t.i1);
         }
         if (open && n) { cur.count = n; gm.batches.push_back(cur); }
+        if (g.mesh_type != 7 && vertices.size() <= kMorphMaxVertices) {
+            uint64_t h = 1469598103934665603ull ^ vertices.size();
+            for (uint32_t i : indices) h = (h ^ i) * 1099511628211ull;
+            for (const Batch& b : gm.batches) h = (h ^ (static_cast<uint64_t>(b.first - first) << 32 | b.count)) * 1099511628211ull;
+            gm.topology = h;
+            gm.cpu = vertices;
+        }
         std::memcpy(vb_static_p + vb_static_used, vertices.data(), vertices.size() * sizeof(Vertex));
         std::memcpy(ib_static_p + ib_static_used, indices.data(), indices.size() * sizeof(uint32_t));
         gm.vertex_count = static_cast<uint32_t>(vertices.size());
@@ -2559,11 +2677,16 @@ struct SceneRenderer::Impl {
         if (st.fog) cb.flags |= F_FOG;
         if (fog_on) cb.flags |= F_FOG_ON;
         if (a2c) cb.flags |= F_A2C;
+        // 2D layer: HD HUD pack art is a finished display image; the DAC table (an arcade CRT lift, ~x^(1/1.7))
+        // would raise its shadows and flatten it. Arcade texels keep the table (scene_shaders.h spfx.w).
+        if ((cb.flags & F_NOJIT) && t0 && t0->valid && t0->hd_art) cb.spfx[3] = 1.0f;
         std::memcpy(fx->cb_draw_p + static_cast<size_t>(draw_count) * kDrawStride, &cb, sizeof cb);
         fluid_draw = 0;
         if (water_on) { const uint32_t fkind = (cb.rtpad[2] >> 12) & 3u; fluid_draw = fkind != 0u ? fkind : (((cb.rtpad[2] >> 18) & 7u) != 0u ? 3u : 0u); }
+        slime_draw = slime_level && (cb.rtpad[2] & kSlimeDrawBit) != 0u;     // living slime card (scene_slime.inl)
+        if (slime_draw) fluid_draw = 0;
         ID3D12PipelineState* const state = override_pso ? override_pso : pso(st, a2c, cull, (cb.flags & F_PARTICLE) != 0);
-        fluid_draw = 0;
+        fluid_draw = 0; slime_draw = false;
         if (bound_pso != state) set_pipeline_state(state);
         cmd->SetGraphicsRootConstantBufferView(0, fx->cb_draw->GetGPUVirtualAddress() + static_cast<UINT64>(draw_count) * kDrawStride);
         const uint32_t srv0 = t0 && t0->valid ? t0->srv : kSrvWhite;
@@ -2575,6 +2698,31 @@ struct SceneRenderer::Impl {
         ++draw_count;
         ++stats.draws;
         return true;
+    }
+
+    // Keyframe morph (SceneObject::morph_lodrec / morph_w): blends the object's uploaded vertices with those of the other
+    // key into the dynamic buffer. Returns the vertex base to draw the object's own batches with: the dynamic copy, or
+    // gm.vbase (as it is) when there is nothing to blend, the keys differ in topology or the dynamic buffer is full.
+    int32_t morph_vertices(const GuestRam& ram, const SceneObject& o, const GpuMesh& gm) {
+        const int32_t own = static_cast<int32_t>(gm.vbase);
+        if (!o.morph_lodrec || o.morph_w <= 0.0f || opt.exact565 || !smooth_keys || gm.cpu.empty()) return own;
+        const Mesh* other = geo.get(ram, o.obj_id >> 16, o.morph_lodrec);
+        if (!other) return own;
+        const GpuMesh& om = gpu_mesh(ram, *other);
+        if (om.topology != gm.topology || om.cpu.size() != gm.cpu.size()) { ++stats.morph_mismatch; return own; }
+        uint32_t first = 0;
+        Vertex* d = dyn(static_cast<uint32_t>(gm.cpu.size()), first);
+        if (!d) return own;
+        const float w = std::min(o.morph_w, 1.0f), w0 = 1.0f - w;
+        for (size_t i = 0; i < gm.cpu.size(); ++i) {
+            const Vertex& a = gm.cpu[i];
+            const Vertex& b = om.cpu[i];
+            d[i] = a;
+            for (int k = 0; k < 3; ++k) { d[i].pos[k] = a.pos[k] * w0 + b.pos[k] * w; d[i].nrm[k] = a.nrm[k] * w0 + b.nrm[k] * w; }
+            d[i].shade = a.shade * w0 + b.shade * w;
+        }
+        ++stats.morphs;
+        return static_cast<int32_t>(first);
     }
 
     Vertex* dyn(uint32_t count, uint32_t& first) {
@@ -2605,49 +2753,6 @@ struct SceneRenderer::Impl {
             m[1 * 3 + j] = x1 * sz + y1 * cz;
             m[2 * 3 + j] = z2;
         }
-    }
-
-    // Ambient mote look per realm (realm id at 0x8021CE90; -1 = unthemed dungeon dust, as scene_sky.h's sky_realm).
-    enum class MoteKind : uint8_t { Drift, Fall, Rise, Stream, Wander };
-    enum class MoteCycle : uint8_t { Steady, Breathe, Blink, Gust, Flicker };
-    struct MoteStyle {
-        MoteKind kind = MoteKind::Drift;
-        MoteCycle cycle = MoteCycle::Breathe;
-        float keep = 0.5f;                 // share of the grid's motes drawn
-        float height = 8.0f;               // vertical span above the floor
-        float speed = 0.35f;               // drift rate / fall, rise or wind speed
-        float size = 1.0f, alpha = 0.45f;
-        float colour[3] = {0.66f, 0.75f, 0.82f};
-        float palette_mix = 1.0f;          // 0 = own colour, 1 = the level's atmosphere colour
-        bool wisp = false, hue_shift = false;
-    };
-    static MoteStyle mote_style(int realm) {
-        MoteStyle s;
-        auto tint = [&](float r, float g, float b, float mix) { s.colour[0] = r; s.colour[1] = g; s.colour[2] = b; s.palette_mix = mix; };
-        switch (realm) {
-        case 1:  tint(1.00f, 0.90f, 0.72f, 0.45f); s.alpha = 0.40f; s.height = 7.0f; break;                  // castle: warm hall dust
-        case 2:  s.kind = MoteKind::Fall; s.cycle = MoteCycle::Steady; s.keep = 0.40f; s.speed = 1.0f;        // mountain: light snow
-                 s.height = 8.0f; s.size = 0.8f; s.alpha = 0.55f; tint(0.92f, 0.96f, 1.00f, 0.20f); break;
-        case 3:  s.kind = MoteKind::Stream; s.cycle = MoteCycle::Gust; s.keep = 0.55f; s.speed = 5.0f;        // desert: blown sand
-                 s.height = 1.6f; s.size = 0.7f; tint(1.00f, 0.82f, 0.55f, 0.30f); break;
-        case 4:  s.kind = MoteKind::Wander; s.cycle = MoteCycle::Blink; s.keep = 0.30f; s.height = 3.0f;      // forest: fireflies
-                 s.size = 1.3f; s.alpha = 0.90f; tint(0.80f, 1.00f, 0.35f, 0.15f); break;
-        case 5:  tint(1.00f, 0.82f, 0.50f, 0.35f); s.keep = 0.45f; s.alpha = 0.40f; s.speed = 0.25f;          // temple: incense motes
-                 s.height = 7.0f; break;
-        case 6:  s.kind = MoteKind::Rise; s.cycle = MoteCycle::Flicker; s.keep = 0.45f; s.speed = 1.2f;       // hell: embers
-                 s.height = 7.0f; s.size = 0.8f; s.alpha = 0.80f; tint(1.00f, 0.45f, 0.12f, 0.20f); break;
-        case 7:  tint(0.95f, 0.92f, 0.80f, 0.40f); s.keep = 0.40f; break;                                      // town: dust and pollen
-        case 8:  s.kind = MoteKind::Fall; s.cycle = MoteCycle::Steady; s.speed = 0.45f; s.size = 0.9f;        // battlefield: drifting ash
-                 tint(0.55f, 0.53f, 0.50f, 0.30f); break;
-        case 9:  s.kind = MoteKind::Fall; s.cycle = MoteCycle::Steady; s.keep = 0.65f; s.speed = 1.3f;        // ice: snowfall
-                 s.height = 9.0f; s.size = 0.85f; s.alpha = 0.60f; tint(0.92f, 0.96f, 1.00f, 0.20f); break;
-        case 10: s.keep = 0.45f; s.alpha = 0.50f; s.speed = 0.30f; s.hue_shift = true; break;                  // dream: shifting sparkles
-        case 11: s.keep = 0.25f; s.alpha = 0.22f; s.size = 2.0f; s.speed = 0.40f; s.height = 6.0f;             // sky: thin mist wisps
-                 s.wisp = true; tint(0.90f, 0.94f, 1.00f, 0.30f); break;
-        case 12: s.keep = 0.0f; break;                                                                          // secret: space, none
-        default: break;
-        }
-        return s;
     }
 
     static std::array<float, 3> atmosphere_colour(const SceneFrame& f, bool themed) {
@@ -2899,7 +3004,11 @@ struct SceneRenderer::Impl {
             }
             if (!n) continue;
             const bool additive = layer == realm_hub::kSkyAdd || layer == realm_hub::kGlowAdd;
-            const bool soft = layer == realm_hub::kFogAlpha && soft_on;   // sky layers: hard depth test (the sky ring is close behind)
+            // Sky layers: a short soft fade (about 1.7 units at the ring) instead of a hard depth test. The painted sky ring is
+            // only a few units behind the dioramas, so a hard test cut sky bands, beams and aurora along straight lines
+            // wherever they crossed it (horizontal steps in the mountain sky, vertical edges on the desert beam).
+            const bool sky = layer == realm_hub::kSkyAlpha || layer == realm_hub::kSkyAdd;
+            const bool soft = (layer == realm_hub::kFogAlpha || sky) && soft_on;
             DrawState ds = particle_state(0, 0x800000u);
             ds.blend_src = 1; ds.blend_dst = additive ? 4 : 5;
             ds.depth_test = true; ds.zwrite = false;
@@ -2908,6 +3017,7 @@ struct SceneRenderer::Impl {
             if (soft) {
                 if (soft_depth_dirty) { resolve_soft_depth(targets, dsv); bind_vb(1); }
                 t0.mat_srv = kSrvSoftBlock; cb.flags |= F_SOFT;
+                if (sky) cb.spfx[1] = 1.0f;   // fade length (scene_shaders.h F_SOFT): 1.0 x (1 + 0.02 z)
             }
             // The two heat-haze layers read a copy of the picture so far (dsttex, t2 = root table 4, bound explicitly:
             // nothing earlier in the pass guarantees it). scene_shaders.h F_HOST_GLOW: kHeat | F_ALPHA_MASK1 shifts the
@@ -2929,11 +3039,10 @@ struct SceneRenderer::Impl {
         const bool death_fx = (opt.enhancements & kDeathSpectacle) != 0;
         // projected decals take over the floor marks of the battle-marks enhancement
         const bool marks = (opt.enhancements & kBattleMarks) != 0 && !(opt.decals && fxr.gpu && fxr.gpu->has_decals());
-        const bool air = (opt.enhancements & (kLivingDungeon | kRealmAtmosphere)) && f.gore.has_floor;
         const bool remains = opt.gore_level != 0;
         const bool summoning = (opt.enhancements & kSummoningEffects) != 0 && !opt.exact565 &&
                                !(f.gore.generators.empty() && f.gore.summons.empty());
-        if (!(death_fx || marks || air || remains || summoning || (opt.enhancements & (kDamageReactions | kProjectileFeedback)))) return;
+        if (!(death_fx || marks || remains || summoning || (opt.enhancements & (kDamageReactions | kProjectileFeedback)))) return;
         const float near_z = f.view.near_z > 0.0f ? f.view.near_z : 1.0f;
         auto gore_tex_it = tex_cache.find(kGoreTextureId);
         if (gore_tex_it == tex_cache.end())
@@ -2968,9 +3077,9 @@ struct SceneRenderer::Impl {
             if (!project(center, center, out[0], colour, alpha) ||
                 !project(a, a, out[1], colour, alpha) ||
                 !project(b, b, out[2], colour, alpha)) return false;
-            gore_texture_uv(material, uc, vc, out[0].uv);
-            gore_texture_uv(material, ua, va, out[1].uv);
-            gore_texture_uv(material, ub, vb, out[2].uv);
+            gore_pool_uv(material, uc, vc, out[0].uv);
+            gore_pool_uv(material, ua, va, out[1].uv);
+            gore_pool_uv(material, ub, vb, out[2].uv);
             return true;
         };
 
@@ -3040,7 +3149,7 @@ struct SceneRenderer::Impl {
         // fainter while the chunk is in the air, so settled remains sit on the ground instead of floating over it.
         if (pools && (remains || death_fx)) for (const GoreFragment& fragment : f.gore.fragments) {
             const float age = time - fragment.born;
-            if (age < 0.0f) continue;
+            if (age < 0.0f || fragment.fall) continue;      // falling into the void: no floor to shade
             const GoreFragmentPath path = gore_fragment_path(fragment);
             const GoreFragmentPose pose = gore_fragment_pose(fragment, path, age);
             if (pose.shrink >= 0.99f) continue;
@@ -3072,7 +3181,7 @@ struct SceneRenderer::Impl {
         }();
         if (pools && remains) for (const GoreDrop& drop : f.gore.drops) {
             const float landed = time - drop.born - drop.flight;
-            if (landed < 0.0f) continue;
+            if (landed < 0.0f || drop.fall) continue;
             const auto p = gore_drop_at(drop, drop.flight);
             if (!visible(p.data())) continue;
             const float spread = gore_spread(landed, 0.12f);
@@ -3185,6 +3294,7 @@ struct SceneRenderer::Impl {
             const float age = time - fragment.born;
             if (age < 0.0f) continue;
             const GoreFragmentPath path = gore_fragment_path(fragment);
+            if (fragment.fall && age >= path.contact) continue;   // gone below the world
             const GoreFragmentPose pose = gore_fragment_pose(fragment, path, age);
             if (!visible(pose.position.data())) continue;
             if (pose.shrink >= 0.99f) continue;                 // ectoplasm has dissolved
@@ -3281,10 +3391,9 @@ struct SceneRenderer::Impl {
         }
 
         uint32_t burst_first = 0;
-        const unsigned air_budget = air ? static_cast<unsigned>(192 * adaptive_scale_) : 0;
         const bool dense_volley = f.gore.combat.size() > 16 || adaptive_scale_ < .75f;
         const unsigned ring_segments = dense_volley ? 8 : 16;
-        size_t burst_vertices = (f.gore.bursts.size() + f.gore.impacts.size()) * 96 + (f.gore.bursts.size() + f.gore.impacts.size()) * 32 + air_budget * 6;
+        size_t burst_vertices = (f.gore.bursts.size() + f.gore.impacts.size()) * 96 + (f.gore.bursts.size() + f.gore.impacts.size()) * 32;
         if (opt.enhancements & kProjectileFeedback) for (const auto& cue : f.gore.combat) {
             switch (cue.cue) {
             case CombatCue::Ring: case CombatCue::WeaponPulse: burst_vertices += ring_segments * 6; break;
@@ -3367,6 +3476,10 @@ struct SceneRenderer::Impl {
             }
         };
         auto draw_burst = [&](const GoreBurst& burst) {
+            // No soft clouds at all (user, 2026-11-29, 4th report: "white overblown mist clouds ... TOTALLY REMOVE"):
+            // hit/death puffs, spray mist, dust and the round blasts were additive blobs with host glow, so their lobes
+            // stacked and bloomed into white clouds over kills and spawn holes. Only the small spiky hit flash stays.
+            if (burst.kind != 6) return;
             if (burst.kind == kGoreHitPuff || (burst.kind == kGoreMistBurst && (burst.dir[0] != 0.0f || burst.dir[2] != 0.0f))) {
                 draw_hit_puff(burst);            // directed: thrown along the blow
                 return;
@@ -3493,195 +3606,6 @@ struct SceneRenderer::Impl {
                     }
                 }
             }
-            const float floor = f.gore.floor_y;
-            const float probe[3] = {0, -4, 18};
-            float focus[3];
-            mat_xform(v.cam_matrix, probe, focus);
-            constexpr float cell = 7.0f;
-            const int grid_x = static_cast<int>(std::floor(focus[0] / cell));
-            const int grid_z = static_cast<int>(std::floor(focus[2] / cell));
-            const bool themed = (opt.enhancements & kRealmAtmosphere) != 0;
-            const auto palette = atmosphere_colour(f, themed);
-            // Ambient motes: one kind per realm (mote_style), each with its own life cycle so the air is not uniformly
-            // lit, a slow density swell per level, fades near the camera and at the edge of the grid, and pushed
-            // outward (and briefly lit) by blasts, hit flashes and area attacks.
-            // GDL_SCENE_MOTE_REALM=N (diagnostic): draw realm N's motes in any level, to compare the kinds on one replay
-            static const int forced_realm = [] { const char* s = std::getenv("GDL_SCENE_MOTE_REALM"); return s && *s ? std::atoi(s) : -2; }();
-            const MoteStyle style = mote_style(forced_realm >= -1 ? forced_realm : themed ? f.gore.realm : -1);
-            struct Stir { float p[3], reach, push, born; };
-            std::array<Stir, 12> stirs{};
-            unsigned stir_count = 0;
-            auto add_stir = [&](const float p[3], float reach, float push, float born) {
-                if (stir_count == stirs.size() || time < born || time - born > 3.5f) return;
-                Stir& s = stirs[stir_count++];
-                for (unsigned k = 0; k < 3; ++k) s.p[k] = p[k];
-                s.reach = reach; s.push = push; s.born = born;
-            };
-            if (air_budget && style.keep > 0.0f) {
-                for (const auto& b : f.gore.bursts) add_stir(b.origin, 2.5f + b.radius * 2.5f, 0.9f + b.radius * 0.5f, b.born);
-                for (const auto& b : f.gore.impacts) add_stir(b.origin, 1.5f + b.radius * 1.5f, 0.45f + b.radius * 0.3f, b.born);
-                for (const auto& c : f.gore.combat)
-                    if (c.cue == CombatCue::Ring || c.cue == CombatCue::WeaponPulse || c.cue == CombatCue::SpellImpact)
-                        add_stir(c.position, 4.0f * c.scale, 1.1f * c.scale, time - c.age);
-            }
-            auto smooth = [](float e0, float e1, float x) {
-                const float t = std::clamp((x - e0) / (e1 - e0), 0.0f, 1.0f);
-                return t * t * (3.0f - 2.0f * t);
-            };
-            auto stir = [&](float p[3], float ts, float* light) {
-                for (unsigned s = 0; s < stir_count; ++s) {
-                    const Stir& st = stirs[s];
-                    const float age = ts - st.born;
-                    if (age < 0.0f) continue;
-                    const float d[3] = {p[0] - st.p[0], (p[1] - st.p[1]) * 0.5f, p[2] - st.p[2]};
-                    const float dist = std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
-                    if (dist >= st.reach || dist < 1e-3f) continue;
-                    float fall = 1.0f - dist / st.reach;
-                    fall *= fall;
-                    const float amount = st.push * fall * (1.0f - std::exp(-7.0f * age)) * std::exp(-age / 1.4f);
-                    for (unsigned k = 0; k < 3; ++k) p[k] += d[k] / dist * amount;
-                    if (light) *light += fall * std::exp(-2.5f * age);
-                }
-            };
-            const float wind[3] = {0.94f, 0.0f, 0.34f};
-            const float swell = 0.65f + 0.35f * (0.5f + 0.5f * std::sin(time * 0.11f + float(std::max(0, f.gore.realm))));
-            const float keep_level = style.keep * 256.0f;
-            const float dt = std::clamp(f.state.dt, 0.0f, 0.10f);
-            for (unsigned i = 0; i < air_budget && keep_level > 0.0f; ++i) {
-                const int x = grid_x + int(i % 8) - 4, z = grid_z + int(i / 8 % 8) - 4;
-                uint32_t seed = (uint32_t(x) * 1779033703u ^ uint32_t(z) * 3144134277u ^
-                                 (i / 64 + 1u) * 2773480762u ^ uint32_t(f.gore.realm)) | 1u;
-                if (float((seed >> 9) & 255u) >= keep_level) continue;   // density per kind, dropped evenly by hash
-                const float phase = random_wobble(seed) * 6.2831853f;
-                const float height = random_wobble(seed);
-                const float rate = random_wobble(seed);
-                const float ox = (x + random_wobble(seed)) * cell;
-                const float oz = (z + random_wobble(seed)) * cell;
-                const float size = 0.7f + 0.6f * random_wobble(seed);
-                const float life = random_wobble(seed);
-                // where the mote is at time ts; `fade` is the kind's own in/out (falling to the floor, rising away)
-                auto place = [&](float ts, float out[3], float& fade) {
-                    fade = 1.0f;
-                    switch (style.kind) {
-                    case MoteKind::Fall: {                // snow, ash: fall to the floor and start again above
-                        const float span = style.height + 1.0f;
-                        const float u = std::fmod(ts * style.speed * (0.7f + 0.6f * rate) / span + life, 1.0f);
-                        out[0] = ox + std::sin(ts * 1.1f + phase) * 0.7f;
-                        out[1] = floor + 0.2f + span * (1.0f - u);
-                        out[2] = oz + std::cos(ts * 0.8f + phase) * 0.5f;
-                        fade = smooth(0.0f, 0.08f, u) * (1.0f - smooth(0.88f, 1.0f, u));
-                        break;
-                    }
-                    case MoteKind::Rise: {                // embers: rise, sway, burn out
-                        const float u = std::fmod(ts * style.speed * (0.7f + 0.6f * rate) / style.height + life, 1.0f);
-                        out[0] = ox + std::sin(ts * 1.7f + phase) * 0.45f * u;
-                        out[1] = floor + 0.2f + style.height * u;
-                        out[2] = oz + std::cos(ts * 1.3f + phase) * 0.35f * u;
-                        fade = smooth(0.0f, 0.1f, u) * (1.0f - u) * (1.0f - u);
-                        break;
-                    }
-                    case MoteKind::Stream: {              // blown sand: skims along the wind across its cell
-                        const float u = std::fmod(ts * style.speed * (0.7f + 0.6f * rate) / cell + life, 1.0f);
-                        out[0] = ox + wind[0] * (u - 0.5f) * cell;
-                        out[1] = floor + 0.15f + style.height * height + std::sin(ts * 3.0f + phase) * 0.15f;
-                        out[2] = oz + wind[2] * (u - 0.5f) * cell;
-                        fade = std::sin(3.14159265f * u);
-                        break;
-                    }
-                    case MoteKind::Wander: {              // fireflies: slow looping flight
-                        const float w = phase + ts * (0.15f + 0.2f * rate);
-                        out[0] = ox + std::sin(w) * 2.0f + std::sin(w * 2.3f) * 0.6f;
-                        out[1] = floor + 0.6f + style.height * height + std::sin(w * 1.7f) * 0.6f;
-                        out[2] = oz + std::cos(w * 0.8f) * 2.0f;
-                        break;
-                    }
-                    default: {                            // dust, sparkles, mist: lazy drift
-                        const float w = phase + ts * style.speed * (0.6f + 0.8f * rate);
-                        out[0] = ox + std::sin(w) * 1.3f;
-                        out[1] = floor + 0.4f + style.height * height + std::sin(w * 0.63f) * 0.5f;
-                        out[2] = oz + std::cos(w * 0.71f) * 1.1f;
-                        break;
-                    }
-                    }
-                };
-                float position[3], previous[3], fade = 1.0f, unused = 1.0f, light = 0.0f;
-                place(time, position, fade);
-                place(time - dt, previous, unused);
-                stir(position, time, &light);
-                stir(previous, time - dt, nullptr);
-                if (!visible(position)) continue;
-                // how lit the mote is now: its life cycle (dust comes and goes, fireflies blink, sand moves in gusts)
-                float on = 1.0f;
-                switch (style.cycle) {
-                case MoteCycle::Breathe: {
-                    const float c = std::fmod(time / (7.0f + 5.0f * life) + life * 3.7f, 1.0f);
-                    on = smooth(0.0f, 0.2f, c) * (1.0f - smooth(0.45f, 0.65f, c));
-                    on += 0.8f * std::pow(std::max(0.0f, std::sin(time * (0.5f + rate) + phase * 5.0f)), 40.0f);   // a glint
-                    break;
-                }
-                case MoteCycle::Blink: {
-                    const float c = std::fmod(time / (2.5f + 3.0f * life) + phase, 1.0f);
-                    on = 0.06f + smooth(0.0f, 0.06f, c) * (1.0f - smooth(0.12f, 0.32f, c));
-                    break;
-                }
-                case MoteCycle::Gust:
-                    on = std::clamp(0.35f + 0.7f * std::sin(time * 0.23f - (ox * wind[0] + oz * wind[2]) * 0.04f) +
-                                    0.3f * std::sin(time * 0.61f + phase), 0.0f, 1.0f);
-                    break;
-                case MoteCycle::Flicker:
-                    on = 0.75f + 0.25f * std::sin(time * 13.0f + phase * 7.0f);
-                    break;
-                default:
-                    break;
-                }
-                float vp[3];
-                mat_xform(v.view_matrix, position, vp);
-                const float dx_f = position[0] - focus[0], dz_f = position[2] - focus[2];
-                const float edge = 1.0f - smooth(18.0f, 27.0f, std::sqrt(dx_f * dx_f + dz_f * dz_f));
-                const float near_fade = smooth(5.0f, 12.0f, vp[2]);
-                const float alpha = std::min(1.0f, (style.alpha * on * fade * swell + 0.5f * std::min(light, 1.0f) * fade) * edge * near_fade);
-                if (alpha < 0.02f) continue;
-                float colour[3];
-                for (unsigned k = 0; k < 3; ++k) {
-                    float c = style.colour[k] + (palette[k] - style.colour[k]) * style.palette_mix;
-                    if (style.cycle == MoteCycle::Flicker) c *= 0.8f + 0.2f * fade;          // embers cool as they rise
-                    colour[k] = c;
-                }
-                if (style.kind == MoteKind::Drift && style.cycle == MoteCycle::Breathe && style.hue_shift)
-                    for (unsigned k = 0; k < 3; ++k) colour[k] = 0.62f + 0.38f * std::cos(time * 0.5f + phase + k * 2.0943951f);
-                Vertex mote;
-                if (!project(position, previous, mote, colour, alpha)) continue;
-                const float r = std::clamp(xs * mote.pos[2] * 0.06f * size * style.size, 0.7f, 3.5f * style.size);
-                // quad axes in screen pixels: round motes keep the old 1 : 1.5 footprint; sand streaks along the wind;
-                // embers stretch a little upwards; mist is a long flat wisp
-                float ax = 1.0f, ay = 0.0f, along = r, across = r * 1.5f;
-                if (style.kind == MoteKind::Stream) {
-                    const float ahead[3] = {position[0] + wind[0] * 0.5f, position[1], position[2] + wind[2] * 0.5f};
-                    Vertex tip;
-                    if (project(ahead, ahead, tip, colour, alpha)) {
-                        const float sx = tip.pos[0] - mote.pos[0], sy = tip.pos[1] - mote.pos[1];
-                        const float len = std::sqrt(sx * sx + sy * sy);
-                        if (len > 1e-3f) { ax = sx / len; ay = sy / len; }
-                    }
-                    along = r * 3.2f; across = r * 0.55f;
-                } else if (style.kind == MoteKind::Rise) {
-                    across = r * 2.0f;
-                } else if (style.wisp) {
-                    along = r * 3.8f; across = r * 0.66f;
-                }
-                constexpr unsigned quad[] = {0, 1, 2, 0, 2, 3};
-                for (unsigned corner : quad) {
-                    auto& vert = bursts[burst_count++];
-                    vert = mote;
-                    const float u = corner == 1 || corner == 2 ? 1.0f : 0.0f;
-                    const float t = corner >= 2 ? 1.0f : 0.0f;
-                    const float a = (u * 2.0f - 1.0f) * along, b = (t * 2.0f - 1.0f) * across;
-                    const float dx = a * ax - b * ay, dy = a * ay + b * ax;
-                    vert.pos[0] += dx; vert.pos[1] += dy;
-                    vert.uv2[0] += dx; vert.uv2[1] += dy;
-                    gore_texture_uv(GoreMaterial::kGlow, u, t, vert.uv);
-                }
-            }
             if (summoning) draw_summoning(f, bursts, burst_count, burst_vertices, project, visible, xs, kSummonSparks);
         }
         if (burst_count) {
@@ -3782,6 +3706,7 @@ struct SceneRenderer::Impl {
         mask_draws.clear();
         const uint32_t textures_before = stats.textures, lm_before = stats.lightmaps, miss_before = stats.textures_missing, meshes_before = stats.meshes;
         stats = RenderStats{};
+        blit_cover_ = 0;
         stats.textures = textures_before; stats.lightmaps = lm_before; stats.textures_missing = miss_before; stats.meshes = meshes_before;
         stats.gpu_ms = last_gpu_ms;
         stats.quality_scale = adaptive_scale_;
@@ -3807,6 +3732,7 @@ struct SceneRenderer::Impl {
         const ViewState& pv = prev ? prev->view : f.view;
         const FrameState& st = f.state;
         fluid_frame_begin(ram, f, v, sky_realm_of(ram, f));
+        slime_frame_begin(ram, f, v);                           // living slimes (scene_slime.inl)
         const bool fog_on = opt.fog && st.fog_on;
 
         // ---- frame constants
@@ -3842,6 +3768,7 @@ struct SceneRenderer::Impl {
         gore_stains.begin(f.gore.epoch, opt.gore_level != 0, f.state.game_time);
         fx_begin_frame(ram, f, v);
         gather_summon_targets(f, v, effects);
+        ssp_scan(ram, f, v, fc);                                // living slime spawners (scene_slime_spawner.inl)
         const bool has_hits = (effects & kDamageReactions) &&
             std::any_of(f.gore.hits.begin(), f.gore.hits.end(), [&](const SceneHit& hit) {
                 return hit.node && st.game_time >= hit.born && st.game_time - hit.born < kHitFlashLife;
@@ -3857,6 +3784,7 @@ struct SceneRenderer::Impl {
         fc.performance[0] = adaptive_scale_;
         fc.bloom[0] = bloom_on ? (opt.particle_quality > 1 ? 0.85f : 0.70f) : 0.0f;
         if (water_level) fluid_fill_frame(fc);
+        if (slime_level) slime_fill_frame(fc);
         fc.bloom[3] = rt_frame ? delit_lm_blend : 0.0f;   // de-lit albedo: light-mapped share of the ray-traced light (PSRT)
         float environment[4];
         argb_to_rgba(st.clear_colour, environment);
@@ -3873,11 +3801,15 @@ struct SceneRenderer::Impl {
         for (int ch = 0; ch < 3; ++ch) {
             if (opt.gamma && dac_set) { for (int k = 0; k < 33; ++k) fc.gam[ch * 33 + k] = dac_knots[ch * 33 + k]; continue; }
             const float g = (opt.gamma && st.gamma[ch] > 0) ? st.gamma[ch] : 1.0f;
-            for (int k = 0; k < 33; ++k) {
-                const float x = std::min(k * 8, 255) / 255.0f;
-                fc.gam[ch * 33 + k] = std::min(255.0f, std::floor(std::pow(x, 1.0f / g) * 255.0f + 0.5f));
+            if (!gam_cache_valid[ch] || gam_cache_g[ch] != g) {      // the curve only depends on g: not 33 pow() per channel per frame
+                for (int k = 0; k < 33; ++k) {
+                    const float x = std::min(k * 8, 255) / 255.0f;
+                    gam_cache[ch * 33 + k] = std::min(255.0f, std::floor(std::pow(x, 1.0f / g) * 255.0f + 0.5f));
+                }
+                gam_cache[ch * 33 + 32] = 255.0f;
+                gam_cache_g[ch] = g; gam_cache_valid[ch] = true;
             }
-            fc.gam[ch * 33 + 32] = 255.0f;
+            for (int k = 0; k < 33; ++k) fc.gam[ch * 33 + k] = gam_cache[ch * 33 + k];
         }
         // Halton (2, 3) jitter, 16-frame cycle, in pixels within [-0.5, 0.5)
         float jx = 0.0f, jy = 0.0f;
@@ -4011,12 +3943,42 @@ struct SceneRenderer::Impl {
                 auto mask_card = [&](const SceneObject& o) {
                     const Mesh* g = geo.get(ram, o);
                     if (!g) return false;
-                    for (const MeshTri& t : g->tris) if (t.tex2 != kNoTexture && (t.tex2_mode == 9 || t.tex2_mode == 10)) return true;
-                    return false;
+                    if (g->tris.empty()) return false;
+                    const uint64_t sig = (static_cast<uint64_t>(g->tris.size()) << 32) ^ (static_cast<uint64_t>(g->tris.front().tex) * 0x9E3779B1u) ^ g->tris.back().tex;
+                    const auto hit = mask_card_cache.find(g);
+                    if (hit != mask_card_cache.end() && hit->second.first == sig) return hit->second.second;
+                    bool found = false;
+                    for (const MeshTri& t : g->tris) if (t.tex2 != kNoTexture && (t.tex2_mode == 9 || t.tex2_mode == 10)) { found = true; break; }
+                    if (mask_card_cache.size() > 8192) mask_card_cache.clear();
+                    mask_card_cache[g] = {sig, found};
+                    return found;
+                };
+                // Luminous glow cards (lamp / lantern / beacon art, F_GLOW_CARD) are light, not surface: they go after the composite
+                // too, drawn without depth write, so the composite cannot paint over them and they cannot z-fail the water.
+                // An object moves behind the composite only when its luminous cards dominate (at least half of its textured triangles):
+                // a lantern whose solid frame and body dominate keeps its ray-traced lighting, and its glow card is then drawn before the
+                // composite as an alpha-tested G-buffer overlay (F_GLOW_CARD, PSRT). The classification is cached per mesh.
+                auto glow_obj = [&](const SceneObject& o) {
+                    const Mesh* g = geo.get(ram, o);
+                    if (!g || g->tris.empty()) return false;
+                    const uint64_t sig = (static_cast<uint64_t>(g->tris.size()) << 32) ^ (static_cast<uint64_t>(g->tris.front().tex) * 0x9E3779B1u) ^ g->tris.back().tex;
+                    const auto hit = glow_obj_cache.find(g);
+                    if (hit != glow_obj_cache.end() && hit->second.first == sig) return hit->second.second;
+                    size_t lum = 0, textured = 0;
+                    for (const MeshTri& t : g->tris) {
+                        if (t.tex == kNoTexture) continue;
+                        ++textured;
+                        const auto fin = finish_for(ram, t.tex);
+                        if (fin.second && fin.first != TextureFinish::Vapour && fx_kind_of(ram, t.tex) == 0) ++lum;
+                    }
+                    const bool r = lum > 0 && lum * 2 >= textured;
+                    if (glow_obj_cache.size() > 8192) glow_obj_cache.clear();
+                    glow_obj_cache[g] = {sig, r};
+                    return r;
                 };
                 for (uint16_t oi : f.draw_order) {
                     const SceneObject& o = f.objects[oi];
-                    if (!o.deferred || (o.transparency == 0 && !(o.flags & 0x40800000u) && !o.in_alpha_subtree && !mask_card(o)) ||
+                    if (!o.deferred || (o.transparency == 0 && !(o.flags & 0x40800000u) && !o.in_alpha_subtree && !mask_card(o) && !glow_obj(o)) ||
                         (props_on && props.carries(o.node))) rt_order.push_back(oi);   // the draw a 3D pickup model replaces: opaque (scene_props.h)
                     else rt_rest.push_back(oi);
                     if (props_on && props.keeps(o.node)) rt_rest.push_back(oi);   // kPropKeep: the replaced draw itself, at its own place
@@ -4048,7 +4010,8 @@ struct SceneRenderer::Impl {
                 order = &rt_order;
             }
             // Type 8 uses the alpha queue with squared view distance (MBNodeBillboard).
-            std::vector<std::pair<float, const SpriteNode*>> sprites;
+            std::vector<std::pair<float, const SpriteNode*>>& sprites = sprite_order;
+            sprites.clear();
             for (const SpriteNode& sprite : f.sprites) {
                 const float* pos = sprite.view_pos;
                 const float key = pos[0]*pos[0] + pos[1]*pos[1] + pos[2]*pos[2];
@@ -4151,7 +4114,7 @@ struct SceneRenderer::Impl {
                 if (fx_decals_done && !gore_done && (!sky || sky_done)) gore_pass();
                 if (o_src.deferred && !rt_only && (rt_frame ? k >= rt_split : k >= prop_split || prop_split == f.draw_order.size())) draw_sprites(o_src.sort_key);
                 if (!rt_only) ++stats.objects;
-                if (!rt_only && hub_hide_on && realm_hub::hub_hidden_object(o_src.obj_id)) continue;   // the hub's rune wheel
+                if (!rt_only && hub_hide_on && realm_hub::hub_hidden_object(o_src.obj_id)) continue;   // GDL_HUB_HIDE diagnostic (the hub's rune wheel draws by default)
                 const uint64_t misses0 = geo.misses;
                 const auto g0 = misses0 ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point();
                 const Mesh* g = geo.get(ram, o_src);
@@ -4230,6 +4193,10 @@ struct SceneRenderer::Impl {
                 if (rt_only && !mesh_cache.count(g) && !rt_world_room(*g)) continue;     // keep room in the static buffers for what is drawn
                 if (rt_only && !rt->has_mesh(g) && rt->blas_count() >= world_blas_cap) continue;
                 const GpuMesh& gm = gpu_mesh(ram, *g);
+                // keyframe morph: the creature's body blended towards the neighbouring key of its flipbook (scene_interp.h)
+                const int32_t draw_vbase = rt_only || prop || ooze || prop_fx > 0.0f || o_src.limb_piece ? static_cast<int32_t>(gm.vbase)
+                                                                                                          : morph_vertices(ram, o_src, gm);
+                const int draw_vb = draw_vbase != static_cast<int32_t>(gm.vbase) ? 1 : 0;
                 DrawState ds = object_state(o, *g, o.model_view[11], st.shade);
                 // The game's blob shadows (the disc under each player: object 0 of the player's model, 1 / 3 / 5 / 7, on the C path;
                 // under enemies, pickups and props: mesh type 2; both node flags 0x880, a negative depth bias and no depth write,
@@ -4247,7 +4214,7 @@ struct SceneRenderer::Impl {
                 if (rt_only && summon && summon->form) continue;
                 float ring_ratio = 0.0f, ring_mean = 1.0f;
                 const bool backdrop = rt_frame && !opt.exact565 && ds.zwrite && g->lightmaps.empty() &&
-                                      backdrop_ring(*g, o.model_view, &ring_ratio, &ring_mean);   // sky ring: left as drawn
+                                      backdrop_ring(*g, o.model_view, &ring_ratio, &ring_mean, debug_log ? nullptr : &gm);   // sky ring: left as drawn
                 if (debug_log && rt_frame && ring_ratio > 0.1f)
                     std::fprintf(stderr, "backdrop? %08X ratio %.3f mean %.3f -> %d\n", o.node, ring_ratio, ring_mean, backdrop ? 1 : 0);
                 if (rt_only && backdrop) continue;
@@ -4255,7 +4222,7 @@ struct SceneRenderer::Impl {
                 // the ring, before the dioramas. Drawn after the scene they were cut out by every tree card's depth and the
                 // card edges kept the bright painted sky: hard rectangles / light rims round the forest trees.
                 if (hub_hide_on && !rt_only && !hub_sky_early_ && (!rt_frame || rt_applied)) {
-                    const bool ring = ds.zwrite && g->lightmaps.empty() && (backdrop || backdrop_ring(*g, o.model_view));
+                    const bool ring = ds.zwrite && g->lightmaps.empty() && (backdrop || backdrop_ring(*g, o.model_view, nullptr, nullptr, &gm));
                     if (ring) hub_ring_seen_ = true;
                     else if (hub_ring_seen_) {
                         realm_hub_pass(ram, f, v, pv, xs, ys, cx, cy, pxs, pys, pcx, pcy, targets, dsv, 1u << realm_hub::kSkyAlpha);
@@ -4263,7 +4230,12 @@ struct SceneRenderer::Impl {
                     }
                 }
                 const bool rt_inst = rt_frame && !rt_applied && ds.zwrite && !(summon && summon->form) && !backdrop;   // opaque: casts and receives
-                if (rt_inst) { rt_recs.clear(); rt_batches.clear(); rt_incomplete = rt_animated = false; }
+                // Translucent shadows (opt.translucent_shadows): blended, non-depth-writing objects join the ray-traced scene
+                // as shadow-only instanced occluders (InstanceMask bit 8, GeoRecord.tint.w = 2). They are still drawn blended
+                // after the composite; only their shadow is added. Inert without ray tracing or the option.
+                const bool rt_shadow_obj = rt_frame && !rt_applied && opt.translucent_shadows > 0 && !rt_inst && !rt_only &&
+                                           !backdrop && !ds.zwrite && g && !g->tris.empty();
+                if (rt_inst || rt_shadow_obj) { rt_recs.clear(); rt_batches.clear(); rt_incomplete = rt_animated = false; }
                 const Mat34* pm = &o.model_view;
                 if (prop || prop_fx > 0.0f) pm = &prop_prev;
                 else if (ooze) pm = &ooze_prev;
@@ -4275,7 +4247,7 @@ struct SceneRenderer::Impl {
                     pm = &tmp;
                 }
                 if (opt.exact565) copy_destination();
-                if (!rt_only) bind_vb(0);
+                if (!rt_only) bind_vb(draw_vb);
                 if (debug_log) std::fprintf(stderr, "obj %08X type %d flags %08X lodflags %08X tris %zu batches %zu fbz %08X c0 %.2f %.2f %.2f %.2f c1 %.2f %.2f %.2f %.2f blend %u/%u atest %u z %d/%d shade %u mvT %.1f %.1f %.1f\n",
                     o.node, g->mesh_type, o.flags, o.lod_flags, g->tris.size(), gm.batches.size(), ds.fbz, ds.c0[0], ds.c0[1], ds.c0[2], ds.c0[3],
                     ds.c1[0], ds.c1[1], ds.c1[2], ds.c1[3], ds.blend_src, ds.blend_dst, ds.atest_ref, ds.depth_test, ds.zwrite, gm.shade,
@@ -4326,6 +4298,8 @@ struct SceneRenderer::Impl {
                     std::copy_n(summon->origin, 4, object_cb.summon_origin);
                     std::copy_n(summon->up, 4, object_cb.summon_up);
                 }
+                if (!rt_only) ssp_object(ram, o, gm, object_cb, summon != nullptr);   // living slime spawners (scene_slime_spawner.inl)
+                if (ooze && slime_level) slime_pool_object(o, gm, object_cb);         // acid trap pool: wet goo surface (scene_slime.inl)
                 object_cb.rtpad[0] |= character_flags(ram, o, *g, ds, gm.shade);   // character shading (scene_character.inl)
                 rows_from(o.model_view, object_cb.mv);
                 rows_from(*pm, object_cb.pmv);
@@ -4580,7 +4554,7 @@ struct SceneRenderer::Impl {
                         w.cb.flags |= F_WATER;
                         fluid_flow(w.cb, t0);
                         w.zw = ocean_sorted;
-                        if (ocean_sorted) { ++stats.ocean_batches; ocean_seen_frame = fluid_frame_no; }
+                        if (ocean_sorted) { ++stats.ocean_batches; }
                         w.cb.relief[0] = static_cast<float>(water_level);
                         if (t0 && t0->valid) { w.t0 = *t0; w.has_t0 = true; }
                         if (t1 && t1->valid) { w.t1 = *t1; w.has_t1 = true; }
@@ -4600,7 +4574,7 @@ struct SceneRenderer::Impl {
                     // each other, and a full-target copy per batch cost more than the shading at 4K.
                     const bool refraction = opt.transparent_surfaces && (material_id == 8u || material_id == 9u);
                     if (refraction && draw_count != refraction_copy_at) copy_destination_for_read();
-                    if (rt_inst) {
+                    if (rt_inst || rt_shadow_obj) {
                         gdl::rt::GeoRecord r;
                         r.vbase = gm.vbase; r.ibase = b.first;
                         r.tex = (t0 && t0->valid) ? t0->srv : 0u; r.lm = (t1 && t1->valid) ? t1->srv : 0u;
@@ -4676,7 +4650,6 @@ struct SceneRenderer::Impl {
                         ocean_pending.push_back(std::move(w));
                         ++stats.ocean_batches;
                         char_map_srv = 0; tess_draw = false;
-                        ocean_seen_frame = fluid_frame_no;
                         continue;
                     }
                     if (fluid_k >= 2u && water_on && water_level >= 2) {
@@ -4699,6 +4672,7 @@ struct SceneRenderer::Impl {
                     if (!glow_card && !opt.exact565 && ds.zwrite && ds.blend_src == 1 && ds.blend_dst == 5 && t0 && t0->valid && t0->cutout &&
                         card_ds.atest_ref < 8)
                         card_ds.atest_ref = 8;
+                    if (slime_level && !rt_only) slime_batch(ram, o, *g, card_ds, cb, t0);   // living slime card (scene_slime.inl)
                     const bool submitted = submit(card_ds, cb, submit_t0, (cb.flags & F_ALPHA_MASK1) ? &mask_texture : t1, !two_sided, fog_on);
                     glow_overlay = false; cutout_overlay = false;
                     char_map_srv = 0;
@@ -4711,11 +4685,13 @@ struct SceneRenderer::Impl {
                     tess_draw = false;
                     if (displace_this && hs_disp) {
                         cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_3_CONTROL_POINT_PATCHLIST);
-                        cmd->DrawIndexedInstanced(b.count, 1, b.first, static_cast<INT>(gm.vbase), 0);
+                        bind_vb(draw_vb);
+                        cmd->DrawIndexedInstanced(b.count, 1, b.first, draw_vbase, 0);
                         cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
                         ++stats.displaced_draws;
                     } else {
-                        cmd->DrawIndexedInstanced(b.count, 1, b.first, static_cast<INT>(gm.vbase), 0);
+                        bind_vb(draw_vb);
+                        cmd->DrawIndexedInstanced(b.count, 1, b.first, draw_vbase, 0);
                     }
                     if (refraction) refraction_copy_at = draw_count;
                     stats.triangles += b.count / 3;
@@ -4739,13 +4715,24 @@ struct SceneRenderer::Impl {
                         gh.still = (gh.mesh == g && d < 1e-3f) ? gh.still + 1 : 0;
                         gh.mesh = g; gh.world = w; gh.recs = rt_recs; gh.mask = cb_class_mask(rt_recs); gh.cut = cut; gh.last_seen = rt_frame_no;
                     }
+                } else if (rt_shadow_obj && rt_recs.size() == gm.batches.size()) {
+                    // Translucent shadow occluder: a shadow-only instance in mask group 8; tint.w = 2 marks it translucent so
+                    // the soft shadow ray lets a share of the light through (trace_visibility_soft). The object is still drawn
+                    // blended after the composite; only its shadow joins the ray-traced scene.
+                    bool ok = rt->has_mesh(g);
+                    if (!ok) ok = rt->add_mesh(g, gm.vbase, gm.vertex_count, rt_batches);
+                    if (ok) {
+                        for (auto& r : rt_recs) r.tint[3] = std::max(r.tint[3], 2.0f);
+                        float rows[3][4];
+                        rows_from(o.model_view, rows);
+                        rt->add_instance(g, rows, rt_recs.data(), static_cast<uint32_t>(rt_recs.size()), 8u /* translucent */, true);
+                    }
                 }
             }
             if (rt_frame && !rt_applied) rt_apply(ram, f, prev, vp, v, targets, dsv, jx, jy);
             flush_water(targets, dsv, fog_on);
             flush_water(targets, dsv, fog_on, false, true);
             flush_water(targets, dsv, fog_on, true);
-            flush_heat_haze(targets, dsv, fog_on);
             if (!fx_decals_done) { fx_decals_done = true; fx_decals(f, v, jx, jy, targets, dsv); spfx_stage(gdl::spfx::kStageAfterOpaque, targets, dsv); }
             if (sky && !sky_done) sky_aerial_apply(v, vp, targets, dsv);
             gore_pass();     // no translucent object this frame: still before the polygon list (trails) and particles
@@ -5005,8 +4992,94 @@ struct SceneRenderer::Impl {
             }
             const size_t first_icon = blit_order.size();
             blit_order.insert(blit_order.end(), item_icons.begin(), item_icons.end());
+            // HelpMessageShow (missiles.c) sizes a 64x32 scroll to the text.
+            // Long one-line messages need taller paper and unstretched ends.
+            const BlitRecord* help = nullptr;
+            float help_height = 0.0f, help_bottom = 0.0f, help_top = 0.0f, help_text_shift = 0.0f;
+            const bool hd_paper = hud_hd_on() && gdl::textures::hud_enabled.load() &&
+                gdl::textures::index(true)->files.count("09d7aa2f998b5f85");
+            const uint32_t title_paper = hd_paper && st.game_state == 0x400fu ? ram.u32(0x8019253Cu) : 0; // G_CAM_OVERLAY_BLIT
+            const uint32_t continue_paper = hd_paper && st.game_state == 0x4013u ? ram.u32(0x801524F8u) : 0; // G_CONTINUE_BOX
+            if (hd_paper && st.game_state == 0x400fu && ram.u32(0x8021D09Cu) != 0) { // G_HELP_ACTIVE
+                const uint32_t slot = ram.u32(0x8021D0B4u); // G_HELP_BLIT_SLOT
+                const uint32_t address = slot < 4 ? ram.u32(0x80234D10u + slot * 4u) : 0; // G_HELP_BLITS
+                for (const BlitRecord& blit : f.blits) {
+                    if (!address || blit.address != address || blit.cls != kBlitHud || blit.w < 80 || blit.h < 16) continue;
+                    help = &blit;
+                    help_top = 383.0f - std::abs(static_cast<float>(blit.y));
+                    help_bottom = help_top - blit.h;
+                    const bool level_up = ram.u32(0x8021D0B8u) == 0x65u; // G_HELP_MSG = HELP_MSG_LEVEL_UP
+                    const float minimum = level_up ? 52.0f : 0.0f;
+                    help_height = std::max({float(blit.h), minimum, std::min(56.0f, std::round(blit.w / 6.4f))});
+                    const float extra = help_height - blit.h;
+                    if (extra > 0.0f) {
+                        const float top = std::clamp(help_top + extra * 0.5f, 79.0f + help_height, 381.0f);
+                        help_text_shift = top - help_top - extra * 0.5f;
+                    }
+                    break;
+                }
+            }
+            const uint32_t help_colour = help ? ram.u32(0x8021D0BCu) & 0xFFFFFFu : 0; // G_HELP_COLOUR
+            // In the English hub, MapLevelTitle queues its heading at y = 10 and
+            // its localized secondary line at y = 0x90. Only replace a heading
+            // when the game's own heading glyphs are present.
+            const bool stage_select = st.game_state == 0x400cu && hud_hd_on();
+            const uint32_t stage = stage_select ? ram.u32(0x8021D064u) : 0; // CS_MAP_LEVEL
+            const bool english_title = stage_select && stage < 12 && ram.u32(0x8021CBFCu) == 0;
+            const Tex* stage_title = english_title ? stage_hud_art(static_cast<int>(stage)) : nullptr;
+            const Tex* stage_plate = stage_select ? stage_hud_art(12) : nullptr;
+            const uint32_t stage_traveled = stage_title ? ram.u32(0x8021D07Cu) : 0; // CS_MAP_BLIT_DONE
+            const uint32_t stage_complete = stage_title ? ram.u32(0x8021D060u) : 0; // CS_MAP_BLIT_OPEN
+            bool stage_title_drawn = false, stage_plate_drawn = false, stage_timer_drawn = false;
+            float stage_status_half = 80;
+            if (stage_plate) {
+                for (const BlitRecord& glyph : f.blits) {
+                    const int y = std::abs(static_cast<int>(glyph.y));
+                    if (glyph.cls != kBlitText || y < 136 || y > 153 || glyph.w <= 0) continue;
+                    stage_status_half = std::max({stage_status_half, 272.0f - glyph.x,
+                                                  glyph.x + glyph.w - 240.0f});
+                }
+                stage_status_half = std::min(250.0f, stage_status_half);
+            }
+            auto draw_stage_hud = [&](const Tex& art, float x0, float x1, float top, float height) {
+                x0 = (x0 * st.screen_w / 512.0f + anchor_centre) * layer_x;
+                x1 = (x1 * st.screen_w / 512.0f + anchor_centre) * layer_x;
+                const float ry = st.screen_h / 384.0f;
+                top *= ry;
+                const float bottom = top - height * ry;
+                uint32_t first = 0;
+                Vertex* vv = dyn(6, first);
+                if (!vv) return false;
+                Vertex q[4];
+                screen_vertex(q[0], x0, top, v.wscale, 0, 0, x0, top, white, 1.0f);
+                screen_vertex(q[1], x1, top, v.wscale, 1, 0, x1, top, white, 1.0f);
+                screen_vertex(q[2], x0, bottom, v.wscale, 0, 1, x0, bottom, white, 1.0f);
+                screen_vertex(q[3], x1, bottom, v.wscale, 1, 1, x1, bottom, white, 1.0f);
+                vv[0] = q[0]; vv[1] = q[1]; vv[2] = q[2];
+                vv[3] = q[1]; vv[4] = q[2]; vv[5] = q[3];
+                if (opt.exact565) copy_destination();
+                bind_vb(1);
+                DrawCB cb{};
+                cb.flags = F_SCREEN | F_AFFINE | (layer ? F_NOJIT : 0u);
+                cb.tint[0] = cb.tint[1] = cb.tint[2] = 1.0f;
+                if (!submit(blit_state(0, 0xFFFFFFu, 0), cb, &art, nullptr, false, false)) return false;
+                cmd->DrawInstanced(6, 1, first, 0);
+                return true;
+            };
             for (size_t oi = 0; oi < blit_order.size(); ++oi) {
                 const BlitRecord& b = f.blits[blit_order[oi]];
+                if (b.cls == kBlitText) {
+                    const int y = std::abs(static_cast<int>(b.y));
+                    if (stage_title && y <= 38) {
+                        if (!stage_title_drawn) stage_title_drawn = draw_stage_hud(*stage_title, 96, 416, 381, 80);
+                        if (stage_title_drawn) continue;
+                    }
+                    if (stage_plate && !stage_plate_drawn && y >= 136 && y <= 153)
+                        stage_plate_drawn = draw_stage_hud(*stage_plate, 256 - stage_status_half, 256 + stage_status_half, 246, 48);
+                    if (stage_plate && !stage_timer_drawn && y >= 275 && y <= 298 &&
+                        (b.colour & 0xFFFFFFu) == 0xFF0000u)
+                        stage_timer_drawn = draw_stage_hud(*stage_plate, 206, 306, 106, 43);
+                }
                 const bool item_icon = oi >= first_icon;
                 TextureDesc d;
                 if (!tsrc || !tsrc->describe(ram, b.tex, d)) { if (stats.blits_no_desc++ < 8) stats.blit_skip_tex[stats.blits_no_desc - 1] = b.tex; continue; }
@@ -5031,7 +5104,36 @@ struct SceneRenderer::Impl {
                 float ytop = (y + 383.0f) * sy;
                 float ybot = (fl & 0x10) ? ytop - h : (y + 383.0f - h) * sy;
                 float xl = b.x * sx, xr = (b.x + w) * sx;
+                if (b.address != 0 && (b.address == stage_traveled || b.address == stage_complete)) {
+                    // Let the progress mark sit beside the painted title.
+                    xl = 394 * sx; xr = 496 * sx;
+                    ytop = 370 * sy; ybot = 268 * sy;
+                }
+                const bool help_paper = &b == help && d.width == 64 && d.height == 32;
+                const bool event_paper = help_paper || (b.cls == kBlitHud && b.address != 0 &&
+                    (b.address == title_paper || b.address == continue_paper) && d.width == 64 && d.height == 32);
+                if (help_paper && help_height > h) {
+                    ytop += (help_text_shift + (help_height - h) * 0.5f) * sy;
+                    ybot = ytop - help_height * sy;
+                } else if (help && help_text_shift != 0.0f && b.cls == kBlitText &&
+                           (b.colour & 0xFFFFFFu) == help_colour && b.x >= help->x &&
+                           b.x + w <= help->x + help->w && ytop / sy <= help_top &&
+                           ybot / sy >= help_bottom) {
+                    ytop += help_text_shift * sy;
+                    ybot += help_text_shift * sy;
+                }
                 if (!(xl < xr && ybot < ytop)) continue;
+                // Coverage of the 4:3 frame by the game's own opaque 2D art (blits): a full-frame picture is a 2D screen,
+                // and nothing outside its 4:3 area is shown (scene_source.cpp: GpuImage::layer_backdrop). Text and
+                // special alpha blends are not the picture; translucent veils and flashes are not either.
+                if (b.cls != kBlitText && b.alpha == 0 && !(fl & 0x20)) {
+                    const float gx0 = xl / sx, gx1 = xr / sx, gy0 = ybot / sy, gy1 = ytop / sy;
+                    if (gx1 > 0.0f && gy1 > 0.0f && gx0 < 512.0f && gy0 < 384.0f) {
+                        const int c0 = std::clamp(int(std::floor(gx0 / 64.0f)), 0, 7), c1 = std::clamp(int(std::ceil(gx1 / 64.0f)) - 1, 0, 7);
+                        const int r0 = std::clamp(int(std::floor(gy0 / 64.0f)), 0, 5), r1 = std::clamp(int(std::ceil(gy1 / 64.0f)) - 1, 0, 5);
+                        for (int row = r0; row <= r1; ++row) for (int col = c0; col <= c1; ++col) blit_cover_ |= 1ull << (row * 8 + col);
+                    }
+                }
                 static const bool blit_trace = std::getenv("GDL_BLIT_TRACE") != nullptr;   // HUD layout measurements
                 if (blit_trace) std::fprintf(stderr, "BLIT tex=%08x %dx%d x=%.1f..%.1f y=%.1f..%.1f st=%.3g..%.3g,%.3g..%.3g state=%u colour=%08x alpha=%u fl=%x cls=%u\n",
                                              b.tex, int(d.width), int(d.height), xl / sx, xr / sx, ybot / sy, ytop / sy, sl, sr, tt, tb,
@@ -5059,21 +5161,32 @@ struct SceneRenderer::Impl {
                     }
                 }
                 uint32_t first = 0;
-                Vertex* vv = dyn(6, first);
+                const int slices = event_paper ? 3 : 1;
+                Vertex* vv = dyn(6 * slices, first);
                 if (!vv) break;
-                Vertex q[4];
-                screen_vertex(q[0], xl, ytop, oow, sl * ku, tt * kv, xl, ytop, white, 1.0f);
-                screen_vertex(q[1], xr, ytop, oow, sr * ku, tt * kv, xr, ytop, white, 1.0f);
-                screen_vertex(q[2], xl, ybot, oow, sl * ku, tb * kv, xl, ybot, white, 1.0f);
-                screen_vertex(q[3], xr, ybot, oow, sr * ku, tb * kv, xr, ybot, white, 1.0f);
-                vv[0] = q[0]; vv[1] = q[1]; vv[2] = q[2]; vv[3] = q[1]; vv[4] = q[2]; vv[5] = q[3];
+                const float cap = std::min((xr - xl) * 0.25f, (ytop - ybot) / sy * sx * layer_x * 0.30f);
+                const float x_edges[4] = {xl, xl + cap, xr - cap, xr};
+                const float s_edges[4] = {sl, sl + (sr - sl) * 0.15f, sr - (sr - sl) * 0.15f, sr};
+                for (int slice = 0; slice < slices; ++slice) {
+                    const int end = event_paper ? slice + 1 : 3;
+                    const float left = x_edges[slice], right = x_edges[end];
+                    const float u0 = s_edges[slice] * ku, u1 = s_edges[end] * ku;
+                    Vertex q[4];
+                    screen_vertex(q[0], left, ytop, oow, u0, tt * kv, left, ytop, white, 1.0f);
+                    screen_vertex(q[1], right, ytop, oow, u1, tt * kv, right, ytop, white, 1.0f);
+                    screen_vertex(q[2], left, ybot, oow, u0, tb * kv, left, ybot, white, 1.0f);
+                    screen_vertex(q[3], right, ybot, oow, u1, tb * kv, right, ybot, white, 1.0f);
+                    Vertex* segment = vv + 6 * slice;
+                    segment[0] = q[0]; segment[1] = q[1]; segment[2] = q[2];
+                    segment[3] = q[1]; segment[4] = q[2]; segment[5] = q[3];
+                }
                 if (opt.exact565) copy_destination();
                 bind_vb(1);
                 DrawCB cb{};
                 cb.flags = F_SCREEN | F_AFFINE | (layer ? F_NOJIT : 0u) | (point_logo ? F_TEX0_POINT : 0u);
                 cb.tint[0] = cb.tint[1] = cb.tint[2] = 1.0f;
                 if (!submit(blit_state(fl, b.colour, item_icon ? uint8_t(0) : b.alpha), cb, &t0, nullptr, false, false)) break;
-                cmd->DrawInstanced(6, 1, first, 0);
+                cmd->DrawInstanced(6 * slices, 1, first, 0);
                 if (point_logo && info) {
                     const float px = (layer_grid ? opt.layer_width : opt.width) / game_w;
                     const float py = (layer_grid ? opt.layer_height : opt.height) / 384.0f;
@@ -5086,6 +5199,11 @@ struct SceneRenderer::Impl {
                 if (hud_shimmer) spfx_hud_note(ram, b, w, xl, xr, ybot, ytop, oow, sl * ku, sr * ku, tt * kv, tb * kv);
             }
             if (hud_shimmer) spfx_hud_shimmer(ram, f);
+        }
+        {
+            unsigned cells = 0;
+            for (uint64_t m = blit_cover_; m; m &= m - 1) ++cells;
+            stats.full_frame_2d = cells >= 40;      // 83 % of the 8 x 6 grid (a full-frame backdrop, or art with one band)
         }
 
         override_pso = nullptr;
@@ -5221,6 +5339,8 @@ struct SceneRenderer::Impl {
 #include "scene_sky.inl"
 #include "scene_character.inl"
 #include "scene_delit.inl"
+#include "scene_slime_spawner.inl"
+#include "scene_slime.inl"
 #include "scene_perf.inl"
 #include "scene_fluids.inl"
 
@@ -5240,7 +5360,9 @@ struct SceneRenderer::Impl {
         rt_extra_objs.clear();
         world_emitted = world_built = 0;
         rt_drawn_keys.clear();
-        for (const SceneObject& o : f.objects) rt_drawn_keys.insert(world_node_key(o));
+        rt_drawn_keys.reserve(f.objects.size());
+        for (const SceneObject& o : f.objects) rt_drawn_keys.push_back(world_node_key(o));
+        std::sort(rt_drawn_keys.begin(), rt_drawn_keys.end());
         const uint32_t room = gdl::rt::RtLighting::kMaxInstances > f.objects.size() + 600 ?
             gdl::rt::RtLighting::kMaxInstances - static_cast<uint32_t>(f.objects.size()) - 600u : 0u;
         const uint32_t cap = std::min(world_cap, room);
@@ -5261,7 +5383,7 @@ struct SceneRenderer::Impl {
             for (size_t k = 0; k < n_world; ++k) {
                 const SceneObject& e = (*f.rt_world)[k];
                 if (pass == 1 && (rt_world_flags[k] & 1)) continue;
-                if (rt_drawn_keys.count(world_node_key(e))) { rt_world_flags[k] |= 1; continue; }
+                if (std::binary_search(rt_drawn_keys.begin(), rt_drawn_keys.end(), world_node_key(e))) { rt_world_flags[k] |= 1; continue; }
                 const uint64_t key = world_key(e);
                 WorldRes* w = nullptr;
                 if (const auto it = world_res.find(key); it != world_res.end()) w = &it->second;
@@ -5300,9 +5422,23 @@ struct SceneRenderer::Impl {
     // of the acceleration structure, closed the scene off from the sky. Test: every vertex is far from the eye (nearest at
     // least a quarter of the farthest) and the vertices lie all around it (mean direction short). Rooms and terrain fail the
     // first test (their floor is at the player's feet), distant objects the second.
-    static bool backdrop_ring(const Mesh& g, const Mat34& mv, float* ratio_out = nullptr, float* mean_out = nullptr) {
+    static bool backdrop_ring(const Mesh& g, const Mat34& mv, float* ratio_out = nullptr, float* mean_out = nullptr, const GpuMesh* bounds = nullptr) {
         const size_t n = g.vertex_count();
         if (n < 8 || n > 4096 || g.pos.size() < n * 3) return false;
+        if (bounds && bounds->bounds_of_source) {
+            // Exact early-out: when the bounding sphere of the vertices (centre q, radius r after the transform) has r < 0.6 |q|,
+            // every vertex direction is within asin(0.6) of the direction to q, so the mean direction has length >= 0.8 > 0.6
+            // and the test below cannot pass (nor can a degenerate vertex change the answer: that returns false as well).
+            const float c[3] = {0.5f * (bounds->bmin[0] + bounds->bmax[0]), 0.5f * (bounds->bmin[1] + bounds->bmax[1]), 0.5f * (bounds->bmin[2] + bounds->bmax[2])};
+            const float h[3] = {0.5f * (bounds->bmax[0] - bounds->bmin[0]), 0.5f * (bounds->bmax[1] - bounds->bmin[1]), 0.5f * (bounds->bmax[2] - bounds->bmin[2])};
+            float q[3];
+            mat_xform(mv, c, q);
+            float fro = 0.0f;
+            for (int k = 0; k < 9; ++k) fro += mv[k] * mv[k];
+            const float r = std::sqrt(fro) * std::sqrt(h[0] * h[0] + h[1] * h[1] + h[2] * h[2]) * 1.001f;
+            const float dq = std::sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2]);
+            if (r < 0.59f * dq) return false;
+        }
         float dmin = 1e30f, dmax = 0.0f, sx = 0.0f, sy = 0.0f, sz = 0.0f;
         for (size_t k = 0; k < n; ++k) {
             float p[3];
@@ -5361,6 +5497,7 @@ struct SceneRenderer::Impl {
     void rt_apply(const GuestRam& ram, const SceneFrame& f, const SceneFrame* prev, const D3D12_VIEWPORT& vp, const ViewState& v,
                   const D3D12_CPU_DESCRIPTOR_HANDLE* targets, const D3D12_CPU_DESCRIPTOR_HANDLE& dsv, float jx, float jy) {
         rt_applied = true;
+        gpu_mark("rt_begin");
         if (rt->instances() == 0) { rt->reset_history(); if (rtvol) rtvol->reset_history(); return; }      // nothing opaque in 3D (2D screens)
         const auto host_apply_t0 = std::chrono::steady_clock::now();      // GDL_SCENE_RT_PROFILE: host time up to the recording
         rt_ghosts_added = 0;
@@ -5409,6 +5546,14 @@ struct SceneRenderer::Impl {
         }
         p.debug_view = opt.rt_debug; p.external_denoiser = rt_ext;
         p.shadow_lights = opt.rt_shadow_lights;
+        {
+            // Bounce / translucent options: the source resolves them into RenderOptions; the offline tools and a
+            // direct construction read the environment (unset = high / 2 / off).
+            const auto env_i = [](const char* name, int dflt) { const char* v = std::getenv(name); return v && *v ? std::atoi(v) : dflt; };
+            p.bounce_quality = opt.bounce_quality >= 0 ? opt.bounce_quality : env_i("GDL_SCENE_BOUNCE_QUALITY", 3);
+            p.bounce_depth = opt.bounce_depth >= 0 ? opt.bounce_depth : env_i("GDL_SCENE_BOUNCE_DEPTH", 2);
+            p.translucent_shadows = opt.translucent_shadows >= 0 ? opt.translucent_shadows : env_i("GDL_SCENE_TRANSLUCENT_SHADOWS", 0);
+        }
         p.atmosphere = 0.0f;       // the per-pixel scatter of the composite is retired: rt_volume.h does the volume
         p.width = opt.width; p.height = opt.height;
         const float kx = opt.width / game_w, ky = opt.height / 384.0f;
@@ -5457,8 +5602,10 @@ struct SceneRenderer::Impl {
         if (gdl::rt::RtLighting::profiling())
             rt->host_ms("host_apply", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - host_apply_t0).count());
         rt->execute(cmd.get(), p);
+        gpu_mark("rt_lighting");
         rt_traced = true;
         rt_volume_apply(ram, f, prev, v, p);
+        gpu_mark("rt_volume");
         for (auto& x : b) std::swap(x.Transition.StateBefore, x.Transition.StateAfter);
         cmd->ResourceBarrier(5, b);
         // the main pass again
@@ -5767,7 +5914,10 @@ struct SceneRenderer::Impl {
         fxr.kinds.clear();
         animated_tids.clear();
         arrow_tids.clear();
-        tex_cache.clear(); hud_tex_cache.clear(); hud_hd_tex_cache.clear(); lm_cache.clear(); mesh_cache.clear(); limb_meshes.clear(); retire(textures); material_leases.clear(); character_maps.clear();
+        // texture ids are model slot << 16 | index and the slots are reused by the next level: what was learnt from the names
+        // (water, goo, lava) must go with the textures, or the next level's sea keeps the previous level's "not water" verdict
+        audit_names.clear(); audit_name_retry.clear(); fluid_forget_textures(); ooze_models.clear();
+        tex_cache.clear(); hud_tex_cache.clear(); hud_hd_tex_cache.clear(); lm_cache.clear(); mesh_cache.clear(); mask_card_cache.clear(); limb_meshes.clear(); retire(textures); material_leases.clear(); character_maps.clear();
         hd_movie_res = {}; hd_movie_tex = Tex(); hd_movie_name.clear(); hd_movie_frame = -1;   // its descriptor is reused
         if (rtvol) rtvol->reset_history();
         if (rt) { rt->forget_all(); rt->collect(); rt->reset_history(); rt_ghosts.clear(); world_res.clear(); world_bytes = 0; ++tex_gen; }
@@ -5898,7 +6048,8 @@ uint32_t collect_rt_world(const GuestRam* ram, SceneFrame& f, float radius, uint
     rtw::key_light_view(f.state.light_vec, v.view_matrix, &v.cam_matrix[3], key_ld);
     const rtw::Region region = rtw::make_region(v, aspect, radius, 1.0f, key_ld);      // sphere + the displayed view volume (side strips), rt_world_policy.h
     struct Candidate { float d2; uint32_t index; };
-    std::vector<Candidate> found;
+    static thread_local std::vector<Candidate> found;      // reused: no allocation per call
+    found.clear();
     for (size_t i = 0; i < f.objects.size(); ++i) {
         const SceneObject& o = f.objects[i];
         if (o.vis & 0x10) continue;                                   // drawn by the game: the renderer has it
@@ -5978,7 +6129,7 @@ uint32_t select_wide(const GuestRam& s, SceneFrame& f, float aspect, uint32_t* r
     uint32_t kept = 0, removed = 0;
     size_t w = 0;
     for (size_t i = 0; i < f.objects.size(); ++i) {
-        SceneObject o = f.objects[i];
+        SceneObject& o = f.objects[i];       // edited in place (a removed object is overwritten by the compaction below)
         if (!(o.vis & 0x10)) {
             bool keep = false;
             const uint32_t od = o.objdef;
@@ -6012,7 +6163,8 @@ uint32_t select_wide(const GuestRam& s, SceneFrame& f, float aspect, uint32_t* r
             if (!keep) { ++removed; continue; }
             ++kept;
         }
-        f.objects[w++] = o;
+        if (w != i) f.objects[w] = o;
+        ++w;
     }
     f.objects.resize(w);
     rebuild_draw_order(f);

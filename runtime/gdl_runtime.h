@@ -33,6 +33,7 @@ bool gdl_hardware_last_access_unmapped(void);
 bool gdl_hardware_load_nile_registers(const uint8_t *bytes,size_t length);
 bool gdl_hardware_load_uart_state(const uint8_t *bytes,size_t length);
 bool gdl_hardware_load_disk_overlay(const char *path);
+bool gdl_hardware_discard_disk_overlay(void); /* New Game: the disk as shipped (no saved heroes or high scores) */
 bool gdl_hardware_save_disk_overlay(const char *path);
 bool gdl_hardware_set_rtc(unsigned year,unsigned month,unsigned day,unsigned weekday,unsigned hour,unsigned minute,unsigned second);
 bool gdl_hardware_load_rtc_state(const uint8_t *bytes,size_t length);

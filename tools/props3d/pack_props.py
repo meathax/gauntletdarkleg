@@ -117,17 +117,9 @@ PROPS.update({
     'treas_misc4': P('TREAS_MISC4', spin=0.0, lift=0.0, flags=HEAP, fit=1.12, gain=0.95, ao=0.5, size=1024),
 })
 SOURCE = {'gauntlet_l': 'gauntlet', 'gauntlet_r': 'gauntlet'}      # record -> folder, for a second record of one baked model
-# ---- world items: closed barrels and chests (class 2 items, kPropWorld = 4096). Part records: they follow the arcade draw's own matrix
-# (the chest lid keeps the game's opening swing). The barrel is fitted uniformly (its hexagon is 14 % narrower in z than in x), the chest by box.
+# ---- world items: barrels (BAROBJ / BARPOI) and chests (CHEST / CHESTG) are NOT replaced (user, 2026-11-29): the arcade meshes
+# are drawn with their HD textures. The kPropWorld models make_props.py can still bake ('barrel', 'chest_body', 'chest_lid') stay out.
 WORLD = 4096
-PROPS.update({
-    'barrel':        P('BAROBJ', spin=0.0, lift=0.0, flags=PART | WORLD | T(28), fit=1.0, gain=0.7, ao=0.5, size=1024),
-    'barrel_poison': P('BARPOI', spin=0.0, lift=0.0, flags=PART | WORLD | T(56), fit=1.0, gain=0.7, ao=0.5, size=1024),
-    'chest_body':    P('CHEST', spin=0.0, lift=0.0, flags=PART | WORLD | BOX | T(12), fit=1.0, gain=0.52, ao=0.5, emissive_gain=1.0, rt_emission=0.2, size=1024),
-    'chest_body10':  P('CHESTG', spin=0.0, lift=0.0, flags=PART | WORLD | BOX | T(10), fit=1.0, gain=0.52, ao=0.5, emissive_gain=1.0, rt_emission=0.2, size=1024),
-    'chest_lid':     P('CHEST CHESTG', spin=0.0, lift=0.0, flags=PART | WORLD | BOX | T(20), fit=1.0, gain=0.52, ao=0.5, size=512),
-})
-SOURCE.update({'chest_body10': 'chest_body'})
 
 
 def load(path, size, mode):

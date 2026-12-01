@@ -400,6 +400,7 @@ private:
         uint64_t fence=0;
         Ref<ID3D12Resource> vertices,indices,upload;
         uint64_t vertex_bytes=0,index_bytes=0,upload_bytes=0;
+        void* vertex_map=nullptr,*index_map=nullptr;   // overlay buffers stay mapped for the buffer's lifetime (upload heap)
         std::vector<Ref<ID3D12Resource>> garbage;     // released when the slot is reused
     };
     struct UiTexture { Ref<ID3D12Resource> texture; uint32_t width=0,height=0,slot=0; };
@@ -1293,8 +1294,16 @@ private:
         list_->OMSetRenderTargets(1,&rtv,FALSE,nullptr);
         list_->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         const float w=float(image.width),h=float(image.height);
+        // the layer's rectangle (as builtin_post places it), and a 2D screen (GpuImage::layer_backdrop): the game's own
+        // 4:3 art is the whole picture, so nothing beside those columns is shown
+        hud_layout::LayerInput li;li.layer_w=image.layer_width;li.layer_h=image.layer_height;li.layer_aspect=image.layer_aspect;
+        li.image_aspect=image.aspect;li.integer=image.layer_integer;
+        const hud_layout::Rect lrect=hud_layout::layer_rect(hud_layout::Rect{0,0,w,h},li);
+        const bool bars=image.layer_backdrop&&li.layer_aspect>0.1f;
         const D3D12_RECT scissor{0,0,LONG(image.width),LONG(image.height)};
-        list_->RSSetScissorRects(1,&scissor);
+        const D3D12_RECT cut{LONG(std::floor(lrect.x)),LONG(std::floor(lrect.y)),
+                             LONG(std::ceil(lrect.x+lrect.w)),LONG(std::ceil(lrect.y+lrect.h))};
+        list_->RSSetScissorRects(1,bars?&cut:&scissor);
         // the picture 1:1, no effects
         device_->CreateShaderResourceView(image.color,nullptr,srv_cpu(srv_source_base+slot_index));
         Constants c{};
@@ -1310,9 +1319,6 @@ private:
         // the layer over it, as builtin_post places it
         // widescreen, HUD in its 4:3 layout: the centred full-height part of the picture of the layer's aspect
         // (hud_layout.h, the same arithmetic as builtin_post), which the post chain shows where it shows a 4:3 picture
-        hud_layout::LayerInput li;li.layer_w=image.layer_width;li.layer_h=image.layer_height;li.layer_aspect=image.layer_aspect;
-        li.image_aspect=image.aspect;li.integer=image.layer_integer;
-        const hud_layout::Rect lrect=hud_layout::layer_rect(hud_layout::Rect{0,0,w,h},li);
         const float lw=lrect.w,lh=lrect.h,lx=lrect.x,ly=lrect.y;
         device_->CreateShaderResourceView(image.layer,nullptr,srv_cpu(srv_layer_base+slot_index));
         Constants lc{};
@@ -1352,6 +1358,13 @@ private:
         pin.fit_shape=options.aspect==AspectMode::original_4_3;pin.hud_4_3=hud_4_3;
         const hud_layout::Rect pic=hud_layout::picture_rect(pin);
         const float w=pic.w,h=pic.h,x=pic.x,y=pic.y;
+        // The 2D layer's rectangle inside the picture; a 2D screen (GpuImage::layer_backdrop: the game's own art covers
+        // the whole 4:3 frame) is those columns alone: nothing of the picture outside them is shown (black bars, or the
+        // ambient light glow).
+        const bool bars=hud_4_3&&image.layer_backdrop;
+        hud_layout::LayerInput lin;lin.layer_w=image.layer_width;lin.layer_h=image.layer_height;lin.layer_aspect=hud_4_3?image.layer_aspect:0.0f;
+        lin.image_aspect=image.aspect;lin.integer=image.layer_integer;
+        const hud_layout::Rect lrect=image.layer&&image.layer_width&&image.layer_height?hud_layout::layer_rect(pic,lin):pic;
         device_->CreateShaderResourceView(image.color,nullptr,srv_cpu(srv_source_base+slot_index));
         Constants c{};
         c.sizes[0]=float(image.width);c.sizes[1]=float(image.height);c.sizes[2]=w;c.sizes[3]=h;
@@ -1373,24 +1386,24 @@ private:
         std::memcpy(constants_map_+size_t(slot_index)*constants_per_slot*constant_stride,&c,sizeof c);
         const D3D12_VIEWPORT viewport{x,y,w,h,0,1};
         const D3D12_RECT scissor{0,0,LONG(target.width),LONG(target.height)};
+        const D3D12_RECT cut{LONG(std::floor(lrect.x)),LONG(std::floor(lrect.y)),
+                             LONG(std::ceil(lrect.x+lrect.w)),LONG(std::ceil(lrect.y+lrect.h))};
         list_->SetPipelineState(blit_pso_.get());
-        list_->RSSetScissorRects(1,&scissor);
+        list_->RSSetScissorRects(1,bars?&cut:&scissor);
         list_->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         list_->SetGraphicsRootDescriptorTable(1,srv_gpu(srv_source_base+slot_index));
         list_->SetGraphicsRootConstantBufferView(0,constants_->GetGPUVirtualAddress()+uint64_t(slot_index)*constants_per_slot*constant_stride);
         list_->RSSetViewports(1,&viewport);
         list_->DrawInstanced(3,1,0,0);
+        if(bars)list_->RSSetScissorRects(1,&scissor);
         // Ambient light in the bars beside a 4:3 picture: the arcade picture (source A, or source B between two scenes), or a 4:3
         // 2D screen in widescreen (GpuImage::layer_backdrop: the wide picture is empty beside it). Picture art itself never goes there.
         if(options.ambient_light) {
             if(!hud_4_3&&image.aspect<=4.0f/3.0f+0.01f)
                 ambient_light(srv_source_base+slot_index,float(image.width),float(image.height),c.extra[1],c.extra[2],pic,target,slots_[slot_index],slot_index,c);
-            else if(hud_4_3&&image.layer_backdrop&&image.layer&&image.layer_width&&image.layer_height) {
-                hud_layout::LayerInput ain;ain.layer_w=image.layer_width;ain.layer_h=image.layer_height;ain.layer_aspect=image.layer_aspect;
-                ain.image_aspect=image.aspect;ain.integer=image.layer_integer;
-                const hud_layout::Rect arect=hud_layout::layer_rect(pic,ain);
+            else if(bars) {
                 device_->CreateShaderResourceView(image.layer,nullptr,srv_cpu(srv_layer_base+slot_index));
-                ambient_light(srv_layer_base+slot_index,float(image.layer_width),float(image.layer_height),1.0f/float(image.layer_width),1.0f/float(image.layer_height),arect,target,slots_[slot_index],slot_index,c);
+                ambient_light(srv_layer_base+slot_index,float(image.layer_width),float(image.layer_height),1.0f/float(image.layer_width),1.0f/float(image.layer_height),lrect,target,slots_[slot_index],slot_index,c);
             }
         }
         // A frame generator is loaded: keep the picture without the 2D layer (the back buffer gets the layer next)
@@ -1401,9 +1414,6 @@ private:
             // full-height 4:3 columns of the wide picture, where the scene renderer leaves the HUD band empty as at
             // 4:3 (whatever the window's shape and integer scaling do to the picture); hud_scale=integer
             // (layer_integer) takes whole multiples of the layer inside it.
-            hud_layout::LayerInput lin;lin.layer_w=image.layer_width;lin.layer_h=image.layer_height;lin.layer_aspect=hud_4_3?image.layer_aspect:0.0f;
-            lin.image_aspect=image.aspect;lin.integer=image.layer_integer;
-            const hud_layout::Rect lrect=hud_layout::layer_rect(pic,lin);
             const float lw=lrect.w,lh=lrect.h,lx=lrect.x,ly=lrect.y;
             device_->CreateShaderResourceView(image.layer,nullptr,srv_cpu(srv_layer_base+slot_index));
             Constants lc{};
@@ -1502,11 +1512,16 @@ private:
     }
     void draw_overlay(const OverlayFrame& frame,const RenderTarget& target,Slot& slot,unsigned slot_index) {
         if(frame.commands.empty()||frame.vertices.empty()||frame.indices.empty()||frame.display_size[0]<=0||frame.display_size[1]<=0)return;
-        ensure_buffer(slot.vertices,slot.vertex_bytes,frame.vertices.size(),slot);
-        ensure_buffer(slot.indices,slot.index_bytes,frame.indices.size()*2,slot);
-        void* mapped=nullptr;
-        ok(slot.vertices->Map(0,nullptr,&mapped),"Map");std::memcpy(mapped,frame.vertices.data(),frame.vertices.size());slot.vertices->Unmap(0,nullptr);
-        ok(slot.indices->Map(0,nullptr,&mapped),"Map");std::memcpy(mapped,frame.indices.data(),frame.indices.size()*2);slot.indices->Unmap(0,nullptr);
+        {
+            ID3D12Resource* before=slot.vertices.get();
+            ensure_buffer(slot.vertices,slot.vertex_bytes,frame.vertices.size(),slot);
+            if(!slot.vertex_map||slot.vertices.get()!=before)ok(slot.vertices->Map(0,nullptr,&slot.vertex_map),"Map");
+            before=slot.indices.get();
+            ensure_buffer(slot.indices,slot.index_bytes,frame.indices.size()*2,slot);
+            if(!slot.index_map||slot.indices.get()!=before)ok(slot.indices->Map(0,nullptr,&slot.index_map),"Map");
+        }
+        std::memcpy(slot.vertex_map,frame.vertices.data(),frame.vertices.size());
+        std::memcpy(slot.index_map,frame.indices.data(),frame.indices.size()*2);
         Constants c{};
         const float l=frame.display_pos[0],r=l+frame.display_size[0],t=frame.display_pos[1],b=t+frame.display_size[1];
         // Column-major in memory (HLSL default packing), as the stock ImGui D3D12 backend lays it out.
@@ -1597,7 +1612,7 @@ private:
             base_width_=image.base_width;base_height_=image.base_height;
         }
         // front_end.cpp Start Game lift: what this present shows
-        if(from_b)picture::note_shown_b();
+        if(from_b&&!image.held)picture::note_shown_b();
         provider.marker(FrameMarker::simulation_end);
         provider.marker(FrameMarker::render_submit_start);
         if(timed)list_->EndQuery(timing_heap_.get(),D3D12_QUERY_TYPE_TIMESTAMP,UINT(timing_points*slot_index+1));

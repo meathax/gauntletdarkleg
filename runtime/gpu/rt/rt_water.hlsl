@@ -27,6 +27,7 @@ cbuffer WaterCb : register(b0) {
     uint4 idx1;          // heap indices: refraction (UAV)
 };
 
+static const uint RT_MASK_NO_TRANSLUCENT = 0xF7u;   // not a shadow ray: skip the shadow-only translucent instances (mask bit 8)
 RaytracingAccelerationStructure scene : register(t0);
 struct GeoRecord {
     uint vbase; uint ibase; uint tex; uint lm;
@@ -73,7 +74,7 @@ bool alpha_pass(uint inst_id, uint geo, uint prim, float2 b) {
 bool closest_hit(float3 o, float3 d, float tmax, out float3 radiance) {
     RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> q;
     RayDesc r; r.Origin = o; r.Direction = d; r.TMin = 0.0; r.TMax = tmax;
-    q.TraceRayInline(scene, RAY_FLAG_NONE, 0xFF, r);
+    q.TraceRayInline(scene, RAY_FLAG_NONE, RT_MASK_NO_TRANSLUCENT, r);
     while (q.Proceed()) {
         if (q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE &&
             alpha_pass(q.CandidateInstanceID(), q.CandidateGeometryIndex(), q.CandidatePrimitiveIndex(), q.CandidateTriangleBarycentrics()))
@@ -129,11 +130,23 @@ void CSWater(uint3 id : SV_DispatchThreadID) {
     float3 P = view_pos(px, ws.b);
     float3 V = normalize(-P);
     if (dot(n, V) < 0.0) n = -n;
+    // the broad surface normal from the depth of the neighbouring water pixels: rays that follow every ripple hit and miss from frame to frame (flicker)
+    float3 ng = n;
+    {
+        int2 ex = int2(1, 0), ey = int2(0, 1);
+        float4 wx = surf.Load(int3(px + ex, 0)), wy = surf.Load(int3(px + ey, 0));
+        if (wx.a < 0.5) { ex = -ex; wx = surf.Load(int3(px + ex, 0)); }
+        if (wy.a < 0.5) { ey = -ey; wy = surf.Load(int3(px + ey, 0)); }
+        if (wx.a >= 0.5 && wy.a >= 0.5) {
+            float3 g = cross(view_pos(px + ey, wy.b) - P, view_pos(px + ex, wx.b) - P);
+            if (dot(g, g) > 1e-12) { g = normalize(g); ng = dot(g, V) < 0.0 ? -g : g; }
+        }
+    }
     float3 radiance;
-    // reflection: the mirrored eye ray (rays that go back towards the camera see nothing useful)
-    float3 R = reflect(-V, n);
-    if (R.z > -0.1 && closest_hit(P + n * rays.y, R, rays.x, radiance)) refl[px] = float4(radiance, 1.0);
-    // refraction: the eye ray bent into the water; the opaque bed it meets
-    float3 T = refract(-V, n, rays.z);
-    if (dot(T, T) > 0.5 && closest_hit(P - n * rays.y, normalize(T), rays.x, radiance)) refr[px] = float4(radiance, 1.0);
+    // reflection: the mirrored eye ray, mostly along the broad surface (rays that go back towards the camera see nothing useful)
+    float3 R = reflect(-V, normalize(lerp(ng, n, 0.30)));
+    if (R.z > -0.1 && closest_hit(P + ng * rays.y, R, rays.x, radiance)) refl[px] = float4(radiance, 1.0);
+    // what lies behind the water along the eye ray, undistorted (no wave refraction: it warped the bed; removed at the user's request)
+    float3 T = -V;
+    if (closest_hit(P - ng * rays.y, T, rays.x, radiance)) refr[px] = float4(radiance, 1.0);
 }

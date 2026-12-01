@@ -110,13 +110,12 @@ inline bool decode_webp(const std::filesystem::path& file,uint32_t w,uint32_t h,
 }
 // hud: the HUD pack and its switch (the 2D layer's cache); otherwise the world pack.
 // scale (optional) receives the factor of the image: 4, or for the HUD pack also 8 (lettering).
-inline bool replacement(const uint8_t* rgba,uint32_t w,uint32_t h,std::vector<uint8_t>& result,bool hud=false,uint32_t* scale=nullptr) {
+inline bool replacement_key(const std::string& key,uint32_t w,uint32_t h,std::vector<uint8_t>& result,bool hud=false,uint32_t* scale=nullptr) {
     if(!(hud?hud_enabled:enabled).load()||!w||!h||w>256||h>256)return false;
 #if defined(_WIN32)||defined(GDL_TEXTURE_WEBP)
-    if(hud&&std::getenv("GDL_HUD_TEXTURE_TRACE"))std::fprintf(stderr,"HUD texture: %s %ux%u\n",identity(rgba,w,h).c_str(),w,h);
+    if(hud&&std::getenv("GDL_HUD_TEXTURE_TRACE"))std::fprintf(stderr,"HUD texture: %s %ux%u\n",key.c_str(),w,h);
     const auto idx_ptr=index(hud);const Index& idx=*idx_ptr;
     if(idx.files.empty())return false;
-    const std::string key=identity(rgba,w,h);
     const auto found=idx.files.find(key);
     if(found==idx.files.end()){if(hud)return false;++misses;if(std::getenv("GDL_TEXTURE_TRACE"))std::fprintf(stderr,"HD texture miss: %s %ux%u\n",key.c_str(),w,h);return false;}
     auto active=[&]{if((hud?hud_hits:hits).fetch_add(1)==0)std::fprintf(stderr,hud?"HD HUD textures active: %s\n":"HD world textures active: %s\n",idx.pack.string().c_str());return true;};
@@ -150,8 +149,13 @@ inline bool replacement(const uint8_t* rgba,uint32_t w,uint32_t h,std::vector<ui
     if(SUCCEEDED(hr))return active();
     if(!hud)++misses;
 #elif !defined(GDL_TEXTURE_WEBP)
-    (void)rgba;(void)result;(void)hud;(void)scale;
+    (void)key;(void)result;(void)hud;(void)scale;
 #endif
     return false;
+}
+
+inline bool replacement(const uint8_t* rgba,uint32_t w,uint32_t h,std::vector<uint8_t>& result,bool hud=false,uint32_t* scale=nullptr) {
+    if(!(hud?hud_enabled:enabled).load()||!w||!h||w>256||h>256)return false;
+    return replacement_key(identity(rgba,w,h),w,h,result,hud,scale);
 }
 }

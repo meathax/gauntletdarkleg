@@ -38,18 +38,21 @@ public:
     static constexpr int kTaps = 128, kPhases = 512, kHalf = kTaps / 2;
     void reset() {
         for (auto &h : hist) h.assign(kHalf, 0.0f);
+        start = 0;
         pos = kHalf;
     }
     void process(const float *in, size_t frames, double src, double dst, std::vector<float> &l, std::vector<float> &r) {
         const double band = std::min(1.0, dst / src);
         if (band != designed_band) design(band);
         if (hist[0].empty()) reset();
-        for (size_t i = 0; i < frames; ++i) {
-            hist[0].push_back(in[2 * i]);
-            hist[1].push_back(in[2 * i + 1]);
+        {
+            const size_t old = hist[0].size();
+            hist[0].resize(old + frames); hist[1].resize(old + frames);
+            float *h0 = hist[0].data() + old, *h1 = hist[1].data() + old;
+            for (size_t i = 0; i < frames; ++i) { h0[i] = in[2 * i]; h1[i] = in[2 * i + 1]; }
         }
         const double step = src / dst;
-        const size_t size = hist[0].size();
+        const size_t size = hist[0].size() - start;   // valid history is [start, end); indices below are relative to start
         alignas(32) float coef[kTaps];
         while (true) {
             const auto n = size_t(pos);
@@ -60,7 +63,7 @@ public:
             const float fr = float(f - p);
             const float *c0 = &table[size_t(p) * kTaps], *c1 = c0 + kTaps;
             for (int k = 0; k < kTaps; ++k) coef[k] = c0[k] + fr * (c1[k] - c0[k]);
-            const float *x0 = &hist[0][base], *x1 = &hist[1][base];
+            const float *x0 = &hist[0][start + base], *x1 = &hist[1][start + base];
             float a[8] = {}, b[8] = {};
             for (int k = 0; k < kTaps; k += 8)
                 for (int j = 0; j < 8; ++j) { a[j] += x0[k + j] * coef[k + j]; b[j] += x1[k + j] * coef[k + j]; }
@@ -69,7 +72,12 @@ public:
             pos += step;
         }
         const size_t keep_from = size_t(pos) - kHalf + 1;
-        for (auto &h : hist) h.erase(h.begin(), h.begin() + std::ptrdiff_t(keep_from));
+        // Drop consumed history by advancing the window; compact only when the dead prefix is large.
+        start += keep_from;
+        if (start >= 4096) {
+            for (auto &h : hist) h.erase(h.begin(), h.begin() + std::ptrdiff_t(start));
+            start = 0;
+        }
         pos -= double(keep_from);
     }
 
@@ -95,6 +103,7 @@ private:
     std::vector<float> table;
     std::array<std::vector<float>, 2> hist;
     double pos = kHalf, designed_band = -1;
+    size_t start = 0;
 };
 
 // ---------------------------------------------------------------------------

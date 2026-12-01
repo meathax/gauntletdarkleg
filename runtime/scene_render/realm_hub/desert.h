@@ -61,11 +61,6 @@ inline void desert(Ctx& c) {
         const float n = std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]) + 1e-4f;
         return V3{p.x + d[0] / n * dist, p.y + d[1] / n * dist, p.z + d[2] / n * dist};
     };
-    auto tri = [&](uint8_t layer, V3 a, V3 b, V3 cc, const float col[4]) {
-        float wa[3], wb[3], wc[3];
-        c.fr.at(a.x, a.y, a.z, wa); c.fr.at(b.x, b.y, b.z, wb); c.fr.at(cc.x, cc.y, cc.z, wc);
-        c.tri_world(layer, wa, wb, wc, col);
-    };
     auto beam3 = [&](uint8_t layer, V3 a, V3 b, float wa, float wb, const float ca[4], const float cb[4]) {
         const float pa[3] = {a.x, a.y, a.z}, pb[3] = {b.x, b.y, b.z};
         c.beam(layer, pa, pb, wa, wb, ca, cb);
@@ -168,26 +163,10 @@ inline void desert(Ctx& c) {
                  1.0f, 0.78f, 0.45f, 0.08f * edge);
     }
 
-    // ---- pyramid shading: the sunlit faces warm and glowing at the top, the far faces in amber shadow, darker at the foot
+    // ---- pyramid faces: no flat shading triangles over them (hard-edged polygons that never matched the HD faces: a
+    // dark shard on the great pyramid); the front arris catches a bleached highlight on the sun side
     for (int f = 0; f < kFaceN; ++f) {
         const Face& fc = kFaces[f];
-        const int bands = 6;
-        for (int k = 0; k < bands; ++k) {
-            const float s0 = k / float(bands), s1 = (k + 1) / float(bands);
-            const V3 p0 = lifted(face_at(fc, 0, s0), 0.22f), q0 = lifted(face_at(fc, 1, s0), 0.22f);
-            const V3 p1 = lifted(face_at(fc, 0, s1), 0.22f), q1 = lifted(face_at(fc, 1, s1), 0.22f);
-            const float mid = (s0 + s1) * 0.5f;
-            if (fc.lit) {
-                const float col[4] = {1.0f, 0.70f, 0.22f, 0.22f * (1.0f - mid * 0.7f)};
-                tri(kGlowAdd, p0, q0, q1, col);
-                tri(kGlowAdd, p0, q1, p1, col);
-            } else {
-                const float col[4] = {0.18f, 0.08f, 0.03f, 0.26f + 0.30f * mid};
-                tri(kSolidAlpha, p0, q0, q1, col);
-                tri(kSolidAlpha, p0, q1, p1, col);
-            }
-        }
-        // the front arris catches a bleached highlight on the sun side
         if (fc.lit) {
             const V3 tip = lifted(fc.a0, 0.3f), foot = lifted(fc.b0, 0.3f);
             const float ca[4] = {1.0f, 0.95f, 0.80f, 0.50f}, cb[4] = {1.0f, 0.80f, 0.45f, 0.0f};
@@ -235,22 +214,6 @@ inline void desert(Ctx& c) {
                 beam3(kGlowAdd, p, q, 0.022f, 0.022f, ca, ca);
                 beam3(kGlowAdd, p, q, 0.12f, 0.12f, ha, ha);
                 p = q;
-            }
-        }
-        // its blue light on the pyramid tops: the great pyramid's upper faces and the near faces of the small ones
-        for (int f = 0; f < kFaceN; ++f) {
-            const Face& fc = kFaces[f];
-            const bool great = (f == 2 || f == 3);
-            const float reach = great ? 0.45f : 0.30f;
-            const float strength = great ? 0.30f : 0.10f;
-            const int bands = 3;
-            for (int k = 0; k < bands; ++k) {
-                const float s0 = reach * k / bands, s1 = reach * (k + 1) / bands;
-                const V3 p0 = lifted(face_at(fc, 0, s0), 0.25f), q0 = lifted(face_at(fc, 1, s0), 0.25f);
-                const V3 p1 = lifted(face_at(fc, 0, s1), 0.25f), q1 = lifted(face_at(fc, 1, s1), 0.25f);
-                const float col[4] = {0.30f, 0.55f, 1.0f, strength * beam_pulse * (1.0f - (k + 0.5f) / bands)};
-                tri(kGlowAdd, p0, q0, q1, col);
-                tri(kGlowAdd, p0, q1, p1, col);
             }
         }
         // sparks of energy sliding down the great pyramid's faces

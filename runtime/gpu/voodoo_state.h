@@ -7,6 +7,7 @@
 #include <array>
 #include <cstdint>
 #include <map>
+#include <type_traits>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -84,18 +85,58 @@ public:
     virtual void lfb_pipeline(const DrawState& state,uint32_t lfbmode,const LfbPixel* pixels,size_t count)=0;
 };
 
+// An ordered counter map (same iteration order and content as std::map<K,uint64_t>) with a small
+// direct-mapped cache of recently used nodes: the per-draw / per-register statistics hit the same
+// handful of keys over and over, and a tree walk per counter per triangle is needless overhead.
+// std::map nodes never move, so a cached counter address stays valid for the map's lifetime.
+template<class K> class CountMap {
+public:
+    using map_type=std::map<K,uint64_t>;
+    CountMap()=default;
+    CountMap(const CountMap& other):map_(other.map_){}
+    CountMap& operator=(const CountMap& other){if(this!=&other){map_=other.map_;clear_cache();}return *this;}
+    uint64_t& operator[](const K& key) {
+        Entry& e=cache_[slot(key)];
+        if(e.value&&e.key==key)return *e.value;
+        uint64_t& v=map_[key];
+        e.key=key;e.value=&v;
+        return v;
+    }
+    auto begin() const {return map_.begin();}
+    auto end() const {return map_.end();}
+    const map_type& map() const {return map_;}
+private:
+    static constexpr unsigned cache_size=16;
+    struct Entry {K key{};uint64_t* value=nullptr;};
+    static unsigned slot(const K& key) {
+        uint64_t h;
+        if constexpr(std::is_integral_v<K>)h=uint64_t(key);else h=key.hash();
+        return unsigned((h*0x9E3779B97F4A7C15ull)>>60)&(cache_size-1);
+    }
+    void clear_cache(){for(auto& e:cache_)e=Entry{};}
+    map_type map_;
+    Entry cache_[cache_size];
+};
+
 struct Census {
     struct Combo {
         uint32_t fbzmode,fbzcp,alphamode,fogmode,texmode0,texmode1,tlod0,tlod1,tex_present;
         auto operator<=>(const Combo&) const=default;
+        uint64_t hash() const {
+            uint64_t h=fbzmode;
+            for(uint32_t v:{fbzcp,alphamode,fogmode,texmode0,texmode1,tlod0,tlod1,tex_present})h=(h^v)*0x100000001b3ull+(h>>29);
+            return h;
+        }
     };
-    std::map<Combo,uint64_t> combos;
-    std::map<uint32_t,uint64_t> fbzmode,fbzcp,alphamode,fogmode,setup_mode,stipple,chromakey,chromarange,alpha_ref;
-    std::map<uint32_t,uint64_t> texmode[2],tlod[2],tdetail[2],tex_format[2],tex_size[2];
-    std::map<uint64_t,uint64_t> clip;               // left<<48|right<<32|top<<16|bottom, by triangle
-    std::map<uint32_t,uint64_t> fastfill_fbzmode,lfb_mode,lfb_fbzmode,swap_command,register_handler;
-    std::map<uint32_t,uint64_t> zacolor,fogcolor_count,trex_init1[2];
-    std::map<uint64_t,uint64_t> layouts;            // yorigin<<32|rowpixels
+    CountMap<Combo> combos;
+    CountMap<uint32_t> fbzmode,fbzcp,alphamode,fogmode,setup_mode,stipple,chromakey,chromarange,alpha_ref;
+    CountMap<uint32_t> texmode[2],tlod[2],tdetail[2],tex_format[2],tex_size[2];
+    CountMap<uint64_t> clip;                        // left<<48|right<<32|top<<16|bottom, by triangle
+    CountMap<uint32_t> fastfill_fbzmode,lfb_mode,lfb_fbzmode,swap_command;
+    // Writes per register handler (index = handler id); only non-zero entries are reported.
+    uint64_t register_handler[40]={};
+    CountMap<uint32_t> zacolor,fogcolor_count,trex_init1[2];
+    CountMap<uint64_t> layouts;                     // yorigin<<32|rowpixels
     uint64_t triangles=0,culled=0,setup_triangles=0,register_triangles=0,null_target=0;
     uint64_t degenerate=0,fastfills=0,lfb_words=0,lfb_pixels_raw=0,lfb_pixels_pipeline=0,lfb_reads=0;
     uint64_t texture_words[2]={0,0},texture_words_ignored=0,fbraw_words=0,swaps=0,frames=0,resets=0;

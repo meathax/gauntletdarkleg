@@ -100,9 +100,10 @@ struct SkyConstants {             // HLSL SkyCB, 368 bytes
     float viewp[4] = {}, screen[4] = {}, rtsize[4] = {}, frame[4] = {};
     float sun[4] = {}, sun_col[4] = {}, haze[4] = {}, haze_tint[4] = {}, backdrop[4] = {};
     float cloud[4] = {}, cloud_col[4] = {}, window[4] = {}, flags[4] = {};
-    float fogm[4] = {}, fogp[4] = {}, hcl[4] = {}, hcl2[4] = {}, body[4] = {}, body2[4] = {}, dbg[4] = {};
+    float fogm[4] = {}, fogp[4] = {}, hcl[4] = {}, hcl2[4] = {}, body[4] = {}, body2[4] = {}, dbg[4] = {}, edge[4] = {};
+    float land[4] = {}, ridge[4] = {}, landp[4] = {};
 };
-static_assert(sizeof(SkyConstants) == 368);
+static_assert(sizeof(SkyConstants) == 432);
 
 // What the renderer passes for one frame.
 struct SkyFrame {
@@ -116,6 +117,7 @@ struct SkyFrame {
     bool has_floor = false;
     float light_view[3] = {0, 0, 0};    // game light vector (view space, C-path convention)
     int realm = -1;
+    int level = -1;                     // level index inside the realm (0x8021CBE8 & 255)
     bool game_fog = false;              // the level's own table fog is active (forest, some town scenes)
     bool void_known = false;            // the measured table (two frames old) holds a void surface (cloud sea / ground far below)
     float void_y = 0.0f;                // its world height
@@ -267,6 +269,55 @@ public:
         k.hcl[1] = floor_y + art.cloud_alt * ref; k.hcl[2] = k.hcl[1] + 1.1f * ref; k.hcl[3] = art.hcloud;
         k.hcl2[0] = 1.6f / ref; k.hcl2[1] = 0.010f * ref; k.hcl2[2] = quality > 1 ? 0.22f : 0.16f; k.hcl2[3] = 0.55f / ref;
         k.dbg[0] = f.panorama;
+        // Horizon blend (docs/NEXTGEN_OPTIONS_horizon.md): the outdoor maps are finite cards (dune disc, cloud sea, ground plane, backdrop
+        // walls) floating in a black clear colour. edge.x fades far surfaces that border empty pixels into the horizon colour, edge.y fills
+        // the empty pixels with that same colour (so the fade has nothing to end against), edge.z is the fade reach in target pixels,
+        // edge.w the deepening of the fill below the horizon. Lake levels (K1, K2) keep the authored black: the treeline spikes are
+        // cut-outs of it and the translucent lake is blended over it. Space / dream voids are the art; hell, temple and castle are enclosed.
+        {
+            float ex = 0.0f, ey = 0.0f, eg = 0.0f;
+            static const bool off = std::getenv("GDL_SCENE_EDGE") && std::atoi(std::getenv("GDL_SCENE_EDGE")) == 0;
+            const bool lake = f.realm == 11 && f.level < 2;
+            const bool arena = f.realm == 3 && f.level >= 4;   // the desert boss arena is enclosed: its dark upper area is a ceiling, not a horizon
+            // the level's own fog table is active during the fade-in of a level: the empty pixels fade with the picture, not into a horizon
+            if (!off && !lake && !arena && !f.game_fog && !f.panorama) switch (f.realm) {
+                case 1: if (f.level == 0) { ex = 0.85f; ey = 1.0f; eg = 0.85f; } break;   // castle A1: the moonlit outer courtyard is open (the others are enclosed)
+                case 2: ex = 0.90f; ey = 1.0f; eg = 0.85f; break;   // mountain
+                case 3: ex = 1.00f; ey = 1.0f; eg = 0.85f; break;   // desert
+                case 4: ex = 0.85f; ey = 1.0f; eg = 0.85f; break;   // forest
+                case 7: ex = 0.90f; ey = 1.0f; eg = 0.85f; break;   // town
+                case 8: ex = 0.90f; ey = 1.0f; eg = 0.85f; break;   // battlefield
+                case 9: ex = 0.85f; ey = 1.0f; eg = 0.85f; break;   // ice
+                case 11: ex = 0.95f; ey = 1.0f; eg = 0.85f; break;  // sky decks (eg: the cloud-sea card below the decks dissolves into the land's cloud sea)
+                default: break;
+            }
+            k.edge[0] = ex; k.edge[1] = ey; k.edge[2] = 0.17f * static_cast<float>(h); k.edge[3] = 0.30f;
+            k.dbg[2] = eg;
+            // sky decks: the cloud-sea cards under the decks are replaced by the world below (sky_world_below); GDL_SCENE_WORLD_BELOW=0 keeps the cards
+            static const bool wb_off = std::getenv("GDL_SCENE_WORLD_BELOW") && std::atoi(std::getenv("GDL_SCENE_WORLD_BELOW")) == 0;
+            k.dbg[3] = (f.realm == 11 && ey > 0.0f && !wb_off) ? 1.0f : 0.0f;
+            // Distant land and horizon ridges beyond the map (sky_void): tints are relative to the horizon colour of each ray.
+            // land: tint rgb, plane depth below the floor (ref) | ridge: tint rgb, tallest layer (radians) | landp: kind, scale, visibility (ref), snow
+            static const bool land_off = std::getenv("GDL_SCENE_LAND") && std::atoi(std::getenv("GDL_SCENE_LAND")) == 0;
+            auto L = [&](float lr, float lg, float lb, float depth, float rr, float rg, float rb, float rh, float kind, float sc, float vis, float snow) {
+                const float v[12] = {lr, lg, lb, depth, rr, rg, rb, rh, kind, sc, vis, snow};
+                std::memcpy(k.land, v, 16); std::memcpy(k.ridge, v + 4, 16); std::memcpy(k.landp, v + 8, 16);
+            };
+            if (ey > 0.0f && !land_off) switch (f.realm) {
+                case 1: L(0.62f, 0.66f, 0.60f, 0.6f, 0.38f, 0.40f, 0.52f, 0.090f, 4, 2.20f, 7.0f, 0.4f); break;    // castle A1: dark moorland, hills under the moon
+                case 2: L(1.02f, 1.02f, 1.08f, 2.5f, 0.50f, 0.54f, 0.66f, 0.130f, 6, 1.20f, 9.0f, 0.9f); break;    // mountain: misty valley far below, snow peaks
+                case 3: L(1.10f, 0.92f, 0.66f, 0.0f, 0.80f, 0.66f, 0.54f, 0.040f, 1, 1.40f, 14.0f, 0.0f); break;   // desert: dune sea, low mesas
+                case 4: L(0.55f, 0.78f, 0.52f, 0.0f, 0.42f, 0.56f, 0.44f, 0.060f, 4, 2.20f, 8.0f, 0.0f); break;    // forest: wooded hills
+                case 7: L(0.82f, 0.90f, 0.60f, 0.3f, 0.42f, 0.44f, 0.60f, 0.070f, 4, 2.20f, 7.0f, 0.0f); break;    // town: dusk fields, rolling hills
+                case 8: L(0.70f, 0.60f, 0.56f, 0.3f, 0.40f, 0.34f, 0.38f, 0.070f, 5, 1.80f, 8.0f, 0.0f); break;    // battlefield: scorched plain, broken ridges
+                case 9: L(0.40f, 0.82f, 0.98f, 0.4f, 0.60f, 0.70f, 0.92f, 0.090f, 2, 1.50f, 11.0f, 1.0f); break;   // ice: polar sea, ice mountains
+                case 11: {                                                                                           // sky: the cloud sea goes on, distant cloud towers
+                    const float depth = f.void_known ? std::max((floor_y - f.void_y) / ref, 0.5f) : 3.0f;
+                    L(1.00f, 1.00f, 1.04f, depth, 1.10f, 1.06f, 1.02f, 0.050f, 3, 0.60f, 16.0f, 0.0f); break;
+                }
+                default: break;
+            }
+        }
         if (realm_out) *realm_out = art;
         if (ref_out) *ref_out = ref;
         return k;

@@ -9,15 +9,20 @@ Steps (the same options as tools/build_clean_head.sh):
   2. export HEAD with "git archive" into build/NAME_src (fresh each time; the byte-exact vendor
      folders and the SDL3 / N64Recomp / vendor SDK junctions as in build_clean_head.sh);
   3. configure and build into build/NAME (Release, ThinLTO, SDL, game, no tests; generated
-     tree recomp/generated_agent_cpu4 unless --generated or GDL_GENERATED_DIR names another);
+     tree recomp/generated_agent_cpu5 unless --generated or GDL_GENERATED_DIR names another);
   4. stage beside the executable: runtime_dlls/ (tools/upscale/stage_dlls.py, the committed production bundle), librashader.dll / dxcompiler.dll / dxil.dll, and the CRT shader
      package (presets/, shaders/ from tools/post/make_shader_package.py);
   5. write build/NAME/SOURCE_COMMIT (full hash, date, generated tree) and remove the export.
 
 --no-build skips steps 2-3 and only stages into an existing build/NAME (for testing the script).
-Step 3 is profile-guided by default (2026-11-18): instrumented build, two training replays, optimized build and a
-gate replay (about 3x the time of a plain build); --no-pgo builds plain. --pgo-profile FILE (alias --profile) builds with
-a prebuilt merged .profdata instead (e.g. the out/gdl.profdata of an earlier PGO build, or tools/pgo/build_pgo.py's
+Step 3 is profile-guided by default (2026-11-18). The committed profile tools/pgo/gdl.profdata (merged and sparse,
+trained on the 160 s regression replay plus the play-renderer replay) is used when present:
+no instrumented build and no training, just the optimized build and the gate replay (about the time of a plain build
+plus the replay). If it is missing the script prints a warning and builds plain (non-PGO) rather than failing.
+--pgo-train retrains instead (instrumented build, two training replays, optimized build and gate replay, about 3x the
+time of a plain build) and keeps the new merged profile as build/NAME/gdl.profdata; copy it over tools/pgo/ (after
+llvm-profdata merge -sparse) to commit it. --no-pgo builds plain. --pgo-profile FILE (alias --profile) builds with
+another prebuilt merged .profdata instead (e.g. the out/gdl.profdata of an earlier PGO build, or tools/pgo/build_pgo.py's
 gdl.profdata): no instrumented build and no training, just the optimized build and the gate replay. The file must
 exist and be a readable LLVM profile (llvm-profdata show); its SHA-256 is recorded in build/NAME/SOURCE_COMMIT
 (profile_sha256=) and so in the package manifest. It cannot be combined with --no-pgo. A profile is only valid for the
@@ -29,6 +34,7 @@ import argparse, hashlib, os, pathlib, shutil, subprocess, sys, tempfile
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 TOOLS = pathlib.Path("C:/Users/meath/.local/share/retcomm/toolchains/cmake-clang-v1/latest/bin")
 PYTHON = pathlib.Path(os.environ.get("GDL_PYTHON", sys.executable)).resolve()
+DEFAULT_PROFILE = ROOT / "tools" / "pgo" / "gdl.profdata"
 VENDOR_EXACT = ["imgui", "recomp_common_ui", "gdl_video_settings_reference", "mame_hotspots", "mame_uart", "mame_voodoo"]
 
 
@@ -211,18 +217,29 @@ def stage(out, source=None):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--name", default="play", help="folder under build/ (default play)")
-    ap.add_argument("--generated", default=os.environ.get("GDL_GENERATED_DIR", str(ROOT / "recomp/generated_agent_cpu4")))
+    ap.add_argument("--generated", default=os.environ.get("GDL_GENERATED_DIR", str(ROOT / "recomp/generated_agent_cpu5")))
     ap.add_argument("--jobs", type=int, default=int(os.environ.get("JOBS", "12")))
     ap.add_argument("--no-build", action="store_true", help="only stage into an existing build/NAME")
     ap.add_argument("--keep-export", action="store_true", help="keep build/NAME_src")
     ap.add_argument("--no-pgo", action="store_true", help="plain build instead of the profile-guided one")
     ap.add_argument("--pgo-profile", "--profile", dest="profile",
                     help="build with this prebuilt merged .profdata (skips the instrumented build and training; recorded by SHA-256)")
+    ap.add_argument("--pgo-train", action="store_true",
+                    help="retrain the profile (instrumented build + training replays) instead of using tools/pgo/gdl.profdata")
     ap.add_argument("--allow-dirty", action="store_true", help="diagnostic builds may omit tracked working-tree changes")
     ap.add_argument("--committed-snapshot", action="store_true", help="build only the pinned committed snapshot while other work remains uncommitted")
     a = ap.parse_args()
     if a.profile and a.no_pgo:
         raise SystemExit("--pgo-profile cannot be combined with --no-pgo")
+    if a.pgo_train and (a.profile or a.no_pgo):
+        raise SystemExit("--pgo-train cannot be combined with --pgo-profile or --no-pgo")
+    if not (a.no_pgo or a.pgo_train or a.profile):
+        if DEFAULT_PROFILE.is_file():
+            a.profile = str(DEFAULT_PROFILE)
+        else:
+            print(f"WARNING: {portable_path(DEFAULT_PROFILE)} is missing; building WITHOUT profile-guided optimization "
+                  "(expect 8-15% lower simulation speed). Restore it from git, or regenerate it with --pgo-train.", flush=True)
+            a.no_pgo = True
     profile_sha = check_profile(a.profile) if a.profile else None
     if a.name.strip("/\\") in ("native", "native_fast", "reference", "n64recomp") or "/" in a.name or "\\" in a.name:
         raise SystemExit(f"refusing build name {a.name!r}")

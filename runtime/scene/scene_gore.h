@@ -9,11 +9,13 @@
 namespace gdl::scene {
 
 class GuestRam;
+class GroundProbe;
 struct FrameState;
 struct SceneObject;
 
 enum SceneEnhancement : unsigned {
-    kDamageReactions = 1u, kDeathSpectacle = 2u, kLivingDungeon = 4u,
+    kDamageReactions = 1u, kDeathSpectacle = 2u,
+    // 4u: retired (the former "living dungeon" ambient motes); kept unused so the other bits keep their numbers.
     kRealmAtmosphere = 8u, kBattleMarks = 16u, kGroundMist = 32u,
     // 64u: retired (the former "moving scenery" option); kept unused so the other bits keep their numbers.
 };
@@ -85,6 +87,7 @@ struct GoreFragment {
     uint8_t element = 0;               // killing element: 1 fire (embers cool), 2 lightning (crackles), 3 ice, 4 acid (dissolves)
     GoreMaterial material = GoreMaterial::kFlesh;
     uint32_t carrier = 0;
+    bool fall = false;                 // no floor under its landing point (gore_ground.h): it drops out of the world
 };
 
 struct GoreDrop {
@@ -96,6 +99,7 @@ struct GoreDrop {
     uint32_t seed = 0;
     GoreMaterial material = GoreMaterial::kFlesh;
     uint32_t carrier = 0;
+    bool fall = false;                 // no floor under its landing point: it drops out of the world without a splat
 };
 
 // kind: 0-4 elemental death blast, 6 hit flash (legacy), 7 death flash, 8 liquid death mist (unlit),
@@ -277,7 +281,7 @@ public:
     const GoreState& state() const { return state_; }
     // After LimbTracker::apply on the same capture: blood from every piece spawned this capture, added to the
     // retained remains and to out (the capture's copy). Nothing at gore Off; dry materials and frozen kills skip.
-    void add_limb_bleed(std::span<const LimbBleed> bleed, GoreState& out);
+    void add_limb_bleed(std::span<const LimbBleed> bleed, GoreState& out, const GuestRam& ram);
     std::span<const DismemberEvent> dismember_events() const { return dismember_; }
     uint64_t level_epoch() const { return epoch_; }
     bool dismembers() const { return (enhancements_ & kDismemberment) != 0; }
@@ -333,7 +337,12 @@ private:
     struct Carrier { uint32_t node{}; std::array<float, 12> world{}; };
     std::vector<Carrier> carriers_;
     void move_carried(const GuestRam& ram);
+    void add_carrier(const GuestRam& ram, uint32_t node);
+    // Puts the remains spawned since the given counts on the level's real floor (gore_ground.h): arcs land on the
+    // surface under their landing point, pools sit on it, and anything over a pit or off the edge falls away.
+    void ground_new(const GuestRam& ram, size_t pools, size_t marks, size_t fragments, size_t drops);
     void tag_carried(const GuestRam& ram, uint32_t carrier, size_t pools, size_t marks, size_t fragments, size_t drops);
+    const GroundProbe* ground_ = nullptr;   // the level's floor while observe() runs
     uint32_t realm_ = 0, level_data_ = 0, world_ = 0;
     GoreLevel level_ = GoreLevel::kOff;
     bool have_level_ = false;

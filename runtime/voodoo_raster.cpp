@@ -626,11 +626,13 @@ u32 VoodooRaster::Impl::write(u16 encoded,u32 value){
     if(!info.writable)unsupported("unimplemented or reserved register write");
     u32 chips=(encoded>>8)&15;if(!chips)chips=7;chips&=info.chips;
     value&=info.mask;
-    const std::string_view handler=info.handler;
+    const glide::RegisterHandler handler=info.id;
     // Complete outstanding pixel work before changing shared live fog/palette/
     // memory layout. Per-draw state is still captured by upstream poly_data.
     m_renderer->wait("register replay boundary");
-    if(handler=="triangle"){
+    using H=glide::RegisterHandler;
+    switch(handler){
+    case H::triangle:{
         // Register-path triangles always produce software pixels (see set_pixel_work).
         struct Force{bool& flag;~Force(){flag=false;}} force{m_renderer->force_pixels};
         m_renderer->force_pixels=true;
@@ -639,10 +641,10 @@ u32 VoodooRaster::Impl::write(u16 encoded,u32 value){
         struct Unclip{Impl& impl;~Unclip(){impl.end_forced_clip();}} unclip{*this};
         auto cost=reg_triangle_w(chips,index,value);++draw_count;return cost;
     }
-    if(handler=="fastfill"){check_draw(false);return reg_fastfill_w(chips,index,value);}
-    if(handler=="swapbuffer"){if(value&1)unsupported("vblank-synchronized swap requires the clocked device service");swap_pixels(value,0);return 0;}
-    if(handler=="begin_tri"){return begin_triangle();}
-    if(handler=="draw_tri"){
+    case H::fastfill:check_draw(false);return reg_fastfill_w(chips,index,value);
+    case H::swapbuffer:if(value&1)unsupported("vblank-synchronized swap requires the clocked device service");swap_pixels(value,0);return 0;
+    case H::begin_tri:return begin_triangle();
+    case H::draw_tri:{
         setup_vertex predicted[3]={m_svert[0],m_svert[1],m_svert[2]};
         if(!m_reg.setup_mode().fan_mode())predicted[0]=predicted[1];predicted[1]=predicted[2];
         auto& s=predicted[2];
@@ -664,21 +666,22 @@ u32 VoodooRaster::Impl::write(u16 encoded,u32 value){
         struct Unclip{Impl& impl;~Unclip(){impl.end_forced_clip();}} unclip{*this};
         auto cost=draw_triangle();if(m_sverts>=3)++draw_count;return cost;
     }
-    if(handler=="fbiinit"){
+    case H::fbiinit:
         if(index==voodoo_regs::reg_fbiInit0)unsupported("device/FIFO reset is outside the raster-only service");
         m_reg.write(index,value);
         if(index==voodoo_regs::reg_fbiInit1||index==voodoo_regs::reg_fbiInit2||index==voodoo_regs::reg_fbiInit5||index==voodoo_regs::reg_fbiInit6)recompute_video_memory();
         if(index==voodoo_regs::reg_fbiInit3)m_renderer->set_yorigin(m_reg.fbi_init3().yorigin_subtract());
         return 0;
-    }
-#define REG_DISPATCH(n) if(handler==#n){return reg_##n##_w(chips,index,value);}
+#define REG_DISPATCH(n) case H::n:return reg_##n##_w(chips,index,value);
     REG_DISPATCH(passive) REG_DISPATCH(fpassive_4) REG_DISPATCH(fpassive_12)
     REG_DISPATCH(starts) REG_DISPATCH(startt) REG_DISPATCH(dsdx) REG_DISPATCH(dtdx) REG_DISPATCH(dsdy) REG_DISPATCH(dtdy)
     REG_DISPATCH(fstarts) REG_DISPATCH(fstartt) REG_DISPATCH(fdsdx) REG_DISPATCH(fdtdx) REG_DISPATCH(fdsdy) REG_DISPATCH(fdtdy)
     REG_DISPATCH(startw) REG_DISPATCH(dwdx) REG_DISPATCH(dwdy) REG_DISPATCH(fstartw) REG_DISPATCH(fdwdx) REG_DISPATCH(fdwdy)
     REG_DISPATCH(texture) REG_DISPATCH(palette) REG_DISPATCH(fogtable) REG_DISPATCH(sargb) REG_DISPATCH(nop)
 #undef REG_DISPATCH
-    unsupported("clocked or unimplemented register handler: "+std::string(handler));
+    default:break;
+    }
+    unsupported("clocked or unimplemented register handler: "+std::string(info.handler));
 }
 
 u64 VoodooRaster::Impl::append_batch(const glide::VertexBatch& batch){
@@ -805,9 +808,15 @@ VoodooRaster::DeviceLayout VoodooRaster::device_layout() const{
 uint32_t VoodooRaster::write_register(u16 encoded,u32 value){setup_math::ScopedDeviceEnvironment environment;return impl_->write(encoded,value);}
 uint32_t VoodooRaster::read_register(u16 offset){
     if(offset&3||offset>=0x400)unsupported("invalid read register offset");
-    const std::string_view reader=raster_readers[offset/4];
-    if(reader!="passive"&&reader!="stats")unsupported("register read requires a clocked device or is invalid: "+std::string(reader));
-    flush();if(reader=="stats")impl_->update_statistics(true);return impl_->m_reg.read(offset/4);
+    // 0 other, 1 passive, 2 statistics; resolved once from the generated reader names.
+    static const std::array<u8,256> kinds=[]{
+        std::array<u8,256> k{};
+        for(unsigned i=0;i<256;++i){const std::string_view r=raster_readers[i];k[i]=r=="passive"?1:r=="stats"?2:0;}
+        return k;
+    }();
+    const u8 kind=kinds[offset/4];
+    if(!kind)unsupported("register read requires a clocked device or is invalid: "+std::string(raster_readers[offset/4]));
+    flush();if(kind==2)impl_->update_statistics(true);return impl_->m_reg.read(offset/4);
 }
 void VoodooRaster::write_texture(u32 offset,u32 value){setup_math::ScopedDeviceEnvironment environment;if(offset&3||offset>=0x800000)unsupported("out-of-range texture-port write");impl_->write_texture_bounded(offset/4,value);}
 void VoodooRaster::write_lfb(u32 offset,u32 value,u32 mask){setup_math::ScopedDeviceEnvironment environment;if(offset&3||offset>=0x400000)unsupported("out-of-range LFB write");flush();impl_->write_lfb_bounded(offset/4,value,mask);}

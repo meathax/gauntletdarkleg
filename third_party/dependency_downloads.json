@@ -303,8 +303,8 @@
   "adapted_files": [
     {
       "target_path": "third_party/recomp_common_ui/ui.cpp",
-      "bytes": 36129,
-      "sha256": "c0c252d05642e9d6e83f07ef777eb3a1031fbd311d79cb25f7074f2c4703e5e0",
+      "bytes": 37556,
+      "sha256": "87862e3a0a007523f2262f9a1df0aa7223486e9e8f60ae5f7b06b28abafdb5e4",
       "upstream_file": "third_party/recomp_common_ui/upstream/ui.cpp",
       "upstream_sha256": "bd1830a5868f3f8eb45c5883b019520d2910e790d098a2018bca2c6fb0b7b495",
       "changes": [

@@ -26,6 +26,10 @@ namespace {
 constexpr uint32_t Base=0x1fa00000u;
 constexpr unsigned IC=0x88/4,IS=0x90/4,CLR=0xa0/4,TB=0x1c0/4;
 std::array<uint32_t,128> regs{};
+// Bumped whenever the CPU-side window registers (CS2..CS8 configs, PCI windows
+// 0/1) may have changed: write_reg, reset, capture load, checkpoint restore.
+// The decoded window table below is a pure function of those registers.
+uint64_t decode_generation=1;
 std::array<uint64_t,4> remain{};
 std::unique_ptr<gdl::Uart16550> uart;
 std::deque<char> output;
@@ -695,13 +699,59 @@ bool cs_mapped(unsigned cs,uint32_t offset,unsigned size,bool write){
     default:return false;
     }
 }
-bool pci_window(uint32_t physical,unsigned size,uint64_t& value,bool write){
-    // MAME installs window 1 last; it wins if the CPU mappings overlap.
+// Enabled CPU windows in MAME's priority order (PCI window 1, window 0, then
+// CS8..CS2), rebuilt from regs[] only when decode_generation moves. Each
+// access then tests at most the enabled windows with precomputed bounds, and
+// the decode is done once per access for both the device pre-sync and the
+// dispatch (previously both walked every window register).
+struct DecodedWindow {uint64_t base,length;unsigned index;};
+std::array<DecodedWindow,2> decoded_pci{};
+std::array<DecodedWindow,7> decoded_cs{};
+unsigned decoded_pci_count=0,decoded_cs_count=0;
+uint64_t decoded_generation=0;
+void rebuild_decode(){
+    decoded_pci_count=decoded_cs_count=0;
     for(int n=1;n>=0;--n){
-        uint32_t window=regs[(0x60+n*8)/4],select=window&15;
+        const uint32_t window=regs[(0x60+n*8)/4],select=window&15;
         if(select<5)continue; // Smaller selector values disable this CPU mapping.
-        uint64_t length=1ULL<<(36-select),base=window&0xffe00000u;
-        if(physical<base||uint64_t(physical)+size>base+length)continue;
+        decoded_pci[decoded_pci_count++]={window&0xffe00000u,1ULL<<(36-select),unsigned(n)};
+    }
+    for(int cs=8;cs>=2;--cs){
+        const uint32_t config=regs[cs*2],select=config&15;
+        if(select<5)continue;
+        decoded_cs[decoded_cs_count++]={config&0xffe00000u,1ULL<<(36-select),unsigned(cs)};
+    }
+    decoded_generation=decode_generation;
+}
+enum class RouteKind:uint8_t {None,Pci,Cs};
+struct Route {uint64_t generation=0;uint64_t base=0,length=0;unsigned index=0;RouteKind kind=RouteKind::None;};
+Route decode(uint32_t physical,unsigned size,bool write){
+    if(decoded_generation!=decode_generation)rebuild_decode();
+    Route route;route.generation=decode_generation;
+    const uint64_t last=uint64_t(physical)+size;
+    // MAME installs window 1 last; it wins if the CPU mappings overlap.
+    for(unsigned i=0;i<decoded_pci_count;++i){
+        const DecodedWindow& w=decoded_pci[i];
+        if(physical<w.base||last>w.base+w.length)continue;
+        route.kind=RouteKind::Pci;route.base=w.base;route.length=w.length;route.index=w.index;return route;
+    }
+    // CS2..CS8 precede PCI windows in MAME's install order. Later CS entries
+    // win only for their mapped subranges; all device offsets remain local.
+    for(unsigned i=0;i<decoded_cs_count;++i){
+        const DecodedWindow& w=decoded_cs[i];
+        if(physical<w.base||last>w.base+w.length)continue;
+        if(!cs_mapped(w.index,physical-uint32_t(w.base),size,write))continue;
+        route.kind=RouteKind::Cs;route.base=w.base;route.length=w.length;route.index=w.index;return route;
+    }
+    return route;
+}
+bool pci_window(uint32_t physical,unsigned size,uint64_t& value,bool write,Route route){
+    // A route decoded before the access is reused unless the window registers
+    // changed since (generation 0 = not decoded).
+    if(route.generation!=decode_generation)route=decode(physical,size,write);
+    if(route.kind==RouteKind::Pci){
+        const unsigned n=route.index;
+        const uint64_t length=route.length,base=route.base;
         uint32_t init=regs[(0xf0+n*8)/4];
         uint32_t address=(init&~uint32_t(length-1))|uint32_t((physical-base)&(length-1));
         switch(init&14){
@@ -715,15 +765,9 @@ bool pci_window(uint32_t physical,unsigned size,uint64_t& value,bool write){
         default:return reject("unsupported VRC5074 PCI cycle type");
         }
     }
-    // CS2..CS8 precede PCI windows in MAME's install order. Later CS entries
-    // win only for their mapped subranges; all device offsets remain local.
-    for(int cs=8;cs>=2;--cs){
-        const uint32_t config=regs[cs*2],select=config&15;
-        if(select<5)continue;
-        const uint64_t length=1ULL<<(36-select),base=config&0xffe00000u;
-        if(physical<base||uint64_t(physical)+size>base+length)continue;
-        const uint32_t offset=physical-uint32_t(base);
-        if(!cs_mapped(cs,offset,size,write))continue;
+    if(route.kind==RouteKind::Cs){
+        const unsigned cs=route.index;
+        const uint32_t offset=physical-uint32_t(route.base);
         connect_vegas();++clock_stats.access_cs[cs];
         if(cs==6){
             if(offset<0x40){
@@ -792,6 +836,7 @@ bool write_reg(unsigned off,uint32_t data,uint32_t mask){
         if((before&1)&&!(after&1))regs[i+1]=uint32_t(remain[t]);
     }
     regs[i]=after;
+    if(i<=16||i==0x60/4||i==0x68/4)++decode_generation; // CS2..CS8 configs, PCI windows 0/1
     // Direct IS writes remain readable until the next ordinary update, even
     // when no pending bit or route changes. Byte/halfword/64-bit lanes use this.
     if(i>=IS&&i<IS+4)routing_valid=false;
@@ -882,8 +927,9 @@ bool sync_devices(uint32_t devices){
     struct Depth {Depth(){++catchup_depth;}~Depth(){--catchup_depth;}} depth;
     bool worked=false;
     if(devices==AllDevices&&dcs&&!dcs->last_error().empty())return dcs_result(false);
-    for(unsigned d=0;d<DeviceCount;++d){
-        if(!(devices&(1u<<d)))continue;
+    // Selected devices only, in ascending device order as before.
+    for(uint32_t selected=devices&AllDevices;selected;selected&=selected-1){
+        const unsigned d=unsigned(__builtin_ctz(selected));
         const uint64_t lag=deferred_ticks-applied[d];
         if(!lag)continue;
         applied[d]=deferred_ticks;worked=true;++clock_stats.device_deliveries;
@@ -926,28 +972,19 @@ bool advance_devices(uint64_t ticks){
 }
 // Which devices a bus access can read or change. Pure decode of the same
 // windows pci_window walks; anything not recognised synchronises everything.
-uint32_t access_devices(uint32_t physical,unsigned size,bool write){
+uint32_t access_devices(uint32_t physical,unsigned size,bool write,Route& route){
     if(size!=1&&size!=2&&size!=4&&size!=8)return AllDevices;
     if(physical>=Base&&physical<Base+0x340)return AllDevices; // Nile, UART, Nile PCI config
-    for(int n=1;n>=0;--n){
-        const uint32_t window=regs[(0x60+n*8)/4],select=window&15;
-        if(select<5)continue;
-        const uint64_t length=1ULL<<(36-select),base=window&0xffe00000u;
-        if(physical<base||uint64_t(physical)+size>base+length)continue;
-        // Voodoo memory touches only the Voodoo; its callbacks (vblank to the
-        // Vegas I/O board, CPU wait) synchronise their own targets.
-        return (regs[(0xf0+n*8)/4]&14)==6?device_bit(DevVoodoo):AllDevices;
-    }
-    for(int cs=8;cs>=2;--cs){
-        const uint32_t config=regs[cs*2],select=config&15;
-        if(select<5)continue;
-        const uint64_t length=1ULL<<(36-select),base=config&0xffe00000u;
-        if(physical<base||uint64_t(physical)+size>base+length)continue;
-        if(!cs_mapped(cs,physical-uint32_t(base),size,write))continue;
-        // CS6 is the IOASIC with its DCS mailbox/FIFO and its interrupt into
-        // the Vegas I/O board. The other chip selects are Vegas I/O alone;
-        // its reset and interrupt callbacks synchronise their own targets.
-        return cs==6?device_bit(DevVegas)|device_bit(DevIoasic)|device_bit(DevDcs):device_bit(DevVegas);
+    route=decode(physical,size,write);
+    switch(route.kind){
+    // Voodoo memory touches only the Voodoo; its callbacks (vblank to the
+    // Vegas I/O board, CPU wait) synchronise their own targets.
+    case RouteKind::Pci:return (regs[(0xf0+route.index*8)/4]&14)==6?device_bit(DevVoodoo):AllDevices;
+    // CS6 is the IOASIC with its DCS mailbox/FIFO and its interrupt into
+    // the Vegas I/O board. The other chip selects are Vegas I/O alone;
+    // its reset and interrupt callbacks synchronise their own targets.
+    case RouteKind::Cs:return route.index==6?device_bit(DevVegas)|device_bit(DevIoasic)|device_bit(DevDcs):device_bit(DevVegas);
+    case RouteKind::None:break;
     }
     return AllDevices;
 }
@@ -1015,7 +1052,7 @@ void gdl_hardware_reset(void){
     HardwareAccess access;access.checked();
     native_dcs_completions.clear();
     connect_vegas();
-    regs.fill(0);remain.fill(0);pending=0;lines=0;routing_valid=false;
+    regs.fill(0);remain.fill(0);pending=0;lines=0;routing_valid=false;++decode_generation;
     // This API creates a cold board for a new Machine. It must not substitute
     // the component's warm-reset behavior, which deliberately retains latches.
     uart=std::make_unique<gdl::Uart16550>();
@@ -1071,7 +1108,7 @@ bool gdl_hardware_load_nile_registers(const uint8_t* bytes,size_t length){
     const unsigned uart_route=(restored[IC]>>16)&15;
     if((uart_route&8)&&(uart_route&7)<6&&bool(restored_pending&0x10)!=bool(uart&&uart->irq()))
         return reject("Nile capture UART IRQ requires matching UART peripheral state");
-    regs=restored;remain=counters;pending=restored_pending;routing_valid=false;
+    regs=restored;remain=counters;pending=restored_pending;routing_valid=false;++decode_generation;
     update();error="";return true;
 }
 const char* gdl_hardware_last_error(void){return error;}
@@ -1094,6 +1131,10 @@ bool gdl_hardware_attach_disk_geometry(const char* path,uint8_t* ram,size_t byte
         next->set_dma_write_callback([](uint32_t p,size_t n){
             if(dma_callback)dma_callback(p,n,dma_opaque);
         });
+        // Whole runs of words per call; the owner callback accepts any even length.
+        next->set_dma_write_range_callback([](uint32_t p,size_t n){
+            if(dma_callback)dma_callback(p,n,dma_opaque);
+        });
         ide=std::move(next);error="";return true;
     }catch(const std::exception& e){error_detail=e.what();error=error_detail.c_str();return false;}
 }
@@ -1103,6 +1144,11 @@ bool gdl_hardware_load_disk_overlay(const char* path){
     if(!path||!*path)return reject("empty IDE overlay path");
     try{ide->load_overlay(std::filesystem::u8path(path));error="";return true;}
     catch(const std::exception& e){error_detail=e.what();error=error_detail.c_str();return false;}
+}
+bool gdl_hardware_discard_disk_overlay(void){
+    HardwareAccess access;if(!access)return false;
+    if(!ide||!ide->attached())return reject("cannot discard the overlay without an attached disk");
+    ide->discard_overlay();error="";return true;
 }
 bool gdl_hardware_save_disk_overlay(const char* path){
     HardwareAccess access;if(!access)return false;
@@ -1351,7 +1397,7 @@ bool gdl_hardware_video_diagnostics(gdl_video_diagnostics *state){
 }
 bool gdl_hardware_read(uint32_t p,unsigned size,uint64_t* value){
     last_unmapped=false;
-    HardwareAccess access(access_devices(p,size,false));if(!access)return false;
+    Route route;HardwareAccess access(access_devices(p,size,false,route));if(!access)return false;
     ++clock_stats.accesses;if(p>=Base&&p<Base+0x340)++clock_stats.access_nile;
     if(!value||(size!=1&&size!=2&&size!=4&&size!=8))return reject("invalid bus read width");
     if(p&(size-1))return reject("unaligned bus read");
@@ -1369,7 +1415,7 @@ bool gdl_hardware_read(uint32_t p,unsigned size,uint64_t* value){
     }
     if(p>=Base+0x200&&uint64_t(p)+size<=uint64_t(Base)+0x300)
         return config_transfer(0,p-Base-0x200,size,*value,false);
-    if(pci_window(p,size,*value,false))return true;
+    if(pci_window(p,size,*value,false,route))return true;
     // Nile windows and chip selects are decoded first, as they are installed
     // over the fixed ROM mapping on the board.
     if(boot_rom_read(p,size,*value)){last_unmapped=false;error="";return true;}
@@ -1379,7 +1425,7 @@ bool gdl_hardware_read(uint32_t p,unsigned size,uint64_t* value){
 }
 bool gdl_hardware_write(uint32_t p,unsigned size,uint64_t value){
     last_unmapped=false;
-    HardwareAccess access(access_devices(p,size,true));if(!access)return false;
+    Route route;HardwareAccess access(access_devices(p,size,true,route));if(!access)return false;
     ++clock_stats.accesses;if(p>=Base&&p<Base+0x340)++clock_stats.access_nile;
     if(size!=1&&size!=2&&size!=4&&size!=8)return reject("invalid bus write width");
     if(p&(size-1))return reject("unaligned bus write");
@@ -1402,7 +1448,7 @@ bool gdl_hardware_write(uint32_t p,unsigned size,uint64_t value){
     }
     if(p>=Base+0x200&&uint64_t(p)+size<=uint64_t(Base)+0x300)
         return config_transfer(0,p-Base-0x200,size,value,true);
-    return pci_window(p,size,value,true);
+    return pci_window(p,size,value,true,route);
 }
 unsigned gdl_hardware_uart_read_output(char* buffer,unsigned capacity){
     HardwareAccess access;access.checked();
@@ -1427,6 +1473,7 @@ void hardware_network_state(StateArchive& ar) {
     const auto expected_boot=checkpoint_hash(boot_rom);auto boot=expected_boot;ar(boot);
     if(boot!=expected_boot)throw std::runtime_error("checkpoint boot ROM mismatch");
     ar(regs,remain,pending,lines,pci,sdram_target,pic_base_time,voodoo_pci_irq);
+    ++decode_generation;
     auto device=[&](auto& pointer) {
         bool present=bool(pointer);ar(present);
         if(present!=bool(pointer))throw std::runtime_error("checkpoint device profile mismatch");

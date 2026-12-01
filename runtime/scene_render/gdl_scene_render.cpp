@@ -80,8 +80,8 @@ void print_stats(const char* label, const RenderStats& s) {
         std::printf("%s: material maps: pack %u entries, %u textures resident (%.1f MB video memory), %u draws shaded with maps\n",
                     label, s.material_pack_entries, s.material_textures, s.material_vram_bytes / 1048576.0, s.material_draws);
     if (s.delit_draws) std::printf("%s: de-lit albedo: %u draws\n", label, s.delit_draws);
-    if (s.lava_batches || s.ice_batches || s.haze_runs || s.ocean_batches)
-        std::printf("%s: fluids drawn: %u lava batches, %u ice batches, heat haze %u pass(es) over %u volume(s), %u ocean batches (%u wake points)\n", label, s.lava_batches, s.ice_batches, s.haze_runs, s.haze_boxes, s.ocean_batches, s.ocean_wake_points);
+    if (s.lava_batches || s.ice_batches || s.ocean_batches)
+        std::printf("%s: fluids drawn: %u lava batches, %u ice batches, %u ocean batches\n", label, s.lava_batches, s.ice_batches, s.ocean_batches);
     if (s.fluid_profile[16] || s.fluid_profile[18] || s.fluid_profile[9] || s.fluid_profile[8] || s.fluid_profile[19] || s.fluid_profile[17])
         std::printf("%s: fluids (pack batches): water %u, lava %u, ice %u, snow %u, fire %u, glass %u\n", label, s.fluid_profile[16], s.fluid_profile[18], s.fluid_profile[9], s.fluid_profile[8], s.fluid_profile[19], s.fluid_profile[17]);
     if (s.relief_draws || s.displaced_draws || s.water_batches)
@@ -196,6 +196,8 @@ int main(int argc, char** argv) {
     bool wide_cull = false, check_cull = false, want_mv = false, want_raw = false, split = false, mv_check = false, switch_half = false;
     bool foreign = false, async_bench = false, features = false, pair_check = false;
     std::string flush_other;
+    bool free_cam = false;                 // --cam RIGHT,UP,FORWARD[,YAW,PITCH,ROLL,ZOOM]: free camera for edge/horizon review (title_camera.h pose)
+    TitlePose cam_pose;
     float mv_step = 0.25f, mv_scale = 1.0f / 32.0f, margin = 1.0f;
     int bench = 0;
     for (int i = 1; i < argc; ++i) {
@@ -244,6 +246,13 @@ int main(int argc, char** argv) {
         else if (a == "--shader-cache") opt.shader_cache_dir = next();
         else if (a == "--only-type") opt.debug_only_type = std::atoi(next().c_str());
         else if (a == "--warp") binding.warp = true;
+        else if (a == "--cam") {
+            float v[7] = {0, 0, 0, 0, 0, 0, 1};
+            const std::string t = next();
+            if (std::sscanf(t.c_str(), "%f,%f,%f,%f,%f,%f,%f", v, v + 1, v + 2, v + 3, v + 4, v + 5, v + 6) < 3) { std::fprintf(stderr, "bad --cam\n"); return 1; }
+            free_cam = true; cam_pose.eye[0] = v[0]; cam_pose.eye[1] = v[1]; cam_pose.eye[2] = v[2];
+            cam_pose.yaw = v[3] * 0.0174532925f; cam_pose.pitch = v[4] * 0.0174532925f; cam_pose.roll = v[5] * 0.0174532925f; cam_pose.zoom = v[6];
+        }
         else if (a == "--wide-cull") wide_cull = true;
         else if (a == "--draw-distance") { draw_distance = draw_distance_parse(argv[++i]); if (draw_distance < 0) return 1; opt.draw_distance = draw_distance; }
         else if (a == "--margin") margin = std::strtof(next().c_str(), nullptr);
@@ -284,7 +293,8 @@ int main(int argc, char** argv) {
         SceneFrame fh, fa, fb;
         bool have_history = false;
         auto capture = [&](const std::vector<uint8_t>& ram, SceneFrame& f) {
-            cap.capture(ram.data(), f, wide_cull || check_cull || draw_distance > 0);
+            cap.capture(ram.data(), f, wide_cull || check_cull || draw_distance > 0 || free_cam);
+            if (free_cam) TitleCamera::transform(f, cam_pose);
             const GuestRam s(ram.data());
             if (check_cull) {
                 // every candidate goes through the port-side test and LOD rule; compare with the game

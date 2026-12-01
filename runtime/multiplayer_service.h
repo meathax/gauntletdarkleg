@@ -64,6 +64,11 @@ public:
     MultiplayerService& operator=(const MultiplayerService&)=delete;
 
     void set_player_name(std::string name);
+    // This PC's hero (save_profile.h encode_hero): sent to the host for the party's seat table.
+    void set_local_hero(std::vector<std::uint8_t> hero);
+    // Called with the party's seat table whenever one arrives with a checkpoint or the LAN start (and on the
+    // host when it sends one); checkpoint tables arrive on the guest thread before play resumes.
+    void set_seat_table_sink(std::function<void(const std::vector<std::uint8_t>&)> sink);
     std::string player_name() const;
 
     bool host_lan();

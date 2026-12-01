@@ -8,6 +8,7 @@
 #include <string_view>
 #include <map>
 #include <string>
+#include <vector>
 namespace gdl {
 // ADSP-2100 IRQs
 const int ADSP2100_IRQ0         = 0;        // IRQ0
@@ -70,6 +71,27 @@ const int ADSP2181_IRQL1        = 8;        // IRQL1
 const int ADSP2181_IRQL0        = 9;        // IRQL0
 
 
+// Optional read-only view of a bus's program memory so the interpreter can fetch
+// opcodes without a virtual call. Semantics must equal read_program exactly:
+// words below program_words come from program[]; addresses >=0x800 read the
+// two external 16-bit words at sram[0x4800+2*(a-0x800)] (low word first) while
+// *sram_enabled is true; every other address reads 0xffffffff.
+struct Adsp2104FetchView {
+ const uint32_t* program=nullptr;uint32_t program_words=0;
+ const uint16_t* sram=nullptr;uint32_t sram_words=0;const bool* sram_enabled=nullptr;
+};
+// Optional direct view of plain data RAM so DAG/immediate data accesses avoid
+// the virtual bus. A non-null read[a]/write[a] (a = 14-bit address) promises that
+// read_data(a)/write_data(a,v) would do nothing but return *read[a] / store v to
+// *write[a]: no callback, statistic, cycle charge or other side effect, and the
+// pointer stays valid until the bus rebuilds the tables. While *log is true a
+// direct write first appends {word, previous value} to *undo, exactly as the
+// bus's own write path would. Null entries keep the virtual call.
+struct Adsp2104UndoWord {uint16_t* word;uint16_t old;};
+struct Adsp2104DataView {
+ uint16_t* const* read=nullptr;uint16_t* const* write=nullptr;
+ const bool* log=nullptr;std::vector<Adsp2104UndoWord>* undo=nullptr;
+};
 class Adsp2104Bus {
 public:
  virtual ~Adsp2104Bus()=default;
@@ -87,6 +109,10 @@ public:
  Adsp2104(const Adsp2104&)=delete;
  Adsp2104& operator=(const Adsp2104&)=delete;
  void reset();
+ // Installs the bus's fetch view (pointers must outlive this object); null restores virtual fetches.
+ void set_fetch_view(const Adsp2104FetchView* view)noexcept{fetch_view_=view;}
+ // Installs the bus's data view (see Adsp2104DataView); null restores virtual accesses.
+ void set_data_view(const Adsp2104DataView* view)noexcept{data_view_=view;}
  // Retains MAME execution-budget behavior, including IDLE yielding a slice.
  unsigned execute(unsigned cycles);
  // Exact shortcut for repeated execute(1) calls on a taken direct self-jump.
@@ -119,6 +145,27 @@ public:
  // ProgramWrite: one write_program at the returned address (DAG2), no data access.
  enum class Plan:uint8_t {Unsafe,Private,DataRead,DataWrite,ProgramWrite};
  Plan speculation_plan(uint32_t opcode,uint16_t& address)const noexcept;
+ // Exactly execute(1) for an instruction whose speculation_plan was not Unsafe
+ // and whose opcode (equal to the word at pc()) is supplied by the caller: the
+ // plan already proved that no interrupt is taken first and tracing is off, so
+ // the interrupt check and the second fetch are skipped. Returns cycles used.
+ unsigned execute_planned(uint32_t opcode);
+ // Run-ahead batch: repeats {fetch the word at pc(), speculation_plan, admit,
+ // execute_planned} up to budget times inside this translation unit, so the
+ // plan is inlined and the bus sees one call per batch. Admission (in order):
+ // Unsafe -> stop Unsafe; DataRead at poll_address -> stop Poll (not executed);
+ // ProgramWrite below program_guard -> stop Unsafe; DataRead/DataWrite whose
+ // address has no fast[] entry and is not slow_private(context,address,write)
+ // -> stop Data. A planned instruction charging other than one cycle stops
+ // with Cycles after it ran (done excludes it). done counts executed
+ // instructions and is current even if an instruction throws.
+ enum class SpecStop:uint8_t {Budget,Unsafe,Poll,Data,Cycles};
+ struct SpecGate {
+  uint16_t* const* fast_read=nullptr;uint16_t* const* fast_write=nullptr;
+  bool (*slow_private)(void*,uint16_t,bool)=nullptr;void* context=nullptr;
+  uint32_t poll_address=0x10000,program_guard=0;
+ };
+ SpecStop run_planned(uint64_t budget,const SpecGate& gate,uint64_t& done,uint32_t& opcode,uint16_t& address);
  // Architectural register snapshot for rollback into this same object.
  struct Snapshot {unsigned char core[1024];unsigned char alt[96];uint64_t instructions=0;};
  void save(Snapshot& snapshot)const;
@@ -142,6 +189,8 @@ private:
  enum {CHIP_TYPE_ADSP2100,CHIP_TYPE_ADSP2101,CHIP_TYPE_ADSP2104,CHIP_TYPE_ADSP2105,CHIP_TYPE_ADSP2115,CHIP_TYPE_ADSP2181};
  Adsp2104Bus& bus_;
  uint64_t instructions_=0;
+ const Adsp2104FetchView* fetch_view_=nullptr;
+ const Adsp2104DataView* data_view_=nullptr;
  // Derived state only. Architectural IRQ mutations invalidate this cache;
  // the original priority/dispatch logic still services at most one source.
  mutable uint8_t eligible_irq_mask_=0;
@@ -153,6 +202,8 @@ private:
  }
  bool enabled_irq_pending()const noexcept;
  void execute_run();
+ inline void execute_op(uint32_t op);
+ inline uint32_t fetch_word(uint32_t address);
  [[noreturn]] void logerror(const char* format,...);
 	// helpers
 	void create_tables();

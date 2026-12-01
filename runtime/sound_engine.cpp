@@ -99,7 +99,12 @@ float hermite(const int16_t *x, size_t n, size_t stride, size_t ch, double pos) 
     const size_t i = size_t(pos);
     const float t = float(pos - double(i));
     auto at = [&](ptrdiff_t k) -> float { return (k < 0 || size_t(k) >= n) ? 0.f : float(x[size_t(k) * stride + ch]) * (1.f / 32767.f); };
-    const float y0 = at(ptrdiff_t(i) - 1), y1 = at(ptrdiff_t(i)), y2 = at(ptrdiff_t(i) + 1), y3 = at(ptrdiff_t(i) + 2);
+    float y0, y1, y2, y3;
+    if (i >= 1 && i + 2 < n) {  // interior: all four taps in range, no per-tap bounds tests (identical values)
+        const int16_t *p = x + (i - 1) * stride + ch;
+        y0 = float(p[0]) * (1.f / 32767.f); y1 = float(p[stride]) * (1.f / 32767.f);
+        y2 = float(p[2 * stride]) * (1.f / 32767.f); y3 = float(p[3 * stride]) * (1.f / 32767.f);
+    } else { y0 = at(ptrdiff_t(i) - 1); y1 = at(ptrdiff_t(i)); y2 = at(ptrdiff_t(i) + 1); y3 = at(ptrdiff_t(i) + 2); }
     const float c1 = .5f * (y2 - y0), c2 = y0 - 2.5f * y1 + 2.f * y2 - .5f * y3, c3 = .5f * (y3 - y0) + 1.5f * (y1 - y2);
     return ((c3 * t + c2) * t + c1) * t + y1;
 }
@@ -238,8 +243,23 @@ struct SoundEngine::Impl {
         void init() { for (int i = 0; i < N; ++i) line[size_t(i)].assign(size_t(base[i]), 0.f); }
         void set(float t60, float dmp, float w, double rate, float glide) {
             rt60 += (t60 - rt60) * glide; damp += (dmp - damp) * glide; wet += (w - wet) * glide;
-            for (int i = 0; i < N; ++i) g[size_t(i)] = std::pow(10.f, -3.f * float(base[i]) / (std::max(rt60, .1f) * float(rate)));
+            // g depends only on (rt60, rate): reuse the eight pow() results while both are unchanged.
+            if (!g_valid || rt60 != g_rt60 || rate != g_rate) {
+                for (int i = 0; i < N; ++i) g[size_t(i)] = std::pow(10.f, -3.f * float(base[i]) / (std::max(rt60, .1f) * float(rate)));
+                g_rt60 = rt60; g_rate = rate; g_valid = true;
+            }
         }
+        // True when every delay line and damping state is exactly +-0: with a zero input the network then emits +0
+        // and stays zero, so run() can be skipped without changing any output bit.
+        bool all_zero() const {
+            for (int i = 0; i < N; ++i) {
+                if (low[size_t(i)] != 0.f) return false;
+                const auto &ln = line[size_t(i)];
+                for (float v : ln) if (v != 0.f) return false;
+            }
+            return true;
+        }
+        float g_rt60 = 0.f; double g_rate = 0.0; bool g_valid = false;
         void run(float in, float &l, float &r) {
             float y[N], sum = 0;
             for (int i = 0; i < N; ++i) {
@@ -923,11 +943,18 @@ void SoundEngine::mix(float *stereo, size_t frames, double rate) {
         const float *p = Impl::kRealmVerb[realm];
         const float glide = float(1.0 - std::exp(-double(frames) / (1.5 * d.mix_rate)));  // ~1.5 s
         d.fdn.set(p[0], p[1], p[2], d.mix_rate, glide);
-        for (size_t f = 0; f < frames; ++f) {
-            float l, r;
-            d.fdn.run(d.send[f], l, r);
-            d.bus[2 * f] += l;
-            d.bus[2 * f + 1] += r;
+        // Exact skip: an all-zero network fed only zeros outputs +0 for every frame (see Fdn::all_zero).
+        bool silent = true;
+        for (size_t f = 0; f < frames; ++f) if (d.send[f] != 0.f) { silent = false; break; }
+        if (silent && d.fdn.all_zero()) {
+            for (size_t f = 0; f < frames; ++f) { d.bus[2 * f] += 0.f; d.bus[2 * f + 1] += 0.f; }
+        } else {
+            for (size_t f = 0; f < frames; ++f) {
+                float l, r;
+                d.fdn.run(d.send[f], l, r);
+                d.bus[2 * f] += l;
+                d.bus[2 * f + 1] += r;
+            }
         }
     }
     d.voices.erase(std::remove_if(d.voices.begin(), d.voices.end(),

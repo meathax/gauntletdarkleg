@@ -2,6 +2,7 @@
 
     python tools/props3d/splice_prop.py splice OLD_PREFIX PART_PREFIX OUT_PREFIX
     python tools/props3d/splice_prop.py compare A_PREFIX B_PREFIX
+    python tools/props3d/splice_prop.py drop OLD_PREFIX OUT_PREFIX NAME [NAME ...]
 
 PART_PREFIX is a pack holding only the new record(s) (pack_props.py --only NAME). Each of its records replaces the
 record of OLD whose item-name list is the same (same place in the record order), or, when OLD has no such record, is
@@ -81,6 +82,22 @@ def splice(old, part, out):
     write_entries(out + '.gdlmat', ents)
 
 
+def drop(old, out, names):
+    """Removes every record naming one of `names` (the arcade draw comes back) and the material entries only they used."""
+    ver, recs = records(old + '.gdlprop')
+    ents = entries(old + '.gdlmat')
+    keep = [r for r in recs if not set(r['names']) & set(names)]
+    for r in recs:
+        if r not in keep: print('dropped', '+'.join(r['names']), 'tris', r['tris'])
+    used = {r['hash'] for r in keep}
+    gone = {r['hash'] for r in recs} - used
+    ents = [e for e in ents if e[0] not in gone]
+    blob = b'GDLPROP1' + struct.pack('<II', ver, len(keep)) + b''.join(r['raw'] for r in keep)
+    pathlib.Path(out).parent.mkdir(parents=True, exist_ok=True)
+    pathlib.Path(out + '.gdlprop').write_bytes(blob)
+    write_entries(out + '.gdlmat', ents)
+
+
 def compare(a, b):
     va, ra = records(a + '.gdlprop'); vb, rb = records(b + '.gdlprop')
     print(f'records: {len(ra)} / {len(rb)}, version {va} / {vb}')
@@ -99,4 +116,5 @@ def compare(a, b):
 
 if __name__ == '__main__':
     if sys.argv[1] == 'splice': splice(*sys.argv[2:5])
+    elif sys.argv[1] == 'drop': drop(sys.argv[2], sys.argv[3], sys.argv[4:])
     else: compare(*sys.argv[2:4])

@@ -3,10 +3,12 @@
 #include "menu_theme.h"
 #include "pc_menu.h"
 #include "platform.h"
+#include "save_profile.h"
 #include "ui.h"
 #include "ui_gdl.h"
 #include "imgui.h"
 #include "imgui_internal.h"
+#include "import/texture_cache.h"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -82,6 +84,7 @@ ImFont *regular() { return ui::font(ui::Font::Regular); }
 struct Sheets {
     ImTextureData *faces = nullptr, *thumbs = nullptr;
     bool faces_loading = false, faces_ready = false;
+    uint64_t faces_revision = 0;   // textures::revision the faces were built for (HD HUD switch / pack)
     std::future<std::vector<R::Image>> faces_job;
     std::array<bool, 64> face_ok{};
     // thumbnails: slot -> key
@@ -114,8 +117,14 @@ void ensure_textures() {
     if (!ImGui::GetCurrentContext()) return;
     if (!s.faces) s.faces = make_texture(kFace * 8, kFace * 8);
     if (!s.thumbs) s.thumbs = make_texture(kSheet, kSheet);
+    // The HD HUD switch or pack changed: rebuild the faces once the previous job is done.
+    if (s.faces_ready && s.faces_revision != gdl::textures::revision.load()) {
+        s.faces_loading = s.faces_ready = false;
+        s.face_ok.fill(false);
+    }
     if (!s.faces_loading) {
         s.faces_loading = true;
+        s.faces_revision = gdl::textures::revision.load();
         const std::string disk = pc_menu_host_info().disk_image;
         s.faces_job = std::async(std::launch::async, [disk] {
             std::vector<R::Image> out(64);
@@ -129,7 +138,18 @@ void ensure_textures() {
                 for (int k = 0; k < 16 && k < int(pictures.size()); ++k) {
                     if (pictures[size_t(k)].rgba.empty()) continue;
                     R::Image im{pictures[size_t(k)].w, pictures[size_t(k)].h, pictures[size_t(k)].rgba};
-                    im = R::upscale_epx(R::upscale_epx(im));
+                    // HD HUD textures (enhanced): the pack's 4x face, the same art the select screen shows;
+                    // otherwise (or when the pack lacks it) two Scale2x steps of the arcade pixels.
+                    std::vector<uint8_t> hd;
+                    uint32_t scale = 4;
+                    if (gdl::textures::replacement(reinterpret_cast<const uint8_t *>(im.rgba.data()), uint32_t(im.w), uint32_t(im.h), hd, true, &scale)) {
+                        R::Image up{im.w * int(scale), im.h * int(scale), {}};
+                        up.rgba.resize(size_t(up.w) * size_t(up.h));
+                        std::memcpy(up.rgba.data(), hd.data(), std::min(hd.size(), up.rgba.size() * sizeof(up.rgba[0])));
+                        im = std::move(up);
+                    } else {
+                        im = R::upscale_epx(R::upscale_epx(im));
+                    }
                     if (im.w != kFace || im.h != kFace) im = R::downscale(im, kFace, kFace);
                     out[size_t(c * 16 + k)] = std::move(im);
                 }
@@ -339,6 +359,22 @@ std::string heroes_folder() {
 
 // =====================================================================================
 // Character select panels.
+static void select_plaque(ImDrawList *l, ImVec2 a, ImVec2 b, float s, ImU32 accent, bool ready) {
+    const float rim = std::max(1.0f, std::round(s));
+    const float inset = std::round(3 * s);
+    l->AddRectFilled(a + ImVec2(0, 2 * rim), b + ImVec2(0, 3 * rim), IM_COL32(6, 5, 10, 210));
+    theme::stone_panel(l, a, b, 0.0f, true);
+    l->AddRectFilled(a + ImVec2(rim, rim), b - ImVec2(rim, rim), IM_COL32(13, 12, 21, 98));
+    l->AddRect(a, b, IM_COL32(101, 103, 121, 255), 0.0f, rim);
+    l->AddRect(a + ImVec2(inset, inset), b - ImVec2(inset, inset), IM_COL32(41, 40, 55, 255));
+    const ImU32 edge = mix(IM_COL32(96, 98, 116, 255), accent, ready ? 0.72f : 0.44f);
+    l->AddLine(ImVec2(a.x + inset, a.y + rim), ImVec2(b.x - inset, a.y + rim), edge, rim);
+    for (float x : {a.x + inset, b.x - inset}) {
+        theme::gem(l, ImVec2(x, a.y + rim), 2.2f * s, edge);
+        theme::gem(l, ImVec2(x, b.y - rim), 2.2f * s, kPewter);
+    }
+}
+
 bool select_wanted() {
     const auto &s = snap();
     if (!s.select.active) return false;
@@ -390,7 +426,7 @@ void draw_select(float ui_scale, bool side_bands) {
             // centred a little above the middle of the player's half of the band
             const float y = std::round(y0 + std::max(0.0f, slot_h - h) * 0.3f);
             const ImVec2 a(x0, y), b(x0 + w, std::min(y + h, display.y - margin));
-            card(l, a, b, s, accent, 0.97f, false);
+            select_plaque(l, a, b, s, accent, pl.chosen);
             // emblem, class name, player and colour, level and initials
             const ImVec2 ea(a.x + pad, a.y + pad + 4 * s), eb(ea.x + emblem, ea.y + emblem);
             draw_emblem(l, ea, eb, pl.character, p, fade);
@@ -403,10 +439,13 @@ void draw_select(float ui_scale, bool side_bands) {
             const std::string who_short = "Player " + std::to_string(p + 1);
             text(l, sf, label_px, ImVec2(tx, l2), accent, measure(sf, label_px, who).x <= tw ? who : fit(sf, label_px, who_short, tw), fade);
             std::string lv = "Level " + std::to_string(pl.level);
-            if (!pl.initials.empty()) lv += "  \xC2\xB7  " + pl.initials;
+            // The hero's name (docs/save_game.md); the arcade's initials only for a slot without one.
+            const std::string shown = profile::shown_name(p);
+            if (!shown.empty()) lv += "  \xC2\xB7  " + shown;
+            else if (!pl.initials.empty()) lv += "  \xC2\xB7  " + pl.initials;
             text(l, rf, small_px, ImVec2(tx, l2 + label_px * 1.25f), kSecondary, fit(rf, small_px, lv, tw), fade);
             float yy = eb.y + std::round(10 * s);
-            theme::rule(l, a.x + pad, b.x - pad, yy, with_alpha(kGold, 0.55f * fade));
+            theme::rule(l, a.x + pad, b.x - pad, yy, with_alpha(kPewter, 0.64f * fade));
             yy += std::round(8 * s);
             // statistics: the order of the arcade's sheet (strength, speed, armor, magic)
             static const char *labels[4] = {"Strength", "Speed", "Armor", "Magic"};
@@ -423,16 +462,17 @@ void draw_select(float ui_scale, bool side_bands) {
                 text(l, sf, label_px, ImVec2(b.x - pad - ne.x, yy), ink, num, fade);
                 if (focus) theme::gem(l, ImVec2(a.x + pad + measure(sf, label_px, labels[k]).x + 9 * s, yy + label_px * 0.55f), 4 * s, with_alpha(kGold, fade));
                 const float by = yy + label_px * 1.2f + 2 * s, bx0 = a.x + pad, bx1 = b.x - pad;
-                l->AddRectFilled(ImVec2(bx0, by), ImVec2(bx1, by + bar_h), IM_COL32(8, 5, 10, int(230 * fade)), bar_h * 0.5f);
+                l->AddRectFilled(ImVec2(bx0, by), ImVec2(bx1, by + bar_h), IM_COL32(8, 7, 12, int(230 * fade)));
                 // the class maximum, as a darker track, and the value
                 const float scale = top > 0 ? 1.0f / top : 0.0f;
-                if (m > 0) l->AddRectFilled(ImVec2(bx0, by), ImVec2(bx0 + (bx1 - bx0) * std::min(1.0f, m * scale), by + bar_h), with_alpha(mix(accent, IM_COL32(40, 30, 48, 255), 0.72f), fade), bar_h * 0.5f);
+                if (m > 0) l->AddRectFilled(ImVec2(bx0, by), ImVec2(bx0 + (bx1 - bx0) * std::min(1.0f, m * scale), by + bar_h), with_alpha(mix(accent, IM_COL32(37, 34, 49, 255), 0.78f), fade));
                 const float fill = top > 0 ? std::min(1.0f, v * scale) : 0.0f;
                 if (fill > 0) {
-                    const ImU32 c0 = with_alpha(focus ? kGoldDeep : mix(accent, kIvory, 0.15f), fade), c1 = with_alpha(focus ? kGold : accent, fade);
-                    l->AddRectFilledMultiColor(ImVec2(bx0, by), ImVec2(bx0 + (bx1 - bx0) * fill, by + bar_h), c0, c1, c1, c0);
+                    const ImU32 low = with_alpha(focus ? kGoldDeep : mix(accent, kPewterDark, 0.44f), fade);
+                    const ImU32 high = with_alpha(focus ? kGold : mix(accent, kPewter, 0.25f), fade);
+                    l->AddRectFilledMultiColor(ImVec2(bx0, by), ImVec2(bx0 + (bx1 - bx0) * fill, by + bar_h), high, high, low, low);
                 }
-                l->AddRect(ImVec2(bx0, by), ImVec2(bx1, by + bar_h), with_alpha(kPewterDark, fade), bar_h * 0.5f, 1.0f);
+                l->AddRect(ImVec2(bx0, by), ImVec2(bx1, by + bar_h), with_alpha(kPewterDark, fade));
                 yy += row_h;
             }
             yy += std::round(2 * s);
@@ -450,14 +490,13 @@ void draw_select(float ui_scale, bool side_bands) {
             const float w = cx1 - cx0, pad = std::max(3.0f, std::round(3.0f * u));
             ImFont *tf = theme::title_font(), *rf = regular(), *sf = semibold();
             float name_px = std::round(std::min(10.5f * u, (w - 2 * pad) / 4.6f));
-            const float small_px = std::max(10.0f, std::round(6.4f * u));
+            const float small_px = std::max(7.0f, std::round(6.4f * u));
             name_px = std::max(9.0f, std::floor(name_px * std::min(1.0f, (w - 2 * pad) / std::max(1.0f, measure(tf, name_px, info.name).x))));
-            const auto desc = wrap(rf, small_px, info.description, w - 2 * pad, 2);
-            const float y0 = pic_y + 254 * u, y1 = std::round(y0 + pad * 2 + name_px * 1.05f + float(desc.size()) * small_px * 1.15f);
+            const auto desc = wrap(rf, small_px, info.description, w - 2 * pad, u < 0.8f ? 1 : 2);
+            const float ready_h = pl.chosen ? small_px * 1.3f : 0.0f;
+            const float y0 = pic_y + 254 * u, y1 = std::round(y0 + pad * 2 + name_px * 1.05f + float(desc.size()) * small_px * 1.15f + ready_h);
             const ImVec2 a(cx0, y0), b(cx1, y1);
-            l->AddRectFilled(a, b, IM_COL32(14, 9, 18, 215), 3 * u);
-            l->AddRect(a, b, with_alpha(kPewterDark, 0.95f), 3 * u, std::max(1.0f, u * 0.6f));
-            l->AddRectFilled(ImVec2(a.x + 3 * u, a.y + 1.2f * u), ImVec2(b.x - 3 * u, a.y + 1.2f * u + std::max(1.0f, u * 0.7f)), with_alpha(accent, 0.9f));
+            select_plaque(l, a, b, u * 0.55f, accent, pl.chosen);
             const std::string name = info.name;
             text(l, tf, name_px, ImVec2(std::round((a.x + b.x - measure(tf, name_px, name).x) * 0.5f), a.y + pad), kGold, name, fade);
             float yy = a.y + pad + name_px * 1.05f;
@@ -467,7 +506,7 @@ void draw_select(float ui_scale, bool side_bands) {
             }
             if (pl.chosen) {
                 const std::string ready = "Ready";
-                text(l, sf, small_px, ImVec2(b.x - pad - measure(sf, small_px, ready).x, a.y + pad), kGold, ready);
+                text(l, sf, small_px, ImVec2(std::round((a.x + b.x - measure(sf, small_px, ready).x) * 0.5f), yy), kGold, ready);
             }
         }
     }

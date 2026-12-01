@@ -5,9 +5,10 @@ reports method/size statistics, and writes pack/manifest.json plus ATTRIBUTION.m
 The pack is derived/enhanced art, keyed by content identity (FNV-1a over decoded RGBA + dimensions),
 so it never contains original files; it only matches textures decoded from the player's own game data.
 """
-import argparse, collections, hashlib, json
+import argparse, collections, hashlib, json, sys
 from pathlib import Path
 from PIL import Image
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 
 ATTRIB = """# World texture HD pack - attribution
@@ -43,6 +44,13 @@ def main():
                     (a.pack / f'{f.stem}.{e}').unlink(missing_ok=True)
                 shutil.copy2(f, a.pack / f.name)
     rows = [r for r in json.loads((a.catalog / 'catalog.json').read_text()) if r['class'] in cls]
+    if 'scene' in cls:
+        from itertools import chain
+        from hd_stage_hud import stamps
+        from hd_stage_wheel import rewards, textures as wheel_textures
+        for key, image in chain(wheel_textures(a.catalog, rows), rewards(rows), stamps()):
+            (a.pack / f'{key}.jpg').unlink(missing_ok=True)
+            image.save(a.pack / f'{key}.png', optimize=True)
     res = {}
     for l in (a.pack / 'results.jsonl').read_text().splitlines():
         try:

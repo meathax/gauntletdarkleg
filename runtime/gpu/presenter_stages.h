@@ -48,6 +48,7 @@ struct GpuImage {
     DXGI_FORMAT format=DXGI_FORMAT_R8G8B8A8_UNORM;
     float aspect=4.0f/3.0f;           // shape the picture is meant to be shown at
     bool fresh=false;                 // not shown before
+    bool held=false;                  // source B only: the last picture again while the source has nothing new (no scanout fallback)
     uint64_t sequence=0;              // source frame number (scanout number for source A)
     // Position of this image on the source's own clock, in emulated scanouts
     // (16.56 ms of game time each): integer part advances once per scanout.
@@ -78,8 +79,9 @@ struct GpuImage {
     // rectangle a fitted 4:3 picture gets); the wide picture fills its own aspect rectangle, ignoring integer
     // scaling. In a post chain the layer is that same part of the picture.
     float layer_aspect=0.0f;
-    // Widescreen (layer_aspect > 0) and the picture has no 3D scene to extend (a 2D screen: loading, high scores, movies): the
-    // areas left and right of the layer get a dimmed, magnified copy of the layer instead of the renderer's black clear colour.
+    // Widescreen (layer_aspect > 0) and the presented picture is the game's own 2D screen: no 3D scene drawn, or its 2D art
+    // covers the whole 4:3 frame (character select, tally / join / shop, credits, map, movies) with the world still behind it.
+    // Nothing is shown beside the layer's 4:3 rectangle: black bars, or the ambient light glow of the layer's edge colours.
     bool layer_backdrop=false;
     // The layer is drawn over a 3D scene in play (the renderer drew objects): the HUD, which settings hud_opacity may thin.
     bool layer_over_scene=false;

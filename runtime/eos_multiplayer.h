@@ -49,6 +49,8 @@ public:
     void set_in_game(bool in_game);
     void leave();
     void close();
+    // The name later lobbies show for this member (the hero's name, docs/save_game.md).
+    void set_player_name(const std::string& name);
     void tick(std::uint64_t now_ms);
 
     bool ready() const;

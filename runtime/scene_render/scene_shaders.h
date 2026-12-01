@@ -28,7 +28,8 @@ cbuffer Draw : register(b0) {
     float4 relief;               // surface relief: strength (0 = none), depth (fraction of a texture tile), max steps, packed flags
     float4 summon_origin;        // summoning: floor point of a materialising creature (view space), w = 1 / height
     float4 summon_up;            // summoning: world up in view space, w = noise frequency
-    float4 spfx;                 // special_fx L1 (special_fx/spfx_core.h): emissive gain (0 = off), soft-fade length, hot threshold, -
+    float4 spfx;                 // special_fx L1 (special_fx/spfx_core.h): emissive gain (0 = off), soft-fade length, hot threshold; w = 1: 2D-layer HD HUD art (no DAC table)
+    float4 slime0, slime1, slime2, slime3, slime4, slime5, slime6, slime7, slime8;   // living slime card (scene_slime_shaders.h; rtpad2 bit 21)
 };
 cbuffer Frame : register(b1) {
     float4 fogc;                 // fog colour rgb, a = 1: signed fog (can darken)
@@ -50,14 +51,22 @@ cbuffer Frame : register(b1) {
     float4 visual;               // PBR mode, derived texture detail, enhanced transparency, environment lighting
     float4 performance;          // adaptive sample scale, reserved
     float4 bloom;                // emissive bloom: strength (0 = off), reserved
-    float4 lava_n;               // lava volumes: count, glow on the surroundings, haze height (scene_fluids.inl)
+    float4 lava_n;               // lava volumes: count, glow on the surroundings, - (scene_fluids.inl)
     float4 lava_box[16];         // lo.x, lo.z, hi.x, hi.z (world)
     float4 lava_top[4];          // top y, four to a row
-    float4 ocean;                // ocean water: wake point count, -, -, -
-    float4 wake[16];             // wake points of moving hulls: world x, z, age (s), speed (world units per second), newest first
     float4 ocean_h;              // ocean water: horizon colour of the level's sky
     float4 ocean_z;              // ocean water: zenith colour of the level's sky
     float4 ocean_sun;            // ocean water: world direction towards the authored sun, strength
+    float4 sspawn_n;             // slime spawners (scene_slime_spawner_shaders.h): floor glows, clock offset, debug, -
+    float4 sspawn[16];           // per floor glow: world base xyz + radius, glow rgb x strength + health
+    float4 slime_n;              // living slimes (scene_slime_shaders.h): glow count, strength, reach, -
+    float4 slime_glow[12];       // living slimes: view position of the glow, packed 8-bit rgb
+    float4 slime_m;              // living slimes: trail groups, splats, clock (s), -
+    float4 slime_foot[12];       // living slimes: world floor centre + goo radius (same order as slime_glow)
+    float4 slime_trail[48];      // living slimes: 6 trails x 8 world points, w = 8 x width code + age; w < 0 unused
+    float4 slime_trail_b[6];     // living slimes: world bounding sphere of each trail
+    float4 slime_splat[8];       // goo splats (death, broken generator): world centre + radius
+    float4 slime_splat_p[8];     // goo splats: age (s), seed, kind (0 slime, 1 generator), packed 8-bit rgb
 };
 static const uint F_TEX0 = 1, F_TEX1 = 2, F_FOG = 4, F_AFFINE = 8, F_CLAMP_S0 = 16, F_CLAMP_T0 = 32,
                   F_CLAMP_S1 = 64, F_CLAMP_T1 = 128, F_A2C = 256, F_SCREEN = 512, F_FOG_ON = 1024,
@@ -451,7 +460,11 @@ float fog_factor(float oow) {
 
 static const int dither4[16] = {0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5};
 
+#ifdef GDL_SLIME
+struct PsOut { float4 col : SV_Target0; float2 mv : SV_Target1; float depth : SV_Depth; };   // slime cards write their dome's depth (only the slime pixel shader variant)
+#else
 struct PsOut { float4 col : SV_Target0; float2 mv : SV_Target1; };
+#endif
 
 // ---- parallax occlusion relief (docs/scene_render.md "Surface relief and water")
 // Compiled in only when the option is on (GDL_PARALLAX): the text of the shader without it is the code it had before.
@@ -955,7 +968,14 @@ float4 glow_card_light(VsOut i, float3 shaded) {
     const float4 soft = tex0.SampleBias(s_cc, uv, 3.0);
     const float4 gain = voodoo_combine(float3(1.0, 1.0, 1.0), 1.0, i.col);     // arcade tint x pulse of this draw
     const float e_sharp = glow_emissive_share(sharp.rgb), e_soft = glow_emissive_share(soft.rgb);
-    const float solid = saturate(sharp.a * (1.0 - e_sharp));                   // pole, sticks, logs: drawn as surface
+    const float sharp_max = max(sharp.r, max(sharp.g, sharp.b));
+    const float near_glow = smoothstep(0.2, 0.55, soft.a * max(soft.r, max(soft.g, soft.b)));   // inside the glow's falloff
+    // pole, sticks, logs: drawn as surface; the dark ring of the glow art is not a surface (it darkened the water behind)
+    // only the translucent rim texels (alpha well below 1) are faded when dark: a dark but opaque texel (dark wood, a log, a pole)
+    // is surface and keeps its coverage
+    const float rim = 1.0 - smoothstep(0.55, 0.9, sharp.a);
+    const float dark_fade = lerp(1.0, smoothstep(0.05, 0.2, sharp_max) * (1.0 - 0.85 * near_glow * (1.0 - smoothstep(0.2, 0.4, sharp_max))), rim);
+    const float solid = saturate(sharp.a * (1.0 - e_sharp)) * dark_fade;
     const float3 hue = soft.rgb / max(max(soft.r, max(soft.g, soft.b)), 1e-3);
     const float core_d = sharp.a * e_sharp * max(sharp.r, max(sharp.g, sharp.b));
     const float halo_d = soft.a * e_soft * max(soft.r, max(soft.g, soft.b));
@@ -982,7 +1002,7 @@ float3 fl_world(VsOut i) {
     return float3(world_x.w + dot(world_x.xyz, i.vp.xyz), world_y.w + dot(world_y.xyz, i.vp.xyz), world_z.w + dot(world_z.xyz, i.vp.xyz));
 }
 uint fluid_tier() { return (rtpad2 >> 14u) & 3u; }      // water_quality: 1 standard, 2 enhanced, 3 ultra
-float3 water_waves(float2 p, float t, uint tier, float2 fdir, float fs);      // defined with the water pass below
+float3 water_waves(float2 p, float t, uint tier, float2 fdir, float fs, float fphase);      // defined with the water pass below
 float water_caustic(float2 p, float t, uint tier);
 // flow of the scrolling texture of this draw (host: particle.xy = uv units per second) as a world direction and a speed in world units per second
 void fluid_flow_dir(VsOut i, out float2 dir, out float speed) {
@@ -1000,6 +1020,19 @@ void fluid_flow_dir(VsOut i, out float2 dir, out float speed) {
     const float m = length(fw);
     if (m > 1e-4) { dir = fw / m; speed = min(m, 8.0); }      // world units per second
 }
+// how far the picture has travelled over the surface since the scroll began, as a world xz displacement (host: particle.zw = the unwrapped uv offset).
+// Exact and continuous, unlike velocity * game time, which jumps whenever the per-frame velocity estimate changes.
+float2 fluid_flow_shift(VsOut i) {
+    if (dot(particle.zw, particle.zw) < 1e-12) return float2(0.0, 0.0);
+    const float2 fuv = (flags & F_AFFINE) ? i.uvn : i.uv;
+    const float2 fdx = ddx(fuv), fdy = ddy(fuv);
+    const float fdet = fdx.x * fdy.y - fdx.y * fdy.x;
+    if (abs(fdet) < 1e-14) return float2(0.0, 0.0);
+    const float3 pu = (fdy.y * ddx(i.vp.xyz) - fdx.y * ddy(i.vp.xyz)) / fdet;
+    const float3 pv = (fdx.x * ddy(i.vp.xyz) - fdy.x * ddx(i.vp.xyz)) / fdet;
+    const float3 wv = -(pu * particle.z + pv * particle.w);
+    return float2(dot(world_x.xyz, wv), dot(world_z.xyz, wv));
+}
 // opaque water (a river or moat the game draws solid, a scrolling texture): animated ripple normals along the flow, fresnel
 // reflection of the level's sky, sun glints and light patterns moving over the texture. No refraction: nothing is seen through it.
 float3 water_surface_shade(VsOut i, float3 c, float3 base, float3 nrm) {
@@ -1013,7 +1046,7 @@ float3 water_surface_shade(VsOut i, float3 c, float3 base, float3 nrm) {
     float3 n = ng;
     const float up_facing = dot(ng, world_y.xyz);
     if (up_facing > 0.35) {
-        const float3 w = water_waves(wp.xz, jit.z, max(fluid_tier(), 1u), fdir, fspeed);
+        const float3 w = water_waves(wp.xz, jit.z, max(fluid_tier(), 1u), fdir, fspeed, length(fluid_flow_shift(i)));
         const float3 slope = float3(-w.x, 0.0, -w.y) * 0.30;
         n = normalize(ng + (world_x.xyz * slope.x + world_z.xyz * slope.z) * smoothstep(0.35, 0.8, up_facing));
     }
@@ -1180,23 +1213,24 @@ float3 lava_shade(VsOut i, float3 c, float3 base, float3 nrm) {
     const float2 q = flat_surface ? wp.xz : (abs(wn.x) > abs(wn.z) ? float2(wp.z, wp.y) : float2(wp.x, wp.y));
     float2 fd = float2(0.62, 0.78);
     float fsp = 0.16;                                    // a pool or floor that does not scroll creeps slowly
+    float trav = fsp * t;                                // distance the flow has carried the pattern: the exact scroll phase where the game scrolls
     {
         float2 sd; float ss;
         fluid_flow_dir(i, sd, ss);
-        if (ss > 0.02) { fd = sd; fsp = min(ss, 4.0); }
+        if (ss > 0.02) { fd = sd; fsp = min(ss, 4.0); trav = length(fluid_flow_shift(i)); }
     }
-    if (!flat_surface) { fd = float2(0.0, -1.0); fsp = max(fsp, 0.9); }
+    if (!flat_surface) { fd = float2(0.0, -1.0); fsp = max(fsp, 0.9); trav = fsp * t; }
     const float2 sd2 = float2(-fd.y, fd.x);
     const float2 pc = float2(dot(q, fd), dot(q, sd2));
     const float stretch = 1.0 / (1.0 + 0.45 * saturate(fsp / 2.5));
     const float foot = max(length(float2(ddx(q.x), ddx(q.y))), length(float2(ddy(q.x), ddy(q.y))));
     // macro: slow patches of hot and cooled lava, no lattice
     const float2 mw = float2(lv_noise(q * 0.05 + 3.1), lv_noise(q * 0.05 + 9.7)) - 0.5;
-    const float macro = saturate((lv_fbm(q * 0.028 + mw * 2.0 + fd * (fsp * 0.01 * t), 2u) - 0.5) * 2.4 + 0.5);
+    const float macro = saturate((lv_fbm(q * 0.028 + mw * 2.0 + fd * (0.01 * trav), 2u) - 0.5) * 2.4 + 0.5);
     // plates
     const float S1 = 3.6;
     const float2 wq = float2(lv_noise(q * 0.31 + t * 0.05 + 1.7), lv_noise(q * 0.31 - t * 0.04 + 8.2)) - 0.5;
-    const float2 pp = float2((pc.x - fsp * 0.7 * t) * stretch, pc.y) / S1 + wq * 0.9;
+    const float2 pp = float2((pc.x - 0.7 * trav) * stretch, pc.y) / S1 + wq * 0.225;      // wobble of the plates 75% below the old 0.9 (user, 2026-11-30)
     const float3 v1 = lv_vor(pp, t);
     const float cell_h = 0.5 + 0.5 * sin(6.2831853 * v1.z + t * (0.020 + 0.030 * v1.z));      // each plate slowly thickens and re-melts
     const float K = smoothstep(0.42, 0.58, 0.55 * macro + 0.45 * cell_h);                     // 1 = crusted plate, 0 = open melt
@@ -1206,8 +1240,8 @@ float3 lava_shade(VsOut i, float3 c, float3 base, float3 nrm) {
     const float crack = 1.0 - smoothstep(wcr * 0.35, wcr + fcell * 1.2, v1.y);
     const float halo = 1.0 - smoothstep(0.0, 0.42 + fcell, v1.y);
     // the melt: fine flow noise at the full flow speed, with dark scum floating on it
-    const float2 mq = float2((pc.x - fsp * t) * stretch, pc.y);
-    const float fn = lv_fbm(mq / 1.7 + wq * 1.2, 2u);
+    const float2 mq = float2((pc.x - trav) * stretch, pc.y);
+    const float fn = lv_fbm(mq / 1.7 + wq * 0.3, 2u);
     const float fn2 = lv_noise(mq / 0.55 + float2(t * 0.15, -t * 0.1));
     const float scum = smoothstep(0.56, 0.70, lv_fbm(mq / 0.9 + 5.5, 2u));
     float Tmol = (0.52 + 0.80 * (fn - 0.5) + 0.22 * (fn2 - 0.5)) * (1.0 - 0.62 * scum);
@@ -1221,7 +1255,7 @@ float3 lava_shade(VsOut i, float3 c, float3 base, float3 nrm) {
     T += clamp(texture_luma(base) - texture_luma(blur), -0.3, 0.3) * 0.25 * (1.0 - K);
     T = saturate(T);
     // heights: plates are domes between their cracks, the melt rolls in slow viscous swells
-    const float H = K * (0.10 * smoothstep(0.0, 0.30, v1.y) + 0.030 * lv_noise(q * 2.7)) + (1.0 - K) * 0.04 * lv_fbm(mq / 2.6, 2u);
+    const float H = 0.25 * (K * (0.10 * smoothstep(0.0, 0.30, v1.y) + 0.030 * lv_noise(q * 2.7)) + (1.0 - K) * 0.04 * lv_fbm(mq / 2.6, 2u));      // relief 75% lower (user, 2026-11-30)
     const float3 nb = lv_bump(n0, i.vp.xyz, ddx(H), ddy(H), 3.0);
     const float3 Ld = normalize(-light.xyz);
     const float sun = saturate(light.w);
@@ -1307,11 +1341,7 @@ float3 ice_shade(VsOut i, float3 c, float3 base, float3 nrm) {
     const float3 wn = normalize(float3(dot(world_x.xyz, n0), dot(world_y.xyz, n0), dot(world_z.xyz, n0)));
     const float3 Vw = float3(dot(world_x.xyz, V), dot(world_y.xyz, V), dot(world_z.xyz, V));
     float3 wp = fl_world(i);
-    {
-        float2 fdir; float fsp;
-        fluid_flow_dir(i, fdir, fsp);
-        wp.xz -= fdir * (min(fsp, 4.0) * 0.5 * t);                   // 0 where the game does not scroll the texture
-    }
+    wp.xz -= fluid_flow_shift(i) * 0.5;                              // 0 where the game does not scroll the texture
     const float2 q = ice_plane(wp, wn);
     const float foot = max(length(float2(ddx(q.x), ddx(q.y))), length(float2(ddy(q.x), ddy(q.y))));
     float gloss, frost, snow;
@@ -1394,10 +1424,10 @@ float3 ice_shade(VsOut i, float3 c, float3 base, float3 nrm) {
     col += max(fogc.rgb - col, 0.0) * fogk;
     return col;
 }
-// Goo (slime, sludge, tar): thick, slow, glossy, translucent at the crests. Own material: no waves, no foam, no water mirror. gk 1 = slime
-// (toxic green, glows from inside), 2 = sludge / tar (black-brown, heavy). Swells are advected value noise (viscous), bubbles rise and leave a
+// Goo (sludge, tar): thick, slow, glossy, translucent at the crests. Own material: no waves, no foam, no water mirror. Black-brown and
+// heavy (slime is not shaded). Swells are advected value noise (viscous), bubbles rise and leave a
 // bright rim, the sun makes a tight wet highlight on the swells.
-float3 goo_shade(VsOut i, float3 c, float3 base, float3 nrm, uint gk) {
+float3 goo_shade(VsOut i, float3 c, float3 base, float3 nrm) {
     const float t = jit.z;
     const uint tier = max(fluid_tier(), 1u);
     const float3 wp = fl_world(i);
@@ -1409,13 +1439,14 @@ float3 goo_shade(VsOut i, float3 c, float3 base, float3 nrm, uint gk) {
     const float2 q = ice_plane(wp, wn);
     float2 fd = float2(0.0, 1.0);
     float fsp = 0.05;
+    float2 trv = float2(0.0, 1.0) * (fsp * t);
     {
         float2 sd; float ss;
         fluid_flow_dir(i, sd, ss);
-        if (ss > 0.02) { fd = sd; fsp = min(ss, 3.0); }
+        if (ss > 0.02) { fd = sd; fsp = min(ss, 3.0); trv = fluid_flow_shift(i); }
     }
-    if (wn.y < 0.55) { fd = float2(0.0, -1.0); fsp = max(fsp, 0.25); }      // drips and runs on walls go down
-    const float2 mq = q - fd * (fsp * 0.8 * t);
+    if (wn.y < 0.55) { fd = float2(0.0, -1.0); fsp = max(fsp, 0.25); trv = fd * (fsp * t); }      // drips and runs on walls go down
+    const float2 mq = q - trv * 0.8;
     const float2 warp = float2(lv_noise(mq * 0.7 + 3.0 + t * 0.03), lv_noise(mq * 0.7 + 9.0 - t * 0.02)) - 0.5;
     const float h = lv_fbm(mq / 1.5 + warp * 1.4, tier >= 2u ? 4u : 3u);
     const float H = (h - 0.5) * 0.14;
@@ -1425,9 +1456,8 @@ float3 goo_shade(VsOut i, float3 c, float3 base, float3 nrm, uint gk) {
     const float sun = saturate(light.w);
     const float3 Lc = clamp(c / max(base, float3(0.03, 0.03, 0.03)), 0.0, 1.4);
     const float ndl = saturate(dot(nb, Ld));
-    float3 deepc, midc, glowc; float gloss, glow;
-    if (gk == 1u) { deepc = float3(0.015, 0.16, 0.025); midc = float3(0.10, 0.56, 0.07); glowc = float3(0.30, 1.0, 0.12); gloss = 1.0; glow = 0.30; }
-    else { deepc = float3(0.010, 0.009, 0.007); midc = float3(0.060, 0.050, 0.034); glowc = float3(0.20, 0.12, 0.05); gloss = 0.65; glow = 0.04; }
+    const float3 deepc = float3(0.010, 0.009, 0.007), midc = float3(0.060, 0.050, 0.034), glowc = float3(0.20, 0.12, 0.05);
+    const float gloss = 0.65, glow = 0.04;
     float3 col = lerp(deepc, midc, smoothstep(0.30, 0.72, h));
     col *= lerp(float3(1, 1, 1), clamp(blur / max(max(blur.r, blur.g), max(blur.b, 0.05)) * 1.4, 0.6, 1.4), 0.25);
     col *= (0.25 + 0.80 * Lc) * (0.65 + 0.55 * ndl * sun);
@@ -1460,7 +1490,13 @@ float3 goo_shade(VsOut i, float3 c, float3 base, float3 nrm, uint gk) {
 #endif
 
 PsOut shade_pixel(VsOut i, out float3 base) {
+#ifdef GDL_SLIME
+    if (slime_draw_px()) return slime_shade(i, base);     // living slime card (scene_slime_shaders.h)
+#endif
     PsOut o;
+#ifdef GDL_SLIME
+    o.depth = i.pos.z;
+#endif
     const float summon_at = summon_front(i);   // before any texture or lighting work: unformed pixels are discarded
     float4 ca;
     if (flags & F_HOST_GLOW) {
@@ -1649,7 +1685,7 @@ PsOut shade_pixel(VsOut i, out float3 base) {
         }
     } else if (scene_surface && ((rtpad2 >> 18u) & 7u) != 0u) {
 #ifdef GDL_FLUID_MISC
-        c = goo_shade(i, c, base, nrm, (rtpad2 >> 18u) & 7u);
+        c = goo_shade(i, c, base, nrm);
 #endif
     }
     else
@@ -1661,8 +1697,22 @@ PsOut shade_pixel(VsOut i, out float3 base) {
         if (glow > 0.003) c += base * float3(1.0, 0.36, 0.07) * glow * 0.80 * (0.93 + 0.07 * sin(jit.z * 2.9 + dot(i.vp.xz, float2(0.7, 0.4)))) * (1.0 - fog_share(i));
     }
 #endif
+#ifdef GDL_SLIME_GLOW
+    // the nearest living slimes light the floor and walls round them (scene_slime_shaders.h)
+    // and leave goo on the floor: contact shadow and wet halo, trails, death splats; acid trap pools get the goo surface
+    if (scene_surface && (rtpad2 & 4194304u) != 0u) c = slime_pool_shade(i, c, base, nrm);
+    else if (scene_surface && !(flags & (F_PARTICLE | F_HOST_GLOW | F_WATER))) {
+        if (slime_n.x > 0.5) c += slime_floor_glow(i, nrm, base);
+        if (slime_n.x + slime_m.x + slime_m.y > 0.5) c = slime_floor_marks(i, c, base, nrm);
+    }
+#endif
     if (scene_surface) c = apply_gore_stains(c, i);                          // never on the 2D layer (HUD, text, menus)
     if (scene_surface && (rtpad1 >> 8u) != 0u) c = summon_light(c, base, nrm, i, summon_at);
+#ifdef GDL_SLIME_SPAWNER
+    // living slime spawners (scene_slime_spawner.inl): the generator mesh, then the wet green-lit floor round it
+    if (scene_surface && (rtpad1 >> 24u) != 0u) c = ssp_shade(i, c, base, nrm);
+    if (scene_surface && sspawn_n.x > 0.5) c = ssp_floor(i, c, base, nrm);
+#endif
     if (scene_surface && (rtpad1 & 255u) != 0u) {
         const float3 hit = float3(rtpad0 & 255u, (rtpad0 >> 8u) & 255u, (rtpad0 >> 16u) & 255u) / 255.0;
         const float strength = float(rtpad1 & 255u) / 255.0;
@@ -1688,7 +1738,8 @@ PsOut shade_pixel(VsOut i, out float3 base) {
     }
     // 2D layer of its own (rt.w = 1): it is composited after the delivery pass, so its draws go through the
     // DAC table here (exact for opaque pixels; translucent 2D blends in output space, the arcade before the table)
-    if ((flags & F_NOJIT) && rt.w > 0.5) {
+    // HD HUD pack art (spfx.w = 1) is authored as a display image and skips the table: the lift washes it out.
+    if ((flags & F_NOJIT) && rt.w > 0.5 && spfx.w < 0.5) {
         float3 s = saturate(c) * 255.0;
         c = float3(gamma1(s.r, 0), gamma1(s.g, 1), gamma1(s.b, 2));
     }
@@ -1747,7 +1798,11 @@ PsOut PS(VsOut i) { float3 base; return shade_pixel(i, base); }
 // trees of the realm-select hub). PSRT puts 0 / 1 in the alpha of the G-buffer targets and pso() blends them, so the card
 // owns the G-buffer only where its texel is (nearly) opaque; the surface seen through the rest keeps its own.
 static const uint RT_CUTOUT_CARD = 0x80000000u;
+#ifdef GDL_SLIME
+struct PsOutRT { float4 col : SV_Target0; float2 mv : SV_Target1; float4 gb : SV_Target2; float4 al : SV_Target3; float4 material : SV_Target4; float depth : SV_Depth; };
+#else
 struct PsOutRT { float4 col : SV_Target0; float2 mv : SV_Target1; float4 gb : SV_Target2; float4 al : SV_Target3; float4 material : SV_Target4; };
+#endif
 float2 oct_wrap(float2 v) { return (1.0 - abs(v.yx)) * float2(v.x >= 0.0 ? 1.0 : -1.0, v.y >= 0.0 ? 1.0 : -1.0); }
 float2 oct_encode(float3 n) { n /= (abs(n.x) + abs(n.y) + abs(n.z)); return n.z >= 0.0 ? n.xy : oct_wrap(n.xy); }
 PsOutRT PSRT(VsOut i) {
@@ -1755,6 +1810,9 @@ PsOutRT PSRT(VsOut i) {
     PsOut p = shade_pixel(i, base);
     PsOutRT o;
     o.col = p.col; o.mv = p.mv;
+#ifdef GDL_SLIME
+    o.depth = p.depth;
+#endif
     // geometric normal from the view position, turned towards the camera; the vertex normal where there is one,
     // turned to the same side
     float3 ng = cross(ddy(i.vp.xyz), ddx(i.vp.xyz));
@@ -1837,6 +1895,18 @@ PsOutRT PSRT(VsOut i) {
         const float own = p.col.a >= 0.9 ? 1.0 : 0.0;
         o.gb.w = own; o.al.a = own; o.material.a = own;
     }
+#ifdef GDL_SLIME
+    if (slime_draw_px()) {      // living slime card: the dome's normal and the glow of its core for the ray-traced light
+        o.gb.xy = oct_encode(g_slime_n);
+        o.material.a = saturate(max(o.material.a, g_slime_emit));
+    }
+#endif
+#ifdef GDL_SLIME_GLOW
+    if (dot(g_pool_n, g_pool_n) > 0.5) { o.gb.xy = oct_encode(g_pool_n); o.material.g = 0.08; }   // acid trap pool: its goo normal, glossy
+#endif
+#ifdef GDL_SLIME_SPAWNER
+    if (g_ssp_k > 0.01) { o.gb.xy = oct_encode(normalize(lerp(n, g_ssp_n, g_ssp_k))); o.material.g = lerp(o.material.g, 0.06, g_ssp_k); }   // generator goo
+#endif
     return o;
 }
 
@@ -1856,7 +1926,7 @@ float3 oct_decode_w(float2 f) {
 }
 // height (z) and gradient (xy) of the water surface at a world position (x, z), time in seconds; directional waves with a
 // domain warp so that no lattice shows, each octave smaller, faster and turned
-float3 water_waves(float2 p, float t, uint tier, float2 fdir, float fs) {
+float3 water_waves(float2 p, float t, uint tier, float2 fdir, float fs, float fphase) {
     float2 grad = float2(0, 0);
     float height = 0.0;
     // flowing water (a scrolling texture: river, waterfall pool): the octaves run along the flow, faster the faster it flows
@@ -1867,7 +1937,7 @@ float3 water_waves(float2 p, float t, uint tier, float2 fdir, float fs) {
     [loop] for (uint k = 0; k < octaves; ++k) {
         const float2 dir = float2(cos(angle), sin(angle));
         // flowing water: every octave's crests travel along the flow at the speed of the texture (speed = freq x velocity)
-        float phase = dot(dir, p) * freq + (flowing ? -t * fs * freq : t * speed) + float(k) * 1.7;
+        float phase = dot(dir, p) * freq + (flowing ? -fphase * freq : t * speed) + float(k) * 1.7;
         phase += 0.6 * sin(dot(float2(-dir.y, dir.x), p) * freq * 0.7 + t * 0.4);
         height += amp * sin(phase);
         grad += amp * freq * cos(phase) * dir;
@@ -1908,11 +1978,10 @@ float water_caustic(float2 p, float t, uint tier) {
 static const float oc_lam[8] = {24.0, 13.0, 7.0, 3.9, 2.1, 1.15, 0.64, 0.38};
 static const float oc_slp[8] = {0.085, 0.110, 0.125, 0.125, 0.115, 0.100, 0.085, 0.070};
 static const float oc_dir[8] = {0.0, 0.85, -1.05, 1.60, -1.95, 0.55, -0.42, 2.4};
-float3 ocean_waves(float2 p, float t, uint tier, float2 fdir, float fspeed, float footprint) {
+float3 ocean_waves(float2 p, float t, uint tier, float2 fdir, float fspeed, float2 fshift, float footprint) {
     const bool flowing = fspeed > 0.02;
     const float base = flowing ? atan2(fdir.y, fdir.x) : 0.40;
-    const float2 drift = flowing ? fdir * min(fspeed, 6.0) : float2(0.0, 0.0);
-    const float2 q0 = p - drift * t;
+    const float2 q0 = p - (flowing ? fshift : float2(0.0, 0.0));
     const float2 pw = q0 + (float2(water_noise(q0 * 0.043 + 3.1), water_noise(q0 * 0.043 + 41.7)) - 0.5) * 11.0;
     float2 grad = float2(0.0, 0.0);
     float crest = 0.0;
@@ -1962,16 +2031,18 @@ PsOutW PSWater(VsOut i) {
 #ifdef GDL_FLUIDS
     float2 flow_dir; float flow_speed;
     fluid_flow_dir(i, flow_dir, flow_speed);
+    const float2 flow_shift = fluid_flow_shift(i);
 #else
     const float2 flow_dir = float2(1.0, 0.0);
     const float flow_speed = 0.0;
+    const float2 flow_shift = float2(0.0, 0.0);
 #endif
     // waves only on surfaces that face up (a waterfall or a basin wall keeps its own normal)
     const float up_facing = dot(ng, world_y.xyz);
     if (up_facing > 0.35 && tier > 0u) {
         const float3 delta = float3(dot(world_x.xyz, i.vp.xyz), dot(world_y.xyz, i.vp.xyz), dot(world_z.xyz, i.vp.xyz));
         const float2 wp = float2(world_x.w + delta.x, world_z.w + delta.z);
-        const float3 w = water_waves(wp, jit.z, tier, flow_dir, flow_speed);
+        const float3 w = water_waves(wp, jit.z, tier, flow_dir, flow_speed, length(flow_shift));
         const float3 slope = float3(-w.x, 0.0, -w.y) * 0.34;                       // world space
         const float3 slope_view = world_x.xyz * slope.x + world_y.xyz * slope.y + world_z.xyz * slope.z;
         n = normalize(ng + slope_view * smoothstep(0.35, 0.8, up_facing));
@@ -1986,7 +2057,7 @@ PsOutW PSWater(VsOut i) {
         const float vlen = length(i.vp.xyz);
         const float cosg = max(abs(dot(world_y.xyz, i.vp.xyz)) / max(vlen, 1e-4), 0.04);
         const float foot = (i.vp.z * screen.x / (rt.x * viewp.x)) * (vlen / max(i.vp.z, 1e-3)) / cosg;
-        const float3 w = ocean_waves(wpp.xz, jit.z, max(tier, 1u), flow_dir, flow_speed, foot);
+        const float3 w = ocean_waves(wpp.xz, jit.z, max(tier, 1u), flow_dir, flow_speed, flow_shift, foot);
         const float3 slope = float3(-w.x, 0.0, -w.y);
         const float3 slope_view = world_x.xyz * slope.x + world_y.xyz * slope.y + world_z.xyz * slope.z;
         // the surface is level: its normal is the world's up, not the screen derivatives (those break along the diagonal of a triangle pair)
@@ -2019,10 +2090,8 @@ PsOutW PSWater(VsOut i) {
             // solid ice: a rigid normal (pressure ridges), no waves; frost and snow are rough (the resolve takes the gloss from the alpha)
             const float3 wpp = fl_world(i);
             const float3 wnn = normalize(float3(dot(world_x.xyz, ng), dot(world_y.xyz, ng), dot(world_z.xyz, ng)));
-            float2 fdi; float fsi;
-            fluid_flow_dir(i, fdi, fsi);
             float3 wpi = wpp;
-            wpi.xz -= fdi * (min(fsi, 4.0) * 0.5 * jit.z);
+            wpi.xz -= fluid_flow_shift(i) * 0.5;
             float ifrost, isnow;
             nn = ice_surface(i, ng, wnn, ice_plane(wpi, wnn), false, ice_gloss, ifrost, isnow);
         }
@@ -2077,12 +2146,18 @@ float4 water_ssr(float3 P, float3 R, uint steps, bool refine) {
                     if (m.z > water_scene_z(mi)) b = m; else a = m;
                 }
             }
-            const int2 hi = clamp(int2(floor(water_project(b))), int2(0, 0), int2(rt.xy) - 1);
-            const float2 edge = saturate(min(float2(hi), rt.xy - 1.0 - float2(hi)) / (0.08 * rt.xy));
-            const float fade = min(edge.x, edge.y) * (1.0 - float(k) / float(steps) * 0.55);
+            const float2 hq = clamp(water_project(b), float2(0.0, 0.0), rt.xy - 1.0);
+            const int2 hi = int2(floor(hq));
+            // soft confidence, so a hit never pops in or out between frames: away from the screen border, short of the last steps, well inside the
+            // thickness window, and not for rays turning towards the camera
+            const float2 edge = smoothstep(0.0, 1.0, saturate(min(hq, rt.xy - 1.0 - hq) / (0.15 * rt.xy)));
+            const float along = 1.0 - smoothstep(0.45, 1.0, float(k + 1u) / float(steps));
+            const float dfit = 1.0 - smoothstep(0.35, 1.0, (b.z - water_scene_z(hi)) / thick);
+            const float face = smoothstep(-0.15, 0.20, R.z);
+            const float fade = min(edge.x, edge.y) * along * saturate(dfit) * face;
             // the picture holds additive glow cards (light shafts, torch and spell glare) as near-white pixels over whatever is behind them: mirrored as white
             // columns. Bright, unsaturated hits are not mirrored (the sky / environment fallback shows instead) and no hit is brighter than the paper white
-            const float3 hc = dsttex.Load(int3(hi, 0)).rgb;
+            const float3 hc = dsttex.SampleLevel(s_cc, (hq + 0.5) / rt.xy, 0).rgb;
             const float hmx = max(hc.r, max(hc.g, hc.b)), hmn = min(hc.r, min(hc.g, hc.b));
             const float glare = smoothstep(0.80, 0.97, dot(hc, float3(0.2126, 0.7152, 0.0722))) * (1.0 - smoothstep(0.12, 0.40, (hmx - hmn) / max(hmx, 1e-3)));
             return float4(min(hc, float3(1.0, 1.0, 1.0)), fade * (1.0 - glare));
@@ -2143,7 +2218,7 @@ float4 solid_reflect(int2 px, float4 ws) {
     const float lit = smoothstep(0.04, 0.28, dot(under, float3(0.2126, 0.7152, 0.0722)));
     const float w = saturate(F) * (ice ? 0.95 : 0.90) * (0.30 + 0.70 * lit) * ice_gloss;
     if (w < 0.03) return float4(under, 1.0);
-    const float4 ssr = water_ssr(P + n * 0.05, R, ice ? (tier >= 3u ? 16u : 10u) : (tier >= 3u ? 24u : 16u), w > 0.25);
+    const float4 ssr = water_ssr(P + n * 0.05, R, ice ? (tier >= 3u ? 16u : 10u) : (tier >= 3u ? 24u : 16u), true);
     refl = lerp(refl, ssr.rgb, ssr.a);
     if (rt_on) {
         const float4 rr = mat_rm.Load(int3(px, 0));
@@ -2155,53 +2230,12 @@ float4 solid_reflect(int2 px, float4 ws) {
     return float4(lerp(under, refl, w), 1.0);
 }
 
-// ---- heat haze over lava (PSWaterResolve with relief.z = 1; scene_fluids.inl flush_heat_haze): the volumes are in the Frame constants
-// (lava_box / lava_top / lava_n.z = height of the hot air). The strength of a pixel is the length of its view ray inside the hot air (dense at
-// the lava, gone at the top), which bends the picture copy by a noise that rises with time.
-float4 heat_haze(int2 px) {
-    const float d = mat_n.Load(int3(px, 0)).r;
-    const float zs = d > 0.0 ? min(screen.z / d, 400.0) : 400.0;
-    const float3 P = water_view_pos(px, zs);
-    const float3 delta = float3(dot(world_x.xyz, P), dot(world_y.xyz, P), dot(world_z.xyz, P));
-    const float3 cam = float3(world_x.w, world_y.w, world_z.w);
-    const float dist = length(delta);
-    const float3 inv = 1.0 / (abs(delta) > 1e-5 ? delta : float3(1e-5, 1e-5, 1e-5));
-    float strength = 0.0;
-    [loop] for (uint k = 0; k < (uint)lava_n.x; ++k) {
-        const float H = lava_n.z;
-        const float4 b = lava_box[k];
-        const float top = lava_top[k >> 2][k & 3];
-        const float3 lo = float3(b.x - 1.5, top - 0.3, b.y - 1.5);
-        const float3 hi = float3(b.z + 1.5, top + H, b.w + 1.5);
-        const float3 ta = (lo - cam) * inv, tb = (hi - cam) * inv;
-        const float t_in = max(max(min(ta.x, tb.x), min(ta.y, tb.y)), min(ta.z, tb.z));
-        const float t_out = min(min(max(ta.x, tb.x), max(ta.y, tb.y)), max(ta.z, tb.z));
-        const float t0 = max(t_in, 0.0), t1 = min(t_out, 1.0);
-        if (t1 > t0) {
-            const float hm = (cam.y + delta.y * 0.5 * (t0 + t1) - top) / H;
-            strength += (t1 - t0) * dist * (1.0 - smoothstep(0.0, 1.0, hm));
-        }
-    }
-    strength = saturate(strength * 0.05);
-    if (strength < 0.004) discard;
-    const float t = jit.z;
-    const float2 g = float2(px);
-    // smooth, rising shimmer (sums of sines: exactly continuous, no lattice, no hash: the noise version showed vertical seams every few cells)
-    const float n1 = 0.30 * sin(g.x * 0.043 + g.y * 0.021 - t * 2.6) + 0.20 * sin(g.y * 0.067 - g.x * 0.017 - t * 3.3 + 1.3);
-    const float n2 = 0.30 * sin(g.x * 0.031 - g.y * 0.038 - t * 2.1 + 2.0) + 0.20 * sin(g.x * 0.058 + g.y * 0.049 - t * 2.8 + 4.1);
-    const float2 off = float2(n1, n2) * 2.0 * strength * 0.010 * rt.y;
-    int2 q = clamp(int2(round(g + off)), int2(0, 0), int2(rt.xy) - 1);
-    float2 uv = (g + 0.5 + off) / rt.xy;
-    if (water_scene_z(q) < zs * 0.97) uv = (g + 0.5) / rt.xy;       // never take a pixel from in front of the hot air
-    return float4(dsttex.SampleLevel(s_cc, uv, 0).rgb, 1.0);
-}
-
 #ifdef GDL_FLUIDS
 // ---- ocean water resolve (surface alpha code 0.570 .. 0.586; PSWater ocean branch). The batch was not drawn in the opaque pass, so the picture and the
 // depth copy hold whatever lies under the surface: the shore, a hull, posts (nothing = open water, deep). Colour = what the eye sees through the water
 // (the bed refracted and absorbed, red first, plus the body colour of the water: the authored hue turned to blue-green and varied over large scales)
 // x (1 - fresnel) + the mirror (screen-space ray, the level's sky elsewhere, the ray-traced hit when ready) x fresnel + a GGX sun glitter, then foam
-// (shore, contact with hulls and posts, whitecaps on coinciding crests, the wake of moving hulls).
+// (shore, contact with hulls and posts, whitecaps on coinciding crests).
 float3 ocean_sky(float3 R, float3 up, float3 L, float sun, float t) {
     const float mu = saturate(dot(R, up));
     float3 horizon = ocean_h.rgb, zenith = ocean_z.rgb;
@@ -2220,33 +2254,6 @@ float3 ocean_sky(float3 R, float3 up, float3 L, float sun, float t) {
     sky = lerp(sky * 1.35 + zenith * 0.4, rim * (0.45 + 0.5 * smoothstep(0.55, 0.80, cl)), cov);
     sky += float3(1.0, 0.72, 0.42) * (pow(rl, 6.0) * 0.14 + pow(rl, 48.0) * 0.40) * sun * (1.0 - 0.5 * mu);
     return sky;
-}
-// wake of a moving hull: the points (world x, z, age in seconds, speed) of its path, newest first; a turbulent band that widens with age and the two
-// diverging bow-wave lines (Kelvin angle, lateral offset 0.35 x the distance travelled since)
-float ocean_wake(float2 wp, float nz) {
-    float foam = 0.0;
-    const uint cnt = (uint)(ocean.x + 0.5);
-    [loop] for (uint k = 0; k + 1 < cnt; ++k) {
-        const float4 a = wake[k], b = wake[k + 1];
-        const float2 ab = b.xy - a.xy;
-        const float l2 = dot(ab, ab);
-        if (l2 < 1e-5) continue;
-        const float s = saturate(dot(wp - a.xy, ab) / l2);
-        const float age = lerp(a.z, b.z, s);
-        const float spd = lerp(a.w, b.w, s);
-        const float2 c = a.xy + ab * s;
-        const float2 side = float2(-ab.y, ab.x) / sqrt(l2);
-        const float lat = dot(wp - c, side);
-        const float d = abs(lat);
-        const float fade = exp(-age * 0.70) * saturate(spd * 0.25);
-        const float hw = 1.4 + 1.6 * age;
-        float band = (1.0 - smoothstep(hw * 0.20, hw, d)) * smoothstep(0.28, 0.70, nz + 0.45 * (1.0 - d / hw));
-        const float off = min(0.35 * spd * age, 14.0);
-        const float line_w = 0.9 + 0.7 * age;
-        const float bow = (1.0 - smoothstep(line_w * 0.15, line_w, abs(d - off))) * smoothstep(0.45, 0.85, nz) * 0.55;
-        foam = max(foam, max(band, bow) * fade);
-    }
-    return saturate(foam);
 }
 // Contact with things that stand in the water (a hull, posts, a pier, the bank): the nearest pixel around that is not water, lies at about the height
 // of the surface, and how far it is (world units). Three rings of eight taps (twelve from the enhanced tier up only the first two).
@@ -2349,19 +2356,7 @@ float4 ocean_resolve(int2 px, float4 ws, int2 sp) {
     float3 transmit = float3(0.0, 0.0, 0.0);
     float scatter = 1.0;
     if (has_bed) {
-        const float2 dn = (n - ng).xy;
-        const float refr_scale = (tier >= 3u ? 0.050 : (tier == 2u ? 0.056 : 0.040)) * rt.y * saturate(path * 0.35);
-        const float2 off = float2(dn.x, -dn.y) * refr_scale;
-        int2 q = clamp(int2(round(float2(px) + off)), int2(0, 0), int2(rt.xy) - 1);
-        if (water_scene_z(q) < zs * 0.985 || water_scene_z(q) > 9.0e3) q = px;
-        bed = dsttex.SampleLevel(s_cc, (float2(q) + 0.5) / rt.xy, 0).rgb;
-        if (tier >= 2u) {
-            int2 qr = clamp(int2(round(float2(px) + off * 1.12)), int2(0, 0), int2(rt.xy) - 1);
-            int2 qb = clamp(int2(round(float2(px) + off * 0.88)), int2(0, 0), int2(rt.xy) - 1);
-            if (water_scene_z(qr) < zs * 0.985 || water_scene_z(qr) > 9.0e3) qr = q;
-            if (water_scene_z(qb) < zs * 0.985 || water_scene_z(qb) > 9.0e3) qb = q;
-            bed = float3(dsttex.Load(int3(qr, 0)).r, bed.g, dsttex.Load(int3(qb, 0)).b);
-        }
+        bed = under;      // undistorted: no wave refraction offset (removed at the user's request, it warped the bed)
         if (rt_on) {
             const float4 rr = mat_he.Load(int3(px, 0));      // ray-traced refraction: the shaded bed seen through the surface, a = hit
             if (rr.a > 0.5) bed = rr.rgb;
@@ -2387,7 +2382,10 @@ float4 ocean_resolve(int2 px, float4 ws, int2 sp) {
     }
     float3 refl = ocean_sky(R, up, L, sun, time);
     if (tier >= 2u) {
-        const float4 ssr = water_ssr(P + n * 0.05, R, tier >= 3u ? 28u : 18u, true);
+        // the mirror ray follows the broad surface, not every ripple (per-pixel ripple rays hit and miss from frame to frame: flicker)
+        float3 Rs = reflect(-V, normalize(lerp(ng, n, 0.30)));
+        Rs = normalize(Rs - up * min(dot(Rs, up) - 0.03, 0.0) * 1.5);
+        const float4 ssr = water_ssr(P + ng * 0.05, Rs, tier >= 3u ? 28u : 18u, true);
         refl = lerp(refl, ssr.rgb, ssr.a);
     }
     if (rt_on) {
@@ -2417,7 +2415,7 @@ float4 ocean_resolve(int2 px, float4 ws, int2 sp) {
         return float4(dbg < 3.5 ? refl : dbg < 4.5 ? refracted : dbg < 5.5 ? float3(fres, fres, fres) : dbg < 6.5 ? float3(path, path, path) / 8.0 : spec, 1.0);
     }
 
-    // foam: along shores and where hulls and posts meet the water, whitecaps on the steepest crests, the wake of moving hulls
+    // foam: along shores and where hulls and posts meet the water, whitecaps on the steepest crests
     float shore = has_bed ? 1.0 - smoothstep(0.0, 1.3, dz) : 0.0;
     if (has_bed && shore > 0.0) {
         const float dzx = water_thickness_at(px + int2(3, 0)), dzy = water_thickness_at(px + int2(0, 3));
@@ -2444,7 +2442,6 @@ float4 ocean_resolve(int2 px, float4 ws, int2 sp) {
         const float cw = 1.6;
         foam = max(foam, (1.0 - smoothstep(0.15, cw, cd)) * smoothstep(0.22, 0.62, nz + (1.0 - saturate(cd / cw)) * 0.55) * 0.95);
     }
-    if (tier >= 2u && ocean.x > 1.5) foam = max(foam, ocean_wake(wxz, nz));
     if (relief.w > 7.5) return float4(foam, shore, has_bed ? dz / 4.0 : 1.0, 1.0);      // test output 8: foam, shore, thickness
     const float3 foam_colour = lerp(float3(0.93, 0.97, 1.0), wb.rgb * 2.2, 0.25) * saturate(lm * 1.5 + 0.36);
     const float cover = 1.0;      // the bed is already in the refraction term: no second, undisturbed copy of it (that drew a hairline where it meets the surface)
@@ -2456,7 +2453,6 @@ float4 ocean_resolve(int2 px, float4 ws, int2 sp) {
 #endif
 float4 PSWaterResolve(float4 pos : SV_Position) : SV_Target0 {
     const int2 px = int2(pos.xy);
-    if (relief.z > 0.5) return heat_haze(px);
     float4 ws = tex1.Load(int3(px, 0));
 #ifdef GDL_FLUIDS
     if (ws.a < 0.5) {
@@ -2496,7 +2492,9 @@ float4 PSWaterResolve(float4 pos : SV_Position) : SV_Target0 {
         const float tt = jit.z;
         const float2 dg = float2(water_noise(wq * 7.0 + tt * float2(0.4, 0.3)) - water_noise(wq * 7.0 + 0.3 + tt * float2(0.4, 0.3)),
                                  water_noise(wq * 13.0 - tt * 0.5) - water_noise(wq * 13.0 + 0.3 - tt * 0.5));
-        n = normalize(n + (world_x.xyz * dg.x + world_z.xyz * dg.y) * (tier >= 3u ? 0.20 : 0.13) * saturate(dot(ng, world_y.xyz) * 2.0));
+        const float fpw = length(water_view_pos(px + int2(1, 0), zs) - P);       // world size of a pixel: ripples near it alias and sparkle
+        n = normalize(n + (world_x.xyz * dg.x + world_z.xyz * dg.y) * (tier >= 3u ? 0.20 : 0.13) * saturate(dot(ng, world_y.xyz) * 2.0) *
+                          saturate((0.11 / max(fpw, 1e-4) - 2.0) / 3.0));
     }
     const float ndv = saturate(dot(n, V));
     const float fres = 0.02 + 0.98 * pow(1.0 - ndv, 5.0);
@@ -2511,22 +2509,9 @@ float4 PSWaterResolve(float4 pos : SV_Position) : SV_Target0 {
     const float path = min(dz * plen / max(zs, 1e-3), 14.0);
     const float time = jit.z;
 
-    // refraction: the picture behind, shifted by what the waves tilt; never from a pixel that lies in front of the water
+    // what lies behind the water, undistorted: no wave refraction offset (it warped the bed like a heat haze; removed at the user's request)
     const float2 dn = (n - ng).xy;
-    const float refr_scale = (tier >= 3u ? 0.040 : (tier == 2u ? 0.046 : 0.034)) * rt.y * saturate(path * 0.30);
-    float2 off = float2(dn.x, -dn.y) * refr_scale;
-    int2 q = clamp(int2(round(float2(px) + off)), int2(0, 0), int2(rt.xy) - 1);
-    if (water_scene_z(q) < zs * 0.985) q = px;
-    const float2 uv_q = (float2(q) + 0.5) / rt.xy;
-    float3 bed = dsttex.SampleLevel(s_cc, uv_q, 0).rgb;
-    if (tier >= 2u) {
-        // dispersion: red and blue see the bed a little further along the refraction
-        int2 qr = clamp(int2(round(float2(px) + off * 1.10)), int2(0, 0), int2(rt.xy) - 1);
-        int2 qb = clamp(int2(round(float2(px) + off * 0.90)), int2(0, 0), int2(rt.xy) - 1);
-        if (water_scene_z(qr) < zs * 0.985) qr = q;
-        if (water_scene_z(qb) < zs * 0.985) qb = q;
-        bed = float3(dsttex.Load(int3(qr, 0)).r, bed.g, dsttex.Load(int3(qb, 0)).b);
-    }
+    float3 bed = under;
     if (rt_on) {
         const float4 rr = mat_he.Load(int3(px, 0));      // ray-traced refraction: the shaded bed seen through the surface, a = hit
         if (rr.a > 0.5) bed = rr.rgb;
@@ -2559,7 +2544,9 @@ float4 PSWaterResolve(float4 pos : SV_Position) : SV_Target0 {
         const float cl = water_noise(cp * 1.7 + time * 0.015) * 0.65 + water_noise(cp * 4.1 - time * 0.03) * 0.35;
         sky *= 0.78 + 0.5 * smoothstep(0.25, 0.8, cl);
     }
-    const float4 ssr = water_ssr(P + n * 0.05, R, tier >= 3u ? 28u : (tier == 2u ? 20u : 12u), tier >= 2u);
+    // the mirror ray follows the broad surface, not every ripple: per-pixel ripple rays hit and miss from frame to frame (flicker)
+    const float3 Rs = reflect(-V, normalize(lerp(ng, n, 0.30)));
+    const float4 ssr = water_ssr(P + ng * 0.05, Rs, tier >= 3u ? 28u : (tier == 2u ? 20u : 12u), true);
     float3 refl = lerp(sky, ssr.rgb, ssr.a);
     if (rt_on) {
         const float4 rr = mat_rm.Load(int3(px, 0));      // ray-traced reflection: shaded hit, a = 1 hit

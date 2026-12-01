@@ -3,6 +3,7 @@
 #include "scene_capture.h"
 #include "scene_geometry.h"
 #include "gore_motion.h"
+#include "gore_ground.h"
 
 #include <algorithm>
 #include <cmath>
@@ -175,8 +176,10 @@ void GoreState::reserve_default() {
     bursts.reserve(64);
 }
 
-void GoreTracker::add_limb_bleed(std::span<const LimbBleed> bleed, GoreState& out) {
-    if (level_ == GoreLevel::kOff) return;
+void GoreTracker::add_limb_bleed(std::span<const LimbBleed> bleed, GoreState& out, const GuestRam& ram) {
+    if (level_ == GoreLevel::kOff || bleed.empty()) return;
+    const size_t pools_start = state_.pools.size(), fragments_start = state_.fragments.size(),
+                 drops_start = state_.drops.size();
     for (const LimbBleed& b : bleed) {
         const GoreProfile& base = gore_profile(b.kind);
         GoreProfile p = base;
@@ -208,7 +211,6 @@ void GoreTracker::add_limb_bleed(std::span<const LimbBleed> bleed, GoreState& ou
             pool.seed = random_next(random);
             pool.material = p.material;
             state_.pools.push_back(pool);
-            out.pools.push_back(pool);
         };
         if (dry) {
             // splinters, grit or ice shards knocked off where the piece hits the floor, and a faint dust patch
@@ -239,7 +241,6 @@ void GoreTracker::add_limb_bleed(std::span<const LimbBleed> bleed, GoreState& ou
                 chip.material = p.material;
                 chip.flight = gore_fragment_path(chip).total;
                 state_.fragments.push_back(chip);
-                out.fragments.push_back(chip);
             }
             rest_pool(0.34f, 0.75f, 0.45f);
             continue;
@@ -256,7 +257,6 @@ void GoreTracker::add_limb_bleed(std::span<const LimbBleed> bleed, GoreState& ou
             drop.seed = random_next(random);
             drop.material = p.material;
             state_.drops.push_back(drop);
-            out.drops.push_back(drop);
         };
         // a trail of drops shed along the arc, thrown off the tumbling piece
         unsigned trail = amount_for(2u, level_);
@@ -295,6 +295,11 @@ void GoreTracker::add_limb_bleed(std::span<const LimbBleed> bleed, GoreState& ou
         // and a pool that seeps out under the piece where it lies (a small dark crust for a cauterised wound)
         rest_pool(cauterised ? 0.55f : 0.76f, cauterised ? 0.6f : 1.0f, 1.6f);
     }
+    // the pieces' blood lands on the real floor too; the capture's copy gets the grounded remains
+    ground_new(ram, pools_start, state_.marks.size(), fragments_start, drops_start);
+    out.pools.insert(out.pools.end(), state_.pools.begin() + pools_start, state_.pools.end());
+    out.fragments.insert(out.fragments.end(), state_.fragments.begin() + fragments_start, state_.fragments.end());
+    out.drops.insert(out.drops.end(), state_.drops.begin() + drops_start, state_.drops.end());
 }
 
 bool gore_dismembers(uint32_t enemy_kind) {
@@ -424,6 +429,11 @@ void GoreTracker::observe(const GuestRam& ram, const FrameState& frame, GoreStat
         have_level_ = true;
     }
     move_carried(ram);
+    const GroundProbe ground(ram);
+    ground_ = &ground;
+    struct Release { const GroundProbe*& p; ~Release() { p = nullptr; } } release{ground_};
+    const size_t pools_start = state_.pools.size(), marks_start = state_.marks.size(),
+                 fragments_start = state_.fragments.size(), drops_start = state_.drops.size();
 
     state_.actor_nodes = {};
     state_.departing_parts.clear();
@@ -616,6 +626,12 @@ void GoreTracker::observe(const GuestRam& ram, const FrameState& frame, GoreStat
         std::copy_n(poses[i].parts.begin(), poses[i].count, previous.pose.parts.begin());
     }
     observe_bosses(ram, frame);
+    ground_new(ram, pools_start, marks_start, fragments_start, drops_start);
+    // Remains that fell out of the world are gone once they are far below it.
+    std::erase_if(state_.fragments, [&](const GoreFragment& f) {
+        return f.fall && frame.game_time - f.born > gore_fragment_path(f).contact;
+    });
+    std::erase_if(state_.drops, [&](const GoreDrop& d) { return d.fall && frame.game_time - d.born > d.flight; });
     observe_landings(frame);
     std::sort(state_.departing_parts.begin(), state_.departing_parts.end());
     auto cap = [](auto& entries, size_t maximum) {
@@ -638,47 +654,116 @@ void GoreTracker::observe(const GuestRam& ram, const FrameState& frame, GoreStat
     out = state_;
 }
 
-// World matrix of a guest node: its local matrices concatenated up through the parents (scene_capture's rule).
-static bool node_world(const GuestRam& ram, uint32_t node, Mat34& out) {
-    std::array<uint32_t, 24> chain{};
-    unsigned n = 0;
-    for (; node && n < chain.size(); node = ram.u32(node + 0x18u)) {
-        if (!ram.ok(node, 0x70u)) return false;
-        chain[n++] = node;
+// Gore lifts above the floor (keep them clear of the surface without visibly hovering).
+constexpr float kFragmentLift = 0.012f, kDropLift = 0.024f, kPoolLift = 0.018f, kMarkLift = 0.025f;
+
+// A gib lands on the floor under where its arc comes down; hops and a slide that would take it over an edge or
+// onto another level stop where it lands. Over a pit it falls out of the world.
+static void ground_fragment(const GroundProbe& ground, GoreFragment& f) {
+    if (f.fall) return;
+    GroundHit hit;
+    const Ground g = ground_arc(ground, f.origin, f.velocity, f.origin[1] + 0.5f, [&](float floor) {
+        GoreFragment probe = f;
+        probe.floor_y = floor + kFragmentLift;
+        return gore_fragment_path(probe).contact;
+    }, hit);
+    if (g == Ground::kUnknown) return;
+    if (g == Ground::kVoid) {
+        f.fall = true;
+        f.carrier = 0;
+        f.floor_y = f.origin[1] - kGroundFallDepth;
+        f.flight = gore_fragment_path(f).total;
+        return;
     }
-    if (node) return false;
-    out = {1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0};
-    while (n) {
-        const uint32_t at = chain[--n];
-        Mat34 local;
-        for (unsigned k = 0; k < 12; ++k) local[k] = ram.f32(at + 0x3Cu + 4u * k);
-        if (ram.u32(at + 4u) & 8u) {
-            const float scale[3] = {ram.f32(at + 0x30u), ram.f32(at + 0x34u), ram.f32(at + 0x38u)};
-            out = mat_concat_scaled(out, local, scale);
-        } else {
-            out = mat_concat(out, local);
+    f.floor_y = hit.y + kFragmentLift;
+    if (hit.carrier) f.carrier = hit.carrier;
+    GoreFragmentPath path = gore_fragment_path(f);
+    const auto stop = gore_fragment_pose(f, path, path.total).position;
+    GroundHit rest;
+    if (ground.probe(stop[0], stop[2], hit.y + 0.6f, rest) != Ground::kHit || std::fabs(rest.y - hit.y) > 0.35f) {
+        f.bounce = 0.0f;
+        path = gore_fragment_path(f);
+    }
+    f.flight = path.total;
+}
+
+static void ground_drop(const GroundProbe& ground, GoreDrop& d) {
+    if (d.fall) return;
+    GroundHit hit;
+    const Ground g = ground_arc(ground, d.origin, d.velocity, d.origin[1] + 0.5f, [&](float floor) {
+        GoreDrop probe = d;
+        probe.floor_y = floor + kDropLift;
+        return gore_drop_flight(probe);
+    }, hit);
+    if (g == Ground::kUnknown) return;
+    if (g == Ground::kVoid) {
+        d.fall = true;
+        d.carrier = 0;
+        d.floor_y = d.origin[1] - kGroundFallDepth;
+    } else {
+        d.floor_y = hit.y + kDropLift;
+        if (hit.carrier) d.carrier = hit.carrier;
+    }
+    d.flight = gore_drop_flight(d);
+}
+
+// A pool lies on the floor under its centre (none over a pit); one hanging over an edge or a step shrinks until its
+// rim lies on the same floor. False: nothing under it.
+static bool ground_pool(const GroundProbe& ground, GorePool& p, float lift) {
+    GroundHit hit;
+    const Ground g = ground.probe(p.center[0], p.center[2], p.center[1] + 1.5f, hit);
+    if (g == Ground::kUnknown) return true;
+    if (g == Ground::kVoid) return false;
+    p.center[1] = hit.y + lift;
+    if (hit.carrier) p.carrier = hit.carrier;
+    // the rim as the renderer draws it (scene_renderer draw_pool: z axis squeezed by 0.86, wobble up to 1.08)
+    const float ca = std::cos(p.angle), sa = std::sin(p.angle);
+    for (unsigned tries = 0; tries < 4; ++tries) {
+        const float rx = p.radius_x * 0.9f, rz = p.radius_z * 0.9f * 0.86f;
+        const float rim[4][2] = {{ca * rx, sa * rx}, {-ca * rx, -sa * rx}, {-sa * rz, ca * rz}, {sa * rz, -ca * rz}};
+        bool flat = true;
+        for (const auto& q : rim) {
+            GroundHit edge;
+            if (ground.probe(p.center[0] + q[0], p.center[2] + q[1], hit.y + 0.6f, edge) != Ground::kHit ||
+                std::fabs(edge.y - hit.y) > 0.3f) { flat = false; break; }
         }
+        if (flat) break;
+        p.radius_x *= 0.65f;
+        p.radius_z *= 0.65f;
     }
-    for (float v : out) if (!std::isfinite(v)) return false;
     return true;
 }
 
-// General affine inverse (carriers may be scaled); false when singular.
-static bool affine_inverse(const Mat34& m, Mat34& o) {
-    const float a = m[0], b = m[3], c = m[6], d = m[1], e = m[4], f = m[7], g = m[2], h = m[5], i = m[8];
-    const float A = e * i - f * h, B = f * g - d * i, C = d * h - e * g;
-    const float det = a * A + b * B + c * C;
-    if (!(std::fabs(det) > 1.0e-8f)) return false;
-    const float r = 1.0f / det;
-    // row-major inverse entries inv[row][col], stored column-major like Mat34
-    const float inv[3][3] = {{A * r, (c * h - b * i) * r, (b * f - c * e) * r},
-                             {B * r, (a * i - c * g) * r, (c * d - a * f) * r},
-                             {C * r, (b * g - a * h) * r, (a * e - b * d) * r}};
-    for (unsigned col = 0; col < 3; ++col)
-        for (unsigned row = 0; row < 3; ++row) o[3 * col + row] = inv[row][col];
-    for (unsigned row = 0; row < 3; ++row)
-        o[9 + row] = -(inv[row][0] * m[9] + inv[row][1] * m[10] + inv[row][2] * m[11]);
-    return true;
+void GoreTracker::add_carrier(const GuestRam& ram, uint32_t node) {
+    if (!node || std::any_of(carriers_.begin(), carriers_.end(), [&](const Carrier& c) { return c.node == node; })) return;
+    Carrier c{node, {}};
+    if (node_world(ram, node, c.world)) carriers_.push_back(c);
+}
+
+void GoreTracker::ground_new(const GuestRam& ram, size_t pools, size_t marks, size_t fragments, size_t drops) {
+    const GroundProbe local(ram);
+    const GroundProbe& ground = ground_ ? *ground_ : local;
+    if (!ground.valid()) return;
+    auto settle = [&](std::vector<GorePool>& list, size_t from, float lift) {
+        if (from > list.size()) return;
+        size_t keep = from;
+        for (size_t i = from; i < list.size(); ++i)
+            if (ground_pool(ground, list[i], lift)) {
+                if (keep != i) list[keep] = list[i];
+                add_carrier(ram, list[keep++].carrier);
+            }
+        list.resize(keep);
+    };
+    settle(state_.pools, pools, kPoolLift);
+    settle(state_.marks, marks, kMarkLift);
+    for (size_t i = fragments; i < state_.fragments.size(); ++i) {
+        ground_fragment(ground, state_.fragments[i]);
+        add_carrier(ram, state_.fragments[i].carrier);
+    }
+    for (size_t i = drops; i < state_.drops.size(); ++i) {
+        ground_drop(ground, state_.drops[i]);
+        add_carrier(ram, state_.drops[i].carrier);
+    }
 }
 
 // Remains left on a moving carrier (the Sky boat deck) ride with it: each carrier's motion since the previous
@@ -739,12 +824,8 @@ void GoreTracker::move_carried(const GuestRam& ram) {
 void GoreTracker::tag_carried(const GuestRam& ram, uint32_t carrier, size_t pools, size_t marks, size_t fragments, size_t drops) {
     if (!carrier || (pools == state_.pools.size() && marks == state_.marks.size() &&
                      fragments == state_.fragments.size() && drops == state_.drops.size())) return;
-    const bool known = std::any_of(carriers_.begin(), carriers_.end(), [&](const Carrier& c) { return c.node == carrier; });
-    if (!known) {
-        Carrier c{carrier, {}};
-        if (!node_world(ram, carrier, c.world)) return;
-        carriers_.push_back(c);
-    }
+    add_carrier(ram, carrier);
+    if (std::none_of(carriers_.begin(), carriers_.end(), [&](const Carrier& c) { return c.node == carrier; })) return;
     for (size_t i = pools; i < state_.pools.size(); ++i) state_.pools[i].carrier = carrier;
     for (size_t i = marks; i < state_.marks.size(); ++i) state_.marks[i].carrier = carrier;
     for (size_t i = fragments; i < state_.fragments.size(); ++i) state_.fragments[i].carrier = carrier;
@@ -995,7 +1076,7 @@ void GoreTracker::observe_landings(const FrameState& frame) {
     const float lag = now - previous;
     const float from = previous - lag, to = previous;
     for (const GoreFragment& f : state_.fragments) {
-        if (f.born > to || f.born + f.flight + 0.01f < from) continue;
+        if (f.fall || f.born > to || f.born + f.flight + 0.01f < from) continue;
         const GoreFragmentPath path = gore_fragment_path(f);
         float contact = f.born + path.contact;
         for (unsigned hop = 0; hop <= kGoreMaxHops; ++hop) {
@@ -1444,9 +1525,11 @@ void GoreTracker::spawn_death(const GuestRam& ram, const FrameState& frame, unsi
         fragment.seed = random_next(random);
         fragment.shape = shape_for_enemy(kind, base.material);
         fragment.material = p.material;
+        if (ground_) ground_fragment(*ground_, fragment);
         const GoreFragmentPath path = gore_fragment_path(fragment);
         fragment.flight = path.total;
         state_.fragments.push_back(fragment);
+        const float landing_floor = fragment.floor_y - kFragmentLift;
 
         if (drip && i % 3 == 0) {
             // Meaty chunks trail blood through the air.
@@ -1471,10 +1554,11 @@ void GoreTracker::spawn_death(const GuestRam& ram, const FrameState& frame, unsi
         const float slid = std::hypot(stop[0] - land[0], stop[2] - land[2]);
         const GoreMaterial m = p.material;
         const bool slime = m == GoreMaterial::kIchor || m == GoreMaterial::kAcid;
+        if (fragment.fall) continue;   // gone over the edge: no landing marks
         if (drip && !slime && (i % 7 == 0 || (slid > fragment.radius * 1.2f && smears < 10u))) {
             // a wet smear that grows as the chunk slides, from where it landed to where it stops
             GorePool smear;
-            smear.center[0] = (land[0] + stop[0]) * 0.5f; smear.center[1] = pos[1] + 0.02f; smear.center[2] = (land[2] + stop[2]) * 0.5f;
+            smear.center[0] = (land[0] + stop[0]) * 0.5f; smear.center[1] = landing_floor + 0.02f; smear.center[2] = (land[2] + stop[2]) * 0.5f;
             smear.radius_x = slid * 0.5f + fragment.radius * 1.6f;
             smear.radius_z = fragment.radius * 1.15f;
             smear.angle = slid > 1e-3f ? std::atan2(stop[2] - land[2], stop[0] - land[0])
@@ -1489,7 +1573,7 @@ void GoreTracker::spawn_death(const GuestRam& ram, const FrameState& frame, unsi
             ++smears;
         } else if (drip && slime && splats < 10u) {
             GorePool splat;
-            splat.center[0] = land[0]; splat.center[1] = pos[1] + 0.02f; splat.center[2] = land[2];
+            splat.center[0] = land[0]; splat.center[1] = landing_floor + 0.02f; splat.center[2] = land[2];
             splat.radius_x = fragment.radius * (2.2f + random_unit(random) * 0.8f);
             splat.radius_z = splat.radius_x * (0.75f + random_unit(random) * 0.2f);
             splat.angle = random_unit(random) * 2.0f * kPi;
@@ -1507,7 +1591,7 @@ void GoreTracker::spawn_death(const GuestRam& ram, const FrameState& frame, unsi
         if (hard && dust < 6u && (i % 2 == 0 || fragment.radius > 0.25f * scale)) {
             GoreBurst puff;
             puff.kind = kGoreHitPuff;
-            puff.origin[0] = land[0]; puff.origin[1] = pos[1] + fragment.radius * 0.8f; puff.origin[2] = land[2];
+            puff.origin[0] = land[0]; puff.origin[1] = landing_floor + fragment.radius * 0.8f; puff.origin[2] = land[2];
             const float h = std::hypot(fragment.velocity[0], fragment.velocity[2]);
             if (h > 1e-3f) { puff.dir[0] = fragment.velocity[0] / h; puff.dir[2] = fragment.velocity[2] / h; }
             puff.radius = std::clamp(fragment.radius * 4.0f, 0.35f, 2.0f);

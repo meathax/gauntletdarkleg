@@ -23,6 +23,9 @@ constexpr uint16_t OUTPUT_EMPTY=0x400,INPUT_EMPTY=0x800;
 constexpr unsigned run_ahead_min_cap=64,run_ahead_max_cap=16384;
 constexpr uint64_t run_ahead_low_water=256,run_ahead_max_depth=1u<<17,run_ahead_holdoff=256;
 constexpr uint64_t boot_clone_limit=4000000;   // DSP cycles (0.25 s)
+// Read once: the stem verify check sits on the per-sync path, and getenv scans
+// the whole environment (it was 68% of sim-thread time).
+const bool stem_verify_clone=std::getenv("GDL_STEM_VERIFY_CLONE")!=nullptr;
 uint64_t checked_add(uint64_t a,uint64_t b){
     if(b>UINT64_MAX-a)throw std::overflow_error("DCS2 cycle counter overflow");
     return a+b;
@@ -118,7 +121,7 @@ void Dcs2::apply_roles(){
         for(const StemRole role:pending_roles_){
             auto shadow=std::make_unique<Dcs2>(boot_rom_.data(),boot_rom_bytes);
             {StateArchive in(image);shadow->state(in);in.finish();}
-            if(std::getenv("GDL_STEM_VERIFY_CLONE")){
+            if(stem_verify_clone){
                 std::vector<uint8_t> again;{StateArchive out2(again);shadow->state(out2);}
                 size_t at=0;while(at<again.size()&&at<image.size()&&again[at]==image[at])++at;
                 std::fprintf(stderr,"DCS stems: clone check: %zu / %zu bytes, first difference at %zu\n",again.size(),image.size(),at);
@@ -166,7 +169,7 @@ bool Dcs2::outer_exit(){
         if(!shadow->error_.empty()){std::fprintf(stderr,"DCS stems: shadow error: %s\n",shadow->error_.c_str());lost=true;}
         else if(shadow->pending_words_.size()>4096){std::fprintf(stderr,"DCS stems: a shadow stopped taking command words\n");lost=true;}
     }
-    if(verify_calls_<12&&std::getenv("GDL_STEM_VERIFY_CLONE")){
+    if(verify_calls_<12&&stem_verify_clone){
         ++verify_calls_;
         for(auto& shadow:shadows_)std::fprintf(stderr,"  verify call %u: primary pc %u cycles %llu debt %u ahead %llu | shadow pc %u cycles %llu debt %u ahead %llu, journal %zu, pcm blocks primary %zu shadow %zu\n",
             verify_calls_,unsigned(cpu_.pc()),(unsigned long long)cycles_,cycle_debt_,(unsigned long long)ahead_,unsigned(shadow->cpu_.pc()),(unsigned long long)shadow->cycles_,shadow->cycle_debt_,(unsigned long long)shadow->ahead_,journal_.size(),primary_blocks_.size(),shadow->shadow_blocks_.size());
@@ -210,6 +213,10 @@ bool Dcs2::outer_exit(){
     return true;
 }
 Dcs2::Dcs2(const uint8_t* rom,size_t length):dram_(dram_words),cpu_(*this){
+    fetch_view_={program_.data(),uint32_t(program_.size()),sram_.data(),uint32_t(sram_.size()),&sram_enabled_};
+    cpu_.set_fetch_view(&fetch_view_);
+    data_view_={fast_read_.data(),fast_write_.data(),&spec_log_,&spec_undo_};
+    cpu_.set_data_view(&data_view_);
     if(!rom||length!=boot_rom_bytes)
         throw std::invalid_argument("DCS2 requires exactly 32768 bytes of original vegassio.bin boot ROM");
     // Pages not marked as boot streams may contain data, so validate only the
@@ -354,7 +361,52 @@ void Dcs2::consume_fifo(){
 void Dcs2::update_bank_pointers(){
     if(!(sdrc_[0]&0x800))return;
     if((sdrc_[0]&0x20)&&(sdrc_[0]&3)!=3)rom_page_=((sdrc_[0]>>7)&7)*4096;
-    if(sdrc_[1]&3)dram_page_=(sdrc_[2]&0x7ff)*1024;
+    if(sdrc_[1]&3){
+        const uint32_t page=(sdrc_[2]&0x7ff)*1024;
+        if(page!=dram_page_){dram_page_=page;refresh_dram_view();}
+    }
+}
+uint16_t* Dcs2::fast_pointer(const Map& map,unsigned address)noexcept{
+    // Mirrors read_data/write_data after the polling-word check: a mapped
+    // SRAM/DRAM word (bounds as .at() would check), else unmapped IRAM.
+    // ROM maps and everything else keep the virtual path.
+    switch(map.kind){
+    case Mapping::Sram:return map.offset<sram_.size()?&sram_[map.offset]:nullptr;
+    case Mapping::Dram:{const size_t index=size_t(dram_page_)+map.offset;return index<dram_.size()?&dram_[index]:nullptr;}
+    case Mapping::Rom:return nullptr;
+    case Mapping::Unmapped:break;
+    }
+    return address>=0x3800&&address<0x3a00?&iram_[address-0x3800]:nullptr;
+}
+void Dcs2::rebuild_data_view()noexcept{
+    dram_runs_.clear();
+    for(unsigned address=0;address<0x4000;++address){
+        fast_read_[address]=fast_pointer(read_map_[address],address);
+        fast_write_[address]=fast_pointer(write_map_[address],address);
+        // Record DRAM maps as runs of consecutive addresses and offsets so a
+        // page switch rewrites them with one tight loop per run.
+        for(unsigned table=0;table<2;++table){
+            const Map& map=(table?write_map_:read_map_)[address];
+            if(map.kind!=Mapping::Dram)continue;
+            DramRun* last=nullptr;
+            for(auto& run:dram_runs_)if(run.table==table&&run.start+run.count==address&&run.offset+run.count==map.offset)last=&run;
+            if(last)++last->count;else dram_runs_.push_back({uint16_t(address),map.offset,1,uint8_t(table)});
+        }
+    }
+    // The installed polling handler wins over every map and charges cycles.
+    fast_read_[0xb5d]=fast_write_[0xb5d]=nullptr;
+}
+void Dcs2::refresh_dram_view()noexcept{
+    for(const auto& run:dram_runs_){
+        uint16_t** table=(run.table?fast_write_:fast_read_).data()+run.start;
+        const size_t first=size_t(dram_page_)+run.offset;
+        if(first+run.count<=dram_.size()){
+            uint16_t* word=dram_.data()+first;
+            for(unsigned i=0;i<run.count;++i)table[i]=word+i;
+        }else for(unsigned i=0;i<run.count;++i)
+            table[i]=first+i<dram_.size()?dram_.data()+first+i:nullptr;
+    }
+    fast_read_[0xb5d]=fast_write_[0xb5d]=nullptr;
 }
 void Dcs2::remap(){
     invalidate_quiet_prefixes();
@@ -380,6 +432,7 @@ void Dcs2::remap(){
         for(unsigned i=0;i<1024;++i)read_map_[start+i]=write_map_[start+i]={Mapping::Dram,uint16_t(i)};
     }
     update_bank_pointers();
+    rebuild_data_view();
 }
 uint16_t Dcs2::mapped_read(const Map& map)const{
     switch(map.kind){
@@ -933,14 +986,28 @@ void Dcs2::speculate(){
         ~Guard(){board.spec_guard_=board.spec_log_=false;}
     } guard(*this);
     uint64_t done=0;
+    // The interpreter runs the plan/admit/execute loop itself (one call per
+    // batch); the polling-loop fold and every stop's statistics stay here.
+    Adsp2104::SpecGate gate;
+    gate.fast_read=fast_read_.data();gate.fast_write=fast_write_.data();
+    gate.slow_private=[](void* board,uint16_t address,bool write){return static_cast<Dcs2*>(board)->private_data(address,write);};
+    gate.context=this;gate.poll_address=0xb5d;gate.program_guard=uint32_t(program_.size());
     while(done<budget){
-        uint16_t address=0;
-        const uint32_t opcode=peek_program(cpu_.pc());
-        const auto plan=cpu_.speculation_plan(opcode,address);
-        if(plan==Adsp2104::Plan::Unsafe){
+        uint32_t opcode=0;uint16_t address=0;
+        const uint64_t before=done;
+        Adsp2104::SpecStop stop;
+        try{stop=cpu_.run_planned(budget,gate,done,opcode,address);}
+        catch(...){stats_.ahead_instructions+=done-before;throw;}
+        stats_.ahead_instructions+=done-before;
+        if(stop==Adsp2104::SpecStop::Budget)break;
+        if(stop==Adsp2104::SpecStop::Unsafe){
             spec_blocked_=true;++stats_.stop_unsafe;++stats_.unsafe_opcode[(opcode>>16)&0xff];break;
         }
-        if(plan==Adsp2104::Plan::DataRead&&address==0xb5d){
+        if(stop==Adsp2104::SpecStop::Cycles){
+            ahead_+=done;
+            throw std::logic_error("DCS run-ahead instruction did not take exactly one cycle");
+        }
+        if(stop==Adsp2104::SpecStop::Poll){
             // The recognised polling loop touches only registers and the
             // board-private polling counter. Fold whole iterations with the
             // same proof and register effect as the lock-step path.
@@ -952,22 +1019,12 @@ void Dcs2::speculate(){
                 done+=iterations*period;continue;
             }
             if(limit){++stats_.stop_cap;break;} // out of budget, not blocked
+            // Not a foldable loop: the polling word is never private.
         }
-        if(plan==Adsp2104::Plan::ProgramWrite){
-            if(address<program_.size()){
-                spec_blocked_=true;++stats_.stop_unsafe;++stats_.unsafe_opcode[(opcode>>16)&0xff];break;
-            }
-        }else if(plan!=Adsp2104::Plan::Private&&!private_data(address,plan==Adsp2104::Plan::DataWrite)){
-            spec_blocked_=true;
-            ++stats_.stop_address[address>=0x400&&address<0x408?0:address>=0x480&&address<0x484?1:
-                address==0xb5d?2:address>=0x3fe0?3:4];
-            break;
-        }
-        if(cpu_.execute(1)!=1){
-            ahead_+=done;
-            throw std::logic_error("DCS run-ahead instruction did not take exactly one cycle");
-        }
-        ++done;++stats_.ahead_instructions;
+        spec_blocked_=true;
+        ++stats_.stop_address[address>=0x400&&address<0x408?0:address>=0x480&&address<0x484?1:
+            address==0xb5d?2:address>=0x3fe0?3:4];
+        break;
     }
     if(done>=budget)++stats_.stop_cap;
     ahead_+=done;stats_.ahead_cycles+=done;

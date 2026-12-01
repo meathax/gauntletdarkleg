@@ -53,6 +53,9 @@ bool is_input(const SDL_Event &event){
 }
 // Transition lengths in seconds (short on purpose: nothing waits on them).
 constexpr double kEnter=0.22,kLeave=0.16,kStartBlack=0.26,kLift=0.45,kExitBlack=0.28,kStaleReady=4.0;
+// Launch: black until the presenter shows the scene source (the wide picture) steadily, at most kBootWait after the
+// arcade is ready (no scene source: the 4:3 scanout), then a slow fade in.
+constexpr double kBootSettle=0.35,kBootWait=3.0,kBootLift=1.0;
 // Start Game lift: at most this long in black waiting for the new screen's picture.
 constexpr double kAwaitPicture=2.5;
 float smooth(float t){t=std::clamp(t,0.0f,1.0f);return t*t*(3.0f-2.0f*t);}
@@ -99,8 +102,20 @@ void FrontEnd::set_game_ready(bool ready){
     ready_=ready;
     // Black until the arcade shows its attract (start-up, Exit to Menu), then lift it.
     if(hold_black_&&ready_&&(seen_not_ready_||now-hold_since_>kStaleReady*slowmo())){
+        if(boot_gate_){
+            // The arcade scanout (4:3) is on screen first; the scene source's wide picture takes over a moment later.
+            namespace pic=gpu::picture;
+            const uint64_t b=pic::shown_b.load(std::memory_order_acquire);
+            if(boot_ready_at_<=0){boot_ready_at_=now;boot_b_=b;}
+            if(b!=boot_b_&&boot_b_seen_<=0)boot_b_seen_=now;
+            const bool wide=boot_b_seen_>0&&now-boot_b_seen_>=kBootSettle&&b>=boot_b_+3;
+            if(!wide&&now-boot_ready_at_<kBootWait)return;
+            boot_gate_=false;
+            std::printf("Front end: launch picture ready after %.0f ms (%s); fading in\n",(now-boot_ready_at_)*1000.0,wide?"wide scene":"no scene source");std::fflush(stdout);
+        }
+        const double lift=(boot_lift_pending_?kBootLift:kLift)*slowmo();boot_lift_pending_=false;
         hold_black_=false;
-        curtain_.start(1.0f,0.0f,now,kLift*slowmo());
+        curtain_.start(1.0f,0.0f,now,lift);
         enter_at_=now+0.12*slowmo();
         last_input_=last_draw_=now;
     }
@@ -145,6 +160,7 @@ void FrontEnd::hide(){
     hold_black_=false;screen_=FrontEndScreen::None;confirm_=false;starting_=false;
 }
 void FrontEnd::replay_enter(){enter_at_=now_seconds();}
+void FrontEnd::skip_launch_gate(){boot_gate_=false;boot_asleep_=false;boot_lift_pending_=false;hold_black_=false;curtain_.set(0.0f);ready_=true;visible_=1;enter_at_=last_input_=now_seconds();}
 // The title has no player-slot plaques: nothing reserves space beside the picture.
 FrontEnd::SlotArea FrontEnd::slot_area(float) const {return {};}
 bool FrontEnd::transition_active() const {
@@ -201,19 +217,20 @@ std::vector<FrontEnd::Item> FrontEnd::items() const {
     std::vector<Item> list;
     const FrontEndScreen which=active()?screen_:leaving_;
     if(which==FrontEndScreen::Title){
-        list.push_back({FrontEndAction::StartGame,"Start Game",""});
-        list.push_back({FrontEndAction::Multiplayer,"Multiplayer","LAN / Internet"});
+        // The single save (docs/save_game.md): Continue (the last hero played) left of New Game.
+        if(!continue_.empty())list.push_back({FrontEndAction::Continue,"Continue",continue_});
+        list.push_back({FrontEndAction::NewGame,"New Game",""});
+        list.push_back({FrontEndAction::LoadGame,"Load Game",""});
+        list.push_back({FrontEndAction::Multiplayer,"Multiplayer",""});
         list.push_back({FrontEndAction::Achievements,"Achievements",""});
         list.push_back({FrontEndAction::Options,"Options",""});
         list.push_back({FrontEndAction::Exit,"Exit",""});
     }else if(which==FrontEndScreen::Pause){
         list.push_back({FrontEndAction::Resume,"Resume",""});
-        if(in_play_)list.push_back(health_detail_.empty()?Item{FrontEndAction::BuyHealth,"Add Health","P"+std::to_string(player_+1)}
-                                                       :Item{FrontEndAction::BuyHealth,"Buy Health",health_detail_});
         list.push_back({FrontEndAction::Achievements,"Achievements",""});
         list.push_back({FrontEndAction::Options,"Options",""});
         list.push_back({FrontEndAction::ExitToMenu,"Exit to Menu",""});
-        list.push_back({FrontEndAction::Multiplayer,"Multiplayer party","Players / leave party"});
+        list.push_back({FrontEndAction::Multiplayer,"Multiplayer Party",""});
     }
     return list;
 }
@@ -226,7 +243,9 @@ int FrontEnd::start_item() const {
 std::string FrontEnd::selected_label() const {
     if(confirm_)return confirm_cursor_==0?"Exit to Menu (confirm)":"Keep Playing (confirm)";
     const auto list=items();
-    return cursor_>=0&&cursor_<int(list.size())?list[size_t(cursor_)].label:std::string();
+    if(cursor_<0||cursor_>=int(list.size()))return {};
+    const auto &item=list[size_t(cursor_)];
+    return item.action==FrontEndAction::Continue&&!item.detail.empty()?item.label+"  \xC2\xB7  "+item.detail:item.label;
 }
 void FrontEnd::move(int direction){
     if(confirm_){
@@ -297,6 +316,8 @@ void FrontEnd::choose(FrontEndAction action,uint32_t pad,bool from_pad){
         if(from_pad)join_pad(pad);else join_keyboard(0);
         return;
     }
+    if(action==FrontEndAction::Continue||action==FrontEndAction::NewGame||action==FrontEndAction::LoadGame)
+        chooser_pad_=from_pad?pad:0;
     if(action==FrontEndAction::Resume)play(UiSound::Back);
     else if(action!=FrontEndAction::None)play(UiSound::Select);
     pending_=action;
@@ -430,65 +451,132 @@ void FrontEnd::draw_screen(FrontEndScreen which,float ui_scale,float fade,float 
     const int bg_first=bg->VtxBuffer.Size,list_first=list->VtxBuffer.Size;
     std::vector<std::array<float,4>> rects,confirm_rects;
     if(title&&!confirm){
-        // A small local overlay only: attract remains unobscured everywhere
-        // else, without a duplicate logo, full-screen dimmer or bottom gradient.
+        // The title: the attract fly-over stays the picture; a shaded column on the left holds the logo and a
+        // vertical list in the game's lettering. Embers drift over everything; the items cascade in.
         const auto entries=items();
-        const float px=ui::size::kBody,row=std::round(36*s),pad=std::round(10*s);
-        const float prompt_h=std::round(18*s),gap=std::round(6*s),cx=display.x*0.5f;
-        std::vector<float> widths;
-        float total=0;
-        for(const auto &entry:entries){
-            const float w=ui::text_size(entry.label.c_str(),ui::Font::Semibold,px).x+std::round(24*s);
-            widths.push_back(w);total+=w;
+        const double clock=now_seconds();
+        const float age=float((clock-enter_at_)/slowmo());
+        {
+            const ImU32 ink=IM_COL32(5,3,4,232),mid=IM_COL32(5,3,4,150),clear=IM_COL32(5,3,4,0);
+            const float w0=std::round(display.x*0.30f),w1=std::round(display.x*0.54f);
+            bg->AddRectFilled(ImVec2(0,0),ImVec2(w0*0.5f,display.y),ink);
+            bg->AddRectFilledMultiColor(ImVec2(w0*0.5f,0),ImVec2(w0,display.y),ink,mid,mid,ink);
+            bg->AddRectFilledMultiColor(ImVec2(w0,0),ImVec2(w1,display.y),mid,clear,clear,mid);
+            const ImU32 floor=IM_COL32(0,0,0,150);
+            bg->AddRectFilledMultiColor(ImVec2(0,display.y*0.78f),display,clear,clear,floor,floor);
+            theme::atmosphere(bg,display,clock,0.85f);
         }
-        const float fit=std::min(1.0f,(display.x-4*pad)/std::max(1.0f,total));
-        for(auto &w:widths)w*=fit;
-        total*=fit;
+        const L::Frame f=L::make_frame(display,s,0,40);
+        const float left=std::round(f.safe.Min.x+display.x*0.02f);
+        const float col_w=std::round(std::min(display.x*0.38f,620.0f*s));
+        // ---- Logo: the game's own, pixel-exact, with a warm halo behind it; else the name in its lettering.
+        float y=std::round(f.safe.Min.y+display.y*0.04f);
+        {
+            const float max_h=std::round(display.y*0.30f);
+            const float logo_in=ease_out(std::clamp(age/0.6f,0.0f,1.0f));
+            const ImVec2 top(std::round(left+col_w*0.5f),y+std::round((1.0f-logo_in)*-10.0f*s));
+            const theme::Image logo=theme::image(theme::Art::Logo);
+            ImVec2 lmin,lmax;bool drawn=false;
+            const float halo=0.6f+0.4f*float(std::sin(clock*1.3));
+            const ImVec2 hc(top.x,top.y+max_h*0.5f);
+            for(int i=4;i>=1;--i)list->AddCircleFilled(hc,col_w*0.16f*float(i),IM_COL32(255,150,50,int(10*halo*logo_in)),48);
+            if(logo.valid&&theme::draw_logo_pixel_perfect(list,top,col_w,max_h,alpha(IM_COL32_WHITE,logo_in),&lmin,&lmax))drawn=true;
+            else if(logo.valid){
+                const float w=std::min(max_h*logo.width/logo.height,col_w),h=w*logo.height/logo.width;
+                lmin=ImVec2(top.x-w*0.5f,top.y);lmax=ImVec2(top.x+w*0.5f,top.y+h);
+                theme::draw_image(list,logo,lmin,lmax,alpha(IM_COL32_WHITE,logo_in));drawn=true;
+            }
+            if(drawn){L::item("body","logo",ImRect(lmin,lmax));y=lmax.y;}
+            else{
+                const float px=std::round(46*s);
+                const ImVec2 e=L::heading(list,"body","name",top.x,y,"Gauntlet Dark Legacy",px,col_w);
+                y+=e.y;
+            }
+            y+=std::round(30*s);
+            L::rule(list,left,left+col_w,y,0.55f*logo_in);
+            y+=std::round(26*s);
+        }
+        // ---- The choices: one column, the game's lettering, gold under the cursor.
+        const float item_px=std::round(30*s),item_h=std::round(50*s),text_x=left+std::round(40*s);
+        const float hero_px=ui::size::kLead;
+        // The focus band is as wide as the longest choice plus room for the gem, the same on every row.
+        float widest=0;
+        for(const auto &entry:entries){
+            float w=theme::title_font()->CalcTextSizeA(item_px,FLT_MAX,0,entry.label.c_str()).x;
+            if(!entry.detail.empty())w+=std::round(14*s)+ui::text_size(entry.detail.c_str(),ui::Font::Semibold,hero_px).x;
+            widest=std::max(widest,w);
+        }
+        const float band_w=std::min(col_w,text_x-left+widest+std::round(56*s));
+        const float list_top=y;
+        if(interactive){
+            highlight_+=(float(cursor_)-highlight_)*std::min(1.0f,ImGui::GetIO().DeltaTime*16.0f);
+            if(std::fabs(highlight_-float(cursor_))<0.01f)highlight_=float(cursor_);
+        }
+        const float list_h=float(entries.size())*item_h,status_h=status_.empty()?0.0f:std::round(30*s);
+        L::region("body",ImRect(ImVec2(left-std::round(8*s),f.safe.Min.y),ImVec2(left+col_w+std::round(8*s),list_top+list_h+status_h)));
+        {
+            const float hy=list_top+highlight_*item_h;
+            L::focus_bar(list,ImRect(ImVec2(left,hy+std::round(5*s)),ImVec2(left+band_w,hy+item_h-std::round(5*s))),s,1.0f);
+        }
+        ImFont *font=theme::title_font();
+        for(size_t i=0;i<entries.size();++i){
+            const float iy=list_top+float(i)*item_h;
+            const float k=ease_out(std::clamp((age-0.12f-0.055f*float(i))/0.42f,0.0f,1.0f));
+            const float dx=std::round((1.0f-k)*-36.0f*s);
+            rects.push_back({left,iy+slide,left+band_w,iy+item_h+slide});
+
+            const bool chosen=int(i)==cursor_;
+            const float nudge=chosen?std::round(8*s*ease_out(std::clamp(float(ImGui::GetTime()-moved_at_)/0.18f,0.0f,1.0f))):0.0f;
+            const std::string &label=entries[i].label;
+            const ImVec2 e=font->CalcTextSizeA(item_px,FLT_MAX,0,label.c_str());
+            const ImVec2 at(text_x+dx+nudge,std::round(iy+(item_h-e.y)*0.5f));
+            if(chosen){
+                const float gy=iy+item_h*0.5f;
+                theme::gem(list,ImVec2(left+std::round(20*s)+dx,gy),std::round(6*s),alpha(c.accent,k));
+                const int first=list->VtxBuffer.Size;
+                L::title(list,"body","item:"+label,at,label.c_str(),item_px,alpha(IM_COL32_WHITE,k),col_w-(at.x-left));
+                const int n=list->VtxBuffer.Size-first;
+                ImGui::ShadeVertsLinearColorGradientKeepAlpha(list,first+n/2,list->VtxBuffer.Size,ImVec2(0,at.y+e.y*0.2f),ImVec2(0,at.y+e.y*0.95f),
+                                                              IM_COL32(255,238,190,255),IM_COL32(226,160,62,255));
+            }else{
+                L::title(list,"body","item:"+label,at,label.c_str(),item_px,alpha(IM_COL32(222,208,186,255),0.78f*k),col_w-(at.x-left));
+            }
+            // Continue: the hero's name beside it, quietly.
+            if(!entries[i].detail.empty()){
+                const ImVec2 de=ui::text_size(entries[i].detail.c_str(),ui::Font::Semibold,hero_px);
+                const float dxp=at.x+e.x+std::round(14*s),room=left+col_w-dxp-std::round(10*s);
+                if(room>de.x*0.5f)L::text(list,"body","detail:"+label,ImVec2(dxp,std::round(iy+(item_h-de.y)*0.5f+e.y*0.08f)),entries[i].detail,ui::Font::Semibold,hero_px,
+                                          alpha(chosen?c.accent:c.tertiary,k),room);
+            }
+        }
+        if(!status_.empty())L::text(list,"body","detail",ImVec2(text_x,list_top+list_h+std::round(8*s)),status_,ui::Font::Regular,ui::size::kBody,alpha(c.secondary,1.0f),col_w-(text_x-left));
+        // ---- Prompts: bottom left, under the column.
         L::Device d=gamepad_last_?(pad_style_==1?L::Device::PlayStation:pad_style_==2?L::Device::Nintendo:L::Device::Xbox):L::Device::Keyboard;
         L::forced_device(d);
         const std::vector<L::Prompt> prompts{{theme::Prompt::Confirm,-1,"Enter",nullptr,"Select"},{theme::Prompt::Back,-1,"Esc",nullptr,"Exit"}};
-        const float prompt_w=L::prompts(nullptr,ImVec2(),prompt_h,display.x-4*pad,prompts,d);
-        const float panel_w=std::max(total,prompt_w)+2*pad;
-        const float status_h=status_.empty()?0.0f:std::round(24*s);
-        // Keep the panel above the credit counter in the arcade picture.
-        const float bottom=std::round(display.y*0.88f);
-        const float top=bottom-(row+prompt_h+gap+2*pad+status_h);
-        const ImVec2 a(std::round(cx-panel_w*0.5f),top),b(std::round(cx+panel_w*0.5f),bottom);
-        list->AddRectFilled(a,b,IM_COL32(12,10,16,195),6*s);
-        list->AddRect(a,b,alpha(c.accent,0.45f*in),6*s,std::max(1.0f,s));
-        const float y=top+pad;
-        L::region("body",ImRect(ImVec2(a.x,y),ImVec2(b.x,y+row+status_h)));
-        L::region("footer",ImRect(ImVec2(a.x,y+row+status_h+gap),ImVec2(b.x,bottom-pad)));
-        float x=cx-total*0.5f;
-        for(size_t i=0;i<entries.size();++i){
-            const float w=widths[i];
-            rects.push_back({x,y+slide,x+w,y+row+slide});
-            if(int(i)==cursor_)L::focus_bar(list,ImRect(ImVec2(x,y),ImVec2(x+w,y+row)),s,in);
-            const ImVec2 extent=ui::text_size(entries[i].label.c_str(),ui::Font::Semibold,px);
-            L::text(list,"body","item:"+entries[i].label,ImVec2(x+std::max(0.0f,(w-extent.x)*0.5f),y+std::round((row-extent.y)*0.5f)),entries[i].label,ui::Font::Semibold,px,alpha(int(i)==cursor_?c.accent:c.text,in),w);
-            x+=w;
-        }
-        if(!status_.empty())L::text(list,"body","detail",ImVec2(a.x+pad,y+row),status_,ui::Font::Regular,px,alpha(c.secondary,in),panel_w-2*pad);
-        L::prompts(list,ImVec2(std::round(cx-prompt_w*0.5f),y+row+status_h+gap),prompt_h,panel_w-2*pad,prompts,d);
-        // Online note: a small pill above the bar, fading with it (fade_vertices) and with the counts.
+        const float ph=std::round(22*s);
+        const ImRect foot(ImVec2(left,f.footer.Min.y),ImVec2(left+col_w,f.footer.Max.y));
+        L::region("footer",foot);
+        L::prompts(list,ImVec2(text_x,foot.Min.y+std::round((foot.GetHeight()-ph)*0.5f)),ph,foot.Max.x-text_x,prompts,d);
+        // ---- Online note: a small pill at the bottom right, fading with the counts.
         if(interactive)presence_alpha_=std::clamp(presence_alpha_+(presence_.shown?1.0f:-1.0f)*std::min(ImGui::GetIO().DeltaTime,0.1f)/0.35f,0.0f,1.0f);
         if(presence_.shown){presence_note_=online_presence_text(presence_);presence_live_=presence_.joinable_games>0;}
         const std::string &note=presence_note_; // kept while the pill fades out
         if(presence_alpha_>0.0f&&!note.empty()){
-            const float npx=ui::size::kDetail,nh=std::round(24*s),dot=std::round(3.5f*s),npad=std::round(10*s);
+            const float npx=ui::size::kDetail,nh=std::round(26*s),dot=std::round(3.5f*s),npad=std::round(12*s);
             const ImVec2 e=ui::text_size(note.c_str(),ui::Font::Semibold,npx);
-            const float nw=std::min(display.x-4*pad,e.x+npad*2+dot*2+std::round(8*s));
-            const ImVec2 na(std::round(cx-nw*0.5f),top-nh-std::round(8*s)),nb(na.x+nw,na.y+nh);
+            const float nw=std::min(display.x*0.4f,e.x+npad*2+dot*2+std::round(8*s));
+            const ImVec2 nb(std::round(f.safe.Max.x),std::round(foot.Min.y+(foot.GetHeight()+nh)*0.5f)),na(nb.x-nw,nb.y-nh);
             const float k=presence_alpha_;
-            list->AddRectFilled(na,nb,IM_COL32(12,10,16,int(170*k)),nh*0.5f);
-            list->AddRect(na,nb,alpha(c.accent,0.25f*k),nh*0.5f,std::max(1.0f,s));
-            // Live dot: green and breathing while there is a game to join, quiet otherwise.
+            L::region("status",ImRect(na,nb));
+            list->AddRectFilled(na,nb,IM_COL32(10,7,8,int(200*k)),nh*0.5f);
+            list->AddRect(na,nb,alpha(c.accent,0.30f*k),nh*0.5f,std::max(1.0f,s));
             const bool live=presence_live_;
-            const float breath=live?0.55f+0.45f*float(std::sin(now_seconds()*3.2)*0.5+0.5):0.6f;
+            const float breath=live?0.55f+0.45f*float(std::sin(clock*3.2)*0.5+0.5):0.6f;
             const ImVec2 dc(na.x+npad+dot,na.y+nh*0.5f);
             if(live)list->AddCircleFilled(dc,dot*2.2f,alpha(c.success,0.22f*breath*k));
             list->AddCircleFilled(dc,dot,alpha(live?c.success:c.tertiary,breath*k));
-            L::text(list,"body","online",ImVec2(dc.x+dot+std::round(8*s),na.y+std::round((nh-e.y)*0.5f)),note,ui::Font::Semibold,npx,
+            L::text(list,"status","online",ImVec2(dc.x+dot+std::round(8*s),na.y+std::round((nh-e.y)*0.5f)),note,ui::Font::Semibold,npx,
                     alpha(live?c.text:c.secondary,k),nb.x-(dc.x+dot+std::round(8*s))-npad);
         }
     }else{
@@ -501,6 +589,7 @@ void FrontEnd::draw_screen(FrontEndScreen which,float ui_scale,float fade,float 
         const ImU32 side=IM_COL32(0,0,0,int(110*in));
         bg->AddRectFilledMultiColor(ImVec2(0,0),ImVec2(display.x*0.22f,display.y),side,clear,clear,side);
         bg->AddRectFilledMultiColor(ImVec2(display.x*0.78f,0),display,clear,side,side,clear);
+        theme::atmosphere(bg,display,now_seconds(),0.6f);
     }
     const L::Frame f=L::make_frame(display,s,0,48);
     const ImRect body=L::column(f.body,900,s),foot=L::column(f.footer,900,s);
@@ -527,9 +616,8 @@ void FrontEnd::draw_screen(FrontEndScreen which,float ui_scale,float fade,float 
             y+=e.y+std::round(30*s);
         }
     }else{
-        const float px=std::round(40*s);
-        const ImVec2 e=theme::title_font()->CalcTextSizeA(px,FLT_MAX,0,"Paused");
-        L::title(list,"body","paused",ImVec2(cx-e.x*0.5f,y),"Paused",px,alpha(c.text,in),body.GetWidth());
+        const float px=std::round(44*s);
+        const ImVec2 e=L::heading(list,"body","paused",cx,y,"Paused",px,body.GetWidth()*0.5f);
         y+=e.y+std::round(6*s);
         const std::string who="Player "+std::to_string(player_+1);
         const ImVec2 w=ui::text_size(who.c_str(),ui::Font::Semibold,ui::size::kBody);
@@ -538,8 +626,8 @@ void FrontEnd::draw_screen(FrontEndScreen which,float ui_scale,float fade,float 
     }
     // ---- The choices: one column, generous spacing, the chosen one in gold with a bar behind.
     const auto entries=items();
-    const float item_px=ui::size::kHeading*0.82f;
-    const float item_h=std::round(44*s),item_w=std::min(body.GetWidth(),std::round(340*s));
+    const float item_px=std::round(25*s);
+    const float item_h=std::round(46*s),item_w=std::min(body.GetWidth(),std::round(360*s));
     const float x0=cx-item_w*0.5f,x1=cx+item_w*0.5f;
     if(interactive){
         highlight_+=(float(cursor_)-highlight_)*std::min(1.0f,ImGui::GetIO().DeltaTime*16.0f);
@@ -557,9 +645,16 @@ void FrontEnd::draw_screen(FrontEndScreen which,float ui_scale,float fade,float 
         const bool chosen=int(i)==cursor_;
         std::string label=entries[i].label;
         if(!entries[i].detail.empty())label+="  "+entries[i].detail;
-        const ImVec2 e=ui::text_size(label.c_str(),ui::Font::Semibold,item_px);
-        const ImU32 ink=chosen?c.accent:alpha(c.text,confirm?0.5f:0.92f);
-        L::text(list,"body","item:"+entries[i].label,ImVec2(cx-std::min(e.x,item_w)*0.5f,iy+std::round((item_h-e.y)*0.5f)),label,ui::Font::Semibold,item_px,alpha(ink,in),item_w);
+        const ImVec2 e=theme::title_font()->CalcTextSizeA(item_px,FLT_MAX,0,label.c_str());
+        const ImVec2 at(cx-std::min(e.x,item_w)*0.5f,iy+std::round((item_h-e.y)*0.5f));
+        const int first=list->VtxBuffer.Size;
+        L::title(list,"body","item:"+entries[i].label,at,label.c_str(),item_px,chosen?IM_COL32_WHITE:alpha(IM_COL32(222,208,186,255),confirm?0.45f:0.82f),item_w);
+        if(chosen){
+            const int n=list->VtxBuffer.Size-first;
+            ImGui::ShadeVertsLinearColorGradientKeepAlpha(list,first+n/2,list->VtxBuffer.Size,ImVec2(0,at.y+e.y*0.2f),ImVec2(0,at.y+e.y*0.95f),
+                                                          IM_COL32(255,238,190,255),IM_COL32(226,160,62,255));
+        }
+
     }
     y=list_top+float(entries.size())*item_h+std::round(16*s);
     // Only a message that matters (Start Game waiting for the arcade, Add Health refused...); no descriptions.

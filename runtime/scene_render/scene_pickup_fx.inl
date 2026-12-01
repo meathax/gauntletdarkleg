@@ -54,30 +54,45 @@ bool pfx_model_world(const PickupFxItems::Item& it, const SceneFrame& f, const V
     return found;
 }
 // An effect on the item's model: one instance with the model's own axes (view space) for the shader's model-space maths.
-void pfx_push_model_fx(const PickupFxItems::Item& it, const SceneFrame& f, const ViewState& v) {
-    size_t n = 0;
-    const ModelFx* tab = model_fx_table(n);
-    if (it.fx < 0 || static_cast<size_t>(it.fx) >= n || pfx.list.size() >= PickupFxGpu::kMaxInst) return;
-    const ModelFx& mf = tab[it.fx];
+// One model-space effect instance: the item's model world matrix (pfx_model_world, exactly the one the model is drawn
+// with), the shared per-item seed and the effect's proxy centre / radius in model heights.
+void pfx_push_model_inst(const PickupFxItems::Item& it, const SceneFrame& f, const ViewState& v, uint32_t kind,
+                         float cy, float rf, float variant, const float* c0, const float* c1, const char* name) {
+    if (pfx.list.size() >= PickupFxGpu::kMaxInst) return;
     Mat34 w{};
     if (!pfx_model_world(it, f, v, w)) return;
     const Mat34 mv = mat_concat(v.view_matrix, w);
     const float sx = std::sqrt(w[0] * w[0] + w[1] * w[1] + w[2] * w[2]), sy = std::sqrt(w[3] * w[3] + w[4] * w[4] + w[5] * w[5]), sz = std::sqrt(w[6] * w[6] + w[7] * w[7] + w[8] * w[8]);
     const float size = std::max({sx, sy, sz, 1e-3f});
     PickupFxGpuInst g;
-    for (int k = 0; k < 3; ++k) g.pos_rad[k] = w[9 + k] + w[3 + k] * mf.cy;
-    g.pos_rad[3] = size * mf.rf;
-    g.kind_seed[0] = static_cast<float>(mf.kind);
+    for (int k = 0; k < 3; ++k) g.pos_rad[k] = w[9 + k] + w[3 + k] * cy;
+    g.pos_rad[3] = size * rf;
+    g.kind_seed[0] = static_cast<float>(kind);
     g.kind_seed[1] = static_cast<float>((it.node * 2654435761u) >> 8) * (1.0f / 16777216.0f);
     g.kind_seed[2] = bloom_on ? 1.4f : 1.0f;       // 'effect over a kept draw'; > 1 read by the shader as g_bloom
     g.kind_seed[3] = 1.0f;
-    for (int k = 0; k < 3; ++k) { g.c0[k] = mf.c0[k]; g.c1[k] = mf.c1[k]; }
-    g.c0[3] = static_cast<float>(mf.variant);
+    for (int k = 0; k < 3; ++k) { g.c0[k] = c0[k]; g.c1[k] = c1[k]; }
+    g.c0[3] = variant;
     g.c1[3] = sy;
     for (int k = 0; k < 3; ++k) { g.mx[k] = mv[k]; g.my[k] = mv[3 + k]; g.mz[k] = mv[6 + k]; g.mo[k] = mv[9 + k]; }
     pfx.list.push_back(g);
     if (PickupFxItems::log_level() >= 1)
-        std::fprintf(stderr, "pickup fx model: %s kind %u variant %u height %.3f world (%.2f %.2f %.2f)\n", mf.name, mf.kind, mf.variant, sy, w[9], w[10], w[11]);
+        std::fprintf(stderr, "pickup fx model: %s kind %u variant %u height %.3f world (%.2f %.2f %.2f)\n", name, kind, static_cast<unsigned>(variant), sy, w[9], w[10], w[11]);
+}
+void pfx_push_model_fx(const PickupFxItems::Item& it, const SceneFrame& f, const ViewState& v) {
+    size_t n = 0;
+    const ModelFx* tab = model_fx_table(n);
+    if (it.fx < 0 || static_cast<size_t>(it.fx) >= n) return;
+    const ModelFx& mf = tab[it.fx];
+    pfx_push_model_inst(it, f, v, mf.kind, mf.cy, mf.rf, static_cast<float>(mf.variant), mf.c0, mf.c1, mf.name);
+}
+// The extra glint of keys and food (sparkle_fx_table): its own instance beside the item's other effect, if any.
+void pfx_push_sparkle(const PickupFxItems::Item& it, const SceneFrame& f, const ViewState& v) {
+    size_t n = 0;
+    const SparkleFx* tab = sparkle_fx_table(n);
+    if (it.sparkle < 0 || static_cast<size_t>(it.sparkle) >= n) return;
+    const SparkleFx& sf = tab[it.sparkle];
+    pfx_push_model_inst(it, f, v, kPfxSparkle, 0.56f, 0.98f, sf.variant, sf.c0, sf.c1, "glint");
 }
 
 // After the scene and the GPU particles, before bloom: the effects and their light pools.
@@ -90,7 +105,8 @@ void pfx_draw(const SceneFrame& f, const ViewState& v, float jx, float jy, const
     for (const PickupFxItems::Item& it : pfx.items.items()) {
         if (!it.seen || pfx.list.size() >= PickupFxGpu::kMaxInst) continue;
         if (it.fx >= 0) pfx_push_model_fx(it, f, v);
-        if (it.kind >= kPfxFirstModelKind) continue;
+        if (it.sparkle >= 0) pfx_push_sparkle(it, f, v);
+        if (it.kind >= kPfxSparkle) continue;
         const PickupFxStyle& s = pickup_fx_style(it.kind);
         const float h = std::max(it.hi[1] - it.lo[1], 0.2f);
         const float size = std::max({h, it.hi[0] - it.lo[0], it.hi[2] - it.lo[2]});      // flat icon meshes: their width

@@ -80,7 +80,14 @@ struct AttractDirector {
     // after boot that one about half the time. Still learned at run time for anything else.
     static constexpr uint32_t kNoDemoRealms=0x0Fu|(1u<<11)|(1u<<12);
     uint32_t bad_realms=kNoDemoRealms;
-    std::mt19937 rng{std::random_device{}()};
+    // Seeded from the device and the clock: some std::random_device implementations repeat their sequence per run.
+    std::mt19937 rng{std::random_device{}()^uint32_t(std::chrono::steady_clock::now().time_since_epoch().count())^
+                     uint32_t(std::chrono::system_clock::now().time_since_epoch().count())};
+    // Only demos this director sent the attract to are faded in: the arcade's own rotation (cold boot, the castle
+    // checkpoint, the title after a game or Exit to Menu) always starts on the same fly-over, so such a demo is passed
+    // over in black for a random realm. trust_next: the launch restored a random fly-over checkpoint, show it.
+    bool trust_next=false;
+    int unpicked_skips=0;
     // Fly-over boot checkpoints (runtime/main.cpp, background preparer only): prepare_mask holds the realms whose fly-over
     // is still wanted. The director then never fades anything in: it sends the attract to a random wanted realm (the
     // rotation may land elsewhere) and sets `prepared` once a demo of any wanted realm has its fresh fields (in black, the
@@ -110,12 +117,16 @@ struct AttractDirector {
                 // A new demo (always after the hidden world load).
                 in_demo=true;leave_armed=false;rejected=false;
                 const int realm=realm_of(read,world);
+                const bool picked=intended_realm>=0||trust_next;trust_next=false;
                 // The rotation walked on from the chosen realm: it and every realm passed over have no demo level.
                 if(intended_realm>=0&&realm!=intended_realm&&!prepare_mask) {
                     for(int i=intended_realm,k=0;k<int(kRealmCount)&&i!=realm;i=(i+1)%int(kRealmCount),++k)bad_realms|=1u<<i;
                 }
                 intended_realm=-1;
-                if(world==last_world&&repeats<3&&!fast_boot){++repeats;rejected=true;std::cout<<"Attract: level 0x"<<std::hex<<world<<std::dec<<" again; choosing another"<<std::endl;}
+                if(!picked&&!prepare_mask&&unpicked_skips<2) {
+                    ++unpicked_skips;rejected=true;last_world=world;last_realm=realm;
+                    std::cout<<"Attract: level 0x"<<std::hex<<world<<std::dec<<" came from the arcade's own rotation; passed over for a random one"<<std::endl;
+                }else if(unpicked_skips=0,world==last_world&&repeats<3&&!fast_boot){++repeats;rejected=true;std::cout<<"Attract: level 0x"<<std::hex<<world<<std::dec<<" again; choosing another"<<std::endl;}
                 else{repeats=0;shown_realm=realm;}
             }
             if(rejected){leave(read,write);return;} // the same fly-over again: another one, still in black

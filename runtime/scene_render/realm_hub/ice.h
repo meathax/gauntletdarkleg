@@ -99,11 +99,14 @@ inline void build(Ctx& c) {
             const float wave = w0 * w0 * (0.55f + 0.45f * w1);
             const float flare = std::pow(std::max(0.0f, std::sin(s * 2.1f - t * 0.21f + k * 1.3f)), 3.0f);
             const float edge = smooth01(0.0f, 0.18f, s) * (1.0f - smooth01(0.82f, 1.0f, s));
-            const float a = std::min(1.0f, (0.26f + 0.55f * wave + 0.45f * flare) * edge * (k == 2 ? 0.7f : 1.0f));
+            // quieter in the middle, where the curtains cross the diorama's own green glow behind the spires
+            const float mid_fade = 0.45f + 0.55f * smooth01(3.0f, 7.5f, std::fabs(x));
+            const float a = std::min(1.0f, (0.26f + 0.55f * wave + 0.45f * flare) * edge * mid_fade * (k == 2 ? 0.7f : 1.0f));
             const float h = 2.4f + 2.6f * vnoise(s * 4.0f + t * 0.17f + k, 1311u + k) + 2.0f * flare;
             const float a3[3] = {x, y, z}, b3[3] = {x + 0.6f * std::sin(t * 0.2f + s * 4.0f), y + h, z + 0.15f};
-            const float lo[4] = {0.10f + 0.5f * hue_shift, 1.0f, 0.55f + hue_shift, a}, hi[4] = {0.05f + hue_shift, 0.55f, 1.0f, 0.0f};
-            c.beam(kSkyAdd, a3, b3, 0.30f, 0.46f, lo, hi);
+            // rays wide enough to overlap their neighbours (0.40 apart): narrow ones read as a comb of hard vertical stripes
+            const float lo[4] = {0.10f + 0.5f * hue_shift, 1.0f, 0.55f + hue_shift, a * 0.5f}, hi[4] = {0.05f + hue_shift, 0.55f, 1.0f, 0.0f};
+            c.beam(kSkyAdd, a3, b3, 0.80f, 1.10f, lo, hi);
             c.sprite(kSkyAdd, x, y + h * 0.35f, z + 0.05f, 1.3f, h * 0.45f, 0.12f + 0.5f * hue_shift, 1.0f, 0.70f, a * 0.11f);   // luminous body
             // bright lower fringe (white-mint where the curtain flares, a touch of rose at the hottest folds)
             c.sprite(kSkyAdd, x, y + 0.25f, z - 0.1f, 0.75f, 0.30f, 0.50f + 0.40f * flare, 1.0f, 0.85f, a * 0.42f);

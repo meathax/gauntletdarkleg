@@ -18,31 +18,33 @@
 namespace gdl::menu_theme {
 namespace {
 
-// ---- Colours: the violet night, pewter and torch gold of the game's own screens
-// (shop and character-select frames, parchment scrolls, the white uncial title font).
+// ---- Colours: obsidian and smoke, aged bronze and torch gold, bone-ivory lettering (the game's dark castle halls,
+// its shop and character-select frames, parchment scrolls and the white uncial title font). One palette for every
+// menu screen (title, pause, options, achievements, multiplayer) so they read as one set.
 constexpr ui::Palette kPalette = {
-    IM_COL32(19, 13, 24, 248),    // background
-    IM_COL32(12, 8, 15, 255),     // sidebar
-    IM_COL32(31, 23, 37, 255),    // surface
-    IM_COL32(240, 228, 204, 255), // text: parchment ivory
-    IM_COL32(186, 170, 146, 255), // secondary
-    IM_COL32(128, 113, 98, 255),  // tertiary
-    IM_COL32(74, 62, 82, 255),    // separator: dark pewter
-    IM_COL32(46, 35, 54, 255),    // control
-    IM_COL32(64, 49, 74, 255),    // control_hover
-    IM_COL32(84, 66, 96, 255),    // control_active
-    IM_COL32(190, 146, 58, 255),  // primary: gold
-    IM_COL32(224, 178, 82, 255),  // primary_hover
-    IM_COL32(32, 19, 9, 255),     // primary_text
-    IM_COL32(244, 190, 78, 255),  // accent: torch gold
-    IM_COL32(244, 190, 78, 46),   // accent_soft
-    IM_COL32(222, 78, 56, 255),   // danger: blood red
-    IM_COL32(122, 204, 112, 255), // success: emerald
-    IM_COL32(0, 0, 0, 160),       // overlay
+    IM_COL32(13, 10, 12, 250),    // background
+    IM_COL32(8, 6, 8, 255),       // sidebar
+    IM_COL32(27, 21, 23, 255),    // surface
+    IM_COL32(240, 229, 207, 255), // text: bone ivory
+    IM_COL32(190, 174, 150, 255), // secondary
+    IM_COL32(130, 116, 102, 255), // tertiary
+    IM_COL32(78, 62, 52, 255),    // separator: dark bronze
+    IM_COL32(38, 29, 30, 255),    // control
+    IM_COL32(56, 42, 40, 255),    // control_hover
+    IM_COL32(74, 56, 48, 255),    // control_active
+    IM_COL32(196, 150, 62, 255),  // primary: gold
+    IM_COL32(228, 184, 90, 255),  // primary_hover
+    IM_COL32(30, 17, 8, 255),     // primary_text
+    IM_COL32(242, 192, 84, 255),  // accent: torch gold
+    IM_COL32(242, 192, 84, 46),   // accent_soft
+    IM_COL32(214, 70, 52, 255),   // danger: blood red
+    IM_COL32(122, 200, 112, 255), // success: emerald
+    IM_COL32(0, 0, 0, 170),       // overlay
 };
-constexpr ImU32 kPewter = IM_COL32(150, 142, 160, 255);
-constexpr ImU32 kPewterDark = IM_COL32(58, 50, 66, 255);
+constexpr ImU32 kPewter = IM_COL32(148, 132, 116, 255);
+constexpr ImU32 kPewterDark = IM_COL32(60, 46, 40, 255);
 constexpr ImU32 kGold = IM_COL32(222, 172, 74, 255);
+constexpr ImU32 kBronze = IM_COL32(150, 108, 52, 255);
 
 struct Rgba { int w = 0, h = 0; std::vector<uint32_t> pixels; };
 struct TitleGlyph { int x = 0, y = 0, w = 0; bool present = false; };
@@ -200,7 +202,7 @@ float title_sample(const TitleGlyph &g,float x,float y){
     auto at=[&](int xx,int yy){return float(l.title_alpha[size_t(yy)*size_t(l.title_width)+size_t(xx)]);};
     return (at(x0,y0)*(1-fx)+at(x1,y0)*fx)*(1-fy)+(at(x0,y1)*(1-fx)+at(x1,y1)*fx)*fy;
 }
-bool title_contains(ImFontAtlas*,ImFontConfig*,ImWchar c){return c==' '||(c<128&&loaded().glyphs[c].present);}
+bool title_contains(ImFontAtlas*,ImFontConfig*,ImWchar c){return c==' '||(c<128&&c!='_'&&loaded().glyphs[c].present);}  // FONT32's '_' is blank: Cinzel draws it
 bool title_baked_init(ImFontAtlas*,ImFontConfig *src,ImFontBaked *baked,void*){
     if(!src->MergeMode){baked->Ascent=std::ceil(baked->Size*0.80f);baked->Descent=std::floor(-baked->Size*0.20f);}
     return true;
@@ -402,7 +404,7 @@ ImFont *title_font(){
 }
 const ui::Palette &palette(){return kPalette;}
 void apply(){
-    ui::set_palette(&kPalette);ui::set_rounding(0.3f);ui::set_bevel(true);
+    ui::set_palette(&kPalette);ui::set_rounding(0.16f);ui::set_bevel(true);
 }
 
 void draw_image(ImDrawList *list,const Image &image,ImVec2 a,ImVec2 b,ImU32 tint,ImVec2 s0,ImVec2 s1){
@@ -422,15 +424,21 @@ void three_slice(ImDrawList *list,const Image &image,ImVec2 a,ImVec2 b,float cap
 void stone_panel(ImDrawList *list,ImVec2 a,ImVec2 b,float rounding,bool raised,float opacity){
     const float s=ui::scale();
     const float o=std::clamp(opacity,0.0f,1.0f);
-    const ImU32 top=raised?IM_COL32(40,30,48,int(250*o)):IM_COL32(16,11,20,int(235*o)),bottom=raised?IM_COL32(26,19,32,int(250*o)):IM_COL32(22,16,27,int(235*o));
+    // Obsidian: a smoky gradient, faintly warmer at the top as if lit by torches above.
+    const ImU32 top=raised?IM_COL32(34,26,27,int(250*o)):IM_COL32(14,10,12,int(235*o)),bottom=raised?IM_COL32(15,11,13,int(250*o)):IM_COL32(20,15,17,int(235*o));
     list->AddRectFilled(a,b,bottom,rounding);
     const int first=list->VtxBuffer.Size;
     list->AddRectFilled(a,b,IM_COL32_WHITE,rounding);
     ImGui::ShadeVertsLinearColorGradientKeepAlpha(list,first,list->VtxBuffer.Size,a,ImVec2(a.x,b.y),top,bottom);
-    // Pewter rim, dark inner line and a lit top edge.
+    // Bronze rim, dark inner line and a warm lit top edge.
     list->AddRect(a,b,kPewterDark,rounding,std::max(1.0f,std::round(1.5f*s)));
-    list->AddRect(a+ImVec2(2*s,2*s),b-ImVec2(2*s,2*s),IM_COL32(0,0,0,90),std::max(0.0f,rounding-2*s),std::max(1.0f,s));
-    if(raised)list->AddLine(ImVec2(a.x+rounding,a.y+std::max(1.0f,s)),ImVec2(b.x-rounding,a.y+std::max(1.0f,s)),IM_COL32(255,236,200,26),std::max(1.0f,s));
+    list->AddRect(a+ImVec2(2*s,2*s),b-ImVec2(2*s,2*s),IM_COL32(0,0,0,int(110*o)),std::max(0.0f,rounding-2*s),std::max(1.0f,s));
+    if(raised){
+        const float t=std::max(1.0f,s),mid=(a.x+b.x)*0.5f;
+        const ImU32 lit=IM_COL32(255,214,150,int(46*o)),clear=IM_COL32(255,214,150,0);
+        list->AddRectFilledMultiColor(ImVec2(a.x+rounding,a.y+t),ImVec2(mid,a.y+2*t),clear,lit,lit,clear);
+        list->AddRectFilledMultiColor(ImVec2(mid,a.y+t),ImVec2(b.x-rounding,a.y+2*t),lit,clear,clear,lit);
+    }
 }
 void gem(ImDrawList *list,ImVec2 c,float r,ImU32 color){
     const ImVec2 p[4]={c+ImVec2(0,-r),c+ImVec2(r*0.8f,0),c+ImVec2(0,r),c+ImVec2(-r*0.8f,0)};
@@ -445,13 +453,60 @@ void rule(ImDrawList *list,float x0,float x1,float y,ImU32 color){
     list->AddRectFilledMultiColor(ImVec2(mid+7*s,y),ImVec2(x1,y+t),color,clear,clear,color);
     gem(list,ImVec2(mid,y+t*0.5f),4.5f*s,color);
 }
+void filigree(ImDrawList *list,ImVec2 corner,ImVec2 dir,float size,ImU32 color){
+    // A gold corner bracket: two arms ending in small barbs, a gem at the corner and a curl inside it.
+    const float s=ui::scale(),t=std::max(1.0f,std::round(1.4f*s));
+    const ImVec2 h(dir.x*size,0),v(0,dir.y*size);
+    list->AddLine(corner,corner+h,color,t);
+    list->AddLine(corner,corner+v,color,t);
+    const float barb=size*0.16f;
+    list->AddTriangleFilled(corner+h,corner+h*0.84f+ImVec2(0,-barb*0.6f),corner+h*0.84f+ImVec2(0,barb*0.6f),color);
+    list->AddTriangleFilled(corner+v,corner+v*0.84f+ImVec2(-barb*0.6f,0),corner+v*0.84f+ImVec2(barb*0.6f,0),color);
+    const ImVec2 in=corner+ImVec2(dir.x*size*0.22f,dir.y*size*0.22f);
+    list->AddLine(corner+ImVec2(dir.x*size*0.10f,dir.y*size*0.10f),in,alpha_of(color,0.8f),t);
+    list->AddCircle(in+ImVec2(dir.x*size*0.07f,dir.y*size*0.07f),size*0.075f,alpha_of(color,0.85f),10,t);
+    gem(list,corner,std::max(2.5f,size*0.13f),color);
+}
 void frame(ImDrawList *list,ImVec2 a,ImVec2 b){
     const float s=ui::scale(),t=std::max(1.0f,std::round(2*s));
-    list->AddRect(a,b,IM_COL32(0,0,0,220),6*s,t*2);
-    list->AddRect(a+ImVec2(t,t),b-ImVec2(t,t),kPewter,5*s,t);
-    list->AddRect(a+ImVec2(3*t,3*t),b-ImVec2(3*t,3*t),kPewterDark,4*s,std::max(1.0f,s));
-    const ImVec2 corners[4]={a+ImVec2(t*2,t*2),ImVec2(b.x-t*2,a.y+t*2),b-ImVec2(t*2,t*2),ImVec2(a.x+t*2,b.y-t*2)};
-    for(const auto &c:corners){list->AddCircleFilled(c,5*s,kPewterDark);gem(list,c,4*s,kGold);}
+    // Shadow, a hairline of gold, a dark bronze inner rule and filigree corners.
+    list->AddRect(a-ImVec2(t,t),b+ImVec2(t,t),IM_COL32(0,0,0,170),6*s,t*2);
+    list->AddRect(a,b,IM_COL32(12,8,8,235),6*s,t);
+    list->AddRect(a+ImVec2(t,t),b-ImVec2(t,t),alpha_of(kBronze,0.85f),5*s,std::max(1.0f,std::round(1.2f*s)));
+    list->AddRect(a+ImVec2(3*t,3*t),b-ImVec2(3*t,3*t),alpha_of(kPewterDark,0.9f),4*s,std::max(1.0f,s));
+    const float size=std::round(26*s),in=2*t;
+    filigree(list,a+ImVec2(in,in),ImVec2(1,1),size,kGold);
+    filigree(list,ImVec2(b.x-in,a.y+in),ImVec2(-1,1),size,kGold);
+    filigree(list,b-ImVec2(in,in),ImVec2(-1,-1),size,kGold);
+    filigree(list,ImVec2(a.x+in,b.y-in),ImVec2(1,-1),size,kGold);
+}
+void atmosphere(ImDrawList *list,ImVec2 display,double t,float strength){
+    const float k=std::clamp(strength,0.0f,1.0f);
+    if(k<=0||display.x<=0||display.y<=0)return;
+    const float u=display.y/1080.0f;
+    // Torch glow rising from the floor and dark edges.
+    const ImU32 warm=IM_COL32(120,52,18,int(70*k)),clear=IM_COL32(0,0,0,0),dark=IM_COL32(0,0,0,int(150*k));
+    list->AddRectFilledMultiColor(ImVec2(0,display.y*0.66f),display,clear,clear,warm,warm);
+    list->AddRectFilledMultiColor(ImVec2(0,0),ImVec2(display.x*0.12f,display.y),dark,clear,clear,dark);
+    list->AddRectFilledMultiColor(ImVec2(display.x*0.88f,0),display,clear,dark,dark,clear);
+    list->AddRectFilledMultiColor(ImVec2(0,0),ImVec2(display.x,display.y*0.14f),dark,dark,clear,clear);
+    // Embers: deterministic per index, drifting up and sideways, brightest low and dying as they rise.
+    constexpr int kEmbers=70;
+    for(int i=0;i<kEmbers;++i){
+        uint32_t h=uint32_t(i+1)*2654435761u^0x9e3779b9u;
+        auto next=[&]{h^=h<<13;h^=h>>17;h^=h<<5;return float(h&0xffffff)/float(0xffffff);};
+        const float x0=next(),speed=0.035f+0.06f*next(),phase=next(),wob=next(),size=0.8f+2.2f*next()*next(),hue=next();
+        const double cycle=1.25;
+        const float life=float(std::fmod(t*speed+phase*cycle,cycle)/cycle);   // 0 at the floor .. 1 gone
+        const float y=display.y*(1.08f-life*1.25f);
+        const float x=display.x*x0+std::sin(float(t)*(0.4f+wob)+phase*6.28f)*28.0f*u+life*40.0f*u*(wob-0.5f);
+        const float fade=std::sin(std::min(1.0f,life*1.1f)*3.14159f)*(0.55f+0.45f*std::sin(float(t)*(3.0f+wob*4.0f)+phase*20.0f));
+        if(fade<=0.02f)continue;
+        const float r=size*u;
+        const int g=int(110+90*hue),a=int(230*fade*k);
+        list->AddCircleFilled(ImVec2(x,y),r*3.2f,IM_COL32(255,g/2+40,20,a/7),12);
+        list->AddCircleFilled(ImVec2(x,y),r,IM_COL32(255,std::min(255,g+40),90,a),8);
+    }
 }
 void scroll(ImDrawList *list,ImVec2 a,ImVec2 b,Art art,float alpha){
     const Image picture=image(art);
@@ -527,8 +582,9 @@ float keycap(ImDrawList *list,ImVec2 at,float height,const char *key){
     const float width=std::max(height,text.x+height*0.6f);
     if(list){
         const ImVec2 b=at+ImVec2(width,height);
-        list->AddRectFilled(at,b,IM_COL32(58,46,66,255),height*0.18f);
-        list->AddRectFilled(at,ImVec2(b.x,b.y-height*0.12f),IM_COL32(84,68,94,255),height*0.18f);
+        list->AddRectFilled(at,b,IM_COL32(48,36,30,255),height*0.18f);
+        list->AddRectFilled(at,ImVec2(b.x,b.y-height*0.12f),IM_COL32(78,60,48,255),height*0.18f);
+        list->AddRect(at,ImVec2(b.x,b.y-height*0.12f),IM_COL32(150,112,62,140),height*0.18f,std::max(1.0f,height*0.04f));
         list->AddRect(at,b,IM_COL32(0,0,0,170),height*0.18f,std::max(1.0f,height*0.04f));
         list->AddText(font,size,ImVec2(std::round(at.x+(width-text.x)*0.5f),std::round(at.y+(height*0.88f-text.y)*0.5f)),kPalette.text,key);
     }
@@ -552,7 +608,7 @@ float pad_glyph(ImDrawList *list,ImVec2 at,float height,Prompt prompt,Pad pad){
         const float width=std::max(height*1.5f,text.x+height*0.7f);
         if(list){
             const ImVec2 b=at+ImVec2(width,height);
-            list->AddRectFilled(at,b,IM_COL32(40,34,46,255),height*0.45f);
+            list->AddRectFilled(at,b,IM_COL32(40,30,26,255),height*0.45f);
             list->AddRect(at,b,kPewter,height*0.45f,std::max(1.0f,height*0.06f));
             list->AddText(font,size,ImVec2(std::round(at.x+(width-text.x)*0.5f),std::round(at.y+(height-text.y)*0.5f)),kPalette.text,label);
         }
@@ -561,7 +617,7 @@ float pad_glyph(ImDrawList *list,ImVec2 at,float height,Prompt prompt,Pad pad){
     if(!list)return height;
     // Face buttons: Confirm = south, Back = east, Alternate = west, Extra = north.
     const int face=prompt==Prompt::Confirm?0:prompt==Prompt::Back?1:prompt==Prompt::Alternate?2:3;
-    ImU32 fill=IM_COL32(36,30,42,255),ink=kPalette.text;
+    ImU32 fill=IM_COL32(40,30,26,255),ink=kPalette.text;
     const char *letter=nullptr;
     if(pad==Pad::PlayStation){
         static constexpr ImU32 inks[4]={IM_COL32(124,170,240,255),IM_COL32(236,92,96,255),IM_COL32(226,140,200,255),IM_COL32(90,200,170,255)};

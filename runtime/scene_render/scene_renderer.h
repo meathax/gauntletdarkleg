@@ -95,11 +95,15 @@ struct RenderOptions {
     // light-relative rim and specular occlusion on heroes, enemies and bosses. 0 off, 1 enhanced, 2 ultra; -1 = from
     // GDL_SCENE_CHARACTER_SHADING (off|enhanced|ultra|0..2; unset = off). Decided at construction (shader variant).
     int character_shading = -1;
+    // Living slime enemies (scene_slime.inl): the sky realm's floor slimes as lit, translucent, animated goo domes that glow on
+    // their surroundings. 0 off, 1 on; -1 = from GDL_SCENE_SLIME (off|on|0|1; unset = on). Decided at construction (shader variant).
+    int slime_enemies = -1;
     unsigned transparent_surfaces = 0;    // 0 arcade composition, 1 enhanced refraction/absorption
     unsigned environment_lighting = 0;    // 0 authored only, 1 balanced hemisphere, 2 high environment fill
     unsigned geometry_detail = 0;         // 0 original, 1 smoothed, 2 smooth long edges on all faces
     unsigned adaptive_quality = 0;        // 0 fixed, 1 balanced, 2 performance-preserving high
     unsigned gpu_fx = 0;                  // GPU smoke / fire simulation: 0 off, 1 standard, 2 high (GDL_SCENE_GPU_FX)
+    bool chimney_smoke = true;            // Sky deck chimney / engine smoke columns as soft simulated plumes, even with gpu_fx 0 (GDL_SCENE_CHIMNEY_SMOKE=0 off)
     unsigned decals = 0;                  // projected persistent decals: 0 off, 1 low, 2 high (GDL_SCENE_DECALS)
     // Special-attack effects (special_fx/, docs/EFFECTS_OVERHAUL_PLAN.md): 0 off, 1 standard, 2 high; -1 = GDL_SCENE_SPECIAL_FX
     // (off|standard|high|0..2; unset = off). Renderer only (game state never changes); decided at construction; never with exact565.
@@ -150,6 +154,14 @@ struct RenderOptions {
     // (every torch, lava pool, rune, gem, spell and emissive surface) are sampled as area lights from a light grid. The direct
     // tier rt_level still selects shadows / ambient occlusion. Needs DXR 1.1 like the other tiers.
     int path_tracing = -1;
+    // Bounce lighting of the ray-traced GI and path tracing (docs/raytracing.md): bounce_quality 0 off, 1 low, 2 medium,
+    // 3 high scales the bounce ray budget and cache update rate; bounce_depth 1..4 is the path-tracing indirect bounce
+    // count. -1 = GDL_SCENE_BOUNCE_QUALITY / GDL_SCENE_BOUNCE_DEPTH (unset = high / 2). Inert without a ray-traced scene.
+    int bounce_quality = -1;
+    int bounce_depth = -1;
+    // Translucent objects as partial shadow occluders: 0 off, 1 low (more light passes), 2 high (deeper shadow); -1 =
+    // GDL_SCENE_TRANSLUCENT_SHADOWS (unset = off). Inert without ray-traced lighting.
+    int translucent_shadows = -1;
     // De-lit albedo (scene_delit.h, docs/NEXTGEN_OPTIONS_delit.md): while ray-traced lighting, RT GI or path tracing is on,
     // opaque surfaces use a copy of their texture with the painted light, occlusion and highlights taken out, and light-mapped
     // surfaces take the ray-traced light only where their baked light leaves room. 0 off, 1 auto, 2 strong; -1 =
@@ -232,6 +244,10 @@ struct FrameInfo {
 
 struct RenderStats {
     uint32_t objects = 0, objects_not_drawn = 0, draws = 0, triangles = 0, particles = 0, polys = 0, blits = 0;
+    // The game's own 2D art (opaque blits) covered (nearly) the whole 4:3 frame: the screen is a 2D one (character
+    // select, level tally / shop / join, map, credits, movies) even when the 3D world is still drawn behind it. Nothing
+    // beside the 4:3 area belongs to it (runtime/gpu/scene_source.cpp: GpuImage::layer_backdrop).
+    bool full_frame_2d = false;
     uint32_t textures = 0, lightmaps = 0, textures_missing = 0, meshes = 0, copies = 0, smoke_passes = 0, pipeline_states = 0;
     uint32_t sprites = 0, waits = 0;
     uint32_t gore_pools = 0, gore_fragments = 0, gore_drops = 0;
@@ -273,7 +289,7 @@ struct RenderStats {
     // Surface relief and water: batches drawn with relief constants / with true displacement, water batches resolved this
     // frame (and runs of them), runs that used the ray-traced reflection / refraction pass
     uint32_t relief_draws = 0, displaced_draws = 0, water_batches = 0, water_runs = 0, water_rt_runs = 0;
-    uint32_t lava_batches = 0, ice_batches = 0, haze_runs = 0, haze_boxes = 0, ocean_batches = 0, ocean_wake_points = 0;   // fluids (scene_fluids.inl): lava / ice batches, heat haze passes and volumes
+    uint32_t lava_batches = 0, ice_batches = 0, ocean_batches = 0;   // fluids (scene_fluids.inl): lava / ice batches
     uint32_t fluid_profile[24] = {};      // batches drawn per authoring profile id of the material pack (16 water, 18 lava, 9 ice, 8 snow, 19 fire, 17 glass)
     uint32_t blob_shadows_hidden = 0;    // the game's blob shadows left out under the ray-traced key-light shadows
     uint32_t soft_draws = 0, soft_depth_copies = 0;   // soft light shafts: draws that fade against the scene depth, depth copies made for them
@@ -281,6 +297,7 @@ struct RenderStats {
     // Silent per-frame limits (tools/audit/effects_matrix.py reports them): texture descriptors in use / available, draws and
     // dynamic-vertex requests refused because kMaxDraws / the dynamic buffer was full
     uint32_t srv_used = 0, srv_capacity = 0, draws_dropped = 0, dyn_dropped = 0;
+    uint32_t morphs = 0, morph_mismatch = 0;   // keyframe morph draws / pairs left stepped (topology differs)
 };
 
 // A texture created and filled off the render thread (SceneRenderer::prepare_texture).

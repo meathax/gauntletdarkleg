@@ -34,6 +34,7 @@ bool gdl_hardware_attach_disk(const char *path, uint8_t *ram, size_t ram_bytes);
 bool gdl_hardware_attach_disk_geometry(const char *path, uint8_t *ram, size_t ram_bytes,
     uint32_t cylinders, uint32_t heads, uint32_t sectors);
 bool gdl_hardware_load_disk_overlay(const char *path);
+bool gdl_hardware_discard_disk_overlay(void); /* New Game: the disk as shipped (no saved heroes or high scores) */
 bool gdl_hardware_save_disk_overlay(const char *path);
 void gdl_hardware_detach_disk(void);
 void gdl_hardware_set_dma_write_callback(void (*callback)(uint32_t,size_t,void*), void *opaque);

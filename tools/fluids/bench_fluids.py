@@ -23,7 +23,7 @@ SCENES = {
     'web_water': 'web-review/ram/t_62.bin',        # translucent water over wide flat ground (the web level)
     'river_town': 'town/ram/t_184.bin',            # opaque river (WATER, RIVERNEW3): t_40 has no river on screen
     'murky_pool': 'mount/ram/t_176.bin',           # opaque scrolling pool (MURKYWATERNEW) and lava object
-    'lava_pit': 'hell/ram/t_64.bin',               # lava pit with heat haze volumes
+    'lava_pit': 'hell/ram/t_64.bin',               # lava pit
     'lava_temple': 'temple/ram/t_64.bin',          # lava and tiles in the altar hall
     'lava_battle': 'battle/ram/t_88.bin',          # lava floor of the fortress
     'ice_floor': 'ice/ram/t_80.bin',               # frozen floor and walls

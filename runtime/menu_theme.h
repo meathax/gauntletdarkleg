@@ -63,6 +63,10 @@ void apply();
 void stone_panel(ImDrawList *list, ImVec2 a, ImVec2 b, float rounding, bool raised = true, float opacity = 1.0f);
 // The window frame: pewter double rim, gold corner studs.
 void frame(ImDrawList *list, ImVec2 a, ImVec2 b);
+// A gold filigree corner bracket at `corner`, its arms going along `dir` (+-1, +-1), `size` pixels long.
+void filigree(ImDrawList *list, ImVec2 corner, ImVec2 dir, float size, ImU32 color);
+// Menu atmosphere over the backdrop: torch glow from below, dark edges and drifting embers (t in seconds).
+void atmosphere(ImDrawList *list, ImVec2 display, double t, float strength = 1.0f);
 // A thin gold rule with a diamond in the middle, fading at both ends.
 void rule(ImDrawList *list, float x0, float x1, float y, ImU32 color);
 // A parchment scroll stretched over [a,b] (game TEXTSCROLL or drawn).

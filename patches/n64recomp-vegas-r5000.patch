@@ -333,7 +333,7 @@ index 59e8f5f..eca497a 100644
 +    return failed_functions.empty() ? EXIT_SUCCESS : EXIT_FAILURE;
  }
 diff --git a/src/recompilation.cpp b/src/recompilation.cpp
-index e6761f4..288eb8a 100644
+index e6761f4..85c516c 100644
 --- a/src/recompilation.cpp
 +++ b/src/recompilation.cpp
 @@ -3,6 +3,11 @@
@@ -600,7 +600,7 @@ index e6761f4..288eb8a 100644
          return false;
      }
  
-@@ -765,6 +936,99 @@ bool process_instruction(GeneratorType& generator, const N64Recomp::Context& con
+@@ -765,6 +936,103 @@ bool process_instruction(GeneratorType& generator, const N64Recomp::Context& con
      return true;
  }
  
@@ -612,6 +612,10 @@ index e6761f4..288eb8a 100644
 +// delegated to the hooked companion function at that instruction.
 +namespace {
 +thread_local std::string vegas_slow_name;
++// Threaded output continues a fast block after a cold access when the rest of
++// the block can be admitted again (gdl_block_resume). GDL_FAST_RESUME=0 keeps
++// the earlier shape, which runs that rest in the hooked companion.
++const bool vegas_resume = !(std::getenv("GDL_FAST_RESUME") && std::string(std::getenv("GDL_FAST_RESUME")) == "0");
 +// Every static jump, call and branch target of the whole program. A target
 +// that lies inside another translated function (a call into the middle of a
 +// chunk) becomes a block leader there, so it enters a fast block directly.
@@ -700,7 +704,7 @@ index e6761f4..288eb8a 100644
  template <typename GeneratorType>
  bool recompile_function_impl(GeneratorType& generator, const N64Recomp::Context& context, size_t func_index, std::ostream& output_file, std::span<std::vector<uint32_t>> static_funcs_out, bool tag_reference_relocs) {
      const N64Recomp::Function& func = context.functions[func_index];
-@@ -796,7 +1060,9 @@ bool recompile_function_impl(GeneratorType& generator, const N64Recomp::Context&
+@@ -796,7 +1064,9 @@ bool recompile_function_impl(GeneratorType& generator, const N64Recomp::Context&
              const auto& instr = instructions.emplace_back(byteswap(word), vram);
  
              // If this is a branch or a direct jump, add it to the local label list
@@ -711,7 +715,7 @@ index e6761f4..288eb8a 100644
                  branch_labels.insert((uint32_t)instr.getBranchVramGeneric());
              }
  
-@@ -806,7 +1072,7 @@ bool recompile_function_impl(GeneratorType& generator, const N64Recomp::Context&
+@@ -806,7 +1076,7 @@ bool recompile_function_impl(GeneratorType& generator, const N64Recomp::Context&
  
          // Analyze function
          N64Recomp::FunctionStats stats{};
@@ -720,7 +724,7 @@ index e6761f4..288eb8a 100644
              fmt::print(stderr, "Failed to analyze {}\n", func.name);
              output_file.clear();
              return false;
-@@ -828,6 +1094,267 @@ bool recompile_function_impl(GeneratorType& generator, const N64Recomp::Context&
+@@ -828,6 +1098,344 @@ bool recompile_function_impl(GeneratorType& generator, const N64Recomp::Context&
              jtbl_addu_gp_instructions.insert(jtbl.addu_gp_vram);
          }
  
@@ -834,13 +838,21 @@ index e6761f4..288eb8a 100644
 +                const uint32_t pc = func.vram + uint32_t(i) * 4;
 +                const bool leader = vegas_leaders.count(pc) != 0;
 +                if (!threaded && !leader && !flow_in) { ++i; continue; }
-+                if (threaded) {
-+                    if (block_open) close_block(false);
++                // Threaded: the block's own function header is printed once the
++                // block is planned, so that its resume function (if any) can be
++                // emitted in front of it.
++                auto print_block_header = [&]() {
 +                    fmt::print(output_file, "GDL_BLOCK_FUNC void {}(uint8_t* restrict rdram, recomp_context* ctx) {{\n{}",
 +                               N64Recomp::vegas_block_name(pc), vegas_block_locals);
++                };
++                if (threaded) {
++                    if (block_open) close_block(false);
 +                    block_open = true;
 +                } else if (leader) generator.emit_label(fmt::format("L_{:08X}", pc));
-+                if (vegas_slow[i]) { delegate(pc, vegas_slow_site(vegas_raw[i], func.vram, pc)); flow_in = false; ++i; continue; }
++                if (vegas_slow[i]) {
++                    if (threaded) print_block_header();
++                    delegate(pc, vegas_slow_site(vegas_raw[i], func.vram, pc)); flow_in = false; ++i; continue;
++                }
 +                std::vector<size_t> members; std::vector<uint32_t> costs;
 +                bool unit = false; uint32_t delay = 0; size_t j = i, passed = 0;
 +                while (true) {
@@ -860,9 +872,6 @@ index e6761f4..288eb8a 100644
 +                for (size_t t = 0; t + 1 < total; ++t) prefix += costs[t];
 +                const uint32_t last_pc = func.vram + uint32_t(j) * 4 + (unit ? 4 : 0);
 +                const uint32_t last_raw = unit ? delay : vegas_raw[j];
-+                fmt::print(output_file, "    if (!{}(ctx, rdram, UINT32_C(0x{:08X}), UINT32_C(0x{:08X}), {}, {}, {}, GDL_PC(ctx, 0x{:08X}), UINT32_C(0x{:08X})))\n",
-+                           threaded ? "gdl_block_enter3" : "gdl_block_enter2", pc, vegas_raw[i], total, prefix, costs[total - 1], last_pc, last_raw);
-+                delegate(pc, 0);
 +                // Plan the block: what a synchronous exception at each instruction
 +                // must give back, and how each FP instruction takes part in the
 +                // block-level FP scheme (see vegas_codegen.h).
@@ -935,39 +944,111 @@ index e6761f4..288eb8a 100644
 +                    }
 +                    if (open) { fmt::print(stderr, "Internal error: FP run open at block end 0x{:08X}\n", pc); return false; }
 +                }
-+                // remaining = cycles prepaid for this instruction and every later
-+                // one except the block's last; a cold access gives them back.
-+                uint32_t remaining = prefix;
-+                for (size_t t = 0; t < members.size(); ++t) {
-+                    const size_t m = members[t];
-+                    const uint32_t mpc = func.vram + uint32_t(m) * 4, raw = vegas_raw[m];
-+                    const uint32_t back = uint32_t(total - 1 - t);
-+                    const bool mem = vegas_is_mem(raw);
-+                    // What a cold access here must publish for floating point.
-+                    auto select_cold = [&](uint32_t at) {
-+                        const auto site = N64Recomp::vegas_sites.find(at);
-+                        const std::string wanted = site != N64Recomp::vegas_sites.end() && !site->second.cold.empty() ? site->second.cold : "((void)0)";
-+                        if (wanted != cold_macro) {
-+                            fmt::print(output_file, "#undef GDL_FP_COLD\n#define GDL_FP_COLD() {}\n", wanted);
-+                            cold_macro = wanted;
-+                        }
-+                    };
-+                    if (mem) select_cold(mpc);
-+                    else if (unit && m == j && vegas_is_mem(delay)) select_cold(mpc + 4);
-+                    if (mem) fmt::print(output_file, "    gdl_k_pc = GDL_PC(ctx, 0x{:08X}); gdl_k_raw = UINT32_C(0x{:08X}); gdl_k_r = {}; gdl_k_n = {};\n", mpc, raw, back ? remaining : 0, back);
-+                    if (unit && m == j && vegas_is_mem(delay))
-+                        fmt::print(output_file, "    gdl_k_pc = GDL_PC(ctx, 0x{:08X}); gdl_k_raw = UINT32_C(0x{:08X}); gdl_k_r = 0; gdl_k_n = 0;\n", mpc + 4, delay);
-+                    while ((fast_reloc + 1) < fast_section.relocs.size() && fast_section.relocs[fast_reloc].address < mpc) fast_reloc++;
-+                    if (!process_instruction(generator, context, func, func_index, stats, jtbl_lw_instructions, jtbl_addu_gp_instructions, m, instructions, output_file, false, false, 0, fast_reloc, dummy_link, dummy_likely, tag_reference_relocs, static_funcs_out, true)) {
-+                        fmt::print(stderr, "Error in fast recompilation of {}\n", func.name);
-+                        return false;
++                // Resume after a cold access (threaded output). gdl_cold_* gave back
++                // the prepayment of the rest of the block and left the access
++                // pending; instead of running that rest in the hooked companion,
++                // a separate resume function `blk_<leader>_r` admits it again as a
++                // block of its own (gdl_block_resume, runtime/recomp.h) and runs
++                // the same fast bodies. The block itself reaches it by a tail
++                // call, so its hot path never merges with the cold path. Only
++                // where no FP run is open: the run's host flags do not survive
++                // the runtime call.
++                std::vector<char> resume_site(members.size(), 0);
++                size_t first_resume = members.size();
++                if (threaded && vegas_resume) {
++                    for (size_t t = 0; t < members.size(); ++t) {
++                        const uint32_t mpc = func.vram + uint32_t(members[t]) * 4;
++                        if (!vegas_is_mem(vegas_raw[members[t]]) || total - 1 - t == 0) continue;
++                        const auto site = N64Recomp::vegas_sites.find(mpc);
++                        if (site != N64Recomp::vegas_sites.end() && !site->second.cold.empty()) continue;
++                        if ((uint64_t(mpc + 4) & 0x7FFFFFu) + uint64_t(total - 1 - t) * 4 > 0x800000u) continue;
++                        resume_site[t] = 1;
++                        if (first_resume == members.size()) first_resume = t;
 +                    }
-+                    if (mem && back) {
-+                        fmt::print(output_file, "    if (__builtin_expect(gdl_bail, 0)) {{ {}gdl_bail = 0; ctx->pc = GDL_PC(ctx, 0x{:08X}); __attribute__((musttail)) return {}(rdram, ctx); }}\n",
-+                                   N64Recomp::vegas_site_stats ? "GDL_SITE_STAT(2); " : "", mpc + 4, vegas_slow_name);
-+                    }
-+                    if (t + 1 < total) remaining -= costs[t];
 +                }
++                const std::string resume_name = N64Recomp::vegas_block_name(pc) + "_r";
++                // remaining_at[t] = cycles prepaid for instruction t and every
++                // later one except the block's last; a cold access gives them back.
++                std::vector<uint32_t> remaining_at(members.size(), 0);
++                {
++                    uint32_t remaining = prefix;
++                    for (size_t t = 0; t < members.size(); ++t) {
++                        remaining_at[t] = remaining;
++                        if (t + 1 < total) remaining -= costs[t];
++                    }
++                }
++                // Bodies of members [from, end). In the resume function a label
++                // follows every resume site.
++                auto emit_members = [&](size_t from, bool in_resume) -> bool {
++                    for (size_t t = from; t < members.size(); ++t) {
++                        const size_t m = members[t];
++                        const uint32_t mpc = func.vram + uint32_t(m) * 4, raw = vegas_raw[m];
++                        const uint32_t back = uint32_t(total - 1 - t);
++                        const bool mem = vegas_is_mem(raw);
++                        if (in_resume && t > 0 && resume_site[t - 1]) fmt::print(output_file, "gdl_resume_{:08X}:\n", mpc);
++                        // What a cold access here must publish for floating point.
++                        auto select_cold = [&](uint32_t at) {
++                            const auto site = N64Recomp::vegas_sites.find(at);
++                            const std::string wanted = site != N64Recomp::vegas_sites.end() && !site->second.cold.empty() ? site->second.cold : "((void)0)";
++                            if (wanted != cold_macro) {
++                                fmt::print(output_file, "#undef GDL_FP_COLD\n#define GDL_FP_COLD() {}\n", wanted);
++                                cold_macro = wanted;
++                            }
++                        };
++                        if (mem) select_cold(mpc);
++                        else if (unit && m == j && vegas_is_mem(delay)) select_cold(mpc + 4);
++                        if (mem) fmt::print(output_file, "    gdl_k_pc = GDL_PC(ctx, 0x{:08X}); gdl_k_raw = UINT32_C(0x{:08X}); gdl_k_r = {}; gdl_k_n = {};\n", mpc, raw, back ? remaining_at[t] : 0, back);
++                        if (unit && m == j && vegas_is_mem(delay))
++                            fmt::print(output_file, "    gdl_k_pc = GDL_PC(ctx, 0x{:08X}); gdl_k_raw = UINT32_C(0x{:08X}); gdl_k_r = 0; gdl_k_n = 0;\n", mpc + 4, delay);
++                        while ((fast_reloc + 1) < fast_section.relocs.size() && fast_section.relocs[fast_reloc].address < mpc) fast_reloc++;
++                        if (!process_instruction(generator, context, func, func_index, stats, jtbl_lw_instructions, jtbl_addu_gp_instructions, m, instructions, output_file, false, false, 0, fast_reloc, dummy_link, dummy_likely, tag_reference_relocs, static_funcs_out, true)) {
++                            fmt::print(stderr, "Error in fast recompilation of {}\n", func.name);
++                            return false;
++                        }
++                        if (mem && back && resume_site[t]) {
++                            fmt::print(output_file, "    if (__builtin_expect(gdl_bail, 0)) {{ {}ctx->pc = GDL_PC(ctx, 0x{:08X}); GDL_BLOCK_GO({}); }}\n",
++                                       N64Recomp::vegas_site_stats ? "GDL_SITE_STAT(2); " : "", mpc + 4, resume_name);
++                        } else if (mem && back) {
++                            fmt::print(output_file, "    if (__builtin_expect(gdl_bail, 0)) {{ {}gdl_bail = 0; ctx->pc = GDL_PC(ctx, 0x{:08X}); __attribute__((musttail)) return {}(rdram, ctx); }}\n",
++                                       N64Recomp::vegas_site_stats ? "GDL_SITE_STAT(2); " : "", mpc + 4, vegas_slow_name);
++                        }
++                    }
++                    return true;
++                };
++                if (first_resume < members.size()) {
++                    // blk_<leader>_r: entered with ctx->pc at the instruction after
++                    // the access, which is also the hooked companion's entry when
++                    // the remainder is refused.
++                    std::string words;
++                    for (size_t t = 0; t < members.size(); ++t) words += fmt::format("{}UINT32_C(0x{:08X})", t ? ", " : "", vegas_raw[members[t]]);
++                    if (unit) words += fmt::format(", UINT32_C(0x{:08X})", delay);
++                    fmt::print(output_file, "GDL_BLOCK_FUNC void {}(uint8_t* restrict rdram, recomp_context* ctx) {{\n{}", resume_name, vegas_block_locals);
++                    fmt::print(output_file, "    static const uint32_t gdl_bw[] = {{ {} }};\n    switch (ctx->pc - ctx->pc_bias) {{\n", words);
++                    for (size_t t = 0; t < members.size(); ++t) {
++                        if (!resume_site[t]) continue;
++                        const uint32_t next = func.vram + uint32_t(members[t]) * 4 + 4;
++                        fmt::print(output_file, "    case 0x{0:08X}: if (gdl_block_resume(ctx, rdram, UINT32_C(0x{1:08X}), gdl_bw + {2}, UINT32_C(0x{0:08X}), {3}, {4}, {5}, GDL_PC(ctx, 0x{6:08X}), UINT32_C(0x{7:08X}))) goto gdl_resume_{0:08X}; break;\n",
++                                   next, pc, t + 1, total - 1 - t, remaining_at[t] - costs[t], costs[total - 1], last_pc, last_raw);
++                    }
++                    fmt::print(output_file, "    default: break;\n    }}\n    __attribute__((musttail)) return {}(rdram, ctx);\n", vegas_slow_name);
++                    const size_t saved_reloc = fast_reloc;
++                    if (!emit_members(first_resume + 1, true)) return false;
++                    fast_reloc = saved_reloc;
++                    if (!unit) {
++                        N64Recomp::vegas_site_stat(output_file, 22);
++                        if (j + 1 < count) fmt::print(output_file, "    GDL_BLOCK_GO({});\n", N64Recomp::vegas_block_name(func.vram + uint32_t(j + 1) * 4));
++                        else {
++                            fmt::print(output_file, "    ctx->pc = GDL_PC(ctx, 0x{:08X});\n", vegas_end);
++                            N64Recomp::vegas_chain(output_file, N64Recomp::vegas_chunk_name ? N64Recomp::vegas_chunk_name(vegas_end) : std::string{});
++                        }
++                    }
++                    fmt::print(output_file, "}}\n");
++                }
++                if (threaded) print_block_header();
++                fmt::print(output_file, "    if (!{}(ctx, rdram, UINT32_C(0x{:08X}), UINT32_C(0x{:08X}), {}, {}, {}, GDL_PC(ctx, 0x{:08X}), UINT32_C(0x{:08X})))\n",
++                           threaded ? "gdl_block_enter3" : "gdl_block_enter2", pc, vegas_raw[i], total, prefix, costs[total - 1], last_pc, last_raw);
++                delegate(pc, 0);
++                if (!emit_members(0, false)) return false;
 +                flow_in = !unit;
 +                if (threaded) {
 +                    if (!unit) { go_index = j + 1; if (j + 1 < count) starts.insert(j + 1); }
@@ -988,7 +1069,7 @@ index e6761f4..288eb8a 100644
          // Second pass, emit code for each instruction and emit labels
          auto cur_label = branch_labels.cbegin();
          vram = func.vram;
-@@ -837,6 +1364,14 @@ bool recompile_function_impl(GeneratorType& generator, const N64Recomp::Context&
+@@ -837,6 +1445,14 @@ bool recompile_function_impl(GeneratorType& generator, const N64Recomp::Context&
          bool in_likely_delay_slot = false;
          const auto& section = context.sections[func.section_index];
          size_t reloc_index = 0;
@@ -1003,7 +1084,7 @@ index e6761f4..288eb8a 100644
          for (size_t instr_index = 0; instr_index < instructions.size(); ++instr_index) {
              bool had_link_branch = needs_link_branch;
              bool is_branch_likely = false;
-@@ -845,6 +1380,12 @@ bool recompile_function_impl(GeneratorType& generator, const N64Recomp::Context&
+@@ -845,6 +1461,12 @@ bool recompile_function_impl(GeneratorType& generator, const N64Recomp::Context&
                  generator.emit_goto(fmt::format("skip_{}", num_likely_branches));
              }
              // If there are any other branch labels to insert and we're at the next one, insert it
@@ -1016,7 +1097,7 @@ index e6761f4..288eb8a 100644
              if (cur_label != branch_labels.end() && vram >= *cur_label) {
                  generator.emit_label(fmt::format("L_{:08X}", *cur_label));
                  ++cur_label;
-@@ -857,8 +1398,7 @@ bool recompile_function_impl(GeneratorType& generator, const N64Recomp::Context&
+@@ -857,8 +1479,7 @@ bool recompile_function_impl(GeneratorType& generator, const N64Recomp::Context&
  
              // Process the current instruction and check for errors
              if (process_instruction(generator, context, func, func_index, stats, jtbl_lw_instructions, jtbl_addu_gp_instructions, instr_index, instructions, output_file, false, needs_link_branch, num_link_branches, reloc_index, needs_link_branch, is_branch_likely, tag_reference_relocs, static_funcs_out) == false) {
@@ -1026,7 +1107,7 @@ index e6761f4..288eb8a 100644
                  return false;
              }
              // If a link return branch was generated, advance the number of link return branches
-@@ -878,6 +1418,12 @@ bool recompile_function_impl(GeneratorType& generator, const N64Recomp::Context&
+@@ -878,6 +1499,12 @@ bool recompile_function_impl(GeneratorType& generator, const N64Recomp::Context&
          }
      }
  
@@ -1039,7 +1120,7 @@ index e6761f4..288eb8a 100644
      // Terminate the function
      generator.emit_function_end();
      
-@@ -886,8 +1432,114 @@ bool recompile_function_impl(GeneratorType& generator, const N64Recomp::Context&
+@@ -886,8 +1513,114 @@ bool recompile_function_impl(GeneratorType& generator, const N64Recomp::Context&
  
  // Wrap the templated function with CGenerator as the template parameter.
  bool N64Recomp::recompile_function(const N64Recomp::Context& context, size_t function_index, std::ostream& output_file, std::span<std::vector<uint32_t>> static_funcs_out, bool tag_reference_relocs) {
@@ -1158,7 +1239,7 @@ index e6761f4..288eb8a 100644
  bool N64Recomp::recompile_function_custom(Generator& generator, const Context& context, size_t function_index, std::ostream& output_file, std::span<std::vector<uint32_t>> static_funcs_out, bool tag_reference_relocs) {
 diff --git a/src/vegas_codegen.h b/src/vegas_codegen.h
 new file mode 100644
-index 0000000..dc656b8
+index 0000000..4db9c47
 --- /dev/null
 +++ b/src/vegas_codegen.h
 @@ -0,0 +1,487 @@

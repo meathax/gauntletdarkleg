@@ -226,19 +226,54 @@ inline bool forced_device(Device &d){
 }
 
 // ---- Shared look: the quiet backdrop, the thin gold rule and the focus bar.
+// The shared backdrop of every full-screen menu: dark smoke over whatever is behind, a warm glow from below and
+// drifting embers (menu_theme::atmosphere). `alpha` is the cover of the dark fill (0..255).
 inline void backdrop(ImDrawList *bg,ImVec2 display,int alpha=205){
-    bg->AddRectFilled(ImVec2(0,0),display,IM_COL32(6,4,8,alpha));
-    const ImU32 glow=IM_COL32(64,40,26,70),clear=IM_COL32(0,0,0,0);
-    bg->AddRectFilledMultiColor(ImVec2(0,0),ImVec2(display.x,display.y*0.30f),glow,glow,clear,clear);
+    bg->AddRectFilled(ImVec2(0,0),display,IM_COL32(7,5,6,alpha));
+    menu_theme::atmosphere(bg,display,ImGui::GetTime(),std::clamp(float(alpha)/205.0f,0.35f,1.0f));
 }
 inline void rule(ImDrawList *list,float x0,float x1,float y,float alpha=0.55f){
     menu_theme::rule(list,x0,x1,y,ui::fade(ui::palette().accent,alpha));
 }
+// The focus: a band of torchlight from the left (bright gold edge, warm fill fading to the right, gold hairlines).
 inline void focus_bar(ImDrawList *list,ImRect r,float s,float strength=1.0f){
+    if(strength<=0.0f)return;
     const auto &c=ui::palette();
-    list->AddRectFilled(r.Min,r.Max,ui::fade(c.accent,0.18f*strength),3*s);
-    list->AddRect(r.Min,r.Max,ui::fade(c.accent,0.48f*strength),3*s,std::max(1.0f,s));
-    list->AddRectFilled(r.Min,ImVec2(r.Min.x+std::max(2.0f,3*s),r.Max.y),ui::fade(c.accent,strength));
+    const float k=strength*(0.92f+0.08f*float(std::sin(ImGui::GetTime()*2.6)));
+    const ImU32 warm=ui::fade(c.accent,0.30f*k),cool=ui::fade(c.accent,0.06f*k);
+    list->AddRectFilledMultiColor(r.Min,r.Max,warm,cool,cool,warm);
+    const float t=std::max(1.0f,std::round(s));
+    const ImU32 line=ui::fade(c.accent,0.70f*k),fade=ui::fade(c.accent,0.0f);
+    list->AddRectFilledMultiColor(r.Min,ImVec2(r.Max.x,r.Min.y+t),line,fade,fade,line);
+    list->AddRectFilledMultiColor(ImVec2(r.Min.x,r.Max.y-t),r.Max,line,fade,fade,line);
+    const float edge=std::max(2.0f,std::round(3*s));
+    list->AddRectFilled(r.Min,ImVec2(r.Min.x+edge,r.Max.y),ui::fade(c.accent,strength));
+    list->AddRectFilled(r.Min,ImVec2(r.Min.x+edge*3,r.Max.y),ui::fade(c.accent,0.16f*k));
+}
+// A screen heading in the game's title lettering: warm gold fading down to bronze, a soft glow, and gold rules with a
+// gem at their ends on both sides. Centred on `cx`; returns its size.
+inline ImVec2 heading(ImDrawList *list,const char *layer,const std::string &id,float cx,float y,const char *value,float px,float limit=0){
+    const float s=ui::scale();
+    ImFont *font=menu_theme::title_font();
+    ImVec2 e=font->CalcTextSizeA(px,FLT_MAX,0,value);
+    if(limit>0)e.x=std::min(e.x,limit);
+    const ImVec2 at(std::round(cx-e.x*0.5f),std::round(y));
+    // Glow behind the lettering.
+    list->AddRectFilledMultiColor(ImVec2(at.x-px*0.6f,at.y+e.y*0.15f),ImVec2(cx,at.y+e.y*0.95f),IM_COL32(255,170,60,0),IM_COL32(255,170,60,26),IM_COL32(255,170,60,26),IM_COL32(255,170,60,0));
+    list->AddRectFilledMultiColor(ImVec2(cx,at.y+e.y*0.15f),ImVec2(at.x+e.x+px*0.6f,at.y+e.y*0.95f),IM_COL32(255,170,60,26),IM_COL32(255,170,60,0),IM_COL32(255,170,60,0),IM_COL32(255,170,60,26));
+    const int first=list->VtxBuffer.Size;
+    title(list,layer,id,at,value,px,IM_COL32_WHITE,limit);
+    // The shadow title() drew stays dark: only shade the bright pass (the last half of what it added).
+    const int count=list->VtxBuffer.Size-first;
+    ImGui::ShadeVertsLinearColorGradientKeepAlpha(list,first+count/2,list->VtxBuffer.Size,ImVec2(at.x,at.y+e.y*0.2f),ImVec2(at.x,at.y+e.y*0.95f),
+                                                  IM_COL32(255,236,186,255),IM_COL32(214,150,58,255));
+    const float gap=std::round(18*s),len=std::round(std::min(150.0f*s,px*3.2f)),ry=std::round(at.y+e.y*0.56f),t=std::max(1.0f,std::round(s));
+    const ImU32 gold=IM_COL32(222,172,74,220),clear=IM_COL32(222,172,74,0);
+    list->AddRectFilledMultiColor(ImVec2(at.x-gap-len,ry),ImVec2(at.x-gap,ry+t),clear,gold,gold,clear);
+    list->AddRectFilledMultiColor(ImVec2(at.x+e.x+gap,ry),ImVec2(at.x+e.x+gap+len,ry+t),gold,clear,clear,gold);
+    menu_theme::gem(list,ImVec2(at.x-gap,ry+t*0.5f),std::round(4.5f*s),gold);
+    menu_theme::gem(list,ImVec2(at.x+e.x+gap,ry+t*0.5f),std::round(4.5f*s),gold);
+    return e;
 }
 
 }

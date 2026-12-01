@@ -274,6 +274,17 @@ def cmd_compose(a):
         fm = (shared & (np.abs(mine - med).max(-1) < 10)).astype(np.float32)   # and this column shows it too
         fm = np.asarray(Image.fromarray((fm * 255).astype(np.uint8)).filter(ImageFilter.MinFilter(3)).resize((W, H), Image.BILINEAR)
                         .filter(ImageFilter.GaussianBlur(S8 * 0.6)), np.float32)[..., None] / 255.0
+        # Exclude shared purple background in the base, while keeping the
+        # highlights and nearby dark pixels that form the silver frame.
+        import cv2
+        blue = (old[..., 2] - old[..., 0] > 22) & (old[..., 2] - old[..., 1] > 18)
+        rgbmax, rgbmin = old.max(-1), old.min(-1)
+        metal = ((rgbmax > 95) & ((rgbmax - rgbmin) < 45)).astype(np.uint8)
+        metal = cv2.dilate(metal, np.ones((17, 17), np.uint8)) > 0
+        blue &= ~metal
+        blue[:COL_H * S8] = False
+        reject = cv2.GaussianBlur(blue.astype(np.float32), (0, 0), 3.0)[..., None]
+        fm *= 1.0 - reject
         res = (new * (1 - fm) + old * fm).clip(0, 255).astype(np.uint8)
         res = real_header(res, mine[:COL_H], PLAYER[cl], S8, layout=med[:COL_H])
         full = Image.fromarray(res)

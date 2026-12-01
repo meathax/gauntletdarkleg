@@ -61,18 +61,20 @@ private:
 class Executor {
 public:
     Executor() {
+        // Spinning is only useful when the spinning threads have cores of their own.
+        spin_ = std::thread::hardware_concurrency() >= 6;
         try {
             for (unsigned id = 1; id < max_threads; ++id)
                 workers_.emplace_back([this, id] { worker(id); });
         } catch (...) {
-            { std::lock_guard lock(state_); stopping_ = true; }
+            { std::lock_guard lock(state_); stopping_.store(true, std::memory_order_relaxed); }
             for (auto &ready : ready_) ready.notify_all();
             for (auto &thread : workers_) if (thread.joinable()) thread.join();
             throw;
         }
     }
     ~Executor() {
-        { std::lock_guard lock(state_); stopping_ = true; }
+        { std::lock_guard lock(state_); stopping_.store(true, std::memory_order_relaxed); }
         for (auto &ready : ready_) ready.notify_all();
         for (auto &thread : workers_) thread.join();
     }
@@ -87,19 +89,26 @@ public:
             next_.store(0, std::memory_order_relaxed);
             threads_ = threads;
             anisotropy_ = anisotropy;
-            remaining_ = threads - 1;
+            remaining_.store(threads - 1, std::memory_order_relaxed);
             error_ = nullptr;
-            ++generation_;
+            generation_.fetch_add(1, std::memory_order_release);
         }
         // Sleeping workers outside this selection need not contend for the
         // state mutex on every flush. Shutdown still wakes the entire pool.
+        // A worker that is still in its short post-flush spin sees the new
+        // generation without a kernel wake; notify on its condvar is then cheap.
         for (unsigned id = 1; id < threads; ++id)
             ready_[id - 1].notify_one();
         execute(0, jobs, anisotropy);
+        // The jobs are usually all claimed by now; the last worker is typically
+        // still finishing its final unit. A brief spin avoids a sleep/wake cycle.
+        if (spin_)
+            for (unsigned i = 0; i < main_spin && remaining_.load(std::memory_order_acquire) != 0; ++i)
+                cpu_relax();
         std::exception_ptr error;
         {
             std::unique_lock lock(state_);
-            complete_.wait(lock, [this] { return remaining_ == 0; });
+            complete_.wait(lock, [this] { return remaining_.load(std::memory_order_acquire) == 0; });
             jobs_ = nullptr;
             error = error_;
         }
@@ -107,6 +116,14 @@ public:
     }
 
 private:
+    static constexpr unsigned main_spin = 1000, worker_spin = 400;
+    static void cpu_relax() noexcept {
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__)
+        __builtin_ia32_pause();
+#else
+        std::this_thread::yield();
+#endif
+    }
     void remember_error() noexcept {
         std::lock_guard lock(state_);
         if (!error_) error_ = std::current_exception();
@@ -126,17 +143,28 @@ private:
     void worker(unsigned id) noexcept {
         uint64_t seen = 0;
         for (;;) {
+            // Flushes arrive in bursts (one per draw/state change): spin briefly for the next one
+            // before paying for a condition-variable sleep and wake.
+            if (spin_)
+                for (unsigned i = 0; i < worker_spin && generation_.load(std::memory_order_acquire) == seen &&
+                                     !stopping_.load(std::memory_order_relaxed); ++i)
+                    cpu_relax();
             std::unique_lock lock(state_);
-            ready_[id - 1].wait(lock, [this, &seen] { return stopping_ || generation_ != seen; });
-            if (stopping_) return;
-            seen = generation_;
+            ready_[id - 1].wait(lock, [this, &seen] {
+                return stopping_.load(std::memory_order_relaxed) || generation_.load(std::memory_order_relaxed) != seen;
+            });
+            if (stopping_.load(std::memory_order_relaxed)) return;
+            seen = generation_.load(std::memory_order_relaxed);
             if (id >= threads_) continue;
             const auto *jobs = jobs_;
             const unsigned anisotropy = anisotropy_;
             lock.unlock();
             execute(id, *jobs, anisotropy);
-            lock.lock();
-            if (--remaining_ == 0) complete_.notify_one();
+            // Only the last finisher touches the mutex (to avoid a lost wakeup of the dispatcher).
+            if (remaining_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                std::lock_guard notify(state_);
+                complete_.notify_one();
+            }
         }
     }
     std::mutex dispatch_, state_;
@@ -144,11 +172,15 @@ private:
     std::condition_variable complete_;
     std::vector<std::thread> workers_;
     const std::vector<Job> *jobs_ = nullptr;
-    std::atomic<size_t> next_{0};
-    uint64_t generation_ = 0;
-    unsigned threads_ = 1, remaining_ = 0, anisotropy_ = 1;
+    // The job cursor is hammered by every participating thread: keep it, and the
+    // completion counter, off the cache lines of the mutexes and condition variables.
+    alignas(64) std::atomic<size_t> next_{0};
+    alignas(64) std::atomic<unsigned> remaining_{0};
+    alignas(64) std::atomic<uint64_t> generation_{0};
+    unsigned threads_ = 1, anisotropy_ = 1;
     std::exception_ptr error_;
-    bool stopping_ = false;
+    std::atomic<bool> stopping_{false};
+    bool spin_ = false;
 };
 
 std::shared_ptr<Executor> acquire_executor() {

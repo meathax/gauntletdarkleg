@@ -70,14 +70,6 @@ bool CommandFifo::write(uint32_t address,uint32_t value){
     }
     return stored;
 }
-uint32_t CommandFifo::peek(uint32_t offset)const{
-    if(offset>=state_.depth)throw std::underflow_error("Voodoo command FIFO peek exceeds available depth");
-    return read_le(framebuffer_,(state_.read_index+offset)&mask_);
-}
-void CommandFifo::consume(uint32_t words){
-    if(words>state_.depth)throw std::underflow_error("Voodoo command FIFO consume exceeds available depth");
-    state_.read_index+=words;state_.depth-=words;
-}
 
 WordFifo::WordFifo(){use_pci_storage();}
 WordFifo::WordFifo(std::span<uint8_t> storage){configure(storage);}

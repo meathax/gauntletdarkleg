@@ -409,7 +409,7 @@ void CameraTitleStart(void)
     if (w <= 0)
         return;
     w = w + 0x3C;
-    h = h + 0x10;
+    h = h + 0x16;
     gaddr b = MBAddBlitByName(STR_TEXTSCROLL, (int16_t)(0x100 - w / 2), h / 2 + 0x114);
     U32(G_CAM_OVERLAY_BLIT) = b;
     I16(b + 0xC) = (int16_t)w;
@@ -443,9 +443,14 @@ static void title_scroll(gaddr frame)
         return;
     }
     s = F32(G_CAM_TITLE_SCALE);
+    gaddr title = U32(G_LEVEL_INFO) + 0x14;
+    /* Preserve the Gothic title's proportions when a long realm name grows in. */
+    int32_t title_width = TextStringWidth(title, 6, s);
+    if (title_width > 464)
+        s *= 464.0f / (float)title_width;
     F32(frame + 0x10) = s;
-    U32(frame + 0x14) = U32(G_LEVEL_INFO) + 0x14;
-    TextPrintfScaled(-0x100, 0x30 - (int32_t)(s * 16.0f), 6, 0xFFFFFF, s, U32(G_LEVEL_INFO) + 0x14);
+    U32(frame + 0x14) = title;
+    TextPrintfScaled(-0x100, 0x30 - (int32_t)(s * 16.0f), 6, 0xFFFFFF, s, title);
     uint32_t flags = U32(U32(G_LEVEL_INFO));
     int32_t msg;
     gaddr sound;

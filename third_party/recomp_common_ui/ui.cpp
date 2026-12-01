@@ -416,11 +416,28 @@ bool button(const char* label, Kind kind, float width, bool enabled, float heigh
             window->DrawList->AddRect(shown.Min, shown.Max, fade(kind == Kind::Primary ? p.primary : p.separator, 0.7f), radius, line);
             ink = mix(p.tertiary, p.secondary, 0.5f);
         } else {
-            window->DrawList->AddRectFilled(shown.Min, shown.Max, kind == Kind::Ghost ? fade(p.control_hover, 0.35f + 0.65f * hover) : fill, radius);
-            bevel(window->DrawList, shown, radius);
-            if (kind != Kind::Primary) {
-                window->DrawList->AddRect(shown.Min, shown.Max, mix(kind == Kind::Ghost ? fade(p.accent, 0.55f) : p.secondary, p.accent, hover), radius, line);
+            // Carved buttons: primary is torch gold over dark bronze (ivory words), the others obsidian with a bronze
+            // rim that warms to gold under the cursor.
+            ImDrawList* dl = window->DrawList;
+            if (kind == Kind::Primary) {
+                const ImU32 top = mix(IM_COL32(128, 86, 30, 255), IM_COL32(164, 112, 40, 255), hover);
+                const ImU32 bottom = mix(IM_COL32(66, 38, 14, 255), IM_COL32(90, 56, 20, 255), hover);
+                dl->AddRectFilled(shown.Min, shown.Max, bottom, radius);
+                const int first = dl->VtxBuffer.Size;
+                dl->AddRectFilled(shown.Min, shown.Max, IM_COL32_WHITE, radius);
+                ImGui::ShadeVertsLinearColorGradientKeepAlpha(dl, first, dl->VtxBuffer.Size, shown.Min, ImVec2(shown.Min.x, shown.Max.y), top, bottom);
+                dl->AddRect(shown.Min, shown.Max, mix(fade(p.accent, 0.8f), p.accent, hover), radius, line);
+                ink = IM_COL32(255, 240, 212, 255);
+            } else {
+                const ImU32 top = kind == Kind::Ghost ? fade(p.control_hover, 0.35f + 0.65f * hover) : mix(IM_COL32(44, 33, 31, 255), IM_COL32(64, 47, 40, 255), hover);
+                const ImU32 bottom = kind == Kind::Ghost ? top : mix(IM_COL32(20, 15, 15, 255), IM_COL32(32, 24, 22, 255), hover);
+                dl->AddRectFilled(shown.Min, shown.Max, bottom, radius);
+                const int first = dl->VtxBuffer.Size;
+                dl->AddRectFilled(shown.Min, shown.Max, IM_COL32_WHITE, radius);
+                ImGui::ShadeVertsLinearColorGradientKeepAlpha(dl, first, dl->VtxBuffer.Size, shown.Min, ImVec2(shown.Min.x, shown.Max.y), top, bottom);
+                dl->AddRect(shown.Min, shown.Max, mix(kind == Kind::Ghost ? fade(p.accent, 0.45f) : fade(p.separator, 1.0f), p.accent, hover), radius, line);
             }
+
         }
         alpha = 1.0f;
     } else {
