@@ -899,8 +899,9 @@ inline void build(const gdl::scene::SceneFrame& f, const gdl::scene::ViewState& 
                 rmax = std::max(rmax, std::sqrt(wp[i * 3] * wp[i * 3] + wp[i * 3 + 2] * wp[i * 3 + 2]));
                 ymin = std::min(ymin, wp[i * 3 + 1]); ymax = std::max(ymax, wp[i * 3 + 1]);
             }
-            std::fprintf(stderr, "HUBOBJ t %.3f idx %04X verts %zu c %.2f %.2f %.2f hr %.2f rmax %.2f y %.2f..%.2f m %.3f %.3f\n", f.state.game_time,
-                         ob.obj_id & 0xFFFFu, n, c[0], c[1], c[2], std::sqrt(c[0] * c[0] + c[2] * c[2]), rmax, ymin, ymax, w[0], w[2]);
+            std::fprintf(stderr, "HUBOBJ t %.3f idx %04X verts %zu c %.2f %.2f %.2f hr %.2f rmax %.2f y %.2f..%.2f m %.3f %.3f tex %X tris %zu type %d\n",
+                         f.state.game_time, ob.obj_id & 0xFFFFu, n, c[0], c[1], c[2], std::sqrt(c[0] * c[0] + c[2] * c[2]), rmax, ymin, ymax, w[0],
+                         w[2], g->tris.empty() ? 0u : g->tris[0].tex, g->tris.size(), g->mesh_type);
         }
     }
     static const unsigned skip_mask = [] { const char* e = std::getenv("GDL_HUB_SKIP"); return e && *e ? static_cast<unsigned>(std::strtoul(e, nullptr, 0)) : 0u; }();   // diagnostic: bit = realm id
@@ -969,6 +970,112 @@ inline void build(const gdl::scene::SceneFrame& f, const gdl::scene::ViewState& 
             break;
         }
     }
+}
+
+// ---- Stage-select boss keys: the realm's 3D key model (pickup pack record BOSSKEY@<letter>) in place of its key card ----
+// MapScreenStart (src/ui/character_select_map2.c) hangs eight nodes "RUNE_ONXS<c>_KEY" (CS_LEVEL_NODES 0x802017F0,
+// c = the hub table's letter, CS_LEVELS 0x80155850 + i * 0x24 + 4) below the map root that also holds the twelve rune
+// stones, and hides each one (node flag 1) unless the players hold that realm's passport bit (its boss beaten). Each
+// node draws one flat two-triangle type-12 card of model 9 (objects 0x1D..0x24, one 64x128 /worldsel key picture:
+// records 37, 55, 60, 63, 65, 294, 312, 440) lying in the wheel's plane, its bow pointing out from the wheel centre,
+// so the card turns with the wheel as the stage selection scrolls. Gate: GDL_SCENE_PROPS (the pickup-models option)
+// and GDL_HUB_KEYS (default 1; 0 keeps the arcade cards).
+inline constexpr uint32_t kHubLevelNodes = 0x802017F0u, kHubLevels = 0x80155850u;
+inline bool hub_keys_enabled() {
+    static const bool on = [] { const char* e = std::getenv("GDL_HUB_KEYS"); return !(e && *e == '0'); }();
+    return on;
+}
+// Turning angle of the stage-select keys at game time t: the model's own spin rate, else one turn in about four seconds.
+// Each realm starts at its own phase (golden-angle steps), so the keys on the wheel are never all edge-on at once.
+inline float hub_key_angle(float spin, float t, char letter) {
+    return (spin > 0.05f ? spin : 1.6f) * t + 2.3999632f * static_cast<float>(letter - 'A');
+}
+// The realm letter of a stage-select key card ('A' castle .. 'K' sky), 0 for any other draw.
+template <class Ram>
+inline char hub_key_letter(const Ram& ram, const gdl::scene::SceneObject& o) {
+    if ((o.obj_id >> 16) != 9u || !ram.ok(kHubLevelNodes, 32) || !ram.ok(kHubLevels, 8 * 0x24)) return 0;
+    for (uint32_t i = 0; i < 8; ++i) {
+        const uint32_t n = ram.u32(kHubLevelNodes + i * 4u);
+        if (!n || (n != o.node && n != o.parent)) continue;
+        // the node name's letter (+4: C D F I L M N P) is the worldsel model's own; the realm is the entry's level id (+0)
+        const int32_t realm = static_cast<int32_t>(ram.u32(kHubLevels + i * 0x24u));
+        return realm >= 1 && realm <= 26 ? static_cast<char>('A' + realm - 1) : 0;
+    }
+    return 0;
+}
+// Rows of each realm's 64x128 /worldsel key picture that hold the key (alpha > 32), as top / bottom fractions of the
+// card from its top edge (measured on build/hdtex_full/originals: A 17..105, B 6..117, C 6..117, D 12..117, G 6..120,
+// I 14..116, J 11..116, K 9..110 of 128 rows).
+inline bool hub_key_rows(char letter, float& top, float& bottom) {
+    switch (letter) {
+    case 'A': top = 17.0f; bottom = 106.0f; break;
+    case 'B': case 'C': top = 6.0f; bottom = 118.0f; break;
+    case 'D': top = 12.0f; bottom = 118.0f; break;
+    case 'G': top = 6.0f; bottom = 121.0f; break;
+    case 'I': top = 14.0f; bottom = 117.0f; break;
+    case 'J': top = 11.0f; bottom = 117.0f; break;
+    case 'K': top = 9.0f; bottom = 111.0f; break;
+    default: top = 0.0f; bottom = 128.0f; return false;
+    }
+    top /= 128.0f; bottom /= 128.0f;
+    return true;
+}
+// World matrix of the key model (normalised: height 1, base at y = 0, picture side -z) on its card: up = the picture's
+// up (texture v falling), exactly as tall as the key in the card's picture (hub_key_rows) and standing on that key's
+// lower edge, so it covers what the picture covered; centred across the card, its picture side towards the camera, in
+// the card's plane; it turns about the picture's up axis by `angle`, the near side moving to the picture's right (as
+// the arcade boss-key flipbooks turn). False when the card has no usable picture frame.
+template <class Mesh>
+inline bool hub_key_world(const Mesh& g, const gdl::scene::Mat34& w, const gdl::scene::Mat34& cam, char letter, float angle,
+                          gdl::scene::Mat34& out) {
+    const size_t n = std::min(g.vertex_count(), g.uv.size() / 2);
+    if (n < 3 || g.pos.size() < n * 3) return false;
+    std::vector<float> p(n * 3);
+    float m[3] = {0, 0, 0}, mu = 0, mv = 0;
+    for (size_t i = 0; i < n; ++i) {
+        gdl::scene::mat_xform(w, &g.pos[i * 3], &p[i * 3]);
+        for (int k = 0; k < 3; ++k) m[k] += p[i * 3 + k];
+        mu += g.uv[i * 2]; mv += g.uv[i * 2 + 1];
+    }
+    for (float& x : m) x /= static_cast<float>(n);
+    mu /= static_cast<float>(n); mv /= static_cast<float>(n);
+    float r[3] = {0, 0, 0}, up[3] = {0, 0, 0};
+    for (size_t i = 0; i < n; ++i)
+        for (int k = 0; k < 3; ++k) {
+            const float d = p[i * 3 + k] - m[k];
+            r[k] += d * (g.uv[i * 2] - mu);
+            up[k] -= d * (g.uv[i * 2 + 1] - mv);
+        }
+    auto dot = [](const float* a, const float* b) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; };
+    auto unit = [&](float* a) { const float l = std::sqrt(dot(a, a)); if (!(l > 1e-6f)) return false; for (int k = 0; k < 3; ++k) a[k] /= l; return true; };
+    if (!unit(up)) return false;
+    const float ru = dot(r, up);
+    for (int k = 0; k < 3; ++k) r[k] -= ru * up[k];
+    if (!unit(r)) return false;
+    float lo = 1e30f, hi = -1e30f, rlo = 1e30f, rhi = -1e30f;
+    for (size_t i = 0; i < n; ++i) {
+        const float d[3] = {p[i * 3] - m[0], p[i * 3 + 1] - m[1], p[i * 3 + 2] - m[2]};
+        lo = std::min(lo, dot(d, up)); hi = std::max(hi, dot(d, up));
+        rlo = std::min(rlo, dot(d, r)); rhi = std::max(rhi, dot(d, r));
+    }
+    if (!(hi > lo)) return false;
+    // z: away from the camera (the model's picture side, -z, faces it); x completes a right-handed frame (x = y cross z)
+    float z[3] = {r[1] * up[2] - r[2] * up[1], r[2] * up[0] - r[0] * up[2], r[0] * up[1] - r[1] * up[0]};
+    const float toward[3] = {cam[9] - m[0], cam[10] - m[1], cam[11] - m[2]};
+    if (dot(z, toward) > 0.0f) for (float& c : z) c = -c;
+    const float x[3] = {up[1] * z[2] - up[2] * z[1], up[2] * z[0] - up[0] * z[2], up[0] * z[1] - up[1] * z[0]};
+    // the near side (-z) goes towards -x as the angle grows: turn the other way when x is the picture's right
+    const float a = dot(x, r) > 0.0f ? -angle : angle;
+    float top = 0.0f, bottom = 1.0f;
+    hub_key_rows(letter, top, bottom);
+    const float c = std::cos(a), s = std::sin(a), size = (hi - lo) * (bottom - top), base = lo + (hi - lo) * (1.0f - bottom);
+    for (int k = 0; k < 3; ++k) {
+        out[k] = (c * x[k] - s * z[k]) * size;
+        out[3 + k] = up[k] * size;
+        out[6 + k] = (s * x[k] + c * z[k]) * size;
+        out[9 + k] = m[k] + up[k] * base + r[k] * 0.5f * (rlo + rhi);
+    }
+    return true;
 }
 
 } // namespace gdl::scene_render::realm_hub

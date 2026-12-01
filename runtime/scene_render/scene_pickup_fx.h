@@ -1332,15 +1332,18 @@ float4 fx_gleam(float2 q, float t, float seed, float3 c0, float3 c1) {
 //  - burst: every 2.8 s six stars flash at once on a ring round the key at staggered heights, sparks fly out from the
 //    key's middle in every direction and a ring sweeps out across the floor.
 // Every point is tested against the scene depth (vis_at): a hero in front hides it.
+// subtle (the stage-select keys on the rune wheel, sparkle variant 5; scene_realm_hub_fx.h): only a soft, tight halo,
+// five orbiting stars with short tails and five twinkles, at a fraction of the strength; no floor, motes or bursts. The
+// in-world key passes the literal false, so its code is unchanged.
 static const float3 kBossBlue = float3(0.30, 0.44, 1.00), kBossIce = float3(0.80, 0.90, 1.00);
-float3 fx_bosskey(float t, float seed) {
+float3 fx_bosskey(float t, float seed, bool subtle) {
     float3 col = float3(0, 0, 0), m;
     float3 C = mpt(float3(0, 0.55, 0));
     if (C.z <= 0.0) return col;
     float u = max(px_len(C.z, g_hgt), 1.0);              // one key height in target pixels
     float pulse = 0.5 + 0.5 * sin(t * 2.2 + seed * TAU);
     float bph = frac(t / 2.8 + seed * 0.37);              // burst cycle
-    float burst = smoothstep(0.0, 0.025, bph) * exp(-bph * 5.0);
+    float burst = subtle ? 0.0 : smoothstep(0.0, 0.025, bph) * exp(-bph * 5.0);
     bool on = surf(m);
     float on_key = on ? step(abs(m.x), 0.42) * step(abs(m.z), 0.42) * smoothstep(0.04, 0.14, m.y) * step(m.y, 1.06) : 0.0;
     float gk = gain_k(0.9);
@@ -1349,11 +1352,12 @@ float3 fx_bosskey(float t, float seed) {
         float2 a = to_px(mpt(float3(0, 0.02, 0))), b = to_px(mpt(float3(0, 1.04, 0)));
         float d = seg_dist(g_pxy, a, b) / u;
         float aura = exp(-d * d * 12.0) * 0.45 + exp(-d * d * 2.6) * 0.28;
+        if (subtle) aura = exp(-d * d * 16.0) * 0.16;
         aura *= (0.70 + 0.30 * pulse + 0.60 * burst) * vis_at(C, 0.35 * g_hgt) * (1.0 - 0.8 * on_key);
         col += lerp(kBossBlue, kBossIce, 0.2) * aura * 0.75 * gk;
     }
     // the floor under the key (it may float above it): a turning dashed ring, a faint disc and the burst's ring sweeping out
-    if (on) {
+    if (on && !subtle) {
         float fl = smoothstep(-0.95, -0.65, m.y) * smoothstep(0.3, 0.1, m.y) * (1.0 - on_key);
         float rr = length(m.xz);
         float ang = atan2(m.z, m.x);
@@ -1366,6 +1370,7 @@ float3 fx_bosskey(float t, float seed) {
     }
     // swirl: glitter stars orbiting round the key over its whole height, each with a blue tail
     [unroll] for (int k = 0; k < 12; ++k) {
+        if (subtle && k >= 5) continue;
         float fk = k;
         float dir = (k & 1) ? -1.0 : 1.0;
         float yph = frac(fk * 0.618 + t * 0.05 + seed);    // heights spread over the key, climbing slowly
@@ -1375,10 +1380,12 @@ float3 fx_bosskey(float t, float seed) {
         float ang = dir * (t * (1.3 + 0.25 * h11(fk + seed * 9.0))) + fk * 2.39996 + seed * TAU;
         float tw = 0.55 + 0.45 * sin(t * 8.0 + fk * 2.3);
         [unroll] for (int j = 0; j < 4; ++j) {
+            if (subtle && j >= 2) continue;
             float aj = ang - dir * j * 0.22;
             float3 P = mpt(float3(cos(aj) * rr, y - j * 0.012, sin(aj) * rr));
             if (P.z <= 0.0) continue;
             float v = vis_at(P, 0.06 * g_hgt) * life;
+            if (subtle) v *= 0.45;
             if (j == 0) {
                 float2 dl = (g_pxy - to_px(P)) / max(u * 0.05, 0.8);
                 col += lerp(kBossBlue, kBossIce, 0.85) * star_shape(dl) * tw * v * 0.8 * gk;
@@ -1390,6 +1397,7 @@ float3 fx_bosskey(float t, float seed) {
     }
     // glitter cloud: pin-point stars popping in and out on every side of the key
     [unroll] for (int g = 0; g < 14; ++g) {
+        if (subtle && g >= 5) continue;
         float per = 0.9 + 0.35 * h11(g * 3.7 + seed * 11.0);
         float cyc = t / per + h11(g * 1.9 + seed * 5.0);
         float ph = frac(cyc);
@@ -1400,8 +1408,9 @@ float3 fx_bosskey(float t, float seed) {
         if (P.z <= 0.0) continue;
         float tw = pow(saturate(sin(PI * ph)), 4.0);
         float2 dl = (g_pxy - to_px(P)) / max(u * 0.042 * (0.5 + 0.5 * tw), 0.7);
-        col += kBossIce * star_shape(dl) * tw * vis_at(P, 0.08 * g_hgt) * 0.7 * gk;
+        col += kBossIce * star_shape(dl) * tw * vis_at(P, 0.08 * g_hgt) * (subtle ? 0.35 : 0.7) * gk;
     }
+    if (subtle) return col;
     // motes rising from below, off the ground ring, up past the key
     [unroll] for (int j2 = 0; j2 < 8; ++j2) {
         float cyc = t * 0.33 + j2 / 8.0 + seed * 2.3;
@@ -1479,7 +1488,8 @@ float4 fx_sparkle(float2 q, float t, float seed, float3 c0, float3 c1) {
         float2 dl = (g_pxy - to_px(P)) / sz;
         col += lerp(c0, c1, 0.5) * exp(-dot(dl, dl) * 1.6) * sin(PI * mph) * 0.9 * vis_at(P, 0.14 * g_hgt) * gain_k(0.92);
     }
-    if (g_var > 3.5) col += fx_bosskey(t, seed);
+    if (g_var > 4.5) col += fx_bosskey(t, seed, true);        // variant 5: the stage-select keys (subtle)
+    else if (g_var > 3.5) col += fx_bosskey(t, seed, false);
     return float4(col, 0.0);
 }
 

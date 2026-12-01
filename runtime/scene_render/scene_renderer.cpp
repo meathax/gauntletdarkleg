@@ -2983,6 +2983,7 @@ struct SceneRenderer::Impl {
     bool hub_built_ = false;        // hub_fx_ already built this frame (the sky curtain layer is drawn early, the rest after the scene)
     bool hub_sky_early_ = false;    // layer kSkyAlpha already drawn right after the sky ring
     bool hub_ring_seen_ = false;
+    std::vector<std::pair<Mat34, char>> hub_key_fx_;   // stage-select keys drawn this frame (world matrix, realm letter): their subtle sparkle (pfx_draw)
     void realm_hub_pass(const GuestRam& ram, const SceneFrame& f, const ViewState& v, const ViewState& pv, float xs, float ys,
                         float cx, float cy, float pxs, float pys, float pcx, float pcy,
                         const D3D12_CPU_DESCRIPTOR_HANDLE* targets, const D3D12_CPU_DESCRIPTOR_HANDLE& dsv, unsigned layers = ~0u) {
@@ -4202,6 +4203,7 @@ struct SceneRenderer::Impl {
             const bool hub_hide_on = opt.three_d && !opt.exact565 && realm_hub::hub_state(f.state.game_state) &&
                                      (realm_hub::env_gate() > 0 || (realm_hub::env_gate() < 0 && (opt.enhancements & kRealmAtmosphere)));
             hub_built_ = hub_sky_early_ = hub_ring_seen_ = false;
+            hub_key_fx_.clear();
             for (size_t k = 0; k < order->size(); ++k) {
                 const uint16_t oi = (*order)[k];
                 const bool rt_only = oi >= f.objects.size();      // a world object of the ray-traced scene: records only, never drawn
@@ -4223,11 +4225,28 @@ struct SceneRenderer::Impl {
                 const PropLibrary::Icon* prop_icon = nullptr;
                 // kPropKeep (the blue potion: bottle and arcs are one draw): the model first, then the draw itself
                 const bool prop_kept = props_on && !rt_only && props.keeps(o_src.node) && k >= (rt_frame ? rt_split : prop_split);
-                const PropModel* prop = (props_on && g && !rt_only && !prop_kept) ? props.match(o_src, *g, prop_hide, prop_icon) : nullptr;
+                // stage select (realm hub): a realm's boss-key card on the rune wheel -> its 3D key (scene_realm_hub_fx.h hub_key_world)
+                const PropModel* hub_key = nullptr;
+                Mat34 hub_key_mat{};
+                char hub_key_char = 0;
+                if (props_on && g && !rt_only && realm_hub::hub_state(st.game_state) && realm_hub::hub_keys_enabled() && g->mesh_type == 12) {
+                    if (const char letter = hub_key_char = realm_hub::hub_key_letter(ram, o_src)) {
+                        char name[16];
+                        std::snprintf(name, sizeof name, "BOSSKEY@%c", letter);
+                        hub_key = props.by_name(name);
+                        static const bool key_log = std::getenv("GDL_HUB_LOG") != nullptr;
+                        if (key_log) std::fprintf(stderr, "HUBKEY t %.3f obj %04X tex %X letter %c model %s\n", st.game_time, o_src.obj_id & 0xFFFFu,
+                                                  g->tris.empty() ? 0u : g->tris[0].tex, letter, hub_key ? "yes" : "no");
+                        if (hub_key && !realm_hub::hub_key_world(*g, o_src.world, v.cam_matrix, letter,
+                                                                 realm_hub::hub_key_angle(hub_key->spin, st.game_time, letter), hub_key_mat)) hub_key = nullptr;
+                        if (hub_key) hub_key_fx_.emplace_back(hub_key_mat, letter);
+                    }
+                }
+                const PropModel* prop = hub_key ? hub_key : (props_on && g && !rt_only && !prop_kept) ? props.match(o_src, *g, prop_hide, prop_icon) : nullptr;
                 if (prop_hide) continue;                              // another draw of this item carries its model
                 if (prop) {
                     prop_obj = o_src;
-                    prop_obj.world = prop_world(*prop, o_src, *g, st.game_time, v.cam_matrix, prop_icon);
+                    prop_obj.world = hub_key ? hub_key_mat : prop_world(*prop, o_src, *g, st.game_time, v.cam_matrix, prop_icon);
                     prop_obj.model_view = mat_concat(v.view_matrix, prop_obj.world);
                     prop_obj.mv_raw = prop_obj.model_view;
                     prop_obj.flags = 0; prop_obj.lod_flags = 0; prop_obj.path = kPathC; prop_obj.mesh_type = -1;
@@ -4236,7 +4255,10 @@ struct SceneRenderer::Impl {
                     prop_obj.radius = std::max(o_src.radius, prop_obj.world[4]);
                     const SceneObject* card_prev = (prev && prev_index && oi < prev_index->size() && (*prev_index)[oi] >= 0) ? &prev->objects[(*prev_index)[oi]] : nullptr;
                     const float t_prev = prev ? prev->state.game_time : st.game_time;
-                    prop_prev = mat_concat(prev ? pv.view_matrix : v.view_matrix, prop_world(*prop, card_prev ? *card_prev : o_src, *g, t_prev, prev ? pv.cam_matrix : v.cam_matrix, prop_icon));
+                    Mat34 key_prev = hub_key_mat;
+                    if (hub_key) realm_hub::hub_key_world(*g, (card_prev ? *card_prev : o_src).world, prev ? pv.cam_matrix : v.cam_matrix, hub_key_char,
+                                                          realm_hub::hub_key_angle(prop->spin, t_prev, hub_key_char), key_prev);
+                    prop_prev = mat_concat(prev ? pv.view_matrix : v.view_matrix, hub_key ? key_prev : prop_world(*prop, card_prev ? *card_prev : o_src, *g, t_prev, prev ? pv.cam_matrix : v.cam_matrix, prop_icon));
                     g = &prop->mesh;
                 }
                 // An effect card of an item whose bottle is a model now (flame over the red potion, sparkle of the yellow one):

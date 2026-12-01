@@ -131,6 +131,35 @@ void pfx_draw(const SceneFrame& f, const ViewState& v, float jx, float jy, const
         if (PickupFxItems::log_level() >= 2)
             std::fprintf(stderr, "pickup fx bounds: %s node %08X lo %.2f %.2f %.2f hi %.2f %.2f %.2f\n", s.name, it.node, it.lo[0], it.lo[1], it.lo[2], it.hi[0], it.hi[1], it.hi[2]);
     }
+    pfx_push_hub_keys(v);
+    pfx_draw_list(f, v, jx, jy, targets, dsv);
+}
+// The stage-select boss keys (scene_realm_hub_fx.h, filled by the object loop only while they replace their cards): the
+// boss key's sparkle in its subtle form (variant 5, fx_bosskey subtle), on the matrix each key model was drawn with.
+void pfx_push_hub_keys(const ViewState& v) {
+    size_t n = 0;
+    const SparkleFx* tab = sparkle_fx_table(n);
+    const SparkleFx* boss = nullptr;
+    for (size_t k = 0; k < n; ++k) if (std::strcmp(tab[k].name, "BOSSKEY") == 0) boss = &tab[k];
+    for (const auto& [w, letter] : hub_key_fx_) {
+        if (!boss || pfx.list.size() >= PickupFxGpu::kMaxInst) break;
+        const Mat34 mv = mat_concat(v.view_matrix, w);
+        const float sy = std::sqrt(w[3] * w[3] + w[4] * w[4] + w[5] * w[5]);
+        PickupFxGpuInst g;
+        for (int k = 0; k < 3; ++k) g.pos_rad[k] = w[9 + k] + w[3 + k] * 0.56f;
+        g.pos_rad[3] = sy * 0.75f;                     // x 1.75 in the shader (variant > 3.5): the stars stay close to the key
+        g.kind_seed[0] = static_cast<float>(kPfxSparkle);
+        g.kind_seed[1] = static_cast<float>(letter - 'A') * 0.0909f + 0.05f;
+        g.kind_seed[2] = bloom_on ? 1.4f : 1.0f;
+        g.kind_seed[3] = 1.0f;
+        for (int k = 0; k < 3; ++k) { g.c0[k] = boss->c0[k]; g.c1[k] = boss->c1[k]; }
+        g.c0[3] = 5.0f;
+        g.c1[3] = sy;
+        for (int k = 0; k < 3; ++k) { g.mx[k] = mv[k]; g.my[k] = mv[3 + k]; g.mz[k] = mv[6 + k]; g.mo[k] = mv[9 + k]; }
+        pfx.list.push_back(g);
+    }
+}
+void pfx_draw_list(const SceneFrame& f, const ViewState& v, float jx, float jy, const D3D12_CPU_DESCRIPTOR_HANDLE* targets, const D3D12_CPU_DESCRIPTOR_HANDLE& dsv) {
     if (const char* only = std::getenv("GDL_SCENE_PICKUP_FX_ONLY"))       // test only: keep the effects of one style name (FX_GEM, TREAS_*, ...)
         pfx.list.erase(std::remove_if(pfx.list.begin(), pfx.list.end(), [&](const PickupFxGpuInst& g) { return std::strcmp(pickup_fx_style(static_cast<uint32_t>(g.kind_seed[0])).name, only) != 0; }), pfx.list.end());
     if (pfx.list.empty()) return;
