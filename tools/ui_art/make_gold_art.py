@@ -7,10 +7,12 @@ Lanczos filter. Output: one lossless WebP atlas, embedded in the program by tool
 
     python -I tools/ui_art/make_gold_art.py [OUT.webp] [--preview PREVIEW.png]
 
-Atlas layout (keep in sync with kEmblem*/kCoin*/kChest* in runtime/ui/gold_hud.cpp), 1152 x 960:
+Atlas layout (keep in sync with runtime/ui/gold_hud.cpp), 1152 x 960 for the procedural
+edition, 1152 x 1440 with --painted DIR (one registered PNG per named cell):
   rank emblems 0-5 at 384 px: (x = 384 * (r % 3), y = 384 * (r / 3))
   y 768: coin 192 at x 0, chest 192 at x 192, small emblems 0-5 at 96 px from x 384, small coin 96 at x 960,
          small chest 96 at x 1056 (y 768..864)
+  y 960 and below: painted slab, blank chips, divider, progress trough and fill, ember line, rays and halo.
 """
 import math
 import sys
@@ -18,7 +20,8 @@ from pathlib import Path
 
 import numpy as np
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
-from scipy import ndimage
+if "--painted" not in sys.argv:
+    from scipy import ndimage
 
 ROOT = Path(__file__).resolve().parents[2]
 FONT = ROOT / "third_party/fonts/grenze_gotisch/GrenzeGotisch-Variable.ttf"
@@ -633,6 +636,13 @@ def chest(size):
 
 
 NAMES = ["rank0", "rank1", "rank2", "rank3", "rank4", "rank5", "coin", "chest"]
+PAINTED_UI = {
+    "slab": (0, 960, 768, 288),
+    "tag_gold": (0, 1248, 384, 64), "tag_steel": (384, 1248, 384, 64),
+    "rule": (0, 1312, 384, 40), "trough": (384, 1312, 384, 48),
+    "fill": (0, 1360, 384, 40), "ember": (384, 1360, 384, 32),
+    "rays": (768, 960, 384, 288), "glow": (768, 1248, 384, 192),
+}
 
 
 def piece(name, size):
@@ -651,6 +661,29 @@ def bases(folder, size=1024):
         print("base", n, flush=True)
 
 
+def painted_atlas(folder):
+    atlas = Image.new("RGBA", (1152, 1440))
+    icons = [(384 * (r % 3), 384 * (r // 3), 384, 384) for r in range(6)]
+    icons += [(0, 768, 192, 192), (192, 768, 192, 192)]
+    for name, (x, y, w, h) in dict(zip(NAMES, icons, strict=True), **PAINTED_UI).items():
+        with Image.open(folder / f"{name}.png") as src:
+            if src.size != (w, h):
+                raise ValueError(f"{name}: expected {w}x{h}, found {src.size}")
+            image = src.convert("RGBA")
+        if image.getchannel("A").getextrema()[0] != 0:
+            raise ValueError(f"{name}: transparent padding required")
+        atlas.paste(image, (x, y))
+        if name in NAMES:
+            small = image.resize((96, 96), Image.Resampling.LANCZOS)
+            rgb = small.convert("RGB")
+            mask = small.getchannel("A")
+            sharp = rgb.filter(ImageFilter.UnsharpMask(radius=0.85, percent=90, threshold=2))
+            result = Image.composite(sharp, rgb, mask)
+            result.putalpha(mask)
+            atlas.paste(result, (384 + NAMES.index(name) * 96, 768))
+    return atlas
+
+
 def main():
     if "--bases" in sys.argv:
         bases(Path(sys.argv[sys.argv.index("--bases") + 1]))
@@ -659,16 +692,18 @@ def main():
     preview = None
     if "--preview" in sys.argv:
         preview = Path(sys.argv[sys.argv.index("--preview") + 1])
-    atlas = Image.new("RGBA", (1152, 960), (0, 0, 0, 0))
-    for r in range(6):
-        big = emblem(r, 384)
-        atlas.alpha_composite(big, (384 * (r % 3), 384 * (r // 3)))
-        atlas.alpha_composite(emblem(r, 96), (384 + 96 * r, 768))
-        print("emblem", r, flush=True)
-    atlas.alpha_composite(coin(192), (0, 768))
-    atlas.alpha_composite(chest(192), (192, 768))
-    atlas.alpha_composite(coin(96), (960, 768))
-    atlas.alpha_composite(chest(96), (1056, 768))
+    if "--painted" in sys.argv:
+        atlas = painted_atlas(Path(sys.argv[sys.argv.index("--painted") + 1]))
+    else:
+        atlas = Image.new("RGBA", (1152, 960))
+        for r in range(6):
+            atlas.alpha_composite(emblem(r, 384), (384 * (r % 3), 384 * (r // 3)))
+            atlas.alpha_composite(emblem(r, 96), (384 + 96 * r, 768))
+            print("emblem", r, flush=True)
+        atlas.alpha_composite(coin(192), (0, 768))
+        atlas.alpha_composite(chest(192), (192, 768))
+        atlas.alpha_composite(coin(96), (960, 768))
+        atlas.alpha_composite(chest(96), (1056, 768))
     out.parent.mkdir(parents=True, exist_ok=True)
     atlas.save(out, "WEBP", lossless=True, quality=100, method=6, exact=False)
     print(out, out.stat().st_size, "bytes")

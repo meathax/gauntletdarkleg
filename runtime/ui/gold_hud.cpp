@@ -31,7 +31,11 @@ using achievement_toasts::detail::ease_out_back;
 constexpr uint32_t kStateTally = 0x4011u;          // the level-end board (achievements.cpp)
 constexpr uint64_t kCardDelayMs = 5000, kCardMs = 7000, kBannerMs = 5600, kBoardFadeMs = 450;
 // Atlas cells (make_gold_art.py): emblems at 384 px in a 3 x 2 grid, then a row at y 768.
-constexpr float kAtlasW = 1152, kAtlasH = 960;
+constexpr float kAtlasW = 1152, kIconAtlasH = 960, kAtlasH = 1440;
+struct Sprite { float x, y, w, h; };
+constexpr Sprite kSlab{0, 960, 768, 288}, kGoldChip{0, 1248, 384, 64}, kSteelChip{384, 1248, 384, 64};
+constexpr Sprite kRule{0, 1312, 384, 40}, kTrough{384, 1312, 384, 48}, kFill{0, 1360, 384, 40};
+constexpr Sprite kEmber{384, 1360, 384, 32}, kRays{768, 960, 384, 288}, kGlow{768, 1248, 384, 192};
 constexpr ImU32 kHero[4] = {IM_COL32(232, 192, 72, 255), IM_COL32(86, 132, 226, 255), IM_COL32(212, 70, 58, 255), IM_COL32(82, 178, 98, 255)};
 constexpr ImU32 kRankColour[6] = {IM_COL32(150, 146, 150, 255), IM_COL32(205, 127, 72, 255), IM_COL32(196, 204, 214, 255),
                                   IM_COL32(244, 196, 72, 255), IM_COL32(240, 118, 60, 255), IM_COL32(186, 120, 255, 255)};
@@ -97,14 +101,15 @@ void pump(uint64_t now) {
 bool card_visible(const Note &n, uint64_t now) { return n.card && !ui.board_seen && now < n.card + kCardMs; }
 
 // ---- Art.
-struct Art { ImTextureData *tex = nullptr; ImGuiContext *ctx = nullptr; bool tried = false; } art;
+struct Art { ImTextureData *tex = nullptr; ImGuiContext *ctx = nullptr; float height = 0; bool tried = false; } art;
 bool ensure_art() {
     if (art.ctx != ImGui::GetCurrentContext()) { art = Art{}; art.ctx = ImGui::GetCurrentContext(); }
     if (art.tried) return art.tex != nullptr;
     art.tried = true;
 #if defined(GDL_TEXTURE_WEBP)
     int w = 0, h = 0;
-    if (!gdl_gold_art_size || !WebPGetInfo(gdl_gold_art, gdl_gold_art_size, &w, &h) || w != int(kAtlasW) || h != int(kAtlasH)) return false;
+    if (!gdl_gold_art_size || !WebPGetInfo(gdl_gold_art, gdl_gold_art_size, &w, &h) ||
+        w != int(kAtlasW) || (h != int(kAtlasH) && h != int(kIconAtlasH))) return false;
     auto *t = IM_NEW(ImTextureData)();
     t->Create(ImTextureFormat_RGBA32, w, h);
     if (!WebPDecodeRGBAInto(gdl_gold_art, gdl_gold_art_size, static_cast<uint8_t *>(t->GetPixels()), size_t(w) * size_t(h) * 4, w * 4)) {
@@ -114,6 +119,7 @@ bool ensure_art() {
     t->UseColors = true;
     ImGui::RegisterUserTexture(t);
     art.tex = t;
+    art.height = float(h);
     return true;
 #else
     return false;
@@ -121,7 +127,30 @@ bool ensure_art() {
 }
 // A cell of the atlas drawn into [a, b].
 void cell(ImDrawList *list, ImVec2 a, ImVec2 b, float x, float y, float w, float h, ImU32 tint) {
-    list->AddImage(art.tex->GetTexRef(), a, b, ImVec2(x / kAtlasW, y / kAtlasH), ImVec2((x + w) / kAtlasW, (y + h) / kAtlasH), tint);
+    list->AddImage(art.tex->GetTexRef(), a, b, ImVec2(x / kAtlasW, y / art.height), ImVec2((x + w) / kAtlasW, (y + h) / art.height), tint);
+}
+
+bool painted_ui() { return ensure_art() && art.height == kAtlasH; }
+
+void painted_cell(ImDrawList *list, ImVec2 a, ImVec2 b, Sprite sprite, float alpha) {
+    cell(list, a, b, sprite.x, sprite.y, sprite.w, sprite.h, scaled(IM_COL32_WHITE, 1.0f, alpha));
+}
+
+// Only the centre spans stretch. All slices share the exact same edges in screen and texture space.
+void sliced(ImDrawList *list, ImVec2 a, ImVec2 b, Sprite sprite, float source_x, float source_y,
+            float corner_x, float corner_y, float alpha) {
+    corner_x = std::min(corner_x, (b.x - a.x) * 0.5f);
+    corner_y = std::min(corner_y, (b.y - a.y) * 0.5f);
+    const float x[]{a.x, a.x + corner_x, b.x - corner_x, b.x};
+    const float y[]{a.y, a.y + corner_y, b.y - corner_y, b.y};
+    const float u[]{sprite.x, sprite.x + source_x, sprite.x + sprite.w - source_x, sprite.x + sprite.w};
+    const float v[]{sprite.y, sprite.y + source_y, sprite.y + sprite.h - source_y, sprite.y + sprite.h};
+    const ImU32 tint = scaled(IM_COL32_WHITE, 1.0f, alpha);
+    for (int row = 0; row < 3; ++row)
+        for (int col = 0; col < 3; ++col)
+            if (x[col] < x[col + 1] && y[row] < y[row + 1])
+                cell(list, {x[col], y[row]}, {x[col + 1], y[row + 1]}, u[col], v[row],
+                     u[col + 1] - u[col], v[row + 1] - v[row], tint);
 }
 // Coin (or chest) icon, centred.
 void icon(ImDrawList *list, ImVec2 c, float size, bool chest, float alpha) {
@@ -163,6 +192,10 @@ void slab(ImDrawList *list, ImVec2 a, ImVec2 b, float s, ImU32 accent, float alp
         slab_path(list, ImVec2(a.x - g * 0.4f, a.y + g * 0.5f), ImVec2(b.x + g * 0.4f, b.y + g * 1.2f), cut + g);
         list->PathFillConvex(IM_COL32(0, 0, 0, int(44 * alpha)));
     }
+    if (painted_ui()) {
+        sliced(list, a, b, kSlab, 92, 88, std::round(24 * s), std::round(23 * s), alpha);
+        return;
+    }
     const int first = list->VtxBuffer.Size;
     slab_path(list, a, b, cut);
     list->PathFillConvex(IM_COL32_WHITE);
@@ -190,6 +223,17 @@ void slab(ImDrawList *list, ImVec2 a, ImVec2 b, float s, ImU32 accent, float alp
 // A gold rule with a diamond in the middle.
 void rule(ImDrawList *list, float x0, float x1, float y, float s, ImU32 col, float alpha) {
     const float th = std::max(1.0f, std::round(s)), gx = std::round((x0 + x1) * 0.5f);
+    if (painted_ui() && x1 > x0) {
+        // Keep the centre diamond and its engraved shoulders at a fixed size.
+        const float half = std::min(28 * s, (x1 - x0) * 0.5f);
+        const float u[]{0, 136, 248, 384};
+        const float x[]{x0, gx - half, gx + half, x1};
+        for (int i = 0; i < 3; ++i)
+            if (x[i] < x[i + 1])
+                painted_cell(list, {x[i], y - 4 * s}, {x[i + 1], y + 5 * s},
+                             {kRule.x + u[i], kRule.y, u[i + 1] - u[i], kRule.h}, alpha);
+        return;
+    }
     const ImU32 on = scaled(col, 0.9f, alpha * 0.75f), off = scaled(col, 0.9f, 0.0f);
     list->AddRectFilledMultiColor(ImVec2(x0, y), ImVec2(gx - 5 * s, y + th), off, on, on, off);
     list->AddRectFilledMultiColor(ImVec2(gx + 5 * s, y), ImVec2(x1, y + th), on, off, off, on);
@@ -227,11 +271,15 @@ float bounty_panel(ImDrawList *list, ImVec2 a, float w, float s, const Note &not
             list->PathLineTo(ImVec2(cb.x - tip * 0.6f, cb.y)); list->PathLineTo(ImVec2(ca.x + tip * 0.6f, cb.y));
         };
         const ImU32 tc = first ? IM_COL32(244, 196, 72, 255) : kSteel;
-        const int f0 = list->VtxBuffer.Size;
-        chip(); list->PathFillConvex(IM_COL32_WHITE);
-        ImGui::ShadeVertsLinearColorGradientKeepAlpha(list, f0, list->VtxBuffer.Size, ca, ImVec2(ca.x, cb.y), scaled(tc, 0.5f, 1.0f), scaled(tc, 0.16f, 1.0f));
-        set_alpha(list, f0, 0.96f * alpha);
-        chip(); list->PathStroke(scaled(tc, 1.05f, alpha), std::max(1.0f, 1.4f * s), ImDrawFlags_Closed);
+        if (painted_ui()) {
+            sliced(list, ca, cb, first ? kGoldChip : kSteelChip, 54, 0, 13 * s, 0, alpha);
+        } else {
+            const int f0 = list->VtxBuffer.Size;
+            chip(); list->PathFillConvex(IM_COL32_WHITE);
+            ImGui::ShadeVertsLinearColorGradientKeepAlpha(list, f0, list->VtxBuffer.Size, ca, ImVec2(ca.x, cb.y), scaled(tc, 0.5f, 1.0f), scaled(tc, 0.16f, 1.0f));
+            set_alpha(list, f0, 0.96f * alpha);
+            chip(); list->PathStroke(scaled(tc, 1.05f, alpha), std::max(1.0f, 1.4f * s), ImDrawFlags_Closed);
+        }
         const float flash = first ? std::clamp(1.0f - std::fabs(age - 450.0f) / 350.0f, 0.0f, 1.0f) : 0.0f;
         if (flash > 0) for (int i = 4; i >= 1; --i) list->AddCircleFilled(ImVec2(cx, y + tag_h * 0.5f), cw * 0.3f * float(i) * 0.5f, scaled(tc, 1.0f, alpha * 0.05f * flash), 32);
         shadowed(list, title, tsz, ImVec2(cx - tw * 0.5f, y + (tag_h - tsz) * 0.5f), scaled(first ? IM_COL32(255, 246, 224, 255) : kCream, 1.0f, alpha), tag, s, alpha);
@@ -317,14 +365,31 @@ void banner(ImDrawList *list, ImVec2 view_pos, ImVec2 view_size, float s, float 
     // The emblem overlaps the slab's left edge: rays turn behind it and it stamps down from larger.
     const ImVec2 ec(a.x + em * 0.30f, (a.y + b.y) * 0.5f);
     const float land = std::clamp(1.0f - std::fabs(age - 620.0f) / 420.0f, 0.0f, 1.0f);
-    for (int i = 0; i < 16; ++i) {
-        const float ang = float(i) * 0.3926991f + age * 0.00035f;
-        const float r0 = em * 0.42f, r1 = em * (0.66f + 0.08f * float(i & 1)) * (0.9f + 0.1f * land);
-        const ImVec2 p0(ec.x + std::cos(ang - 0.06f) * r0, ec.y + std::sin(ang - 0.06f) * r0), p1(ec.x + std::cos(ang) * r1, ec.y + std::sin(ang) * r1),
-            p2(ec.x + std::cos(ang + 0.06f) * r0, ec.y + std::sin(ang + 0.06f) * r0);
-        list->AddTriangleFilled(p0, p1, p2, scaled(rc, 1.1f, alpha * (0.18f + 0.25f * land)));
+    const bool painted = painted_ui();
+    if (painted) {
+        const ImVec2 glow_half(em * 0.76f, em * 0.56f);
+        painted_cell(list, ec - glow_half, ec + glow_half, kGlow, alpha * (0.32f + 0.4f * land));
+        const float angle = age * 0.00035f;
+        const float ray_half = em * (0.83f + 0.08f * land);
+        const float cs = std::cos(angle), sn = std::sin(angle);
+        auto corner = [&](float x, float y) {
+            y *= kRays.h / kRays.w;
+            return ec + ImVec2(x * cs - y * sn, x * sn + y * cs) * ray_half;
+        };
+        list->AddImageQuad(art.tex->GetTexRef(), corner(-1, -1), corner(1, -1), corner(1, 1), corner(-1, 1),
+                           {kRays.x/kAtlasW, kRays.y/art.height}, {(kRays.x+kRays.w)/kAtlasW, kRays.y/art.height},
+                           {(kRays.x+kRays.w)/kAtlasW, (kRays.y+kRays.h)/art.height}, {kRays.x/kAtlasW, (kRays.y+kRays.h)/art.height},
+                           scaled(IM_COL32_WHITE, 1.0f, alpha * (0.48f + 0.45f * land)));
+    } else {
+        for (int i = 0; i < 16; ++i) {
+            const float ang = float(i) * 0.3926991f + age * 0.00035f;
+            const float r0 = em * 0.42f, r1 = em * (0.66f + 0.08f * float(i & 1)) * (0.9f + 0.1f * land);
+            const ImVec2 p0(ec.x + std::cos(ang - 0.06f) * r0, ec.y + std::sin(ang - 0.06f) * r0), p1(ec.x + std::cos(ang) * r1, ec.y + std::sin(ang) * r1),
+                p2(ec.x + std::cos(ang + 0.06f) * r0, ec.y + std::sin(ang + 0.06f) * r0);
+            list->AddTriangleFilled(p0, p1, p2, scaled(rc, 1.1f, alpha * (0.18f + 0.25f * land)));
+        }
+        for (int i = 5; i >= 1; --i) list->AddCircleFilled(ec, em * (0.42f + 0.06f * float(i)), scaled(rc, 1.0f, alpha * (0.03f + 0.04f * land)), 48);
     }
-    for (int i = 5; i >= 1; --i) list->AddCircleFilled(ec, em * (0.42f + 0.06f * float(i)), scaled(rc, 1.0f, alpha * (0.03f + 0.04f * land)), 48);
     if (age > 560.0f && age < 1300.0f) {
         const float k = (age - 560.0f) / 740.0f;
         list->AddCircle(ec, em * (0.5f + 0.9f * k), scaled(rc, 1.2f, alpha * (1.0f - k) * 0.8f), 64, std::max(1.0f, 3.0f * s * (1.0f - k)));
@@ -368,8 +433,13 @@ void banner(ImDrawList *list, ImVec2 view_pos, ImVec2 view_size, float s, float 
     // Time-left ember line along the bottom.
     const float frac = std::clamp(left / float(kBannerMs), 0.0f, 1.0f), ly = b.y - std::round(5 * s);
     const float lx0 = ec.x + em * 0.5f, lx1 = lx0 + (b.x - 14 * s - lx0) * frac;
-    list->AddRectFilledMultiColor(ImVec2(lx0, ly - s), ImVec2(lx1, ly + s), scaled(rc, 0.6f, alpha * 0.2f), scaled(rc, 1.0f, alpha * 0.85f),
-                                  scaled(rc, 1.0f, alpha * 0.85f), scaled(rc, 0.6f, alpha * 0.2f));
+    if (lx1 > lx0) {
+        if (painted)
+            sliced(list, ImVec2(lx0, ly - 4 * s), ImVec2(lx1, ly + 4 * s), kEmber, 28, 0, 7 * s, 0, alpha);
+        else
+            list->AddRectFilledMultiColor(ImVec2(lx0, ly - s), ImVec2(lx1, ly + s), scaled(rc, 0.6f, alpha * 0.2f), scaled(rc, 1.0f, alpha * 0.85f),
+                                          scaled(rc, 1.0f, alpha * 0.85f), scaled(rc, 0.6f, alpha * 0.2f));
+    }
 }
 }  // namespace
 
@@ -479,18 +549,24 @@ float progress_line(ImDrawList *list, ImVec2 at, float width, float s, const gol
     const float by = std::round(at.y + th + 6 * s), bh = std::max(4.0f, std::round(8 * s));
     if (list) {
         const ImVec2 ba(at.x, by), bb(at.x + width, by + bh);
-        list->AddRectFilled(ba, bb, IM_COL32(8, 6, 8, int(220 * alpha)), bh * 0.5f);
         const float fx = std::round(at.x + width * std::clamp(p.fraction, 0.0f, 1.0f));
-        if (fx > at.x + 1) {
-            const ImU32 l = p.rank >= 5 ? IM_COL32(150, 90, 230, 255) : IM_COL32(150, 96, 30, 255), r = p.rank >= 5 ? IM_COL32(236, 200, 255, 255) : IM_COL32(255, 222, 130, 255);
-            const int f0 = list->VtxBuffer.Size;
-            list->AddRectFilled(ba, ImVec2(fx, bb.y), IM_COL32_WHITE, bh * 0.5f);
-            ImGui::ShadeVertsLinearColorGradientKeepAlpha(list, f0, list->VtxBuffer.Size, ba, ImVec2(fx, ba.y), l, r);
-            set_alpha(list, f0, alpha);
-            list->AddLine(ImVec2(at.x + bh * 0.5f, ba.y + 1), ImVec2(fx - bh * 0.5f, ba.y + 1), IM_COL32(255, 250, 230, int(90 * alpha)), 1.0f);
-            if (p.fraction < 1.0f) diamond(list, ImVec2(fx, ba.y + bh * 0.5f), bh * 0.9f, with(IM_COL32(255, 236, 180, 255), 1.0f), with(kShadow, 1.0f));
+        if (painted_ui()) {
+            sliced(list, ba, bb, kTrough, 54, 0, 7 * s, 0, alpha);
+            if (fx > ba.x + 2 * s)
+                sliced(list, ba + ImVec2(s, s), {fx - s, bb.y - s}, kFill, 36, 0, 5 * s, 0, alpha);
+        } else {
+            list->AddRectFilled(ba, bb, IM_COL32(8, 6, 8, int(220 * alpha)), bh * 0.5f);
+            if (fx > at.x + 1) {
+                const ImU32 l = p.rank >= 5 ? IM_COL32(150, 90, 230, 255) : IM_COL32(150, 96, 30, 255), r = p.rank >= 5 ? IM_COL32(236, 200, 255, 255) : IM_COL32(255, 222, 130, 255);
+                const int f0 = list->VtxBuffer.Size;
+                list->AddRectFilled(ba, ImVec2(fx, bb.y), IM_COL32_WHITE, bh * 0.5f);
+                ImGui::ShadeVertsLinearColorGradientKeepAlpha(list, f0, list->VtxBuffer.Size, ba, ImVec2(fx, ba.y), l, r);
+                set_alpha(list, f0, alpha);
+                list->AddLine(ImVec2(at.x + bh * 0.5f, ba.y + 1), ImVec2(fx - bh * 0.5f, ba.y + 1), IM_COL32(255, 250, 230, int(90 * alpha)), 1.0f);
+                if (p.fraction < 1.0f) diamond(list, ImVec2(fx, ba.y + bh * 0.5f), bh * 0.9f, with(IM_COL32(255, 236, 180, 255), 1.0f), with(kShadow, 1.0f));
+            }
+            list->AddRect(ba, bb, with(IM_COL32(120, 96, 70, 255), 0.6f), bh * 0.5f, std::max(1.0f, s * 0.8f));
         }
-        list->AddRect(ba, bb, with(IM_COL32(120, 96, 70, 255), 0.6f), bh * 0.5f, std::max(1.0f, s * 0.8f));
     }
     return by + bh - at.y;
 }
@@ -507,8 +583,12 @@ float pause_card(ImDrawList *list, ImVec2 top, float width, float s, int player)
     const float w = std::round(std::min(width, 660 * s)), h = std::round(112 * s), em = std::round(104 * s);
     const ImVec2 a(std::round(top.x - w * 0.5f), std::round(top.y)), b(a.x + w, a.y + h);
     if (!list) return h;
-    theme::stone_panel(list, a, b, 4 * s, true);
-    theme::frame(list, a, b);
+    if (painted_ui()) {
+        slab(list, a, b, s, kRankColour[p.rank], 1.0f);
+    } else {
+        theme::stone_panel(list, a, b, 4 * s, true);
+        theme::frame(list, a, b);
+    }
     L::region("gold", ImRect(a, b));
     const ImVec2 ec(a.x + std::round(8 * s) + em * 0.5f, (a.y + b.y) * 0.5f);
     for (int i = 3; i >= 1; --i) list->AddCircleFilled(ec, em * (0.42f + 0.07f * float(i)), scaled(kRankColour[p.rank], 1.0f, 0.05f), 40);

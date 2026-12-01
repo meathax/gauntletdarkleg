@@ -3,6 +3,7 @@
 #include "audio_stems_dsp.h"
 #include "dcs_stems.h"
 #include <algorithm>
+#include <atomic>
 #include <array>
 #include <chrono>
 #include <cmath>
@@ -310,6 +311,14 @@ AudioEnhanceOptions AudioEnhanceOptions::unpack(uint64_t v) {
     o.music = Music((v >> 32) & 0xFF); o.voice = Voice((v >> 40) & 0xFF); o.ducking = Ducking((v >> 48) & 0xFF);
     return o;
 }
+namespace {
+std::atomic<float> g_music_gain{1.f};
+}
+void set_host_music_volume(float percent) {
+    const float p = std::clamp(percent, 0.f, 100.f) / 100.f;
+    g_music_gain.store(p * p, std::memory_order_relaxed);
+}
+
 void set_host_audio_enhancement(const AudioEnhanceOptions &o) { g_options.store(o.pack(), std::memory_order_relaxed); }
 AudioEnhanceOptions host_audio_enhancement() { return AudioEnhanceOptions::unpack(g_options.load(std::memory_order_relaxed)); }
 void set_host_audio_room(AudioRoom room) { g_room.store(uint8_t(room), std::memory_order_relaxed); }
@@ -447,6 +456,7 @@ void AudioEnhancer::process_stems(const float *in, const float *music, const flo
             const uint64_t seen = inputs.narrator_plays;
             if (seen != m.narrator_seen) { m.narrator_seen = seen; m.narrator_hold = 4.0 * rate; }
             const bool duck = m.opt.ducking == AudioEnhanceOptions::Ducking::On && use_voice;
+            const float music_gain = g_music_gain.load(std::memory_order_relaxed);
             m.stage.resize(n * 2);
             for (size_t i = 0; i < n; ++i) {
                 float el = m.rl[i], er = m.rr[i];
@@ -456,6 +466,7 @@ void AudioEnhancer::process_stems(const float *in, const float *music, const flo
                     mul = m.ml[i]; mur = m.mr[i];
                     if (m.opt.music == AudioEnhanceOptions::Music::Enhanced) m.music.run(mul, mur);
                     if (duck) { const float g = m.ducker.run(std::max(std::abs(vol), std::abs(vor)), m.narrator_hold > 0); mul *= g; mur *= g; }
+                    mul *= music_gain; mur *= music_gain;
                 }
                 if (m.narrator_hold > 0) m.narrator_hold -= 1.0;
                 m.stage[2 * i] = el + mul + vol; m.stage[2 * i + 1] = er + mur + vor;

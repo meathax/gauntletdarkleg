@@ -236,6 +236,7 @@ constexpr FloatField float_fields[]={
     {"custom_aspect",&PcSettings::custom_aspect,1.0f,4.0f},
     {"safe_area",&PcSettings::safe_area,0.5f,1.0f},{"saturation",&PcSettings::saturation,0.0f,2.0f},
     {"contrast",&PcSettings::contrast,0.0f,2.0f},{"audio_boost_db",&PcSettings::audio_boost_db,0.0f,24.0f},
+    {"audio_music_volume",&PcSettings::audio_music_volume,0.0f,100.0f},{"audio_ambience_volume",&PcSettings::audio_ambience_volume,0.0f,100.0f},
     {"health_gold_cost",&PcSettings::health_gold_cost,0.0f,4.0f},
     {"rumble_strength",&PcSettings::rumble_strength,0.0f,1.0f},
 };
@@ -943,6 +944,8 @@ const std::vector<SettingInfo> &setting_catalog() {
         {"volume","Audio","Master volume","0-1","1",S::Live,""},
         {"audio_device","Audio","Output device","a playback device name, empty for the system default","(empty)",S::Live,"switches on Apply; a device that is gone falls back to the system default"},
         {"audio_boost_db","Audio","Output boost","0-24 dB","12",S::Live,"makeup gain for the quiet arcade mix; a limiter prevents clipping; GDL_AUDIO_GAIN_DB in the environment wins"},
+        {"audio_music_volume","Audio","Music volume","0-100 %","100",S::Live,"level of the music; gain (percent/100)^2, so 50 % is about -12 dB; needs Music = enhanced, which runs the music apart from the effects"},
+        {"audio_ambience_volume","Audio","Ambience volume","0-100 %","50",S::Live,"level of the HD ambience (each level's soundscape under the music: beds and the sounds placed around you); gain (percent/100)^2, so the default 50 % is about -12 dB below the designed level; needs HD sound = enhanced"},
         {"audio_resampler","Audio","Resampler","standard, high_quality","high_quality",S::Live,"high_quality (default) converts the 31.25 kHz DCS stream to the device rate with a 128-tap band-limited filter (no imaging above 15.6 kHz); standard is SDL's converter",true},
         {"audio_dynamics","Audio","Dynamic range","full, tv, night","full",S::Live,"full keeps the original dynamics; tv and night compress loud and quiet passages closer together for speakers and late-night play"},
         {"audio_spatial","Audio","Speaker layout","stereo, wide, headphones, surround_5_1, surround_7_1","stereo",S::Live,"headphones = virtual speakers with a spherical-head model; surround upmixes to 5.1/7.1 when the device has the channels, otherwise plays stereo"},

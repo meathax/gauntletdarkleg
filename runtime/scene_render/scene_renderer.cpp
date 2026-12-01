@@ -5028,10 +5028,14 @@ struct SceneRenderer::Impl {
             const bool english_title = stage_select && stage < 12 && ram.u32(0x8021CBFCu) == 0;
             const Tex* stage_title = english_title ? stage_hud_art(static_cast<int>(stage)) : nullptr;
             const Tex* stage_plate = stage_select ? stage_hud_art(12) : nullptr;
+            // The settled realm menu prints 0x9A; the intro and rune gate use that row for different text.
+            const bool difficulty_row = english_title && ram.u32(0x8021D05Cu) == 2; // CS_MAP_D05C
+            const uint32_t difficulty = difficulty_row ? ram.u32(0x8015585Cu + stage * 0x24u) : 4; // CsLevel::realm
+            const Tex* stage_difficulty = difficulty < 4 ? stage_hud_art(13 + static_cast<int>(difficulty)) : nullptr;
             const uint32_t stage_traveled = stage_title ? ram.u32(0x8021D07Cu) : 0; // CS_MAP_BLIT_DONE
             const uint32_t stage_complete = stage_title ? ram.u32(0x8021D060u) : 0; // CS_MAP_BLIT_OPEN
-            bool stage_title_drawn = false, stage_plate_drawn = false, stage_timer_drawn = false;
-            float stage_status_half = 80;
+            bool stage_title_drawn = false, stage_plate_drawn = false, stage_timer_drawn = false, stage_difficulty_drawn = false;
+            float stage_status_half = stage_difficulty ? 96 : 80;
             if (stage_plate) {
                 for (const BlitRecord& glyph : f.blits) {
                     const int y = std::abs(static_cast<int>(glyph.y));
@@ -5076,6 +5080,11 @@ struct SceneRenderer::Impl {
                     }
                     if (stage_plate && !stage_plate_drawn && y >= 136 && y <= 153)
                         stage_plate_drawn = draw_stage_hud(*stage_plate, 256 - stage_status_half, 256 + stage_status_half, 246, 48);
+                    if (stage_difficulty && y == 0x90) {
+                        if (!stage_difficulty_drawn)
+                            stage_difficulty_drawn = draw_stage_hud(*stage_difficulty, 148, 364, 249, 54);
+                        if (stage_difficulty_drawn) continue;
+                    }
                     if (stage_plate && !stage_timer_drawn && y >= 275 && y <= 298 &&
                         (b.colour & 0xFFFFFFu) == 0xFF0000u)
                         stage_timer_drawn = draw_stage_hud(*stage_plate, 206, 306, 106, 43);

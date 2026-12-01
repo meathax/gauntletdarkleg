@@ -38,6 +38,8 @@ struct PcSettings {
     bool update_check=true; // title screen: a small note when a newer release is published (runtime/update_check.h)
     float volume=1.0f;
     float audio_boost_db=12.0f; // host makeup gain with limiter (audio_output.h), 0..24 dB
+    float audio_music_volume=100.0f;   // music stem level 0..100 %, gain (p/100)^2 (needs audio_music = enhanced)
+    float audio_ambience_volume=50.0f; // HD ambience (beds and spots) 0..100 %, gain (p/100)^2; low by default
     // Host-only audio enhancement (audio_enhance.h, docs/AUDIO_ENHANCEMENTS.md).
     // The defaults leave the host stream byte-identical to the unenhanced path.
     std::string audio_resampler="high_quality"; // standard|high_quality (default high_quality since 2026-11-24, docs/AUDIO_ENHANCEMENTS.md)

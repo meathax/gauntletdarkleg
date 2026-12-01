@@ -532,6 +532,8 @@ void apply_audio_boost(const gdl::PcSettings &settings) {
     gdl::set_host_audio_enhancement(gdl::AudioEnhanceOptions::from_settings(
         settings.audio_resampler,settings.audio_dynamics,settings.audio_spatial,settings.audio_reverb,
         settings.audio_music,settings.audio_voice,settings.audio_ducking));
+    gdl::set_host_music_volume(settings.audio_music_volume);
+    gdl::sound_engine_set_ambience_volume(settings.audio_ambience_volume);
     static float applied=-1.0f;
     if(settings.audio_boost_db==applied)return;
     applied=settings.audio_boost_db;

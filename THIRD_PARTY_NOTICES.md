@@ -378,6 +378,10 @@ no game data and no upscaled frames are shipped.
 - libwebp 1.6.0 (`third_party/libwebp`, unmodified; https://chromium.googlesource.com/webm/libwebp tag `v1.6.0`):
   BSD-3-Clause, Copyright (c) 2010, Google Inc. (`third_party/libwebp/COPYING`), with Google's additional
   patent grant (`third_party/libwebp/PATENTS`). Encodes and decodes the per-movie WebP packs.
+- libopus 1.4 (`third_party/opus`, unmodified sources; https://downloads.xiph.org/releases/opus/opus-1.4.tar.gz):
+  BSD-3-Clause, Copyright 2001-2023 Xiph.Org, Skype Limited, Octasic, Jean-Marc Valin, Timothy B. Terriberry,
+  CSIRO, Gregory Maxwell, Mark Borgerding, Erik de Castro Lopo (`third_party/opus/COPYING`, which also states the
+  Opus patent licences). Decodes the HD sound pack (version 3 clips and streamed ambience beds).
 
 ## Epic Online Services
 

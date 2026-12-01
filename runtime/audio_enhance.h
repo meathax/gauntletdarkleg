@@ -50,6 +50,9 @@ struct AudioEnhanceOptions {
 
 // Process-wide selection (UI thread writes, audio thread reads).
 void set_host_audio_enhancement(const AudioEnhanceOptions &options);
+// Music volume (Settings > Audio > Music volume): 0..100, gain (p/100)^2 on the music stem; needs Music = enhanced
+// (with the arcade mix the music cannot be told apart from the effects).
+void set_host_music_volume(float percent);
 AudioEnhanceOptions host_audio_enhancement();
 
 // Acoustic character of the current level for reverb=realm. Set from the

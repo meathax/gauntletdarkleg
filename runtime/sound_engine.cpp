@@ -6,6 +6,7 @@
 #define STB_VORBIS_NO_STDIO
 #define STB_VORBIS_NO_PUSHDATA_API
 #include "../third_party/stb_vorbis/stb_vorbis.c"  // implementation: runtime/stb_vorbis_impl.c
+#include <opus.h>  // libopus 1.4 (third_party/opus): pack version 3
 
 #include <algorithm>
 #include <atomic>
@@ -67,15 +68,48 @@ struct Rule {
     std::vector<int> clips;
     int last_clip = -1;
     float last_time = -1e9f;  // game time (sound log) of the last start
+    bool ambient = false;      // an ambience spot (bank AMBSPOT): follows the ambience volume
 };
 
 // Looping ambience bed (sound map "ambience REALM ..."): plays while that realm is in play, crossfaded in and out.
 // A bed from a version 2 pack stays compressed: `ogg` holds its Ogg Vorbis stream (stereo, kRate, the first `nframes`
 // frames are the loop) and a playing bed decodes it as it goes (BedStream), so only the playing beds cost decoder
 // memory instead of every bed costing its whole PCM. Beds from a map or a version 1 pack are PCM.
+// Pack version 3 clip payload (tools/audio/compress_sound_pack.py --codec opus): u16 pre-skip, u16 channels, u32 packet
+// count, then per packet u16 length + bytes; raw Opus packets of one constant duration (20 ms), 48 kHz. The decoder
+// output, after pre-skip samples per channel are dropped, is the clip.
+struct OpusIndex {
+    unsigned preskip = 0, channels = 0, frame = 0;  // frame: samples per channel per packet
+    std::vector<uint32_t> off;
+    std::vector<uint16_t> len;
+    bool parse(const std::string &d) {
+        if (d.size() < 8) return false;
+        auto u16 = [&](size_t i) { return unsigned(uint8_t(d[i])) | unsigned(uint8_t(d[i + 1])) << 8; };
+        preskip = u16(0); channels = u16(2);
+        const uint32_t n = uint32_t(u16(4)) | uint32_t(u16(6)) << 16;
+        if ((channels != 1 && channels != 2) || n == 0 || n > (1u << 24)) return false;
+        size_t at = 8;
+        off.reserve(n); len.reserve(n);
+        for (uint32_t i = 0; i < n; ++i) {
+            if (at + 2 > d.size()) return false;
+            const unsigned l = u16(at);
+            at += 2;
+            if (l == 0 || at + l > d.size()) return false;
+            const int ns = opus_packet_get_nb_samples(reinterpret_cast<const unsigned char *>(d.data() + at), opus_int32(l), 48000);
+            if (ns <= 0 || (frame && unsigned(ns) != frame)) return false;
+            frame = unsigned(ns);
+            off.push_back(uint32_t(at)); len.push_back(uint16_t(l));
+            at += l;
+        }
+        return at == d.size();
+    }
+    size_t samples() const { return off.size() * frame; }  // per channel, before pre-skip
+};
+
 struct BedClip {
     mutable std::vector<int16_t> pcm;  // stereo, loop-crossfaded, at SoundEngine::kRate (filled on demand for tools)
-    std::shared_ptr<const std::string> ogg;
+    std::shared_ptr<const std::string> ogg;  // version 2: Ogg Vorbis stream; version 3: Opus payload (opus set)
+    std::shared_ptr<const OpusIndex> opus;
     size_t nframes = 0;
     size_t frames() const { return ogg ? nframes : pcm.size() / 2; }
     bool streamed() const { return ogg && pcm.empty(); }
@@ -87,12 +121,20 @@ class BedStream {
 public:
     static constexpr size_t kRing = 16384;
     BedStream(const BedClip &c, size_t start) : n_(std::max<size_t>(1, c.nframes)), pos_(start % std::max<size_t>(1, c.nframes)) {
+        ring_.assign(kRing * 2, 0);
+        if (c.opus) {
+            data_ = c.ogg; ix_ = c.opus;
+            int err = 0;
+            od_ = opus_decoder_create(48000, 2, &err);
+            if (err != OPUS_OK) od_ = nullptr;
+            opus_seek(pos_);
+            return;
+        }
         int err = 0;
         v_ = stb_vorbis_open_memory(reinterpret_cast<const unsigned char *>(c.ogg->data()), int(c.ogg->size()), &err, nullptr);
         if (v_ && pos_ && !stb_vorbis_seek(v_, unsigned(pos_))) { stb_vorbis_seek_start(v_); pos_ = 0; }
-        ring_.assign(kRing * 2, 0);
     }
-    ~BedStream() { if (v_) stb_vorbis_close(v_); }
+    ~BedStream() { if (v_) stb_vorbis_close(v_); if (od_) opus_decoder_destroy(od_); }
     BedStream(const BedStream &) = delete;
     BedStream &operator=(const BedStream &) = delete;
     // Decodes until logical frame L is available; returns its two samples.
@@ -101,7 +143,43 @@ public:
         return &ring_[size_t(L % kRing) * 2];
     }
 private:
+    // Opus: decode from packet (clip frame f + pre-skip) / frame, after an 80 ms pre-roll from a reset decoder
+    // (RFC 6716 section 4.4: the decoder converges within it), dropping the samples before f.
+    void opus_seek(size_t f) {
+        if (!od_) return;
+        opus_decoder_ctl(od_, OPUS_RESET_STATE);
+        const size_t target = f + ix_->preskip;
+        pkt_ = std::min(target / ix_->frame, ix_->off.size());
+        const size_t pre = std::min<size_t>(pkt_, (48000 * 80 / 1000 + ix_->frame - 1) / ix_->frame);
+        std::vector<int16_t> junk(size_t(ix_->frame) * 2);
+        for (size_t k = pkt_ - pre; k < pkt_; ++k) opus_packet(k, junk.data());
+        skip_ = target - pkt_ * ix_->frame;
+    }
+    int opus_packet(size_t k, int16_t *out) {
+        return opus_decode(od_, reinterpret_cast<const unsigned char *>(data_->data() + ix_->off[k]), opus_int32(ix_->len[k]), out,
+                           int(ix_->frame), 0);
+    }
+    void fill_opus() {
+        int16_t tmp[5760 * 2];
+        size_t got = 0, from = 0;
+        if (od_ && pkt_ < ix_->off.size()) {
+            const int r = opus_packet(pkt_++, tmp);
+            got = r > 0 ? size_t(r) : 0;
+            from = std::min(skip_, got);
+            skip_ -= from;
+        }
+        if (got == 0) { got = std::min<size_t>(ix_ ? ix_->frame : 960, n_ - pos_); std::fill(tmp, tmp + got * 2, int16_t(0)); }
+        const size_t take = std::min(got - from, n_ - pos_);
+        for (size_t f = 0; f < take; ++f) {
+            const size_t k = size_t((decoded_ + f) % kRing) * 2;
+            ring_[k] = tmp[(from + f) * 2]; ring_[k + 1] = tmp[(from + f) * 2 + 1];
+        }
+        decoded_ += take;
+        pos_ += take;
+        if (pos_ >= n_) { pos_ = 0; opus_seek(0); }  // loop point (the clip is loop-crossfaded)
+    }
     void fill() {
+        if (ix_) { fill_opus(); return; }
         int16_t tmp[2048 * 2];
         const size_t want = std::min<size_t>(2048, n_ - pos_);
         size_t got = 0;
@@ -116,6 +194,10 @@ private:
         if (pos_ >= n_) { pos_ = 0; if (v_) stb_vorbis_seek_start(v_); }  // loop point (the clip is loop-crossfaded)
     }
     stb_vorbis *v_ = nullptr;
+    OpusDecoder *od_ = nullptr;
+    std::shared_ptr<const std::string> data_;
+    std::shared_ptr<const OpusIndex> ix_;
+    size_t pkt_ = 0, skip_ = 0;
     size_t n_, pos_;
     uint64_t decoded_ = 0;
     std::vector<int16_t> ring_;
@@ -131,6 +213,8 @@ const std::vector<int16_t> &BedClip::decoded() const {
 // Ambience scope (beds and spots): REALM 0..255, kLevelScope | level id (0x8021CBE8, realm << 8 | index) for one
 // level, or -2 = default. The most specific scope with entries wins: level, then realm, then default.
 constexpr int kLevelScope = 0x10000;
+// Ambience volume (Settings > Audio > Ambience volume): scales the beds and the ambience spots of every engine, live.
+std::atomic<float> g_ambience_gain{1.f};
 struct Bed {
     int realm = -1;  // scope (see kLevelScope); -2 = default
     float gain = 1.f;
@@ -407,6 +491,7 @@ struct SoundEngine::Impl {
         for (const auto &x : bed_clips) st.clip_bytes += x.streamed() ? x.ogg->size() : x.pcm.size() * sizeof(int16_t);
         st.beds = unsigned(beds.size());
         spots.clear();
+        for (auto &x : rules) x.ambient = x.bank == "AMBSPOT";
         for (size_t i = 0; i < rules.size(); ++i) {
             if (rules[i].bank != "AMBSPOT") continue;
             Spot sp;
@@ -815,8 +900,30 @@ bool SoundEngine::load_map(const std::string &path, std::string &error, std::vec
 // tools/audio/compress_sound_pack.py from a version 1 pack; decoded on all cores at load.
 namespace {
 constexpr char kPackMagic[8] = {'G', 'D', 'L', 'S', 'N', 'D', '1', 0};
-struct VorbisJob { std::vector<int16_t> *dst; unsigned channels; std::string ogg; };
+struct VorbisJob { std::vector<int16_t> *dst; unsigned channels; std::string ogg; bool opus = false; };
+bool decode_opus(VorbisJob &j, std::string &why) {
+    OpusIndex ix;
+    if (!ix.parse(j.ogg) || ix.channels != j.channels) { why = "bad Opus clip"; return false; }
+    const size_t want = j.dst->size(), skip = size_t(ix.preskip) * j.channels;
+    if (ix.samples() * j.channels < want + skip) { why = "Opus clip decodes short"; return false; }
+    int err = 0;
+    OpusDecoder *od = opus_decoder_create(48000, int(j.channels), &err);
+    if (err != OPUS_OK) { why = "cannot create an Opus decoder"; return false; }
+    std::vector<int16_t> tmp(size_t(ix.frame) * j.channels);
+    size_t pos = 0;  // interleaved samples decoded so far (pre-skip included)
+    for (size_t k = 0; k < ix.off.size() && pos < want + skip; ++k) {
+        const int r = opus_decode(od, reinterpret_cast<const unsigned char *>(j.ogg.data() + ix.off[k]), opus_int32(ix.len[k]), tmp.data(), int(ix.frame), 0);
+        if (r <= 0) { opus_decoder_destroy(od); why = "Opus packet does not decode"; return false; }
+        for (size_t i = 0; i < size_t(r) * j.channels; ++i, ++pos)
+            if (pos >= skip && pos - skip < want) (*j.dst)[pos - skip] = tmp[i];
+    }
+    opus_decoder_destroy(od);
+    if (pos < want + skip) { why = "Opus clip decodes short"; return false; }
+    j.ogg.clear(); j.ogg.shrink_to_fit();
+    return true;
+}
 bool decode_vorbis(VorbisJob &j, std::string &why) {
+    if (j.opus) return decode_opus(j, why);
     int err = 0;
     stb_vorbis *v = stb_vorbis_open_memory(reinterpret_cast<const unsigned char *>(j.ogg.data()), int(j.ogg.size()), &err, nullptr);
     if (!v) { why = "bad Ogg Vorbis clip (stb_vorbis error " + std::to_string(err) + ")"; return false; }
@@ -888,7 +995,7 @@ struct Reader {
         }
         const uint32_t bytes = get<uint32_t>();
         if (!ok || bytes > (1u << 28) || channels == 0 || n % channels) { ok = false; return; }
-        VorbisJob j{&v, channels, std::string(bytes, char(0))};
+        VorbisJob j{&v, channels, std::string(bytes, char(0)), version == 3};
         if (!in.read(j.ogg.data(), bytes)) { ok = false; return; }
         jobs->push_back(std::move(j));
     }
@@ -899,6 +1006,14 @@ struct Reader {
         if (!ok || n < 4 || n % 2 || n > (1u << 28) || bytes > (1u << 28)) { ok = false; return; }
         auto ogg = std::make_shared<std::string>(bytes, char(0));
         if (!in.read(ogg->data(), bytes)) { ok = false; return; }
+        if (version == 3) {  // Opus: indexed once here, streamed while it plays
+            auto ix = std::make_shared<OpusIndex>();
+            if (!ix->parse(*ogg) || ix->channels != 2 || ix->samples() < n / 2 + ix->preskip) { ok = false; return; }
+            c.ogg = std::move(ogg);
+            c.opus = std::move(ix);
+            c.nframes = n / 2;
+            return;
+        }
         int err = 0;
         stb_vorbis *v = stb_vorbis_open_memory(reinterpret_cast<const unsigned char *>(ogg->data()), int(bytes), &err, nullptr);
         if (!v) { ok = false; return; }
@@ -948,7 +1063,7 @@ bool SoundEngine::load_pack(const std::string &path, std::string &error) {
     const uint32_t version = r.get<uint32_t>(), rate = r.get<uint32_t>();
     std::vector<VorbisJob> jobs;
     r.version = version; r.jobs = &jobs;
-    if (!r.ok || (version != 1 && version != 2) || rate != kRate) { error = "unsupported sound pack version or rate: " + path; return false; }
+    if (!r.ok || (version < 1 || version > 3) || rate != kRate) { error = "unsupported sound pack version or rate: " + path; return false; }
     const float master = r.get<float>();
     const uint32_t nrules = r.get<uint32_t>();
     if (!r.ok || nrules > 100000) { error = "corrupt sound pack: " + path; return false; }
@@ -986,7 +1101,7 @@ bool SoundEngine::load_pack(const std::string &path, std::string &error) {
     if (nbed_clips > 4096) r.ok = false;
     for (auto &c : bed_clips) {
         if (!r.ok) break;
-        if (r.version == 2) { r.bed(c); continue; }  // stays compressed, streamed while it plays
+        if (r.version >= 2) { r.bed(c); continue; }  // stays compressed, streamed while it plays
         r.pcm(c.pcm, 2);
         if (c.pcm.size() < 4 || c.pcm.size() % 2) r.ok = false;
     }
@@ -1134,6 +1249,7 @@ void SoundEngine::mix(float *stereo, size_t frames, double rate) {
     {
         const int scope = d.active_scope(d.beds, [](const Bed &b) { return b.realm; });
         const float ramp = float(1.0 / (2.5 * d.mix_rate));  // 2.5 s fade in and out
+        const float amb = g_ambience_gain.load(std::memory_order_relaxed);
         const double step = double(kRate) / d.mix_rate;
         for (auto &b : d.beds) {
             const bool on = scope != -1 && b.realm == scope;
@@ -1159,7 +1275,7 @@ void SoundEngine::mix(float *stereo, size_t frames, double rate) {
                 for (size_t f = 0; f < frames; ++f) {
                     b.level = target > b.level ? std::min(target, b.level + ramp) : std::max(target, b.level - ramp);
                     const uint64_t i = uint64_t(b.pos);
-                    const float t = float(b.pos - double(i)), g = b.gain * b.level * (1.f / 32767.f);
+                    const float t = float(b.pos - double(i)), g = b.gain * b.level * amb * (1.f / 32767.f);
                     const int16_t *x0 = b.stream->frame(i);
                     const float l0 = float(x0[0]), r0 = float(x0[1]);
                     const int16_t *x1 = b.stream->frame(i + 1);
@@ -1172,7 +1288,7 @@ void SoundEngine::mix(float *stereo, size_t frames, double rate) {
             for (size_t f = 0; f < frames; ++f) {
                 b.level = target > b.level ? std::min(target, b.level + ramp) : std::max(target, b.level - ramp);
                 const size_t i = size_t(b.pos), j = (i + 1) % n;
-                const float t = float(b.pos - double(i)), g = b.gain * b.level * (1.f / 32767.f);
+                const float t = float(b.pos - double(i)), g = b.gain * b.level * amb * (1.f / 32767.f);
                 d.bus[2 * f] += g * (float(c.pcm[i * 2]) * (1 - t) + float(c.pcm[j * 2]) * t);
                 d.bus[2 * f + 1] += g * (float(c.pcm[i * 2 + 1]) * (1 - t) + float(c.pcm[j * 2 + 1]) * t);
                 b.pos += step;
@@ -1188,13 +1304,16 @@ void SoundEngine::mix(float *stereo, size_t frames, double rate) {
         if (v.moving) for (int k = 0; k < 3; ++k) v.src[k] += v.vel[k] * vdt;
         float tl, tr, tlp;
         d.spatialise(v, tl, tr, tlp);
+        const float vamb = v.rule >= 0 && size_t(v.rule) < d.rules.size() && d.rules[size_t(v.rule)].ambient
+                               ? g_ambience_gain.load(std::memory_order_relaxed) : 1.f;
+        tl *= vamb; tr *= vamb;
         // Reverb send: positional voices send more as they recede (more room, less direct), 2-D ones a little.
         float send = .35f;
         if (v.spatial && v.has_pos) {
             const float dx = v.src[0] - d.listener[0], dy = v.src[1] - d.listener[1], dz = v.src[2] - d.listener[2];
             send = .5f + .5f * std::min(1.f, std::sqrt(dx * dx + dy * dy + dz * dz) / 30.f);
         }
-        send *= v.gain;
+        send *= v.gain * vamb;
         if (!v.started) { v.gl = tl; v.gr = tr; v.lp = tlp; v.started = true; }
         const float sl = (tl - v.gl) * inv, sr = (tr - v.gr) * inv, slp = (tlp - v.lp) * inv;
         const Clip &c = *v.clip;
@@ -1383,6 +1502,11 @@ void sound_engine_mix(float *stereo, size_t frames, double rate) {
         e = h.engine;
     }
     if (e) e->mix(stereo, frames, rate);
+}
+
+void sound_engine_set_ambience_volume(float percent) {
+    const float p = std::clamp(percent, 0.f, 100.f) / 100.f;
+    g_ambience_gain.store(p * p, std::memory_order_relaxed);  // perceptual curve: 50% is about -12 dB
 }
 
 void sound_engine_set_start_delay(double seconds) { host().delay.store(seconds, std::memory_order_relaxed); }

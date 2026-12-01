@@ -1,4 +1,4 @@
-"""Pack the twelve painted stage headings and the matching status plaque."""
+"""Pack the painted stage headings, difficulty labels and status art."""
 
 from pathlib import Path
 
@@ -30,6 +30,13 @@ def status_plaque():
     return image
 
 
+def difficulties():
+    with Image.open(ART.with_name("stage_difficulties.webp")) as atlas:
+        for i in range(4):
+            x, y = i % 2 * WIDTH, i // 2 * HEIGHT
+            yield key(TITLE_COUNT + 1 + i), atlas.crop((x, y, x + WIDTH, y + HEIGHT)).convert("RGBA")
+
+
 def textures():
     with Image.open(ART) as atlas:
         assert atlas.size == (WIDTH * 3, HEIGHT * 4)
@@ -37,6 +44,7 @@ def textures():
             x, y = i % 3 * WIDTH, i // 3 * HEIGHT
             yield key(i), atlas.crop((x, y, x + WIDTH, y + HEIGHT)).convert("RGBA")
     yield key(TITLE_COUNT), status_plaque()
+    yield from difficulties()
     yield from stamps()
 
 

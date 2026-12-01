@@ -75,6 +75,7 @@ void sound_engine_configure(const std::string &map_path);
 void sound_engine_poll(const uint8_t *ram, size_t size);  // simulation thread, once per DCS PCM block
 void sound_engine_mix(float *stereo, size_t frames, double rate);  // the engine's output stream
 void sound_engine_set_start_delay(double seconds);
+void sound_engine_set_ambience_volume(float percent);    // 0..100: beds and ambience spots, gain (p/100)^2
 bool sound_engine_active();                                // a map is loaded
 SoundEngineStats host_sound_engine_stats();
 

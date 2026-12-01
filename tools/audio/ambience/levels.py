@@ -374,6 +374,10 @@ LEVELS[0xC04] = ("Secret S5 - trench maze", "trench", -24, [])
 for _i in range(9):
     LEVELS.setdefault(0xC00 + _i, (f"Secret S{_i + 1}", "secret", -24, []))
 
+# Under the music a steady bed matters more than per-realm drama: the designed targets above keep their order but
+# their spread is halved around -23.5 (hell -21 -> -22.25, the office -26 -> -24.75).
+LEVELS = {k: (n, p, round(-23.5 + (t + 23.5) * .5, 2), e) for k, (n, p, t, e) in LEVELS.items()}
+
 # Realm fallbacks (a level id the table above does not name): realm -> palette.
 REALMS = {1: "castle_yard", 2: "cliffs", 3: "desert", 4: "forest_dark", 5: "cathedral", 6: "hell", 7: "town",
           8: "battle", 9: "ice_out", 10: "carnival", 11: "sky", 12: "secret"}

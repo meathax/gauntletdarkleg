@@ -111,7 +111,7 @@ bool copy_tab_fields(gdl::PcSettings &to,const gdl::PcSettings &from,int tab){
         to.low_latency=from.low_latency;to.scene_source=from.scene_source;to.preset=from.preset;
         return true;
     case 2: // Audio
-        to.volume=from.volume;to.audio_boost_db=from.audio_boost_db;to.audio_device=from.audio_device;
+        to.volume=from.volume;to.audio_boost_db=from.audio_boost_db;to.audio_music_volume=from.audio_music_volume;to.audio_ambience_volume=from.audio_ambience_volume;to.audio_device=from.audio_device;
         to.audio_spatial=from.audio_spatial;to.audio_dynamics=from.audio_dynamics;to.audio_reverb=from.audio_reverb;
         to.audio_sound_design=from.audio_sound_design;
         to.audio_resampler=from.audio_resampler;
@@ -198,7 +198,7 @@ void copy_preview_fields(gdl::PcSettings &to,const gdl::PcSettings &from){
     X("console_saves",console_saves) X("free_play",free_play) X("health_gold_cost",health_gold_cost) X("continue_countdown",continue_countdown) X("boss_pace",boss_pace) X("health_hint",health_hint) \
     X("window_mode",window_mode) X("fullscreen_refresh",fullscreen_refresh) \
     X("ui_scale",ui_scale) X("show_performance",show_performance) X("pause_unfocused",pause_unfocused) X("skip_boot",skip_boot) X("update_check",update_check) X("volume",volume) \
-    X("audio_boost_db",audio_boost_db) X("widescreen",widescreen) X("wide_gameplay",wide_gameplay) X("ambient_light",ambient_light) \
+    X("audio_boost_db",audio_boost_db) X("audio_music_volume",audio_music_volume) X("audio_ambience_volume",audio_ambience_volume) X("widescreen",widescreen) X("wide_gameplay",wide_gameplay) X("ambient_light",ambient_light) \
     X("hud_style",hud_style) X("renderer",renderer) X("internal_scale",internal_scale) \
     X("scene_source",scene_source) X("anisotropy",anisotropy) \
     X("gamma",gamma) X("aa_mode",aa_mode) X("interpolation",interpolation) \
@@ -1276,6 +1276,12 @@ struct PcMenu::Impl {
         },"volume");
         setting_row("audio_boost_db","Loudness boost","Raises the quiet arcade mix with a peak limiter so loud moments never clip.",[&](float width){
             field(width,[&]{ImGui::SliderFloat("##boost",&s.audio_boost_db,0.0f,24.0f,"+%.0f dB",ImGuiSliderFlags_AlwaysClamp);});
+        });
+        setting_row("audio_music_volume","Music volume","Level of the music alone. Needs Music set to Enhanced, which separates the music from the effects.",[&](float width){
+            field(width,[&]{ImGui::SliderFloat("##musicvol",&s.audio_music_volume,0.0f,100.0f,"%.0f%%",ImGuiSliderFlags_AlwaysClamp);});
+        });
+        setting_row("audio_ambience_volume","Ambience volume","Level of each realm's soundscape under the music - wind, water, creatures and distant echoes. Quiet by default. Needs HD sound.",[&](float width){
+            field(width,[&]{ImGui::SliderFloat("##ambiencevol",&s.audio_ambience_volume,0.0f,100.0f,"%.0f%%",ImGuiSliderFlags_AlwaysClamp);});
         });
         setting_row("audio_device","Output device","Playback device. System default follows Windows.",[&](float width){
             std::vector<std::string> names={"System default"},values={""};
