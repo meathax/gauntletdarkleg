@@ -357,6 +357,7 @@ struct Tex {
     bool cutout = false;             // some texels have alpha below one half (ray-traced shadows test them)
     bool opaque = false;            // every texel has alpha 255 (safe for two-sided solid scenery)
     bool hd_art = false;            // HD HUD pack art: authored as a finished display image, drawn past the DAC table
+    uint64_t pack_key = 0;          // GDL_SCENE_AUDIT only: HD pack identity of the arcade texels (B lines print it as key)
     float emitter_rgb[3] = {};
     float avg[3] = {0.5f, 0.5f, 0.5f};   // mean colour (ray-traced bounce of surfaces without a texture lookup)
     gdl::spfx::SpfxPalette spfx_pal;     // special_fx: palette of the art (core / rim / smoke), only while special_fx is on
@@ -414,6 +415,7 @@ struct PreparedTexture {
     uint64_t chr_hash = 0;
     bool installed = false;               // render thread: copied to the GPU and readable
     bool hd_art = false;                  // the HUD pack replaced the arcade texels (Tex::hd_art)
+    uint64_t pack_key = 0;                // GDL_SCENE_AUDIT only (Tex::pack_key)
     bool cutout = false;                  // some texels have alpha below one half
     bool opaque = false;
     float emitter_rgb[3] = {};
@@ -1607,6 +1609,9 @@ struct SceneRenderer::Impl {
         // flipbook direction: the near side (local -z, facing the camera at a = 0) sits at -sin(a) e1, so it moves to the
         // picture's left as a grows when e1 points to the picture's right; otherwise a has to fall
         if (flip && e1[0] * right[0] + e1[1] * right[1] + e1[2] * right[2] < 0.0f) a = -a;
+        // kPropTurnBack: measured for the realm boss keys (tools/props3d/bosskey_compare.py, camera raised 24 degrees: the dragon's
+        // snout comes towards the camera, then goes to the picture's right): their near side moves to the picture's right
+        if (flip && (m.flags & kPropTurnBack)) a = -a;
         const float c = std::cos(a), sn = std::sin(a);
         Mat34 out{};
         for (int k = 0; k < 3; ++k) {
@@ -1766,6 +1771,8 @@ struct SceneRenderer::Impl {
         const auto prep_t0 = std::chrono::steady_clock::now();
         auto out = std::make_shared<PreparedTexture>();
         out->hd_art = hd_hud_art && hud_hd && !world_texture;
+        static const bool audit_keys = std::getenv("GDL_SCENE_AUDIT") != nullptr;
+        if (audit_keys) out->pack_key = std::strtoull(gdl::textures::identity(original, logical_w, logical_h).c_str(), nullptr, 16);
         std::vector<std::vector<uint8_t>> levels;
         levels.emplace_back(rgba, rgba + static_cast<size_t>(w) * h * 4);
         uint32_t lw = w, lh = h;
@@ -1865,7 +1872,7 @@ struct SceneRenderer::Impl {
         t.srv = next_srv++;
         device->CreateShaderResourceView(pt.tex.get(), nullptr, srv_cpu(t.srv));
         t.w = pt.w; t.h = pt.h; t.clamp_s = (texture_mode & 0x40) != 0; t.clamp_t = (texture_mode & 0x80) != 0; t.valid = true;
-        t.cutout = pt.cutout; t.opaque = pt.opaque; t.hd_art = pt.hd_art;
+        t.cutout = pt.cutout; t.opaque = pt.opaque; t.hd_art = pt.hd_art; t.pack_key = pt.pack_key;
         t.content_hash = pt.content_hash;
         if (pt.material) install_material(pt.material, t);
         if (pt.delit) { const Tex d = install(*pt.delit, texture_mode); if (d.valid) t.delit_srv = d.srv; }   // de-lit copy (ray-traced frames)
@@ -2181,6 +2188,92 @@ struct SceneRenderer::Impl {
 
     // Swamp levelD1 stone crossing: five deck edges, but only two end walls
     // in the arcade mesh. Match the decoded asset, independent of RAM slot.
+    // Backdrop rings (the desert panorama, skylines, sky domes): a ring of flat panels around the level whose pre-lit vertex
+    // shades differ from panel to panel, so a seam (a step in brightness) shows at every panel joint once the art is smooth
+    // (the backdrop panoramas, tools/textures/hd_backdrops.py). A ring: a pre-lit type-12 mesh, at least 16 vertices, every
+    // vertex at least 60 % of the largest horizontal distance from the centre (no inner vertices) and that distance over 50
+    // object units, spanning more than a quarter turn. Measured matches: desert C2, town G3, forest D2, battlefield H1 rings
+    // (radius 220..450); the small type-11 discs (radius 1..4) and every other mesh are left alone.
+    static bool is_backdrop_ring(const Mesh& m) {
+        const size_t nv = m.vertex_count();
+        if (m.mesh_type != 12 || nv < 16 || m.pos.size() < nv * 3) return false;
+        bool shaded = false;
+        for (int16_t s : m.shade) shaded = shaded || s >= 0;
+        if (!shaded) return false;
+        float lo[3] = {1e30f, 1e30f, 1e30f}, hi[3] = {-1e30f, -1e30f, -1e30f};
+        for (size_t i = 0; i < nv; ++i) for (int k = 0; k < 3; ++k) { lo[k] = std::min(lo[k], m.pos[3 * i + k]); hi[k] = std::max(hi[k], m.pos[3 * i + k]); }
+        const float cx = 0.5f * (lo[0] + hi[0]), cz = 0.5f * (lo[2] + hi[2]);
+        double sum = 0.0;
+        for (size_t i = 0; i < nv; ++i) sum += std::hypot(m.pos[3 * i] - cx, m.pos[3 * i + 2] - cz);
+        const float mean = static_cast<float>(sum / nv);
+        if (mean < 1.0f) return false;
+        float amin = 10.0f, amax = -10.0f, rmax = 0.0f, rmin = 1e30f;
+        for (size_t i = 0; i < nv; ++i) {
+            const float r = std::hypot(m.pos[3 * i] - cx, m.pos[3 * i + 2] - cz);
+            rmax = std::max(rmax, r); rmin = std::min(rmin, r);
+            const float a = std::atan2(m.pos[3 * i + 2] - cz, m.pos[3 * i] - cx);
+            amin = std::min(amin, a); amax = std::max(amax, a);
+        }
+        return rmax > 50.0f && rmin > 0.6f * rmax && amax - amin > 1.5f;
+    }
+    // Seam repair of a backdrop ring:
+    //  * UV glitches of the arcade data (desert C2: one vertex at u -672 / v 85 where its neighbours at the same angle and
+    //    height say -640 / 128, another at u 80 for 32) shear the art of two panels. A vertex whose u disagrees with every
+    //    other vertex at its angle (modulo one texture width, 256 Glide units) while those agree with each other takes
+    //    theirs (at its own wrap); a v that disagrees with the agreeing rest of its height row takes the row's v.
+    //  * every vertex takes the mean pre-lit shade of its height row (rows: vertices within 2 % of the ring's height of each
+    //    other): the gradient from top to bottom stays, steps between panels go.
+    static void even_backdrop_ring(Mesh& m) {
+        const size_t nv = m.vertex_count();
+        if (m.uv.size() >= nv * 2) {
+            float cx = 0.0f, cz = 0.0f;
+            {
+                float lo[2] = {1e30f, 1e30f}, hi[2] = {-1e30f, -1e30f};
+                for (size_t i = 0; i < nv; ++i) {
+                    lo[0] = std::min(lo[0], m.pos[3 * i]); hi[0] = std::max(hi[0], m.pos[3 * i]);
+                    lo[1] = std::min(lo[1], m.pos[3 * i + 2]); hi[1] = std::max(hi[1], m.pos[3 * i + 2]);
+                }
+                cx = 0.5f * (lo[0] + hi[0]); cz = 0.5f * (lo[1] + hi[1]);
+            }
+            auto ang = [&](size_t i) { return std::atan2(m.pos[3 * i + 2] - cz, m.pos[3 * i] - cx); };
+            auto same_u = [](float a, float b) { const float r = std::fmod(std::fabs(a - b), 256.0f); return r < 0.5f || r > 255.5f; };
+            std::vector<float> uv = m.uv;
+            for (size_t i = 0; i < nv; ++i) {
+                std::vector<size_t> grp;
+                for (size_t j = 0; j < nv; ++j)
+                    if (j != i && std::fabs(std::remainder(ang(j) - ang(i), 6.2831853f)) < 0.01f) grp.push_back(j);
+                if (grp.size() < 2) continue;
+                bool fits = false, agree = true;
+                for (size_t j : grp) fits = fits || same_u(m.uv[2 * i], m.uv[2 * j]);
+                for (size_t j : grp) agree = agree && same_u(m.uv[2 * grp[0]], m.uv[2 * j]);
+                if (!fits && agree) {
+                    const float ref = m.uv[2 * grp[0]];
+                    uv[2 * i] = ref + 256.0f * std::round((m.uv[2 * i] - ref) / 256.0f);
+                }
+                std::vector<size_t> row;
+                for (size_t j = 0; j < nv; ++j)
+                    if (j != i && std::fabs(m.pos[3 * j + 1] - m.pos[3 * i + 1]) < 0.5f) row.push_back(j);
+                if (row.size() < 3) continue;
+                bool vfits = false, vagree = true;
+                for (size_t j : row) vfits = vfits || std::fabs(m.uv[2 * i + 1] - m.uv[2 * j + 1]) < 0.5f;
+                for (size_t j : row) vagree = vagree && std::fabs(m.uv[2 * row[0] + 1] - m.uv[2 * j + 1]) < 0.5f;
+                if (!vfits && vagree) uv[2 * i + 1] = m.uv[2 * row[0] + 1];
+            }
+            m.uv = std::move(uv);
+        }
+        float ylo = 1e30f, yhi = -1e30f;
+        for (size_t i = 0; i < nv; ++i) { ylo = std::min(ylo, m.pos[3 * i + 1]); yhi = std::max(yhi, m.pos[3 * i + 1]); }
+        const float tol = std::max(0.02f * (yhi - ylo), 1e-3f);
+        std::vector<int16_t> out = m.shade;
+        for (size_t i = 0; i < nv; ++i) {
+            if (m.shade[i] < 0) continue;
+            int sum = 0, n = 0;
+            for (size_t j = 0; j < nv; ++j)
+                if (m.shade[j] >= 0 && std::fabs(m.pos[3 * j + 1] - m.pos[3 * i + 1]) <= tol) { sum += m.shade[j]; ++n; }
+            out[i] = static_cast<int16_t>((sum + n / 2) / std::max(n, 1));
+        }
+        m.shade = std::move(out);
+    }
     static bool is_open_swamp_bridge(const Mesh& mesh) {
         if (!mesh.complete || mesh.mesh_type != 7 || mesh.vertex_count() != 13 || mesh.tris.size() != 7)
             return false;
@@ -2299,6 +2392,11 @@ struct SceneRenderer::Impl {
             Mesh complete = source;
             complete_swamp_bridge(complete);
             return upload_mesh(complete, &source);
+        }
+        if (!opt.exact565 && is_backdrop_ring(source)) {
+            Mesh even = source;
+            even_backdrop_ring(even);
+            return upload_mesh(even, &source);
         }
         if (!opt.exact565 && source.complete && source.mesh_type == 7 && !source.tris.empty() &&
             ((source.tris.front().tex & 0xffff) == 32 || (source.tris.front().tex & 0xffff) == 156) &&
@@ -4677,10 +4775,10 @@ struct SceneRenderer::Impl {
                     glow_overlay = false; cutout_overlay = false;
                     char_map_srv = 0;
                     if (audit_on())
-                        audit("B %08X %zu %d %s %s tex%d blend %u/%u z%d atest %u cls %s fl %08X x %.4f y %.4f r %.1f zv %.1f bright %d\n", o.node, static_cast<size_t>(&b - gm.batches.data()), g->mesh_type,
+                        audit("B %08X %zu %d %s %s tex%d blend %u/%u z%d atest %u cls %s fl %08X x %.4f y %.4f r %.1f zv %.1f bright %d key %016llx\n", o.node, static_cast<size_t>(&b - gm.batches.data()), g->mesh_type,
                               audit_tex_name(ram, tid), submitted ? "drawn" : "submit_fail", (t0 && t0->valid) ? 1 : 0, ds.blend_src, ds.blend_dst, ds.zwrite ? 1 : 0, ds.atest_ref,
                               material_class_name(material.cls), o.flags, (ac[0] / std::max(ac[2], 1.0f) * xs + cx) / (game_w), (ac[1] / std::max(ac[2], 1.0f) * ys + cy) / 384.0f,
-                              o.radius * xs / std::max(ac[2], 1.0f), ac[2], static_cast<int>(o.bright));
+                              o.radius * xs / std::max(ac[2], 1.0f), ac[2], static_cast<int>(o.bright), static_cast<unsigned long long>(t0 ? t0->pack_key : 0));
                     if (!submitted) { tess_draw = false; break; }
                     tess_draw = false;
                     if (displace_this && hs_disp) {

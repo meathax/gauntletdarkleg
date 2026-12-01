@@ -40,6 +40,7 @@ cbuffer SkyCB : register(b0) {
     float4 land;          // distant land beyond the map: ground tint (rgb, relative to the horizon colour), plane height below the floor (reference depths)
     float4 ridge;         // horizon ridges: silhouette tint (rgb, relative to the horizon colour), height of the tallest layer (radians of elevation)
     float4 landp;         // land kind (0 off, 1 dunes, 2 sea, 3 cloud sea, 4 hills, 5 ash plain, 6 peaks), pattern scale (per reference depth), visibility (reference depths), snow on the peaks
+    float4 edge2;         // x: surround mode (levels whose own table fog is the art: forest, town and battlefield scenes): far surfaces at the map edge fade into the colour the empty pixels beyond them show, not into a synthetic horizon; -, -, -
 };
 // sky radiance by elevation, measured from the level's own far art (CSSkyMeasure): entry k at mu = sign(x) x^2,
 // x = k / 7.5 - 1 (mu = sin elevation); entry 16 = (open-sky fraction, far fraction, frames measured, -)
@@ -865,6 +866,7 @@ float4 PSSkyAerial(float4 pos : SV_Position) : SV_Target0 {
     // below only choose the ray it is seen along
     float wb_r = 0.0;
     float3 vray = 0.0;
+    float2 vpix = 0.0;   // surround mode (edge2.x): the empty pixel whose colour the edge fades into
     if (dbg.w > 0.0 && landp.x > 2.5 && landp.x < 3.5) {
         // sky decks: the stretched cloud-sea cards far below the decks become the world below (sky_world_below), the same
         // picture the empty pixels show along the same ray, so the cards and the void meet without a seam. Only surfaces
@@ -885,10 +887,12 @@ float4 PSSkyAerial(float4 pos : SV_Position) : SV_Target0 {
         // map edge: a far surface that borders empty pixels dissolves into the horizon colour. The share of empty pixels around it
         // (24 taps on a Vogel disc of reach edge.z, weighted towards the pixel, fixed per-pixel rotation) says how close the edge
         // is; near and mid scenery (inside 3 to 5 player depths) never takes part.
-        float fw = smoothstep(backdrop.x * 0.8, backdrop.y, dist);
+        // surround mode: only the wall dissolve below (its weight falls continuously to zero with the distance to the void);
+        // the disc fade decides by a pre-test, and against the level's own black or fog that cut-off shows as a hard block
+        float fw = edge2.x > 0.5 ? 0.0 : smoothstep(backdrop.x * 0.8, backdrop.y, dist);
         float rs = 1.0;
         float wall = 0.0;
-        if ((landp.x > 0.5 && landp.x < 2.5) || landp.x > 3.5) {
+        if ((landp.x > 0.5 && landp.x < 2.5) || landp.x > 3.5 || edge2.x > 0.5) {
             // painted backdrop walls (skyline rings, panorama cards) stand at the end of the map: their top edge is a
             // straight line against the sky and their ends cut off. They are thin on screen, so the disc fade below would veil them
             // evenly; instead each wall pixel finds the nearest void along the four screen axes and dissolves over a short band there.
@@ -933,10 +937,10 @@ float4 PSSkyAerial(float4 pos : SV_Position) : SV_Target0 {
             ef = edge.x * fw * smoothstep(0.03, 0.45, sv / sw);
             // the colour the void shows beyond this edge: what lies beyond the map along the ray through the centre of the empty
             // taps (over a replaced cloud-sea card: the pixel's own ray, the world below runs on unbroken)
-            if (ef > 0.0 && wb_r <= 0.0) vray = sky_ray(cen / max(sv, 1e-4) + 0.5);
+            if (ef > 0.0 && wb_r <= 0.0) { vray = sky_ray(cen / max(sv, 1e-4) + 0.5); vpix = cen / max(sv, 1e-4); }
         }
         if (wall > 0.0) {
-            const float R = edge.z * 0.55;
+            const float R = edge.z * (edge2.x > 0.5 ? 1.2 : 0.55);   // surround mode: card tops melt into the level's own fog / sky over a longer run
             float best = R;
             float2 bp = float2(px);
             const int2 lo = int2(window.xy), hi = int2(window.zw) - 1;
@@ -956,12 +960,13 @@ float4 PSSkyAerial(float4 pos : SV_Position) : SV_Target0 {
                 }
             }
             const float ew = edge.x * wall * pow(saturate(1.0 - best / R), 1.6);
-            if (ew > ef && wb_r <= 0.0) { vray = sky_ray(bp + 0.5); ef = ew; }
+            if (ew > ef && wb_r <= 0.0) { vray = sky_ray(bp + 0.5); vpix = bp; ef = ew; }
         }
     }
     if (wb_r > 0.0 || ef > 0.0) {
         float lc;
-        const float3 vc = sky_void(vray, lc);
+        // surround mode: what the empty pixels beyond the edge show (fog or clear colour, the level's own art); else the world beyond the map
+        const float3 vc = edge2.x > 0.5 && wb_r <= 0.0 ? colour_tex.Load(int3(clamp(int2(vpix), int2(window.xy), int2(window.zw) - 1), 0)).rgb : sky_void(vray, lc);
         if (wb_r > 0.0) {
             src = src * (1.0 - wb_r) + (vc * cl.a + cl.rgb) * wb_r;
             keep *= 1.0 - wb_r;

@@ -27,6 +27,13 @@
 // sweep (a diagonal band of light over the model read from its surface, with a faint warm breathing), four four-ray stars
 // flashing over it on their own slow cycles and a few drifting motes, so the small loot is easy to spot on a dark floor. It is added, never instead: a key keeps its treasure glints and hot
 // food its steam.
+//
+// Realm boss key (BOSSKEY, glint variant 4, no treasure glints): the end-of-stage key gets the metal shine band plus a big blue-white sparkle
+// in the spirit of the arcade's 20-picture blue sparkle card (/items/levelA5 #5-24, a bluish glitter cloud beside the
+// gold key), balanced all round the key: a pulsing blue halo behind its full height, twelve glitter stars orbiting it
+// over its whole height with blue comet tails, a twinkling glitter cloud, motes rising from a turning ground ring and,
+// every 2.8 s, a burst of six stars round the key with sparks flying out and a ring sweeping the floor (fx_bosskey). Its proxy is 1.75 times the normal glint's (VSPickup). Test without a boss: GDL_SCENE_PICKUP_FX_ALIAS=KEY:BOSSKEY
+// (staged KEY items get the boss key's effect; pair it with a props pack whose KEY record is a boss key model).
 
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -169,12 +176,12 @@ inline const ModelFx* model_fx_table(size_t& n) {
 // beside the item's own (a key keeps its treasure glints, hot food its steam): a shine band sweeps over the
 // model's surface in the item's colour, four four-ray sparkles flash over it on their own slow cycles and tiny motes drift up. Colour 0 is the glint's warm
 // tint, colour 1 the near-white core it lifts to; the item type names are the disk image's (+0x28 of the type record).
-struct SparkleFx { const char* name; float c0[3], c1[3]; float variant; };   // variant: 0 metal (keys), 1 food, 2 glass (bottles), 3 magic (runes, jewels)
+struct SparkleFx { const char* name; float c0[3], c1[3]; float variant; };   // variant: 0 metal (keys), 1 food, 2 glass (bottles), 3 magic (runes, jewels), 4 realm boss key (metal + fx_bosskey, proxy 1.75 x)
 inline const SparkleFx* sparkle_fx_table(size_t& n) {
     static const SparkleFx t[] = {
         {"KEY",       {0.95f, 0.80f, 0.38f}, {1.00f, 0.98f, 0.86f}, 0.0f},
         {"KEYRING",   {0.95f, 0.80f, 0.38f}, {1.00f, 0.98f, 0.86f}, 0.0f},
-        {"BOSSKEY",   {1.00f, 0.76f, 0.30f}, {1.00f, 0.96f, 0.80f}, 0.0f},
+        {"BOSSKEY",   {1.00f, 0.76f, 0.30f}, {1.00f, 0.96f, 0.80f}, 4.0f},   // + the end-of-stage key's blue sparkle (fx_bosskey)
         {"BANANNA",   {1.00f, 0.92f, 0.50f}, {1.00f, 1.00f, 0.92f}, 1.0f},
         {"BANANA",    {1.00f, 0.92f, 0.50f}, {1.00f, 1.00f, 0.92f}, 1.0f},   // the game's own string of the same item
         {"APPLE",     {1.00f, 0.86f, 0.46f}, {1.00f, 1.00f, 0.90f}, 1.0f},
@@ -315,6 +322,7 @@ Vs VSPickup(uint vid : SV_VertexID, uint iid : SV_InstanceID) {
     const uint pq = vid / 6u;
     float3 v = to_view(it.pos_rad.xyz);
     float rad = it.pos_rad.w;
+    if ((uint)(it.kind_seed.x + 0.5) == 16u && it.c0.w > 3.5) rad *= 1.75;   // the boss key's sparkle (fx_bosskey) reaches well past the key
     if (v.z < scr.z * 2.5 || it.kind_seed.w <= 0.0) return o;
     // screen-plane axes: world up projected into the view plane (the camera looks down, so it is shortened but kept unit)
     float2 up = upv.xy;
@@ -1311,6 +1319,121 @@ float4 fx_gleam(float2 q, float t, float seed, float3 c0, float3 c1) {
 // the item's surface (read from the model, so it follows the model's turn and never spills onto the floor) with a faint breathing
 // of its colour, four four-ray sparkles flash over it (one just above its top, pinged at the end of each sweep, the others at its
 // sides and above, each on its own slow cycle) and a few motes drift up, so the item keeps catching the eye. Same star and bloom balance as the treasure glints.
+// Realm boss keys (glint variant 4): the arcade draws the end-of-stage key with a second flipbook card, a bluish-white
+// glitter cloud with pin-point white stars (/items/levelA5 #5-24). Here the whole key is wrapped in it, balanced on all
+// sides and over its full height (the top is not the one focal point: the warm glint stars and the treasure glints are
+// off for this key), in model space round the key's 3D model (height 1, so it scales with the key), functions of game time:
+//  - halo: a soft blue glow behind the key's full height (a capsule round its axis), breathing, kept low over the key's
+//    own surface so the gold stays clearly readable;
+//  - swirl: twelve ice-white glitter stars orbiting round the key at heights spread over the whole key (half of them
+//    the other way round), slowly climbing, each with a blue comet tail; the key hides the ones behind it;
+//  - glitter: fourteen pin-point stars popping in and out in a cloud on every side (the arcade card's twinkle);
+//  - ground: a turning dashed blue ring and a faint disc on the floor under the key, motes rising from below;
+//  - burst: every 2.8 s six stars flash at once on a ring round the key at staggered heights, sparks fly out from the
+//    key's middle in every direction and a ring sweeps out across the floor.
+// Every point is tested against the scene depth (vis_at): a hero in front hides it.
+static const float3 kBossBlue = float3(0.30, 0.44, 1.00), kBossIce = float3(0.80, 0.90, 1.00);
+float3 fx_bosskey(float t, float seed) {
+    float3 col = float3(0, 0, 0), m;
+    float3 C = mpt(float3(0, 0.55, 0));
+    if (C.z <= 0.0) return col;
+    float u = max(px_len(C.z, g_hgt), 1.0);              // one key height in target pixels
+    float pulse = 0.5 + 0.5 * sin(t * 2.2 + seed * TAU);
+    float bph = frac(t / 2.8 + seed * 0.37);              // burst cycle
+    float burst = smoothstep(0.0, 0.025, bph) * exp(-bph * 5.0);
+    bool on = surf(m);
+    float on_key = on ? step(abs(m.x), 0.42) * step(abs(m.z), 0.42) * smoothstep(0.04, 0.14, m.y) * step(m.y, 1.06) : 0.0;
+    float gk = gain_k(0.9);
+    // halo behind the whole key (screen-space distance to its axis, in key heights)
+    {
+        float2 a = to_px(mpt(float3(0, 0.02, 0))), b = to_px(mpt(float3(0, 1.04, 0)));
+        float d = seg_dist(g_pxy, a, b) / u;
+        float aura = exp(-d * d * 12.0) * 0.45 + exp(-d * d * 2.6) * 0.28;
+        aura *= (0.70 + 0.30 * pulse + 0.60 * burst) * vis_at(C, 0.35 * g_hgt) * (1.0 - 0.8 * on_key);
+        col += lerp(kBossBlue, kBossIce, 0.2) * aura * 0.75 * gk;
+    }
+    // the floor under the key (it may float above it): a turning dashed ring, a faint disc and the burst's ring sweeping out
+    if (on) {
+        float fl = smoothstep(-0.95, -0.65, m.y) * smoothstep(0.3, 0.1, m.y) * (1.0 - on_key);
+        float rr = length(m.xz);
+        float ang = atan2(m.z, m.x);
+        float rd = (rr - (0.58 + 0.03 * sin(t * 1.3))) / 0.045;
+        float ring = exp(-rd * rd) * (0.55 + 0.45 * sin(ang * 6.0 + t * 2.4)) * (0.6 + 0.4 * pulse);
+        float disc = exp(-rr * rr * 4.0) * 0.22;
+        float rb = (rr - (0.15 + 1.0 * bph)) / 0.07;
+        float bring = exp(-rb * rb) * (1.0 - bph) * (1.0 - bph) * smoothstep(0.0, 0.04, bph);
+        col += (kBossBlue * (ring * 0.55 + disc) + kBossIce * bring * 0.6) * fl * gk;
+    }
+    // swirl: glitter stars orbiting round the key over its whole height, each with a blue tail
+    [unroll] for (int k = 0; k < 12; ++k) {
+        float fk = k;
+        float dir = (k & 1) ? -1.0 : 1.0;
+        float yph = frac(fk * 0.618 + t * 0.05 + seed);    // heights spread over the key, climbing slowly
+        float life = smoothstep(0.0, 0.12, yph) * smoothstep(1.0, 0.85, yph);
+        float y = 0.0 + 1.12 * yph;
+        float rr = 0.50 + 0.08 * sin(fk * 1.7 + t * 0.9);
+        float ang = dir * (t * (1.3 + 0.25 * h11(fk + seed * 9.0))) + fk * 2.39996 + seed * TAU;
+        float tw = 0.55 + 0.45 * sin(t * 8.0 + fk * 2.3);
+        [unroll] for (int j = 0; j < 4; ++j) {
+            float aj = ang - dir * j * 0.22;
+            float3 P = mpt(float3(cos(aj) * rr, y - j * 0.012, sin(aj) * rr));
+            if (P.z <= 0.0) continue;
+            float v = vis_at(P, 0.06 * g_hgt) * life;
+            if (j == 0) {
+                float2 dl = (g_pxy - to_px(P)) / max(u * 0.05, 0.8);
+                col += lerp(kBossBlue, kBossIce, 0.85) * star_shape(dl) * tw * v * 0.8 * gk;
+            } else {
+                float2 dl = (g_pxy - to_px(P)) / max(u * (0.045 + 0.012 * j), 0.8);
+                col += kBossBlue * exp(-dot(dl, dl) * 1.3) * v * (0.45 - 0.11 * j) * gk;
+            }
+        }
+    }
+    // glitter cloud: pin-point stars popping in and out on every side of the key
+    [unroll] for (int g = 0; g < 14; ++g) {
+        float per = 0.9 + 0.35 * h11(g * 3.7 + seed * 11.0);
+        float cyc = t / per + h11(g * 1.9 + seed * 5.0);
+        float ph = frac(cyc);
+        float2 hj = h22(float2(g * 1.31 + 2.0, floor(cyc) + seed * 17.0));
+        float ha = h11(floor(cyc) * 1.7 + g * 4.3 + seed) * TAU;
+        float hr = 0.30 + 0.40 * hj.x;
+        float3 P = mpt(float3(cos(ha) * hr, 0.0 + hj.y * 1.15, sin(ha) * hr));
+        if (P.z <= 0.0) continue;
+        float tw = pow(saturate(sin(PI * ph)), 4.0);
+        float2 dl = (g_pxy - to_px(P)) / max(u * 0.042 * (0.5 + 0.5 * tw), 0.7);
+        col += kBossIce * star_shape(dl) * tw * vis_at(P, 0.08 * g_hgt) * 0.7 * gk;
+    }
+    // motes rising from below, off the ground ring, up past the key
+    [unroll] for (int j2 = 0; j2 < 8; ++j2) {
+        float cyc = t * 0.33 + j2 / 8.0 + seed * 2.3;
+        float mph = frac(cyc);
+        float a = h11(floor(cyc) * 3.1 + j2 * 7.7 + seed) * TAU;
+        float3 P = mpt(float3(cos(a) * 0.56, -0.45 + mph * 1.9, sin(a) * 0.56));
+        if (P.z <= 0.0) continue;
+        float2 dl = (g_pxy - to_px(P)) / max(u * 0.03, 0.7);
+        col += lerp(kBossBlue, kBossIce, 0.5) * exp(-dot(dl, dl) * 1.5) * sin(PI * mph) * 0.8 * vis_at(P, 0.1 * g_hgt) * gk;
+    }
+    // burst: six stars on a ring round the key at staggered heights, sparks from its middle in every direction
+    if (burst > 0.003) {
+        [unroll] for (int b = 0; b < 6; ++b) {
+            float a = b * 1.0472 + seed * TAU + floor(t / 2.8 + seed * 0.37) * 0.5;
+            float3 P = mpt(float3(cos(a) * 0.55, 0.12 + 0.17 * b, sin(a) * 0.55));
+            if (P.z <= 0.0) continue;
+            float2 dl = (g_pxy - to_px(P)) / max(u * (0.05 + 0.10 * burst), 0.9);
+            float r2 = dot(dl, dl);
+            col += lerp(kBossBlue, kBossIce, saturate(exp(-r2 * 2.0))) * (star_shape(dl) + exp(-r2 * 0.4) * 0.25) * burst * vis_at(P, 0.1 * g_hgt) * 0.9 * gk;
+        }
+        float vh = vis_at(C, 0.35 * g_hgt);
+        float2 hp = to_px(C);
+        [unroll] for (int s = 0; s < 10; ++s) {
+            float a = s * 0.6283 + seed * TAU + 0.3;
+            float2 sp = hp + float2(cos(a) * 0.8, sin(a) * 1.0) * u * (0.30 + 0.55 * bph);
+            float2 ds = (g_pxy - sp) / max(u * 0.03, 0.8);
+            col += kBossIce * exp(-dot(ds, ds) * 1.4) * (1.0 - bph) * smoothstep(0.0, 0.04, bph) * step(bph, 0.6) * vh * 0.8 * gk;
+        }
+    }
+    return col;
+}
+
 static const float3 kSparkPos[4] = {float3(0.02, 1.06, 0.04), float3(0.44, 0.50, 0.10), float3(-0.40, 0.28, -0.06), float3(0.10, 0.80, -0.10)};
 float4 fx_sparkle(float2 q, float t, float seed, float3 c0, float3 c1) {
     float3 col = float3(0, 0, 0), m;
@@ -1328,7 +1451,9 @@ float4 fx_sparkle(float2 q, float t, float seed, float3 c0, float3 c1) {
         col += lerp(c0, c1, 0.55) * box * band * 0.62 * gain_k(0.95);
         col += c0 * box * (0.045 + 0.055 * pulse) * (0.50 + 0.50 * saturate(m.y)) * gain_k(0.95);
     }
+    float warm = g_var > 3.5 ? 0.0 : 1.0;   // the boss key: its blue sparkle (fx_bosskey) takes the place of the warm stars and motes
     [unroll] for (int k = 0; k < 4; ++k) {
+        if (warm < 0.5) continue;
         float3 P = mpt(kSparkPos[k] + float3(0.018 * sin(t * 0.7 + seed * 9.0 + k * 2.1), 0.0, 0.0));
         if (P.z <= 0.0) continue;
         float per = 2.0 + 1.3 * k;
@@ -1345,6 +1470,7 @@ float4 fx_sparkle(float2 q, float t, float seed, float3 c0, float3 c1) {
     }
     // a few tiny motes drifting up off the item, so the spot reads even while the stars rest
     [unroll] for (int j = 0; j < 4; ++j) {
+        if (warm < 0.5) continue;
         float mph = frac(t * 0.20 + j * 0.25 + seed * 3.1);
         float2 hj = h22(float2(j + 1.0, floor(t * 0.20 + j * 0.25 + seed * 3.1)));
         float3 P = mpt(float3((hj.x - 0.5) * 0.9, 0.15 + mph * 1.05, (hj.y - 0.5) * 0.5));
@@ -1353,6 +1479,7 @@ float4 fx_sparkle(float2 q, float t, float seed, float3 c0, float3 c1) {
         float2 dl = (g_pxy - to_px(P)) / sz;
         col += lerp(c0, c1, 0.5) * exp(-dot(dl, dl) * 1.6) * sin(PI * mph) * 0.9 * vis_at(P, 0.14 * g_hgt) * gain_k(0.92);
     }
+    if (g_var > 3.5) col += fx_bosskey(t, seed);
     return float4(col, 0.0);
 }
 
@@ -1716,7 +1843,8 @@ public:
             int kind = -1;
             for (uint32_t k = 0; k < kPfxFirstModelKind; ++k) if (std::strcmp(name, pickup_fx_style(k).name) == 0) { kind = static_cast<int>(k); break; }
             bool gleam = false;
-            if (kind < 0 && (std::strcmp(name, "KEY") == 0 || std::strcmp(name, "KEYRING") == 0 || std::strcmp(name, "BOSSKEY") == 0 || std::strncmp(name, "COIN_", 5) == 0)) { kind = static_cast<int>(kPfxTreasure); gleam = true; }
+            if (kind < 0 && (std::strcmp(name, "KEY") == 0 || std::strcmp(name, "KEYRING") == 0 || std::strncmp(name, "COIN_", 5) == 0)) { kind = static_cast<int>(kPfxTreasure); gleam = true; }
+            // (BOSSKEY: no treasure glints, whose brightest star sits on the key's top; its glint variant 4 surrounds the whole key)
             if (kind < 0 && std::strncmp(name, "TREAS_", 6) == 0 && std::strcmp(name, "TREAS_MISC2") != 0) kind = static_cast<int>(kPfxTreasure);   // TREAS_GOLD, MISC1, 3, 4 (the gem heap has facet twinkles instead)
             if (kind < 0 && fx >= 0) kind = static_cast<int>(tab[fx].kind);
             if (kind < 0 && sparkle >= 0) kind = static_cast<int>(kPfxSparkle);   // a glint-only item still needs its record and draw bounds

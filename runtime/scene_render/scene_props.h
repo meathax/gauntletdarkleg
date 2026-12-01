@@ -39,6 +39,7 @@ constexpr uint32_t kPropTextureBase = 0xFFF00000u;      // texture id of prop i'
 constexpr uint32_t kPropCard = 1;         // replaces the item's camera-facing card (mesh type 9, <= 4 triangles)
 constexpr uint32_t kPropIconMesh = 2;     // replaces the item's own 3D icon mesh (mesh type 11, > 4 triangles)
 constexpr uint32_t kPropGameYaw = 4;      // turns with the replaced draw's own yaw (the game spins it) instead of its own spin
+constexpr uint32_t kPropTurnBack = 8;     // a flipbook card whose pictures turn the other way round (the realm boss keys: near side to the picture's right)
 constexpr uint32_t kPropRock = 64;        // swings about facing the camera (flat models: never edge-on) instead of turning right round (cards with a flipbook turn with it instead)
 constexpr uint32_t kPropGrow = 16;        // the model swells from small to full size in a loop (growth potion)
 constexpr uint32_t kPropShrink = 32;      // ... dwindles from full size to small (shrink potion)
@@ -126,6 +127,16 @@ public:
         return it == by_name_.end() ? nullptr : models_[it->second].get();
     }
 
+    // A record named NAME@X (X = the realm's pack letter, A = realm 1) is used for item NAME in that realm only, before a
+    // plain NAME record: the realm boss keys (BOSSKEY) are a different key in every realm (items/levelA5 .. K5 flipbooks).
+    const PropModel* by_realm(const char* name, uint32_t realm) const {
+        if (realm >= 1 && realm <= 26) {
+            char v[24];
+            std::snprintf(v, sizeof v, "%.16s@%c", name, static_cast<char>('A' + realm - 1));
+            if (const PropModel* m = by_name(v)) return m;
+        }
+        return by_name(name);
+    }
     // Per frame: every node of an item with a model -> (model, item node), from the item array (docs/game_state_map.md
     // section 3). The item's draws hang below its type-10 node: item -> holder (type 2) -> card / icon meshes, possibly
     // deeper (the hammer icon's head and handle are separate nodes), so the whole subtree is entered.
@@ -136,6 +147,7 @@ public:
         scan_flips(ram);
         const uint32_t base = ram.u32(0x8021CDA8u);
         const int32_t n = static_cast<int32_t>(ram.u32(0x8021CDA0u));
+        const uint32_t realm = ram.u32(0x8021CE90u);                   // 1 = A (castle) .. 11 = K (sky); per-realm records: NAME@<letter>
         if (n <= 0 || n > 4096 || !ram.ok(base, static_cast<uint32_t>(n) * 0xD8u)) return;
         for (int32_t i = 0; i < n; ++i) {
             const uint32_t it = base + static_cast<uint32_t>(i) * 0xD8u;
@@ -145,7 +157,7 @@ public:
             const uint32_t cls = ram.u32(info);
             char name[17] = {};
             for (unsigned k = 0; k < 16; ++k) name[k] = static_cast<char>(ram.u8(info + 0x28u + k));
-            const PropModel* m = by_name(name);
+            const PropModel* m = by_realm(name, realm);
             // class 1: pickups (keys, food, potions, power-ups, treasure); class 2 / 10: barrels and chests (records with kPropWorld;
             // the inventory log lists them too)
             const bool world = (cls == 2 || cls == 10) && ((m && (m->flags & kPropWorld)) || log_level() >= 2);

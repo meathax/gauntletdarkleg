@@ -140,6 +140,11 @@ def main():
         raws = sorted(raw.glob("*.profraw"))
         if not raws:
             sys.exit(f"no raw profile was written to {raw}")
+        # A run killed by a shutdown watchdog exits without writing its profile: never merge a partial set.
+        if a.play_training and not any(p.name.startswith("gdl-play-") for p in raws):
+            sys.exit(f"play training wrote no raw profile to {raw} (process killed before exit?)")
+        if not any(not p.name.startswith("gdl-play-") for p in raws):
+            sys.exit(f"default training wrote no raw profile to {raw}")
         print(f"[3/5] merging {len(raws)} raw profile(s)", flush=True)
         run([toolchain / "llvm-profdata.exe", "merge", "-o", profdata, *raws], out / "profdata_merge.log")
     else:

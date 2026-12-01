@@ -1,4 +1,5 @@
 // See hero_rig.h. Sources of every rule: the src/ files named there.
+#include <cctype>
 #include "hero_rig.h"
 
 #include <algorithm>
@@ -40,6 +41,7 @@ const char* colour_abbr(int colour) { return kColoursUc[clamp_col(colour)]; }
 bool class_levelled(int cls) { return clamp_cls(cls) < 8; }
 int anim_class(int cls) { cls = clamp_cls(cls); return cls >= 8 ? cls - 8 : cls; }
 
+static std::string g_skin;
 HeroFiles hero_files(int cls, int colour, int level) {
     cls = clamp_cls(cls); colour = clamp_col(colour);
     HeroFiles f;
@@ -54,8 +56,18 @@ HeroFiles hero_files(int cls, int colour, int level) {
     if (class_levelled(cls) || cls >= 8) f.weapon = "WEAP_HOLD";
     else f.weapon = std::string("WEAP_") + kColoursUc[colour] + "_HD" + std::to_string((level < 10 ? 0 : level < 50 ? 1 : 2) + 1);
     f.wrist = kRightWrist[cls];
+    if (!g_skin.empty() && cls < 8) {
+        // PlayerLoad (src/game/player_load.c): rec +0xD0 = the passport model's directory name, loaded as
+        // "players/<class>/<dir>" with the object prefix "<ABBR>_<DIR>"; the code models hold WEAP_HOLD.
+        f.model_dir = std::string("players/") + kDirs[cls] + "/" + g_skin;
+        std::string uc = g_skin;
+        for (auto& ch : uc) ch = char(std::toupper(static_cast<unsigned char>(ch)));
+        f.prefix = std::string(kAbbr[cls]) + "_" + uc;
+        f.weapon = "WEAP_HOLD";
+    }
     return f;
 }
+void set_skin_override(const std::string& dir) { g_skin = dir; }
 
 // ---- rotation (src/math/rotation.c), precise sine / cosine instead of the engine's fast ones
 void mat_from_angles3(float m[9], const float a[3]) {

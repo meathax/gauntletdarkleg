@@ -101,9 +101,9 @@ struct SkyConstants {             // HLSL SkyCB, 368 bytes
     float sun[4] = {}, sun_col[4] = {}, haze[4] = {}, haze_tint[4] = {}, backdrop[4] = {};
     float cloud[4] = {}, cloud_col[4] = {}, window[4] = {}, flags[4] = {};
     float fogm[4] = {}, fogp[4] = {}, hcl[4] = {}, hcl2[4] = {}, body[4] = {}, body2[4] = {}, dbg[4] = {}, edge[4] = {};
-    float land[4] = {}, ridge[4] = {}, landp[4] = {};
+    float land[4] = {}, ridge[4] = {}, landp[4] = {}, edge2[4] = {};
 };
-static_assert(sizeof(SkyConstants) == 432);
+static_assert(sizeof(SkyConstants) == 448);
 
 // What the renderer passes for one frame.
 struct SkyFrame {
@@ -290,6 +290,14 @@ public:
                 case 9: ex = 0.85f; ey = 1.0f; eg = 0.85f; break;   // ice
                 case 11: ex = 0.95f; ey = 1.0f; eg = 0.85f; break;  // sky decks (eg: the cloud-sea card below the decks dissolves into the land's cloud sea)
                 default: break;
+            }
+            // Surround mode: levels whose own table fog is the art (forest, town and battlefield scenes) keep their empty pixels,
+            // but far surfaces at the map edge (backdrop cards, skyline rings, the painted panoramas of
+            // tools/textures/hd_backdrops.py) still dissolve, into the colour those empty pixels show. Not the K1 / K2 lakes:
+            // their sunset ring already darkens into the black at both edges, and the treeline fade card over it ends inside
+            // the dissolve band (a visible block, measured 2026-12-01).
+            if (!off && !arena && !f.panorama && ex == 0.0f && f.game_fog && (f.realm == 4 || f.realm == 7 || f.realm == 8)) {
+                ex = 0.85f; k.edge2[0] = 1.0f;
             }
             k.edge[0] = ex; k.edge[1] = ey; k.edge[2] = 0.17f * static_cast<float>(h); k.edge[3] = 0.30f;
             k.dbg[2] = eg;

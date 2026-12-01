@@ -3,6 +3,7 @@
 //   gdl_select3d_tool --disk IMG render OUT_PREFIX [--size WxH] [--frames N] [--fps F] [--ss S] [--chosen P@T]
 //                     [--class P=C ...] [--level L] [--shading off|enhanced|ultra] [--time T0] [--switch P@T=C]
 //        writes OUT_PREFIX_NNN.png: the hero layer of the 4:3 picture (RGBA, straight alpha) at WxH, N frames at F fps
+//        --skin DIR: a secret code character's model (e.g. sum, nin) replaces the base class model
 //        (the same timeline the game uses: front-facing heroes, cursor swaps, the chosen flourish), and prints the GPU time.
 #include "hero_rig.h"
 #include "select_stage.h"
@@ -56,6 +57,7 @@ int main(int argc, char** argv) {
         else if (a == "--class") { int p = 0, k = 0; std::sscanf(next().c_str(), "%d=%d", &p, &k); if (p >= 1 && p <= 4) c.classes[p - 1] = k; }
         else if (a == "--chosen") { int p = 0; double t = 0; std::sscanf(next().c_str(), "%d@%lf", &p, &t); c.chosen_player = p - 1; c.chosen_at = t; }
         else if (a == "--switch") { Cfg::Switch s{}; std::sscanf(next().c_str(), "%d@%lf=%d", &s.p, &s.t, &s.c); s.p -= 1; c.switches.push_back(s); }
+        else if (a == "--skin") set_skin_override(next());
         else if (a == "--shading") { const std::string s = next(); c.shading = s == "off" ? 0 : s == "enhanced" ? 1 : 2; }
         else pos.push_back(a);
     }

@@ -107,6 +107,16 @@ for _r in ('a1', 'a2', 'a3', 'b1', 'b2', 'b3', 'c1', 'c2', 'c3', 'd1', 'd2', 'd3
     PROPS['rune_' + _r] = P('RUNE' + _r.upper(), 0.62, 1.2, lift=0.06, flags=AUTO | 64, emissive_gain=1.8, rt_emission=0.4, size=256)
 for _c, _n in (('falcon', 'FALCON'), ('jackal', 'JACKAL'), ('minotaur', 'MINOTAUR'), ('tigress', 'TIGRESS'), ('goodwiz', 'GOODWIZ')):
     PROPS['coin_' + _c] = P('COIN_' + _n, 0.56, 2.2, lift=0.14, flags=AUTO | 64, size=256)
+# ---- realm boss keys (tools/props3d/make_bosskeys.py): one key per realm, matched to that realm's arcade flipbook
+# (items/level<X>5 / B6, 32 x 64 pictures). BOSSKEY@<letter> is used in that realm only (scene_props.h by_realm); the plain
+# BOSSKEY record above stays for realms without a key flipbook. box / lift = the arcade picture's own rows (top..bottom of
+# 64), so the model is exactly as tall as the arcade key and stands where it stood on its card. No kPropRock: the key turns
+# right round with its flipbook, as the arcade key does; 8 (kPropTurnBack): their pictures turn with the near side to the
+# picture's right (measured, tools/props3d/bosskey_compare.py), the other way from the engine's default.
+for _k, (_L, _top, _bot) in {'castle': ('A', 9.5, 53.6), 'mount': ('B', 4.1, 60.5), 'desert': ('C', 1.5, 58.5), 'forest': ('D', 4.1, 58.2),
+                             'town': ('G', 1.7, 60.9), 'ice': ('I', 4.4, 56.7), 'dream': ('J', 3.0, 59.1), 'sky': ('K', 3.5, 55.4)}.items():
+    PROPS['bosskey_' + _k] = P('BOSSKEY@' + _L, round((_bot - _top) / 64, 3), 1.6, lift=round((64 - _bot) / 64, 3), flags=AUTO | 8,
+                               emissive_gain=0.5, rt_emission=0.15, ao=0.8, gain=0.58, size=512)
 # ---- heaps (build/agent_heaps): replace the arcade treasure meshes (one type-11 mesh on the item node), fitted into their box
 HEAP = 2 | 4 | 128
 PROPS.update({

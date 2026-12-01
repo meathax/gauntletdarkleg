@@ -7,6 +7,7 @@
 #include <functional>
 #include <string_view>
 #include <map>
+#include <memory>
 #include <string>
 #include <vector>
 namespace gdl {
@@ -103,6 +104,15 @@ public:
  virtual void sport_transmit(unsigned port,uint16_t value)=0;
  virtual void timer_enable(bool enabled)=0;
 };
+// Out-of-line ALU/MAC/shift helper for the interpreter plus an always-inlined
+// body that translated handlers (constant opcode) fold completely.
+#if defined(__GNUC__) || defined(__clang__)
+#define GDL_ADSP_HELPER_INLINE __attribute__((always_inline)) inline
+#else
+#define GDL_ADSP_HELPER_INLINE inline
+#endif
+#define GDL_ADSP_HELPER(name) void name(uint32_t op); inline void name##_inl(uint32_t op); \
+ template<bool Fixed> GDL_ADSP_HELPER_INLINE void name##_t(uint32_t op){if constexpr(Fixed)name##_inl(op);else name(op);}
 class Adsp2104 {
 public:
  explicit Adsp2104(Adsp2104Bus& bus);
@@ -166,6 +176,21 @@ public:
   uint32_t poll_address=0x10000,program_guard=0;
  };
  SpecStop run_planned(uint64_t budget,const SpecGate& gate,uint64_t& done,uint32_t& opcode,uint16_t& address);
+ // Ahead-of-time translated execution (docs/dcs_decoupling.md). Every
+ // distinct instruction word of the known DCS2 program images
+ // (runtime/adsp2104_fixed.inc, tools/dcs_translate/gen_adsp_fixed.py) is
+ // compiled into its own handler: execute_op with that constant opcode, so
+ // the dispatch switch and every decode field fold at compile time. Each
+ // program address caches {word, handler, run-ahead class}; the word is
+ // re-fetched and compared before every execution, so program writes,
+ // overlays, SRAM aliasing and rollback need no invalidation, and any word
+ // outside the set runs through the interpreter. Behaviour is identical with
+ // translation off; the default comes from GDL_DCS_INTERPRETER (nonzero =
+ // interpreter only), read once per process.
+ static bool translation_default()noexcept;
+ void set_translation(bool enabled);
+ bool translation()const noexcept{return bool(decoded_);}
+ static size_t translated_opcodes()noexcept;
  // Architectural register snapshot for rollback into this same object.
  struct Snapshot {unsigned char core[1024];unsigned char alt[96];uint64_t instructions=0;};
  void save(Snapshot& snapshot)const;
@@ -189,6 +214,16 @@ private:
  enum {CHIP_TYPE_ADSP2100,CHIP_TYPE_ADSP2101,CHIP_TYPE_ADSP2104,CHIP_TYPE_ADSP2105,CHIP_TYPE_ADSP2115,CHIP_TYPE_ADSP2181};
  Adsp2104Bus& bus_;
  uint64_t instructions_=0;
+ // Translation cache (derived, never part of the snapshot). kind classifies
+ // the run-ahead plan statically; see decode_entry.
+ using FixedFn=void(*)(Adsp2104&);
+ struct Decoded {uint32_t op=0xffffffffu;uint8_t kind=0;uint8_t pad=0;uint16_t address=0;FixedFn fn=nullptr;};
+ std::unique_ptr<Decoded[]> decoded_;
+ template<uint32_t OP> static void fixed_op(Adsp2104& cpu);
+ static FixedFn fixed_lookup(uint32_t op)noexcept;
+ void decode_entry(Decoded& entry,uint32_t address,uint32_t op)noexcept;
+ inline bool planned_globals_safe()const noexcept;
+ SpecStop run_planned_translated(uint64_t budget,const SpecGate& gate,uint64_t& done,uint32_t& opcode,uint16_t& address);
  const Adsp2104FetchView* fetch_view_=nullptr;
  const Adsp2104DataView* data_view_=nullptr;
  // Derived state only. Architectural IRQ mutations invalidate this cache;
@@ -202,7 +237,8 @@ private:
  }
  bool enabled_irq_pending()const noexcept;
  void execute_run();
- inline void execute_op(uint32_t op);
+ // Fixed: translated handler for the constant opcode OPC (== op).
+ template<bool Fixed=false,uint32_t OPC=0> inline void execute_op(uint32_t op);
  inline uint32_t fetch_word(uint32_t address);
  [[noreturn]] void logerror(const char* format,...);
 	// helpers
@@ -231,17 +267,17 @@ private:
 	inline uint32_t data_read_dag2(uint32_t op);
 	inline void pgm_write_dag2(uint32_t op, int32_t val);
 	inline uint32_t pgm_read_dag2(uint32_t op);
-	void alu_op_ar(uint32_t op);
-	void alu_op_ar_const(uint32_t op);
-	void alu_op_af(uint32_t op);
-	void alu_op_af_const(uint32_t op);
-	void alu_op_none(uint32_t op);
-	void mac_op_mr(uint32_t op);
-	void mac_op_mr_xop(uint32_t op);
-	void mac_op_mf(uint32_t op);
-	void mac_op_mf_xop(uint32_t op);
-	void shift_op(uint32_t op);
-	void shift_op_imm(uint32_t op);
+	GDL_ADSP_HELPER(alu_op_ar)
+	GDL_ADSP_HELPER(alu_op_ar_const)
+	GDL_ADSP_HELPER(alu_op_af)
+	GDL_ADSP_HELPER(alu_op_af_const)
+	GDL_ADSP_HELPER(alu_op_none)
+	GDL_ADSP_HELPER(mac_op_mr)
+	GDL_ADSP_HELPER(mac_op_mr_xop)
+	GDL_ADSP_HELPER(mac_op_mf)
+	GDL_ADSP_HELPER(mac_op_mf_xop)
+	GDL_ADSP_HELPER(shift_op)
+	GDL_ADSP_HELPER(shift_op_imm)
 
 	// memory access
 	inline uint16_t data_read(uint32_t addr);

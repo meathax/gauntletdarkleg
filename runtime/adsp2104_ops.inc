@@ -725,7 +725,8 @@ inline uint32_t Adsp2104::pgm_read_dag2(uint32_t op)
     ALU operations (result in AR)
 ===========================================================================*/
 
-void Adsp2104::alu_op_ar(uint32_t op)
+void Adsp2104::alu_op_ar(uint32_t op){alu_op_ar_inl(op);}
+GDL_ADSP_ALWAYS_INLINE inline void Adsp2104::alu_op_ar_inl(uint32_t op)
 {
 	int32_t xop = BIT(op, 8, 3);
 	int32_t yop = BIT(op, 11, 2);
@@ -864,7 +865,8 @@ void Adsp2104::alu_op_ar(uint32_t op)
     ALU operations (result in AR, constant yop)
 ===========================================================================*/
 
-void Adsp2104::alu_op_ar_const(uint32_t op)
+void Adsp2104::alu_op_ar_const(uint32_t op){alu_op_ar_const_inl(op);}
+GDL_ADSP_ALWAYS_INLINE inline void Adsp2104::alu_op_ar_const_inl(uint32_t op)
 {
 	int32_t xop = BIT(op, 8, 3);
 	int32_t yop = constants[BIT(op, 5, 3) | BIT(op, 11, 2) << 3];
@@ -991,7 +993,8 @@ void Adsp2104::alu_op_ar_const(uint32_t op)
     ALU operations (result in AF)
 ===========================================================================*/
 
-void Adsp2104::alu_op_af(uint32_t op)
+void Adsp2104::alu_op_af(uint32_t op){alu_op_af_inl(op);}
+GDL_ADSP_ALWAYS_INLINE inline void Adsp2104::alu_op_af_inl(uint32_t op)
 {
 	int32_t xop = BIT(op, 8, 3);
 	int32_t yop = BIT(op, 11, 2);
@@ -1127,7 +1130,8 @@ void Adsp2104::alu_op_af(uint32_t op)
     ALU operations (result in AF, constant yop)
 ===========================================================================*/
 
-void Adsp2104::alu_op_af_const(uint32_t op)
+void Adsp2104::alu_op_af_const(uint32_t op){alu_op_af_const_inl(op);}
+GDL_ADSP_ALWAYS_INLINE inline void Adsp2104::alu_op_af_const_inl(uint32_t op)
 {
 	int32_t xop = BIT(op, 8, 3);
 	int32_t yop = constants[BIT(op, 5, 3) | BIT(op, 11, 2) << 3];
@@ -1251,7 +1255,8 @@ void Adsp2104::alu_op_af_const(uint32_t op)
     ALU operations (no result)
 ===========================================================================*/
 
-void Adsp2104::alu_op_none(uint32_t op)
+void Adsp2104::alu_op_none(uint32_t op){alu_op_none_inl(op);}
+GDL_ADSP_ALWAYS_INLINE inline void Adsp2104::alu_op_none_inl(uint32_t op)
 {
 	int32_t xop = BIT(op, 8, 3);
 	int32_t yop = BIT(op, 11, 2);
@@ -1381,7 +1386,8 @@ void Adsp2104::alu_op_none(uint32_t op)
     MAC operations (result in MR)
 ===========================================================================*/
 
-void Adsp2104::mac_op_mr(uint32_t op)
+void Adsp2104::mac_op_mr(uint32_t op){mac_op_mr_inl(op);}
+GDL_ADSP_ALWAYS_INLINE inline void Adsp2104::mac_op_mr_inl(uint32_t op)
 {
 	int8_t shift = (m_mstat & MSTAT_INTEGER) ? 0 : 1;
 	int32_t xop = BIT(op, 8, 3);
@@ -1544,7 +1550,8 @@ void Adsp2104::mac_op_mr(uint32_t op)
     MAC operations (result in MR, yop == xop)
 ===========================================================================*/
 
-void Adsp2104::mac_op_mr_xop(uint32_t op)
+void Adsp2104::mac_op_mr_xop(uint32_t op){mac_op_mr_xop_inl(op);}
+GDL_ADSP_ALWAYS_INLINE inline void Adsp2104::mac_op_mr_xop_inl(uint32_t op)
 {
 	int8_t shift = (m_mstat & MSTAT_INTEGER) ? 0 : 1;
 	int32_t xop = BIT(op, 8, 3);
@@ -1691,7 +1698,8 @@ void Adsp2104::mac_op_mr_xop(uint32_t op)
     MAC operations (result in MF)
 ===========================================================================*/
 
-void Adsp2104::mac_op_mf(uint32_t op)
+void Adsp2104::mac_op_mf(uint32_t op){mac_op_mf_inl(op);}
+GDL_ADSP_ALWAYS_INLINE inline void Adsp2104::mac_op_mf_inl(uint32_t op)
 {
 	int8_t shift = (m_mstat & MSTAT_INTEGER) ? 0 : 1;
 	int32_t xop = BIT(op, 8, 3);
@@ -1851,7 +1859,8 @@ void Adsp2104::mac_op_mf(uint32_t op)
     MAC operations (result in MF, yop == xop)
 ===========================================================================*/
 
-void Adsp2104::mac_op_mf_xop(uint32_t op)
+void Adsp2104::mac_op_mf_xop(uint32_t op){mac_op_mf_xop_inl(op);}
+GDL_ADSP_ALWAYS_INLINE inline void Adsp2104::mac_op_mf_xop_inl(uint32_t op)
 {
 	int8_t shift = (m_mstat & MSTAT_INTEGER) ? 0 : 1;
 	int32_t xop = BIT(op, 8, 3);
@@ -1995,7 +2004,8 @@ void Adsp2104::mac_op_mf_xop(uint32_t op)
     SHIFT operations (result in SR/SE/SB)
 ===========================================================================*/
 
-void Adsp2104::shift_op(uint32_t op)
+void Adsp2104::shift_op(uint32_t op){shift_op_inl(op);}
+GDL_ADSP_ALWAYS_INLINE inline void Adsp2104::shift_op_inl(uint32_t op)
 {
 	int8_t sc = m_core.se.s;
 	int32_t xop = BIT(op, 8, 3);
@@ -2159,7 +2169,8 @@ void Adsp2104::shift_op(uint32_t op)
     Immediate SHIFT operations (result in SR/SE/SB)
 ===========================================================================*/
 
-void Adsp2104::shift_op_imm(uint32_t op)
+void Adsp2104::shift_op_imm(uint32_t op){shift_op_imm_inl(op);}
+GDL_ADSP_ALWAYS_INLINE inline void Adsp2104::shift_op_imm_inl(uint32_t op)
 {
 	int8_t sc = (int8_t)op;
 	int32_t xop = BIT(op, 8, 3);

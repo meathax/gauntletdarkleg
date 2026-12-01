@@ -46,6 +46,9 @@ struct HeroFiles {
     std::string wrist;       // "R_WRIST", "RIGHTHAN", "RHEND"
 };
 HeroFiles hero_files(int cls, int colour, int level);
+// Offline tool only (gdl_select3d_tool --skin): a secret code character's model directory (G_PASSPORT_MODELS +0x10,
+// e.g. "sum" = players/wiz/sum, objects "WIZ_SUM...") replaces the colour model of the base classes 0..7. "" = off.
+void set_skin_override(const std::string& dir);
 
 // Key-frame track decode as AtreePoseDecode does it, from a reset pose, for one frame (fractional frames interpolate).
 // keys: the track's bit array then key records; flags/stride: AnimTrack +0 / +2. rot/pos/scale: out.

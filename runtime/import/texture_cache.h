@@ -6,8 +6,8 @@
 //
 // Pack folder (first that exists): GDL_TEXTURE_DIR, else <program folder>/hd_textures. It holds index.txt
 // ("<key> <jpg|png|webp>" per line), <key>.jpg (opaque) / <key>.png (cut-out) / <key>.webp (either; size-reduced packs,
-// tools/textures/webp_pack.py) at exactly 4x the source size, and optionally manifest.json (HUD pack: 4x, or 8x for
-// lettering). A CURRENT file naming a sub-folder is also accepted. PNG/JPG decode through WIC (Windows only); WebP
+// tools/textures/webp_pack.py) at exactly 4x the source size, or 8x (HUD lettering; world backdrop panoramas,
+// tools/textures/hd_backdrops.py), and optionally manifest.json. A CURRENT file naming a sub-folder is also accepted. PNG/JPG decode through WIC (Windows only); WebP
 // decodes through the vendored libwebp on every platform when the target links gdl_texture_webp (GDL_TEXTURE_WEBP=1).
 // The pack contains derived art only; the original texels still come from the player's own game data.
 #include <atomic>
@@ -109,7 +109,8 @@ inline bool decode_webp(const std::filesystem::path& file,uint32_t w,uint32_t h,
 #endif
 }
 // hud: the HUD pack and its switch (the 2D layer's cache); otherwise the world pack.
-// scale (optional) receives the factor of the image: 4, or for the HUD pack also 8 (lettering).
+// scale (optional) receives the factor of the image: 4 or 8 (HUD lettering, world backdrop panoramas). Callers that pass no
+// scale accept 4x only.
 inline bool replacement_key(const std::string& key,uint32_t w,uint32_t h,std::vector<uint8_t>& result,bool hud=false,uint32_t* scale=nullptr) {
     if(!(hud?hud_enabled:enabled).load()||!w||!h||w>256||h>256)return false;
 #if defined(_WIN32)||defined(GDL_TEXTURE_WEBP)
@@ -122,7 +123,7 @@ inline bool replacement_key(const std::string& key,uint32_t w,uint32_t h,std::ve
     auto active=[&]{if((hud?hud_hits:hits).fetch_add(1)==0)std::fprintf(stderr,hud?"HD HUD textures active: %s\n":"HD world textures active: %s\n",idx.pack.string().c_str());return true;};
     if(found->second=='w'){
         uint32_t factor=4;
-        if(decode_webp(idx.pack/(key+".webp"),w,h,hud&&scale,result,factor)){if(scale)*scale=factor;return active();}
+        if(decode_webp(idx.pack/(key+".webp"),w,h,scale!=nullptr,result,factor)){if(scale)*scale=factor;return active();}
         if(hud?hud_trace:trace)std::fprintf(stderr,"HD texture webp rejected: %s %ux%u\n",key.c_str(),w,h);
         if(!hud)++misses;
         return false;
@@ -140,7 +141,7 @@ inline bool replacement_key(const std::string& key,uint32_t w,uint32_t h,std::ve
     HRESULT hr=wic.factory->CreateDecoderFromFilename(file.c_str(),nullptr,GENERIC_READ,WICDecodeMetadataCacheOnLoad,&dec);
     if(SUCCEEDED(hr))hr=dec->GetFrame(0,&frame);
     UINT rw=0,rh=0;if(SUCCEEDED(hr))hr=frame->GetSize(&rw,&rh);
-    const uint32_t factor=hud&&scale&&rw==w*8&&rh==h*8?8u:4u;
+    const uint32_t factor=scale&&rw==w*8&&rh==h*8?8u:4u;
     if(SUCCEEDED(hr)&&(rw!=w*factor||rh!=h*factor))hr=E_INVALIDARG;
     if(SUCCEEDED(hr)&&scale)*scale=factor;
     if(SUCCEEDED(hr))hr=wic.factory->CreateFormatConverter(&conv);

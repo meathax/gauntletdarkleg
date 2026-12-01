@@ -9,10 +9,16 @@
 #include <limits>
 #include <cstdarg>
 #include <cstdio>
+#include <cstdlib>
 #if defined(__BYTE_ORDER__) && __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__
 #error "ADSP register unions currently require a little-endian host"
 #endif
 #define LSB_FIRST 1
+#if defined(__GNUC__) || defined(__clang__)
+#define GDL_ADSP_ALWAYS_INLINE __attribute__((always_inline))
+#else
+#define GDL_ADSP_ALWAYS_INLINE
+#endif
 namespace gdl {
 namespace {
 constexpr int CLEAR_LINE=0;
@@ -151,6 +157,7 @@ Adsp2104::Adsp2104(Adsp2104Bus& bus):bus_(bus),
 	m_shift_xregs[7] = &m_core.sr.srx.sr1;
 
  reset();
+ set_translation(translation_default());
 }
 inline uint16_t Adsp2104::data_read(uint32_t address){
 	const uint32_t a=address&0x3fff;
@@ -384,10 +391,8 @@ void Adsp2104::create_tables()
 }
 // One instruction after its fetch: the original loop body, shared by
 // execute_run and execute_planned so both run identical code.
-#if defined(__GNUC__) || defined(__clang__)
-__attribute__((always_inline))
-#endif
-inline void Adsp2104::execute_op(uint32_t op)
+template<bool Fixed,uint32_t OPC>
+GDL_ADSP_ALWAYS_INLINE inline void Adsp2104::execute_op(uint32_t op)
 {
 		// advance to the next instruction
 		if (m_pc != m_loop)
@@ -411,7 +416,9 @@ inline void Adsp2104::execute_op(uint32_t op)
 
 		// parse the instruction
 		uint32_t temp;
-		switch (BIT(op, 16, 8))
+		// A translated handler switches on a constant expression, so the
+		// front end emits only the live case (and its always-inlined helper).
+		switch (Fixed ? uint32_t(BIT(OPC, 16, 8)) : uint32_t(BIT(op, 16, 8)))
 		{
 			case 0x00:
 				// 00000000 00000000 00000000  NOP
@@ -585,15 +592,15 @@ inline void Adsp2104::execute_op(uint32_t op)
 				break;
 			case 0x0e:
 				// 00001110 0xxxxxxx xxxxxxxx  conditional shift
-				if (condition(BIT(op, 0, 4))) shift_op(op);
+				if (condition(BIT(op, 0, 4))) shift_op_t<Fixed>(op);
 				break;
 			case 0x0f:
 				// 00001111 0xxxxxxx xxxxxxxx  shift immediate
-				shift_op_imm(op);
+				shift_op_imm_t<Fixed>(op);
 				break;
 			case 0x10:
 				// 00010000 0xxxxxxx xxxxxxxx  shift with internal data register move
-				shift_op(op);
+				shift_op_t<Fixed>(op);
 				temp = read_reg0(BIT(op, 0, 4));
 				write_reg0(BIT(op, 4, 4), temp);
 				break;
@@ -602,11 +609,11 @@ inline void Adsp2104::execute_op(uint32_t op)
 				if (BIT(op, 15))
 				{
 					pgm_write_dag2(op, read_reg0(BIT(op, 4, 4)));
-					shift_op(op);
+					shift_op_t<Fixed>(op);
 				}
 				else
 				{
-					shift_op(op);
+					shift_op_t<Fixed>(op);
 					write_reg0(BIT(op, 4, 4), pgm_read_dag2(op));
 				}
 				break;
@@ -615,11 +622,11 @@ inline void Adsp2104::execute_op(uint32_t op)
 				if (BIT(op, 15))
 				{
 					data_write_dag1(op, read_reg0(BIT(op, 4, 4)));
-					shift_op(op);
+					shift_op_t<Fixed>(op);
 				}
 				else
 				{
-					shift_op(op);
+					shift_op_t<Fixed>(op);
 					write_reg0(BIT(op, 4, 4), data_read_dag1(op));
 				}
 				break;
@@ -628,11 +635,11 @@ inline void Adsp2104::execute_op(uint32_t op)
 				if (BIT(op, 15))
 				{
 					data_write_dag2(op, read_reg0(BIT(op, 4, 4)));
-					shift_op(op);
+					shift_op_t<Fixed>(op);
 				}
 				else
 				{
-					shift_op(op);
+					shift_op_t<Fixed>(op);
 					write_reg0(BIT(op, 4, 4), data_read_dag2(op));
 				}
 				break;
@@ -664,9 +671,9 @@ inline void Adsp2104::execute_op(uint32_t op)
 				if (condition(BIT(op, 0, 4)))
 				{
 					if (m_chip_type >= CHIP_TYPE_ADSP2181 && (op & 0x0018f0) == 0x000010)
-						mac_op_mr_xop(op);
+						mac_op_mr_xop_t<Fixed>(op);
 					else
-						mac_op_mr(op);
+						mac_op_mr_t<Fixed>(op);
 				}
 				break;
 			case 0x22: case 0x23:
@@ -674,9 +681,9 @@ inline void Adsp2104::execute_op(uint32_t op)
 				if (condition(BIT(op, 0, 4)))
 				{
 					if (m_chip_type >= CHIP_TYPE_ADSP2181 && BIT(op, 4))
-						alu_op_ar_const(op);
+						alu_op_ar_const_t<Fixed>(op);
 					else
-						alu_op_ar(op);
+						alu_op_ar_t<Fixed>(op);
 				}
 				break;
 			case 0x24: case 0x25:
@@ -684,9 +691,9 @@ inline void Adsp2104::execute_op(uint32_t op)
 				if (condition(BIT(op, 0, 4)))
 				{
 					if (m_chip_type >= CHIP_TYPE_ADSP2181 && (op & 0x0018f0) == 0x000010)
-						mac_op_mf_xop(op);
+						mac_op_mf_xop_t<Fixed>(op);
 					else
-						mac_op_mf(op);
+						mac_op_mf_t<Fixed>(op);
 				}
 				break;
 			case 0x26: case 0x27:
@@ -694,38 +701,38 @@ inline void Adsp2104::execute_op(uint32_t op)
 				if (condition(BIT(op, 0, 4)))
 				{
 					if (m_chip_type >= CHIP_TYPE_ADSP2181 && BIT(op, 4))
-						alu_op_af_const(op);
+						alu_op_af_const_t<Fixed>(op);
 					else
-						alu_op_af(op);
+						alu_op_af_t<Fixed>(op);
 				}
 				break;
 			case 0x28: case 0x29:
 				// 0010100x xxxxxxxx xxxxxxxx  MAC to MR with internal data register move
 				temp = read_reg0(BIT(op, 0, 4));
-				mac_op_mr(op);
+				mac_op_mr_t<Fixed>(op);
 				write_reg0(BIT(op, 4, 4), temp);
 				break;
 			case 0x2a: case 0x2b:
 				// 0010101x xxxxxxxx xxxxxxxx  ALU to AR with internal data register move
 				if (m_chip_type >= CHIP_TYPE_ADSP2181 && BIT(op, 0, 8) == 0xaa)
-					alu_op_none(op);
+					alu_op_none_t<Fixed>(op);
 				else
 				{
 					temp = read_reg0(BIT(op, 0, 4));
-					alu_op_ar(op);
+					alu_op_ar_t<Fixed>(op);
 					write_reg0(BIT(op, 4, 4), temp);
 				}
 				break;
 			case 0x2c: case 0x2d:
 				// 0010110x xxxxxxxx xxxxxxxx  MAC to MF with internal data register move
 				temp = read_reg0(BIT(op, 0, 4));
-				mac_op_mf(op);
+				mac_op_mf_t<Fixed>(op);
 				write_reg0(BIT(op, 4, 4), temp);
 				break;
 			case 0x2e: case 0x2f:
 				// 0010111x xxxxxxxx xxxxxxxx  ALU to AF with internal data register move
 				temp = read_reg0(BIT(op, 0, 4));
-				alu_op_af(op);
+				alu_op_af_t<Fixed>(op);
 				write_reg0(BIT(op, 4, 4), temp);
 				break;
 			case 0x30: case 0x31: case 0x32: case 0x33:
@@ -751,123 +758,123 @@ inline void Adsp2104::execute_op(uint32_t op)
 				break;
 			case 0x50: case 0x51:
 				// 0101000x xxxxxxxx xxxxxxxx  MAC to MR with pgm memory read
-				mac_op_mr(op);
+				mac_op_mr_t<Fixed>(op);
 				write_reg0(BIT(op, 4, 4), pgm_read_dag2(op));
 				break;
 			case 0x52: case 0x53:
 				// 0101001x xxxxxxxx xxxxxxxx  ALU to AR with pgm memory read
-				alu_op_ar(op);
+				alu_op_ar_t<Fixed>(op);
 				write_reg0(BIT(op, 4, 4), pgm_read_dag2(op));
 				break;
 			case 0x54: case 0x55:
 				// 0101010x xxxxxxxx xxxxxxxx  MAC to MF with pgm memory read
-				mac_op_mf(op);
+				mac_op_mf_t<Fixed>(op);
 				write_reg0(BIT(op, 4, 4), pgm_read_dag2(op));
 				break;
 			case 0x56: case 0x57:
 				// 0101011x xxxxxxxx xxxxxxxx  ALU to AF with pgm memory read
-				alu_op_af(op);
+				alu_op_af_t<Fixed>(op);
 				write_reg0(BIT(op, 4, 4), pgm_read_dag2(op));
 				break;
 			case 0x58: case 0x59:
 				// 0101100x xxxxxxxx xxxxxxxx  MAC to MR with pgm memory write
 				pgm_write_dag2(op, read_reg0(BIT(op, 4, 4)));
-				mac_op_mr(op);
+				mac_op_mr_t<Fixed>(op);
 				break;
 			case 0x5a: case 0x5b:
 				// 0101101x xxxxxxxx xxxxxxxx  ALU to AR with pgm memory write
 				pgm_write_dag2(op, read_reg0(BIT(op, 4, 4)));
-				alu_op_ar(op);
+				alu_op_ar_t<Fixed>(op);
 				break;
 			case 0x5c: case 0x5d:
 				// 0101110x xxxxxxxx xxxxxxxx  ALU to MR with pgm memory write
 				pgm_write_dag2(op, read_reg0(BIT(op, 4, 4)));
-				mac_op_mf(op);
+				mac_op_mf_t<Fixed>(op);
 				break;
 			case 0x5e: case 0x5f:
 				// 0101111x xxxxxxxx xxxxxxxx  ALU to MF with pgm memory write
 				pgm_write_dag2(op, read_reg0(BIT(op, 4, 4)));
-				alu_op_af(op);
+				alu_op_af_t<Fixed>(op);
 				break;
 			case 0x60: case 0x61:
 				// 0110000x xxxxxxxx xxxxxxxx  MAC to MR with data memory read DAG1
-				mac_op_mr(op);
+				mac_op_mr_t<Fixed>(op);
 				write_reg0(BIT(op, 4, 4), data_read_dag1(op));
 				break;
 			case 0x62: case 0x63:
 				// 0110001x xxxxxxxx xxxxxxxx  ALU to AR with data memory read DAG1
-				alu_op_ar(op);
+				alu_op_ar_t<Fixed>(op);
 				write_reg0(BIT(op, 4, 4), data_read_dag1(op));
 				break;
 			case 0x64: case 0x65:
 				// 0110010x xxxxxxxx xxxxxxxx  MAC to MF with data memory read DAG1
-				mac_op_mf(op);
+				mac_op_mf_t<Fixed>(op);
 				write_reg0(BIT(op, 4, 4), data_read_dag1(op));
 				break;
 			case 0x66: case 0x67:
 				// 0110011x xxxxxxxx xxxxxxxx  ALU to AF with data memory read DAG1
-				alu_op_af(op);
+				alu_op_af_t<Fixed>(op);
 				write_reg0(BIT(op, 4, 4), data_read_dag1(op));
 				break;
 			case 0x68: case 0x69:
 				// 0110100x xxxxxxxx xxxxxxxx  MAC to MR with data memory write DAG1
 				data_write_dag1(op, read_reg0(BIT(op, 4, 4)));
-				mac_op_mr(op);
+				mac_op_mr_t<Fixed>(op);
 				break;
 			case 0x6a: case 0x6b:
 				// 0110101x xxxxxxxx xxxxxxxx  ALU to AR with data memory write DAG1
 				data_write_dag1(op, read_reg0(BIT(op, 4, 4)));
-				alu_op_ar(op);
+				alu_op_ar_t<Fixed>(op);
 				break;
 			case 0x6c: case 0x6d:
 				// 0111110x xxxxxxxx xxxxxxxx  MAC to MF with data memory write DAG1
 				data_write_dag1(op, read_reg0(BIT(op, 4, 4)));
-				mac_op_mf(op);
+				mac_op_mf_t<Fixed>(op);
 				break;
 			case 0x6e: case 0x6f:
 				// 0111111x xxxxxxxx xxxxxxxx  ALU to AF with data memory write DAG1
 				data_write_dag1(op, read_reg0(BIT(op, 4, 4)));
-				alu_op_af(op);
+				alu_op_af_t<Fixed>(op);
 				break;
 			case 0x70: case 0x71:
 				// 0111000x xxxxxxxx xxxxxxxx  MAC to MR with data memory read DAG2
-				mac_op_mr(op);
+				mac_op_mr_t<Fixed>(op);
 				write_reg0(BIT(op, 4, 4), data_read_dag2(op));
 				break;
 			case 0x72: case 0x73:
 				// 0111001x xxxxxxxx xxxxxxxx  ALU to AR with data memory read DAG2
-				alu_op_ar(op);
+				alu_op_ar_t<Fixed>(op);
 				write_reg0(BIT(op, 4, 4), data_read_dag2(op));
 				break;
 			case 0x74: case 0x75:
 				// 0111010x xxxxxxxx xxxxxxxx  MAC to MF with data memory read DAG2
-				mac_op_mf(op);
+				mac_op_mf_t<Fixed>(op);
 				write_reg0(BIT(op, 4, 4), data_read_dag2(op));
 				break;
 			case 0x76: case 0x77:
 				// 0111011x xxxxxxxx xxxxxxxx  ALU to AF with data memory read DAG2
-				alu_op_af(op);
+				alu_op_af_t<Fixed>(op);
 				write_reg0(BIT(op, 4, 4), data_read_dag2(op));
 				break;
 			case 0x78: case 0x79:
 				// 0111100x xxxxxxxx xxxxxxxx  MAC to MR with data memory write DAG2
 				data_write_dag2(op, read_reg0(BIT(op, 4, 4)));
-				mac_op_mr(op);
+				mac_op_mr_t<Fixed>(op);
 				break;
 			case 0x7a: case 0x7b:
 				// 0111101x xxxxxxxx xxxxxxxx  ALU to AR with data memory write DAG2
 				data_write_dag2(op, read_reg0(BIT(op, 4, 4)));
-				alu_op_ar(op);
+				alu_op_ar_t<Fixed>(op);
 				break;
 			case 0x7c: case 0x7d:
 				// 0111110x xxxxxxxx xxxxxxxx  MAC to MF with data memory write DAG2
 				data_write_dag2(op, read_reg0(BIT(op, 4, 4)));
-				mac_op_mf(op);
+				mac_op_mf_t<Fixed>(op);
 				break;
 			case 0x7e: case 0x7f:
 				// 0111111x xxxxxxxx xxxxxxxx  ALU to AF with data memory write DAG2
 				data_write_dag2(op, read_reg0(BIT(op, 4, 4)));
-				alu_op_af(op);
+				alu_op_af_t<Fixed>(op);
 				break;
 			case 0x80: case 0x81: case 0x82: case 0x83:
 				// 100000xx xxxxxxxx xxxxxxxx  read data memory (immediate addr) to reg group 0
@@ -913,193 +920,193 @@ inline void Adsp2104::execute_op(uint32_t op)
 				break;
 			case 0xc0: case 0xc1:
 				// 1100000x xxxxxxxx xxxxxxxx  MAC to MR with data read to AX0 & pgm read to AY0
-				mac_op_mr(op);
+				mac_op_mr_t<Fixed>(op);
 				m_core.ax0.u = data_read_dag1(op);
 				m_core.ay0.u = pgm_read_dag2(op >> 4);
 				break;
 			case 0xc2: case 0xc3:
 				// 1100001x xxxxxxxx xxxxxxxx  ALU to AR with data read to AX0 & pgm read to AY0
-				alu_op_ar(op);
+				alu_op_ar_t<Fixed>(op);
 				m_core.ax0.u = data_read_dag1(op);
 				m_core.ay0.u = pgm_read_dag2(op >> 4);
 				break;
 			case 0xc4: case 0xc5:
 				// 1100010x xxxxxxxx xxxxxxxx  MAC to MR with data read to AX1 & pgm read to AY0
-				mac_op_mr(op);
+				mac_op_mr_t<Fixed>(op);
 				m_core.ax1.u = data_read_dag1(op);
 				m_core.ay0.u = pgm_read_dag2(op >> 4);
 				break;
 			case 0xc6: case 0xc7:
 				// 1100011x xxxxxxxx xxxxxxxx  ALU to AR with data read to AX1 & pgm read to AY0
-				alu_op_ar(op);
+				alu_op_ar_t<Fixed>(op);
 				m_core.ax1.u = data_read_dag1(op);
 				m_core.ay0.u = pgm_read_dag2(op >> 4);
 				break;
 			case 0xc8: case 0xc9:
 				// 1100100x xxxxxxxx xxxxxxxx  MAC to MR with data read to MX0 & pgm read to AY0
-				mac_op_mr(op);
+				mac_op_mr_t<Fixed>(op);
 				m_core.mx0.u = data_read_dag1(op);
 				m_core.ay0.u = pgm_read_dag2(op >> 4);
 				break;
 			case 0xca: case 0xcb:
 				// 1100101x xxxxxxxx xxxxxxxx  ALU to AR with data read to MX0 & pgm read to AY0
-				alu_op_ar(op);
+				alu_op_ar_t<Fixed>(op);
 				m_core.mx0.u = data_read_dag1(op);
 				m_core.ay0.u = pgm_read_dag2(op >> 4);
 				break;
 			case 0xcc: case 0xcd:
 				// 1100110x xxxxxxxx xxxxxxxx  MAC to MR with data read to MX1 & pgm read to AY0
-				mac_op_mr(op);
+				mac_op_mr_t<Fixed>(op);
 				m_core.mx1.u = data_read_dag1(op);
 				m_core.ay0.u = pgm_read_dag2(op >> 4);
 				break;
 			case 0xce: case 0xcf:
 				// 1100111x xxxxxxxx xxxxxxxx  ALU to AR with data read to MX1 & pgm read to AY0
-				alu_op_ar(op);
+				alu_op_ar_t<Fixed>(op);
 				m_core.mx1.u = data_read_dag1(op);
 				m_core.ay0.u = pgm_read_dag2(op >> 4);
 				break;
 			case 0xd0: case 0xd1:
 				// 1101000x xxxxxxxx xxxxxxxx  MAC to MR with data read to AX0 & pgm read to AY1
-				mac_op_mr(op);
+				mac_op_mr_t<Fixed>(op);
 				m_core.ax0.u = data_read_dag1(op);
 				m_core.ay1.u = pgm_read_dag2(op >> 4);
 				break;
 			case 0xd2: case 0xd3:
 				// 1101001x xxxxxxxx xxxxxxxx  ALU to AR with data read to AX0 & pgm read to AY1
-				alu_op_ar(op);
+				alu_op_ar_t<Fixed>(op);
 				m_core.ax0.u = data_read_dag1(op);
 				m_core.ay1.u = pgm_read_dag2(op >> 4);
 				break;
 			case 0xd4: case 0xd5:
 				// 1101010x xxxxxxxx xxxxxxxx  MAC to MR with data read to AX1 & pgm read to AY1
-				mac_op_mr(op);
+				mac_op_mr_t<Fixed>(op);
 				m_core.ax1.u = data_read_dag1(op);
 				m_core.ay1.u = pgm_read_dag2(op >> 4);
 				break;
 			case 0xd6: case 0xd7:
 				// 1101011x xxxxxxxx xxxxxxxx  ALU to AR with data read to AX1 & pgm read to AY1
-				alu_op_ar(op);
+				alu_op_ar_t<Fixed>(op);
 				m_core.ax1.u = data_read_dag1(op);
 				m_core.ay1.u = pgm_read_dag2(op >> 4);
 				break;
 			case 0xd8: case 0xd9:
 				// 1101100x xxxxxxxx xxxxxxxx  MAC to MR with data read to MX0 & pgm read to AY1
-				mac_op_mr(op);
+				mac_op_mr_t<Fixed>(op);
 				m_core.mx0.u = data_read_dag1(op);
 				m_core.ay1.u = pgm_read_dag2(op >> 4);
 				break;
 			case 0xda: case 0xdb:
 				// 1101101x xxxxxxxx xxxxxxxx  ALU to AR with data read to MX0 & pgm read to AY1
-				alu_op_ar(op);
+				alu_op_ar_t<Fixed>(op);
 				m_core.mx0.u = data_read_dag1(op);
 				m_core.ay1.u = pgm_read_dag2(op >> 4);
 				break;
 			case 0xdc: case 0xdd:
 				// 1101110x xxxxxxxx xxxxxxxx  MAC to MR with data read to MX1 & pgm read to AY1
-				mac_op_mr(op);
+				mac_op_mr_t<Fixed>(op);
 				m_core.mx1.u = data_read_dag1(op);
 				m_core.ay1.u = pgm_read_dag2(op >> 4);
 				break;
 			case 0xde: case 0xdf:
 				// 1101111x xxxxxxxx xxxxxxxx  ALU to AR with data read to MX1 & pgm read to AY1
-				alu_op_ar(op);
+				alu_op_ar_t<Fixed>(op);
 				m_core.mx1.u = data_read_dag1(op);
 				m_core.ay1.u = pgm_read_dag2(op >> 4);
 				break;
 			case 0xe0: case 0xe1:
 				// 1110000x xxxxxxxx xxxxxxxx  MAC to MR with data read to AX0 & pgm read to MY0
-				mac_op_mr(op);
+				mac_op_mr_t<Fixed>(op);
 				m_core.ax0.u = data_read_dag1(op);
 				m_core.my0.u = pgm_read_dag2(op >> 4);
 				break;
 			case 0xe2: case 0xe3:
 				// 1110001x xxxxxxxx xxxxxxxx  ALU to AR with data read to AX0 & pgm read to MY0
-				alu_op_ar(op);
+				alu_op_ar_t<Fixed>(op);
 				m_core.ax0.u = data_read_dag1(op);
 				m_core.my0.u = pgm_read_dag2(op >> 4);
 				break;
 			case 0xe4: case 0xe5:
 				// 1110010x xxxxxxxx xxxxxxxx  MAC to MR with data read to AX1 & pgm read to MY0
-				mac_op_mr(op);
+				mac_op_mr_t<Fixed>(op);
 				m_core.ax1.u = data_read_dag1(op);
 				m_core.my0.u = pgm_read_dag2(op >> 4);
 				break;
 			case 0xe6: case 0xe7:
 				// 1110011x xxxxxxxx xxxxxxxx  ALU to AR with data read to AX1 & pgm read to MY0
-				alu_op_ar(op);
+				alu_op_ar_t<Fixed>(op);
 				m_core.ax1.u = data_read_dag1(op);
 				m_core.my0.u = pgm_read_dag2(op >> 4);
 				break;
 			case 0xe8: case 0xe9:
 				// 1110100x xxxxxxxx xxxxxxxx  MAC to MR with data read to MX0 & pgm read to MY0
-				mac_op_mr(op);
+				mac_op_mr_t<Fixed>(op);
 				m_core.mx0.u = data_read_dag1(op);
 				m_core.my0.u = pgm_read_dag2(op >> 4);
 				break;
 			case 0xea: case 0xeb:
 				// 1110101x xxxxxxxx xxxxxxxx  ALU to AR with data read to MX0 & pgm read to MY0
-				alu_op_ar(op);
+				alu_op_ar_t<Fixed>(op);
 				m_core.mx0.u = data_read_dag1(op);
 				m_core.my0.u = pgm_read_dag2(op >> 4);
 				break;
 			case 0xec: case 0xed:
 				// 1110110x xxxxxxxx xxxxxxxx  MAC to MR with data read to MX1 & pgm read to MY0
-				mac_op_mr(op);
+				mac_op_mr_t<Fixed>(op);
 				m_core.mx1.u = data_read_dag1(op);
 				m_core.my0.u = pgm_read_dag2(op >> 4);
 				break;
 			case 0xee: case 0xef:
 				// 1110111x xxxxxxxx xxxxxxxx  ALU to AR with data read to MX1 & pgm read to MY0
-				alu_op_ar(op);
+				alu_op_ar_t<Fixed>(op);
 				m_core.mx1.u = data_read_dag1(op);
 				m_core.my0.u = pgm_read_dag2(op >> 4);
 				break;
 			case 0xf0: case 0xf1:
 				// 1111000x xxxxxxxx xxxxxxxx  MAC to MR with data read to AX0 & pgm read to MY1
-				mac_op_mr(op);
+				mac_op_mr_t<Fixed>(op);
 				m_core.ax0.u = data_read_dag1(op);
 				m_core.my1.u = pgm_read_dag2(op >> 4);
 				break;
 			case 0xf2: case 0xf3:
 				// 1111001x xxxxxxxx xxxxxxxx  ALU to AR with data read to AX0 & pgm read to MY1
-				alu_op_ar(op);
+				alu_op_ar_t<Fixed>(op);
 				m_core.ax0.u = data_read_dag1(op);
 				m_core.my1.u = pgm_read_dag2(op >> 4);
 				break;
 			case 0xf4: case 0xf5:
 				// 1111010x xxxxxxxx xxxxxxxx  MAC to MR with data read to AX1 & pgm read to MY1
-				mac_op_mr(op);
+				mac_op_mr_t<Fixed>(op);
 				m_core.ax1.u = data_read_dag1(op);
 				m_core.my1.u = pgm_read_dag2(op >> 4);
 				break;
 			case 0xf6: case 0xf7:
 				// 1111011x xxxxxxxx xxxxxxxx  ALU to AR with data read to AX1 & pgm read to MY1
-				alu_op_ar(op);
+				alu_op_ar_t<Fixed>(op);
 				m_core.ax1.u = data_read_dag1(op);
 				m_core.my1.u = pgm_read_dag2(op >> 4);
 				break;
 			case 0xf8: case 0xf9:
 				// 1111100x xxxxxxxx xxxxxxxx  MAC to MR with data read to MX0 & pgm read to MY1
-				mac_op_mr(op);
+				mac_op_mr_t<Fixed>(op);
 				m_core.mx0.u = data_read_dag1(op);
 				m_core.my1.u = pgm_read_dag2(op >> 4);
 				break;
 			case 0xfa: case 0xfb:
 				// 1111101x xxxxxxxx xxxxxxxx  ALU to AR with data read to MX0 & pgm read to MY1
-				alu_op_ar(op);
+				alu_op_ar_t<Fixed>(op);
 				m_core.mx0.u = data_read_dag1(op);
 				m_core.my1.u = pgm_read_dag2(op >> 4);
 				break;
 			case 0xfc: case 0xfd:
 				// 1111110x xxxxxxxx xxxxxxxx  MAC to MR with data read to MX1 & pgm read to MY1
-				mac_op_mr(op);
+				mac_op_mr_t<Fixed>(op);
 				m_core.mx1.u = data_read_dag1(op);
 				m_core.my1.u = pgm_read_dag2(op >> 4);
 				break;
 			case 0xfe: case 0xff:
 				// 1111111x xxxxxxxx xxxxxxxx  ALU to AR with data read to MX1 & pgm read to MY1
-				alu_op_ar(op);
+				alu_op_ar_t<Fixed>(op);
 				m_core.mx1.u = data_read_dag1(op);
 				m_core.my1.u = pgm_read_dag2(op >> 4);
 				break;
@@ -1107,6 +1114,100 @@ inline void Adsp2104::execute_op(uint32_t op)
 
 		++instructions_;
 		m_icount--;
+}
+// Ahead-of-time translated handlers: execute_op with a constant opcode.
+template<uint32_t OP> void Adsp2104::fixed_op(Adsp2104& cpu){cpu.execute_op<true,OP>(OP);}
+Adsp2104::FixedFn Adsp2104::fixed_lookup(uint32_t op)noexcept{
+ struct Entry {uint32_t op;FixedFn fn;};
+ static constexpr Entry table[]={
+#define GDL_ADSP_FIXED(o) {o,&Adsp2104::fixed_op<o>},
+#include "adsp2104_fixed.inc"
+#undef GDL_ADSP_FIXED
+ };
+ const Entry* end=table+sizeof(table)/sizeof(table[0]);
+ const Entry* it=std::lower_bound(table,end,op,[](const Entry& e,uint32_t v){return e.op<v;});
+ return it!=end&&it->op==op?it->fn:nullptr;
+}
+size_t Adsp2104::translated_opcodes()noexcept{
+ return 0
+#define GDL_ADSP_FIXED(o) +1
+#include "adsp2104_fixed.inc"
+#undef GDL_ADSP_FIXED
+ ;
+}
+bool Adsp2104::translation_default()noexcept{
+ // Read once per process: GDL_DCS_INTERPRETER=1 selects the plain interpreter.
+ static const bool enabled=[]{const char* v=std::getenv("GDL_DCS_INTERPRETER");return !(v&&*v&&*v!='0');}();
+ return enabled;
+}
+void Adsp2104::set_translation(bool enabled){
+ if(!enabled){decoded_.reset();return;}
+ if(!decoded_)decoded_.reset(new Decoded[0x4000]);
+}
+namespace {
+// Static run-ahead classes (decode_entry). KUnsafe must be zero: a fresh
+// entry {0xffffffff, KUnsafe, address 0, interpreter} is already correct.
+enum : uint8_t {KUnsafe,KPrivate,KSlow,KDag1Read,KDag1Write,KDag2Read,KDag2Write,KProgramWrite,KImmRead,KImmWrite};
+}
+void Adsp2104::decode_entry(Decoded& d,uint32_t pc,uint32_t op)noexcept{
+ // Mirrors speculation_plan for an instruction at pc (<0x4000) once the
+ // per-state conditions it tests first (trace, chip, ASTAT range, pending
+ // MSTAT timer edge, eligible IRQ) are known to hold. Every opcode whose plan
+ // reads any other state (popped/written MSTAT, group3 registers) or that can
+ // change those conditions (MSTAT, IMASK, ICNTL, IFC, ASTAT writes, status
+ // pops) is KSlow: it is planned by speculation_plan itself and the
+ // conditions are re-evaluated after it runs.
+ d.op=op;d.fn=fixed_lookup(op);d.address=0;
+ uint8_t k=KUnsafe;
+ const unsigned high=(op>>16)&0xff;
+ if(op&0xff000000u){d.fn=nullptr;d.kind=KUnsafe;return;}
+ switch(high){
+ case 0x00:case 0x03:case 0x05:case 0x06:case 0x07:case 0x08:case 0x09:case 0x0b:
+ case 0x0e:case 0x0f:case 0x10:
+ case 0x14:case 0x15:case 0x16:case 0x17:
+ case 0x1c:case 0x1d:case 0x1e:case 0x1f:
+  d.kind=KPrivate;return;
+ case 0x02:d.kind=(op&0x8000)?KUnsafe:KPrivate;return;
+ case 0x04:case 0x0a:case 0x0c:d.kind=KSlow;return;
+ case 0x0d:{
+  const unsigned sg=(op>>8)&3,dg=(op>>10)&3;
+  if(sg==3||dg==3)k=KSlow;
+  else k=(dg==0||((op>>4)&15)<12)?KPrivate:KUnsafe;
+  d.kind=k;return;
+ }
+ case 0x11:d.kind=(op&0x8000)?KProgramWrite:KPrivate;return;
+ case 0x12:d.kind=(op&0x8000)?KDag1Write:KDag1Read;return;
+ case 0x13:d.kind=(op&0x8000)?KDag2Write:KDag2Read;return;
+ case 0x18:case 0x19:case 0x1a:case 0x1b:d.kind=((op>>4)&0x3fff)==pc?KUnsafe:KPrivate;return;
+ default:break;
+ }
+ if(high<0x20)k=KUnsafe;
+ else if(high<=0x33)k=KPrivate;
+ else if(high<=0x3b)k=(op&15)<12?KPrivate:KUnsafe;
+ else if(high<=0x3f)k=KSlow;
+ else if(high<=0x57)k=KPrivate;
+ else if(high<=0x5f)k=KProgramWrite;
+ else if(high<=0x67)k=KDag1Read;
+ else if(high<=0x6f)k=KDag1Write;
+ else if(high<=0x77)k=KDag2Read;
+ else if(high<=0x7f)k=KDag2Write;
+ else if(high<=0x9f){
+  const unsigned group=(high>>2)&3;
+  if(group==3)k=KSlow;
+  else{
+   d.address=uint16_t((op>>4)&0x3fff);
+   if(high<=0x8f)k=(group==0||(op&15)<12)?KImmRead:KUnsafe;
+   else k=KImmWrite;
+  }
+ }
+ else if(high<=0xaf)k=KDag1Write;
+ else if(high<=0xbf)k=KDag2Write;
+ else k=KDag1Read;
+ d.kind=k;
+}
+inline bool Adsp2104::planned_globals_safe()const noexcept{
+ return !(trace||m_chip_type!=CHIP_TYPE_ADSP2104||m_astat>0xff||
+          ((m_mstat^m_mstat_prev)&MSTAT_TIMER)||enabled_irq_pending());
 }
 void Adsp2104::execute_run()
 {
@@ -1120,6 +1221,12 @@ void Adsp2104::execute_run()
 		// instruction fetch
 		uint32_t op = opcode_read();
         if(trace)trace(*this,op);
+		if(Decoded* table=decoded_.get()){
+			// The cached handler is execute_op(op) itself, compiled for this word.
+			Decoded& d=table[m_pc&0x3fff];
+			if(d.op!=op)decode_entry(d,m_pc&0x3fff,op);
+			if(const FixedFn fn=d.fn){fn(*this);continue;}
+		}
 		execute_op(op);
 	} while (m_icount > 0);
 }
@@ -1311,7 +1418,73 @@ Adsp2104::Plan Adsp2104::speculation_plan(uint32_t op,uint16_t& address)const no
  if(high<=0xbf){address=dag2(op);return Plan::DataWrite;}
  address=dag1(op);return Plan::DataRead; // 0xc0..0xff: DAG1 data + DAG2 program read
 }
+Adsp2104::SpecStop Adsp2104::run_planned_translated(uint64_t budget,const SpecGate& gate,uint64_t& done,uint32_t& op,uint16_t& address){
+ // Exactly run_planned below with speculation_plan's state conditions hoisted:
+ // only KSlow instructions can change them (decode_entry), so they are
+ // re-evaluated after each of those. Everything else in the plan depends on
+ // the opcode and pc alone (cached per address) or on I registers and the
+ // MSTAT bit-reverse mode (evaluated here, as the plan does).
+ bool safe=planned_globals_safe();
+ Decoded* const table=decoded_.get();
+ while(done<budget){
+  const uint32_t pc=m_pc;
+  op=fetch_word(pc&0x3fff);
+  address=0;
+  if(!safe||pc>0x3fff)return SpecStop::Unsafe;
+  Decoded& d=table[pc];
+  if(d.op!=op)decode_entry(d,pc,op);
+  const uint8_t kind=d.kind;const FixedFn fn=d.fn;
+  bool write=false;
+  switch(kind){
+  case KPrivate:goto run;
+  case KUnsafe:address=d.address;return SpecStop::Unsafe;
+  case KDag1Write:write=true;[[fallthrough]];
+  case KDag1Read:{
+   const uint32_t i=m_i[(op>>2)&3];
+   address=uint16_t(((m_mstat&MSTAT_REVERSE)?m_reverse_table[i&0x3fff]:i)&0x3fff);
+   break;
+  }
+  case KDag2Write:write=true;[[fallthrough]];
+  case KDag2Read:address=uint16_t(m_i[4+((op>>2)&3)]&0x3fff);break;
+  case KImmWrite:write=true;[[fallthrough]];
+  case KImmRead:address=d.address;break;
+  case KProgramWrite:
+   address=uint16_t(m_i[4+((op>>2)&3)]&0x3fff);
+   if(address<gate.program_guard)return SpecStop::Unsafe;
+   goto run;
+  default:{ // KSlow: the full plan, then the same admission as run_planned.
+   const Plan plan=speculation_plan(op,address);
+   if(plan==Plan::Unsafe)return SpecStop::Unsafe;
+   if(plan==Plan::DataRead&&address==gate.poll_address)return SpecStop::Poll;
+   if(plan==Plan::ProgramWrite){
+    if(address<gate.program_guard)return SpecStop::Unsafe;
+   }else if(plan!=Plan::Private){
+    const bool w=plan==Plan::DataWrite;
+    if(!(w?gate.fast_write:gate.fast_read)[address&0x3fff]&&!gate.slow_private(gate.context,address,w))
+     return SpecStop::Data;
+   }
+   m_icount=1;m_ppc=m_pc;
+   if(fn)fn(*this);else execute_op(op);
+   if(m_icount!=0)return SpecStop::Cycles;
+   ++done;
+   safe=planned_globals_safe();
+   continue;
+  }
+  }
+  if(!write&&address==gate.poll_address)return SpecStop::Poll;
+  if(!(write?gate.fast_write:gate.fast_read)[address&0x3fff]&&!gate.slow_private(gate.context,address,write))
+   return SpecStop::Data;
+ run:
+  // execute_planned(op), with the cached compiled handler when there is one.
+  m_icount=1;m_ppc=m_pc;
+  if(fn)fn(*this);else execute_op(op);
+  if(m_icount!=0)return SpecStop::Cycles;
+  ++done;
+ }
+ return SpecStop::Budget;
+}
 Adsp2104::SpecStop Adsp2104::run_planned(uint64_t budget,const SpecGate& gate,uint64_t& done,uint32_t& op,uint16_t& address){
+ if(decoded_)return run_planned_translated(budget,gate,done,op,address);
  // Same order of checks as the board's former per-instruction loop.
  while(done<budget){
   op=fetch_word(m_pc&0x3fff);
