@@ -58,6 +58,36 @@ constexpr double kEnter=0.22,kLeave=0.16,kStartBlack=0.26,kLift=0.45,kExitBlack=
 constexpr double kBootSettle=0.35,kBootWait=3.0,kBootLift=1.0;
 // Start Game lift: at most this long in black waiting for the new screen's picture.
 constexpr double kAwaitPicture=2.5;
+// Quick Join's sparkle when it lights up: this long, and never again within the cooldown.
+constexpr float kSparkleLength=1.1f;
+constexpr double kSparkleCooldown=45.0;
+// A glint sweeping across the word and a few four-point stars twinkling around it (t 0..1).
+void sparkle(ImDrawList *list,const ImRect &r,float t,float s,float k){
+    const float w=r.GetWidth(),h=r.GetHeight();
+    // The sweep: a soft slanted band of light crossing left to right in the first 60%.
+    const float sweep=std::clamp(t/0.6f,0.0f,1.0f);
+    if(sweep<1.0f){
+        const float x=r.Min.x-h+(w+2*h)*sweep,bw=std::max(6.0f,h*0.45f);
+        const float a=std::sin(sweep*3.14159f)*0.55f*k;
+        const ImU32 on=IM_COL32(255,246,214,int(255*a)),off=IM_COL32(255,246,214,0);
+        list->PushClipRect(ImVec2(r.Min.x-4*s,r.Min.y),ImVec2(r.Max.x+4*s,r.Max.y),true);
+        list->AddRectFilledMultiColor(ImVec2(x-bw,r.Min.y),ImVec2(x,r.Max.y),off,on,on,off);
+        list->AddRectFilledMultiColor(ImVec2(x,r.Min.y),ImVec2(x+bw,r.Max.y),on,off,off,on);
+        list->PopClipRect();
+    }
+    // Stars: fixed spots around the word, each popping in turn.
+    static const float spots[6][3]={{0.04f,0.10f,0.00f},{0.30f,-0.18f,0.12f},{0.55f,1.05f,0.22f},{0.78f,0.05f,0.30f},{0.98f,0.70f,0.42f},{0.18f,0.92f,0.50f}};
+    for(const auto &p:spots){
+        const float u=(t-p[2])/0.45f;
+        if(u<=0.0f||u>=1.0f)continue;
+        const float g=std::sin(u*3.14159f),R=std::round((4.0f+5.0f*g)*s),r2=std::max(1.0f,R*0.22f);
+        const ImVec2 c(r.Min.x+w*p[0],r.Min.y+h*p[1]);
+        const ImU32 col=IM_COL32(255,240,196,int(235*g*k)),glow=IM_COL32(255,200,110,int(70*g*k));
+        list->AddCircleFilled(c,R*0.75f,glow);
+        list->AddQuadFilled(ImVec2(c.x,c.y-R),ImVec2(c.x+r2,c.y),ImVec2(c.x,c.y+R),ImVec2(c.x-r2,c.y),col);
+        list->AddQuadFilled(ImVec2(c.x-R,c.y),ImVec2(c.x,c.y-r2),ImVec2(c.x+R,c.y),ImVec2(c.x,c.y+r2),col);
+    }
+}
 float smooth(float t){t=std::clamp(t,0.0f,1.0f);return t*t*(3.0f-2.0f*t);}
 float ease_out(float t){t=std::clamp(t,0.0f,1.0f);const float u=1.0f-t;return 1.0f-u*u*u;}
 // Multiplies the alpha of vertices [first,end) by k and moves them down by dy.
@@ -222,6 +252,7 @@ std::vector<FrontEnd::Item> FrontEnd::items() const {
         list.push_back({FrontEndAction::NewGame,"New Game",""});
         list.push_back({FrontEndAction::LoadGame,"Load Game",""});
         list.push_back({FrontEndAction::Multiplayer,"Multiplayer",""});
+        list.push_back({FrontEndAction::QuickJoin,"Quick Join","",quick_join_ready()});
         list.push_back({FrontEndAction::Achievements,"Achievements",""});
         list.push_back({FrontEndAction::Options,"Options",""});
         list.push_back({FrontEndAction::Exit,"Exit",""});
@@ -311,6 +342,12 @@ void FrontEnd::choose(FrontEndAction action,uint32_t pad,bool from_pad){
         return;
     }
     if(action==FrontEndAction::ExitToMenu){confirm_=true;confirm_cursor_=1;play(UiSound::Select);return;}
+    if(action==FrontEndAction::QuickJoin&&!quick_join_ready()){
+        // Greyed: nothing happens but a word on why (it lights up by itself once a game is open).
+        status_=presence_.shown?"No open online games right now.":"Online play is not connected.";
+        play(UiSound::Back);return;
+    }
+    if(action==FrontEndAction::QuickJoin){status_.clear();chooser_pad_=from_pad?pad:0;}
     if(action==FrontEndAction::StartGame&&join_context_.enabled){
         // Start Game is a join: by the controller that chose it, else keyboard player 1.
         if(from_pad)join_pad(pad);else join_keyboard(0);
@@ -522,6 +559,12 @@ void FrontEnd::draw_screen(FrontEndScreen which,float ui_scale,float fade,float 
             L::focus_bar(list,ImRect(ImVec2(left,hy+std::round(5*s)),ImVec2(left+band_w,hy+item_h-std::round(5*s))),s,1.0f);
         }
         ImFont *font=theme::title_font();
+        if(interactive){
+            // Quick Join has just lit up: sparkle, unless it already did within the cooldown.
+            const bool ready=quick_join_ready();const double now=now_seconds();
+            if(ready&&!quick_join_was_ready_&&now-sparkle_at_>=kSparkleCooldown)sparkle_at_=now;
+            quick_join_was_ready_=ready;
+        }
         for(size_t i=0;i<entries.size();++i){
             const float iy=list_top+float(i)*item_h;
             const float k=ease_out(std::clamp((age-0.12f-0.055f*float(i))/0.42f,0.0f,1.0f));
@@ -533,7 +576,12 @@ void FrontEnd::draw_screen(FrontEndScreen which,float ui_scale,float fade,float 
             const std::string &label=entries[i].label;
             const ImVec2 e=font->CalcTextSizeA(item_px,FLT_MAX,0,label.c_str());
             const ImVec2 at(text_x+dx+nudge,std::round(iy+(item_h-e.y)*0.5f));
-            if(chosen){
+            const bool enabled=entries[i].enabled;
+            if(!enabled){
+                // Inactive (Quick Join without an open game): still readable, plainly greyed, no gold.
+                if(chosen)theme::gem(list,ImVec2(left+std::round(20*s)+dx,iy+item_h*0.5f),std::round(6*s),alpha(IM_COL32(150,144,136,255),0.6f*k));
+                L::title(list,"body","item:"+label,at,label.c_str(),item_px,alpha(IM_COL32(150,144,136,255),(chosen?0.72f:0.46f)*k),col_w-(at.x-left));
+            }else if(chosen){
                 const float gy=iy+item_h*0.5f;
                 theme::gem(list,ImVec2(left+std::round(20*s)+dx,gy),std::round(6*s),alpha(c.accent,k));
                 const int first=list->VtxBuffer.Size;
@@ -543,6 +591,11 @@ void FrontEnd::draw_screen(FrontEndScreen which,float ui_scale,float fade,float 
                                                               IM_COL32(255,238,190,255),IM_COL32(226,160,62,255));
             }else{
                 L::title(list,"body","item:"+label,at,label.c_str(),item_px,alpha(IM_COL32(222,208,186,255),0.78f*k),col_w-(at.x-left));
+            }
+            // Quick Join lighting up: a short sparkle across the word (rate-limited by kSparkleCooldown).
+            if(entries[i].action==FrontEndAction::QuickJoin&&enabled){
+                const float t=float(now_seconds()-sparkle_at_)/kSparkleLength;
+                if(t>=0.0f&&t<1.0f)sparkle(list,ImRect(at,ImVec2(at.x+e.x,at.y+e.y)),t,s,k);
             }
             // Continue: the hero's name beside it, quietly.
             if(!entries[i].detail.empty()){

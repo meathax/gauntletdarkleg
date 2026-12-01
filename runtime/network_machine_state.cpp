@@ -1,5 +1,6 @@
 #include "gdl_runtime.h"
 #include "state_archive.h"
+#include "code_characters.h"
 namespace gdl {
 void hardware_network_state(StateArchive& ar);
 void hardware_checkpoint_barrier();
@@ -20,6 +21,10 @@ void machine_network_state(Machine& m,StateArchive& ar) {
        c.instructions,c.cycles,c.pending_cycles,c.compare_deadline,c.count_remainder,c.bus_remainder);
     ar.bytes(m.ram.data(),m.ram.size());
     hardware_network_state(ar);
+    {   // the players' code-character choices (host state the select hooks keep; runtime/code_characters.h)
+        auto& code=code_characters::state().code;
+        for(auto& k:code){int32_t v=k;ar(v);if(ar.reading()&&(v<-1||v>=code_characters::kCount))throw std::runtime_error("checkpoint code character out of range");k=v;}
+    }
     if(ar.reading()) {
         // Peer data: accept only CPU states a save can produce (unwound boundary,
         // Status mirrors as kept by sync_status, a KSEG0/KSEG1 execution bias).

@@ -73,5 +73,10 @@ public:
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
+public:
+    // Drains and joins the live GPU renderer thread. main() calls it before returning: the renderer is owned
+    // by a function-local static, and draining it from static destruction raced already-destroyed statics and
+    // the CRT exit lock (heap corruption, access violations, a 20 s hang). No device operation may follow.
+    static void stop_live_renderer();
 };
 } // namespace gdl::graphics

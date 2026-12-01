@@ -160,4 +160,22 @@ inline bool replacement(const uint8_t* rgba,uint32_t w,uint32_t h,std::vector<ui
     if(!(hud?hud_enabled:enabled).load()||!w||!h||w>256||h>256)return false;
     return replacement_key(identity(rgba,w,h),w,h,result,hud,scale);
 }
+
+// HUD key aliases (runtime/code_char_art.cpp, simulation thread): arcade HUD key -> pack key the 2D layer shows instead
+// while it holds (a code character's select column). Empty almost always; lookups then cost one relaxed load.
+inline std::mutex& hud_alias_mutex() { static std::mutex& m=*new std::mutex; return m; }
+inline std::unordered_map<uint64_t,std::string>& hud_alias_table() { static auto& t=*new std::unordered_map<uint64_t,std::string>; return t; }
+inline std::atomic<bool> hud_alias_active{false};
+inline void set_hud_aliases(std::unordered_map<uint64_t,std::string> next) {
+    if(next.empty()&&!hud_alias_active.load(std::memory_order_relaxed))return;
+    std::lock_guard lock(hud_alias_mutex());
+    hud_alias_table().swap(next);
+    hud_alias_active.store(!hud_alias_table().empty());
+}
+inline std::string hud_alias(uint64_t key) {
+    if(!key||!hud_alias_active.load(std::memory_order_relaxed))return {};
+    std::lock_guard lock(hud_alias_mutex());
+    const auto found=hud_alias_table().find(key);
+    return found==hud_alias_table().end()?std::string():found->second;
+}
 }

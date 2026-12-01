@@ -1,5 +1,6 @@
 #include "ui/hero_overlay.h"
 #include "hero_roster.h"
+#include "code_char_art.h"
 #include "menu_theme.h"
 #include "pc_menu.h"
 #include "platform.h"
@@ -166,6 +167,36 @@ void ensure_textures() {
         }
         s.faces_ready = true;
     }
+}
+// A code character's select icon (code_char_art::Shown::icon, a HUD pack key) for player p; false when the pack
+// has none or HD HUD textures are off (the caller then draws the base class's face). One texture per player.
+bool draw_code_emblem(ImDrawList *l, ImVec2 a, ImVec2 b, int p, const std::string &key, float alpha) {
+    struct Face { std::string key; uint64_t revision = 0; ImTextureData *tex = nullptr; bool ok = false; };
+    static std::array<Face, 4> faces;
+    if (key.empty() || p < 0 || p > 3 || !ImGui::GetCurrentContext()) return false;
+    Face &f = faces[size_t(p)];
+    const uint64_t revision = gdl::textures::revision.load();
+    if (f.key != key || f.revision != revision) {   // a new choice or pack: decode once (one 256 x 256 image)
+        f.key = key; f.revision = revision; f.ok = false;
+        std::vector<uint8_t> hd;
+        uint32_t scale = 4;
+        if (gdl::textures::replacement_key(key, 32, 32, hd, true, &scale) && scale > 0) {
+            R::Image im{int(32 * scale), int(32 * scale), {}};
+            im.rgba.resize(size_t(im.w) * size_t(im.h));
+            if (hd.size() >= im.rgba.size() * sizeof(im.rgba[0])) {
+                std::memcpy(im.rgba.data(), hd.data(), im.rgba.size() * sizeof(im.rgba[0]));
+                if (im.w != kFace || im.h != kFace) im = R::downscale(im, kFace, kFace);
+                if (!f.tex) f.tex = make_texture(kFace, kFace);
+                upload(f.tex, 0, 0, im);
+                f.ok = true;
+            }
+        }
+    }
+    if (!f.ok) return false;
+    const float r = std::max(2.0f, (b.x - a.x) * 0.08f);
+    l->AddRectFilled(a, b, IM_COL32(12, 8, 15, int(240 * alpha)), r);
+    l->AddImageRounded(f.tex->GetTexRef(), a, b, ImVec2(0.002f, 0.002f), ImVec2(0.998f, 0.998f), with_alpha(IM_COL32_WHITE, alpha), r);
+    return true;
 }
 // A class face (player colour c), or a drawn emblem when the disk has none.
 void draw_emblem(ImDrawList *l, ImVec2 a, ImVec2 b, int cls, int colour, float alpha) {
@@ -404,6 +435,11 @@ void draw_select(float ui_scale, bool side_bands) {
         const R::SelectPlayer &pl = sn.select.players[size_t(p)];
         if (!pl.shown) continue;
         const R::ClassInfo &info = R::class_info(pl.character);
+        // a code character (runtime/code_char_art.h): its name, a line on its base class and its own select icon
+        const code_char_art::Shown code = code_char_art::shown(p);
+        const std::string hero_name = code.name.empty() ? std::string(info.name) : code.name;
+        const std::string hero_desc = code.name.empty() ? std::string(info.description)
+                                                        : "Secret code character. Fights as the " + std::string(info.name) + ".";
         const ImU32 accent = rgb(R::player_colour(p));
         const float fade = pl.chosen ? 0.72f : 1.0f;
         if (wide) {
@@ -421,7 +457,7 @@ void draw_select(float ui_scale, bool side_bands) {
             const float label_px = std::max(12.0f, std::round(std::min(17 * s, w * 0.078f))), small_px = std::max(11.5f, std::round(std::min(16 * s, w * 0.072f)));
             const float bar_h = std::max(3.0f, std::round(7 * s)), row_h = std::round(label_px * 1.2f + bar_h + 9 * s);
             ImFont *tf = theme::title_font(), *sf = semibold(), *rf = regular();
-            const auto desc = wrap(rf, small_px, info.description, w - 2 * pad, 3);
+            const auto desc = wrap(rf, small_px, hero_desc, w - 2 * pad, 3);
             const float h = std::round(pad * 2 + 4 * s + emblem + 18 * s + 4 * row_h + 6 * s + float(desc.size()) * small_px * 1.3f + (pl.chosen ? label_px * 1.8f : 0));
             // centred a little above the middle of the player's half of the band
             const float y = std::round(y0 + std::max(0.0f, slot_h - h) * 0.3f);
@@ -429,10 +465,10 @@ void draw_select(float ui_scale, bool side_bands) {
             select_plaque(l, a, b, s, accent, pl.chosen);
             // emblem, class name, player and colour, level and initials
             const ImVec2 ea(a.x + pad, a.y + pad + 4 * s), eb(ea.x + emblem, ea.y + emblem);
-            draw_emblem(l, ea, eb, pl.character, p, fade);
+            if (!draw_code_emblem(l, ea, eb, p, code.icon, fade)) draw_emblem(l, ea, eb, pl.character, p, fade);
             const float tx = eb.x + std::round(pad * 0.8f), tw = b.x - tx - pad * 0.5f;
-            const float nm_px = std::max(10.0f, std::floor(name_px * std::min(1.0f, tw / std::max(1.0f, measure(tf, name_px, info.name).x))));
-            const std::string name = info.name;
+            const float nm_px = std::max(10.0f, std::floor(name_px * std::min(1.0f, tw / std::max(1.0f, measure(tf, name_px, hero_name).x))));
+            const std::string name = hero_name;
             text(l, tf, nm_px, ImVec2(tx, ea.y + (name_px - nm_px) * 0.6f), kGold, name, fade);
             const float l2 = ea.y + name_px * 1.08f;
             const std::string who = "Player " + std::to_string(p + 1) + "  \xC2\xB7  " + R::player_colour_name(p);
@@ -491,13 +527,13 @@ void draw_select(float ui_scale, bool side_bands) {
             ImFont *tf = theme::title_font(), *rf = regular(), *sf = semibold();
             float name_px = std::round(std::min(10.5f * u, (w - 2 * pad) / 4.6f));
             const float small_px = std::max(7.0f, std::round(6.4f * u));
-            name_px = std::max(9.0f, std::floor(name_px * std::min(1.0f, (w - 2 * pad) / std::max(1.0f, measure(tf, name_px, info.name).x))));
-            const auto desc = wrap(rf, small_px, info.description, w - 2 * pad, u < 0.8f ? 1 : 2);
+            name_px = std::max(9.0f, std::floor(name_px * std::min(1.0f, (w - 2 * pad) / std::max(1.0f, measure(tf, name_px, hero_name).x))));
+            const auto desc = wrap(rf, small_px, hero_desc, w - 2 * pad, u < 0.8f ? 1 : 2);
             const float ready_h = pl.chosen ? small_px * 1.3f : 0.0f;
             const float y0 = pic_y + 254 * u, y1 = std::round(y0 + pad * 2 + name_px * 1.05f + float(desc.size()) * small_px * 1.15f + ready_h);
             const ImVec2 a(cx0, y0), b(cx1, y1);
             select_plaque(l, a, b, u * 0.55f, accent, pl.chosen);
-            const std::string name = info.name;
+            const std::string name = hero_name;
             text(l, tf, name_px, ImVec2(std::round((a.x + b.x - measure(tf, name_px, name).x) * 0.5f), a.y + pad), kGold, name, fade);
             float yy = a.y + pad + name_px * 1.05f;
             for (const auto &line : desc) {

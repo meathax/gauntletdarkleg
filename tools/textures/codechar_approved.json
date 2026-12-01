@@ -1,0 +1,132 @@
+{
+ "gei": {
+  "name": "Ice General",
+  "approved": "build/selart_new/raw/gei_p1_v2.png",
+  "note": "APPROVED 2026-12-01: touchup seed 1 as generated (legs/feet completed), build/selart_new/touchup/gei_p1_s1.png."
+ },
+ "snm": {
+  "name": "SM Dwarf",
+  "approved": "build/selart_new/approved/snm_p1.png",
+  "note": "APPROVED: raw/snm_q_s3.png, 4x UltraSharpV2"
+ },
+ "stk": {
+  "name": "Stick Figure",
+  "approved": "build/selart_new/approved/stk_p1.png",
+  "note": "APPROVED: raw/stk_ag.png, 4x UltraSharpV2"
+ },
+ "kjh": {
+  "name": "Cap Head",
+  "approved": "build/selart_new/approved/kjh_p1.png",
+  "note": "APPROVED: raw/kjh_ag.png, 4x UltraSharpV2"
+ },
+ "pnk": {
+  "name": "Punk",
+  "approved": "build/selart_new/approved/pnk_p1.png",
+  "note": "APPROVED: raw/pnk_ag.png, 4x UltraSharpV2"
+ },
+ "geb": {
+  "name": "Battle General",
+  "approved": "build/selart_new/raw/geb_p1.png",
+  "note": ""
+ },
+ "nin": {
+  "name": "Ninja",
+  "approved": "build/selart_new/approved/nin_p1.png",
+  "note": "APPROVED: raw/nin_ag.png, 4x UltraSharpV2"
+ },
+ "stg": {
+  "name": "Employee Stig",
+  "approved": "build/selart_new/approved/stg_p1.png",
+  "note": "APPROVED: raw/stg_ag.png, 4x UltraSharpV2"
+ },
+ "wtr": {
+  "name": "Waitress",
+  "approved": "build/selart_new/approved/wtr_p1.png",
+  "note": "APPROVED: raw/wtr_ag.png, 4x UltraSharpV2"
+ },
+ "css": {
+  "name": "Ex Employee Chris",
+  "approved": "build/selart_new/approved/css_p1.png",
+  "note": "APPROVED: raw/css_ag.png, 4x UltraSharpV2"
+ },
+ "riz": {
+  "name": "Football Player",
+  "approved": "build/selart_new/approved/riz_p1.png",
+  "note": "APPROVED: raw/riz_ag.png, 4x UltraSharpV2"
+ },
+ "arv": {
+  "name": "Man With Mace",
+  "approved": "build/selart_new/approved/arv_p1.png",
+  "note": "APPROVED: raw/arv_ag.png, 4x UltraSharpV2"
+ },
+ "dib": {
+  "name": "Manager Mike",
+  "approved": "build/selart_new/approved/dib_p1.png",
+  "note": "APPROVED: raw/dib_ag.png, 4x UltraSharpV2"
+ },
+ "sjb": {
+  "name": "Karate Steve",
+  "approved": "build/selart_new/approved/sjb_p1.png",
+  "note": "APPROVED: raw/sjb_ag.png, 4x UltraSharpV2"
+ },
+ "nud": {
+  "name": "Nude Valkyrie",
+  "approved": "build/selart_new/approved/nud_p1.png",
+  "note": "APPROVED: raw/nud_x1.png, 4x UltraSharpV2"
+ },
+ "get": {
+  "name": "Town General Death",
+  "approved": "build/selart_new/approved/get_p1.png",
+  "note": "APPROVED: raw/get_x1.png, 4x UltraSharpV2 | rescaled x0.88 about row 0.93"
+ },
+ "sch": {
+  "name": "Schoolgirl",
+  "approved": "build/selart_new/approved/sch_p1.png",
+  "note": "APPROVED: raw/sch_ag.png, 4x UltraSharpV2"
+ },
+ "cel": {
+  "name": "Cheerleader",
+  "approved": "build/selart_new/approved/cel_p1.png",
+  "note": "APPROVED: raw/cel_ag.png, 4x UltraSharpV2"
+ },
+ "gec": {
+  "name": "Castle General",
+  "approved": "build/selart_new/raw/gec_p1.png",
+  "note": ""
+ },
+ "gem": {
+  "name": "Mountain General",
+  "approved": "build/selart_new/raw/gem_p1.png",
+  "note": ""
+ },
+ "rat": {
+  "name": "Rat",
+  "approved": "build/selart_new/approved/rat_p1.png",
+  "note": "APPROVED: raw/rat_ag.png, 4x UltraSharpV2"
+ },
+ "ga2": {
+  "name": "Evil Wizard Yellow",
+  "approved": "build/selart_new/approved/ga2_p1.png",
+  "note": "APPROVED: raw/ga2_ag.png, 4x UltraSharpV2"
+ },
+ "gam": {
+  "name": "Evil Wizard Green",
+  "approved": "build/selart_new/approved/gam_p1.png",
+  "note": "APPROVED: raw/gam_ag.png, 4x UltraSharpV2"
+ },
+ "ged": {
+  "name": "Desert General",
+  "approved": "build/selart_new/raw/ged_p1.png",
+  "note": ""
+ },
+ "gep": {
+  "name": "Sky General",
+  "approved": "build/selart_new/approved/gep_p1.png",
+  "note": "APPROVED: raw/gep_x3.png, 4x UltraSharpV2"
+ },
+ "sum": {
+  "name": "Sumner",
+  "approved": "build/selart_new/approved/sum_p1.png",
+  "note": "DONE: build/selart_new/raw/sum_antigravity.png | rescaled x1.17 about row 0.92"
+ }
+}

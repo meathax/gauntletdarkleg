@@ -100,7 +100,7 @@ bool copy_tab_fields(gdl::PcSettings &to,const gdl::PcSettings &from,int tab){
         to.render_cap=from.render_cap;to.gamma=from.gamma;to.hdr=from.hdr;to.hdr_peak=from.hdr_peak;to.hdr_paper_white=from.hdr_paper_white;
         to.ui_scale=from.ui_scale;to.show_performance=from.show_performance;to.pause_unfocused=from.pause_unfocused;to.skip_boot=from.skip_boot;to.update_check=from.update_check;
         to.console_saves=from.console_saves;to.free_play=from.free_play;to.health_gold_cost=from.health_gold_cost;
-        to.continue_countdown=from.continue_countdown;to.boss_pace=from.boss_pace;to.health_hint=from.health_hint;
+        to.continue_countdown=from.continue_countdown;to.boss_pace=from.boss_pace;to.health_hint=from.health_hint;to.code_characters=from.code_characters;
         to.colour_assist=from.colour_assist;to.hud_opacity=from.hud_opacity;to.menu_high_contrast=from.menu_high_contrast;
         return true;
     case 1: // Enhancements: the preset's options, upscaling and frame rate, HUD style, CRT look
@@ -195,7 +195,7 @@ void copy_preview_fields(gdl::PcSettings &to,const gdl::PcSettings &from){
 
 #define GDL_MENU_FIELDS(X) \
     X("smooth_analog",smooth_analog) X("cheat_unlock_characters",cheat_unlock_characters) \
-    X("console_saves",console_saves) X("free_play",free_play) X("health_gold_cost",health_gold_cost) X("continue_countdown",continue_countdown) X("boss_pace",boss_pace) X("health_hint",health_hint) \
+    X("console_saves",console_saves) X("free_play",free_play) X("health_gold_cost",health_gold_cost) X("continue_countdown",continue_countdown) X("code_characters",code_characters) X("boss_pace",boss_pace) X("health_hint",health_hint) \
     X("window_mode",window_mode) X("fullscreen_refresh",fullscreen_refresh) \
     X("ui_scale",ui_scale) X("show_performance",show_performance) X("pause_unfocused",pause_unfocused) X("skip_boot",skip_boot) X("update_check",update_check) X("volume",volume) \
     X("audio_boost_db",audio_boost_db) X("audio_music_volume",audio_music_volume) X("audio_ambience_volume",audio_ambience_volume) X("widescreen",widescreen) X("wide_gameplay",wide_gameplay) X("ambient_light",ambient_light) \
@@ -1526,13 +1526,17 @@ struct PcMenu::Impl {
     // ======== 5. Cheats (docs/cheats.md) ========
     void cheats_page(){
         auto &s=transaction.draft();
-        note("Cheats change how the game plays. They are off by default.",ui::palette().tertiary);
+        note("Cheats change how the game plays. Only the code characters are on by default.",ui::palette().tertiary);
         section("Characters");
         // Peers do not exchange settings: a network session always keeps the original roster rule.
         const std::string blocked=gdl::pc_menu_multiplayer()?"paused during online and LAN play, so every player keeps the same roster":"";
         setting_row("cheat_unlock_characters","Unlock all characters",
             "Every hidden hero can be chosen, as if each class had reached level 10. On the character select screen keep moving Left or Right past the end of the row: the cursor then walks through the eight hidden heroes too. Turbo also switches the hero under your cursor to its hidden twin and back.",
             [&](float){if(ui::toggle("##unlock_characters",s.cheat_unlock_characters))s.cheat_unlock_characters=!s.cheat_unlock_characters;},blocked);
+        // Only a model swap: allowed online and LAN, each player's own choice travels in their synced input.
+        setting_row("code_characters","Code characters",
+            "Every player can pick the 26 secret code characters (Ice General, Sumner, Stick Figure and the rest) on the character select screen, each with its own portrait: keep moving Left or Right past the end of the row. They play as their base class; only the look changes. Off: only the arcade's initials and PIN codes. Works online and LAN too: it is your own choice for your hero, other players keep theirs.",
+            [&](float){if(ui::toggle("##code_characters",s.code_characters))s.code_characters=!s.code_characters;});
     }
 
     // ======== Frame: 5-Tab Header, Scrollable Page, Help Strip, Footer ========

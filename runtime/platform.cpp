@@ -466,7 +466,11 @@ struct Platform::Impl {
         switch(action) {
         case FrontEndAction::None:break;
         case FrontEndAction::Options:std::cout<<"Front end: options"<<std::endl;open_menu();break;
-        case FrontEndAction::Multiplayer:open_multiplayer();break;
+        case FrontEndAction::Multiplayer:quick_join_pending=false;open_multiplayer();break;
+        case FrontEndAction::QuickJoin:
+            // The controller that chose it plays player 1, as for Continue.
+            if(const uint32_t pad=front.chooser_pad())swap_assignment(assigned,0,pad);
+            quick_join_pending=true;open_multiplayer();break;
         case FrontEndAction::Achievements:open_achievements();break;
         case FrontEndAction::ExitToMenu:
             if(multiplayer)multiplayer->leave();
@@ -517,10 +521,13 @@ struct Platform::Impl {
         if(wanted&&front.screen()==FrontEndScreen::Title)update_checker.start();
         front.set_update_available(wanted&&update_checker.available());
     }
+    // Title Quick Join: the lobby opens and joins the best open public game at once (also after naming a hero).
+    bool quick_join_pending=false;
     void open_multiplayer() {
         // A party knows you by your hero's name (docs/save_game.md); without a hero the host asks for one first.
         const auto hero=profile::last();
         if(!hero){front_action=FrontEndAction::Multiplayer;std::cout<<"Multiplayer: the player names a hero first"<<std::endl;return;}
+        const bool quick=quick_join_pending;quick_join_pending=false;
         ensure_multiplayer();
         multiplayer->set_player_name(hero->name);
         multiplayer->set_local_hero(profile::encode_hero(*hero));
@@ -558,6 +565,12 @@ struct Platform::Impl {
         lobby->set_name_locked(true);
         screen=std::move(lobby);
         release_latch=true;
+        // Quick Join: straight into the best open game; if it has gone since the title lit up, the lobby
+        // shows why and its list (refreshed now) lets the player pick another.
+        if(quick){
+            const bool joining=multiplayer->quick_join();
+            std::cout<<"Quick Join: "<<(joining?"joining":"no open game")<<" - "<<multiplayer->snapshot().status<<std::endl;
+        }
         std::cout<<"Multiplayer lobby opened as "<<hero->name<<std::endl;
     }
     const std::string session=std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());

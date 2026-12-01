@@ -5,6 +5,7 @@
 #include <deque>
 #include "settings.h"
 #include "cheats.h"
+#include "code_characters.h"
 #include "boss_pace.h"
 #include "console_play.h"
 #include "gold_rules.h"
@@ -20,6 +21,7 @@
 #include "sound_engine.h"
 #include "video_output.h"
 #include "hardware.h"
+#include "voodoo_device.h"
 #include "dcs_stems.h"
 #include "input_replay.h"
 #include "native_boot.h"
@@ -36,6 +38,7 @@
 #ifdef GDL_HAS_SDL
 #include "platform.h"
 #include "hero_roster.h"
+#include "code_char_art.h"
 #include "ui/hero_overlay.h"
 #include "select3d/select3d_overlay.h"   // select3d hook
 #include "ui/profile_screen.h"
@@ -258,6 +261,7 @@ static void hero_roster_poll(const gdl::Machine &machine) {
     if(fresh)next=now+std::chrono::milliseconds(500);
     gdl::hero_roster::poll({machine.ram.data(),machine.ram.size()},fresh?nvram.data():nullptr,nvram.size(),
                            std::chrono::duration<double>(now.time_since_epoch()).count());
+    gdl::code_char_art::poll({machine.ram.data(),machine.ram.size()});   // code characters' HD select columns
 }
 // Cabinet volume lock (play mode; the cabinet volume buttons are not bound): operator adjustment 0x4A
 // (low byte game volume 0-255, high byte attract volume) is held at 0xFFFF, full game volume with attract
@@ -630,6 +634,9 @@ class LiveInput {
                 origin=absolute_tick;
             }
             std::uint16_t seated=0;
+            // This PC's per-player choices ride with its player's input (PadState::flags), so every peer
+            // simulates the same ones at the same tick: code characters are this player's own cosmetic pick.
+            pads[0].flags=settings.code_characters?gdl::kPadCodeCharacters:0;
             const auto authoritative=platform.multiplayer_inputs(absolute_tick-origin,pads[0],&seated);
             if(!authoritative)return std::nullopt;
             pads=*authoritative;
@@ -644,6 +651,11 @@ class LiveInput {
         // Cheats tab: local play only. Peers do not exchange settings, so an online or
         // LAN session always runs the original roster rule (docs/cheats.md).
         next.unlock_characters=settings.cheat_unlock_characters&&!network;
+        // Code characters: locally every player follows this PC's setting; online / LAN each player follows the
+        // setting of the PC they sit at, carried in the synced input (PadState::flags), never a session rule.
+        next.code_characters=0;
+        for(unsigned p=0;p<4;++p)
+            if(network?(pads[p].flags&gdl::kPadCodeCharacters)!=0:settings.code_characters)next.code_characters|=uint8_t(1u<<p);
         // Play style (docs/console_play.md): local play only, for the same reason.
         next.free_play=settings.free_play&&!network;
         next.continue_countdown=settings.continue_countdown||network;
@@ -905,6 +917,7 @@ public:
             guest_seated_=kAllSeated;
         }
         const bool unlock_characters=input.unlock_characters; // kept through the fast-boot input below
+        const uint8_t code_characters=input.code_characters;
         g_console_style={input.free_play,input.continue_countdown,input.console_saves,input.health_gold,input.boss_pace};
         if(g_fast_boot.load(std::memory_order_relaxed)&&!platform.multiplayer_active()) {
             // Use the arcade's own skip input, never coin/start or guest RAM writes.
@@ -920,6 +933,10 @@ public:
             const uint8_t on=unlock_characters&&!platform.multiplayer_active();
             if(gdl_cheat_unlock_characters&&!on)gdl_cheat_turbo_reset();
             gdl_cheat_unlock_characters=on;
+            // Code characters (runtime/code_characters.h): bit per player, from the synced input online; a
+            // player whose bit is off forgets the choice at once (the same tick on every peer).
+            gdl::code_characters::allow(gdl::code_characters::state(),code_characters);
+            gdl_code_characters=code_characters&0xFu;
         }
         if(!gdl_hardware_set_sio_8way_inputs(ports.data(),ports.size()))throw std::runtime_error(gdl_hardware_last_error());
         return true;
@@ -1504,6 +1521,8 @@ void raise_thread_priority() {
 }
 }
 int main(int argc,char **argv) {
+    // Destroyed after every other local of main (machine, video route), before static destruction.
+    struct LiveRendererStop{~LiveRendererStop(){gdl::graphics::VoodooDevice::stop_live_renderer();}} live_renderer_stop;
     const auto program_start=std::chrono::steady_clock::now();
     const auto since_start=[program_start]{return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now()-program_start).count();};
     std::cout<<std::unitbuf;

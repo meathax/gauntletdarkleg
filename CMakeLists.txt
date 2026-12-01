@@ -354,7 +354,7 @@ if(GDL_ENABLE_SDL)
       target_link_libraries(gdl_platform PRIVATE winhttp)
     endif()
     # Hero panels on the select screen and the title's saved-hero cards (display only; docs/pc_front_end.md).
-    target_sources(gdl_platform PRIVATE runtime/hero_roster.cpp runtime/ui/hero_overlay.cpp)
+    target_sources(gdl_platform PRIVATE runtime/hero_roster.cpp runtime/code_char_art.cpp runtime/ui/hero_overlay.cpp)
     target_sources(gdl_platform PRIVATE runtime/select3d/select3d_overlay.cpp)   # select3d: 3D heroes on the select screen
     target_link_libraries(gdl_platform PUBLIC gdl_select3d_core)
     target_include_directories(gdl_platform PUBLIC runtime)
@@ -463,6 +463,10 @@ if(GDL_BUILD_TESTS)
   add_executable(gdl_hero_roster_tests tests/hero_roster_tests.cpp runtime/hero_roster.cpp)
   target_include_directories(gdl_hero_roster_tests PRIVATE runtime)
   add_test(NAME hero_roster COMMAND gdl_hero_roster_tests)
+  # Code characters' HD select columns (runtime/code_char_art.*): PlayerLoad's passport-model test and the pack alias table.
+  add_executable(gdl_code_char_art_tests tests/code_char_art_tests.cpp runtime/code_char_art.cpp runtime/hero_roster.cpp)
+  target_include_directories(gdl_code_char_art_tests PRIVATE runtime)
+  add_test(NAME code_char_art COMMAND gdl_code_char_art_tests)
   # Console-style play (runtime/console_play.*): save injection, gold-priced health, holds, hero registry and entry fill.
   add_executable(gdl_console_play_tests tests/console_play_tests.cpp runtime/console_play.cpp runtime/gold_rules.cpp)
   target_include_directories(gdl_console_play_tests PRIVATE runtime)

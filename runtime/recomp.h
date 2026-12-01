@@ -290,6 +290,8 @@ extern "C" {
 void gdl_site_register(uint32_t pc, const uint64_t *counter);
 /* Cheats tab "Unlock all characters" (runtime/cheats.h); 0 = the original game. */
 extern uint8_t gdl_cheat_unlock_characters;
+/* Cheats "Code characters on the select screen" (runtime/code_characters.h); 0 = the original game. */
+extern uint8_t gdl_code_characters;
 extern uint8_t gdl_console_save_armed;  /* runtime/console_play.h */
 extern uint8_t gdl_console_gold_health;
 extern uint8_t gdl_gold_hooks;          /* runtime/gold_rules.h */
@@ -425,6 +427,10 @@ static inline __attribute__((always_inline)) int gdl_block_hooked(uint32_t first
     // Also the Turbo tests at 0x8008418C / 0x8008425C (Turbo toggles the twin): every block starting
     // in 0x80084170..0x8008427F holds one of the four hooked instructions.
     if(gdl_cheat_unlock_characters&&((first_pc&~UINT32_C(0x20000000))-UINT32_C(0x80084170))<UINT32_C(0x110))return 1;
+    // Code characters (runtime/code_characters.h): the same choice range, and PlayerLoad 0x8001D6E4 up to its
+    // model load `lw a3, 0xD0(s2)` at 0x8001D7E0.
+    if(gdl_code_characters&&(((first_pc&~UINT32_C(0x20000000))-UINT32_C(0x80084170))<UINT32_C(0x110)
+                             ||((first_pc&~UINT32_C(0x20000000))-UINT32_C(0x8001D6E4))<UINT32_C(0x100)))return 1;
     // Console play (runtime/console_play.h): PlayerUpdate's entry while a save is asked for or running,
     // and the two in-game credit return sites while health costs gold.
     if(first_pc==UINT32_C(0x80020280)&&gdl_console_save_armed)return 1;

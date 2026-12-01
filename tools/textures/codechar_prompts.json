@@ -1,0 +1,116 @@
+{
+ "snm": {
+  "render": "02_SM_Dwarf_NUD069_blu_dwf-snm.png",
+  "name": "SM Dwarf",
+  "desc": "a stocky, heavily muscled fantasy dwarf wearing a dark black leather hood/mask over his head with openings for his eyes and mouth, crossed dark leather chest straps with metal rings, dark leather briefs and wrist bracers, a carved wooden peg leg on his right leg and a tall black buckled leather boot on his left leg; holding a large dark steel warhammer resting across his shoulders",
+  "pose": "standing wide and tough facing the viewer, gripping the long warhammer behind his shoulders, confident brawler stance, the whole body visible from head to feet"
+ },
+ "stk": {
+  "render": "03_Stick_Figure_STX222_blu_jes-stk.png",
+  "name": "Stick Figure",
+  "desc": "a surreal gag hero: a flat bright yellow circular smiley-face disc for a head with two black oval eyes and a curved black smile, on a literal stick-figure body: one thin straight jet-black line for the neck and torso and thin straight jet-black lines for the arms and legs, with tiny simple black line hands and feet, exactly like a child's stick-man drawing come to life in three dimensions; no flesh, no muscles, no clothes on the body; a realistic gleaming silver broadsword in his left stick hand",
+  "pose": "standing upright facing the viewer, stick legs apart, right stick arm raised, left stick hand holding the sword pointed upward, the whole stick body visible from head to feet, the black lines clearly lit against the night"
+ },
+ "kjh": {
+  "render": "04_Cap_Head_KJH105_gre_jes-kjh.png",
+  "name": "Cap Head",
+  "desc": "a surreal gag hero: a realistic, detailed man's head with short brown hair, a slight smile and stubble, wearing a blue and brown patterned baseball cap, on a literal stick-figure body: one thin straight jet-black line for the neck and torso and thin straight jet-black lines for the arms and legs, with tiny simple black line hands and feet, exactly like a child's stick-man drawing come to life in three dimensions; no flesh, no muscles, no clothes on the body; an orange-and-white striped cylinder held in his left stick hand",
+  "pose": "standing upright facing the viewer, stick legs apart, right stick arm raised, left stick hand holding the striped cylinder beside him, the whole stick body visible from head to feet, the black lines clearly lit against the night"
+ },
+ "pnk": {
+  "render": "05_Punk_PNK666_yel_jes-pnk.png",
+  "name": "Punk",
+  "desc": "a surreal gag hero: a realistic, detailed pale bald man's head with a tall bright green spiky punk mohawk and a cocky grin, on a literal stick-figure body: one thin straight jet-black line for the neck and torso and thin straight jet-black lines for the arms and legs, with tiny simple black line hands and feet, exactly like a child's stick-man drawing come to life in three dimensions; no flesh, no muscles, no clothes on the body; an orange-and-white striped cylinder held in his left stick hand",
+  "pose": "standing upright facing the viewer, stick legs apart, right stick arm raised, left stick hand holding the striped cylinder beside him, the whole stick body visible from head to feet, the black lines clearly lit against the night"
+ },
+ "nin": {
+  "render": "07_Ninja_TAK118_red_kni-nin.png",
+  "name": "Ninja",
+  "desc": "a sleek, agile dark-fantasy Ninja in form-fitting black tactical stealth armour accented with crimson-red and gold trim and yellow lightning-like shin accents, wearing a closed black-and-gold/red ninja mask/hood with narrow menacing eyes; armed with long steel wrist claws on one hand and a curved katana blade held across his shoulder",
+  "pose": "standing poised in a disciplined martial stance facing the viewer, katana rested over one shoulder, steel claws extended on the other hand, the whole body visible from head to feet"
+ },
+ "stg": {
+  "render": "08_Employee_Stig_STG333_gre_kni-stg.png",
+  "name": "Employee Stig",
+  "desc": "a regular modern-day arcade developer (Employee Stig): a lean man with closely cropped light hair and a friendly grin, wearing a bright emerald-green short-sleeve T-shirt layered over a grey-blue long-sleeve shirt, loose khaki-tan trousers, and dark shoes; gripping a silver/wood baseball bat rested over his shoulder",
+  "pose": "standing relaxed and ready facing the viewer, holding the baseball bat over his right shoulder with both hands, the whole body visible from head to feet"
+ },
+ "wtr": {
+  "render": "09_Waitress_KAO292_red_kni-wtr.png",
+  "name": "Waitress",
+  "desc": "a young woman arcade Waitress with short brown hair with bangs, wearing a white short-sleeve collared blouse, a bright golden-yellow short skirt/apron dress, and tall white go-go boots; holding a long curved silver sword or metal blade rested across her shoulder",
+  "pose": "standing confident facing the viewer, gripping the long blade rested over her shoulder, the whole body visible from head to feet"
+ },
+ "css": {
+  "render": "10_Ex_Employee_Chris_CSS222_yel_kni-css.png",
+  "name": "Ex Employee Chris",
+  "desc": "a modern-day young man (Ex-Employee Chris) with short spiked light-brown hair, wearing a black long-sleeve shirt with orange-and-purple flame graphics down the sleeves, faded blue jeans, and white-and-red sneakers; gripping a wooden baseball bat over his shoulder",
+  "pose": "standing casual and confident facing the viewer, wooden baseball bat held over his shoulder with both hands, the whole body visible from head to feet"
+ },
+ "riz": {
+  "render": "11_Football_Player_RIZ721_blu_kni-riz.png",
+  "name": "Football Player",
+  "desc": "an American Football Player wearing a yellow-and-red football helmet with a white facemask, a white football jersey with red-and-yellow shoulder stripes and red number '98' on the sleeves/chest over bulky shoulder pads, bright red football pants with white-and-black side stripes, and white cleats; holding a leather football tucked under his arm",
+  "pose": "standing athletic and ready facing the viewer, football tucked firmly in his arm, the whole body visible from head to feet"
+ },
+ "arv": {
+  "render": "12_Man_With_Mace_ARV984_blu_kni-arv.png",
+  "name": "Man With Mace",
+  "desc": "a modern-day man (Man With Mace) with short dark hair and an earnest expression, wearing a loose grey button-down untucked overshirt, dark charcoal-black trousers, and dark shoes; carrying a heavy medieval spiked steel morningstar mace rested over his shoulder",
+  "pose": "standing grounded facing the viewer, gripping the wooden handle of the spiked steel mace rested across his shoulder, the whole body visible from head to feet"
+ },
+ "dib": {
+  "render": "13_Manager_Mike_DIB626_red_kni-dib.png",
+  "name": "Manager Mike",
+  "desc": "a burly, bearded middle-aged man (Manager Mike) with a grey-brown mustache and beard, wearing a red-and-white baseball cap, a dark navy-blue zip-up jacket over a grey shirt, faded blue jeans, and white sneakers; holding a rough wooden club/staff topped with a large skull-like bone knob over his shoulder",
+  "pose": "standing sturdy facing the viewer, gripping the wooden bone-topped club rested across his shoulder, the whole body visible from head to feet"
+ },
+ "sjb": {
+  "render": "14_Karate_Steve_SJB742_blu_kni-sjb.png",
+  "name": "Karate Steve",
+  "desc": "a martial artist (Karate Steve) with short brown hair, a goatee/stubble, wearing a traditional white karate gi with red-and-yellow vertical trim down the trousers and jacket edges, a black martial arts belt tied at the waist, and bare feet; holding a long-handled curved steel scythe/kama weapon across his shoulder",
+  "pose": "standing barefoot in a poised karate stance facing the viewer, gripping the curved steel scythe across his shoulder, the whole body visible from head to feet"
+ },
+ "nud": {
+  "render": "15_Nude_Valkyrie_NAK069_blu_val-nud.png",
+  "name": "Nude Valkyrie",
+  "desc": "the Valkyrie: an athletic young woman with long light-brown hair, wearing a fluffy white towelling bath robe tied at the waist with its belt, reaching to her knees, barefoot; she holds a gleaming silver broadsword with a gold crossguard",
+  "pose": "standing upright facing the viewer, her right hand raising the broadsword, left arm at her side, the whole body visible from head to bare feet"
+ },
+ "sch": {
+  "render": "17_Schoolgirl_AYA555_blu_val-sch.png",
+  "name": "Schoolgirl",
+  "desc": "a young woman in a classic sailor-style schoolgirl uniform: long dark brown hair, a crisp white short-sleeve sailor blouse with a royal-blue collar and red neckerchief/tie, a pleated royal-blue mini skirt, loose white slouch socks, and brown loafers; holding a sleek silver katana/sword upright in her right hand",
+  "pose": "standing poised facing the viewer, right hand holding the upright silver sword, left hand relaxed at her hip, the whole body visible from head to feet"
+ },
+ "cel": {
+  "render": "18_Cheerleader_CEL721_gre_val-cel.png",
+  "name": "Cheerleader",
+  "desc": "a spirited female Cheerleader with shoulder-length light-brown hair and a bright smile, wearing a fitted red-and-white cheerleader top with a V-neck, a pleated white-and-red cheer skirt, and tall white cheer boots; holding a red-and-silver twirling baton upright in her right hand",
+  "pose": "standing upbeat and poised facing the viewer, right hand holding the red-tipped baton upright, left hand on her hip, the whole body visible from head to feet"
+ },
+ "rat": {
+  "render": "21_Rat_RAT333_red_war-rat.png",
+  "name": "Rat",
+  "desc": "a fierce anthropomorphic Rat Warrior: a muscular brown-furred giant rat-man with pointed ears, whiskers, prominent white buck teeth, and a red-crested Roman-style bronze/steel helmet, clad in polished silver segmented plate chest armour and pauldrons with crimson-red trim and loincloth, bare furry brown legs and clawed rat feet; wielding a huge double-headed steel battle axe in his right hand",
+  "pose": "standing fierce and sturdy facing the viewer, heavy double-headed battle axe held in his right hand, the whole body visible from head to feet"
+ },
+ "ga2": {
+  "render": "22_Evil_Wizard_Yellow_GAM666_yel_wiz-ga2.png",
+  "name": "Evil Wizard Yellow",
+  "desc": "the Evil Wizard (Yellow variant): a sinister pale-skinned dark sorcerer with a long black-and-grey beard, long dark hair swept back from a high bald forehead, wearing a fiery crimson-red and orange-gold sleeveless tunic/robe with a wide purple waist sash and vibrant red-and-violet striped floor-length skirts; holding an ornate dark wooden staff with a large silver trident/claw finial in his right hand and channeling a glowing violet-pink magic orb in his left hand",
+  "pose": "standing tall and sinister facing the viewer, tall silver-tipped staff planted beside him in his right hand, left hand raised holding a crackling purple-pink magic orb, the whole body visible from head to feet"
+ },
+ "gam": {
+  "render": "23_Evil_Wizard_Green_GAM666_gre_wiz-gam.png",
+  "name": "Evil Wizard Green",
+  "desc": "the Evil Wizard (Green variant / hooded dark necromancer): a sinister hooded dark mage with a pale gaunt face shadowed under a pointed dusty-purple/grey cowl, wearing ragged floor-length dusty-purple necromancer robes tied with a bright purple waist sash and torn hem revealing gaunt legs; holding a gnarled wooden staff topped with a glowing crimson-red flame/crystal claw in his right hand and channeling a swirling purple-pink magic orb in his left hand",
+  "pose": "standing tall and menacing facing the viewer, glowing red-tipped gnarled staff in his right hand, left hand extended channeling a purple-pink spell, the whole body visible from head to feet"
+ },
+ "pojo": {
+  "render": "pojo_template.png",
+  "name": "Pojo",
+  "desc": "Pojo, a proud lifelike plump white farm rooster with detailed layered pure white feathers, a white sickle-feather tail fanned up behind, a large bright crimson-red serrated comb, long red wattles and red face skin, a sharp golden-yellow beak, an amber eye, and scaly golden-yellow legs with clawed toes; the rooster is the hero, large enough to fill the lower and middle of the panel",
+  "pose": "standing proud and heroic on the rocky ground in three-quarter view, head turned to look straight at the camera with fierce comedic dignity, whole bird visible from comb to toes"
+ }
+}

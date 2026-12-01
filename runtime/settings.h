@@ -242,6 +242,9 @@ struct PcSettings {
     bool free_play=true;            // no coins: the I/O ASIC free-play bit is held set
     float health_gold_cost=0.2f;    // gold per health point bought in free play (0: health is free, the arcade's free play); 500 health = 100 gold
     bool continue_countdown=false;  // off: the continue offer waits (Fight still counts it down to give up)
+    // The 26 secret code characters (passport codes such as ICE/600) can be chosen by any player on the character select
+    // screen, past the end of the row, like a normal hero (runtime/code_characters.h); off: only the arcade's code entry.
+    bool code_characters=true;
     std::string health_hint="smart";  // smart|always|off: the Buy health pill over a player's HUD plate (ui/health_hint.h)
     std::string boss_pace="balanced"; // arcade|balanced|fast: boss damage table by players in play (runtime/boss_pace.h)
     // Cabinet switches: test, service credit, tilt.

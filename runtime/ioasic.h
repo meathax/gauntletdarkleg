@@ -32,6 +32,7 @@ struct Pic2Seed {
 struct GauntdlInputs {
     std::array<AnalogMovement,4> analog{}; // host-only, never changes cabinet port encoding
     bool unlock_characters=false;          // host-only: the Cheats tab's unlock (runtime/cheats.h), never a port bit
+    uint8_t code_characters=0;             // host-only: bit per player who may pick code characters (runtime/code_characters.h)
     // Host-only play style (runtime/console_play.h), never port bits.
     bool free_play=false,continue_countdown=true,console_saves=false;
     float health_gold=0.0f;

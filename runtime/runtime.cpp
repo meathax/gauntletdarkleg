@@ -1,6 +1,7 @@
 #include "gdl_runtime.h"
 #include "analog_movement.h"
 #include "cheats.h"
+#include "code_characters.h"
 #include "console_play.h"
 #include "profile_play.h"
 #include "host_fp_environment.h"
@@ -1696,7 +1697,51 @@ public:
 
 extern "C" {
 uint8_t gdl_cheat_unlock_characters=0;
+uint8_t gdl_code_characters=0;
+}
 static gdl::cheats::TurboLatch g_cheat_turbo; // simulation thread only
+// Code characters (runtime/code_characters.h). `clamp`: the cursor clamp (before the cheat's wrap); otherwise the
+// Turbo tests (after the cheat's latch) and PlayerLoad's model load.
+static void code_characters_step(gdl::Machine &m,recomp_context *ctx,uint32_t pc,uint32_t raw,bool clamp) {
+    namespace C=gdl::code_characters;
+    auto read32=[&](uint32_t a)->uint32_t{
+        const size_t o=a&0x1FFFFFFFu;uint32_t v=0;
+        if(o+4<=m.ram.size())std::memcpy(&v,m.ram.data()+o,4);
+        return v;
+    };
+    auto bases=[&]{
+        std::array<int,C::kCount> b{};
+        for(int k=0;k<C::kCount;++k)b[size_t(k)]=int32_t(read32(C::kPassportModels+uint32_t(k)*C::kModelStride+4u));
+        return b;
+    };
+    auto &st=C::state();
+    if(clamp) {
+        if(raw!=C::kSltiV0S1Eight||!C::same_site(pc,C::kChoiceClamp))return;
+        const int p=int(uint32_t(ctx->r19));                    // s3 = player index
+        if(!C::enabled(gdl_code_characters,p))return;           // this player's switch is off: the arcade cursor
+        const uint32_t latched=read32(uint32_t(ctx->r23));       // s7 = CS_SWITCHES_LATCHED + 4 * player
+        bool *twin=gdl_cheat_unlock_characters?&g_cheat_turbo.twin[size_t(p)]:nullptr;
+        ctx->r17=uint64_t(int64_t(C::step_choice(st,p,latched,int32_t(uint32_t(ctx->r17)),bases(),twin)));
+        return;
+    }
+    if(raw==C::kAndiV1Turbo&&C::same_site(pc,C::kTurboTestA)) {
+        const int p=int(uint32_t(ctx->r19));                    // s3 = player index, s7 = its latched switches
+        if(!C::enabled(gdl_code_characters,p))return;
+        C::leave_vertical(st,p,read32(uint32_t(ctx->r23)));
+        ctx->r3=C::turbo(st,p,ctx->r3);
+    }
+    else if(raw==C::kAndiV0Turbo&&C::same_site(pc,C::kTurboTestB))ctx->r2=C::turbo(st,int(uint32_t(ctx->r19)),ctx->r2);
+    else if(raw==C::kLwA3RecD0&&C::same_site(pc,C::kPlayerLoadModel)) {
+        const uint32_t rec=uint32_t(ctx->r18);                   // s2 = record, s6 = player index
+        const int p=int(uint32_t(ctx->r22));
+        if((read32(C::kGameState)&0xF000u)==0x8000u){st.reset();return;}   // attract demos keep the arcade's heroes
+        if(!C::enabled(gdl_code_characters,p))return;
+        const uint32_t entry=C::model_entry(st,p,int32_t(read32(rec+0x08u)),bases());
+        const size_t o=(rec+0xD0u)&0x1FFFFFFFu;
+        if(entry&&o+4<=m.ram.size())std::memcpy(m.ram.data()+o,&entry,4);
+    }
+}
+extern "C" {
 void gdl_cheat_turbo_reset(void){g_cheat_turbo={};}
 void gdl_step(recomp_context *ctx,uint32_t pc,uint32_t raw) {
     gdl_step_predecoded(ctx,pc,raw,GDL_INSTRUCTION_METADATA(raw));
@@ -1714,6 +1759,9 @@ void gdl_step_predecoded(recomp_context *ctx,uint32_t pc,uint32_t raw,uint32_t m
             (status&0x18u)?5u:(!ctx->pending_cycles&&(status&7u)==1u&&(uint32_t(ctx->cp0[13])&status&0xff00u))?6u:1u;
         ++m.refusal_reasons[reason];
     }
+    // Cheats "Code characters on the select screen" (runtime/code_characters.h): the cursor's clamp runs
+    // before the cheat's twin wrap, which then sees a choice it leaves alone whenever the host handled the move.
+    if(__builtin_expect(gdl_code_characters!=0,0))code_characters_step(m,ctx,pc,raw,true);
     // Cheats tab "Unlock all characters": the select screen's level-10 test sees
     // at least 10 (runtime/cheats.h). Off: no effect, the fast blocks run as before.
     if(__builtin_expect(gdl_cheat_unlock_characters!=0,0)) {
@@ -1722,6 +1770,7 @@ void gdl_step_predecoded(recomp_context *ctx,uint32_t pc,uint32_t raw,uint32_t m
         else if(raw==gdl::cheats::kAndiV0Turbo)ctx->r2=gdl::cheats::select_turbo(g_cheat_turbo,pc,raw,ctx->r22,ctx->r2);
         else if(raw==gdl::cheats::kSltiV0S1Eight)gdl::cheats::select_wrap(g_cheat_turbo,pc,raw,ctx->r22,ctx->r17);
     }
+    if(__builtin_expect(gdl_code_characters!=0,0))code_characters_step(m,ctx,pc,raw,false);   // Turbo tests, after the cheat's latch
     // Named heroes: entry fill, names, time limits (runtime/profile_play.h).
     if(__builtin_expect(gdl_profile_hooks!=0,0))
         gdl::profile_play::step(ctx,{m.ram.data(),m.ram.size()},pc,raw);

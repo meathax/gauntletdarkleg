@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <cstdio>
 #include <cstdlib>
 #include <mutex>
 #include <unordered_map>
@@ -695,6 +696,51 @@ bool MultiplayerService::join(const std::string& room_id) {
 #endif
     impl_->status="Search for a room before joining";
     return false;
+}
+
+bool MultiplayerService::quick_join() {
+    std::lock_guard lock(impl_->mutex);
+#ifdef GDL_HAS_EOS
+    // Never from inside a party: Quick Join is for a player on the title with nothing open.
+    if(impl_->launched_||impl_->syncing||impl_->runtime.active()||
+       (impl_->transport==Impl::Transport::Eos&&impl_->eos&&!impl_->eos->lobby_id().empty())) {
+        impl_->status="Leave the current party before Quick Join";return false;
+    }
+    if(impl_->transport!=Impl::Transport::Eos||!impl_->eos) {
+        // The title's census had no answer yet: search now; the room list fills in shortly.
+        if(!impl_->ensure_eos()){impl_->status="Online play is not available right now";return false;}
+        if(impl_->transport==Impl::Transport::Lan)impl_->lan.leave();
+        impl_->transport=Impl::Transport::Eos;
+        impl_->outbound.clear();impl_->runtime_peers.clear();impl_->ready_peers.clear();impl_->reset_session_tracking();
+        impl_->eos->search();
+        impl_->status="No open online games right now - searching";return false;
+    }
+    const EosRoom* best=nullptr;
+    for(const auto& room:impl_->eos->rooms()) {
+        if(!room.compatible||room.members>=room.max_members||room.id.empty())continue;
+        if(!best){best=&room;continue;}
+        const bool a=room.ping_ms>=0,b=best->ping_ms>=0;
+        if(a!=b){if(a)best=&room;continue;}               // measured beats unmeasured
+        if(a&&room.ping_ms!=best->ping_ms){if(room.ping_ms<best->ping_ms)best=&room;continue;}
+        if(room.members<best->members)best=&room;         // tie: the emptier room
+    }
+    if(!best) {
+        if(!impl_->eos->busy())impl_->eos->search();
+        impl_->status="No open online games right now - searching";return false;
+    }
+    const std::string id=best->id,name=best->name;const int ping=best->ping_ms;
+    std::printf("Quick Join: %s (%s, %d ms)\n",id.c_str(),name.c_str(),ping);std::fflush(stdout);
+    if(!impl_->eos->join(id)) {
+        if(impl_->status.empty())impl_->status="That game could not be joined - try again";
+        if(!impl_->eos->busy())impl_->eos->search();
+        return false;
+    }
+    impl_->status="Joining "+(name.empty()?std::string("a public game"):name)+"...";
+    return true;
+#else
+    impl_->status="Online play is not available in this build";
+    return false;
+#endif
 }
 
 bool MultiplayerService::join_endpoint(const std::string& endpoint) {

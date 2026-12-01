@@ -364,7 +364,8 @@ struct Tex {
     int16_t uv_slot = -1;            // texture scroll slot (record flag 0x20), -1 = none
     uint8_t aspect = 0;              // tLOD bits 20..22
     uint64_t content_hash = 0;       // material_content_hash of the decoded texels (world textures)
-    uint32_t mat_srv = 0;            // first of four consecutive descriptors of the authored material maps, 0 = none
+    uint64_t hud_key = 0;            // HUD pack identity of the arcade texels (2D layer at output resolution), 0 = none
+    uint32_t mat_srv = 0;           // first of four consecutive descriptors of the authored material maps, 0 = none
     MaterialInfo mat;                // constants of those maps (valid when mat_srv != 0)
     uint32_t delit_srv = 0;          // de-lit copy (scene_delit.h, ray-traced frames only), 0 = none
     std::shared_ptr<const std::vector<uint8_t>> chr_texels;   // character shading only: the decoded texels (<= 128 x 128), for its class map
@@ -409,7 +410,8 @@ struct PreparedTexture {
     std::vector<D3D12_PLACED_SUBRESOURCE_FOOTPRINT> fp;
     uint32_t w = 0, h = 0, texture_mode = 0;
     uint64_t content_hash = 0;            // material_content_hash of the decoded texels (world textures), 0 = not computed
-    std::shared_ptr<PreparedMaterial> material;   // authored maps of this texture, if the pack has an entry
+    uint64_t hud_key = 0;                 // HUD pack identity of the arcade texels (Tex::hud_key), 0 = none / aliased copy
+    std::shared_ptr<PreparedMaterial> material;  // authored maps of this texture, if the pack has an entry
     std::shared_ptr<PreparedTexture> delit;       // de-lit copy for the ray-traced frames (scene_delit.h), if any
     std::shared_ptr<const std::vector<uint8_t>> chr_texels;   // character shading: the texels of a small world texture
     uint64_t chr_hash = 0;
@@ -646,6 +648,7 @@ struct SceneRenderer::Impl {
     std::vector<Com<ID3D12Resource>> textures;
     uint32_t next_srv = kSrvFirstTexture;
     std::unordered_map<uint32_t, Tex> tex_cache, hud_tex_cache, hud_hd_tex_cache;   // the HUD pack's own cache (hud_hd_on)
+    std::unordered_map<std::string, Tex> hud_alias_cache;   // HUD pack images shown through textures::hud_alias, by pack key
     struct LmKeyHash { size_t operator()(const std::pair<uint32_t, uint32_t>& k) const { return std::hash<uint64_t>()((static_cast<uint64_t>(k.first) << 32) | k.second); } };
     std::unordered_map<std::pair<uint32_t, uint32_t>, Tex, LmKeyHash> lm_cache;   // looked up per batch
     std::unordered_map<const Mesh*, GpuMesh> mesh_cache;
@@ -1761,16 +1764,23 @@ struct SceneRenderer::Impl {
 
     // ---- textures
     // Any thread (device calls only): the texture and its filled upload buffer.
-    std::shared_ptr<PreparedTexture> prepare(const uint8_t* rgba, uint32_t w, uint32_t h, uint32_t texture_mode, bool world_texture=false, bool hud_hd=false) {
+    // hud_alias: HUD pack key to show instead of the texels' own (code_char_art: a code character's select column).
+    std::shared_ptr<PreparedTexture> prepare(const uint8_t* rgba, uint32_t w, uint32_t h, uint32_t texture_mode, bool world_texture=false, bool hud_hd=false,
+                                             const std::string* hud_alias=nullptr) {
         const uint32_t logical_w=w,logical_h=h;
         const uint8_t* const original=rgba;   // the decoded arcade texels: hashes and class maps are keyed by them
         std::vector<uint8_t> hd_replacement;
         uint32_t hd_scale=4;
-        const bool hd_hud_art=(world_texture||hud_hd)&&gdl::textures::replacement(rgba,w,h,hd_replacement,hud_hd&&!world_texture,&hd_scale);
+        const bool hud_pack=hud_hd&&!world_texture;
+        std::string hud_id;
+        if(hud_pack&&gdl::textures::hud_enabled.load()&&w&&h&&w<=256&&h<=256)hud_id=hud_alias?*hud_alias:gdl::textures::identity(rgba,w,h);
+        const bool hd_hud_art=hud_pack?!hud_id.empty()&&gdl::textures::replacement_key(hud_id,w,h,hd_replacement,true,&hd_scale)
+                                      :world_texture&&gdl::textures::replacement(rgba,w,h,hd_replacement,false,&hd_scale);
         if(hd_hud_art){rgba=hd_replacement.data();w*=hd_scale;h*=hd_scale;}
         const auto prep_t0 = std::chrono::steady_clock::now();
         auto out = std::make_shared<PreparedTexture>();
         out->hd_art = hd_hud_art && hud_hd && !world_texture;
+        if (hud_pack && !hud_alias && !hud_id.empty()) out->hud_key = std::strtoull(hud_id.c_str(), nullptr, 16);
         static const bool audit_keys = std::getenv("GDL_SCENE_AUDIT") != nullptr;
         if (audit_keys) out->pack_key = std::strtoull(gdl::textures::identity(original, logical_w, logical_h).c_str(), nullptr, 16);
         std::vector<std::vector<uint8_t>> levels;
@@ -1873,7 +1883,7 @@ struct SceneRenderer::Impl {
         device->CreateShaderResourceView(pt.tex.get(), nullptr, srv_cpu(t.srv));
         t.w = pt.w; t.h = pt.h; t.clamp_s = (texture_mode & 0x40) != 0; t.clamp_t = (texture_mode & 0x80) != 0; t.valid = true;
         t.cutout = pt.cutout; t.opaque = pt.opaque; t.hd_art = pt.hd_art; t.pack_key = pt.pack_key;
-        t.content_hash = pt.content_hash;
+        t.content_hash = pt.content_hash; t.hud_key = pt.hud_key;
         if (pt.material) install_material(pt.material, t);
         if (pt.delit) { const Tex d = install(*pt.delit, texture_mode); if (d.valid) t.delit_srv = d.srv; }   // de-lit copy (ray-traced frames)
         t.chr_texels = pt.chr_texels; t.chr_hash = pt.chr_hash;
@@ -2111,11 +2121,34 @@ struct SceneRenderer::Impl {
         }
     }
 
+    // A code character's select column (textures::hud_alias, runtime/code_char_art.cpp) in place of the HUD texture
+    // `base` of tid; null when no alias holds or its image is not in the pack. Built once per pack key.
+    const Tex* hud_alias_texture(const GuestRam& ram, uint32_t tid, const Tex& base) {
+        const std::string alias = gdl::textures::hud_alias(base.hud_key);
+        if (alias.empty()) return nullptr;
+        auto it = hud_alias_cache.find(alias);
+        if (it == hud_alias_cache.end()) {
+            Tex t;
+            Image img;
+            TextureDesc d;
+            if (next_srv < kSrvTextureEnd && tsrc && tsrc->describe(ram, tid, d) && tsrc->load(ram, tid, img)) {
+                t = install(*prepare(img.rgba.data(), img.width, img.height, d.texture_mode, false, true, &alias), d.texture_mode);
+                t.uv_slot = base.uv_slot; t.aspect = base.aspect;
+            }
+            it = hud_alias_cache.emplace(alias, t).first;
+        }
+        return it->second.valid && it->second.hd_art ? &it->second : nullptr;
+    }
+
     const Tex& cached_texture(const GuestRam& ram, uint32_t tid, bool world_texture) {
         const bool hud_hd = !world_texture && hud_hd_on();
         auto& cache=world_texture?tex_cache:hud_hd?hud_hd_tex_cache:hud_tex_cache;
         auto it = cache.find(tid);
-        if (it != cache.end()) return it->second;
+        if (it != cache.end()) {
+            if (hud_hd && it->second.hud_key)
+                if (const Tex* alias = hud_alias_texture(ram, tid, it->second)) return *alias;
+            return it->second;
+        }
         Tex t;
         Image img;
         TextureDesc d;
@@ -2137,7 +2170,10 @@ struct SceneRenderer::Impl {
         } else {
             ++stats.textures_missing;
         }
-        return cache.emplace(tid, t).first->second;
+        const Tex& stored = cache.emplace(tid, t).first->second;
+        if (hud_hd && stored.hud_key)
+            if (const Tex* alias = hud_alias_texture(ram, tid, stored)) return *alias;
+        return stored;
     }
 
     const Tex* stage_hud_art(int image) {
@@ -6046,7 +6082,7 @@ struct SceneRenderer::Impl {
         // texture ids are model slot << 16 | index and the slots are reused by the next level: what was learnt from the names
         // (water, goo, lava) must go with the textures, or the next level's sea keeps the previous level's "not water" verdict
         audit_names.clear(); audit_name_retry.clear(); fluid_forget_textures(); ooze_models.clear();
-        tex_cache.clear(); hud_tex_cache.clear(); hud_hd_tex_cache.clear(); lm_cache.clear(); mesh_cache.clear(); mask_card_cache.clear(); limb_meshes.clear(); retire(textures); material_leases.clear(); character_maps.clear();
+        tex_cache.clear(); hud_tex_cache.clear(); hud_hd_tex_cache.clear(); hud_alias_cache.clear(); lm_cache.clear(); mesh_cache.clear(); mask_card_cache.clear(); limb_meshes.clear(); retire(textures); material_leases.clear(); character_maps.clear();
         hd_movie_res = {}; hd_movie_tex = Tex(); hd_movie_name.clear(); hd_movie_frame = -1;   // its descriptor is reused
         if (rtvol) rtvol->reset_history();
         if (rt) { rt->forget_all(); rt->collect(); rt->reset_history(); rt_ghosts.clear(); world_res.clear(); world_bytes = 0; ++tex_gen; }

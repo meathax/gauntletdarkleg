@@ -180,12 +180,15 @@ struct VoodooDump {
     ~VoodooDump() {
         try{if(file)flush();}catch(...){}
         if(file)std::fclose(file);
+        stop_live();
+    }
+    // Drains and joins the GPU renderer thread (stop_live_renderer). Also the fallback in the destructor.
+    void stop_live() {
 #ifdef _WIN32
-        if(live&&render_config().statistics) {
-            const std::string text=live->statistics();
-            live.reset();
-            std::fprintf(stderr,"%s\n",text.c_str());
-        }
+        if(!live)return;
+        const std::string text=render_config().statistics?live->statistics():std::string();
+        live.reset();
+        if(!text.empty())std::fprintf(stderr,"%s\n",text.c_str());
 #endif
     }
     // The capture file goes through `pending`; the live renderer gets the same
@@ -238,12 +241,15 @@ struct VoodooDump {
     }
     void sync(){flush();if(file)std::fflush(file);}
 };
+// The dump once voodoo_dump() has made it (stop_live_renderer must not create one).
+std::atomic<VoodooDump*> g_dump_made{nullptr};
 VoodooDump* voodoo_dump() {
     static const std::unique_ptr<VoodooDump> dump=[]()->std::unique_ptr<VoodooDump> {
         const char* path=std::getenv("GDL_VOODOO_DUMP");
         if((path&&*path)||render_config().mode!=RenderMode::soft)return std::make_unique<VoodooDump>(path);
         return nullptr;
     }();
+    g_dump_made.store(dump.get());
     return dump.get();
 }
 }
@@ -345,6 +351,7 @@ struct VoodooDevice::Impl {
     }
     static inline std::atomic<Impl*> live_owner{nullptr};
     static void drain_frames(){if(Impl* owner=live_owner.load())owner->deliver_gpu_frames(true);}
+    static void forget_live(){pending_frame_drain.store(nullptr);live_owner.store(nullptr);}
 #endif
     std::array<uint64_t,256> read_counts{};
     // Reads that would have observed pixels of triangles the software rasteriser skipped (gpu mode).
@@ -1053,4 +1060,10 @@ void VoodooDevice::state(gdl::StateArchive& ar) {
 }
 VoodooRaster& VoodooDevice::raster(){return impl_->pixels;}
 const VoodooRaster& VoodooDevice::raster()const{return impl_->pixels;}
+void VoodooDevice::stop_live_renderer() {
+#ifdef _WIN32
+    Impl::forget_live();
+    if(VoodooDump* d=g_dump_made.load())d->stop_live();
+#endif
+}
 } // namespace gdl::graphics

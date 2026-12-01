@@ -76,6 +76,9 @@ public:
     bool host_eos(const std::string& room_name = {});
     bool search_eos();
     bool join(const std::string& room_id);
+    // Title Quick Join: joins the public game of this build with a free seat and the lowest measured
+    // ping (unmeasured rooms after measured ones). False (status says why) when none is open now.
+    bool quick_join();
     bool join_endpoint(const std::string& endpoint);
     bool launch();
     void leave();

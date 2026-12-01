@@ -45,7 +45,7 @@ void encode_pad(std::vector<std::uint8_t>& out,const PadState& pad) {
     put16(out,std::uint16_t(pad.y));
     put32(out,pad.digital_buttons);
     out.push_back(pad.connected?1:0);
-    out.push_back(0);
+    out.push_back(pad.flags);   // 0 unless a player turned a per-player choice on (input_state.h kPadKnownFlags)
     out.push_back(0);
     out.push_back(0);
 }
@@ -56,9 +56,9 @@ bool decode_pad(const std::vector<std::uint8_t>& in,std::size_t& at,PadState& pa
     if(!get32(in,at,buttons)||!get16(in,at,x)||!get16(in,at,y)||!get32(in,at,digital))return false;
     const auto connected=in[at++];
     const auto r1=in[at++],r2=in[at++],r3=in[at++];
-    if(connected>1||r1||r2||r3)return false;
+    if(connected>1||(r1&~kPadKnownFlags)||r2||r3)return false;
     pad.buttons=buttons;pad.x=std::int16_t(x);pad.y=std::int16_t(y);
-    pad.digital_buttons=digital;pad.connected=connected!=0;
+    pad.digital_buttons=digital;pad.connected=connected!=0;pad.flags=r1;
     return true;
 }
 bool valid_pad_player(unsigned player) {
@@ -127,7 +127,8 @@ bool InputBuffer::submit(const PlayerInputFrame& frame,std::string& error) {
         error.clear();return it->pads[frame.player].buttons==frame.pad.buttons&&
             it->pads[frame.player].x==frame.pad.x&&it->pads[frame.player].y==frame.pad.y&&
             it->pads[frame.player].digital_buttons==frame.pad.digital_buttons&&
-            it->pads[frame.player].connected==frame.pad.connected;
+            it->pads[frame.player].connected==frame.pad.connected&&
+            it->pads[frame.player].flags==frame.pad.flags;
     }
     it->pads[frame.player]=frame.pad;
     it->present|=std::uint16_t(1u<<frame.player);
@@ -183,6 +184,7 @@ std::uint64_t hash_inputs(const TickInputs& inputs) noexcept {
     for(const auto& pad:inputs.pads) {
         add(pad.buttons);add(std::uint16_t(pad.x));add(std::uint16_t(pad.y));
         add(pad.digital_buttons);add(pad.connected);
+        if(pad.flags)add(0x100u|pad.flags);   // flags 0 keeps the hash of the original protocol
     }
     return hash;
 }

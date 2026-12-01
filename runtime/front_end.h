@@ -27,7 +27,8 @@ namespace gdl {
 
 enum class FrontEndScreen { None, Title, Pause };
 enum class FrontEndAction { None, StartGame, Multiplayer, Options, Exit, Resume, BuyHealth, ExitToMenu, Achievements,
-                            Continue, NewGame, LoadGame };   // the save (docs/save_game.md)
+                            Continue, NewGame, LoadGame,      // the save (docs/save_game.md)
+                            QuickJoin };                      // title: the best open public game (docs/multiplayer.md)
 
 // What the platform knows about the controllers for couch join (refreshed every pump).
 // The title's online note (docs/multiplayer.md): shown only when the service answered.
@@ -117,7 +118,11 @@ private:
     static double idle_seconds();
     bool idle_hidden() const;
     void touch();
-    struct Item {FrontEndAction action;std::string label,detail;};
+    struct Item {FrontEndAction action;std::string label,detail;bool enabled=true;};
+    // Quick Join is lit only while the online census answered and lists a game with a free seat.
+    bool quick_join_ready() const {return presence_.shown&&presence_.joinable_games>0;}
+    // Its sparkle when it lights up: at most once per kSparkleCooldown seconds.
+    bool quick_join_was_ready_=false;double sparkle_at_=-1e9;
     std::vector<Item> items() const;
     void move(int direction);
     void choose(FrontEndAction action,uint32_t pad=0,bool from_pad=false);

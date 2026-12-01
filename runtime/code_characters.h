@@ -1,0 +1,135 @@
+#ifndef GDL_CODE_CHARACTERS_H
+#define GDL_CODE_CHARACTERS_H
+// Cheats "Code characters on the select screen" (setting code_characters, default on; docs/console_play.md).
+//
+// The arcade's 26 secret code characters (G_PASSPORT_MODELS 0x80152F4C, stride 0x24: +0 player slot, +4 character
+// 0..7, +8 initials, +0xC code, +0x10 model directory, +0x20 only with passports >= 2) are reached only by entering
+// their passport initials and PIN in the ONE player slot the table binds them to; PlayerLoad (0x8001D6E4,
+// src/game/player_load.c) then sets record +0xD0 = entry + 0x10 and loads "players/<class>/<dir>".
+// With the setting on, every player can walk to any of them on the character select screen like a normal hero:
+//
+//  - Cursor (CsJoinersUpdate 0x80084078, src/ui/character_select_join.c): `slti v0, s1, 8` at 0x80084174 is reached
+//    from Right (s1 + 1), Left (s1 - 1) and the wrapped Up/Down paths; s1 == 8 / -1 there only when Right / Left
+//    stepped off the row of eight. Off the row the cursor enters the code characters (in table order; with the
+//    "Unlock all characters" cheat the eight hidden twins come first), Right/Left walk them, past either end the
+//    cursor returns to the row, Up/Down leave them at the class the game computed. While a player is on a code
+//    character the host sets s1 to its base character (entry +4) before the clamp, so the game itself loads that
+//    class's data, statistics, passport level and panel (save / passport credit = the base class), and the Turbo
+//    tests (0x8008418C, 0x8008425C) see Turbo released, so the record's character (+0x08) stays the base class.
+//  - Model (PlayerLoad): at `lw a3, 0xD0(s2)` (0x8001D7E0, after the passport loop) the host stores entry + 0x10
+//    into record +0xD0 when that player chose a code character whose base is the record's character; the game then
+//    loads the model, the "<CHR>_<DIR>" animation tree and the colour name exactly as for an entered passport code.
+//    The original passport-code route is untouched (the loop runs first; a host choice only replaces its result).
+//
+// No other guest memory is written. The choice is host state per player slot, forgotten when the slot's record state
+// is 0 (nobody playing) and in the attract screens. Each player has their own switch (gdl_code_characters bit p):
+// locally the setting turns it on for all four; online / LAN each PC's setting turns it on for the player at that PC
+// and travels in that player's synced input (PadState::flags, runtime/input_state.h), so every peer runs the same
+// hooks on the same ticks. Everything else is derived from the guest's own (synced) switches, so all simulations
+// make the same choices; the network checkpoint carries State (runtime/network_machine_state.cpp). The fast blocks
+// holding the hooked instructions are refused only while some player's switch is on (runtime/recomp.h
+// gdl_block_hooked), so with every switch off the generated code runs exactly as before.
+#include <array>
+#include <cstdint>
+
+extern "C" {
+// Simulation thread: bit p = player p may walk to the code characters, set from the per-tick input snapshot
+// (runtime/main.cpp); 0 = the original game.
+extern uint8_t gdl_code_characters;
+}
+
+namespace gdl::code_characters {
+
+constexpr uint32_t kPassportModels = 0x80152F4Cu, kModelStride = 0x24u;
+constexpr int kCount = 26;
+constexpr uint32_t kPlayers = 0x8021E3F0u, kPlayerStride = 0x964u, kGameState = 0x8021CC00u;
+constexpr uint32_t kChoiceClamp = 0x80084174u, kSltiV0S1Eight = 0x2A220008u;           // s1 = choice, s3 = player
+constexpr uint32_t kTurboTestA = 0x8008418Cu, kAndiV1Turbo = 0x30630800u;              // v1 = held switches
+constexpr uint32_t kTurboTestB = 0x8008425Cu, kAndiV0Turbo = 0x30420800u;              // v0 = held switches
+constexpr uint32_t kTurboBit = 0x800u;
+constexpr uint32_t kPlayerLoadModel = 0x8001D7E0u, kLwA3RecD0 = 0x8E4700D0u;           // s2 = record, s6 = player
+// Blocks to run hooked while the setting is on: CsJoinersUpdate's choice code, PlayerLoad up to the hooked load.
+constexpr uint32_t kSelectFirst = 0x80084170u, kSelectEnd = 0x80084280u;
+constexpr uint32_t kLoadFirst = 0x8001D6E4u, kLoadEnd = 0x8001D7E4u;
+// CS_SWITCHES_LATCHED bits of the cursor (switch & 0xAA in CsJoinersUpdate)
+constexpr uint32_t kUp = 0x08u, kDown = 0x02u, kLeft = 0x20u, kRight = 0x80u;
+
+inline bool same_site(uint32_t pc, uint32_t site) { return (pc & ~0x20000000u) == site; }
+inline bool hooked_block(uint32_t first_pc) {
+    const uint32_t a = first_pc & ~0x20000000u;
+    return (a - kSelectFirst) < (kSelectEnd - kSelectFirst) || (a - kLoadFirst) < (kLoadEnd - kLoadFirst);
+}
+
+// The code character each player slot is on (index into G_PASSPORT_MODELS), -1 = a normal class.
+struct State {
+    std::array<int, 4> code{{-1, -1, -1, -1}};
+    void reset() { code = {{-1, -1, -1, -1}}; }
+};
+// Simulation thread only (hooks in runtime.cpp, the poll of runtime/code_char_art.cpp).
+inline State &state() { static State s; return s; }
+// Player p's switch in the mask gdl_code_characters.
+inline bool enabled(uint8_t mask, int p) { return p >= 0 && p < 4 && ((mask >> p) & 1u); }
+// A new mask: players whose switch is off forget their choice.
+inline void allow(State &st, uint8_t mask) {
+    for (int p = 0; p < 4; ++p)
+        if (!enabled(mask, p)) st.code[size_t(p)] = -1;
+}
+
+// The cursor at the clamp of player p: `s1` the choice the game computed, `latched` the player's latched switches,
+// `bases` entry +4 of each table entry, `twin` the cheat's twin latch of this player (null without the cheat).
+// Returns the choice the game continues with (s1 unchanged unless the host handles the move).
+inline int32_t step_choice(State &st, int p, uint32_t latched, int32_t s1, const std::array<int, kCount> &bases, bool *twin) {
+    if (p < 0 || p > 3) return s1;
+    int &code = st.code[size_t(p)];
+    const auto base = [&](int k) { const int b = bases[size_t(k)]; return b >= 0 && b < 8 ? b : 0; };
+    const uint32_t dir = latched & 0xAAu;
+    if (code >= 0) {
+        if (dir == kRight || dir == kLeft) {
+            code += dir == kRight ? 1 : -1;
+            if (code >= kCount) { code = -1; if (twin) *twin = false; return 0; }        // back to the row's start
+            if (code < 0) { code = -1; if (twin) *twin = true; return 7; }               // the twins' (or the row's) end
+            return base(code);
+        }
+        code = -1;                                                                       // Up / Down: leave
+        return s1;
+    }
+    if (s1 == 8) {                                                                       // Right off the row
+        if (twin && !*twin) return s1;                                                   // the cheat: twins first
+        if (twin) *twin = false;
+        code = 0;
+        return base(code);
+    }
+    if (s1 == -1) {                                                                      // Left off the row
+        if (twin && *twin) return s1;                                                    // the cheat: twins -> row
+        code = kCount - 1;
+        return base(code);
+    }
+    return s1;
+}
+// Up / Down that stay inside the row (no wrap) never reach the clamp (0x80084160 / 0x8008414C jump past it), so the
+// first Turbo test (0x8008418C, reached by every choosing player every frame) drops the code character on Up / Down:
+// the game has already moved the choice from the base character by a row.
+inline void leave_vertical(State &st, int p, uint32_t latched) {
+    const uint32_t dir = latched & 0xAAu;
+    if (p >= 0 && p < 4 && (dir == kUp || dir == kDown)) st.code[size_t(p)] = -1;
+}
+// Held switches as the Turbo tests should see them: Turbo released while the player is on a code character.
+inline uint64_t turbo(const State &st, int p, uint64_t reg) {
+    return p >= 0 && p < 4 && st.code[size_t(p)] >= 0 ? reg & ~uint64_t(kTurboBit) : reg;
+}
+// Record +0xD0 PlayerLoad should use for player p with character `character`: the code character's model
+// directory (entry + 0x10) when the player chose one with that base character, else 0 (keep the game's result).
+inline uint32_t model_entry(const State &st, int p, int32_t character, const std::array<int, kCount> &bases) {
+    if (p < 0 || p > 3) return 0;
+    const int k = st.code[size_t(p)];
+    if (k < 0 || k >= kCount || bases[size_t(k)] != character) return 0;
+    return kPassportModels + uint32_t(k) * kModelStride + 0x10u;
+}
+// Forget the choices of empty slots (record state 0) and every choice in the attract screens (game state 0x8xxx).
+inline void forget(State &st, const std::array<int32_t, 4> &record_state, uint32_t game_state) {
+    for (size_t p = 0; p < 4; ++p)
+        if (record_state[p] == 0 || (game_state & 0xF000u) == 0x8000u) st.code[p] = -1;
+}
+
+} // namespace gdl::code_characters
+#endif
