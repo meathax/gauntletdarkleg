@@ -23,6 +23,8 @@ from scipy import ndimage
 ROOT = Path(__file__).resolve().parents[2]
 FONT = ROOT / "third_party/fonts/grenze_gotisch/GrenzeGotisch-Variable.ttf"
 SS = 4  # supersampling
+KR = 0.80                 # the medallion's share of an emblem; the gothic frame ornaments stand out around it
+R_FRAME = 0.462 * KR      # the rim's outer radius in emblem coordinates
 
 RAMPS = {
     "gold": [(0.0, (34, 18, 4)), (0.3, (120, 72, 16)), (0.55, (206, 150, 52)), (0.75, (246, 206, 112)), (0.9, (255, 238, 178)), (1.0, (255, 252, 232))],
@@ -264,7 +266,157 @@ def letter_mask(c, text, cx, cy, size):
 
 
 # ---- Emblems --------------------------------------------------------------------------------------------------
+
+# ---- Gothic frame ornaments (the HD HUD's pointed silver filigree and skull bosses) ----------------------------
+def fleurs(c, metal_name, count, tip=0.495, width=0.2, start=-math.pi / 2):
+    """Pointed gothic lobes standing out of the rim, each with a ball finial; behind the rim."""
+    m = np.zeros((c.n, c.n), np.float32)
+    balls = np.zeros((c.n, c.n), np.float32)
+    for i in range(count):
+        a = start + i * 2 * math.pi / count
+        w = width * (4.0 / count) ** 0.5
+        pts = []
+        for k in range(9):  # a pointed arch: two arcs meeting at the tip
+            t = k / 8
+            ang = a - w + w * t
+            r = R_FRAME - 0.03 + (tip - 0.02 - R_FRAME + 0.03) * math.sin(t * math.pi / 2) ** 1.6
+            pts.append((0.5 + math.cos(ang) * r, 0.5 + math.sin(ang) * r))
+        pts.append((0.5 + math.cos(a) * tip, 0.5 + math.sin(a) * tip))
+        for k in range(8, -1, -1):
+            t = k / 8
+            ang = a + w - w * t
+            r = R_FRAME - 0.03 + (tip - 0.02 - R_FRAME + 0.03) * math.sin(t * math.pi / 2) ** 1.6
+            pts.append((0.5 + math.cos(ang) * r, 0.5 + math.sin(ang) * r))
+        m = np.maximum(m, c.mask(poly(pts)))
+        # a trefoil hole in each lobe (gothic tracery)
+        hx, hy = 0.5 + math.cos(a) * (tip - 0.055), 0.5 + math.sin(a) * (tip - 0.055)
+        m = np.clip(m - c.mask(circle(hx, hy, 0.016)), 0, 1)
+        balls = np.maximum(balls, c.mask(circle(0.5 + math.cos(a + w * 0.62) * (R_FRAME + 0.02), 0.5 + math.sin(a + w * 0.62) * (R_FRAME + 0.02), 0.013)))
+        balls = np.maximum(balls, c.mask(circle(0.5 + math.cos(a - w * 0.62) * (R_FRAME + 0.02), 0.5 + math.sin(a - w * 0.62) * (R_FRAME + 0.02), 0.013)))
+    layer(c, m, metal_name, 0.02, profile="ridge", strength=1.2)
+    layer(c, balls, metal_name, 0.013, shadow=False, strength=1.5, spec=1.2)
+
+
+def skull_mask(c, cx, cy, s):
+    """A small skull (cranium, cheeks, jaw) and its dark holes (eyes, nose, teeth gaps)."""
+    m = np.maximum(c.mask(circle(cx, cy - s * 0.12, s * 0.5)),
+                   c.mask(lambda d, n: d.rounded_rectangle([(cx - s * 0.3) * n, (cy + s * 0.05) * n, (cx + s * 0.3) * n, (cy + s * 0.48) * n],
+                                                           radius=s * 0.1 * n, fill=255)))
+    holes = np.maximum(c.mask(circle(cx - s * 0.2, cy - s * 0.04, s * 0.14)), c.mask(circle(cx + s * 0.2, cy - s * 0.04, s * 0.14)))
+    holes = np.maximum(holes, c.mask(poly([(cx, cy + s * 0.08), (cx - s * 0.07, cy + s * 0.22), (cx + s * 0.07, cy + s * 0.22)])))
+    for k in (-1, 0, 1):
+        holes = np.maximum(holes, c.mask(lambda d, n, k=k: d.rectangle([(cx + k * s * 0.12 - s * 0.012) * n, (cy + s * 0.32) * n,
+                                                                         (cx + k * s * 0.12 + s * 0.012) * n, (cy + s * 0.48) * n], fill=255)))
+    return m, holes
+
+
+def skull_boss(c, metal_name, eyes=None, at=(0.5, 0.5 + R_FRAME + 0.02), s=0.11):
+    """A skull boss on the rim, as on the HUD's column tops; `eyes`: a glow colour for the sockets."""
+    cx, cy = at
+    m, holes = skull_mask(c, cx, cy, s)
+    plate = c.mask(lambda d, n: d.polygon([((cx - s * 0.75) * n, (cy - s * 0.2) * n), ((cx + s * 0.75) * n, (cy - s * 0.2) * n),
+                                           ((cx + s * 0.4) * n, (cy + s * 0.55) * n), ((cx - s * 0.4) * n, (cy + s * 0.55) * n)], fill=255))
+    layer(c, plate, "dark", 0.006)
+    layer(c, m, metal_name, 0.016, strength=1.3)
+    c.over(np.zeros_like(c.rgb) + 6, holes * 0.95)
+    if eyes is not None:
+        eye = np.maximum(c.mask(circle(cx - s * 0.2, cy - s * 0.04, s * 0.07)), c.mask(circle(cx + s * 0.2, cy - s * 0.04, s * 0.07)))
+        c.add(np.zeros_like(c.rgb) + np.array(eyes, np.float32), ndimage.gaussian_filter(eye, 0.012 * c.n) * 1.2)
+        c.over(np.zeros_like(c.rgb) + np.array([255, 240, 200], np.float32), eye * 0.7)
+
+
+def horns(c, metal_name):
+    """Two curved dragon horns rising from the top of the rim."""
+    m = np.zeros((c.n, c.n), np.float32)
+    for sgn in (-1, 1):
+        base, ctrl, tip = (0.5 + sgn * 0.17, 0.2), (0.5 + sgn * 0.30, 0.02), (0.5 + sgn * 0.48, 0.06)
+        left, right = [], []
+        for k in range(21):
+            t = k / 20
+            x = (1 - t) ** 2 * base[0] + 2 * (1 - t) * t * ctrl[0] + t * t * tip[0]
+            y = (1 - t) ** 2 * base[1] + 2 * (1 - t) * t * ctrl[1] + t * t * tip[1]
+            dx = 2 * (1 - t) * (ctrl[0] - base[0]) + 2 * t * (tip[0] - ctrl[0])
+            dy = 2 * (1 - t) * (ctrl[1] - base[1]) + 2 * t * (tip[1] - ctrl[1])
+            ln = math.hypot(dx, dy) or 1
+            w = 0.06 * (1 - t) ** 0.9
+            left.append((x - dy / ln * w, y + dx / ln * w)); right.append((x + dy / ln * w, y - dx / ln * w))
+        m = np.maximum(m, c.mask(poly(left + right[::-1])))
+    ridges = (np.sin((c.x * 0 + np.hypot(c.x - 0.5, c.y - 0.2)) * 260) * 0.5 + 0.5) * 0.15
+    layer(c, m, metal_name, 0.02, extra_h=ridges)
+
+
+def wings(c):
+    """Golden feathered wings behind the medallion (Legend)."""
+    for sgn in (-1, 1):
+        fm = np.zeros((c.n, c.n), np.float32)
+        for k in range(7):
+            ang = math.radians(200 - k * 17) if sgn < 0 else math.radians(-20 + k * 17)
+            L = 0.27 - k * 0.015
+            px, py = 0.5 + sgn * 0.24, 0.40 + k * 0.02
+            ex, ey = px + math.cos(ang) * L, py + math.sin(ang) * L * 0.75
+            nx, ny = -(ey - py), (ex - px)
+            ln = math.hypot(nx, ny) or 1
+            w = 0.05
+            fm = np.maximum(fm, c.mask(poly([(px + nx / ln * w, py + ny / ln * w), (ex, ey), (px - nx / ln * w, py - ny / ln * w)])))
+        fm *= (np.hypot(c.x - 0.5, c.y - 0.5) > R_FRAME - 0.05)
+        layer(c, fm, "pale", 0.012, profile="ridge", strength=1.1)
+
+
+def lugs(c, metal_name, count):
+    m = np.zeros((c.n, c.n), np.float32)
+    rv = np.zeros((c.n, c.n), np.float32)
+    for i in range(count):
+        a = i * 2 * math.pi / count - math.pi / 2
+        ux, uy = math.cos(a), math.sin(a)
+        vx, vy = -uy, ux
+        r0, r1, w = R_FRAME - 0.03, R_FRAME + 0.05, 0.05
+        m = np.maximum(m, c.mask(poly([(0.5 + ux * r0 + vx * w, 0.5 + uy * r0 + vy * w), (0.5 + ux * r1 + vx * w * 0.7, 0.5 + uy * r1 + vy * w * 0.7),
+                                      (0.5 + ux * r1 - vx * w * 0.7, 0.5 + uy * r1 - vy * w * 0.7), (0.5 + ux * r0 - vx * w, 0.5 + uy * r0 - vy * w)])))
+        rv = np.maximum(rv, c.mask(circle(0.5 + ux * (R_FRAME + 0.025), 0.5 + uy * (R_FRAME + 0.025), 0.012)))
+    layer(c, m, metal_name, 0.012)
+    layer(c, rv, metal_name, 0.012, shadow=False, strength=1.5, spec=1.2)
+
+
+def back_ornaments(c, rank):
+    if rank == 1:
+        lugs(c, "bronze", 4)
+    elif rank == 2:
+        fleurs(c, "silver", 4)
+    elif rank == 3:
+        fleurs(c, "gold", 8)
+    elif rank == 4:
+        horns(c, "bronze")
+        fleurs(c, "gold", 8, start=-math.pi / 2 + math.pi / 8)
+    elif rank == 5:
+        wings(c)
+        fleurs(c, "gold", 8)
+
+
+def front_ornaments(c, rank):
+    if rank == 3:
+        skull_boss(c, "pale")
+    elif rank == 4:
+        skull_boss(c, "pale", eyes=(255, 80, 20))
+    elif rank == 5:
+        skull_boss(c, "pale", eyes=(190, 120, 255))
+        gem(c, 0.5, 0.5 - R_FRAME - 0.035, 0.03, (170, 80, 255))
+
+
 def emblem(rank, size):
+    back = Canvas(size)
+    back_ornaments(back, rank)
+    back.shadow(back.mask(circle(0.5, 0.5, R_FRAME)), 0.01, 0.016, 0.014, 0.8)
+    img = back.image(size)
+    inner = medallion(rank, int(round(size * KR)))
+    o = (size - inner.width) // 2
+    img.alpha_composite(inner, (o, o))
+    front = Canvas(size)
+    front_ornaments(front, rank)
+    img.alpha_composite(front.image(size))
+    return img
+
+
+def medallion(rank, size):
     c = Canvas(size)
     R_IN, R_OUT = 0.385, 0.462
     if rank == 0:  # Pauper: cracked slate, an iron rim with a notch, one worn copper coin
@@ -319,7 +471,7 @@ def emblem(rank, size):
         gem(c, 0.5, 0.5, 0.035, (60, 200, 210))
     elif rank == 3:  # Gold Baron: a jewelled crown over stacked coins, gold rim with spikes, crimson enamel
         field(c, R_IN, (70, 12, 16), 41, glow=(60, 10, 10))
-        rim(c, "gold", R_IN, R_OUT, 12, spikes=12)
+        rim(c, "gold", R_IN, R_OUT, 12)
         for i, (x, n_coins) in enumerate(((0.36, 3), (0.5, 4), (0.64, 3))):
             for k in range(n_coins):
                 y = 0.74 - k * 0.032 + (0.02 if i != 1 else 0)
@@ -354,7 +506,7 @@ def emblem(rank, size):
                 d.line([(0.5 + s * 0.07) * c.n, 0.42 * c.n, (0.5 + s * tip[0]) * c.n, tip[1] * c.n], fill=255, width=int(0.012 * c.n))
         bones = np.asarray(img, np.float32) / 255.0 * wings
         layer(c, bones, "gold", 0.006, shadow=False)
-        rim(c, "gold", R_IN, R_OUT, 12, spikes=16)
+        rim(c, "gold", R_IN, R_OUT, 12)
         heap = c.mask(lambda d, n: d.chord([0.2 * n, 0.52 * n, 0.8 * n, 0.98 * n], 180, 360, fill=255))
         heap = heap * (c.y < 0.79)
         rng = np.random.default_rng(7)
@@ -399,45 +551,110 @@ def emblem(rank, size):
     return c.image(size)
 
 
+def hammered(c, cx, cy, r, seed):
+    rng = np.random.default_rng(seed)
+    ph = rng.uniform(0, 6.28, 3)
+    pts = []
+    for k in range(96):
+        a = k * 2 * math.pi / 96
+        rr = r * (1 + 0.018 * math.sin(3 * a + ph[0]) + 0.012 * math.sin(7 * a + ph[1]) + 0.008 * math.sin(13 * a + ph[2]))
+        pts.append((cx + math.cos(a) * rr, cy + math.sin(a) * rr))
+    return c.mask(poly(pts))
+
+
+def struck_coin(c, cx, cy, r, seed, stamp=True):
+    m = hammered(c, cx, cy, r, seed)
+    c.shadow(m, 0.01, 0.016, 0.012, 0.75)
+    d = np.sqrt((c.x - cx) ** 2 + (c.y - cy) ** 2) / r
+    h = bevel(m, r * 0.16 * c.n) - 0.32 * np.clip((0.8 - d) / 0.04, 0, 1) * m
+    beads = np.zeros((c.n, c.n), np.float32)
+    for k in range(28):
+        a = k * 2 * math.pi / 28
+        beads = np.maximum(beads, c.mask(circle(cx + math.cos(a) * r * 0.87, cy + math.sin(a) * r * 0.87, r * 0.035)))
+    h = h + bevel(beads, r * 0.03 * c.n) * 0.5
+    if stamp:
+        sk, holes = skull_mask(c, cx, cy - r * 0.05, r * 0.95)
+        h = h + bevel(sk, r * 0.05 * c.n) * 1.1 - ndimage.gaussian_filter(holes, 1.5) * 0.9
+    h = h + noise(c, 0.003, seed) * 0.08 * m
+    c.over(metal(c, h, "gold", 1.2), m)
+
+
 def coin(size):
     c = Canvas(size)
-    emb = bevel(letter_mask(c, "G", 0.5, 0.5, 0.62), 0.02 * c.n)
-    coin_shape(c, 0.5, 0.5, 0.44, "gold", emboss=emb * 1.4)
-    dots = np.zeros((c.n, c.n), np.float32)
-    for i in range(24):
-        a = i * 2 * math.pi / 24
-        dots = np.maximum(dots, c.mask(circle(0.5 + math.cos(a) * 0.38, 0.5 + math.sin(a) * 0.38, 0.014)))
-    layer(c, dots, "pale", 0.012, shadow=False, strength=1.4)
+    struck_coin(c, 0.37, 0.38, 0.30, 5, stamp=False)
+    struck_coin(c, 0.56, 0.57, 0.38, 6)
     return c.image(size)
 
 
 def chest(size):
     c = Canvas(size)
-    glow = c.mask(lambda d, n: d.ellipse([0.2 * n, 0.2 * n, 0.8 * n, 0.55 * n], fill=255))
-    c.add(np.zeros_like(c.rgb) + np.array([255, 200, 80], np.float32), ndimage.gaussian_filter(glow, 0.06 * c.n) * 0.7)
-    # coins heaped in the open chest
+    n = c.n
+    # spilled coins at the foot
+    for (x, y, r) in ((0.15, 0.88, 0.055), (0.84, 0.9, 0.05), (0.75, 0.93, 0.045)):
+        coin_shape(c, x, y, r, "gold")
+    # the box, a little narrower at the back (seen from slightly above)
+    box = c.mask(poly([(0.12, 0.50), (0.88, 0.50), (0.86, 0.90), (0.14, 0.90)]))
+    planks = 0.18 * (np.abs(np.sin((c.y - 0.5) * math.pi / 0.1)) ** 0.3) * box
+    layer(c, box, "wood", 0.025, extra_h=planks + noise(c, 0.006, 9) * 0.08 + np.sin(c.x * 90 + noise(c, 0.02, 4) * 6) * 0.02)
+    # the gap under the lid: dark inside, heaped coins, golden glow
+    gap = c.mask(poly([(0.13, 0.50), (0.87, 0.50), (0.84, 0.40), (0.16, 0.40)]))
+    c.over(np.zeros_like(c.rgb) + np.array([30, 16, 6], np.float32), gap)
     rng = np.random.default_rng(3)
-    for _ in range(14):
-        coin_shape(c, rng.uniform(0.25, 0.75), rng.uniform(0.36, 0.46), 0.05, "gold")
-    box = c.mask(lambda d, n: d.rounded_rectangle([0.12 * n, 0.44 * n, 0.88 * n, 0.88 * n], radius=0.03 * n, fill=255))
-    planks = 0.12 * np.sin(c.y * 70) * box
-    layer(c, box, "wood", 0.03, extra_h=planks + noise(c, 0.004, 9) * 0.15)
-    lid = c.mask(lambda d, n: d.chord([0.1 * n, 0.06 * n, 0.9 * n, 0.46 * n], 180, 360, fill=255))
-    lid = lid * (c.y < 0.30)
-    layer(c, lid, "wood", 0.03, extra_h=noise(c, 0.004, 10) * 0.15)
+    for _ in range(18):
+        coin_shape(c, rng.uniform(0.2, 0.8), rng.uniform(0.43, 0.51), rng.uniform(0.035, 0.05), "gold")
+    c.add(np.zeros_like(c.rgb) + np.array([255, 190, 70], np.float32), ndimage.gaussian_filter(gap, 0.05 * n) * 0.8)
+    # the lid, domed and raised
+    lid = c.mask(lambda d, n: d.chord([0.10 * n, 0.08 * n, 0.90 * n, 0.66 * n], 180, 360, fill=255)) * (c.y < 0.40)
+    lid = np.maximum(lid, c.mask(poly([(0.10, 0.37), (0.90, 0.37), (0.90, 0.41), (0.10, 0.41)])))
+    staves = 0.15 * (np.abs(np.sin((c.x - 0.1) * math.pi / 0.1)) ** 0.3) * lid
+    layer(c, lid, "wood", 0.03, extra_h=staves + noise(c, 0.006, 10) * 0.08)
+    # gold bands, corner guards, rivets, the lock plate with a keyhole
     bands = np.zeros((c.n, c.n), np.float32)
-    for x in (0.22, 0.78):
-        bands = np.maximum(bands, c.mask(lambda d, n, x=x: d.rectangle([(x - 0.04) * n, 0.44 * n, (x + 0.04) * n, 0.88 * n], fill=255)))
-        bands = np.maximum(bands, lid * (np.abs(c.x - x) < 0.04))
-    bands = np.maximum(bands, c.mask(lambda d, n: d.rectangle([0.12 * n, 0.44 * n, 0.88 * n, 0.49 * n], fill=255)))
-    layer(c, bands, "gold", 0.012)
-    plate = c.mask(lambda d, n: d.rounded_rectangle([0.42 * n, 0.46 * n, 0.58 * n, 0.64 * n], radius=0.02 * n, fill=255))
-    layer(c, plate, "gold", 0.02)
-    c.over(np.zeros_like(c.rgb) + 10, c.mask(lambda d, n: d.ellipse([0.48 * n, 0.52 * n, 0.52 * n, 0.57 * n], fill=255)))
+    for x in (0.26, 0.74):
+        bands = np.maximum(bands, c.mask(lambda d, n, x=x: d.polygon([((x - 0.035) * n, 0.5 * n), ((x + 0.035) * n, 0.5 * n),
+                                                                       ((x + 0.034) * n, 0.9 * n), ((x - 0.034) * n, 0.9 * n)], fill=255)))
+        bands = np.maximum(bands, lid * (np.abs(c.x - x) < 0.035))
+    for (x0, y0, x1, y1) in ((0.12, 0.50, 0.88, 0.54), (0.13, 0.86, 0.87, 0.90), (0.10, 0.37, 0.90, 0.41)):
+        bands = np.maximum(bands, c.mask(lambda d, n, b=(x0, y0, x1, y1): d.rectangle([b[0] * n, b[1] * n, b[2] * n, b[3] * n], fill=255)))
+    for (x, y) in ((0.12, 0.50), (0.88, 0.50), (0.14, 0.90), (0.86, 0.90)):
+        bands = np.maximum(bands, c.mask(poly([(x - 0.05, y - 0.05), (x + 0.05, y - 0.05), (x + 0.05, y + 0.05), (x - 0.05, y + 0.05)])) * box)
+    layer(c, bands, "gold", 0.01)
+    rv = np.zeros((c.n, c.n), np.float32)
+    for x in (0.26, 0.74):
+        for y in (0.6, 0.7, 0.8, 0.26, 0.32):
+            rv = np.maximum(rv, c.mask(circle(x, y, 0.011)))
+    layer(c, rv, "pale", 0.01, shadow=False, strength=1.5)
+    plate = c.mask(poly([(0.42, 0.50), (0.58, 0.50), (0.58, 0.64), (0.5, 0.70), (0.42, 0.64)]))
+    layer(c, plate, "gold", 0.018)
+    sk, holes = skull_mask(c, 0.5, 0.585, 0.09)
+    layer(c, sk, "pale", 0.008, shadow=False)
+    c.over(np.zeros_like(c.rgb) + 8, holes)
     return c.image(size)
 
 
+NAMES = ["rank0", "rank1", "rank2", "rank3", "rank4", "rank5", "coin", "chest"]
+
+
+def piece(name, size):
+    if name.startswith("rank"):
+        return emblem(int(name[4:]), size)
+    return coin(size) if name == "coin" else chest(size)
+
+
+def bases(folder, size=1024):
+    """The drawn pieces at `size` (supersampled 2x) as RGBA PNGs: the guides for the painted pass (make_gold_art_sd.py)."""
+    global SS
+    SS = 2
+    folder.mkdir(parents=True, exist_ok=True)
+    for n in NAMES:
+        piece(n, size).save(folder / f"{n}.png")
+        print("base", n, flush=True)
+
+
 def main():
+    if "--bases" in sys.argv:
+        bases(Path(sys.argv[sys.argv.index("--bases") + 1]))
+        return
     out = Path(sys.argv[1]) if len(sys.argv) > 1 and not sys.argv[1].startswith("--") else ROOT / "assets/ui/gold_art.webp"
     preview = None
     if "--preview" in sys.argv:

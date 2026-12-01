@@ -309,7 +309,7 @@ void banner(ImDrawList *list, ImVec2 view_pos, ImVec2 view_size, float s, float 
     const ImU32 rc = kRankColour[rank];
     ImFont *gothic = theme::gothic_font(), *title = theme::title_font(), *body = ui::font(ui::Font::Regular);
     const float w = std::min(std::round(780 * s), view_size.x - 32 * s), h = std::round(176 * s);
-    const float em = std::round(196 * s);
+    const float em = std::round(232 * s);   // the emblem with its frame ornaments (the medallion is 80% of it)
     const float x0 = std::round(view_pos.x + (view_size.x - w) * 0.5f + em * 0.28f);
     const float drop = (1.0f - ease_out_back(in)) * -40 * s + (1.0f - out) * (1.0f - out) * -30 * s;
     const ImVec2 a(x0, std::round(center_y - h * 0.5f + drop)), b(a.x + w - em * 0.28f, a.y + h);
@@ -504,13 +504,13 @@ float pause_card(ImDrawList *list, ImVec2 top, float width, float s, int player)
     if (seat.name.empty()) return 0;
     const auto p = gold_progress::of_hero(seat.name, seat.code);
     const auto &c = ui::palette();
-    const float w = std::round(std::min(width, 660 * s)), h = std::round(112 * s), em = std::round(90 * s);
+    const float w = std::round(std::min(width, 660 * s)), h = std::round(112 * s), em = std::round(104 * s);
     const ImVec2 a(std::round(top.x - w * 0.5f), std::round(top.y)), b(a.x + w, a.y + h);
     if (!list) return h;
     theme::stone_panel(list, a, b, 4 * s, true);
     theme::frame(list, a, b);
     L::region("gold", ImRect(a, b));
-    const ImVec2 ec(a.x + std::round(14 * s) + em * 0.5f, (a.y + b.y) * 0.5f);
+    const ImVec2 ec(a.x + std::round(8 * s) + em * 0.5f, (a.y + b.y) * 0.5f);
     for (int i = 3; i >= 1; --i) list->AddCircleFilled(ec, em * (0.42f + 0.07f * float(i)), scaled(kRankColour[p.rank], 1.0f, 0.05f), 40);
     emblem(list, ec, em, p.rank);
     const float tx = ec.x + em * 0.5f + std::round(14 * s), room = b.x - tx - std::round(16 * s);

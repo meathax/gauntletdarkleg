@@ -495,8 +495,8 @@ void ProfileScreen::draw(float ui_scale) {
                 const ImU32 ink = r.busy ? with_alpha(c.tertiary, in) : on ? with_alpha(c.accent, in) : with_alpha(r.add ? c.secondary : c.text, in);
                 const std::string label = r.add ? "+  New Hero" : r.name;
                 const ImVec2 e = theme::title_font()->CalcTextSizeA(tpx, FLT_MAX, 0, label.c_str());
-                const float em = std::round(70 * s), lx = r.add ? x0 + std::round(18 * s) : x0 + std::round(16 * s) + em + std::round(14 * s);
-                if (!r.add) gold_hud::emblem(list, ImVec2(x0 + std::round(16 * s) + em * 0.5f, ry + rh * 0.5f), em, r.gold.rank, in * (r.busy ? 0.6f : 1.0f));
+                const float em = std::round(84 * s), lx = r.add ? x0 + std::round(18 * s) : x0 + std::round(10 * s) + em + std::round(10 * s);
+                if (!r.add) gold_hud::emblem(list, ImVec2(x0 + std::round(10 * s) + em * 0.5f, ry + rh * 0.5f), em, r.gold.rank, in * (r.busy ? 0.6f : 1.0f));
                 const float ty = r.add ? ry + (rh - e.y) * 0.5f : ry + std::round(10 * s);
                 L::title(list, "body", "row:" + label, ImVec2(lx, ty), label.c_str(), tpx, ink, rw * 0.42f - (lx - x0));
                 const std::string detail = r.busy ? std::string("Playing now") : r.detail;
