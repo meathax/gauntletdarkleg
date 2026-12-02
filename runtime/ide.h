@@ -103,6 +103,9 @@ private:
     std::filesystem::path image_path_;
     uint64_t overlay_disk_crc_ = 0;
     bool overlay_disk_crc_valid_ = false;
+    // sampled_disk_identity() of the attached image (it never changes while attached).
+    uint64_t sampled_identity_ = 0;
+    bool sampled_identity_valid_ = false;
     // Overlay persistence bookkeeping (ide_overlay.cpp).
     uint64_t overlay_generation_ = 0, overlay_saved_generation_ = 0;
     bool overlay_saved_valid_ = false;

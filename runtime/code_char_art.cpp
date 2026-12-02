@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <memory>
 #include <mutex>
 #include <sstream>
 
@@ -31,6 +32,14 @@ std::string entry_dir(const hero_roster::Guest &g, uint32_t e) {
 }
 std::mutex &shown_mutex() { static std::mutex &m = *new std::mutex; return m; }
 std::array<Shown, 4> &shown_table() { static auto &t = *new std::array<Shown, 4>; return t; }
+// Simulation thread: the pack's codechars.txt (poll loads it).
+std::vector<Art> &art_table() { static auto &t = *new std::vector<Art>; return t; }
+// Host choices of empty slots (record state 0) and of the attract screens are forgotten.
+void forget_now(const hero_roster::Guest &g) {
+    std::array<int32_t, 4> states{};
+    for (size_t p = 0; p < 4; ++p) states[p] = int32_t(g.u32(kPlayers + uint32_t(p) * kPlayerStride + 0xC8u));
+    code_characters::forget(code_characters::state(), states, g.u32(code_characters::kGameState));
+}
 } // namespace
 
 std::vector<Art> parse_table(std::istream &in) {
@@ -123,6 +132,17 @@ const char *name_of(const std::string &dir) {
     return "";
 }
 
+std::shared_ptr<const textures::HudAliases> capture_aliases(const uint8_t *ram, size_t size) {
+    static std::shared_ptr<const textures::HudAliases> last;
+    if (art_table().empty()) { last.reset(); return nullptr; }
+    const hero_roster::Guest g{ram, size};
+    forget_now(g);
+    auto now = aliases(g, art_table());
+    if (now.empty()) { last.reset(); return nullptr; }
+    if (!last || *last != now) last = std::make_shared<const textures::HudAliases>(std::move(now));
+    return last;
+}
+
 Shown shown(int player) {
     if (player < 0 || player > 3) return {};
     std::lock_guard lock(shown_mutex());
@@ -131,12 +151,8 @@ Shown shown(int player) {
 
 void poll(const hero_roster::Guest &g) {
     static uint64_t loaded_revision = 0;
-    static std::vector<Art> table;
-    {   // host choices of empty slots (record state 0) and of the attract screens are forgotten
-        std::array<int32_t, 4> states{};
-        for (size_t p = 0; p < 4; ++p) states[p] = int32_t(g.u32(kPlayers + uint32_t(p) * kPlayerStride + 0xC8u));
-        code_characters::forget(code_characters::state(), states, g.u32(code_characters::kGameState));
-    }
+    std::vector<Art> &table = art_table();
+    forget_now(g);
     const uint64_t r = textures::revision.load();
     if (r != loaded_revision) {
         loaded_revision = r;
@@ -147,7 +163,9 @@ void poll(const hero_roster::Guest &g) {
             if (in) table = parse_table(in);
         }
     }
-    textures::set_hud_aliases(aliases(g, table));
+    // The aliases themselves travel with each captured frame (capture_aliases), never from this poll: the picture
+    // is drawn later than the game runs.
+    textures::hud_alias_provider.store(&capture_aliases, std::memory_order_release);
     std::array<Shown, 4> next{};
     for (int slot = 0; slot < 4; ++slot) {
         const uint32_t state = g.u32(kPlayers + uint32_t(slot) * kPlayerStride + 0xC8u);

@@ -1,6 +1,8 @@
 // Recorded scene stream: writer and reader. See scene_stream.h.
 #include "scene_stream.h"
 
+#include <cstddef>
+#include <cstring>
 #include <type_traits>
 
 #ifdef _WIN32
@@ -43,6 +45,30 @@ template <class T> bool get_vec(std::FILE* f, std::vector<T>& v, uint64_t& left)
     v.resize(n);
     left -= static_cast<uint64_t>(n) * sizeof(T);
     return get(f, v.data(), static_cast<size_t>(n) * sizeof(T));
+}
+
+// Streams recorded before SceneObject gained limb_piece and the keyframe-morph fields (key_age .. morph_w; 16 bytes more):
+// the records are read at their old size and the tail moved; the new fields stay at their defaults.
+constexpr uint32_t kLegacyObjectSize = sizeof(SceneObject) - 16;
+bool get_objects_legacy(std::FILE* f, std::vector<SceneObject>& v, uint64_t& left) {
+    uint32_t n = 0;
+    if (left < 4 || !get(f, &n, 4)) return false;
+    left -= 4;
+    if (static_cast<uint64_t>(n) * kLegacyObjectSize > left) return false;
+    left -= static_cast<uint64_t>(n) * kLegacyObjectSize;
+    std::vector<uint8_t> raw(static_cast<size_t>(n) * kLegacyObjectSize);
+    if (!get(f, raw.data(), raw.size())) return false;
+    v.assign(n, SceneObject{});
+    // old layout: ... has_scale | depth, alpha_list | radius ...; new: ... has_scale, limb_piece, key_age .. morph_w | depth, alpha_list | radius ...
+    const size_t head = offsetof(SceneObject, limb_piece), pair = offsetof(SceneObject, depth), tail = offsetof(SceneObject, radius);
+    for (uint32_t i = 0; i < n; ++i) {
+        const uint8_t* src = raw.data() + static_cast<size_t>(i) * kLegacyObjectSize;
+        uint8_t* dst = reinterpret_cast<uint8_t*>(&v[i]);
+        std::memcpy(dst, src, head);
+        std::memcpy(dst + pair, src + head, 4);
+        std::memcpy(dst + tail, src + (tail - 16), sizeof(SceneObject) - tail);
+    }
+    return true;
 }
 
 } // namespace
@@ -102,7 +128,13 @@ bool SceneStreamReader::open(const std::string& path) {
         return false;
     }
     std::vector<uint32_t> have(count);
-    if (!get(f_, have.data(), 4 * static_cast<size_t>(count)) || have != compatible) {
+    legacy_objects_ = false;
+    if (get(f_, have.data(), 4 * static_cast<size_t>(count)) && have != compatible) {      // the one older layout that can still be read
+        std::vector<uint32_t> old = compatible;
+        old[5] = kLegacyObjectSize;
+        if (have == old) { legacy_objects_ = true; version_ = version; return gdl_fseek64(f_, bytes, SEEK_SET) == 0; }
+    }
+    if (have != compatible) {
         error_ = path + ": written with different structure sizes (rebuild the reader from the sources of the recorder)"; return false;
     }
     version_ = version;
@@ -126,7 +158,7 @@ bool SceneStreamReader::read_frame(StreamFrameMeta& meta, SceneFrame& fr) {
     left -= fixed;
     fr.serial = meta.serial;
     fr.movie_frame = meta.movie_frame;
-    const bool read_ok = get_vec(f_, fr.objects, left) && get_vec(f_, fr.draw_order, left) && get_vec(f_, fr.alpha_entries, left) &&
+    const bool read_ok = (legacy_objects_ ? get_objects_legacy(f_, fr.objects, left) : get_vec(f_, fr.objects, left)) && get_vec(f_, fr.draw_order, left) && get_vec(f_, fr.alpha_entries, left) &&
            get_vec(f_, fr.other_nodes, left) && get_vec(f_, fr.sprites, left) && get_vec(f_, fr.polys, left) &&
            get_vec(f_, fr.poly_vertices, left) && get_vec(f_, fr.psys, left) && get_vec(f_, fr.particles, left);
     if (!read_ok) return false;

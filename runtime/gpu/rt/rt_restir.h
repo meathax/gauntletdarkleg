@@ -70,7 +70,7 @@ public:
         for (ID3D12Resource* r : di_res_) if (r) r->Release();
         for (ID3D12Resource* r : gi_res_) if (r) r->Release();
         if (aux_) aux_->Release();
-        for (ID3D12PipelineState* p : {lights_, di_, di_spatial_, gi_, gi_spatial_}) if (p) p->Release();
+        for (ID3D12PipelineState* p : {lights_, di_, di_spatial_, gi_, gi_spatial_, di_rl_, di_spatial_rl_, gi_rl_, gi_spatial_rl_}) if (p) p->Release();
     }
     RtRestir(const RtRestir&) = delete;
     RtRestir& operator=(const RtRestir&) = delete;
@@ -142,12 +142,12 @@ public:
             cmd->Dispatch(1, 1, 1);
             uav_barrier(cmd);
             mark(cmd, "restir_lights");
-            cmd->SetPipelineState(di_);
+            cmd->SetPipelineState(relight_ ? di_rl_ : di_);
             cmd->Dispatch(gx, gy, 1);
             uav_barrier(cmd);
             mark(cmd, "restir_di");
             if (di_spatial) {
-                cmd->SetPipelineState(di_spatial_);
+                cmd->SetPipelineState(relight_ ? di_spatial_rl_ : di_spatial_);
                 cmd->Dispatch(gx, gy, 1);
                 uav_barrier(cmd);
                 mark(cmd, "restir_di_spatial");
@@ -156,12 +156,12 @@ public:
         if (gi) {
             const uint32_t bx0 = window[0] / 2, by0 = window[1] / 2, bx1 = (window[2] + 1) / 2, by1 = (window[3] + 1) / 2;
             const uint32_t bgx = (bx1 - bx0 + 7) / 8, bgy = (by1 - by0 + 7) / 8;
-            cmd->SetPipelineState(gi_);
+            cmd->SetPipelineState(relight_ ? gi_rl_ : gi_);
             cmd->Dispatch(bgx, bgy, 1);
             uav_barrier(cmd);
             mark(cmd, "restir_gi");
             if (gi_spatial) {
-                cmd->SetPipelineState(gi_spatial_);
+                cmd->SetPipelineState(relight_ ? gi_spatial_rl_ : gi_spatial_);
                 cmd->Dispatch(bgx, bgy, 1);
                 uav_barrier(cmd);
                 mark(cmd, "restir_gi_spatial");
@@ -191,6 +191,18 @@ private:
         check(dev_->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, state, nullptr, __uuidof(ID3D12Resource), reinterpret_cast<void**>(&r)), what);
         return r;
     }
+public:
+    // Lighting mood / specular of the traced lights (rt_lighting.h use_relight): the Rl variants of the passes that evaluate the
+    // light term or shade a bounce hit, created on first use. Off: the pipelines of the unchanged shaders.
+    void use_relight(bool on) {
+        relight_ = on;
+        if (!on || di_rl_) return;
+        di_rl_ = compute(kCSRestirDiRl, sizeof kCSRestirDiRl);
+        di_spatial_rl_ = compute(kCSRestirDiSpatialRl, sizeof kCSRestirDiSpatialRl);
+        gi_rl_ = compute(kCSRestirGiRl, sizeof kCSRestirGiRl);
+        gi_spatial_rl_ = compute(kCSRestirGiSpatialRl, sizeof kCSRestirGiSpatialRl);
+    }
+private:
     ID3D12PipelineState* compute(const uint8_t* code, size_t n) {
         D3D12_COMPUTE_PIPELINE_STATE_DESC d{};
         d.pRootSignature = rs_; d.CS = {code, n};
@@ -211,6 +223,8 @@ private:
     uint32_t first_, w_, h_, bw_, bh_, inc_ = 0;
     ID3D12RootSignature* rs_;
     ID3D12PipelineState *lights_ = nullptr, *di_ = nullptr, *di_spatial_ = nullptr, *gi_ = nullptr, *gi_spatial_ = nullptr;
+    ID3D12PipelineState *di_rl_ = nullptr, *di_spatial_rl_ = nullptr, *gi_rl_ = nullptr, *gi_spatial_rl_ = nullptr;   // lighting mood / specular variants
+    bool relight_ = false;
     ID3D12Resource* di_res_[3] = {};
     ID3D12Resource* gi_res_[3] = {};
     ID3D12Resource* aux_ = nullptr;

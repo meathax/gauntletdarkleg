@@ -63,6 +63,15 @@ cbuffer RtFrame : register(b0) {
     float4 w2v0, w2v1, w2v2;   // world -> view rows
     float4 pt3;          // composite soft knee of the emitted light (path tracing), light bounce damping in the cache, crowd easing, unused
     float4 pt4;          // bounce quality 0..3, bounce depth 1..4, translucent shadows level 0..2, reserved
+#ifdef GDL_RELIGHT
+    // Lighting mood and specular of the traced lights (scene_relight.h, docs/NEXTGEN_OPTIONS_relight.md). Only the Rl variants of
+    // the shaders (tools/relight/build_rt_dxil.py) see these; without the macro this file is the code as it was.
+    float4 rl0;          // baked-light curve s, p, floor; w = 1 while the mood applies (moody / dark, gameplay frame)
+    float4 rl1;          // level of surfaces without baked light, actor ambient share, far-occluder shadow strength, actor self-shadow floor
+    float4 rl2;          // bounce share on the light-mapped world, specular gain (0 = off), specular bound, emitter size in the lobe
+    float4 rl3;          // scale of the vertex shade after the curve, roughness override of the specular lobe (0 = the G-buffer's; test),
+                         // z unused, w = least composite factor of the light-mapped world (lightfix; shadows / occlusion keep the mood's floor)
+#endif
 };
 // pass_flags: bit 0 filter shadow / AO (when direct RT is on), bit 1 filter the emitted light (src_dl -> dst_dl),
 //             bit 2 filter the bounce (when RTGI is on)
@@ -143,6 +152,19 @@ float3 ggx_dir(float3 n, float roughness, float u1, float u2) {
 uint pack_h2(float a, float b) { return f32tof16(a) | (f32tof16(b) << 16); }
 float2 unpack_h2(uint u) { return float2(f16tof32(u), f16tof32(u >> 16)); }
 float lum(float3 c) { return dot(c, float3(0.2126, 0.7152, 0.0722)); }
+#ifdef GDL_RELIGHT
+// lighting mood: the baked level remapped as the scene shader does it (scene_relight.h relight_level / relight_lm)
+bool rl_on() { return rl0.w > 0.5; }
+float rl_level(float y) {
+    const float t = rl0.x * pow(max(y, 1e-4), rl0.y);
+    const float fl = rl0.z * y;                    // lightfix: the floor keeps a share of the arcade level (scene_relight.h)
+    return min(y, sqrt(t * t + fl * fl));
+}
+float3 rl_light(float3 l) {
+    const float y = max(l.r, max(l.g, l.b));
+    return y > 1e-4 ? l * (rl_level(y) / y) : l;
+}
+#endif
 float3 fresnel_schlick(float cos_theta, float3 f0) {
     return f0 + (1.0 - f0) * pow(1.0 - cos_theta, 5.0);
 }
@@ -237,6 +259,11 @@ bool light_term(Surface s, LightView lv, float4 pr, float4 ci, out LightTerm t) 
     float falloff = saturate(1.0 - distance / range);
     falloff *= falloff;
     const float3 incoming = ci.rgb * (ci.w * falloff);
+#ifdef GDL_RELIGHT
+    // specular of the traced lights on: the signal is the plain irradiance; the composite applies the diffuse response and
+    // evaluates the GGX lobe itself (rl_specular), so the lobe is neither blurred by the denoiser nor multiplied by the albedo
+    if (rl2.y > 0.0) { t.value = incoming * ndotl; t.dir = ldir; t.distance = distance; return true; }
+#endif
     const float3 half_dir = normalize(lv.view_dir + ldir);
     const float ndoth = max(dot(s.n, half_dir), 0.0);
     const float vdot_h = max(dot(lv.view_dir, half_dir), 0.0);
@@ -424,18 +451,30 @@ float3 shade_hit(GeoRecord g, uint primitive, float2 b, float3x4 transform, floa
         float2 uv2 = (vtx_uv2(k.x) * w.x + vtx_uv2(k.y) * w.y + vtx_uv2(k.z) * w.z) * g.lms;
         Texture2D l = ResourceDescriptorHeap[g.lm];
         light_term = l.SampleLevel(s_clamp, uv2, 0).rgb;
+#ifdef GDL_RELIGHT
+        if (rl_on()) light_term = rl_light(light_term);      // lighting mood: the bounce sees the compressed baked light
+#endif
     } else if (mode == 2 || mode == 4) {
         float sh = vtx_shade(k.x) * w.x + vtx_shade(k.y) * w.y + vtx_shade(k.z) * w.z;
         float v = mode == 4 ? sh * shadeg.z / 255.0 + shadeg.w + g.c0.x : shadeg.w + g.c0.x + shadeg.z * (1.0 - sh / 255.0);
         light_term = saturate(v / 255.0).xxx;
+#ifdef GDL_RELIGHT
+        if (rl_on() && g.material.w <= 0.0 && light_term.x < 0.98) light_term = (rl_level(light_term.x) * rl3.x).xxx;   // (full shade: skies, liquids)
+#endif
     } else if (mode == 1 || mode == 3) {
         // the directional light, shadowed, plus the ambient offset
         float nl = max(0.0, dot(hit_n, light_dir.xyz));
         float direct = nl * shadeg.x * light.w / 255.0;
         if (shadows && direct > 0.0 && counts.z > 0.5) direct *= trace_visibility(hit_p + hit_n * up_dir.w * 0.02, light_dir.xyz, radii.z, 0xFF);
         light_term = saturate(direct + (shadeg.y + g.c0.x) / 255.0).xxx;
+#ifdef GDL_RELIGHT
+        if (rl_on()) light_term = saturate(direct + (shadeg.y + g.c0.x) / 255.0 * rl1.y).xxx;
+#endif
     } else {
         light_term = (0.75).xxx;
+#ifdef GDL_RELIGHT
+        if (rl_on() && g.material.w <= 0.0) light_term *= rl1.x;
+#endif
     }
     return albedo * light_term;
 }
@@ -895,7 +934,12 @@ void CSTrace(uint3 id : SV_DispatchThreadID) {
             const float near_t = min(up_dir.w * 4.0, reach);
             vis = trace_visibility(so, d, near_t, 0x02);
             if (vis > 0.0 && reach > near_t) {
+#ifdef GDL_RELIGHT
+                // lighting mood: the overhang rule is lifted with the mood (rl1.z; 0.48 in arcade)
+                const float far_occlusion = min((rl_on() ? rl1.z : 0.48) / max(strength.w, 1e-3), 1.0);
+#else
                 const float far_occlusion = min(0.48 / max(strength.w, 1e-3), 1.0);
+#endif
                 vis = 1.0 - far_occlusion * (1.0 - trace_visibility(so + d * near_t, d, reach - near_t, 0x02));
             }
         }
@@ -1256,6 +1300,56 @@ float3 skin_visibility(float vis, float cw) {
 }
 #endif
 
+#ifdef GDL_RELIGHT
+// Specular of the traced lights (docs/NEXTGEN_OPTIONS_relight.md). The GGX lobe of the lights of this pixel (the direct tiers:
+// the frame's light list; path tracing: the candidates of the pixel's light-grid cell), evaluated here from the G-buffer normal
+// and roughness, relative to the Lambert response (x PI) like the bounded lobe of light_term. Each emitter is a sphere, so its
+// angular size widens the lobe (energy kept): no pin-point glints, nothing to shimmer. Shadows: the ratio of the denoised
+// irradiance e to the unshadowed irradiance of the same lights is the visibility the highlight is scaled with.
+float3 rl_specular(Surface s, int2 px, float3 e) {
+    const float3 v = normalize(-s.p);
+    const float ndotv = max(dot(s.n, v), 1e-3);
+    const float rough = clamp(rl3.y > 0.0 ? rl3.y : s.roughness, 0.08, 1.0);
+    const float3 f0 = lerp((0.04).xxx, s.albedo, s.metallic);
+    const float scene_range = max(up_dir.w, 1.0) * 12.0;
+    const bool path = pt_on();
+    uint n = min((uint)quality.x, kMaxCands), base = 0u;
+    RWByteAddressBuffer grid = ResourceDescriptorHeap[pu0.y];
+    if (path) { base = pt_grid_cell(px, s.p.z) * 17u; n = min(min(grid.Load(base * 4u), (uint)pt1.x), kMaxCands); }
+    float3 spec = 0.0, unshadowed = 0.0;
+    for (uint k = 0; k < n; ++k) {
+        float4 pr, ci;
+        float radius;
+        if (path) { PtLight l = pt_lights[grid.Load((base + 1u + k) * 4u)]; pr = l.pos_range; ci = l.color_intensity; radius = l.radius.x; }
+        else {
+            if (light_data[k * 3 + 1].w > 0.5) continue;
+            pr = light_data[k * 3]; ci = light_data[k * 3 + 2]; radius = pr.w * 0.08;
+        }
+        if (ci.w <= 0.0) continue;
+        const float3 delta = pr.xyz - s.p;
+        const float distance = length(delta);
+        const float range = pr.w > 0.0 ? pr.w : scene_range;
+        if (distance <= 1e-3 || distance >= range) continue;
+        const float3 ldir = delta / distance;
+        const float ndotl = max(dot(s.n, ldir), 0.0);
+        if (ndotl <= 0.0) continue;
+        float falloff = saturate(1.0 - distance / range);
+        falloff *= falloff;
+        const float3 incoming = ci.rgb * (ci.w * falloff) * ndotl;
+        unshadowed += incoming;
+        const float wide = saturate(rough + rl2.w * radius / distance);
+        const float3 h = normalize(v + ldir);
+        const float ndoth = max(dot(s.n, h), 0.0), vdoth = max(dot(v, h), 0.0);
+        // Fresnel with a grazing limit that falls with the roughness: the plain Schlick term gave every rough wall seen at a
+        // grazing angle a broad white sheen (battle-h2: +9 mean luminance from stone at roughness 0.93)
+        const float3 fr = f0 + (max((1.0 - rough).xxx, f0) - f0) * pow(1.0 - vdoth, 5.0);
+        const float d = ggx_distribution(ndoth, wide);       // the widened distribution is normalised itself: the energy is kept
+        spec += incoming * fr * min(d * smith_schlick(ndotv, ndotl, wide) / (4.0 * ndotv * ndotl) * PI, rl2.z);
+    }
+    return spec * saturate(lum(e) / max(lum(unshadowed), 1e-4));
+}
+#endif
+
 [RootSignature(RS)]
 CompOut PSComposite(float4 pos : SV_Position) {
     CompOut o;
@@ -1291,7 +1385,11 @@ CompOut PSComposite(float4 pos : SV_Position) {
         // characters, enemies and pickups: the traced mesh is the game's low-poly one and the game's light was never placed
         // for shadows, so their own head and arms threw solid black holes over their bodies (the djinn's back). A shadow keeps
         // 45 percent of the direct light, like a soft key shadow, instead of removing it all (2026-11-26)
+#ifdef GDL_RELIGHT
+        vis = rl_on() ? lerp(rl1.w, 1.0, vis) : lerp(0.45, 1.0, vis);      // lighting mood: a deeper self-shadow
+#else
         vis = lerp(0.45, 1.0, vis);
+#endif
 #ifdef GDL_CHAR_COMPOSITE
         float3 new_sh = min(s.direct * (s.cw > 0.0 ? skin_visibility(vis, s.cw) : vis.xxx) + amb, 1.0);   // character skin: softer terminator
 #else
@@ -1302,10 +1400,22 @@ CompOut PSComposite(float4 pos : SV_Position) {
         // light-mapped world: its static light, shadows and bounce are baked. Contact occlusion, the shadows of the
         // other objects (characters, props) and a weaker bounce tint are added.
         float sh = lerp(1.0, vis, strength.w);
+#ifdef GDL_RELIGHT
+        // lighting mood: the compressed baked light leaves the bounce a larger share of the fill (rl2.x; 0.5 in arcade)
+        f = sh * lerp(1.0, ao, strength.y) * lerp(float3(1, 1, 1), bounce, rl_on() ? rl2.x : 0.5);
+        // lightfix: traced shadows and occlusion keep at least rl3.w of the compressed baked light (its floor is the lowest
+        // level a room may show; without this a shadowed, occluded corner fell to a tenth of it: pitch black with path tracing)
+        if (rl_on()) f = max(f, rl3.w);
+#else
         f = sh * lerp(1.0, ao, strength.y) * lerp(float3(1, 1, 1), bounce, 0.5);
+#endif
     } else {
         // pre-lit (vertex-shaded) objects; their own low-poly mesh shadows them like the lit class (see there): soft floor
+#ifdef GDL_RELIGHT
+        vis = rl_on() ? lerp(rl1.w, 1.0, vis) : lerp(0.45, 1.0, vis);
+#else
         vis = lerp(0.45, 1.0, vis);
+#endif
 #ifdef GDL_CHAR_COMPOSITE
         float3 sh = lerp((1.0).xxx, s.cw > 0.0 ? skin_visibility(vis, s.cw) : vis.xxx, strength.w);      // character skin
 #else
@@ -1422,6 +1532,25 @@ CompOut PSComposite(float4 pos : SV_Position) {
         if (u6.w != 0u) { RWTexture2D<float4> raw_emissive = ResourceDescriptorHeap[u6.z]; e += raw_emissive[px].rgb; }
         e = max(e, 0.0);
         float3 a = s.albedo * e * emit.x;
+#ifdef GDL_RELIGHT
+        // specular of the traced lights (rl2.y > 0): e is the plain irradiance; the diffuse response of the surface and the GGX
+        // lobe of the pixel's lights share the soft knee. The lobe is not light the light map already holds, so the light-map
+        // blend of the de-lit albedo (material.a on the light-mapped world) does not take it back.
+        float3 lobe = 0.0;
+        if (rl2.y > 0.0) {
+            a *= (1.0 - s.metallic) * 0.96;
+            lobe = rl_specular(s, px, e) * (emit.x * rl2.y);
+        }
+        const float knee = 1.0 / (1.0 + lum(a + lobe) * pt3.x);
+        emitted = a * knee * s.vis * (1.0 - saturate(s.emission));
+        lobe *= knee * s.vis * ((s.cls == 1 && s.material != 4u) ? 1.0 : 1.0 - saturate(s.emission));
+        if (s.cls != 1) {
+            const float3 cur = saturate(s.albedo * (s.cls == 2 ? min(s.direct + s.amb, 1.0) : 1.0) * f);
+            emitted *= 0.55 * (1.0 - cur) * (1.0 - cur);
+            lobe *= 1.0 - cur;
+        }
+        emitted += lobe;
+#else
         emitted = a / (1.0 + lum(a) * pt3.x) * s.vis * (1.0 - saturate(s.emission));
         if (s.cls != 1) {
             // game-lit and pre-lit objects (characters, enemies, bosses, pickups) already carry the game's light: the dynamic
@@ -1431,6 +1560,7 @@ CompOut PSComposite(float4 pos : SV_Position) {
             const float3 cur = saturate(s.albedo * (s.cls == 2 ? min(s.direct + s.amb, 1.0) : 1.0) * f);
             emitted *= 0.55 * (1.0 - cur) * (1.0 - cur);
         }
+#endif
     }
     uint dbg = (uint)gi_ref.w;
     if (dbg == 12u || dbg == 13u) {

@@ -22,6 +22,7 @@
 #include "material_pack.h"
 #include "scene_props.h"
 #include "scene_delit.h"
+#include "scene_relight.h"
 #include "scene_char_classify.h"
 #include "scene_shaders.h"
 #include "scene_state.h"
@@ -36,13 +37,17 @@
 #include "special_fx/spfx_lights.h"
 #include "special_fx/spfx_layers.h"
 #include "scene_sky.h"
+#include "scene_exposure.h"
 #include "scene_realm_hub_fx.h"
+#include "scene_weathering.h"      // surface weathering (option surface_weathering)
 #include "scene/gore_motion.h"
 #include "gpu/rt/rt_lighting.h"
 #include "gpu/rt/rt_water.h"
 #include "scene_fluid_hashes.h"
 #include "gpu/rt/rt_guides.h"
 #include "gpu/rt/rt_volume.h"
+#include "scene_light_sources.h"   // [lights] baked light sources, hero light, living flames
+#include "scene_fog_flow.h"      // living fog (GDL_SCENE_LIVING_FOG): wake, blasts and sources for rt_volume.h
 
 #include <algorithm>
 #include <array>
@@ -62,6 +67,9 @@
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
+#include <exception>
+#include <thread>
+#include <vector>
 
 namespace gdl::scene_render {
 
@@ -165,6 +173,8 @@ struct FrameCB {
     float slime_trail[48][4];         // living slimes: 6 trails x 8 world points, w = 8 x width code + age (s); w < 0 unused
     float slime_trail_b[6][4];        // living slimes: world bounding sphere of each trail
     float slime_splat[8][4], slime_splat_p[8][4];   // death / generator goo splats: world centre + radius; age, seed, kind, packed rgb
+    float relight0[4], relight1[4], relight2[4], relight_lp[8][4], relight_lc[8][4];   // lighting mood (scene_relight.h)
+    float weather[6][4];              // surface weathering (scene_weathering.h fill_frame); the shader declares it only with GDL_WEATHERING
 };
 static_assert(sizeof(FrameCB) <= 4096, "FrameCB is copied into a 4096-byte constant buffer (map_buffer(c.cb_frame, 4096))");
 constexpr uint32_t kDrawStride = 768, kMaxDraws = 32768;   // 592 bytes of constants (static_assert above), stride a multiple of 256
@@ -356,6 +366,7 @@ struct Tex {
     uint32_t srv = kSrvWhite; uint32_t w = 1, h = 1; bool clamp_s = false, clamp_t = false, valid = false;
     bool cutout = false;             // some texels have alpha below one half (ray-traced shadows test them)
     bool opaque = false;            // every texel has alpha 255 (safe for two-sided solid scenery)
+    float partial_share = 0.0f;     // share of texels with partial alpha (8..247): soft translucent art (haze, mist), not a cut-out
     bool hd_art = false;            // HD HUD pack art: authored as a finished display image, drawn past the DAC table
     uint64_t pack_key = 0;          // GDL_SCENE_AUDIT only: HD pack identity of the arcade texels (B lines print it as key)
     float emitter_rgb[3] = {};
@@ -420,6 +431,7 @@ struct PreparedTexture {
     uint64_t pack_key = 0;                // GDL_SCENE_AUDIT only (Tex::pack_key)
     bool cutout = false;                  // some texels have alpha below one half
     bool opaque = false;
+    float partial_share = 0.0f;           // Tex::partial_share
     float emitter_rgb[3] = {};
     float avg[3] = {0.5f, 0.5f, 0.5f};    // mean colour
     gdl::spfx::SpfxPalette spfx_pal;      // special_fx palette (computed only while special_fx is on)
@@ -478,6 +490,8 @@ struct SceneRenderer::Impl {
     DelitParams delit_p;                  // estimator parameters of delit_level (GDL_SCENE_DELIT_TUNE overrides)
     bool delit_chars = false;             // lit (vertex-shaded) surfaces too: characters, pickups (strong, or GDL_SCENE_DELIT_CHARS=1)
     float delit_lm_blend = 0.0f;          // light-mapped world: share of the ray-traced light the baked light takes back (0 = add all)
+    relight::State relight_;              // lighting mood and specular of the ray-traced lights (scene_relight.h)
+    relight::Values relight_values;       // the realm's values of this frame
     unsigned map_level = 0;               // 0 off, 1 standard, 2 high
     uint32_t map_max_dim = 0;             // largest map edge kept (the levels above it are dropped on load)
     uint64_t map_budget = 0;              // bytes of map levels that may be resident
@@ -495,6 +509,7 @@ struct SceneRenderer::Impl {
     uint64_t blit_cover_ = 0;
     float game_w = 512.0f, wide_dx = 0.0f;
     GeometryCache geo;
+    LightSources light_sources;           // [lights] scene_light_sources.h (idle unless one of its three options is on)
 
     Com<ID3D12Device> device;
     Com<ID3D12CommandQueue> queue;
@@ -588,6 +603,7 @@ struct SceneRenderer::Impl {
     bool no_motion = false;               // the draws being submitted own no motion vector (particles)
     std::unordered_map<const Mesh*, std::pair<uint64_t, bool>> mask_card_cache;   // mask_card(): meshes with a two-texture alpha-mask triangle (signature, result)
     std::unordered_map<const Mesh*, std::pair<uint64_t, bool>> glow_obj_cache;   // glow_obj(): meshes whose luminous cards dominate (signature, result)
+    std::unordered_map<const Mesh*, std::pair<uint64_t, bool>> soft_obj_cache;   // soft_obj(): meshes whose soft translucent art dominates (signature, result)
     bool glow_overlay = false;            // a luminous glow card: blends its albedo / material into the G-buffer, keeps the rest (F_GLOW_CARD)
     bool cutout_overlay = false;          // an alpha-blended cut-out card: owns the G-buffer only where opaque (rtpad[2] bit 31)
     Com<ID3D12PipelineState> pso_down, pso_down_depth, pso_lo_exact, pso_lo_exact_noz, pso_ratio, pso_smooth, pso_apply, pso_lo_refresh;
@@ -615,6 +631,8 @@ struct SceneRenderer::Impl {
     uint32_t draw_count = 0;
     uint32_t refraction_copy_at = ~0u;   // draw_count right after the last water / glass draw that read a fresh copy
     unsigned relief_level = 0;           // RenderOptions::parallax_relief resolved: 0 off, 1 low, 2 high
+    int weathering_level = 0;            // RenderOptions::surface_weathering resolved (scene_weathering.h): 0 off, 1 low, 2 high
+    weathering::State weathering_state;  // surface weathering: where each piece of the level was first seen
     bool tess_draw = false;              // the next submit() draws a displaced patch list (hull / domain shader)
     int displaced_budget = 0;            // displaced batches left this frame
     Com<ID3DBlob> hs_disp, ds_disp;
@@ -762,6 +780,7 @@ struct SceneRenderer::Impl {
 
     Impl(const RenderOptions& o, TextureSource* t, const DeviceBinding& b) : opt(o), tsrc(t), binding(b) {
         if (opt.exact565) opt.msaa = 1;
+        relight_.configure(opt.lighting_mood, opt.rt_specular, opt.exact565);   // lighting mood (scene_relight.h)
         if (const char* km = std::getenv("GDL_SCENE_KEYMORPH"); km && *km && std::atoi(km) == 0) smooth_keys = false;
         if (const char* arrows = std::getenv("GDL_SCENE_ARROWS"); opt.exact565 || (arrows && *arrows && std::atoi(arrows) == 0)) smooth_arrows = false;
         relief_level = opt.exact565 ? 0u : static_cast<unsigned>(choice_level(opt.parallax_relief, std::getenv("GDL_SCENE_PARALLAX_RELIEF"),
@@ -771,6 +790,8 @@ struct SceneRenderer::Impl {
         // the water is composed one sample per pixel: with MSAA it would silently keep the arcade look, so water above off wins
         // over MSAA (as ray tracing does); the upscaler / AA of the chosen mode still applies
         if (water_level > 0) opt.msaa = 1;
+        // surface weathering (scene_weathering.h): with the PBR material model its damp and puddles also change the highlights
+        weathering_level = opt.exact565 ? 0 : weathering::level_from(opt.surface_weathering, std::getenv("GDL_SCENE_WEATHERING"));
         rt_requested = opt.rt_level >= 0 ? opt.rt_level : gdl::rt::parse_level(std::getenv("GDL_SCENE_RT"));
         rt_gi_requested = opt.rt_gi_level >= 0 ? opt.rt_gi_level :
                           gdl::rt::parse_level(std::getenv("GDL_SCENE_RT_GI"));
@@ -796,6 +817,13 @@ struct SceneRenderer::Impl {
                 opt.contact_shadows = t == "low" || t == "1" ? 1 : t == "high" || t == "2" ? 2 : 0;
             }
         }
+        if (opt.living_fog < 0) {       // living fog (scene_volume.inl, docs/NEXTGEN_OPTIONS_fog.md)
+            opt.living_fog = 0;
+            if (const char* value = std::getenv("GDL_SCENE_LIVING_FOG")) {
+                const std::string t(value);
+                opt.living_fog = t == "standard" || t == "1" ? 1 : t == "high" || t == "2" ? 2 : 0;
+            }
+        }
         if (opt.rt_shadow_lights < 0) {
             opt.rt_shadow_lights = gdl::rt::kDefaultShadowLights;
             if (const char* value = std::getenv("GDL_SCENE_RT_SHADOW_LIGHTS"); value && *value) opt.rt_shadow_lights = std::atoi(value);
@@ -809,6 +837,8 @@ struct SceneRenderer::Impl {
         world_radius = opt.rt_world_radius > 0.0f ? opt.rt_world_radius : rt_world_default_radius();
         world_cap = world_mode == 2 ? 4096u : 1536u;        // RT-only instances per frame
         world_blas_cap = world_mode == 2 ? 6000u : 1600u;   // bottom-level structures in all (drawn meshes included)
+        light_sources.configure(opt.exact565 ? 0 : opt.baked_light_sources, opt.exact565 ? 0 : opt.hero_light, opt.exact565 ? 0 : opt.living_flames);   // [lights]
+        light_sources_set_mood(relight_.mood);   // [lights] hero-light strength follows the lighting mood
         game_w = 512.0f * opt.aspect / (4.0f / 3.0f);
         wide_dx = (game_w - 512.0f) * 0.5f;
         init();
@@ -908,9 +938,14 @@ struct SceneRenderer::Impl {
         return texture_upload_data + offset;
     }
 
+    std::string scene_shader_text() {
+        return weathering::shader_source(relight_.shader_source(slime_shader_source(ssp_source(sky_backdrop_source(character_shader_source())))), weathering_level);   // + lighting mood (scene_relight.h), surface weathering (scene_weathering.h), living slimes (scene_slime.inl)
+    }
+    std::string scene_text_;   // set only while compile_parallel() runs: the text built once, read by its threads
     Com<ID3DBlob> compile(const char* entry, const char* target, const char* extra_macro = nullptr) {
         // bytecode cache: <dir>/scene_<entry>_<fnv1a of the source>.cso
-        const std::string shader_src = slime_shader_source(ssp_source(sky_backdrop_source(character_shader_source())));   // + living slimes (scene_slime.inl)   // kSceneShader, plus the character code and the sky backdrop sampler when on (+ slime spawners)
+        std::string built;
+        const std::string& shader_src = scene_text_.empty() ? (built = scene_shader_text()) : scene_text_;
         std::string cache;
         if (!opt.shader_cache_dir.empty()) {
             uint64_t h = 1469598103934665603ull;
@@ -918,6 +953,7 @@ struct SceneRenderer::Impl {
             if (relief_level) h ^= 0x7061726C6C78ull;  // the variant with the parallax relief code
             if (relief_level > 1) h ^= 0x646973706C63ull;  // ... plus displacement (GDL_DISPLACE): its own bytecode
             if (character_level) h ^= 0x636861726163ull;  // GDL_CHARACTER_SHADING macro
+            if (water_level) h ^= 0x666C756964737Full;    // GDL_FLUIDS macro: water off and on are different bytecode with the same text (GDL_SLIME_GLOW comes with slime text)
             if (extra_macro) for (const char* m = extra_macro; *m; ++m) { h ^= static_cast<uint8_t>(*m); h *= 1099511628211ull; }       // GDL_FLUID_*: the pixel shaders of fluid surfaces
             for (const char* p = shader_src.c_str(); *p; ++p) { h ^= static_cast<uint8_t>(*p); h *= 1099511628211ull; }
             char name[96];
@@ -952,6 +988,28 @@ struct SceneRenderer::Impl {
             gdl::shader_cache_store(cache, code->GetBufferPointer(), code->GetBufferSize());
         }
         return code;
+    }
+    // The scene shader variants on parallel threads (FXC compiles one shader on one thread). Serially a cold start compiled
+    // them for 3 to 4 minutes at the menu's Medium level and longer at High, which held up the first start and the READY
+    // prepare step (150 s limit). The text is built once on this thread (its builders set flags); the jobs only read it.
+    struct CompileJob { Com<ID3DBlob>* out; const char* entry; const char* target; const char* macro; };
+    void compile_parallel(std::vector<CompileJob>& jobs) {
+        scene_text_ = scene_shader_text();
+        const unsigned hw = std::max(2u, std::thread::hardware_concurrency());
+        const size_t threads = std::min<size_t>(jobs.size(), std::clamp(hw / 2u, 1u, 8u));   // FXC takes a few hundred MB per shader
+        std::atomic<size_t> next{0};
+        std::vector<std::exception_ptr> errors(jobs.size());
+        const auto work = [&] {
+            for (size_t i; (i = next.fetch_add(1)) < jobs.size();) {
+                try { *jobs[i].out = compile(jobs[i].entry, jobs[i].target, jobs[i].macro); } catch (...) { errors[i] = std::current_exception(); }
+            }
+        };
+        std::vector<std::thread> pool;
+        for (size_t t = 1; t < threads; ++t) pool.emplace_back(work);
+        work();
+        for (std::thread& t : pool) t.join();
+        scene_text_.clear();
+        for (const auto& e : errors) if (e) std::rethrow_exception(e);
     }
 
     void init() {
@@ -1192,14 +1250,22 @@ struct SceneRenderer::Impl {
             throw std::runtime_error(std::string("root signature: ") + (error ? static_cast<const char*>(error->GetBufferPointer()) : "?"));
         check(device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), __uuidof(ID3D12RootSignature), reinterpret_cast<void**>(root.put())), "CreateRootSignature");
 
-        vs = compile("VS", "vs_5_0"); ps = compile("PS", "ps_5_0");
-        if (opt.particle_quality) gs_particle = compile(opt.particle_quality > 1 ? "GSParticleUltra" : "GSParticle", "gs_5_0");
-        if (rt) ps_rt = compile("PSRT", "ps_5_0");
-        if (relief_level > 1) { hs_disp = compile("HS", "hs_5_0"); ds_disp = compile("DS", "ds_5_0"); }
-        ps_mask = compile("PSMask", "ps_5_0");
-        if (water_on) { ps_water = compile("PSWater", "ps_5_0"); ps_water_resolve = compile("PSWaterResolve", "ps_5_0"); static const char* const fk[4] = {nullptr, "GDL_FLUID_LAVA", "GDL_FLUID_ICE", "GDL_FLUID_MISC"};
-            for (int k = 1; k < 4; ++k) { ps_fluid[k] = compile("PS", "ps_5_0", fk[k]); if (rt) ps_rt_fluid[k] = compile("PSRT", "ps_5_0", fk[k]); } }
-        if (slime_level) { ps_slime = compile("PS", "ps_5_0", "GDL_SLIME"); if (rt) ps_rt_slime = compile("PSRT", "ps_5_0", "GDL_SLIME"); }   // living slime cards (scene_slime.inl)
+        {   // the scene shader variants, slowest first (compile_parallel)
+            std::vector<CompileJob> jobs;
+            static const char* const fk[4] = {nullptr, "GDL_FLUID_LAVA", "GDL_FLUID_ICE", "GDL_FLUID_MISC"};
+            if (rt) jobs.push_back({&ps_rt, "PSRT", "ps_5_0", nullptr});
+            if (water_on && rt) for (int k = 1; k < 4; ++k) jobs.push_back({&ps_rt_fluid[k], "PSRT", "ps_5_0", fk[k]});
+            if (slime_level && rt) jobs.push_back({&ps_rt_slime, "PSRT", "ps_5_0", "GDL_SLIME"});   // living slime cards (scene_slime.inl)
+            jobs.push_back({&ps, "PS", "ps_5_0", nullptr});
+            if (water_on) for (int k = 1; k < 4; ++k) jobs.push_back({&ps_fluid[k], "PS", "ps_5_0", fk[k]});
+            if (slime_level) jobs.push_back({&ps_slime, "PS", "ps_5_0", "GDL_SLIME"});
+            if (water_on) { jobs.push_back({&ps_water, "PSWater", "ps_5_0", nullptr}); jobs.push_back({&ps_water_resolve, "PSWaterResolve", "ps_5_0", nullptr}); }
+            if (relief_level > 1) { jobs.push_back({&hs_disp, "HS", "hs_5_0", nullptr}); jobs.push_back({&ds_disp, "DS", "ds_5_0", nullptr}); }
+            if (opt.particle_quality) jobs.push_back({&gs_particle, opt.particle_quality > 1 ? "GSParticleUltra" : "GSParticle", "gs_5_0", nullptr});
+            jobs.push_back({&ps_mask, "PSMask", "ps_5_0", nullptr});
+            jobs.push_back({&vs, "VS", "vs_5_0", nullptr});
+            compile_parallel(jobs);
+        }
         if (soft_on || spfx.soft) ps_soft_depth = compile(opt.msaa > 1 ? "PSSoftDepthMS" : "PSSoftDepth", "ps_5_0");
         vs_post = compile("VSPost", "vs_5_0"); ps_accum = compile("PSAccum", "ps_5_0"); ps_smoke = compile("PSSmoke", "ps_5_0");
         ps_deliver = compile(opt.msaa > 1 ? "PSDeliverMS" : "PSDeliver", "ps_5_0");
@@ -1233,6 +1299,9 @@ struct SceneRenderer::Impl {
         pfx_init();
         spfx_init();
         sky_init();
+        exposure_init();   // [exposure] auto exposure, tone curve and its bloom (scene_exposure.inl); nothing exists when off
+        // [exposure] the lighting mood decides how far the eye may open in an unlit room (NEXTGEN_OPTIONS_exposure.md section 4)
+        relight_.exposure(exposure_mood, rt_level > 0 || rt_pt_level > 0);   // [lightfix] per-mood limits live in scene_relight.h (also per frame)
         if (bloom_on) {
             ps_bloom_down = compile("PSBloomDown", "ps_5_0"); ps_bloom_h = compile("PSBloomBlurH", "ps_5_0");
             ps_bloom_v = compile("PSBloomBlurV", "ps_5_0"); ps_bloom_add = compile("PSBloomAdd", "ps_5_0");
@@ -1766,7 +1835,7 @@ struct SceneRenderer::Impl {
     // Any thread (device calls only): the texture and its filled upload buffer.
     // hud_alias: HUD pack key to show instead of the texels' own (code_char_art: a code character's select column).
     std::shared_ptr<PreparedTexture> prepare(const uint8_t* rgba, uint32_t w, uint32_t h, uint32_t texture_mode, bool world_texture=false, bool hud_hd=false,
-                                             const std::string* hud_alias=nullptr) {
+                                             const std::string* hud_alias=nullptr, bool yellow_sorceress=false) {
         const uint32_t logical_w=w,logical_h=h;
         const uint8_t* const original=rgba;   // the decoded arcade texels: hashes and class maps are keyed by them
         std::vector<uint8_t> hd_replacement;
@@ -1775,7 +1844,7 @@ struct SceneRenderer::Impl {
         std::string hud_id;
         if(hud_pack&&gdl::textures::hud_enabled.load()&&w&&h&&w<=256&&h<=256)hud_id=hud_alias?*hud_alias:gdl::textures::identity(rgba,w,h);
         const bool hd_hud_art=hud_pack?!hud_id.empty()&&gdl::textures::replacement_key(hud_id,w,h,hd_replacement,true,&hd_scale)
-                                      :world_texture&&gdl::textures::replacement(rgba,w,h,hd_replacement,false,&hd_scale);
+                                      :world_texture&&gdl::textures::replacement(rgba,w,h,hd_replacement,false,&hd_scale,yellow_sorceress);
         if(hd_hud_art){rgba=hd_replacement.data();w*=hd_scale;h*=hd_scale;}
         const auto prep_t0 = std::chrono::steady_clock::now();
         auto out = std::make_shared<PreparedTexture>();
@@ -1830,7 +1899,7 @@ struct SceneRenderer::Impl {
         {
             // mean colour and cut-out test for the ray-traced lighting (cheap: one pass over the largest level)
             uint64_t emission[3]{}, emission_weight = 0;
-            uint64_t sum[3] = {0, 0, 0}, holes = 0, translucent = 0;
+            uint64_t sum[3] = {0, 0, 0}, holes = 0, translucent = 0, partial = 0;
             const size_t n_px = static_cast<size_t>(w) * h;
             for (size_t i = 0; i < n_px; ++i) {
                 const uint8_t* q = rgba + i * 4;
@@ -1840,7 +1909,9 @@ struct SceneRenderer::Impl {
                 for (int c = 0; c < 3; ++c) emission[c] += q[c] * weight;
                 holes += q[3] < 128;
                 translucent += q[3] != 255;
+                partial += q[3] >= 8 && q[3] <= 247;
             }
+            out->partial_share = n_px ? static_cast<float>(partial) / static_cast<float>(n_px) : 0.0f;
             if (emission_weight)
                 for (int c = 0; c < 3; ++c) out->emitter_rgb[c] = float(emission[c]) / (255.f * emission_weight);
             if (n_px) for (int c = 0; c < 3; ++c) out->avg[c] = static_cast<float>(sum[c]) / (255.0f * n_px);
@@ -1882,7 +1953,7 @@ struct SceneRenderer::Impl {
         t.srv = next_srv++;
         device->CreateShaderResourceView(pt.tex.get(), nullptr, srv_cpu(t.srv));
         t.w = pt.w; t.h = pt.h; t.clamp_s = (texture_mode & 0x40) != 0; t.clamp_t = (texture_mode & 0x80) != 0; t.valid = true;
-        t.cutout = pt.cutout; t.opaque = pt.opaque; t.hd_art = pt.hd_art; t.pack_key = pt.pack_key;
+        t.cutout = pt.cutout; t.opaque = pt.opaque; t.partial_share = pt.partial_share; t.hd_art = pt.hd_art; t.pack_key = pt.pack_key;
         t.content_hash = pt.content_hash; t.hud_key = pt.hud_key;
         if (pt.material) install_material(pt.material, t);
         if (pt.delit) { const Tex d = install(*pt.delit, texture_mode); if (d.valid) t.delit_srv = d.srv; }   // de-lit copy (ray-traced frames)
@@ -1893,9 +1964,9 @@ struct SceneRenderer::Impl {
         textures.push_back(pt.tex);
         return t;
     }
-    Tex upload(const uint8_t* rgba, uint32_t w, uint32_t h, uint32_t texture_mode, bool world_texture=false, bool hud_hd=false) {
+    Tex upload(const uint8_t* rgba, uint32_t w, uint32_t h, uint32_t texture_mode, bool world_texture=false, bool hud_hd=false, bool yellow_sorceress=false) {
         if (next_srv >= kSrvTextureEnd) return Tex();
-        return install(*prepare(rgba, w, h, texture_mode, world_texture, hud_hd), texture_mode);
+        return install(*prepare(rgba, w, h, texture_mode, world_texture, hud_hd, nullptr, yellow_sorceress), texture_mode);
     }
     // ---- HD movies (import/movie_frames.h, docs/HD_MOVIES.md): the movie blit draws the HD frame in place of the
     // arcade texture, with the same placement, fade and text. One texture of its own, rewritten when the frame changes
@@ -2001,7 +2072,7 @@ struct SceneRenderer::Impl {
         adopt_textures.clear();
     }
     void forget_mesh(const Mesh* m) {
-        mesh_cache.erase(m); mask_card_cache.erase(m);
+        mesh_cache.erase(m); mask_card_cache.erase(m); soft_obj_cache.erase(m);
         if (rt) rt->forget_mesh(m);
         for (auto it = rt_ghosts.begin(); it != rt_ghosts.end();) it = it->second.mesh == m ? rt_ghosts.erase(it) : std::next(it);
         for (auto it = world_res.begin(); it != world_res.end();) it = it->second.mesh == m ? world_res.erase(it) : std::next(it);
@@ -2161,8 +2232,9 @@ struct SceneRenderer::Impl {
             }
             return cache.emplace(tid, t).first->second;
         }
-        if (tid != kNoTexture && tsrc && tsrc->describe(ram, tid, d) && tsrc->load(ram, tid, img)) {
-            t = upload(img.rgba.data(), img.width, img.height, d.texture_mode, world_texture, hud_hd);
+        gdl::scene::TextureKey source;
+        if (tid != kNoTexture && tsrc && tsrc->describe(ram, tid, d) && tsrc->resolve(ram, tid, source) && tsrc->read(source, img)) {
+            t = upload(img.rgba.data(), img.width, img.height, d.texture_mode, world_texture, hud_hd, source.yellow_sorceress);
             if (dump_textures && world_texture && t.valid) dump_texture(ram, tid, img, t.content_hash);
             if ((d.flags & 0x20) && d.uv_slot < 20) t.uv_slot = static_cast<int16_t>(d.uv_slot);
             t.aspect = static_cast<uint8_t>((d.tlod >> 20) & 7);
@@ -3883,6 +3955,7 @@ struct SceneRenderer::Impl {
         const unsigned effects = (!opt.exact565 && st.game_state == 0x400fu) ? opt.enhancements : 0;
         if ((effects & (kGroundMist | kRealmAtmosphere)) && f.gore.has_floor) {
             fc.atmosphere[0] = (effects & kGroundMist) ? 1.0f : 0.0f;
+            if (living_fog_frame(f)) fc.atmosphere[0] = 0.0f;     // living fog replaces the analytic ground mist (scene_volume.inl)
             fc.atmosphere[1] = f.gore.floor_y;
             fc.atmosphere[2] = (effects & kRealmAtmosphere) ? 1.0f : 0.0f;
             const auto colour = atmosphere_colour(f, (effects & kRealmAtmosphere) != 0);
@@ -3920,7 +3993,28 @@ struct SceneRenderer::Impl {
         fc.bloom[0] = bloom_on ? (opt.particle_quality > 1 ? 0.85f : 0.70f) : 0.0f;
         if (water_level) fluid_fill_frame(fc);
         if (slime_level) slime_fill_frame(fc);
+        if (weathering_level && !opt.exact565) {      // surface weathering (scene_weathering.h): realm amounts; the layer needs world "up"
+            weathering_state.begin_frame(ram.u32(0x8021CBE8u));
+            weathering::fill_frame(fc.weather, weathering_level, weathering::realm_override(sky_realm_of(ram, f)), static_cast<int>(ram.u32(0x8021CBE8u) & 255u));
+            float rows[3][4];
+            rows_from(v.cam_matrix, rows);
+            std::copy_n(rows[0], 4, fc.world_x); std::copy_n(rows[1], 4, fc.world_y); std::copy_n(rows[2], 4, fc.world_z);
+        }
         fc.bloom[3] = rt_frame ? delit_lm_blend : 0.0f;   // de-lit albedo: light-mapped share of the ray-traced light (PSRT)
+        {   // lighting mood (scene_relight.h): the realm's baked-light curve, actor guard and fog level; without ray tracing the
+            // effect lights of the frame are added unshadowed in the pixel shader
+            const bool play = relight::lit_as_play(st.game_state);   // [expofix] the level-start frame too (scene_relight.h)
+            relight_values = relight_.values(sky_realm_of(ram, f), ram.u32(0x8021CBE8u), rt_frame);   // [lightfix] ray-traced frames: own pool share
+            if (relight_.on()) relight_.exposure(exposure_mood, rt_frame, &relight_values);           // [lightfix] exposure limits per mood and frame kind ([art-light] and level)
+            relight_.frame_objects(f.objects);
+            relight_.fill_frame(fc.relight0, fc.relight1, fc.relight2, fc.fogc, relight_values, play, fc.relight_lc);   // [art-light2] + world hue / relief shares
+            if (relight_.on() && play && relight_.forward_lights && !rt_frame) {
+                gdl::rt::Params lights;
+                lights.level = 2;      // budget 8 = relight::kForwardLights
+                gather_dynamic_lights(ram, f, v, lights);
+                relight_.fill_lights(fc.relight_lp, fc.relight_lc, fc.relight2, lights, relight_values.level_emit);   // [art-light] level emitter factor
+            }
+        }
         float environment[4];
         argb_to_rgba(st.clear_colour, environment);
         fc.performance[1] = environment[0];
@@ -4111,9 +4205,37 @@ struct SceneRenderer::Impl {
                     glow_obj_cache[g] = {sig, r};
                     return r;
                 };
+                // [rtcross] Depth-writing soft translucent alpha models (the battlefield's BATTLEHAZE cloud card: most texels of partial
+                // alpha) are haze over the scene, not surfaces. Kept before the composite they were drawn before the sky's aerial pass
+                // (the arcade order and the frame without ray tracing draw them after it), and the pass took the haze card's depth for
+                // the far surface: dark '+' crosses and a black block in the smoky sky. Such an object goes after the composite when its
+                // soft art covers at least half of its textured triangles. Cut-out cards and blended art without depth write (it never
+                // reaches the depth the aerial pass reads) keep their place.
+                auto soft_obj = [&](const SceneObject& o) {
+                    if ((o.flags & 0x80u) || ((o.flags & 0x10000u) && (o.lod_flags & 1u))) return false;   // no depth write (object_state)
+                    const Mesh* g = geo.get(ram, o);
+                    if (!g || g->tris.empty()) return false;
+                    const uint64_t sig = (static_cast<uint64_t>(g->tris.size()) << 32) ^ (static_cast<uint64_t>(g->tris.front().tex) * 0x9E3779B1u) ^ g->tris.back().tex;
+                    const auto hit = soft_obj_cache.find(g);
+                    if (hit != soft_obj_cache.end() && hit->second.first == sig) return hit->second.second;
+                    size_t soft = 0, textured = 0;
+                    bool known = true;
+                    for (const MeshTri& t : g->tris) {
+                        if (t.tex == kNoTexture) continue;
+                        ++textured;
+                        const Tex tx = texture(ram, t.tex);
+                        known = known && tx.valid;
+                        if (tx.valid && tx.partial_share > 0.5f) ++soft;
+                    }
+                    const bool r = soft > 0 && soft * 2 >= textured;
+                    if (!known) return r;                 // a texture still loading: decided again next frame
+                    if (soft_obj_cache.size() > 8192) soft_obj_cache.clear();
+                    soft_obj_cache[g] = {sig, r};
+                    return r;
+                };
                 for (uint16_t oi : f.draw_order) {
                     const SceneObject& o = f.objects[oi];
-                    if (!o.deferred || (o.transparency == 0 && !(o.flags & 0x40800000u) && !o.in_alpha_subtree && !mask_card(o) && !glow_obj(o)) ||
+                    if (!o.deferred || (o.transparency == 0 && !(o.flags & 0x40800000u) && !o.in_alpha_subtree && !mask_card(o) && !glow_obj(o) && !soft_obj(o)) ||
                         (props_on && props.carries(o.node))) rt_order.push_back(oi);   // the draw a 3D pickup model replaces: opaque (scene_props.h)
                     else rt_rest.push_back(oi);
                     if (props_on && props.keeps(o.node)) rt_rest.push_back(oi);   // kPropKeep: the replaced draw itself, at its own place
@@ -4674,7 +4796,25 @@ struct SceneRenderer::Impl {
                             ++stats.relief_draws;
                         }
                     }
-                    const uint32_t fluid_k = water_level ? fluid_classify(t0, ds, tid, cb, map_rt_emission, fx_kind_of(ram, tid) == kFxLava, fluid_named_water(ram, tid), fluid_goo_kind(ram, tid)) : 0u;     // lava, ice, opaque water: scene_fluids.inl
+                    const uint32_t fluid_k = water_level ? fluid_classify(t0, ds, tid, cb, map_rt_emission, fx_kind_of(ram, tid) == kFxLava, fluid_named_water(ram, tid), fluid_goo_kind(ram, tid),
+                                                                    !fluid_steep_water(ram, g, mat_concat(v.cam_matrix, o.model_view), tid, b.tex)) : 0u;     // lava, ice, opaque water: scene_fluids.inl ([art-surfaces] level only)
+                    if (weathering_level && t0 && t0->valid) {
+                        // surface weathering (scene_weathering.h mark_draw): the light-mapped world only; liquids, luminous, see-through,
+                        // scrolling and animated surfaces never (rtpad[2] bits 9..11; particle.xyz = how far the piece has slid)
+                        weathering::DrawInfo wi;
+                        wi.mesh_type = g->mesh_type; wi.rtclass = cb.rtclass; wi.cls = material.cls; wi.finish = finish_for(ram, tid).first;
+                        wi.pack_profile = (cb.matmap[0] > 0.5f || t0->mat_srv) ? t0->mat.profile : 0u;
+                        wi.texture_opaque = t0->opaque && !t0->cutout; wi.zwrite = ds.zwrite;
+                        wi.plain = !backdrop && !(cb.flags & (F_SCREEN | F_PARTICLE | F_EXACT | F_HOST_GLOW | F_WATER | F_SOFT | F_ALPHA_MASK1)) && tid == b.tex;
+                        wi.moving_texture = cb.uvx[0] != 1.0f || cb.uvx[1] != 1.0f || cb.uvx[2] != 0.0f || cb.uvx[3] != 0.0f || t0->uv_slot >= 0 ||
+                                            (tsrc && tsrc->frame_id(ram, tid) != tid);
+                        wi.liquid = fluid_k != 0u || (cb.rtpad[2] & ((3u << 12) | (7u << 18) | kSlimePoolBit)) != 0u || fluid_named_water(ram, tid) ||
+                                    fluid_goo_kind(ram, tid) != 0u || fluid_hash::is_water(t0->content_hash) || fluid_hash::is_lava(t0->content_hash);
+                        wi.world = &o.world[0]; wi.node_key = world_node_key(o); wi.mesh = g;
+                        wi.luminous = glow_card || finish_for(ram, tid).second || fx_kind_of(ram, tid) != 0 || material.emission > 0.0f || map_rt_emission > 0.0f;
+                        weathering::mark_draw(weathering_state, wi, cb.rtpad[2], cb.particle);
+                        if (weathering::logging()) weathering::log_draw(tid, audit_tex_name(ram, tid), wi, cb.rtpad[2]);
+                    }
                     cb.rtmaterial[0] = static_cast<float>(material.cls);
                     cb.rtmaterial[1] = material.roughness;
                     cb.rtmaterial[2] = material.metallic;
@@ -4687,6 +4827,10 @@ struct SceneRenderer::Impl {
                     if (material.cls == MaterialClass::kEmissiveEffect && ds.zwrite && t0 && t0->valid && !t0->opaque)
                         cb.rtmaterial[3] = 0.0f;
                     const uint32_t material_id = static_cast<uint32_t>(material.cls);
+                    // lighting mood (scene_relight.h): self-lit, liquid and sky-sized vertex-shaded art keeps its arcade level
+                    if (relight_.shader_on() && relight::keeps_level(cb.rtclass, material_id, material.emission, fx_kind_of(ram, tid) == kFxLava || fluid_named_water(ram, tid) ||
+                            finish_for(ram, tid).first == TextureFinish::Liquid || finish_for(ram, tid).first == TextureFinish::Vapour, o.radius, relight_.big_radius))
+                        cb.rtpad[2] |= relight::kKeepBit;
                     if (t0 && t0->mat_srv && t0->mat.profile < 24) ++stats.fluid_profile[t0->mat.profile];
                     if (!fluid_log_path.empty()) fluid_log(ram, tid, t0, t1, ds, g->mesh_type, material.cls, st, b.count / 3);
                     // water proper: the material pack calls the texture water, or (no pack entry) it is a light-mapped world surface; the
@@ -5086,9 +5230,12 @@ struct SceneRenderer::Impl {
         hub_built_ = hub_sky_early_ = hub_ring_seen_ = false;
         if (opt.three_d) clear_hud_band(v, clear, dsv);
         if (!rt_frame && opt.three_d) contact_screen_space(ram, f, prev, v, vp, targets, dsv, jx, jy);
+        if (!rt_frame && opt.three_d) living_fog_screen_space(ram, f, prev, v, vp, targets, dsv, jx, jy);   // living fog without ray tracing (scene_volume.inl)
         gpu_mark("contact_ss");
         if (opt.three_d) spfx_stage(gdl::spfx::kStagePostScene, targets, dsv);
-        if (bloom_on && opt.three_d) {
+        // [exposure] auto exposure: meter, tone curve and the bloom of real intensities take the place of the emissive bloom
+        const bool exposed = opt.three_d && exposure_apply(fc.gam, f, prev, v, vp, targets, dsv);
+        if (bloom_on && opt.three_d && !exposed) {
             bloom_pass(v, vp);
             // bloom_pass leaves the colour target alone bound with no depth view; the HUD and text draws that follow use pipeline
             // states with a depth format (D3D12 debug layer: DrawInstanced error, one per blit), so bind the main pass again
@@ -5180,19 +5327,40 @@ struct SceneRenderer::Impl {
             // its localized secondary line at y = 0x90. Only replace a heading
             // when the game's own heading glyphs are present.
             const bool stage_select = st.game_state == 0x400cu && hud_hd_on();
-            const uint32_t stage = stage_select ? ram.u32(0x8021D064u) : 0; // CS_MAP_LEVEL
+            const uint32_t stage_phase = stage_select ? ram.u32(0x8021D05Cu) : 0; // CS_MAP_D05C
+            // MapScreenUpdate steps CS_MAP_LEVEL after it has queued the old level's text, so on the step frame
+            // the glyphs still belong to the previous level. While choosing (phase 2) the text exists only with
+            // the camera at the level's yaw; elsewhere a change of level is one frame ahead of its text.
+            static uint32_t stage_seen = ~0u, stage_held = ~0u, stage_seen_phase = ~0u;
+            uint32_t stage = stage_select ? ram.u32(0x8021D064u) : 0; // CS_MAP_LEVEL
+            if (stage_select) {
+                const uint32_t raw = stage;
+                if (stage_phase == 2) {
+                    if (stage_held >= 12 || ram.u32(0x80237DDCu) == ram.u32(0x8021D068u)) stage_held = raw; // CS_CAM_YAW == CS_MAP_YAW
+                    stage = stage_held;
+                } else {
+                    if (stage_seen_phase == stage_phase && stage_seen < 12 && stage_seen != raw) stage = stage_seen;
+                    stage_held = raw;
+                }
+                stage_seen = raw; stage_seen_phase = stage_phase;
+            } else {
+                stage_seen = stage_held = stage_seen_phase = ~0u;
+            }
             const bool english_title = stage_select && stage < 12 && ram.u32(0x8021CBFCu) == 0;
             const Tex* stage_title = english_title ? stage_hud_art(static_cast<int>(stage)) : nullptr;
             const Tex* stage_plate = stage_select ? stage_hud_art(12) : nullptr;
             // The settled realm menu prints 0x9A; the intro and rune gate use that row for different text.
-            const bool difficulty_row = english_title && ram.u32(0x8021D05Cu) == 2; // CS_MAP_D05C
+            const bool difficulty_row = english_title && stage_phase == 2;
             const uint32_t difficulty = difficulty_row ? ram.u32(0x8015585Cu + stage * 0x24u) : 4; // CsLevel::realm
             const Tex* stage_difficulty = difficulty < 4 ? stage_hud_art(13 + static_cast<int>(difficulty)) : nullptr;
             const uint32_t stage_traveled = stage_title ? ram.u32(0x8021D07Cu) : 0; // CS_MAP_BLIT_DONE
             const uint32_t stage_complete = stage_title ? ram.u32(0x8021D060u) : 0; // CS_MAP_BLIT_OPEN
             bool stage_title_drawn = false, stage_plate_drawn = false, stage_timer_drawn = false, stage_difficulty_drawn = false;
-            float stage_status_half = stage_difficulty ? 96 : 80;
-            if (stage_plate) {
+            // The plaque backs only the intro message (phase 0): the difficulty label is bare lettering, and the
+            // rune hint shown while leaving (phase 9) must not get a long plaque.
+            const bool stage_row_plate = stage_plate && stage_phase == 0;
+            float stage_status_half = 80;
+            if (stage_row_plate) {
                 for (const BlitRecord& glyph : f.blits) {
                     const int y = std::abs(static_cast<int>(glyph.y));
                     if (glyph.cls != kBlitText || y < 136 || y > 153 || glyph.w <= 0) continue;
@@ -5234,7 +5402,7 @@ struct SceneRenderer::Impl {
                         if (!stage_title_drawn) stage_title_drawn = draw_stage_hud(*stage_title, 96, 416, 381, 80);
                         if (stage_title_drawn) continue;
                     }
-                    if (stage_plate && !stage_plate_drawn && y >= 136 && y <= 153)
+                    if (stage_row_plate && !stage_plate_drawn && y >= 136 && y <= 153)
                         stage_plate_drawn = draw_stage_hud(*stage_plate, 256 - stage_status_half, 256 + stage_status_half, 246, 48);
                     if (stage_difficulty && y == 0x90) {
                         if (!stage_difficulty_drawn)
@@ -5485,6 +5653,7 @@ struct SceneRenderer::Impl {
         }
         stats.rt_volume_ms = vol_timings.volume_ms; stats.rt_contact_ms = vol_timings.contact_ms; stats.rt_volume_apply_ms = vol_timings.apply_ms;
         if (opt.sync) { wait_value(fence_value); read_gpu_time(*fx); fx_read_stamps(); pfx_read(); spfx_read(); }
+        if (opt.sync) exposure_read();   // [exposure] development log of the meter (scene_exposure.inl)
         stats.cpu_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - cpu0).count();
         stats.material_textures = map_textures->load();
         stats.material_vram_bytes = map_resident->load();
@@ -5508,6 +5677,7 @@ struct SceneRenderer::Impl {
 #include "scene_slime.inl"
 #include "scene_perf.inl"
 #include "scene_fluids.inl"
+#include "scene_exposure.inl"
 
     // ---- ray-traced world geometry (RenderOptions::rt_world; docs/raytracing.md section 11)
     std::unordered_map<uint64_t, uint64_t> world_skip;    // objects that cannot join the scene (no mesh, not opaque): not retried before
@@ -5710,6 +5880,7 @@ struct SceneRenderer::Impl {
             p.gi_level = std::min(p.gi_level, 2);
         }
         p.debug_view = opt.rt_debug; p.external_denoiser = rt_ext;
+        relight_.fill_rt(p.relight, relight_values, relight::lit_as_play(st.game_state));   // [expofix] lighting mood, specular of the traced lights (scene_relight.h)
         p.shadow_lights = opt.rt_shadow_lights;
         {
             // Bounce / translucent options: the source resolves them into RenderOptions; the offline tools and a
@@ -5742,7 +5913,17 @@ struct SceneRenderer::Impl {
             std::nth_element(rt_radii.begin(), rt_radii.begin() + rt_radii.size() / 2, rt_radii.end());
             p.scene_scale = rt_radii[rt_radii.size() / 2];
         }
-        { gdl::rt::RtLighting::HostTimer ht(rt.get(), "host_lights"); gather_dynamic_lights(ram, f, v, p); spfx_rt_lights(p); }
+        { gdl::rt::RtLighting::HostTimer ht(rt.get(), "host_lights"); gather_dynamic_lights(ram, f, v, p); spfx_rt_lights(p);
+          // [lights] baked light sources, hero light, living flames: the same list, after the frame's own lights
+          if (light_sources.any()) light_sources.apply(ram, f, v, geo, tsrc, p, opt.sync, [&](uint32_t tid, const SceneObject* o) -> int {
+              if (finish_for(ram, tid).second) return 1;
+              // [lightfix] a lamp glow without a luminous name: additive (as gather_dynamic_lights lights it), compact, bright and warm
+              if (!o || o->radius > 6.0f) return 0;
+              const Mesh* m = geo.get(ram, *o);
+              if (!m || gpu_mesh(ram, *m).shade == 1 || gpu_mesh(ram, *m).shade == 3) return 0;      // never a game-lit actor's glow
+              const DrawState ds = object_state(*o, *m, o->model_view[11], f.state.shade);
+              const bool additive = (ds.blend_src == 1 && ds.blend_dst == 4) || (ds.blend_src == 4 && ds.blend_dst == 1);
+              return light_sources_lamp_glow(additive, o->radius, texture(ram, tid).emitter_rgb) ? 2 : 0; }); }
         p.history_valid = prev != nullptr && rt_prev_frame;
         p.srv_depth = kSrvDepth; p.srv_gbuf = kSrvGbuf; p.srv_albedo = kSrvAlbedo;
         p.srv_motion = kSrvPostMv; p.srv_colour = kSrvDst; p.srv_material = kSrvMaterial;
@@ -6085,9 +6266,12 @@ struct SceneRenderer::Impl {
         tex_cache.clear(); hud_tex_cache.clear(); hud_hd_tex_cache.clear(); hud_alias_cache.clear(); lm_cache.clear(); mesh_cache.clear(); mask_card_cache.clear(); limb_meshes.clear(); retire(textures); material_leases.clear(); character_maps.clear();
         hd_movie_res = {}; hd_movie_tex = Tex(); hd_movie_name.clear(); hd_movie_frame = -1;   // its descriptor is reused
         if (rtvol) rtvol->reset_history();
+        exposure_reset = true;   // [exposure] a level load: the next frame adopts its metered exposure at once
+        living_fog_forget();            // living fog: source classes learnt from this level's texture names (scene_volume.inl)
         if (rt) { rt->forget_all(); rt->collect(); rt->reset_history(); rt_ghosts.clear(); world_res.clear(); world_bytes = 0; ++tex_gen; }
         for (FrameCtx& c : ctx) retire(c.pending_uploads);
         geo.clear();
+        light_sources.flush();   // [lights]
         next_srv = kSrvFirstTexture; vb_static_used = 0; ib_static_used = 0;
         stats.textures = stats.lightmaps = stats.textures_missing = stats.meshes = 0;
         if (std::getenv("GDL_SCENE_PREP_SPLIT"))
@@ -6103,8 +6287,8 @@ void SceneRenderer::render(const GuestRam& ram, const SceneFrame& cur, const Sce
     impl_->render(ram, cur, prev, prev_index, out, info);
 }
 void SceneRenderer::flush_caches() { impl_->flush_caches(); }
-std::shared_ptr<PreparedTexture> SceneRenderer::prepare_texture(const uint8_t* rgba, uint32_t width, uint32_t height, uint32_t texture_mode, bool world_texture) const {
-    return impl_->prepare(rgba, width, height, texture_mode, world_texture);
+std::shared_ptr<PreparedTexture> SceneRenderer::prepare_texture(const uint8_t* rgba, uint32_t width, uint32_t height, uint32_t texture_mode, bool world_texture, bool yellow_sorceress) const {
+    return impl_->prepare(rgba, width, height, texture_mode, world_texture, false, nullptr, yellow_sorceress);
 }
 void SceneRenderer::adopt_texture(uint32_t tid, std::shared_ptr<PreparedTexture> texture, uint32_t texture_mode, int16_t uv_slot, uint8_t aspect) {
     impl_->adopt_textures.push_back(Impl::AdoptTex{false, tid, {0, 0}, std::move(texture), uv_slot, aspect, texture_mode});
@@ -6155,6 +6339,7 @@ float SceneRenderer::rt_world_radius() const { return impl_->world_radius; }
 int SceneRenderer::special_fx_level() const { return impl_->spfx.on ? impl_->spfx.level : 0; }
 int SceneRenderer::rt_gi_level() const { return impl_->rt ? std::max(impl_->rt_gi_level, impl_->rt_pt_level) : 0; }
 int SceneRenderer::pt_level() const { return impl_->rt ? impl_->rt_pt_level : 0; }
+int SceneRenderer::lighting_mood() const { return impl_->relight_.mood; }
 void SceneRenderer::set_pt_level(int level) {
     if (!impl_->rt || !impl_->rt_pt_requested) return;       // the cache and light grid exist only when it was asked for at construction
     const int l = std::clamp(level, 0, static_cast<int>(gdl::rt::kPtHigh));

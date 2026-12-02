@@ -91,7 +91,7 @@ void IdeController::attach(const std::filesystem::path& image, uint8_t* guest_ra
         throw std::runtime_error("IDE geometry does not match raw disk size");
     file_ = std::move(next);
     image_path_ = std::filesystem::absolute(image);
-    overlay_disk_crc_valid_ = false;
+    overlay_disk_crc_valid_ = false; sampled_identity_valid_ = false;
     overlay_saved_valid_ = false; overlay_saved_path_.clear(); ++overlay_generation_;
     image_sectors_ = uint64_t(bytes) / 512;
     map_image(image);
@@ -104,7 +104,7 @@ void IdeController::attach(const std::filesystem::path& image, uint8_t* guest_ra
 void IdeController::detach() {
     gdl::file_service_detach(this);
     unmap_image(); file_.close(); ram_ = nullptr; ram_size_ = 0; image_sectors_ = 0;
-    image_path_.clear(); overlay_disk_crc_valid_ = false;
+    image_path_.clear(); overlay_disk_crc_valid_ = false; sampled_identity_valid_ = false;
     overlay_saved_valid_ = false; overlay_saved_path_.clear(); ++overlay_generation_;
     overlay_.clear(); reset();
 }

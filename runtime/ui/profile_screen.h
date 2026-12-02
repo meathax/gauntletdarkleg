@@ -5,7 +5,6 @@
 //  - the hero list: Load Game (with delete) and a joining player's choice (their saved hero or a new one);
 //  - the New Game question when a save would be erased.
 // It makes and deletes heroes itself (runtime/save_profile.h); the host reads the outcome with result().
-#include "gold_progress.h"
 #include "host_screen.h"
 #include "ui_sounds.h"
 #include <array>
@@ -50,7 +49,7 @@ public:
 
 private:
     enum class Mode { Keyboard, List, Confirm };
-    struct Row { std::string name, detail, when; bool busy = false, add = false; gold_progress::Progress gold; };   // gold: the Hoard line
+    struct Row { std::string name, detail, when; bool busy = false, add = false; };
     void play(UiSound s) const { if (sound_) sound_(s); }
     void finish(ProfileResult::Kind kind, std::string name = {}, bool created = false);
     void cancel();

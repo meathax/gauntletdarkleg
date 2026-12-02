@@ -12,6 +12,8 @@ from PIL import Image
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / 'materials'))
 import gdlmat  # noqa: E402
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import compact_pack  # noqa: E402
 
 # Which item types (item type record +0x28) each model replaces, and how it sits in place of the arcade draw.
 #   flags: 1 replaces the item's camera-facing card, 2 its own 3D icon meshes, 4 turns with the game's yaw of that draw,
@@ -159,7 +161,7 @@ def main():
     for kv in filter(None, a.gain.split(',')):
         PROPS[kv.split('=')[0]]['gain'] = float(kv.split('=')[1])
     src = pathlib.Path(a.src); out = pathlib.Path(a.out)
-    blob = bytearray(b'GDLPROP1' + struct.pack('<II', 1, len(PROPS)))
+    blob = bytearray(b'GDLPROP1' + struct.pack('<II', 2, len(PROPS)))
     entries, report = [], {}
     for name, cfg in PROPS.items():
         d = src / SOURCE.get(name, name)
@@ -188,7 +190,8 @@ def main():
         turn = 2.0 * float(np.hypot(xyz[:, 0] - cx, xyz[:, 2] - cz).max())
         fit = cfg['fit'] if 'fit' in cfg else cfg['box'] * height / max(height, turn)
         blob += struct.pack('<fffIII', fit, cfg['spin'], cfg['lift'], cfg['flags'], nv, ni) + verts + idx
-        blob += struct.pack('<II', w, h) + rgba.tobytes()
+        webp = compact_pack.webp_lossless(rgba.tobytes(), w, h)          # version 2: lossless WebP albedo
+        blob += struct.pack('<III', w, h, len(webp)) + webp
         # maps: normal xy, roughness / metallic, height / emissive
         nrm = load(d / 'normal.png', size, 'RGB').astype(np.float32) / 255.0
         rough = load(d / 'rough.png', size, 'L').astype(np.float32) / 255.0
@@ -196,10 +199,11 @@ def main():
         emis = load(d / 'emis.png', size, 'L').astype(np.float32) / 255.0
         levels = gdlmat.mip_count(w, h)
         maps = {gdlmat.MAP_NORMAL: (gdlmat.FMT_BC5, gdlmat.pack_bc5_chain(nrm[:, :, 0], nrm[:, :, 1], levels)),
-                gdlmat.MAP_RM: (gdlmat.FMT_BC5, gdlmat.pack_bc5_chain(rough, metal, levels)),
-                gdlmat.MAP_HE: (gdlmat.FMT_BC5, gdlmat.pack_bc5_chain(np.full_like(rough, 0.5), emis, levels))}
+                gdlmat.MAP_RM: (gdlmat.FMT_BC5, gdlmat.pack_bc5_chain(rough, metal, levels))}
         hsh = gdlmat.content_hash(rgba.tobytes(), w, h)
         has_emis = float(emis.max()) > 0.05
+        if has_emis:   # without emission the map is unused (gain 0, flat height): the renderer's neutral stand-in is used
+            maps[gdlmat.MAP_HE] = (gdlmat.FMT_BC5, gdlmat.pack_bc5_chain(np.full_like(rough, 0.5), emis, levels))
         if all(e.hash != hsh for e in entries): entries.append(gdlmat.Entry(hsh, w, h, levels, maps, cls=0, profile=0, normal_strength=1.0, height_scale=0.0,
                                     emissive_gain=cfg['emissive_gain'] if has_emis else 0.0, rough_bias=0.0,
                                     rt_emission=cfg['rt_emission'] if has_emis else 0.0))

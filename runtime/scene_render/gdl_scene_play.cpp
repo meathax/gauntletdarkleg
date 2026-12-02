@@ -112,6 +112,7 @@ int main(int argc, char** argv) {
         else if (a == "--aspect") { const std::string v = next(); float x = 4, y = 3; if (std::sscanf(v.c_str(), "%f:%f", &x, &y) != 2 || y <= 0) { std::fprintf(stderr, "bad --aspect\n"); return 1; } ro.aspect = x / y; }
         else if (a == "--msaa") ro.msaa = static_cast<unsigned>(std::atoi(next().c_str()));
         else if (a == "--aniso") ro.aniso = static_cast<unsigned>(std::atoi(next().c_str()));
+        else if (a == "--shader-cache") ro.shader_cache_dir = next();   // [art-light] as gdl_scene_render: compiled scene shaders kept here
         else if (a == "--wide-cull") wide_cull = true;
         else if (a == "--fill-band") { ro.fill_hud_band = true; dopt.fill_hud_band = true; }   // scene beside the 4:3 HUD band (live default)
         else if (a == "--margin") dopt.cull_margin = std::strtof(next().c_str(), nullptr);
@@ -133,6 +134,7 @@ int main(int argc, char** argv) {
         else if (a == "--shadow-lights") ro.rt_shadow_lights = std::atoi(next().c_str());
         else if (a == "--rt-vol") { const std::string t = next(); ro.rt_volumetrics = t == "low" || t == "1" ? 1 : t == "medium" || t == "2" ? 2 : t == "high" || t == "3" ? 3 : 0; }
         else if (a == "--contact") { const std::string t = next(); ro.contact_shadows = t == "low" || t == "1" ? 1 : t == "high" || t == "2" ? 2 : 0; }
+        else if (a == "--living-fog") { const std::string t = next(); ro.living_fog = t == "standard" || t == "1" ? 1 : t == "high" || t == "2" ? 2 : 0; }
         else if (a == "--rt-world") { world_mode = rt_world_parse(next().c_str()); if (world_mode < 0) { std::fprintf(stderr, "bad --rt-world\n"); return 1; } }
         else if (a == "--rt-world-stream") world_stream = true;
         else if (a == "--rt-trace") trace_path = next();      // CSV per displayed frame: time, instances, world instances, built, churn, cost
@@ -499,9 +501,13 @@ int main(int argc, char** argv) {
             if (ro.gpu_fx || ro.decals)
                 std::printf("  gpu effects (gpu_fx %u, decals %u): particle pass GPU ms mean %.3f / 99th %.3f, decal pass mean %.3f / 99th %.3f; last frame: %u spawn groups, %u new particles, %u decals\n",
                             ro.gpu_fx, ro.decals, fx_p.mean(), fx_p.pct(0.99), fx_d.mean(), fx_d.pct(0.99), renderer->stats().fx_groups, renderer->stats().fx_spawned, renderer->stats().fx_decals);
-            if (ro.rt_volumetrics > 0 || ro.contact_shadows > 0)
-                std::printf("  volumetric fog %d / contact shadows %d: GPU ms mean / 99th: froxel volume %.3f / %.3f, contact rays + filter %.3f / %.3f, apply pass %.3f / %.3f\n",
-                            ro.rt_volumetrics, ro.contact_shadows, vol_ms.mean(), vol_ms.pct(0.99), con_ms.mean(), con_ms.pct(0.99), app_ms.mean(), app_ms.pct(0.99));
+            if (ro.rt_volumetrics > 0 || ro.contact_shadows > 0 || ro.living_fog > 0)
+                std::printf("  volumetric fog %d / contact shadows %d / living fog %d: GPU ms mean / 99th: froxel volume %.3f / %.3f, contact rays + filter %.3f / %.3f, apply pass %.3f / %.3f\n"
+                            "    medians (a shared GPU inflates the means): froxel volume %.3f, contact %.3f, apply pass %.3f\n",
+                            ro.rt_volumetrics, ro.contact_shadows, ro.living_fog, vol_ms.mean(), vol_ms.pct(0.99), con_ms.mean(), con_ms.pct(0.99), app_ms.mean(), app_ms.pct(0.99),
+                            vol_ms.pct(0.5), con_ms.pct(0.5), app_ms.pct(0.5));
+            if (ro.living_fog > 0)      // the fastest tenth: closest to the cost of the passes when another process shares the GPU
+                std::printf("    fastest 10 percent: froxel volume %.3f, apply pass %.3f\n", vol_ms.pct(0.1), app_ms.pct(0.1));
             if (ups)
                 std::printf("  upscaler %s %ux%u -> %ux%u: GPU ms mean %.3f, 99th %.3f; Ray Reconstruction on %llu frames\n", ups->description().c_str(),
                             ro.width, ro.height, up_w, up_h, up_ms.mean(), up_ms.pct(0.99), static_cast<unsigned long long>(ups->rr_frames()));

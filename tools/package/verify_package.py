@@ -195,9 +195,10 @@ def verify(package, expect_commit=None, runtime=False, local_settings=False, leg
             listed = set()
             for line in (hd_dir / "index.txt").read_text(encoding="ascii").splitlines():
                 key, _, ext = line.partition(" ")
-                if len(key) != 16 or ext not in ("jpg", "png", "webp"):
+                ext, _, alias = ext.partition("@")      # "KEY EXT@OTHER": KEY uses OTHER's identical image file
+                if len(key) != 16 or ext not in ("jpg", "png", "webp") or (alias and len(alias) != 16):
                     problems.append(f"hd_textures/index.txt has a bad line: {line!r}"); continue
-                listed.add(f"{key}.{ext}")
+                listed.add(f"{alias or key}.{ext}")
             images = {n.split("/", 1)[1] for n in hd_names if n.endswith((".jpg", ".png", ".webp"))}
             if images != listed:
                 problems.append(f"hd_textures: index.txt and image files differ ({len(images ^ listed)} entries)")
@@ -216,9 +217,10 @@ def verify(package, expect_commit=None, runtime=False, local_settings=False, leg
                 if not line.strip():
                     continue
                 key, _, ext = line.partition(" ")
-                if len(key) != 16 or ext not in ("png", "webp"):
+                ext, _, alias = ext.partition("@")      # "KEY EXT@OTHER": KEY uses OTHER's identical image file
+                if len(key) != 16 or ext not in ("png", "webp") or (alias and len(alias) != 16):
                     problems.append(f"hd_hud/index.txt has a bad line: {line!r}"); continue
-                listed.add(f"{key}.{ext}")
+                listed.add(f"{alias or key}.{ext}")
             images = {n.split("/", 1)[1] for n in hud_names if n.endswith((".png", ".webp"))}
             if images != listed:
                 problems.append(f"hd_hud: index.txt and image files differ ({len(images ^ listed)} entries)")

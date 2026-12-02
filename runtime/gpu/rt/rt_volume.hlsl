@@ -47,7 +47,7 @@ cbuffer VolFrame : register(b0) {
     float4 misc;         // dynamic light count, history valid (bit 0 volume, bit 1 contact), rays per froxel, debug view
     float4 contact;      // contact level (0 off, 1 low, 2 high), shadow length, occlusion length, strength
     float4 cstr;         // strengths: shadow on world, shadow on characters/props, occlusion on world, occlusion on characters/props
-    float4 ext;          // reference view depth of the scene (median object depth), -, -, -
+    float4 ext;          // reference view depth of the scene (median object depth), screen-space ambient occlusion reach (units), -, -
     float4 c2p0, c2p1, c2p2;     // current view -> previous view, 3 rows (xyz | translation)
     float4 v2w0, v2w1, v2w2;     // current view -> world, 3 rows (xyz | translation)
     uint4 srv0;          // heap SRV indices: depth, gbuffer, albedo, motion
@@ -589,41 +589,92 @@ CompOut PSContactSS(float4 pos : SV_Position) {
     const float thickness = max(scale * 0.5, p.z * 0.03);
     float n0 = ign(float2(px), 0.0);                       // fixed per pixel: stable in motion
     float3 o3 = p + n * max(p.z * 0.003, scale * 0.015);
-    const uint steps = contact.x > 1.5 ? 12u : 6u;
-    // contact shadow towards the key light
+    // Contact shadow towards the key light. The march is the same for every pixel (no per-pixel start offset: a hard hit
+    // behind a jittered start stippled every shadow edge) and steps about 1.5 target pixels at a time, so thin occluders
+    // are not straddled (wider steps hatched the floor beside them); a hit counts by how deep the point lies behind the
+    // surface and less the further along the ray it is, so the edge is a ramp.
     float shadow = 1.0;
     if (dot(n, light_dir.xyz) > -0.1) {
-        for (uint i = 0; i < steps; ++i) {
-            float t = (i + n0) / steps;
-            float3 sp = o3 + light_dir.xyz * (contact.y * t * t * 0.9 + contact.y * 0.04);
+        // the depth is read at whole pixels: on a surface seen at a slant that is up to a pixel's worth of depth off the
+        // ray's own position, which hatched sloped floors with self-shadow; the bias carries that slope
+        const float base = max(p.z * 0.004, scale * 0.02);
+        const float bias = base + (abs(dx.z) + abs(dy.z)) * 1.25;
+        const float2 ray_a = project_to(o3 + light_dir.xyz * (contact.y * 0.04), viewp), ray_b = project_to(o3 + light_dir.xyz * (contact.y * 0.94), viewp);
+        const uint steps = (uint)clamp(ceil(length(ray_b - ray_a) / 1.5), 6.0, contact.x > 1.5 ? 48.0 : 24.0);
+        float before = 1e9;                              // how far behind the scene the previous point lay (none yet)
+        bool inside = false;                             // the ray went through a surface and has not come out
+        for (uint i = 0; i < steps && shadow > 0.02; ++i) {
+            float t = (i + 0.5) / steps;
+            float3 sp = o3 + light_dir.xyz * (contact.y * t * 0.9 + contact.y * 0.04);
             float2 sq = project_to(sp, viewp);
             int2 q = int2(floor(sq + jit.xy));
             if (any(q < int2(window.xy)) || any(q >= int2(window.zw))) break;
             float sd = dep.Load(int3(q, 0));
-            if (sd <= 0.0) continue;
+            if (sd <= 0.0) { before = -1e9; inside = false; continue; }
             float bz = screen.z / sd;
             float diff = sp.z - bz;
-            if (diff > max(sp.z * 0.004, scale * 0.02) && diff < thickness) { shadow = 0.0; break; }
+            float hit = smoothstep(bias, bias + base * 3.0, diff) * (1.0 - smoothstep(thickness * 0.6, thickness, diff));
+            // a steep face (the side of a wall) takes the ray from in front to deeper than the thickness within one step:
+            // the window above then caught it only on some pixels (streaks with the period of the step); a ray that was in
+            // front one step ago and is behind now went through a surface, and stays inside it until it is in front again
+            // (the step of the crossing itself may lie only just behind: the ramp alone left single lighter pixels)
+            if (diff <= bias) inside = false;
+            else if (before <= bias) inside = true;
+            if (inside) hit = max(hit, smoothstep(bias, bias + base * 3.0, diff));
+            before = diff;
+            shadow = min(shadow, 1.0 - hit * (1.0 - 0.6 * t * t));
         }
     }
-    // short-range occlusion: a few hemisphere taps
+    // Ambient occlusion from the horizons round the pixel (GTAO, Jimenez et al. 2016): in each slice of the view the highest
+    // surface within the reach on either side bounds the arc of sky a surface facing n still sees; the cosine-weighted arc
+    // is integrated in closed form. Open ground comes out at exactly 1 (the horizons start on the surface's own plane).
     float occ = 0.0;
-    const uint taps = contact.x > 1.5 ? 8u : 4u;
-    for (uint k = 0; k < taps; ++k) {
-        float u1 = frac(n0 + (k + 0.5) / taps), u2 = frac(n0 * 7.0 + k * 0.618034);
-        float3 dr = cosine_dir(n, u1, u2);
-        float r = contact.z * (0.25 + 0.75 * frac(u2 * 3.0 + k * 0.37));
-        float3 sp = o3 + dr * r;
-        float2 sq = project_to(sp, viewp);
-        int2 q = int2(floor(sq + jit.xy));
-        if (any(q < int2(window.xy)) || any(q >= int2(window.zw))) continue;
-        float sd = dep.Load(int3(q, 0));
-        if (sd <= 0.0) continue;
-        float bz = screen.z / sd;
-        float diff = sp.z - bz;
-        if (diff > max(sp.z * 0.004, scale * 0.02) && diff < thickness) occ += (1.0 - r / contact.z) * 1.4;
+    const float reach = max(ext.y, 0.5);
+    const float reach_px = min(reach * viewp.x / p.z * rtsize.x / screen.x, rtsize.y * 0.12);
+    if (reach_px > 2.0) {
+        const uint slices = contact.x > 1.5 ? 6u : 3u;
+        const uint hsteps = contact.x > 1.5 ? 4u : 3u;
+        const float3 V = normalize(-p);
+        const float n1 = ign(float2(px) + 17.0, 0.0);
+        float vis = 0.0;
+        for (uint sl = 0; sl < slices; ++sl) {
+            const float phi = (sl + n0) / slices * PI;
+            const float2 om = float2(cos(phi), sin(phi));                    // target pixels (y down)
+            const float3 d3 = float3(om.x, -om.y, 0.0);                     // the same direction in view space (y up)
+            const float3 ortho = d3 - V * dot(d3, V);
+            const float3 axis = normalize(cross(d3, V));
+            const float3 pn = n - axis * dot(n, axis);
+            const float pnl = max(length(pn), 1e-4);
+            const float cn = saturate(dot(pn, V) / pnl);
+            const float na = (dot(ortho, pn) >= 0.0 ? 1.0 : -1.0) * acos(cn);
+            const float low0 = cos(na + 0.5 * PI), low1 = cos(na - 0.5 * PI);
+            float hc0 = low0, hc1 = low1;
+            for (uint st = 0; st < hsteps; ++st) {
+                float t = (st + frac(n1 + sl * 0.618034)) / hsteps;
+                t = t * t;                                                   // denser near the pixel
+                const float2 off = om * max(reach_px * t, 1.5);
+                for (int side = 0; side < 2; ++side) {
+                    const int2 q = int2(floor(pos.xy + (side == 0 ? off : -off)));
+                    if (any(q < int2(window.xy)) || any(q >= int2(window.zw))) continue;
+                    const float sd = dep.Load(int3(q, 0));
+                    if (sd <= 0.0) continue;                                 // open sky: no horizon
+                    const float3 dv = view_pos(q, sd) - p;
+                    const float dl = length(dv);
+                    const float w = saturate((reach - dl) / (reach * 0.6));  // fades out towards the reach
+                    const float hc = dot(dv / max(dl, 1e-4), V);
+                    if (side == 0) hc0 = max(hc0, lerp(low0, hc, w));
+                    else hc1 = max(hc1, lerp(low1, hc, w));
+                }
+            }
+            const float h0 = na + clamp(-acos(clamp(hc1, -1.0, 1.0)) - na, -0.5 * PI, 0.5 * PI);
+            const float h1 = na + clamp(acos(clamp(hc0, -1.0, 1.0)) - na, -0.5 * PI, 0.5 * PI);
+            const float sn = sin(na);
+            vis += pnl * ((cn + 2.0 * h0 * sn - cos(2.0 * h0 - na)) + (cn + 2.0 * h1 * sn - cos(2.0 * h1 - na))) * 0.25;
+        }
+        occ = saturate(1.0 - vis / slices);
+        occ = saturate((occ - 0.04) * 1.6);                 // depth-normal noise floor out, creases kept
+        if (fogc.w > 0.5) occ *= 1.0 - saturate(fog_f(p.z));   // nothing to occlude inside the authored fog
     }
-    occ = saturate(occ / taps);
     float cf = lerp(1.0, shadow, cstr.y * contact.w) * (1.0 - cstr.w * contact.w * occ);
     cf = max(cf, 0.55);
     o.mul = float4(cf, cf, cf, 1);

@@ -33,6 +33,11 @@ public:
     virtual ~DeviceProvider()=default;
     // Before the first DXGI or D3D12 call of the process (streamline::init).
     virtual void startup() {}
+    // The shared context's device and queue exist (a deferred Streamline start begins here).
+    virtual void device_created(ID3D12Device*) {}
+    // Changes when swap_chain_kind() may have changed without a settings change (Streamline came up in the
+    // background): the presenter then recreates the swap chain at its next frame.
+    virtual uint32_t state_generation() {return 0;}
     virtual HRESULT create_factory(UINT flags,REFIID riid,void** factory) {return CreateDXGIFactory2(flags,riid,factory);}
     virtual HRESULT create_device(IUnknown* adapter,D3D_FEATURE_LEVEL level,REFIID riid,void** device) {return D3D12CreateDevice(adapter,level,riid,device);}
     // The kind actually wanted for the next swap chain (settings: frame generation off/DLSS/FSR).
@@ -92,6 +97,8 @@ struct GpuContext {
 };
 // Created on first use (any thread); lives until the process ends. Throws std::runtime_error.
 GpuContext& shared_context();
+// Makes the shared context on a worker thread (start-up overlap); call after the device provider is installed.
+void prewarm_shared_context();
 // A private device on the WARP adapter for the offline tool (never shared).
 GpuContext create_private_context(bool warp);
 

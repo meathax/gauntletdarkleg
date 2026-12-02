@@ -1700,6 +1700,7 @@ uint8_t gdl_cheat_unlock_characters=0;
 uint8_t gdl_code_characters=0;
 }
 static gdl::cheats::TurboLatch g_cheat_turbo; // simulation thread only
+static int g_code_name_pending=-1;            // simulation thread: code character whose name the next TextDraw shows
 // Code characters (runtime/code_characters.h). `clamp`: the cursor clamp (before the cheat's wrap); otherwise the
 // Turbo tests (after the cheat's latch) and PlayerLoad's model load.
 static void code_characters_step(gdl::Machine &m,recomp_context *ctx,uint32_t pc,uint32_t raw,bool clamp) {
@@ -1731,6 +1732,52 @@ static void code_characters_step(gdl::Machine &m,recomp_context *ctx,uint32_t pc
         ctx->r3=C::turbo(st,p,ctx->r3);
     }
     else if(raw==C::kAndiV0Turbo&&C::same_site(pc,C::kTurboTestB))ctx->r2=C::turbo(st,int(uint32_t(ctx->r19)),ctx->r2);
+    else if(raw==C::kJalDrawStringText&&C::same_site(pc,C::kStatsNameCall)) {
+        // the select panel's class name: s0 = player, v0 = the record's character (also the line argument)
+        g_code_name_pending=-1;
+        const int p=int(uint32_t(ctx->r16));
+        if(!C::enabled(gdl_code_characters,p))return;
+        const int k=C::name_code(st,p,int32_t(uint32_t(ctx->r2)),bases());
+        if(k>=0)g_code_name_pending=k;
+    }
+    else if(raw==C::kLwRaStats&&C::same_site(pc,C::kStatsNameReturn))g_code_name_pending=-1;
+    else if(raw==C::kJalTextDraw&&C::same_site(pc,C::kDrawStringTextDraw)&&g_code_name_pending>=0) {
+        const int k=g_code_name_pending;
+        g_code_name_pending=-1;
+        auto in_ram=[&](uint32_t a,uint32_t n){const size_t o=a&0x1FFFFFFFu;return o+n<=m.ram.size()?m.ram.data()+o:nullptr;};
+        char dir[17]={};
+        if(const uint8_t *d=in_ram(C::kPassportModels+uint32_t(k)*C::kModelStride+0x10u,16))std::memcpy(dir,d,16);
+        // widths as MBTextWidth measures them at scale 1 (glyph template width, the font's space for a blank glyph)
+        const uint32_t font=read32(C::kFonts+C::kPanelFont*4u),glyphs=read32(font+4u);
+        const int32_t count=int32_t(read32(font+8u)),space=int32_t(read32(C::kFontSpace+C::kPanelFont*4u));
+        auto width=[&](const char *s){
+            int w=0;
+            for(;*s;++s){
+                const int ch=uint8_t(*s);
+                if(ch>=count)continue;
+                const uint8_t *g=in_ram(glyphs+uint32_t(ch)*40u+0x0Cu,2);
+                int16_t gw=0;if(g)std::memcpy(&gw,g,2);
+                w+=gw?gw:(ch==0x20?space:0);
+            }
+            return w;
+        };
+        // the limit: the widest stock class name of message 4 (SORCERESS), which the panel was laid out for
+        int limit=0;
+        {
+            const uint32_t msg=read32(C::kTextMessages)+C::kClassNameMessage*0x14u,offs=read32(C::kTextOffsets),text=read32(C::kTextData);
+            const int32_t lines=int32_t(read32(msg)),first=int32_t(read32(msg+4u));
+            for(int32_t i=0;i<lines&&i<16;++i){
+                const uint8_t *s=in_ram(text+read32(offs+uint32_t(first+i)*4u),C::kTextPrintBufSize);
+                if(!s)continue;
+                char line[C::kTextPrintBufSize+1]={};
+                std::memcpy(line,s,C::kTextPrintBufSize);
+                limit=std::max(limit,width(line));
+            }
+        }
+        const char *name=C::fit_hud_name(dir,width,limit>0?limit:INT32_MAX);
+        uint8_t *buf=in_ram(C::kTextPrintBuf,C::kTextPrintBufSize);
+        if(name&&buf){const size_t n=std::min<size_t>(std::strlen(name),C::kTextPrintBufSize-1);std::memcpy(buf,name,n);buf[n]=0;}
+    }
     else if(raw==C::kLwA3RecD0&&C::same_site(pc,C::kPlayerLoadModel)) {
         const uint32_t rec=uint32_t(ctx->r18);                   // s2 = record, s6 = player index
         const int p=int(uint32_t(ctx->r22));
@@ -1775,7 +1822,7 @@ void gdl_step_predecoded(recomp_context *ctx,uint32_t pc,uint32_t raw,uint32_t m
     if(__builtin_expect(gdl_profile_hooks!=0,0))
         gdl::profile_play::step(ctx,{m.ram.data(),m.ram.size()},pc,raw);
     // Console play: save injection at PlayerUpdate's entry, gold-priced health (runtime/console_play.h).
-    if(__builtin_expect((gdl_console_save_armed|gdl_console_gold_health|gdl_gold_hooks)!=0,0))
+    if(__builtin_expect((gdl_console_save_armed|gdl_console_gold_health)!=0,0))
         gdl::console::step(ctx,{m.ram.data(),m.ram.size()},pc,raw);
     if(!try_quiet_instruction_hook(m,ctx,pc,raw,metadata))
         step_predecoded<false>(ctx,pc,raw,metadata);

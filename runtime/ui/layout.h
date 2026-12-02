@@ -224,6 +224,14 @@ inline bool forced_device(Device &d){
     const std::string s=v;d=s=="keyboard"?Device::Keyboard:s=="playstation"?Device::PlayStation:s=="nintendo"?Device::Nintendo:Device::Xbox;
     return true;
 }
+// The input the player used last, shared by every menu screen: Platform::pump notes each event before any screen
+// sees it, so a screen opened from another (title -> Achievements, Options, ...) keeps the same device's prompts.
+struct LastInput { bool gamepad=false; menu_theme::Pad pad=menu_theme::Pad::Xbox; };
+inline LastInput &last_input(){static LastInput l;return l;}
+inline void note_keyboard(){last_input().gamepad=false;}
+inline void note_gamepad(menu_theme::Pad pad){last_input().gamepad=true;last_input().pad=pad;}
+inline bool gamepad_last(){Device d=device(last_input().gamepad,last_input().pad);forced_device(d);return d!=Device::Keyboard;}
+inline Device current_device(){Device d=device(last_input().gamepad,last_input().pad);forced_device(d);return d;}
 
 // ---- Shared look: the quiet backdrop, the thin gold rule and the focus bar.
 // The shared backdrop of every full-screen menu: dark smoke over whatever is behind, a warm glow from below and

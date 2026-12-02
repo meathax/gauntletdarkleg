@@ -328,7 +328,9 @@ float4 particle_color(PVs i) {
         float life_fade = smoothstep(0.0, 0.10, t) * pow(1.0 - t, 1.25);
         alpha = body * life_fade * op * soft;
         float3 nrm = normalize(float3(q.x + (n - 0.5) * 0.5, q.y + (fbm(w * 2.3 + 5.0) - 0.5) * 0.5, -sqrt(1.0 - r2)));
+        // smoke is never a light source: cap its lighting so a nearby flame / lamp cannot blow a puff out to a white cloud
         float3 L = lighting(i.vp.xyz, nrm, 0.55, i.c.w);
+        L = L * (1.1 / max(1.1, max(L.r, max(L.g, L.b))));
         float3 albedo = i.b.rgb * (0.65 + 0.35 * (1.0 - body));
         col = albedo * L * alpha;
         col = lerp(col, fogc.rgb * alpha, fog);

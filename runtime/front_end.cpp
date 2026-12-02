@@ -253,6 +253,7 @@ std::vector<FrontEnd::Item> FrontEnd::items() const {
         list.push_back({FrontEndAction::LoadGame,"Load Game",""});
         list.push_back({FrontEndAction::Multiplayer,"Multiplayer",""});
         list.push_back({FrontEndAction::QuickJoin,"Quick Join","",quick_join_ready()});
+        list.push_back({FrontEndAction::HallOfHeroes,"Hall of Heroes",""});
         list.push_back({FrontEndAction::Achievements,"Achievements",""});
         list.push_back({FrontEndAction::Options,"Options",""});
         list.push_back({FrontEndAction::Exit,"Exit",""});
@@ -318,6 +319,22 @@ bool FrontEnd::join_keyboard(int player){
     if(result.slot<0)return false;
     if(result.fresh){play(UiSound(int(UiSound::Join1)+result.slot));begin_start();}
     return true;
+}
+void FrontEnd::hold_start(bool on){
+    const double now=now_seconds();
+    if(on){
+        status_.clear();
+        if(starting_)return;
+        starting_=true;
+        curtain_.start(curtain_.value(now),1.0f,now,kStartBlack*slowmo());
+        start_picture_state_=gpu::picture::state.load(std::memory_order_relaxed);await_picture_=false;
+        return;
+    }
+    if(starting_&&!join_.any_claimed()){
+        starting_=false;
+        curtain_.start(curtain_.value(now),0.0f,now,kLift*slowmo());
+        enter_at_=now;
+    }
 }
 void FrontEnd::update_join(int joining,uint32_t status){join_.update(joining,status,now_seconds());}
 void FrontEnd::release_join(int player){
@@ -537,7 +554,10 @@ void FrontEnd::draw_screen(FrontEndScreen which,float ui_scale,float fade,float 
             y+=std::round(26*s);
         }
         // ---- The choices: one column, the game's lettering, gold under the cursor.
-        const float item_px=std::round(33*s),item_h=std::round(52*s),text_x=left+std::round(40*s);
+        const float list_top=y;
+        const float base_h=std::round(52*s),avail_h=std::max(1.0f,f.footer.Min.y-list_top-std::round(12*s));
+        const float item_h=entries.empty()?base_h:std::min(base_h,std::floor(avail_h/float(entries.size())));
+        const float item_px=std::round(33.0f*s*std::min(1.0f,item_h/std::max(1.0f,base_h))),text_x=left+std::round(40*s);
         const float hero_px=ui::size::kLead;
         // The focus band is as wide as the longest choice plus room for the gem, the same on every row.
         float widest=0;
@@ -547,7 +567,6 @@ void FrontEnd::draw_screen(FrontEndScreen which,float ui_scale,float fade,float 
             widest=std::max(widest,w);
         }
         const float band_w=std::min(col_w,text_x-left+widest+std::round(56*s));
-        const float list_top=y;
         if(interactive){
             highlight_+=(float(cursor_)-highlight_)*std::min(1.0f,ImGui::GetIO().DeltaTime*16.0f);
             if(std::fabs(highlight_-float(cursor_))<0.01f)highlight_=float(cursor_);
@@ -607,7 +626,7 @@ void FrontEnd::draw_screen(FrontEndScreen which,float ui_scale,float fade,float 
         }
         if(!status_.empty())L::text(list,"body","detail",ImVec2(text_x,list_top+list_h+std::round(8*s)),status_,ui::Font::Regular,ui::size::kBody,alpha(c.secondary,1.0f),col_w-(text_x-left));
         // ---- Prompts: bottom left, under the column.
-        L::Device d=gamepad_last_?(pad_style_==1?L::Device::PlayStation:pad_style_==2?L::Device::Nintendo:L::Device::Xbox):L::Device::Keyboard;
+        L::Device d=L::current_device();
         L::forced_device(d);
         const std::vector<L::Prompt> prompts{{theme::Prompt::Confirm,-1,"Enter",nullptr,"Select"},{theme::Prompt::Back,-1,"Esc",nullptr,"Exit"}};
         const float ph=std::round(22*s);
@@ -720,8 +739,6 @@ void FrontEnd::draw_screen(FrontEndScreen which,float ui_scale,float fade,float 
         L::text(list,"body","detail",ImVec2(cx-std::min(e.x,body.GetWidth())*0.5f,y),line,ui::Font::Regular,ui::size::kBody,alpha(c.secondary,in),body.GetWidth());
         y+=e.y+std::round(8*s);
     }
-    // The pausing player's gold progress (set by the platform, ui/gold_hud.h), under the choices.
-    if(!title&&pause_extra_)y+=pause_extra_(list,ImVec2(cx,y+std::round(10*s)),body.GetWidth(),s,player_);
     // ---- Exit to Menu asks first (it ends the game in progress).
     if(confirm){
         const float pw=std::min(body.GetWidth(),std::round(560*s)),ph=std::round(170*s);
@@ -746,7 +763,7 @@ void FrontEnd::draw_screen(FrontEndScreen which,float ui_scale,float fade,float 
         }
     }
     // ---- Prompts in the footer, centred.
-    L::Device d=gamepad_last_?(pad_style_==1?L::Device::PlayStation:pad_style_==2?L::Device::Nintendo:L::Device::Xbox):L::Device::Keyboard;
+    L::Device d=L::current_device();
     L::forced_device(d);
     std::vector<L::Prompt> prompts{
         {theme::Prompt::Confirm,-1,"Enter",nullptr,"Select"},
@@ -826,6 +843,12 @@ void FrontEnd::draw(float ui_scale){
     ImDrawList *bg=ImGui::GetBackgroundDrawList(),*fg=ImGui::GetForegroundDrawList();
     const float curtain=hold_black_?1.0f:std::clamp(curtain_.value(clock),0.0f,1.0f);
     const float idle=visible_*visible_*(3.0f-2.0f*visible_);
+    // Attract fly-overs (runtime/attract_director.h): their dips through black cover only the game picture. Drawn
+    // first, so the title's shading, embers, logo and choices stay fully lit over it through every change of fly-over.
+    if(title&&active()){
+        const float dip=std::clamp(attract_curtain().value(),0.0f,1.0f);
+        if(dip>0.0f)bg->AddRectFilled(ImVec2(0,0),display,IM_COL32(0,0,0,int(255.0f*dip+0.5f)));
+    }
     if(active()){
         const float enter=ease_out(float((clock-enter_at_)/(kEnter*slowmo())));
         const float rise=std::round((1.0f-enter)*(title?16.0f:12.0f)*s);
@@ -840,11 +863,6 @@ void FrontEnd::draw(float ui_scale){
     }else if(leaving_!=FrontEndScreen::None){
         const float t=float(std::clamp((clock-left_at_)/((leaving_starting_?kLift:kLeave)*slowmo()),0.0,1.0));
         if(!leaving_starting_)draw_screen(leaving_,ui_scale,1.0f-smooth(t),std::round(smooth(t)*8.0f*s),false);
-    }
-    // Attract fly-overs (runtime/attract_director.h): their dips through black, under the title menu.
-    if(title&&active()){
-        const float dip=std::clamp(attract_curtain().value(),0.0f,1.0f);
-        if(dip>0.0f)bg->AddRectFilled(ImVec2(0,0),display,IM_COL32(0,0,0,int(255.0f*dip+0.5f)));
     }
     // Black over the picture: under the slots while a join starts, over everything for Exit to Menu.
     if(curtain>0.0f){

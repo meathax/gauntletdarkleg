@@ -180,6 +180,15 @@ struct PcSettings {
     std::string transparent_surfaces="original"; // original|enhanced
     std::string environment_lighting="off"; // off|low|high
     std::string sky_quality="off";         // off|enhanced|ultra (docs/NEXTGEN_OPTIONS_sky.md; scene renderer only)
+    // Dark world (docs/DARK_WORLD_PLAN.md): lighting mood, traced specular, auto exposure, light sources.
+    std::string lighting_mood="arcade";    // arcade|moody|dark (docs/NEXTGEN_OPTIONS_relight.md)
+    std::string rt_specular="off";         // off|on (needs ray-traced lighting)
+    std::string auto_exposure="off";       // off|on (docs/NEXTGEN_OPTIONS_exposure.md)
+    std::string baked_light_sources="off"; // off|on (docs/NEXTGEN_OPTIONS_lights.md; needs ray-traced lighting)
+    std::string hero_light="off";          // off|soft|strong
+    std::string living_flames="off";       // off|on
+    std::string surface_weathering="off";  // off|low|high (docs/NEXTGEN_OPTIONS_weathering.md)
+    std::string living_fog="off";          // off|standard|high (docs/NEXTGEN_OPTIONS_fog.md; with or without ray tracing)
     std::string geometry_detail="original"; // original|smoothed|enhanced
     // Per-texel skin / metal / cloth / hair / leather / gem shading of heroes, enemies and bosses (docs/NEXTGEN_OPTIONS_characters.md).
     std::string character_shading="off";   // off|enhanced|ultra
@@ -240,7 +249,7 @@ struct PcSettings {
     // Play style (docs/console_play.md): home-game rules instead of the coin-op ones.
     bool console_saves=true;        // save heroes at quit, at pause and every minute in a level (the game's own commit)
     bool free_play=true;            // no coins: the I/O ASIC free-play bit is held set
-    float health_gold_cost=0.2f;    // gold per health point bought in free play (0: health is free, the arcade's free play); 500 health = 100 gold
+    float health_gold_cost=0.25f;   // gold per health point bought in free play (0: health is free, the arcade's free play); half the former 0.5
     bool continue_countdown=false;  // off: the continue offer waits (Fight still counts it down to give up)
     // The 26 secret code characters (passport codes such as ICE/600) can be chosen by any player on the character select
     // screen, past the end of the row, like a normal hero (runtime/code_characters.h); off: only the arcade's code entry.

@@ -7,6 +7,10 @@
 #include "../gpu/rt/rt_guides.h"
 
 #include <atomic>
+#include <chrono>
+#include <cstdlib>
+#include <mutex>
+#include <thread>
 #include <cstdio>
 #include <cmath>
 #include <cstring>
@@ -251,6 +255,7 @@ struct PresenterStage::Impl {
     std::unique_ptr<Upscaler> up;       // the configured technique, or the copy when it could not be created
     std::unique_ptr<Upscaler> copy;     // for frames whose temporal inputs are not valid
     bool upIsCopy = false;
+    uint32_t slGenerationSeen = 0;     // streamline::generation() when the upscaler was last (re)made
     ID3D12Fence* fence = nullptr;       // to wait for frames in flight before an SDK context or the output is replaced
     HANDLE fenceEvent = nullptr;
     uint64_t fenceValue = 0;
@@ -323,6 +328,12 @@ struct PresenterStage::Impl {
     // Upscaler for this output size; renderW / renderH 0 = the SDK's size for the configured quality.
     void ensure(uint32_t outW, uint32_t outH, uint32_t renderW, uint32_t renderH) {
         applyConfig();
+        // DLSS asked for while Streamline was still starting (deferred start): the copy stood in; try again now.
+        const uint32_t slGeneration = streamline::generation();
+        if (slGeneration != slGenerationSeen) {
+            slGenerationSeen = slGeneration;
+            if (up && upIsCopy && current.technique == Technique::Dlss) { waitIdle(); up.reset(); }
+        }
         if (up && (up->outputWidth() != outW || up->outputHeight() != outH)) {
             waitIdle();
             if (up->resize(upIsCopy ? renderW : 0, upIsCopy ? renderH : 0, outW, outH)) { needReset = true; ++st.recreations; }
@@ -409,7 +420,18 @@ RenderRequest PresenterStage::render_request(uint32_t regionW, uint32_t regionH)
     r.width = regionW; r.height = regionH;
     if (!regionW || !regionH) return r;
     m.ensure(regionW, regionH, 0, 0);
-    if (m.upIsCopy || !m.up) return r;              // copy: render the region itself, no jitter
+    if (m.upIsCopy || !m.up) {
+        // DLAA asked for while Streamline is still starting (deferred start): the copy stands in for about three
+        // seconds. The request is already DLAA's (the region, jittered): a change of jitter makes the scene source
+        // build its renderer again, 0.8 s with the picture held, when DLSS arrived (2026-12-02). The other DLSS
+        // qualities get their render size from the SDK and still change once.
+        if (m.current.technique == Technique::Dlss && m.current.quality == Quality::NativeAA && streamline::startPending()) {
+            r.jitter = true;
+            r.jitter_phases = static_cast<uint32_t>(jitterPhaseCount(r.width, regionW));
+            r.mip_bias = recommendedMipBias(r.width, regionW);
+        }
+        return r;              // copy: render the region itself, no jitter
+    }
     r.width = m.up->renderWidth();
     r.height = m.up->renderHeight();
     r.jitter = true;
@@ -658,9 +680,11 @@ bool PresenterStage::last_frame(FrameData& frame, GpuImage& inputs, uint64_t& fr
 // ------------------------------------------------------------------ PresenterDeviceProvider
 
 struct PresenterDeviceProvider::Impl {
-    bool useStreamline = true, loadFrameGeneration = true;
-    bool slActive = false;
+    bool useStreamline = true, loadFrameGeneration = true, deferred = false, loadReflex = false;
+    std::atomic<bool> slActive{false};
+    mutable std::mutex errorMutex;      // slError: written by the background start, read by the presenter / UI
     std::string slError;
+    std::thread starter;                // deferred start: slInit + slSetD3DDevice
     std::atomic<PresenterStage*> stage{nullptr};
     std::atomic<int> mode{static_cast<int>(FrameGeneration::Off)};
     std::atomic<bool> allowed{true};
@@ -682,14 +706,17 @@ struct PresenterDeviceProvider::Impl {
 };
 
 PresenterDeviceProvider::PresenterDeviceProvider() : impl_(std::make_unique<Impl>()) {}
-PresenterDeviceProvider::~PresenterDeviceProvider() = default;
+PresenterDeviceProvider::~PresenterDeviceProvider() { if (impl_->starter.joinable()) impl_->starter.join(); }
 
-void PresenterDeviceProvider::configure(bool useStreamline, bool loadFrameGeneration) {
+void PresenterDeviceProvider::configure(bool useStreamline, bool loadFrameGeneration, bool deferred, bool loadReflex) {
     impl_->useStreamline = useStreamline;
-    impl_->loadFrameGeneration = loadFrameGeneration;
+    impl_->loadFrameGeneration = loadFrameGeneration && !deferred;
+    impl_->deferred = useStreamline && deferred;
+    impl_->loadReflex = loadReflex;
 }
-bool PresenterDeviceProvider::streamline_active() const { return impl_->slActive; }
-const std::string& PresenterDeviceProvider::streamline_error() const { return impl_->slError; }
+bool PresenterDeviceProvider::streamline_active() const { return impl_->slActive.load(); }
+std::string PresenterDeviceProvider::streamline_error() const { std::lock_guard lock(impl_->errorMutex); return impl_->slError; }
+uint32_t PresenterDeviceProvider::state_generation() { return streamline::generation(); }
 void PresenterDeviceProvider::set_stage(PresenterStage* stage) { impl_->stage.store(stage); }
 void PresenterDeviceProvider::set_frame_generation(FrameGeneration mode) { impl_->mode.store(static_cast<int>(mode)); }
 FrameGeneration PresenterDeviceProvider::frame_generation() const { return static_cast<FrameGeneration>(impl_->mode.load()); }
@@ -697,10 +724,37 @@ void PresenterDeviceProvider::set_frame_generation_allowed(bool allowed) { impl_
 
 void PresenterDeviceProvider::startup() {
     if (!impl_->useStreamline) return;
+    if (impl_->deferred) { streamline::setStartPending(true); std::lock_guard lock(impl_->errorMutex); impl_->slError = "starting in the background"; return; }
     streamline::InitParams p;
     p.frameGeneration = impl_->loadFrameGeneration;
-    impl_->slActive = streamline::init(p, &impl_->slError);
-    if (!impl_->slActive) detail::logMsg(0, "Streamline not started: %s", impl_->slError.c_str());
+    std::string error;
+    impl_->slActive = streamline::init(p, &error);
+    { std::lock_guard lock(impl_->errorMutex); impl_->slError = error; }
+    if (!impl_->slActive) detail::logMsg(0, "Streamline not started: %s", error.c_str());
+}
+
+// Deferred start: NVIDIA's start-up (NVAPI, NGX feature loads, DLSS kernels; 3-4 s on an RTX 50 with driver 621)
+// runs beside the first frames, which are presented through the plain swap chain with the upscale stage's copy.
+void PresenterDeviceProvider::device_created(ID3D12Device* device) {
+    if (!impl_->deferred || impl_->starter.joinable()) return;
+    device->AddRef();
+    impl_->starter = std::thread([this, device] {
+        const auto t0 = std::chrono::steady_clock::now();
+        streamline::InitParams p;
+        p.frameGeneration = false;
+        p.manualHooking = true;
+        p.reflex = impl_->loadReflex;
+        std::string error;
+        const bool ok = streamline::init(p, &error) && streamline::attachDevice(device, &error);
+        device->Release();
+        const long long ms = (long long)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+        { std::lock_guard lock(impl_->errorMutex); impl_->slError = ok ? std::string() : error; }
+        if (ok) impl_->slActive.store(true);
+        streamline::setStartPending(false);
+        if (ok) detail::logMsg(0, "Streamline ready in the background after %lld ms", ms);
+        else detail::logMsg(0, "Streamline not started (background, %lld ms): %s", ms, error.c_str());
+        if (std::getenv("GDL_BOOT_PROBE")) { std::printf("Timing: streamline %s +%lld ms (background)%c", ok ? "ready" : "failed", ms, '\n'); std::fflush(stdout); }
+    });
 }
 
 HRESULT PresenterDeviceProvider::create_factory(UINT flags, REFIID riid, void** factory) { return streamline::createFactory(flags, riid, factory); }
@@ -727,6 +781,17 @@ HRESULT PresenterDeviceProvider::create_swap_chain(IDXGIFactory2* factory, ID3D1
         if (fsrfg::createSwapChain(factory, queue, window, desc, chain, &error)) return S_OK;
         detail::logMsg(2, "FSR frame generation swap chain: %s; using a plain one", error.c_str());
         impl_->kind = impl_->slActive ? gdl::gpu::SwapChainKind::streamline : gdl::gpu::SwapChainKind::plain;
+    }
+    if (impl_->kind == gdl::gpu::SwapChainKind::streamline && impl_->deferred) {
+        IDXGISwapChain1* first = nullptr;
+        HRESULT hr = streamline::createSwapChainManual(factory, queue, window, desc, &first);
+        if (SUCCEEDED(hr)) {
+            hr = first->QueryInterface(__uuidof(IDXGISwapChain4), reinterpret_cast<void**>(chain));
+            first->Release();
+            if (SUCCEEDED(hr)) return hr;
+        }
+        detail::logMsg(2, "Streamline swap chain (manual hooking) failed (0x%08lx); using a plain one", (unsigned long)hr);
+        impl_->kind = gdl::gpu::SwapChainKind::plain;
     }
     return DeviceProvider::create_swap_chain(factory, queue, window, desc, impl_->kind, chain);
 }
@@ -837,6 +902,7 @@ void PresenterDeviceProvider::before_execute(ID3D12GraphicsCommandList* cmd) {
 }
 
 void PresenterDeviceProvider::shutdown() {
+    if (impl_->starter.joinable()) impl_->starter.join();   // a start still running: Streamline must not outlive the device
     swap_chain_releasing();
     streamline::shutdown();
     impl_->slActive = false;

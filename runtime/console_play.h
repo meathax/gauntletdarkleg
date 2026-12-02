@@ -74,8 +74,6 @@ bool free_play(const Ram &ram);
 // ---- Host requests (simulation thread).
 void request_save(unsigned players);      // commit these players at the next PlayerUpdate entry they qualify at
 bool save_busy();                         // a request is waiting or a commit is running
-// Re-reads whether PlayerUpdate's entry is needed (a save, or a queued gold call: gold_rules.h).
-void refresh_armed();
 uint64_t saves_completed();               // commits that returned, since start
 void set_gold_health(bool on,float gold_per_health);
 // Last purchase refused for want of gold: player (-1 none) and the price. Cleared by the call.

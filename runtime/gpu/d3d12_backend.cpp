@@ -226,6 +226,50 @@ public:
 
     bool has_texture(uint64_t hash) override {return textures_.count(hash)!=0;}
 
+    // Texture memory. A committed resource per game texture cost about 0.33 ms each in the display driver (its own
+    // kernel allocation): a level's first frame defines 600-900 of them, 230-270 ms during which the game's first
+    // picture after a restored boot checkpoint (and after any level load) waited (measured 2026-12-02, RTX 4090,
+    // driver 621.40). Textures are now placed in 16 MiB heaps, one after the other; they are never freed one by one
+    // (texture_resources_ only grows), so offsets are not reused. Small textures take 4 KiB placement where the
+    // device allows it, 64 KiB otherwise. A texture that does not fit, or a refusal, falls back to a committed one.
+    // GDL_VOODOO_PLACED_TEXTURES=0: committed resources as before.
+    void create_texture_resource(D3D12_RESOURCE_DESC& d,Com<ID3D12Resource>& texture) {
+        constexpr uint64_t heap_bytes=16u<<20;
+        static const bool placed=[]{const char* v=std::getenv("GDL_VOODOO_PLACED_TEXTURES");return !(v&&v[0]=='0');}();
+        if(placed) {
+            const uint64_t shape=(uint64_t(d.Width)<<24)^(uint64_t(d.Height)<<8)^d.MipLevels;
+            auto found=texture_allocations_.find(shape);
+            if(found==texture_allocations_.end()) {
+                TextureAllocation a;
+                D3D12_RESOURCE_DESC small=d;small.Alignment=D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT;
+                a.info=device_->GetResourceAllocationInfo(0,1,&small);
+                a.small=a.info.SizeInBytes!=UINT64_MAX&&a.info.SizeInBytes&&a.info.Alignment==D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT;
+                if(!a.small)a.info=device_->GetResourceAllocationInfo(0,1,&d);
+                found=texture_allocations_.emplace(shape,a).first;
+            }
+            const TextureAllocation& a=found->second;
+            if(a.info.Alignment&&a.info.SizeInBytes&&a.info.SizeInBytes!=UINT64_MAX&&a.info.SizeInBytes<=heap_bytes/2) {
+                uint64_t offset=(texture_heap_used_+a.info.Alignment-1)&~(a.info.Alignment-1);
+                if(texture_heaps_.empty()||offset+a.info.SizeInBytes>heap_bytes) {
+                    D3D12_HEAP_DESC hd{};
+                    hd.SizeInBytes=heap_bytes;hd.Properties=heap(D3D12_HEAP_TYPE_DEFAULT);
+                    hd.Flags=D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES;
+                    Com<ID3D12Heap> next;
+                    if(SUCCEEDED(device_->CreateHeap(&hd,__uuidof(ID3D12Heap),reinterpret_cast<void**>(next.put())))){texture_heaps_.push_back(std::move(next));offset=0;}
+                    else offset=heap_bytes;   // no heap: committed below
+                }
+                if(!texture_heaps_.empty()&&offset+a.info.SizeInBytes<=heap_bytes) {
+                    D3D12_RESOURCE_DESC pd=d;pd.Alignment=a.small?D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT:0;
+                    if(SUCCEEDED(device_->CreatePlacedResource(texture_heaps_.back().get(),offset,&pd,D3D12_RESOURCE_STATE_COPY_DEST,nullptr,
+                        __uuidof(ID3D12Resource),reinterpret_cast<void**>(texture.put())))){texture_heap_used_=offset+a.info.SizeInBytes;return;}
+                    texture.reset();
+                }
+            }
+        }
+        const auto props=heap(D3D12_HEAP_TYPE_DEFAULT);
+        check(device_->CreateCommittedResource(&props,D3D12_HEAP_FLAG_NONE,&d,D3D12_RESOURCE_STATE_COPY_DEST,nullptr,
+            __uuidof(ID3D12Resource),reinterpret_cast<void**>(texture.put())),"texture");
+    }
     void define_texture(uint64_t hash,DecodedTexture&& t) override {
         if(textures_.count(hash))return;
         if(texture_resources_.size()>=max_textures-5)throw std::runtime_error("D3D12: texture descriptor heap exhausted");
@@ -239,9 +283,7 @@ public:
         const UINT levels=std::min<UINT>(last-first+1,chain);
         d.MipLevels=UINT16(levels);d.Format=color_format;d.SampleDesc.Count=1;
         Com<ID3D12Resource> texture;
-        const auto props=heap(D3D12_HEAP_TYPE_DEFAULT);
-        check(device_->CreateCommittedResource(&props,D3D12_HEAP_FLAG_NONE,&d,D3D12_RESOURCE_STATE_COPY_DEST,nullptr,
-            __uuidof(ID3D12Resource),reinterpret_cast<void**>(texture.put())),"texture");
+        create_texture_resource(d,texture);
         std::vector<D3D12_PLACED_SUBRESOURCE_FOOTPRINT> footprints(levels);
         UINT64 total=0;
         device_->GetCopyableFootprints(&d,0,levels,0,footprints.data(),nullptr,nullptr,&total);
@@ -889,6 +931,11 @@ private:
     uint32_t fog_[64]={};
     struct TextureEntry { uint32_t slot=0,first_lod=0; };
     std::unordered_map<uint64_t,TextureEntry> textures_;
+    // Heaps before the resources placed in them: members are destroyed in reverse order.
+    struct TextureAllocation { D3D12_RESOURCE_ALLOCATION_INFO info{}; bool small=false; };
+    std::unordered_map<uint64_t,TextureAllocation> texture_allocations_;   // by shape (width, height, levels)
+    std::vector<Com<ID3D12Heap>> texture_heaps_;
+    uint64_t texture_heap_used_=0;   // in texture_heaps_.back()
     std::vector<Com<ID3D12Resource>> texture_resources_;
     uint64_t triangles_=0,batches_=0,flushes_=0,fastfills_=0,readbacks_=0,texture_bytes_=0;
     uint64_t lfb_pixels_=0,lfb_depth_only_=0,lfb_outside_=0,lfb_pipeline_unsupported_=0,skipped_masked_=0,target_recreations_=0;

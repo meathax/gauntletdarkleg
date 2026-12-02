@@ -1,6 +1,5 @@
 // Console-style play: see console_play.h and docs/console_play.md.
 #include "console_play.h"
-#include "gold_rules.h"
 #include "recomp.h"
 #include <atomic>
 #include <bit>
@@ -31,18 +30,15 @@ float price_per_health=0.5f;          // simulation thread
 std::array<bool,4> half_health{};    // a free continue: the revived player gets half the continue health
 std::atomic<int> free_continues{0},paid_continues{0};
 unsigned pending=0;                   // players still to commit (simulation thread)
-bool returning=false;                 // a commit or gold call is running; ra is to be put back at its return
-bool gold_call=false;                 // the running call is a gold call (gold_rules.h): sp is put back too
-gold::Call current_call;
-uint64_t saved_ra=0,saved_sp=0;
+bool returning=false;                 // a commit is running; ra is to be put back at its return
+uint64_t saved_ra=0;
 uint64_t sext(uint32_t v){return uint64_t(int64_t(int32_t(v)));}
 bool same_pc(uint32_t a,uint32_t b){return (a|0x20000000u)==(b|0x20000000u);} // kseg0 / kseg1
 void update_armed(){
-    gdl_console_save_armed=uint8_t(pending!=0||returning||gold::has_call());
-    busy.store(pending!=0||(returning&&!gold_call)||requested.load(std::memory_order_relaxed)!=0,std::memory_order_release);
+    gdl_console_save_armed=uint8_t(pending!=0||returning);
+    busy.store(gdl_console_save_armed!=0||requested.load(std::memory_order_relaxed)!=0,std::memory_order_release);
 }
 }
-void refresh_armed(){update_armed();}
 
 uint32_t Ram::u32(uint32_t a) const {
     const size_t o=a&0x1FFFFFFFu; uint32_t v=0;
@@ -131,11 +127,7 @@ void hold(const Ram &ram,bool hold_free_play,bool hold_continue) {
 
 void step(recomp_context *ctx,const Ram &ram,uint32_t pc,uint32_t raw) {
     if(gdl_console_save_armed&&raw==kPlayerUpdateFirst&&same_pc(pc,kPlayerUpdate)) {
-        if(returning) {
-            ctx->r31=saved_ra;returning=false;
-            if(gold_call){ctx->r29=saved_sp;gold_call=false;gold::call_returned(ram,current_call,uint32_t(ctx->r2));}
-            else completed.fetch_add(1,std::memory_order_acq_rel);
-        }
+        if(returning){ctx->r31=saved_ra;returning=false;completed.fetch_add(1,std::memory_order_acq_rel);}
         while(pending) {
             const int p=std::countr_zero(pending);
             pending&=~(1u<<p);
@@ -144,25 +136,9 @@ void step(recomp_context *ctx,const Ram &ram,uint32_t pc,uint32_t raw) {
             ctx->r4=sext(record(p));ctx->r5=0;ctx->r31=sext(pc);
             gdl_transfer(ctx,kCommit); // PassportPlayerCommit(record, 0); returns to this entry
         }
-        // Gold calls (gold_rules.h): ItemSpawn of a dropped coin, the gold pop-up and sound. Same contract as
-        // the commit: the caller-saved registers are free at this entry; for ItemSpawn its matrix (identity
-        // rotation, the drop's position) is put below a lowered sp, which is put back at the return.
-        if(gold::Call call;gold::next_call(ram,call)) {
-            saved_ra=ctx->r31;saved_sp=ctx->r29;returning=true;gold_call=true;current_call=call;update_armed();
-            ctx->r4=sext(call.a[0]);ctx->r5=sext(call.a[1]);ctx->r6=sext(call.a[2]);ctx->r7=sext(call.a[3]);
-            if(call.matrix) {
-                const uint32_t sp=uint32_t(ctx->r29)-0x80u,m=sp+0x40u;
-                const float rows[12]={1,0,0, 0,1,0, 0,0,1, call.pos[0],call.pos[1],call.pos[2]};
-                for(uint32_t i=0;i<12;++i){uint32_t v;std::memcpy(&v,&rows[i],4);ram.put32(m+i*4u,v);}
-                ctx->r29=sext(sp);ctx->r5=sext(m);
-            }
-            ctx->r31=sext(pc);
-            gdl_transfer(ctx,call.fn); // returns to this entry
-        }
         update_armed();
         return;
     }
-    if(gdl_gold_hooks)gold::step(ctx,ram,pc,raw);
     if(!gdl_console_gold_health)return;
     const bool top_up=raw==kBuyHealthRaw&&same_pc(pc,kBuyHealthReturn);
     const bool revive=raw==kContinueRaw&&same_pc(pc,kContinueReturn);
@@ -170,10 +146,8 @@ void step(recomp_context *ctx,const Ram &ram,uint32_t pc,uint32_t raw) {
     const int player=int((top_up?ctx->r17:ctx->r19)&3u);
     const uint32_t gold_at=record(player)+kGold;
     const int32_t gold=int32_t(ram.u32(gold_at));
-    // Gold rules (gold_rules.h): continues cost more with each death in a level; Hoard ranks lower prices.
-    const int base=health_price(ram,price_per_health);
-    const int price=revive?gold::continue_price(player,base):gold::health_price(player,base);
-    if(gold>=price){ram.put32(gold_at,uint32_t(gold-price));if(revive){paid_continues.fetch_add(1);gold::note_continue(player,price);}}
+    const int price=health_price(ram,price_per_health);
+    if(gold>=price){ram.put32(gold_at,uint32_t(gold-price));if(revive)paid_continues.fetch_add(1);}
     else if(revive)half_health[size_t(player)]=true; // a continue is never refused: without the gold it is free at half health
     else {
         ctx->r2=0;                            // the game plays its "no credit" sound

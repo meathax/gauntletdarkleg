@@ -121,6 +121,7 @@ public:
     void show_title();                 // UI thread
     void hide_front_end();             // UI thread
     FrontEndScreen front_end_screen() const;
+    bool title_menu_shown() const;     // the title menu is up (not faded away for idleness)
     bool front_end_confirming() const;
     std::string front_end_selection() const; // diagnostic: item under the cursor
     void set_front_end_status(const std::string &text);
@@ -133,6 +134,7 @@ public:
     std::vector<JoinRequest> take_title_joins();
     void set_title_join_progress(int joining); // the player being pressed in now (-1 none)
     void release_title_join(int player);       // that player's join was given up
+    void hold_title_start(bool on);            // a hero's start: the title stays black until the game is up (FrontEnd::hold_start)
     std::array<JoinSlot,4> title_join_slots() const;
     // ---- The save (docs/save_game.md). UI thread.
     void set_title_continue(const std::string &name);   // Continue plays this hero; empty: no Continue

@@ -69,12 +69,19 @@ uint64_t fnv1a(const void* data, size_t size, uint64_t h = 1469598103934665603ul
 // short or damaged file is compiled again. The launcher's "Clear shader cache" removes the folder.
 fs::path post_cache_file(const char* source, size_t size, const char* entry, const char* target) {
     const wchar_t* root = _wgetenv(L"GDL_DATA_ROOT");
-    if (!root || !*root) return {};
+    fs::path folder;
+    if (root && *root) folder = fs::path(root) / "cache" / "post";
+    else {
+        // No data root (the program started by hand): the temporary folder, as the scene and Voodoo shaders do.
+        std::error_code ec;
+        folder = fs::temp_directory_path(ec) / "gdl_post_shaders";
+        if (ec) return {};
+    }
     uint64_t h = fnv1a(source, size);
     h = fnv1a(entry, std::strlen(entry), h); h = fnv1a(target, std::strlen(target), h);
     char name[96];
     snprintf(name, sizeof name, "post_%s_%016llx.cso", entry, static_cast<unsigned long long>(h));
-    return fs::path(root) / "cache" / "post" / name;
+    return folder / name;
 }
 bool post_cache_load(const fs::path& file, Com<ID3DBlob>& out) {
     if (file.empty()) return false;

@@ -76,21 +76,32 @@ inline std::string identity(const uint8_t* rgba,uint32_t w,uint32_t h) {
 }
 struct Index {
     uint64_t revision=0;std::filesystem::path pack;std::unordered_map<std::string,char> files; // key -> 'j' | 'p' | 'w' (webp)
+    // key -> key whose file holds the identical image (index line "KEY EXT@OTHER", written by tools/textures/webp_pack.py)
+    std::unordered_map<std::string,std::string> alias;
+    const std::string& stem(const std::string& key) const { const auto a=alias.find(key); return a==alias.end()?key:a->second; }
 };
-inline std::shared_ptr<const Index> index(bool hud=false) {
+enum class Pack { World, Hud, YellowSorceress };
+inline std::shared_ptr<const Index> index(Pack pack) {
     // Immortal on purpose: render and prepare threads may still upload textures while statics are destroyed at exit.
-    static std::mutex& m=*new std::mutex;static std::shared_ptr<const Index>* const currents=new std::shared_ptr<const Index>[2];
+    static std::mutex& m=*new std::mutex;static std::shared_ptr<const Index>* const currents=new std::shared_ptr<const Index>[3];
     std::lock_guard lock(m);
-    std::shared_ptr<const Index>& current=currents[hud?1:0];
+    std::shared_ptr<const Index>& current=currents[static_cast<size_t>(pack)];
     const uint64_t r=revision.load();
     if(current&&current->revision==r)return current;
-    auto next=std::make_shared<Index>();next->revision=r;next->pack=pack_path(hud);
+    auto next=std::make_shared<Index>();next->revision=r;next->pack = pack == Pack::YellowSorceress
+        ? program_folder() / "character_textures" / "yellow-sorceress" : pack_path(pack == Pack::Hud);
     if(!next->pack.empty()){
         std::ifstream in(next->pack/"index.txt");std::string key,ext;
-        while(in>>key>>ext)if(key.size()==16)next->files[key]=ext=="png"?'p':ext=="webp"?'w':'j';
+        while(in>>key>>ext){
+            if(key.size()!=16)continue;
+            const size_t at=ext.find('@');
+            if(at!=std::string::npos){if(ext.size()-at-1!=16)continue;next->alias[key]=ext.substr(at+1);ext.resize(at);}
+            next->files[key]=ext=="png"?'p':ext=="webp"?'w':'j';
+        }
     }
     current=next;return current;
 }
+inline std::shared_ptr<const Index> index(bool hud=false) { return index(hud ? Pack::Hud : Pack::World); }
 // Decodes a .webp pack image to straight (non-premultiplied) RGBA, the same layout WIC's 32bppRGBA gives for PNG/JPG.
 // Returns false when the file is missing, not WebP, or not w*4 x h*4 (or 8x when allow8).
 inline bool decode_webp(const std::filesystem::path& file,uint32_t w,uint32_t h,bool allow8,std::vector<uint8_t>& result,uint32_t& factor) {
@@ -111,26 +122,27 @@ inline bool decode_webp(const std::filesystem::path& file,uint32_t w,uint32_t h,
 // hud: the HUD pack and its switch (the 2D layer's cache); otherwise the world pack.
 // scale (optional) receives the factor of the image: 4 or 8 (HUD lettering, world backdrop panoramas). Callers that pass no
 // scale accept 4x only.
-inline bool replacement_key(const std::string& key,uint32_t w,uint32_t h,std::vector<uint8_t>& result,bool hud=false,uint32_t* scale=nullptr) {
+inline bool replacement_key(const std::string& key,uint32_t w,uint32_t h,std::vector<uint8_t>& result,bool hud=false,uint32_t* scale=nullptr,const Index* scoped_pack=nullptr) {
     if(!(hud?hud_enabled:enabled).load()||!w||!h||w>256||h>256)return false;
 #if defined(_WIN32)||defined(GDL_TEXTURE_WEBP)
     static const bool trace=std::getenv("GDL_TEXTURE_TRACE")!=nullptr,hud_trace=std::getenv("GDL_HUD_TEXTURE_TRACE")!=nullptr;   // launch switches, read once
     if(hud&&hud_trace)std::fprintf(stderr,"HUD texture: %s %ux%u\n",key.c_str(),w,h);
-    const auto idx_ptr=index(hud);const Index& idx=*idx_ptr;
+    const auto idx_ptr = scoped_pack ? nullptr : index(hud);
+    const Index& idx = scoped_pack ? *scoped_pack : *idx_ptr;
     if(idx.files.empty())return false;
     const auto found=idx.files.find(key);
     if(found==idx.files.end()){if(hud)return false;++misses;if(trace)std::fprintf(stderr,"HD texture miss: %s %ux%u\n",key.c_str(),w,h);return false;}
     auto active=[&]{if((hud?hud_hits:hits).fetch_add(1)==0)std::fprintf(stderr,hud?"HD HUD textures active: %s\n":"HD world textures active: %s\n",idx.pack.string().c_str());return true;};
     if(found->second=='w'){
         uint32_t factor=4;
-        if(decode_webp(idx.pack/(key+".webp"),w,h,scale!=nullptr,result,factor)){if(scale)*scale=factor;return active();}
+        if(decode_webp(idx.pack/(idx.stem(key)+".webp"),w,h,scale!=nullptr,result,factor)){if(scale)*scale=factor;return active();}
         if(hud?hud_trace:trace)std::fprintf(stderr,"HD texture webp rejected: %s %ux%u\n",key.c_str(),w,h);
         if(!hud)++misses;
         return false;
     }
 #endif
 #ifdef _WIN32
-    const auto file=idx.pack/(key+(found->second=='p'?".png":".jpg"));
+    const auto file=idx.pack/(idx.stem(key)+(found->second=='p'?".png":".jpg"));
     struct Wic {
         IWICImagingFactory* factory=nullptr;bool com=false;
         Wic(){HRESULT hr=CoInitializeEx(nullptr,COINIT_MULTITHREADED);com=SUCCEEDED(hr);CoCreateInstance(CLSID_WICImagingFactory,nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&factory));}
@@ -156,9 +168,14 @@ inline bool replacement_key(const std::string& key,uint32_t w,uint32_t h,std::ve
     return false;
 }
 
-inline bool replacement(const uint8_t* rgba,uint32_t w,uint32_t h,std::vector<uint8_t>& result,bool hud=false,uint32_t* scale=nullptr) {
+inline bool replacement(const uint8_t* rgba,uint32_t w,uint32_t h,std::vector<uint8_t>& result,bool hud=false,uint32_t* scale=nullptr,bool yellow_sorceress=false) {
     if(!(hud?hud_enabled:enabled).load()||!w||!h||w>256||h>256)return false;
-    return replacement_key(identity(rgba,w,h),w,h,result,hud,scale);
+    const auto key = identity(rgba,w,h);
+    if (yellow_sorceress && !hud) {
+        const auto pack = index(Pack::YellowSorceress);
+        if (pack->files.count(key) && replacement_key(key,w,h,result,false,scale,pack.get())) return true;
+    }
+    return replacement_key(key,w,h,result,hud,scale);
 }
 
 // HUD key aliases (runtime/code_char_art.cpp, simulation thread): arcade HUD key -> pack key the 2D layer shows instead
@@ -171,6 +188,17 @@ inline void set_hud_aliases(std::unordered_map<uint64_t,std::string> next) {
     std::lock_guard lock(hud_alias_mutex());
     hud_alias_table().swap(next);
     hud_alias_active.store(!hud_alias_table().empty());
+}
+// The aliases belong to a captured frame, not to "now": the scene is drawn later from snapshots, so a table set from
+// the live game would show one or two frames of the plain class whenever a code character's base class changes.
+// The provider (code_char_art) is called on the simulation thread at every scene capture; the presenter merges the
+// tables of the capture pair it draws and calls set_hud_aliases (runtime/gpu/scene_source.cpp).
+using HudAliases=std::unordered_map<uint64_t,std::string>;
+using HudAliasProvider=std::shared_ptr<const HudAliases>(*)(const uint8_t* ram,size_t size);
+inline std::atomic<HudAliasProvider> hud_alias_provider{nullptr};
+inline std::shared_ptr<const HudAliases> capture_hud_aliases(const uint8_t* ram,size_t size) {
+    const HudAliasProvider f=hud_alias_provider.load(std::memory_order_acquire);
+    return f&&ram?f(ram,size):nullptr;
 }
 inline std::string hud_alias(uint64_t key) {
     if(!key||!hud_alias_active.load(std::memory_order_relaxed))return {};

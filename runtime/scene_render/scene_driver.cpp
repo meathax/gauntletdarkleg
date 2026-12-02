@@ -265,6 +265,7 @@ bool SceneDriver::present(double display_fields, const GuestRam& ram, const Outp
     }
     if (renderer_) renderer_->set_title_finish(title_camera_.weight());
     const SceneFrame* prev = previous();
+    if (before_render_) before_render_(before_render_user_, shown.sequence_a, shown.sequence_b);
     renderer_->render(ram, *f, prev, prev ? &prev_index_ : nullptr, out, &shown.info);
     return true;
 }

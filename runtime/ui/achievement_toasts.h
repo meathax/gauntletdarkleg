@@ -173,9 +173,9 @@ inline void draw(ImDrawList *list, ImVec2 view_pos, ImVec2 view_size, float ui_s
             if (best == std::string::npos || (line_count == 2 && best != text.size())) {
                 std::string rest = text.substr(at);
                 if (!fits(rest)) {
-                    while (rest.size() > 3 && !fits(rest + "...")) rest.pop_back();
+                    while (rest.size() > 3 && !fits(rest + "Ã¢Â€Â¦")) rest.pop_back();
                     while (!rest.empty() && (rest.back() == ' ' || rest.back() == ',')) rest.pop_back();
-                    rest += "...";
+                    rest += "Ã¢Â€Â¦";
                 }
                 lines[line_count++] = rest;
                 break;

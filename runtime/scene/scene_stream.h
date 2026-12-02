@@ -77,6 +77,7 @@ private:
     StreamRecordHeader cur_;
     std::string error_;
     uint32_t version_ = kStreamVersion;
+    bool legacy_objects_ = false;      // SceneObject records of the size before the keyframe-morph fields
 };
 
 } // namespace gdl::scene

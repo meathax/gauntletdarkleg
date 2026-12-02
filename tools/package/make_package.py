@@ -348,6 +348,14 @@ def main():
         subprocess.run([sys.executable, "-I", str(ROOT / "tools/textures/webp_pack.py"), "--src", str(pack_dir), "--out", str(out_dir),
              "--cache", str(cache)], check=True, stdout=subprocess.DEVNULL)
         return out_dir
+    # Ship the tested, lossless character art independently of the optional world pack.
+    character_dir = ROOT / "assets/character_textures/yellow-sorceress"
+    index = character_dir / "index.txt"
+    add(index, "character_textures/yellow-sorceress/index.txt", "character_texture_pack")
+    for line in index.read_text(encoding="ascii").splitlines():
+        key, ext = line.split()
+        name = f"{key}.{ext}"
+        add(character_dir / name, f"character_textures/yellow-sorceress/{name}", "character_texture_pack")
     hd_dir = webp_copy(ROOT / "hd_textures", "hd_textures")
     if (hd_dir / "index.txt").is_file():
         for source in sorted(f for f in hd_dir.iterdir() if f.is_file() and f.name != "webp_report.json" and f.suffix.lower() in (".jpg", ".png", ".webp", ".txt", ".json", ".md")):

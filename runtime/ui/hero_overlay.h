@@ -1,9 +1,9 @@
 #ifndef GDL_UI_HERO_OVERLAY_H
 #define GDL_UI_HERO_OVERLAY_H
 // Display-only overlays of the PC front end (docs/pc_front_end.md, "Hero panels"):
-//  - on the arcade's own character-select screen (game state 0x400A), an info panel for each
-//    selecting player beside (never over) the arcade's picture: class, the statistics the game
-//    uses for the choice under the cursor, a one-line description and the player's colour;
+//  - on the arcade's own character-select screen (game state 0x400A), only when the picture fills
+//    the width (no free side bands), a small name / description strip in each selecting player's
+//    column; with side bands nothing is drawn (the arcade's bottom HUD shows class and statistics);
 //  - on the title screen, "Your Heroes": cards of the heroes saved in the cabinet's NVRAM, with a
 //    picture of their last adventure (captured by the host when the game saves the hero).
 // Neither ever filters, delays or injects game input: the select panel takes no input at all, and
@@ -17,7 +17,7 @@ namespace gdl {
 class Platform;
 namespace hero_overlay {
 
-// True while a select-screen panel is to be drawn (UI thread, any frame).
+// True while players are choosing on the select screen (UI thread, any frame; also gates select3d).
 bool select_wanted();
 // Inside an ImGui frame. `side_bands`: the arcade picture is a centred 4:3 (aspect "original" or
 // widescreen), so the space beside it is free.

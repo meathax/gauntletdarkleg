@@ -91,6 +91,11 @@ struct RenderOptions {
     // caustics on the bed. 0 off, 1 standard, 2 enhanced, 3 ultra; -1 = from GDL_SCENE_WATER_QUALITY
     // (off|standard|enhanced|ultra|0..3; unset = off). Needs one sample per pixel (no MSAA); decided at construction.
     int water_quality = -1;
+    // Surface weathering (scene_weathering.h, docs/NEXTGEN_OPTIONS_weathering.md): macro variation, crevice dirt, damp, puddles, moss,
+    // dust / frost per realm on the static light-mapped world. 0 off, 1 low, 2 high; -1 = from GDL_SCENE_WEATHERING
+    // (off|low|high|0..2; unset = off). Decided at construction (shader variant); never with exact565. With material_model != 0
+    // the damp and the puddles also change roughness and highlights; without it the layer is the albedo part alone.
+    int surface_weathering = -1;
     // Character shading (docs/NEXTGEN_OPTIONS_characters.md): per-texel skin / metal / cloth / hair / leather / gem shading,
     // light-relative rim and specular occlusion on heroes, enemies and bosses. 0 off, 1 enhanced, 2 ultra; -1 = from
     // GDL_SCENE_CHARACTER_SHADING (off|enhanced|ultra|0..2; unset = off). Decided at construction (shader variant).
@@ -137,6 +142,10 @@ struct RenderOptions {
     // environment GDL_SCENE_CONTACT_SHADOWS (off|low|high|0..2). Ray traced with ray-traced lighting, else screen space
     // (single-sample frames only).
     int contact_shadows = -1;
+    // Living fog (docs/NEXTGEN_OPTIONS_fog.md): the froxel volume with a drifting, lit, moving density and a real ground layer
+    // that actors part; with and without ray tracing. 0 off, 1 standard, 2 high; -1 = environment GDL_SCENE_LIVING_FOG
+    // (off|standard|high|0..2; unset = off). rt_volumetrics stays the grid quality. Replaces the analytic ground mist while on.
+    int living_fog = -1;
     // Shadowed lights of the ray-traced lighting: the brightest dynamic lights of each pixel that cast their own shadow every
     // frame (1..16, gdl::rt::Params::shadow_lights); -1 = environment GDL_SCENE_RT_SHADOW_LIGHTS, unset = 4.
     int rt_shadow_lights = -1;
@@ -162,11 +171,26 @@ struct RenderOptions {
     // Translucent objects as partial shadow occluders: 0 off, 1 low (more light passes), 2 high (deeper shadow); -1 =
     // GDL_SCENE_TRANSLUCENT_SHADOWS (unset = off). Inert without ray-traced lighting.
     int translucent_shadows = -1;
+    // [lights] Light sources of the dark world (scene_light_sources.h, docs/NEXTGEN_OPTIONS_lights.md); all need a ray-traced
+    // scene and are decided at construction. baked_light_sources: static lights found in the level's light maps, 0 off, 1 on;
+    // -1 = GDL_SCENE_BAKED_LIGHTS. hero_light: a soft class-tinted light on every live hero, 0 off, 1 soft, 2 strong; -1 =
+    // GDL_SCENE_HERO_LIGHT. living_flames: torch-class lights breathe and wander, 0 off, 1 on; -1 = GDL_SCENE_LIVING_FLAMES.
+    int baked_light_sources = -1;
+    int hero_light = -1;
+    int living_flames = -1;
     // De-lit albedo (scene_delit.h, docs/NEXTGEN_OPTIONS_delit.md): while ray-traced lighting, RT GI or path tracing is on,
     // opaque surfaces use a copy of their texture with the painted light, occlusion and highlights taken out, and light-mapped
     // surfaces take the ray-traced light only where their baked light leaves room. 0 off, 1 auto, 2 strong; -1 =
     // GDL_SCENE_DELIT (off|auto|strong), unset = auto. Decided at construction; nothing changes while ray tracing is off.
     int delit_albedo = -1;
+    // Lighting mood (scene_relight.h, docs/NEXTGEN_OPTIONS_relight.md): the baked light (light maps, vertex shade, ambient) is
+    // compressed per realm so dark places are dark and the light sources carry the picture; ray-traced shadows and occlusion
+    // are no longer capped. 0 arcade, 1 moody, 2 dark; -1 = GDL_SCENE_LIGHTING_MOOD (arcade|moody|dark), unset = arcade.
+    // Works without ray tracing. Decided at construction; never with exact565.
+    int lighting_mood = -1;
+    // Specular highlights of the ray-traced lights (a GGX lobe per light in the composite): 0 off, 1 on; -1 =
+    // GDL_SCENE_RT_SPECULAR (off|on), unset = off. Inert without a ray-traced scene.
+    int rt_specular = -1;
     // Scale the path-tracing sample budget (light candidates, cache updates, bounce rays) with the measured GPU time
     // (6 / 4 / 2.5 ms at 1440p on High / Medium / Low); GDL_SCENE_PT_ADAPT=0 disables it (the offline tool does by default).
     bool pt_adaptive = true;
@@ -179,6 +203,10 @@ struct RenderOptions {
     // (ultra), and that sky as the light of rays leaving the scene. 0 off (arcade), 1 enhanced, 2 ultra; -1 = GDL_SCENE_SKY
     // (off|enhanced|ultra|0..2; unset = off). Decided at construction; never with exact565.
     int sky_quality = -1;
+    // Auto exposure (scene_exposure.h, docs/NEXTGEN_OPTIONS_exposure.md): histogram metering of the 3D picture (never the HUD or
+    // menus), 1 to 2 s adaptation, a filmic tone curve and a bloom of what exceeds display white. 0 off, 1 on; -1 =
+    // GDL_SCENE_AUTO_EXPOSURE (off|on|0|1; unset = off). Decided at construction; never with exact565.
+    int auto_exposure = -1;
 };
 
 // Ray-traced world geometry settings (shared by the renderer, SceneDriver and the live source).
@@ -307,7 +335,7 @@ class SceneRenderer {
 public:
     // ---- cache builds off the render thread (docs/gpu_live.md round 3)
     // Any thread: creates the GPU texture and its filled upload buffer. Nothing is submitted.
-    std::shared_ptr<PreparedTexture> prepare_texture(const uint8_t* rgba, uint32_t width, uint32_t height, uint32_t texture_mode, bool world_texture=true) const;
+    std::shared_ptr<PreparedTexture> prepare_texture(const uint8_t* rgba, uint32_t width, uint32_t height, uint32_t texture_mode, bool world_texture=true, bool yellow_sorceress=false) const;
     // Render thread: hand over what a worker prepared; installed at the start of the next render()
     // (one copy command and one descriptor per texture). A null texture / mesh records "not available",
     // so that render() does not try to build it itself. uv_slot = -1: no scroll slot.
@@ -359,6 +387,7 @@ public:
     int rt_level() const;
     int rt_gi_level() const;              // the RTGI tier, or the path-tracing tier when that is on (it includes the indirect lighting)
     int pt_level() const;                 // path-tracing tier in use (0 = off)
+    int lighting_mood() const;            // lighting mood in use: 0 arcade, 1 moody, 2 dark (scene_relight.h)
     void set_pt_level(int level);         // switches between off and a tier (the cache restarts)
     // The captures are no longer consecutive (frames were presented without a capture: loading, a restored state, netplay
     // rollback): the casters remembered from drawn frames are dropped. The world residency validates itself against every

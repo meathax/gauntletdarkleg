@@ -56,7 +56,10 @@ inline double unmeasured_weight(const PcSettings &s){
         // Depth of field (measured_option) runs only outside play (menus, cut-scenes): no cost in play frames.
         const bool shared=!measured_option(option.key)||std::strcmp(option.key,"material_model")==0;
         if(!shared)continue;
-        weight+=double(int(graphics_cost(option,s)));
+        // Weighed against the option's own default: the measured rows were taken with the defaults (bounce quality high,
+        // bounce depth 2, living slimes and slime generators on), so a default costs nothing extra and a choice below it
+        // is not credited.
+        weight+=double(std::max(0,int(graphics_cost(option,s))-int(graphics_choice(option,graphics_default(option)).cost)));
     }
     return weight;
 }

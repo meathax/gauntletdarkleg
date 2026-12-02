@@ -21,6 +21,9 @@
 //    loads the model, the "<CHR>_<DIR>" animation tree and the colour name exactly as for an entered passport code.
 //    The original passport-code route is untouched (the loop runs first; a host choice only replaces its result).
 //
+//  - Name: the select panel's class name becomes the code character's own (see kStatsNameCall below; the game's
+//    scratch printf buffer G_TEXT_PRINT_BUF is the one other byte range written).
+//
 // No other guest memory is written. The choice is host state per player slot, forgotten when the slot's record state
 // is 0 (nobody playing) and in the attract screens. Each player has their own switch (gdl_code_characters bit p):
 // locally the setting turns it on for all four; online / LAN each PC's setting turns it on for the player at that PC
@@ -125,6 +128,72 @@ inline uint32_t model_entry(const State &st, int p, int32_t character, const std
     if (k < 0 || k >= kCount || bases[size_t(k)] != character) return 0;
     return kPassportModels + uint32_t(k) * kModelStride + 0x10u;
 }
+// ---- Name in the select screen's bottom HUD panel (CsPlayerStatsShow 0x80082FE4 draws message 4 line = character, the
+// base class, with DrawStringText at 0x80083338: s0 = player, v0 = the record's character). While a player is on a
+// code character (host choice, base == character) the host replaces the formatted text in G_TEXT_PRINT_BUF just
+// before DrawStringText's TextDraw call (0x8004C834) with the code character's own name, so every frame's panel
+// shows it through the game's own text path (same font, colour and centring). The buffer is the game's scratch
+// printf output, rewritten by every printf-style drawer; the choice is synced state, so all peers write the same.
+constexpr uint32_t kStatsNameCall = 0x80083338u, kJalDrawStringText = 0x0C0131C4u;    // jal DrawStringText
+constexpr uint32_t kStatsNameReturn = 0x80083340u, kLwRaStats = 0x8FBF0054u;          // lw ra, 0x54(sp)
+constexpr uint32_t kDrawStringTextDraw = 0x8004C834u, kJalTextDraw = 0x0C013007u;     // jal TextDraw
+constexpr uint32_t kStatsFirst = 0x80082FE4u, kStatsEnd = 0x80083344u;                // CsPlayerStatsShow .. return
+constexpr uint32_t kDrawStringFirst = 0x8004C710u, kDrawStringEnd = 0x8004C838u;      // DrawStringText .. TextDraw
+constexpr uint32_t kTextPrintBuf = 0x8022BAF0u, kTextPrintBufSize = 0x50u;
+// Fonts (G_DBG_FONTS: +4 glyph templates of 0x28 bytes, s16 width at +0x0C; +8 glyph count; G_DBG_FONT_SPACE) and the
+// text tables (G_TEXT_MESSAGES / TOFF / TEXT) the width test reads; the panel's font is 9, message 4 the class names.
+constexpr uint32_t kFonts = 0x80204330u, kFontSpace = 0x80204380u, kPanelFont = 9u;
+constexpr uint32_t kTextMessages = 0x8021CE00u, kTextOffsets = 0x8021CE04u, kTextData = 0x8021CE0Cu, kClassNameMessage = 4u;
+inline bool hooked_name_block(uint32_t first_pc) {
+    const uint32_t a = first_pc & ~0x20000000u;
+    return (a - kStatsFirst) < (kStatsEnd - kStatsFirst) || (a - kDrawStringFirst) < (kDrawStringEnd - kDrawStringFirst);
+}
+// Panel names by model directory (G_PASSPORT_MODELS +0x10), longest first; the font has capitals only. The first
+// that is no wider than the widest stock class name (SORCERESS) is shown; the last is the fallback.
+inline const char *const *hud_names(const char *dir) {
+    struct Row { const char *dir; const char *names[4]; };
+    static const Row rows[] = {
+        {"gei", {"ICE GENERAL", "ICE GEN", nullptr}},          {"snm", {"SM DWARF", nullptr}},
+        {"stk", {"STICK FIGURE", "STICK", nullptr}},           {"kjh", {"CAP HEAD", nullptr}},
+        {"pnk", {"PUNK", nullptr}},                            {"geb", {"BATTLE GENERAL", "BATTLE GEN", "BATTLE", nullptr}},
+        {"nin", {"NINJA", nullptr}},                           {"stg", {"EMPLOYEE STIG", "STIG", nullptr}},
+        {"wtr", {"WAITRESS", nullptr}},                        {"css", {"EX EMPLOYEE CHRIS", "CHRIS", nullptr}},
+        {"riz", {"FOOTBALL PLAYER", "FOOTBALL", nullptr}},     {"arv", {"MAN WITH MACE", "MACE MAN", nullptr}},
+        {"dib", {"MANAGER MIKE", "MIKE", nullptr}},            {"sjb", {"KARATE STEVE", "STEVE", nullptr}},
+        {"nud", {"BATHROBE VALKYRIE", "BATHROBE", nullptr}},   {"get", {"TOWN GENERAL DEATH", "DEATH", nullptr}},
+        {"sch", {"SCHOOLGIRL", nullptr}},                      {"cel", {"CHEERLEADER", "CHEER", nullptr}},
+        {"gec", {"CASTLE GENERAL", "CASTLE GEN", "CASTLE", nullptr}},
+        {"gem", {"MOUNTAIN GENERAL", "MOUNTAIN GEN", "MOUNTAIN", nullptr}},
+        {"rat", {"RAT", nullptr}},                             {"ga2", {"EVIL WIZARD", "EVIL WIZ", nullptr}},
+        {"gam", {"EVIL WIZARD", "EVIL WIZ", nullptr}},         {"ged", {"DESERT GENERAL", "DESERT GEN", "DESERT", nullptr}},
+        {"gep", {"SKY GENERAL", "SKY GEN", nullptr}},          {"sum", {"SUMNER", nullptr}},
+    };
+    for (const Row &r : rows) {
+        bool same = true;
+        for (int i = 0; i < 4 && same; ++i) { same = r.dir[i] == dir[i]; if (!dir[i]) break; }
+        if (same) return r.names;
+    }
+    return nullptr;
+}
+// The panel name of `dir`: the first candidate with width(name) <= limit, else the shortest (last); null when unknown.
+template <class Width>
+inline const char *fit_hud_name(const char *dir, Width width, int limit) {
+    const char *const *n = hud_names(dir);
+    if (!n || !n[0]) return nullptr;
+    const char *last = n[0];
+    for (int i = 0; n[i]; ++i) {
+        last = n[i];
+        if (width(n[i]) <= limit) return n[i];
+    }
+    return last;
+}
+// The code character whose name player p's panel shows (host choice whose base is the record's character), or -1.
+inline int name_code(const State &st, int p, int32_t character, const std::array<int, kCount> &bases) {
+    if (p < 0 || p > 3) return -1;
+    const int k = st.code[size_t(p)];
+    return k >= 0 && k < kCount && bases[size_t(k)] == character ? k : -1;
+}
+
 // Forget the choices of empty slots (record state 0) and every choice in the attract screens (game state 0x8xxx).
 inline void forget(State &st, const std::array<int32_t, 4> &record_state, uint32_t game_state) {
     for (size_t p = 0; p < 4; ++p)

@@ -434,6 +434,10 @@ private:
         if(const char* root=std::getenv("GDL_DATA_ROOT");root&&*root){
             std::error_code ec;const auto dir=std::filesystem::u8path(root)/"cache"/"presenter";
             std::filesystem::create_directories(dir,ec);if(!ec)cache_dir=dir.string();
+        } else {
+            // No data root (the program started by hand): the temporary folder, as the scene and Voodoo shaders do.
+            std::error_code ec;const auto dir=std::filesystem::temp_directory_path(ec)/"gdl_presenter_shaders";
+            if(!ec){std::filesystem::create_directories(dir,ec);if(!ec)cache_dir=dir.string();}
         }
         auto compile=[&](const char* entry,const char* target) {
             Ref<ID3DBlob> code,log;
@@ -885,6 +889,11 @@ private:
                     std::lock_guard lock(mutex_);
                     if(stop_)break;
                     options=options_;resize=resize_pending_;redraw=redraw_;overlay_changed=overlay_pending_;capture=!capture_path_.empty()&&!capture_done_;
+                }
+                // Streamline came up in the background (deferred start): the next swap chain is its proxy.
+                if(!resize&&!offscreen_) {
+                    const uint32_t generation=device_provider().state_generation();
+                    if(generation!=provider_generation_){provider_generation_=generation;resize=device_provider().swap_chain_kind()!=kind_;}
                 }
                 if(resize){apply_resize();redraw=true;}
                 // Variable refresh without a frame cap (2026-11-18, perf_pacing): keep the frame rate just
@@ -1601,6 +1610,7 @@ private:
         }
         // front_end.cpp Start Game lift: what this present shows
         if(from_b&&!image.held)picture::note_shown_b();
+        probe_image_=!have?0:(from_b&&!image.held)?2:1;
         provider.marker(FrameMarker::simulation_end);
         provider.marker(FrameMarker::render_submit_start);
         if(timed)list_->EndQuery(timing_heap_.get(),D3D12_QUERY_TYPE_TIMESTAMP,UINT(timing_points*slot_index+1));
@@ -1774,6 +1784,11 @@ private:
         // (driver vsync, a driver frame limit) this still shows how many pictures per second the sources produce.
         const bool skip_present=(bench_>1&&!vsync&&(frame_index_%bench_)!=0)||!swap_chain_;   // offscreen: no Present
         const HRESULT hr=skip_present?S_OK:swap_chain_->Present(interval,tear?DXGI_PRESENT_ALLOW_TEARING:0);
+        // GDL_BOOT_PROBE: the first presents that carried a game picture (source A, then source B), for start-up timing.
+        if(boot_probe_&&!skip_present&&probe_image_!=0&&!(probe_seen_&probe_image_)) {
+            probe_seen_|=probe_image_;
+            std::fprintf(stderr,"Timing: presenter showed the first %s image%c",probe_image_==2?"scene (source B)":"arcade (source A)",10);
+        }
         const double done_time=(trace_path_||pixels_)?seconds_now():0;
         provider.marker(FrameMarker::present_end);
         if(hr==DXGI_ERROR_DEVICE_REMOVED||hr==DXGI_ERROR_DEVICE_RESET)throw HrError("Present (device removed)",FAILED(device_->GetDeviceRemovedReason())?device_->GetDeviceRemovedReason():hr);
@@ -2020,6 +2035,9 @@ private:
     PresentOptions options_;
     uint32_t pending_width_=0,pending_height_=0;
     bool resize_pending_=false,display_pending_=false,redraw_=true,stop_=false;
+    const bool boot_probe_=std::getenv("GDL_BOOT_PROBE")!=nullptr;
+    unsigned probe_image_=0,probe_seen_=0;   // this frame's picture (1 source A, 2 fresh source B); kinds already reported
+    uint32_t provider_generation_=0;   // DeviceProvider::state_generation() last seen by the presenter thread
     std::vector<uint32_t> cpu_pixels_;
     uint32_t cpu_width_=0,cpu_height_=0;
     uint64_t cpu_sequence_=0,cpu_submitted_=0,cpu_replaced_=0;

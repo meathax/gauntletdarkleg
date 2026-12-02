@@ -92,9 +92,12 @@ public:
     ~PresenterDeviceProvider() override;
 
     // Before set_device_provider: whether Streamline is to be tried (default yes) and with frame generation.
-    void configure(bool useStreamline, bool loadFrameGeneration);
+    // deferred: the device-first start (no DLSS-G): the plain device and swap chain come up at once, Streamline
+    // (with Reflex when loadReflex) starts on a worker thread after device_created, and the next swap chain is a
+    // Streamline one once it is active (the presenter sees state_generation change).
+    void configure(bool useStreamline, bool loadFrameGeneration, bool deferred = false, bool loadReflex = false);
     bool streamline_active() const;
-    const std::string& streamline_error() const;
+    std::string streamline_error() const;
 
     // The stage whose frame data feeds frame generation (may be null).
     void set_stage(PresenterStage* stage);
@@ -107,6 +110,8 @@ public:
 
     // gpu_context.h
     void startup() override;
+    void device_created(ID3D12Device* device) override;
+    uint32_t state_generation() override;
     HRESULT create_factory(UINT flags, REFIID riid, void** factory) override;
     HRESULT create_device(IUnknown* adapter, D3D_FEATURE_LEVEL level, REFIID riid, void** device) override;
     gdl::gpu::SwapChainKind swap_chain_kind() override;

@@ -12,15 +12,16 @@
 #include "ui/players_screen.h"
 #include "save_profile.h"
 #include "ui/achievements_screen.h"
+#include "ui/hall_of_heroes_screen.h"
 #include "ui/health_hint.h"
 #include "ui/achievement_toasts.h"
-#include "ui/gold_hud.h"
 #include "ui_sounds.h"
 #include "attract_director.h"
 #include "platform.h"
 #include "audio_output.h"
 #include "audio_enhance.h"
 #include "pc_menu.h"
+#include "ui/layout.h"
 #include <unordered_map>
 #include "gamepad_bindings.h"
 #include "input_adapter.h"
@@ -217,11 +218,7 @@ struct Platform::Impl {
     std::chrono::steady_clock::time_point menu_opened_at{};
     bool sound_hooked=false;
     void refresh_join_context() {
-        if(!sound_hooked){
-            sound_hooked=true;front.set_sound_hook([this](UiSound sound){ui_sounds.play(sound,settings.volume);});
-            // The pausing player's gold progress under the pause menu's choices (ui/gold_hud.h).
-            front.set_pause_extra([](ImDrawList *list,ImVec2 top,float width,float s,int player){return gold_hud::pause_card(list,top,width,s,player);});
-        }
+        if(!sound_hooked){sound_hooked=true;front.set_sound_hook([this](UiSound sound){ui_sounds.play(sound,settings.volume);});}
         JoinContext context;
         // The title has no couch join any more (docs/save_game.md): players 2-4 join in the game, where they name themselves.
         context.enabled=false;
@@ -323,7 +320,6 @@ struct Platform::Impl {
             achievement_toasts::push(achievement_queue,d);
             ui_sounds.play(UiSound::Join1,settings.volume);
         }
-        if(gold_hud::take_chime())ui_sounds.play(UiSound::Join1,settings.volume);   // a Hoard rank-up banner
     }
     // Buy health hint (ui/health_hint.h): per player, what buys for them (their controller's face style, or the
     // keyboard keys of players 1 and 2) and whether they are in a level with the gold for it.
@@ -361,12 +357,8 @@ struct Platform::Impl {
                           health_hint::mode_of(settings.health_hint.c_str()),health_price.load(std::memory_order_relaxed),seats,SDL_GetTicks());
     }
     void draw_multiplayer_toasts() {
-        // Gold progress over the game (ui/gold_hud.h): the level-end bounty board, timed bounty cards, rank-up banners.
-        if(!(menu&&menu->is_open())&&!front.active()&&!screen) {
-            const auto* vp=ImGui::GetMainViewport();
-            gold_hud::draw(ImGui::GetForegroundDrawList(),vp->WorkPos,vp->WorkSize,settings.ui_scale,settings.aspect_mode=="original"||settings.widescreen,SDL_GetTicks());
-            draw_health_hint(vp);
-        }
+        // The Buy health pill over each player's HUD plate (ui/health_hint.h).
+        if(!(menu&&menu->is_open())&&!front.active()&&!screen) draw_health_hint(ImGui::GetMainViewport());
         {
             const auto* vp=ImGui::GetMainViewport();
             achievement_toasts::draw(ImGui::GetForegroundDrawList(),vp->WorkPos,vp->WorkSize,settings.ui_scale,achievement_queue,SDL_GetTicks());
@@ -472,6 +464,7 @@ struct Platform::Impl {
             if(const uint32_t pad=front.chooser_pad())swap_assignment(assigned,0,pad);
             quick_join_pending=true;open_multiplayer();break;
         case FrontEndAction::Achievements:open_achievements();break;
+        case FrontEndAction::HallOfHeroes:open_hall_of_heroes();break;
         case FrontEndAction::ExitToMenu:
             if(multiplayer)multiplayer->leave();
             front_action=action;break;
@@ -486,9 +479,18 @@ struct Platform::Impl {
         }
     }
     void open_achievements() {
-        screen=std::make_shared<AchievementsScreen>();
+        auto a=std::make_shared<AchievementsScreen>();
+        a->set_sound_hook([this](UiSound sound){ui_sounds.play(sound,settings.volume);});
+        screen=std::move(a);
         release_latch=true;
         std::cout<<"Achievements screen opened"<<std::endl;
+    }
+    void open_hall_of_heroes() {
+        auto h=std::make_shared<HallOfHeroesScreen>();
+        h->set_sound_hook([this](UiSound sound){ui_sounds.play(sound,settings.volume);});
+        screen=std::move(h);
+        release_latch=true;
+        std::cout<<"Hall of Heroes screen opened"<<std::endl;
     }
     void ensure_multiplayer() {
         if(multiplayer)return;
@@ -1031,7 +1033,7 @@ struct Platform::Impl {
         }
         // GDL_PRESENT_REPORT_AT=seconds: an interim statistics report (to difference against the final one).
         if(report_at>0&&std::chrono::duration<double>(now-created).count()>=report_at){report_at=0;std::fprintf(stderr,"PRESENTER interim report%c%s",10,presenter_report().c_str());}
-        const bool wanted=(menu&&menu->is_open())||front.active()||front.transition_active()||settings.show_performance||(!focused&&!input_without_focus)||screen||!multiplayer_toasts.empty()||!achievement_queue.empty()||gold_hud::wanted(SDL_GetTicks())||health_hint::wanted(SDL_GetTicks())||hero_overlay::select_wanted()||quality_plaque_active()||movies->active();
+        const bool wanted=(menu&&menu->is_open())||front.active()||front.transition_active()||settings.show_performance||(!focused&&!input_without_focus)||screen||!multiplayer_toasts.empty()||!achievement_queue.empty()||health_hint::wanted(SDL_GetTicks())||hero_overlay::select_wanted()||quality_plaque_active()||movies->active();
         if(!wanted) {
             if(overlay_shown){presenter->set_overlay(nullptr);overlay_shown=false;}
             return;
@@ -1364,7 +1366,7 @@ struct Platform::Impl {
             front.set_game_ready((game_status.load(std::memory_order_relaxed)&Platform::StatusAttractReady)!=0);
             front.draw(settings.ui_scale);
             ImGui::Render();drawn=true;
-        }else if(settings.show_performance||(!focused&&!input_without_focus)||!multiplayer_toasts.empty()||!achievement_queue.empty()||gold_hud::wanted(SDL_GetTicks())||health_hint::wanted(SDL_GetTicks())||hero_overlay::select_wanted()||quality_plaque_active()){
+        }else if(settings.show_performance||(!focused&&!input_without_focus)||!multiplayer_toasts.empty()||!achievement_queue.empty()||health_hint::wanted(SDL_GetTicks())||hero_overlay::select_wanted()||quality_plaque_active()){
             const auto now=std::chrono::steady_clock::now();
             const double dt=std::chrono::duration<double>(now-metrics_time).count();
             if(dt>=.5){
@@ -1648,6 +1650,23 @@ static void report_ray_tracing_support() {
     if(state==0)std::cout<<"Ray tracing is not available: "<<reason<<std::endl;
 }
 #endif
+// Every menu screen shows the prompts of the device used last (ui_layout::last_input), whichever screen saw it.
+static void note_menu_input(const SDL_Event &event){
+    namespace L=gdl::ui_layout;
+    if(event.type==SDL_EVENT_GAMEPAD_BUTTON_DOWN||(event.type==SDL_EVENT_GAMEPAD_AXIS_MOTION&&std::abs(int(event.gaxis.value))>16000)){
+        const SDL_JoystickID id=event.type==SDL_EVENT_GAMEPAD_BUTTON_DOWN?event.gbutton.which:event.gaxis.which;
+        menu_theme::Pad pad;
+        switch(SDL_GetGamepadTypeForID(id)){
+        case SDL_GAMEPAD_TYPE_PS3:case SDL_GAMEPAD_TYPE_PS4:case SDL_GAMEPAD_TYPE_PS5:pad=menu_theme::Pad::PlayStation;break;
+        case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_PRO:case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_LEFT:
+        case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_RIGHT:case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_PAIR:pad=menu_theme::Pad::Nintendo;break;
+        default:pad=menu_theme::Pad::Xbox;break;
+        }
+        if(const int forced=gdl::prompt_style_override();forced>=0)pad=forced==1?menu_theme::Pad::PlayStation:forced==2?menu_theme::Pad::Nintendo:menu_theme::Pad::Xbox;
+        L::note_gamepad(pad);
+    }else if((event.type==SDL_EVENT_KEY_DOWN&&!event.key.repeat)||event.type==SDL_EVENT_MOUSE_BUTTON_DOWN||event.type==SDL_EVENT_MOUSE_WHEEL)L::note_keyboard();
+}
+
 bool Platform::pump() {
     ImGui::SetCurrentContext(impl->imgui);
 #ifdef _WIN32
@@ -1676,6 +1695,7 @@ bool Platform::pump() {
         if(event.type==SDL_EVENT_GAMEPAD_ADDED)impl->add(event.gdevice.which);
         if(event.type==SDL_EVENT_GAMEPAD_REMOVED){impl->remove(event.gdevice.which);impl->stick_clicks.erase(event.gdevice.which);}
         impl->track_stick_click(event);
+        note_menu_input(event);
         if(event.type==SDL_EVENT_WINDOW_FOCUS_LOST&&event.window.windowID==SDL_GetWindowID(impl->window))impl->focus_event(false);
         if(event.type==SDL_EVENT_WINDOW_FOCUS_GAINED&&event.window.windowID==SDL_GetWindowID(impl->window))impl->focus_event(true);
         // Keyboard and controller input are ignored while another window has
@@ -2198,6 +2218,7 @@ void Platform::show_title(){
 }
 void Platform::hide_front_end(){if(impl->front.active()){impl->front.hide();impl->release_latch=true;}}
 FrontEndScreen Platform::front_end_screen()const{return impl->front.screen();}
+bool Platform::title_menu_shown()const{return impl->front.screen()==FrontEndScreen::Title&&!impl->front.asleep();}
 bool Platform::front_end_confirming()const{return impl->front.confirming();}
 std::string Platform::front_end_selection()const{return impl->front.selected_label();}
 void Platform::set_front_end_status(const std::string &text){impl->front.set_status(text);}
@@ -2207,6 +2228,7 @@ int Platform::front_end_player()const{return impl->front.player();}
 std::vector<JoinRequest> Platform::take_title_joins(){auto joins=std::move(impl->title_joins);impl->title_joins.clear();return joins;}
 void Platform::set_title_join_progress(int joining){impl->title_joining=joining;}
 void Platform::release_title_join(int player){impl->front.release_join(player);}
+void Platform::hold_title_start(bool on){impl->front.hold_start(on);}
 std::string Platform::front_end_transition(float *progress)const{return impl->front.transition_phase(progress);}
 std::array<JoinSlot,4> Platform::title_join_slots()const{return impl->front.join_slots();}
 bool Platform::multiplayer_synchronizing()const{const auto *m=impl->shared_multiplayer();return m&&m->synchronizing();}

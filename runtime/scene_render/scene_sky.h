@@ -31,6 +31,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <exception>
+#include <future>
 #include <initializer_list>
 #include <initializer_list>
 #include <stdexcept>
@@ -162,7 +164,7 @@ public:
         rel(lut_); rel(query_);
         rel(cur0_); rel(cur1_); rel(hist0_[0]); rel(hist0_[1]); rel(hist1_[0]); rel(hist1_[1]);
         rel(pso_cmarch_); rel(pso_cres_); rel(root_march_); rel(root_resolve_);
-        rel(pso_bg_); rel(pso_air_); rel(pso_measure_); rel(root_);
+        rel(pso_bg_); rel(pso_air_); rel(pso_air_s_); rel(pso_measure_); rel(root_);
         rel(dev_);
     }
     SkyPass(const SkyPass&) = delete;
@@ -401,6 +403,9 @@ public:
         if (half_) cmd->SetGraphicsRootDescriptorTable(6, gpu_handle(final_ ? kDescFinal1 : kDescFinal0));
         cmd->SetPipelineState(pso_air_);
         cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        cmd->DrawInstanced(3, 1, 0, 0);
+        // the second half of the pass (scene_sky_shaders.h): pso_air_ drew the empty pixels, pso_air_s_ draws the surfaces
+        cmd->SetPipelineState(pso_air_s_);
         cmd->DrawInstanced(3, 1, 0, 0);
         stamp(cmd, 3);
         x.ran_air = true;
@@ -719,19 +724,33 @@ private:
     }
 
     void create_pipelines() {
-        ID3DBlob* vs = compile("VSSky", "vs_5_0");
-        ID3DBlob* bg = compile("PSSkyBackground", "ps_5_0");
-        ID3DBlob* air = compile("PSSkyAerial", "ps_5_0");
-        ID3DBlob* cs = compile("CSSkyMeasure", "cs_5_0");
+        // The entry points compile side by side (FXC is single-threaded; the two halves of the aerial pass take the longest, a few
+        // seconds each on a cold cache). A failure is reported once every compile has finished.
+        static constexpr const char* kEntry[7][2] = {{"VSSky", "vs_5_0"}, {"PSSkyBackground", "ps_5_0"}, {"PSSkyAerialEmpty", "ps_5_0"},
+            {"PSSkyAerialSurface", "ps_5_0"}, {"CSSkyMeasure", "cs_5_0"}, {"CSCloudMarch", "cs_5_0"}, {"CSCloudResolve", "cs_5_0"}};
+        const int n = half_ ? 7 : 5;
+        std::future<ID3DBlob*> jobs[7];
+        for (int k = 0; k < n; ++k) jobs[k] = std::async(std::launch::async, [this, k] { return compile(kEntry[k][0], kEntry[k][1]); });
+        ID3DBlob* blob[7] = {};
+        std::exception_ptr failed;
+        for (int k = 0; k < n; ++k) {
+            try { blob[k] = jobs[k].get(); } catch (...) { if (!failed) failed = std::current_exception(); }
+        }
+        if (failed) {
+            for (ID3DBlob* b : blob) if (b) b->Release();
+            std::rethrow_exception(failed);
+        }
+        ID3DBlob *vs = blob[0], *bg = blob[1], *air = blob[2], *air_s = blob[3], *cs = blob[4];
         pso_bg_ = graphics(vs, bg, false);
         pso_air_ = graphics(vs, air, true);
+        pso_air_s_ = graphics(vs, air_s, true);
+        air_s->Release();
         D3D12_COMPUTE_PIPELINE_STATE_DESC cd{};
         cd.pRootSignature = root_;
         cd.CS = {cs->GetBufferPointer(), cs->GetBufferSize()};
         check(dev_->CreateComputePipelineState(&cd, __uuidof(ID3D12PipelineState), reinterpret_cast<void**>(&pso_measure_)), "sky measure pipeline");
         if (half_) {
-            ID3DBlob* cm = compile("CSCloudMarch", "cs_5_0");
-            ID3DBlob* cr = compile("CSCloudResolve", "cs_5_0");
+            ID3DBlob *cm = blob[5], *cr = blob[6];
             cd.pRootSignature = root_march_;
             cd.CS = {cm->GetBufferPointer(), cm->GetBufferSize()};
             check(dev_->CreateComputePipelineState(&cd, __uuidof(ID3D12PipelineState), reinterpret_cast<void**>(&pso_cmarch_)), "sky cloud march pipeline");
@@ -774,7 +793,7 @@ private:
     uint32_t w_ = 0, h_ = 0;
     std::string cache_;
     ID3D12RootSignature* root_ = nullptr;
-    ID3D12PipelineState *pso_bg_ = nullptr, *pso_air_ = nullptr, *pso_measure_ = nullptr;
+    ID3D12PipelineState *pso_bg_ = nullptr, *pso_air_ = nullptr, *pso_air_s_ = nullptr, *pso_measure_ = nullptr;   // pso_air_: empty pixels, pso_air_s_: surfaces
     // half-resolution clouds
     ID3D12DescriptorHeap* heap_ = nullptr;
     uint32_t base_ = 0, inc_ = 0, hw_ = 0, hh_ = 0;

@@ -294,7 +294,6 @@ extern uint8_t gdl_cheat_unlock_characters;
 extern uint8_t gdl_code_characters;
 extern uint8_t gdl_console_save_armed;  /* runtime/console_play.h */
 extern uint8_t gdl_console_gold_health;
-extern uint8_t gdl_gold_hooks;          /* runtime/gold_rules.h */
 extern uint8_t gdl_profile_hooks;       /* runtime/profile_play.h */
 extern uint8_t gdl_profile_no_timers;
 #ifdef __cplusplus
@@ -430,13 +429,15 @@ static inline __attribute__((always_inline)) int gdl_block_hooked(uint32_t first
     // Code characters (runtime/code_characters.h): the same choice range, and PlayerLoad 0x8001D6E4 up to its
     // model load `lw a3, 0xD0(s2)` at 0x8001D7E0.
     if(gdl_code_characters&&(((first_pc&~UINT32_C(0x20000000))-UINT32_C(0x80084170))<UINT32_C(0x110)
-                             ||((first_pc&~UINT32_C(0x20000000))-UINT32_C(0x8001D6E4))<UINT32_C(0x100)))return 1;
+                             ||((first_pc&~UINT32_C(0x20000000))-UINT32_C(0x8001D6E4))<UINT32_C(0x100)
+                             // the select panel's name: CsPlayerStatsShow 0x80082FE4 .. its return 0x80083340 and
+                             // DrawStringText 0x8004C710 .. its TextDraw call 0x8004C834 (code_characters.h kStatsNameCall)
+                             ||((first_pc&~UINT32_C(0x20000000))-UINT32_C(0x80082FE4))<UINT32_C(0x360)
+                             ||((first_pc&~UINT32_C(0x20000000))-UINT32_C(0x8004C710))<UINT32_C(0x128)))return 1;
     // Console play (runtime/console_play.h): PlayerUpdate's entry while a save is asked for or running,
     // and the two in-game credit return sites while health costs gold.
     if(first_pc==UINT32_C(0x80020280)&&gdl_console_save_armed)return 1;
     if((first_pc==UINT32_C(0x8001841C)||first_pc==UINT32_C(0x8002115C))&&gdl_console_gold_health)return 1;
-    /* Gold rules (runtime/gold_rules.h): MissileHitCreature / MissileHitObject entries, for drops. */
-    if((first_pc==UINT32_C(0x8008D538)||first_pc==UINT32_C(0x8008D3D4))&&gdl_gold_hooks)return 1;
     /* Named heroes (runtime/profile_play.h): entry fill, names, time limits. */
     {
         const int profile_block = gdl_profile_block(first_pc);

@@ -161,8 +161,9 @@ struct TextureKey {
     uint16_t width = 0, height = 0;
     uint8_t format = 0;
     uint32_t ncc[12] = {};
+    bool yellow_sorceress = false;      // requesting model, before texture-memory alias resolution
     bool operator==(const TextureKey& o) const {
-        return file_offset == o.file_offset && width == o.width && height == o.height && format == o.format && path == o.path &&
+        return yellow_sorceress == o.yellow_sorceress && file_offset == o.file_offset && width == o.width && height == o.height && format == o.format && path == o.path &&
                std::equal(ncc, ncc + 12, o.ncc);
     }
 };

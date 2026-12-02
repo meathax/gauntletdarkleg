@@ -245,11 +245,7 @@ void fx_gather(const GuestRam& ram, const SceneFrame& f, const ViewState& v) {
                 spent += multi;
                 const float hot[3] = {std::max(rgb[0], 0.9f), std::max(rgb[1], 0.45f), std::max(rgb[2], 0.1f)};
                 fx_group(kFxFlame, q.pos, sz * 0.35f, vel, 0.25f, hot, 1.0f, sz * 0.75f, 0.55f + 0.35f * profile.energy, 0.95f, multi, seed);
-                if (high && (seed & 1u) && spent < budget) {
-                    ++spent;
-                    const float grey[3] = {0.30f, 0.27f, 0.25f};
-                    fx_group(kFxSmoke, q.pos, sz * 0.4f, vel, 0.2f, grey, 0.0f, sz * 0.8f, 1.9f, 0.5f, 1, seed ^ 0x5bd1e995u);
-                }
+                // no smoke puffs from flames: lit by the flame's own light they read as a bright white cloud (user, 2026-12-02)
                 break;
             }
             case ParticleElement::kSmoke: {
@@ -344,8 +340,8 @@ void fx_gather(const GuestRam& ram, const SceneFrame& f, const ViewState& v) {
                 const float up[3] = {0, 0.4f * su, 0};
                 const float strength = base == kFxFireball ? 1.4f : 1.0f;
                 emit(kFxFlame, rate(0x11, (high ? 34.0f : 18.0f) * strength), 0.15f * su, up, 0.12f * su, tint, 1.0f, 0.75f * su, 0.62f, 0.95f, 1u);
-                const float rise[3] = {0, 0.8f * su, 0};
-                emit(kFxSmoke, rate(0x22, high ? 5.0f : 2.5f), 0.15f * su, rise, 0.15f * su, grey, 0.0f, 0.5f * su, 2.4f, 0.40f, 2u);
+                // no smoke from torches / flame jets / fireballs: lit by the flame's own point light the puffs blew out into a
+                // bright white cloud over every flame emitter (Valley flame traps, user 2026-12-02: remove it)
                 if (high) { const float ve[3] = {0, 1.4f * su, 0}; emit(kFxEmber, rate(0x33, 3.5f), 0.1f * su, ve, 1.1f * su, tint, 1.0f, 0.06f * su, 1.1f, 1.0f, 3u); }
                 break;
             }
@@ -375,7 +371,6 @@ void fx_gather(const GuestRam& ram, const SceneFrame& f, const ViewState& v) {
             case kFxLava: {
                 const float ve[3] = {0, 1.2f * su, 0};
                 emit(kFxEmber, rate(0x77, high ? 2.5f : 1.2f), std::min(radius, 8.0f) * 0.5f, ve, 0.9f * su, tint, 1.0f, 0.06f * su, 1.6f, 1.0f, 7u);
-                if (high) { const float rise[3] = {0, 0.7f * su, 0}; emit(kFxSmoke, rate(0x88, 0.8f), std::min(radius, 8.0f) * 0.5f, rise, 0.2f * su, grey, 0.0f, 0.9f * su, 3.0f, 0.30f, 8u); }
                 break;
             }
             case kFxSmokeSrc: {
@@ -531,10 +526,10 @@ void fx_gather(const GuestRam& ram, const SceneFrame& f, const ViewState& v) {
         const float up[3] = {0.0f, 1.2f, 0.0f}, drift[3] = {0.0f, 0.5f, 0.0f}, sparks[3] = {0.0f, 2.2f, 0.0f};
         switch (e.element) {
         case 1: {
-            const float hot[3] = {1.0f, 0.45f, 0.10f}, grey[3] = {0.22f, 0.20f, 0.19f};
+            const float hot[3] = {1.0f, 0.45f, 0.10f};
             if (age < 1.2f) emit(kFxFlame, 18.0f, 1, su, up, 0.4f, hot, 1.0f, su * 0.8f, 0.7f, 0.9f);
             emit(kFxEmber, 30.0f, 2, su * 1.2f, sparks, 1.4f, hot, 1.0f, 0.05f, 1.1f, 1.0f);
-            emit(kFxSmoke, 9.0f, 3, su, drift, 0.3f, grey, 0.0f, su * 1.1f, 2.2f, 0.55f);
+            // no smoke cloud off a burning kill either (flame emitters lost theirs, user 2026-12-02)
             break;
         }
         case 2: if (age < 1.1f) {

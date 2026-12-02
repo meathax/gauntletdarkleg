@@ -142,6 +142,31 @@ struct Params {
     // RT stays on the arcade's authored character and fog; these are no longer player options.
     float mood = 0.0f;
     float atmosphere = 0.0f;
+    // Lighting mood and specular of the traced lights (scene_relight.h, docs/NEXTGEN_OPTIONS_relight.md). With on == false and
+    // specular == 0 nothing below is read and the frame runs the unchanged shaders and constants (lighting_mood = arcade).
+    struct Relight {
+        bool on = false;                  // moody / dark on a gameplay frame
+        float curve[3] = {1, 1, 0};       // baked-light curve s, p, floor (the bounce sees the compressed light maps and vertex shade)
+        float unshaded = 1.0f;            // level of surfaces without baked light
+        float pre_scale = 1.0f;           // vertex-shaded (pre-lit) surfaces: scale after the curve
+        float actor_ambient = 1.0f;       // ambient share kept on game-lit actors
+        float shadow_world = 0.70f;       // key-light shadow of nearby casters on world / pre-lit receivers (arcade 0.70)
+        float shadow_far = 0.48f;         // ... of a distant occluder: the overhang rule (arcade 0.48)
+        float ao_world = 0.38f;           // ambient occlusion on the light-mapped world (arcade 0.38)
+        float ao_actor = 0.72f;           // ... on the ambient of lit / pre-lit objects (arcade 0.72)
+        float self_floor = 0.45f;         // direct light an actor keeps inside its own shadow (arcade 0.45)
+        float bounce_world = 0.5f;        // share of the bounce tint on the light-mapped world (arcade 0.5)
+        float bounce_gain = 0.0f;         // added bounce strength
+        float bounce_lo = 0.90f;          // lowest level the bounce may pull the ambient to (arcade 0.90)
+        float specular = 0.0f;            // specular lobe of the traced lights: gain (0 = off)
+        float specular_bound = 12.0f;     // its bound against the Lambert response (before Fresnel)
+        float specular_size = 0.5f;       // how much the emitter's angular size widens the lobe
+        float specular_roughness = 0.0f;  // test: roughness of every surface for the lobe (0 = the G-buffer's)
+        float emit_scale = 1.0f;          // lightfix: exposure of the traced light per mood (x kLightExposure)
+        float reach_scale = 1.0f;         // lightfix: reach of the dynamic lights per mood (x kLightReach): tighter pools in dark
+        float knee_scale = 1.0f;          // lightfix: soft knee of the emitted light per mood (x kLightKnee / kPtKnee): brighter pool cores
+        float world_floor = 0.0f;         // lightfix: least composite factor (shadow x occlusion x bounce) of the light-mapped world
+    } relight;
     // heap indices of the main-pass targets (SRV)
     uint32_t srv_depth = 0, srv_gbuf = 0, srv_albedo = 0, srv_motion = 0, srv_colour = 0, srv_material = 0;
 };
@@ -460,6 +485,7 @@ public:
         shadow_lights_ = std::clamp(p.shadow_lights, 1, kMaxShadowLights);
         fill_constants(cb, p, cur, prv);
         std::memcpy(c_->cb_p, &cb, sizeof cb);
+        use_relight(p.relight.on || p.relight.specular > 0.0f);
         const uint32_t gx = (p.window[2] - p.window[0] + 7) / 8, gy = (p.window[3] - p.window[1] + 7) / 8;
         const uint32_t tx = p.external_denoiser ? (w_ + 7) / 8 : gx, ty = p.external_denoiser ? (h_ + 7) / 8 : gy;
 
@@ -486,7 +512,7 @@ public:
             cmd->Dispatch((kGridCells + 63) / 64, 1, 1);
             uav_barrier(cmd.get());
             pmark(cmd.get(), "light_grid");
-            cmd->SetPipelineState(cache_update_.get());
+            cmd->SetPipelineState(relight_ ? cache_update_rl_.get() : cache_update_.get());
             cmd->Dispatch((cb.pu1[3] + 63) / 64, 1, 1);
             uav_barrier(cmd.get());
         }
@@ -498,7 +524,7 @@ public:
         const bool interleaved = cb.emit[3] > 0.5f;
         if (gx && gy) {
             if (restir_on) { uint32_t tf[12] = {}; tf[11] = RtRestir::trace_flags(rcfg, interleaved); cmd->SetComputeRoot32BitConstants(1, 12, tf, 0); }
-            cmd->SetPipelineState(trace_.get());      // with no instance every ray misses: unshadowed, unoccluded
+            cmd->SetPipelineState(relight_ ? trace_rl_.get() : trace_.get());      // with no instance every ray misses: unshadowed, unoccluded
             cmd->Dispatch(tx, ty, 1);
         }
         uav_barrier(cmd.get());
@@ -548,7 +574,8 @@ public:
         cmd->SetGraphicsRootShaderResourceView(4, vb_->GetGPUVirtualAddress());
         cmd->SetGraphicsRootShaderResourceView(5, ib_->GetGPUVirtualAddress());
         cmd->SetGraphicsRootShaderResourceView(6, c_->lights->GetGPUVirtualAddress());
-        cmd->SetPipelineState(character_composite_ ? composite_char_.get() : composite_.get());
+        cmd->SetPipelineState(relight_ ? (character_composite_ ? composite_char_rl_.get() : composite_rl_.get())
+                                       : (character_composite_ ? composite_char_.get() : composite_.get()));
         cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         cmd->DrawInstanced(3, 1, 0, 0);
         cmark(cmd.get(), 5, character_composite_ ? "composite_char" : "composite");
@@ -600,6 +627,7 @@ private:
         float w2v[3][4];    // world -> camera (view) rows
         float pt3[4];       // composite knee of the emitted light, bounce damping of the lights in the cache, crowd easing
         float pt4[4];       // bounce quality 0..3, bounce depth 1..4, translucent shadows level 0..2, reserved
+        float rl0[4], rl1[4], rl2[4], rl3[4];   // lighting mood / specular (rt_shaders.hlsl, GDL_RELIGHT variants only)
     };
     struct PtLight { float pos_range[4], color_intensity[4], radius[4]; };      // t4: position + range, colour + intensity, emitter radius
     static_assert(sizeof(PtLight) == 48);
@@ -728,6 +756,33 @@ private:
         void* q = nullptr;
         check(r->Map(0, nullptr, &q), "Map");
         return static_cast<uint8_t*>(q);
+    }
+    // Lighting mood / specular of the traced lights: the Rl variants of the shaders that read them (rt_shaders.hlsl GDL_RELIGHT),
+    // created on the first frame that needs them. Off: the pipelines of the unchanged shaders, as before.
+    void use_relight(bool on) {
+        relight_ = on;
+        if (restir_) restir_->use_relight(on);
+        if (!on || trace_rl_) return;
+        trace_rl_ = compute(kCSTraceRl, sizeof kCSTraceRl);
+        if (pt_enabled_) cache_update_rl_ = compute(kCSCacheUpdateRl, sizeof kCSCacheUpdateRl);
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC d{};
+        d.pRootSignature = rs_.get();
+        d.VS = {kVSComposite, sizeof kVSComposite};
+        d.PS = {kPSCompositeRl, sizeof kPSCompositeRl};
+        D3D12_RENDER_TARGET_BLEND_DESC& b = d.BlendState.RenderTarget[0];
+        b.BlendEnable = TRUE; b.BlendOp = b.BlendOpAlpha = D3D12_BLEND_OP_ADD;
+        b.SrcBlend = D3D12_BLEND_ONE; b.DestBlend = D3D12_BLEND_SRC1_COLOR;     // dst * mul + add
+        b.SrcBlendAlpha = D3D12_BLEND_ZERO; b.DestBlendAlpha = D3D12_BLEND_ONE;
+        b.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+        d.SampleMask = ~0u;
+        d.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID; d.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+        d.RasterizerState.DepthClipEnable = TRUE;
+        d.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        d.NumRenderTargets = 1; d.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+        d.SampleDesc.Count = 1;
+        check(dev_->CreateGraphicsPipelineState(&d, __uuidof(ID3D12PipelineState), reinterpret_cast<void**>(composite_rl_.put())), "rt composite pipeline (relight)");
+        d.PS = {kPSCompositeCharRl, sizeof kPSCompositeCharRl};
+        check(dev_->CreateGraphicsPipelineState(&d, __uuidof(ID3D12PipelineState), reinterpret_cast<void**>(composite_char_rl_.put())), "rt character composite pipeline (relight)");
     }
     Ref<ID3D12PipelineState> compute(const uint8_t* code, size_t n) {
         D3D12_COMPUTE_PIPELINE_STATE_DESC d{};
@@ -917,6 +972,12 @@ private:
         // casters keep 0.48 (rt_shaders.hlsl, CSTrace). GDL_SCENE_RT_SHADOW_STRENGTH overrides (tuning).
         static const float floor_shadow = pt_env("GDL_SCENE_RT_SHADOW_STRENGTH", 0.70f);
         cb.strength[3] = std::clamp(floor_shadow + mood * 0.22f, 0.0f, 1.0f);
+        if (p.relight.on) {
+            // lighting mood: the caps that keep traced shadows / occlusion from darkening the arcade picture are lifted
+            cb.strength[0] = p.relight.ao_actor; cb.strength[1] = p.relight.ao_world;
+            cb.strength[2] = std::min(cb.strength[2] + p.relight.bounce_gain, 0.95f);
+            cb.strength[3] = std::clamp(p.relight.shadow_world, 0.0f, 1.0f);
+        }
         std::memcpy(cb.shadeg, p.shade, 16);
         cb.light[0] = p.light_vec[0]; cb.light[1] = p.light_vec[1]; cb.light[2] = p.light_vec[2]; cb.light[3] = p.light_intensity;
         cb.sky[0] = p.clear_rgb[0] * 0.6f; cb.sky[1] = p.clear_rgb[1] * 0.6f; cb.sky[2] = p.clear_rgb[2] * 0.6f; cb.sky[3] = 0.2f;   // bounce hue: at most 20% per channel off grey
@@ -927,7 +988,7 @@ private:
         cb.gi_ref[0] = 0.30f;
         // the bounce may lift or lower the ambient within these bounds: dark corners stay readable (Sin lesson: bounded
         // response on dark receivers); colour from emitters arrives through the emitted-light term instead
-        cb.gi_ref[1] = 0.90f;
+        cb.gi_ref[1] = p.relight.on ? p.relight.bounce_lo : 0.90f;
         cb.gi_ref[2] = 1.15f;   // 2026-11-26: 1.45 brightened the ambient of every object and room by up to half (washed out)
         cb.gi_ref[3] = static_cast<float>(p.debug_view);
         cb.atmosphere[0] = std::clamp(p.atmosphere * 0.5f, 0.0f, 1.0f);
@@ -946,7 +1007,7 @@ private:
             std::memcpy(cb.light_data[i * 3 + 1], p.lights[i].direction_kind, 16);
             std::memcpy(cb.light_data[i * 3 + 2], p.lights[i].color_intensity, 16);
             // the gathered range is the size of the effect itself; its light reaches about twice as far
-            if (cb.light_data[i * 3 + 0][3] > 0.0f) cb.light_data[i * 3 + 0][3] *= kLightReach;
+            if (cb.light_data[i * 3 + 0][3] > 0.0f) cb.light_data[i * 3 + 0][3] *= kLightReach * p.relight.reach_scale;   // [lightfix] reach per mood (1 = arcade)
             // effect colours come from the average texel of the flame / spell texture (dark fringes included): keep
             // the hue, normalise the brightest channel to 1, so the intensity alone sets the light's strength
             float* rgb = cb.light_data[i * 3 + 2];
@@ -970,6 +1031,11 @@ private:
         // tracing needed a 2.4 gain against it.
         static const float exposure = pt_env("GDL_SCENE_LIGHT_EXPOSURE", kLightExposure);
         cb.emit[0] = exposure * (pt > 0 ? emit_gain[std::max(pt + 1, lvl)] * pt_gain() : emit_gain[std::max(lvl, gi_level > 0 ? 1 : 0)]);
+        // [lightfix] the game's fade: its shade globals (0x80244EA0, pre-lit scale 255 = full) fall to zero and below when it
+        // fades the world to black or dims it; the traced light (lights, emissive surfaces, highlights) follows the same factor
+        // instead of lighting a black screen. 1 (every ordinary frame) leaves the constant untouched.
+        if (const float fade = std::clamp(p.shade[2] / 255.0f, 0.0f, 1.0f); fade < 1.0f) cb.emit[0] *= fade;
+        if (p.relight.emit_scale != 1.0f) cb.emit[0] *= p.relight.emit_scale;
         cb.emit[1] = 12.0f;
         cb.emit[2] = 2.0f;
         cb.emit[3] = interleave ? 1.0f : 0.0f;
@@ -986,6 +1052,8 @@ private:
         for (int r = 0; r < 3; ++r) { for (int c = 0; c < 3; ++c) cb.v2w[r][c] = p.view_rot[c * 3 + r]; cb.v2w[r][3] = 0.0f; }
         fill_path_tracing(cb, p, pt);
         cb.pt3[0] = pt > 0 ? pt_env("GDL_SCENE_PT_KNEE", kPtKnee) : pt_env("GDL_SCENE_LIGHT_KNEE", kLightKnee);   // composite knee
+        // [lightfix] per mood, from the direct tiers' knee on every tier (path tracing's own 1.6 left its pools a fifth dimmer)
+        if (p.relight.knee_scale != 1.0f) cb.pt3[0] = pt_env("GDL_SCENE_LIGHT_KNEE", kLightKnee) * p.relight.knee_scale;
         cb.pt3[2] = pt_env("GDL_SCENE_PT_CROWD", kLightCrowd);                                                      // all tiers
         // Bounce lighting quality: scale the bounce ray budget of RTGI and path tracing (low = 1 ray, medium = 2,
         // off = none: direct light and shadows only). Depth and translucent shadows travel in pt4.
@@ -997,6 +1065,12 @@ private:
         cb.pt4[1] = static_cast<float>(std::clamp(p.bounce_depth, 1, 4));
         cb.pt4[2] = static_cast<float>(std::clamp(p.translucent_shadows, 0, 2));
         cb.pt4[3] = 0.0f;
+        // lighting mood / specular of the traced lights (read by the Rl shader variants only)
+        const Params::Relight& rl = p.relight;
+        cb.rl0[0] = rl.curve[0]; cb.rl0[1] = rl.curve[1]; cb.rl0[2] = rl.curve[2]; cb.rl0[3] = rl.on ? 1.0f : 0.0f;
+        cb.rl1[0] = rl.unshaded; cb.rl1[1] = rl.actor_ambient; cb.rl1[2] = rl.shadow_far; cb.rl1[3] = rl.self_floor;
+        cb.rl3[0] = rl.pre_scale; cb.rl3[1] = rl.specular_roughness; cb.rl3[2] = 0.0f; cb.rl3[3] = rl.world_floor;
+        cb.rl2[0] = rl.bounce_world; cb.rl2[1] = rl.specular; cb.rl2[2] = rl.specular_bound; cb.rl2[3] = rl.specular_size;
         history_ok_ = true;
     }
 
@@ -1040,7 +1114,7 @@ private:
             PtLight o{};
             for (int k = 0; k < 3; ++k) o.pos_range[k] = l.position_range[k];
             const float range = l.position_range[3];
-            o.pos_range[3] = range > 0.0f ? range * kLightReach : 0.0f;
+            o.pos_range[3] = range > 0.0f ? range * kLightReach * p.relight.reach_scale : 0.0f;   // [lightfix] reach per mood (1 = arcade)
             const float peak = std::max({l.color_intensity[0], l.color_intensity[1], l.color_intensity[2]});
             for (int k = 0; k < 3; ++k) o.color_intensity[k] = peak > 1e-4f ? l.color_intensity[k] / peak : l.color_intensity[k];
             o.color_intensity[3] = l.color_intensity[3];
@@ -1059,6 +1133,8 @@ private:
     Ref<ID3D12RootSignature> rs_;
     Ref<ID3D12PipelineState> trace_, temporal_, atrous_, atrous1_, atrous2_, composite_, grid_, cache_update_, cache_clear_, composite_char_;
     bool character_composite_ = false;     // character shading is on: composite with PSCompositeChar (the plain PSComposite otherwise)
+    Ref<ID3D12PipelineState> trace_rl_, cache_update_rl_, composite_rl_, composite_char_rl_;   // lighting mood / specular variants (use_relight)
+    bool relight_ = false;
     Ref<ID3D12Resource> cache_buf_, grid_buf_;
     std::unique_ptr<RtRestir> restir_;      // ReSTIR DI / GI (path tracing only)
     bool pt_enabled_ = false, pt_clear_ = false, adapt_ = false;

@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstring>
 #include <stdexcept>
+#include <thread>
 
 namespace gdl::gpu {
 namespace {
@@ -33,6 +34,7 @@ GpuContext make_context(bool warp,bool through_provider) {
     D3D12_COMMAND_QUEUE_DESC queue{};queue.Type=D3D12_COMMAND_LIST_TYPE_DIRECT;
     hr=c.device->CreateCommandQueue(&queue,__uuidof(ID3D12CommandQueue),reinterpret_cast<void**>(&c.queue));
     if(FAILED(hr))context_fail("CreateCommandQueue",hr);
+    if(through_provider)provider.device_created(c.device);
     return c;
 }
 }
@@ -62,6 +64,12 @@ GpuContext& shared_context() {
     return shared.context;
 }
 GpuContext create_private_context(bool warp){return make_context(warp,false);}
+// Start-up: factory, adapter and device (100-200 ms) are made on a worker while the program initialises SDL and
+// opens its window; the presenter's shared_context() then finds them or waits for the rest. Call only after the
+// device provider is installed. A failure is left to the first real caller (the static is retried).
+void prewarm_shared_context() {
+    std::thread([]{try{shared_context();}catch(...){}}).detach();
+}
 
 void wait_for_queue_idle(GpuContext& context) {
     ID3D12Fence* fence=nullptr;

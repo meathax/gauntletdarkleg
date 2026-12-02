@@ -590,7 +590,9 @@ bool TextureSource::resolve(const GuestRam& s, uint32_t tid, TextureKey& key) {
     TextureDesc d;
     if (!files_ || !describe(s, tid, d)) return false;
     for (int hop = 0; hop < 2; ++hop) {
-        const std::string path = model_dir(s, d.id >> 16) + "/textures.rom";
+        const std::string dir = model_dir(s, d.id >> 16);
+        if (hop == 0) key.yellow_sorceress = dir == "/players/sor/yel00";
+        const std::string path = dir + "/textures.rom";
         const int64_t size = files_->file_size(path);
         if (size < 0) return false;
         const unsigned fmt = d.format;

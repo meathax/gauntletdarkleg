@@ -55,10 +55,10 @@ target_link_libraries(gdl_video_output PUBLIC gdl_output_paths)
 add_library(gdl_analog_movement STATIC runtime/analog_movement.cpp)
 target_include_directories(gdl_analog_movement PUBLIC runtime)
 # The single save (runtime/save_profile.*, docs/save_game.md): heroes, names, seat tables. Shared by the runtime, the UI and the party service.
-add_library(gdl_save_profile STATIC runtime/save_profile.cpp runtime/treasury.cpp runtime/gold_progress.cpp)
+add_library(gdl_save_profile STATIC runtime/save_profile.cpp)
 target_include_directories(gdl_save_profile PUBLIC runtime)
 set_target_properties(gdl_save_profile PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON)
-add_library(gdl_runtime STATIC runtime/runtime.cpp runtime/console_play.cpp runtime/gold_rules.cpp runtime/profile_play.cpp runtime/elf.cpp runtime/state_io.cpp runtime/mame_hotspots.cpp runtime/guest_interp.cpp)
+add_library(gdl_runtime STATIC runtime/runtime.cpp runtime/console_play.cpp runtime/profile_play.cpp runtime/elf.cpp runtime/state_io.cpp runtime/mame_hotspots.cpp runtime/guest_interp.cpp)
 target_link_libraries(gdl_runtime PUBLIC gdl_analog_movement gdl_save_profile)
 set_target_properties(gdl_runtime PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON)
 target_include_directories(gdl_runtime PUBLIC runtime)
@@ -328,17 +328,7 @@ if(GDL_ENABLE_SDL)
     add_dependencies(gdl_pc_menu gdl_pc_ui_verify)
     target_include_directories(gdl_pc_menu PUBLIC runtime "${GDL_COMMON_UI_VENDOR}")
     target_link_libraries(gdl_pc_menu PUBLIC gdl_settings_transaction gdl_imgui)
-    add_library(gdl_platform STATIC runtime/platform.cpp runtime/ui_sounds.cpp runtime/ui/achievements_screen.cpp runtime/ui/profile_screen.cpp runtime/update_check.cpp)
-    # Gold progress on screen (runtime/ui/gold_hud.*): our own HD rank emblems, coin and chest (tools/ui_art/make_gold_art.py),
-    # one lossless WebP atlas embedded like the menu fonts.
-    set(GDL_GOLD_ART_CPP "${CMAKE_CURRENT_BINARY_DIR}/gdl_gold_art.cpp")
-    add_custom_command(OUTPUT "${GDL_GOLD_ART_CPP}"
-      COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/embed_files.py" "${GDL_GOLD_ART_CPP}"
-        "gdl_gold_art=${CMAKE_CURRENT_SOURCE_DIR}/assets/ui/gold_art.webp"
-      DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tools/embed_files.py" "${CMAKE_CURRENT_SOURCE_DIR}/assets/ui/gold_art.webp"
-      COMMENT "Embedding the gold progress art"
-      VERBATIM)
-    target_sources(gdl_platform PRIVATE runtime/ui/gold_hud.cpp "${GDL_GOLD_ART_CPP}")
+    add_library(gdl_platform STATIC runtime/platform.cpp runtime/ui_sounds.cpp runtime/ui/achievements_screen.cpp runtime/ui/hall_of_heroes_screen.cpp runtime/ui/profile_screen.cpp runtime/update_check.cpp)
     # Title update check (runtime/update_check.h): the release tag this build is made from.
     if(NOT DEFINED GDL_RELEASE_VERSION)
       execute_process(COMMAND git describe --tags --abbrev=0 --match "v[0-9]*"
@@ -468,20 +458,13 @@ if(GDL_BUILD_TESTS)
   target_include_directories(gdl_code_char_art_tests PRIVATE runtime)
   add_test(NAME code_char_art COMMAND gdl_code_char_art_tests)
   # Console-style play (runtime/console_play.*): save injection, gold-priced health, holds, hero registry and entry fill.
-  add_executable(gdl_console_play_tests tests/console_play_tests.cpp runtime/console_play.cpp runtime/gold_rules.cpp)
+  add_executable(gdl_console_play_tests tests/console_play_tests.cpp runtime/console_play.cpp)
   target_include_directories(gdl_console_play_tests PRIVATE runtime)
-  target_link_libraries(gdl_console_play_tests PRIVATE gdl_save_profile)
   set_target_properties(gdl_console_play_tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON)
   add_test(NAME console_play COMMAND gdl_console_play_tests)
-  # Gold rules and the Treasury (runtime/gold_rules.*, runtime/treasury.*): drops, bounties, death costs, ranks.
-  add_executable(gdl_gold_rules_tests tests/gold_rules_tests.cpp runtime/console_play.cpp runtime/gold_rules.cpp)
-  target_include_directories(gdl_gold_rules_tests PRIVATE runtime)
-  target_link_libraries(gdl_gold_rules_tests PRIVATE gdl_save_profile)
-  set_target_properties(gdl_gold_rules_tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON)
-  add_test(NAME gold_rules COMMAND gdl_gold_rules_tests)
   # Named heroes and the single save (runtime/save_profile.*, runtime/profile_play.*): names, keys, the save file,
   # seat tables, and the entry fill / name / timer hooks on synthetic guest RAM.
-  add_executable(gdl_save_profile_tests tests/save_profile_tests.cpp runtime/console_play.cpp runtime/gold_rules.cpp runtime/profile_play.cpp)
+  add_executable(gdl_save_profile_tests tests/save_profile_tests.cpp runtime/console_play.cpp runtime/profile_play.cpp)
   target_link_libraries(gdl_save_profile_tests PRIVATE gdl_save_profile)
   set_target_properties(gdl_save_profile_tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON)
   add_test(NAME save_profile COMMAND gdl_save_profile_tests)
@@ -512,6 +495,7 @@ if(GDL_BUILD_TESTS)
     set_target_properties(gdl_hd_texture_webp_tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON)
     target_include_directories(gdl_hd_texture_webp_tests PRIVATE runtime)
     target_link_libraries(gdl_hd_texture_webp_tests PRIVATE gdl_texture_webp)
+    target_compile_definitions(gdl_hd_texture_webp_tests PRIVATE GDL_PROPS_PACK="${CMAKE_CURRENT_SOURCE_DIR}/assets/props3d/props3d")
     if(WIN32)
       target_link_libraries(gdl_hd_texture_webp_tests PRIVATE windowscodecs ole32)
     endif()
@@ -923,11 +907,6 @@ if(GDL_BUILD_TESTS)
     set_tests_properties(pc_options_extras PROPERTIES TIMEOUT 30)
     add_executable(gdl_options_extras_capture EXCLUDE_FROM_ALL tests/options_extras_capture.cpp)
     target_link_libraries(gdl_options_extras_capture PRIVATE gdl_pc_menu)
-    if(TARGET gdl_platform)
-      # Headless pictures of the gold progress UI (runtime/ui/gold_hud.*): board, card, banner, pause card, Load Game rows.
-      add_executable(gdl_gold_hud_capture EXCLUDE_FROM_ALL tests/gold_hud_capture.cpp)
-      target_link_libraries(gdl_gold_hud_capture PRIVATE gdl_platform)
-    endif()
     # Option preview thumbnails: plan, cache keys, skip rules, manifest, resume and cancel of the job, capture director.
     add_executable(gdl_option_previews_tests tests/option_previews_tests.cpp)
     target_link_libraries(gdl_option_previews_tests PRIVATE gdl_pc_menu)

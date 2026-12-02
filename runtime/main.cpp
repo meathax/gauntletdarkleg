@@ -8,8 +8,6 @@
 #include "code_characters.h"
 #include "boss_pace.h"
 #include "console_play.h"
-#include "gold_rules.h"
-#include "treasury.h"
 #include "profile_play.h"
 #include "save_profile.h"
 #include "achievements/achievements.h"
@@ -42,7 +40,6 @@
 #include "ui/hero_overlay.h"
 #include "select3d/select3d_overlay.h"   // select3d hook
 #include "ui/profile_screen.h"
-#include "ui/gold_hud.h"
 #include "input_adapter.h"
 #include "netplay.h"
 #include "host_pause.h"
@@ -75,6 +72,11 @@ extern "C" __declspec(dllimport) unsigned long __stdcall GetModuleFileNameW(void
 namespace gdl::gpu { void install_device_provider_early(); }
 #else
 namespace gdl::gpu { void install_device_provider_early() __attribute__((weak)); }
+#endif
+#ifdef _MSC_VER
+namespace gdl::gpu { void prewarm_shared_context(); }
+#else
+namespace gdl::gpu { void prewarm_shared_context() __attribute__((weak)); }
 #endif
 #endif
 // Option preview capture child runs (GDL_PREVIEW_JOB, runtime/gpu/scene_preview_capture.h) hold the guest paused on
@@ -192,6 +194,32 @@ static uint32_t guest_half(const gdl::Machine &machine,uint32_t address) {
     const size_t offset=address&0x1FFFFFFFu;uint16_t value=0;
     if(offset+2<=machine.ram.size())std::memcpy(&value,machine.ram.data()+offset,2);
     return value;
+}
+// The PC title menu draws the logo itself: while it shows, the attract's own LOGO_B blit (AttractLogoShow
+// 0x80080B70, G_ATR_LOGO 0x80155638, hidden byte +4 as the game's own HUD toggles use) is hidden and the
+// "FREE"/"PLAY" strings CreditsDraw 0x80018530 prints read empty. Both come back the moment the menu is gone
+// (idle fly-overs, character select, play). The blit is touched only while it still sits at AttractLogoShow's
+// position: its pool slot is reused once the logo is freed.
+static void hide_attract_extras(gdl::Machine &machine,bool hide) {
+    static constexpr uint32_t kLogo=0x80155638u,kFree=0x80126550u,kPlay=0x80126558u;
+    static uint8_t saved[2]={0,0};
+    static uint32_t hidden_logo=0;
+    const auto byte=[&](uint32_t a){const size_t o=a&0x1FFFFFFFu;return o<machine.ram.size()?machine.ram[o]:uint8_t(0);};
+    const auto is_logo=[&](uint32_t b){
+        if(!b||(b&0x1FFFFFFFu)+0x10u>machine.ram.size())return false;
+        const int16_t x=int16_t(guest_half(machine,b+8u)),y=int16_t(guest_half(machine,b+0xAu));
+        return x==0x170&&(y==-0xEC||y==-0x130);
+    };
+    const uint32_t strings[2]={kFree,kPlay};const char *words[2]={"FREE","PLAY"};
+    for(int i=0;i<2;++i) {
+        const uint8_t first=byte(strings[i]);
+        if(hide&&first==uint8_t(words[i][0])&&byte(strings[i]+1)==uint8_t(words[i][1])){saved[i]=first;machine.write(strings[i],1,0);}
+        else if(!hide&&saved[i]&&first==0){machine.write(strings[i],1,saved[i]);saved[i]=0;}
+    }
+    const uint32_t logo=guest_word(machine,kLogo);
+    if(hide&&is_logo(logo)){if(byte(logo+4u)==0){machine.write(logo+4u,1,1);hidden_logo=logo;}}
+    else if(hidden_logo){if(hidden_logo==logo&&is_logo(logo)&&byte(logo+4u)==1)machine.write(logo+4u,1,0);hidden_logo=0;}
+    if(hide&&hidden_logo&&hidden_logo!=logo)hidden_logo=0;
 }
 // Online drop-out (docs/multiplayer.md): a hero whose seat is empty in the authoritative
 // tick (its player left or lost connection) dies the way the autoplay "die" end does:
@@ -1219,7 +1247,7 @@ static void wipe_saves(gdl::Machine &machine,PlaySaves &saves) {
     gdl_hardware_discard_disk_overlay();
     factory_nvram();
     machine.nvram_file_bytes.clear();saves.last_cmos.clear();
-    gdl::profile::wipe();gdl::treasury::wipe();gdl::gold::reset();
+    gdl::profile::wipe();
     if(!g_new_game_hero.empty()){gdl::profile::create(g_new_game_hero);g_new_game_hero.clear();}
     gdl::profile_play::clear_seats();gdl::profile_play::reset_tracking();
     std::cout<<"Save: New Game - the save was erased (a copy is in "<<(root/"autobackup").string()<<")"<<std::endl;
@@ -1232,22 +1260,6 @@ static void console_play_poll(gdl::Machine &machine,PlaySaves &saves,gdl::Platfo
     const auto now=std::chrono::steady_clock::now();
     gdl::console::set_gold_health(c.free_play&&c.health_gold>0.0f,c.health_gold);
     gdl::console::hold(ram,c.free_play,!c.continue_countdown);
-    // Gold rules (docs/gold_economy.md): drops, bounties, death costs and each hero's hoard.
-    if(gdl::gold::active()) {
-        std::array<gdl::gold::Hero,4> heroes;
-        for(int p=0;p<4;++p)if(const auto seat=gdl::profile_play::seat(p);seat.set&&!seat.online)heroes[size_t(p)]={seat.name,seat.code};
-        gdl::gold::set_heroes(heroes);
-        for(const auto &line:gdl::gold::poll(ram))std::cout<<line<<std::endl;
-    }
-    // Gold progress on screen (ui/gold_hud.h): the level-end bounty board, rank-up banners, the pause card's hero.
-    {
-        std::array<gdl::gold_hud::Seat,4> seats;
-        for(int p=0;p<4;++p) {
-            if(const auto seat=gdl::profile_play::seat(p);seat.set&&!seat.online){seats[size_t(p)].name=seat.name;seats[size_t(p)].code=seat.code;}
-            seats[size_t(p)].gold=int(ram.u32(gdl::console::record(p)+gdl::console::kGold));
-        }
-        gdl::gold_hud::feed(ram.u32(gdl::console::kGameState),seats,gdl::gold::take_bounties(),gdl::gold::take_rank_ups());
-    }
     if(platform) {
         std::array<int,4> gold{};
         for(int p=0;p<4;++p)gold[size_t(p)]=int(ram.u32(gdl::console::record(p)+gdl::console::kGold));
@@ -1762,8 +1774,13 @@ int main(int argc,char **argv) {
             if(local.tm_year+1900<2000||local.tm_year+1900>2099)return fallback;
             char text[32];std::strftime(text,sizeof(text),"%Y-%m-%dT%H:%M:%S",&local);return std::string(text);
         };
-        // The castle checkpoint's launch profile (castle_boot_cache.h): settings that change the booted state, and the day.
-        const auto castle_profile=[&](const std::string &seed){return settings.joystick_mode+"|"+std::to_string(settings.arcade_anisotropy())+"|"+seed.substr(0,10);};
+        // The castle checkpoint's launch profile (castle_boot_cache.h): settings that change the booted state.
+        // Not the day (2026-12-02): every first start of a day booted the whole arcade start-up (~8 s). The date
+        // only seeds the run like the time of day does (checkpoints of one day at two times differ as much as two
+        // days), the game reads it live from the RTC (set to now on restore) and only shows it on operator
+        // screens; no calendar-driven gameplay exists in the program (src/os/timekeeper_db620.c,
+        // src/libc/calendar_guest.c). "v2" keeps checkpoints made with the dated key from being matched.
+        const auto castle_profile=[&](const std::string &seed){(void)seed;return settings.joystick_mode+"|"+std::to_string(settings.arcade_anisotropy())+"|v2";};
 #ifdef GDL_HAVE_IMPORT
         const std::filesystem::path data_folder=!data_dir.empty()?gdl::import::text_path(data_dir):
             !data_root.empty()?data_root/"game":gdl::import::default_data_folder();
@@ -1887,8 +1904,8 @@ int main(int argc,char **argv) {
                 // New Game erases them without asking. A profile is written at once, so this is decided only once.
                 std::error_code pe;
                 g_saves_before_profile=!std::filesystem::is_regular_file(root/"profile.txt",pe)&&std::filesystem::is_regular_file(root/"disk.gdlovl",pe);
-                gdl::profile::open(root);gdl::treasury::open(root);
-                if(!std::filesystem::is_regular_file(root/"profile.txt",pe)){gdl::profile::wipe();gdl::treasury::wipe();}
+                gdl::profile::open(root);
+                if(!std::filesystem::is_regular_file(root/"profile.txt",pe))gdl::profile::wipe();
             }
             play_saves.cmos=(root/"timekeeper.bin").string();play_saves.pic=(root/"pic_nvram.bin").string();play_saves.overlay=(root/"disk.gdlovl").string();
             disk_overlay=play_saves.overlay;save_nvram=play_saves.cmos;save_pic_nvram=play_saves.pic;
@@ -2013,6 +2030,9 @@ int main(int argc,char **argv) {
         if(!settings_menu&&window&&!headless)bridge_renderer_settings(settings);
 #ifdef _WIN32
         if(streamline_always)gdl::gpu::install_device_provider_early(); // idempotent: the scene source may have done it
+        // The D3D12 device is made on a worker while SDL starts and the window opens (the provider is final here).
+        if(streamline_always&&gdl::gpu::prewarm_shared_context&&!(std::getenv("GDL_PRESENTER")&&std::string(std::getenv("GDL_PRESENTER"))=="sdl"))
+            gdl::gpu::prewarm_shared_context();
 #endif
         apply_audio_boost(settings);
         std::unique_ptr<gdl::Platform> platform;
@@ -2398,13 +2418,23 @@ int main(int argc,char **argv) {
                      <<double(demo_prepare_spec.show_to)/250e6<<" s)"<<std::endl;
         }
         // Title theme (runtime/title_theme.h): the game's own title.s, read from the player's disk image.
-        if(platform&&(implicit_play||title_screen)&&native_boot&&!replay&&!prepare_castle&&!std::getenv("GDL_NO_TITLE_THEME")) {
-            try {
+        // Read and decoded on a worker since 2026-12-02 (about 100 ms that held back the first picture); the main
+        // loop hands it to the platform when it is ready (deliver_title_theme).
+        std::future<std::vector<int16_t>> title_theme;
+        if(platform&&(implicit_play||title_screen)&&native_boot&&!replay&&!prepare_castle&&!std::getenv("GDL_NO_TITLE_THEME"))
+            title_theme=std::async(std::launch::async,[disk]{
                 std::vector<int16_t> theme;
-                if(gdl::title_theme_read(disk,theme)){std::cout<<"Title theme: castle1.s ("<<double(theme.size()/2)/gdl::kTitleThemeRate<<" s)"<<std::endl;
-                    platform->set_title_music(std::move(theme),gdl::kTitleThemeRate,gdl::kTitleThemeNormal);}
-            } catch(const std::exception &e){std::cerr<<"Title theme unavailable: "<<e.what()<<'\n';}
-        }
+                try{if(!gdl::title_theme_read(disk,theme))theme.clear();}
+                catch(const std::exception &e){std::cerr<<"Title theme unavailable: "<<e.what()<<'\n';theme.clear();}
+                return theme;
+            });
+        const auto deliver_title_theme=[&]{
+            if(!title_theme.valid()||title_theme.wait_for(std::chrono::seconds(0))!=std::future_status::ready)return;
+            auto theme=title_theme.get();
+            if(theme.empty())return;
+            std::cout<<"Title theme: castle1.s ("<<double(theme.size()/2)/gdl::kTitleThemeRate<<" s)"<<std::endl;
+            platform->set_title_music(std::move(theme),gdl::kTitleThemeRate,gdl::kTitleThemeNormal);
+        };
         if(platform&&(implicit_play||title_screen)&&native_boot&&!replay&&!prepare_castle&&!save_dir.empty()&&!std::getenv("GDL_NO_ATTRACT_DEMOS")) {
             try {
                 const auto dir=std::filesystem::path(save_dir)/"attract_demos";
@@ -2567,7 +2597,12 @@ int main(int argc,char **argv) {
 #ifdef GDL_HAS_SDL
                 // The save (docs/save_game.md): New Game starts from blank saves; leaving a party brings this PC's own back.
                 // The flag drops only once the blank save holds the new hero: the UI thread waits on it before it looks the hero up.
-                if(menu_exit&&g_new_game_wipe.load()){wipe_saves(machine,play_saves);g_online_saves_held.store(false);g_new_game_wipe.store(false);}
+                // The board is about to boot again: no attract is ready until a host poll of the new boot says so. Without this
+                // the UI thread could start a hero against the pre-reset status (attract ready), press START into the boot, give
+                // up, and leave the player in an attract with the title gone (2026-12-02).
+                if(platform)platform->set_game_status(0);
+                const bool new_game_wipe=menu_exit&&g_new_game_wipe.load();
+                if(new_game_wipe){wipe_saves(machine,play_saves);g_online_saves_held.store(false);}
                 else if(menu_exit&&g_online_saves_held.load()&&platform&&!platform->multiplayer_active()&&!platform->multiplayer_launched()) {
                     if(play_saves.active())reload_local_saves(machine,play_saves);
                     g_online_saves_held.store(false);
@@ -2581,6 +2616,9 @@ int main(int argc,char **argv) {
                 if(fast_boot_wanted)g_fast_boot.store(true);
                 gdl::native_boot_devices(machine);
                 entry=machine.ctx.pc;
+#ifdef GDL_HAS_SDL
+                if(new_game_wipe)g_new_game_wipe.store(false);   // the hero may start now: the status above is the new boot's
+#endif
             }
         };
 #ifdef GDL_HAS_SDL
@@ -2744,9 +2782,6 @@ int main(int argc,char **argv) {
                     if(play&&!attract_demo_active)lock_cabinet_volume(machine);   // play only: tests and replays keep the arcade's CMOS volume
                     if(play&&!attract_demo_active)silence_insert_coins_voice(machine);
                     if(play&&!attract_demo_active)retitle_insert_coins_text(machine);
-                    // Gold rules: local free play only (an online party keeps the arcade's rules on every PC alike).
-                    gdl::gold::set_active(play&&!attract_demo_active&&!prepare_castle&&g_console_style.free_play&&
-                                          !platform->multiplayer_active()&&!platform->multiplayer_launched()&&!platform->multiplayer_synchronizing());
                     if(play&&!attract_demo_active&&!prepare_castle)console_play_poll(machine,play_saves,platform.get());
                     if(play)gdl::boss_pace::apply(machine.ram.data(),machine.ram.size(),attract_demo_active||prepare_castle?uint8_t(0):g_console_style.boss_pace);   // demos keep the arcade table
                     if(play&&!prepare_castle) {
@@ -2799,6 +2834,7 @@ int main(int argc,char **argv) {
             // Front end actions for the host (UI thread): Start Game and Add
             // Health as inputs, Exit to Menu as a board reset; --ui-capture.
             bool start_waiting=false,game_seen=false,couch_start=false;
+            bool hero_start=false;   // player 1's named hero is being started: the title stays black until the character select
             // Start Game / Add Health chosen while an attract demo run plays: held until the attract state is back,
             // because the recorded inputs own the cabinet ports until then.
             gdl::FrontEndAction held_action=gdl::FrontEndAction::None;
@@ -2877,16 +2913,13 @@ int main(int argc,char **argv) {
                     if(input->request_start(platform->front_end_player(),false))std::cout<<"Front end: Add Health for player "<<platform->front_end_player()+1<<std::endl;
                     break;
                 case gdl::FrontEndAction::Continue:
-                    if(const auto hero=gdl::profile::last()){pending_start=hero->name;std::cout<<"Front end: Continue as "<<hero->name<<std::endl;}
+                    if(const auto hero=gdl::profile::last()){pending_start=hero->name;platform->hold_title_start(true);std::cout<<"Front end: Continue as "<<hero->name<<std::endl;}
                     break;
                 case gdl::FrontEndAction::NewGame:{
-                    // A save with heroes asks first; saves from before named heroes are simply forgotten.
-                    const bool old_files=play_saves.active()&&g_saves_before_profile;
-                    if(gdl::profile::has_save())show_profile(gdl::ProfileScreen::confirm_erase());
-                    else {
-                        if(old_files)erase_pending=true;   // erased only once a name is committed
-                        show_profile(gdl::ProfileScreen::keyboard(0,gdl::ProfilePurpose::NewGame));
-                    }
+                    // New Game adds a saved game under the name typed; the other saved games stay (Load Game lists them and
+                    // deletes one at a time). Only saves from before named heroes are forgotten, once a name is committed.
+                    if(play_saves.active()&&g_saves_before_profile&&!gdl::profile::has_save())erase_pending=true;
+                    show_profile(gdl::ProfileScreen::keyboard(0,gdl::ProfilePurpose::NewGame));
                     break;
                 }
                 case gdl::FrontEndAction::LoadGame:show_profile(gdl::ProfileScreen::list(0,gdl::ProfilePurpose::Load));break;
@@ -2937,9 +2970,9 @@ int main(int argc,char **argv) {
                             gdl::profile::touch(r.name);platform->open_multiplayer_screen();
                         } else if(erase_pending&&r.purpose==gdl::ProfilePurpose::NewGame) {
                             erase_pending=false;g_saves_before_profile=false;g_new_game_hero=r.name;
-                            erase_and_restart();pending_start=r.name;
+                            erase_and_restart();pending_start=r.name;platform->hold_title_start(true);
                             std::cout<<"Front end: New Game - the save is erased for "<<r.name<<std::endl;
-                        } else pending_start=r.name;
+                        } else {pending_start=r.name;platform->hold_title_start(true);}
                     } else if(r.kind==K::Cancel) {
                         if(erase_pending&&r.purpose==gdl::ProfilePurpose::NewGame){erase_pending=false;std::cout<<"Front end: New Game cancelled; the save is kept"<<std::endl;}
                         else if(r.purpose==gdl::ProfilePurpose::Join)std::cout<<"Front end: player "<<r.player+1<<" did not join"<<std::endl;
@@ -2959,16 +2992,22 @@ int main(int argc,char **argv) {
                 }
                 // Player 1's hero is chosen: the game starts with it (after an attract demo run gives the ports back).
                 if(!pending_start.empty()&&!profile_screen&&!attract_demo_live.load()&&!g_new_game_wipe.load()) {
-                    if(const auto hero=gdl::profile::find(pending_start);!hero)pending_start.clear();
-                    else if(!input->join_busy()) {
+                    if(const auto hero=gdl::profile::find(pending_start);!hero) {
+                        std::cout<<"Front end: hero "<<pending_start<<" is not in the save; nothing started"<<std::endl;
+                        pending_start.clear();platform->hold_title_start(false);
+                    } else if(!input->join_busy()) {
                         gdl::profile_play::clear_seats();
                         seat_hero(0,*hero);gdl::profile::touch(hero->name);
-                        if(input->request_start(0,true)){start_waiting=true;couch_start=false;std::cout<<"Front end: Start Game as "<<hero->name<<std::endl;}
+                        if(input->request_start(0,true)){start_waiting=true;couch_start=false;hero_start=true;std::cout<<"Front end: Start Game as "<<hero->name<<std::endl;}
+                        else platform->hold_title_start(false);
                         pending_start.clear();
                     }
                 }
                 for(const int player:input->take_failed_joins()){
                     platform->release_title_join(player);
+                    // Never leave the player in an attract whose coin and START are the title's: bring the title back.
+                    if(platform->front_end_screen()==gdl::FrontEndScreen::None&&!(status&gdl::Platform::StatusGameRunning)&&!platform->multiplayer_active())
+                        platform->show_title();
                     platform->set_front_end_status("Player "+std::to_string(player+1)+" could not join: the arcade took no credit.");
                 }
                 if(start_waiting&&couch_start) {
@@ -2980,6 +3019,14 @@ int main(int argc,char **argv) {
                     else if(shown||overdue){platform->hide_front_end();start_waiting=false;
                         std::cout<<"Front end: the arcade's screens are up; the title lifts"<<(overdue&&!shown?" (time limit)":"")<<std::endl;}
                     else if(!input->join_busy())start_waiting=false; // every join was given up: the title is back
+                }else if(start_waiting&&hero_start) {
+                    // A named hero (New Game, Continue, Load Game): the title stays black through the board's boot and the
+                    // START, and lifts only on the game's own screen (the initials and password are entered by the seat,
+                    // so that is the character select). A start given up brings the title back (failed joins above).
+                    const bool shown=(status&gdl::Platform::StatusValid)&&(status&gdl::Platform::StatusGameRunning);
+                    if(platform->front_end_screen()!=gdl::FrontEndScreen::Title){start_waiting=false;hero_start=false;}
+                    else if(shown){platform->hide_front_end();start_waiting=false;hero_start=false;std::cout<<"Front end: the character select is up; the title lifts"<<std::endl;}
+                    else if(!input->join_busy()){platform->hold_title_start(false);start_waiting=false;hero_start=false;}
                 }else if(start_waiting) {
                     // The title stays up until the arcade can take the start.
                     if(status&gdl::Platform::StatusAttractReady){platform->hide_front_end();start_waiting=false;}
@@ -3032,6 +3079,11 @@ int main(int argc,char **argv) {
             bool players_captured=false;
             auto simulation=std::async(std::launch::async,[&]{raise_thread_priority();return run_with_board_resets();});
             bool first_picture_reported=false,probe_reported=false;
+            // GDL_BOOT_PROBE_HOLD=seconds: after "menu ready" the probe keeps running that long with the window still
+            // hidden (nothing is handed to the window; the presenter thread still renders), e.g. to see a background
+            // Streamline start take over the swap chain and DLSS without a visible window.
+            const double probe_hold=[]{const char *v=std::getenv("GDL_BOOT_PROBE_HOLD");return v?std::atof(v):0.0;}();
+            std::chrono::steady_clock::time_point probe_stop_at{};
             try{
                 std::string controller_assignment="?";
                 bool pad_assignment_reported=false;auto pad_last_event=std::chrono::steady_clock::now();
@@ -3065,6 +3117,7 @@ int main(int argc,char **argv) {
                     }
                     input->poll_host();bool presented=false;
                     front_end_tick();
+                    hide_attract_extras(machine,front_end&&platform->title_menu_shown());
                     gdl::hero_overlay::service(*platform);   // hero thumbnails (display only)
                     gdl::select3d::service(*platform);       // select3d hook: diagnostic pictures (GDL_SELECT3D_CAPTURE)
                     // --ui-capture: the players screen once every slot is taken.
@@ -3082,17 +3135,24 @@ int main(int argc,char **argv) {
                             std::cout<<"Virtual gamepad \""<<controller.name<<"\" assigned to player "<<(controller.assigned_player+1)<<"\n";pad_assignment_reported=true;
                         }
                     }
+                    deliver_title_theme();
                     auto frame=video->frames.latest();
                     const bool booting=g_fast_boot.load(std::memory_order_relaxed);
                     if(boot_probe&&!probe_reported&&frame&&!booting){
                         // The moment a player's window would show the title gameplay (reveal_on_first_frame).
-                        probe_reported=true;std::cout<<"Timing: menu ready "<<since_start()<<" ms after program start\n";input->request_stop();
+                        probe_reported=true;std::cout<<"Timing: menu ready "<<since_start()<<" ms after program start\n";
+                        if(probe_hold>0)probe_stop_at=std::chrono::steady_clock::now()+std::chrono::milliseconds(int64_t(probe_hold*1000));
+                        else input->request_stop();
                     }
+                    if(probe_stop_at!=std::chrono::steady_clock::time_point{}&&std::chrono::steady_clock::now()>=probe_stop_at){
+                        probe_stop_at={};std::cout<<"Timing: probe hold ended "<<since_start()<<" ms after program start\n";input->request_stop();
+                    }
+                    const bool probe_hidden=boot_probe&&probe_hold>0;
                     // Headless runs present through the SDL software renderer, which needs pixels; the GPU
                     // renderer's frames carry none (the picture stays on the GPU), so show the idle screen.
                     const bool no_pixels=frame&&(!frame->width||!frame->height||uint64_t(frame->width)*frame->height!=frame->rgba.size());
                     if(frame&&headless&&no_pixels){if(!booting&&platform->presentation_due()){platform->present_idle();presented=true;}}
-                    else if(frame&&!booting&&platform->presentation_due()){
+                    else if(frame&&!booting&&!probe_hidden&&platform->presentation_due()){
                         const bool showing_window=platform->waiting_for_first_frame();
                         platform->present_frame(frame);presented=true;
                         if(showing_window)platform->request_focus();

@@ -76,6 +76,21 @@ const std::vector<Recipe> &recipes() {
         {"keep_hero_weapon","",Kind::None,"Seen only with a weapon power-up"},
         {"decals","",Kind::None,"Builds up during play"},
         {"gore","ice",Kind::Live,"",0.55},
+        // ray-traced bounce and shadow controls, and the dark-world options (docs/DARK_WORLD_PLAN.md); capture_settings
+        // switches on what each one needs in both pictures
+        {"bounce_quality","castle",Kind::Still,""},
+        {"bounce_depth","castle",Kind::Still,""},
+        {"translucent_shadows","castle",Kind::Still,""},
+        {"lighting_mood","castle",Kind::Still,""},
+        {"auto_exposure","castle",Kind::Still,""},
+        {"rt_specular","castle",Kind::Still,""},
+        {"baked_light_sources","castle",Kind::Still,""},
+        {"hero_light","castle",Kind::Still,"",0.55},
+        {"living_flames","",Kind::None,"Seen only in motion: the flames flicker and their shadows move"},
+        {"surface_weathering","castle",Kind::Still,""},
+        {"living_fog","forest",Kind::Still,""},
+        {"living_slimes","",Kind::None,"Seen in levels with floor slimes and acid pools"},
+        {"slime_generators","",Kind::None,"Seen in levels with slime generators"},
     };
     return list;
 }
@@ -141,6 +156,13 @@ PcSettings capture_settings(const std::string &scene_id,const std::string &optio
         if(option=="parallax_relief")set_with_companions(s,"material_model","pbr");
         if(option=="volumetric_lighting")s.ray_traced_lighting="low";
         if(option=="water_quality")set_with_companions(s,"material_model","pbr");   // the material pack names the water surfaces
+        // the traced-light options act on ray-traced lighting; bounce on the traced bounce (GI), bounce depth on path tracing
+        if(option=="rt_specular"||option=="baked_light_sources"||option=="hero_light"||option=="translucent_shadows")s.ray_traced_lighting="high";
+        if(option=="bounce_quality")s.ray_traced_gi="high";
+        if(option=="bounce_depth")s.path_tracing="high";
+        // the lighting mood is made for ray-traced light and an adapting exposure (docs/NEXTGEN_OPTIONS_exposure.md section 1)
+        if(option=="lighting_mood"){s.ray_traced_lighting="high";s.auto_exposure="on";}
+        if(option=="surface_weathering")set_with_companions(s,"material_model","pbr");   // a layer of the PBR material path
         if(!value.empty())set_with_companions(s,option,value);
     }
     return s;

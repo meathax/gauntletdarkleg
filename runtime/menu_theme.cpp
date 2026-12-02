@@ -95,6 +95,15 @@ struct Bank {
         if(objects.size()<0x68)return false;
         const uint32_t def_count=le32(objects,0x44),def_ptr=le32(objects,0x5c),object_count=le32(objects,0x60),bitmap_count=le32(objects,0x64);
         const size_t bitmaps=0x68+size_t(object_count)*140;
+        if(name&&name[0]=='#'&&name[1]!='\0'){
+            char *end=nullptr;
+            const unsigned long index=std::strtoul(name+1,&end,10);
+            if(!end||*end!='\0'||index>=bitmap_count)return false;
+            block=bitmaps+size_t(index)*80;
+            if(block+80>objects.size())return false;
+            w=le16(objects,block+4);h=le16(objects,block+6);
+            return w>0&&h>0&&w<=1024&&h<=1024;
+        }
         for(uint32_t i=0;i<def_count&&i<4096;++i){
             const size_t o=size_t(def_ptr)+size_t(i)*36;
             if(o+36>objects.size())return false;

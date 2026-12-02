@@ -78,6 +78,7 @@ void apply_enhancement_level(gdl::PcSettings &s,int level){
             s.*option.member=option.choices.back().value;
     }
     s.rt_world_geometry="full";s.rt_shadow_lights="16";s.anisotropy=16;
+    s.hero_light="soft";   // strong costs twice soft for about +1 of 255 (docs/NEXTGEN_OPTIONS_lightfix.md)
     s.material_remaster=true;s.pbr_texture_detail="derived";s.material_maps="high";s.transparent_surfaces="enhanced";
     s.realm_atmosphere=s.ground_mist=s.battle_marks=s.projectile_feedback="on";
 }
@@ -216,6 +217,9 @@ void copy_preview_fields(gdl::PcSettings &to,const gdl::PcSettings &from){
     X("keep_hero_weapon",keep_hero_weapon) X("summoning_effects",summoning_effects) X("living_slimes",living_slimes) X("slime_generators",slime_generators) X("dismemberment",dismemberment) X("damage_reactions",damage_reactions) \
     X("death_spectacle",death_spectacle) X("particle_quality",particle_quality) \
     X("material_model",material_model) X("environment_lighting",environment_lighting) X("sky_quality",sky_quality) \
+    X("lighting_mood",lighting_mood) X("auto_exposure",auto_exposure) X("rt_specular",rt_specular) \
+    X("baked_light_sources",baked_light_sources) X("hero_light",hero_light) X("living_flames",living_flames) \
+    X("surface_weathering",surface_weathering) X("living_fog",living_fog) \
     X("geometry_detail",geometry_detail) X("character_shading",character_shading) X("pickup_models",pickup_models) X("select_3d_models",select_3d_models) /* select3d */ \
     X("hd_world_textures",hd_world_textures) X("hd_hud_textures",hd_hud_textures) X("hd_movies",hd_movies) X("gore",gore) \
     X("colour_assist",colour_assist) X("hud_opacity",hud_opacity) X("menu_high_contrast",menu_high_contrast)
@@ -1202,13 +1206,23 @@ struct PcMenu::Impl {
         option_row("ray_traced_lighting");
         option_row("ray_traced_gi");
         option_row("path_tracing");
+        option_row("bounce_quality");        // the bounce / translucent-shadow rows of graphics_options.h (2026-11-30) had no row
+        option_row("bounce_depth");
+        option_row("translucent_shadows");
         option_row("volumetric_lighting");
         option_row("contact_shadows");
+        option_row("lighting_mood");
+        option_row("auto_exposure");
+        option_row("rt_specular");
+        option_row("baked_light_sources");
+        option_row("hero_light");
+        option_row("living_flames");
         option_row("environment_lighting");
 
         section("World & Textures");
         option_row("material_model");
         option_row("parallax_relief");
+        option_row("surface_weathering");
         option_row("geometry_detail");
         option_row("character_shading");
         option_row("pickup_models");
@@ -1223,6 +1237,7 @@ struct PcMenu::Impl {
         });
         option_row("water_quality");
         option_row("sky_quality");
+        option_row("living_fog");
         option_row("draw_distance");
 
         section("Combat & Effects");
@@ -1547,9 +1562,7 @@ struct PcMenu::Impl {
         focus_content=true;
     }
     gdl::ui_layout::Device prompt_device()const{
-        gdl::ui_layout::Device d=gdl::ui_layout::device(gamepad_last,pad_style);
-        gdl::ui_layout::forced_device(d);
-        return d;
+        return gdl::ui_layout::current_device();
     }
     void hairline(ImDrawList *list,float x0,float x1,float y){
         list->AddLine(ImVec2(x0,std::round(y)+0.5f),ImVec2(x1,std::round(y)+0.5f),ui::fade(ui::palette().accent,0.22f),1.0f);
@@ -1772,7 +1785,7 @@ struct PcMenu::Impl {
         if(!picture_note.empty())cost=picture_note;   // the cost chip is also on the row label
         const float top=band.Min.y+std::round(12*s),right_w=std::round((band.GetWidth()-pictures_w)*0.30f);
         const float left_w=band.GetWidth()-pictures_w-right_w-std::round(16*s);
-        std::string body=info?(info->text.empty()?info->label:info->text):std::string(gamepad_last?"Select an option to see details. LB / RB switches tabs.":"Hover or select an option for details. Click tabs or press Q / E to switch.");
+        std::string body=info?(info->text.empty()?info->label:info->text):std::string(gdl::ui_layout::gamepad_last()?"Select an option to see details. LB / RB switches tabs.":"Hover or select an option for details. Click tabs or press Q / E to switch.");
         if(info&&info->text.size()<90){const char *effect=row_effect(info->key);if(*effect&&body.find(effect)==std::string::npos)body+=std::string(" ")+effect;}
         const auto lines=two_lines(body,left_w,ui::Font::Regular,ui::size::kDetail+0.5f);
         float y=top;

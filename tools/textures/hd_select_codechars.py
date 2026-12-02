@@ -372,6 +372,41 @@ def head_box(mask):
     return [int(min(max(0, hx - side // 2), W - side)), int(max(0, y0)), side]
 
 
+# Select icon framing (2026-12-02): every code character's head, measured by eye on its P1 painting (896 x 2560, the
+# same painting for every player): (top of the head including hair, hood, helmet or crest; chin or jaw; head centre x).
+# icon_box frames each the same way: the head fills ICON_HEAD of the square with ICON_HEADROOM above it, centred.
+# head_box (figure-height square anchored to the shoulders) cut tall crests and hats (Rat, Cap Head, Punk) and left
+# small heads low under a large empty top (Cheerleader); a mask-based head-top search was tried and failed on hats,
+# raised weapons and hoods. Very tall headgear is measured from where it starts to matter: Sumner from just above the hat's brim
+# (the whole cone would shrink his face to a fifth of the icon). A repainted character needs its row measured again
+# (contact sheet: tools/textures/select_icon_sheet.py).
+ICON_HEADROOM, ICON_HEAD = 0.11, 0.74
+ICON_TOP_MIN = 330          # below the painting's "PLAYER n" header (its digit reaches y ~320)
+# A 4th value overrides ICON_HEAD for the big-headed stick figures (Cap Head, Punk): their whole head is 650-750 px,
+# framed at 0.74 the icon showed the panel's frame and header and a small face; Punk is measured from the middle of
+# the mohawk.
+ICON_HEADS = {
+    'arv': (360, 640, 450), 'cel': (380, 640, 444), 'css': (366, 650, 440), 'dib': (374, 660, 460),
+    'ga2': (400, 640, 450), 'gam': (414, 690, 434), 'geb': (346, 760, 450), 'gec': (360, 830, 460),
+    'ged': (370, 790, 460), 'gei': (505, 820, 480), 'gem': (400, 740, 454), 'gep': (350, 680, 490),
+    'get': (620, 900, 486), 'kjh': (340, 985, 474, 0.9), 'nin': (360, 660, 454), 'nud': (486, 740, 490),
+    'pnk': (480, 1100, 474, 0.86), 'rat': (350, 834, 460), 'riz': (346, 650, 460), 'sch': (366, 660, 454),
+    'sjb': (374, 650, 454), 'snm': (740, 960, 460), 'stg': (350, 620, 454), 'stk': (360, 790, 486),
+    'sum': (520, 770, 410), 'wtr': (426, 660, 454),
+}
+
+
+def icon_box(d, size=(896, 2560)):
+    """[x0, y0, side] of character d's select icon crop from ICON_HEADS, or None when the character has no row."""
+    if d not in ICON_HEADS:
+        return None
+    top, chin, cx, share = (ICON_HEADS[d] + (ICON_HEAD,))[:4]
+    W, H = size
+    side = min(int(round((chin - top) / share)), W, H)
+    y0 = max(ICON_TOP_MIN, int(round(top - ICON_HEADROOM * side)))
+    return [int(min(max(0, cx - side // 2), W - side)), int(min(max(0, y0), H - side)), side]
+
+
 def heads(out, finals):
     """Head box per character (one per painting: every player's column shows the same hero), cached in
     <out>/code_heads.json by the painting's size and mtime; an entry with "manual": true is never recomputed."""
@@ -437,7 +472,7 @@ def cmd_pack(a):
             print(f'skip {d}: no select columns for class {base}', flush=True)
             continue
         k = BASE_CLASS[base]
-        x, y, side = boxes[d]
+        x, y, side = icon_box(d, Image.open(srcs[0]).size) or boxes[d]
         for src in srcs:
             p = int(src.stem.rsplit('_p', 1)[1])
             colour = colour_of[p]

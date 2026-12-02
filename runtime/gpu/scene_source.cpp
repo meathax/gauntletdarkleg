@@ -190,6 +190,11 @@ constexpr const char* kRecreateOptions[] = {
     "GDL_SCENE_PARALLAX_RELIEF", "GDL_SCENE_WATER_QUALITY", "GDL_SCENE_GPU_FX", "GDL_SCENE_DECALS", "GDL_SCENE_DRAW_DISTANCE",
     "GDL_SCENE_SPECIAL_FX", "GDL_SCENE_SPFX_FLASH", "GDL_SCENE_SPFX_DISTORTION", "GDL_SCENE_REDUCED_MOTION",   // special_fx (renderer constructor)
     "GDL_SCENE_SKY",
+    "GDL_SCENE_AUTO_EXPOSURE",   // auto exposure and tone curve (scene_exposure.h): its passes exist only when on
+    "GDL_SCENE_LIGHTING_MOOD", "GDL_SCENE_RT_SPECULAR",   // lighting mood and traced specular (scene_relight.h)
+    "GDL_SCENE_BAKED_LIGHTS", "GDL_SCENE_HERO_LIGHT", "GDL_SCENE_LIVING_FLAMES",   // light sources (scene_light_sources.h)
+    "GDL_SCENE_WEATHERING",   // surface weathering (scene_weathering.h): shader text exists only when on
+    "GDL_SCENE_LIVING_FOG",   // living fog (scene_fog_flow.h, rt_fog.hlsl): its passes exist only when on
     "GDL_SCENE_CHARACTER_SHADING", "GDL_SCENE_DELIT",
     "GDL_SCENE_BOUNCE_QUALITY", "GDL_SCENE_BOUNCE_DEPTH", "GDL_SCENE_TRANSLUCENT_SHADOWS",   // bounce / shadow
     "GDL_SCENE_PROPS",    // 3D pickups: the pack is loaded when the renderer is created (load_props)
@@ -205,6 +210,7 @@ std::string recreate_option_default(const std::string& name) {
     if (name == "GDL_SCENE_RT_WORLD") return "nearby";
     if (name == "GDL_SCENE_DELIT") return "auto";       // de-lit albedo (scene_delit.h): unset = auto
     if (name == "GDL_SCENE_DRAW_DISTANCE") return "arcade";
+    if (name == "GDL_SCENE_LIGHTING_MOOD") return "arcade";   // lighting mood (scene_relight.h): unset = arcade
     if (name == "GDL_SCENE_PROPS") return "0";          // 3D pickups: unset = off
     if (name == "GDL_SCENE_ARROWS") return "1";         // smooth floor arrows: unset = on
     if (name == "GDL_SCENE_SLIME" || name == "GDL_SCENE_SLIME_SPAWNERS") return "1";   // slime shading: unset = on
@@ -376,11 +382,42 @@ public:
         SceneLive::pc_event(ctx, rdram, pc, &self->live_);
     }
     // Swaps (0x800FB548 and system-text presents) counted when each capture was made, by sequence number.
-    static void capture_sink(const SceneLive::Published& p, const uint8_t*, void* user) {
+    static void capture_sink(const SceneLive::Published& p, const uint8_t* rdram, void* user) {
         LiveSceneSource* self = static_cast<LiveSceneSource*>(user);
+        {   // code characters' select art (textures::hud_alias): what this very frame shows, kept with the capture
+            auto aliases = gdl::textures::capture_hud_aliases(rdram, gdl::scene::kGuestRamSize);
+            std::lock_guard lock(self->alias_mutex_);
+            self->aliases_at_[p.sequence & 255] = std::move(aliases);
+        }
         self->swaps_at_[p.sequence & 255].store(self->live_.presents() + self->live_.source_a_presents(), std::memory_order_relaxed);
     }
     std::atomic<uint64_t> swaps_at_[256] = {};
+    std::mutex alias_mutex_;                                             // aliases_at_: guest thread writes, worker reads
+    std::shared_ptr<const gdl::textures::HudAliases> aliases_at_[256];   // by capture sequence, like swaps_at_
+    // Presenter thread: the aliases of the captures submitted to the driver, by sequence. The driver displays its newest
+    // capture, a blend of the two newest or (latency) of the two before, so the table must follow the displayed pair,
+    // not the newest submission: a global "newest two" table left the oldest held capture without its aliases and its
+    // frames showed the plain base class (the select-screen flicker while walking the code characters).
+    struct AliasSlot { uint64_t sequence = ~0ull; std::shared_ptr<const gdl::textures::HudAliases> aliases; };
+    static constexpr size_t kAliasSlots = 8;                             // > the driver's 3 held captures
+    AliasSlot submitted_aliases_[kAliasSlots];
+    std::shared_ptr<const gdl::textures::HudAliases> shown_alias_a_, shown_alias_b_;
+    std::shared_ptr<const gdl::textures::HudAliases> submitted_aliases(uint64_t sequence) const {
+        const AliasSlot& s = submitted_aliases_[sequence % kAliasSlots];
+        return s.sequence == sequence ? s.aliases : nullptr;
+    }
+    // SceneDriver::BeforeRender: B's table, plus A's for textures only A names (an interpolated frame mixes both).
+    static void aliases_for_display(void* user, uint64_t sequence_a, uint64_t sequence_b) {
+        LiveSceneSource* self = static_cast<LiveSceneSource*>(user);
+        auto b = self->submitted_aliases(sequence_b);
+        auto a = sequence_a ? self->submitted_aliases(sequence_a) : nullptr;
+        if (a == self->shown_alias_a_ && b == self->shown_alias_b_) return;   // same tables as the last frame
+        self->shown_alias_a_ = a; self->shown_alias_b_ = b;
+        gdl::textures::HudAliases merged;
+        if (b) merged = *b;
+        if (a && a != b) merged.insert(a->begin(), a->end());
+        gdl::textures::set_hud_aliases(std::move(merged));
+    }
     bool load_frames_ = true, hold_ = true, captured_since_present_ = true;     // guest thread (true: the first present is not judged)
     // presenter thread: DAC tables (round 7)
     bool dac_ = true, log_gamma_ = false, log_blits_ = false;
@@ -583,6 +620,7 @@ private:
         uint32_t capture_cost_ns = 0;
         int ram = -1;
         bool flush = false;
+        std::shared_ptr<const gdl::textures::HudAliases> hud_aliases;   // code characters' select art at this capture
         double prep_ms = 0;
         double ready_lag_ms = 0;   // capture (guest thread) to queued for the presenter (after preparation)
         std::vector<PreparedTex> textures;
@@ -642,6 +680,7 @@ private:
             item->a_published = gdl::gpu::source_exchange().published.load(std::memory_order_relaxed);
             item->system_swaps = live_.source_a_presents();
             item->swaps_at_capture = swaps_at_[p->sequence & 255].load(std::memory_order_relaxed);
+            { std::lock_guard lock(alias_mutex_); item->hud_aliases = aliases_at_[p->sequence & 255]; }
             item->ram = slot;
             std::vector<uint8_t>& ram = ram_pool_[static_cast<size_t>(slot)];
             if (p->has_ram) ram = p->ram;               // assignment keeps the capacity: no allocation in steady state
@@ -731,7 +770,7 @@ private:
         {
             std::lock_guard lock(renderer_mutex_);
             if (!renderer_) return nullptr;
-            tex = renderer_->prepare_texture(img.rgba.data(), img.width, img.height, 0);
+            tex = renderer_->prepare_texture(img.rgba.data(), img.width, img.height, 0, true, key.yellow_sorceress);
         }
         w_create_ms_ += std::chrono::duration<double, std::milli>(Clock::now() - r1).count();
         ++w_built_;
@@ -950,6 +989,10 @@ private:
             if (item->flush) { renderer_->flush_caches(); textures_->reset(); driver_->reset(); ++flushes_; row_.flush = 1; flushed_since_shown_ = true; }
             if(item->texture_revision==gdl::textures::revision.load())adopt(*item);
             renderer_->refresh_texture_state(GuestRam(ram));
+            {   // Code characters' select art: kept by capture; installed per displayed frame (aliases_for_display).
+                AliasSlot& slot = submitted_aliases_[item->sequence % kAliasSlots];
+                slot.sequence = item->sequence; slot.aliases = item->hud_aliases;
+            }
             const GuestRam gr(ram);
             driver_->submit(item->frame, item->sequence, item->vbl_count, item->gaps_before, &gr, item->prev_present_vbl);
         }
@@ -1433,6 +1476,7 @@ private:
         dopt.latency_fields = latency_fields_;
         dopt.aspect = aspect;                 // the wide cull itself runs on the preparation thread
         driver_ = std::make_unique<gdl::scene_render::SceneDriver>(renderer_.get(), dopt);
+        driver_->set_before_render(&LiveSceneSource::aliases_for_display, this);
         ID3D12Device* device = context.device;
         D3D12_DESCRIPTOR_HEAP_DESC hd{};
         hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV; hd.NumDescriptors = 4;
@@ -1593,6 +1637,7 @@ private:
     struct KeyHash {
         size_t operator()(const gdl::scene::TextureKey& k) const {
             size_t h = std::hash<std::string>()(k.path) ^ (size_t(k.file_offset) * 0x9E3779B97F4A7C15ull) ^ (size_t(k.width) << 20) ^ (size_t(k.height) << 8) ^ k.format;
+            h = h * 31 + k.yellow_sorceress;
             for (uint32_t w : k.ncc) h = h * 31 + w;
             return h;
         }

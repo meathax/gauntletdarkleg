@@ -1,3 +1,4 @@
+#include "move_file_retry.h"
 #include "settings.h"
 #include "protected_outputs.h"
 #include <algorithm>
@@ -107,7 +108,7 @@ void flush_staged_file(const fs::path &file) {
 void publish_staged_file(const fs::path &file,const fs::path &target) {
 #ifdef _WIN32
     // No MOVEFILE_COPY_ALLOWED: never fall back to a cross-volume copy.
-    if(!MoveFileExW(file.c_str(),target.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH))
+    if(!gdl::move_file_retrying(file.c_str(),target.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH))
         throw file_error("cannot replace PC settings",target,std::error_code(GetLastError(),std::system_category()));
 #else
     std::error_code ec;fs::rename(file,target,ec);
@@ -188,6 +189,14 @@ const std::vector<StringField> &string_fields() {
         {"transparent_surfaces",&PcSettings::transparent_surfaces,{"original","enhanced"}},
         {"environment_lighting",&PcSettings::environment_lighting,{"off","low","high"}},
         {"sky_quality",&PcSettings::sky_quality,{"off","enhanced","ultra"}},
+        {"lighting_mood",&PcSettings::lighting_mood,{"arcade","moody","dark"}},
+        {"rt_specular",&PcSettings::rt_specular,{"off","on"}},
+        {"auto_exposure",&PcSettings::auto_exposure,{"off","on"}},
+        {"baked_light_sources",&PcSettings::baked_light_sources,{"off","on"}},
+        {"hero_light",&PcSettings::hero_light,{"off","soft","strong"}},
+        {"living_flames",&PcSettings::living_flames,{"off","on"}},
+        {"surface_weathering",&PcSettings::surface_weathering,{"off","low","high"}},
+        {"living_fog",&PcSettings::living_fog,{"off","standard","high"}},
         {"geometry_detail",&PcSettings::geometry_detail,{"original","smoothed","enhanced"}},
         {"character_shading",&PcSettings::character_shading,{"off","enhanced","ultra"}},
         {"pickup_models",&PcSettings::pickup_models,{"off","on"}},
@@ -289,6 +298,11 @@ void set_preset_options(PcSettings &s,const std::string &id) {
         s.transparent_surfaces=high?"enhanced":medium?"enhanced":"original";
         s.environment_lighting=high?"high":medium?"low":"off";
         s.sky_quality=high?"ultra":medium?"enhanced":"off";   // docs/NEXTGEN_OPTIONS_sky.md
+        s.lighting_mood=high?"dark":"moody";s.auto_exposure="on";   // docs/DARK_WORLD_PLAN.md
+        s.rt_specular=low?"off":"on";s.living_flames=low?"off":"on";
+        s.baked_light_sources=high?"on":"off";s.hero_light=high?"soft":"off";
+        s.surface_weathering=high?"high":"low";
+        s.living_fog=high?"high":medium?"standard":"off";
         s.geometry_detail=high?"enhanced":medium?"smoothed":"original";
         s.character_shading=high?"ultra":medium?"enhanced":"off";   // docs/NEXTGEN_OPTIONS_characters.md
         s.pickup_models=low?"off":"on";                              // docs/NEXTGEN_OPTIONS_props.md
@@ -345,6 +359,11 @@ void set_preset_options(PcSettings &s,const std::string &id) {
     s.transparent_surfaces=enhanced?"enhanced":"original";
     s.environment_lighting=enhanced?"low":"off";
     s.sky_quality=enhanced?"enhanced":"off";
+    s.lighting_mood=enhanced?"moody":"arcade";s.auto_exposure=enhanced?"on":"off";
+    s.rt_specular=enhanced?"on":"off";s.living_flames=enhanced?"on":"off";
+    s.baked_light_sources="off";s.hero_light="off";
+    s.surface_weathering=enhanced?"low":"off";
+    s.living_fog=enhanced?"standard":"off";
     s.geometry_detail=enhanced?"smoothed":"original";
     s.character_shading=enhanced?"enhanced":"off";
     s.pickup_models=enhanced?"on":"off";
@@ -395,8 +414,13 @@ bool assign_setting(PcSettings &s,const std::string &key,const std::string &valu
         s.ray_traced_lighting="ultra";s.ray_traced_gi="high";
     }
     else if(key=="ray_traced_gi"&&value=="ultra")s.ray_traced_gi="high";
-    // Health got cheaper (docs/gold_economy.md): files still holding the former default 0.5 take the new 0.2.
-    else if(key=="health_gold_cost"&&value=="0.5")s.health_gold_cost=0.2f;
+    // lighting_mood was a removed, never-wired control (faithful, enhanced, moody; builds of 2026-11-19) that old files keep as an
+    // unknown key; the key now names the dark-world lighting mood. Its two retired values read as the arcade mood instead of
+    // rejecting the whole file; "moody" is a value of both and is taken as it is.
+    else if(key=="lighting_mood"&&(value=="faithful"||value=="enhanced"))s.lighting_mood="arcade";
+    // Health costs half the original 0.5 gold per health: files holding a former default (0.5, or 0.2 from the
+    // reverted gold economy) take the new 0.25.
+    else if(key=="health_gold_cost"&&(value=="0.5"||value=="0.2"))s.health_gold_cost=0.25f;
     // "extreme" was accepted by earlier files and --set, but the renderer's level parser
     // (gdl::rt::parse_level) has no such tier and read it as off. Ultra is the strongest tier.
     else if(key=="ray_traced_lighting"&&value=="extreme")s.ray_traced_lighting="ultra";
@@ -772,6 +796,14 @@ static void visit_enhancement_preset(EnhancementPreset preset,Visit visit) {
     field(&PcSettings::transparent_surfaces,"original", "original", "enhanced", "enhanced", "enhanced", "enhanced", "enhanced");
     field(&PcSettings::environment_lighting,"off",      "off",      "low",      "low",      "high",     "high",     "high");
     field(&PcSettings::sky_quality,         "off",      "off",      "enhanced", "enhanced", "ultra",    "ultra",    "ultra");
+    field(&PcSettings::lighting_mood,       "arcade",   "moody",    "moody",    "moody",    "dark",     "dark",     "dark");
+    field(&PcSettings::auto_exposure,       "off",      "on",       "on",       "on",       "on",       "on",       "on");
+    field(&PcSettings::rt_specular,         "off",      "off",      "on",       "on",       "on",       "on",       "on");
+    field(&PcSettings::living_flames,       "off",      "off",      "on",       "on",       "on",       "on",       "on");
+    field(&PcSettings::baked_light_sources, "off",      "off",      "off",      "on",       "on",       "on",       "on");
+    field(&PcSettings::hero_light,          "off",      "off",      "off",      "soft",     "soft",     "soft",     "soft");
+    field(&PcSettings::surface_weathering,  "off",      "low",      "low",      "high",     "high",     "high",     "high");
+    field(&PcSettings::living_fog,          "off",      "off",      "standard", "high",     "high",     "high",     "high");
     field(&PcSettings::geometry_detail,     "original", "original", "smoothed", "smoothed", "enhanced", "smoothed", "enhanced");
     field(&PcSettings::character_shading,   "off",      "off",      "enhanced", "enhanced", "ultra",    "ultra",    "ultra");
     field(&PcSettings::pickup_models,       "off",      "off",      "on",       "on",       "on",       "on",       "on");
@@ -880,11 +912,19 @@ const std::vector<SettingInfo> &setting_catalog() {
         {"transparent_surfaces","Surfaces","Transparent surfaces","original, enhanced","original",S::Live,"GDL_SCENE_TRANSPARENCY. Enhanced adds screen-space refraction, absorption and Fresnel reflection for classified water and glass while Original preserves captured blend behavior.",true},
         {"environment_lighting","Lighting","Environment lighting","off, low, high","off",S::Live,"GDL_SCENE_ENVIRONMENT. Low adds restrained per-scene sky/ground material and reflection fill; High adds a stronger bounded response. Off keeps the captured lighting response."},
         {"sky_quality","Water","Sky and atmosphere","off, enhanced, ultra","off",S::Live,"GDL_SCENE_SKY (off, enhanced, ultra). Takes each level's sky colours from its own backdrop art: smooth, de-banded distant backdrops, height fog and aerial perspective so distant scenery fades into its horizon, an authored sun or moon per realm with glare, a high cloud layer, and that sky lighting ray-traced and environment lighting. Ultra adds ray-marched cloud banks over the void of the sky levels. Indoor levels get no sky. Off is the arcade picture."},
+        {"lighting_mood","Lighting","Lighting mood","arcade, moody, dark","arcade",S::Live,"GDL_SCENE_LIGHTING_MOOD (arcade, moody, dark). Compresses the baked fill light per realm so lights shape the rooms; actors keep their key light (docs/NEXTGEN_OPTIONS_relight.md)."},
+        {"auto_exposure","Lighting","Auto exposure","off, on","off",S::Live,"GDL_SCENE_AUTO_EXPOSURE (off, on). Histogram exposure of the 3D picture, white-preserving tone curve, bloom of real intensities; limits follow the lighting mood (docs/NEXTGEN_OPTIONS_exposure.md)."},
+        {"rt_specular","Lighting","Ray-traced highlights","off, on","off",S::Live,"GDL_SCENE_RT_SPECULAR (off, on). GGX highlight of each traced light on the material's roughness and metal; needs ray-traced lighting."},
+        {"baked_light_sources","Lighting","Level light sources","off, on","off",S::Live,"GDL_SCENE_BAKED_LIGHTS (off, on). Light pools of the level's light maps become shadowed lights; daylight pools are left out (docs/NEXTGEN_OPTIONS_lights.md)."},
+        {"hero_light","Lighting","Hero light","off, soft, strong","off",S::Live,"GDL_SCENE_HERO_LIGHT (off, soft, strong). A class-tinted light carried by each hero; strength follows the lighting mood."},
+        {"living_flames","Lighting","Living flames","off, on","off",S::Live,"GDL_SCENE_LIVING_FLAMES (off, on). Torch-class lights flicker and move their shadows; lava, lamps and spells stay steady."},
+        {"living_fog","Water","Living fog","off, standard, high","off",S::Live,"GDL_SCENE_LIVING_FOG (off, standard, high). Drifting volumetric air and a ground mist that lies on the floor, pools in pits, parts round heroes and blasts and glows in the scene's light; with or without ray tracing; replaces the layered ground mist while on (docs/NEXTGEN_OPTIONS_fog.md)."},
+        {"surface_weathering","Surfaces","Surface weathering","off, low, high","off",S::Live,"GDL_SCENE_WEATHERING (off, low, high). World-space grime, damp, puddles, moss, dust and frost on the light-mapped world; characters, pickups, liquids and glowing surfaces are left alone (docs/NEXTGEN_OPTIONS_weathering.md)."},
         {"geometry_detail","Surfaces","Geometry detail","original, smoothed, enhanced","original",S::Live,"GDL_SCENE_GEOMETRY (0, 1, 2). Original uses the exact triangle list, Smoothed improves eligible low-polygon silhouettes, and Enhanced enables the strongest bounded refinement. Collision and gameplay stay unchanged."},
         {"character_shading","Surfaces","Character shading","off, enhanced, ultra","off",S::Live,"GDL_SCENE_CHARACTER_SHADING (off, enhanced, ultra). Heroes, enemies and bosses get a shading model per painted region instead of one generic surface: skin with soft scattering past the shadow line, metal armour with sharp highlights and reflections, cloth with a soft sheen, hair and fur with strand highlights, leather, and gems that glint (Ultra). A rim light follows the scene light and keeps characters readable in dark dungeons. Works with ray-traced lighting on or off. Costs under 0.1 ms on an RTX 4090 at 1440p; changing it recreates the scene renderer on Apply."},
         {"pickup_models","Surfaces","3D pickups","off, on","off",S::Live,"GDL_SCENE_PROPS (0, 1). Keys, apples and the hammer power-up are drawn as textured 3D models instead of the arcade's flat picture cards: gold, fruit skin, steel and wood with their own normal, roughness and metal maps, lit by the game's lights, casting and receiving ray-traced and path-traced light. They stand where the card stood, at its size, and turn like it. Other pickups keep their cards. Keys, food, bottles and the time and invulnerability icons carry a glint (a light sweep over the model, four-ray sparkles and a few drifting motes) so they stand out on a dark floor. Pickup behaviour is unchanged. No measurable cost on an RTX 4090; changing it recreates the scene renderer on Apply."},
         {"select_3d_models","Surfaces","3D heroes on select screen (removed)","off, on","off",S::Stored,"the 3D heroes were removed; the select screen shows the redrawn 2D art whatever this says"},
-        {"hd_world_textures","Surfaces","HD world textures","original, enhanced","enhanced",S::Live,"GDL_HD_TEXTURES (0, 1). Replaces terrain, building and object textures, spawners, breakable props, shots and pickup icons (never players, enemies or the HUD) with the 4x enhanced images of the optional hd_textures pack beside the program; a texture the pack does not list keeps the arcade original. Inert without the pack. The pack holds only derived art; the game still reads the player's own data. Switches on Apply."},
+        {"hd_world_textures","Surfaces","HD world textures","original, enhanced","enhanced",S::Live,"GDL_HD_TEXTURES (0, 1). Uses the bundled Yellow Sorceress starting outfit and the optional hd_textures pack for terrain, buildings and props. Unlisted textures keep their arcade art. Switches on Apply."},
         {"hd_movies","Surfaces","HD cinematics","enhanced, original","enhanced",S::Live,"Shows the cinematics upscaled offline with SeedVR2-7B (optional hd_movies pack beside the program) in the 4:3 picture, with the game's own timing, fades and soundtrack; text the game prints over a movie stays the original. Original shows the arcade's 256 x 256 frames. Inert without the pack. The pack holds only derived art; the game still reads the player's own data. Arcade Original preset: original."},
         {"hd_hud_textures","Surfaces","HD HUD textures","original, enhanced","enhanced",S::Live,"GDL_HD_HUD (0, 1). Replaces the HUD's frames, panels, icons and lettering with the 4x enhanced images of the optional hd_hud pack beside the program, when the HUD is drawn at output resolution (HUD and text: High resolution or Inside the 3D picture); Original arcade pixels always keeps the arcade texels. A texture the pack does not list keeps the original. Inert without the pack. The pack holds only derived art; the game still reads the player's own data. Switches on Apply."},
         {"scene_source","Advanced","Native scene renderer (source B)","0, 1","1",S::Bridged,"GDL_SCENE_SOURCE; draws the 3D view from captured scenes at output resolution; falls back to the arcade picture on system screens",true},
@@ -920,7 +960,7 @@ const std::vector<SettingInfo> &setting_catalog() {
         {"joystick_mode","Controls","Arcade stick type","8way, 49way","8way",S::Live,"a change made while the game runs applies at the next start",true},
         {"console_saves","Play style","Save progress automatically","0, 1","1",S::Live,"heroes in a level are saved with the game's own commit (PassportPlayerCommit) every minute, when the pause menu opens and when the window closes; the save files are written within 2 s of a change (docs/console_play.md)"},
         {"free_play","Play style","Free play","0, 1","1",S::Live,"holds the I/O ASIC free-play bit (0x8020E214 bit 0): starting, joining and continuing need no coins; off: the operator's pricing (coins); local play only"},
-        {"health_gold_cost","Play style","Health cost in gold","0-4 gold per health point","0.2",S::Live,"free play only: buying health and continuing cost this much gold per health point of one purchase (operator option, 300-1000 health); a top-up needs the full price; a continue with the price comes back at full health, without it free at half health; 0: free"},
+        {"health_gold_cost","Play style","Health cost in gold","0-4 gold per health point","0.25",S::Live,"free play only: buying health and continuing cost this much gold per health point of one purchase (operator option, 300-1000 health); a top-up needs the full price; a continue with the price comes back at full health, without it free at half health; 0: free"},
         {"health_hint","Play style","Buy health hint","smart, always, off","smart",S::Live,"free play with gold-priced health: a pill above a player's HUD plate shows the buy button (Y / triangle / X, H or Keypad 4), a heart and the price; smart: only while that player's health is under 400 and they can pay, two heartbeats then still, dims after 6 s, beats again only after the health recovered over 600; always: whenever they can pay; off: never (runtime/ui/health_hint.h)"},
         {"boss_pace","Play style","Boss pace","arcade, balanced, fast","balanced",S::Live,"damage factor of each hero against bosses by heroes in play (table 0x801570B8, CritterHurt): arcade 1/0.5/0.3/0.2 for 1-4 players, balanced 2/0.9/0.55/0.4, fast 3/1.25/0.75/0.55; local play only (runtime/boss_pace.h)"},
         {"continue_countdown","Play style","Continue countdown","0, 1","0",S::Live,"off: the continue offer does not time out; Fight, Magic or Turbo still count it down to give up"},
@@ -1036,6 +1076,14 @@ std::vector<std::pair<std::string,std::string>> scene_option_environment(const P
     add("GDL_SCENE_TRANSPARENCY",settings.transparent_surfaces!="original"?"1":"0",settings.transparent_surfaces!="original");
     add("GDL_SCENE_ENVIRONMENT",settings.environment_lighting=="high"?"2":settings.environment_lighting=="low"?"1":"0",settings.environment_lighting!="off");
     add("GDL_SCENE_SKY",settings.sky_quality,settings.sky_quality!="off");   // sky and atmosphere (scene_sky.h)
+    add("GDL_SCENE_LIGHTING_MOOD",settings.lighting_mood,settings.lighting_mood!="arcade");   // scene_relight.h
+    add("GDL_SCENE_RT_SPECULAR",settings.rt_specular,settings.rt_specular!="off");
+    add("GDL_SCENE_AUTO_EXPOSURE",settings.auto_exposure,settings.auto_exposure!="off");      // scene_exposure.h
+    add("GDL_SCENE_BAKED_LIGHTS",settings.baked_light_sources,settings.baked_light_sources!="off");   // scene_light_sources.h
+    add("GDL_SCENE_HERO_LIGHT",settings.hero_light,settings.hero_light!="off");
+    add("GDL_SCENE_LIVING_FLAMES",settings.living_flames,settings.living_flames!="off");
+    add("GDL_SCENE_WEATHERING",settings.surface_weathering,settings.surface_weathering!="off");   // scene_weathering.h
+    add("GDL_SCENE_LIVING_FOG",settings.living_fog,settings.living_fog!="off");   // scene_fog_flow.h, rt_fog.hlsl
     add("GDL_SCENE_GEOMETRY",settings.geometry_detail=="enhanced"?"2":settings.geometry_detail=="smoothed"?"1":"0",settings.geometry_detail!="original");
     add("GDL_SCENE_CHARACTER_SHADING",settings.character_shading,settings.character_shading!="off");
     add("GDL_SCENE_PROPS",settings.pickup_models=="on"?"1":"0",settings.pickup_models!="off");   // 3D pickup models (scene_props.h)

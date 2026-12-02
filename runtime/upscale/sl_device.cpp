@@ -5,6 +5,7 @@
 #include "internal.h"
 
 #include <cstdio>
+#include <atomic>
 #include <cstring>
 
 #include <sl.h>
@@ -33,6 +34,7 @@ sl::Result slGetFeatureFunction(sl::Feature feature, const char* functionName, v
 sl::Result slGetNewFrameToken(sl::FrameToken*& token, const uint32_t* frameIndex) { SL_TRAMPOLINE(slGetNewFrameToken, sl::Result::eErrorNotInitialized); return fn(token, frameIndex); }
 sl::Result slSetD3DDevice(void* d3dDevice) { SL_TRAMPOLINE(slSetD3DDevice, sl::Result::eErrorNotInitialized); return fn(d3dDevice); }
 sl::Result slFreeResources(sl::Feature feature, const sl::ViewportHandle& viewport) { SL_TRAMPOLINE(slFreeResources, sl::Result::eErrorNotInitialized); return fn(feature, viewport); }
+sl::Result slUpgradeInterface(void** baseInterface) { SL_TRAMPOLINE(slUpgradeInterface, sl::Result::eErrorNotInitialized); return fn(baseInterface); }
 }
 
 namespace gdl::upscale {
@@ -46,7 +48,14 @@ sl::FrameToken* g_token = nullptr;
 uint32_t g_tokenFrame = 0xFFFFFFFFu;
 uint32_t g_constantsFrame = 0xFFFFFFFFu;
 bool g_rrLoaded = false;          // Streamline was started with DLSS Ray Reconstruction (sl.dlss_d)
-bool g_initialised = false, g_frameGenLoaded = false, g_reflexOn = false, g_deviceSet = false, g_frameGenOn = false;
+// g_initialised: Streamline usable (device set). Atomic: with manual hooking a worker thread sets it while the
+// presenter thread already polls it; everything else below is written before it becomes true.
+std::atomic<bool> g_initialised{false};
+bool g_frameGenLoaded = false, g_reflexOn = false, g_deviceSet = false, g_frameGenOn = false;
+bool g_reflexLoaded = false;      // sl.reflex and sl.pcl loaded (with DLSS-G, or alone for a manual-hooking start)
+bool g_slStarted = false, g_manual = false;   // slInit done; manual hooking (device-first start)
+std::atomic<uint32_t> g_generation{0};
+std::atomic<bool> g_startPending{false};
 uint32_t g_maxGenerated = 0;
 std::wstring g_pluginDir, g_logDir;
 
@@ -78,7 +87,7 @@ const char* resultText(sl::Result r) {
 }
 
 bool featureSupported(sl::Feature f, const LUID& luid, std::string& reason) {
-    if (!g_initialised) { reason = "Streamline was not started before the device was created"; return false; }
+    if (!g_initialised) { reason = g_slStarted ? "Streamline is still starting" : "Streamline was not started before the device was created"; return false; }
     sl::AdapterInfo ai{};
     LUID l = luid;
     ai.deviceLUID = reinterpret_cast<uint8_t*>(&l);
@@ -137,7 +146,7 @@ namespace streamline {
 bool active() { return g_initialised; }
 
 bool init(const InitParams& params, std::string* error) {
-    if (g_initialised) return true;
+    if (g_initialised || g_slStarted) return true;
     g_pluginDir = dllFolder();
     std::wstring dll = detail::dllPath(L"sl.interposer.dll");
     std::string reason;
@@ -147,8 +156,14 @@ bool init(const InitParams& params, std::string* error) {
     if (!g_slMod) { if (error) *error = "sl.interposer.dll could not be loaded"; return false; }
     // DLSS Ray Reconstruction (the denoiser of the ray-traced lighting, docs/raytracing.md) is loaded when its two
     // DLLs are in the folder; it is listed last so that the lists without it are prefixes.
-    static const sl::Feature featuresSr[] = {sl::kFeatureDLSS, sl::kFeatureDLSS_RR};
-    static const sl::Feature featuresFg[] = {sl::kFeatureDLSS, sl::kFeatureDLSS_G, sl::kFeatureReflex, sl::kFeaturePCL, sl::kFeatureDLSS_RR};
+    // Order kept from the fixed lists this replaced: DLSS, [DLSS-G], [Reflex, PCL], [Ray Reconstruction].
+    const bool frameGeneration = params.frameGeneration && !params.manualHooking;
+    const bool reflex = frameGeneration || params.reflex;
+    static sl::Feature features[5];
+    uint32_t numFeatures = 0;
+    features[numFeatures++] = sl::kFeatureDLSS;
+    if (frameGeneration) features[numFeatures++] = sl::kFeatureDLSS_G;
+    if (reflex) { features[numFeatures++] = sl::kFeatureReflex; features[numFeatures++] = sl::kFeaturePCL; }
     const bool withRr = detail::fileExists(detail::dllPath(L"sl.dlss_d.dll")) && detail::fileExists(detail::dllPath(L"nvngx_dlssd.dll"));
     static const wchar_t* paths[1];
     paths[0] = g_pluginDir.c_str();
@@ -162,8 +177,10 @@ bool init(const InitParams& params, std::string* error) {
     pref.logMessageCallback = slLog;
     // No over-the-air updates: nothing is downloaded behind the user's back.
     pref.flags = sl::PreferenceFlags::eDisableCLStateTracking | sl::PreferenceFlags::eUseFrameBasedResourceTagging;
-    pref.featuresToLoad = params.frameGeneration ? featuresFg : featuresSr;
-    pref.numFeaturesToLoad = (params.frameGeneration ? 4 : 1) + (withRr ? 1 : 0);
+    if (params.manualHooking) pref.flags = pref.flags | sl::PreferenceFlags::eUseManualHooking;
+    if (withRr) features[numFeatures++] = sl::kFeatureDLSS_RR;
+    pref.featuresToLoad = features;
+    pref.numFeaturesToLoad = numFeatures;
     pref.applicationId = 0;
     pref.engine = sl::EngineType::eCustom;
     pref.engineVersion = params.engineVersion;
@@ -176,15 +193,49 @@ bool init(const InitParams& params, std::string* error) {
         g_slMod = nullptr;
         return false;
     }
-    g_initialised = true;
-    g_frameGenLoaded = params.frameGeneration;
+    g_frameGenLoaded = frameGeneration;
+    g_reflexLoaded = reflex;
     g_rrLoaded = withRr;
-    logMsg(0, "Streamline %d.%d.%d initialised", SL_VERSION_MAJOR, SL_VERSION_MINOR, SL_VERSION_PATCH);
+    g_manual = params.manualHooking;
+    g_slStarted = true;
+    if (!g_manual) { g_initialised = true; g_generation.fetch_add(1); }    // the device made through the interposer sets it
+    logMsg(0, "Streamline %d.%d.%d initialised%s", SL_VERSION_MAJOR, SL_VERSION_MINOR, SL_VERSION_PATCH, g_manual ? " (manual hooking)" : "");
     return true;
 }
 
+bool attachDevice(ID3D12Device* device, std::string* error) {
+    if (g_initialised) return true;
+    if (!g_slStarted || !g_manual) { if (error) *error = "Streamline was not started for a device-first start"; return false; }
+    const sl::Result r = slSetD3DDevice(device);
+    if (r != sl::Result::eOk) {
+        if (error) { char b[96]; snprintf(b, sizeof b, "slSetD3DDevice failed: %s (%d)", resultText(r), (int)r); *error = b; }
+        return false;
+    }
+    g_deviceSet = true;
+    g_initialised = true;            // last: publishes everything above to the presenter thread
+    g_generation.fetch_add(1);
+    return true;
+}
+
+uint32_t generation() { return g_generation.load(); }
+void setStartPending(bool pending) { g_startPending.store(pending); }
+bool startPending() { return g_startPending.load(); }
+
+HRESULT createSwapChainManual(IDXGIFactory2* factory, ID3D12CommandQueue* queue, HWND window, const DXGI_SWAP_CHAIN_DESC1& desc,
+                              IDXGISwapChain1** chain) {
+    if (!g_initialised || !g_manual) return E_FAIL;
+    // The proxy takes over the reference added here; on failure the pointer is still the native factory.
+    void* proxy = factory;
+    factory->AddRef();
+    const sl::Result r = slUpgradeInterface(&proxy);
+    if (r != sl::Result::eOk) { factory->Release(); logMsg(2, "slUpgradeInterface (factory): %d", (int)r); return E_FAIL; }
+    const HRESULT hr = static_cast<IDXGIFactory2*>(proxy)->CreateSwapChainForHwnd(queue, window, &desc, nullptr, nullptr, chain);
+    static_cast<IDXGIFactory2*>(proxy)->Release();
+    return hr;
+}
+
 HRESULT createFactory(UINT flags, REFIID riid, void** factory) {
-    if (g_initialised) {
+    if (g_initialised && !g_manual) {
         typedef HRESULT(WINAPI* Fn)(UINT, REFIID, void**);
         Fn fn = reinterpret_cast<Fn>(reinterpret_cast<void*>(GetProcAddress(g_slMod, "CreateDXGIFactory2")));
         if (fn) return fn(flags, riid, factory);
@@ -193,7 +244,7 @@ HRESULT createFactory(UINT flags, REFIID riid, void** factory) {
 }
 
 HRESULT createDevice(IUnknown* adapter, D3D_FEATURE_LEVEL level, REFIID riid, void** device) {
-    if (g_initialised) {
+    if (g_initialised && !g_manual) {
         typedef HRESULT(WINAPI* Fn)(IUnknown*, D3D_FEATURE_LEVEL, REFIID, void**);
         Fn fn = reinterpret_cast<Fn>(reinterpret_cast<void*>(GetProcAddress(g_slMod, "D3D12CreateDevice")));
         if (fn) {
@@ -214,7 +265,9 @@ Support support(const LUID& adapterLuid) {
     Support s;
     s.dlss = featureSupported(sl::kFeatureDLSS, adapterLuid, s.dlssReason);
     if (g_initialised && !g_frameGenLoaded) {
-        s.frameGenerationReason = s.reflexReason = "Streamline was started without the frame generation features";
+        s.frameGenerationReason = "Streamline was started without the frame generation features";
+        if (g_reflexLoaded) s.reflex = featureSupported(sl::kFeatureReflex, adapterLuid, s.reflexReason);
+        else s.reflexReason = s.frameGenerationReason;
     } else {
         s.frameGeneration = featureSupported(sl::kFeatureDLSS_G, adapterLuid, s.frameGenerationReason);
         s.reflex = featureSupported(sl::kFeatureReflex, adapterLuid, s.reflexReason);
@@ -275,7 +328,7 @@ void setConstants(const FrameData& f, uint32_t renderW, uint32_t renderH) {
 }
 
 bool setReflex(int mode, uint32_t frameLimitUs) {
-    if (!g_initialised || !g_frameGenLoaded) return false;
+    if (!g_initialised || !g_reflexLoaded) return false;
     sl::ReflexOptions ro{};
     ro.mode = mode == 2 ? sl::ReflexMode::eLowLatencyWithBoost : mode == 1 ? sl::ReflexMode::eLowLatency : sl::ReflexMode::eOff;
     ro.frameLimitUs = frameLimitUs;
@@ -339,7 +392,7 @@ bool frameGenerationState(FrameGenerationState& state) {
 }
 
 bool reflexReport(ReflexReport& rep) {
-    if (!g_initialised || !g_frameGenLoaded) return false;
+    if (!g_initialised || !g_reflexLoaded) return false;
     sl::ReflexState st{};
     if (slReflexGetState(st) != sl::Result::eOk) return false;
     rep.lowLatencyAvailable = st.lowLatencyAvailable;
@@ -360,12 +413,12 @@ bool reflexReport(ReflexReport& rep) {
 }
 
 void shutdown() {
-    if (!g_initialised) return;
+    if (!g_initialised && !g_slStarted) return;
     sl::Result r = slShutdown();
     if (r != sl::Result::eOk) logMsg(1, "slShutdown: %d", (int)r);
     g_initialised = false;
     g_token = nullptr;
-    g_reflexOn = g_frameGenOn = g_deviceSet = false;
+    g_reflexOn = g_frameGenOn = g_deviceSet = g_slStarted = g_manual = g_reflexLoaded = false;
 }
 
 } // namespace streamline

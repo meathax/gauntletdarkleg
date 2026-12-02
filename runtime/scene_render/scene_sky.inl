@@ -92,7 +92,7 @@
     // realm id of the frame: the gore tracker's, else the game's (0x8021CE90) during gameplay
     static int sky_realm_of(const GuestRam& ram, const SceneFrame& f) {
         if (f.gore.realm >= 0) return f.gore.realm;
-        if (f.state.game_state != 0x400fu) return -1;
+        if (!relight::lit_as_play(f.state.game_state)) return -1;   // [expofix] the level-start frame knows its realm too
         const uint32_t realm = ram.u32(0x8021CE90u);
         return realm <= 255 ? static_cast<int>(realm) : -1;
     }

@@ -1,5 +1,6 @@
 // Versioned native save overlay. CRC-64/ECMA-182 detects accidental corruption
 // and binds the save to every byte of the original disk; it is not authentication.
+#include "move_file_retry.h"
 #include "ide.h"
 #include <algorithm>
 #include <chrono>
@@ -43,7 +44,7 @@ void exact_write(std::ostream& out,const uint8_t* p,size_t n){
 }
 void atomic_replace(const std::filesystem::path& from,const std::filesystem::path& to){
 #ifdef _WIN32
-    if(!MoveFileExW(from.c_str(),to.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH))
+    if(!gdl::move_file_retrying(from.c_str(),to.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH))
         throw std::system_error(int(GetLastError()),std::system_category(),"replace IDE overlay");
 #else
     std::filesystem::rename(from,to);
@@ -59,9 +60,42 @@ struct TemporarySave {
 // A cheap identity of the base image: CRC-64 over its length and over samples
 // (the first 4 MiB, 256 blocks of 64 KiB spread evenly over the image, the last
 // 1 MiB): about 21 MiB read instead of the whole image.
+//
+// It was computed at every start for the overlay and again for every checkpoint save or restore (the boot
+// checkpoint, each multiplayer state): about 80 ms each on the 3.2 GB image. Now once per attached image, and for
+// images of 256 MiB and more the value is kept across starts in the temporary folder, bound to the image's path,
+// size and modification time (the same binding the boot checkpoint uses for the image). GDL_NO_DISK_IDENTITY_CACHE=1
+// turns the file off.
+namespace {
+std::filesystem::path identity_cache_file(){
+    if(std::getenv("GDL_NO_DISK_IDENTITY_CACHE"))return {};
+    std::error_code ec;auto dir=std::filesystem::temp_directory_path(ec);
+    return ec?std::filesystem::path{}:dir/"gdl_disk_identity.txt";
+}
+std::string identity_cache_key(const std::filesystem::path& image,uint64_t size){
+    std::error_code ec;const auto time=std::filesystem::last_write_time(image,ec);
+    if(ec)return {};
+    const auto name=image.u8string();
+    return std::string(name.begin(),name.end())+"|"+std::to_string(size)+"|"+std::to_string(static_cast<long long>(time.time_since_epoch().count()));
+}
+}
 uint64_t IdeController::sampled_disk_identity(){
     if(!attached())throw std::runtime_error("cannot fingerprint detached IDE disk");
+    if(sampled_identity_valid_)return sampled_identity_;
     const uint64_t size=image_sectors_*512;
+    std::filesystem::path cache_file;std::string cache_key;
+    if(size>=UINT64_C(256)*1024*1024){
+        cache_file=identity_cache_file();
+        if(!cache_file.empty())cache_key=identity_cache_key(image_path_,size);
+        if(!cache_key.empty()){
+            std::ifstream in(cache_file,std::ios::binary);std::string key,value;
+            if(std::getline(in,key)&&std::getline(in,value)&&key==cache_key&&value.size()==16&&
+               value.find_first_not_of("0123456789abcdef")==std::string::npos){
+                sampled_identity_=std::strtoull(value.c_str(),nullptr,16);sampled_identity_valid_=true;
+                return sampled_identity_;
+            }
+        }
+    }
     const auto previous=file_.tellg();file_.clear();
     std::array<uint8_t,8> length{};put(length.data(),size,8);
     uint64_t crc=crc64(0,length.data(),length.size());
@@ -80,6 +114,11 @@ uint64_t IdeController::sampled_disk_identity(){
         sample(size>1024u*1024u?size-1024u*1024u:0,1024u*1024u);
     }catch(...){file_.clear();file_.seekg(previous>=0?previous:std::streampos(0));throw;}
     file_.clear();file_.seekg(previous>=0?previous:std::streampos(0));
+    sampled_identity_=crc;sampled_identity_valid_=true;
+    if(!cache_key.empty()){
+        char value[17];std::snprintf(value,sizeof value,"%016llx",static_cast<unsigned long long>(crc));
+        std::ofstream out(cache_file,std::ios::binary|std::ios::trunc);out<<cache_key<<char(10)<<value<<char(10);
+    }
     return crc;
 }
 // The overlay header binds a save to the CRC-64 of every byte of the base

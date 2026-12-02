@@ -49,12 +49,30 @@ struct InitParams {
     const char* projectId = kPortProjectId;
     const char* engineVersion = "1";
     const wchar_t* logFolder = nullptr; // null = no log file
+    // Device-first start (Streamline manual hooking, docs/upscalers.md "Background start"): slInit runs after
+    // the plain D3D12 device exists, attachDevice() then makes Streamline active, and only swap chains made
+    // with createSwapChainManual() go through it. Never with frameGeneration (DLSS-G needs the queue hook).
+    bool manualHooking = false;
+    bool reflex = false;                // without frameGeneration: also load Reflex and PCL
 };
 
 // Loads sl.interposer.dll from the DLL folder (signature checked) and calls slInit. Call before any
-// DXGI or D3D12 object exists. Over-the-air updates are switched off.
+// DXGI or D3D12 object exists (with manualHooking: at any time, then attachDevice). Over-the-air updates
+// are switched off.
 bool init(const InitParams& params, std::string* error);
 bool active();
+// Manual hooking: slSetD3DDevice on the plain device (NGX starts here, the slow part); active() afterwards.
+// Any thread, while the device is in use; no other Streamline call runs before active() is true.
+bool attachDevice(ID3D12Device* device, std::string* error);
+// Counts the times Streamline became active (0 = never): upscalers and swap chains made before compare it.
+uint32_t generation();
+// A device-first start is under way (set by the device provider, cleared when it ends either way): callers that
+// will change behaviour once DLSS exists can prepare for it (PresenterStage::render_request).
+void setStartPending(bool pending);
+bool startPending();
+// Manual hooking: a swap chain through Streamline's factory proxy (presentCommon, Reflex present markers).
+HRESULT createSwapChainManual(IDXGIFactory2* factory, ID3D12CommandQueue* queue, HWND window,
+                              const DXGI_SWAP_CHAIN_DESC1& desc, IDXGISwapChain1** chain);
 
 HRESULT createFactory(UINT flags, REFIID riid, void** factory);
 HRESULT createDevice(IUnknown* adapter, D3D_FEATURE_LEVEL level, REFIID riid, void** device);

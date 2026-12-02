@@ -1,7 +1,5 @@
 // The save screens: see profile_screen.h and docs/save_game.md.
 #include "profile_screen.h"
-#include "treasury.h"
-#include "gold_hud.h"
 #include "hero_roster.h"
 #include "layout.h"
 #include "menu_theme.h"
@@ -144,7 +142,7 @@ void ProfileScreen::submit() {
     }
     if (const auto existing = profile::find(name)) {
         // New Game starts from an empty save: a name there is always new. Anywhere else a saved name is that hero.
-        if (purpose_ == ProfilePurpose::NewGame) { error_ = "There is already a hero called " + name + "."; play(UiSound::Back); return; }
+        if (purpose_ == ProfilePurpose::NewGame) { error_ = name + " is already a saved game. Load it, or type another name."; play(UiSound::Back); return; }
         play(UiSound::Select);
         finish(ProfileResult::Kind::Hero, existing->name, false);
         return;
@@ -199,8 +197,6 @@ void ProfileScreen::refresh_rows() {
         const auto sum = profile::summarize(h.block);
         r.detail = sum.valid && sum.best_class >= 0 ? std::string(hero_roster::class_info(sum.best_class).name) + "  \xC2\xB7  Level " + std::to_string(sum.best_level)
                                                     : std::string("New hero");
-        // The Hoard (docs/gold_economy.md): rank emblem, the way to the next rank and the levels cleared (gold_hud).
-        r.gold = gold_progress::of_hero(h.name, h.code);
         r.busy = std::find(busy_.begin(), busy_.end(), h.name) != busy_.end();
         rows_.push_back(std::move(r));
     }
@@ -236,7 +232,6 @@ bool ProfileScreen::process_event(const SDL_Event &event) {
         }
         deleting_ = false;
         if (yes && !rows_.empty()) {
-            treasury::forget(rows_[size_t(row_)].name);
             profile::remove(rows_[size_t(row_)].name);
             play(UiSound::Select);
             refresh_rows();
@@ -370,7 +365,7 @@ void ProfileScreen::draw(float ui_scale) {
     const auto &c = ui::palette();
     L::begin(mode_ == Mode::Keyboard ? "profile_keyboard" : mode_ == Mode::List ? "profile_list" : "profile_confirm", display);
     ImDrawList *bg = ImGui::GetBackgroundDrawList(), *list = ImGui::GetForegroundDrawList();
-    L::backdrop(bg, display, 200);
+    L::backdrop(bg, display, purpose_ == ProfilePurpose::Join ? 215 : 255);   // as the other full screens: the arcade picture must not read through
     const L::Frame f = L::make_frame(display, s, 120, 48);
     const ImRect head = L::column(f.header, 820, s), body = L::column(f.body, 820, s), foot = L::column(f.footer, 820, s);
     L::region("header", head); L::region("body", body); L::region("footer", foot);
@@ -390,7 +385,7 @@ void ProfileScreen::draw(float ui_scale) {
         y += e.y + std::round(4 * s);
         std::string sub;
         if (mode_ == Mode::Keyboard) sub = purpose_ == ProfilePurpose::Online ? "Enter your name: it is your name online too" : "Enter your hero's name";
-        else if (mode_ == Mode::List) sub = purpose_ == ProfilePurpose::Join ? "Choose your hero" : "Choose a hero to play";
+        else if (mode_ == Mode::List) sub = purpose_ == ProfilePurpose::Join ? "Choose your hero" : "Choose a saved game";
         if (purpose_ == ProfilePurpose::Join && mode_ != Mode::Confirm) sub = "Player " + std::to_string(player_ + 1) + "  \xC2\xB7  " + sub;
         if (!sub.empty()) {
             const ImVec2 se = ui::text_size(sub.c_str(), ui::Font::Semibold, ui::size::kLead);
@@ -466,12 +461,11 @@ void ProfileScreen::draw(float ui_scale) {
         }
     } else if (mode_ == Mode::List) {
         // ---- Heroes: name, best character and level, when last played.
-        // A hero's row: the rank emblem, the name, the best character and when last played, and the Hoard line with its bar.
-        const float rh = std::round(96 * s), rw = std::min(body.GetWidth(), std::round(680 * s)), x0 = cx - rw * 0.5f;
+        const float rh = std::round(62 * s), rw = std::min(body.GetWidth(), std::round(620 * s)), x0 = cx - rw * 0.5f;
         const float room = body.Max.y - y - std::round(30 * s);
         const int visible = std::max(1, int(room / rh));
         if (rows_.empty()) {
-            const char *none = "No heroes are saved yet. Choose New Game to make one.";
+            const char *none = "No saved games yet. Choose New Game to start one.";
             const ImVec2 e = ui::text_size(none, ui::Font::Semibold, ui::size::kLead);
             L::text(list, "body", "empty", ImVec2(cx - std::min(e.x, body.GetWidth()) * 0.5f, y + std::round(40 * s)), none, ui::Font::Semibold,
                     ui::size::kLead, with_alpha(c.secondary, in), body.GetWidth());
@@ -495,24 +489,30 @@ void ProfileScreen::draw(float ui_scale) {
                 const ImU32 ink = r.busy ? with_alpha(c.tertiary, in) : on ? with_alpha(c.accent, in) : with_alpha(r.add ? c.secondary : c.text, in);
                 const std::string label = r.add ? "+  New Hero" : r.name;
                 const ImVec2 e = theme::title_font()->CalcTextSizeA(tpx, FLT_MAX, 0, label.c_str());
-                const float em = std::round(84 * s), lx = r.add ? x0 + std::round(18 * s) : x0 + std::round(10 * s) + em + std::round(10 * s);
-                if (!r.add) gold_hud::emblem(list, ImVec2(x0 + std::round(10 * s) + em * 0.5f, ry + rh * 0.5f), em, r.gold.rank, in * (r.busy ? 0.6f : 1.0f));
-                const float ty = r.add ? ry + (rh - e.y) * 0.5f : ry + std::round(10 * s);
-                L::title(list, "body", "row:" + label, ImVec2(lx, ty), label.c_str(), tpx, ink, rw * 0.42f - (lx - x0));
+                L::title(list, "body", "row:" + label, ImVec2(x0 + std::round(18 * s), ry + (rh - e.y) * 0.5f), label.c_str(), tpx, ink, rw * 0.45f);
                 const std::string detail = r.busy ? std::string("Playing now") : r.detail;
                 const ImVec2 de = ui::text_size(detail.c_str(), ui::Font::Semibold, ui::size::kBody);
-                const float dx = x0 + rw * 0.50f, dr = x0 + rw - std::round(14 * s) - dx;
-                L::text(list, "body", "detail:" + label, ImVec2(dx, ry + std::round(r.add ? (rh - de.y) * 0.5f : 9 * s)), detail,
-                        ui::Font::Semibold, ui::size::kBody, with_alpha(r.busy ? c.tertiary : c.secondary, in), dr);
-                if (!r.when.empty())
-                    L::text(list, "body", "when:" + label, ImVec2(dx, ry + std::round(30 * s)), "Played " + r.when, ui::Font::Regular, ui::size::kDetail,
+                // Best character and when last played: a column set against the row's right edge.
+                const float right = x0 + rw - std::round(16 * s), dr = rw * 0.46f;
+                L::text(list, "body", "detail:" + label, ImVec2(right - std::min(de.x, dr), ry + std::round(r.add ? (rh - de.y) * 0.5f : 12 * s)), detail,
+                        ui::Font::Semibold, ui::size::kBody, with_alpha(r.busy ? c.tertiary : on ? c.text : c.secondary, in), dr);
+                if (!r.when.empty()) {
+                    const std::string when = "Played " + r.when;
+                    const ImVec2 we = ui::text_size(when.c_str(), ui::Font::Regular, ui::size::kDetail);
+                    L::text(list, "body", "when:" + label, ImVec2(right - std::min(we.x, dr), ry + std::round(33 * s)), when, ui::Font::Regular, ui::size::kDetail,
                             with_alpha(c.tertiary, in), dr);
-                if (!r.add)
-                    gold_hud::progress_line(list, ImVec2(lx, ry + std::round(56 * s)), x0 + rw - std::round(14 * s) - lx, s, r.gold, in);
+                }
                 if (i + 1 < int(rows_.size())) L::rule(list, x0 + std::round(12 * s), x0 + rw - std::round(12 * s), ry + rh, 0.35f * in);
             }
             list->PopClipRect();
             y += shown_h + std::round(16 * s);
+            // More saved games than fit: where the cursor is in the list.
+            if (int(rows_.size()) > visible) {
+                const std::string at = std::to_string(row_ + 1) + " of " + std::to_string(rows_.size());
+                const ImVec2 ae = ui::text_size(at.c_str(), ui::Font::Semibold, ui::size::kDetail);
+                L::text(list, "body", "position", ImVec2(cx - ae.x * 0.5f, y), at, ui::Font::Semibold, ui::size::kDetail, with_alpha(c.tertiary, in), body.GetWidth());
+                y += ae.y + std::round(8 * s);
+            }
         }
         if (!error_.empty()) {
             const ImVec2 e = ui::text_size(error_.c_str(), ui::Font::Regular, ui::size::kBody);
@@ -550,7 +550,7 @@ void ProfileScreen::draw(float ui_scale) {
     }
 
     // ---- Prompts.
-    L::Device dev = gamepad_last_ ? (pad_style_ == 1 ? L::Device::PlayStation : pad_style_ == 2 ? L::Device::Nintendo : L::Device::Xbox) : L::Device::Keyboard;
+    L::Device dev = L::current_device();
     L::forced_device(dev);
     std::vector<L::Prompt> prompts;
     if (mode_ == Mode::Confirm || deleting_) {
@@ -560,7 +560,7 @@ void ProfileScreen::draw(float ui_scale) {
                    {theme::Prompt::Extra, -1, "Space", nullptr, "Space"}, {theme::Prompt::Start, -1, "Enter", nullptr, "Done"},
                    {theme::Prompt::Back, -1, "Esc", nullptr, "Back"}};
     } else {
-        prompts = {{theme::Prompt::Confirm, -1, "Enter", nullptr, "Select"}};
+        prompts = {{theme::Prompt::Confirm, -1, "Enter", nullptr, purpose_ == ProfilePurpose::Load ? "Play" : "Select"}};
         if (purpose_ == ProfilePurpose::Load && !rows_.empty()) prompts.push_back({theme::Prompt::Alternate, -1, "Del", nullptr, "Delete"});
         prompts.push_back({theme::Prompt::Back, -1, "Esc", nullptr, "Back"});
     }

@@ -121,7 +121,32 @@
         }
         return it->second;
     }
-    uint32_t fluid_classify(const Tex* t0, const DrawState& ds, uint32_t tid, DrawCB& cb, float& rt_emission, bool named_lava, bool named_water, uint32_t goo = 0) {
+    // [art-surfaces] A texture the game names as water is a lake, river or moat only where it lies level. The same art on a steep face
+    // (town-g5's ghost gates are WATER quads stood upright, lit green by their light map) became an ocean surface reflecting the town's
+    // sky: white-blue panels instead of green glowing gates. Area-weighted mean of |cos tilt| over the mesh's triangles with this texture
+    // (either winding); level = within about 37 degrees of horizontal (>= 0.8). World y is the vertical axis (as fluid_build_boxes).
+    static bool fluid_level_surface(const Mesh& mesh, const Mat34& world, uint32_t tid) {
+        double up = 0.0, area = 0.0;
+        for (const MeshTri& t : mesh.tris) {
+            if (t.tex != tid) continue;
+            float q[3][3];
+            for (int c = 0; c < 3; ++c) mat_xform(world, &mesh.pos[(c == 0 ? t.i0 : c == 1 ? t.i1 : t.i2) * 3], q[c]);
+            const double a[3] = {q[1][0] - q[0][0], q[1][1] - q[0][1], q[1][2] - q[0][2]}, b[3] = {q[2][0] - q[0][0], q[2][1] - q[0][1], q[2][2] - q[0][2]};
+            const double cr[3] = {a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]};
+            up += std::fabs(cr[1]);
+            area += std::sqrt(cr[0] * cr[0] + cr[1] * cr[1] + cr[2] * cr[2]);
+        }
+        return area <= 0.0 || up >= 0.8 * area;   // no triangle found (should not happen): keep the old rule
+    }
+    // the batch would be named (or remembered) water but stands steep: fluid_classify leaves it to the arcade drawing
+    bool fluid_steep_water(const GuestRam& ram, const Mesh* g, const Mat34& world, uint32_t tid, uint32_t tri_tex) {
+        if (!g || tid == kNoTexture) return false;
+        bool water = fluid_named_water(ram, tid);
+        if (!water) { auto it = fluid_sticky.find(tid); water = it != fluid_sticky.end() && it->second == 3; }
+        return water && !fluid_level_surface(*g, world, tri_tex);
+    }
+    uint32_t fluid_classify(const Tex* t0, const DrawState& ds, uint32_t tid, DrawCB& cb, float& rt_emission, bool named_lava, bool named_water, uint32_t goo = 0,
+                            bool level = true) {
         if (!t0 || !t0->valid || !ds.zwrite || (cb.flags & (F_SCREEN | F_PARTICLE | F_EXACT | F_HOST_GLOW | F_WATER))) return 0;
         if (goo && !named_lava && !named_water) {
             cb.rtpad[2] |= ((goo & 7u) << 18) | ((water_level & 3u) << 14);
@@ -139,6 +164,7 @@
         }
         if (kind) fluid_sticky[tid] = static_cast<uint8_t>(kind);
         else if (tid != kNoTexture) { auto it = fluid_sticky.find(tid); if (it != fluid_sticky.end()) kind = it->second; }
+        if (kind == 3 && !level) return 0;      // [art-surfaces] named water on a steep face: not a body of water (fluid_level_surface)
         if (!kind) return 0;
         if (kind == 3 || kind == 1 || kind == 2) fluid_flow(cb, t0);      // lava and ice move with the scroll of their texture too (lava creeps when it does not scroll)
         const bool solid_reflect = kind >= 2 && water_on && water_level >= 2;        // resolved by the water resolve pass (reflection), see flush_water
@@ -270,6 +296,9 @@
     }
     void fluid_fill_frame(FrameCB& fc) {
         ocean_sky_colours(fluid_realm, fc.ocean_h, fc.ocean_z);
+        // clear pools: the desert's ocean water lies over a lit floor about 26 units down that the arcade's own translucent edge strip shows plainly;
+        // the resolve keeps that floor visible (no deep-bed fade, light absorption, no contact foam against the edge strip) so the two match
+        fc.ocean_h[3] = fluid_realm == 3 ? 1.0f : 0.0f;
         fc.lava_n[0] = static_cast<float>(fl_box_n);
         fc.lava_n[1] = (!rt_frame && water_level >= 2) ? 1.0f : 0.0f;         // glow thrown on the surroundings (ray-traced frames have the emission of the lava itself)
         fc.lava_n[2] = 0.0f;

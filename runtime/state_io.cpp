@@ -1,3 +1,4 @@
+#include "move_file_retry.h"
 #include "gdl_runtime.h"
 #include <filesystem>
 #include <fstream>
@@ -61,7 +62,7 @@ void atomic_nvram_write(const fs::path &target,const std::vector<uint8_t> &bytes
             throw std::runtime_error("temporary NVRAM write failed");
         if(!CloseHandle(output)){output=INVALID_HANDLE_VALUE;throw std::runtime_error("temporary NVRAM close failed");}
         output=INVALID_HANDLE_VALUE;
-        if(!MoveFileExW(temporary.c_str(),target.c_str(),MOVEFILE_WRITE_THROUGH|(replace?MOVEFILE_REPLACE_EXISTING:0)))
+        if(!gdl::move_file_retrying(temporary.c_str(),target.c_str(),MOVEFILE_WRITE_THROUGH|(replace?MOVEFILE_REPLACE_EXISTING:0)))
             throw std::runtime_error("atomic NVRAM replacement failed");
 #else
         size_t offset=0;

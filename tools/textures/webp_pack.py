@@ -5,8 +5,8 @@ images, the pack's other files (manifest.json entries re-pointed, ATTRIBUTION.md
 The game loads .webp pack images through libwebp (runtime/import/texture_cache.h).
 
 Policy per image:
-  PNG (cut-outs, HUD art): lossy WebP q92 (method 6, alpha_quality 100 = lossless alpha, exact = RGB under alpha 0 kept).
-      Accepted only when the alpha channel is bit-exact, the alpha-premultiplied PSNR over visible texels is >= 40 dB and
+  PNG (cut-outs, HUD art): lossy WebP q92, else q97, else q100 (the first that passes; method 6, alpha_quality 100 =
+      lossless alpha, exact = RGB under alpha 0 kept). A quality is accepted only when the alpha channel is bit-exact, the alpha-premultiplied PSNR over visible texels is >= 40 dB and
       the straight-RGB PSNR over the alpha fringe (partially transparent texels and transparent ones touching visible
       texels, which bilinear filtering blends in) is >= 36 dB. Otherwise lossless WebP (bit-exact). The original PNG is
       kept when neither is smaller.
@@ -23,6 +23,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
+LOSSY_LADDER = (92, 97, 100)   # PNG lossy qualities tried in order (one quality gate for all)
 LOSSY_Q, JPG_Q, MIN_PSNR, MIN_FRINGE_PSNR, MIN_JPG_PSNR = 92, 90, 40.0, 36.0, 38.0
 
 
@@ -64,7 +65,7 @@ def convert(job):
     # image is not encoded again and a changed one never reuses an old result.
     ckey = None
     if cache_dir:
-        ckey = hashlib.sha256(src_bytes + f'|{ext}|{LOSSY_Q}|{MIN_PSNR}|{MIN_FRINGE_PSNR}|{JPG_Q}|{MIN_JPG_PSNR}'.encode()).hexdigest()
+        ckey = hashlib.sha256(src_bytes + f'|{ext}|{LOSSY_LADDER}|{MIN_PSNR}|{MIN_FRINGE_PSNR}|{JPG_Q}|{MIN_JPG_PSNR}'.encode()).hexdigest()
         meta = Path(cache_dir) / f'{ckey}.json'
         if meta.is_file():
             row = json.loads(meta.read_text(encoding='utf-8'))
@@ -82,16 +83,20 @@ def convert(job):
     src = np.asarray(im)
     out_ext, data = ext, src_bytes
     if ext == 'png':
-        lossy = encode(im, quality=LOSSY_Q, method=6, alpha_quality=100, exact=True)
-        dec = np.asarray(decode(lossy).convert(im.mode))
-        if has_alpha:
-            alpha_exact, p, f = rgba_metrics(src, dec)
-        else:
-            alpha_exact, p, f = True, psnr(src, dec), 99.0
-        row.update(lossy_bytes=len(lossy), psnr=round(p, 2), fringe_psnr=round(f, 2), alpha_exact=alpha_exact)
-        ok = alpha_exact and p >= MIN_PSNR and f >= MIN_FRINGE_PSNR
-        if not ok:
-            row['reason'] = 'alpha' if not alpha_exact else 'psnr' if p < MIN_PSNR else 'fringe'
+        for q in LOSSY_LADDER:
+            lossy = encode(im, quality=q, method=6, alpha_quality=100, exact=True)
+            dec = np.asarray(decode(lossy).convert(im.mode))
+            if has_alpha:
+                alpha_exact, p, f = rgba_metrics(src, dec)
+            else:
+                alpha_exact, p, f = True, psnr(src, dec), 99.0
+            row.update(lossy_bytes=len(lossy), lossy_q=q, psnr=round(p, 2), fringe_psnr=round(f, 2), alpha_exact=alpha_exact)
+            ok = alpha_exact and p >= MIN_PSNR and f >= MIN_FRINGE_PSNR
+            row.pop('reason', None)
+            if not ok:
+                row['reason'] = 'alpha' if not alpha_exact else 'psnr' if p < MIN_PSNR else 'fringe'
+            if ok and len(lossy) < len(src_bytes):
+                break
         if ok and len(lossy) < len(src_bytes):
             out_ext, data, row['mode'] = 'webp', lossy, 'lossy'
         else:
@@ -160,7 +165,15 @@ def main():
             if (i + 1) % 250 == 0:
                 print(f'{i + 1}/{len(jobs)} {time.time() - t0:.0f}s', flush=True)
     rows.sort(key=lambda r: r['key'])
-    (out / 'index.txt').write_bytes(''.join(f"{r['key']} {r['out']}\n" for r in rows).encode('ascii'))
+    # Byte-identical outputs are stored once: the later keys get index line "KEY EXT@FIRSTKEY" (runtime/import/texture_cache.h)
+    first, dedup_bytes = {}, 0
+    for r in rows:
+        canon = first.setdefault((r['out'], r['sha256'], r['out_bytes']), r['key'])
+        if canon != r['key']:
+            (out / f"{r['key']}.{r['out']}").unlink()
+            r['alias'] = canon; dedup_bytes += r['out_bytes']
+    (out / 'index.txt').write_bytes(''.join(f"{r['key']} {r['out']}" + (f"@{r['alias']}" if 'alias' in r else '') + "\n"
+                                            for r in rows).encode('ascii'))
     by_key = {r['key']: r for r in rows}
     for f in src.iterdir():
         if f.is_file() and f.suffix.lower() not in ('.png', '.jpg', '.webp') and f.name != 'index.txt':
@@ -169,7 +182,7 @@ def main():
                 for e in m.get('entries', []) if isinstance(m, dict) else []:
                     r = by_key.get(e.get('key'))
                     if r:
-                        e.update(file=f"{r['key']}.{r['out']}", bytes=r['out_bytes'], sha256=r['sha256'])
+                        e.update(file=f"{r.get('alias', r['key'])}.{r['out']}", bytes=r['out_bytes'], sha256=r['sha256'])
                 (out / f.name).write_text(json.dumps(m, indent=1), encoding='utf-8')
             else:
                 shutil.copy2(f, out / f.name)
@@ -189,8 +202,9 @@ def main():
         if 'reason' in r:
             reasons[(r['src'], r['reason'])] = reasons.get((r['src'], r['reason']), 0) + 1
     summary = dict(source=str(src), output=str(out), seconds=round(time.time() - t0, 1),
-                   policy=dict(png_lossy_quality=LOSSY_Q, min_psnr=MIN_PSNR, min_fringe_psnr=MIN_FRINGE_PSNR, jpg_quality=JPG_Q, min_jpg_psnr=MIN_JPG_PSNR),
+                   policy=dict(png_lossy_quality=list(LOSSY_LADDER), min_psnr=MIN_PSNR, min_fringe_psnr=MIN_FRINGE_PSNR, jpg_quality=JPG_Q, min_jpg_psnr=MIN_JPG_PSNR),
                    all=stats(rows), png=stats(png), jpg=stats(jpg), rejected_lossy={f'{k[0]}:{k[1]}': v for k, v in reasons.items()},
+                   deduplicated=dict(files=sum('alias' in r for r in rows), bytes=dedup_bytes),
                    png_lossy_fringe_psnr_min=fr[0] if fr else None,
                    worst_lossy=sorted(({k: r[k] for k in ('key', 'src', 'psnr')} for r in rows if r['mode'] == 'lossy' and r['out'] == 'webp'),
                                       key=lambda r: r['psnr'])[:10])

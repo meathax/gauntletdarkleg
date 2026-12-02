@@ -168,36 +168,6 @@ void ensure_textures() {
         s.faces_ready = true;
     }
 }
-// A code character's select icon (code_char_art::Shown::icon, a HUD pack key) for player p; false when the pack
-// has none or HD HUD textures are off (the caller then draws the base class's face). One texture per player.
-bool draw_code_emblem(ImDrawList *l, ImVec2 a, ImVec2 b, int p, const std::string &key, float alpha) {
-    struct Face { std::string key; uint64_t revision = 0; ImTextureData *tex = nullptr; bool ok = false; };
-    static std::array<Face, 4> faces;
-    if (key.empty() || p < 0 || p > 3 || !ImGui::GetCurrentContext()) return false;
-    Face &f = faces[size_t(p)];
-    const uint64_t revision = gdl::textures::revision.load();
-    if (f.key != key || f.revision != revision) {   // a new choice or pack: decode once (one 256 x 256 image)
-        f.key = key; f.revision = revision; f.ok = false;
-        std::vector<uint8_t> hd;
-        uint32_t scale = 4;
-        if (gdl::textures::replacement_key(key, 32, 32, hd, true, &scale) && scale > 0) {
-            R::Image im{int(32 * scale), int(32 * scale), {}};
-            im.rgba.resize(size_t(im.w) * size_t(im.h));
-            if (hd.size() >= im.rgba.size() * sizeof(im.rgba[0])) {
-                std::memcpy(im.rgba.data(), hd.data(), im.rgba.size() * sizeof(im.rgba[0]));
-                if (im.w != kFace || im.h != kFace) im = R::downscale(im, kFace, kFace);
-                if (!f.tex) f.tex = make_texture(kFace, kFace);
-                upload(f.tex, 0, 0, im);
-                f.ok = true;
-            }
-        }
-    }
-    if (!f.ok) return false;
-    const float r = std::max(2.0f, (b.x - a.x) * 0.08f);
-    l->AddRectFilled(a, b, IM_COL32(12, 8, 15, int(240 * alpha)), r);
-    l->AddImageRounded(f.tex->GetTexRef(), a, b, ImVec2(0.002f, 0.002f), ImVec2(0.998f, 0.998f), with_alpha(IM_COL32_WHITE, alpha), r);
-    return true;
-}
 // A class face (player colour c), or a drawn emblem when the disk has none.
 void draw_emblem(ImDrawList *l, ImVec2 a, ImVec2 b, int cls, int colour, float alpha) {
     auto &s = sheets();
@@ -420,7 +390,6 @@ void draw_select(float ui_scale, bool side_bands) {
     if (display.x <= 0 || display.y <= 0) return;
     theme::ensure_loaded(pc_menu_host_info().disk_image);
     theme::apply();
-    ensure_textures();
     ImDrawList *l = ImGui::GetForegroundDrawList();
     // The arcade picture: a centred 4:3 of the full height when the bands beside it are free.
     const float pic_w = side_bands ? std::min(display.x, display.y * 4.0f / 3.0f) : display.x;
@@ -428,9 +397,11 @@ void draw_select(float ui_scale, bool side_bands) {
     const float pic_x = std::floor((display.x - pic_w) * 0.5f), pic_y = std::floor((display.y - pic_h) * 0.5f);
     const float band = side_bands ? pic_x : 0.0f;
     const float u = pic_h / 384.0f; // one arcade pixel
-    float s = std::clamp(display.y / 1080.0f, 0.5f, 4.0f) * std::clamp(ui_scale, 0.75f, 1.5f);
+    const float s = std::clamp(display.y / 1080.0f, 0.5f, 4.0f) * std::clamp(ui_scale, 0.75f, 1.5f);
+    // Free bands beside the picture (16:9 with aspect "original" / widescreen): nothing is drawn. The side-band hero
+    // cards were removed (2026-12-02): the arcade's own bottom HUD shows the same class, statistics and level.
+    if (band >= 150.0f * s) return;
     ui::apply_style(s);
-    const bool wide = band >= 150.0f * s;
     for (int p = 0; p < 4; ++p) {
         const R::SelectPlayer &pl = sn.select.players[size_t(p)];
         if (!pl.shown) continue;
@@ -442,108 +413,30 @@ void draw_select(float ui_scale, bool side_bands) {
                                                         : "Secret code character. Fights as the " + std::string(info.name) + ".";
         const ImU32 accent = rgb(R::player_colour(p));
         const float fade = pl.chosen ? 0.72f : 1.0f;
-        if (wide) {
-            // ---- Beside the picture: players 1 and 2 at the left, 3 and 4 at the right.
-            const bool left = p < 2;
-            const float margin = std::round(12 * s);
-            const float w = std::min(band - 2 * margin, std::round(300 * s));
-            const float x0 = left ? std::round((band - w) * 0.5f) : std::round(display.x - band + (band - w) * 0.5f);
-            const float slot_h = (display.y - 3 * margin) * 0.5f;
-            const float y0 = std::round(margin + (p % 2) * (slot_h + margin));
-            const float pad = std::round(std::clamp(w * 0.06f, 8 * s, 16 * s));
-            // contents, sized from the panel's width (the band is 240 px at 1080p 16:9)
-            const float emblem = std::round(std::min(w * 0.30f, 84 * s));
-            const float name_px = std::max(15.0f, std::round(std::min(34 * s, w * 0.135f)));
-            const float label_px = std::max(12.0f, std::round(std::min(17 * s, w * 0.078f))), small_px = std::max(11.5f, std::round(std::min(16 * s, w * 0.072f)));
-            const float bar_h = std::max(3.0f, std::round(7 * s)), row_h = std::round(label_px * 1.2f + bar_h + 9 * s);
-            ImFont *tf = theme::title_font(), *sf = semibold(), *rf = regular();
-            const auto desc = wrap(rf, small_px, hero_desc, w - 2 * pad, 3);
-            const float h = std::round(pad * 2 + 4 * s + emblem + 18 * s + 4 * row_h + 6 * s + float(desc.size()) * small_px * 1.3f + (pl.chosen ? label_px * 1.8f : 0));
-            // centred a little above the middle of the player's half of the band
-            const float y = std::round(y0 + std::max(0.0f, slot_h - h) * 0.3f);
-            const ImVec2 a(x0, y), b(x0 + w, std::min(y + h, display.y - margin));
-            select_plaque(l, a, b, s, accent, pl.chosen);
-            // emblem, class name, player and colour, level and initials
-            const ImVec2 ea(a.x + pad, a.y + pad + 4 * s), eb(ea.x + emblem, ea.y + emblem);
-            if (!draw_code_emblem(l, ea, eb, p, code.icon, fade)) draw_emblem(l, ea, eb, pl.character, p, fade);
-            const float tx = eb.x + std::round(pad * 0.8f), tw = b.x - tx - pad * 0.5f;
-            const float nm_px = std::max(10.0f, std::floor(name_px * std::min(1.0f, tw / std::max(1.0f, measure(tf, name_px, hero_name).x))));
-            const std::string name = hero_name;
-            text(l, tf, nm_px, ImVec2(tx, ea.y + (name_px - nm_px) * 0.6f), kGold, name, fade);
-            const float l2 = ea.y + name_px * 1.08f;
-            const std::string who = "Player " + std::to_string(p + 1) + "  \xC2\xB7  " + R::player_colour_name(p);
-            const std::string who_short = "Player " + std::to_string(p + 1);
-            text(l, sf, label_px, ImVec2(tx, l2), accent, measure(sf, label_px, who).x <= tw ? who : fit(sf, label_px, who_short, tw), fade);
-            std::string lv = "Level " + std::to_string(pl.level);
-            // The hero's name (docs/save_game.md); the arcade's initials only for a slot without one.
-            const std::string shown = profile::shown_name(p);
-            if (!shown.empty()) lv += "  \xC2\xB7  " + shown;
-            else if (!pl.initials.empty()) lv += "  \xC2\xB7  " + pl.initials;
-            text(l, rf, small_px, ImVec2(tx, l2 + label_px * 1.25f), kSecondary, fit(rf, small_px, lv, tw), fade);
-            float yy = eb.y + std::round(10 * s);
-            theme::rule(l, a.x + pad, b.x - pad, yy, with_alpha(kPewter, 0.64f * fade));
-            yy += std::round(8 * s);
-            // statistics: the order of the arcade's sheet (strength, speed, armor, magic)
-            static const char *labels[4] = {"Strength", "Speed", "Armor", "Magic"};
-            const int focus_stat = info.focus == 0 ? R::Strength : info.focus == 1 ? R::Armor : info.focus == 2 ? R::Magic : R::Speed;
-            float top = 0;
-            for (int k = 0; k < 4; ++k) top = std::max(top, pl.stat_max[size_t(k)]);
-            for (int k = 0; k < 4; ++k) {
-                const float v = pl.stat[size_t(k)], m = pl.stat_max[size_t(k)];
-                const bool focus = k == focus_stat;
-                const ImU32 ink = focus ? kGold : kIvory;
-                text(l, sf, label_px, ImVec2(a.x + pad, yy), ink, labels[k], fade);
-                char num[16]; std::snprintf(num, sizeof num, "%d", int(std::lround(v)));
-                const ImVec2 ne = measure(sf, label_px, num);
-                text(l, sf, label_px, ImVec2(b.x - pad - ne.x, yy), ink, num, fade);
-                if (focus) theme::gem(l, ImVec2(a.x + pad + measure(sf, label_px, labels[k]).x + 9 * s, yy + label_px * 0.55f), 4 * s, with_alpha(kGold, fade));
-                const float by = yy + label_px * 1.2f + 2 * s, bx0 = a.x + pad, bx1 = b.x - pad;
-                l->AddRectFilled(ImVec2(bx0, by), ImVec2(bx1, by + bar_h), IM_COL32(8, 7, 12, int(230 * fade)));
-                // the class maximum, as a darker track, and the value
-                const float scale = top > 0 ? 1.0f / top : 0.0f;
-                if (m > 0) l->AddRectFilled(ImVec2(bx0, by), ImVec2(bx0 + (bx1 - bx0) * std::min(1.0f, m * scale), by + bar_h), with_alpha(mix(accent, IM_COL32(37, 34, 49, 255), 0.78f), fade));
-                const float fill = top > 0 ? std::min(1.0f, v * scale) : 0.0f;
-                if (fill > 0) {
-                    const ImU32 low = with_alpha(focus ? kGoldDeep : mix(accent, kPewterDark, 0.44f), fade);
-                    const ImU32 high = with_alpha(focus ? kGold : mix(accent, kPewter, 0.25f), fade);
-                    l->AddRectFilledMultiColor(ImVec2(bx0, by), ImVec2(bx0 + (bx1 - bx0) * fill, by + bar_h), high, high, low, low);
-                }
-                l->AddRect(ImVec2(bx0, by), ImVec2(bx1, by + bar_h), with_alpha(kPewterDark, fade));
-                yy += row_h;
-            }
-            yy += std::round(2 * s);
-            for (const auto &line : desc) { text(l, rf, small_px, ImVec2(a.x + pad, yy), kSecondary, line, fade); yy += small_px * 1.3f; }
-            if (pl.chosen) {
-                yy += std::round(4 * s);
-                const std::string ready = "Ready for the journey";
-                text(l, sf, label_px, ImVec2(std::round((a.x + b.x - std::min(measure(sf, label_px, ready).x, w - 2 * pad)) * 0.5f), yy), kGold, fit(sf, label_px, ready, w - 2 * pad));
-            }
-        } else {
-            // ---- 4:3: a compact strip in the player's column, over the lower part of the character art
-            // (between the class motto, which ends near y 245, and the stat tabs from y 312 of 384).
-            static const float column_x[4] = {0, 112, 288, 400};
-            const float cx0 = pic_x + (column_x[p] + 5) * u, cx1 = pic_x + (column_x[p] + 107) * u;
-            const float w = cx1 - cx0, pad = std::max(3.0f, std::round(3.0f * u));
-            ImFont *tf = theme::title_font(), *rf = regular(), *sf = semibold();
-            float name_px = std::round(std::min(10.5f * u, (w - 2 * pad) / 4.6f));
-            const float small_px = std::max(7.0f, std::round(6.4f * u));
-            name_px = std::max(9.0f, std::floor(name_px * std::min(1.0f, (w - 2 * pad) / std::max(1.0f, measure(tf, name_px, hero_name).x))));
-            const auto desc = wrap(rf, small_px, hero_desc, w - 2 * pad, u < 0.8f ? 1 : 2);
-            const float ready_h = pl.chosen ? small_px * 1.3f : 0.0f;
-            const float y0 = pic_y + 254 * u, y1 = std::round(y0 + pad * 2 + name_px * 1.05f + float(desc.size()) * small_px * 1.15f + ready_h);
-            const ImVec2 a(cx0, y0), b(cx1, y1);
-            select_plaque(l, a, b, u * 0.55f, accent, pl.chosen);
-            const std::string name = hero_name;
-            text(l, tf, name_px, ImVec2(std::round((a.x + b.x - measure(tf, name_px, name).x) * 0.5f), a.y + pad), kGold, name, fade);
-            float yy = a.y + pad + name_px * 1.05f;
-            for (const auto &line : desc) {
-                text(l, rf, small_px, ImVec2(std::round((a.x + b.x - measure(rf, small_px, line).x) * 0.5f), yy), kIvory, line, fade);
-                yy += small_px * 1.15f;
-            }
-            if (pl.chosen) {
-                const std::string ready = "Ready";
-                text(l, sf, small_px, ImVec2(std::round((a.x + b.x - measure(sf, small_px, ready).x) * 0.5f), yy), kGold, ready);
-            }
+        // ---- 4:3: a compact strip in the player's column, over the lower part of the character art
+        // (between the class motto, which ends near y 245, and the stat tabs from y 312 of 384).
+        static const float column_x[4] = {0, 112, 288, 400};
+        const float cx0 = pic_x + (column_x[p] + 5) * u, cx1 = pic_x + (column_x[p] + 107) * u;
+        const float w = cx1 - cx0, pad = std::max(3.0f, std::round(3.0f * u));
+        ImFont *tf = theme::title_font(), *rf = regular(), *sf = semibold();
+        float name_px = std::round(std::min(10.5f * u, (w - 2 * pad) / 4.6f));
+        const float small_px = std::max(7.0f, std::round(6.4f * u));
+        name_px = std::max(9.0f, std::floor(name_px * std::min(1.0f, (w - 2 * pad) / std::max(1.0f, measure(tf, name_px, hero_name).x))));
+        const auto desc = wrap(rf, small_px, hero_desc, w - 2 * pad, u < 0.8f ? 1 : 2);
+        const float ready_h = pl.chosen ? small_px * 1.3f : 0.0f;
+        const float y0 = pic_y + 254 * u, y1 = std::round(y0 + pad * 2 + name_px * 1.05f + float(desc.size()) * small_px * 1.15f + ready_h);
+        const ImVec2 a(cx0, y0), b(cx1, y1);
+        select_plaque(l, a, b, u * 0.55f, accent, pl.chosen);
+        const std::string name = hero_name;
+        text(l, tf, name_px, ImVec2(std::round((a.x + b.x - measure(tf, name_px, name).x) * 0.5f), a.y + pad), kGold, name, fade);
+        float yy = a.y + pad + name_px * 1.05f;
+        for (const auto &line : desc) {
+            text(l, rf, small_px, ImVec2(std::round((a.x + b.x - measure(rf, small_px, line).x) * 0.5f), yy), kIvory, line, fade);
+            yy += small_px * 1.15f;
+        }
+        if (pl.chosen) {
+            const std::string ready = "Ready";
+            text(l, sf, small_px, ImVec2(std::round((a.x + b.x - measure(sf, small_px, ready).x) * 0.5f), yy), kGold, ready);
         }
     }
 }

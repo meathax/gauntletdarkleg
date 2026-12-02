@@ -886,7 +886,7 @@ void MultiplayerScreen::draw_browser(float scale) {
     ImGui::EndChild();
 
     // ---- Footer: the prompts, centred; each is also a mouse target (Back closes).
-    L::Device device = ui::gamepad_in_use() ? L::Device::Xbox : L::Device::Keyboard;
+    L::Device device = L::current_device();
     L::forced_device(device);
     std::vector<L::Prompt> prompts = {
         {theme::Prompt::Confirm, -1, "Enter", nullptr, "Select"},
@@ -1121,7 +1121,7 @@ void MultiplayerScreen::draw_lobby(float scale) {
     // Default focus on the main action when the lobby first opens.
     if (!lobby_focused_ && primary_id >= 0) { default_focus_ = primary_id; lobby_focused_ = true; }
 
-    L::Device device = ui::gamepad_in_use() ? L::Device::Xbox : L::Device::Keyboard;
+    L::Device device = L::current_device();
     L::forced_device(device);
     std::vector<L::Prompt> prompts = {{theme::Prompt::Confirm, -1, "Enter", nullptr, "Select"}};
     if (can_launch()) prompts.push_back({theme::Prompt::Start, -1, "", nullptr, "Start game"});

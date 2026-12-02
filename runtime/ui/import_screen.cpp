@@ -358,7 +358,7 @@ void ImportScreen::draw(float ui_scale){
     }
     ++focus_frames_;
     // ---- Prompts at the left of the footer (never under the buttons).
-    L::Device d=ui::gamepad_in_use()?L::Device::Xbox:L::Device::Keyboard;L::forced_device(d);
+    L::Device d=L::current_device();
     // B / Escape: the step's way back (Exit on the welcome, Cancel while installing); also a mouse target.
     std::vector<L::Prompt> prompts;
     if(!(step_==Step::Installing&&running_))prompts.push_back({theme::Prompt::Confirm,-1,"Enter",nullptr,"Select"});

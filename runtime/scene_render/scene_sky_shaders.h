@@ -8,7 +8,8 @@
 //   PSSkyAerial      full-screen, drawn after the opaque scene and before the first translucent draw: backdrop smoothing
 //                    (edge-aware, de-banded), aerial perspective / height haze, sun glare and, on ultra, a ray-marched
 //                    cloud layer over the void of open-air levels. Blends as  C' = C * a_dst + src  (ONE, INV_SRC_ALPHA),
-//                    so every MSAA sample keeps its own coverage.
+//                    so every MSAA sample keeps its own coverage. Two draws, one entry point per kind of pixel:
+//                    PSSkyAerialEmpty (no geometry) and PSSkyAerialSurface (see "The aerial pass is two draws" below).
 //
 // The atmosphere functions (sky_colour, sky_aerial) are the clean interface other passes may reuse: include this text
 // (kSkyAtmosphereHlsl) in a shader with a SkyCB bound and call sky_aerial(view_pos) to get (inscatter rgb, transmittance).
@@ -67,10 +68,23 @@ float3 sky_lut(float mu) {
     return lerp(skylut[i].rgb, skylut[i + 1].rgb, f - i);
 }
 float sky_hash3(float3 p) { p = frac(p * 0.1031); p += dot(p, p.zyx + 31.32); return frac((p.x + p.y) * p.z); }
+// Four sky_hash3 at once (lane k hashes (x[k], y[k], z[k])) with the same arithmetic per lane, so the values are the same. The
+// noise functions call it instead of inlining eight / four scalar hashes: the scalar copies were a third of PSSkyAerial and FXC's
+// compile time grows much faster than the shader's size.
+float4 sky_hash3x4(float4 x, float4 y, float4 z) {
+    x = frac(x * 0.1031); y = frac(y * 0.1031); z = frac(z * 0.1031);
+    const float4 d = float4(dot(float3(x.x, y.x, z.x), float3(z.x, y.x, x.x) + 31.32), dot(float3(x.y, y.y, z.y), float3(z.y, y.y, x.y) + 31.32),
+                            dot(float3(x.z, y.z, z.z), float3(z.z, y.z, x.z) + 31.32), dot(float3(x.w, y.w, z.w), float3(z.w, y.w, x.w) + 31.32));
+    x += d; y += d; z += d;
+    return frac((x + y) * z);
+}
 float sky_vnoise(float3 p) {
     const float3 i = floor(p), f = p - i, u = f * f * (3.0 - 2.0 * f);
-    return lerp(lerp(lerp(sky_hash3(i), sky_hash3(i + float3(1, 0, 0)), u.x), lerp(sky_hash3(i + float3(0, 1, 0)), sky_hash3(i + float3(1, 1, 0)), u.x), u.y),
-                lerp(lerp(sky_hash3(i + float3(0, 0, 1)), sky_hash3(i + float3(1, 0, 1)), u.x), lerp(sky_hash3(i + float3(0, 1, 1)), sky_hash3(i + float3(1, 1, 1)), u.x), u.y), u.z);
+    // corners (0,0,0) (1,0,0) (0,1,0) (1,1,0) in h0, the same at z + 1 in h1
+    const float4 cx = i.x + float4(0, 1, 0, 1), cy = i.y + float4(0, 0, 1, 1);
+    const float4 h0 = sky_hash3x4(cx, cy, i.z), h1 = sky_hash3x4(cx, cy, i.z + 1.0);
+    return lerp(lerp(lerp(h0.x, h0.y, u.x), lerp(h0.z, h0.w, u.x), u.y),
+                lerp(lerp(h1.x, h1.y, u.x), lerp(h1.z, h1.w, u.x), u.y), u.z);
 }
 float sky_mie_phase(float c, float g) {                   // Cornette-Shanks, normalised so that the peak is finite
     const float g2 = g * g;
@@ -80,6 +94,9 @@ float sky_mie_phase(float c, float g) {                   // Cornette-Shanks, no
 // the picture, then lifted by v - 1 (panorama captures of the authored sky; the gameplay camera looks down)
 float3 sky_ray(float2 p) {
     float3 d = sky_to_world_dir(sky_view_dir(p));
+#ifndef SKY_PANORAMA
+    return d;   // dbg.x is 0 unless GDL_SCENE_SKY_PANORAMA is set, which also defines SKY_PANORAMA (scene_sky.h)
+#else
     if (dbg.x == 0.0) return d;
     const float3 dc = normalize(float3(v2w[0].z, v2w[1].z, v2w[2].z));
     float sn, cn;
@@ -92,6 +109,7 @@ float3 sky_ray(float2 p) {
     const float h = dot(d, fw);
     const float3 side = float3(d.x - fw.x * h, 0.0, d.z - fw.z * h);
     return normalize(side + fw * (h * dcn - d.y * ds) + float3(0.0, h * ds + d.y * dcn, 0.0));
+#endif
 }
 // The authored sun or moon of the realm (body.x: 0 sun, 1 moon) in the direction of the game light: soft disc with a limb, a
 // corona (sun) or a wide cold halo (moon); the moon carries faint maria and a phase.
@@ -195,7 +213,8 @@ float3 sky_horizon(float3 d) {
 }
 float sky_fbm2(float2 p, int oct) {
     float s = 0.0, a = 0.5, n = 0.0;
-    [unroll] for (int i = 0; i < 5; ++i) { if (i < oct) { s += a * sky_vnoise(float3(p, 3.7 * i)); n += a; } p = float2(p.x * 1.62 + p.y * 1.18, p.y * 1.62 - p.x * 1.18); a *= 0.5; }
+    // [loop], not [unroll]: sky_void calls this a dozen times and the unrolled copies made PSSkyAerial take minutes to compile
+    [loop] for (int i = 0; i < min(oct, 5); ++i) { s += a * sky_vnoise(float3(p, 3.7 * i)); n += a; p = float2(p.x * 1.62 + p.y * 1.18, p.y * 1.62 - p.x * 1.18); a *= 0.5; }
     return s / n;
 }
 // ---- The world below the sky decks (land kind 3, docs/NEXTGEN_OPTIONS_horizon.md "world below"). One function paints both the empty
@@ -206,9 +225,8 @@ float sky_fbm2(float2 p, int oct) {
 // horizon colour of the realm, so a moonlit purple night stays a night.
 float sky_vn2(float2 p) {
     const float2 i = floor(p), f = p - i, u = f * f * (3.0 - 2.0 * f);
-    const float a = sky_hash3(float3(i, 0.0)), b = sky_hash3(float3(i + float2(1, 0), 0.0));
-    const float c = sky_hash3(float3(i + float2(0, 1), 0.0)), e = sky_hash3(float3(i + float2(1, 1), 0.0));
-    return lerp(lerp(a, b, u.x), lerp(c, e, u.x), u.y);
+    const float4 h = sky_hash3x4(i.x + float4(0, 1, 0, 1), i.y + float4(0, 0, 1, 1), 0.0);   // corners (0,0) (1,0) (0,1) (1,1)
+    return lerp(lerp(h.x, h.y, u.x), lerp(h.z, h.w, u.x), u.y);
 }
 float wb_fbm(float2 p, int oct) {
     float s = 0.0, a = 0.5, n = 0.0;
@@ -359,8 +377,10 @@ float3 sky_void(float3 d, out float cover) {
     const float el = asin(clamp(d.y, -1.0, 1.0));
     // ---- land plane
     const float py = haze.z - land.w * ref;
+    // one horizon evaluation shared by both land branches (each sky_horizon inlines two sky_colour; FXC compile time)
+    float3 h0 = hz;
+    if (d.y < -1e-4 && cam.y > py) h0 = sky_horizon(normalize(float3(d.x, 0.0, d.z) + 1e-6));
     if (kind == 3 && d.y < -1e-4 && cam.y > py) {
-        const float3 h0 = sky_horizon(normalize(float3(d.x, 0.0, d.z) + 1e-6));
         col = lerp(hz, sky_world_below(d, cam, hz, h0, pa), smoothstep(0.0, 6.0 * pa, -el));
         cover = smoothstep(0.0, 6.0 * pa, -el);
     } else if (d.y < -1e-4 && cam.y > py) {
@@ -370,7 +390,7 @@ float3 sky_void(float3 d, out float cover) {
         const int oct = foot < 0.05 ? 5 : (foot < 0.2 ? 4 : (foot < 0.6 ? 3 : 2));
         const float detail = 1.0 - smoothstep(0.4, 2.5, foot);
         float n = sky_fbm2(p, oct);
-        const float3 h0 = sky_horizon(normalize(float3(d.x, 0.0, d.z) + 1e-6));   // the land is lit like the horizon, not the darkened nadir
+        // h0 (above): the land is lit like the horizon, not the darkened nadir
         const float3 hf = lerp(h0, hz, 0.35);                                     // a little of the nadir depth stays in the near land
         float3 g = h0 * land.rgb;
         if (kind == 1) {        // dunes: long crests across the wind, lit side and shaded lee
@@ -402,7 +422,7 @@ float3 sky_void(float3 d, out float cover) {
     if (ridge.w > 0.0 && el > -0.08 && el < ridge.w * 1.2) {
         const float2 ca = normalize(d.xz + 1e-6);
         const bool sharp = kind == 5 || kind == 6 || kind == 2;
-        [unroll] for (int L = 0; L < 3; ++L) {
+        [loop] for (int L = 0; L < 3; ++L) {
             const float f = 3.0 + 3.5 * L;
             const float2 q = ca * f + float2(11.3 * L, 5.1 * L);
             float r = sky_fbm2(q, 4);
@@ -715,26 +735,21 @@ void CSCloudResolve(uint3 id : SV_DispatchThreadID) {
     cl_out_b[id.xy] = float2(d.x, shade);
 }
 
-float4 PSSkyAerial(float4 pos : SV_Position) : SV_Target0 {
-    if (!in_window(pos.xy)) discard;
-    const int2 px = int2(pos.xy);
-    const float dz = scene_depth(px);
-    wb_jit = sky_noise(pos.xy);
-#ifdef SKY_PANORAMA
-    if (true) {
-#else
-    if (dz <= 0.0) {
-#endif
+// Each aerial entry point (below) runs in two halves around one evaluation of sky_void, the colour beyond the map (it is large:
+// inlined into one shader for the empty pixels and again for the map edges it made FXC take minutes). The first half chooses
+// the ray (and whether the colour is needed), the second half uses the colour.
+// Empty pixels, first half: the ray, the sky alpha and the horizon fill.
+void sky_aerial_empty_begin(float4 pos, int2 px, out float3 d, out float a, out float fill) {
         // nothing opaque here: the sky of the level on open realms, once measured. Drawn after the opaque scene, not after
         // the clear: art blended over the clear colour before this point (K1's lake and treeline fringe) keeps the arcade's
         // black behind it; translucent draws that follow blend over the sky. By default only above the horizon (flags.y = 0.5:
         // no art is painted there, so no black clear colour is part of the picture); the background sky option fills every empty pixel.
-        const float3 d = sky_ray(pos.xy);
+        d = sky_ray(pos.xy);
+        fill = 0.0;
 #ifdef SKY_PANORAMA
-        const float a = 1.0;
+        a = 1.0;
 #else
-        float a = (flags.y < 0.25 || skylut[16].x < 0.02 || skylut[16].z < 0.5) ? 0.0 : (flags.y > 0.75 ? 1.0 : smoothstep(0.0, 0.12, d.y));
-        float fill = 0.0;
+        a = (flags.y < 0.25 || skylut[16].x < 0.02 || skylut[16].z < 0.5) ? 0.0 : (flags.y > 0.75 ? 1.0 : smoothstep(0.0, 0.12, d.y));
         if (edge.y > 0.0) {   // horizon fill: empty pixels that are the clear colour (translucent art already drawn here is kept)
             const float3 c0 = colour_tex.Load(int3(px, 0)).rgb;
             fill = edge.y * (1.0 - smoothstep(0.015, 0.09, dot(c0, float3(0.2126, 0.7152, 0.0722))));
@@ -748,12 +763,13 @@ float4 PSSkyAerial(float4 pos : SV_Position) : SV_Target0 {
         }
         if (a <= 0.0 && fill <= 0.0) discard;
 #endif
+}
+// Empty pixels, second half: v, lc = sky_void(d) when fill > 0.
+float4 sky_aerial_empty_end(float4 pos, float3 d, float a, float fill, float3 v, float lc) {
         float3 c = sky_colour(d, true) + sky_dither(pos.xy) * backdrop.w;
 #ifndef SKY_PANORAMA
         float land_cover = 0.0;
         if (fill > 0.0) {
-            float lc;
-            const float3 v = sky_void(d, lc);
             c = lerp(lerp(sky_horizon(d), c, smoothstep(0.02, 0.30, d.y)), v, lc) + sky_dither(pos.xy) * backdrop.w;
             a = max(a, fill);
             land_cover = lc * fill;
@@ -771,12 +787,26 @@ float4 PSSkyAerial(float4 pos : SV_Position) : SV_Target0 {
         cl = lerp(cl, float4(0, 0, 0, 1), land_cover);   // ridges stand in front of the high cloud layer
 #endif
         return float4((c * cl.a + cl.rgb) * a, a);
-    }
+}
+// map-edge fade (sky_aerial_surface_begin): Vogel disc of 32 taps, per tap (i * 2.3999632, sqrt((i + 0.5) / 32)) as float32
+static const float2 kSkyEdgeDisc[32] = {
+    float2(0, 0.125), float2(2.39996314, 0.216506347), float2(4.79992628, 0.279508501), float2(7.19988918, 0.330718905),
+    float2(9.59985256, 0.375), float2(11.9998159, 0.41457811), float2(14.3997784, 0.450693905), float2(16.7997417, 0.484122932),
+    float2(19.1997051, 0.515388191), float2(21.5996685, 0.54486239), float2(23.9996319, 0.572821975), float2(26.3995953, 0.59947896),
+    float2(28.7995567, 0.625), float2(31.1995201, 0.649519026), float2(33.5994835, 0.673145592), float2(35.9994469, 0.695970535),
+    float2(38.3994102, 0.718070328), float2(40.7993736, 0.73951), float2(43.199337, 0.76034534), float2(45.5993004, 0.780624747),
+    float2(47.9992638, 0.800390542), float2(50.3992271, 0.819679797), float2(52.7991905, 0.838525474), float2(55.1991539, 0.85695684),
+    float2(57.5991135, 0.875), float2(59.9990768, 0.892678559), float2(62.3990402, 0.910013735), float2(64.7990036, 0.927024782),
+    float2(67.198967, 0.943729281), float2(69.5989304, 0.960143209), float2(71.9988937, 0.976281226), float2(74.3988571, 0.992156744)};
+// Surfaces, first half: aerial perspective, backdrop filter, clouds, and the weights of the replaced cloud-sea card (wb_r) and
+// the map-edge fade (ef) with the ray (vray) whose colour beyond the map they take.
+void sky_aerial_surface_begin(float4 pos, int2 px, float dz, out float4 air, out float w, out float4 cl, out float3 src, out float keep,
+                              out float wb_r, out float ef, out float3 vray, out float2 vpix) {
     const float3 vd = sky_view_dir(pos.xy);
     const float z = screen.z / dz;
     const float3 vp = vd * z;
     float3 T;
-    float4 air = sky_aerial(vp, T);
+    air = sky_aerial(vp, T);
     {
         // haze never darkens or bleaches a surface much: in-scatter of another brightness fades out
         const float3 c0 = colour_tex.Load(int3(px, 0)).rgb;
@@ -795,7 +825,7 @@ float4 PSSkyAerial(float4 pos : SV_Position) : SV_Target0 {
     // never bleeds into the far art).
     const float wb = smoothstep(backdrop.x, backdrop.y, dist) * flags.z;
     float3 filtered = 0;
-    float w = 0.0;
+    w = 0.0;
     if (wb > 0.01) {
         const float3 c0 = colour_tex.Load(int3(px, 0)).rgb;
         const int r = frame.w > 1.5 ? 2 : 1;
@@ -822,7 +852,7 @@ float4 PSSkyAerial(float4 pos : SV_Position) : SV_Target0 {
     }
     // ---- clouds between the camera and far surfaces below the playfield (ultra)
     const float3 cam = sky_camera();
-    float4 cl = float4(0, 0, 0, 1);
+    cl = float4(0, 0, 0, 1);
     // only over a void: the surface lies below the slab (a cloud sea or the ground far beneath a deck), never over ground,
     // lake or deck that the slab would cut through
     const float under = cloud_slab() ? saturate((cloud_bottom() - (cam.y + dw.y)) / max(cloud.y - cloud_bottom(), 1e-3) * 4.0 + 1.0) : 0.0;
@@ -860,13 +890,14 @@ float4 PSSkyAerial(float4 pos : SV_Position) : SV_Target0 {
     // C' = (((1 - w) C + w F) * shade * T * cl.a + air * cl.a + cl.rgb      (air: in-scatter between the clouds and the
     // surface is approximated by the whole path's in-scatter)
     const float tg = air.a * cl.a * shade;
-    float3 src = (filtered * w * air.a * shade + air.rgb) * cl.a + cl.rgb;
-    float keep = (1.0 - w) * tg;
+    src = (filtered * w * air.a * shade + air.rgb) * cl.a + cl.rgb;
+    keep = (1.0 - w) * tg;
     // the colour beyond the map is evaluated once per pixel (sky_void is large): the card replacement and the edge / wall fades
     // below only choose the ray it is seen along
-    float wb_r = 0.0;
-    float3 vray = 0.0;
-    float2 vpix = 0.0;   // surround mode (edge2.x): the empty pixel whose colour the edge fades into
+    wb_r = 0.0;
+    vray = 0.0;
+    vpix = 0.0;   // surround mode (edge2.x): the empty pixel whose colour the edge fades into
+    bool ray_pix = false;
     if (dbg.w > 0.0 && landp.x > 2.5 && landp.x < 3.5) {
         // sky decks: the stretched cloud-sea cards far below the decks become the world below (sky_world_below), the same
         // picture the empty pixels show along the same ray, so the cards and the void meet without a seam. Only surfaces
@@ -882,7 +913,7 @@ float4 PSSkyAerial(float4 pos : SV_Position) : SV_Target0 {
         const float r = dbg.w * max(deep, rim) * smoothstep(0.8 * ref, 1.4 * ref, dist);
         if (r > 0.0) { wb_r = r; vray = dw / max(dist, 1e-4); }
     }
-    float ef = 0.0;
+    ef = 0.0;
     if (edge.x > 0.0) {
         // map edge: a far surface that borders empty pixels dissolves into the horizon colour. The share of empty pixels around it
         // (24 taps on a Vogel disc of reach edge.z, weighted towards the pixel, fixed per-pixel rotation) says how close the edge
@@ -908,7 +939,8 @@ float4 PSSkyAerial(float4 pos : SV_Position) : SV_Target0 {
             fw = max(fw, gw);
             rs = max(rs, 1.0 + 0.8 * gw);   // a ground card dissolves over a longer run than a far wall
         }
-        const float rot = frac(52.9829189 * frac(dot(pos.xy, float2(0.06711056, 0.00583715)))) * 6.2831853;
+        const float rot_f = frac(52.9829189 * frac(dot(pos.xy, float2(0.06711056, 0.00583715))));
+        const float rot = rot_f * 6.2831853;
         if (fw > 0.0) {
             // cheap pre-test: 8 taps on two rings; a pixel with no empty tap is nowhere near the edge and skips the 32 below
             bool near_void = false;
@@ -923,10 +955,12 @@ float4 PSSkyAerial(float4 pos : SV_Position) : SV_Target0 {
         if (fw > 0.0) {
             float sv = 0.0, sw = 0.0;
             float2 cen = 0.0;
-            [unroll] for (int i = 0; i < 32; ++i) {
+            // a loop (32 unrolled copies cost FXC compile time); kSkyEdgeDisc holds the constants the unrolled copies folded
+            // (i * 2.3999632, sqrt(t)) and the angle keeps their form, so every tap lands on the same pixel as before
+            [loop] for (int i = 0; i < 32; ++i) {
                 const float t = (i + 0.5) / 32.0;
-                const float ang = i * 2.3999632 + rot;
-                const float rad = edge.z * rs * sqrt(t);
+                const float ang = rot_f * 6.2831853 + kSkyEdgeDisc[i].x;     // i * 2.3999632 + rot
+                const float rad = edge.z * rs * kSkyEdgeDisc[i].y;           // edge.z * rs * sqrt(t)
                 const int2 q = clamp(px + int2(round(float2(cos(ang), sin(ang)) * rad)), int2(window.xy), int2(window.zw) - 1);
                 const float wt = 1.0 - 0.75 * t;
                 const float ev = scene_depth(q) <= 0.0 ? wt : 0.0;
@@ -937,14 +971,14 @@ float4 PSSkyAerial(float4 pos : SV_Position) : SV_Target0 {
             ef = edge.x * fw * smoothstep(0.03, 0.45, sv / sw);
             // the colour the void shows beyond this edge: what lies beyond the map along the ray through the centre of the empty
             // taps (over a replaced cloud-sea card: the pixel's own ray, the world below runs on unbroken)
-            if (ef > 0.0 && wb_r <= 0.0) { vray = sky_ray(cen / max(sv, 1e-4) + 0.5); vpix = cen / max(sv, 1e-4); }
+            if (ef > 0.0 && wb_r <= 0.0) { vpix = cen / max(sv, 1e-4); ray_pix = true; }
         }
         if (wall > 0.0) {
             const float R = edge.z * (edge2.x > 0.5 ? 1.2 : 0.55);   // surround mode: card tops melt into the level's own fog / sky over a longer run
             float best = R;
             float2 bp = float2(px);
             const int2 lo = int2(window.xy), hi = int2(window.zw) - 1;
-            [unroll] for (int a = 0; a < 4; ++a) {
+            [loop] for (int a = 0; a < 4; ++a) {   // a loop: four unrolled copies cost FXC compile time (same values)
                 const float2 dir = a == 0 ? float2(0, -1) : (a == 1 ? float2(-1, 0) : (a == 2 ? float2(1, 0) : float2(0, 1)));
                 float hit = -1.0;
                 [unroll] for (int s = 1; s <= 8; ++s) {
@@ -960,13 +994,18 @@ float4 PSSkyAerial(float4 pos : SV_Position) : SV_Target0 {
                 }
             }
             const float ew = edge.x * wall * pow(saturate(1.0 - best / R), 1.6);
-            if (ew > ef && wb_r <= 0.0) { vray = sky_ray(bp + 0.5); vpix = bp; ef = ew; }
+            if (ew > ef && wb_r <= 0.0) { vpix = bp; ray_pix = true; ef = ew; }
         }
     }
+    if (ray_pix) vray = sky_ray(vpix + 0.5);   // the edge's ray: through the empty pixel it fades into (one sky_ray for both searches)
+}
+// the second half needs sky_void(vray) only here (the surround mode takes the empty pixel's own colour)
+bool sky_aerial_surface_void(float wb_r, float ef) { return (wb_r > 0.0 || ef > 0.0) && !(edge2.x > 0.5 && wb_r <= 0.0); }
+// Surfaces, second half: v = sky_void(vray) when sky_aerial_surface_void.
+float4 sky_aerial_surface_end(float4 pos, float4 air, float w, float4 cl, float3 src, float keep, float wb_r, float ef, float2 vpix, float3 v) {
     if (wb_r > 0.0 || ef > 0.0) {
-        float lc;
         // surround mode: what the empty pixels beyond the edge show (fog or clear colour, the level's own art); else the world beyond the map
-        const float3 vc = edge2.x > 0.5 && wb_r <= 0.0 ? colour_tex.Load(int3(clamp(int2(vpix), int2(window.xy), int2(window.zw) - 1), 0)).rgb : sky_void(vray, lc);
+        const float3 vc = edge2.x > 0.5 && wb_r <= 0.0 ? colour_tex.Load(int3(clamp(int2(vpix), int2(window.xy), int2(window.zw) - 1), 0)).rgb : v;
         if (wb_r > 0.0) {
             src = src * (1.0 - wb_r) + (vc * cl.a + cl.rgb) * wb_r;
             keep *= 1.0 - wb_r;
@@ -982,6 +1021,54 @@ float4 PSSkyAerial(float4 pos : SV_Position) : SV_Target0 {
     return float4(1.0 - air.a, w, 1.0 - cl.a, 1.0);   // r haze opacity, g backdrop filter weight, b cloud opacity
 #endif
     return float4(src, 1.0 - keep);
+}
+
+// The aerial pass is two draws with the same blend, one entry point per kind of pixel: each pixel is drawn by exactly one of them
+// (the empty test is the same expression, negated), and both read the colour copy, never the target, so the picture is the one
+// a single shader with both branches draws. As one shader (with sky_void inlined once or twice) FXC took minutes: its compile
+// time grows much faster than the shader's size. The two halves compile in a few seconds, side by side.
+bool sky_aerial_empty(float dz) {
+#ifdef SKY_PANORAMA
+    return true;
+#else
+    return dz <= 0.0;
+#endif
+}
+float4 PSSkyAerialEmpty(float4 pos : SV_Position) : SV_Target0 {
+    if (!in_window(pos.xy)) discard;
+    const int2 px = int2(pos.xy);
+    if (!sky_aerial_empty(scene_depth(px))) discard;    // a surface: PSSkyAerialSurface
+    wb_jit = sky_noise(pos.xy);
+    float3 d;
+    float a, fill;
+    sky_aerial_empty_begin(pos, px, d, a, fill);
+    float lc = 0.0;
+    float3 v = 0.0;
+#ifndef SKY_PANORAMA
+    if (fill > 0.0) v = sky_void(d, lc);
+#endif
+    return sky_aerial_empty_end(pos, d, a, fill, v, lc);
+}
+float4 PSSkyAerialSurface(float4 pos : SV_Position) : SV_Target0 {
+#ifdef SKY_PANORAMA
+    discard;                                            // every pixel is empty (PSSkyAerialEmpty)
+    return 0.0;
+#else
+    if (!in_window(pos.xy)) discard;
+    const int2 px = int2(pos.xy);
+    const float dz = scene_depth(px);
+    if (sky_aerial_empty(dz)) discard;                  // empty: PSSkyAerialEmpty
+    wb_jit = sky_noise(pos.xy);
+    float4 air, cl;
+    float3 src, vray;
+    float2 vpix;
+    float w, keep, wb_r, ef;
+    sky_aerial_surface_begin(pos, px, dz, air, w, cl, src, keep, wb_r, ef, vray, vpix);
+    float lc = 0.0;
+    float3 v = 0.0;
+    if (sky_aerial_surface_void(wb_r, ef)) v = sky_void(vray, lc);
+    return sky_aerial_surface_end(pos, air, w, cl, src, keep, wb_r, ef, vpix, v);
+#endif
 }
 
 // ---- sky table: the far art of the frame binned by elevation (a 96 x 54 grid over the 3D window), averaged, the gaps

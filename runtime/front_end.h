@@ -14,7 +14,6 @@
 // and Start Game and Exit to Menu pass through black until the arcade's own picture
 // is there. Nothing waits on an animation: input is handled at once.
 
-#include "imgui.h"
 #include "title_join.h"
 #include "ui_sounds.h"
 #include <SDL3/SDL_events.h>
@@ -27,6 +26,7 @@ namespace gdl {
 
 enum class FrontEndScreen { None, Title, Pause };
 enum class FrontEndAction { None, StartGame, Multiplayer, Options, Exit, Resume, BuyHealth, ExitToMenu, Achievements,
+                            HallOfHeroes,
                             Continue, NewGame, LoadGame,      // the save (docs/save_game.md)
                             QuickJoin };                      // title: the best open public game (docs/multiplayer.md)
 
@@ -50,6 +50,9 @@ public:
     // is in the game (Add health is offered then).
     void show_pause(int player,bool in_play);
     void hide();
+    // A named hero's start (docs/save_game.md): the title goes to black and takes no input until hide()
+    // (the game's character select is up) or hold_start(false) (the start was given up: the title comes back).
+    void hold_start(bool on);
     FrontEndScreen screen() const {return screen_;}
     bool active() const {return screen_!=FrontEndScreen::None;}
     bool confirming() const {return confirm_;}
@@ -57,13 +60,9 @@ public:
     void set_player(int player){player_=player<0?0:player>3?3:player;}
     void set_game_ready(bool ready);
     void set_status(std::string text){status_=std::move(text);}
-    // Pause menu: the health item's detail ("P1 - 250 gold (you have 900)"); empty: the arcade's "Add Health".
+    // Pause menu: the health item's detail ("P1 - 125 gold (you have 900)"); empty: the arcade's "Add Health".
     void set_health_detail(std::string text){health_detail_=std::move(text);}
     void set_online_presence(OnlinePresence presence){presence_=presence;}
-    // Pause menu: drawn under the choices (the pausing player's gold progress, ui/gold_hud.h). Gets the list, the top
-    // centre, the room's width, the scale and the player; returns the height it used (0: nothing).
-    using PauseExtra=std::function<float(ImDrawList*,ImVec2,float,float,int)>;
-    void set_pause_extra(PauseExtra extra){pause_extra_=std::move(extra);}
     // Title only: a small "Update available" note in the bottom-right corner.
     void set_update_available(bool available){update_available_=available;}
     // SDL events while a screen is shown. True: consumed.
@@ -128,7 +127,6 @@ private:
     void choose(FrontEndAction action,uint32_t pad=0,bool from_pad=false);
     void back();
     void play(UiSound sound) const {if(sound_)sound_(sound);}
-    PauseExtra pause_extra_;
     // Couch join: a press of a join button. True when it was a join (handled).
     bool join_pad(uint32_t id);
     bool join_keyboard(int player);

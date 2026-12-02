@@ -133,6 +133,12 @@ TextureFinish texture_finish(std::string_view name) {
     };
     for (const auto& rule : rules)
         if (name.find(rule.word) != std::string_view::npos) return rule.finish;
+    // The Valley's waterfall (WAT, animation frames WAT00..) and its plunge pool (LAKE, LAKE00) are not called WATER: as "painted"
+    // they were de-lit and re-shaded as rough stone under ray tracing (a white fall turned into black-blotched "zebra" rock and
+    // the half-transparent sheet showed the chasm through it). WAT only as the whole name or with a frame number (not WATCH...).
+    if (name.find("LAKE") != std::string_view::npos) return F::Liquid;
+    if (name.substr(0, 3) == "WAT" &&
+        name.find_first_not_of("0123456789", 3) == std::string_view::npos) return F::Liquid;
     return F::Painted;
 }
 

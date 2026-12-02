@@ -10,12 +10,14 @@
 // pickup logic, item positions and the card's own state are untouched; with the option off the card is drawn as before.
 //
 // Pack "GDLPROP1" (little endian; written by tools/props3d/pack_props.py, all models are our own procedural art):
-//   header   char magic[8] = "GDLPROP1", u32 version = 1, u32 count
+//   header   char magic[8] = "GDLPROP1", u32 version = 1 or 2, u32 count
 //   per prop u32 name_count, char names[name_count][16] (item type names, +0x28 of the item type record),
 //            float fit (model height / card height), float spin (radians per second, 0 = still), float lift (card
 //            heights the model's base sits above the card's bottom edge), u32 flags,
 //            u32 vertex_count, u32 index_count, vertex_count x 8 floats (x, y up, z, normal x, y, z, u, v; v down the image),
 //            index_count x u32 (counter-clockwise from outside), u32 width, u32 height, width*height RGBA8 albedo
+//            (version 2: u32 bytes, then a lossless WebP of the same width x height RGBA8 albedo, decoded bit-exact at load;
+//            needs GDL_TEXTURE_WEBP, runtime/import/texture_webp.cmake)
 // Header-only, no Direct3D (the unit test and the packer's checks can read it).
 #include "../scene/scene_geometry.h"
 #include <algorithm>
@@ -31,6 +33,9 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
+#if defined(GDL_TEXTURE_WEBP)
+#include "webp/decode.h"
+#endif
 
 namespace gdl::scene_render {
 
@@ -85,7 +90,7 @@ public:
         if (!in) return fail(why, "cannot open " + file);
         char magic[8]; uint32_t version = 0, count = 0;
         in.read(magic, 8); rd(in, version); rd(in, count);
-        if (!in || std::memcmp(magic, "GDLPROP1", 8) != 0 || version != 1 || count > 256) return fail(why, "not a GDLPROP1 pack");
+        if (!in || std::memcmp(magic, "GDLPROP1", 8) != 0 || (version != 1 && version != 2) || count > 256) return fail(why, "not a GDLPROP1 pack");
         for (uint32_t p = 0; p < count; ++p) {
             auto m = std::make_unique<PropModel>();
             uint32_t names = 0; rd(in, names);
@@ -106,7 +111,24 @@ public:
             rd(in, m->tex_w); rd(in, m->tex_h);
             if (!in || m->tex_w == 0 || m->tex_h == 0 || m->tex_w > 4096 || m->tex_h > 4096) return fail(why, "bad prop texture");
             m->albedo.resize(static_cast<size_t>(m->tex_w) * m->tex_h * 4);
-            in.read(reinterpret_cast<char*>(m->albedo.data()), static_cast<std::streamsize>(m->albedo.size()));
+            if (version == 1) {
+                in.read(reinterpret_cast<char*>(m->albedo.data()), static_cast<std::streamsize>(m->albedo.size()));
+            } else {
+                uint32_t bytes = 0; rd(in, bytes);
+                if (!in || bytes == 0 || bytes > m->albedo.size() + 4096) return fail(why, "bad prop texture");
+                std::vector<uint8_t> webp(bytes);
+                in.read(reinterpret_cast<char*>(webp.data()), bytes);
+                if (!in) return fail(why, "truncated prop pack");
+#if defined(GDL_TEXTURE_WEBP)
+                int iw = 0, ih = 0;
+                if (!WebPGetInfo(webp.data(), webp.size(), &iw, &ih) || static_cast<uint32_t>(iw) != m->tex_w ||
+                    static_cast<uint32_t>(ih) != m->tex_h ||
+                    !WebPDecodeRGBAInto(webp.data(), webp.size(), m->albedo.data(), m->albedo.size(), static_cast<int>(m->tex_w * 4)))
+                    return fail(why, "bad prop texture WebP");
+#else
+                return fail(why, "prop pack version 2 needs WebP support (GDL_TEXTURE_WEBP)");
+#endif
+            }
             if (!in) return fail(why, "truncated prop pack");
             build_mesh(*m, v, idx, static_cast<uint32_t>(models_.size()));
             for (const std::string& n : m->names) {

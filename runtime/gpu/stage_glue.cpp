@@ -162,7 +162,12 @@ public:
     // main.cpp when the files are there), so the options can switch DLSS, DLSS-G and Reflex without a restart.
     void configure(bool streamline, FrameGen fg, bool reflex, bool always = false) {
         use_streamline_ = streamline; requested_ = fg; reflex_ = reflex; always_ = always;
-        inner.configure(streamline, /*loadFrameGeneration*/ streamline && (fg == FrameGen::Dlss || reflex || always));
+        // Without DLSS-G at start, Streamline starts in the background (manual hooking) so that its 3-4 s of NVIDIA
+        // start-up does not hold back the first picture; DLSS-G then needs a restart, as before "always".
+        // GDL_STREAMLINE_SYNC=1 keeps the start before the device (comparison).
+        const bool deferred = streamline && fg != FrameGen::Dlss && !flag(nullptr, "GDL_STREAMLINE_SYNC");
+        inner.configure(streamline, /*loadFrameGeneration*/ streamline && (fg == FrameGen::Dlss || reflex || always), deferred,
+                        /*loadReflex*/ reflex || always);
         inner.set_frame_generation(fg == FrameGen::Dlss ? gdl::upscale::FrameGeneration::Dlss :
                                    fg == FrameGen::Fsr ? gdl::upscale::FrameGeneration::Fsr : gdl::upscale::FrameGeneration::Off);
     }
@@ -195,6 +200,8 @@ public:
         set_requested(requested_, nullptr);
         reflex_dirty_ = true;
     }
+    void device_created(ID3D12Device* d) override { inner.device_created(d); }
+    uint32_t state_generation() override { return inner.state_generation(); }
     HRESULT create_factory(UINT flags, REFIID riid, void** f) override { return inner.create_factory(flags, riid, f); }
     HRESULT create_device(IUnknown* a, D3D_FEATURE_LEVEL l, REFIID riid, void** d) override { return inner.create_device(a, l, riid, d); }
     gdl::gpu::SwapChainKind swap_chain_kind() override { return inner.swap_chain_kind(); }
@@ -213,6 +220,8 @@ public:
     void swap_chain_released() override { inner.swap_chain_released(); std::lock_guard lock(mutex_); chain_ = false; }
     void begin_frame(uint32_t n) override {
         frame_ = n;
+        // Streamline came up in the background: Reflex can be applied now.
+        if (const bool sl = inner.streamline_active(); sl != streamline_seen_) { streamline_seen_ = sl; reflex_dirty_ = true; }
         if (reflex_dirty_.exchange(false)) apply_reflex();
         inner.begin_frame(n);
     }
@@ -288,7 +297,7 @@ private:
     DXGI_FORMAT format_ = DXGI_FORMAT_R8G8B8A8_UNORM;
     uint32_t frame_ = 0;
     double hz_ = 0;
-    bool chain_ = false, dlssg_generating_ = true;
+    bool chain_ = false, dlssg_generating_ = true, streamline_seen_ = false;
     uint32_t state_poll_ = 0;
     uint64_t not_generating_ = 0;
     uint64_t generated_from_ = 0, suspended_source_ = 0, suspended_menu_ = 0, transitions_ = 0, enables_ = 0;

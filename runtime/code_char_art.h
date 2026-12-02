@@ -25,6 +25,7 @@
 #include "hero_roster.h"
 #include <cstdint>
 #include <istream>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -52,6 +53,9 @@ int loaded_model(const hero_roster::Guest &guest, int slot, std::string *dir = n
 // Arcade key -> pack key for every player with a code character and art: on the select screen (state 4 or 5) the
 // one shown, in play (other non-zero states) the one loaded.
 std::unordered_map<uint64_t, std::string> aliases(const hero_roster::Guest &guest, const std::vector<Art> &table);
+// Simulation thread, at a scene capture (textures::hud_alias_provider): the aliases of the frame being captured from
+// guest RAM `ram`, null when none. The same object is returned while nothing changes.
+std::shared_ptr<const std::unordered_map<uint64_t, std::string>> capture_aliases(const uint8_t *ram, size_t size);
 // Name of a code character by model directory ("gei" -> "Ice General"; portraits_base/code_characters/index.csv);
 // empty for an unknown directory.
 const char *name_of(const std::string &dir);
@@ -64,8 +68,8 @@ struct Shown {
     bool operator==(const Shown &o) const { return code == o.code && dir == o.dir && name == o.name && icon == o.icon; }
 };
 Shown shown(int player);   // any thread
-// Simulation thread, at host polls: forgets host choices of empty slots, (re)loads the pack's table, publishes the
-// aliases to the HUD texture lookup and the panels' Shown.
+// Simulation thread, at host polls: forgets host choices of empty slots, (re)loads the pack's table, registers
+// capture_aliases as the HUD texture lookup's provider and publishes the panels' Shown.
 void poll(const hero_roster::Guest &guest);
 
 } // namespace gdl::code_char_art

@@ -139,8 +139,15 @@ public:
     // [title camera] Cinematic title camera (title_camera.h): enable / target set by the caller; applied to each displayed
     // frame in present() with the display time in seconds (display_fields / field rate).
     TitleCamera& title_camera() { return title_camera_; }
+    // Called by present() after advance() and before rendering, with the captures the displayed frame is built from
+    // (sequence_a 0 = B alone). The caller installs state that belongs to those captures (scene_source: the code
+    // characters' HUD aliases of exactly these captures; the display can be up to two captures behind the newest).
+    using BeforeRender = void (*)(void* user, uint64_t sequence_a, uint64_t sequence_b);
+    void set_before_render(BeforeRender f, void* user) { before_render_ = f; before_render_user_ = user; }
 
 private:
+    BeforeRender before_render_ = nullptr;
+    void* before_render_user_ = nullptr;
     // time: when the capture is shown on the field clock: its present field when known, else its capture
     // field plus the offset between the two last seen
     struct Held { gdl::scene::SceneFrame frame; uint64_t sequence = 0; uint32_t vbl = 0; double time = 0; };
