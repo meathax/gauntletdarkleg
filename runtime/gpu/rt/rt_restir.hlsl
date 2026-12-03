@@ -243,17 +243,20 @@ void CSRestirDi(uint3 id : SV_DispatchThreadID) {
     const uint kx = (exact && di_cfg_split()) ? dl_exact_count() : 0u;
     DlTop top = dl_top_init();
     float cand_p[16];
+    uint cand_li[16];
     for (uint k0 = 0; k0 < n; ++k0) {
+        const uint li = grid.Load((base + 1u + k0) * 4u);
+        cand_li[k0] = li;
         float3 v;
-        cand_p[k0] = exact ? di_target(s, lv, grid.Load((base + 1u + k0) * 4u), v) : 0.0;
-        if (kx > 0u && cand_p[k0] > 0.0) dl_top_insert(top, kx, grid.Load((base + 1u + k0) * 4u), cand_p[k0]);
+        cand_p[k0] = exact ? di_target(s, lv, li, v) : 0.0;
+        if (kx > 0u && cand_p[k0] > 0.0) dl_top_insert(top, kx, li, cand_p[k0]);
     }
     uint nx = 0u;
     [unroll] for (uint jx = 0; jx < kMaxExact; ++jx) if (jx < kx && top.w[jx] > 0.0) nx = jx + 1u;
     float wex_unused;
     const uint4 exmask = dl_top_mask(top, nx, wex_unused);
     for (uint k = 0; k < n; ++k) {
-        const uint li = grid.Load((base + 1u + k) * 4u);
+        const uint li = cand_li[k];
         mask |= select(uint4(0u, 1u, 2u, 3u) == ((li >> 5) & 3u).xxxx, uint4(1u, 1u, 1u, 1u) << (li & 31u), uint4(0u, 0u, 0u, 0u));
         if (exact) {
             // every candidate: the selection is exactly proportional to the target over the cell

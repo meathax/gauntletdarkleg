@@ -373,7 +373,7 @@ float4 volume_lookup(float2 pix, float zq) {
     RWTexture2D<float> coldepth = ResourceDescriptorHeap[u0.w];
     const int W = (int)grid.x, H = (int)grid.y, D = (int)vol.y;
     zq = clamp(zq, vol.z, vol.w);
-    float t = vol.y * log(zq / vol.z) / log(vol.w / vol.z);        // node coordinate, 0 = the camera
+    float t = vol.y * log2(zq / vol.z) / log2(vol.w / vol.z);        // node coordinate, 0 = the camera
     int m0 = min((int)floor(t), D - 1);
     float fz = t - m0;
     float2 g = (pix - window.xy) / (window.zw - window.xy) * grid.xy - 0.5;
@@ -381,13 +381,15 @@ float4 volume_lookup(float2 pix, float zq) {
     float2 f = g - b;
     float4 acc = 0.0;
     float wsum = 0.0;
+    const float inv_zq = 1.0 / max(zq, 1e-3);
     [unroll] for (int c = 0; c < 4; ++c) {
         int2 o = int2(c & 1, c >> 1);
         float w = (o.x ? f.x : 1.0 - f.x) * (o.y ? f.y : 1.0 - f.y);
         int2 q = clamp(b + o, int2(0, 0), int2(W - 1, H - 1));
-        // columns whose footprint holds something nearer than this pixel count less
-        float cd = coldepth[q];
-        w *= max(exp(-8.0 * max(log(zq / max(cd, 1e-3)), 0.0)), 0.02);
+        // columns whose footprint holds something nearer than this pixel count less: exp(-8*max(log(zq/cd),0)) == min(cd/zq, 1)^8
+        float r = saturate(max(coldepth[q], 1e-3) * inv_zq);
+        r *= r; r *= r; r *= r;
+        w *= max(r, 0.02);
         float4 v0 = m0 == 0 ? float4(0, 0, 0, 1) : integ[uint3(q, m0 - 1)];
         float4 v1 = integ[uint3(q, m0)];
         acc += lerp(v0, v1, fz) * w;
@@ -516,12 +518,13 @@ CompOut PSApply(float4 pos : SV_Position) {
             float4 c0 = hc[px];
             float2 sum = 0.0; float wsum = 0.0;
             if (c0.w < 0.5) c0.z = 1e9;                           // no sample here (outside the traced window): the filter finds none either
+            const float inv_dz = -1.44269504 / max(c0.z * 0.025, 0.05);
             [unroll] for (int y = -1; y <= 1; ++y) [unroll] for (int x = -1; x <= 1; ++x) {
                 int2 q = px + int2(x, y);
                 if (any(q < int2(window.xy)) || any(q >= int2(window.zw))) continue;
                 float4 h = hc[q];
                 if (h.w < 0.5) continue;
-                float w = exp(-abs(h.z - c0.z) / max(c0.z * 0.025, 0.05)) * (x == 0 && y == 0 ? 2.0 : 1.0);
+                float w = exp2(abs(h.z - c0.z) * inv_dz) * (x == 0 && y == 0 ? 2.0 : 1.0);
                 sum += h.xy * w; wsum += w;
             }
             float2 va = wsum > 1e-4 ? sum / wsum : float2(1, 1);

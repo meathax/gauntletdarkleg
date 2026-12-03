@@ -84,6 +84,7 @@ struct MenuPerformance {
     double refresh_hz=0;        // refresh rate of the window's display
     uint32_t output_width=0,output_height=0; // window client size in pixels
     uint64_t vram_used=0,vram_budget=0;      // bytes of local video memory this process uses / may use
+    bool rebuilding=false;      // changed graphics options are being built in the background; the old picture still shows
     std::string gpu_name;
 };
 // When a change made in the menu takes effect (pc_menu_apply_timing), from the audited code paths:

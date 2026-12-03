@@ -14,7 +14,9 @@ NAME_RULES = [
     ("LAVA", "lava"), ("LAVRIV", "lava"), ("FIRECLOUD", "lava"),
     ("TORCH", "fire"), ("FIRE", "fire"), ("GLOWPYR", "fire"), ("BOMB", "fire"),
     ("STAIN_GLASS", "glass"), ("GLASS", "glass"),
-    ("IRON", "metal"), ("GATE", "metal"), ("FENCE", "metal"), ("SPIKE", "metal"), ("CHAIN", "metal"), ("KEY", "gold"),
+    # FENCE / GATE / SPIKE say nothing about the material: the siege, slat, picket and spiked fences are timber and took metal
+    # highlights (matcheck 2026-12-03); IRON_FENCE / IRON_GATE stay metal through IRON, the rest falls to the texel features
+    ("IRON", "metal"), ("CHAIN", "metal"), ("KEY", "gold"),
     ("METAL", "metal"), ("STEEL", "metal"), ("ARMOR", "metal"),
     ("MARBLE", "marble"), ("BRICK", "brick"), ("COBBLE", "brick"), ("COBSTEP", "brick"), ("TILE", "tile"), ("ROCK", "stone"),
     ("STONE", "stone"), ("CLIFF", "stone"), ("CREVASSE", "stone"), ("BUTTRESS", "stone"), ("WALL", "stone"), ("CHECKER", "tile"),
@@ -39,7 +41,7 @@ PROFILES = {
     "bark":    dict(id=5,  dog=(0.9, 3.4), valley=3.0, ridge=1.0, band=2.2, gain=2.2, slope=4.2, rough=(0.88, 0.2, 0.15), metal=0.0, emit=("none", 0, 0), cls="none", hscale=0.05),
     "foliage": dict(id=6,  dog=(0.8, 2.8), valley=1.6, ridge=1.4, band=1.8, gain=1.8, slope=2.2, rough=(0.78, 0.25, 0.1),  metal=0.0, emit=("none", 0, 0), cls="none", hscale=0.02),
     "soil":    dict(id=7,  dog=(0.9, 3.0), valley=1.8, ridge=1.4, band=2.4, gain=2.0, slope=2.6, rough=(0.92, 0.15, 0.08), metal=0.0, emit=("none", 0, 0), cls="none", hscale=0.03),
-    "snow":    dict(id=8,  dog=(1.2, 4.0), valley=1.0, ridge=1.0, band=1.4, gain=1.6, slope=1.5, rough=(0.55, 0.2, 0.1),  metal=0.0, emit=("none", 0, 0), cls="none", hscale=0.02),
+    "snow":    dict(id=8,  dog=(1.2, 4.0), valley=1.0, ridge=1.0, band=1.4, gain=1.6, slope=1.5, rough=(0.84, 0.12, 0.06), metal=0.0, emit=("none", 0, 0), cls="none", hscale=0.02),
     "ice":     dict(id=9,  dog=(1.4, 4.2), valley=1.2, ridge=0.8, band=1.2, gain=1.6, slope=1.4, rough=(0.22, 0.25, 0.1), metal=0.0, emit=("none", 0, 0), cls="none", hscale=0.02),
     "marble":  dict(id=23, dog=(1.4, 5.0), valley=1.2, ridge=0.4, band=0.5, gain=1.2, slope=0.9, rough=(0.58, 0.12, 0.10), metal=0.0, emit=("none", 0, 0), cls="none", hscale=0.008),
     "metal":   dict(id=10, dog=(0.7, 2.2), valley=2.4, ridge=1.6, band=1.6, gain=2.2, slope=2.6, rough=(0.40, 0.30, 0.25), metal=0.88, emit=("none", 0, 0), cls="metal", hscale=0.02),
@@ -53,7 +55,7 @@ PROFILES = {
     "lava":    dict(id=18, dog=(0.9, 3.0), valley=2.4, ridge=1.6, band=2.2, gain=2.0, slope=3.0, rough=(0.55, 0.3, 0.2),  metal=0.0, emit=("hot", 1.7, 2.2), cls="none", hscale=0.04),
     "fire":    dict(id=19, dog=(1.0, 3.0), valley=0.5, ridge=0.5, band=1.0, gain=1.0, slope=0.6, rough=(0.60, 0.1, 0.0),  metal=0.0, emit=("hot", 1.6, 2.6), cls="none", hscale=0.0),
     "gem":     dict(id=20, dog=(1.0, 3.0), valley=0.6, ridge=1.6, band=1.2, gain=1.6, slope=1.8, rough=(0.14, 0.2, 0.05), metal=0.0, emit=("peak", 1.4, 1.8), cls="none", hscale=0.02),
-    "rune":    dict(id=21, dog=(0.8, 2.4), valley=1.6, ridge=1.2, band=1.6, gain=1.8, slope=2.2, rough=(0.70, 0.2, 0.1),  metal=0.0, emit=("peak", 1.3, 1.6), cls="none", hscale=0.02),
+    "rune":    dict(id=21, dog=(0.8, 2.4), valley=1.6, ridge=1.2, band=1.6, gain=1.8, slope=2.2, rough=(0.70, 0.2, 0.1),  metal=0.0, emit=("rune", 1.3, 1.6), cls="none", hscale=0.02),
     "generic": dict(id=22, dog=(0.8, 2.8), valley=1.4, ridge=1.0, band=1.4, gain=1.6, slope=1.8, rough=(0.78, 0.2, 0.1),  metal=0.0, emit=("none", 0, 0), cls="none", hscale=0.015),
 }
 SLOPE_SCALE = 2.4                                       # profile slope -> normal slope per unit of height gradient
@@ -124,8 +126,8 @@ def classify(name, model, w, h, feat, override=None):
         return "gold"                                   # bright saturated yellow structure in the world (trim, treasure)
     if feat["blue"] > 0.55 and 0.012 < feat["hf"] < 0.05 and feat["sat"] > 0.25 and feat["lum_std"] > 0.05:
         return "water"                                  # textured blue; smooth gradients are skies
-    if feat["pale"] > 0.55 and feat["blue"] > 0.1:
-        return "snow"
+    if feat["pale"] > 0.55 and feat["blue"] > 0.1 and feat["alpha"] >= 0.85:
+        return "snow"                                   # opaque only: cut-out sprites (blue rocks on white) read pale
     if model == 9 and feat["lum"] > 0.52 and feat["sat"] < 0.22 and feat["hf"] < 0.06:
         return "marble"                                 # pale polished stone: the veins are painted, so almost no relief
     if feat["green"] > 0.45:
@@ -141,7 +143,9 @@ def classify(name, model, w, h, feat, override=None):
         return "wood" if feat["sat"] > 0.2 else "stone"
     if feat["hf"] > 0.04:
         return "stone"
-    return "tile" if w >= 64 and h >= 64 else "generic"
+    # smooth, unnamed world art: sand, earth, painted backdrops and star fields as often as tiles; polished tile (0.6) made them
+    # glossy under the traced highlights, so the fallback is the neutral generic profile (named TILE / CHECKER stay tile)
+    return "generic"
 
 
 def smoothstep(a, b, x):
@@ -171,6 +175,9 @@ def derive(rgba, profile):
         emis = smoothstep(0.52, 0.9, peak) * smoothstep(0.30, 0.65, sat) * warm
     elif emis_kind == "peak":
         emis = smoothstep(0.70, 0.95, peak) * smoothstep(0.35, 0.70, sat)
+    elif emis_kind == "rune":
+        # rune glyphs are pale (white / yellow-green swirls, sat 0.2-0.3) on dark stone: brightness alone, plus coloured inlays
+        emis = np.maximum(smoothstep(0.68, 0.92, peak), smoothstep(0.45, 0.75, peak) * smoothstep(0.45, 0.80, sat))
     if emis_kind != "none":
         emis = _blur_wrap(emis.astype(np.float32), 0.6)
         height = np.where(emis > 0.5, height * 0.85 + 0.0, height)      # glowing parts sit slightly lower (crust / cavity)

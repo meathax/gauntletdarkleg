@@ -255,6 +255,7 @@ struct PcSettings {
     // screen, past the end of the row, like a normal hero (runtime/code_characters.h); off: only the arcade's code entry.
     bool code_characters=true;
     std::string health_hint="smart";  // smart|always|off: the Buy health pill over a player's HUD plate (ui/health_hint.h)
+    std::string game_rate="uncapped"; // arcade|60|uncapped: game logic and drawing rate in a level (runtime/game_rate.h)
     std::string boss_pace="balanced"; // arcade|balanced|fast: boss damage table by players in play (runtime/boss_pace.h)
     // Cabinet switches: test, service credit, tilt.
     // Keyboard names are SDL scancode names; pad tokens as above, any controller.

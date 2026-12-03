@@ -146,7 +146,7 @@ inline const std::vector<GraphicsOption> &graphics_options() {
          &PcSettings::pickup_models,S,L,
          {{"off","Off",C::None},{"on","On",C::Low}}},
         {"hd_world_textures","materials","HD world textures",
-         "Uses the redrawn Yellow Sorceress starting outfit and enhanced surfaces from the optional world texture pack.",
+         "Uses bundled redrawn character outfits and enhanced surfaces from the optional world texture pack.",
          &PcSettings::hd_world_textures,S,L,
          {{"original","Original",C::None},{"enhanced","Enhanced",C::Low}}},
         {"hd_movies","materials","HD cinematics",

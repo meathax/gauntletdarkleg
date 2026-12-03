@@ -34,6 +34,9 @@ public:
         for(int state=started_.load();state==0;state=started_.load())started_.wait(state);
     }
     ~Live() override {
+        // Nobody can take a frame after this, so the backlog (up to 64 MiB of records) is skipped instead
+        // of rendered: under load, rendering it took over 20 s and tripped the hang guard below.
+        abandon_.store(true,std::memory_order_release);
         try{record(tag_stop,nullptr,0);commit(true);}catch(...){stop_.store(true);head_.notify_all();}
         if(thread_.joinable()) {
             // Never hang at exit: if the thread cannot finish (see the constructor),
@@ -221,6 +224,7 @@ private:
             bool clut_valid=false;
             while(pop(tag,w)) {
                 ++records_;
+                if(tag!=tag_stop&&abandon_.load(std::memory_order_acquire))continue;
                 switch(tag) {
                 case uint32_t(DumpTag::reset):state.reset();gpu->reset();break;
                 case uint32_t(DumpTag::checkpoint):state.restore_checkpoint(w.data(),w.size());break;
@@ -306,6 +310,7 @@ private:
     // shared
     std::atomic<uint64_t> head_{0},tail_{0},frames_done_{0},frames_taken_{0},records_{0};
     std::atomic<bool> failed_{false},stop_{false},sleeping_{false};
+    std::atomic<bool> abandon_{false};   // shutting down: queued records are popped, not rendered
     std::atomic<int> started_{0};
     std::mutex frame_mutex_;
     std::deque<Completed> completed_;

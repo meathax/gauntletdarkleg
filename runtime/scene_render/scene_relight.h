@@ -636,7 +636,7 @@ struct State {
         // albedo in the hue of its light map (relight_rt_normal / relight_rt_hue; unchanged when the mood does not apply)
         // (the normal before the G-buffer line, so that the weathering's G-buffer normal starts from it as well)
         static const char* const gb_line = "    o.gb = float4(oct_encode(n), cls * 4.0 + min(i.nv.w, 3.99), RELIGHT_AMBIENT(i));";
-        static const char* const al_line = "    o.al = float4(saturate(apply_gore_stains(base, i)), 1.0 - fog_share(i));\n";
+        static const char* const al_line = "    o.al = float4(saturate(apply_gore_stains(base, i)), 1.0 - rc.fog_s);\n";
         const size_t at_gb = source.find(gb_line, at), at_al = source.find(al_line, at);
         if (at_gb != std::string::npos && at_al != std::string::npos && at_al > at_gb) {
             source.insert(at_al + std::strlen(al_line), "    o.al.rgb *= relight_rt_hue(i);   // lighting mood (scene_relight.h)\n");

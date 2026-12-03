@@ -1077,7 +1077,7 @@ void gdl_hardware_reset(void){
     vegas_io.reset();
     ioasic.reset();
     if(native_renderer_mode())voodoo.reset();
-    else {connect_voodoo();voodoo->reset();}
+    else {const bool had_voodoo=bool(voodoo);connect_voodoo();if(had_voodoo)voodoo->reset();}
     voodoo_pci_irq=false;
 }
 bool gdl_hardware_load_uart_state(const uint8_t* bytes,size_t length){

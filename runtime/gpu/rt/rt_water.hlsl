@@ -123,9 +123,9 @@ void CSWater(uint3 id : SV_DispatchThreadID) {
     RWTexture2D<float4> refl = ResourceDescriptorHeap[idx0.w];
     RWTexture2D<float4> refr = ResourceDescriptorHeap[idx1.x];
     float4 ws = surf.Load(int3(px, 0));
+    if (ws.a < 0.5) return;
     refl[px] = float4(0, 0, 0, 0);
     refr[px] = float4(0, 0, 0, 0);
-    if (ws.a < 0.5) return;
     float3 n = oct_decode(ws.rg);
     float3 P = view_pos(px, ws.b);
     float3 V = normalize(-P);

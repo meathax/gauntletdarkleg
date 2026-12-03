@@ -335,7 +335,8 @@ class SceneRenderer {
 public:
     // ---- cache builds off the render thread (docs/gpu_live.md round 3)
     // Any thread: creates the GPU texture and its filled upload buffer. Nothing is submitted.
-    std::shared_ptr<PreparedTexture> prepare_texture(const uint8_t* rgba, uint32_t width, uint32_t height, uint32_t texture_mode, bool world_texture=true, bool yellow_sorceress=false) const;
+    std::shared_ptr<PreparedTexture> prepare_texture(const uint8_t* rgba, uint32_t width, uint32_t height, uint32_t texture_mode,
+                                                     bool world_texture=true, const std::string& character_model={}) const;
     // Render thread: hand over what a worker prepared; installed at the start of the next render()
     // (one copy command and one descriptor per texture). A null texture / mesh records "not available",
     // so that render() does not try to build it itself. uv_slot = -1: no scroll slot.

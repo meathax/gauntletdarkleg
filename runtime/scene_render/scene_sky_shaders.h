@@ -788,6 +788,21 @@ float4 sky_aerial_empty_end(float4 pos, float3 d, float a, float fill, float3 v,
 #endif
         return float4((c * cl.a + cl.rgb) * a, a);
 }
+// The map-edge fade looks for the empty pixels beyond the end of the world. A gap between two of the arcade's polygons (a hairline or
+// a wedge a few pixels wide with surface on both sides; the arcade showed it in its black clear colour) is not that: counted as void,
+// every surface pixel whose sparse probe happened to land on it faded towards the horizon colour, which drew evenly spaced bright
+// lines parallel to the gap and stacked wedges along it (the mountain cliffs, worst near the camera). A tap is void only when it is
+// empty and not closed in by surface four pixels away on both sides along one of the four screen axes.
+bool sky_open_void(int2 q) {
+    if (scene_depth(q) > 0.0) return false;
+    const int2 lo = int2(window.xy), hi = int2(window.zw) - 1;
+    const int2 axes[4] = {int2(4, 0), int2(0, 4), int2(3, 3), int2(3, -3)};
+    [unroll] for (int k = 0; k < 4; ++k) {
+        const int2 a = q + axes[k], b = q - axes[k];
+        if (all(a >= lo) && all(a <= hi) && all(b >= lo) && all(b <= hi) && scene_depth(a) > 0.0 && scene_depth(b) > 0.0) return false;
+    }
+    return true;
+}
 // map-edge fade (sky_aerial_surface_begin): Vogel disc of 32 taps, per tap (i * 2.3999632, sqrt((i + 0.5) / 32)) as float32
 static const float2 kSkyEdgeDisc[32] = {
     float2(0, 0.125), float2(2.39996314, 0.216506347), float2(4.79992628, 0.279508501), float2(7.19988918, 0.330718905),
@@ -948,7 +963,7 @@ void sky_aerial_surface_begin(float4 pos, int2 px, float dz, out float4 air, out
                 const float ang = j * 0.7853982 + rot;
                 const float rad = edge.z * rs * (j < 4 ? 0.95 : 0.5);
                 const int2 q = clamp(px + int2(round(float2(cos(ang), sin(ang)) * rad)), int2(window.xy), int2(window.zw) - 1);
-                near_void = near_void || scene_depth(q) <= 0.0;
+                near_void = near_void || sky_open_void(q);
             }
             if (!near_void) fw = 0.0;
         }
@@ -963,7 +978,7 @@ void sky_aerial_surface_begin(float4 pos, int2 px, float dz, out float4 air, out
                 const float rad = edge.z * rs * kSkyEdgeDisc[i].y;           // edge.z * rs * sqrt(t)
                 const int2 q = clamp(px + int2(round(float2(cos(ang), sin(ang)) * rad)), int2(window.xy), int2(window.zw) - 1);
                 const float wt = 1.0 - 0.75 * t;
-                const float ev = scene_depth(q) <= 0.0 ? wt : 0.0;
+                const float ev = sky_open_void(q) ? wt : 0.0;
                 sv += ev;
                 cen += float2(q) * ev;
                 sw += wt;
@@ -982,7 +997,7 @@ void sky_aerial_surface_begin(float4 pos, int2 px, float dz, out float4 air, out
                 const float2 dir = a == 0 ? float2(0, -1) : (a == 1 ? float2(-1, 0) : (a == 2 ? float2(1, 0) : float2(0, 1)));
                 float hit = -1.0;
                 [unroll] for (int s = 1; s <= 8; ++s) {
-                    if (hit < 0.0 && scene_depth(clamp(px + int2(round(dir * (R * s / 8.0))), lo, hi)) <= 0.0) hit = s;
+                    if (hit < 0.0 && sky_open_void(clamp(px + int2(round(dir * (R * s / 8.0))), lo, hi))) hit = s;
                 }
                 if (hit > 0.0) {
                     float a0 = R * (hit - 1.0) / 8.0, a1 = R * hit / 8.0;   // refine the crossing: 3 bisections
@@ -1034,10 +1049,41 @@ bool sky_aerial_empty(float dz) {
     return dz <= 0.0;
 #endif
 }
+#ifndef SKY_PANORAMA
+// A hairline or wedge-shaped gap between two of the arcade's polygons (T-junctions and slivers of the world meshes, which the arcade
+// showed in its black clear colour) is not a view of the world's end: with surface pixels on both sides along one screen axis within
+// four pixels it takes the colour of those surfaces, not the horizon fill. The fill had turned such gaps on the mountain cliffs into
+// bright, evenly spaced blue-white lines and stacked wedges.
+bool sky_crack(int2 px, out float3 colour) {
+    const int2 lo = int2(window.xy), hi = int2(window.zw) - 1;
+    const int2 axes[4] = {int2(1, 0), int2(0, 1), int2(1, 1), int2(1, -1)};
+    [unroll] for (int k = 0; k < 4; ++k) {
+        int fa = 0, fb = 0;
+        [unroll] for (int s = 1; s <= 4; ++s) {
+            const int2 qa = px + axes[k] * s, qb = px - axes[k] * s;
+            if (fa == 0 && all(qa >= lo) && all(qa <= hi) && scene_depth(qa) > 0.0) fa = s;
+            if (fb == 0 && all(qb >= lo) && all(qb <= hi) && scene_depth(qb) > 0.0) fb = s;
+        }
+        if (fa > 0 && fb > 0) {
+            const float3 ca = colour_tex.Load(int3(px + axes[k] * fa, 0)).rgb, cb = colour_tex.Load(int3(px - axes[k] * fb, 0)).rgb;
+            colour = (ca * fb + cb * fa) / float(fa + fb);     // the nearer side weighs more
+            return true;
+        }
+    }
+    colour = 0.0;
+    return false;
+}
+#endif
 float4 PSSkyAerialEmpty(float4 pos : SV_Position) : SV_Target0 {
     if (!in_window(pos.xy)) discard;
     const int2 px = int2(pos.xy);
     if (!sky_aerial_empty(scene_depth(px))) discard;    // a surface: PSSkyAerialSurface
+#ifndef SKY_PANORAMA
+    if (edge.y > 0.0) {                                 // only where the horizon fill would paint the gap (lake levels keep their black art)
+        float3 crack;
+        if (sky_crack(px, crack)) return float4(crack, 1.0);
+    }
+#endif
     wb_jit = sky_noise(pos.xy);
     float3 d;
     float a, fill;

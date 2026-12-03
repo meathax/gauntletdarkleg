@@ -591,7 +591,8 @@ bool TextureSource::resolve(const GuestRam& s, uint32_t tid, TextureKey& key) {
     if (!files_ || !describe(s, tid, d)) return false;
     for (int hop = 0; hop < 2; ++hop) {
         const std::string dir = model_dir(s, d.id >> 16);
-        if (hop == 0) key.yellow_sorceress = dir == "/players/sor/yel00";
+        if (hop == 0)
+            key.character_model = dir.compare(0, 9, "/players/") == 0 ? dir.substr(1) : std::string{};
         const std::string path = dir + "/textures.rom";
         const int64_t size = files_->file_size(path);
         if (size < 0) return false;

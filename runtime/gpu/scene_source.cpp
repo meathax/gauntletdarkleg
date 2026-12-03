@@ -117,6 +117,7 @@ std::string g_disk_path;                // set_scene_disk_path
 // read by the host through scene_source_ray_tracing(): -1 unknown, 0 not supported (g_rt_reason says why), 1 supported.
 std::atomic<int> g_rt_support{-1};
 std::atomic<uint64_t> g_creations{0};      // renderer creations so far (the GDL_SCENE_APPLY_SCRIPT diagnostic counts them)
+std::atomic<bool> g_rebuilding{false};    // a new renderer is being built in the background (scene_source_rebuilding)
 std::atomic<double> g_recent_gpu_ms{0.0};  // scene_source_frame_stats: running mean of the renderer's GPU ms per drawn frame
 // [title camera] (scene_render/title_camera.h): the setting GDL_SCENE_TITLE_CAMERA (-1 = not read yet; unset = on) and
 // whether the host shows its title over the attract sequence (scene_source_set_title_camera).
@@ -535,6 +536,7 @@ public:
     ~LiveSceneSource() override {
         gdl::gpu::set_scene_source(nullptr);
         stop_.store(true);
+        if (build_) { if (build_->thread.joinable()) build_->thread.join(); build_.reset(); g_rebuilding.store(false); }
         if (worker_.joinable()) worker_.join();
         retire_cv_.notify_all();
         if (retirer_.joinable()) retirer_.join();
@@ -770,7 +772,7 @@ private:
         {
             std::lock_guard lock(renderer_mutex_);
             if (!renderer_) return nullptr;
-            tex = renderer_->prepare_texture(img.rgba.data(), img.width, img.height, 0, true, key.yellow_sorceress);
+            tex = renderer_->prepare_texture(img.rgba.data(), img.width, img.height, 0, true, key.character_model);
         }
         w_create_ms_ += std::chrono::duration<double, std::milli>(Clock::now() - r1).count();
         ++w_built_;
@@ -1030,9 +1032,9 @@ private:
     }
     uint64_t texture_revision_=0;
     bool frame(const gdl::gpu::FrameTime& time, ID3D12GraphicsCommandList* cmd, GpuImage& image) {
-        const auto tr=gdl::textures::revision.load();if(texture_revision_!=tr){texture_revision_=tr;width_=0;}
+        const auto tr=gdl::textures::revision.load();if(texture_revision_!=tr){texture_revision_=tr;want_recreate();}
         if (!configured_) configure();
-        if (rt_pending_.exchange(false)) width_ = 0;      // new renderer with the new GDL_SCENE_RT at the next create()
+        if (rt_pending_.exchange(false)) want_recreate();   // new renderer with the new options (built in the background)
         if (scene_pending_.exchange(false)) {
             std::string r[6];
             { std::lock_guard lock(scene_mutex_); for (int k = 0; k < 6; ++k) r[k] = scene_request_[k]; }
@@ -1057,7 +1059,7 @@ private:
             if (!r[5].empty()) cull_margin_ = std::strtof(r[5].c_str(), nullptr);
             wide_ = aspect_ == 0.0f || aspect_ > 4.0f / 3.0f + 0.01f;
             update_rt_world();
-            if (recreate) width_ = 0;
+            if (recreate) want_recreate();   // a new size is caught by the size test below (rebuilt at once)
         }
         if (hud_pending_.exchange(false)) {
             std::string r[3];
@@ -1103,8 +1105,22 @@ private:
         }
         if (!renderer_ || req.width != width_ || req.height != height_ || req.jitter != jitter_ || w != region_w_ || h != region_h_ ||
             (req.jitter && req.jitter_phases != jitter_phases_)) {
+            // A new picture size (window, render resolution, upscaler): the upscaler and presenter expect the new size from this
+            // frame on, so the renderer is made here and now. A background build for the old size is dropped.
+            abandon_build();
             region_w_ = w; region_h_ = h; jitter_ = req.jitter; jitter_phases_ = req.jitter ? req.jitter_phases : 0;
+            recreate_wanted_ = false;
             create(req.width, req.height, aspect);
+        } else {
+            // Same size, other options (quality preset, ray tracing, materials, effects, MSAA ...): the new renderer (shader
+            // variants, pipelines, ray-tracing state) is built on a background thread while the current one keeps drawing, then
+            // swapped in at a frame boundary. Before, it was built here: the picture (and the paused menu) froze until every
+            // pipeline existed, minutes when the preset needed shader variants that were not compiled yet.
+            poll_build(aspect);
+            if (recreate_wanted_ && !build_) {
+                if (async_rebuild_) start_build(req.width, req.height, aspect);
+                else { recreate_wanted_ = false; create(req.width, req.height, aspect); }
+            }
         }
         if (!worker_.joinable()) worker_ = std::thread([this] { work(); });
         if (!retirer_.joinable()) retirer_ = std::thread([this] { retire(); });        // Captures the preparation thread has finished, in order.
@@ -1368,14 +1384,97 @@ private:
         if (dsv_) { dsv_->Release(); dsv_ = nullptr; }
     }
     static void ok(HRESULT hr, const char* what) { if (FAILED(hr)) throw std::runtime_error(std::string("scene source: ") + what); }
+    // What a renderer is built from, decided on the presenter thread (plan_renderer); the 2D layer size is applied only when the
+    // renderer is installed, so a background build never changes what the current renderer draws into.
+    struct RendererPlan {
+        gdl::scene_render::RenderOptions ro;
+        uint32_t w = 0, h = 0; float aspect = 0.0f;
+        uint32_t layer_width = 0, layer_height = 0; float layer_aspect = 0.0f;
+    };
+    // A renderer under construction on its own thread (start_build); the presenter installs it when done (poll_build).
+    struct PendingBuild {
+        RendererPlan plan;
+        std::unique_ptr<gdl::scene_render::SceneRenderer> renderer;
+        std::exception_ptr error;
+        std::atomic<bool> done{false};
+        uint64_t generation = 0;
+        std::chrono::steady_clock::time_point started;
+        std::thread thread;
+    };
+    std::unique_ptr<PendingBuild> build_;
+    bool recreate_wanted_ = false;
+    uint64_t recreate_generation_ = 0;
+    const bool async_rebuild_ = env_number("GDL_SCENE_ASYNC_REBUILD", 1) != 0;   // 0: the old in-frame rebuild (diagnostic)
+    void want_recreate() { recreate_wanted_ = true; ++recreate_generation_; }
+    gdl::scene_render::DeviceBinding device_binding() {
+        gdl::gpu::GpuContext& context = gdl::gpu::shared_context();
+        gdl::scene_render::DeviceBinding binding;
+        binding.device = context.device; binding.queue = context.queue;
+        return binding;
+    }
+    // An unused renderer goes to the retire thread (its destructor waits for its own GPU work), not the presenter.
+    void discard_renderer(std::unique_ptr<gdl::scene_render::SceneRenderer> r) {
+        if (!r) return;
+        if (retirer_.joinable()) {
+            { std::lock_guard sink_lock(queue_mutex_); garbage_.push_back(std::shared_ptr<void>(std::move(r))); }
+            retire_cv_.notify_one();
+        } else r.reset();
+    }
+    void start_build(uint32_t w, uint32_t h, float aspect) {
+        recreate_wanted_ = false;
+        auto b = std::make_unique<PendingBuild>();
+        b->plan = plan_renderer(w, h, aspect);
+        b->generation = recreate_generation_;
+        b->started = std::chrono::steady_clock::now();
+        sync_scene_environment();   // here, on the presenter thread: the build thread's constructor only reads the environment
+        PendingBuild* raw = b.get();
+        gdl::scene::TextureSource* textures = textures_.get();
+        const gdl::scene_render::DeviceBinding binding = device_binding();
+        g_rebuilding.store(true);
+        if (scene_getenv("GDL_PRESENT_LOG")) std::fprintf(stderr, "SCENE SOURCE: building a new renderer in the background (%ux%u)\n", w, h);
+        b->thread = std::thread([raw, textures, binding] {
+            try { raw->renderer = std::make_unique<gdl::scene_render::SceneRenderer>(raw->plan.ro, textures, binding); }
+            catch (...) { raw->error = std::current_exception(); }
+            raw->done.store(true, std::memory_order_release);
+        });
+        build_ = std::move(b);
+    }
+    // Waits for a build in flight (a new size needs a renderer now) and throws its result away.
+    void abandon_build() {
+        if (!build_) return;
+        if (build_->thread.joinable()) build_->thread.join();
+        discard_renderer(std::move(build_->renderer));
+        build_.reset();
+        g_rebuilding.store(false);
+    }
+    void poll_build(float aspect) {
+        if (!build_ || !build_->done.load(std::memory_order_acquire)) return;
+        build_->thread.join();
+        std::unique_ptr<PendingBuild> b = std::move(build_);
+        g_rebuilding.store(false);
+        if (b->error) std::rethrow_exception(b->error);
+        // Options changed again while it was being built (the menu previews every highlighted choice): drop it, the next build
+        // has the latest options. Only the last of a quick series of changes is ever installed.
+        if (b->generation != recreate_generation_ || b->plan.aspect != aspect) {
+            discard_renderer(std::move(b->renderer));
+            recreate_wanted_ = true;
+            return;
+        }
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - b->started).count();
+        if (scene_getenv("GDL_PRESENT_LOG") || ms > 250.0) std::fprintf(stderr, "SCENE SOURCE: new renderer built in the background in %.0f ms\n", ms);
+        install_renderer(b->plan, std::move(b->renderer));
+    }
     void create(uint32_t w, uint32_t h, float aspect) {
+        const RendererPlan plan = plan_renderer(w, h, aspect);
+        sync_scene_environment();   // this thread constructs the renderer, which reads some options with getenv
+        install_renderer(plan, std::make_unique<gdl::scene_render::SceneRenderer>(plan.ro, textures_.get(), device_binding()));
+    }
+    RendererPlan plan_renderer(uint32_t w, uint32_t h, float aspect) {
         gdl::gpu::GpuContext& context = gdl::gpu::shared_context();
         note_ray_tracing_support(context.device);
-        if (renderer_) renderer_->wait_for_gpu();
-        gdl::gpu::wait_for_queue_idle(context);
-        std::lock_guard lock(renderer_mutex_);      // the preparation thread creates textures through the renderer
-        driver_.reset(); renderer_.reset(); release_targets();
+        RendererPlan plan; plan.w = w; plan.h = h; plan.aspect = aspect;
         if (!disk_) {
+            std::lock_guard lock(renderer_mutex_);      // the preparation thread reads the texture sources
             const char* env = scene_getenv("GDL_SCENE_DISK");
             std::string path = env && *env ? env : "";
             if (path.empty()) { std::lock_guard disk_lock(g_disk_mutex); path = g_disk_path; }
@@ -1406,7 +1505,7 @@ private:
             w_prewarm_tsrc_ = std::make_unique<gdl::scene::TextureSource>(locked_files_.get());
         }
         update_rt_world();                    // the environment may have changed with the options that recreate the renderer
-        gdl::scene_render::RenderOptions ro;
+        gdl::scene_render::RenderOptions& ro = plan.ro;
         ro.rt_world = rt_world_mode_; ro.rt_world_radius = rt_world_view_radius_;
         ro.bounce_quality = static_cast<int>(std::clamp(env_number("GDL_SCENE_BOUNCE_QUALITY", 3), 0.0, 3.0));
         ro.bounce_depth = static_cast<int>(std::clamp(env_number("GDL_SCENE_BOUNCE_DEPTH", 2), 1.0, 4.0));
@@ -1439,11 +1538,10 @@ private:
         ro.jitter = jitter_; ro.jitter_phases = jitter_phases_;
         ro.upscale_ratio = jitter_ && w ? float(region_w_ ? region_w_ : w) / float(w) : 1.0f;
         // 2D layer (HUD, text, blits) apart from the 3D picture: at output resolution, or on the arcade grid
-        layer_width_ = layer_height_ = 0;
+        uint32_t& layer_width_ = plan.layer_width; uint32_t& layer_height_ = plan.layer_height; float& layer_aspect_ = plan.layer_aspect;
         // widescreen with the HUD in its 4:3 layout: the layer is 4:3 and the presenter puts it where the 4:3 picture
         // would be, so HUD, text and 2D screens keep the size and place they have at 4:3
         const bool hud_4_3 = aspect > 4.0f / 3.0f + 0.01f;
-        layer_aspect_ = 0.0f;
         if (hud_style_ == HudStyle::highres) {   // output size, after the upscaler
             layer_height_ = region_h_ ? region_h_ : h;
             layer_width_ = hud_4_3 ? static_cast<uint32_t>(std::lround(layer_height_ * 4.0 / 3.0)) : (region_w_ ? region_w_ : w);
@@ -1462,10 +1560,19 @@ private:
             ? data / "cache" / "scene"
             : std::filesystem::temp_directory_path(ec) / "gdl_scene_shaders";
         if (!ec) { std::filesystem::create_directories(cache, ec); if (!ec) ro.shader_cache_dir = cache.string(); }
-        gdl::scene_render::DeviceBinding binding;
-        binding.device = context.device; binding.queue = context.queue;
-        sync_scene_environment();   // this thread constructs the renderer, which reads some options with getenv
-        renderer_ = std::make_unique<gdl::scene_render::SceneRenderer>(ro, textures_.get(), binding);
+        return plan;
+    }
+    // Swaps a built renderer in (presenter thread, between frames): the old one and its targets go, the new targets are made.
+    void install_renderer(const RendererPlan& plan, std::unique_ptr<gdl::scene_render::SceneRenderer> next) {
+        gdl::gpu::GpuContext& context = gdl::gpu::shared_context();
+        const uint32_t w = plan.w, h = plan.h; const float aspect = plan.aspect;
+        const gdl::scene_render::RenderOptions& ro = plan.ro;
+        if (renderer_) renderer_->wait_for_gpu();
+        gdl::gpu::wait_for_queue_idle(context);
+        std::lock_guard lock(renderer_mutex_);      // the preparation thread creates textures through the renderer
+        driver_.reset(); renderer_.reset(); release_targets();
+        layer_width_ = plan.layer_width; layer_height_ = plan.layer_height; layer_aspect_ = plan.layer_aspect;
+        renderer_ = std::move(next);
         if (msaa_ > 1 || renderer_->sample_count() > 1)
             std::fprintf(stderr, "SCENE SOURCE: MSAA %ux active (%ux requested)\n", renderer_->sample_count(), msaa_);
         dac_version_ = 0;                     // the new renderer has no DAC table yet
@@ -1637,7 +1744,7 @@ private:
     struct KeyHash {
         size_t operator()(const gdl::scene::TextureKey& k) const {
             size_t h = std::hash<std::string>()(k.path) ^ (size_t(k.file_offset) * 0x9E3779B97F4A7C15ull) ^ (size_t(k.width) << 20) ^ (size_t(k.height) << 8) ^ k.format;
-            h = h * 31 + k.yellow_sorceress;
+            h = h * 31 + std::hash<std::string>{}(k.character_model);
             for (uint32_t w : k.ncc) h = h * 31 + w;
             return h;
         }
@@ -1992,6 +2099,7 @@ int scene_source_ray_tracing(std::string* reason) {
     return state;
 }
 
+bool scene_source_rebuilding() { return g_rebuilding.load(std::memory_order_relaxed); }
 bool scene_source_frame_stats(double* gpu_ms, uint64_t* vram_used, uint64_t* vram_budget) {
     const double ms = g_recent_gpu_ms.load(std::memory_order_relaxed);
     if (gpu_ms) *gpu_ms = ms;

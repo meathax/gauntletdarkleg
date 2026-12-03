@@ -7,6 +7,7 @@
 #include "cheats.h"
 #include "code_characters.h"
 #include "boss_pace.h"
+#include "game_rate.h"
 #include "console_play.h"
 #include "profile_play.h"
 #include "save_profile.h"
@@ -122,6 +123,7 @@ static int run_option_preview_job(const gdl::PcMenuHostInfo &about) {
 #include <atomic>
 #include <streambuf>
 #include <chrono>
+#include <exception>
 #include <future>
 #include <mutex>
 #include <condition_variable>
@@ -611,7 +613,7 @@ public:
     }
 };
 // Play style of the latest input snapshot (simulation thread: written by poll_guest, read by console_play_poll).
-struct ConsoleStyle {bool free_play=false,continue_countdown=true,saves=false;float health_gold=0.0f;uint8_t boss_pace=0;};
+struct ConsoleStyle {bool free_play=false,continue_countdown=true,saves=false;float health_gold=0.0f;uint8_t boss_pace=0,game_rate=0;};
 static ConsoleStyle g_console_style;
 // The save (docs/save_game.md).
 static std::atomic<uint32_t> g_players_joined{0};      // guest 0x8021CC44 & 0xF, published by the simulation thread
@@ -619,6 +621,49 @@ static std::string g_new_game_hero;                      // written before g_new
 static std::atomic<bool> g_new_game_wipe{false};        // New Game over a save: the next board reset starts from blank saves
 static std::atomic<bool> g_online_saves_held{false};    // a party ran on this machine: its state is not this PC's save
 static bool g_saves_before_profile=false;                // the save folder had game saves but no profile.txt: from before named heroes
+// Debug save states (docs/debug_save_states.md): the recent history an F6 save carries along.
+namespace debug_history {
+std::mutex mutex;
+std::string console;                                   // last ~1 MiB of stdout/stderr (ConsoleRing)
+struct InputChange{uint64_t cycles;unsigned port;uint32_t buttons;int16_t x,y;};
+std::deque<InputChange> inputs;                        // every change of a pad the game reads, last 120 s of game time
+struct Rewind{uint64_t cycles;std::vector<uint8_t> raw;};
+std::deque<Rewind> rewinds;                            // a machine checkpoint every 10 s of game time, the last four
+std::atomic<uint64_t> now_cycles{0};                   // machine cycle count at the latest host poll (the inputs' clock)
+inline void note_inputs(const std::array<gdl::PadState,4> &pads) {
+    const uint64_t cycles=now_cycles.load(std::memory_order_relaxed);
+    if(!cycles)return;   // before the first host poll: no clock yet
+    static std::array<gdl::PadState,4> last{};static bool first=true;
+    std::lock_guard<std::mutex> lock(mutex);
+    for(unsigned p=0;p<4;++p) {
+        const auto &a=pads[p],&b=last[p];
+        if(first||a.buttons!=b.buttons||(a.x>>11)!=(b.x>>11)||(a.y>>11)!=(b.y>>11))inputs.push_back({cycles,p,a.buttons,a.x,a.y});
+        last[p]=a;
+    }
+    first=false;
+    while(!inputs.empty()&&(inputs.size()>60000||inputs.front().cycles+120ull*250000000ull<cycles))inputs.pop_front();
+}
+}
+// Keeps the last ~1 MiB written to a stream (and passes everything on).
+class ConsoleRing final:public std::streambuf {
+public:
+    explicit ConsoleRing(std::streambuf *next):next_(next){}
+protected:
+    int_type overflow(int_type value) override {
+        if(traits_type::eq_int_type(value,traits_type::eof()))return traits_type::not_eof(value);
+        const char byte=traits_type::to_char_type(value);keep(&byte,1);
+        return next_?next_->sputc(byte):value;
+    }
+    std::streamsize xsputn(const char *text,std::streamsize count) override {keep(text,size_t(count));if(next_)next_->sputn(text,count);return count;}
+    int sync() override {return next_?next_->pubsync():0;}
+private:
+    void keep(const char *text,size_t count) {
+        std::lock_guard<std::mutex> lock(debug_history::mutex);
+        auto &c=debug_history::console;c.append(text,count);
+        if(c.size()>(3u<<19)){const size_t cut=c.find('\n',c.size()-(1u<<20));c.erase(0,cut==std::string::npos?c.size()-(1u<<20):cut+1);}
+    }
+    std::streambuf *next_;
+};
 class LiveInput {
     gdl::Platform &platform;
     bool use_49way;
@@ -654,6 +699,7 @@ class LiveInput {
         }
         if(!network)intercept_joins(pads);
         inject(pads);
+        debug_history::note_inputs(pads);
         if(network) {
             const auto absolute_tick=gdl::net::tick_for_cycle(cycles);
             auto origin=network_origin_.load(std::memory_order_acquire);
@@ -690,6 +736,7 @@ class LiveInput {
         next.console_saves=settings.console_saves&&!network;
         next.health_gold=network?0.0f:settings.health_gold_cost;
         next.boss_pace=network?0u:gdl::boss_pace::mode_of(settings.boss_pace);   // peers keep the arcade table
+        next.game_rate=network?0u:gdl::game_rate::mode_of(settings.game_rate);   // peers keep the arcade cadence
         return next;
     }
     // Start Game and Add Health (docs/pc_front_end.md): the presses a player
@@ -946,7 +993,7 @@ public:
         }
         const bool unlock_characters=input.unlock_characters; // kept through the fast-boot input below
         const uint8_t code_characters=input.code_characters;
-        g_console_style={input.free_play,input.continue_countdown,input.console_saves,input.health_gold,input.boss_pace};
+        g_console_style={input.free_play,input.continue_countdown,input.console_saves,input.health_gold,input.boss_pace,input.game_rate};
         if(g_fast_boot.load(std::memory_order_relaxed)&&!platform.multiplayer_active()) {
             // Use the arcade's own skip input, never coin/start or guest RAM writes.
             // Read the state on this thread so the button releases before gameplay.
@@ -981,6 +1028,93 @@ uint64_t number(const std::string &s) {if(s.empty()||s.front()=='-')throw std::r
 unsigned bounded(const std::string &s,unsigned limit) {auto v=number(s);if(v>limit)throw std::runtime_error("value outside supported bounds: "+s);return (unsigned)v;}
 // Options that select a bounded or instrumented diagnostic run. When none of
 // them is given (or --play is), the executable starts the game for playing.
+// Debug save states (docs/debug_save_states.md): F6 in the game fills a new folder with state.gdlstate (the whole
+// machine, --load-state restores it), scene.snap (824-byte header + RAM: tools/edge_review, gdl_scene_render),
+// info.txt (what the game was doing), screen.ppm (the picture shown, written by the platform), and copies of
+// gdl.log and gdl_settings.ini. The root's index.txt lists every save.
+static void write_debug_state(gdl::Machine &machine,const std::filesystem::path &dir,const std::filesystem::path &log,
+                              const std::string &settings_path,const std::string &origin) {
+    gdl::write_file_atomically((dir/"state.gdlstate").string(),gdl::net::compress_checkpoint(machine.save_network_state()));
+    std::vector<uint8_t> snap(824,0);snap.insert(snap.end(),machine.ram.begin(),machine.ram.end());
+    gdl::write_file_atomically((dir/"scene.snap").string(),snap);
+    const auto hex=[](uint64_t v){std::ostringstream s;s<<"0x"<<std::hex<<std::uppercase<<v;return s.str();};
+    const uint32_t level=guest_word(machine,0x8021CBE8u),in_game=guest_word(machine,0x8021CC44u)&0xFu;
+    std::ostringstream info;
+    info<<"GDL debug save state\n"
+        <<"folder: "<<gdl::import::path_text(dir.filename())<<"\n"
+        <<"build: "<<__DATE__<<" "<<__TIME__<<"\n"
+        <<"origin: "<<origin<<"\n"
+        <<"game_time_s: "<<double(machine.ctx.cycles)/250e6<<"\n"
+        <<"cycles: "<<machine.ctx.cycles<<"\ninstructions: "<<machine.ctx.instructions<<"\n"
+        <<"pc: "<<hex(machine.ctx.pc)<<"\n"
+        <<"game_state(0x8021CC00): "<<hex(guest_word(machine,0x8021CC00u))<<"\n"
+        <<"attract_state(0x8020170C): "<<hex(guest_word(machine,kAttractStateAddress))<<"\n"
+        <<"level(0x8021CBE8): "<<hex(level)<<" realm "<<(level>>8)<<"\n"
+        <<"level2(0x8021CE90): "<<hex(guest_word(machine,0x8021CE90u))<<"\n"
+        <<"atr_world(0x80155618): "<<hex(guest_word(machine,gdl::AttractDirector::kAtrWorld))<<"\n"
+        <<"players_in_game(0x8021CC44): "<<hex(in_game)<<"\n"
+        <<"host_status: "<<hex(game_status(machine,false))<<"\n";
+    for(unsigned p=0;p<4;++p) {
+        const uint32_t base=0x8021E3F0u+p*0x964u;uint32_t bits=guest_word(machine,base+0x758u);float health;std::memcpy(&health,&bits,4);
+        info<<"player"<<p+1<<": "<<(((in_game>>p)&1u)?"in":"out")<<" class "<<(guest_word(machine,base+0x08u)&0xFFu)
+            <<" state "<<guest_word(machine,base+0xC8u)<<" health "<<health<<" record "<<hex(base)<<"\n";
+    }
+    info<<"\nLoad: GauntletDL.exe --load-state \""<<gdl::import::path_text(dir)<<"\" (add --headless for an unseen run;\n"
+        <<"GDL_DEBUG_STATE_RUN=SECONDS runs that long, presses F6 itself and quits).\n";
+    const std::string text=info.str();
+    gdl::write_file_atomically((dir/"info.txt").string(),std::vector<uint8_t>(text.begin(),text.end()));
+    std::error_code ec;
+    if(!log.empty()&&std::filesystem::exists(log,ec))std::filesystem::copy_file(log,dir/"gdl.log",std::filesystem::copy_options::overwrite_existing,ec);
+    ec.clear();
+    if(!settings_path.empty())std::filesystem::copy_file(std::filesystem::u8path(settings_path),dir/"gdl_settings.ini",std::filesystem::copy_options::overwrite_existing,ec);
+    std::ofstream index(dir.parent_path()/"index.txt",std::ios::app);
+    index<<gdl::import::path_text(dir.filename())<<"  t="<<double(machine.ctx.cycles)/250e6<<"s  level "<<hex(level)<<"  players "<<hex(in_game)<<"  "<<origin<<"\n";
+}
+// The history half of an F6 save: rewind checkpoints, input changes, console output, command line and environment.
+static void write_debug_history(gdl::Machine &machine,const std::filesystem::path &dir,int argc,char **argv,const gdl::PcSettings *settings) {
+    const uint64_t now=machine.ctx.cycles;
+    std::vector<debug_history::Rewind> rewinds;std::deque<debug_history::InputChange> inputs;std::string console;
+    {std::lock_guard<std::mutex> lock(debug_history::mutex);rewinds.assign(debug_history::rewinds.begin(),debug_history::rewinds.end());inputs=debug_history::inputs;console=debug_history::console;}
+    std::ostringstream index;
+    if(!rewinds.empty())std::filesystem::create_directories(dir/"rewind");
+    for(const auto &r:rewinds) {
+        if(r.cycles>now||now-r.cycles<2ull*250000000ull)continue;   // newer than the save (another timeline) or the same moment
+        const int back=int((now-r.cycles+125000000ull)/250000000ull);
+        const auto name="minus-"+std::string(back<10?"0":"")+std::to_string(back)+"s.gdlstate";
+        gdl::write_file_atomically((dir/"rewind"/name).string(),gdl::net::compress_checkpoint(r.raw));
+        index<<name<<"  game_time_s "<<double(r.cycles)/250e6<<"\n";
+    }
+    if(!rewinds.empty()){const auto t=index.str();gdl::write_file_atomically((dir/"rewind"/"index.txt").string(),std::vector<uint8_t>(t.begin(),t.end()));}
+    std::ostringstream in;
+    in<<"# Pad changes the game read, last 120 s of game time (runtime/input_state.h PadButton bits:\n"
+      <<"# Up=1 Down=2 Left=4 Right=8 Attack=16 Magic=32 Turbo=64 Start=128 Coin=256). x/y: stick -32768..32767.\n"
+      <<"# game_time_s  seconds_before_F6  player  buttons  names  x  y\n";
+    static const char *const names[]={"Up","Down","Left","Right","Attack","Magic","Turbo","Start","Coin"};
+    for(const auto &c:inputs) {
+        std::string held;for(unsigned b=0;b<9;++b)if(c.buttons&(1u<<b)){if(!held.empty())held+='+';held+=names[b];}
+        in<<std::fixed<<std::setprecision(3)<<double(c.cycles)/250e6<<"  -"<<double(now-std::min(now,c.cycles))/250e6<<"  p"<<c.port+1
+          <<"  0x"<<std::hex<<c.buttons<<std::dec<<"  "<<(held.empty()?"-":held)<<"  "<<c.x<<"  "<<c.y<<"\n";
+    }
+    const auto it=in.str();gdl::write_file_atomically((dir/"inputs.txt").string(),std::vector<uint8_t>(it.begin(),it.end()));
+    gdl::write_file_atomically((dir/"console.log").string(),std::vector<uint8_t>(console.begin(),console.end()));
+    std::ostringstream env;
+    env<<"command line:";for(int i=0;i<argc;++i)env<<" \""<<argv[i]<<"\"";
+    std::error_code ec;env<<"\ncwd: "<<gdl::import::path_text(std::filesystem::current_path(ec))<<"\nenvironment (GDL_*, RECOMPLAUNCHER_*, SDL_*):\n";
+#ifdef _WIN32
+    char **vars=_environ;
+#else
+    extern char **environ;char **vars=environ;
+#endif
+    for(char **v=vars;v&&*v;++v){const std::string e=*v;if(e.rfind("GDL_",0)==0||e.rfind("RECOMPLAUNCHER",0)==0||e.rfind("SDL_",0)==0)env<<"  "<<e<<"\n";}
+    const auto et=env.str();gdl::write_file_atomically((dir/"env.txt").string(),std::vector<uint8_t>(et.begin(),et.end()));
+    if(settings)try{settings->save((dir/"settings_effective.ini").string());}catch(const std::exception &e){std::cerr<<"Debug state: settings not written: "<<e.what()<<'\n';}
+}
+static std::filesystem::path debug_state_file(const std::string &path) {
+    auto p=std::filesystem::u8path(path);
+    if(std::filesystem::is_directory(p))p/="state.gdlstate";
+    return p;
+}
+
 bool diagnostic_option(const std::string &arg) {
     static const char *const names[]={"--help","-h","--elf","--entry","--ram-image","--cpu-state","--nile-state","--uart-state",
         "--native-boot","--elf-from-disk","--dcs-rom","--steps","--cycle-budget","--trace","--trace-events","--trace-registers",
@@ -1375,6 +1509,7 @@ void help() {
       <<"  --trace-events PATH    MMIO/exception trace without every instruction row\n"
       <<"  --trace-registers      Add full GPR/HI/LO/FCR31/Count R rows to the selected trace\n"
       <<"  --snapshot PATH        Save CPU registers and full RAM after stop\n"
+      <<"  --load-state PATH      Start from a debug save state (F6 in the game; a folder or its state.gdlstate)\n"
       <<"  --stop-before-pc ADDR  Stop before the first exact PC match (diagnostic checkpoint)\n"
       <<"  --diagnostic-clock     Approximate one CPU cycle per instruction; NOT accuracy validation\n"
       <<"  --mame-interpreter-costs  Pinned 0.289 -nodrc instruction costs; device scheduler parity unverified\n"
@@ -1551,8 +1686,12 @@ int main(int argc,char **argv) {
         const char *const castle_env=std::getenv("GDL_PREPARE_CASTLE_CACHE");
         const bool castle_background=castle_env&&std::string(castle_env)=="background";
         // These runs take the player's launch path also with --headless (no window is created at all).
-        const bool player_headless=boot_probe||castle_env!=nullptr;
-        const auto diagnostic=[&](const std::string &arg){return diagnostic_option(arg)&&!(player_headless&&arg=="--headless");};
+        // --load-state (a debug save state, docs/debug_save_states.md) is a player launch also with --headless.
+        const bool load_state_arg=[&]{for(int i=1;i<argc;++i)if(std::string(argv[i])=="--load-state")return true;return false;}();
+        const bool player_headless=boot_probe||castle_env!=nullptr||load_state_arg||std::getenv("GDL_DEBUG_STATE_RUN")!=nullptr;
+        // A debug state (--load-state) may also be driven by a scripted pad: the bug reproduction harness.
+        const auto diagnostic=[&](const std::string &arg){return diagnostic_option(arg)&&!(player_headless&&arg=="--headless")&&
+            !(load_state_arg&&(arg=="--virtual-pad-script"||arg=="--input-without-focus"||arg=="--virtual-pads"));};
         // Play mode: explicit --play, or no diagnostic option at all.
         bool play=true,settings_given=false;
         for(int i=1;i<argc;i++){const std::string arg=argv[i];if(arg=="--play"){play=true;break;}if(diagnostic(arg))play=false;}
@@ -1585,6 +1724,9 @@ int main(int argc,char **argv) {
             }
         }
 #endif
+        // F6 debug saves carry the recent console output (also where no log file is written).
+        static ConsoleRing console_ring_out(std::cout.rdbuf()),console_ring_err(std::cerr.rdbuf());
+        std::cout.rdbuf(&console_ring_out);std::cerr.rdbuf(&console_ring_err);
         std::string settings_path=(settings_root/"gdl_settings.ini").string();
         for(int i=1;i<argc;i++)if(std::string(argv[i])=="--settings") {if(i+1>=argc)throw std::runtime_error("missing settings path");settings_path=argv[++i];settings_given=true;}
         if(settings_root.empty()&&play&&!settings_given&&!std::filesystem::exists(settings_path)) {
@@ -1616,6 +1758,7 @@ int main(int argc,char **argv) {
         gdl::RunOptions options;uint32_t entry_override=0;bool override_entry=false,window=false,settings_menu=false;
         bool steps_given=false,dcs_given=false,input_without_focus=false,headless=false,title_screen=false,autodetect_quality=false,generate_previews=false;
         // First-run import (runtime/import, docs/pc_front_end.md "First-run import").
+        std::string load_state;   // --load-state FOLDER|FILE: start from a debug save state (F6)
         std::string data_dir,import_roms,import_disk,virtual_pad_styles;bool import_copy=false,import_screen=false,disk_given=false,rom_zip_given=false;std::string ui_capture;unsigned menu_render_frames=0;std::string virtual_pad_script,live_input_audit;
         bool implicit_play=play;
         for(int i=1;i<argc;i++)if(diagnostic(argv[i]))implicit_play=false;
@@ -1661,6 +1804,7 @@ int main(int argc,char **argv) {
             else if(arg=="--trace-events"){options.trace_path=value();options.trace_instructions=false;}
             else if(arg=="--trace-registers")options.trace_registers=true;
             else if(arg=="--snapshot")snapshot=value();
+            else if(arg=="--load-state")load_state=value();
             else if(arg=="--stop-before-pc"){auto v=number(value());if(v>UINT32_MAX||(v&3))throw std::runtime_error("breakpoint requires an aligned 32-bit PC");options.stop_before_pc=v;}
             else if(arg=="--stop-before-pc-after-cycle")stop_pc_after_cycle=number(value());
             else if(arg=="--diagnostic-clock")options.diagnostic_clock=true;
@@ -1966,16 +2110,26 @@ int main(int argc,char **argv) {
         }
         // Play mode checks the user's files before a window opens, so a missing
         // or wrong file gives one clear message instead of a half-started game.
-        std::vector<uint8_t> elf_file,verified_sound_rom;
+        // For window runs (where the window stays hidden until the first frame, or
+        // until checks finish), file verification and boot-checkpoint preloading run
+        // on a worker thread in parallel with SDL/Platform initialization below.
+        std::vector<uint8_t> elf_file,verified_sound_rom,preloaded_boot_rom;
+        std::string preloaded_boot_rom_error;
 #ifndef GDL_HAVE_IMPORT
         const bool need_import=false;
 #endif
         if(prepare_castle&&(!settings.skip_boot||need_import||std::getenv("GDL_NO_FAST_BOOT")))return 0;
-        if(play&&!settings_menu&&!need_import) {
+        const bool async_boot_prep=
+#ifdef GDL_HAS_SDL
+            window&&play&&!settings_menu&&!need_import&&!generate_previews;
+#else
+            false;
+#endif
+        if(play&&!settings_menu&&!need_import&&!async_boot_prep) {
             if(elf_from_disk)elf_file=gdl::verify_and_read_game_executable(disk);
-            if(!rom_zip.empty())verified_sound_rom=gdl::verify_and_read_sound_rom(rom_zip);
+            if(!rom_zip.empty())gdl::verify_and_read_rom_set(rom_zip,verified_sound_rom,preloaded_boot_rom,preloaded_boot_rom_error);
         }
-        phase("game_files_verified");
+        if(!async_boot_prep)phase("game_files_verified");
 #ifdef GDL_HAS_SDL
         {
             gdl::PcMenuHostInfo about;
@@ -2031,10 +2185,81 @@ int main(int argc,char **argv) {
 #ifdef _WIN32
         if(streamline_always)gdl::gpu::install_device_provider_early(); // idempotent: the scene source may have done it
         // The D3D12 device is made on a worker while SDL starts and the window opens (the provider is final here).
-        if(streamline_always&&gdl::gpu::prewarm_shared_context&&!(std::getenv("GDL_PRESENTER")&&std::string(std::getenv("GDL_PRESENTER"))=="sdl"))
+        if(window&&!settings_menu&&!headless&&gdl::gpu::prewarm_shared_context&&!(std::getenv("GDL_PRESENTER")&&std::string(std::getenv("GDL_PRESENTER"))=="sdl"))
             gdl::gpu::prewarm_shared_context();
 #endif
         apply_audio_boost(settings);
+        const bool reveal_on_first_frame=window&&(!headless||player_headless)&&implicit_play&&native_boot&&settings.skip_boot&&!settings_menu&&!need_import&&input_replay.empty()&&!std::getenv("GDL_NO_FAST_BOOT");
+        // Overlap game-file verification, single-pass ROM archive extraction, boot-checkpoint
+        // lookup/decompression, and title-theme decoding with Platform/SDL initialization (~300 ms).
+        struct BootPrepResult {
+            std::vector<uint8_t> elf_file,sound_rom,boot_rom,checkpoint_bytes;
+            std::string boot_rom_error;
+            gdl::CastleBootCache castle_cache;
+            std::vector<gdl::CastleBootCache> flyover_caches;
+            std::filesystem::path flyover_done_file,flyover_last_file;
+            bool castle_configured=false;
+            int flyover_realm=-1;
+            std::exception_ptr error;
+        };
+        std::future<BootPrepResult> boot_prep;
+        struct BootPrepGuard {
+            std::future<BootPrepResult> &f;
+            ~BootPrepGuard(){if(f.valid())f.wait();}
+        } boot_prep_guard{boot_prep};
+        if(async_boot_prep) {
+            const bool preload_castle=reveal_on_first_frame&&play_saves.active()&&!explicit_persistence&&mod_pack.empty()&&
+                !rtc_given&&rtc_state.empty()&&pic_serial.empty()&&!override_entry&&elf_from_disk&&!prepare_castle;
+            const auto exe_path=executable_path(argc?argv[0]:nullptr);
+            const auto profile=preload_castle?castle_profile(rtc_seed):std::string();
+            boot_prep=std::async(std::launch::async,[elf_from_disk,disk,rom_zip,preload_castle,save_dir,exe_path,profile]{
+                BootPrepResult r;
+                try {
+                    if(elf_from_disk)r.elf_file=gdl::verify_and_read_game_executable(disk);
+                    if(!rom_zip.empty())gdl::verify_and_read_rom_set(rom_zip,r.sound_rom,r.boot_rom,r.boot_rom_error);
+                } catch(...) {
+                    r.error=std::current_exception();
+                    return r;
+                }
+                if(preload_castle) {
+                    try {
+                        r.castle_cache.configure(save_dir,exe_path,disk,rom_zip,profile);
+                        r.castle_configured=true;
+                        for(int i=0;i<int(gdl::AttractDirector::kRealmCount);++i) {
+                            auto c=r.castle_cache;c.file=std::filesystem::u8path(save_dir)/("flyover-boot-"+std::to_string(i)+".cache");
+                            r.flyover_caches.push_back(std::move(c));
+                        }
+                        r.flyover_done_file=std::filesystem::u8path(save_dir)/"flyover-boot.done";
+                        r.flyover_last_file=std::filesystem::u8path(save_dir)/"flyover-boot.last";
+                        if(!std::getenv("GDL_NO_FLYOVER_BOOT")) {
+                            std::vector<int> ready;
+                            for(int i=0;i<int(r.flyover_caches.size());++i)if(r.flyover_caches[size_t(i)].stored_key()==r.castle_cache.key)ready.push_back(i);
+                            int last=-1;{std::ifstream in(r.flyover_last_file);in>>last;}
+                            if(ready.size()>1)ready.erase(std::remove(ready.begin(),ready.end(),last),ready.end());
+                            std::shuffle(ready.begin(),ready.end(),std::mt19937{std::random_device{}()^uint32_t(std::chrono::system_clock::now().time_since_epoch().count())});
+                            for(const int i:ready) {
+                                try {
+                                    auto packed=r.flyover_caches[size_t(i)].load();
+                                    if(packed.empty())continue;
+                                    r.checkpoint_bytes=gdl::net::decompress_checkpoint(packed);r.flyover_realm=i;break;
+                                } catch(const std::exception &e){std::cerr<<"Fly-over checkpoint "<<i<<" skipped: "<<e.what()<<'\n';r.checkpoint_bytes.clear();}
+                            }
+                        }
+                        if(r.checkpoint_bytes.empty())r.checkpoint_bytes=r.castle_cache.load();
+                    } catch(const std::exception &e){std::cerr<<"Castle cache unavailable: "<<e.what()<<'\n';r.castle_configured=false;r.checkpoint_bytes.clear();}
+                }
+                return r;
+            });
+        }
+        // Title theme (runtime/title_theme.h): start reading/decoding early in parallel with Platform init.
+        std::future<std::vector<int16_t>> title_theme;
+        if(window&&!settings_menu&&!need_import&&(implicit_play||title_screen)&&native_boot&&input_replay.empty()&&!prepare_castle&&!std::getenv("GDL_NO_TITLE_THEME"))
+            title_theme=std::async(std::launch::async,[disk]{
+                std::vector<int16_t> theme;
+                try{if(!gdl::title_theme_read(disk,theme))theme.clear();}
+                catch(const std::exception &e){std::cerr<<"Title theme unavailable: "<<e.what()<<'\n';theme.clear();}
+                return theme;
+            });
         std::unique_ptr<gdl::Platform> platform;
         // "Apply & save" writes only what the user changed in the menu. The
         // session may run with command-line overrides (--width, --volume, ...);
@@ -2066,7 +2291,6 @@ int main(int argc,char **argv) {
         // must never write the player's settings file (no save callback; the menu
         // then reports that settings cannot be saved in this session).
         const bool may_save_settings=!(headless&&!settings_given);
-        const bool reveal_on_first_frame=window&&(!headless||player_headless)&&implicit_play&&native_boot&&settings.skip_boot&&!settings_menu&&!need_import&&input_replay.empty()&&!std::getenv("GDL_NO_FAST_BOOT");
         if(window)platform=std::make_unique<gdl::Platform>(settings,
             !may_save_settings?gdl::Platform::SaveSettings{}:gdl::Platform::SaveSettings([settings_path,outputs,menu_save](const gdl::PcSettings &next){
                 const auto merged=gdl::merge_menu_changes(menu_save->file,menu_save->session,next);
@@ -2074,6 +2298,32 @@ int main(int argc,char **argv) {
                 menu_save->file=merged;menu_save->session=next;
             }),settings_menu,reveal_on_first_frame);
         phase("platform_created");
+        if(platform) {   // F6 debug save states (docs/debug_save_states.md)
+            std::filesystem::path root;
+            if(auto env=gdl::env_path("GDL_DEBUG_STATE_DIR");!env.empty())root=std::move(env);
+            else if(!data_root.empty())root=data_root/"debug-states";
+            else if(!save_dir.empty())root=std::filesystem::u8path(save_dir).parent_path()/"debug-states";
+            else root=std::filesystem::current_path()/"debug-states";
+            platform->set_debug_state_root(gdl::import::path_text(std::filesystem::absolute(root).lexically_normal()));
+        }
+        // F6 rewind checkpoints (GDL_DEBUG_REWIND=0 turns them off): one every 10 s of game time in play.
+        const bool debug_rewind_on=platform&&[]{const char *v=std::getenv("GDL_DEBUG_REWIND");return !(v&&v[0]=='0');}();
+        uint64_t debug_rewind_next=0;
+        uint64_t debug_run_end=0;bool debug_run_pressed=false;   // GDL_DEBUG_STATE_RUN=SECONDS (with --load-state)
+        BootPrepResult preloaded_boot;
+        if(boot_prep.valid()) {
+            preloaded_boot=boot_prep.get();
+            if(preloaded_boot.error)std::rethrow_exception(preloaded_boot.error);
+            elf_file=std::move(preloaded_boot.elf_file);
+            verified_sound_rom=std::move(preloaded_boot.sound_rom);
+            preloaded_boot_rom=std::move(preloaded_boot.boot_rom);
+            preloaded_boot_rom_error=std::move(preloaded_boot.boot_rom_error);
+            auto about=gdl::pc_menu_host_info();
+            if(!elf_file.empty())about.disk_status="found; game program /CODE/vmunix verified (DL 2.52)";
+            if(!verified_sound_rom.empty())about.rom_status="found; sound ROM vegassio.bin verified";
+            gdl::set_pc_menu_host_info(std::move(about));
+            phase("game_files_verified");
+        }
         // A party's seat table (docs/save_game.md): every hero of the party at its player slot, on every PC alike.
         if(platform)platform->set_multiplayer_seat_sink([](const std::vector<uint8_t> &table){
             if(gdl::profile_play::apply_table(table))std::cout<<"Party: the heroes of every player slot are set"<<std::endl;});
@@ -2162,17 +2412,25 @@ int main(int argc,char **argv) {
         gdl::Machine machine;
         machine.output_paths=outputs;
         uint32_t entry=0;
-        if(elf_from_disk) {
-            if(elf_file.empty())elf_file=gdl::read_game_executable_from_disk(disk);
-            entry=gdl::load_elf_image(machine,elf_file,disk+":/CODE/vmunix");
-            std::cout<<"Loaded game executable /CODE/vmunix ("<<elf_file.size()<<" bytes) from the disk image\n";
-        } else {
-            entry=machine.load_elf(elf);
-            if(native_boot){std::ifstream in(elf,std::ios::binary);elf_file.assign(std::istreambuf_iterator<char>(in),{});}
-        }
-        if(native_boot) {
-            gdl::native_boot_cpu_and_ram(machine,elf_file);entry=machine.ctx.pc;
-            std::cout<<"Native boot: boot ROM hand-off RAM words and CPU registers built from source constants; no launch capture used\n";
+        const bool skip_initial_native_boot=
+#ifdef GDL_HAS_SDL
+            !preloaded_boot.checkpoint_bytes.empty()&&native_boot&&elf_from_disk&&ram_image.empty()&&cpu_state.empty()&&uart_state.empty()&&nile_state.empty()&&!override_entry;
+#else
+            false;
+#endif
+        if(!skip_initial_native_boot) {
+            if(elf_from_disk) {
+                if(elf_file.empty())elf_file=gdl::read_game_executable_from_disk(disk);
+                entry=gdl::load_elf_image(machine,elf_file,disk+":/CODE/vmunix");
+                std::cout<<"Loaded game executable /CODE/vmunix ("<<elf_file.size()<<" bytes) from the disk image\n";
+            } else {
+                entry=machine.load_elf(elf);
+                if(native_boot){std::ifstream in(elf,std::ios::binary);elf_file.assign(std::istreambuf_iterator<char>(in),{});}
+            }
+            if(native_boot) {
+                gdl::native_boot_cpu_and_ram(machine,elf_file);entry=machine.ctx.pc;
+                std::cout<<"Native boot: boot ROM hand-off RAM words and CPU registers built from source constants; no launch capture used\n";
+            }
         }
         if(!ram_image.empty()){machine.load_ram_image(ram_image);std::cout<<"Imported reference RAM: "<<ram_image<<"\n";}
         if(!cpu_state.empty()){auto fields=machine.load_cpu_state(cpu_state);entry=machine.ctx.pc;std::cout<<"Imported "<<fields<<" CPU fields; omitted registers retain initial values, TLB/device state not included\n";}
@@ -2183,7 +2441,11 @@ int main(int argc,char **argv) {
         if(!rom_zip.empty()) {
             // The operator SELFTEST screen prints the EPROM version. Without the
             // image that read stops the game, so say clearly when it is missing.
-            try{std::cout<<gdl::attach_boot_rom_from_zip(rom_zip)<<"\n";}
+            try{
+                if(!preloaded_boot_rom.empty())std::cout<<gdl::attach_boot_rom_bytes(preloaded_boot_rom,rom_zip)<<"\n";
+                else if(!preloaded_boot_rom_error.empty())throw std::runtime_error(preloaded_boot_rom_error);
+                else std::cout<<gdl::attach_boot_rom_from_zip(rom_zip)<<"\n";
+            }
             catch(const std::exception &error){std::cerr<<"WARNING: boot EPROM not attached; the operator test screen will stop the game: "<<error.what()<<"\n";}
         }
         if(!pic_serial.empty()){machine.load_pic_serial_image(pic_serial);std::cout<<"Imported PIC2 serial image: "<<pic_serial<<"\n";}
@@ -2195,7 +2457,7 @@ int main(int argc,char **argv) {
         if(play_saves.active()){play_saves.last_cmos=machine.nvram_file_bytes;play_saves.last_pic=machine.pic_nvram_file_bytes;}
         if(!uart_state.empty()){machine.load_uart_state(uart_state);std::cout<<"Imported captured idle NS16550 state: "<<uart_state<<"; active UART timer state is not part of this import\n";}
         if(!nile_state.empty()) {machine.load_nile_state(nile_state);std::cout<<"Imported partial Nile registers/timers/IRQs; remaining board state is not a full snapshot\n";}
-        if(native_boot) {gdl::native_boot_devices(machine);std::cout<<"Native boot: serial port and Nile registers, timers and pending watchdog interrupt set from source constants\n";}
+        if(native_boot&&!skip_initial_native_boot) {gdl::native_boot_devices(machine);std::cout<<"Native boot: serial port and Nile registers, timers and pending watchdog interrupt set from source constants\n";}
         if(!gdl_hardware_set_render_options(settings.render_workers,settings.arcade_anisotropy()))throw std::runtime_error(gdl_hardware_last_error());
         std::unique_ptr<AudioRoute> audio;
         bool have_audio_sink=!audio_capture.empty();
@@ -2274,6 +2536,8 @@ int main(int argc,char **argv) {
         bool castle_configured=false; // this launch can use a castle checkpoint (refreshed after the session)
         bool capture_castle=false;
         bool resumed_castle=false;
+        bool debug_loaded=false;          // --load-state restored a debug save state
+        std::string debug_state_pending;  // F6: the folder the simulation fills next
         bool prepared_castle=false;
         bool flyover_boot=false; // a player's launch restored a random fly-over checkpoint
         // Fly-over boot checkpoints (2026-11-29): one per attract realm, taken in black at the moment its fly-over would
@@ -2293,31 +2557,50 @@ int main(int argc,char **argv) {
         if(reveal_on_first_frame&&play_saves.active()&&!explicit_persistence&&mod_pack.empty()&&
            !rtc_given&&rtc_state.empty()&&pic_serial.empty()&&!override_entry&&elf_from_disk) {
             try {
-                castle_cache.configure(save_dir,executable_path(argv[0]),disk,rom_zip,castle_profile(rtc_seed));
-                capture_castle=true;castle_configured=true;
-                for(int i=0;i<int(gdl::AttractDirector::kRealmCount);++i) {
-                    auto c=castle_cache;c.file=std::filesystem::u8path(save_dir)/("flyover-boot-"+std::to_string(i)+".cache");flyover_caches.push_back(std::move(c));
-                }
-                flyover_done_file=std::filesystem::u8path(save_dir)/"flyover-boot.done";flyover_last_file=std::filesystem::u8path(save_dir)/"flyover-boot.last";
-                phase("castle_key");
                 std::vector<uint8_t> bytes;int flyover_realm=-1;
-                // A launch: a random ready fly-over first (the castle checkpoint is the fallback).
-                if(!prepare_castle&&!std::getenv("GDL_NO_FLYOVER_BOOT")) {
-                    std::vector<int> ready;
-                    for(int i=0;i<int(flyover_caches.size());++i)if(flyover_caches[size_t(i)].stored_key()==castle_cache.key)ready.push_back(i);
-                    int last=-1;{std::ifstream in(flyover_last_file);in>>last;}
-                    if(ready.size()>1)ready.erase(std::remove(ready.begin(),ready.end(),last),ready.end());
-                    std::shuffle(ready.begin(),ready.end(),std::mt19937{std::random_device{}()^uint32_t(std::chrono::system_clock::now().time_since_epoch().count())});
-                    for(const int i:ready) {
-                        try {
-                            auto packed=flyover_caches[size_t(i)].load();
-                            if(packed.empty())continue;
-                            bytes=gdl::net::decompress_checkpoint(packed);flyover_realm=i;break;
-                        } catch(const std::exception &e){std::cerr<<"Fly-over checkpoint "<<i<<" skipped: "<<e.what()<<'\n';bytes.clear();}
+                if(!load_state.empty()) {
+                    const auto file=debug_state_file(load_state);
+                    std::ifstream in(file,std::ios::binary);
+                    if(!in)throw std::runtime_error("cannot read debug state "+gdl::import::path_text(file));
+                    const std::vector<uint8_t> packed((std::istreambuf_iterator<char>(in)),std::istreambuf_iterator<char>());
+                    bytes=gdl::net::decompress_checkpoint(packed);debug_loaded=true;
+                    // A debug state's saves are not this PC's: none are written over it (as after a party).
+                    g_online_saves_held.store(true);
+                    std::cout<<"Debug state: loading "<<gdl::import::path_text(file)<<std::endl;
+                } else if(preloaded_boot.castle_configured) {
+                    castle_cache=std::move(preloaded_boot.castle_cache);
+                    flyover_caches=std::move(preloaded_boot.flyover_caches);
+                    flyover_done_file=std::move(preloaded_boot.flyover_done_file);
+                    flyover_last_file=std::move(preloaded_boot.flyover_last_file);
+                    bytes=std::move(preloaded_boot.checkpoint_bytes);
+                    flyover_realm=preloaded_boot.flyover_realm;
+                    capture_castle=true;castle_configured=true;
+                    phase("castle_key");
+                } else {
+                    castle_cache.configure(save_dir,executable_path(argv[0]),disk,rom_zip,castle_profile(rtc_seed));
+                    capture_castle=true;castle_configured=true;
+                    for(int i=0;i<int(gdl::AttractDirector::kRealmCount);++i) {
+                        auto c=castle_cache;c.file=std::filesystem::u8path(save_dir)/("flyover-boot-"+std::to_string(i)+".cache");flyover_caches.push_back(std::move(c));
                     }
-                    if(flyover_realm>=0){std::ofstream out(flyover_last_file,std::ios::trunc);out<<flyover_realm<<'\n';}
+                    flyover_done_file=std::filesystem::u8path(save_dir)/"flyover-boot.done";flyover_last_file=std::filesystem::u8path(save_dir)/"flyover-boot.last";
+                    phase("castle_key");
+                    // A launch: a random ready fly-over first (the castle checkpoint is the fallback).
+                    if(!prepare_castle&&!std::getenv("GDL_NO_FLYOVER_BOOT")) {
+                        std::vector<int> ready;
+                        for(int i=0;i<int(flyover_caches.size());++i)if(flyover_caches[size_t(i)].stored_key()==castle_cache.key)ready.push_back(i);
+                        int last=-1;{std::ifstream in(flyover_last_file);in>>last;}
+                        if(ready.size()>1)ready.erase(std::remove(ready.begin(),ready.end(),last),ready.end());
+                        std::shuffle(ready.begin(),ready.end(),std::mt19937{std::random_device{}()^uint32_t(std::chrono::system_clock::now().time_since_epoch().count())});
+                        for(const int i:ready) {
+                            try {
+                                auto packed=flyover_caches[size_t(i)].load();
+                                if(packed.empty())continue;
+                                bytes=gdl::net::decompress_checkpoint(packed);flyover_realm=i;break;
+                            } catch(const std::exception &e){std::cerr<<"Fly-over checkpoint "<<i<<" skipped: "<<e.what()<<'\n';bytes.clear();}
+                        }
+                    }
+                    if(bytes.empty())bytes=castle_cache.load();
                 }
-                if(bytes.empty())bytes=castle_cache.load();
                 // A background preparer (castle_refresh_spawn) is already booting for these saves: wait for its castle
                 // checkpoint (it goes on to the fly-overs after that) instead of booting a second time beside it.
                 if(bytes.empty()&&!prepare_castle&&gdl::castle_pending_active(castle_cache.file,castle_cache.key)) {
@@ -2340,20 +2623,22 @@ int main(int argc,char **argv) {
                 phase("castle_read");
                 if(!bytes.empty()) {
                     machine.options=options;
-                    machine.load_network_state(bytes);
+                    machine.load_network_state(bytes,/*preserve_on_error=*/false);
                     machine.set_rtc(rtc_seed);
                     entry=machine.ctx.pc;
                     resumed_castle=true;flyover_started=prepare_flyovers;
+                    if(flyover_realm>=0){std::ofstream out(flyover_last_file,std::ios::trunc);out<<flyover_realm<<'\n';}
                     if(!prepare_castle) {
                         platform->set_game_status(game_status(machine,false));
                         if(flyover_realm>=0)flyover_boot=true,std::cout<<"Fast boot: restored fly-over of realm "<<flyover_realm<<" at "<<since_start()<<" ms"<<std::endl;
+                        else if(debug_loaded)std::cout<<"Debug state: restored at "<<since_start()<<" ms; this PC's save files are kept as they were"<<std::endl;
                         else std::cout<<"Fast boot: restored castle gameplay at "<<since_start()<<" ms"<<std::endl;
                     }
                 }
                 capture_castle=!resumed_castle;
                 // A launch without the whole fly-over set for these saves (first start of the set, a crash, a new day):
                 // make it in the background while the player is on the title.
-                if(!prepare_castle&&resumed_castle&&!flyovers_complete()&&!std::getenv("GDL_NO_FLYOVER_BOOT")&&
+                if(!prepare_castle&&resumed_castle&&!debug_loaded&&!flyovers_complete()&&!std::getenv("GDL_NO_FLYOVER_BOOT")&&
                    !std::getenv("GDL_NO_CASTLE_REFRESH")&&!gdl::castle_pending_active(castle_cache.file,castle_cache.key)) {
                     unsigned long child=0;
                     if(gdl::castle_refresh_spawn({},false,0,&child)==0&&child) {
@@ -2361,9 +2646,18 @@ int main(int argc,char **argv) {
                         std::cout<<"Fast boot: the fly-over checkpoints are prepared in the background"<<std::endl;
                     }
                 }
-            } catch(const std::exception& e){std::cerr<<"Castle cache unavailable: "<<e.what()<<'\n';}
+            } catch(const std::exception& e){if(!load_state.empty())throw;std::cerr<<"Castle cache unavailable: "<<e.what()<<'\n';}
+            if(skip_initial_native_boot&&!resumed_castle) {
+                entry=gdl::load_elf_image(machine,elf_file,disk+":/CODE/vmunix");
+                gdl::native_boot_cpu_and_ram(machine,elf_file);entry=machine.ctx.pc;
+                gdl::native_boot_devices(machine);
+            }
         }
 #endif
+        if(const char *run=std::getenv("GDL_DEBUG_STATE_RUN");run&&*run&&platform&&!prepare_castle)
+            debug_run_end=machine.ctx.cycles+uint64_t(std::max(0.05,std::atof(run))*250e6);
+        if(!load_state.empty()&&!debug_loaded)
+            throw std::runtime_error("--load-state needs a player launch (game data, saves and fast boot; no replay, RTC or persistence options)");
         if(prepare_castle&&!capture_castle&&!prepare_flyovers){
             std::cout<<"Castle cache preparation skipped for this launch configuration\n";
             return 0;
@@ -2417,11 +2711,9 @@ int main(int argc,char **argv) {
             std::cout<<"Attract demo: preparing "<<demo_prepare_spec.name<<" (window "<<double(demo_prepare_spec.show_from)/250e6<<".."
                      <<double(demo_prepare_spec.show_to)/250e6<<" s)"<<std::endl;
         }
-        // Title theme (runtime/title_theme.h): the game's own title.s, read from the player's disk image.
-        // Read and decoded on a worker since 2026-12-02 (about 100 ms that held back the first picture); the main
-        // loop hands it to the platform when it is ready (deliver_title_theme).
-        std::future<std::vector<int16_t>> title_theme;
-        if(platform&&(implicit_play||title_screen)&&native_boot&&!replay&&!prepare_castle&&!std::getenv("GDL_NO_TITLE_THEME"))
+        // Title theme (runtime/title_theme.h): started before Platform init above when possible;
+        // start it here if the disk path was chosen during first-run import.
+        if(!title_theme.valid()&&platform&&(implicit_play||title_screen)&&native_boot&&!replay&&!prepare_castle&&!std::getenv("GDL_NO_TITLE_THEME"))
             title_theme=std::async(std::launch::async,[disk]{
                 std::vector<int16_t> theme;
                 try{if(!gdl::title_theme_read(disk,theme))theme.clear();}
@@ -2542,6 +2834,38 @@ int main(int argc,char **argv) {
                     attract_saved.clear();attract_demo_active=false;attract_demo_live.store(false);demo_replay.reset();
                     entry=machine.ctx.pc;network_rebased.store(true);continue;
                 }
+                if(r.kind=="debug_rewind") {
+                    try {
+                        const auto t0=std::chrono::steady_clock::now();
+                        auto raw=machine.save_network_state();const size_t bytes=raw.size();
+                        {
+                            std::lock_guard<std::mutex> lock(debug_history::mutex);   // not held while printing (ConsoleRing takes it)
+                            debug_history::rewinds.push_back({machine.ctx.cycles,std::move(raw)});
+                            while(debug_history::rewinds.size()>4)debug_history::rewinds.pop_front();
+                        }
+                        static bool told=false;
+                        if(!told){told=true;std::cout<<"Debug rewind: checkpoint every 10 s of game time ("<<bytes/1048576<<" MiB, "
+                            <<std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-t0).count()<<" ms)"<<std::endl;}
+                    } catch(const std::exception& e){std::cerr<<"Debug rewind checkpoint skipped: "<<e.what()<<'\n';}
+                    entry=machine.ctx.pc;continue;
+                }
+                if(r.kind=="debug_state") {
+                    const std::filesystem::path dir=std::filesystem::u8path(std::exchange(debug_state_pending,{}));
+                    try {
+                        write_debug_state(machine,dir,(data_root.empty()?gdl::user_data_path():data_root)/"logs"/"gdl.log",settings_path,
+                                          debug_loaded?"replay of "+load_state:"F6 in play");
+                        // The game's own last scanout (original resolution, no HD scene or menus): the window picture
+                        // (screen.ppm) depends on the presenter, this one never does.
+                        write_debug_history(machine,dir,argc,argv,platform?&platform->settings():nullptr);
+                        if(video&&!video->frames.save_last((dir/"frame.ppm").string()))std::cerr<<"Debug state: no game frame yet\n";
+                        std::cout<<"Debug state: saved "<<gdl::import::path_text(dir)<<std::endl;
+                        if(platform)platform->note_debug_state("Debug state saved: "+gdl::import::path_text(dir.filename()));
+                    } catch(const std::exception& e) {
+                        std::cerr<<"Debug state failed: "<<e.what()<<'\n';
+                        if(platform)platform->note_debug_state(std::string("Debug state failed: ")+e.what());
+                    }
+                    entry=machine.ctx.pc;network_rebased.store(true);continue;
+                }
                 if(r.kind=="castle_checkpoint") {
                     try {
                         castle_cache.save(machine.save_network_state());
@@ -2624,7 +2948,7 @@ int main(int argc,char **argv) {
 #ifdef GDL_HAS_SDL
         if(platform){
             input->poll_host();
-            const auto wall_start=std::chrono::steady_clock::now();const uint64_t cycle_start=machine.ctx.cycles;
+            const auto wall_start=std::chrono::steady_clock::now();const uint64_t cycle_start=machine.time_cycles();
             // Diagnostic GDL_PACING_STALL="PERIOD_MS,STALL_MS".
             std::chrono::milliseconds test_stall_period{0},test_stall_length{0};
             if(const char *stall=std::getenv("GDL_PACING_STALL")) {
@@ -2635,10 +2959,10 @@ int main(int argc,char **argv) {
             // The title screen: in a session the player started, or asked for.
             const bool front_end=native_boot&&!replay&&(implicit_play||title_screen);
             const bool log_game_state=front_end||!ui_capture.empty()||!virtual_pad_styles.empty();uint32_t last_game_state=~0u,last_players_in_game=~0u;float last_health[4]={NAN,NAN,NAN,NAN};uint32_t last_player_class[4]={~0u,~0u,~0u,~0u};
-            if(front_end)platform->show_title();
+            if(front_end&&!debug_loaded)platform->show_title();
             // Title attract (runtime/attract_director.h): only the fly-over demos, in random order, dipped
             // through black. The UI thread says when the title owns the attract; GDL_ATTRACT_DIRECTOR=0 turns it off.
-            const bool attract_director_allowed=front_end&&[]{const char *v=std::getenv("GDL_ATTRACT_DIRECTOR");return !(v&&v[0]=='0');}();
+            const bool attract_director_allowed=front_end&&!debug_loaded&&[]{const char *v=std::getenv("GDL_ATTRACT_DIRECTOR");return !(v&&v[0]=='0');}();
             std::atomic<bool> attract_director_on{false};
             // Boot: black from the first frame (the director's curtain is clear until its first poll, which comes after the
             // window's first pictures); the director lifts it with the fade-in, or the title's tick when it never starts.
@@ -2655,13 +2979,25 @@ int main(int argc,char **argv) {
             auto pacing_sleep=std::make_shared<PreciseSleep>();
             machine.host_poll=[&,pacing_sleep,wall_origin=wall_start,cycle_start=uint64_t(cycle_start),fast_boot_armed=false,boot_gate=gdl::AttractBootGate{},fast_boot_start=uint64_t(0),attract_director=[&]{gdl::AttractDirector d;d.trust_next=flyover_boot;return d;}()]() mutable {
                 if(platform->multiplayer_synchronizing())throw gdl::Stop("network_checkpoint","party synchronization",machine.ctx.pc,0);
-                if(network_rebased.exchange(false)) {wall_origin=std::chrono::steady_clock::now();cycle_start=machine.ctx.cycles;pacing_slips=0;}
+                debug_history::now_cycles.store(machine.ctx.cycles,std::memory_order_relaxed);
+                if(auto d=platform->take_debug_state_request();!d.empty()){debug_state_pending=std::move(d);throw gdl::Stop("debug_state","F6 debug save state",machine.ctx.pc,0);}
+                if(debug_rewind_on&&machine.ctx.cycles>=debug_rewind_next&&!platform->multiplayer_active()&&!g_fast_boot.load(std::memory_order_relaxed)) {
+                    debug_rewind_next=machine.ctx.cycles+10ull*250000000ull;
+                    throw gdl::Stop("debug_rewind","debug rewind checkpoint",machine.ctx.pc,0);
+                }
+                if(debug_run_end&&machine.ctx.cycles>=debug_run_end) {
+                    // GDL_DEBUG_STATE_RUN=SECONDS (scripted check): the run presses F6 itself, then quits a second of game time later.
+                    if(!debug_run_pressed){debug_run_pressed=true;debug_run_end=machine.ctx.cycles+250000000ull;
+                        SDL_Event e{};e.type=SDL_EVENT_KEY_DOWN;e.key.scancode=SDL_SCANCODE_F6;e.key.down=true;SDL_PushEvent(&e);}
+                    else return false;
+                }
+                if(network_rebased.exchange(false)) {wall_origin=std::chrono::steady_clock::now();cycle_start=machine.time_cycles();pacing_slips=0;}
                 wall_origin+=input->wait_until_running();
                 if(input->stopped())return false;
                 if(restart_requested.load())return false; // Exit to Menu: board reset (run_with_board_resets)
                 // Pace modeled 250MHz CPU work independently of render/vsync.
                 // Slow simulation retains its work; it never skips guest cycles.
-                const uint64_t elapsed=machine.ctx.cycles-cycle_start;
+                const uint64_t elapsed=machine.time_cycles()-cycle_start;   // board time: the CPU clock multiplier (game_rate.h) does not speed the game up
                 platform->set_simulation_cycles(elapsed);
                 input->guest_cycles.store(elapsed,std::memory_order_relaxed);
                 if(g_fast_boot.load(std::memory_order_relaxed)) {
@@ -2783,6 +3119,19 @@ int main(int argc,char **argv) {
                     if(play&&!attract_demo_active)silence_insert_coins_voice(machine);
                     if(play&&!attract_demo_active)retitle_insert_coins_text(machine);
                     if(play&&!attract_demo_active&&!prepare_castle)console_play_poll(machine,play_saves,platform.get());
+                    {static bool game_rate_ours=false;static const bool game_rate_in_replay=std::getenv("GDL_GAME_RATE_IN_REPLAY")!=nullptr;   // diagnostic: the bot (GDL_AUTOPLAY) runs as a replay
+                       // real 60 pictures a second in a level (runtime/game_rate.h); replays and demos keep 30
+                     gdl::game_rate::apply(machine.ram.data(),machine.ram.size(),play&&!attract_demo_active&&!prepare_castle&&(input_replay.empty()?g_console_style.game_rate!=0:game_rate_in_replay&&gdl::game_rate::mode_of(settings.game_rate)!=0),game_rate_ours);
+                     {const unsigned from=machine.cpu_clock_multiplier(),to=gdl::game_rate::clock_multiplier(game_rate_ours);
+                      if(from!=to){gdl::game_rate::retune_clock(machine.ram.data(),machine.ram.size(),from,to);machine.set_cpu_clock_multiplier(to);}}
+                     gdl::game_rate::log(machine.ram.data(),machine.ram.size());}
+                    {static const bool on=std::getenv("GDL_GAME_RATE_LOG")!=nullptr;static uint64_t c0=0,w0=0,i0[3]={},r0=0,t0=0;static uint32_t v0=0;
+                     uint32_t vbl=0;if(on&&machine.ram.size()>0x21CC98u)std::memcpy(&vbl,machine.ram.data()+0x21CC94u,4);
+                     if(on&&vbl-v0>=300u){const double c=double(machine.ctx.cycles-c0)/100.0;   // percent of guest time
+                        std::fprintf(stderr,"GAME TIME: count-delay %.1f%% swap-wait %.1f%% field-wait %.1f%% idle-runner %.1f%% device-wait %.1f%%, CPU timer %.0f a second, CPU clock x%u\n",
+                          (machine.idle_cycles[0]-i0[0])/c,(machine.idle_cycles[1]-i0[1])/c,(machine.idle_cycles[2]-i0[2])/c,(machine.idle_runner_instructions-r0)/c,(machine.device_wait_cycles-w0)/c,
+                          double(machine.timer_expiries-t0)*60.0/double(vbl-v0),machine.cpu_clock_multiplier());
+                        c0=machine.ctx.cycles;w0=machine.device_wait_cycles;for(int k=0;k<3;++k)i0[k]=machine.idle_cycles[k];r0=machine.idle_runner_instructions;t0=machine.timer_expiries;v0=vbl;}}
                     if(play)gdl::boss_pace::apply(machine.ram.data(),machine.ram.size(),attract_demo_active||prepare_castle?uint8_t(0):g_console_style.boss_pace);   // demos keep the arcade table
                     if(play&&!prepare_castle) {
                         // Named heroes (docs/save_game.md). A party keeps every rule the same on every PC: the time
@@ -3221,7 +3570,7 @@ int main(int argc,char **argv) {
         if(play_saves.active())std::cout<<"Play saves: "<<play_saves.writes<<" periodic writes during the session; writing final state\n";
         // A party's machine state is the host's, not this PC's save (docs/save_game.md): it is never written over it.
         const bool party_state=g_online_saves_held.load();
-        if(party_state)std::cout<<"Play saves: a party ran last; this PC's save files are kept as they were"<<std::endl;
+        if(party_state)std::cout<<"Play saves: a party or a debug state ran last; this PC's save files are kept as they were"<<std::endl;
         if(!disk_overlay.empty()&&!party_state){machine.save_disk_overlay(disk_overlay);std::cout<<"Saved completed disk-sector writes to overlay: "<<disk_overlay<<"\n";}
         if(!save_nvram.empty()&&!party_state){machine.save_nvram_image(save_nvram);std::cout<<"Saved CMOS image: "<<save_nvram<<"\n";}
         if(!save_pic_nvram.empty()&&!party_state){machine.save_pic_nvram_image(save_pic_nvram);std::cout<<"Saved PIC2 NVRAM: "<<save_pic_nvram<<"\n";}

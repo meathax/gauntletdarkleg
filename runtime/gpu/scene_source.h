@@ -33,6 +33,9 @@ bool scene_preview_pause_requested();
 // previews) and this process's local video memory use and budget (0 when DXGI cannot tell). False until the scene source
 // has drawn a frame. Any thread; null pointers are skipped.
 bool scene_source_frame_stats(double* gpu_ms, uint64_t* vram_used, uint64_t* vram_budget);
+// True while changed graphics options are being built into a new renderer on a background thread (the current one keeps
+// drawing until it is swapped in). The options menu says so. Any thread.
+bool scene_source_rebuilding();
 // [title camera] The host's title screen is shown over the running attract sequence (scene_render/title_camera.h): the 3D
 // scene behind it drifts while this is true and the setting GDL_SCENE_TITLE_CAMERA is on; false eases it back (0.5 s).
 // Call every frame from the UI thread; any thread.

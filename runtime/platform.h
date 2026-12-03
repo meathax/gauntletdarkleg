@@ -159,6 +159,11 @@ public:
         std::uint64_t tick,const PadState& local_pad,std::uint16_t *active_players=nullptr);
     // Diagnostic: save the next presented picture (window pixels) as PPM.
     void request_capture(const std::string &path);
+    // Debug save states (docs/debug_save_states.md): F6 in the game makes a new folder under this root, asks
+    // for a picture of the screen into it and raises a request the simulation takes at its next host poll.
+    void set_debug_state_root(const std::string &root);   // before the window runs; empty: F6 does nothing
+    std::string take_debug_state_request();                // simulation thread: the folder to fill, "" none
+    void note_debug_state(const std::string &text);        // any thread: a short pop-up ("Debug state saved")
     // ---- Host screens (runtime/ui): the first-run import and the players screen. Shown above
     // everything (the settings menu stays open underneath); UI thread.
     void show_screen(std::shared_ptr<HostScreen> screen);

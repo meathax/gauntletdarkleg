@@ -230,18 +230,34 @@ bool enabled_irq_pending(const recomp_context *ctx) {
         ((uint32_t(gdl_hardware_irq_lines())&63u)<<10)|(ctx->timer_irq?0x8000u:0u);
     return (status&SR_IE)&&!(status&(SR_EXL|SR_ERL))&&(pending&status&0xff00);
 }
+// CPU to board clock: a CPU cycle is 2/bus_divisor bus ticks (5: the arcade's 250 MHz CPU on its 100 MHz bus).
+// A larger divisor is the emulated CPU clock multiplier (Machine::set_cpu_clock_multiplier, runtime/game_rate.h).
+inline uint64_t bus_ticks_of(const gdl::Machine &m,uint64_t remainder,uint64_t cycles) {
+    const uint64_t d=m.bus_divisor;return d==5?(remainder+cycles*2)/5:(remainder+cycles*2)/d;
+}
+// The most CPU cycles from `remainder` whose bus ticks stay within `quiet`.
+inline uint64_t cycles_within_ticks(const gdl::Machine &m,uint64_t quiet,uint64_t remainder) {
+    return ((quiet+1)*m.bus_divisor-1-remainder)/2;
+}
+// Bus ticks that `maximum` CPU cycles can reach, rounded up.
+inline uint64_t ticks_cap(const gdl::Machine &m,uint64_t maximum) {
+    const uint64_t d=m.bus_divisor;return d==5?ticks_cap(m,maximum):(maximum*2+d-1)/d;
+}
 void advance_bus_cycles(gdl::Machine &m,recomp_context *ctx,uint64_t delta) {
-    const uint64_t bus=ctx->bus_remainder+delta*2;
+    const uint64_t bus=ctx->bus_remainder+delta*2,d=m.bus_divisor;
     uint64_t ticks;
-    if(bus<10) {
+    if(bus<2*d) {
         // Ordinary one/two-cycle retirements need at most one bus tick.
         // Test the already wrapped unsigned value, retaining the original
         // arithmetic for every delta and imported remainder, including wrap.
-        ticks=uint64_t(bus>=5);
-        ctx->bus_remainder=bus-ticks*5;
-    }else {
+        ticks=uint64_t(bus>=d);
+        ctx->bus_remainder=bus-ticks*d;
+    }else if(d==5) {
         ticks=bus/5;
         ctx->bus_remainder=bus%5;
+    }else {
+        ticks=bus/d;
+        ctx->bus_remainder=bus%d;
     }
     if(ticks&&!gdl_hardware_advance_checked(ticks))device_clock_stop(m,ctx,ticks);
     update_irqs(ctx);
@@ -269,10 +285,10 @@ void advance_retired_bus_cycles(gdl::Machine &m,recomp_context *ctx,uint64_t del
     // Only earlier retirements inside a proved quiet interval are combined.
     flush_deferred_bus_cycles(m,ctx);
     advance_bus_cycles(m,ctx,delta);
-    if(!m.bus_clock_deferred||ctx->bus_remainder>=5)return;
+    if(!m.bus_clock_deferred||ctx->bus_remainder>=m.bus_divisor)return;
     constexpr uint64_t maximum=65536;
-    const uint64_t quiet=std::min<uint64_t>(gdl_hardware_quiet_bus_ticks(),(maximum*2+4)/5);
-    m.bus_quiet_cycles=std::min<uint64_t>(maximum,((quiet+1)*5-1-ctx->bus_remainder)/2);
+    const uint64_t quiet=std::min<uint64_t>(gdl_hardware_quiet_bus_ticks(),ticks_cap(m,maximum));
+    m.bus_quiet_cycles=std::min<uint64_t>(maximum,cycles_within_ticks(m,quiet,ctx->bus_remainder));
 }
 
 // Keep the per-instruction quiet path in its caller; the board/event path
@@ -290,7 +306,7 @@ inline void advance_retired_cycles(gdl::Machine &m,recomp_context *ctx,uint64_t 
     // excludes all DMA, IRQ, FIFO, audio and other board event boundaries.
     ctx->cycles+=delta;
     if(ctx->compare_scheduled&&ctx->cycles>=ctx->compare_deadline) {
-        ctx->timer_irq=1;ctx->compare_scheduled=0;
+        ctx->timer_irq=1;++m.timer_expiries;ctx->compare_scheduled=0;
     }
     if(m.bus_clock_deferred&&delta<=m.bus_quiet_cycles) {
         m.bus_quiet_cycles-=delta;m.deferred_bus_cycles+=delta;
@@ -464,6 +480,25 @@ Machine::~Machine() {
     if(trace)std::fclose(trace);
 }
 
+uint64_t Machine::time_cycles() const {
+    if(ctx.cycles<time_cycle_base)return ctx.cycles;   // a state from before the last change was loaded
+    return time_base+(ctx.cycles-time_cycle_base)*5/bus_divisor;
+}
+void Machine::set_cpu_clock_multiplier(unsigned multiplier) {
+    multiplier=std::clamp(multiplier,1u,4u);
+    const uint64_t divisor=5ull*multiplier;
+    if(divisor==bus_divisor)return;
+    // Publish every retired cycle at the old ratio first, then restart the deferred bus credit at the new one.
+    materialize_cpu_clock();
+    flush_deferred_bus_cycles(*this,&ctx);
+    if(ctx.cycles>=time_cycle_base)time_base+=(ctx.cycles-time_cycle_base)*5/bus_divisor;
+    time_cycle_base=ctx.cycles;
+    ctx.bus_remainder=ctx.bus_remainder*divisor/bus_divisor;   // the same fraction of a bus tick
+    if(ctx.bus_remainder>=divisor)ctx.bus_remainder=divisor-1;
+    bus_divisor=divisor;
+    quiet_hooks_armed=false;bus_quiet_cycles=0;
+}
+
 void Machine::materialize_cpu_clock() {
     flush_deferred_bus_cycles(*this,&ctx);
     if(!cp0_clock_deferred)return;
@@ -500,7 +535,10 @@ void Machine::attach_disk(const std::string &path) {
         if(!m.options.diagnostic_clock&&!m.options.mame_interpreter_costs)
             gdl_fail(&m.ctx,"device CPU wait requires an external scheduler or an explicit clock profile",m.ctx.pc,cycles);
         m.trace_event("device_cpu_wait",m.ctx.pc,0,cycles);
-        gdl_advance_cycles(&m.ctx,cycles);
+        // Device waits are board time: a faster emulated CPU spends more of its cycles in them.
+        const uint64_t scaled=uint64_t(cycles)*(m.bus_divisor/5);
+        m.device_wait_cycles+=scaled;
+        gdl_advance_cycles(&m.ctx,scaled);
     },this);
     gdl_hardware_set_reset_callback([](unsigned line,bool asserted,void *opaque){
         auto &m=*static_cast<Machine*>(opaque);
@@ -986,7 +1024,7 @@ bool accept_matrix_fp_span(gdl::Machine &m,recomp_context *ctx,uint32_t pc,unsig
     if(!m.options.native_matrix_fp_spans||span>=4||!m.executing||!m.game_loaded||m.trace||(m.pc_hook&&!m.pc_hook_dispatch_only)||
        !m.options.mame_interpreter_costs||m.options.diagnostic_clock||m.options.mame_drc_hotspots||
        m.pending_hotspot_cycles||ctx->pending_cycles!=1||ctx->in_delay_slot||ctx->previous_was_branch||
-       ctx->bus_remainder>=5||ctx->count_remainder>=2||(ctx->fcr31&(1u<<7)))return false;
+       ctx->bus_remainder>=m.bus_divisor||ctx->count_remainder>=2||(ctx->fcr31&(1u<<7)))return false;
     const uint32_t canonical=matrix_fp_bases[span];const auto *words=matrix_fp_words(span);
     if((pc&~0x20000000u)!=canonical||ctx->pc_bias!=pc-canonical||ctx->pc!=pc||ctx->previous_pc!=pc||
        ctx->previous_instruction!=words[0])return false;
@@ -1002,7 +1040,7 @@ bool accept_matrix_fp_span(gdl::Machine &m,recomp_context *ctx,uint32_t pc,unsig
     // avoids flushing deferred clocks merely to admit a short arithmetic run.
     if(!m.bus_clock_deferred||retired>m.bus_quiet_cycles) {
         const uint64_t quiet=synchronized_quiet_bus_ticks(m,ctx);
-        if((ctx->bus_remainder+retired*2)/5>quiet)return false;
+        if(bus_ticks_of(m,ctx->bus_remainder,retired)>quiet)return false;
     }
 #if GDL_NATIVE_X64_FP_ENVIRONMENT
     const auto host=gdl::host_fp::capture();uint16_t control;
@@ -1039,7 +1077,7 @@ bool accept_arithmetic_prefix(gdl::Machine &m,recomp_context *ctx,uint32_t pc) {
     if(!m.options.native_arithmetic_prefixes||!m.executing||!m.game_loaded||m.trace||(m.pc_hook&&!m.pc_hook_dispatch_only)||
        !m.options.mame_interpreter_costs||m.options.diagnostic_clock||m.options.mame_drc_hotspots||
        m.pending_hotspot_cycles||ctx->pending_cycles!=1||ctx->in_delay_slot||ctx->previous_was_branch||
-       ctx->bus_remainder>=5||ctx->count_remainder>=2)return false;
+       ctx->bus_remainder>=m.bus_divisor||ctx->count_remainder>=2)return false;
     if((pc&~0x20000000u)!=canonical||ctx->pc_bias!=pc-canonical||ctx->pc!=pc||ctx->previous_pc!=pc||
        ctx->previous_instruction!=arithmetic_prefix_words[0]||!idle_code_matches(m,pc,arithmetic_prefix_words))return false;
     // This exact span has only LUI/ORI/MTC1, MUL.S and separately rounded
@@ -1065,7 +1103,7 @@ bool accept_arithmetic_prefix(gdl::Machine &m,recomp_context *ctx,uint32_t pc) {
     if(m.cycle_limit&&(ctx->cycles>=m.cycle_limit||m.cycle_limit-ctx->cycles<=retired))return false;
     if(ctx->compare_scheduled&&(ctx->cycles>=ctx->compare_deadline||ctx->compare_deadline-ctx->cycles<=retired))return false;
     const uint64_t quiet=synchronized_quiet_bus_ticks(m,ctx);
-    return (ctx->bus_remainder+retired*2)/5<=quiet;
+    return bus_ticks_of(m,ctx->bus_remainder,retired)<=quiet;
 }
 
 void publish_arithmetic_prefix(gdl::Machine &m,recomp_context *ctx,uint32_t base,unsigned last_index) {
@@ -1102,8 +1140,8 @@ void fast_forward_count_iterations(gdl::Machine &m,recomp_context *ctx,uint32_t 
     }
     iterations=std::min(iterations,maximum/6);
     if(!iterations)return;
-    const uint64_t quiet=std::min<uint64_t>(synchronized_quiet_bus_ticks(m,ctx),(maximum*2+4)/5);
-    const uint64_t quiet_cycles=((quiet+1)*5-1-ctx->bus_remainder)/2;
+    const uint64_t quiet=std::min<uint64_t>(synchronized_quiet_bus_ticks(m,ctx),ticks_cap(m,maximum));
+    const uint64_t quiet_cycles=cycles_within_ticks(m,quiet,ctx->bus_remainder);
     iterations=std::min(iterations,quiet_cycles/6);
     if(!iterations)return;
 
@@ -1131,7 +1169,7 @@ void fast_forward_count_iterations(gdl::Machine &m,recomp_context *ctx,uint32_t 
     advance_retired_cycles(m,ctx,elapsed);
     ctx->previous_pc=pc+16;ctx->previous_instruction=words[4];ctx->previous_was_branch=0;
     ctx->branch_pc=pc+12;ctx->in_delay_slot=0;
-    ++m.idle_batches;m.idle_iterations+=iterations;m.idle_instructions+=instructions;
+    ++m.idle_batches;m.idle_iterations+=iterations;m.idle_instructions+=instructions;m.idle_cycles[0]+=elapsed;
 }
 
 void fast_forward_idle_iterations(recomp_context *ctx,uint32_t pc,uint32_t raw) {
@@ -1140,7 +1178,7 @@ void fast_forward_idle_iterations(recomp_context *ctx,uint32_t pc,uint32_t raw) 
     // diagnostic stops retain the original instruction-by-instruction path.
     if(!m.options.idle_fast_forward||!m.executing||!m.game_loaded||m.trace||(m.pc_hook&&!m.pc_hook_dispatch_only)||
        !m.options.mame_interpreter_costs||m.options.diagnostic_clock||m.options.mame_drc_hotspots||
-       ctx->in_delay_slot||ctx->pending_cycles||m.pending_hotspot_cycles||ctx->bus_remainder>=5)
+       ctx->in_delay_slot||ctx->pending_cycles||m.pending_hotspot_cycles||ctx->bus_remainder>=m.bus_divisor)
         return;
     constexpr uint32_t flag_pc=0x800158b8u,tick_pc=0x800158ecu,count_pc=0x80010fa0u;
     constexpr uint32_t flag_words[]={0x8cc3cc40u,0x8c82cc80u,0x1462fffdu,0x3c02a420u};
@@ -1196,9 +1234,9 @@ void fast_forward_idle_iterations(recomp_context *ctx,uint32_t pc,uint32_t raw) 
         maximum=std::min(maximum,ctx->compare_deadline-ctx->cycles-1);
     }
     if(maximum<length)return;
-    const uint64_t quiet=std::min<uint64_t>(synchronized_quiet_bus_ticks(m,ctx),(maximum*2+4)/5);
+    const uint64_t quiet=std::min<uint64_t>(synchronized_quiet_bus_ticks(m,ctx),ticks_cap(m,maximum));
     // floor((bus_remainder + 2*cycles)/5) <= quiet, retaining the phase.
-    const uint64_t quiet_cycles=((quiet+1)*5-1-ctx->bus_remainder)/2;
+    const uint64_t quiet_cycles=cycles_within_ticks(m,quiet,ctx->bus_remainder);
     maximum=std::min(maximum,quiet_cycles);
     const uint64_t iterations=maximum/length;
     if(!iterations)return;
@@ -1227,7 +1265,7 @@ void fast_forward_idle_iterations(recomp_context *ctx,uint32_t pc,uint32_t raw) 
     ctx->in_delay_slot=0;
     // All skipped instructions, including the final delay slot, have retired.
     // The caller now accepts the original first instruction of the next loop.
-    ++m.idle_batches;m.idle_iterations+=iterations;m.idle_instructions+=elapsed;
+    ++m.idle_batches;m.idle_iterations+=iterations;m.idle_instructions+=elapsed;m.idle_cycles[tick?2:1]+=elapsed;
 }
 
 // Refill only on an ordinary hook after all callbacks and this acceptance.
@@ -1241,7 +1279,7 @@ void arm_quiet_instruction_hooks(gdl::Machine &m,recomp_context *ctx) {
     if(!m.options.quiet_instruction_hooks||!m.executing||!m.game_loaded||m.trace||m.pc_hook||
        !m.cp0_clock_deferred||!m.bus_clock_deferred||!m.options.mame_interpreter_costs||
        m.options.diagnostic_clock||m.options.mame_drc_hotspots||m.pending_hotspot_cycles||
-       m.options.stop_before_pc!=UINT64_MAX||!ctx->pending_cycles||ctx->bus_remainder>=5||
+       m.options.stop_before_pc!=UINT64_MAX||!ctx->pending_cycles||ctx->bus_remainder>=m.bus_divisor||
        ctx->count_remainder>=2||!m.bus_quiet_cycles||enabled_irq_pending(ctx))return;
     if(ctx->instructions>=m.budget_limit||ctx->cycles==UINT64_MAX)return;
     uint64_t credit=std::min(m.bus_quiet_cycles,m.budget_limit-ctx->instructions);
@@ -1271,10 +1309,10 @@ void arm_quiet_instruction_hooks(gdl::Machine &m,recomp_context *ctx) {
 // nothing at all remains of its body.
 void rearm_after_bus_access(gdl::Machine &m,recomp_context *ctx) {
     if(m.quiet_hooks_armed||m.deferred_bus_cycles||!m.executing||!m.bus_clock_deferred||
-       !m.cp0_clock_deferred||ctx->bus_remainder>=5)return;
+       !m.cp0_clock_deferred||ctx->bus_remainder>=m.bus_divisor)return;
     constexpr uint64_t maximum=65536;
-    const uint64_t quiet=std::min<uint64_t>(gdl_hardware_quiet_bus_ticks(),(maximum*2+4)/5);
-    m.bus_quiet_cycles=std::min<uint64_t>(maximum,((quiet+1)*5-1-ctx->bus_remainder)/2);
+    const uint64_t quiet=std::min<uint64_t>(gdl_hardware_quiet_bus_ticks(),ticks_cap(m,maximum));
+    m.bus_quiet_cycles=std::min<uint64_t>(maximum,cycles_within_ticks(m,quiet,ctx->bus_remainder));
     arm_quiet_instruction_hooks(m,ctx);
 }
 
@@ -1397,7 +1435,7 @@ class AcceptedCountLoop {
         if(!m.options.idle_fast_forward||!m.options.idle_loop_runner||!m.executing||!m.game_loaded||
            m.trace||(m.pc_hook&&!m.pc_hook_dispatch_only)||!m.options.mame_interpreter_costs||m.options.diagnostic_clock||
            m.options.mame_drc_hotspots||m.pending_hotspot_cycles||ctx->pending_cycles!=1||
-           ctx->bus_remainder>=5||ctx->count_remainder>=2)return false;
+           ctx->bus_remainder>=m.bus_divisor||ctx->count_remainder>=2)return false;
         base=canonical+ctx->pc_bias;
         if((base&~0x20000000u)!=canonical||ctx->pc!=base+4*index||
            ctx->previous_pc!=ctx->pc||ctx->previous_instruction!=words[index]||
@@ -1418,8 +1456,8 @@ class AcceptedCountLoop {
             maximum=std::min(maximum,ctx->compare_deadline-ctx->cycles-1);
         }
         if(!maximum)return true;
-        const uint64_t quiet=std::min<uint64_t>(synchronized_quiet_bus_ticks(m,ctx),(maximum*2+4)/5);
-        quiet_left=std::min(maximum,((quiet+1)*5-1-ctx->bus_remainder)/2);
+        const uint64_t quiet=std::min<uint64_t>(synchronized_quiet_bus_ticks(m,ctx),ticks_cap(m,maximum));
+        quiet_left=std::min(maximum,cycles_within_ticks(m,quiet,ctx->bus_remainder));
         return true;
     }
 
@@ -1538,7 +1576,7 @@ class AcceptedIdleLoop {
         quiet_left=0;proved=false;
         if(!m.options.idle_fast_forward||!m.options.idle_loop_runner||!m.executing||!m.game_loaded||
            m.trace||(m.pc_hook&&!m.pc_hook_dispatch_only)||!m.options.mame_interpreter_costs||m.options.diagnostic_clock||
-           m.options.mame_drc_hotspots||m.pending_hotspot_cycles||ctx->pending_cycles!=1||ctx->bus_remainder>=5)
+           m.options.mame_drc_hotspots||m.pending_hotspot_cycles||ctx->pending_cycles!=1||ctx->bus_remainder>=m.bus_divisor)
             return false;
         base=canonical+ctx->pc_bias;
         if((base&~0x20000000u)!=canonical||ctx->pc!=base+index*4||
@@ -1581,8 +1619,8 @@ class AcceptedIdleLoop {
             maximum=std::min(maximum,ctx->compare_deadline-ctx->cycles-1);
         }
         if(!maximum)return true;
-        const uint64_t quiet=std::min<uint64_t>(synchronized_quiet_bus_ticks(m,ctx),(maximum*2+4)/5);
-        quiet_left=std::min(maximum,((quiet+1)*5-1-ctx->bus_remainder)/2);
+        const uint64_t quiet=std::min<uint64_t>(synchronized_quiet_bus_ticks(m,ctx),ticks_cap(m,maximum));
+        quiet_left=std::min(maximum,cycles_within_ticks(m,quiet,ctx->bus_remainder));
         return true;
     }
 
@@ -2034,7 +2072,7 @@ void gdl_advance_cycles(recomp_context *c,uint64_t delta) {
         // MAME v0.289 arms a one-shot cycle deadline when Compare is written.
         // Its subsequent Count writes do not move that already armed deadline.
         // Equal Compare/Count therefore expires at the next scheduler handoff.
-        if(c->compare_scheduled&&c->cycles>=c->compare_deadline) {c->timer_irq=1;c->compare_scheduled=0;}
+        if(c->compare_scheduled&&c->cycles>=c->compare_deadline) {c->timer_irq=1;c->compare_scheduled=0;++m.timer_expiries;}
     } else {
         uint64_t distance=(uint32_t)(compare-old); if(!distance) distance=UINT64_C(1)<<32;
         if(ticks>=distance) {c->timer_irq=1;c->compare_scheduled=0;}

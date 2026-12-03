@@ -417,7 +417,7 @@ def main():
     import hd_select_finish
     import hd_gameplay_finish
     import hd_gameplay_details
-    import hd_hud_shop_panels
+    import hd_hud_shop_panels, hd_hud_shop_scroll
     fam_of = {k: family(rows[k]) for k in set(keys) if family(rows[k])}
     frames = {}
     finish_select_center = False
@@ -475,6 +475,7 @@ def main():
         out = hd_gameplay_finish.apply(k, out)
         out = hd_gameplay_details.apply(k, out, src, rows[k])
         out = hd_hud_shop_panels.apply(k, out)          # tally/shop columns and bases: slate HUD surface
+        out = hd_hud_shop_scroll.apply(k, out, src)     # shop panel parchment scroll (3 pieces) + steel selection cursor
         dirs = rows[k]['dirs']
         if '/select' in dirs and '/shop' not in dirs and src.shape[:2] in ((256, 128), (64, 128), (256, 64), (64, 64)):
             out = hd_select_finish.portrait_grade(out, base=src.shape[0] == 64)

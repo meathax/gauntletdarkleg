@@ -77,9 +77,82 @@ def icon_end(src, selected):
 
 
 from pathlib import Path as _P
+from functools import lru_cache as _lru_cache
 ICON_DIR = _P(__file__).resolve().parents[2] / 'build/hdhud/card_icons'
 ICON_ITEMS = {('RUNE', 'STONE'): 'rune'}            # the arcade tablet polished (user: keep it, fix its right side)
 RUNE_STONE = '0a72d3b8884e3983'                  # the approved SDXL rune stone (hd_hud_portraits.py), a whole tablet
+SHOP_ICONS_ATLAS = _P(__file__).resolve().parents[2] / 'assets/hud_custom/shop/shop_icons.webp'
+# 5x4 atlas of 256x256 lossless RGBA icons (assets/hud_custom/shop/shop_icons.webp)
+SHOP_ICON_INDEX = {
+    ('KEY',): 0, ('POTION',): 1, ('GROWTH',): 2, ('HEALTH',): 3, ('STRENGTH',): 4,
+    ('SPEED',): 5, ('MAGIC',): 6, ('HAMMER',): 7, ('REFLECT', 'SHOT'): 8, ('ARMOR',): 9,
+    ('ELECTRIC', 'SHIELD'): 10, ('FIRE', 'SHIELD'): 11, ('REFLECT', 'SHIELD'): 12,
+    ('3-WAY', 'SHOT'): 13, ('RAPID', 'FIRE'): 14, ('PHOENIX',): 15, ('GOLD', 'INVUL.'): 16,
+}
+
+
+@_lru_cache(maxsize=1)
+def _shop_icons_atlas():
+    return Image.open(SHOP_ICONS_ATLAS).convert('RGBA')
+
+
+def _hd_shop_icon(src, out, names, tx, selected):
+    """Replace the low-res arcade icon left of `tx` with its repainted HD icon from SHOP_ICONS_ATLAS."""
+    idx = SHOP_ICON_INDEX[names]
+    h, w = src.shape[:2]
+    H, W = h * S, w * S
+    out = out.copy()
+    out[:, :tx * S] = 0
+
+    # Extract tight icon from its 256x256 cell in the 5x4 atlas
+    col, row = idx % 5, idx // 5
+    cell = np.asarray(_shop_icons_atlas().crop((col * 256, row * 256, (col + 1) * 256, (row + 1) * 256)))
+    ys, xs = np.nonzero(cell[..., 3] > 6)
+    icon_im = Image.fromarray(cell[ys.min():ys.max() + 1, xs.min():xs.max() + 1], 'RGBA')
+
+    # Target box: centered on the original icon's center, with clean margin from left edge and lettering
+    orig_reg = src[:, :tx, 3] > 0
+    oys, oxs = np.nonzero(orig_reg)
+    if len(oys):
+        cx = ((oxs.min() + oxs.max() + 1) / 2.0) * S
+        cy = ((oys.min() + oys.max() + 1) / 2.0) * S
+    else:
+        cx, cy = (tx * S) * 0.55, H * 0.45
+
+    max_h = int(H * 0.78)
+    max_w = max(80, int(tx * S - 28))
+    # Keep icon inside [12 .. tx*S - 12] and [10 .. H - 10]
+    sc = min(max_w / icon_im.width, max_h / icon_im.height)
+    nw, nh = max(1, round(icon_im.width * sc)), max(1, round(icon_im.height * sc))
+    ic = np.asarray(icon_im.resize((nw, nh), Image.Resampling.LANCZOS), np.float32)
+
+    x0 = int(round(cx - nw / 2))
+    y0 = int(round(cy - nh / 2))
+    x0 = max(12, min(tx * S - 10 - nw, x0))
+    y0 = max(10, min(H - 10 - nh, y0))
+
+    canvas = np.zeros((H, W, 4), np.float32)
+    canvas[y0:y0 + nh, x0:x0 + nw] = ic
+    al = canvas[..., 3] / 255.0
+
+    # Soft contact shadow on the parchment (+ warm ember glow when selected)
+    sh = cv2.GaussianBlur(np.roll(np.roll(al, 5, axis=0), 4, axis=1), (0, 0), 5.0) * 0.52
+    a0 = np.zeros((H, W, 1), np.float32)
+    rgb = np.zeros((H, W, 3), np.float32)
+    layers = [(sh, np.float32([26, 12, 4]))]
+    if selected:
+        gl = cv2.GaussianBlur(al, (0, 0), 7.0) * 0.45
+        layers.insert(0, (gl, np.float32([255, 130, 24])))
+    for m, c in layers:
+        m = np.clip(m, 0, 1)[..., None]
+        rgb = rgb * (1 - m) + c * m
+        a0 = a0 * (1 - m) + m
+    m_ic = al[..., None]
+    rgb = rgb * (1 - m_ic) + canvas[..., :3] * m_ic
+    a0 = a0 * (1 - m_ic) + m_ic
+    out[:, :tx * S, :3] = np.where(a0[:, :tx * S] > 1e-3, rgb[:, :tx * S] / np.maximum(a0[:, :tx * S], 1e-3), 0)
+    out[:, :tx * S, 3] = (a0[:, :tx * S, 0] * 255.0)
+    return out
 
 
 def rune_tablet(src, out, tx):
@@ -191,11 +264,14 @@ def card(key, src, hd4):
             kill = np.zeros((h, w), np.uint8); kill[:, x_l:tx] = (core | orange) & (src[:, x_l:tx, 3] > 0)
             k8 = cv2.dilate(cv2.resize(kill * 255, (w * S, h * S), interpolation=cv2.INTER_NEAREST), np.ones((3, 3), np.uint8)) > 0
             out[k8, 3] = 0
-    icon = ICON_DIR / f'{ICON_ITEMS.get(names, "")}.png'
-    if names in ICON_ITEMS and icon.exists():       # polished icon region (hd_hud_card_icons_sd.py), same layout
-        ir = np.asarray(Image.open(icon).convert('RGB').resize((tx * S, h * S), Image.LANCZOS), np.float32)
-        out = out.copy(); m = out[:, :tx * S, 3:] / 255.0
-        out[:, :tx * S, :3] = out[:, :tx * S, :3] * (1 - m) + ir * m
+    if names in SHOP_ICON_INDEX and SHOP_ICONS_ATLAS.exists():
+        out = _hd_shop_icon(src, out, names, tx, selected)
+    else:
+        icon = ICON_DIR / f'{ICON_ITEMS.get(names, "")}.png'
+        if names in ICON_ITEMS and icon.exists():       # polished icon region (hd_hud_card_icons_sd.py), same layout
+            ir = np.asarray(Image.open(icon).convert('RGB').resize((tx * S, h * S), Image.LANCZOS), np.float32)
+            out = out.copy(); m = out[:, :tx * S, 3:] / 255.0
+            out[:, :tx * S, :3] = out[:, :tx * S, :3] * (1 - m) + ir * m
     # layout in 8x pixels: text box, price right-aligned full height, name lines left-aligned in what remains
     bx0, bx1, by0, by1 = x0 * S, x1 * S, y0 * S, y1 * S
     stroke = 5

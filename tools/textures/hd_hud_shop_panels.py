@@ -90,6 +90,48 @@ def slot_background(slot, width, height, colours):
     return np.array(colour, dtype=np.float32) * (0.62 + 0.38 * light[..., None]) + grain[..., None]
 
 
+def bridge_side_rails(rgb, src):
+    """Bridge the mid-column gap in the left/right vertical silver rails of tall shop columns.
+
+    The original arcade column art dips dark along the middle of the vertical side rails (y ~ 150..210 texels),
+    causing frame_metal() to drop the rail there and leave a gap in the silver border. Sample the clean rail
+    cross-section above and below the gap and smoothly interpolate it across the straight shaft (y = 110..230 texels).
+    """
+    h, w = rgb.shape[:2]
+    if h < 512 or w > 700:
+        return rgb
+    s = h // 256
+    y_top0, y_top1 = 105 * s, 115 * s       # clean straight rail above the dip
+    y_bot0, y_bot1 = 225 * s, 235 * s       # clean straight rail below the dip
+    y0, y1 = 110 * s, 230 * s               # full bridged span
+    fade = 10 * s                           # vertical blend into existing top/bottom rail
+
+    t = np.linspace(0.0, 1.0, y1 - y0, dtype=np.float32)[:, None, None]
+    v_blend = np.ones((y1 - y0, 1, 1), dtype=np.float32)
+    ramp = np.linspace(0.0, 1.0, fade, dtype=np.float32)[:, None, None]
+    ramp = ramp * ramp * (3.0 - 2.0 * ramp)
+    v_blend[:fade] = ramp
+    v_blend[-fade:] = ramp[::-1]
+
+    out = rgb.copy()
+    src_f = src[..., :3].astype(np.float32)
+    # Left rail: x = 0..13*s/4 (active bar is 0..3.25 texels -> 0..13 px at 4x, feather over 12..14)
+    # Right rail: x = 108.75..112 texels -> 435..448 px at 4x (feather over 434..436)
+    lw = int(round(3.5 * s))
+    rx0, rx1 = 112 * s - lw, 112 * s
+    hx_l = np.ones((1, lw, 1), dtype=np.float32)
+    hx_l[:, -2:, :] = np.array([0.65, 0.25], dtype=np.float32)[None, :, None]
+    hx_r = hx_l[:, ::-1, :]
+
+    for x0, x1, hx in ((0, lw, hx_l), (rx0, rx1, hx_r)):
+        top_prof = np.median(src_f[y_top0:y_top1, x0:x1], axis=0, keepdims=True)
+        bot_prof = np.median(src_f[y_bot0:y_bot1, x0:x1], axis=0, keepdims=True)
+        rail = top_prof * (1.0 - t) + bot_prof * t
+        m = v_blend * hx
+        out[y0:y1, x0:x1] = out[y0:y1, x0:x1] * (1.0 - m) + rail * m
+    return out
+
+
 def panel(key, src, colours=None):
     """The slate panel for `key`, computed from the pack's in-progress RGBA image `src`."""
     slot = COLS.get(key, BASES.get(key))
@@ -97,6 +139,8 @@ def panel(key, src, colours=None):
     keep = keep_mask(src)
     bg = slot_background(slot, w, h, colours or SLOT_COLOUR)
     rgb = src[..., :3].astype(np.float32) * keep[..., None] + bg * (1 - keep[..., None])
+    if key in COLS:
+        rgb = bridge_side_rails(rgb, src)
     return np.dstack([np.clip(rgb, 0, 255).round(), src[..., 3]]).astype(np.uint8)
 
 

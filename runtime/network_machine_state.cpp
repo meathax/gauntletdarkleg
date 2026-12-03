@@ -45,8 +45,12 @@ std::vector<uint8_t> Machine::save_network_state() {
     materialize_cpu_clock();hardware_checkpoint_barrier();std::vector<uint8_t> bytes;StateArchive ar(bytes);
     machine_network_state(*this,ar);return bytes;
 }
-void Machine::load_network_state(const std::vector<uint8_t>& bytes) {
+void Machine::load_network_state(const std::vector<uint8_t>& bytes,bool preserve_on_error) {
     if(executing)throw std::runtime_error("checkpoint restore during execution");
+    if(!preserve_on_error) {
+        StateArchive ar{bytes};machine_network_state(*this,ar);ar.finish();
+        return;
+    }
     const auto backup=save_network_state();
     try {StateArchive ar{bytes};machine_network_state(*this,ar);ar.finish();}
     catch(...) {StateArchive ar{backup};machine_network_state(*this,ar);throw;}

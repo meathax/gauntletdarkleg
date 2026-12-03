@@ -188,6 +188,7 @@ public:
         // root signature from the compute shader (embedded RS), pipelines
         check(dev_->CreateRootSignature(0, kCSTrace, sizeof kCSTrace, __uuidof(ID3D12RootSignature), reinterpret_cast<void**>(rs_.put())), "rt root signature");
         trace_ = compute(kCSTrace, sizeof kCSTrace);
+        trace_gi_ = compute(kCSTraceGi, sizeof kCSTraceGi);
         temporal_ = compute(kCSTemporal, sizeof kCSTemporal);
         atrous_ = compute(kCSAtrous, sizeof kCSAtrous);
         atrous1_ = compute(kCSAtrous1, sizeof kCSAtrous1);
@@ -327,7 +328,7 @@ public:
         c_->dead.clear();
         for (const PoolRange& r : c_->dead_ranges) pool_free(r);
         c_->dead_ranges.clear();
-        c_->n_inst = 0; c_->n_geo = 0; c_->scratch_used = 0; c_->pending_blas.clear();
+        c_->n_inst = 0; c_->n_geo = 0; c_->has_translucent = false; c_->scratch_used = 0; c_->pending_blas.clear();
         c_->recorded = false;
         c_->marks.clear(); c_->nq = kCoarse;
     }
@@ -423,6 +424,7 @@ public:
         d.AccelerationStructure = blas_va(it->second);
         std::memcpy(c_->inst_p + sizeof d * c_->n_inst, &d, sizeof d);
         std::memcpy(c_->geo_p + sizeof(GeoRecord) * c_->n_geo, recs, sizeof(GeoRecord) * n);
+        if ((mask & 0x08u) != 0u) c_->has_translucent = true;
         c_->n_inst++; c_->n_geo += n;
     }
     uint32_t instances() const { return c_ ? c_->n_inst : 0; }
@@ -522,10 +524,20 @@ public:
         const bool restir_on = restir_ && cb.pt0[0] > 0.5f;
         const RestirConfig rcfg = restir_on ? restir_config(pt_tier_, pt_budget_) : RestirConfig{};
         const bool interleaved = cb.emit[3] > 0.5f;
+        uint32_t tf[12] = {};
+        if (restir_on) tf[11] = RtRestir::trace_flags(rcfg, interleaved);
+        const bool split_gi = interleaved && cb.counts[3] > 0.5f && cb.counts[1] > 0.5f && (tf[11] & 2u) == 0u;
+        if (split_gi) tf[11] |= 4u;
         if (gx && gy) {
-            if (restir_on) { uint32_t tf[12] = {}; tf[11] = RtRestir::trace_flags(rcfg, interleaved); cmd->SetComputeRoot32BitConstants(1, 12, tf, 0); }
+            if (tf[11] != 0u) cmd->SetComputeRoot32BitConstants(1, 12, tf, 0);
             cmd->SetPipelineState(relight_ ? trace_rl_.get() : trace_.get());      // with no instance every ray misses: unshadowed, unoccluded
             cmd->Dispatch(tx, ty, 1);
+            if (split_gi) {
+                const uint32_t hw = (p.window[2] - (p.window[0] & ~1u) + 1u) / 2u;
+                const uint32_t hh = (p.window[3] - (p.window[1] & ~1u) + 1u) / 2u;
+                cmd->SetPipelineState(relight_ ? trace_gi_rl_.get() : trace_gi_.get());
+                cmd->Dispatch((hw + 7u) / 8u, (hh + 7u) / 8u, 1);
+            }
         }
         uav_barrier(cmd.get());
         pmark(cmd.get(), "trace");
@@ -640,6 +652,7 @@ private:
         Ref<ID3D12Resource> cb, inst, geo, scratch, tlas, qbuf, lights;
         uint8_t *cb_p = nullptr, *inst_p = nullptr, *geo_p = nullptr, *light_p = nullptr;
         uint32_t n_inst = 0, n_geo = 0;
+        bool has_translucent = false;
         uint64_t scratch_used = 0;
         std::vector<const void*> pending_blas;
         std::vector<Ref<ID3D12Resource>> dead;
@@ -764,6 +777,7 @@ private:
         if (restir_) restir_->use_relight(on);
         if (!on || trace_rl_) return;
         trace_rl_ = compute(kCSTraceRl, sizeof kCSTraceRl);
+        trace_gi_rl_ = compute(kCSTraceGiRl, sizeof kCSTraceGiRl);
         if (pt_enabled_) cache_update_rl_ = compute(kCSCacheUpdateRl, sizeof kCSCacheUpdateRl);
         D3D12_GRAPHICS_PIPELINE_STATE_DESC d{};
         d.pRootSignature = rs_.get();
@@ -1063,7 +1077,7 @@ private:
         else if (bq == 2) cb.counts[1] = std::min(cb.counts[1], 2.0f);
         cb.pt4[0] = static_cast<float>(bq);
         cb.pt4[1] = static_cast<float>(std::clamp(p.bounce_depth, 1, 4));
-        cb.pt4[2] = static_cast<float>(std::clamp(p.translucent_shadows, 0, 2));
+        cb.pt4[2] = c_->has_translucent ? static_cast<float>(std::clamp(p.translucent_shadows, 0, 2)) : 0.0f;
         cb.pt4[3] = 0.0f;
         // lighting mood / specular of the traced lights (read by the Rl shader variants only)
         const Params::Relight& rl = p.relight;
@@ -1131,9 +1145,9 @@ private:
     ID3D12Resource* vb_;
     ID3D12Resource* ib_;
     Ref<ID3D12RootSignature> rs_;
-    Ref<ID3D12PipelineState> trace_, temporal_, atrous_, atrous1_, atrous2_, composite_, grid_, cache_update_, cache_clear_, composite_char_;
+    Ref<ID3D12PipelineState> trace_, trace_gi_, temporal_, atrous_, atrous1_, atrous2_, composite_, grid_, cache_update_, cache_clear_, composite_char_;
     bool character_composite_ = false;     // character shading is on: composite with PSCompositeChar (the plain PSComposite otherwise)
-    Ref<ID3D12PipelineState> trace_rl_, cache_update_rl_, composite_rl_, composite_char_rl_;   // lighting mood / specular variants (use_relight)
+    Ref<ID3D12PipelineState> trace_rl_, trace_gi_rl_, cache_update_rl_, composite_rl_, composite_char_rl_;   // lighting mood / specular variants (use_relight)
     bool relight_ = false;
     Ref<ID3D12Resource> cache_buf_, grid_buf_;
     std::unique_ptr<RtRestir> restir_;      // ReSTIR DI / GI (path tracing only)

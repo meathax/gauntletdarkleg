@@ -101,7 +101,7 @@ bool copy_tab_fields(gdl::PcSettings &to,const gdl::PcSettings &from,int tab){
         to.render_cap=from.render_cap;to.gamma=from.gamma;to.hdr=from.hdr;to.hdr_peak=from.hdr_peak;to.hdr_paper_white=from.hdr_paper_white;
         to.ui_scale=from.ui_scale;to.show_performance=from.show_performance;to.pause_unfocused=from.pause_unfocused;to.skip_boot=from.skip_boot;to.update_check=from.update_check;
         to.console_saves=from.console_saves;to.free_play=from.free_play;to.health_gold_cost=from.health_gold_cost;
-        to.continue_countdown=from.continue_countdown;to.boss_pace=from.boss_pace;to.health_hint=from.health_hint;to.code_characters=from.code_characters;
+        to.continue_countdown=from.continue_countdown;to.boss_pace=from.boss_pace;to.game_rate=from.game_rate;to.health_hint=from.health_hint;to.code_characters=from.code_characters;
         to.colour_assist=from.colour_assist;to.hud_opacity=from.hud_opacity;to.menu_high_contrast=from.menu_high_contrast;
         return true;
     case 1: // Enhancements: the preset's options, upscaling and frame rate, HUD style, CRT look
@@ -196,7 +196,7 @@ void copy_preview_fields(gdl::PcSettings &to,const gdl::PcSettings &from){
 
 #define GDL_MENU_FIELDS(X) \
     X("smooth_analog",smooth_analog) X("cheat_unlock_characters",cheat_unlock_characters) \
-    X("console_saves",console_saves) X("free_play",free_play) X("health_gold_cost",health_gold_cost) X("continue_countdown",continue_countdown) X("code_characters",code_characters) X("boss_pace",boss_pace) X("health_hint",health_hint) \
+    X("console_saves",console_saves) X("free_play",free_play) X("health_gold_cost",health_gold_cost) X("continue_countdown",continue_countdown) X("code_characters",code_characters) X("boss_pace",boss_pace) X("game_rate",game_rate) X("health_hint",health_hint) \
     X("window_mode",window_mode) X("fullscreen_refresh",fullscreen_refresh) \
     X("ui_scale",ui_scale) X("show_performance",show_performance) X("pause_unfocused",pause_unfocused) X("skip_boot",skip_boot) X("update_check",update_check) X("volume",volume) \
     X("audio_boost_db",audio_boost_db) X("audio_music_volume",audio_music_volume) X("audio_ambience_volume",audio_ambience_volume) X("widescreen",widescreen) X("wide_gameplay",wide_gameplay) X("ambient_light",ambient_light) \
@@ -263,6 +263,7 @@ const char *row_effect(const std::string &key){
         {"low_latency","Reduces input latency on NVIDIA GPUs."},
         {"vsync","Prevents tearing; turn off on G-SYNC / FreeSync monitors for lowest latency."},
         {"render_cap","Limits presented FPS to save power without changing game logic speed."},
+        {"game_rate","How often the game itself runs and draws in a level: Arcade 30, or a real 60."},
         {"anisotropy","GPU anisotropic filtering costs virtually nothing on modern graphics cards."},
         {"hdr","Requires an HDR monitor with Windows HDR enabled."},
         {"window_mode","Borderless switches apps instantly; Exclusive fullscreen can lower latency."},
@@ -728,8 +729,11 @@ struct PcMenu::Impl {
         const auto &p=ui::palette();
         const PcSettings &draft=transaction.draft(),&saved=transaction.saved();
         const bool session=scene_behind();
-        const bool settled=ImGui::GetTime()-preview_sent_at>0.8||test_env("GDL_MENU_TEST_PERF");
+        const bool rebuilding=session&&perf_valid&&perf.rebuilding;
+        const bool settled=!rebuilding&&(ImGui::GetTime()-preview_sent_at>0.8||test_env("GDL_MENU_TEST_PERF"));
         std::vector<ReadoutLine> lines;
+        // The new options are built on a background thread (scene_source.cpp start_build): the picture keeps the old ones until then.
+        if(rebuilding)lines.push_back({"applying","Applying","Preparing the new graphics in the background; the picture switches when ready.",p.secondary});
         // Measured in play (the saved settings, before the menu paused the game).
         if(session&&perf_valid&&perf.play_fps>0){
             std::string v=fixed(perf.play_fps,0)+" FPS";
@@ -932,6 +936,11 @@ struct PcMenu::Impl {
             if(ui::toggle("##ambient_light",s.ambient_light))s.ambient_light=!s.ambient_light;
         });
         setting_row("vsync","VSync","Prevents tearing. Turn off on G-SYNC or FreeSync monitors for the lowest latency.",[&](float){if(ui::toggle("##vsync",s.vsync))s.vsync=!s.vsync;});
+        setting_row("game_rate","Game frame rate","How often the game itself moves and draws in a level. Arcade is the original 30 pictures a second. 60 FPS runs the game at a real 60 and shows 60. Uncapped runs the same real 60 and smooth motion fills in up to your display's rate. Game speed is the same in all three. Local play only.",[&](float width){
+            static const std::vector<const char*> values={"arcade","60","uncapped"};
+            static const std::vector<std::string> names={"Arcade (30 FPS)","60 FPS","Uncapped"};
+            choice("##game_rate",values,names,s.game_rate,width);
+        });
         setting_row("render_cap","Frame rate limit","Caps the displayed frame rate to save power and heat. Game speed never changes.",[&](float width){
             static constexpr unsigned caps[]={0,30,60,90,120,144,165,240,360};
             std::vector<std::string> names={"Unlimited","30 FPS","60 FPS","90 FPS","120 FPS","144 FPS","165 FPS","240 FPS","360 FPS"};

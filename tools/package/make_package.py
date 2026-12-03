@@ -348,14 +348,31 @@ def main():
         subprocess.run([sys.executable, "-I", str(ROOT / "tools/textures/webp_pack.py"), "--src", str(pack_dir), "--out", str(out_dir),
              "--cache", str(cache)], check=True, stdout=subprocess.DEVNULL)
         return out_dir
-    # Ship the tested, lossless character art independently of the optional world pack.
-    character_dir = ROOT / "assets/character_textures/yellow-sorceress"
-    index = character_dir / "index.txt"
-    add(index, "character_textures/yellow-sorceress/index.txt", "character_texture_pack")
-    for line in index.read_text(encoding="ascii").splitlines():
-        key, ext = line.split()
-        name = f"{key}.{ext}"
-        add(character_dir / name, f"character_textures/yellow-sorceress/{name}", "character_texture_pack")
+    # Keep the scoped lossless assets separate from optional world textures.
+    character_root = ROOT / "assets/character_textures"
+    character_packs = [(character_root / "yellow-sorceress", "yellow-sorceress")]
+    player_classes = {
+        "warrior": "war", "valkyrie": "val", "wizard": "wiz", "archer": "arc",
+        "dwarf": "dwf", "knight": "kni", "sorceress": "sor", "jester": "jes",
+        "minotaur": "min", "falconess": "fal", "jackal": "jac", "tigress": "tig",
+        "ogre": "ogr", "unicorn": "uni", "medusa": "med", "hyena": "hye",
+    }
+    for family, model in player_classes.items():
+        for index in sorted((character_root / family).glob("*/index.txt")):
+            pack = index.parent
+            character_packs.append((pack, f"players/{model}/{pack.name}"))
+    # Boss and enemy packs: one folder per arcade model, merged by the runtime into a single monsters index
+    # (runtime/import/texture_cache.h monster_index). 4x files only; masters-8x stays in the source tree.
+    for index in sorted((character_root / "monsters").glob("*/index.txt")):
+        character_packs.append((index.parent, f"monsters/{index.parent.name}"))
+    for pack, destination in character_packs:
+        index = pack / "index.txt"
+        output = f"character_textures/{destination}"
+        add(index, f"{output}/index.txt", "character_texture_pack")
+        for line in index.read_text(encoding="ascii").splitlines():
+            key, ext = line.split()
+            name = f"{key}.{ext}"
+            add(pack / name, f"{output}/{name}", "character_texture_pack")
     hd_dir = webp_copy(ROOT / "hd_textures", "hd_textures")
     if (hd_dir / "index.txt").is_file():
         for source in sorted(f for f in hd_dir.iterdir() if f.is_file() and f.name != "webp_report.json" and f.suffix.lower() in (".jpg", ".png", ".webp", ".txt", ".json", ".md")):

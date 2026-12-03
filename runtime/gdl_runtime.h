@@ -151,7 +151,14 @@ public:
     void save_snapshot(const std::string &path) const;
     // Guest-thread only, after Machine::run has unwound at a safe instruction.
     std::vector<uint8_t> save_network_state();
-    void load_network_state(const std::vector<uint8_t>& bytes);
+    void load_network_state(const std::vector<uint8_t>& bytes,bool preserve_on_error=true);
+    // Emulated CPU clock multiplier (1 = the arcade's 250 MHz). The board (bus devices, video, sound, disk) keeps its
+    // real time; the CPU gets `multiplier` times the cycles per board second. Host poll only (runtime/game_rate.h).
+    void set_cpu_clock_multiplier(unsigned multiplier);
+    unsigned cpu_clock_multiplier() const {return unsigned(bus_divisor/5);}
+    // Guest time in 250 MHz cycles (equals ctx.cycles until a multiplier other than 1 has been used): host pacing.
+    uint64_t time_cycles() const;
+    uint64_t bus_divisor=5,time_base=0,time_cycle_base=0;
     void materialize_cpu_clock(); // Publishes only retired Count/Random/bus time; quiet prefixes contain no device event.
     FILE *trace=nullptr;
     bool cycle_source_active=false;
@@ -190,6 +197,7 @@ public:
     uint64_t next_host_poll=0;
     uint64_t hotspot_matches=0,hotspot_charged_hits=0,hotspot_extra_cycles=0;
     uint64_t idle_batches=0,idle_iterations=0,idle_instructions=0;
+    uint64_t idle_cycles[3]={},device_wait_cycles=0,timer_expiries=0;   // diagnostic (GDL_GAME_RATE_LOG): fast-forwarded Count delay, swap wait, field wait; device CPU waits
     uint64_t idle_runner_entries=0,idle_runner_instructions=0;
     uint64_t arithmetic_prefix_attempts=0,arithmetic_prefixes=0,arithmetic_prefix_instructions=0;
     uint64_t arithmetic_fp_batches=0;

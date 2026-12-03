@@ -1,6 +1,7 @@
 #include "import/texture_cache.h"
 #include "import/movie_pack.h"
 #include "movie_playback.h"
+#include "game_rate.h"
 #include "ui/hero_overlay.h"
 #include "select3d/select3d_overlay.h"   // select3d hook
 #include "ui/import_screen.h"
@@ -52,6 +53,7 @@ void apply_presentation_settings(const std::vector<std::pair<std::string,std::st
 void scene_source_apply(const std::vector<std::pair<std::string,std::string>> &variables) GDL_OPTIONAL_STAGE;
 int scene_source_ray_tracing(std::string *reason) GDL_OPTIONAL_STAGE;
 bool scene_source_frame_stats(double *gpu_ms,uint64_t *vram_used,uint64_t *vram_budget) GDL_OPTIONAL_STAGE;
+bool scene_source_rebuilding() GDL_OPTIONAL_STAGE;
 void scene_source_set_title_camera(bool shown) GDL_OPTIONAL_STAGE;   // [title camera]
 }
 #endif
@@ -68,6 +70,8 @@ void scene_source_set_title_camera(bool shown) GDL_OPTIONAL_STAGE;   // [title c
 #include <cstdlib>
 #include <cstring>
 #include <chrono>
+#include <ctime>
+#include <utility>
 #include <algorithm>
 #include <limits>
 #include <cmath>
@@ -275,6 +279,9 @@ struct Platform::Impl {
     }
     // ---- end couch join
     std::string capture_path;
+    // Debug save states (F6): the root folder, the folder waiting for the simulation, and the pop-up text.
+    std::string debug_state_root;std::atomic<bool> debug_state_flag{false};
+    std::mutex debug_state_mutex;std::string debug_state_pending,debug_state_note;
     // Host screens (runtime/ui): first-run import, players screen. Drawn above everything.
     std::shared_ptr<HostScreen> screen;
     // HD movies (runtime/movie_playback.h): drawn over the movie blit while a movie plays.
@@ -293,6 +300,10 @@ struct Platform::Impl {
     void update_multiplayer_toasts() {
         const auto now=SDL_GetTicks();
         party_toasts::expire(multiplayer_toasts,now);
+        if(capture_path.empty()) {   // after the F6 picture was taken, so the pop-up is not in it
+            std::string note;{std::lock_guard<std::mutex> lock(debug_state_mutex);note.swap(debug_state_note);}
+            if(!note.empty()){party_toasts::Toast t;t.kind=party_toasts::Kind::Info;t.text=std::move(note);party_toasts::push(multiplayer_toasts,std::move(t),now);}
+        }
         if(!multiplayer)return;
         using N=net::MultiplayerNotification::Kind;
         for(auto& note:multiplayer->take_notifications()) {
@@ -886,7 +897,7 @@ struct Platform::Impl {
     static gpu::PresentOptions present_options(const PcSettings &s) {
         gpu::PresentOptions o;
         o.sync=s.vsync?gpu::SyncMode::vsync:(s.vrr?gpu::SyncMode::vrr:gpu::SyncMode::immediate);
-        o.frame_cap=s.render_cap;
+        o.frame_cap=gdl::game_rate::present_cap(s.game_rate,s.render_cap);
         o.aspect=s.aspect_mode=="original"?gpu::AspectMode::original_4_3:gpu::AspectMode::stretch;
         o.integer_scaling=s.integer_scaling;
         o.ambient_light=s.ambient_light;
@@ -1165,6 +1176,7 @@ struct Platform::Impl {
         p.play_fps=play_fps;p.play_scene_gpu_ms=play_scene_ms;
 #ifdef _WIN32
         if(gpu::scene_source_frame_stats){double ms=0;uint64_t used=0,budget=0;if(gpu::scene_source_frame_stats(&ms,&used,&budget)){p.scene_gpu_ms=ms;p.vram_used=used;p.vram_budget=budget;}}
+        if(gpu::scene_source_rebuilding)p.rebuilding=gpu::scene_source_rebuilding();
 #endif
         if(presenter){const auto d=presenter->display();p.refresh_hz=d.refresh_hz;p.gpu_name=d.adapter;}
         else if(const SDL_DisplayMode *mode=SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(window)))p.refresh_hz=mode->refresh_rate;
@@ -1311,7 +1323,7 @@ struct Platform::Impl {
     }
     unsigned presentation_cap() const {
         // Menu navigation stays responsive even with a very low gameplay cap.
-        return (menu&&menu->is_open())||front.active()?60u:settings.render_cap;
+        return (menu&&menu->is_open())||front.active()?60u:gdl::game_rate::present_cap(settings.game_rate,settings.render_cap);
     }
     // Presenter mode: how often the main thread hands a frame over / ticks the
     // UI. The presenter thread applies vsync and the render cap itself.
@@ -1469,8 +1481,11 @@ Platform::Platform(const PcSettings &settings,SaveSettings save,bool settings_on
     settings.validate();impl->settings=settings;impl->active_joystick_mode=settings.joystick_mode;impl->desired_gain.store(settings.volume);
     gdl::sound_engine_configure(settings.audio_sound_design=="enhanced"?Impl::sound_design_map():std::string());
     impl->desired_render_options.store((settings.render_workers<<8)|settings.arcade_anisotropy());
-    check(SDL_Init(SDL_INIT_VIDEO|SDL_INIT_GAMEPAD|SDL_INIT_AUDIO),"SDL initialization");
-    probe_mark("sdl_init");
+    // Initialize video first so the window and D3D12 presenter (which starts SceneRenderer pipeline
+    // compilation on its worker thread) come up immediately, overlapping with the slower gamepad/audio
+    // subsystem enumeration (WGI/DirectInput/HIDAPI/WASAPI) below.
+    check(SDL_Init(SDL_INIT_VIDEO),"SDL video initialization");
+    probe_mark("sdl_video");
     impl->keys=impl->compile_keys(settings);
     impl->wait_for_frame=wait_for_frame;
     impl->window=SDL_CreateWindow("Gauntlet Dark Legacy \xE2\x80\x94 native PC port",settings.width,settings.height,SDL_WINDOW_RESIZABLE|SDL_WINDOW_HIGH_PIXEL_DENSITY|(wait_for_frame?SDL_WINDOW_HIDDEN:0));
@@ -1518,7 +1533,7 @@ Platform::Platform(const PcSettings &settings,SaveSettings save,bool settings_on
             else if(std::getenv("GDL_PRESENT_LOG")) {
                 const auto d=impl->presenter->display();
                 std::fprintf(stderr,"PRESENTER attached: %s on %s, %ux%u at %.0f Hz, HDR %s (capable %d), tearing %d, output %s%s%s, %s\n",d.adapter.c_str(),d.output.c_str(),d.width,d.height,d.refresh_hz,d.hdr_active?"on":"off",int(d.hdr_supported),int(d.tearing_supported),
-                             d.output_mode.c_str(),d.output_note.empty()?"":" - ",d.output_note.c_str(),d.fullscreen.c_str());
+                             d.output_mode.c_str(),d.output_note.empty()?"":" - ",d.output_note.empty()?"":d.output_note.c_str(),d.fullscreen.c_str());
             }
         }
         // GDL_PRESENT_CAPTURE="file.ppm@seconds;other.ppm@seconds": save the presented back buffer (diagnostic).
@@ -1532,6 +1547,8 @@ Platform::Platform(const PcSettings &settings,SaveSettings save,bool settings_on
     }
     if(!impl->presenter)impl->create_sdl_renderer();
     probe_mark("presenter");
+    check(SDL_InitSubSystem(SDL_INIT_GAMEPAD|SDL_INIT_AUDIO),"SDL gamepad/audio initialization");
+    probe_mark("sdl_init");
     IMGUI_CHECKVERSION();impl->imgui=ImGui::CreateContext();
     auto &io=ImGui::GetIO();io.IniFilename=nullptr;io.LogFilename=nullptr;
     io.ConfigFlags|=ImGuiConfigFlags_NavEnableKeyboard|ImGuiConfigFlags_NavEnableGamepad;
@@ -1702,6 +1719,28 @@ bool Platform::pump() {
         // focus. Say so where a player holding only a controller will see it.
         if(event.type==SDL_EVENT_WINDOW_FOCUS_LOST||event.type==SDL_EVENT_WINDOW_FOCUS_GAINED)
             SDL_SetWindowTitle(impl->window,impl->focused?"Gauntlet Dark Legacy":"Gauntlet Dark Legacy - click this window to play (controls are off while it is not focused)");
+        // F6: debug save state (docs/debug_save_states.md), anywhere but a key-binding capture. Folder named by local time; the picture is the next one shown.
+        if(event.type==SDL_EVENT_KEY_DOWN&&!event.key.repeat&&event.key.scancode==SDL_SCANCODE_F6&&!impl->settings_only&&!impl->menu->capturing()&&!impl->debug_state_root.empty()) {
+            const auto now=std::chrono::system_clock::now();const std::time_t t=std::chrono::system_clock::to_time_t(now);
+            std::tm tm{};
+#ifdef _WIN32
+            localtime_s(&tm,&t);
+#else
+            localtime_r(&t,&tm);
+#endif
+            char name[40];std::strftime(name,sizeof name,"%Y%m%d-%H%M%S",&tm);
+            const auto ms=int(std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count()%1000);
+            const auto text=[](const std::filesystem::path &p){const auto u=p.u8string();return std::string(u.begin(),u.end());};
+            const auto dir=std::filesystem::u8path(impl->debug_state_root)/(std::string(name)+"-"+(ms<100?ms<10?"00":"0":"")+std::to_string(ms));
+            std::error_code ec;std::filesystem::create_directories(dir,ec);
+            if(ec)std::cerr<<"Debug state: cannot make "<<text(dir)<<": "<<ec.message()<<'\n';
+            else {
+                impl->capture_path=(dir/"screen.ppm").string();
+                {std::lock_guard<std::mutex> lock(impl->debug_state_mutex);impl->debug_state_pending=text(dir);}
+                impl->debug_state_flag.store(true,std::memory_order_release);
+            }
+            continue;
+        }
         if(impl->screen) {
             // A host screen takes every event (the game and the menu underneath get none).
             if(!impl->screen->process_event(event))ImGui_ImplSDL3_ProcessEvent(&event);
@@ -2255,6 +2294,12 @@ std::optional<std::array<PadState,4>> Platform::multiplayer_inputs(
     return inputs->pads;
 }
 void Platform::request_capture(const std::string &path){impl->capture_path=path;}
+void Platform::set_debug_state_root(const std::string &root){impl->debug_state_root=root;}
+std::string Platform::take_debug_state_request(){
+    if(!impl->debug_state_flag.exchange(false,std::memory_order_acquire))return {};
+    std::lock_guard<std::mutex> lock(impl->debug_state_mutex);return std::exchange(impl->debug_state_pending,{});
+}
+void Platform::note_debug_state(const std::string &text){std::lock_guard<std::mutex> lock(impl->debug_state_mutex);impl->debug_state_note=text;}
 void Platform::set_movie_shown(const MovieShown &shown){impl->movies->submit(shown);}
 std::string Platform::movie_showing() const {return impl->movies->showing();}
 void Platform::set_title_continue(const std::string &name){impl->front.set_continue(name);}

@@ -252,11 +252,17 @@ std::vector<uint8_t> inflate(const uint8_t *data,size_t size,size_t expected){
     return out;
 }
 uint32_t crc32(const std::vector<uint8_t> &bytes){
+    static const std::array<uint32_t,256> table=[]{
+        std::array<uint32_t,256> t{};
+        for(uint32_t i=0;i<256;++i){
+            uint32_t c=i;
+            for(unsigned k=0;k<8;++k)c=(c>>1)^(0xedb88320u&(0u-(c&1u)));
+            t[i]=c;
+        }
+        return t;
+    }();
     uint32_t crc=0xffffffffu;
-    for(uint8_t byte:bytes){
-        crc^=byte;
-        for(unsigned i=0;i<8;++i)crc=(crc>>1)^(0xedb88320u&(0u-(crc&1u)));
-    }
+    for(uint8_t byte:bytes)crc=table[(crc^byte)&0xffu]^(crc>>8);
     return ~crc;
 }
 // Identity of the supported game files (Gauntlet Dark Legacy DL 2.52).
@@ -286,10 +292,7 @@ void publish_cpu_state(recomp_context &ctx){
     const int modes[]={FE_TONEAREST,FE_TOWARDZERO,FE_UPWARD,FE_DOWNWARD};
     fesetround(modes[ctx.fcr31&3]);
 }
-}
-
-std::vector<uint8_t> read_zip_member(const std::string &zip_path,const std::string &member){
-    const auto zip=read_whole_file(zip_path,64u*1024u*1024u);
+std::vector<uint8_t> read_zip_member_from_bytes(const std::vector<uint8_t> &zip,const std::string &zip_path,const std::string &member){
     if(zip.size()<22)throw std::runtime_error("zip: file too small: "+zip_path);
     size_t end=zip.size()-22;
     for(;;--end){
@@ -320,6 +323,12 @@ std::vector<uint8_t> read_zip_member(const std::string &zip_path,const std::stri
         return bytes;
     }
     throw std::runtime_error("zip: "+member+" not found in "+zip_path);
+}
+}
+
+std::vector<uint8_t> read_zip_member(const std::string &zip_path,const std::string &member){
+    const auto zip=read_whole_file(zip_path,64u*1024u*1024u);
+    return read_zip_member_from_bytes(zip,zip_path,member);
 }
 
 void write_file_atomically(const std::string &path,const std::vector<uint8_t> &bytes){
@@ -378,14 +387,41 @@ std::vector<uint8_t> verify_and_read_sound_rom(const std::string &rom_zip){
     return rom;
 }
 
-std::string attach_boot_rom_from_zip(const std::string &rom_zip){
+void verify_and_read_rom_set(const std::string &rom_zip,std::vector<uint8_t> &sound_rom,
+                             std::vector<uint8_t> &boot_rom,std::string &boot_rom_error){
+    const auto path=std::filesystem::path(std::u8string(rom_zip.begin(),rom_zip.end()));
+    std::error_code ec;
+    if(!std::filesystem::is_regular_file(path,ec))
+        throw std::runtime_error("The ROM archive was not found:\n"+rom_zip+
+            "\n\nIt is the MAME ROM set gauntdl.zip, which holds the sound boot ROM vegassio.bin."+where_files_go);
+    std::vector<uint8_t> zip;
+    try{zip=read_whole_file(rom_zip,64u*1024u*1024u);}
+    catch(const std::exception &error){
+        throw std::runtime_error("The sound ROM vegassio.bin could not be read from the ROM archive:\n"+rom_zip+"\n\n"+error.what()+where_files_go);
+    }
+    try{sound_rom=read_zip_member_from_bytes(zip,rom_zip,"vegassio.bin");}
+    catch(const std::exception &error){
+        throw std::runtime_error("The sound ROM vegassio.bin could not be read from the ROM archive:\n"+rom_zip+"\n\n"+error.what()+where_files_go);
+    }
+    if(sound_rom.size()!=32768||sha256_hex(sound_rom.data(),sound_rom.size())!=sound_rom_sha256)
+        throw std::runtime_error("vegassio.bin in the ROM archive is not the expected sound ROM:\n"+rom_zip+
+            "\n\nExpected 32768 bytes, SHA-256 "+sound_rom_sha256+". Found "+std::to_string(sound_rom.size())+" bytes, SHA-256 "+sha256_hex(sound_rom.data(),sound_rom.size())+".");
+    boot_rom.clear();boot_rom_error.clear();
+    try{boot_rom=read_zip_member_from_bytes(zip,rom_zip,"gauntdl.bin");}
+    catch(const std::exception &error){boot_rom_error=error.what();}
+}
+
+std::string attach_boot_rom_bytes(const std::vector<uint8_t> &rom,const std::string &rom_zip){
     static const char *const expected="6ddcaef23b87f626dd0b9fc2debf90e6622638e007400b4cbf424d2b5606a975";
-    const auto rom=read_zip_member(rom_zip,"gauntdl.bin");
     if(rom.size()!=524288)throw std::runtime_error("gauntdl.bin in "+rom_zip+" is "+std::to_string(rom.size())+" bytes; the boot EPROM is 524288 bytes");
     if(!gdl_hardware_attach_boot_rom(rom.data(),rom.size()))throw std::runtime_error(std::string("boot EPROM rejected: ")+gdl_hardware_last_error());
     const auto hash=sha256_hex(rom.data(),rom.size());
     return "Attached boot EPROM gauntdl.bin from "+rom_zip+" (read-only at 0x1fc00000; its code is not run)"+
         (hash==expected?std::string():"; NOTE: its SHA-256 "+hash+" is not the DL 2.52 set's "+expected);
+}
+
+std::string attach_boot_rom_from_zip(const std::string &rom_zip){
+    return attach_boot_rom_bytes(read_zip_member(rom_zip,"gauntdl.bin"),rom_zip);
 }
 
 std::vector<uint8_t> read_game_executable_from_disk(const std::string &disk_image){

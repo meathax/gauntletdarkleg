@@ -685,6 +685,7 @@ struct PresenterDeviceProvider::Impl {
     mutable std::mutex errorMutex;      // slError: written by the background start, read by the presenter / UI
     std::string slError;
     std::thread starter;                // deferred start: slInit + slSetD3DDevice
+    std::atomic<bool> starterDone{false};   // the deferred start has returned (safe to join)
     std::atomic<PresenterStage*> stage{nullptr};
     std::atomic<int> mode{static_cast<int>(FrameGeneration::Off)};
     std::atomic<bool> allowed{true};
@@ -754,6 +755,7 @@ void PresenterDeviceProvider::device_created(ID3D12Device* device) {
         if (ok) detail::logMsg(0, "Streamline ready in the background after %lld ms", ms);
         else detail::logMsg(0, "Streamline not started (background, %lld ms): %s", ms, error.c_str());
         if (std::getenv("GDL_BOOT_PROBE")) { std::printf("Timing: streamline %s +%lld ms (background)%c", ok ? "ready" : "failed", ms, '\n'); std::fflush(stdout); }
+        impl_->starterDone.store(true);
     });
 }
 
@@ -902,7 +904,19 @@ void PresenterDeviceProvider::before_execute(ID3D12GraphicsCommandList* cmd) {
 }
 
 void PresenterDeviceProvider::shutdown() {
-    if (impl_->starter.joinable()) impl_->starter.join();   // a start still running: Streamline must not outlive the device
+    if (impl_->starter.joinable()) {
+        // Called from the exit-time destructor of the shared context. A start that is still running (an early exit,
+        // e.g. the missing-disk error) cannot be joined: the CRT holds its exit-table lock while running destructors,
+        // and the Streamline plugin DLLs register their own exit handlers while loading, so join() deadlocked forever.
+        // Give it a moment, then leave it to process exit and skip the Streamline teardown it has not finished.
+        for (int i = 0; i < 50 && !impl_->starterDone.load(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        if (!impl_->starterDone.load()) {
+            impl_->starter.detach();
+            detail::logMsg(0, "Streamline start still running at exit: left to process exit");
+            return;
+        }
+        impl_->starter.join();   // finished: Streamline must not outlive the device
+    }
     swap_chain_releasing();
     streamline::shutdown();
     impl_->slActive = false;

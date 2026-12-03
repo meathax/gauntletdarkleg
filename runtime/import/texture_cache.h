@@ -10,6 +10,7 @@
 // tools/textures/hd_backdrops.py), and optionally manifest.json. A CURRENT file naming a sub-folder is also accepted. PNG/JPG decode through WIC (Windows only); WebP
 // decodes through the vendored libwebp on every platform when the target links gdl_texture_webp (GDL_TEXTURE_WEBP=1).
 // The pack contains derived art only; the original texels still come from the player's own game data.
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <cstdlib>
@@ -21,6 +22,7 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -79,17 +81,14 @@ struct Index {
     // key -> key whose file holds the identical image (index line "KEY EXT@OTHER", written by tools/textures/webp_pack.py)
     std::unordered_map<std::string,std::string> alias;
     const std::string& stem(const std::string& key) const { const auto a=alias.find(key); return a==alias.end()?key:a->second; }
+    // Merged packs (monster_index): key -> the folder holding that key's file. Empty for an ordinary one-folder pack.
+    std::unordered_map<std::string,std::filesystem::path> folders;
+    const std::filesystem::path& dir(const std::string& key) const { const auto f=folders.find(key); return f==folders.end()?pack:f->second; }
 };
-enum class Pack { World, Hud, YellowSorceress };
-inline std::shared_ptr<const Index> index(Pack pack) {
-    // Immortal on purpose: render and prepare threads may still upload textures while statics are destroyed at exit.
-    static std::mutex& m=*new std::mutex;static std::shared_ptr<const Index>* const currents=new std::shared_ptr<const Index>[3];
-    std::lock_guard lock(m);
-    std::shared_ptr<const Index>& current=currents[static_cast<size_t>(pack)];
-    const uint64_t r=revision.load();
-    if(current&&current->revision==r)return current;
-    auto next=std::make_shared<Index>();next->revision=r;next->pack = pack == Pack::YellowSorceress
-        ? program_folder() / "character_textures" / "yellow-sorceress" : pack_path(pack == Pack::Hud);
+inline std::shared_ptr<const Index> read_index(std::filesystem::path folder, uint64_t rev) {
+    auto next=std::make_shared<Index>();
+    next->revision=rev;
+    next->pack=std::move(folder);
     if(!next->pack.empty()){
         std::ifstream in(next->pack/"index.txt");std::string key,ext;
         while(in>>key>>ext){
@@ -99,9 +98,61 @@ inline std::shared_ptr<const Index> index(Pack pack) {
             next->files[key]=ext=="png"?'p':ext=="webp"?'w':'j';
         }
     }
-    current=next;return current;
+    return next;
 }
-inline std::shared_ptr<const Index> index(bool hud=false) { return index(hud ? Pack::Hud : Pack::World); }
+inline std::shared_ptr<const Index> index(bool hud=false) {
+    // Render and prepare threads can still upload textures during static teardown.
+    static auto& mutex=*new std::mutex;
+    static auto* const current=new std::shared_ptr<const Index>[2];
+    std::lock_guard lock(mutex);
+    const uint64_t rev=revision.load();
+    auto& entry=current[hud ? 1 : 0];
+    if(!entry || entry->revision!=rev) entry=read_index(pack_path(hud),rev);
+    return entry;
+}
+inline std::shared_ptr<const Index> character_index(const std::string& model) {
+    if(model.compare(0,8,"players/")!=0 || model.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789_-/")!=std::string::npos)
+        return {};
+    static auto& mutex=*new std::mutex;
+    static auto& entries=*new std::unordered_map<std::string,std::shared_ptr<const Index>>;
+    std::lock_guard lock(mutex);
+    const uint64_t rev=revision.load();
+    auto& entry=entries[model];
+    if(!entry || entry->revision!=rev) {
+        const auto base=program_folder()/"character_textures";
+        entry=read_index(base/model,rev);
+        if(entry->files.empty() && model=="players/sor/yel00")
+            entry=read_index(base/"yellow-sorceress",rev);
+    }
+    return entry;
+}
+// Boss and enemy packs: <program folder>/character_textures/monsters/<arcade model>/index.txt, one folder per model, merged
+// into one index. A texture is the same arcade image whichever monster shows it, so the lookup is by key alone; when
+// several folders list a key the alphabetically first folder supplies the file. Rebuilt when the revision changes.
+inline std::shared_ptr<const Index> monster_index() {
+    static auto& mutex=*new std::mutex;
+    static auto& current=*new std::shared_ptr<const Index>;
+    std::lock_guard lock(mutex);
+    const uint64_t rev=revision.load();
+    if(!current || current->revision!=rev) {
+        auto next=std::make_shared<Index>();
+        next->revision=rev;next->pack=program_folder()/"character_textures"/"monsters";
+        std::error_code ec;std::vector<std::filesystem::path> packs;
+        for(std::filesystem::directory_iterator it(next->pack,ec),end;!ec&&it!=end;it.increment(ec))
+            if(it->is_directory(ec))packs.push_back(it->path());
+        std::sort(packs.begin(),packs.end(),[](const auto& a,const auto& b){return a.filename().generic_u8string()<b.filename().generic_u8string();});
+        for(const auto& folder:packs){
+            const auto one=read_index(folder,rev);
+            for(const auto& [key,kind]:one->files){
+                if(!next->files.emplace(key,kind).second)continue;      // an earlier folder already supplies this key
+                next->folders.emplace(key,folder);
+                const auto a=one->alias.find(key);if(a!=one->alias.end())next->alias.emplace(key,a->second);
+            }
+        }
+        current=std::move(next);
+    }
+    return current;
+}
 // Decodes a .webp pack image to straight (non-premultiplied) RGBA, the same layout WIC's 32bppRGBA gives for PNG/JPG.
 // Returns false when the file is missing, not WebP, or not w*4 x h*4 (or 8x when allow8).
 inline bool decode_webp(const std::filesystem::path& file,uint32_t w,uint32_t h,bool allow8,std::vector<uint8_t>& result,uint32_t& factor) {
@@ -135,14 +186,14 @@ inline bool replacement_key(const std::string& key,uint32_t w,uint32_t h,std::ve
     auto active=[&]{if((hud?hud_hits:hits).fetch_add(1)==0)std::fprintf(stderr,hud?"HD HUD textures active: %s\n":"HD world textures active: %s\n",idx.pack.string().c_str());return true;};
     if(found->second=='w'){
         uint32_t factor=4;
-        if(decode_webp(idx.pack/(idx.stem(key)+".webp"),w,h,scale!=nullptr,result,factor)){if(scale)*scale=factor;return active();}
+        if(decode_webp(idx.dir(key)/(idx.stem(key)+".webp"),w,h,scale!=nullptr,result,factor)){if(scale)*scale=factor;return active();}
         if(hud?hud_trace:trace)std::fprintf(stderr,"HD texture webp rejected: %s %ux%u\n",key.c_str(),w,h);
         if(!hud)++misses;
         return false;
     }
 #endif
 #ifdef _WIN32
-    const auto file=idx.pack/(idx.stem(key)+(found->second=='p'?".png":".jpg"));
+    const auto file=idx.dir(key)/(idx.stem(key)+(found->second=='p'?".png":".jpg"));
     struct Wic {
         IWICImagingFactory* factory=nullptr;bool com=false;
         Wic(){HRESULT hr=CoInitializeEx(nullptr,COINIT_MULTITHREADED);com=SUCCEEDED(hr);CoCreateInstance(CLSID_WICImagingFactory,nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&factory));}
@@ -168,11 +219,16 @@ inline bool replacement_key(const std::string& key,uint32_t w,uint32_t h,std::ve
     return false;
 }
 
-inline bool replacement(const uint8_t* rgba,uint32_t w,uint32_t h,std::vector<uint8_t>& result,bool hud=false,uint32_t* scale=nullptr,bool yellow_sorceress=false) {
+inline bool replacement(const uint8_t* rgba,uint32_t w,uint32_t h,std::vector<uint8_t>& result,bool hud=false,
+                        uint32_t* scale=nullptr,const std::string& character_model={}) {
     if(!(hud?hud_enabled:enabled).load()||!w||!h||w>256||h>256)return false;
     const auto key = identity(rgba,w,h);
-    if (yellow_sorceress && !hud) {
-        const auto pack = index(Pack::YellowSorceress);
+    if (!character_model.empty() && !hud) {
+        const auto pack=character_index(character_model);
+        if (pack && pack->files.count(key) && replacement_key(key,w,h,result,false,scale,pack.get())) return true;
+    }
+    if (!hud) {   // bosses and enemies: after the player's own outfit, before the optional world pack
+        const auto pack=monster_index();
         if (pack->files.count(key) && replacement_key(key,w,h,result,false,scale,pack.get())) return true;
     }
     return replacement_key(key,w,h,result,hud,scale);

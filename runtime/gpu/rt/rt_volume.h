@@ -142,6 +142,8 @@ struct FogLook {
     float cloud_size = 40.0f;     // units per noise tile (size of the banks)
     float cloud_far = 1.4f;       // the lower sheet shows where the surface lies beyond this x the focus depth (the island, a lower deck stay clear)
     float glow_nort = 1.0f;       // the lights' glow limits without a ray-traced scene (the world then shows less of the lights than the fog would)
+    // smoke pass (agent smoke, 2026-12-03): thin wisps rising from fires and lava, leaning with the shared wind (0 = none)
+    float plume = 1.0f;
 };
 // level: the level inside the realm (0x8021CBE8 & 255), -1 = unknown; per-level looks follow the realm's (art pass)
 inline FogLook fog_look(int realm, int level = -1) {
@@ -168,6 +170,11 @@ inline FogLook fog_look(int realm, int level = -1) {
     // also depth: the floor at the heroes' feet clear (the ground layer thins to a quarter before the focus), the air's light thin
     // near and as before in the distance (aerial haze), the air's ambient under a lower limit
     const auto daylight = [&] { l.day_near = 0.25f; l.haze = 0.6f; l.air_cap = 0.06f; };
+    // smoke pass (agent smoke, 2026-12-03, user: the smoke about 30 % more visible): the smoke realms (lava caves, Underworld,
+    // battlefield, the fire nebula) get 2.4 x the ground layer's depth and 2.5 x the air, under a cap at most 0.44 (enemies,
+    // pickups and exits read through). Measured at the menu's Medium: mean |fog - off| over the ten smoke snapshots 3.01 -> 3.73
+    // (+24 %, with the clear zones round characters and the Underworld's lower glow; without the Underworld 2.79 -> 3.65, +31 %)
+    const auto smoky = [&] { l.ground *= 2.4f; l.air *= 2.5f; l.ground_cap = std::min(l.ground_cap * 1.32f, 0.44f); };
     switch (realm) {
     case 1:                                                                                              // castle: cold floor mist in the halls
         set(0.30f, 1.3f, 0.36f, 0.50f, 0.86f, 0.92f, 1.00f, 0.7f, 0.5f);
@@ -180,7 +187,7 @@ inline FogLook fog_look(int realm, int level = -1) {
     case 2:
         if (level <= 0) { set(0.32f, 1.4f, 0.36f, 0.52f, 0.92f, 0.97f, 1.00f, 1.0f, 2.1f); l.ambient = 3.8f; daylight(); }        // B1 valley: cool valley mist
         else { set(0.20f, 1.3f, 0.32f, 0.40f, 0.86f, 0.80f, 0.76f, 1.4f, 2.1f); l.ambient = 1.0f; l.pale_dark = 1.1f; l.air = 0.85f; l.air_pale = 0.6f; l.key_bound = 0.25f; l.glow_air = 0.10f; l.glow_ground = 0.18f;
-               hue2(1.25f, 0.90f, 0.70f, 0.40f); l.glow_nort = 0.4f; }                                                 // lava caves: smoke and steam, barely paler than the lava-lit rock (a pale veil brightened the caves; art pass 3: B5 without ray tracing +6 from the lights' glow)
+               hue2(1.25f, 0.90f, 0.70f, 0.40f); l.glow_nort = 0.4f; smoky(); }                                                 // lava caves: smoke and steam, barely paler than the lava-lit rock (a pale veil brightened the caves; art pass 3: B5 without ray tracing +6 from the lights' glow)
         break;
     case 3:  set(0.24f, 0.9f, 0.32f, 0.45f, 1.00f, 0.94f, 0.84f, 2.6f, 0.2f); l.wisp = 1.0f; l.ambient = 3.2f; l.air = 1.1f;
              hue2(1.08f, 1.00f, 0.88f, 0.35f); daylight(); break;                                                     // desert: dust drifting low, fast
@@ -191,16 +198,23 @@ inline FogLook fog_look(int realm, int level = -1) {
     case 5:  set(0.26f, 1.2f, 0.34f, 0.48f, 1.00f, 0.95f, 0.86f, 0.5f, 2.8f); l.air = 1.15f; l.air_glow_k = 1.2f; l.glow_core = 0.30f;   // (art pass 2: lamp-lit incense keeps a wider glow)
              hue2(1.10f, 1.00f, 0.78f, 0.30f); daylight(); break;                                                     // temple: incense, gold
     case 6:  set(0.30f, 1.6f, 0.36f, 0.52f, 0.78f, 0.70f, 0.66f, 1.0f, 4.0f); l.ambient = 1.2f; l.pale_dark = 1.2f; l.air = 1.1f; l.air_pale = 0.7f; l.key_bound = 0.3f; l.air_height = 9.0f;
-             l.air_glow_k = 1.1f; l.glow_air = 0.18f; l.glow_ground = 0.28f; hue2(1.40f, 0.85f, 0.55f, 0.50f); break;  // Underworld: smoke and ember-lit haze
+             l.air_glow_k = 1.1f; l.glow_air = 0.18f; l.glow_ground = 0.28f; hue2(1.40f, 0.85f, 0.55f, 0.50f); smoky();
+             // smoke pass (transparent-effects audit): the lava glow in the denser smoke washed the right half of desert_to_hell at
+             // 36 s orange-white at High; the lights' glow in the Underworld is scaled back (the glow grows with the density)
+             l.air_glow_k *= 0.45f; l.glow_air *= 0.55f; l.glow_ground *= 0.6f;
+             break;  // Underworld: smoke and ember-lit haze
     case 7:  set(0.30f, 1.4f, 0.36f, 0.52f, 0.88f, 0.94f, 1.00f, 0.9f, 5.1f); l.ambient = 3.8f; break;             // province: cool evening mist (art pass 3: not a daylight look, the towns are dusk; it sank G4 / G5 near the camera)
     case 8:  set(0.30f, 2.2f, 0.38f, 0.50f, 0.92f, 0.90f, 0.88f, 1.3f, 3.3f); l.air = 1.0f; l.air_pale = 0.8f; l.key_bound = 0.3f; l.air_contrast = 3.2f; l.glow_air = 0.10f; l.ambient = 2.4f; l.pale_dark = 1.5f;
              hue2(1.12f, 1.00f, 0.84f, 0.40f);                                                                        // battlefield: smoke and dust, tall
              if (level == 1) dark_room();                                                                             // art pass 2: H2, the darkest
+             else smoky();                                                                                            // smoke pass (H2 keeps its dark-room look)
              if (level == 2 || level == 3) { l.ambient = 1.6f; l.pale_dark = 1.2f; l.pool_raise = 1.2f; }           // art pass 2: H3 / H4 at night: the mist in the torch pools no white sheet
              break;
     case 9:  set(0.42f, 0.9f, 0.40f, 0.70f, 0.86f, 0.95f, 1.00f, 2.2f, 0.9f); l.wisp = 1.0f; l.ambient = 3.0f; daylight(); break;  // ice: low, breath-like blown fog
     case 10: set(0.34f, 1.6f, 0.34f, 0.58f, 0.92f, 0.86f, 1.00f, 0.5f, 1.9f); l.ambient = 2.6f; hue2(1.20f, 0.85f, 0.95f, 0.55f);
-             l.glow_core = 0.32f; daylight(); break;                                                                   // dream: violet and rose, lighter than before (art pass 2: its lantern-lit banks keep a wider glow)
+             l.glow_core = 0.32f; daylight();
+             if (level == 0) l.glow_core = 0.15f;   // smoke pass (transparent-effects audit): J1's booth lamps laid a beige veil over the booth and its vendor (booth luma off 67.5, wide glow 75-78, 0.15: 68.7)
+             break;                                                                   // dream: violet and rose, lighter than before (art pass 2: its lantern-lit banks keep a wider glow)
     // art pass 3: the sky decks get real cloud wisps: a sheet under the decks (over the void, the lake, the acid; full strength only
     // where the surface lies 9 units under it and far beyond the focus, so a lower deck or the island stays clear) and a thin one
     // over the heroes' heads (at most 0.10),
@@ -218,7 +232,7 @@ inline FogLook fog_look(int realm, int level = -1) {
         case 3: set(0.34f, 1.1f, 0.36f, 0.60f, 0.80f, 0.92f, 1.10f, 0.4f, 0.8f); hue2(0.85f, 1.00f, 1.25f, 0.45f); break;   // S4 blue tile maze: cold dry-ice mist
         case 4: set(0.30f, 1.0f, 0.34f, 0.55f, 1.00f, 0.86f, 0.76f, 2.0f, 2.4f); l.wisp = 1.0f; hue2(1.15f, 0.95f, 0.80f, 0.35f); break;  // S5 red canyon: dust in the trenches
         case 5: set(0.36f, 1.0f, 0.36f, 0.62f, 0.88f, 0.96f, 1.00f, 1.2f, 0.3f); break;                                   // S6 canals: low mist over the water
-        case 8: set(0.20f, 1.3f, 0.30f, 0.40f, 0.90f, 0.78f, 0.70f, 1.0f, 3.0f); l.ambient = 1.2f; l.air_pale = 0.7f; hue2(1.40f, 0.85f, 0.55f, 0.45f); break;  // S9 fire nebula: ember smoke, no pale veil
+        case 8: set(0.20f, 1.3f, 0.30f, 0.40f, 0.90f, 0.78f, 0.70f, 1.0f, 3.0f); l.ambient = 1.2f; l.air_pale = 0.7f; hue2(1.40f, 0.85f, 0.55f, 0.45f); smoky(); break;  // S9 fire nebula: ember smoke, no pale veil
         default: break;
         }
         break;
@@ -228,7 +242,8 @@ inline FogLook fog_look(int realm, int level = -1) {
 }
 struct FogActor { float pos[3] = {}; float radius = 1.0f; float vel[3] = {}; float strength = 1.0f; };     // world space; velocity in units per second
 struct FogBlast { float pos[3] = {}; float radius = 1.0f; float strength = 1.0f; float age = 0.0f; };      // age 0..1 over its life
-struct FogSource { float pos[3] = {}; float radius = 1.0f; float ground = 0.0f; float air = 0.0f; };       // extra fog the ground layer rests at; haze dome
+struct FogSource { float pos[3] = {}; float radius = 1.0f; float ground = 0.0f; float air = 0.0f;         // extra fog the ground layer rests at; haze dome
+                  float plume = 0.0f; float plume_height = 0.0f; };                                          // smoke pass: a rising wisp of smoke (amount, height in units)
 struct FogParams {
     int level = 0;                 // 1 standard, 2 high
     float mood_light = 1.0f;       // level of the key light in the fog: the lighting mood's level of the authored fog colour (1 arcade)
@@ -497,6 +512,7 @@ public:
             c.off_air[3] = wrap(fp.wind_travel * 1.6 * cs); c.off_ev[3] = wrap(fp.wind_travel * 2.2 * cs);
         }
         c.cloud3[0] = std::max(look.cloud_far, 0.0f);
+        c.cloud3[1] = wrap(fp.time * 1.3 * 0.6 / 7.0); c.cloud3[2] = std::max(look.plume, 0.0f);   // smoke pass: the plumes' noise rises 1.3 units / s (tiles of 7 units, height squashed 0.6)
         for (uint32_t i = 0; i < na; ++i) {
             const FogActor& a = fp.actors[i];
             const float v[8] = {a.pos[0], a.pos[1], a.pos[2], a.radius, a.vel[0], a.vel[1], a.vel[2], a.strength};
@@ -509,8 +525,29 @@ public:
         }
         for (uint32_t i = 0; i < ns; ++i) {
             const FogSource& s = fp.sources[i];
-            const float v[8] = {s.pos[0], s.pos[1], s.pos[2], s.radius, s.ground, s.air, 0, 0};
+            const float v[8] = {s.pos[0], s.pos[1], s.pos[2], s.radius, s.ground, s.air, s.plume, s.plume_height};
             std::memcpy(c.src[i * 2], v, sizeof v);
+        }
+        {   // smoke pass: the sphere that holds all of a source's smoke (fog_smoke of rt_fog.hlsl: its axis and the profile's reach,
+            // x2 <= 6 at the widest), so the apply pass skips a source on every pixel whose view line passes outside it, and the
+            // number of sources its loop has to visit. Conservative (a little wider than the smoke): the picture is the same.
+            uint32_t visit = 0;
+            for (uint32_t i = 0; i < 16; ++i) {
+                float* o = c.smoke[i];
+                o[0] = o[1] = o[2] = 0.0f; o[3] = -1e30f;
+                if (i >= ns || fp.sources[i].plume == 0.0f) continue;
+                const FogSource& s = fp.sources[i];
+                const bool puff = s.plume < 0.0f;
+                const float h = puff ? s.radius * 0.5f : std::max(s.plume_height, 1.0f);
+                const float ax[3] = {puff ? 0.0f : c.wind[0] * h * 0.8f, h, puff ? 0.0f : c.wind[1] * h * 0.8f};
+                const float y0 = puff ? s.pos[1] + s.radius * 0.45f : s.pos[1];
+                const float wide = std::max(puff ? s.radius : s.radius * 0.77f, 0.032f);          // the shader holds w * w at 1e-3 at least
+                const float r = 0.5f * std::sqrt(ax[0] * ax[0] + ax[1] * ax[1] + ax[2] * ax[2]) + 2.4495f * wide;
+                o[0] = s.pos[0] + 0.5f * ax[0]; o[1] = y0 + 0.5f * ax[1]; o[2] = s.pos[2] + 0.5f * ax[2];
+                o[3] = r * r * 1.04f + 0.05f;
+                visit = i + 1;
+            }
+            c.cloud3[3] = static_cast<float>(visit);
         }
         std::memcpy(c.bn, kFogBlueNoise, sizeof c.bn);
         std::memcpy(cbf1_p_[ring], &c, sizeof c);
@@ -559,6 +596,7 @@ public:
         list->Dispatch(((w_ + 1) / 2 + 7) / 8, ((h_ + 1) / 2 + 7) / 8, 1);
         transition(list, fp.colour, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
         transition(list, fog_scene_.get(), kUav, kSr);
+        list->EndQuery(fog_qheap_.get(), D3D12_QUERY_TYPE_TIMESTAMP, 3);
         // ground level: splat, merge, opening (3 cells), closing (5 cells), eased result
         list->SetPipelineState(fog_map_.get());
         if (!maps_hist) map_pass(0, 0, kFogScratchA, kFogScratchA);
@@ -568,6 +606,7 @@ public:
             list->Dispatch((p.window[2] - p.window[0] + stride - 1) / stride, (p.window[3] - p.window[1] + stride - 1) / stride, 1);
         }
         uav_barrier(list);
+        list->EndQuery(fog_qheap_.get(), D3D12_QUERY_TYPE_TIMESTAMP, 6);
         list->SetPipelineState(fog_map_.get());
         map_pass(1, 0, kFogScratchA, kFogScratchA);
         map_pass(2, 3, kFogScratchA, kFogScratchB); map_pass(3, 3, kFogScratchB, kFogScratchA);
@@ -577,10 +616,12 @@ public:
         map_pass(6, 0, kFogScratchA, kFogScratchA);
         transition(list, fog_level_.get(), kUav, kSr);
         // wake and sources
+        list->EndQuery(fog_qheap_.get(), D3D12_QUERY_TYPE_TIMESTAMP, 7);
         list->SetPipelineState(fog_flow_pso_.get());
         list->Dispatch(fog_n_ / 8, fog_n_ / 8, 1);
         transition(list, fog_flow_[fcur].get(), kUav, kSr);
         // froxels
+        list->EndQuery(fog_qheap_.get(), D3D12_QUERY_TYPE_TIMESTAMP, 4);
         if (scene) {
             list->SetComputeRootSignature(rs_fog_rt_.get());
             list->SetComputeRootConstantBufferView(0, b0);
@@ -595,6 +636,7 @@ public:
         }
         list->Dispatch((g.x + 3) / 4, (g.y + 3) / 4, (g.z + 3) / 4);
         uav_barrier(list);
+        list->EndQuery(fog_qheap_.get(), D3D12_QUERY_TYPE_TIMESTAMP, 5);
         if (scene) bind();
         list->SetPipelineState(fog_integrate_[ms].get());
         list->Dispatch((g.x + 7) / 8, (g.y + 7) / 8, 1);
@@ -609,7 +651,7 @@ public:
         list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         list->DrawInstanced(3, 1, 0, 0);
         list->EndQuery(fog_qheap_.get(), D3D12_QUERY_TYPE_TIMESTAMP, 2);
-        list->ResolveQueryData(fog_qheap_.get(), D3D12_QUERY_TYPE_TIMESTAMP, 0, 3, fog_qbuf_[ring].get(), 0);
+        list->ResolveQueryData(fog_qheap_.get(), D3D12_QUERY_TYPE_TIMESTAMP, 0, kFogQueries, fog_qbuf_[ring].get(), 0);
         fog_recorded_[ring] = true;
         // back to the states the next frame starts from; the flow textures change roles
         transition(list, fog_level_.get(), kSr, kUav);
@@ -719,6 +761,9 @@ private:
         if (t[1] >= t[0] && t[2] >= t[1] && t[3] >= t[2] && (t[3] - t[0]) * k < 1000.0) {
             timings_.volume_ms = (t[1] - t[0]) * k; timings_.contact_ms = (t[2] - t[1]) * k; timings_.apply_ms = (t[3] - t[2]) * k;
         }
+        // GDL_SCENE_FOG_TIMING (tools only): the timings of every frame on stderr
+        static const bool vol_timing = std::getenv("GDL_SCENE_FOG_TIMING") != nullptr;
+        if (vol_timing) std::fprintf(stderr, "vol timing: volume %.4f contact %.4f apply %.4f\n", timings_.volume_ms, timings_.contact_ms, timings_.apply_ms);
         D3D12_RANGE wr{0, 0};
         qbuf_[ring]->Unmap(0, &wr);
     }
@@ -852,10 +897,11 @@ private:
     // descriptor slots after first_ (UAV / SRV pairs where a pass samples the texture)
     enum : uint32_t { kFogAcc = 8, kFogCand, kFogScratchA, kFogScratchB, kFogLevelUav, kFogLevelSrv, kFogFlowUav, kFogFlowSrv, kFogFlow1Uav, kFogFlow1Srv,
                       kFogNoiseUav, kFogNoiseSrv, kFogSceneUav, kFogSceneSrv, kFogColourSrv, kFogBrightUav };   // 8..23
-    static constexpr uint32_t kFogQueries = 3;
+    static constexpr uint32_t kFogQueries = 8;       // start, end of the compute passes, end of the apply pass; GDL_SCENE_FOG_TIMING: picture grids, maps and flow, inject
     struct CbFog {                  // FogFrame of rt_fog.hlsl
         float lf[4], map[4], org[4], floor[4], ground[4], air[4], amb[4], tint[4], cap[4], scale[4], off_air[4], off_gnd[4], off_ev[4], noise[4], mist[4], wind[4], dbg[4], counts[4], scene[4], art[4], mist2[4], glow[4];
         float day[4], cloud[4], cloud2[4], cloud3[4];     // art pass 3
+        float smoke[16][4];                               // smoke pass: bounding sphere of each source's smoke (lf_smoke)
         uint32_t u0[4], u1[4], u2[4], u3[4];
         float actor[32][4], blast[16][4], src[32][4];
         uint32_t bn[1024];
@@ -959,6 +1005,11 @@ private:
         if (FAILED(queue->GetTimestampFrequency(&freq)) || !freq || FAILED(fog_qbuf_[ring]->Map(0, &rr, reinterpret_cast<void**>(&t)))) return;
         const double k = 1000.0 / static_cast<double>(freq);
         if (t[1] >= t[0] && t[2] >= t[1] && (t[2] - t[0]) * k < 1000.0) { fog_timings_.volume_ms = (t[1] - t[0]) * k; fog_timings_.apply_ms = (t[2] - t[1]) * k; }
+        // GDL_SCENE_FOG_TIMING (tools only): the two timings of every frame on stderr (compute passes, apply pass)
+        static const bool fog_timing = std::getenv("GDL_SCENE_FOG_TIMING") != nullptr;
+        if (fog_timing)
+            std::fprintf(stderr, "fog timing: froxel %.4f apply %.4f (grids %.4f maps %.4f inject %.4f integrate %.4f; splat %.4f level %.4f flow %.4f)\n", fog_timings_.volume_ms, fog_timings_.apply_ms,
+                         (t[3] - t[0]) * k, (t[4] - t[3]) * k, (t[5] - t[4]) * k, (t[1] - t[5]) * k, (t[6] - t[3]) * k, (t[7] - t[6]) * k, (t[4] - t[7]) * k);
         D3D12_RANGE wr{0, 0};
         fog_qbuf_[ring]->Unmap(0, &wr);
     }

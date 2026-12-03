@@ -38,6 +38,8 @@ void attach_dcs_rom_bytes(Machine &machine,const std::vector<uint8_t> &rom,const
 // member is missing or has the wrong size. A different content is attached
 // and reported (only the version text is read from it).
 std::string attach_boot_rom_from_zip(const std::string &rom_zip);
+// Attaches a pre-extracted 512 KiB boot EPROM gauntdl.bin without re-reading the ZIP archive.
+std::string attach_boot_rom_bytes(const std::vector<uint8_t> &rom,const std::string &rom_zip);
 
 // Play-mode file checks. Both throw std::runtime_error with a message meant for
 // the player: which file, what is wrong, where it belongs. They are cheap: the
@@ -45,6 +47,10 @@ std::string attach_boot_rom_from_zip(const std::string &rom_zip);
 // 1.4 MB executable read from it, never by hashing the 3 GB image.
 std::vector<uint8_t> verify_and_read_game_executable(const std::string &disk_image);
 std::vector<uint8_t> verify_and_read_sound_rom(const std::string &rom_zip);
+// Reads the ROM archive once, verifying vegassio.bin (throws on mismatch/missing)
+// and also extracting gauntdl.bin when present (records any error in boot_rom_error).
+void verify_and_read_rom_set(const std::string &rom_zip,std::vector<uint8_t> &sound_rom,
+                             std::vector<uint8_t> &boot_rom,std::string &boot_rom_error);
 // Writes a complete temporary file beside `path`, flushes it and renames it
 // over `path`. The old file survives any failure. Creates the folder.
 void write_file_atomically(const std::string &path,const std::vector<uint8_t> &bytes);

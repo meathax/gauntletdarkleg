@@ -648,6 +648,43 @@ struct SceneRenderer::Impl {
     Com<ID3DBlob> ps_soft_depth;
     Com<ID3D12PipelineState> pso_soft_depth;
     Com<ID3D12Resource> water_base, water_surf, water_geo, water_depth;
+    // PS / PSRT (and their fluid variants) with the depth test and write before shading, for draws that never discard
+    // (solid_ok). Not compiled: early_z_blob() derives each from the compiled shader, so the start-up compile is unchanged.
+    Com<ID3DBlob> ps_solid, ps_rt_solid, ps_fluid_solid[4], ps_rt_fluid_solid[4];
+    bool solid_draw = false;                // the next submit() is such a draw
+    bool solid_on = true;                   // GDL_SCENE_EARLY_Z=0 switches the early depth test off (comparison runs)
+    // Alpha of the Voodoo combine (scene_shaders.h voodoo_combine) when it is 1 for every pixel of a draw whatever the
+    // iterated alpha is: the texture alpha is 1 (no texture, or every texel opaque) and the path takes constants only.
+    static bool combine_alpha_one(uint32_t fbz, float c0a, float c1a, bool tex_alpha_one) {
+        const float unknown = std::numeric_limits<float>::quiet_NaN();
+        const float tex_a = tex_alpha_one ? 1.0f : unknown;
+        const uint32_t as = (fbz >> 2) & 3;
+        const float a_other = as == 0 ? unknown : (as == 1 ? tex_a : c1a);
+        const float a_local = ((fbz >> 5) & 3) == 1 ? c0a : unknown;
+        float a = (fbz & 0x20000) ? 0.0f : a_other;
+        if (fbz & 0x40000) a -= a_local;
+        const uint32_t m = (fbz >> 19) & 7;
+        float ab = 0.0f;
+        if (m == 1 || m == 3) ab = a_local; else if (m == 2) ab = a_other; else if (m == 4) ab = tex_a;
+        if (!(fbz & 0x400000)) ab = 1.0f - ab;
+        a *= ab;
+        if ((fbz >> 23) & 3) a += a_local;
+        if (std::isnan(a)) return false;
+        a = std::min(std::max(a, 0.0f), 1.0f);
+        if (fbz & 0x2000000) a = 1.0f - a;
+        return a == 1.0f;
+    }
+    // A draw none of whose pixels the pixel shader can discard: no alpha-tested texel (the alpha is 1 everywhere), no death
+    // or summoning cut-out, no alpha-to-coverage. Such a draw takes PSSolid / PSRTSolid (depth test and write before
+    // shading); the picture is the same, pixels behind what is already drawn are no longer shaded.
+    bool solid_ok(const DrawState& st, const DrawCB& cb, const Tex* t0) const {
+        if (!solid_on || opt.exact565 || !st.depth_test || st.atest_ref > 128) return false;
+        if (cb.flags & (F_SCREEN | F_EXACT | F_PARTICLE | F_HOST_GLOW | F_GLOW_CARD | F_WORLD_FAN | F_DEATH_CUTOUT | F_ALPHA_MASK1 | F_A2C)) return false;
+        if (((cb.rtpad[1] >> 8) & 255u) != 0u) return false;                    // summoning: unformed pixels are discarded
+        if (opt.msaa > 1 && st.atest_ref >= 0x80) return false;                 // alpha to coverage (submit())
+        const bool textured = t0 && t0->valid;
+        return combine_alpha_one(st.fbz, st.c0[3], st.c1[3], !textured || (t0->opaque && !t0->cutout));
+    }
     Com<ID3DBlob> ps_water, ps_water_resolve, ps_fluid[4], ps_rt_fluid[4];      // ps_fluid / ps_rt_fluid: PS / PSRT with the lava, ice, goo and water shading (GDL_FLUID_PS), for fluid draws only
     uint32_t fluid_draw = 0;                  // 1 lava, 2 ice, 3 the rest (water, goo): which fluid pixel shader the next draw uses
     Com<ID3D12PipelineState> pso_water_surface, pso_water_surface_nocull, pso_water_surface_z, pso_water_surface_z_nocull, pso_water_resolve;
@@ -942,6 +979,69 @@ struct SceneRenderer::Impl {
         return weathering::shader_source(relight_.shader_source(slime_shader_source(ssp_source(sky_backdrop_source(character_shader_source())))), weathering_level);   // + lighting mood (scene_relight.h), surface weathering (scene_weathering.h), living slimes (scene_slime.inl)
     }
     std::string scene_text_;   // set only while compile_parallel() runs: the text built once, read by its threads
+    // Checksum of a DXBC container (the MD5 rounds over everything after the checksum, with the container's own final block).
+    static void dxbc_checksum(const uint8_t* data, size_t size, uint32_t out[4]) {
+        static const uint8_t shift[16] = {7, 12, 17, 22, 5, 9, 14, 20, 4, 11, 16, 23, 6, 10, 15, 21};
+        uint32_t st[4] = {0x67452301u, 0xefcdab89u, 0x98badcfeu, 0x10325476u};
+        auto block = [&](const uint8_t* b) {
+            uint32_t m[16];
+            std::memcpy(m, b, 64);
+            uint32_t a = st[0], bb = st[1], c = st[2], d = st[3];
+            for (uint32_t i = 0; i < 64; ++i) {
+                uint32_t f, g;
+                if (i < 16) { f = (bb & c) | (~bb & d); g = i; }
+                else if (i < 32) { f = (d & bb) | (~d & c); g = (5 * i + 1) & 15; }
+                else if (i < 48) { f = bb ^ c ^ d; g = (3 * i + 5) & 15; }
+                else { f = c ^ (bb | ~d); g = (7 * i) & 15; }
+                f += a + static_cast<uint32_t>(std::fabs(std::sin(static_cast<double>(i + 1))) * 4294967296.0) + m[g];
+                const uint32_t r = shift[(i >> 4) * 4 + (i & 3)];
+                a = d; d = c; c = bb; bb += (f << r) | (f >> (32 - r));
+            }
+            st[0] += a; st[1] += bb; st[2] += c; st[3] += d;
+        };
+        const uint8_t* p = data + 20;
+        const size_t n = size - 20, full = n - n % 64, rest = n - full;
+        const uint32_t bits = static_cast<uint32_t>(n * 8), bits2 = static_cast<uint32_t>((n * 8) >> 2) | 1u;
+        for (size_t o = 0; o < full; o += 64) block(p + o);
+        uint8_t last[64] = {};
+        if (rest >= 56) {
+            std::memcpy(last, p + full, rest); last[rest] = 0x80; block(last);
+            std::memset(last, 0, 64); std::memcpy(last, &bits, 4); std::memcpy(last + 60, &bits2, 4); block(last);
+        } else {
+            std::memcpy(last, &bits, 4); std::memcpy(last + 4, p + full, rest); last[4 + rest] = 0x80; std::memcpy(last + 60, &bits2, 4); block(last);
+        }
+        std::memcpy(out, st, 16);
+    }
+    // The same pixel shader with the depth test and write before shading ([earlydepthstencil]): a copy of the compiled
+    // code with that one global flag set (bit 13 of the dcl_globalFlags token, the first instruction) and the container
+    // checksum renewed. FXC gives these very bytes for the attribute; taking them from the compiled shader costs no
+    // second compile. Null (the draw keeps the normal shader) when the container is not what is expected.
+    static Com<ID3DBlob> early_z_blob(ID3DBlob* src) {
+        Com<ID3DBlob> out;
+        if (!src || src->GetBufferSize() < 64) return out;
+        const size_t size = src->GetBufferSize();
+        const uint8_t* in = static_cast<const uint8_t*>(src->GetBufferPointer());
+        uint32_t sum[4], count = 0;
+        dxbc_checksum(in, size, sum);
+        if (std::memcmp(in, "DXBC", 4) != 0 || std::memcmp(in + 4, sum, 16) != 0) return out;      // not a container this code understands
+        std::memcpy(&count, in + 28, 4);
+        for (uint32_t k = 0; k < count && 32 + 4 * static_cast<size_t>(k) + 4 <= size; ++k) {
+            uint32_t off = 0, token = 0;
+            std::memcpy(&off, in + 32 + 4 * k, 4);
+            if (static_cast<size_t>(off) + 20 > size || (std::memcmp(in + off, "SHEX", 4) != 0 && std::memcmp(in + off, "SHDR", 4) != 0)) continue;
+            std::memcpy(&token, in + off + 16, 4);                       // after the chunk header, the version and the length
+            if ((token & 0x7FFu) != 106u || ((token >> 24) & 0x7Fu) != 1u) return out;                 // not dcl_globalFlags
+            if (FAILED(D3DCreateBlob(size, out.put()))) { out = Com<ID3DBlob>(); return out; }
+            uint8_t* d = static_cast<uint8_t*>(out->GetBufferPointer());
+            std::memcpy(d, in, size);
+            token |= 1u << 13;                                           // forceEarlyDepthStencil
+            std::memcpy(d + off + 16, &token, 4);
+            dxbc_checksum(d, size, sum);
+            std::memcpy(d + 4, sum, 16);
+            return out;
+        }
+        return out;
+    }
     Com<ID3DBlob> compile(const char* entry, const char* target, const char* extra_macro = nullptr) {
         // bytecode cache: <dir>/scene_<entry>_<fnv1a of the source>.cso
         std::string built;
@@ -1254,6 +1354,8 @@ struct SceneRenderer::Impl {
             std::vector<CompileJob> jobs;
             static const char* const fk[4] = {nullptr, "GDL_FLUID_LAVA", "GDL_FLUID_ICE", "GDL_FLUID_MISC"};
             if (rt) jobs.push_back({&ps_rt, "PSRT", "ps_5_0", nullptr});
+            if (const char* e = std::getenv("GDL_SCENE_EARLY_Z")) solid_on = std::atoi(e) != 0;
+            if (const char* e = std::getenv("GDL_SCENE_LIGHTING_MOOD_DEBUG")) if (std::atoi(e) != 0) solid_on = false;    // its measurement view discards pixels
             if (water_on && rt) for (int k = 1; k < 4; ++k) jobs.push_back({&ps_rt_fluid[k], "PSRT", "ps_5_0", fk[k]});
             if (slime_level && rt) jobs.push_back({&ps_rt_slime, "PSRT", "ps_5_0", "GDL_SLIME"});   // living slime cards (scene_slime.inl)
             jobs.push_back({&ps, "PS", "ps_5_0", nullptr});
@@ -1265,6 +1367,11 @@ struct SceneRenderer::Impl {
             jobs.push_back({&ps_mask, "PSMask", "ps_5_0", nullptr});
             jobs.push_back({&vs, "VS", "vs_5_0", nullptr});
             compile_parallel(jobs);
+            if (solid_on) {
+                ps_solid = early_z_blob(ps.get()); ps_rt_solid = early_z_blob(ps_rt.get());
+                if (!ps_solid) std::fprintf(stderr, "scene: early depth test not available (pixel shader container not recognised)%s", "\n");
+                for (int k = 1; k < 4; ++k) { ps_fluid_solid[k] = early_z_blob(ps_fluid[k].get()); ps_rt_fluid_solid[k] = early_z_blob(ps_rt_fluid[k].get()); }
+            }
         }
         if (soft_on || spfx.soft) ps_soft_depth = compile(opt.msaa > 1 ? "PSSoftDepthMS" : "PSSoftDepth", "ps_5_0");
         vs_post = compile("VSPost", "vs_5_0"); ps_accum = compile("PSAccum", "ps_5_0"); ps_smoke = compile("PSSmoke", "ps_5_0");
@@ -1458,7 +1565,7 @@ struct SceneRenderer::Impl {
                              (rt_frame ? 0x2000u : 0) | (particle ? 0x4000u : 0) | (tess_draw ? 0x20000u : 0u) |
                              ((glow_overlay && rt_frame && st.zwrite) ? 0x40000u : 0u) |
                              ((cutout_overlay && !glow_overlay && rt_frame && st.zwrite) ? 0x80000u : 0u) |
-                             ((glow_overlay && !exact) ? 0x100000u : 0u) | (fluid_draw << 21) | (slime_draw ? 0x800000u : 0u);
+                             ((glow_overlay && !exact) ? 0x100000u : 0u) | (fluid_draw << 21) | (slime_draw ? 0x800000u : 0u) | (solid_draw ? 0x2000000u : 0u);
         auto it = psos.find(key);
         if (it != psos.end()) return it->second.get();
         static const D3D12_INPUT_ELEMENT_DESC layout[] = {
@@ -1479,6 +1586,10 @@ struct SceneRenderer::Impl {
         ID3DBlob* pblob = rt_frame ? ps_rt.get() : ps.get();
         if (fluid_draw) { ID3DBlob* f = rt_frame ? ps_rt_fluid[fluid_draw].get() : ps_fluid[fluid_draw].get(); if (f) pblob = f; }
         if (slime_draw) { ID3DBlob* f = rt_frame ? ps_rt_slime.get() : ps_slime.get(); if (f) pblob = f; }   // scene_slime.inl
+        if (solid_draw) {
+            ID3DBlob* f = fluid_draw ? (rt_frame ? ps_rt_fluid_solid[fluid_draw].get() : ps_fluid_solid[fluid_draw].get()) : (rt_frame ? ps_rt_solid.get() : ps_solid.get());
+            if (f) pblob = f;
+        }
         d.PS = {pblob->GetBufferPointer(), pblob->GetBufferSize()};
         if (tess_draw && hs_disp && ds_disp) {
             d.HS = {hs_disp->GetBufferPointer(), hs_disp->GetBufferSize()};
@@ -1835,7 +1946,7 @@ struct SceneRenderer::Impl {
     // Any thread (device calls only): the texture and its filled upload buffer.
     // hud_alias: HUD pack key to show instead of the texels' own (code_char_art: a code character's select column).
     std::shared_ptr<PreparedTexture> prepare(const uint8_t* rgba, uint32_t w, uint32_t h, uint32_t texture_mode, bool world_texture=false, bool hud_hd=false,
-                                             const std::string* hud_alias=nullptr, bool yellow_sorceress=false) {
+                                             const std::string* hud_alias=nullptr, const std::string& character_model={}) {
         const uint32_t logical_w=w,logical_h=h;
         const uint8_t* const original=rgba;   // the decoded arcade texels: hashes and class maps are keyed by them
         std::vector<uint8_t> hd_replacement;
@@ -1844,7 +1955,7 @@ struct SceneRenderer::Impl {
         std::string hud_id;
         if(hud_pack&&gdl::textures::hud_enabled.load()&&w&&h&&w<=256&&h<=256)hud_id=hud_alias?*hud_alias:gdl::textures::identity(rgba,w,h);
         const bool hd_hud_art=hud_pack?!hud_id.empty()&&gdl::textures::replacement_key(hud_id,w,h,hd_replacement,true,&hd_scale)
-                                      :world_texture&&gdl::textures::replacement(rgba,w,h,hd_replacement,false,&hd_scale,yellow_sorceress);
+                                      :world_texture&&gdl::textures::replacement(rgba,w,h,hd_replacement,false,&hd_scale,character_model);
         if(hd_hud_art){rgba=hd_replacement.data();w*=hd_scale;h*=hd_scale;}
         const auto prep_t0 = std::chrono::steady_clock::now();
         auto out = std::make_shared<PreparedTexture>();
@@ -1964,9 +2075,10 @@ struct SceneRenderer::Impl {
         textures.push_back(pt.tex);
         return t;
     }
-    Tex upload(const uint8_t* rgba, uint32_t w, uint32_t h, uint32_t texture_mode, bool world_texture=false, bool hud_hd=false, bool yellow_sorceress=false) {
+    Tex upload(const uint8_t* rgba, uint32_t w, uint32_t h, uint32_t texture_mode, bool world_texture=false,
+               bool hud_hd=false, const std::string& character_model={}) {
         if (next_srv >= kSrvTextureEnd) return Tex();
-        return install(*prepare(rgba, w, h, texture_mode, world_texture, hud_hd, nullptr, yellow_sorceress), texture_mode);
+        return install(*prepare(rgba, w, h, texture_mode, world_texture, hud_hd, nullptr, character_model), texture_mode);
     }
     // ---- HD movies (import/movie_frames.h, docs/HD_MOVIES.md): the movie blit draws the HD frame in place of the
     // arcade texture, with the same placement, fade and text. One texture of its own, rewritten when the frame changes
@@ -2234,7 +2346,7 @@ struct SceneRenderer::Impl {
         }
         gdl::scene::TextureKey source;
         if (tid != kNoTexture && tsrc && tsrc->describe(ram, tid, d) && tsrc->resolve(ram, tid, source) && tsrc->read(source, img)) {
-            t = upload(img.rgba.data(), img.width, img.height, d.texture_mode, world_texture, hud_hd, source.yellow_sorceress);
+            t = upload(img.rgba.data(), img.width, img.height, d.texture_mode, world_texture, hud_hd, source.character_model);
             if (dump_textures && world_texture && t.valid) dump_texture(ram, tid, img, t.content_hash);
             if ((d.flags & 0x20) && d.uv_slot < 20) t.uv_slot = static_cast<int16_t>(d.uv_slot);
             t.aspect = static_cast<uint8_t>((d.tlod >> 20) & 7);
@@ -2873,7 +2985,7 @@ struct SceneRenderer::Impl {
     bool water_rt_ready = false;                               // the ray-traced water pass provided reflection / refraction this frame
 
     bool submit(const DrawState& st, DrawCB& cb, const Tex* t0, const Tex* t1, bool cull, bool fog_on) {
-        if (draw_count >= kMaxDraws) { ++stats.draws_dropped; return false; }
+        if (draw_count >= kMaxDraws) { ++stats.draws_dropped; solid_draw = false; return false; }
         if (st.zwrite) soft_depth_dirty = true;          // the scene depth changed: the soft-shaft copy is stale
         cb.fbz = st.fbz; cb.atest = st.atest_ref; cb.blend_src = st.blend_src; cb.blend_dst = st.blend_dst;
         std::memcpy(cb.c0, st.c0, 16); std::memcpy(cb.c1, st.c1, 16);
@@ -2891,8 +3003,9 @@ struct SceneRenderer::Impl {
         if (water_on) { const uint32_t fkind = (cb.rtpad[2] >> 12) & 3u; fluid_draw = fkind != 0u ? fkind : (((cb.rtpad[2] >> 18) & 7u) != 0u ? 3u : 0u); }
         slime_draw = slime_level && (cb.rtpad[2] & kSlimeDrawBit) != 0u;     // living slime card (scene_slime.inl)
         if (slime_draw) fluid_draw = 0;
+        if (slime_draw) solid_draw = false;      // the slime shader writes its own depth
         ID3D12PipelineState* const state = override_pso ? override_pso : pso(st, a2c, cull, (cb.flags & F_PARTICLE) != 0);
-        fluid_draw = 0; slime_draw = false;
+        fluid_draw = 0; slime_draw = false; solid_draw = false;
         if (bound_pso != state) set_pipeline_state(state);
         cmd->SetGraphicsRootConstantBufferView(0, fx->cb_draw->GetGPUVirtualAddress() + static_cast<UINT64>(draw_count) * kDrawStride);
         const uint32_t srv0 = t0 && t0->valid ? t0->srv : kSrvWhite;
@@ -4729,7 +4842,12 @@ struct SceneRenderer::Impl {
                         material.cls != MaterialClass::kWater && material.cls != MaterialClass::kEmissiveEffect && material.cls != MaterialClass::kSmoke)
                         material = material_profile_for(SurfaceMaterial{MaterialClass::kWater}, opt.material_model != 0);   // known water texture the colour rule missed (green swamp)
                     float map_rt_emission = 0.0f;
-                    if (maps_on && opt.material_model && t0 && t0->valid && t0->mat_srv) {
+                    // [matcheck] a pack entry that the colour rule called water / glass, drawn opaque, is a blue / grey wall, not a
+                    // liquid: its near-mirror roughness map made brick and carpet glossy. Named liquids and panes (frozen pools) keep it.
+                    const bool pack_liquid_on_opaque = t0 && t0->mat_srv && ds.zwrite &&
+                        (t0->mat.cls == static_cast<uint32_t>(MaterialClass::kWater) || t0->mat.cls == static_cast<uint32_t>(MaterialClass::kGlass)) &&
+                        finish_for(ram, tid).first != TextureFinish::Liquid && !named_glass(ram, tid);
+                    if (maps_on && opt.material_model && t0 && t0->valid && t0->mat_srv && !pack_liquid_on_opaque) {
                         // authored material maps (material_pack.h): constants for the shader, class override, and the
                         // mean roughness / metallic / emission that the per-draw ray-tracing records carry
                         const MaterialInfo& mi = t0->mat;
@@ -4973,6 +5091,7 @@ struct SceneRenderer::Impl {
                         card_ds.atest_ref < 8)
                         card_ds.atest_ref = 8;
                     if (slime_level && !rt_only) slime_batch(ram, o, *g, card_ds, cb, t0);   // living slime card (scene_slime.inl)
+                    solid_draw = solid_ok(card_ds, cb, submit_t0);
                     const bool submitted = submit(card_ds, cb, submit_t0, (cb.flags & F_ALPHA_MASK1) ? &mask_texture : t1, !two_sided, fog_on);
                     glow_overlay = false; cutout_overlay = false;
                     char_map_srv = 0;
@@ -6287,8 +6406,9 @@ void SceneRenderer::render(const GuestRam& ram, const SceneFrame& cur, const Sce
     impl_->render(ram, cur, prev, prev_index, out, info);
 }
 void SceneRenderer::flush_caches() { impl_->flush_caches(); }
-std::shared_ptr<PreparedTexture> SceneRenderer::prepare_texture(const uint8_t* rgba, uint32_t width, uint32_t height, uint32_t texture_mode, bool world_texture, bool yellow_sorceress) const {
-    return impl_->prepare(rgba, width, height, texture_mode, world_texture, false, nullptr, yellow_sorceress);
+std::shared_ptr<PreparedTexture> SceneRenderer::prepare_texture(const uint8_t* rgba, uint32_t width, uint32_t height, uint32_t texture_mode,
+                                                               bool world_texture, const std::string& character_model) const {
+    return impl_->prepare(rgba, width, height, texture_mode, world_texture, false, nullptr, character_model);
 }
 void SceneRenderer::adopt_texture(uint32_t tid, std::shared_ptr<PreparedTexture> texture, uint32_t texture_mode, int16_t uv_slot, uint8_t aspect) {
     impl_->adopt_textures.push_back(Impl::AdoptTex{false, tid, {0, 0}, std::move(texture), uv_slot, aspect, texture_mode});

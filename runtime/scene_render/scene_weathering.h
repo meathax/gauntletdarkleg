@@ -384,10 +384,9 @@ float3 weathering_apply(VsOut i, float3 c, float3 base, inout float3 nrm, inout 
         hgt = lerp(0.5, saturate(0.5 + rel * 1.6), resolve);
         smooth_k = clamp(around / max(lum, 0.04), 0.6, 1.6);
     }
-    // ---- baked light of the level: dark, enclosed places stay damp and gather dirt; lit open floor stays cleaner
-    // (one plain trilinear tap: the cue is broad, it needs no anisotropy)
-    float3 lm_rgb = float3(1.0, 1.0, 1.0);
-    if ((flags & F_TEX1) && !(flags & F_ALPHA_MASK1)) {
+    // ---- baked light of the level: reuse the light map already sampled in colour_base
+    float3 lm_rgb = g_lm_sampled ? g_lm_rgb : float3(1.0, 1.0, 1.0);
+    if (!g_lm_sampled && (flags & F_TEX1) && !(flags & F_ALPHA_MASK1)) {
         const float l2 = max(length(ddx(i.uv2)), length(ddy(i.uv2)));
         lm_rgb = sample_tex(tex1, i.uv2, float2(l2, 0.0), float2(0.0, l2), (flags & F_CLAMP_S1) != 0, (flags & F_CLAMP_T1) != 0).rgb;
     }
@@ -400,21 +399,27 @@ float3 weathering_apply(VsOut i, float3 c, float3 base, inout float3 nrm, inout 
     // pale, colourless surfaces (plaster, snow, white marble) show every stain: they take a third of the layer
     guard *= 1.0 - 0.65 * smoothstep(0.60, 0.85, lum) * (1.0 - smoothstep(0.05, 0.18, chroma_max));
 #ifdef GDL_MATERIAL_MAPS
-    if (material_maps_active() && ((uint)(matmap.x + 0.5) & 4u))
-        guard *= saturate(1.0 - material_height_emissive(uv, gx, gy).y * matmap.z * 3.0);
+    if (g_rt_cache.maps && g_rt_cache.map_emis > 0.0)
+        guard *= saturate(1.0 - g_rt_cache.map_emis * 3.0);
 #endif
     // ---- three octaves of the pattern, each replaced by its mean before it aliases. The finer two are warped by the coarse one,
     // so a patch gets lobes and inlets instead of a round blob.
-    // (the coarse octave is two-dimensional, sheared by the height so that walls vary too: at 9.5 units a wall sees one or two of its cells)
-    const float3 n1 = lerp(float3(0.5, 0.5, 0.5), wx_noise2(float2(P.x + 0.45 * P.y, P.z - 0.16 * P.y) * (1.0 / 9.5)), wx_fade(fw, 9.5));
+    const float f1 = wx_fade(fw, 9.5);
+    const float3 n1 = f1 > 0.0 ? lerp(float3(0.5, 0.5, 0.5), wx_noise2(float2(P.x + 0.45 * P.y, P.z - 0.16 * P.y) * (1.0 / 9.5)), f1) : float3(0.5, 0.5, 0.5);
     const float3 Pw = P + (n1.zxy - 0.5) * 3.0;
-    const float3 q2 = float3(dot(Pw, float3(0.36, 0.08, -0.12)), dot(Pw, float3(-0.10, 0.37, 0.07)), dot(Pw, float3(0.11, -0.05, 0.36))) + 17.3;
-    const float3 n2 = lerp(float3(0.5, 0.5, 0.5), wx_noise(q2), wx_fade(fw, 2.6));
+    const float f2 = wx_fade(fw, 2.6);
+    float3 n2 = float3(0.5, 0.5, 0.5);
+    [branch] if (f2 > 0.0) {
+        const float3 q2 = float3(dot(Pw, float3(0.36, 0.08, -0.12)), dot(Pw, float3(-0.10, 0.37, 0.07)), dot(Pw, float3(0.11, -0.05, 0.36))) + 17.3;
+        n2 = lerp(float3(0.5, 0.5, 0.5), wx_noise(q2), f2);
+    }
+    float3 n3 = float3(0.5, 0.5, 0.5);
 #if GDL_WEATHERING > 1
-    const float3 q3 = float3(dot(Pw, float3(1.31, -0.52, 0.47)), dot(Pw, float3(0.61, 1.33, -0.28)), dot(Pw, float3(-0.34, 0.45, 1.38))) + 5.1;
-    const float3 n3 = lerp(float3(0.5, 0.5, 0.5), wx_noise(q3), wx_fade(fw, 0.66));
-#else
-    const float3 n3 = float3(0.5, 0.5, 0.5);
+    const float f3 = wx_fade(fw, 0.66);
+    [branch] if (f3 > 0.0) {
+        const float3 q3 = float3(dot(Pw, float3(1.31, -0.52, 0.47)), dot(Pw, float3(0.61, 1.33, -0.28)), dot(Pw, float3(-0.34, 0.45, 1.38))) + 5.1;
+        n3 = lerp(float3(0.5, 0.5, 0.5), wx_noise(q3), f3);
+    }
 #endif
     // ---- where in the level: the foot of a wall (the band above the floor it rises from, ragged at the top), a low spot of
     // the floor, the strip of floor along a wall (floor map only), and how enclosed the place is
@@ -506,7 +511,7 @@ float3 weathering_apply(VsOut i, float3 c, float3 base, inout float3 nrm, inout 
     const float flatten = saturate(pud + wet * 0.30);
     if (flatten > 0.0) nrm = normalize(lerp(nrm, dot(ng, nrm) < 0.0 ? -ng : ng, flatten));
     const float3 ratio = clamp(alb / max(base, 0.03), 0.0, 3.0);
-    const float fog = fog_share(i);
+    const float fog = g_rt_cache.fog_s;
     c += (c - min(c, fogc.rgb * fog)) * (ratio - 1.0);
 #if GDL_WEATHERING > 1
     if (pud > 0.0) {

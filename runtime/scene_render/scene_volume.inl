@@ -15,6 +15,8 @@
     bool fog_eye_known = false;
     float fog_focus = -1.0f;                                                                                // art pass 3: view depth of the scene's focus, smoothed (the median object depth jumps)
     FogLightTracker fog_lights;                                                                            // blasts and projectile wakes from the dynamic lights
+    bool fog_cut = true;                                                                                   // smoke pass: this frame starts afresh
+    FogSmoke fog_smoke;                                                                                    // smoke pass: puffs left by explosions and burning impacts
     std::unordered_map<uint32_t, std::vector<uint8_t>> fog_names;                                           // per model: FogSourceKind of each texture
     std::unordered_map<const Mesh*, std::vector<std::pair<uint8_t, std::array<float, 3>>>> fog_mesh_sources;  // per mesh: its source batches (object space)
     void living_fog_forget() { fog_names.clear(); fog_mesh_sources.clear(); }                               // level change: texture ids are reused
@@ -180,6 +182,7 @@
     // (a pixie, a hand glow, a spell's card: FogLook::glow_art). Their art and the exposure's bloom already draw the halo over the
     // fog. Light positions are view space; the cards are world space.
     std::vector<std::array<float, 4>> fog_art_points;
+    std::vector<std::array<float, 4>> fog_clears;     // smoke pass: characters, enemies and pickups of the frame (world position, radius)
     void living_fog_mark_cards(const GuestRam& ram, const SceneFrame& f, gdl::rt::VolumeParams& q, float card_scale, float art_scale) {
         fog_art_points.clear();
         for (auto index : f.draw_order) {                                       // batch centres of small drawn objects (view space)
@@ -212,16 +215,31 @@
                 const float tol = std::max(0.4f * c[3], 0.6f);
                 if (dx * dx + dy * dy + dz * dz <= tol * tol) { l.direction_kind[0] = std::clamp(art_scale, 0.001f, 1.0f); break; }
             }
+            if (l.direction_kind[0] > 0.0f) continue;
+            // smoke pass (transparent-effects audit, dream-j1): a light that sits on a character, an enemy or a pickup (its clear
+            // zone) glows at 0.3: its glow in the air laid a beige veil over the booth's vendor and the dark round it
+            for (const auto& c : fog_clears) {
+                const float dx = w[0] - c[0], dy = w[1] - c[1], dz = w[2] - c[2], tol = std::max(c[3], 1.5f);
+                if (dx * dx + dy * dy + dz * dz <= tol * tol) { l.direction_kind[0] = 0.3f; break; }
+            }
         }
     }
     void living_fog_sources(const GuestRam& ram, const SceneFrame& f, const float focus[3], float strength, gdl::rt::FogParams& fp) {
         FogSourceList list;
         fog_cards.clear();
+        fog_clears.clear();
         if (fog_mesh_sources.size() > 8192) fog_mesh_sources.clear();
         for (auto index : f.draw_order) {
             const SceneObject& o = f.objects[index];
             const Mesh* mesh = geo.get(ram, o);
             if (!mesh || mesh->tris.empty()) continue;
+            // smoke pass: characters, enemies and pickups (any object of a model other than the level's world, model 9) keep
+            // the ground layer clear round them
+            if ((o.obj_id >> 16) != 9u && o.radius > 0.5f && o.radius < 3.5f && !o.in_alpha_subtree && !o.tex_override) {
+                const float pos[3] = {o.world[9], o.world[10], o.world[11]};
+                list.add_clear(pos, std::clamp(o.radius * 1.3f, 1.2f, 3.5f));
+                if (fog_clears.size() < 128) fog_clears.push_back({pos[0], pos[1], pos[2], std::clamp(o.radius * 1.3f, 1.2f, 3.5f)});
+            }
             if (o.tex_override)                                  // an animated card (a flame flipbook)
                 if (const uint8_t kind = fog_name_kind(ram, o.tex_override)) {
                     const float pos[3] = {o.world[9], o.world[10], o.world[11]};
@@ -264,6 +282,8 @@
         }
         for (const auto& gen : f.gore.generators) list.add(FogSourceKind::Grave, gen.position, std::clamp(gen.radius * 1.6f, 1.5f, 5.0f));   // what creatures crawl out of
         list.finish(focus, strength, fp);
+        // smoke pass: puffs of smoke from the explosions drawn this frame and the fire-coloured flares of the lights
+        fog_smoke.update(fp.time, fp.dt, fog_cut, fp.wind, fp.look.wind_speed, fp.look.plume, list.bursts(), fog_lights.flares(), fp);
     }
     void living_fog_run(gdl::rt::VolumeParams& q, const GuestRam& ram, const SceneFrame& f, const SceneFrame* prev, const ViewState& v,
                         const gdl::rt::VolumeScene* scene, ID3D12Resource* picture, uint32_t samples) {
@@ -304,7 +324,7 @@
                 {"cloud_upper", &l.cloud_upper}, {"cloud_cover", &l.cloud_cover}, {"cloud_size", &l.cloud_size}, {"ambient", &l.ambient}, {"pale_dark", &l.pale_dark}, {"air", &l.air},
                 {"air_pale", &l.air_pale}, {"air_max", &l.air_max}, {"air_height", &l.air_height}, {"air_contrast", &l.air_contrast},
                 {"cover", &l.cover}, {"ground", &l.ground}, {"cap", &l.ground_cap}, {"height", &l.ground_height}, {"wisp", &l.wisp},
-                {"wind", &l.wind_speed}, {"graze", &l.graze}, {"pool_raise", &l.pool_raise}, {"glow_nort", &l.glow_nort}, {"cloud_far", &l.cloud_far}};
+                {"wind", &l.wind_speed}, {"graze", &l.graze}, {"pool_raise", &l.pool_raise}, {"glow_nort", &l.glow_nort}, {"cloud_far", &l.cloud_far}, {"plume", &l.plume}};
             for (const char* p = e; *p;) {
                 const char* eq = std::strchr(p, '=');
                 if (!eq) break;
@@ -341,6 +361,7 @@
         }
         fog_gather_blasts(f, t, fp);
         fog_lights.update(q, t, fp.dt, !q.history_valid || !prev, fp);
+        fog_cut = !q.history_valid || !prev;                     // smoke pass
         const float ref = std::clamp(q.ref_depth > 0.0f ? q.ref_depth : q.scene_scale * 20.0f, 30.0f, 800.0f);
         {   // art pass 3: the focus depth the daylight looks grade against (clear floor before it, haze beyond), smoothed over about
             // half a second: the median object depth jumps as objects come and go; a cut starts afresh
