@@ -23,7 +23,7 @@ An enhanced native PC port of the Gauntlet Dark Legacy arcade game: take up to f
 
 ## Key features
 
-- **Widescreen and high refresh rates** - 4:3, 16:9, 21:9, 32:9 or a custom aspect, with the camera opened up for widescreen co-op. Frame cap or uncapped output, interpolation, VSync and variable refresh.
+- **Widescreen and high refresh rates** - 4:3, 16:9, 21:9, 32:9 or a custom aspect, with the camera opened up for widescreen co-op. Game logic at the arcade 30 FPS, real 60 FPS or uncapped, plus frame cap or uncapped output, interpolation, VSync and variable refresh.
 - **Four-player co-op and online play** - Online and Local network tabs, Quick Play, a searchable list of public lobbies, join by IP, and friends can drop into a running game. Per-controller remapping, analog sensitivity and vibration.
 - **HD world textures** - every terrain, building and object texture, spawners, barrels and chests included, has a 4x enhanced version that keeps each level's colours, grain and seamless tiling.
 - **HD HUD** - the HUD, hint banners and text are drawn at your display's resolution, with sharp lettering, portraits and panels (155 images, 4x and 8x).
@@ -31,7 +31,6 @@ An enhanced native PC port of the Gauntlet Dark Legacy arcade game: take up to f
 - **Ray tracing and lighting** - optional DXR shadows, ambient occlusion, reflections and global illumination, level light sources, a hero light and living flames, with Arcade, Moody and Dark lighting moods and auto exposure.
 - **Material remaster** - relief and roughness rebuilt from the arcade textures, plus surface weathering, living fog and per-realm ambient effects.
 - **Living world** - generators charge up before they summon, slimes crawl as translucent goo, and elemental hits, death effects, battle marks and mist give every realm its own look.
-- **Gold economy** - enemy drops, level bounties, cheaper health and Hoard ranks with on-screen progress.
 - **Secret characters** - the arcade's code characters for every player, with select-screen portraits, icons, a Cheats switch and online sync.
 - **Dark-gothic PC menus** - one look for title, pause, options, achievements and multiplayer, sharp at 4K, with couch-friendly controller setup.
 - **Upscaling and anti-aliasing** - MSAA up to 8x, NVIDIA DLAA/DLSS, AMD FSR or Intel XeSS, frame generation and NVIDIA Reflex on compatible systems.
