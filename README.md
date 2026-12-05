@@ -4,7 +4,7 @@
 
 [![Get it on RecompLauncher](docs/screenshots/readme/recomplauncher-badge.svg)](https://recomplauncher.com/)
 
-An enhanced native PC port of the Gauntlet Dark Legacy arcade game: take up to four heroes through Midway's arcade adventure in the original 4:3 view or widescreen co-op, with online play, ray tracing, HD textures, an HD HUD and unlocked frame rates.
+An enhanced native PC port of Gauntlet: Dark Legacy arcade version: widescreen co-op, with online play, ray tracing, HD textures, an HD HUD and unlocked frame rates.
 
 <p align="center">
   <img src="docs/screenshots/readme/hd-hud-player-panels.webp" alt="The HD HUD: four player panels with gold, level and health around the skull centrepiece" width="100%">
