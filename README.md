@@ -1,6 +1,4 @@
-# Gauntlet Dark Legacy Enhanced
-
-[![Gauntlet Dark Legacy Enhanced video](https://img.youtube.com/vi/Yo5ApAVgavo/maxresdefault.jpg)](https://youtu.be/Yo5ApAVgavo)
+# Gauntlet: Dark Legacy Arcade Enhanced
 
 > Visit [my Patreon](https://www.patreon.com/cw/Meathax) for development updates and previews of what's coming next! Your support keeps these ports coming!
 
@@ -8,34 +6,42 @@
 
 An enhanced native PC port of the Gauntlet Dark Legacy arcade game: take up to four heroes through Midway's arcade adventure in the original 4:3 view or widescreen co-op, with online play, ray tracing, HD textures, an HD HUD and unlocked frame rates.
 
-| | |
-| --- | --- |
-| ![Three Warriors and a Dwarf fighting the Lich boss in the Province graveyard arena](docs/screenshots/readme/hero-province-lich-boss.webp) | ![Four heroes facing the dragon boss](docs/screenshots/readme/hero-dragon-boss.webp) |
-| ![Three Valkyries and a Knight on a ship's deck over the water in the Sky realm](docs/screenshots/readme/sky-spire-four-heroes.webp) | ![Three Sorceresses and a Wizard fighting lizard warriors on a forest cliff](docs/screenshots/readme/forest-spider-camp.webp) |
-| ![Four heroes fighting trident-wielding enemies among willow trees](docs/screenshots/readme/province-fields-battle.webp) | ![Four heroes crossing the ice floes of the Yeti's cavern](docs/screenshots/readme/ice-yeti-floes.webp) |
-| ![The Sorceress surrounded by 3D pickups: key, potion, apples, gold, ham and pineapple](docs/screenshots/readme/pickups-3d-castle-courtyard.webp) | ![Four heroes in the throne room of the underworld](docs/screenshots/readme/hell-throne.webp) |
-| ![Desert arena fight against the genie](docs/screenshots/readme/desert-genie.webp) | ![The dream realm](docs/screenshots/readme/dream-realm.webp) |
-| ![Forest bridge: arcade planks and ground against the HD world textures](docs/screenshots/hd-textures/forest-bridge.webp) | ![The same bridge scene with ray-traced global illumination off and on High](docs/screenshots/rtgi/sky-bridge.webp) |
-| ![Arcade HUD art against the HD HUD pack in the same frame](docs/screenshots/hd-hud/hd-hud-comparison-sky-spire.webp) | ![Original and remastered wood, metal and stone in two matched scenes](docs/screenshots/material-remaster/comparison.webp) |
+<p align="center">
+  <img src="docs/screenshots/readme/hd-hud-player-panels.webp" alt="The HD HUD: four player panels with gold, level and health around the skull centrepiece" width="100%">
+</p>
+
+<p align="center">
+  <img src="docs/screenshots/readme/heroes-character-select.webp" alt="HD character select artwork for all eight heroes: Warrior, Valkyrie, Wizard, Archer, Dwarf, Knight, Jester and Sorceress" width="100%">
+</p>
 
 > [!IMPORTANT]
 > Bring your own **Gauntlet Dark Legacy DL 2.52 arcade data**: the hard disk (`gauntdl.chd`, or a raw `gauntdl.img` dump) and the matching MAME ROM set `gauntdl.zip`. No original game data is included with this release — no disk image, ROMs, game art or audio — so you must provide your own legally obtained copy. First-run setup builds everything that needs it from your files.
 
-## Key features
+## Features
 
-- **Widescreen and high refresh rates** - 4:3, 16:9, 21:9, 32:9 or a custom aspect, with the camera opened up for widescreen co-op. Game logic at the arcade 30 FPS, real 60 FPS or uncapped, plus frame cap or uncapped output, interpolation, VSync and variable refresh.
-- **Four-player co-op and online play** - Online and Local network tabs, Quick Play, a searchable list of public lobbies, join by IP, and friends can drop into a running game. Per-controller remapping, analog sensitivity and vibration.
-- **HD world textures** - every terrain, building and object texture, spawners, barrels and chests included, has a 4x enhanced version that keeps each level's colours, grain and seamless tiling.
-- **HD HUD** - the HUD, hint banners and text are drawn at your display's resolution, with sharp lettering, portraits and panels (155 images, 4x and 8x).
-- **3D pickups and boss keys** - keys, potions, food, gold, the hourglass and the hammer are real 3D models, and the realm boss keys turn on the stage-select rune wheel.
-- **Ray tracing and lighting** - optional DXR shadows, ambient occlusion, reflections and global illumination, level light sources, a hero light and living flames, with Arcade, Moody and Dark lighting moods and auto exposure.
-- **Material remaster** - relief and roughness rebuilt from the arcade textures, plus surface weathering, living fog and per-realm ambient effects.
-- **Living world** - generators charge up before they summon, slimes crawl as translucent goo, and elemental hits, death effects, battle marks and mist give every realm its own look.
-- **Secret characters** - the arcade's code characters for every player, with select-screen portraits, icons, a Cheats switch and online sync.
-- **Dark-gothic PC menus** - one look for title, pause, options, achievements and multiplayer, sharp at 4K, with couch-friendly controller setup.
-- **Upscaling and anti-aliasing** - MSAA up to 8x, NVIDIA DLAA/DLSS, AMD FSR or Intel XeSS, frame generation and NVIDIA Reflex on compatible systems.
-- **Display options** - fullscreen or windowed, HDR, integer scaling, anisotropic filtering up to 16x and CRT presets. The Arcade Original preset keeps the classic presentation.
-- **Native PC port, not an emulator** - the arcade's MIPS game program is statically recompiled to C with N64Recomp and runs natively on a PC runtime that replaces the arcade hardware: Direct3D 12 instead of the 3dfx graphics, native disk, I/O and input handling. Only the DCS sound DSP still runs as an adapted MAME ADSP-21xx core.
+<p align="center">
+  <img src="docs/screenshots/readme/path-tracing-before-after.webp" alt="Path tracing off and on in the same frame: dungeon torchlight, barracks fire and cauldron, underworld lava" width="100%">
+</p>
+
+| | |
+| --- | --- |
+| **Widescreen** | 16:9 and ultrawide supported. |
+| **High framerates** | Real 60 FPS, or higher uncapped framerates with interpolation. |
+| **Controller support** | Xbox or PS5 button prompts. |
+| **Public multiplayer lobbies** | Drop-in, drop-out public lobbies, or direct connection and LAN. |
+| **Path tracing** | ReSTIR light sampling with DLSS Ray Reconstruction. |
+| **Ray-traced lighting** | Soft shadows, ambient occlusion, reflections and global illumination. |
+| **HD assets** | A complete HD texture overhaul built in, a complete HD HUD, and cinematics upscaled with SeedVR2. |
+| **3D models replace 2D items** | High-quality 3D models with special effects replace all of the 2D items in the game world. |
+| **Dynamic, interactive living fog** | Volumetric fog that actually moves, shifts and interacts with the players, enemies and objects in the world. |
+| **Combat** | Dismemberment, blood and gore; gibs and guts fly, with elemental death bursts and lasting impact decals. |
+| **Upscaling** | DLSS, FSR and XeSS upscaling, with frame generation, Ray Reconstruction and Reflex. |
+| **PBR materials** | Surface relief, glowing materials, glass refraction, and separate shading for skin, metal and cloth. |
+| **Rebuilt water** | Waves, reflections, refraction, foam and caustics, plus flowing rivers, glowing lava and glassy ice. |
+| **Sky and atmosphere** | A sun or moon per realm, volumetric clouds and living fog. |
+| **Auto exposure and lighting mood** | Bloom, a filmic tone curve and genuinely dark dungeons. |
+| **GPU effects** | Smoke and fire, special attacks with glow, heat haze and shockwaves. |
+| **And more** | Many more features to discover! |
 
 ## Play
 
