@@ -8,35 +8,35 @@
 
 An enhanced native PC port of Gauntlet: Dark Legacy arcade version: widescreen co-op, with online play, ray tracing, HD textures, an HD HUD and unlocked frame rates.
 
+![Maximum lighting and atmosphere across Castle, Underworld, Dungeon, Barracks, Ice Domain and Town](docs/screenshots/showcase/GDL-Lighting-MaxSettings-4K.webp)
+
 | | |
 | --- | --- |
-| ![HD character select artwork for all eight heroes: Warrior, Valkyrie, Wizard, Archer, Dwarf, Knight, Jester and Sorceress](docs/screenshots/readme/heroes-character-select.webp) | ![The HD HUD: original arcade art vs 4K HD HUD pack in gameplay](docs/screenshots/showcase/GDL-HD-HUD-4K.webp) |
-| ![Path tracing off and on in the same frame: dungeon torchlight, barracks fire and cauldron, underworld lava](docs/screenshots/readme/path-tracing-before-after.webp) | ![Maximum lighting and atmosphere across Castle, Underworld, Dungeon, Barracks, Ice Domain and Town](docs/screenshots/showcase/GDL-Lighting-MaxSettings-4K.webp) |
-| ![HD world and environment textures before and after across Castle, Mountain, Desert and Forest](docs/screenshots/showcase/GDL-HD-Environment-BeforeAfter-4K.webp) | ![Combat gore: dismemberment, gib bursts, blood pools and elemental shards](docs/screenshots/showcase/GDL-Gore-Collage-4K.webp) |
-| ![HD hero textures before and after comparison](docs/screenshots/showcase/GDL-HD-Heroes-Textures-BeforeAfter-4K.webp) | ![HD enemy textures before and after comparison](docs/screenshots/showcase/GDL-HD-Enemies-Textures-BeforeAfter-4K.webp) |
+| ![Path tracing off and on in the same frame: dungeon torchlight, barracks fire and cauldron, underworld lava](docs/screenshots/readme/path-tracing-before-after.webp) | ![HD character select artwork for all eight heroes: Warrior, Valkyrie, Wizard, Archer, Dwarf, Knight, Jester and Sorceress](docs/screenshots/readme/heroes-character-select.webp) |
+
+![Redrawn HD HUD player panels for Warrior, Falconess, Sorceress and Valkyrie](docs/screenshots/readme/hd-hud-player-panels.webp)
 
 > [!IMPORTANT]
 > Bring your own **Gauntlet Dark Legacy DL 2.52 arcade data**: the hard disk (`gauntdl.chd`, or a raw `gauntdl.img` dump) and the matching MAME ROM set `gauntdl.zip`. No original game data is included with this release — no disk image, ROMs, game art or audio — so you must provide your own legally obtained copy. First-run setup builds everything that needs it from your files.
 
 ## Key features
 
-- **Widescreen** - 16:9 and ultrawide supported.
-- **High framerates** - real 60 FPS, or higher uncapped framerates with interpolation.
-- **Controller support** - Xbox or PS5 button prompts.
-- **Public multiplayer lobbies** - drop-in, drop-out public lobbies, or direct connection and LAN.
-- **Path tracing** - ReSTIR light sampling with DLSS Ray Reconstruction.
-- **Ray-traced lighting** - soft shadows, ambient occlusion, reflections and global illumination.
-- **HD assets** - a complete HD texture overhaul built in, a complete HD HUD, and cinematics upscaled with SeedVR2.
-- **3D models replace 2D items** - high-quality 3D models with special effects replace all of the 2D items in the game world.
-- **Dynamic, interactive living fog** - volumetric fog that actually moves, shifts and interacts with the players, enemies and objects in the world.
-- **Combat** - dismemberment, blood and gore; gibs and guts fly, with elemental death bursts and lasting impact decals.
-- **Upscaling** - DLSS, FSR and XeSS upscaling, with frame generation, Ray Reconstruction and Reflex.
-- **PBR materials** - surface relief, glowing materials, glass refraction, and separate shading for skin, metal and cloth.
-- **Rebuilt water** - waves, reflections, refraction, foam and caustics, plus flowing rivers, glowing lava and glassy ice.
-- **Sky and atmosphere** - a sun or moon per realm, volumetric clouds and living fog.
-- **Auto exposure and lighting mood** - bloom, a filmic tone curve and genuinely dark dungeons.
-- **GPU effects** - smoke and fire, special attacks with glow, heat haze and shockwaves.
-- **And more** - many more features to discover!
+- **Widescreen and ultrawide support**
+- **Fully uncapped frame rates**
+- **Next-generation path-traced lighting** — ray-traced shadows, DLSS, DLAA, and frame generation.
+- **Insane gore** — enemies burst apart as actual character models separate their body parts and spurt blood and gore as they bounce on the ground leaving gore trails. Every enemy has its own unique gore and death — e.g., an ice enemy shatters into icy chunks with a white cloud of ice mist instead of blood, a toxic enemy bursts with green blood and chunks, and more.
+- **Multiplayer** — drop-in, drop-out online multiplayer with public lobbies, LAN, and direct connection.
+- **Complete texture & PBR overhaul** — every texture in the game redrawn/upscaled with attention to the game's aesthetic, detailed materials, and PBR.
+- **Redrawn HD HUD & character portraits** — every HUD element redrawn with high-quality, true-to-aesthetic artwork, including new high-quality large character portraits for all characters and secret characters.
+- **3D models replacing 2D artwork** — high-quality 3D models replace much of the low-resolution 2D artwork, with all pickups, power-ups, food, keys, and more replaced by real 3D models with special effects.
+- **True living fog** — volumetric fog fills the scene with fantasy ambience, moving, breathing, and interacting with objects.
+- **Total sound overhaul** — hundreds of new sounds fill the game with ambience; actions with no sounds before get high-quality audio, every enemy has their own unique new sounds, and every realm gets its own ambient soundscape.
+- **High-quality water & hazards** — rebuilt water, flowing ice rivers, burning lava lakes, and misty green swamps.
+- **Weather** — rain, snow, and high-quality weather effects added.
+- **Per-object motion blur**
+- **Achievements** — full achievement system with RecompLauncher achievement support.
+- **Hall of Heroes** — tracks your progress.
+- **And so much more!**
 
 ## Play
 
@@ -46,7 +46,7 @@ Launcher catalogs and release pages can take time to sync, so check that you hav
 
 Windows x64 (Windows 10 or 11, Direct3D 12 GPU, Microsoft Visual C++ 2015–2022 x64 runtime): extract the release ZIP, then use Easy Setup in RecompLauncher or run `GauntletDL.exe`, select your `gauntdl.chd` or `gauntdl.img` and the matching `gauntdl.zip`, and choose **Accept & install**. Linux x64: use the tarball or the AppImage (software arcade renderer, no HD packs yet).
 
-Press **5** to insert a coin and **Enter** to start. Move with **WASD**, fight with **J**, magic with **K** and Turbo with **L**. On a controller, **Back/View** inserts a coin and **Start** joins. Open Options with **F1** or **L3 + R3**. Saves live in `%LOCALAPPDATA%\GauntletDL\saves`.
+Full controller support is built in. Saves live in `%LOCALAPPDATA%\GauntletDL\saves`.
 
 **Portable mode:** put an empty `portable.txt` next to `GauntletDL.exe`. Saves and settings then live beside the exe. Don't use it under Program Files.
 
