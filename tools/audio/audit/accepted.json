@@ -1,0 +1,242 @@
+{
+ "bigsoundbank/gate_portcullis/barn-lock-unlocking-s1539.flac": {
+  "pools": [
+   "latch"
+  ],
+  "reason": "an unlock is several clicks"
+ },
+ "bigsoundbank/sfx_design/rat/garden-dormouse-s1073.flac": {
+  "pools": [
+   "rat"
+  ],
+  "reason": "43 s recording but the 1.4 s cap plays the first squeaks only"
+ },
+ "bigsoundbank/sfx_design/wings/flight-bird-1-s2891.flac": {
+  "pools": [
+   "wings"
+  ],
+  "reason": "3-4 clipped samples, inaudible; a flight is several wing beats"
+ },
+ "bigsoundbank/sfx_design/wings/flight-bird-4-s2894.flac": {
+  "pools": [
+   "wings"
+  ],
+  "reason": "3-4 clipped samples, inaudible; a flight is several wing beats"
+ },
+ "bigsoundbank/wind/strong-wind-2-s0152.wav": {
+  "pools": [
+   "wind_gust"
+  ],
+  "reason": "a wind gust swells by nature and is noise by nature"
+ },
+ "mixkit/ghost/ghostly-whoosh-passing.wav": {
+  "pools": [
+   "wraith_pass"
+  ],
+  "reason": "a pass-by swells by nature"
+ },
+ "mixkit/magic/cinematic-whoosh-magic-gust.wav": {
+  "pools": [
+   "wind_gust"
+  ],
+  "reason": "a wind gust swells by nature and is noise by nature"
+ },
+ "mixkit/magic/terror-sweep-of-darkness.wav": {
+  "pools": [
+   "wraith_pass"
+  ],
+  "reason": "a pass-by swells by nature"
+ },
+ "mixkit/whoosh_sword/swirling-whoosh.wav": {
+  "pools": [
+   "wind_gust"
+  ],
+  "reason": "a wind gust swells by nature and is noise by nature"
+ },
+ "opengameart/80-cc0-creature-sfx/spit_02.ogg": {
+  "pools": [
+   "spit"
+  ],
+  "reason": "spit builds through the mouth"
+ },
+ "opengameart/bones-rattle/3.ogg": {
+  "pools": [
+   "bone"
+  ],
+  "reason": "floor 29 dB under a quiet rattle; the rattle masks it"
+ },
+ "opengameart/sfx_design/rat/qubodupSqueakyRatDeath.flac": {
+  "pools": [
+   "rat_squeal"
+  ],
+  "reason": "CC0 death squeak, hiss 23 dB down and only 0.4 s long"
+ },
+ "sonniss_archive/sfx_design/arrow/Hawk's Arrow Flies Bow and Arrow shoot 2.flac": {
+  "pools": [
+   "arrow"
+  ],
+  "reason": "bow release and flight; slight string tone"
+ },
+ "sonniss_archive/sfx_design/arrow_hit/Future Weapons 3 - Crossbow -Arrow Hit 2.flac": {
+  "pools": [
+   "arrow_hit"
+  ],
+  "reason": "bolt flight into the hit"
+ },
+ "sonniss_archive/sfx_design/beast/Creature Snarl 2_Mono.flac": {
+  "pools": [
+   "beast"
+  ],
+  "reason": "snarl: bright by nature"
+ },
+ "sonniss_archive/sfx_design/beast/Monster_Roar_Growl_164.flac": {
+  "pools": [
+   "beast"
+  ],
+  "reason": "pulsed growl, one vocalisation"
+ },
+ "sonniss_archive/sfx_design/blade_metal/SWSH_Sword Slash Impact V2 Assorted 18_DDUMAIS_NONE.flac": {
+  "pools": [
+   "metal_impact"
+  ],
+  "reason": "slash swish into the clang"
+ },
+ "sonniss_archive/sfx_design/blade_metal/Weapon_Impact_Parry_01.flac": {
+  "pools": [
+   "metal_impact"
+  ],
+  "reason": "parry: short slide into the clang"
+ },
+ "sonniss_archive/sfx_design/blade_metal/gore - large metal knife ring - 8.flac": {
+  "pools": [
+   "metal_impact"
+  ],
+  "reason": "blade ring"
+ },
+ "sonniss_archive/sfx_design/bone/Bone Cracking 18.flac": {
+  "pools": [
+   "bone"
+  ],
+  "reason": "crackling break: the slow attack is the crack itself"
+ },
+ "sonniss_archive/sfx_design/bone/EFX SD GORE Snap 05 C.M.flac": {
+  "pools": [
+   "bone"
+  ],
+  "reason": "crackling snap"
+ },
+ "sonniss_archive/sfx_design/bone/PD39,Polystyrene,Snap,Bone,Break,Gore,Quick,Fast,Sharp.flac": {
+  "pools": [
+   "bone"
+  ],
+  "reason": "crackling snap"
+ },
+ "sonniss_archive/sfx_design/flesh_hit/PM_BB_CLEAN_STABS_20.flac": {
+  "pools": [
+   "body_hit"
+  ],
+  "reason": "blade stab: bright by nature, layered with the body thump pool"
+ },
+ "sonniss_archive/sfx_design/gore/Attack_Gore_Flesh_Rip_01.flac": {
+  "pools": [
+   "gore_splat"
+  ],
+  "reason": "tearing gore builds by nature"
+ },
+ "sonniss_archive/sfx_design/gore/Heavy Body Crunch 02.flac": {
+  "pools": [
+   "gore_splat"
+  ],
+  "reason": "crunch builds by nature"
+ },
+ "sonniss_archive/sfx_design/gore/gore - flesh and bone crunch wet - hard - 4.flac": {
+  "pools": [
+   "gore_splat"
+  ],
+  "reason": "crunch builds by nature"
+ },
+ "sonniss_archive/sfx_design/ice/Bluezone_BC0278_ice_crack_break_078.flac": {
+  "pools": [
+   "ice"
+  ],
+  "reason": "heavy ice block crack (ice elevators, shatter)"
+ },
+ "sonniss_archive/sfx_design/ice/Ice_chunk_heavy_07.flac": {
+  "pools": [
+   "ice"
+  ],
+  "reason": "heavy ice chunk"
+ },
+ "sonniss_archive/sfx_design/ice/ice_freeze_crack_04.flac": {
+  "pools": [
+   "ice"
+  ],
+  "reason": "freezing crackle"
+ },
+ "sonniss_archive/sfx_design/ice/thick ice hits impacts debris bright 03.flac": {
+  "pools": [
+   "ice"
+  ],
+  "reason": "thick ice block hit"
+ },
+ "sonniss_archive/sfx_design/magic_fire/Fire_Spell_Dragon_Trap_03.flac": {
+  "pools": [
+   "fire_whoosh"
+  ],
+  "reason": "fire burst with crackles"
+ },
+ "sonniss_archive/sfx_design/screech/Screeching Monster 2-1.flac": {
+  "pools": [
+   "demon"
+  ],
+  "reason": "4 clipped samples, inaudible"
+ },
+ "sonniss_archive/sfx_design/splash/Magic_Spells_Impact_Water_Low23.flac": {
+  "pools": [
+   "splash"
+  ],
+  "reason": "the SPLASH rule caps it at 1.5 s"
+ },
+ "sonniss_archive/sfx_design/stone/PM_SB_SOURCE_16 Impact brick rock dirt gravel single hit.flac": {
+  "pools": [
+   "stone_impact"
+  ],
+  "reason": "one hit with its own debris bounce: right for stone"
+ },
+ "sonniss_archive/sfx_design/stone/PM_SB_SOURCE_61 Impact brick rock dirt gravel single hit.flac": {
+  "pools": [
+   "stone_impact"
+  ],
+  "reason": "one hit with its own debris bounce"
+ },
+ "sonniss_archive/sfx_design/stone/Smash Rock On Debris_RBD 04.flac": {
+  "pools": [
+   "stone_impact"
+  ],
+  "reason": "smash with debris, main hit dominant"
+ },
+ "sonniss_archive/sfx_design/stone/boulder_impact_on_stones_14.flac": {
+  "pools": [
+   "stone_impact"
+  ],
+  "reason": "boulder hit with bounce"
+ },
+ "sonniss_archive/sfx_design/stone/brick_impact_debris_02.flac": {
+  "pools": [
+   "stone_impact"
+  ],
+  "reason": "75 ms attack is the brick scrape into the hit"
+ },
+ "sonniss_archive/sfx_design/wolf/EFX INT Dog Growl 33 A.M.flac": {
+  "pools": [
+   "wolf"
+  ],
+  "reason": "pulsed growl, one vocalisation"
+ },
+ "soundbible/large_beast_growl/1416-Lion.wav": {
+  "pools": [
+   "lion_roar"
+  ],
+  "reason": "16 short clipped runs in the roar peak; the slow attack is the roar building"
+ }
+}

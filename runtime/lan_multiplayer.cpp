@@ -2,10 +2,12 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstring>
 #include <deque>
 #include <limits>
 #include <map>
+#include <random>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -275,7 +277,16 @@ struct LanMultiplayer::Impl {
     SOCKET socket=INVALID_SOCKET;
     bool opened=false,wsa_started=false,host_role=false,joined=false,pending_join=false,started_=false,searching=false;
     std::string player_name,build_id,current_room,status;
-    std::uint32_t next_sequence=1;
+    // Random start: the host dedups reliable datagrams by endpoint and sequence, so a player
+    // who restarts the game on the same address and port (always 47891 for players) would
+    // otherwise reuse sequences the host has already seen and have every reliable packet,
+    // the JoinRequest first, dropped as a duplicate: they could not drop back in.
+    std::uint32_t next_sequence=initial_sequence();
+    static std::uint32_t initial_sequence() {
+        std::random_device device;
+        const auto value=std::uint32_t(device())^std::uint32_t(std::chrono::steady_clock::now().time_since_epoch().count());
+        return value?value:1u;
+    }
     std::uint64_t next_search_ms=0,next_heartbeat_ms=0,last_host_seen_ms=0,last_now_ms=0;
     sockaddr_in host_endpoint{};
     std::uint16_t occupied_players=0;
@@ -292,9 +303,9 @@ struct LanMultiplayer::Impl {
     std::uint16_t bind_port=kLanDefaultPort;
     // Retransmit after about two round trips (Karn: only first sends are sampled).
     std::uint64_t retry_delay(const sockaddr_in& endpoint) const {
-        const auto found=srtt_ms.find(endpoint_key(endpoint));
-        if(found==srtt_ms.end())return kMaxRetryMs;
-        return std::clamp<std::uint64_t>(std::uint64_t(found->second*2+10),kMinRetryMs,kMaxRetryMs);
+        const auto sample=srtt_ms.find(endpoint_key(endpoint));
+        if(sample==srtt_ms.end())return kMaxRetryMs;
+        return std::clamp<std::uint64_t>(std::uint64_t(sample->second*2+10),kMinRetryMs,kMaxRetryMs);
     }
     void purge_endpoint(const sockaddr_in& endpoint) {
         const auto key=endpoint_key(endpoint);
@@ -378,8 +389,9 @@ struct LanMultiplayer::Impl {
             occupied|=std::uint16_t(1u<<slot);
             sockaddr_in peer_endpoint{};
             peer_endpoint.sin_family=AF_INET;
-            const auto resolved=resolve_endpoint({address,port});
-            if(resolved)peer_endpoint=*resolved;
+            // The address is peer-supplied text: numeric IPv4 only, never a (blocking) DNS lookup.
+            in_addr numeric{};
+            if(inet_pton(AF_INET,address.c_str(),&numeric)==1){peer_endpoint.sin_addr=numeric;peer_endpoint.sin_port=htons(port);}
             result.emplace(slot,Peer{slot,std::move(name),lan_peer_id(room,slot),peer_endpoint,0});
         }
         if(!reader.empty()||!result.count(player_slot))return false;
@@ -463,7 +475,7 @@ struct LanMultiplayer::Impl {
         for(const auto& [slot,peer]:peers)
             if(endpoint_key(peer.endpoint)==endpoint_key(endpoint)) {
                 std::vector<std::uint8_t> accept;put_string(accept,current_room);put8(accept,std::uint8_t(slot));
-                auto roster=roster_payload();accept.insert(accept.end(),roster.begin(),roster.end());
+                const auto roster_bytes=roster_payload();accept.insert(accept.end(),roster_bytes.begin(),roster_bytes.end());
                 send_datagram(endpoint,LanDatagramKind::JoinAccept,std::move(accept),true,now_ms);return;
             }
         const auto slot=first_free_lan_player(occupied_players);
@@ -477,7 +489,7 @@ struct LanMultiplayer::Impl {
         peers.emplace(*slot,Peer{*slot,name,lan_peer_id(current_room,*slot),endpoint,now_ms});
         rebuild_roster();
         std::vector<std::uint8_t> accept;put_string(accept,current_room);put8(accept,std::uint8_t(*slot));
-        auto roster=roster_payload();accept.insert(accept.end(),roster.begin(),roster.end());
+        const auto roster_bytes=roster_payload();accept.insert(accept.end(),roster_bytes.begin(),roster_bytes.end());
         send_datagram(endpoint,LanDatagramKind::JoinAccept,std::move(accept),true,now_ms);
         broadcast_roster(now_ms);
         set_status("Player joined the LAN room");
@@ -545,9 +557,9 @@ struct LanMultiplayer::Impl {
                         if(item.sequence!=acknowledged||endpoint_key(item.endpoint)!=key)return false;
                         if(!item.retransmitted&&now_ms>=item.sent_ms) {
                             const double sample=double(now_ms-item.sent_ms);
-                            auto found=srtt_ms.find(key);
-                            if(found==srtt_ms.end())srtt_ms.emplace(key,sample);
-                            else found->second=0.875*found->second+0.125*sample;
+                            auto smoothed=srtt_ms.find(key);
+                            if(smoothed==srtt_ms.end())srtt_ms.emplace(key,sample);
+                            else smoothed->second=0.875*smoothed->second+0.125*sample;
                         }
                         return true;
                     }),

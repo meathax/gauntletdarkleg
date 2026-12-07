@@ -31,6 +31,7 @@ std::array<bool,4> half_health{};    // a free continue: the revived player gets
 std::atomic<int> free_continues{0},paid_continues{0};
 unsigned pending=0;                   // players still to commit (simulation thread)
 bool returning=false;                 // a commit is running; ra is to be put back at its return
+bool notifications_suppressed=false;  // simulation thread: we lowered G_HELP_LIMIT to 0 and must restore 0x80 when re-enabled
 uint64_t saved_ra=0;
 uint64_t sext(uint32_t v){return uint64_t(int64_t(int32_t(v)));}
 bool same_pc(uint32_t a,uint32_t b){return (a|0x20000000u)==(b|0x20000000u);} // kseg0 / kseg1
@@ -77,7 +78,7 @@ float health_per_purchase(const Ram &ram){return ram.f32(kHealthPerCredit+((ram.
 int health_price(const Ram &ram,float gold_per_health) {
     const float hp=health_per_purchase(ram);
     if(!(hp>0.0f)||!(gold_per_health>0.0f))return 0;
-    return int(std::ceil(double(hp)*gold_per_health));
+    return int(std::min(std::ceil(double(hp)*double(gold_per_health)),1.0e9));   // RAM-sourced: a garbage value must not overflow the int
 }
 bool free_play(const Ram &ram){return ram.u8(kCoinReady)!=0&&(ram.u32(kPricing)&1u);}
 
@@ -101,7 +102,7 @@ Refusal take_refusal() {
     return r;
 }
 
-void hold(const Ram &ram,bool hold_free_play,bool hold_continue) {
+void hold(const Ram &ram,bool hold_free_play,bool hold_continue,bool hide_notifications) {
     if(const unsigned more=requested.exchange(0,std::memory_order_acq_rel))pending|=more;
     // Nobody left who could be committed (out of a level, no passport): the request is done.
     if(pending&&!returning)pending&=savable_players(ram);
@@ -123,6 +124,13 @@ void hold(const Ram &ram,bool hold_free_play,bool hold_continue) {
             const uint32_t rec=record(p);
             if(ram.u32(rec+kState)==11u&&int32_t(ram.u32(rec+kContinueSeconds))>0)ram.put32(rec+kContinueFields,0x3Bu);
         }
+    if(hide_notifications) {
+        if(ram.u32(kHelpLimit)!=0u){ram.put32(kHelpLimit,0u);notifications_suppressed=true;}
+        if(ram.u32(kHelpActive)!=0u){ram.put32(kHelpTimer,0u);ram.put32(kHelpPause,0u);}
+    } else if(notifications_suppressed) {
+        if(ram.u32(kGameState)!=0u&&ram.u32(kHelpLimit)==0u)ram.put32(kHelpLimit,kHelpLimitArcade);
+        notifications_suppressed=false;
+    }
 }
 
 void step(recomp_context *ctx,const Ram &ram,uint32_t pc,uint32_t raw) {
@@ -176,7 +184,7 @@ void heroes_write_locked() {
     const std::string text=out.str();
     std::error_code ec;
     const std::filesystem::path path(hero_path),tmp=path.string()+".tmp";
-    {std::ofstream f(tmp,std::ios::binary|std::ios::trunc);f.write(text.data(),std::streamsize(text.size()));if(!f)return;}
+    {std::ofstream f(tmp,std::ios::binary|std::ios::trunc);f.write(text.data(),std::streamsize(text.size()));f.flush();if(!f){f.close();std::filesystem::remove(tmp,ec);return;}}
     std::filesystem::rename(tmp,path,ec);
     if(ec)std::filesystem::remove(tmp,ec);
 }

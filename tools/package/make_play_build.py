@@ -167,7 +167,7 @@ def eos_game_client_config():
         if path.is_file():
             return path.as_posix()
     print("WARNING: no EOS Game Client config found; this build cannot use Internet multiplayer "
-          "unless each player supplies %LOCALAPPDATA%\GauntletDL\eos.ini", flush=True)
+          "unless each player supplies %LOCALAPPDATA%\\GauntletDL\\eos.ini", flush=True)
     return ""
 
 

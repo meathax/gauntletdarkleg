@@ -146,7 +146,7 @@ Double-click GauntletDL.exe. It opens without a command window. Choose your game
   in the order they are connected.
   HD sound (Settings > Audio > HD sound, on by default) plays the hd_sound pack: new
   impacts, creature voices, fire, stone and magic, and an ambience bed for every realm.
-  Choose Original for the arcade sound and music only. Credits: hd_sound\CREDITS.txt.
+  Choose Original for the arcade sound and music only. Credits: hd_sound\\CREDITS.txt.
   Keyboard and controller input only reach the game while its window is the active
   window. If nothing responds, click the game window once.
   The cabinet's own switches: F2 held for a second opens the arcade operator menu
@@ -327,8 +327,8 @@ def main():
                     "shader_asset")
     for name in pack_check.FILES:
         add(materials_dir / name, "materials/" + name, "material_pack")
-    # 3D pickup models (runtime/scene_render/scene_props.h): our own procedural art, tracked in assets/props3d
-    for name in ("props3d.gdlprop", "props3d.gdlmat"):
+    # 3D pickup & world prop models (runtime/scene_render/scene_props.h): our own procedural art, tracked in assets/props3d
+    for name in ("props3d.gdlprop", "props3d.gdlmat", "world_props.gdlprop", "world_props.gdlmat"):
         add(ROOT / "assets/props3d" / name, "props3d/" + name, "prop_pack")
     # Special-effects data (docs/EFFECTS_OVERHAUL_PLAN.md): our own effect map, per-category overlays and recipes, and
     # the procedural particle / decal atlases (tools/fx/make_atlases.py). The renderer reads them from <exe>/fx/.
@@ -381,8 +381,55 @@ def main():
     # Either pack may be a size-reduced WebP copy (tools/textures/webp_pack.py): index.txt then names .webp images.
     hud_dir = webp_copy(ROOT / "hd_hud", "hd_hud")
     if (hud_dir / "index.txt").is_file():
+        hud_art_root = ROOT / "assets/hud_custom"
+        hud_art = {image.stem: image for folder in ("map_overrides", "tally_overrides", "nameplate_overrides",
+                                                   "gameplay_type_overrides", "select_type_overrides",
+                                                   "select_portrait_overrides")
+                   for image in (hud_art_root / folder).glob("*.webp")}
+        stage_messages = {image.stem: image for image in
+                          (hud_art_root / "stage_messages").glob("*.webp")}
+        hud_art.update(stage_messages)
+        hud_index = hud_dir / "index.txt"
+        replaced_images = set()
+        referenced_images = set()
+        if hud_art:
+            art_names = {
+                key: hashlib.sha256(f"hud-{image.parent.name.removesuffix('_overrides')}:{key}".encode("ascii")).hexdigest()[:16]
+                for key, image in hud_art.items()
+            }
+            installed_art = set()
+            rows = []
+            for line in hud_index.read_text(encoding="ascii").splitlines():
+                if not line.strip():
+                    continue
+                key, image_ref = line.split()
+                extension, _, alias = image_ref.partition("@")
+                filename = f"{alias or key}.{extension}"
+                if key in hud_art:
+                    replaced_images.add(filename)
+                    image_ref = f"webp@{art_names[key]}"
+                    installed_art.add(key)
+                else:
+                    referenced_images.add(filename)
+                rows.append(f"{key} {image_ref}")
+            for key in sorted(stage_messages.keys() - installed_art):
+                rows.append(f"{key} webp@{art_names[key]}")
+                installed_art.add(key)
+            if installed_art != hud_art.keys():
+                raise ValueError("HD HUD overrides missing from pack index: "
+                                 + ", ".join(sorted(hud_art.keys() - installed_art)))
+            hud_index = ROOT / "build/package_webp/hd_hud_map_index.txt"
+            hud_index.parent.mkdir(parents=True, exist_ok=True)
+            hud_index.write_text("\n".join(rows) + "\n", encoding="ascii")
+            replaced_images -= referenced_images
         for source in sorted(f for f in hud_dir.iterdir() if f.is_file() and f.name != "webp_report.json" and f.suffix.lower() in (".png", ".webp", ".txt", ".json", ".md")):
+            if hud_art and (source.name == "index.txt" or source.name in replaced_images):
+                continue
             add(source, "hd_hud/" + source.name, "hd_hud_pack")
+        if hud_art:
+            add(hud_index, "hd_hud/index.txt", "hd_hud_pack")
+            for key, image in sorted(hud_art.items()):
+                add(image, f"hd_hud/{art_names[key]}.webp", "hd_hud_pack")
     # Optional HD sound pack (docs/audio/SOUND_ENGINE.md): the packed sound design built by
     # tools/audio/build_sound_pack.py; untracked like hd_hud/. Included only when <repo>/hd_sound/index.txt exists.
     sound_dir = ROOT / "hd_sound"

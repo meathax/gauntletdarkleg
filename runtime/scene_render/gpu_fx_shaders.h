@@ -84,21 +84,61 @@ float3 curl3(float3 p, float t) {
 }
 
 // ---------------------------------------------------------------- simulation
-// kinds: 0 smoke, 1 flame, 2 ember, 3 spell wisp
+// kinds: 0 smoke (heat > 0 = pyroclastic fire-lit blast smoke), 1 flame (heat > 1.05 = explosion fireball),
+//        2 ember/spark streak, 3 spell wisp, 4 air mote/spore, 5 gothic ash/leaf, 6 rain/snow/sand,
+//        7 torch moth/firefly, 8 horizontal ground shockwave ring, 9 explosive core flash burst,
+//        10 Death deep pitch-black billowing smoke (heat > 0.5 = lingering trail),
+//        11 Death whipping black shadow streak, 12 Death haunting ghost / spectral wisp,
+//        13 Explosive deep red arterial blood mist (heat > 0.5 = lingering low crimson haze),
+//        14 Teleport swirling living-fog vortex mist (heat < 0.5 = gathering swirl, heat >= 0.5 = outward bloom),
+//        15 Teleport helical arcane energy ribbon / runic thread
 Particle spawn(Group g, uint k) {
     uint s = g.kcfs.w * 2654435761u + k * 40503u + cnt.w * 97u + 12345u;
     Particle p;
     float3 u = float3(rnd(s), rnd(s), rnd(s));
     float3 dir = normalize(u * 2.0 - 1.0 + 1e-4);
     float r = g.pos_radius.w * pow(rnd(s), 0.45);
-    float3 flat = float3(1.0, g.kcfs.x == 1u ? 0.25 : 1.0, 1.0);
+    float y_scale = g.kcfs.x == 1u ? (g.col_heat.w > 1.05 ? 0.65 : 0.25)
+                  : (g.kcfs.x == 8u ? 0.02
+                  : (g.kcfs.x == 10u ? 0.68
+                  : (g.kcfs.x == 11u ? 0.85
+                  : (g.kcfs.x == 12u ? 0.90
+                  : (g.kcfs.x == 13u ? 0.78
+                  : (g.kcfs.x == 14u ? 0.55
+                  : (g.kcfs.x == 15u ? 0.72
+                  : (g.kcfs.x >= 4u && g.kcfs.x <= 6u ? 0.48 : 1.0))))))));
+    float3 flat = float3(1.0, y_scale, 1.0);
     p.a = float4(g.pos_radius.xyz + dir * r * flat, 0.0);
     float3 rv = float3(rnd(s), rnd(s), rnd(s)) * 2.0 - 1.0;
-    p.b.xyz = g.vel_spread.xyz + rv * g.vel_spread.w;
-    float jl = 0.65 + 0.7 * rnd(s);
-    p.b.w = max(0.05, g.size_life.y * jl);
-    p.c = float4(g.col_heat.xyz * (0.85 + 0.3 * rnd(s)), g.size_life.x * (0.7 + 0.6 * rnd(s)));
+    if (g.kcfs.x == 8u || g.kcfs.x == 9u) {
+        p.b.xyz = g.vel_spread.xyz;
+        p.b.w = max(0.05, g.size_life.y * (0.90 + 0.20 * rnd(s)));
+        p.c = float4(g.col_heat.xyz, g.size_life.x * (0.92 + 0.16 * rnd(s)));
+    } else if (g.kcfs.x == 13u) {
+        // Explosive directional blood-mist cone bursting outward along the killing blow / gib trajectory
+        float3 out_d = normalize(float3(dir.x, abs(dir.y) * 0.65 + 0.14, dir.z));
+        float vmag = length(g.vel_spread.xyz);
+        float3 fwd = vmag > 0.25 ? (g.vel_spread.xyz / vmag) : out_d;
+        // Project backward-facing radial vectors forward so the mist surges with the blood & gibs
+        float back = dot(out_d, fwd);
+        float3 cone_d = normalize(out_d + fwd * max(0.0, 0.55 - back) * 1.15);
+        float jet_k = 0.55 + 0.90 * rnd(s);   // varied speeds string the mist into a directional plume
+        p.b.xyz = g.vel_spread.xyz * jet_k + (cone_d * 0.62 + rv * 0.32) * g.vel_spread.w;
+        float jl = 0.72 + 0.56 * rnd(s);
+        p.b.w = max(0.08, g.size_life.y * jl);
+        p.c = float4(g.col_heat.xyz * (0.86 + 0.28 * rnd(s)), g.size_life.x * (0.76 + 0.52 * rnd(s)));
+    } else {
+        p.b.xyz = g.vel_spread.xyz + rv * g.vel_spread.w;
+        float jl = 0.65 + 0.7 * rnd(s);
+        p.b.w = max(0.05, g.size_life.y * jl);
+        p.c = float4(g.col_heat.xyz * (0.85 + 0.3 * rnd(s)), g.size_life.x * (0.7 + 0.6 * rnd(s)));
+    }
     p.d = float4(g.col_heat.w, (float)g.kcfs.x, rnd(s), g.extra.x);
+    if (g.extra.y > 0.01) {
+        // Pre-warmed weather particles start mid-flight at a random visible age fraction
+        const float init_t = lerp(0.15, 0.72, rnd(s)) * g.extra.y;
+        p.a.w = init_t * p.b.w;
+    }
     return p;
 }
 
@@ -124,19 +164,107 @@ void CSSim(uint3 id : SV_DispatchThreadID) {
     float seed = p.d.z;
     float t = saturate(p.a.w / life);
     float3 pos = p.a.xyz, vel = p.b.xyz;
-    // motion scales with the size of the puff, so a torch and an explosion rise in proportion to their own height
-    float sc = (kind == 2u) ? 1.0 : clamp(p.c.w * 2.2, 0.5, 6.0);
-    float3 turb = curl3(pos * (kind == 0u ? 0.8 : 1.3) / sqrt(sc) + seed * 7.0, tm.z) * simp.w * sqrt(sc);
-    float rise = 0.0, drag = 1.0, tg = 1.0;
-    if (kind == 0u) { rise = (0.55 + 0.9 * (1.0 - t)) * sc; drag = 0.75; tg = 0.45 + 0.9 * t; }
-    else if (kind == 1u) { rise = 4.5 * sc; drag = 1.7; tg = 1.0; p.d.x *= exp(-dt * 0.85); }
-    else if (kind == 2u) { rise = -2.2; drag = 0.55; tg = 1.4; }
-    else { rise = 0.35 * sc; drag = 1.2; tg = 1.0 + 1.5 * t; }
-    // spawn parameters override the defaults through the group: the sign of rise follows the kind, scale is stored per particle
-    vel += (float3(0, rise, 0) + simp.xyz * (kind == 0u ? 0.8 : 0.3) + turb * tg) * dt;
+    // motion scales gently with the size of the puff so larger flames stay grounded instead of rocketing off-screen
+    float sc = (kind == 10u || kind == 13u) ? clamp(p.c.w * 1.15, 0.55, 2.0) : ((kind == 2u || kind >= 4u) ? 1.0 : clamp(p.c.w * 1.4, 0.45, 2.4));
+    float3 turb = curl3(pos * (kind == 0u ? 0.8 : (kind == 10u ? 0.72 : (kind == 13u ? 0.82 : (kind == 11u ? 1.15 : (kind == 12u ? 0.85 : (kind == 4u ? 0.35 : 1.3)))))) / sqrt(sc) + seed * 7.0,
+                        tm.z * (kind == 11u ? 1.75 : (kind == 12u ? 1.15 : 1.0))) * simp.w * sqrt(sc);
+    float rise = 0.0, drag = 1.0, tg = 1.0, wind_mul = 0.3;
+    float3 extra_acc = float3(0, 0, 0);
+    if (kind == 0u) {
+        rise = (0.65 + 1.05 * (1.0 - t)) * sc; drag = 0.78; tg = 0.50 + 0.95 * t; wind_mul = 0.8;
+        if (p.d.x > 0.001) p.d.x *= exp(-dt * 1.45);  // pyroclastic blast smoke cools from glowing core to dark soot
+    }
+    else if (kind == 1u) { rise = (p.d.x > 1.05 ? 3.4 : 2.9) * sc; drag = p.d.x > 1.05 ? 1.55 : 1.9; tg = 1.15; p.d.x *= exp(-dt * 1.05); }
+    else if (kind == 2u) { rise = -3.4; drag = 0.42; tg = 1.35; wind_mul = 0.50; }
+    else if (kind == 3u) { rise = 0.35 * sc; drag = 1.2; tg = 1.0 + 1.5 * t; }
+    else if (kind == 4u) { rise = 0.06 + 0.16 * sin(tm.z * 0.85 + seed * 23.0); drag = 1.55; tg = 0.45; wind_mul = 0.25; }
+    else if (kind == 5u) { rise = -0.68; drag = 1.20; tg = 1.35; wind_mul = 1.15; }
+    else if (kind == 6u) {
+        if (p.d.x > 0.5) {
+            // Rain: brisk gravity with slight per-drop terminal speed variation
+            rise = -15.5 - 3.0 * seed; drag = 0.38; tg = 0.18; wind_mul = 1.25;
+        } else if (p.d.x > 0.2) {
+            // Desert sand grit: low gravity, strong horizontal wind drive
+            rise = -0.55; drag = 0.65; tg = 0.85; wind_mul = 2.05;
+        } else {
+            // Blizzard snow: gentle settling with swirling flutter eddies
+            rise = -1.9 - 0.6 * seed; drag = 1.05; tg = 1.25; wind_mul = 1.55;
+            float sa = tm.z * (2.4 + seed * 2.2) + seed * 41.0;
+            extra_acc = float3(cos(sa), 0.35 * sin(sa * 1.3), sin(sa)) * 1.15;
+        }
+    } else if (kind == 8u || kind == 9u) {
+        rise = 0.0; drag = 1.8; tg = 0.0; wind_mul = 0.0;
+    } else if (kind == 10u) {
+        // Death deep pitch-black smoke: heavy, swirling around him and lingering low in a rolling wake behind him
+        bool is_trail = p.d.x > 0.5;
+        rise = (is_trail ? (0.09 + 0.22 * (1.0 - t)) : (0.26 + 0.48 * (1.0 - t))) * sc;
+        drag = is_trail ? 1.48 : 1.18;
+        tg = (is_trail ? 0.85 : 1.15) + 0.95 * t;
+        wind_mul = is_trail ? 0.52 : 0.38;
+        float ang = tm.z * (1.8 + seed * 1.5) + seed * 37.0;
+        float sgn = (seed > 0.5) ? 1.0 : -1.0;
+        extra_acc = float3(cos(ang) * sgn, 0.16 * sin(ang * 1.7), sin(ang) * sgn) * (is_trail ? 0.55 : 1.45) * (1.0 - 0.55 * t);
+    } else if (kind == 11u) {
+        // Death whipping black shadow streaks: sinuous curving tendrils spiraling through the black smoke
+        rise = 0.24 + 0.42 * sin(tm.z * 4.5 + seed * 29.0);
+        drag = 0.85; tg = 1.65; wind_mul = 0.35;
+        float sgn = (seed > 0.5) ? 1.0 : -1.0;
+        float3 perp = float3(-vel.z, 0.0, vel.x) * sgn;
+        float sp_h = max(length(vel.xz), 0.5);
+        extra_acc = (perp / sp_h) * (4.8 + 5.2 * sin(tm.z * 7.5 + seed * 41.0)) + float3(0.0, 1.35 * cos(tm.z * 6.0 + seed * 19.0), 0.0);
+    } else if (kind == 12u) {
+        // Death haunting ghost wisps: weightless helical phantom spirits drifting around him and rising from his trail
+        rise = 0.50 + 0.36 * sin(tm.z * 2.2 + seed * 23.0);
+        drag = 1.10; tg = 1.20; wind_mul = 0.45;
+        float ga = tm.z * (2.6 + seed * 1.8) + seed * 53.0;
+        float gs = (seed > 0.5) ? 1.0 : -1.0;
+        extra_acc = float3(cos(ga) * gs, 0.35 * sin(ga * 1.4), sin(ga) * gs) * 2.35;
+    } else if (kind == 13u) {
+        // Explosive directional blood mist: surges forward with the blood & gibs, then slows under aerosol drag and settles low
+        bool linger = p.d.x > 0.5;
+        rise = (linger ? (0.14 * (1.0 - t) - 0.30 * t) : (0.36 * (1.0 - t) - 0.46 * t)) * sc;
+        drag = linger ? 1.15 : 1.55;
+        tg = (linger ? 0.82 : 0.95) + 0.85 * t;
+        wind_mul = linger ? 0.52 : 0.40;
+        float ba = tm.z * (1.9 + seed * 1.4) + seed * 43.0;
+        float bs = (seed > 0.5) ? 1.0 : -1.0;
+        extra_acc = float3(cos(ba) * bs, -0.10, sin(ba) * bs) * (linger ? 0.45 : 0.85) * (1.0 - 0.55 * t);
+    } else if (kind == 14u) {
+        // Teleport living-fog vortex mist: helical swirling tendrils coiling around the hero then settling into the floor fog
+        bool bloom = p.d.x >= 0.5;
+        rise = (bloom ? (0.72 * (1.0 - t) - 0.42 * t) : (1.25 * (1.0 - 0.55 * t))) * sc;
+        drag = bloom ? 1.38 : 1.05;
+        tg = 0.72 + 0.65 * t;
+        wind_mul = bloom ? 0.45 : 0.18;
+        float3 perp = float3(-vel.z, 0.0, vel.x);
+        float sp_h = max(length(vel.xz), 0.35);
+        float swirl_k = bloom ? (4.8 * (1.0 - 0.62 * t)) : (7.8 * (1.0 - 0.25 * t));
+        float ma = tm.z * (3.2 + seed * 2.0) + seed * 47.0;
+        extra_acc = (perp / sp_h) * swirl_k + float3(cos(ma), 0.28 * sin(ma * 1.3), sin(ma)) * 1.15;
+    } else if (kind == 15u) {
+        // Teleport helical arcane energy ribbons: tight fast ascending corkscrew threads
+        rise = (1.65 + 0.85 * (1.0 - t)) * sc;
+        drag = 0.78;
+        tg = 0.85;
+        wind_mul = 0.12;
+        float3 perp = float3(-vel.z, 0.0, vel.x);
+        float sp_h = max(length(vel.xz), 0.40);
+        extra_acc = (perp / sp_h) * (10.5 + 4.5 * sin(tm.z * 7.0 + seed * 31.0))
+                  + float3(0.0, 0.95 * cos(tm.z * 8.0 + seed * 19.0), 0.0);
+    } else {
+        // kind == 7u: erratic fluttering torch moth / firefly hovering in tight eddies
+        rise = 0.04; drag = 2.8; tg = 0.85; wind_mul = 0.16;
+        extra_acc = float3(
+            sin(tm.z * 11.3 + seed * 47.0) * cos(tm.z * 5.7 + seed * 13.0),
+            sin(tm.z * 8.9 + seed * 31.0) * 0.65,
+            cos(tm.z * 10.7 + seed * 61.0) * sin(tm.z * 4.3 + seed * 23.0)) * 4.2;
+    }
+    vel += (float3(0, rise, 0) + simp.xyz * wind_mul + turb * tg + extra_acc) * dt;
     vel *= exp(-drag * dt);
     pos += vel * dt;
-    if (kind == 2u && upv.w > -1e8 && pos.y < upv.w) { pos.y = upv.w; vel.y = abs(vel.y) * 0.35; vel.xz *= 0.6; }
+    if (kind == 2u && upv.w > -1e8 && pos.y < upv.w) { pos.y = upv.w; vel.y = abs(vel.y) * 0.48; vel.xz *= 0.68; }
+    if ((kind == 10u || kind == 13u || kind == 14u) && upv.w > -1e8 && pos.y < upv.w + 0.22) { pos.y = upv.w + 0.22; vel.y = max(vel.y, 0.06); }
+    if (kind == 6u && upv.w > -1e8 && pos.y < upv.w - 0.5) { p.a.w = life; }
     p.a.xyz = pos; p.a.w += dt;
     p.b.xyz = vel;
     pool_rw[slot] = p;
@@ -260,43 +388,111 @@ PVs VSParticle(uint vid : SV_VertexID, uint iid : SV_InstanceID) {
     if (v.z < scr.z * 2.5) return o;
     float size = p.c.w;
     float stretch = 1.0;
-    if (kind == 0u) size *= 1.0 + 1.7 * sqrt(t);
-    else if (kind == 1u) size *= (1.0 - 0.6 * t) * (0.85 + 0.3 * smoothstep(0.0, 0.15, t));
-    else if (kind == 2u) size *= (1.0 - 0.7 * t);
-    else size *= 0.55 + 0.9 * sin(3.14159 * saturate(t * 0.9 + 0.05));
-    // bounded screen coverage: no particle fills more than misc.z of the target height
+    if (kind == 0u) size *= 1.0 + 2.05 * sqrt(t);
+    else if (kind == 1u) {
+        if (p.d.x > 1.05) size *= (0.65 + 0.95 * smoothstep(0.0, 0.28, t)) * (1.0 - 0.42 * t * t);
+        else              size *= (1.0 - 0.55 * t) * (0.85 + 0.32 * smoothstep(0.0, 0.14, t));
+    }
+    else if (kind == 2u) size *= (1.0 - 0.62 * t);
+    else if (kind == 3u) size *= 0.55 + 0.9 * sin(3.14159 * saturate(t * 0.9 + 0.05));
+    else if (kind == 4u) size *= 0.85 + 0.25 * sin(tm.z * 2.4 + p.d.z * 27.0);
+    else if (kind == 8u) size *= 0.24 + 2.25 * pow(t, 0.58);
+    else if (kind == 9u) size *= 0.55 + 1.55 * sqrt(t);
+    else if (kind == 10u) size *= (p.d.x > 0.5) ? (0.78 + 1.95 * pow(t, 0.52)) : (0.65 + 1.55 * pow(t, 0.58));
+    else if (kind == 11u) size *= (0.75 + 0.45 * sin(3.14159 * t)) * (1.0 - 0.28 * t);
+    else if (kind == 12u) size *= 0.58 + 0.95 * sin(3.14159 * saturate(t * 0.92 + 0.04));
+    else if (kind == 13u) size *= (p.d.x > 0.5) ? (0.62 + 1.95 * pow(t, 0.48)) : (0.46 + 1.80 * pow(t, 0.44));
+    else if (kind == 14u) size *= (p.d.x >= 0.5) ? (0.72 + 1.85 * pow(t, 0.52)) : (0.58 + 1.45 * pow(t, 0.56));
+    else if (kind == 15u) size *= (0.70 + 0.52 * sin(3.14159 * t)) * (1.0 - 0.25 * t);
+    // bounded screen coverage: no particle fills more than misc.z of the target height (shockwaves & blast flashes get wider headroom)
     float px = size / v.z * vproj.y * (tgt.y / scr.y);
-    float cap = misc.z * tgt.y;
+    float cap = misc.z * tgt.y * ((kind == 8u || kind == 9u) ? 2.6 : (kind == 10u || kind == 14u ? 1.35 : (kind == 13u ? 1.25 : (kind == 1u && p.d.x > 1.05 ? 1.45 : 1.0))));
     float cover = 1.0;
     if (px > cap) { cover = cap / px; size *= cover; cover = cover * cover; }
     float2 corner = quad_pos[vid];
     float2 dir2 = float2(0, 1);
     float3 vv = dir_to_view(p.b.xyz);
+    float width_scale = 1.0;
     if (kind == 2u) {
         float sp = length(vv.xy);
         dir2 = sp > 1e-3 ? vv.xy / sp : float2(0, -1);
-        stretch = 1.0 + min(sp * 0.9, 5.0);
+        stretch = 1.0 + min(sp * 0.72, 5.5);
+        width_scale = 0.68;
+    } else if (kind == 6u) {
+        float sp = length(vv.xy);
+        dir2 = sp > 1e-3 ? vv.xy / sp : float2(0, -1);
+        if (p.d.x > 0.5) {
+            // Compact, realistic motion-blurred raindrop (not long laser streaks)
+            stretch = (2.05 + min(sp * 0.20, 2.75)) * (0.80 + 0.40 * p.d.z);
+            width_scale = 0.26;
+        } else if (p.d.x > 0.2) {
+            // Wind-whipped desert sand grit
+            stretch = (1.35 + min(sp * 0.14, 1.85)) * (0.85 + 0.30 * p.d.z);
+            width_scale = 0.42;
+        } else {
+            // Soft swirling snowflakes (subtle wind elongation only in strong gusts)
+            stretch = 1.0 + min(sp * 0.08, 0.65);
+            width_scale = 0.92;
+        }
+    } else if (kind == 11u) {
+        float sp = length(vv.xy);
+        dir2 = sp > 1e-3 ? vv.xy / sp : float2(0, 1);
+        stretch = 2.2 + min(sp * 0.62, 5.2);
+        width_scale = 0.50;
+    } else if (kind == 12u) {
+        float sp = length(vv.xy);
+        dir2 = sp > 1e-3 ? vv.xy / sp : float2(0, 1);
+        stretch = 1.55 + min(sp * 0.45, 3.4);
+        width_scale = 0.52;
+    } else if (kind == 13u) {
+        float sp = length(vv.xy);
+        dir2 = sp > 1e-3 ? vv.xy / sp : float2(0, 1);
+        // Subtle velocity stretch during the initial explosive directional blowout, relaxing to round clouds as it slows
+        stretch = 1.0 + min(sp * 0.14, 1.35) * (1.0 - smoothstep(0.05, 0.55, t));
+        width_scale = 1.0 / sqrt(stretch);
+    } else if (kind == 14u) {
+        float sp = length(vv.xy);
+        dir2 = sp > 1e-3 ? vv.xy / sp : float2(0, 1);
+        // Gentle vortex swirl elongation that relaxes into billowy living-fog clouds as the mist settles
+        stretch = 1.0 + min(sp * 0.18, 1.45) * (1.0 - smoothstep(0.10, 0.72, t));
+        width_scale = 1.0 / sqrt(stretch);
+    } else if (kind == 15u) {
+        float sp = length(vv.xy);
+        dir2 = sp > 1e-3 ? vv.xy / sp : float2(0, 1);
+        stretch = 2.4 + min(sp * 0.68, 5.8);
+        width_scale = 0.44;
     }
-    float2 off = corner * size;
-    if (kind == 2u) { float2 nrm = float2(-dir2.y, dir2.x); off = dir2 * corner.y * size * stretch + nrm * corner.x * size; }
-    float3 vp = v + float3(off, -0.0);
+    float3 vp;
+    if (kind == 8u) {
+        // horizontal world-space shockwave ring sweeping across the dungeon floor
+        float3 wpos = p.a.xyz + float3(corner.x * size, 0.0, corner.y * size);
+        vp = to_view(wpos);
+        if (vp.z < scr.z * 0.6) vp.z = scr.z * 0.6;
+    } else {
+        float2 off = corner * size;
+        if (kind == 2u || kind == 6u || kind == 11u || kind == 12u || kind == 13u || kind == 14u || kind == 15u) {
+            float2 nrm = float2(-dir2.y, dir2.x);
+            off = dir2 * corner.y * size * stretch + nrm * corner.x * size * width_scale;
+        }
+        vp = v + float3(off, -0.0);
+    }
     o.pos = fx_project(vp);
     o.uv = corner;
     o.a = float4(t, p.d.y, p.d.z, p.d.w * cover * near_fade);
     o.b = float4(p.c.xyz, p.d.x);
-    o.vp = float4(v, size);
-    o.c = float4(dir2, stretch, kind == 0u ? key_visibility(v, size) : 1.0);   // w: lit fraction of the key light (smoke only)
+    o.vp = float4(kind == 8u ? vp : v, size);
+    o.c = float4(dir2, stretch, (kind == 0u || kind == 10u || kind == 13u || kind == 14u) ? key_visibility(v, size) : 1.0);   // w: lit fraction of the key light (smoke only)
     return o;
 }
 
 float3 fire_ramp(float x, float3 tint) {
     float3 hue = tint / max(max(tint.r, max(tint.g, tint.b)), 1e-3);
-    float3 deep = hue * hue * float3(0.55, 0.25, 0.12);
+    float3 deep = hue * hue * float3(0.62, 0.26, 0.14);
     float3 mid = hue;
-    float3 hot = lerp(hue, float3(1.0, 0.96, 0.82), 0.82);
-    float3 c = lerp(float3(0, 0, 0), deep, saturate(x * 3.0));
-    c = lerp(c, mid, saturate(x * 2.0 - 0.5));
-    c = lerp(c, hot, saturate(x * 1.6 - 0.9));
+    float3 hot = lerp(hue, float3(1.0, 0.97, 0.86), 0.88);
+    float3 c = lerp(float3(0, 0, 0), deep, saturate(x * 2.8));
+    c = lerp(c, mid, saturate(x * 2.1 - 0.42));
+    c = lerp(c, hot, saturate(x * 1.75 - 0.82));
     return c;
 }
 
@@ -308,8 +504,8 @@ float4 particle_color(PVs i) {
     uint kind = (uint)(i.a.y + 0.5);
     float rad = i.vp.w;
     float zs = scene_z_pixel(uint2(i.pos.xy));
-    float zfront = i.vp.z - sqrt(1.0 - r2) * rad * 0.9;
-    float soft = saturate((zs - zfront) / (rad * 0.9 + 0.05));
+    float zfront = kind == 8u ? i.vp.z - 0.35 : (i.vp.z - sqrt(1.0 - r2) * rad * 0.9);
+    float soft = kind == 8u ? saturate((zs - zfront) / 0.85) : saturate((zs - zfront) / (rad * 0.9 + 0.05));
     soft = soft * soft * (3.0 - 2.0 * soft);
     if (soft <= 0.002 || op <= 0.002) discard;
     float fog = fog_amount(max(zfront, 1.0));
@@ -325,39 +521,289 @@ float4 particle_color(PVs i) {
         float n = lerp(n1, n2, 0.55);
         float dens = saturate(n1 * 0.50 + n2 * 0.70 - r * 0.95 + 0.30);
         float body = smoothstep(0.06, 0.62, dens) * (1.0 - smoothstep(0.62, 1.0, r));
-        float life_fade = smoothstep(0.0, 0.10, t) * pow(1.0 - t, 1.25);
+        float life_fade = smoothstep(0.0, 0.08, t) * pow(1.0 - t, 1.25);
         alpha = body * life_fade * op * soft;
         float3 nrm = normalize(float3(q.x + (n - 0.5) * 0.5, q.y + (fbm(w * 2.3 + 5.0) - 0.5) * 0.5, -sqrt(1.0 - r2)));
         // smoke is never a light source: cap its lighting so a nearby flame / lamp cannot blow a puff out to a white cloud
         float3 L = lighting(i.vp.xyz, nrm, 0.55, i.c.w);
         L = L * (1.1 / max(1.1, max(L.r, max(L.g, L.b))));
-        float3 albedo = i.b.rgb * (0.65 + 0.35 * (1.0 - body));
+        float pyro = i.b.w;
+        float3 soot_col = pyro > 0.02 ? float3(0.15, 0.14, 0.13) : i.b.rgb;
+        float3 albedo = soot_col * (0.65 + 0.35 * (1.0 - body));
         col = albedo * L * alpha;
+        // pyroclastic explosion smoke: molten internal fire glowing through cracks in the churning dark soot
+        if (pyro > 0.02) {
+            float cracks = smoothstep(0.32, 0.78, n2) * exp(-r2 * 1.65) * body;
+            float glow_e = saturate(pyro * (0.55 + 0.85 * n1));
+            col += fire_ramp(glow_e, i.b.rgb) * cracks * pyro * 1.55 * life_fade * op * soft * (1.0 - fog);
+        }
         col = lerp(col, fogc.rgb * alpha, fog);
     } else if (kind == 1u) {
-        float heat = i.b.w * pow(1.0 - t, 1.2);
-        float taper = lerp(1.0, 0.42, saturate(q.y * 0.5 + 0.5));
-        float n = fbm(float2(q.x * 2.4 + seed * 9.0, q.y * 1.7 - tm.z * 2.6 + seed * 3.0));
-        float shape = saturate(1.0 - length(float2(q.x / taper, q.y * 0.85 + 0.12)) + (n - 0.5) * 0.95);
-        float inten = pow(shape, 1.5) * (0.30 + heat);
-        float life_fade = smoothstep(0.0, 0.08, t) * (1.0 - smoothstep(0.55, 1.0, t));
+        // multi-octave domain-warped fire & superheated explosion fireballs
+        float heat = i.b.w * pow(1.0 - t, 1.05);
+        bool blast_ball = i.b.w > 1.05;
+        float taper = blast_ball ? 1.0 : lerp(1.0, 0.38, saturate(q.y * 0.5 + 0.5));
+        float2 fp = blast_ball ? (w * 1.9 + float2(seed * 11.0, -tm.z * 1.9 + seed * 5.0))
+                               : float2(q.x * 2.4 + seed * 9.0, q.y * 1.75 - tm.z * 3.1 + seed * 3.0);
+        float n1 = fbm(fp);
+        float n2 = fbm(fp * 2.1 + float2(n1 * 1.35, -tm.z * 1.4));
+        float n = lerp(n1, n2, 0.52);
+        float dist_f = blast_ball ? sqrt(r2) : length(float2(q.x / taper, q.y * 0.84 + 0.12));
+        float shape = saturate(1.0 - dist_f + (n - 0.46) * (blast_ball ? 1.05 : 0.98));
+        float inten = pow(shape, blast_ball ? 1.25 : 1.45) * (0.34 + heat * (blast_ball ? 1.05 : 1.0));
+        float life_fade = smoothstep(0.0, 0.06, t) * (1.0 - smoothstep(0.52, 1.0, t));
         inten *= life_fade * op * soft;
-        col = fire_ramp(saturate(inten * 1.35), i.b.rgb) * inten * 1.5 * (1.0 - fog);
-        alpha = saturate(inten * 0.22);
+        float3 fc = fire_ramp(saturate(inten * (blast_ball ? 1.35 : 1.22)), i.b.rgb);
+        // incandescent white-hot heart for explosion fireballs
+        if (blast_ball) fc = lerp(fc, float3(1.0, 0.98, 0.90), saturate(exp(-r2 * 3.8) * heat * 0.65 * (1.0 - t)));
+        col = fc * inten * (blast_ball ? 1.55 : 1.28) * (1.0 - fog);
+        alpha = saturate(inten * (blast_ball ? 0.30 : 0.22));
     } else if (kind == 2u) {
-        float g = exp(-r2 * 5.0);
-        float flick = 0.65 + 0.35 * sin(tm.z * 31.0 + seed * 61.0);
-        float life_fade = (1.0 - smoothstep(0.55, 1.0, t));
-        float3 hot = lerp(i.b.rgb, float3(1.0, 0.92, 0.7), 0.5);
-        col = hot * g * 1.7 * flick * life_fade * op * soft * (1.0 - fog);
+        // razor-sharp incandescent spark / ember streaks
+        float g = exp(-q.x * q.x * 8.5 - q.y * q.y * 3.2);
+        float core = exp(-r2 * 14.0);
+        float flick = 0.62 + 0.38 * sin(tm.z * 37.0 + seed * 61.0);
+        float life_fade = (1.0 - smoothstep(0.50, 1.0, t));
+        float3 hot = lerp(i.b.rgb, float3(1.0, 0.96, 0.82), saturate(0.45 + 0.50 * core));
+        col = hot * (g * 1.55 + core * 0.95) * flick * life_fade * op * soft * (1.0 - fog);
         alpha = 0;
-    } else {
+    } else if (kind == 3u) {
         float n = fbm(w * 2.1 + seed * 13.0 + tm.z * 0.6);
         float orb = exp(-r2 * 3.2) * (0.55 + 0.9 * n);
         float life_fade = smoothstep(0.0, 0.12, t) * (1.0 - smoothstep(0.5, 1.0, t));
         float3 core = lerp(i.b.rgb, float3(1, 1, 1), exp(-r2 * 9.0) * 0.55);
-        col = core * orb * 1.35 * life_fade * op * soft * (1.0 - fog);
+        col = core * orb * 1.05 * life_fade * op * soft * (1.0 - fog);
         alpha = saturate(orb * 0.08 * life_fade * op);
+    } else if (kind == 4u) {
+        // cathedral dust mote / bioluminescent spore / ice glint: subtle in shadow, sparkles in torch & moonbeams
+        float bokeh = exp(-r2 * 4.2) + 0.65 * exp(-r2 * 18.0);
+        float twinkle = 0.60 + 0.40 * sin(tm.z * (3.0 + seed * 4.5) + seed * 71.0);
+        float life_fade = smoothstep(0.0, 0.18, t) * (1.0 - smoothstep(0.75, 1.0, t));
+        float3 L = lighting(i.vp.xyz, float3(0, 0, -1), 1.0, 1.0);
+        float lum = max(L.r, max(L.g, L.b));
+        float3 glow = (i.b.w > 0.5)
+            ? i.b.rgb * (0.62 + 0.55 * L)
+            : i.b.rgb * (L * 1.55 + 0.045) * smoothstep(0.05, 0.62, lum + 0.12);
+        col = glow * bokeh * twinkle * life_fade * op * soft * (1.0 - fog * 0.85);
+        alpha = 0;
+    } else if (kind == 5u) {
+        // tumbling gothic ash flake / charred soot / autumn dead leaf (optional glowing cinder rim via heat)
+        float spin = seed * 6.2831 + tm.z * (1.4 + seed * 2.2) * (seed > 0.5 ? 1.0 : -1.0);
+        float2 fq = rot2(q, spin);
+        float tilt = 0.30 + 0.70 * abs(cos(tm.z * (2.1 + seed * 2.5) + seed * 37.0));
+        float2 sq = float2(fq.x / max(tilt, 0.25), fq.y * 1.15);
+        float shape = 1.0 - dot(sq, sq) + (vnoise(fq * 3.5 + seed * 17.0) - 0.5) * 0.45;
+        float body = smoothstep(0.08, 0.38, shape);
+        float life_fade = smoothstep(0.0, 0.12, t) * (1.0 - smoothstep(0.78, 1.0, t));
+        alpha = body * life_fade * op * soft;
+        float3 L = lighting(i.vp.xyz, float3(0, 0, -1), 0.7, 1.0);
+        col = i.b.rgb * (0.14 + L * 0.95) * alpha;
+        if (i.b.w > 0.1) {
+            float rim = smoothstep(0.10, 0.42, shape) * (1.0 - smoothstep(0.35, 0.78, shape));
+            float pulse = 0.50 + 0.50 * sin(tm.z * 9.0 + seed * 43.0);
+            col += float3(1.0, 0.36, 0.08) * i.b.w * rim * pulse * life_fade * op * soft * (1.0 - fog);
+        }
+        col = lerp(col, fogc.rgb * alpha, fog);
+    } else if (kind == 6u) {
+        // Slanted raindrop (heat > 0.5), desert sand grit (0.2 < heat <= 0.5), or blizzard snow (heat <= 0.2)
+        float life_fade = smoothstep(0.0, 0.08, t) * (1.0 - smoothstep(0.76, 1.0, t));
+        float3 L = lighting(i.vp.xyz, float3(0, 0, -1), 0.9, 1.0);
+        if (i.b.w > 0.5) {
+            // Teardrop profile: fuller glistening leading head (+q.y) with fine tapering motion-blur tail (-q.y)
+            float along = smoothstep(-1.0, 0.42, q.y) * smoothstep(1.0, 0.52, q.y);
+            float w_taper = lerp(0.42, 1.05, smoothstep(-0.95, 0.48, q.y));
+            float qx = q.x / max(w_taper, 0.20);
+            float body = exp(-qx * qx * 11.5) * along;
+            // Subtle specular water-bead glint near the droplet head catching torchlight & moonlight
+            float head_d2 = q.x * q.x * 16.0 + pow((q.y - 0.44) * 2.6, 2.0);
+            float glint = exp(-head_d2) * (0.45 + 0.55 * sin(tm.z * 11.0 + seed * 53.0));
+            float mask = saturate(body + glint * 0.55);
+            float3 drop_col = i.b.rgb * (0.16 + L * 1.65) + float3(0.88, 0.93, 1.0) * glint * (0.08 + 0.42 * max(L.r, max(L.g, L.b)));
+            col = drop_col * mask * life_fade * op * soft * (1.0 - fog * 0.68);
+            alpha = saturate(mask * 0.20 * life_fade * op * soft);
+        } else if (i.b.w > 0.2) {
+            // Dry wind-driven desert sand grit
+            float grit = exp(-q.x * q.x * 7.5 - q.y * q.y * 2.4) * (0.72 + 0.28 * vnoise(w * 4.5 + seed * 17.0));
+            col = i.b.rgb * (0.24 + L * 1.10) * grit * life_fade * op * soft;
+            alpha = saturate(grit * 0.28 * life_fade * op * soft);
+            col = lerp(col, fogc.rgb * alpha, fog * 0.55);
+        } else {
+            // Soft gothic blizzard snowflake with delicate crystalline shimmer
+            float shimmer = 0.78 + 0.22 * sin(tm.z * (4.5 + seed * 3.5) + seed * 67.0);
+            float flake = (exp(-r2 * 4.8) * 0.78 + exp(-r2 * 14.0) * 0.35) * (0.76 + 0.24 * vnoise(w * 3.2 + seed * 11.0));
+            col = i.b.rgb * (0.26 + L * 1.25) * flake * shimmer * life_fade * op * soft;
+            alpha = saturate(flake * 0.36 * life_fade * op * soft);
+            col = lerp(col, fogc.rgb * alpha, fog * 0.62);
+        }
+    } else if (kind == 8u) {
+        // ground-hugging expanding explosion shockwave ring
+        float r = sqrt(r2);
+        float ang = atan2(q.y, q.x);
+        float wave = (vnoise(float2(ang * 3.5 + seed * 17.0, t * 4.0 + seed * 9.0)) - 0.5) * 0.09;
+        float dr = (r + wave) - 0.76;
+        float front = exp(-dr * dr / 0.011);
+        float wake = exp(-max(0.76 - r, 0.0) * 5.2) * smoothstep(0.28, 0.76, r) * 0.55;
+        float turb = 0.68 + 0.52 * fbm(w * 3.2 + seed * 13.0 - t * 2.0);
+        float edge = 1.0 - smoothstep(0.86, 1.0, r);
+        float life_fade = smoothstep(0.0, 0.08, t) * pow(1.0 - t, 1.45);
+        float inten = (front * 1.35 + wake) * turb * edge * life_fade * op * soft;
+        float3 rc = lerp(i.b.rgb, float3(1.0, 0.98, 0.88), saturate(front * 0.72 * (1.0 - t * 0.6)));
+        col = rc * inten * (1.45 * max(i.b.w, 0.6)) * (1.0 - fog);
+        alpha = 0;
+    } else if (kind == 9u) {
+        // explosive detonation core flash & starburst
+        float r = sqrt(r2);
+        float ang = atan2(q.y, q.x);
+        float rays = 0.65 + 0.35 * pow(0.5 + 0.5 * cos(ang * 8.0 + seed * 19.0), 3.0);
+        float core = exp(-r2 * 6.5) * 1.65 + exp(-r2 * 2.1) * 0.55 * rays;
+        float edge = 1.0 - smoothstep(0.75, 1.0, r);
+        float life_fade = smoothstep(0.0, 0.05, t) * pow(1.0 - t, 1.85);
+        float3 fc = lerp(i.b.rgb, float3(1.0, 0.99, 0.92), saturate(exp(-r2 * 4.0) * 0.82));
+        col = fc * core * edge * life_fade * op * soft * max(i.b.w, 0.8) * (1.0 - fog);
+        alpha = 0;
+    } else if (kind == 10u) {
+        // Death deep pitch-black billowing smoke: dense obsidian core, curling tendrils, soft feathered meld, long linger
+        float r = sqrt(r2);
+        float spin_dir = (seed > 0.5) ? 1.0 : -1.0;
+        float2 dw = rot2(q, seed * 6.2831 + t * spin_dir * (1.35 + seed * 0.95));
+        float2 w2 = dw * 1.55 + float2(seed * 17.0, t * 0.52);
+        float n1 = fbm(w2);
+        float n2 = fbm(w2 * 2.25 + float2(n1 * 1.9 - t * 0.4, n1 * 1.6 + 2.7));
+        float n = lerp(n1, n2, 0.58);
+        float dens = saturate(n1 * 0.52 + n2 * 0.74 - r * 0.96 + 0.32);
+        float body = smoothstep(0.06, 0.54, dens) * (1.0 - smoothstep(0.50, 1.0, r));
+        float life_fade = smoothstep(0.0, 0.08, t) * pow(saturate(1.0 - smoothstep(0.24, 1.0, t)), 1.35);
+        alpha = saturate(body * life_fade * op * soft);
+        float3 nrm = normalize(float3(q.x + (n - 0.5) * 0.6, q.y + (fbm(dw * 2.4 + 4.0) - 0.5) * 0.6, -sqrt(max(1.0 - r2, 1e-4))));
+        float3 L = lighting(i.vp.xyz, nrm, 0.45, i.c.w);
+        float lmag = min(max(L.r, max(L.g, L.b)), 1.0);
+        float3 core_dark = float3(0.008, 0.008, 0.014) * (0.42 + 0.58 * lmag);
+        float rim_wisp = saturate((1.0 - body * 1.18) * 1.75) * smoothstep(0.30, 0.80, n2) * smoothstep(0.22, 0.78, r);
+        float3 sheen = i.b.rgb * rim_wisp * (0.055 + 0.095 * lmag);
+        col = (core_dark + sheen) * alpha;
+        col = lerp(col, fogc.rgb * (0.24 * alpha), fog * 0.40);
+    } else if (kind == 11u) {
+        // Death fierce whipping jet-black shadow streaks: sinuous curling ink ribbons with a whisper of midnight spectral edge
+        float wave = sin(q.y * 4.8 + tm.z * 8.5 + seed * 37.0) * 0.32 * (1.0 - q.y * q.y);
+        float sx = q.x - wave;
+        float along = smoothstep(-1.0, -0.32, q.y) * smoothstep(1.0, 0.22, q.y);
+        float n = vnoise(float2(q.y * 4.2 - tm.z * 5.0 + seed * 19.0, sx * 3.5 + seed * 7.0));
+        float spine = exp(-sx * sx * 9.0) * along * (0.74 + 0.42 * n);
+        float edge = (exp(-sx * sx * 4.2) - exp(-sx * sx * 12.0)) * along * saturate(0.50 + 0.70 * n);
+        float life_fade = smoothstep(0.0, 0.08, t) * pow(1.0 - t, 1.20);
+        alpha = saturate(spine * 1.22 * life_fade * op * soft);
+        float3 dark_ink = float3(0.005, 0.005, 0.011) * alpha;
+        float shimmer = (0.55 + 0.45 * sin(tm.z * 14.0 + seed * 53.0)) * max(i.b.w, 0.35);
+        float3 rim_glow = i.b.rgb * saturate(edge) * 0.18 * shimmer * life_fade * op * soft * (1.0 - fog * 0.7);
+        col = dark_ink + rim_glow;
+    } else if (kind == 12u) {
+        // Death haunting ghost wisps: translucent eerie spectral spirits with tattered fading tails weaving through the black smoke
+        float sway = sin(q.y * 3.8 - tm.z * 5.0 + seed * 29.0) * 0.24 * smoothstep(0.65, -0.9, q.y);
+        float2 gq = float2(q.x - sway, q.y);
+        float head_r = length(float2(gq.x * 1.75, (gq.y - 0.38) * 1.60));
+        float head = exp(-head_r * head_r * 5.2);
+        // subtle hollow phantom eye sockets inside the ghostly head wisp
+        float eyes = exp(-(pow(abs(gq.x) - 0.11, 2.0) * 240.0 + pow(gq.y - 0.40, 2.0) * 190.0));
+        float width_t = lerp(0.14, 0.52, smoothstep(-0.95, 0.38, gq.y));
+        float tail_x = gq.x / max(width_t, 0.10);
+        float tail = exp(-tail_x * tail_x * 4.2) * smoothstep(-1.0, -0.08, gq.y) * smoothstep(0.86, 0.18, gq.y);
+        float2 np = float2(gq.x * 2.6 + seed * 13.0, gq.y * 2.8 - tm.z * 2.6 + seed * 7.0);
+        float n1 = fbm(np);
+        float n2 = vnoise(np * 2.5 + n1 * 1.6);
+        float spirit = saturate((head * (1.15 - 0.65 * eyes) + tail * (0.40 + 0.85 * n1)) * (0.58 + 0.62 * n2));
+        float flicker = 0.65 + 0.35 * sin(tm.z * (5.2 + seed * 4.0) + seed * 67.0);
+        float life_fade = smoothstep(0.0, 0.14, t) * pow(1.0 - smoothstep(0.32, 1.0, t), 1.45);
+        float mask = spirit * flicker * life_fade * op * soft;
+        float halo = saturate(tail * 0.48 + head * 0.40) * life_fade * op * soft;
+        float core_w = saturate(pow(spirit, 1.75) * 1.25 + head * 0.55);
+        float3 ghost_c = lerp(i.b.rgb * 0.68, float3(0.82, 0.91, 1.00), saturate(core_w * 0.55));
+        col = ghost_c * mask * (0.56 * max(i.b.w, 0.5)) * (1.0 - fog * 0.65);
+        alpha = saturate(halo * 0.24);
+    } else if (kind == 13u) {
+        // Deep red explosive arterial blood mist: billowing two-octave domain-warped aerosol cloud with
+        // dark venous core, saturated crimson lobes, and subtle torch-backlit translucent mist edges (never blooms white!)
+        float r = sqrt(r2);
+        float spin_dir = (seed > 0.5) ? 1.0 : -1.0;
+        float2 bw = rot2(q, seed * 6.2831 + t * spin_dir * (1.45 + seed * 0.90));
+        float2 w2 = bw * 1.60 + float2(seed * 21.0, t * 0.48);
+        float n1 = fbm(w2);
+        float n2 = fbm(w2 * 2.25 + float2(n1 * 1.85 - t * 0.35, n1 * 1.55 + 3.1));
+        float n = lerp(n1, n2, 0.56);
+        float dens = saturate(n1 * 0.50 + n2 * 0.74 - r * 0.94 + 0.30);
+        float body = smoothstep(0.06, 0.56, dens) * (1.0 - smoothstep(0.50, 1.0, r));
+        float life_fade = smoothstep(0.0, 0.045, t) * pow(saturate(1.0 - smoothstep(0.20, 1.0, t)), 1.40);
+        alpha = saturate(body * life_fade * op * soft);
+        float3 nrm = normalize(float3(q.x + (n - 0.5) * 0.55, q.y + (fbm(bw * 2.3 + 4.5) - 0.5) * 0.55, -sqrt(max(1.0 - r2, 1e-4))));
+        float3 L = lighting(i.vp.xyz, nrm, 0.52, i.c.w);
+        // Scalar-clamped light magnitude keeps deep crimson rich and saturated even right next to bright torches
+        float lmag = clamp(max(L.r, max(L.g, L.b)), 0.16, 1.12);
+        float3 L_tint = lerp(lmag.xxx, L * (lmag / max(max(L.r, max(L.g, L.b)), 1e-3)), 0.30);
+        float core_k = saturate(body * 1.15);
+        float3 blood_albedo = i.b.rgb * lerp(0.92, 0.28, core_k * 0.78);
+        float3 lit_blood = blood_albedo * (float3(0.18, 0.18, 0.18) + L_tint * 0.88);
+        float rim_wisp = saturate((1.0 - body * 1.12) * 1.65) * smoothstep(0.26, 0.78, n2) * smoothstep(0.18, 0.76, r);
+        float3 rim_scatter = i.b.rgb * rim_wisp * (0.20 + 0.42 * lmag);
+        col = (lit_blood + rim_scatter) * alpha;
+        col = lerp(col, fogc.rgb * (0.38 * alpha), fog * 0.45);
+    } else if (kind == 14u) {
+        // Teleport swirling living-fog vortex mist: dark gothic shadowed mist body with luminous eldritch backlit rim
+        float r = sqrt(r2);
+        float spin_dir = (seed > 0.5) ? 1.0 : -1.0;
+        float2 tw = rot2(q, seed * 6.2831 + t * spin_dir * (2.6 + seed * 1.4));
+        float2 w2 = tw * 1.65 + float2(seed * 19.0, t * 0.72);
+        float n1 = fbm(w2);
+        float n2 = fbm(w2 * 2.35 + float2(n1 * 2.0 - t * 0.55, n1 * 1.7 + 3.4));
+        float n = lerp(n1, n2, 0.55);
+        float dens = saturate(n1 * 0.48 + n2 * 0.76 - r * 0.98 + 0.28);
+        float edge_fade = 1.0 - smoothstep(0.40, 0.92, r);
+        float body = smoothstep(0.08, 0.58, dens) * edge_fade;
+        float life_fade = smoothstep(0.0, 0.10, t) * pow(saturate(1.0 - smoothstep(0.28, 1.0, t)), 1.35);
+        alpha = saturate(body * life_fade * op * soft);
+        float3 nrm = normalize(float3(q.x + (n - 0.5) * 0.6, q.y + (fbm(tw * 2.5 + 4.2) - 0.5) * 0.6, -sqrt(max(1.0 - r2, 1e-4))));
+        float3 L = lighting(i.vp.xyz, nrm, 0.50, i.c.w);
+        float lmag = clamp(max(L.r, max(L.g, L.b)), 0.15, 1.15);
+        // Deep chiaroscuro gothic mist core illuminated by dungeon light + internal arcane radiance on thin curling tendrils
+        float3 mist_core = (i.b.rgb * 0.28 + float3(0.025, 0.03, 0.065)) * (0.38 + 0.72 * lmag);
+        float rim_wisp = saturate((1.0 - body * 1.15) * 1.65) * smoothstep(0.30, 0.80, n2) * smoothstep(0.14, 0.68, r) * edge_fade * edge_fade;
+        float vein = smoothstep(0.56, 0.86, n2) * edge_fade * 0.40;
+        float3 arcane_rim = lerp(i.b.rgb, float3(0.68, 0.92, 1.00), 0.38) * (rim_wisp * 0.74 + vein * 0.36) * (0.62 + 0.45 * (1.0 - t));
+        col = (mist_core * alpha) + arcane_rim * life_fade * op * soft * (1.0 - fog * 0.55);
+        col = lerp(col, fogc.rgb * (0.45 * alpha), fog * 0.35);
+    } else if (kind == 15u) {
+        // Teleport helical arcane energy ribbon: sinuous glowing eldritch silk with bright silver-cyan core thread
+        float wave = sin(q.y * 5.2 + tm.z * 9.5 + seed * 37.0) * 0.28 * (1.0 - q.y * q.y);
+        float sx = q.x - wave;
+        float along = smoothstep(-1.0, -0.25, q.y) * smoothstep(1.0, 0.20, q.y);
+        float n = vnoise(float2(q.y * 4.8 - tm.z * 6.0 + seed * 19.0, sx * 3.5 + seed * 7.0));
+        float core = exp(-sx * sx * 14.0) * along * (0.78 + 0.38 * n);
+        float aura = exp(-sx * sx * 3.8) * along * (0.52 + 0.62 * n);
+        float shimmer = 0.72 + 0.28 * sin(tm.z * 16.0 + seed * 53.0);
+        float life_fade = smoothstep(0.0, 0.10, t) * pow(1.0 - t, 1.15);
+        float mask = life_fade * op * soft * shimmer * (1.0 - fog * 0.65);
+        float3 hot = lerp(i.b.rgb, float3(0.92, 0.97, 1.00), 0.75);
+        col = (i.b.rgb * aura * 0.85 + hot * core * 1.45) * mask * max(i.b.w, 0.65);
+        alpha = 0;
+    } else {
+        // kind == 7u: fluttering torch moth (dark silhouette + warm rim) or pulsing swamp firefly (heat > 0.5)
+        float flap = 0.25 + 0.75 * abs(sin(tm.z * (28.0 + seed * 14.0) + seed * 83.0));
+        float2 mq = rot2(q, (seed - 0.5) * 0.8 + 0.25 * sin(tm.z * 6.0 + seed * 19.0));
+        float wx = (abs(mq.x) - 0.36 * flap) / max(0.24 * flap, 0.08);
+        float wy = (mq.y + 0.05) / 0.48;
+        float wing = exp(-(wx * wx + wy * wy));
+        float body = exp(-(mq.x * mq.x * 28.0 + mq.y * mq.y * 5.0));
+        float sil = saturate(wing * 0.85 + body);
+        float life_fade = smoothstep(0.0, 0.14, t) * (1.0 - smoothstep(0.80, 1.0, t));
+        float3 L = lighting(i.vp.xyz, float3(0, 0, -1), 0.8, 1.0);
+        if (i.b.w > 0.5) {
+            float ps = 0.5 + 0.5 * sin(tm.z * (2.6 + seed * 2.2) + seed * 41.0);
+            float pulse = 0.35 + 0.65 * ps * ps;
+            float glow = exp(-r2 * 5.5) * pulse;
+            col = i.b.rgb * (glow * 1.45 + sil * 0.35 * L) * life_fade * op * soft * (1.0 - fog);
+            alpha = saturate(sil * 0.28 * life_fade * op * soft);
+        } else {
+            alpha = saturate(sil * 0.72 * life_fade * op * soft);
+            col = i.b.rgb * (0.20 + L * 1.40) * alpha;
+        }
     }
     return float4(col, alpha);
 }
@@ -499,10 +945,23 @@ DPs PSDecal(DVs i
             const float3 e1 = decal_view_pos(int2(px) + int2(2, 0)) - vpos, e2 = decal_view_pos(int2(px) + int2(0, 2)) - vpos;
             const float dev = 0.5 * (abs(dot(e1, ng)) / max(length(e1), 1e-4) + abs(dot(e2, ng)) / max(length(e2), 1e-4));
             const float planar = 1.0 - smoothstep(0.08, 0.30, dev);
-            wall_gain = (1.0 - floor_w) * plane * planar * smoothstep(-0.25, 0.05, facing) * smoothstep(0.12, 0.30, view_facing);
+            // the same test 0.75 world units away (2026-12-05): a facet of a low-poly character spans many pixels at 4K and passed
+            // the 2-pixel test, so pools and scorch marks climbed up the legs and bodies of heroes and enemies standing on them.
+            // A real wall or riser is still flat there; a body curves away or ends against the background.
+            const int k = int(clamp(0.75 * vproj.x / max(zs, 1e-3) * tgt.x / scr.x, 3.0, 96.0));
+            const float3 e3 = decal_view_pos(int2(px) + int2(k, 0)) - vpos, e4 = decal_view_pos(int2(px) + int2(0, k)) - vpos;
+            const float dev_w = 0.5 * (abs(dot(e3, ng)) / max(length(e3), 1e-4) + abs(dot(e4, ng)) / max(length(e4), 1e-4));
+            const float planar_w = 1.0 - smoothstep(0.10, 0.30, dev_w);
+            wall_gain = (1.0 - floor_w) * plane * planar * planar_w * smoothstep(-0.25, 0.05, facing) * smoothstep(0.12, 0.30, view_facing);
             uv = lerp(uvw, uv, floor_w);
         }
     }
+    // floor projection only near the ground point (2026-12-05): the decal box is tall, so the up-facing tops of a character
+    // standing in it (head, shoulders, arms under the high gameplay camera) took the pattern; the floor below a body never
+    // sits a body height above the point the decal was laid on.
+    const float lift = dot(vpos - (d.c.xyz + d.ay.xyz * d.ext.z), d.ay.xyz);
+    const float lift_max = 0.30 + 0.12 * d.ax.w;
+    angle_fade *= 1.0 - smoothstep(lift_max, lift_max + 0.40, lift);
     const float surface_fade = max(angle_fade, wall_gain);
     if (surface_fade <= 0.0) discard;
     // decal-plane coordinates and a vertical fade at the box ends
@@ -514,20 +973,29 @@ DPs PSDecal(DVs i
     float3 glowc = float3(0, 0, 0);
     float3 tint = d.col.rgb;
     float spec_k = 0.0;
-    if (kind < 0.5) {                                       // scorch: ragged soot blast with streaks
+    if (kind < 0.5) {                                       // scorch: fractured Voronoi blast crater cooling thermally from molten magma to soot
         float ang = atan2(uv.y, uv.x);
         float n1 = fbm(uv * 2.6 + seed * 31.0);
         float rays = vnoise(float2(ang * 2.2 + seed * 11.0, seed * 5.0));
         float dd = L * (0.82 + 0.5 * (n1 - 0.5)) * (0.78 + 0.55 * rays);
         float blast = 1.0 - smoothstep(0.42, 0.95, dd);
-        float core = 1.0 - smoothstep(0.0, 0.62, dd);
+        float core = 1.0 - smoothstep(0.0, 0.65, dd);
         float soot = fbm(uv * 7.0 + seed);
+        float2 vc = voronoi(uv * 4.4 + seed * 13.7);
+        float crack_w = (1.0 - smoothstep(0.0, 0.11, vc.y - vc.x)) * (1.0 - smoothstep(0.15, 0.85, dd));
         cov = saturate(blast * (0.50 + 0.65 * core) * (0.55 + 0.9 * soot));
-        cov = max(cov, 0.28 * (1.0 - smoothstep(0.55, 1.0, dd)) * (0.5 + soot));     // dusting round the blast
-        // cooling embers: sparse hot specks inside the blast that fade over the first seconds, flickering
-        float speck = smoothstep(0.66, 0.86, fbm(uv * 11.0 + seed * 3.0 + tm.z * 0.25));
-        float ember = speck * smoothstep(0.15, 0.6, dd) * (1.0 - smoothstep(0.7, 0.95, dd));
-        glowc = float3(1.0, 0.36, 0.08) * ember * glow_k * pow(saturate(1.0 - age), 1.6) * (0.55 + 0.45 * sin(tm.z * 9.0 + h21(floor(uv * 11.0)) * 40.0));
+        cov = max(cov, 0.28 * (1.0 - smoothstep(0.55, 1.0, dd)) * (0.5 + soot));
+        cov = saturate(cov + crack_w * 0.45);
+        // Thermal cooling curve over decal age: incandescent white-orange magma -> fiery orange-crimson -> smoldering charcoal embers
+        float temp = saturate(1.0 - age * 1.15);
+        float pulse = 0.72 + 0.28 * sin(tm.z * 6.5 + h21(floor(uv * 9.0)) * 31.0 + seed * 17.0);
+        float speck = smoothstep(0.56, 0.84, fbm(uv * 11.0 + seed * 3.0 + tm.z * 0.24));
+        float molten_vein = saturate(crack_w * (0.65 + 0.65 * core) + speck * (1.0 - smoothstep(0.50, 0.92, dd)) * 0.65);
+        float3 col_hot = float3(1.0, 0.72, 0.24);
+        float3 col_mid = float3(1.0, 0.26, 0.04);
+        float3 col_cool = float3(0.55, 0.06, 0.01);
+        float3 heat_col = temp > 0.5 ? lerp(col_mid, col_hot, (temp - 0.5) * 2.0) : lerp(col_cool, col_mid, temp * 2.0);
+        glowc = heat_col * molten_vein * glow_k * (0.35 + 1.85 * temp * temp) * pulse;
     } else if (kind < 1.5) {                                // blood: pooled centre with satellite droplets
         float n1 = fbm(uv * 3.1 + seed * 23.0);
         float pool = 1.0 - smoothstep(0.30, 0.62, L * (0.9 + 0.7 * (n1 - 0.5)));
@@ -536,13 +1004,17 @@ DPs PSDecal(DVs i
         float streak = (1.0 - smoothstep(0.0, 0.35, abs(uv.x - (n1 - 0.5) * 0.9))) * smoothstep(0.1, 0.5, uv.y) * (1.0 - smoothstep(0.55, 1.0, L)) * 0.7;
         cov = saturate(max(pool, drop * (1.0 - smoothstep(0.55, 1.0, L))) + streak * 0.0);
         spec_k = 1.0;
-    } else if (kind < 2.5) {                                // acid / ichor stain
+    } else if (kind < 2.5) {                                // acid / ichor crater: etched Voronoi pits + bubbling emerald meniscus
         float n1 = fbm(uv * 3.4 + seed * 17.0);
         float body = 1.0 - smoothstep(0.35, 0.95, L * (0.85 + 0.7 * (n1 - 0.5)));
+        float2 vc = voronoi(uv * 5.8 + seed * 7.3);
+        float pit = 1.0 - smoothstep(0.0, 0.14, vc.y - vc.x);
+        float bubble = (1.0 - smoothstep(0.04, 0.14, abs(vc.x - 0.18 - 0.12 * sin(tm.z * 4.5 + h21(floor(uv * 5.8)) * 25.0)))) * body;
         float pits = vnoise(uv * 12.0 + seed * 3.0);
-        cov = saturate(body * (0.7 + 0.5 * pits));
-        glowc = tint * 0.22 * body * glow_k * (0.55 + 0.45 * sin(tm.z * 3.0 + seed * 20.0));
-        spec_k = 0.8;
+        cov = saturate(body * (0.68 + 0.45 * pits) + pit * body * 0.35);
+        float acid_cool = saturate(1.0 - age * 0.75);
+        glowc = tint * (0.28 * body + 0.65 * pit * body + 0.85 * bubble) * glow_k * acid_cool * (0.65 + 0.35 * sin(tm.z * 3.5 + seed * 20.0));
+        spec_k = 0.95;
     } else if (kind < 3.5) {                                // cracks radiating from an impact
         float2 vc = voronoi(uv * 3.4 + seed * 13.0);
         float edge = vc.y - vc.x;
@@ -578,12 +1050,19 @@ DPs PSDecal(DVs i
         float fade = 1.0 - smoothstep(0.92, 1.05, L);
         glowc = tint * glowv * pulse * glow_k * fade;
         cov = 0.0;
-    } else if (kind < 6.5) {                                // frost fracture (pale cracks)
-        float2 vc = voronoi(uv * 3.8 + seed * 9.0);
-        float crk = 1.0 - smoothstep(0.0, 0.06, vc.y - vc.x);
-        float mask = 1.0 - smoothstep(0.25, 1.0, L * (1.0 + 0.5 * (vnoise(uv * 2.4 + seed) - 0.5)));
-        cov = 0.0;
-        glowc = tint * (crk * mask * 0.55 + (1.0 - smoothstep(0.0, 0.5, L)) * 0.07 * mask) * glow_k;
+    } else if (kind < 6.5) {                                // frost fracture: crystalline Voronoi facets catching bright ice glints before sublimating
+        float2 vc = voronoi(uv * 4.2 + seed * 9.0);
+        float crk = 1.0 - smoothstep(0.0, 0.065, vc.y - vc.x);
+        float mask = 1.0 - smoothstep(0.22, 0.98, L * (1.0 + 0.48 * (vnoise(uv * 2.4 + seed) - 0.5)));
+        float subl = saturate(1.0 - age * 0.85);
+        float cell_h = h21(floor(uv * 4.2 + seed * 9.0));
+        float3 lv_f = -normalize(light.xyz + 1e-6);
+        float3 hv_f = normalize(lv_f + normalize(-vpos));
+        float3 fn = normalize(n + float3(cos(cell_h * 6.2831), sin(cell_h * 6.2831), 0.0) * 0.28);
+        float glint = pow(saturate(dot(fn, hv_f)), 72.0) * mask * subl * 1.15;
+        cov = saturate(mask * 0.22 * subl);
+        spec_k = 1.0;
+        glowc = (tint * (crk * mask * 0.78 + (1.0 - smoothstep(0.0, 0.55, L)) * 0.16 * mask) * subl + float3(0.75, 0.94, 1.0) * glint) * glow_k;
     } else {                                                // wet patch
         float n1 = fbm(uv * 2.8 + seed * 5.0);
         cov = (1.0 - smoothstep(0.30, 0.92, L * (0.85 + 0.6 * (n1 - 0.5)))) * 0.9;

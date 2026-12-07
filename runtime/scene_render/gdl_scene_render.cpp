@@ -68,6 +68,7 @@ std::vector<uint8_t> load_snapshot(const std::string& path) {
     std::vector<uint8_t> ram(kGuestRamSize);
     f.seekg(824);
     f.read(reinterpret_cast<char*>(ram.data()), kGuestRamSize);
+    if (!f) { std::fprintf(stderr, "%s: short read\n", path.c_str()); std::exit(1); }
     return ram;
 }
 
@@ -177,7 +178,7 @@ int main(int argc, char** argv) {
     if (std::getenv("GDL_SCENE_ENVIRONMENT"))
         opt.environment_lighting = static_cast<unsigned>(std::clamp(std::atoi(std::getenv("GDL_SCENE_ENVIRONMENT")), 0, 2));
     if (std::getenv("GDL_SCENE_GEOMETRY"))
-        opt.geometry_detail = static_cast<unsigned>(std::clamp(std::atoi(std::getenv("GDL_SCENE_GEOMETRY")), 0, 2));
+        opt.geometry_detail = static_cast<unsigned>(std::clamp(std::atoi(std::getenv("GDL_SCENE_GEOMETRY")), 0, 3));
     if (std::getenv("GDL_SCENE_ADAPTIVE"))
         opt.adaptive_quality = static_cast<unsigned>(std::clamp(std::atoi(std::getenv("GDL_SCENE_ADAPTIVE")), 0, 2));
     if (std::getenv("GDL_SCENE_GPU_FX")) opt.gpu_fx = static_cast<unsigned>(std::clamp(std::atoi(std::getenv("GDL_SCENE_GPU_FX")), 0, 2));
@@ -254,7 +255,7 @@ int main(int argc, char** argv) {
             cam_pose.yaw = v[3] * 0.0174532925f; cam_pose.pitch = v[4] * 0.0174532925f; cam_pose.roll = v[5] * 0.0174532925f; cam_pose.zoom = v[6];
         }
         else if (a == "--wide-cull") wide_cull = true;
-        else if (a == "--draw-distance") { draw_distance = draw_distance_parse(argv[++i]); if (draw_distance < 0) return 1; opt.draw_distance = draw_distance; }
+        else if (a == "--draw-distance") { draw_distance = draw_distance_parse(next().c_str()); if (draw_distance < 0) return 1; opt.draw_distance = draw_distance; }
         else if (a == "--margin") margin = std::strtof(next().c_str(), nullptr);
         else if (a == "--check-cull") check_cull = true;
         else if (a == "--switch-half") switch_half = true;
@@ -406,6 +407,7 @@ int main(int argc, char** argv) {
                 write_raw(prefix + "_depth.f32", depth.data(), depth.size() * 4);
                 write_raw(prefix + "_motion.f32", motion.data(), motion.size() * 4);
                 FILE* j = std::fopen((prefix + ".json").c_str(), "wb");
+                if (!j) throw std::runtime_error("cannot write " + prefix + ".json");   // was a null FILE* handed to fprintf
                 std::fprintf(j, "{\"width\":%u,\"height\":%u,\"colour\":\"%s.png (RGB8, DAC gamma %s)\",\n"
                                 "\"depth\":\"_depth.f32: float32 little-endian, row-major from the top row; reverse-Z, depth = near / view z, 0 = nothing drawn\",\n"
                                 "\"motion\":\"_motion.f32: 2 x float32 per pixel (x, y); previous minus current position in pixels, x right, y down\",\n"

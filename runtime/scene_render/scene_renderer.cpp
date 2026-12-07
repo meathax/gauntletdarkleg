@@ -19,6 +19,8 @@
 #include "rt_world_policy.h"
 #include "particle_effects.h"
 #include "scene_material.h"
+#include "shop_typography.h"
+#include "map_overlay_rects.h"
 #include "material_pack.h"
 #include "scene_props.h"
 #include "scene_delit.h"
@@ -28,6 +30,8 @@
 #include "scene_state.h"
 #include "gore_stains.h"
 #include "gpu_fx.h"
+#include "scene_death_fx.h"
+#include "scene_teleport_fx.h"
 #include "scene_pickup_fx.h"
 #include "scene_slime_spawner.h"
 #include "scene_slime_spawner_shaders.h"
@@ -39,7 +43,12 @@
 #include "scene_sky.h"
 #include "scene_exposure.h"
 #include "scene_realm_hub_fx.h"
-#include "scene_weathering.h"      // surface weathering (option surface_weathering)
+#include "scene_weathering.h"
+#include "scene_weather.h"
+#include "scene_ripples.h"      // 2D interactive ripple/footprint sim (option interactive_surfaces)
+#include "surface_hints.h"      // water boxes for the sound engine's footsteps (scene_fluids.inl)
+#include "world_sound_hints.h"  // world sound sources for the sound engine's emitters (scene_world_sound.inl)
+#include "scene_grade.h"        // skin-masked Jimenez SSSSS + per-realm SDR cinematic color grading
 #include "scene/gore_motion.h"
 #include "gpu/rt/rt_lighting.h"
 #include "gpu/rt/rt_water.h"
@@ -65,6 +74,7 @@
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <exception>
@@ -174,6 +184,12 @@ struct FrameCB {
     float slime_trail_b[6][4];        // living slimes: world bounding sphere of each trail
     float slime_splat[8][4], slime_splat_p[8][4];   // death / generator goo splats: world centre + radius; age, seed, kind, packed rgb
     float relight0[4], relight1[4], relight2[4], relight_lp[8][4], relight_lc[8][4];   // lighting mood (scene_relight.h)
+    float water_n[4];                 // projected water caustics: count, strength, realm, -
+    float water_box[8][4];            // lo.x, lo.z, hi.x, hi.z (world)
+    float water_top[2][4];            // top y, four to a row
+    float dyn_wx[4];                  // dynamic weather: rain_ripples, wall_rivulets, wetness_boost, lightning_flash
+    float dyn_wx2[4];                 // dynamic weather: kind, snow_drift, sand_veil, intensity
+    float ripple_grid[4];             // 2D interactive ripple/trail grid: origin_x, origin_z, 1 / span, active (0/1)
     float weather[6][4];              // surface weathering (scene_weathering.h fill_frame); the shader declares it only with GDL_WEATHERING
 };
 static_assert(sizeof(FrameCB) <= 4096, "FrameCB is copied into a 4096-byte constant buffer (map_buffer(c.cb_frame, 4096))");
@@ -183,9 +199,11 @@ constexpr uint32_t F_TEX0 = 1, F_TEX1 = 2, F_FOG = 4, F_AFFINE = 8, F_CLAMP_S0 =
                    F_PARTICLE = 8192, F_HOST_GLOW = 16384, F_GLOW_CARD = 32768, F_TEX0_POINT = 65536, F_WORLD_FAN = 131072, F_DEATH_CUTOUT = 262144,
                    F_WATER = 524288, F_SOFT = 1048576,
                    F_ALPHA_MASK1 = 2097152,   // t1 is the second texture of a two-texture item (combine_words), not a light map
-                   F_ENV1 = 1u << 22,         // t1 takes the environment coordinates of the vertex normal (type E, env_coords)
+                   F_ENV1 = 1u << 22,         // environment coordinates of the vertex normal (env_coords): t1 with F_ALPHA_MASK1, else t0 (tex_sel == -3)
                    F_COMB_SHIFT = 23,         // bits 23..24: combine kind (0 alpha mask, 1 detail, 2 TMU0 over TMU1, 3 TMU1 only)
                    F_COMB_PARAM_SHIFT = 25;   // bits 25..31: the item's parameter / 2 (detail factor)
+constexpr uint32_t kBombFuseCutoutBit = 0x10000000u; // rtpad[2] bit 28: lit bomb sprite with GPU fuse fire (clips old 2D sparks & halo)
+constexpr uint32_t kBeaconCardBit = 0x20000000u; // rtpad[2] bit 29: procedural gothic post beacon (BEACONBRIGHT)
 constexpr uint32_t kSrvWhite = 0, kSrvDst = 1, kSrvPostCol = 2, kSrvPostMv = 3, kSrvDepth = 4, kSrvAccum = 5, kSrvLoColour = 6, kSrvLoCopy = 7,
                    kSrvLoBase = 8, kSrvLoRatio = 9, kSrvLoSmooth = 10, kSrvGbuf = 11, kSrvAlbedo = 12, kSrvMaterial = 13, kSrvBloomA = 14, kSrvBloomB = 15,
                    kSrvMatNone = 16,        // four neutral descriptors (t3..t6): the slot of a draw without material maps
@@ -196,30 +214,35 @@ constexpr uint32_t kSrvWhite = 0, kSrvDst = 1, kSrvPostCol = 2, kSrvPostMv = 3, 
                    kSrvFirstTexture = 32, kSrvCount = 16384,
                    kSrvRt = kSrvCount - gdl::rt::RtLighting::kSlots,
                    kSrvVol = kSrvRt - gdl::rt::RtVolume::kSlots, kSrvSky = kSrvVol - 24 /* SkyPass::kSlots */,
-                   kSrvSpfx = kSrvSky - 64 /* special_fx layers: 8 blocks of gdl::spfx::kSrvPerLayer */, kSrvTextureEnd = kSrvSpfx;   // textures end where the ray-tracing slots begin
+                   kSrvSpfx = kSrvSky - 64 /* special_fx layers: 8 blocks of gdl::spfx::kSrvPerLayer */,
+                   kSrvRipples = kSrvSpfx - 4 /* 2D interactive ripple/footprint ping-pong SRV/UAVs */,
+                   kSrvTextureEnd = kSrvRipples;   // textures end where the ray-tracing slots begin
 // special pipeline states (make_special)
 enum { kSpMask = 1000, kSpDeliver = 0, kSpSmoke, kSpAccum, kSpLayer, kSpDown, kSpDownDepth, kSpLoExact, kSpLoExactNoZ, kSpRatio, kSpSmooth, kSpApply,
        kSpBloomDown, kSpBloomH, kSpBloomV, kSpBloomAdd, kSpWaterSurface = 1010, kSpWaterSurfaceNoCull, kSpWaterResolve, kSpSoftDepth,
-       kSpLoRefresh = 1020, kSpNodeMask = 1021, kSpWaterSurfaceZ = 1022, kSpWaterSurfaceZNoCull = 1023 };   // Z: ocean water, writes the depth the arcade draw would have written
+       kSpLoRefresh = 1020, kSpNodeMask = 1021, kSpWaterSurfaceZ = 1022, kSpWaterSurfaceZNoCull = 1023,
+       kSpLayerAdd = 1024 };   // LayerAdd (turbo cues): additive light into the premultiplied 2D layer, coverage untouched   // Z: ocean water, writes the depth the arcade draw would have written
 constexpr unsigned kRtvLoCopy = 15;      // render target view of the arcade-grid destination copy (lo_copy)
-constexpr uint64_t kStaticVb = 64u << 20, kStaticIb = 32u << 20, kDynVb = 24u << 20;   // dynamic: 24 MiB holds Extreme gore at its caps
+constexpr uint64_t kStaticVb = 64u << 20, kStaticIb = 32u << 20, kDynVb = 32u << 20;   // dynamic: 32 MiB holds Extreme gore at its raised caps
 constexpr size_t kMorphMaxVertices = 16384;   // keyframe morph: character meshes only (a CPU copy of their vertices is kept)
 constexpr DXGI_FORMAT kColour = DXGI_FORMAT_R8G8B8A8_UNORM, kMotion = DXGI_FORMAT_R16G16_FLOAT, kDepth = DXGI_FORMAT_D32_FLOAT,
                       kAccum = DXGI_FORMAT_R16G16B16A16_FLOAT;
 constexpr uint32_t kGoreTextureId = 0xFFFFFFFDu;
 constexpr unsigned kGoreTile = 32, kGoreAtlasWidth = 128, kGoreAtlasHeight = 96;
 constexpr unsigned kGoreDustTile = 10;   // soft-edged smooth dust patch for dry floor remains (bone, wood, stone, ice)
+constexpr unsigned kGoreLiquidTile = 11; // organic-edged wet liquid splat/pool tile (blood, ichor, acid, ectoplasm, charred)
 
 unsigned gore_material_index(GoreMaterial material) {
     return std::min(static_cast<unsigned>(material), static_cast<unsigned>(GoreMaterial::kGlow));
 }
 
-// Floor patches of dry bodies and chunks sample the dust tile: the per-texel noise tiles of those materials are magnified
-// into a hard-edged, crawling grey speckle blob on the floor (chips and shards keep their own tile).
+// Floor patches of dry bodies sample the dust tile; liquid pools & landed drops sample the organic-edged liquid tile
+// so they soak naturally into the floor instead of showing hard polygonal edges.
 unsigned gore_pool_tile(GoreMaterial material) {
     switch (material) {
         case GoreMaterial::kBone: case GoreMaterial::kWood: case GoreMaterial::kStone: case GoreMaterial::kIce: return kGoreDustTile;
-        default: return gore_material_index(material);
+        case GoreMaterial::kGlow: return gore_material_index(material);
+        default: return kGoreLiquidTile;
     }
 }
 
@@ -310,6 +333,23 @@ const std::array<uint8_t, kGoreAtlasWidth * kGoreAtlasHeight * 4>& gore_texture_
             out[offset] = out[offset + 1] = out[offset + 2] = static_cast<uint8_t>(shade * 255.0f);
             out[offset + 3] = static_cast<uint8_t>(std::clamp(edge * cloud, 0.0f, 1.0f) * 255.0f);
         }
+        // liquid splat tile (tile 11): rich mottled liquid interior with an organic feathered liquid rim
+        const unsigned liq_x = (kGoreLiquidTile & 3u) * kGoreTile, liq_y = (kGoreLiquidTile >> 2) * kGoreTile;
+        for (unsigned y = 0; y < kGoreTile; ++y) for (unsigned x = 0; x < kGoreTile; ++x) {
+            const float u = (x + 0.5f) / kGoreTile, v = (y + 0.5f) / kGoreTile;
+            const float du = u * 2.0f - 1.0f, dv = v * 2.0f - 1.0f;
+            const float r = std::sqrt(du * du + dv * dv);
+            const float n1 = smooth_noise(u * 0.9f + 0.1f, v * 0.9f + 0.2f);
+            const float n2 = smooth_noise(u * 1.8f + 0.4f, v * 1.8f + 0.7f);
+            const float rim_r = 0.76f + 0.18f * (n1 - 0.5f);
+            const float t = std::clamp((r - rim_r) / 0.20f, 0.0f, 1.0f);
+            const float alpha = 1.0f - t * t * (3.0f - 2.0f * t);
+            // Deeper richer core, subtle organic mottling across the pool
+            const float shade = 0.76f + 0.16f * n2 + 0.08f * (1.0f - std::min(1.0f, r));
+            const size_t offset = (static_cast<size_t>(liq_y + y) * kGoreAtlasWidth + liq_x + x) * 4u;
+            out[offset] = out[offset + 1] = out[offset + 2] = static_cast<uint8_t>(std::clamp(shade, 0.4f, 1.0f) * 255.0f);
+            out[offset + 3] = static_cast<uint8_t>(std::clamp(alpha, 0.0f, 1.0f) * 255.0f);
+        }
         return out;
     }();
     return pixels;
@@ -366,6 +406,7 @@ struct Tex {
     uint32_t srv = kSrvWhite; uint32_t w = 1, h = 1; bool clamp_s = false, clamp_t = false, valid = false;
     bool cutout = false;             // some texels have alpha below one half (ray-traced shadows test them)
     bool opaque = false;            // every texel has alpha 255 (safe for two-sided solid scenery)
+    uint8_t max_alpha = 255;        // highest alpha texel in the texture (<180 = purely soft translucent card, never owns RT G-buffer)
     float partial_share = 0.0f;     // share of texels with partial alpha (8..247): soft translucent art (haze, mist), not a cut-out
     bool hd_art = false;            // HD HUD pack art: authored as a finished display image, drawn past the DAC table
     uint64_t pack_key = 0;          // GDL_SCENE_AUDIT only: HD pack identity of the arcade texels (B lines print it as key)
@@ -379,7 +420,8 @@ struct Tex {
     uint32_t mat_srv = 0;           // first of four consecutive descriptors of the authored material maps, 0 = none
     MaterialInfo mat;                // constants of those maps (valid when mat_srv != 0)
     uint32_t delit_srv = 0;          // de-lit copy (scene_delit.h, ray-traced frames only), 0 = none
-    std::shared_ptr<const std::vector<uint8_t>> chr_texels;   // character shading only: the decoded texels (<= 128 x 128), for its class map
+    std::shared_ptr<const std::vector<uint8_t>> chr_texels;   // character shading only: decoded/HD texels for its class map
+    uint32_t chr_w = 0, chr_h = 0;   // dimensions of chr_texels
     uint64_t chr_hash = 0;           // hash of those texels
 };
 // combine_words (MBMeshTexChange2 0x800B9EE0): modes whose TMU0 textureMode reads TMU1 (all but the default 0x8C241009)
@@ -424,13 +466,15 @@ struct PreparedTexture {
     uint64_t hud_key = 0;                 // HUD pack identity of the arcade texels (Tex::hud_key), 0 = none / aliased copy
     std::shared_ptr<PreparedMaterial> material;  // authored maps of this texture, if the pack has an entry
     std::shared_ptr<PreparedTexture> delit;       // de-lit copy for the ray-traced frames (scene_delit.h), if any
-    std::shared_ptr<const std::vector<uint8_t>> chr_texels;   // character shading: the texels of a small world texture
+    std::shared_ptr<const std::vector<uint8_t>> chr_texels;   // character shading: texels for class map (up to 256x256 HD on Ultra)
+    uint32_t chr_w = 0, chr_h = 0;
     uint64_t chr_hash = 0;
     bool installed = false;               // render thread: copied to the GPU and readable
     bool hd_art = false;                  // the HUD pack replaced the arcade texels (Tex::hd_art)
     uint64_t pack_key = 0;                // GDL_SCENE_AUDIT only (Tex::pack_key)
     bool cutout = false;                  // some texels have alpha below one half
     bool opaque = false;
+    uint8_t max_alpha = 255;              // Tex::max_alpha
     float partial_share = 0.0f;           // Tex::partial_share
     float emitter_rgb[3] = {};
     float avg[3] = {0.5f, 0.5f, 0.5f};    // mean colour
@@ -447,6 +491,7 @@ struct SceneRenderer::Impl {
     bool gam_cache_valid[3] = {};
     TextureSource* tsrc;
     std::unordered_map<uint32_t, std::vector<std::pair<TextureFinish, bool>>> texture_finishes;   // per model: looked up per batch
+    std::vector<uint32_t> blit_order_scratch, item_icons_scratch;   // render(): 2D layer draw order, reused every frame
     std::pair<TextureFinish, bool> finish_for(const GuestRam& ram, uint32_t tid) {
         if (!tsrc || tid == kNoTexture) return {TextureFinish::Painted, false};
         auto [it, added] = texture_finishes.try_emplace(tid >> 16);
@@ -472,12 +517,25 @@ struct SceneRenderer::Impl {
         const size_t index = tid & 0xffff;
         return index < it->second.size() && it->second[index];
     }
+    // Sky / Spire post beacons (BEACONBRIGHT): rendered procedurally as a forged-iron lantern post with a smooth
+    // pulsing crimson-rose beacon glow, immune to corrupt or opaque animation frames.
+    std::unordered_map<uint32_t, std::vector<bool>> texture_beacon;
+    bool named_beacon(const GuestRam& ram, uint32_t tid) {
+        if (!tsrc || tid == kNoTexture) return false;
+        auto [it, added] = texture_beacon.try_emplace(tid >> 16);
+        if (added)
+            for (const auto& name : tsrc->texture_names(ram, tid >> 16))
+                it->second.push_back(name.starts_with("BEACONBRIGHT"));
+        const size_t index = tid & 0xffff;
+        return index < it->second.size() && it->second[index];
+    }
     // ---- authored material maps (material_pack.h): loaded at init, attached per texture content hash in prepare()
     MaterialPack pack;
     bool maps_on = false;                 // pack loaded, material model on and material_maps > 0
     // ---- 3D pickup models (scene_props.h): the item cards they replace, their maps in a second GDLMAT pack
     PropLibrary props;
     MaterialPack props_maps;
+    MaterialPack props_world_maps;
     bool props_on = false;
     float props_time = 0.0f;                  // game time of the frame whose item scan PropLibrary holds (flip_turn)
     std::string props_status = "pickup models: off";
@@ -507,6 +565,14 @@ struct SceneRenderer::Impl {
     // 2D screens (stats.full_frame_2d): an 8 x 6 coverage grid of the 4:3 frame, marked by this frame's opaque drawn
     // blits and reset at its start.
     uint64_t blit_cover_ = 0;
+    // Per-game kill counter for the HD HUD panel (accumulates across levels of the current game,
+    // excluding lifetime kills carried over from a saved hero's previous games).
+    struct KillSession {
+        bool tracked = false;
+        uint32_t last_raw = 0;
+        uint32_t total = 0;
+    };
+    std::array<KillSession, 4> kill_session_{};
     float game_w = 512.0f, wide_dx = 0.0f;
     GeometryCache geo;
     LightSources light_sources;           // [lights] scene_light_sources.h (idle unless one of its three options is on)
@@ -549,7 +615,7 @@ struct SceneRenderer::Impl {
     Com<ID3D12RootSignature> root;
     Com<ID3DBlob> vs, gs_particle, ps, vs_post, ps_accum, ps_smoke, ps_deliver, ps_mask;
     Com<ID3DBlob> ps_down, ps_down_depth, ps_ratio, ps_smooth, ps_apply, ps_lo_refresh;
-    Com<ID3D12PipelineState> pso_deliver, pso_accum, pso_smoke, pso_layer, pso_mask;
+    Com<ID3D12PipelineState> pso_deliver, pso_accum, pso_smoke, pso_layer, pso_layer_add, pso_mask;
     Com<ID3D12PipelineState> pso_node_mask;   // special_fx: objects of node subtrees into an R8 mask (SpfxRecordContext::draw_node_mask)
     // particle draws of the frame, replayed into the particle mask of the caller after the delivery
     struct MaskDraw { uint32_t first, n; DrawState ds; DrawCB cb; Tex t0; };
@@ -567,6 +633,8 @@ struct SceneRenderer::Impl {
     std::unordered_map<uint32_t, PreviousParticleSystem> previous_particles;
     GoreStains gore_stains;
     FxRuntime fxr;                        // GPU smoke / fire and projected decals (gpu_fx.h, scene_gpu_fx.inl)
+    DeathFxTracker death_fx;              // Enemy Death (kind 27) tracking for black smoke, streaks & ghost FX
+    TeleportFxTracker teleport_fx;        // Hero transporter & level-exit swirling living-fog vortex FX
     PickupFxRuntime pfx;                  // effect pickups (scene_pickup_fx.h / .inl; part of pickup_models)
     // special_fx (special_fx/, docs/EFFECTS_OVERHAUL_PLAN.md): core, raster light pass, layers; spfx_core.inl
     struct SpfxRuntime {
@@ -580,7 +648,7 @@ struct SceneRenderer::Impl {
         uint32_t ring_used = 0;
         bool on = false, scanned = false, soft = false;
         uint8_t level = 0;                // 0 off, 1 standard, 2 high
-        bool flash = true, distortion = true;
+        bool flash = true, distortion = true, reduced_motion = false;
         uint32_t lights_drawn[2] = {};
         uint32_t layer_ran[2] = {};
         double light_ms_sum = 0, layer_ms_sum = 0; uint32_t ms_count = 0;
@@ -594,7 +662,9 @@ struct SceneRenderer::Impl {
         const SceneFrame* cur = nullptr;          // the frame being rendered (draw_node_mask), valid inside render()
         const GuestRam* ram = nullptr;   // objects (id, LOD record, texture override) without effect art: skipped by spfx_scan
         // (fxcore3) post-HUD turbo-gauge shimmer: TRBO_* texture flags per model, and the gauge rectangles of this frame
-        struct HudRect { uint32_t tex = 0; float x0 = 0, x1 = 0, y0 = 0, y1 = 0, oow = 1, s0 = 0, s1 = 0, t0 = 0, t1 = 0; int32_t bx = 0, by = 0; float bcx = 0; uint16_t owner = 0; };
+        struct HudRect { uint32_t tex = 0; float x0 = 0, x1 = 0, y0 = 0, y1 = 0, oow = 1, s0 = 0, s1 = 0, t0 = 0, t1 = 0; int32_t bx = 0, by = 0; float bcx = 0; uint16_t owner = 0; uint8_t kind = 0; };   // kind 1 gauge, 2 face
+        // turbo ready cues (spfx_hud_shimmer): per player the rage tier last seen (-1 none), the last tier crossed upwards and when, the gauge's full length
+        struct TurboCue { int tier = -1, cross_tier = 0; float cross_time = -10.0f, full_w = 0.0f; } turbo[4];
         std::unordered_map<uint32_t, std::pair<std::string, std::vector<uint8_t>>> hud_kinds;
         std::vector<HudRect> hud;
         ~SpfxRuntime() { for (auto& l : layers) if (l) l->shutdown(); }
@@ -633,11 +703,14 @@ struct SceneRenderer::Impl {
     unsigned relief_level = 0;           // RenderOptions::parallax_relief resolved: 0 off, 1 low, 2 high
     int weathering_level = 0;            // RenderOptions::surface_weathering resolved (scene_weathering.h): 0 off, 1 low, 2 high
     weathering::State weathering_state;  // surface weathering: where each piece of the level was first seen
-    bool tess_draw = false;              // the next submit() draws a displaced patch list (hull / domain shader)
+    uint8_t tess_mode = 0;               // 0 none, 1 displacement patch list (hs_disp/ds_disp), 2 PN-triangles (hs_pn/ds_pn)
     int displaced_budget = 0;            // displaced batches left this frame
+    int pn_budget = 0;                   // PN-triangle tessellated batches left this frame
     Com<ID3DBlob> hs_disp, ds_disp;
+    Com<ID3DBlob> hs_pn, ds_pn;
     // ---- water (class 8): the batches are collected and drawn into their own surface targets, then resolved over the picture
     unsigned water_level = 0;            // RenderOptions::water_quality resolved: 0 off, 1 standard, 2 enhanced, 3 ultra
+    unsigned turbo_cues = 0xFu;          // turbo ready cues on the HUD: mask of players (GDL_SCENE_TURBO_CUES, settings pN_turbo_cues; 0 off)
     bool water_on = false;               // water_level > 0 and the frame is single-sample
     // Soft light shafts (transparent_surfaces + GDL_SCENE_SOFT_SHAFTS != 0): translucent bright draws that are not water or glass
     // fade out where they meet the scene. The scene depth is copied (resolved to one sample) into soft_depth once per run of
@@ -651,7 +724,9 @@ struct SceneRenderer::Impl {
     // PS / PSRT (and their fluid variants) with the depth test and write before shading, for draws that never discard
     // (solid_ok). Not compiled: early_z_blob() derives each from the compiled shader, so the start-up compile is unchanged.
     Com<ID3DBlob> ps_solid, ps_rt_solid, ps_fluid_solid[4], ps_rt_fluid_solid[4];
+    Com<ID3DBlob> ps_rt_solid_world, ps_rt_solid_pom;
     bool solid_draw = false;                // the next submit() is such a draw
+    uint8_t solid_variant = 0;              // 0 off, 1 generic solid, 2 world base, 3 world+pom/weather
     bool solid_on = true;                   // GDL_SCENE_EARLY_Z=0 switches the early depth test off (comparison runs)
     // Alpha of the Voodoo combine (scene_shaders.h voodoo_combine) when it is 1 for every pixel of a draw whatever the
     // iterated alpha is: the texture alpha is 1 (no texture, or every texel opaque) and the path takes constants only.
@@ -679,7 +754,8 @@ struct SceneRenderer::Impl {
     // shading); the picture is the same, pixels behind what is already drawn are no longer shaded.
     bool solid_ok(const DrawState& st, const DrawCB& cb, const Tex* t0) const {
         if (!solid_on || opt.exact565 || !st.depth_test || st.atest_ref > 128) return false;
-        if (cb.flags & (F_SCREEN | F_EXACT | F_PARTICLE | F_HOST_GLOW | F_GLOW_CARD | F_WORLD_FAN | F_DEATH_CUTOUT | F_ALPHA_MASK1 | F_A2C)) return false;
+        if (cb.flags & (F_SCREEN | F_EXACT | F_PARTICLE | F_HOST_GLOW | F_GLOW_CARD | F_WORLD_FAN | F_DEATH_CUTOUT | F_ALPHA_MASK1 | F_A2C | F_SOFT | F_NOJIT | F_WATER)) return false;
+        if ((cb.rtpad[2] & (0x80000000u | kBombFuseCutoutBit)) != 0u) return false; // alpha-owned cutout G-buffer card / bomb cutout
         if (((cb.rtpad[1] >> 8) & 255u) != 0u) return false;                    // summoning: unformed pixels are discarded
         if (opt.msaa > 1 && st.atest_ref >= 0x80) return false;                 // alpha to coverage (submit())
         const bool textured = t0 && t0->valid;
@@ -709,7 +785,17 @@ struct SceneRenderer::Impl {
     std::unordered_map<const Mesh*, GpuMesh> mesh_cache;
     int bound_vb = -1;
     ID3D12PipelineState* bound_pso = nullptr;
-    uint32_t bound_root_srv[6] = {~0u, ~0u, ~0u, ~0u, ~0u, ~0u};
+    uint32_t bound_root_srv[7] = {~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u};
+    int weather_level = 0;                  // dynamic realm weather (scene_weather.h): 0 off, 1 standard, 2 high
+    int interactive_level = 0;              // 2D interactive ripple & footprint grid (scene_ripples.h): 0 off, 1 on
+    int color_grading_level = 0;            // per-realm SDR cinematic color grading (scene_grade.h): 0 off, 1 subtle, 2 gothic
+    weather::Profile cur_weather{};
+    float cur_lightning = 0.0f;
+    std::unique_ptr<RippleSim> ripples;
+    GradePass grade_pass;
+    uint32_t ripple_srv_active = kSrvWhite;
+    float ripple_last_time = -1.0f;
+    uint32_t ripple_last_level = ~0u;
     bool debug_log = std::getenv("GDL_SCENE_RENDER_DEBUG") != nullptr;
     // ---- GDL_SCENE_AUDIT=FILE (tools/audit/effects_matrix.py): a text file, rewritten every frame, that lists what the frame drew
     // (batches, sprites, particle systems, polygons) with texture names and why a draw was skipped. Off: nothing runs.
@@ -829,12 +915,22 @@ struct SceneRenderer::Impl {
         if (water_level > 0) opt.msaa = 1;
         // surface weathering (scene_weathering.h): with the PBR material model its damp and puddles also change the highlights
         weathering_level = opt.exact565 ? 0 : weathering::level_from(opt.surface_weathering, std::getenv("GDL_SCENE_WEATHERING"));
+        weather_level = opt.exact565 ? 0 : weather::parse_level(opt.dynamic_weather, std::getenv("GDL_SCENE_WEATHER"));
+        interactive_level = opt.exact565 ? 0 : choice_level(opt.interactive_surfaces, std::getenv("GDL_SCENE_INTERACTIVE_SURFACES"), {"off", "on"});
         rt_requested = opt.rt_level >= 0 ? opt.rt_level : gdl::rt::parse_level(std::getenv("GDL_SCENE_RT"));
         rt_gi_requested = opt.rt_gi_level >= 0 ? opt.rt_gi_level :
                           gdl::rt::parse_level(std::getenv("GDL_SCENE_RT_GI"));
         rt_gi_requested = std::min(rt_gi_requested, static_cast<int>(gdl::rt::kHigh));
-        rt_pt_requested = opt.path_tracing >= 0 ? std::min(opt.path_tracing, static_cast<int>(gdl::rt::kPtHigh))
+        rt_pt_requested = opt.path_tracing >= 0 ? std::min(opt.path_tracing, static_cast<int>(gdl::rt::kPtUltra))
                                                 : gdl::rt::parse_pt_level(std::getenv("GDL_SCENE_PT"));
+        if (opt.rt_reflections < 0) {
+            opt.rt_reflections = 0;
+            if (const char* value = std::getenv("GDL_SCENE_RT_REFLECTIONS")) {
+                const std::string t(value);
+                opt.rt_reflections = (t == "standard" || t == "1" || t == "on") ? 1 : (t == "high" || t == "2") ? 2 : 0;
+            }
+        }
+        if (opt.exact565) opt.rt_reflections = 0;
         pt_adaptive = opt.pt_adaptive;
         if (const char* value = std::getenv("GDL_SCENE_PT_ADAPT")) pt_adaptive = std::atoi(value) != 0;
         if (opt.rt_volumetrics < 0) {
@@ -861,6 +957,17 @@ struct SceneRenderer::Impl {
                 opt.living_fog = t == "standard" || t == "1" ? 1 : t == "high" || t == "2" ? 2 : 0;
             }
         }
+        if (opt.god_rays < 0) {         // volumetric sun/moon god rays
+            opt.god_rays = 0;
+            if (const char* value = std::getenv("GDL_SCENE_GOD_RAYS")) {
+                const std::string t(value);
+                opt.god_rays = (t == "standard" || t == "1" || t == "on") ? 1 : (t == "high" || t == "2") ? 2 : 0;
+            }
+        }
+        if (opt.exact565) opt.god_rays = 0;
+        turbo_cues = 0xFu;   // turbo ready cues: a hex mask of players, unset = all
+        if (const char* value = std::getenv("GDL_SCENE_TURBO_CUES"); value && *value) turbo_cues = static_cast<unsigned>(std::strtoul(value, nullptr, 16)) & 0xFu;
+        if (opt.exact565) turbo_cues = 0;
         if (opt.rt_shadow_lights < 0) {
             opt.rt_shadow_lights = gdl::rt::kDefaultShadowLights;
             if (const char* value = std::getenv("GDL_SCENE_RT_SHADOW_LIGHTS"); value && *value) opt.rt_shadow_lights = std::atoi(value);
@@ -1096,7 +1203,7 @@ struct SceneRenderer::Impl {
     void compile_parallel(std::vector<CompileJob>& jobs) {
         scene_text_ = scene_shader_text();
         const unsigned hw = std::max(2u, std::thread::hardware_concurrency());
-        const size_t threads = std::min<size_t>(jobs.size(), std::clamp(hw / 2u, 1u, 8u));   // FXC takes a few hundred MB per shader
+        const size_t threads = std::min<size_t>(jobs.size(), std::clamp(hw / 2u, 1u, 12u));   // FXC takes a few hundred MB per shader
         std::atomic<size_t> next{0};
         std::vector<std::exception_ptr> errors(jobs.size());
         const auto work = [&] {
@@ -1163,7 +1270,7 @@ struct SceneRenderer::Impl {
         D3D12_DESCRIPTOR_HEAP_DESC hd{};
         hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV; hd.NumDescriptors = kRtvLoCopy + 1;   // 6..8: G-buffer, albedo and material; 9, 10: bloom; 11..13: water; 14: soft-shaft depth copy; 15: arcade destination copy
         check(device->CreateDescriptorHeap(&hd, __uuidof(ID3D12DescriptorHeap), reinterpret_cast<void**>(rtv_heap.put())), "rtv heap");
-        hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_DSV; hd.NumDescriptors = 3;   // scene, arcade-grid smoke, 2D layer
+        hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_DSV; hd.NumDescriptors = 4;   // scene, arcade-grid smoke, 2D layer, read-only scene
         check(device->CreateDescriptorHeap(&hd, __uuidof(ID3D12DescriptorHeap), reinterpret_cast<void**>(dsv_heap.put())), "dsv heap");
         hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV; hd.NumDescriptors = kSrvCount; hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
         check(device->CreateDescriptorHeap(&hd, __uuidof(ID3D12DescriptorHeap), reinterpret_cast<void**>(srv_heap.put())), "srv heap");
@@ -1195,6 +1302,8 @@ struct SceneRenderer::Impl {
         D3D12_DEPTH_STENCIL_VIEW_DESC dsd{};
         dsd.Format = kDepth; dsd.ViewDimension = n > 1 ? D3D12_DSV_DIMENSION_TEXTURE2DMS : D3D12_DSV_DIMENSION_TEXTURE2D;
         device->CreateDepthStencilView(depth.get(), &dsd, dsv_heap->GetCPUDescriptorHandleForHeapStart());
+        dsd.Flags = D3D12_DSV_FLAG_READ_ONLY_DEPTH;
+        device->CreateDepthStencilView(depth.get(), &dsd, dsv_at(3));
         D3D12_SHADER_RESOURCE_VIEW_DESC sd{};
         sd.Format = DXGI_FORMAT_R32_FLOAT; sd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
         sd.ViewDimension = n > 1 ? D3D12_SRV_DIMENSION_TEXTURE2DMS : D3D12_SRV_DIMENSION_TEXTURE2D;
@@ -1319,14 +1428,28 @@ struct SceneRenderer::Impl {
         qh.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP; qh.Count = 2 + kPassMarks;
         check(device->CreateQueryHeap(&qh, __uuidof(ID3D12QueryHeap), reinterpret_cast<void**>(query_heap.put())), "query heap");
 
-        // root signature: b0 per draw, b1 per frame, t0 / t1 / t2 tables, four static samplers
-        D3D12_DESCRIPTOR_RANGE ranges[4]{};
+        if (interactive_level > 0 && opt.three_d && !opt.exact565) {
+            try {
+                ripples = std::make_unique<RippleSim>(device.get(), srv_heap.get(), kSrvRipples, kSrvRipples + 1, kSrvRipples + 2, kSrvRipples + 3, opt.shader_cache_dir);
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "scene renderer: interactive surfaces not available: %s\n", e.what());
+            }
+        }
+        color_grading_level = opt.exact565 ? 0 : choice_level(opt.color_grading, std::getenv("GDL_SCENE_COLOR_GRADING"),
+                                                              {"off", "subtle", "gothic"});
+        if (opt.three_d && !opt.exact565 && (color_grading_level > 0 || (character_level >= 2 && rt))) {
+            if (!grade_pass.init(device.get(), kColour, opt.msaa, opt.shader_cache_dir))
+                std::fprintf(stderr, "scene renderer: grade/SSSSS pass not available\n");
+        }
+        // root signature: b0 per draw, b1 per frame, t0 / t1 / t2 / t3..t6 / t7 tables, four static samplers
+        D3D12_DESCRIPTOR_RANGE ranges[5]{};
         for (int k = 0; k < 4; ++k) { ranges[k].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV; ranges[k].NumDescriptors = 1; ranges[k].BaseShaderRegister = k; }
         ranges[3].NumDescriptors = kMapCount; ranges[3].BaseShaderRegister = 3;        // authored material maps: t3..t6
-        D3D12_ROOT_PARAMETER params[6]{};
+        ranges[4].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV; ranges[4].NumDescriptors = 1; ranges[4].BaseShaderRegister = 7; // interactive ripple/footprint map: t7
+        D3D12_ROOT_PARAMETER params[7]{};
         params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV; params[0].Descriptor.ShaderRegister = 0;
         params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV; params[1].Descriptor.ShaderRegister = 1;
-        for (int k = 0; k < 4; ++k) {
+        for (int k = 0; k < 5; ++k) {
             params[2 + k].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
             params[2 + k].DescriptorTable.NumDescriptorRanges = 1; params[2 + k].DescriptorTable.pDescriptorRanges = &ranges[k];
             params[2 + k].ShaderVisibility = k == 3 ? D3D12_SHADER_VISIBILITY_ALL : D3D12_SHADER_VISIBILITY_PIXEL;   // the height map is read by the domain shader too
@@ -1343,7 +1466,7 @@ struct SceneRenderer::Impl {
             s.ComparisonFunc = D3D12_COMPARISON_FUNC_NEVER;
         }
         D3D12_ROOT_SIGNATURE_DESC rd{};
-        rd.NumParameters = 6; rd.pParameters = params; rd.NumStaticSamplers = 4; rd.pStaticSamplers = samplers;
+        rd.NumParameters = 7; rd.pParameters = params; rd.NumStaticSamplers = 4; rd.pStaticSamplers = samplers;
         rd.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
         Com<ID3DBlob> blob, error;
         if (FAILED(D3D12SerializeRootSignature(&rd, D3D_ROOT_SIGNATURE_VERSION_1, blob.put(), error.put())))
@@ -1361,8 +1484,13 @@ struct SceneRenderer::Impl {
             jobs.push_back({&ps, "PS", "ps_5_0", nullptr});
             if (water_on) for (int k = 1; k < 4; ++k) jobs.push_back({&ps_fluid[k], "PS", "ps_5_0", fk[k]});
             if (slime_level) jobs.push_back({&ps_slime, "PS", "ps_5_0", "GDL_SLIME"});
-            if (water_on) { jobs.push_back({&ps_water, "PSWater", "ps_5_0", nullptr}); jobs.push_back({&ps_water_resolve, "PSWaterResolve", "ps_5_0", nullptr}); }
+            if (rt && solid_on) {
+                if (relief_level > 0 || weathering_level > 0) jobs.push_back({&ps_rt_solid_pom, "PSRT", "ps_5_0", "GDL_RT_SOLID_POM"});
+                jobs.push_back({&ps_rt_solid_world, "PSRT", "ps_5_0", "GDL_RT_SOLID_WORLD"});
+            }
+            if (water_on) { jobs.push_back({&ps_water, "PSWater", "ps_5_0", "GDL_WATER_PASS"}); jobs.push_back({&ps_water_resolve, "PSWaterResolve", "ps_5_0", nullptr}); }
             if (relief_level > 1) { jobs.push_back({&hs_disp, "HS", "hs_5_0", nullptr}); jobs.push_back({&ds_disp, "DS", "ds_5_0", nullptr}); }
+            if (opt.geometry_detail >= 3 && !opt.exact565) { jobs.push_back({&hs_pn, "HSPN", "hs_5_0", "GDL_PN_TESS"}); jobs.push_back({&ds_pn, "DSPN", "ds_5_0", "GDL_PN_TESS"}); }
             if (opt.particle_quality) jobs.push_back({&gs_particle, opt.particle_quality > 1 ? "GSParticleUltra" : "GSParticle", "gs_5_0", nullptr});
             jobs.push_back({&ps_mask, "PSMask", "ps_5_0", nullptr});
             jobs.push_back({&vs, "VS", "vs_5_0", nullptr});
@@ -1394,6 +1522,7 @@ struct SceneRenderer::Impl {
         }
         if (soft_on || spfx.soft) pso_soft_depth = make_special(kSpSoftDepth);
         pso_layer = make_special(kSpLayer);
+        pso_layer_add = make_special(kSpLayerAdd);
         pso_down = make_special(kSpDown);
         pso_down_depth = make_special(kSpDownDepth);
         pso_lo_exact = make_special(kSpLoExact);
@@ -1448,7 +1577,7 @@ struct SceneRenderer::Impl {
         D3D12_GRAPHICS_PIPELINE_STATE_DESC d{};
         d.pRootSignature = root.get();
         const bool water_surface = kind == kSpWaterSurface || kind == kSpWaterSurfaceNoCull || kind == kSpWaterSurfaceZ || kind == kSpWaterSurfaceZNoCull;
-        const bool fullscreen = kind != kSpAccum && kind != kSpLayer && kind != kSpLoExact && kind != kSpLoExactNoZ && kind != kSpMask && kind != kSpNodeMask && !water_surface;
+        const bool fullscreen = kind != kSpAccum && kind != kSpLayer && kind != kSpLayerAdd && kind != kSpLoExact && kind != kSpLoExactNoZ && kind != kSpMask && kind != kSpNodeMask && !water_surface;
         ID3DBlob* v = fullscreen ? vs_post.get() : vs.get();
         ID3DBlob* p = (kind == kSpMask || kind == kSpNodeMask) ? ps_mask.get() : kind == kSpDeliver ? ps_deliver.get() : kind == kSpSmoke ? ps_smoke.get() : kind == kSpAccum ? ps_accum.get() :
                       kind == kSpDown ? ps_down.get() : kind == kSpDownDepth ? ps_down_depth.get() : kind == kSpRatio ? ps_ratio.get() :
@@ -1552,6 +1681,12 @@ struct SceneRenderer::Impl {
             d.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_GREATER_EQUAL;
             b.BlendEnable = TRUE; b.SrcBlend = D3D12_BLEND_SRC_ALPHA; b.DestBlend = D3D12_BLEND_INV_SRC_ALPHA;
             b.SrcBlendAlpha = D3D12_BLEND_ONE; b.DestBlendAlpha = D3D12_BLEND_INV_SRC_ALPHA;
+            if (kind == kSpLayerAdd) {
+                // turbo cues: light added over the HUD in the layer (premultiplied: colour x alpha added, coverage kept, so the
+                // composite adds it over the picture as well); no depth test (drawn last, over its own gauge and portrait)
+                b.DestBlend = D3D12_BLEND_ONE; b.SrcBlendAlpha = D3D12_BLEND_ZERO; b.DestBlendAlpha = D3D12_BLEND_ONE;
+                d.DepthStencilState.DepthEnable = FALSE; d.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+            }
         }
         Com<ID3D12PipelineState> out;
         check(device->CreateGraphicsPipelineState(&d, __uuidof(ID3D12PipelineState), reinterpret_cast<void**>(out.put())), "special pipeline");
@@ -1562,10 +1697,10 @@ struct SceneRenderer::Impl {
         const bool exact = opt.exact565;
         const uint32_t key = (exact ? 0u : (st.blend_src | st.blend_dst << 4)) | (st.depth_test ? 0x100u : 0) | (st.zwrite ? 0x200u : 0) |
                              (a2c ? 0x400u : 0) | (cull ? 0x800u : 0) | ((no_motion && st.zwrite) ? 0x1000u : 0) |
-                             (rt_frame ? 0x2000u : 0) | (particle ? 0x4000u : 0) | (tess_draw ? 0x20000u : 0u) |
+                             (rt_frame ? 0x2000u : 0) | (particle ? 0x4000u : 0) | (tess_mode == 1u ? 0x20000u : 0u) | (tess_mode == 2u ? 0x8000000u : 0u) |
                              ((glow_overlay && rt_frame && st.zwrite) ? 0x40000u : 0u) |
                              ((cutout_overlay && !glow_overlay && rt_frame && st.zwrite) ? 0x80000u : 0u) |
-                             ((glow_overlay && !exact) ? 0x100000u : 0u) | (fluid_draw << 21) | (slime_draw ? 0x800000u : 0u) | (solid_draw ? 0x2000000u : 0u);
+                             ((glow_overlay && !exact) ? 0x100000u : 0u) | (fluid_draw << 21) | (slime_draw ? 0x800000u : 0u) | (static_cast<uint32_t>(solid_variant) << 25);
         auto it = psos.find(key);
         if (it != psos.end()) return it->second.get();
         static const D3D12_INPUT_ELEMENT_DESC layout[] = {
@@ -1586,14 +1721,23 @@ struct SceneRenderer::Impl {
         ID3DBlob* pblob = rt_frame ? ps_rt.get() : ps.get();
         if (fluid_draw) { ID3DBlob* f = rt_frame ? ps_rt_fluid[fluid_draw].get() : ps_fluid[fluid_draw].get(); if (f) pblob = f; }
         if (slime_draw) { ID3DBlob* f = rt_frame ? ps_rt_slime.get() : ps_slime.get(); if (f) pblob = f; }   // scene_slime.inl
-        if (solid_draw) {
-            ID3DBlob* f = fluid_draw ? (rt_frame ? ps_rt_fluid_solid[fluid_draw].get() : ps_fluid_solid[fluid_draw].get()) : (rt_frame ? ps_rt_solid.get() : ps_solid.get());
+        if (solid_variant) {
+            ID3DBlob* f = nullptr;
+            if (fluid_draw) f = rt_frame ? ps_rt_fluid_solid[fluid_draw].get() : ps_fluid_solid[fluid_draw].get();
+            else if (rt_frame) {
+                if (solid_variant == 2) f = ps_rt_solid_world.get();
+                else if (solid_variant == 3) f = ps_rt_solid_pom.get();
+                else f = ps_rt_solid.get();
+            } else f = ps_solid.get();
             if (f) pblob = f;
         }
         d.PS = {pblob->GetBufferPointer(), pblob->GetBufferSize()};
-        if (tess_draw && hs_disp && ds_disp) {
+        if (tess_mode == 1u && hs_disp && ds_disp) {
             d.HS = {hs_disp->GetBufferPointer(), hs_disp->GetBufferSize()};
             d.DS = {ds_disp->GetBufferPointer(), ds_disp->GetBufferSize()};
+        } else if (tess_mode == 2u && hs_pn && ds_pn) {
+            d.HS = {hs_pn->GetBufferPointer(), hs_pn->GetBufferSize()};
+            d.DS = {ds_pn->GetBufferPointer(), ds_pn->GetBufferSize()};
         }
         d.BlendState.IndependentBlendEnable = TRUE;
         d.BlendState.AlphaToCoverageEnable = a2c;
@@ -1655,7 +1799,7 @@ struct SceneRenderer::Impl {
         d.DepthStencilState.DepthWriteMask = (st.zwrite && !(glow_overlay && !exact)) ? D3D12_DEPTH_WRITE_MASK_ALL : D3D12_DEPTH_WRITE_MASK_ZERO;
         d.DepthStencilState.DepthFunc = st.depth_test ? D3D12_COMPARISON_FUNC_GREATER_EQUAL : D3D12_COMPARISON_FUNC_ALWAYS;   // reverse-Z
         d.InputLayout = {layout, 5};
-        d.PrimitiveTopologyType = (tess_draw && hs_disp) ? D3D12_PRIMITIVE_TOPOLOGY_TYPE_PATCH : D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        d.PrimitiveTopologyType = ((tess_mode == 1u && hs_disp) || (tess_mode == 2u && hs_pn)) ? D3D12_PRIMITIVE_TOPOLOGY_TYPE_PATCH : D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
         d.NumRenderTargets = 2; d.RTVFormats[0] = kColour; d.RTVFormats[1] = kMotion; d.DSVFormat = kDepth;
         if (rt_frame) {
             d.NumRenderTargets = 5;
@@ -1718,22 +1862,52 @@ struct SceneRenderer::Impl {
     // 3D pickup models (scene_props.h). GDL_SCENE_PROPS=1 turns them on (the pickup_models setting sets it); never in the
     // exact arcade mode. The pack is props3d/props3d.gdlprop beside the executable (+ props3d.gdlmat, the maps).
     void load_props() {
+        if (opt.exact565) return;
         const char* env = std::getenv("GDL_SCENE_PROPS");
-        if (opt.exact565 || !env || !*env || *env == '0') return;
-        std::vector<std::string> candidates;
-        if (const char* p = std::getenv("GDL_SCENE_PROPS_PACK")) if (*p) candidates.push_back(p);
-        candidates.push_back(executable_folder() + "/props3d/props3d.gdlprop");     // package
-        candidates.push_back("assets/props3d/props3d.gdlprop");                      // repository (tools/props3d)
-        for (const std::string& c : candidates) {
-            std::string why;
-            if (props.open(c, &why)) {
-                props_on = true;
-                props_status = "pickup models " + c + " (" + std::to_string(props.size()) + " models)";
-                const std::string maps = c.substr(0, c.size() - 8) + ".gdlmat";
-                if (opt.material_model && map_level && props_maps.open(maps, &why)) { maps_on = true; props_status += ", maps " + maps; }
-                break;
+        const bool want_pickups = env && *env && *env != '0';
+        const int want_world = opt.world_props >= 0 ? (opt.world_props > 0 ? 1 : 0) : [] {
+            const char* w = std::getenv("GDL_SCENE_WORLD_PROPS");
+            if (!w || !*w) return 0;
+            std::string s(w);
+            for (char& ch : s) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+            return (s == "1" || s == "on" || s == "true" || s == "yes") ? 1 : 0;
+        }();
+        if (!want_pickups && !want_world) return;
+        if (want_pickups) {
+            std::vector<std::string> candidates;
+            if (const char* p = std::getenv("GDL_SCENE_PROPS_PACK")) if (*p) candidates.push_back(p);
+            candidates.push_back(executable_folder() + "/props3d/props3d.gdlprop");     // package
+            candidates.push_back("assets/props3d/props3d.gdlprop");                      // repository (tools/props3d)
+            for (const std::string& c : candidates) {
+                std::string why;
+                if (props.open(c, &why)) {
+                    props_on = true;
+                    props_status = "pickup models " + c + " (" + std::to_string(props.size()) + " models)";
+                    const std::string maps = c.substr(0, c.size() - 8) + ".gdlmat";
+                    if (opt.material_model && map_level && props_maps.open(maps, &why)) { maps_on = true; props_status += ", maps " + maps; }
+                    break;
+                }
+                props_status = "pickup models: " + why;
             }
-            props_status = "pickup models: " + why;
+        }
+        if (want_world) {
+            std::vector<std::string> wcand;
+            if (const char* p = std::getenv("GDL_SCENE_WORLD_PROPS_PACK")) if (*p) wcand.push_back(p);
+            wcand.push_back(executable_folder() + "/props3d/world_props.gdlprop");
+            wcand.push_back("assets/props3d/world_props.gdlprop");
+            for (const std::string& c : wcand) {
+                std::string why;
+                const size_t before = props.size();
+                if (props.append(c, &why)) {
+                    props_on = true;
+                    if (!want_pickups) props_status = "world props " + c + " (" + std::to_string(props.size() - before) + " models)";
+                    else props_status += " + world props (" + std::to_string(props.size() - before) + " models)";
+                    const std::string maps = c.substr(0, c.size() - 8) + ".gdlmat";
+                    if (opt.material_model && map_level && props_world_maps.open(maps, &why)) { maps_on = true; props_status += ", maps " + maps; }
+                    break;
+                }
+                if (!want_pickups) props_status = "world props: " + why;
+            }
         }
         if (debug_log || std::getenv("GDL_SCENE_MATERIAL_LOG")) std::fprintf(stderr, "scene renderer: %s\n", props_status.c_str());
     }
@@ -1847,7 +2021,7 @@ struct SceneRenderer::Impl {
     // there is none, it is damaged, or the budget is used up (the draw then keeps the derived PBR path).
     std::shared_ptr<PreparedMaterial> prepare_material(uint64_t hash) {
         if (!maps_on || !hash) return nullptr;
-        MaterialPack* source = pack.contains(hash) ? &pack : props_maps.contains(hash) ? &props_maps : nullptr;
+        MaterialPack* source = pack.contains(hash) ? &pack : props_maps.contains(hash) ? &props_maps : props_world_maps.contains(hash) ? &props_world_maps : nullptr;
         if (!source) return nullptr;
         std::unique_ptr<MaterialEntry> entry = source->read(hash, map_max_dim);
         if (!entry) return nullptr;
@@ -2011,6 +2185,7 @@ struct SceneRenderer::Impl {
             // mean colour and cut-out test for the ray-traced lighting (cheap: one pass over the largest level)
             uint64_t emission[3]{}, emission_weight = 0;
             uint64_t sum[3] = {0, 0, 0}, holes = 0, translucent = 0, partial = 0;
+            uint8_t max_a = 0;
             const size_t n_px = static_cast<size_t>(w) * h;
             for (size_t i = 0; i < n_px; ++i) {
                 const uint8_t* q = rgba + i * 4;
@@ -2021,8 +2196,10 @@ struct SceneRenderer::Impl {
                 holes += q[3] < 128;
                 translucent += q[3] != 255;
                 partial += q[3] >= 8 && q[3] <= 247;
+                if (q[3] > max_a) max_a = q[3];
             }
             out->partial_share = n_px ? static_cast<float>(partial) / static_cast<float>(n_px) : 0.0f;
+            out->max_alpha = n_px ? max_a : 255u;
             if (emission_weight)
                 for (int c = 0; c < 3; ++c) out->emitter_rgb[c] = float(emission[c]) / (255.f * emission_weight);
             if (n_px) for (int c = 0; c < 3; ++c) out->avg[c] = static_cast<float>(sum[c]) / (255.0f * n_px);
@@ -2037,10 +2214,24 @@ struct SceneRenderer::Impl {
         }
         // ray-traced scenes only; from the uploaded picture at its own size (an HD replacement is 4x the logical size)
         if (world_texture) delit_prepare(*out, rgba, w, h, texture_mode);
-        if (world_texture && character_level && logical_w <= 128 && logical_h <= 128 && logical_w >= 2 && logical_h >= 2) {   // class map input
-            const size_t bytes = static_cast<size_t>(logical_w) * logical_h * 4;
-            out->chr_texels = std::make_shared<const std::vector<uint8_t>>(original, original + bytes);
-            out->chr_hash = charclass::texel_hash(original, bytes) ^ (static_cast<uint64_t>(logical_w) << 40) ^ (static_cast<uint64_t>(logical_h) << 48);
+        if (world_texture && character_level && logical_w <= 512 && logical_h <= 512 && logical_w >= 2 && logical_h >= 2) {   // class map input
+            if (character_level >= 2 && hd_hud_art) {
+                // Ultra + HD texture: feed crisp HD mip (up to 256x256) so skin/metal/leather/hair boundaries stay sharp
+                uint32_t cw = w, ch = h;
+                size_t lvl = 0;
+                while (lvl + 1 < levels.size() && (cw > 256 || ch > 256)) {
+                    ++lvl; cw = std::max(1u, cw / 2); ch = std::max(1u, ch / 2);
+                }
+                const auto& src = levels[lvl];
+                out->chr_texels = std::make_shared<const std::vector<uint8_t>>(src);
+                out->chr_w = cw; out->chr_h = ch;
+                out->chr_hash = charclass::texel_hash(src.data(), src.size()) ^ (static_cast<uint64_t>(cw) << 40) ^ (static_cast<uint64_t>(ch) << 48);
+            } else {
+                const size_t bytes = static_cast<size_t>(logical_w) * logical_h * 4;
+                out->chr_texels = std::make_shared<const std::vector<uint8_t>>(original, original + bytes);
+                out->chr_w = logical_w; out->chr_h = logical_h;
+                out->chr_hash = charclass::texel_hash(original, bytes) ^ (static_cast<uint64_t>(logical_w) << 40) ^ (static_cast<uint64_t>(logical_h) << 48);
+            }
         }
         return out;
     }
@@ -2064,11 +2255,11 @@ struct SceneRenderer::Impl {
         t.srv = next_srv++;
         device->CreateShaderResourceView(pt.tex.get(), nullptr, srv_cpu(t.srv));
         t.w = pt.w; t.h = pt.h; t.clamp_s = (texture_mode & 0x40) != 0; t.clamp_t = (texture_mode & 0x80) != 0; t.valid = true;
-        t.cutout = pt.cutout; t.opaque = pt.opaque; t.partial_share = pt.partial_share; t.hd_art = pt.hd_art; t.pack_key = pt.pack_key;
+        t.cutout = pt.cutout; t.opaque = pt.opaque; t.max_alpha = pt.max_alpha; t.partial_share = pt.partial_share; t.hd_art = pt.hd_art; t.pack_key = pt.pack_key;
         t.content_hash = pt.content_hash; t.hud_key = pt.hud_key;
         if (pt.material) install_material(pt.material, t);
         if (pt.delit) { const Tex d = install(*pt.delit, texture_mode); if (d.valid) t.delit_srv = d.srv; }   // de-lit copy (ray-traced frames)
-        t.chr_texels = pt.chr_texels; t.chr_hash = pt.chr_hash;
+        t.chr_texels = pt.chr_texels; t.chr_w = pt.chr_w; t.chr_h = pt.chr_h; t.chr_hash = pt.chr_hash;
         std::copy_n(pt.emitter_rgb, 3, t.emitter_rgb);
         t.avg[0] = pt.avg[0]; t.avg[1] = pt.avg[1]; t.avg[2] = pt.avg[2];
         t.spfx_pal = pt.spfx_pal;
@@ -2203,12 +2394,12 @@ struct SceneRenderer::Impl {
     // Dismemberment (scene_limbs.h): a flying piece of an enemy draws the triangles of its piece of the body mesh.
     struct LimbMesh { const Mesh* base = nullptr; size_t base_tris = 0; std::unique_ptr<Mesh> mesh; };
     std::unordered_map<uint64_t, LimbMesh> limb_meshes;
-    const Mesh* limb_mesh(const Mesh& base, uint32_t lodrec, uint8_t code) {
-        LimbMesh& e = limb_meshes[(static_cast<uint64_t>(lodrec) << 8) | code];
+    const Mesh* limb_mesh(const Mesh& base, uint32_t lodrec, uint8_t code, uint8_t limb_mat) {
+        LimbMesh& e = limb_meshes[(static_cast<uint64_t>(lodrec) << 16) | (static_cast<uint64_t>(limb_mat) << 8) | code];
         if (e.base != &base || e.base_tris != base.tris.size()) {
             if (e.mesh) forget_mesh(e.mesh.get());
             e.base = &base; e.base_tris = base.tris.size();
-            e.mesh = gdl::scene::limb_submesh(base, code);
+            e.mesh = gdl::scene::limb_submesh(base, code, limb_mat);
         }
         return e.mesh.get();
     }
@@ -2233,6 +2424,44 @@ struct SceneRenderer::Impl {
         return it->second;
     }
     Tex texture(const GuestRam& ram, uint32_t tid, bool world_texture=true) {
+        if (tid == kLimbCapFleshTex || tid == kLimbCapIchorTex) {
+            auto it = tex_cache.find(tid);
+            if (it == tex_cache.end()) {
+                constexpr unsigned S = 32;
+                std::array<uint8_t, S * S * 4> rgba{};
+                const bool flesh = tid == kLimbCapFleshTex;
+                for (unsigned y = 0; y < S; ++y) for (unsigned x = 0; x < S; ++x) {
+                    const float u = (x + 0.5f) * (2.0f / S) - 1.0f, v = (y + 0.5f) * (2.0f / S) - 1.0f;
+                    const float r = std::sqrt(u * u + v * v);
+                    const uint32_t h = (x + 7u) * 0x9E3779B1u ^ (y + 13u) * 0x85EBCA77u;
+                    const float n = static_cast<float>((h ^ (h >> 15)) & 255u) / 255.0f;
+                    const float fiber = 0.5f + 0.5f * std::sin(r * 14.0f + std::atan2(v, u) * 5.0f + n * 1.4f);
+                    float R, G, B;
+                    if (flesh) {
+                        // Raw wet crimson meat cross-section with a pale ivory bone-marrow core in the center
+                        const float bone = std::clamp(1.0f - (r - 0.16f) / 0.14f, 0.0f, 1.0f);
+                        const float meat_r = 0.34f + 0.22f * fiber + 0.08f * n;
+                        const float meat_g = 0.025f + 0.025f * fiber;
+                        const float meat_b = 0.025f + 0.02f * fiber;
+                        R = meat_r * (1.0f - bone) + 0.78f * bone;
+                        G = meat_g * (1.0f - bone) + 0.68f * bone;
+                        B = meat_b * (1.0f - bone) + 0.54f * bone;
+                    } else {
+                        // Toxic glowing ichor/acid cross-section
+                        R = 0.14f + 0.18f * fiber;
+                        G = 0.44f + 0.28f * fiber + 0.10f * n;
+                        B = 0.04f + 0.05f * n;
+                    }
+                    const size_t o = (static_cast<size_t>(y) * S + x) * 4u;
+                    rgba[o] = static_cast<uint8_t>(std::clamp(R, 0.0f, 1.0f) * 255.0f);
+                    rgba[o + 1] = static_cast<uint8_t>(std::clamp(G, 0.0f, 1.0f) * 255.0f);
+                    rgba[o + 2] = static_cast<uint8_t>(std::clamp(B, 0.0f, 1.0f) * 255.0f);
+                    rgba[o + 3] = 255;
+                }
+                it = tex_cache.emplace(tid, upload(rgba.data(), S, S, 0xC0)).first;
+            }
+            return it->second;
+        }
         if (is_prop_texture(tid)) return cached_texture(ram, tid, world_texture);
         const uint32_t frame = tsrc ? tsrc->frame_id(ram, tid) : tid;
         Tex t = cached_texture(ram, frame, world_texture);
@@ -2369,11 +2598,27 @@ struct SceneRenderer::Impl {
         std::snprintf(key, sizeof(key), "a31e5e1ec70000%02x", static_cast<unsigned>(image));
         std::vector<uint8_t> rgba;
         uint32_t scale = 4;
-        const uint32_t height = image == 12 ? 18 : 32;
+        const uint32_t width = image >= 44 && image <= 64 ? 64 : image >= 37 && image <= 42 ? 32 : 128;
+        const uint32_t height = image >= 65 && image <= 90 ? 16 : image == 64 ? 8 : image == 43 ? 64 : image == 12 ? 18 : (image == 35 || image == 36) ? 128 : 32;
         Tex art;
-        if (gdl::textures::replacement_key(key, 128, height, rgba, true, &scale))
-            art = upload(rgba.data(), 128 * scale, height * scale, 0, false);
+        if (gdl::textures::replacement_key(key, width, height, rgba, true, &scale))
+            art = upload(rgba.data(), width * scale, height * scale, 0, false);
         art.hd_art = art.valid;   // pack art (stage titles / status plate): display colours
+        auto& stored = hud_hd_tex_cache.emplace(id, art).first->second;
+        return stored.valid ? &stored : nullptr;
+    }
+
+    const Tex* hud_btmbk_art(unsigned player, const char* key) {
+        const uint32_t id = 0xfffd0000u | player;
+        const auto existing = hud_hd_tex_cache.find(id);
+        if (existing != hud_hd_tex_cache.end())
+            return existing->second.valid ? &existing->second : nullptr;
+        std::vector<uint8_t> rgba;
+        uint32_t scale = 0;
+        Tex art;
+        if (gdl::textures::replacement_key(key, 128, 64, rgba, true, &scale) && scale > 0)
+            art = upload(rgba.data(), 128 * scale, 64 * scale, 0, false);
+        art.hd_art = art.valid;
         auto& stored = hud_hd_tex_cache.emplace(id, art).first->second;
         return stored.valid ? &stored : nullptr;
     }
@@ -2807,6 +3052,7 @@ struct SceneRenderer::Impl {
         cmd->SetGraphicsRootSignature(signature);
         reset_graphics_bindings();
         set_graphics_root_descriptor_table(5, kSrvMatNone);       // the material-map table must hold valid descriptors
+        set_graphics_root_descriptor_table(6, ripple_srv_active); // 2D interactive ripple/footprint map (t7)
     }
 
     void set_pipeline_state(ID3D12PipelineState* state) {
@@ -2816,7 +3062,7 @@ struct SceneRenderer::Impl {
 
     void set_graphics_root_descriptor_table(uint32_t parameter, uint32_t srv) {
         cmd->SetGraphicsRootDescriptorTable(parameter, srv_gpu(srv));
-        if (parameter < 6) bound_root_srv[parameter] = srv;
+        if (parameter < 7) bound_root_srv[parameter] = srv;
     }
 
     void copy_destination() {
@@ -2945,13 +3191,21 @@ struct SceneRenderer::Impl {
         cmd->ResourceBarrier(3, b);
         water_rt_ready = false;
         if (rt_water && rt && rt_traced && rt->instances() > 0 && rt->tlas_address()) {
-            // ray-traced reflection and refraction of the water surface against the frame's acceleration structure
-            water_frame.surface_srv = kSrvWaterSurf;
-            rt_water->execute(cmd.get(), ctx_index, water_frame, rt->tlas_address(), rt->geo_address(), vb_static->GetGPUVirtualAddress(),
-                              ib_static->GetGPUVirtualAddress(), kSrvWaterBlock + 1);
-            bound_pso = nullptr;
-            water_rt_ready = true;
-            ++stats.water_rt_runs;
+            // ray-traced reflection and refraction of the water surface against the frame's acceleration structure (clamped to this run's bounds)
+            gdl::rt::WaterParams wp = water_frame;
+            wp.surface_srv = kSrvWaterSurf;
+            wp.need_refraction = !solid;
+            wp.window[0] = std::max(wp.window[0], static_cast<float>(run_rect.left));
+            wp.window[1] = std::max(wp.window[1], static_cast<float>(run_rect.top));
+            wp.window[2] = std::min(wp.window[2], static_cast<float>(run_rect.right));
+            wp.window[3] = std::min(wp.window[3], static_cast<float>(run_rect.bottom));
+            if (wp.window[2] > wp.window[0] && wp.window[3] > wp.window[1]) {
+                rt_water->execute(cmd.get(), ctx_index, wp, rt->tlas_address(), rt->geo_address(), vb_static->GetGPUVirtualAddress(),
+                                  ib_static->GetGPUVirtualAddress(), kSrvWaterBlock + 1);
+                bound_pso = nullptr;
+                water_rt_ready = true;
+                ++stats.water_rt_runs;
+            }
         }
         const D3D12_CPU_DESCRIPTOR_HANDLE c = rtv(0);
         cmd->OMSetRenderTargets(1, &c, FALSE, nullptr);
@@ -2985,7 +3239,7 @@ struct SceneRenderer::Impl {
     bool water_rt_ready = false;                               // the ray-traced water pass provided reflection / refraction this frame
 
     bool submit(const DrawState& st, DrawCB& cb, const Tex* t0, const Tex* t1, bool cull, bool fog_on) {
-        if (draw_count >= kMaxDraws) { ++stats.draws_dropped; solid_draw = false; return false; }
+        if (draw_count >= kMaxDraws) { ++stats.draws_dropped; solid_draw = false; solid_variant = 0; return false; }
         if (st.zwrite) soft_depth_dirty = true;          // the scene depth changed: the soft-shaft copy is stale
         cb.fbz = st.fbz; cb.atest = st.atest_ref; cb.blend_src = st.blend_src; cb.blend_dst = st.blend_dst;
         std::memcpy(cb.c0, st.c0, 16); std::memcpy(cb.c1, st.c1, 16);
@@ -3004,8 +3258,20 @@ struct SceneRenderer::Impl {
         slime_draw = slime_level && (cb.rtpad[2] & kSlimeDrawBit) != 0u;     // living slime card (scene_slime.inl)
         if (slime_draw) fluid_draw = 0;
         if (slime_draw) solid_draw = false;      // the slime shader writes its own depth
+        solid_variant = 0;
+        if (solid_draw) {
+            solid_variant = 1;
+            if (rt_frame && !fluid_draw && !slime_draw && !cutout_overlay && !glow_overlay) {
+                const bool is_char = (cb.rtpad[0] & kCharFlag) != 0u;
+                const bool has_pom = relief_level > 0 && cb.relief[0] > 0.0f;
+                const bool has_wx = weathering_level > 0 && (((cb.rtpad[2] >> 9) & 3u) != 0u);
+                if (is_char) solid_variant = 1;
+                else if (has_pom || has_wx) solid_variant = ps_rt_solid_pom ? 3 : 1;
+                else solid_variant = ps_rt_solid_world ? 2 : 1;
+            }
+        }
         ID3D12PipelineState* const state = override_pso ? override_pso : pso(st, a2c, cull, (cb.flags & F_PARTICLE) != 0);
-        fluid_draw = 0; slime_draw = false; solid_draw = false;
+        fluid_draw = 0; slime_draw = false; solid_draw = false; solid_variant = 0;
         if (bound_pso != state) set_pipeline_state(state);
         cmd->SetGraphicsRootConstantBufferView(0, fx->cb_draw->GetGPUVirtualAddress() + static_cast<UINT64>(draw_count) * kDrawStride);
         const uint32_t srv0 = t0 && t0->valid ? t0->srv : kSrvWhite;
@@ -3154,7 +3420,6 @@ struct SceneRenderer::Impl {
         for (const SummonEvent& s : f.gore.summons) {
             const float age = time - s.born;
             if (age < 0.0f || age >= kSummonLife || !visible(s.origin)) continue;
-            const float t = age / kSummonLife;
             const float* colour = s.colour.data();
             float hot[3];
             hot_of(colour, hot);
@@ -3235,8 +3500,15 @@ struct SceneRenderer::Impl {
         auto put = [&](Vertex& vert, const P2& p, float dx, float dy, float u, float t, const float* c) {
             const float rgb[3] = {c[0], c[1], c[2]};
             screen_vertex(vert, p.x + dx, p.y + dy, p.oow, 0.0f, 0.0f, p.px + dx, p.py + dy, rgb, c[3]);
-            if (cur_tex == 1) { vert.uv[0] = ((cur_var & 1) + 0.01f + u * 0.98f) * 0.5f; vert.uv[1] = ((cur_var >> 1) + 0.01f + t * 0.98f) * 0.5f; }
-            else gore_texture_uv(GoreMaterial::kGlow, u, t, vert.uv);
+            if (cur_tex >= 2) {
+                vert.uv[0] = static_cast<float>(cur_var & 15) + 0.002f + u * 0.996f;
+                vert.uv[1] = static_cast<float>((cur_var >> 4) & 15) + 0.002f + t * 0.996f;
+            } else if (cur_tex == 1) {
+                vert.uv[0] = ((cur_var & 1) + 0.01f + u * 0.98f) * 0.5f;
+                vert.uv[1] = ((cur_var >> 1) + 0.01f + t * 0.98f) * 0.5f;
+            } else {
+                gore_texture_uv(GoreMaterial::kGlow, u, t, vert.uv);
+            }
         };
         const bool motion_was = no_motion;
         no_motion = true;
@@ -3278,7 +3550,7 @@ struct SceneRenderer::Impl {
                 if (submit(ds, cb, &glow, nullptr, false, false)) cmd->DrawInstanced(n, 1, first, 0);
                 continue;
             }
-            for (int texi = 0; texi < 2; ++texi) {
+            for (int texi = 0; texi < 4; ++texi) {
             cur_tex = texi;
             size_t count = 0;
             for (const auto& p : hub_fx_.prims) if (p.layer == layer && p.tex == texi) count += p.kind == realm_hub::Prim::kTri ? 3 : 6;
@@ -3333,7 +3605,8 @@ struct SceneRenderer::Impl {
             ds.blend_src = 1; ds.blend_dst = additive ? 4 : 5;
             ds.depth_test = true; ds.zwrite = false;
             DrawCB cb{}; cb.flags = F_SCREEN | F_HOST_GLOW;
-            Tex t0 = texi ? cloud : glow;
+            if (texi >= 2) { cb.spfx[2] = f.state.game_time; cb.spfx[3] = static_cast<float>(texi); }
+            Tex t0 = texi == 1 ? cloud : glow;
             if (soft) {
                 if (soft_depth_dirty) { resolve_soft_depth(targets, dsv); bind_vb(1); }
                 t0.mat_srv = kSrvSoftBlock; cb.flags |= F_SOFT;
@@ -3356,13 +3629,15 @@ struct SceneRenderer::Impl {
     void draw_gore(const SceneFrame& f, const ViewState& v, const ViewState& pv, float xs, float ys,
                    float cx, float cy, float pxs, float pys, float pcx, float pcy, bool fog_on,
                    const OutputTargets& out) {
-        const bool death_fx = (opt.enhancements & kDeathSpectacle) != 0;
+        const bool death_spectacle = (opt.enhancements & kDeathSpectacle) != 0;
         // projected decals take over the floor marks of the battle-marks enhancement
         const bool marks = (opt.enhancements & kBattleMarks) != 0 && !(opt.decals && fxr.gpu && fxr.gpu->has_decals());
         const bool remains = opt.gore_level != 0;
         const bool summoning = (opt.enhancements & kSummoningEffects) != 0 && !opt.exact565 &&
                                !(f.gore.generators.empty() && f.gore.summons.empty());
-        if (!(death_fx || marks || remains || summoning || (opt.enhancements & (kDamageReactions | kProjectileFeedback)))) return;
+        if (!(death_spectacle || marks || remains || summoning || (opt.enhancements & (kDamageReactions | kProjectileFeedback)))) return;
+        static const bool gore_perf = std::getenv("GDL_GORE_PERF") != nullptr;
+        const auto gore_t0 = gore_perf ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         const float near_z = f.view.near_z > 0.0f ? f.view.near_z : 1.0f;
         auto gore_tex_it = tex_cache.find(kGoreTextureId);
         if (gore_tex_it == tex_cache.end())
@@ -3402,103 +3677,200 @@ struct SceneRenderer::Impl {
             gore_pool_uv(material, ub, vb, out[2].uv);
             return true;
         };
+        // A triangle fan (centre + closed ring of n points, n <= 20) with every vertex projected once and built in local
+        // memory, then copied out: the per-triangle form projected the centre n times and each ring point twice and read
+        // back the (write-combined) vertex buffer for the tint. Same vertices, same triangles (benchmark 2026-12-05).
+        auto emit_fan = [&](Vertex* out, const float center[3], const float (*ring)[3], const float (*ring_uv)[2], unsigned n,
+                            const float colour[3], float alpha, GoreMaterial material, float sheen, float rim, bool tint) {
+            Vertex c;
+            if (!project(center, center, c, colour, alpha)) return 0u;
+            gore_pool_uv(material, 0.5f, 0.5f, c.uv);
+            // Multiplicative tint preserves deep arterial hue (additive white turns stacked blood pools milky pink-white!)
+            if (tint) for (int k = 0; k < 3; ++k) c.nrm[k] = std::min(1.0f, c.nrm[k] * (1.0f + sheen));
+            Vertex rv[20]; bool ok[20];
+            for (unsigned i = 0; i < n; ++i) {
+                ok[i] = project(ring[i], ring[i], rv[i], colour, alpha);
+                if (!ok[i]) continue;
+                gore_pool_uv(material, ring_uv[i][0], ring_uv[i][1], rv[i].uv);
+                if (tint) for (int k = 0; k < 3; ++k) rv[i].nrm[k] *= rim;
+            }
+            Vertex tri[60]; unsigned count = 0;
+            for (unsigned i = 0; i < n; ++i) {
+                const unsigned j = i + 1 < n ? i + 1 : 0;
+                if (!ok[i] || !ok[j]) continue;
+                tri[count] = c; tri[count + 1] = rv[i]; tri[count + 2] = rv[j]; count += 3;
+            }
+            if (count) std::memcpy(out, tri, count * sizeof(Vertex));
+            return count;
+        };
+        struct FanTable { float cs[20][2]; float uv[20][2]; };
+        static const auto fan_table = [](unsigned n) {
+            FanTable t{};
+            for (unsigned i = 0; i < n; ++i) {
+                const float a = i * 2.0f * 3.14159265358979323846f / n;
+                t.cs[i][0] = std::cos(a); t.cs[i][1] = std::sin(a);
+                t.uv[i][0] = 0.5f + t.cs[i][0] * 0.48f; t.uv[i][1] = 0.5f + t.cs[i][1] * 0.48f;
+            }
+            return t;
+        };
+        static const FanTable fan20 = fan_table(20), fan8 = fan_table(8);
 
         // Persistent, irregular pools are one batched alpha-blended draw. Their seed is stable, so
         // the silhouette never crawls while the camera or interpolation phase changes. Pools bleed
-        // outwards after they are born; landed drops splat along their direction of travel.
+        // outwards after they are born; fresh pools catch a view-dependent wet specular glint.
         const uint32_t pool_vertices = static_cast<uint32_t>(
-            (remains ? f.gore.pools.size() * 60u + f.gore.drops.size() * 18u : 0u) +
+            (remains ? f.gore.pools.size() * 78u + f.gore.drops.size() * 18u : 0u) +
             (marks ? f.gore.marks.size() * 60u : 0u) +
-            ((remains || death_fx) ? f.gore.fragments.size() * 24u : 0u));
+            ((remains || death_spectacle) ? f.gore.fragments.size() * 24u : 0u));
         uint32_t first = 0;
         Vertex* pools = dyn(pool_vertices, first);
         uint32_t pool_count = 0;
-        auto draw_pool = [&](const GorePool& pool, bool remains_pool) {
-            const float spread = pool.grow > 0.0f ? gore_spread(time - pool.born, pool.grow)
-                                                  : (time >= pool.born ? 1.0f : 0.0f);
-            if (spread <= 0.0f || !visible(pool.center)) return;
-            // Liquids land glossy (a light sheen in the middle) and dry over about 15 s: the sheen goes, the colour
-            // darkens (blood to a brown-black, slime to a duller green) and the rim dries darkest.
-            float colour[3] = {pool.colour[0], pool.colour[1], pool.colour[2]};
-            float sheen = 0.0f, rim = 1.0f;
-            const bool liquid = pool.material == GoreMaterial::kFlesh || pool.material == GoreMaterial::kIchor ||
-                                pool.material == GoreMaterial::kAcid;
-            if (remains_pool && liquid) {
-                const float dry = gore_dryness(time - pool.born);
-                const float keep[3] = {0.45f, 0.60f, 0.60f}, brown[3] = {0.06f, 0.04f, 0.03f};   // maroon-brown
-                for (int k = 0; k < 3; ++k) {
-                    const float dried = pool.material == GoreMaterial::kFlesh ? colour[k] * keep[k] + brown[k] : colour[k] * 0.62f;
-                    colour[k] += (dried - colour[k]) * dry;
-                }
-                sheen = 0.16f * (1.0f - dry);
-                rim = 1.0f - 0.30f * dry;
-            }
-            uint32_t seed = pool.seed ? pool.seed : 1u;
-            const unsigned segments = 20;
-            float ring[21][3] = {};
-            const float ca = std::cos(pool.angle), sa = std::sin(pool.angle);
-            for (unsigned i = 0; i < segments; ++i) {
-                const float a = i * 2.0f * pi / segments;
-                const float wobble = (0.68f + random_wobble(seed) * 0.40f) * spread;
-                const float x = std::cos(a) * pool.radius_x * wobble;
-                const float z = std::sin(a) * pool.radius_z * wobble;
-                ring[i][0] = pool.center[0] + ca * x - sa * z * 0.86f;
-                ring[i][1] = pool.center[1] + ((i % 3 == 0) ? 0.0025f : 0.0f);
-                ring[i][2] = pool.center[2] + sa * x + ca * z * 0.86f;
-            }
-            std::memcpy(ring[segments], ring[0], sizeof ring[0]);
-            for (unsigned i = 0; i < segments; ++i) {
-                const float a = i * 2.0f * pi / segments, b = (i + 1) * 2.0f * pi / segments;
-                if (terrain_triangle(pools + pool_count, pool.center, ring[i], ring[i + 1],
-                                     colour, pool.alpha, pool.material, 0.5f, 0.5f,
-                                     0.5f + std::cos(a) * 0.48f, 0.5f + std::sin(a) * 0.48f,
-                                     0.5f + std::cos(b) * 0.48f, 0.5f + std::sin(b) * 0.48f)) {
-                    for (int k = 0; k < 3; ++k) {
-                        pools[pool_count].nrm[k] = std::min(1.0f, pools[pool_count].nrm[k] + sheen);
-                        pools[pool_count + 1].nrm[k] *= rim;
-                        pools[pool_count + 2].nrm[k] *= rim;
-                    }
-                    pool_count += 3;
-                }
-            }
-            ++stats.gore_pools;
-        };
-        if (pools && remains) for (const auto& pool : f.gore.pools) draw_pool(pool, true);
-        if (pools && marks) for (const auto& pool : f.gore.marks) draw_pool(pool, false);
-        // Contact shadows: a soft dark disc on the floor under every chunk (the radial glow tile, drawn black), wider and
-        // fainter while the chunk is in the air, so settled remains sit on the ground instead of floating over it.
-        if (pools && (remains || death_fx)) for (const GoreFragment& fragment : f.gore.fragments) {
-            const float age = time - fragment.born;
-            if (age < 0.0f || fragment.fall) continue;      // falling into the void: no floor to shade
-            const GoreFragmentPath path = gore_fragment_path(fragment);
-            const GoreFragmentPose pose = gore_fragment_pose(fragment, path, age);
-            if (pose.shrink >= 0.99f) continue;
-            const float rest_y = fragment.floor_y + gore_rest_lift(fragment);
-            const float above = std::max(0.0f, pose.position[1] - rest_y);
-            const float strength = std::clamp(1.0f - above / 2.5f, 0.0f, 1.0f) * (1.0f - pose.shrink);
-            if (strength <= 0.02f) continue;
-            const float centre[3] = {pose.position[0], fragment.floor_y + 0.03f, pose.position[2]};
-            if (!visible(centre)) continue;
-            const GoreShapeDims dims = gore_shape_dims(fragment.shape);
-            const float radius = fragment.radius * std::max(dims.width, dims.length) * 1.25f * (1.0f + 0.25f * above) * (1.0f - pose.shrink);
-            static constexpr float black[3] = {0.0f, 0.0f, 0.0f};
-            constexpr unsigned segments = 8;
-            for (unsigned i = 0; i < segments; ++i) {
-                const float a = i * 2.0f * pi / segments, b = (i + 1) * 2.0f * pi / segments;
-                const float ra[3] = {centre[0] + std::cos(a) * radius, centre[1], centre[2] + std::sin(a) * radius};
-                const float rb[3] = {centre[0] + std::cos(b) * radius, centre[1], centre[2] + std::sin(b) * radius};
-                if (terrain_triangle(pools + pool_count, centre, ra, rb, black, 0.55f * strength, GoreMaterial::kGlow, 0.5f, 0.5f,
-                                     0.5f + std::cos(a) * 0.48f, 0.5f + std::sin(a) * 0.48f,
-                                     0.5f + std::cos(b) * 0.48f, 0.5f + std::sin(b) * 0.48f))
-                    pool_count += 3;
-            }
-        }
         static const auto hexagon = [] {
             std::array<std::array<float, 2>, 6> points{};
             for (unsigned i = 0; i < points.size(); ++i)
                 points[i] = {std::cos(i * pi / 3.0f), std::sin(i * pi / 3.0f)};
             return points;
         }();
+        static const auto hex_uv = [] {
+            std::array<std::array<float, 2>, 6> uv{};
+            for (unsigned i = 0; i < 6; ++i) uv[i] = {0.5f + hexagon[i][0] * 0.48f, 0.5f + hexagon[i][1] * 0.48f};
+            return uv;
+        }();
+        static constexpr float key_light[3] = {0.3328f, 0.8875f, 0.3189f};
+        const float cam_pos[3] = {v.cam_matrix[9], v.cam_matrix[10], v.cam_matrix[11]};
+        auto draw_pool = [&](const GorePool& pool, bool remains_pool) {
+            const float spread = pool.grow > 0.0f ? gore_spread(time - pool.born, pool.grow)
+                                                  : (time >= pool.born ? 1.0f : 0.0f);
+            if (spread <= 0.0f || !visible(pool.center)) return;
+            // Liquids land glossy and dry over about 15 s: the sheen goes, the colour darkens
+            // (blood to a dark coagulated maroon-black, slime to a duller green) and the rim dries darkest.
+            float colour[3] = {pool.colour[0], pool.colour[1], pool.colour[2]};
+            float sheen = 0.0f, rim = 1.0f, dry = 1.0f;
+            const bool liquid = pool.material == GoreMaterial::kFlesh || pool.material == GoreMaterial::kIchor ||
+                                pool.material == GoreMaterial::kAcid;
+            if (remains_pool && liquid) {
+                dry = gore_dryness(time - pool.born);
+                // Deep wet oxblood crimson drying to dark coagulated maroon-black
+                if (pool.material == GoreMaterial::kFlesh) {
+                    colour[0] *= 0.80f; colour[1] *= 0.55f; colour[2] *= 0.55f;
+                }
+                const float keep[3] = {0.42f, 0.55f, 0.55f}, brown[3] = {0.045f, 0.022f, 0.018f};
+                for (int k = 0; k < 3; ++k) {
+                    const float dried = pool.material == GoreMaterial::kFlesh ? colour[k] * keep[k] + brown[k] : colour[k] * 0.62f;
+                    colour[k] += (dried - colour[k]) * dry;
+                }
+                sheen = 0.22f * (1.0f - dry);
+                rim = 0.88f - 0.24f * dry;
+            }
+            uint32_t seed = pool.seed ? pool.seed : 1u;
+            const unsigned segments = 20;
+            float ring[20][3];
+            const float ca = std::cos(pool.angle), sa = std::sin(pool.angle);
+            const float ph1 = random_wobble(seed) * 6.2831853f;
+            const float ph2 = random_wobble(seed) * 6.2831853f;
+            for (unsigned i = 0; i < segments; ++i) {
+                const float ang = i * (2.0f * pi / segments);
+                const float w = random_wobble(seed);
+                // Organic multi-lobe silhouette with occasional radiating splatter fingers
+                const float lobes = 0.14f * std::sin(ang * 3.0f + ph1) + 0.09f * std::cos(ang * 5.0f + ph2);
+                const float finger = (liquid && w > 0.78f) ? (w - 0.78f) * 1.65f : 0.0f;
+                const float wobble = (0.72f + lobes + w * 0.28f + finger) * spread;
+                const float x = fan20.cs[i][0] * pool.radius_x * wobble;
+                const float z = fan20.cs[i][1] * pool.radius_z * wobble;
+                ring[i][0] = pool.center[0] + ca * x - sa * z * 0.86f;
+                ring[i][1] = pool.center[1] + ((i % 3 == 0) ? 0.0025f : 0.0f);
+                ring[i][2] = pool.center[2] + sa * x + ca * z * 0.86f;
+            }
+            pool_count += emit_fan(pools + pool_count, pool.center, ring, fan20.uv, segments, colour, pool.alpha, pool.material,
+                                   sheen, rim, true);
+            // View-dependent glossy wet specular glint on fresh liquid pools (fades out as blood dries)
+            if (remains_pool && liquid && dry < 0.85f && pool.radius_x * spread > 0.35f) {
+                float vx = cam_pos[0] - pool.center[0], vy = cam_pos[1] - pool.center[1], vz = cam_pos[2] - pool.center[2];
+                const float vl = std::sqrt(vx * vx + vy * vy + vz * vz);
+                if (vl > 1e-3f) {
+                    vx /= vl; vy /= vl; vz /= vl;
+                    float hx = vx + key_light[0], hy = vy + key_light[1], hz = vz + key_light[2];
+                    const float hl = std::sqrt(hx * hx + hy * hy + hz * hz);
+                    if (hl > 1e-3f) {
+                        const float ndh = std::max(0.0f, hy / hl);
+                        const float spec = std::pow(ndh, 14.0f) * (1.0f - dry);
+                        if (spec > 0.04f) {
+                            const float gx = pool.center[0] + (hx / hl) * pool.radius_x * spread * 0.22f;
+                            const float gz = pool.center[2] + (hz / hl) * pool.radius_z * spread * 0.22f;
+                            const float gc[3] = {gx, pool.center[1] + 0.004f, gz};
+                            const float grx = pool.radius_x * spread * 0.34f, grz = pool.radius_z * spread * 0.22f;
+                            float gring[6][3];
+                            for (unsigned i = 0; i < 6; ++i) {
+                                const float x = hexagon[i][0] * grx, z = hexagon[i][1] * grz;
+                                gring[i][0] = gc[0] + ca * x - sa * z;
+                                gring[i][1] = gc[1];
+                                gring[i][2] = gc[2] + sa * x + ca * z;
+                            }
+                            const float glint_col[3] = {
+                                std::min(1.0f, colour[0] * 1.4f + 0.45f),
+                                std::min(1.0f, colour[1] * 1.4f + 0.22f),
+                                std::min(1.0f, colour[2] * 1.4f + 0.22f)
+                            };
+                            pool_count += emit_fan(pools + pool_count, gc, gring, reinterpret_cast<const float(*)[2]>(hex_uv.data()), 6,
+                                                   glint_col, std::min(0.28f, spec * 0.34f), GoreMaterial::kGlow, 0.0f, 1.0f, false);
+                        }
+                    }
+                }
+            }
+            ++stats.gore_pools;
+        };
+        if (pools && remains) for (const auto& pool : f.gore.pools) draw_pool(pool, true);
+        if (pools && marks) for (const auto& pool : f.gore.marks) draw_pool(pool, false);
+        // Single-pass fragment evaluation (avoids running the multi-hop bounce solver twice for shadows + 3D chunks).
+        struct FragEval {
+            uint32_t idx = 0;
+            float age = 0.0f;
+            float px_r = 0.0f;
+            GoreFragmentPath path{};
+            GoreFragmentPose pose{};
+        };
+        std::vector<FragEval> visible_frags;
+        if (remains || death_spectacle) {
+            visible_frags.reserve(f.gore.fragments.size());
+            for (uint32_t fi = 0; fi < f.gore.fragments.size(); ++fi) {
+                const GoreFragment& fragment = f.gore.fragments[fi];
+                const float age = time - fragment.born;
+                if (age < 0.0f) continue;
+                const GoreFragmentPath path = gore_fragment_path(fragment);
+                if (fragment.fall && age >= path.contact) continue;
+                const GoreFragmentPose pose = gore_fragment_pose(fragment, path, age);
+                if (pose.shrink >= 0.99f) continue;
+                float vp[3];
+                mat_xform(v.view_matrix, pose.position.data(), vp);
+                if (vp[2] < near_z) continue;
+                const float oow = 1.0f / vp[2];
+                const float sx = vp[0] * oow * xs + cx, sy = vp[1] * oow * ys + cy;
+                if (!(sx > -game_w * 0.5f && sx < game_w * 1.5f && sy > -384.0f && sy < 768.0f)) continue;
+                const float px_r = fragment.radius * oow * xs;
+                if (px_r < 0.7f) continue;   // sub-pixel LOD cull
+                visible_frags.push_back({fi, age, px_r, path, pose});
+            }
+        }
+        // Contact shadows: a soft dark disc on the floor under every visible chunk (skipped for tiny <1.5px chunks).
+        if (pools && !visible_frags.empty()) for (const FragEval& fe : visible_frags) {
+            const GoreFragment& fragment = f.gore.fragments[fe.idx];
+            if (fragment.fall || fe.px_r < 1.5f) continue;
+            const float rest_y = fragment.floor_y + gore_rest_lift(fragment);
+            const float above = std::max(0.0f, fe.pose.position[1] - rest_y);
+            const float strength = std::clamp(1.0f - above / 2.5f, 0.0f, 1.0f) * (1.0f - fe.pose.shrink);
+            if (strength <= 0.02f) continue;
+            const float centre[3] = {fe.pose.position[0], fragment.floor_y + 0.03f, fe.pose.position[2]};
+            const GoreShapeDims dims = gore_shape_dims(fragment.shape);
+            const float radius = fragment.radius * std::max(dims.width, dims.length) * 1.25f * (1.0f + 0.25f * above) * (1.0f - fe.pose.shrink);
+            static constexpr float black[3] = {0.0f, 0.0f, 0.0f};
+            constexpr unsigned segments = 8;
+            float ring[segments][3];
+            for (unsigned i = 0; i < segments; ++i) {
+                ring[i][0] = centre[0] + fan8.cs[i][0] * radius; ring[i][1] = centre[1]; ring[i][2] = centre[2] + fan8.cs[i][1] * radius;
+            }
+            pool_count += emit_fan(pools + pool_count, centre, ring, fan8.uv, segments, black, 0.55f * strength, GoreMaterial::kGlow,
+                                   0.0f, 1.0f, false);
+        }
         if (pools && remains) for (const GoreDrop& drop : f.gore.drops) {
             const float landed = time - drop.born - drop.flight;
             if (landed < 0.0f || drop.fall) continue;
@@ -3509,26 +3881,37 @@ struct SceneRenderer::Impl {
             const float ux = speed > 1e-3f ? drop.velocity[0] / speed : 1.0f;
             const float uz = speed > 1e-3f ? drop.velocity[2] / speed : 0.0f;
             // Faster drops leave longer, narrower splats that lead in their direction of travel.
-            const float stretch = 1.0f + std::clamp(speed * 0.13f, 0.0f, 1.5f);
-            const float r = drop.radius * spread * 1.1f;
+            const float stretch = 1.0f + std::clamp(speed * 0.16f, 0.0f, 1.85f);
+            const float r = drop.radius * spread * 1.15f;
+            float drop_col[3] = {drop.colour[0], drop.colour[1], drop.colour[2]};
+            const bool liquid_drop = drop.material == GoreMaterial::kFlesh || drop.material == GoreMaterial::kIchor ||
+                                     drop.material == GoreMaterial::kAcid;
+            float drop_sheen = 0.0f, drop_rim = 1.0f;
+            if (liquid_drop) {
+                const float dry = gore_dryness(landed);
+                if (drop.material == GoreMaterial::kFlesh) {
+                    drop_col[0] *= 0.78f; drop_col[1] *= 0.55f; drop_col[2] *= 0.55f;
+                }
+                const float keep[3] = {0.42f, 0.55f, 0.55f}, brown[3] = {0.045f, 0.022f, 0.018f};
+                for (int k = 0; k < 3; ++k) {
+                    const float dried = drop.material == GoreMaterial::kFlesh ? drop_col[k] * keep[k] + brown[k] : drop_col[k] * 0.62f;
+                    drop_col[k] += (dried - drop_col[k]) * dry;
+                }
+                drop_sheen = 0.16f * (1.0f - dry);
+                drop_rim = 0.90f - 0.20f * dry;
+            }
             uint32_t seed = drop.seed ? drop.seed : 1u;
             float ring[7][3] = {};
             for (unsigned i = 0; i < 6; ++i) {
-                const float jitter = 0.78f + random_wobble(seed) * 0.40f;
-                const float along = (hexagon[i][0] * stretch + 0.35f * (stretch - 1.0f)) * r * jitter;
+                const float jitter = 0.76f + random_wobble(seed) * 0.44f;
+                const float along = (hexagon[i][0] * stretch + 0.38f * (stretch - 1.0f)) * r * jitter;
                 const float side = hexagon[i][1] * r * jitter / std::sqrt(stretch);
                 ring[i][0] = p[0] + ux * along - uz * side;
                 ring[i][1] = p[1] + 0.002f;
                 ring[i][2] = p[2] + uz * along + ux * side;
             }
-            std::memcpy(ring[6], ring[0], sizeof ring[0]);
-            for (unsigned i = 0; i < 6; ++i)
-                if (terrain_triangle(pools + pool_count, p.data(), ring[i], ring[i + 1],
-                                     drop.colour, 0.84f, drop.material, 0.5f, 0.5f,
-                                     0.5f + hexagon[i][0] * 0.48f, 0.5f + hexagon[i][1] * 0.48f,
-                                     0.5f + hexagon[(i + 1) % 6][0] * 0.48f,
-                                     0.5f + hexagon[(i + 1) % 6][1] * 0.48f))
-                    pool_count += 3;
+            pool_count += emit_fan(pools + pool_count, p.data(), ring, reinterpret_cast<const float(*)[2]>(hex_uv.data()), 6,
+                                   drop_col, 0.88f, drop.material, drop_sheen, drop_rim, liquid_drop);
         }
         if (pool_count) {
             bind_vb(1);
@@ -3541,12 +3924,97 @@ struct SceneRenderer::Impl {
             }
         }
 
-        // Flying blood / slime is screen-aligned for speed: a teardrop stretched along its
-        // ballistic path. Once it lands it joins the permanent splat pass above.
+        // Flying blood / slime teardrops + continuous whipping 3D arterial blood ribbons.
         uint32_t flying_first = 0;
-        Vertex* flying = (remains || death_fx) && !f.gore.drops.empty() ? dyn(static_cast<uint32_t>(f.gore.drops.size() * 6u), flying_first) : nullptr;
+        const uint32_t flying_budget = static_cast<uint32_t>(f.gore.drops.size() * 6u + f.gore.ribbons.size() * 48u);
+        Vertex* flying = (remains || death_spectacle) && flying_budget ? dyn(flying_budget, flying_first) : nullptr;
         uint32_t flying_count = 0;
         const float step = std::max(f.state.dt, 1.0f / 120.0f);
+        if (flying) for (const GoreRibbon& rib : f.gore.ribbons) {
+            const float age = time - rib.born;
+            if (age <= 0.0f || age >= rib.flight + rib.duration) continue;
+            const float t_head = std::min(age, rib.flight);
+            const float t_tail = std::max(0.0f, age - rib.duration);
+            if (t_head - t_tail < 0.012f) continue;
+            constexpr unsigned N = 9;
+            float sx[N], sy[N], soow[N], psx[N], psy[N];
+            const float g = rib.gravity > 0.0f ? rib.gravity : 20.0f;
+            const float wave_ph = static_cast<float>(rib.seed & 255u) * 0.02454f;
+            bool ok = true;
+            for (unsigned i = 0; i < N; ++i) {
+                const float u = static_cast<float>(i) / static_cast<float>(N - 1);
+                const float ti = t_tail + (t_head - t_tail) * u;
+                const float pti = std::max(0.0f, ti - step);
+                const float wobble = std::sin(u * 9.0f + wave_ph) * rib.width * 0.45f * (1.0f - u);
+                const float wpos[3] = {
+                    rib.origin[0] + rib.velocity[0] * ti + wobble,
+                    std::max(rib.floor_y, rib.origin[1] + rib.velocity[1] * ti - 0.5f * g * ti * ti),
+                    rib.origin[2] + rib.velocity[2] * ti - wobble
+                };
+                const float pwpos[3] = {
+                    rib.origin[0] + rib.velocity[0] * pti + wobble,
+                    std::max(rib.floor_y, rib.origin[1] + rib.velocity[1] * pti - 0.5f * g * pti * pti),
+                    rib.origin[2] + rib.velocity[2] * pti - wobble
+                };
+                float now_v[3], old_v[3];
+                mat_xform(v.view_matrix, wpos, now_v);
+                mat_xform(pv.view_matrix, pwpos, old_v);
+                if (now_v[2] < near_z || old_v[2] < near_z) { ok = false; break; }
+                soow[i] = 1.0f / now_v[2];
+                const float poow = 1.0f / old_v[2];
+                sx[i] = now_v[0] * soow[i] * xs + cx; sy[i] = now_v[1] * soow[i] * ys + cy;
+                psx[i] = old_v[0] * poow * pxs + pcx; psy[i] = old_v[1] * poow * pys + pcy;
+            }
+            if (!ok) continue;
+            const float fade = age > rib.flight ? std::clamp(1.0f - (age - rib.flight) / std::max(0.01f, rib.duration), 0.0f, 1.0f) : 1.0f;
+            float lx[N], ly[N], rx[N], ry[N], plx[N], ply[N], prx[N], pry[N], al[N];
+            for (unsigned i = 0; i < N; ++i) {
+                const float u = static_cast<float>(i) / static_cast<float>(N - 1);
+                const unsigned a = i > 0 ? i - 1 : 0, b = i + 1 < N ? i + 1 : N - 1;
+                float tx = sx[b] - sx[a], ty = sy[b] - sy[a];
+                const float tl = std::hypot(tx, ty);
+                if (tl > 1e-3f) { tx /= tl; ty /= tl; } else { tx = 1.0f; ty = 0.0f; }
+                const float taper = std::sin(u * pi) * (0.35f + 0.65f * u);
+                const float hw = std::max(0.45f, rib.width * taper * soow[i] * xs);
+                const float nx = -ty * hw, ny = tx * hw;
+                lx[i] = sx[i] + nx; ly[i] = sy[i] + ny;
+                rx[i] = sx[i] - nx; ry[i] = sy[i] - ny;
+                plx[i] = psx[i] + nx; ply[i] = psy[i] + ny;
+                prx[i] = psx[i] - nx; pry[i] = psy[i] - ny;
+                al[i] = (0.18f + 0.78f * std::sin(u * pi)) * fade;
+            }
+            const bool flesh_rib = rib.material == GoreMaterial::kFlesh;
+            const float head_col[3] = {
+                std::min(1.0f, rib.colour[0] * (flesh_rib ? 0.96f : 1.08f)),
+                std::min(1.0f, rib.colour[1] * (flesh_rib ? 0.42f : 0.90f)),
+                std::min(1.0f, rib.colour[2] * (flesh_rib ? 0.42f : 0.90f))
+            };
+            const float body_col[3] = {
+                rib.colour[0] * (flesh_rib ? 0.72f : 0.85f),
+                rib.colour[1] * (flesh_rib ? 0.32f : 0.65f),
+                rib.colour[2] * (flesh_rib ? 0.32f : 0.65f)
+            };
+            for (unsigned i = 0; i + 1 < N; ++i) {
+                const float* col0 = i >= N - 3 ? head_col : body_col;
+                const float* col1 = i + 1 >= N - 3 ? head_col : body_col;
+                const float u0 = static_cast<float>(i) / static_cast<float>(N - 1);
+                const float u1 = static_cast<float>(i + 1) / static_cast<float>(N - 1);
+                Vertex* q = flying + flying_count;
+                screen_vertex(q[0], lx[i],   ly[i],   soow[i],   0, 0, plx[i],   ply[i],   col0, al[i]);
+                screen_vertex(q[1], rx[i],   ry[i],   soow[i],   0, 0, prx[i],   pry[i],   col0, al[i]);
+                screen_vertex(q[2], lx[i+1], ly[i+1], soow[i+1], 0, 0, plx[i+1], ply[i+1], col1, al[i+1]);
+                screen_vertex(q[3], rx[i],   ry[i],   soow[i],   0, 0, prx[i],   pry[i],   col0, al[i]);
+                screen_vertex(q[4], rx[i+1], ry[i+1], soow[i+1], 0, 0, prx[i+1], pry[i+1], col1, al[i+1]);
+                screen_vertex(q[5], lx[i+1], ly[i+1], soow[i+1], 0, 0, plx[i+1], ply[i+1], col1, al[i+1]);
+                gore_pool_uv(rib.material, 0.25f, 0.2f + 0.6f * u0, q[0].uv);
+                gore_pool_uv(rib.material, 0.75f, 0.2f + 0.6f * u0, q[1].uv);
+                gore_pool_uv(rib.material, 0.25f, 0.2f + 0.6f * u1, q[2].uv);
+                gore_pool_uv(rib.material, 0.75f, 0.2f + 0.6f * u0, q[3].uv);
+                gore_pool_uv(rib.material, 0.75f, 0.2f + 0.6f * u1, q[4].uv);
+                gore_pool_uv(rib.material, 0.25f, 0.2f + 0.6f * u1, q[5].uv);
+                flying_count += 6;
+            }
+        }
         if (flying) for (const GoreDrop& drop : f.gore.drops) {
             const float age = time - drop.born;
             if (age < 0.0f || age >= drop.flight) continue;
@@ -3567,18 +4035,21 @@ struct SceneRenderer::Impl {
             float dx = sx - tx, dy = sy - ty;
             float len = std::hypot(dx, dy);
             if (len < 1e-3f) { dx = 0.0f; dy = -1.0f; len = 0.0f; } else { dx /= len; dy /= len; }
-            len = std::clamp(len, r * 1.05f, r * 7.0f);
-            const float nx = -dy * r * 0.8f, ny = dx * r * 0.8f;
+            len = std::clamp(len, r * 1.15f, r * 8.5f);
+            const float nx = -dy * r * 0.85f, ny = dx * r * 0.85f;
             const float offsets[6][2] = {
-                {dx * r * 0.85f, dy * r * 0.85f}, {nx, ny}, {-nx, -ny},
+                {dx * r * 0.92f, dy * r * 0.92f}, {nx, ny}, {-nx, -ny},
                 {nx, ny}, {-dx * len, -dy * len}, {-nx, -ny}};
-            const float alpha[6] = {0.92f, 0.86f, 0.86f, 0.86f, 0.22f, 0.86f};
+            const float alpha[6] = {0.96f, 0.88f, 0.88f, 0.88f, 0.24f, 0.88f};
             constexpr float tex[6][2] = {{0.5f, 0.1f}, {0.9f, 0.5f}, {0.1f, 0.5f},
                                          {0.9f, 0.5f}, {0.5f, 0.9f}, {0.1f, 0.5f}};
+            const float bright[3] = {std::min(1.0f, drop.colour[0] * 1.28f + 0.04f),
+                                     std::min(1.0f, drop.colour[1] * 1.15f),
+                                     std::min(1.0f, drop.colour[2] * 1.15f)};
             for (unsigned k = 0; k < 6; ++k) {
                 Vertex& vertex = flying[flying_count++];
                 screen_vertex(vertex, sx + offsets[k][0], sy + offsets[k][1], oow, 0, 0,
-                              psx + offsets[k][0] * pr, psy + offsets[k][1] * pr, drop.colour, alpha[k]);
+                              psx + offsets[k][0] * pr, psy + offsets[k][1] * pr, k == 0 ? bright : drop.colour, alpha[k]);
                 gore_texture_uv(drop.material, tex[k][0], tex[k][1], vertex.uv);
             }
             ++stats.gore_drops;
@@ -3595,29 +4066,47 @@ struct SceneRenderer::Impl {
             }
         }
 
-        // Chunks are solid, depth-tested and persistent. They arc ballistically, bounce, slide
-        // and roll onto a flat face, then stay put. Faces are lit from a fixed key light so the
-        // shard reads as a solid; wet materials get a small highlight.
+        // Chunks are solid, depth-tested and persistent. Screen-size LOD: close/large chunks (>= 4.2 px) use
+        // 12-vertex organic icosahedrons (20 faces); smaller/distant chunks use fast 6-vertex octahedrons (8 faces).
         static constexpr uint8_t shard_indices[] = {
+            0,11,5,  0,5,1,  0,1,7,  0,7,10,  0,10,11,
+            1,5,9,   5,11,4, 11,10,2, 10,7,6,  7,1,8,
+            3,9,4,   3,4,2,  3,2,6,   3,6,8,   3,8,9,
+            4,9,5,   2,4,11, 6,2,10,  8,6,7,   9,8,1
+        };
+        static constexpr uint8_t oct_indices[] = {
             0, 2, 3, 0, 3, 4, 0, 4, 5, 0, 5, 2,
             1, 3, 2, 1, 4, 3, 1, 5, 4, 1, 2, 5
         };
-        static constexpr float shard[6][3] = {
+        static constexpr float kPhi = 0.8506508f, kInv = 0.5257311f;
+        static constexpr float shard[12][3] = {
+            {-kInv,  kPhi,  0.0f}, { kInv,  kPhi,  0.0f}, {-kInv, -kPhi,  0.0f}, { kInv, -kPhi,  0.0f},
+            { 0.0f, -kInv,  kPhi}, { 0.0f,  kInv,  kPhi}, { 0.0f, -kInv, -kPhi}, { 0.0f,  kInv, -kPhi},
+            { kPhi,  0.0f, -kInv}, { kPhi,  0.0f,  kInv}, {-kPhi,  0.0f, -kInv}, {-kPhi,  0.0f,  kInv}
+        };
+        static constexpr float oct_verts[6][3] = {
             {-.18f,.12f,-1.f}, {.22f,-.08f,1.f}, {-1.f,0.f,-.12f},
             {-.10f,1.f,.06f}, {1.f,.15f,.18f}, {.08f,-1.f,-.04f}
         };
-        static constexpr float key_light[3] = {0.3328f, 0.8875f, 0.3189f};
+        uint32_t frag_budget = 0, frags_hi = 0, frags_lo = 0;
+        for (const FragEval& fe : visible_frags) {
+            const bool hi = fe.px_r >= 4.2f;
+            frag_budget += hi ? static_cast<uint32_t>(std::size(shard_indices)) : static_cast<uint32_t>(std::size(oct_indices));
+            if (hi) ++frags_hi; else ++frags_lo;
+        }
         uint32_t fragment_first = 0;
-        Vertex* fragments = (remains || death_fx) && !f.gore.fragments.empty() ? dyn(static_cast<uint32_t>(f.gore.fragments.size() * std::size(shard_indices)), fragment_first) : nullptr;
+        Vertex* fragments = frag_budget ? dyn(frag_budget, fragment_first) : nullptr;
         uint32_t fragment_count = 0;
-        if (fragments) for (const GoreFragment& fragment : f.gore.fragments) {
-            const float age = time - fragment.born;
-            if (age < 0.0f) continue;
-            const GoreFragmentPath path = gore_fragment_path(fragment);
-            if (fragment.fall && age >= path.contact) continue;   // gone below the world
-            const GoreFragmentPose pose = gore_fragment_pose(fragment, path, age);
-            if (!visible(pose.position.data())) continue;
-            if (pose.shrink >= 0.99f) continue;                 // ectoplasm has dissolved
+        if (fragments) for (const FragEval& fe : visible_frags) {
+            const GoreFragment& fragment = f.gore.fragments[fe.idx];
+            const float age = fe.age;
+            const GoreFragmentPath& path = fe.path;
+            const GoreFragmentPose& pose = fe.pose;
+            const bool hi_lod = fe.px_r >= 4.2f;
+            const unsigned nverts = hi_lod ? 12u : 6u;
+            const uint8_t* indices = hi_lod ? shard_indices : oct_indices;
+            const unsigned nfaces = hi_lod ? 20u : 8u;
+            const auto* base_v = hi_lod ? shard : oct_verts;
             // a resting chunk can still be settling its splat or dissolving: sample the previous pose then too
             const bool still = pose.resting && pose.shrink <= 0.0f && age - path.contact > 0.4f;
             const GoreFragmentPose prev = still ? pose : gore_fragment_pose(fragment, path, std::max(0.0f, age - step));
@@ -3625,16 +4114,28 @@ struct SceneRenderer::Impl {
             gore_rotation_matrix(pose.rotation, m);
             if (pose.resting) std::memcpy(pm, m, sizeof m); else gore_rotation_matrix(prev.rotation, pm);
             const GoreShapeDims dims = gore_shape_dims(fragment.shape);
-            float corners[6][3], previous[6][3];
+            float corners[12][3], previous[12][3];
             uint32_t corner_seed = fragment.seed ? fragment.seed : 1u;
-            for (unsigned i = 0; i < std::size(shard); ++i) {
-                const float jitter = 0.72f + random_wobble(corner_seed) * 0.36f;
+            for (unsigned i = 0; i < nverts; ++i) {
+                const float jitter = 0.70f + random_wobble(corner_seed) * 0.48f;
                 const float radius = fragment.radius * jitter;
-                float local[3] = {shard[i][0] * radius * dims.width, shard[i][1] * radius * dims.height,
-                                  shard[i][2] * radius * dims.length};
-                if (fragment.shape == 3 && i == 2) local[0] *= 1.55f;
+                float local[3] = {base_v[i][0] * radius * dims.width, base_v[i][1] * radius * dims.height,
+                                  base_v[i][2] * radius * dims.length};
+                if (hi_lod) {
+                    if (fragment.shape == 1) {
+                        const float znorm = shard[i][2] / kPhi;
+                        local[1] += (1.0f - znorm * znorm) * radius * 0.42f;
+                        if (std::fabs(znorm) > 0.7f) { local[0] *= 1.35f; local[1] *= 1.25f; }
+                    } else if (fragment.shape == 3) {
+                        if (i & 1u) local[2] *= 1.25f;
+                    } else if (fragment.shape == 4) {
+                        for (int a = 0; a < 3; ++a) local[a] = shard[i][a] * fragment.radius * (0.85f + 0.18f * (jitter - 0.70f)) *
+                                                                (a == 0 ? dims.width : a == 1 ? dims.height : dims.length);
+                    } else if (fragment.shape == 6) {
+                        if ((i % 3u) == 0u) { local[0] *= 1.18f; local[1] *= 1.14f; }
+                    }
+                }
                 for (int axis = 0; axis < 3; ++axis) {
-                    // wet chunks squash flat on landing (world vertical), ectoplasm shrinks away and drifts up
                     const float size = 1.0f - pose.shrink, psize = 1.0f - prev.shrink;
                     const float flat = axis == 1 ? 1.0f - pose.flatten : 1.0f, pflat = axis == 1 ? 1.0f - prev.flatten : 1.0f;
                     const float lift = axis == 1 ? pose.rise - fragment.radius * dims.height * 0.82f * pose.flatten : 0.0f;
@@ -3650,44 +4151,40 @@ struct SceneRenderer::Impl {
                              fragment.material == GoreMaterial::kIce;
             bool complete = true;
             const uint32_t fragment_start = fragment_count;
-            for (unsigned face = 0; face < std::size(shard_indices) / 3 && complete; ++face) {
-                const float* a = corners[shard_indices[face * 3]];
-                const float* b = corners[shard_indices[face * 3 + 1]];
-                const float* c = corners[shard_indices[face * 3 + 2]];
+            for (unsigned face = 0; face < nfaces && complete; ++face) {
+                const float* a = corners[indices[face * 3]];
+                const float* b = corners[indices[face * 3 + 1]];
+                const float* c = corners[indices[face * 3 + 2]];
                 float n[3] = {(b[1]-a[1])*(c[2]-a[2]) - (b[2]-a[2])*(c[1]-a[1]),
                               (b[2]-a[2])*(c[0]-a[0]) - (b[0]-a[0])*(c[2]-a[2]),
                               (b[0]-a[0])*(c[1]-a[1]) - (b[1]-a[1])*(c[0]-a[0])};
-                // Orient away from the chunk centre; the shard is star-shaped about it.
                 const float out_dir = (a[0]+b[0]+c[0]-3*pose.position[0])*n[0] +
                                       (a[1]+b[1]+c[1]-3*pose.position[1])*n[1] +
                                       (a[2]+b[2]+c[2]-3*pose.position[2])*n[2];
                 const float length = std::sqrt(n[0]*n[0] + n[1]*n[1] + n[2]*n[2]);
                 const float sign = (out_dir < 0.0f ? -1.0f : 1.0f) / std::max(length, 1e-12f);
                 const float lambert = std::max(0.0f, (n[0]*key_light[0] + n[1]*key_light[1] + n[2]*key_light[2]) * sign);
-                const float variation = 0.92f + static_cast<float>((face * 11u + fragment.seed) % 17u) / 17.0f * 0.14f;
-                const float shade = (0.40f + 0.72f * lambert) * variation;
-                // wet chunks glisten when fresh; meat and slime dry duller and a little darker (ice keeps its shine)
+                const float variation = 0.88f + static_cast<float>((face * 11u + fragment.seed) % 17u) / 17.0f * 0.20f;
+                const float shade = (0.34f + 0.68f * lambert) * variation;
                 const bool drying = wet && fragment.material != GoreMaterial::kIce && fragment.material != GoreMaterial::kEctoplasm;
                 const float dry = drying ? gore_dryness(age) : 0.0f;
-                const float spec = wet ? (0.42f - 0.34f * dry) * std::pow(lambert, 10.0f) : 0.0f;
+                const float spec = wet ? (0.22f - 0.17f * dry) * std::pow(lambert, 16.0f) : 0.0f;
                 float colour[3];
                 for (int k = 0; k < 3; ++k) colour[k] = std::min(1.0f, fragment.colour[k] * shade * (1.0f - 0.22f * dry) + spec);
-                // the killing element shows on the remains: fire-killed chunks glow like embers and cool to black in
-                // about 2.5 s; lightning-killed chunks crackle with blue-white flickers for the first second
-                if (fragment.element == 1 && age < 2.5f) {
-                    const float heat = (1.0f - age / 2.5f) * (1.0f - age / 2.5f);
-                    const float flicker = 0.75f + 0.25f * std::sin(time * 13.0f + static_cast<float>(fragment.seed & 255u));
-                    const float ember[3] = {1.0f, 0.36f, 0.06f};
-                    for (int k = 0; k < 3; ++k) colour[k] = std::min(1.0f, colour[k] + ember[k] * heat * flicker * (0.55f + 0.45f * (1.0f - lambert)));
-                } else if (fragment.element == 2 && age < 1.1f) {
-                    const uint32_t tick = static_cast<uint32_t>(time * 30.0f) * 2654435761u ^ fragment.seed * 40503u ^ face * 97u;
-                    if (((tick >> 13) & 7u) < 2u) {
-                        const float arc[3] = {0.60f, 0.72f, 1.0f};
-                        for (int k = 0; k < 3; ++k) colour[k] = std::min(1.0f, colour[k] + arc[k] * (1.0f - age / 1.1f));
+                if (fragment.element == 1 && age < 3.0f) {
+                    const float heat = (1.0f - age / 3.0f) * (1.0f - age / 3.0f);
+                    const float flicker = 0.78f + 0.22f * std::sin(time * 15.0f + static_cast<float>(fragment.seed & 255u));
+                    const float ember[3] = {1.0f, 0.44f, 0.08f};
+                    for (int k = 0; k < 3; ++k) colour[k] = std::min(1.0f, colour[k] + ember[k] * heat * flicker * (0.65f + 0.45f * (1.0f - lambert)));
+                } else if (fragment.element == 2 && age < 1.4f) {
+                    const uint32_t tick = static_cast<uint32_t>(time * 32.0f) * 2654435761u ^ fragment.seed * 40503u ^ face * 97u;
+                    if (((tick >> 13) & 7u) < 3u) {
+                        const float arc[3] = {0.65f, 0.80f, 1.0f};
+                        for (int k = 0; k < 3; ++k) colour[k] = std::min(1.0f, colour[k] + arc[k] * (1.0f - age / 1.4f));
                     }
                 }
                 for (unsigned corner = 0; corner < 3; ++corner) {
-                    const uint8_t index = shard_indices[face * 3 + corner];
+                    const uint8_t index = indices[face * 3 + corner];
                     if (!project(corners[index], previous[index], fragments[fragment_count], colour, 1.0f)) {
                         complete = false;
                         break;
@@ -3708,6 +4205,15 @@ struct SceneRenderer::Impl {
             cb.flags = F_SCREEN | F_AFFINE;
             if (submit(ds, cb, &gore_tex, nullptr, false, fog_on))
                 cmd->DrawInstanced(fragment_count, 1, fragment_first, 0);
+        }
+        if (gore_perf) {
+            static uint32_t perf_n = 0;
+            if ((++perf_n % 30u) == 0u && (pool_count || flying_count || fragment_count)) {
+                const auto us = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - gore_t0).count();
+                std::fprintf(stderr, "GORE PERF: %lld us | pools %zu | drops %zu | ribbons %zu | frags %u/%u (hi/lo) | verts %u\n",
+                             static_cast<long long>(us), f.gore.pools.size(), f.gore.drops.size(), f.gore.ribbons.size(),
+                             frags_hi, frags_lo, pool_count + flying_count + fragment_count);
+            }
         }
 
         uint32_t burst_first = 0;
@@ -3842,7 +4348,7 @@ struct SceneRenderer::Impl {
             }
         };
         if (bursts) {
-            if (remains || death_fx) for (const auto& burst : f.gore.bursts) draw_burst(burst);
+            if (remains || death_spectacle) for (const auto& burst : f.gore.bursts) draw_burst(burst);
             for (const auto& burst : f.gore.impacts) draw_burst(burst);
             if (opt.enhancements & kProjectileFeedback) for (const CombatAccent& cue : f.gore.combat) {
                 const float* p = cue.position;
@@ -4022,7 +4528,8 @@ struct SceneRenderer::Impl {
         check(cmd->Reset(fx->alloc.get(), nullptr), "list Reset");
         reset_graphics_bindings();
         draw_count = 0; vb_dyn_used = 0; bound_vb = -1; refraction_copy_at = ~0u; soft_depth_dirty = true;
-        displaced_budget = 48;
+        displaced_budget = opt.geometry_detail >= 3 ? 160 : 48;
+        pn_budget = opt.geometry_detail >= 3 ? 160 : 0;
         mask_draws.clear();
         const uint32_t textures_before = stats.textures, lm_before = stats.lightmaps, miss_before = stats.textures_missing, meshes_before = stats.meshes;
         stats = RenderStats{};
@@ -4052,6 +4559,7 @@ struct SceneRenderer::Impl {
         const ViewState& pv = prev ? prev->view : f.view;
         const FrameState& st = f.state;
         fluid_frame_begin(ram, f, v, sky_realm_of(ram, f));
+        world_sound_scan(ram, f);                               // sound sources of the world (scene_world_sound.inl)
         slime_frame_begin(ram, f, v);                           // living slimes (scene_slime.inl)
         const bool fog_on = opt.fog && st.fog_on;
 
@@ -4087,6 +4595,18 @@ struct SceneRenderer::Impl {
             std::copy_n(rows[2], 4, fc.world_z);
         }
         gore_stains.begin(f.gore.epoch, opt.gore_level != 0, f.state.game_time);
+        const int wx_realm = sky_realm_of(ram, f);
+        const int wx_level_idx = static_cast<int>(ram.u32(0x8021CBE8u) & 255u);
+        const bool wx_play = relight::lit_as_play(st.game_state);
+        cur_weather = wx_play ? weather::profile_for(wx_realm, wx_level_idx, weather_level) : weather::Profile{};
+        character_update_wear(ram, f);
+        static const bool wx_lt_test = std::getenv("GDL_SCENE_WEATHER_LIGHTNING_TEST") != nullptr;
+        cur_lightning = wx_play && weather_level > 0
+            ? (wx_lt_test ? std::max(cur_weather.lightning, 0.85f) : weather::lightning_pulse(st.game_time, cur_weather.lightning))
+            : 0.0f;
+        weather::publish_live(cur_weather.kind, cur_weather.intensity, cur_lightning);
+        death_fx.update(ram, f, f.state.game_time + fxr.test_dt * static_cast<float>(fxr.frame + 1u), !opt.exact565 && opt.three_d);
+        teleport_fx.update(f, f.state.game_time + fxr.test_dt * static_cast<float>(fxr.frame + 1u), !opt.exact565 && opt.three_d);
         fx_begin_frame(ram, f, v);
         gather_summon_targets(f, v, effects);
         ssp_scan(ram, f, v, fc);                                // living slime spawners (scene_slime_spawner.inl)
@@ -4109,10 +4629,20 @@ struct SceneRenderer::Impl {
         if (weathering_level && !opt.exact565) {      // surface weathering (scene_weathering.h): realm amounts; the layer needs world "up"
             weathering_state.begin_frame(ram.u32(0x8021CBE8u));
             weathering::fill_frame(fc.weather, weathering_level, weathering::realm_override(sky_realm_of(ram, f)), static_cast<int>(ram.u32(0x8021CBE8u) & 255u));
+            if (cur_weather.wetness_boost > 0.0f) {
+                fc.weather[0][1] = std::min(1.0f, fc.weather[0][1] + cur_weather.wetness_boost);
+                fc.weather[0][2] = std::min(1.0f, fc.weather[0][2] + cur_weather.wetness_boost * 0.72f);
+            }
+            if (cur_weather.snow_drift > 0.0f)
+                fc.weather[1][1] = std::min(1.0f, fc.weather[1][1] + cur_weather.snow_drift * 0.25f);
             float rows[3][4];
             rows_from(v.cam_matrix, rows);
             std::copy_n(rows[0], 4, fc.world_x); std::copy_n(rows[1], 4, fc.world_y); std::copy_n(rows[2], 4, fc.world_z);
         }
+        fc.dyn_wx[0] = cur_weather.rain_ripples; fc.dyn_wx[1] = cur_weather.wall_rivulets;
+        fc.dyn_wx[2] = cur_weather.wetness_boost; fc.dyn_wx[3] = cur_lightning;
+        fc.dyn_wx2[0] = static_cast<float>(cur_weather.kind); fc.dyn_wx2[1] = cur_weather.snow_drift;
+        fc.dyn_wx2[2] = cur_weather.sand_veil; fc.dyn_wx2[3] = cur_weather.intensity;
         fc.bloom[3] = rt_frame ? delit_lm_blend : 0.0f;   // de-lit albedo: light-mapped share of the ray-traced light (PSRT)
         {   // lighting mood (scene_relight.h): the realm's baked-light curve, actor guard and fog level; without ray tracing the
             // effect lights of the frame are added unshadowed in the pixel shader
@@ -4215,6 +4745,65 @@ struct SceneRenderer::Impl {
         // ---- pass setup
         ID3D12DescriptorHeap* heaps[] = {srv_heap.get()};
         cmd->SetDescriptorHeaps(1, heaps);
+        ripple_srv_active = kSrvWhite;
+        if (ripples && wx_play) {
+            RippleFrame rf{};
+            const uint32_t lvl_id = ram.u32(0x8021CBE8u);
+            const float dt = prev ? std::clamp(st.game_time - prev->state.game_time, 0.0f, 0.05f) : (1.0f / 60.0f);
+            rf.reset = (lvl_id != ripple_last_level) || (ripple_last_time >= 0.0f && (st.game_time < ripple_last_time - 0.5f || st.game_time - ripple_last_time > 1.5f));
+            ripple_last_level = lvl_id; ripple_last_time = st.game_time;
+            rf.dt = dt; rf.time = st.game_time; rf.rain_rate = cur_weather.rain_ripples;
+            // Focus on live players' centroid (or camera target)
+            float fx_sum = 0.0f, fz_sum = 0.0f; unsigned fn = 0;
+            auto add_stamp = [&](float x, float z, float rad, float wave, float trail, float wake) {
+                if (rf.stamp_count >= 32u) return;
+                rf.stamps[rf.stamp_count++] = RippleStamp{x, z, rad, wave, trail, wake, 0.0f, 0.0f};
+            };
+            for (unsigned p = 0; p < 4; ++p) {
+                const uint32_t pl = 0x8021E3F0u + p * 0x964u;
+                if (!ram.ok(pl, 0xCCu) || ram.u32(pl + 0xC8u) != 1) continue;
+                const float px = ram.f32(pl + 0x34u), pz = ram.f32(pl + 0x3Cu);
+                if (!std::isfinite(px) || !std::isfinite(pz)) continue;
+                fx_sum += px; fz_sum += pz; ++fn;
+                add_stamp(px, pz, 1.35f, 0.85f, 0.95f, 0.72f);
+                // On cold/first frame, seed 3 trailing boot steps behind hero's facing so snow/sand/mud tracks & wakes read naturally right away
+                if (rf.reset) {
+                    const float ang = ram.f32(pl + 0x44u);
+                    const float bx = -std::sin(ang), bz = -std::cos(ang);
+                    if (std::isfinite(bx) && std::isfinite(bz)) {
+                        for (int s = 1; s <= 3; ++s) {
+                            const float side = (s & 1) ? 0.28f : -0.28f;
+                            add_stamp(px + bx * (s * 1.15f) - bz * side, pz + bz * (s * 1.15f) + bx * side,
+                                      0.85f, 0.40f / s, 0.85f - 0.14f * s, 0.35f / s);
+                        }
+                    }
+                }
+            }
+            if (fn > 0) { rf.focus_x = fx_sum / fn; rf.focus_z = fz_sum / fn; }
+            else { rf.focus_x = f.camera.target[0]; rf.focus_z = f.camera.target[2]; }
+            // Stamp active creatures & bosses too
+            if (ram.ok(0x8021CD28u)) {
+                const uint32_t cnt = std::min<uint32_t>(ram.u32(0x8021CD28u), 48u);
+                for (unsigned i = 0; i < cnt && rf.stamp_count < 28u; ++i) {
+                    const uint32_t cr = 0x80220BB0u + i * 0x368u;
+                    if (!ram.ok(cr, 0xA0u) || !ram.u32(cr + 0x9Cu)) continue;
+                    const float cx = ram.f32(cr + 0x34u), cz = ram.f32(cr + 0x3Cu);
+                    if (!std::isfinite(cx) || !std::isfinite(cz)) continue;
+                    const float dx = cx - rf.focus_x, dz = cz - rf.focus_z;
+                    if (dx * dx + dz * dz > 22.0f * 22.0f) continue;
+                    add_stamp(cx, cz, 1.15f, 0.65f, 0.80f, 0.55f);
+                }
+            }
+            // Stamp landing bursts / blasts / gore impacts
+            for (const GoreBurst& b : f.gore.bursts) {
+                if (st.game_time - b.born >= 0.0f && st.game_time - b.born < 0.25f)
+                    add_stamp(b.origin[0], b.origin[2], 2.2f, 1.1f, 0.9f, 0.95f);
+            }
+            ripples->execute(cmd.get(), ctx_index, rf);
+            ripples->fill_frame(fc.ripple_grid, true);
+            ripple_srv_active = ripples->current_srv();
+            std::memcpy(fx->cb_frame_p, &fc, sizeof fc);
+        }
         set_graphics_root_signature(root.get());
         cmd->SetGraphicsRootConstantBufferView(1, fx->cb_frame->GetGPUVirtualAddress());
         set_graphics_root_descriptor_table(4, kSrvDst);
@@ -4486,10 +5075,11 @@ struct SceneRenderer::Impl {
                 if (o_src.deferred && !rt_only && (rt_frame ? k >= rt_split : k >= prop_split || prop_split == f.draw_order.size())) draw_sprites(o_src.sort_key);
                 if (!rt_only) ++stats.objects;
                 if (!rt_only && hub_hide_on && realm_hub::hub_hidden_object(o_src.obj_id)) continue;   // GDL_HUB_HIDE diagnostic (the hub's rune wheel draws by default)
+                if (!rt_only && o_src.deferred) if (const Mesh* gs = geo.get(ram, o_src); gs && sky_skips_object(o_src, *gs)) continue;   // the Sky Dominion's arcade cloud bowl seen from a raised camera (scene_sky.inl, GDL_SCENE_SKY_BOWL)
                 const uint64_t misses0 = geo.misses;
                 const auto g0 = misses0 ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point();
                 const Mesh* g = geo.get(ram, o_src);
-                if (g && o_src.limb_piece) { g = limb_mesh(*g, o_src.lodrec, o_src.limb_piece); if (!g) continue; }
+                if (g && o_src.limb_piece) { g = limb_mesh(*g, o_src.lodrec, o_src.limb_piece, o_src.limb_mat); if (!g) continue; }
                 if (g && !rt_only && pfx_hides(o_src, *g)) continue;   // an effect pickup's arcade effect: drawn by pfx_draw instead
                 // 3D pickup model in place of the item's card (scene_props.h)
                 bool prop_hide = false;
@@ -4663,7 +5253,11 @@ struct SceneRenderer::Impl {
                     }
                 }
                 std::array<SurfaceStain, 8> stains{};
-                if (opt.gore_level && ds.zwrite && !rt_only) {
+                // Surface stains go on the level and its props only (2026-12-05). On characters the bead pattern of every
+                // nearby kill stacked up: heroes ended up mottled all over and a crowd of enemies (and their dismembered
+                // pieces, kept as non-body surfaces with no fade) turned near black under dark fluids such as zombie blood.
+                // Characters show blood through the hit spray, drops and pools instead.
+                if (opt.gore_level && ds.zwrite && !rt_only && !o.limb_piece && o.node < 0xC0000000u) {
                     bool body = false;
                     uint32_t node = o.node;
                     for (unsigned depth = 0; node && depth < 24; ++depth) {
@@ -4673,7 +5267,7 @@ struct SceneRenderer::Impl {
                         if (!ram.ok(node, 0x1Cu)) break;
                         node = depth == 0 ? o.parent : ram.u32(node + 0x18u);
                     }
-                    stains = gore_stains.sample(o, f.gore, st.game_time, body);
+                    if (!body) stains = gore_stains.sample(o, f.gore, st.game_time, false);
                 }
                 DrawCB object_cb{};
                 for (unsigned s = 0; s < stains.size(); ++s) {
@@ -4692,6 +5286,7 @@ struct SceneRenderer::Impl {
                 if (!rt_only) ssp_object(ram, o, gm, object_cb, summon != nullptr);   // living slime spawners (scene_slime_spawner.inl)
                 if (ooze && slime_level) slime_pool_object(o, gm, object_cb);         // acid trap pool: wet goo surface (scene_slime.inl)
                 object_cb.rtpad[0] |= character_flags(ram, o, *g, ds, gm.shade);   // character shading (scene_character.inl)
+                if (object_cb.rtpad[0] & kCharFlag) object_cb.spfx[3] = character_pack_wear(ram, o);
                 rows_from(o.model_view, object_cb.mv);
                 rows_from(*pm, object_cb.pmv);
                 object_cb.tint[0] = object_cb.tint[1] = object_cb.tint[2] = 1.0f; object_cb.tint[3] = static_cast<float>(o.bright);
@@ -4727,6 +5322,7 @@ struct SceneRenderer::Impl {
                         }
                     }
                     const Tex* t0 = tid != kNoTexture ? &frame_texture : nullptr;
+                    const std::pair<TextureFinish, bool> fin_tid = finish_for(ram, tid);   // one lookup per batch (tid is final here)
                     const bool authored_lightmap = b.lightmap >= 0 && static_cast<size_t>(b.lightmap) < g->lightmaps.size();
                     const Tex* t1 = (opt.lightmaps && authored_lightmap) ? &lightmap(ram, g->lightmaps[b.lightmap]) : nullptr;
                     DrawCB cb = object_cb;
@@ -4759,7 +5355,14 @@ struct SceneRenderer::Impl {
                         }
                     }
                     if (preserve_outline) cb.flags |= F_DEATH_CUTOUT;
-                    cb.shademode = gm.shade;
+                    // Single-texture environment mapping (o.tex_sel == -3: CHROMESILVER / CHROMEGOLD invulnerability, silver/gold keys):
+                    // C path calls MBXformVertsLitEnv (core_draw_obj.c:119); mesh path remaps types 2/3 -> 0xF and 0xA -> 0xE (mb_draw_obj.c:201).
+                    const bool env_tex0 = o.tex_sel == -3 && o.tex_override && tid == o.tex_override && t0 && t0->valid &&
+                                          !(cb.flags & F_ALPHA_MASK1) &&
+                                          ((g->path == kPathC && (o.lod_flags & 2u) && !(o.lod_flags & 0x14u)) ||
+                                           (g->path == kPathMesh && (g->mesh_type == 2 || g->mesh_type == 3 || g->mesh_type == 0xA || g->mesh_type == 0xE || g->mesh_type == 0xF)));
+                    if (env_tex0) cb.flags |= F_ENV1;
+                    cb.shademode = (g->path == kPathMesh && o.tex_sel == -3 && (g->mesh_type == 2 || g->mesh_type == 3)) ? 0u : gm.shade;
                     cb.uvx[0] = cb.uvx[1] = 1.0f;
                     if (opt.uv_anim && (o.flags & 0x10000000)) {
                         // node UV animation (MBDrawMeshObject 0x800B55C4): entry = scale u, offset u, scale v, offset v
@@ -4776,7 +5379,7 @@ struct SceneRenderer::Impl {
                     // depth bias (node +0xC): grDepthBiasLevel(bias * 32 / z) with z of the node origin
                     if (opt.depth_bias && o.bias) cb.zbias = o.bias * 32.0f / std::max(o.model_view[11], fc.screen[2]);
                     cb.rtclass = backdrop ? 0u : (t1 && t1->valid) ? 1u : ((gm.shade == 1 || gm.shade == 3) ? 2u : 3u);
-                    if (cb.rtclass == 1u) cb.rtpad[0] &= 0x00FFFFFFu;            // light-mapped batches are never character skin
+                    if (cb.rtclass == 1u || tid != b.tex) cb.rtpad[0] &= 0x00FFFFFFu;   // light-mapped and texture-overridden batches are never character skin
                     const uint32_t char_srv = (cb.rtpad[0] & kCharFlag) && t0 && t0->valid ? character_class_map(*t0, cb) : 0u;   // scene_character.inl
                     const SurfaceDraw material_draw{ds.blend_src, ds.blend_dst, ds.zwrite, ds.c0[3], gm.shade};
                     SurfaceDraw material_input = material_draw;
@@ -4788,7 +5391,7 @@ struct SceneRenderer::Impl {
                         material = material_profile_for(SurfaceMaterial{MaterialClass::kSmoke}, opt.material_model != 0);
                     if ((opt.material_model || opt.transparent_surfaces) && !ds.zwrite &&
                         (material.cls == MaterialClass::kWater || material.cls == MaterialClass::kGlass) &&
-                        finish_for(ram, tid).first == TextureFinish::Vapour)
+                        fin_tid.first == TextureFinish::Vapour)
                         material = material_profile_for(SurfaceMaterial{MaterialClass::kTransparentSurface}, opt.material_model != 0);
                     if (opt.transparent_surfaces && !ds.zwrite &&
                         (material.cls == MaterialClass::kWater || material.cls == MaterialClass::kGlass)) {
@@ -4797,7 +5400,7 @@ struct SceneRenderer::Impl {
                         // glass / water texture name, or light-mapped world water. Everything else keeps the arcade blend
                         // (the temple's light shafts used to be replaced by a darkened copy of what lies behind them).
                         const bool pack_class = t0 && t0->mat_srv && t0->mat.cls == static_cast<uint32_t>(material.cls);
-                        const bool named = material.cls == MaterialClass::kWater ? finish_for(ram, tid).first == TextureFinish::Liquid
+                        const bool named = material.cls == MaterialClass::kWater ? fin_tid.first == TextureFinish::Liquid
                                                                                  : named_glass(ram, tid);
                         const bool map_water = material.cls == MaterialClass::kWater && g->mesh_type == 7 && t1 && t1->valid &&
                                                !(t0 && t0->mat_srv);
@@ -4806,13 +5409,13 @@ struct SceneRenderer::Impl {
                     }
                     if (opt.material_model && opt.pbr_texture_detail != 2 && ds.zwrite &&
                         material.cls != MaterialClass::kEmissiveEffect && material.cls != MaterialClass::kSmoke &&
-                        finish_for(ram, tid).first == TextureFinish::Metal) {
+                        fin_tid.first == TextureFinish::Metal) {
                         // named metal (armour, steel, chainmail) is the only metal the PBR model knows
                         material.cls = MaterialClass::kReflectiveMetal;
                         material.metallic = 0.72f; material.roughness = 0.38f;
                     }
                     if (opt.pbr_texture_detail == 2 && ds.zwrite) {
-                        const auto finish = finish_for(ram, tid).first;
+                        const auto finish = fin_tid.first;
                         cb.rtpad[2] |= static_cast<uint32_t>(finish) << 1;
                         if (finish != TextureFinish::Painted && finish != TextureFinish::Liquid && finish != TextureFinish::Vapour &&
                             material.cls != MaterialClass::kEmissiveEffect && material.cls != MaterialClass::kSmoke) {
@@ -4829,14 +5432,16 @@ struct SceneRenderer::Impl {
                     // card around each Spire / Docks lamp, pulsing with the beacon. Emissive; the G-buffer is alpha-tested
                     // (F_GLOW_CARD, pso()): opaque texels are self-lit art, the surface seen through the rest keeps its own lighting.
                     // Its light reaches the scene as a dynamic light (gather_dynamic_lights, luminous names).
+                    const bool beacon_card = !opt.exact565 && named_beacon(ram, tid);
                     bool glow_card = false;
-                    if (!opt.exact565 && t0 && t0->valid && !t0->opaque && material.cls != MaterialClass::kEmissiveEffect &&
-                        material.cls != MaterialClass::kSmoke && finish_for(ram, tid).second &&
-                        finish_for(ram, tid).first != TextureFinish::Vapour &&      // light shafts (LIGHTRAY) keep the soft-shaft path
-                        fx_kind_of(ram, tid) == 0) {      // fire, lava and spell art keep their measured look (GPU flames stand in)
+                    if (beacon_card || (!opt.exact565 && t0 && t0->valid && !t0->opaque && material.cls != MaterialClass::kEmissiveEffect &&
+                        material.cls != MaterialClass::kSmoke && fin_tid.second &&
+                        fin_tid.first != TextureFinish::Vapour &&      // light shafts (LIGHTRAY) keep the soft-shaft path
+                        fx_kind_of(ram, tid) == 0)) {      // fire, lava and spell art keep their measured look (GPU flames stand in)
                         material = material_profile_for(SurfaceMaterial{MaterialClass::kEmissiveEffect}, opt.material_model != 0);
                         material.emission = std::clamp(static_cast<float>(o.bright) / 255.0f + 0.5f, 0.5f, 2.0f);
                         glow_card = true;
+                        if (beacon_card) { cb.uvs[0] = 2.0f / 256.0f; cb.uvs[1] = 1.0f / 256.0f; }
                     }
                     if (water_level && !ds.zwrite && t0 && t0->valid && (fluid_hash::is_water(t0->content_hash) || fluid_named_water(ram, tid)) &&
                         material.cls != MaterialClass::kWater && material.cls != MaterialClass::kEmissiveEffect && material.cls != MaterialClass::kSmoke)
@@ -4846,7 +5451,7 @@ struct SceneRenderer::Impl {
                     // liquid: its near-mirror roughness map made brick and carpet glossy. Named liquids and panes (frozen pools) keep it.
                     const bool pack_liquid_on_opaque = t0 && t0->mat_srv && ds.zwrite &&
                         (t0->mat.cls == static_cast<uint32_t>(MaterialClass::kWater) || t0->mat.cls == static_cast<uint32_t>(MaterialClass::kGlass)) &&
-                        finish_for(ram, tid).first != TextureFinish::Liquid && !named_glass(ram, tid);
+                        fin_tid.first != TextureFinish::Liquid && !named_glass(ram, tid);
                     if (maps_on && opt.material_model && t0 && t0->valid && t0->mat_srv && !pack_liquid_on_opaque) {
                         // authored material maps (material_pack.h): constants for the shader, class override, and the
                         // mean roughness / metallic / emission that the per-draw ray-tracing records carry
@@ -4877,7 +5482,7 @@ struct SceneRenderer::Impl {
                     }
                     // de-lit albedo (scene_delit.inl): the ray tracing lights this surface, so it is drawn (and traced) with its
                     // texture minus the painted light. The draw's pixel shader, its G-buffer albedo and its ray-tracing record follow.
-                    if (t0 && t0->delit_srv && delit_use(*t0, material, ds, cb.rtclass, finish_for(ram, tid))) {
+                    if (t0 && t0->delit_srv && delit_use(*t0, material, ds, cb.rtclass, fin_tid)) {
                         frame_texture.srv = frame_texture.delit_srv;
                         ++stats.delit_draws;
                     }
@@ -4890,7 +5495,7 @@ struct SceneRenderer::Impl {
                         if (cb.matmap[0] > 0.5f && (static_cast<uint32_t>(cb.matmap[0]) & 4u) && cb.matmap[3] >= 0.008f && relief_profile(t0->mat.profile)) {
                             authored = true;
                             depth = cb.matmap[3] * (relief_level > 1 ? 0.62f : 0.45f);
-                        } else if (cb.rtclass == 1u && finish_for(ram, tid).first == TextureFinish::Stone) {
+                        } else if (cb.rtclass == 1u && fin_tid.first == TextureFinish::Stone) {
                             depth = relief_level > 1 ? 0.022f : 0.016f;       // derived height: the stone textures only
                         }
                         if (depth > 0.0f) {
@@ -4903,9 +5508,11 @@ struct SceneRenderer::Impl {
                             // the finer half of the relief
                             if (relief_level > 1 && authored && ds.zwrite && displaced_budget > 0) {
                                 const float z = o.model_view[2] * b.center[0] + o.model_view[5] * b.center[1] + o.model_view[8] * b.center[2] + o.model_view[11];
-                                if (z > 1.0f && z < 80.0f && b.triangles >= 2 && b.triangles <= 4000) {
-                                    packed |= 256u | (10u << 9);
-                                    cb.relief[1] = depth * 0.55f;
+                                const float max_z = opt.geometry_detail >= 3 ? 115.0f : 80.0f;
+                                if (z > 1.0f && z < max_z && b.triangles >= 2 && b.triangles <= 4000) {
+                                    const uint32_t max_f = opt.geometry_detail >= 3 ? 14u : 10u;
+                                    packed |= 256u | (max_f << 9) | (opt.geometry_detail >= 3 ? 8192u : 0u);
+                                    cb.relief[1] = depth * (opt.geometry_detail >= 3 ? 0.58f : 0.55f);
                                     --displaced_budget;
                                     displace_this = true;
                                 }
@@ -4920,7 +5527,7 @@ struct SceneRenderer::Impl {
                         // surface weathering (scene_weathering.h mark_draw): the light-mapped world only; liquids, luminous, see-through,
                         // scrolling and animated surfaces never (rtpad[2] bits 9..11; particle.xyz = how far the piece has slid)
                         weathering::DrawInfo wi;
-                        wi.mesh_type = g->mesh_type; wi.rtclass = cb.rtclass; wi.cls = material.cls; wi.finish = finish_for(ram, tid).first;
+                        wi.mesh_type = g->mesh_type; wi.rtclass = cb.rtclass; wi.cls = material.cls; wi.finish = fin_tid.first;
                         wi.pack_profile = (cb.matmap[0] > 0.5f || t0->mat_srv) ? t0->mat.profile : 0u;
                         wi.texture_opaque = t0->opaque && !t0->cutout; wi.zwrite = ds.zwrite;
                         wi.plain = !backdrop && !(cb.flags & (F_SCREEN | F_PARTICLE | F_EXACT | F_HOST_GLOW | F_WATER | F_SOFT | F_ALPHA_MASK1)) && tid == b.tex;
@@ -4929,7 +5536,7 @@ struct SceneRenderer::Impl {
                         wi.liquid = fluid_k != 0u || (cb.rtpad[2] & ((3u << 12) | (7u << 18) | kSlimePoolBit)) != 0u || fluid_named_water(ram, tid) ||
                                     fluid_goo_kind(ram, tid) != 0u || fluid_hash::is_water(t0->content_hash) || fluid_hash::is_lava(t0->content_hash);
                         wi.world = &o.world[0]; wi.node_key = world_node_key(o); wi.mesh = g;
-                        wi.luminous = glow_card || finish_for(ram, tid).second || fx_kind_of(ram, tid) != 0 || material.emission > 0.0f || map_rt_emission > 0.0f;
+                        wi.luminous = glow_card || fin_tid.second || fx_kind_of(ram, tid) != 0 || material.emission > 0.0f || map_rt_emission > 0.0f;
                         weathering::mark_draw(weathering_state, wi, cb.rtpad[2], cb.particle);
                         if (weathering::logging()) weathering::log_draw(tid, audit_tex_name(ram, tid), wi, cb.rtpad[2]);
                     }
@@ -4942,12 +5549,12 @@ struct SceneRenderer::Impl {
                     // ("the surface is the light") from everything seen through the card: a dark disc / square around each lamp,
                     // strongest when its own dynamic light lit the deck. The card's emission stays in its ray-tracing record
                     // (bounce light) but not in the G-buffer.
-                    if (material.cls == MaterialClass::kEmissiveEffect && ds.zwrite && t0 && t0->valid && !t0->opaque)
+                    if (material.cls == MaterialClass::kEmissiveEffect && ds.zwrite && t0 && t0->valid && (!t0->opaque || beacon_card))
                         cb.rtmaterial[3] = 0.0f;
                     const uint32_t material_id = static_cast<uint32_t>(material.cls);
                     // lighting mood (scene_relight.h): self-lit, liquid and sky-sized vertex-shaded art keeps its arcade level
                     if (relight_.shader_on() && relight::keeps_level(cb.rtclass, material_id, material.emission, fx_kind_of(ram, tid) == kFxLava || fluid_named_water(ram, tid) ||
-                            finish_for(ram, tid).first == TextureFinish::Liquid || finish_for(ram, tid).first == TextureFinish::Vapour, o.radius, relight_.big_radius))
+                            fin_tid.first == TextureFinish::Liquid || fin_tid.first == TextureFinish::Vapour, o.radius, relight_.big_radius))
                         cb.rtpad[2] |= relight::kKeepBit;
                     if (t0 && t0->mat_srv && t0->mat.profile < 24) ++stats.fluid_profile[t0->mat.profile];
                     if (!fluid_log_path.empty()) fluid_log(ram, tid, t0, t1, ds, g->mesh_type, material.cls, st, b.count / 3);
@@ -5007,7 +5614,7 @@ struct SceneRenderer::Impl {
                         r.material[2] = material.metallic;
                         // RT only: emission of the surface for bounce rays (lava, glowing meshes light their surroundings)
                         r.material[3] = material.cls == MaterialClass::kEmissiveEffect ? material.emission :
-                                        (finish_for(ram, tid).second ? 1.6f : 0.0f);
+                                        (fin_tid.second ? 1.6f : 0.0f);
                         r.material[3] = std::max(r.material[3], map_rt_emission);
                         rt_recs.push_back(r);
                         rt_batches.push_back({b.first, b.count, t0 && t0->valid && t0->cutout});
@@ -5021,7 +5628,15 @@ struct SceneRenderer::Impl {
                     if (rt_only) continue;       // a world object of the ray-traced scene: records only
                     const bool two_sided = !opt.exact565 && opaque_world_two_sided(
                         *g, ds, authored_lightmap, t0 && t0->valid && t0->opaque);
-                    tess_draw = displace_this && hs_disp && ds_disp;
+                    bool pn_this = false;
+                    if (!displace_this && opt.geometry_detail >= 3 && !opt.exact565 && hs_pn && ds_pn && pn_budget > 0 &&
+                        !prop && !backdrop && ds.zwrite && !water_batch && !ocean_batch && g->mesh_type != 7 && g->mesh_type != 9 &&
+                        !(cb.flags & (F_SCREEN | F_PARTICLE | F_EXACT | F_HOST_GLOW | F_WATER | F_SOFT | F_GLOW_CARD)) &&
+                        b.triangles >= 4 && b.triangles <= 4000) {
+                        const float z = o.model_view[2] * b.center[0] + o.model_view[5] * b.center[1] + o.model_view[8] * b.center[2] + o.model_view[11];
+                        if (z > 0.5f && z < 75.0f) { pn_this = true; --pn_budget; }
+                    }
+                    tess_mode = (displace_this && hs_disp && ds_disp) ? 1u : (pn_this ? 2u : 0u);
                     // Soft light shaft: translucent, bright, not water or glass (those kept the arcade blend, 20.1): fades against the scene depth
                     const Tex* submit_t0 = t0;
                     Tex soft_t0;
@@ -5047,7 +5662,27 @@ struct SceneRenderer::Impl {
                         cb.flags |= F_SOFT; cb.matmap[0] = 0.0f;
                     }
                     char_map_srv = char_srv;
-                    if (glow_card) { cb.flags |= F_GLOW_CARD; glow_overlay = true; }
+                    bool soft_glow_no_zwrite = false;
+                    if (glow_card) {
+                        cb.flags |= F_GLOW_CARD; glow_overlay = true;
+                        if (beacon_card) {
+                            cb.rtpad[2] |= kBeaconCardBit;
+                            cb.particle[0] = f.state.game_time;
+                            cb.particle[1] = static_cast<float>(o.node & 0xFFFFu) * (1.0f / 65536.0f);
+                        }
+                    }
+                    else if (!opt.exact565 && opt.gpu_fx > 0 && fx_active() && !fin_tid.second && (fx_kind_of(ram, tid) & 15u) == kFxFuse &&
+                             ds.zwrite && ds.blend_src == 1 && ds.blend_dst == 5 && t0 && t0->valid && t0->cutout) {
+                        // Jester/Hyena lit bomb sprite (BOMB/BOMB00..04): when the GPU fuse fire is active, clip the old 2D spark top half
+                        // and semi-transparent halo so only the crisp opaque bomb body writes depth and G-buffer (no phantom transparent outline).
+                        cb.rtpad[2] |= kBombFuseCutoutBit;
+                    }
+                    else if (!opt.exact565 && ds.zwrite && ds.blend_src == 1 && ds.blend_dst == 5 &&
+                             t0 && t0->valid && !t0->opaque && t0->partial_share > 0.5f && t0->max_alpha < 180u) {
+                        // Purely soft translucent glow cards on depth-writing meshes (e.g. Wizard lvl 50..90 / Sumner crystal staff glow quads,
+                        // max alpha ~0.45): never write depth without owning the G-buffer, or RT/fog/GPU FX see a phantom depth box.
+                        soft_glow_no_zwrite = true;
+                    }
                     else if (rt_frame && !opt.exact565 && ds.zwrite && ds.blend_src == 1 && ds.blend_dst == 5 && t0 && t0->valid && t0->cutout) {
                         cb.rtpad[2] |= 0x80000000u; cutout_overlay = true;     // alpha-owned G-buffer (pso(), PSRT RT_CUTOUT_CARD)
                     }
@@ -5067,7 +5702,7 @@ struct SceneRenderer::Impl {
                         if (!mesh_screen_rect(gm, &o.model_view[0], xs, ys, cx, cy, v.near_z > 0 ? v.near_z : 1.0f, w.rect)) std::fill(w.rect, w.rect + 4, 0);
                         ocean_pending.push_back(std::move(w));
                         ++stats.ocean_batches;
-                        char_map_srv = 0; tess_draw = false;
+                        char_map_srv = 0; tess_mode = 0;
                         continue;
                     }
                     if (fluid_k >= 2u && water_on && water_level >= 2) {
@@ -5087,7 +5722,8 @@ struct SceneRenderer::Impl {
                     // texel with alpha >= 1/255, so the near-empty part of the quad still writes depth and cuts the haze/shafts
                     // behind it into hard rectangles. Texels under 8/255 add at most 3% colour; dropping them removes the box.
                     DrawState card_ds = ds;
-                    if (!glow_card && !opt.exact565 && ds.zwrite && ds.blend_src == 1 && ds.blend_dst == 5 && t0 && t0->valid && t0->cutout &&
+                    if (soft_glow_no_zwrite) card_ds.zwrite = false;
+                    if (!glow_card && !opt.exact565 && card_ds.zwrite && card_ds.blend_src == 1 && card_ds.blend_dst == 5 && t0 && t0->valid && t0->cutout &&
                         card_ds.atest_ref < 8)
                         card_ds.atest_ref = 8;
                     if (slime_level && !rt_only) slime_batch(ram, o, *g, card_ds, cb, t0);   // living slime card (scene_slime.inl)
@@ -5100,9 +5736,10 @@ struct SceneRenderer::Impl {
                               audit_tex_name(ram, tid), submitted ? "drawn" : "submit_fail", (t0 && t0->valid) ? 1 : 0, ds.blend_src, ds.blend_dst, ds.zwrite ? 1 : 0, ds.atest_ref,
                               material_class_name(material.cls), o.flags, (ac[0] / std::max(ac[2], 1.0f) * xs + cx) / (game_w), (ac[1] / std::max(ac[2], 1.0f) * ys + cy) / 384.0f,
                               o.radius * xs / std::max(ac[2], 1.0f), ac[2], static_cast<int>(o.bright), static_cast<unsigned long long>(t0 ? t0->pack_key : 0));
-                    if (!submitted) { tess_draw = false; break; }
-                    tess_draw = false;
-                    if (displace_this && hs_disp) {
+                    if (!submitted) { tess_mode = 0; break; }
+                    const bool draw_patch = tess_mode != 0;
+                    tess_mode = 0;
+                    if (draw_patch) {
                         cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_3_CONTROL_POINT_PATCHLIST);
                         bind_vb(draw_vb);
                         cmd->DrawIndexedInstanced(b.count, 1, b.first, draw_vbase, 0);
@@ -5361,6 +5998,44 @@ struct SceneRenderer::Impl {
             cmd->OMSetRenderTargets(n_targets, targets, FALSE, &dsv);
         }
         gpu_mark("bloom");
+        // Skin-masked Jimenez SSSSS + Per-Realm SDR Cinematic Color Grading (before 2D HUD so menus/HUD stay 100% untouched)
+        if (grade_pass.ready && opt.three_d && !opt.exact565 && (st.game_state == 0x400fu || st.game_state == 0x400bu)) {
+            const bool sssss_on = character_level >= 2 && rt_frame && opt.msaa == 1 && material.get() != nullptr;
+            const float gstr = color_grading_level >= 2 ? 1.0f : (color_grading_level == 1 ? 0.50f : 0.0f);
+            if (sssss_on || gstr > 0.001f) {
+                copy_destination_for_read();
+                D3D12_RESOURCE_BARRIER gb[2];
+                if (sssss_on) {
+                    gb[0] = transition(material.get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+                    gb[1] = transition(depth.get(), D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+                    cmd->ResourceBarrier(2, gb);
+                }
+                const uint32_t realm_id = ram.ok(0x8021CE90u) ? ram.u32(0x8021CE90u) : 0u;
+                const RealmGradeProfile gp = realm_grade_profile(realm_id);
+                GradeCB gcb{};
+                gcb.rt[0] = static_cast<float>(opt.width); gcb.rt[1] = static_cast<float>(opt.height);
+                gcb.rt[2] = 1.0f / static_cast<float>(opt.width); gcb.rt[3] = 1.0f / static_cast<float>(opt.height);
+                gcb.cfg[0] = gstr; gcb.cfg[1] = sssss_on ? 1.0f : 0.0f;
+                gcb.cfg[2] = v.near_z > 0.0f ? v.near_z : 1.0f; gcb.cfg[3] = gp.vignette;
+                gcb.shd[0] = gp.shadow[0]; gcb.shd[1] = gp.shadow[1]; gcb.shd[2] = gp.shadow[2]; gcb.shd[3] = gp.contrast;
+                gcb.hlt[0] = gp.highlight[0]; gcb.hlt[1] = gp.highlight[1]; gcb.hlt[2] = gp.highlight[2]; gcb.hlt[3] = gp.saturation;
+                const D3D12_RECT gsc{0, 0, static_cast<LONG>(opt.width), static_cast<LONG>(opt.height)};
+                grade_pass.draw(cmd.get(), targets[0], srv_gpu(kSrvDst),
+                                srv_gpu(sssss_on ? kSrvMaterial : kSrvWhite),
+                                srv_gpu(sssss_on ? kSrvDepth : kSrvWhite), vp, gsc, gcb);
+                if (sssss_on) {
+                    std::swap(gb[0].Transition.StateBefore, gb[0].Transition.StateAfter);
+                    std::swap(gb[1].Transition.StateBefore, gb[1].Transition.StateAfter);
+                    cmd->ResourceBarrier(2, gb);
+                }
+                set_graphics_root_signature(root.get());
+                cmd->SetGraphicsRootConstantBufferView(1, fx->cb_frame->GetGPUVirtualAddress());
+                set_graphics_root_descriptor_table(4, kSrvDst);
+                cmd->OMSetRenderTargets(n_targets, targets, FALSE, &dsv);
+                cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            }
+        }
+        gpu_mark("grade");
         // ---- 2D: HUD blit lists, movie, text (MBDrawBlit 0x800ACBFC placement)
         gdl::movies::renderer_heartbeat_ms.store(gdl::movies::now_ms(), std::memory_order_relaxed);   // HD movies: drawn here, not by the overlay
         const bool layer = out.layer2d != 0 && !opt.exact565;
@@ -5397,12 +6072,15 @@ struct SceneRenderer::Impl {
         }
         if (opt.hud && !f.blits.empty()) {
             if (!layer_grid) set_scissor(false, v);
-            const bool hud_shimmer = spfx.on && !layer;   // special_fx: turbo-gauge shimmer after the HUD (spfx_core.inl)
+            const bool hud_shimmer = turbo_cues != 0;   // turbo ready cues over the gauges and faces after the HUD (spfx_core.inl), also in the 2D layer
             spfx.hud.clear();
             // Panel item icons (the 16 x 16 key / potion / gem-key slots, HUD y 44..60 under the health bar) go last and
             // opaque: in play they were seen faded under the panel art (user 2026-11-28), and nothing in the HUD belongs
             // over them.
-            std::vector<uint32_t> blit_order, item_icons;
+            std::vector<uint32_t>& blit_order = blit_order_scratch;   // member scratch: capacity kept across frames
+            std::vector<uint32_t>& item_icons = item_icons_scratch;
+            blit_order.clear();
+            item_icons.clear();
             blit_order.reserve(f.blits.size());
             for (uint32_t i = 0; i < f.blits.size(); ++i) {
                 const BlitRecord& b = f.blits[i];
@@ -5472,12 +6150,115 @@ struct SceneRenderer::Impl {
             const bool difficulty_row = english_title && stage_phase == 2;
             const uint32_t difficulty = difficulty_row ? ram.u32(0x8015585Cu + stage * 0x24u) : 4; // CsLevel::realm
             const Tex* stage_difficulty = difficulty < 4 ? stage_hud_art(13 + static_cast<int>(difficulty)) : nullptr;
+            // The text capture stores the guest queue slot in each glyph's owner. Match the complete
+            // localized string so progress-dependent rune wording and the other language keep their own fallbacks.
+            const bool english = ram.u32(0x8021CBFCu) == 0; // G_TEXT_LANGUAGE
+            std::array<const scene::TextRun*, 300> captured_text_runs{};
+            const bool have_captured_text = !f.text_runs.empty();
+            for (const scene::TextRun& tr : f.text_runs)
+                if (tr.owner < captured_text_runs.size()) captured_text_runs[tr.owner] = &tr;
+            const Tex* boss_art = nullptr;
+            int boss_owner = -1;
+            float boss_growth = 0.0f;
+            if (english && st.game_state == 0x400fu && hud_hd_on() && ram.u32(0x80192604u) > 0) {
+                // Entrance level IDs and the arcade headings queued by camera_view.c::title_scroll.
+                static constexpr struct { uint32_t level; std::string_view heading; int image; } bosses[] = {
+                    {0x105, "Chimera", 24}, {0x205, "Dragon", 25}, {0x304, "Genie", 26},
+                    {0x404, "Spider", 27}, {0x501, "Altar", 28}, {0x601, "Throne", 29},
+                    {0x704, "Lich", 30}, {0x803, "Citadel", 31}, {0x904, "Yeti", 32},
+                    {0xa05, "Wraith", 33}, {0xb04, "Fiend", 34},
+                };
+                const uint32_t level = ram.u32(0x8021CBE8u);
+                for (const auto& boss : bosses) {
+                    if (boss.level != level) continue;
+                    for (const auto& glyph : f.blits) {
+                        // Only the entrance heading (TextPrintfScaled at y = 0x30 - 16 * scale, top band); the status
+                        // bar shows the same level name and must keep its own lettering.
+                        if (glyph.cls != kBlitText || glyph.owner >= 300 || std::abs(static_cast<int>(glyph.y)) > 96) continue;
+                        if (have_captured_text) {
+                            if (!captured_text_runs[glyph.owner] || captured_text_runs[glyph.owner]->text != boss.heading) continue;
+                        } else {
+                            const uint32_t text = ram.u32(0x802053C8u + glyph.owner * 0x2Cu + 0xCu);
+                            if (!ram.ok(text, boss.heading.size() + 1) || ram.u8(text + boss.heading.size()) != 0) continue;
+                            size_t n = 0;
+                            while (n < boss.heading.size() && ram.u8(text + n) == boss.heading[n]) ++n;
+                            if (n != boss.heading.size()) continue;
+                        }
+                        boss_owner = glyph.owner;
+                        boss_art = stage_hud_art(boss.image);
+                        boss_growth = std::clamp(ram.f32(0x80192540u) * 0.5f, 0.0f, 1.0f);
+                        break;
+                    }
+                    break;
+                }
+            }
+            const bool objective_row = title_paper && english;
+            const bool rune_row = stage_select && english && stage_phase == 9;
+            const bool journey_row = stage_select && english && stage_phase == 0;
+            const Tex* message_art = nullptr;
+            int message_owner = -1;
+            if (objective_row || rune_row || journey_row) {
+                constexpr const char* messages[] = {
+                    "FIND BOTH RUNE STONES", "FIND THE RUNE STONE", "FIND THE REMAINING RUNE STONE",
+                    "SHOTS NOW STUN OTHER PLAYERS", "GRAB GOLD BEFORE TIME RUNS OUT", "FIND THE EXIT",
+                    "SELECT A JOURNEY",
+                };
+                const int first = objective_row ? 3 : journey_row ? 6 : 0;
+                const int end = journey_row ? 7 : first + 3;
+                for (const BlitRecord& glyph : f.blits) {
+                    if (glyph.cls != kBlitText || glyph.owner >= 300) continue;
+                    const int y = std::abs(static_cast<int>(glyph.y));
+                    if (objective_row ? y < 80 || y > 115 || (glyph.colour & 0xffffffu) != 0x160c03u : y != 0x90)
+                        continue;
+                    if (have_captured_text) {
+                        const scene::TextRun* tr = captured_text_runs[glyph.owner];
+                        if (!tr || tr->text.empty()) continue;
+                        const std::string_view actual(tr->text);
+                        for (int i = first; i < end; ++i) {
+                            const std::string_view expected(messages[i]);
+                            const bool same = journey_row
+                                ? (actual.size() <= expected.size() && expected.substr(0, actual.size()) == actual)
+                                : (actual == expected);
+                            if (!same) continue;
+                            message_art = stage_hud_art(17 + i);
+                            message_owner = glyph.owner;
+                            break;
+                        }
+                    } else {
+                        const uint32_t text = ram.u32(0x802053C8u + glyph.owner * 0x2Cu + 0xCu); // G_TEXT_QUEUE
+                        for (int i = first; i < end; ++i) {
+                            const std::string_view expected(messages[i]);
+                            bool same = true;
+                            if (journey_row) {
+                                // MapScreenUpdate (character_select_map2.c) reveals "SELECT A JOURNEY" character-by-character
+                                // during the first 0.5 s of phase 0: match any non-empty prefix so the HD banner appears cleanly
+                                // from frame 1 instead of flashing raw arcade text before snapping to HD.
+                                size_t len = 0;
+                                while (len < expected.size() && ram.ok(text + len, 1) && ram.u8(text + len) != 0) ++len;
+                                if (len == 0 || !ram.ok(text + len, 1) || ram.u8(text + len) != 0) continue;
+                                for (size_t j = 0; j < len; ++j)
+                                    if (ram.u8(text + j) != static_cast<uint8_t>(expected[j])) { same = false; break; }
+                            } else {
+                                if (!ram.ok(text, expected.size() + 1) || ram.u8(text + expected.size()) != 0) continue;
+                                for (size_t j = 0; j < expected.size(); ++j)
+                                    if (ram.u8(text + j) != static_cast<uint8_t>(expected[j])) { same = false; break; }
+                            }
+                            if (!same) continue;
+                            message_art = stage_hud_art(17 + i);
+                            message_owner = glyph.owner;
+                            break;
+                        }
+                    }
+                    if (message_owner >= 0) break;
+                }
+            }
             const uint32_t stage_traveled = stage_title ? ram.u32(0x8021D07Cu) : 0; // CS_MAP_BLIT_DONE
             const uint32_t stage_complete = stage_title ? ram.u32(0x8021D060u) : 0; // CS_MAP_BLIT_OPEN
             bool stage_title_drawn = false, stage_plate_drawn = false, stage_timer_drawn = false, stage_difficulty_drawn = false;
             // The plaque backs only the intro message (phase 0): the difficulty label is bare lettering, and the
             // rune hint shown while leaving (phase 9) must not get a long plaque.
-            const bool stage_row_plate = stage_plate && stage_phase == 0;
+            const bool stage_row_plate = stage_plate && stage_phase == 0 &&
+                !(journey_row && stage_hud_art(23));
             float stage_status_half = 80;
             if (stage_row_plate) {
                 for (const BlitRecord& glyph : f.blits) {
@@ -5513,19 +6294,100 @@ struct SceneRenderer::Impl {
                 cmd->DrawInstanced(6, 1, first, 0);
                 return true;
             };
+            // Text from the HD shop atlas (Grenze Gotisch, 16 x 8 cells of 64 px, printable ASCII; shop_typography.h).
+            // x, top and height are in the 512 x 384 HUD space (top counted from the bottom); returns the drawn width.
+            auto draw_hud_text = [&](const Tex& font, const char* text, float x, float top, float height, uint32_t colour,
+                                     uint8_t alpha) {
+                const float scale = height / 64.0f;
+                for (const char* c = text; *c; ++c) {
+                    const int ch = static_cast<unsigned char>(*c);
+                    if (ch < ' ' || ch > '~') continue;
+                    const float adv = shop_advance[ch - 32];
+                    if (ch != ' ') {
+                        const float x0 = (x * st.screen_w / 512.0f + anchor_centre) * layer_x;
+                        const float x1 = ((x + adv * scale) * st.screen_w / 512.0f + anchor_centre) * layer_x;
+                        const float ry = st.screen_h / 384.0f, y0 = top * ry, y1 = (top - height) * ry;
+                        const float u0 = float(ch % 16) / 16.0f, u1 = u0 + adv / 1024.0f;
+                        const float t0 = float(ch / 16) / 8.0f, t1 = t0 + 1.0f / 8.0f;
+                        uint32_t first = 0;
+                        Vertex* vv = dyn(6, first);
+                        if (!vv) return 0.0f;
+                        Vertex q[4];
+                        screen_vertex(q[0], x0, y0, v.wscale, u0, t0, x0, y0, white, 1.0f);
+                        screen_vertex(q[1], x1, y0, v.wscale, u1, t0, x1, y0, white, 1.0f);
+                        screen_vertex(q[2], x0, y1, v.wscale, u0, t1, x0, y1, white, 1.0f);
+                        screen_vertex(q[3], x1, y1, v.wscale, u1, t1, x1, y1, white, 1.0f);
+                        vv[0] = q[0]; vv[1] = q[1]; vv[2] = q[2];
+                        vv[3] = q[1]; vv[4] = q[2]; vv[5] = q[3];
+                        if (opt.exact565) copy_destination();
+                        bind_vb(1);
+                        DrawCB cb{};
+                        cb.flags = F_SCREEN | F_AFFINE | (layer ? F_NOJIT : 0u);
+                        cb.tint[0] = cb.tint[1] = cb.tint[2] = 1.0f;
+                        if (!submit(blit_state(0, colour, alpha), cb, &font, nullptr, false, false)) return 0.0f;
+                        cmd->DrawInstanced(6, 1, first, 0);
+                    }
+                    x += adv * scale;
+                }
+                return x;
+            };
+            auto hud_text_width = [](const char* text, float height) {
+                float w = 0;
+                for (const char* c = text; *c; ++c)
+                    if (*c >= ' ' && *c <= '~') w += shop_advance[*c - 32];
+                return w * height / 64.0f;
+            };
+            bool hud_panel_seen[4] = {};
+            bool message_drawn = false;
+            bool boss_drawn = false;
+            // The game queues each stat as separate glyphs. Keep the whole run
+            // together when fitting it under its label in the HD player panel.
+            struct HudNumberRun { int left = 512, right = 0; };
+            std::array<HudNumberRun, 300> hud_number_runs{};
+            const bool gameplay_type = st.game_state == 0x400fu && hud_hd_on();
+            const bool select_type = st.game_state == 0x400au && hud_hd_on();
+            const bool shop_type = st.game_state == 0x4011u && hud_hd_on();
+            const Tex* shop_font = shop_type ? stage_hud_art(43) : nullptr;
+            const auto shop_layout = shop_font ? shop_glyphs(ram, f) : std::vector<ShopGlyph>{};
+            if (gameplay_type || select_type) {
+                for (const BlitRecord& glyph : f.blits) {
+                    if (glyph.cls != kBlitText || glyph.owner >= hud_number_runs.size()) continue;
+                    const int row = std::abs(glyph.y);
+                    if (row != 0x14a && row != 0x16d && row != 0x170 && row != 0x151 && row != 0x14e && row != 0x143) continue;
+                    auto& run = hud_number_runs[glyph.owner];
+                    run.left = std::min(run.left, glyph.x);
+                    run.right = std::max(run.right, glyph.x + glyph.w);
+                }
+            }
             for (size_t oi = 0; oi < blit_order.size(); ++oi) {
                 const BlitRecord& b = f.blits[blit_order[oi]];
+                if (message_art && objective_row && b.cls == kBlitHud && b.address == title_paper) {
+                    message_drawn = draw_stage_hud(*message_art, 44, 468, 328, 106);
+                    if (message_drawn) continue;
+                }
                 if (b.cls == kBlitText) {
                     const int y = std::abs(static_cast<int>(b.y));
+                    if (boss_art && b.owner == boss_owner && boss_growth > 0.0f) {
+                        if (!boss_drawn) {
+                            const float half = 200.0f * boss_growth;   // full size 400 x 100 of the 512 x 384 HUD space
+                            boss_drawn = draw_stage_hud(*boss_art, 256 - half, 256 + half, 192 + half / 4, half / 2);
+                        }
+                        if (boss_drawn) continue;
+                    }
+                    if (message_art && b.owner == message_owner) {
+                        if (!objective_row && !message_drawn)
+                            message_drawn = draw_stage_hud(*message_art, 36, 476, 294, 110);
+                        if (message_drawn) continue;
+                    }
                     if (stage_title && y <= 38) {
-                        if (!stage_title_drawn) stage_title_drawn = draw_stage_hud(*stage_title, 96, 416, 381, 80);
+                        if (!stage_title_drawn) stage_title_drawn = draw_stage_hud(*stage_title, 56, 456, 382, 100);
                         if (stage_title_drawn) continue;
                     }
                     if (stage_row_plate && !stage_plate_drawn && y >= 136 && y <= 153)
                         stage_plate_drawn = draw_stage_hud(*stage_plate, 256 - stage_status_half, 256 + stage_status_half, 246, 48);
                     if (stage_difficulty && y == 0x90) {
                         if (!stage_difficulty_drawn)
-                            stage_difficulty_drawn = draw_stage_hud(*stage_difficulty, 148, 364, 249, 54);
+                            stage_difficulty_drawn = draw_stage_hud(*stage_difficulty, 184, 328, 274, 36);
                         if (stage_difficulty_drawn) continue;
                     }
                     if (stage_plate && !stage_timer_drawn && y >= 275 && y <= 298 &&
@@ -5539,9 +6401,62 @@ struct SceneRenderer::Impl {
                 if (!arcade_tex.valid) { if (stats.blits_no_tex++ < 8) stats.blit_skip_tex[stats.blits_no_tex - 1] = b.tex | 0x80000000u; continue; }
                 // HD movies: the same blit with the HD frame (square like the arcade frame, so the same texture coordinates).
                 const Tex* hd_movie = b.cls == kBlitMovie ? hd_movie_texture(ram, b, arcade_tex) : nullptr;
-                const Tex& t0 = hd_movie ? *hd_movie : arcade_tex;
-                float tw = d.width, th = d.height;
-                if (d.flags & 1) { tw *= 2; th *= 2; }
+                const Tex* select_font = nullptr;
+                if (select_type && b.cls == kBlitText && std::abs(b.y) >= 320 && d.width == 128 && d.height == 128) {
+                    // Keep the original glyph cells, dynamic values and credit timing.
+                    if (arcade_tex.hud_key == 0x83d7261cdd0572cdull) select_font = stage_hud_art(35);
+                    if (arcade_tex.hud_key == 0x7c92eae781aa6335ull) select_font = stage_hud_art(36);
+                }
+                const Tex* select_face = nullptr;
+                if (select_type && b.cls == kBlitHud && b.address != 0 && d.width == 32 && d.height == 32) {
+                    // Falconess and Minotaur share one arcade face key across all four colours.
+                    const int shared = arcade_tex.hud_key == 0xb86001d7b755b794ull ? 0 :
+                                       arcade_tex.hud_key == 0x2cbd02499e005108ull ? 1 : -1;
+                    if (shared >= 0) {
+                        constexpr int colour_faces[2][4] = {{39, -1, 38, 37}, {42, -1, 41, 40}};
+                        for (unsigned player = 0; player < 4; ++player) {
+                            if (b.address != ram.u32(0x8021E00Cu + player * 0x1c)) continue;
+                            const int art = colour_faces[shared][player];
+                            if (art >= 0) select_face = stage_hud_art(art);
+                            break;
+                        }
+                    }
+                }
+                const Tex* secret_hud = nullptr;
+                bool secret_nameplate_hit = false;
+                if (hud_hd_on() && b.cls == kBlitHud && b.address != 0) {
+                    static constexpr const char* kBtmbkKeys[4] = {
+                        "67c7fbca011e4310", // P1 YELO
+                        "8131802f3627339b", // P2 BLUE
+                        "25f21b25f70810c9", // P3 RED
+                        "b2d924f9ebc36fbb", // P4 GREEN
+                    };
+                    for (unsigned player = 0; player < 4; ++player) {
+                        const uint32_t tab = 0x8021E000u + player * 0x1cu; // G_HUD_BLITS_A
+                        const bool is_plate = b.address == ram.u32(tab + 4u);
+                        const bool is_name = b.address == ram.u32(tab + 8u);
+                        if (!is_plate && !is_name) continue;
+                        const uint32_t rec = 0x8021E3F0u + player * 0x964u;
+                        const uint32_t off = ram.u32(rec + 0xD0u) - (0x80152F4Cu + 0x10u);
+                        if (off % 0x24u != 0 || off / 0x24u >= 26u) break;
+                        const int sc = static_cast<int>(off / 0x24u);
+                        const int32_t panel = ram.i32(rec + 0x93Cu);
+                        if (is_plate && (panel == 1 || panel == 2) && d.width == 128 && d.height == 64) {
+                            secret_hud = hud_btmbk_art(player, kBtmbkKeys[player]);
+                        } else if (is_name && (panel == 1 || panel == 5)) {
+                            secret_hud = stage_hud_art(65 + sc);
+                            secret_nameplate_hit = secret_hud != nullptr;
+                        }
+                        break;
+                    }
+                }
+                const ShopGlyph* shop = shop_font && shop_layout[blit_order[oi]].ch ? &shop_layout[blit_order[oi]] : nullptr;
+                const int shop_label = shop_type && b.cls == kBlitHud ? shop_label_art(arcade_tex.hud_key) : -1;
+                const Tex* label_art = shop_label >= 0 ? stage_hud_art(shop_label) : nullptr;
+                const Tex& t0 = secret_hud ? *secret_hud : label_art ? *label_art : shop ? *shop_font : select_face ? *select_face : select_font ? *select_font : hd_movie ? *hd_movie : arcade_tex;
+                float tw = secret_nameplate_hit ? 128.0f : static_cast<float>(d.width);
+                float th = secret_nameplate_hit ? 16.0f : static_cast<float>(d.height);
+                if (!secret_nameplate_hit && (d.flags & 1)) { tw *= 2; th *= 2; }
                 const float asp = tw / th;
                 const float fs = asp > 1.0f ? 1.0f : asp, ft = asp > 1.0f ? 1.0f / asp : 1.0f;
                 const uint16_t fl = b.flags;
@@ -5556,6 +6471,232 @@ struct SceneRenderer::Impl {
                 float ytop = (y + 383.0f) * sy;
                 float ybot = (fl & 0x10) ? ytop - h : (y + 383.0f - h) * sy;
                 float xl = b.x * sx, xr = (b.x + w) * sx;
+                if (arcade_tex.hd_art && b.cls == kBlitHud) {
+                    if (const auto* ov = gdl::scene::find_map_overlay_rect(arcade_tex.hud_key)) {
+                        xl = ov->x0 * sx; xr = ov->x1 * sx;
+                        ytop = (383.0f - ov->y0) * sy; ybot = (383.0f - ov->y1) * sy;
+                        sl = 0.0f; sr = 256.0f * fs;
+                        tt = 0.0f; tb = 256.0f * ft;
+                    }
+                }
+                if (select_type && b.cls == kBlitHud && b.address != 0) {
+                    for (unsigned player = 0; player < 4; ++player) {
+                        const uint32_t tab = 0x8021E000u + player * 0x1c; // CS_HUD_BLITS
+                        const float left = ram.u16(0x80152ED0u + player * 2) - 8.0f;
+                        if (b.address == ram.u32(0x8015B4D8u + player * 4) && d.width == 32 && d.height == 8) {
+                            // 79fb6900e8bfcfd1 ink is x=8.125..18.875, y=0.125..5.125 of 32x8:
+                            // scale up to 8 texels visible height centered at y=54 (matching the level number).
+                            xl = (left + 42.0f) * sx; xr = (left + 93.2f) * sx;
+                            ytop = 58.2f * sy; ybot = 45.4f * sy;
+                            break;
+                        }
+                        if (b.address == ram.u32(tab + 3 * 4) && d.width == 32 && d.height == 32) {
+                            // Fit the square portrait symmetrically inside the selector arrows (x=5..9 and x=39..43, centre 24).
+                            xl = (left + 10.5f) * sx; xr = (left + 37.5f) * sx;
+                            ytop = 57.5f * sy; ybot = 30.5f * sy;
+                            break;
+                        }
+                        if (b.address == ram.u32(tab + 5 * 4) && d.width == 64 && d.height == 32) {
+                            xl += 2 * sx; xr += 2 * sx;
+                            break;
+                        }
+                    }
+                }
+                if (select_type && b.cls == kBlitText && b.owner < hud_number_runs.size()) {
+                    const int row = std::abs(b.y);
+                    if (row == 0x14a || row == 0x143) {
+                        const auto& run = hud_number_runs[b.owner];
+                        bool is_select_num = false;
+                        if (run.left < run.right) {
+                            if (have_captured_text) {
+                                const scene::TextRun* tr = captured_text_runs[b.owner];
+                                is_select_num = tr && tr->font == 1 && !tr->text.empty() && tr->text[0] >= '0' && tr->text[0] <= '9';
+                            } else {
+                                const uint32_t entry = 0x802053C8u + b.owner * 0x2cu;
+                                const uint32_t string = ram.u32(entry + 0x0c);
+                                is_select_num = ram.i32(entry + 0x20) == 1 && ram.ok(string, 1) &&
+                                                ram.u8(string) >= '0' && ram.u8(string) <= '9';
+                            }
+                        }
+                        if (is_select_num) {
+                            const float centre = (run.left + run.right) * 0.5f;
+                            for (unsigned player = 0; player < 4; ++player) {
+                                const float left = ram.u16(0x80152ED0u + player * 2) - 8.0f;
+                                const uint32_t face = ram.u32(0x8021E00Cu + player * 0x1c);
+                                if (centre < left || centre >= left + 112 || !ram.ok(face, 5) || ram.u8(face + 4) != 0)
+                                    continue;
+                                const float scale = std::min(1.0f, 22.0f / (run.right - run.left));
+                                xl = (left + 84.0f + (b.x - centre) * scale) * sx;
+                                xr = xl + w * scale * sx;
+                                ytop = 59.0f * sy; ybot = 49.0f * sy;
+                                break;
+                            }
+                        }
+                    } else if (row == 0x16d || row == 0x170) {
+                        const auto& run = hud_number_runs[b.owner];
+                        bool is_health_num = false;
+                        if (run.left < run.right) {
+                            if (have_captured_text) {
+                                const scene::TextRun* tr = captured_text_runs[b.owner];
+                                is_health_num = tr && tr->font == 4 && !tr->text.empty() && tr->text[0] >= '0' && tr->text[0] <= '9';
+                            } else {
+                                const uint32_t entry = 0x802053C8u + b.owner * 0x2cu;
+                                const uint32_t string = ram.u32(entry + 0x0c);
+                                is_health_num = ram.i32(entry + 0x20) == 4 && ram.ok(string, 1) &&
+                                                ram.u8(string) >= '0' && ram.u8(string) <= '9';
+                            }
+                        }
+                        if (is_health_num) {
+                            const float centre = (run.left + run.right) * 0.5f;
+                            for (unsigned player = 0; player < 4; ++player) {
+                                const float left = ram.u16(0x80152ED0u + player * 2) - 8.0f;
+                                const uint32_t face = ram.u32(0x8021E00Cu + player * 0x1c);
+                                if (centre < left || centre >= left + 48 || !ram.ok(face, 5) || ram.u8(face + 4) != 0)
+                                    continue;
+                                const float scale = std::min(1.0f, 34.0f / (run.right - run.left));
+                                xl = (left + 24.0f + (b.x - centre) * scale) * sx;
+                                xr = xl + w * scale * sx;
+                                break;
+                            }
+                        }
+                    } else if (row == 0x151 || row == 0x14e) {
+                        const auto& run = hud_number_runs[b.owner];
+                        bool is_char_name = false;
+                        if (run.left < run.right) {
+                            if (have_captured_text) {
+                                const scene::TextRun* tr = captured_text_runs[b.owner];
+                                is_char_name = tr && tr->font == 9;
+                            } else {
+                                const uint32_t entry = 0x802053C8u + b.owner * 0x2cu;
+                                is_char_name = ram.i32(entry + 0x20) == 9;
+                            }
+                        }
+                        if (is_char_name) {
+                            const float centre = (run.left + run.right) * 0.5f;
+                            for (unsigned player = 0; player < 4; ++player) {
+                                const float left = ram.u16(0x80152ED0u + player * 2) - 8.0f;
+                                const uint32_t face = ram.u32(0x8021E00Cu + player * 0x1c);
+                                if (centre < left || centre >= left + 112 || !ram.ok(face, 5) || ram.u8(face + 4) != 0)
+                                    continue;
+                                const float scale = std::min(1.0f, 62.0f / (run.right - run.left));
+                                xl = (left + 75.5f + (b.x - centre) * scale) * sx;
+                                xr = xl + w * scale * sx;
+                                ytop += 2.0f * sy;
+                                ybot += 2.0f * sy;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (gameplay_type && b.cls == kBlitHud) {
+                    for (unsigned player = 0; player < 4; ++player) {
+                        const float left = ram.u16(0x80152ED0u + player * 2) - 8.0f; // SS_POPUP_X
+                        if (b.y == -0x152 && b.address == ram.u32(0x8021E008u + player * 0x1c)) {
+                            hud_panel_seen[player] = true;
+                            // The 128 x 16 name texture is centered at texel 56; scale up cleanly under the top arch.
+                            xl = (left - 24.5f) * sx; xr = (left + 159.5f) * sx;
+                            ytop = 61.0f * sy; ybot = 39.0f * sy;
+                            break;
+                        }
+                        if (b.y == -0x143 && b.address != 0 && b.address == ram.u32(0x8015B488u + player * 4)) {
+                            // Keep key icon tucked against the left frame edge, clear of the widest nameplate (x >= 23.1).
+                            xl = (left + 2.5f) * sx; xr = (left + 14.5f) * sx;
+                            ytop = 56.5f * sy; ybot = 44.5f * sy;
+                            break;
+                        }
+                        if (b.y == -0x143 && b.address != 0 && b.address == ram.u32(0x8015B498u + player * 4)) {
+                            // Keep potion icon tucked against the right frame edge, clear of the widest nameplate (x <= 88.9).
+                            xl = (left + 89.5f) * sx; xr = (left + 103.0f) * sx;
+                            ytop = 56.5f * sy; ybot = 44.5f * sy;
+                            break;
+                        }
+                        constexpr float centres[] = {54.0f, 22.0f, 87.5f};
+                        constexpr int ink_widths[] = {27, 25, 36};
+                        constexpr float stretches[] = {1.56f, 1.62f, 1.44f};
+                        for (unsigned stat = 0; stat < 3; ++stat) {
+                            if (b.address != ram.u32(0x8015B4D8u + stat * 16 + player * 4)) continue;
+                            const float stretch = stretches[stat];
+                            xl = (left + centres[stat] - ink_widths[stat] * stretch / 2) * sx;
+                            xr = xl + w * stretch * sx;
+                            ytop = 41.2f * sy; ybot = 24.2f * sy;
+                            break;
+                        }
+                    }
+                } else if (gameplay_type && b.cls == kBlitText && b.owner < hud_number_runs.size()) {
+                    const auto& run = hud_number_runs[b.owner];
+                    const int row = std::abs(b.y);
+                    if (run.left < run.right && (row == 0x143 || row == 0x14a || row == 0x16d || row == 0x170)) {
+                        int font = -1;
+                        bool number = false;
+                        if (have_captured_text) {
+                            if (const scene::TextRun* tr = captured_text_runs[b.owner]) {
+                                font = tr->font;
+                                number = !tr->text.empty() && tr->text.size() <= 10 &&
+                                         tr->text.find_first_not_of("0123456789") == std::string::npos;
+                            }
+                        } else {
+                            const uint32_t entry = 0x802053C8u + b.owner * 0x2cu;
+                            font = ram.i32(entry + 0x20);
+                            const uint32_t string = ram.u32(entry + 0x0c);
+                            unsigned length = 0;
+                            while (length < 10 && ram.ok(string + length, 1) &&
+                                   ram.u8(string + length) >= '0' && ram.u8(string + length) <= '9') ++length;
+                            number = length && ram.ok(string + length, 1) && ram.u8(string + length) == 0;
+                        }
+                        if (number && font == (row == 0x14a ? 1 : 4)) {
+                            const float centre = (run.left + run.right) * 0.5f;
+                            for (unsigned player = 0; player < 4; ++player) {
+                                const float left = ram.u16(0x80152ED0u + player * 2) - 8.0f;
+                                if (centre < left || centre >= left + 112) continue;
+                                if (row == 0x143) {
+                                    const bool is_key = centre < left + 56.0f;
+                                    const uint32_t icon = ram.u32((is_key ? 0x8015B488u : 0x8015B498u) + player * 4);
+                                    if (!ram.ok(icon, 5) || ram.u8(icon + 4) != 0) break;
+                                    const float anchor = left + (is_key ? 15.0f : 101.8f);
+                                    const float max_w = is_key ? 7.0f : 7.2f;
+                                    const float stretch = std::min(0.82f, max_w / (run.right - run.left));
+                                    xl = (anchor + (b.x - run.left) * stretch) * sx;
+                                    xr = xl + w * stretch * sx;
+                                    ytop = 56.5f * sy; ybot = 44.5f * sy;
+                                    break;
+                                }
+                                const unsigned stat = row == 0x14a ? 0 : centre < left + 56 ? 1 : 2;
+                                const uint32_t label = ram.u32(0x8015B4D8u + stat * 16 + player * 4);
+                                if (!ram.ok(label, 5) || ram.u8(label + 4) != 0) break;
+                                constexpr float centres[] = {54.0f, 22.0f, 87.5f};
+                                const float stretch = std::min(1.26f, 29.0f / (run.right - run.left));
+                                xl = (left + centres[stat] + (b.x - centre) * stretch) * sx;
+                                xr = xl + w * stretch * sx;
+                                ytop = 28.5f * sy; ybot = 17.5f * sy;
+                                break;
+                            }
+                        }
+                    } else if (run.left < run.right && (row == 0x151 || row == 0x14e)) {
+                        bool is_char_name = false;
+                        if (have_captured_text) {
+                            const scene::TextRun* tr = captured_text_runs[b.owner];
+                            is_char_name = tr && tr->font == 9;
+                        } else {
+                            const uint32_t entry = 0x802053C8u + b.owner * 0x2cu;
+                            is_char_name = ram.i32(entry + 0x20) == 9;
+                        }
+                        if (is_char_name) {
+                            const float centre = (run.left + run.right) * 0.5f;
+                            for (unsigned player = 0; player < 4; ++player) {
+                                const float left = ram.u16(0x80152ED0u + player * 2) - 8.0f;
+                                const uint32_t face = ram.u32(0x8021E00Cu + player * 0x1c);
+                                if (centre < left || centre >= left + 112 || !ram.ok(face, 5) || ram.u8(face + 4) != 0)
+                                    continue;
+                                const float scale = std::min(1.0f, 62.0f / (run.right - run.left));
+                                xl = (left + 75.5f + (b.x - centre) * scale) * sx;
+                                xr = xl + w * scale * sx;
+                                ytop += 2.0f * sy;
+                                ybot += 2.0f * sy;
+                                break;
+                            }
+                        }
+                    }
+                }
                 if (b.address != 0 && (b.address == stage_traveled || b.address == stage_complete)) {
                     // Let the progress mark sit beside the painted title.
                     xl = 394 * sx; xr = 496 * sx;
@@ -5573,6 +6714,14 @@ struct SceneRenderer::Impl {
                            ybot / sy >= help_bottom) {
                     ytop += help_text_shift * sy;
                     ybot += help_text_shift * sy;
+                }
+                if (shop) {
+                    const int ch = shop->ch;
+                    xl = shop->left * sx; xr = xl + shop->width * sx;
+                    ytop = (383.f - shop->top) * sy; ybot = ytop - shop->height * sy;
+                    // Normalized square texture coordinates (the atlas is 1024 x 512).
+                    sl = float(ch % 16) * 16.f; sr = sl + shop_advance[ch - 32] * 0.25f;
+                    tt = float(ch / 16) * 16.f; tb = tt + 16.f;
                 }
                 if (!(xl < xr && ybot < ytop)) continue;
                 // Coverage of the 4:3 frame by the game's own opaque 2D art (blits): a full-frame picture is a 2D screen,
@@ -5637,7 +6786,7 @@ struct SceneRenderer::Impl {
                 DrawCB cb{};
                 cb.flags = F_SCREEN | F_AFFINE | (layer ? F_NOJIT : 0u) | (point_logo ? F_TEX0_POINT : 0u);
                 cb.tint[0] = cb.tint[1] = cb.tint[2] = 1.0f;
-                if (!submit(blit_state(fl, b.colour, item_icon ? uint8_t(0) : b.alpha), cb, &t0, nullptr, false, false)) break;
+                if (!submit(blit_state(fl, shop ? shop->colour : b.colour, item_icon ? uint8_t(0) : b.alpha), cb, &t0, nullptr, false, false)) break;
                 cmd->DrawInstanced(6 * slices, 1, first, 0);
                 if (point_logo && info) {
                     const float px = (layer_grid ? opt.layer_width : opt.width) / game_w;
@@ -5650,7 +6799,70 @@ struct SceneRenderer::Impl {
                 ++stats.blits;
                 if (hud_shimmer) spfx_hud_note(ram, b, w, xl, xr, ybot, ytop, oow, sl * ku, sr * ku, tt * kv, tb * kv);
             }
-            if (hud_shimmer) spfx_hud_shimmer(ram, f);
+            // Update per-game kill counts (gains made in play since this player joined the game;
+            // excludes lifetime kills loaded from a saved hero's previous games).
+            {
+                const uint32_t in_game = ram.u32(0x8021CC44u) & 0xFu;
+                const bool playing = st.game_state == 0x400fu;
+                const bool in_session_state = (st.game_state & 0xC000u) == 0x4000u;
+                for (unsigned player = 0; player < 4; ++player) {
+                    const uint32_t base = 0x8021E3F0u + player * 0x964u;
+                    const uint32_t pstate = ram.u32(base + 0xC8u);
+                    const bool present = ((in_game >> player) & 1u) && pstate != 0 && in_session_state;
+                    auto& ks = kill_session_[player];
+                    if (!present) {
+                        ks = {};
+                        continue;
+                    }
+                    const uint32_t raw_kills = ram.u32(base + 0x1CCu);
+                    if (st.game_state == 0x400au) {
+                        // Character select always begins a fresh game.
+                        ks.tracked = true;
+                        ks.last_raw = raw_kills;
+                        ks.total = 0;
+                        continue;
+                    }
+                    if (!ks.tracked) {
+                        ks.tracked = true;
+                        ks.last_raw = raw_kills;
+                        // On mid-level attach or offline snapshot, recover kills made in this level so far.
+                        const uint32_t level_start = ram.u32(base + 0x1E8u);
+                        ks.total = (playing && raw_kills >= level_start && raw_kills - level_start < 5000u)
+                                       ? (raw_kills - level_start)
+                                       : 0u;
+                        continue;
+                    }
+                    if (playing && raw_kills >= ks.last_raw && raw_kills - ks.last_raw < 5000u)
+                        ks.total += raw_kills - ks.last_raw;
+                    ks.last_raw = raw_kills;
+                }
+            }
+            // Kill tally inside the bottom-left footer of each shown HD player panel
+            // (paired with the Buy Health badge in the bottom-right footer).
+            if (gameplay_type) {
+                const Tex* kill_font = nullptr;
+                for (unsigned player = 0; player < 4; ++player) {
+                    if (!hud_panel_seen[player]) continue;
+                    const uint32_t kills = kill_session_[player].total;
+                    if (kills > 9999999u) continue;
+                    if (!kill_font && !(kill_font = stage_hud_art(43))) break;
+                    char number[12];
+                    std::snprintf(number, sizeof(number), "%u", kills);
+                    constexpr float label_h = 11.2f, number_h = 13.8f, gap = 2.5f, top = 17.0f;
+                    const float left = ram.u16(0x80152ED0u + player * 2) - 8.0f;   // SS_POPUP_X
+                    const float width = hud_text_width("Kills", label_h) + gap + hud_text_width(number, number_h);
+                    const float x = std::max(left + 10.5f, left + 22.0f - width * 0.5f);
+                    // Soft offset shadow first so the type reads cleanly over the plate.
+                    for (int pass = 0; pass < 2; ++pass) {
+                        const float dx = pass ? 0.0f : 0.7f, dy = pass ? 0.0f : -0.7f;
+                        const uint8_t a = pass ? 0 : 95;
+                        float px = draw_hud_text(*kill_font, "Kills", x + dx, top - (number_h - label_h) * 0.45f + dy,
+                                                 label_h, pass ? 0xd8b25au : 0x000000u, a);
+                        draw_hud_text(*kill_font, number, px + gap, top + dy, number_h, pass ? 0xffedc6u : 0x000000u, a);
+                    }
+                }
+            }
+            if (hud_shimmer) spfx_hud_shimmer(ram, f, layer);
         }
         {
             unsigned cells = 0;
@@ -5796,6 +7008,7 @@ struct SceneRenderer::Impl {
 #include "scene_slime.inl"
 #include "scene_perf.inl"
 #include "scene_fluids.inl"
+#include "scene_world_sound.inl"
 #include "scene_exposure.inl"
 
     // ---- ray-traced world geometry (RenderOptions::rt_world; docs/raytracing.md section 11)
@@ -5989,11 +7202,13 @@ struct SceneRenderer::Impl {
         gdl::rt::Params p;
         p.level = rt_level; p.gi_level = rt_gi_level;
         p.pt_level = rt_pt_level; p.pt_adaptive = pt_adaptive;
+        p.rt_reflections = std::clamp(opt.rt_reflections, 0, 2);
         if (rt_pt_level > 0) p.gi_level = rt_pt_level;
         for (int k = 0; k < 12; ++k) { p.cam_to_world[k] = v.cam_matrix[k]; p.world_to_view[k] = v.view_matrix[k]; }
         if (opt.adaptive_quality && adaptive_scale_ < 0.5f) {
             p.level = std::min(p.level, 1);
             p.gi_level = std::min(p.gi_level, 1);
+            p.rt_reflections = std::min(p.rt_reflections, 1);
         } else if (opt.adaptive_quality && adaptive_scale_ < 0.8f) {
             p.level = std::min(p.level, 2);
             p.gi_level = std::min(p.gi_level, 2);
@@ -6003,11 +7218,18 @@ struct SceneRenderer::Impl {
         p.shadow_lights = opt.rt_shadow_lights;
         {
             // Bounce / translucent options: the source resolves them into RenderOptions; the offline tools and a
-            // direct construction read the environment (unset = high / 2 / off).
-            const auto env_i = [](const char* name, int dflt) { const char* v = std::getenv(name); return v && *v ? std::atoi(v) : dflt; };
-            p.bounce_quality = opt.bounce_quality >= 0 ? opt.bounce_quality : env_i("GDL_SCENE_BOUNCE_QUALITY", 3);
-            p.bounce_depth = opt.bounce_depth >= 0 ? opt.bounce_depth : env_i("GDL_SCENE_BOUNCE_DEPTH", 2);
-            p.translucent_shadows = opt.translucent_shadows >= 0 ? opt.translucent_shadows : env_i("GDL_SCENE_TRANSLUCENT_SHADOWS", 0);
+            // direct construction read the environment once (unset = high / 2 / off).
+            static const auto env_i = [](const char* name, int dflt) { const char* v = std::getenv(name); return v && *v ? std::atoi(v) : dflt; };
+            static const int env_bq = env_i("GDL_SCENE_BOUNCE_QUALITY", 3);
+            static const int env_bd = env_i("GDL_SCENE_BOUNCE_DEPTH", 2);
+            static const int env_ts = env_i("GDL_SCENE_TRANSLUCENT_SHADOWS", 0);
+            p.bounce_quality = opt.bounce_quality >= 0 ? opt.bounce_quality : env_bq;
+            p.bounce_depth = opt.bounce_depth >= 0 ? opt.bounce_depth : env_bd;
+            p.translucent_shadows = opt.translucent_shadows >= 0 ? opt.translucent_shadows : env_ts;
+            const int env_ao = env_i("GDL_SCENE_RT_ENHANCED_AO", -1);
+            p.enhanced_ao_shadows = env_ao >= 0 ? (env_ao != 0) : (rt_level >= gdl::rt::kHigh || rt_pt_level > 0);
+            const int env_rgbt = env_i("GDL_SCENE_RGB_TRANSLUCENT_SHADOWS", -1);
+            p.rgb_translucent_shadows = p.translucent_shadows > 0 && (env_rgbt >= 0 ? (env_rgbt != 0) : (relight_.mood > 0 || rt_level >= gdl::rt::kHigh || rt_pt_level > 0));
         }
         p.atmosphere = 0.0f;       // the per-pixel scatter of the composite is retired: rt_volume.h does the volume
         p.width = opt.width; p.height = opt.height;
@@ -6017,6 +7239,18 @@ struct SceneRenderer::Impl {
         p.window[0] = static_cast<uint32_t>(std::floor(wx0 * kx + 0.5f)); p.window[2] = std::min(opt.width, static_cast<uint32_t>(std::floor(wx1 * kx + 0.5f)));
         p.window[1] = static_cast<uint32_t>(std::floor((384.0f - wy1) * ky + 0.5f)); p.window[3] = std::min(opt.height, static_cast<uint32_t>(std::floor((384.0f - wy0) * ky + 0.5f)));
         p.viewp[0] = v.xscale; p.viewp[1] = v.yscale; p.viewp[2] = v.xcenter + wide_dx; p.viewp[3] = v.ycenter;
+        if (prev) {
+            const ViewState& pv = prev->view;
+            p.viewp_prev[0] = pv.xscale; p.viewp_prev[1] = pv.yscale;
+            p.viewp_prev[2] = pv.xcenter + wide_dx; p.viewp_prev[3] = pv.ycenter;
+            float c2p[3][4];
+            rows_from(mat_concat(pv.view_matrix, v.cam_matrix), c2p);
+            std::memcpy(p.cur_to_prev, c2p, sizeof c2p);
+        } else {
+            std::memcpy(p.viewp_prev, p.viewp, sizeof p.viewp);
+            const float id[12] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
+            std::memcpy(p.cur_to_prev, id, sizeof id);
+        }
         p.screen[0] = game_w; p.screen[1] = 384.0f; p.screen[2] = v.near_z > 0 ? v.near_z : 1.0f;
         p.jitter[0] = jx; p.jitter[1] = jy; p.prev_jitter[0] = rt_prev_jit[0]; p.prev_jitter[1] = rt_prev_jit[1];
         for (int k = 0; k < 3; ++k) p.light_vec[k] = st.light_vec[k];
@@ -6047,7 +7281,22 @@ struct SceneRenderer::Impl {
         p.srv_depth = kSrvDepth; p.srv_gbuf = kSrvGbuf; p.srv_albedo = kSrvAlbedo;
         p.srv_motion = kSrvPostMv; p.srv_colour = kSrvDst; p.srv_material = kSrvMaterial;
         stats.pt_lights = rt_pt_level > 0 ? p.light_count : 0;
-        if (rt_level >= gdl::rt::kHigh || rt_pt_level > 0) copy_destination(p.window);
+        if (rt_water) {
+            water_frame.relight_on = p.relight.on;
+            water_frame.relight[0] = p.relight.curve[0]; water_frame.relight[1] = p.relight.curve[1];
+            water_frame.relight[2] = p.relight.curve[2]; water_frame.relight[3] = p.relight.pre_scale;
+            water_frame.relight_emit = relight_values.rt_emit;
+            uint32_t wl = 0;
+            for (uint32_t li = 0; li < p.light_count && wl < 16u; ++li) {
+                const auto& l = p.lights[li];
+                if (l.direction_kind[3] > 0.5f || !(l.color_intensity[3] > 0.0f) || !(l.position_range[3] > 0.0f)) continue;
+                std::memcpy(water_frame.light_pos[wl], l.position_range, 16);
+                std::memcpy(water_frame.light_col[wl], l.color_intensity, 16);
+                ++wl;
+            }
+            water_frame.light_count = wl;
+        }
+        if (rt_level >= gdl::rt::kHigh || rt_pt_level > 0 || p.rt_reflections > 0) copy_destination(p.window);
         if (rt_debug_log)
             std::fprintf(stderr, "rt: light %.3f %.3f %.3f I %.1f shade %.1f %.1f %.1f %.1f scale %.2f instances %u blas %u lights %u window %u %u %u %u camY %.2f %.2f %.2f\n",
                          st.light_vec[0], st.light_vec[1], st.light_vec[2], st.light_intensity, st.shade[0], st.shade[1], st.shade[2], st.shade[3],
@@ -6376,17 +7625,19 @@ struct SceneRenderer::Impl {
         adopt_textures.clear();
         texture_finishes.clear();
         texture_glass.clear();
+        texture_beacon.clear();
         fxr.kinds.clear();
         animated_tids.clear();
         arrow_tids.clear();
         // texture ids are model slot << 16 | index and the slots are reused by the next level: what was learnt from the names
         // (water, goo, lava) must go with the textures, or the next level's sea keeps the previous level's "not water" verdict
-        audit_names.clear(); audit_name_retry.clear(); fluid_forget_textures(); ooze_models.clear();
+        audit_names.clear(); audit_name_retry.clear(); fluid_forget_textures(); ws_forget(); ooze_models.clear();
         tex_cache.clear(); hud_tex_cache.clear(); hud_hd_tex_cache.clear(); hud_alias_cache.clear(); lm_cache.clear(); mesh_cache.clear(); mask_card_cache.clear(); limb_meshes.clear(); retire(textures); material_leases.clear(); character_maps.clear();
         hd_movie_res = {}; hd_movie_tex = Tex(); hd_movie_name.clear(); hd_movie_frame = -1;   // its descriptor is reused
         if (rtvol) rtvol->reset_history();
         exposure_reset = true;   // [exposure] a level load: the next frame adopts its metered exposure at once
         living_fog_forget();            // living fog: source classes learnt from this level's texture names (scene_volume.inl)
+        teleport_fx.clear();
         if (rt) { rt->forget_all(); rt->collect(); rt->reset_history(); rt_ghosts.clear(); world_res.clear(); world_bytes = 0; ++tex_gen; }
         for (FrameCtx& c : ctx) retire(c.pending_uploads);
         geo.clear();
@@ -6462,7 +7713,7 @@ int SceneRenderer::pt_level() const { return impl_->rt ? impl_->rt_pt_level : 0;
 int SceneRenderer::lighting_mood() const { return impl_->relight_.mood; }
 void SceneRenderer::set_pt_level(int level) {
     if (!impl_->rt || !impl_->rt_pt_requested) return;       // the cache and light grid exist only when it was asked for at construction
-    const int l = std::clamp(level, 0, static_cast<int>(gdl::rt::kPtHigh));
+    const int l = std::clamp(level, 0, static_cast<int>(gdl::rt::kPtUltra));
     if (l != impl_->rt_pt_level) impl_->rt->reset_history();
     impl_->rt_pt_level = l;
 }

@@ -23,8 +23,11 @@ enum class Art {
     Arch,        // /shop SHP_BORDER_TOP: pewter arch with a jewel
     Claws,       // /shop S3_LOWR_BORDR: pewter claws (lower border; not loaded at present)
     Plaque,      // /shop SELECT_BOARDER: pewter plaque (not loaded at present)
+    AchievementEmblems, // achievement IDs followed by tier stars and locks
     Count
 };
+
+void draw_achievement_emblem(ImDrawList *list, int id, int tier, bool unlocked, ImVec2 a, ImVec2 b, ImU32 tint);
 
 struct Image {
     ImTextureRef texture;
@@ -53,6 +56,8 @@ bool draw_logo_pixel_perfect(ImDrawList *list, ImVec2 top_center, float max_w, f
 ImFont *title_font();
 // Grenze Gotisch, a readable blackletter (achievement pop-up); the title font if it is missing.
 ImFont *gothic_font();
+// The HD HUD's 16 x 8 ASCII glyph atlas (a31e5e1ec700002b, same texture used by the HUD Kills tally).
+Image hud_font_atlas();
 const ui::Palette &palette();
 // Applies the palette, shapes and fonts to the widgets (call each frame before drawing).
 void apply();

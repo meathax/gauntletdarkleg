@@ -165,7 +165,9 @@ const std::vector<StringField> &string_fields() {
         {"draw_distance",&PcSettings::draw_distance,{"arcade","extended","max"}},
         {"motion_blur",&PcSettings::motion_blur,{"off","low","high"}},
         {"volumetric_lighting",&PcSettings::volumetric_lighting,{"off","low","medium","high"}},
-        {"path_tracing",&PcSettings::path_tracing,{"off","low","medium","high"}},
+        {"god_rays",&PcSettings::god_rays,{"off","standard","high"}},
+        {"path_tracing",&PcSettings::path_tracing,{"off","low","medium","high","ultra"}},
+        {"rt_reflections",&PcSettings::rt_reflections,{"off","standard","high"}},
         {"bounce_quality",&PcSettings::bounce_quality,{"off","low","medium","high"}},
         {"bounce_depth",&PcSettings::bounce_depth,{"1","2","3","4"}},
         {"translucent_shadows",&PcSettings::translucent_shadows,{"off","low","high"}},
@@ -189,7 +191,7 @@ const std::vector<StringField> &string_fields() {
         {"transparent_surfaces",&PcSettings::transparent_surfaces,{"original","enhanced"}},
         {"environment_lighting",&PcSettings::environment_lighting,{"off","low","high"}},
         {"sky_quality",&PcSettings::sky_quality,{"off","enhanced","ultra"}},
-        {"lighting_mood",&PcSettings::lighting_mood,{"arcade","moody","dark"}},
+        {"lighting_mood",&PcSettings::lighting_mood,{"arcade","enhanced"}},
         {"rt_specular",&PcSettings::rt_specular,{"off","on"}},
         {"auto_exposure",&PcSettings::auto_exposure,{"off","on"}},
         {"baked_light_sources",&PcSettings::baked_light_sources,{"off","on"}},
@@ -197,9 +199,13 @@ const std::vector<StringField> &string_fields() {
         {"living_flames",&PcSettings::living_flames,{"off","on"}},
         {"surface_weathering",&PcSettings::surface_weathering,{"off","low","high"}},
         {"living_fog",&PcSettings::living_fog,{"off","standard","high"}},
-        {"geometry_detail",&PcSettings::geometry_detail,{"original","smoothed","enhanced"}},
+        {"dynamic_weather",&PcSettings::dynamic_weather,{"off","standard","high"}},
+        {"interactive_surfaces",&PcSettings::interactive_surfaces,{"off","on"}},
+        {"geometry_detail",&PcSettings::geometry_detail,{"original","smoothed","enhanced","ultra"}},
         {"character_shading",&PcSettings::character_shading,{"off","enhanced","ultra"}},
         {"pickup_models",&PcSettings::pickup_models,{"off","on"}},
+        {"world_props",&PcSettings::world_props,{"off","on"}},
+        {"color_grading",&PcSettings::color_grading,{"off","subtle","gothic"}},
         {"select_3d_models",&PcSettings::select_3d_models,{"off","on"}},
         {"hd_world_textures",&PcSettings::hd_world_textures,{"original","enhanced"}},
         {"hd_hud_textures",&PcSettings::hd_hud_textures,{"original","enhanced"}},
@@ -228,7 +234,7 @@ const std::vector<StringField> &string_fields() {
 constexpr BoolField bool_fields[]={
     {"smooth_analog",&PcSettings::smooth_analog},
     {"cheat_unlock_characters",&PcSettings::cheat_unlock_characters},
-    {"console_saves",&PcSettings::console_saves},{"free_play",&PcSettings::free_play},{"continue_countdown",&PcSettings::continue_countdown},
+    {"console_saves",&PcSettings::console_saves},{"free_play",&PcSettings::free_play},{"continue_countdown",&PcSettings::continue_countdown},{"ingame_notifications",&PcSettings::ingame_notifications},
     {"code_characters",&PcSettings::code_characters},
     {"material_remaster",&PcSettings::material_remaster},{"hdr",&PcSettings::hdr},{"hardware_fog",&PcSettings::hardware_fog},{"crt_hot_reload",&PcSettings::crt_hot_reload},{"start_opens_pause",&PcSettings::start_opens_pause},{"update_check",&PcSettings::update_check},
     {"widescreen",&PcSettings::widescreen},{"ambient_light",&PcSettings::ambient_light},{"wide_activation",&PcSettings::wide_activation},{"wide_gameplay",&PcSettings::wide_gameplay},{"low_latency",&PcSettings::low_latency},{"vrr",&PcSettings::vrr},
@@ -248,6 +254,7 @@ constexpr FloatField float_fields[]={
     {"safe_area",&PcSettings::safe_area,0.5f,1.0f},{"saturation",&PcSettings::saturation,0.0f,2.0f},
     {"contrast",&PcSettings::contrast,0.0f,2.0f},{"audio_boost_db",&PcSettings::audio_boost_db,0.0f,24.0f},
     {"audio_music_volume",&PcSettings::audio_music_volume,0.0f,100.0f},{"audio_ambience_volume",&PcSettings::audio_ambience_volume,0.0f,100.0f},
+    {"menu_music_volume",&PcSettings::menu_music_volume,0.0f,100.0f},
     {"health_gold_cost",&PcSettings::health_gold_cost,0.0f,4.0f},
     {"rumble_strength",&PcSettings::rumble_strength,0.0f,1.0f},
 };
@@ -287,6 +294,8 @@ void set_preset_options(PcSettings &s,const std::string &id) {
         s.ray_traced_lighting=high?"ultra":medium?"medium":"off";
         s.ray_traced_gi=high?"high":medium?"medium":"off";
         s.volumetric_lighting=high?"high":medium?"low":"off";
+        s.god_rays=high?"high":medium?"standard":"off";
+        s.rt_reflections=high?"high":"off";
         s.scene_depth_of_field=high?"cinematic":"off";
         s.particle_quality=high?"ultra":medium?"enhanced":"original";
         s.material_model=low?"original":"pbr";
@@ -299,14 +308,18 @@ void set_preset_options(PcSettings &s,const std::string &id) {
         s.transparent_surfaces=high?"enhanced":medium?"enhanced":"original";
         s.environment_lighting=high?"high":medium?"low":"off";
         s.sky_quality=high?"ultra":medium?"enhanced":"off";   // docs/NEXTGEN_OPTIONS_sky.md
-        s.lighting_mood=high?"dark":"moody";s.auto_exposure="on";   // docs/DARK_WORLD_PLAN.md
+        s.lighting_mood="enhanced";s.auto_exposure="on";   // docs/DARK_WORLD_PLAN.md
         s.rt_specular=low?"off":"on";s.living_flames=low?"off":"on";
         s.baked_light_sources=high?"on":"off";s.hero_light=high?"soft":"off";
         s.surface_weathering=high?"high":"low";
         s.living_fog=high?"high":medium?"standard":"off";
+        s.dynamic_weather=high?"high":medium?"standard":"off";
+        s.interactive_surfaces=high?"on":"off";
         s.geometry_detail=high?"enhanced":medium?"smoothed":"original";
         s.character_shading=high?"ultra":medium?"enhanced":"off";   // docs/NEXTGEN_OPTIONS_characters.md
         s.pickup_models=low?"off":"on";                              // docs/NEXTGEN_OPTIONS_props.md
+        s.world_props=high?"on":"off";
+        s.color_grading=high?"gothic":medium?"subtle":"off";
         s.select_3d_models="off";                                    // runtime/select3d: removed (2D art redrawn instead)
         s.hd_world_textures="enhanced";
         s.hd_hud_textures="enhanced";
@@ -348,6 +361,8 @@ void set_preset_options(PcSettings &s,const std::string &id) {
     s.ray_traced_lighting=enhanced?"medium":"off";
     s.ray_traced_gi=enhanced?"high":"off";
     s.volumetric_lighting=enhanced?"high":"off";
+    s.god_rays=enhanced?"standard":"off";
+    s.rt_reflections=enhanced?"standard":"off";
     s.scene_depth_of_field=enhanced?"cinematic":"off";
     s.particle_quality=enhanced?"ultra":"original";
     s.material_model=enhanced?"pbr":"original";
@@ -360,14 +375,18 @@ void set_preset_options(PcSettings &s,const std::string &id) {
     s.transparent_surfaces=enhanced?"enhanced":"original";
     s.environment_lighting=enhanced?"low":"off";
     s.sky_quality=enhanced?"enhanced":"off";
-    s.lighting_mood=enhanced?"moody":"arcade";s.auto_exposure=enhanced?"on":"off";
+    s.lighting_mood=enhanced?"enhanced":"arcade";s.auto_exposure=enhanced?"on":"off";
     s.rt_specular=enhanced?"on":"off";s.living_flames=enhanced?"on":"off";
     s.baked_light_sources="off";s.hero_light="off";
     s.surface_weathering=enhanced?"low":"off";
     s.living_fog=enhanced?"standard":"off";
+    s.dynamic_weather=enhanced?"standard":"off";
+    s.interactive_surfaces="off";
     s.geometry_detail=enhanced?"smoothed":"original";
     s.character_shading=enhanced?"enhanced":"off";
     s.pickup_models=enhanced?"on":"off";
+    s.world_props="off";
+    s.color_grading=enhanced?"subtle":"off";
     s.select_3d_models="off";   // runtime/select3d: removed; the select art is the redrawn 2D panels
     s.hd_world_textures="enhanced";
     s.hd_hud_textures="enhanced";
@@ -415,10 +434,10 @@ bool assign_setting(PcSettings &s,const std::string &key,const std::string &valu
         s.ray_traced_lighting="ultra";s.ray_traced_gi="high";
     }
     else if(key=="ray_traced_gi"&&value=="ultra")s.ray_traced_gi="high";
-    // lighting_mood was a removed, never-wired control (faithful, enhanced, moody; builds of 2026-11-19) that old files keep as an
-    // unknown key; the key now names the dark-world lighting mood. Its two retired values read as the arcade mood instead of
-    // rejecting the whole file; "moody" is a value of both and is taken as it is.
-    else if(key=="lighting_mood"&&(value=="faithful"||value=="enhanced"))s.lighting_mood="arcade";
+    // Legacy lighting_mood values from earlier builds ("faithful" -> arcade; "moody" / "dark" -> enhanced) migrate cleanly
+    // instead of rejecting an existing settings file.
+    else if(key=="lighting_mood"&&value=="faithful")s.lighting_mood="arcade";
+    else if(key=="lighting_mood"&&(value=="moody"||value=="dark"))s.lighting_mood="enhanced";
     // Health costs half the original 0.5 gold per health: files holding a former default (0.5, or 0.2 from the
     // reverted gold economy) take the new 0.25.
     else if(key=="health_gold_cost"&&(value=="0.5"||value=="0.2"))s.health_gold_cost=0.25f;
@@ -469,6 +488,7 @@ bool assign_setting(PcSettings &s,const std::string &key,const std::string &valu
             else if(key==prefix+"analog_deadzone"){s.analog_deadzone[p]=integer(value);found=true;}
             else if(key==prefix+"axis_deadzone"){s.axis_deadzone[p]=integer(value);found=true;}
             else if(key==prefix+"hold_to_attack"){s.hold_to_attack[p]=boolean(value);found=true;}
+            else if(key==prefix+"turbo_cues"){s.turbo_cues[p]=boolean(value);found=true;}
             else if(key==prefix+"hold_to_attack_rate"){s.hold_to_attack_rate[p]=nonnegative(value);found=true;}
             else if(key==prefix+"stick_sensitivity"){s.stick_sensitivity[p]=real(value);found=true;}
             else if(key==prefix+"rumble"){s.rumble[p]=boolean(value);found=true;}
@@ -569,7 +589,7 @@ bool PcSettings::operator==(const PcSettings &other) const {
            gamma==other.gamma&&sharpness==other.sharpness&&scanline_strength==other.scanline_strength&&
            show_performance==other.show_performance&&pause_unfocused==other.pause_unfocused&&skip_boot==other.skip_boot&&
            gamepad_bindings==other.gamepad_bindings&&gamepad_devices==other.gamepad_devices&&analog_deadzone==other.analog_deadzone&&
-           operator_keys==other.operator_keys&&operator_pad==other.operator_pad&&hold_to_attack==other.hold_to_attack&&
+           operator_keys==other.operator_keys&&operator_pad==other.operator_pad&&hold_to_attack==other.hold_to_attack&&turbo_cues==other.turbo_cues&&
            hold_to_attack_rate==other.hold_to_attack_rate&&axis_deadzone==other.axis_deadzone&&unknown_keys==other.unknown_keys&&
            stick_sensitivity==other.stick_sensitivity&&rumble==other.rumble&&
            crt_params==other.crt_params;
@@ -584,7 +604,7 @@ PcSettings merge_menu_changes(const PcSettings &file,const PcSettings &session,c
     GDL_MERGE(scanline_strength);GDL_MERGE(show_performance);GDL_MERGE(pause_unfocused);GDL_MERGE(skip_boot);GDL_MERGE(volume);GDL_MERGE(ui_scale);
     for(unsigned player=0;player<4;++player) {
         GDL_MERGE(gamepad_devices[player]);GDL_MERGE(analog_deadzone[player]);
-        GDL_MERGE(hold_to_attack[player]);GDL_MERGE(hold_to_attack_rate[player]);GDL_MERGE(axis_deadzone[player]);
+        GDL_MERGE(hold_to_attack[player]);GDL_MERGE(turbo_cues[player]);GDL_MERGE(hold_to_attack_rate[player]);GDL_MERGE(axis_deadzone[player]);
         GDL_MERGE(stick_sensitivity[player]);GDL_MERGE(rumble[player]);
         for(unsigned action=0;action<9;++action){GDL_MERGE(keys[player][action]);GDL_MERGE(gamepad_bindings[player][action]);}
     }
@@ -702,7 +722,7 @@ void PcSettings::save(const std::string &path,const OutputPathGuard *supplied_gu
     for(unsigned p=0;p<4;p++) {
         serialized<<"p"<<p+1<<"_gamepad_device="<<gamepad_devices[p]<<"\np"<<p+1<<"_analog_deadzone="<<analog_deadzone[p]<<"\n";
         serialized<<"p"<<p+1<<"_axis_deadzone="<<axis_deadzone[p]<<"\np"<<p+1<<"_hold_to_attack="<<hold_to_attack[p]
-                  <<"\np"<<p+1<<"_hold_to_attack_rate="<<hold_to_attack_rate[p]<<"\n";
+                  <<"\np"<<p+1<<"_hold_to_attack_rate="<<hold_to_attack_rate[p]<<"\np"<<p+1<<"_turbo_cues="<<turbo_cues[p]<<"\n";
         serialized<<"p"<<p+1<<"_stick_sensitivity="<<stick_sensitivity[p]<<"\np"<<p+1<<"_rumble="<<rumble[p]<<"\n";
         for(unsigned a=0;a<9;a++) {
             serialized<<"p"<<p+1<<"_"<<actions[a]<<"="<<keys[p][a]<<"\n";
@@ -777,7 +797,9 @@ static void visit_enhancement_preset(EnhancementPreset preset,Visit visit) {
     field(&PcSettings::rt_world_geometry,   "nearby",   "nearby",   "nearby",   "nearby",   "nearby",   "nearby",   "nearby");
     field(&PcSettings::draw_distance,       "arcade",   "arcade",   "extended", "max",      "max",      "max",      "max");
     field(&PcSettings::volumetric_lighting, "off",      "off",      "off",      "low",      "high",     "medium",   "high");
-    field(&PcSettings::path_tracing,        "off",      "off",      "off",      "off",      "off",      "off",      "high");
+    field(&PcSettings::god_rays,            "off",      "off",      "standard", "standard", "high",     "high",     "high");
+    field(&PcSettings::path_tracing,        "off",      "off",      "off",      "off",      "off",      "off",      "ultra");
+    field(&PcSettings::rt_reflections,      "off",      "off",      "off",      "standard", "high",     "standard", "high");
     field(&PcSettings::bounce_quality,      "high",     "low",      "medium",   "high",     "high",     "high",     "high");
     field(&PcSettings::bounce_depth,        "2",        "1",        "2",        "2",        "3",        "3",        "4");
     field(&PcSettings::translucent_shadows, "off",      "off",      "low",      "low",      "high",     "high",     "high");
@@ -797,7 +819,7 @@ static void visit_enhancement_preset(EnhancementPreset preset,Visit visit) {
     field(&PcSettings::transparent_surfaces,"original", "original", "enhanced", "enhanced", "enhanced", "enhanced", "enhanced");
     field(&PcSettings::environment_lighting,"off",      "off",      "low",      "low",      "high",     "high",     "high");
     field(&PcSettings::sky_quality,         "off",      "off",      "enhanced", "enhanced", "ultra",    "ultra",    "ultra");
-    field(&PcSettings::lighting_mood,       "arcade",   "moody",    "moody",    "moody",    "dark",     "dark",     "dark");
+    field(&PcSettings::lighting_mood,       "arcade",   "enhanced", "enhanced", "enhanced", "enhanced", "enhanced", "enhanced");
     field(&PcSettings::auto_exposure,       "off",      "on",       "on",       "on",       "on",       "on",       "on");
     field(&PcSettings::rt_specular,         "off",      "off",      "on",       "on",       "on",       "on",       "on");
     field(&PcSettings::living_flames,       "off",      "off",      "on",       "on",       "on",       "on",       "on");
@@ -805,9 +827,13 @@ static void visit_enhancement_preset(EnhancementPreset preset,Visit visit) {
     field(&PcSettings::hero_light,          "off",      "off",      "off",      "soft",     "soft",     "soft",     "soft");
     field(&PcSettings::surface_weathering,  "off",      "low",      "low",      "high",     "high",     "high",     "high");
     field(&PcSettings::living_fog,          "off",      "off",      "standard", "high",     "high",     "high",     "high");
-    field(&PcSettings::geometry_detail,     "original", "original", "smoothed", "smoothed", "enhanced", "smoothed", "enhanced");
+    field(&PcSettings::dynamic_weather,     "off",      "off",      "standard", "standard", "high",     "high",     "high");
+    field(&PcSettings::interactive_surfaces,"off",      "off",      "off",      "on",       "on",       "on",       "on");
+    field(&PcSettings::geometry_detail,     "original", "original", "smoothed", "smoothed", "ultra",    "enhanced", "ultra");
     field(&PcSettings::character_shading,   "off",      "off",      "enhanced", "enhanced", "ultra",    "ultra",    "ultra");
     field(&PcSettings::pickup_models,       "off",      "off",      "on",       "on",       "on",       "on",       "on");
+    field(&PcSettings::world_props,         "off",      "off",      "off",      "on",       "on",       "on",       "on");
+    field(&PcSettings::color_grading,       "off",      "off",      "subtle",   "gothic",   "gothic",   "gothic",   "gothic");
     field(&PcSettings::hd_world_textures,   "original", "enhanced", "enhanced", "enhanced", "enhanced", "enhanced", "enhanced");
     field(&PcSettings::hd_hud_textures,     "original", "enhanced", "enhanced", "enhanced", "enhanced", "enhanced", "enhanced");
 }
@@ -913,17 +939,23 @@ const std::vector<SettingInfo> &setting_catalog() {
         {"transparent_surfaces","Surfaces","Transparent surfaces","original, enhanced","original",S::Live,"GDL_SCENE_TRANSPARENCY. Enhanced adds screen-space refraction, absorption and Fresnel reflection for classified water and glass while Original preserves captured blend behavior.",true},
         {"environment_lighting","Lighting","Environment lighting","off, low, high","off",S::Live,"GDL_SCENE_ENVIRONMENT. Low adds restrained per-scene sky/ground material and reflection fill; High adds a stronger bounded response. Off keeps the captured lighting response."},
         {"sky_quality","Water","Sky and atmosphere","off, enhanced, ultra","off",S::Live,"GDL_SCENE_SKY (off, enhanced, ultra). Takes each level's sky colours from its own backdrop art: smooth, de-banded distant backdrops, height fog and aerial perspective so distant scenery fades into its horizon, an authored sun or moon per realm with glare, a high cloud layer, and that sky lighting ray-traced and environment lighting. Ultra adds ray-marched cloud banks over the void of the sky levels. Indoor levels get no sky. Off is the arcade picture."},
-        {"lighting_mood","Lighting","Lighting mood","arcade, moody, dark","arcade",S::Live,"GDL_SCENE_LIGHTING_MOOD (arcade, moody, dark). Compresses the baked fill light per realm so lights shape the rooms; actors keep their key light (docs/NEXTGEN_OPTIONS_relight.md)."},
+        {"lighting_mood","Lighting","Lighting mood","arcade, enhanced","arcade",S::Live,"GDL_SCENE_LIGHTING_MOOD (arcade, enhanced). Compresses the baked fill light per stage and boss arena for a dark gothic fantasy look; actors keep their key light (docs/NEXTGEN_OPTIONS_relight.md)."},
         {"auto_exposure","Lighting","Auto exposure","off, on","off",S::Live,"GDL_SCENE_AUTO_EXPOSURE (off, on). Histogram exposure of the 3D picture, white-preserving tone curve, bloom of real intensities; limits follow the lighting mood (docs/NEXTGEN_OPTIONS_exposure.md)."},
         {"rt_specular","Lighting","Ray-traced highlights","off, on","off",S::Live,"GDL_SCENE_RT_SPECULAR (off, on). GGX highlight of each traced light on the material's roughness and metal; needs ray-traced lighting."},
         {"baked_light_sources","Lighting","Level light sources","off, on","off",S::Live,"GDL_SCENE_BAKED_LIGHTS (off, on). Light pools of the level's light maps become shadowed lights; daylight pools are left out (docs/NEXTGEN_OPTIONS_lights.md)."},
         {"hero_light","Lighting","Hero light","off, soft, strong","off",S::Live,"GDL_SCENE_HERO_LIGHT (off, soft, strong). A class-tinted light carried by each hero; strength follows the lighting mood."},
         {"living_flames","Lighting","Living flames","off, on","off",S::Live,"GDL_SCENE_LIVING_FLAMES (off, on). Torch-class lights flicker and move their shadows; lava, lamps and spells stay steady."},
+        {"rt_reflections","Lighting","Ray-traced glossy reflections","off, standard, high","off",S::Live,"GDL_SCENE_RT_REFLECTIONS (off, standard, high). Dedicated GGX VNDF specular ray-traced reflection pass on wet stone, puddles, marble, ice and metal armour with roughness-adaptive bilateral denoising. Needs ray-traced lighting."},
+        {"god_rays","Lighting","Volumetric god rays","off, standard, high","off",S::Live,"GDL_SCENE_GOD_RAYS (off, standard, high). Shadowed volumetric sun and moon crepuscular light shafts through arches, columns and mist across outdoor and vaulted stages."},
         {"living_fog","Water","Living fog","off, standard, high","off",S::Live,"GDL_SCENE_LIVING_FOG (off, standard, high). Drifting volumetric air and a ground mist that lies on the floor, pools in pits, parts round heroes and blasts and glows in the scene's light; with or without ray tracing; replaces the layered ground mist while on (docs/NEXTGEN_OPTIONS_fog.md)."},
+        {"dynamic_weather","Surfaces","Dynamic realm weather","off, standard, high","off",S::Live,"GDL_SCENE_WEATHER (off, standard, high). Per-realm rain curtains, alpine blizzards, volcanic embers, desert dust sheets and distant storm lightning, plus raindrop puddle ripples, wet wall rivulets and subtle outdoor weather audio."},
+        {"interactive_surfaces","Surfaces","Interactive water & trails","off, on","off",S::Live,"GDL_SCENE_INTERACTIVE_SURFACES (off, on). 2D world-anchored wave-equation water and puddle ripples driven by heroes, enemies and impacts, plus recessed persistent boot trails in snow, sand and mud."},
         {"surface_weathering","Surfaces","Surface weathering","off, low, high","off",S::Live,"GDL_SCENE_WEATHERING (off, low, high). World-space grime, damp, puddles, moss, dust and frost on the light-mapped world; characters, pickups, liquids and glowing surfaces are left alone (docs/NEXTGEN_OPTIONS_weathering.md)."},
-        {"geometry_detail","Surfaces","Geometry detail","original, smoothed, enhanced","original",S::Live,"GDL_SCENE_GEOMETRY (0, 1, 2). Original uses the exact triangle list, Smoothed improves eligible low-polygon silhouettes, and Enhanced enables the strongest bounded refinement. Collision and gameplay stay unchanged."},
+        {"geometry_detail","Surfaces","Geometry detail","original, smoothed, enhanced, ultra","original",S::Live,"GDL_SCENE_GEOMETRY (0, 1, 2, 3). Original uses the exact triangle list, Smoothed and Enhanced refine silhouettes on CPU, and Ultra adds adaptive GPU PN-triangle tessellation and high-budget surface displacement. Collision and gameplay stay unchanged."},
         {"character_shading","Surfaces","Character shading","off, enhanced, ultra","off",S::Live,"GDL_SCENE_CHARACTER_SHADING (off, enhanced, ultra). Heroes, enemies and bosses get a shading model per painted region instead of one generic surface: skin with soft scattering past the shadow line, metal armour with sharp highlights and reflections, cloth with a soft sheen, hair and fur with strand highlights, leather, and gems that glint (Ultra). A rim light follows the scene light and keeps characters readable in dark dungeons. Works with ray-traced lighting on or off. Costs under 0.1 ms on an RTX 4090 at 1440p; changing it recreates the scene renderer on Apply."},
         {"pickup_models","Surfaces","3D pickups","off, on","off",S::Live,"GDL_SCENE_PROPS (0, 1). Keys, apples and the hammer power-up are drawn as textured 3D models instead of the arcade's flat picture cards: gold, fruit skin, steel and wood with their own normal, roughness and metal maps, lit by the game's lights, casting and receiving ray-traced and path-traced light. They stand where the card stood, at its size, and turn like it. Other pickups keep their cards. Keys, food, bottles and the time and invulnerability icons carry a glint (a light sweep over the model, four-ray sparkles and a few drifting motes) so they stand out on a dark floor. Pickup behaviour is unchanged. No measurable cost on an RTX 4090; changing it recreates the scene renderer on Apply."},
+        {"world_props","Surfaces","3D barrels & chests","off, on","off",S::Live,"GDL_SCENE_WORLD_PROPS (0, 1). Replaces wooden, explosive and poison barrels and treasure chests with high-detail procedural 3D PBR models including articulated lids and coin mounds. Collision and gameplay stay unchanged."},
+        {"color_grading","Post & HDR","Cinematic colour grading","off, subtle, gothic","off",S::Live,"GDL_SCENE_COLOR_GRADING (off, subtle, gothic). Per-realm dark gothic fantasy SDR split-toning and filmic contrast applied to 3D gameplay only. Never touches the HUD, text or menus."},
         {"select_3d_models","Surfaces","3D heroes on select screen (removed)","off, on","off",S::Stored,"the 3D heroes were removed; the select screen shows the redrawn 2D art whatever this says"},
         {"hd_world_textures","Surfaces","HD world textures","original, enhanced","enhanced",S::Live,"GDL_HD_TEXTURES (0, 1). Uses bundled redrawn character outfits and the optional hd_textures pack for terrain, buildings and props. Unlisted textures keep their arcade art. Switches on Apply."},
         {"hd_movies","Surfaces","HD cinematics","enhanced, original","enhanced",S::Live,"Shows the cinematics upscaled offline with SeedVR2-7B (optional hd_movies pack beside the program) in the 4:3 picture, with the game's own timing, fades and soundtrack; text the game prints over a movie stays the original. Original shows the arcade's 256 x 256 frames. Inert without the pack. The pack holds only derived art; the game still reads the player's own data. Arcade Original preset: original."},
@@ -962,10 +994,11 @@ const std::vector<SettingInfo> &setting_catalog() {
         {"console_saves","Play style","Save progress automatically","0, 1","1",S::Live,"heroes in a level are saved with the game's own commit (PassportPlayerCommit) every minute, when the pause menu opens and when the window closes; the save files are written within 2 s of a change (docs/console_play.md)"},
         {"free_play","Play style","Free play","0, 1","1",S::Live,"holds the I/O ASIC free-play bit (0x8020E214 bit 0): starting, joining and continuing need no coins; off: the operator's pricing (coins); local play only"},
         {"health_gold_cost","Play style","Health cost in gold","0-4 gold per health point","0.25",S::Live,"free play only: buying health and continuing cost this much gold per health point of one purchase (operator option, 300-1000 health); a top-up needs the full price; a continue with the price comes back at full health, without it free at half health; 0: free"},
-        {"health_hint","Play style","Buy health hint","smart, always, off","smart",S::Live,"free play with gold-priced health: a pill above a player's HUD plate shows the buy button (Y / triangle / X, H or Keypad 4), a heart and the price; smart: only while that player's health is under 400 and they can pay, two heartbeats then still, dims after 6 s, beats again only after the health recovered over 600; always: whenever they can pay; off: never (runtime/ui/health_hint.h)"},
+        {"health_hint","Play style","Buy health hint","smart, always, off","smart",S::Live,"free play with gold-priced health: a badge inside the bottom-right of a player's HUD plate shows the buy button (Y / triangle / X, H or Keypad 4), a heart and the price; smart: only while that player's health is under 400 and they can pay, two heartbeats then still, dims after 6 s, beats again only after the health recovered over 600; always: whenever they can pay; off: never (runtime/ui/health_hint.h)"},
         {"game_rate","Display","Game frame rate","arcade, 60, uncapped","uncapped",S::Live,"g_minFieldsPerFrame (0x8021CC34) held at 1 in a level being played (runtime/game_rate.h): the game runs its logic and drawing 60 times a second instead of 30, same game speed; 60 also caps presentation at 60, uncapped leaves it to the frame rate limit and interpolation. Local play only; demos, movies, replays keep 30"},
         {"boss_pace","Play style","Boss pace","arcade, balanced, fast","balanced",S::Live,"damage factor of each hero against bosses by heroes in play (table 0x801570B8, CritterHurt): arcade 1/0.5/0.3/0.2 for 1-4 players, balanced 2/0.9/0.55/0.4, fast 3/1.25/0.75/0.55; local play only (runtime/boss_pace.h)"},
         {"continue_countdown","Play style","Continue countdown","0, 1","0",S::Live,"off: the continue offer does not time out; Fight, Magic or Turbo still count it down to give up"},
+        {"ingame_notifications","Play style","On-screen notifications","0, 1","0",S::Live,"off: hides the arcade's central parchment notification banners in play (turbo attack callouts, hints, tips, level-ups) by holding G_HELP_LIMIT (0x8021D0C8) at 0 and dismissing any active banner; on restores the arcade limit (0x80); local play only"},
         {"code_characters","Cheats","Code characters on the select screen","0, 1","1",S::Live,"Left/Right past either end of the character select row (clamp at 0x80084174; after the hidden twins with the Unlock cheat) walks the 26 code characters of G_PASSPORT_MODELS 0x80152F4C for any player, without initials or PIN; the game loads the base class (entry +4) and PlayerLoad (0x8001D7E0) gets the character's model directory in record +0xD0; off: only the arcade's passport code in the bound player slot; online and LAN it applies to the player at this PC only and travels in that player's synced input (PadState::flags), so every peer loads the same models (runtime/code_characters.h)"},
         {"start_opens_pause","Controls","Controller Start opens the pause menu","0, 1","1",S::Live,"on: a controller's Start pauses and A presses the arcade START only while that player is not in play (joining, continue); off: Start is the arcade START"},
         {"pN_gamepad_device","Controls","Player N controller","auto, none, a controller identity","auto",S::Live,"N is 1-4"},
@@ -973,6 +1006,7 @@ const std::vector<SettingInfo> &setting_catalog() {
         {"pN_analog_deadzone","Controls","Stick dead zone / 8-way threshold","0-30000","12000",S::Live,"Radial dead zone for smooth analog movement; digital threshold otherwise."},
         {"pN_axis_deadzone","Controls","49-way stick dead zone","0-30000","0",S::Live,"",true},
         {"pN_hold_to_attack","Controls","Hold Fight to repeat","0, 1","0",S::Live,""},
+        {"pN_turbo_cues","Controls","Turbo ready cues","0, 1","1",S::Live,"GDL_SCENE_TURBO_CUES (hex mask of players). When rage reaches a turbo tier (30, 60, full): the gauge lights with tier notches, a rising chime, a rumble tick (a double thump at full), the hero glows and a ring pulses out; at full the gauge and the face frame glow in the player's colour."},
         {"pN_stick_sensitivity","Controls","Stick sensitivity","0.25-3","1",S::Live,"multiplies the left stick's travel before the 8-way threshold and the 49-way reading",true},
         {"pN_rumble","Controls","Vibration","0, 1","1",S::Live,"the controller vibrates when that player's character loses health"},
         {"rumble_strength","Controls","Vibration strength","0-1","0.7",S::Live,""},
@@ -989,7 +1023,8 @@ const std::vector<SettingInfo> &setting_catalog() {
         {"audio_device","Audio","Output device","a playback device name, empty for the system default","(empty)",S::Live,"switches on Apply; a device that is gone falls back to the system default"},
         {"audio_boost_db","Audio","Output boost","0-24 dB","12",S::Live,"makeup gain for the quiet arcade mix; a limiter prevents clipping; GDL_AUDIO_GAIN_DB in the environment wins"},
         {"audio_music_volume","Audio","Music volume","0-100 %","100",S::Live,"level of the music; gain (percent/100)^2, so 50 % is about -12 dB; needs Music = enhanced, which runs the music apart from the effects"},
-        {"audio_ambience_volume","Audio","Ambience volume","0-100 %","50",S::Live,"level of the HD ambience (each level's soundscape under the music: beds and the sounds placed around you); gain (percent/100)^2, so the default 50 % is about -12 dB below the designed level; needs HD sound = enhanced"},
+        {"menu_music_volume","Audio","Menu music volume","0-100 %","80",S::Live,"level of the main menu soundtrack (Castle Stronghold, castle1.s, from your own game data); linear, 80 % plays it at 80 % of its target level"},
+        {"audio_ambience_volume","Audio","Ambience volume","0-100 %","75",S::Live,"level of the HD gothic ambience (each level's soundscape, wind gusts, and positional spots under the music); gain (percent/100)^1.45, default 75 % (~-3.6 dB); needs HD sound = enhanced"},
         {"audio_resampler","Audio","Resampler","standard, high_quality","high_quality",S::Live,"high_quality (default) converts the 31.25 kHz DCS stream to the device rate with a 128-tap band-limited filter (no imaging above 15.6 kHz); standard is SDL's converter",true},
         {"audio_dynamics","Audio","Dynamic range","full, tv, night","full",S::Live,"full keeps the original dynamics; tv and night compress loud and quiet passages closer together for speakers and late-night play"},
         {"audio_spatial","Audio","Speaker layout","stereo, wide, headphones, surround_5_1, surround_7_1","stereo",S::Live,"headphones = virtual speakers with a spherical-head model; surround upmixes to 5.1/7.1 when the device has the channels, otherwise plays stereo"},
@@ -1034,6 +1069,8 @@ std::vector<std::pair<std::string,std::string>> scene_option_environment(const P
     add("GDL_SCENE_RT",settings.ray_traced_lighting,settings.ray_traced_lighting!="off");
     add("GDL_SCENE_RT_GI",settings.ray_traced_gi,settings.ray_traced_gi!="off");
     add("GDL_SCENE_PT",settings.path_tracing,settings.path_tracing!="off");
+    add("GDL_SCENE_RT_REFLECTIONS",traced?settings.rt_reflections:std::string("off"),traced&&settings.rt_reflections!="off");
+    add("GDL_SCENE_GOD_RAYS",settings.god_rays,settings.god_rays!="off");
     // Bounce lighting controls (numbers, the renderer reads them with atoi): quality scales the bounce ray/cache budget,
     // depth is the path-tracing indirect bounce count. Translucent shadows and wind are read by the renderer/shader too.
     add("GDL_SCENE_BOUNCE_QUALITY",settings.bounce_quality=="high"?"3":settings.bounce_quality=="medium"?"2":settings.bounce_quality=="low"?"1":"0",settings.bounce_quality!="high");
@@ -1085,10 +1122,19 @@ std::vector<std::pair<std::string,std::string>> scene_option_environment(const P
     add("GDL_SCENE_HERO_LIGHT",settings.hero_light,settings.hero_light!="off");
     add("GDL_SCENE_LIVING_FLAMES",settings.living_flames,settings.living_flames!="off");
     add("GDL_SCENE_WEATHERING",settings.surface_weathering,settings.surface_weathering!="off");   // scene_weathering.h
-    add("GDL_SCENE_LIVING_FOG",settings.living_fog,settings.living_fog!="off");   // scene_fog_flow.h, rt_fog.hlsl
-    add("GDL_SCENE_GEOMETRY",settings.geometry_detail=="enhanced"?"2":settings.geometry_detail=="smoothed"?"1":"0",settings.geometry_detail!="original");
+    add("GDL_SCENE_LIVING_FOG",settings.living_fog,settings.living_fog!="off");
+    add("GDL_SCENE_WEATHER",settings.dynamic_weather,settings.dynamic_weather!="off");
+    add("GDL_SCENE_INTERACTIVE_SURFACES",settings.interactive_surfaces,settings.interactive_surfaces!="off");
+    {   // turbo ready cues on the HUD (spfx_hud_shimmer): a hex mask of the players who keep them
+        unsigned mask=0;for(int p=0;p<4;++p)if(settings.turbo_cues[p])mask|=1u<<p;
+        static const char hex[]="0123456789ABCDEF";
+        add("GDL_SCENE_TURBO_CUES",std::string(1,hex[mask]),mask!=0xFu);
+    }   // scene_fog_flow.h, rt_fog.hlsl
+    add("GDL_SCENE_GEOMETRY",settings.geometry_detail=="ultra"?"3":settings.geometry_detail=="enhanced"?"2":settings.geometry_detail=="smoothed"?"1":"0",settings.geometry_detail!="original");
     add("GDL_SCENE_CHARACTER_SHADING",settings.character_shading,settings.character_shading!="off");
     add("GDL_SCENE_PROPS",settings.pickup_models=="on"?"1":"0",settings.pickup_models!="off");   // 3D pickup models (scene_props.h)
+    add("GDL_SCENE_WORLD_PROPS",settings.world_props=="on"?"1":"0",settings.world_props!="off"); // 3D barrels & chests (world_props.gdlprop)
+    add("GDL_SCENE_COLOR_GRADING",settings.color_grading,settings.color_grading!="off");         // per-realm SDR cinematic grading (scene_grade.h)
     add("GDL_HD_TEXTURES",settings.hd_world_textures=="enhanced"?"1":"0",settings.hd_world_textures!="enhanced");
     add("GDL_HD_HUD",settings.hd_hud_textures=="enhanced"?"1":"0",settings.hd_hud_textures!="enhanced");
     add("GDL_SCENE_ENHANCEMENTS",std::to_string(settings.enhancement_mask()),true);
@@ -1114,8 +1160,12 @@ std::vector<std::pair<std::string,std::string>> renderer_environment(const PcSet
         } else {
             variables.emplace_back("GDL_RENDER_EXACT","0");
             // 0: the renderer's own "match" (smallest multiple of 384 lines that
-            // covers the height of the display).
-            variables.emplace_back("GDL_RENDER_SCALE",settings.internal_scale?std::to_string(settings.internal_scale):std::string("match"));
+            // covers the height of the display). With the scene renderer on, the arcade picture is never shown (the
+            // presenter holds the last scene picture instead), so the Voodoo path draws at 1x and the scene keeps the
+            // internal resolution (GDL_SCENE_INTERNAL below): benchmark 2026-12-05, MAX 4K 32 -> 43 fps.
+            variables.emplace_back("GDL_RENDER_SCALE",settings.scene_source?std::string("1"):
+                                   settings.internal_scale?std::to_string(settings.internal_scale):std::string("match"));
+            if(settings.scene_source)variables.emplace_back("GDL_SCENE_INTERNAL",settings.internal_scale?std::to_string(settings.internal_scale):std::string("match"));
             if(settings.depth_buffer=="16bit")variables.emplace_back("GDL_RENDER_DEPTH","16");
         }
     }

@@ -1,3 +1,4 @@
+#include "move_file_retry.h"
 #include "settings_profiles.h"
 #include <algorithm>
 #include <cctype>
@@ -37,11 +38,14 @@ void write_atomic(const fs::path &target,const std::string &contents){
         if(!out){std::error_code ec;fs::remove(tmp,ec);throw std::runtime_error("cannot write "+tmp.u8string());}
     }
     std::error_code ec;
+    // Replace in place and never delete the old profile first: a failed second rename would lose it.
+#ifdef _WIN32
+    // A virus scanner or indexer may hold either file for a moment: retry those errors (move_file_retry.h).
+    if(!move_file_retrying(tmp.c_str(),target.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH))
+        ec=std::error_code(int(GetLastError()),std::system_category());
+#else
     fs::rename(tmp,target,ec);
-    if(ec){
-        std::error_code ignored;fs::remove(target,ignored);
-        ec.clear();fs::rename(tmp,target,ec);
-    }
+#endif
     if(ec){std::error_code ignored;fs::remove(tmp,ignored);throw std::runtime_error("cannot replace "+target.u8string()+": "+ec.message());}
 }
 }

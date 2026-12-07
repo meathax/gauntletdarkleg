@@ -25,6 +25,7 @@ void spfx_resolve_options() {
     spfx.flash = opt.special_fx_flash >= 0 ? opt.special_fx_flash != 0 : env_flag("GDL_SCENE_SPFX_FLASH", true);
     spfx.distortion = opt.special_fx_distortion >= 0 ? opt.special_fx_distortion != 0 : env_flag("GDL_SCENE_SPFX_DISTORTION", true);
     const bool reduced = opt.reduced_motion >= 0 ? opt.reduced_motion != 0 : env_flag("GDL_SCENE_REDUCED_MOTION", false);
+    spfx.reduced_motion = reduced;
     if (reduced) spfx.flash = spfx.distortion = false;
 }
 
@@ -138,7 +139,7 @@ void spfx_scan(const GuestRam& ram, const SceneFrame& f, const ViewState& v, flo
         sv.window[1] = static_cast<uint32_t>(std::max(0.0f, std::floor((384.0f - wy1) * ky + 0.5f)));
         sv.window[3] = static_cast<uint32_t>(std::max(0.0f, std::floor((384.0f - wy0) * ky + 0.5f)));
     }
-    sv.game_time = f.state.game_time;
+    sv.game_time = f.state.game_time + fxr.test_dt * static_cast<float>(fxr.frame);
     gdl::spfx::SpfxHero heroes[4];
     if (f.heroes_valid)
         for (int p = 0; p < 4; ++p) {
@@ -367,6 +368,18 @@ void spfx_scan(const GuestRam& ram, const SceneFrame& f, const ViewState& v, flo
         if (wf.time_stopped)
             for (int p = 0; p < 4; ++p)
                 if (f.heroes[p].present && f.heroes[p].state == 1 && (f.heroes[p].weapon_flags & 8u)) { wf.time_stop_owner = static_cast<int8_t>(p); break; }
+        // Enemy Death (kind 27) spectral ghost afterimage targets
+        wf.death_ghost_count = 0;
+        for (const DeathActor& d : death_fx.actors()) {
+            if (d.sleeping || d.dying || !d.visible || wf.death_ghost_count >= 4u) continue;
+            auto& g = wf.death_ghosts[wf.death_ghost_count++];
+            g.key = d.key; g.node = d.node; g.hero = d.hero_slot;
+            g.centre[0] = d.body[0]; g.centre[1] = d.body[1]; g.centre[2] = d.body[2];
+            g.ext[0] = std::max(1.8f, d.height * 0.44f);
+            g.ext[1] = std::max(2.6f, d.height * 0.62f);
+            g.band = std::max(1.6f, d.height * 0.36f);
+            g.strength = d.intensity;
+        }
     }
     for (auto& layer : spfx.layers) layer->prepare(sf, sv);
     lap(9);
@@ -602,12 +615,17 @@ void spfx_flush() {
     spfx.hud_kinds.clear();
 }
 
-// ---- post-HUD hook (fxcore3, plan 4A): the TRBO turbo gauge of a hero at full rage gets a soft additive HDR shimmer sweep.
-// The gauge art (TRBO_*) is kClassFlagHud and never becomes an emitter; its screen rectangles come from the frame's HUD blits.
-// A gentle sweep (0.6 s every 1.5 s, no strobe), so it stays on with special_fx_flash off / reduced motion. Not drawn into a
-// separate 2D layer (that layer is composited premultiplied; the layer path keeps the arcade HUD as it is).
-bool spfx_hud_gauge(const GuestRam& ram, uint32_t tid) {
-    if (!tsrc || tid == kNoTexture) return false;
+// ---- post-HUD hook (fxcore3, plan 4A; turbo ready cues 2026-12-04): what the turbo (rage) gauge of each hero says, drawn over
+// the HUD. The gauge art (TRBO_*) and the player's face (<ABBR>_FACE_<COL>, HUD blit 3 of PlayerPanelSetup) are kClassFlagHud
+// and never become emitters; their screen rectangles come from the frame's HUD blits.
+//   * tier marks at 30 and 60 (turbo A and B) along the gauge's full length, gold slices of the gauge art once reached;
+//   * a tier-up flash: the gauge lights up and a glint sweeps it when rage crosses 30, 60 or 100 (brighter for each tier);
+//   * at full rage (turbo C) the gauge breathes, a soft glint crosses it every 1.5 s and the face's frame glows in the
+//     player's colour. No strobe: everything eases in and out, so it stays with special_fx_flash off / reduced motion.
+// With the 2D layer (hud_style high_res / inline) the light goes in through pso_layer_add (premultiplied, coverage kept).
+// turbo_cues (GDL_SCENE_TURBO_CUES, a mask of players; settings pN_turbo_cues) switches the cues per player.
+uint8_t spfx_hud_kind(const GuestRam& ram, uint32_t tid) {
+    if (!tsrc || tid == kNoTexture) return 0;
     const uint32_t model = tid >> 16, index = tid & 0xFFFF;
     std::string dir = tsrc->model_dir(ram, model);   // a model slot is reused by the next level: the cache is keyed by its directory too
     auto it = spfx.hud_kinds.find(model);
@@ -615,46 +633,162 @@ bool spfx_hud_gauge(const GuestRam& ram, uint32_t tid) {
         std::vector<uint8_t> k;
         const std::vector<std::string> names = tsrc->texture_names(ram, model);
         k.resize(names.size());
-        for (size_t i = 0; i < names.size(); ++i) k[i] = names[i].rfind("TRBO_", 0) == 0 ? 1 : 0;
+        for (size_t i = 0; i < names.size(); ++i) {
+            std::string n = names[i];
+            for (char& c : n) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+            k[i] = n.rfind("TRBO_", 0) == 0 ? 1 : (n.find("_FACE_") != std::string::npos && n.find("_FACE_HS") == std::string::npos) ? 2 : 0;
+        }
         it = spfx.hud_kinds.insert_or_assign(model, std::make_pair(std::move(dir), std::move(k))).first;
     }
-    return index < it->second.second.size() && it->second.second[index];
+    return index < it->second.second.size() ? it->second.second[index] : 0;
 }
 void spfx_hud_note(const GuestRam& ram, const BlitRecord& b, float arcade_w, float xl, float xr, float ybot, float ytop, float oow, float s0, float s1, float t0, float t1) {
-    if (!spfx_hud_gauge(ram, b.tex)) return;
+    const uint8_t kind = spfx_hud_kind(ram, b.tex);
+    if (!kind) return;
     SpfxRuntime::HudRect r;
     r.tex = b.tex; r.x0 = xl; r.x1 = xr; r.y0 = ybot; r.y1 = ytop; r.oow = oow; r.s0 = s0; r.s1 = s1; r.t0 = t0; r.t1 = t1;
-    r.bx = b.x; r.by = b.y; r.owner = b.owner; r.bcx = static_cast<float>(b.x) + 0.5f * arcade_w;
-    if (spfx.hud.size() < 32) spfx.hud.push_back(r);
+    r.bx = b.x; r.by = b.y; r.owner = b.owner; r.bcx = static_cast<float>(b.x) + 0.5f * arcade_w; r.kind = kind;
+    if (spfx.hud.size() < 48) spfx.hud.push_back(r);
 }
-// Player of a gauge: the HUD panel it is drawn in. The four panels sit side by side across the 512-wide arcade HUD in player
-// order (measured, 4-player red_blast snapshots: gauges at x 9..103, 122..214, 304..384, 443..469 with the widths following
-// the rage of P1..P4), so the arcade centre of the gauge picks the player.
+// Player of a gauge / face: the HUD panel it is drawn in. The four panels sit side by side across the 512-wide arcade HUD in
+// player order (measured, 4-player red_blast snapshots: gauges at x 9..103, 122..214, 304..384, 443..469 with the widths
+// following the rage of P1..P4), so the arcade centre of the blit picks the player.
 static int spfx_hud_player(const SpfxRuntime::HudRect& r) { return std::clamp(static_cast<int>(std::floor(r.bcx / 128.0f)), 0, 3); }
-void spfx_hud_shimmer(const GuestRam& ram, const SceneFrame& f) {
+static int spfx_rage_tier(float rage) { return rage >= 100.0f - 1e-3f ? 3 : rage >= 60.0f - 1e-3f ? 2 : rage >= 30.0f - 1e-3f ? 1 : 0; }
+void spfx_hud_shimmer(const GuestRam& ram, const SceneFrame& f, bool layer) {
     if (spfx.hud.empty()) return;
-    if (spfx.core->log_level() >= 3)
+    if (std::getenv("GDL_SCENE_TURBO_CUES_LOG"))
         for (const auto& r : spfx.hud)
-            std::fprintf(stderr, "spfx hud: TRBO tex %08X arcade %d %d owner %u screen %.1f..%.1f x %.1f..%.1f player %d rage %.0f\n", r.tex, r.bx, r.by, r.owner, r.x0, r.x1, r.y0, r.y1,
-                         spfx_hud_player(r), f.heroes[spfx_hud_player(r)].rage);
+            std::fprintf(stderr, "turbo cues: kind %u tex %08X arcade %d %d screen %.1f..%.1f x %.1f..%.1f player %d rage %.1f\n", r.kind, r.tex, r.bx, r.by,
+                         r.x0, r.x1, r.y0, r.y1, spfx_hud_player(r), f.heroes[spfx_hud_player(r)].rage);
     if (!f.heroes_valid) { spfx.hud.clear(); return; }
-    constexpr float kPeriod = 1.5f, kSweep = 0.6f;
-    constexpr int kStrips = 10;
-    for (int p = 0; p < 4; ++p) {
+    ID3D12PipelineState* const saved_override = override_pso;
+    if (layer) override_pso = pso_layer_add.get();
+    const float now = std::max(0.0f, f.state.game_time);
+    static constexpr float kPlayer[4][3] = {{1.0f, 0.30f, 0.18f}, {0.32f, 0.58f, 1.0f}, {1.0f, 0.86f, 0.28f}, {0.36f, 1.0f, 0.42f}};   // red, blue, yellow, green
+    static constexpr float kGold[3] = {1.6f, 1.32f, 0.78f};
+    bool ok = true;
+    // one additive quad: textured (gauge / face art, its alpha shapes the light) or plain (tex null); rgb may exceed 1 (HDR glint)
+    const auto quad = [&](float x0, float ya, float x1, float yb, const float rgb[3], float a, const Tex* t, float s0, float s1, float t0, float t1, float oow) {
+        if (!ok || !(x1 > x0) || a < 0.004f) return;
+        uint32_t first = 0;
+        Vertex* vv = dyn(6, first);
+        if (!vv) { ok = false; return; }
+        const float white[3] = {1, 1, 1};
+        Vertex q[4];
+        screen_vertex(q[0], x0, yb, oow, s0, t0, x0, yb, white, 1.0f);
+        screen_vertex(q[1], x1, yb, oow, s1, t0, x1, yb, white, 1.0f);
+        screen_vertex(q[2], x0, ya, oow, s0, t1, x0, ya, white, 1.0f);
+        screen_vertex(q[3], x1, ya, oow, s1, t1, x1, ya, white, 1.0f);
+        vv[0] = q[0]; vv[1] = q[1]; vv[2] = q[2]; vv[3] = q[1]; vv[4] = q[2]; vv[5] = q[3];
+        bind_vb(1);
+        DrawState st = blit_state(0, 0xFFFFFF, 0);
+        st.blend_src = 1; st.blend_dst = 4;   // additive (SRC_ALPHA, ONE)
+        st.depth_test = false; st.zwrite = false;
+        for (int k = 0; k < 3; ++k) st.c0[k] = st.c1[k] = rgb[k];
+        st.c0[3] = st.c1[3] = std::min(a, 1.0f);
+        DrawCB cb{};
+        cb.flags = F_SCREEN | F_AFFINE | (layer ? F_NOJIT : 0u);
+        cb.tint[0] = cb.tint[1] = cb.tint[2] = 1.0f;
+        if (!submit(st, cb, (t && t->valid) ? t : nullptr, nullptr, false, false)) { ok = false; return; }
+        cmd->DrawInstanced(6, 1, first, 0);
+    };
+    const auto plain = [&](float x0, float ya, float x1, float yb, const float rgb[3], float a) { quad(x0, ya, x1, yb, rgb, a, nullptr, 0, 1, 0, 1, 1.0f); };
+    for (int p = 0; p < 4 && ok; ++p) {
         const SceneHero& h = f.heroes[p];
-        if (!h.present || h.rage < 100.0f - 1e-3f) continue;
-        float gx0 = 1e30f, gx1 = -1e30f;
-        for (const auto& r : spfx.hud) if (spfx_hud_player(r) == p) { gx0 = std::min(gx0, r.x0); gx1 = std::max(gx1, r.x1); }
-        if (!(gx1 > gx0)) continue;
-        const float phase = std::fmod(std::max(0.0f, f.state.game_time) + 0.37f * p, kPeriod);
-        if (phase > kSweep) continue;
-        // a soft band (Gaussian, half-width 22 % of the gauge) crossing from just outside the left edge to just outside the right
+        auto& st = spfx.turbo[p];
+        if (!(turbo_cues >> p & 1u) || !h.present) { st.tier = -1; continue; }
+        const int tier = spfx_rage_tier(h.rage);
+        if (st.tier < 0) st.tier = tier;   // first sight of the hero (a level start, a join): no flash for the rage it already has
+        if (tier > st.tier) { st.cross_tier = tier; st.cross_time = now; }
+        st.tier = tier;
+        float gx0 = 1e30f, gx1 = -1e30f, gy0 = 1e30f, gy1 = -1e30f;
+        for (const auto& r : spfx.hud)
+            if (r.kind == 1 && spfx_hud_player(r) == p) { gx0 = std::min(gx0, r.x0); gx1 = std::max(gx1, r.x1); gy0 = std::min({gy0, r.y0, r.y1}); gy1 = std::max({gy1, r.y0, r.y1}); }
+        const bool gauge = gx1 > gx0;
+        // the gauge grows with rage from its left end: its full length is the width at full rage (remembered), or the width
+        // now scaled by 100 / rage
+        if (gauge) {
+            const float w = gx1 - gx0;
+            if (h.rage >= 99.0f) st.full_w = w;
+            else if (h.rage >= 8.0f && st.full_w <= 0.0f) st.full_w = w * 100.0f / h.rage;
+        }
+        const float full_w = st.full_w > 0.0f ? st.full_w : 0.0f;
+        const float gh = gauge ? gy1 - gy0 : 0.0f;
+        const float since = now - st.cross_time;
+        // flashes off (or reduced motion): the tier-up light is a soft, slower glow at a third of the strength
+        const float flash = (st.cross_tier > 0 && since >= 0.0f && since < 0.6f)
+            ? (spfx.flash ? std::exp(-since / 0.16f) * std::min(1.0f, since / 0.03f + 0.4f) : 0.35f * std::exp(-since / 0.3f) * std::min(1.0f, since / 0.15f)) : 0.0f;
+        const float tier_gain = st.cross_tier == 3 ? 1.0f : st.cross_tier == 2 ? 0.75f : 0.55f;
+        // tier notches at 30 % and 60 % of the full length (they show only once the full length is known)
+        // The gauge art is not a straight bar (the high-res HUD draws a curved arc over the panel), so a notch is a narrow
+        // slice of the gauge's own texture lit gold: its alpha keeps the mark on the bar, never a line across the panel.
+        // A tier not reached yet has no gauge drawn under it and shows nothing; it lights when the fill gets there.
+        if (gauge && full_w > 0.0f) {
+            (void)gh;
+            const float nw = std::max(1.0f, 0.022f * full_w);
+            for (const auto& r : spfx.hud) {
+                if (r.kind != 1 || spfx_hud_player(r) != p || !(r.x1 > r.x0)) continue;
+                const Tex& tg = texture(ram, r.tex, false);
+                if (!tg.valid) continue;
+                auto su = [&](float x) { return r.s0 + (r.s1 - r.s0) * (x - r.x0) / (r.x1 - r.x0); };
+                for (int k = 0; k < 2 && tier >= k + 1; ++k) {
+                    const float x = gx0 + full_w * (k == 0 ? 0.30f : 0.60f);
+                    const float pop = (st.cross_tier == k + 1) ? flash : 0.0f;
+                    for (int ring = 0; ring < (pop > 0.0f ? 2 : 1); ++ring) {   // the mark, and on its own tier-up a wider flare
+                        const float half = 0.5f * nw * (ring ? 4.0f : 1.0f);
+                        const float x0 = std::max(x - half, r.x0), x1 = std::min(x + half, r.x1);
+                        if (!(x1 > x0)) continue;
+                        quad(x0, r.y0, x1, r.y1, kGold, ring ? 0.45f * pop : 0.70f + 0.30f * pop, &tg, su(x0), su(x1), r.t0, r.t1, r.oow);
+                    }
+                }
+            }
+        }
+        for (const auto& r : spfx.hud) {
+            if (spfx_hud_player(r) != p || !ok) continue;
+            const Tex& t0 = texture(ram, r.tex, false);
+            if (!t0.valid) continue;
+            if (r.kind == 1) {
+                // tier-up flash over the whole gauge (its own art shapes the light), warm white
+                const float warm[3] = {1.5f, 1.35f, 1.05f};
+                if (flash > 0.0f) quad(r.x0, r.y0, r.x1, r.y1, warm, 0.85f * flash * tier_gain, &t0, r.s0, r.s1, r.t0, r.t1, r.oow);
+                // full: the gauge breathes in the player's colour (0.8 s in, 0.8 s out)
+                if (tier == 3) {
+                    const float breathe = spfx.reduced_motion ? 0.5f : 0.5f - 0.5f * std::cos(now * 3.927f + 0.9f * p);
+                    const float c[3] = {0.6f + 0.6f * kPlayer[p][0], 0.6f + 0.6f * kPlayer[p][1], 0.6f + 0.6f * kPlayer[p][2]};
+                    quad(r.x0, r.y0, r.x1, r.y1, c, 0.10f + 0.22f * breathe, &t0, r.s0, r.s1, r.t0, r.t1, r.oow);
+                }
+            } else if (r.kind == 2 && tier == 3) {
+                // full: the face's frame glows in the player's colour (a soft border round the portrait, breathing)
+                const float breathe = spfx.reduced_motion ? 0.5f : 0.5f - 0.5f * std::cos(now * 3.927f + 0.9f * p);
+                const float fx0 = std::min(r.x0, r.x1), fx1 = std::max(r.x0, r.x1), fy0 = std::min(r.y0, r.y1), fy1 = std::max(r.y0, r.y1);
+                const float e = 0.10f * std::max(fx1 - fx0, fy1 - fy0);
+                const float c[3] = {1.4f * kPlayer[p][0], 1.4f * kPlayer[p][1], 1.4f * kPlayer[p][2]};
+                const float a = (0.35f + 0.35f * breathe) * (st.cross_tier == 3 ? 1.0f + 1.2f * flash : 1.0f);
+                for (int ring = 0; ring < 2; ++ring) {
+                    const float o = e * (ring ? 1.0f : 0.45f), th = e * (ring ? 0.9f : 0.5f), aa = a * (ring ? 0.45f : 1.0f);
+                    plain(fx0 - o, fy1 + o - th, fx1 + o, fy1 + o, c, aa);        // top
+                    plain(fx0 - o, fy0 - o, fx1 + o, fy0 - o + th, c, aa);        // bottom
+                    plain(fx0 - o, fy0 - o + th, fx0 - o + th, fy1 + o - th, c, aa);   // left
+                    plain(fx1 + o - th, fy0 - o + th, fx1 + o, fy1 + o - th, c, aa);   // right
+                }
+            }
+        }
+        // the glint: on every tier-up a fast one, and at full a gentle sweep every 1.5 s (0.6 s long)
+        if (!gauge || !ok) continue;
+        float phase = -1.0f, sweep = 0.6f, peak = kHudShimmerPeak;
+        if (spfx.reduced_motion) continue;   // reduced motion: no moving glint
+        if (flash > 0.0f && since < 0.35f) { phase = since; sweep = 0.35f; peak = kHudShimmerPeak * (1.0f + tier_gain); }
+        else if (tier == 3) { phase = std::fmod(now + 0.37f * p, 1.5f); if (phase > sweep) phase = -1.0f; }
+        if (phase < 0.0f) continue;
+        constexpr int kStrips = 10;
         const float bw = 0.22f * (gx1 - gx0);
-        const float s = phase / kSweep, ease = s * s * (3.0f - 2.0f * s);
+        const float s = phase / sweep, ease = s * s * (3.0f - 2.0f * s);
         const float c = gx0 - bw + (gx1 - gx0 + 2.0f * bw) * ease;
         const float fade = std::sin(3.14159265f * s);   // in and out over the sweep: no pop at either end
+        const float glint[3] = {1.6f, 1.45f, 1.1f};
         for (const auto& r : spfx.hud) {
-            if (spfx_hud_player(r) != p) continue;
+            if (r.kind != 1 || spfx_hud_player(r) != p) continue;
             const Tex& t0 = texture(ram, r.tex, false);
             if (!t0.valid) continue;
             for (int k = 0; k < kStrips; ++k) {
@@ -662,34 +796,13 @@ void spfx_hud_shimmer(const GuestRam& ram, const SceneFrame& f) {
                 const float x0 = std::max(a0, r.x0), x1 = std::min(a1, r.x1);
                 if (!(x1 > x0)) continue;
                 const float m = (0.5f * (x0 + x1) - c) / (0.5f * bw);
-                const float wgt = std::exp(-m * m) * fade * kHudShimmerPeak;
-                if (wgt < 0.01f) continue;
+                const float wgt = std::exp(-m * m) * fade * peak;
                 auto su = [&](float x) { return r.s0 + (r.s1 - r.s0) * (x - r.x0) / (r.x1 - r.x0); };
-                uint32_t first = 0;
-                Vertex* vv = dyn(6, first);
-                if (!vv) return;
-                const float white[3] = {1, 1, 1};
-                Vertex q[4];
-                screen_vertex(q[0], x0, r.y1, r.oow, su(x0), r.t0, x0, r.y1, white, 1.0f);
-                screen_vertex(q[1], x1, r.y1, r.oow, su(x1), r.t0, x1, r.y1, white, 1.0f);
-                screen_vertex(q[2], x0, r.y0, r.oow, su(x0), r.t1, x0, r.y0, white, 1.0f);
-                screen_vertex(q[3], x1, r.y0, r.oow, su(x1), r.t1, x1, r.y0, white, 1.0f);
-                vv[0] = q[0]; vv[1] = q[1]; vv[2] = q[2]; vv[3] = q[1]; vv[4] = q[2]; vv[5] = q[3];
-                bind_vb(1);
-                // additive (SRC_ALPHA, ONE): texture x a warm HDR constant, weighted by the texture alpha x the band weight
-                DrawState st = blit_state(0, 0xFFFFFF, 0);
-                st.blend_src = 1; st.blend_dst = 4;
-                st.depth_test = false; st.zwrite = false;
-                st.c0[0] = st.c1[0] = 1.6f; st.c0[1] = st.c1[1] = 1.45f; st.c0[2] = st.c1[2] = 1.1f;   // HDR (> 1): reads as a glint
-                st.c0[3] = st.c1[3] = wgt;
-                DrawCB cb{};
-                cb.flags = F_SCREEN | F_AFFINE;
-                cb.tint[0] = cb.tint[1] = cb.tint[2] = 1.0f;
-                if (!submit(st, cb, &t0, nullptr, false, false)) return;
-                cmd->DrawInstanced(6, 1, first, 0);
+                quad(x0, r.y0, x1, r.y1, glint, wgt, &t0, su(x0), su(x1), r.t0, r.t1, r.oow);
             }
         }
     }
+    override_pso = saved_override;
     spfx.hud.clear();
 }
 static constexpr float kHudShimmerPeak = 0.55f;

@@ -6,12 +6,21 @@
 #include "state_archive.h"
 #include <algorithm>
 #include <chrono>
+#include <condition_variable>
 #include <cstdlib>
 #include <cstdio>
 #include <limits>
+#include <mutex>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
+#ifdef _WIN32
+extern "C" {
+__declspec(dllimport) void* __stdcall GetCurrentThread(void);
+__declspec(dllimport) int __stdcall SetThreadPriority(void* thread,int priority);
+}
+#endif
 
 namespace gdl {
 namespace {
@@ -91,8 +100,108 @@ void Dcs2::set_stem_roles(std::vector<StemRole> roles){
     if(is_shadow_)return;
     pending_roles_=std::move(roles);roles_pending_=true;
 }
+struct Dcs2::ShadowWorker {
+    std::unique_ptr<Dcs2> shadow;
+    std::mutex mu;
+    std::condition_variable work_cv;
+    std::condition_variable ready_cv;
+    std::deque<std::shared_ptr<const std::vector<JEntry>>> batches;
+    std::deque<PcmBlock> ready_blocks;
+    bool stop=false;
+    bool failed=false;
+    std::string fail_msg;
+    uint64_t fifo_overflow=0;
+    double replay_seconds=0.0;
+    unsigned sample_counter=0;
+    std::thread thread;
+
+    explicit ShadowWorker(std::unique_ptr<Dcs2> s):shadow(std::move(s)){
+        thread=std::thread([this]{run();});
+    }
+    ~ShadowWorker(){
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            stop=true;
+        }
+        work_cv.notify_one();
+        if(thread.joinable())thread.join();
+    }
+    void enqueue(const std::shared_ptr<const std::vector<JEntry>>& batch){
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            batches.push_back(batch);
+        }
+        work_cv.notify_one();
+    }
+    void run(){
+#ifdef _WIN32
+        // Match simulation priority so stem shadow boards never fall behind during level/menu loads.
+        SetThreadPriority(GetCurrentThread(),1/*THREAD_PRIORITY_ABOVE_NORMAL*/);
+#endif
+        while(true){
+            std::shared_ptr<const std::vector<JEntry>> batch;
+            {
+                std::unique_lock<std::mutex> lk(mu);
+                work_cv.wait(lk,[this]{return stop||!batches.empty();});
+                if(batches.empty()&&stop)break;
+                batch=std::move(batches.front());
+                batches.pop_front();
+            }
+            const bool sample=(++sample_counter&63u)==0;
+            const auto started=sample?std::chrono::steady_clock::now():std::chrono::steady_clock::time_point{};
+            for(const JEntry& e:*batch){
+                if(!shadow->error_.empty())break;
+                shadow->shadow_event(e);
+            }
+            shadow->shadow_drain_outputs();
+            const double dt=sample?64.0*std::chrono::duration<double>(std::chrono::steady_clock::now()-started).count():0.0;
+            bool err=false;
+            std::string msg;
+            if(!shadow->error_.empty()){err=true;msg="DCS stems: shadow error: "+shadow->error_;}
+            else if(shadow->pending_words_.size()>4096){err=true;msg="DCS stems: a shadow stopped taking command words";}
+            const uint64_t ov=shadow->fifo_.overflow;
+            const bool produced=!shadow->shadow_blocks_.empty();
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                replay_seconds+=dt;
+                if(ov>fifo_overflow)fifo_overflow=ov;
+                if(err&&!failed){failed=true;fail_msg=std::move(msg);}
+                while(!shadow->shadow_blocks_.empty()){
+                    ready_blocks.push_back(std::move(shadow->shadow_blocks_.front()));
+                    shadow->shadow_blocks_.pop_front();
+                }
+            }
+            if(produced||err)ready_cv.notify_all();
+        }
+    }
+};
+
+Dcs2::~Dcs2(){
+    stop_shadow_workers(false);
+}
+
+void Dcs2::stop_shadow_workers(bool drain){
+    if(shadow_workers_.empty())return;
+    if(drain&&!journal_.empty())flush_shadow_journal(true);
+    for(auto& w:shadow_workers_){
+        {
+            std::lock_guard<std::mutex> lk(w->mu);
+            w->stop=true;
+        }
+        w->work_cv.notify_one();
+    }
+    for(auto& w:shadow_workers_){
+        if(w->thread.joinable())w->thread.join();
+        stem_stats_.fifo_overflow=std::max(stem_stats_.fifo_overflow,w->fifo_overflow);
+        stem_stats_.replay_seconds+=w->replay_seconds;
+    }
+    if(drain)drain_shadow_blocks(true);
+    shadow_workers_.clear();
+}
+
 void Dcs2::drop_shadows(const char* reason){
-    const bool had=!shadows_.empty();
+    const bool had=!shadows_.empty()||!shadow_workers_.empty();
+    stop_shadow_workers(false);
     shadows_.clear();journaling_=false;journal_.clear();shadow_blocks_.clear();
     if(had&&reason){++stem_stats_.desyncs;std::fprintf(stderr,"DCS stems off: %s\n",reason);}
     // Blocks the shadows will never match go out as ordinary PCM (the mix is complete in them).
@@ -103,7 +212,7 @@ void Dcs2::drop_shadows(const char* reason){
 }
 void Dcs2::apply_roles(){
     roles_pending_=false;
-    if(!shadows_.empty()||journaling_)drop_shadows(nullptr);
+    if(!shadows_.empty()||!shadow_workers_.empty()||journaling_)drop_shadows(nullptr);
     if(pending_roles_.empty()||!error_.empty())return;
     // A shadow is cloned from the board's state, and a clone taken after the board has been running does not stay in step
     // with it (measured: its program counter is elsewhere within the first call; cause not found). A clone at power-on
@@ -144,15 +253,81 @@ void Dcs2::apply_roles(){
             shadow->host_wait_=[](uint32_t){};
             shadow->input_empty_callback_=[raw](bool state){if(state)raw->shadow_pump();};
             shadow->output_event_=[raw](){raw->shadow_drain_outputs();};
-            shadows_.push_back(std::move(shadow));
+            if(stem_verify_clone)shadows_.push_back(std::move(shadow));
+            else shadow_workers_.push_back(std::make_unique<ShadowWorker>(std::move(shadow)));
         }
-        journal_.clear();journaling_=true;++stem_stats_.created;
+        journal_.clear();journal_.reserve(64);journaling_=true;last_shadow_sync_=cycles_;++stem_stats_.created;
     }catch(const std::exception& e){
-        shadows_.clear();journaling_=false;
+        stop_shadow_workers(false);shadows_.clear();journaling_=false;
         std::fprintf(stderr,"DCS stems unavailable: %s\n",e.what());
     }
 }
+bool Dcs2::flush_shadow_journal(bool force){
+    if(shadow_workers_.empty())return true;
+    if(!force&&journal_.size()<32&&(cycles_-last_shadow_sync_)<8192&&primary_blocks_.empty())return true;
+    journal_.push_back({JSync,0,cycles_});
+    stem_stats_.journal_entries+=journal_.size();
+    stem_stats_.journal_peak=std::max<uint64_t>(stem_stats_.journal_peak,journal_.size());
+    auto batch=std::make_shared<std::vector<JEntry>>();
+    batch->swap(journal_);
+    journal_.reserve(64);
+    last_shadow_sync_=cycles_;
+    for(auto& w:shadow_workers_)w->enqueue(batch);
+    return true;
+}
+bool Dcs2::drain_shadow_blocks(bool wait_for_all){
+    if(shadow_workers_.empty()||primary_blocks_.empty())return true;
+    bool lost=false;
+    while(!primary_blocks_.empty()){
+        const size_t expected_samples=primary_blocks_.front().samples.size();
+        const bool must_wait=wait_for_all||primary_blocks_.size()>12;
+        bool all_ready=true;
+        for(auto& w:shadow_workers_){
+            std::unique_lock<std::mutex> lk(w->mu);
+            if(must_wait&&!w->failed&&w->ready_blocks.empty()){
+                w->ready_cv.wait(lk,[&]{return w->failed||!w->ready_blocks.empty()||(w->stop&&w->batches.empty());});
+            }
+            if(w->failed){
+                std::fprintf(stderr,"%s\n",w->fail_msg.c_str());
+                lost=true;break;
+            }
+            if(w->ready_blocks.empty()){
+                if(w->stop&&w->batches.empty()){lost=true;break;}
+                all_ready=false;break;
+            }
+            if(w->ready_blocks.front().samples.size()!=expected_samples){
+                std::fprintf(stderr,"DCS stems: shadow block of another size (primary %zu, shadow %zu)\n",
+                    expected_samples,w->ready_blocks.front().samples.size());
+                lost=true;break;
+            }
+        }
+        if(lost||!all_ready)break;
+        PcmBlock block=std::move(primary_blocks_.front());primary_blocks_.pop_front();
+        std::array<const int16_t*,4> stems{};
+        std::array<std::vector<int16_t>,4> keep;
+        for(size_t i=0;i<shadow_workers_.size()&&i<stems.size();++i){
+            auto& w=shadow_workers_[i];
+            std::lock_guard<std::mutex> lk(w->mu);
+            stem_stats_.fifo_overflow=std::max(stem_stats_.fifo_overflow,w->fifo_overflow);
+            keep[i]=std::move(w->ready_blocks.front().samples);
+            w->ready_blocks.pop_front();
+            stems[i]=keep[i].data();
+        }
+        ++stem_stats_.blocks;
+        try{
+            if(stem_pcm_)stem_pcm_(block.samples.data(),stems.data(),unsigned(std::min<size_t>(shadow_workers_.size(),stems.size())),block.samples.size()/2,block.numerator,block.denominator);
+            else if(pcm_)pcm_(block.samples.data(),block.samples.size()/2,block.numerator,block.denominator);
+        }catch(const std::exception& e){return fail(e.what());}
+    }
+    if(lost)drop_shadows("a shadow board failed; music/voice stems disabled");
+    return true;
+}
 bool Dcs2::outer_exit(){
+    if(!shadow_workers_.empty()){
+        flush_shadow_journal(false);
+        if(!primary_blocks_.empty())return drain_shadow_blocks(false);
+        return true;
+    }
     journal_.push_back({JSync,0,cycles_});
     stem_stats_.journal_entries+=journal_.size();
     stem_stats_.journal_peak=std::max<uint64_t>(stem_stats_.journal_peak,journal_.size());
@@ -855,8 +1030,8 @@ bool Dcs2::advance_dsp_cycles(uint64_t count){
                     {
                         const unsigned limit=cpu_.quiet_prefix_limit(
                             unsigned(std::min<uint64_t>(32,amount)));
-                        const unsigned count=limit?std::min(limit,quiet_prefix_count(cpu_.pc())):0;
-                        if(count>1){
+                        const unsigned prefix=limit?std::min(limit,quiet_prefix_count(cpu_.pc())):0;
+                        if(prefix>1){
                             // The live proof excludes IRQs, observers, loop
                             // endpoints, observable memory/control operations
                             // and slice yields. Private RAM transfers retain
@@ -864,10 +1039,10 @@ bool Dcs2::advance_dsp_cycles(uint64_t count){
                             // Use the original executor for every instruction;
                             // no callback can observe the deferred board clock.
                             // The first timer-bearing cycle remains scalar.
-                            const unsigned used=cpu_.execute(count);
-                            if(used!=count)throw std::logic_error("proved DSP quiet prefix changed its cycle charge");
-                            stats_.prefix_instructions+=count;
-                            cycles_+=count;continue;
+                            const unsigned used=cpu_.execute(prefix);
+                            if(used!=prefix)throw std::logic_error("proved DSP quiet prefix changed its cycle charge");
+                            stats_.prefix_instructions+=prefix;
+                            cycles_+=prefix;continue;
                         }
                     }
                 }

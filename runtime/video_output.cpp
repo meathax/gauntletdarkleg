@@ -3,6 +3,7 @@
 #include <atomic>
 #include <fstream>
 #include <iomanip>
+#include <mutex>
 #include <random>
 #include <sstream>
 #include <stdexcept>
@@ -20,7 +21,9 @@ void write_frame(const VideoFrame &frame,const fs::path &path) {
     std::ofstream image(path,std::ios::binary|std::ios::trunc);
     if(!image)throw std::runtime_error("cannot create actual frame capture");
     image<<"P6\n"<<frame.width<<' '<<frame.height<<"\n255\n";
-    for(uint32_t rgba:frame.rgba){image.put(char(rgba));image.put(char(rgba>>8));image.put(char(rgba>>16));}
+    std::vector<char> rgb;rgb.reserve(frame.rgba.size()*3);
+    for(uint32_t rgba:frame.rgba){rgb.push_back(char(rgba));rgb.push_back(char(rgba>>8));rgb.push_back(char(rgba>>16));}
+    image.write(rgb.data(),std::streamsize(rgb.size()));
     image.close();if(!image)throw std::runtime_error("frame capture write failed");
     std::ofstream metadata(path.string()+".json",std::ios::trunc);
     if(!metadata)throw std::runtime_error("cannot create frame capture metadata");
@@ -82,6 +85,25 @@ void FrameStore::publish(const uint32_t *pixels,uint32_t width,uint32_t height,
     }
     replace(std::move(frame));
 }
+struct FrameStore::BufferPool {
+    std::mutex mu;
+    std::vector<std::vector<uint32_t>> buffers;
+    void recycle(std::vector<uint32_t> &&buf) {
+        if(!buf.capacity())return;
+        std::lock_guard<std::mutex> lk(mu);
+        if(buffers.size()<4)buffers.push_back(std::move(buf));
+    }
+    bool take(std::vector<uint32_t> &out) {
+        std::lock_guard<std::mutex> lk(mu);
+        if(buffers.empty())return false;
+        out.swap(buffers.back());
+        buffers.pop_back();
+        return true;
+    }
+};
+FrameStore::FrameStore():pool_(std::make_shared<BufferPool>()) {}
+FrameStore::~FrameStore()=default;
+
 void FrameStore::publish_swap(std::vector<uint32_t> &rgba,uint32_t width,uint32_t height,
     uint64_t sequence,uint64_t ticks,uint64_t period) {
     auto frame=make_frame(width,height,sequence,ticks,period);
@@ -93,13 +115,18 @@ void FrameStore::publish_swap(std::vector<uint32_t> &rgba,uint32_t width,uint32_
     }
     replace(std::move(frame));
     if(spare_.capacity()>rgba.capacity())rgba.swap(spare_);
-    rgba.clear();
+    if(!rgba.capacity()&&pool_)pool_->take(rgba);
+    // Keep rgba.size() intact so read_scanout's resize(count) is a no-op instead of zero-filling the whole frame.
 }
 std::shared_ptr<VideoFrame> FrameStore::make_frame(uint32_t width,uint32_t height,uint64_t sequence,uint64_t ticks,uint64_t period) const {
     const uint64_t count=uint64_t(width)*height;
     if(!width||!height||width>16384||height>16384||count>16777216)
         throw std::runtime_error("GPU frame exceeds bounded host handoff dimensions");
-    auto frame=std::make_shared<VideoFrame>();
+    auto pool=pool_;
+    std::shared_ptr<VideoFrame> frame(new VideoFrame(),[pool=std::move(pool)](VideoFrame *f){
+        if(f&&pool&&f->rgba.capacity())pool->recycle(std::move(f->rgba));
+        delete f;
+    });
     frame->width=width;frame->height=height;frame->sequence=sequence;
     frame->bus_ticks=ticks;frame->refresh_attoseconds=period;
     return frame;

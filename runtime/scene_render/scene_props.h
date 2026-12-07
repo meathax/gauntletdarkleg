@@ -85,7 +85,14 @@ struct PropModel {
 class PropLibrary {
 public:
     bool open(const std::string& file, std::string* why = nullptr) {
-        models_.clear(); by_name_.clear(); parts_by_name_.clear();
+        return load_pack(file, true, why);
+    }
+    bool append(const std::string& file, std::string* why = nullptr) {
+        return load_pack(file, false, why);
+    }
+private:
+    bool load_pack(const std::string& file, bool clear_existing, std::string* why) {
+        if (clear_existing) { models_.clear(); by_name_.clear(); parts_by_name_.clear(); }
         std::ifstream in(file, std::ios::binary);
         if (!in) return fail(why, "cannot open " + file);
         char magic[8]; uint32_t version = 0, count = 0;
@@ -137,9 +144,10 @@ public:
             }
             models_.push_back(std::move(m));
         }
-        file_ = file;
+        if (clear_existing || file_.empty()) file_ = file;
         return true;
     }
+public:
     static constexpr float kPropLean = 0.7f;      // a card model leans back from the camera by this share of the camera's elevation (prop_world)
     size_t size() const { return models_.size(); }
     const std::string& file() const { return file_; }
@@ -173,7 +181,8 @@ public:
         if (n <= 0 || n > 4096 || !ram.ok(base, static_cast<uint32_t>(n) * 0xD8u)) return;
         for (int32_t i = 0; i < n; ++i) {
             const uint32_t it = base + static_cast<uint32_t>(i) * 0xD8u;
-            if (static_cast<int16_t>(ram.u16(it + 0xACu)) == -1) continue;
+            const uint16_t item_flags = ram.u16(it + 0xACu);
+            if (static_cast<int16_t>(item_flags) == -1) continue;
             const uint32_t info = ram.u32(it), node = ram.u32(it + 4);
             if (!node || !ram.ok(node, 0x24u) || !ram.ok(info, 0x38u)) continue;
             const uint32_t cls = ram.u32(info);
@@ -188,6 +197,15 @@ public:
             if (log_level() >= 2) {                                    // inventory: every pickup item, with or without a model
                 inv_[node] = name;
                 enter_inv(ram, ram.u32(node + 0x1Cu), name, 0);
+            }
+            // Destructible world props replaced as a single icon mesh (barrels: BAROBJ, BAREXP, BARPOI): once hit/broken
+            // (flags bit 0 set by ItemDamage, or ITEM_STATE +0xB0 / ITEM_WANT +0xB2 > 0), stop replacing them so the
+            // arcade's own shattering pieces play out instead of fitting an intact 3D barrel to the collapsing debris.
+            // Part-based world props (chests: kPropPart) stay replaced so their articulated lids open normally.
+            if (m && (m->flags & (kPropWorld | kPropIconMesh)) == (kPropWorld | kPropIconMesh)) {
+                const int8_t state = static_cast<int8_t>(ram.u8(it + 0xB0u));
+                const int8_t want = static_cast<int8_t>(ram.u8(it + 0xB2u));
+                if ((item_flags & 1u) != 0 || state > 0 || want > 0) m = nullptr;
             }
             if (!m) continue;
             nodes_[node] = {m, node};
@@ -210,7 +228,7 @@ public:
         auto it = flips_.find(g.tris[0].tex);
         if (it == flips_.end()) return false;
         const Flip& f = it->second;
-        const uint32_t period = static_cast<uint32_t>(f.count) * static_cast<uint32_t>(std::max(f.step, 1));   // ticks per picture cycle
+        const uint32_t period = static_cast<uint32_t>(f.count) * static_cast<uint32_t>(std::clamp(f.step, 1, 4096));   // ticks per picture cycle (step is a guest word: bounded so period * kFlipCycles cannot wrap to 0)
         turn = static_cast<float>(tick_ % (period * kFlipCycles)) / static_cast<float>(period);
         rate = dt_ > 0.0f ? 1.0f / (static_cast<float>(period) * dt_) : 0.0f;
         return true;

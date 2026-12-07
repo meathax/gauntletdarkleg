@@ -66,6 +66,7 @@ void build_panel(const theme::BankPicture& s1, const theme::BankPicture& s2, R::
     panel.w = ornament.w = kPanelW; panel.h = ornament.h = kPanelH;
     panel.rgba.assign(size_t(kPanelW) * kPanelH, 0xFF000000u);
     ornament.rgba.assign(size_t(kPanelW) * kPanelH, 0u);
+    const Rect pr = column_portrait(0);
     for (int y = 0; y < kPanelH; ++y)
         for (int x = 0; x < kPanelW; ++x) {
             const theme::BankPicture& src = y < 256 ? s1 : s2;
@@ -77,7 +78,6 @@ void build_panel(const theme::BankPicture& s1, const theme::BankPicture& s2, R::
             panel.rgba[size_t(y) * kPanelW + size_t(x)] = out;
             // the ornament test: outside the portrait everything; inside, bright low-saturation (silver) or bright yellow
             // texels within 26 texels of the portrait's edge
-            const Rect pr = column_portrait(0);
             const bool inside = x >= int(pr.x0) && x < int(pr.x1) && y >= int(pr.y0) && y < int(pr.y1);
             bool keep = !inside;
             if (inside) {

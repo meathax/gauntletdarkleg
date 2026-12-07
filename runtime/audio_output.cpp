@@ -59,7 +59,11 @@ namespace {
 CombatVoices host_combat_voices; // shared by both host paths; guarded by host_level_mutex
 // Conversion, combat contact sounds and input level statistics; caller holds host_level_mutex.
 void host_mix_input(std::vector<float> &out,size_t frames,double rate) {
-    if (frames) host_combat_voices.mix(out, rate, pending_combat_sounds.exchange(0, std::memory_order_relaxed));
+    if (frames) {
+        unsigned ev = pending_combat_sounds.exchange(0, std::memory_order_relaxed);
+        if (hd_gore_audio_active.load(std::memory_order_relaxed)) ev &= ~kSyntheticGoreMask;
+        host_combat_voices.mix(out, rate, ev);
+    }
     auto &st=host_level.stats;st.frames+=frames;
     for(size_t i=0;i<frames;i++)st.peak_in=std::max({st.peak_in,std::abs(out[2*i]),std::abs(out[2*i+1])});
 }

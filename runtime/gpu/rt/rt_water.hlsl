@@ -22,9 +22,12 @@ cbuffer WaterCb : register(b0) {
     float4 window;       // 3D window in target pixels: x0, y0, x1, y1
     float4 light;        // light vector as captured (the direction the light travels), intensity
     float4 shadeg;       // lit scale, lit offset, pre-lit scale, pre-lit offset
-    float4 rays;         // maximum ray length, origin offset along the normal, refraction index ratio, unused
-    uint4 idx0;          // heap indices: water surface (SRV), unused, unused, reflection (UAV)
-    uint4 idx1;          // heap indices: refraction (UAV)
+    float4 rays;         // maximum ray length, origin offset along the normal, refraction index ratio, relight_emit
+    uint4 idx0;          // heap indices: water surface (SRV), relight_on, light_count, reflection (UAV)
+    uint4 idx1;          // heap indices: refraction (UAV), 1 = trace refraction ray
+    float4 rl0;          // relight s, p, floor, pre_scale
+    float4 lpos[16];     // xyz = view-space position, w = range
+    float4 lcol[16];     // rgb = color, w = intensity
 };
 
 static const uint RT_MASK_NO_TRANSLUCENT = 0xF7u;   // not a shadow ray: skip the shadow-only translucent instances (mask bit 8)
@@ -87,30 +90,76 @@ bool closest_hit(float3 o, float3 d, float tmax, out float3 radiance) {
     float2 b2 = q.CommittedTriangleBarycentrics();
     float3 b = float3(1.0 - b2.x - b2.y, b2.x, b2.y);
     float3 albedo = g.tint.rgb;
-    if (g.tex != 0) { Texture2D t = ResourceDescriptorHeap[g.tex]; albedo = t.SampleLevel(s_wrap, bary_uv(g, k, b2), 2).rgb; }
+    float2 uv2 = 0.0;
+    if (g.tex != 0 && g.lm != 0) {
+        const float4 u0 = asfloat(vbuf.Load4(k.x * 44 + 12));
+        const float4 u1 = asfloat(vbuf.Load4(k.y * 44 + 12));
+        const float4 u2 = asfloat(vbuf.Load4(k.z * 44 + 12));
+        const float4 uv_all = u0 * b.x + u1 * b.y + u2 * b.z;
+        Texture2D t = ResourceDescriptorHeap[g.tex];
+        albedo = t.SampleLevel(s_wrap, (uv_all.xy * g.uvx.xy + g.uvx.zw) * g.uvs, 2).rgb;
+        uv2 = uv_all.zw * g.lms;
+    } else if (g.tex != 0) {
+        Texture2D t = ResourceDescriptorHeap[g.tex];
+        albedo = t.SampleLevel(s_wrap, bary_uv(g, k, b2), 2).rgb;
+    } else if (g.lm != 0) {
+        uv2 = (vtx_uv2(k.x) * b.x + vtx_uv2(k.y) * b.y + vtx_uv2(k.z) * b.z) * g.lms;
+    }
     float3x4 xf = q.CommittedObjectToWorld3x4();
-    float3 n = vtx_nrm(k.x) * b.x + vtx_nrm(k.y) * b.y + vtx_nrm(k.z) * b.z;
-    n = length(n) > 1e-4 ? normalize(mul((float3x3)xf, n)) : -d;
-    if (dot(n, d) > 0.0) n = -n;
+    float3 nh = vtx_nrm(k.x) * b.x + vtx_nrm(k.y) * b.y + vtx_nrm(k.z) * b.z;
+    nh = dot(nh, nh) > 1e-8 ? normalize(mul((float3x3)xf, nh)) : -d;
+    if (dot(nh, d) > 0.0) nh = -nh;
     float3 light_term;
     uint mode = (uint)g.c0.z;
     if (g.lm != 0) {
-        float2 uv2 = (vtx_uv2(k.x) * b.x + vtx_uv2(k.y) * b.y + vtx_uv2(k.z) * b.z) * g.lms;
         Texture2D l = ResourceDescriptorHeap[g.lm];
         light_term = l.SampleLevel(s_clamp, uv2, 0).rgb;
+        if (idx0.y != 0) {
+            float y = max(max(light_term.r, light_term.g), light_term.b);
+            if (y > 1e-4) {
+                float c = rl0.x * pow(y, rl0.y);
+                float fl = y * rl0.z;
+                float y2 = min(y, max(c, fl));
+                light_term *= y2 / y;
+            }
+        }
     } else if (mode == 2 || mode == 4) {
         float sh = vtx_shade(k.x) * b.x + vtx_shade(k.y) * b.y + vtx_shade(k.z) * b.z;
         float v = mode == 4 ? sh * shadeg.z / 255.0 + shadeg.w + g.c0.x : shadeg.w + g.c0.x + shadeg.z * (1.0 - sh / 255.0);
-        light_term = saturate(v / 255.0).xxx;
+        float lv = saturate(v / 255.0);
+        if (idx0.y != 0 && g.material.w < 0.05) lv = min(lv, max(lv * rl0.w, lv * rl0.z));
+        light_term = lv.xxx;
     } else if (mode == 1 || mode == 3) {
         // the directional light as the vertex shader of the scene renderer applies it (modes 1 and 3), unshadowed
-        float d_l = mode == 1 ? dot(n, float3(light.x, light.y, -light.z)) : -dot(n, light.xyz);
+        float d_l = mode == 1 ? dot(nh, float3(light.x, light.y, -light.z)) : -dot(nh, light.xyz);
         float direct = max(0.0, d_l) * shadeg.x * light.w / 255.0;
-        light_term = saturate(direct + (shadeg.y + g.c0.x) / 255.0).xxx;
+        float amb = (shadeg.y + g.c0.x) / 255.0;
+        if (idx0.y != 0) amb *= max(0.35, rl0.z * 1.4);
+        light_term = saturate(direct + amb).xxx;
     } else {
-        light_term = (0.75).xxx;
+        light_term = (idx0.y != 0 && g.material.w < 0.05 ? 0.50 : 0.75).xxx;
     }
-    radiance = albedo * light_term;
+    // Live dynamic lights (torches, lava, fireballs, spells) illuminating reflected geometry
+    if (idx0.z > 0) {
+        float3 hit_p = o + d * q.CommittedRayT();
+        float3 dyn = float3(0, 0, 0);
+        uint lc = min(idx0.z, 16u);
+        float emit_gain = rays.w > 0.0 ? rays.w : 1.0;
+        for (uint li = 0; li < lc; ++li) {
+            float3 to_l = lpos[li].xyz - hit_p;
+            float dist2 = dot(to_l, to_l);
+            float rng = lpos[li].w;
+            if (dist2 < rng * rng && rng > 1e-3) {
+                float dist = sqrt(max(dist2, 1e-4));
+                float att = saturate(1.0 - dist / rng);
+                att *= att;
+                float ndl = saturate(dot(nh, to_l / dist) * 0.8 + 0.2);
+                dyn += lcol[li].rgb * (lcol[li].w * att * ndl * 0.55 * emit_gain);
+            }
+        }
+        light_term += dyn;
+    }
+    radiance = albedo * light_term + albedo * (g.material.w * 0.85);
     return true;
 }
 
@@ -124,8 +173,8 @@ void CSWater(uint3 id : SV_DispatchThreadID) {
     RWTexture2D<float4> refr = ResourceDescriptorHeap[idx1.x];
     float4 ws = surf.Load(int3(px, 0));
     if (ws.a < 0.5) return;
-    refl[px] = float4(0, 0, 0, 0);
-    refr[px] = float4(0, 0, 0, 0);
+    const bool need_refr = idx1.y != 0u;
+    if (!need_refr && ws.a < 0.5059) return;       // frosted/snow solid ice: solid_reflect returns early (w < 0.03) without reading mat_rm
     float3 n = oct_decode(ws.rg);
     float3 P = view_pos(px, ws.b);
     float3 V = normalize(-P);
@@ -146,7 +195,8 @@ void CSWater(uint3 id : SV_DispatchThreadID) {
     // reflection: the mirrored eye ray, mostly along the broad surface (rays that go back towards the camera see nothing useful)
     float3 R = reflect(-V, normalize(lerp(ng, n, 0.30)));
     if (R.z > -0.1 && closest_hit(P + ng * rays.y, R, rays.x, radiance)) refl[px] = float4(radiance, 1.0);
-    // what lies behind the water along the eye ray, undistorted (no wave refraction: it warped the bed; removed at the user's request)
-    float3 T = -V;
-    if (closest_hit(P - ng * rays.y, T, rays.x, radiance)) refr[px] = float4(radiance, 1.0);
+    else refl[px] = float4(0, 0, 0, 0);
+    // Undistorted refraction along -V already matches the rasterized, properly culled, RT-lit and fogged bed in `under`
+    // (tracing closest_hit with RAY_FLAG_NONE hit unculled submerged back-faces without fog or shadows).
+    if (need_refr) refr[px] = float4(0, 0, 0, 0);
 }

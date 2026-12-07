@@ -185,19 +185,23 @@ private:
 // Wet footprints. An actor that stood in liquid carries `wet` with it; every `stride` of ground travelled
 // leaves one print and uses up part of the wetness, so a puddle gives a handful of prints, not a trail
 // across the level. Prints alternate left and right and point along the direction of travel.
-struct FootprintOut { bool emit = false; float x = 0, y = 0, z = 0, yaw = 0, flip = 1, wet = 0; };
+struct FootprintOut { bool emit = false; float x = 0, y = 0, z = 0, yaw = 0, flip = 1, wet = 0; float rgb[3] = {0.34f, 0.06f, 0.05f}; };
 class FootprintTracker {
 public:
-    FootprintOut update(uint32_t id, float x, float y, float z, float liquid_below, float now) {
+    FootprintOut update(uint32_t id, float x, float y, float z, float liquid_below, float now, const float* tint = nullptr) {
         Actor& a = actors_[id];
         FootprintOut out;
         if (!a.valid || now - a.last_time > 0.5f || now < a.last_time) {
             a = Actor{}; a.valid = true; a.x = x; a.y = y; a.z = z; a.last_time = now;
             a.wet = liquid_below;
+            if (tint && liquid_below > 0.0f) for (int k = 0; k < 3; ++k) a.rgb[k] = tint[k];
             return out;
         }
         a.last_time = now;
-        if (liquid_below > a.wet) a.wet = liquid_below;
+        if (liquid_below > a.wet) {
+            a.wet = liquid_below;
+            if (tint) for (int k = 0; k < 3; ++k) a.rgb[k] = tint[k];
+        }
         const float dx = x - a.x, dz = z - a.z;
         a.travel += std::sqrt(dx * dx + dz * dz);
         const float len = std::sqrt(dx * dx + dz * dz);
@@ -211,14 +215,15 @@ public:
             out.yaw = std::atan2(a.dir_x, a.dir_z);
             out.flip = a.side;
             out.wet = a.wet;
-            a.wet = std::max(0.0f, a.wet - 0.10f);
+            for (int k = 0; k < 3; ++k) out.rgb[k] = a.rgb[k];
+            a.wet = std::max(0.0f, a.wet - 0.085f);
         }
         return out;
     }
     void clear() { actors_.clear(); }
     float stride = 0.85f;
 private:
-    struct Actor { bool valid = false; float x = 0, y = 0, z = 0, dir_x = 0, dir_z = 0, travel = 0, wet = 0, last_time = 0, side = 1; };
+    struct Actor { bool valid = false; float x = 0, y = 0, z = 0, dir_x = 0, dir_z = 0, travel = 0, wet = 0, last_time = 0, side = 1; float rgb[3] = {0.34f, 0.06f, 0.05f}; };
     std::unordered_map<uint32_t, Actor> actors_;
 };
 

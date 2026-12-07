@@ -358,16 +358,30 @@ inline void dream(Ctx& c) {
         }
     }
 
-    // ---- low violet mist round the foot of the islands (also hides the black gap under them)
+    // ---- ethereal cosmic nebula mist curling beneath and around the floating islands
     {
-        for (int i = 0; i < 24; ++i) {
+        for (int i = 0; i < 28; ++i) {
             const float span = 36.0f;
-            const float x = -26.0f + std::fmod(rnd(7001, i) * span + t * (0.2f + 0.15f * (i % 3)) + span * 4.0f, span);
+            const float x = -26.0f + std::fmod(rnd(7001, i) * span + t * (0.18f + 0.12f * (i % 3)) + span * 4.0f, span);
             const float edge = smooth01(-26.0f, -21.0f, x) * (1.0f - smooth01(5.0f, 10.0f, x));
-            const float y = -6.8f + (i % 3) * 0.8f + 0.3f * std::sin(t * 0.35f + i);
+            const float y = -6.6f + (i % 3) * 0.95f + 0.32f * std::sin(t * 0.35f + i);
             const float z = -14.0f + rnd(7003, i) * 16.0f;
-            const float br = 0.7f + 0.3f * std::sin(t * 0.25f + i * 1.1f);
-            c.sprite(kFogAlpha, x, y, z, 4.0f + 3.0f * rnd(7005, i), 1.0f + 0.6f * rnd(7007, i), 0.40f, 0.22f, 0.62f, 0.20f * edge * br);
+            const float br = 0.72f + 0.28f * std::sin(t * 0.25f + i * 1.1f);
+            const float mag = 0.5f + 0.5f * std::sin(i * 2.1f);
+            c.mist(kFogAlpha, x, y, z, 4.4f + 3.2f * rnd(7005, i), 1.25f + 0.72f * rnd(7007, i),
+                   0.42f + 0.20f * mag, 0.20f + 0.08f * (1.0f - mag), 0.74f + 0.16f * (1.0f - mag),
+                   0.38f * edge * br, 0.06f * std::sin(i * 1.3f), static_cast<uint32_t>(i * 9 + 3));
+        }
+        // luminous dream-cloud tendrils drifting past the upper floating islands & cosmic chasm
+        for (int i = 0; i < 10; ++i) {
+            const float span = 30.0f;
+            const float x = -18.0f + std::fmod(rnd(7021, i) * span + t * (0.14f + 0.08f * rnd(7023, i)) + span * 4.0f, span);
+            const float edge = smooth01(-18.0f, -13.0f, x) * (1.0f - smooth01(7.0f, 12.0f, x));
+            const float y = -1.2f + rnd(7025, i) * 5.5f + 0.3f * std::sin(t * 0.22f + i);
+            const float z = -2.0f + rnd(7027, i) * 7.0f;
+            const float br = 0.68f + 0.32f * std::sin(t * 0.21f + i * 1.7f);
+            c.mist(kSkyAlpha, x, y, z, 3.8f + 2.6f * rnd(7029, i), 1.1f + 0.6f * rnd(7031, i),
+                   0.55f, 0.24f, 0.85f, 0.26f * edge * br, 0.08f * std::sin(i), static_cast<uint32_t>(140 + i * 11));
         }
     }
 

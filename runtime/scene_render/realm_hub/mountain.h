@@ -183,9 +183,9 @@ inline void mountain(Ctx& c) {
         const float side = smooth01(1.8f, 4.0f, std::fabs(x - 0.8f));   // keep the cone itself clear
         const float nearby = std::max(0.0f, 1.0f - std::fabs(x - 0.8f) / 10.0f);
         const float lit = 1.0f + 3.0f * bolt * nearby;
-        c.cloud(kSkyAlpha, x, y, z, hw, hh * 1.4f, 0.05f * lit, 0.04f * lit, 0.045f * lit, 0.85f * edge * side, 0.0f, static_cast<uint32_t>(i));
-        c.cloud(kSkyAlpha, x, y - hh * 0.55f, z - 0.1f, hw * 0.85f, hh * 0.6f, 0.55f * lit, 0.17f * lit, 0.06f * lit, (0.25f + 0.35f * nearby) * edge * side * heat,
-                0.0f, static_cast<uint32_t>(i + 1));
+        c.vol_cloud(kSkyAlpha, x, y, z, hw, hh * 1.45f, 0.06f * lit, 0.045f * lit, 0.05f * lit, 0.88f * edge * side, 0.0f, static_cast<uint32_t>(i * 11 + 3));
+        c.vol_cloud(kSkyAlpha, x, y - hh * 0.55f, z - 0.1f, hw * 0.88f, hh * 0.65f, 0.58f * lit, 0.18f * lit, 0.06f * lit, (0.28f + 0.36f * nearby) * edge * side * heat,
+                    0.0f, static_cast<uint32_t>(i * 11 + 7));
     }
 
     // (no black-rock dabs on the cone: a grid of dark sprites over its HD rock texture read as rows of black dots)
@@ -213,8 +213,8 @@ inline void mountain(Ctx& c) {
         std::sort(puffs.begin(), puffs.end(), [](const Puff& a, const Puff& b) { return a.u > b.u; });
         for (const Puff& q : puffs) {
             const float fr = q.flash, em = q.ember;
-            c.cloud(kSkyAlpha, q.x, q.y, q.z, q.hw, q.hw * 0.9f, 0.07f + 0.70f * em + 0.55f * fr, 0.06f + 0.17f * em + 0.50f * fr,
-                    0.06f + 0.02f * em + 0.65f * fr, 0.97f * q.a, q.rot, q.v);
+            c.vol_cloud(kSkyAlpha, q.x, q.y, q.z, q.hw, q.hw * 0.92f, 0.08f + 0.72f * em + 0.55f * fr, 0.065f + 0.18f * em + 0.50f * fr,
+                        0.065f + 0.025f * em + 0.65f * fr, 0.96f * q.a, q.rot, q.v * 7u + 13u);
             // lava light on the underside of the lower billows (after the grade: stays hot)
             const float belly = 0.26f * std::max(0.0f, 1.0f - q.u * 1.9f) * heat;
             c.sprite(kGlowAdd, q.x, q.y - q.hw * 0.45f, q.z - 0.15f, q.hw * 0.7f, q.hw * 0.28f, 1.0f, 0.30f, 0.05f, belly * q.a);
@@ -447,16 +447,17 @@ inline void mountain(Ctx& c) {
         c.sprite(kSolidAlpha, x, y, z, 0.035f, 0.028f, 0.10f, 0.09f, 0.09f, a, t * 2.0f + i);
     }
 
-    // ---- low volcanic smoke creeping over the foothills, dark, only warmed near the lava (no full-frame veil)
-    for (int i = 0; i < 16; ++i) {
-        const float span = 20.0f;
-        const float x = -10.0f + std::fmod(rnd(2101, i) * span + t * (0.10f + 0.08f * rnd(2103, i)) * ((i & 1) ? 1.0f : -0.8f) + span * 5.0f, span);
-        const float z = -9.0f + rnd(2105, i) * 9.0f;
-        const float y = -2.4f + 1.0f * rnd(2107, i) + 0.15f * std::sin(t * 0.3f + i);
-        const float edge = smooth01(-10.0f, -7.0f, x) * (1.0f - smooth01(7.0f, 10.0f, x));
-        const float warm = std::max(0.0f, 1.0f - std::fabs(x - 0.9f) / 5.0f);
-        const float hw = 2.5f + 2.0f * rnd(2109, i), hh = 0.6f + 0.4f * rnd(2111, i);
-        c.sprite(kFogAlpha, x, y, z, hw, hh, 0.07f + 0.30f * warm * heat, 0.05f + 0.06f * warm, 0.05f, (0.30f + 0.15f * rnd(2113, i)) * edge);
+    // ---- low volcanic mist & sulfurous fumes creeping over the foothills, dark charcoal warmed near the lava
+    for (int i = 0; i < 22; ++i) {
+        const float span = 22.0f;
+        const float x = -11.0f + std::fmod(rnd(2101, i) * span + t * (0.10f + 0.08f * rnd(2103, i)) * ((i & 1) ? 1.0f : -0.8f) + span * 5.0f, span);
+        const float z = -9.2f + rnd(2105, i) * 9.5f;
+        const float y = -2.3f + 1.25f * rnd(2107, i) + 0.16f * std::sin(t * 0.3f + i);
+        const float edge = smooth01(-11.0f, -7.5f, x) * (1.0f - smooth01(7.5f, 11.0f, x));
+        const float warm = std::max(0.0f, 1.0f - std::fabs(x - 0.9f) / 5.5f);
+        const float hw = 2.8f + 2.2f * rnd(2109, i), hh = 0.78f + 0.48f * rnd(2111, i);
+        c.mist(kFogAlpha, x, y, z, hw, hh, 0.10f + 0.38f * warm * heat, 0.065f + 0.09f * warm * heat, 0.06f,
+               (0.42f + 0.18f * rnd(2113, i)) * edge, 0.05f * std::sin(i * 1.4f), static_cast<uint32_t>(40 + i * 9));
     }
 
     // ---- grade: magenta and violet pulled to ember red and charcoal, a smoky dark rim; eruptions and lightning lift it

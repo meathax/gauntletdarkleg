@@ -475,8 +475,9 @@ def assemble(out_dirs):
 
 # ---- pack hook ---------------------------------------------------------------------------------------------------------
 def apply(key, out, src=None):
-    """hd_hud_pack hook: the finished redraw (build/hdhud/tally/<key>.png, 4x) replaces the texture."""
-    p = OUT / f'{key}.png'
+    """Use committed tally artwork before looking for legacy redraws."""
+    artwork = ROOT / 'assets/hud_custom/tally_overrides' / f'{key}.webp'
+    p = artwork if key in PILES and artwork.is_file() else OUT / f'{key}.png'
     if p.exists():
         im = np.asarray(Image.open(p).convert('RGBA'))
         if src is None or im.shape[:2] == (src.shape[0] * S, src.shape[1] * S):

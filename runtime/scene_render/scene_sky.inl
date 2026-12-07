@@ -142,6 +142,7 @@
         // scale of the scene: view depth of the players (the playfield the camera frames); without players (no active player in the
         // snapshot) the median object depth: conservative, only clearly far art is treated as far (mount-b2: median 26, a near view)
         float focus = 0.0f;
+        s.has_focus = false;
         {
             float sum[3] = {};
             unsigned n = 0;
@@ -156,6 +157,7 @@
                 for (float& x : sum) x /= n;
                 mat_xform(v.view_matrix, sum, c);
                 if (c[2] > 1.0f && c[2] < 4000.0f) focus = c[2];
+                s.has_focus = true; s.focus_xz[0] = sum[0]; s.focus_xz[1] = sum[2];   // world centroid (raised-camera card test)
             }
         }
         if (focus <= 0.0f) focus = q.ref_depth > 0.0f ? q.ref_depth : 30.0f;
@@ -204,10 +206,14 @@
         sky_done = true;
         if (!sky_ready) return;
         copy_destination_for_read();
-        const D3D12_RESOURCE_BARRIER db = transition(depth.get(), D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        const bool use_dsv = sky->uses_depth_test();
+        const D3D12_RESOURCE_STATES read_st = (use_dsv ? D3D12_RESOURCE_STATE_DEPTH_READ : D3D12_RESOURCE_STATE_COMMON) |
+                                              D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+        const D3D12_RESOURCE_BARRIER db = transition(depth.get(), D3D12_RESOURCE_STATE_DEPTH_WRITE, read_st);
         cmd->ResourceBarrier(1, &db);
         const D3D12_CPU_DESCRIPTOR_HANDLE c = rtv(0);
-        cmd->OMSetRenderTargets(1, &c, FALSE, nullptr);
+        const D3D12_CPU_DESCRIPTOR_HANDLE dsv_ro = dsv_at(3);
+        cmd->OMSetRenderTargets(1, &c, FALSE, use_dsv ? &dsv_ro : nullptr);
         cmd->RSSetViewports(1, &vp);
         set_scissor(true, v);
         sky->aerial(cmd.get(), ctx_index, srv_heap.get(), srv_gpu(kSrvDst), srv_gpu(kSrvDepth));
@@ -226,6 +232,34 @@
         D3D12_INDEX_BUFFER_VIEW ibv{ib_static->GetGPUVirtualAddress(), static_cast<UINT>(kStaticIb), DXGI_FORMAT_R32_UINT};
         cmd->IASetIndexBuffer(&ibv);
         bound_vb = -1;
+    }
+
+    // Sky decks (docs/NEXTGEN_OPTIONS_horizon.md, sixth pass): the cloud bowl round the decks is a translucent type-12 card (alpha-sorted,
+    // flags 0x1800) spanning thousands of reference depths: the dark scalloped ring seen from raised and pulled-back cameras. It is
+    // drawn after the atmosphere pass, so the card replacement there cannot reach it and it lay over the world below and the cloud
+    // sheet. With the world below active and a raised camera it is not drawn (the world below already paints everything it stood for). Decks, hulls,
+    // props and the small type-12 cards (lanterns, flags: a few reference depths at most) never match: the card must be wider than
+    // 300 floor-to-cloud-sea depths (the bowls span over 1000; K3 and K4 other cards, distant cloud banks included, under 100). GDL_SCENE_SKY_BOWL=0 draws it as before.
+    bool sky_skips_object(const SceneObject& o, const Mesh& g) const {
+        if (!sky || !sky_ready || !o.deferred || g.mesh_type != 12 || (o.flags & 0x1800u) != 0x1800u) return false;
+        // K3 and K4 only: K1 / K2 are lakes, K5's green bowl is its acid (the art)
+        if (sky_frame.realm != 11 || sky_frame.level < 2 || sky_frame.level > 3 || !sky_frame.void_known || !sky->deck_world_below()) return false;
+        static const bool off = std::getenv("GDL_SCENE_SKY_BOWL") && std::atoi(std::getenv("GDL_SCENE_SKY_BOWL")) == 0;
+        if (off) return false;
+        const float D = sky_frame.floor_y - sky_frame.void_y;
+        if (!(D > 1.0f)) return false;
+        // only for raised / pulled-back cameras (the players' view depth over 1.4 times the gameplay scale D / 4.4, as the raised card test
+        // of the atmosphere pass): in gameplay views the bowl also veils the hull bottoms near the floor horizon, and that look stays
+        // the arcade's (gameplay frames are unchanged)
+        if (sky_frame.ref_depth < 1.4f * D / 4.4f) return false;
+        float x0 = 1e30f, x1 = -1e30f, z0 = 1e30f, z1 = -1e30f;
+        const auto& w = o.world;
+        for (size_t i = 0; i + 2 < g.pos.size(); i += 3) {
+            const float x = g.pos[i], y = g.pos[i + 1], z = g.pos[i + 2];
+            const float wx = w[0] * x + w[1] * y + w[2] * z + w[3], wz = w[8] * x + w[9] * y + w[10] * z + w[11];
+            x0 = std::min(x0, wx); x1 = std::max(x1, wx); z0 = std::min(z0, wz); z1 = std::max(z1, wz);
+        }
+        return std::max(x1 - x0, z1 - z0) > 300.0f * D;
     }
 
     void sky_end_frame() {

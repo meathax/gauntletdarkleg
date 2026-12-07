@@ -114,7 +114,7 @@ float FrontEnd::Ramp::value(double now) const {
     return from+(to-from)*smooth(float((now-t0)/length));
 }
 double FrontEnd::idle_seconds(){
-    static const double value=[]{const char *v=std::getenv("GDL_FRONT_END_IDLE");return v&&*v?std::max(0.0,std::atof(v)):5.0;}();
+    static const double value=[]{const char *v=std::getenv("GDL_FRONT_END_IDLE");return v&&*v?std::max(0.0,std::atof(v)):0.0;}(); // 0 = menus never fade away for idleness (user, 2026-12-04)
     return value;
 }
 bool FrontEnd::idle_hidden() const {
@@ -191,6 +191,12 @@ void FrontEnd::hide(){
 }
 void FrontEnd::replay_enter(){enter_at_=now_seconds();}
 void FrontEnd::skip_launch_gate(){boot_gate_=false;boot_asleep_=false;boot_lift_pending_=false;hold_black_=false;curtain_.set(0.0f);ready_=true;visible_=1;enter_at_=last_input_=now_seconds();}
+bool FrontEnd::launch_revealed() const {
+    return screen_==FrontEndScreen::Title&&ready_&&!hold_black_&&!boot_gate_&&curtain_.value(now_seconds())<0.98f;
+}
+bool FrontEnd::title_menu_revealed() const {
+    return screen_==FrontEndScreen::Title&&ready_&&!hold_black_&&!boot_gate_&&now_seconds()>=enter_at_;
+}
 // The title has no player-slot plaques: nothing reserves space beside the picture.
 FrontEnd::SlotArea FrontEnd::slot_area(float) const {return {};}
 bool FrontEnd::transition_active() const {
@@ -205,9 +211,12 @@ bool FrontEnd::picture_ready(double now) const {
     if(waited>=kAwaitPicture*slowmo())return true;
     const int64_t t=pic::now_ns(),since_ns=t-int64_t(waited*1e9);
     // The scene source draws (a capture taken up to a second before the request or since): it has shown a capture of
-    // a screen other than the one Start Game was chosen on, two presents of it since the request.
-    if(pic::taken_ns.load(std::memory_order_relaxed)>since_ns-1000000000)
-        return pic::shown_state.load(std::memory_order_relaxed)!=start_picture_state_&&pic::shown_b.load(std::memory_order_acquire)>=await_takes_+2;
+    // an in-game screen (not an attract screen such as the high-score table) other than the one Start Game was chosen
+    // on, two presents of it since the request.
+    if(pic::taken_ns.load(std::memory_order_relaxed)>since_ns-1000000000){
+        const uint32_t shown=pic::shown_state.load(std::memory_order_relaxed);
+        return (shown&0xC000u)==0x4000u&&shown!=start_picture_state_&&pic::shown_b.load(std::memory_order_acquire)>=await_takes_+2;
+    }
     // The arcade scanout only (source A): the game stops drawing while it loads the new screen (attract frames still
     // arrive for up to a quarter second after the request, measured): the first new frame after that pause.
     if(pic::a_content_ns.load(std::memory_order_relaxed)>since_ns-1000000000)return pic::a_resume_ns.load(std::memory_order_relaxed)>since_ns;
@@ -247,10 +256,10 @@ std::vector<FrontEnd::Item> FrontEnd::items() const {
     std::vector<Item> list;
     const FrontEndScreen which=active()?screen_:leaving_;
     if(which==FrontEndScreen::Title){
-        // The single save (docs/save_game.md): Continue (the last hero played) left of New Game.
+        // The single save (docs/save_game.md): Continue (the last hero played) left of New Profile.
         if(!continue_.empty())list.push_back({FrontEndAction::Continue,"Continue",continue_});
-        list.push_back({FrontEndAction::NewGame,"New Game",""});
-        list.push_back({FrontEndAction::LoadGame,"Load Game",""});
+        list.push_back({FrontEndAction::NewGame,"New Profile",""});
+        list.push_back({FrontEndAction::LoadGame,"Load Profile",""});
         list.push_back({FrontEndAction::Multiplayer,"Multiplayer",""});
         list.push_back({FrontEndAction::QuickJoin,"Quick Join","",quick_join_ready()});
         list.push_back({FrontEndAction::HallOfHeroes,"Hall of Heroes",""});
@@ -300,8 +309,10 @@ void FrontEnd::begin_start(){
     if(starting_)return;
     starting_=true;
     const double now=now_seconds();
-    curtain_.start(curtain_.value(now),1.0f,now,kStartBlack*slowmo());
+    const float from=std::max(curtain_.value(now),std::clamp(attract_curtain().value(),0.0f,1.0f));
+    curtain_.start(from,1.0f,now,from>=0.999f?0.0:kStartBlack*slowmo());
     start_picture_state_=gpu::picture::state.load(std::memory_order_relaxed);await_picture_=false;
+    start_hold_id_=from<0.05f?gpu::picture::request_hold():0;start_hold_at_=now;   // seamless start: the fly-over is held, not blacked out
 }
 bool FrontEnd::join_pad(uint32_t id){
     const JoinPadInfo *info=pad_info(id);
@@ -326,8 +337,10 @@ void FrontEnd::hold_start(bool on){
         status_.clear();
         if(starting_)return;
         starting_=true;
-        curtain_.start(curtain_.value(now),1.0f,now,kStartBlack*slowmo());
+        const float from=std::max(curtain_.value(now),std::clamp(attract_curtain().value(),0.0f,1.0f));
+        curtain_.start(from,1.0f,now,from>=0.999f?0.0:kStartBlack*slowmo());
         start_picture_state_=gpu::picture::state.load(std::memory_order_relaxed);await_picture_=false;
+        start_hold_id_=from<0.05f?gpu::picture::request_hold():0;start_hold_at_=now;   // seamless start: the fly-over is held, not blacked out
         return;
     }
     if(starting_&&!join_.any_claimed()){
@@ -335,6 +348,9 @@ void FrontEnd::hold_start(bool on){
         curtain_.start(curtain_.value(now),0.0f,now,kLift*slowmo());
         enter_at_=now;
     }
+}
+bool FrontEnd::start_black() const {
+    return !starting_||(curtain_.done(now_seconds())&&curtain_.to>=1.0f);
 }
 void FrontEnd::update_join(int joining,uint32_t status){join_.update(joining,status,now_seconds());}
 void FrontEnd::release_join(int player){
@@ -865,9 +881,18 @@ void FrontEnd::draw(float ui_scale){
         if(!leaving_starting_)draw_screen(leaving_,ui_scale,1.0f-smooth(t),std::round(smooth(t)*8.0f*s),false);
     }
     // Black over the picture: under the slots while a join starts, over everything for Exit to Menu.
+    if(curtain<=0.0f&&!starting_)start_hold_id_=0;
     if(curtain>0.0f){
         ImDrawList *target=exiting_?fg:bg;
-        target->AddRectFilled(ImVec2(0,0),display,IM_COL32(0,0,0,int(255.0f*curtain+0.5f)));
+        if(!exiting_&&!hold_black_&&gpu::picture::hold_valid(start_hold_id_)){
+            // Start Game: the held fly-over drifts towards the viewer while the arcade brings up its character
+            // select, then dissolves into it. No black in between.
+            const float k=float(1.0-std::exp(-std::max(0.0,clock-start_hold_at_)/1.6));
+            const float inset=0.5f*(1.0f-1.0f/(1.0f+0.035f*k));
+            const int v=int(255.0f*(1.0f-0.10f*k)+0.5f);
+            target->AddImage(ImTextureID(gpu::picture::hold_texture_id),ImVec2(0,0),display,ImVec2(inset,inset),ImVec2(1.0f-inset,1.0f-inset),
+                             IM_COL32(v,v,v,int(255.0f*curtain+0.5f)));
+        }else target->AddRectFilled(ImVec2(0,0),display,IM_COL32(0,0,0,int(255.0f*curtain+0.5f)));
     }
     L::end();
 }

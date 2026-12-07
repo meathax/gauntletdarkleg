@@ -4,6 +4,7 @@
 #include "scene_geometry.h"
 
 #include <cstdint>
+#include <string_view>
 
 namespace gdl::scene_render {
 

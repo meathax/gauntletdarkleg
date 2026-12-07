@@ -1131,10 +1131,10 @@ void PostChain::process(ID3D12GraphicsCommandList* cmd, ID3D12Resource* input, u
     Tex* target = &m.latest;
     if (s.source_mode != SourceMode::AsIs && s.base_height && s.base_width) {
         const float widen = std::max(s.display_aspect, 0.1f) / std::max(s.base_aspect, 0.1f);
-        tw = s.source_mode == SourceMode::DownsampleToBase
+        tw = s.source_mode == SourceMode::DownsampleToBase || s.source_mode == SourceMode::PointToBase
                  ? static_cast<uint32_t>(std::lround(static_cast<float>(s.base_width) * widen)) : iw;
         th = s.base_height;
-        if (tw != iw || th != ih) { a.filter = kBox; target = &m.prep; }
+        if (tw != iw || th != ih) { a.filter = s.source_mode == SourceMode::PointToBase ? kNearest : kBox; target = &m.prep; }
         else { tw = iw; th = ih; }
     }
     m.ensure(*target, tw, th, DXGI_FORMAT_R8G8B8A8_UNORM);

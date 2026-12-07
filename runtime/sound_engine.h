@@ -27,8 +27,13 @@ namespace gdl {
 
 struct SoundEngineStats {
     uint64_t events = 0, matched = 0, started = 0, skipped_retrigger = 0, skipped_chance = 0, stolen = 0;
-    uint64_t boss_cues = 0;  // host-side boss cues raised by the move tap (silent ROAR/TAUNT moves)
+    uint64_t boss_cues = 0;       // host-side boss cues raised by the move tap (silent ROAR/TAUNT moves)
+    uint64_t gore_cues = 0;       // host-side 3D HD gore/gib cues from Blood & Guts
+    uint64_t footstep_cues = 0;   // host-side material-aware player gear & enemy footstep cues
+    uint64_t idle_voice_cues = 0; // host-side random/ambient enemy vocalizations
     unsigned voices = 0, rules = 0, clips = 0, suppressed_indices = 0, beds = 0;
+    unsigned emitter_rules = 0, emitters = 0;  // world emitter rules + one-shot rules; loops playing (docs/audio/WORLD_SOUNDS.md)
+    uint64_t emitter_shots = 0;                // world one-shots started
     int ambience_realm = -1, ambience_level = -1;
     size_t clip_bytes = 0;
     bool armed = false;

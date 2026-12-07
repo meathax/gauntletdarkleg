@@ -62,16 +62,19 @@ cbuffer RtFrame : register(b0) {
     float4 c2w0, c2w1, c2w2;   // view -> world rows (rotation + camera position)
     float4 w2v0, w2v1, w2v2;   // world -> view rows
     float4 pt3;          // composite soft knee of the emitted light (path tracing), light bounce damping in the cache, crowd easing, unused
-    float4 pt4;          // bounce quality 0..3, bounce depth 1..4, translucent shadows level 0..2, reserved
-#ifdef GDL_RELIGHT
-    // Lighting mood and specular of the traced lights (scene_relight.h, docs/NEXTGEN_OPTIONS_relight.md). Only the Rl variants of
-    // the shaders (tools/relight/build_rt_dxil.py) see these; without the macro this file is the code as it was.
+    float4 pt4;          // bounce quality 0..3, bounce depth 1..4, translucent shadows level 0..2, light grid far z
+    // Lighting mood and specular of the traced lights (scene_relight.h, docs/NEXTGEN_OPTIONS_relight.md). Always present in
+    // the cbuffer layout so next-gen fields below keep fixed offsets across Rl and non-Rl variants.
     float4 rl0;          // baked-light curve s, p, floor; w = 1 while the mood applies (moody / dark, gameplay frame)
     float4 rl1;          // level of surfaces without baked light, actor ambient share, far-occluder shadow strength, actor self-shadow floor
     float4 rl2;          // bounce share on the light-mapped world, specular gain (0 = off), specular bound, emitter size in the lobe
     float4 rl3;          // scale of the vertex shade after the curve, roughness override of the specular lobe (0 = the G-buffer's; test),
                          // z unused, w = least composite factor of the light-mapped world (lightfix; shadows / occlusion keep the mood's floor)
-#endif
+    // Next-gen SDR RT extensions (full-scene glossy reflections, unleashed PT, floor RTAO, char self-shadow, RGB translucent shadows)
+    uint4 u8;            // glossy reflections: raw_refl (UAV), hist_refl_prev (SRV), hist_refl_cur (UAV), filt_refl (SRV)
+    uint4 u9;            // x = raw_sh_tint (UAV), y = rt_ext_flags, z = raw_sh_tint (SRV), w = unused
+    float4 viewp_prev;   // previous frame projection (for virtual hit-point reflection reprojection)
+    float4 c2p0, c2p1, c2p2;   // current view -> previous view (3x4 rows)
 };
 // pass_flags: bit 0 filter shadow / AO (when direct RT is on), bit 1 filter the emitted light (src_dl -> dst_dl),
 //             bit 2 filter the bounce (when RTGI is on)
@@ -133,10 +136,14 @@ void basis(float3 n, out float3 t, out float3 b) {
     t = float3(1.0 + s * n.x * n.x * a, s * c, -s * n.x);
     b = float3(c, s + n.y * n.y * a, -n.y);
 }
-float3 cosine_dir(float3 n, float u1, float u2) {
+float3 cosine_dir_basis(float3 t, float3 b, float3 n, float u1, float u2) {
     float r = sqrt(u1), phi = 2.0 * PI * u2;
+    float sp, cp; sincos(phi, sp, cp);
+    return t * (r * cp) + b * (r * sp) + n * sqrt(max(0.0, 1.0 - u1));
+}
+float3 cosine_dir(float3 n, float u1, float u2) {
     float3 t, b; basis(n, t, b);
-    return normalize(t * (r * cos(phi)) + b * (r * sin(phi)) + n * sqrt(max(0.0, 1.0 - u1)));
+    return cosine_dir_basis(t, b, n, u1, u2);
 }
 // GGX (Trowbridge-Reitz) importance-sampled half vector around n; the path-tracing bounce uses it for the specular lobe
 // (BSDF importance sampling of metal and glossy surfaces, docs/raytracing.md section 12). roughness is in [0, 1].
@@ -145,12 +152,67 @@ float3 ggx_dir(float3 n, float roughness, float u1, float u2) {
     const float phi = 2.0 * PI * u1;
     const float cos_theta = sqrt((1.0 - u2) / (1.0 + (a * a - 1.0) * u2));
     const float sin_theta = sqrt(max(0.0, 1.0 - cos_theta * cos_theta));
+    float sp, cp; sincos(phi, sp, cp);
     float3 t, b; basis(n, t, b);
-    return normalize(t * (cos(phi) * sin_theta) + b * (sin(phi) * sin_theta) + n * cos_theta);
+    return t * (cp * sin_theta) + b * (sp * sin_theta) + n * cos_theta;
 }
+// Eric Heitz (2018) GGX VNDF importance sampling: samples a microfacet normal visible from view vector v (towards camera)
+// so glossy reflection rays never waste energy below the surface horizon.
+float3 ggx_vndf_dir(float3 v, float3 n, float roughness, float u1, float u2) {
+    const float a = max(roughness * roughness, 0.002);
+    float3 t, b; basis(n, t, b);
+    const float3 vl = float3(dot(v, t), dot(v, b), max(dot(v, n), 1e-3));
+    const float3 vh = normalize(float3(a * vl.x, a * vl.y, vl.z));
+    const float lensq = vh.x * vh.x + vh.y * vh.y;
+    const float3 t1 = lensq > 1e-7 ? float3(-vh.y, vh.x, 0.0) * rsqrt(lensq) : float3(1.0, 0.0, 0.0);
+    const float3 t2 = cross(vh, t1);
+    const float r = sqrt(saturate(u1));
+    const float phi = 2.0 * PI * u2;
+    float sp, cp; sincos(phi, sp, cp);
+    float p1 = r * cp;
+    float p2 = r * sp;
+    const float s = 0.5 * (1.0 + vh.z);
+    p2 = (1.0 - s) * sqrt(max(1.0 - p1 * p1, 0.0)) + s * p2;
+    const float3 nh = p1 * t1 + p2 * t2 + sqrt(max(0.0, 1.0 - p1 * p1 - p2 * p2)) * vh;
+    const float3 hl = normalize(float3(a * nh.x, a * nh.y, max(nh.z, 1e-4)));
+    return normalize(t * hl.x + b * hl.y + n * hl.z);
+}
+uint rt_refl_level() { return u9.y & 3u; }
+bool rt_unleashed() { return (u9.y & 4u) != 0u; }
+bool rt_enhanced_ao_sh() { return (u9.y & 8u) != 0u; }
+bool rt_rgb_trans() { return (u9.y & 16u) != 0u; }
 // two halves in a word (exact for values read from half-precision targets)
 uint pack_h2(float a, float b) { return f32tof16(a) | (f32tof16(b) << 16); }
 float2 unpack_h2(uint u) { return float2(f16tof32(u), f16tof32(u >> 16)); }
+// Shadow/AO history & filtered targets packed into 32 bits (R32_UINT): 11-bit vis, 11-bit ao, 5-bit len_sh, 5-bit len_ao.
+// Halves VRAM bandwidth vs RGBA16F with equal-or-better precision on [0, 1] (0.00049 step) and exact integer history 0..31.
+uint pack_sa(float vis, float ao, float len_sh, float len_ao) {
+    const uint v = (uint)round(saturate(vis) * 2047.0);
+    const uint a = (uint)round(saturate(ao) * 2047.0);
+    const uint ls = min((uint)round(max(len_sh, 0.0)), 31u);
+    const uint la = min((uint)round(max(len_ao, 0.0)), 31u);
+    return v | (a << 11) | (ls << 22) | (la << 27);
+}
+float4 unpack_sa(uint p) {
+    return float4(float(p & 2047u) * (1.0 / 2047.0), float((p >> 11) & 2047u) * (1.0 / 2047.0),
+                  float((p >> 22) & 31u), float(p >> 27));
+}
+// Depth + octahedral normal + surface flag packed into 32 bits (R32_UINT):
+// bits 0..14 = positive fp16 linear depth (0 = invalid surface), bit 15 = reflective marker, bits 16..23 / 24..31 = oct.xy.
+// Halves VRAM/cache bandwidth across CSTrace, CSRestirDi, CSTemporal (5 reads/px), and CSAtrous (3 passes).
+uint pack_zn(float z, float2 oct, bool is_refl) {
+    const uint hz = min(f32tof16(clamp(z, 1e-3, 65000.0)), 0x7BFFu);
+    const uint ox = (uint)round(saturate(oct.x * 0.5 + 0.5) * 255.0);
+    const uint oy = (uint)round(saturate(oct.y * 0.5 + 0.5) * 255.0);
+    return hz | (is_refl ? 0x8000u : 0u) | (ox << 16) | (oy << 24);
+}
+float4 unpack_zn(uint p) {
+    if (p == 0u) return float4(0.0, 0.0, 0.0, 0.0);
+    return float4(f16tof32(p & 0x7FFFu),
+                  float((p >> 16) & 255u) * (2.0 / 255.0) - 1.0,
+                  float(p >> 24) * (2.0 / 255.0) - 1.0,
+                  (p & 0x8000u) != 0u ? 2.0 : 1.0);
+}
 float lum(float3 c) { return dot(c, float3(0.2126, 0.7152, 0.0722)); }
 #ifdef GDL_RELIGHT
 // lighting mood: the baked level remapped as the scene shader does it (scene_relight.h relight_level / relight_lm)
@@ -165,8 +227,9 @@ float3 rl_light(float3 l) {
     return y > 1e-4 ? l * (rl_level(y) / y) : l;
 }
 #endif
+float pow5_1m(float x) { float u = 1.0 - x; float u2 = u * u; return u2 * u2 * u; }
 float3 fresnel_schlick(float cos_theta, float3 f0) {
-    return f0 + (1.0 - f0) * pow(1.0 - cos_theta, 5.0);
+    return f0 + (1.0 - f0) * pow5_1m(cos_theta);
 }
 float ggx_distribution(float ndoth, float roughness) {
     float a = max(roughness * roughness, 0.02);
@@ -205,12 +268,14 @@ Surface surface(int2 px) {
     Texture2D<float4> gb = ResourceDescriptorHeap[srv0.y];
     Texture2D<float4> al = ResourceDescriptorHeap[srv0.z];
     Texture2D<float4> mat = ResourceDescriptorHeap[u4.w];
-    Surface s;
+    Surface s = (Surface)0;
     float d = dep.Load(int3(px, 0));
+    if (d <= 0.0) { s.valid = false; return s; }
     float4 g = gb.Load(int3(px, 0));
-    float4 a = al.Load(int3(px, 0));
     s.cls = (uint)floor(g.z * 0.25 + 1e-3);
+    if (s.cls == 0) { s.valid = false; return s; }
     s.direct = g.z - s.cls * 4.0;
+    float4 a = al.Load(int3(px, 0));
     float4 m = mat.Load(int3(px, 0));
     s.material = (uint)round(m.x * 255.0);
 #ifdef GDL_CHAR_COMPOSITE
@@ -228,7 +293,47 @@ Surface surface(int2 px) {
     s.p = view_pos(px, d);
     s.albedo = a.rgb;
     s.vis = a.a;
-    s.valid = d > 0.0 && s.cls != 0;
+    s.valid = true;
+    return s;
+}
+// Lean surface read for trace / ReSTIR DI passes that never need albedo (except DLSS-RR)
+Surface surface_trace(int2 px) {
+    Texture2D<float> dep = ResourceDescriptorHeap[srv0.x];
+    Texture2D<float4> gb = ResourceDescriptorHeap[srv0.y];
+    Texture2D<float4> mat = ResourceDescriptorHeap[u4.w];
+    Surface s = (Surface)0;
+    float d = dep.Load(int3(px, 0));
+    if (d <= 0.0) { s.valid = false; return s; }
+    float4 g = gb.Load(int3(px, 0));
+    s.cls = (uint)floor(g.z * 0.25 + 1e-3);
+    if (s.cls == 0) { s.valid = false; return s; }
+    s.direct = g.z - s.cls * 4.0;
+    float4 m = mat.Load(int3(px, 0));
+    s.material = (uint)round(m.x * 255.0);
+    s.roughness = m.y;
+    s.metallic = m.z;
+    s.emission = m.w;
+    s.amb = g.w;
+    s.n = oct_decode(g.xy);
+    s.p = view_pos(px, d);
+    s.valid = true;
+    return s;
+}
+// Lean surface read for GI bounce passes that never touch albedo, direct/ambient shade, or roughness/metallic/emission
+Surface surface_gi(int2 px) {
+    Texture2D<float> dep = ResourceDescriptorHeap[srv0.x];
+    Texture2D<float4> gb = ResourceDescriptorHeap[srv0.y];
+    Texture2D<float4> mat = ResourceDescriptorHeap[u4.w];
+    Surface s = (Surface)0;
+    float d = dep.Load(int3(px, 0));
+    if (d <= 0.0) { s.valid = false; return s; }
+    float4 g = gb.Load(int3(px, 0));
+    s.cls = (uint)floor(g.z * 0.25 + 1e-3);
+    if (s.cls == 0) { s.valid = false; return s; }
+    s.material = (uint)round(mat.Load(int3(px, 0)).x * 255.0);
+    s.n = oct_decode(g.xy);
+    s.p = view_pos(px, d);
+    s.valid = true;
     return s;
 }
 
@@ -236,26 +341,46 @@ Surface surface(int2 px) {
 // One light's contribution at a surface point: Lambert diffuse plus a bounded GGX lobe, WITHOUT the surface's albedo and
 // without visibility. Every estimator and the brute-force reference (debug view 13) sum this same quantity.
 struct LightTerm { float3 value; float3 dir; float distance; };
-struct LightView { float3 view_dir; float ndotv; float roughness; float f0; float scene_range; };
+struct LightView {
+    float3 view_dir; float ndotv; float roughness; float f0; float scene_range;
+    float a2; float a2_m1; float k; float one_m_k; float gv_scale; float diffuse_w; float one_m_f0;
+};
 LightView light_view(Surface s) {
-    LightView lv;
+    LightView lv = (LightView)0;
+    lv.scene_range = max(up_dir.w, 1.0) * 12.0;
+#ifdef GDL_RELIGHT
+    // When relight specular is on (rl2.y > 0), light_term returns plain irradiance and never reads the GGX fields below.
+    [branch] if (rl2.y > 0.0) return lv;
+#endif
     lv.roughness = max(s.roughness, 0.04);
     lv.f0 = lerp(0.04, 1.0, s.metallic);
+    lv.one_m_f0 = 1.0 - lv.f0;
+    lv.diffuse_w = 1.0 - s.metallic;
     lv.view_dir = normalize(-s.p);
     lv.ndotv = max(dot(s.n, lv.view_dir), 1e-3);
-    lv.scene_range = max(up_dir.w, 1.0) * 12.0;
+    const float a = max(lv.roughness * lv.roughness, 0.02);
+    lv.a2 = a * a;
+    lv.a2_m1 = lv.a2 - 1.0;
+    const float r1 = max(lv.roughness + 1.0, 0.02);
+    lv.k = r1 * r1 * 0.125;
+    lv.one_m_k = 1.0 - lv.k;
+    // gv / (4 * ndotv) * PI = (1 / (ndotv * (1 - k) + k)) * (PI / 4), constant across all lights for this pixel
+    lv.gv_scale = (PI * 0.25) / max(lv.ndotv * lv.one_m_k + lv.k, 1e-5);
     return lv;
 }
 bool light_term(Surface s, LightView lv, float4 pr, float4 ci, out LightTerm t) {
     t.value = 0.0; t.dir = 0.0; t.distance = 0.0;
     if (ci.w <= 0.0) return false;
     const float3 delta = pr.xyz - s.p;
-    const float distance = length(delta);
+    const float nd = dot(s.n, delta);
+    if (nd <= 0.0) return false;
     const float range = pr.w > 0.0 ? pr.w : lv.scene_range;
-    if (distance <= 1e-3 || distance >= range) return false;
-    const float3 ldir = delta / distance;
-    const float ndotl = max(dot(s.n, ldir), 0.0);
-    if (ndotl <= 0.0) return false;
+    const float d2 = dot(delta, delta);
+    if (d2 <= 1e-6 || d2 >= range * range) return false;
+    const float inv_dist = rsqrt(d2);
+    const float distance = d2 * inv_dist;
+    const float3 ldir = delta * inv_dist;
+    const float ndotl = nd * inv_dist;
     float falloff = saturate(1.0 - distance / range);
     falloff *= falloff;
     const float3 incoming = ci.rgb * (ci.w * falloff);
@@ -267,11 +392,13 @@ bool light_term(Surface s, LightView lv, float4 pr, float4 ci, out LightTerm t) 
     const float3 half_dir = normalize(lv.view_dir + ldir);
     const float ndoth = max(dot(s.n, half_dir), 0.0);
     const float vdot_h = max(dot(lv.view_dir, half_dir), 0.0);
-    const float f = lv.f0 + (1.0 - lv.f0) * pow(1.0 - vdot_h, 5.0);
-    // GGX lobe relative to the Lambert lobe (x PI), bounded so that a sharp highlight cannot dominate the picture
-    const float specular = min(ggx_distribution(ndoth, lv.roughness) * smith_schlick(lv.ndotv, ndotl, lv.roughness) * f /
-                               (4.0 * lv.ndotv * ndotl) * PI, 6.0);
-    t.value = incoming * ndotl * ((1.0 - s.metallic) * (1.0 - f) + specular);
+    const float f = lv.f0 + lv.one_m_f0 * pow5_1m(vdot_h);
+    // GGX lobe relative to the Lambert lobe (x PI), using pixel-invariant terms from LightView
+    const float denom_d = ndoth * ndoth * lv.a2_m1 + 1.0;
+    const float D = lv.a2 / max(PI * denom_d * denom_d, 1e-5);
+    const float gl_over_ndotl = 1.0 / max(ndotl * lv.one_m_k + lv.k, 1e-5);
+    const float specular = min(D * lv.gv_scale * gl_over_ndotl * f, 6.0);
+    t.value = incoming * ndotl * (lv.diffuse_w * (1.0 - f) + specular);
     t.dir = ldir; t.distance = distance;
     return true;
 }
@@ -305,14 +432,50 @@ void dl_scan_add(inout DlScan c, uint light, float3 value) {
 // their own shadow ray every frame, so every nearby torch / spell casts its own stable shadow at once; one pick proportional to
 // the weight among the others (weight W_rest / w) keeps the estimate of the plain sum unbiased. The list lives in registers
 // (unrolled, constant indices): insertion keeps the K largest weights in descending order, earlier candidates first on ties.
+// Register-only top-4 light tracker (the default kDefaultShadowLights = 4): avoids dynamically-indexed
+// local-memory arrays in the common path while keeping exact top-k ordering and eviction semantics.
+struct DlTop4 { float4 w; uint4 idx; };
+DlTop4 dl_top4_init() { DlTop4 t; t.w = -1.0; t.idx = 0u; return t; }
+bool dl_top4_insert_evict(inout DlTop4 t, uint k, uint light, float w, out uint ev_light, out float ev_w) {
+    float cw = w; uint ci = light;
+    if (k >= 1u && cw > t.w.x) { float tw = t.w.x; uint ti = t.idx.x; t.w.x = cw; t.idx.x = ci; cw = tw; ci = ti; }
+    if (k >= 2u && cw > t.w.y) { float tw = t.w.y; uint ti = t.idx.y; t.w.y = cw; t.idx.y = ci; cw = tw; ci = ti; }
+    if (k >= 3u && cw > t.w.z) { float tw = t.w.z; uint ti = t.idx.z; t.w.z = cw; t.idx.z = ci; cw = tw; ci = ti; }
+    if (k >= 4u && cw > t.w.w) { float tw = t.w.w; uint ti = t.idx.w; t.w.w = cw; t.idx.w = ci; cw = tw; ci = ti; }
+    ev_light = ci; ev_w = cw;
+    return cw > 0.0;
+}
+uint dl_top4_idx(DlTop4 t, uint j) { return j == 0u ? t.idx.x : j == 1u ? t.idx.y : j == 2u ? t.idx.z : t.idx.w; }
+uint dl_top4_count(DlTop4 t, uint k) {
+    return (k >= 1u && t.w.x > 0.0 ? 1u : 0u) + (k >= 2u && t.w.y > 0.0 ? 1u : 0u) +
+           (k >= 3u && t.w.z > 0.0 ? 1u : 0u) + (k >= 4u && t.w.w > 0.0 ? 1u : 0u);
+}
+uint4 dl_top4_mask(DlTop4 t, uint nx) {
+    uint4 m = uint4(0u, 0u, 0u, 0u);
+    if (nx >= 1u) { const uint li = t.idx.x; m |= select(uint4(0u, 1u, 2u, 3u) == ((li >> 5) & 3u).xxxx, uint4(1u, 1u, 1u, 1u) << (li & 31u), 0u); }
+    if (nx >= 2u) { const uint li = t.idx.y; m |= select(uint4(0u, 1u, 2u, 3u) == ((li >> 5) & 3u).xxxx, uint4(1u, 1u, 1u, 1u) << (li & 31u), 0u); }
+    if (nx >= 3u) { const uint li = t.idx.z; m |= select(uint4(0u, 1u, 2u, 3u) == ((li >> 5) & 3u).xxxx, uint4(1u, 1u, 1u, 1u) << (li & 31u), 0u); }
+    if (nx >= 4u) { const uint li = t.idx.w; m |= select(uint4(0u, 1u, 2u, 3u) == ((li >> 5) & 3u).xxxx, uint4(1u, 1u, 1u, 1u) << (li & 31u), 0u); }
+    return m;
+}
 static const uint kMaxExact = 16;
 struct DlTop { float w[kMaxExact]; uint idx[kMaxExact]; };
 DlTop dl_top_init() { DlTop t; [unroll] for (uint j = 0; j < kMaxExact; ++j) { t.w[j] = -1.0; t.idx[j] = 0u; } return t; }
-void dl_top_insert(inout DlTop t, uint k, uint light, float w) {
+// Inserts (light, w) into the top-k brightest lights; returns true and outputs the evicted (ev_light, ev_w)
+// whenever an entry is displaced (or when this candidate itself does not enter the top-k). Every evicted item is
+// guaranteed not to be in the final top-k, enabling single-pass reservoir sampling of the remaining lights.
+bool dl_top_insert_evict(inout DlTop t, uint k, uint light, float w, out uint ev_light, out float ev_w) {
+    if (k > 0u && w <= t.w[k - 1u]) { ev_light = light; ev_w = w; return w > 0.0; }
     float cw = w; uint ci = light;
-    [unroll] for (uint j = 0; j < kMaxExact; ++j) {
-        if (j < k && cw > t.w[j]) { const float tw = t.w[j]; const uint ti = t.idx[j]; t.w[j] = cw; t.idx[j] = ci; cw = tw; ci = ti; }
+    for (uint j = 0; j < k; ++j) {
+        if (cw > t.w[j]) { const float tw = t.w[j]; const uint ti = t.idx[j]; t.w[j] = cw; t.idx[j] = ci; cw = tw; ci = ti; }
     }
+    ev_light = ci; ev_w = cw;
+    return cw > 0.0;
+}
+void dl_top_insert(inout DlTop t, uint k, uint light, float w) {
+    uint el; float ew;
+    dl_top_insert_evict(t, k, light, w, el, ew);
 }
 // membership mask of the first nx entries (light indices < 128) and their weight sum
 uint4 dl_top_mask(DlTop t, uint nx, out float wex) {
@@ -395,6 +558,7 @@ float trace_visibility_hard(float3 o, float3 d, float tmax, uint mask) {
 }
 // Soft visibility (translucent shadows): a translucent instance (mask bit 8, GeoRecord.tint.w > 1.5) lets a share of the
 // light through and the ray continues; an opaque or cut-out hit blocks it. Returns the surviving transmittance 0..1.
+// Single-pass traversal keeps one TLAS walk per unoccluded ray and avoids duplicating RayQuery register state.
 float trace_visibility_soft(float3 o, float3 d, float tmax, uint mask) {
     const float pass_through = pt4.z > 1.5 ? 0.4 : 0.7;   // high: 40% survives each translucent surface, low: 70%
     float trans = 1.0;
@@ -410,7 +574,11 @@ float trace_visibility_soft(float3 o, float3 d, float tmax, uint mask) {
                 Texture2D t = ResourceDescriptorHeap[g.tex];
                 if (t.SampleLevel(s_wrap, bary_uv(g, k, q.CandidateTriangleBarycentrics()), 0).a <= g.c0.y) continue;
             }
-            if (g.tint.w > 1.5) { trans *= pass_through; continue; }   // translucent: pass through, keep marching
+            if (g.tint.w > 1.5) {
+                trans *= pass_through;
+                if (trans < 0.005) { q.Abort(); return 0.0; }
+                continue;
+            }   // translucent: pass through, keep marching
             q.CommitNonOpaqueTriangleHit();
             q.Abort();
             return 0.0;
@@ -418,8 +586,56 @@ float trace_visibility_soft(float3 o, float3 d, float tmax, uint mask) {
     }
     return q.CommittedStatus() == COMMITTED_TRIANGLE_HIT ? 0.0 : trans;
 }
+// Binary visibility returning hit distance (or tmax on miss) for single-ray near/far key shadow testing
+float trace_visibility_hard_t(float3 o, float3 d, float tmax, uint mask) {
+    RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> q;
+    RayDesc r; r.Origin = o; r.Direction = d; r.TMin = 0.0; r.TMax = tmax;
+    q.TraceRayInline(scene, RAY_FLAG_NONE, mask, r);
+    while (q.Proceed()) {
+        if (q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE &&
+            alpha_pass(q.CandidateInstanceID(), q.CandidateGeometryIndex(), q.CandidatePrimitiveIndex(), q.CandidateTriangleBarycentrics()))
+            q.CommitNonOpaqueTriangleHit();
+    }
+    return q.CommittedStatus() == COMMITTED_TRIANGLE_HIT ? q.CommittedRayT() : tmax;
+}
 float trace_visibility(float3 o, float3 d, float tmax, uint mask) {
-    return (pt4.z > 0.5 && (mask & 0x08u) != 0u) ? trace_visibility_soft(o, d, tmax, mask) : trace_visibility_hard(o, d, tmax, mask);
+    [branch] if (pt4.z > 0.5 && (mask & 0x08u) != 0u) return trace_visibility_soft(o, d, tmax, mask);
+    return trace_visibility_hard(o, d, tmax, mask);
+}
+// RGB colored transmissive shadow query: light passing through stained glass, crystals, acid barriers or colored
+// translucent surfaces picks up their jewel-toned hue instead of grey attenuation.
+float trace_visibility_rgb(float3 o, float3 d, float tmax, uint mask, out float3 rgb_tint) {
+    rgb_tint = float3(1.0, 1.0, 1.0);
+    if (!rt_rgb_trans() || pt4.z <= 0.5 || (mask & 0x08u) == 0u) return trace_visibility(o, d, tmax, mask);
+    const uint opaque_mask = mask & ~0x08u;
+    if (opaque_mask != 0u && trace_visibility_hard(o, d, tmax, opaque_mask) == 0.0) return 0.0;
+    const float pass_through = pt4.z > 1.5 ? 0.45 : 0.72;
+    float trans = 1.0;
+    RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> q;
+    RayDesc r; r.Origin = o; r.Direction = d; r.TMin = 0.0; r.TMax = tmax;
+    q.TraceRayInline(scene, RAY_FLAG_NONE, 0x08u, r);
+    while (q.Proceed()) {
+        if (q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) {
+            GeoRecord g = geos[q.CandidateInstanceID() + q.CandidateGeometryIndex()];
+            float3 tc = g.tint.rgb;
+            if (g.tex != 0) {
+                uint3 k = tri_indices(g, q.CandidatePrimitiveIndex());
+                Texture2D t = ResourceDescriptorHeap[g.tex];
+                float4 s = t.SampleLevel(s_wrap, bary_uv(g, k, q.CandidateTriangleBarycentrics()), 0);
+                if (s.a <= g.c0.y) continue;
+                tc = s.rgb;
+            }
+            const float peak = max(tc.r, max(tc.g, tc.b));
+            const float low = min(tc.r, min(tc.g, tc.b));
+            const float sat = (peak - low) / max(peak, 1e-3);
+            const float3 norm_hue = peak > 1e-3 ? tc / peak : float3(1.0, 1.0, 1.0);
+            const float3 filter_c = lerp(float3(1.0, 1.0, 1.0), saturate(norm_hue * 1.25 + 0.08), sat * (1.0 - pass_through) * 1.35);
+            rgb_tint *= filter_c;
+            trans *= lerp(pass_through, min(pass_through * 1.35, 0.88), sat);
+            if (trans < 0.01) { q.Abort(); return 0.0; }
+        }
+    }
+    return trans;
 }
 
 // closest hit distance (or tmax) for ambient occlusion
@@ -439,28 +655,55 @@ float trace_distance(float3 o, float3 d, float tmax) {
 // directional light with its shadow); miss: the sky term
 // emitted: light of an emissive surface (lava, glowing meshes: GeoRecord.material.w), kept apart from the bounce
 float3 shade_hit(GeoRecord g, uint primitive, float2 b, float3x4 transform, float3 d,
-                 float3 hit_p, bool shadows, out float3 albedo, out float3 hit_n, out float3 emitted) {
+                 float3 hit_p, bool shadows, bool need_normal, out float3 albedo, out float3 hit_n, out float3 emitted) {
     uint3 k = tri_indices(g, primitive);
     float3 w = float3(1.0 - b.x - b.y, b.x, b.y);
     albedo = g.tint.rgb;
-    if (g.tex != 0) { Texture2D t = ResourceDescriptorHeap[g.tex]; albedo = t.SampleLevel(s_wrap, bary_uv(g, k, b), 2).rgb; }
+    float2 uv2 = 0.0;
+    if (g.tex != 0 && g.lm != 0) {
+        // Load both uv and uv2 in one 128-bit load per vertex instead of two 64-bit loads
+        const float4 u0 = asfloat(vbuf.Load4(k.x * 44 + 12));
+        const float4 u1 = asfloat(vbuf.Load4(k.y * 44 + 12));
+        const float4 u2 = asfloat(vbuf.Load4(k.z * 44 + 12));
+        const float4 uv_all = u0 * w.x + u1 * w.y + u2 * w.z;
+        Texture2D t = ResourceDescriptorHeap[g.tex];
+        albedo = t.SampleLevel(s_wrap, (uv_all.xy * g.uvx.xy + g.uvx.zw) * g.uvs, 2).rgb;
+        uv2 = uv_all.zw * g.lms;
+    } else if (g.tex != 0) {
+        Texture2D t = ResourceDescriptorHeap[g.tex];
+        albedo = t.SampleLevel(s_wrap, bary_uv(g, k, b), 2).rgb;
+    } else if (g.lm != 0) {
+        uv2 = (vtx_uv2(k.x) * w.x + vtx_uv2(k.y) * w.y + vtx_uv2(k.z) * w.z) * g.lms;
+    }
     emitted = albedo * albedo * g.material.w;     // squared: the saturated core of the texture glows, its dark crust less
-    hit_n = vtx_nrm(k.x) * w.x + vtx_nrm(k.y) * w.y + vtx_nrm(k.z) * w.z;
-    float hn_len = length(hit_n);
-    hit_n = hn_len > 1e-4 ? mul((float3x3)transform, hit_n) : -d;
-    hit_n = normalize(hit_n);
-    if (dot(hit_n, d) > 0) hit_n = -hit_n;
-    float3 light_term;
     uint mode = (uint)g.c0.z;
+    const bool compute_n = need_normal || (g.lm == 0 && (mode == 1 || mode == 3));
+    hit_n = -d;
+    float sh_preloaded = 0.0;
+    bool have_sh = false;
+    if (compute_n) {
+        if (g.lm == 0 && (mode == 2 || mode == 4)) {
+            const float4 n0 = asfloat(vbuf.Load4(k.x * 44 + 28));
+            const float4 n1 = asfloat(vbuf.Load4(k.y * 44 + 28));
+            const float4 n2 = asfloat(vbuf.Load4(k.z * 44 + 28));
+            const float4 ns = n0 * w.x + n1 * w.y + n2 * w.z;
+            hit_n = ns.xyz; sh_preloaded = ns.w; have_sh = true;
+        } else {
+            hit_n = vtx_nrm(k.x) * w.x + vtx_nrm(k.y) * w.y + vtx_nrm(k.z) * w.z;
+        }
+        hit_n = dot(hit_n, hit_n) > 1e-8 ? mul((float3x3)transform, hit_n) : -d;
+        hit_n = normalize(hit_n);
+        if (dot(hit_n, d) > 0) hit_n = -hit_n;
+    }
+    float3 light_term;
     if (g.lm != 0) {
-        float2 uv2 = (vtx_uv2(k.x) * w.x + vtx_uv2(k.y) * w.y + vtx_uv2(k.z) * w.z) * g.lms;
         Texture2D l = ResourceDescriptorHeap[g.lm];
         light_term = l.SampleLevel(s_clamp, uv2, 0).rgb;
 #ifdef GDL_RELIGHT
         if (rl_on()) light_term = rl_light(light_term);      // lighting mood: the bounce sees the compressed baked light
 #endif
     } else if (mode == 2 || mode == 4) {
-        float sh = vtx_shade(k.x) * w.x + vtx_shade(k.y) * w.y + vtx_shade(k.z) * w.z;
+        float sh = have_sh ? sh_preloaded : (vtx_shade(k.x) * w.x + vtx_shade(k.y) * w.y + vtx_shade(k.z) * w.z);
         float v = mode == 4 ? sh * shadeg.z / 255.0 + shadeg.w + g.c0.x : shadeg.w + g.c0.x + shadeg.z * (1.0 - sh / 255.0);
         light_term = saturate(v / 255.0).xxx;
 #ifdef GDL_RELIGHT
@@ -499,16 +742,22 @@ uint pack_oct(float3 n) { float2 e = oct_encode(n) * 0.5 + 0.5; return (uint)(sa
 float3 unpack_oct(uint u) { return oct_decode(float2(u & 0xFFFFu, u >> 16) * (2.0 / 65535.0) - 1.0); }
 
 // key of the cell of a world point: coarser cells further from the camera (up to 16x), six normal buckets
-uint pt_key(float3 wp, float3 wn, out uint slot0, out float cell) {
+uint pt_key_cell(float3 wp, float3 wn, out uint slot0, out float cell, out int3 c_out, out uint lod_nb) {
     float dist = length(wp - cam_world());
     uint lod = (uint)clamp(floor(log2(max(dist / (pt0.z * 10.0), 1.0))), 0.0, 4.0);
     cell = pt0.z * (float)(1u << lod);
     int3 c = (int3)floor(wp / cell);
+    c_out = c;
     float3 a = abs(wn);
     uint nb = (a.x >= a.y && a.x >= a.z) ? (wn.x >= 0.0 ? 0u : 1u) : (a.y >= a.z ? (wn.y >= 0.0 ? 2u : 3u) : (wn.z >= 0.0 ? 4u : 5u));
-    uint h = hash((uint)c.x * 0x9E3779B1u + hash((uint)c.y * 0x85EBCA6Bu + hash((uint)c.z * 0xC2B2AE35u + lod * 8u + nb)));
+    lod_nb = lod * 8u + nb;
+    uint h = hash((uint)c.x * 0x9E3779B1u + hash((uint)c.y * 0x85EBCA6Bu + hash((uint)c.z * 0xC2B2AE35u + lod_nb)));
     slot0 = hash(h ^ 0xB5297A4Du) & pu0.z;
     return h | 1u;
+}
+uint pt_key(float3 wp, float3 wn, out uint slot0, out float cell) {
+    int3 c_unused; uint ln_unused;
+    return pt_key_cell(wp, wn, slot0, cell, c_unused, ln_unused);
 }
 // New cells are queued (per frame parity) so that the update pass fills them the next frame instead of waiting for the sweep:
 // the light grid buffer holds, after its cells, two counters and two lists of PT_NEW_MAX slot indices.
@@ -522,17 +771,21 @@ void pt_enqueue(uint slot) {
     if (idx < PT_NEW_MAX) grid.Store((pt_new_list((uint)pt0.w & 1u) + idx) * 4u, slot);
 }
 // slot of the cell of a point (8-slot probe); insert: claim an empty or long-stale slot and record the surface point
-uint pt_find(RWByteAddressBuffer cache, float3 wp, float3 wn, bool insert, out float cell) {
-    uint slot0;
-    const uint key = pt_key(wp, wn, slot0, cell);
+uint pt_find_key(RWByteAddressBuffer cache, uint key, uint slot0, float3 wp, float3 wn, bool insert) {
     const uint frame = (uint)pt0.w;
     [unroll] for (uint k = 0; k < 8; ++k) {
         const uint slot = (slot0 + k) & pu0.z;
         const uint base = slot * PT_CELL;
-        const uint cur = cache.Load(base);
-        if (cur == key) { if (insert && frame - cache.Load(base + 4) >= 8u) cache.Store(base + 4, frame); return slot; }
-        if (!insert) { if (cur == 0) return ~0u; continue; }
-        if (cur == 0 || frame - cache.Load(base + 4) > 90u) {
+        if (!insert) {
+            const uint cur = cache.Load(base);
+            if (cur == key) return slot;
+            if (cur == 0) return ~0u;
+            continue;
+        }
+        const uint2 hdr = cache.Load2(base);
+        const uint cur = hdr.x;
+        if (cur == key) { if (frame - hdr.y >= 8u) cache.Store(base + 4, frame); return slot; }
+        if (cur == 0 || frame - hdr.y > 90u) {
             uint old;
             cache.InterlockedCompareExchange(base, cur, key, old);
             if (old == cur) {
@@ -547,10 +800,28 @@ uint pt_find(RWByteAddressBuffer cache, float3 wp, float3 wn, bool insert, out f
     }
     return ~0u;
 }
+uint pt_find(RWByteAddressBuffer cache, float3 wp, float3 wn, bool insert, out float cell) {
+    uint slot0;
+    const uint key = pt_key(wp, wn, slot0, cell);
+    return pt_find_key(cache, key, slot0, wp, wn, insert);
+}
 bool pt_read(RWByteAddressBuffer cache, uint slot, out float3 e_light, out float3 l_gi) {
     const uint base = slot * PT_CELL;
+    if (cache.Load(base + 8) == 0u) { e_light = 0.0; l_gi = 0.0; return false; }
     e_light = asfloat(cache.Load3(base + 32)); l_gi = asfloat(cache.Load3(base + 48));
-    return cache.Load(base + 8) > 0u;
+    return true;
+}
+bool pt_read_light(RWByteAddressBuffer cache, uint slot, out float3 e_light) {
+    const uint base = slot * PT_CELL;
+    if (cache.Load(base + 8) == 0u) { e_light = 0.0; return false; }
+    e_light = asfloat(cache.Load3(base + 32));
+    return true;
+}
+bool pt_read_gi(RWByteAddressBuffer cache, uint slot, out float3 l_gi) {
+    const uint base = slot * PT_CELL;
+    if (cache.Load(base + 8) == 0u) { l_gi = 0.0; return false; }
+    l_gi = asfloat(cache.Load3(base + 48));
+    return true;
 }
 // cache radiance at a surface point of a ray hit: the cell of the point (inserted when new, so that it gets filled)
 bool pt_hit(float3 view_p, float3 view_n, bool insert, out float3 e_light, out float3 l_gi) {
@@ -560,25 +831,49 @@ bool pt_hit(float3 view_p, float3 view_n, bool insert, out float3 e_light, out f
     e_light = 0.0; l_gi = 0.0;
     return slot != ~0u && pt_read(cache, slot, e_light, l_gi);
 }
-// cache radiance at a visible surface point: a random neighbour in the tangent plane (the cell grid is filtered stochastically,
-// the denoiser integrates it), the point's own cell as the fallback; the own cell is inserted
-bool pt_query(float3 view_p, float3 view_n, inout uint seed, out float3 e_light, out float3 l_gi) {
+// GI-only cache lookup at a diffuse bounce hit (avoids loading unused e_light channel and count: newly claimed cells zero base+48)
+bool pt_hit_gi(float3 view_p, float3 view_n, out float3 l_gi) {
+    RWByteAddressBuffer cache = ResourceDescriptorHeap[pu0.x];
+    float cell;
+    const uint slot = pt_find(cache, view_to_world(view_p), view_to_world_dir(view_n), false, cell);
+    if (slot == ~0u) { l_gi = 0.0; return false; }
+    l_gi = asfloat(cache.Load3(slot * PT_CELL + 48));
+    return true;
+}
+// cache light irradiance at a visible surface point: one random neighbour in the tangent plane (the denoiser integrates
+// the stochastic cell filtering over 12 frames x 20 taps), with the point's own cell as fallback; only phase pixels
+// insert/touch (and only look up self proactively when inserting) to cut hash probes up to 3x on non-phase pixels.
+bool pt_query_light(float3 view_p, float3 view_n, bool can_insert, inout uint seed, out float3 e_light) {
     RWByteAddressBuffer cache = ResourceDescriptorHeap[pu0.x];
     const float3 wp = view_to_world(view_p), wn = view_to_world_dir(view_n);
-    float cell, cell_j;
-    const uint self_slot = pt_find(cache, wp, wn, true, cell);
-    float3 t, b; basis(wn, t, b);
-    e_light = 0.0; l_gi = 0.0;
-    float3 acc_e = 0.0, acc_g = 0.0, e, g;
-    float n = 0.0;
-    // two random neighbours in the tangent plane: the cell grid is filtered stochastically (the denoiser integrates it)
-    [unroll] for (uint k = 0; k < 2; ++k) {
-        const float2 j = float2(rnd(seed), rnd(seed)) - 0.5;
-        const uint nb = pt_find(cache, wp + (t * j.x + b * j.y) * cell * 1.1, wn, false, cell_j);
-        if (nb != ~0u && pt_read(cache, nb, e, g)) { acc_e += e; acc_g += g; n += 1.0; }
+    uint slot0, lod_nb;
+    float cell;
+    int3 c_self;
+    const uint self_key = pt_key_cell(wp, wn, slot0, cell, c_self, lod_nb);
+    uint self_slot = ~0u;
+    bool self_looked = false;
+    if (can_insert) {
+        self_slot = pt_find_key(cache, self_key, slot0, wp, wn, true);
+        self_looked = true;
     }
-    if (n > 0.0) { e_light = acc_e / n; l_gi = acc_g / n; return true; }
-    return self_slot != ~0u && pt_read(cache, self_slot, e_light, l_gi);
+    float3 t, b; basis(wn, t, b);
+    const float2 j = float2(rnd(seed), rnd(seed)) - 0.5;
+    const float3 wp_j = wp + (t * j.x + b * j.y) * (cell * 1.1);
+    const int3 c_j = (int3)floor(wp_j / cell);
+    if (!all(c_j == c_self)) {
+        const uint h = hash((uint)c_j.x * 0x9E3779B1u + hash((uint)c_j.y * 0x85EBCA6Bu + hash((uint)c_j.z * 0xC2B2AE35u + lod_nb)));
+        const uint s0 = hash(h ^ 0xB5297A4Du) & pu0.z;
+        const uint nb = pt_find_key(cache, h | 1u, s0, wp_j, wn, false);
+        if (nb != ~0u && pt_read_light(cache, nb, e_light)) return true;
+    }
+    if (!self_looked) self_slot = pt_find_key(cache, self_key, slot0, wp, wn, false);
+    if (self_slot != ~0u) {
+        // Newly claimed cells zero base+32, so loading e_light directly avoids an extra count load on the fallback path.
+        e_light = asfloat(cache.Load3(self_slot * PT_CELL + 32));
+        return true;
+    }
+    e_light = 0.0;
+    return false;
 }
 
 // Effect lights of one emitter come as several overlapping sprites / strips (lava sheets, fire walls): adding them all at full
@@ -600,19 +895,27 @@ float pt_shadow(float3 origin, uint light, inout uint seed) {
     return trace_visibility(origin, v / dd, shadow_reach_r(l.pos_range.w, dd), 0xFF);
 }
 // the same with the sample point of the emitter sphere given (u in [0, 1)^2: stratified over the frames, see r2_frac)
-float pt_shadow_u(float3 origin, uint light, float2 u) {
-    PtLight l = pt_lights[light];
+float pt_shadow_l(float3 origin, PtLight l, float2 u) {
     float3 to = l.pos_range.xyz - origin;
-    float d = max(length(to), 1e-4);
-    float3 dir = to / d;
-    if (l.radius.x <= 1e-4) return trace_visibility(origin, dir, shadow_reach_r(l.pos_range.w, d), 0xFF);
-    float3 t, b;
-    basis(dir, t, b);
-    float a = 2.0 * PI * u.x, r = sqrt(u.y) * l.radius.x;
-    float sa, ca; sincos(a, sa, ca);
-    float3 v = to + (t * ca + b * sa) * r;
-    float dd = max(length(v), 1e-4);
-    return trace_visibility(origin, v / dd, shadow_reach_r(l.pos_range.w, dd), 0xFF);
+    float d2 = max(dot(to, to), 1e-8);
+    float inv_d = rsqrt(d2);
+    float dd = d2 * inv_d;
+    float3 dir = to * inv_d;
+    if (l.radius.x > 1e-4) {
+        float3 t, b;
+        basis(dir, t, b);
+        float a = 2.0 * PI * u.x, r = sqrt(u.y) * l.radius.x;
+        float sa, ca; sincos(a, sa, ca);
+        float3 v = to + (t * ca + b * sa) * r;
+        float v2 = max(dot(v, v), 1e-8);
+        float inv_v = rsqrt(v2);
+        dd = v2 * inv_v;
+        dir = v * inv_v;
+    }
+    return trace_visibility(origin, dir, shadow_reach_r(l.pos_range.w, dd), 0xFF);
+}
+float pt_shadow_u(float3 origin, uint light, float2 u) {
+    return pt_shadow_l(origin, pt_lights[light], u);
 }
 // irradiance of the lights at a view-space point (Lambert, no albedo): a weighted reservoir over every light, one soft shadow
 // ray for the selected one. Used where no light grid cell exists: ray hit points of the cache update and of reflections.
@@ -624,12 +927,16 @@ float3 pt_light_at(float3 p, float3 n, inout uint seed) {
     const float scene_range = max(up_dir.w, 1.0) * 12.0;
     for (uint i = 0; i < count; ++i) {
         PtLight l = pt_lights[i];
+        if (l.color_intensity.w <= 0.0) continue;
         float3 delta = l.pos_range.xyz - p;
-        float dist = length(delta);
+        float nd = dot(n, delta);
+        if (nd <= 0.0) continue;
         float range = l.pos_range.w > 0.0 ? l.pos_range.w : scene_range;
-        if (dist <= 1e-3 || dist >= range || l.color_intensity.w <= 0.0) continue;
-        float nl = max(dot(n, delta / dist), 0.0);
-        if (nl <= 0.0) continue;
+        float d2 = dot(delta, delta);
+        if (d2 <= 1e-6 || d2 >= range * range) continue;
+        float inv_dist = rsqrt(d2);
+        float dist = d2 * inv_dist;
+        float nl = nd * inv_dist;
         float f = saturate(1.0 - dist / range);
         float3 v = l.color_intensity.rgb * (l.color_intensity.w * f * f * nl);
         float pdf = max(lum(v), 1e-5);
@@ -658,61 +965,59 @@ float3 trace_dynamic_lighting_pt(Surface s, float3 ray_origin, int2 px, inout ui
     const uint n = min(min(grid.Load(base * 4u), (uint)pt1.x), kMaxCands);
     const LightView lv = light_view(s);
     const uint kx = dl_exact_count();
-    // the same estimator as with a candidate list (cands_add / cands_pick), in two passes over the cell's lights without one: the weight
-    // sum and the brightest lights first, then the pick walks the cumulative weights again (each weight recomputed bit for bit); the
-    // per-thread candidate arrays lived in local memory and cost more than the recomputation
+    const bool fast4 = kx <= 4u;
+    // Single-pass selection: the kx brightest lights stay in DlTop4 (registers) or DlTop (>4); every evicted light
+    // streams directly into a weighted reservoir for the remaining lights.
     DlScan c = dl_scan_init();
+    DlTop4 top4 = dl_top4_init();
     DlTop top = dl_top_init();
+    float w_rest = 0.0, wsel = 0.0;
+    uint sel = 0u;
     for (uint k = 0; k < n; ++k) {
         const uint i = grid.Load((base + 1u + k) * 4u);
         PtLight l = pt_lights[i];
         LightTerm t;
         if (light_term(s, lv, l.pos_range, l.color_intensity, t)) {
-            if (kx > 0u) dl_top_insert(top, kx, i, max(lum(t.value), 1e-5));
+            const float w = max(lum(t.value), 1e-5);
             dl_scan_add(c, i, t.value);
+            if (kx > 0u) {
+                uint ei; float ew;
+                const bool evicted = fast4 ? dl_top4_insert_evict(top4, kx, i, w, ei, ew)
+                                           : dl_top_insert_evict(top, kx, i, w, ei, ew);
+                if (evicted) {
+                    w_rest += ew;
+                    if (rnd(seed) * w_rest < ew) { sel = ei; wsel = ew; }
+                }
+            } else {
+                w_rest += w;
+                if (rnd(seed) * w_rest < w) { sel = i; wsel = w; }
+            }
         }
     }
     const uint dbgv = (uint)gi_ref.w;
     if (dbgv == 8u) return float3(n / 16.0, 0.0, 0.0);
     if (dbgv == 9u) return c.wsum.xxx;
     if (c.n == 0) { if (atmosphere.x > 0.0) current_reservoir[px] = 0.0; return 0.0; }
-    const float2 u_pick = r2_frac(px, 1u);
     float3 direct = 0.0;
     uint shown = 0u;
     LightTerm t;
     const uint nx = min(kx, c.n);
-    float wex;
-    const uint4 exmask = dl_top_mask(top, nx, wex);
-    // the pick among the lights not shaded exactly: the candidate where the cumulative weight first exceeds u x total
-    if (c.n > nx) {
-        const float total = max(c.wsum - wex, 1e-5);
-        const float target = (nx > 0u ? u_pick.y : u_pick.x) * total;
-        float acc = 0.0, wsel = 0.0;
-        uint sel = 0u;
-        for (uint k = 0; k < n; ++k) {
-            const uint i = grid.Load((base + 1u + k) * 4u);
-            if (dl_in_mask(exmask, i)) continue;
-            PtLight l = pt_lights[i];
-            LightTerm tk;
-            if (!light_term(s, lv, l.pos_range, l.color_intensity, tk)) continue;
-            const float w = max(lum(tk.value), 1e-5);
-            acc += w; sel = i; wsel = w; t = tk;
-            if (target < acc) break;
-        }
-        if (nx == 0u && dbgv == 10u) return t.value * (total / wsel);
-        direct = t.value * (total / wsel) * pt_shadow_u(ray_origin, sel, r2_frac(px, 4u));
-        shown = sel;
-    }
-    // the brightest lights, each with its own soft shadow ray
-    [unroll] for (uint j = 0; j < kMaxExact; ++j) {
-        if (j < nx) {
-            const uint li = top.idx[j];
-            PtLight lt = pt_lights[li];
-            if (light_term(s, lv, lt.pos_range, lt.color_intensity, t))
-                direct += t.value * pt_shadow_u(ray_origin, li, r2_frac(px, 3u + 8u * j));
+    if (c.n > nx && w_rest > 0.0) {
+        PtLight ls = pt_lights[sel];
+        if (light_term(s, lv, ls.pos_range, ls.color_intensity, t)) {
+            if (nx == 0u && dbgv == 10u) return t.value * (w_rest / wsel);
+            direct = t.value * (w_rest / wsel) * pt_shadow_u(ray_origin, sel, r2_frac(px, 4u));
+            shown = sel;
         }
     }
-    if (nx > 0u) shown = top.idx[0];
+    // the brightest lights, each with its own soft shadow ray (loop, not unrolled 16x RayQuery!)
+    [loop] for (uint j = 0; j < nx; ++j) {
+        const uint li = fast4 ? dl_top4_idx(top4, j) : top.idx[j];
+        PtLight lt = pt_lights[li];
+        if (light_term(s, lv, lt.pos_range, lt.color_intensity, t))
+            direct += t.value * pt_shadow_u(ray_origin, li, r2_frac(px, 3u + 8u * j));
+    }
+    if (nx > 0u) shown = fast4 ? top4.idx.x : top.idx[0];
     if (dbgv == 10u) return float3(0, 0, 0);
     if (atmosphere.x > 0.0) current_reservoir[px] = float4(shown + 1u, c.wsum, c.n, c.wtop);     // read only by the per-pixel scatter
     return direct * pt_crowd((float)c.n);
@@ -733,19 +1038,24 @@ float3 trace_radiance(float3 o, float3 d, float tmax, bool second_bounce, inout 
     float3 hit_p = o + d * q.CommittedRayT();
     float3 albedo, hit_n;
     float3 radiance = shade_hit(g, q.CommittedPrimitiveIndex(), q.CommittedTriangleBarycentrics(),
-                                q.CommittedObjectToWorld3x4(), d, hit_p, true, albedo, hit_n, emitted);
+                                q.CommittedObjectToWorld3x4(), d, hit_p, with_lights, pt_on() || second_bounce, albedo, hit_n, emitted);
     // emissive surfaces fade with distance like a bounded area light (the bounce radius is the range)
     emitted *= saturate(1.0 - q.CommittedRayT() / tmax);
     if (pt_on()) {
         // path tracing: the transport beyond this hit comes from the world cache (multi-bounce, not limited to the screen):
         // the radiance of the game-lit surfaces around it; for reflections also the light of the lamps / emitters it sees
-        float3 hit_e, hit_g;
         const float3 off_p = hit_p + hit_n * max(up_dir.w * 0.02, 0.01);
-        if (pt_hit(off_p, hit_n, false, hit_e, hit_g)) radiance += albedo * hit_g * pt1.z;   // lookup only: the pixels and the update rays fill the cache
-        else hit_e = 0.0;
-        if (with_lights) radiance += albedo * (pt_light_at(off_p, hit_n, seed) + hit_e) * pt3.y;
+        if (with_lights) {
+            float3 hit_e, hit_g;
+            if (pt_hit(off_p, hit_n, false, hit_e, hit_g)) radiance += albedo * hit_g * pt1.z;
+            else hit_e = 0.0;
+            radiance += albedo * (pt_light_at(off_p, hit_n, seed) + hit_e) * pt3.y;
+        } else {
+            float3 hit_g;
+            if (pt_hit_gi(off_p, hit_n, hit_g)) radiance += albedo * hit_g * pt1.z;
+        }
     }
-    if (second_bounce) {
+    [branch] if (second_bounce) {
         float second_u = rnd(seed), second_v = rnd(seed);
         float3 second_dir = cosine_dir(hit_n, second_u, second_v);
         RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> q2;
@@ -765,7 +1075,7 @@ float3 trace_radiance(float3 o, float3 d, float tmax, bool second_bounce, inout 
             float3 second_albedo, second_normal, second_emitted;
             incoming = shade_hit(g2, q2.CommittedPrimitiveIndex(), q2.CommittedTriangleBarycentrics(),
                                  q2.CommittedObjectToWorld3x4(), second_dir, r2.Origin + second_dir * q2.CommittedRayT(),
-                                 false, second_albedo, second_normal, second_emitted);
+                                 false, false, second_albedo, second_normal, second_emitted);
             emitted += albedo * second_emitted * 0.48 * saturate(1.0 - q2.CommittedRayT() / radii.y);
         }
         // Half of the primary samples carry this term. Compensate for the
@@ -792,9 +1102,13 @@ float3 trace_dynamic_lighting(Surface s, float3 ray_origin, int2 px, inout uint 
     const LightView lv = light_view(s);
     const uint light_count = min((uint)quality.x, kMaxCands);
     const uint kx = dl_exact_count();
-    // two passes without a candidate list (see trace_dynamic_lighting_pt): weight sum and brightest lights, then the pick
+    const bool fast4 = kx <= 4u;
+    // Single-pass eviction-stream selection (see trace_dynamic_lighting_pt)
     DlScan c = dl_scan_init();
+    DlTop4 top4 = dl_top4_init();
     DlTop top = dl_top_init();
+    float w_rest = 0.0, wsel = 0.0;
+    uint sel = 0u;
     for (uint i = 0; i < light_count; ++i) {
         const float4 pr = light_data[i * 3];
         const float4 dk = light_data[i * 3 + 1];
@@ -802,46 +1116,41 @@ float3 trace_dynamic_lighting(Surface s, float3 ray_origin, int2 px, inout uint 
         if (dk.w > 0.5) continue;
         LightTerm t;
         if (light_term(s, lv, pr, ci, t)) {
-            if (kx > 0u) dl_top_insert(top, kx, i, max(lum(t.value), 1e-5));
+            const float w = max(lum(t.value), 1e-5);
             dl_scan_add(c, i, t.value);
+            if (kx > 0u) {
+                uint ei; float ew;
+                const bool evicted = fast4 ? dl_top4_insert_evict(top4, kx, i, w, ei, ew)
+                                           : dl_top_insert_evict(top, kx, i, w, ei, ew);
+                if (evicted) {
+                    w_rest += ew;
+                    if (rnd(seed) * w_rest < ew) { sel = ei; wsel = ew; }
+                }
+            } else {
+                w_rest += w;
+                if (rnd(seed) * w_rest < w) { sel = i; wsel = w; }
+            }
         }
     }
     RWTexture2D<float4> current_reservoir = ResourceDescriptorHeap[u4.x];
     if (c.n == 0) { if (atmosphere.x > 0.0) current_reservoir[px] = 0.0; return 0.0; }
-    const float2 u_pick = r2_frac(px, 1u);
     float3 direct = 0.0;
     uint shown = 0u;
     LightTerm t;
     const uint nx = min(kx, c.n);
-    float wex;
-    const uint4 exmask = dl_top_mask(top, nx, wex);
-    if (c.n > nx) {
-        const float total = max(c.wsum - wex, 1e-5);
-        const float target = (nx > 0u ? u_pick.y : u_pick.x) * total;
-        float acc = 0.0, wsel = 0.0;
-        uint sel = 0u;
-        for (uint i = 0; i < light_count; ++i) {
-            if (dl_in_mask(exmask, i)) continue;
-            if (light_data[i * 3 + 1].w > 0.5) continue;
-            LightTerm tk;
-            if (!light_term(s, lv, light_data[i * 3], light_data[i * 3 + 2], tk)) continue;
-            const float w = max(lum(tk.value), 1e-5);
-            acc += w; sel = i; wsel = w; t = tk;
-            if (target < acc) break;
-        }
-        direct = t.value * (total / wsel) * trace_visibility(ray_origin, t.dir, shadow_reach(sel, t.distance), 0xFF);
-        shown = sel;
-    }
-    // the brightest lights, each with its own shadow ray; the light sits inside its emitter (flame mesh, lava sheet): the
-    // shadow ray stops at the emitter's extent
-    [unroll] for (uint j = 0; j < kMaxExact; ++j) {
-        if (j < nx) {
-            const uint li = top.idx[j];
-            if (light_term(s, lv, light_data[li * 3], light_data[li * 3 + 2], t))
-                direct += t.value * trace_visibility(ray_origin, t.dir, shadow_reach(li, t.distance), 0xFF);
+    if (c.n > nx && w_rest > 0.0) {
+        if (light_term(s, lv, light_data[sel * 3], light_data[sel * 3 + 2], t)) {
+            direct = t.value * (w_rest / wsel) * trace_visibility(ray_origin, t.dir, shadow_reach(sel, t.distance), 0xFF);
+            shown = sel;
         }
     }
-    if (nx > 0u) shown = top.idx[0];
+    // the brightest lights, each with its own shadow ray (loop, not unrolled 16x RayQuery!)
+    [loop] for (uint j = 0; j < nx; ++j) {
+        const uint li = fast4 ? dl_top4_idx(top4, j) : top.idx[j];
+        if (light_term(s, lv, light_data[li * 3], light_data[li * 3 + 2], t))
+            direct += t.value * trace_visibility(ray_origin, t.dir, shadow_reach(li, t.distance), 0xFF);
+    }
+    if (nx > 0u) shown = fast4 ? top4.idx.x : top.idx[0];
     if (atmosphere.x > 0.0) current_reservoir[px] = float4(shown + 1u, c.wsum, c.n, c.wtop);     // read only by the per-pixel scatter
     return direct * pt_crowd((float)c.n);
 }
@@ -872,41 +1181,58 @@ float3 debug_encode(float3 v) { return saturate(log2(1.0 + max(v, 0.0)) * (1.0 /
 [RootSignature(RS)]
 [numthreads(8, 8, 1)]
 void CSTrace(uint3 id : SV_DispatchThreadID) {
+#ifdef GDL_TRACE_SPLIT
+    // Lean shadow + AO + zn pass used when ReSTIR DI owns dynamic lighting, CSTraceGi owns diffuse GI, CSTraceRefl owns
+    // reflections, and neither DLSS-RR guides nor legacy atmosphere scatter are active: drops all dead RayQueries & DlTop arrays.
+    int2 px = int2(id.xy) + int2(window.xy);
+    if (px.x >= (int)window.z || px.y >= (int)window.w) return;
+    Surface s = surface_trace(px);
+    RWTexture2D<float4> out_sa = ResourceDescriptorHeap[u0.x];
+    RWTexture2D<uint> out_zn = ResourceDescriptorHeap[u1.z];
+    if (!s.valid) {
+        out_sa[px] = float4(1, 1, 0, 0); out_zn[px] = 0u;
+        return;
+    }
+    uint ngi = (uint)counts.y;
+    const bool is_refl = rt_refl_level() == 0u && (s.material == 7u || s.material == 8u) && quality.z >= 3.0 && ngi > 0u;
+    out_zn[px] = pack_zn(s.p.z, oct_encode(s.n), is_refl);
+#else
     // the dispatch covers the whole target when the Ray Reconstruction guides are written, else the 3D window
     int2 px = int2(id.xy) + (u3.z != 0 ? int2(0, 0) : int2(window.xy));
     if (px.x >= (int)rtsize.x || px.y >= (int)rtsize.y) return;
     bool inwin = px.x >= (int)window.x && px.y >= (int)window.y && px.x < (int)window.z && px.y < (int)window.w;
-    Surface s = surface(px);
+    Surface s = surface_trace(px);
     if (u3.z != 0) {
         RWTexture2D<float4> g_n = ResourceDescriptorHeap[u3.x];
         RWTexture2D<float4> g_s = ResourceDescriptorHeap[u3.y];
         float3 nw = float3(dot(v2w0.xyz, s.n), dot(v2w1.xyz, s.n), dot(v2w2.xyz, s.n));
         g_n[px] = (inwin && s.valid) ? float4(normalize(nw), s.roughness) : float4(0, 0, 0, 1);
+        Texture2D<float4> al = ResourceDescriptorHeap[srv0.z];
+        float3 alb = (inwin && s.valid) ? al.Load(int3(px, 0)).rgb : float3(0, 0, 0);
         float3 specular_f0 = s.material == 8u ? (0.018).xxx :
-                             lerp((0.04).xxx, s.albedo, s.metallic);
+                             lerp((0.04).xxx, alb, s.metallic);
         g_s[px] = (inwin && s.valid) ? float4(specular_f0, 0) : float4(0, 0, 0, 0);
     }
     if (!inwin) return;
     RWTexture2D<float4> out_sa = ResourceDescriptorHeap[u0.x];
     RWTexture2D<float4> out_gi = ResourceDescriptorHeap[u0.y];
-    RWTexture2D<float4> out_zn = ResourceDescriptorHeap[u1.z];
+    RWTexture2D<uint> out_zn = ResourceDescriptorHeap[u1.z];
     if (!s.valid) {
-        out_sa[px] = float4(1, 1, 0, 0); out_gi[px] = float4(0, 0, 0, 0); out_zn[px] = float4(0, 0, 0, 0);
-        RWTexture2D<float4> invalid_dl = ResourceDescriptorHeap[u5.x];
-        RWTexture2D<float4> invalid_ge = ResourceDescriptorHeap[u5.y];
-        invalid_dl[px] = 0.0; invalid_ge[px] = 0.0;
-        RWTexture2D<float4> current_reservoir = ResourceDescriptorHeap[u4.x];
-        if (atmosphere.x > 0.0) current_reservoir[px] = 0.0;
+        out_sa[px] = float4(1, 1, 0, 0); out_zn[px] = 0u;
+        if ((pass_pad3 & 1u) == 0u) { RWTexture2D<float4> invalid_dl = ResourceDescriptorHeap[u5.x]; invalid_dl[px] = 0.0; }
+        if (atmosphere.x > 0.0) { RWTexture2D<float4> current_reservoir = ResourceDescriptorHeap[u4.x]; current_reservoir[px] = 0.0; }
         return;
     }
-    out_zn[px] = float4(s.p.z, oct_encode(s.n), 1.0);
+    uint ngi = (uint)counts.y;
+    const bool is_refl = rt_refl_level() == 0u && (s.material == 7u || s.material == 8u) && quality.z >= 3.0 && ngi > 0u;
+    out_zn[px] = pack_zn(s.p.z, oct_encode(s.n), is_refl);
+#endif
     uint seed = hash(px.x * 1973u + px.y * 9277u + (uint)screen.w * 26699u);
     float n0 = ign(float2(px), screen.w);
-    float3 v = -normalize(s.p);
     // ray origin: pushed off the surface along the normal, by a share of the distance (depth precision) and of the scene scale
     float off = max(s.p.z * radii.w, up_dir.w * 0.01);
     float3 o = s.p + s.n * off;
-    float3 world_up = normalize(up_dir.xyz);
+    float3 world_up = up_dir.xyz;
     // Keep broad ambient occlusion off decks and slopes. Directional visibility
     // below still traces the caster silhouette on these surfaces.
     bool floor_surface = abs(dot(s.n, world_up)) > 0.55;
@@ -914,58 +1240,90 @@ void CSTrace(uint3 id : SV_DispatchThreadID) {
     // shadow: the game's directional light within a small cone. The light-mapped world bakes its static shadows, so it only
     // takes shadows from the other objects (mask 2); everything else is shadowed by all geometry.
     float vis = 1.0;
+    float3 sh_tint = float3(1.0, 1.0, 1.0);
     bool lit = s.cls == 2;
+    const bool enh_ao_sh = rt_enhanced_ao_sh();
+    const bool unleashed = rt_unleashed();
     if (counts.z > 0.5 &&
         ((!lit && (s.cls == 1 || s.cls == 3)) ||
          (lit && s.direct > 0.0 && dot(s.n, light_dir.xyz) > -0.2))) {
         float3 t, b; basis(light_dir.xyz, t, b);
-        float a = 2.0 * PI * n0, rr = sqrt(rnd(seed)) * light_dir.w;
-        float3 d = normalize(light_dir.xyz + (t * cos(a) + b * sin(a)) * rr);
-        // Baked receivers can have two-sided normals. Bias toward the light
-        // and cap the offset so distant receivers still catch shadows at feet.
+        const float cone = unleashed ? light_dir.w * 1.65 : light_dir.w;
+        float a = 2.0 * PI * n0, rr = sqrt(rnd(seed)) * cone;
+        float sa_l, ca_l; sincos(a, sa_l, ca_l);
+        float3 d = normalize(light_dir.xyz + (t * ca_l + b * sa_l) * rr);
         float3 shadow_normal = dot(s.n, d) >= 0.0 ? s.n : -s.n;
         float3 shadow_origin = s.p + shadow_normal * min(off, up_dir.w * 0.03);
-        // Characters and props: the traced mesh is the game's low-poly one, the drawn surface may be refined or
-        // interpolated off it; start the ray past the object's own skin so it does not shadow itself everywhere
-        float self_skip = s.cls == 1 ? 0.0 : up_dir.w * 0.6;
+        float self_skip = s.cls == 1 ? 0.0 : (enh_ao_sh ? up_dir.w * 0.14 : up_dir.w * 0.6);
+        if (enh_ao_sh && s.cls != 1) shadow_origin = s.p + shadow_normal * max(off * 1.4, up_dir.w * 0.09);
         float3 so = shadow_origin + d * self_skip;
-        // other objects shadow everything over the full reach; the level geometry shadows lit characters only
-        // nearby (a wall or ledge right over them), so the ceiling of an indoor level cannot switch off the key light
         const float reach = radii.z - self_skip;
         if (lit) {
-            vis = trace_visibility(so, d, reach, 0x02);
-            if (vis > 0.0) vis = trace_visibility(so, d, up_dir.w * 3.0, 0x01);
+            vis = trace_visibility_rgb(so, d, reach, rt_rgb_trans() ? 0x0Au : 0x02u, sh_tint);
+            if (vis > 0.0) {
+                float3 w_tint = 1.0;
+                vis *= trace_visibility_rgb(so, d, up_dir.w * 3.0, rt_rgb_trans() ? 0x09u : 0x01u, w_tint);
+                sh_tint *= w_tint;
+            }
+            if (enh_ao_sh) {
+                const float ndl_s = smoothstep(-0.08, 0.22, dot(s.n, light_dir.xyz));
+                vis = lerp(1.0, vis, ndl_s);
+            }
         } else {
-            // World and pre-lit receivers take the shadow at strength.w (0.90 since the blob shadows are left out). That is
-            // for casters near the receiver (a character or prop at its feet, within 4 object radii); a distant occluder
-            // (an overhang or a big object over a whole room) keeps the former 0.48 so a room under it does not go dark.
             const float near_t = min(up_dir.w * 4.0, reach);
-            vis = trace_visibility(so, d, near_t, 0x02);
-            if (vis > 0.0 && reach > near_t) {
+            const float hit_t = trace_visibility_hard_t(so, d, reach, 0x02);
+            if (hit_t < near_t) {
+                vis = 0.0;
+            } else if (hit_t < reach) {
+                if (trace_visibility_hard(so, d, near_t, 0x02) == 0.0) {
+                    vis = 0.0;
+                } else {
 #ifdef GDL_RELIGHT
-                // lighting mood: the overhang rule is lifted with the mood (rl1.z; 0.48 in arcade)
-                const float far_occlusion = min((rl_on() ? rl1.z : 0.48) / max(strength.w, 1e-3), 1.0);
+                    const float far_occlusion = min((rl_on() ? rl1.z : 0.48) / max(strength.w, 1e-3), 1.0);
 #else
-                const float far_occlusion = min(0.48 / max(strength.w, 1e-3), 1.0);
+                    const float far_occlusion = min(0.48 / max(strength.w, 1e-3), 1.0);
 #endif
-                vis = 1.0 - far_occlusion * (1.0 - trace_visibility(so + d * near_t, d, reach - near_t, 0x02));
+                    vis = 1.0 - far_occlusion;
+                }
+            }
+            if (vis > 0.0 && rt_rgb_trans() && pt4.z > 0.5) {
+                float3 t_tint = 1.0;
+                const float tv = trace_visibility_rgb(so, d, reach, 0x08u, t_tint);
+                vis *= tv;
+                sh_tint *= t_tint;
             }
         }
     }
-    // ambient occlusion: cosine-weighted rays, linear falloff over the radius
+    if (rt_rgb_trans() && u9.x != 0u) {
+        RWTexture2D<float4> out_tint = ResourceDescriptorHeap[u9.x];
+        out_tint[px] = float4(saturate(sh_tint), 1.0);
+    }
+    // ambient occlusion: cosine-weighted rays, linear falloff over the radius.
+    // Enhanced floor RTAO restores architectural grounding AO on floors/decks using an elevation-biased hemisphere
+    // so flat floors never self-occlude while pillars, wall bases, archways, crates and corpses anchor cleanly to the stone.
     float ao = 1.0;
-    uint nao = floor_surface ? 0u : (uint)counts.x;
+    uint nao = (floor_surface && !enh_ao_sh) ? 0u : (uint)counts.x;
+    float3 nt, nb;
+    bool has_basis = false;
     if (nao > 0) {
+        basis(s.n, nt, nb); has_basis = true;
         float acc = 0.0;
+        const float inv_nao = 1.0 / (float)nao;
+        const float ao_r = floor_surface ? radii.x * 1.15 : radii.x;
+        const float inv_ao_r = 1.0 / ao_r;
+        const float3 ao_o = floor_surface ? (s.p + s.n * max(off, up_dir.w * 0.032)) : o;
+        const float u1_cap = floor_surface ? 0.78 : 1.0;
         for (uint k = 0; k < nao; ++k) {
-            float u1 = frac(n0 + (k + 0.5) / nao), u2 = rnd(seed);
-            float3 d = cosine_dir(s.n, u1, u2);
-            float h = trace_distance(o, d, radii.x);
-            acc += saturate(h / radii.x);
+            float u1 = frac(n0 + (k + 0.5) * inv_nao) * u1_cap, u2 = rnd(seed);
+            float3 d = cosine_dir_basis(nt, nb, s.n, u1, u2);
+            float h = trace_distance(ao_o, d, ao_r);
+            acc += saturate(h * inv_ao_r);
         }
-        ao = acc / nao;
+        ao = acc * inv_nao;
+        if (floor_surface) ao = lerp(1.0, ao, 0.72);
     }
     out_sa[px] = float4(vis, ao, 0, 1);
+#ifndef GDL_TRACE_SPLIT
     RWTexture2D<float4> out_dl = ResourceDescriptorHeap[u5.x];
     RWTexture2D<float4> out_ge = ResourceDescriptorHeap[u5.y];
     // one-bounce diffuse: irradiance (cosine-weighted estimator: mean of the incoming radiance). Interleaved: only the
@@ -974,9 +1332,9 @@ void CSTrace(uint3 id : SV_DispatchThreadID) {
     // raw bounce alpha: 0 = no sample here, 1 = diffuse sample, 2 = reflection sample
     float3 gi = float3(0, 0, 0), ge = float3(0, 0, 0);
     float gi_kind = 0.0;
-    uint ngi = (uint)counts.y;
-    bool traced = emit.w < 0.5 || all(uint2(px & 1) == phase_offset());
-    if ((s.material == 7u || s.material == 8u) && quality.z >= 3.0 && ngi > 0) {
+    const bool phase_px = all(uint2(px & 1) == phase_offset());
+    bool traced = emit.w < 0.5 || phase_px;
+    if (is_refl) {
         float3 incident = normalize(s.p);
         float3 reflection = reflect(incident, s.n);
         float3 t, b;
@@ -984,7 +1342,8 @@ void CSTrace(uint3 id : SV_DispatchThreadID) {
         for (uint k = 0; k < min(ngi, 2u); ++k) {
             float a = 2.0 * PI * rnd(seed);
             float r = sqrt(rnd(seed)) * s.roughness * 0.18;
-            float3 d = normalize(reflection + (t * cos(a) + b * sin(a)) * r);
+            float sr, cr; sincos(a, sr, cr);
+            float3 d = normalize(reflection + (t * cr + b * sr) * r);
             float3 e;
             gi += trace_radiance(o, d, radii.y, false, seed, e, true);
             gi += e * emit.z;          // a glowing surface seen in the reflection
@@ -993,40 +1352,92 @@ void CSTrace(uint3 id : SV_DispatchThreadID) {
         gi_kind = 2.0;
     }
     else if (counts.w > 0.5 && ngi > 0 && traced && (pass_pad3 & 6u) == 0u) {     // bit 1: ReSTIR GI; bit 2: CSTraceGi half-res pass
+        if (!has_basis) { basis(s.n, nt, nb); has_basis = true; }
         const float azimuth = frac(rnd(seed) + n0 * 0.618);
+        const float inv_ngi = 1.0 / (float)ngi;
         for (uint k = 0; k < ngi; ++k) {
-            float u1 = (k + rnd(seed)) / ngi;
+            float u1 = (k + rnd(seed)) * inv_ngi;
             float u2 = frac(azimuth + float(k) * 0.618034);
-            float3 d = cosine_dir(s.n, u1, u2);
+            float3 d = cosine_dir_basis(nt, nb, s.n, u1, u2);
             // Alternate the paths receiving the extra bounce across frames and pixels.
             bool second = quality.y > 1.5 && ((k + uint(screen.w) + uint(px.x) + uint(px.y)) & 1u) == 0u;
             float3 e;
             gi += trace_radiance(o, d, radii.y, second, seed, e, false);
             ge += e;
         }
-        gi /= ngi;
+        gi *= inv_ngi;
         // mean radiance of the emissive surfaces x PI = their irradiance, in the units of the dynamic lights
-        ge *= PI * emit.z / ngi;
+        ge *= PI * emit.z * inv_ngi;
         gi_kind = 1.0;
     }
+    // Skip writing out_gi / out_ge on non-phase, non-reflective pixels in interleaved mode (CSTemporal checks phase_px / zn.w > 1.5),
+    // and skip writing out_ge on reflective pixels (gi_kind == 2.0 never produces emissive-surface irradiance): saves ~100 MB/frame of 4K UAV writes.
     const bool deferred_gi = (pass_pad3 & 4u) != 0u && traced && gi_kind == 0.0;
-    if (!deferred_gi) {
+    const bool skip_empty_gi = emit.w > 0.5 && !phase_px && gi_kind == 0.0;
+    if (!deferred_gi && !skip_empty_gi) {
         out_gi[px] = float4(gi, gi_kind);
-        if (gi_ref.w > 11.5 && gi_ref.w < 13.5) ge = 0.0;      // measurement views 12 / 13: the sampled lights only, no emissive-surface light
-        out_ge[px] = float4(ge, gi_kind == 1.0 ? 1.0 : 0.0);
+        if (gi_kind != 2.0) {
+            if (gi_ref.w > 11.5 && gi_ref.w < 13.5) ge = 0.0;      // measurement views 12 / 13: the sampled lights only, no emissive-surface light
+            out_ge[px] = float4(ge, gi_kind == 1.0 ? 1.0 : 0.0);
+        }
     }
-    float3 dl = 0.0;
-    if (quality.x > 0.5 && (pass_pad3 & 1u) == 0u) dl = pt_on() ? trace_dynamic_lighting_pt(s, o, px, seed) : trace_dynamic_lighting(s, o, px, seed);
-    else if (atmosphere.x > 0.0) { RWTexture2D<float4> current_reservoir = ResourceDescriptorHeap[u4.x]; current_reservoir[px] = 0.0; }
-    if (pt_on()) {
-        // light that arrives indirectly (bounced, off-screen emitters, several bounces): the world cache
-        // (debug views 6 / 7: the direct sampled lights only / the cache only)
-        float3 cache_light, cache_gi;
-        const uint dbg_view = (uint)gi_ref.w;
-        if (dbg_view == 7u) dl = 0.0;
-        if (dbg_view != 6u && dbg_view != 12u && dbg_view != 13u && pt_query(s.p, s.n, seed, cache_light, cache_gi)) dl += cache_light * pt2.z;
+    // When ReSTIR DI owns dynamic lighting (pass_pad3 bit 0), CSRestirDi queries the world cache and writes out_dl
+    // directly so CSTrace, CSTraceGi, and CSRestirDi touch disjoint UAVs and overlap with zero barrier between them.
+    if ((pass_pad3 & 1u) == 0u) {
+        float3 dl = 0.0;
+        if (quality.x > 0.5) dl = pt_on() ? trace_dynamic_lighting_pt(s, o, px, seed) : trace_dynamic_lighting(s, o, px, seed);
+        else if (atmosphere.x > 0.0) { RWTexture2D<float4> current_reservoir = ResourceDescriptorHeap[u4.x]; current_reservoir[px] = 0.0; }
+        if (pt_on()) {
+            // light that arrives indirectly (bounced, off-screen emitters, several bounces): the world cache
+            // (debug views 6 / 7: the direct sampled lights only / the cache only)
+            float3 cache_light;
+            const uint dbg_view = (uint)gi_ref.w;
+            if (dbg_view == 7u) dl = 0.0;
+            if (dbg_view != 6u && dbg_view != 12u && dbg_view != 13u && pt_query_light(s.p, s.n, phase_px, seed, cache_light)) dl += cache_light * pt2.z;
+        }
+        out_dl[px] = float4(dl, 1.0);
+    } else if (atmosphere.x > 0.0) {
+        RWTexture2D<float4> current_reservoir = ResourceDescriptorHeap[u4.x]; current_reservoir[px] = 0.0;
     }
-    out_dl[px] = float4(dl, 1.0);
+#endif
+}
+
+// Standalone reflection pass paired with CSTraceSplit: early-outs in one material-ID load on ~99% non-reflective pixels,
+// allowing CSTraceSplit to keep minimal VGPRs and overlap concurrently with CSTraceGi and CSRestirDi.
+[RootSignature(RS)]
+[numthreads(8, 8, 1)]
+void CSTraceRefl(uint3 id : SV_DispatchThreadID) {
+    const int2 px = int2(id.xy) + int2(window.xy);
+    if (px.x >= (int)window.z || px.y >= (int)window.w) return;
+    Texture2D<float4> mat = ResourceDescriptorHeap[u4.w];
+    const float4 m = mat.Load(int3(px, 0));
+    const uint mid = (uint)round(m.x * 255.0);
+    if (mid != 7u && mid != 8u) return;
+    const Surface s = surface_trace(px);
+    if (!s.valid) return;
+    const uint ngi = (uint)counts.y;
+    if (ngi == 0u) return;
+    uint seed = hash(px.x * 1973u + px.y * 9277u + (uint)screen.w * 26699u + 0x9E3779B9u);
+    const float off = max(s.p.z * radii.w, up_dir.w * 0.01);
+    const float3 o = s.p + s.n * off;
+    const float3 incident = normalize(s.p);
+    const float3 reflection = reflect(incident, s.n);
+    float3 t, b;
+    basis(reflection, t, b);
+    float3 gi = 0.0;
+    const uint nrefl = min(ngi, 2u);
+    for (uint k = 0; k < nrefl; ++k) {
+        const float a = 2.0 * PI * rnd(seed);
+        const float r = sqrt(rnd(seed)) * s.roughness * 0.18;
+        float sr, cr; sincos(a, sr, cr);
+        const float3 d = normalize(reflection + (t * cr + b * sr) * r);
+        float3 e;
+        gi += trace_radiance(o, d, radii.y, false, seed, e, true);
+        gi += e * emit.z;
+    }
+    gi /= (float)nrefl;
+    RWTexture2D<float4> out_gi = ResourceDescriptorHeap[u0.y];
+    out_gi[px] = float4(gi, 2.0);
 }
 
 // Half-resolution interleaved GI bounce pass: every thread in the warp maps to an active 2x2 phase pixel (32/32 warp
@@ -1037,9 +1448,9 @@ void CSTraceGi(uint3 id : SV_DispatchThreadID) {
     const int2 base = (int2(window.xy) & ~1) + int2(phase_offset());
     const int2 px = base + int2(id.xy) * 2;
     if (px.x < (int)window.x || px.y < (int)window.y || px.x >= (int)window.z || px.y >= (int)window.w) return;
-    const Surface s = surface(px);
+    const Surface s = surface_gi(px);
     if (!s.valid) return;
-    if ((s.material == 7u || s.material == 8u) && quality.z >= 3.0) return;   // reflective pixels traced in CSTrace
+    if (rt_refl_level() == 0u && (s.material == 7u || s.material == 8u) && quality.z >= 3.0) return;   // reflective pixels traced in CSTrace
     const uint ngi = (uint)counts.y;
     if (ngi == 0u) return;
     uint seed = hash(px.x * 1973u + px.y * 9277u + (uint)screen.w * 26699u + 0x517CC1B7u);
@@ -1047,18 +1458,26 @@ void CSTraceGi(uint3 id : SV_DispatchThreadID) {
     const float off = max(s.p.z * radii.w, up_dir.w * 0.01);
     const float3 o = s.p + s.n * off;
     float3 gi = float3(0, 0, 0), ge = float3(0, 0, 0);
+    float3 nt, nb; basis(s.n, nt, nb);
     const float azimuth = frac(rnd(seed) + n0 * 0.618);
+    const float inv_ngi = 1.0 / (float)ngi;
     for (uint k = 0; k < ngi; ++k) {
-        const float u1 = (k + rnd(seed)) / ngi;
+        const float u1 = (k + rnd(seed)) * inv_ngi;
         const float u2 = frac(azimuth + float(k) * 0.618034);
-        const float3 d = cosine_dir(s.n, u1, u2);
+        const float3 d = cosine_dir_basis(nt, nb, s.n, u1, u2);
+#ifdef GDL_TRACE_GI_PT
+        // Path tracing always uses 1 ray + world radiance cache (quality.y == 1): strip the second-bounce RayQuery.
+        float3 e;
+        gi += trace_radiance(o, d, radii.y, false, seed, e, false);
+#else
         const bool second = quality.y > 1.5 && ((k + uint(screen.w) + uint(px.x) + uint(px.y)) & 1u) == 0u;
         float3 e;
         gi += trace_radiance(o, d, radii.y, second, seed, e, false);
+#endif
         ge += e;
     }
-    gi /= ngi;
-    ge *= PI * emit.z / ngi;
+    gi *= inv_ngi;
+    ge *= PI * emit.z * inv_ngi;
     RWTexture2D<float4> out_gi = ResourceDescriptorHeap[u0.y];
     RWTexture2D<float4> out_ge = ResourceDescriptorHeap[u5.y];
     out_gi[px] = float4(gi, 1.0);
@@ -1074,63 +1493,106 @@ void CSTraceGi(uint3 id : SV_DispatchThreadID) {
 // history unchanged. Emitted light: the dynamic-light sample of the pixel plus the reconstructed emissive-surface light;
 // the history is clipped to the mean +- 2.5 sigma of the 3x3 neighbourhood of the new dynamic samples, so a moving
 // torch or spell does not leave a trail.
+groupshared float2 tm_sa[100];      // 10x10 raw_sa.xy tile for 3x3 clamp
+groupshared float3 tm_dl[100];      // 10x10 raw_dl.rgb tile for 3x3 variance clip
+groupshared float3 tm_gi[49];       // 7x7 phase-pixel raw_gi.rgb tile for interleaved bounce gather
+groupshared float3 tm_ge[49];       // 7x7 phase-pixel raw_ge.rgb tile
+groupshared float4 tm_zn[49];       // 7x7 phase-pixel decoded normal (xyz) + z (w < 0: invalid)
+
 [RootSignature(RS)]
 [numthreads(8, 8, 1)]
-void CSTemporal(uint3 id : SV_DispatchThreadID) {
-    int2 px = int2(id.xy) + int2(window.xy);
-    if (px.x >= (int)window.z || px.y >= (int)window.w) return;
-    RWTexture2D<float4> raw_sa = ResourceDescriptorHeap[u0.x];
-    RWTexture2D<float4> raw_gi = ResourceDescriptorHeap[u0.y];
-    RWTexture2D<float4> h_sa = ResourceDescriptorHeap[u0.z];
-    RWTexture2D<float4> h_gi = ResourceDescriptorHeap[u0.w];
-    RWTexture2D<float4> zn = ResourceDescriptorHeap[u1.z];
-    RWTexture2D<float4> zn_prev = ResourceDescriptorHeap[u1.w];
+void CSTemporal(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
+    const int2 win_min = int2(window.xy), win_max = int2(window.zw);
+    const int2 grp_origin = win_min + int2(gid.xy) * 8;
+    const int2 px = grp_origin + int2(gtid.xy);
+    const bool inside = px.x < win_max.x && px.y < win_max.y;
+    Texture2D<float4> raw_sa = ResourceDescriptorHeap[pass_step];
+    Texture2D<float4> raw_gi = ResourceDescriptorHeap[pass_src];
+    Texture2D<uint> h_sa = ResourceDescriptorHeap[u0.z];
+    Texture2D<float4> h_gi = ResourceDescriptorHeap[u0.w];
+    Texture2D<uint> zn = ResourceDescriptorHeap[pass_src_gi];
+    Texture2D<uint> zn_prev = ResourceDescriptorHeap[u1.w];
     Texture2D<float2> mvt = ResourceDescriptorHeap[srv0.w];
-    RWTexture2D<float4> o_sa = ResourceDescriptorHeap[u1.x];
+    RWTexture2D<uint> o_sa = ResourceDescriptorHeap[u1.x];
     RWTexture2D<float4> o_gi = ResourceDescriptorHeap[u1.y];
-    RWTexture2D<float4> raw_dl = ResourceDescriptorHeap[u5.x];
-    RWTexture2D<float4> raw_ge = ResourceDescriptorHeap[u5.y];
-    RWTexture2D<float4> h_dl = ResourceDescriptorHeap[u5.z];
+    Texture2D<float4> raw_dl = ResourceDescriptorHeap[pass_dst];
+    Texture2D<float4> raw_ge = ResourceDescriptorHeap[pass_flags];
+    Texture2D<float4> h_dl = ResourceDescriptorHeap[u5.z];
     RWTexture2D<float4> o_dl = ResourceDescriptorHeap[u5.w];
-    RWTexture2D<float4> h_ge = ResourceDescriptorHeap[u7.x];
+    Texture2D<float4> h_ge = ResourceDescriptorHeap[u7.x];
     RWTexture2D<float4> o_ge = ResourceDescriptorHeap[u7.y];
     RWTexture2D<float4> o_em = ResourceDescriptorHeap[u7.z];
-    float4 cur_zn = zn[px];
+    const bool gi_on = counts.w > 0.5, dl_on = quality.x > 0.5;
+    const bool gather_gi = emit.w > 0.5 && gi_on;
+    const uint tid = gtid.y * 8u + gtid.x;
+    for (uint e = tid; e < 100u; e += 64u) {
+        const int2 q = clamp(grp_origin + int2(int(e % 10u) - 1, int(e / 10u) - 1), win_min, win_max - 1);
+        tm_sa[e] = raw_sa.Load(int3(q, 0)).xy;
+        if (dl_on) tm_dl[e] = raw_dl.Load(int3(q, 0)).rgb;
+    }
+    const int2 ph = int2(phase_offset());
+    const int2 grp_even = grp_origin & ~1;
+    if (gather_gi && tid < 49u) {
+        const int2 q = grp_even - 2 + ph + int2(int(tid % 7u), int(tid / 7u)) * 2;
+        float3 g_rgb = 0.0, e_rgb = 0.0;
+        float4 z_val = float4(0.0, 0.0, 0.0, -1.0);
+        if (all(q >= win_min) && all(q < win_max)) {
+            const float4 zq = unpack_zn(zn.Load(int3(q, 0)));
+            if (zq.w >= 0.5 && zq.w < 1.5) {
+                const float4 sq = raw_gi.Load(int3(q, 0));
+                if (abs(sq.w - 1.0) <= 0.25) {
+                    g_rgb = sq.rgb;
+                    e_rgb = raw_ge.Load(int3(q, 0)).rgb;
+                    z_val = float4(oct_decode(zq.yz), zq.x);
+                }
+            }
+        }
+        tm_gi[tid] = g_rgb;
+        tm_ge[tid] = e_rgb;
+        tm_zn[tid] = z_val;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (!inside) return;
+    float4 cur_zn = unpack_zn(zn.Load(int3(px, 0)));
     // No surface: nothing is accumulated. The history of such a pixel is never read again (the history taps of a later
     // frame are rejected by the previous frame's zn, which says "no surface", and the a-trous tiles skip z < 0), so the
     // five history writes and the raw read of the old path were pure bandwidth. The composite returns before reading the
     // filtered targets for these pixels as well.
     if (cur_zn.w < 0.5) return;
-    float4 sa = raw_sa[px];
+    const uint c_idx = (gtid.y + 1u) * 10u + (gtid.x + 1u);
+    float2 sa = tm_sa[c_idx];
     float3 n = oct_decode(cur_zn.yz);
     // ---- this frame's bounce and emissive-surface light at px
-    // idle channels (RTGI off, no dynamic light) skip their reads
-    const bool gi_on = counts.w > 0.5, dl_on = quality.x > 0.5;
-    float4 own = gi_on ? raw_gi[px] : float4(0, 0, 0, 0);
-    float3 gi = own.rgb, ge = gi_on ? raw_ge[px].rgb : float3(0, 0, 0);
+    // idle channels (RTGI off, non-phase non-reflective pixels in interleaved mode) skip their reads
+    const bool is_refl = cur_zn.w > 1.5;
+    const bool is_phase = all((px & 1) == ph);
+    const bool read_own_gi = gi_on && (is_refl || !gather_gi || is_phase);
+    float4 own = read_own_gi ? raw_gi.Load(int3(px, 0)) : float4(0, 0, 0, 0);
     bool has_gi = own.w > 0.5;
-    if (!has_gi && emit.w > 0.5 && counts.w > 0.5) {
-        const int2 base = (px & ~1) + int2(phase_offset());
+    float3 gi = own.rgb, ge = (read_own_gi && has_gi && !is_refl && own.w < 1.5) ? raw_ge.Load(int3(px, 0)).rgb : float3(0, 0, 0);
+    if (!has_gi && gather_gi) {
+        const int2 base = (px & ~1) + ph;
+        const int2 blk = ((px & ~1) - grp_even) >> 1;
+        const float inv_z = 1.0 / max(cur_zn.x, 1e-3);
         float3 sg = 0.0, se = 0.0;
         float sw = 0.0;
         [unroll] for (int by = -1; by <= 1; ++by)
             [unroll] for (int bx = -1; bx <= 1; ++bx) {
-                int2 q = base + int2(bx, by) * 2;
-                if (any(q < int2(window.xy)) || any(q >= int2(window.zw))) continue;
-                float4 sq = raw_gi[q];
-                if (abs(sq.w - 1.0) > 0.25) continue;            // diffuse samples only
-                float4 zq = zn[q];
-                if (zq.w < 0.5) continue;
-                float dz = abs(zq.x - cur_zn.x) / max(cur_zn.x, 1e-3);
-                float wn = saturate(dot(oct_decode(zq.yz), n));
+                const int idx = (blk.y + 1 + by) * 7 + (blk.x + 1 + bx);
+                const float4 zq = tm_zn[idx];
+                if (zq.w < 0.0) continue;
+                const float dz = abs(zq.w - cur_zn.x) * inv_z;
+                if (dz > 0.15) continue;
+                float wn = saturate(dot(zq.xyz, n));
+                if (wn <= 0.25) continue;
                 wn *= wn; wn *= wn; wn *= wn;                         // ^8
-                float2 dd = float2(q - px);
-                float w = exp(-dz * 40.0) * wn * exp(-dot(dd, dd) * 0.22);
-                sg += sq.rgb * w; se += raw_ge[q].rgb * w; sw += w;
+                const float2 dd = float2(base + int2(bx, by) * 2 - px);
+                const float w = exp2(-(dz * 40.0 + dot(dd, dd) * 0.22) * 1.44269504) * wn;
+                sg += tm_gi[idx] * w; se += tm_ge[idx] * w; sw += w;
             }
         if (sw > 1e-4) { gi = sg / sw; ge = se / sw; has_gi = true; }
     }
-    float3 dl = dl_on ? raw_dl[px].rgb : float3(0, 0, 0);
+    float3 dl = dl_on ? tm_dl[c_idx] : float3(0, 0, 0);
     // ---- history
     // motion vector: previous - current position (unjittered), target pixels. The pixel centre px + 0.5 shows the
     // unjittered point px + 0.5 - jit; that point was at + mv in the previous frame, drawn at + jit_prev there.
@@ -1143,75 +1605,90 @@ void CSTemporal(uint3 id : SV_DispatchThreadID) {
         float2 f = prevp - b;
         float bw[4] = {(1 - f.x) * (1 - f.y), f.x * (1 - f.y), (1 - f.x) * f.y, f.x * f.y};
         int2 offs[4] = {int2(0, 0), int2(1, 0), int2(0, 1), int2(1, 1)};
+        const float inv_z = 1.0 / max(cur_zn.x, 1e-3);
         [unroll] for (int k = 0; k < 4; ++k) {
+            const float w = bw[k];
+            if (w < 1e-4) continue;
             int2 q = b + offs[k];
-            if (any(q < int2(window.xy)) || any(q >= int2(window.zw))) continue;
-            float4 pz = zn_prev[q];
+            if (any(q < win_min) || any(q >= win_max)) continue;
+            float4 pz = unpack_zn(zn_prev.Load(int3(q, 0)));
             if (pz.w < 0.5) continue;
-            float dz = abs(pz.x - cur_zn.x) / max(cur_zn.x, 1e-3);
+            float dz = abs(pz.x - cur_zn.x) * inv_z;
+            if (dz > temporal.z) continue;
             float nd = dot(oct_decode(pz.yz), n);
-            if (dz > temporal.z || nd < 0.8) continue;
-            float w = bw[k];
-            acc_sa += h_sa[q] * w;
-            if (dl_on) acc_dl += h_dl[q] * w;
+            if (nd < 0.8) continue;
+            acc_sa += unpack_sa(h_sa.Load(int3(q, 0))) * w;
+            if (dl_on) acc_dl += h_dl.Load(int3(q, 0)) * w;
             if (gi_on) {
-                float4 hg = h_gi[q];
-                if (hg.w > 0.0) { acc_gi += hg * w; acc_ge += h_ge[q] * w; wsum_gi += w; }
+                float4 hg = h_gi.Load(int3(q, 0));
+                if (hg.w > 0.0) { acc_gi += hg * w; acc_ge += h_ge.Load(int3(q, 0)) * w; wsum_gi += w; }
             }   // a history without any bounce sample yet is skipped
             wsum += w;
         }
     }
-    // variance clipping window of the emitted light (dynamic part: full rate, so the 3x3 neighbourhood is fresh)
-    float3 m1 = 0.0, m2 = 0.0;
-    if (dl_on) [unroll] for (int y = -1; y <= 1; ++y) [unroll] for (int x = -1; x <= 1; ++x) {
-        float3 v = raw_dl[clamp(px + int2(x, y), int2(window.xy), int2(window.zw) - 1)].rgb;
-        m1 += v; m2 += v * v;
-    }
-    m1 /= 9.0; m2 /= 9.0;
-    float3 sigma = sqrt(max(m2 - m1 * m1, 0.0));
-    float3 dl_lo = m1 - 2.5 * sigma - 0.02, dl_hi = m1 + 2.5 * sigma + 0.02;
     float3 dl_in = dl;
     float4 out_dl, out_ge;
     if (wsum > 0.05) {
-        acc_sa /= wsum; acc_dl /= wsum;
+        const float inv_wsum = 1.0 / wsum;
+        acc_sa *= inv_wsum; acc_dl *= inv_wsum;
         float len_shadow = min(acc_sa.z + 1.0, temporal.x);
         float len_ao = min(acc_sa.w + 1.0, temporal.x);
-        float len_dl = min(acc_dl.w + 1.0, emit.y);
         // shadows of moving objects: the history may not move further than the 3x3 neighbourhood of the new samples allows
-        float2 mn = sa.xy, mx = sa.xy;
-        for (int y = -1; y <= 1; ++y) for (int x = -1; x <= 1; ++x) {
-            float2 v = raw_sa[clamp(px + int2(x, y), int2(window.xy), int2(window.zw) - 1)].xy;
-            mn = min(mn, v); mx = max(mx, v);
-        }
+        float2 mn = sa, mx = sa;
+        [unroll] for (int y = -1; y <= 1; ++y)
+            [unroll] for (int x = -1; x <= 1; ++x) {
+                float2 v = tm_sa[(int(gtid.y) + 1 + y) * 10 + (int(gtid.x) + 1 + x)];
+                mn = min(mn, v); mx = max(mx, v);
+            }
         float2 hs = clamp(acc_sa.xy, mn - 0.15, mx + 0.15);
         float2 rsa = float2(lerp(hs.x, sa.x, 1.0 / len_shadow),
                             lerp(hs.y, sa.y, 1.0 / len_ao));
-        o_sa[px] = float4(rsa, len_shadow, len_ao);
-        float3 hdl = clamp(acc_dl.rgb, dl_lo, dl_hi);
-        out_dl = float4(lerp(hdl, dl_in, 1.0 / len_dl), len_dl);
+        o_sa[px] = pack_sa(rsa.x, rsa.y, len_shadow, len_ao);
+        if (dl_on) {
+            float len_dl = min(acc_dl.w + 1.0, emit.y);
+            // variance clipping window of the emitted light (dynamic part: full rate, so the 3x3 neighbourhood is fresh)
+            float3 m1 = 0.0, m2 = 0.0;
+            [unroll] for (int y = -1; y <= 1; ++y)
+                [unroll] for (int x = -1; x <= 1; ++x) {
+                    float3 v = tm_dl[(int(gtid.y) + 1 + y) * 10 + (int(gtid.x) + 1 + x)];
+                    m1 += v; m2 += v * v;
+                }
+            m1 *= (1.0 / 9.0); m2 *= (1.0 / 9.0);
+            float3 sigma = sqrt(max(m2 - m1 * m1, 0.0));
+            float3 dl_lo = m1 - 2.5 * sigma - 0.02, dl_hi = m1 + 2.5 * sigma + 0.02;
+            float3 hdl = clamp(acc_dl.rgb, dl_lo, dl_hi);
+            out_dl = float4(lerp(hdl, dl_in, 1.0 / len_dl), len_dl);
+        } else {
+            out_dl = float4(0.0, 0.0, 0.0, 1.0);
+        }
     } else {
-        o_sa[px] = float4(sa.xy, 1, 1);
+        o_sa[px] = pack_sa(sa.x, sa.y, 1.0, 1.0);
         out_dl = float4(dl_in, 1);
     }
     // the emissive-surface light shares the bounce's sampling and history length (16 frames at most: lava moves)
-    if (wsum_gi > 0.05) {
-        acc_gi /= wsum_gi; acc_ge /= wsum_gi;
-        if (has_gi) {
-            float len_gi = min(acc_gi.w + 1.0, temporal.y);
-            o_gi[px] = float4(lerp(acc_gi.rgb, gi, 1.0 / len_gi), len_gi);
-            out_ge = float4(lerp(acc_ge.rgb, ge, 1.0 / min(len_gi, 16.0)), 1.0);
+    if (gi_on) {
+        if (wsum_gi > 0.05) {
+            const float inv_wgi = 1.0 / wsum_gi;
+            acc_gi *= inv_wgi; acc_ge *= inv_wgi;
+            if (has_gi) {
+                float len_gi = min(acc_gi.w + 1.0, temporal.y);
+                o_gi[px] = float4(lerp(acc_gi.rgb, gi, 1.0 / len_gi), len_gi);
+                out_ge = float4(lerp(acc_ge.rgb, ge, 1.0 / min(len_gi, 16.0)), 1.0);
+            } else {
+                o_gi[px] = acc_gi;                                       // no sample this frame: the history as it is
+                out_ge = acc_ge;
+            }
         } else {
-            o_gi[px] = acc_gi;                                       // no sample this frame: the history as it is
-            out_ge = acc_ge;
+            o_gi[px] = has_gi ? float4(gi, 1) : float4(0, 0, 0, 0);       // alpha 0: no bounce known here yet
+            out_ge = has_gi ? float4(ge, 1) : float4(0, 0, 0, 0);
         }
+        o_ge[px] = out_ge;
     } else {
-        o_gi[px] = has_gi ? float4(gi, 1) : float4(0, 0, 0, 0);       // alpha 0: no bounce known here yet
-        out_ge = has_gi ? float4(ge, 1) : float4(0, 0, 0, 0);
+        out_ge = 0.0;
     }
-    o_dl[px] = out_dl;
-    o_ge[px] = out_ge;
+    if (dl_on) o_dl[px] = out_dl;
     // both emitted parts are filtered together (one channel in the a-trous passes)
-    o_em[px] = float4(out_dl.rgb + out_ge.rgb, out_dl.w);
+    if (dl_on || gi_on) o_em[px] = float4(out_dl.rgb + out_ge.rgb, out_dl.w);
 }
 
 // ---------------------------------------------------------------- pass 3: a-trous filter (5x5 B3 spline, step 1, 2, 4)
@@ -1225,112 +1702,268 @@ void CSTemporal(uint3 id : SV_DispatchThreadID) {
 #ifndef AT_STEP
 #define AT_STEP 4               // the step of this variant (CSAtrous: 4; CSAtrous1 / CSAtrous2: built with AT_STEP=1 / 2): a compile-time tile, the
 #endif                          // smaller tiles of steps 1 and 2 need less group-shared memory (more groups per multiprocessor)
+#if AT_STEP >= 4
+#define AT_NO_DL 1              // step 4 never filters emitted light: drop at_b and pack into 16 B/texel (16 KB LDS -> 2x occupancy)
+#else
+#define AT_NO_DL 0
+#endif
 #define AT_T (AT_G + 4 * AT_STEP)
-// 32 bytes per texel (the 32 KB limit at step 4): the decoded normal, then halves (exact: the targets are half precision):
-// z | shadow, ao | bounce rgb, samples | emitted rgb; z < 0: no surface or outside the window
-groupshared float3 at_n[AT_T * AT_T];
-groupshared uint4 at_a[AT_T * AT_T];     // z, shadow | ao, bounce r | bounce g, b | samples, emitted r
-groupshared uint at_b[AT_T * AT_T];      // emitted g, b
-// at_b[0] doubles as the tile vote before the apron load overwrites it (a separate flag would exceed the 32 KB limit).
+// Packed LDS tile:
+//   at_n: 10-10-10 unorm normal in bits 0..29, bit 30 = valid surface, bit 31 = bounce sample present (g.w > 0); 0 = invalid
+//   at_a: half-precision z | sa.x, sa.y | g.r, g.g | g.b (and d.r | d.g when !AT_NO_DL)
+//   at_b: d.b (only when !AT_NO_DL; step 4 drops at_b -> 16 B/texel = 16 KB LDS -> 2x occupancy)
+groupshared uint at_n[AT_T * AT_T];
+#if AT_NO_DL
+groupshared uint3 at_a[AT_T * AT_T];     // z, shadow | ao, bounce r | bounce g, b
+#else
+groupshared uint at_tile_flags;           // tile-uniform variation bits: 1 = shadow < 1, 2 = ao < 1, 4 = dl != 0
+groupshared uint4 at_a[AT_T * AT_T];     // z, shadow | ao, bounce r | bounce g, b | emitted r, g
+groupshared uint at_b[AT_T * AT_T];      // emitted b
+#endif
+uint pack_at_n(float3 n, bool gi_valid) {
+    const uint3 q = (uint3)round(saturate(n * 0.5 + 0.5) * 1023.0);
+    return q.x | (q.y << 10) | (q.z << 20) | 0x40000000u | (gi_valid ? 0x80000000u : 0u);
+}
+float3 unpack_at_n(uint u) {
+    return float3(u & 1023u, (u >> 10) & 1023u, (u >> 20) & 1023u) * (2.0 / 1023.0) - 1.0;
+}
 [RootSignature(RS)]
 [numthreads(AT_G, AT_G, 1)]
 void CSAtrous(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
-    // shadow/ao, bounce and emitted light in one pass: src/dst of each
-    RWTexture2D<float4> src = ResourceDescriptorHeap[pass_src];
-    RWTexture2D<float4> dst = ResourceDescriptorHeap[pass_dst];
-    RWTexture2D<float4> src_gi = ResourceDescriptorHeap[pass_src_gi];
+    // shadow/ao, bounce and emitted light in one pass: SRV reads (L1 texture cache), UAV writes
+    Texture2D<uint> src = ResourceDescriptorHeap[pass_src];
+    RWTexture2D<uint> dst = ResourceDescriptorHeap[pass_dst];
+    Texture2D<float4> src_gi = ResourceDescriptorHeap[pass_src_gi];
     RWTexture2D<float4> dst_gi = ResourceDescriptorHeap[pass_dst_gi];
-    RWTexture2D<float4> src_dl = ResourceDescriptorHeap[pass_src_dl];
+#if !AT_NO_DL
+    Texture2D<float4> src_dl = ResourceDescriptorHeap[pass_src_dl];
     RWTexture2D<float4> dst_dl = ResourceDescriptorHeap[pass_dst_dl];
-    RWTexture2D<float4> zn = ResourceDescriptorHeap[u1.z];
+#endif
+    Texture2D<uint> zn = ResourceDescriptorHeap[pass_pad0];
     const bool filter_direct = (pass_flags & 1u) != 0u;
+#if AT_NO_DL
+    const bool filter_dl = false;
+#else
     const bool filter_dl = (pass_flags & 2u) != 0u;
+#endif
     const bool filter_gi = (pass_flags & 4u) != 0u;
     const int step = AT_STEP;      // pass_step of the root constants names the same step
     const int apron = 2 * step, tw = AT_T;
     const int2 px = int2(window.xy) + int2(gid.xy) * AT_G + int2(gtid.xy);
     const bool inside = px.x < (int)window.z && px.y < (int)window.w;
-    // Centre first. A pixel without a surface keeps whatever the target already holds: the composite returns before
-    // reading it, and the next pass skips such texels on its z < 0 test, so writing the copy was pure bandwidth.
-    // When the whole output tile has no surface the apron and the 25 taps are skipped too (identical picture).
+    // Centre first. When the whole output tile has no surface the apron and the 20 taps are skipped.
+    // at_n[0] doubles as the tile vote before the apron load overwrites it; WaveActiveAnyTrue avoids 256-way LDS contention.
     float4 z0 = 0.0;
-    if (inside) z0 = zn[px];
-    if (gtid.x == 0 && gtid.y == 0) at_b[0] = 0u;
+    if (inside) z0 = unpack_zn(zn.Load(int3(px, 0)));
+#if AT_NO_DL
+    if (gtid.x == 0 && gtid.y == 0) at_n[0] = 0u;
+#else
+    if (gtid.x == 0 && gtid.y == 0) { at_n[0] = 0u; at_tile_flags = 0u; }
+#endif
     GroupMemoryBarrierWithGroupSync();
-    if (inside && z0.w >= 0.5) at_b[0] = 1u;
+    if (WaveActiveAnyTrue(inside && z0.w >= 0.5) && WaveIsFirstLane()) at_n[0] = 1u;
     GroupMemoryBarrierWithGroupSync();
-    if (at_b[0] == 0u) return;
+    if (at_n[0] == 0u) return;
+    // Interior 16x16 loaded directly by each thread (reuses z0 and keeps c/cg/cd/n0 in registers: zero redundant post-barrier reads)
+    float4 c = 0.0, cg = 0.0, cd = 0.0;
+    bool gi_valid_c = false;
+    float3 n0 = float3(0, 0, 1);
+    uint pn_c = 0u;
+    float z_c = -1.0;
+#if !AT_NO_DL
+    uint tflags = 0u;
+#endif
+    if (inside && z0.w >= 0.5) {
+        n0 = oct_decode(z0.yz);
+        z_c = z0.x;
+        if (filter_direct) {
+            const uint raw_sa = src.Load(int3(px, 0));
+            c = unpack_sa(raw_sa);
+#if !AT_NO_DL
+            if ((raw_sa & 2047u) < 2047u) tflags |= 1u;
+            if (((raw_sa >> 11) & 2047u) < 2047u) tflags |= 2u;
+#endif
+        }
+        if (filter_gi) {
+            cg = src_gi.Load(int3(px, 0));
+#if AT_STEP == 1
+            gi_valid_c = cg.w > 0.0;
+#else
+            gi_valid_c = (cg.r + cg.g + cg.b) > 0.0;
+#endif
+        }
+#if !AT_NO_DL
+        if (filter_dl) {
+            cd = src_dl.Load(int3(px, 0));
+            if (any(cd.rgb != 0.0)) tflags |= 4u;
+        }
+#endif
+        pn_c = pack_at_n(n0, gi_valid_c);
+    }
+    const int centre = (int(gtid.y) + apron) * tw + int(gtid.x) + apron;
+    at_n[centre] = pn_c;
+#if AT_NO_DL
+    at_a[centre] = uint3(pack_h2(z_c, c.x), pack_h2(c.y, cg.x), pack_h2(cg.y, cg.z));
+#else
+    at_a[centre] = uint4(pack_h2(z_c, c.x), pack_h2(c.y, cg.x), pack_h2(cg.y, cg.z), pack_h2(cd.x, cd.y));
+    if (filter_dl) at_b[centre] = f32tof16(cd.z);
+#endif
+    // Border apron only (tw*tw - 256 pixels = 144 / 320 / 768 instead of 400 / 576 / 1024): top, bottom, left+right strips
     const int2 origin = int2(window.xy) + int2(gid.xy) * AT_G - apron;
-    for (uint e = gtid.y * AT_G + gtid.x; e < (uint)(tw * tw); e += AT_G * AT_G) {
-        const int2 q = origin + int2(e % (uint)tw, e / (uint)tw);
-        float3 n = 0.0, d = 0.0;
+    const uint top_n = (uint)(apron * tw);
+    const uint side_w = (uint)(2 * apron);
+    const uint border_n = (uint)(tw * tw - AT_G * AT_G);
+    for (uint b = gtid.y * AT_G + gtid.x; b < border_n; b += AT_G * AT_G) {
+        uint bx, by;
+        if (b < top_n) {
+            bx = b % (uint)tw; by = b / (uint)tw;
+        } else if (b < 2u * top_n) {
+            const uint b2 = b - top_n;
+            bx = b2 % (uint)tw; by = (uint)(apron + AT_G) + b2 / (uint)tw;
+        } else {
+            const uint b3 = b - 2u * top_n;
+            const uint sx = b3 % side_w;
+            bx = sx < (uint)apron ? sx : sx + AT_G;
+            by = (uint)apron + b3 / side_w;
+        }
+        const uint e = by * (uint)tw + bx;
+        const int2 q = origin + int2(bx, by);
+        uint pn = 0u;
         float z = -1.0;
         float2 sa = 0.0;
         float4 g = 0.0;
+#if !AT_NO_DL
+        float3 d = 0.0;
+#endif
         if (all(q >= int2(window.xy)) && all(q < int2(window.zw))) {
-            const float4 zq = zn[q];
+            const float4 zq = unpack_zn(zn.Load(int3(q, 0)));
             if (zq.w >= 0.5) {
-                n = oct_decode(zq.yz); z = zq.x;
-                if (filter_direct) sa = src[q].xy;
-                if (filter_gi) g = src_gi[q];
-                if (filter_dl) d = src_dl[q].rgb;
+                const float3 n = oct_decode(zq.yz); z = zq.x;
+                if (filter_direct) {
+                    const uint raw_sa = src.Load(int3(q, 0));
+                    sa = unpack_sa(raw_sa).xy;
+#if !AT_NO_DL
+                    if ((raw_sa & 2047u) < 2047u) tflags |= 1u;
+                    if (((raw_sa >> 11) & 2047u) < 2047u) tflags |= 2u;
+#endif
+                }
+                bool gv = false;
+                if (filter_gi) {
+                    g = src_gi.Load(int3(q, 0));
+#if AT_STEP == 1
+                    gv = g.w > 0.0;
+#else
+                    gv = (g.r + g.g + g.b) > 0.0;
+#endif
+                }
+#if !AT_NO_DL
+                if (filter_dl) {
+                    d = src_dl.Load(int3(q, 0)).rgb;
+                    if (any(d != 0.0)) tflags |= 4u;
+                }
+#endif
+                pn = pack_at_n(n, gv);
             }
         }
-        at_n[e] = n;
-        at_a[e] = uint4(pack_h2(z, sa.x), pack_h2(sa.y, g.x), pack_h2(g.y, g.z), pack_h2(g.w, d.x));
-        at_b[e] = pack_h2(d.y, d.z);
+        at_n[e] = pn;
+#if AT_NO_DL
+        at_a[e] = uint3(pack_h2(z, sa.x), pack_h2(sa.y, g.x), pack_h2(g.y, g.z));
+#else
+        at_a[e] = uint4(pack_h2(z, sa.x), pack_h2(sa.y, g.x), pack_h2(g.y, g.z), pack_h2(d.x, d.y));
+        if (filter_dl) at_b[e] = f32tof16(d.z);
+#endif
     }
+#if !AT_NO_DL
+    const uint wf = WaveActiveBitOr(tflags);
+    if (wf != 0u && WaveIsFirstLane()) InterlockedOr(at_tile_flags, wf);
+#endif
     GroupMemoryBarrierWithGroupSync();
     if (!inside || z0.w < 0.5) return;      // no surface (or outside the window): the target keeps its contents
-    float4 c = filter_direct ? src[px] : 0.0;
-    float4 cg = filter_gi ? src_gi[px] : 0.0;
-    float4 cd = filter_dl ? src_dl[px] : 0.0;
-    float3 n0 = oct_decode(z0.yz);
+#if AT_NO_DL
+    const bool do_sh = filter_direct;
+    const bool do_ao = filter_direct;
+    const bool do_dl = false;
+#else
+    const uint tf = at_tile_flags;
+    const bool do_sh = filter_direct && ((tf & 1u) != 0u);
+    const bool do_ao = filter_direct && ((tf & 2u) != 0u);
+    const bool do_dl = filter_dl && ((tf & 4u) != 0u);
+#endif
     static const float k[3] = {3.0 / 8.0, 1.0 / 4.0, 1.0 / 16.0};
-    float sum_shadow = 0, sum_ao = 0;
-    float3 sum_gi = 0, sum_dl = 0;
-    float shadow_wsum = 0, ao_wsum = 0, wsum_gi = 0, wsum_dl = 0;
-    static const float kNegLog2E = -1.44269504;
-    const float shadow_history = max(c.z, 1.0) * (0.5 * kNegLog2E);
-    const float ao_history = max(c.w, 1.0) * (0.5 * kNegLog2E);
-    const float zs = kNegLog2E / (z0.x * 0.02 * step + 1e-3);
-    const float l0 = lum(cd.rgb);
-    const float dl_sharp = (0.25 * kNegLog2E) / (0.35 * l0 + 0.04) * sqrt(max(cd.w, 1.0));
-    const int centre = (int(gtid.y) + apron) * tw + int(gtid.x) + apron;
-    [unroll] for (int y = -2; y <= 2; ++y)
-        [unroll] for (int x = -2; x <= 2; ++x) {
-            const int e = centre + (y * tw + x) * step;
-            const uint4 pa = at_a[e];
-            const float zq = f16tof32(pa.x);
-            if (zq < 0.0) continue;                                // no surface, or outside the window
-            float wz = exp2(abs(zq - z0.x) * zs);
-            float wn = saturate(dot(at_n[e], n0));
-            wn *= wn; wn *= wn; wn *= wn; wn *= wn; wn *= wn;     // ^32
-            float wg = k[abs(x)] * k[abs(y)] * wz * wn;
-            if (filter_direct) {
-                // Shadow and AO have separate history lengths and edge rejection.
-                float2 v = float2(f16tof32(pa.x >> 16), f16tof32(pa.y));
-                float shadow_w = wg * exp2(abs(v.x - c.x) * shadow_history);
-                float ao_w = wg * exp2(abs(v.y - c.y) * ao_history);
-                sum_shadow += v.x * shadow_w; shadow_wsum += shadow_w;
-                sum_ao += v.y * ao_w; ao_wsum += ao_w;
+    // Centre tap (0, 0): wz = 1, wn = 1, value edge-stops = 1 (weight = k[0]*k[0] = 9/64)
+    const float w0 = k[0] * k[0];
+    float sum_shadow = do_sh ? c.x * w0 : 0.0;
+    float sum_ao = do_ao ? c.y * w0 : 0.0;
+    float shadow_wsum = do_sh ? w0 : 0.0;
+    float ao_wsum = do_ao ? w0 : 0.0;
+    float3 sum_gi = (filter_gi && gi_valid_c) ? cg.rgb * w0 : 0.0;
+    float wsum_gi = (filter_gi && gi_valid_c) ? w0 : 0.0;
+#if !AT_NO_DL
+    float3 sum_dl = do_dl ? cd.rgb * w0 : 0.0;
+    float wsum_dl = do_dl ? w0 : 0.0;
+#endif
+    if (do_sh || do_ao || filter_gi || do_dl) {
+        static const float kNegLog2E = -1.44269504;
+        const float shadow_history = max(c.z, 1.0) * (0.5 * kNegLog2E);
+        const float ao_history = max(c.w, 1.0) * (0.5 * kNegLog2E);
+        const float zs = kNegLog2E / (z0.x * 0.02 * step + 1e-3);
+#if !AT_NO_DL
+        const float l0 = lum(cd.rgb);
+        const float dl_sharp = (0.25 * kNegLog2E) / (0.35 * l0 + 0.04) * sqrt(max(cd.w, 1.0));
+#endif
+        [unroll] for (int y = -2; y <= 2; ++y)
+            [unroll] for (int x = -2; x <= 2; ++x) {
+                // Centre tap already accumulated; the 4 corners have B3 weight 1/256 (0.39%) and are skipped (20 taps vs 25)
+                if ((x == 0 && y == 0) || (abs(x) == 2 && abs(y) == 2)) continue;
+                const int e = centre + (y * tw + x) * step;
+                const uint pn = at_n[e];
+                if (pn == 0u) continue;                                // no surface, or outside the window (skips at_a load)
+                float wn = dot(unpack_at_n(pn), n0);
+                if (wn <= 0.72) continue;                              // 0.72^32 = 2.7e-5: skips at_a load + all exp2() on normal edges
+                wn *= wn; wn *= wn; wn *= wn; wn *= wn; wn *= wn;     // ^32
+#if AT_NO_DL
+                const uint3 pa = at_a[e];
+#else
+                const uint4 pa = at_a[e];
+#endif
+                const float zq = f16tof32(pa.x);
+                float wz = exp2(abs(zq - z0.x) * zs);
+                float wg = k[abs(x)] * k[abs(y)] * wz * wn;
+                if (wg < 1e-4) continue;                               // skips exp2() + unpacks on depth edges
+                if (do_sh) {
+                    const float vx = f16tof32(pa.x >> 16);
+                    const float shadow_w = wg * exp2(abs(vx - c.x) * shadow_history);
+                    sum_shadow += vx * shadow_w; shadow_wsum += shadow_w;
+                }
+                if (do_ao) {
+                    const float vy = f16tof32(pa.y);
+                    const float ao_w = wg * exp2(abs(vy - c.y) * ao_history);
+                    sum_ao += vy * ao_w; ao_wsum += ao_w;
+                }
+                // bounce: low frequency, geometry edges only
+                if (filter_gi && (pn & 0x80000000u) != 0u) {
+                    float3 g_rgb = float3(f16tof32(pa.y >> 16), unpack_h2(pa.z));
+                    sum_gi += g_rgb * wg; wsum_gi += wg;
+                }
+#if !AT_NO_DL
+                if (do_dl) {
+                    float3 ev = float3(unpack_h2(pa.w), f16tof32(at_b[e]));
+                    float wl = wg * exp2(abs(lum(ev) - l0) * dl_sharp);
+                    sum_dl += ev * wl; wsum_dl += wl;
+                }
+#endif
             }
-            // bounce: low frequency, geometry edges only
-            if (filter_gi) {
-                float4 g = float4(f16tof32(pa.y >> 16), unpack_h2(pa.z), f16tof32(pa.w));
-                if (g.w > 0.0) { sum_gi += g.rgb * wg; wsum_gi += wg; }
-            }
-            if (filter_dl) {
-                float3 ev = float3(f16tof32(pa.w >> 16), unpack_h2(at_b[e]));
-                float wl = wg * exp2(abs(lum(ev) - l0) * dl_sharp);
-                sum_dl += ev * wl; wsum_dl += wl;
-            }
-        }
-    if (filter_direct) dst[px] = float4(sum_shadow / max(shadow_wsum, 1e-5), sum_ao / max(ao_wsum, 1e-5), c.z, c.w);
-    if (filter_gi) dst_gi[px] = wsum_gi > 1e-5 ? float4(sum_gi / wsum_gi, max(cg.w, 1.0)) : cg;
-    // Only the passes that filter the emitted light write it: the last pass (step 4) has it disabled, where this used to
-    // be a full-resolution copy of the previous target. The composite reads the target of the last pass that filtered it.
-    if (filter_dl) dst_dl[px] = wsum_dl > 1e-5 ? float4(sum_dl / wsum_dl, cd.w) : cd;
+    }
+    if (filter_direct) dst[px] = pack_sa(do_sh ? (sum_shadow / max(shadow_wsum, 1e-5)) : 1.0,
+                                         do_ao ? (sum_ao / max(ao_wsum, 1e-5)) : 1.0, c.z, c.w);
+    if (filter_gi) {
+        // kFiltGiA/B use R11G11B10_FLOAT: 0.0 encodes "no bounce sample yet", valid samples clamp >= 1e-4 (below PSComposite's 1e-3 lum floor).
+        const float3 og = wsum_gi > 1e-5 ? max(sum_gi / wsum_gi, 1e-4) : (gi_valid_c ? max(cg.rgb, 1e-4) : float3(0.0, 0.0, 0.0));
+        dst_gi[px] = float4(og, 1.0);
+    }
+#if !AT_NO_DL
+    if (filter_dl) dst_dl[px] = do_dl ? (wsum_dl > 1e-5 ? float4(sum_dl / wsum_dl, cd.w) : cd) : float4(0.0, 0.0, 0.0, cd.w);
+#endif
 }
 
 // ---------------------------------------------------------------- pass 4: composite (dual-source blend: dst * src1 + src0)
@@ -1355,15 +1988,18 @@ float3 skin_visibility(float vis, float cw) {
 // angular size widens the lobe (energy kept): no pin-point glints, nothing to shimmer. Shadows: the ratio of the denoised
 // irradiance e to the unshadowed irradiance of the same lights is the visibility the highlight is scaled with.
 float3 rl_specular(Surface s, int2 px, float3 e) {
-    const float3 v = normalize(-s.p);
-    const float ndotv = max(dot(s.n, v), 1e-3);
-    const float rough = clamp(rl3.y > 0.0 ? rl3.y : s.roughness, 0.08, 1.0);
-    const float3 f0 = lerp((0.04).xxx, s.albedo, s.metallic);
-    const float scene_range = max(up_dir.w, 1.0) * 12.0;
     const bool path = pt_on();
     uint n = min((uint)quality.x, kMaxCands), base = 0u;
     RWByteAddressBuffer grid = ResourceDescriptorHeap[pu0.y];
     if (path) { base = pt_grid_cell(px, s.p.z) * 17u; n = min(min(grid.Load(base * 4u), (uint)pt1.x), kMaxCands); }
+    if (n == 0u) return 0.0;
+    const float3 v = normalize(-s.p);
+    const float ndotv = max(dot(s.n, v), 1e-3);
+    const float rough = clamp(rl3.y > 0.0 ? rl3.y : s.roughness, 0.08, 1.0);
+    const float3 f0 = lerp((0.04).xxx, s.albedo, s.metallic);
+    const float3 f_grazing = max((1.0 - rough).xxx, f0) - f0;
+    const float inv_4ndotv_pi = PI / (4.0 * ndotv);
+    const float scene_range = max(up_dir.w, 1.0) * 12.0;
     float3 spec = 0.0, unshadowed = 0.0;
     for (uint k = 0; k < n; ++k) {
         float4 pr, ci;
@@ -1375,24 +2011,28 @@ float3 rl_specular(Surface s, int2 px, float3 e) {
         }
         if (ci.w <= 0.0) continue;
         const float3 delta = pr.xyz - s.p;
-        const float distance = length(delta);
+        const float nd = dot(s.n, delta);
+        if (nd <= 0.0) continue;
         const float range = pr.w > 0.0 ? pr.w : scene_range;
-        if (distance <= 1e-3 || distance >= range) continue;
-        const float3 ldir = delta / distance;
-        const float ndotl = max(dot(s.n, ldir), 0.0);
-        if (ndotl <= 0.0) continue;
+        const float d2 = dot(delta, delta);
+        if (d2 <= 1e-6 || d2 >= range * range) continue;
+        const float inv_dist = rsqrt(d2);
+        const float distance = d2 * inv_dist;
+        const float3 ldir = delta * inv_dist;
+        const float ndotl = nd * inv_dist;
         float falloff = saturate(1.0 - distance / range);
         falloff *= falloff;
         const float3 incoming = ci.rgb * (ci.w * falloff) * ndotl;
         unshadowed += incoming;
-        const float wide = saturate(rough + rl2.w * radius / distance);
+        const float wide = saturate(rough + rl2.w * radius * inv_dist);
         const float3 h = normalize(v + ldir);
         const float ndoth = max(dot(s.n, h), 0.0), vdoth = max(dot(v, h), 0.0);
         // Fresnel with a grazing limit that falls with the roughness: the plain Schlick term gave every rough wall seen at a
         // grazing angle a broad white sheen (battle-h2: +9 mean luminance from stone at roughness 0.93)
-        const float3 fr = f0 + (max((1.0 - rough).xxx, f0) - f0) * pow(1.0 - vdoth, 5.0);
+        const float3 fr = f0 + f_grazing * pow5_1m(vdoth);
+        const float3 ms_comp = 1.0 + f0 * (0.45 * wide * wide * s.metallic);
         const float d = ggx_distribution(ndoth, wide);       // the widened distribution is normalised itself: the energy is kept
-        spec += incoming * fr * min(d * smith_schlick(ndotv, ndotl, wide) / (4.0 * ndotv * ndotl) * PI, rl2.z);
+        spec += incoming * fr * ms_comp * min(d * smith_schlick(ndotv, ndotl, wide) * (inv_4ndotv_pi / ndotl), rl2.z);
     }
     return spec * saturate(lum(e) / max(lum(unshadowed), 1e-4));
 }
@@ -1408,22 +2048,31 @@ CompOut PSComposite(float4 pos : SV_Position) {
         if (gi_ref.w > 11.5 && gi_ref.w < 14.5) { o.mul = 0; o.add = float4(0, 0, 0, 1); }   // measurement views: only surfaces
         return o;
     }
-    RWTexture2D<float4> fsa = ResourceDescriptorHeap[u2.x];
-    RWTexture2D<float4> fgi = ResourceDescriptorHeap[u2.y];
-    float2 sa = fsa[px].xy;
-    float3 gi = fgi[px].rgb;
+    float2 sa;
+    if (u3.z != 0u) {
+        Texture2D<float4> fsa_raw = ResourceDescriptorHeap[u2.x];
+        sa = fsa_raw.Load(int3(px, 0)).xy;
+    } else {
+        Texture2D<uint> fsa = ResourceDescriptorHeap[u2.x];
+        sa = unpack_sa(fsa.Load(int3(px, 0))).xy;
+    }
+    Texture2D<float4> fgi = ResourceDescriptorHeap[u2.y];
+    const bool need_gi = counts.w > 0.5 || (rt_refl_level() == 0u && (s.material == 7u || s.material == 8u) && quality.z >= 3.0) || (uint)gi_ref.w == 3u;
+    float3 gi = need_gi ? fgi.Load(int3(px, 0)).rgb : float3(0, 0, 0);
     float vis = sa.x, ao = sa.y;
+    const bool unleashed = rt_unleashed();
+    float3 sh_tint = float3(1.0, 1.0, 1.0);
+    if (rt_rgb_trans() && u9.z != 0u) {
+        Texture2D<float4> ftint = ResourceDescriptorHeap[u9.z];
+        sh_tint = ftint.Load(int3(px, 0)).rgb;
+    }
     // colour bleeding: the hue of the bounced light, and a bounded change of its level against the reference
     float gl = lum(gi);
     float3 raw_tint = gi / max(gl, 1e-3);
-    // 2026-11-26: saturation 1.45 -> 1.15 and channel range 0.35..2.1 -> 0.6..1.5: the bounce tinted whole rooms green or grey
-    // (town graveyard, swamp) and pushed single channels of enemies to double brightness
-    float tint_saturation = quality.w > 0.5 ? 1.15 : 1.0;
-    float3 tint = clamp(lerp((1.0).xxx, raw_tint, tint_saturation), 0.6, 1.5);
-    // square-root response: a dim bounce lowers the ambient only gently (dark dungeons keep their authored level)
-    float level = clamp(sqrt(gl / max(gi_ref.x, 1e-3)), gi_ref.y, gi_ref.z);
-    // without RTGI there is no bounce estimate: the ambient keeps its authored level and hue
-    float3 bounce = counts.w > 0.5 ? lerp(float3(1, 1, 1), tint * level, strength.z) : float3(1, 1, 1);
+    float tint_saturation = unleashed ? 1.48 : (quality.w > 0.5 ? 1.15 : 1.0);
+    float3 tint = clamp(lerp((1.0).xxx, raw_tint, tint_saturation), unleashed ? 0.42 : 0.6, unleashed ? 2.15 : 1.5);
+    float level = clamp(sqrt(gl / max(gi_ref.x, 1e-3)), unleashed ? min(gi_ref.y, 0.52) : gi_ref.y, unleashed ? 1.45 : gi_ref.z);
+    float3 bounce = counts.w > 0.5 ? lerp(float3(1, 1, 1), tint * level, unleashed ? min(strength.z * 1.18, 0.96) : strength.z) : float3(1, 1, 1);
     float3 f;
     if (s.cls == 2) {
         // lit: shade = direct + ambient, clamped at 255 as the game does. The direct part is shadowed; the ambient part
@@ -1439,23 +2088,24 @@ CompOut PSComposite(float4 pos : SV_Position) {
         vis = lerp(0.45, 1.0, vis);
 #endif
 #ifdef GDL_CHAR_COMPOSITE
-        float3 new_sh = min(s.direct * (s.cw > 0.0 ? skin_visibility(vis, s.cw) : vis.xxx) + amb, 1.0);   // character skin: softer terminator
+        float3 new_sh = min(s.direct * (s.cw > 0.0 ? skin_visibility(vis, s.cw) : vis.xxx) * sh_tint + amb, 1.0);   // character skin: softer terminator
 #else
-        float3 new_sh = min(s.direct * vis + amb, 1.0);
+        float3 new_sh = min(s.direct * vis * sh_tint + amb, 1.0);
 #endif
         f = new_sh / max(old_sh, 1e-3);
     } else if (s.cls == 1) {
         // light-mapped world: its static light, shadows and bounce are baked. Contact occlusion, the shadows of the
         // other objects (characters, props) and a weaker bounce tint are added.
-        float sh = lerp(1.0, vis, strength.w);
+        float3 sh = lerp((1.0).xxx, vis * sh_tint, strength.w);
 #ifdef GDL_RELIGHT
         // lighting mood: the compressed baked light leaves the bounce a larger share of the fill (rl2.x; 0.5 in arcade)
-        f = sh * lerp(1.0, ao, strength.y) * lerp(float3(1, 1, 1), bounce, rl_on() ? rl2.x : 0.5);
+        const float bw = unleashed ? max(rl2.x, 0.90) : (rl_on() ? rl2.x : 0.5);
+        f = sh * lerp(1.0, ao, strength.y) * lerp(float3(1, 1, 1), bounce, bw);
         // lightfix: traced shadows and occlusion keep at least rl3.w of the compressed baked light (its floor is the lowest
         // level a room may show; without this a shadowed, occluded corner fell to a tenth of it: pitch black with path tracing)
         if (rl_on()) f = max(f, rl3.w);
 #else
-        f = sh * lerp(1.0, ao, strength.y) * lerp(float3(1, 1, 1), bounce, 0.5);
+        f = sh * lerp(1.0, ao, strength.y) * lerp(float3(1, 1, 1), bounce, unleashed ? 0.85 : 0.5);
 #endif
     } else {
         // pre-lit (vertex-shaded) objects; their own low-poly mesh shadows them like the lit class (see there): soft floor
@@ -1465,15 +2115,45 @@ CompOut PSComposite(float4 pos : SV_Position) {
         vis = lerp(0.45, 1.0, vis);
 #endif
 #ifdef GDL_CHAR_COMPOSITE
-        float3 sh = lerp((1.0).xxx, s.cw > 0.0 ? skin_visibility(vis, s.cw) : vis.xxx, strength.w);      // character skin
+        float3 sh = lerp((1.0).xxx, (s.cw > 0.0 ? skin_visibility(vis, s.cw) : vis.xxx) * sh_tint, strength.w);      // character skin
 #else
-        float sh = lerp(1.0, vis, strength.w);
+        float3 sh = lerp((1.0).xxx, vis * sh_tint, strength.w);
 #endif
         f = sh * lerp(1.0, ao, strength.x) * bounce;
     }
     f = lerp(float3(1, 1, 1), f, s.vis);            // fogged surfaces keep their fog colour
     float3 reflected = 0.0;
-    if ((s.material == 7u || s.material == 8u) && quality.z >= 3.0) {
+    const uint rlvl = rt_refl_level();
+    if (rlvl > 0u) {
+        // Full-scene ray-traced glossy reflections (dedicated GGX VNDF specular buffer): works on ALL smooth/wet/metallic surfaces
+        // (puddles, damp stone, marble, ice, blood pools, gold, armor, weapons) completely decoupled from diffuse GI.
+        const float r_cut = rlvl >= 2u ? 0.64 : 0.46;
+        const bool eligible = (s.roughness <= r_cut || s.metallic >= 0.35 || s.material == 7u || s.material == 8u) &&
+                              s.material != 4u && s.material != 6u && s.emission < 0.75;
+        if (eligible && u8.w != 0u) {
+            Texture2D<float4> frefl = ResourceDescriptorHeap[u8.w];
+            const float4 rf = frefl.Load(int3(px, 0));
+            if (rf.a > 0.0) {
+                const float3 v = normalize(-s.p);
+                const float ndotv = saturate(dot(s.n, v));
+                const float rough = clamp(s.roughness, 0.04, 1.0);
+                const float3 f0 = s.material == 8u ? (0.024).xxx : lerp((0.04).xxx, s.albedo, s.metallic);
+                const float3 f_max = max((1.0 - rough).xxx, f0);
+                float3 fresnel = f0 + (f_max - f0) * pow5_1m(ndotv);
+                const bool puddle_like = s.cls == 1 && s.metallic < 0.15 && rough <= 0.14;
+                if (puddle_like) fresnel = max(fresnel, float3(0.26, 0.26, 0.26));
+                const float smooth_k = saturate(1.0 - rough);
+                const float rough_fade = (1.0 - smoothstep(r_cut * 0.45, r_cut, rough)) * (smooth_k * smooth_k);
+                float refl_scale = lerp(0.45, 0.96, smooth_k) * max(puddle_like ? 1.0 : rough_fade * 1.15, s.metallic * 0.90);
+#ifdef GDL_CHAR_COMPOSITE
+                if (s.cw > 0.0 && s.material == 7u) refl_scale *= s.cw * 0.72;
+#endif
+                const float3 weight = saturate(fresnel * refl_scale) * s.vis * (1.0 - saturate(s.emission));
+                reflected = rf.rgb * weight;
+                f *= saturate(1.0 - weight * (puddle_like ? 0.68 : 0.42));
+            }
+        }
+    } else if ((s.material == 7u || s.material == 8u) && quality.z >= 3.0) {
         float3 f0 = s.material == 8u ? (0.018).xxx : lerp((0.04).xxx, s.albedo, s.metallic);
         float3 fresnel = fresnel_schlick(max(dot(s.n, normalize(-s.p)), 0.0), f0);
 #ifdef GDL_CHAR_COMPOSITE
@@ -1533,6 +2213,7 @@ CompOut PSComposite(float4 pos : SV_Position) {
         f *= saturate(1.0 - fresnel);
     }
     float3 scatter = 0.0;
+#ifndef GDL_COMPOSITE_FAST
     if (atmosphere.x > 0.0 && quality.x > 0.5) {
         RWTexture2D<float4> reservoir = ResourceDescriptorHeap[u4.x];
         int light_index = (int)round(reservoir[px].x) - 1;
@@ -1560,7 +2241,8 @@ CompOut PSComposite(float4 pos : SV_Position) {
                     float3 to_light = delta / distance_to_light;
                     float falloff = saturate(1.0 - distance_to_light / range);
                     falloff *= falloff;
-                    float forward = 0.55 + 0.45 * pow(saturate(dot(to_light, -ray)), 4.0);
+                    float fd = saturate(dot(to_light, -ray)); float fd2 = fd * fd;
+                    float forward = 0.55 + 0.45 * (fd2 * fd2);
                     float visibility = trace_visibility(
                         sample_position, to_light,
                         shadow_reach_r(pr.w, distance_to_light), 0xFF);   // stop at the emitter
@@ -1571,50 +2253,54 @@ CompOut PSComposite(float4 pos : SV_Position) {
         }
         scatter *= atmosphere.x * atmosphere.y;
     }
+#endif
     // emitted light (dynamic lights + emissive surfaces): added on the base texel, a soft knee keeps bright spots from
     // clipping to white; fog and the surface's own emission (it is the light) take it back
     float3 emitted = 0.0;
     if (quality.x > 0.5 || counts.w > 0.5) {
-        RWTexture2D<float4> fdl = ResourceDescriptorHeap[u6.x];
-        float3 e = fdl[px].rgb;
-        if (u6.w != 0u) { RWTexture2D<float4> raw_emissive = ResourceDescriptorHeap[u6.z]; e += raw_emissive[px].rgb; }
+        Texture2D<float4> fdl = ResourceDescriptorHeap[u6.x];
+        float3 e = fdl.Load(int3(px, 0)).rgb;
+        if (u6.w != 0u) { Texture2D<float4> raw_emissive = ResourceDescriptorHeap[u6.z]; e += raw_emissive.Load(int3(px, 0)).rgb; }
         e = max(e, 0.0);
-        float3 a = s.albedo * e * emit.x;
+        if (max(e.r, max(e.g, e.b)) > 1e-5) {
+            float3 a = s.albedo * e * emit.x;
 #ifdef GDL_RELIGHT
-        // specular of the traced lights (rl2.y > 0): e is the plain irradiance; the diffuse response of the surface and the GGX
-        // lobe of the pixel's lights share the soft knee. The lobe is not light the light map already holds, so the light-map
-        // blend of the de-lit albedo (material.a on the light-mapped world) does not take it back.
-        float3 lobe = 0.0;
-        if (rl2.y > 0.0) {
-            a *= (1.0 - s.metallic) * 0.96;
-            lobe = rl_specular(s, px, e) * (emit.x * rl2.y);
-        }
-        const float knee = 1.0 / (1.0 + lum(a + lobe) * pt3.x);
-        emitted = a * knee * s.vis * (1.0 - saturate(s.emission));
-        lobe *= knee * s.vis * ((s.cls == 1 && s.material != 4u) ? 1.0 : 1.0 - saturate(s.emission));
-        if (s.cls != 1) {
-            const float3 cur = saturate(s.albedo * (s.cls == 2 ? min(s.direct + s.amb, 1.0) : 1.0) * f);
-            emitted *= 0.55 * (1.0 - cur) * (1.0 - cur);
-            lobe *= 1.0 - cur;
-        }
-        emitted += lobe;
+            // specular of the traced lights (rl2.y > 0): e is the plain irradiance; the diffuse response of the surface and the GGX
+            // lobe of the pixel's lights share the soft knee. The lobe is not light the light map already holds, so the light-map
+            // blend of the de-lit albedo (material.a on the light-mapped world) does not take it back.
+            float3 lobe = 0.0;
+            if (rl2.y > 0.0) {
+                a *= (1.0 - s.metallic) * 0.96;
+                lobe = rl_specular(s, px, e) * (emit.x * rl2.y);
+            }
+            const float knee = 1.0 / (1.0 + lum(a + lobe) * pt3.x);
+            emitted = a * knee * s.vis * (1.0 - saturate(s.emission));
+            lobe *= knee * s.vis * ((s.cls == 1 && s.material != 4u) ? 1.0 : 1.0 - saturate(s.emission));
+            if (s.cls != 1) {
+                const float3 cur = saturate(s.albedo * (s.cls == 2 ? min(s.direct + s.amb, 1.0) : 1.0) * f);
+                emitted *= 0.55 * (1.0 - cur) * (1.0 - cur);
+                lobe *= 1.0 - cur;
+            }
+            emitted += lobe;
 #else
-        emitted = a / (1.0 + lum(a) * pt3.x) * s.vis * (1.0 - saturate(s.emission));
-        if (s.cls != 1) {
-            // game-lit and pre-lit objects (characters, enemies, bosses, pickups) already carry the game's light: the dynamic
-            // light goes into the headroom that is left (a screen blend), so a torch, a spell or a lava pit next to a hero warms it
-            // instead of bleaching it. The emitted term alone was about as bright as the whole lit picture: pale heroes, and the
-            // hell boss's lava-lit legs clipped to white (2026-11-26).
-            const float3 cur = saturate(s.albedo * (s.cls == 2 ? min(s.direct + s.amb, 1.0) : 1.0) * f);
-            emitted *= 0.55 * (1.0 - cur) * (1.0 - cur);
-        }
+            emitted = a / (1.0 + lum(a) * pt3.x) * s.vis * (1.0 - saturate(s.emission));
+            if (s.cls != 1) {
+                // game-lit and pre-lit objects (characters, enemies, bosses, pickups) already carry the game's light: the dynamic
+                // light goes into the headroom that is left (a screen blend), so a torch, a spell or a lava pit next to a hero warms it
+                // instead of bleaching it. The emitted term alone was about as bright as the whole lit picture: pale heroes, and the
+                // hell boss's lava-lit legs clipped to white (2026-11-26).
+                const float3 cur = saturate(s.albedo * (s.cls == 2 ? min(s.direct + s.amb, 1.0) : 1.0) * f);
+                emitted *= 0.55 * (1.0 - cur) * (1.0 - cur);
+            }
 #endif
+        }
     }
+#ifndef GDL_COMPOSITE_FAST
     uint dbg = (uint)gi_ref.w;
     if (dbg == 12u || dbg == 13u) {
         // 12: the estimator's filtered direct-light irradiance; 13: the brute-force reference (both encoded, no albedo / gain)
         float3 r = 0.0;
-        if (dbg == 12u) { RWTexture2D<float4> fdl12 = ResourceDescriptorHeap[u6.x]; r = fdl12[px].rgb; }
+        if (dbg == 12u) { Texture2D<float4> fdl12 = ResourceDescriptorHeap[u6.x]; r = fdl12.Load(int3(px, 0)).rgb; }
         else {
             uint rseed = hash(px.x * 1597u + px.y * 4561u + (uint)screen.w * 7919u + 12345u);
             float off = max(s.p.z * radii.w, up_dir.w * 0.01);
@@ -1628,6 +2314,7 @@ CompOut PSComposite(float4 pos : SV_Position) {
     if (dbg == 2) { o.mul = 0; o.add = float4(ao.xxx, 1); return o; }
     if (dbg == 3) { o.mul = 0; o.add = float4(gi, 1); return o; }
     if (dbg == 4) { o.mul = 0; o.add = float4(f * 0.5, 1); return o; }
+#endif
     o.mul = float4(f, 1);
     o.add = float4(scatter + reflected + emitted, 0);
     return o;
@@ -1653,27 +2340,34 @@ void CSLightGrid(uint3 id : SV_DispatchThreadID) {
     const float2 ww = window.zw - window.xy;
     const float2 p0 = window.xy + ww * float2(cx, cy) / float2(gx, gy), p1 = window.xy + ww * float2(cx + 1, cy + 1) / float2(gx, gy);
     const float z0 = cz == 0 ? 0.01 : pt2.x * exp2((float)cz / pt2.y), z1 = pt2.x * exp2((float)(cz + 1) / pt2.y);
-    float3 c = 0.0;
-    float3 corner[8];
-    [unroll] for (uint k = 0; k < 8; ++k) {
-        corner[k] = pos_at(float2((k & 1) ? p1.x : p0.x, (k & 2) ? p1.y : p0.y), (k & 4) ? z1 : z0);
-        c += corner[k] * 0.125;
+    // Exact conservative view-space AABB of the 8 froxel corners: eliminates the huge false over-inclusion of a
+    // bounding sphere on elongated deep froxels, keeping n_total exact and preventing false grid truncation.
+    float3 bmin = pos_at(p0, z0);
+    float3 bmax = bmin;
+    [unroll] for (uint k = 1; k < 8; ++k) {
+        const float3 corner = pos_at(float2((k & 1) ? p1.x : p0.x, (k & 2) ? p1.y : p0.y), (k & 4) ? z1 : z0);
+        bmin = min(bmin, corner);
+        bmax = max(bmax, corner);
     }
-    float radius = 0.0;
-    [unroll] for (uint k2 = 0; k2 < 8; ++k2) radius = max(radius, length(corner[k2] - c));
     const uint count = (uint)pt1.w;
     const float scene_range = max(up_dir.w, 1.0) * 12.0;
     float score[16];
     uint index[16];
     uint n = 0;
+    uint n_total = 0;
     for (uint i = 0; i < count; ++i) {
         PtLight l = pt_lights[i];
-        float range = l.pos_range.w > 0.0 ? l.pos_range.w : scene_range;
-        float d = max(length(l.pos_range.xyz - c) - radius, 0.0);
-        if (d >= range || l.color_intensity.w <= 0.0) continue;
-        float f = saturate(1.0 - d / range);
-        float sc = lum(l.color_intensity.rgb) * l.color_intensity.w * f * f;
+        if (l.color_intensity.w <= 0.0) continue;
+        const float range = l.pos_range.w > 0.0 ? l.pos_range.w : scene_range;
+        const float3 closest = clamp(l.pos_range.xyz, bmin, bmax);
+        const float3 delta = l.pos_range.xyz - closest;
+        const float d2 = dot(delta, delta);
+        if (d2 >= range * range) continue;
+        const float d = sqrt(d2);
+        const float f = saturate(1.0 - d / range);
+        const float sc = lum(l.color_intensity.rgb) * l.color_intensity.w * f * f;
         if (sc <= 0.0) continue;
+        ++n_total;
         uint pos;
         if (n < 16u) pos = n++;
         else if (sc > score[15]) pos = 15u;
@@ -1687,7 +2381,7 @@ void CSLightGrid(uint3 id : SV_DispatchThreadID) {
     }
     if (id.x == 0) grid.Store(pt_new_counter((uint)pt0.w & 1u) * 4u, 0u);    // the list the trace pass appends to this frame
     const uint base = id.x * 17u;
-    grid.Store(base * 4u, n);
+    grid.Store(base * 4u, n_total);
     for (uint j = 0; j < n; ++j) grid.Store((base + 1u + j) * 4u, index[j]);
 }
 
@@ -1719,20 +2413,24 @@ void CSCacheUpdate(uint3 id : SV_DispatchThreadID) {
     const uint n_new = min(min(grid.Load(pt_new_counter(read_parity) * 4u), PT_NEW_MAX), pu1.w / 2u);
     const uint slot = id.x < n_new ? (grid.Load((pt_new_list(read_parity) + id.x) * 4u) & pu0.z) : ((id.x + frame * pu1.w) & pu0.z);
     const uint base = slot * PT_CELL;
-    if (cache.Load(base) == 0u) return;
-    if (frame - cache.Load(base + 4) > 30u) return;
-    const uint count = cache.Load(base + 8);
+    const uint4 hdr = cache.Load4(base);
+    if (hdr.x == 0u || frame - hdr.y > 30u) return;
+    const uint count = hdr.z;
     const float3 wp = asfloat(cache.Load3(base + 16));
-    const float3 wn = unpack_oct(cache.Load(base + 12));
+    const float3 wn = unpack_oct(hdr.w);
     uint seed = hash(slot * 747796405u + frame * 2891336453u + 17u);
     const float3 vn = normalize(world_to_view_dir(wn));
     const float off = max(up_dir.w * 0.02, 0.02);
     const float3 o = world_to_view(wp) + vn * off;
     const uint nrays = max((uint)pt1.y, 1u);
+    const float inv_nrays = 1.0 / (float)nrays;
     const float reach = radii.y * 1.5;
+    const float inv_reach = 1.0 / reach;
+    const uint extra = (uint)max(pt4.y, 1.0) - 1u;
+    float3 vt, vb; basis(vn, vt, vb);
     float3 acc_l = 0.0, acc_g = 0.0;
     for (uint k = 0; k < nrays; ++k) {
-        float3 d = cosine_dir(vn, (k + rnd(seed)) / nrays, rnd(seed));
+        float3 d = cosine_dir_basis(vt, vb, vn, (k + rnd(seed)) * inv_nrays, rnd(seed));
         RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> q;
         RayDesc r; r.Origin = o; r.Direction = d; r.TMin = 0.0; r.TMax = reach;
         q.TraceRayInline(scene, RAY_FLAG_NONE, RT_MASK_NO_TRANSLUCENT, r);
@@ -1747,25 +2445,20 @@ void CSCacheUpdate(uint3 id : SV_DispatchThreadID) {
         const float3 hit_p = o + d * t;
         float3 albedo, hit_n, emitted;
         float3 radiance = shade_hit(g, q.CommittedPrimitiveIndex(), q.CommittedTriangleBarycentrics(), q.CommittedObjectToWorld3x4(),
-                                    d, hit_p, false, albedo, hit_n, emitted);
+                                    d, hit_p, false, true, albedo, hit_n, emitted);
         const float3 hp = hit_p + hit_n * max(up_dir.w * 0.02, 0.01);
-        float3 hit_e, hit_g;
-        if (!pt_hit(hp, hit_n, true, hit_e, hit_g)) { hit_e = 0.0; hit_g = 0.0; }
         const float3 direct = pt_light_at(hp, hit_n, seed);
-        const uint extra = (uint)max(pt4.y, 1.0) - 1u;
         if (extra == 0u) {
+            float3 hit_e, hit_g;
+            if (!pt_hit(hp, hit_n, true, hit_e, hit_g)) { hit_e = 0.0; hit_g = 0.0; }
             acc_g += radiance + albedo * hit_g * pt1.z;
-            acc_l += albedo * (direct + hit_e) * pt3.y + emitted * (PI * saturate(1.0 - t / reach));
+            acc_l += albedo * (direct + hit_e) * pt3.y + emitted * (PI * saturate(1.0 - t * inv_reach));
         } else {
             // Full multi-bounce (path tracing, docs/raytracing.md): follow the surface BSDF for up to (pt4.y - 1) more
-            // bounces. The cache value of a hit already holds all the light arriving there, so the explicit path REPLACES
-            // it at every vertex but the last one (only the path's end reads the cache). Adding both counted the same
-            // light twice per bounce: loop gain 0.62 * a * (1 + a) > 1 for the red channel of the lava levels, so the
-            // cache diverged to an overbright red. Each vertex carries its BSDF weight times the bounce damping
-            // (pt3.y emitted, pt1.z game-lit), exactly what the single-bounce recursion applies, so it stays bounded.
+            // bounces. Only the path's final vertex queries the cache (skipping all intermediate hash probes and inserts).
             acc_g += radiance;
-            acc_l += albedo * direct * pt3.y + emitted * (PI * saturate(1.0 - t / reach));
-            float3 o2 = hp, n2 = hit_n, a_c = albedo, e_c = hit_e, g_c = hit_g;
+            acc_l += albedo * direct * pt3.y + emitted * (PI * saturate(1.0 - t * inv_reach));
+            float3 o2 = hp, n2 = hit_n, a_c = albedo;
             float3 thr_l = 1.0, thr_g = 1.0;
             bool tail = true;
             GeoRecord gc = g;
@@ -1791,25 +2484,26 @@ void CSCacheUpdate(uint3 id : SV_DispatchThreadID) {
                 const float3 h2 = o2 + d2 * t2;
                 float3 a2, nrm2, em2;
                 const float3 rad2 = shade_hit(g2, q2.CommittedPrimitiveIndex(), q2.CommittedTriangleBarycentrics(), q2.CommittedObjectToWorld3x4(),
-                                              d2, h2, false, a2, nrm2, em2);
+                                              d2, h2, false, true, a2, nrm2, em2);
                 const float3 p2 = h2 + nrm2 * max(up_dir.w * 0.02, 0.01);
-                float3 e2, gb2;
-                if (!pt_hit(p2, nrm2, true, e2, gb2)) { e2 = 0.0; gb2 = 0.0; }
                 const float3 dir2 = pt_light_at(p2, nrm2, seed);
                 acc_g += thr_g * rad2;
-                acc_l += thr_l * (a2 * dir2 * pt3.y + em2 * (PI * saturate(1.0 - t2 / reach)));
-                a_c = a2; e_c = e2; g_c = gb2;
+                acc_l += thr_l * (a2 * dir2 * pt3.y + em2 * (PI * saturate(1.0 - t2 * inv_reach)));
+                a_c = a2;
                 gc = g2; n2 = nrm2; o2 = p2;
                 if (lum(thr_l * a_c) < 0.02) break;
             }
             // the path's end: the cached light arriving there (the rest of the bounces)
             if (tail) {
-                acc_l += thr_l * a_c * e_c * pt3.y;
-                acc_g += thr_g * a_c * g_c * pt1.z;
+                float3 e_c, g_c;
+                if (pt_hit(o2, n2, true, e_c, g_c)) {
+                    acc_l += thr_l * a_c * e_c * pt3.y;
+                    acc_g += thr_g * a_c * g_c * pt1.z;
+                }
             }
         }
     }
-    acc_l /= nrays; acc_g /= nrays;
+    acc_l *= inv_nrays; acc_g *= inv_nrays;
     const float3 old_l = asfloat(cache.Load3(base + 32)), old_g = asfloat(cache.Load3(base + 48));
     float3 new_l = acc_l, new_g = acc_g;
     if (count > 0u) {
@@ -1824,4 +2518,255 @@ void CSCacheUpdate(uint3 id : SV_DispatchThreadID) {
     cache.Store3(base + 32, asuint(new_l));
     cache.Store3(base + 48, asuint(new_g));
     cache.Store(base + 8, min(count + 1u, 1023u));
+}
+
+// ================================================================ Full-scene ray-traced glossy reflections (SDR next-gen)
+float3 refl_dynamic_lights(float3 hp, float3 hn, inout uint seed) {
+    if (pt_on()) return pt_light_at(hp, hn, seed);
+    const uint nl = min((uint)quality.x, 12u);
+    const float def_range = max(up_dir.w, 1.0) * 12.0;
+    float3 sum = 0.0;
+    for (uint i = 0; i < nl; ++i) {
+        const float4 pr = light_data[i * 3];
+        const float4 dk = light_data[i * 3 + 1];
+        const float4 ci = light_data[i * 3 + 2];
+        if (dk.w > 0.5 || ci.w <= 0.0) continue;
+        const float3 delta = pr.xyz - hp;
+        const float nd = dot(hn, delta);
+        if (nd <= 0.0) continue;
+        const float range = pr.w > 0.0 ? pr.w : def_range;
+        const float d2 = dot(delta, delta);
+        if (d2 <= 1e-6 || d2 >= range * range) continue;
+        const float inv_d = rsqrt(d2);
+        const float f = saturate(1.0 - d2 * inv_d / range);
+        sum += ci.rgb * (ci.w * f * f * (nd * inv_d));
+    }
+    return sum;
+}
+
+float3 trace_refl_ray(float3 o, float3 d, float tmax, inout uint seed, out float hit_t) {
+    hit_t = tmax;
+    RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> q;
+    RayDesc r; r.Origin = o; r.Direction = d; r.TMin = 0.0; r.TMax = tmax;
+    q.TraceRayInline(scene, RAY_FLAG_NONE, RT_MASK_NO_TRANSLUCENT, r);
+    while (q.Proceed()) {
+        if (q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE &&
+            alpha_pass(q.CandidateInstanceID(), q.CandidateGeometryIndex(), q.CandidatePrimitiveIndex(), q.CandidateTriangleBarycentrics()))
+            q.CommitNonOpaqueTriangleHit();
+    }
+    if (q.CommittedStatus() != COMMITTED_TRIANGLE_HIT) {
+        // Keep open-sky reflection moody and slightly desaturated so twilight/dusk clear colors don't wash wet cobbles neon purple
+        const float up_c = saturate(dot(d, normalize(up_dir.xyz)) * 0.5 + 0.5);
+        const float3 sc = lerp(lum(sky.rgb).xxx, sky.rgb, 0.72);
+        return lerp(sc * 0.28, sc * 0.62 + float3(0.008, 0.010, 0.014), up_c);
+    }
+    hit_t = q.CommittedRayT();
+    GeoRecord g = geos[q.CommittedInstanceID() + q.CommittedGeometryIndex()];
+    const float3 hit_p = o + d * hit_t;
+    float3 albedo, hit_n, emitted;
+    float3 rad = shade_hit(g, q.CommittedPrimitiveIndex(), q.CommittedTriangleBarycentrics(),
+                           q.CommittedObjectToWorld3x4(), d, hit_p, false, true, albedo, hit_n, emitted) * 1.15;
+    const float3 off_p = hit_p + hit_n * max(up_dir.w * 0.02, 0.01);
+    float3 dyn = refl_dynamic_lights(off_p, hit_n, seed);
+    if (pt_on()) {
+        float3 hit_e, hit_g;
+        if (pt_hit(off_p, hit_n, false, hit_e, hit_g)) {
+            rad += albedo * hit_g * pt1.z;
+            dyn += hit_e;
+        }
+    }
+    const float3 dl_add = albedo * dyn * (emit.x * 0.58);
+    rad += dl_add / (1.0 + lum(dl_add) * 0.85);
+    rad += emitted * (emit.z * 1.05);
+    const float dist_fade = 1.0 - smoothstep(tmax * 0.72, tmax, hit_t);
+    const float3 sc_far = lerp(lum(sky.rgb).xxx, sky.rgb, 0.72) * 0.45;
+    return lerp(sc_far, min(rad, float3(3.0, 3.0, 3.0)), dist_fade);
+}
+
+[RootSignature(RS)]
+[numthreads(8, 8, 1)]
+void CSTraceGlossy(uint3 id : SV_DispatchThreadID) {
+    const int2 px = int2(window.xy) + int2(id.xy);
+    if (px.x >= (int)window.z || px.y >= (int)window.w) return;
+    RWTexture2D<float4> out_refl = ResourceDescriptorHeap[u8.x];
+    const uint rlvl = rt_refl_level();
+    if (rlvl == 0u) { out_refl[px] = float4(0, 0, 0, -1.0); return; }
+    const Surface s = surface_trace(px);
+    const float r_cut = rlvl >= 2u ? 0.66 : 0.48;
+    const bool eligible = s.valid &&
+                          (s.roughness <= r_cut || s.metallic >= 0.35 || s.material == 7u || s.material == 8u) &&
+                          s.material != 4u && s.material != 6u && s.emission < 0.75;
+    if (!eligible) { out_refl[px] = float4(0, 0, 0, -1.0); return; }
+    if (rlvl == 1u && s.roughness > 0.22 && s.material != 7u && s.material != 8u && !all(uint2(px & 1) == phase_offset())) {
+        out_refl[px] = float4(0, 0, 0, -2.0);
+        return;
+    }
+    uint seed = hash(px.x * 2654435761u ^ px.y * 2246822519u ^ ((uint)screen.w * 3266489917u + 0x9E3779B9u));
+    const float n0 = ign(float2(px), screen.w);
+    const float3 v = normalize(-s.p);
+    const float rough = clamp(s.roughness, 0.04, 0.75);
+    const float3 h = rough < 0.06 ? s.n : ggx_vndf_dir(v, s.n, rough, frac(n0 + rnd(seed) * 0.5), rnd(seed));
+    float3 refl_dir = reflect(-v, h);
+    if (dot(refl_dir, s.n) <= 0.02) refl_dir = reflect(-v, s.n);
+    const float3 world_up = normalize(up_dir.xyz);
+    const float flat_floor = smoothstep(0.82, 0.96, abs(dot(s.n, world_up)));
+    if (flat_floor > 0.0 && s.cls == 1 && rough < 0.40) {
+        const float up_c = dot(refl_dir, world_up);
+        const float tilt = flat_floor * (0.24 * (1.0 - smoothstep(0.08, 0.40, rough)));
+        if (up_c > 0.05) refl_dir = normalize(refl_dir - world_up * (up_c * tilt));
+    }
+    const float off = max(s.p.z * radii.w * 1.35, up_dir.w * 0.02);
+    const float3 o = s.p + s.n * off;
+    const float tmax = radii.y * 1.4;
+    float hit_t;
+    const float3 rad = trace_refl_ray(o, refl_dir, tmax, seed, hit_t);
+    out_refl[px] = float4(rad, max(hit_t, 0.01));
+}
+
+float2 refl_project_prev(float3 p) {
+    const float gx = p.x / max(p.z, 1e-4) * viewp_prev.x + viewp_prev.z;
+    const float gy = p.y / max(p.z, 1e-4) * viewp_prev.y + viewp_prev.w;
+    return float2(gx * rtsize.x / screen.x, (screen.y - gy) * rtsize.y / screen.y) - 0.5 + jit.zw;
+}
+
+[RootSignature(RS)]
+[numthreads(8, 8, 1)]
+void CSTemporalRefl(uint3 id : SV_DispatchThreadID) {
+    const int2 win_min = int2(window.xy), win_max = int2(window.zw);
+    const int2 px = win_min + int2(id.xy);
+    if (px.x >= win_max.x || px.y >= win_max.y) return;
+    Texture2D<float4> raw_r = ResourceDescriptorHeap[pass_src];
+    Texture2D<float4> prev_r = ResourceDescriptorHeap[u8.y];
+    RWTexture2D<float4> cur_r = ResourceDescriptorHeap[u8.z];
+    Texture2D<uint> zn = ResourceDescriptorHeap[pass_pad0];
+    Texture2D<uint> zn_prev = ResourceDescriptorHeap[u1.w];
+    Texture2D<float2> mvt = ResourceDescriptorHeap[srv0.w];
+    Texture2D<float4> mat = ResourceDescriptorHeap[u4.w];
+    const float4 zc = unpack_zn(zn.Load(int3(px, 0)));
+    if (zc.w < 0.5) { cur_r[px] = float4(0, 0, 0, 0); return; }
+    float4 own = raw_r.Load(int3(px, 0));
+    if (own.a < -0.5 && own.a > -1.5) { cur_r[px] = float4(0, 0, 0, 0); return; }
+    const float3 n0 = oct_decode(zc.yz);
+    const float rough = mat.Load(int3(px, 0)).g;
+    if (own.a < -1.5) {
+        float3 sg = 0.0; float st = 0.0, sw = 0.0;
+        [unroll] for (int dy = -1; dy <= 1; ++dy)
+            [unroll] for (int dx = -1; dx <= 1; ++dx) {
+                if (dx == 0 && dy == 0) continue;
+                const int2 q = clamp(px + int2(dx, dy), win_min, win_max - 1);
+                const float4 rq = raw_r.Load(int3(q, 0));
+                if (rq.a <= 0.0) continue;
+                const float4 zq = unpack_zn(zn.Load(int3(q, 0)));
+                if (zq.w < 0.5) continue;
+                const float dz = abs(zq.x - zc.x) / max(zc.x, 1e-3);
+                const float wn = saturate(dot(oct_decode(zq.yz), n0));
+                if (dz > 0.08 || wn < 0.80) continue;
+                const float w = exp2(-dz * 35.0) * wn * wn;
+                sg += rq.rgb * w; st += rq.a * w; sw += w;
+            }
+        if (sw > 1e-4) own = float4(sg / sw, st / sw);
+        else { cur_r[px] = float4(0, 0, 0, 0); return; }
+    }
+    float3 m1 = own.rgb, m2 = own.rgb * own.rgb;
+    float cnt = 1.0;
+    [unroll] for (int dy = -1; dy <= 1; ++dy)
+        [unroll] for (int dx = -1; dx <= 1; ++dx) {
+            if (dx == 0 && dy == 0) continue;
+            const int2 q = clamp(px + int2(dx, dy), win_min, win_max - 1);
+            const float4 rq = raw_r.Load(int3(q, 0));
+            if (rq.a > 0.0) { m1 += rq.rgb; m2 += rq.rgb * rq.rgb; cnt += 1.0; }
+        }
+    m1 /= cnt; m2 /= cnt;
+    const float3 sigma = sqrt(max(m2 - m1 * m1, 0.0));
+    const float clip_k = lerp(1.6, 2.6, saturate(rough * 2.0));
+    const float3 lo = max(m1 - clip_k * sigma - 0.02, 0.0), hi = m1 + clip_k * sigma + 0.03;
+
+    const float2 surf_prev = float2(px) + mvt.Load(int3(px, 0)) - jit.xy + jit.zw;
+    float2 prevp = surf_prev;
+    if (rough < 0.30 && own.a > 0.1) {
+        const float3 p_cur = view_pos(px, zc.x);
+        const float3 virt_p = p_cur + normalize(p_cur) * min(own.a, zc.x * 2.5);
+        const float3 vp_prev = float3(dot(c2p0.xyz, virt_p) + c2p0.w, dot(c2p1.xyz, virt_p) + c2p1.w, dot(c2p2.xyz, virt_p) + c2p2.w);
+        if (vp_prev.z > screen.z) {
+            const float2 virt_px = refl_project_prev(vp_prev);
+            prevp = lerp(virt_px, surf_prev, smoothstep(0.08, 0.30, rough));
+        }
+    }
+    float4 acc = 0.0; float wsum = 0.0;
+    if (temporal.w > 0.5) {
+        const int2 b = int2(floor(prevp));
+        const float2 f = prevp - b;
+        const float bw[4] = {(1 - f.x) * (1 - f.y), f.x * (1 - f.y), (1 - f.x) * f.y, f.x * f.y};
+        const int2 offs[4] = {int2(0, 0), int2(1, 0), int2(0, 1), int2(1, 1)};
+        const float inv_z = 1.0 / max(zc.x, 1e-3);
+        [unroll] for (int k = 0; k < 4; ++k) {
+            if (bw[k] < 1e-4) continue;
+            const int2 q = b + offs[k];
+            if (any(q < win_min) || any(q >= win_max)) continue;
+            const float4 pz = unpack_zn(zn_prev.Load(int3(q, 0)));
+            if (pz.w < 0.5) continue;
+            if (abs(pz.x - zc.x) * inv_z > 0.06) continue;
+            if (dot(oct_decode(pz.yz), n0) < 0.85) continue;
+            const float4 hr = prev_r.Load(int3(q, 0));
+            if (hr.a <= 0.0) continue;
+            acc += hr * bw[k];
+            wsum += bw[k];
+        }
+    }
+    if (wsum > 0.05) {
+        acc /= wsum;
+        const float max_hist = lerp(10.0, 22.0, saturate(rough * 2.0));
+        const float len = min(acc.a + 1.0, max_hist);
+        const float3 clamped = clamp(acc.rgb, lo, hi);
+        cur_r[px] = float4(lerp(clamped, own.rgb, 1.0 / len), len);
+    } else {
+        cur_r[px] = float4(own.rgb, 1.0);
+    }
+}
+
+[RootSignature(RS)]
+[numthreads(8, 8, 1)]
+void CSAtrousRefl(uint3 id : SV_DispatchThreadID) {
+    const int2 win_min = int2(window.xy), win_max = int2(window.zw);
+    const int2 px = win_min + int2(id.xy);
+    if (px.x >= win_max.x || px.y >= win_max.y) return;
+    Texture2D<float4> src = ResourceDescriptorHeap[pass_src];
+    RWTexture2D<float4> dst = ResourceDescriptorHeap[pass_dst];
+    Texture2D<uint> zn = ResourceDescriptorHeap[pass_pad0];
+    Texture2D<float4> mat = ResourceDescriptorHeap[u4.w];
+    const float4 c = src.Load(int3(px, 0));
+    if (c.a <= 0.0) { dst[px] = c; return; }
+    const float4 z0 = unpack_zn(zn.Load(int3(px, 0)));
+    if (z0.w < 0.5) { dst[px] = c; return; }
+    const float r0 = mat.Load(int3(px, 0)).g;
+    const int step = max((int)pass_step, 1);
+    if (step > 1 && r0 < 0.11) { dst[px] = c; return; }
+    const float3 n0 = oct_decode(z0.yz);
+    const float l0 = lum(c.rgb);
+    const float inv_z = 1.0 / max(z0.x * 0.02 * step + 1e-3, 1e-4);
+    const float l_phi = lerp(0.18, 0.55, saturate(r0 * 1.8)) * (l0 + 0.06);
+    static const float kw[3] = {3.0 / 8.0, 1.0 / 4.0, 1.0 / 16.0};
+    float3 sum = c.rgb * (kw[0] * kw[0]);
+    float wsum = kw[0] * kw[0];
+    [unroll] for (int dy = -2; dy <= 2; ++dy)
+        [unroll] for (int dx = -2; dx <= 2; ++dx) {
+            if ((dx == 0 && dy == 0) || (abs(dx) == 2 && abs(dy) == 2)) continue;
+            const int2 q = px + int2(dx, dy) * step;
+            if (any(q < win_min) || any(q >= win_max)) continue;
+            const float4 rq = src.Load(int3(q, 0));
+            if (rq.a <= 0.0) continue;
+            const float4 zq = unpack_zn(zn.Load(int3(q, 0)));
+            if (zq.w < 0.5) continue;
+            const float wn = dot(oct_decode(zq.yz), n0);
+            if (wn <= 0.80) continue;
+            const float rq_rough = mat.Load(int3(q, 0)).g;
+            const float wr = exp2(-abs(rq_rough - r0) * 14.0);
+            const float wz = exp2(-abs(zq.x - z0.x) * inv_z * 1.44269504);
+            const float wl = exp2(-abs(lum(rq.rgb) - l0) / max(l_phi, 1e-3) * 1.44269504);
+            float wnn = wn * wn; wnn *= wnn; wnn *= wnn; wnn *= wnn; wnn *= wnn;
+            const float w = kw[abs(dx)] * kw[abs(dy)] * wz * wnn * wr * wl;
+            sum += rq.rgb * w;
+            wsum += w;
+        }
+    dst[px] = float4(sum / max(wsum, 1e-5), c.a);
 }

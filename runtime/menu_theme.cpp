@@ -60,6 +60,7 @@ Loaded &loaded(){static Loaded value;return value;}
 
 extern "C" { extern const unsigned char gdl_font_gothic[]; extern const unsigned gdl_font_gothic_size; }
 extern "C" { extern const unsigned char gdl_font_title[]; extern const unsigned gdl_font_title_size; }
+extern "C" { extern const unsigned char gdl_achievement_emblems[]; extern const unsigned gdl_achievement_emblems_size; }
 // The game's own 32-pixel bitmap lettering (FONT32) blurs when scaled to menu sizes on large screens; the menus use
 // New Rocker, a vector face in the same spirit (also the HD HUD's lettering). GDL_MENU_GAME_LETTERING=1 brings FONT32 back.
 bool game_lettering(){
@@ -74,6 +75,8 @@ struct AtlasState {
     std::array<ImFontAtlasRectId, size_t(Art::Count)> rects{};
     ImFontAtlasRectId logo_pixels = ImFontAtlasRectId_Invalid; // the logo repeated kLogoPixelScale times per pixel
     bool logo_hd = false;              // logo_pixels holds the HD HUD pack's 8x image (filtered) instead
+    ImFontAtlasRectId hud_font_rect = ImFontAtlasRectId_Invalid; // HD HUD 16 x 8 glyph atlas (a31e5e1ec700002b)
+    int hud_font_w = 0, hud_font_h = 0;
     uint64_t texture_revision = 0;     // textures::revision when registered (HD HUD switch or pack changed)
 };
 // The logo is also kept enlarged by whole pixels (nearest neighbour). Drawn at n <= kLogoPixelScale
@@ -168,9 +171,22 @@ struct Bank {
     }
 };
 
+constexpr int kEmblemTile = 256;
+constexpr int kEmblemGrid = 7;
+constexpr int kEmblemSide = kEmblemGrid * kEmblemTile;
+constexpr int kAchievementCount = 40;
+
 void load_from_disk(const std::string &path){
     auto &l=loaded();
     l.attempted=true;
+    auto &emblems = l.images[size_t(Art::AchievementEmblems)];
+    constexpr int width = kEmblemSide, height = kEmblemSide;
+    if (gdl_achievement_emblems_size == width * height * 4) {
+        emblems.w = width;
+        emblems.h = height;
+        emblems.pixels.resize(width * height);
+        std::memcpy(emblems.pixels.data(), gdl_achievement_emblems, gdl_achievement_emblems_size);
+    }
     if(const char *off=std::getenv("GDL_MENU_ART");off&&std::string(off)=="0"){l.status="Game art: off (GDL_MENU_ART=0); drawn theme";return;}
     if(path.empty())return;
     std::error_code ec;
@@ -203,7 +219,8 @@ void load_from_disk(const std::string &path){
             "Game art: not found in the disk image; drawn theme";
     }catch(const std::exception &e){
         l.status=std::string("Game art: could not read the disk image (")+e.what()+"); drawn theme";
-        for(auto &image:l.images)image=Rgba{};
+        // The achievement emblems are embedded in the executable, not read from the disk image: keep them.
+        for(size_t i=0;i<l.images.size();++i)if(i!=size_t(Art::AchievementEmblems))l.images[i]=Rgba{};
         l.title_alpha.clear();l.art=false;
     }
 }
@@ -267,11 +284,11 @@ const ImFontLoader &title_loader(){
 
 void register_logo(ImFontAtlas *atlas);
 void register_atlas(ImFontAtlas *atlas){
+    if(atlas->Locked)return;
     auto &s=atlas_state();
     s=AtlasState{};s.atlas=atlas;s.generation=ui::fonts_generation();
     s.rects.fill(ImFontAtlasRectId_Invalid);
     const auto &l=loaded();
-    if(atlas->Locked)return;
     // Title font: New Rocker (vector, sharp at any size) with Cinzel behind it for characters it lacks.
     if(!game_lettering()&&gdl_font_title_size) {
         ImFontConfig config;config.FontDataOwnedByAtlas=false;config.SizePixels=32;
@@ -323,8 +340,26 @@ void register_logo(ImFontAtlas *atlas){
     auto &s=atlas_state();
     const auto &l=loaded();
     if(s.logo_pixels!=ImFontAtlasRectId_Invalid&&!atlas->Locked)atlas->RemoveCustomRect(s.logo_pixels);
-    s.logo_pixels=ImFontAtlasRectId_Invalid;s.logo_hd=false;s.texture_revision=textures::revision.load();
+    if(s.hud_font_rect!=ImFontAtlasRectId_Invalid&&!atlas->Locked)atlas->RemoveCustomRect(s.hud_font_rect);
+    s.logo_pixels=ImFontAtlasRectId_Invalid;s.logo_hd=false;
+    s.hud_font_rect=ImFontAtlasRectId_Invalid;s.hud_font_w=0;s.hud_font_h=0;
+    s.texture_revision=textures::revision.load();
     if(atlas->Locked)return;
+    {
+        std::vector<uint8_t> rgba;uint32_t scale=4;
+        if(textures::replacement_key("a31e5e1ec700002b",128,64,rgba,true,&scale)&&scale>0) {
+            const int rw=int(128u*scale),rh=int(64u*scale);
+            ImFontAtlasRect out;
+            const ImFontAtlasRectId id=atlas->AddCustomRect(rw,rh,&out);
+            ImTextureData *texture=atlas->TexData;
+            if(id!=ImFontAtlasRectId_Invalid&&texture&&texture->Format==ImTextureFormat_RGBA32&&rgba.size()>=size_t(rw)*size_t(rh)*4u) {
+                for(int y=0;y<rh;++y)
+                    std::memcpy(texture->GetPixelsAt(out.x,out.y+y),&rgba[size_t(y)*size_t(rw)*4u],size_t(rw)*4u);
+                ImFontAtlasTextureBlockQueueUpload(atlas,texture,out.x,out.y,rw,rh);
+                s.hud_font_rect=id;s.hud_font_w=rw;s.hud_font_h=rh;
+            }
+        }
+    }
     if(const Rgba &logo=l.images[size_t(Art::Logo)];!logo.pixels.empty()) {
         // The HD HUD pack (hd_hud/, when enabled) may hold an 8x enhanced logo; otherwise whole-pixel enlargement.
         std::vector<uint8_t> hd;uint32_t scale=0;
@@ -419,6 +454,17 @@ ImFont *gothic_font(){
     if(s.gothic&&s.atlas==ImGui::GetIO().Fonts&&s.generation==ui::fonts_generation())return s.gothic;
     return title_font();
 }
+Image hud_font_atlas(){
+    Image result;
+    const auto &s=atlas_state();
+    if(!s.atlas||s.atlas!=ImGui::GetIO().Fonts||s.generation!=ui::fonts_generation()||s.hud_font_rect==ImFontAtlasRectId_Invalid)return result;
+    ImFontAtlasRect r;
+    if(!s.atlas->GetCustomRect(s.hud_font_rect,&r))return result;
+    result.texture=s.atlas->TexRef;
+    result.uv0=r.uv0;result.uv1=r.uv1;
+    result.width=float(s.hud_font_w);result.height=float(s.hud_font_h);result.valid=true;
+    return result;
+}
 ImFont *title_font(){
     const auto &s=atlas_state();
     if(s.title&&s.atlas==ImGui::GetIO().Fonts&&s.generation==ui::fonts_generation())return s.title;
@@ -427,6 +473,35 @@ ImFont *title_font(){
 const ui::Palette &palette(){return kPalette;}
 void apply(){
     ui::set_palette(&kPalette);ui::set_rounding(0.16f);ui::set_bevel(true);
+}
+
+void draw_achievement_emblem(ImDrawList *list, int id, int tier, bool unlocked, ImVec2 a, ImVec2 b, ImU32 tint) {
+    const int fallback = kAchievementCount + (unlocked ? 0 : 4) + std::clamp(tier, 0, 3);
+    const Image sheet = image(Art::AchievementEmblems);
+    if (sheet.valid) {
+        const int slot = id >= 1 && id <= kAchievementCount ? id - 1 : fallback;
+        const int x = slot % kEmblemGrid, y = slot / kEmblemGrid;
+        constexpr float step = 1.0f / kEmblemGrid;
+        draw_image(list, sheet, a, b, tint, ImVec2(x * step, y * step), ImVec2((x + 1) * step, (y + 1) * step));
+        return;
+    }
+
+    // An unavailable colour texture can still show the painted tier badge using ImGui's white pixel.
+    if (gdl_achievement_emblems_size != kEmblemSide * kEmblemSide * 4) return;
+    const int left = (fallback % kEmblemGrid) * kEmblemTile, top = (fallback / kEmblemGrid) * kEmblemTile;
+    constexpr int samples = 32, stride = kEmblemTile / samples;
+    const ImVec4 colour = ImGui::ColorConvertU32ToFloat4(tint);
+    const float dx = (b.x - a.x) / samples, dy = (b.y - a.y) / samples;
+    for (int y = 0; y < samples; ++y) {
+        for (int x = 0; x < samples; ++x) {
+            const int index = (top + y * stride + stride / 2) * kEmblemSide + left + x * stride + stride / 2;
+            const auto *pixel = gdl_achievement_emblems + 4 * index;
+            if (!pixel[3]) continue;
+            const ImU32 rgba = IM_COL32(int(pixel[0] * colour.x), int(pixel[1] * colour.y),
+                                        int(pixel[2] * colour.z), int(pixel[3] * colour.w));
+            list->AddRectFilled(ImVec2(a.x + x * dx, a.y + y * dy), ImVec2(a.x + (x + 1) * dx, a.y + (y + 1) * dy), rgba);
+        }
+    }
 }
 
 void draw_image(ImDrawList *list,const Image &image,ImVec2 a,ImVec2 b,ImU32 tint,ImVec2 s0,ImVec2 s1){

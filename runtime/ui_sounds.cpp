@@ -80,6 +80,15 @@ std::vector<float> synthesise_ui_sound(UiSound sound){
         stone_tap(mono,0,0.5f,140.0);bell(mono,0,329.63,0.6f,0.95,0.0,0.0);return to_stereo(mono,0.15f);
     case UiSound::Back:
         stone_tap(mono,0,0.6f,120.0);bell(mono,0,220.0,0.6f,0.55,0.6,0.015);return to_stereo(mono,0.11f);
+    case UiSound::Turbo1:   // turbo tier 1: one bright bell (A5) over a light tap
+        stone_tap(mono,0,0.35f,170.0);bell(mono,0,880.00,0.55f,0.7,0.0,0.0);return to_stereo(mono,0.13f);
+    case UiSound::Turbo2:   // tier 2: a rising pair (A5, C#6), the second stronger
+        stone_tap(mono,0,0.45f,150.0);bell(mono,0,880.00,0.45f,0.5,0.0,0.0);bell(mono,size_t(0.07*48000),1108.73,0.6f,0.8,0.0,0.0);
+        return to_stereo(mono,0.15f);
+    case UiSound::Turbo3:   // full: a heavy stone thump and a rising A major arpeggio ringing out (A4, E5, A5, C#6)
+        stone_tap(mono,0,1.0f,95.0);bell(mono,0,440.00,0.5f,1.0,0.2,0.0);bell(mono,size_t(0.06*48000),659.26,0.5f,0.95,0.0,0.0);
+        bell(mono,size_t(0.12*48000),880.00,0.55f,0.95,0.0,0.0);bell(mono,size_t(0.18*48000),1108.73,0.6f,1.0,0.0,0.0);
+        return to_stereo(mono,0.19f);
     default:{
         // A player joins: the bell at that player's note (D, E, G, A: one open chord together).
         static constexpr double note[4]={293.66,329.63,392.00,440.00};
@@ -90,10 +99,15 @@ std::vector<float> synthesise_ui_sound(UiSound sound){
     }
 }
 
-UiSounds::~UiSounds(){
-    for(auto *&s:streams_)if(s){SDL_DestroyAudioStream(static_cast<SDL_AudioStream*>(s));s=nullptr;}
-    if(device_)SDL_CloseAudioDevice(SDL_AudioDeviceID(device_));
+void UiSounds::close(){
+    const bool sdl_audio=(SDL_WasInit(SDL_INIT_AUDIO)&SDL_INIT_AUDIO)!=0;
+    for(auto *&s:streams_){
+        if(s){if(sdl_audio)SDL_DestroyAudioStream(static_cast<SDL_AudioStream*>(s));s=nullptr;}
+    }
+    if(device_){if(sdl_audio)SDL_CloseAudioDevice(SDL_AudioDeviceID(device_));device_=0;}
+    ok_=false;
 }
+UiSounds::~UiSounds(){ close(); }
 bool UiSounds::open(){
     if(tried_)return ok_;
     tried_=true;

@@ -10,7 +10,11 @@
 #include <cctype>
 #include <cstdio>
 #include <cstdlib>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <mutex>
+#include <thread>
 #include <unordered_map>
 #include <utility>
 #ifdef _WIN32
@@ -31,6 +35,25 @@ constexpr std::uint64_t kPeerTimeoutMs=8000;     // host drops a silent player
 constexpr std::uint64_t kHostTimeoutMs=15000;    // guest gives up on a silent host
 constexpr std::uint64_t kSyncTimeoutMs=60000;    // whole-party checkpoint transfer
 constexpr std::size_t kMaxOutbound=1024;
+// Late input (docs/multiplayer.md): the host waits this long past a tick's due time for a
+// guest's input (redundant copies recover a lost packet within one 33 ms frame), then plays
+// the tick with that guest's last pad so one bad link does not freeze the party; while it
+// stays late, every due tick is filled at once (no new grace each tick). A guest
+// filled more than kFillBudget ticks in kFillWindowMs is waited for again, so a guest that
+// has really fallen behind re-aligns instead of losing all its input.
+constexpr std::uint64_t kFillGraceMs=50,kFillWindowMs=5000,kLagNoticeMs=10000;
+constexpr std::size_t kFillBudget=30;
+constexpr std::uint64_t kOverrideHoldMs=5000; // guest: no delay lowering after an overridden input
+// Guest clock follow. Slack = how long an authoritative tick had been waiting when the game
+// took it. A stall longer than the pacing debt leaves the guest permanently further behind the
+// host (its inputs then arrive late for everyone), so the smallest slack of each window is
+// steered back to the target by nudging the game clock a little per tick.
+constexpr std::int64_t kSlackTargetUs=6000,kSlackDeadbandUs=3000,kSlackLowUs=1500;
+constexpr std::int64_t kCatchStepUs=1500,kSlipStepUs=2000,kNudgeLimitUs=20000;
+constexpr unsigned kSlackWindowTicks=20,kSlackLateTicks=3;
+std::int64_t steady_us() {
+    return std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
 
 std::string trimmed(std::string value) {
     while(!value.empty()&&std::isspace(static_cast<unsigned char>(value.front())))value.erase(value.begin());
@@ -134,6 +157,45 @@ struct MultiplayerService::Impl {
     std::uint64_t blocked_since=0;   // advance() has refused the next tick since this pump time
     bool stall_notified=false;
     std::unordered_map<std::string,bool> timed_out;
+    std::unordered_map<std::string,std::deque<std::uint64_t>> fills; // host: fill times per guest
+    std::unordered_map<std::string,std::uint64_t> lag_noticed;
+    std::uint64_t overrides_seen=0,override_hold_until=0,last_fill_ms=0;
+    bool woke=false;                 // input/ticks arrived during this pump
+    std::array<std::int64_t,64> tick_arrival_us{}; // guest: when each tick became playable
+    std::uint64_t stamped_until=0;
+    std::int64_t slack_min_us=-1,catch_budget_us=0;
+    unsigned slack_samples=0,slack_late=0;
+    std::atomic<std::int64_t> clock_nudge_us{0};
+    void stamp_arrivals() {
+        if(!runtime.active()||runtime.host())return;
+        const auto until=runtime.available_until();
+        if(until<=stamped_until)return;
+        const auto now=steady_us();
+        for(auto tick=std::max(stamped_until,until>tick_arrival_us.size()?until-tick_arrival_us.size():0);tick<until;++tick)
+            tick_arrival_us[tick%tick_arrival_us.size()]=now;
+        stamped_until=until;
+    }
+    void nudge(std::int64_t us) {
+        const auto next=std::clamp(clock_nudge_us.load(std::memory_order_relaxed)+us,-kNudgeLimitUs,kNudgeLimitUs);
+        clock_nudge_us.store(next,std::memory_order_relaxed); // only written under the service mutex
+    }
+    void note_guest_take(std::uint64_t tick) {
+        stamp_arrivals();
+        if(tick>=stamped_until||tick+tick_arrival_us.size()<stamped_until)return;
+        if(catch_budget_us>0) {   // still closing the last measured gap: measure again afterwards
+            const auto step=std::min(catch_budget_us,kCatchStepUs);
+            catch_budget_us-=step;nudge(step);
+            slack_min_us=-1;slack_samples=slack_late=0;return;
+        }
+        const auto slack=std::max<std::int64_t>(0,steady_us()-tick_arrival_us[tick%tick_arrival_us.size()]);
+        if(slack_min_us<0||slack<slack_min_us)slack_min_us=slack;
+        if(slack<=kSlackLowUs)++slack_late;
+        if(++slack_samples<kSlackWindowTicks)return;
+        if(slack_min_us>kSlackTargetUs+kSlackDeadbandUs)catch_budget_us=slack_min_us-kSlackTargetUs;
+        else if(slack_late>=kSlackLateTicks)nudge(-kSlipStepUs); // ticks keep arriving after they are due
+        slack_min_us=-1;slack_samples=slack_late=0;
+    }
+    std::function<void()> wake;
     int lan_port=-1;                 // tests only: -1 = default discovery port, 0 = any free port
 
     struct RosterEntry {std::string id,name;unsigned player=0;bool local=false,owner=false;};
@@ -164,12 +226,13 @@ struct MultiplayerService::Impl {
     // host. Each probe already includes one UI frame of handling on both ends, the
     // same path an input and its authoritative tick take.
     std::uint64_t wanted_input_delay() const {
-        if(hosting_unlocked())return kMinInputDelayTicks;
+        if(hosting_unlocked())return kMinInputDelayTicks; // the host's own input needs no round trip
         const auto found=links.find(host_peer_id());
-        if(found==links.end()||found->second.srtt<0)return kMinInputDelayTicks;
-        const double budget_ms=found->second.srtt+2*found->second.rttvar+8.0;
+        if(found==links.end()||found->second.srtt<0)return kDefaultInputDelayTicks;
+        // Round trip + jitter + the slack the clock follow keeps (kSlackTargetUs + deadband).
+        const double budget_ms=found->second.srtt+2*found->second.rttvar+12.0;
         const auto ticks=std::uint64_t(budget_ms*kTicksPerSecond/1000.0)+1;
-        return std::clamp<std::uint64_t>(ticks,kMinInputDelayTicks,kMaxInputDelayTicks);
+        return std::clamp<std::uint64_t>(ticks,1,kMaxInputDelayTicks);
     }
     void record_rtt(const std::string& peer,std::uint64_t sent,std::uint64_t now) {
         if(sent>now||now-sent>10000)return;
@@ -222,17 +285,27 @@ struct MultiplayerService::Impl {
     void adapt_input_delay(std::uint64_t now) {
         if(!runtime.active()||runtime.host())return;
         const auto wanted=wanted_input_delay(),current=runtime.input_delay();
+        // The host had to fill this PC's input (it arrived too late): one more tick of delay
+        // now, whatever the probes say, and no lowering for a while.
+        if(const auto overrides=runtime.local_overrides();overrides>overrides_seen) {
+            overrides_seen=overrides;override_hold_until=now+kOverrideHoldMs;
+            if(current<kMaxInputDelayTicks)runtime.set_input_delay(current+1);
+            delay_lower_since=0;delay_changed_ms=now;return;
+        }
+        if(wanted<current&&now<override_hold_until){delay_lower_since=0;return;}
         if(wanted>current) {
             runtime.set_input_delay(wanted);delay_lower_since=0;delay_changed_ms=now;
         } else if(wanted<current) {
             if(!delay_lower_since)delay_lower_since=now;
-            else if(now-delay_lower_since>=3000&&now-delay_changed_ms>=1000) {
+            else if(now-delay_lower_since>=3000&&now-delay_changed_ms>=1000&&catch_budget_us==0) {
                 runtime.set_input_delay(current-1);delay_changed_ms=now;
             }
         } else delay_lower_since=0;
     }
     void reset_session_tracking() {
         blocked_since=0;stall_notified=false;delay_lower_since=delay_changed_ms=0;timed_out.clear();
+        fills.clear();overrides_seen=0;override_hold_until=0;
+        stamped_until=0;slack_min_us=-1;catch_budget_us=0;slack_samples=slack_late=0;clock_nudge_us.store(0,std::memory_order_relaxed);
     }
     void mark_links_alive(std::uint64_t now) {
         for(const auto& m:roster_entries())if(!m.local)links[m.id].last_heard=now;
@@ -242,7 +315,8 @@ struct MultiplayerService::Impl {
     void service_watchdogs(std::uint64_t now) {
         if(!launched_||!runtime.active())return;
         if(syncing)return;
-        if(blocked_since&&!stall_notified&&now-blocked_since>=kStallNoticeMs) {
+        // Filling a late guest keeps the game moving: that is lag, not a stall.
+        if(blocked_since&&!stall_notified&&now-blocked_since>=kStallNoticeMs&&(!last_fill_ms||now-last_fill_ms>=500)) {
             std::string names;
             for(const auto& id:runtime.waiting_on())names+=(names.empty()?"":", ")+member_name(id);
             if(!names.empty()){notify("Waiting for "+names+"...",Kind::Warning);stall_notified=true;}
@@ -390,6 +464,47 @@ struct MultiplayerService::Impl {
 #endif
     }
 
+    void pump_now(std::uint64_t now_ms) {
+        last_pump_ms=now_ms;
+        if(transport==Transport::Lan) {
+            lan.tick(now_ms);
+            if(!syncing)status=lan.status();
+            // The host left or timed out: a guest cannot continue without it.
+            if((launched_||runtime.active()||launch_waiting_)&&lan.room_id().empty()) {
+                const auto reason=lan.status();
+                end_session(reason.empty()?"The host ended the session":reason);
+                notify("The host ended the session",Kind::Warning);
+            }
+            flush_outbound();
+            for(const auto& packet:lan.take_packets())
+                accept_packet(packet.from,packet.bytes);
+            sync_pump(now_ms);
+        }
+#ifdef GDL_HAS_EOS
+        if(transport==Transport::Eos&&eos) {
+            eos->tick(now_ms);
+            eos->set_in_game(launched_||syncing);
+            sync_pump(now_ms);
+            if(!syncing)status=eos->status();
+            flush_outbound();
+            for(const auto& packet:eos->take_packets())
+                accept_packet(packet.from,packet.bytes);
+        }
+#endif
+        service_presence(now_ms);
+        service_links(now_ms);
+        adapt_input_delay(now_ms);
+        service_watchdogs(now_ms);
+        observe_membership(now_ms);
+        queue_outbound();
+        flush_outbound();
+    }
+
+    // Service thread (start_network_thread): transports every ~2 ms.
+    std::thread net_thread;
+    std::atomic<bool> net_stop{false},net_running{false};
+    std::function<std::uint64_t()> net_clock;
+
     bool ensure_lan() {
         if(lan_open)return true;
         std::string detail;
@@ -467,7 +582,7 @@ struct MultiplayerService::Impl {
         std::string detail;
         const bool ok=hosting_unlocked()
             ?runtime.begin_host(roster,local_player_unlocked(),kMinInputDelayTicks,&detail)
-            :runtime.begin_client(roster,local_player_unlocked(),wanted_input_delay(),&detail);
+            :runtime.begin_client(roster,local_player_unlocked(),std::max(wanted_input_delay(),kDefaultInputDelayTicks),&detail);
         if(!ok) {
             error=detail;status=detail;return false;
         }
@@ -476,6 +591,31 @@ struct MultiplayerService::Impl {
         error.clear();return true;
     }
 
+    // Host: may the tick go ahead without the players still missing?
+    bool may_fill(std::uint64_t now) {
+        if(!runtime.active()||!runtime.host()||syncing||!blocked_since||now<blocked_since+kFillGraceMs)return false;
+        const auto missing=runtime.waiting_on();
+        if(missing.empty())return false;
+        for(const auto& id:missing) {
+            auto& times=fills[id];
+            while(!times.empty()&&now-times.front()>kFillWindowMs)times.pop_front();
+            if(times.size()>=kFillBudget)return false;
+        }
+        return true;
+    }
+    void record_fills(std::uint16_t filled,std::uint64_t now) {
+        for(unsigned player=0;player<kPlayers;++player) {
+            if(!(filled&(1u<<player)))continue;
+            const auto id=runtime.peer_for_player(player);
+            if(id.empty())continue;
+            fills[id].push_back(now);last_fill_ms=std::max<std::uint64_t>(1,now);
+            auto& noticed=lag_noticed[id];
+            if(!noticed||now-noticed>=kLagNoticeMs) {
+                noticed=now;
+                notify(member_name(id)+"'s connection is lagging",Kind::Warning,member_name(id),member_slot(id));
+            }
+        }
+    }
     void queue_outbound() {
         auto packets=runtime.take_outbound();
         outbound.insert(outbound.end(),std::make_move_iterator(packets.begin()),
@@ -510,7 +650,8 @@ struct MultiplayerService::Impl {
     void accept_packet(const std::string& peer,const std::vector<std::uint8_t>& bytes) {
         links[peer].last_heard=last_pump_ms;
         if(const auto decoded=decode_sync(bytes)) {
-            if(decoded->kind==SyncMessage::Ping)send_probe(peer,true,decoded->hash);
+            if(decoded->kind==SyncMessage::Input)woke=true;
+        if(decoded->kind==SyncMessage::Ping)send_probe(peer,true,decoded->hash);
             else if(decoded->kind==SyncMessage::Pong)record_rtt(peer,decoded->hash,last_pump_ms);
             else sync_packet(peer,*decoded,last_pump_ms);
             return;
@@ -530,7 +671,8 @@ struct MultiplayerService::Impl {
             return;
         }
         if(starts_with_control(bytes,kStartBeginPacket)) {
-            if(!hosting_unlocked()&&initialize_runtime()) {
+            // Only the room's owner starts the party: another guest's packet must not launch this PC.
+            if(!hosting_unlocked()&&peer==host_peer_id()&&initialize_runtime()) {
                 // The party's seat table (docs/save_game.md): every hero, before anyone presses Start.
                 const std::vector<std::uint8_t> table(bytes.begin()+std::ptrdiff_t(kStartBeginPacket.size()),bytes.end());
                 if(!table.empty()&&seat_sink)seat_sink(table);
@@ -571,7 +713,7 @@ struct MultiplayerService::Impl {
         launched_=true;launch_waiting_=false;launch_request_=true;
         lan_start_announced_=true;
         // LAN start barrier: epoch 0 is the running epoch; later joins rebase from it.
-        sync_authority=owner_id();applied_roster_key=roster_key();applied_members.clear();
+        sync_authority=owner_id();applied_roster_key=roster_key();applied_members.clear();sync_settled_ms=last_pump_ms;
         for(const auto& m:roster_entries())applied_members.emplace(m.id,m.player);
         status="Multiplayer session started";
     }
@@ -598,7 +740,10 @@ struct MultiplayerService::Impl {
 MultiplayerService::MultiplayerService(std::string build_id):impl_(std::make_unique<Impl>()) {
     impl_->build_id=std::move(build_id);
 }
-MultiplayerService::~MultiplayerService()=default;
+MultiplayerService::~MultiplayerService() {
+    impl_->net_stop.store(true,std::memory_order_release);
+    if(impl_->net_thread.joinable())impl_->net_thread.join();
+}
 
 void MultiplayerService::set_local_hero(std::vector<std::uint8_t> hero) {
     std::lock_guard lock(impl_->mutex);
@@ -763,14 +908,19 @@ bool MultiplayerService::join_endpoint(const std::string& endpoint) {
 
 bool MultiplayerService::launch() {
     std::lock_guard lock(impl_->mutex);
-    if(!impl_->hosting_unlocked()||impl_->launched_||impl_->launch_waiting_)return false;
+    if(!impl_->hosting_unlocked()||impl_->launched_||impl_->launch_waiting_||impl_->syncing)return false;
+    // Every start goes through one checkpoint from the host, LAN as well as Internet: PCs that
+    // sat on the title for different times hold different machine states (attract timers,
+    // random seed), and lockstep from different states shows each player a different game.
+    if(impl_->transport==Impl::Transport::Lan&&!impl_->lan.start())return false; // in-game flag for LAN browsers
+    if(impl_->transport==Impl::Transport::Lan
 #ifdef GDL_HAS_EOS
-    if(impl_->transport==Impl::Transport::Eos&&impl_->eos) {
-        if(impl_->syncing)return false;
+       ||(impl_->transport==Impl::Transport::Eos&&impl_->eos)
+#endif
+      ) {
         impl_->sync_begin(impl_->last_pump_ms);
         return true;
     }
-#endif
     impl_->ready_peers.clear();impl_->launch_waiting_=true;
     // A failed start must not leave launch_waiting_ set: launch() would refuse every retry.
     if(impl_->transport==Impl::Transport::Lan&&!impl_->lan.start()){impl_->launch_waiting_=false;return false;}
@@ -814,42 +964,55 @@ void MultiplayerService::close() {
 }
 
 void MultiplayerService::pump(std::uint64_t now_ms) {
-    std::lock_guard lock(impl_->mutex);
-    impl_->last_pump_ms=now_ms;
-    if(impl_->transport==Impl::Transport::Lan) {
-        impl_->lan.tick(now_ms);
-        if(!impl_->syncing)impl_->status=impl_->lan.status();
-        // The host left or timed out: a guest cannot continue without it.
-        if((impl_->launched_||impl_->runtime.active()||impl_->launch_waiting_)&&impl_->lan.room_id().empty()) {
-            const auto reason=impl_->lan.status();
-            impl_->end_session(reason.empty()?"The host ended the session":reason);
-            impl_->notify("The host ended the session",Impl::Kind::Warning);
-        }
-        if(!impl_->hosting_unlocked()&&impl_->lan.started()&&!impl_->lan_start_announced_)
-            impl_->send_ready();
-        impl_->flush_outbound();
-        for(const auto& packet:impl_->lan.take_packets())
-            impl_->accept_packet(packet.from,packet.bytes);
-        impl_->sync_pump(now_ms);
+    if(impl_->net_running.load(std::memory_order_acquire))return; // the service thread pumps
+    std::function<void()> wake;
+    {
+        std::lock_guard lock(impl_->mutex);
+        impl_->pump_now(now_ms);impl_->stamp_arrivals();
+        if(std::exchange(impl_->woke,false))wake=impl_->wake;
     }
-#ifdef GDL_HAS_EOS
-    if(impl_->transport==Impl::Transport::Eos&&impl_->eos) {
-        impl_->eos->tick(now_ms);
-        impl_->eos->set_in_game(impl_->launched_||impl_->syncing);
-        impl_->sync_pump(now_ms);
-        if(!impl_->syncing)impl_->status=impl_->eos->status();
-        impl_->flush_outbound();
-        for(const auto& packet:impl_->eos->take_packets())
-            impl_->accept_packet(packet.from,packet.bytes);
-    }
+    if(wake)wake();
+}
+
+void MultiplayerService::start_network_thread(std::function<std::uint64_t()> clock_ms) {
+    if(!clock_ms||impl_->net_running.exchange(true))return;
+    impl_->net_clock=std::move(clock_ms);
+    impl_->net_thread=std::thread([impl=impl_.get()]{
+#ifdef _WIN32
+        // A high-resolution waitable timer: sleep_for(1 ms) can wake only every 15.6 ms.
+        HANDLE timer=CreateWaitableTimerExW(nullptr,nullptr,0x00000002u/*HIGH_RESOLUTION*/,TIMER_ALL_ACCESS);
+        SetThreadPriority(GetCurrentThread(),THREAD_PRIORITY_ABOVE_NORMAL);
 #endif
-    impl_->service_presence(now_ms);
-    impl_->service_links(now_ms);
-    impl_->adapt_input_delay(now_ms);
-    impl_->service_watchdogs(now_ms);
-    impl_->observe_membership(now_ms);
-    impl_->queue_outbound();
-    impl_->flush_outbound();
+        while(!impl->net_stop.load(std::memory_order_acquire)) {
+            std::function<void()> wake;
+            bool idle=true,playing=false;
+            {
+                std::lock_guard lock(impl->mutex);
+                impl->pump_now(impl->net_clock());impl->stamp_arrivals();
+                if(std::exchange(impl->woke,false))wake=impl->wake;
+                idle=impl->transport==Impl::Transport::None||impl->transport_room().empty();
+                playing=impl->runtime.active();
+            }
+            if(wake)wake();
+            // In a game every millisecond here is input latency on both hops: 1 ms.
+            const auto pause=std::chrono::milliseconds(idle?16:playing?1:2);
+#ifdef _WIN32
+            if(timer) {
+                LARGE_INTEGER due;due.QuadPart=-std::chrono::duration_cast<std::chrono::nanoseconds>(pause).count()/100;
+                if(SetWaitableTimer(timer,&due,0,nullptr,nullptr,FALSE)){WaitForSingleObject(timer,INFINITE);continue;}
+            }
+#endif
+            std::this_thread::sleep_for(pause);
+        }
+#ifdef _WIN32
+        if(timer)CloseHandle(timer);
+#endif
+    });
+}
+
+void MultiplayerService::set_network_wake(std::function<void()> wake) {
+    std::lock_guard lock(impl_->mutex);
+    impl_->wake=std::move(wake);
 }
 
 std::vector<MultiplayerNotification> MultiplayerService::take_notifications() {
@@ -975,11 +1138,16 @@ std::optional<TickInputs> MultiplayerService::advance(std::uint64_t tick,const P
     std::lock_guard lock(impl_->mutex);
     const bool due=impl_->runtime.active()&&tick==impl_->runtime.next_tick();
     auto result=impl_->runtime.advance(tick,local_pad);
+    if(!result&&due&&impl_->may_fill(impl_->last_pump_ms)) {
+        result=impl_->runtime.advance(tick,local_pad,true);
+        if(result)impl_->record_fills(impl_->runtime.last_filled(),impl_->last_pump_ms);
+    }
     // Send this tick's input (guest) or authoritative tick (host) now, not at the next
     // UI pump: waiting for the pump added up to two frames per network hop.
     impl_->queue_outbound();
     impl_->flush_outbound();
-    if(result) {
+    if(result&&!impl_->runtime.host())impl_->note_guest_take(tick);
+    if(result&&!impl_->runtime.last_filled()) {
         if(impl_->stall_notified)impl_->notify("Connection recovered",Impl::Kind::Recovered);
         impl_->blocked_since=0;impl_->stall_notified=false;
     } else if(due&&!impl_->blocked_since)impl_->blocked_since=std::max<std::uint64_t>(1,impl_->last_pump_ms);
@@ -1000,6 +1168,10 @@ MultiplayerPresence MultiplayerService::presence() const {
 void MultiplayerService::set_lan_port(std::uint16_t port) {
     std::lock_guard lock(impl_->mutex);
     impl_->lan_port=port;
+}
+
+std::int64_t MultiplayerService::take_clock_nudge_us() {
+    return impl_->clock_nudge_us.exchange(0,std::memory_order_relaxed);
 }
 
 std::string MultiplayerService::last_error() const {

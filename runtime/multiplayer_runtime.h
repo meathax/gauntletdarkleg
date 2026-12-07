@@ -3,6 +3,7 @@
 #include "network_session.h"
 
 #include <cstdint>
+#include <deque>
 #include <memory>
 #include <optional>
 #include <string>
@@ -60,7 +61,17 @@ public:
 
     // Repeated calls with the same tick are idempotent. The returned pads are
     // the only inputs that may enter the guest for that tick.
-    std::optional<TickInputs> advance(std::uint64_t tick,const PadState& local_pad);
+    // fill (host only): produce the tick without the guests still missing, repeating their
+    // last pads (last_filled() names them). Used after a grace period, so one bad link
+    // does not freeze the party.
+    std::optional<TickInputs> advance(std::uint64_t tick,const PadState& local_pad,bool fill=false);
+    std::uint16_t last_filled() const noexcept {return last_filled_;}
+    // Client: every tick below this has arrived from the host without a gap.
+    std::uint64_t available_until() const {return session_&&!host()?session_->available_until():0;}
+    // Client: ticks the host filled for this PC because its input came too late.
+    std::uint64_t local_overrides() const noexcept {return session_?session_->local_overrides():0;}
+    // Peer ids by player slot (host: the guests to fill / name).
+    std::string peer_for_player(unsigned player) const;
     bool receive(const std::string& peer,const std::vector<std::uint8_t>& bytes);
     bool disconnect(const std::string& peer);
     std::vector<MultiplayerPacket> take_outbound();
@@ -75,6 +86,12 @@ private:
     std::string host_peer_;
     std::uint64_t next_tick_=0;
     std::optional<PlayerInputFrame> last_local_;
+    std::uint16_t last_filled_=0;
+    // Loss recovery: every packet the session sends reliably is repeated in an unreliable
+    // batch with the ones before it (kRedundantFrames), so a lost datagram costs one frame
+    // interval instead of a retransmit (EOS reliable-ordered stalls every later packet).
+    static constexpr std::size_t kRedundantFrames=8;
+    std::deque<std::vector<std::uint8_t>> recent_;
     std::string last_error_;
 };
 

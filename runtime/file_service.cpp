@@ -156,12 +156,13 @@ extern "C" int gdl_file_read_async(const char* directory, const char* name,
                                   void* destination,
                                   gdl_file_read_completion completion,
                                   void* opaque) {
+    // last_error is guarded by service_mutex, so every failed() call below runs under it.
+    std::lock_guard<std::mutex> lock(service_mutex);
     if (!completion || !destination) {
         failed("invalid asynchronous file read");
         return 0;
     }
     try {
-        std::lock_guard<std::mutex> lock(service_mutex);
         if (!disk || !owner || !owner->attached()) {
             failed("native file service is not attached");
             return 0;

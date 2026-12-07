@@ -95,8 +95,8 @@ inline double changed_share(const Image &a,const Image &b,int threshold=12) {
 
 namespace detail {
 inline uint32_t crc32(const unsigned char *p,size_t n,uint32_t c=0xFFFFFFFFu) {
-    static uint32_t table[256];static bool ready=false;
-    if(!ready){for(uint32_t i=0;i<256;++i){uint32_t v=i;for(int k=0;k<8;++k)v=(v&1)?0xEDB88320u^(v>>1):v>>1;table[i]=v;}ready=true;}
+    // Built once, thread-safely (a plain static flag raced when two threads wrote a PNG at the same time).
+    static const std::vector<uint32_t> table=[]{std::vector<uint32_t> t(256);for(uint32_t i=0;i<256;++i){uint32_t v=i;for(int k=0;k<8;++k)v=(v&1)?0xEDB88320u^(v>>1):v>>1;t[i]=v;}return t;}();
     for(size_t i=0;i<n;++i)c=table[(c^p[i])&255]^(c>>8);
     return c;
 }

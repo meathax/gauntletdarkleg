@@ -162,28 +162,46 @@ inline void province(Ctx& c) {
         }
     }
 
-    // ---- graveyard: ground mist pooling between the stones (in front of the willow cards) and a low front bank
+    // ---- warm sunset dusk clouds drifting behind the windmills
+    for (int i = 0; i < 10; ++i) {
+        const float span = 34.0f;
+        const float x = -17.0f + std::fmod(rnd(c.seed + 85, i) * span + t * (0.10f + 0.07f * rnd(c.seed + 86, i)) + span * 5.0f, span);
+        const float edge = smooth01(-17.0f, -11.5f, x) * (1.0f - smooth01(11.5f, 17.0f, x));
+        const float y = 3.2f + rnd(c.seed + 87, i) * 5.2f;
+        const float z = 3.0f + rnd(c.seed + 88, i) * 1.8f;
+        const float warm = 0.55f + 0.45f * std::max(0.0f, 1.0f - std::fabs(x - 6.0f) / 14.0f);
+        c.vol_cloud(kSkyAlpha, x, y, z, 3.6f + 2.6f * rnd(c.seed + 89, i), 1.05f + 0.55f * rnd(c.seed + 90, i),
+                    0.52f + 0.40f * warm, 0.26f + 0.28f * warm, 0.34f + 0.10f * warm, 0.36f * edge * front,
+                    0.04f * std::sin(i * 1.5f), static_cast<uint32_t>(180 + i * 11));
+    }
+
+    // ---- graveyard & dusk valley living mist: curling twilight fog among the stones and over the fields
     {
-        for (int i = 0; i < 18; ++i) {
-            const float span = 8.5f;
-            const float x = -12.0f + std::fmod(rnd(c.seed + 20, i) * span + t * (0.12f + 0.08f * rnd(c.seed + 21, i)) + span * 9.0f, span);
-            const float edge = smooth01(-12.0f, -10.5f, x) * (1.0f - smooth01(-5.0f, -3.5f, x));
-            const float z = -10.2f + rnd(c.seed + 22, i) * 2.0f;
-            const float y = -4.35f + 0.35f * rnd(c.seed + 23, i) + 0.1f * std::sin(t * 0.4f + i);
-            const float breathe = 0.65f + 0.35f * std::sin(t * 0.3f + i * 1.9f);
-            c.sprite(kSolidAlpha, x, y, z, 1.6f + rnd(c.seed + 24, i) * 1.6f, 0.40f + rnd(c.seed + 25, i) * 0.25f, 0.72f, 0.62f, 0.58f, 0.30f * edge * breathe);
+        for (int i = 0; i < 20; ++i) {
+            const float span = 9.0f;
+            const float x = -12.2f + std::fmod(rnd(c.seed + 20, i) * span + t * (0.11f + 0.07f * rnd(c.seed + 21, i)) + span * 9.0f, span);
+            const float edge = smooth01(-12.2f, -10.5f, x) * (1.0f - smooth01(-4.8f, -3.2f, x));
+            const float z = -10.2f + rnd(c.seed + 22, i) * 2.2f;
+            const float y = -4.25f + 0.45f * rnd(c.seed + 23, i) + 0.12f * std::sin(t * 0.4f + i);
+            const float breathe = 0.68f + 0.32f * std::sin(t * 0.3f + i * 1.9f);
+            c.mist(kFogAlpha, x, y, z, 1.9f + rnd(c.seed + 24, i) * 1.8f, 0.55f + rnd(c.seed + 25, i) * 0.32f,
+                   0.68f, 0.64f, 0.66f, 0.44f * edge * breathe, 0.04f * std::sin(i), static_cast<uint32_t>(10 + i * 7));
         }
-        for (int i = 0; i < 16; ++i) {   // dusk haze lying over the field in front of the fence
+        for (int i = 0; i < 18; ++i) {   // gentle golden-rose dusk mist lying over the fields in front of the fence
             const float span = 30.0f;
-            const float x = -17.0f + std::fmod(rnd(c.seed + 26, i) * span + t * 0.15f + span * 5.0f, span);
+            const float x = -17.0f + std::fmod(rnd(c.seed + 26, i) * span + t * 0.13f + span * 5.0f, span);
             const float edge = smooth01(-17.0f, -12.0f, x) * (1.0f - smooth01(8.0f, 13.0f, x));
-            c.sprite(kSolidAlpha, x, -5.6f + 0.6f * rnd(c.seed + 27, i), -24.5f + 1.8f * rnd(c.seed + 28, i), 4.0f + 3.0f * rnd(c.seed + 29, i), 0.8f,
-                     0.70f, 0.42f, 0.24f, 0.12f * front * edge * (0.7f + 0.3f * std::sin(t * 0.2f + i)));
+            c.mist(kFogAlpha, x, -5.0f + 0.95f * rnd(c.seed + 27, i), -24.5f + 2.0f * rnd(c.seed + 28, i),
+                   4.6f + 3.4f * rnd(c.seed + 29, i), 1.15f + 0.40f * rnd(c.seed + 27, i),
+                   0.80f, 0.50f, 0.34f, 0.34f * front * edge * (0.7f + 0.3f * std::sin(t * 0.2f + i)),
+                   0.03f * std::sin(i), static_cast<uint32_t>(80 + i * 9));
         }
         // smoky rose-amber dusk banks over the far-left fields, beyond the dark thicket
         for (int i = 0; i < 7; ++i) {
             const float x = -17.0f + 1.9f * i + 0.8f * std::sin(t * 0.11f + i * 1.3f);
-            c.sprite(kFogAlpha, x, -5.0f + 0.5f * (i % 2), -28.5f + 1.2f * std::sin(i * 1.7f), 3.4f, 1.0f, 0.58f, 0.34f, 0.26f, 0.16f * front * (0.75f + 0.25f * std::sin(t * 0.23f + i)));
+            c.mist(kFogAlpha, x, -4.9f + 0.5f * (i % 2), -28.5f + 1.2f * std::sin(i * 1.7f), 3.8f, 1.2f,
+                   0.62f, 0.38f, 0.30f, 0.30f * front * (0.75f + 0.25f * std::sin(t * 0.23f + i)),
+                   0.0f, static_cast<uint32_t>(140 + i * 13));
         }
         // dark warm veil at the foot of the hill (closes the black gaps to the neighbouring dioramas). The flat near
         // ground lies across the ring centre, where build() drops every primitive (rune wheel), and in front of anything

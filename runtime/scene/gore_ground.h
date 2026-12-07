@@ -108,8 +108,9 @@ private:
         to_[0] = x; to_[1] = top - kGroundSearch; to_[2] = z;
         // CollTrace finds nothing for a segment before the grid origin and clamps one past its far side.
         if (x >= org_u_ && z >= org_v_) {
-            const int col = std::min(static_cast<int>((x - org_u_) * inv_), cols_ - 1);
-            const int row = std::min(static_cast<int>((z - org_v_) * inv_), nrows_ - 1);
+            // clamp in float first: a far-away finite point must not overflow the float->int conversion
+            const int col = static_cast<int>(std::min((x - org_u_) * inv_, static_cast<float>(cols_ - 1)));
+            const int row = static_cast<int>(std::min((z - org_v_) * inv_, static_cast<float>(nrows_ - 1)));
             const uint32_t rec = rows_ + static_cast<uint32_t>(row) * 8u;
             if (ram_.ok(rec, 8)) {
                 const int first = ram_.u16(rec), last = ram_.u16(rec + 2u);

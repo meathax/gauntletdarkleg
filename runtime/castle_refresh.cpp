@@ -108,12 +108,23 @@ int spawn_self(const std::vector<std::string>& args,bool wait,unsigned timeout_m
 int castle_refresh_spawn(const std::vector<std::string>& args,bool wait,unsigned timeout_ms,unsigned long *child) {
     // This program, without a window: it boots unseen to the castle, writes the checkpoint for the current
     // saves, and exits without writing saves. args empty: this process's own command line.
+    // Only the child gets the two switches: this process (a running player) must keep its own environment,
+    // otherwise GDL_NO_MESSAGE_BOX would stay set here and silence its later error boxes.
+    static const char *const names[2]={"GDL_PREPARE_CASTLE_CACHE","GDL_NO_MESSAGE_BOX"};
+    static const char *const values[2]={"background","1"};
+    std::pair<bool,std::string> saved[2];
+    for(int i=0;i<2;++i){const char* old=std::getenv(names[i]);saved[i]={old!=nullptr,old?old:""};}
+    const auto set_env=[](const char* name,const char* value,bool present)->bool {
 #ifdef _WIN32
-    if(_putenv_s("GDL_PREPARE_CASTLE_CACHE","background")||_putenv_s("GDL_NO_MESSAGE_BOX","1"))return -1;
+        return _putenv_s(name,present?value:"")==0;
 #else
-    setenv("GDL_PREPARE_CASTLE_CACHE","background",1);setenv("GDL_NO_MESSAGE_BOX","1",1);
+        return (present?setenv(name,value,1):unsetenv(name))==0;
 #endif
-    return spawn_self(args,wait,timeout_ms,child);
+    };
+    int r=-1;
+    if(set_env(names[0],values[0],true)&&set_env(names[1],values[1],true))r=spawn_self(args,wait,timeout_ms,child);
+    for(int i=0;i<2;++i)set_env(names[i],saved[i].second.c_str(),saved[i].first);
+    return r;
 }
 int background_spawn(const std::vector<std::string>& args,const std::vector<std::pair<std::string,std::string>>& env,
                      bool wait,unsigned timeout_ms,unsigned long *child) {

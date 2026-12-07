@@ -34,12 +34,14 @@
     void fluid_frame_begin(const GuestRam& ram, const SceneFrame& f, const ViewState& v, int realm) {
         const FrameState& st = f.state;
         fl_box_n = 0;
+        wa_box_n = 0;
         ice_pending.clear();
         ocean_pending.clear();
         ocean_bed_ready = false;
         fluid_realm = realm;
-        if (!water_level) return;
+        if (!water_level && !living_fog_level()) return;
         ++fluid_frame_no;
+        if (!water_level) { fluid_build_boxes(ram, f, v); return; }
         const double now = st.game_time;
         if (uv_prev_time >= 0.0 && now < uv_prev_time - 1.0) { fluid_sticky.clear(); fluid_lava_mesh.clear(); lava_bounds_cache.clear(); }   // a new scene: forget what was learnt
         if (uv_prev_time >= 0.0 && now > uv_prev_time + 1e-4 && now < uv_prev_time + 0.5) {
@@ -184,6 +186,22 @@
     struct FlBox { float lo[3], hi[3]; };
     FlBox fl_boxes[16];
     unsigned fl_box_n = 0;
+    FlBox wa_boxes[8];
+    unsigned wa_box_n = 0;
+    std::unordered_map<uint32_t, uint32_t> water_checked;
+    bool fluid_tid_water(const GuestRam& ram, uint32_t tid) {
+        if (tid == kNoTexture || fluid_realm == 9) return false;
+        auto st = fluid_sticky.find(tid);
+        if (st != fluid_sticky.end()) return st->second == 3;
+        if (fluid_named_water(ram, tid)) { fluid_sticky[tid] = 3; return true; }
+        auto ck = water_checked.find(tid);
+        if (ck != water_checked.end() && fluid_frame_no - ck->second < 90) return false;
+        const Tex t = texture(ram, tid);
+        if (!t.valid) return false;
+        water_checked[tid] = fluid_frame_no;
+        if ((t.mat_srv && t.mat.profile == 16) || fluid_hash::is_water(t.content_hash)) { fluid_sticky[tid] = 3; return true; }
+        return false;
+    }
     std::unordered_map<uint64_t, std::array<float, 6>> lava_bounds_cache;     // unused since pass 2, kept for flush on a new scene
     std::unordered_map<const Mesh*, std::vector<uint32_t>> fluid_lava_mesh;     // distinct texture ids of a mesh
     std::unordered_map<uint32_t, uint32_t> lava_checked;                        // texture id -> frame of the last negative check
@@ -201,9 +219,11 @@
         return false;
     }
     void fluid_build_boxes(const GuestRam& ram, const SceneFrame& f, const ViewState& v) {
-        if (!water_on || water_level < 2) return;
+        const bool want_boxes = (water_on && water_level >= 2);
+        const bool want_water_fog = living_fog_level() > 0;
+        if (!want_boxes && !want_water_fog) return;
         struct Cell { float lo[3], hi[3]; };
-        std::unordered_map<uint64_t, Cell> cells;
+        std::unordered_map<uint64_t, Cell> cells, wcells;
         for (auto index : f.draw_order) {
             const SceneObject& o = f.objects[index];
             const Mesh* mesh = geo.get(ram, o);
@@ -215,45 +235,68 @@
                 for (const MeshTri& t : mesh->tris) if (t.tex != kNoTexture && std::find(tids.begin(), tids.end(), t.tex) == tids.end()) tids.push_back(t.tex);
                 mt = fluid_lava_mesh.emplace(mesh, std::move(tids)).first;
             }
-            std::array<uint32_t, 4> lava{};
-            unsigned nl = 0;
-            for (uint32_t tid : mt->second) if (nl < 4 && fluid_tid_lava(ram, tid)) lava[nl++] = tid;
-            if (!nl) continue;
+            std::array<uint32_t, 4> lava{}, water{};
+            unsigned nl = 0, nw = 0;
+            for (uint32_t tid : mt->second) {
+                if (nl < 4 && fluid_tid_lava(ram, tid)) lava[nl++] = tid;
+                else if (nw < 4 && fluid_tid_water(ram, tid)) water[nw++] = tid;
+            }
+            if (!nl && !nw) continue;
             const Mat34 w = mat_concat(v.cam_matrix, o.model_view);
             for (const MeshTri& t : mesh->tris) {
-                bool is_lava = false;
+                bool is_lava = false, is_water = false;
                 for (unsigned k = 0; k < nl; ++k) is_lava = is_lava || t.tex == lava[k];
-                if (!is_lava) continue;
+                if (!is_lava) for (unsigned k = 0; k < nw; ++k) is_water = is_water || t.tex == water[k];
+                if (!is_lava && !is_water) continue;
                 float q[3][3];
                 for (int c = 0; c < 3; ++c) {
                     const uint32_t idx = c == 0 ? t.i0 : c == 1 ? t.i1 : t.i2;
                     mat_xform(w, &mesh->pos[idx * 3], q[c]);
                 }
+                if (is_water) {
+                    // Skip steep decorative waterfalls/gates for horizontal caustic pools
+                    const float ax = q[1][0] - q[0][0], ay = q[1][1] - q[0][1], az = q[1][2] - q[0][2];
+                    const float bx = q[2][0] - q[0][0], by = q[2][1] - q[0][1], bz = q[2][2] - q[0][2];
+                    const float cx_n = ay * bz - az * by, cy_n = az * bx - ax * bz, cz_n = ax * by - ay * bx;
+                    const float a2 = cx_n * cx_n + cy_n * cy_n + cz_n * cz_n;
+                    if (a2 > 1e-8f && cy_n * cy_n < 0.55f * a2) continue;
+                }
                 const float cx = (q[0][0] + q[1][0] + q[2][0]) / 3, cy = (q[0][1] + q[1][1] + q[2][1]) / 3, cz = (q[0][2] + q[1][2] + q[2][2]) / 3;
-                const int64_t kx = static_cast<int64_t>(std::floor(cx / 6.0f)), kz = static_cast<int64_t>(std::floor(cz / 6.0f)), ky = static_cast<int64_t>(std::floor(cy / 3.0f));
+                const float cell_xz = is_water ? 10.0f : 6.0f;
+                const int64_t kx = static_cast<int64_t>(std::floor(cx / cell_xz)), kz = static_cast<int64_t>(std::floor(cz / cell_xz)), ky = static_cast<int64_t>(std::floor(cy / 3.0f));
                 const uint64_t key = (static_cast<uint64_t>(kx & 0xFFFFF) << 40) | (static_cast<uint64_t>(kz & 0xFFFFF) << 20) | static_cast<uint64_t>(ky & 0xFFFFF);
-                auto it = cells.find(key);
-                if (it == cells.end()) it = cells.emplace(key, Cell{{1e30f, 1e30f, 1e30f}, {-1e30f, -1e30f, -1e30f}}).first;
+                auto& cmap = is_water ? wcells : cells;
+                auto it = cmap.find(key);
+                if (it == cmap.end()) it = cmap.emplace(key, Cell{{1e30f, 1e30f, 1e30f}, {-1e30f, -1e30f, -1e30f}}).first;
                 for (int c = 0; c < 3; ++c)
                     for (int k = 0; k < 3; ++k) { it->second.lo[k] = std::min(it->second.lo[k], q[c][k]); it->second.hi[k] = std::max(it->second.hi[k], q[c][k]); }
             }
         }
-        std::vector<FlBox> boxes;
-        for (auto& kv : cells) boxes.push_back(FlBox{{kv.second.lo[0], kv.second.lo[1], kv.second.lo[2]}, {kv.second.hi[0], kv.second.hi[1], kv.second.hi[2]}});
-        auto gap = [](const FlBox& a, const FlBox& b) {
-            const float dx = std::max({0.0f, a.lo[0] - b.hi[0], b.lo[0] - a.hi[0]}), dz = std::max({0.0f, a.lo[2] - b.hi[2], b.lo[2] - a.hi[2]});
-            return std::hypot(dx, dz) + std::fabs(a.hi[1] - b.hi[1]) * 4.0f;
+        auto merge_boxes = [](std::unordered_map<uint64_t, Cell>& cmap, FlBox* dst, unsigned cap) -> unsigned {
+            std::vector<FlBox> boxes;
+            for (auto& kv : cmap) boxes.push_back(FlBox{{kv.second.lo[0], kv.second.lo[1], kv.second.lo[2]}, {kv.second.hi[0], kv.second.hi[1], kv.second.hi[2]}});
+            auto gap = [](const FlBox& a, const FlBox& b) {
+                const float dx = std::max({0.0f, a.lo[0] - b.hi[0], b.lo[0] - a.hi[0]}), dz = std::max({0.0f, a.lo[2] - b.hi[2], b.lo[2] - a.hi[2]});
+                return std::hypot(dx, dz) + std::fabs(a.hi[1] - b.hi[1]) * 4.0f;
+            };
+            while (boxes.size() > cap) {
+                size_t bi = 0, bj = 1;
+                float best = 1e30f;
+                for (size_t i = 0; i < boxes.size(); ++i)
+                    for (size_t j = i + 1; j < boxes.size(); ++j) { const float g = gap(boxes[i], boxes[j]); if (g < best) { best = g; bi = i; bj = j; } }
+                for (int k = 0; k < 3; ++k) { boxes[bi].lo[k] = std::min(boxes[bi].lo[k], boxes[bj].lo[k]); boxes[bi].hi[k] = std::max(boxes[bi].hi[k], boxes[bj].hi[k]); }
+                boxes.erase(boxes.begin() + static_cast<std::ptrdiff_t>(bj));
+            }
+            for (unsigned k = 0; k < boxes.size(); ++k) dst[k] = boxes[k];
+            return static_cast<unsigned>(boxes.size());
         };
-        while (boxes.size() > 16) {
-            size_t bi = 0, bj = 1;
-            float best = 1e30f;
-            for (size_t i = 0; i < boxes.size(); ++i)
-                for (size_t j = i + 1; j < boxes.size(); ++j) { const float g = gap(boxes[i], boxes[j]); if (g < best) { best = g; bi = i; bj = j; } }
-            for (int k = 0; k < 3; ++k) { boxes[bi].lo[k] = std::min(boxes[bi].lo[k], boxes[bj].lo[k]); boxes[bi].hi[k] = std::max(boxes[bi].hi[k], boxes[bj].hi[k]); }
-            boxes.erase(boxes.begin() + static_cast<std::ptrdiff_t>(bj));
+        fl_box_n = merge_boxes(cells, fl_boxes, 16);
+        wa_box_n = merge_boxes(wcells, wa_boxes, 8);
+        {   // footsteps (runtime/surface_hints.h): the sound engine plays water steps inside these boxes
+            gdl::surface_hints::Box hb[8];
+            for (unsigned k = 0; k < wa_box_n; ++k) for (int c = 0; c < 3; ++c) { hb[k].lo[c] = wa_boxes[k].lo[c]; hb[k].hi[c] = wa_boxes[k].hi[c]; }
+            gdl::surface_hints::publish_water(ram.u32(0x8021CBE8u), hb, wa_box_n);
         }
-        fl_box_n = static_cast<unsigned>(boxes.size());
-        for (unsigned k = 0; k < fl_box_n; ++k) fl_boxes[k] = boxes[k];
     }
     // Colours of the sky a lake or sea reflects (horizon, zenith), for the levels whose sky is geometry (a painted ring) with a black clear colour:
     // measured from the art of each realm (the Sky realm's ring is dark teal cloud over an orange dusk band).
@@ -301,10 +344,18 @@
         fc.ocean_h[3] = fluid_realm == 3 ? 1.0f : 0.0f;
         fc.lava_n[0] = static_cast<float>(fl_box_n);
         fc.lava_n[1] = (!rt_frame && water_level >= 2) ? 1.0f : 0.0f;         // glow thrown on the surroundings (ray-traced frames have the emission of the lava itself)
-        fc.lava_n[2] = 0.0f;
+        fc.lava_n[2] = (rt_frame && water_level >= 2) ? 1.0f : 0.0f;          // animated molten caustic ripples on nearby cavern walls & bosses even on RT frames
         for (unsigned k = 0; k < fl_box_n; ++k) {
             fc.lava_box[k][0] = fl_boxes[k].lo[0]; fc.lava_box[k][1] = fl_boxes[k].lo[2]; fc.lava_box[k][2] = fl_boxes[k].hi[0]; fc.lava_box[k][3] = fl_boxes[k].hi[2];
             fc.lava_top[k >> 2][k & 3] = fl_boxes[k].hi[1];
+        }
+        fc.water_n[0] = static_cast<float>(wa_box_n);
+        fc.water_n[1] = water_level >= 2 ? (water_level >= 3 ? 1.0f : 0.72f) : 0.0f;
+        fc.water_n[2] = static_cast<float>(fluid_realm);
+        fc.water_n[3] = 0.0f;
+        for (unsigned k = 0; k < wa_box_n; ++k) {
+            fc.water_box[k][0] = wa_boxes[k].lo[0]; fc.water_box[k][1] = wa_boxes[k].lo[2]; fc.water_box[k][2] = wa_boxes[k].hi[0]; fc.water_box[k][3] = wa_boxes[k].hi[2];
+            fc.water_top[k >> 2][k & 3] = wa_boxes[k].hi[1];
         }
     }
     // a texture the game itself names as water (WATER, RIVER*, LAKE*, MURKY*, *_SEA*, WHITECAPS; S1_MARSH is the marsh ground, not water): the pack and the hash
@@ -312,7 +363,8 @@
     std::unordered_map<uint32_t, uint8_t> fluid_water_names;
     // the texture flush (a new level): every per-texture-id verdict above belongs to the textures that are going
     void fluid_forget_textures() {
-        fluid_water_names.clear(); fluid_goo_names.clear(); fluid_sticky.clear(); lava_checked.clear();
+        fluid_water_names.clear(); fluid_goo_names.clear(); fluid_sticky.clear(); lava_checked.clear(); water_checked.clear();
+        fluid_lava_mesh.clear();     // keyed by Mesh*: flush_caches frees the meshes right after (geo.clear()), an address can be reused by another mesh
     }
     bool fluid_named_water(const GuestRam& ram, uint32_t tid) {
         if (tid == kNoTexture || !tsrc) return false;

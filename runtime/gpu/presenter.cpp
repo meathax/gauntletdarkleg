@@ -245,12 +245,13 @@ constexpr unsigned srv_overlay_base=frame_slots;
 constexpr unsigned srv_layer_base=srv_overlay_base+overlay_texture_slots;   // frame_slots descriptors for the 2D layer
 constexpr unsigned srv_hdr_index=srv_layer_base+frame_slots;   // the linear picture of an HDR10 frame (encode pass)
 constexpr unsigned srv_ambient_index=srv_hdr_index+1;          // the ambient light grid (16x32, time-smoothed)
+constexpr unsigned srv_hold_index=srv_ambient_index+1;         // the held picture of a screen change (presenter_picture.h)
 constexpr unsigned rtv_hdr_index=back_buffers+2;              // its render target view
 constexpr unsigned rtv_ui_index=back_buffers+3;               // the UI layer for a frame generator (hud-free inputs)
 constexpr unsigned rtv_hudless_index=back_buffers+4;          // the picture without the 2D layer, for HDR10 (PQ encode target)
 constexpr unsigned rtv_ambient_index=back_buffers+5;          // the ambient light grid
 constexpr unsigned constant_stride=512;
-constexpr unsigned constants_per_slot=5;  // picture, overlay, 2D layer, ambient grid update, ambient bars
+constexpr unsigned constants_per_slot=6;  // picture, overlay, 2D layer, ambient grid update, ambient bars, overlay's held picture
 
 std::atomic<ImageSource*> scene_source{nullptr};
 std::atomic<UpscaleStage*> upscale_stage{nullptr};
@@ -278,6 +279,15 @@ private:
     HANDLE timer_=nullptr;
 };
 
+// A Win32 event closed by its owner's destructor, also when the owner's constructor throws.
+struct OwnedEvent {
+    HANDLE h=nullptr;
+    OwnedEvent()=default;
+    OwnedEvent(const OwnedEvent&)=delete;OwnedEvent& operator=(const OwnedEvent&)=delete;
+    ~OwnedEvent(){if(h)CloseHandle(h);}
+    operator HANDLE() const {return h;}
+};
+
 class D3D12Presenter final : public Presenter {
 public:
     explicit D3D12Presenter(const PresenterCreate& create):hwnd_(static_cast<HWND>(create.hwnd)),offscreen_(create.offscreen||!create.hwnd),
@@ -298,8 +308,9 @@ public:
             std::sscanf(a,"%f,%f,%f,%f,%f,%f",&v[0],&v[1],&v[2],&v[3],&v[4],&v[5]);
             options_.gamma=v[0];options_.saturation=v[1];options_.brightness=v[2];options_.contrast=v[3];options_.sharpness=v[4];options_.scanline_strength=v[5];
         }
-        wake_=CreateEventW(nullptr,FALSE,FALSE,nullptr);
-        fence_event_=CreateEventW(nullptr,FALSE,FALSE,nullptr);
+        wake_.h=CreateEventW(nullptr,FALSE,FALSE,nullptr);
+        fence_event_.h=CreateEventW(nullptr,FALSE,FALSE,nullptr);
+        if(!wake_.h||!fence_event_.h)throw std::runtime_error("presenter: CreateEvent failed");
         ok(device_->CreateFence(0,D3D12_FENCE_FLAG_NONE,__uuidof(ID3D12Fence),out(fence_)),"CreateFence");
         for(auto& slot:slots_) {
             ok(device_->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,__uuidof(ID3D12CommandAllocator),out(slot.allocator)),"CreateCommandAllocator");
@@ -308,7 +319,7 @@ public:
         ok(list_->Close(),"Close");
         D3D12_DESCRIPTOR_HEAP_DESC rtv{};rtv.Type=D3D12_DESCRIPTOR_HEAP_TYPE_RTV;rtv.NumDescriptors=back_buffers+6;   // + the composite target of the 2D layer, + the linear HDR10 picture, + UI layer and hud-free picture of a frame generator, + the ambient grid
         ok(device_->CreateDescriptorHeap(&rtv,__uuidof(ID3D12DescriptorHeap),out(rtv_heap_)),"RTV heap");
-        D3D12_DESCRIPTOR_HEAP_DESC srv{};srv.Type=D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;srv.NumDescriptors=srv_ambient_index+1;
+        D3D12_DESCRIPTOR_HEAP_DESC srv{};srv.Type=D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;srv.NumDescriptors=srv_hold_index+1;
         srv.Flags=D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
         ok(device_->CreateDescriptorHeap(&srv,__uuidof(ID3D12DescriptorHeap),out(srv_heap_)),"SRV heap");
         rtv_size_=device_->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
@@ -341,8 +352,7 @@ public:
         if(std::getenv("GDL_PRESENT_LOG"))std::fprintf(stderr,"PRESENTER: frames %llu, latency-object timeouts on the vsync-off path %llu%s\n",
             (unsigned long long)frame_index_,(unsigned long long)waitable_timeouts_total_,free_waitable_?"":" (path disabled)");
         release_swap_chain();
-        if(wake_)CloseHandle(wake_);
-        if(fence_event_)CloseHandle(fence_event_);
+        if(dump_file_){std::fclose(dump_file_);dump_file_=nullptr;}   // GDL_PRESENT_DUMP file
     }
 
     // ------------------------------------------------------------ any thread
@@ -751,6 +761,44 @@ private:
         for(auto& x:b)std::swap(x.Transition.StateBefore,x.Transition.StateAfter);
         list_->ResourceBarrier(2,b);
     }
+    // ---- Picture hold (presenter_picture.h): the picture just drawn into `draw` (RENDER_TARGET), before the menu
+    // overlay, copied into hold_ when a transition asked for it. Same format as `draw` (the linear FP16 picture of an
+    // HDR frame included), so the overlay shows it back 1:1 without a colour conversion.
+    Ref<ID3D12Resource> hold_;
+    const bool hold_test_=[]{const char* v=std::getenv("GDL_PRESENT_HOLD_TEST");return v&&*v=='1';}();
+    uint64_t hold_test_id_=0;
+    uint32_t hold_w_=0,hold_h_=0;DXGI_FORMAT hold_fmt_=DXGI_FORMAT_UNKNOWN;
+    uint64_t hold_done_=0;
+    void capture_hold(const RenderTarget& draw,Slot& slot) {
+        const uint64_t want=picture::hold_request.load(std::memory_order_acquire);
+        if(want==hold_done_)return;
+        if(!hold_||hold_w_!=draw.width||hold_h_!=draw.height||hold_fmt_!=draw.format) {
+            picture::hold_ready.store(0,std::memory_order_release);
+            if(hold_)slot.garbage.push_back(hold_);
+            hold_={};
+            D3D12_RESOURCE_DESC d{};
+            d.Dimension=D3D12_RESOURCE_DIMENSION_TEXTURE2D;d.Width=draw.width;d.Height=draw.height;d.DepthOrArraySize=1;d.MipLevels=1;
+            d.Format=draw.format;d.SampleDesc.Count=1;
+            const auto hp=heap_of(D3D12_HEAP_TYPE_DEFAULT);
+            ok(device_->CreateCommittedResource(&hp,D3D12_HEAP_FLAG_NONE,&d,D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,nullptr,__uuidof(ID3D12Resource),out(hold_)),"held picture");
+            hold_->SetName(L"presenter held picture");
+            // alpha reads as 1: a back buffer's alpha is not a coverage
+            D3D12_SHADER_RESOURCE_VIEW_DESC sv{};
+            sv.Format=draw.format;sv.ViewDimension=D3D12_SRV_DIMENSION_TEXTURE2D;sv.Texture2D.MipLevels=1;
+            sv.Shader4ComponentMapping=D3D12_ENCODE_SHADER_4_COMPONENT_MAPPING(D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_0,
+                D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_1,D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_2,D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_1);
+            device_->CreateShaderResourceView(hold_.get(),&sv,srv_cpu(srv_hold_index));
+            hold_w_=draw.width;hold_h_=draw.height;hold_fmt_=draw.format;
+        }
+        D3D12_RESOURCE_BARRIER b[2]={barrier(draw.resource,D3D12_RESOURCE_STATE_RENDER_TARGET,D3D12_RESOURCE_STATE_COPY_SOURCE),
+                                     barrier(hold_.get(),D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_COPY_DEST)};
+        list_->ResourceBarrier(2,b);
+        list_->CopyResource(hold_.get(),draw.resource);
+        for(auto& x:b)std::swap(x.Transition.StateBefore,x.Transition.StateAfter);
+        list_->ResourceBarrier(2,b);
+        hold_done_=want;
+        picture::hold_ready.store(want,std::memory_order_release);
+    }
     Ref<ID3D12Resource> hudless_,ui_;
     uint32_t hf_w_=0,hf_h_=0;DXGI_FORMAT hf_fmt_=DXGI_FORMAT_UNKNOWN;
     bool hud_free_now_=false,ui_now_=false;       // this frame made hudless_ (and filled ui_)
@@ -931,9 +979,10 @@ private:
                     // for the slot's fence), adding up to two frames of input latency. A window whose presents are
                     // never retired (a hidden window can be one) times out: after three timeouts in a row this path
                     // goes back to the frame cap alone.
-                    const DWORD w=WaitForSingleObject(latency_waitable_,exclusive_?100:40);
-                    if(w==WAIT_TIMEOUT&&!exclusive_){if(++waitable_timeouts_>=3)free_waitable_=false;++waitable_timeouts_total_;}
-                    else waitable_timeouts_=0;
+                    // The wait itself happens in render_and_present after the frame is recorded, right before it is
+                    // submitted (benchmark 2026-12-05): recording the scene (~15 ms CPU at MAX) then overlaps the GPU
+                    // work of the frame before, and the queue stays one frame deep. GDL_PRESENT_WAIT_EARLY=1: wait here.
+                    if(wait_early_)latency_wait();else latency_wait_pending_=true;
                     if(options.frame_cap)wait_frame_cap(options.frame_cap);
                 } else if(vsync&&every_refresh&&latency_waitable_) {
                     // Every refresh gets a frame: wait until the swap chain has shown the frame queued
@@ -1146,6 +1195,7 @@ private:
             image.texture_width=s->width;image.texture_height=s->height;image.fresh=fresh;image.sequence=s->sequence;
             image.source_time=double(s->sequence);
             base_width_=s->base_width;base_height_=s->base_height;
+            image.base_width=s->base_width;image.base_height=s->base_height;   // the post stage's arcade grid (F9 stock view, CRT native source)
             {std::lock_guard lock(mutex_);cpu_pending_=false;}
             return true;
         }
@@ -1524,6 +1574,8 @@ private:
         // Column-major in memory (HLSL default packing), as the stock ImGui D3D12 backend lays it out.
         const float m[16]={2/(r-l),0,0,0, 0,2/(t-b),0,0, 0,0,0.5f,0, (r+l)/(l-r),(t+b)/(b-t),0.5f,1};
         std::memcpy(c.projection,m,sizeof m);
+        // (the held picture is already in the target's own colour encoding: its constants carry no HDR conversion)
+        std::memcpy(constants_map_+(size_t(slot_index)*constants_per_slot+5)*constant_stride,&c,sizeof c);
         set_hdr_constants(c);   // the menu in an HDR frame: SDR colours at paper white, blended in linear light
         std::memcpy(constants_map_+(size_t(slot_index)*constants_per_slot+1)*constant_stride,&c,sizeof c);
         // ImGui coordinates are in window points; the back buffer is in pixels.
@@ -1537,6 +1589,20 @@ private:
         list_->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         list_->IASetVertexBuffers(0,1,&vbv);list_->IASetIndexBuffer(&ibv);
         for(const auto& command:frame.commands) {
+            if(command.texture==picture::hold_texture_id) {
+                // the held picture of a screen change (presenter_picture.h)
+                if(!hold_||hold_fmt_!=target.format)continue;
+                D3D12_RECT clip{LONG(std::floor((command.clip[0]-l)*sx)),LONG(std::floor((command.clip[1]-t)*sy)),LONG(std::ceil((command.clip[2]-l)*sx)),LONG(std::ceil((command.clip[3]-t)*sy))};
+                clip.left=std::max<LONG>(clip.left,0);clip.top=std::max<LONG>(clip.top,0);
+                clip.right=std::min<LONG>(clip.right,LONG(target.width));clip.bottom=std::min<LONG>(clip.bottom,LONG(target.height));
+                if(clip.right<=clip.left||clip.bottom<=clip.top)continue;
+                list_->RSSetScissorRects(1,&clip);
+                list_->SetGraphicsRootConstantBufferView(0,constants_->GetGPUVirtualAddress()+(uint64_t(slot_index)*constants_per_slot+5)*constant_stride);
+                list_->SetGraphicsRootDescriptorTable(1,srv_gpu(srv_hold_index));
+                list_->DrawIndexedInstanced(command.index_count,1,command.index_offset,INT(command.vertex_offset),0);
+                list_->SetGraphicsRootConstantBufferView(0,constants_->GetGPUVirtualAddress()+(uint64_t(slot_index)*constants_per_slot+1)*constant_stride);
+                continue;
+            }
             const auto texture=ui_textures_.find(command.texture);
             unsigned srv_slot=0;
             if(texture!=ui_textures_.end())srv_slot=texture->second.slot;
@@ -1670,10 +1736,32 @@ private:
             if(hud_free)ensure_hud_free(slot);
             builtin_post(options,image,draw,slot_index,hud_free);
         }
+        // Picture hold: a screen change keeps this picture (before the overlay) to cross-fade from
+        if(have)capture_hold(draw,slot);
         // select3d hook: host overlay renderers submit their textures' GPU work before the overlay is recorded
         release_external_slots();
         if(overlay_)if(OverlayTextureSource* external=overlay_texture_source.load()){external->frame(width_,height_);bind_common(draw);}
         if(overlay_)draw_overlay(*overlay_,draw,slot,slot_index);
+        else if(hold_test_&&have) {
+            // measurement only (GDL_PRESENT_HOLD_TEST=1, headless checks): every 4 s hold the picture, then draw it back
+            // for 2 s exactly as a screen change does (drifting, dissolving), so GDL_PRESENT_DUMP shows the whole path.
+            const uint64_t phase=frame_index_%240;
+            if(phase==0)hold_test_id_=picture::hold_request.fetch_add(1,std::memory_order_acq_rel)+1;
+            if(phase>0&&phase<=120&&picture::hold_valid(hold_test_id_)) {
+                const float u=float(phase)/120.0f,inset=0.5f*(1.0f-1.0f/(1.0f+0.035f*u));
+                const uint32_t col=uint32_t(std::lround(255.0f*(u<0.5f?1.0f:2.0f-2.0f*u)))<<24|0x00E6E6E6u;
+                OverlayFrame f;
+                f.display_pos[0]=f.display_pos[1]=0;f.display_size[0]=float(width_);f.display_size[1]=float(height_);
+                struct V{float x,y,u,v;uint32_t c;};
+                const V v[4]={{0,0,inset,inset,col},{float(width_),0,1-inset,inset,col},{float(width_),float(height_),1-inset,1-inset,col},{0,float(height_),inset,1-inset,col}};
+                f.vertices.resize(sizeof v);std::memcpy(f.vertices.data(),v,sizeof v);
+                f.indices={0,1,2,0,2,3};
+                OverlayCommand c;c.clip[0]=c.clip[1]=0;c.clip[2]=float(width_);c.clip[3]=float(height_);
+                c.texture=picture::hold_texture_id;c.index_count=6;c.index_offset=0;c.vertex_offset=0;
+                f.commands.push_back(c);
+                draw_overlay(f,draw,slot,slot_index);
+            }
+        }
         if(encode_pq) {
             auto b=barrier(draw.resource,D3D12_RESOURCE_STATE_RENDER_TARGET,D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
             list_->ResourceBarrier(1,&b);
@@ -1766,6 +1854,7 @@ private:
             ui.cmd=list_.get();
             stage->set_frame_ui(ui);
         }
+        if(latency_wait_pending_){latency_wait_pending_=false;latency_wait();}
         provider.before_execute(list_.get());
         ok(list_->Close(),"list Close");
         ID3D12CommandList* lists[]={list_.get()};
@@ -1943,7 +2032,7 @@ private:
     Ref<ID3D12PipelineState> blit_pso_,ui_pso_;
     Ref<ID3D12GraphicsCommandList> list_;
     Ref<ID3D12Fence> fence_;
-    HANDLE fence_event_=nullptr,wake_=nullptr;
+    OwnedEvent fence_event_,wake_;
     uint64_t fence_value_=0,frame_index_=0,seen_published_=0;
     std::deque<UINT> fresh_presents_;
     uint64_t last_fresh_refresh_=0;
@@ -2001,6 +2090,13 @@ private:
     Strip strips_[frame_slots];
     std::vector<uint8_t> prev_strip_;
     double wake_time_=0,slot_wait_ms_=0,free_interval_=0;
+    bool latency_wait_pending_=false;
+    const bool wait_early_=[]{const char* v=std::getenv("GDL_PRESENT_WAIT_EARLY");return v&&*v=='1';}();
+    void latency_wait() {
+        const DWORD w=WaitForSingleObject(latency_waitable_,exclusive_?100:40);
+        if(w==WAIT_TIMEOUT&&!exclusive_){if(++waitable_timeouts_>=3)free_waitable_=false;++waitable_timeouts_total_;}
+        else waitable_timeouts_=0;
+    }
     Ref<ID3D12QueryHeap> timing_heap_;
     Ref<ID3D12Resource> timing_buffer_;
     uint64_t timing_frequency_=0;

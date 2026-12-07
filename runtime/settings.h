@@ -39,7 +39,8 @@ struct PcSettings {
     float volume=1.0f;
     float audio_boost_db=12.0f; // host makeup gain with limiter (audio_output.h), 0..24 dB
     float audio_music_volume=100.0f;   // music stem level 0..100 %, gain (p/100)^2 (needs audio_music = enhanced)
-    float audio_ambience_volume=50.0f; // HD ambience (beds and spots) 0..100 %, gain (p/100)^2; low by default
+    float menu_music_volume=80.0f;     // title/main menu music playlist 0..100 %, linear gain p/100
+    float audio_ambience_volume=75.0f; // HD ambience (beds, living wind, and gothic spots) 0..100 %, gain (p/100)^1.45
     // Host-only audio enhancement (audio_enhance.h, docs/AUDIO_ENHANCEMENTS.md).
     // The defaults leave the host stream byte-identical to the unenhanced path.
     std::string audio_resampler="high_quality"; // standard|high_quality (default high_quality since 2026-11-24, docs/AUDIO_ENHANCEMENTS.md)
@@ -134,9 +135,11 @@ struct PcSettings {
     // Ray-traced volumetric fog lit by the ray-traced lights. Four levels now; the former off|low|high files load unchanged
     // (an old "high" is the new strongest level).
     std::string volumetric_lighting="off"; // off|low|medium|high
+    std::string god_rays="off";            // off|standard|high: shadowed volumetric sun & moon crepuscular light shafts
     // Path tracing: light sampled as area lights with a world-space radiance cache; supersedes the RTGI tier while on
     // (the direct tier still selects shadows and ambient occlusion). Needs ray tracing hardware.
-    std::string path_tracing="off";        // off|low|medium|high
+    std::string path_tracing="off";        // off|low|medium|high|ultra (Unleashed pure-PBR path tracing)
+    std::string rt_reflections="off";      // off|standard|high: dedicated GGX VNDF RT glossy reflections pass
     // Bounce lighting of the ray-traced global illumination and path tracing: quality trades the bounce ray budget and
     // cache update rate against GPU cost, depth is the number of indirect bounces carried by the path-tracing cache
     // (docs/raytracing.md). Inert without ray-traced GI, path tracing or a ray-traced scene.
@@ -181,7 +184,7 @@ struct PcSettings {
     std::string environment_lighting="off"; // off|low|high
     std::string sky_quality="off";         // off|enhanced|ultra (docs/NEXTGEN_OPTIONS_sky.md; scene renderer only)
     // Dark world (docs/DARK_WORLD_PLAN.md): lighting mood, traced specular, auto exposure, light sources.
-    std::string lighting_mood="arcade";    // arcade|moody|dark (docs/NEXTGEN_OPTIONS_relight.md)
+    std::string lighting_mood="arcade";    // arcade|enhanced (docs/NEXTGEN_OPTIONS_relight.md)
     std::string rt_specular="off";         // off|on (needs ray-traced lighting)
     std::string auto_exposure="off";       // off|on (docs/NEXTGEN_OPTIONS_exposure.md)
     std::string baked_light_sources="off"; // off|on (docs/NEXTGEN_OPTIONS_lights.md; needs ray-traced lighting)
@@ -189,11 +192,15 @@ struct PcSettings {
     std::string living_flames="off";       // off|on
     std::string surface_weathering="off";  // off|low|high (docs/NEXTGEN_OPTIONS_weathering.md)
     std::string living_fog="off";          // off|standard|high (docs/NEXTGEN_OPTIONS_fog.md; with or without ray tracing)
-    std::string geometry_detail="original"; // original|smoothed|enhanced
+    std::string dynamic_weather="off";     // off|standard|high: per-realm rain, blizzard, ash/embers, sandstorm, storm lightning
+    std::string interactive_surfaces="off";// off|on: 2D sliding-grid water/puddle ripples & recessed snow/sand/mud boot trails
+    std::string geometry_detail="original"; // original|smoothed|enhanced|ultra (GPU PN-triangle tessellation + high-budget displacement)
     // Per-texel skin / metal / cloth / hair / leather / gem shading of heroes, enemies and bosses (docs/NEXTGEN_OPTIONS_characters.md).
     std::string character_shading="off";   // off|enhanced|ultra
     // Keys, food and power-ups drawn as textured 3D models with PBR maps instead of the arcade's flat cards (docs/NEXTGEN_OPTIONS_props.md).
     std::string pickup_models="off";       // off|on
+    std::string world_props="off";         // off|on: high-poly 3D barrels (wood/explosive/poison) & treasure chests with animated lids
+    std::string color_grading="off";       // off|subtle|gothic: per-realm SDR cinematic split-toning & contrast (3D gameplay only)
     std::string select_3d_models="off";     // off|on: 3D heroes on the character-select screen (runtime/select3d)
     // HD world textures: the optional hd_textures pack beside the program (docs/HD_WORLD_TEXTURES.md); inert without the pack.
     std::string hd_world_textures="original"; // original|enhanced (inert without the pack)
@@ -251,6 +258,7 @@ struct PcSettings {
     bool free_play=true;            // no coins: the I/O ASIC free-play bit is held set
     float health_gold_cost=0.25f;   // gold per health point bought in free play (0: health is free, the arcade's free play); half the former 0.5
     bool continue_countdown=false;  // off: the continue offer waits (Fight still counts it down to give up)
+    bool ingame_notifications=false; // off: hide the arcade's central on-screen notification banners (turbo callouts, hints, tips, level-ups)
     // The 26 secret code characters (passport codes such as ICE/600) can be chosen by any player on the character select
     // screen, past the end of the row, like a normal hero (runtime/code_characters.h); off: only the arcade's code entry.
     bool code_characters=true;
@@ -263,6 +271,7 @@ struct PcSettings {
     std::array<std::string,OperatorSwitchCount> operator_pad{{"","",""}};
     // Hold Fight to repeat it `rate` times per second of game time.
     std::array<bool,4> hold_to_attack{{false,false,false,false}};
+    std::array<bool,4> turbo_cues{{true,true,true,true}};   // turbo ready cues: HUD glow, chime and rumble when rage reaches a turbo tier
     std::array<unsigned,4> hold_to_attack_rate{{10,10,10,10}};
     // 49-way mode only: stick travel below this reads as centred (0 = original calibration).
     std::array<int,4> axis_deadzone{{0,0,0,0}};

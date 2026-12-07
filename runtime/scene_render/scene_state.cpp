@@ -95,7 +95,11 @@ DrawState object_state(const gdl::scene::SceneObject& o, const gdl::scene::Mesh&
         if (f & 0x40000000) { st.blend_src = 2; st.blend_dst = 0; st.fog = false; }
         if (f & 0x20000000) st.atest_ref = 0x80;
     } else {
-        const int mt = g.mesh_type;
+        int mt = g.mesh_type;
+        if (o.tex_sel == -3) {
+            if (mt == 10) mt = 14;
+            else if (mt == 2 || mt == 3) mt = 15;
+        }
         const uint32_t u5 = lodflags >> 7;
         const uint32_t u10 = (f & 0x70B195C0u) | (lodflags & 1) | (u5 & 0x2E);
         bool has_c0 = false;

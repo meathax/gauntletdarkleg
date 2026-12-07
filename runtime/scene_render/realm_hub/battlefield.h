@@ -48,7 +48,7 @@ inline void battlefield(Ctx& c) {
             const float edge = smooth01(-23.0f, -16.0f, x) * (1.0f - smooth01(16.0f, 23.0f, x));
             const float hw = 4.0f + rnd(8109, i) * 5.0f, hh = 1.6f + rnd(8111, i) * 2.0f;
             const float nearby = std::max(0.0f, 1.0f - std::fabs(x) / 16.0f);
-            c.sprite(kSkyAlpha, x, y, z, hw, hh, 0.04f, 0.015f, 0.015f, 0.58f * edge, 0.2f * std::sin(i * 2.1f));
+            c.vol_cloud(kSkyAlpha, x, y, z, hw, hh * 1.15f, 0.05f, 0.02f, 0.02f, 0.65f * edge, 0.18f * std::sin(i * 2.1f), static_cast<uint32_t>(i * 9 + 1));
             c.sprite(kSkyAdd, x, y - hh * 0.5f, z - 0.4f, hw * 0.8f, hh * 0.4f, 1.0f, 0.42f, 0.06f, (0.03f + 0.06f * nearby) * edge * fl * vis);
         }
     }
@@ -57,7 +57,7 @@ inline void battlefield(Ctx& c) {
     // (no wide amber wash: it flattened the tower into an orange fog; the fire lights the sky low, behind the flames)
     c.sprite(kSkyAdd, 0.0f, -5.0f, 4.0f, 11.0f, 3.5f, 1.00f, 0.40f, 0.05f, 0.08f * fl * vis);
 
-    // ---- thick smoke billowing from the fire, lit orange from below and going dark as it climbs
+    // ---- thick living smoke billowing from the fire, lit orange from below and going dark as it climbs
     {
         for (int i = 0; i < 70; ++i) {
             const uint32_t sd = 8201u + i;
@@ -70,12 +70,26 @@ inline void battlefield(Ctx& c) {
             const float z = -7.6f + rnd(sd, 4) * 1.4f;   // in front of the flame mesh: its tongues dissolve into the smoke
             const float sz = 1.6f + 3.6f * u + rnd(sd, 5);
             const float lit = std::max(0.0f, 1.0f - u * 1.6f) * fl;
-            const float a = 0.42f * std::sin(pi * std::min(1.0f, u * 1.15f)) * (0.7f + 0.3f * rnd(sd, 6));
-            const float r = 0.025f + 0.34f * lit, g = 0.018f + 0.08f * lit, b = 0.015f;
-            c.cloud(kSkyAlpha, x, y, z, sz, sz * 0.85f, r, g, b, std::min(1.0f, 1.9f * a * (0.15f + 0.85f * c.centred)), t * 0.1f * (rnd(sd, 7) - 0.5f) + i,
-                    static_cast<uint32_t>(i));
+            const float a = 0.44f * std::sin(pi * std::min(1.0f, u * 1.15f)) * (0.7f + 0.3f * rnd(sd, 6));
+            const float r = 0.03f + 0.36f * lit, g = 0.02f + 0.09f * lit, b = 0.018f;
+            c.vol_cloud(kSkyAlpha, x, y, z, sz, sz * 0.88f, r, g, b, std::min(0.95f, 1.85f * a * (0.15f + 0.85f * c.centred)), t * 0.1f * (rnd(sd, 7) - 0.5f) + i,
+                        static_cast<uint32_t>(i * 7 + 19));
             // fire-lit underside of the billow
             c.sprite(kGlowAdd, x, y - sz * 0.5f, z - 0.2f, sz * 0.7f, sz * 0.22f, 1.0f, 0.36f, 0.05f, 0.10f * lit * a * near_vis);
+        }
+        // low smoldering ash & ember-lit ground mist rolling across the scorched flanks
+        for (int i = 0; i < 18; ++i) {
+            const float side = (i & 1) ? 1.0f : -1.0f;
+            const float span = 12.0f;
+            const float u = std::fmod(rnd(8251, i) + t * (0.015f + 0.01f * rnd(8253, i)), 1.0f);
+            const float x = side * (3.2f + u * span);
+            const float edge = smooth01(0.0f, 0.18f, u) * (1.0f - smooth01(0.75f, 1.0f, u));
+            const float z = -12.5f + rnd(8255, i) * 7.5f;
+            const float y = -5.6f + rnd(8257, i) * 1.6f + 0.18f * std::sin(t * 0.3f + i);
+            const float near_fire = std::max(0.0f, 1.0f - u * 1.15f) * fl;
+            c.mist(kFogAlpha, x, y, z, 3.6f + 2.6f * rnd(8259, i), 1.00f + 0.60f * rnd(8261, i),
+                   0.16f + 0.44f * near_fire, 0.07f + 0.15f * near_fire, 0.05f,
+                   0.48f * edge * vis, 0.06f * side, static_cast<uint32_t>(120 + i * 7));
         }
     }
 

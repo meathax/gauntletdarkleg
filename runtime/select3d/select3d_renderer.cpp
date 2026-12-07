@@ -144,7 +144,7 @@ private:
     }
     void free_all() {
         free_targets();
-        if (job_.valid()) { try { job_.get(); } catch (...) {} }   // it holds the texture source
+        if (job_.valid()) { try { (void)job_.get(); } catch (...) {} }   // it holds the texture source
         renderer_.reset(); renderer_w_ = renderer_h_ = 0;
         store_.reset(); textures_.reset(); files_.reset(); disk_.reset(); disk_path_.clear();
         status_ = Status{}; publish_status(status_);
@@ -265,7 +265,10 @@ private:
         scene_render::DeviceBinding binding;
         binding.device = device_; binding.queue = queue_;
         scene::TextureSource* textures = textures_.get();
-        job_ = std::async(std::launch::async, [ro, textures, binding] { return std::make_unique<scene_render::SceneRenderer>(ro, textures, binding); });
+        job_ = std::async(std::launch::async, [ro, textures, binding] {
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+            return std::make_unique<scene_render::SceneRenderer>(ro, textures, binding);
+        });
         return renderer_ != nullptr && renderer_w_ == iw_ && renderer_h_ == ih_;
     }
 
@@ -287,6 +290,7 @@ private:
                 if (rq.disk != disk_path_) { free_all(); disk_path_ = rq.disk; }
                 const std::string path = rq.disk;
                 disk_job_ = std::async(std::launch::async, [path]() -> std::unique_ptr<FsysDisk> {
+                    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
                     try { return std::make_unique<FsysDisk>(std::filesystem::u8path(path)); } catch (...) { return nullptr; }
                 });
             }

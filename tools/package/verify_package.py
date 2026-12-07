@@ -140,10 +140,10 @@ def verify(package, expect_commit=None, runtime=False, local_settings=False, leg
                 problems.append("recomplauncher.json format is not 1")
             if profile.get("repo") != "meathax/gauntletdarkleg":
                 problems.append("recomplauncher.json names the wrong repository")
-            if profile.get("start", {}).get("program") != ["GauntletDL.exe"]:
-                problems.append("recomplauncher.json has no start program")
-            if profile.get("prepare", {}).get("program") != ["GauntletDL.exe"]:
-                problems.append("recomplauncher.json has no prepare program")
+            if "GauntletDL.exe" not in (profile.get("start", {}).get("program") or []):
+                problems.append("recomplauncher.json has no start program for Windows")
+            if "GauntletDL.exe" not in (profile.get("prepare", {}).get("program") or []):
+                problems.append("recomplauncher.json has no prepare program for Windows")
         except (OSError, UnicodeError, json.JSONDecodeError) as error:
             problems.append(f"cannot read recomplauncher.json: {error}")
     source_file = parse_source_commit(package / "SOURCE_COMMIT")

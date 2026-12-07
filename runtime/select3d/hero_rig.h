@@ -83,6 +83,7 @@ public:
     };
     std::vector<Node> nodes;
     uint32_t weapon_node = 0;
+    uint32_t cfglow_node = 0;
     struct Seq { std::string name; int frames = 0, fps = 30, loop = 0; };
     std::vector<Seq> seqs;
     int idle_seq = -1, victory_seq = -1;

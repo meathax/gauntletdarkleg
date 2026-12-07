@@ -23,7 +23,6 @@ Output: <out>/catalog.json, <out>/originals/<key>.png (RGBA, original size; loca
 """
 import argparse, collections, json, struct, sys
 from pathlib import Path
-from collections import defaultdict
 import numpy as np
 from PIL import Image
 

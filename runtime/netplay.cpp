@@ -150,6 +150,13 @@ std::optional<TickInputs> InputBuffer::take(std::uint64_t tick) {
     ticks_.erase(ticks_.begin(),it+1);
     return result;
 }
+TickInputs InputBuffer::take_partial(std::uint64_t tick) {
+    TickInputs result{tick};
+    auto it=std::lower_bound(ticks_.begin(),ticks_.end(),tick,[](const Entry& a,std::uint64_t b){return a.tick<b;});
+    if(it!=ticks_.end()&&it->tick==tick){result.pads=it->pads;result.active_players=it->present;++it;}
+    ticks_.erase(ticks_.begin(),it);
+    return result;
+}
 void InputBuffer::expire_before(std::uint64_t tick) {
     ticks_.erase(std::remove_if(ticks_.begin(),ticks_.end(),[tick](const Entry& e){return e.tick<tick;}),ticks_.end());
 }

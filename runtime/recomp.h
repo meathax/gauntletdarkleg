@@ -296,6 +296,7 @@ extern uint8_t gdl_console_save_armed;  /* runtime/console_play.h */
 extern uint8_t gdl_console_gold_health;
 extern uint8_t gdl_profile_hooks;       /* runtime/profile_play.h */
 extern uint8_t gdl_profile_no_timers;
+extern uint8_t gdl_game_rate_60;        /* runtime/game_rate.h: 1 while 60 Hz level rate is active */
 #ifdef __cplusplus
 }
 #endif
@@ -430,10 +431,12 @@ static inline __attribute__((always_inline)) int gdl_block_hooked(uint32_t first
     // model load `lw a3, 0xD0(s2)` at 0x8001D7E0.
     if(gdl_code_characters&&(((first_pc&~UINT32_C(0x20000000))-UINT32_C(0x80084170))<UINT32_C(0x110)
                              ||((first_pc&~UINT32_C(0x20000000))-UINT32_C(0x8001D6E4))<UINT32_C(0x100)
-                             // the select panel's name: CsPlayerStatsShow 0x80082FE4 .. its return 0x80083340 and
-                             // DrawStringText 0x8004C710 .. its TextDraw call 0x8004C834 (code_characters.h kStatsNameCall)
-                             ||((first_pc&~UINT32_C(0x20000000))-UINT32_C(0x80082FE4))<UINT32_C(0x360)
-                             ||((first_pc&~UINT32_C(0x20000000))-UINT32_C(0x8004C710))<UINT32_C(0x128)))return 1;
+                             // HudPanelSet 0x80021FE0 case 1/2 BTMBK_%s lookup (code_characters.h kHudBtmbkSprintf)
+                             ||((first_pc&~UINT32_C(0x20000000))-UINT32_C(0x80022524))<UINT32_C(0x58)))return 1;
+    // Select panel's character name (both cursor-picked and passport-entered code characters):
+    // CsPlayerStatsShow 0x80082FE4 .. its return 0x80083340 and DrawStringText 0x8004C710 .. TextDraw 0x8004C834.
+    if(((first_pc&~UINT32_C(0x20000000))-UINT32_C(0x80082FE4))<UINT32_C(0x360)
+       ||((first_pc&~UINT32_C(0x20000000))-UINT32_C(0x8004C710))<UINT32_C(0x128))return 1;
     // Console play (runtime/console_play.h): PlayerUpdate's entry while a save is asked for or running,
     // and the two in-game credit return sites while health costs gold.
     if(first_pc==UINT32_C(0x80020280)&&gdl_console_save_armed)return 1;
@@ -444,6 +447,9 @@ static inline __attribute__((always_inline)) int gdl_block_hooked(uint32_t first
         if (profile_block == 1 && gdl_profile_hooks) return 1;
         if (profile_block == 2 && gdl_profile_no_timers) return 1;
     }
+    /* 60 Hz game rate (runtime/game_rate.h): FlashEffectStep 0x800764DC shifts g_fieldsThisFrame right by 1,
+     * which truncates to 0 on 1-field frames and stalls enemy death/hit flashes forever. */
+    if ((first_pc & ~UINT32_C(0x20000000)) == UINT32_C(0x800764F8) && gdl_game_rate_60) return 1;
     return 0;
 }
 static inline __attribute__((always_inline)) int gdl_block_enter3(recomp_context *ctx, const uint8_t *rdram,
@@ -483,7 +489,7 @@ rare:
  * them must still be in RAM, since the access may have run device code that
  * wrote guest memory. `block_pc` is the leader whose admission ran, for the
  * hooked-instruction test. */
-static __attribute__((noinline, cold)) int gdl_block_resume_admit(recomp_context *ctx, const uint8_t *rdram,
+static __attribute__((noinline)) int gdl_block_resume_admit(recomp_context *ctx, const uint8_t *rdram,
         const uint32_t *words, uint32_t first_pc, uint32_t count, uint32_t prefix,
         uint32_t last_cost, uint32_t last_pc, uint32_t last_raw) {
     gdl_quiet_state *const q = ctx->quiet;
@@ -491,9 +497,14 @@ static __attribute__((noinline, cold)) int gdl_block_resume_admit(recomp_context
     const uint32_t status = (uint32_t)ctx->cp0[12];
     const int delay = ctx->previous_was_branch && first_pc + ctx->pc_bias == ctx->previous_pc + 4u;
     if (!q->armed || total > q->quiet || delay || ctx->llbit || (status & 0x18u) ||
-        (!pending && (status & 7u) == 1u && ((uint32_t)ctx->cp0[13] & status & 0xff00u)) ||
-        __builtin_memcmp(rdram + (first_pc & UINT32_C(0x7FFFFF)), words, (size_t)count * 4u) != 0)
+        (!pending && (status & 7u) == 1u && ((uint32_t)ctx->cp0[13] & status & 0xff00u)))
         return 0;
+    const uint8_t *src = rdram + (first_pc & UINT32_C(0x7FFFFF));
+    for (uint32_t k = 0; k < count; ++k) {
+        uint32_t live;
+        __builtin_memcpy(&live, src + (size_t)k * 4u, 4);
+        if (live != words[k]) return 0;
+    }
     ctx->cycles += total; q->quiet -= total; q->deferred += total;
     ctx->pending_cycles = last_cost; ctx->instructions += count;
     ctx->pc = last_pc; ctx->previous_pc = last_pc; ctx->previous_instruction = last_raw;

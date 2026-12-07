@@ -317,7 +317,9 @@ InterpResult SceneInterpolator::interpolate(const SceneFrame& a, const SceneFram
         }
         if (ia < 0) {
             ++res.only_b;
-            if (opt.one_sided_hold || !first_half) emit(ob, wb, kObjOnlyB, kExNone, -1, static_cast<int>(ib));
+            // Brand-new dismembered pieces appear at the midpoint, the exact instant the departing body vanishes.
+            const bool new_limb = ob.limb_piece != 0 || ob.node >= 0xC0000000u;
+            if ((!new_limb && opt.one_sided_hold) || !first_half) emit(ob, wb, kObjOnlyB, kExNone, -1, static_cast<int>(ib));
             continue;
         }
         const SceneObject& oa = a.objects[ia];
@@ -355,9 +357,9 @@ InterpResult SceneInterpolator::interpolate(const SceneFrame& a, const SceneFram
         // keyframe morph: B's shape is the weight of its mesh against the key before it; A's shape in the same terms is
         // its own weight while the key is unchanged and 0 (A draws B's previous key) across the switch
         if (ob.key_prev_lodrec) {
-            const float wa = kind == kObjMatched ? (oa.key_prev_lodrec == ob.key_prev_lodrec ? key_shape_weight(oa) : 1.0f)
-                                                 : (oa.lodrec == ob.key_prev_lodrec ? 0.0f : 1.0f);
-            const float w = lerp(wa, key_shape_weight(ob), t);
+            const float weight_a = kind == kObjMatched ? (oa.key_prev_lodrec == ob.key_prev_lodrec ? key_shape_weight(oa) : 1.0f)
+                                                       : (oa.lodrec == ob.key_prev_lodrec ? 0.0f : 1.0f);
+            const float w = lerp(weight_a, key_shape_weight(ob), t);
             if (o.lodrec == ob.lodrec) set_morph(o, ob.key_prev_lodrec, 1.0f - w);
             else set_morph(o, ob.lodrec, w);
         }
@@ -486,6 +488,7 @@ InterpResult SceneInterpolator::interpolate(const SceneFrame& a, const SceneFram
 
     // ---- held layers: HUD blit lists, text and movies from B (design 2.6)
     out.blits = b.blits;
+    out.text_runs = b.text_runs;
     out.other_nodes = b.other_nodes;
     out.movie_frame = b.movie_frame;
     out.stats = b.stats;

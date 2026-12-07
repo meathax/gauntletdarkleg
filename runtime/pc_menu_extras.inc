@@ -73,7 +73,7 @@
     std::string profile_target;              // the profile Rename / Delete act on
     std::array<char,40> profile_name{};      // the dialog's text field
     std::string profile_dialog_error;bool profile_replace_armed=false;
-    double profile_delete_armed=-10;
+    double profile_delete_armed=-10;std::string profile_delete_name;
     ProfileStore profile_store()const{return ProfileStore(host_info().settings_file);}
     void refresh_profiles(){
         profiles=profile_store().list();profiles_listed=true;
@@ -108,7 +108,7 @@
             const std::string candidate=n==1?std::string("Couch TV"):n==2?std::string("Desk"):"Profile "+std::to_string(n-2);
             if(std::none_of(profiles.begin(),profiles.end(),[&](const SettingsProfile &p){return ProfileStore::slug(p.name)==ProfileStore::slug(candidate);}))initial=candidate;
         }
-        profile_name.fill(0);std::snprintf(profile_name.data(),profile_name.size(),"%s",initial.c_str());
+        profile_name.fill(0);std::snprintf(profile_name.data(),33,"%s",initial.c_str());   // 33 = the field's limit below
     }
     void profile_rows(){
         const auto store=profile_store();
@@ -141,9 +141,10 @@
                 const float half=std::max(40.0f,(width-8.0f)*0.5f);
                 if(ui::button(("Rename "+profile_target).c_str(),ui::Kind::Secondary,half))open_profile_dialog(ProfileDialog::Rename);
                 ImGui::SameLine(0,ui::px(8));
-                const bool armed=ImGui::GetTime()-profile_delete_armed<5.0;
+                // Armed for this profile only: switching the target within 5 s must not carry the second press over.
+                const bool armed=ImGui::GetTime()-profile_delete_armed<5.0&&profile_delete_name==profile_target;
                 if(ui::button(armed?"Press again to delete":"Delete",armed?ui::Kind::Primary:ui::Kind::Ghost,width-half-8.0f)){
-                    if(!armed)profile_delete_armed=ImGui::GetTime();
+                    if(!armed){profile_delete_armed=ImGui::GetTime();profile_delete_name=profile_target;}
                     else{
                         profile_delete_armed=-10;
                         try{profile_store().remove(profile_target);set_feedback("Profile "+profile_target+" deleted");profile_target.clear();}

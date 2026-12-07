@@ -132,6 +132,31 @@ def bridge_side_rails(rgb, src):
     return out
 
 
+def castle_interior(rgba, slate, slot):
+    """Replace exposed slate under the finished rails and crest, inside the 112-texel column."""
+    height, width = rgba.shape[:2]
+    used = width * 112 // 128
+    with Image.open(ROOT / 'assets/hud_custom/shop/moonlit_castle.webp') as image:
+        # Give the moon clearance from the crest and the wing sweeping down the right rail.
+        x = np.linspace(0, 1, used)
+        y = np.linspace(0, 1, height)
+        u = np.interp(x, (0, 0.63, 0.83, 1), (0, 0.7925, 0.9675, 1))
+        v = np.interp(y, (0, 0.13, 0.25, 1), (0, 0.03, 0.15, 1))
+        import cv2
+        map_x, map_y = np.meshgrid(u * (image.width - 1), v * (image.height - 1))
+        painting = cv2.remap(np.asarray(image.convert('RGB')), map_x.astype('float32'),
+                             map_y.astype('float32'), cv2.INTER_AREA).astype(np.float32)
+    # Retain the four slot colours in the shadows without tinting the moon or window.
+    tint = np.asarray(SLOT_COLOUR[slot], dtype=np.float32)
+    painting += (tint - tint.mean()) * 0.65
+    original = rgba[:, :used, :3].astype(np.float32)
+    difference = np.abs(original - np.clip(slate[:, :used], 0, 255).round()).max(axis=2)
+    exposed = np.clip(1 - difference / 14, 0, 1)[..., None]
+    result = rgba.copy()
+    result[:, :used, :3] = np.clip(original + exposed * (painting - original), 0, 255).round()
+    return result
+
+
 def panel(key, src, colours=None):
     """The slate panel for `key`, computed from the pack's in-progress RGBA image `src`."""
     slot = COLS.get(key, BASES.get(key))
@@ -141,7 +166,10 @@ def panel(key, src, colours=None):
     rgb = src[..., :3].astype(np.float32) * keep[..., None] + bg * (1 - keep[..., None])
     if key in COLS:
         rgb = bridge_side_rails(rgb, src)
-    return np.dstack([np.clip(rgb, 0, 255).round(), src[..., 3]]).astype(np.uint8)
+    result = np.dstack([np.clip(rgb, 0, 255).round(), src[..., 3]]).astype(np.uint8)
+    if key in COLS and (colours is None or colours == SLOT_COLOUR):
+        return castle_interior(result, bg, slot)
+    return result
 
 
 def build(key, slot, colours):

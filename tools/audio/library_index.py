@@ -11,7 +11,7 @@ import argparse, json, pathlib, re, struct
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 LIB = ROOT / "third_party/audio_library/sfx"
-EXCLUDED_SOURCES = {"soundjay"}
+EXCLUDED_SOURCES = {"soundjay", "curated_footsteps", "curated_combat"}
 # Rough quality order used to break ties when several files match a design query.
 SOURCE_RANK = {"sonniss": 9, "99sounds": 8, "bigsoundbank": 7, "wikimedia": 6, "mixkit": 5, "soundbible": 4,
                "opengameart": 3, "kenney": 2, "freesoundslibrary": 2, "archive_org": 1}

@@ -314,6 +314,7 @@ bool HeroStore::build(FileSource& files, HeroRig& rig) {
         if (sq.fps <= 0) sq.fps = 30;
         rig.seqs.push_back(sq);
     }
+    if (rig.seqs.empty()) { rig.error = "no animation sequences"; return false; }   // build_stage_frame indexes seqs[idle_seq]
     rig.idle_seq = rig.find_seq("READY");
     if (rig.idle_seq < 0) rig.idle_seq = 0;
     rig.victory_seq = rig.find_seq("VICTORY");
@@ -351,9 +352,12 @@ bool HeroStore::build(FileSource& files, HeroRig& rig) {
         wf(nd.mbnode + 0x3C + 36, nd.offset[0]); wf(nd.mbnode + 0x3C + 40, nd.offset[1]); wf(nd.mbnode + 0x3C + 44, nd.offset[2]);
     }
     // the glow object gets 0x80890 (PlayerLoad: "<prefix>CFGLOW")
+    const int cfglow_obj = find_object(rig.model, hf.prefix + "CFGLOW");
     for (auto& nd : rig.nodes)
-        if (nd.has_object && (int(s.u32(nd.mbnode + 0x10) & 0xFFFFu) == find_object(rig.model, hf.prefix + "CFGLOW")))
+        if (nd.has_object && cfglow_obj >= 0 && int(s.u32(nd.mbnode + 0x10) & 0xFFFFu) == cfglow_obj) {
             w32(nd.mbnode + 4, s.u32(nd.mbnode + 4) | 0x80890u);
+            rig.cfglow_node = nd.mbnode;
+        }
     // the weapon under the right wrist (flags 0x810)
     const int wrist = find_object(rig.model, hf.prefix + hf.wrist);
     const int weapon = find_object(rig.model, hf.weapon);
@@ -393,9 +397,13 @@ HeroRig* HeroStore::hero(FileSource& files, int cls, int colour, int level) {
 void HeroStore::bind_player(int pl, const HeroRig* rig) {
     if (pl < 0 || pl > 3) return;
     const uint32_t rec = G_PLAYERS + uint32_t(pl) * PLAYER_STRIDE;
+    w32(rec + 0x00, uint32_t(pl));
+    w32(rec + 0x04, rig ? uint32_t(rig->cls & 7) : 0u);
     w32(rec + 0x08, rig ? uint32_t(rig->cls) : 0u);
     w32(rec + 0x0C, rig ? rig->player_node : 0u);
     w32(rec + 0xC8, rig ? 1u : 0u);
+    w32(rec + 0x630, rig ? rig->cfglow_node : 0u);
+    w32(rec + 0x638, rig ? rig->weapon_node : 0u);
 }
 
 void HeroStore::pose(HeroRig& rig, int seq, float frame, const Mat34& placement) {

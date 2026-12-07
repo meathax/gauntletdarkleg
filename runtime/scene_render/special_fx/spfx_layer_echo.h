@@ -20,20 +20,20 @@ namespace gdl::spfx {
 
 inline const char* const kEchoShader = R"HLSL(
 // capture: a: tile x0, y0, size (atlas px), - | b: screen centre px, half extents px | c: view z, depth band, own hero, -
-// echo:    a: screen centre px, half extents px | b: tile uv x0, y0, size, - | c: tint rgb, opacity | d: view z, band
+// echo:    a: screen centre px, half extents px | b: tile uv x0, y0, size, - | c: tint rgb, opacity | d: view z, band, death_ghost (>0.5), age01
 // prm[0..3]: the heroes' screen ellipses (centre px, half extents px), prm[4..7]: view z, depth band, present.
 // The other characters are cut out of a capture, so a neighbour at the same depth never becomes part of an echo.
 struct EI { float4 a; float4 b; float4 c; float4 d; };
 StructuredBuffer<EI> inst : register(t3);
 struct Vs { float4 pos : SV_Position; float2 uv : TEXCOORD0; nointerpolation uint id : TEXCOORD1; };
 static const float2 quad[6] = {float2(0, 0), float2(0, 1), float2(1, 1), float2(0, 0), float2(1, 1), float2(1, 0)};
-static const float kAtlas = 1024.0;
+static const float2 kAtlas = float2(1024.0, 2048.0);
 Vs VSCapture(uint vid : SV_VertexID, uint iid : SV_InstanceID) {
     const EI e = inst[iid];
     Vs o;
     o.id = iid; o.uv = quad[vid];
     const float2 ap = e.a.xy + quad[vid] * e.a.z;
-    o.pos = float4(ap.x / kAtlas * 2.0 - 1.0, 1.0 - ap.y / kAtlas * 2.0, 0.5, 1.0);
+    o.pos = float4(ap.x / kAtlas.x * 2.0 - 1.0, 1.0 - ap.y / kAtlas.y * 2.0, 0.5, 1.0);
     return o;
 }
 float4 PSCapture(Vs i) : SV_Target {
@@ -69,11 +69,33 @@ Vs VSEcho(uint vid : SV_VertexID, uint iid : SV_InstanceID) {
 }
 float4 PSEcho(Vs i) : SV_Target {
     const EI e = inst[i.id];
-    const float4 t = tex2.SampleLevel(lin, (e.b.xy + i.uv * e.b.z) / kAtlas, 0);
+    const float2 auv = (e.b.xy + i.uv * e.b.z) / kAtlas;
+    const float4 t = tex2.SampleLevel(lin, auv, 0);
     if (t.a < 0.01) discard;
     // hidden where the scene is nearer than the echo (the live body in front of its own echo)
     const float zs = scene_z(int2(i.pos.xy));
     const float vis = saturate((zs - (e.d.x - 0.15 * e.d.y)) / max(0.15 * e.d.y, 1e-3));
+    if (e.d.z > 0.5) {
+        // Death spectral phantom afterimage: dark shadowy wraith silhouette + ghostly rim outline dissolving into smoke
+        const float2 tile_min = (e.b.xy + 1.5) / kAtlas;
+        const float2 tile_max = (e.b.xy + e.b.z - 1.5) / kAtlas;
+        const float2 cuv = clamp(auv, tile_min, tile_max);
+        const float2 du = float2(3.5 / kAtlas.x, 3.5 / kAtlas.y);
+        const float aL = tex2.SampleLevel(lin, clamp(cuv - float2(du.x, 0.0), tile_min, tile_max), 0).a;
+        const float aR = tex2.SampleLevel(lin, clamp(cuv + float2(du.x, 0.0), tile_min, tile_max), 0).a;
+        const float aU = tex2.SampleLevel(lin, clamp(cuv - float2(0.0, du.y), tile_min, tile_max), 0).a;
+        const float aD = tex2.SampleLevel(lin, clamp(cuv + float2(0.0, du.y), tile_min, tile_max), 0).a;
+        const float rim = saturate((t.a - min(min(aL, aR), min(aU, aD))) * 2.4);
+        const float age01 = saturate(e.d.w);
+        const float wn = vnoise(i.uv * 7.5 + float2(scr.w * 0.9, -scr.w * 2.2 + e.b.x * 0.03));
+        const float dissolve = smoothstep(age01 * 0.80 - 0.15, age01 * 0.80 + 0.32, wn * 0.72 + (1.0 - i.uv.y) * 0.34);
+        const float mask = t.a * vis * e.c.w * dissolve;
+        if (mask <= 0.002) discard;
+        const float shadow_a = saturate(mask * 0.78);
+        const float3 body_c = float3(0.018, 0.020, 0.038) * shadow_a;
+        const float3 rim_c = e.c.rgb * (rim * mask * (0.95 + 0.45 * wn));
+        return float4(body_c + rim_c, shadow_a);
+    }
     const float l = dot(t.rgb, float3(0.2126, 0.7152, 0.0722));
     const float3 c = e.c.rgb * (0.45 + 0.55 * l);                // additive element tint, shaded by the stored pose
     return float4(c * (t.a * vis * e.c.w), 0);
@@ -96,11 +118,11 @@ public:
             ID3DBlob* ve = post::compile(kEchoShader, "echo", "VSEcho", "vs_5_0", ic.msaa, ic.shader_cache_dir);
             ID3DBlob* pe = post::compile(kEchoShader, "echo", "PSEcho", "ps_5_0", ic.msaa, ic.shader_cache_dir);
             pso_capture_ = post::make_pso(dev_, root_, vc, pc, post::Blend::kNone, DXGI_FORMAT_R8G8B8A8_UNORM, 1, true);
-            pso_echo_ = post::make_pso(dev_, root_, ve, pe, post::Blend::kAdd, ic.colour_format, ic.msaa);
+            pso_echo_ = post::make_pso(dev_, root_, ve, pe, post::Blend::kPremulAdd, ic.colour_format, ic.msaa);
             vc->Release(); pc->Release(); ve->Release(); pe->Release();
             D3D12_HEAP_PROPERTIES hp{}; hp.Type = D3D12_HEAP_TYPE_DEFAULT;
             D3D12_RESOURCE_DESC td{};
-            td.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D; td.Width = kAtlas; td.Height = kAtlas; td.DepthOrArraySize = 1; td.MipLevels = 1;
+            td.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D; td.Width = kAtlasW; td.Height = kAtlasH; td.DepthOrArraySize = 1; td.MipLevels = 1;
             td.Format = DXGI_FORMAT_R8G8B8A8_UNORM; td.SampleDesc.Count = 1; td.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
             post::check(dev_->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &td, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, nullptr,
                                                        __uuidof(ID3D12Resource), reinterpret_cast<void**>(&atlas_)), "echo atlas");
@@ -119,7 +141,10 @@ public:
         nc_ = ng_ = 0;
         const float now = f.game_time, u = f.unit;
         const std::array<SpfxHero, 4>& heroes = hold_.get(f);
-        if (now < last_time_ - 0.01f || now > last_time_ + 2.0f) for (Slot& s : slots_) s = Slot{};   // time jumped: forget
+        if (now < last_time_ - 0.01f || now > last_time_ + 2.0f) {   // time jumped (a restart): forget, including the speed samples, whose stamps would block updates
+            for (Slot& s : slots_) s = Slot{};
+            for (int p = 0; p < 4; ++p) { hero_seen_[p] = false; speed_[p] = 0.0f; hero_t_[p] = 0.0f; }
+        }
         // ---- hero speeds (game clock; a paused frame keeps the last value)
         for (int p = 0; p < 4; ++p) {
             const SpfxHero& h = heroes[p];
@@ -134,9 +159,9 @@ public:
         }
         last_time_ = now;
         // ---- this frame's targets
-        Target tg[8];
+        Target tg[12];
         uint32_t nt = 0;
-        auto add = [&](const Target& t) { if (nt < 8) tg[nt++] = t; };
+        auto add = [&](const Target& t) { if (nt < 12) tg[nt++] = t; };
         for (int p = 0; p < 4; ++p) {
             const SpfxHero& h = heroes[p];
             if (!h.present) continue;
@@ -203,6 +228,19 @@ public:
             t.strength = 0.9f * std::max(0.6f, e.scale);
             add(t);
         }
+        // Enemy Death (kind 27) spectral phantom echoes
+        for (uint32_t di = 0; di < std::min<uint32_t>(f.death_ghost_count, 4u); ++di) {
+            const auto& dg = f.death_ghosts[di];
+            if (!dg.node) continue;
+            Target t;
+            t.key = dg.key; t.hero = dg.hero; t.node = dg.node;
+            std::memcpy(t.centre, dg.centre, 12);
+            t.ext[0] = dg.ext[0]; t.ext[1] = dg.ext[1]; t.band = dg.band;
+            t.tint[0] = 0.62f; t.tint[1] = 0.74f; t.tint[2] = 0.98f;
+            t.strength = dg.strength;
+            t.death = true;
+            add(t);
+        }
         // ---- every character's screen ellipse and depth band (cut out of the captures of the other targets)
         std::memset(heroes_cb_, 0, sizeof heroes_cb_);
         for (int p = 0; p < 4; ++p) {
@@ -226,9 +264,11 @@ public:
             if (slot < 0) continue;
             Slot& s = slots_[slot];
             s.active = true;
+            s.death = tg[k].death;
             std::memcpy(s.tint, tg[k].tint, 12); s.strength = tg[k].strength;
             std::memcpy(s.now_centre, tg[k].centre, 12);
-            if (s.snaps_taken && now - s.last_snap < kInterval) continue;
+            const float interval = s.death ? kDeathInterval : kInterval;
+            if (s.snaps_taken && now - s.last_snap < interval) continue;
             // capture now into the next snapshot of the ring
             float vc[3], px, py;
             post::to_view(v, tg[k].centre, vc);
@@ -253,14 +293,19 @@ public:
         for (int si = 0; si < kSlots; ++si) {
             Slot& s = slots_[si];
             if (!s.used) continue;
+            const float interval = s.death ? kDeathInterval : kInterval;
+            const float max_life = s.death ? kDeathLife : kLife;
+            const float fade_time = s.death ? kDeathFadeTime : kFadeTime;
+            const float min_move = s.death ? kDeathMinMove : kMinMove;
+            const float max_op = s.death ? kDeathMaxOpacity : kMaxOpacity;
             bool any = false;
             for (int r = 0; r < kSnaps; ++r) {
                 Snap& sn = s.snap[r];
                 if (!sn.valid) continue;
                 const float age = now - sn.time;
-                if (age > kLife) { sn.valid = false; continue; }
+                if (age > max_life) { sn.valid = false; continue; }
                 any = true;
-                if (age < 0.5f * kInterval || ng_ >= kMaxInst) continue;          // the live body itself
+                if (age < 0.5f * interval || ng_ >= kMaxInst) continue;          // the live body itself
                 // only where the target moved since this sample: against the next newer sample (or where it is now)
                 const float* newer = s.active ? s.now_centre : nullptr;
                 float best_t = 1e30f;
@@ -268,11 +313,13 @@ public:
                     if (q != r && s.snap[q].valid && s.snap[q].time > sn.time && s.snap[q].time < best_t) { best_t = s.snap[q].time; newer = s.snap[q].centre; }
                 if (!newer) continue;
                 float d2 = 0; for (int k = 0; k < 3; ++k) { const float d = newer[k] - sn.centre[k]; d2 += d * d; }
-                if (d2 < (kMinMove * u) * (kMinMove * u)) continue;
+                if (d2 < (min_move * u) * (min_move * u)) continue;
+                float drift_c[3] = {sn.centre[0], sn.centre[1] + (s.death ? 0.45f * age : 0.0f), sn.centre[2]};
                 float vc[3], px, py;
-                post::to_view(v, sn.centre, vc);
+                post::to_view(v, drift_c, vc);
                 if (!spfx_project(v, vc, px, py)) continue;
-                const float fade = std::max(0.0f, 1.0f - age / kFadeTime);
+                const float age01 = std::clamp(age / fade_time, 0.0f, 1.0f);
+                const float fade = std::max(0.0f, 1.0f - age01);
                 if (fade <= 0.0f) continue;
                 EI& g = ghost_[ng_++];
                 g = EI{};
@@ -281,8 +328,9 @@ public:
                 g.b[0] = static_cast<float>(r * kTile); g.b[1] = static_cast<float>(si * kTile); g.b[2] = static_cast<float>(kTile);
                 const float mx = std::max({s.tint[0], s.tint[1], s.tint[2], 1e-3f});
                 for (int k = 0; k < 3; ++k) g.c[k] = s.tint[k] / mx;
-                g.c[3] = kMaxOpacity * std::min(1.0f, s.strength) * fade;   // at most 0.35 at the newest, 0 at 8 frames
+                g.c[3] = max_op * std::min(1.0f, s.strength) * fade;
                 g.d[0] = vc[2] + 0.35f * sn.band; g.d[1] = sn.band;
+                g.d[2] = s.death ? 1.0f : 0.0f; g.d[3] = age01;
             }
             if (!any && !s.active) s = Slot{};
         }
@@ -316,8 +364,8 @@ public:
                 const D3D12_CPU_DESCRIPTOR_HANDLE atlas_rtv = rtv_heap_->GetCPUDescriptorHandleForHeapStart();
                 D3D12_CPU_DESCRIPTOR_HANDLE mask_rtv = atlas_rtv;
                 mask_rtv.ptr += rtv_step_;
-                const D3D12_VIEWPORT avp{0, 0, static_cast<float>(kAtlas), static_cast<float>(kAtlas), 0, 1};
-                const D3D12_RECT asr{0, 0, static_cast<LONG>(kAtlas), static_cast<LONG>(kAtlas)};
+                const D3D12_VIEWPORT avp{0, 0, static_cast<float>(kAtlasW), static_cast<float>(kAtlasH), 0, 1};
+                const D3D12_RECT asr{0, 0, static_cast<LONG>(kAtlasW), static_cast<LONG>(kAtlasH)};
                 auto bind_capture = [&]() {
                     c.cmd->OMSetRenderTargets(1, &atlas_rtv, FALSE, nullptr);
                     c.cmd->RSSetViewports(1, &avp);
@@ -404,17 +452,22 @@ private:
     struct EI { float a[4]; float b[4]; float c[4]; float d[4]; };
     struct CaptureCB { post::PreludeCB p; float heroes[8][4]; };
     static_assert(sizeof(EI) == 64);
-    struct Target { int hero = -1; uint32_t node = 0; uint64_t key = 0; float centre[3] = {}; float ext[2] = {}; float band = 1; float tint[3] = {1, 1, 1}; float strength = 1; };
+    struct Target { int hero = -1; uint32_t node = 0; uint64_t key = 0; float centre[3] = {}; float ext[2] = {}; float band = 1; float tint[3] = {1, 1, 1}; float strength = 1; bool death = false; };
     struct Snap { bool valid = false; float time = 0; float centre[3] = {}; float ext[2] = {}; float band = 1; };
-    static constexpr int kSlots = 4, kSnaps = 4;
-    static constexpr uint32_t kTile = 256, kAtlas = 1024, kMaxInst = kSlots * kSnaps;
+    static constexpr int kSlots = 8, kSnaps = 4;
+    static constexpr uint32_t kTile = 256, kAtlasW = 1024, kAtlasH = 2048, kMaxInst = kSlots * kSnaps;
     static constexpr float kInterval = 8.0f / 60.0f / 3.0f;   // three echoes over 8 frames
     static constexpr float kLife = 9.0f / 60.0f;
     static constexpr float kFadeTime = 8.0f / 60.0f;          // opacity reaches 0 at 8 frames
     static constexpr float kMaxOpacity = 0.35f;
     static constexpr float kMinMove = 0.25f;                   // u between samples, else no echo (stationary, idle sway)
+    static constexpr float kDeathInterval = 0.068f;            // haunting slower phantom afterimages for Death
+    static constexpr float kDeathLife = 0.42f;
+    static constexpr float kDeathFadeTime = 0.38f;
+    static constexpr float kDeathMaxOpacity = 0.58f;
+    static constexpr float kDeathMinMove = 0.14f;
     struct Slot {
-        bool used = false, active = false;
+        bool used = false, active = false, death = false;
         uint64_t key = 0;
         float tint[3] = {1, 1, 1}, strength = 1;
         float last_snap = -1e9f;
@@ -433,7 +486,7 @@ private:
     ID3D12Resource* mask_old_ = nullptr;
     uint32_t mask_w_ = 0, mask_h_ = 0;
     SIZE_T rtv_step_ = 0;
-    uint32_t capture_node_[16] = {};
+    uint32_t capture_node_[kMaxInst] = {};
     bool srv_made_ = false;
     post::Timer timer_;
     post::HeroHold hold_;

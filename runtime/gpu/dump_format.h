@@ -34,8 +34,10 @@ public:
         if(!file_)throw std::runtime_error("cannot open dump "+path);
         std::setvbuf(file_,nullptr,_IOFBF,size_t(16)<<20);
         uint32_t header[4];
-        if(std::fread(header,4,4,file_)!=4||header[0]!=dump_magic0||header[1]!=dump_magic1||header[2]!=dump_version)
+        if(std::fread(header,4,4,file_)!=4||header[0]!=dump_magic0||header[1]!=dump_magic1||header[2]!=dump_version) {
+            std::fclose(file_);file_=nullptr;   // the destructor does not run when the constructor throws
             throw std::runtime_error("not a GDLVDMP1 version 1 dump: "+path);
+        }
     }
     ~DumpReader(){if(file_)std::fclose(file_);}
     DumpReader(const DumpReader&)=delete;

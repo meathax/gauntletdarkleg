@@ -315,7 +315,8 @@ inline void desert(Ctx& c) {
         const float y = sand_y(z) + 0.2f + 0.5f * rnd(4007, i);
         const float edge = smooth01(-15.0f, -11.0f, x) * (1.0f - smooth01(11.0f, 15.0f, x));
         const float breathe = 0.7f + 0.3f * std::sin(t * 0.3f + i * 1.7f);
-        c.sprite(kFogAlpha, x, y, z, 3.0f + 3.0f * rnd(4009, i), 0.5f + 0.4f * rnd(4011, i), 0.95f, 0.66f, 0.30f, 0.10f * edge * breathe);
+        c.mist(kFogAlpha, x, y, z, 3.2f + 3.0f * rnd(4009, i), 0.55f + 0.42f * rnd(4011, i), 0.95f, 0.68f, 0.32f, 0.14f * edge * breathe,
+               0.02f * std::sin(i), static_cast<uint32_t>(i * 9 + 5));
     }
     for (int s = -1; s <= 1; s += 2) {
         for (int i = 0; i < 26; ++i) {

@@ -58,6 +58,7 @@ std::vector<Block> load(const std::string &in) {
         size_t i = 24;
         while (i + 12 <= b.size()) {
             uint32_t h[3]; std::memcpy(h, &b[i], 12); i += 12;
+            if (!h[1] || size_t(h[2]) * 4 > b.size() - i) throw std::runtime_error("truncated GDLPCM1 file: " + in);
             Block blk{h[0], h[1], std::vector<int16_t>(size_t(h[2]) * 2)};
             std::memcpy(blk.pcm.data(), &b[i], size_t(h[2]) * 4); i += size_t(h[2]) * 4;
             blocks.push_back(std::move(blk));

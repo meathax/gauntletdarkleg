@@ -1,5 +1,6 @@
 #include "hero_roster.h"
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <cstdio>
@@ -291,7 +292,7 @@ void poll(const Guest &g, const uint8_t *nvram, size_t nvram_size, double now) {
         const std::vector<uint8_t> records(nvram + kNvRecords, nvram + std::min(nvram_size, kNvRecords + kNvCapacity * kNvRecordBytes));
         std::lock_guard<std::mutex> lock(h.mutex);
         if (h.have_records && records != h.last_records) {
-            for (size_t i = 0; i * kNvRecordBytes < records.size(); ++i) {
+            for (size_t i = 0; (i + 1) * kNvRecordBytes <= records.size(); ++i) {   // whole records only: parse_record and memcmp read 0x70 bytes
                 const size_t o = i * kNvRecordBytes;
                 if (o + kNvRecordBytes > h.last_records.size() ||
                     std::memcmp(&records[o], &h.last_records[o], kNvRecordBytes) != 0) changed_records.push_back(i);
@@ -377,8 +378,8 @@ std::vector<SaveNote> take_save_notes() {
 namespace {
 uint32_t crc_table(uint32_t n) { uint32_t c = n; for (int k = 0; k < 8; ++k) c = c & 1 ? 0xEDB88320u ^ (c >> 1) : c >> 1; return c; }
 uint32_t crc32(const uint8_t *p, size_t n, uint32_t c = 0) {
-    static uint32_t t[256]; static bool init = false;
-    if (!init) { for (uint32_t i = 0; i < 256; ++i) t[i] = crc_table(i); init = true; }
+    // Built once under the C++ static-init lock: write_png can run on several threads.
+    static const std::array<uint32_t, 256> t = [] { std::array<uint32_t, 256> a{}; for (uint32_t i = 0; i < 256; ++i) a[i] = crc_table(i); return a; }();
     c = ~c;
     for (size_t i = 0; i < n; ++i) c = t[(c ^ p[i]) & 0xFF] ^ (c >> 8);
     return ~c;
@@ -429,7 +430,7 @@ bool write_png(const std::string &path, const Image &im) {
     std::filesystem::create_directories(target.parent_path(), ec);
     {
         std::ofstream f(temp, std::ios::binary | std::ios::trunc);
-        if (!f.write(reinterpret_cast<const char *>(o.data()), std::streamsize(o.size()))) return false;
+        if (!f.write(reinterpret_cast<const char *>(o.data()), std::streamsize(o.size()))) { f.close(); std::filesystem::remove(temp, ec); return false; }
     }
     std::filesystem::rename(temp, target, ec);
     if (ec) { std::filesystem::remove(temp, ec); return false; }

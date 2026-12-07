@@ -5,6 +5,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <mutex>
 #include <vector>
 
 namespace gdl {
@@ -14,8 +15,57 @@ namespace gdl {
 enum CombatSound : unsigned {
     BowSnap = 1, SurfaceTick = 2, CreatureThud = 4,
     BoneClatter = 8, WoodKnock = 16, StoneThud = 32, MeatSlap = 64, SlimeSplat = 128, IceShatter = 256,
+    GoreBurstSplat = 512,
 };
-inline constexpr unsigned kCombatVoices = 9;
+inline constexpr unsigned kCombatVoices = 10;
+inline constexpr unsigned kSyntheticGoreMask =
+    BoneClatter | WoodKnock | StoneThud | MeatSlap | SlimeSplat | IceShatter | GoreBurstSplat;
+
+// When HD Sound is active, 3D spatialized gore/gib foley plays via SoundEngine ("GORE/*") and the synthetic
+// sine-wave gore beeps above are muted. Switching Settings > Audio > HD sound to Original clears this flag.
+inline std::atomic<bool> hd_gore_audio_active{false};
+
+struct PendingGoreCue {
+    const char *name = nullptr;  // static literal under bank "GORE"
+    float pos[3] = {0.f, 0.f, 0.f};
+    float game_time = 0.f;
+};
+
+inline std::mutex &gore_cue_mutex() { static std::mutex m; return m; }
+inline std::vector<PendingGoreCue> &gore_cue_queue() { static std::vector<PendingGoreCue> q; return q; }
+
+inline void push_gore_cue(const char *name, const float pos[3], float game_time) {
+    if (!name || !hd_gore_audio_active.load(std::memory_order_relaxed)) return;
+    std::lock_guard<std::mutex> lock(gore_cue_mutex());
+    auto &q = gore_cue_queue();
+    if (q.size() >= 64) return;
+    PendingGoreCue c;
+    c.name = name;
+    if (pos) { c.pos[0] = pos[0]; c.pos[1] = pos[1]; c.pos[2] = pos[2]; }
+    c.game_time = game_time;
+    q.push_back(c);
+}
+
+inline void drain_gore_cues(std::vector<PendingGoreCue> &out) {
+    out.clear();
+    std::lock_guard<std::mutex> lock(gore_cue_mutex());
+    auto &q = gore_cue_queue();
+    if (!q.empty()) out.swap(q);
+}
+
+inline const char *gore_landing_cue_name(unsigned material, bool first) {
+    // order of gdl::scene::GoreMaterial: flesh, ichor, bone, wood, stone, ice, ectoplasm, acid, charred, glow
+    switch (material) {
+        case 0: return first ? "GIB_FLESH_LAND" : nullptr;
+        case 1: case 7: return first ? "GIB_SLIME_SPLAT" : nullptr;
+        case 2: return "GIB_BONE_CLATTER";
+        case 3: return "GIB_WOOD_CLACK";
+        case 4: case 8: return first ? "GIB_STONE_CRUMBLE" : nullptr;
+        case 5: return first ? "GIB_ICE_SHATTER" : nullptr;
+        case 6: return first ? "GIB_ECTO_WISP" : nullptr;
+        default: return nullptr;
+    }
+}
 
 // Capture and PCM playback run on different threads. Coalesce simultaneous
 // contacts so a volley cannot stack dozens of transients into one audio block.
@@ -25,7 +75,7 @@ struct CombatVoices {
     std::array<float, kCombatVoices> low{};      // one-pole low-pass state (thuds, slaps)
     uint32_t noise = 5489u;
     void mix(std::vector<float>& stereo, double rate, unsigned events) {
-        constexpr float durations[kCombatVoices] = {.036f, .022f, .065f, .030f, .048f, .095f, .075f, .095f, .150f};
+        constexpr float durations[kCombatVoices] = {.036f, .022f, .065f, .030f, .048f, .095f, .085f, .105f, .155f, .165f};
         for (unsigned i = 0; i < kCombatVoices; ++i)
             if (events & (1u << i)) { remaining[i] = durations[i]; low[i] = 0.f; }
         const float step = 1.f / static_cast<float>(rate);
@@ -55,20 +105,27 @@ struct CombatVoices {
                     low[i] += .08f * (hiss - low[i]);
                     sample += env * env * (.009f * std::sin(tau * 92.f * t) + .010f * low[i]);
                     break;
-                case 6:                          // meat: a wet, muffled slap
-                    low[i] += .22f * (hiss - low[i]);
-                    sample += env * env * (.012f * low[i] + .005f * env * std::sin(tau * 160.f * t));
+                case 6:                          // meat: a wet, chunky slap with low thump
+                    low[i] += .24f * (hiss - low[i]);
+                    sample += env * env * (.016f * low[i] + .0075f * env * std::sin(tau * (175.f - 650.f * t) * t) + .003f * env * env * hiss);
                     break;
-                case 7: {                        // slime: a squelch, pitch falling
-                    low[i] += .30f * (hiss - low[i]);
-                    const float hz = 420.f - 2600.f * t;
-                    sample += env * env * (.005f * std::sin(tau * std::max(hz, 120.f) * t) + .006f * low[i]);
+                case 7: {                        // slime: a juicy squelch, pitch falling
+                    low[i] += .32f * (hiss - low[i]);
+                    const float hz = 460.f - 2800.f * t;
+                    sample += env * env * (.007f * std::sin(tau * std::max(hz, 115.f) * t) + .009f * low[i]);
                     break;
                 }
                 case 8:                          // ice: glassy tinkle
-                    sample += env * std::sqrt(env) * (.0028f * std::sin(tau * 3400.f * t) + .0022f * std::sin(tau * 4730.f * t) * env +
-                                                      .0016f * std::sin(tau * 6120.f * t) * env * env + .0015f * hiss * env * env);
+                    sample += env * std::sqrt(env) * (.0032f * std::sin(tau * 3400.f * t) + .0025f * std::sin(tau * 4730.f * t) * env +
+                                                      .0018f * std::sin(tau * 6120.f * t) * env * env + .0018f * hiss * env * env);
                     break;
+                case 9: {                        // gore burst: visceral wet rupture + sub-thump + bone crunch transient
+                    low[i] += .20f * (hiss - low[i]);
+                    const float thump = std::sin(tau * std::max(55.f, 190.f - 950.f * t) * t);
+                    const float crunch = t < 0.035f ? (1.f - t / 0.035f) * (.008f * hiss + .006f * std::sin(tau * 1350.f * t)) : 0.f;
+                    sample += env * env * (.014f * low[i] + .011f * env * thump) + crunch;
+                    break;
+                }
                 }
                 remaining[i] -= step;
             }

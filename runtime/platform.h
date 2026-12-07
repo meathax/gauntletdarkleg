@@ -72,6 +72,11 @@ public:
     // Thread-safe exchange with the simulation owner; no SDL calls.
     uint32_t requested_render_options() const;
     void set_simulation_cycles(uint64_t relative_cycles);
+    // Audio reserve (seamless screen changes): how far the pacing runs the game ahead of real time outside play, in
+    // milliseconds. The host audio queue holds that much more sound, and its rate control aims there too.
+    void set_audio_reserve_ms(double ms);
+    // The host audio queue in milliseconds, smoothed; negative while no sound has been queued for a quarter second.
+    double audio_queue_ms() const;
     // samples: interleaved float frames of `channels` (2 = L,R; 6/8 = SDL 5.1/7.1 order).
     void submit_audio(const float *samples,size_t frames,unsigned source_rate,float frequency_ratio=1.0f,unsigned channels=2);
     void submit_dcs_audio(const int16_t *samples,size_t frames,uint32_t hz_numerator,uint32_t hz_denominator,
@@ -82,6 +87,9 @@ public:
     // screen is up, at half its normal volume; fades in and out with the title. UI thread.
     // normal: the factor that brings the PCM to the game's own level for it.
     void set_title_music(std::vector<int16_t> pcm,unsigned rate,float normal);
+    // The rest of the title playlist: load(i) returns track i (same rate), called off the UI thread; track 0 is the
+    // one given to set_title_music. Tracks play in turn and cycle. UI thread.
+    void set_title_playlist(std::function<std::vector<int16_t>(size_t)> load,size_t tracks);
     void title(const std::string &text);
     // Bring the game window to the front and give it keyboard focus. Gameplay
     // input (keyboard and controllers) is ignored while the window is not
@@ -135,6 +143,7 @@ public:
     void set_title_join_progress(int joining); // the player being pressed in now (-1 none)
     void release_title_join(int player);       // that player's join was given up
     void hold_title_start(bool on);            // a hero's start: the title stays black until the game is up (FrontEnd::hold_start)
+    bool front_end_start_black() const;        // true once the start-game curtain has reached full black (FrontEnd::start_black)
     std::array<JoinSlot,4> title_join_slots() const;
     // ---- The save (docs/save_game.md). UI thread.
     void set_title_continue(const std::string &name);   // Continue plays this hero; empty: no Continue
@@ -143,6 +152,8 @@ public:
     // Every machine checkpoint of a party carries its seat table (save_profile.h); the sink gets it on the
     // simulation thread before play resumes, on the host too.
     void set_multiplayer_seat_sink(std::function<void(const std::vector<uint8_t>&)> sink);
+    // Called from the multiplayer service thread when input or ticks arrive (no locks held).
+    void set_multiplayer_wake(std::function<void()> wake);
     // Diagnostic: the running front-end transition (FrontEnd::transition_phase).
     std::string front_end_transition(float *progress=nullptr) const;
     // Multiplayer input is authoritative only while a network session is active.
@@ -157,13 +168,11 @@ public:
     // active_players (optional): the tick's authoritative seat mask (bit p = player p seated).
     std::optional<std::array<PadState,4>> multiplayer_inputs(
         std::uint64_t tick,const PadState& local_pad,std::uint16_t *active_players=nullptr);
+    // Online guest: microseconds to move the game clock earlier (negative: later) so it stays
+    // just behind the host's ticks; consumed by the call.
+    std::int64_t multiplayer_take_clock_nudge_us();
     // Diagnostic: save the next presented picture (window pixels) as PPM.
     void request_capture(const std::string &path);
-    // Debug save states (docs/debug_save_states.md): F6 in the game makes a new folder under this root, asks
-    // for a picture of the screen into it and raises a request the simulation takes at its next host poll.
-    void set_debug_state_root(const std::string &root);   // before the window runs; empty: F6 does nothing
-    std::string take_debug_state_request();                // simulation thread: the folder to fill, "" none
-    void note_debug_state(const std::string &text);        // any thread: a short pop-up ("Debug state saved")
     // ---- Host screens (runtime/ui): the first-run import and the players screen. Shown above
     // everything (the settings menu stays open underneath); UI thread.
     void show_screen(std::shared_ptr<HostScreen> screen);
@@ -192,6 +201,9 @@ public:
     // Rumble on a player's controller (low and high frequency motor 0..1, duration ms); no-op
     // without a controller, with rumble off for that player, or a pad without motors.
     void rumble(int player,float low,float high,unsigned ms);
+    // A player's turbo charged to tier 1..3 (rage 30, 60, full): the rising chime and a rumble tick (a double thump at
+    // full), any thread, played by pump(); no-op with turbo ready cues off for that player (rumble also needs rumble on).
+    void turbo_cue(int player,int tier);
 private:
     void audio_feeder_main();
     void push_audio_record(const uint32_t *header,size_t header_words,const uint32_t *payload,size_t payload_words);

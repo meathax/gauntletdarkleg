@@ -45,6 +45,7 @@ enum class SourceMode : uint32_t {
     AsIs = 0,            // feed the input texture to the chain unchanged
     DownsampleToBase,    // box-filter (linear light) to the base picture size
     ScanStructure,       // keep the input width, box-filter vertically to base_height lines
+    PointToBase,         // nearest texel at each base pixel centre: the arcade's own 1x grid (F9 stock view)
 };
 
 enum class ViewportMode : uint32_t {

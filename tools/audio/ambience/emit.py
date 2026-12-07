@@ -6,6 +6,7 @@ ambience-only map and writes calibration.json: the per-level trim that brings it
 build_sound_map.py calls ambience_lines() for the full map.
 """
 import json
+import math
 import pathlib
 import re
 import statistics
@@ -19,7 +20,21 @@ import levels as L  # noqa: E402
 
 LIB = ROOT / "third_party/audio_library/sfx"
 CAL = HERE / "calibration.json"
-MAIN_MAX, LAYER_MAX = 45, 30  # seconds per bed file: main layer, other layers (beds stream from the pack, docs/audio/AMBIENCE.md)
+MAIN_MAX, LAYER_MAX = 90, 60  # seconds decoded per uncut bed file: main layer, other layers (docs/audio/AMBIENCE.md)
+PREVIEW_EXES = ("build/amb_tests/gdl_ambience_preview.exe", "build/play-current/gdl_ambience_preview.exe")
+
+
+def _cut_seconds():
+    """Loop windows cut by cuts.py are decoded whole: file (relative to LIB) -> its length in seconds."""
+    out = {}
+    for m in LIB.glob("*/ambience_cuts/MANIFEST.json"):
+        for e in json.loads(m.read_text(encoding="utf-8")):
+            if e.get("kind") == "window":
+                out[e["file"].split("audio_library/sfx/", 1)[1]] = math.ceil(e["seconds"])
+    return out
+
+
+CUTS = _cut_seconds()
 MASTER = "master_gain_db -3"  # as in the full map (build_sound_map.py): it scales the ambience too
 KOFFSET = 2.1  # level targets are in RMS-like dBFS; loudness target = target + KOFFSET (same average level)
 BASE = 20.0                   # beds are normalised to -20 dBFS RMS: a bed at gain g plays at about g - 20 dBFS
@@ -37,6 +52,8 @@ def entries(level_id):
 def lines_for(scope, items, trim, prefix, missing, lengths=None):
     out = []
     first_bed = True
+    verbs = [e for e in items if e[0] == "verb"]
+    items = [e for e in items if e[0] != "verb" or e is verbs[-1]]  # a level's own verb overrides its palette's
     for e in items:
         if e[0] == "bed":
             _, gain, max_s, files = e
@@ -44,12 +61,14 @@ def lines_for(scope, items, trim, prefix, missing, lengths=None):
             missing.update(f for f in files if f not in ok)
             if not ok:
                 continue
-            m = MAIN_MAX if first_bed else LAYER_MAX
+            cap = max_s or (MAIN_MAX if first_bed else LAYER_MAX)
             first_bed = False
+            own = {f: CUTS.get(f, cap) for f in ok}  # a loop window plays whole; other recordings up to the cap
             if lengths is not None:
                 for f in ok:
-                    lengths[f] = max(lengths.get(f, 0), m)
-                m = max(lengths.get(f, m) for f in ok)  # one decoded length per file: shared clips decode once
+                    lengths[f] = max(lengths.get(f, 0), own[f])
+                own = {f: lengths[f] for f in ok}  # one decoded length per file: shared clips decode once
+            m = max(own.values())
             out.append(f"ambience {scope} {gain + trim:.1f} max={m} " + " ".join(q(f, prefix) for f in ok))
         elif e[0] == "verb":
             out.append(f"ambverb {scope} {e[1]} {e[2]} {e[3]}")
@@ -92,11 +111,19 @@ def _ambience_lines(prefix, cal, lengths):
         out += lines_for(str(realm), L.P[pal], statistics.median(ts), prefix, missing, lengths)
     out.append("# default")
     out += lines_for("default", L.P[L.DEFAULT], statistics.median(trims.values()), prefix, missing, lengths)
+    out.append("# Dynamic realm weather layers (W1=rain, W2=blizzard, W3=embers, W4=sandstorm; outdoor only when active)")
+    for wkind in sorted(L.WEATHER_BEDS):
+        out += lines_for(f"W{wkind}", L.WEATHER_BEDS[wkind], 0.0, prefix, missing, lengths)
+    th_gain, th_pitch, th_max, th_files = L.WEATHER_THUNDER
+    th_ok = [f for f in th_files if (LIB / f).exists()]
+    missing.update(f for f in th_files if f not in th_ok)
+    if th_ok:
+        out.append(f"WEATHER/THUNDER layer {th_gain:.1f} {th_pitch} max={th_max} " + " ".join(q(f, prefix) for f in th_ok))
     return out, sorted(missing)
 
 
 def calibrate(passes, seconds):
-    exe = ROOT / "build/amb_tests/gdl_ambience_preview.exe"
+    exe = next((ROOT / x for x in PREVIEW_EXES if (ROOT / x).exists()), ROOT / PREVIEW_EXES[0])
     tmp = ROOT / "build/amb_preview"
     tmp.mkdir(parents=True, exist_ok=True)
     cal = load_cal()

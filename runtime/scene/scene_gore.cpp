@@ -166,20 +166,33 @@ void GoreState::clear() {
     pools.clear();
     fragments.clear();
     drops.clear();
+    ribbons.clear();
     bursts.clear();
 }
 
 void GoreState::reserve_default() {
-    pools.reserve(768);
-    fragments.reserve(4096);
+    pools.reserve(1536);
+    fragments.reserve(2048);
     drops.reserve(16384);
-    bursts.reserve(64);
+    ribbons.reserve(384);
+    bursts.reserve(128);
 }
 
 void GoreTracker::add_limb_bleed(std::span<const LimbBleed> bleed, GoreState& out, const GuestRam& ram) {
-    if (level_ == GoreLevel::kOff || bleed.empty()) return;
+    if (bleed.empty()) return;
+    // Record landing audio even when gore_level is Off if dismemberment is on.
+    for (const LimbBleed& b : bleed) {
+        if (b.falls) continue;
+        const GoreMaterial mat = b.element == 3 ? GoreMaterial::kIce : gore_profile(b.kind).material;
+        if (limb_lands_.size() < 256) {
+            limb_lands_.push_back({b.born + b.flight, mat, true, {b.land[0], b.floor_y, b.land[2]}});
+            if (b.bounce_t > 0.0f) limb_lands_.push_back({b.born + b.bounce_t, mat, false, {b.rest[0], b.floor_y, b.rest[2]}});
+        }
+    }
+    if (level_ == GoreLevel::kOff) return;
     const size_t pools_start = state_.pools.size(), fragments_start = state_.fragments.size(),
-                 drops_start = state_.drops.size();
+                 drops_start = state_.drops.size(), splashes_start = state_.splashes.size(),
+                 ribbons_start = state_.ribbons.size();
     for (const LimbBleed& b : bleed) {
         const GoreProfile& base = gore_profile(b.kind);
         GoreProfile p = base;
@@ -197,42 +210,43 @@ void GoreTracker::add_limb_bleed(std::span<const LimbBleed> bleed, GoreState& ou
         const bool cauterised = p.material == GoreMaterial::kCharred;
         uint32_t random = b.seed ? b.seed : 1u;
         const float scale = std::min(clamp_scale(b.height) * p.scale, 5.0f);
-        auto rest_pool = [&](float alpha, float size, float grow) {
+        const float lift = std::min(std::sqrt(scale), 1.38f);
+        auto rest_pool = [&](const float at_pos[3], float angle, float stretch, float alpha, float size, float grow, float delay) {
+            if (b.falls) return;
             GorePool pool;
-            pool.center[0] = b.rest[0]; pool.center[1] = b.floor_y + 0.018f; pool.center[2] = b.rest[2];
-            const float r = std::clamp(b.radius, 0.15f * scale, 0.9f * scale) * size;
-            pool.radius_x = r * (1.0f + random_unit(random) * 0.6f);
-            pool.radius_z = pool.radius_x * (0.6f + random_unit(random) * 0.35f);
-            pool.angle = random_unit(random) * 2.0f * kPi;
+            pool.center[0] = at_pos[0]; pool.center[1] = b.floor_y + 0.018f; pool.center[2] = at_pos[2];
+            const float r = std::clamp(b.radius, 0.16f * scale, 1.05f * scale) * size;
+            pool.radius_x = r * (1.08f + random_unit(random) * 0.60f) * stretch;
+            pool.radius_z = r * (0.72f + random_unit(random) * 0.36f);
+            pool.angle = angle;
             std::copy(p.fluid.begin(), p.fluid.end(), pool.colour);
             pool.alpha = alpha;
-            pool.born = b.born + b.settle + 0.05f;
+            pool.born = b.born + b.settle + delay;
             pool.grow = grow;
             pool.seed = random_next(random);
             pool.material = p.material;
             state_.pools.push_back(pool);
         };
         if (dry) {
-            // splinters, grit or ice shards knocked off where the piece hits the floor, and a faint dust patch
-            const unsigned chips = std::clamp(amount_for(2u, level_) / 2u, 1u, 7u);
-            float land[3];
-            for (int k = 0; k < 3; ++k) land[k] = b.origin[k] + b.velocity[k] * b.flight;
-            land[1] = b.floor_y + 0.05f;
+            if (b.falls) continue;
+            // splinters, grit or ice shards knocked off where the piece slams the floor, and a dust patch
+            const unsigned chips = std::clamp(amount_for(b.overkill ? 3u : 2u, level_) / 2u, 1u, 10u);
+            const float land[3] = {b.land[0], b.floor_y + 0.05f, b.land[2]};
             for (unsigned i = 0; i < chips; ++i) {
                 const float a = random_unit(random) * 2.0f * kPi;
-                const float outward = (0.8f + random_unit(random) * 2.0f) * scale;
+                const float outward = (0.9f + random_unit(random) * 2.4f) * scale;
                 GoreFragment chip;
                 std::copy_n(land, 3, chip.origin);
                 chip.floor_y = b.floor_y + 0.012f;
-                chip.velocity[0] = std::cos(a) * outward + b.velocity[0] * 0.2f;
-                chip.velocity[1] = (1.6f + random_unit(random) * 2.6f) * std::min(std::sqrt(scale), 1.35f);
-                chip.velocity[2] = std::sin(a) * outward + b.velocity[2] * 0.2f;
-                chip.radius = std::clamp((0.04f + random_unit(random) * 0.06f) * scale, 0.035f, 0.16f);
+                chip.velocity[0] = std::cos(a) * outward + b.velocity[0] * 0.25f;
+                chip.velocity[1] = (1.8f + random_unit(random) * 3.0f) * lift;
+                chip.velocity[2] = std::sin(a) * outward + b.velocity[2] * 0.25f;
+                chip.radius = std::clamp((0.045f + random_unit(random) * 0.065f) * scale, 0.035f, 0.18f);
                 chip.born = b.born + b.flight;
                 chip.bounce = material_bounce(p.material);
                 for (int axis = 0; axis < 3; ++axis) {
                     chip.rotation[axis] = random_unit(random) * 2.0f * kPi;
-                    chip.spin[axis] = (random_unit(random) * 2.0f - 1.0f) * 12.0f;
+                    chip.spin[axis] = (random_unit(random) * 2.0f - 1.0f) * 14.0f;
                 }
                 std::copy(p.debris.begin(), p.debris.end(), chip.colour);
                 chip.seed = random_next(random);
@@ -242,13 +256,38 @@ void GoreTracker::add_limb_bleed(std::span<const LimbBleed> bleed, GoreState& ou
                 chip.flight = gore_fragment_path(chip).total;
                 state_.fragments.push_back(chip);
             }
-            rest_pool(0.34f, 0.75f, 0.45f);
+            rest_pool(b.rest, random_unit(random) * 2.0f * kPi, 1.0f, 0.38f, 0.80f, 0.45f, 0.04f);
             continue;
         }
         auto at = [&](float t, float pos[3], float vel[3]) {
             for (int k = 0; k < 3; ++k) { pos[k] = b.origin[k] + b.velocity[k] * t; vel[k] = b.velocity[k]; }
             pos[1] -= 0.5f * b.gravity * t * t;
             vel[1] -= b.gravity * t;
+        };
+        // Exact rotating severed-stump world position, outward normal, and tangential centrifugal velocity at time t!
+        auto stump_at = [&](float t, float pos[3], float vel[3], float out_dir[3]) {
+            float p_ctr[3], p_vel[3];
+            at(t, p_ctr, p_vel);
+            const float ang = b.spin * t;
+            const float c = std::cos(ang), s = std::sin(ang), C = 1.0f - c;
+            const float x = b.axis[0], y = b.axis[1], z = b.axis[2];
+            const float R[9] = {c + x * x * C, x * y * C - z * s, x * z * C + y * s,
+                                y * x * C + z * s, c + y * y * C, y * z * C - x * s,
+                                z * x * C - y * s, z * y * C + x * s, c + z * z * C};
+            float roff[3], rdir[3];
+            for (int row = 0; row < 3; ++row) {
+                roff[row] = R[row * 3] * b.stump_offset[0] + R[row * 3 + 1] * b.stump_offset[1] + R[row * 3 + 2] * b.stump_offset[2];
+                rdir[row] = R[row * 3] * b.stump_dir[0] + R[row * 3 + 1] * b.stump_dir[1] + R[row * 3 + 2] * b.stump_dir[2];
+            }
+            // omega x r_off: real centrifugal whip velocity flinging blood off the spinning severed end
+            const float wx = x * b.spin, wy = y * b.spin, wz = z * b.spin;
+            const float tang[3] = {wy * roff[2] - wz * roff[1], wz * roff[0] - wx * roff[2], wx * roff[1] - wy * roff[0]};
+            for (int k = 0; k < 3; ++k) {
+                pos[k] = p_ctr[k] + roff[k];
+                vel[k] = p_vel[k] + tang[k] * 0.65f;
+                out_dir[k] = rdir[k];
+            }
+            pos[1] = std::max(pos[1], b.floor_y + 0.04f);
         };
         auto push_drop = [&](GoreDrop drop) {
             drop.floor_y = b.floor_y + 0.024f;
@@ -258,53 +297,286 @@ void GoreTracker::add_limb_bleed(std::span<const LimbBleed> bleed, GoreState& ou
             drop.material = p.material;
             state_.drops.push_back(drop);
         };
-        // a trail of drops shed along the arc, thrown off the tumbling piece
-        unsigned trail = amount_for(2u, level_);
-        if (cauterised) trail = (trail + 1u) / 2u;
+        // 1. High-pressure arterial blood burst erupting directly out of this piece's severed stump at split time!
+        float s0_pos[3], s0_vel[3], s0_dir[3];
+        stump_at(0.0f, s0_pos, s0_vel, s0_dir);
+        const unsigned sever_base = std::clamp(amount_for(b.overkill ? 4u : 3u, level_) / 2u + 3u, 3u, 14u);
+        const unsigned sever_count = cauterised ? std::max(2u, sever_base / 2u) : sever_base;
+        for (unsigned i = 0; i < sever_count; ++i) {
+            const float a = random_unit(random) * 2.0f * kPi;
+            const float fan = (0.9f + random_unit(random) * 2.6f) * scale;
+            const float jet = (1.6f + random_unit(random) * 2.8f) * scale;
+            GoreDrop drop;
+            std::copy_n(s0_pos, 3, drop.origin);
+            drop.velocity[0] = s0_vel[0] * 0.55f + s0_dir[0] * jet + std::cos(a) * fan;
+            drop.velocity[1] = std::max(1.4f, s0_vel[1] * 0.48f + s0_dir[1] * jet * 0.7f) +
+                               (1.1f + random_unit(random) * 2.8f) * lift;
+            drop.velocity[2] = s0_vel[2] * 0.55f + s0_dir[2] * jet + std::sin(a) * fan;
+            const float glob = (i % 5u == 0u) ? 1.35f : 1.0f;
+            drop.radius = std::clamp((0.040f + random_unit(random) * 0.066f) * scale * glob, 0.034f, 0.27f);
+            drop.born = b.born + random_unit(random) * 0.04f;
+            push_drop(drop);
+        }
+        // Small torn flesh, viscera and sinew scraps pulled out from each severed body part's cut
+        auto push_limb_scrap = [&](const float src[3], const float base_vel[3], float born_at, float max_r, unsigned idx) {
+            const float a = random_unit(random) * 2.0f * kPi;
+            const float outward = (0.9f + random_unit(random) * 2.1f) * scale;
+            GoreFragment scrap;
+            std::copy_n(src, 3, scrap.origin);
+            scrap.floor_y = b.floor_y + 0.012f;
+            scrap.velocity[0] = base_vel[0] * 0.58f + std::cos(a) * outward;
+            scrap.velocity[1] = std::max(1.4f, base_vel[1] * 0.45f) +
+                                (1.4f + random_unit(random) * 2.6f) * lift;
+            scrap.velocity[2] = base_vel[2] * 0.58f + std::sin(a) * outward;
+            scrap.radius = std::clamp((0.030f + random_unit(random) * 0.044f) * scale, 0.026f, max_r);
+            scrap.born = born_at;
+            scrap.gravity = 24.0f;
+            GoreMaterial smat = p.material;
+            uint8_t sshape = shape_for_enemy(b.kind, base.material);
+            std::array<float, 3> scol = p.debris;
+            if (base.material == GoreMaterial::kFlesh && !cauterised && b.element != 4 && idx % 3u == 2u) {
+                smat = GoreMaterial::kBone;
+                sshape = 1;
+                scrap.radius *= 0.72f;
+                scol = {0.42f + p.fluid[0] * 0.42f, 0.34f + p.fluid[1] * 0.42f, 0.26f + p.fluid[2] * 0.42f};
+            } else if (p.material == GoreMaterial::kFlesh && idx % 2u == 0u) {
+                sshape = 6; // deep glossy arterial viscera bit
+                scol = {std::min(1.0f, p.fluid[0] * 0.92f), std::min(1.0f, p.fluid[1] * 0.72f), std::min(1.0f, p.fluid[2] * 0.72f)};
+            } else if (p.material == GoreMaterial::kFlesh) {
+                sshape = 7; // shredded sinew strip
+                scol = {p.debris[0] * 0.76f, p.debris[1] * 0.66f, p.debris[2] * 0.66f};
+            }
+            const float tint = 0.85f + random_unit(random) * 0.30f;
+            for (int c = 0; c < 3; ++c) scrap.colour[c] = std::clamp(scol[c] * tint, 0.02f, 1.0f);
+            scrap.bounce = material_bounce(smat) * (0.82f + random_unit(random) * 0.36f);
+            const float spin = smat == GoreMaterial::kBone ? 15.0f : 10.5f;
+            for (int axis = 0; axis < 3; ++axis) {
+                scrap.rotation[axis] = random_unit(random) * 2.0f * kPi;
+                scrap.spin[axis] = (random_unit(random) * 2.0f - 1.0f) * spin;
+            }
+            scrap.seed = random_next(random);
+            scrap.shape = sshape;
+            scrap.element = static_cast<uint8_t>(b.element);
+            scrap.material = smat;
+            scrap.flight = gore_fragment_path(scrap).total;
+            state_.fragments.push_back(scrap);
+        };
+        const float scrap_cap = std::clamp(b.radius * 0.40f, 0.042f, 0.105f);
+        const unsigned sever_scraps = cauterised ? 1u : std::clamp(amount_for(b.overkill ? 2u : 1u, level_) / 2u, 1u, 3u);
+        for (unsigned i = 0; i < sever_scraps; ++i)
+            push_limb_scrap(s0_pos, s0_vel, b.born + random_unit(random) * 0.025f, scrap_cap, i);
+
+        // 2. Whipping 3D arterial blood ribbons streaming out of the spinning severed stump during flight!
+        if (!cauterised && b.flight > 0.07f) {
+            auto push_stump_ribbon = [&](float t_emit, float width_scale, float jet_mult) {
+                float rpos[3], rvel[3], rdir[3];
+                stump_at(t_emit, rpos, rvel, rdir);
+                const float jet = (1.1f + random_unit(random) * 1.6f) * scale * jet_mult;
+                GoreRibbon r;
+                std::copy_n(rpos, 3, r.origin);
+                r.velocity[0] = rvel[0] * 0.85f + rdir[0] * jet;
+                r.velocity[1] = rvel[1] * 0.85f + rdir[1] * jet * 0.65f + (0.7f + random_unit(random) * 1.1f) * lift;
+                r.velocity[2] = rvel[2] * 0.85f + rdir[2] * jet;
+                r.floor_y = b.floor_y + 0.03f;
+                r.gravity = b.gravity;
+                r.born = b.born + t_emit;
+                r.flight = gore_contact_time(r.origin[1], r.velocity[1], r.gravity, r.floor_y);
+                r.duration = std::clamp(r.flight * 0.46f, 0.13f, 0.28f);
+                r.width = std::clamp(b.radius * width_scale, 0.065f, 0.28f);
+                std::copy(p.fluid.begin(), p.fluid.end(), r.colour);
+                r.seed = random_next(random);
+                r.material = p.material;
+                state_.ribbons.push_back(r);
+            };
+            push_stump_ribbon(0.0f, 0.46f, 1.0f);
+            if (b.flight > 0.15f && (b.torso || b.radius > 0.12f * scale))
+                push_stump_ribbon(b.flight * 0.24f, 0.38f, 0.85f);
+            if (b.flight > 0.24f && level_ >= GoreLevel::kHigh && (b.torso || b.radius > 0.16f * scale))
+                push_stump_ribbon(b.flight * 0.54f, 0.30f, 0.70f);
+        }
+
+        // 3. Continuous spiraling arterial spray spluttering out of the tumbling limb's severed stump through mid-air!
+        unsigned trail = std::clamp(amount_for(b.overkill ? 7u : 6u, level_), 5u, 24u);
+        if (cauterised) trail = std::max(2u, (trail + 1u) / 2u);
         for (unsigned i = 0; i < trail && b.flight > 0.0f; ++i) {
-            const float t = b.flight * std::clamp((i + 0.5f + 0.6f * (random_unit(random) - 0.5f)) / trail, 0.0f, 1.0f);
-            float pos[3], vel[3];
-            at(t, pos, vel);
+            const float u = (i + 0.3f + 0.55f * random_unit(random)) / static_cast<float>(trail);
+            const float t = b.flight * std::clamp(u, 0.02f, 0.98f);
+            float pos[3], vel[3], dir[3];
+            stump_at(t, pos, vel, dir);
+            const float jet = (1.10f + random_unit(random) * 1.85f) * scale * (1.0f - 0.22f * u);
+            const float scatter_a = random_unit(random) * 2.0f * kPi;
+            const float scatter = (0.35f + random_unit(random) * 0.85f) * scale;
             GoreDrop drop;
             std::copy_n(pos, 3, drop.origin);
-            for (int k = 0; k < 3; ++k) drop.velocity[k] = vel[k] * 0.3f;
-            drop.velocity[0] += (random_unit(random) - 0.5f) * 1.6f * scale;
-            drop.velocity[2] += (random_unit(random) - 0.5f) * 1.6f * scale;
-            drop.velocity[1] += random_unit(random) * 1.2f * scale;
-            drop.radius = std::clamp((0.035f + random_unit(random) * 0.05f) * scale, 0.03f, 0.22f);
+            drop.velocity[0] = vel[0] * 0.45f + dir[0] * jet + std::cos(scatter_a) * scatter;
+            drop.velocity[1] = vel[1] * 0.40f + dir[1] * jet * 0.65f + (0.70f + random_unit(random) * 1.55f) * lift;
+            drop.velocity[2] = vel[2] * 0.45f + dir[2] * jet + std::sin(scatter_a) * scatter;
+            const float glob = (i % 4u == 0u) ? 1.32f : 1.0f;
+            drop.radius = std::clamp((0.040f + random_unit(random) * 0.060f) * scale * glob, 0.034f, 0.25f);
             drop.born = b.born + t;
             push_drop(drop);
         }
-        // a splash where it hits the floor
-        const unsigned splash = amount_for(2u, level_) / 2u + 1u;
-        float land[3], land_v[3];
-        at(b.flight, land, land_v);
-        land[1] = b.floor_y + 0.05f;
+        if (b.falls) continue;
+
+        // 4. Directional splash where the severed body part slams into the floor
+        const unsigned splash = std::clamp(amount_for(b.overkill ? 7u : 5u, level_) / 2u + 3u, 3u, 18u);
+        float land_v[3];
+        float dummy[3];
+        at(b.flight, dummy, land_v);
+        const float land[3] = {b.land[0], b.floor_y + 0.05f, b.land[2]};
         for (unsigned i = 0; i < splash; ++i) {
             const float a = random_unit(random) * 2.0f * kPi;
-            const float outward = (0.6f + random_unit(random) * 1.6f) * scale;
+            const float outward = (0.9f + random_unit(random) * 2.4f) * scale;
             GoreDrop drop;
             std::copy_n(land, 3, drop.origin);
-            drop.velocity[0] = std::cos(a) * outward + land_v[0] * 0.25f;
-            drop.velocity[2] = std::sin(a) * outward + land_v[2] * 0.25f;
-            drop.velocity[1] = (1.0f + random_unit(random) * 2.2f) * std::min(std::sqrt(scale), 1.35f);
-            drop.radius = std::clamp((0.04f + random_unit(random) * 0.05f) * scale, 0.03f, 0.24f);
+            drop.velocity[0] = std::cos(a) * outward + land_v[0] * 0.34f;
+            drop.velocity[2] = std::sin(a) * outward + land_v[2] * 0.34f;
+            drop.velocity[1] = (1.5f + random_unit(random) * 3.0f) * lift;
+            drop.radius = std::clamp((0.044f + random_unit(random) * 0.062f) * scale, 0.035f, 0.27f);
             drop.born = b.born + b.flight;
             push_drop(drop);
         }
-        // and a pool that seeps out under the piece where it lies (a small dark crust for a cauterised wound)
-        rest_pool(cauterised ? 0.55f : 0.76f, cauterised ? 0.6f : 1.0f, 1.6f);
+        // Immediate impact splat where the body part hits the floor
+        if (!cauterised) {
+            GorePool splat;
+            splat.center[0] = b.land[0]; splat.center[1] = b.floor_y + 0.019f; splat.center[2] = b.land[2];
+            const float sr = std::clamp(b.radius, 0.14f * scale, 0.88f * scale) * (b.overkill ? 1.12f : 0.94f);
+            splat.radius_x = sr * (1.12f + random_unit(random) * 0.45f);
+            splat.radius_z = splat.radius_x * (0.65f + random_unit(random) * 0.30f);
+            splat.angle = std::hypot(land_v[0], land_v[2]) > 1e-3f ? std::atan2(land_v[2], land_v[0])
+                                                                    : random_unit(random) * 2.0f * kPi;
+            std::copy(p.fluid.begin(), p.fluid.end(), splat.colour);
+            splat.alpha = 0.80f;
+            splat.born = b.born + b.flight;
+            splat.grow = 0.14f;
+            splat.seed = random_next(random);
+            splat.material = p.material;
+            state_.pools.push_back(splat);
+            // Knock a small wet meat/viscera bit loose where a sizeable limb slams into the floor
+            if (b.radius > 0.12f * scale) {
+                const float impact_vel[3] = {land_v[0] * 0.45f, 0.5f, land_v[2] * 0.45f};
+                push_limb_scrap(land, impact_vel, b.born + b.flight, std::min(scrap_cap, 0.085f), 0u);
+            }
+        }
+        // Secondary splatter on the limb's bounce impact
+        if (b.bounce_t > 0.0f && !cauterised) {
+            const unsigned bsplash = std::max(3u, splash / 3u);
+            const float bx = (b.land[0] + b.rest[0]) * 0.5f, bz = (b.land[2] + b.rest[2]) * 0.5f;
+            for (unsigned i = 0; i < bsplash; ++i) {
+                const float a = random_unit(random) * 2.0f * kPi;
+                const float outward = (0.55f + random_unit(random) * 1.4f) * scale;
+                GoreDrop drop;
+                drop.origin[0] = bx; drop.origin[1] = b.floor_y + 0.04f; drop.origin[2] = bz;
+                drop.velocity[0] = std::cos(a) * outward + land_v[0] * 0.18f;
+                drop.velocity[2] = std::sin(a) * outward + land_v[2] * 0.18f;
+                drop.velocity[1] = (0.9f + random_unit(random) * 1.8f) * lift;
+                drop.radius = std::clamp((0.036f + random_unit(random) * 0.048f) * scale, 0.03f, 0.22f);
+                drop.born = b.born + b.bounce_t;
+                push_drop(drop);
+            }
+        }
+        // Bloody skid smear stretched between first impact and final rest
+        const float skid = std::hypot(b.rest[0] - b.land[0], b.rest[2] - b.land[2]);
+        if (!cauterised && skid > b.radius * 0.40f) {
+            GorePool smear;
+            smear.center[0] = (b.land[0] + b.rest[0]) * 0.5f;
+            smear.center[1] = b.floor_y + 0.019f;
+            smear.center[2] = (b.land[2] + b.rest[2]) * 0.5f;
+            smear.radius_x = skid * 0.54f + std::clamp(b.radius * 0.92f, 0.14f, 0.68f);
+            smear.radius_z = std::clamp(b.radius * 0.72f, 0.12f, 0.58f);
+            smear.angle = std::atan2(b.rest[2] - b.land[2], b.rest[0] - b.land[0]);
+            std::copy(p.fluid.begin(), p.fluid.end(), smear.colour);
+            smear.alpha = 0.76f;
+            smear.born = b.born + b.flight;
+            smear.grow = std::max(0.18f, b.settle - b.flight);
+            smear.seed = random_next(random);
+            smear.material = p.material;
+            state_.pools.push_back(smear);
+        }
+        // Stain nearby walls, pillars and floor where a bloody limb slams down
+        if (!cauterised && b.radius > 0.10f * scale && state_.splashes.size() < 160) {
+            GoreSplash sp;
+            sp.center[0] = b.land[0]; sp.center[1] = b.floor_y + 0.35f; sp.center[2] = b.land[2];
+            std::copy(p.fluid.begin(), p.fluid.end(), sp.colour);
+            sp.radius = std::clamp(b.radius * 3.4f, 0.80f, 3.4f);
+            sp.born = b.born + b.flight;
+            sp.id = ++deaths_;
+            state_.splashes.push_back(sp);
+        }
+
+        // 5. Blood actively spluttering & pumping out of the resting body part's severed stump in its own blood colour!
+        const float spill_ang = std::atan2(b.rest_stump_dir[2], b.rest_stump_dir[0]);
+        if (!cauterised) {
+            const unsigned spill_pulses = b.torso ? 6u : 4u;
+            const unsigned per_pulse = std::clamp(amount_for(b.torso ? 2u : 1u, level_) / 2u + 2u, 2u, 6u);
+            for (unsigned pulse = 0; pulse < spill_pulses; ++pulse) {
+                const float strength = std::max(0.28f, 1.0f - 0.14f * static_cast<float>(pulse));
+                const float delay = 0.03f + 0.19f * static_cast<float>(pulse) + random_unit(random) * 0.05f;
+                for (unsigned i = 0; i < per_pulse; ++i) {
+                    const float a = spill_ang + (random_unit(random) - 0.5f) * 1.10f;
+                    const float outward = (0.75f + random_unit(random) * 1.65f) * scale * strength;
+                    GoreDrop drop;
+                    drop.origin[0] = b.rest_stump[0];
+                    drop.origin[1] = std::max(b.floor_y + 0.05f, b.rest_stump[1]);
+                    drop.origin[2] = b.rest_stump[2];
+                    drop.velocity[0] = std::cos(a) * outward;
+                    drop.velocity[1] = (0.95f + random_unit(random) * 1.60f) * lift * strength;
+                    drop.velocity[2] = std::sin(a) * outward;
+                    drop.radius = std::clamp((0.038f + random_unit(random) * 0.054f) * scale, 0.034f, 0.23f);
+                    drop.born = b.born + b.settle + delay + random_unit(random) * 0.04f;
+                    push_drop(drop);
+                }
+            }
+            // Short low arterial spurt ribbons out of the severed stump as body parts hit rest
+            if (level_ >= GoreLevel::kMedium && (b.torso || b.radius > 0.14f * scale)) {
+                const unsigned spurt_n = (b.torso && level_ >= GoreLevel::kHigh) ? 2u : 1u;
+                for (unsigned sp_i = 0; sp_i < spurt_n; ++sp_i) {
+                    const float decay = sp_i == 0u ? 1.0f : 0.72f;
+                    GoreRibbon spurt;
+                    spurt.origin[0] = b.rest_stump[0];
+                    spurt.origin[1] = std::max(b.floor_y + 0.06f, b.rest_stump[1]);
+                    spurt.origin[2] = b.rest_stump[2];
+                    const float jet = (1.35f + random_unit(random) * 1.25f) * scale * decay;
+                    spurt.velocity[0] = b.rest_stump_dir[0] * jet;
+                    spurt.velocity[1] = (1.45f + random_unit(random) * 1.20f) * lift * decay;
+                    spurt.velocity[2] = b.rest_stump_dir[2] * jet;
+                    spurt.floor_y = b.floor_y + 0.03f;
+                    spurt.gravity = 20.0f;
+                    spurt.born = b.born + b.settle + 0.03f + 0.24f * static_cast<float>(sp_i);
+                    spurt.flight = gore_contact_time(spurt.origin[1], spurt.velocity[1], spurt.gravity, spurt.floor_y);
+                    spurt.duration = 0.18f;
+                    spurt.width = std::clamp(b.radius * 0.30f * decay, 0.06f, 0.19f);
+                    std::copy(p.fluid.begin(), p.fluid.end(), spurt.colour);
+                    spurt.seed = random_next(random);
+                    spurt.material = p.material;
+                    state_.ribbons.push_back(spurt);
+                }
+            }
+            // Directional blood pool oozing directly out of the severed stump onto the floor
+            const float pool_lead = std::clamp(b.radius * 0.45f, 0.10f * scale, 0.55f * scale);
+            const float stump_pool_pos[3] = {
+                b.rest_stump[0] + b.rest_stump_dir[0] * pool_lead,
+                b.floor_y,
+                b.rest_stump[2] + b.rest_stump_dir[2] * pool_lead
+            };
+            rest_pool(stump_pool_pos, spill_ang, 1.32f, 0.84f, b.torso ? 1.35f : 1.15f, 2.15f, 0.02f);
+        }
+        // Plus seepage under the resting limb itself (small dark crust for cauterised wounds)
+        rest_pool(b.rest, random_unit(random) * 2.0f * kPi, 1.0f, cauterised ? 0.58f : 0.78f,
+                  cauterised ? 0.68f : 1.05f, 1.65f, 0.06f);
     }
     // the pieces' blood lands on the real floor too; the capture's copy gets the grounded remains
     ground_new(ram, pools_start, state_.marks.size(), fragments_start, drops_start);
     out.pools.insert(out.pools.end(), state_.pools.begin() + pools_start, state_.pools.end());
     out.fragments.insert(out.fragments.end(), state_.fragments.begin() + fragments_start, state_.fragments.end());
     out.drops.insert(out.drops.end(), state_.drops.begin() + drops_start, state_.drops.end());
+    out.splashes.insert(out.splashes.end(), state_.splashes.begin() + splashes_start, state_.splashes.end());
+    out.ribbons.insert(out.ribbons.end(), state_.ribbons.begin() + ribbons_start, state_.ribbons.end());
 }
 
 bool gore_dismembers(uint32_t enemy_kind) {
-    // Every ordinary enemy type 0..24. Elite and boss types (26..40) and the statue fallback (25) never break apart.
-    return enemy_kind < 25;
+    // Every non-boss creature type 0..29 (including Golem, Death, Gargoyle, Statue). Bosses (30..40) never break apart.
+    return enemy_kind < 30;
 }
 
 const GoreProfile& gore_profile(uint32_t enemy_kind) {
@@ -362,6 +634,7 @@ const GoreProfile& gore_profile(uint32_t enemy_kind) {
 
 void GoreTracker::clear_level() {
     state_.clear();
+    dismembered_nodes_.clear();
     weapons_ = {};
     last_sounds_ = {};
     projectiles_ = {};
@@ -372,6 +645,7 @@ void GoreTracker::clear_level() {
     bosses_ = {};
     deaths_ = 0;
     sound_time_ = -1.0f;
+    limb_lands_.clear();
     have_level_ = false;
 }
 
@@ -412,6 +686,7 @@ void GoreTracker::reset() { clear_level(); }
 void GoreTracker::observe(const GuestRam& ram, const FrameState& frame, GoreState& out,
                           std::span<const SceneObject> objects) {
     dismember_.clear();
+    dismembered_nodes_.clear();
     const uint32_t game_state = ram.u32(G_GAME_STATE);
     if ((level_ == GoreLevel::kOff && !enhancements_) || game_state != 0x400Fu) {
         if ((level_ == GoreLevel::kOff && !enhancements_) || (game_state & 0x4000u) == 0) clear_level();
@@ -462,6 +737,7 @@ void GoreTracker::observe(const GuestRam& ram, const FrameState& frame, GoreStat
 
     const uint32_t count = std::min<uint32_t>(ram.u32(G_CREATURE_COUNT), creatures_.size());
     std::array<DeathPose, 25> poses;
+    std::array<uint64_t, 25> shadow_ids{}, extra_ids{};
     for (unsigned i = 0; i < count; ++i) {
         const uint32_t cr = G_CREATURES + i * kCreatureSize;
         if (ram.u32(cr + 0x9C)) state_.actor_nodes[i] = ram.u32(cr + 4);
@@ -471,14 +747,32 @@ void GoreTracker::observe(const GuestRam& ram, const FrameState& frame, GoreStat
     if ((level_ != GoreLevel::kOff || (enhancements_ & kDismemberment)) && count && !objects.empty()) {
         // The creature node can be an invisible parent of several independent draw meshes.
         std::array<std::pair<uint32_t, unsigned>, 25> roots;
-        unsigned root_count = 0;
+        std::array<std::pair<uint32_t, unsigned>, 50> aux_nodes;
+        unsigned root_count = 0, aux_count = 0;
         for (unsigned i = 0; i < count; ++i) {
-            if (state_.actor_nodes[i]) roots[root_count++] = {state_.actor_nodes[i], i};
+            if (!state_.actor_nodes[i]) continue;
+            roots[root_count++] = {state_.actor_nodes[i], i};
+            const uint32_t cr = G_CREATURES + i * kCreatureSize;
+            const uint32_t sh = ram.u32(cr + 0x1BCu);
+            const uint32_t ex = ram.u32(cr + 0x1C0u);
+            if (sh) aux_nodes[aux_count++] = {sh, i * 2u};
+            if (ex) aux_nodes[aux_count++] = {ex, i * 2u + 1u};
         }
         const auto end = roots.begin() + root_count;
         std::sort(roots.begin(), end);
+        const auto aux_end = aux_nodes.begin() + aux_count;
+        std::sort(aux_nodes.begin(), aux_end);
         if (root_count) for (const SceneObject& object : objects) {
-            if (!(object.vis & 0x10u) || !object.lodrec) continue;
+            if (!object.lodrec) continue;
+            const uint64_t identity = (uint64_t(object.generation) << 32) | object.node;
+            if (aux_count) {
+                const auto aux = std::lower_bound(aux_nodes.begin(), aux_end, object.node,
+                    [](const auto& entry, uint32_t address) { return entry.first < address; });
+                if (aux != aux_end && aux->first == object.node) {
+                    if ((aux->second & 1u) == 0u) shadow_ids[aux->second >> 1] = identity;
+                    else extra_ids[aux->second >> 1] = identity;
+                }
+            }
             uint32_t node = object.node;
             for (unsigned depth = 0; node && depth < 24; ++depth) {
                 const auto root = std::lower_bound(roots.begin(), end, node,
@@ -488,8 +782,10 @@ void GoreTracker::observe(const GuestRam& ram, const FrameState& frame, GoreStat
                     const uint32_t model = object.obj_id >> 16;
                     const uint32_t base = ram.u32(G_MODEL_BASE + 4 * model);
                     if (pose.count < pose.parts.size() && ram.ok(base)) {
-                        const uint64_t identity = (uint64_t(object.generation) << 32) | object.node;
-                        pose.parts[pose.count++] = {model, object.lodrec, base, identity, object.world};
+                        const bool bb_card = object.mesh_type == 9 &&
+                                             (object.billboard != 0 || object.billboard_applied != 0 ||
+                                              (object.flags & 0x0F000000u) != 0);
+                        pose.parts[pose.count++] = {model, object.lodrec, base, identity, object.world, bb_card};
                     }
                     break;
                 }
@@ -498,6 +794,7 @@ void GoreTracker::observe(const GuestRam& ram, const FrameState& frame, GoreStat
             }
         }
     }
+    std::vector<uint32_t> hidden_roots;
     for (unsigned i = 0; i < creatures_.size(); ++i) {
         const uint32_t cr = G_CREATURES + i * kCreatureSize;
         Creature& previous = creatures_[i];
@@ -505,6 +802,8 @@ void GoreTracker::observe(const GuestRam& ram, const FrameState& frame, GoreStat
         const uint32_t node = ram.u32(cr + 0x04);
         const uint32_t kind = ram.u32(cr);
         const bool current = i < count && state != 0;
+        const uint32_t shadow_node = current ? ram.u32(cr + 0x1BCu) : 0u;
+        const uint32_t extra_node = current ? ram.u32(cr + 0x1C0u) : 0u;
         if (current && ram.ok(node, 0x1Cu)) previous.carrier = ram.u32(node + 0x18u);
         const size_t pools_before = state_.pools.size(), marks_before = state_.marks.size(),
                      fragments_before = state_.fragments.size(), drops_before = state_.drops.size();
@@ -515,7 +814,7 @@ void GoreTracker::observe(const GuestRam& ram, const FrameState& frame, GoreStat
         const bool same = previous.seen && current && node != 0 && previous.node == node && previous.kind == kind &&
                           !(previous.state == 10 && state != 10);
         const bool damaged = same && previous.state != 10 && std::isfinite(health) && health < previous.health;
-        if (!same) { previous.hit = {}; previous.blow = {}; previous.blow_time = -1.0e9f; }
+        if (!same) { previous.hit = {}; previous.blow = {}; previous.blow_time = -1.0e9f; previous.dismembered = false; }
         if (damaged || began_death) {
             // Where the blow came from, once per hit; a death detected on a later frame reuses the lethal blow.
             const float raw_h = ram.f32(cr + 0x220u);
@@ -563,67 +862,271 @@ void GoreTracker::observe(const GuestRam& ram, const FrameState& frame, GoreStat
         const bool killed = same && previous.state != 10 &&
             (previous.health > 0.0f ? (began_death || (damaged && health <= 0.0f))
                                      : began_death && !previous.death_seen);
+        // Also catch enemies first seen already entering state 10 (e.g. one-shot on spawn frame, or scrolled into
+        // view mid-death) so no qualifying enemy can ever play its death animation instead of breaking apart!
+        const bool newly_dying_unseen = current && state == 10 && !previous.dismembered && !previous.death_seen &&
+                                        gore_dismembers(kind) && (enhancements_ & kDismemberment);
+        const bool late_dismember = current && state == 10 && !previous.dismembered &&
+                                    gore_dismembers(kind) && (enhancements_ & kDismemberment) &&
+                                    (poses[i].count >= 1 || previous.pose.count >= 1);
+        const bool trigger_death = (previous.seen && !previous.death_seen && (killed || vanished_in_death)) ||
+                                   newly_dying_unseen;
         if ((enhancements_ & kProjectileFeedback) && (damaged || killed))
             state_.combat_sounds |= CreatureThud;
-        if (previous.seen && !previous.death_seen && (killed || vanished_in_death) && level_ != GoreLevel::kOff) {
-            spawn_death(ram, frame, i, poses[i].count ? poses[i] : previous.pose,
-                        frame.game_time - previous.blow_time < 0.5f ? previous.blow : GoreBlow{});
+        if (trigger_death) {
+            static const bool death_log = std::getenv("GDL_GORE_DEATH_LOG") != nullptr;   // diagnostic: one stderr line per death
+            if (death_log)
+                std::fprintf(stderr, "GORE DEATH slot %u kind %u node %08X state %u->%u health %.1f->%.1f %s parts %u t %.2f\n", i, kind, node,
+                             previous.state, state, previous.health, health, killed ? "killed" : vanished_in_death ? "vanished" : "dying", poses[i].count, frame.game_time);
+        }
+        DeathStyle death_style = DeathStyle::kRupture;
+        float death_energy = 1.0f;
+        uint32_t style_rng = 0x517CC1B7u ^ (kind * 0x9E3779B9u) ^ (i * 0x85EBCA6Bu) ^
+                             static_cast<uint32_t>(frame.game_time * 1000.0f) ^ ((deaths_ + 1u) * 0x27D4EB2Du);
+        if (!style_rng) style_rng = 0xA511E9B3u;
+        if (trigger_death || late_dismember) {
+            const GoreBlow& b = frame.game_time - previous.blow_time < 0.5f ? previous.blow : GoreBlow{};
+            const bool violent = gore_profile(kind).explosive || b.strength > 1.15f;
+            const float pick = random_unit(style_rng);
+            if (violent) {
+                death_style = pick < 0.35f ? DeathStyle::kBlast :
+                              pick < 0.55f ? DeathStyle::kFountain :
+                              pick < 0.75f ? DeathStyle::kRupture :
+                              pick < 0.90f ? DeathStyle::kCleave : DeathStyle::kSkid;
+            } else {
+                death_style = pick < 0.28f ? DeathStyle::kRupture :
+                              pick < 0.48f ? DeathStyle::kCleave :
+                              pick < 0.68f ? DeathStyle::kBlast :
+                              pick < 0.84f ? DeathStyle::kFountain : DeathStyle::kSkid;
+            }
+            death_energy = 0.86f + random_unit(style_rng) * 0.42f;
+        }
+        const bool dismember_vanished = vanished_in_death &&
+            (previous.health <= 0.0f || frame.game_time - previous.blow_time < 0.50f);
+        const bool want_dismember = (enhancements_ & kDismemberment) && !previous.dismembered &&
+            ((previous.seen && !previous.death_seen && (killed || dismember_vanished)) ||
+             newly_dying_unseen || late_dismember);
+        if ((trigger_death || want_dismember) && (level_ != GoreLevel::kOff || (enhancements_ & kDismemberment))) {
             for (unsigned j = 0; j < previous.pose.count; ++j)
                 state_.departing_parts.push_back(previous.pose.parts[j].identity);
+            if (previous.shadow_identity) state_.departing_parts.push_back(previous.shadow_identity);
+            if (previous.extra_identity) state_.departing_parts.push_back(previous.extra_identity);
         }
-        if (previous.seen && !previous.death_seen && killed && (enhancements_ & kDismemberment)) {
-            // Real body parts break apart only while this capture still draws them (they are copied from it).
-            // Every GDL enemy draws as one keyframed mesh: a single part is cut into pieces of its triangles.
-            if (poses[i].count >= 1 && gore_dismembers(kind)) {
+        if (trigger_death && level_ != GoreLevel::kOff) {
+            spawn_death(ram, frame, i, poses[i].count ? poses[i] : previous.pose,
+                        frame.game_time - previous.blow_time < 0.5f ? previous.blow : GoreBlow{},
+                        death_style, death_energy);
+        } else if (trigger_death) {
+            // Even when gore is Off, emit the kamikaze barrel-carrier detonation event (AI 0x12, negated to -0x12 by EnemyUnlink)
+            auto rec_word = [&](unsigned offset) {
+                uint32_t v;
+                std::memcpy(&v, current ? ram.ptr(cr + offset) : previous.record.data() + offset, 4);
+                return v;
+            };
+            const int16_t ai = static_cast<int16_t>(rec_word(0x2ECu) & 0xFFFFu);
+            if (ai == 0x12 || ai == -0x12) {
+                auto rec_scalar = [&](unsigned offset) { const uint32_t v = rec_word(offset); float f; std::memcpy(&f, &v, 4); return f; };
+                const float h = std::clamp(std::isfinite(rec_scalar(0x220u)) ? rec_scalar(0x220u) : 2.0f, 0.4f, 10.0f);
+                GoreBurst kb;
+                for (int a = 0; a < 3; ++a) {
+                    const float p = rec_scalar(0x2Cu + a * 4u);
+                    kb.origin[a] = std::isfinite(p) ? p : 0.0f;
+                }
+                kb.origin[1] += h * 0.55f;
+                kb.radius = std::max(h * 1.15f, 2.8f);
+                kb.born = frame.game_time;
+                kb.life = 1.25f;
+                kb.kind = kGoreKamikazeBlast;
+                kb.colour[0] = 1.0f; kb.colour[1] = 0.42f; kb.colour[2] = 0.08f;
+                kb.material = gore_profile(current ? kind : previous.kind).material;
+                state_.bursts.push_back(kb);
+            }
+        }
+        if (want_dismember) {
+            // Prefer the enemy's clean living pose right before death (previous.pose) so its body splits directly
+            // from its combat stance with zero death-animation pose or white death flash; fall back to poses[i].
+            auto count_real_parts = [](const DeathPose& dp) {
+                unsigned n = 0;
+                for (unsigned j = 0; j < dp.count; ++j) if (!dp.parts[j].billboard_card) ++n;
+                return n;
+            };
+            const bool use_prev = (same || vanished_in_death) && count_real_parts(previous.pose) >= 1;
+            const DeathPose& dpose = use_prev ? previous.pose : poses[i];
+            const uint32_t dkind = current ? kind : previous.kind;
+            const unsigned real_parts = count_real_parts(dpose);
+            if (real_parts >= 1 && gore_dismembers(dkind)) {
+                auto rec_u32 = [&](unsigned offset) {
+                    uint32_t v;
+                    std::memcpy(&v, current ? ram.ptr(cr + offset) : previous.record.data() + offset, 4);
+                    return v;
+                };
+                auto rec_f32 = [&](unsigned offset) {
+                    const uint32_t v = rec_u32(offset);
+                    float f;
+                    std::memcpy(&f, &v, 4);
+                    return f;
+                };
                 DismemberEvent ev;
-                ev.kind = kind;
+                ev.kind = dkind;
                 ev.slot = i;
+                ev.use_prev_pose = use_prev;
                 ev.blow = frame.game_time - previous.blow_time < 0.5f ? previous.blow : GoreBlow{};
-                const float raw_h = ram.f32(cr + 0x220u), floor_y = ram.f32(cr + 0x30u);
+                if (ev.blow.source == BlowSource::kNone && current) {
+                    const float raw_h = rec_f32(0x220u);
+                    const float h = std::isfinite(raw_h) ? std::clamp(raw_h, 0.4f, 10.0f) : 2.0f;
+                    float at[3] = {rec_f32(0x2Cu), rec_f32(0x30u) + h * 0.5f, rec_f32(0x34u)};
+                    if (std::isfinite(at[0]) && std::isfinite(at[1]) && std::isfinite(at[2])) {
+                        ev.blow = blow_at(ram, frame, at, h);
+                        ev.blow.strength = 1.0f;
+                    }
+                }
+                const float raw_h = rec_f32(0x220u), floor_y = rec_f32(0x30u);
                 ev.height = std::isfinite(raw_h) ? std::clamp(raw_h, 0.4f, 10.0f) : 2.0f;
                 ev.floor_y = std::isfinite(floor_y) ? floor_y : state_.floor_y;
-                const int32_t flash_base = ram.i32(cr + 0x1D0u);
+                // Small seamless world offset between living pose and death frame (if the creature stepped slightly)
+                if (use_prev && current && poses[i].count >= 1) {
+                    float prev_p[3] = {}, curr_p[3] = {};
+                    unsigned pn = 0, cn = 0;
+                    for (unsigned j = 0; j < previous.pose.count; ++j)
+                        if (!previous.pose.parts[j].billboard_card) {
+                            for (int a = 0; a < 3; ++a) prev_p[a] += previous.pose.parts[j].world[9 + a];
+                            ++pn;
+                        }
+                    for (unsigned j = 0; j < poses[i].count; ++j)
+                        if (!poses[i].parts[j].billboard_card) {
+                            for (int a = 0; a < 3; ++a) curr_p[a] += poses[i].parts[j].world[9 + a];
+                            ++cn;
+                        }
+                    if (pn && cn) {
+                        const float dx = curr_p[0] / cn - prev_p[0] / pn;
+                        const float dy = curr_p[1] / cn - prev_p[1] / pn;
+                        const float dz = curr_p[2] / cn - prev_p[2] / pn;
+                        if (std::isfinite(dx) && std::isfinite(dy) && std::isfinite(dz) &&
+                            dx * dx + dy * dy + dz * dz < 6.25f) {
+                            ev.shift[0] = dx * 0.5f; ev.shift[1] = dy * 0.5f; ev.shift[2] = dz * 0.5f;
+                        }
+                    }
+                }
+                const int32_t flash_base = static_cast<int32_t>(rec_u32(0x1D0u));
                 for (unsigned e = 0; e < 5; ++e)
                     if (flash_base == ram.i32(G_FLASH_ELEMENTS + e * 4u)) { ev.element = e; break; }
+                // EnemyUnlink negates I16(cr + 0x2EC) from 0x12 to -0x12 immediately inside EnemyKill
+                const int16_t ai = static_cast<int16_t>(rec_u32(0x2ECu) & 0xFFFFu);
+                const bool kamikaze = (ai == 0x12 || ai == -0x12);
+                ev.explosive = gore_profile(dkind).explosive || kamikaze || ev.element == 1 || ev.element == 2 || ev.element == 3;
+                ev.overkill = ev.blow.strength > 1.15f || kamikaze;
+                ev.style = kamikaze ? DeathStyle::kBlast : death_style;
+                ev.energy = kamikaze ? std::max(death_energy, 1.45f) : death_energy;
+                const bool articulated_rig = real_parts >= 4; // Golem (14-18 parts), Garm2 (13 parts): already individual real limbs!
                 unsigned split_parts = 0;
                 Mesh mesh;
-                for (unsigned j = 0; j < poses[i].count; ++j) {
-                    const PosePart& part = poses[i].parts[j];
+                for (unsigned j = 0; j < dpose.count; ++j) {
+                    const PosePart& part = dpose.parts[j];
+                    if (part.billboard_card) continue; // hide flat 2D glow/sparkle cards; never throw them as solid limbs
                     const unsigned slot = ev.count++;
                     ev.parts[slot] = part.identity;
                     // body centre: the world position of each part's mesh centre (the object origin is the feet)
                     float local[3] = {};
                     if (ram.u32(G_MODEL_BASE + 4 * part.model) == part.model_base &&
                         decode_lod(ram, part.model, part.lodrec, mesh) && !mesh.tris.empty()) {
-                        const unsigned pieces = limb_piece_count(mesh.tris.size());
-                        limb_split(mesh, pieces ? pieces : 1u, nullptr, ev.piece[slot]);
+                        unsigned pieces = 0;
+                        if (articulated_rig) {
+                            // Articulated rigs already have real separate limb nodes: keep each limb intact,
+                            // only splitting an unusually large monolithic trunk on violent/explosive kills.
+                            if (mesh.tris.size() >= 72 && (ev.explosive || ev.overkill || ev.style == DeathStyle::kBlast))
+                                pieces = 2u;
+                        } else {
+                            unsigned base_pieces = limb_piece_count(mesh.tris.size(), ev.explosive || ev.overkill,
+                                                                    level_ == GoreLevel::kExtreme);
+                            if (real_parts >= 2 && base_pieces > 5u) base_pieces = 5u;
+                            pieces = base_pieces;
+                            if (base_pieces >= 2) {
+                                const unsigned max_p = std::min<unsigned>(kLimbMaxPieces, base_pieces + 2u);
+                                if (ev.style == DeathStyle::kCleave) {
+                                    const unsigned cleave_n = random_unit(style_rng) < 0.50f ? 3u : 4u;
+                                    pieces = std::min(base_pieces, cleave_n);
+                                } else if (ev.style == DeathStyle::kBlast) {
+                                    pieces = std::min(max_p, base_pieces + 1u + (random_unit(style_rng) < 0.55f ? 1u : 0u));
+                                } else {
+                                    const int delta = static_cast<int>(random_next(style_rng) % 3u) - 1;
+                                    pieces = static_cast<unsigned>(std::clamp(static_cast<int>(base_pieces) + delta,
+                                                                              base_pieces >= 3u ? 3 : 2,
+                                                                              static_cast<int>(max_p)));
+                                }
+                            }
+                        }
+                        limb_split(mesh, pieces >= 2 ? pieces : 1u, nullptr, ev.piece[slot], ev.wound[slot]);
                         std::copy_n(ev.piece[slot][0], 3, local);
                         if (pieces >= 2) { ev.splits[slot] = static_cast<uint8_t>(pieces); ++split_parts; }
                     }
                     for (unsigned a = 0; a < 3; ++a)
-                        ev.center[a] += part.world[9 + a] + part.world[a] * local[0] + part.world[3 + a] * local[1] +
+                        ev.center[a] += part.world[9 + a] + (use_prev ? ev.shift[a] : 0.0f) +
+                                        part.world[a] * local[0] + part.world[3 + a] * local[1] +
                                         part.world[6 + a] * local[2];
                 }
-                for (unsigned a = 0; a < 3; ++a) ev.center[a] /= static_cast<float>(ev.count);
-                if (ev.count >= 2 || split_parts) dismember_.push_back(ev);
+                if (ev.count) for (unsigned a = 0; a < 3; ++a) ev.center[a] /= static_cast<float>(ev.count);
+                if (ev.count >= 2 || split_parts) {
+                    dismember_.push_back(ev);
+                    state_.combat_sounds |= GoreBurstSplat;
+                    gdl::push_gore_cue("BLOOD_BURST", ev.center, frame.game_time);
+                    if (current) previous.dismembered = true;
+                }
             }
+        }
+        // NEVER show the enemy's death animation when dismemberment is enabled: hide the entire creature node
+        // subtree (and shadow/extra nodes) immediately as soon as it dies or enters state 10, for every frame
+        // until EnemyDelete clears the slot. (Pure 2D billboard slimes kind 21 with no 3D mesh keep living-slime splats.)
+        const bool slime_card_only = kind == 21u && !previous.dismembered &&
+            std::all_of(poses[i].parts.begin(), poses[i].parts.begin() + poses[i].count,
+                        [](const PosePart& pp) { return pp.billboard_card; });
+        const bool hide_dying_body = current && (enhancements_ & kDismemberment) && gore_dismembers(kind) &&
+                                     !slime_card_only && (previous.dismembered || state == 10 || killed);
+        if (hide_dying_body) {
+            if (node) hidden_roots.push_back(node);
+            if (shadow_node) hidden_roots.push_back(shadow_node);
+            if (extra_node) hidden_roots.push_back(extra_node);
+            if (same && previous.shadow_node) hidden_roots.push_back(previous.shadow_node);
+            if (same && previous.extra_node) hidden_roots.push_back(previous.extra_node);
+            for (unsigned j = 0; j < poses[i].count; ++j)
+                dismembered_nodes_.push_back(static_cast<uint32_t>(poses[i].parts[j].identity & 0xFFFFFFFFu));
         }
         if (killed && (enhancements_ & (kDeathSpectacle | kBattleMarks))) {
             spawn_impact(ram, frame, i, true, previous.blow);
             if ((enhancements_ & kDeathSpectacle) && level_ == GoreLevel::kOff)
                 spawn_death(ram, frame, i, poses[i], previous.blow);
         }
-        previous.death_seen = killed || (same && previous.death_seen);
+        previous.death_seen = killed || newly_dying_unseen || (same && previous.death_seen);
         state_.hits[i] = previous.hit;
         previous.health = std::isfinite(health) ? health : 0.0f;
         tag_carried(ram, previous.carrier, pools_before, marks_before, fragments_before, drops_before);
         previous.node = node;
         previous.kind = kind;
         previous.state = state;
+        previous.shadow_node = shadow_node;
+        previous.extra_node = extra_node;
+        previous.shadow_identity = current ? shadow_ids[i] : 0u;
+        previous.extra_identity = current ? extra_ids[i] : 0u;
         previous.seen = current;
         if (current) std::memcpy(previous.record.data(), ram.ptr(cr), kCreatureSize);
         previous.pose.count = poses[i].count;
         std::copy_n(poses[i].parts.begin(), poses[i].count, previous.pose.parts.begin());
+    }
+    if (!hidden_roots.empty()) {
+        std::sort(hidden_roots.begin(), hidden_roots.end());
+        hidden_roots.erase(std::unique(hidden_roots.begin(), hidden_roots.end()), hidden_roots.end());
+        for (uint32_t r : hidden_roots) dismembered_nodes_.push_back(r);
+        // Hide EVERY descendant SceneObject under any dying creature's root, shadow, or extra node (even beyond 24 parts).
+        for (const SceneObject& object : objects) {
+            uint32_t n = object.node;
+            for (unsigned depth = 0; n && depth < 24; ++depth) {
+                if (std::binary_search(hidden_roots.begin(), hidden_roots.end(), n)) {
+                    dismembered_nodes_.push_back(object.node);
+                    break;
+                }
+                if (!ram.ok(n, 0x1Cu)) break;
+                n = depth == 0 ? object.parent : ram.u32(n + 0x18u);
+            }
+        }
     }
     observe_bosses(ram, frame);
     ground_new(ram, pools_start, marks_start, fragments_start, drops_start);
@@ -633,7 +1136,10 @@ void GoreTracker::observe(const GuestRam& ram, const FrameState& frame, GoreStat
     });
     std::erase_if(state_.drops, [&](const GoreDrop& d) { return d.fall && frame.game_time - d.born > d.flight; });
     observe_landings(frame);
+    std::sort(dismembered_nodes_.begin(), dismembered_nodes_.end());
+    dismembered_nodes_.erase(std::unique(dismembered_nodes_.begin(), dismembered_nodes_.end()), dismembered_nodes_.end());
     std::sort(state_.departing_parts.begin(), state_.departing_parts.end());
+    state_.departing_parts.erase(std::unique(state_.departing_parts.begin(), state_.departing_parts.end()), state_.departing_parts.end());
     auto cap = [](auto& entries, size_t maximum) {
         if (entries.size() > maximum) entries.erase(entries.begin(), entries.end() - maximum);
     };
@@ -645,12 +1151,14 @@ void GoreTracker::observe(const GuestRam& ram, const FrameState& frame, GoreStat
     });
     std::erase_if(state_.elemental, [&](const ElementalDeath& e) { return frame.game_time - e.born > kElementalDeathLife; });
     std::erase_if(state_.splashes, [&](const GoreSplash& s) { return frame.game_time - s.born > 0.35f; });
-    // retained remains grow with the per-death amounts (Extreme 1.5x its former caps, High 1.25x)
+    std::erase_if(state_.ribbons, [&](const GoreRibbon& r) { return frame.game_time > r.born + r.flight + r.duration + 0.05f; });
+    // retained remains grow with the per-death amounts for sustained carnage (bounded inside kDynVb 32 MiB)
     const bool extreme = level_ == GoreLevel::kExtreme, high = level_ == GoreLevel::kHigh;
-    cap(state_.pools, extreme ? 768 : high ? 320 : 256); cap(state_.marks, 80);
-    cap(state_.fragments, extreme ? 1536 : high ? 640 : 512);
-    cap(state_.drops, extreme ? 4608 : high ? 1920 : 1536); cap(state_.splashes, 64);
-    cap(state_.bursts, 96); cap(state_.impacts, 32);
+    cap(state_.pools, extreme ? 1536 : high ? 768 : 448); cap(state_.marks, 96);
+    cap(state_.fragments, extreme ? 1536 : high ? 768 : 512);
+    cap(state_.drops, extreme ? 7168 : high ? 3584 : 2048); cap(state_.splashes, 160);
+    cap(state_.ribbons, extreme ? 384 : high ? 256 : 160);
+    cap(state_.bursts, 128); cap(state_.impacts, 40);
     out = state_;
 }
 
@@ -1081,11 +1589,38 @@ void GoreTracker::observe_landings(const FrameState& frame) {
         float contact = f.born + path.contact;
         for (unsigned hop = 0; hop <= kGoreMaxHops; ++hop) {
             if (contact > to) break;
-            if (contact > from) state_.combat_sounds |= landing_sound(static_cast<unsigned>(f.material), hop == 0);
+            if (contact > from) {
+                const unsigned m = static_cast<unsigned>(f.material);
+                state_.combat_sounds |= landing_sound(m, hop == 0);
+                if (const char* cue = gdl::gore_landing_cue_name(m, hop == 0)) {
+                    const float dt = contact - f.born;
+                    const float land_pos[3] = {f.origin[0] + f.velocity[0] * dt, f.floor_y, f.origin[2] + f.velocity[2] * dt};
+                    gdl::push_gore_cue(cue, land_pos, contact);
+                }
+            }
             if (hop == kGoreMaxHops || path.bounce[hop] <= 0.0f) break;
             contact += path.bounce[hop];
         }
     }
+    for (const LimbLand& l : limb_lands_) {
+        if (l.at > from && l.at <= to) {
+            const unsigned m = static_cast<unsigned>(l.material);
+            state_.combat_sounds |= landing_sound(m, l.first);
+            if (const char* cue = gdl::gore_landing_cue_name(m, l.first))
+                gdl::push_gore_cue(cue, l.pos, l.at);
+        }
+    }
+    // Blood droplets landing on the floor (at most one wet drip splat per capture interval).
+    for (const GoreDrop& d : state_.drops) {
+        if (d.fall) continue;
+        const float land_at = d.born + d.flight;
+        if (land_at > from && land_at <= to) {
+            const float drop_pos[3] = {d.origin[0] + d.velocity[0] * d.flight, d.floor_y, d.origin[2] + d.velocity[2] * d.flight};
+            gdl::push_gore_cue("BLOOD_DROP_SPLAT", drop_pos, land_at);
+            break;
+        }
+    }
+    std::erase_if(limb_lands_, [&](const LimbLand& l) { return l.at < from - 0.5f; });
 }
 
 void GoreTracker::track_projectiles(const GuestRam& ram, const FrameState& frame) {
@@ -1224,6 +1759,7 @@ void GoreTracker::spawn_impact(const GuestRam& ram, const FrameState& frame, uns
             const float body = std::clamp(height * 0.16f, 0.12f, 1.2f);
             p.origin[0] += dir[0] * body;
             p.origin[2] += dir[1] * body;
+            if (liquid && !death) gdl::push_gore_cue("BLOOD_SPRAY_HIT", p.origin, frame.game_time);
             p.radius = std::clamp(height * (0.30f + 0.25f * severity), 0.25f, 2.6f);
             if (death) {
                 p.radius = std::clamp(height * (0.75f + 0.20f * std::min(blow.strength, 2.0f)), 0.6f, 6.0f);
@@ -1245,7 +1781,8 @@ void GoreTracker::spawn_impact(const GuestRam& ram, const FrameState& frame, uns
 }
 
 void GoreTracker::spawn_death(const GuestRam& ram, const FrameState& frame, unsigned slot,
-                             const DeathPose& pose, const GoreBlow& blow) {
+                             const DeathPose& pose, const GoreBlow& blow,
+                             DeathStyle style, float energy) {
     const uint32_t cr = G_CREATURES + slot * kCreatureSize;
     // Retirement can erase the guest record before capture. Keep the last living identity.
     const bool retired = ram.u32(cr + 0x9Cu) == 0 || slot >= ram.u32(G_CREATURE_COUNT);
@@ -1259,13 +1796,17 @@ void GoreTracker::spawn_death(const GuestRam& ram, const FrameState& frame, unsi
     const GoreProfile& base = gore_profile(kind);
     GoreProfile p = base;
     const float height = std::clamp(std::isfinite(scalar(0x220u)) ? scalar(0x220u) : 2.0f, 0.4f, 10.0f);
-    const uint16_t ai = static_cast<uint16_t>(word(0x2ECu));
+    // EnemyUnlink negates I16(cr + 0x2EC) from 0x12 to -0x12 immediately inside EnemyKill
+    const int16_t ai = static_cast<int16_t>(word(0x2ECu) & 0xFFFFu);
+    const bool kamikaze = (ai == 0x12 || ai == -0x12);
     const int32_t flash_base = static_cast<int32_t>(word(0x1D0u));
     unsigned element = 0;
     for (unsigned i = 0; i < 5; ++i) {
         if (flash_base == ram.i32(G_FLASH_ELEMENTS + i * 4u)) { element = i; break; }
     }
-    const bool explosive = p.explosive || ai == 0x12 || element == 1 || element == 3;
+    const bool explosive = p.explosive || kamikaze || element == 1 || element == 3;
+    const bool overkill = blow.strength > 1.15f || kamikaze;
+    const bool boss_kill = body_ != nullptr;
     if (element == 1) {
         p.material = GoreMaterial::kCharred;
         // scorched: the creature's own blood, cooked dark (red stays red, ichor green, ectoplasm blue)
@@ -1289,15 +1830,15 @@ void GoreTracker::spawn_death(const GuestRam& ram, const FrameState& frame, unsi
     if ((element == 1 || element == 2) && (base.material == GoreMaterial::kBone || base.material == GoreMaterial::kStone ||
                                            base.material == GoreMaterial::kIce))
         p.fluid = {0.10f, 0.09f, 0.08f};
-    if (element == 3) p.fragments = static_cast<uint8_t>(std::min(30, p.fragments * 3 / 2 + 4));   // shatters
+    if (element == 3) p.fragments = static_cast<uint8_t>(std::min(36, p.fragments * 3 / 2 + 5));   // shatters
     if (element == 4) {                                                                   // dissolves: slumps
         p.fragments = static_cast<uint8_t>(std::max(3, p.fragments * 3 / 5));
         p.drops = static_cast<uint8_t>(p.drops / 2);
     }
-    if (explosive) {
-        p.fragments = static_cast<uint8_t>(std::min(26, static_cast<int>(p.fragments) + 5));
-        p.drops = static_cast<uint8_t>(std::min(54, static_cast<int>(p.drops) + 12));
-        p.scale *= 1.24f;
+    if (explosive || overkill) {
+        p.fragments = static_cast<uint8_t>(std::min(36, static_cast<int>(p.fragments) + (kamikaze ? 14 : explosive ? 6 : 4) + (overkill ? 4 : 0)));
+        p.drops = static_cast<uint8_t>(std::min(72, static_cast<int>(p.drops) + (kamikaze ? 28 : explosive ? 16 : 8) + (overkill ? 10 : 0)));
+        p.scale *= kamikaze ? 1.48f : (explosive && overkill) ? 1.38f : explosive ? 1.26f : 1.18f;
     }
     if (element == 1 || element == 2) p.drops = static_cast<uint8_t>(p.drops / 3);   // cooked: little runs
     uint32_t random = 0x9E3779B9u ^ (kind * 0x85EBCA6Bu) ^ (slot * 0xC2B2AE35u) ^
@@ -1311,17 +1852,18 @@ void GoreTracker::spawn_death(const GuestRam& ram, const FrameState& frame, unsi
     }
     // Decode only on a death. Sample the captured LOD at its articulated world transform.
     // Keep the particle RNG independent so a missing mesh doesn't change the effect's density.
-    std::array<Point, 16 * 4> surface;
+    std::array<Point, kMaxPoseParts * 4> surface;
     unsigned surface_count = 0;
     Point center{};
     uint32_t sample_rng = random;
     Mesh mesh;
     for (unsigned i = 0; i < pose.count; ++i) {
         const PosePart& part = pose.parts[i];
+        if (part.billboard_card) continue;
         if (ram.u32(G_MODEL_BASE + 4 * part.model) != part.model_base ||
             !decode_lod(ram, part.model, part.lodrec, mesh) || mesh.tris.empty()) continue;
         const size_t samples = std::min<size_t>(4, mesh.tris.size());
-        for (size_t j = 0; j < samples; ++j) {
+        for (size_t j = 0; j < samples && surface_count < surface.size(); ++j) {
             const size_t first = j * mesh.tris.size() / samples;
             const size_t last = (j + 1) * mesh.tris.size() / samples;
             const MeshTri& tri = mesh.tris[first + random_next(sample_rng) % (last - first)];
@@ -1368,19 +1910,55 @@ void GoreTracker::spawn_death(const GuestRam& ram, const FrameState& frame, unsi
     const float scale = std::min(clamp_scale(height) * p.scale, 5.0f);
     // Bigger bodies throw remains wider, but not up into the overhead camera.
     const float lift = std::min(std::sqrt(scale), 1.35f);
-    const float now = frame.game_time;
+    // Anchor at the interpolation midpoint (game_time - 0.5 * dt) so blood erupts on the exact half-frame the
+    // living body splits apart instead of waiting until the next logic capture (zero shift when dt == 0).
+    const float now = frame.game_time - std::clamp(frame.dt, 0.0f, 0.05f) * 0.5f;
     // frozen bodies shatter dry; acid and fire keep their runs (fire cauterised)
     const bool liquid = base.material != GoreMaterial::kBone && base.material != GoreMaterial::kStone &&
                         base.material != GoreMaterial::kIce && element != 3;
     const bool cauterised = p.material == GoreMaterial::kCharred;
+    if (level_ != GoreLevel::kOff && (explosive || overkill || boss_kill || liquid)) {
+        state_.combat_sounds |= GoreBurstSplat;
+        const float burst_pos[3] = {center[0], center[1], center[2]};
+        gdl::push_gore_cue(explosive ? "KAMIKAZE_GORE" : "BLOOD_BURST", burst_pos, now);
+    }
     // kill-type motion: ice shards fly fast and small, an acid body slumps instead of bursting
-    const float kill_speed = element == 3 ? 1.25f : element == 4 ? 0.45f : 1.0f;
-    const float kill_size = element == 3 ? 0.65f : element == 4 ? 0.85f : 1.0f;
+    const float kill_speed = (element == 3 ? 1.32f : element == 4 ? 0.45f : 1.0f) * (overkill ? 1.22f : 1.0f);
+    const float kill_size = element == 3 ? 0.68f : element == 4 ? 0.85f : 1.0f;
+    // Boss kills detonate across 3 staggered shockwaves (0.0s, 0.22s, 0.48s) for a cataclysmic eruption.
+    auto wave_delay = [&](unsigned idx) -> float {
+        if (!boss_kill) return 0.0f;
+        const unsigned w = idx % 3u;
+        return w == 0u ? 0.0f : w == 1u ? 0.22f : 0.48f;
+    };
+    // Per-death style shaping so blood spray, geysers, ribbons and gibs match how the body breaks apart.
+    const float death_e = std::clamp(energy, 0.75f, 1.40f);
+    float style_out = 1.0f, style_up = 1.0f, style_rib_w = 1.0f;
+    unsigned extra_ribbons = 0u, pulse_count = 4u;
+    switch (style) {
+        case DeathStyle::kCleave:
+            style_out = 1.12f; style_up = 0.90f; style_rib_w = 1.22f; extra_ribbons = 1u; pulse_count = 3u;
+            break;
+        case DeathStyle::kBlast:
+            style_out = 1.28f; style_up = 1.14f; extra_ribbons = 2u; pulse_count = 4u;
+            break;
+        case DeathStyle::kFountain:
+            style_out = 0.78f; style_up = 1.34f; extra_ribbons = 1u; pulse_count = 5u;
+            break;
+        case DeathStyle::kSkid:
+            style_out = 1.32f; style_up = 0.72f; pulse_count = 3u;
+            break;
+        case DeathStyle::kRupture:
+        default:
+            pulse_count = random_unit(random) < 0.5f ? 3u : 4u;
+            break;
+    }
     GorePool pool;
     std::memcpy(pool.center, pos, sizeof(pos));
     pool.center[1] += 0.018f;
-    pool.radius_x = scale * (0.72f + random_unit(random) * 0.55f);
-    pool.radius_z = scale * (0.54f + random_unit(random) * 0.42f);
+    const float pool_var = 0.86f + random_unit(random) * 0.30f;
+    pool.radius_x = scale * (0.72f + random_unit(random) * 0.55f) * pool_var * (style == DeathStyle::kSkid ? 1.22f : 1.0f);
+    pool.radius_z = scale * (0.54f + random_unit(random) * 0.42f) * pool_var;
     pool.angle = random_unit(random) * 2.0f * kPi;
     if (conf > 0.0f) {
         // the pool runs out on the far side, stretched along the blow
@@ -1401,7 +1979,8 @@ void GoreTracker::spawn_death(const GuestRam& ram, const FrameState& frame, unsi
         pool.radius_x *= 1.5f; pool.radius_z *= 1.5f;
         pool.alpha = 0.86f; pool.grow = 2.6f;
     }
-    const unsigned pool_count = level_ == GoreLevel::kExtreme ? 6u : level_ == GoreLevel::kHigh ? 4u : level_ == GoreLevel::kMedium ? 3u : 1u;
+    const unsigned pool_count = (level_ == GoreLevel::kExtreme ? 7u : level_ == GoreLevel::kHigh ? 5u : level_ == GoreLevel::kMedium ? 3u : 1u) +
+                                (boss_kill ? 3u : overkill ? 1u : 0u);
     for (unsigned i = 0; i < pool_count; ++i) {
         GorePool extra = pool;
         if (i > 0) {
@@ -1436,32 +2015,35 @@ void GoreTracker::spawn_death(const GuestRam& ram, const FrameState& frame, unsi
         drop.material = p.material;
         state_.drops.push_back(drop);
     };
-    const unsigned drops = liquid ? amount_for(p.drops, detail) : 0u;
-    // Half the liquid bursts out at once; the rest spurts in three weakening arterial pulses.
+    const unsigned drops = liquid ? (amount_for(p.drops, detail) * 4u + 1u) / 3u : 0u;
+    // Half the liquid bursts out at once; the rest spurts in weakening arterial geyser pulses.
     const unsigned burst_drops = cauterised ? drops : (drops + 1u) / 2u;
     for (unsigned i = 0; i < burst_drops; ++i) {
         const float a = random_unit(random) * 2.0f * kPi;
-        const float outward = (0.8f + random_unit(random) * 3.4f) * scale;
+        const float outward = (1.0f + random_unit(random) * 4.0f) * scale * (overkill ? 1.20f : 1.0f) * style_out * death_e;
         GoreDrop drop;
-        drop.origin[0] = pos[0]; drop.origin[1] = pos[1] + height * (0.15f + random_unit(random) * 0.70f); drop.origin[2] = pos[2];
+        drop.origin[0] = pos[0]; drop.origin[1] = pos[1] + height * (0.15f + random_unit(random) * 0.72f); drop.origin[2] = pos[2];
         drop.floor_y = pos[1] + 0.024f;
         drop.velocity[0] = std::cos(a) * outward;
-        drop.velocity[1] = (2.2f + random_unit(random) * 5.8f) * lift;
+        drop.velocity[1] = (2.6f + random_unit(random) * 6.8f) * lift * (explosive || overkill ? 1.18f : 1.0f) * style_up * death_e;
         drop.velocity[2] = std::sin(a) * outward;
         fit_to_pose(drop.origin, drop.velocity, outward, i);
         along_blow(drop.velocity, outward);
-        drop.radius = std::clamp((0.045f + random_unit(random) * 0.075f) * scale, 0.04f, 0.30f);
-        drop.born = now;
+        // Mix fine high-speed droplets with fat arterial globs for organic splatter scale.
+        const float glob = (i % 6 == 0) ? 1.45f : 1.0f;
+        drop.radius = std::clamp((0.045f + random_unit(random) * 0.085f) * scale * glob, 0.04f, 0.36f);
+        drop.born = now + wave_delay(i);
         push_drop(drop);
     }
     const unsigned pulse_drops = drops - burst_drops;
-    for (unsigned pulse = 0, emitted = 0; pulse < 3 && emitted < pulse_drops; ++pulse) {
-        // Earlier pulses carry more liquid: 3/6, 2/6, then the remainder.
-        const unsigned share = pulse == 2 ? pulse_drops - emitted : pulse_drops * (3u - pulse) / 6u;
-        const float strength = 1.0f - 0.24f * static_cast<float>(pulse);
-        const float delay = 0.13f + 0.17f * static_cast<float>(pulse) + random_unit(random) * 0.04f;
-        const float jet = conf > 0.0f ? heading + (random_unit(random) - 0.5f) * 1.2f : random_unit(random) * 2.0f * kPi;
-        float source[3] = {pos[0], pos[1] + height * 0.68f, pos[2]};
+    const unsigned pulse_weight_sum = pulse_count * (pulse_count + 1u) / 2u;
+    for (unsigned pulse = 0, emitted = 0; pulse < pulse_count && emitted < pulse_drops; ++pulse) {
+        // Weakening arterial geyser pulses (3-5 pulses depending on death style).
+        const unsigned share = pulse + 1u == pulse_count ? pulse_drops - emitted : pulse_drops * (pulse_count - pulse) / pulse_weight_sum;
+        const float strength = (1.0f - 0.17f * static_cast<float>(pulse)) * death_e;
+        const float delay = 0.08f + 0.13f * static_cast<float>(pulse) + random_unit(random) * 0.045f;
+        const float jet = conf > 0.0f ? heading + (random_unit(random) - 0.5f) * (style == DeathStyle::kCleave ? 0.75f : 1.25f) : random_unit(random) * 2.0f * kPi;
+        float source[3] = {pos[0], pos[1] + height * 0.72f, pos[2]};
         if (surface_count) {
             // Spurt from the highest of a few sampled wounds.
             unsigned best = random_next(random) % surface_count;
@@ -1472,69 +2054,105 @@ void GoreTracker::spawn_death(const GuestRam& ram, const FrameState& frame, unsi
             std::copy_n(surface[best].begin(), 3, source);
         }
         for (unsigned i = 0; i < share; ++i, ++emitted) {
-            const float a = jet + (random_unit(random) - 0.5f) * 0.75f;
-            const float outward = (2.0f + random_unit(random) * 2.6f) * scale * strength;
+            const float a = jet + (random_unit(random) - 0.5f) * 0.70f;
+            const float outward = (2.3f + random_unit(random) * 3.1f) * scale * strength * style_out;
             GoreDrop drop;
             std::copy_n(source, 3, drop.origin);
             drop.floor_y = pos[1] + 0.024f;
             drop.velocity[0] = std::cos(a) * outward;
-            drop.velocity[1] = (3.6f + random_unit(random) * 3.6f) * lift * strength;
+            drop.velocity[1] = (4.2f + random_unit(random) * 4.4f) * lift * strength * style_up;
             drop.velocity[2] = std::sin(a) * outward;
-            drop.radius = std::clamp((0.04f + random_unit(random) * 0.06f) * scale, 0.035f, 0.26f);
-            drop.born = now + delay + static_cast<float>(i) / static_cast<float>(std::max(1u, share)) * 0.06f;
+            drop.radius = std::clamp((0.042f + random_unit(random) * 0.068f) * scale, 0.035f, 0.28f);
+            drop.born = now + delay + static_cast<float>(i) / static_cast<float>(std::max(1u, share)) * 0.055f;
             push_drop(drop);
         }
     }
 
-    const unsigned fragments = amount_for(p.fragments, detail);
+    // When the enemy's real model dismembers into body parts, keep procedural chunks balanced with a few extra
+    // meat/viscera gibs around the body centre alongside the severed limbs.
+    const bool dismembering = dismembers() && gore_dismembers(kind) && !boss_kill;
+    const unsigned base_fragments = amount_for(p.fragments, detail);
+    const unsigned fragments = dismembering ? std::max(4u, (base_fragments * 7u + 4u) / 10u + 2u) : base_fragments + 2u;
+    const float gib_scale = dismembering ? 0.62f : 0.78f;
+    const float gib_max = dismembering ? 0.24f : 0.36f;
     const float bounce = material_bounce(p.material);
     const bool drip = liquid && !cauterised;
+    const bool has_bones = base.material == GoreMaterial::kFlesh && element != 3 && element != 4 && p.scale >= 0.75f;
     unsigned smears = 0, splats = 0, dust = 0;
     for (unsigned i = 0; i < fragments; ++i) {
         const float a = random_unit(random) * 2.0f * kPi;
-        const float outward = (1.4f + random_unit(random) * 3.2f) * scale;
+        const float outward = (1.6f + random_unit(random) * 3.8f) * scale * style_out * death_e;
         GoreFragment fragment;
-        fragment.origin[0] = pos[0]; fragment.origin[1] = pos[1] + height * (0.18f + random_unit(random) * 0.66f); fragment.origin[2] = pos[2];
+        fragment.origin[0] = pos[0]; fragment.origin[1] = pos[1] + height * (0.18f + random_unit(random) * 0.68f); fragment.origin[2] = pos[2];
         fragment.floor_y = pos[1] + 0.012f;
         fragment.velocity[0] = std::cos(a) * outward;
-        fragment.velocity[1] = (4.2f + random_unit(random) * 6.0f) * lift * (explosive ? 1.18f : 1.0f);
+        fragment.velocity[1] = (4.6f + random_unit(random) * 6.8f) * lift * (explosive || overkill ? 1.24f : 1.04f) * style_up * death_e;
         fragment.velocity[2] = std::sin(a) * outward;
         fit_to_pose(fragment.origin, fragment.velocity, outward, i + surface_count / 2);
         along_blow(fragment.velocity, outward);
         fragment.velocity[0] *= kill_speed; fragment.velocity[2] *= kill_speed;
         fragment.velocity[1] *= element == 4 ? 0.5f : 1.0f;
         fragment.element = static_cast<uint8_t>(element);
-        fragment.radius = std::clamp((i % 7 == 0 ? 0.42f + random_unit(random) * 0.25f : 0.07f + random_unit(random) * 0.23f) * scale, 0.06f, 1.15f) * 0.5f * kill_size;
-        fragment.born = now;
+        fragment.radius = std::clamp((i % 6 == 0 ? 0.20f + random_unit(random) * 0.11f : 0.06f + random_unit(random) * 0.14f) * scale * gib_scale, 0.036f, gib_max) * kill_size;
+        fragment.born = now + wave_delay(i);
         fragment.gravity = 24.0f;
-        fragment.bounce = bounce * (0.8f + random_unit(random) * 0.4f);
-        const float spin = p.material == GoreMaterial::kBone || p.material == GoreMaterial::kWood ? 12.0f : 8.0f;
+        // Visceral anatomical variety: fleshy bodies burst into raw meat, arterial viscera, sinew strips AND exposed bloody bones/ribs!
+        GoreMaterial chunk_mat = p.material;
+        uint8_t chunk_shape = shape_for_enemy(kind, base.material);
+        std::array<float, 3> chunk_col = p.debris;
+        const float tint = 0.84f + random_unit(random) * 0.34f;
+        if (has_bones && i % 5 == 1) {
+            // Exposed slender blood-stained ivory rib or bone shaft that clatters across the dungeon floor
+            chunk_mat = GoreMaterial::kBone;
+            chunk_shape = 1;
+            fragment.radius *= 0.62f;
+            const float blood_coat = 0.32f + random_unit(random) * 0.35f;
+            chunk_col = {0.66f * (1.0f - blood_coat) + p.fluid[0] * blood_coat,
+                         0.56f * (1.0f - blood_coat) + p.fluid[1] * blood_coat,
+                         0.44f * (1.0f - blood_coat) + p.fluid[2] * blood_coat};
+        } else if (p.material == GoreMaterial::kFlesh && i % 4 == 2) {
+            // Deep glossy arterial viscera / organ glob
+            chunk_shape = 6;
+            chunk_col = {std::min(1.0f, p.fluid[0] * 0.92f), std::min(1.0f, p.fluid[1] * 0.75f), std::min(1.0f, p.fluid[2] * 0.75f)};
+        } else if (p.material == GoreMaterial::kFlesh && i % 6 == 3) {
+            // Shredded dark sinew / flesh ribbon
+            chunk_shape = 7;
+            chunk_col = {p.debris[0] * 0.74f, p.debris[1] * 0.65f, p.debris[2] * 0.65f};
+        } else if (p.material == GoreMaterial::kIce && i % 3 == 0) {
+            // Bright frost-white crystalline ice dagger
+            chunk_col = {0.78f, 0.90f, 1.0f};
+        }
+        for (int c = 0; c < 3; ++c) fragment.colour[c] = std::clamp(chunk_col[c] * tint, 0.02f, 1.0f);
+        const float chunk_bounce = chunk_mat == p.material ? bounce : material_bounce(chunk_mat);
+        fragment.bounce = chunk_bounce * (0.82f + random_unit(random) * 0.40f);
+        const float spin = chunk_mat == GoreMaterial::kBone || chunk_mat == GoreMaterial::kWood ? 14.5f : 9.5f;
         for (int axis = 0; axis < 3; ++axis) {
             fragment.rotation[axis] = random_unit(random) * 2.0f * kPi;
             fragment.spin[axis] = (random_unit(random) * 2.0f - 1.0f) * spin;
         }
         if (conf > 0.0f) {
             // tumble forward: spin about up x blow = (bz, 0, -bx), with a little wobble left
-            const float roll = spin * (0.8f + 0.5f * random_unit(random)) * (1.0f + 0.3f * push);
+            const float roll = spin * (0.85f + 0.55f * random_unit(random)) * (1.0f + 0.35f * push);
             const float share = 0.75f * conf;
             fragment.spin[0] = fragment.spin[0] * (1.0f - share) + bz * roll * share;
             fragment.spin[1] *= 1.0f - share;
             fragment.spin[2] = fragment.spin[2] * (1.0f - share) - bx * roll * share;
         }
-        std::copy(p.debris.begin(), p.debris.end(), fragment.colour);
         fragment.seed = random_next(random);
-        fragment.shape = shape_for_enemy(kind, base.material);
-        fragment.material = p.material;
+        fragment.shape = chunk_shape;
+        fragment.material = chunk_mat;
         if (ground_) ground_fragment(*ground_, fragment);
         const GoreFragmentPath path = gore_fragment_path(fragment);
         fragment.flight = path.total;
         state_.fragments.push_back(fragment);
         const float landing_floor = fragment.floor_y - kFragmentLift;
 
-        if (drip && i % 3 == 0) {
-            // Meaty chunks trail blood through the air.
-            for (const float phase : {0.30f, 0.65f}) {
-                const float t = path.contact * phase;
+        if (drip && chunk_mat != GoreMaterial::kBone) {
+            // Every meaty chunk trails arterial blood drops through the air.
+            const float phases[3] = {0.22f, 0.52f, 0.78f};
+            const unsigned trail_n = fragment.radius > 0.085f * scale ? 3u : 2u;
+            for (unsigned k = 0; k < trail_n; ++k) {
+                const float t = path.contact * phases[k];
                 const auto at = gore_fragment_pose(fragment, path, t).position;
                 GoreDrop drop;
                 std::copy(at.begin(), at.end(), drop.origin);
@@ -1542,46 +2160,64 @@ void GoreTracker::spawn_death(const GuestRam& ram, const FrameState& frame, unsi
                 drop.velocity[0] = fragment.velocity[0] * 0.35f;
                 drop.velocity[1] = (fragment.velocity[1] - fragment.gravity * t) * 0.3f;
                 drop.velocity[2] = fragment.velocity[2] * 0.35f;
-                drop.radius = std::clamp(fragment.radius * 0.30f, 0.035f, 0.14f);
-                drop.born = now + t;
+                drop.radius = std::clamp(fragment.radius * 0.32f, 0.035f, 0.16f);
+                drop.born = fragment.born + t;
                 push_drop(drop);
             }
         }
-        // Landing, by material (gore_landing gives the motion): meat leaves a smear along its slide, slime and ichor
-        // splat where they hit, hard chunks kick up a puff of dust (frost for ice) at first contact.
+        // Landing, by material (gore_landing gives the motion): meat leaves a smear along its slide + impact spray,
+        // slime and ichor splat where they hit, hard chunks kick up a puff of dust (frost for ice) at first contact.
         const auto land = gore_fragment_pose(fragment, path, path.contact).position;
         const auto stop = gore_fragment_pose(fragment, path, path.total).position;
         const float slid = std::hypot(stop[0] - land[0], stop[2] - land[2]);
-        const GoreMaterial m = p.material;
+        const GoreMaterial m = chunk_mat;
         const bool slime = m == GoreMaterial::kIchor || m == GoreMaterial::kAcid;
         if (fragment.fall) continue;   // gone over the edge: no landing marks
-        if (drip && !slime && (i % 7 == 0 || (slid > fragment.radius * 1.2f && smears < 10u))) {
+        if (drip && chunk_mat != GoreMaterial::kBone && fragment.radius > 0.045f * scale && splats < 28u) {
+            // Every wet chunk splats satellite blood droplets where it slams into the floor.
+            const unsigned impact_drops = overkill ? 4u : (fragment.radius > 0.09f * scale ? 3u : 2u);
+            for (unsigned d = 0; d < impact_drops; ++d) {
+                const float da = random_unit(random) * 2.0f * kPi;
+                const float dsp = (0.7f + random_unit(random) * 1.6f) * scale;
+                GoreDrop imp;
+                imp.origin[0] = land[0]; imp.origin[1] = landing_floor + 0.04f; imp.origin[2] = land[2];
+                imp.floor_y = landing_floor + 0.024f;
+                imp.velocity[0] = std::cos(da) * dsp + fragment.velocity[0] * 0.22f;
+                imp.velocity[1] = (1.1f + random_unit(random) * 2.0f) * lift;
+                imp.velocity[2] = std::sin(da) * dsp + fragment.velocity[2] * 0.22f;
+                imp.radius = std::clamp(fragment.radius * 0.36f, 0.032f, 0.18f);
+                imp.born = fragment.born + path.contact;
+                push_drop(imp);
+            }
+            ++splats;
+        }
+        if (drip && !slime && chunk_mat != GoreMaterial::kBone && smears < 20u && (i % 3 == 0 || slid > fragment.radius * 0.95f)) {
             // a wet smear that grows as the chunk slides, from where it landed to where it stops
             GorePool smear;
             smear.center[0] = (land[0] + stop[0]) * 0.5f; smear.center[1] = landing_floor + 0.02f; smear.center[2] = (land[2] + stop[2]) * 0.5f;
-            smear.radius_x = slid * 0.5f + fragment.radius * 1.6f;
-            smear.radius_z = fragment.radius * 1.15f;
+            smear.radius_x = slid * 0.5f + fragment.radius * 1.7f;
+            smear.radius_z = fragment.radius * 1.2f;
             smear.angle = slid > 1e-3f ? std::atan2(stop[2] - land[2], stop[0] - land[0])
                                        : std::atan2(fragment.velocity[2], fragment.velocity[0]);
             std::copy(p.fluid.begin(), p.fluid.end(), smear.colour);
-            smear.alpha = 0.72f;
+            smear.alpha = 0.76f;
             smear.seed = random_next(random);
             smear.material = m;
-            smear.born = now + path.contact;
+            smear.born = fragment.born + path.contact;
             smear.grow = std::max(0.2f, path.total - path.contact);
             state_.pools.push_back(smear);
             ++smears;
-        } else if (drip && slime && splats < 10u) {
+        } else if (drip && slime && splats < 16u) {
             GorePool splat;
             splat.center[0] = land[0]; splat.center[1] = landing_floor + 0.02f; splat.center[2] = land[2];
-            splat.radius_x = fragment.radius * (2.2f + random_unit(random) * 0.8f);
+            splat.radius_x = fragment.radius * (2.3f + random_unit(random) * 0.9f);
             splat.radius_z = splat.radius_x * (0.75f + random_unit(random) * 0.2f);
             splat.angle = random_unit(random) * 2.0f * kPi;
             std::copy(p.fluid.begin(), p.fluid.end(), splat.colour);
-            splat.alpha = 0.80f;
+            splat.alpha = 0.82f;
             splat.seed = random_next(random);
             splat.material = m;
-            splat.born = now + path.contact;
+            splat.born = fragment.born + path.contact;
             splat.grow = 0.12f;
             state_.pools.push_back(splat);
             ++splats;
@@ -1606,24 +2242,65 @@ void GoreTracker::spawn_death(const GuestRam& ram, const FrameState& frame, unsi
     }
 
     if (drip) {
+        // High-pressure whipping arterial blood ribbons arcing out of the ruptured body!
+        const unsigned ribbon_count = (boss_kill ? 9u : (explosive || overkill) ? 6u : (level_ >= GoreLevel::kHigh ? 5u : 3u)) + extra_ribbons;
+        for (unsigned i = 0; i < ribbon_count; ++i) {
+            const float a = conf > 0.0f
+                ? heading + (random_unit(random) - 0.5f) * (i < 2u ? 0.9f : 2.8f)
+                : (i * 2.0f * kPi / ribbon_count) + random_unit(random) * 0.7f;
+            const float outward = (2.2f + random_unit(random) * 3.6f) * scale * (overkill ? 1.25f : 1.0f) * style_out * death_e;
+            GoreRibbon r;
+            r.origin[0] = pos[0]; r.origin[1] = pos[1] + height * (0.45f + random_unit(random) * 0.35f); r.origin[2] = pos[2];
+            if (surface_count) std::copy_n(surface[(i * 3u) % surface_count].begin(), 3, r.origin);
+            r.floor_y = pos[1] + 0.03f;
+            r.velocity[0] = std::cos(a) * outward;
+            r.velocity[1] = (4.2f + random_unit(random) * 5.2f) * lift * style_up * death_e;
+            r.velocity[2] = std::sin(a) * outward;
+            r.gravity = 21.0f;
+            r.born = now + wave_delay(i) + (i >= 2u ? 0.05f * (i - 1u) : 0.0f);
+            r.flight = gore_contact_time(r.origin[1], r.velocity[1], r.gravity, r.floor_y);
+            r.duration = 0.22f + random_unit(random) * 0.12f;
+            r.width = std::clamp((0.11f + random_unit(random) * 0.10f) * scale * style_rib_w, 0.08f, 0.42f);
+            std::copy(p.fluid.begin(), p.fluid.end(), r.colour);
+            r.seed = random_next(random);
+            r.material = p.material;
+            state_.ribbons.push_back(r);
+        }
         // A short unlit cloud of fine spray at the moment of death (fire deaths are cauterised).
         GoreBurst mist;
         std::memcpy(mist.origin, pos, sizeof(pos));
         mist.origin[1] += height * 0.55f;
         if (surface_count) std::copy_n(center.begin(), 3, mist.origin);
-        mist.radius = scale * 1.45f;
+        mist.radius = kamikaze ? std::max(scale * 2.55f, 2.75f) : scale * 1.45f;
         mist.born = now;
         mist.kind = kGoreMistBurst;
-        if (conf > 0.0f) {
+        if (kamikaze) {
+            mist.life = 1.15f;
+        } else if (conf > 0.0f) {
             // the spray cloud is thrown out of the far side along the blow (drawn like the hit puff)
             mist.dir[0] = bx; mist.dir[2] = bz;
             mist.origin[0] += bx * scale * 0.25f; mist.origin[2] += bz * scale * 0.25f;
             mist.radius = scale * (1.6f + 0.35f * push);
             mist.life = 0.60f;
         }
-        for (unsigned c = 0; c < 3; ++c) mist.colour[c] = std::min(1.0f, p.fluid[c] * 1.25f);
+        for (unsigned c = 0; c < 3; ++c) mist.colour[c] = std::min(1.0f, p.fluid[c] * (kamikaze ? 1.35f : 1.25f));
         mist.material = p.material;
         state_.bursts.push_back(mist);
+    }
+
+    if (kamikaze) {
+        // Kamikaze barrel-carrier detonation: emit a dedicated over-the-top blast event for GPU FX, living fog & dynamic lights
+        GoreBurst kb;
+        std::memcpy(kb.origin, pos, sizeof(pos));
+        kb.origin[1] += height * 0.55f;
+        if (surface_count) std::copy_n(center.begin(), 3, kb.origin);
+        kb.radius = std::max(scale * 2.65f, 2.85f);
+        kb.born = now;
+        kb.life = 1.25f;
+        kb.kind = kGoreKamikazeBlast;
+        kb.colour[0] = 1.0f; kb.colour[1] = 0.42f; kb.colour[2] = 0.08f;
+        kb.material = base.material;
+        state_.bursts.push_back(kb);
     }
 
     if (explosive) {
@@ -1631,7 +2308,7 @@ void GoreTracker::spawn_death(const GuestRam& ram, const FrameState& frame, unsi
         std::memcpy(burst.origin, pos, sizeof(pos));
         burst.origin[1] += height * 0.45f;
         if (surface_count) std::copy_n(center.begin(), 3, burst.origin);
-        burst.radius = scale * (element == 3 ? 2.8f : 2.25f);
+        burst.radius = scale * (element == 3 ? 2.2f : 1.65f);
         burst.born = now;
         burst.kind = static_cast<uint8_t>(element);
         const auto& colour = p.material == GoreMaterial::kEctoplasm ? p.fluid : (element == 1 ? std::array<float, 3>{1.0f, 0.28f, 0.025f} :
@@ -1656,18 +2333,18 @@ void GoreTracker::spawn_death(const GuestRam& ram, const FrameState& frame, unsi
         state_.elemental.push_back(e);
         // Puffs that rise from the remains (drawn without the GPU effects too): fire and lightning smoke,
         // acid vapour; ice gives one low cold breath.
-        const unsigned puffs = element == 3 ? 1u : element == 4 ? 5u : 4u;
+        const unsigned puffs = element == 3 ? 1u : 3u;
         for (unsigned k = 0; k < puffs; ++k) {
             GoreBurst s;
             s.kind = kGoreHitPuff;
             std::copy_n(body, 3, s.origin);
-            s.origin[0] += (random_unit(random) - 0.5f) * scale * 0.8f;
-            s.origin[2] += (random_unit(random) - 0.5f) * scale * 0.8f;
+            s.origin[0] += (random_unit(random) - 0.5f) * scale * 0.65f;
+            s.origin[2] += (random_unit(random) - 0.5f) * scale * 0.65f;
             s.origin[1] = pos[1] + height * (element == 3 ? 0.2f : 0.35f);
-            s.born = now + 0.08f + k * (element == 4 ? 0.38f : 0.22f);
-            s.life = element == 3 ? 0.9f : 1.6f;
-            s.rise = element == 3 ? 0.4f : height * (element == 4 ? 0.9f : 1.3f);
-            s.radius = scale * (element == 3 ? 1.4f : 0.75f + 0.1f * k);
+            s.born = now + 0.08f + k * (element == 4 ? 0.30f : 0.18f);
+            s.life = element == 3 ? 0.75f : 1.15f;
+            s.rise = element == 3 ? 0.35f : height * 0.85f;
+            s.radius = scale * (element == 3 ? 1.0f : 0.55f + 0.08f * k);
             const float smoke[3] = {0.17f, 0.16f, 0.15f}, vapour[3] = {0.42f, 0.80f, 0.22f}, frost[3] = {0.80f, 0.88f, 0.96f};
             const float* c = element == 4 ? vapour : element == 3 ? frost : smoke;
             std::copy_n(c, 3, s.colour);
@@ -1699,26 +2376,98 @@ void GoreTracker::spawn_hit_spray(const GuestRam& ram, const FrameState& frame, 
                         p.material != GoreMaterial::kIce;
     const float weight = std::clamp(0.35f + severity, 0.35f, 1.35f);
     if (liquid) {
-        const unsigned base = std::clamp(static_cast<unsigned>(p.drops * 0.35f * weight + 0.5f), 3u, 16u);
-        const unsigned count = std::max(2u, static_cast<unsigned>(static_cast<float>(amount_for(base, level_) / 2u) * (1.0f + 0.35f * (spray_boost_ - 1.0f))));
+        const unsigned base = std::clamp(static_cast<unsigned>(p.drops * 0.42f * weight + 0.5f), 4u, 20u);
+        const unsigned count = std::max(3u, static_cast<unsigned>(static_cast<float>(amount_for(base, level_) / 2u) * (1.0f + 0.35f * (spray_boost_ - 1.0f))));
         for (unsigned i = 0; i < count; ++i) {
-            const float a = heading + (random_unit(random) - 0.5f) * 1.3f;
-            const float outward = (1.4f + random_unit(random) * 3.0f) * scale * (0.7f + 0.3f * weight);
+            // Tight high-velocity arterial exit-wound jet mixed with wider spray
+            const bool jet = i < count / 2u;
+            const float a = heading + (random_unit(random) - 0.5f) * (jet ? 0.65f : 1.45f);
+            const float outward = (jet ? 2.2f + random_unit(random) * 3.6f : 1.3f + random_unit(random) * 2.8f) * scale * (0.75f + 0.32f * weight);
             GoreDrop drop;
             std::copy_n(wound, 3, drop.origin);
             drop.origin[0] += (random_unit(random) - 0.5f) * 0.2f * scale;
             drop.origin[2] += (random_unit(random) - 0.5f) * 0.2f * scale;
             drop.floor_y = floor + 0.024f;
             drop.velocity[0] = std::cos(a) * outward;
-            drop.velocity[1] = (1.2f + random_unit(random) * 4.2f) * lift;
+            drop.velocity[1] = (1.5f + random_unit(random) * 4.6f) * lift;
             drop.velocity[2] = std::sin(a) * outward;
-            drop.radius = std::clamp((0.035f + random_unit(random) * 0.055f) * scale, 0.03f, 0.22f) * spray_boost_;
-            drop.born = frame.game_time + random_unit(random) * 0.05f;
+            drop.radius = std::clamp((0.038f + random_unit(random) * 0.062f) * scale, 0.032f, 0.25f) * spray_boost_;
+            drop.born = frame.game_time + random_unit(random) * 0.045f;
             drop.flight = gore_drop_flight(drop);
             std::copy(p.fluid.begin(), p.fluid.end(), drop.colour);
             drop.seed = random_next(random);
             drop.material = p.material;
             state_.drops.push_back(drop);
+        }
+        // Heavy non-lethal blows knock off small flesh/viscera bits and stain nearby heroes & walls!
+        if (severity > 0.30f && level_ >= GoreLevel::kMedium) {
+            const unsigned bits = std::clamp(static_cast<unsigned>(1u + severity * 2.5f), 1u, level_ == GoreLevel::kExtreme ? 4u : 2u);
+            for (unsigned i = 0; i < bits; ++i) {
+                const float a = heading + (random_unit(random) - 0.5f) * 1.2f;
+                const float outward = (1.6f + random_unit(random) * 2.8f) * scale;
+                GoreFragment bit;
+                std::copy_n(wound, 3, bit.origin);
+                bit.floor_y = floor + 0.012f;
+                bit.velocity[0] = std::cos(a) * outward;
+                bit.velocity[1] = (2.4f + random_unit(random) * 3.8f) * lift;
+                bit.velocity[2] = std::sin(a) * outward;
+                bit.radius = std::clamp((0.045f + random_unit(random) * 0.06f) * scale, 0.038f, 0.16f) * spray_boost_;
+                bit.born = frame.game_time;
+                bit.bounce = material_bounce(p.material);
+                for (int axis = 0; axis < 3; ++axis) {
+                    bit.rotation[axis] = random_unit(random) * 2.0f * kPi;
+                    bit.spin[axis] = (random_unit(random) * 2.0f - 1.0f) * 11.0f;
+                }
+                std::copy(p.debris.begin(), p.debris.end(), bit.colour);
+                bit.seed = random_next(random);
+                bit.shape = shape_for_enemy(body_u32(ram, cr, 0), p.material);
+                bit.material = p.material;
+                bit.flight = gore_fragment_path(bit).total;
+                state_.fragments.push_back(bit);
+            }
+        }
+        if (severity > 0.42f && state_.splashes.size() < 96) {
+            GoreSplash sp;
+            std::copy_n(wound, 3, sp.center);
+            std::copy(p.fluid.begin(), p.fluid.end(), sp.colour);
+            sp.radius = std::clamp(scale * (0.9f + 0.6f * severity) * spray_boost_, 0.6f, 4.5f);
+            sp.born = frame.game_time;
+            sp.id = ++deaths_;
+            state_.splashes.push_back(sp);
+        }
+        if (severity > 0.35f) {
+            GoreRibbon r;
+            std::copy_n(wound, 3, r.origin);
+            const float outward = (2.6f + random_unit(random) * 2.4f) * scale * spray_boost_;
+            r.floor_y = floor + 0.03f;
+            r.velocity[0] = std::cos(heading) * outward;
+            r.velocity[1] = (2.4f + random_unit(random) * 2.8f) * lift;
+            r.velocity[2] = std::sin(heading) * outward;
+            r.gravity = 21.0f;
+            r.born = frame.game_time;
+            r.flight = gore_contact_time(r.origin[1], r.velocity[1], r.gravity, r.floor_y);
+            r.duration = 0.16f;
+            r.width = std::clamp(0.09f * scale * spray_boost_, 0.06f, 0.26f);
+            std::copy(p.fluid.begin(), p.fluid.end(), r.colour);
+            r.seed = random_next(random);
+            r.material = p.material;
+            state_.ribbons.push_back(r);
+        }
+        if (severity > 0.45f) {
+            GorePool drip_pool;
+            drip_pool.center[0] = wound[0] + std::cos(heading) * 0.35f * scale;
+            drip_pool.center[1] = floor + 0.018f;
+            drip_pool.center[2] = wound[2] + std::sin(heading) * 0.35f * scale;
+            drip_pool.radius_x = scale * (0.28f + 0.24f * severity);
+            drip_pool.radius_z = drip_pool.radius_x * 0.72f;
+            drip_pool.angle = heading;
+            std::copy(p.fluid.begin(), p.fluid.end(), drip_pool.colour);
+            drip_pool.alpha = 0.70f;
+            drip_pool.born = frame.game_time + 0.08f;
+            drip_pool.grow = 0.65f;
+            drip_pool.seed = random_next(random);
+            drip_pool.material = p.material;
+            state_.pools.push_back(drip_pool);
         }
         return;
     }
@@ -1812,7 +2561,8 @@ void GoreTracker::observe_bosses(const GuestRam& ram, const FrameState& frame) {
         // read as well as the health so a kill is seen even when a test harness rewrites the health every frame.
         bool dying = false;
         {
-            const uint32_t moves = ram.u32(type + 0x100u);
+            // `type` is only validated by boss_type() on the direct path; the part-of-a-boss path accepts any pointer
+            const uint32_t moves = ram.ok(type, 0x104u) ? ram.u32(type + 0x100u) : 0u;
             const int index = ram.ok(rec + 0x100u, 2) ? ram.s16(rec + 0x100u) : -1;
             const uint32_t move = moves + static_cast<uint32_t>(index) * 0x80u;
             dying = index >= 0 && index < 256 && moves != 0 && ram.ok(move, 4) && ram.u32(move) == 0x11u;
@@ -1820,7 +2570,7 @@ void GoreTracker::observe_bosses(const GuestRam& ram, const FrameState& frame) {
         const bool damaged = !track.dead && ((std::isfinite(health) && health < track.health) || dying);
         const bool killed = damaged && (!(health > 0.0f) || dying);
         if (damaged) {
-            float h = ram.f32(type + 0x8Cu);
+            float h = ram.ok(type, 0x90u) ? ram.f32(type + 0x8Cu) : 4.0f;
             h = std::isfinite(h) ? std::clamp(h, 0.4f, 10.0f) : 4.0f;
             body_buf_ = {};
             auto put = [&](unsigned offset, uint32_t v) { std::memcpy(body_buf_.data() + offset, &v, 4); };

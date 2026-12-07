@@ -136,25 +136,36 @@ inline void build(Ctx& c) {
             const float z = P.z + (rnd(1411, i) - 0.5f) * 1.5f + u * 0.8f;
             const float sz = 0.35f + 2.2f * u;
             const float a = std::sin(pi * std::sqrt(u)) * 0.60f * gust * (1.0f - u * 0.5f);
-            c.sprite(kFogAlpha, x, y, z, sz * 1.5f, sz * 0.55f, 0.92f, 0.97f, 1.0f, a);
+            c.mist(kFogAlpha, x, y, z, sz * 1.65f, sz * 0.70f, 0.90f, 0.96f, 1.0f, a * 0.95f, 0.06f * std::sin(i), static_cast<uint32_t>(pk * 41 + i * 7));
             if (i % 3 == 0) c.sprite(kGlowAdd, x, y, z - 0.2f, 0.05f, 0.05f, 0.85f, 0.95f, 1.0f, 0.9f * a);
         }
     }
 
-    // ---- freezing mist creeping low round the foot of the diorama and over the pool
+    // ---- high polar horizon mist: diaphanous aurora-tinted ice vapor drifting below the aurora curtains
+    for (int i = 0; i < 8; ++i) {
+        const float span = 30.0f;
+        const float x = -15.0f + std::fmod(rnd(1481, i) * span + t * (0.12f + 0.06f * rnd(1483, i)) + span * 4.0f, span);
+        const float edge = smooth01(-15.0f, -10.0f, x) * (1.0f - smooth01(10.0f, 15.0f, x));
+        const float y = 2.0f + 1.6f * rnd(1485, i) + 0.2f * std::sin(t * 0.25f + i);
+        const float z = 2.6f + 0.6f * rnd(1487, i);
+        c.mist(kSkyAlpha, x, y, z, 4.2f + 2.4f * rnd(1489, i), 1.05f + 0.45f * rnd(1491, i),
+               0.42f, 0.82f, 0.94f, 0.24f * edge, 0.03f * std::sin(i), static_cast<uint32_t>(180 + i * 9));
+    }
+
+    // ---- freezing living mist creeping low round the foot of the diorama and over the turquoise pool
     {
-        // thin ground-hugging wisps, only behind the rune ring (z > -8) and inside the diorama's width, so the stones
-        // and the side views stay crisp; low alpha so they read as moving mist, not a sheet
-        for (int i = 0; i < 22; ++i) {
-            const float layer = static_cast<float>(i % 2);
+        // swirling sub-zero vapor behind the rune ring (z > -8) and inside the diorama's width
+        for (int i = 0; i < 28; ++i) {
+            const float layer = static_cast<float>(i % 3);
             const float span = 24.0f;
-            const float x = -12.0f + std::fmod(rnd(1501, i) * span + t * (0.16f + 0.08f * layer) * (i % 2 ? 1.0f : -0.8f) + span * 4.0f, span);
-            const float z = -7.0f + rnd(1503, i) * 9.0f;
-            const float y = kGround - 0.35f + layer * 0.35f + 0.15f * std::sin(t * 0.35f + i);
-            const float edge = smooth01(-12.0f, -8.0f, x) * (1.0f - smooth01(8.0f, 12.0f, x));
-            const float breathe = 0.6f + 0.4f * std::sin(t * 0.21f + i * 1.7f);
-            const float a = (0.10f + 0.08f * rnd(1505, i)) * edge * breathe;
-            c.sprite(kFogAlpha, x, y, z, 2.6f + 2.0f * rnd(1507, i), 0.35f + 0.25f * rnd(1509, i), 0.78f, 0.93f, 1.0f, a);
+            const float x = -12.0f + std::fmod(rnd(1501, i) * span + t * (0.14f + 0.07f * layer) * (i % 2 ? 1.0f : -0.75f) + span * 4.0f, span);
+            const float z = -7.2f + rnd(1503, i) * 9.5f;
+            const float y = kGround - 0.20f + layer * 0.42f + 0.16f * std::sin(t * 0.35f + i);
+            const float edge = smooth01(-12.0f, -7.8f, x) * (1.0f - smooth01(7.8f, 12.0f, x));
+            const float breathe = 0.65f + 0.35f * std::sin(t * 0.21f + i * 1.7f);
+            const float a = (0.30f + 0.16f * rnd(1505, i)) * edge * breathe;
+            c.mist(kFogAlpha, x, y, z, 3.1f + 2.3f * rnd(1507, i), 0.66f + 0.42f * rnd(1509, i),
+                   0.78f, 0.95f, 1.0f, a, 0.05f * std::sin(i * 1.3f), static_cast<uint32_t>(30 + i * 7));
         }
         // the black gaps under the diorama's foot fall away into deep-blue shadow, not a pale veil
         for (int i = 0; i < 8; ++i) {

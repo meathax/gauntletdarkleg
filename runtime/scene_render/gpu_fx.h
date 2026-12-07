@@ -58,7 +58,11 @@ struct FxConstants {              // HLSL FxCB, 704 bytes
 };
 static_assert(sizeof(FxConstants) == 704);
 
-enum FxKind : uint32_t { kFxSmoke = 0, kFxFlame = 1, kFxEmber = 2, kFxWisp = 3 };
+enum FxKind : uint32_t { kFxSmoke = 0, kFxFlame = 1, kFxEmber = 2, kFxWisp = 3, kFxMote = 4, kFxAsh = 5, kFxRain = 6, kFxMoth = 7, kFxShock = 8, kFxFlash = 9,
+                         kFxDarkSmoke = 10, kFxDarkStreak = 11, kFxGhostWisp = 12, kFxBloodMist = 13, kFxTeleportMist = 14, kFxTeleportArc = 15 };
+// Texture-name classes of effect surfaces (low 4 bits; bit 4: acid/cold variant; bit 5: big explosion / chimney plume).
+enum FxClass : uint8_t { kFxNone = 0, kFxTorch = 1, kFxLava = 2, kFxSmokeSrc = 3, kFxExplosion = 4, kFxMagic = 5, kFxBlood = 6,
+                         kFxSplash = 7, kFxFireball = 8, kFxHazard = 9, kFxFireHit = 10, kFxFuse = 11, kFxHeldMagic = 12 };
 
 struct FxViews {                  // descriptors of the renderer's shader-visible heap
     D3D12_GPU_DESCRIPTOR_HANDLE depth{}, gbuffer{}, material{};

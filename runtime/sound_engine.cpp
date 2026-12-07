@@ -1,7 +1,12 @@
 #include "sound_engine.h"
 
 #include "audio_decode.h"
+#include "combat_audio.h"
 #include "dcs_command_filter.h"
+#include "scene_render/scene_weather.h"
+#include "scene_render/scene_wind.h"
+#include "surface_hints.h"
+#include "world_sound_hints.h"
 #define STB_VORBIS_HEADER_ONLY
 #define STB_VORBIS_NO_STDIO
 #define STB_VORBIS_NO_PUSHDATA_API
@@ -211,8 +216,9 @@ const std::vector<int16_t> &BedClip::decoded() const {
     return pcm;
 }
 // Ambience scope (beds and spots): REALM 0..255, kLevelScope | level id (0x8021CBE8, realm << 8 | index) for one
-// level, or -2 = default. The most specific scope with entries wins: level, then realm, then default.
+// level, kWeatherScope | weather::Kind (1..4) for dynamic weather audio layers, or -2 = default.
 constexpr int kLevelScope = 0x10000;
+constexpr int kWeatherScope = 0x20000;
 // Ambience volume (Settings > Audio > Ambience volume): scales the beds and the ambience spots of every engine, live.
 std::atomic<float> g_ambience_gain{1.f};
 struct Bed {
@@ -237,6 +243,41 @@ struct Spot {
     float min_s = 5, max_s = 15, near_d = 10, far_d = 40;
     float move = 0;    // units per second: > 0 = the one-shot travels past the listener (fly-by) instead of standing
     double wait = -1;  // seconds until the next one-shot; < 0 = inactive
+};
+
+// World emitters (sound map "emitter / emitshot / emitbox", docs/audio/SOUND_ENGINE.md "World emitters"): positioned loops
+// and one-shots anchored to the sound sources the scene renderer finds in the level (world_sound_hints.h) or to fixed
+// per-level boxes. An emitter's loop clips are stored as beds of scope kEmitScope | line (never played as beds: no
+// level, realm or weather scope matches them) and its parameters ride in a clip-less rule of bank EMIT, so HD sound packs
+// keep emitters without a format change; one-shots are spatial rules of bank EMITSHOT, fixed boxes clip-less EMITBOX rules.
+constexpr int kEmitScope = 0x40000;
+enum EmitMod : unsigned { kModNone = 0, kModSpeed = 1, kModGust = 2, kModExposure = 3 };
+struct EmitRule {
+    int scope = -1, line = 0, bed = -1;  // bed: index into beds (its clips are the loop pool)
+    unsigned kind = 0, voices = 2, mod = kModNone;
+    float gain = 1, ref = 4, far_d = 30, pitch = 0, width = 1;
+};
+struct EmitShot {
+    int scope = -1, rule = -1;
+    unsigned kind = 0, where = 0;      // where: 0 inside the box, 1 on its top, 2 round its edge
+    float min_s = 3, max_s = 9, far_d = 30;
+    double wait = -1;
+};
+struct EmitBox { int scope = -1; unsigned kind = 0; float lo[3] = {}, hi[3] = {}; uint16_t id = 0; };
+struct EmitVoice {
+    int rule = -1;                     // index into emit_rules
+    uint32_t key = 0;                  // kind << 16 | source id
+    int clip = -1;                     // bed clip
+    double pos = 0;
+    std::shared_ptr<BedStream> stream;
+    float level = 0, target = 1;       // fade
+    float pitch = 1;                   // per-voice random detune
+    float gl = 0, gr = 0, gs = 0, lp = 1, send = 0;  // ramped gains (left, right, side), low-pass coefficient, reverb send
+    float lp_state[3] = {0, 0, 0};
+    float src[3] = {0, 0, 0};          // nearest point of the source box (last known)
+    float ph1 = 0, ph2 = 0, hz1 = .05f, hz2 = .031f;  // slow level drift (never static)
+    float speed = 0, extent = 0;       // live source speed (units/s, or exposure 0..1 for wind edges); box size seen
+    bool started = false, found = true;
 };
 
 struct Voice {
@@ -371,13 +412,21 @@ bool make_bed(const std::vector<float> &stereo, std::vector<int16_t> &out) {
     return true;
 }
 
-// Ambience scope token: REALM (0..255), L<level id> (L0x201 = mountain level 1) or default.
+// Ambience scope token: REALM (0..255), L<level id> (L0x201 = mountain level 1), W<1..4> (weather kind), or default.
 bool parse_scope(const std::string &t, int &scope) {
     if (t == "default") { scope = -2; return true; }
     const bool level = !t.empty() && (t[0] == 'L' || t[0] == 'l');
+    const bool weather = !t.empty() && (t[0] == 'W' || t[0] == 'w');
+    const int skip = (level || weather) ? 1 : 0;
     char *e = nullptr;
-    const long v = std::strtol(t.c_str() + (level ? 1 : 0), &e, 0);
-    if (!e || *e || e == t.c_str() + (level ? 1 : 0) || v < 0 || v > (level ? 0xFFFF : 255)) return false;
+    const long v = std::strtol(t.c_str() + skip, &e, 0);
+    if (!e || *e || e == t.c_str() + skip) return false;
+    if (weather) {
+        if (v < 1 || v > 4) return false;
+        scope = int(kWeatherScope | v);
+        return true;
+    }
+    if (v < 0 || v > (level ? 0xFFFF : 255)) return false;
     scope = level ? int(kLevelScope | v) : int(v);
     return true;
 }
@@ -394,8 +443,23 @@ struct SoundEngine::Impl {
     std::vector<Bed> beds;
     int ambience_realm = -1;  // realm whose beds play (-1: none, outside play)
     int ambience_level = -1;  // level id (0x8021CBE8) while in play
+    float wx_thunder_delay = -1.f;  // countdown (s) until distant thunder after a lightning flash
+    float wx_thunder_cd = 0.f;      // minimum cooldown (s) between thunder triggers
+    bool wx_lightning_prev = false;
     std::vector<Spot> spots;
     std::vector<AmbVerb> verbs;
+    // World emitters (see EmitRule): rules, one-shots, fixed boxes, the playing loops and the renderer's latest sources.
+    static constexpr unsigned kMaxEmitVoices = 14;   // loops heard at once (nearest / loudest first); fading ones may add 6
+    std::vector<EmitRule> emit_rules;
+    std::vector<EmitShot> emit_shots;
+    std::vector<EmitBox> emit_boxes;
+    std::vector<EmitVoice> evoices;
+    std::unique_ptr<world_sound::Set> wset = std::make_unique<world_sound::Set>();
+    uint32_t wset_serial = 0xFFFFFFFFu;
+    double emit_select_wait = 0;
+    unsigned emit_kind_scope_level = 0xFFFFFFFFu;
+    std::array<int, world_sound::kKindCount> emit_scope{};   // per kind: the scope whose loops play (-1 none)
+    std::array<int, world_sound::kKindCount> shot_scope{};   // per kind: the scope whose one-shots play
     double spot_clock = 0;    // seconds of mixed audio (spot retrigger clock)
     float master = 1.f;
     float listener[3] = {0, 0, 0};
@@ -408,7 +472,78 @@ struct SoundEngine::Impl {
     uint64_t layout_signature = 0;
     bool any_replace = false, armed = false;
     SoundEngineStats st;
-    std::vector<float> bus, send;
+    std::vector<float> bus, amb_bus, send;
+    // Gothic ambience DSP & procedural living-air wind layer (coupled to scene_wind_gust_live()).
+    float amb_low[2] = {0.f, 0.f};
+    float combat_env = 0.f;
+    float gust_env = 0.5f;
+    float air_level = 0.f;
+    float pan_ph = 0.f;
+    struct GothicAir {
+        uint32_t s[2] = {0x9E3779B9u, 0x85EBCA6Bu};
+        float pink[2][3] = {};
+        float bp_lo_l[2] = {}, bp_lo_b[2] = {};  // state-variable low draft (L, R)
+        float bp_hi_l[2] = {}, bp_hi_b[2] = {};  // state-variable airy wind howl (L, R)
+        float lfo1 = 0.f, lfo2 = 1.7f;
+        struct Profile { float f_lo, gain_lo, f_hi, q_hi, gain_hi, gust_depth; };
+        // Per-realm procedural air texture (subtle, glued under the pack's beds and riding scene_wind_gust_live()).
+        static Profile profile(int realm) {
+            switch (realm) {
+                case 1:  return { 78.f, 0.042f, 340.f, 0.28f, 0.022f, 0.75f};  // castle/dungeon: hollow stone draft + archway wind
+                case 2:  return { 95.f, 0.036f, 520.f, 0.24f, 0.032f, 1.00f};  // mountain: ridge wind & cave depth
+                case 3:  return {105.f, 0.026f, 680.f, 0.35f, 0.028f, 0.90f};  // desert: dry sweeping sand wind
+                case 4:  return { 72.f, 0.034f, 410.f, 0.38f, 0.020f, 0.55f};  // forest/swamp: damp canopy rustle + bog undertone
+                case 5:  return { 66.f, 0.046f, 270.f, 0.22f, 0.016f, 0.45f};  // temple/cathedral: deep vaulted nave breath
+                case 6:  return { 58.f, 0.056f, 310.f, 0.30f, 0.026f, 0.80f};  // hell: tectonic magma rumble + furnace surge
+                case 7:  return { 82.f, 0.038f, 440.f, 0.26f, 0.026f, 0.85f};  // town/graveyard: cold autumn night wind
+                case 8:  return { 74.f, 0.048f, 490.f, 0.28f, 0.030f, 0.95f};  // battlefield: ash-laden gale + brooding low end
+                case 9:  return { 88.f, 0.034f, 640.f, 0.19f, 0.038f, 1.15f};  // ice: biting howling blizzard gusts
+                case 10: return { 68.f, 0.040f, 390.f, 0.14f, 0.024f, 0.65f};  // dream: eerie resonant harmonic shimmer-wind
+                case 11: return { 92.f, 0.032f, 580.f, 0.24f, 0.034f, 1.05f};  // sky: rushing high-altitude wind
+                default: return { 76.f, 0.032f, 330.f, 0.30f, 0.016f, 0.50f};  // tower hub / secret: quiet gothic draft
+            }
+        }
+        float white(int ch) {
+            uint32_t x = s[ch];
+            x ^= x << 13; x ^= x >> 17; x ^= x << 5;
+            s[ch] = x;
+            return float(int32_t(x)) * (1.f / 2147483648.f);
+        }
+        void render(float *out_bus, size_t frames, double rate, int realm, float gust, float gain) {
+            if (gain <= 1e-5f || !frames) return;
+            const Profile p = profile(realm);
+            const float dt = float(double(frames) / rate);
+            lfo1 += 2.f * kPi * 0.073f * dt; if (lfo1 > 2.f * kPi) lfo1 -= 2.f * kPi;
+            lfo2 += 2.f * kPi * 0.047f * dt; if (lfo2 > 2.f * kPi) lfo2 -= 2.f * kPi;
+            const float g_swell = 0.55f + p.gust_depth * gust;
+            const float inv_r = 1.f / float(std::max(rate, 8000.0));
+            const float f_lo_c = std::min(0.45f, 2.f * std::sin(kPi * p.f_lo * inv_r));
+            const float f_hi_l = std::min(0.55f, 2.f * std::sin(kPi * (p.f_hi * (0.78f + 0.48f * gust + 0.14f * std::sin(lfo1))) * inv_r));
+            const float f_hi_r = std::min(0.55f, 2.f * std::sin(kPi * (p.f_hi * (0.78f + 0.48f * gust + 0.14f * std::sin(lfo2))) * inv_r));
+            const float g_lo = p.gain_lo * (0.75f + 0.45f * gust) * gain;
+            const float g_hi = p.gain_hi * g_swell * gain;
+            for (size_t i = 0; i < frames; ++i) {
+                for (int ch = 0; ch < 2; ++ch) {
+                    const float w = white(ch);
+                    // Lightweight 3-pole pinking filter for natural air/rumble spectrum
+                    pink[ch][0] = 0.997f * pink[ch][0] + w * 0.029f;
+                    pink[ch][1] = 0.985f * pink[ch][1] + w * 0.032f;
+                    pink[ch][2] = 0.950f * pink[ch][2] + w * 0.048f;
+                    const float pn = pink[ch][0] + pink[ch][1] + pink[ch][2] + w * 0.018f;
+                    // Low draft band-pass
+                    const float hp_lo = pn - bp_lo_l[ch] - 0.55f * bp_lo_b[ch];
+                    bp_lo_b[ch] += f_lo_c * hp_lo;
+                    bp_lo_l[ch] += f_lo_c * bp_lo_b[ch];
+                    // Airy wind band-pass (slightly decorrelated L/R cutoff for wide stereo sweep)
+                    const float fhi = ch == 0 ? f_hi_l : f_hi_r;
+                    const float hp_hi = pn - bp_hi_l[ch] - p.q_hi * bp_hi_b[ch];
+                    bp_hi_b[ch] += fhi * hp_hi;
+                    bp_hi_l[ch] += fhi * bp_hi_b[ch];
+                    out_bus[2 * i + size_t(ch)] += bp_lo_b[ch] * g_lo + bp_hi_b[ch] * g_hi;
+                }
+            }
+        }
+    } air;
 
     // Realm reverb (phase 4): an 8-line feedback delay network with a Householder matrix and per-line damping, fed
     // by a send from every voice (more from distant ones), generated in code - no recorded impulse responses. Each
@@ -472,16 +607,18 @@ struct SoundEngine::Impl {
 
     float rand01() { rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5; return float(rng >> 8) / 16777216.f; }
 
-    void install(std::vector<Clip> c, std::vector<Rule> r, std::vector<BedClip> bc, std::vector<Bed> b, float m) {
-        std::lock_guard<std::mutex> lock(this->m);
-        clips = std::move(c);
-        rules = std::move(r);
+    void install(std::vector<Clip> new_clips, std::vector<Rule> new_rules, std::vector<BedClip> new_bed_clips, std::vector<Bed> new_beds,
+                 float new_master) {
+        std::lock_guard<std::mutex> lock(m);
+        clips = std::move(new_clips);
+        rules = std::move(new_rules);
         by_key.clear();
         for (size_t i = 0; i < rules.size(); ++i) by_key[rules[i].key].push_back(int(i));
         voices.clear();
-        bed_clips = std::move(bc);
-        beds = std::move(b);
-        master = m;
+        voices.reserve(kMaxVoices);  // start() never holds more: no reallocation inside mix()
+        bed_clips = std::move(new_bed_clips);
+        beds = std::move(new_beds);
+        master = new_master;
         any_replace = std::any_of(rules.begin(), rules.end(), [](const Rule &x) { return x.replace; });
         layout_signature = 0;
         st = {};
@@ -491,7 +628,7 @@ struct SoundEngine::Impl {
         for (const auto &x : bed_clips) st.clip_bytes += x.streamed() ? x.ogg->size() : x.pcm.size() * sizeof(int16_t);
         st.beds = unsigned(beds.size());
         spots.clear();
-        for (auto &x : rules) x.ambient = x.bank == "AMBSPOT";
+        for (auto &x : rules) x.ambient = (x.bank == "AMBSPOT" || x.bank == "WEATHER");
         for (size_t i = 0; i < rules.size(); ++i) {
             if (rules[i].bank != "AMBSPOT") continue;
             Spot sp;
@@ -509,6 +646,40 @@ struct SoundEngine::Impl {
             if (r.bank == "AMBVERB" && std::sscanf(r.name.c_str(), "S%d_%f_%f_%f", &v.scope, &v.rt60, &v.damp, &v.wet) == 4)
                 verbs.push_back(v);
         }
+        // World emitters: parameters from the rule names, loop pools from the beds of scope kEmitScope | line.
+        emit_rules.clear(); emit_shots.clear(); emit_boxes.clear(); evoices.clear();
+        wset_serial = 0xFFFFFFFFu; emit_kind_scope_level = 0xFFFFFFFFu;
+        for (size_t i = 0; i < rules.size(); ++i) {
+            Rule &r = rules[i];
+            if (r.bank == "EMIT") {
+                EmitRule e;
+                if (std::sscanf(r.name.c_str(), "S%d_K%u_R%f_F%f_V%u_M%u_P%f_W%f_N%d", &e.scope, &e.kind, &e.ref, &e.far_d, &e.voices, &e.mod,
+                                &e.pitch, &e.width, &e.line) != 9 || e.kind == 0 || e.kind >= world_sound::kKindCount || !(e.far_d > e.ref))
+                    continue;
+                e.gain = r.gain;
+                for (size_t b = 0; b < beds.size(); ++b) if (beds[b].realm == (kEmitScope | e.line) && !beds[b].clips.empty()) e.bed = int(b);
+                if (e.bed >= 0) emit_rules.push_back(e);
+            } else if (r.bank == "EMITSHOT") {
+                r.ambient = true;
+                EmitShot s;
+                int line = 0;
+                if (std::sscanf(r.name.c_str(), "S%d_K%u_%f_%f_F%f_W%u_N%d", &s.scope, &s.kind, &s.min_s, &s.max_s, &s.far_d, &s.where, &line) == 7 &&
+                    s.kind > 0 && s.kind < world_sound::kKindCount && s.min_s >= .2f && s.max_s >= s.min_s) {
+                    s.rule = int(i);
+                    emit_shots.push_back(s);
+                }
+            } else if (r.bank == "EMITBOX") {
+                EmitBox b;
+                int line = 0;
+                if (std::sscanf(r.name.c_str(), "S%d_K%u_%f_%f_%f_%f_%f_%f_N%d", &b.scope, &b.kind, &b.lo[0], &b.lo[1], &b.lo[2], &b.hi[0], &b.hi[1],
+                                &b.hi[2], &line) == 9 && b.kind > 0 && b.kind < world_sound::kKindCount) {
+                    for (int k = 0; k < 3; ++k) if (b.lo[k] > b.hi[k]) std::swap(b.lo[k], b.hi[k]);
+                    b.id = uint16_t(0x4000u | (unsigned(line) & 0x3FFFu));
+                    emit_boxes.push_back(b);
+                }
+            }
+        }
+        st.emitter_rules = unsigned(emit_rules.size() + emit_shots.size());
         std::vector<int> seen;
         for (auto &b : beds) {
             const bool main = std::find(seen.begin(), seen.end(), b.realm) == seen.end();
@@ -538,10 +709,11 @@ struct SoundEngine::Impl {
         const int scope = active_scope(spots, [](const Spot &s) { return s.scope; });
         for (auto &s : spots) {
             if (s.scope != scope || scope == -1) { s.wait = -1; continue; }
-            if (s.wait < 0) { s.wait = s.min_s * .3 + double(rand01()) * s.max_s; continue; }  // entering: stagger
+            // Livelier pacing (0.78x interval) and faster staggered entry so gothic spots come alive early in a level.
+            if (s.wait < 0) { s.wait = s.min_s * .18 + double(rand01()) * (s.max_s * .65); continue; }
             s.wait -= dt;
             if (s.wait > 0) continue;
-            s.wait = s.min_s + double(rand01()) * (s.max_s - s.min_s);
+            s.wait = (s.min_s + double(rand01()) * (s.max_s - s.min_s)) * 0.78;
             SoundEvent e{};
             const float a = rand01() * 2.f * kPi, dist = s.near_d + rand01() * (s.far_d - s.near_d);
             e.has_pos = true;
@@ -565,6 +737,251 @@ struct SoundEngine::Impl {
                 voices.back().moving = true;
             }
         }
+    }
+
+    // ---- world emitters --------------------------------------------------------------------------------------------
+    // Per kind: the most specific scope with entries (the level's own, else its realm's, else the default), as for beds.
+    void emit_resolve_scopes() {
+        const unsigned key = ambience_realm < 0 ? 0xFFFFFFFEu : (unsigned(ambience_realm) << 16) ^ unsigned(ambience_level & 0xFFFF);
+        if (key == emit_kind_scope_level) return;
+        emit_kind_scope_level = key;
+        auto pick = [&](const auto &vec, std::array<int, world_sound::kKindCount> &out) {
+            out.fill(-1);
+            if (ambience_realm < 0) return;
+            std::array<int, world_sound::kKindCount> rank{};
+            for (const auto &x : vec) {
+                int rk = 0;
+                if (ambience_level >= 0 && x.scope == (kLevelScope | ambience_level)) rk = 3;
+                else if (x.scope == ambience_realm) rk = 2;
+                else if (x.scope == -2) rk = 1;
+                if (rk > rank[x.kind]) { rank[x.kind] = rk; out[x.kind] = x.scope; }
+            }
+        };
+        pick(emit_rules, emit_scope);
+        pick(emit_shots, shot_scope);
+    }
+    // Every source of a kind in play: the renderer's (when they belong to the level in play) and the fixed boxes of the scope.
+    template <class F> void for_sources(unsigned kind, int scope, F f) const {
+        if (ambience_level >= 0 && wset->level == uint32_t(ambience_level))
+            for (unsigned i = 0; i < wset->count; ++i) if (wset->src[i].kind == kind) f(wset->src[i]);
+        for (const auto &b : emit_boxes) {
+            if (b.kind != kind || b.scope != scope) continue;
+            world_sound::Source s;
+            s.kind = uint8_t(b.kind); s.id = b.id;
+            for (int k = 0; k < 3; ++k) { s.lo[k] = b.lo[k]; s.hi[k] = b.hi[k]; }
+            f(s);
+        }
+    }
+    bool find_source(uint32_t key, int scope, world_sound::Source &out) const {
+        bool got = false;
+        for_sources(key >> 16, scope, [&](const world_sound::Source &s) { if (!got && s.id == (key & 0xFFFFu)) { out = s; got = true; } });
+        return got;
+    }
+    // Full level within REF, inverse distance beyond it, faded smoothly to silence over the last 30% before FAR.
+    static float emit_dist_gain(float d, float ref, float far_d) {
+        float g = d <= ref ? 1.f : ref / d;
+        const float fade0 = far_d * .7f;
+        if (d > fade0) {
+            const float t = std::clamp((far_d - d) / std::max(far_d - fade0, 1e-3f), 0.f, 1.f);
+            g *= t * t * (3.f - 2.f * t);
+        }
+        return g;
+    }
+    float emit_mod_gain(const EmitRule &e, float speed) const {
+        switch (e.mod) {
+            case kModSpeed: { const float s = std::clamp(speed / 8.f, 0.f, 1.f); return .3f + .7f * s; }
+            case kModGust: return .65f + .55f * gust_env;
+            case kModExposure: { const float x = std::clamp(speed, 0.f, 1.f); return x * x * (.7f + .6f * gust_env); }
+            default: return 1.f;
+        }
+    }
+    // Chooses the loops that play: per rule its VOICES nearest sources within FAR, then the loudest kMaxEmitVoices overall
+    // (a playing loop counts 30% louder, so two equal sources do not swap back and forth). New loops start on a random clip
+    // of the pool at a random point and fade in; the ones left out fade out.
+    void emit_select() {
+        struct Cand { int rule; uint32_t key; float score; };
+        std::vector<Cand> cands;
+        std::vector<std::pair<float, const world_sound::Source *>> near_src;
+        std::vector<world_sound::Source> box_tmp;
+        for (size_t ri = 0; ri < emit_rules.size(); ++ri) {
+            const EmitRule &e = emit_rules[ri];
+            if (e.scope == -1 || emit_scope[e.kind] != e.scope) continue;
+            box_tmp.clear();
+            for_sources(e.kind, e.scope, [&](const world_sound::Source &s) { box_tmp.push_back(s); });
+            near_src.clear();
+            for (const auto &s : box_tmp) {
+                float q[3];
+                const float d = world_sound::nearest(s, listener, q);
+                if (d < e.far_d) near_src.push_back({d, &s});
+            }
+            const size_t take = std::min<size_t>(near_src.size(), std::max(1u, e.voices));
+            std::partial_sort(near_src.begin(), near_src.begin() + std::ptrdiff_t(take), near_src.end(),
+                              [](const auto &a, const auto &b) { return a.first < b.first; });
+            for (size_t i = 0; i < take; ++i) {
+                const world_sound::Source &s = *near_src[i].second;
+                const uint32_t key = uint32_t(e.kind) << 16 | s.id;
+                float score = e.gain * emit_dist_gain(near_src[i].first, e.ref, e.far_d) * emit_mod_gain(e, s.speed);
+                for (const auto &v : evoices) if (v.rule == int(ri) && v.key == key && v.target > 0) score *= 1.3f;
+                if (score > 1e-4f) cands.push_back({int(ri), key, score});
+            }
+        }
+        std::sort(cands.begin(), cands.end(), [](const Cand &a, const Cand &b) { return a.score > b.score; });
+        if (cands.size() > kMaxEmitVoices) cands.resize(kMaxEmitVoices);
+        for (auto &v : evoices) {
+            v.target = 0;
+            for (const auto &c : cands) if (c.rule == v.rule && c.key == v.key) v.target = 1;
+        }
+        for (const auto &c : cands) {
+            bool have = false;
+            for (const auto &v : evoices) have |= v.rule == c.rule && v.key == c.key && v.target > 0;
+            if (have || evoices.size() >= kMaxEmitVoices + 6) continue;
+            const EmitRule &e = emit_rules[size_t(c.rule)];
+            const Bed &b = beds[size_t(e.bed)];
+            EmitVoice v;
+            v.rule = c.rule; v.key = c.key;
+            v.clip = b.clips[size_t(rand01() * float(b.clips.size())) % b.clips.size()];
+            const BedClip &bc = bed_clips[size_t(v.clip)];
+            v.pos = double(rand01()) * double(bc.frames());
+            if (bc.streamed()) { v.stream = std::make_shared<BedStream>(bc, size_t(v.pos)); v.pos -= std::floor(v.pos); }
+            v.pitch = 1.f + e.pitch * (2.f * rand01() - 1.f);
+            v.ph1 = rand01() * 2 * kPi; v.ph2 = rand01() * 2 * kPi;
+            v.hz1 = .04f + .06f * rand01(); v.hz2 = .013f + .03f * rand01();
+            v.level = 0; v.target = 1;
+            evoices.push_back(std::move(v));
+        }
+        st.emitters = unsigned(std::count_if(evoices.begin(), evoices.end(), [](const EmitVoice &v) { return v.target > 0; }));
+    }
+    // One-shots over the sources (lava pops, ice cracks, wave slaps round a moving boat): every MIN..MAX seconds a source of
+    // the kind within FAR is picked (nearer ones more often) and the one-shot plays at a random point of it.
+    void emit_run_shots(double dt) {
+        for (auto &s : emit_shots) {
+            if (s.scope == -1 || shot_scope[s.kind] != s.scope) { s.wait = -1; continue; }
+            if (s.wait < 0) { s.wait = s.min_s * .3 + double(rand01()) * s.max_s * .6; continue; }
+            s.wait -= dt;
+            if (s.wait > 0) continue;
+            s.wait = s.min_s + double(rand01()) * (s.max_s - s.min_s);
+            world_sound::Source pick[32];
+            float weight[32], total = 0;
+            unsigned n = 0;
+            for_sources(s.kind, s.scope, [&](const world_sound::Source &src) {
+                if (n >= 32) return;
+                if ((src.flags & world_sound::kDynamic) && src.kind == world_sound::kBoat && src.speed < .5f) return;  // a boat at rest
+                float q[3];
+                const float d = world_sound::nearest(src, listener, q);
+                if (d >= s.far_d) return;
+                pick[n] = src; weight[n] = 1.f / (1.f + d * .25f); total += weight[n]; ++n;
+            });
+            if (!n) continue;
+            float r = rand01() * total;
+            unsigned k = 0;
+            while (k + 1 < n && r > weight[k]) r -= weight[k++];
+            const world_sound::Source &src = pick[k];
+            SoundEvent e{};
+            e.has_pos = true;
+            for (int c = 0; c < 3; ++c) e.pos[c] = src.lo[c] + rand01() * (src.hi[c] - src.lo[c]);
+            if (s.where >= 1) e.pos[1] = src.hi[1];
+            if (s.where == 2) {  // round the edge: a random point on the box's outline
+                const float wx = src.hi[0] - src.lo[0], wz = src.hi[2] - src.lo[2], t = rand01() * 2.f * (wx + wz);
+                if (t < wx) { e.pos[0] = src.lo[0] + t; e.pos[2] = src.lo[2]; }
+                else if (t < 2 * wx) { e.pos[0] = src.lo[0] + t - wx; e.pos[2] = src.hi[2]; }
+                else if (t < 2 * wx + wz) { e.pos[0] = src.lo[0]; e.pos[2] = src.lo[2] + t - 2 * wx; }
+                else { e.pos[0] = src.hi[0]; e.pos[2] = src.lo[2] + t - 2 * wx - wz; }
+            }
+            e.game_time = float(spot_clock);
+            const uint64_t before = serial;
+            start(s.rule, e);
+            if (serial != before) ++st.emitter_shots;
+        }
+    }
+    // Mixes the playing loops into the voice bus (positional: pan, distance, air absorption, head shadow, reverb send) and
+    // runs the one-shots. A loop's stereo is kept as width while the listener is near or inside a wide source (inside a
+    // waterfall's spray it surrounds; far off it is a point).
+    void run_emitters(size_t frames, float amb) {
+        emit_resolve_scopes();
+        const double dt = double(frames) / mix_rate;
+        emit_select_wait -= dt;
+        if (emit_select_wait <= 0) { emit_select_wait = .1; emit_select(); }
+        if (!emit_shots.empty() && ambience_realm >= 0) emit_run_shots(dt);
+        const float fade_in = float(1.0 / (0.9 * mix_rate)), fade_out = float(1.0 / (1.6 * mix_rate));
+        const float duck = 1.f - .3f * combat_env;
+        const float inv = 1.f / float(std::max<size_t>(frames, 1));
+        const float block_dt = float(dt);
+        for (auto &v : evoices) {
+            const EmitRule &e = emit_rules[size_t(v.rule)];
+            world_sound::Source s;
+            if (find_source(v.key, e.scope, s)) {
+                float q[3];
+                world_sound::nearest(s, listener, q);
+                std::copy(q, q + 3, v.src);
+                v.speed = s.speed;
+                v.extent = std::max(s.hi[0] - s.lo[0], s.hi[2] - s.lo[2]);
+                v.found = true;
+            } else {
+                v.found = false;
+                v.target = 0;
+            }
+            if (ambience_realm < 0) v.target = 0;
+            const float dx = v.src[0] - listener[0], dy = v.src[1] - listener[1], dz = v.src[2] - listener[2];
+            const float right = dx * -std::cos(yaw) + dz * std::sin(yaw);
+            const float front = dx * -std::sin(yaw) + dz * -std::cos(yaw);
+            const float flat = std::sqrt(right * right + front * front);
+            const float dist = std::sqrt(flat * flat + dy * dy);
+            v.ph1 += 2 * kPi * v.hz1 * block_dt; v.ph2 += 2 * kPi * v.hz2 * block_dt;
+            if (v.ph1 > 2 * kPi) v.ph1 -= 2 * kPi;
+            if (v.ph2 > 2 * kPi) v.ph2 -= 2 * kPi;
+            const float drift = std::pow(10.f, 1.5f * (.6f * std::sin(v.ph1) + .4f * std::sin(v.ph2)) / 20.f);
+            float g = e.gain * emit_dist_gain(dist, e.ref, e.far_d) * emit_mod_gain(e, v.speed) * drift * amb * duck;
+            float pitch = v.pitch;
+            if (e.mod == kModSpeed) pitch *= .88f + .24f * std::clamp(v.speed / 8.f, 0.f, 1.f);
+            else if (e.mod == kModGust || e.mod == kModExposure) pitch *= .97f + .06f * gust_env;
+            // width: how much of the listener's view the source fills (1 inside it), scaled by the rule's WIDTH
+            const float half = .5f * v.extent;
+            const float w = std::clamp(e.width, 0.f, 1.f) * (dist < .5f ? 1.f : std::clamp(half / (dist + half + 1.f), 0.f, 1.f));
+            float x = flat > 1e-3f ? right / flat : 0.f;
+            x *= .85f * std::min(1.f, flat / 4.f) * (1.f - .7f * w);
+            const bool behind = front < 0.f && flat > 1.f;
+            float cutoff = 20000.f / (1.f + dist / 45.f);
+            if (behind) { cutoff = std::min(cutoff, 20000.f - 13000.f * std::min(1.f, -front / std::max(flat, 1e-3f))); g *= .88f; }
+            const float tl = std::sqrt(.5f * (1.f - x)) * g, tr = std::sqrt(.5f * (1.f + x)) * g, ts = g * w * .8f;
+            const float tlp = std::min(1.f, 1.f - std::exp(-2.f * kPi * cutoff / float(mix_rate)));
+            const float tsend = (.5f + .5f * std::min(1.f, dist / 30.f)) * g * .6f;
+            if (!v.started) { v.gl = tl; v.gr = tr; v.gs = ts; v.lp = tlp; v.send = tsend; v.started = true; }
+            const float sl = (tl - v.gl) * inv, sr = (tr - v.gr) * inv, ss = (ts - v.gs) * inv, slp = (tlp - v.lp) * inv, ssd = (tsend - v.send) * inv;
+            const BedClip &c = bed_clips[size_t(v.clip)];
+            const size_t n = std::max<size_t>(1, c.frames());
+            const double step = double(kRate) / mix_rate * double(pitch);
+            for (size_t f = 0; f < frames; ++f) {
+                v.level = v.target > v.level ? std::min(v.target, v.level + fade_in) : std::max(v.target, v.level - fade_out);
+                v.gl += sl; v.gr += sr; v.gs += ss; v.lp += slp; v.send += ssd;
+                float l, r;
+                const uint64_t i = uint64_t(v.pos);
+                const float t = float(v.pos - double(i));
+                if (v.stream) {
+                    const int16_t *x0 = v.stream->frame(i);
+                    const float l0 = float(x0[0]), r0 = float(x0[1]);
+                    const int16_t *x1 = v.stream->frame(i + 1);
+                    l = (l0 * (1 - t) + float(x1[0]) * t) * (1.f / 32767.f);
+                    r = (r0 * (1 - t) + float(x1[1]) * t) * (1.f / 32767.f);
+                    v.pos += step;
+                } else {
+                    const size_t a = size_t(i % n), b = (a + 1) % n;
+                    l = (float(c.pcm[a * 2]) * (1 - t) + float(c.pcm[b * 2]) * t) * (1.f / 32767.f);
+                    r = (float(c.pcm[a * 2 + 1]) * (1 - t) + float(c.pcm[b * 2 + 1]) * t) * (1.f / 32767.f);
+                    v.pos += step;
+                    if (v.pos >= double(n)) v.pos -= double(n);
+                }
+                const float mid = .5f * (l + r), side = .5f * (l - r);
+                v.lp_state[0] += v.lp * (mid - v.lp_state[0]);
+                v.lp_state[1] += v.lp * (side - v.lp_state[1]);
+                const float lv = v.level;
+                bus[2 * f] += (v.lp_state[0] * v.gl + v.lp_state[1] * v.gs) * lv;
+                bus[2 * f + 1] += (v.lp_state[0] * v.gr - v.lp_state[1] * v.gs) * lv;
+                send[f] += v.lp_state[0] * v.send * lv;
+            }
+            v.gl = tl; v.gr = tr; v.gs = ts; v.lp = tlp; v.send = tsend;
+        }
+        evoices.erase(std::remove_if(evoices.begin(), evoices.end(), [](const EmitVoice &v) { return v.target <= 0 && v.level <= 0; }),
+                      evoices.end());
     }
 
     void spatialise(const Voice &v, float &gl, float &gr, float &lp) const {
@@ -669,10 +1086,8 @@ struct SoundEngine::Impl {
             const uint32_t used_tab = r.u32(rec + 0x1AC);
             const float used = move >= 0 && used_tab ? r.f32(used_tab + 4u * uint32_t(move)) : 0.f;
             const bool entered = move >= 0 && (move != tap.move[i] || (std::isfinite(used) && used > tap.used[i] + .25f));
-            const int16_t before = tap.move[i];
             tap.move[i] = move;
             tap.used[i] = used;
-            (void)before;
             if (prime || !entered || move >= r.s16(type + 0xEC)) continue;
             const uint32_t tbl = r.u32(type + 0x100);
             std::string bank;
@@ -692,6 +1107,335 @@ struct SoundEngine::Impl {
             }
         }
         tap.primed = true;
+    }
+
+    // ---- Material-aware Player & Enemy Footsteps + Enemy Random/Idle Vocalizations (read-only guest RAM) ----
+    // Floor material (docs/audio/SOUND_ENGINE.md, "Footsteps"): water where the actor stands in a water surface the scene
+    // renderer published (surface_hints.h), else what the level is underfoot (level_default_mat, all 63 levels), else the
+    // realm. The arcade only ever plays S_STEPROCK in play, so its own step name carries no material; the rare explicit
+    // S_STEPWOOD/MET/WATER/SNOW names are trusted. Cues STEP/PLR_{HEAVY,LIGHT,SOFT}_<MAT>, STEP/ENEMY_<CLASS>_<MAT>,
+    // STEP/ENEMY_HOVER, STEP/ENEMY_WING; the rules come from tools/audio/footsteps/pools.py (step_rules), whose SURFACES
+    // list must match kMatSuffix below.
+    enum class FloorMat : uint8_t { Stone = 0, Wood, Metal, Water, Snow, Sand, Grass, Ice, Mud, Gravel, Carpet, Count };
+    static const char *mat_suffix(FloorMat m) {
+        static const char *kMatSuffix[] = {"STONE", "WOOD", "METAL", "WATER", "SNOW", "SAND", "GRASS", "ICE", "MUD", "GRAVEL", "CARPET"};
+        return kMatSuffix[unsigned(m) < unsigned(FloorMat::Count) ? unsigned(m) : 0];
+    }
+    static FloorMat realm_default_mat(uint32_t realm) {
+        switch (realm) {
+            case 2: case 6: return FloorMat::Gravel;  // Mountain, Hell: rock, scree and ash
+            case 3: case 8: return FloorMat::Sand;    // Desert, Battlefield: sand and trodden dirt
+            case 4: return FloorMat::Grass;           // Forest
+            case 9: return FloorMat::Snow;            // Ice
+            case 10: case 11: return FloorMat::Wood;  // Dream (carnival boards), Sky (decks)
+            default: return FloorMat::Stone;          // Castle, Temple, Town, Secret, test levels
+        }
+    }
+    // What each level is underfoot (level id 0x8021CBE8 = realm << 8 | index; names as tools/audio/ambience/levels.py).
+    static FloorMat level_default_mat(uint32_t level_id, uint32_t realm) {
+        using M = FloorMat;
+        switch (level_id) {
+            case 0x100: case 0x101: case 0x102: case 0x103: case 0x104: case 0x105: return M::Stone;  // Castle A1..A6: flagstones
+            case 0x200: return M::Stone;                                     // Mountain B1: paved terraces
+            case 0x201: case 0x202: case 0x203: return M::Gravel;            // B2 canyon, B3 ledges, B4 cave: rock and scree
+            case 0x204: case 0x205: return M::Gravel;                        // B5 lava cavern, B6 dragon lair: ash rock
+            case 0x300: case 0x301: case 0x302: return M::Stone;             // Desert C1 canal city, C2 steps, C3 pyramid
+            case 0x303: case 0x304: return M::Sand;                          // C4 canyon, C5 statue arena
+            case 0x400: case 0x403: return M::Mud;                           // Forest D1 swamp village, D4 misty swamp
+            case 0x401: case 0x402: case 0x404: return M::Grass;             // D2 root wood, D3 great tree, D5 canopy
+            case 0x500: case 0x501: return M::Stone;                         // Temple E1 cathedral, E2 sanctum
+            case 0x600: case 0x601: return M::Gravel;                        // Hell F1, F2: brimstone and ash
+            case 0x700: case 0x701: case 0x703: return M::Stone;             // Town G1, G2 riverside, G4 sewers
+            case 0x702: return M::Sand;                                      // G3 walled yard: packed dirt
+            case 0x704: return M::Grass;                                     // G5 graveyard
+            case 0x800: case 0x801: return M::Sand;                          // Battlefield H1 siege, H2 ridge: churned dirt
+            case 0x802: case 0x803: return M::Wood;                          // H3 war hall, H4 siege platform
+            case 0x900: case 0x901: return M::Snow;                          // Ice I1 frozen docks, I2 frozen camp
+            case 0x902: case 0x903: case 0x904: return M::Ice;               // I3 crystal mine, I4 frozen falls, I5 yeti cavern
+            case 0xA00: case 0xA01: case 0xA02: case 0xA04: return M::Wood;  // Dream J1/J2/J6 carnival, J3 toy rooms
+            case 0xA03: case 0xA05: return M::Stone;                         // J4 floating castle, J5 starfield
+            case 0xB00: case 0xB01: case 0xB04: return M::Stone;             // Sky K1 beacon isle, K2, K5 slime arena
+            case 0xB02: case 0xB03: return M::Wood;                          // K3 raft decks, K4 airship fleet
+            case 0xC00: return M::Carpet;                                    // Secret S1 Midway office
+            case 0xC01: return M::Grass;                                     // S2 mushroom garden
+            case 0xC02: return M::Metal;                                     // S3 space platforms
+            case 0xC04: return M::Mud;                                       // S5 trench maze
+            case 0xC05: return M::Wood;                                      // S6 boardwalk
+            default: return realm_default_mat(level_id < 0x10000u ? level_id >> 8 : realm);
+        }
+    }
+    // Player gear weight from G_PDATA_CHAR: 0=War, 1=Val, 2=Wiz, 3=Arc, 4=Dwf, 5=Kni, 6=Sor, 7=Jes.
+    static const char *player_gear_prefix(int32_t ch) {
+        switch (ch) {
+            case 0: case 1: case 4: case 5: return "PLR_HEAVY_";  // armour: boot step + armour movement
+            case 2: case 6: return "PLR_SOFT_";                   // robes: soft step + cloth
+            default: return "PLR_LIGHT_";                         // archer, jester: shoe step + leather
+        }
+    }
+    struct EnemyLoco {
+        const char *step_prefix;  // nullptr -> use flat_cue (hover/wing)
+        const char *flat_cue;     // ENEMY_HOVER / ENEMY_WING
+        float stride;             // horizontal world units per footstep
+        const char *idle_cue;     // IDLE/<name>
+    };
+    static EnemyLoco enemy_loco(uint32_t kind) {
+        switch (kind) {
+            case 0: case 9: case 22: return {"ENEMY_SKITTER_", nullptr, 1.45f, "INSECT_CHITTER"};        // Scorpion, Spider, Hand
+            case 1: case 11: return {"ENEMY_GIANT_", nullptr, 3.1f, kind == 11 ? "TREANT_CREAK" : "BEAST_GROWL"}; // Troll, Treefolk
+            case 2: case 17: return {"ENEMY_BOOT_", nullptr, 2.3f, "DEMON_BREATH"};                      // Demon, Ice Demon
+            case 3: return {"ENEMY_PAW_", nullptr, 1.25f, "RAT_SQUEAK"};                                 // Rat
+            case 4: case 16: case 23: return {"ENEMY_BOOT_", nullptr, 2.15f, "ORC_SNARL"};               // Grunt, Ice Grunt, Imp
+            case 5: return {"ENEMY_ARMOUR_", nullptr, 2.25f, "ORC_SNARL"};                               // Knight
+            case 6: return {"ENEMY_SLITHER_", nullptr, 1.9f, "REPTILE_HISS"};                            // Snake
+            case 7: return {nullptr, "ENEMY_HOVER", 3.4f, "SPECTRAL_WHISPER"};                           // Sorcerer
+            case 8: case 13: return {"ENEMY_SHAMBLE_", nullptr, 2.0f, "UNDEAD_GROAN"};                   // Mummy, Zombie
+            case 10: return {"ENEMY_BOOT_", nullptr, 2.15f, "REPTILE_HISS"};                             // Lizardman
+            case 12: case 14: case 21: return {"ENEMY_SLITHER_", nullptr, 1.85f, "SLIME_GURGLE"};        // Maggot, Plague, Acid
+            case 15: case 18: return {"ENEMY_PAW_", nullptr, 1.6f, "WOLF_SNARL"};                        // Wolf, Dog
+            case 19: return {"ENEMY_SKEL_", nullptr, 2.05f, "SKEL_RATTLE"};                              // Skeleton
+            case 20: case 28: return {nullptr, "ENEMY_HOVER", 3.4f, "SPECTRAL_WHISPER"};                 // Ghost, It
+            case 24: case 38: case 39: return {"ENEMY_GIANT_", nullptr, 3.6f, "DEMON_BREATH"};           // Garm2, Skorne 1/2
+            case 26: case 40: return {"ENEMY_GIANT_", nullptr, 3.4f, "GOLEM_CREAK"};                     // Golem, Garm1
+            case 27: return {nullptr, "ENEMY_HOVER", 3.4f, "DEATH_WHISPER"};                             // Death
+            case 29: case 30: return {nullptr, "ENEMY_WING", 3.8f, "BEAST_GROWL"};                       // Gargoyle, Dragon
+            case 31: return {"ENEMY_GIANT_", nullptr, 3.2f, "BEAST_GROWL"};                              // Chimera
+            case 32: case 36: return {nullptr, "ENEMY_HOVER", 3.6f, "SPECTRAL_WHISPER"};                 // Genie, Wraith
+            case 33: return {"ENEMY_SKITTER_", nullptr, 2.2f, "INSECT_CHITTER"};                         // Drider
+            case 34: return {"ENEMY_SLITHER_", nullptr, 2.8f, "SLIME_GURGLE"};                           // Plague Boss
+            case 35: return {"ENEMY_GIANT_", nullptr, 3.4f, "BEAST_GROWL"};                              // Yeti
+            case 37: return {nullptr, "ENEMY_HOVER", 3.4f, "SKEL_RATTLE"};                               // Lich
+            default: return {"ENEMY_BOOT_", nullptr, 2.2f, "ORC_SNARL"};
+        }
+    }
+
+    struct CreatureStepState {
+        uint32_t node = 0;
+        float x = 0.f, y = 0.f, z = 0.f;
+        float accum = 0.f;
+        bool valid = false;
+    };
+    struct PlayerCache {
+        bool active = false;
+        int32_t char_id = -1;
+        float pos[3] = {0.f, 0.f, 0.f};
+        float prev[2] = {0.f, 0.f};      // x, z at the last speed sample
+        float prev_t = -1.f;             // game time of that sample
+        float speed = 0.f;               // horizontal units/s (smoothed)
+        float run_ref = 0.f;             // fastest recent speed: the hero's run (adapts to haste/shrink)
+        float dir[2] = {0.f, 1.f};       // heading on the ground (unit x, z)
+        float last_step_t = -10.f;
+        bool foot = false;               // alternates left/right
+    };
+    struct WorldAudioTap {
+        CreatureStepState creatures[25]{};
+        PlayerCache players[4]{};
+        float last_enemy_step_t = -10.f;
+        float next_idle_voice_t = -1.f;
+        uint32_t last_level = 0xFFFFFFFFu;
+        uint32_t level = 0xFFFFFFFFu, realm = 0;  // of the current update (for player steps raised by event())
+        surface_hints::WaterSet water;
+        uint32_t water_serial = 0xFFFFFFFFu;
+    } world_tap;
+
+    FloorMat resolve_mat_at(const float pos[3]) const {
+        if (surface_hints::in_water(world_tap.water, world_tap.level, pos)) return FloorMat::Water;
+        return level_default_mat(world_tap.level, world_tap.realm);
+    }
+
+    void update_world_taps(const GuestRam &r, bool in_play, uint32_t realm, uint32_t level_id) {
+        constexpr uint32_t kPlayers = 0x8021E3F0u, kPlayerStride = 0x964u, kPDataChar = 0x8015B8C0u;
+        constexpr uint32_t kCreatures = 0x80220BB0u, kCreatureStride = 0x368u, kCreatureCount = 0x8021CD28u;
+        world_tap.level = level_id;
+        world_tap.realm = realm;
+        if (!in_play) {
+            for (auto &c : world_tap.creatures) c.valid = false;
+            for (auto &p : world_tap.players) { p.active = false; p.prev_t = -1.f; }
+            world_tap.next_idle_voice_t = -1.f;
+            return;
+        }
+        if (level_id != world_tap.last_level) {
+            world_tap.last_level = level_id;
+            for (auto &c : world_tap.creatures) c.valid = false;
+            for (auto &p : world_tap.players) { p.prev_t = -1.f; p.run_ref = 0.f; p.speed = 0.f; p.last_step_t = -10.f; }
+            world_tap.last_enemy_step_t = -10.f;
+            world_tap.next_idle_voice_t = -1.f;
+        }
+        {   // the renderer's water surfaces (only re-copied when it published a new set)
+            const surface_hints::WaterSet w = surface_hints::read_water();
+            if (w.serial != world_tap.water_serial) { world_tap.water = w; world_tap.water_serial = w.serial; }
+        }
+        const float gt = r.f32(sound_tap::kGameTime);
+        if (!std::isfinite(gt) || gt < 0.f) return;
+
+        // 1. Cache active players: position, hero class, heading and ground speed (run vs walk for their steps).
+        for (int p = 0; p < 4; ++p) {
+            const uint32_t pl = kPlayers + uint32_t(p) * kPlayerStride;
+            const uint32_t node = r.u32(pl + 0x0Cu);
+            auto &pc = world_tap.players[p];
+            pc.active = node != 0;
+            if (!pc.active) { pc.prev_t = -1.f; continue; }
+            pc.char_id = int32_t(r.u32(kPDataChar + uint32_t(p) * 4u));
+            const uint32_t pos_off = (r.u16(pl + 0x8FEu) & 0x20u) ? 0xBCu : 0x34u;
+            for (int k = 0; k < 3; ++k) pc.pos[k] = r.f32(pl + pos_off + uint32_t(k) * 4u);
+            if (!std::isfinite(pc.pos[0]) || !std::isfinite(pc.pos[2])) { pc.prev_t = -1.f; continue; }
+            const float dt = gt - pc.prev_t;
+            if (pc.prev_t < 0.f || dt < 0.f || dt > 0.5f) {
+                pc.prev[0] = pc.pos[0]; pc.prev[1] = pc.pos[2]; pc.prev_t = gt;
+            } else if (dt >= 0.05f) {
+                const float dx = pc.pos[0] - pc.prev[0], dz = pc.pos[2] - pc.prev[1];
+                const float d = std::hypot(dx, dz);
+                const float v = d > 8.f ? pc.speed : d / dt;  // a teleport keeps the last speed
+                pc.speed += (v - pc.speed) * 0.5f;
+                if (d > 0.05f && d <= 8.f) { pc.dir[0] = dx / d; pc.dir[1] = dz / d; }
+                pc.run_ref = std::max(pc.speed, pc.run_ref - 0.02f * dt * pc.run_ref);  // slow decay (~2%/s)
+                pc.prev[0] = pc.pos[0]; pc.prev[1] = pc.pos[2]; pc.prev_t = gt;
+            }
+        }
+
+        // 2. Enemy footsteps (all 25 active creature slots, stride-accumulated, distance & rate-capped).
+        const uint32_t count = std::min<uint32_t>(r.u32(kCreatureCount), 25u);
+        struct IdleCandidate { uint32_t cr; uint32_t kind; float pos[3]; };
+        IdleCandidate idle_cands[25];
+        unsigned idle_n = 0;
+
+        for (uint32_t i = 0; i < 25u; ++i) {
+            auto &cs = world_tap.creatures[i];
+            if (i >= count) { cs.valid = false; continue; }
+            const uint32_t cr = kCreatures + i * kCreatureStride;
+            const uint32_t state = r.u32(cr + 0x9Cu);
+            const uint32_t node = r.u32(cr + 0x04u);
+            const float health = r.f32(cr + 0x1E4u);
+            if (state == 0 || state == 10 || node == 0 || !(health > 0.f)) { cs.valid = false; continue; }
+            const uint32_t kind = r.u32(cr);
+            const float pos[3] = {r.f32(cr + 0x2Cu), r.f32(cr + 0x30u), r.f32(cr + 0x34u)};
+            if (!std::isfinite(pos[0]) || !std::isfinite(pos[1]) || !std::isfinite(pos[2])) { cs.valid = false; continue; }
+
+            const float ldx = pos[0] - listener[0], ldz = pos[2] - listener[2];
+            const float dist2 = ldx * ldx + ldz * ldz;
+            if (dist2 <= 32.f * 32.f && idle_n < 25u) {
+                idle_cands[idle_n++] = {cr, kind, {pos[0], pos[1], pos[2]}};
+            }
+
+            if (!cs.valid || cs.node != node) {
+                cs.node = node; cs.x = pos[0]; cs.y = pos[1]; cs.z = pos[2]; cs.accum = 0.f; cs.valid = true;
+                continue;
+            }
+            const float dx = pos[0] - cs.x, dz = pos[2] - cs.z;
+            cs.x = pos[0]; cs.y = pos[1]; cs.z = pos[2];
+            const float ds = std::hypot(dx, dz);
+            if (ds <= 0.002f || ds > 6.f) continue;  // idle or teleported
+            cs.accum += ds;
+            const EnemyLoco loco = enemy_loco(kind);
+            if (cs.accum >= loco.stride) {
+                cs.accum = std::fmod(cs.accum, loco.stride);
+                // Rate cap: near enemies (12 u) may step every 85 ms, the rest share one step per 160 ms, so a horde
+                // stays a texture under the fight instead of a drum roll.
+                const float gap = dist2 <= 12.f * 12.f ? 0.085f : 0.16f;
+                if (dist2 <= 34.f * 34.f && (gt < world_tap.last_enemy_step_t || gt - world_tap.last_enemy_step_t >= gap)) {
+                    std::string cue_name;
+                    if (loco.step_prefix) {
+                        cue_name = std::string(loco.step_prefix) + mat_suffix(resolve_mat_at(pos));
+                    } else if (loco.flat_cue) {
+                        cue_name = loco.flat_cue;
+                    }
+                    if (!cue_name.empty()) {
+                        SoundEvent ev;
+                        ev.bank = "STEP";
+                        ev.name = cue_name;
+                        ev.game_time = gt;
+                        ev.has_pos = true;
+                        std::copy(pos, pos + 3, ev.pos);
+                        ev.pos_addr = 0;  // a footfall stays where the foot landed
+                        if (fire("STEP", cue_name, ev)) {
+                            world_tap.last_enemy_step_t = gt;
+                            ++st.footstep_cues;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Enemy random/ambient vocalizations (one nearby living enemy every 2.8..5.8 s).
+        if (idle_n > 0) {
+            if (world_tap.next_idle_voice_t < 0.f || gt < world_tap.next_idle_voice_t - 10.f) {
+                world_tap.next_idle_voice_t = gt + 2.2f + rand01() * 2.5f;
+            } else if (gt >= world_tap.next_idle_voice_t) {
+                const auto &c = idle_cands[unsigned(rand01() * float(idle_n)) % idle_n];
+                const EnemyLoco loco = enemy_loco(c.kind);
+                if (loco.idle_cue) {
+                    SoundEvent ev;
+                    ev.bank = "IDLE";
+                    ev.name = loco.idle_cue;
+                    ev.game_time = gt;
+                    ev.has_pos = true;
+                    std::copy(c.pos, c.pos + 3, ev.pos);
+                    ev.pos_addr = c.cr + 0x2Cu;
+                    if (fire("IDLE", loco.idle_cue, ev)) ++st.idle_voice_cues;
+                }
+                world_tap.next_idle_voice_t = gt + 2.8f + rand01() * 3.0f;
+            }
+        }
+    }
+
+    // A player footstep from the game (S_STEPROCK1/2 in play; S_STEPSTAIR/WOOD/MET/WATER/SNOW are rarer). Plays the
+    // material-aware host cue for the hero class at the nearest player, with left/right alternation (the step lands a
+    // little to the side of the heading), walk vs run level and a per-player rate cap. Returns true when the step was
+    // handled here, so event() does not also start the map's arcade-step rules (their replace still mutes the arcade
+    // sample); false when this is no player step or the map has no host step cues (then the arcade-step rules play).
+    bool player_step(const SoundEvent &e) {
+        const std::string un = upper(e.name);
+        if (un.rfind("S_STEP", 0) != 0) return false;
+        bool named = true;
+        FloorMat mat = FloorMat::Stone;
+        if (un.rfind("S_STEPWOOD", 0) == 0) mat = FloorMat::Wood;
+        else if (un.rfind("S_STEPMET", 0) == 0) mat = FloorMat::Metal;
+        else if (un.rfind("S_STEPWATER", 0) == 0) mat = FloorMat::Water;
+        else if (un.rfind("S_STEPSNOW", 0) == 0) mat = FloorMat::Snow;
+        else if (un.rfind("S_STEPROCK", 0) == 0 || un.rfind("S_STEPSTAIR", 0) == 0) named = false;
+        else return false;
+        if (!by_key.count("STEP/PLR_LIGHT_STONE")) return false;  // map without host step cues: arcade-step rules play
+
+        int best = -1;
+        float best_d2 = 1e9f;
+        for (int p = 0; p < 4; ++p) {
+            if (!world_tap.players[p].active) continue;
+            if (!e.has_pos) { best = p; break; }
+            const float dx = e.pos[0] - world_tap.players[p].pos[0], dz = e.pos[2] - world_tap.players[p].pos[2];
+            const float d2 = dx * dx + dz * dz;
+            if (d2 < best_d2) { best_d2 = d2; best = p; }
+        }
+        SoundEvent ev = e;
+        float level = 1.f;
+        int32_t ch = 0;
+        if (best >= 0) {
+            auto &pc = world_tap.players[best];
+            if (e.game_time >= pc.last_step_t && e.game_time - pc.last_step_t < 0.12f) return true;  // double trigger
+            pc.last_step_t = e.game_time;
+            ch = pc.char_id;
+            const float at[3] = {pc.pos[0], pc.pos[1], pc.pos[2]};
+            if (!named) mat = resolve_mat_at(e.has_pos ? e.pos : at);
+            // Walk vs run: ground speed against the hero's recent top speed. Full level at a run, about -3.5 dB at a
+            // slow walk, -4.4 dB for a step on the spot (turning, attacking).
+            const float ref = std::max(pc.run_ref, 1e-3f);
+            const float f = std::clamp(pc.speed / ref, 0.f, 1.f);
+            level = 0.6f + 0.4f * f * f * (3.f - 2.f * f);
+            // Left/right: the foot lands 0.35 units to the side of the heading, alternating.
+            pc.foot = !pc.foot;
+            const float side = pc.foot ? 0.35f : -0.35f;
+            if (!ev.has_pos) { std::copy(at, at + 3, ev.pos); ev.has_pos = true; }
+            ev.pos[0] += -pc.dir[1] * side;
+            ev.pos[2] += pc.dir[0] * side;
+        } else if (!named) {
+            mat = level_default_mat(world_tap.level, world_tap.realm);
+        }
+        ev.pos_addr = 0;  // stays where the foot landed
+        const int32_t vol = e.has_cue && e.volume > 0 ? e.volume : 255;
+        ev.has_cue = true;
+        ev.volume = std::max<int32_t>(1, int32_t(float(vol) * level + 0.5f));
+        const std::string cue = std::string(player_gear_prefix(ch)) + mat_suffix(mat);
+        if (!fire("STEP", cue, ev)) return false;
+        ++st.footstep_cues;
+        return true;
     }
 };
 
@@ -715,6 +1459,28 @@ bool SoundEngine::load_map(const std::string &path, std::string &error, std::vec
     std::vector<BedClip> bed_clips;
     std::vector<Bed> beds;
     float master = 1.f;
+    // A looping bed clip (ambience beds, world emitter loops): decoded up to max_s seconds, normalised and loop-crossfaded
+    // (make_bed). A file several beds share (palettes reused across levels) is decoded and stored once.
+    auto load_bed_file = [&](const std::string &file_tok, float max_s, Bed &b) {
+        const std::string file = utf8_string(base / utf8_path(file_tok));
+        const std::string bed_key = "bed|" + file + "|" + std::to_string(max_s);
+        if (auto it = clip_by_key.find(bed_key); it != clip_by_key.end()) { b.clips.push_back(it->second); return; }
+        DecodedAudio a;
+        std::string why;
+        if (!decode_audio_file(file, a, why, kRate, 2, uint64_t(max_s * kRate))) {
+            if (warnings) warnings->push_back(why);
+            return;
+        }
+        BedClip c;
+        if (!make_bed(a.pcm, c.pcm)) {
+            if (warnings) warnings->push_back("ambience too short or silent: " + file);
+            return;
+        }
+        bed_clips.push_back(std::move(c));
+        b.clips.push_back(int(bed_clips.size()) - 1);
+        clip_by_key[bed_key] = b.clips.back();
+    };
+    auto number = [](const std::string &t, float &v) { char *e = nullptr; v = std::strtof(t.c_str(), &e); return e && !*e && std::isfinite(v); };
     std::string line;
     std::vector<std::string> tok;
     int lineno = 0;
@@ -749,7 +1515,104 @@ bool SoundEngine::load_map(const std::string &path, std::string &error, std::vec
             rules.push_back(std::move(r));
             continue;
         }
-        if (tok[0] == "ambspot") {  // ambspot SCOPE GAIN_DB MIN_S MAX_S NEAR FAR [pitch=P] [max=S] FILE [FILE ...]
+        if (tok[0] == "emitter") {  // emitter SCOPE KIND GAIN_DB REF FAR [voices=N] [mod=M] [pitch=P] [width=W] [max=S] FILE [FILE ...]
+            const char *usage = "expected emitter SCOPE KIND GAIN_DB REF FAR [voices=N] [mod=none|speed|gust|exposure] [pitch=P] [width=W] [max=S] FILE [FILE...]";
+            if (tok.size() < 7) return fail(usage);
+            int scope = 0;
+            if (!parse_scope(tok[1], scope)) return fail("bad SCOPE (REALM 0..255, L<level id> or default)");
+            const unsigned kind = world_sound::kind_from_string(tok[2]);
+            if (!kind) return fail("unknown emitter KIND " + tok[2] + " (world_sound_hints.h kind_name)");
+            float db, ref, far_d;
+            if (!number(tok[3], db) || !number(tok[4], ref) || !number(tok[5], far_d)) return fail(usage);
+            if (ref < .1f || far_d <= ref || far_d > 400) return fail("emitter needs 0.1 <= REF < FAR <= 400");
+            unsigned voices = 2, mod = kModNone;
+            float pitch = 0, width = 1, max_s = 30;
+            Bed b;
+            b.realm = kEmitScope | (lineno & 0xFFFF);
+            std::vector<std::string> files;
+            for (size_t i = 6; i < tok.size(); ++i) {
+                const std::string &t = tok[i];
+                float f = 0;
+                if (t.rfind("voices=", 0) == 0) { if (!number(t.substr(7), f) || f < 1 || f > 8) return fail("voices= must be 1..8"); voices = unsigned(f); }
+                else if (t.rfind("mod=", 0) == 0) {
+                    const std::string m = t.substr(4);
+                    mod = m == "speed" ? kModSpeed : m == "gust" ? kModGust : m == "exposure" ? kModExposure : m == "none" ? kModNone : 99u;
+                    if (mod == 99u) return fail("mod= must be none, speed, gust or exposure");
+                }
+                else if (t.rfind("pitch=", 0) == 0) { if (!number(t.substr(6), pitch) || pitch < 0 || pitch > .3f) return fail("pitch= must be 0..0.3"); }
+                else if (t.rfind("width=", 0) == 0) { if (!number(t.substr(6), width) || width < 0 || width > 1) return fail("width= must be 0..1"); }
+                else if (t.rfind("max=", 0) == 0) { if (!number(t.substr(4), max_s) || max_s < 5 || max_s > 120) return fail("max= for emitter must be 5..120"); }
+                else files.push_back(t);
+            }
+            if (files.empty()) return fail("emitter has no files");
+            for (const auto &f : files) load_bed_file(f, max_s, b);
+            if (b.clips.empty()) {
+                if (warnings) warnings->push_back("emitter " + tok[1] + " " + tok[2] + ": no playable file, emitter dropped");
+                continue;
+            }
+            beds.push_back(std::move(b));
+            char name[160];
+            std::snprintf(name, sizeof name, "EMIT/S%d_K%u_R%g_F%g_V%u_M%u_P%g_W%g_N%d", scope, kind, double(ref), double(far_d), voices, mod,
+                          double(pitch), double(width), lineno & 0xFFFF);
+            Rule r;
+            r.key = upper(name);
+            r.bank = "EMIT";
+            r.name = r.key.substr(5);
+            r.spatial = false;
+            r.gain = std::pow(10.f, db / 20.f);
+            by_key[r.key].push_back(int(rules.size()));
+            rules.push_back(std::move(r));
+            continue;
+        }
+        if (tok[0] == "emitbox") {  // emitbox SCOPE KIND X0 Y0 Z0 X1 Y1 Z1: a fixed source box for emitters of KIND in SCOPE
+            int scope = 0;
+            if (tok.size() != 9 || !parse_scope(tok[1], scope)) return fail("expected emitbox SCOPE KIND X0 Y0 Z0 X1 Y1 Z1");
+            const unsigned kind = world_sound::kind_from_string(tok[2]);
+            if (!kind) return fail("unknown emitbox KIND " + tok[2]);
+            float c[6];
+            for (int i = 0; i < 6; ++i) if (!number(tok[size_t(3 + i)], c[i]) || std::fabs(c[i]) > 1e5f) return fail("bad coordinate " + tok[size_t(3 + i)]);
+            char name[200];
+            std::snprintf(name, sizeof name, "EMITBOX/S%d_K%u_%g_%g_%g_%g_%g_%g_N%d", scope, kind, double(c[0]), double(c[1]), double(c[2]),
+                          double(c[3]), double(c[4]), double(c[5]), lineno & 0xFFFF);
+            Rule r;
+            r.key = upper(name);
+            r.bank = "EMITBOX";
+            r.name = r.key.substr(8);
+            r.spatial = false;
+            by_key[r.key].push_back(int(rules.size()));
+            rules.push_back(std::move(r));
+            continue;
+        }
+        if (tok[0] == "emitshot") {  // emitshot SCOPE KIND GAIN_DB MIN_S MAX_S FAR [where=inside|top|edge] [pitch=P] [max=S] FILE [FILE ...]
+            const char *usage = "expected emitshot SCOPE KIND GAIN_DB MIN_S MAX_S FAR [where=inside|top|edge] [pitch=P] [max=S] FILE [FILE...]";
+            if (tok.size() < 8) return fail(usage);
+            int scope = 0;
+            if (!parse_scope(tok[1], scope)) return fail("bad SCOPE (REALM 0..255, L<level id> or default)");
+            const unsigned kind = world_sound::kind_from_string(tok[2]);
+            if (!kind) return fail("unknown emitshot KIND " + tok[2]);
+            float db, mn, mx, far_d;
+            if (!number(tok[3], db) || !number(tok[4], mn) || !number(tok[5], mx) || !number(tok[6], far_d)) return fail(usage);
+            if (mn < .2f || mx < mn || far_d <= 0 || far_d > 400) return fail("emitshot needs 0.2 <= MIN <= MAX and 0 < FAR <= 400");
+            unsigned where = 0;
+            std::vector<std::string> rt = {"", "layer", tok[3], "0.06"};
+            bool has_max = false;
+            for (size_t i = 7; i < tok.size(); ++i) {
+                if (tok[i].rfind("where=", 0) == 0) {
+                    const std::string w = tok[i].substr(6);
+                    where = w == "inside" ? 0u : w == "top" ? 1u : w == "edge" ? 2u : 99u;
+                    if (where == 99u) return fail("where= must be inside, top or edge");
+                    continue;
+                }
+                if (tok[i].rfind("pitch=", 0) == 0) { rt[3] = tok[i].substr(6); continue; }
+                has_max |= tok[i].rfind("max=", 0) == 0;
+                rt.push_back(tok[i]);
+            }
+            if (!has_max) rt.insert(rt.begin() + 4, "max=8");
+            char name[160];
+            std::snprintf(name, sizeof name, "EMITSHOT/S%d_K%u_%g_%g_F%g_W%u_N%d", scope, kind, double(mn), double(mx), double(far_d), where, lineno & 0xFFFF);
+            rt[0] = name;
+            tok.swap(rt);  // parsed below as an ordinary spatial layer rule
+        } else if (tok[0] == "ambspot") {  // ambspot SCOPE GAIN_DB MIN_S MAX_S NEAR FAR [pitch=P] [max=S] FILE [FILE ...]
             if (tok.size() < 8) return fail("expected ambspot SCOPE GAIN_DB MIN_S MAX_S NEAR FAR [pitch=P] [max=S] FILE [FILE...]");
             int scope = 0;
             if (!parse_scope(tok[1], scope)) return fail("bad SCOPE (REALM 0..255, L<level id> or default)");
@@ -799,24 +1662,7 @@ bool SoundEngine::load_map(const std::string &path, std::string &error, std::vec
                     if (!e || *e || max_s < 5 || max_s > 120) return fail("max= for ambience must be 5..120");
                     continue;
                 }
-                const std::string file = utf8_string(base / utf8_path(tok[i]));
-                // A file several beds share (palettes reused across levels) is decoded and stored once.
-                const std::string bed_key = "bed|" + file + "|" + std::to_string(max_s);
-                if (auto it = clip_by_key.find(bed_key); it != clip_by_key.end()) { b.clips.push_back(it->second); continue; }
-                DecodedAudio a;
-                std::string why;
-                if (!decode_audio_file(file, a, why, kRate, 2, uint64_t(max_s * kRate))) {
-                    if (warnings) warnings->push_back(why);
-                    continue;
-                }
-                BedClip c;
-                if (!make_bed(a.pcm, c.pcm)) {
-                    if (warnings) warnings->push_back("ambience too short or silent: " + file);
-                    continue;
-                }
-                bed_clips.push_back(std::move(c));
-                b.clips.push_back(int(bed_clips.size()) - 1);
-                clip_by_key[bed_key] = b.clips.back();
+                load_bed_file(tok[i], max_s, b);
             }
             if (b.clips.empty()) {
                 if (warnings) warnings->push_back("ambience " + tok[1] + ": no playable file, bed dropped");
@@ -975,6 +1821,8 @@ struct Reader {
     bool ok = true;
     uint32_t version = 1;
     std::vector<VorbisJob> *jobs = nullptr;  // version 2: compressed clips, decoded after the whole pack is read
+    uint64_t size = 0;                       // file size: a claimed payload larger than what is left fails before it is allocated
+    uint64_t left() { const std::streamoff at = in.tellg(); return at < 0 || uint64_t(at) > size ? 0 : size - uint64_t(at); }
     template <class T> T get() { T v{}; if (!in.read(reinterpret_cast<char *>(&v), sizeof v)) ok = false; return v; }
     std::string str() { const uint32_t n = get<uint32_t>(); if (!ok || n > 256) { ok = false; return {}; } std::string s(n, '\0'); if (!in.read(s.data(), n)) ok = false; return s; }
     std::vector<int> ids(size_t limit) {
@@ -988,13 +1836,14 @@ struct Reader {
     void pcm(std::vector<int16_t> &v, unsigned channels) {
         const uint32_t n = get<uint32_t>();
         if (!ok || n > (1u << 28)) { ok = false; return; }
+        if (version == 1 && uint64_t(n) * 2 > left()) { ok = false; return; }
         v.resize(n);
         if (version == 1) {
             if (!in.read(reinterpret_cast<char *>(v.data()), std::streamsize(size_t(n) * 2))) ok = false;
             return;
         }
         const uint32_t bytes = get<uint32_t>();
-        if (!ok || bytes > (1u << 28) || channels == 0 || n % channels) { ok = false; return; }
+        if (!ok || bytes > (1u << 28) || bytes > left() || channels == 0 || n % channels) { ok = false; return; }
         VorbisJob j{&v, channels, std::string(bytes, char(0)), version == 3};
         if (!in.read(j.ogg.data(), bytes)) { ok = false; return; }
         jobs->push_back(std::move(j));
@@ -1003,7 +1852,7 @@ struct Reader {
     // fails the load instead of playing silence.
     void bed(BedClip &c) {
         const uint32_t n = get<uint32_t>(), bytes = get<uint32_t>();
-        if (!ok || n < 4 || n % 2 || n > (1u << 28) || bytes > (1u << 28)) { ok = false; return; }
+        if (!ok || n < 4 || n % 2 || n > (1u << 28) || bytes > (1u << 28) || bytes > left()) { ok = false; return; }
         auto ogg = std::make_shared<std::string>(bytes, char(0));
         if (!in.read(ogg->data(), bytes)) { ok = false; return; }
         if (version == 3) {  // Opus: indexed once here, streamed while it plays
@@ -1065,8 +1914,14 @@ bool SoundEngine::load_pack(const std::string &path, std::string &error) {
     r.version = version; r.jobs = &jobs;
     if (!r.ok || (version < 1 || version > 3) || rate != kRate) { error = "unsupported sound pack version or rate: " + path; return false; }
     const float master = r.get<float>();
+    in.seekg(0, std::ios::end);
+    const std::streamoff file_size = in.tellg();
+    in.clear();
+    in.seekg(8 + 4 + 4 + 4);  // back to just after magic, version, rate and master gain
+    if (file_size < 0 || !in) { error = "corrupt sound pack: " + path; return false; }
+    r.size = uint64_t(file_size);
     const uint32_t nrules = r.get<uint32_t>();
-    if (!r.ok || nrules > 100000) { error = "corrupt sound pack: " + path; return false; }
+    if (!r.ok || !std::isfinite(master) || master < 0.f || nrules > 100000) { error = "corrupt sound pack: " + path; return false; }
     std::vector<Rule> rules(nrules);
     std::vector<std::vector<int>> rule_clips(nrules);
     for (uint32_t i = 0; i < nrules && r.ok; ++i) {
@@ -1077,6 +1932,9 @@ bool SoundEngine::load_pack(const std::string &path, std::string &error) {
         x.bank = x.key.substr(0, slash); x.name = x.key.substr(slash + 1);
         x.replace = r.get<uint8_t>() != 0; x.spatial = r.get<uint8_t>() != 0;
         x.gain = r.get<float>(); x.pitch_var = r.get<float>(); x.chance = r.get<float>(); x.delay = r.get<float>();
+        // load_map's own limits: gain finite >= 0, PITCH_VAR 0..0.5, chance 0..1, delay 0..2 s (also rejects NaN).
+        if (!(x.gain >= 0.f && std::isfinite(x.gain) && x.pitch_var >= 0.f && x.pitch_var <= .5f && x.chance >= 0.f && x.chance <= 1.f &&
+              x.delay >= 0.f && x.delay <= 2.f)) { r.ok = false; break; }
         rule_clips[i] = r.ids(SIZE_MAX);
     }
     const uint32_t nclips = r.get<uint32_t>();
@@ -1129,9 +1987,14 @@ void SoundEngine::event(const SoundEvent &e) {
     ++d.st.events;
     if (e.bank.empty() || e.name.empty()) return;
     const auto it = d.by_key.find(upper(e.bank) + "/" + upper(e.name));
-    if (it == d.by_key.end()) return;
-    ++d.st.matched;
-    for (int ri : it->second) d.start(ri, e);
+    // A player footstep plays the material-aware host cue (STEP/PLR_*) instead of the map's arcade-step rules; those
+    // rules still mute the arcade sample (replace) and play only when the map has no host step cues.
+    const bool host_step = d.player_step(e);
+    if (it != d.by_key.end()) {
+        ++d.st.matched;
+        if (!host_step)
+            for (int ri : it->second) d.start(ri, e);
+    }
 }
 
 bool SoundEngine::trigger(const std::string &bank, const std::string &name, const float pos[3], uint32_t pos_addr, float game_time) {
@@ -1145,7 +2008,13 @@ bool SoundEngine::trigger(const std::string &bank, const std::string &name, cons
     if (pos) std::copy(pos, pos + 3, e.pos);
     e.pos_addr = pos_addr;
     const bool known = d.fire(bank, name, e);
-    if (known) ++d.st.boss_cues;
+    if (known) {
+        const std::string ub = upper(bank);
+        if (ub == "GORE") ++d.st.gore_cues;
+        else if (ub == "STEP") ++d.st.footstep_cues;
+        else if (ub == "IDLE") ++d.st.idle_voice_cues;
+        else ++d.st.boss_cues;
+    }
     return known;
 }
 
@@ -1232,6 +2101,10 @@ void SoundEngine::update(const uint8_t *ram, size_t size) {
               int32_t(r.u32(kGsDcsStatus)) >= 0 && r.u32(kDcsState) != 4;
     d.st.armed = d.armed;
     d.boss_tap(r);
+    d.update_world_taps(r, in_play, realm, level_id);
+    // World emitters: the renderer's latest sound sources (copied only when it published a new set).
+    if (!d.emit_rules.empty() || !d.emit_shots.empty())
+        if (const uint32_t ser = world_sound::serial(); ser != d.wset_serial) { world_sound::read(*d.wset); d.wset_serial = ser; }
 }
 
 void SoundEngine::mix(float *stereo, size_t frames, double rate) {
@@ -1242,17 +2115,59 @@ void SoundEngine::mix(float *stereo, size_t frames, double rate) {
         d.mix_rate = rate;
     }
     const bool beds_audible = std::any_of(d.beds.begin(), d.beds.end(), [](const Bed &b) { return b.level > 0.f; });
-    if (!d.voices.empty()) d.verb_tail = size_t(4.0 * d.mix_rate);  // let the reverb ring out after the last voice
-    if ((d.voices.empty() && !beds_audible && d.ambience_realm < 0 && !d.verb_tail) || !frames) return;
+    if (!d.voices.empty() || !d.evoices.empty()) d.verb_tail = size_t(4.0 * d.mix_rate);  // let the reverb ring out after the last voice
+    if ((d.voices.empty() && d.evoices.empty() && !beds_audible && d.ambience_realm < 0 && d.air_level <= 1e-5f && !d.verb_tail) || !frames) return;
     d.verb_tail -= std::min(d.verb_tail, frames);
     d.bus.assign(frames * 2, 0.f);
+    d.amb_bus.assign(frames * 2, 0.f);
+    const float block_dt = float(double(frames) / d.mix_rate);
+    const float target_gust = gdl::scene_render::scene_wind_gust_live().load(std::memory_order_relaxed);
+    d.gust_env += (target_gust - d.gust_env) * std::min(1.f, block_dt * 1.4f);
+    const float amb = g_ambience_gain.load(std::memory_order_relaxed);
     {
         const int scope = d.active_scope(d.beds, [](const Bed &b) { return b.realm; });
+        // Dynamic weather audio layer: plays ONLY when visual weather is live in scene_renderer, in gameplay, and outdoors.
+        gdl::scene_render::weather::Kind wx_kind = gdl::scene_render::weather::kDry;
+        float wx_intensity = 0.f, wx_lightning = 0.f;
+        const int cur_lvl_idx = d.ambience_level >= 0 ? (d.ambience_level & 255) : 0;
+        const bool wx_outdoor = d.ambience_realm >= 0 && !gdl::scene_render::weather::is_indoor(d.ambience_realm, cur_lvl_idx);
+        const bool wx_live = wx_outdoor && gdl::scene_render::weather::read_live(wx_kind, wx_intensity, wx_lightning);
+        const int wx_scope = wx_live ? int(kWeatherScope | int(wx_kind)) : -1;
+        const float wx_scale = wx_live ? (0.45f + 0.55f * wx_intensity) : 0.f;
+        if (d.wx_thunder_cd > 0.f) d.wx_thunder_cd = std::max(0.f, d.wx_thunder_cd - block_dt);
+        if (wx_live && wx_kind == gdl::scene_render::weather::kRain) {
+            const bool flash_hi = wx_lightning > 0.35f;
+            if (flash_hi && !d.wx_lightning_prev && d.wx_thunder_cd <= 0.f && d.wx_thunder_delay < 0.f) {
+                d.wx_thunder_delay = 1.0f + d.rand01() * 0.9f;
+                d.wx_thunder_cd = 10.0f;
+            }
+            d.wx_lightning_prev = flash_hi;
+            if (d.wx_thunder_delay >= 0.f) {
+                d.wx_thunder_delay -= block_dt;
+                if (d.wx_thunder_delay <= 0.f) {
+                    d.wx_thunder_delay = -1.f;
+                    SoundEvent te{};
+                    const float a = d.rand01() * 2.f * kPi, dist = 90.f + d.rand01() * 60.f;
+                    te.has_pos = true;
+                    te.pos[0] = d.listener[0] + std::cos(a) * dist;
+                    te.pos[1] = d.listener[1] + 18.f;
+                    te.pos[2] = d.listener[2] + std::sin(a) * dist;
+                    te.game_time = float(d.spot_clock);
+                    d.fire("WEATHER", "THUNDER", te);
+                }
+            }
+        } else {
+            d.wx_thunder_delay = -1.f;
+            d.wx_lightning_prev = false;
+        }
         const float ramp = float(1.0 / (2.5 * d.mix_rate));  // 2.5 s fade in and out
-        const float amb = g_ambience_gain.load(std::memory_order_relaxed);
         const double step = double(kRate) / d.mix_rate;
+        // Wind-gust swell + gentle +2 dB presence lift on level beds; weather beds stay quiet & unboosted
+        const float bed_presence = 1.26f * (0.90f + 0.24f * d.gust_env);
+        const float wx_presence = (0.86f + 0.24f * d.gust_env) * wx_scale;
         for (auto &b : d.beds) {
-            const bool on = scope != -1 && b.realm == scope;
+            const bool is_wx = b.realm >= kWeatherScope;
+            const bool on = is_wx ? (wx_scope != -1 && b.realm == wx_scope) : (scope != -1 && b.realm == scope);
             const float target = on ? 1.f : 0.f;
             if (b.level <= 0.f && target <= 0.f) { b.current = -1; b.stream.reset(); continue; }
             if (b.current < 0) {  // entering: a random clip from a random point
@@ -1263,11 +2178,11 @@ void SoundEngine::mix(float *stereo, size_t frames, double rate) {
             }
             const BedClip &c = d.bed_clips[size_t(b.current)];
             const size_t n = c.frames();
-            const float dt = float(double(frames) / d.mix_rate);
-            b.ph1 += 2 * kPi * b.hz1 * dt; b.ph2 += 2 * kPi * b.hz2 * dt;
+            b.ph1 += 2 * kPi * b.hz1 * block_dt; b.ph2 += 2 * kPi * b.hz2 * block_dt;
             if (b.ph1 > 2 * kPi) b.ph1 -= 2 * kPi;
             if (b.ph2 > 2 * kPi) b.ph2 -= 2 * kPi;
-            const float swell = std::pow(10.f, b.swell_db * (.6f * std::sin(b.ph1) + .4f * std::sin(b.ph2)) / 20.f);
+            const float swell = std::pow(10.f, b.swell_db * (.6f * std::sin(b.ph1) + .4f * std::sin(b.ph2)) / 20.f)
+                              * (is_wx ? (on ? wx_presence : 0.70f) : bed_presence);
             const float base_gain = b.gain;
             b.gain = base_gain * swell;  // restored after this block
             struct Restore { Bed &b; float g; ~Restore() { b.gain = g; } } restore{b, base_gain};
@@ -1279,8 +2194,8 @@ void SoundEngine::mix(float *stereo, size_t frames, double rate) {
                     const int16_t *x0 = b.stream->frame(i);
                     const float l0 = float(x0[0]), r0 = float(x0[1]);
                     const int16_t *x1 = b.stream->frame(i + 1);
-                    d.bus[2 * f] += g * (l0 * (1 - t) + float(x1[0]) * t);
-                    d.bus[2 * f + 1] += g * (r0 * (1 - t) + float(x1[1]) * t);
+                    d.amb_bus[2 * f] += g * (l0 * (1 - t) + float(x1[0]) * t);
+                    d.amb_bus[2 * f + 1] += g * (r0 * (1 - t) + float(x1[1]) * t);
                     b.pos += step;
                 }
                 continue;
@@ -1289,24 +2204,45 @@ void SoundEngine::mix(float *stereo, size_t frames, double rate) {
                 b.level = target > b.level ? std::min(target, b.level + ramp) : std::max(target, b.level - ramp);
                 const size_t i = size_t(b.pos), j = (i + 1) % n;
                 const float t = float(b.pos - double(i)), g = b.gain * b.level * amb * (1.f / 32767.f);
-                d.bus[2 * f] += g * (float(c.pcm[i * 2]) * (1 - t) + float(c.pcm[j * 2]) * t);
-                d.bus[2 * f + 1] += g * (float(c.pcm[i * 2 + 1]) * (1 - t) + float(c.pcm[j * 2 + 1]) * t);
+                d.amb_bus[2 * f] += g * (float(c.pcm[i * 2]) * (1 - t) + float(c.pcm[j * 2]) * t);
+                d.amb_bus[2 * f + 1] += g * (float(c.pcm[i * 2 + 1]) * (1 - t) + float(c.pcm[j * 2 + 1]) * t);
                 b.pos += step;
                 if (b.pos >= double(n)) b.pos -= double(n);
             }
+        }
+        // Procedural living gothic air & wind gusts synced to the current realm and visual wind
+        const float air_target = d.ambience_realm >= 0 ? 1.f : 0.f;
+        const float air_step = float(double(frames) / (2.5 * d.mix_rate));
+        d.air_level = air_target > d.air_level ? std::min(air_target, d.air_level + air_step) : std::max(air_target, d.air_level - air_step);
+        if (d.air_level > 1e-5f && amb > 1e-5f) {
+            d.air.render(d.amb_bus.data(), frames, d.mix_rate, d.ambience_realm >= 0 ? d.ambience_realm : 0, d.gust_env, d.air_level * amb);
         }
     }
     if (!d.spots.empty()) d.run_spots(frames);
     const float inv = 1.f / float(frames);
     d.send.assign(frames, 0.f);
-    const float vdt = float(double(frames) / d.mix_rate);
+    if (!d.emit_rules.empty() || !d.evoices.empty()) d.run_emitters(frames, amb);  // world emitters (positioned loops, one-shots)
+    const float vdt = block_dt;
+    float combat_energy = 0.f;
     for (auto &v : d.voices) {
         if (v.moving) for (int k = 0; k < 3; ++k) v.src[k] += v.vel[k] * vdt;
         float tl, tr, tlp;
         d.spatialise(v, tl, tr, tlp);
-        const float vamb = v.rule >= 0 && size_t(v.rule) < d.rules.size() && d.rules[size_t(v.rule)].ambient
-                               ? g_ambience_gain.load(std::memory_order_relaxed) : 1.f;
+        const bool is_amb = v.rule >= 0 && size_t(v.rule) < d.rules.size() && d.rules[size_t(v.rule)].ambient;
+        const bool is_ambspot = is_amb && d.rules[size_t(v.rule)].bank == "AMBSPOT";
+        // +3.5 dB presence boost on gothic ambience spots; weather thunder stays quiet and unboosted
+        const float vamb = is_ambspot ? (amb * 1.50f) : (is_amb ? amb : 1.f);
+        if (!is_amb) combat_energy += v.gain;
         tl *= vamb; tr *= vamb;
+        // Subtle 3D Doppler pitch shift for moving fly-by spots (bats, wings, ghosts, sweeping gusts)
+        double step_eff = v.step;
+        if (v.moving && v.has_pos) {
+            const float dx = v.src[0] - d.listener[0], dy = v.src[1] - d.listener[1], dz = v.src[2] - d.listener[2];
+            const float dist = std::max(1.f, std::sqrt(dx * dx + dy * dy + dz * dz));
+            const float radial = (dx * v.vel[0] + dy * v.vel[1] + dz * v.vel[2]) / dist;  // >0 moving away
+            const float doppler = std::clamp(1.f - radial / 220.f, 0.93f, 1.07f);
+            step_eff *= double(doppler);
+        }
         // Reverb send: positional voices send more as they recede (more room, less direct), 2-D ones a little.
         float send = .35f;
         if (v.spatial && v.has_pos) {
@@ -1330,9 +2266,37 @@ void SoundEngine::mix(float *stereo, size_t frames, double rate) {
             d.bus[2 * f] += v.lp_state[0] * v.gl;
             d.bus[2 * f + 1] += v.lp_state[1] * v.gr;
             d.send[f] += .5f * (v.lp_state[0] + v.lp_state[1]) * send;
-            v.pos += v.step;
+            v.pos += step_eff;
         }
         v.gl = tl; v.gr = tr; v.lp = tlp;
+    }
+    // Gothic ambience mastering stage: combat-aware breathing (blooms in quiet stretches, gently ducks during action),
+    // cinema-wide stereo width + slow L/R drift, warm 95 Hz low-shelf weight, and subtle FDN cathedral reverb glue.
+    {
+        const float c_norm = std::min(1.f, combat_energy * 0.45f);
+        const float c_rate = c_norm > d.combat_env ? 3.0f : 0.42f;
+        d.combat_env += (c_norm - d.combat_env) * std::min(1.f, block_dt * c_rate);
+        const float breath = 1.26f - 0.42f * d.combat_env;
+        d.pan_ph += 2.f * kPi * 0.052f * block_dt;
+        if (d.pan_ph > 2.f * kPi) d.pan_ph -= 2.f * kPi;
+        const float drift = 0.055f * std::sin(d.pan_ph);
+        const float lp_a = std::min(1.f, 1.f - std::exp(-2.f * kPi * 95.f / float(d.mix_rate)));
+        const float shelf_boost = 0.34f;  // ~+2.6 dB warm gothic low-end weight
+        for (size_t f = 0; f < frames; ++f) {
+            float l = d.amb_bus[2 * f], r = d.amb_bus[2 * f + 1];
+            // Warm gothic low-shelf
+            d.amb_low[0] += lp_a * (l - d.amb_low[0]);
+            d.amb_low[1] += lp_a * (r - d.amb_low[1]);
+            l += d.amb_low[0] * shelf_boost;
+            r += d.amb_low[1] * shelf_boost;
+            // Cinema-wide M/S width + subtle slow stereo drift
+            const float mid = 0.5f * (l + r), side = 0.5f * (l - r) * 1.24f;
+            const float ol = (mid + side) * (1.f - drift) * breath;
+            const float or_ = (mid - side) * (1.f + drift) * breath;
+            d.bus[2 * f] += ol;
+            d.bus[2 * f + 1] += or_;
+            d.send[f] += 0.075f * (ol + or_);  // ~15% mono send into the realm's FDN reverb
+        }
     }
     {
         if (!d.fdn_ready) { d.fdn.init(); d.fdn_ready = true; }
@@ -1423,13 +2387,14 @@ void write_stats(const SoundEngineStats &s) {
     std::fprintf(file,
                  "polls %u rules %u clips %u clip_mb %.1f events %llu matched %llu started %llu retrigger_skips %llu "
                  "chance_skips %llu stolen %llu voices %u armed %d suppressed_indices %u dcs_plays %llu "
-                 "dcs_suppressed %llu dcs_unsynced %llu beds %u ambience_realm %d ambience_level 0x%X boss_cues %llu\n",
+                 "dcs_suppressed %llu dcs_unsynced %llu beds %u ambience_realm %d ambience_level 0x%X boss_cues %llu emitter_rules %u emitters %u emitter_shots %llu\n",
                  polls, s.rules, s.clips, double(s.clip_bytes) / 1048576.0, (unsigned long long)s.events,
                  (unsigned long long)s.matched, (unsigned long long)s.started, (unsigned long long)s.skipped_retrigger,
                  (unsigned long long)s.skipped_chance, (unsigned long long)s.stolen, s.voices, int(s.armed),
                  s.suppressed_indices, (unsigned long long)dcs_suppression.plays.load(),
                  (unsigned long long)dcs_suppression.suppressed.load(), (unsigned long long)dcs_suppression.unsynced.load(),
-                 s.beds, s.ambience_realm, unsigned(s.ambience_level), (unsigned long long)s.boss_cues);
+                 s.beds, s.ambience_realm, unsigned(s.ambience_level), (unsigned long long)s.boss_cues,
+                 s.emitter_rules, s.emitters, (unsigned long long)s.emitter_shots);
     std::fflush(file);
 }
 
@@ -1485,9 +2450,17 @@ void sound_engine_poll(const uint8_t *ram, size_t size) {
         }
         e = h.engine;
     }
-    if (!e) return;
+    hd_gore_audio_active.store(static_cast<bool>(e), std::memory_order_relaxed);
+    if (!e) {
+        std::vector<PendingGoreCue> discard;
+        drain_gore_cues(discard);
+        return;
+    }
     e->set_start_delay(h.delay.load(std::memory_order_relaxed));
     e->update(ram, size);
+    std::vector<PendingGoreCue> gore_cues;
+    drain_gore_cues(gore_cues);
+    for (const auto &gc : gore_cues) e->trigger("GORE", gc.name, gc.pos, 0, gc.game_time);
     const auto s = e->stats();
     dcs_suppression.publish(e->suppression_set());
     dcs_suppression.armed.store(s.armed, std::memory_order_relaxed);
@@ -1506,7 +2479,7 @@ void sound_engine_mix(float *stereo, size_t frames, double rate) {
 
 void sound_engine_set_ambience_volume(float percent) {
     const float p = std::clamp(percent, 0.f, 100.f) / 100.f;
-    g_ambience_gain.store(p * p, std::memory_order_relaxed);  // perceptual curve: 50% is about -12 dB
+    g_ambience_gain.store(std::pow(p, 1.45f), std::memory_order_relaxed);  // cinematic curve: 75% is ~-3.6 dB, 50% ~-8.7 dB
 }
 
 void sound_engine_set_start_delay(double seconds) { host().delay.store(seconds, std::memory_order_relaxed); }

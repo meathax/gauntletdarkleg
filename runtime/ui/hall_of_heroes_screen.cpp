@@ -3,6 +3,7 @@
 #include "code_char_art.h"
 #include "hero_roster.h"
 #include "import/texture_cache.h"
+#include "achievements/achievements.h"
 #include "layout.h"
 #include "menu_theme.h"
 #include "pc_menu.h"
@@ -133,8 +134,14 @@ struct SaveProgress {
     int32_t gold = 0;
     int classes_played = 0;
     int highest_level = 0;
+    // Whole-hero totals the arcade keeps in the passport block (passport.c PassportClassStore).
+    int32_t kills = 0, generators = 0, treasure = 0, keys = 0, potions = 0;
+    int runes = 0, skorne = 0;
+    int stat_peak = 0;   // largest attribute of any class (bar scale)
     std::array<ClassProgress, 16> classes{};
 };
+
+bool played(const ClassProgress &c) { return c.xp > 0 || c.plays > 0; }   // unplayed classes still read level 1
 
 // Exact arcade formula from src/game/player.c LevelXp (0x80021B48).
 int32_t level_xp(int32_t level) {
@@ -149,6 +156,13 @@ SaveProgress decode_save(const profile::Hero &hero) {
     if (!profile::valid_block(hero.block)) return p;
     p.valid = true;
     p.gold = int32_t(be32(hero.block, 0x04));
+    for (uint32_t bits = be32(hero.block, 0x08) & 0x1FFFu; bits; bits &= bits - 1) ++p.runes;
+    p.kills = std::max<int32_t>(0, int32_t(be32(hero.block, 0x18)));
+    p.generators = std::max<int32_t>(0, int32_t(be32(hero.block, 0x1C)));
+    p.treasure = std::max<int32_t>(0, int32_t(be32(hero.block, 0x20)));
+    p.keys = std::max<int32_t>(0, int32_t(be32(hero.block, 0x24)));
+    p.potions = std::max<int32_t>(0, int32_t(be32(hero.block, 0x28)));
+    p.skorne = std::max(0, be16(hero.block, 0x34));
     for (int i = 0; i < 16; ++i) {
         const size_t o = 0x40 + size_t(i) * 0x14;
         ClassProgress &c = p.classes[size_t(i)];
@@ -159,10 +173,11 @@ SaveProgress decode_save(const profile::Hero &hero) {
         c.stats[1] = std::max(0, be16(hero.block, o + 0x0E)); // Armor
         c.stats[2] = std::max(0, be16(hero.block, o + 0x10)); // Magic
         c.stats[3] = std::max(0, be16(hero.block, o + 0x12)); // Speed
-        if (c.level > 0 || c.xp > 0 || c.plays > 0) {
+        if (played(c)) {
             ++p.classes_played;
             p.highest_level = std::max(p.highest_level, std::max(c.level, 1));
         }
+        for (int v : c.stats) p.stat_peak = std::max(p.stat_peak, v);
     }
     return p;
 }
@@ -195,8 +210,15 @@ int style_of(SDL_JoystickID id) {
 // ---- Tall character portrait cache (async background decode, cached for process lifetime).
 // Source select art is 112x320 texels: column (128x256, x 0..111) + base (128x64, x 0..111).
 // Cropping x in [6, 106), y in [44, 304) removes the "PLAYER 1" header and outer frame edges,
-// leaving pure full-body portrait art at 100:260 aspect ratio -> 240 x 624 pixels.
-constexpr int kPortW = 240, kPortH = 624;
+// leaving the full-body portrait art: 100 x 260 texels. Portraits are kept at 4x (the HD pack's own scale).
+// The screen draws them only at whole multiples of 100 x 260 pixels, never cropped.
+constexpr int kArtW = 100, kArtH = 260;
+constexpr int kPortW = kArtW * 4, kPortH = kArtH * 4;
+// All 42 small portraits share ONE texture (2x cells) and the dossier has one more for the focused hero: the
+// presenter has 24 overlay texture slots in all, and a texture per hero used them up, after which a regrown
+// font atlas got no slot and every panel, fill and letter of the menu vanished, leaving only the portraits.
+constexpr int kThumbScale = 2, kAtlasCols = 14, kAtlasRows = 3;
+constexpr int kCellW = kArtW * kThumbScale, kCellH = kArtH * kThumbScale;
 constexpr float kCropX0 = 6.0f, kCropX1 = 106.0f;
 constexpr float kCropY0 = 44.0f, kCropY1 = 304.0f;
 
@@ -251,7 +273,7 @@ R::Image compose_portrait(const uint32_t *colm, int cw, int ch, const uint32_t *
 }
 
 struct PortraitSlot {
-    ImTextureData *tex = nullptr;
+    R::Image image;             // kPortW x kPortH, kept for the dossier
     bool ready = false;
     bool fallback_base = false; // code character with no HD art -> draw its base class portrait
     double loaded_at = 0.0;
@@ -266,6 +288,10 @@ struct DecodedPortrait {
 
 struct PortraitCache {
     std::array<PortraitSlot, 42> slots{};
+    ImTextureData *thumbs = nullptr;   // kAtlasCols x kAtlasRows cells of kCellW x kCellH
+    ImTextureData *big = nullptr;      // kPortW x kPortH: the focused hero
+    int big_slot = -1;
+    double big_at = 0.0;
     uint64_t started_revision = 0;
     std::atomic<uint64_t> active_revision{0};
     std::atomic<int> priority_slot{0};
@@ -279,24 +305,43 @@ PortraitCache &portrait_cache() {
     return c;
 }
 
-ImTextureData *make_portrait_texture() {
+ImTextureData *make_texture(int w, int h) {
     auto *t = IM_NEW(ImTextureData)();
-    t->Create(ImTextureFormat_RGBA32, kPortW, kPortH);
+    t->Create(ImTextureFormat_RGBA32, w, h);
     ImGui::RegisterUserTexture(t);
     return t;
 }
 
-void upload_portrait(ImTextureData *t, const R::Image &im) {
-    if (!t || im.w != kPortW || im.h != kPortH || im.rgba.size() < size_t(kPortW) * size_t(kPortH)) return;
-    for (int y = 0; y < kPortH; ++y)
-        std::memcpy(t->GetPixelsAt(0, y), &im.rgba[size_t(y) * size_t(kPortW)], size_t(kPortW) * 4);
-    if (t->Status == ImTextureStatus_OK) {
-        ImTextureRect r{0, 0, uint16_t(kPortW), uint16_t(kPortH)};
+// The whole picture changed. A texture the backend already has keeps its id (and its presenter slot).
+void touch_texture(ImTextureData *t) {
+    if (t->Status == ImTextureStatus_OK || t->Status == ImTextureStatus_WantUpdates) {
+        ImTextureRect r{0, 0, uint16_t(t->Width), uint16_t(t->Height)};
+        t->Updates.resize(0);
         t->Updates.push_back(r);
         t->UpdateRect = r;
         t->SetStatus(ImTextureStatus_WantUpdates);
     } else if (t->Status != ImTextureStatus_WantCreate) {
         t->SetStatus(ImTextureStatus_WantCreate);
+    }
+}
+
+bool texture_usable(const ImTextureData *t) { return t && t->GetTexID() != ImTextureID_Invalid; }
+
+// Exact 2:1 box reduction of a portrait into its atlas cell.
+void write_thumb(ImTextureData *atlas, int slot, const R::Image &im) {
+    if (!atlas || im.w != kPortW || im.h != kPortH || im.rgba.size() < size_t(kPortW) * size_t(kPortH)) return;
+    const int k = kPortW / kCellW, ox = (slot % kAtlasCols) * kCellW, oy = (slot / kAtlasCols) * kCellH;
+    for (int y = 0; y < kCellH; ++y) {
+        auto *dst = static_cast<uint32_t *>(atlas->GetPixelsAt(ox, oy + y));
+        for (int x = 0; x < kCellW; ++x) {
+            uint32_t r = 0, g = 0, b = 0;
+            for (int j = 0; j < k; ++j) {
+                const uint32_t *src = &im.rgba[size_t(y * k + j) * size_t(kPortW) + size_t(x * k)];
+                for (int i = 0; i < k; ++i) { r += src[i] & 0xFFu; g += (src[i] >> 8) & 0xFFu; b += (src[i] >> 16) & 0xFFu; }
+            }
+            const uint32_t n = uint32_t(k * k);
+            dst[x] = IM_COL32((r + n / 2) / n, (g + n / 2) / n, (b + n / 2) / n, 255);
+        }
     }
 }
 
@@ -312,7 +357,8 @@ void start_portrait_worker(uint64_t revision, const std::string &disk_image) {
         std::lock_guard lock(c.queue_mutex);
         c.ready_queue.clear();
     }
-    for (auto &s : c.slots) { s.ready = false; s.fallback_base = false; s.loaded_at = 0.0; }
+    for (auto &s : c.slots) { s.ready = false; s.fallback_base = false; s.loaded_at = 0.0; s.image = {}; }
+    c.big_slot = -1;
 
     c.worker = std::thread([revision, disk_image]() {
         auto &cache = portrait_cache();
@@ -404,16 +450,25 @@ void start_portrait_worker(uint64_t revision, const std::string &disk_image) {
     });
 }
 
-void pump_portraits(int priority_slot) {
+// The slot whose picture stands for this hero (a code character without art of its own shows its base class).
+int art_slot(const RosterEntry &e) {
+    const auto &cache = portrait_cache();
+    return cache.slots[size_t(e.slot)].fallback_base && e.category == Category::Secret ? e.class_id : e.slot;
+}
+
+void pump_portraits(const RosterEntry *focused) {
     if (!ImGui::GetCurrentContext()) return;
     auto &c = portrait_cache();
-    c.priority_slot.store(priority_slot, std::memory_order_relaxed);
+    c.priority_slot.store(focused ? focused->slot : 0, std::memory_order_relaxed);
     const uint64_t rev = textures::revision.load(std::memory_order_acquire);
     if (c.started_revision != rev) {
         start_portrait_worker(rev, pc_menu_host_info().disk_image);
     }
-    // Upload at most 2 decoded portraits per frame so scrolling stays locked at full refresh rate.
-    for (int n = 0; n < 2; ++n) {
+    if (!c.thumbs) c.thumbs = make_texture(kAtlasCols * kCellW, kAtlasRows * kCellH);
+    if (!c.big) c.big = make_texture(kPortW, kPortH);
+    // A few decoded portraits per frame; the atlas goes to the GPU once for all of them.
+    bool dirty = false;
+    for (int n = 0; n < 4; ++n) {
         DecodedPortrait item;
         {
             std::lock_guard lock(c.queue_mutex);
@@ -428,16 +483,104 @@ void pump_portraits(int priority_slot) {
             slot.ready = true;
             slot.loaded_at = ImGui::GetTime();
         } else if (!item.image.rgba.empty()) {
-            if (!slot.tex) slot.tex = make_portrait_texture();
-            upload_portrait(slot.tex, item.image);
+            write_thumb(c.thumbs, item.slot, item.image);
+            slot.image = std::move(item.image);
             slot.fallback_base = false;
             slot.ready = true;
             slot.loaded_at = ImGui::GetTime();
+            dirty = true;
+            if (c.big_slot == item.slot) c.big_slot = -1;
+        }
+    }
+    if (dirty) touch_texture(c.thumbs);
+
+    // The dossier portrait follows the focus.
+    const int want = focused ? art_slot(*focused) : -1;
+    if (want >= 0 && want != c.big_slot) {
+        const PortraitSlot &src = c.slots[size_t(want)];
+        if (src.ready && src.image.w == kPortW && src.image.h == kPortH) {
+            for (int y = 0; y < kPortH; ++y)
+                std::memcpy(c.big->GetPixelsAt(0, y), &src.image.rgba[size_t(y) * size_t(kPortW)], size_t(kPortW) * 4);
+            touch_texture(c.big);
+            c.big_slot = want;
+            c.big_at = ImGui::GetTime();
         }
     }
 }
 
 constexpr const char *kTabs[4] = {"All", "Heroes", "Alter Egos", "Secret"};
+constexpr ImU32 kAlterCol = IM_COL32(218, 152, 255, 255);
+constexpr ImU32 kSecretCol = IM_COL32(248, 200, 92, 255);
+constexpr ImU32 kShade = IM_COL32(9, 7, 8, 255);
+constexpr const char *kDash = "\xE2\x80\x94";
+
+std::string battle_time(double secs) {
+    const int64_t m = int64_t(secs / 60.0);
+    if (m <= 0) return secs >= 1.0 ? "< 1m" : kDash;
+    if (m < 60) return std::to_string(m) + "m";
+    return std::to_string(m / 60) + "h " + std::to_string(m % 60) + "m";
+}
+
+// The whole small portrait of a hero into [a, b] (a whole multiple of kArtW x kArtH pixels, on whole pixels).
+bool draw_thumb(ImDrawList *list, const RosterEntry &e, ImVec2 a, ImVec2 b, float bright, double now) {
+    const auto &cache = portrait_cache();
+    const int slot = art_slot(e);
+    const PortraitSlot &ps = cache.slots[size_t(slot)];
+    if (!ps.ready || ps.image.rgba.empty() || !texture_usable(cache.thumbs)) return false;
+    const float u = float(slot % kAtlasCols) / float(kAtlasCols), v = float(slot / kAtlasCols) / float(kAtlasRows);
+    const float fade_in = std::clamp(float((now - ps.loaded_at) / 0.25), 0.0f, 1.0f);
+    const int k = int(std::clamp(bright, 0.0f, 1.0f) * 255.0f);
+    list->AddImage(cache.thumbs->GetTexRef(), a, b, ImVec2(u, v), ImVec2(u + 1.0f / float(kAtlasCols), v + 1.0f / float(kAtlasRows)),
+                   IM_COL32(k, k, k, int(255.0f * fade_in)));
+    return true;
+}
+
+// The whole large portrait of the focused hero.
+bool draw_big(ImDrawList *list, const RosterEntry &e, ImVec2 a, ImVec2 b, float bright, float alpha, double now) {
+    const auto &cache = portrait_cache();
+    if (cache.big_slot != art_slot(e) || !texture_usable(cache.big)) return false;
+    const float fade_in = std::clamp(float((now - cache.big_at) / 0.18), 0.0f, 1.0f);
+    const int k = int(std::clamp(bright, 0.0f, 1.0f) * 255.0f);
+    list->AddImage(cache.big->GetTexRef(), a, b, ImVec2(0, 0), ImVec2(1, 1), IM_COL32(k, k, k, int(255.0f * fade_in * alpha)));
+    return true;
+}
+
+// A small framed label ("ALTER EGO"); returns its size. Measures only when list is null.
+ImVec2 chip(ImDrawList *list, const std::string &id, ImVec2 at, const std::string &label, ImU32 col, float s) {
+    const ImVec2 te = ui::text_size(label.c_str(), ui::Font::Semibold, ui::size::kSmall);
+    const ImVec2 b(at.x + te.x + std::round(12 * s), at.y + te.y + std::round(4 * s));
+    if (list) {
+        list->AddRectFilled(at, b, IM_COL32(10, 7, 12, 215), std::round(3 * s));
+        list->AddRect(at, b, with_alpha(col, 0.70f), std::round(3 * s), std::max(1.0f, s));
+    }
+    ui_layout::text(list, "body", id, ImVec2(at.x + std::round(6 * s), at.y + std::round(2 * s)), label, ui::Font::Semibold,
+                    ui::size::kSmall, col, te.x + 2);
+    return ImVec2(b.x - at.x, b.y - at.y);
+}
+
+void gold_bar(ImDrawList *list, ImVec2 a, ImVec2 b, float frac, ImU32 lo, ImU32 hi) {
+    const float h = b.y - a.y;
+    list->AddRectFilled(a, b, IM_COL32(26, 19, 18, 255), h * 0.5f);
+    if (frac > 0.0f) {
+        const float x1 = a.x + std::max(h, (b.x - a.x) * std::clamp(frac, 0.0f, 1.0f));
+        list->AddRectFilledMultiColor(a, ImVec2(x1, b.y), lo, hi, hi, lo);
+        list->AddRectFilled(a, ImVec2(x1, a.y + std::max(1.0f, h * 0.35f)), IM_COL32(255, 246, 214, 60));
+    }
+    list->AddRect(a, b, IM_COL32(92, 72, 50, 200), h * 0.5f, 1.0f);
+}
+
+float xp_fraction(const ClassProgress &cp, int lv) {
+    if (lv >= 99) return 1.0f;
+    const int32_t lo = level_xp(lv), hi = level_xp(lv + 1);
+    return hi > lo ? std::clamp(float(cp.xp - lo) / float(hi - lo), 0.0f, 1.0f) : 0.0f;
+}
+
+void corners(ImDrawList *list, ImVec2 a, ImVec2 b, float size, ImU32 col) {
+    theme::filigree(list, ImVec2(a.x + 2, a.y + 2), ImVec2(1, 1), size, col);
+    theme::filigree(list, ImVec2(b.x - 2, a.y + 2), ImVec2(-1, 1), size, col);
+    theme::filigree(list, ImVec2(a.x + 2, b.y - 2), ImVec2(1, -1), size, col);
+    theme::filigree(list, ImVec2(b.x - 2, b.y - 2), ImVec2(-1, -1), size, col);
+}
 
 }  // namespace
 
@@ -460,17 +603,19 @@ void HallOfHeroesScreen::set_tab(int next) {
     tab_ = wrapped;
     selected_ = 0;
     scroll_ = target_ = 0.0f;
-    snap_to_selected_ = true;
+    follow_selection_ = true;
+    selected_at_ = -1.0;
     play(UiSound::Move);
 }
 
-void HallOfHeroesScreen::step_selection(int delta) {
+void HallOfHeroesScreen::move_selection(int delta) {
     const int count = filtered_count();
     if (count <= 0) return;
     const int next = std::clamp(selected_ + delta, 0, count - 1);
+    follow_selection_ = true;
     if (next != selected_) {
         selected_ = next;
-        snap_to_selected_ = true;
+        selected_at_ = -1.0;
         play(UiSound::Move);
     }
 }
@@ -479,6 +624,7 @@ void HallOfHeroesScreen::cycle_save(int delta) {
     const auto saves = profile::heroes();
     if (saves.size() <= 1) return;
     save_index_ = (save_index_ + delta + int(saves.size())) % int(saves.size());
+    selected_at_ = -1.0;
     play(UiSound::Move);
 }
 
@@ -490,44 +636,26 @@ bool HallOfHeroesScreen::process_event(const SDL_Event &event) {
         switch (SDL_GamepadButton(event.gbutton.button)) {
         case SDL_GAMEPAD_BUTTON_EAST:
         case SDL_GAMEPAD_BUTTON_START:
-        case SDL_GAMEPAD_BUTTON_BACK:
-            play(UiSound::Back);
-            done_ = true;
-            break;
-        case SDL_GAMEPAD_BUTTON_DPAD_LEFT:
-            step_selection(-1);
-            break;
-        case SDL_GAMEPAD_BUTTON_DPAD_RIGHT:
-            step_selection(1);
-            break;
-        case SDL_GAMEPAD_BUTTON_DPAD_UP:
-            cycle_save(-1);
-            break;
-        case SDL_GAMEPAD_BUTTON_DPAD_DOWN:
-        case SDL_GAMEPAD_BUTTON_WEST:
-            cycle_save(1);
-            break;
-        case SDL_GAMEPAD_BUTTON_LEFT_SHOULDER:
-            set_tab(tab_ - 1);
-            break;
-        case SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER:
-            set_tab(tab_ + 1);
-            break;
-        default:
-            break;
+        case SDL_GAMEPAD_BUTTON_BACK: play(UiSound::Back); done_ = true; break;
+        case SDL_GAMEPAD_BUTTON_DPAD_LEFT: move_selection(-1); break;
+        case SDL_GAMEPAD_BUTTON_DPAD_RIGHT: move_selection(1); break;
+        case SDL_GAMEPAD_BUTTON_DPAD_UP: move_selection(-cols_); break;
+        case SDL_GAMEPAD_BUTTON_DPAD_DOWN: move_selection(cols_); break;
+        case SDL_GAMEPAD_BUTTON_WEST: cycle_save(1); break;
+        case SDL_GAMEPAD_BUTTON_LEFT_SHOULDER: set_tab(tab_ - 1); break;
+        case SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER: set_tab(tab_ + 1); break;
+        default: break;
         }
         return true;
     }
     case SDL_EVENT_GAMEPAD_AXIS_MOTION: {
-        if (event.gaxis.axis == SDL_GAMEPAD_AXIS_LEFTX || event.gaxis.axis == SDL_GAMEPAD_AXIS_RIGHTX) {
-            const float norm = std::clamp(float(event.gaxis.value) / 32767.0f, -1.0f, 1.0f);
-            if (event.gaxis.axis == SDL_GAMEPAD_AXIS_LEFTX) {
-                stick_x_ = norm;
-                if (std::fabs(norm) > 0.20f) {
-                    gamepad_last_ = true;
-                    pad_style_ = prompt_style_override() >= 0 ? prompt_style_override() : style_of(event.gaxis.which);
-                }
-            }
+        const float norm = std::clamp(float(event.gaxis.value) / 32767.0f, -1.0f, 1.0f);
+        if (event.gaxis.axis == SDL_GAMEPAD_AXIS_LEFTX) stick_x_ = norm;
+        else if (event.gaxis.axis == SDL_GAMEPAD_AXIS_LEFTY) stick_y_ = norm;
+        else return true;
+        if (std::fabs(norm) > 0.5f) {
+            gamepad_last_ = true;
+            pad_style_ = prompt_style_override() >= 0 ? prompt_style_override() : style_of(event.gaxis.which);
         }
         return true;
     }
@@ -535,59 +663,27 @@ bool HallOfHeroesScreen::process_event(const SDL_Event &event) {
         gamepad_last_ = false;
         switch (event.key.scancode) {
         case SDL_SCANCODE_ESCAPE:
-        case SDL_SCANCODE_BACKSPACE:
-            play(UiSound::Back);
-            done_ = true;
-            break;
-        case SDL_SCANCODE_LEFT:
-        case SDL_SCANCODE_A:
-            step_selection(-1);
-            break;
-        case SDL_SCANCODE_RIGHT:
-        case SDL_SCANCODE_D:
-            step_selection(1);
-            break;
-        case SDL_SCANCODE_UP:
-        case SDL_SCANCODE_W:
-            cycle_save(-1);
-            break;
-        case SDL_SCANCODE_DOWN:
-        case SDL_SCANCODE_S:
-            cycle_save(1);
-            break;
-        case SDL_SCANCODE_Q:
-            set_tab(tab_ - 1);
-            break;
-        case SDL_SCANCODE_E:
-        case SDL_SCANCODE_TAB:
-            set_tab(tab_ + 1);
-            break;
-        case SDL_SCANCODE_PAGEUP:
-            step_selection(-4);
-            break;
-        case SDL_SCANCODE_PAGEDOWN:
-            step_selection(4);
-            break;
-        case SDL_SCANCODE_HOME:
-            step_selection(-100);
-            break;
-        case SDL_SCANCODE_END:
-            step_selection(100);
-            break;
-        default:
-            break;
+        case SDL_SCANCODE_BACKSPACE: play(UiSound::Back); done_ = true; break;
+        case SDL_SCANCODE_LEFT: case SDL_SCANCODE_A: move_selection(-1); break;
+        case SDL_SCANCODE_RIGHT: case SDL_SCANCODE_D: move_selection(1); break;
+        case SDL_SCANCODE_UP: case SDL_SCANCODE_W: move_selection(-cols_); break;
+        case SDL_SCANCODE_DOWN: case SDL_SCANCODE_S: move_selection(cols_); break;
+        case SDL_SCANCODE_Q: set_tab(tab_ - 1); break;
+        case SDL_SCANCODE_E: case SDL_SCANCODE_TAB: set_tab(tab_ + 1); break;
+        case SDL_SCANCODE_F: cycle_save(1); break;
+        case SDL_SCANCODE_PAGEUP: move_selection(-cols_ * rows_visible_); break;
+        case SDL_SCANCODE_PAGEDOWN: move_selection(cols_ * rows_visible_); break;
+        case SDL_SCANCODE_HOME: move_selection(-1000); break;
+        case SDL_SCANCODE_END: move_selection(1000); break;
+        default: break;
         }
         return true;
     }
     case SDL_EVENT_MOUSE_WHEEL: {
         gamepad_last_ = false;
-        const float delta = (std::fabs(event.wheel.x) > std::fabs(event.wheel.y)) ? event.wheel.x : -event.wheel.y;
-        if (delta != 0.0f) {
-            snap_to_selected_ = false;
-            target_ = std::clamp(target_ + delta * step_px_ * 0.85f, 0.0f, max_scroll_);
-            const int nearest = step_px_ > 1.0f ? int(std::round(target_ / step_px_)) : 0;
-            const int count = filtered_count();
-            if (count > 0) selected_ = std::clamp(nearest, 0, count - 1);
+        if (event.wheel.y != 0.0f) {
+            follow_selection_ = false;
+            target_ = std::clamp(target_ - event.wheel.y * row_step_, 0.0f, max_scroll_);
         }
         return true;
     }
@@ -598,29 +694,7 @@ bool HallOfHeroesScreen::process_event(const SDL_Event &event) {
             done_ = true;
             return true;
         }
-        if (event.button.button == SDL_BUTTON_LEFT) {
-            dragging_ = true;
-            drag_last_x_ = event.button.x;
-        }
         return false; // let ImGui hover/click checks in draw() see left clicks on tabs/cards
-    }
-    case SDL_EVENT_MOUSE_BUTTON_UP: {
-        if (event.button.button == SDL_BUTTON_LEFT) dragging_ = false;
-        return false;
-    }
-    case SDL_EVENT_MOUSE_MOTION: {
-        if (dragging_) {
-            const float dx = event.motion.x - drag_last_x_;
-            drag_last_x_ = event.motion.x;
-            if (std::fabs(dx) > 0.5f) {
-                snap_to_selected_ = false;
-                target_ = std::clamp(target_ - dx, 0.0f, max_scroll_);
-                scroll_ = target_;
-                const int count = filtered_count();
-                if (count > 0 && step_px_ > 1.0f) selected_ = std::clamp(int(std::round(scroll_ / step_px_)), 0, count - 1);
-            }
-        }
-        return false;
     }
     case SDL_EVENT_GAMEPAD_BUTTON_UP:
     case SDL_EVENT_KEY_UP:
@@ -643,16 +717,18 @@ void HallOfHeroesScreen::draw(float ui_scale) {
     const float dt = std::min(ImGui::GetIO().DeltaTime, 0.05f);
     ui::begin_frame(dt);
     const auto &c = ui::palette();
+    const double now = ImGui::GetTime();
+    const float pulse = 0.86f + 0.14f * float(std::sin(now * 2.6));
 
     L::begin("hall_of_heroes", display);
     ImDrawList *bg = ImGui::GetBackgroundDrawList();
     ImDrawList *list = ImGui::GetForegroundDrawList();
-    L::backdrop(bg, display, 232);
+    L::backdrop(bg, display, 255);   // as the other full screens: the arcade picture must not read through
 
-    const L::Frame f = L::make_frame(display, s, 126, 42);
-    const ImRect head = L::column(f.header, 1280, s);
-    const ImRect body = f.body; // full safe width so large hero portraits fill the showcase!
-    const ImRect foot = L::column(f.footer, 1280, s);
+    const L::Frame f = L::make_frame(display, s, 112, 44);
+    const ImRect head = L::column(f.header, 1500, s);
+    const ImRect body = L::column(f.body, 1720, s);
+    const ImRect foot = L::column(f.footer, 1500, s);
     L::region("header", head);
     L::region("body", body);
     L::region("footer", foot);
@@ -666,35 +742,31 @@ void HallOfHeroesScreen::draw(float ui_scale) {
         save = decode_save(saves[size_t(save_index_)]);
     }
 
-    // ---- Header: title, active save summary, and category filter pill bar.
+    // ---- Header: title, active save summary and the category filter.
     {
         const ImVec2 e = L::heading(list, "header", "title", cx, head.Min.y, "Hall of Heroes", std::round(40 * s), head.GetWidth() * 0.72f);
-        float y = head.Min.y + e.y + std::round(6 * s);
-
+        float y = head.Min.y + e.y + std::round(4 * s);
         std::string sub;
         if (!saves.empty()) {
             sub = save.name;
             if (saves.size() > 1) sub = "<  " + sub + "  >";
             if (save.valid) {
-                sub += "   \xC2\xB7   " + thousands(save.gold) + " Gold   \xC2\xB7   " +
-                       std::to_string(save.classes_played) + " / 16 Classes   \xC2\xB7   Best Lv. " +
-                       std::to_string(std::max(save.highest_level, 1));
+                sub += "   \xC2\xB7   " + thousands(save.gold) + " Gold   \xC2\xB7   " + std::to_string(save.classes_played) +
+                       " of 16 Classes Played   \xC2\xB7   Best Level " + std::to_string(std::max(save.highest_level, 1));
             } else {
-                sub += "   \xC2\xB7   New Save (no level data yet)";
+                sub += "   \xC2\xB7   New hero, no battles yet";
             }
         } else {
-            sub = "No saved game yet   \xC2\xB7   Start a New Game to record hero progress";
+            sub = "No profile yet   \xC2\xB7   Start a New Profile to record hero progress";
         }
         const ImVec2 se = ui::text_size(sub.c_str(), ui::Font::Semibold, ui::size::kBody);
         const ImVec2 sub_pos(std::round(cx - std::min(se.x, head.GetWidth()) * 0.5f), y);
         L::text(list, "header", "save_summary", sub_pos, sub, ui::Font::Semibold, ui::size::kBody,
                 saves.empty() ? c.tertiary : c.secondary, head.GetWidth());
-        if (saves.size() > 1 && ImGui::IsMouseHoveringRect(sub_pos, ImVec2(sub_pos.x + se.x, sub_pos.y + se.y)) && ImGui::IsMouseClicked(0)) {
+        if (saves.size() > 1 && ImGui::IsMouseHoveringRect(sub_pos, ImVec2(sub_pos.x + se.x, sub_pos.y + se.y)) && ImGui::IsMouseClicked(0))
             cycle_save(1);
-        }
-        y += se.y + std::round(12 * s);
+        y += se.y + std::round(10 * s);
 
-        // Segmented category filter bar: All | Heroes | Alter Egos | Secret
         static constexpr int kTabCounts[4] = {42, 8, 8, 26};
         const float th = std::round(34 * s), pad = std::round(16 * s);
         std::string labels[4];
@@ -713,8 +785,8 @@ void HallOfHeroesScreen::draw(float ui_scale) {
             const ImRect r(ImVec2(tx, y + std::round(4 * s)), ImVec2(tx + widths[i], y + th - std::round(4 * s)));
             const bool on = tab_ == i;
             if (on) {
-                list->AddRectFilledMultiColor(r.Min, r.Max, ui::fade(c.accent, 0.34f), ui::fade(c.accent, 0.34f),
-                                              ui::fade(c.accent, 0.14f), ui::fade(c.accent, 0.14f));
+                // Rounded like its outline (a plain gradient rectangle showed square corners outside the pill).
+                list->AddRectFilled(r.Min, r.Max, ui::fade(c.accent, 0.24f), r.GetHeight() * 0.5f);
                 list->AddRect(r.Min, r.Max, c.accent, r.GetHeight() * 0.5f, std::max(1.0f, 1.2f * s));
             }
             const ImVec2 le = ui::text_size(labels[i].c_str(), ui::Font::Semibold, ui::size::kBody);
@@ -726,336 +798,390 @@ void HallOfHeroesScreen::draw(float ui_scale) {
         }
     }
 
-    // ---- Filtered character list & carousel geometry.
+    // ---- Body: the hero grid on the left, the focused hero's dossier on the right.
     const auto shown = filtered_roster(tab_);
     const int count = int(shown.size());
     selected_ = count > 0 ? std::clamp(selected_, 0, count - 1) : 0;
+    pump_portraits(count > 0 ? shown[size_t(selected_)] : nullptr);
+    if (selected_at_ < 0.0) selected_at_ = now;
 
-    // Pump async tall portrait loader, prioritizing the currently focused hero.
-    pump_portraits(count > 0 ? shown[size_t(selected_)]->slot : 0);
+    // Whole tall portraits at a whole multiple of their 100 x 260 texels, as many as the left side holds. Under each
+    // one a caption (name, and level when a second line still leaves the same number of rows).
+    ImFont *tfont = theme::title_font();
+    const float gap_mid = std::round(22 * s), halo = std::round(7 * s), lane = std::round(12 * s);
+    const float gap_x = std::round(9 * s), bw = std::max(2.0f, std::round(2 * s));
+    const float dos_w = std::round(std::clamp(body.GetWidth() * 0.37f, 360.0f * s, 540.0f * s));
+    const float name_px = std::round(14.5f * s);
+    const float name_h = std::ceil(tfont->CalcTextSizeA(name_px, FLT_MAX, 0, "Ag").y);
+    const float meta_h = std::ceil(ui::text_size("Ag", ui::Font::Semibold, ui::size::kSmall).y);
+    const float bar_h = std::max(2.0f, std::round(3 * s));
+    const float cap_name = std::round(4 * s) + name_h + std::round(5 * s);              // name only
+    const float cap_small = cap_name + bar_h + std::round(5 * s);                        // + progress bar
+    const float cap_full = cap_small + meta_h + std::round(1 * s);                       // + level line
+    const float avail_h = std::max(80.0f, body.GetHeight() - 2.0f * halo);
+    const float avail_w = std::max(80.0f, body.GetWidth() - dos_w - gap_mid - 2.0f * halo - lane);
+    const float min_gap = std::round(10 * s);
+    auto rows_for = [&](int n, float cap) { return int((avail_h + min_gap) / (float(kArtH * n) + 2.0f * bw + cap + min_gap)); };
+    auto cols_for = [&](int n) { return int((avail_w + gap_x) / (float(kArtW * n) + 2.0f * bw + gap_x)); };
+    int px = 6;   // pixels per portrait texel
+    while (px > 1 && (rows_for(px, cap_name) < 2 || cols_for(px) < 4)) --px;
+    const int rows = std::max(1, rows_for(px, cap_name));
+    const bool two_lines = rows_for(px, cap_full) >= rows, with_bar = two_lines || rows_for(px, cap_small) >= rows;
+    const float cap_h = two_lines ? cap_full : with_bar ? cap_small : cap_name;
+    const float art_w = float(kArtW * px), art_h = float(kArtH * px);
+    const float card_w = art_w + 2.0f * bw, card_h = art_h + 2.0f * bw + cap_h;
+    const int cols = std::clamp(cols_for(px), 1, 14);
+    // Spare height opens the rows a little; the rest comes off both panels so they share a top and a bottom.
+    const float gap = rows > 1 ? std::min(std::round(34 * s), std::floor((avail_h - card_h * float(rows)) / float(rows - 1))) : min_gap;
+    const float block_w = card_w * float(cols) + gap_x * float(cols - 1);
+    const float block_h = std::min(avail_h, card_h * float(rows) + gap * float(rows - 1));
+    const float used_w = block_w + 2.0f * halo + lane + gap_mid + dos_w;
+    const float left = std::round(body.Min.x + std::max(0.0f, body.GetWidth() - used_w) * 0.5f);
+    const float top = std::round(body.Min.y + (body.GetHeight() - block_h - 2.0f * halo) * 0.5f);
+    const ImRect grid(ImVec2(left, top), ImVec2(left + block_w + 2.0f * halo + lane, top + block_h + 2.0f * halo));
+    const ImRect inner(ImVec2(grid.Min.x + halo, grid.Min.y + halo), ImVec2(grid.Min.x + halo + block_w, grid.Max.y - halo));
+    // The dossier stands as tall as the grid when the grid nearly fills the body, else it takes the whole body.
+    const bool level = block_h >= avail_h * 0.90f;
+    const ImRect dos(ImVec2(grid.Max.x + gap_mid, level ? inner.Min.y : body.Min.y + halo),
+                     ImVec2(grid.Max.x + gap_mid + dos_w, level ? inner.Max.y : body.Max.y - halo));
+    cols_ = cols;
+    rows_visible_ = rows;
+    row_step_ = card_h + gap;
+    const int total_rows = count > 0 ? (count + cols - 1) / cols : 1;
+    max_scroll_ = std::max(0.0f, float(total_rows - rows) * row_step_);
 
-    const float body_h = std::max(160.0f, body.GetHeight());
-    const float track_reserve = std::round(24 * s);
-    const float top_pad = std::round(12 * s);
-    const float card_h = std::max(220.0f * s, body_h - top_pad - track_reserve);
-    const float card_w = std::round(std::clamp(card_h * 0.44f, 210.0f * s, 320.0f * s));
-    const float gap = std::round(22 * s);
-    step_px_ = card_w + gap;
-    max_scroll_ = count > 1 ? float(count - 1) * step_px_ : 0.0f;
-
-    // ---- Smooth left analog stick scrolling!
-    constexpr float kDeadzone = 0.20f;
-    if (std::fabs(stick_x_) > kDeadzone && count > 1) {
-        const float mag = (std::fabs(stick_x_) - kDeadzone) / (1.0f - kDeadzone);
-        // Quadratic curve: gentle push for slow browsing, full push for swift gliding across all 42 heroes.
-        const float speed = step_px_ * (1.8f + 7.2f * mag * mag);
-        const float dir = stick_x_ > 0.0f ? 1.0f : -1.0f;
-        snap_to_selected_ = false;
-        stick_active_ = true;
-        target_ = std::clamp(target_ + dir * speed * dt, 0.0f, max_scroll_);
-        scroll_ += (target_ - scroll_) * std::min(1.0f, dt * 18.0f);
-        const int nearest = std::clamp(int(std::round(scroll_ / step_px_)), 0, count - 1);
-        if (nearest != selected_) {
-            selected_ = nearest;
-            play(UiSound::Move);
+    // Left stick: one step at once, then a steady repeat while held.
+    {
+        int dir = 0;
+        if (std::fabs(stick_x_) > 0.5f && std::fabs(stick_x_) >= std::fabs(stick_y_)) dir = stick_x_ > 0 ? 1 : -1;
+        else if (std::fabs(stick_y_) > 0.5f) dir = stick_y_ > 0 ? cols : -cols;
+        if (dir != stick_dir_) {
+            stick_dir_ = dir;
+            stick_timer_ = 0.34f;
+            if (dir) move_selection(dir);
+        } else if (dir) {
+            stick_timer_ -= dt;
+            if (stick_timer_ <= 0.0f) { stick_timer_ = 0.11f; move_selection(dir); }
         }
-    } else {
-        if (stick_active_) {
-            // Stick returned to center: gently settle onto the nearest card.
-            stick_active_ = false;
-            selected_ = count > 0 ? std::clamp(int(std::round(target_ / step_px_)), 0, count - 1) : 0;
-            snap_to_selected_ = true;
-        }
-        if (snap_to_selected_) target_ = float(selected_) * step_px_;
-        target_ = std::clamp(target_, 0.0f, max_scroll_);
-        scroll_ += (target_ - scroll_) * std::min(1.0f, dt * 12.0f);
-        if (std::fabs(target_ - scroll_) < 0.35f) scroll_ = target_;
     }
+    if (selected_at_ < 0.0) selected_at_ = now;
 
-    // ---- Draw tall hero cards centered around `cx`.
-    const float card_top = std::round(body.Min.y + top_pad);
-    const ImRect clip_rect(ImVec2(body.Min.x, body.Min.y), ImVec2(body.Max.x, body.Max.y - track_reserve + std::round(4 * s)));
-    list->PushClipRect(clip_rect.Min, clip_rect.Max, true);
+    if (follow_selection_ && row_step_ > 1.0f) {
+        const int sel_row = selected_ / cols;
+        int first = int(std::round(target_ / row_step_));
+        if (sel_row < first) first = sel_row;
+        if (sel_row >= first + rows) first = sel_row - rows + 1;
+        target_ = float(first) * row_step_;
+    }
+    target_ = std::clamp(target_, 0.0f, max_scroll_);
+    scroll_ = std::clamp(scroll_, 0.0f, max_scroll_);
+    scroll_ += (target_ - scroll_) * std::min(1.0f, dt * 14.0f);
+    if (std::fabs(target_ - scroll_) < 0.5f) scroll_ = target_;
 
-    const auto &cache = portrait_cache();
-    const double now = ImGui::GetTime();
-    const float focus_pulse = 0.85f + 0.15f * float(std::sin(now * 2.8));
-
+    // ---- Hero cards.
+    list->PushClipRect(grid.Min, grid.Max, true);
+    const bool mouse_in_grid = ImGui::IsMouseHoveringRect(grid.Min, grid.Max);
     for (int i = 0; i < count; ++i) {
-        const float card_cx = cx + float(i) * step_px_ - scroll_;
-        const float dist_cards = std::fabs(card_cx - cx) / std::max(1.0f, step_px_);
-        if (card_cx + card_w * 0.55f < body.Min.x || card_cx - card_w * 0.55f > body.Max.x) continue;
-
+        const int row = i / cols, col = i % cols;
+        const float y = std::round(inner.Min.y + float(row) * row_step_ - scroll_);
+        if (y + card_h < grid.Min.y || y > grid.Max.y) continue;
+        const float x = std::round(inner.Min.x + float(col) * (card_w + gap_x));
+        const ImVec2 a(x, y), b(x + card_w, y + card_h);
         const RosterEntry &entry = *shown[size_t(i)];
         const R::ClassInfo &ci = R::class_info(entry.class_id);
         const ClassProgress &cp = save.classes[size_t(entry.class_id)];
-        const bool played = save.valid && (cp.level > 0 || cp.xp > 0 || cp.plays > 0);
-        const int shown_level = played ? std::max(cp.level, 1) : 1;
-        const bool focused = (i == selected_);
-        const float focus_k = std::clamp(1.0f - dist_cards * 0.75f, 0.0f, 1.0f);
+        const bool has = save.valid && played(cp);
+        const int lv = has ? std::max(cp.level, 1) : 1;
+        const bool focused = i == selected_;
+        const bool hovered = mouse_in_grid && ImGui::IsMouseHoveringRect(a, b);
+        const float r = std::round(3 * s);
+        const std::string id = std::to_string(i);
+        const ImU32 kind = entry.category == Category::Base ? rgb_col(ci.colour) : entry.category == Category::AlterEgo ? kAlterCol : kSecretCol;
 
-        // Focused card rises slightly and gets a subtle scale boost for a rich showcase feel.
-        const float lift = std::round(focus_k * 8.0f * s);
-        const float grow = std::round(focus_k * 6.0f * s);
-        const ImVec2 a(std::round(card_cx - card_w * 0.5f - grow * 0.5f), card_top - lift);
-        const ImVec2 b(std::round(card_cx + card_w * 0.5f + grow * 0.5f), card_top + card_h - lift * 0.35f);
-        const float cw = b.x - a.x, ch = b.y - a.y;
-        const float rounding = std::round(8 * s);
-        const ImU32 class_col = rgb_col(ci.colour, 1.0f);
-
-        // Warm outer halo behind the focused card.
-        if (focus_k > 0.05f) {
-            const float pad_g = std::round(6 * s);
-            list->AddRectFilled(ImVec2(a.x - pad_g, a.y - pad_g), ImVec2(b.x + pad_g, b.y + pad_g),
-                                ui::fade(c.accent, 0.14f * focus_k * focus_pulse), rounding + pad_g);
-        }
-
-        // Carved stone card panel.
-        theme::stone_panel(list, a, b, rounding, focused, focused ? 0.98f : 0.90f);
-
-        // ---- Portrait region (top ~62% of the card).
-        const float pad_in = std::round(10 * s);
-        const float info_h = std::round(std::clamp(ch * 0.36f, 156.0f * s, 214.0f * s));
-        const ImVec2 pa(a.x + pad_in, a.y + pad_in);
-        const ImVec2 pb(b.x - pad_in, b.y - info_h);
-        const float pw = pb.x - pa.x, ph = pb.y - pa.y;
-        const float pr = std::round(5 * s);
-
-        // Dark recessed portrait well with subtle class-colour atmospheric glow.
-        list->AddRectFilled(pa, pb, IM_COL32(10, 8, 12, 255), pr);
-        list->AddRectFilledMultiColor(pa, pb, rgb_col(ci.colour, 0.14f), rgb_col(ci.colour, 0.14f),
-                                      IM_COL32(8, 6, 10, 220), IM_COL32(8, 6, 10, 220));
-
-        // Resolve portrait texture (code characters fall back to their base class portrait if HD pack is off).
-        int tex_slot = entry.slot;
-        const PortraitSlot *ps = &cache.slots[size_t(tex_slot)];
-        if (ps->fallback_base && entry.category == Category::Secret) {
-            tex_slot = entry.class_id;
-            ps = &cache.slots[size_t(tex_slot)];
-        }
-        if (ps->ready && ps->tex && ps->tex->GetTexID() != ImTextureID_Invalid) {
-            const float fade_in = std::clamp(float((now - ps->loaded_at) / 0.22), 0.0f, 1.0f);
-            // Aspect-fill crop keeping the hero's head near the top (bias_y = 0.12).
-            const float src_aspect = float(kPortW) / float(kPortH);
-            const float dst_aspect = pw / std::max(1.0f, ph);
-            ImVec2 uv0(0.0f, 0.0f), uv1(1.0f, 1.0f);
-            if (dst_aspect > src_aspect) {
-                const float keep_v = src_aspect / dst_aspect;
-                const float spare = 1.0f - keep_v;
-                uv0.y = spare * 0.12f;
-                uv1.y = uv0.y + keep_v;
-            } else {
-                const float keep_u = dst_aspect / src_aspect;
-                const float spare = 1.0f - keep_u;
-                uv0.x = spare * 0.5f;
-                uv1.x = 1.0f - spare * 0.5f;
-            }
-            const float dim = focused ? 1.0f : 0.84f;
-            const int tint_v = int(255.0f * dim);
-            list->AddImageRounded(ps->tex->GetTexRef(), pa, pb, uv0, uv1,
-                                  IM_COL32(tint_v, tint_v, tint_v, int(255.0f * fade_in)), pr);
-        } else {
-            // Classy placeholder while decoding in the background.
-            const ImVec2 pc((pa.x + pb.x) * 0.5f, (pa.y + pb.y) * 0.5f);
-            theme::gem(list, pc, std::round(14 * s), rgb_col(ci.colour, 0.35f));
-        }
-
-        // Soft bottom vignette over the portrait so the transition into the score/XP card is seamless.
-        list->AddRectFilledMultiColor(ImVec2(pa.x, pb.y - ph * 0.26f), pb,
-                                      IM_COL32(14, 10, 12, 0), IM_COL32(14, 10, 12, 0),
-                                      IM_COL32(14, 10, 12, 235), IM_COL32(14, 10, 12, 235));
-        list->AddRect(pa, pb, focused ? ui::fade(c.accent, 0.65f) : IM_COL32(82, 68, 56, 170), pr, std::max(1.0f, s));
-
-        // Top-left category badge for Alter Egos and Secret Code Characters.
-        if (entry.category != Category::Base) {
-            const char *tag = entry.category == Category::AlterEgo ? "ALTER EGO" : "SECRET";
-            const ImU32 tag_col = entry.category == Category::AlterEgo ? IM_COL32(218, 152, 255, 255) : IM_COL32(248, 200, 92, 255);
-            const float tpx = std::round(11 * s);
-            const ImVec2 te = ui::text_size(tag, ui::Font::Semibold, tpx);
-            const ImVec2 ta(pa.x + std::round(7 * s), pa.y + std::round(7 * s));
-            const ImVec2 tb(ta.x + te.x + std::round(12 * s), ta.y + te.y + std::round(6 * s));
-            list->AddRectFilled(ta, tb, IM_COL32(10, 7, 12, 210), std::round(4 * s));
-            list->AddRect(ta, tb, with_alpha(tag_col, 0.65f), std::round(4 * s), std::max(1.0f, s));
-            L::text(list, "body", "tag:" + std::to_string(i), ImVec2(ta.x + std::round(6 * s), ta.y + std::round(3 * s)),
-                    tag, ui::Font::Semibold, tpx, tag_col, te.x + 2);
-        }
-
-        // Top-right Level badge over the portrait.
-        {
-            const std::string lv_str = (played && shown_level >= 99) ? "MAX" : ("LV " + std::to_string(shown_level));
-            const float lpx = std::round(12 * s);
-            const ImVec2 le = ui::text_size(lv_str.c_str(), ui::Font::Semibold, lpx);
-            const float bw = le.x + std::round(14 * s), bh = le.y + std::round(6 * s);
-            const ImVec2 lb(pb.x - std::round(7 * s), pa.y + std::round(7 * s) + bh);
-            const ImVec2 la(lb.x - bw, pa.y + std::round(7 * s));
-            list->AddRectFilled(la, lb, played ? IM_COL32(22, 16, 12, 225) : IM_COL32(12, 10, 12, 195), std::round(4 * s));
-            list->AddRect(la, lb, played ? c.accent : IM_COL32(100, 90, 82, 160), std::round(4 * s), std::max(1.0f, s));
-            L::text(list, "body", "lvbadge:" + std::to_string(i), ImVec2(la.x + std::round(7 * s), la.y + std::round(3 * s)),
-                    lv_str, ui::Font::Semibold, lpx, played ? c.accent : c.tertiary, le.x + 2);
-        }
-
-        // ---- Score / Experience Card underneath the portrait.
-        const float ix = a.x + std::round(14 * s);
-        const float iw = cw - std::round(28 * s);
-        float iy = pb.y + std::round(10 * s);
-
-        // Character name in FONT32 title lettering (gold gradient when focused).
-        const float name_px = std::round(22 * s);
-        ImFont *tfont = theme::title_font();
-        ImVec2 ne = tfont->CalcTextSizeA(name_px, FLT_MAX, 0, entry.name);
-        const float draw_name_w = std::min(ne.x, iw);
-        const ImVec2 nat(std::round(card_cx - draw_name_w * 0.5f), iy);
-        const int vtx_first = list->VtxBuffer.Size;
-        L::title(list, "body", "name:" + std::to_string(i), nat, entry.name, name_px,
-                 focused ? IM_COL32_WHITE : IM_COL32(232, 220, 198, 255), iw);
         if (focused) {
-            const int vtx_n = list->VtxBuffer.Size - vtx_first;
-            ImGui::ShadeVertsLinearColorGradientKeepAlpha(list, vtx_first + vtx_n / 2, list->VtxBuffer.Size,
-                                                          ImVec2(0, nat.y + ne.y * 0.2f), ImVec2(0, nat.y + ne.y * 0.95f),
-                                                          IM_COL32(255, 238, 190, 255), IM_COL32(226, 160, 62, 255));
+            list->AddRectFilled(ImVec2(a.x - halo, a.y - halo), ImVec2(b.x + halo, b.y + halo), ui::fade(c.accent, 0.10f * pulse), r + halo);
+            list->AddRectFilled(ImVec2(a.x - halo * 0.5f, a.y - halo * 0.5f), ImVec2(b.x + halo * 0.5f, b.y + halo * 0.5f),
+                                ui::fade(c.accent, 0.13f * pulse), r + halo * 0.5f);
         }
-        iy += std::min(ne.y, name_px * 1.15f) + std::round(3 * s);
+        theme::stone_panel(list, a, b, r, focused, focused ? 1.0f : 0.94f);
 
-        // Subtitle: focus + class / alter ego / secret code.
-        std::string sub_line;
-        if (entry.category == Category::Base) {
-            sub_line = std::string(focus_name(ci.focus)) + "  \xC2\xB7  Base Hero";
-        } else if (entry.category == Category::AlterEgo) {
-            sub_line = std::string(focus_name(ci.focus)) + "  \xC2\xB7  " + R::class_info(entry.class_id - 8).name + " Twin";
-        } else {
-            sub_line = std::string(entry.code) + "  \xC2\xB7  " + ci.name;
+        // The portrait: every texel a whole number of screen pixels, nothing cropped, nothing drawn over it.
+        const ImVec2 pa(a.x + bw, a.y + bw), pb(pa.x + art_w, pa.y + art_h);
+        list->AddRectFilled(pa, pb, IM_COL32(10, 8, 12, 255));
+        const float bright = focused ? 1.0f : hovered ? 0.94f : has ? 0.84f : 0.60f;
+        if (!draw_thumb(list, entry, pa, pb, bright, now)) {
+            list->AddRectFilledMultiColor(pa, pb, rgb_col(ci.colour, 0.20f), rgb_col(ci.colour, 0.20f), IM_COL32(8, 6, 10, 0), IM_COL32(8, 6, 10, 0));
+            theme::gem(list, ImVec2((pa.x + pb.x) * 0.5f, (pa.y + pb.y) * 0.45f), std::round(9 * s), rgb_col(ci.colour, 0.40f));
         }
-        const float sub_px = ui::size::kDetail;
-        const ImVec2 sue = ui::text_size(sub_line.c_str(), ui::Font::Regular, sub_px);
-        L::text(list, "body", "sub:" + std::to_string(i),
-                ImVec2(std::round(card_cx - std::min(sue.x, iw) * 0.5f), iy),
-                sub_line, ui::Font::Regular, sub_px, c.secondary, iw);
-        iy += sue.y + std::round(8 * s);
+        // A line in the colour of the hero's kind closes the picture.
+        list->AddRectFilled(ImVec2(pa.x, pb.y), ImVec2(pb.x, pb.y + std::max(1.0f, std::round(1.5f * s))), with_alpha(kind, focused ? 0.95f : has ? 0.70f : 0.40f));
 
-        // Thin gold rule separating identity from XP/stats.
-        theme::rule(list, ix, ix + iw, iy, focused ? ui::fade(c.accent, 0.72f) : ui::fade(c.separator, 0.75f));
-        iy += std::round(10 * s);
-
-        // Score / Experience + Level row.
-        const std::string lv_label = played ? ("Level " + std::to_string(shown_level)) : "Level 1";
-        const std::string xp_label = thousands(cp.xp) + " XP";
-        const float stat_px = ui::size::kBody;
-        const ImVec2 lve = ui::text_size(lv_label.c_str(), ui::Font::Semibold, stat_px);
-        const ImVec2 xpe = ui::text_size(xp_label.c_str(), ui::Font::Semibold, stat_px);
-        L::text(list, "body", "lv:" + std::to_string(i), ImVec2(ix, iy), lv_label,
-                ui::Font::Semibold, stat_px, played ? c.text : c.tertiary, iw * 0.45f);
-        L::text(list, "body", "xp:" + std::to_string(i), ImVec2(ix + iw - std::min(xpe.x, iw * 0.55f), iy), xp_label,
-                ui::Font::Semibold, stat_px, played ? c.accent : c.tertiary, iw * 0.55f);
-        iy += std::max(lve.y, xpe.y) + std::round(6 * s);
-
-        // XP progress bar toward next level.
-        const float bar_h = std::round(6 * s);
-        const ImVec2 ba(ix, iy), bb(ix + iw, iy + bar_h);
-        list->AddRectFilled(ba, bb, IM_COL32(28, 21, 20, 255), bar_h * 0.5f);
-        list->AddRect(ba, bb, IM_COL32(84, 66, 48, 190), bar_h * 0.5f, 1.0f);
-        float xp_frac = 0.0f;
-        if (played) {
-            if (shown_level >= 99) {
-                xp_frac = 1.0f;
-            } else {
-                const int32_t cur_floor = level_xp(shown_level);
-                const int32_t next_floor = level_xp(shown_level + 1);
-                if (next_floor > cur_floor)
-                    xp_frac = std::clamp(float(cp.xp - cur_floor) / float(next_floor - cur_floor), 0.0f, 1.0f);
-            }
+        // Caption.
+        const float cx0 = a.x + std::round(5 * s), cx1 = b.x - std::round(5 * s), cw = cx1 - cx0, mid = std::round((a.x + b.x) * 0.5f);
+        float ty = pb.y + std::round(4 * s);
+        const ImVec2 ne = tfont->CalcTextSizeA(name_px, FLT_MAX, 0, entry.name);
+        const float nscale = ne.x > cw ? cw / ne.x : 1.0f, nw = ne.x * nscale;
+        const ImVec2 nat(std::round(mid - nw * 0.5f), std::round(ty + (name_h - ne.y * nscale) * 0.5f));
+        const int v0 = list->VtxBuffer.Size;
+        L::title(list, "body", "name:" + id, nat, entry.name, name_px, focused ? IM_COL32_WHITE : has ? IM_COL32(236, 224, 202, 255) : IM_COL32(168, 158, 146, 255), cw);
+        if (focused)
+            ImGui::ShadeVertsLinearColorGradientKeepAlpha(list, v0 + (list->VtxBuffer.Size - v0) / 2, list->VtxBuffer.Size, ImVec2(0, nat.y),
+                                                          ImVec2(0, nat.y + ne.y * nscale), IM_COL32(255, 238, 190, 255), IM_COL32(226, 160, 62, 255));
+        ty += name_h;
+        if (two_lines) {
+            const std::string meta = has ? "Level " + std::to_string(lv) : std::string("Unplayed");
+            const ImVec2 me = ui::text_size(meta.c_str(), ui::Font::Semibold, ui::size::kSmall);
+            L::text(list, "body", "meta:" + id, ImVec2(std::round(mid - std::min(me.x, cw) * 0.5f), ty + std::round(1 * s)), meta,
+                    ui::Font::Semibold, ui::size::kSmall, has ? (focused ? c.accent : ui::fade(c.accent, 0.85f)) : c.tertiary, cw);
+            ty += meta_h + std::round(1 * s);
         }
-        if (xp_frac > 0.0f) {
-            const float fill_w = std::max(bar_h, iw * xp_frac);
-            list->AddRectFilledMultiColor(ba, ImVec2(ba.x + fill_w, bb.y),
-                                          IM_COL32(176, 110, 40, 255), IM_COL32(252, 208, 98, 255),
-                                          IM_COL32(252, 208, 98, 255), IM_COL32(176, 110, 40, 255));
-        }
-        iy = bb.y + std::round(10 * s);
+        ty += std::round(4 * s);
+        if (with_bar) gold_bar(list, ImVec2(cx0, ty), ImVec2(cx1, ty + bar_h), has ? xp_fraction(cp, lv) : 0.0f, IM_COL32(176, 110, 40, 255), IM_COL32(252, 208, 98, 255));
 
-        // Bottom strip: 4 compact stat columns (STR / ARM / MAG / SPD) if played, else a quiet unplayed note.
-        if (played) {
-            static constexpr const char *kStatAbbr[4] = {"STR", "ARM", "MAG", "SPD"};
-            const float col_w = iw * 0.25f;
-            const float lbl_px = std::round(10.5f * s);
-            const float val_px = std::round(13.0f * s);
-            for (int k = 0; k < 4; ++k) {
-                const float x0 = ix + float(k) * col_w;
-                const float xmid = x0 + col_w * 0.5f;
-                const ImVec2 ke = ui::text_size(kStatAbbr[k], ui::Font::Regular, lbl_px);
-                L::text(list, "body", "sk:" + std::to_string(i) + ":" + std::to_string(k),
-                        ImVec2(std::round(xmid - ke.x * 0.5f), iy), kStatAbbr[k],
-                        ui::Font::Regular, lbl_px, c.tertiary, col_w);
-                const std::string vs = std::to_string(cp.stats[size_t(k)]);
-                const ImVec2 ve = ui::text_size(vs.c_str(), ui::Font::Semibold, val_px);
-                L::text(list, "body", "sv:" + std::to_string(i) + ":" + std::to_string(k),
-                        ImVec2(std::round(xmid - ve.x * 0.5f), iy + ke.y + std::round(1 * s)), vs,
-                        ui::Font::Semibold, val_px, k == ci.focus ? c.accent : c.text, col_w);
-            }
-        } else {
-            const char *note = save.valid ? "Not yet played in this save" : "No save data yet";
-            const ImVec2 nte = ui::text_size(note, ui::Font::Regular, ui::size::kDetail);
-            L::text(list, "body", "unplayed:" + std::to_string(i),
-                    ImVec2(std::round(card_cx - std::min(nte.x, iw) * 0.5f), iy + std::round(4 * s)),
-                    note, ui::Font::Regular, ui::size::kDetail, c.tertiary, iw);
-        }
-
-        // Focused card border + gold filigree corners.
         if (focused) {
-            list->AddRect(a, b, ui::fade(c.accent, 0.88f * focus_pulse), rounding, std::max(1.5f, 1.8f * s));
-            const float fl = std::round(14 * s);
-            const ImU32 fc = ui::fade(c.accent, 0.92f);
-            theme::filigree(list, ImVec2(a.x + 2, a.y + 2), ImVec2(1, 1), fl, fc);
-            theme::filigree(list, ImVec2(b.x - 2, a.y + 2), ImVec2(-1, 1), fl, fc);
-            theme::filigree(list, ImVec2(a.x + 2, b.y - 2), ImVec2(1, -1), fl, fc);
-            theme::filigree(list, ImVec2(b.x - 2, b.y - 2), ImVec2(-1, -1), fl, fc);
+            list->AddRect(a, b, ui::fade(c.accent, 0.92f * pulse), r, std::max(1.5f, 2.0f * s));
+            corners(list, a, b, std::round(9 * s), ui::fade(c.accent, 0.95f));
         } else {
-            list->AddRect(a, b, with_alpha(class_col, 0.28f), rounding, std::max(1.0f, s));
+            list->AddRect(a, b, hovered ? ui::fade(c.accent, 0.50f) : with_alpha(kind, 0.26f), r, std::max(1.0f, s));
         }
-
-        // Clicking any card smoothly centers it into focus.
-        if (ImGui::IsMouseHoveringRect(a, b) && ImGui::IsMouseClicked(0)) {
-            if (selected_ != i) {
-                selected_ = i;
-                snap_to_selected_ = true;
-                play(UiSound::Move);
-            }
+        if (hovered && ImGui::IsMouseClicked(0) && selected_ != i) {
+            selected_ = i;
+            selected_at_ = now;
+            follow_selection_ = true;
+            play(UiSound::Move);
         }
     }
     list->PopClipRect();
 
-    // ---- Soft side fades at left & right edges of the carousel.
-    const float fade_w = std::round(std::min(72.0f * s, body.GetWidth() * 0.08f));
-    if (scroll_ > 1.0f) {
-        list->AddRectFilledMultiColor(clip_rect.Min, ImVec2(clip_rect.Min.x + fade_w, clip_rect.Max.y),
-                                      IM_COL32(7, 5, 6, 230), IM_COL32(7, 5, 6, 0),
-                                      IM_COL32(7, 5, 6, 0), IM_COL32(7, 5, 6, 230));
-    }
-    if (max_scroll_ - scroll_ > 1.0f) {
-        list->AddRectFilledMultiColor(ImVec2(clip_rect.Max.x - fade_w, clip_rect.Min.y), clip_rect.Max,
-                                      IM_COL32(7, 5, 6, 0), IM_COL32(7, 5, 6, 230),
-                                      IM_COL32(7, 5, 6, 230), IM_COL32(7, 5, 6, 0));
+    // Edges: rows above / below fade into the backdrop; a slim scroll rail on the right.
+    const float fade_h = std::round(22 * s);
+    if (scroll_ > 1.0f)
+        list->AddRectFilledMultiColor(grid.Min, ImVec2(grid.Max.x, grid.Min.y + fade_h), with_alpha(kShade, 0.95f),
+                                      with_alpha(kShade, 0.95f), with_alpha(kShade, 0.0f), with_alpha(kShade, 0.0f));
+    if (max_scroll_ - scroll_ > 1.0f)
+        list->AddRectFilledMultiColor(ImVec2(grid.Min.x, grid.Max.y - fade_h), grid.Max, with_alpha(kShade, 0.0f),
+                                      with_alpha(kShade, 0.0f), with_alpha(kShade, 0.95f), with_alpha(kShade, 0.95f));
+    if (max_scroll_ > 0.0f) {
+        const float rx = std::round(grid.Max.x - lane * 0.5f), rw = std::max(2.0f, std::round(3 * s));
+        const ImVec2 ta(rx - rw * 0.5f, inner.Min.y), tb(rx + rw * 0.5f, inner.Max.y);
+        list->AddRectFilled(ta, tb, IM_COL32(40, 30, 26, 220), rw);
+        const float len = tb.y - ta.y, thumb = std::max(std::round(28 * s), len * float(rows) / float(total_rows));
+        const float ty = ta.y + (len - thumb) * std::clamp(scroll_ / max_scroll_, 0.0f, 1.0f);
+        list->AddRectFilled(ImVec2(ta.x, ty), ImVec2(tb.x, ty + thumb), c.accent, rw);
     }
 
-    // ---- Horizontal scroll track & counter under the carousel.
+    // ---- Dossier of the focused hero.
     if (count > 0) {
-        const float ty = body.Max.y - std::round(12 * s);
-        const float track_w = std::min(body.GetWidth() * 0.45f, std::round(420 * s));
-        const float track_h = std::round(4 * s);
-        const ImVec2 ta(std::round(cx - track_w * 0.5f), ty), tb(ta.x + track_w, ty + track_h);
-        list->AddRectFilled(ta, tb, IM_COL32(34, 26, 24, 220), track_h * 0.5f);
-        if (max_scroll_ > 0.0f) {
-            const float thumb_w = std::max(std::round(36 * s), track_w / float(count) * 2.5f);
-            const float frac = std::clamp(scroll_ / max_scroll_, 0.0f, 1.0f);
-            const float tx0 = ta.x + (track_w - thumb_w) * frac;
-            list->AddRectFilled(ImVec2(tx0, ta.y), ImVec2(tx0 + thumb_w, tb.y), c.accent, track_h * 0.5f);
+        const RosterEntry &entry = *shown[size_t(selected_)];
+        const R::ClassInfo &ci = R::class_info(entry.class_id);
+        const ClassProgress &cp = save.classes[size_t(entry.class_id)];
+        const bool has = save.valid && played(cp);
+        const int lv = has ? std::max(cp.level, 1) : 1;
+        const auto record = save.valid ? achievements::tracker().hero_record(save.name, entry.class_id) : achievements::HeroRecord{};
+        const float t = std::clamp(float((now - selected_at_) / 0.22), 0.0f, 1.0f), ease = 1.0f - (1.0f - t) * (1.0f - t);
+        const float r = std::round(8 * s), pad = std::round(16 * s);
+        const ImU32 fc = ui::fade(c.accent, 0.80f);
+
+        theme::stone_panel(list, dos.Min, dos.Max, r, true, 0.97f);
+        list->AddRect(dos.Min, dos.Max, ui::fade(c.accent, 0.40f), r, std::max(1.0f, s));
+        corners(list, dos.Min, dos.Max, std::round(16 * s), fc);
+        const ImRect ca(ImVec2(dos.Min.x + pad, dos.Min.y + pad), ImVec2(dos.Max.x - pad, dos.Max.y - pad));
+
+        // Legacy strip (whole-hero totals from the passport) along the foot of the dossier.
+        const float small_h = ui::text_size("Ag", ui::Font::Semibold, ui::size::kSmall).y;
+        const float lead_h = ui::text_size("Ag", ui::Font::Semibold, ui::size::kLead).y;
+        const float legacy_h = std::round(small_h * 2.0f + lead_h + 18 * s);
+        const ImRect legacy(ImVec2(ca.Min.x, ca.Max.y - legacy_h), ca.Max);
+        {
+            list->AddRectFilled(legacy.Min, legacy.Max, IM_COL32(12, 9, 10, 200), std::round(5 * s));
+            list->AddRect(legacy.Min, legacy.Max, ui::fade(c.separator, 0.8f), std::round(5 * s), std::max(1.0f, s));
+            const std::string cap = save.valid ? "LEGACY OF " + save.name : std::string("LEGACY");
+            L::text(list, "body", "legacy:title", ImVec2(legacy.Min.x + std::round(10 * s), legacy.Min.y + std::round(5 * s)), cap,
+                    ui::Font::Semibold, ui::size::kSmall, c.accent, legacy.GetWidth() * 0.6f);
+            const char *hint = "all classes";
+            const ImVec2 he = ui::text_size(hint, ui::Font::Regular, ui::size::kSmall);
+            L::text(list, "body", "legacy:hint", ImVec2(legacy.Max.x - std::round(10 * s) - std::min(he.x, legacy.GetWidth() * 0.38f),
+                    legacy.Min.y + std::round(5 * s)), hint, ui::Font::Regular, ui::size::kSmall, c.tertiary, legacy.GetWidth() * 0.38f);
+            struct Cell { std::string value; const char *label; };
+            const bool v = save.valid;
+            const bool boss = v && save.skorne > 0;
+            const Cell cells[5] = {
+                {v ? thousands(save.kills) : kDash, "Foes Slain"},
+                {v ? thousands(save.generators) : kDash, "Generators"},
+                {v ? thousands(save.treasure) : kDash, "Treasure"},
+                {v ? thousands(boss ? save.skorne : save.potions) : kDash, boss ? "Skorne Slain" : "Potions"},
+                {v ? std::to_string(save.runes) + " / 13" : kDash, "Runestones"},
+            };
+            const float cw = (legacy.GetWidth() - std::round(8 * s)) / 5.0f;
+            const float vy = legacy.Min.y + std::round(9 * s) + small_h;
+            for (int k = 0; k < 5; ++k) {
+                const float mx = legacy.Min.x + std::round(4 * s) + cw * (float(k) + 0.5f);
+                const ImVec2 ve = ui::text_size(cells[k].value.c_str(), ui::Font::Semibold, ui::size::kLead);
+                L::text(list, "body", "legacy:v" + std::to_string(k), ImVec2(std::round(mx - std::min(ve.x, cw) * 0.5f), vy), cells[k].value,
+                        ui::Font::Semibold, ui::size::kLead, v ? c.text : c.tertiary, cw);
+                const ImVec2 le = ui::text_size(cells[k].label, ui::Font::Regular, ui::size::kSmall);
+                L::text(list, "body", "legacy:l" + std::to_string(k), ImVec2(std::round(mx - std::min(le.x, cw - 4) * 0.5f), vy + ve.y),
+                        cells[k].label, ui::Font::Regular, ui::size::kSmall, c.tertiary, cw - 4);
+                if (k > 0) {
+                    const float sx = std::round(mx - cw * 0.5f);
+                    list->AddLine(ImVec2(sx, vy + std::round(2 * s)), ImVec2(sx, legacy.Max.y - std::round(7 * s)), ui::fade(c.separator, 0.7f));
+                }
+            }
         }
-        const std::string counter = std::to_string(selected_ + 1) + " / " + std::to_string(count);
-        const ImVec2 ce = ui::text_size(counter.c_str(), ui::Font::Semibold, ui::size::kDetail);
-        L::text(list, "body", "counter", ImVec2(tb.x + std::round(12 * s), ty + track_h * 0.5f - ce.y * 0.5f),
-                counter, ui::Font::Semibold, ui::size::kDetail, c.secondary, ce.x + 2);
+
+        // Portrait column: the whole portrait at a whole multiple of its texels, framed.
+        const ImRect upper(ca.Min, ImVec2(ca.Max.x, legacy.Min.y - std::round(12 * s)));
+        const float fr = std::max(2.0f, std::round(3 * s));
+        const int big_px = std::clamp(std::min(int((upper.GetHeight() - 2.0f * fr) / float(kArtH)), int((upper.GetWidth() * 0.45f - 2.0f * fr) / float(kArtW))), 1, 8);
+        const float pw = float(kArtW * big_px), ph = float(kArtH * big_px);
+        const ImVec2 fa(upper.Min.x, upper.Min.y), fb(fa.x + pw + 2.0f * fr, fa.y + ph + 2.0f * fr);
+        const ImVec2 pa(fa.x + fr, fa.y + fr), pb(pa.x + pw, pa.y + ph);
+        list->AddRectFilled(fa, fb, IM_COL32(10, 8, 12, 255), std::round(3 * s));
+        if (!draw_big(list, entry, pa, pb, has ? 1.0f : 0.82f, 0.35f + 0.65f * ease, now)) {
+            list->AddRectFilledMultiColor(pa, pb, rgb_col(ci.colour, 0.26f), rgb_col(ci.colour, 0.26f), IM_COL32(8, 6, 10, 0), IM_COL32(8, 6, 10, 0));
+            draw_thumb(list, entry, pa, pb, has ? 1.0f : 0.82f, now);   // until the large picture is in
+        }
+        list->AddRect(fa, fb, ui::fade(c.accent, 0.70f), std::round(3 * s), std::max(1.0f, 1.4f * s));
+        corners(list, fa, fb, std::round(11 * s), fc);
+
+        // Information column, laid out once to measure and once to draw (the description and row spacing give way
+        // on short screens so nothing is ever cut).
+        const float x0 = std::round(fb.x + std::round(18 * s) + (1.0f - ease) * 14.0f * s);
+        const float iw = upper.Max.x - x0;
+        const float k_alpha = 0.25f + 0.75f * ease;
+        auto col = [&](ImU32 v) { return with_alpha(v, k_alpha); };
+        auto info = [&](ImDrawList *dl, bool with_desc, float row_h) -> float {
+            float y = upper.Min.y;
+            // Category (+ code) chips, and the position in the list.
+            const char *cat = entry.category == Category::Base ? "BASE HERO" : entry.category == Category::AlterEgo ? "ALTER EGO" : "SECRET CHARACTER";
+            const ImU32 cat_col = entry.category == Category::Base ? rgb_col(ci.colour) : entry.category == Category::AlterEgo ? kAlterCol : kSecretCol;
+            const ImVec2 ce = chip(dl, "dossier:cat", ImVec2(x0, y), cat, col(cat_col), s);
+            if (entry.category == Category::Secret)
+                chip(dl, "dossier:code", ImVec2(x0 + ce.x + std::round(6 * s), y), entry.code, col(c.secondary), s);
+            const std::string pos = std::to_string(selected_ + 1) + " / " + std::to_string(count);
+            const ImVec2 pe = ui::text_size(pos.c_str(), ui::Font::Semibold, ui::size::kSmall);
+            L::text(dl, "body", "dossier:pos", ImVec2(upper.Max.x - pe.x, y + std::round(2 * s)), pos, ui::Font::Semibold, ui::size::kSmall,
+                    c.tertiary, pe.x + 2);
+            y += ce.y + std::round(8 * s);
+
+            // Name in the title lettering with a gold gradient.
+            const float npx = std::round(36 * s);
+            ImVec2 ne = tfont->CalcTextSizeA(npx, FLT_MAX, 0, entry.name);
+            if (ne.x > iw) ne = ImVec2(iw, ne.y * iw / ne.x);
+            const int v0 = dl ? dl->VtxBuffer.Size : 0;
+            L::title(dl, "body", "dossier:name", ImVec2(x0, y), entry.name, npx, col(IM_COL32_WHITE), iw);
+            if (dl)
+                ImGui::ShadeVertsLinearColorGradientKeepAlpha(dl, v0 + (dl->VtxBuffer.Size - v0) / 2, dl->VtxBuffer.Size, ImVec2(0, y + ne.y * 0.15f),
+                                                              ImVec2(0, y + ne.y), IM_COL32(255, 238, 190, 255), IM_COL32(222, 152, 58, 255));
+            y += ne.y + std::round(2 * s);
+            std::string sub;
+            if (entry.category == Category::Base) sub = std::string(focus_name(ci.focus)) + " Hero";
+            else if (entry.category == Category::AlterEgo) sub = std::string(focus_name(ci.focus)) + "  \xC2\xB7  Alter ego of the " + R::class_info(entry.class_id - 8).name;
+            else sub = std::string("Fights as the ") + ci.name + "  \xC2\xB7  " + focus_name(ci.focus);
+            y += L::text(dl, "body", "dossier:sub", ImVec2(x0, y), sub, ui::Font::Semibold, ui::size::kBody, col(c.secondary), iw).y;
+            if (with_desc && ci.description && *ci.description) {
+                y += std::round(6 * s);
+                const ImVec2 de = ui::text_size(ci.description, ui::Font::Regular, ui::size::kDetail, iw);
+                if (dl) {
+                    ui::push_font(ui::Font::Regular, ui::size::kDetail);
+                    dl->AddText(ImGui::GetFont(), ImGui::GetFontSize(), ImVec2(x0, y), col(c.tertiary), ci.description, nullptr, iw);
+                    ui::pop_font();
+                }
+                L::item("body", "dossier:desc", ImRect(ImVec2(x0, y), ImVec2(x0 + std::min(de.x, iw), y + de.y)));
+                y += de.y;
+            }
+            y += std::round(10 * s);
+            if (dl) theme::rule(dl, x0, x0 + iw, y, ui::fade(c.accent, 0.6f * k_alpha));
+            y += std::round(10 * s);
+
+            // Experience.
+            const std::string xp = thousands(cp.xp) + " XP";
+            const ImVec2 xe = ui::text_size(xp.c_str(), ui::Font::Semibold, ui::size::kLead);
+            const std::string lvl = !has ? std::string("Unplayed") : lv >= 99 ? std::string("Level 99  \xC2\xB7  MAX") : "Level " + std::to_string(lv);
+            L::text(dl, "body", "dossier:lv", ImVec2(x0, y), lvl, ui::Font::Semibold, ui::size::kLead, col(has ? c.text : c.tertiary),
+                    iw - xe.x - std::round(8 * s));
+            L::text(dl, "body", "dossier:xp", ImVec2(x0 + iw - xe.x, y), xp, ui::Font::Semibold, ui::size::kLead, col(has ? c.accent : c.tertiary), iw * 0.6f);
+            y += xe.y + std::round(5 * s);
+            std::string next;
+            if (!has) next = save.valid ? "Not yet played in this save" : "No save data yet";
+            else if (lv >= 99) next = "Maximum level reached";
+            else next = thousands(std::max<int32_t>(0, level_xp(lv + 1) - cp.xp)) + " XP to Level " + std::to_string(lv + 1);
+            if (dl) gold_bar(dl, ImVec2(x0, y), ImVec2(x0 + iw, y + std::round(7 * s)), has ? xp_fraction(cp, lv) * ease : 0.0f,
+                             IM_COL32(170, 104, 36, 255), IM_COL32(255, 214, 104, 255));
+            y += std::round(11 * s);
+            y += L::text(dl, "body", "dossier:next", ImVec2(x0, y), next, ui::Font::Regular, ui::size::kSmall, col(c.secondary), iw).y;
+            y += std::round(12 * s);
+
+            // Attributes.
+            L::text(dl, "body", "dossier:attr", ImVec2(x0, y), "ATTRIBUTES", ui::Font::Semibold, ui::size::kSmall, col(c.tertiary), iw);
+            y += small_h + std::round(4 * s);
+            const float peak = float(std::max(save.stat_peak, 400));
+            const float lab_w = std::round(iw * 0.34f), val_w = std::round(44 * s);
+            for (int k = 0; k < 4; ++k) {
+                const bool fk = k == ci.focus;
+                const std::string val = has ? std::to_string(cp.stats[size_t(k)]) : std::string(kDash);
+                const ImVec2 ve = ui::text_size(val.c_str(), ui::Font::Semibold, ui::size::kDetail);
+                const float ty = y + std::round((row_h - ve.y) * 0.5f);
+                L::text(dl, "body", "dossier:sl" + std::to_string(k), ImVec2(x0, ty), focus_name(k), ui::Font::Semibold, ui::size::kDetail,
+                        col(fk ? c.accent : c.secondary), lab_w);
+                L::text(dl, "body", "dossier:sv" + std::to_string(k), ImVec2(x0 + iw - std::min(ve.x, val_w), ty), val, ui::Font::Semibold,
+                        ui::size::kDetail, col(fk ? c.accent : c.text), val_w);
+                if (dl) {
+                    const float by = std::round(y + row_h * 0.5f - 3 * s);
+                    gold_bar(dl, ImVec2(x0 + lab_w, by), ImVec2(x0 + iw - val_w - std::round(8 * s), by + std::round(5 * s)),
+                             has ? float(cp.stats[size_t(k)]) / peak * ease : 0.0f,
+                             fk ? IM_COL32(170, 104, 36, 255) : rgb_col(ci.colour, 0.55f),
+                             fk ? IM_COL32(255, 214, 104, 255) : rgb_col(ci.colour, 0.95f));
+                }
+                y += row_h;
+            }
+            y += std::round(10 * s);
+
+            // Battle record of this hero with this class (kept by this PC).
+            L::text(dl, "body", "dossier:rec", ImVec2(x0, y), "BATTLE RECORD", ui::Font::Semibold, ui::size::kSmall, col(c.tertiary), iw * 0.5f);
+            const std::string note = entry.category == Category::Secret ? std::string("shared with the ") + ci.name : std::string("this class");
+            const ImVec2 noe = ui::text_size(note.c_str(), ui::Font::Regular, ui::size::kSmall);
+            L::text(dl, "body", "dossier:recnote", ImVec2(x0 + iw - std::min(noe.x, iw * 0.5f), y), note, ui::Font::Regular, ui::size::kSmall,
+                    col(c.tertiary), iw * 0.5f);
+            y += small_h + std::round(4 * s);
+            const bool rec = record.any();
+            auto num = [&](uint64_t v) { return rec ? thousands(int64_t(v)) : std::string(kDash); };
+            const std::pair<const char *, std::string> lines[6] = {
+                {"Games Played", has ? thousands(cp.plays) : std::string(kDash)},
+                {"Enemies Slain", num(record.kills)},
+                {"Generators Destroyed", num(record.generators)},
+                {"Treasure Found", num(record.treasure)},
+                {"Levels Cleared", num(record.levels)},
+                {"Time in Battle", rec ? battle_time(record.seconds) : std::string(kDash)},
+            };
+            for (int k = 0; k < 6; ++k) {
+                const ImVec2 ve = ui::text_size(lines[k].second.c_str(), ui::Font::Semibold, ui::size::kDetail);
+                const float ty = y + std::round((row_h - ve.y) * 0.5f);
+                if (dl && (k & 1) == 0)
+                    dl->AddRectFilled(ImVec2(x0 - std::round(4 * s), y), ImVec2(x0 + iw, y + row_h), IM_COL32(255, 230, 190, 10), std::round(3 * s));
+                L::text(dl, "body", "dossier:rl" + std::to_string(k), ImVec2(x0, ty), lines[k].first, ui::Font::Regular, ui::size::kDetail,
+                        col(c.secondary), iw - std::min(ve.x, iw * 0.45f) - std::round(10 * s));
+                const bool live = k == 0 ? has : rec;
+                L::text(dl, "body", "dossier:rv" + std::to_string(k), ImVec2(x0 + iw - std::min(ve.x, iw * 0.45f), ty), lines[k].second,
+                        ui::Font::Semibold, ui::size::kDetail, col(live ? c.text : c.tertiary), iw * 0.45f);
+                y += row_h;
+            }
+            return y;
+        };
+        bool with_desc = true;
+        float row_h = std::round(24 * s);
+        for (int attempt = 0; attempt < 6; ++attempt) {
+            const size_t mark = L::mark();
+            const float end = info(nullptr, with_desc, row_h);
+            L::truncate(mark);
+            if (end <= upper.Max.y) break;
+            if (with_desc) with_desc = false;
+            else row_h = std::max(std::round(16 * s), row_h - std::round(2 * s));
+        }
+        info(list, with_desc, row_h);
     }
 
-    // ---- Footer: centered prompts for the active input device.
+    // ---- Footer: prompts for the active input device.
     L::Device dev = L::current_device();
     if (dev != L::Device::Keyboard) {
         const int st = prompt_style_override() >= 0 ? prompt_style_override() : pad_style_;
@@ -1066,13 +1192,10 @@ void HallOfHeroesScreen::draw(float ui_scale) {
         {theme::Prompt::PagePrev, int(theme::Prompt::PageNext), "Q", "E", "Filter"},
         {theme::Prompt::Back, -1, "Esc", nullptr, "Back"},
     };
-    if (saves.size() > 1) {
-        prompts.insert(prompts.begin(), {theme::Prompt::Alternate, -1, "Up", "Down", "Switch Save"});
-    }
-    const float ph = std::round(24 * s);
-    const float used = L::prompts(nullptr, ImVec2(), ph, foot.GetWidth(), prompts, dev);
-    L::prompts(list, ImVec2(std::round(cx - used * 0.5f), foot.Min.y + std::round((foot.GetHeight() - ph) * 0.5f)),
-               ph, foot.GetWidth(), prompts, dev);
+    if (saves.size() > 1) prompts.insert(prompts.begin(), {theme::Prompt::Alternate, -1, "F", nullptr, "Switch Hero"});
+    const float fph = std::round(24 * s);
+    const float used = L::prompts(nullptr, ImVec2(), fph, foot.GetWidth(), prompts, dev);
+    L::prompts(list, ImVec2(std::round(cx - used * 0.5f), foot.Min.y + std::round((foot.GetHeight() - fph) * 0.5f)), fph, foot.GetWidth(), prompts, dev);
     L::end();
 }
 

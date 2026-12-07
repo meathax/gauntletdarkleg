@@ -84,10 +84,19 @@ RWTexture2D<float4> col_out : register(u1);
 SamplerState lin : register(s0);
 
 // Shutter-scaled vector in render pixels: dead zone, then a soft limit towards max_len.
+float prep_len(float2 mv) {
+    float l2 = dot(mv, mv) * (shutter * shutter);
+    if (l2 < dead * dead) return 0.0;
+    float l = sqrt(l2);
+    float knee = 0.5 * max_len;
+    float k = (l <= knee) ? l : knee + (max_len - knee) * (1.0 - exp(-(l - knee) / max(max_len - knee, 1e-3)));
+    return k * saturate((l - dead) / dead);    // ramp in over one dead zone
+}
 float2 prep(float2 mv) {
     float2 v = mv * shutter;
-    float l = length(v);
-    if (l < dead) return float2(0, 0);
+    float l2 = dot(v, v);
+    if (l2 < dead * dead) return float2(0, 0);
+    float l = sqrt(l2);
     float knee = 0.5 * max_len;
     float k = (l <= knee) ? l : knee + (max_len - knee) * (1.0 - exp(-(l - knee) / max(max_len - knee, 1e-3)));
     k *= saturate((l - dead) / dead);          // ramp in over one dead zone
@@ -101,11 +110,12 @@ groupshared float g_l[256];
 void CSTile(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV_GroupIndex) {
     uint2 base = gid.xy * tile;
     float2 best = float2(0, 0); float bl = 0;
+    // prep() is monotonically non-decreasing in |mv|, so find the raw longest vector first and call prep() once per tile.
     for (uint y = tid.y; y < tile; y += 16)
         for (uint x = tid.x; x < tile; x += 16) {
             uint2 p = base + uint2(x, y);
             if (p.x >= render_size.x || p.y >= render_size.y) continue;
-            float2 v = prep(mv_tex.Load(int3(p, 0)));
+            float2 v = mv_tex.Load(int3(p, 0));
             float l = dot(v, v);
             if (l > bl) { bl = l; best = v; }
         }
@@ -115,7 +125,7 @@ void CSTile(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV_G
         if (gi < s && g_l[gi + s] > g_l[gi]) { g_l[gi] = g_l[gi + s]; g_v[gi] = g_v[gi + s]; }
         GroupMemoryBarrierWithGroupSync();
     }
-    if (gi == 0) tile_out[gid.xy] = g_v[0];
+    if (gi == 0) tile_out[gid.xy] = prep(g_v[0]);
 }
 
 [numthreads(8, 8, 1)]
@@ -151,32 +161,32 @@ void CSBlur(uint3 id : SV_DispatchThreadID) {
     float2 vn = tile_tex.Load(int3(ri / int(tile), 0));
     float vnl = length(vn);
     if (vnl < dead) { col_out[id.xy] = c0; return; }
-    float2 vx = prep(mv_tex.Load(int3(ri, 0)));
-    float lvx = length(vx);
+    float lvx = prep_len(mv_tex.Load(int3(ri, 0)));
     float zx = lin_z(depth_tex.Load(int3(ri, 0)));
     float j = ign(float2(id.xy), frame) - 0.5;
     float w0 = float(taps) / (2.0 * max(lvx, 1.0));
-    float4 sum = c0 * w0;
+    float3 sum = c0.rgb * w0;
     float wsum = w0;
-    float2 inv = 1.0 / float2(render_size);
+    float2 out_scale = float2(out_size) / float2(render_size);
+    float inv_taps = 1.0 / float(taps);
     for (uint i = 0; i < taps; ++i) {
-        float t = (float(i) + 0.5 + j) / float(taps) - 0.5;     // -0.5 .. 0.5 of the neighbourhood vector
+        float t = (float(i) + 0.5 + j) * inv_taps - 0.5;        // -0.5 .. 0.5 of the neighbourhood vector
         float2 yp = rp + vn * t;
         int2 yi = clamp(int2(yp), int2(0, 0), int2(render_size) - 1);
         float d = abs(t) * vnl;
-        float2 vy = prep(mv_tex.Load(int3(yi, 0)));
-        float lvy = length(vy);
+        float lvy = prep_len(mv_tex.Load(int3(yi, 0)));
         float zy = lin_z(depth_tex.Load(int3(yi, 0)));
         float ext = max(0.08 * min(zx, zy), 0.1);
         float f = soft_z(zy, zx, ext);      // y in front of x: its blur covers x
         float b = soft_z(zx, zy, ext);      // x in front of y: x's own blur covers y
         float a = f * cone(d, lvy) + b * cone(d, lvx) + cylinder(d, lvy) * cylinder(d, lvx) * 2.0;
+        if (a <= 1e-6) continue;
         // point sample at output size: a bilinear tap at a foreground edge would mix the two surfaces' colours
-        float4 cy = col_tex.Load(int3(clamp(int2(yp * float2(out_size) * inv), int2(0, 0), int2(out_size) - 1), 0));
+        float3 cy = col_tex.Load(int3(clamp(int2(yp * out_scale), int2(0, 0), int2(out_size) - 1), 0)).rgb;
         sum += cy * a;
         wsum += a;
     }
-    col_out[id.xy] = float4(sum.rgb / max(wsum, 1e-4), c0.a);
+    col_out[id.xy] = float4(sum / max(wsum, 1e-4), c0.a);
 }
 )hlsl";
 
@@ -227,7 +237,6 @@ public:
         const uint32_t tile = std::clamp<uint32_t>(static_cast<uint32_t>(std::ceil(shape.maxLength * f.renderH)), 8u, 64u);
         const uint32_t tx = (f.renderW + tile - 1) / tile, ty = (f.renderH + tile - 1) / tile;
         if (!ensure(f.outW, f.outH, tx, ty)) return nullptr;
-        constexpr D3D12_RESOURCE_STATES kRead = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
         constexpr D3D12_RESOURCE_STATES kNp = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
         constexpr D3D12_RESOURCE_STATES kUav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
 
@@ -284,24 +293,23 @@ public:
         cmd->SetPipelineState(pso_[0]);
         set(0, 4);
         cmd->Dispatch(tx, ty, 1);
-        D3D12_RESOURCE_BARRIER b1[2] = {mb_detail::uavBarrier(tiles_[0]), mb_detail::transition(tiles_[0], kUav, kNp)};
-        cmd->ResourceBarrier(2, b1);
+        D3D12_RESOURCE_BARRIER b1 = mb_detail::transition(tiles_[0], kUav, kNp);
+        cmd->ResourceBarrier(1, &b1);
 
         cmd->SetPipelineState(pso_[1]);
         set(6, 10);
         cmd->Dispatch((tx + 7) / 8, (ty + 7) / 8, 1);
-        D3D12_RESOURCE_BARRIER b2[3] = {mb_detail::uavBarrier(tiles_[1]), mb_detail::transition(tiles_[1], kUav, kNp),
+        D3D12_RESOURCE_BARRIER b2[2] = {mb_detail::transition(tiles_[1], kUav, kNp),
                                         mb_detail::transition(out_, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, kUav)};
-        cmd->ResourceBarrier(3, b2);
+        cmd->ResourceBarrier(2, b2);
 
         cmd->SetPipelineState(pso_[2]);
         set(12, 16);
         cmd->Dispatch((f.outW + 7) / 8, (f.outH + 7) / 8, 1);
-        D3D12_RESOURCE_BARRIER b3[4] = {mb_detail::uavBarrier(out_), mb_detail::transition(out_, kUav, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
+        D3D12_RESOURCE_BARRIER b3[3] = {mb_detail::transition(out_, kUav, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
                                         mb_detail::transition(tiles_[0], kNp, kUav), mb_detail::transition(tiles_[1], kNp, kUav)};
-        cmd->ResourceBarrier(4, b3);
+        cmd->ResourceBarrier(3, b3);
         ++applied_;
-        (void)kRead;
         return out_;
     }
 

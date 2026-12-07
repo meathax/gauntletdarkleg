@@ -45,6 +45,10 @@ def textures():
             yield key(i), atlas.crop((x, y, x + WIDTH, y + HEIGHT)).convert("RGBA")
     yield key(TITLE_COUNT), status_plaque()
     yield from difficulties()
+    messages = ART.parents[1] / "hud_custom" / "stage_messages"
+    for image in sorted(messages.glob("*.webp")):
+        with Image.open(image) as banner:
+            yield image.stem, banner.convert("RGBA")
     yield from stamps()
 
 

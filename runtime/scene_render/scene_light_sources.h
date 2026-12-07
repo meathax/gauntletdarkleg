@@ -34,6 +34,7 @@
 
 #include "scene/scene_geometry.h"
 #include "gpu/rt/rt_lighting.h"
+#include "scene_wind.h"
 
 #include <algorithm>
 #include <array>
@@ -110,8 +111,9 @@ struct LightTune {
     float hero_energy = 0.25f;    // hero light energy at level 1 (level 2: x 1.8): set so it never flattens the baked pools around the hero
     float hero_tint = 0.38f;      // how far the warm white leans to the class colour
     float hero_follow = 0.09f;    // follow time constant, seconds
-    float flame_amp = 0.15f;      // intensity swing of a torch
-    float flame_move = 0.035f;    // wander of the source, x range
+    float flame_amp = 0.22f;      // intensity swing of a torch
+    float flame_move = 0.052f;    // wander & wind-lean of the source, x range
+    float flame_temp = 0.24f;     // colour-temperature shift (dips deepen amber/red, flares brighten golden)
     float budget_ms = 1.0f;       // light-map reading per frame in the game
 };
 
@@ -127,7 +129,7 @@ inline void tune_from_env(LightTune& t) {
         {"energy", &LightTune::energy}, {"sat", &LightTune::sat}, {"min_sat", &LightTune::min_sat}, {"merge", &LightTune::merge}, {"attach", &LightTune::attach}, {"attached", &LightTune::attached},
         {"view_far", &LightTune::view_far}, {"share", &LightTune::share},
         {"hero_range", &LightTune::hero_range}, {"hero_lift", &LightTune::hero_lift}, {"hero_energy", &LightTune::hero_energy}, {"hero_tint", &LightTune::hero_tint},
-        {"hero_follow", &LightTune::hero_follow}, {"flame_amp", &LightTune::flame_amp}, {"flame_move", &LightTune::flame_move},
+        {"hero_follow", &LightTune::hero_follow}, {"flame_amp", &LightTune::flame_amp}, {"flame_move", &LightTune::flame_move}, {"flame_temp", &LightTune::flame_temp},
         {"budget_ms", &LightTune::budget_ms}, {"lamp_wide", &LightTune::lamp_wide}, {"lamp_range", &LightTune::lamp_range}};
     std::string_view s(e);
     while (!s.empty()) {
@@ -596,22 +598,52 @@ public:
             baked_lights(v, p, limit, live_count, tag, ident, dt);
         }
 
-        // ---- living flames: torch-class lights breathe and wander
+        // ---- living flames: torch-class lights breathe, shift colour temperature, and lean with wind gusts
         if (flames_) {
+            const SceneWind& wind = scene_wind();
+            const float wind_mag = std::min(wind.speed, 3.0f) * 0.42f;
             for (unsigned i = 0; i < p.light_count; ++i) {
-                if (!(tag[i] & 2)) continue;
+                const bool is_torch = (tag[i] & 2) != 0;
+                const bool is_warm_lamp = !is_torch && (tag[i] & 1) != 0 && p.lights[i].color_intensity[0] > p.lights[i].color_intensity[2] * 1.15f;
+                if (!is_torch && !is_warm_lamp) continue;
                 gdl::rt::DynamicLight& l = p.lights[i];
                 const uint32_t id = ident[i];
                 const float t0 = clock_ + hash01(id) * 64.0f;
-                // a slow breath, a faster lick and a rare gust: 2.1, 5.3 and 0.6 knots per second
-                const float n = 0.55f * vnoise(t0 * 2.1f, id) + 0.30f * vnoise(t0 * 5.3f, id ^ 0x51ED27u) + 0.15f * vnoise(t0 * 0.6f, id ^ 0xA53C9u);
-                l.color_intensity[3] *= 1.0f + tune_.flame_amp * (0.85f + 0.5f * hash01(id ^ 0x77u)) * n;
-                const float r = tune_.flame_move * l.position_range[3];
-                const float world_step[3] = {r * vnoise(t0 * 1.7f, id ^ 0x1111u), r * vnoise(t0 * 2.3f, id ^ 0x2222u), r * vnoise(t0 * 1.9f, id ^ 0x3333u)};
-                float view_step[3];
-                mat_rotate(v.view_matrix, world_step, view_step);
-                for (int a = 0; a < 3; ++a) l.position_range[a] += view_step[a];
-                ++frame_flames_;
+                float world_pos[3];
+                mat_xform(v.cam_matrix, l.position_range, world_pos);
+                const float gust = scene_wind_gust(clock_, world_pos[0], world_pos[2]);
+                if (is_torch) {
+                    // slow breath, faster lick, and a low draft swell; gusts whip the flame harder
+                    const float gust_boost = 0.85f + 0.55f * gust;
+                    const float n = 0.52f * vnoise(t0 * 2.1f, id) + 0.33f * vnoise(t0 * 5.6f, id ^ 0x51ED27u) + 0.15f * vnoise(t0 * 0.65f, id ^ 0xA53C9u);
+                    const float var = (0.85f + 0.45f * hash01(id ^ 0x77u)) * gust_boost * n;
+                    l.color_intensity[3] *= std::max(0.45f, 1.0f + tune_.flame_amp * var);
+                    // blackbody colour-temperature shift: dips deepen into rich ember orange-red, flares brighten golden
+                    const float temp = std::clamp(tune_.flame_temp * var, -0.35f, 0.35f);
+                    l.color_intensity[0] = std::max(0.01f, l.color_intensity[0] * (1.0f + 0.06f * temp));
+                    l.color_intensity[1] = std::max(0.01f, l.color_intensity[1] * (1.0f + 0.45f * temp));
+                    l.color_intensity[2] = std::max(0.01f, l.color_intensity[2] * (1.0f + 0.90f * temp));
+                    // position wander + downwind lean so RT shadows and volumetric fog sway organically across stone walls
+                    const float r = tune_.flame_move * l.position_range[3];
+                    const float lean = r * (0.40f + 0.95f * gust) * wind_mag;
+                    const float world_step[3] = {
+                        r * vnoise(t0 * 1.8f, id ^ 0x1111u) * gust_boost + wind.dir[0] * lean,
+                        r * (0.85f * vnoise(t0 * 2.4f, id ^ 0x2222u) - 0.15f * gust * wind_mag),
+                        r * vnoise(t0 * 2.0f, id ^ 0x3333u) * gust_boost + wind.dir[1] * lean};
+                    float view_step[3];
+                    mat_rotate(v.view_matrix, world_step, view_step);
+                    for (int a = 0; a < 3; ++a) l.position_range[a] += view_step[a];
+                    ++frame_flames_;
+                } else {
+                    // hanging lantern / warm brazier: gentle slow pendulum sway in drafts, subtle breath
+                    const float sway = std::sin(t0 * 1.15f + hash01(id ^ 0x4444u) * 6.2831f) * (0.35f + 0.65f * gust);
+                    const float r = tune_.flame_move * 0.38f * l.position_range[3];
+                    const float world_step[3] = {wind.dir[0] * r * sway, 0.0f, wind.dir[1] * r * sway};
+                    float view_step[3];
+                    mat_rotate(v.view_matrix, world_step, view_step);
+                    for (int a = 0; a < 3; ++a) l.position_range[a] += view_step[a];
+                    l.color_intensity[3] *= 1.0f + 0.045f * vnoise(t0 * 1.2f, id ^ 0x9999u);
+                }
             }
         }
         if (debug_ && (frame_ <= 2 || frame_ % 120 == 0))

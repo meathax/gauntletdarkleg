@@ -77,6 +77,9 @@ bool LauncherClient::connect(const std::string &version) {
     std::strcpy(addr.sun_path, session);
     if (::connect(fd, reinterpret_cast<sockaddr *>(&addr), sizeof addr) != 0) { ::close(fd); return false; }
     fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK);
+#ifdef SO_NOSIGPIPE
+    { const int on = 1; setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof on); }   // macOS has no MSG_NOSIGNAL
+#endif
     fd_ = fd;
 #endif
     connected_ = true;
@@ -99,10 +102,11 @@ bool LauncherClient::send_line(const std::string &json) {
     }
 #else
     size_t sent = 0;
+    int stalls = 0;   // a launcher that stops reading must not hang the game thread: give up after about 0.25 s
     while (sent < line.size()) {
         const ssize_t n = ::send(fd_, line.data() + sent, line.size() - sent, MSG_NOSIGNAL);
         if (n > 0) { sent += size_t(n); continue; }
-        if (n < 0 && (errno == EAGAIN || errno == EINTR)) { usleep(1000); continue; }
+        if (n < 0 && (errno == EAGAIN || errno == EINTR) && ++stalls < 250) { usleep(1000); continue; }
         close();
         return false;
     }

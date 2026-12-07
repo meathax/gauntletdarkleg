@@ -17,6 +17,8 @@
 namespace gdl::scene {
 
 inline constexpr uint32_t kNoTexture = 0xFFFFFFFFu;
+inline constexpr uint32_t kLimbCapFleshTex = 0xFFFFFFFBu; // procedural raw-meat cross-section on severed flesh limbs
+inline constexpr uint32_t kLimbCapIchorTex = 0xFFFFFFFAu; // procedural toxic ichor cross-section on severed slime/bug limbs
 
 enum MeshNote : uint32_t {
     kNoteEmpty = 1u << 0,            // 0 vertices and 0 triangles

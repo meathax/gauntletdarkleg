@@ -27,9 +27,14 @@ constexpr int32_t kBehind=3;              // frames behind the newest request ke
 // The scene renderer drew a frame this recently: it shows the HD movie frames itself (import/movie_frames.h).
 bool renderer_draws(){return movies::now_ms()-movies::renderer_heartbeat_ms.load(std::memory_order_relaxed)<300;}
 std::atomic<MovieOverlay*> g_overlay{nullptr};
+std::atomic<int> g_hd_calls_in_flight{0}; // renderer-thread calls inside the trampoline: ~MovieOverlay waits for them
 bool hd_frame_trampoline(const char *name,int32_t frame,movies::HdFrame &out){
-    MovieOverlay *o=g_overlay.load(std::memory_order_acquire);
-    return o&&o->hd_frame(name,frame,out);
+    // seq_cst on the counter and on g_overlay: a call that loads the overlay is counted before the destructor's wait sees zero.
+    g_hd_calls_in_flight.fetch_add(1);
+    MovieOverlay *o=g_overlay.load();
+    const bool served=o&&o->hd_frame(name,frame,out);
+    g_hd_calls_in_flight.fetch_sub(1);
+    return served;
 }
 }
 MovieOverlay::MovieOverlay(){
@@ -44,7 +49,8 @@ MovieOverlay::MovieOverlay(){
 }
 MovieOverlay::~MovieOverlay(){
     movies::hd_frame_hook.store(nullptr,std::memory_order_release);
-    g_overlay.store(nullptr,std::memory_order_release);
+    g_overlay.store(nullptr);
+    while(g_hd_calls_in_flight.load()>0)std::this_thread::yield(); // a render-thread hd_frame() may still be running on this object
     {std::lock_guard l(mutex_);stop_=true;}
     cv_.notify_all();
     if(thread_.joinable())thread_.join();
@@ -226,7 +232,7 @@ void MovieOverlay::draw(bool integer_scaling){
         tex_name_=s.name;tex_frame_=found->frame;
     }
     l.unlock();
-    if(!texture_||tex_name_!=s.name){showing_.clear();return;}
+    if(!texture_||tex_name_!=s.name){l.lock();showing_.clear();return;}
     // The picture's 4:3 rectangle in display pixels (integer multiples of 512 x 384 when integer scaling is on).
     const ImGuiViewport *vp=ImGui::GetMainViewport();
     const ImVec2 scale=ImGui::GetIO().DisplayFramebufferScale;
@@ -267,14 +273,14 @@ void MovieOverlay::draw(bool integer_scaling){
         for(const auto &c:cut){span(x,c.first);x=std::max(x,int(c.second));}
         span(x,512);
     }
-    showing_=tex_name_+" "+std::to_string(tex_frame_);
+    {std::lock_guard g(mutex_);showing_=tex_name_+" "+std::to_string(tex_frame_);} // hd_frame (render thread) writes it too
     ++draws_;
     if(tex_frame_<s.frame){++behind_draws_;max_behind_=std::max(max_behind_,s.frame-tex_frame_);}
 }
 void MovieOverlay::shutdown_imgui(){
     if(texture_&&registered_){ImGui::UnregisterUserTexture(texture_.get());registered_=false;}
 }
-std::string MovieOverlay::showing() const {return showing_;}
+std::string MovieOverlay::showing() const {std::lock_guard l(mutex_);return showing_;}
 std::string MovieOverlay::capture_due(){
     if(captures_dir_.empty())return {};
     std::lock_guard l(mutex_);

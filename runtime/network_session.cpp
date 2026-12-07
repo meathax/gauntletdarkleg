@@ -70,7 +70,11 @@ bool NetworkSession::submit_local(std::uint64_t input_tick,const PadState& pad,s
         const PlayerInputFrame frame{tick,local_player_,pad};
         if(role_==SessionRole::Host) {
             if(!host_inputs_.submit(frame,error))return false;
-        } else outbound_.push_back({encode_input(frame),true});
+        } else {
+            outbound_.push_back({encode_input(frame),true});
+            sent_local_.push_back(frame);
+            if(sent_local_.size()>64)sent_local_.pop_front();
+        }
     }
     last_local_target_=target;
     return true;
@@ -99,6 +103,9 @@ bool NetworkSession::receive_input(unsigned sender_player,const std::vector<std:
         error="network peer tried to submit another player's input";
         return false;
     }
+    // Redundant copies (loss recovery) repeat recent inputs: one for a tick already
+    // produced is simply late.
+    if(frame->tick<next_host_tick_){error.clear();return true;}
     // An honest guest never runs more than its input delay (<= kMaxInputDelayTicks)
     // ahead of the host. Far-future ticks would fill the retained window and evict the
     // entry for next_host_tick_, which already holds the host's own input and is never
@@ -120,6 +127,7 @@ bool NetworkSession::receive_host_tick(const std::vector<std::uint8_t>& bytes,st
         error="malformed authoritative tick packet";
         return false;
     }
+    if(decoded->tick<next_take_tick_){error.clear();return true;} // a redundant copy of a consumed tick
     auto it=std::lower_bound(authoritative_.begin(),authoritative_.end(),decoded->tick,
         [](const InputPacket& packet,std::uint64_t tick){return packet.tick<tick;});
     if(it!=authoritative_.end()&&it->tick==decoded->tick) {
@@ -134,14 +142,16 @@ bool NetworkSession::receive_host_tick(const std::vector<std::uint8_t>& bytes,st
     InputPacket packet=*decoded;
     for(unsigned player=0;player<kPlayers;++player)
         if(!(packet.active_players&(1u<<player)))packet.pads[player]={};
-    active_players_=packet.active_players;
+    if(it==authoritative_.end())active_players_=packet.active_players; // copies may arrive out of order
     authoritative_.insert(it,packet);
     error.clear();
     return true;
 }
 
 std::optional<InputPacket> NetworkSession::make_authoritative_tick(std::uint64_t tick,
-                                                                  std::string& error) {
+                                                                  std::string& error,
+                                                                  bool fill,std::uint16_t* filled) {
+    if(filled)*filled=0;
     if(role_!=SessionRole::Host) {
         error="only the host can create authoritative ticks";
         return {};
@@ -152,6 +162,14 @@ std::optional<InputPacket> NetworkSession::make_authoritative_tick(std::uint64_t
         return {};
     }
     auto inputs=host_inputs_.take(tick);
+    if(!inputs&&fill) {
+        auto partial=host_inputs_.take_partial(tick);
+        const auto missing=std::uint16_t(active_players_&~partial.active_players);
+        for(unsigned player=0;player<kPlayers;++player)
+            if(missing&(1u<<player)){partial.pads[player]=last_pads_[player];partial.pads[player].connected=true;}
+        if(filled)*filled=missing;
+        inputs=partial;
+    }
     if(!inputs) {
         error="waiting for player input";
         return {};
@@ -159,6 +177,7 @@ std::optional<InputPacket> NetworkSession::make_authoritative_tick(std::uint64_t
     InputPacket packet{tick,active_players_,inputs->pads};
     for(unsigned player=0;player<kPlayers;++player)
         if(!(active_players_&(1u<<player)))packet.pads[player]={};
+    last_pads_=packet.pads;
     outbound_.push_back({encode_tick(packet),true});
     authoritative_.push_back(packet);
     if(authoritative_.size()>InputBuffer::kRetainedTicks)authoritative_.pop_front();
@@ -175,6 +194,14 @@ std::optional<TickInputs> NetworkSession::take(std::uint64_t tick) {
     if(it==authoritative_.end()||it->tick!=tick)return {};
     TickInputs result{tick,it->pads,it->active_players};
     authoritative_.erase(authoritative_.begin(),it+1);
+    if(role_==SessionRole::Client) {
+        next_take_tick_=tick+1;
+        while(!sent_local_.empty()&&sent_local_.front().tick<tick)sent_local_.pop_front();
+        if(!sent_local_.empty()&&sent_local_.front().tick==tick) {
+            if((result.active_players&(1u<<local_player_))&&!same_pad(sent_local_.front().pad,result.pads[local_player_]))++local_overrides_;
+            sent_local_.pop_front();
+        }
+    }
     return result;
 }
 
@@ -199,6 +226,15 @@ std::vector<OutboundSessionPacket> NetworkSession::take_outbound_packets() {
 
 std::size_t NetworkSession::queued_authoritative_ticks() const {
     return authoritative_.size();
+}
+
+std::uint64_t NetworkSession::available_until() const {
+    auto next=next_take_tick_;
+    for(const auto& packet:authoritative_) {
+        if(packet.tick!=next)break;
+        ++next;
+    }
+    return next;
 }
 
 bool NetworkSession::waiting_for_host_inputs(std::uint64_t tick) const {

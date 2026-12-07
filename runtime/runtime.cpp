@@ -241,7 +241,9 @@ inline uint64_t cycles_within_ticks(const gdl::Machine &m,uint64_t quiet,uint64_
 }
 // Bus ticks that `maximum` CPU cycles can reach, rounded up.
 inline uint64_t ticks_cap(const gdl::Machine &m,uint64_t maximum) {
-    const uint64_t d=m.bus_divisor;return d==5?ticks_cap(m,maximum):(maximum*2+d-1)/d;
+    // d==5 (the arcade's own clock) divides by a constant, as bus_ticks_of does; the value is the same expression.
+    // It once called itself here instead (endless recursion, undefined behaviour the optimiser happened to fold away).
+    const uint64_t d=m.bus_divisor;return d==5?(maximum*2+4)/5:(maximum*2+d-1)/d;
 }
 void advance_bus_cycles(gdl::Machine &m,recomp_context *ctx,uint64_t delta) {
     const uint64_t bus=ctx->bus_remainder+delta*2,d=m.bus_divisor;
@@ -1735,54 +1737,37 @@ public:
 
 extern "C" {
 uint8_t gdl_cheat_unlock_characters=0;
+uint8_t gdl_game_rate_60=0;
 uint8_t gdl_code_characters=0;
 }
 static gdl::cheats::TurboLatch g_cheat_turbo; // simulation thread only
 static int g_code_name_pending=-1;            // simulation thread: code character whose name the next TextDraw shows
 // Code characters (runtime/code_characters.h). `clamp`: the cursor clamp (before the cheat's wrap); otherwise the
 // Turbo tests (after the cheat's latch) and PlayerLoad's model load.
-static void code_characters_step(gdl::Machine &m,recomp_context *ctx,uint32_t pc,uint32_t raw,bool clamp) {
+static void code_characters_name_step(gdl::Machine &m,recomp_context *ctx,uint32_t pc,uint32_t raw) {
     namespace C=gdl::code_characters;
+    auto in_ram=[&](uint32_t a,uint32_t n){const size_t o=a&0x1FFFFFFFu;return o+n<=m.ram.size()?m.ram.data()+o:nullptr;};
     auto read32=[&](uint32_t a)->uint32_t{
-        const size_t o=a&0x1FFFFFFFu;uint32_t v=0;
-        if(o+4<=m.ram.size())std::memcpy(&v,m.ram.data()+o,4);
-        return v;
+        uint32_t v=0;if(const uint8_t *p=in_ram(a,4))std::memcpy(&v,p,4);return v;
     };
-    auto bases=[&]{
-        std::array<int,C::kCount> b{};
-        for(int k=0;k<C::kCount;++k)b[size_t(k)]=int32_t(read32(C::kPassportModels+uint32_t(k)*C::kModelStride+4u));
-        return b;
-    };
-    auto &st=C::state();
-    if(clamp) {
-        if(raw!=C::kSltiV0S1Eight||!C::same_site(pc,C::kChoiceClamp))return;
-        const int p=int(uint32_t(ctx->r19));                    // s3 = player index
-        if(!C::enabled(gdl_code_characters,p))return;           // this player's switch is off: the arcade cursor
-        const uint32_t latched=read32(uint32_t(ctx->r23));       // s7 = CS_SWITCHES_LATCHED + 4 * player
-        bool *twin=gdl_cheat_unlock_characters?&g_cheat_turbo.twin[size_t(p)]:nullptr;
-        ctx->r17=uint64_t(int64_t(C::step_choice(st,p,latched,int32_t(uint32_t(ctx->r17)),bases(),twin)));
-        return;
-    }
-    if(raw==C::kAndiV1Turbo&&C::same_site(pc,C::kTurboTestA)) {
-        const int p=int(uint32_t(ctx->r19));                    // s3 = player index, s7 = its latched switches
-        if(!C::enabled(gdl_code_characters,p))return;
-        C::leave_vertical(st,p,read32(uint32_t(ctx->r23)));
-        ctx->r3=C::turbo(st,p,ctx->r3);
-    }
-    else if(raw==C::kAndiV0Turbo&&C::same_site(pc,C::kTurboTestB))ctx->r2=C::turbo(st,int(uint32_t(ctx->r19)),ctx->r2);
-    else if(raw==C::kJalDrawStringText&&C::same_site(pc,C::kStatsNameCall)) {
+    if(raw==C::kJalDrawStringText&&C::same_site(pc,C::kStatsNameCall)) {
         // the select panel's class name: s0 = player, v0 = the record's character (also the line argument)
         g_code_name_pending=-1;
         const int p=int(uint32_t(ctx->r16));
-        if(!C::enabled(gdl_code_characters,p))return;
-        const int k=C::name_code(st,p,int32_t(uint32_t(ctx->r2)),bases());
+        const int32_t ch=int32_t(uint32_t(ctx->r2));
+        int k=-1;
+        if(C::enabled(gdl_code_characters,p)) {
+            std::array<int,C::kCount> b{};
+            for(int i=0;i<C::kCount;++i)b[size_t(i)]=int32_t(read32(C::kPassportModels+uint32_t(i)*C::kModelStride+4u));
+            k=C::name_code(C::state(),p,ch,b);
+        }
+        if(k<0)k=C::passport_code(p,ch,in_ram);
         if(k>=0)g_code_name_pending=k;
     }
     else if(raw==C::kLwRaStats&&C::same_site(pc,C::kStatsNameReturn))g_code_name_pending=-1;
     else if(raw==C::kJalTextDraw&&C::same_site(pc,C::kDrawStringTextDraw)&&g_code_name_pending>=0) {
         const int k=g_code_name_pending;
         g_code_name_pending=-1;
-        auto in_ram=[&](uint32_t a,uint32_t n){const size_t o=a&0x1FFFFFFFu;return o+n<=m.ram.size()?m.ram.data()+o:nullptr;};
         char dir[17]={};
         if(const uint8_t *d=in_ram(C::kPassportModels+uint32_t(k)*C::kModelStride+0x10u,16))std::memcpy(dir,d,16);
         // widths as MBTextWidth measures them at scale 1 (glyph template width, the font's space for a blank glyph)
@@ -1816,6 +1801,36 @@ static void code_characters_step(gdl::Machine &m,recomp_context *ctx,uint32_t pc
         uint8_t *buf=in_ram(C::kTextPrintBuf,C::kTextPrintBufSize);
         if(name&&buf){const size_t n=std::min<size_t>(std::strlen(name),C::kTextPrintBufSize-1);std::memcpy(buf,name,n);buf[n]=0;}
     }
+}
+static void code_characters_step(gdl::Machine &m,recomp_context *ctx,uint32_t pc,uint32_t raw,bool clamp) {
+    namespace C=gdl::code_characters;
+    auto read32=[&](uint32_t a)->uint32_t{
+        const size_t o=a&0x1FFFFFFFu;uint32_t v=0;
+        if(o+4<=m.ram.size())std::memcpy(&v,m.ram.data()+o,4);
+        return v;
+    };
+    auto bases=[&]{
+        std::array<int,C::kCount> b{};
+        for(int k=0;k<C::kCount;++k)b[size_t(k)]=int32_t(read32(C::kPassportModels+uint32_t(k)*C::kModelStride+4u));
+        return b;
+    };
+    auto &st=C::state();
+    if(clamp) {
+        if(raw!=C::kSltiV0S1Eight||!C::same_site(pc,C::kChoiceClamp))return;
+        const int p=int(uint32_t(ctx->r19));                    // s3 = player index
+        if(!C::enabled(gdl_code_characters,p))return;           // this player's switch is off: the arcade cursor
+        const uint32_t latched=read32(uint32_t(ctx->r23));       // s7 = CS_SWITCHES_LATCHED + 4 * player
+        bool *twin=gdl_cheat_unlock_characters?&g_cheat_turbo.twin[size_t(p)]:nullptr;
+        ctx->r17=uint64_t(int64_t(C::step_choice(st,p,latched,int32_t(uint32_t(ctx->r17)),bases(),twin)));
+        return;
+    }
+    if(raw==C::kAndiV1Turbo&&C::same_site(pc,C::kTurboTestA)) {
+        const int p=int(uint32_t(ctx->r19));                    // s3 = player index, s7 = its latched switches
+        if(!C::enabled(gdl_code_characters,p))return;
+        C::leave_vertical(st,p,read32(uint32_t(ctx->r23)));
+        ctx->r3=C::turbo(st,p,ctx->r3);
+    }
+    else if(raw==C::kAndiV0Turbo&&C::same_site(pc,C::kTurboTestB))ctx->r2=C::turbo(st,int(uint32_t(ctx->r19)),ctx->r2);
     else if(raw==C::kLwA3RecD0&&C::same_site(pc,C::kPlayerLoadModel)) {
         const uint32_t rec=uint32_t(ctx->r18);                   // s2 = record, s6 = player index
         const int p=int(uint32_t(ctx->r22));
@@ -1824,6 +1839,15 @@ static void code_characters_step(gdl::Machine &m,recomp_context *ctx,uint32_t pc
         const uint32_t entry=C::model_entry(st,p,int32_t(read32(rec+0x08u)),bases());
         const size_t o=(rec+0xD0u)&0x1FFFFFFFu;
         if(entry&&o+4<=m.ram.size())std::memcpy(m.ram.data()+o,&entry,4);
+    }
+    else if(raw==C::kJalSsSprintf&&C::same_site(pc,C::kHudBtmbkSprintf)) {
+        const int p=int(uint32_t(ctx->r20));                     // s4 = player index, a2 = SS_COLOUR_NAMES[player]
+        if(p<0||p>3)return;
+        const uint32_t off=read32(C::kPlayers+uint32_t(p)*C::kPlayerStride+0xD0u)-(C::kPassportModels+0x10u);
+        if(off%C::kModelStride||off/C::kModelStride>=uint32_t(C::kCount))return;
+        const uint32_t model_slot=read32(C::kPassportModels+off);
+        if(model_slot<4u&&int(model_slot)!=p)
+            ctx->r6=uint64_t(int64_t(int32_t(read32(C::kColourNames+model_slot*4u))));
     }
 }
 extern "C" {
@@ -1856,12 +1880,22 @@ void gdl_step_predecoded(recomp_context *ctx,uint32_t pc,uint32_t raw,uint32_t m
         else if(raw==gdl::cheats::kSltiV0S1Eight)gdl::cheats::select_wrap(g_cheat_turbo,pc,raw,ctx->r22,ctx->r17);
     }
     if(__builtin_expect(gdl_code_characters!=0,0))code_characters_step(m,ctx,pc,raw,false);   // Turbo tests, after the cheat's latch
+    // Select panel's character name: runs for both cursor-picked and passport-entered code characters.
+    if(__builtin_expect(raw==gdl::code_characters::kJalDrawStringText||raw==gdl::code_characters::kLwRaStats||raw==gdl::code_characters::kJalTextDraw,0))
+        code_characters_name_step(m,ctx,pc,raw);
     // Named heroes: entry fill, names, time limits (runtime/profile_play.h).
     if(__builtin_expect(gdl_profile_hooks!=0,0))
         gdl::profile_play::step(ctx,{m.ram.data(),m.ram.size()},pc,raw);
     // Console play: save injection at PlayerUpdate's entry, gold-priced health (runtime/console_play.h).
     if(__builtin_expect((gdl_console_save_armed|gdl_console_gold_health)!=0,0))
         gdl::console::step(ctx,{m.ram.data(),m.ram.size()},pc,raw);
+    // 60 Hz game rate (runtime/game_rate.h): FlashEffectStep (0x800764DC) advances phase by
+    // rate * (float)(g_fieldsThisFrame >> 1). At 60 Hz g_fieldsThisFrame == 1 truncates to 0,
+    // stalling flashes forever (leaving dying enemies stuck looping their death animation).
+    if(__builtin_expect(gdl_game_rate_60!=0,0)&&(pc&~0x20000000u)==0x80076514u&&raw==0x4C230020u) {
+        if(m.ram.size()>=0x21CC9Cu&&read_ram_word<uint32_t>(m.ram.data()+0x21CC98u)==1u)
+            GDL_FPR_S(ctx,3)=0.5f;
+    }
     if(!try_quiet_instruction_hook(m,ctx,pc,raw,metadata))
         step_predecoded<false>(ctx,pc,raw,metadata);
     // InputDecodeMoves has completed all four records; preserve its combo and

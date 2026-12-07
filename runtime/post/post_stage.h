@@ -62,6 +62,7 @@ struct StageSettings {
     bool hot_reload = false;             // re-check preset files once a second and reload on change
     double beam_display_hz = 0;          // beam simulator: display rate to assume; 0 = the presenter's FrameTime
     float aspect_override = 0;           // >0: show the picture at this aspect instead of GpuImage::aspect
+    bool native_grid = false;            // no preset: point-sample a larger picture to the arcade grid (F9 stock view)
 
     // Everything else: gamma, saturation, brightness, contrast, sharpen,
     // curvature, corners, bezel, integer scale, pass-through filter, beam

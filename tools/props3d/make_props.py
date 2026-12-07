@@ -1390,7 +1390,12 @@ def m_stave(sides, tint=None):
     nt.links.new(math_node(nt, 'MULTIPLY', fu, 5.0), cv.inputs['X']); nt.links.new(math_node(nt, 'MULTIPLY', su, 6.3), cv.inputs['Y']); nt.links.new(math_node(nt, 'MULTIPLY', zt, 1.6), cv.inputs['Z'])
     grain = noise(nt, 4.0, 5, 0.6, cv.outputs['Vector']).outputs['Fac']
     tone = math_node(nt, 'ADD', math_node(nt, 'MULTIPLY', grain, 0.55), math_node(nt, 'MULTIPLY', rs, 0.45))
-    lo_c, hi_c = (C(0.42, 0.25, 0.12), C(0.80, 0.56, 0.28)) if tint is None else (C(0.10, 0.22, 0.06), C(0.34, 0.58, 0.16))
+    if tint == 'green':
+        lo_c, hi_c = C(0.08, 0.22, 0.05), C(0.28, 0.56, 0.14)
+    elif tint == 'red':
+        lo_c, hi_c = C(0.32, 0.035, 0.025), C(0.76, 0.11, 0.065)
+    else:
+        lo_c, hi_c = C(0.34, 0.19, 0.09), C(0.70, 0.46, 0.22)
     col = mix_rgb(nt, tone, lo_c, hi_c)
     col = mix_rgb(nt, math_node(nt, 'MULTIPLY', seam, 0.85), col, C(0.07, 0.04, 0.02))
     h = math_node(nt, 'ADD', math_node(nt, 'SUBTRACT', 0.7, math_node(nt, 'MULTIPLY', seam, 0.7)), math_node(nt, 'MULTIPLY', grain, 0.3))
@@ -1642,8 +1647,8 @@ def add_lid_arc(a, x0, x1, yb, yf, zb, rise, thick, mat_out, mat_in, rnd, n=10):
     return z_of
 
 
-def m_cwood():
-    """Chest planks: cl = (along the plank, across the planks), 4 planks over the -1..1 range, walnut tones, seams, grain, nail dimples."""
+def m_cwood(ebony=False):
+    """Chest planks: cl = (along the plank, across the planks), 4 planks over the -1..1 range, walnut or ebony tones, seams, grain."""
     mat = bpy.data.materials.new('cwood'); nt, b, _ = nodes_of(mat)
     at = nt.nodes.new('ShaderNodeAttribute'); at.attribute_name = 'cl'; at.attribute_type = 'GEOMETRY'
     s = nt.nodes.new('ShaderNodeSeparateXYZ'); nt.links.new(at.outputs['Vector'], s.inputs['Vector'])
@@ -1656,15 +1661,16 @@ def m_cwood():
     nt.links.new(math_node(nt, 'MULTIPLY', u, 1.4), cv.inputs['X']); nt.links.new(math_node(nt, 'MULTIPLY', ps, 7.7), cv.inputs['Y']); nt.links.new(math_node(nt, 'MULTIPLY', fs, 9.0), cv.inputs['Z'])
     grain = noise(nt, 3.0, 5, 0.6, cv.outputs['Vector'], dist=0.6).outputs['Fac']
     tone = math_node(nt, 'ADD', math_node(nt, 'MULTIPLY', grain, 0.6), math_node(nt, 'MULTIPLY', rs, 0.4))
-    col = mix_rgb(nt, tone, C(0.27, 0.14, 0.065), C(0.60, 0.37, 0.18))
-    col = mix_rgb(nt, math_node(nt, 'MULTIPLY', seam, 0.9), col, C(0.06, 0.03, 0.015))
+    lo_c, hi_c = (C(0.09, 0.06, 0.05), C(0.24, 0.14, 0.10)) if ebony else (C(0.22, 0.11, 0.05), C(0.54, 0.32, 0.15))
+    col = mix_rgb(nt, tone, lo_c, hi_c)
+    col = mix_rgb(nt, math_node(nt, 'MULTIPLY', seam, 0.9), col, C(0.05, 0.025, 0.012))
     h = math_node(nt, 'ADD', math_node(nt, 'SUBTRACT', 0.75, math_node(nt, 'MULTIPLY', seam, 0.75)), math_node(nt, 'MULTIPLY', grain, 0.35))
-    setp(b, nt, base=col, metal=0.0, rough=ramp(nt, tone, [(0.0, G(0.80)), (1.0, G(0.52))]), normal=bump(nt, h, 0.9, 0.025))
+    setp(b, nt, base=col, metal=0.0, rough=ramp(nt, tone, [(0.0, G(0.76 if ebony else 0.80)), (1.0, G(0.46 if ebony else 0.52))]), normal=bump(nt, h, 0.9, 0.025))
     return mat
 
 
-def m_lidwood():
-    """Barrel lid: five planks across x with seams, grain along y, an iron nail head at each plank end."""
+def m_lidwood(tint=None):
+    """Barrel lid: five planks across x with seams, grain along y."""
     mat = bpy.data.materials.new('lid'); nt, b, _ = nodes_of(mat)
     at = nt.nodes.new('ShaderNodeAttribute'); at.attribute_name = 'cl'; at.attribute_type = 'GEOMETRY'
     s = nt.nodes.new('ShaderNodeSeparateXYZ'); nt.links.new(at.outputs['Vector'], s.inputs['Vector'])
@@ -1677,10 +1683,22 @@ def m_lidwood():
     nt.links.new(math_node(nt, 'MULTIPLY', fs, 8.0), cv.inputs['X']); nt.links.new(math_node(nt, 'MULTIPLY', ps, 6.1), cv.inputs['Y']); nt.links.new(math_node(nt, 'MULTIPLY', y, 1.3), cv.inputs['Z'])
     grain = noise(nt, 3.0, 5, 0.6, cv.outputs['Vector'], dist=0.5).outputs['Fac']
     tone = math_node(nt, 'ADD', math_node(nt, 'MULTIPLY', grain, 0.55), math_node(nt, 'MULTIPLY', rs, 0.45))
-    col = mix_rgb(nt, tone, C(0.62, 0.40, 0.19), C(0.96, 0.72, 0.42))
-    col = mix_rgb(nt, math_node(nt, 'MULTIPLY', seam, 0.9), col, C(0.07, 0.04, 0.02))
+    if tint == 'green':
+        lo_c, hi_c = C(0.10, 0.25, 0.06), C(0.32, 0.58, 0.16)
+    elif tint == 'red':
+        lo_c, hi_c = C(0.36, 0.05, 0.03), C(0.76, 0.15, 0.09)
+    else:
+        lo_c, hi_c = C(0.50, 0.31, 0.14), C(0.84, 0.60, 0.34)
+    col = mix_rgb(nt, tone, lo_c, hi_c)
+    col = mix_rgb(nt, math_node(nt, 'MULTIPLY', seam, 0.9), col, C(0.06, 0.035, 0.018))
     h = math_node(nt, 'ADD', math_node(nt, 'SUBTRACT', 0.7, math_node(nt, 'MULTIPLY', seam, 0.7)), math_node(nt, 'MULTIPLY', grain, 0.35))
     setp(b, nt, base=col, metal=0.0, rough=ramp(nt, tone, [(0.0, G(0.82)), (1.0, G(0.58))]), normal=bump(nt, h, 0.9, 0.03))
+    return mat
+
+
+def m_world_glow(name, base_rgb, emis_rgb, rough=0.22):
+    mat = bpy.data.materials.new(name); nt, b, _ = nodes_of(mat)
+    setp(b, nt, base=C(*base_rgb), metal=0.0, rough=rough, emis=C(*emis_rgb), emis_strength=1.0)
     return mat
 
 
@@ -1689,15 +1707,24 @@ def world_mats(kind):
     HEAP_GEM_COLS = [C(0.80, 0.04, 0.10)[:3], C(0.08, 0.28, 0.95)[:3], C(0.05, 0.62, 0.22)[:3], C(0.55, 0.12, 0.80)[:3], C(1.0, 0.62, 0.05)[:3], C(0.72, 0.84, 0.95)[:3], C(0.05, 0.62, 0.70)[:3]]
     mats = {}
     if kind.startswith('barrel'):
-        mats['wood'] = m_stave(16, tint=('green' if kind == 'barrel_poison' else None)); mats['lid'] = m_lidwood()
-        mats['hoop'] = m_steel('hoop', (0.20, 0.21, 0.25), (0.46, 0.48, 0.53))
+        tint = 'green' if kind == 'barrel_poison' else ('red' if kind == 'barrel_explosive' else None)
+        mats['wood'] = m_stave(20, tint=tint); mats['lid'] = m_lidwood(tint=tint)
+        mats['hoop'] = m_steel('hoop', (0.14, 0.15, 0.18), (0.36, 0.38, 0.43)) if kind != 'barrel_explosive' else m_steel('hoop', (0.10, 0.10, 0.12), (0.28, 0.28, 0.32))
+        if kind == 'barrel_explosive':
+            mats['rivet'] = m_gold('rivet', (0.95, 0.56, 0.12))
+            mats['glow'] = m_world_glow('glow', (1.0, 0.42, 0.06), (1.0, 0.52, 0.08), rough=0.25)
+        elif kind == 'barrel_poison':
+            mats['glow'] = m_world_glow('glow', (0.22, 0.95, 0.16), (0.28, 1.0, 0.18), rough=0.12)
     else:
-        mats['cwood'] = m_cwood(); mats['trim'] = m_gold('trim', (1.0, 0.58, 0.07)); mats['coin'] = m_coin(); mats['mound'] = m_mound(); mats['gem'] = m_gem_attr()
+        ebony = kind.startswith('chest_gold')
+        mats['cwood'] = m_cwood(ebony=ebony)
+        mats['trim'] = m_gold('trim', (1.0, 0.70, 0.14) if ebony else (0.95, 0.56, 0.08))
+        mats['coin'] = m_coin(); mats['mound'] = m_mound(); mats['gem'] = m_gem_attr()
         mats['dark'] = m_simple('dark', (0.02, 0.02, 0.03), (0.07, 0.07, 0.09), (0.5, 0.8), 0.6)
     return mats
 
 
-def add_closed_barrel(a, rnd, R, hgt, bulge, hoops, sides=16, rim=0.09, lid_depth=0.10):
+def add_closed_barrel(a, rnd, R, hgt, bulge, hoops, sides=20, rim=0.09, lid_depth=0.10, rivet_mat='hoop'):
     """Barrel standing on the origin: staves (wood shader reads cl), a recessed plank lid, chime rim, iron hoops with rivets."""
     def rr(t): return R * (1.0 + bulge * (1.0 - (2 * t - 1) ** 2))
     nz = 9
@@ -1731,7 +1758,7 @@ def add_closed_barrel(a, rnd, R, hgt, bulge, hoops, sides=16, rim=0.09, lid_dept
         add_ring_band(a, (0, 0, 0), rout - 0.08 * R, rout, z0, z1, sides, 'hoop')
         for k in range(sides):
             ang = 2 * math.pi * (k + 0.5) / sides
-            add_ball(a, (rout * math.cos(ang), rout * math.sin(ang), 0.5 * (z0 + z1)), 0.035 * R, 'hoop', sub=1, squash=0.7)
+            add_ball(a, (rout * math.cos(ang), rout * math.sin(ang), 0.5 * (z0 + z1)), 0.035 * R, rivet_mat, sub=1, squash=0.7)
     return rin
 
 
@@ -1744,8 +1771,19 @@ def build_world(kind):
         mats = world_mats(kind)
         a = Acc(list(mats.values()))
         if kind.startswith('barrel'):
-            add_closed_barrel(a, rnd, 1.30, 2.72, 0.06, (0.07, 0.30, 0.70, 0.93))
-        elif kind == 'chest_body':
+            rivet = 'rivet' if kind == 'barrel_explosive' else 'hoop'
+            add_closed_barrel(a, rnd, 1.30, 2.72, 0.075, (0.07, 0.30, 0.70, 0.93), sides=20, rivet_mat=rivet)
+            if kind == 'barrel_explosive':
+                # Iron bung collar + glowing ember fuse plug on the recessed lid
+                add_ring_band(a, (0, 0, 0), 0.14, 0.28, 2.60, 2.70, 12, 'hoop')
+                add_ball(a, (0.0, 0.0, 2.74), 0.15, 'glow', sub=1, squash=0.8)
+            elif kind == 'barrel_poison':
+                # Corroded bung + oozing toxic emerald seepage ring on the recessed lid
+                add_ring_band(a, (0, 0, 0), 0.16, 0.30, 2.60, 2.68, 12, 'hoop')
+                add_ball(a, (0.0, 0.0, 2.66), 0.19, 'glow', sub=1, squash=0.35)
+                for ang, rad in ((0.4, 0.42), (2.2, 0.52), (4.3, 0.45)):
+                    add_ball(a, (rad * math.cos(ang), rad * math.sin(ang), 2.63), 0.14, 'glow', sub=1, squash=0.22)
+        elif kind in ('chest_body', 'chest_gold_body'):
             W, D, HB, t = 3.04, 2.25, 1.43, 0.17
             wood = 'cwood'
             add_box(a, (0, t / 2, -HB / 2), (W, t, HB), wood, bevel=0.02)                      # back wall (game z = 0 side)
@@ -1773,7 +1811,7 @@ def build_world(kind):
             for sx in (-1, 1):
                 for yy in (-0.115, D + 0.115):
                     for i in range(5): add_ball(a, (sx * (W / 2 - 0.10), yy, -0.30 - i * 0.26), 0.045, 'trim', sub=0, squash=0.7)
-        elif kind == 'chest_lid':
+        elif kind in ('chest_lid', 'chest_gold_lid'):
             W, D = 3.04, 2.25
             add_lid_arc(a, -W / 2, W / 2, 0.0, D, 0.0, 0.55, 0.15, 'cwood', 'cwood', 0.5)
             # straps across the arch and rails along the lower edges
@@ -1814,7 +1852,9 @@ MODELS = {
     'hourglass': build_hourglass,
     'treas_gold': build_heap('gold'), 'treas_misc1': build_heap('misc1'), 'treas_misc2': build_heap('misc2'),
     'treas_misc3': build_heap('misc3'), 'treas_misc4': build_heap('misc4'),
-    'barrel': build_world('barrel'), 'barrel_poison': build_world('barrel_poison'), 'chest_body': build_world('chest_body'), 'chest_lid': build_world('chest_lid'),
+    'barrel': build_world('barrel'), 'barrel_explosive': build_world('barrel_explosive'), 'barrel_poison': build_world('barrel_poison'),
+    'chest_body': build_world('chest_body'), 'chest_lid': build_world('chest_lid'),
+    'chest_gold_body': build_world('chest_gold_body'), 'chest_gold_lid': build_world('chest_gold_lid'),
 }
 
 

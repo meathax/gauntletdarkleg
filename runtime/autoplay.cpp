@@ -116,7 +116,7 @@ class Bot final : public gdl::ReplayBot {
     std::ofstream log;
     std::ofstream record;   // GDL_AUTOPLAY_RECORD: the bot's pad changes as an input replay (docs/input_replay.md)
     std::string dump_dir;std::vector<double> dump_at;size_t dump_next=0;std::set<uint32_t> dumped_states;
-    uint32_t last_frame=~0u,last_state=~0u,frames=0,state_frames=0,level_seen=~0u;
+    uint32_t last_frame=~0u,last_state=~0u,frames=0,state_frames=0;
     uint64_t cycle=0;
     std::string mode="play",goal="exit";
     unsigned players=1;int realm=-1,char_steps=0;float coin_health=400,cell=1.0f;long continues=1000000;

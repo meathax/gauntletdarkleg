@@ -21,6 +21,17 @@ GpuContext make_context(bool warp,bool through_provider) {
     DeviceProvider& provider=through_provider?device_provider():plain;
     if(through_provider)provider.startup();
     GpuContext c;
+    // A failure below throws: release what was created so far (the raw pointers have no owner).
+    struct Cleanup {
+        GpuContext& c;bool armed=true;
+        ~Cleanup() {
+            if(!armed)return;
+            if(c.queue)c.queue->Release();
+            if(c.device)c.device->Release();
+            if(c.adapter)c.adapter->Release();
+            if(c.factory)c.factory->Release();
+        }
+    } cleanup{c};
     HRESULT hr=provider.create_factory(0,__uuidof(IDXGIFactory6),reinterpret_cast<void**>(&c.factory));
     if(FAILED(hr))context_fail("CreateDXGIFactory2",hr);
     if(warp)hr=c.factory->EnumWarpAdapter(__uuidof(IDXGIAdapter1),reinterpret_cast<void**>(&c.adapter));
@@ -35,6 +46,7 @@ GpuContext make_context(bool warp,bool through_provider) {
     hr=c.device->CreateCommandQueue(&queue,__uuidof(ID3D12CommandQueue),reinterpret_cast<void**>(&c.queue));
     if(FAILED(hr))context_fail("CreateCommandQueue",hr);
     if(through_provider)provider.device_created(c.device);
+    cleanup.armed=false;
     return c;
 }
 }
@@ -75,6 +87,7 @@ void wait_for_queue_idle(GpuContext& context) {
     ID3D12Fence* fence=nullptr;
     if(FAILED(context.device->CreateFence(0,D3D12_FENCE_FLAG_NONE,__uuidof(ID3D12Fence),reinterpret_cast<void**>(&fence))))return;
     HANDLE event=CreateEventW(nullptr,FALSE,FALSE,nullptr);
+    if(!event){fence->Release();return;}
     if(SUCCEEDED(context.queue->Signal(fence,1))&&fence->GetCompletedValue()<1&&SUCCEEDED(fence->SetEventOnCompletion(1,event)))
         WaitForSingleObject(event,5000);
     CloseHandle(event);fence->Release();
@@ -137,6 +150,7 @@ void SourceExchange::end_write(SourceImage* image) {
     published.fetch_add(1,std::memory_order_relaxed);
     if(void* event=wake_event.load())SetEvent(static_cast<HANDLE>(event));
 }
+void SourceExchange::cancel_write(){std::lock_guard lock(mutex_);writing_=-1;}
 unsigned SourceExchange::waiting(){std::lock_guard lock(mutex_);return queued_;}
 SourceImage* SourceExchange::acquire(bool* fresh) {
     std::lock_guard lock(mutex_);

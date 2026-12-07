@@ -103,7 +103,8 @@ public:
         try {
             build_root();
             ID3DBlob* vs = compile("VSLight", "vs_5_0");
-            ID3DBlob* ps = compile("PSLight", "ps_5_0");
+            ID3DBlob* ps = nullptr;
+            try { ps = compile("PSLight", "ps_5_0"); } catch (...) { vs->Release(); throw; }   // the vertex blob would leak on a pixel shader error
             D3D12_GRAPHICS_PIPELINE_STATE_DESC d{};
             d.pRootSignature = root_;
             d.VS = {vs->GetBufferPointer(), vs->GetBufferSize()};

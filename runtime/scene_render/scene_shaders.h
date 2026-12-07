@@ -10,6 +10,25 @@
 namespace gdl::scene_render {
 
 inline const char* const kSceneShader = R"HLSL(
+#ifdef GDL_RT_SOLID_WORLD
+#define GDL_SOLID_OPAQUE 1
+#define GDL_NO_PARALLAX 1
+#define GDL_NO_WEATHERING 1
+#define GDL_NO_CHAR 1
+#endif
+#ifdef GDL_RT_SOLID_POM
+#define GDL_SOLID_OPAQUE 1
+#define GDL_NO_CHAR 1
+#endif
+#if defined(GDL_FLUID_LAVA) || defined(GDL_FLUID_ICE) || defined(GDL_FLUID_MISC)
+#define GDL_NO_WEATHERING 1
+#define GDL_NO_CHAR 1
+#endif
+#if defined(GDL_SLIME) || defined(GDL_WATER_PASS)
+#define GDL_NO_PARALLAX 1
+#define GDL_NO_WEATHERING 1
+#define GDL_NO_CHAR 1
+#endif
 cbuffer Draw : register(b0) {
     float4 mv0, mv1, mv2;        // model-view rows: view.k = dot(mvK, float4(pos, 1))
     float4 pmv0, pmv1, pmv2;     // model-view of the previous displayed frame
@@ -68,6 +87,12 @@ cbuffer Frame : register(b1) {
     float4 slime_splat[8];       // goo splats (death, broken generator): world centre + radius
     float4 slime_splat_p[8];     // goo splats: age (s), seed, kind (0 slime, 1 generator), packed 8-bit rgb
     float4 relight0, relight1, relight2, relight_lp[8], relight_lc[8];   // lighting mood (scene_relight.h)
+    float4 water_n;              // projected water caustics: count, strength, realm, -
+    float4 water_box[8];         // lo.x, lo.z, hi.x, hi.z (world)
+    float4 water_top[2];         // top y, four to a row
+    float4 dyn_wx;               // dynamic weather: rain_ripples, wall_rivulets, wetness_boost, lightning_flash
+    float4 dyn_wx2;              // dynamic weather: kind, snow_drift, sand_veil, intensity
+    float4 ripple_grid;          // 2D interactive ripple/trail grid: origin_x, origin_z, 1 / span, active (0/1)
 #ifdef GDL_WEATHERING
     float4 weather[6];           // surface weathering (scene_weathering.h fill_frame): amounts, tints, baked-light range, floor map
 #endif
@@ -80,7 +105,7 @@ static const uint F_TEX0 = 1, F_TEX1 = 2, F_FOG = 4, F_AFFINE = 8, F_CLAMP_S0 = 
                   F_WATER = 524288,   // a water surface for the deferred water pass (PSWater): no blending, no colour change
                   F_SOFT = 1048576,   // translucent light shaft: fades out where it meets the scene (the depth copy is in t3, scene_renderer.cpp soft_shaft)
                   F_ALPHA_MASK1 = 2097152,   // tex1 is the second texture of a two-texture item (scene_renderer.cpp combine_words)
-                  F_ENV1 = 4194304;          // tex1 coordinates: environment map of the view-space normal (env_coords)
+                  F_ENV1 = 4194304;          // environment map of the view-space normal (env_coords): tex1 with F_ALPHA_MASK1, else tex0 (tex_sel == -3)
 // bits 23..24 of flags: 0 alpha mask (modes 9/10), 1 detail blend (0/1/3/4), 2 TMU0 over TMU1 (2/5), 3 TMU1 only (6/7);
 // bits 25..31: the item's parameter / 2
 uint comb_kind() { return (flags >> 23) & 3u; }
@@ -95,6 +120,7 @@ Texture2D mat_n : register(t3);      // rg = tangent-space normal x = -dh/du, y 
 Texture2D mat_rm : register(t4);     // r = roughness, g = metallic
 Texture2D mat_he : register(t5);     // r = height (1 = towards the viewer), g = emissive mask
 Texture2D mat_al : register(t6);     // rgb = albedo override, a = its weight
+Texture2D ripple_map : register(t7); // 2D sliding-grid interactive water ripples (RG) + footprints (B) + wake foam (A)
 SamplerState s_ww : register(s0);
 SamplerState s_cw : register(s1);
 SamplerState s_wc : register(s2);
@@ -122,29 +148,41 @@ struct VsOut {
 
 float3 apply_gore_stains(float3 c, VsOut i) {
     [branch] if (!(flags & (F_SCREEN | F_EXACT)) && (rtpad2 & 1u) != 0u) {
-        // Stable object-space droplets; no screen-space swimming or flat tint.
+        // Stable object-space multi-scale splatter with gravity drips and wet glossy clearcoat.
+        const float nv_len = length(i.nv.xyz);
+        const float3 N = nv_len > 1e-4 ? (i.nv.xyz / nv_len) : float3(0.0, 1.0, 0.0);
+        const float3 V = normalize(-i.vp.xyz + float3(0.0, 0.0, 1e-4));
+        const float3 H = normalize(float3(0.24, 0.86, -0.45) + V);
+        const float wet_spec = pow(saturate(dot(N, H)), 26.0);
         [unroll] for (uint s = 0; s < 8; ++s) {
             if (stain_pigment[s].a <= 0.001 || stain_sphere[s].w <= 0.0) continue;
             float3 delta = i.local_pos - stain_sphere[s].xyz;
             float radius = stain_sphere[s].w;
-            float falloff = saturate(1.0 - dot(delta, delta) / (radius * radius));
+            // Stretch reach slightly downward for natural gravity runs on walls and torsos
+            float3 d_ell = float3(delta.x, delta.y < 0.0 ? delta.y * 0.72 : delta.y, delta.z);
+            float falloff = saturate(1.0 - dot(d_ell, d_ell) / (radius * radius));
             if (falloff <= 0.0) continue;
-            // Warped, rounded deposits on all surface orientations. Scale with
-            // the stain volume so mirrored or scaled limbs retain the same detail.
-            float3 q = delta / radius * 2.2 + float(s) * 1.73;
-            q += 0.22 * sin(q.yzx * 2.1 + cos(q.zxy * 1.7));
-            float3 bead = frac(q) - 0.5;
-            float3 cell = floor(q);
-            float variation = frac(dot(frac(cell * float3(0.1031, 0.11369, 0.13787)), float3(17.1, 31.7, 11.3)));
-            float spots = 1.0 - smoothstep(0.07, 0.19, dot(bead, bead));
-            float coverage = spots * smoothstep(0.15, 0.55, variation);
-            float ink = coverage * falloff * stain_pigment[s].a;
-            float3 pigment = stain_pigment[s].rgb * (0.60 + saturate(i.col.a) * 0.4);
-            if (visual.y > 1.5) {
-                float rim = spots * (1.0 - spots);
-                pigment = pigment * (1.0 - 0.28 * falloff) + rim * stain_pigment[s].a * 0.16;
-            }
-            c = lerp(c, pigment, ink);
+            // Layer 1: heavy organic splash blobs stretched vertically into drips
+            float3 q1 = float3(delta.x, delta.y * 0.56, delta.z) / radius * 2.0 + float(s) * 1.73;
+            q1 += 0.26 * sin(q1.yzx * 2.2 + cos(q1.zxy * 1.8));
+            float3 b1 = frac(q1) - 0.5;
+            float3 c1 = floor(q1);
+            float v1 = frac(dot(frac(c1 * float3(0.1031, 0.11369, 0.13787)), float3(17.1, 31.7, 11.3)));
+            float blobs = (1.0 - smoothstep(0.08, 0.22, dot(b1, b1))) * smoothstep(0.12, 0.50, v1);
+            // Layer 2: fine high-velocity satellite spray droplets around the splash
+            float3 q2 = delta / radius * 5.0 + float(s) * 3.19;
+            q2 += 0.18 * sin(q2.zxy * 2.7);
+            float3 b2 = frac(q2) - 0.5;
+            float3 c2 = floor(q2);
+            float v2 = frac(dot(frac(c2 * float3(0.13787, 0.1031, 0.11369)), float3(23.7, 13.1, 29.3)));
+            float spray = (1.0 - smoothstep(0.03, 0.11, dot(b2, b2))) * smoothstep(0.42, 0.78, v2);
+            float coverage = saturate(blobs + spray * 0.75);
+            float ink = saturate(coverage * pow(falloff, 0.75) * stain_pigment[s].a * 1.15);
+            float3 pigment = stain_pigment[s].rgb * (0.55 + saturate(i.col.a) * 0.45);
+            // Deepen thick center of splash, add crisp wet meniscus glint
+            float3 stained = c * 0.20 + pigment * (0.95 - 0.22 * blobs * falloff);
+            float glint = wet_spec * ink * (0.28 + 0.22 * blobs);
+            c = lerp(c, stained, ink) + float3(glint, glint * 0.72, glint * 0.72);
         }
     }
     return c;
@@ -198,7 +236,17 @@ VsOut VS(VsIn i) {
         if (!(flags & (F_EXACT | F_NOJIT))) o.pos.xy += jit.xy * o.pos.w;
         return o;
     }
-    float4 p = float4(i.pos, 1.0);
+    float3 lpos = i.pos;
+    // Subtle joint-pinned vertex cloth/cape/hair breeze sway on Ultra characters (pinned at local_r <= 0.18 so joints never crack)
+    if (!(flags & F_EXACT) && (rtpad0 & 33554432u) != 0u && (shademode == 1u || shademode == 3u)) {
+        const float lr = length(lpos.xz);
+        const float hang = smoothstep(0.20, 0.78, lr) * (1.0 - smoothstep(1.8, 3.2, lr));
+        const float wind = 0.0085 + dyn_wx2.w * 0.011;
+        const float ph = visual.w * 3.6 + lpos.y * 4.8 + lpos.x * 2.9 + lpos.z * 2.3;
+        lpos.x += sin(ph) * wind * hang;
+        lpos.z += cos(ph * 0.87 + 1.1) * wind * 0.85 * hang;
+    }
+    float4 p = float4(lpos, 1.0);
     float3 v = float3(dot(mv0, p), dot(mv1, p), dot(mv2, p));
     float3 pv = float3(dot(pmv0, p), dot(pmv1, p), dot(pmv2, p));
     o.pos = project(v, viewp, screen.w > 0.5);
@@ -217,10 +265,17 @@ VsOut VS(VsIn i) {
     float bright = tint.a;
     float3 rn = float3(dot(mv0.xyz, i.nrm), dot(mv1.xyz, i.nrm), dot(mv2.xyz, i.nrm));
     if (flags & F_ENV1) {
-        // env_coords (mb_draw_shade.c): u = 210 + 56 x, v = 100 - 166 y of the normalised view-space normal, Glide units
+        // env_coords (mb_draw_shade.c) / MBXformVertsLitEnv (tree_xform.c):
+        // u = 210 + 56 x, v = 100 - 166 y of the normalised view-space normal, Glide units
         const float l2 = dot(rn, rn);
         const float inv = l2 < 1e-4 ? 0.0 : rsqrt(l2);
-        o.uv2 = float2(210.0 + 56.0 * rn.x * inv, 100.0 - 166.0 * rn.y * inv) * uvs.zw;
+        const float2 euv = float2(210.0 + 56.0 * rn.x * inv, 100.0 - 166.0 * rn.y * inv);
+        if (flags & F_ALPHA_MASK1) {
+            o.uv2 = euv * uvs.zw;
+        } else if (!(flags & F_HOST_GLOW)) {
+            o.uv = euv * uvs.xy;
+            o.uvn = o.uv;
+        }
     }
     float sh_direct = 0.0;
     if (shademode == 1 || shademode == 3) {
@@ -254,13 +309,16 @@ float patch_edge_pixels(float4 a, float4 b) {
 }
 PatchTess HSPatch(InputPatch<VsOut, 3> p) {
     PatchTess t;
-    const float max_factor = float((uint)(relief.w + 0.5) >> 9 & 15u);
+    const uint rbits = (uint)(relief.w + 0.5);
+    const float max_factor = float((rbits >> 9) & 15u);
+    const bool ultra_disp = (rbits & 8192u) != 0u;
     const float near_w = min(p[0].cur.w, min(p[1].cur.w, p[2].cur.w));
     const float e0 = patch_edge_pixels(p[1].cur, p[2].cur), e1 = patch_edge_pixels(p[2].cur, p[0].cur), e2 = patch_edge_pixels(p[0].cur, p[1].cur);
     const bool usable = near_w > screen.z * 2.0;
-    t.edge[0] = usable ? clamp(e0 / 20.0, 1.0, max_factor) : 1.0;
-    t.edge[1] = usable ? clamp(e1 / 20.0, 1.0, max_factor) : 1.0;
-    t.edge[2] = usable ? clamp(e2 / 20.0, 1.0, max_factor) : 1.0;
+    const float px_step = ultra_disp ? 13.5 : 20.0;
+    t.edge[0] = usable ? clamp(e0 / px_step, 1.0, max_factor) : 1.0;
+    t.edge[1] = usable ? clamp(e1 / px_step, 1.0, max_factor) : 1.0;
+    t.edge[2] = usable ? clamp(e2 / px_step, 1.0, max_factor) : 1.0;
     t.inside = (t.edge[0] + t.edge[1] + t.edge[2]) * (1.0 / 3.0);
     return t;
 }
@@ -286,13 +344,22 @@ VsOut DS(PatchTess t, float3 b : SV_DomainLocation, const OutputPatch<VsOut, 3> 
     const float2 u1 = p[1].uv - p[0].uv, u2 = p[2].uv - p[0].uv;
     const float uv_area = 0.5 * abs(u1.x * u2.y - u1.y * u2.x);
     if (area > 1e-8 && uv_area > 1e-10 && relief.x > 0.0) {
+        const bool ultra_disp = ((uint)(relief.w + 0.5) & 8192u) != 0u;
         n /= 2.0 * area;
         if (dot(n, -o.vp.xyz) < 0.0) n = -n;
         const float tile = sqrt(area / uv_area);                       // length of one texture tile
-        const float border = smoothstep(0.0, 0.16, min(b.x, min(b.y, b.z)));
-        const float distance_fade = 1.0 - smoothstep(55.0, 120.0, o.vp.z);
-        const float h = mat_he.SampleLevel(s_ww, o.uv, 1.0).r;         // 1 = towards the viewer
-        const float depth = (h - 0.5) * relief.y * tile * relief.x * border * distance_fade;
+        const float border = smoothstep(0.0, ultra_disp ? 0.12 : 0.16, min(b.x, min(b.y, b.z)));
+        const float distance_fade = 1.0 - smoothstep(ultra_disp ? 72.0 : 55.0, ultra_disp ? 135.0 : 120.0, o.vp.z);
+        // The height is read at the mip whose texel matches the spacing of the tessellated vertices. Read finer than that
+        // (it used to be a fixed 0.65 / 1.0) every vertex took an unrelated height, and the ring of vertices beside each
+        // pinned patch border alternated up and down: saw teeth and stair steps along every edge and silhouette.
+        uint he_w, he_h; mat_he.GetDimensions(he_w, he_h);
+        const float uv_span = max(length(u1), max(length(u2), length(u2 - u1)));
+        const float seg = max(min(t.inside, min(t.edge[0], min(t.edge[1], t.edge[2]))), 1.0);
+        const float vertex_texels = uv_span * float(max(he_w, he_h)) / seg;
+        const float h_lod = max(log2(max(vertex_texels, 1.0)) + 0.5, ultra_disp ? 0.65 : 1.0);
+        const float h = mat_he.SampleLevel(s_ww, o.uv, h_lod).r;   // 1 = towards the viewer
+        const float depth = (h - 0.5) * relief.y * (ultra_disp ? 1.12 : 1.0) * tile * relief.x * border * distance_fade;
         const float3 moved = o.vp.xyz + n * depth;
         const float4 cur_new = project(moved, viewp, screen.w > 0.5);
         o.prv += cur_new - o.cur;
@@ -301,6 +368,114 @@ VsOut DS(PatchTess t, float3 b : SV_DomainLocation, const OutputPatch<VsOut, 3> 
     }
     // Every patch gets the vertex shader's depth bias and sub-pixel jitter, displaced or not: a patch that skipped them (degenerate
     // uv) sat a fraction of a pixel off its jittered neighbours, and the hairline gap showed the horizon fill behind it.
+    o.pos = o.cur;
+    if (zbias != 0.0) {
+        const float zz = max(o.vp.z, screen.z);
+        const float dz = zbias * exp2(floor(log2(zz))) / 4096.0;
+        o.pos.z = screen.z * o.vp.z / max(o.vp.z + dz, 1e-3);
+    }
+    o.pos.xy += jit.xy * o.pos.w;
+    return o;
+}
+#endif
+
+#ifdef GDL_PN_TESS
+// ---- adaptive GPU Vlachos Curved PN-Triangle tessellation (geometry_detail = 3 / ultra): rounds low-poly hero, monster,
+// boss and prop silhouettes smoothly in view space with quadratic normal interpolation while keeping hard creases watertight.
+struct PnPatchTess { float edge[3] : SV_TessFactor; float inside : SV_InsideTessFactor; };
+float pn_edge_pixels(float4 a, float4 b) {
+    const float2 pa = a.xy / max(a.w, 1e-3), pb = b.xy / max(b.w, 1e-3);
+    return length((pa - pb) * 0.5 * rt.xy);
+}
+float pn_edge_weight(float3 na, float3 nb) {
+    const float d = dot(na, nb);
+    return smoothstep(0.25, 0.65, d) * smoothstep(0.9985, 0.985, d);
+}
+float3 pn_safe_norm(float3 v) {
+    const float l2 = dot(v, v);
+    return l2 > 1e-6 ? v * rsqrt(l2) : float3(0.0, 0.0, 1.0);
+}
+PnPatchTess HSPNPatch(InputPatch<VsOut, 3> p) {
+    PnPatchTess t;
+    const float near_w = min(p[0].cur.w, min(p[1].cur.w, p[2].cur.w));
+    const float dfade = 1.0 - smoothstep(42.0, 76.0, near_w);
+    const bool usable = near_w > screen.z * 1.5 && dfade > 0.01 &&
+                        dot(p[0].nv.xyz, p[0].nv.xyz) > 1e-5 &&
+                        dot(p[1].nv.xyz, p[1].nv.xyz) > 1e-5 &&
+                        dot(p[2].nv.xyz, p[2].nv.xyz) > 1e-5;
+    if (!usable) { t.edge[0] = t.edge[1] = t.edge[2] = t.inside = 1.0; return t; }
+    const float3 n0 = pn_safe_norm(p[0].nv.xyz), n1 = pn_safe_norm(p[1].nv.xyz), n2 = pn_safe_norm(p[2].nv.xyz);
+    const float e0 = pn_edge_pixels(p[1].cur, p[2].cur), e1 = pn_edge_pixels(p[2].cur, p[0].cur), e2 = pn_edge_pixels(p[0].cur, p[1].cur);
+    const float w0 = pn_edge_weight(n1, n2), w1 = pn_edge_weight(n2, n0), w2 = pn_edge_weight(n0, n1);
+    const float c0 = sqrt(saturate(1.0 - dot(n1, n2)) * 4.5) * w0;
+    const float c1 = sqrt(saturate(1.0 - dot(n2, n0)) * 4.5) * w1;
+    const float c2 = sqrt(saturate(1.0 - dot(n0, n1)) * 4.5) * w2;
+    t.edge[0] = clamp(1.0 + c0 * (e0 / 11.0) * dfade, 1.0, 5.0);
+    t.edge[1] = clamp(1.0 + c1 * (e1 / 11.0) * dfade, 1.0, 5.0);
+    t.edge[2] = clamp(1.0 + c2 * (e2 / 11.0) * dfade, 1.0, 5.0);
+    t.inside = (t.edge[0] + t.edge[1] + t.edge[2]) * (1.0 / 3.0);
+    return t;
+}
+[domain("tri")] [partitioning("fractional_even")] [outputtopology("triangle_cw")] [outputcontrolpoints(3)] [patchconstantfunc("HSPNPatch")]
+VsOut HSPN(InputPatch<VsOut, 3> p, uint id : SV_OutputControlPointID) { return p[id]; }
+
+float3 pn_ctrl_offset(float3 pa, float3 na, float3 pb, float w_edge, float dfade) {
+    const float3 d = pb - pa;
+    const float elen = length(d);
+    float3 off = -dot(d, na) * na * (0.72 * w_edge * dfade * (1.0 / 3.0));
+    const float olen = length(off);
+    const float cap = 0.14 * elen;
+    if (olen > cap && olen > 1e-6) off *= cap / olen;
+    return off;
+}
+[domain("tri")]
+VsOut DSPN(PnPatchTess t, float3 b : SV_DomainLocation, const OutputPatch<VsOut, 3> p) {
+    VsOut o;
+    o.local_pos = p[0].local_pos * b.x + p[1].local_pos * b.y + p[2].local_pos * b.z;
+    o.uv = p[0].uv * b.x + p[1].uv * b.y + p[2].uv * b.z;
+    o.uv2 = p[0].uv2 * b.x + p[1].uv2 * b.y + p[2].uv2 * b.z;
+    o.uvn = p[0].uvn * b.x + p[1].uvn * b.y + p[2].uvn * b.z;
+    o.col = p[0].col * b.x + p[1].col * b.y + p[2].col * b.z;
+    o.cur = p[0].cur * b.x + p[1].cur * b.y + p[2].cur * b.z;
+    o.prv = p[0].prv * b.x + p[1].prv * b.y + p[2].prv * b.z;
+    o.nv = p[0].nv * b.x + p[1].nv * b.y + p[2].nv * b.z;
+    o.vp = p[0].vp * b.x + p[1].vp * b.y + p[2].vp * b.z;
+    const float l0 = dot(p[0].nv.xyz, p[0].nv.xyz), l1 = dot(p[1].nv.xyz, p[1].nv.xyz), l2 = dot(p[2].nv.xyz, p[2].nv.xyz);
+    const float dfade = 1.0 - smoothstep(42.0, 76.0, o.vp.z);
+    if (l0 > 1e-5 && l1 > 1e-5 && l2 > 1e-5 && dfade > 0.005) {
+        const float3 p0 = p[0].vp.xyz, p1 = p[1].vp.xyz, p2 = p[2].vp.xyz;
+        const float3 n0 = p[0].nv.xyz * rsqrt(l0), n1 = p[1].nv.xyz * rsqrt(l1), n2 = p[2].nv.xyz * rsqrt(l2);
+        const float w01 = pn_edge_weight(n0, n1), w12 = pn_edge_weight(n1, n2), w20 = pn_edge_weight(n2, n0);
+        const float3 b210 = (2.0 * p0 + p1) * (1.0 / 3.0) + pn_ctrl_offset(p0, n0, p1, w01, dfade);
+        const float3 b120 = (2.0 * p1 + p0) * (1.0 / 3.0) + pn_ctrl_offset(p1, n1, p0, w01, dfade);
+        const float3 b021 = (2.0 * p1 + p2) * (1.0 / 3.0) + pn_ctrl_offset(p1, n1, p2, w12, dfade);
+        const float3 b012 = (2.0 * p2 + p1) * (1.0 / 3.0) + pn_ctrl_offset(p2, n2, p1, w12, dfade);
+        const float3 b102 = (2.0 * p2 + p0) * (1.0 / 3.0) + pn_ctrl_offset(p2, n2, p0, w20, dfade);
+        const float3 b201 = (2.0 * p0 + p2) * (1.0 / 3.0) + pn_ctrl_offset(p0, n0, p2, w20, dfade);
+        const float3 E = (b210 + b120 + b021 + b012 + b102 + b201) * (1.0 / 6.0);
+        const float3 V = (p0 + p1 + p2) * (1.0 / 3.0);
+        const float3 b111 = E + (E - V) * 0.5;
+        const float u = b.x, v = b.y, w = b.z;
+        const float u2 = u * u, v2 = v * v, w2 = w * w;
+        const float3 moved = p0 * (u2 * u) + p1 * (v2 * v) + p2 * (w2 * w) +
+                             3.0 * (b210 * u2 * v + b120 * u * v2 + b021 * v2 * w + b012 * v * w2 + b102 * w2 * u + b201 * w * u2) +
+                             6.0 * b111 * u * v * w;
+        const float4 cur_new = project(moved, viewp, screen.w > 0.5);
+        o.prv += cur_new - o.cur;
+        o.cur = cur_new;
+        o.vp.xyz = moved;
+        // Quadratic PN normal interpolation: smooth specular highlights across curved armor and organic limbs
+        const float3 d01 = p1 - p0, d12 = p2 - p1, d20 = p0 - p2;
+        const float v01 = 2.0 * dot(d01, n0 + n1) / max(dot(d01, d01), 1e-5);
+        const float v12 = 2.0 * dot(d12, n1 + n2) / max(dot(d12, d12), 1e-5);
+        const float v20 = 2.0 * dot(d20, n2 + n0) / max(dot(d20, d20), 1e-5);
+        const float3 n01 = pn_safe_norm(n0 + n1 - v01 * d01 * (w01 * dfade));
+        const float3 n12 = pn_safe_norm(n1 + n2 - v12 * d12 * (w12 * dfade));
+        const float3 n20 = pn_safe_norm(n2 + n0 - v20 * d20 * (w20 * dfade));
+        const float3 qn = n0 * u2 + n1 * v2 + n2 * w2 + 2.0 * (n01 * u * v + n12 * v * w + n20 * w * u);
+        const float lin_len = length(o.nv.xyz);
+        if (lin_len > 1e-5) o.nv.xyz = pn_safe_norm(qn) * lin_len;
+    }
     o.pos = o.cur;
     if (zbias != 0.0) {
         const float zz = max(o.vp.z, screen.z);
@@ -450,6 +625,12 @@ float4 sample_tex(Texture2D t, float2 uv, float2 dx, float2 dy, bool cs, bool ct
     if (ct) return t.SampleGrad(s_wc, uv, dx, dy);
     return t.SampleGrad(s_ww, uv, dx, dy);
 }
+float4 sample_tex_lod(Texture2D t, float2 uv, float lod, bool cs, bool ct) {
+    if (cs && ct) return t.SampleLevel(s_cc, uv, lod);
+    if (cs) return t.SampleLevel(s_cw, uv, lod);
+    if (ct) return t.SampleLevel(s_wc, uv, lod);
+    return t.SampleLevel(s_ww, uv, lod);
+}
 
 float fog_factor(float oow) {
     // table fog: 4.12 float of W, index = top six bits, linear between entries
@@ -479,7 +660,7 @@ struct PsOut { float4 col : SV_Target0; float2 mv : SV_Target1; };
 // lookups (colour, normal, roughness, emissive) move to the hit. The light map is not moved: it belongs to the macro surface.
 // The relief fades with the texel density (a joint smaller than a pixel is not relief) and with the grazing angle, and the
 // draws it is not made for (screen, exact, particles, clamped decals, cut-outs) never get relief constants from the host.
-#ifdef GDL_PARALLAX
+#if defined(GDL_PARALLAX) && !defined(GDL_NO_PARALLAX)
 static float2 g_uv_shift = float2(0, 0);       // displacement of the texture coordinate (0 without relief)
 static float2 g_uv_native = float2(0, 0);      // the undisplaced coordinate: the derivatives for filtering come from it
 static float g_relief_shadow = 1.0;            // < 1: the relief shadows itself towards the scene light
@@ -574,7 +755,7 @@ float2 parallax_uv(VsOut i, float2 uv) {
     g_uv_shift = uv_hit - uv;
     g_relief_cavity = 1.0 - strength * 0.30 * 2.0 * max(0.5 - h_hit, 0.0);
     const uint shadow_steps = (rflags >> 4) & 15u;
-    if (shadow_steps > 0u) {
+    if (shadow_steps > 0u && h_hit < 0.999) {
         const float3 L = normalize(-light.xyz);
         const float ndl = dot(N, L);
         if (ndl > 0.05 && light.w > 0.01) {
@@ -586,6 +767,7 @@ float2 parallax_uv(VsOut i, float2 uv) {
                 const float t = float(s) / float(shadow_steps);
                 const float ray_h = h_hit + (1.0 - h_hit) * t;
                 occlusion = max(occlusion, (relief_height_lod(uv_hit + up * t, h_lod, base_mip3, authored) - ray_h) * (1.0 - 0.45 * t));
+                if (occlusion >= 0.20) break;   // saturate(occlusion * 5.0) is already 1.0
             }
             g_relief_shadow = 1.0 - saturate(occlusion * 5.0) * 0.55 * strength * smoothstep(0.05, 0.35, ndl) * saturate(light.w);
         }
@@ -662,7 +844,11 @@ float4 colour_base(VsOut i, out float3 base) {
     if (flags & F_TEX0) {
         // arcade-grid pass: largest level only, as the game draws it
         // A generated mip can average an entire thin cutout below its discard threshold.
+#ifdef GDL_SOLID_OPAQUE
+        const bool native_footprint = atest >= 128;
+#else
         const bool native_footprint = (flags & F_EXACT) || atest >= 128 || (flags & F_DEATH_CUTOUT);
+#endif
         float2 gx = native_footprint ? float2(0, 0) : ddx(PARA_GRAD(uv)), gy = native_footprint ? float2(0, 0) : ddy(PARA_GRAD(uv));
         float4 t;
         if (flags & F_TEX0_POINT) {
@@ -674,12 +860,23 @@ float4 colour_base(VsOut i, out float3 base) {
         } else {
             t = sample_tex(tex0, uv, gx, gy, (flags & F_CLAMP_S0) != 0, (flags & F_CLAMP_T0) != 0);
         }
+#ifndef GDL_SOLID_OPAQUE
         if ((flags & F_DEATH_CUTOUT) && t.a < 0.5) discard;
+        // Lit bomb sprite with GPU fuse fire (rtpad2 bit 28): clip the old 2D spark top half (uv.y < 0.43) and
+        // semi-transparent border halo (t.a < 0.78), keeping the iron bomb body cleanly opaque for depth + G-buffer.
+        if ((rtpad2 & 0x10000000u) != 0u) {
+            if (uv.y < 0.43 || t.a < 0.78) discard;
+            t.a = 1.0;
+        }
+#endif
         tex_rgb = t.rgb; tex_a = t.a;
         base = tex_rgb;
         if (flags & F_TEX1) {
             // TMU1 = light map passed through; TMU0 = base x other (textureMode 0x8C224009)
             float4 l = sample_tex(tex1, i.uv2, ddx(i.uv2), ddy(i.uv2), (flags & F_CLAMP_S1) != 0, (flags & F_CLAMP_T1) != 0);
+#ifdef GDL_SOLID_OPAQUE
+            g_lm_rgb = l.rgb; g_lm_sampled = true; tex_rgb *= RELIGHT_LM(l.rgb);   // lighting mood: baked level remapped
+#else
             // combine modes 9/10 (textureMode 0x85841009): TMU0 colour, alpha = TMU0 alpha x TMU1 alpha; the game reads the
             // TMU1 intensity texture as alpha-8, so its value is in every channel
             if (flags & F_ALPHA_MASK1) {
@@ -690,17 +887,20 @@ float4 colour_base(VsOut i, out float3 base) {
                 else { tex_rgb = l.rgb; tex_a = 1.0; }
                 base = tex_rgb;
             } else { g_lm_rgb = l.rgb; g_lm_sampled = true; tex_rgb *= RELIGHT_LM(l.rgb); }   // lighting mood: baked level remapped
+#endif
         }
     }
     float4 comb = voodoo_combine(tex_rgb, tex_a, i.col);
     float3 c = RELIGHT_SHADE(comb.rgb, i);   // lighting mood: vertex shade / ambient remapped
     float a = comb.a;
+#ifndef GDL_SOLID_OPAQUE
     // ---- alpha test: GREATER than the reference
     if (flags & F_A2C) {
         float ref = (atest + 0.5) / 255.0;
         a = saturate((a - ref) / max(fwidth(a), 1e-4) + 0.5);
         if (a <= 0.0) discard;
     } else if (a * 255.0 <= atest + 0.5) discard;
+#endif
     // ---- table fog (MAME / the port clamp the term, so fog only brightens unless fogc.a is set)
     if ((flags & F_FOG) && (flags & F_FOG_ON)) {
         float3 d = (fogc.rgb - c) * fog_factor(1.0 / max(i.cur.w, 1e-6));
@@ -717,17 +917,18 @@ float derive_pbr_detail(VsOut i, float3 base, inout float3 n, inout float roughn
     float2 uv = PARA_UV((flags & F_AFFINE) ? i.uvn : i.uv);
     uint width, height, levels;
     tex0.GetDimensions(0, width, height, levels);
-    float2 texel = 1.0 / max(float2(width, height), float2(1.0, 1.0));
-    // Match the base texture footprint: forced mip zero makes distant detail shimmer.
+    float2 tsize = max(float2(width, height), float2(1.0, 1.0));
+    float2 texel = 1.0 / tsize;
+    // Match the base texture footprint: explicit mip level avoids 8x 16x-anisotropic SampleGrad taps for auxiliary luma derivatives.
     float2 duv_dx = ddx(PARA_GRAD(uv)), duv_dy = ddy(PARA_GRAD(uv));
-    float hl = texture_luma(sample_tex(tex0, uv - float2(texel.x, 0), duv_dx, duv_dy,
-                                       (flags & F_CLAMP_S0) != 0, (flags & F_CLAMP_T0) != 0).rgb);
-    float hr = texture_luma(sample_tex(tex0, uv + float2(texel.x, 0), duv_dx, duv_dy,
-                                       (flags & F_CLAMP_S0) != 0, (flags & F_CLAMP_T0) != 0).rgb);
-    float hd = texture_luma(sample_tex(tex0, uv - float2(0, texel.y), duv_dx, duv_dy,
-                                       (flags & F_CLAMP_S0) != 0, (flags & F_CLAMP_T0) != 0).rgb);
-    float hu = texture_luma(sample_tex(tex0, uv + float2(0, texel.y), duv_dx, duv_dy,
-                                       (flags & F_CLAMP_S0) != 0, (flags & F_CLAMP_T0) != 0).rgb);
+    float2 dx_t = duv_dx * tsize, dy_t = duv_dy * tsize;
+    float footprint2 = max(dot(dx_t, dx_t), dot(dy_t, dy_t));
+    float detail_lod = max(0.0, 0.5 * log2(max(footprint2, 1e-6)));
+    bool clampS0 = (flags & F_CLAMP_S0) != 0, clampT0 = (flags & F_CLAMP_T0) != 0;
+    float hl = texture_luma(sample_tex_lod(tex0, uv - float2(texel.x, 0), detail_lod, clampS0, clampT0).rgb);
+    float hr = texture_luma(sample_tex_lod(tex0, uv + float2(texel.x, 0), detail_lod, clampS0, clampT0).rgb);
+    float hd = texture_luma(sample_tex_lod(tex0, uv - float2(0, texel.y), detail_lod, clampS0, clampT0).rgb);
+    float hu = texture_luma(sample_tex_lod(tex0, uv + float2(0, texel.y), detail_lod, clampS0, clampT0).rgb);
     float detailGain = 1.0;
     const bool remaster = visual.y > 1.5;
     const bool reliefSurface = rtmaterial.x != 4.0 && rtmaterial.x != 6.0;
@@ -738,10 +939,15 @@ float derive_pbr_detail(VsOut i, float3 base, inout float3 n, inout float roughn
     float3 tangent = ddy(i.vp.xyz) * duv_dx.y - ddx(i.vp.xyz) * duv_dy.y;
     float3 bitangent = ddx(i.vp.xyz) * duv_dy.x - ddy(i.vp.xyz) * duv_dx.x;
     float tangent_len2 = dot(tangent, tangent), bitangent_len2 = dot(bitangent, bitangent);
-    if (abs(determinant) > 1e-12 && tangent_len2 > 1e-12 && bitangent_len2 > 1e-12) {
+    bool has_frame = abs(determinant) > 1e-12 && tangent_len2 > 1e-12 && bitangent_len2 > 1e-12;
+    if (has_frame) {
         tangent *= sign(determinant) * rsqrt(tangent_len2);
         bitangent *= sign(determinant) * rsqrt(bitangent_len2);
-        n = normalize(n - tangent * slope.x * relief - bitangent * slope.y * relief);
+        float2 pert = slope * relief;
+        const float plen2 = dot(pert, pert);
+        // Limit derived tilt to ~30 deg so sharp painted edges never spark or invert
+        if (plen2 > 0.25) pert *= rsqrt(plen2 / 0.25);
+        n = normalize(n - tangent * pert.x - bitangent * pert.y);
     }
     const float texture_variation = saturate((abs(slope.x) + abs(slope.y)) * 2.5);
     roughness = lerp(roughness, saturate(roughness * 0.82 + texture_variation * 0.28 + 0.06), 0.7);
@@ -753,35 +959,53 @@ float derive_pbr_detail(VsOut i, float3 base, inout float3 n, inout float roughn
         // below a pixel so distant floor tiles retain their authored silhouette.
         float centre = texture_luma(base);
         float surround = (hl + hr + hd + hu) * 0.25;
-        float footprint = max(length(duv_dx / texel), length(duv_dy / texel));
+        float footprint = sqrt(footprint2);
         float resolve = 1.0 - smoothstep(0.65, 2.0, footprint);
         // A broader relief band brings out carved joints, plank seams and
         // painted folds even where the immediate neighbours interpolate flat.
-        bool clampS = (flags & F_CLAMP_S0) != 0, clampT = (flags & F_CLAMP_T0) != 0;
-        float2 radius = texel * 3.0;
-        float broad = 0.25 * (
-            texture_luma(sample_tex(tex0, uv + radius, duv_dx, duv_dy, clampS, clampT).rgb) +
-            texture_luma(sample_tex(tex0, uv - radius, duv_dx, duv_dy, clampS, clampT).rgb) +
-            texture_luma(sample_tex(tex0, uv + float2(radius.x,-radius.y), duv_dx, duv_dy, clampS, clampT).rgb) +
-            texture_luma(sample_tex(tex0, uv + float2(-radius.x,radius.y), duv_dx, duv_dy, clampS, clampT).rgb));
-        float ridge = clamp((centre - surround) + 0.85 * (centre - broad), -0.23, 0.23);
-        ridge *= 1.0 - smoothstep(1.2, 4.0, footprint);
+        float ridge = 0.0;
+        if (footprint < 4.0) {
+            float2 radius = texel * 3.0;
+            float broad = 0.25 * (
+                texture_luma(sample_tex_lod(tex0, uv + radius, detail_lod, clampS0, clampT0).rgb) +
+                texture_luma(sample_tex_lod(tex0, uv - radius, detail_lod, clampS0, clampT0).rgb) +
+                texture_luma(sample_tex_lod(tex0, uv + float2(radius.x,-radius.y), detail_lod, clampS0, clampT0).rgb) +
+                texture_luma(sample_tex_lod(tex0, uv + float2(-radius.x,radius.y), detail_lod, clampS0, clampT0).rgb));
+            ridge = clamp((centre - surround) + 0.85 * (centre - broad), -0.23, 0.23);
+            ridge *= 1.0 - smoothstep(1.2, 4.0, footprint);
+        }
         uint finishKind = (rtpad2 >> 1) & 0xFFu;   // bit 31 is RT_CUTOUT_CARD
         if (finishKind >= 1u && finishKind <= 5u) {
-            // Grain follows the original UVs. Suppress each frequency as it
-            // approaches Nyquist, including on steeply receding surfaces.
+            // Material-specific micro-grain following original UVs; band-limited before Nyquist to avoid shimmer.
             float2 coord = uv / texel;
             float2 axis = finishKind == 3u ? float2(0.09, 0.77) :
+                          finishKind == 4u ? float2(0.14, 0.88) :
                           finishKind == 2u ? float2(0.66, 0.19) : float2(0.57, 0.41);
-            float phase = dot(coord,axis);
-            float bandwidth = abs(dot(duv_dx / texel,axis)) + abs(dot(duv_dy / texel,axis));
+            float phase = dot(coord, axis);
+            float bandwidth = abs(dot(duv_dx / texel, axis)) + abs(dot(duv_dy / texel, axis));
             float envelope = 1.0 - smoothstep(0.18, 0.5, bandwidth);
-            float grain = sin(6.283185 * phase + 2.0 * sin(dot(coord,float2(0.37,0.23))));
-            if (finishKind == 1u || finishKind == 5u)
-                grain *= cos(dot(coord,float2(2.4,-3.1)));
-            float amplitude = finishKind == 4u ? 0.022 : finishKind == 1u ? 0.075 : 0.052;
-            detailGain += amplitude * grain * envelope * resolve;
-            roughness += grain * envelope * resolve * 0.045;
+            float warp = 2.0 * sin(dot(coord, float2(0.37, 0.23)));
+            float grain = sin(6.283185 * phase + warp);
+            float grain2 = cos(6.283185 * (phase * 1.93) - warp * 0.6);
+            if (finishKind == 1u) {
+                // Stone: dual-octave mineral speckle
+                grain = grain * cos(dot(coord, float2(2.4, -3.1))) * 0.65 + grain2 * sin(dot(coord, float2(-1.7, 2.9))) * 0.35;
+            } else if (finishKind == 5u) {
+                // Fabric: orthogonal thread weave
+                grain = 0.5 * (sin(6.283185 * coord.x * 0.85) * cos(6.283185 * coord.y * 0.85) + grain * 0.4);
+            } else if (finishKind == 3u || finishKind == 4u) {
+                // Timber / brushed metal: stretched fibrous / brushed streaks
+                grain = grain * 0.70 + grain2 * 0.30;
+            }
+            float amplitude = finishKind == 4u ? 0.026 : finishKind == 1u ? 0.075 : finishKind == 3u ? 0.058 : 0.050;
+            float env_res = envelope * resolve;
+            detailGain += amplitude * grain * env_res;
+            roughness += grain * env_res * (finishKind == 4u ? 0.055 : 0.048);
+            if (has_frame && env_res > 0.02) {
+                // Subtle tactile normal micro-perturbation aligned with the grain
+                const float micro_s = (finishKind == 1u ? 0.065 : finishKind == 3u ? 0.055 : finishKind == 4u ? 0.032 : 0.040) * env_res;
+                n = normalize(n + (tangent * grain + bitangent * grain2) * micro_s);
+            }
         }
         detailGain += ridge * lerp(1.15, 0.55, rtmaterial.z);
         roughness = clamp(roughness + (texture_variation * 0.13 - ridge * 0.8) * resolve, 0.08, 1.0);
@@ -813,8 +1037,8 @@ float2 material_height_emissive(float2 uv, float2 gx, float2 gy) { return materi
 //   emis     emissive mask * gain (0 without maps)
 //   albedo   colour multiplier (entry tint and optional albedo override)
 bool apply_material_maps(VsOut i, float3 base, inout float3 n, inout float roughness, inout float metallic,
-                         out float relief, out float emis, out float3 albedo) {
-    relief = 0.0; emis = 0.0; albedo = float3(1.0, 1.0, 1.0);
+                         out float relief, out float emis, out float3 albedo, out float cavity) {
+    relief = 0.0; emis = 0.0; albedo = float3(1.0, 1.0, 1.0); cavity = 1.0;
     if (!material_maps_active()) return false;
     const uint mask = (uint)(matmap.x + 0.5);
     const float2 uv = material_uv(i);
@@ -850,12 +1074,24 @@ bool apply_material_maps(VsOut i, float3 base, inout float3 n, inout float rough
     if (mask & 2u) {
         const float2 rm = material_tex(mat_rm, uv, gx, gy).rg;
         metallic = rm.y;
-        // readability guard: a dielectric stays broad (a narrow lobe on a painted normal sparkles in blotches); only
-        // metal, water and glass may be glossy
-        const float rough_floor = (rtmaterial.x > 7.5 && rtmaterial.x < 9.5) ? 0.06 : lerp(0.42, 0.06, metallic);
+        // Geometric Specular AA in shade_pixel prevents distant normal sparkle, so glossy dielectrics (ice, gems,
+        // polished marble, glazed tile) can safely reach 0.20 while rough stone/wood/cloth stay at their authored 0.70-0.92.
+        const float rough_floor = (rtmaterial.x > 7.5 && rtmaterial.x < 9.5) ? 0.06 : lerp(0.20, 0.06, metallic);
         roughness = clamp(rm.x + mattint.w, rough_floor, 1.0);
     }
-    if (mask & 4u) emis = material_tex(mat_he, uv, gx, gy).g * matmap.z;
+    if (mask & 4u) {
+        const float2 he = material_tex(mat_he, uv, gx, gy).rg;
+        emis = he.y * matmap.z;
+        // Micro-cavity / crevice AO from authored height map (0 = deep mortar/crack, 0.5 = flat face, 1 = raised bevel).
+        // Fade with texel footprint so distant surfaces never alias or darken artificially.
+        uint hw, hh, hl;
+        mat_he.GetDimensions(0, hw, hh, hl);
+        const float2 hsize = max(float2(hw, hh), float2(1.0, 1.0));
+        const float hfoot = max(length(duv_dx * hsize), length(duv_dy * hsize));
+        const float hresolve = 1.0 - smoothstep(1.2, 4.0, hfoot);
+        const float cav_raw = lerp(0.62, 1.04, smoothstep(0.18, 0.68, he.x));
+        cavity = lerp(1.0, cav_raw, hresolve);
+    }
     albedo = mattint.rgb;
     if (mask & 8u) {
         const float4 al = material_tex(mat_al, uv, gx, gy);
@@ -982,6 +1218,84 @@ float3 summon_light(float3 c, float3 base, float3 nrm, VsOut i, float front) {
     return c;
 }
 
+// Procedural gothic post beacon (BEACONBRIGHT on Sky/Spire docks, rtpad2 bit 29): replaces the 16x32 stepped flipbook
+// (and its occasional corrupt opaque frame) with a crisp forged-iron post, lantern collar/finial, and continuously pulsing
+// crimson-rose beacon glow + micro-rays. Never samples tex0, so corrupt frames cannot leak through.
+static const uint RT_BEACON_CARD = 0x20000000u;
+float beacon_card_solid(float2 uv, out float collar_mask, out float cap_mask, out float cage_mask) {
+    const float dx = uv.x - 0.5;
+    const float ax = abs(dx);
+    const float v = uv.y;
+    // Tapered forged-iron shaft from base (v=1) to lantern collar (v=0.28)
+    const float shaft_t = saturate((v - 0.28) / 0.72);
+    const float shaft_w = lerp(0.044, 0.068, shaft_t);
+    const float shaft = smoothstep(shaft_w + 0.008, shaft_w - 0.008, ax) * smoothstep(0.265, 0.295, v);
+    // Flared wrought-iron lantern socket / collar under the glowing globe (v ~ 0.245..0.305)
+    const float col_y = (v - 0.272) / 0.032;
+    const float col_w = 0.086 * sqrt(saturate(1.0 - col_y * col_y * 0.55));
+    collar_mask = smoothstep(col_w + 0.008, col_w - 0.008, ax) * smoothstep(1.15, 0.75, abs(col_y));
+    // Small gothic finial cap above the globe (v ~ 0.085..0.135)
+    const float cap_t = saturate((v - 0.085) / 0.050);
+    const float cap_w = lerp(0.006, 0.072, pow(cap_t, 0.75));
+    cap_mask = smoothstep(cap_w + 0.007, cap_w - 0.007, ax) * smoothstep(0.080, 0.095, v) * smoothstep(0.142, 0.128, v);
+    // Subtle lantern cage side bars framing the glass globe (v ~ 0.13..0.26)
+    const float rib = smoothstep(0.011, 0.004, abs(ax - 0.054)) * smoothstep(0.125, 0.145, v) * smoothstep(0.268, 0.248, v);
+    cage_mask = rib;
+    return saturate(max(max(shaft, collar_mask), max(cap_mask, cage_mask * 0.78)));
+}
+float4 beacon_card_light(VsOut i) {
+    const float2 uv = saturate((flags & F_AFFINE) ? i.uvn : i.uv);
+    const float t = particle.x;
+    const float seed = particle.y;
+    // Smooth continuous lighthouse pulse (~0.95 Hz, synchronized with dynamic light in scene_emitters.inl)
+    const float wave = 0.5 - 0.5 * cos(frac(t * 0.95) * 6.2831853);
+    const float pulse = pow(saturate(wave), 1.65);
+    const float shimmer = 0.95 + 0.05 * sin(t * 17.3 + seed * 41.0) * cos(t * 11.7 + seed * 23.0);
+    const float p = (0.14 + 0.86 * pulse) * shimmer;
+
+    float collar_m, cap_m, cage_m;
+    const float solid = beacon_card_solid(uv, collar_m, cap_m, cage_m);
+    const float dx = uv.x - 0.5;
+    const float v = uv.y;
+    const float shaft_w = lerp(0.044, 0.068, saturate((v - 0.28) / 0.72));
+    const float nx = clamp(dx / max(shaft_w, 0.02), -1.0, 1.0);
+    const float nz = sqrt(saturate(1.0 - nx * nx));
+
+    // Shaded forged-iron / aged-bronze post + warm top-down light from the beacon above
+    float3 metal = lerp(float3(0.05, 0.035, 0.028), float3(0.19, 0.13, 0.085), pow(nz, 2.4));
+    metal += float3(0.04, 0.055, 0.08) * pow(saturate(-nx * 0.7 + 0.3), 2.8);   // subtle cool moonlight rim
+    const float collar_bevel = collar_m * smoothstep(0.290, 0.255, v);
+    const float cap_under = cap_m * smoothstep(0.108, 0.135, v);
+    const float shaft_lit = exp(-max(v - 0.26, 0.0) * 5.8) * (0.30 + 0.70 * nz);
+    const float3 warm_reflect = float3(1.00, 0.28, 0.24) * p;
+    metal += warm_reflect * (shaft_lit * 0.65 + collar_bevel * 1.15 + cap_under * 0.95 + cage_m * 0.75);
+    const float fogk = fog_share(i);
+    metal = lerp(metal, fogc.rgb, fogk * 0.75);
+
+    // World-isotropic coordinates around the glass globe centre (0.5, 0.195) on the tall post card
+    const float2 q = float2(dx, (v - 0.195) * 3.35);
+    const float r = length(q);
+    // Strict radial window before quad boundary (r = 0.48) so edges never clip
+    const float edge_mask = smoothstep(0.48, 0.24, r);
+    // Incandescent filament core + inner ruby-rose corona + soft atmospheric halo
+    const float core = exp(-r * r * 115.0) * (0.32 + 1.05 * p);
+    const float inner = exp(-r * r * 22.0) * (0.22 + 1.05 * p);
+    const float halo = pow(saturate(1.0 - r / 0.47), 2.4) * (0.12 + 0.92 * p) * edge_mask;
+    // Delicate starlight micro-rays at peak flare
+    const float ray_h = exp(-abs(q.y) * 38.0) * exp(-abs(q.x) * 5.8);
+    const float ray_v = exp(-abs(q.x) * 40.0) * exp(-abs(q.y) * 6.5);
+    const float2 qr = float2(q.x + q.y, q.x - q.y) * 0.70710678;
+    const float ray_d = (exp(-abs(qr.y) * 48.0) * exp(-abs(qr.x) * 8.5) + exp(-abs(qr.x) * 48.0) * exp(-abs(qr.y) * 8.5)) * 0.48;
+    const float rays = (ray_h + ray_v * 0.72 + ray_d) * pulse * pulse * shimmer * smoothstep(0.45, 0.14, r);
+
+    const float3 col_halo = float3(0.96, 0.16, 0.26);
+    const float3 col_inner = float3(1.00, 0.42, 0.44);
+    const float3 col_core = float3(1.00, 0.94, 0.90);
+    float3 light = col_halo * halo * 1.30 + col_inner * inner * 1.10 + col_core * core * 1.35 + lerp(col_inner, col_core, 0.55) * rays * 0.85;
+    light *= (1.0 - fogk * 0.85);
+    return float4(metal * solid + light, solid);
+}
+
 // Lamp / lantern / hearth glow cards (F_GLOW_CARD: the Sky decks' post beacons BEACONBRIGHT, lamps, lanterns, candles,
 // the hearth fire logs H_FIREWOOD, the fire-portal sheets FIRE_PORT_BK*), re-made. The arcade draws them alpha-blended
 // (SRC_ALPHA / INV_SRC_ALPHA): when a beacon pulses down its colour falls while the card's alpha stays, so the card
@@ -993,6 +1307,7 @@ float3 summon_light(float3 c, float3 base, float3 nrm, VsOut i, float front) {
 // distance fog fades it. Returns premultiplied rgb and the solid coverage.
 float glow_emissive_share(float3 rgb) { return smoothstep(0.42, 0.82, max(rgb.r, max(rgb.g, rgb.b))); }
 float4 glow_card_light(VsOut i, float3 shaded) {
+    if ((rtpad2 & RT_BEACON_CARD) != 0u) return beacon_card_light(i);
     const float2 uv = (flags & F_AFFINE) ? i.uvn : i.uv;
     const float4 sharp = tex0.SampleBias(s_cc, uv, 0.75);
     const float4 soft = tex0.SampleBias(s_cc, uv, 3.0);
@@ -1016,7 +1331,13 @@ float4 glow_card_light(VsOut i, float3 shaded) {
     return float4(shaded * solid + light, solid);
 }
 // the card owns the ray-tracing G-buffer where its texel is at least half opaque (PSRT)
-bool glow_card_owns(VsOut i) { return tex0.SampleBias(s_cc, (flags & F_AFFINE) ? i.uvn : i.uv, 0.75).a >= 0.5; }
+bool glow_card_owns(VsOut i) {
+    if ((rtpad2 & RT_BEACON_CARD) != 0u) {
+        float c1, c2, c3;
+        return beacon_card_solid(saturate((flags & F_AFFINE) ? i.uvn : i.uv), c1, c2, c3) >= 0.5;
+    }
+    return tex0.SampleBias(s_cc, (flags & F_AFFINE) ? i.uvn : i.uv, 0.75).a >= 0.5;
+}
 
 #ifdef GDL_FLUIDS
 // ---- fluids in the main pixel shader (docs/NEXTGEN_OPTIONS_fluids.md): lava (kind 1) and ice (kind 2), rtpad2 bits 12..13.
@@ -1318,8 +1639,56 @@ float3 lava_shade(VsOut i, float3 c, float3 base, float3 nrm) {
     col += max(fogc.rgb - col, 0.0) * fogk * lerp(1.0, 0.45, molten);
     return col;
 }
-// Light the lava throws on what stands near it, with the ray tracing off: every lava volume lights surfaces within about 14 world units,
-// more the more a surface faces it. Built from the volumes of the Frame constants (scene_fluids.inl fluid_build_boxes).
+// Animated dual-layer interference caustics (band-limited so zero aliasing at distance)
+float env_caustic_pattern(float2 p, float t, float foot) {
+    const float fade = 1.0 - smoothstep(0.18, 0.55, foot);
+    if (fade <= 0.01) return 0.0;
+    const float2 a = p * 0.72 + float2(t * 0.42, -t * 0.31);
+    const float2 b = float2(p.x * 0.54 - p.y * 0.48, p.x * 0.48 + p.y * 0.54) + float2(-t * 0.35, t * 0.27);
+    const float w1 = abs(sin(a.x + 0.65 * sin(a.y * 1.3 + t * 0.5)) + sin(a.y + 0.65 * cos(a.x * 1.15 - t * 0.4)));
+    const float w2 = abs(sin(b.x + 0.60 * cos(b.y * 1.25 - t * 0.45)) + sin(b.y + 0.60 * sin(b.x * 1.2 + t * 0.35)));
+    const float u = saturate(1.0 - 0.52 * min(w1, w2));
+    const float c = u * u * u * sqrt(u);
+    return c * fade;
+}
+// Projected wall/arch/ceiling water caustics onto geometry near/above water volumes
+float3 water_caustics_add(VsOut i, float3 nrm, float3 base, float foot) {
+    const float3 wp = fl_world(i);
+    float3 wn = float3(0.0, 1.0, 0.0);
+    bool have_n = false;
+    float sum = 0.0;
+    [loop] for (uint k = 0; k < (uint)water_n.x; ++k) {
+        const float4 b = water_box[k];
+        const float top = water_top[k >> 2][k & 3];
+        if (wp.y < top - 1.5 || wp.y > top + 12.5) continue;
+        const float3 q = float3(clamp(wp.x, b.x, b.z), top, clamp(wp.z, b.y, b.w));
+        const float3 d = wp - q;
+        const float d2 = dot(d, d);
+        if (d2 >= 144.0) continue;
+        if (!have_n) {
+            float3 n = nrm;
+            if (dot(n, i.vp.xyz) > 0.0) n = -n;
+            wn = normalize(float3(dot(world_x.xyz, n), dot(world_y.xyz, n), dot(world_z.xyz, n)));
+            have_n = true;
+        }
+        // Strongest on vertical walls, arches, bridge undersides and hero legs facing the water surface
+        const float dist = max(sqrt(d2), 0.05);
+        const float att = saturate(1.0 - dist / 12.0);
+        const float face = saturate(dot(wn, -d / dist) * 0.55 + 0.45) * smoothstep(0.96, 0.55, wn.y);
+        const float h_fade = smoothstep(-0.8, 0.35, wp.y - top) * (1.0 - smoothstep(4.5, 12.0, wp.y - top));
+        sum += att * att * face * h_fade;
+    }
+    [branch] if (sum <= 0.004) return 0.0;
+    const float2 cp = float2(wp.x + wp.z * 0.55, wp.y * 1.15 - wp.z * 0.45);
+    const float pat = env_caustic_pattern(cp, jit.z, foot);
+    const int realm = (int)(water_n.z + 0.5);
+    float3 tint = float3(0.42, 0.78, 0.88);
+    if (realm == 4) tint = float3(0.46, 0.88, 0.52);        // forest marsh emerald caustics
+    else if (realm == 3 || realm == 5) tint = float3(0.70, 0.88, 0.72); // desert/temple oasis aqua-gold
+    else if (realm == 7 || realm == 1) tint = float3(0.48, 0.68, 0.86); // castle/town cool moonlight water ripples
+    return base * tint * (min(sum, 1.2) * pat * water_n.y * 0.42) * (1.0 - fog_share(i));
+}
+// Light the lava throws on what stands near it: full glow with RT off, plus animated molten caustic ripples even on RT frames
 float lava_glow_sum(VsOut i, float3 nrm) {
     const float3 wp = fl_world(i);
     float3 wn = float3(0.0, 1.0, 0.0);
@@ -1551,11 +1920,76 @@ struct ShadeRtCache {
     float roughness, metal, emission, relief_gain, map_emis, fog_s;
     float3 map_albedo;
     bool maps;
-    float cm_rough, cm_hair, cm_metal, cm_skin;
+    float cm_rough, cm_hair, cm_metal, cm_skin, cm_emit;
     float3 cm_n;
     bool has_cm;
+    float3 vp_dx, vp_dy, ng;
 };
 static ShadeRtCache g_rt_cache;
+
+#ifndef GDL_SOLID_OPAQUE
+// Real-time procedural living mist (spfx.w ~ 2) and volumetric cloud (spfx.w ~ 3) for the stage-select hub.
+float hub_hash(float2 p) {
+    float3 p3 = frac(float3(p.xyx) * 0.1031);
+    p3 += dot(p3, p3.yzx + 33.33);
+    return frac((p3.x + p3.y) * p3.z);
+}
+float hub_noise(float2 p) {
+    const float2 i0 = floor(p), f = p - i0;
+    const float2 u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+    return lerp(lerp(hub_hash(i0), hub_hash(i0 + float2(1.0, 0.0)), u.x),
+                lerp(hub_hash(i0 + float2(0.0, 1.0)), hub_hash(i0 + float2(1.0, 1.0)), u.x), u.y);
+}
+float hub_fbm(float2 p, int oct) {
+    const float2x2 rot = float2x2(0.80, 0.60, -0.60, 0.80);
+    float s = 0.0, amp = 0.52;
+    [unroll] for (int k = 0; k < 4; ++k) {
+        if (k >= oct) break;
+        s += amp * hub_noise(p);
+        p = mul(rot, p) * 2.03 + float2(17.1, 31.7);
+        amp *= 0.50;
+    }
+    return s;
+}
+float4 hub_living_fx(float2 uv_packed, float4 col, float tm, float mode) {
+    const float2 id = floor(uv_packed);
+    const float2 q = frac(uv_packed);
+    const float2 p = q * 2.0 - 1.0;
+    const float2 seed = float2(id.x * 13.7 + id.y * 5.3, id.y * 19.1 + id.x * 7.9);
+    if (mode < 2.5) {
+        // Living curling mist / ground fog wisps (domain-warped multi-octave fBm + self-shadowed rim)
+        const float t = tm * 0.15;
+        const float2 w = float2(hub_fbm(p * 1.45 + seed + float2(t * 0.65, -t * 0.25), 3),
+                                hub_fbm(p * 1.45 + seed + float2(5.2 - t * 0.45, 1.3 + t * 0.35), 3)) - 0.5;
+        const float n1 = hub_fbm(p * float2(1.85, 2.45) + w * 1.35 + seed + float2(t * 0.85, -t * 0.15), 4);
+        const float n2 = hub_fbm(p * float2(3.10, 3.70) - w * 0.90 + seed * 1.7 + float2(-t * 0.55, t * 0.22), 3);
+        const float raw = n1 * 0.64 + n2 * 0.36;
+        const float r2 = dot(p, p);
+        const float mask = smoothstep(0.98, 0.08, r2) * smoothstep(1.06, 0.16, r2 + dot(w, p) * 0.28);
+        const float dens = smoothstep(0.20, 0.82, raw) * mask;
+        const float n_up = hub_fbm((p + float2(0.06, -0.16)) * float2(1.85, 2.45) + w * 1.35 + seed + float2(t * 0.85, -t * 0.15), 3);
+        const float lit = saturate(0.56 + 1.45 * (n1 - n_up) + 0.28 * (-p.y));
+        const float rim = exp(-abs(dens - 0.34) * 5.5) * saturate(0.55 - p.y * 0.7) * mask;
+        return float4(col.rgb * (0.48 + 0.74 * lit + 0.26 * rim), saturate(col.a * dens));
+    } else {
+        // Living volumetric billowing clouds / storm banks / volcanic plumes
+        const float t = tm * 0.085;
+        const float r2 = p.x * p.x * 0.88 + (p.y > 0.0 ? p.y * p.y * 1.50 : p.y * p.y * 0.86);
+        const float mask = smoothstep(0.98, 0.06, r2);
+        const float2 w = float2(hub_fbm(p * 1.60 + seed + float2(t * 0.45, -t * 0.20), 2),
+                                hub_fbm(p * 1.60 + seed + float2(4.1 - t * 0.35, 2.7 + t * 0.25), 2)) - 0.5;
+        const float f1 = hub_fbm(p * 2.15 + w * 0.95 + seed + float2(t * 0.35, -t * 0.12), 4);
+        const float f2 = 1.0 - abs(hub_fbm(p * 3.50 - w * 0.65 + seed * 1.3 + float2(-t * 0.22, t * 0.18), 3) * 2.0 - 1.0);
+        const float raw = f1 * 0.68 + f2 * 0.32;
+        const float dens = saturate((raw * 1.35 - 0.24) * 2.0) * mask * smoothstep(0.98, 0.20, r2 + (0.50 - raw) * 0.35);
+        const float f_up = hub_fbm((p + float2(0.08, -0.18)) * 2.15 + w * 0.95 + seed + float2(t * 0.35, -t * 0.12), 3);
+        const float shade = saturate(0.36 + 1.55 * (f1 - f_up) + 0.38 * (-p.y));
+        const float powder = 0.66 + 0.34 * (1.0 - exp(-dens * 3.0));
+        const float rim = saturate(1.0 - dens * 1.35) * saturate(0.50 - p.y) * mask * 0.30;
+        return float4(col.rgb * ((0.38 + 0.82 * shade) * powder + rim), saturate(col.a * dens));
+    }
+}
+#endif
 
 PsOut shade_pixel(VsOut i, out float3 base) {
     g_rt_cache = (ShadeRtCache)0;
@@ -1568,39 +2002,54 @@ PsOut shade_pixel(VsOut i, out float3 base) {
 #ifdef GDL_SLIME
     o.depth = i.pos.z;
 #endif
+#ifdef GDL_SOLID_OPAQUE
+    const float summon_at = 0.0;
+    float4 ca = colour_base(i, base);
+#else
     const float summon_at = summon_front(i);   // before any texture or lighting work: unformed pixels are discarded
     float4 ca;
     if (flags & F_HOST_GLOW) {
-        const float4 falloff = tex0.Sample(s_cc, i.uv);
         base = i.col.rgb;
-        ca = float4(i.col.rgb * falloff.rgb, i.col.a * falloff.a);
-        if (flags & F_ALPHA_MASK1) {   // realm hub heat haze (scene_realm_hub_fx.h kHeat): rg = screen offset (1080p pixels), the copy of the picture in t2
-            const int2 sp = clamp(int2(i.pos.xy + i.col.rg * falloff.a * (rt.y / 1080.0)), int2(0, 0), int2(rt.xy) - 1);
-            ca = float4(dsttex.Load(int3(sp, 0)).rgb, i.col.a * falloff.a);
-        } else if (flags & F_ENV1) {   // realm-hub heat haze (scene_realm_hub_fx.h kHaze): the copied picture, rippled; r amplitude, g phase (whole turns, so it loops seamlessly), b ripple scale
-            const float s = rt.y / 1080.0, ph = i.col.g * 6.2831853, k = (0.6 + i.col.b) / s;
-            const float2 q = i.pos.xy;
-            const float2 off = float2(sin(q.y * 0.19 * k + ph) + 0.55 * sin(q.y * 0.43 * k - ph * 2.0 + q.x * 0.031 * k),
-                                      0.45 * sin(q.x * 0.11 * k + ph) + 0.35 * sin(q.y * 0.27 * k - ph)) * i.col.r * 7.0 * s;
-            ca = float4(dsttex.Load(int3(clamp(int2(q + off), int2(0, 0), int2(rt.xy) - 1), 0)).rgb, i.col.a * falloff.a);
-            base = ca.rgb;
+        if (spfx.w > 1.5) {
+            ca = hub_living_fx(i.uv, i.col, spfx.z, spfx.w);
+        } else {
+            const float4 falloff = tex0.Sample(s_cc, i.uv);
+            ca = float4(i.col.rgb * falloff.rgb, i.col.a * falloff.a);
+            if (flags & F_ALPHA_MASK1) {   // realm hub heat haze (scene_realm_hub_fx.h kHeat): rg = screen offset (1080p pixels), the copy of the picture in t2
+                const int2 sp = clamp(int2(i.pos.xy + i.col.rg * falloff.a * (rt.y / 1080.0)), int2(0, 0), int2(rt.xy) - 1);
+                ca = float4(dsttex.Load(int3(sp, 0)).rgb, i.col.a * falloff.a);
+            } else if (flags & F_ENV1) {   // realm-hub heat haze (scene_realm_hub_fx.h kHaze): the copied picture, rippled; r amplitude, g phase (whole turns, so it loops seamlessly), b ripple scale
+                const float s = rt.y / 1080.0, ph = i.col.g * 6.2831853, k = (0.6 + i.col.b) / s;
+                const float2 q = i.pos.xy;
+                const float2 off = float2(sin(q.y * 0.19 * k + ph) + 0.55 * sin(q.y * 0.43 * k - ph * 2.0 + q.x * 0.031 * k),
+                                          0.45 * sin(q.x * 0.11 * k + ph) + 0.35 * sin(q.y * 0.27 * k - ph)) * i.col.r * 7.0 * s;
+                ca = float4(dsttex.Load(int3(clamp(int2(q + off), int2(0, 0), int2(rt.xy) - 1), 0)).rgb, i.col.a * falloff.a);
+                base = ca.rgb;
+            }
         }
     } else {
         ca = colour_base(i, base);
     }
+#endif
     float3 c = ca.rgb;
     float a = ca.a;
-#ifdef GDL_PARALLAX
+#if defined(GDL_PARALLAX) && !defined(GDL_NO_PARALLAX)
     if (!(flags & (F_SCREEN | F_EXACT))) c = relief_apply(c, base, i);   // never on the 2D layer (HUD, text, menus)
 #endif
+#ifdef GDL_SOLID_OPAQUE
+    const bool scene_surface = true;
+#else
     const bool scene_surface = !(flags & (F_SCREEN | F_EXACT));
+#endif
     const float fog_s = fog_share(i);
     g_rt_cache.fog_s = fog_s;
     const float material_class = rtmaterial.x;
-    float3 ng = cross(ddy(i.vp.xyz), ddx(i.vp.xyz));
+    const float3 vp_dx = ddx(i.vp.xyz), vp_dy = ddy(i.vp.xyz);
+    float3 ng = cross(vp_dy, vp_dx);
     float lg = length(ng);
     ng = lg > 1e-12 ? ng / lg : float3(0, 0, -1);
     if (dot(ng, i.vp.xyz) > 0.0) ng = -ng;
+    g_rt_cache.vp_dx = vp_dx; g_rt_cache.vp_dy = vp_dy; g_rt_cache.ng = ng;
     float3 nrm = ng;
     float lr = length(i.nv.xyz);
     if (lr > 0.1) { nrm = i.nv.xyz / lr; if (dot(nrm, ng) < 0.0) nrm = -nrm; }
@@ -1611,22 +2060,40 @@ PsOut shade_pixel(VsOut i, out float3 base) {
     }
     float roughness = rtmaterial.y;
     float emission = rtmaterial.w;
+    float map_cavity = 1.0;
 #ifdef GDL_MATERIAL_MAPS
     float metallic = rtmaterial.z;
     float map_relief, map_emis;
     float3 map_albedo;
-    const bool maps = apply_material_maps(i, base, nrm, roughness, metallic, map_relief, map_emis, map_albedo);
+    const bool maps = apply_material_maps(i, base, nrm, roughness, metallic, map_relief, map_emis, map_albedo, map_cavity);
     float reliefGain = 1.0;
-    if (!maps) reliefGain = derive_pbr_detail(i, base, nrm, roughness, emission);
-    if (maps) c *= lerp(map_albedo, float3(1.0, 1.0, 1.0), fog_s);
+    if (!maps) {
+        reliefGain = derive_pbr_detail(i, base, nrm, roughness, emission);
+        map_cavity = saturate(reliefGain);
+    }
+    if (maps) {
+        const float cav_ao = lerp(0.84, 1.03, saturate(map_cavity));
+        const float3 eff_albedo = map_albedo * cav_ao;
+        c *= lerp(eff_albedo, float3(1.0, 1.0, 1.0), fog_s);
+        map_albedo = eff_albedo;
+    }
     g_rt_cache.maps = maps;
     g_rt_cache.metal = metallic;
     g_rt_cache.map_albedo = map_albedo;
     g_rt_cache.map_emis = map_emis;
 #else
     float reliefGain = derive_pbr_detail(i, base, nrm, roughness, emission);
+    map_cavity = saturate(reliefGain);
     g_rt_cache.metal = metallic;
 #endif
+    // Geometric Specular AA (Toksvig / Kaplanyan-Hill): widen roughness where screen-space normals vary rapidly
+    // across a pixel quad, eliminating distant specular sparkle while keeping close-up glossy materials crisp.
+    {
+        const float3 dn_dx = ddx(nrm), dn_dy = ddy(nrm);
+        const float n_var = max(dot(dn_dx, dn_dx), dot(dn_dy, dn_dy));
+        if (scene_surface && visual.x > 0.5)
+            roughness = sqrt(saturate(roughness * roughness + min(n_var * 0.35, 0.18)));
+    }
     g_rt_cache.n_gbuf = nrm;
     g_rt_cache.roughness = roughness;
     g_rt_cache.emission = emission;
@@ -1640,12 +2107,12 @@ PsOut shade_pixel(VsOut i, out float3 base) {
                 c += c * (1.0 - saturate(c)) * smoothstep(0.25, 0.85, texture_luma(c)) * 0.35;
         }
     }
-#ifdef GDL_WEATHERING
+#if defined(GDL_WEATHERING) && !defined(GDL_NO_WEATHERING)
     // surface weathering (scene_weathering.h): grime, damp, puddles, moss on the static world; albedo, roughness and normal change before the lobes
     if (scene_surface) c = weathering_apply(i, c, base, nrm, roughness);
 #endif
     if (scene_surface && visual.x > 0.5 &&
-#ifdef GDL_CHARACTER_SHADING
+#if defined(GDL_CHARACTER_SHADING) && !defined(GDL_NO_CHAR)
         !character_draw() &&           // character pixels get their own lobes (character_shade)
 #endif
         material_class >= 0.5 && material_class <= 9.5 &&
@@ -1661,38 +2128,60 @@ PsOut shade_pixel(VsOut i, out float3 base) {
         // so dark dungeon corners keep their shadows and the active light cannot shine through baked occlusion.
         const float baked = saturate(texture_luma(c) / max(texture_luma(base), 0.04));
         const float lit_share = smoothstep(0.10, 0.65, baked) * (1.0 - fog_s);
+        const float spec_occ = lerp(0.35, 1.0, saturate(map_cavity));
+        const float3 f0 = lerp(float3(0.04, 0.04, 0.04), base, metallic);
+        // Metallic diffuse energy conservation: real metals absorb diffuse and reflect through their tinted specular
+        if (metallic > 0.05) c *= 1.0 - 0.28 * metallic * (1.0 - fog_s);
         if (light_length > 0.1 && lit_share > 0.0) {
             const float3 light_direction = raw_light_direction / light_length;
             const float ndotl = saturate(dot(nrm, light_direction));
             const float3 half_direction = normalize(view + light_direction);
             const float ndoth = saturate(dot(nrm, half_direction));
-            const float fresnel = 0.04 + 0.96 * pow(1.0 - saturate(dot(view, half_direction)), 5.0);
-            const float specular_power = lerp(96.0, 8.0, saturate(roughness));
-            const float3 f0 = lerp(float3(0.04, 0.04, 0.04), base, metallic);
-            // light.w is the light's scaled intensity (about 0..1, the same factor the vertex shade uses); it was
-            // multiplied by 0.01 here, which left the PBR highlight at under one percent: the option did nothing.
-            const float3 specular = f0 * (0.15 + 0.85 * fresnel) * pow(ndoth, specular_power) * (specular_power + 8.0) / 25.0 *
-                                    ndotl * saturate(light.w) * lit_share;
+            const float omv = 1.0 - saturate(dot(view, half_direction));
+            const float omv2 = omv * omv;
+            const float omv5 = omv2 * omv2 * omv;
             if (visual.y > 1.5) {
-                // GGX distribution and correlated Smith visibility. Bound the added
-                // lobe against the painted light already present in the arcade art.
+                // GGX distribution, correlated Smith visibility, roughness-aware Fresnel, and rough-metal multi-scatter compensation.
                 float nv = max(abs(dot(nrm, view)), 0.02);
-                float alpha = max(roughness * roughness, 0.06);
+                float alpha = max(roughness * roughness, 0.025);
                 float a2 = alpha * alpha;
                 float d = ndoth * ndoth * (a2 - 1.0) + 1.0;
                 float distribution = a2 / max(3.14159 * d * d, 0.0001);
                 float visibility = 0.5 / max(ndotl * sqrt(nv * nv * (1.0 - a2) + a2) +
                                              nv * sqrt(ndotl * ndotl * (1.0 - a2) + a2), 0.001);
-                float3 reflectance = f0 + (1.0 - f0) * pow(1.0 - saturate(dot(view,half_direction)),5.0);
-                float3 highlight = min(0.35, distribution * visibility * reflectance * ndotl);
-                c += highlight * saturate(light.w) * lit_share;
+                float3 reflectance = f0 + (max((1.0 - roughness).xxx, f0) - f0) * omv5;
+                float3 ms_comp = 1.0 + f0 * (0.45 * roughness * roughness * metallic);
+                float cap = lerp(0.40, 0.72, metallic);
+                float3 highlight = min(cap, distribution * visibility * reflectance * ms_comp * ndotl);
+                c += highlight * saturate(light.w) * lit_share * spec_occ;
             } else {
-                c += min(specular * (0.30 + 0.45 * metallic), 0.25);
+                const float fresnel = 0.04 + 0.96 * omv5;
+                const float specular_power = lerp(96.0, 8.0, saturate(roughness));
+                const float3 specular = f0 * (0.15 + 0.85 * fresnel) * pow(ndoth, specular_power) * (specular_power + 8.0) / 25.0 *
+                                        ndotl * saturate(light.w) * lit_share * spec_occ;
+                c += min(specular * (0.30 + 0.50 * metallic), 0.30);
             }
 #ifdef GDL_MATERIAL_MAPS
             // authored normal map: the change it makes to N.L modulates the baked light (bounded, only where it is lit)
-            c *= 1.0 + clamp(map_relief * 0.18, -0.06, 0.06) * lit_share;
+            c *= 1.0 + clamp(map_relief * 0.32, -0.14, 0.14) * lit_share;
 #endif
+        }
+        // Physically-based roughness-weighted Specular IBL (sky / horizon / ground hemisphere along R = reflect(-V, N))
+        if (visual.w > 0.0 && !(flags & F_HOST_GLOW)) {
+            const float3 refl = reflect(-view, nrm);
+            const float r_up = dot(world_y.xyz, refl);
+            const float3 ibl_sky = lerp(performance.yzw, fogc.rgb, 0.30) + float3(0.06, 0.06, 0.07);
+            const float3 ibl_gnd = fogc.rgb * 0.38 + float3(0.015, 0.015, 0.018);
+            const float3 ibl_hor = lerp(ibl_gnd, ibl_sky, 0.58) * (1.0 + 0.25 * (1.0 - roughness));
+            const float band = 0.22 + roughness * 0.52;
+            const float3 ibl_env = r_up >= 0.0 ? lerp(ibl_hor, ibl_sky, smoothstep(0.0, band, r_up))
+                                               : lerp(ibl_hor, ibl_gnd, smoothstep(0.0, band, -r_up));
+            const float ndotv = saturate(dot(nrm, view));
+            const float omnv = 1.0 - ndotv, omnv2 = omnv * omnv;
+            const float3 f_env = f0 + (max((1.0 - roughness).xxx, f0) - f0) * (omnv2 * omnv2 * omnv);
+            const float gloss_w = saturate(1.0 - roughness * 0.78);
+            const float ibl_gain = lerp(0.24, 0.62, metallic) * (0.65 + 0.35 * saturate(visual.w));
+            c += min(ibl_env * f_env * gloss_w * ibl_gain, 0.45) * spec_occ * (0.20 + 0.80 * lit_share) * (1.0 - fog_s);
         }
         c += base * emission * 0.22;
     }
@@ -1701,12 +2190,12 @@ PsOut shade_pixel(VsOut i, out float3 base) {
     // emitters pick it up
     if (maps && map_emis > 0.0) c += base * map_emis * 0.3 * (1.0 - fog_s);
 #endif
-#ifdef GDL_CHARACTER_SHADING
+#if defined(GDL_CHARACTER_SHADING) && !defined(GDL_NO_CHAR)
     // next-gen character shading: per-texel skin / metal / cloth / hair / leather / gem lobes, light-relative rim (scene_character.inl)
     if (scene_surface && character_draw()) {
         const CharMat cm = character_material(i, base, (rtpad0 & CHAR_ULTRA) != 0u);
         g_rt_cache.cm_rough = cm.rough; g_rt_cache.cm_hair = cm.hair;
-        g_rt_cache.cm_metal = cm.metal; g_rt_cache.cm_skin = cm.skin;
+        g_rt_cache.cm_metal = cm.metal; g_rt_cache.cm_skin = cm.skin; g_rt_cache.cm_emit = cm.eye_glow;
         g_rt_cache.cm_n = character_normal(i, g_rt_cache.n_gbuf, cm);
         g_rt_cache.has_cm = true;
         c = character_shade(i, c, base, nrm, cm);
@@ -1725,8 +2214,8 @@ PsOut shade_pixel(VsOut i, out float3 base) {
         const float3 environment = lerp(env_ground, env_sky, hemi);
         // shape: surfaces facing the sky a little brighter, overhangs a little darker (never below 88 percent)
         c *= 1.0 + (hemi - 0.5) * (0.10 + 0.08 * visual.w) * (1.0 - fog_s);
-        // fill: albedo lit by the environment, bounded, kept out of fog
-        c += base * environment * (0.05 + 0.05 * visual.w) * (1.0 - fog_s);
+        // fill: albedo lit by the environment, bounded, kept out of fog (attenuated on metals which reflect via specular IBL)
+        c += base * environment * (0.05 + 0.05 * visual.w) * (1.0 - metallic * 0.75) * (1.0 - fog_s);
     } else if (scene_surface && visual.w > 0.0 && material_class >= 6.5 && material_class < 8.5) {
         const float facing = saturate(dot(env_n, normalize(-i.vp.xyz)));
         const float3 environment = lerp(env_ground, env_sky, saturate(env_up * 0.5 + 0.5));
@@ -1756,6 +2245,7 @@ PsOut shade_pixel(VsOut i, out float3 base) {
         c = lerp(c, lerp(refracted, reflected, saturate(fresnel * 0.82 + 0.03)), 0.72);
         a = opacity;
     }
+#ifndef GDL_SOLID_OPAQUE
     if ((flags & F_SOFT) != 0u) {
         // Soft shaft: the picture behind the surface ends the shaft. depth copy = reverse-Z (near / z), t3 holds it for this draw.
         // The fade runs over a stretch of view depth (a few units plus a share of the distance); nothing behind a nearer surface.
@@ -1769,6 +2259,7 @@ PsOut shade_pixel(VsOut i, out float3 base) {
         a *= shape;
         if (blend_src == 4) c *= shape;
     }
+#endif
 #ifdef GDL_FLUIDS
 #if defined(GDL_FLUID_LAVA) || defined(GDL_FLUID_ICE) || defined(GDL_FLUID_MISC)      // fluid surfaces get their own pixel shader (scene_renderer.cpp pso()): the heavy lava / ice / goo code stays out of the one every other draw runs (register pressure)
     if (scene_surface && ((rtpad2 >> 12u) & 3u) != 0u) {
@@ -1793,12 +2284,28 @@ PsOut shade_pixel(VsOut i, out float3 base) {
     }
     else
 #endif
-    if (scene_surface && lava_n.y > 0.5 && lava_n.x > 0.5 && material_class != 4.0 && material_class != 6.0 &&
-               !(flags & (F_PARTICLE | F_HOST_GLOW | F_WATER))) {
-        // the glow of the lava on walls, floors and characters nearby (not on particles, glow cards, smoke or the lava itself)
-        const float glow = lava_glow_sum(i, nrm);
-        if (glow > 0.003) c += base * float3(1.0, 0.36, 0.07) * glow * 0.80 * (0.93 + 0.07 * sin(jit.z * 2.9 + dot(i.vp.xz, float2(0.7, 0.4)))) * (1.0 - fog_share(i));
+#ifndef GDL_WATER_PASS
+    {
+        const float caust_foot = max(length(vp_dx), length(vp_dy));
+        [branch] if (scene_surface && (lava_n.y > 0.5 || lava_n.z > 0.5) && lava_n.x > 0.5 && material_class != 4.0 && material_class != 6.0 &&
+                     !(flags & (F_PARTICLE | F_HOST_GLOW | F_WATER))) {
+            // the glow & animated molten caustic up-lighting ripples of lava on nearby cavern walls, arches and bosses
+            const float glow = lava_glow_sum(i, nrm);
+            [branch] if (glow > 0.003) {
+                const float3 wp = fl_world(i);
+                const float ripple = env_caustic_pattern(float2(wp.x * 0.85 + wp.z * 0.45, wp.y * 0.9 - wp.z * 0.35), jit.z * 0.75, caust_foot);
+                if (lava_n.y > 0.5)
+                    c += base * float3(1.0, 0.36, 0.07) * glow * (0.72 + 0.35 * ripple) * (0.93 + 0.07 * sin(jit.z * 2.9 + dot(i.vp.xz, float2(0.7, 0.4)))) * (1.0 - fog_share(i));
+                else
+                    c += base * float3(1.0, 0.42, 0.10) * (glow * ripple * 0.34) * (1.0 - fog_share(i));
+            }
+        }
+        [branch] if (scene_surface && water_n.y > 0.01 && water_n.x > 0.5 && material_class != 4.0 && material_class != 6.0 &&
+                     !(flags & (F_PARTICLE | F_HOST_GLOW | F_WATER))) {
+            c += water_caustics_add(i, nrm, base, caust_foot);
+        }
     }
+#endif
 #endif
 #ifdef GDL_SLIME_GLOW
     // the nearest living slimes light the floor and walls round them (scene_slime_shaders.h)
@@ -1824,6 +2331,7 @@ PsOut shade_pixel(VsOut i, out float3 base) {
     }
     if (scene_surface && (atmosphere.x + atmosphere.z > 0.5))
         c = apply_realm_air(c, i.vp.xyz);
+#ifndef GDL_SOLID_OPAQUE
     if ((flags & F_PARTICLE) && finish.w > 0.5) {
         float coverage = smoothstep(0.0, 1.0, saturate(a));
         // Keep the game's blend alpha, including faint trails and multiply effects.
@@ -1832,6 +2340,7 @@ PsOut shade_pixel(VsOut i, out float3 base) {
         else if (finish.w > 1.5 && blend_src == 4 && blend_dst == 1)
             c = saturate(c * (1.0 + (0.08 + particle.y * 0.08) * coverage));
     }
+#endif
     if ((scene_surface || (flags & F_WORLD_FAN)) && spfx.x > 0.0) {
         // special_fx L1: the hot texels of a recognised additive effect lift towards white-hot. Only the brightness of texels
         // that are already bright changes: the drawn shape, timing and colours of the art stay as authored.
@@ -1839,6 +2348,7 @@ PsOut shade_pixel(VsOut i, out float3 base) {
         const float hot = smoothstep(spfx.z, 1.0, peak);
         c = c * (1.0 + spfx.x * hot) + (hot * hot * spfx.x * 0.25 * peak);
     }
+#ifndef GDL_SOLID_OPAQUE
     // 2D layer of its own (rt.w = 1): it is composited after the delivery pass, so its draws go through the
     // DAC table here (exact for opaque pixels; translucent 2D blends in output space, the arcade before the table)
     // HD HUD pack art (spfx.w = 1) is authored as a display image and skips the table: the lift washes it out.
@@ -1875,7 +2385,9 @@ PsOut shade_pixel(VsOut i, out float3 base) {
         c = float3((r5 << 3) | (r5 >> 2), (g6 << 2) | (g6 >> 4), (b5 << 3) | (b5 >> 2)) / 255.0;
         a = 1.0;
     }
-    else if (smokep.w > 0.5 && !(flags & (F_NOJIT | F_WATER)) && (blend_src == 1 || blend_src == 4) && !(blend_src == 4 && blend_dst == 0)) {
+    else
+#endif
+    if (smokep.w > 0.5 && !(flags & (F_NOJIT | F_WATER)) && (blend_src == 1 || blend_src == 4) && !(blend_src == 4 && blend_dst == 0)) {
         // Mean of the Voodoo blend that the float path leaves out (round 8): the destination read back from the
         // 5-6-5 buffer gets the dither subtraction ((15 - d) >> 1 on red and blue, half that on green: 3.5 / 1.5 / 3.5
         // levels on average) before it is multiplied by its factor, and the sum is truncated (>> 8: -0.5 level unless a = 1).
@@ -1909,6 +2421,9 @@ struct PsOutRT { float4 col : SV_Target0; float2 mv : SV_Target1; float4 gb : SV
 #endif
 float2 oct_wrap(float2 v) { return (1.0 - abs(v.yx)) * float2(v.x >= 0.0 ? 1.0 : -1.0, v.y >= 0.0 ? 1.0 : -1.0); }
 float2 oct_encode(float3 n) { n /= (abs(n.x) + abs(n.y) + abs(n.z)); return n.z >= 0.0 ? n.xy : oct_wrap(n.xy); }
+#ifdef GDL_SOLID_OPAQUE
+[earlydepthstencil]
+#endif
 PsOutRT PSRT(VsOut i) {
     float3 base;
     PsOut p = shade_pixel(i, base);
@@ -1931,9 +2446,10 @@ PsOutRT PSRT(VsOut i) {
     o.material = float4(saturate(rtmaterial.x / 255.0), saturate(rtmaterial.y),
                         saturate(rtmaterial.z), saturate(max(emission, g_summon_emit)));   // summoning glow is its own light
     if (visual.x > 0.5) o.material.g = saturate(roughness);
-#ifdef GDL_WEATHERING
+#if defined(GDL_WEATHERING) && !defined(GDL_NO_WEATHERING)
     weathering_gbuffer(o.gb, o.al, o.material, n);      // surface weathering (scene_weathering.h): the same albedo, roughness and normal for the ray-traced composite
 #endif
+#ifndef GDL_SOLID_OPAQUE
     if (flags & F_GLOW_CARD) {
         // luminous glow card (pso(): RGB written, alpha = blend factor only): the card owns the G-buffer where its texel is
         // at least half opaque, as class 0 (self-lit: the ray-traced composite leaves it as drawn); the surface seen through
@@ -1943,21 +2459,23 @@ PsOutRT PSRT(VsOut i) {
         o.al.a = own;
         o.material = float4(o.material.x, o.material.y, o.material.z, own);
     }
+#endif
 #ifdef GDL_MATERIAL_MAPS
     if (rc.maps) o.material.b = saturate(rc.metal);
 #endif
-#ifdef GDL_CHARACTER_SHADING
+#if defined(GDL_CHARACTER_SHADING) && !defined(GDL_NO_CHAR)
     if (character_draw()) {
         // per-texel roughness / metal of the character for the ray-traced lights; metal armour reflects with RT Ultra (class 7)
-        float cm_rough = rc.cm_rough, cm_hair = rc.cm_hair, cm_metal = rc.cm_metal, cm_skin = rc.cm_skin;
+        float cm_rough = rc.cm_rough, cm_hair = rc.cm_hair, cm_metal = rc.cm_metal, cm_skin = rc.cm_skin, cm_emit = rc.cm_emit;
         float3 cm_n = rc.cm_n;
         if (!rc.has_cm) {
             const CharMat cm = character_material(i, base, (rtpad0 & CHAR_ULTRA) != 0u);
-            cm_rough = cm.rough; cm_hair = cm.hair; cm_metal = cm.metal; cm_skin = cm.skin;
+            cm_rough = cm.rough; cm_hair = cm.hair; cm_metal = cm.metal; cm_skin = cm.skin; cm_emit = cm.eye_glow;
             cm_n = character_normal(i, n, cm);
         }
         o.material.g = saturate(cm_rough + cm_hair * 0.22);   // the strand highlight is raster; RT lights stay broad on hair
         o.material.b = saturate(cm_metal * 0.92);
+        if (cm_emit > 0.05) o.material.a = max(o.material.a, saturate(cm_emit * 0.90));
         o.gb.xy = oct_encode(cm_n);                           // soft classes without the painted bump (no speckled RT N.L)
         if (rtmaterial.x != 7.0) {
             const float armour = smoothstep(0.80, 0.97, cm_metal);
@@ -1972,6 +2490,7 @@ PsOutRT PSRT(VsOut i) {
         const float3 lm = g_lm_sampled ? g_lm_rgb : sample_tex(tex1, i.uv2, ddx(i.uv2), ddy(i.uv2), (flags & F_CLAMP_S1) != 0, (flags & F_CLAMP_T1) != 0).rgb;
         o.material.a = max(o.material.a, saturate(bloom.w * texture_luma(RELIGHT_LM(lm))));
     }
+#ifndef GDL_SOLID_OPAQUE
     if (rtpad2 & RT_CUTOUT_CARD) {
         // blend factors only (pso(): RGB written, alpha kept): the holes of the card leave the G-buffer behind them alone
         // only (nearly) opaque texels: a soft mist layer (the river haze of the forest hub, alpha 0.2..0.8) never owns it,
@@ -1979,6 +2498,7 @@ PsOutRT PSRT(VsOut i) {
         const float own = p.col.a >= 0.9 ? 1.0 : 0.0;
         o.gb.w = own; o.al.a = own; o.material.a = own;
     }
+#endif
 #ifdef GDL_SLIME
     if (slime_draw_px()) {      // living slime card: the dome's normal and the glow of its core for the ray-traced light
         o.gb.xy = oct_encode(g_slime_n);
@@ -2136,6 +2656,41 @@ PsOutW PSWater(VsOut i) {
         const float3 slope = float3(-w.x, 0.0, -w.y) * 0.34;                       // world space
         const float3 slope_view = world_x.xyz * slope.x + world_y.xyz * slope.y + world_z.xyz * slope.z;
         n = normalize(ng + slope_view * smoothstep(0.35, 0.8, up_facing));
+        // Dynamic weather raindrop ripples & 2D interactive wake ripples on real water bodies
+        [branch] if (dyn_wx.x > 0.01) {
+            float2 rg = float2(0.0, 0.0);
+            [unroll] for (int rl = 0; rl < 2; ++rl) {
+                const float sc = rl == 0 ? 1.25 : 1.95;
+                const float2 rp = wp * sc + float2(rl * 13.7, rl * 7.1);
+                const float2 cid = floor(rp);
+                const float2 cf = frac(rp) - 0.5;
+                const float rh = frac(sin(dot(cid, float2(127.1, 311.7)) + rl * 19.3) * 43758.5453);
+                const float ph = frac(jit.z * (1.2 + rh * 0.5) + rh * 5.0);
+                const float2 d = cf;
+                const float dist = length(d);
+                const float rr = ph * 0.45;
+                const float de = (dist - rr) * 14.0;
+                const float wv = cos((dist - rr) * 38.0) * (1.0 - ph) * (1.0 - ph) * exp(-(de * de));
+                rg += (dist > 1e-4 ? d / dist : float2(0.0, 0.0)) * (wv * 0.28);
+            }
+            n = normalize(n + (world_x.xyz * rg.x + world_z.xyz * rg.y) * (dyn_wx.x * smoothstep(0.35, 0.8, up_facing)));
+        }
+        [branch] if (ripple_grid.w > 0.5) {
+            const float2 ruv = (wp - ripple_grid.xy) * ripple_grid.z;
+            if (all(ruv > 0.02) && all(ruv < 0.98)) {
+                const float2 ef = smoothstep(0.02, 0.14, ruv) * smoothstep(0.02, 0.14, 1.0 - ruv);
+                const float rfade = ef.x * ef.y;
+                const float4 rs = ripple_map.SampleLevel(s_cc, ruv, 0);
+                const float eps = 1.0 / 256.0;
+                const float rx = ripple_map.SampleLevel(s_cc, ruv + float2(eps, 0.0), 0).r;
+                const float rz = ripple_map.SampleLevel(s_cc, ruv + float2(0.0, eps), 0).r;
+                const float2 wg = float2(rx - rs.r, rz - rs.r) * (3.0 * rfade);
+                n = normalize(n + (world_x.xyz * (-wg.x) + world_z.xyz * (-wg.y)));
+                const float foam = saturate(rs.a * 0.50 + smoothstep(0.22, 0.80, abs(rs.r)) * 0.28) * rfade;
+                const float3 foam_tint = lerp(o.base.rgb * 1.8 + float3(0.10, 0.14, 0.12), float3(0.72, 0.80, 0.84), 0.55);
+                o.base.rgb = lerp(o.base.rgb, foam_tint, foam * 0.32);
+            }
+        }
     }
 #ifdef GDL_FLUIDS
     const uint fkind = (rtpad2 >> 12u) & 3u;
@@ -2216,7 +2771,8 @@ float water_scene_z(int2 px) {
 float4 water_ssr(float3 P, float3 R, uint steps, bool refine) {
     if (R.z < -0.15) return float4(0, 0, 0, 0);
     float step_len = max(0.035 * P.z, 0.25);
-    float3 hit = P + R * (step_len * 0.5);
+    const float jit_s = 0.25 + 0.75 * water_hash(P.xy * 13.7 + R.xy * 29.3);
+    float3 hit = P + R * (step_len * jit_s);
     float3 last = P;
     [loop] for (uint k = 0; k < steps; ++k) {
         if (hit.z < screen.z) break;
@@ -2668,31 +3224,35 @@ float4 PSWaterResolve(float4 pos : SV_Position) : SV_Target0 {
         const float dzx = water_thickness_at(px + int2(3, 0)), dzy = water_thickness_at(px + int2(0, 3));
         const float dzm = water_thickness_at(px - int2(3, 0)), dzu = water_thickness_at(px - int2(0, 3));
         const float step_world = max(length(water_view_pos(px + int2(3, 0), zs) - P), 1e-3);
-        const bool ends = dzx < 0.0 || dzy < 0.0 || dzm < 0.0 || dzu < 0.0;      // the water polygon ends here
+        // Only treat a boundary as a shore end when water stops on one side (not a thin crack between adjacent water quads)
+        const bool ends = dz < 0.75 && (((dzx < 0.0) != (dzm < 0.0)) || ((dzy < 0.0) != (dzu < 0.0)));
         const float slope = (abs(max(dzx, 0.0) - dz) + abs(max(dzy, 0.0) - dz) + abs(max(dzm, 0.0) - dz) + abs(max(dzu, 0.0) - dz)) / (4.0 * step_world);
         shore *= ends ? 1.0 : 0.08 + 0.92 * smoothstep(0.10, 0.45, slope);
     }
     const float2 wxz = float2(world_x.w + dot(world_x.xyz, P), world_z.w + dot(world_z.xyz, P));
+    const float flow_fast = saturate((ws.a - 0.6) / 0.4);
+    const float lum_wb = dot(wb.rgb, float3(0.2126, 0.7152, 0.0722));
+    // Feather foam to zero right at dz = 0 so it never paints a hard opaque outline along banks, pilings or flat reed cards
+    const float edge_feather = has_bed ? smoothstep(0.0, 0.22, dz) : 1.0;
+    const float still_scale = lerp(0.28 + 0.35 * smoothstep(0.08, 0.35, lum_wb), 0.85, flow_fast);
     float nz = water_noise(wxz * 1.9 + time * float2(0.21, -0.17)) * 0.65 + water_noise(wxz * 4.3 - time * 0.33) * 0.35;
-    float foam = shore * smoothstep(0.30, 0.72, nz + shore * 0.45);
+    float foam = shore * smoothstep(0.36, 0.78, nz + shore * 0.18) * edge_feather * still_scale;
     if (tier >= 3u) {
         // crest foam on the steepest waves and a faint trail band behind the shore line
         foam = max(foam, smoothstep(0.70, 1.10, length(dn) * 4.0) * smoothstep(0.70, 0.90, nz) * 0.22);
-        foam = max(foam, (1.0 - smoothstep(1.1, 2.4, dz)) * smoothstep(0.62, 0.85, nz) * 0.35 * float(has_bed));
+        foam = max(foam, (1.0 - smoothstep(1.1, 2.4, dz)) * smoothstep(0.62, 0.85, nz) * 0.28 * float(has_bed) * still_scale);
     }
-    const float flow_fast = saturate((ws.a - 0.6) / 0.4);
     if (flow_fast > 0.05) foam = max(foam, flow_fast * smoothstep(0.66, 0.92, water_noise(wxz * 3.3 + time * float2(1.3, 0.9)) * 0.6 + nz * 0.4) * 0.30);
     if (has_bed) {
         // contact rings: thin bright ripples travelling out from posts, banks and planks where the water meets them
         const float rings = smoothstep(0.62, 0.95, sin(dz * 12.0 - time * 1.9 + nz * 4.0) * 0.5 + 0.5) * (1.0 - smoothstep(0.15, 1.6, dz)) * smoothstep(0.0, 0.25, dz);
-        foam = max(foam, rings * 0.5 * smoothstep(0.1, 0.5, shore));
+        foam = max(foam, rings * 0.45 * smoothstep(0.1, 0.5, shore) * still_scale);
     }
-    const float lum_wb = dot(wb.rgb, float3(0.2126, 0.7152, 0.0722));
-    const float3 foam_colour = lerp(float3(0.93, 0.97, 1.0), wb.rgb * 2.2, 0.25) * saturate(lum_wb * 1.5 + 0.36);
+    const float3 foam_colour = lerp(float3(0.88, 0.93, 0.96), wb.rgb * 2.0, 0.45) * saturate(lum_wb * 1.6 + 0.18);
     // a soft shore: the water thins out over the last stretch before it meets the ground
     const float cover = has_bed ? smoothstep(0.0, 0.65, dz) : 1.0;
     float3 result = lerp(under, col, cover);
-    result = lerp(result, foam_colour, foam * 0.85);
+    result = lerp(result, foam_colour, foam * 0.55);
     return float4(result, 1.0);
 }
 

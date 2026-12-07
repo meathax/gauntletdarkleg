@@ -143,7 +143,6 @@ public:
                 if (d2 < (1.5f * u) * (1.5f * u)) close_by = true;
             }
             if (close_by) continue;
-            std::memcpy(placed[np++], e.centre, 12);
             const uint8_t w = std::min<uint8_t>(e.weight, kW4);
             static constexpr float kRadius[kWeightCount] = {0, 0, 1.6f, 3.0f, 4.5f};   // u
             static constexpr float kAmp[kWeightCount] = {0, 0, 0.045f, 0.06f, 0.075f};  // of the ring radius
@@ -152,6 +151,7 @@ public:
             if (!spfx_project(v, e.view_centre, px, py)) continue;
             const float rpx = rw * post::px_per_world(v, e.view_centre[2]);
             if (rpx < 4.0f) continue;
+            std::memcpy(placed[np++], e.centre, 12);   // only a ring that is drawn takes a place and a slot of the cap
             DI& d = inst_[n_++];
             d = DI{};
             d.a[0] = px; d.a[1] = py; d.a[2] = std::min(rpx, 0.6f * H); d.a[3] = 0.0f;

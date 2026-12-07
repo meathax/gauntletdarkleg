@@ -46,6 +46,9 @@ public:
     bool ready(std::uint64_t tick) const;
     std::uint16_t present(std::uint64_t tick) const; // players with input for this tick
     std::optional<TickInputs> take(std::uint64_t tick);
+    // Takes whatever arrived for this tick even if a player is missing (host late fill);
+    // active_players of the result holds the players present.
+    TickInputs take_partial(std::uint64_t tick);
     void expire_before(std::uint64_t tick);
     std::size_t retained_ticks() const {return ticks_.size();}
 

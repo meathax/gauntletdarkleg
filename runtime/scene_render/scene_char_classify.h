@@ -163,7 +163,6 @@ inline void classify(const uint8_t* rgba, uint32_t w, uint32_t h, const Params& 
         const Local& g = loc[i];
         const float h = q.h, s = q.s, v = q.v;
         const float warm = std::max(band(h, 2.0f, 44.0f, 6.0f), band(h, 342.0f, 372.0f, 6.0f));
-        const float yellow = band(h, 40.0f, 64.0f, 5.0f);
         // ---- skin
         const float s_hi = 0.62f + 0.28f * (1.0f - smoothstep(0.35f, 0.6f, v));
         const float s_lo = prior == kPaleSkin ? 0.03f : 0.14f;      // porcelain skin (the Drider) is barely saturated

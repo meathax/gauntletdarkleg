@@ -87,6 +87,13 @@ public:
     // Called by the UI thread to service asynchronous transports. This is
     // deliberately separate from advance(), which runs on the guest thread.
     void pump(std::uint64_t now_ms);
+    // Runs the transports on a service thread every ~2 ms (1 ms in a game) with this clock (the same one the
+    // UI passes to pump(), which then does nothing): packets are read and answered within a
+    // couple of milliseconds instead of once per rendered frame. Tests keep calling pump().
+    void start_network_thread(std::function<std::uint64_t()> clock_ms);
+    // Called (from the service thread, no locks held) when input or ticks arrive, so a game
+    // thread waiting in advance() can retry at once.
+    void set_network_wake(std::function<void()> wake);
     bool take_launch_request();
     // While true (the main menu is up) and no party is active, pump() refreshes the public
     // lobby list every 20 s for presence(). Retries an unavailable service once a minute.
@@ -104,6 +111,10 @@ public:
     unsigned local_player() const;
     std::uint64_t next_tick() const;
     std::optional<TickInputs> advance(std::uint64_t tick,const PadState& local_pad);
+    // Guest: microseconds the game clock should move (positive = run that much earlier, i.e.
+    // briefly faster; negative = later) to stay just behind the host's ticks. Consumed by the
+    // caller; 0 on the host. Lock-free.
+    std::int64_t take_clock_nudge_us();
     std::string last_error() const;
     // Tests only: bind the LAN transport to another UDP port (0 = any) so a host and a
     // guest can share one machine. Call before the first LAN action.

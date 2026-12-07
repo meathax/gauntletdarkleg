@@ -175,6 +175,7 @@ BlitRecord read_blit_record(const GuestRam& s, uint32_t b) {
 void SceneFrame::clear() {
     objects.clear(); draw_order.clear(); alpha_entries.clear(); other_nodes.clear(); sprites.clear();
     polys.clear(); poly_vertices.clear(); psys.clear(); particles.clear(); lights.clear(); blits.clear();
+    text_runs.clear();
     rt_world.reset();
     gore.clear();
     movie_frame = -1;
@@ -186,7 +187,7 @@ void SceneFrame::clear() {
 void SceneFrame::reserve_default() {
     objects.reserve(1024); draw_order.reserve(1024); alpha_entries.reserve(512); other_nodes.reserve(256);
     sprites.reserve(64); polys.reserve(256); poly_vertices.reserve(2048); psys.reserve(32);
-    particles.reserve(2048); lights.reserve(16); blits.reserve(2048);
+    particles.reserve(2048); lights.reserve(16); blits.reserve(2048); text_runs.reserve(64);
     gore.reserve_default();
 }
 
@@ -626,17 +627,26 @@ void SceneCapture::read_text(const GuestRam& s, SceneFrame& f) {
             const int32_t space = s.i32(G_FONT_SPACE + 4 * font);
             const uint32_t colour = s.u32(e + 0x24);
             const uint8_t alpha = s.u8(e + 0x28);
+            TextRun run;
+            run.owner = static_cast<uint16_t>(k);
+            run.font = font;
+            bool exact_ascii = true;
+            bool nul_terminated = false;
             for (int i = 0; i < 200 && s.ok(sp + i, 1); ++i) {
                 const uint8_t ch = s.u8(sp + i);
-                if (ch == 0) break;
-                if (ch >= count) continue;
+                if (ch == 0) { nul_terminated = true; break; }
+                run.text.push_back(static_cast<char>(ch));
+                if (ch < ' ' || ch > '~') exact_ascii = false;
+                if (ch >= count) { exact_ascii = false; continue; }
                 const uint32_t g = glyphs + ch * 0x28u;
-                if (!s.ok(g, 0x28)) break;
+                if (!s.ok(g, 0x28)) { exact_ascii = false; break; }
                 const int16_t gw = s.s16(g + 0xC);
                 if (gw == 0) {
                     if (ch == 0x20) x = static_cast<int32_t>(static_cast<double>(space) * adv + x);
+                    else exact_ascii = false;
                     continue;
                 }
+                if (ch == ' ') exact_ascii = false;
                 BlitRecord r = read_blit_record(s, g);
                 r.x = x; r.y = y; r.z = z;
                 r.w = static_cast<int32_t>(static_cast<double>(gw) * xscale);
@@ -645,6 +655,10 @@ void SceneCapture::read_text(const GuestRam& s, SceneFrame& f) {
                 r.cls = kBlitText; r.late = static_cast<uint8_t>(late); r.owner = static_cast<uint16_t>(k);
                 f.blits.push_back(r);
                 x = static_cast<int32_t>(static_cast<double>(gw) * adv + x);
+            }
+            if (!run.text.empty()) {
+                run.exact_ascii = exact_ascii && nul_terminated;
+                f.text_runs.push_back(std::move(run));
             }
         }
     }
@@ -754,9 +768,13 @@ void SceneCapture::read_heroes(const GuestRam& s, SceneFrame& f) {
         h.gold = s.i32(a + 0x7B0u);
         h.hit_damage = s.f32(a + 0x0E4u);
         s.floats(a + 0x034u, h.feet, 3);
+        h.transport_fade = s.i32(a + 0x8D8u);
+        s.floats(a + 0x8DCu, h.transport_dest, 3);
+        h.exit_timer = static_cast<int16_t>(s.u16(a + 0x1AEu));
         if (!(h.health == h.health)) h.health = 0.0f;
         if (!(h.hit_damage == h.hit_damage)) h.hit_damage = 0.0f;
         if (!(h.rage == h.rage)) h.rage = 0.0f;
+        for (int k = 0; k < 3; ++k) if (!std::isfinite(h.transport_dest[k])) h.transport_dest[k] = 0.0f;
     }
     f.heroes_valid = true;
     f.items_frozen = s.ok(0x8021CC6Cu) ? s.i32(0x8021CC6Cu) : 0;

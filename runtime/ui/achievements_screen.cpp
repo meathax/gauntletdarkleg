@@ -272,7 +272,7 @@ void AchievementsScreen::draw(float ui_scale) {
             theme::gem(list, ImVec2(a.x - std::round(1 * s), a.y + card_h * 0.5f), std::round(6 * s), with_alpha(c.accent, k));
         }
         const float r = std::round(30 * s);
-        achievement_toasts::medallion(list, ImVec2(a.x + std::round(18 * s) + r, a.y + card_h * 0.5f), r, d.tier, e.unlocked, (e.unlocked ? 1.0f : 0.75f) * k,
+        achievement_toasts::medallion(list, ImVec2(a.x + std::round(18 * s) + r, a.y + card_h * 0.5f), r, d, e.unlocked, (e.unlocked ? 1.0f : 0.75f) * k,
                                       e.unlocked ? 0.35f : 0.0f);
         const float tx = a.x + 2 * r + std::round(34 * s);
         const std::string id = std::string("card:") + d.key;

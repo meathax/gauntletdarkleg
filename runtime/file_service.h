@@ -9,6 +9,11 @@ extern "C" {
 #endif
 
 int gdl_file_service_ready(void);
+// Copies min(length, bytes after offset) bytes (all of them when length <= 0)
+// and returns the number of bytes AVAILABLE after offset (clamped to INT32_MAX),
+// not the number copied: the game's FileLoadInto compares the result with its
+// buffer limit to diagnose an oversized file, and tests/test_file_service.cpp
+// pins this. Returns 0 at or past the end of the file and -1 on error.
 int32_t gdl_file_read(const char* directory, const char* name, uint32_t offset,
                       int32_t length, void* destination);
 int32_t gdl_file_write(const char* directory, const char* name, uint32_t offset,

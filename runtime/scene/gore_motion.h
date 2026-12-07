@@ -17,14 +17,14 @@ inline constexpr float kGorePi = 3.14159265358979323846f;
 struct GoreShapeDims { float width, height, length; };
 inline GoreShapeDims gore_shape_dims(uint8_t shape) {
     switch (shape) {
-        case 1: return {1.00f, 0.52f, 2.15f}; // bone shaft
-        case 2: return {0.42f, 0.46f, 2.00f}; // splinter
-        case 3: return {1.00f, 0.72f, 1.00f}; // rock / ice shard
-        case 4: return {0.86f, 0.92f, 1.00f}; // slime blob
-        case 5: return {1.10f, 0.44f, 1.00f}; // armour plate
-        case 6: return {1.18f, 0.95f, 1.00f}; // heavy meat
-        case 7: return {0.48f, 0.50f, 1.50f}; // reptile strip
-        default: return {1.00f, 0.72f, 1.00f};
+        case 1: return {0.38f, 0.28f, 2.35f}; // slender bone shaft / rib
+        case 2: return {0.36f, 0.34f, 2.15f}; // jagged wood splinter
+        case 3: return {0.92f, 0.72f, 1.12f}; // rock / ice shard
+        case 4: return {0.96f, 0.88f, 1.00f}; // organic slime blob
+        case 5: return {1.12f, 0.36f, 1.05f}; // armour plate
+        case 6: return {1.10f, 0.88f, 1.08f}; // heavy meat / viscera hunk
+        case 7: return {0.42f, 0.36f, 1.75f}; // sinew / reptile strip
+        default: return {0.95f, 0.72f, 1.05f};
     }
 }
 

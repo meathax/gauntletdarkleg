@@ -7,7 +7,6 @@
 #include <array>
 #include <chrono>
 #include <cmath>
-#include <deque>
 #include <stdexcept>
 
 namespace gdl {
@@ -42,6 +41,13 @@ public:
         start = 0;
         pos = kHalf;
     }
+    void sync_silent(const Resampler &ref) {
+        if (ref.hist[0].empty()) { reset(); return; }
+        const size_t n = ref.hist[0].size() - ref.start;
+        for (auto &h : hist) h.assign(n, 0.0f);
+        start = 0;
+        pos = ref.pos;
+    }
     void process(const float *in, size_t frames, double src, double dst, std::vector<float> &l, std::vector<float> &r) {
         const double band = std::min(1.0, dst / src);
         if (band != designed_band) design(band);
@@ -54,11 +60,18 @@ public:
         }
         const double step = src / dst;
         const size_t size = hist[0].size() - start;   // valid history is [start, end); indices below are relative to start
-        if (pos + kHalf < double(size)) {             // room for this block's outputs: no reallocation inside the loop
-            const size_t more = size_t((double(size) - kHalf - pos) / step) + 2;
-            l.reserve(l.size() + more); r.reserve(r.size() + more);
+        const size_t out_base = l.size();
+        size_t out_cap = 0;
+        if (pos + kHalf < double(size)) {
+            out_cap = size_t((double(size) - kHalf - pos) / step) + 2;
+            l.resize(out_base + out_cap);
+            r.resize(out_base + out_cap);
         }
-        alignas(32) float coef[kTaps];
+        float *lp = out_cap ? l.data() + out_base : nullptr;
+        float *rp = out_cap ? r.data() + out_base : nullptr;
+        size_t out_n = 0;
+        const float *h0_base = hist[0].data() + start;
+        const float *h1_base = hist[1].data() + start;
         while (true) {
             const auto n = size_t(pos);
             if (n + kHalf >= size) break;
@@ -66,17 +79,28 @@ public:
             const double f = (pos - double(n)) * kPhases;
             const int p = std::min(int(f), kPhases - 1);
             const float fr = float(f - p);
-            // delta[p] holds row p+1 minus row p, the same float difference the interpolation formed per tap before.
+            // Fused interpolation + stereo FIR dot product in one pass (avoids writing/re-reading a 512-byte stack buffer)
             const float *c0 = &table[size_t(p) * kTaps], *d = &delta[size_t(p) * kTaps];
-            for (int k = 0; k < kTaps; ++k) coef[k] = c0[k] + fr * d[k];
-            const float *x0 = &hist[0][start + base], *x1 = &hist[1][start + base];
+            const float *x0 = h0_base + base, *x1 = h1_base + base;
             float a[8] = {}, b[8] = {};
-            for (int k = 0; k < kTaps; k += 8)
-                for (int j = 0; j < 8; ++j) { a[j] += x0[k + j] * coef[k + j]; b[j] += x1[k + j] * coef[k + j]; }
-            l.push_back(((a[0] + a[4]) + (a[1] + a[5])) + ((a[2] + a[6]) + (a[3] + a[7])));
-            r.push_back(((b[0] + b[4]) + (b[1] + b[5])) + ((b[2] + b[6]) + (b[3] + b[7])));
+            for (int k = 0; k < kTaps; k += 8) {
+                for (int j = 0; j < 8; ++j) {
+                    const float c = c0[k + j] + fr * d[k + j];
+                    a[j] += x0[k + j] * c;
+                    b[j] += x1[k + j] * c;
+                }
+            }
+            const float ol = ((a[0] + a[4]) + (a[1] + a[5])) + ((a[2] + a[6]) + (a[3] + a[7]));
+            const float orr = ((b[0] + b[4]) + (b[1] + b[5])) + ((b[2] + b[6]) + (b[3] + b[7]));
+            if (out_n < out_cap) {
+                lp[out_n] = ol; rp[out_n] = orr;
+            } else {
+                l.push_back(ol); r.push_back(orr);
+            }
+            ++out_n;
             pos += step;
         }
+        if (out_n < out_cap) { l.resize(out_base + out_n); r.resize(out_base + out_n); }
         const size_t keep_from = size_t(pos) - kHalf + 1;
         // Drop consumed history by advancing the window; compact only when the dead prefix is large.
         start += keep_from;
@@ -85,6 +109,122 @@ public:
             start = 0;
         }
         pos -= double(keep_from);
+    }
+
+    static void process_multi(Resampler &a, const float *in_a, std::vector<float> &la, std::vector<float> &ra,
+                              Resampler *b, const float *in_b, std::vector<float> *lb, std::vector<float> *rb,
+                              Resampler *c, const float *in_c, std::vector<float> *lc, std::vector<float> *rc,
+                              size_t frames, double src, double dst) {
+        const double band = std::min(1.0, dst / src);
+        if (band != a.designed_band) a.design(band);
+        if (a.hist[0].empty()) a.reset();
+        const bool lock_b = b && in_b && lb && rb;
+        const bool lock_c = c && in_c && lc && rc;
+        auto prep_hist = [&](Resampler &rs, const float *in) {
+            if (rs.hist[0].empty()) rs.reset();
+            const size_t old = rs.hist[0].size();
+            rs.hist[0].resize(old + frames); rs.hist[1].resize(old + frames);
+            float *h0 = rs.hist[0].data() + old, *h1 = rs.hist[1].data() + old;
+            for (size_t i = 0; i < frames; ++i) { h0[i] = in[2 * i]; h1[i] = in[2 * i + 1]; }
+        };
+        if (lock_b && b->hist[0].empty()) b->reset();
+        if (lock_c && c->hist[0].empty()) c->reset();
+        const size_t size_a0 = a.hist[0].size() - a.start;
+        const bool sync_b = lock_b && b->pos == a.pos && (b->hist[0].size() - b->start) == size_a0;
+        const bool sync_c = lock_c && c->pos == a.pos && (c->hist[0].size() - c->start) == size_a0;
+        if (!sync_b && !sync_c) {
+            a.process(in_a, frames, src, dst, la, ra);
+            if (lock_b) b->process(in_b, frames, src, dst, *lb, *rb);
+            if (lock_c) c->process(in_c, frames, src, dst, *lc, *rc);
+            return;
+        }
+        prep_hist(a, in_a);
+        if (sync_b) prep_hist(*b, in_b);
+        if (sync_c) prep_hist(*c, in_c);
+        const double step = src / dst;
+        const size_t size = a.hist[0].size() - a.start;
+        const size_t out_cap = (a.pos + kHalf < double(size)) ? size_t((double(size) - kHalf - a.pos) / step) + 2 : 0;
+        auto alloc_out = [&](std::vector<float> &vl, std::vector<float> &vr, float *&pl, float *&pr, size_t &base) {
+            base = vl.size();
+            if (out_cap) { vl.resize(base + out_cap); vr.resize(base + out_cap); pl = vl.data() + base; pr = vr.data() + base; }
+            else { pl = pr = nullptr; }
+        };
+        float *la_p, *ra_p, *lb_p = nullptr, *rb_p = nullptr, *lc_p = nullptr, *rc_p = nullptr;
+        size_t base_a, base_b = 0, base_c = 0;
+        alloc_out(la, ra, la_p, ra_p, base_a);
+        if (sync_b) alloc_out(*lb, *rb, lb_p, rb_p, base_b);
+        if (sync_c) alloc_out(*lc, *rc, lc_p, rc_p, base_c);
+        const float *ah0 = a.hist[0].data() + a.start, *ah1 = a.hist[1].data() + a.start;
+        const float *bh0 = sync_b ? b->hist[0].data() + b->start : nullptr, *bh1 = sync_b ? b->hist[1].data() + b->start : nullptr;
+        const float *ch0 = sync_c ? c->hist[0].data() + c->start : nullptr, *ch1 = sync_c ? c->hist[1].data() + c->start : nullptr;
+        size_t out_n = 0;
+        double pos = a.pos;
+        auto sum8 = [](const float v[8]) { return ((v[0] + v[4]) + (v[1] + v[5])) + ((v[2] + v[6]) + (v[3] + v[7])); };
+        while (true) {
+            const auto n = size_t(pos);
+            if (n + kHalf >= size) break;
+            const size_t idx = n - kHalf + 1;
+            const double f = (pos - double(n)) * kPhases;
+            const int p = std::min(int(f), kPhases - 1);
+            const float fr = float(f - p);
+            const float *c0 = &a.table[size_t(p) * kTaps], *d = &a.delta[size_t(p) * kTaps];
+            const float *ax0 = ah0 + idx, *ax1 = ah1 + idx;
+            float a0[8] = {}, a1[8] = {}, b0[8] = {}, b1[8] = {}, c0s[8] = {}, c1s[8] = {};
+            if (sync_b && sync_c) {
+                const float *bx0 = bh0 + idx, *bx1 = bh1 + idx, *cx0 = ch0 + idx, *cx1 = ch1 + idx;
+                for (int k = 0; k < kTaps; k += 8) {
+                    for (int j = 0; j < 8; ++j) {
+                        const float cf = c0[k + j] + fr * d[k + j];
+                        a0[j] += ax0[k + j] * cf; a1[j] += ax1[k + j] * cf;
+                        b0[j] += bx0[k + j] * cf; b1[j] += bx1[k + j] * cf;
+                        c0s[j] += cx0[k + j] * cf; c1s[j] += cx1[k + j] * cf;
+                    }
+                }
+            } else if (sync_b) {
+                const float *bx0 = bh0 + idx, *bx1 = bh1 + idx;
+                for (int k = 0; k < kTaps; k += 8) {
+                    for (int j = 0; j < 8; ++j) {
+                        const float cf = c0[k + j] + fr * d[k + j];
+                        a0[j] += ax0[k + j] * cf; a1[j] += ax1[k + j] * cf;
+                        b0[j] += bx0[k + j] * cf; b1[j] += bx1[k + j] * cf;
+                    }
+                }
+            } else {
+                const float *cx0 = ch0 + idx, *cx1 = ch1 + idx;
+                for (int k = 0; k < kTaps; k += 8) {
+                    for (int j = 0; j < 8; ++j) {
+                        const float cf = c0[k + j] + fr * d[k + j];
+                        a0[j] += ax0[k + j] * cf; a1[j] += ax1[k + j] * cf;
+                        c0s[j] += cx0[k + j] * cf; c1s[j] += cx1[k + j] * cf;
+                    }
+                }
+            }
+            const float oa0 = sum8(a0), oa1 = sum8(a1);
+            if (out_n < out_cap) { la_p[out_n] = oa0; ra_p[out_n] = oa1; } else { la.push_back(oa0); ra.push_back(oa1); }
+            if (sync_b) { const float ob0 = sum8(b0), ob1 = sum8(b1); if (out_n < out_cap) { lb_p[out_n] = ob0; rb_p[out_n] = ob1; } else { lb->push_back(ob0); rb->push_back(ob1); } }
+            if (sync_c) { const float oc0 = sum8(c0s), oc1 = sum8(c1s); if (out_n < out_cap) { lc_p[out_n] = oc0; rc_p[out_n] = oc1; } else { lc->push_back(oc0); rc->push_back(oc1); } }
+            ++out_n;
+            pos += step;
+        }
+        if (out_n < out_cap) {
+            la.resize(base_a + out_n); ra.resize(base_a + out_n);
+            if (sync_b) { lb->resize(base_b + out_n); rb->resize(base_b + out_n); }
+            if (sync_c) { lc->resize(base_c + out_n); rc->resize(base_c + out_n); }
+        }
+        const size_t keep_from = size_t(pos) - kHalf + 1;
+        auto finish_hist = [&](Resampler &rs) {
+            rs.start += keep_from;
+            if (rs.start >= 4096) {
+                for (auto &h : rs.hist) h.erase(h.begin(), h.begin() + std::ptrdiff_t(rs.start));
+                rs.start = 0;
+            }
+            rs.pos = pos - double(keep_from);
+        };
+        finish_hist(a);
+        if (sync_b) finish_hist(*b);
+        if (sync_c) finish_hist(*c);
+        if (lock_b && !sync_b) b->process(in_b, frames, src, dst, *lb, *rb);
+        if (lock_c && !sync_c) c->process(in_c, frames, src, dst, *lc, *rc);
     }
 
 private:
@@ -162,9 +302,9 @@ struct Compressor {
         return (1 / ratio - 1) * t * t / (2 * knee);
     }
     float gain(float peak) {
-        const float x = 20 * std::log10(peak + 1e-9f);
+        const float x = 6.020599913279624f * std::log2f(peak + 1e-9f);
         env_db += (x > env_db ? att : rel) * (x - env_db);
-        return std::pow(10.0f, (curve(env_db) + makeup) / 20);
+        return std::exp2f((curve(env_db) + makeup) * 0.16609640474436812f);
     }
 };
 
@@ -245,34 +385,39 @@ struct HeadShadow {
     float run(float x) { const float y = b0 * x + b1 * x1 - a1 * y1; x1 = x; y1 = y; return y; }
 };
 
-struct Limiter {   // look-ahead peak limiter, linked over all channels
+struct Limiter {   // look-ahead peak limiter, linked over all channels (flat ring monotonic queue: zero heap ops per sample)
     unsigned channels = 2, look = 48; float ceiling = 0.8912509f, rel = 0, env = 1;
-    std::vector<float> delay; size_t dw = 0;
-    std::deque<std::pair<size_t, float>> minq; size_t t = 0;
+    double inv_look = 1.0 / 48.0;
+    std::vector<float> delay; size_t dw = 0, delay_frames = 47;
+    std::vector<std::pair<size_t, float>> minq; size_t qhead = 0, qtail = 0, qmask = 0, t = 0;
     std::vector<float> box; size_t bw = 0; double box_sum = 0;
     void setup(unsigned ch, double fs) {
         channels = ch; look = std::max(2u, unsigned(fs * 0.001));
+        inv_look = 1.0 / double(look);
         rel = float(1 - std::exp(-1 / (0.150 * fs)));
-        delay.assign(size_t(look - 1) * ch, 0.0f); dw = 0;   // look-1 frames: see run()
-        minq.clear(); t = 0; box.assign(look, 1.0f); bw = 0; box_sum = look; env = 1;
+        delay_frames = look - 1;
+        delay.assign(delay_frames * ch, 0.0f); dw = 0;   // look-1 frames: see run()
+        size_t qcap = 4; while (qcap <= size_t(look) + 2) qcap <<= 1;
+        minq.assign(qcap, {0, 1.0f}); qhead = qtail = 0; qmask = qcap - 1; t = 0;
+        box.assign(look, 1.0f); bw = 0; box_sum = look; env = 1;
     }
     // frame: channels samples in/out (in place). Returns true when the gain is below 1.
     bool run(float *frame) {
         float peak = 0;
         for (unsigned c = 0; c < channels; ++c) peak = std::max(peak, std::abs(frame[c]));
         const float need = peak > ceiling ? ceiling / peak : 1.0f;
-        while (!minq.empty() && minq.back().second >= need) minq.pop_back();
-        minq.emplace_back(t, need);
-        while (minq.front().first + look <= t) minq.pop_front();
-        const float held = minq.front().second;
-        box_sum += held - box[bw]; box[bw] = held; bw = (bw + 1) % look;
-        const float smooth = std::min(1.0f, float(box_sum / look));
+        while (qtail != qhead && minq[(qtail - 1) & qmask].second >= need) --qtail;
+        minq[qtail & qmask] = {t, need}; ++qtail;
+        while (qhead != qtail && minq[qhead & qmask].first + look <= t) ++qhead;
+        const float held = minq[qhead & qmask].second;
+        box_sum += held - box[bw]; box[bw] = held; if (++bw == look) bw = 0;
+        const float smooth = std::min(1.0f, float(box_sum * inv_look));
         env = std::min(smooth, env + (1 - env) * rel);
         // Delay the audio by look-1 frames.
-        const size_t frames = delay.size() / channels;
         float *slot = &delay[dw * channels];
         for (unsigned c = 0; c < channels; ++c) { const float out = slot[c]; slot[c] = frame[c]; frame[c] = out * env; }
-        dw = (dw + 1) % frames; ++t;
+        if (++dw == delay_frames) dw = 0;
+        ++t;
         return env < 1.0f;
     }
 };
@@ -340,6 +485,7 @@ struct AudioEnhancer::Impl {
     std::vector<float> ml, mr, vl, vr, effects;
     stemdsp::MusicChain music; stemdsp::VoiceChain voice; stemdsp::Ducker ducker;
     double stem_rate = 0; uint64_t narrator_seen = 0, voice_seen = 0; double narrator_hold = 0, voice_hold = 0;
+    bool was_use_music = false, was_use_voice = false;
     double stem_seconds = 0;
     Compressor comp;
     Reverb reverb;
@@ -396,7 +542,7 @@ unsigned AudioEnhancer::latency_frames() const {
 }
 const AudioEnhanceOptions &AudioEnhancer::options() const { return impl->opt; }
 AudioEnhanceStats AudioEnhancer::stats() const { return impl->stats; }
-void AudioEnhancer::reset() { impl->resampler.reset(); impl->music_resampler.reset(); impl->voice_resampler.reset(); impl->proc_rate = 0; impl->stem_rate = 0; }
+void AudioEnhancer::reset() { impl->resampler.reset(); impl->music_resampler.reset(); impl->voice_resampler.reset(); impl->proc_rate = 0; impl->stem_rate = 0; impl->was_use_music = false; impl->was_use_voice = false; }
 
 void AudioEnhancer::process(const float *in, size_t frames, double src_rate, float gain_db, std::vector<float> &out) {
     process_stems(in, nullptr, nullptr, frames, src_rate, gain_db, out);
@@ -443,15 +589,19 @@ void AudioEnhancer::process_stems(const float *in, const float *music, const flo
             m.effects.resize(frames * 2);
             for (size_t i = 0; i < frames * 2; ++i)
                 m.effects[i] = in[i] - (use_music ? music[i] : 0.0f) - (use_voice ? voice[i] : 0.0f);
-            m.resampler.process(m.effects.data(), frames, src_rate, m.dev_rate, m.rl, m.rr);
+            // Phase-lock stem resamplers when a stem gate opens so announcer lines on menu/level transitions never glitch.
+            if (use_music && !m.was_use_music) m.music_resampler.sync_silent(m.resampler);
+            if (use_voice && !m.was_use_voice) m.voice_resampler.sync_silent(m.resampler);
+            m.ml.clear(); m.mr.clear(); m.vl.clear(); m.vr.clear();
+            Resampler::process_multi(m.resampler, m.effects.data(), m.rl, m.rr,
+                                     use_music ? &m.music_resampler : nullptr, music, &m.ml, &m.mr,
+                                     use_voice ? &m.voice_resampler : nullptr, voice, &m.vl, &m.vr,
+                                     frames, src_rate, m.dev_rate);
             n = m.rl.size(); rate = m.dev_rate;
             if (rate != m.stem_rate) {
                 m.stem_rate = rate;
                 m.music.setup(rate, true, true); m.voice.setup(rate); m.ducker.setup(rate, -4.5f);
             }
-            m.ml.clear(); m.mr.clear(); m.vl.clear(); m.vr.clear();
-            if (use_music) m.music_resampler.process(music, frames, src_rate, m.dev_rate, m.ml, m.mr);
-            if (use_voice) m.voice_resampler.process(voice, frames, src_rate, m.dev_rate, m.vl, m.vr);
             // A narrator line started since the last block: duck to the full depth for the next 4 s.
             const uint64_t seen = inputs.narrator_plays;
             if (seen != m.narrator_seen) { m.narrator_seen = seen; m.narrator_hold = 4.0 * rate; }
@@ -482,6 +632,8 @@ void AudioEnhancer::process_stems(const float *in, const float *music, const flo
     } else {
         x = in; n = frames; rate = std::round(src_rate);
     }
+    m.was_use_music = use_music;
+    m.was_use_voice = use_voice;
     if (rate != m.proc_rate) m.prepare(rate);
     const AudioRoom room = m.opt.reverb == AudioEnhanceOptions::Reverb::Realm ? inputs.room : AudioRoom::Unknown;
     if (m.opt.reverb != AudioEnhanceOptions::Reverb::Off) m.reverb.character(room);
@@ -491,7 +643,6 @@ void AudioEnhancer::process_stems(const float *in, const float *music, const flo
     float *o = out.data() + base;
     const bool comp = m.comp.on, rev = m.opt.reverb != AudioEnhanceOptions::Reverb::Off;
     const float lsb = m.dither ? std::ldexp(1.0f, 1 - int(m.dither)) : 0.0f;
-    constexpr float kRoot2 = 1.41421356f;
     for (size_t i = 0; i < n; ++i) {
         float l = x[2 * i] * gain, r = x[2 * i + 1] * gain;
         if (comp) { const float g = m.comp.gain(std::max(std::abs(l), std::abs(r))); l *= g; r *= g; }
@@ -520,7 +671,7 @@ void AudioEnhancer::process_stems(const float *in, const float *music, const flo
                 const float coh = avg > 1e-12f ? std::clamp(m.exy / avg, 0.0f, 1.0f) : 0.0f;
                 const float c = 0.85f * coh, mid = 0.5f * (l + r), side = 0.5f * (l - r);
                 f[0] = l - c * mid + 0.3f * wl; f[1] = r - c * mid + 0.3f * wr;
-                f[2] = std::sqrt(2 * (2 * c - c * c)) * mid; (void)kRoot2;
+                f[2] = std::sqrt(2 * (2 * c - c * c)) * mid;
                 f[3] = 0.35f * m.lfe.run(mid);
                 const float al = m.surr_lp_l.lp(side) * 0.5f + wl, ar = m.surr_lp_r.lp(-side) * 0.5f + wr;
                 m.sd_l.push(al); m.sd_r.push(ar);

@@ -33,22 +33,24 @@ const std::vector<Definition> &definitions() {
         {1, "first_blood", "First Blood", "Slay your first enemy.", 5, Tier::Quick, 1, "progression"},
         {2, "spawn_killer", "Spawn Killer", "Destroy 5 monster generators.", 5, Tier::Quick, 5, ""},
         {3, "needs_food", "Needs Food, Badly!", "Eat food while your health is below 100.", 5, Tier::Quick, 1, ""},
-        {4, "turn_the_key", "Turn the Key", "Collect 10 keys.", 5, Tier::Quick, 10, ""},
-        {5, "bottled_magic", "Bottled Magic", "Collect 10 magic potions.", 5, Tier::Quick, 10, ""},
+        {4, "full_throttle", "Full Throttle", "Fill your Turbo meter and unleash a Turbo attack.", 5, Tier::Quick, 1, ""},
+        {5, "arcane_nova", "Arcane Nova", "Cast a magic potion and slay 5 enemies in the blast.", 5, Tier::Quick, 1, ""},
         {6, "through_the_portal", "Through the Portal", "Complete your first level.", 5, Tier::Quick, 1, "progression"},
         {7, "crate_cracker", "Crate Cracker", "Smash open 25 barrels or chests.", 5, Tier::Quick, 25, ""},
-        {8, "power_trip", "Power Trip", "Grab 10 power-ups.", 5, Tier::Quick, 10, ""},
+        {8, "overcharged", "Overcharged", "Have 3 power-ups active on one hero at once.", 5, Tier::Quick, 1, ""},
         // Seasoned: a few evenings.
         {9, "monster_masher", "Monster Masher", "Slay 1,000 enemies.", 10, Tier::Medium, 1000, ""},
         {10, "frenzy", "Frenzy", "Slay 15 enemies within 5 seconds.", 10, Tier::Medium, 15, ""},
         {11, "giant_slayer", "Giant Slayer", "Defeat a realm boss.", 10, Tier::Medium, 1, "progression"},
-        {12, "treasure_hunter", "Treasure Hunter", "Pick up 500 treasures.", 10, Tier::Medium, 500, ""},
+        {12, "reapers_bane", "Reaper's Bane", "Banish Death himself.", 10, Tier::Medium, 1, ""},
         {13, "rune_seeker", "Rune Seeker", "Find a hidden runestone.", 10, Tier::Medium, 1, ""},
         {14, "secret_seeker", "Secret Seeker", "Discover a secret level.", 10, Tier::Medium, 1, ""},
         {15, "fellowship", "Fellowship", "Complete a level with two or more heroes.", 10, Tier::Medium, 1, ""},
         {16, "close_call", "Close Call", "Finish a level with a hero on less than 50 health.", 10, Tier::Medium, 1, ""},
         {17, "many_faces", "Many Faces", "Play as 4 different heroes.", 10, Tier::Medium, 4, ""},
         {18, "battle_hardened", "Battle-Hardened", "Raise a hero to level 20.", 10, Tier::Medium, 20, ""},
+        {37, "alter_ego", "Alter Ego", "Enter battle as an unlocked Alter Ego hero.", 10, Tier::Medium, 1, ""},
+        {38, "blitz", "Blitz", "Clear a normal realm level in under 2 minutes.", 10, Tier::Medium, 1, ""},
         // Heroic: conquer every realm (every level on its normal path, boss included).
         {19, "lord_of_the_castle", "Lord of the Castle", "Complete every level of the Castle realm.", 25, Tier::Long, 5, "progression"},
         {20, "king_of_the_mountain", "King of the Mountain", "Complete every level of the Mountain realm.", 25, Tier::Long, 6, "progression"},
@@ -61,14 +63,16 @@ const std::vector<Definition> &definitions() {
         // Heroic skill.
         {27, "untouchable", "Untouchable", "Complete a level lasting at least a minute without any hero taking a hit.", 25, Tier::Long, 1, ""},
         {28, "iron_will", "Iron Will", "Defeat a realm boss without any hero falling.", 25, Tier::Long, 1, ""},
+        {39, "cold_steel", "Cold Steel", "Defeat a realm boss without using a magic potion.", 25, Tier::Long, 1, ""},
         {29, "bestiary", "Bestiary", "Slay 20 different kinds of creature.", 25, Tier::Long, 20, ""},
         // Legendary: the long haul.
         {30, "keeper_of_the_runes", "Keeper of the Runes", "Hold all 13 runestones with one hero.", 50, Tier::Epic, 13, ""},
         {31, "legend_slayer", "Legend Slayer", "Defeat all 11 bosses.", 50, Tier::Epic, 11, ""},
-        {32, "skorne_falls", "Skorne Falls", "Defeat Skorne in his own lair.", 50, Tier::Epic, 1, "win"},
+        {32, "skorne_falls", "Skorne Falls", "Defeat Skorne in his Underworld lair.", 50, Tier::Epic, 1, "progression"},
+        {35, "dark_legacy", "Dark Legacy", "Defeat Garm on the Battlefield and claim the true ending.", 50, Tier::Epic, 1, "win"},
+        {40, "godslayer", "Godslayer", "Defeat Underworld Skorne or Garm without any hero falling.", 50, Tier::Epic, 1, ""},
         {33, "vault_raider", "Vault Raider", "Enter all 9 secret levels.", 50, Tier::Epic, 9, ""},
-        {34, "army_of_one", "Army of One", "Slay 25,000 enemies.", 50, Tier::Epic, 25000, ""},
-        {35, "dragons_hoard", "Dragon's Hoard", "Pick up 10,000 treasures.", 50, Tier::Epic, 10000, ""},
+        {34, "army_of_one", "Army of One", "Slay 10,000 enemies.", 50, Tier::Epic, 10000, ""},
         {36, "living_legend", "Living Legend", "Raise a hero to level 99.", 50, Tier::Epic, 99, ""},
     };
     return list;
@@ -82,10 +86,10 @@ constexpr uint32_t G_CREATURES = 0x80220BB0u, G_CREATURE_COUNT = 0x8021CD28u, kC
 constexpr uint32_t G_ITEMS = 0x8021CDA8u, G_ITEM_COUNT = 0x8021CDA0u, kItemSize = 0xD8u;
 constexpr uint32_t G_PLAYERS = 0x8021E3F0u, kPlayerSize = 0x964u;
 constexpr uint32_t P_CLASS = 0x08, P_STATE = 0xC8, P_POWERUPS = 0x108, P_KILLS = 0x1CC, P_GENERATORS = 0x1D0,
-                   P_TREASURE = 0x1D4, P_KEYS = 0x1D8, P_POTIONS = 0x1DC, P_HEALTH = 0x758, P_LEVEL = 0x7A0,
-                   P_RUNES = 0x7B8;
-constexpr uint32_t kStatePlay = 0x400Fu, kStateTally = 0x4011u;
-constexpr int kBossFirst = 0x1E, kBossLast = 0x28, kSkorneLair = 0x27;
+                   P_TREASURE = 0x1D4, P_KEYS = 0x1D8, P_POTIONS = 0x1DC, P_HEALTH = 0x758, P_RAGE = 0x75C,
+                   P_MAGIC_HELD = 0x778, P_LEVEL = 0x7A0, P_RUNES = 0x7B8;
+constexpr uint32_t kStatePlay = 0x400Fu, kStateTally = 0x4011u, kDeathKind = 0x18u;
+constexpr int kBossFirst = 0x1E, kBossLast = 0x28, kSkorneLair = 0x27, kGarmLair = 0x28;
 
 // Normal-path level indices of the eight main realms (docs/game_state_map.md section 8):
 // Castle skips A2 (index 2), Dream skips J2 and J6 (1, 4), Sky skips K1 (0).
@@ -117,14 +121,25 @@ struct Tracker::State {
     uint64_t kills = 0, generators = 0, treasure = 0, keys = 0, potions = 0, crates = 0, powerups = 0;
     uint32_t classes = 0, kinds = 0, bosses = 0, secrets = 0, realms_seen = 0, best_runes = 0, best_level = 0;
     std::map<int, uint32_t> completed;                  // realm -> bit per level index
+    std::map<std::string, HeroRecord> heroes;           // "NAME#class" -> battle record
+    std::function<std::string(int)> name_of;
     std::vector<const Definition *> fresh;
+    static std::string hero_key(const std::string &name, uint32_t cls) { return name + "#" + std::to_string(cls); }
+    HeroRecord *hero_of(const ReadWord &read, unsigned p, uint32_t base) {
+        const uint32_t cls = read(base + P_CLASS);
+        if (cls >= 16 || !name_of) return nullptr;
+        const std::string name = name_of(int(p));
+        return name.empty() ? nullptr : &heroes[hero_key(name, cls)];
+    }
 
     // per session (not persisted)
     uint32_t last_frame = ~0u, last_state = 0, level = ~0u;
     struct Player {
-        bool tracked = false;
-        uint32_t kills = 0, generators = 0, treasure = 0, keys = 0, potions = 0, runes = 0;
-        float health = NAN, secs[10] = {};
+        bool tracked = false, turbo_full = false;
+        uint32_t kills = 0, generators = 0, treasure = 0, keys = 0, potions = 0, runes = 0, magic_held = 0;
+        float health = NAN, rage = NAN, secs[10] = {}, seen_at = NAN;
+        float magic_blast_until = -1.0f;
+        uint32_t magic_blast_kills = 0;
         uint32_t state = 0;
     };
     std::array<Player, 4> players{};
@@ -133,7 +148,7 @@ struct Tracker::State {
     std::vector<Item> items;
     uint32_t items_level = ~0u;
     std::deque<std::pair<float, uint32_t>> recent_kills; // game time, kills then
-    bool level_hit = false, level_fall = false;
+    bool level_hit = false, level_fall = false, level_magic_used = false;
     float level_start = 0;
     int level_type = -1;
 
@@ -150,11 +165,7 @@ struct Tracker::State {
         switch (d.id) {
         case 1: case 9: case 34: return uint32_t(std::min<uint64_t>(kills, d.target));
         case 2: return uint32_t(std::min<uint64_t>(generators, d.target));
-        case 4: return uint32_t(std::min<uint64_t>(keys, d.target));
-        case 5: return uint32_t(std::min<uint64_t>(potions, d.target));
         case 7: return uint32_t(std::min<uint64_t>(crates, d.target));
-        case 8: return uint32_t(std::min<uint64_t>(powerups, d.target));
-        case 12: case 35: return uint32_t(std::min<uint64_t>(treasure, d.target));
         case 17: return std::min<uint32_t>(uint32_t(popcount(classes)), d.target);
         case 18: case 36: return std::min(best_level, d.target);
         case 29: return std::min<uint32_t>(uint32_t(popcount(kinds)), d.target);
@@ -213,6 +224,15 @@ struct Tracker::State {
             else if (k == "realms") realms_seen = uint32_t(u64(v));
             else if (k == "best_runes") best_runes = uint32_t(u64(v));
             else if (k == "best_level") best_level = uint32_t(u64(v));
+            else if (k.rfind("hero.", 0) == 0) {
+                HeroRecord h;
+                unsigned long long a = 0, b = 0, c = 0, d = 0, e = 0;
+                double secs = 0.0;
+                if (std::sscanf(v.c_str(), "%llu,%llu,%llu,%llu,%llu,%lf", &a, &b, &c, &d, &e, &secs) == 6) {
+                    h.kills = a; h.generators = b; h.treasure = c; h.potions = d; h.levels = e; h.seconds = secs;
+                    heroes[k.substr(5)] = h;
+                }
+            }
         }
     }
     void save_file() {
@@ -225,6 +245,9 @@ struct Tracker::State {
           << realms_seen << std::dec << "\nbest_runes=" << best_runes << "\nbest_level=" << best_level << "\n";
         for (const auto &[realm, bits] : completed) o << "completed." << realm << "=0x" << std::hex << bits << std::dec << "\n";
         for (const auto &[key, when] : unlocked) o << "unlocked." << key << "=" << when << "\n";
+        for (const auto &[key, h] : heroes)
+            o << "hero." << key << "=" << h.kills << "," << h.generators << "," << h.treasure << "," << h.potions << ","
+              << h.levels << "," << uint64_t(h.seconds) << "\n";
         const auto path = std::filesystem::u8path(file);
         std::error_code ec;
         std::filesystem::create_directories(path.parent_path(), ec);
@@ -233,10 +256,20 @@ struct Tracker::State {
         {
             std::ofstream out(temp, std::ios::binary | std::ios::trunc);
             out << o.str();
-            if (!out) { std::cerr << "Achievements: cannot write " << temp.string() << std::endl; return; }
+            if (!out) {
+                std::cerr << "Achievements: cannot write " << temp.string() << std::endl;
+                out.close(); std::filesystem::remove(temp, ec);
+                last_save = std::chrono::steady_clock::now();   // retry in 10 s, not on every poll
+                return;
+            }
         }
         std::filesystem::rename(temp, path, ec);
-        if (ec) { std::cerr << "Achievements: cannot save " << path.string() << ": " << ec.message() << std::endl; return; }
+        if (ec) {
+            std::cerr << "Achievements: cannot save " << path.string() << ": " << ec.message() << std::endl;
+            std::filesystem::remove(temp, ec);
+            last_save = std::chrono::steady_clock::now();
+            return;
+        }
         dirty = false;
         last_save = std::chrono::steady_clock::now();
     }
@@ -287,9 +320,10 @@ void Tracker::poll(const ReadWord &read) {
     // ---- level entry ----
     if (playing && level != s.level) {
         s.level = level;
-        s.level_hit = s.level_fall = false;
+        s.level_hit = s.level_fall = s.level_magic_used = false;
         s.level_start = now;
         s.level_type = int32_t(read(G_LEVEL_TYPE));
+        for (auto &pl : s.players) { pl.turbo_full = false; pl.magic_blast_until = -1.0f; pl.magic_blast_kills = 0; }
         const int realm = int(level >> 8);
         if (realm >= 1 && realm <= 11) s.realms_seen |= 1u << realm;
         if (realm == 12) {
@@ -308,16 +342,19 @@ void Tracker::poll(const ReadWord &read) {
         const bool present = ((in_game >> p) & 1u) && pstate != 0 && (state & 0xC000u) == 0x4000u;
         if (!present) { pl = {}; continue; }
         const uint32_t kills = read(base + P_KILLS), gens = read(base + P_GENERATORS), gold = read(base + P_TREASURE),
-                       keys = read(base + P_KEYS), pots = read(base + P_POTIONS),
+                       keys = read(base + P_KEYS), pots = read(base + P_POTIONS), magic_held = read(base + P_MAGIC_HELD),
                        runes = uint32_t(popcount(read(base + P_RUNES) & 0x1FFFu));
-        const float health = as_float(read(base + P_HEALTH));
+        const float health = as_float(read(base + P_HEALTH)), rage = as_float(read(base + P_RAGE));
         if (!pl.tracked) {
             // first sight of this hero (joined, or a saved hero loaded): its counters are the baseline
             pl = {};
             pl.tracked = true;
             pl.kills = kills; pl.generators = gens; pl.treasure = gold; pl.keys = keys; pl.potions = pots; pl.runes = runes;
+            pl.magic_held = magic_held;
             pl.health = health;
-            for (int i = 0; i < 10; ++i) pl.secs[i] = as_float(read(base + P_POWERUPS + i * 16 + 8));
+            pl.rage = rage;
+            pl.turbo_full = std::isfinite(rage) && rage >= 99.0f;
+            for (int i = 0; i < 10; ++i) pl.secs[i] = as_float(read(base + P_POWERUPS + i * 16));
             pl.state = pstate;
             continue;
         }
@@ -327,9 +364,21 @@ void Tracker::poll(const ReadWord &read) {
             last = now_v;
             return d;
         };
-        const uint32_t k = gain(kills, pl.kills);
-        s.kills += k; s.generators += gain(gens, pl.generators); s.treasure += gain(gold, pl.treasure);
-        s.keys += gain(keys, pl.keys); s.potions += gain(pots, pl.potions);
+        const uint32_t k = gain(kills, pl.kills), gk = gain(gens, pl.generators), gt = gain(gold, pl.treasure),
+                       gp = gain(pots, pl.potions);
+        s.kills += k; s.generators += gk; s.treasure += gt;
+        s.keys += gain(keys, pl.keys); s.potions += gp;
+        if (playing) {
+            const float dt = now - pl.seen_at;
+            const double alive = pstate == 1 && std::isfinite(dt) && dt > 0.0f && dt < 1.0f ? double(dt) : 0.0;
+            if (k || gk || gt || gp || alive > 0.0) {
+                if (HeroRecord *h = s.hero_of(read, p, base)) {
+                    h->kills += k; h->generators += gk; h->treasure += gt; h->potions += gp; h->seconds += alive;
+                    if (k || gk || gt || gp) s.dirty = true;
+                }
+            }
+        }
+        pl.seen_at = now;
         if (k) {
             s.dirty = true;
             s.recent_kills.emplace_back(now, k);
@@ -337,6 +386,10 @@ void Tracker::poll(const ReadWord &read) {
             while (!s.recent_kills.empty() && now - s.recent_kills.front().first > 5.0f) s.recent_kills.pop_front();
             for (const auto &e : s.recent_kills) sum += e.second;
             if (sum >= 15) s.unlock_id(10, frame);
+            if (playing && now <= pl.magic_blast_until) {
+                pl.magic_blast_kills += k;
+                if (pl.magic_blast_kills >= 5) s.unlock_id(5, frame);
+            }
         }
         if (runes > pl.runes && playing) s.unlock_id(13, frame);
         pl.runes = runes;
@@ -344,35 +397,60 @@ void Tracker::poll(const ReadWord &read) {
         if (pstate == 1) {
             const uint32_t cls = read(base + P_CLASS);
             if (cls < 16 && !(s.classes & (1u << cls))) { s.classes |= 1u << cls; s.dirty = true; }
+            if (playing && cls >= 8 && cls < 16) s.unlock_id(37, frame);
             const uint32_t lvl = read(base + P_LEVEL);
             if (lvl >= 1 && lvl <= 99 && lvl > s.best_level) { s.best_level = lvl; s.dirty = true; }
         }
-        if (playing && pstate == 1 && pl.state == 1 && std::isfinite(health) && std::isfinite(pl.health)) {
-            const float change = health - pl.health;
-            if (change <= -2.0f) s.level_hit = true;                                            // a hit (drain is ~1/s)
-            if (change >= 40.0f && change <= 160.0f && pl.health < 100.0f) s.unlock_id(3, frame);   // food
+        if (playing && pstate == 1 && pl.state == 1) {
+            if (std::isfinite(health) && std::isfinite(pl.health)) {
+                const float change = health - pl.health;
+                if (change <= -2.0f) s.level_hit = true;                                            // a hit (drain is ~1/s)
+                if (change >= 40.0f && change <= 160.0f && pl.health < 100.0f) s.unlock_id(3, frame);   // food
+            }
+            if (std::isfinite(rage)) {
+                if (rage >= 99.0f) pl.turbo_full = true;
+                else if (pl.turbo_full && std::isfinite(pl.rage) && pl.rage - rage >= 25.0f) {
+                    s.unlock_id(4, frame);
+                    pl.turbo_full = false;
+                } else if (rage < 25.0f) {
+                    pl.turbo_full = false;
+                }
+            }
+            if (magic_held < pl.magic_held && pl.magic_held - magic_held <= 2) {
+                s.level_magic_used = true;
+                pl.magic_blast_until = now + 2.5f;
+                pl.magic_blast_kills = 0;
+            }
         }
         if (playing && (pstate == 10 || pstate == 11) && pl.state == 1) s.level_fall = true;
         if (playing && pstate == 1) {
+            int active_powers = 0;
             for (int i = 0; i < 10; ++i) {
-                const float secs = as_float(read(base + P_POWERUPS + i * 16 + 8));
+                const float secs = as_float(read(base + P_POWERUPS + i * 16));
+                if (std::isfinite(secs) && secs > 0.0f) ++active_powers;
                 if (std::isfinite(secs) && secs > 0.5f && !(pl.secs[i] > 0.0f)) { ++s.powerups; s.dirty = true; }
                 pl.secs[i] = std::isfinite(secs) ? secs : 0.0f;
             }
+            if (active_powers >= 3) s.unlock_id(8, frame);
         }
+        pl.magic_held = magic_held;
         pl.health = health;
+        pl.rage = rage;
         pl.state = pstate;
     }
 
-    // ---- creatures: kinds slain ----
+    // ---- creatures: kinds slain & Death banished ----
     const uint32_t count = std::min<uint32_t>(read(G_CREATURE_COUNT), 40);
     s.creature_state.resize(40, 0);
     for (uint32_t i = 0; i < count; ++i) {
         const uint32_t cr = G_CREATURES + i * kCreatureSize;
-        const uint32_t cs = read(cr + 0x9C), kind = read(cr);
-        if (playing && cs == 10 && s.creature_state[i] == 1 && kind < 30 && !(s.kinds & (1u << kind))) {
-            s.kinds |= 1u << kind;
-            s.dirty = true;
+        const uint32_t cs = read(cr + 0x9C), kind = read(cr), killer = rd16(cr + 0x1DE);
+        if (playing && s.creature_state[i] == 1) {
+            if (cs == 10 && kind < 30 && !(s.kinds & (1u << kind))) {
+                s.kinds |= 1u << kind;
+                s.dirty = true;
+            }
+            if (kind == kDeathKind && (cs == 10 || (cs == 0 && killer < 4))) s.unlock_id(12, frame);
         }
         s.creature_state[i] = cs;
     }
@@ -404,16 +482,24 @@ void Tracker::poll(const ReadWord &read) {
         s.unlock_id(6, frame);
         if (popcount(in_game) >= 2) s.unlock_id(15, frame);
         if (realm >= 1 && realm <= 11 && index < 32) { s.completed[realm] |= 1u << index; s.dirty = true; }
+        for (unsigned p = 0; p < 4; ++p)
+            if ((in_game >> p) & 1u)
+                if (HeroRecord *h = s.hero_of(read, p, G_PLAYERS + p * kPlayerSize)) { ++h->levels; s.dirty = true; }
         for (unsigned p = 0; p < 4; ++p) {
             const float h = as_float(read(G_PLAYERS + p * kPlayerSize + P_HEALTH));
             if (((in_game >> p) & 1u) && std::isfinite(h) && h > 0.0f && h < 50.0f) s.unlock_id(16, frame);
         }
-        if (!s.level_hit && now - s.level_start >= 60.0f) s.unlock_id(27, frame);
+        const float elapsed = now - s.level_start;
+        if (!s.level_hit && elapsed >= 60.0f) s.unlock_id(27, frame);
+        if (s.level_type < 0 && realm >= 1 && realm <= 11 && elapsed > 5.0f && elapsed <= 120.0f) s.unlock_id(38, frame);
         if (s.level_type >= kBossFirst && s.level_type <= kBossLast) {
             s.bosses |= 1u << (s.level_type - kBossFirst);
             s.unlock_id(11, frame);
             if (!s.level_fall) s.unlock_id(28, frame);
+            if (!s.level_magic_used) s.unlock_id(39, frame);
             if (s.level_type == kSkorneLair) s.unlock_id(32, frame);
+            if (s.level_type == kGarmLair) s.unlock_id(35, frame);
+            if (!s.level_fall && (s.level_type == kSkorneLair || s.level_type == kGarmLair)) s.unlock_id(40, frame);
         }
         s.level = ~0u;
     }
@@ -446,6 +532,17 @@ Snapshot Tracker::snapshot() const {
         snap.entries.push_back(e);
     }
     return snap;
+}
+
+void Tracker::set_name_source(std::function<std::string(int)> source) {
+    std::lock_guard lock(mutex_);
+    s_->name_of = std::move(source);
+}
+
+HeroRecord Tracker::hero_record(const std::string &name, int class_id) const {
+    std::lock_guard lock(mutex_);
+    const auto it = s_->heroes.find(State::hero_key(name, uint32_t(class_id)));
+    return it == s_->heroes.end() ? HeroRecord{} : it->second;
 }
 
 std::vector<const Definition *> Tracker::take_new_unlocks() {

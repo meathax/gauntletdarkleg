@@ -71,13 +71,13 @@ public:
                 found->second.objdef = o.objdef; found->second.body = body;
             }
             auto& entry = found->second;
-            auto& stain = entry.stains[entry.next++ % (body ? 3u : 4u)];
+            auto& stain = entry.stains[entry.next++ % (body ? 6u : 8u)];
             for (int a = 0; a < 3; ++a) {
                 stain.sphere[a] = (cross[a][0]*d[0]+cross[a][1]*d[1]+cross[a][2]*d[2]) / det;
                 stain.pigment[a] = splash.colour[a];
             }
             stain.sphere[3] = splash.radius / std::max(scale, 0.001f);
-            stain.pigment[3] = body ? 0.54f : 0.68f; stain.born = splash.born;
+            stain.pigment[3] = body ? 0.66f : 0.78f; stain.born = splash.born;
             entry.last = splash.id;
         }
         if (found == entries_.end()) return {};

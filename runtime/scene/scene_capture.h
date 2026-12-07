@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <string>
 #include <vector>
 
 #include "scene_gore.h"
@@ -144,6 +145,7 @@ struct SceneObject {
     // (1..2; 0 = no switch seen while the node was drawn continuously). SceneInterpolator turns them into a morph.
     uint8_t key_age = 0;
     uint8_t key_period = 0;
+    uint8_t limb_mat = 0;          // port-side: GoreMaterial of a severed limb piece (uses existing struct padding)
     uint32_t key_prev_lodrec = 0;
     // Set by SceneInterpolator only: draw the mesh with its vertex positions and normals blended towards the
     // same-topology mesh of morph_lodrec by morph_w (0 = as it is). Renderers that cannot blend ignore it.
@@ -182,6 +184,13 @@ struct BlitRecord {                // the 0x28 bytes MBDrawBlit 0x800ACBFC uses
     uint8_t cls = kBlitHud;
     uint8_t late = 0;              // text: second pass (flag 0x40)
     uint16_t owner = 0;            // hud: index into other_nodes of the blit-list node; text: queue entry
+};
+
+struct TextRun {                   // one G_TEXT_QUEUE entry captured alongside its kBlitText blits
+    uint16_t owner = 0;            // queue entry index (matches BlitRecord::owner)
+    int32_t font = -1;             // G_TEXT_QUEUE entry +0x20
+    bool exact_ascii = false;      // every char is printable ASCII and non-space chars match emitted blits 1:1
+    std::string text;
 };
 
 struct SpriteNode {                // node type 8 (world sprite, MBDrawBillboardBlit 0x800AD18C)
@@ -257,6 +266,9 @@ struct SceneHero {
     int32_t gold = 0;              // +0x7B0
     float hit_damage = 0;          // +0x0E4 damage of the last hit taken (PA_HIT_DAMAGE)
     float feet[3] = {};            // +0x034 position on the ground (fxcore3; +0x044 is ~4.4 u higher, +0x050 = feet + body height)
+    int32_t transport_fade = 0;    // +0x8D8 EN_PL_FADE: transporter fade counter (60..30 depart, 29..0 arrive)
+    float transport_dest[3] = {};  // +0x8DC EN_PL_DEST: destination world position of the active transport
+    int16_t exit_timer = 0;        // +0x1AE exit_timer: level-exit portal countdown (50..0)
 };
 
 struct CaptureStats {
@@ -280,6 +292,7 @@ struct SceneFrame {
     std::vector<Particle> particles;
     std::vector<SceneLight> lights;        // all active MBLight records, or the default light when the table is empty
     std::vector<BlitRecord> blits;         // HUD lists in tree order, then text in draw order
+    std::vector<TextRun> text_runs;        // captured G_TEXT_QUEUE entries for blits (runtime-only, not serialized)
     // Ray-traced lighting only (docs/raytracing.md section 11): the objects of the node tree the game culled, nearest to
     // the camera, with the LOD chosen by distance. Filled by collect_rt_world() (SceneDriver / the preparation thread)
     // from a capture made with include_culled; shared between the copies of a frame (copying a frame must stay cheap).

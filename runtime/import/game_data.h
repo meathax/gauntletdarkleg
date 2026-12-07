@@ -38,6 +38,7 @@ const char *stage_text(Stage stage);
 // Progress shared between the import thread and a screen; every field may be read from any thread.
 struct Progress {
     std::atomic<int> stage{int(Stage::Idle)};
+    std::atomic<int> failed_stage{int(Stage::Idle)}; // stage active when import failed (for launcher wrong-input)
     std::atomic<uint64_t> done{0},total{0};   // bytes of the current stage
     std::atomic<bool> cancel{false};
     std::atomic<bool> finished{false};

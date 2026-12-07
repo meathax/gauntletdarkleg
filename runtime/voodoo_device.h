@@ -51,6 +51,8 @@ public:
     // blanking and scanout use the original programmed screen timings.
     void advance(uint64_t bus_ticks);
     uint64_t quiet_bus_ticks() const noexcept;
+    // Increments whenever any input to quiet_bus_ticks()/next_event() changes.
+    uint32_t event_generation() const noexcept;
     // Isolated reference harness only: observe exact sub-bus GPU deadlines.
     // The production Vegas integration always uses advance(bus_ticks).
     void advance_attoseconds(uint64_t attoseconds);

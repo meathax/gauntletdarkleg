@@ -34,6 +34,7 @@
 // gdl_block_hooked), so with every switch off the generated code runs exactly as before.
 #include <array>
 #include <cstdint>
+#include <cstring>
 
 extern "C" {
 // Simulation thread: bit p = player p may walk to the code characters, set from the per-tick input snapshot
@@ -51,16 +52,25 @@ constexpr uint32_t kTurboTestA = 0x8008418Cu, kAndiV1Turbo = 0x30630800u;       
 constexpr uint32_t kTurboTestB = 0x8008425Cu, kAndiV0Turbo = 0x30420800u;              // v0 = held switches
 constexpr uint32_t kTurboBit = 0x800u;
 constexpr uint32_t kPlayerLoadModel = 0x8001D7E0u, kLwA3RecD0 = 0x8E4700D0u;           // s2 = record, s6 = player
-// Blocks to run hooked while the setting is on: CsJoinersUpdate's choice code, PlayerLoad up to the hooked load.
+// HudPanelSet 0x80021FE0 case 1/2: sprintf(buf, "BTMBK_%s", SS_COLOUR_NAMES[player]) before MBOX_FindTexture in the
+// player's model. Each secret code character's model only ships the BTMBK_<colour> of its own bound slot (entry +0),
+// so playing it in another slot fails the lookup (returns 0 = the font atlas). Pass the model's bound colour instead;
+// the HD HUD renderer then restores the player slot's own colour plate.
+constexpr uint32_t kHudBtmbkSprintf = 0x80022578u, kJalSsSprintf = 0x0C046E88u;        // s4 = player, a2 = colour name
+constexpr uint32_t kColourNames = 0x80152E0Cu;                                         // SS_COLOUR_NAMES[4]
+// Blocks to run hooked while the setting is on: CsJoinersUpdate's choice code, PlayerLoad up to the hooked load,
+// and HudPanelSet's BTMBK_%s block.
 constexpr uint32_t kSelectFirst = 0x80084170u, kSelectEnd = 0x80084280u;
 constexpr uint32_t kLoadFirst = 0x8001D6E4u, kLoadEnd = 0x8001D7E4u;
+constexpr uint32_t kHudBtmbkFirst = 0x80022524u, kHudBtmbkEnd = 0x8002257Cu;
 // CS_SWITCHES_LATCHED bits of the cursor (switch & 0xAA in CsJoinersUpdate)
 constexpr uint32_t kUp = 0x08u, kDown = 0x02u, kLeft = 0x20u, kRight = 0x80u;
 
 inline bool same_site(uint32_t pc, uint32_t site) { return (pc & ~0x20000000u) == site; }
 inline bool hooked_block(uint32_t first_pc) {
     const uint32_t a = first_pc & ~0x20000000u;
-    return (a - kSelectFirst) < (kSelectEnd - kSelectFirst) || (a - kLoadFirst) < (kLoadEnd - kLoadFirst);
+    return (a - kSelectFirst) < (kSelectEnd - kSelectFirst) || (a - kLoadFirst) < (kLoadEnd - kLoadFirst)
+        || (a - kHudBtmbkFirst) < (kHudBtmbkEnd - kHudBtmbkFirst);
 }
 
 // The code character each player slot is on (index into G_PASSPORT_MODELS), -1 = a normal class.
@@ -154,18 +164,20 @@ inline const char *const *hud_names(const char *dir) {
     struct Row { const char *dir; const char *names[4]; };
     static const Row rows[] = {
         {"gei", {"ICE GENERAL", "ICE GEN", nullptr}},          {"snm", {"SM DWARF", nullptr}},
-        {"stk", {"STICK FIGURE", "STICK", nullptr}},           {"kjh", {"CAP HEAD", nullptr}},
-        {"pnk", {"PUNK", nullptr}},                            {"geb", {"BATTLE GENERAL", "BATTLE GEN", "BATTLE", nullptr}},
-        {"nin", {"NINJA", nullptr}},                           {"stg", {"EMPLOYEE STIG", "STIG", nullptr}},
+        {"stk", {"STICK FIGURE", "STICK FIG", "STICK", nullptr}},
+        {"kjh", {"CAP HEAD", nullptr}},                        {"pnk", {"PUNK", nullptr}},
+        {"geb", {"BATTLE GENERAL", "BATTLE GEN", "BTL GEN", nullptr}},
+        {"nin", {"NINJA", nullptr}},                           {"stg", {"EMPLOYEE STIG", "EMP STIG", "STIG", nullptr}},
         {"wtr", {"WAITRESS", nullptr}},                        {"css", {"EX EMPLOYEE CHRIS", "CHRIS", nullptr}},
         {"riz", {"FOOTBALL PLAYER", "FOOTBALL", nullptr}},     {"arv", {"MAN WITH MACE", "MACE MAN", nullptr}},
-        {"dib", {"MANAGER MIKE", "MIKE", nullptr}},            {"sjb", {"KARATE STEVE", "STEVE", nullptr}},
-        {"nud", {"BATHROBE VALKYRIE", "BATHROBE", nullptr}},   {"get", {"TOWN GENERAL DEATH", "DEATH", nullptr}},
-        {"sch", {"SCHOOLGIRL", nullptr}},                      {"cel", {"CHEERLEADER", "CHEER", nullptr}},
-        {"gec", {"CASTLE GENERAL", "CASTLE GEN", "CASTLE", nullptr}},
-        {"gem", {"MOUNTAIN GENERAL", "MOUNTAIN GEN", "MOUNTAIN", nullptr}},
+        {"dib", {"MANAGER MIKE", "MGR MIKE", "MIKE", nullptr}},
+        {"sjb", {"KARATE STEVE", "STEVE", nullptr}},
+        {"nud", {"BATHROBE VALKYRIE", "BATHROBE", nullptr}},   {"get", {"GENERAL DEATH", "DEATH", nullptr}},
+        {"sch", {"SCHOOLGIRL", nullptr}},                      {"cel", {"CHEERLEADER", "CHEERLDR", "CHEER", nullptr}},
+        {"gec", {"CASTLE GENERAL", "CASTLE GEN", "CSTL GEN", nullptr}},
+        {"gem", {"MOUNTAIN GENERAL", "MOUNTAIN GEN", "MTN GEN", nullptr}},
         {"rat", {"RAT", nullptr}},                             {"ga2", {"EVIL WIZARD", "EVIL WIZ", nullptr}},
-        {"gam", {"EVIL WIZARD", "EVIL WIZ", nullptr}},         {"ged", {"DESERT GENERAL", "DESERT GEN", "DESERT", nullptr}},
+        {"gam", {"EVIL WIZARD", "EVIL WIZ", nullptr}},         {"ged", {"DESERT GENERAL", "DESERT GEN", "DES GEN", nullptr}},
         {"gep", {"SKY GENERAL", "SKY GEN", nullptr}},          {"sum", {"SUMNER", nullptr}},
     };
     for (const Row &r : rows) {
@@ -192,6 +204,35 @@ inline int name_code(const State &st, int p, int32_t character, const std::array
     if (p < 0 || p > 3) return -1;
     const int k = st.code[size_t(p)];
     return k >= 0 && k < kCount && bases[size_t(k)] == character ? k : -1;
+}
+// Passport-entered code character for player p (PlayerLoad 0x8001D6E4's own G_PASSPORT_MODELS check), or -1.
+// `in_ram(addr, len)` returns a pointer to guest RAM or nullptr.
+constexpr uint32_t kPassportsOn = 0x8021CC64u;
+template <class InRam>
+inline int passport_code(int p, int32_t character, InRam in_ram) {
+    if (p < 0 || p > 3) return -1;
+    auto u32 = [&](uint32_t a) -> uint32_t {
+        uint32_t v = 0;
+        if (const uint8_t *q = in_ram(a, 4)) std::memcpy(&v, q, 4);
+        return v;
+    };
+    const int32_t passports = int32_t(u32(kPassportsOn));
+    if (passports <= 0) return -1;
+    const uint32_t rec = kPlayers + uint32_t(p) * kPlayerStride;
+    const uint8_t *ini = in_ram(rec + 0x208u, 3), *pin = in_ram(rec + 0x220u, 3);
+    if (!ini || !pin) return -1;
+    auto same3 = [](const uint8_t *a, const uint8_t *b) {
+        for (int i = 0; i < 3; ++i) { if (a[i] != b[i]) return false; if (!a[i]) break; }
+        return true;
+    };
+    for (int k = 0; k < kCount; ++k) {
+        const uint32_t e = kPassportModels + uint32_t(k) * kModelStride;
+        if (int32_t(u32(e + 4u)) != character || int32_t(u32(e)) != p) continue;
+        const uint8_t *e_ini = in_ram(e + 8u, 3), *e_pin = in_ram(e + 0xCu, 3);
+        if (!e_ini || !e_pin || !same3(ini, e_ini) || !same3(pin, e_pin)) continue;
+        if (u32(e + 0x20u) == 0 || passports >= 2) return k;
+    }
+    return -1;
 }
 
 // Forget the choices of empty slots (record state 0) and every choice in the attract screens (game state 0x8xxx).

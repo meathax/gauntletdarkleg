@@ -828,11 +828,11 @@ uint64_t VoodooRaster::replay(const glide::Packet& packet){
     for(const auto& op:packet.operations){
         if(auto* w=std::get_if<glide::RegisterWrite>(&op))cycles+=write_register(w->encoded_target,w->raw_value);
         else if(auto* batch=std::get_if<glide::VertexBatch>(&op))cycles+=impl_->append_batch(*batch);
-        else if(auto* w=std::get_if<glide::MemoryWrite>(&op)){
-            for(size_t i=0;i<w->words.size();++i){u64 at=u64(w->address)+4*i;if(at>0xffffffffu)unsupported("memory packet address overflow");
-                if(w->space==glide::MemorySpace::texture_port)write_texture(u32(at),w->words[i]);
-                else if(w->space==glide::MemorySpace::lfb_pipeline)write_lfb(u32(at),w->words[i]);
-                else{if(at+4>impl_->fb.size())unsupported("linear framebuffer packet out of bounds");flush();u32 value=w->words[i];for(unsigned b=0;b<4;++b)impl_->fb[at+b]=u8(value>>(8*b));}
+        else if(auto* memory=std::get_if<glide::MemoryWrite>(&op)){
+            for(size_t i=0;i<memory->words.size();++i){u64 at=u64(memory->address)+4*i;if(at>0xffffffffu)unsupported("memory packet address overflow");
+                if(memory->space==glide::MemorySpace::texture_port)write_texture(u32(at),memory->words[i]);
+                else if(memory->space==glide::MemorySpace::lfb_pipeline)write_lfb(u32(at),memory->words[i]);
+                else{if(at+4>impl_->fb.size())unsupported("linear framebuffer packet out of bounds");flush();u32 value=memory->words[i];for(unsigned b=0;b<4;++b)impl_->fb[at+b]=u8(value>>(8*b));}
             }
         }else if(auto* control=std::get_if<glide::Control>(&op);control&&control->kind!=glide::Control::Kind::nop)
             unsupported("FIFO control transfer must be resolved by the stream owner");

@@ -102,11 +102,23 @@ struct GoreDrop {
     bool fall = false;                 // no floor under its landing point: it drops out of the world without a splat
 };
 
+// Closed-form whipping arterial blood ribbon arcing through the air from a severed wound or tumbling limb.
+struct GoreRibbon {
+    float origin[3] = {}, velocity[3] = {};
+    float floor_y = 0.0f, gravity = 20.0f;
+    float born = 0.0f, flight = 0.5f, duration = 0.24f, width = 0.14f;
+    float colour[3] = {};
+    uint32_t seed = 0;
+    GoreMaterial material = GoreMaterial::kFlesh;
+};
+
 // kind: 0-4 elemental death blast, 6 hit flash (legacy), 7 death flash, 8 liquid death mist (unlit),
 // 9 hit puff: a short material puff (blood mist, stone dust, splinters, slime, ectoplasm wisp) thrown out of the
-// side of the body facing away from the attacker along `dir` (unlit, no light flash).
+// side of the body facing away from the attacker along `dir` (unlit, no light flash),
+// 10 kamikaze barrel-carrier (AI 0x12) detonation: over-the-top fireball, shockwaves, pyroclastic smoke, mist & crater.
 inline constexpr uint8_t kGoreMistBurst = 8;
 inline constexpr uint8_t kGoreHitPuff = 9;
+inline constexpr uint8_t kGoreKamikazeBlast = 10;
 inline constexpr float kGoreHitPuffLife = 0.34f;
 struct GoreBurst {
     float origin[3] = {}, colour[3] = {};
@@ -146,7 +158,7 @@ struct GoreBlow {
 };
 // An elemental kill, for the effects that follow it (GPU flames, embers and smoke for fire, crackle for lightning,
 // vapour for acid, a cold mist for ice). Kept for kElementalDeathLife seconds.
-inline constexpr float kElementalDeathLife = 2.5f;
+inline constexpr float kElementalDeathLife = 1.35f;
 struct ElementalDeath {
     float position[3] = {};            // body centre
     float height = 2.0f, born = 0.0f;
@@ -230,42 +242,74 @@ struct GoreState {
     std::vector<GorePool> pools;
     std::vector<GoreFragment> fragments;
     std::vector<GoreDrop> drops;
+    std::vector<GoreRibbon> ribbons;
     std::vector<GoreBurst> bursts;
 
     void clear();
     void reserve_default();
-    bool empty() const { return pools.empty() && fragments.empty() && drops.empty() && bursts.empty(); }
+    bool empty() const { return pools.empty() && fragments.empty() && drops.empty() && ribbons.empty() && bursts.empty(); }
 };
 
 const GoreProfile& gore_profile(uint32_t enemy_kind);
 
+inline constexpr unsigned kLimbMaxPieces = 10;
+inline constexpr unsigned kMaxPoseParts = 24;
+
+enum class DeathStyle : uint8_t {
+    kRupture = 0,   // balanced bloody burst & dismemberment
+    kCleave = 1,    // sheared into 3-4 heavy chunks that tumble forward with wide arterial spray
+    kBlast = 2,     // high-energy shred into more pieces flying wide and spinning fast
+    kFountain = 3,  // skyward pop-up: pieces launch high and rain down with tall arterial geysers
+    kSkid = 4,      // low, fast directional knockback: parts skip and smear bloody trails
+};
+
 // A death whose real body parts break apart (scene_limbs.h). Identities are (generation << 32) | node of the
-// creature's drawn meshes in this capture; the limb tracker copies those objects and flies them.
+// creature's drawn meshes; the limb tracker copies those objects (preferring the clean living pose right before
+// death so no death-animation frame or white death flash ever leaks onto severed parts) and flies them apart.
 struct DismemberEvent {
     uint32_t kind = 0, slot = 0;
-    std::array<uint64_t, 16> parts{};
+    std::array<uint64_t, kMaxPoseParts> parts{};
     unsigned count = 0;
     GoreBlow blow;
     float floor_y = 0.0f, height = 2.0f;
     float center[3] = {};
+    float shift[3] = {};            // small world translation from living pose to death frame (for seamless split)
     unsigned element = 0;
-    // A single-mesh body (every GDL enemy draws as one keyframed mesh) is cut into splits[j] pieces of its
-    // triangles (limb_split); piece[j][k] = object-space centre xyz and radius of piece k. 0 = thrown whole.
-    std::array<uint8_t, 16> splits{};
-    float piece[16][6][4] = {};
+    bool explosive = false;
+    bool overkill = false;
+    bool use_prev_pose = false;     // true: look up parts in LimbTracker::prev_objects_ first (living pose)
+    DeathStyle style = DeathStyle::kRupture;
+    float energy = 1.0f;
+    // A single-mesh body is cut anatomically into splits[j] real body parts (limb_split);
+    // piece[j][k] = object-space centre xyz and radius of piece k;
+    // wound[j][k] = object-space severed seam / joint socket xyz and validity flag (>0) of piece k.
+    // splits[j] == 0: articulated sub-mesh thrown whole (piece[j][0] / wound[j][0] hold its centroid & joint).
+    std::array<uint8_t, kMaxPoseParts> splits{};
+    float piece[kMaxPoseParts][kLimbMaxPieces][4] = {};
+    float wound[kMaxPoseParts][kLimbMaxPieces][4] = {};
 };
-// Enemy types whose models are cut into their real parts on death. Never bosses (types 26 and up).
+// Enemy types whose models are cut into their real parts on death. Never bosses (types 30 and up).
 bool gore_dismembers(uint32_t enemy_kind);
 
 // The flight of one dismembered piece (scene_limbs.h), handed back to the gore tracker so the piece bleeds:
-// drops shed along its arc, a splash where it lands and a pool where it comes to rest. Closed form, like the piece:
-// centre(t) = origin + velocity t - gravity t^2 / 2 (y only) for t < flight.
+// arterial jets from its real severed stump at split time, spinning spray & ribbons whipping off the rotating
+// stump along its arc, a splash where it lands, a skid smear, and post-landing blood spurts + an oozing pool
+// spilling out of the severed end where it comes to rest. Closed form, like the piece.
 struct LimbBleed {
     uint32_t kind = 0, element = 0, seed = 1;
     float height = 2.0f, floor_y = 0.0f;
-    float born = 0.0f, flight = 0.0f, settle = 0.0f;   // settle: end of the bounce (seconds after born)
+    float born = 0.0f, flight = 0.0f, bounce_t = 0.0f, settle = 0.0f; // bounce_t: 2nd touch (0 if none), settle: rest
     float origin[3] = {}, velocity[3] = {}, gravity = 18.0f;
-    float rest[3] = {}, radius = 0.3f;                 // where the piece lies, its world radius
+    float land[3] = {}, rest[3] = {}, radius = 0.3f;                 // first landing spot, rest spot, world radius
+    float stump_offset[3] = {};     // world-space vector from piece pivot to severed stump at t = 0
+    float stump_dir[3] = {};        // unit world-space outward direction from severed stump at t = 0
+    float axis[3] = {0, 1, 0};      // Rodrigues tumble axis
+    float spin = 0.0f;              // angular velocity (rad/s) during flight
+    float rest_stump[3] = {};       // world-space position of severed stump once piece comes to rest
+    float rest_stump_dir[3] = {};   // horizontal unit direction blood spills out of the resting stump
+    bool torso = false;
+    bool overkill = false;
+    bool falls = false;
 };
 
 // Guest-frame tracker. It observes creature records without changing guest state and retains
@@ -283,23 +327,28 @@ public:
     // retained remains and to out (the capture's copy). Nothing at gore Off; dry materials and frozen kills skip.
     void add_limb_bleed(std::span<const LimbBleed> bleed, GoreState& out, const GuestRam& ram);
     std::span<const DismemberEvent> dismember_events() const { return dismember_; }
+    std::span<const uint32_t> dismembered_nodes() const { return dismembered_nodes_; }
     uint64_t level_epoch() const { return epoch_; }
     bool dismembers() const { return (enhancements_ & kDismemberment) != 0; }
+    GoreLevel level() const { return level_; }
 
 private:
     struct PosePart {
         uint32_t model = 0, lodrec = 0, model_base = 0;
         uint64_t identity = 0;
         std::array<float, 12> world{};
+        bool billboard_card = false;
     };
     struct DeathPose {
-        std::array<PosePart, 16> parts{};
+        std::array<PosePart, kMaxPoseParts> parts{};
         unsigned count = 0;
     };
     struct Creature {
         uint32_t node = 0, kind = 0, state = 0;
         uint32_t carrier = 0;          // parent node of the creature (a boat or lift when it rides one)
-        bool seen = false, death_seen = false;
+        uint32_t shadow_node = 0, extra_node = 0;
+        uint64_t shadow_identity = 0, extra_identity = 0;
+        bool seen = false, death_seen = false, dismembered = false;
         float health = 0.0f, spray_at = -1.0f;
         SceneHit hit;
         GoreBlow blow;                 // last blow and when it landed: a death seen a frame later keeps its direction
@@ -309,6 +358,7 @@ private:
     };
     GoreState state_;
     std::vector<DismemberEvent> dismember_;
+    std::vector<uint32_t> dismembered_nodes_;
     struct WeaponState {
         uint32_t node{}, flags{};
         float acquired{-1};
@@ -348,6 +398,8 @@ private:
     bool have_level_ = false;
     uint32_t deaths_ = 0, sprays_ = 0;
     float sound_time_ = -1.0f;         // game time of the previous capture (landing sound window)
+    struct LimbLand { float at = 0.0f; GoreMaterial material = GoreMaterial::kFlesh; bool first = true; float pos[3] = {}; };
+    std::vector<LimbLand> limb_lands_;
     void observe_landings(const FrameState& frame);
     unsigned enhancements_ = 0;
     uint64_t epoch_ = 0;
@@ -373,7 +425,8 @@ private:
     void clear_level();
     void spawn_impact(const GuestRam& ram, const FrameState& frame, unsigned slot, bool death, const GoreBlow& blow);
     void spawn_death(const GuestRam& ram, const FrameState& frame, unsigned slot,
-                     const DeathPose& pose, const GoreBlow& blow);
+                     const DeathPose& pose, const GoreBlow& blow,
+                     DeathStyle style = DeathStyle::kRupture, float energy = 1.0f);
     void spawn_hit_spray(const GuestRam& ram, const FrameState& frame, unsigned slot,
                          float severity, const float wound[3], const GoreBlow& blow);
 };

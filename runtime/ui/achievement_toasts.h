@@ -35,32 +35,16 @@ inline ImU32 scaled(ImU32 c, float k, float alpha) {
     return IM_COL32(ch(IM_COL32_R_SHIFT), ch(IM_COL32_G_SHIFT), ch(IM_COL32_B_SHIFT), a);
 }
 
-// A round medallion: dark rim, tier-coloured ring and face, and a five-pointed star (a padlock when locked).
-inline void medallion(ImDrawList *list, ImVec2 c, float r, achievements::Tier tier, bool unlocked, float alpha = 1.0f,
+inline void medallion(ImDrawList *list, ImVec2 c, float r, const achievements::Definition &def, bool unlocked, float alpha = 1.0f,
                       float glow = 0.0f) {
-    const ImU32 base = unlocked ? tier_colour(tier) : IM_COL32(110, 104, 112, 255);
+    const ImU32 base = unlocked ? tier_colour(def.tier) : IM_COL32(110, 104, 112, 255);
     if (glow > 0.0f)
         for (int i = 4; i >= 1; --i)
             list->AddCircleFilled(c, r * (1.0f + 0.16f * float(i) * glow), scaled(base, 1.0f, alpha * 0.07f * glow), 48);
     list->AddCircleFilled(c, r, scaled(IM_COL32(18, 12, 16, 255), 1.0f, alpha), 48);
-    list->AddCircleFilled(c, r * 0.9f, scaled(base, 0.55f, alpha), 48);
-    list->AddCircleFilled(c, r * 0.78f, scaled(base, 1.0f, alpha), 48);
-    list->AddCircleFilled(ImVec2(c.x - r * 0.14f, c.y - r * 0.18f), r * 0.55f, scaled(IM_COL32(255, 255, 255, 255), 1.0f, alpha * 0.16f), 40);
-    list->AddCircle(c, r * 0.9f, scaled(base, 1.25f, alpha), 48, std::max(1.0f, r * 0.05f));
-    const ImU32 ink = scaled(IM_COL32(40, 24, 18, 255), 1.0f, alpha * 0.92f);
-    if (unlocked) {
-        ImVec2 pts[10];
-        for (int i = 0; i < 10; ++i) {
-            const float a = -1.5707963f + float(i) * 0.6283185f, rr = (i & 1) ? r * 0.22f : r * 0.52f;
-            pts[i] = ImVec2(c.x + std::cos(a) * rr, c.y + std::sin(a) * rr);
-        }
-        list->AddConcavePolyFilled(pts, 10, ink);
-    } else {
-        const float w = r * 0.62f, h = r * 0.46f;
-        list->AddRectFilled(ImVec2(c.x - w * 0.5f, c.y - h * 0.15f), ImVec2(c.x + w * 0.5f, c.y + h * 0.85f), ink, r * 0.08f);
-        list->PathArcTo(ImVec2(c.x, c.y - h * 0.15f), w * 0.32f, 3.14159265f, 6.2831853f, 16);
-        list->PathStroke(ink, std::max(1.5f, r * 0.11f));
-    }
+    menu_theme::draw_achievement_emblem(list, def.id, int(def.tier), unlocked,
+                                        ImVec2(c.x - r, c.y - r), ImVec2(c.x + r, c.y + r),
+                                        scaled(IM_COL32_WHITE, unlocked ? 1.0f : 0.48f, alpha));
 }
 
 struct Toast {
@@ -144,7 +128,7 @@ inline void draw(ImDrawList *list, ImVec2 view_pos, ImVec2 view_size, float ui_s
     if (!t.start) t.start = now;
     const auto *d = t.def;
     const float s = std::clamp(view_size.y / 1080.0f, 0.55f, 3.0f) * std::clamp(ui_scale, 0.75f, 2.0f);
-    const float age = float(now - t.start), left = float(t.start + kShowMs - std::min(now, t.start + kShowMs));
+    const float age = float(now - std::min(now, t.start)), left = float(t.start + kShowMs - std::min(now, t.start + kShowMs));
     const float in = std::clamp(age / 520.0f, 0.0f, 1.0f), out = std::clamp(left / 520.0f, 0.0f, 1.0f);
     const float alpha = std::min(std::clamp(age / 160.0f, 0.0f, 1.0f), out);
     // Fonts and text layout first: the card is as tall as its (wrapped) description needs.
@@ -173,9 +157,9 @@ inline void draw(ImDrawList *list, ImVec2 view_pos, ImVec2 view_size, float ui_s
             if (best == std::string::npos || (line_count == 2 && best != text.size())) {
                 std::string rest = text.substr(at);
                 if (!fits(rest)) {
-                    while (rest.size() > 3 && !fits(rest + "Ã¢Â€Â¦")) rest.pop_back();
+                    while (rest.size() > 3 && !fits(rest + "...")) rest.pop_back();
                     while (!rest.empty() && (rest.back() == ' ' || rest.back() == ',')) rest.pop_back();
-                    rest += "Ã¢Â€Â¦";
+                    rest += "...";
                 }
                 lines[line_count++] = rest;
                 break;
@@ -269,7 +253,7 @@ inline void draw(ImDrawList *list, ImVec2 view_pos, ImVec2 view_size, float ui_s
         const float k = (age - 560.0f) / 740.0f;
         list->AddCircle(mc, mr * (1.1f + 2.2f * k), scaled(tier, 1.2f, alpha * (1.0f - k) * 0.8f), 64, std::max(1.0f, 3.0f * s * (1.0f - k)));
     }
-    medallion(list, mc, mr * stamp, d->tier, true, alpha * std::clamp((age - 80.0f) / 240.0f, 0.0f, 1.0f), 0.35f + 0.65f * land);
+    medallion(list, mc, mr * stamp, *d, true, alpha * std::clamp((age - 80.0f) / 240.0f, 0.0f, 1.0f), 0.35f + 0.65f * land);
 
     // Text: engraved gold header with the tier and points tag at its right, a rule, the title in
     // Grenze Gotisch, then the description in the menu's serif, wrapped to up to three lines.

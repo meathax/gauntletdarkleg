@@ -2,6 +2,7 @@
 
 #include "netplay.h"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -16,7 +17,9 @@ inline constexpr std::uint64_t kDefaultInputDelayTicks=2;
 // of each session/epoch. It is a protocol constant, independent of any peer's own
 // input delay, so every peer knows where its first real input must land.
 inline constexpr std::uint64_t kInitialBufferTicks=kDefaultInputDelayTicks;
-inline constexpr std::uint64_t kMinInputDelayTicks=kInitialBufferTicks;
+// 0 = the local input enters the very tick it was sampled for (the host, whose input needs
+// no network trip); guests never go below one tick.
+inline constexpr std::uint64_t kMinInputDelayTicks=0;
 inline constexpr std::uint64_t kMaxInputDelayTicks=8;
 
 enum class SessionRole {
@@ -47,15 +50,24 @@ public:
     bool submit_local(std::uint64_t input_tick,const PadState& pad,std::string& error);
     bool receive_input(unsigned sender_player,const std::vector<std::uint8_t>& bytes,std::string& error);
     bool receive_host_tick(const std::vector<std::uint8_t>& bytes,std::string& error);
-    std::optional<InputPacket> make_authoritative_tick(std::uint64_t tick,std::string& error);
+    // fill: produce the tick even if guests' inputs are missing, repeating each missing
+    // player's last authoritative pad (filled receives those players). Every peer applies the
+    // host's tick, so lockstep holds; a late input for an already produced tick is dropped.
+    std::optional<InputPacket> make_authoritative_tick(std::uint64_t tick,std::string& error,
+                                                       bool fill=false,std::uint16_t* filled=nullptr);
     std::optional<TickInputs> take(std::uint64_t tick);
     void set_active_players(std::uint16_t mask);
     void disconnect_player(unsigned player);
     std::vector<OutboundSessionPacket> take_outbound_packets();
     std::size_t queued_authoritative_ticks() const;
+    // Client: every tick below this has arrived (or was consumed), without a gap.
+    std::uint64_t available_until() const;
     bool waiting_for_host_inputs(std::uint64_t tick) const;
     // Host only: active players whose input for this tick has not arrived yet.
     std::uint16_t missing_players(std::uint64_t tick) const;
+    // Client: authoritative ticks whose pad for the local player differs from the input this
+    // PC sent for that tick (the host filled it because it arrived too late).
+    std::uint64_t local_overrides() const noexcept {return local_overrides_;}
 
 private:
     SessionRole role_;
@@ -66,6 +78,10 @@ private:
     std::deque<InputPacket> authoritative_;
     std::uint64_t next_host_tick_=0;
     std::uint64_t last_local_target_=kInitialBufferTicks-1; // highest tick holding a local input
+    std::uint64_t next_take_tick_=0;   // client: ticks below this were consumed (late copies are dropped)
+    std::uint64_t local_overrides_=0;
+    std::deque<PlayerInputFrame> sent_local_; // client: recent local inputs, for override detection
+    std::array<PadState,kPlayers> last_pads_{}; // host: each player's last authoritative pad
     std::vector<OutboundSessionPacket> outbound_;
 };
 

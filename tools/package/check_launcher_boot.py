@@ -50,10 +50,28 @@ def check(install, disk, roms, window=False):
         env = dict(os.environ, RECOMPLAUNCHER="1", RECOMPLAUNCHER_DATA=str(data),
                    GDL_FRONT_END_IDLE="0", GDL_NO_MESSAGE_BOX="1", GDL_NO_FAST_BOOT="1")
 
+        def resolve_program(candidates):
+            for rel in candidates:
+                target = install / rel
+                if target.is_file():
+                    return target
+                if rel.lower().endswith(".app") and target.is_dir():
+                    macos_dir = target / "Contents" / "MacOS"
+                    if macos_dir.is_dir():
+                        bins = sorted(p for p in macos_dir.iterdir() if p.is_file())
+                        if bins:
+                            return bins[0]
+            raise FileNotFoundError(f"No program from {candidates} found in {install}")
+
+        def expand(arg):
+            for key, val in tokens.items():
+                arg = arg.replace(key, val)
+            return arg
+
         def command(action):
             spec = manifest[action]
-            program = next(install / path for path in spec["program"] if (install / path).is_file())
-            return [str(program), *[tokens.get(arg, arg) for arg in spec["args"]]]
+            program = resolve_program(spec["program"])
+            return [str(program), *[expand(arg) for arg in spec["args"]]]
 
         if window:
             check_first_run(command("start")[0], work)

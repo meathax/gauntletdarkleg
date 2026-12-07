@@ -180,11 +180,78 @@ def remake_destination_overlay(ov1_rgba, master4_labeled_rgb, x0, y0):
     return np.dstack([out_u8, a_u8])
 
 
-def remake_trail_piece(src1_rgba, master4_rgb=None, loc=None):
+def _crimson_mask(rgb1):
+    """True on crimson-red trail ink, False on warm orange/amber parchment."""
+    return (rgb1[..., 0] - np.maximum(rgb1[..., 1], rgb1[..., 2]) * 2.2) > 30.0
+
+
+def find_trail_loc(t1, own_sh1, realm_sheets):
+    """Locate a parchment-bearing trail piece on the 512x384 map sheet.
+
+    1. Match all opaque pixels (including the red dash) against later progression sheets
+       where that dash actually changed from dark (on own_sh1) to red.
+    2. Match non-dash opaque parchment against own_sh1, requiring a dark non-red dash
+       underneath the red dash pixels (handles final-boss levels with no later sheet).
+    """
+    a1 = t1[..., 3] > 200
+    rgb1 = t1[..., :3].astype(np.float32)
+    red_dash = a1 & _crimson_mask(rgb1)
+    m = (a1 & (~red_dash)).astype(np.uint8)
+    a1_u8 = a1.astype(np.uint8)
+    h, w = t1.shape[:2]
+    n_a1 = int(a1.sum())
+    if n_a1 == 0:
+        return None
+
+    best_full = (1e9, None)
+    for _, sh1 in realm_sheets:
+        res = cv2.matchTemplate(sh1[..., :3], t1[..., :3], cv2.TM_SQDIFF, mask=a1_u8)
+        err_map = np.sqrt(np.maximum(res, 0.0) / (n_a1 * 3.0))
+        if own_sh1 is not None and red_dash.sum() >= 4:
+            r_diff = np.maximum(0.0, sh1[..., 0].astype(np.float32) - own_sh1[..., 0].astype(np.float32))
+            k_red = red_dash.astype(np.float32) / red_dash.sum()
+            mean_rdiff = cv2.filter2D(r_diff, cv2.CV_32F, k_red, anchor=(0, 0), borderType=cv2.BORDER_CONSTANT)[:384 - h + 1, :512 - w + 1]
+            pen = np.where(mean_rdiff < 40.0, 100.0, 0.0)
+            mn, _, loc, _ = cv2.minMaxLoc(err_map + pen)
+            err = float(err_map[loc[1], loc[0]]) if mn < 100.0 else 1e9
+        else:
+            mn, _, loc, _ = cv2.minMaxLoc(err_map)
+            err = float(mn)
+        if err < best_full[0]:
+            best_full = (err, loc)
+
+    best_own = (1e9, None)
+    if own_sh1 is not None and m.sum() >= 12:
+        res = cv2.matchTemplate(own_sh1[..., :3], t1[..., :3], cv2.TM_SQDIFF, mask=m)
+        err_map = np.sqrt(np.maximum(res, 0.0) / (m.sum() * 3.0))
+        if red_dash.sum() >= 4:
+            lum_own = (own_sh1[..., 0] * 0.299 + own_sh1[..., 1] * 0.587 + own_sh1[..., 2] * 0.114).astype(np.float32)
+            k_red = red_dash.astype(np.float32) / red_dash.sum()
+            k_bg = m.astype(np.float32) / m.sum()
+            lum_red = cv2.filter2D(lum_own, cv2.CV_32F, k_red, anchor=(0, 0), borderType=cv2.BORDER_CONSTANT)[:384 - h + 1, :512 - w + 1]
+            lum_bg = cv2.filter2D(lum_own, cv2.CV_32F, k_bg, anchor=(0, 0), borderType=cv2.BORDER_CONSTANT)[:384 - h + 1, :512 - w + 1]
+            own_is_red = _crimson_mask(own_sh1[..., :3].astype(np.float32)).astype(np.float32)
+            red_frac = cv2.filter2D(own_is_red, cv2.CV_32F, k_red, anchor=(0, 0), borderType=cv2.BORDER_CONSTANT)[:384 - h + 1, :512 - w + 1]
+            penalty = np.maximum(0.0, lum_red - (lum_bg - 25.0)) * 1.5 + np.where(red_frac > 0.3, 100.0, 0.0)
+            mn, _, loc, _ = cv2.minMaxLoc(err_map + penalty)
+            best_own = (float(err_map[loc[1], loc[0]]), loc)
+        else:
+            mn, _, loc, _ = cv2.minMaxLoc(err_map)
+            best_own = (float(mn), loc)
+
+    if best_full[0] < 16.0:
+        return best_full[1]
+    if best_own[0] < 20.0:
+        return best_own[1]
+    return None
+
+
+def remake_trail_piece(src1_rgba, bg4_rgb=None, loc=None):
     """Remake a <=32px animated red trail dash at 4x.
-    If opaque and matched to the realm map (loc != None), uses the new ImageGen parchment
-    underneath with a crisp 4x crimson-ink brush stroke on top. Otherwise smooths the
-    cut-out red dash cleanly at 4x.
+    If matched to its level's 4x HD map sheet (bg4_rgb and loc != None), uses that exact
+    sheet's parchment underneath (zero border seam) with a crisp 4x crimson-ink brush
+    stroke on top, preserving alpha for semi-opaque cut-outs. Otherwise smooths the
+    pure cut-out red dash cleanly at 4x.
     """
     S = 4
     h1, w1 = src1_rgba.shape[:2]
@@ -193,8 +260,8 @@ def remake_trail_piece(src1_rgba, master4_rgb=None, loc=None):
     a1 = src1_rgba[..., 3].astype(np.float32) / 255.0
     is_opaque = (a1 > 0.8).mean() > 0.9
 
-    # Detect the crimson-red dash stroke pixels
-    red1 = np.clip((rgb1[..., 0] - np.maximum(rgb1[..., 1], rgb1[..., 2]) * 1.25 - 25.0) / 110.0, 0.0, 1.0)
+    # Detect only true crimson-red dash pixels (never warm orange/amber parchment!)
+    red1 = np.clip((rgb1[..., 0] - np.maximum(rgb1[..., 1], rgb1[..., 2]) * 2.2 - 30.0) / 85.0, 0.0, 1.0)
     red1 *= a1
     red4 = cv2.resize(red1, (W, H), interpolation=cv2.INTER_CUBIC)
     red4 = np.clip((red4 - 0.12) / 0.55, 0.0, 1.0)
@@ -203,16 +270,22 @@ def remake_trail_piece(src1_rgba, master4_rgb=None, loc=None):
     # Rich painted crimson ink colour (matches the red trail dashes on the map)
     dash_col = np.array([158.0, 18.0, 12.0], np.float32)
 
-    if is_opaque and master4_rgb is not None and loc is not None:
+    if bg4_rgb is not None and loc is not None:
         x0, y0 = loc
-        bg = master4_rgb[y0 * S:y0 * S + H, x0 * S:x0 * S + W].astype(np.float32)
-        # Soft dark ink shadow + crimson dash over the new ImageGen parchment
+        bg = bg4_rgb[y0 * S:y0 * S + H, x0 * S:x0 * S + W].astype(np.float32)
+        # Soft dark ink shadow + crimson dash over the level's exact 4x HD parchment
         shadow = cv2.GaussianBlur(red4, (0, 0), 2.5) * 0.35
         out = bg * (1.0 - shadow[..., None])
         out = out * (1.0 - red4[..., None]) + dash_col * red4[..., None]
-        return np.dstack([np.clip(np.round(out), 0, 255).astype(np.uint8), np.full((H, W), 255, np.uint8)])
+        if is_opaque:
+            a_u8 = np.full((H, W), 255, np.uint8)
+        else:
+            a4 = cv2.resize(a1, (W, H), interpolation=cv2.INTER_CUBIC)
+            a4 = np.clip((a4 - 0.15) / 0.65, 0.0, 1.0)
+            a_u8 = np.clip(np.round(a4 * 255.0), 0, 255).astype(np.uint8)
+        return np.dstack([np.clip(np.round(out), 0, 255).astype(np.uint8), a_u8])
     else:
-        # Cut-out red dash sprite: crisp smooth 4x crimson brush stroke
+        # Pure cut-out red dash sprite: crisp smooth 4x crimson brush stroke
         a4 = cv2.resize(a1, (W, H), interpolation=cv2.INTER_CUBIC)
         a4 = np.clip((a4 - 0.15) / 0.65, 0.0, 1.0)
         # Keep rich crimson with slight dark ink edge shading
@@ -297,11 +370,20 @@ def main():
         )
 
         # 1. Derive all progression sheets for this realm (unvisited sepia/greyscale vs visited full colour)
+        dir_to_s4 = {}
+        dir_to_sh1 = {}
         for (lay, sheet1), s_labels in zip(assembled, all_plans):
             s1_clean = remove_union_labels(sheet1, union_lbl_mask)
             s4_rgb = transfer_progression(master4_f, master1_clean, s1_clean)
             s4_rgba = np.dstack([np.clip(np.round(s4_rgb), 0, 255).astype(np.uint8), np.full((1536, 2048), 255, np.uint8)])
             s4_final = hd_hud_maps.draw(s4_rgba, s_labels, scale=4)
+
+            common_dirs = set(rows[lay[0][0]]['dirs'])
+            for k, _, _ in lay[1:]:
+                common_dirs &= set(rows[k]['dirs'])
+            for d in common_dirs:
+                dir_to_s4[d] = s4_final[..., :3]
+                dir_to_sh1[d] = sheet1
 
             v_step = float(np.abs(s4_final[:, 1023, :3].astype(np.float32) - s4_final[:, 1024, :3].astype(np.float32)).mean())
             h_step = float(np.abs(s4_final[1023, :, :3].astype(np.float32) - s4_final[1024, :, :3].astype(np.float32)).mean())
@@ -343,22 +425,18 @@ def main():
             t1 = src_of(r['key'])
             a1 = (t1[..., 3] > 200)
             is_op = a1.mean() > 0.9
+            rgb1 = t1[..., :3].astype(np.float32)
+            non_red_opq = a1 & (~_crimson_mask(rgb1))
+            has_parchment = is_op or (a1.sum() > 0 and non_red_opq.sum() >= 16 and (non_red_opq.sum() / a1.sum()) > 0.25)
             loc_match = None
-            if is_op:
-                rgb1 = t1[..., :3].astype(np.float32)
-                red_dash = (rgb1[..., 0] > 120) & (rgb1[..., 1] < 55) & (rgb1[..., 2] < 40)
-                m = (~red_dash).astype(np.uint8)
-                if m.sum() >= 16:
-                    best_err, best_loc = 1e9, None
-                    for _, sh1 in assembled:
-                        res = cv2.matchTemplate(sh1[..., :3], t1[..., :3], cv2.TM_SQDIFF, mask=m)
-                        mn, _, loc, _ = cv2.minMaxLoc(res)
-                        err = np.sqrt(mn / (m.sum() * 3.0))
-                        if err < best_err:
-                            best_err, best_loc = err, loc
-                    if best_err < 14.0:
-                        loc_match = best_loc
-            t4 = remake_trail_piece(t1, master_labeled_rgb if loc_match else None, loc_match)
+            bg4 = None
+            if has_parchment:
+                d0 = next((d for d in r['dirs'] if d.startswith(f'/maps/level{r_ch}')), None)
+                own_sh1 = dir_to_sh1.get(d0)
+                loc_match = find_trail_loc(t1, own_sh1, assembled)
+                if loc_match is not None:
+                    bg4 = dir_to_s4.get(d0, master_labeled_rgb)
+            t4 = remake_trail_piece(t1, bg4, loc_match)
             Image.fromarray(t4).save(out_dir / f'{r["key"]}.png', optimize=True)
             written_keys.add(r['key'])
             trail_count += 1

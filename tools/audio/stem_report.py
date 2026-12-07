@@ -9,7 +9,6 @@ Captures are GDLPCM1 files (docs/audio_output.md): int16, DCS channel 0 = right,
 """
 import argparse
 import struct
-import sys
 
 import numpy as np
 

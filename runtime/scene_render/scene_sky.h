@@ -97,15 +97,16 @@ inline SkyRealm sky_realm(int realm) {
     }
 }
 
-struct SkyConstants {             // HLSL SkyCB, 368 bytes
+struct SkyConstants {             // HLSL SkyCB, 464 bytes
     float v2w[3][4] = {};
     float viewp[4] = {}, screen[4] = {}, rtsize[4] = {}, frame[4] = {};
     float sun[4] = {}, sun_col[4] = {}, haze[4] = {}, haze_tint[4] = {}, backdrop[4] = {};
     float cloud[4] = {}, cloud_col[4] = {}, window[4] = {}, flags[4] = {};
     float fogm[4] = {}, fogp[4] = {}, hcl[4] = {}, hcl2[4] = {}, body[4] = {}, body2[4] = {}, dbg[4] = {}, edge[4] = {};
     float land[4] = {}, ridge[4] = {}, landp[4] = {}, edge2[4] = {};
+    float focusw[4] = {};          // world x, z of the players' centroid, 1 when known, -
 };
-static_assert(sizeof(SkyConstants) == 448);
+static_assert(sizeof(SkyConstants) == 464);
 
 // What the renderer passes for one frame.
 struct SkyFrame {
@@ -126,6 +127,8 @@ struct SkyFrame {
     bool distance_max = false;          // draw_distance max: this pass is the distance fade (starts nearer, no step back for game fog)
     float volume_far = 0.0f;            // far plane of the froxel volumetric fog in view depth (0 = volumetric fog off): the ground fog hands over to it
     bool sky_seen = false;              // the measured view (two frames old) shows empty sky above the horizon: the high clouds march
+    bool has_focus = false;             // the players' centroid (world x, z) is known (focus_xz)
+    float focus_xz[2] = {};
     float panorama = 0.0f;              // test hook (GDL_SCENE_SKY_PANORAMA): every pixel shows the sky, rays lifted by this much
 };
 
@@ -141,11 +144,14 @@ public:
             ID3D12DescriptorHeap* heap = nullptr, uint32_t heap_base = 0)
         : dev_(device), msaa_(msaa), quality_(quality), w_(width), h_(height), cache_(std::move(cache_dir)), heap_(heap), base_(heap_base) {
         dev_->AddRef();
+        use_depth_ = (msaa_ == 1) && !std::getenv("GDL_SCENE_SKY_PANORAMA");
+        void_tw_ = std::max(1u, (w_ + 63u) / 64u);
+        void_th_ = std::max(1u, (h_ + 63u) / 64u);
         half_ = quality_ > 1 && heap_ && !std::getenv("GDL_SCENE_SKY_CLOUD_FULL") && half_supported();
         if (const char* s = std::getenv("GDL_SCENE_SKY_CLOUD_STEPS")) steps_ = std::clamp(std::atoi(s), 2, 12);
         build_root();
         create_pipelines();
-        D3D12_RESOURCE_DESC d = buffer(kLutEntries * 16);
+        D3D12_RESOURCE_DESC d = buffer((kLutEntries + void_tw_ * void_th_) * 16);
         d.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
         lut_ = create(d, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON, "sky table");
         for (Ctx& c : ctx_) {
@@ -164,7 +170,7 @@ public:
         rel(lut_); rel(query_);
         rel(cur0_); rel(cur1_); rel(hist0_[0]); rel(hist0_[1]); rel(hist1_[0]); rel(hist1_[1]);
         rel(pso_cmarch_); rel(pso_cres_); rel(root_march_); rel(root_resolve_);
-        rel(pso_bg_); rel(pso_air_); rel(pso_air_s_); rel(pso_measure_); rel(root_);
+        rel(pso_bg_); rel(pso_air_); rel(pso_air_s_); rel(pso_measure_); rel(pso_void_scan_); rel(pso_void_dist_); rel(root_);
         rel(dev_);
     }
     SkyPass(const SkyPass&) = delete;
@@ -172,6 +178,7 @@ public:
 
     int quality() const { return quality_; }
     bool half_resolution_clouds() const { return half_; }
+    bool uses_depth_test() const { return use_depth_; }
 
     // Frame start (the context's previous frame has finished): the sky table measured two frames ago and the GPU time.
     // Returns false when nothing was recorded in this context yet.
@@ -271,6 +278,9 @@ public:
         k.hcl[1] = floor_y + art.cloud_alt * ref; k.hcl[2] = k.hcl[1] + 1.1f * ref; k.hcl[3] = art.hcloud;
         k.hcl2[0] = 1.6f / ref; k.hcl2[1] = 0.010f * ref; k.hcl2[2] = quality > 1 ? 0.22f : 0.16f; k.hcl2[3] = 0.55f / ref;
         k.dbg[0] = f.panorama;
+        // raised-camera card test of the sky decks (scene_sky_shaders.h); GDL_SCENE_SKY_BOWL=0 turns it and the bowl skip (scene_sky.inl) off
+        static const bool bowl_off = std::getenv("GDL_SCENE_SKY_BOWL") && std::atoi(std::getenv("GDL_SCENE_SKY_BOWL")) == 0;
+        k.focusw[0] = f.focus_xz[0]; k.focusw[1] = f.focus_xz[1]; k.focusw[2] = (f.has_focus && f.void_known && !bowl_off && f.realm == 11 && f.level >= 2 && f.level <= 3) ? 1.0f : 0.0f;   // K3 / K4; the deck scale needs the measured void
         // Horizon blend (docs/NEXTGEN_OPTIONS_horizon.md): the outdoor maps are finite cards (dune disc, cloud sea, ground plane, backdrop
         // walls) floating in a black clear colour. edge.x fades far surfaces that border empty pixels into the horizon colour, edge.y fills
         // the empty pixels with that same colour (so the fade has nothing to end against), edge.z is the fade reach in target pixels,
@@ -327,6 +337,16 @@ public:
                 }
                 default: break;
             }
+            // Sky decks: a soft cloud sheet a little below the decks (sky_deck_sheet), between them and the cloud sea, so the deck
+            // edges fall away into cloud. It lies below the walking floor and only veils what is below it. GDL_SCENE_DECK_CLOUDS=0 turns it off.
+            // (a value other than 0 or 1 scales its strength: a tuning aid)
+            static const float sheet = std::getenv("GDL_SCENE_DECK_CLOUDS") ? static_cast<float>(std::atof(std::getenv("GDL_SCENE_DECK_CLOUDS"))) : 1.0f;
+            if (f.realm == 11 && ey > 0.0f && sheet > 0.0f) {
+                const float D = (f.void_known ? std::max(floor_y - f.void_y, 0.5f * ref) : 3.0f * ref);   // floor to the cloud sea
+                k.edge2[1] = 1.0f * sheet;
+                k.edge2[2] = std::min(0.22f * D, 0.50f * ref);   // top of the sheet below the floor
+                k.edge2[3] = std::min(0.60f * D, 1.40f * ref);   // its base
+            }
         }
         if (realm_out) *realm_out = art;
         if (ref_out) *ref_out = ref;
@@ -343,6 +363,7 @@ public:
         SkyRealm art{};
         SkyConstants k = make_constants(f, quality_, w_, h_, &art, &ref);
         realm_ = art;
+        deck_world_below_ = k.dbg[3] > 0.0f && k.landp[0] > 2.5f && k.landp[0] < 3.5f;
         const bool deck_wanted = art.clouds && quality_ > 1;
         const bool high = k.hcl[0] > 0.5f;
         const float floor_y = k.haze[2];
@@ -362,6 +383,8 @@ public:
         if (cloud_run_) prepare_clouds(x, k, ref);
     }
     bool wants_background() const { return bg_wanted_; }
+    // the sky decks' world below replaces the cloud-sea cards this frame (SceneRenderer: sky_skips_object)
+    bool deck_world_below() const { return deck_world_below_; }
 
     // After the clear, before any object: the sky where the level paints nothing. colour_rtv bound by the caller.
     void background(ID3D12GraphicsCommandList* cmd, unsigned c, ID3D12DescriptorHeap* heap, D3D12_GPU_DESCRIPTOR_HANDLE colour_copy,
@@ -395,18 +418,35 @@ public:
         reset_ = false;
         cmd->SetPipelineState(pso_measure_);
         cmd->Dispatch(1, 1, 1);
+        if (cur_k_.edge[0] > 0.0f) {
+            D3D12_RESOURCE_BARRIER ub{};
+            ub.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV; ub.UAV.pResource = lut_;
+            cmd->SetPipelineState(pso_void_scan_);
+            cmd->Dispatch(void_tw_, void_th_, 1);
+            cmd->ResourceBarrier(1, &ub);
+            cmd->SetPipelineState(pso_void_dist_);
+            cmd->SetComputeRoot32BitConstant(5, 0u, 0);
+            cmd->Dispatch((void_tw_ + 7u) / 8u, (void_th_ + 7u) / 8u, 1);
+            cmd->ResourceBarrier(1, &ub);
+            cmd->SetComputeRoot32BitConstant(5, 1u, 0);
+            cmd->Dispatch((void_tw_ + 7u) / 8u, (void_th_ + 7u) / 8u, 1);
+        }
         transition(cmd, lut_, lut_state_, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         // half-resolution clouds: march (compute), temporal resolve (compute); the aerial pass upsamples the result
         if (half_) clouds(cmd, x, colour_copy, depth);
         // apply
         bind(cmd, x, heap, colour_copy, depth);
         if (half_) cmd->SetGraphicsRootDescriptorTable(6, gpu_handle(final_ ? kDescFinal1 : kDescFinal0));
-        cmd->SetPipelineState(pso_air_);
         cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-        cmd->DrawInstanced(3, 1, 0, 0);
+        if (cur_k_.dbg[0] != 0.0f || cur_k_.flags[1] >= 0.25f || cur_k_.edge[1] > 0.0f) {
+            cmd->SetPipelineState(pso_air_);
+            cmd->DrawInstanced(3, 1, 0, 0);
+        }
         // the second half of the pass (scene_sky_shaders.h): pso_air_ drew the empty pixels, pso_air_s_ draws the surfaces
-        cmd->SetPipelineState(pso_air_s_);
-        cmd->DrawInstanced(3, 1, 0, 0);
+        if (cur_k_.dbg[0] == 0.0f) {
+            cmd->SetPipelineState(pso_air_s_);
+            cmd->DrawInstanced(3, 1, 0, 0);
+        }
         stamp(cmd, 3);
         x.ran_air = true;
     }
@@ -726,12 +766,13 @@ private:
     void create_pipelines() {
         // The entry points compile side by side (FXC is single-threaded; the two halves of the aerial pass take the longest, a few
         // seconds each on a cold cache). A failure is reported once every compile has finished.
-        static constexpr const char* kEntry[7][2] = {{"VSSky", "vs_5_0"}, {"PSSkyBackground", "ps_5_0"}, {"PSSkyAerialEmpty", "ps_5_0"},
-            {"PSSkyAerialSurface", "ps_5_0"}, {"CSSkyMeasure", "cs_5_0"}, {"CSCloudMarch", "cs_5_0"}, {"CSCloudResolve", "cs_5_0"}};
-        const int n = half_ ? 7 : 5;
-        std::future<ID3DBlob*> jobs[7];
+        static constexpr const char* kEntry[9][2] = {{"VSSky", "vs_5_0"}, {"PSSkyBackground", "ps_5_0"}, {"PSSkyAerialEmpty", "ps_5_0"},
+            {"PSSkyAerialSurface", "ps_5_0"}, {"CSSkyMeasure", "cs_5_0"}, {"CSSkyVoidScan", "cs_5_0"}, {"CSSkyVoidDist", "cs_5_0"},
+            {"CSCloudMarch", "cs_5_0"}, {"CSCloudResolve", "cs_5_0"}};
+        const int n = half_ ? 9 : 7;
+        std::future<ID3DBlob*> jobs[9];
         for (int k = 0; k < n; ++k) jobs[k] = std::async(std::launch::async, [this, k] { return compile(kEntry[k][0], kEntry[k][1]); });
-        ID3DBlob* blob[7] = {};
+        ID3DBlob* blob[9] = {};
         std::exception_ptr failed;
         for (int k = 0; k < n; ++k) {
             try { blob[k] = jobs[k].get(); } catch (...) { if (!failed) failed = std::current_exception(); }
@@ -740,17 +781,22 @@ private:
             for (ID3DBlob* b : blob) if (b) b->Release();
             std::rethrow_exception(failed);
         }
-        ID3DBlob *vs = blob[0], *bg = blob[1], *air = blob[2], *air_s = blob[3], *cs = blob[4];
-        pso_bg_ = graphics(vs, bg, false);
-        pso_air_ = graphics(vs, air, true);
-        pso_air_s_ = graphics(vs, air_s, true);
+        ID3DBlob *vs = blob[0], *bg = blob[1], *air = blob[2], *air_s = blob[3], *cs = blob[4], *vscan = blob[5], *vdist = blob[6];
+        pso_bg_ = graphics(vs, bg, false, 0);
+        pso_air_ = graphics(vs, air, true, use_depth_ ? 1 : 0);
+        pso_air_s_ = graphics(vs, air_s, true, use_depth_ ? 2 : 0);
         air_s->Release();
         D3D12_COMPUTE_PIPELINE_STATE_DESC cd{};
         cd.pRootSignature = root_;
         cd.CS = {cs->GetBufferPointer(), cs->GetBufferSize()};
         check(dev_->CreateComputePipelineState(&cd, __uuidof(ID3D12PipelineState), reinterpret_cast<void**>(&pso_measure_)), "sky measure pipeline");
+        cd.CS = {vscan->GetBufferPointer(), vscan->GetBufferSize()};
+        check(dev_->CreateComputePipelineState(&cd, __uuidof(ID3D12PipelineState), reinterpret_cast<void**>(&pso_void_scan_)), "sky void scan pipeline");
+        cd.CS = {vdist->GetBufferPointer(), vdist->GetBufferSize()};
+        check(dev_->CreateComputePipelineState(&cd, __uuidof(ID3D12PipelineState), reinterpret_cast<void**>(&pso_void_dist_)), "sky void dist pipeline");
+        vscan->Release(); vdist->Release();
         if (half_) {
-            ID3DBlob *cm = blob[5], *cr = blob[6];
+            ID3DBlob *cm = blob[7], *cr = blob[8];
             cd.pRootSignature = root_march_;
             cd.CS = {cm->GetBufferPointer(), cm->GetBufferSize()};
             check(dev_->CreateComputePipelineState(&cd, __uuidof(ID3D12PipelineState), reinterpret_cast<void**>(&pso_cmarch_)), "sky cloud march pipeline");
@@ -761,7 +807,7 @@ private:
         }
         vs->Release(); bg->Release(); air->Release(); cs->Release();
     }
-    ID3D12PipelineState* graphics(ID3DBlob* vs, ID3DBlob* ps, bool blend) {
+    ID3D12PipelineState* graphics(ID3DBlob* vs, ID3DBlob* ps, bool blend, int depth_mode) {
         D3D12_GRAPHICS_PIPELINE_STATE_DESC d{};
         d.pRootSignature = root_;
         d.VS = {vs->GetBufferPointer(), vs->GetBufferSize()};
@@ -773,6 +819,12 @@ private:
             b.BlendOp = b.BlendOpAlpha = D3D12_BLEND_OP_ADD;
             b.SrcBlend = D3D12_BLEND_ONE; b.DestBlend = D3D12_BLEND_INV_SRC_ALPHA;
             b.SrcBlendAlpha = D3D12_BLEND_ZERO; b.DestBlendAlpha = D3D12_BLEND_ONE;
+        }
+        if (depth_mode > 0) {
+            d.DepthStencilState.DepthEnable = TRUE;
+            d.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+            d.DepthStencilState.DepthFunc = depth_mode == 1 ? D3D12_COMPARISON_FUNC_EQUAL : D3D12_COMPARISON_FUNC_LESS;
+            d.DSVFormat = DXGI_FORMAT_D32_FLOAT;
         }
         d.SampleMask = ~0u;
         d.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
@@ -794,6 +846,9 @@ private:
     std::string cache_;
     ID3D12RootSignature* root_ = nullptr;
     ID3D12PipelineState *pso_bg_ = nullptr, *pso_air_ = nullptr, *pso_air_s_ = nullptr, *pso_measure_ = nullptr;   // pso_air_: empty pixels, pso_air_s_: surfaces
+    ID3D12PipelineState *pso_void_scan_ = nullptr, *pso_void_dist_ = nullptr;
+    bool use_depth_ = false;
+    uint32_t void_tw_ = 1, void_th_ = 1;
     // half-resolution clouds
     ID3D12DescriptorHeap* heap_ = nullptr;
     uint32_t base_ = 0, inc_ = 0, hw_ = 0, hh_ = 0;
@@ -812,6 +867,7 @@ private:
     uint64_t queue_freq_ = 0;
     bool reset_ = true, bg_wanted_ = false;
     SkyRealm realm_{};
+    bool deck_world_below_ = false;
     int sky_hold_ = 0;
     uint32_t epoch_ = 0;
     Ctx ctx_[2];

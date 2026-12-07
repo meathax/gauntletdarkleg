@@ -49,23 +49,22 @@ float4 PSRim(Vs i) : SV_Target {
     const RI r = inst[i.id];
     const int2 p = int2(i.pos.xy);
     const float zs = scene_z(p);
-    const float3 P = view_point(i.pos.xy, min(zs, 1e6));
-    const float3 n = normalize(cross(ddy(P), ddx(P)) + 1e-9);      // before any branch (derivatives)
     const float m = mask_at(p);
     if (m < 0.01) return 0;
     const float band = max(r.c.x, 1e-3);
     const float front = smoothstep(0.6, 1.0, (r.b.w - zs) / (3.0 * band));   // a wall in front of the hero
     const float behind = 1.0 - smoothstep(1.0, 2.0, (zs - r.b.w) / band);   // background seen through a mask edge
-    const float3 V = normalize(-P);
-    const float fres = pow(1.0 - saturate(abs(dot(n, V))), 3.0);
+    // Silhouette only (2026-12-05): the Fresnel term from depth-rebuilt normals was per-pixel noise on a small low-poly
+    // hero (16-bit depth, 4K), so the rage aura painted a pale mottled "mist" over the whole body. The edge comes from the
+    // mask alone now and the body interior is never lifted.
     const int e = int(r.c.y);
     const float mn = min(min(mask_at(p + int2(e, 0)), mask_at(p - int2(e, 0))), min(mask_at(p + int2(0, e)), mask_at(p - int2(0, e))));
     const float sil = saturate(1.0 - mn / max(m, 1e-3));
     if (r.c.w > 0.5) {
         const float k0 = m * (1.0 - front) * behind;
-        return float4((r.b.rgb * (r.c.z + (1.0 - r.c.z) * max(fres, sil)) + r.d.rgb) * k0, 0.0);
+        return float4((r.b.rgb * (r.c.z + (1.0 - r.c.z) * sil) + r.d.rgb) * k0, 0.0);
     }
-    const float k = m * (1.0 - front) * behind * (r.c.z + (1.0 - r.c.z) * max(fres, sil));
+    const float k = m * (1.0 - front) * behind * (r.c.z + (1.0 - r.c.z) * sil);
     return float4(r.b.rgb * k, 0.0);
 }
 )HLSL";
@@ -184,9 +183,9 @@ public:
 private:
     struct RI { float a[4]; float b[4]; float c[4]; float d[4]; };
     static_assert(sizeof(RI) == 64);
-    static constexpr float kBody = 0.12f;   // share of the rim gain on the camera-facing body (the rest only at grazing angles)
+    static constexpr float kBody = 0.0f;    // share of the rim gain on the body interior (0 since 2026-12-05: only the silhouette edge lights)
     static constexpr float kRimCap = kBudget[kW0].light_peak;   // (fxcore5) the most one aura reaches (hero_rim 1, full intensity)
-    static constexpr float kSecondBody = 0.35f;   // (fxcore5) share of the second aura's gain on the whole body
+    static constexpr float kSecondBody = 0.0f;    // (fxcore5) share of the second aura gain on the whole body (0 since 2026-12-05: no whole-body wash)
     // on a gain tie between a power-up and another aura, the old single-aura choice kept the first in emitter order
     static bool first_power(const SpfxFrame& f, const std::array<SpfxHero, 4>& heroes, int p) {
         for (uint32_t i = 0; i < f.emitter_count; ++i) {

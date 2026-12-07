@@ -41,6 +41,14 @@ struct Snapshot {
     std::string paused_reason;
 };
 
+// Battle record of one hero (profile name) with one class 0..15, kept by this PC (the arcade passport only keeps
+// whole-hero totals). Counts gains made in play while a profile name was shown for the player's slot.
+struct HeroRecord {
+    uint64_t kills = 0, generators = 0, treasure = 0, potions = 0, levels = 0;
+    double seconds = 0.0;    // time alive in play
+    bool any() const { return kills || generators || treasure || potions || levels || seconds >= 1.0; }
+};
+
 // Guest RAM reader: little-endian 32-bit word at a guest virtual address; 0 when unmapped.
 using ReadWord = std::function<uint32_t(uint32_t)>;
 
@@ -58,6 +66,9 @@ public:
     Snapshot snapshot() const;
     std::vector<const Definition *> take_new_unlocks();
     void flush();            // save now if anything changed
+    // Profile name shown for a player slot 0..3 (profile::shown_name); empty: no per-hero records for that slot.
+    void set_name_source(std::function<std::string(int)> source);
+    HeroRecord hero_record(const std::string &name, int class_id) const;
 
 private:
     struct State;

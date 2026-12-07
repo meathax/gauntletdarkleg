@@ -18,8 +18,10 @@
 
 static HMODULE g_slMod = nullptr;
 
+// Looked up on every call (not cached in a static): a static would keep a null forever when the first call comes
+// before init(), and would dangle after init() frees the module on a failed slInit.
 #define SL_TRAMPOLINE(name, fail) \
-    static auto fn = g_slMod ? reinterpret_cast<decltype(&name)>(reinterpret_cast<void*>(GetProcAddress(g_slMod, #name))) : nullptr; \
+    const auto fn = g_slMod ? reinterpret_cast<decltype(&name)>(reinterpret_cast<void*>(GetProcAddress(g_slMod, #name))) : nullptr; \
     if (!fn) return fail
 
 extern "C" {
@@ -418,6 +420,9 @@ void shutdown() {
     if (r != sl::Result::eOk) logMsg(1, "slShutdown: %d", (int)r);
     g_initialised = false;
     g_token = nullptr;
+    g_tokenFrame = g_constantsFrame = 0xFFFFFFFFu;   // a re-init restarts the frame indices; stale values would skip the new frame's token/constants
+    g_maxGenerated = 0;
+    g_frameGenLoaded = g_rrLoaded = false;
     g_reflexOn = g_frameGenOn = g_deviceSet = g_slStarted = g_manual = g_reflexLoaded = false;
 }
 

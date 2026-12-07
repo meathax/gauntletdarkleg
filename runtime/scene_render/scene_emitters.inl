@@ -3,7 +3,8 @@
 static bool luminous_texture(std::string_view name) {
     while (!name.empty() && name.back() >= '0' && name.back() <= '9') name.remove_suffix(1);
     for (auto word : {"GLOW", "FLAME", "LIGHTNING", "SPARK", "PLASMA", "LAVAFLOW",
-                      "FIREBALL", "HANDGLOW", "ENERGYBODY", "LIGHTRAY", "BEACON", "LANTERN", "CANDLE"})
+                      "FIREBALL", "HANDGLOW", "HEADGLOW", "ENERGYBODY", "LIGHTRAY", "BEACON", "LANTERN", "CANDLE",
+                      "RUNE", "GLYPH", "SIGIL", "WARP", "PORTAL", "PENTAGRAM", "CRYSTAL", "SWITCH"})
         if (name.find(word) != name.npos) return true;
     // lamp glows of the world: the Sky decks' post lamps (BEACONBRIGHT), lamps and candles (LAMPS, CNDL)
     for (auto prefix : {"LAMP", "CNDL"})
@@ -34,27 +35,138 @@ static bool luminous_texture(std::string_view name) {
                         "DEATHLIGHT", "DEATHELEC", "DEATHMAGIC", "DTH_LIGHT", "DTH_YMAGIC",
                         "LIGHT_BEAM_", "BLASTBEAM", "BEAM", "LITEFX_LP", "GREENLIGHTBRIGHTNEW",
                         "LAVA", "FLAVA", "LAVAPOOL", "LAVAFAL", "LAVA_STREAM", "GOLIGHT",
-                        "EXPLBIG_", "EXPLDSML_", "FBALL_EXP", "FBALL_EXP_ARC", "FBALL_EXP_GRN", "FBALL_LP",
+                        "EXPLOSION", "EXPSMALL", "CFLAMEXP", "CFLAMEBLUEXP",
+                        "GEN_DEST_FX", "FBALL_EXP", "FBALL_EXP_ARC", "FBALL_EXP_GRN", "FBALL_LP",
                         "DEM_FBALL", "POT_ACID", "POT_ACID_FX", "POT_ARC", "BIO_ARC", "DEATH_ARC",
                         "GARARC", "SUPER_ARC", "TRANSPORTBEAM", "WRAATCK01FLARE", "WRAROARHIT",
+                        "BOMB_SPARKS",
                         "TORCH", "TORCHA", "TORCHB", "TORCHC", "LAMPA", "LAMPB", "LAMPC"})
         if (name == family) return true;
     return false;
 }
 
+static bool combat_projectile_texture(std::string_view name) {
+    // EXPLBIG_ / EXPLDSML_ are HITDIEFFACE / HITCOLFFACE (plain hit/death puffs on wooden barrels, crates, skeletons), not explosions
+    if (name.starts_with("EXPLBIG") || name.starts_with("EXPLDSML")) return false;
+    for (auto word : {"FIREBALL", "FBALL", "FIRE_AXE", "CHAR_FIRE_AXE", "LIGHTNING", "SPITBALL",
+                      "HANDGLOW", "HEADGLOW", "BOMB", "MAGIC_ATTS_", "POT_FIRE", "POT_LIGHT", "POT_ACID", "POT_ARC",
+                      "BEAM", "PLASMA", "EXPL", "BREATH", "WHIRL", "ARC", "BOLT", "ATCK"})
+        if (name.find(word) != name.npos) return true;
+    return false;
+}
+
+enum HeroHeldKind : uint8_t { kHeldNone = 0, kHeldMagicOrb = 1, kHeldMagicStaff = 2, kHeldBombFuse = 3 };
+
+struct HeroHeldItem {
+    uint32_t node = 0;
+    HeroHeldKind kind = kHeldNone;
+    uint8_t character = 0;   // 0..15 (2=wiz, 6=sor, 7=jes, 10=jac, 14=med, 15=hye)
+    uint8_t player_idx = 0;
+};
+
+// Collects held light/FX nodes from live player records (0x8021E3F0 + p * 0x964):
+//   +0x630 CFGLOW    -> Wizard / Jackal / secret Wizards left-hand magic orb
+//   +0x638 WEAP_HOLD -> Sorceress / Medusa / Jackal / crystal-staff Wizard wand/staff, Jester / Hyena lit bomb
+static size_t collect_hero_held_items(const GuestRam& ram, HeroHeldItem out[8]) {
+    constexpr uint32_t kPlayerBase = 0x8021E3F0u, kPlayerStride = 0x964u;
+    size_t n = 0;
+    for (uint32_t p = 0; p < 4u; ++p) {
+        const uint32_t rec = kPlayerBase + p * kPlayerStride;
+        if (!ram.ok(rec, 0x640u) || ram.u32(rec + 0xC8u) != 1u) continue;
+        const uint32_t ch = ram.u32(rec + 0x008u);
+        const uint32_t knd = ch & 7u;
+        const uint32_t cfglow = ram.u32(rec + 0x630u);
+        const uint32_t weap = ram.u32(rec + 0x638u);
+        if (cfglow && n < 8) out[n++] = {cfglow, kHeldMagicOrb, static_cast<uint8_t>(ch & 15u), static_cast<uint8_t>(p)};
+        if (weap && n < 8) {
+            if (knd == 7u) out[n++] = {weap, kHeldBombFuse, static_cast<uint8_t>(ch & 15u), static_cast<uint8_t>(p)};
+            else if (knd == 6u || knd == 2u) out[n++] = {weap, kHeldMagicStaff, static_cast<uint8_t>(ch & 15u), static_cast<uint8_t>(p)};
+        }
+    }
+    return n;
+}
+
+// Computes the local-space emitter tip of a hero's held item. Returns false if a Wizard staff has no crystal head (lvl 00..20 plain stick).
+static bool hero_held_local_tip(const Mesh& mesh, const HeroHeldItem& item, float out[3], float& span_out) {
+    if (mesh.pos.size() < 9) return false;
+    float lo[3] = {1e9f, 1e9f, 1e9f}, hi[3] = {-1e9f, -1e9f, -1e9f};
+    for (size_t i = 0; i + 2 < mesh.pos.size(); i += 3) {
+        for (int k = 0; k < 3; ++k) {
+            lo[k] = std::min(lo[k], mesh.pos[i + k]);
+            hi[k] = std::max(hi[k], mesh.pos[i + k]);
+        }
+    }
+    const float sx = hi[0] - lo[0], sy = hi[1] - lo[1], sz = hi[2] - lo[2];
+    const float cx = 0.5f * (lo[0] + hi[0]), cy = 0.5f * (lo[1] + hi[1]), cz = 0.5f * (lo[2] + hi[2]);
+    // Wizard lvl 00..20 holds a plain narrow wooden stick (sx, sy < 0.45); lvl 30..90, Jackal (10), Sumner, etc. have wide crystal heads
+    if (item.kind == kHeldMagicStaff && item.character == 2u && sx < 0.50f && sy < 0.50f) return false;
+    if (item.kind == kHeldMagicStaff) {
+        out[0] = cx; out[1] = cy; out[2] = hi[2] - 0.14f * sz;
+        span_out = std::max({sx, sy, sz * 0.35f, 0.6f});
+    } else if (item.kind == kHeldBombFuse) {
+        out[0] = cx; out[1] = hi[1] - 0.34f * sy; out[2] = cz;
+        span_out = std::max({sx, sy, 0.7f});
+    } else {
+        out[0] = cx; out[1] = cy; out[2] = cz;
+        span_out = std::max({sx, sy, sz, 0.8f});
+    }
+    return true;
+}
+
+void hero_held_color(const GuestRam& ram, const SceneObject& o, const GpuMesh& gm, const HeroHeldItem& item, float rgb[3]) {
+    if (item.kind == kHeldBombFuse) {
+        rgb[0] = 1.00f; rgb[1] = 0.54f; rgb[2] = 0.14f;
+        return;
+    }
+    if (item.kind == kHeldMagicStaff && (item.character == 6u || item.character == 14u)) {
+        // Sorceress & Medusa: vivid emerald arcane crystal tip
+        rgb[0] = 0.24f; rgb[1] = 1.00f; rgb[2] = 0.44f;
+        return;
+    }
+    // Sample the brightest saturated batch texture on the orb/staff (picks up red/blue/yellow/green HANDGLOW, Sumner's blue orb/staff, Evil Wizard's magenta/crimson)
+    float best_score = 0.0f;
+    float best_rgb[3] = {};
+    for (const Batch& batch : gm.batches) {
+        uint32_t tid = batch.tex;
+        if (o.tex_override && tid != kNoTexture && (o.tex_sel < -1 ||
+            (o.tex_sel >= 0 && (tid & 0xffff) == static_cast<unsigned>(o.tex_sel)))) tid = o.tex_override;
+        if (tid == kNoTexture) continue;
+        const Tex tex = texture(ram, tid);
+        if (!tex.valid) continue;
+        const float hi = std::max({tex.emitter_rgb[0], tex.emitter_rgb[1], tex.emitter_rgb[2]});
+        const float lo = std::min({tex.emitter_rgb[0], tex.emitter_rgb[1], tex.emitter_rgb[2]});
+        const float sat = hi > 1e-3f ? (hi - lo) / hi : 0.0f;
+        const float score = hi * (0.35f + sat);
+        if (score > best_score && hi > 0.22f) {
+            best_score = score;
+            for (int k = 0; k < 3; ++k) best_rgb[k] = tex.emitter_rgb[k] / hi;
+        }
+    }
+    if (best_score > 0.0f) {
+        for (int k = 0; k < 3; ++k) rgb[k] = best_rgb[k];
+        return;
+    }
+    if (item.kind == kHeldMagicStaff) {
+        if (item.character == 10u) { rgb[0] = 0.88f; rgb[1] = 0.78f; rgb[2] = 1.00f; } // Jackal crystal orb staff
+        else { rgb[0] = 1.00f; rgb[1] = 0.82f; rgb[2] = 0.42f; }                       // Wizard crystal staff
+    } else {
+        rgb[0] = 0.68f; rgb[1] = 0.50f; rgb[2] = 1.00f;                                // Fallback arcane orb
+    }
+}
+
 void gather_dynamic_lights(const GuestRam& ram, const SceneFrame& f, const ViewState& v, gdl::rt::Params& p) {
     constexpr unsigned budgets[] = {0, 4, 8, 16, 24};
-    constexpr unsigned pt_budgets[] = {0, 40, 72, 128};     // path tracing: every effect light, sampled as an area light
-    const unsigned limit = p.pt_level > 0 ? pt_budgets[std::clamp(p.pt_level, 0, 3)]
+    constexpr unsigned pt_budgets[] = {0, 40, 72, 128, 128};     // path tracing: every effect light, sampled as an area light
+    const unsigned limit = p.pt_level > 0 ? pt_budgets[std::clamp(p.pt_level, 0, 4)]
                                           : budgets[std::clamp(std::max(p.level, p.gi_level), 0, 4)];
     if (!limit) return;
     float scores[gdl::rt::kMaxLights]{};
     const float scale = std::max(p.scene_scale, 0.5f);
     const bool boss = f.state.game_state == 0x400fu && ram.u32(0x8021D168u) != 0; // G_BOSS_FIGHT
-    auto point = [&](const float* pos, const float* rgb, float energy, float range) {
+    auto point = [&](const float* pos, const float* rgb, float energy, float range, float priority_boost = 1.0f) {
         const float distance = std::hypot(pos[0], pos[1], pos[2]);
         if (!(range > 0 && pos[2] + range > 0 && energy > 0)) return;
-        const float score = energy * std::max({rgb[0], rgb[1], rgb[2]}) * range / (distance + range);
+        const float score = energy * priority_boost * std::max({rgb[0], rgb[1], rgb[2]}) * range / (distance + range);
         if (!(score > 0) || !std::isfinite(score)) return;
         unsigned slot = p.light_count;
         // Several strips or nodes can describe the same flame. Keep its brightest
@@ -88,22 +200,33 @@ void gather_dynamic_lights(const GuestRam& ram, const SceneFrame& f, const ViewS
         light.position_range[3] = range;
         light.color_intensity[3] = energy;
     };
-    auto world = [&](const float* pos, const float* rgb, float energy, float range) {
+    auto world = [&](const float* pos, const float* rgb, float energy, float range, float priority_boost = 1.0f) {
         float local[3];
         mat_xform(v.view_matrix, pos, local);
-        point(local, rgb, energy, range);
+        point(local, rgb, energy, range, priority_boost);
     };
     constexpr float white[] = {1.f, 1.f, 1.f};
     for (const auto& source : f.lights)
         if (!(source.flags & 2)) world(source.pos, white, source.intensity_scaled * (p.pt_level > 0 ? 0.35f : 1.f),
                                       source.range > 0 ? source.range : scale * 12.f);
 
-    auto textured = [&](const float* position, uint32_t tid, const float* tint, float energy, float range) {
+    auto textured = [&](const float* position, uint32_t tid, const float* tint, float energy, float range, float priority_boost = 1.0f) {
+        if (tid != kNoTexture && named_beacon(ram, tid)) {
+            const float phase = f.state.game_time * 0.95f - std::floor(f.state.game_time * 0.95f);
+            const float wave = 0.5f - 0.5f * std::cos(phase * 6.2831853f);
+            const float p = 0.22f + 0.78f * std::pow(std::clamp(wave, 0.0f, 1.0f), 1.65f);
+            const float rgb[3] = {tint[0] * 1.00f, tint[1] * 0.34f, tint[2] * 0.36f};
+            point(position, rgb, energy * p, range, priority_boost);
+            return;
+        }
         const Tex tex = tid == kNoTexture ? Tex{} : texture(ram, tid);
         float rgb[3];
         for (int k = 0; k < 3; ++k) rgb[k] = tint[k] * (tex.valid ? tex.emitter_rgb[k] : 1.f);
-        point(position, rgb, energy, range);
+        point(position, rgb, energy, range, priority_boost);
     };
+    HeroHeldItem held_items[8];
+    const size_t held_count = collect_hero_held_items(ram, held_items);
+    const float t_now = f.state.game_time;
     for (auto index : f.draw_order) {
         const auto& o = f.objects[index];
         const Mesh* mesh = geo.get(ram, o);
@@ -112,16 +235,78 @@ void gather_dynamic_lights(const GuestRam& ram, const SceneFrame& f, const ViewS
         if (state.blend_src == 2 && state.blend_dst == 0) continue; // multiplicative shadow/smoke
         const bool additive = (state.blend_src == 1 && state.blend_dst == 4) ||
                               (state.blend_src == 4 && state.blend_dst == 1);
+        // Hero held luminous items: Wizard/Jackal magic orb (CFGLOW), Sorceress/Medusa/Jackal/Wizard crystal staff, Jester/Hyena lit bomb
+        bool hero_held_handled = false;
+        for (size_t hi = 0; hi < held_count; ++hi) {
+            if (held_items[hi].node != o.node) continue;
+            float tip_local[3], tip_view[3], span = 0.8f;
+            if (!hero_held_local_tip(*mesh, held_items[hi], tip_local, span)) break;
+            mat_xform(o.model_view, tip_local, tip_view);
+            float hrgb[3];
+            hero_held_color(ram, o, gpu_mesh(ram, *mesh), held_items[hi], hrgb);
+            const float ph = static_cast<float>(held_items[hi].player_idx) * 2.13f;
+            float energy = 1.0f, range = scale * 3.0f;
+            if (held_items[hi].kind == kHeldBombFuse) {
+                const float flk = 0.86f + 0.14f * std::sin(t_now * 19.0f + ph) * std::cos(t_now * 11.3f + ph * 0.7f);
+                energy = 1.38f * flk;
+                range = std::clamp(scale * 3.2f, 2.8f, 6.2f);
+            } else if (held_items[hi].kind == kHeldMagicOrb) {
+                const float pulse = 0.90f + 0.10f * std::sin(t_now * 5.2f + ph);
+                energy = 1.42f * pulse;
+                range = std::clamp(scale * 3.6f, 3.2f, 6.8f);
+            } else {
+                // Crystal wand / staff tip
+                const float pulse = 0.92f + 0.08f * std::sin(t_now * 4.1f + ph);
+                energy = 1.18f * pulse;
+                range = std::clamp(scale * 3.0f, 2.6f, 5.8f);
+            }
+            point(tip_view, hrgb, energy * (boss ? 1.25f : 1.0f), range, 2.4f);
+            hero_held_handled = true;
+            break;
+        }
+        if (hero_held_handled) continue;
+        // Green-barrel poison explosion (item BARPOI, object 0xA2 of /weapons): vivid emerald glow lighting walls & living fog!
+        if ((o.obj_id & 0xFFFFu) == kOozeObject && mesh->mesh_type == 9 && ooze_model(ram, *mesh)) {
+            constexpr float green_blast[3] = {0.26f, 1.00f, 0.18f};
+            const float pos[3] = {o.model_view[9], o.model_view[10] + 1.2f, o.model_view[11]};
+            point(pos, green_blast, 1.95f * (boss ? 1.3f : 1.0f), std::clamp(o.radius * 2.9f, scale * 3.2f, scale * 8.5f));
+        }
+        const bool weapons_pack = ooze_model(ram, *mesh);
+        const uint32_t obj_idx = o.obj_id & 0xFFFFu;
         for (const Batch& batch : gpu_mesh(ram, *mesh).batches) {
             uint32_t tid = batch.tex;
             if (o.tex_override && tid != kNoTexture && (o.tex_sel < -1 ||
                 (o.tex_sel >= 0 && (tid & 0xffff) == static_cast<unsigned>(o.tex_sel)))) tid = o.tex_override;
-            if (!additive && !finish_for(ram, tid).second) continue;
+            uint8_t fxc = fx_kind_of(ram, tid);
+            if (!additive && !finish_for(ram, tid).second && (fxc & 15u) != kFxFuse) continue;
+            if ((fxc & 15u) == kFxFuse) {
+                // Thrown / enemy lit bombs: warm orange (or icy/toxic) fuse light without making the dark iron bomb luminous
+                float position[3];
+                mat_xform(o.model_view, batch.center, position);
+                const float col[3] = {(fxc & 16u) ? 0.42f : (fxc & 32u) ? 0.28f : 1.00f,
+                                      (fxc & 16u) ? 0.88f : (fxc & 32u) ? 1.00f : 0.54f,
+                                      (fxc & 16u) ? 1.00f : (fxc & 32u) ? 0.18f : 0.14f};
+                point(position, col, 1.35f * (boss ? 1.25f : 1.0f), std::clamp(scale * 3.0f, 2.6f, 5.8f), 2.2f);
+                continue;
+            }
+            if (weapons_pack && (fxc & 15u) == kFxExplosion) {
+                if (obj_idx == 0x51u) fxc |= 32u;
+                else if (obj_idx == 0x58u || obj_idx == 0x9Eu || obj_idx == 0x00u) fxc = kFxTorch;
+                else if (obj_idx == 0x9Cu) fxc = kFxMagic | 16;
+            }
+            const bool is_expl = (fxc & 15u) == kFxExplosion;
+            const bool is_big_expl = is_expl && ((fxc & 32u) != 0);
             float position[3];
             mat_xform(o.model_view, batch.center, position);
-            const float power = state.c1[3] * (1.25f + std::max<int>(0, o.bright) / 255.f);
+            const bool is_proj = is_expl || (tid != kNoTexture && combat_projectile_texture(audit_tex_name(ram, tid)));
+            const float expl_gain = is_big_expl ? 1.70f : (is_expl ? 1.45f : (is_proj ? 1.22f : 1.0f));
+            // Keep opaque carved runes/warp pads glowing warmly without over-exposing heroes standing directly on top
+            const float rune_damp = (!additive && !is_expl && fxc == kFxNone) ? 0.62f : 1.0f;
+            const float power = state.c1[3] * (1.25f + std::max<int>(0, o.bright) / 255.f) * expl_gain * rune_damp;
+            const float max_r = is_big_expl ? 9.5f : (is_expl ? 7.5f : (is_proj ? 6.5f : (boss ? 8.f : 5.f)));
             textured(position, tid, o.flags & 0x100 ? state.c1 : white, power * (boss ? 1.6f : 1.f),
-                     std::clamp(o.radius * 2.f, scale * 1.5f, scale * (boss ? 8.f : 5.f)));
+                     std::clamp(o.radius * (is_expl ? 2.9f : (is_proj ? 2.35f : 2.f)), scale * (is_expl ? 2.8f : 1.5f), scale * max_r),
+                     is_proj ? 2.5f : 1.0f);
         }
     }
     for (const auto& sprite : f.sprites) {
@@ -166,14 +351,25 @@ void gather_dynamic_lights(const GuestRam& ram, const SceneFrame& f, const ViewS
     if (f.state.game_state != 0x400fu) return;
     auto flash = [&](const GoreBurst& burst) {
         const float age = f.state.game_time - burst.born;
+        if (burst.kind == kGoreKamikazeBlast) {
+            const float life = 0.62f;
+            if (age < 0.0f || age >= life) return;
+            const float t = age / life;
+            const float k = (1.0f - t) * (1.0f - t);
+            constexpr float kami_rgb[3] = {1.0f, 0.54f, 0.14f};
+            world(burst.origin, kami_rgb, (boss ? 7.0f : 5.5f) * k,
+                  std::clamp(burst.radius * (3.6f + 1.8f * t), scale * 6.0f, scale * 12.5f), 3.0f);
+            return;
+        }
         const float life = burst.kind == 6 ? .24f : .72f;
         if (burst.kind != 6 || age < 0 || age >= life) return; // only the hit flash is drawn (soft clouds removed), so only it lights
         const float t = age / life;
         world(burst.origin, burst.colour, (boss ? 5.f : 3.f) * (1.f-t)*(1.f-t),
               std::max(scale, burst.radius * (1.5f+t)));
     };
-    if (opt.gore_level || (opt.enhancements & kDeathSpectacle))
-        for (const auto& burst : f.gore.bursts) flash(burst);
+    for (const auto& burst : f.gore.bursts)
+        if (burst.kind == kGoreKamikazeBlast || opt.gore_level || (opt.enhancements & kDeathSpectacle))
+            flash(burst);
     for (const auto& burst : f.gore.impacts) flash(burst);
     if (opt.enhancements & kSummoningEffects) {
         // a spawn is a short bright flash (generator charge-up light removed, user 2026-11-26)
@@ -192,6 +388,21 @@ void gather_dynamic_lights(const GuestRam& ram, const SceneFrame& f, const ViewS
             const float life = cue.cue == CombatCue::Ring ? .36f : cue.cue == CombatCue::WeaponPulse ? .32f : .16f;
             power = 2.f * (1.f - cue.age/life);
         }
-        world(cue.position, cue.colour.data(), power * (boss ? 1.6f : 1.f), scale + cue.scale * 2.f);
+        world(cue.position, cue.colour.data(), power * 1.24f * (boss ? 1.6f : 1.f), (scale + cue.scale * 2.f) * 1.18f, 2.6f);
+    }
+    // Active hero teleporter & level-exit arcane portal light (illuminates world, hero, living fog & swirling mist)
+    for (const TeleportSite& ts : teleport_fx.sites()) {
+        const bool is_exit = (ts.kind == TeleportKind::LevelExit);
+        const float pulse = 0.88f + 0.12f * std::sin(f.state.game_time * 14.0f + static_cast<float>(ts.hero_slot) * 1.7f);
+        const float burst_boost = ts.transit ? 1.65f : 1.0f;
+        const float rgb[3] = {
+            is_exit ? 0.82f : 0.46f,
+            is_exit ? 0.62f : 0.72f,
+            is_exit ? 1.00f : 1.00f
+        };
+        const float lpos[3] = {ts.pos[0], ts.pos[1] + ts.height * 0.48f, ts.pos[2]};
+        const float energy = (is_exit ? 4.6f : 4.2f) * ts.intensity * pulse * burst_boost;
+        const float range = std::clamp(ts.radius * (is_exit ? 5.2f : 4.5f), scale * 3.0f, scale * 10.5f);
+        world(lpos, rgb, energy, range, 3.2f);
     }
 }

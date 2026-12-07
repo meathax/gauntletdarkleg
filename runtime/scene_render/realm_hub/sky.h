@@ -68,25 +68,35 @@ inline void build(Ctx& c) {
         // shadowed underside
         for (int l = 0; l < 3; ++l) {
             const float lx = x + (l - 1) * w * 0.62f + (rnd(sd, l) - 0.5f) * w * 0.2f;
-            c.cloud(layer, lx, y - 0.12f * w, z, w * 0.62f, w * 0.30f, 0.62f, 0.70f, 0.88f, a * 0.95f, 0.0f, static_cast<uint32_t>(rnd(sd, l + 40) * 4.0f));
+            c.vol_cloud(layer, lx, y - 0.12f * w, z, w * 0.64f, w * 0.34f, 0.64f, 0.72f, 0.90f, a * 0.95f, 0.0f, sd + static_cast<uint32_t>(l * 13));
         }
         // sunlit domes (higher and brighter towards the middle)
         for (int l = 0; l < 4; ++l) {
             const float f = (l - 1.5f) / 1.5f;
             const float lx = x + f * w * 0.55f + (rnd(sd, l + 8) - 0.5f) * w * 0.15f;
             const float ly = y + w * (0.22f + 0.20f * (1.0f - f * f)) + rnd(sd, l + 16) * w * 0.08f;
-            const float lr = w * (0.36f + 0.16f * (1.0f - f * f) + 0.08f * rnd(sd, l + 24));
+            const float lr = w * (0.38f + 0.16f * (1.0f - f * f) + 0.08f * rnd(sd, l + 24));
             const float sh = 1.0f;
-            const uint32_t v = static_cast<uint32_t>(rnd(sd, l + 56) * 4.0f);
-            c.cloud(layer, lx, ly, z - 0.04f - 0.01f * l, lr, lr * 0.82f, sh, sh, sh * 0.98f, a, (rnd(sd, l + 48) - 0.5f) * 0.4f, v);
-            // a second, slightly smaller puff of another variant fills the billows so the dome reads solid
-            c.cloud(layer, lx + 0.05f * lr, ly + 0.06f * lr, z - 0.045f - 0.01f * l, lr * 0.86f, lr * 0.72f, sh, sh, sh * 0.98f, a, 0.6f, v + 1u);
+            const uint32_t v = sd + static_cast<uint32_t>(l * 29 + 7);
+            c.vol_cloud(layer, lx, ly, z - 0.04f - 0.01f * l, lr, lr * 0.84f, sh, sh, sh * 0.98f, a, (rnd(sd, l + 48) - 0.5f) * 0.35f, v);
+            // a second, slightly smaller puff of another seed fills the billows so the dome reads solid
+            c.vol_cloud(layer, lx + 0.05f * lr, ly + 0.06f * lr, z - 0.045f - 0.01f * l, lr * 0.86f, lr * 0.74f, sh, sh, sh * 0.98f, a, 0.45f, v + 17u);
             // warm rim light on the sun-facing edge of the dome
-            c.cloud(kSkyAdd, lx + sx * lr * 0.10f, ly + sy * lr * 0.10f, z - 0.10f, lr * 0.96f, lr * 0.80f, 1.0f, 0.88f, 0.62f,
-                    a * (0.10f + 0.30f * lit), 0.0f, static_cast<uint32_t>(rnd(sd, l + 56) * 4.0f));
+            c.vol_cloud(kSkyAdd, lx + sx * lr * 0.10f, ly + sy * lr * 0.10f, z - 0.10f, lr * 0.96f, lr * 0.82f, 1.0f, 0.88f, 0.62f,
+                        a * (0.10f + 0.28f * lit), 0.0f, v + 31u);
         }
     };
     {
+        // high sunlit cirrus mist streaks drifting across the deep blue zenith
+        for (int i = 0; i < 8; ++i) {
+            const float span = 44.0f;
+            const float x = -22.0f + std::fmod(rnd(2091, i) * span - t * (0.14f + 0.08f * rnd(2093, i)) + span * 10.0f, span);
+            const float y = 6.0f + rnd(2095, i) * 6.5f;
+            const float z = 12.2f + rnd(2097, i) * 1.2f;
+            const float edge = smooth01(-22.0f, -15.0f, x) * (1.0f - smooth01(15.0f, 22.0f, x));
+            c.mist(kSkyAlpha, x, y, z, 5.5f + 3.5f * rnd(2099, i), 0.85f + 0.45f * rnd(2100, i),
+                   0.98f, 0.98f, 1.0f, 0.34f * edge, 0.04f * std::sin(i), static_cast<uint32_t>(10 + i * 13));
+        }
         // towering clouds behind the ship, drifting slowly left (hard depth test: the ship and balloons stay in front)
         for (int i = 0; i < 9; ++i) {
             const float span = 44.0f;
@@ -104,6 +114,19 @@ inline void build(Ctx& c) {
             const float z = 12.6f + 0.6f * rnd(2129, i);
             const float edge = smooth01(-23.0f, -16.0f, x) * (1.0f - smooth01(16.0f, 23.0f, x));
             cumulus(kSkyAlpha, x, y, z, 2.2f + 1.6f * rnd(2125, i), 1.0f * edge, 2131u + i * 41u);
+        }
+        // living drifting cloud wisps floating gently past and beneath the airship & balloons (depth-feathered)
+        for (int i = 0; i < 14; ++i) {
+            const float span = 34.0f;
+            const float x = -17.0f + std::fmod(rnd(2141, i) * span - t * (0.26f + 0.18f * rnd(2143, i)) + span * 12.0f, span);
+            const float edge = smooth01(-17.0f, -11.5f, x) * (1.0f - smooth01(11.5f, 17.0f, x));
+            const bool lower = (i < 9);
+            const float y = lower ? (-2.6f + rnd(2145, i) * 3.0f) : (2.2f + rnd(2145, i) * 4.8f);
+            const float z = lower ? (-3.0f + rnd(2147, i) * 10.5f) : (1.5f + rnd(2147, i) * 6.5f);
+            const float breathe = 0.72f + 0.28f * std::sin(t * 0.24f + i * 1.7f);
+            const float a = (lower ? 0.44f : 0.26f) * edge * breathe;
+            c.mist(kFogAlpha, x, y, z, 3.8f + 2.8f * rnd(2149, i), 0.85f + 0.52f * rnd(2151, i),
+                   0.98f, 0.99f, 1.0f, a, 0.03f * std::sin(i * 1.9f), static_cast<uint32_t>(70 + i * 11));
         }
     }
 

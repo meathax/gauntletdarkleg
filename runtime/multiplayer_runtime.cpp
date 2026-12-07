@@ -4,6 +4,12 @@
 #include <stdexcept>
 
 namespace gdl::net {
+namespace {
+constexpr std::uint8_t kBatchMagic[5]={'G','D','L','B',1};
+bool is_batch(const std::vector<std::uint8_t>& bytes) {
+    return bytes.size()>=6&&std::equal(std::begin(kBatchMagic),std::end(kBatchMagic),bytes.begin());
+}
+}
 bool MultiplayerRuntime::begin_host(const std::vector<MultiplayerPeer>& peers,unsigned local_player,
                                     std::uint64_t input_delay_ticks,std::string* error) {
     return begin(SessionRole::Host,peers,local_player,input_delay_ticks,error);
@@ -64,6 +70,7 @@ bool MultiplayerRuntime::begin(SessionRole role,const std::vector<MultiplayerPee
     next_tick_=0;
     last_local_.reset();
     last_error_.clear();
+    last_filled_=0;recent_.clear();
     return true;
 }
 
@@ -74,6 +81,12 @@ void MultiplayerRuntime::stop() {
     next_tick_=0;
     last_local_.reset();
     last_error_.clear();
+    last_filled_=0;recent_.clear();
+}
+
+std::string MultiplayerRuntime::peer_for_player(unsigned player) const {
+    for(const auto& [peer,slot]:player_by_peer_)if(slot==player)return peer;
+    return {};
 }
 
 bool MultiplayerRuntime::host() const noexcept {
@@ -114,7 +127,8 @@ bool MultiplayerRuntime::record_local(std::uint64_t tick,const PadState& pad) {
     return true;
 }
 
-std::optional<TickInputs> MultiplayerRuntime::advance(std::uint64_t tick,const PadState& local_pad) {
+std::optional<TickInputs> MultiplayerRuntime::advance(std::uint64_t tick,const PadState& local_pad,bool fill) {
+    last_filled_=0;
     if(!session_)return {};
     if(tick<next_tick_) {
         last_error_.clear();
@@ -127,7 +141,7 @@ std::optional<TickInputs> MultiplayerRuntime::advance(std::uint64_t tick,const P
     if(!record_local(tick,local_pad))return {};
     std::string error;
     if(host()) {
-        auto authoritative=session_->make_authoritative_tick(tick,error);
+        auto authoritative=session_->make_authoritative_tick(tick,error,fill,&last_filled_);
         if(!authoritative) {
             if(error=="waiting for player input")last_error_=error;
             else fail(error);
@@ -144,6 +158,18 @@ std::optional<TickInputs> MultiplayerRuntime::advance(std::uint64_t tick,const P
 
 bool MultiplayerRuntime::receive(const std::string& peer,const std::vector<std::uint8_t>& bytes) {
     if(!session_)return fail("multiplayer session is inactive");
+    if(is_batch(bytes)) {
+        // Redundant copies: stale or duplicate frames are accepted silently by the session.
+        std::size_t at=6;const std::size_t count=bytes[5];
+        for(std::size_t i=0;i<count;++i) {
+            if(bytes.size()-at<2)return fail("malformed redundant input batch");
+            const std::size_t size=std::size_t(bytes[at])|(std::size_t(bytes[at+1])<<8);at+=2;
+            if(bytes.size()-at<size)return fail("malformed redundant input batch");
+            const std::vector<std::uint8_t> frame(bytes.begin()+std::ptrdiff_t(at),bytes.begin()+std::ptrdiff_t(at+size));at+=size;
+            if(is_batch(frame)||!receive(peer,frame))return false;
+        }
+        return at==bytes.size()||fail("malformed redundant input batch");
+    }
     std::string error;
     bool ok=false;
     if(session_->role()==SessionRole::Host) {
@@ -187,9 +213,21 @@ std::vector<MultiplayerPacket> MultiplayerRuntime::take_outbound() {
     if(!session_)return {};
     const auto packets=session_->take_outbound_packets();
     std::vector<MultiplayerPacket> result;
-    result.reserve(packets.size());
+    result.reserve(packets.size()+1);
+    const auto target=host()?std::string():host_peer_;
     for(const auto& packet:packets) {
-        result.push_back({host()?std::string():host_peer_,packet.bytes,packet.reliable,host()});
+        result.push_back({target,packet.bytes,packet.reliable,host()});
+        recent_.push_back(packet.bytes);
+        while(recent_.size()>kRedundantFrames)recent_.pop_front();
+    }
+    if(!packets.empty()) {
+        std::vector<std::uint8_t> batch(std::begin(kBatchMagic),std::end(kBatchMagic));
+        batch.push_back(std::uint8_t(recent_.size()));
+        for(const auto& frame:recent_) {
+            batch.push_back(std::uint8_t(frame.size()));batch.push_back(std::uint8_t(frame.size()>>8));
+            batch.insert(batch.end(),frame.begin(),frame.end());
+        }
+        result.push_back({target,std::move(batch),false,host()});
     }
     return result;
 }

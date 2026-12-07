@@ -369,6 +369,7 @@ GameData import_game_data(const fs::path &folder,const fs::path &rom_zip,const f
         progress.finished=true;
         return d;
     }catch(const std::exception &e){
+        progress.failed_stage=progress.stage.load();
         progress.stage=int(progress.cancel.load()?Stage::Cancelled:Stage::Failed);
         progress.set_error(e.what());progress.finished=true;
         throw;

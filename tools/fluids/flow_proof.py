@@ -2,7 +2,6 @@
 whose texture scroll goes in a chosen direction, render the pair with --t, and measure the motion of the ripple component."""
 import os, struct, subprocess, sys, json
 import numpy as np
-from PIL import Image
 import pathlib
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 MAIN = str(ROOT.parents[2] if ROOT.parent.name == 'worktrees' else ROOT).replace(chr(92), '/')   # the main checkout holds the dumps, pack and disk

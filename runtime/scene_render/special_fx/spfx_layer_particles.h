@@ -36,7 +36,7 @@ namespace gdl::spfx {
 
 namespace fxa {
 
-struct GroupGpu {            // HLSL Group, 96 bytes
+struct GroupGpu {            // HLSL Group, 112 bytes
     float pos_radius[4];
     float vel_speed[4];
     uint32_t col[4];
@@ -133,8 +133,8 @@ public:
             if (static_cast<float>(new_total_) > room) {
                 const float k = room / static_cast<float>(new_total_);
                 uint32_t first = 0;
-                std::vector<GroupGpu> kept;
-                kept.reserve(groups_.size());
+                std::vector<GroupGpu>& kept = kept_;   // member scratch: no allocation per frame
+                kept.clear();
                 for (GroupGpu& g : groups_) {
                     const uint32_t n = static_cast<uint32_t>(std::floor(g.idx[1] * k));
                     if (!n) continue;
@@ -200,9 +200,9 @@ public:
         void* sp = !samples_.empty() ? x.upload(x.user, static_cast<uint32_t>(samples_.size() * 16), &s_gpu) : nullptr;
         if (!cbp) { timer_.stamp(x.cmd, x.ctx_index, 1); return; }
         PartCB c = cb_;
-        if (groups && (!gp || !sp)) { c.cnt[1] = 0; c.cnt[2] = 0; groups = 0; }   // upload ring full: no emission this frame
+        if (groups && (!gp || (!samples_.empty() && !sp))) { c.cnt[1] = 0; c.cnt[2] = 0; groups = 0; }   // upload ring full: no emission this frame
         std::memcpy(cbp, &c, sizeof c);
-        if (groups) { std::memcpy(gp, groups_.data(), groups * sizeof(GroupGpu)); std::memcpy(sp, samples_.data(), samples_.size() * 16); }
+        if (groups) { std::memcpy(gp, groups_.data(), groups * sizeof(GroupGpu)); if (sp) std::memcpy(sp, samples_.data(), samples_.size() * 16); }
         const D3D12_GPU_VIRTUAL_ADDRESS pool = pool_res_->GetGPUVirtualAddress();
         if (!g_gpu) g_gpu = pool;
         if (!s_gpu) s_gpu = pool;
@@ -554,7 +554,7 @@ private:
     uint64_t frames_ = 0, spawned_sum_ = 0, cpu_n_ = 0;
     double cpu_ms_ = 0.0, cpu_sum_ = 0.0;
     PartCB cb_{};
-    std::vector<GroupGpu> groups_;
+    std::vector<GroupGpu> groups_, kept_;
     std::vector<std::array<float, 4>> samples_;
     std::vector<Batch> batches_;
     std::unordered_map<uint64_t, Track> tracks_;

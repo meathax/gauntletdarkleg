@@ -53,9 +53,11 @@ public:
 
     RtRestir(ID3D12Device5* dev, ID3D12DescriptorHeap* heap, uint32_t first_slot, uint32_t w, uint32_t h, ID3D12RootSignature* rs)
         : dev_(dev), heap_(heap), first_(first_slot), w_(w), h_(h), bw_((w + 1) / 2), bh_((h + 1) / 2), rs_(rs) {
+        try {  // the destructor does not run when a creation below throws: release what exists
         inc_ = dev_->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
         lights_ = compute(kCSRestirLights, sizeof kCSRestirLights);
         di_ = compute(kCSRestirDi, sizeof kCSRestirDi);
+        di_fast_ = compute(kCSRestirDiFast, sizeof kCSRestirDiFast);
         di_spatial_ = compute(kCSRestirDiSpatial, sizeof kCSRestirDiSpatial);
         gi_ = compute(kCSRestirGi, sizeof kCSRestirGi);
         gi_spatial_ = compute(kCSRestirGiSpatial, sizeof kCSRestirGiSpatial);
@@ -65,12 +67,14 @@ public:
         a.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW; a.Buffer.NumElements = kAuxBytes / 4;
         dev_->CreateUnorderedAccessView(aux_, nullptr, &a, cpu(first_ + kAux));
         bytes_ += kAuxBytes;
+        } catch (...) { release_all(); throw; }
     }
-    ~RtRestir() {
-        for (ID3D12Resource* r : di_res_) if (r) r->Release();
-        for (ID3D12Resource* r : gi_res_) if (r) r->Release();
-        if (aux_) aux_->Release();
-        for (ID3D12PipelineState* p : {lights_, di_, di_spatial_, gi_, gi_spatial_, di_rl_, di_spatial_rl_, gi_rl_, gi_spatial_rl_}) if (p) p->Release();
+    ~RtRestir() { release_all(); }
+    void release_all() {
+        for (ID3D12Resource*& r : di_res_) if (r) { r->Release(); r = nullptr; }
+        for (ID3D12Resource*& r : gi_res_) if (r) { r->Release(); r = nullptr; }
+        if (aux_) { aux_->Release(); aux_ = nullptr; }
+        for (ID3D12PipelineState** p : {&lights_, &di_, &di_fast_, &di_spatial_, &gi_, &gi_spatial_, &di_rl_, &di_fast_rl_, &di_spatial_rl_, &gi_rl_, &gi_spatial_rl_}) if (*p) { (*p)->Release(); *p = nullptr; }
     }
     RtRestir(const RtRestir&) = delete;
     RtRestir& operator=(const RtRestir&) = delete;
@@ -107,10 +111,26 @@ public:
     // root constant pass_pad3 of the trace pass: bit 0 = ReSTIR DI owns the dynamic light, bit 1 = ReSTIR GI owns the bounce
     static uint32_t trace_flags(const RestirConfig& c, bool interleave) { return (c.di ? 1u : 0u) | ((c.gi && interleave) ? 2u : 0u); }
 
+    // Dispatches CSRestirLights (1 threadgroup) ahead of CSTrace so it overlaps with CSLightGrid / CSCacheUpdate
+    // instead of draining the GPU between CSTrace and CSRestirDi. Caller issues the UAV barrier before CSRestirDi.
+    void prepare_lights(ID3D12GraphicsCommandList* cmd, const RestirConfig& c, bool history) {
+        if (!c.di) return;
+        const bool cont = last_frame_ == frame_ - 1 && history;
+        const bool di_hist = cont && last_di_ == c.di;
+        const uint32_t cur = static_cast<uint32_t>(frame_ & 1);
+        uint32_t rc[12] = {};
+        rc[7] = slot(kAux);
+        rc[8] = ((c.di_temporal && di_hist) ? 1u << 18 : 0u) | (cur << 20);
+        cmd->SetComputeRoot32BitConstants(1, 12, rc, 0);
+        cmd->SetPipelineState(lights_);
+        cmd->Dispatch(1, 1, 1);
+    }
+
     // Records the ReSTIR passes after the trace pass (its UAV barrier issued). The lighting's compute root signature, constant
     // buffer and root SRVs are bound; root constants are overwritten. window: the 3D window (target pixels). history: the
     // lighting's history is valid this frame. interleave: the bounce is traced on one pixel per 2x2 block (own denoiser).
-    void record(ID3D12GraphicsCommandList* cmd, const RestirConfig& c, const uint32_t window[4], bool history, bool interleave) {
+    void record(ID3D12GraphicsCommandList* cmd, const RestirConfig& c, const uint32_t window[4], bool history, bool interleave,
+                bool lights_prepared = false, uint32_t shadow_lights = 4, bool skip_final_uav_barrier = false) {
         const bool gi = c.gi && interleave;
         if (!c.di && !gi) { last_frame_ = ~0ull; ++frame_; return; }
         if (c.di) ensure_di();
@@ -138,18 +158,21 @@ public:
         cmd->SetComputeRoot32BitConstants(1, 12, rc, 0);
         const uint32_t gx = (ww + 7) / 8, gy = (wh + 7) / 8;
         if (c.di) {
-            cmd->SetPipelineState(lights_);
-            cmd->Dispatch(1, 1, 1);
-            uav_barrier(cmd);
-            mark(cmd, "restir_lights");
-            cmd->SetPipelineState(relight_ ? di_rl_ : di_);
+            if (!lights_prepared) {
+                cmd->SetPipelineState(lights_);
+                cmd->Dispatch(1, 1, 1);
+                uav_barrier(cmd);
+                mark(cmd, "restir_lights");
+            }
+            const bool fast_di = c.di_visibility && !di_spatial && c.di_initial == 0u && shadow_lights <= 4u;
+            cmd->SetPipelineState(fast_di ? (relight_ ? di_fast_rl_ : di_fast_) : (relight_ ? di_rl_ : di_));
             cmd->Dispatch(gx, gy, 1);
-            uav_barrier(cmd);
+            if (di_spatial || (!gi && !skip_final_uav_barrier)) uav_barrier(cmd);
             mark(cmd, "restir_di");
             if (di_spatial) {
                 cmd->SetPipelineState(relight_ ? di_spatial_rl_ : di_spatial_);
                 cmd->Dispatch(gx, gy, 1);
-                uav_barrier(cmd);
+                if (!gi) uav_barrier(cmd);
                 mark(cmd, "restir_di_spatial");
             }
         }
@@ -174,7 +197,7 @@ public:
 
 private:
     enum : uint32_t { kDi0 = 0, kGi0 = 3, kAux = 6 };
-    static constexpr uint32_t kAuxBytes = 8208 + 2 * 128 * 4;     // lights (2 parities), counts, maps previous -> current and back
+    static constexpr uint32_t kAuxBytes = 8208 + 2 * 128 * 4 + 128 * 16;   // lights (2 parities), counts, maps, prev-frame view-space lights
 
     static void check(HRESULT hr, const char* what) {
         if (FAILED(hr)) { char b[96]; std::snprintf(b, sizeof b, "%s failed (0x%08lX)", what, static_cast<unsigned long>(hr)); throw std::runtime_error(b); }
@@ -198,6 +221,7 @@ public:
         relight_ = on;
         if (!on || di_rl_) return;
         di_rl_ = compute(kCSRestirDiRl, sizeof kCSRestirDiRl);
+        di_fast_rl_ = compute(kCSRestirDiFastRl, sizeof kCSRestirDiFastRl);
         di_spatial_rl_ = compute(kCSRestirDiSpatialRl, sizeof kCSRestirDiSpatialRl);
         gi_rl_ = compute(kCSRestirGiRl, sizeof kCSRestirGiRl);
         gi_spatial_rl_ = compute(kCSRestirGiSpatialRl, sizeof kCSRestirGiSpatialRl);
@@ -222,8 +246,8 @@ private:
     ID3D12DescriptorHeap* heap_;
     uint32_t first_, w_, h_, bw_, bh_, inc_ = 0;
     ID3D12RootSignature* rs_;
-    ID3D12PipelineState *lights_ = nullptr, *di_ = nullptr, *di_spatial_ = nullptr, *gi_ = nullptr, *gi_spatial_ = nullptr;
-    ID3D12PipelineState *di_rl_ = nullptr, *di_spatial_rl_ = nullptr, *gi_rl_ = nullptr, *gi_spatial_rl_ = nullptr;   // lighting mood / specular variants
+    ID3D12PipelineState *lights_ = nullptr, *di_ = nullptr, *di_fast_ = nullptr, *di_spatial_ = nullptr, *gi_ = nullptr, *gi_spatial_ = nullptr;
+    ID3D12PipelineState *di_rl_ = nullptr, *di_fast_rl_ = nullptr, *di_spatial_rl_ = nullptr, *gi_rl_ = nullptr, *gi_spatial_rl_ = nullptr;   // lighting mood / specular variants
     bool relight_ = false;
     ID3D12Resource* di_res_[3] = {};
     ID3D12Resource* gi_res_[3] = {};

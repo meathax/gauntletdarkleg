@@ -311,6 +311,8 @@ struct JobShared {
 JobShared &shared(){static JobShared s;return s;}
 void set_status(JobState state,const std::string &message,const std::string &scene_id={}) {
     auto &j=shared();std::lock_guard lock(j.mutex);
+    // A stop asked for while the worker moves to the next level stays "Stopping" until the worker ends.
+    if(state==JobState::Running&&j.status.state==JobState::Cancelling)return;
     j.status.state=state;j.status.message=message;if(!scene_id.empty()||state!=JobState::Running)j.status.scene=scene_id;
 }
 bool write_text(const std::filesystem::path &p,const std::string &text) {
@@ -487,7 +489,14 @@ bool start_job(const JobConfig &config,std::string *error) {
     if(j.thread.joinable())j.thread.join();
     j.cancel.store(false);
     {std::lock_guard lock(j.mutex);j.status=JobStatus{};j.status.state=JobState::Running;j.status.message="Starting";}
-    j.thread=std::thread(job_main,config);
+    // An exception out of the worker (an unwritable folder, a failed settings save) would end the whole game: report it as a failed job.
+    j.thread=std::thread([config]{
+        try{job_main(config);}
+        catch(const std::exception &e){
+            set_status(JobState::Failed,std::string("Preview generation stopped: ")+e.what());
+            shared().generation.fetch_add(1);
+        }
+    });
     return true;
 }
 void cancel_job() {

@@ -36,7 +36,6 @@ constexpr std::uint8_t kControlChannel=0,kInputChannel=1;
 constexpr std::size_t kMaxQueuedPackets=1024;
 // Browser ping: a separate P2P socket and channel, so probes from players who are not in the
 // lobby never reach the game traffic. 'G','P', kind (0 probe, 1 echo), the prober's u32 stamp.
-constexpr char kPingSocket[]="GDLPing";
 constexpr std::uint8_t kPingChannel=2;
 constexpr std::uint64_t kPingIntervalMs=1500;
 constexpr unsigned kPingRepliesPerSecond=64,kPingRooms=24,kPingSamples=4;
@@ -504,7 +503,6 @@ struct EosMultiplayer::Impl {
                     self.device_id_created=true;
                     self.login();
                 } else {
-                    self.authenticating=false;
                     self.report("EOS device sign-in",data->ResultCode,!transient(data->ResultCode));
                     if(transient(data->ResultCode))
                         self.next_login_retry_ms=self.last_tick_ms+self.login_backoff_ms;

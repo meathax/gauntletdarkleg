@@ -24,22 +24,34 @@ inline void forest(Ctx& c) {
     const float front = fp::facing(c);   // front fog fades out when the camera turns to a neighbour
     const float gust = 0.5f + 0.5f * std::sin(t * 0.37f) * std::sin(t * 0.13f + 1.1f);
 
-    // ---- ground haze only: a thin low band in front of every card (no full-height veil), dark emerald side banks past
-    //      the cards. The old sunlit band over the crowns and the bright front band milked the whole view out.
-    for (int i = 0; i < 12; ++i) {
-        const float span = 34.0f;
-        const float x = -17.0f + std::fmod(rnd(c.seed + 1, i) * span + t * (0.10f + 0.08f * rnd(c.seed + 2, i)) + span * 6.0f, span);
-        const float edge = smooth01(-17.0f, -12.0f, x) * (1.0f - smooth01(12.0f, 17.0f, x));
-        const float breathe = 0.7f + 0.3f * std::sin(t * 0.21f + i * 1.7f);
-        const float z = -15.5f + rnd(c.seed + 3, i) * 2.5f;
-        const float y = -4.8f + rnd(c.seed + 4, i) * 1.0f + 0.15f * std::sin(t * 0.3f + i);
-        c.sprite(kFogAlpha, x, y, z, 4.0f + rnd(c.seed + 5, i) * 4.0f, 0.5f + rnd(c.seed + 6, i) * 0.4f, 0.40f, 0.62f, 0.34f, 0.10f * edge * breathe * front);
+    // ---- living forest ground mist: curling emerald-jade banks drifting along the floor and flanks
+    for (int i = 0; i < 18; ++i) {
+        const float span = 32.0f;
+        const float x = -16.0f + std::fmod(rnd(c.seed + 1, i) * span + t * (0.11f + 0.08f * rnd(c.seed + 2, i)) * (i % 3 == 0 ? -0.7f : 1.0f) + span * 6.0f, span);
+        const float edge = smooth01(-16.0f, -11.0f, x) * (1.0f - smooth01(11.0f, 16.0f, x));
+        const float breathe = 0.72f + 0.28f * std::sin(t * 0.21f + i * 1.7f);
+        const float z = -15.2f + rnd(c.seed + 3, i) * 3.0f;
+        const float y = -4.65f + rnd(c.seed + 4, i) * 1.35f + 0.18f * std::sin(t * 0.3f + i);
+        c.mist(kFogAlpha, x, y, z, 4.4f + rnd(c.seed + 5, i) * 4.0f, 0.90f + rnd(c.seed + 6, i) * 0.58f,
+               0.44f, 0.76f, 0.48f, 0.38f * edge * breathe * front, 0.05f * std::sin(i * 1.3f), static_cast<uint32_t>(i * 9 + 5));
+    }
+    // sunlit canopy mist wisps drifting lazily through the upper boughs where the golden shafts fall
+    for (int i = 0; i < 10; ++i) {
+        const float span = 22.0f;
+        const float x = -11.0f + std::fmod(rnd(c.seed + 91, i) * span + t * (0.09f + 0.06f * rnd(c.seed + 92, i)) + span * 5.0f, span);
+        const float edge = smooth01(-11.0f, -7.5f, x) * (1.0f - smooth01(7.5f, 11.0f, x));
+        const float y = -1.6f + rnd(c.seed + 93, i) * 4.0f + 0.25f * std::sin(t * 0.22f + i * 1.5f);
+        const float z = -13.0f + rnd(c.seed + 94, i) * 2.5f;
+        const float breathe = 0.65f + 0.35f * std::sin(t * 0.18f + i * 2.1f);
+        c.mist(kFogAlpha, x, y, z, 3.2f + rnd(c.seed + 95, i) * 2.4f, 0.85f + rnd(c.seed + 96, i) * 0.45f,
+               0.62f, 0.82f, 0.48f, (0.14f + 0.06f * gust) * edge * breathe * front, 0.06f * std::sin(i), static_cast<uint32_t>(110 + i * 11));
     }
     for (int s = 0; s < 2; ++s) {   // side banks beyond the outer cards
         const float side = s ? 1.0f : -1.0f;
         for (int i = 0; i < 5; ++i) {
             const float x = side * (12.5f + 1.6f * i) + 0.6f * std::sin(t * 0.13f + i + s * 3.0f);
-            c.sprite(kFogAlpha, x, -4.4f + 0.9f * (i % 2), -4.0f + 3.0f * std::sin(i * 2.3f + s), 3.6f, 1.3f, 0.06f, 0.16f, 0.08f, 0.30f * front);
+            c.mist(kFogAlpha, x, -4.2f + 0.9f * (i % 2), -4.0f + 3.0f * std::sin(i * 2.3f + s), 4.0f, 1.5f,
+                   0.12f, 0.28f, 0.15f, 0.42f * front, 0.0f, static_cast<uint32_t>(160 + s * 37 + i * 7));
         }
     }
     // mist filling the dark seam between the grove and the ice realm on the right
@@ -128,8 +140,9 @@ inline void forest(Ctx& c) {
             const float wide = 1.0f - smooth01(-14.0f, -11.0f, z);   // 1 in front of the cards, 0 inside the grove
             const float x = 0.2f + (rnd(c.seed + 42, i) - 0.5f) * (0.6f + 1.6f * wide) + 0.25f * std::sin(t * 0.25f + i);
             const float roll = 0.65f + 0.35f * std::sin(t * 0.5f + i * 2.3f);
-            c.sprite(kSolidAlpha, x, ground + 0.35f + 0.25f * rnd(c.seed + 43, i), z, 0.75f + wide * (1.2f + rnd(c.seed + 44, i) * 1.6f),
-                     0.25f + 0.22f * rnd(c.seed + 45, i), 0.62f, 0.82f, 0.62f, 0.14f * fade * roll * (1.0f - wide * (1.0f - front)));
+            c.mist(kFogAlpha, x, ground + 0.42f + 0.30f * rnd(c.seed + 43, i), z, 1.05f + wide * (1.4f + rnd(c.seed + 44, i) * 1.8f),
+                   0.42f + 0.30f * rnd(c.seed + 45, i), 0.62f, 0.88f, 0.66f, 0.34f * fade * roll * (1.0f - wide * (1.0f - front)),
+                   0.05f * std::sin(i), static_cast<uint32_t>(40 + i * 7));
         }
         // glints of the sun on the current
         for (int i = 0; i < 40; ++i) {

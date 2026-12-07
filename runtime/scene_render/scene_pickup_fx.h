@@ -1591,34 +1591,7 @@ public:
     static constexpr uint32_t kMaxInst = 256;
     PickupFxGpu(ID3D12Device* device, unsigned msaa, std::string cache_dir) : dev_(device), msaa_(msaa), cache_(std::move(cache_dir)) {
         dev_->AddRef();
-        if (cache_.empty()) if (const char* c = std::getenv("GDL_SCENE_PICKUP_FX_CACHE")) cache_ = c;   // offline tools (no cache folder of their own)
-        build_root();
-        // one pixel shader per kind (PFX_KIND), compiled side by side: a single shader holding all fourteen effects took
-        // about 13 s to compile; each kind alone is a fraction of that (with the shader cache it is read from disk)
-        std::vector<std::future<ID3DBlob*>> jobs;
-        for (uint32_t k = 0; k < kPfxKindCount; ++k)
-            jobs.push_back(std::async(std::launch::async, [this, k] { return compile("PSPickup", "ps_5_0", static_cast<int>(k)); }));
-        ID3DBlob* vs = compile("VSPickup", "vs_5_0");
-        ID3DBlob* pm = compile("PSPickupMask", "ps_5_0");
-        std::string error;
-        for (uint32_t k = 0; k < kPfxKindCount; ++k) {
-            try {
-                ID3DBlob* ps = jobs[k].get();
-                pso_[k] = graphics(vs, ps, false);
-                ps->Release();
-            } catch (const std::exception& e) { if (error.empty()) error = e.what(); }
-        }
-        if (error.empty()) pso_mask_ = graphics(vs, pm, true);
-        vs->Release(); pm->Release();
-        if (!error.empty()) { release_all(); throw std::runtime_error(error); }
-        for (Ctx& c : ctx_) {
-            c.cb_p = map(c.cb, 1024, "pickup fx constants");
-            c.inst_p = map(c.inst, sizeof(PickupFxGpuInst) * kMaxInst, "pickup fx instances");
-            c.query_read = create(buffer_desc(16), D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST, "pickup fx timestamps");
-        }
-        D3D12_QUERY_HEAP_DESC qh{};
-        qh.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP; qh.Count = 2;
-        if (FAILED(dev_->CreateQueryHeap(&qh, __uuidof(ID3D12QueryHeap), reinterpret_cast<void**>(&query_)))) query_ = nullptr;
+        try { init(); } catch (...) { release_all(); throw; }   // a throwing constructor never runs the destructor
     }
     ~PickupFxGpu() { release_all(); }
     PickupFxGpu(const PickupFxGpu&) = delete;
@@ -1676,6 +1649,42 @@ private:
         for (Ctx& c : ctx_) { rel(c.cb); rel(c.inst); rel(c.query_read); }
         for (auto*& p : pso_) rel(p);
         rel(query_); rel(pso_mask_); rel(root_); rel(dev_);
+    }
+    void init() {
+        if (cache_.empty()) if (const char* c = std::getenv("GDL_SCENE_PICKUP_FX_CACHE")) cache_ = c;   // offline tools (no cache folder of their own)
+        build_root();
+        // one pixel shader per kind (PFX_KIND), compiled side by side: a single shader holding all fourteen effects took
+        // about 13 s to compile; each kind alone is a fraction of that (with the shader cache it is read from disk)
+        std::vector<std::future<ID3DBlob*>> jobs;
+        for (uint32_t k = 0; k < kPfxKindCount; ++k)
+            jobs.push_back(std::async(std::launch::async, [this, k] { return compile("PSPickup", "ps_5_0", static_cast<int>(k)); }));
+        ID3DBlob *vs = nullptr, *pm = nullptr;
+        std::string error;
+        try {
+            vs = compile("VSPickup", "vs_5_0");
+            pm = compile("PSPickupMask", "ps_5_0");
+        } catch (const std::exception& e) { error = e.what(); }
+        for (uint32_t k = 0; k < kPfxKindCount; ++k) {
+            ID3DBlob* ps = nullptr;
+            try {
+                ps = jobs[k].get();
+                if (error.empty()) pso_[k] = graphics(vs, ps, false);
+            } catch (const std::exception& e) { if (error.empty()) error = e.what(); }
+            rel(ps);
+        }
+        if (error.empty()) {
+            try { pso_mask_ = graphics(vs, pm, true); } catch (const std::exception& e) { error = e.what(); }
+        }
+        rel(vs); rel(pm);
+        if (!error.empty()) throw std::runtime_error(error);
+        for (Ctx& c : ctx_) {
+            c.cb_p = map(c.cb, 1024, "pickup fx constants");
+            c.inst_p = map(c.inst, sizeof(PickupFxGpuInst) * kMaxInst, "pickup fx instances");
+            c.query_read = create(buffer_desc(16), D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST, "pickup fx timestamps");
+        }
+        D3D12_QUERY_HEAP_DESC qh{};
+        qh.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP; qh.Count = 2;
+        if (FAILED(dev_->CreateQueryHeap(&qh, __uuidof(ID3D12QueryHeap), reinterpret_cast<void**>(&query_)))) query_ = nullptr;
     }
     template <class T> static void rel(T*& p) { if (p) { p->Release(); p = nullptr; } }
     static void check(HRESULT hr, const char* what) {

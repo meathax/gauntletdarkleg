@@ -62,6 +62,7 @@ uint32_t bound_valid=0;
 // touches any device: board state is then still the idle between-access state.
 bool entering_access=false;
 unsigned catchup_depth=0;
+uint32_t callback_generation=0;
 const char* error="";
 std::string error_detail;
 std::unique_ptr<gdl::IdeController> ide;
@@ -330,7 +331,7 @@ bool boot_rom_read(uint32_t physical,unsigned size,uint64_t& value){
 // share of the quiet prefix first and drop its cached bound. During an
 // event-bearing advance every device is already at the slice start.
 void touch_device(Device device);
-inline void note_callback(){if(catchup_depth)++clock_stats.catchup_callbacks;}
+inline void note_callback(){++callback_generation;if(catchup_depth)++clock_stats.catchup_callbacks;}
 template<class F> bool voodoo_result(F &&operation){
     try{operation();error="";return true;}
     catch(const std::exception& e){error_detail=std::string("Voodoo2: ")+e.what();error=error_detail.c_str();return false;}
@@ -583,13 +584,13 @@ bool pci_write_word(unsigned dev,unsigned off,uint32_t data,uint32_t mask){
         }
         return true;
     }
-    if(off==4){merge(index==1?2:index==2?0x1bc:0x1bf);return true;}
+    if(off==4){merge(index==1?2:index==2?0x1bc:0x1bf);if(index==1)++decode_generation;return true;}
     if(off==8){
         if(index==2)merge(0x0000ff00); // Programming interface selects native BARs.
         return true;
     }
     if(off>=0x10 && off<=0x24){
-        if(index==1 && off==0x10)merge(0xffffffffu);
+        if(index==1 && off==0x10){merge(0xffffffffu);++decode_generation;}
         else if(index==2 && off<=0x20)merge(0xffffffffu);
         return true;
     }
@@ -721,12 +722,35 @@ std::array<DecodedWindow,2> decoded_pci{};
 std::array<DecodedWindow,7> decoded_cs{};
 unsigned decoded_pci_count=0,decoded_cs_count=0;
 uint64_t decoded_generation=0;
+// Fast-path cache for the active Voodoo2 PCI memory BAR mapping (99%+ of MMIO writes).
+bool voodoo_fast_valid=false;
+uint64_t voodoo_fast_phys_base=0,voodoo_fast_phys_end=0;
+uint32_t voodoo_fast_addr_hi=0,voodoo_fast_addr_mask=0,voodoo_fast_bar=0;
 void rebuild_decode(){
     decoded_pci_count=decoded_cs_count=0;
+    voodoo_fast_valid=false;
     for(int n=1;n>=0;--n){
         const uint32_t window=regs[(0x60+n*8)/4],select=window&15;
         if(select<5)continue; // Smaller selector values disable this CPU mapping.
-        decoded_pci[decoded_pci_count++]={window&0xffe00000u,1ULL<<(36-select),unsigned(n)};
+        const uint64_t base=window&0xffe00000u,length=1ULL<<(36-select);
+        decoded_pci[decoded_pci_count++]={base,length,unsigned(n)};
+        if(!voodoo_fast_valid&&(pci[1][1]&2)){
+            const uint32_t init=regs[(0xf0+n*8)/4];
+            if((init&14)==6){
+                const uint32_t bar=pci[1][4]&0xff000000u;
+                const uint32_t addr_hi=init&~uint32_t(length-1);
+                // Valid if the entire mapped PCI window (or a non-empty prefix) lands inside the 16 MiB Voodoo BAR
+                // and does not overlap the Nile register region [Base, Base+0x340).
+                if(base>=Base+0x340||base+length<=Base){
+                    voodoo_fast_phys_base=base;
+                    voodoo_fast_phys_end=base+length;
+                    voodoo_fast_addr_hi=addr_hi;
+                    voodoo_fast_addr_mask=uint32_t(length-1);
+                    voodoo_fast_bar=bar;
+                    voodoo_fast_valid=true;
+                }
+            }
+        }
     }
     for(int cs=8;cs>=2;--cs){
         const uint32_t config=regs[cs*2],select=config&15;
@@ -848,7 +872,7 @@ bool write_reg(unsigned off,uint32_t data,uint32_t mask){
         if((before&1)&&!(after&1))regs[i+1]=uint32_t(remain[t]);
     }
     regs[i]=after;
-    if(i<=16||i==0x60/4||i==0x68/4)++decode_generation; // CS2..CS8 configs, PCI windows 0/1
+    if(i<=16||i==0x60/4||i==0x68/4||i==0xf0/4||i==0xf8/4)++decode_generation; // CS2..CS8 configs, PCI windows 0/1 & inits
     // Direct IS writes remain readable until the next ordinary update, even
     // when no pending bit or route changes. Byte/halfword/64-bit lanes use this.
     if(i>=IS&&i<IS+4)routing_valid=false;
@@ -1003,6 +1027,8 @@ uint32_t access_devices(uint32_t physical,unsigned size,bool write,Route& route)
 struct HardwareAccess {
     bool ok;
     uint32_t devices;
+    uint32_t voodoo_gen=0,cb_gen=0;
+    bool track_voodoo=false;
     explicit HardwareAccess(uint32_t touched=AllDevices):ok(false),devices(touched){
         ++access_depth;
         try{
@@ -1015,6 +1041,11 @@ struct HardwareAccess {
                 observe_cpu();
             }
             ok=sync_devices(devices);
+            if(ok&&devices==device_bit(DevVoodoo)&&voodoo){
+                track_voodoo=true;
+                voodoo_gen=voodoo->event_generation();
+                cb_gen=callback_generation;
+            }
             if(clock_stats.enabled&&access_depth==1&&devices!=AllDevices){
                 if(devices==device_bit(DevVoodoo))++clock_stats.targeted_voodoo;
                 else if(devices==device_bit(DevVegas))++clock_stats.targeted_vegas;
@@ -1024,7 +1055,11 @@ struct HardwareAccess {
     }
     HardwareAccess(const HardwareAccess&)=delete;
     HardwareAccess& operator=(const HardwareAccess&)=delete;
-    ~HardwareAccess(){invalidate_bounds(devices);--access_depth;}
+    ~HardwareAccess(){
+        if(!(track_voodoo&&ok&&voodoo&&voodoo->event_generation()==voodoo_gen&&callback_generation==cb_gen))
+            invalidate_bounds(devices);
+        --access_depth;
+    }
     explicit operator bool()const{return ok;}
     void checked()const{if(!ok)throw std::runtime_error(error);}
 };
@@ -1441,6 +1476,25 @@ bool gdl_hardware_read(uint32_t p,unsigned size,uint64_t* value){
 }
 bool gdl_hardware_write(uint32_t p,unsigned size,uint64_t value){
     last_unmapped=false;
+    // Fast path for aligned 32-bit Voodoo2 PCI memory writes (99%+ of all MMIO writes).
+    if(size==4&&!(p&3)&&decoded_generation==decode_generation&&voodoo_fast_valid&&voodoo&&
+       uint64_t(p)>=voodoo_fast_phys_base&&uint64_t(p)+4<=voodoo_fast_phys_end){
+        const uint32_t address=voodoo_fast_addr_hi|(uint32_t(uint64_t(p)-voodoo_fast_phys_base)&voodoo_fast_addr_mask);
+        if(address>=voodoo_fast_bar&&uint64_t(address)+4<=uint64_t(voodoo_fast_bar)+0x1000000u){
+            HardwareAccess access(device_bit(DevVoodoo));if(!access)return false;
+            ++clock_stats.accesses;++clock_stats.access_voodoo;
+            const uint32_t off=address-voodoo_fast_bar;
+            return voodoo_result([&]{
+                voodoo->write(off,uint32_t(value),0xffffffffu);
+                while(voodoo->stalled()){
+                    const uint32_t wait=voodoo->cpu_cycles_until_progress();
+                    if(!wait)throw std::runtime_error("stalled FIFO has no scheduled progress event");
+                    if(!cpu_wait_callback)throw std::runtime_error("Voodoo FIFO stall requires a main-CPU cycle callback");
+                    cpu_wait_callback(wait,cpu_wait_opaque);
+                }
+            });
+        }
+    }
     Route route;HardwareAccess access(access_devices(p,size,true,route));if(!access)return false;
     ++clock_stats.accesses;if(p>=Base&&p<Base+0x340)++clock_stats.access_nile;
     if(size!=1&&size!=2&&size!=4&&size!=8)return reject("invalid bus write width");

@@ -29,6 +29,16 @@ inline void note_a_content(){
     if(before&&t-before>=150000000)a_resume_ns.store(t,std::memory_order_relaxed);
     a_content_ns.store(t,std::memory_order_relaxed);a_generation.fetch_add(1,std::memory_order_release);
 }
+// Picture hold (seamless screen changes): a host transition asks the presenter to keep a copy of the picture it is
+// showing (the game picture with its 2D layer, before the menu overlay); the overlay then draws that copy over the
+// live picture and cross-fades from it once the new screen is up, so a disk load never shows black or a hard cut.
+// A request is a new number in hold_request; the presenter copies on its next present and answers in hold_ready.
+// The overlay draws the copy as texture hold_texture_id. hold_supported: this presenter can do it (D3D12 path).
+inline constexpr uint64_t hold_texture_id=0x47444C484F4C4401ull;
+inline std::atomic<uint64_t> hold_request{0},hold_ready{0};
+inline std::atomic<bool> hold_supported{false};
+inline uint64_t request_hold(){return hold_supported.load(std::memory_order_relaxed)?hold_request.fetch_add(1,std::memory_order_acq_rel)+1:0;}
+inline bool hold_valid(uint64_t id){return id&&hold_ready.load(std::memory_order_acquire)==id;}
 inline void note_take(uint32_t game_state,uint32_t field_count){
     state.store(game_state,std::memory_order_relaxed);field.store(field_count,std::memory_order_relaxed);
     taken_ns.store(now_ns(),std::memory_order_relaxed);takes.fetch_add(1,std::memory_order_release);

@@ -15,19 +15,32 @@ namespace gdl::scene {
 
 struct Mesh;
 
-// GDL enemies draw as one keyframed mesh (one object per creature), so the body is cut into pieces of its own
-// triangles: a torso around the mesh centre plus the extremities (head, hands, feet, tail) found by farthest-point
-// seeding and a few k-means steps over triangle centroids. Deterministic for a given mesh, so the capture side
-// (piece centres, scene_gore.cpp) and the renderer (triangle subsets) agree without sharing state.
-inline constexpr unsigned kLimbMaxPieces = 6;
+// GDL enemies either draw as one keyframed mesh made of connected anatomical sub-parts (head, torso, arms, legs,
+// tail, weapon) or as a multi-node articulated rig (Golem, Garm2). Single-mesh bodies are split topologically by
+// welding 3D positions into connected components, absorbing tiny accessories (ears, horns), min-cut splitting
+// oversized fused trunks along their anatomical pinch, and merging excess sub-bones into coherent body parts.
+// Deterministic for a given mesh, so the capture side (centres & wound sockets) and the renderer (sub-meshes &
+// per-loop raw-meat cross-section caps) agree without sharing state.
+// kLimbMaxPieces is defined in scene_gore.h (10; fits in the 4-bit nibbles of SceneObject::limb_piece).
 // Pieces for a mesh of this many triangles (0 = too small to cut).
-inline unsigned limb_piece_count(size_t tris) { return tris < 40 ? 0u : tris < 120 ? 4u : kLimbMaxPieces; }
+inline unsigned limb_piece_count(size_t tris, bool explosive = false, bool extreme = false) {
+    if (tris < 6) return 0u;
+    if (tris < 16) return 3u;
+    if (tris < 36) return (explosive || extreme) ? 5u : 4u;
+    if (tris < 90) return (explosive || extreme) ? 6u : 5u;
+    if (tris < 170) return (explosive || extreme) ? 8u : 6u;
+    if (tris < 240) return (explosive || extreme) ? 9u : 7u;
+    return (explosive || extreme) ? 10u : 8u;
+}
 // SceneObject::limb_piece: high nibble = piece count, low nibble = piece index + 1. 0 = the whole mesh.
 inline uint8_t limb_piece_code(unsigned pieces, unsigned index) { return static_cast<uint8_t>(pieces << 4 | (index + 1)); }
-// assign (optional): piece per triangle. centres (optional): kLimbMaxPieces x {x, y, z, radius} in object space.
-void limb_split(const Mesh& mesh, unsigned pieces, std::vector<uint8_t>* assign, float (*centres)[4]);
-// The triangles of one piece (code from limb_piece_code), all vertices kept. Null for a code that does not apply.
-std::unique_ptr<Mesh> limb_submesh(const Mesh& mesh, uint8_t code);
+// assign (optional): piece per triangle.
+// centres (optional): kLimbMaxPieces x {x, y, z, radius} in object space.
+// wounds (optional): kLimbMaxPieces x {wx, wy, wz, valid} in object space (severed cut seam / socket centroid).
+void limb_split(const Mesh& mesh, unsigned pieces, std::vector<uint8_t>* assign, float (*centres)[4],
+                float (*wounds)[4] = nullptr);
+// The triangles of one piece (code from limb_piece_code), all vertices kept + per-loop solid raw-meat cut caps.
+std::unique_ptr<Mesh> limb_submesh(const Mesh& mesh, uint8_t code, uint8_t limb_mat = 0);
 
 class LimbTracker {
 public:
@@ -35,7 +48,7 @@ public:
     // severed originals and add the flying pieces to f.objects / f.draw_order. Pieces land on the level's real
     // floor (gore_ground.h), ride a moving one and fall away over a pit.
     void apply(const GoreTracker& gore, SceneFrame& f, const GuestRam& ram);
-    void clear() { limbs_.clear(); severed_.clear(); bleed_.clear(); }
+    void clear() { limbs_.clear(); prev_objects_.clear(); bleed_.clear(); }
     // flights of the pieces spawned by the last apply() (GoreTracker::add_limb_bleed makes them bleed)
     const std::vector<LimbBleed>& bleed() const { return bleed_; }
     size_t count() const { return limbs_.size(); }
@@ -48,25 +61,25 @@ private:
         float axis[3] = {0, 1, 0};
         float spin = 0, born = 0;
         float rest_y = 0, gravity = 18;
-        float t1 = 0, t2 = 0;         // first contact, end of the bounce
-        float bounce_vy = 0, slide = 0.45f;
+        float t1 = 0, t2 = 0, t3 = 0; // first contact, first bounce duration, second bounce duration
+        float bounce_vy = 0, bounce2_vy = 0;
+        float slide = 0.50f, slide2 = 0.28f;
+        float skid = 0.0f;            // post-bounce ground skid duration
         float last[3] = {};
         bool has_last = false;
         float pivot[3] = {};          // object-space point the piece tumbles about (its centre)
-        uint32_t synthetic_node = 0;  // node used once the piece leaves its original identity
-        bool synthetic = false;
         bool falls = false;           // no floor under it: it drops out of the world and goes
         uint32_t carrier = 0;         // moving collision node it landed on (0 = static floor)
         std::array<float, 12> carrier_world{};
     };
-    struct Severed { uint64_t identity; float until; };
     std::vector<Limb> limbs_;
-    std::vector<Severed> severed_;
+    std::vector<SceneObject> prev_objects_;
     std::vector<LimbBleed> bleed_;
     uint64_t epoch_ = ~0ull;
     uint32_t serial_ = 0;
-    void spawn(const DismemberEvent& ev, const SceneObject& part, float now, uint32_t seed, const float* piece, uint8_t code,
-               const GuestRam& ram, const GroundProbe& ground);
+    void spawn(const DismemberEvent& ev, const SceneObject& part, float birth_time, uint32_t seed,
+               const float* piece, const float* wound, uint8_t code,
+               const GuestRam& ram, const GroundProbe& ground, GoreLevel gore_level);
     void carry(const GuestRam& ram);
     Mat34 pose(const Limb& l, float now) const;
 };

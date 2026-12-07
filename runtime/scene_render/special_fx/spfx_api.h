@@ -323,6 +323,18 @@ struct SpfxFrame {
     // until wired); owner = the player who started it, -1 unknown (the ripple then starts at the screen centre).
     bool time_stopped = false;
     int8_t time_stop_owner = -1;
+    // Enemy Death (kind 27) ghost afterimage targets for L7 SpfxEchoLayer.
+    struct DeathGhost {
+        uint64_t key = 0;
+        uint32_t node = 0;
+        int8_t hero = -1;
+        float centre[3] = {};
+        float ext[2] = {};
+        float band = 2.0f;
+        float strength = 1.0f;
+    };
+    uint32_t death_ghost_count = 0;
+    std::array<DeathGhost, 4> death_ghosts{};
 };
 
 // ------------------------------------------------------------------------------------------------ layers

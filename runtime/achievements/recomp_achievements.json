@@ -27,17 +27,17 @@
     },
     {
       "id": 4,
-      "title": "Turn the Key",
-      "description": "Collect 10 keys.",
+      "title": "Full Throttle",
+      "description": "Fill your Turbo meter and unleash a Turbo attack.",
       "points": 5,
-      "event": "ach_turn_the_key"
+      "event": "ach_full_throttle"
     },
     {
       "id": 5,
-      "title": "Bottled Magic",
-      "description": "Collect 10 magic potions.",
+      "title": "Arcane Nova",
+      "description": "Cast a magic potion and slay 5 enemies in the blast.",
       "points": 5,
-      "event": "ach_bottled_magic"
+      "event": "ach_arcane_nova"
     },
     {
       "id": 6,
@@ -56,10 +56,10 @@
     },
     {
       "id": 8,
-      "title": "Power Trip",
-      "description": "Grab 10 power-ups.",
+      "title": "Overcharged",
+      "description": "Have 3 power-ups active on one hero at once.",
       "points": 5,
-      "event": "ach_power_trip"
+      "event": "ach_overcharged"
     },
     {
       "id": 9,
@@ -85,10 +85,10 @@
     },
     {
       "id": 12,
-      "title": "Treasure Hunter",
-      "description": "Pick up 500 treasures.",
+      "title": "Reaper's Bane",
+      "description": "Banish Death himself.",
       "points": 10,
-      "event": "ach_treasure_hunter"
+      "event": "ach_reapers_bane"
     },
     {
       "id": 13,
@@ -131,6 +131,20 @@
       "description": "Raise a hero to level 20.",
       "points": 10,
       "event": "ach_battle_hardened"
+    },
+    {
+      "id": 37,
+      "title": "Alter Ego",
+      "description": "Enter battle as an unlocked Alter Ego hero.",
+      "points": 10,
+      "event": "ach_alter_ego"
+    },
+    {
+      "id": 38,
+      "title": "Blitz",
+      "description": "Clear a normal realm level in under 2 minutes.",
+      "points": 10,
+      "event": "ach_blitz"
     },
     {
       "id": 19,
@@ -211,6 +225,13 @@
       "event": "ach_iron_will"
     },
     {
+      "id": 39,
+      "title": "Cold Steel",
+      "description": "Defeat a realm boss without using a magic potion.",
+      "points": 25,
+      "event": "ach_cold_steel"
+    },
+    {
       "id": 29,
       "title": "Bestiary",
       "description": "Slay 20 different kinds of creature.",
@@ -234,10 +255,25 @@
     {
       "id": 32,
       "title": "Skorne Falls",
-      "description": "Defeat Skorne in his own lair.",
+      "description": "Defeat Skorne in his Underworld lair.",
       "points": 50,
       "event": "ach_skorne_falls",
+      "type": "progression"
+    },
+    {
+      "id": 35,
+      "title": "Dark Legacy",
+      "description": "Defeat Garm on the Battlefield and claim the true ending.",
+      "points": 50,
+      "event": "ach_dark_legacy",
       "type": "win"
+    },
+    {
+      "id": 40,
+      "title": "Godslayer",
+      "description": "Defeat Underworld Skorne or Garm without any hero falling.",
+      "points": 50,
+      "event": "ach_godslayer"
     },
     {
       "id": 33,
@@ -249,16 +285,9 @@
     {
       "id": 34,
       "title": "Army of One",
-      "description": "Slay 25,000 enemies.",
+      "description": "Slay 10,000 enemies.",
       "points": 50,
       "event": "ach_army_of_one"
-    },
-    {
-      "id": 35,
-      "title": "Dragon's Hoard",
-      "description": "Pick up 10,000 treasures.",
-      "points": 50,
-      "event": "ach_dragons_hoard"
     },
     {
       "id": 36,

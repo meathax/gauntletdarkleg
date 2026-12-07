@@ -16,7 +16,8 @@ GOTHIC = 'NewRocker-Regular.ttf'
 # The small HUD font (INSERT COINS, BUY HEALTH, realm names, CREDITS, hint banners): Metal Mania (SIL OFL); New Rocker's
 # swash N / J / A read as 'IN SERT' and 'IOIN' at that size.
 GOTHIC_BODY = 'MetalMania-Regular.ttf'
-HERO_DISPLAY = 'GermaniaOne-Regular.ttf'  # SIL OFL blackletter display face for hero nameplates.
+HERO_DISPLAY = Path(__file__).resolve().parents[2] / 'third_party/fonts/pirata_one/PirataOne-Regular.ttf'
+HUD_NUMBERS = HERO_DISPLAY.parents[1] / 'grenze_gotisch/GrenzeGotisch-Variable.ttf'
 NAMES = {'f3be3b6ea15b4aa1': 'Archer', 'f460173dd95d2805': 'Dwarf', '808472fb5bfdbe40': 'Falconess', '4431dff4d2e54dce': 'Hyena',
          '32a46ed80f59c5f1': 'Jackal', '24d235f143f20d0a': 'Jester', '42fa21e222282535': 'Knight', 'ce4511f0753c67fd': 'Medusa',
          '2c078db66ef2dd7d': 'Minotaur', '63eada1b8a55a4f9': 'Ogre', 'cc2a01dbec61746b': 'Sorceress', '925261c5cc677fb1': 'Tigress',
@@ -98,15 +99,55 @@ def nameplate(text, src):
     # one size for every character name: the longest (Sorceress, Falconess) sets it
     stroke = 6
     box_w, box_h = 100 * S, h * S - 4
-    size = min(_name_size(n, box_w, box_h, stroke) for n in NAMES.values())
+    size, baseline = name_style(box_w, box_h, stroke)
     f = font(HERO_DISPLAY, size)
-    fill, full, _ = masks(text, f, stroke)
+    fill, full, ink_baseline = masks(text, f, stroke)
     fill, full = resize(fill, round(fill.shape[1] * NAME_SQUEEZE), fill.shape[0]), resize(full, round(full.shape[1] * NAME_SQUEEZE), full.shape[0])
     x = 56 * S - full.shape[1] // 2
     x = min(max(x, 2), w * S - full.shape[1] - 2)
-    y = (h * S - full.shape[0]) // 2
+    y = (h * S - box_h) // 2 + baseline - ink_baseline
     paste(cf, cu, fill, full, x, y)
-    return colourise(cf, cu, (255, 255, 255), (206, 212, 228), y + stroke, y + full.shape[0] - stroke)
+    return colourise(cf, cu, (255, 241, 210), (226, 191, 133), y + stroke, y + full.shape[0] - stroke)
+
+
+# G_PASSPORT_MODELS order (0..25): stage_messages indices 65..90 (a31e5e1ec7000041..5a).
+SECRET_NAMES = (
+    'Ice General', 'SM Dwarf', 'Stick Figure', 'Cap Head', 'Punk',
+    'Battle General', 'Ninja', 'Employee Stig', 'Waitress', 'Ex Employee Chris',
+    'Football Player', 'Man With Mace', 'Manager Mike', 'Karate Steve',
+    'Bathrobe Valkyrie', 'General Death', 'Schoolgirl', 'Cheerleader',
+    'Castle General', 'Mountain General', 'Rat', 'Evil Wizard', 'Evil Wizard',
+    'Desert General', 'Sky General', 'Sumner',
+)
+SECRET_NAMEPLATE_BASE = 65
+
+
+def secret_nameplate(text, max_ink_w=368):
+    """128x16 @ 8x (1024x128) nameplate matching nameplate(), scaled down when needed to fit between key and potion."""
+    h, w = 16, 128
+    cf = np.zeros((h * S, w * S), np.float32); cu = cf.copy()
+    stroke = 6
+    box_w, box_h = 100 * S, h * S - 4
+    size, baseline = name_style(box_w, box_h, stroke)
+    cur_size = size
+    while True:
+        cur_stroke = max(4, round(stroke * cur_size / size))
+        f = font(HERO_DISPLAY, cur_size)
+        fill, full, ink_baseline = masks(text, f, cur_stroke)
+        rw = round(full.shape[1] * NAME_SQUEEZE)
+        if (rw <= max_ink_w and full.shape[0] <= box_h) or cur_size <= 24:
+            break
+        cur_size -= 2
+    fill = resize(fill, min(rw, max_ink_w), fill.shape[0])
+    full = resize(full, min(rw, max_ink_w), full.shape[0])
+    x = 56 * S - full.shape[1] // 2
+    x = min(max(x, 2), w * S - full.shape[1] - 2)
+    if cur_size == size:
+        y = (h * S - box_h) // 2 + baseline - ink_baseline
+    else:
+        y = (h * S - full.shape[0]) // 2
+    paste(cf, cu, fill, full, x, y)
+    return colourise(cf, cu, (255, 241, 210), (226, 191, 133), y + cur_stroke, y + full.shape[0] - cur_stroke)
 
 
 _NAME_SIZE = {}
@@ -116,16 +157,21 @@ _NAME_SIZE = {}
 NAME_SQUEEZE = 0.83
 
 
-def _name_size(text, box_w, box_h, stroke):
-    if text not in _NAME_SIZE:
-        size = cap_size(HERO_DISPLAY, None, box_h - 2 * stroke, ref=text[0])
+def name_style(box_w, box_h, stroke):
+    key = (box_w, box_h, stroke)
+    if key not in _NAME_SIZE:
+        size = cap_size(HERO_DISPLAY, None, box_h - 2 * stroke)
         while True:
-            _, full, _ = masks(text, font(HERO_DISPLAY, size), stroke)
-            if full.shape[0] <= box_h and full.shape[1] * NAME_SQUEEZE <= box_w:
+            face = font(HERO_DISPLAY, size)
+            bounds = [face.getbbox(name, anchor='ls', stroke_width=stroke) for name in NAMES.values()]
+            ascent = 1 - min(y0 for _, y0, _, _ in bounds)
+            descent = 1 + max(y1 for _, _, _, y1 in bounds)
+            width = max(x1 - x0 + 2 for x0, _, x1, _ in bounds)
+            if ascent + descent <= box_h and width * NAME_SQUEEZE <= box_w:
                 break
             size -= 1
-        _NAME_SIZE[text] = size
-    return _NAME_SIZE[text]
+        _NAME_SIZE[key] = size, (box_h - ascent - descent) // 2 + ascent
+    return _NAME_SIZE[key]
 
 
 def ink_box(src):
@@ -140,12 +186,12 @@ def label(text, src):
     stroke = 4
     box_w = min((x1 - x0) * S + S, w * S - x0 * S)
     box_h = 5 * S + S // 4          # top-aligned and 5.25 texels tall: clear of the number drawn right under LEVEL
-    fill, full = fit_word(text, GOTHIC, 900, box_w, box_h, stroke)
+    fill, full = fit_word(text, HERO_DISPLAY, None, box_w, box_h, stroke)
     y = y0 * S
     x = round((x0 + x1) * S / 2 - full.shape[1] / 2)          # centred where the original word was centred
     x = min(max(x, 0), w * S - full.shape[1])
     paste(cf, cu, fill, full, x, y)
-    return colourise(cf, cu, (255, 240, 60), (255, 186, 0), y + stroke, y + full.shape[0] - stroke)
+    return colourise(cf, cu, (255, 222, 159), (211, 155, 79), y + stroke, y + full.shape[0] - stroke)
 
 
 def digits(cell, src):
@@ -155,8 +201,8 @@ def digits(cell, src):
     box_h = (y1 - y0) * S
     stroke = 4 if box_h >= 96 else 3
     box_w = cell * S - S // 2                             # a quarter of a source texel clear either side: no bleed between cells
-    size = cap_size(GOTHIC, None, box_h - 2 * stroke, ref='0')
-    f = font(GOTHIC, size)
+    size = cap_size(HUD_NUMBERS, 750, box_h - 2 * stroke, ref='0')
+    f = font(HUD_NUMBERS, size, 750)
     widest = max(masks(c, f, stroke)[1].shape[1] for c in '0123456789')
     for i, c in enumerate('0123456789'):
         fill, full, _ = masks(c, f, stroke)
@@ -193,7 +239,7 @@ def segments(alpha):
     return out
 
 
-def atlas(src, coverage8):
+def atlas(src, coverage8, face=GOTHIC_BODY):
     """The small HUD font: letters and digits reset in PT Serif Bold inside their original cells; the punctuation rows keep
     the crisp coverage rendering (coverage8: that rendering at 8x, 0..1). Intensity texture: RGB = alpha, outline black."""
     alpha = src[..., 3]
@@ -205,8 +251,8 @@ def atlas(src, coverage8):
     cap = (seg[0][1] - seg[0][0]) * S
     # sized on 'O' (round letters overshoot the flat caps) with a quarter-texel margin: the game samples only the
     # original glyph cell, and ink above it was cut off (the tops of the hint banner's capitals)
-    size = cap_size(GOTHIC_BODY, None, cap - 2 * stroke - S // 4, ref='O')
-    f = font(GOTHIC_BODY, size)
+    size = cap_size(face, None, cap - 2 * stroke - S // 4, ref='O')
+    f = font(face, size)
     for (y0, y1, runs), chars in zip(seg[:7], ATLAS_ROWS):
         bottoms = [y0 + int(np.nonzero((alpha[y0:y1, a:b] > 0).any(1))[0].max()) + 1
                    for (a, b), ch in zip(runs[1:], chars) if ch not in DESCENDERS]
@@ -244,7 +290,7 @@ STATS = {'5be2cd517dcd5150', 'c7e78ace8e14fe6a', '55e95550971e0752', '874d195854
          '242b7b9a17193cf1', '1747d7b511e3f482', '8397677a699b010c', '6a6d3edf12867566'}
 HEALTH_TABS = {'efa8184e8d0dc63e', '75a4e4126a07785f', 'e0a19aa06afe5595', 'c336981e26c7a48a'}
 STAT_WORDS = ('STRENGTH', 'SPEED', 'ARMOR', 'MAGIC')
-HEALTH_NUMBER_CENTRE = 31.1
+HEALTH_NUMBER_CENTRE = 24.0
 # Character-sheet class name letters (A..Z, 6/6/5/5/4 per row) and the stat value digits (7-texel cells). Only the
 # select screens draw them (the in-game HUD uses 74b24a99529d743d), so they are re-set to match the sheet's labels.
 LETTER_SHEET = '34dc06b70351b39d'
@@ -263,10 +309,9 @@ def letter_sheet(src):
     cf = np.zeros((h * S, w * S), np.float32); cu = cf.copy()
     stroke = 4
     for (y0, y1, runs), chars in zip(seg, LETTER_ROWS):
-        # 80 % of the pixel letter's height, centred: the game spaces the letters for the thin pixel face, and full-size
-        # serif capitals crowded each other and the level number above
-        cap = round((y1 - y0) * S * 0.80)
-        f = font(GOTHIC, cap_size(GOTHIC, 800, cap - 2 * stroke), 800)
+        # Keep a margin inside the original cells and retain the game's advances.
+        cap = round((y1 - y0) * S * 0.92)
+        f = font(HERO_DISPLAY, cap_size(HERO_DISPLAY, None, cap - 2 * stroke))
         for (x0, x1), c in zip(runs, chars):
             fill, full, _ = masks(c, f, stroke)
             ys = np.nonzero(full.any(1))[0]; fill, full = fill[ys.min():ys.max() + 1], full[ys.min():ys.max() + 1]
@@ -288,7 +333,7 @@ def stat_digits(src, cell=7, height=0.84):
     box_h = round((y1 - y0) * S * height)
     top = y0 * S + ((y1 - y0) * S - box_h) // 2
     box_w = cell * S - S // 2
-    f = font(GOTHIC, cap_size(GOTHIC, 900, box_h - 2 * stroke, ref='0'), 900)
+    f = font(HUD_NUMBERS, cap_size(HUD_NUMBERS, 750, box_h - 2 * stroke, ref='0'), 750)
     for i, c in enumerate('0123456789'):
         fill, full, _ = masks(c, f, stroke)
         nw = min(box_w, max(full.shape[1], round(0.85 * box_w)))   # fill the cell: no gaps between digits
@@ -309,9 +354,9 @@ def fill_ramp(src, y0, y1, x0=0, x1=None):
 def set_word(cf, cu, text, x, y, box_w, box_h, stroke, squeeze=0.88):
     """The word in Cinzel Black, left-aligned at (x, y) (8x pixels), no larger than box_w x box_h. Letters are condensed
     up to `squeeze` before the size is reduced, so long words keep their height."""
-    size = cap_size(GOTHIC, 900, box_h - 2 * stroke)
+    size = cap_size(HERO_DISPLAY, None, box_h - 2 * stroke)
     while True:
-        fill, full, _ = masks(text, font(GOTHIC, size, 900), stroke)
+        fill, full, _ = masks(text, font(HERO_DISPLAY, size), stroke)
         if full.shape[0] <= box_h and full.shape[1] * squeeze <= box_w:
             break
         size -= 1
@@ -340,14 +385,26 @@ def stat_sheet(src):
     h, w = src.shape[:2]
     cf = np.zeros((h * S, w * S), np.float32); cu = cf.copy()
     parts = []
+    # Match stat_digits() height (0.84 * 8 texels, stroke 3) and vertical centres (7*i + 4) so
+    # STRENGTH / SPEED / ARMOR / MAGIC align identically in height and vertical midpoint with their numbers.
+    box_h = round(8 * S * 0.84)
+    stroke = 3
+    box_w = 31 * S
     for i, word in enumerate(STAT_WORDS):
         r0, r1 = 7 * i, 7 * i + 8                                   # outline rows shared with the neighbours
-        ink = np.nonzero((src[r0 + 1:r1 - 1, :, 3] > 0).any(0))[0]
-        x0, x1 = int(ink.min()), int(ink.max()) + 1
         top, bottom = fill_ramp(src, r0 + 1, r1 - 1)
-        # right edge at most texel 35: the stat value the game draws beside the word starts about 2 texels later
-        y0, y1 = set_word(cf, cu, word, x0 * S, r0 * S, (min(x1, 35) - x0) * S, 8 * S, 4)
-        parts.append((y0 + 4, y1 - 4, top, bottom))
+        size = cap_size(HERO_DISPLAY, None, box_h - 2 * stroke)
+        while True:
+            fill, full, _ = masks(word, font(HERO_DISPLAY, size), stroke)
+            if full.shape[0] <= box_h and full.shape[1] * 0.88 <= box_w:
+                break
+            size -= 1
+        nw = min(full.shape[1], box_w)
+        fill = resize(fill, nw, box_h)
+        full = resize(full, nw, box_h)
+        y0 = r0 * S + (8 * S - box_h) // 2
+        paste(cf, cu, fill, full, S, y0)
+        parts.append((y0 + stroke, y0 + box_h - stroke, top, bottom))
     return ramp_rgba(cf, cu, parts)
 
 

@@ -49,9 +49,20 @@ void write_locked(){
     std::error_code ec;
     std::filesystem::create_directories(path.parent_path(),ec);
     const auto tmp=path.string()+".tmp";
-    {std::ofstream f(tmp,std::ios::binary|std::ios::trunc);f.write(text.data(),std::streamsize(text.size()));if(!f)return;}
+    bool written=false;
+    {std::ofstream f(tmp,std::ios::binary|std::ios::trunc);f.write(text.data(),std::streamsize(text.size()));f.flush();written=bool(f);}
+    if(!written){std::filesystem::remove(tmp,ec);return;}
     std::filesystem::rename(tmp,path,ec);
-    if(ec){std::filesystem::remove(path,ec);std::filesystem::rename(tmp,path,ec);}
+    if(ec){
+        // The target could not be replaced in place: move the old save aside (not delete it) so a failed second rename never loses it.
+        const auto bak=path.string()+".bak";
+        std::error_code e2;
+        std::filesystem::remove(bak,e2);
+        std::filesystem::rename(path,bak,e2);
+        std::filesystem::rename(tmp,path,ec);
+        if(ec){std::filesystem::rename(bak,path,e2);std::filesystem::remove(tmp,e2);}
+        else std::filesystem::remove(bak,e2);
+    }
 }
 Hero *find_locked(const std::string &name){
     for(auto &h:rows)if(h.name==name)return &h;

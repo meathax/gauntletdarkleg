@@ -429,12 +429,12 @@ DecodeResult Decoder::decode_impl(const uint32_t* w,size_t count,uint32_t addres
         break;
     }
     case 5: {
-        uint32_t address=w[at++];
-        if(address&3)return rejected("unaligned packet5 destination",needed);
-        if(address&0xfe000000u)return rejected("packet5 destination exceeds the verified 25-bit port",needed);
+        const uint32_t destination=w[at++];
+        if(destination&3)return rejected("unaligned packet5 destination",needed);
+        if(destination&0xfe000000u)return rejected("packet5 destination exceeds the verified 25-bit port",needed);
         auto n=bits(h,3,19);
-        if(uint64_t(address)+uint64_t(n)*4>0x2000000u)return rejected("packet5 write crosses the verified port bound",needed);
-        MemoryWrite m;m.space=MemorySpace(bits(h,30,2));m.address=address;
+        if(uint64_t(destination)+uint64_t(n)*4>0x2000000u)return rejected("packet5 write crosses the verified port bound",needed);
+        MemoryWrite m;m.space=MemorySpace(bits(h,30,2));m.address=destination;
         if(!header_only){m.words=std::move(spare_words);m.words.assign(w+at,w+at+n);}
         p->operations.emplace_back(std::move(m));break;
     }

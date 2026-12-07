@@ -151,8 +151,8 @@ void SceneDriver::evaluate_pair() {
     for (size_t k = 0; k < infos.size() && k < scratch_.objects.size(); ++k) {
         if (infos[k].kind != kObjOnlyA && infos[k].kind != kObjOnlyB) continue;
         const SceneObject& o = scratch_.objects[k];
-        const float x = o.model_view[9], y = o.model_view[10], z = o.model_view[11], r = o.radius, fx = z * tan_h, fy = z * v.tan_v;
-        if (z + r > v.near_z && (x + fx) * cos_h > -r && (fx - x) * cos_h > -r && (y + fy) * v.cos_v > -r && (fy - y) * v.cos_v > -r) ++stats_.one_sided_in_view;
+        const float x = o.model_view[9], y = o.model_view[10], z = o.model_view[11], rad = o.radius, fx = z * tan_h, fy = z * v.tan_v;
+        if (z + rad > v.near_z && (x + fx) * cos_h > -rad && (fx - x) * cos_h > -rad && (y + fy) * v.cos_v > -rad && (fy - y) * v.cos_v > -rad) ++stats_.one_sided_in_view;
     }
     for (const ObjectInterpInfo& i : infos) {
         if (i.kind < 6) ++stats_.object_kind[i.kind];

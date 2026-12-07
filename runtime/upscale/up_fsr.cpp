@@ -169,6 +169,7 @@ bool createSwapChain(IDXGIFactory* factory, ID3D12CommandQueue* queue, HWND hwnd
 
 bool createContext(ID3D12Device* device, uint32_t outW, uint32_t outH, uint32_t renderW, uint32_t renderH, DXGI_FORMAT backBufferFormat, std::string* error) {
     if (!loadFfx(error)) return false;
+    destroyContext();                  // a context left from an earlier swap chain would leak when the pointer is overwritten
     ffxCreateBackendDX12Desc backend{};
     backend.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_DX12;
     backend.device = device;

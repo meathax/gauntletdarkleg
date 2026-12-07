@@ -335,6 +335,8 @@ void PresenterPostStage::per_image_settings(const gdl::gpu::GpuImage& img, Outpu
             case CrtSource::HighRes: mode = img.height != bh ? SourceMode::ScanStructure : SourceMode::AsIs; break;
             case CrtSource::AsIs: mode = SourceMode::AsIs; break;
         }
+    } else if (cfg_.native_grid && (img.width > bw || img.height > bh)) {
+        mode = SourceMode::PointToBase;   // the arcade renderer started above 1x: show its own 512x384 grid
     }
     s.source_mode = mode;
     if (cfg_.look == Look::Clean) s.passthrough_filter = PassThroughFilter::SharpBilinear;

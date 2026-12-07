@@ -78,8 +78,8 @@ struct Prim {
     float size[2] = {};      // sprite: half width / height (world units); beam: half width at p[0] / p[1]
     float rgba[2][4] = {};   // sprite / tri: rgba[0]; beam: at p[0] / p[1]
     float rot = 0.0f;        // sprite: screen rotation (radians)
-    uint8_t tex = 0;         // 0 = soft glow disc, 1 = procedural cloud puff (cloud_texture)
-    uint8_t variant = 0;     // cloud puff 0..3 (quadrant of the cloud texture)
+    uint8_t tex = 0;         // 0 = soft glow disc, 1 = procedural cloud puff, 2 = GPU living mist, 3 = GPU living volumetric cloud
+    uint8_t variant = 0;     // cloud puff 0..3 (tex 1) or unique living-fx seed 0..255 (tex 2/3)
 };
 
 // Procedural cloud puffs (our own art, generated): 512 x 512, four 256 x 256 puffs, white with fBm detail in rgb
@@ -177,6 +177,14 @@ struct Ctx {
     void cloud(uint8_t layer, float x, float y, float z, float hw, float hh, float r, float g, float b, float a, float rot, uint32_t variant) {
         sprite(layer, x, y, z, hw, hh, r, g, b, a, rot);
         if (a > 0.003f) { fx.prims.back().tex = 1; fx.prims.back().variant = static_cast<uint8_t>(variant & 3u); }
+    }
+    void mist(uint8_t layer, float x, float y, float z, float hw, float hh, float r, float g, float b, float a, float rot, uint32_t seed) {
+        sprite(layer, x, y, z, hw, hh, r, g, b, a, rot);
+        if (a > 0.003f) { fx.prims.back().tex = 2; fx.prims.back().variant = static_cast<uint8_t>(seed & 255u); }
+    }
+    void vol_cloud(uint8_t layer, float x, float y, float z, float hw, float hh, float r, float g, float b, float a, float rot, uint32_t seed) {
+        sprite(layer, x, y, z, hw, hh, r, g, b, a, rot);
+        if (a > 0.003f) { fx.prims.back().tex = 3; fx.prims.back().variant = static_cast<uint8_t>(seed & 255u); }
     }
     void sprite_world(uint8_t layer, const float w[3], float hw, float hh, const float c[4]) {
         if (c[3] <= 0.003f) return;
@@ -499,17 +507,17 @@ inline void castle(Ctx& c) {
                     const float pw = (3.2f + rnd(sd, 30 + p) * 2.6f) * L.size, ph = pw * (0.50f + 0.22f * rnd(sd, 40 + p));
                     const float dk = 0.55f + 0.45f * rnd(sd, 50 + p);
                     const float rot = (rnd(sd, 60 + p) - 0.5f) * 0.5f + 0.02f * std::sin(t * 0.2f + p);
-                    const uint32_t var = static_cast<uint32_t>(rnd(sd, 70 + p) * 4.0f);
-                    c.cloud(kSkyAlpha, px, py, L.o + 0.12f * p, pw, ph, 0.030f * dk + 0.05f * near_moon, 0.045f * dk + 0.07f * near_moon,
-                            0.070f * dk + 0.10f * near_moon, L.alpha * edge * (1.0f - 0.75f * near_moon * near_moon) * face, rot, var);
+                    const uint32_t var = static_cast<uint32_t>(i * 7 + p * 19 + li * 53);
+                    c.vol_cloud(kSkyAlpha, px, py, L.o + 0.12f * p, pw, ph, 0.035f * dk + 0.055f * near_moon, 0.052f * dk + 0.075f * near_moon,
+                                0.082f * dk + 0.110f * near_moon, L.alpha * edge * (1.0f - 0.72f * near_moon * near_moon) * face, rot, var);
                     // silver rim on the moon side of the puffs nearest the moon (one per cluster)
-                    if (p == 0 && near_moon > 0.25f) {
+                    if (p == 0 && near_moon > 0.22f) {
                         const float dx = (moon[0] - px) / (dm + 1e-3f), dy = (moon[1] - py) / (dm + 1e-3f);
-                        c.cloud(kSkyAdd, px + dx * pw * 0.12f, py + dy * ph * 0.12f, L.o - 0.05f, pw * 0.96f, ph * 0.96f, 0.42f, 0.56f, 0.80f,
-                                0.26f * near_moon * edge * face, rot, var);
+                        c.vol_cloud(kSkyAdd, px + dx * pw * 0.12f, py + dy * ph * 0.12f, L.o - 0.05f, pw * 0.98f, ph * 0.98f, 0.46f, 0.60f, 0.86f,
+                                    0.30f * near_moon * edge * face, rot, var);
                     }
                     if (p == 0 && inner > 0.05f)
-                        c.cloud(kSkyAdd, px, py, L.o - 0.1f, pw * 1.3f, ph * 1.3f, 0.55f, 0.68f, 1.0f, 0.40f * std::min(inner, 1.2f) * edge * face, rot, var);
+                        c.vol_cloud(kSkyAdd, px, py, L.o - 0.1f, pw * 1.3f, ph * 1.3f, 0.55f, 0.68f, 1.0f, 0.42f * std::min(inner, 1.2f) * edge * face, rot, var);
                 }
             }
             ++li;
@@ -555,12 +563,12 @@ inline void castle(Ctx& c) {
         const float maria[][3] = {{-0.30f, 0.25f, 0.34f}, {0.22f, 0.32f, 0.26f}, {0.12f, -0.18f, 0.30f}, {-0.38f, -0.30f, 0.18f}, {0.45f, -0.05f, 0.14f}};
         for (const auto& m : maria)
             c.sprite(kSolidAlpha, moon[0] + m[0], moon[1] + m[1], moon[2] - 0.02f, m[2], m[2] * 0.85f, 0.42f, 0.48f, 0.58f, 0.55f * face);
-        // thin cloud wisps sliding across the moon face
+        // thin living cloud wisps sliding across the moon face
         for (int w = 0; w < 2; ++w) {
             const float u = std::fmod(t * 0.045f + w * 0.5f, 1.0f);
             const float wx = moon[0] - 4.0f + 8.0f * u, wy = moon[1] - 0.5f + 0.9f * w;
-            const float a = std::sin(pi * u) * 0.55f * face;
-            c.cloud(kSolidAlpha, wx, wy, moon[2] - 0.15f, 2.6f, 0.45f, 0.06f, 0.08f, 0.12f, a, 0.05f, 2u + w);
+            const float a = std::sin(pi * u) * 0.58f * face;
+            c.mist(kSolidAlpha, wx, wy, moon[2] - 0.15f, 2.8f, 0.55f, 0.08f, 0.11f, 0.17f, a, 0.05f, 20u + w * 13u);
         }
         // the keep backlit: a narrow cold glow hugging the keep and turret outlines
         c.sprite(kSkyAdd, src[0], src[1] + 1.2f, src[2], 4.5f, 3.2f, 0.25f, 0.38f, 0.70f, 0.22f * pulse * face);
@@ -615,18 +623,28 @@ inline void castle(Ctx& c) {
         c.sprite(kGlowAdd, bolt_x, 10.5f, 2.6f, 3.0f, 2.0f, 0.6f, 0.75f, 1.0f, 0.5f * a);
     }
 
-    // ---- moat mist: a thin cold layer lying ON the water only (no full-frame veil), and a dark band closing the seams
+    // ---- moat & courtyard living mist: swirling moonlit ground fog curling over the water and cliff base
     {
         const float lit = 1.0f + 0.9f * flash;
-        for (int i = 0; i < 14; ++i) {
+        for (int i = 0; i < 20; ++i) {
             const float span = 28.0f;
-            float x = -14.0f + std::fmod(rnd(7, i) * span + t * (0.18f + 0.10f * (i % 2)) * (i % 2 ? 1.0f : -0.7f) + span * 4.0f, span);
-            const float z = -14.0f + rnd(11, i) * 12.0f;
-            const float y = castle_water_y(x, z) + 0.15f + 0.12f * std::sin(t * 0.4f + i);
-            const float edge = smooth01(-14.0f, -10.0f, x) * (1.0f - smooth01(10.0f, 14.0f, x));
-            const float hw = 3.5f + rnd(13, i) * 3.0f, hh = 0.45f + rnd(17, i) * 0.35f;
-            const float breathe = 0.65f + 0.35f * std::sin(t * 0.23f + i * 1.3f);
-            c.cloud(kFogAlpha, x, y, z, hw, hh, 0.30f * lit, 0.40f * lit, 0.52f * lit, 0.30f * edge * breathe, 0.0f, static_cast<uint32_t>(i));
+            float x = -14.0f + std::fmod(rnd(7, i) * span + t * (0.14f + 0.08f * (i % 3)) * (i % 2 ? 1.0f : -0.7f) + span * 4.0f, span);
+            const float z = -13.5f + rnd(11, i) * 12.5f;
+            const float y = castle_water_y(x, z) + 0.25f + 0.22f * (i % 3) + 0.14f * std::sin(t * 0.35f + i);
+            const float edge = smooth01(-14.0f, -9.5f, x) * (1.0f - smooth01(9.5f, 14.0f, x));
+            const float hw = 3.8f + rnd(13, i) * 3.4f, hh = 0.72f + rnd(17, i) * 0.55f;
+            const float breathe = 0.70f + 0.30f * std::sin(t * 0.23f + i * 1.3f);
+            c.mist(kFogAlpha, x, y, z, hw, hh, 0.38f * lit, 0.50f * lit, 0.68f * lit, 0.42f * edge * breathe, 0.04f * std::sin(i * 1.7f), static_cast<uint32_t>(i * 11 + 3));
+        }
+        // higher curling valley wisps drifting slowly past the castle flanks
+        for (int i = 0; i < 8; ++i) {
+            const float side = (i & 1) ? 1.0f : -1.0f;
+            const float x = side * (4.2f + 5.5f * rnd(19, i)) + 0.9f * std::sin(t * 0.14f + i * 1.9f);
+            const float y = -3.4f + 2.2f * rnd(23, i) + 0.25f * std::sin(t * 0.26f + i);
+            const float z = -8.5f + rnd(29, i) * 7.5f;
+            const float breathe = 0.68f + 0.32f * std::sin(t * 0.19f + i * 2.1f);
+            c.mist(kFogAlpha, x, y, z, 3.6f + 2.2f * rnd(31, i), 1.05f + 0.55f * rnd(37, i), 0.32f * lit, 0.44f * lit, 0.64f * lit,
+                   0.28f * breathe * face, 0.08f * side, static_cast<uint32_t>(90 + i * 13));
         }
         for (int i = 0; i < 10; ++i) {
             const float x = -14.0f + 3.1f * i + 0.8f * std::sin(t * 0.2f + i);
@@ -961,9 +979,9 @@ inline void build(const gdl::scene::SceneFrame& f, const gdl::scene::ViewState& 
                         float wp[3], vp[3];
                         gdl::scene::mat_xform(w, &g->pos[i], wp);
                         gdl::scene::mat_xform(ob.model_view, &g->pos[i], vp);
-                        const float d[3] = {wp[0] - c.fr.o[0], wp[1] - c.fr.o[1], wp[2] - c.fr.o[2]};
-                        std::fprintf(stderr, "HUBL %.3f %.3f %.3f  %.3f %.3f %.3f\n", d[0] * c.fr.r[0] + d[2] * c.fr.r[2], d[1],
-                                     d[0] * c.fr.f[0] + d[2] * c.fr.f[2], vp[0], vp[1], vp[2]);
+                        const float dp[3] = {wp[0] - c.fr.o[0], wp[1] - c.fr.o[1], wp[2] - c.fr.o[2]};
+                        std::fprintf(stderr, "HUBL %.3f %.3f %.3f  %.3f %.3f %.3f\n", dp[0] * c.fr.r[0] + dp[2] * c.fr.r[2], dp[1],
+                                     dp[0] * c.fr.f[0] + dp[2] * c.fr.f[2], vp[0], vp[1], vp[2]);
                     }
                 }
             }

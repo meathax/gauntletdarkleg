@@ -71,6 +71,7 @@ void SceneLive::set_ram_snapshot(RamSnapshot mode) {
 
 bool SceneLive::know(uint64_t key) {
     const uint32_t mask = static_cast<uint32_t>(known_.size()) - 1;
+    if (known_count_ + 1 >= known_.size()) return false;   // table full: report "new" instead of probing forever (refers_to_new_data clears it next frame)
     uint32_t i = static_cast<uint32_t>((key * 0x9E3779B97F4A7C15ull) >> 40) & mask;
     for (;; i = (i + 1) & mask) {
         if (known_[i] == key) return true;

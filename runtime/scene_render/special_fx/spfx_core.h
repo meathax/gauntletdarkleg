@@ -130,7 +130,7 @@ private:
 
 class SpfxCore {
 public:
-    SpfxCore() { for (auto& row : fired_) for (float& t : row) t = -1e9f; }
+    SpfxCore() { reset_trigger_history(); }
     // Mapping of the debug environment: GDL_SPFX_LOG (1 per frame, 2 + every emitter), GDL_SPFX_LAYERS (enabled layer mask).
     void configure(uint8_t quality, bool flash, bool distortion) {
         quality_ = quality ? 1 : 0;
@@ -162,7 +162,7 @@ public:
     bool object_model_has_effects(uint32_t model) const { auto it = objects_.find(model); return it == objects_.end() || it->second.any; }
     bool model_has_effects(uint32_t model) const { auto it = models_.find(model); return it == models_.end() || it->second.any; }
     void flush() { memo_mc_[0] = memo_mc_[1] = nullptr; models_.clear(); unnamed_.clear(); objects_.clear(); unnamed_obj_.clear(); tracks_.clear(); flashes_.clear(); flash_once_.clear();
-                   virtuals_.clear(); for (HeroPrev& hp : prev_) hp.valid = false; }
+                   virtuals_.clear(); reset_trigger_history(); for (HeroPrev& hp : prev_) hp.valid = false; }
 
     // ---- frame
     void begin(const SpfxView& view, const SpfxHero heroes[4], uint64_t frame_no) {
@@ -179,7 +179,7 @@ public:
         float dt = 0.0f;
         if (last_time_ > -1e8f) {
             const float d = view.game_time - last_time_;
-            if (d < -0.5f || d > 2.0f) { tracks_.clear(); flashes_.clear(); flash_once_.clear(); virtuals_.clear(); for (HeroPrev& hp : prev_) hp.valid = false; }
+            if (d < -0.5f || d > 2.0f) { tracks_.clear(); flashes_.clear(); flash_once_.clear(); virtuals_.clear(); reset_trigger_history(); for (HeroPrev& hp : prev_) hp.valid = false; }
             else dt = std::clamp(d, 0.0f, 0.1f);
         }
         last_time_ = view.game_time;
@@ -982,8 +982,8 @@ private:
                 float d2 = 0.0f;
                 for (int c = 0; c < 3; ++c) { const float d = l.world_pos[c] - e.centre[c]; d2 += d * d; }
                 if (d2 > lim * lim) {
-                    const float k = d2 > 1e-12f ? lim / std::sqrt(d2) : 0.0f;
-                    for (int c = 0; c < 3; ++c) { l.world_pos[c] = e.centre[c] + (l.world_pos[c] - e.centre[c]) * k; l.view_pos[c] = e.view_centre[c] + (l.view_pos[c] - e.view_centre[c]) * k; }
+                    const float pull = d2 > 1e-12f ? lim / std::sqrt(d2) : 0.0f;
+                    for (int c = 0; c < 3; ++c) { l.world_pos[c] = e.centre[c] + (l.world_pos[c] - e.centre[c]) * pull; l.view_pos[c] = e.view_centre[c] + (l.view_pos[c] - e.view_centre[c]) * pull; }
                 }
             }
             // colour from the art: core and rim blended, normalised to a peak of 1 and kept at most 60 % saturated (a pure red rim
@@ -1274,6 +1274,9 @@ private:
             ++it;
         }
     }
+    // cooldown stamps and last frame's power-up art: they are game-time values, so a restart (game time jumps back) or a flush
+    // must forget them, or a rule stays on cooldown (negative elapsed time) until the clock passes its old firing time
+    void reset_trigger_history() { for (auto& row : fired_) for (float& t : row) t = -1e9f; pickups_.clear(); pickups_now_.clear(); }
     HeroPrev prev_[4];
     float item_pos_[3] = {};
     float fired_[EffectMap::kMaxTriggers][4] = {};

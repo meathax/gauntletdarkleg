@@ -82,11 +82,6 @@ void ring(ImDrawList *list, const ImRect &r, float rounding) {
                   rounding + w * 0.5f, w);
 }
 
-void panel(ImDrawList *list, const ImRect &r, float rounding, float alpha = 0.82f) {
-    list->AddRectFilled(r.Min, r.Max, IM_COL32(18, 13, 20, int(255 * alpha)), rounding);
-    list->AddRect(r.Min, r.Max, ui::fade(ui::palette().separator, 0.9f), rounding);
-}
-
 void text_at(ImDrawList *list, ImVec2 at, const std::string &value, ui::Font font, float size, ImU32 color,
              float limit = 0) {
     ui::push_font(font, size);
@@ -303,7 +298,8 @@ void MultiplayerScreen::save_prefs() const {
     if (path.empty()) return;
     std::error_code ec;
     std::filesystem::create_directories(path.parent_path(), ec);
-    const auto temp = path.string() + ".tmp";
+    auto temp = path;   // a path, not path.string(): the prefs folder may hold non-ANSI characters
+    temp += ".tmp";
     {
         std::ofstream out(temp, std::ios::binary | std::ios::trunc);
         if (!out) return;
@@ -313,6 +309,7 @@ void MultiplayerScreen::save_prefs() const {
         if (!out) return;
     }
     std::filesystem::rename(temp, path, ec);
+    if (ec) std::filesystem::remove(temp, ec);   // never leave the staging file behind
 }
 
 void MultiplayerScreen::remember_address(const std::string &address) {
@@ -1004,7 +1001,11 @@ void MultiplayerScreen::draw_lobby(float scale) {
             const ImVec2 inner[4] = {ac + ImVec2(0, -av * 0.92f), ac + ImVec2(av * 0.76f, 0), ac + ImVec2(0, av * 0.92f), ac + ImVec2(-av * 0.76f, 0)};
             list->AddPolyline(inner, 4, slot_color(s, 0.4f), std::max(1.0f, ui::px(1)), ImDrawFlags_Closed);
             const std::string name = m->name.empty() ? "Player" : m->name;
-            const std::string initial(1, char(std::toupper(static_cast<unsigned char>(name[0]))));
+            // The first character, whole: a multi-byte UTF-8 name must not be cut inside its first letter.
+            size_t initial_len = 1;
+            while (initial_len < name.size() && (static_cast<unsigned char>(name[initial_len]) & 0xC0) == 0x80) ++initial_len;
+            std::string initial = name.substr(0, initial_len);
+            if (initial_len == 1) initial[0] = char(std::toupper(static_cast<unsigned char>(initial[0])));
             const float ipx = std::round(av * 1.05f);
             const ImVec2 ie = lettering->CalcTextSizeA(ipx, FLT_MAX, 0, initial.c_str());
             L::title(list, "body", "cardline1:initial-" + m->id, ImVec2(ac.x - ie.x * 0.5f, ac.y - ie.y * 0.52f), initial.c_str(), ipx, IM_COL32(250, 238, 214, 255));

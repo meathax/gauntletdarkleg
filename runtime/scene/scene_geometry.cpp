@@ -458,10 +458,10 @@ void TextureSource::index_model(const GuestRam& s, uint32_t model) {
     if (!s.ok(base, 0x68)) return;
     const uint32_t count = s.u32(base + 0x64);
     const uint64_t start = 0x68 + uint64_t(s.u32(base + 0x60)) * 0x8c;
-    if (count > 65536) return;
+    if (count > 65536) { originals_[model]; return; }   // bad count / unreadable file: an empty entry marks the model as tried
     std::vector<uint8_t> records(count * 0x50);
     if (!records.empty() && files_->pread(model_dir(s, model) + "/objects.rom", start,
-            records.data(), records.size()) != records.size()) return;
+            records.data(), records.size()) != records.size()) { originals_[model]; return; }
     auto& originals = originals_[model];
     originals.reserve(count);
     for (uint32_t i = 0; i < count; ++i) {
@@ -562,7 +562,7 @@ uint32_t TextureSource::alias(const GuestRam& s, const TextureDesc& d) {
                 TextureDesc r;
                 if (!describe(s, (static_cast<uint32_t>(m) << 16) | i, r)) continue;
                 const uint64_t bpp = r.format >= 8 ? 2 : 1;
-                if (r.file_offset + r.width * r.height * bpp <= static_cast<uint64_t>(size))
+                if (r.file_offset + static_cast<uint64_t>(r.width) * r.height * bpp <= static_cast<uint64_t>(size))
                     alias_index_.emplace(std::make_tuple(r.tmem_address, r.tmu, r.format, r.width, r.height), r.id);
             }
         }

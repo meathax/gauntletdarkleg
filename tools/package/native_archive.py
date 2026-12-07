@@ -75,16 +75,25 @@ def archive(player, destination):
             }))
             subprocess.run(["codesign", "--force", "--sign", "-", contents.parent], check=True)
             subprocess.run(["codesign", "--verify", "--strict", contents.parent], check=True)
-        manifest = json.loads((ROOT / "recomplauncher.json").read_text(encoding="utf-8"))
-        for action in ("start", "prepare"):
-            manifest[action]["program"] = [program]
-        hidden = {"aspect", "renderer", "upscaling", "frame-generation", "vrr"}
-        manifest["settings"] = [s for s in manifest["settings"] if s["id"] not in hidden]
-        manifest["groups"] = [g for g in manifest["groups"] if g["id"] != "Graphics"]
-        manifest["config"][0]["new"]["vrr"] = "0"
-        manifest.pop("looks", None)
-        manifest.pop("system", None)
-        (stage / "recomplauncher.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+        def write_manifest(programs):
+            manifest = json.loads((ROOT / "recomplauncher.json").read_text(encoding="utf-8"))
+            for action in ("start", "prepare"):
+                manifest[action]["program"] = list(programs)
+            hidden = {"aspect", "renderer", "upscaling", "frame-generation", "crt-preset", "vrr", "hd-sound"}
+            manifest["settings"] = [s for s in manifest["settings"] if s["id"] not in hidden]
+            manifest["groups"] = [g for g in manifest["groups"] if g["id"] != "Graphics"]
+            manifest["config"][0]["new"]["renderer"] = "software"
+            manifest["config"][0]["new"]["widescreen"] = "0"
+            manifest["config"][0]["new"]["aspect_ratio"] = "4:3"
+            manifest["config"][0]["new"]["internal_scale"] = "1"
+            manifest["config"][0]["new"]["vrr"] = "0"
+            manifest["config"][0]["new"]["audio_sound_design"] = "original"
+            manifest.pop("looks", None)
+            manifest.pop("system", None)
+            (stage / "recomplauncher.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+
+        # macOS: name the .app bundle so both RecompLauncher and Quiver Launcher resolve Info.plist / Contents/MacOS.
+        write_manifest(["GauntletDL.app"] if mac else ["GauntletDL"])
         for source in (ROOT / "THIRD_PARTY_NOTICES.md", ROOT / "runtime/LICENSE.N64Recomp"):
             shutil.copy2(source, stage)
         if not mac:
@@ -103,6 +112,8 @@ def archive(player, destination):
             with tarfile.open(tarball, "w:gz") as package:
                 for path in sorted(stage.iterdir()):
                     package.add(path, arcname=path.name)
+            # AppImage: name the .AppImage so RecompLauncher runs AppRun (no warning) and Quiver rebinds any renamed AppImage.
+            write_manifest([base + ".AppImage", "GauntletDL"])
             image = work / (base + ".AppImage")
             cmd = [os.getenv("APPIMAGETOOL", "appimagetool")]
             if runtime := os.getenv("APPIMAGE_RUNTIME_FILE"):

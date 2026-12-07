@@ -123,7 +123,8 @@ bool post_settings(const Vars* list, gdl::post::StageSettings& s) {
     if (!(s.chain.paper_white_nits > 0)) s.chain.paper_white_nits = 200.0f;
     if (!(s.chain.peak_nits > 0)) s.chain.peak_nits = 1000.0f;
     s.chain.sdr_decode_gamma = var(list, "GDL_HDR_SDR_DECODE", "gamma22") == "srgb" ? 0.0f : 2.2f;
-    return s.look != gdl::post::Look::Off || s.chain.beam.enabled;
+    s.native_grid = var(list, "GDL_NATIVE_GRID", "0") == "1";   // F9 stock view (runtime/platform.cpp)
+    return s.look != gdl::post::Look::Off || s.chain.beam.enabled || s.native_grid;
 }
 std::string preset_dir() {
     if (const char* e = std::getenv("GDL_CRT_PRESET_DIR")) return e;

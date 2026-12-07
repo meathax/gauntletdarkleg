@@ -19,11 +19,22 @@
     FogSmoke fog_smoke;                                                                                    // smoke pass: puffs left by explosions and burning impacts
     std::unordered_map<uint32_t, std::vector<uint8_t>> fog_names;                                           // per model: FogSourceKind of each texture
     std::unordered_map<const Mesh*, std::vector<std::pair<uint8_t, std::array<float, 3>>>> fog_mesh_sources;  // per mesh: its source batches (object space)
-    void living_fog_forget() { fog_names.clear(); fog_mesh_sources.clear(); }                               // level change: texture ids are reused
+    std::vector<float> fog_scratch_floats;                                                                  // reusable scratch for ref_depth / scene_scale medians
+    std::unique_ptr<gdl::rt::Params> fog_ss_lights;                                                         // reusable dynamic-light gather buffer (non-RT path)
+    void living_fog_forget() { fog_names.clear(); fog_mesh_sources.clear(); fog_swamp_probe.clear(); }                               // level change: texture ids are reused
     int living_fog_level() const { return (living_fog_failed || opt.exact565) ? 0 : std::clamp(opt.living_fog, 0, 2); }
     // gameplay only: menus, the hub and the title keep their authored look
     // art pass: also the level-start frame (0x400B), which the lighting already draws as play: the fog switched on one frame late (a pop)
-    bool living_fog_frame(const SceneFrame& f) const { return living_fog_level() > 0 && opt.three_d && relight::lit_as_play(f.state.game_state); }
+    // front end (agent frontend-fog, 2026-12-04): the attract fly-over (0x8008, the camera flying over a real level behind the
+    // title) gets a slow ground mist and soft light shafts too, with its own gentle look (living_fog_front_look). Only when the
+    // living fog option is on; GDL_SCENE_FRONT_FOG=0 keeps the old authored look there (A/B).
+    static bool living_fog_front_state(uint32_t game_state) {
+        static const bool on = [] { const char* e = std::getenv("GDL_SCENE_FRONT_FOG"); return !(e && e[0] == '0'); }();
+        return on && game_state == 0x8008u;
+    }
+    bool living_fog_frame(const SceneFrame& f) const {
+        return living_fog_level() > 0 && opt.three_d && (relight::lit_as_play(f.state.game_state) || living_fog_front_state(f.state.game_state));
+    }
     // grid of the living fog: volumetric_lighting when it is set, else Low for standard and Medium for high
     int living_fog_tier() const {
         int t = std::max(std::clamp(opt.rt_volumetrics, 0, 3), living_fog_level() >= 2 ? 2 : 1);
@@ -105,11 +116,14 @@
                 }
                 if (n) { q.floor_y = sum / n; q.has_floor = true; }
             }
+        } else if (living_fog_front_state(st.game_state) && living_fog_frame(f) && q.realm < 0) {   // front end: the fly-over's level
+            const uint32_t realm = ram.u32(0x8021CE90u);
+            q.realm = realm <= 255 ? static_cast<int>(realm) : -1;
         }
         {   // reference depth: median view depth of the drawn objects
-            std::vector<float> zs;
-            for (const SceneObject& o : f.objects) { const float z = o.model_view[11]; if (z > 1.0f && z < 5000.0f) zs.push_back(z); }
-            if (!zs.empty()) { std::nth_element(zs.begin(), zs.begin() + zs.size() / 2, zs.end()); q.ref_depth = zs[zs.size() / 2]; }
+            fog_scratch_floats.clear();
+            for (const SceneObject& o : f.objects) { const float z = o.model_view[11]; if (z > 1.0f && z < 5000.0f) fog_scratch_floats.push_back(z); }
+            if (!fog_scratch_floats.empty()) { std::nth_element(fog_scratch_floats.begin(), fog_scratch_floats.begin() + fog_scratch_floats.size() / 2, fog_scratch_floats.end()); q.ref_depth = fog_scratch_floats[fog_scratch_floats.size() / 2]; }
         }
         q.time = st.game_time;
         q.viewp_prev[0] = pv.xscale; q.viewp_prev[1] = pv.yscale; q.viewp_prev[2] = pv.xcenter + wide_dx; q.viewp_prev[3] = pv.ycenter;
@@ -120,6 +134,46 @@
             for (int c = 0; c < 4; ++c) q.view_to_world[r * 4 + c] = inv[r][c];
             for (int c = 0; c < 3; ++c) q.cur_to_prev[r * 4 + c] = pr[r][0] * inv[0][c] + pr[r][1] * inv[1][c] + pr[r][2] * inv[2][c];
             q.cur_to_prev[r * 4 + 3] = pr[r][0] * inv[0][3] + pr[r][1] * inv[1][3] + pr[r][2] * inv[2][3] + pr[r][3];
+        }
+        // Volumetric sun / moon god rays (option god_rays = standard | high)
+        const int gr = opt.exact565 ? 0 : std::clamp(opt.god_rays, 0, 2);
+        q.god_rays = gr;
+        if (gr > 0 && (st.game_state == 0x400fu || st.game_state == 0x400bu || living_fog_front_state(st.game_state))) {
+            const SkyRealm art = sky_realm(q.realm);
+            const float ld[3] = {st.light_vec[0], st.light_vec[1], -st.light_vec[2]};
+            float sw[3];
+            for (int r = 0; r < 3; ++r) sw[r] = inv[r][0] * ld[0] + inv[r][1] * ld[1] + inv[r][2] * ld[2];
+            float n = std::sqrt(sw[0] * sw[0] + sw[1] * sw[1] + sw[2] * sw[2]);
+            if (n < 0.4f) { sw[0] = 0.45f; sw[1] = 0.72f; sw[2] = 0.52f; n = std::sqrt(sw[0] * sw[0] + sw[1] * sw[1] + sw[2] * sw[2]); }
+            for (float& x : sw) x /= n;
+            if (sw[1] < 0.0f) for (float& x : sw) x = -x;
+            const float deg = 3.14159265f / 180.0f;
+            const float hz = std::sqrt(sw[0] * sw[0] + sw[2] * sw[2]);
+            const float ax = hz > 1e-4f ? sw[0] / hz : 0.62f, az = hz > 1e-4f ? sw[2] / hz : 0.78f;
+            // Slightly slanted elevation (26..52 deg) so arches, pillars, trees and towers carve visible diagonal beams
+            const float elev = std::clamp(std::asin(std::clamp(sw[1], 0.0f, 1.0f)), std::max(art.elev_lo, 22.0f) * deg, std::min(art.elev_hi, 52.0f) * deg);
+            const float gw[3] = {ax * std::cos(elev), std::sin(elev), az * std::cos(elev)};
+            for (int r = 0; r < 3; ++r)
+                q.god_ray_dir[r] = v.view_matrix[r] * gw[0] + v.view_matrix[3 + r] * gw[1] + v.view_matrix[6 + r] * gw[2];
+            // Curated dark gothic fantasy shaft color & strength per realm
+            static const float kGrTable[13][4] = {
+                {0.88f, 0.90f, 0.94f, 0.35f}, // 0 test
+                {0.70f, 0.84f, 1.00f, 0.58f}, // 1 castle: cold silver-blue moonlight beams
+                {1.00f, 0.90f, 0.72f, 0.52f}, // 2 mountain: crisp highland dusk/sun shafts
+                {1.00f, 0.86f, 0.58f, 0.68f}, // 3 desert: golden temple sun shafts
+                {0.82f, 1.00f, 0.68f, 0.64f}, // 4 forest: dappled misty canopy shafts
+                {1.00f, 0.84f, 0.52f, 0.66f}, // 5 temple: warm cathedral amber beams
+                {1.00f, 0.42f, 0.18f, 0.40f}, // 6 hell: deep volcanic ember shafts
+                {0.72f, 0.84f, 1.00f, 0.62f}, // 7 town: gothic twilight moonlight
+                {1.00f, 0.66f, 0.42f, 0.54f}, // 8 battlefield: burning siege haze rays
+                {0.78f, 0.94f, 1.00f, 0.62f}, // 9 ice: glacial arctic shafts
+                {0.86f, 0.70f, 1.00f, 0.58f}, // 10 dream: eerie violet moonbeams
+                {1.00f, 0.94f, 0.78f, 0.72f}, // 11 sky: dramatic cloud-deck sunbeams
+                {0.80f, 0.86f, 1.00f, 0.20f}, // 12 secret
+            };
+            const float* row = kGrTable[(q.realm >= 0 && q.realm < 13) ? q.realm : 0];
+            q.god_ray_rgb[0] = row[0]; q.god_ray_rgb[1] = row[1]; q.god_ray_rgb[2] = row[2];
+            q.god_ray_strength = row[3];
         }
     }
 
@@ -172,6 +226,20 @@
         const size_t index = tid & 0xffff;
         return index < it->second.size() ? it->second[index] : uint8_t{0};
     }
+    // fog layer pass: the forest's swamp water mostly has no name; the renderer knows it by its texels (fluid_hash::is_water,
+    // the water list that includes the green swamp). World water whose mean colour is green is a swamp: a thick green mist
+    uint8_t fog_swamp_or_name_kind(const GuestRam& ram, uint32_t tid) {
+        if (const uint8_t kind = fog_name_kind(ram, tid)) return kind;
+        if (tid == kNoTexture) return 0;
+        auto [it, added] = fog_swamp_probe.try_emplace(tid, uint8_t{0});   // once per texture (flat polygons ask every frame)
+        if (added) {
+            const Tex t = texture(ram, tid);
+            const bool green = t.avg[1] > t.avg[0] * 1.10f && t.avg[1] > t.avg[2] * 1.05f;
+            if (t.valid && fluid_hash::is_water(t.content_hash) && green) it->second = static_cast<uint8_t>(FogSourceKind::Swamp);
+        }
+        return it->second;
+    }
+    std::unordered_map<uint32_t, uint8_t> fog_swamp_probe;
     // art pass 2: flame cards of the frame (world position, radius): lights that sit on one glow less in the fog (FogLook::glow_card)
     std::vector<std::array<float, 4>> fog_cards;
     void living_fog_card(FogSourceKind kind, const float pos[3], float radius) {
@@ -205,6 +273,16 @@
             for (int r = 0; r < 3; ++r)
                 w[r] = q.view_to_world[r * 4] * l.position_range[0] + q.view_to_world[r * 4 + 1] * l.position_range[1] +
                        q.view_to_world[r * 4 + 2] * l.position_range[2] + q.view_to_world[r * 4 + 3];
+            // Check heroes first (before fog_art_points) so carried weapon/hand glows and class-tinted hero_light never paint
+            // a neon green/blue/yellow circle onto the mist around the player's boots
+            if (f.heroes_valid) {
+                for (int p = 0; p < 4; ++p) {
+                    if (!f.heroes[p].present) continue;
+                    const float dx = w[0] - f.heroes[p].feet[0], dy = w[1] - f.heroes[p].feet[1], dz = w[2] - f.heroes[p].feet[2];
+                    if (dx * dx + dz * dz <= 12.25f && dy >= -2.5f && dy <= 9.5f) { l.direction_kind[0] = 0.05f; break; }
+                }
+            }
+            if (l.direction_kind[0] > 0.0f) continue;
             for (const auto& c : fog_cards) {
                 const float dx = w[0] - c[0], dy = w[1] - c[1], dz = w[2] - c[2], tol = std::max(0.7f * c[3], 1.5f);
                 if (dx * dx + dy * dy + dz * dz <= tol * tol) { l.direction_kind[0] = std::clamp(card_scale, 0.001f, 1.0f); break; }
@@ -217,10 +295,10 @@
             }
             if (l.direction_kind[0] > 0.0f) continue;
             // smoke pass (transparent-effects audit, dream-j1): a light that sits on a character, an enemy or a pickup (its clear
-            // zone) glows at 0.3: its glow in the air laid a beige veil over the booth's vendor and the dark round it
+            // zone) glows softly so it never lays a harsh veil over an NPC or vendor
             for (const auto& c : fog_clears) {
                 const float dx = w[0] - c[0], dy = w[1] - c[1], dz = w[2] - c[2], tol = std::max(c[3], 1.5f);
-                if (dx * dx + dy * dy + dz * dz <= tol * tol) { l.direction_kind[0] = 0.3f; break; }
+                if (dx * dx + dz * dz <= tol * tol && std::fabs(dy) <= 6.5f) { l.direction_kind[0] = 0.16f; break; }
             }
         }
     }
@@ -233,11 +311,10 @@
             const SceneObject& o = f.objects[index];
             const Mesh* mesh = geo.get(ram, o);
             if (!mesh || mesh->tris.empty()) continue;
-            // smoke pass: characters, enemies and pickups (any object of a model other than the level's world, model 9) keep
-            // the ground layer clear round them
-            if ((o.obj_id >> 16) != 9u && o.radius > 0.5f && o.radius < 3.5f && !o.in_alpha_subtree && !o.tex_override) {
+            // smoke pass: characters, enemies and pickups record light-dimming zones in fog_clears (living_fog_mark_cards),
+            // while only the heroes add stable, gentle ground-mist clear zones so enemy crowds never pop holes in the mist
+            if ((o.obj_id >> 16) != 9u && o.radius > 0.5f && o.radius < 3.5f && !o.in_alpha_subtree && !o.tex_override && !death_fx.is_death_node(o.node)) {
                 const float pos[3] = {o.world[9], o.world[10], o.world[11]};
-                list.add_clear(pos, std::clamp(o.radius * 1.3f, 1.2f, 3.5f));
                 if (fog_clears.size() < 128) fog_clears.push_back({pos[0], pos[1], pos[2], std::clamp(o.radius * 1.3f, 1.2f, 3.5f)});
             }
             if (o.tex_override)                                  // an animated card (a flame flipbook)
@@ -246,18 +323,53 @@
                     list.add(static_cast<FogSourceKind>(kind), pos, std::clamp(o.radius * 0.7f, 1.5f, 9.0f));
                     living_fog_card(static_cast<FogSourceKind>(kind), pos, o.radius);
                 }
+            // Green-barrel poison explosion (item BARPOI, object 0xA2 of /weapons): massive toxic living-fog burst + lingering green swamp mist!
+            if ((o.obj_id & 0xFFFFu) == kOozeObject && mesh->mesh_type == 9 && ooze_model(ram, *mesh)) {
+                const float pos[3] = {o.world[9], o.world[10], o.world[11]};
+                const float rad = std::clamp(o.radius, 5.5f, 12.0f);
+                list.add(FogSourceKind::AcidBurst, pos, rad);
+                list.add(FogSourceKind::Swamp, pos, rad * 1.15f);
+            }
             auto it = fog_mesh_sources.find(mesh);
             if (it == fog_mesh_sources.end()) {
                 std::vector<std::pair<uint8_t, std::array<float, 3>>> found;
                 for (const Batch& batch : gpu_mesh(ram, *mesh).batches)
-                    if (const uint8_t kind = fog_name_kind(ram, batch.tex)) found.push_back({kind, {batch.center[0], batch.center[1], batch.center[2]}});
+                    if (const uint8_t kind = fog_swamp_or_name_kind(ram, batch.tex)) {
+                        if (static_cast<FogSourceKind>(kind) != FogSourceKind::Swamp) { found.push_back({kind, {batch.center[0], batch.center[1], batch.center[2]}}); continue; }
+                        // fog layer pass: a marsh or a slime pool is one wide batch of the level's mesh; its centre can lie far from
+                        // where the heroes stand, so the swamp breathes from its surface instead: one source per 12-unit cell of it
+                        std::vector<std::array<int, 3>> cells;
+                        for (const MeshTri& tri : mesh->tris) {
+                            if (tri.tex != batch.tex || cells.size() >= 64) continue;
+                            float c[3] = {};
+                            bool ok = true;
+                            for (uint32_t vi : {tri.i0, tri.i1, tri.i2}) {
+                                if (static_cast<size_t>(vi) * 3 + 2 >= mesh->pos.size()) { ok = false; break; }
+                                for (int k = 0; k < 3; ++k) c[k] += mesh->pos[static_cast<size_t>(vi) * 3 + k] / 3.0f;
+                            }
+                            if (!ok) continue;
+                            const std::array<int, 3> cell = {static_cast<int>(std::floor(c[0] / 12.0f)), static_cast<int>(std::floor(c[1] / 12.0f)), static_cast<int>(std::floor(c[2] / 12.0f))};
+                            if (std::find(cells.begin(), cells.end(), cell) != cells.end()) continue;
+                            cells.push_back(cell);
+                            found.push_back({kind, {c[0], c[1], c[2]}});
+                        }
+                    }
                 it = fog_mesh_sources.emplace(mesh, std::move(found)).first;
             }
+            const bool weapons_pack = ooze_model(ram, *mesh);
+            const uint32_t obj_idx = o.obj_id & 0xFFFFu;
             for (const auto& src : it->second) {
                 float pos[3];
                 mat_xform(o.world, src.second.data(), pos);
-                list.add(static_cast<FogSourceKind>(src.first), pos, std::clamp(o.radius * 0.7f, 1.5f, 9.0f));
-                living_fog_card(static_cast<FogSourceKind>(src.first), pos, std::min(o.radius, 6.0f));
+                auto kind = static_cast<FogSourceKind>(src.first);
+                if (weapons_pack) {
+                    if (obj_idx == 0x51u && kind == FogSourceKind::Burst) kind = FogSourceKind::BigBurst;
+                    else if ((obj_idx == 0x58u || obj_idx == 0x9Eu || obj_idx == 0x00u) && kind == FogSourceKind::BigBurst) kind = FogSourceKind::Fire;
+                    else if (obj_idx == 0x9Cu && kind == FogSourceKind::AcidBurst) kind = FogSourceKind::Acid;
+                }
+                const bool swamp = kind == FogSourceKind::Swamp;
+                list.add(kind, pos, swamp ? 8.0f : std::clamp(o.radius * 0.7f, 1.5f, 9.0f));
+                if (!swamp) living_fog_card(kind, pos, std::min(o.radius, 6.0f));
             }
         }
         // flames and steam drawn as sprites, flat polygons or particle systems
@@ -269,21 +381,71 @@
             }
         for (const auto& poly : f.polys) {
             if (poly.hidden || poly.count < 3 || poly.first_vertex > f.poly_vertices.size() || size_t(poly.count) > f.poly_vertices.size() - poly.first_vertex) continue;
-            const uint8_t kind = fog_name_kind(ram, poly.tex);
+            const uint8_t kind = fog_swamp_or_name_kind(ram, poly.tex);
             if (!kind) continue;
             float centre[3] = {};
             for (int i = 0; i < poly.count; ++i) for (int k = 0; k < 3; ++k) centre[k] += f.poly_vertices[poly.first_vertex + i].pos[k] / poly.count;
-            list.add(static_cast<FogSourceKind>(kind), centre, 2.5f);
+            list.add(static_cast<FogSourceKind>(kind), centre, static_cast<FogSourceKind>(kind) == FogSourceKind::Swamp ? 8.0f : 2.5f);
         }
         for (const auto& system : f.psys) {
             if (system.evaluator == 255 || !system.particle_count || system.first_particle >= f.particles.size()) continue;
             const uint8_t kind = fog_name_kind(ram, record_tid(ram, system.texture_record, f.state.model_count));
             if (kind) list.add(static_cast<FogSourceKind>(kind), f.particles[system.first_particle].pos, 2.5f);
         }
+        if (f.heroes_valid) {
+            for (int p = 0; p < 4; ++p)
+                if (f.heroes[p].present && std::isfinite(f.heroes[p].feet[1]) && !teleport_fx.is_hero_teleporting(p))
+                    list.add_clear(f.heroes[p].feet, 1.85f);
+        }
         for (const auto& gen : f.gore.generators) list.add(FogSourceKind::Grave, gen.position, std::clamp(gen.radius * 1.6f, 1.5f, 5.0f));   // what creatures crawl out of
+        // Active hero teleporters & level-exit portals: seamless volumetric Living Fog mist + arcane vapor puff
+        // (Avoids kSmokeSwirl's hard ring boundary; the dynamic arcane portal light illuminates this living fog)
+        for (const TeleportSite& ts : teleport_fx.sites()) {
+            const float r_scale = ts.kind == TeleportKind::LevelExit ? 1.40f
+                                : ts.kind == TeleportKind::PreCharge ? (0.75f + 0.35f * ts.phase)
+                                : (1.05f + 0.30f * ts.intensity);
+            list.add(FogSourceKind::Water, ts.pos, std::clamp(ts.radius * r_scale, 2.0f, 4.5f));
+            if (ts.transit || (ts.onset && (ts.kind == TeleportKind::Departure || ts.kind == TeleportKind::LevelExit)))
+                list.add(FogSourceKind::Cold, ts.pos, ts.radius * 1.55f);
+        }
+        // Death character: active swirling pitch-black volumetric shroud + long-lingering black smoke trail clouds
+        FogDeathInput death_in[8];
+        uint32_t death_n = 0;
+        for (const DeathActor& d : death_fx.actors()) {
+            list.add(FogSourceKind::DeathShroud, d.feet, d.radius * (d.sleeping ? 0.85f : 1.15f));
+            if (death_n < 8u && (!d.sleeping || d.dying_onset)) {
+                FogDeathInput& di = death_in[death_n++];
+                di.key = d.key;
+                for (int k = 0; k < 3; ++k) di.pos[k] = d.feet[k];
+                di.radius = d.radius;
+                di.speed = d.speed;
+                di.intensity = d.intensity;
+                di.dying_onset = d.dying_onset;
+            }
+        }
         list.finish(focus, strength, fp);
+        fog_smoke.update_death(fp.time, fp.dt, fog_cut, fp.look.wind_speed, death_in, death_n);
+        fog_smoke.update_blood_mist(fp.time, fp.dt, fog_cut, fp.look.wind_speed, f.gore.bursts, opt.gore_level != 0);
         // smoke pass: puffs of smoke from the explosions drawn this frame and the fire-coloured flares of the lights
         fog_smoke.update(fp.time, fp.dt, fog_cut, fp.wind, fp.look.wind_speed, fp.look.plume, list.bursts(), fog_lights.flares(), fp);
+    }
+    // front-end look over the realm's own (attract fly-over behind the title): the camera flies high over a whole level, so the
+    // ground layer is taller and lies everywhere (no heroes' floor to keep clear), the air carries a little more of the key
+    // light (soft shafts where the depth / ray-traced scene shadows it) with aerial depth, the wind is slow, and the caps stay
+    // low: the menu text lies over this picture
+    static void living_fog_front_look(gdl::rt::FogLook& l) {
+        // (judged on the temple, Underworld and province fly-overs at RT High + living fog high: a 3x taller, denser layer read as
+        // a flat milky veil over the whole level. Air x2.4 lifted the temple's mean luma by
+        // 30 levels against 18 for the in-game look: the menu text lies on this picture, so the air stays near the in-game level)
+        // (the ground layer keeps the realm's height: x1.5 cost +0.07 ms in the apply pass's ground march at 1440p over the
+        // Underworld fly-over, 0.54 ms against 0.45 for the in-game look; menu frames must not cost more than play)
+        const float prev_cap = std::max(l.ground_cap, 0.05f);
+        l.ground_cap = std::min(l.ground_cap, 0.32f);
+        l.ground *= (l.ground_cap / prev_cap) * 0.88f;
+        l.cover = std::min(std::max(l.cover, 0.54f), 0.62f);
+        l.day_near = 1.0f; l.graze = std::max(l.graze, 0.5f);
+        l.air *= 1.18f; l.air_height *= 1.8f; l.air_max = std::min(l.air_max, 0.16f); l.haze = std::max(l.haze, 0.42f);
+        l.wind_speed *= 0.5f; l.plume *= 0.65f; l.dark_floor *= 0.6f;
     }
     void living_fog_run(gdl::rt::VolumeParams& q, const GuestRam& ram, const SceneFrame& f, const SceneFrame* prev, const ViewState& v,
                         const gdl::rt::VolumeScene* scene, ID3D12Resource* picture, uint32_t samples) {
@@ -292,7 +454,7 @@
         gdl::rt::FogParams fp;
         fp.level = living_fog_level();
         fp.mood_light = relight_values.fog;       // 1 under the arcade mood; dark: 0.35..0.85 by realm (scene_relight.h)
-        fp.debug = (opt.rt_debug >= 20 && opt.rt_debug <= 25) ? opt.rt_debug : debug_env;
+        fp.debug = (opt.rt_debug >= 20 && opt.rt_debug <= 26) ? opt.rt_debug : debug_env;
         {   // diagnostic launch switch (tools only, art pass 2): GDL_SCENE_FOG_ABLATE=bits switches single terms of the fog off (rt_volume.h FogParams::ablate)
             static const int ablate = std::getenv("GDL_SCENE_FOG_ABLATE") ? std::atoi(std::getenv("GDL_SCENE_FOG_ABLATE")) : 0;
             fp.ablate = ablate;
@@ -301,6 +463,8 @@
         {   // per-realm look, then per level (art pass): the level id 0x8021CBE8 = realm << 8 | level, during gameplay
             const uint32_t id = ram.u32(0x8021CBE8u);
             fp.look = gdl::rt::fog_look(q.realm, (q.realm >= 0 && (id >> 8) == static_cast<uint32_t>(q.realm)) ? static_cast<int>(id & 255u) : -1);
+            static const bool front_realm_only = [] { const char* e = std::getenv("GDL_SCENE_FRONT_FOG"); return e && e[0] == '2'; }();   // tools: 2 = the realm's in-game look
+            if (living_fog_front_state(f.state.game_state) && !front_realm_only) living_fog_front_look(fp.look);
         }
         {   // diagnostic launch switch for the art pass, read once: GDL_SCENE_FOG_TUNE=ground,height,cap,wisp,air,ambient (factors, 1 = as authored)
             // art pass 2 adds glow_core,glow_gain,glow_hole,pale_dark,glow_air,glow_ground,glow_rel (factors)
@@ -316,7 +480,8 @@
             fp.look.glow_core *= tune[6]; fp.look.glow_gain *= tune[7]; fp.look.glow_hole *= tune[8]; fp.look.pale_dark *= tune[9];
             fp.look.glow_air *= tune[10]; fp.look.glow_ground *= tune[11];
         }
-        if (const char* e = std::getenv("GDL_SCENE_FOG_SET")) {   // diagnostic launch switch (tools only, art pass 3): name=value,... sets look values
+        static const char* const fog_set_env = std::getenv("GDL_SCENE_FOG_SET");
+        if (const char* e = fog_set_env) {   // diagnostic launch switch (tools only, art pass 3): name=value,... sets look values
             gdl::rt::FogLook& l = fp.look;
             const std::pair<const char*, float*> keys[] = {
                 {"day_pale", &l.day_pale}, {"day_near", &l.day_near}, {"haze", &l.haze}, {"air_floor", &l.air_floor}, {"air_cap", &l.air_cap},
@@ -324,7 +489,8 @@
                 {"cloud_upper", &l.cloud_upper}, {"cloud_cover", &l.cloud_cover}, {"cloud_size", &l.cloud_size}, {"ambient", &l.ambient}, {"pale_dark", &l.pale_dark}, {"air", &l.air},
                 {"air_pale", &l.air_pale}, {"air_max", &l.air_max}, {"air_height", &l.air_height}, {"air_contrast", &l.air_contrast},
                 {"cover", &l.cover}, {"ground", &l.ground}, {"cap", &l.ground_cap}, {"height", &l.ground_height}, {"wisp", &l.wisp},
-                {"wind", &l.wind_speed}, {"graze", &l.graze}, {"pool_raise", &l.pool_raise}, {"glow_nort", &l.glow_nort}, {"cloud_far", &l.cloud_far}, {"plume", &l.plume}};
+                {"wind", &l.wind_speed}, {"graze", &l.graze}, {"pool_raise", &l.pool_raise}, {"glow_nort", &l.glow_nort}, {"cloud_far", &l.cloud_far}, {"plume", &l.plume}, {"swamp", &l.swamp}, {"dark_floor", &l.dark_floor},
+                {"rise", &l.rise}, {"even", &l.even}, {"shelter", &l.shelter}, {"stir", &l.stir}};
             for (const char* p = e; *p;) {
                 const char* eq = std::strchr(p, '=');
                 if (!eq) break;
@@ -352,26 +518,73 @@
         fp.dt = prev ? std::clamp(t - prev->state.game_time, 0.0f, 0.1f) : 0.0f;
         SceneWind& wind = scene_wind();                          // the shared wind: this realm's
         wind.dir[0] = std::cos(fp.look.wind_angle); wind.dir[1] = std::sin(fp.look.wind_angle); wind.speed = fp.look.wind_speed;
+        scene_wind_gust_live().store(scene_wind_gust(t, q.view_to_world[3], q.view_to_world[11]), std::memory_order_relaxed);
+        scene_wind_speed_live().store(wind.speed, std::memory_order_relaxed);
         fp.wind[0] = wind.dir[0]; fp.wind[1] = wind.dir[1];
         fp.wind_travel = fog_wind_travel(t, wind.speed);
         fog_gather_actors(f, prev, fp.dt, q.floor_y, q.has_floor, fp);
+        // Moving Death characters part a soft, gentle path through the ground mist
+        for (const DeathActor& d : death_fx.actors()) {
+            if (d.speed < 1.2f || fp.actor_count >= 8u) continue;
+            bool dup = false;
+            for (uint32_t i = 0; i < fp.actor_count && !dup; ++i) {
+                const float dx = fp.actors[i].pos[0] - d.feet[0], dz = fp.actors[i].pos[2] - d.feet[2];
+                dup = dx * dx + dz * dz < 4.0f;
+            }
+            if (dup) continue;
+            gdl::rt::FogActor a;
+            const float v_cap = std::min(1.0f, 6.5f / d.speed);
+            for (int k = 0; k < 3; ++k) { a.pos[k] = d.feet[k]; a.vel[k] = d.vel[k] * v_cap; }
+            a.radius = std::clamp(d.radius * 0.75f, 1.0f, 1.9f);
+            a.strength = 0.45f;
+            fp.actors[fp.actor_count++] = a;
+        }
         {   // diagnostic launch switch (tools only): GDL_SCENE_FOG_WAKE=factor scales the wake of the actors (0 = none), for A/B shots
             static const float wake = std::getenv("GDL_SCENE_FOG_WAKE") ? static_cast<float>(std::atof(std::getenv("GDL_SCENE_FOG_WAKE"))) : 1.0f;
             if (wake != 1.0f) for (uint32_t i = 0; i < fp.actor_count; ++i) fp.actors[i].strength *= wake;
         }
         fog_gather_blasts(f, t, fp);
+        // Active teleport vortices ripple the surrounding Living Fog outward / inward
+        for (const TeleportSite& ts : teleport_fx.sites()) {
+            if (fp.blast_count >= 4u) break;
+            if (ts.kind == TeleportKind::PreCharge) continue;
+            gdl::rt::FogBlast b;
+            for (int k = 0; k < 3; ++k) b.pos[k] = ts.pos[k];
+            b.radius = std::clamp(ts.radius * (ts.kind == TeleportKind::LevelExit ? 3.2f : 2.6f), 2.5f, 9.5f);
+            b.strength = std::clamp(0.42f * ts.intensity, 0.08f, 0.58f);
+            b.age = ts.kind == TeleportKind::Arrival ? (0.15f + 0.65f * ts.phase)
+                  : ts.kind == TeleportKind::Departure ? (0.65f - 0.50f * ts.phase)
+                  : std::clamp(0.20f + 0.72f * ts.phase, 0.05f, 0.92f);
+            fp.blasts[fp.blast_count++] = b;
+        }
         fog_lights.update(q, t, fp.dt, !q.history_valid || !prev, fp);
         fog_cut = !q.history_valid || !prev;                     // smoke pass
         const float ref = std::clamp(q.ref_depth > 0.0f ? q.ref_depth : q.scene_scale * 20.0f, 30.0f, 800.0f);
         {   // art pass 3: the focus depth the daylight looks grade against (clear floor before it, haze beyond), smoothed over about
-            // half a second: the median object depth jumps as objects come and go; a cut starts afresh
-            const float k = (q.history_valid && fog_focus > 0.0f) ? 1.0f - std::exp(-fp.dt / 0.5f) : 1.0f;
+            // 1.2 s so median-object-depth jitter never shifts froxel slices, air density, far fade or map cell scale as the camera moves
+            const float k = (q.history_valid && fog_focus > 0.0f) ? 1.0f - std::exp(-fp.dt / 1.2f) : 1.0f;
             fog_focus += (ref - fog_focus) * k;
             fp.focus = fog_focus;
+            q.ref_depth = fog_focus;
         }
-        const float focus[3] = {q.view_to_world[2] * ref + q.view_to_world[3], q.view_to_world[6] * ref + q.view_to_world[7], q.view_to_world[10] * ref + q.view_to_world[11]};
+        const float focus[3] = {q.view_to_world[2] * fog_focus + q.view_to_world[3], q.view_to_world[6] * fog_focus + q.view_to_world[7], q.view_to_world[10] * fog_focus + q.view_to_world[11]};
         living_fog_sources(ram, f, focus, fp.look.source, fp);
+        if (cur_lightning > 0.02f && cur_lightning > fp.flash_rgb[3]) {
+            // Dynamic weather distant storm lightning illuminates Living Fog & high storm clouds
+            fp.flash[0] = focus[0] + fp.wind[0] * 18.0f;
+            fp.flash[1] = (q.has_floor ? q.floor_y : focus[1]) + 28.0f;
+            fp.flash[2] = focus[2] + fp.wind[1] * 18.0f;
+            fp.flash[3] = std::max(ref * 1.8f, 90.0f);
+            fp.flash_rgb[0] = 0.72f; fp.flash_rgb[1] = 0.84f; fp.flash_rgb[2] = 1.00f;
+            fp.flash_rgb[3] = cur_lightning * 0.85f;
+        }
         living_fog_mark_cards(ram, f, q, fp.look.glow_card, fp.look.glow_art);   // art pass 2: flames and glowing art glow less in the fog
+        fp.water_count = std::min(wa_box_n, 8u);
+        for (unsigned k = 0; k < fp.water_count; ++k) {
+            fp.water_box[k][0] = wa_boxes[k].lo[0]; fp.water_box[k][1] = wa_boxes[k].lo[2];
+            fp.water_box[k][2] = wa_boxes[k].hi[0]; fp.water_box[k][3] = wa_boxes[k].hi[2];
+            fp.water_top[k >> 2][k & 3] = wa_boxes[k].hi[1];
+        }
         fp.colour = picture; fp.samples = samples;
         try {
             rtvol->execute_fog(cmd.get(), q, fp, scene, queue.get());
@@ -406,19 +619,20 @@
         for (int k = 0; k < 4; ++k) q.shade[k] = f.state.shade[k];
         for (int r = 0; r < 3; ++r) for (int c = 0; c < 3; ++c) q.view_rot[r * 3 + c] = v.view_matrix[c * 3 + r];
         for (int k = 0; k < 3; ++k) q.cam_y_world[k] = v.cam_matrix[3 + k];
-        std::vector<float> radii;
-        for (const SceneObject& o : f.objects) if (o.radius > 0.0f && o.radius < 1e5f) radii.push_back(o.radius);
-        if (!radii.empty()) {
-            std::nth_element(radii.begin(), radii.begin() + radii.size() / 2, radii.end());
-            q.scene_scale = radii[radii.size() / 2];
+        fog_scratch_floats.clear();
+        for (const SceneObject& o : f.objects) if (o.radius > 0.0f && o.radius < 1e5f) fog_scratch_floats.push_back(o.radius);
+        if (!fog_scratch_floats.empty()) {
+            std::nth_element(fog_scratch_floats.begin(), fog_scratch_floats.begin() + fog_scratch_floats.size() / 2, fog_scratch_floats.end());
+            q.scene_scale = fog_scratch_floats[fog_scratch_floats.size() / 2];
         }
         {   // the dynamic lights of the frame, as the ray-traced lighting gathers them (its High budget)
-            auto lights = std::make_unique<gdl::rt::Params>();
-            lights->level = gdl::rt::kHigh;
-            lights->scene_scale = q.scene_scale;
-            gather_dynamic_lights(ram, f, v, *lights);
-            q.light_count = std::min<uint32_t>(lights->light_count, 24);
-            for (uint32_t i = 0; i < q.light_count; ++i) q.lights[i] = lights->lights[i];
+            if (!fog_ss_lights) fog_ss_lights = std::make_unique<gdl::rt::Params>();
+            *fog_ss_lights = {};
+            fog_ss_lights->level = gdl::rt::kHigh;
+            fog_ss_lights->scene_scale = q.scene_scale;
+            gather_dynamic_lights(ram, f, v, *fog_ss_lights);
+            q.light_count = std::min<uint32_t>(fog_ss_lights->light_count, 24);
+            for (uint32_t i = 0; i < q.light_count; ++i) q.lights[i] = fog_ss_lights->lights[i];
         }
         q.history_valid = prev != nullptr;
         q.srv_depth = kSrvDepth;
@@ -467,7 +681,8 @@
         for (int r = 0; r < 3; ++r) for (int c = 0; c < 3; ++c) q.view_rot[r * 3 + c] = v.view_matrix[c * 3 + r];
         for (int k = 0; k < 3; ++k) q.cam_y_world[k] = v.cam_matrix[3 + k];
         // scene scale: the median object radius of the frame (as the ray-traced lighting)
-        std::vector<float> radii;
+        std::vector<float>& radii = fog_scratch_floats;      // member scratch, capacity kept across frames
+        radii.clear();
         for (const SceneObject& o : f.objects) if (o.radius > 0.0f && o.radius < 1e5f) radii.push_back(o.radius);
         if (!radii.empty()) {
             std::nth_element(radii.begin(), radii.begin() + radii.size() / 2, radii.end());

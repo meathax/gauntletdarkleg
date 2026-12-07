@@ -92,7 +92,8 @@ std::vector<uint8_t> read_verified_file(const fs::path& path, uint64_t expected_
     std::ifstream input(path, std::ios::binary);
     std::vector<uint8_t> bytes(static_cast<size_t>(expected_bytes));
     if (!bytes.empty()) input.read(reinterpret_cast<char*>(bytes.data()), std::streamsize(bytes.size()));
-    if (!input || (bytes.empty() && !input.eof()))
+    // A 0-byte entry is a valid empty file: nothing is read, so the stream is never at EOF.
+    if (!input)
         throw invalid("entry cannot be read");
     gdl::import::Sha256 hash;
     hash.update(bytes.data(), bytes.size());

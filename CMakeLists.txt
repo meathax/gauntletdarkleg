@@ -315,14 +315,16 @@ if(GDL_ENABLE_SDL)
       COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/embed_files.py" "${GDL_MENU_FONTS_CPP}"
         "gdl_font_body=${CMAKE_CURRENT_SOURCE_DIR}/third_party/fonts/alegreya/Alegreya-Variable.ttf"
         "gdl_font_label=${CMAKE_CURRENT_SOURCE_DIR}/third_party/fonts/cinzel/Cinzel-Variable.ttf"
-        "gdl_font_gothic=${CMAKE_CURRENT_SOURCE_DIR}/third_party/fonts/grenze_gotisch/GrenzeGotisch-Variable.ttf"
+        "gdl_font_gothic=${CMAKE_CURRENT_SOURCE_DIR}/third_party/fonts/grenze_gotisch/GrenzeGotisch-Bold.ttf"
         "gdl_font_title=${CMAKE_CURRENT_SOURCE_DIR}/third_party/fonts/new_rocker/NewRocker-Regular.ttf"
+        "gdl_achievement_emblems=${CMAKE_CURRENT_SOURCE_DIR}/assets/achievement_emblems/menu.rgba"
       DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tools/embed_files.py"
         "${CMAKE_CURRENT_SOURCE_DIR}/third_party/fonts/alegreya/Alegreya-Variable.ttf"
         "${CMAKE_CURRENT_SOURCE_DIR}/third_party/fonts/cinzel/Cinzel-Variable.ttf"
         "${CMAKE_CURRENT_SOURCE_DIR}/third_party/fonts/grenze_gotisch/GrenzeGotisch-Variable.ttf"
         "${CMAKE_CURRENT_SOURCE_DIR}/third_party/fonts/new_rocker/NewRocker-Regular.ttf"
-      COMMENT "Embedding the PC menu fonts"
+        "${CMAKE_CURRENT_SOURCE_DIR}/assets/achievement_emblems/menu.rgba"
+      COMMENT "Embedding the PC menu fonts and achievement emblems"
       VERBATIM)
     add_library(gdl_pc_menu STATIC runtime/pc_menu.cpp runtime/ui/option_previews.cpp runtime/gpu/scene_preview_capture.cpp runtime/quality_detect.cpp runtime/settings_profiles.cpp runtime/front_end.cpp runtime/menu_theme.cpp runtime/fsys.cpp runtime/ui/multiplayer_screen.cpp runtime/ui/health_hint.cpp "${GDL_COMMON_UI_VENDOR}/ui.cpp" "${GDL_MENU_FONTS_CPP}")
     add_dependencies(gdl_pc_menu gdl_pc_ui_verify)
@@ -894,8 +896,9 @@ if(GDL_BUILD_TESTS)
     target_link_libraries(gdl_pc_ui_widget_tests PRIVATE gdl_pc_menu)
     add_test(NAME pc_ui_widgets COMMAND gdl_pc_ui_widget_tests)
     # Headless pictures of the menu (no test; docs/pc_settings_menu.md).
-    add_executable(gdl_pc_menu_capture EXCLUDE_FROM_ALL tests/pc_menu_capture.cpp runtime/ui/achievements_screen.cpp)
-    target_link_libraries(gdl_pc_menu_capture PRIVATE gdl_pc_menu gdl_achievements)
+    add_executable(gdl_pc_menu_capture EXCLUDE_FROM_ALL tests/pc_menu_capture.cpp runtime/ui/achievements_screen.cpp
+                   runtime/ui/hall_of_heroes_screen.cpp runtime/hero_roster.cpp runtime/code_char_art.cpp)
+    target_link_libraries(gdl_pc_menu_capture PRIVATE gdl_pc_menu gdl_achievements gdl_save_profile $<$<TARGET_EXISTS:gdl_texture_webp>:gdl_texture_webp>)
     add_executable(gdl_pc_menu_layout_tests tests/pc_menu_layout_tests.cpp)
     target_link_libraries(gdl_pc_menu_layout_tests PRIVATE gdl_pc_menu)
     add_test(NAME pc_menu_layout COMMAND gdl_pc_menu_layout_tests)

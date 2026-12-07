@@ -39,7 +39,7 @@
 
 namespace gdl::scene_render::relight {
 
-enum : int { kArcade = 0, kMoody = 1, kDark = 2 };
+enum : int { kArcade = 0, kEnhanced = 1 };
 inline constexpr int kForwardLights = 8;      // unshadowed effect lights in the pixel shader (frames without ray tracing)
 inline constexpr float kSpecularGain = 2.0f;  // rt_specular = on
 // [expofix] Frames lit as gameplay: play (0x400F) and the level start (0x400B), the one capture between the load and play
@@ -59,12 +59,11 @@ inline bool keeps_level(unsigned rtclass, unsigned material_class, float emissio
     return big_radius > 0.0f && radius > big_radius;
 }
 
-// "arcade" | "off" | "0" -> 0, "moody" | "1" -> 1, "dark" | "2" -> 2; anything else (or unset) -> arcade
+// "arcade" | "off" | "0" -> 0, "enhanced" | "moody" | "dark" | "1" | "2" -> 1; anything else (or unset) -> arcade
 inline int parse_mood(const char* v) {
     if (!v || !*v) return kArcade;
     const std::string s(v);
-    if (s == "moody" || s == "1") return kMoody;
-    if (s == "dark" || s == "2") return kDark;
+    if (s == "enhanced" || s == "moody" || s == "dark" || s == "1" || s == "2") return kEnhanced;
     return kArcade;
 }
 
@@ -182,50 +181,89 @@ inline const Level* find_level(unsigned id) {
 struct Art { float darkness; };
 inline constexpr Art kArt[kRealms] = {
     {0.50f},   // test
-    {0.80f},   // castle: halls, dungeons, courtyards at dusk
-    {0.55f},   // mountain: caves and cliffs
-    {0.10f},   // desert: sun
-    {0.65f},   // forest: under the canopy
-    {0.90f},   // temple: crypts
-    {1.00f},   // underworld
-    {0.70f},   // town: ruined streets at dusk
-    {0.85f},   // battlefield: night
-    {0.40f},   // ice: bright snow, cold caves
-    {0.90f},   // dream
-    {0.05f},   // sky: daylight decks
-    {0.70f},   // secret
+    {0.78f},   // castle: gothic halls, dungeons, courtyards
+    {0.62f},   // mountain: deep caverns and highland cliffs
+    {0.26f},   // desert: dramatic golden-hour sandstone ruins
+    {0.68f},   // forest: dark Mirkwood/Fangorn canopy
+    {0.90f},   // temple: gothic cathedral & crypts
+    {0.98f},   // underworld: Mordor basalt & molten lava abyss
+    {0.76f},   // town: cursed gothic village at night
+    {0.82f},   // battlefield: grim night siege
+    {0.48f},   // ice: twilight alpine snow & glacial caves
+    {0.88f},   // dream: eerie moonlit dark-fantasy nightmare
+    {0.24f},   // sky: sunlit cloud decks with rich shadow depth
+    {0.65f},   // secret: varied bonus stages
 };
 
-// [art-light] Art direction of one level where it is not its realm's (wave 3 whole-game pass, 2026-12-02; judged on all 63
-// snapshots and the recorded streams at the High and Medium presets: docs/NEXTGEN_OPTIONS_relight.md section 10). A realm is not
-// one place: the castle has a sunlit courtyard and a torch-lit dungeon, the mountain a green valley and lava caves.
+// [art-light] Art direction of one level where it is not its realm's (whole-game dark gothic fantasy pass across all 60
+// gameplay stages & boss arenas at max path-traced/ray-traced settings). A realm is not one place: the castle has an overcast
+// courtyard, candlelit barracks, deep dungeons and a stormy rooftop boss arena; the desert has sunlit canyons, a shaded tomb
+// and a mythic colosseum.
 //   darkness: replaces the realm's (< 0 keeps it)
-//   emit:     the traced light's exposure of the mood x this (lava arenas: the lava sheets are strong traced emitters and the
-//             mood's exposure x 1.5 made hell-f2 brighter than arcade)
+//   emit:     the traced light's exposure of the mood x this (tames over-hot lava/lantern walls or boosts dark arenas)
 //   ev_max:   auto exposure: the most an unlit room is opened in this level, stops (< 0 keeps the mood's)
 struct LevelArt { unsigned id; float darkness, emit, ev_max; };
 inline constexpr LevelArt kLevelArt[] = {
     // id      darkness emit  ev_max
-    {0x100u, 0.35f, 1.00f, -1.0f},   // castle-a1 courtyard: daylight, deep shadows instead of dusk
-    {0x101u, 1.00f, 0.80f, -1.0f},   // castle-a6 dungeon: was no darker than arcade (59 / 62), torch walls blown to orange
-    {0x102u, 0.60f, 1.00f, -1.0f},   // castle-a2 barracks: [art-light2] the darkest level against arcade (High 33 against 80): the room and its mist did not read
-    {0x105u, 0.55f, 1.00f, -1.0f},   // castle-a5 rooftop arena: [verify] menu High 63 against 101 once the relief limit came (72 before): the floor sank into the night (now 71; Medium 85 -> 91)
-    {0x200u, 0.10f, 1.00f, -1.0f},   // mount-b1 green valley: daylight (High was 68 against 121)
-    {0x204u, 0.90f, 0.35f, -1.0f},   // mount-b5 lava cave: the lava beasts lit the cave wall flat orange (100 against 44)
-    {0x205u, 0.90f, 0.80f, -1.0f},   // mount-b6 dragon lair
-    {0x304u, 0.10f, 0.60f, -1.0f},   // desert-c5 boss arena: corner fires blew the sunlit floor out (142 against 121)
-    {0x400u, 0.45f, 1.00f, -1.0f},   // forest-d1 swamp by day
-    {0x401u, 0.20f, 1.00f, -1.0f},   // forest-d2 clearing: daylight (69 against 120)
-    {0x402u, 0.90f, 0.60f, -1.0f},   // forest-d3 night with torches: brighter than arcade (83 / 75), torches as white balls
-    {0x403u, 0.80f, 0.65f, -1.0f},   // forest-d4 hollow trunk: one torch lit the whole floor saturated orange
-    {0x501u, 0.90f, 0.60f, -1.0f},   // temple-e2 nave: fire pools blew out (109 against 81)
-    {0x600u, 0.85f, 1.10f, -1.0f},   // hell-f1 gates: the lava streams above the canyon left it murky brown (stream: 33-39 against 79)
-    {0x601u, 1.00f, 0.40f, -1.0f},   // hell-f2 lava arena: the one level where dark was brighter than arcade (105 / 76)
-    {0x704u, 0.50f, 1.00f, 0.35f},   // town-g5 graveyard arena: [verify] menu High 26 against 49 with 12 % black, the cobbled ring did not read (now 34; Medium 42 -> 49)
-    {0x802u, 0.90f, 0.70f, -1.0f},   // battle-h3: a white-hot pool beside the hero (58 against 37)
-    {0x900u, 0.40f, 0.60f, -1.0f},   // ice-i1 docks: [art-light2] the traced lamp lit the boards evenly once the relief limit came (93 against 77)
-    {0x902u, 0.40f, 0.75f, -1.0f},   // ice-i3 mine: lamp blob by the cart; [verify] darkness 0.55 -> 0.40: menu High 68 against 88 after the relief limit (76 before; now 75, Medium 86 -> 91)
-    {0xA05u, 0.95f, 0.40f, -1.0f},   // dream-j5 void: the pillars went white (113 against 66); [art-light2] emit 0.5 -> 0.4 (83 against 65)
+    // ---- Castle (A)
+    {0x100u, 0.45f, 1.05f, -1.0f},   // castle-a1 courtyard: overcast gothic fortress walls with deep shadows
+    {0x101u, 0.88f, 0.95f,  0.10f},  // castle-a6 dungeon: deep Moria dungeon with readable stairs & chains
+    {0x102u, 0.52f, 1.10f,  0.10f},  // castle-a2 barracks: candlelit timber barracks, dark yet readable
+    {0x103u, 0.66f, 1.10f,  0.08f},  // castle-a3 armory: torchlit stone armory with crisp floor detail
+    {0x104u, 0.80f, 0.90f, -1.0f},   // castle-a4 treasury: dark stone framing bright arcane/lightning effects
+    {0x105u, 0.66f, 1.15f, -1.0f},   // castle-a5 BOSS Chimera rooftop: stormy gothic sky & blazing twin braziers
+    // ---- Mountain (B)
+    {0x200u, 0.22f, 1.00f, -1.0f},   // mount-b1 highland valley: crisp daylight with rich cliff shadows
+    {0x201u, 0.55f, 0.95f, -1.0f},   // mount-b2 cliff portal: dusk mountain pass
+    {0x202u, 0.66f, 1.05f, -1.0f},   // mount-b3 caverns: deep subterranean caves with warm pools
+    {0x203u, 0.62f, 1.05f, -1.0f},   // mount-b4 chasm bridge: dark rock over glowing lava fissure
+    {0x204u, 0.92f, 0.42f, -1.0f},   // mount-b5 lava cave: Mount Doom molten glow against dark obsidian
+    {0x205u, 0.86f, 0.95f, -1.0f},   // mount-b6 BOSS Dragon lair: volcanic cavern, firelight on dragon scales
+    // ---- Desert (C)
+    {0x301u, 0.34f, 0.95f, -1.0f},   // desert-c2 oasis/obelisks: golden-hour sandstone contrast
+    {0x302u, 0.30f, 0.95f, -1.0f},   // desert-c3 cliffs/scaffolds: dramatic sunlit canyon shadows
+    {0x303u, 0.56f, 1.00f, -1.0f},   // desert-c4 sunken tomb: shaded chamber so the arcane vortex glows
+    {0x304u, 0.48f, 0.72f, -1.0f},   // desert-c5 BOSS Genie arena: golden-hour colosseum, glowing Genie & fires
+    // ---- Forest (D)
+    {0x400u, 0.60f, 1.00f, -1.0f},   // forest-d1 swamp: Dead Marshes emerald twilight
+    {0x401u, 0.42f, 1.00f, -1.0f},   // forest-d2 clearing: dappled dark-woodland shade
+    {0x402u, 0.92f, 0.58f, -1.0f},   // forest-d3 night tree bridges: Mirkwood mist & golden lanterns
+    {0x403u, 0.80f, 0.68f, -1.0f},   // forest-d4 hollow trunk: warm torchlit interior
+    {0x404u, 0.82f, 0.85f, -1.0f},   // forest-d5 BOSS Spider Queen: misty dark canopy, glistening web & torches
+    // ---- Temple / Crypt (E)
+    {0x500u, 0.92f, 0.70f, -1.0f},   // temple-e1 entrance crypt: sculpted lantern pools without wall blowout
+    {0x501u, 0.92f, 0.64f, -1.0f},   // temple-e2 BOSS/Nave Lich cathedral: stained-glass candlelight & deep stone
+    // ---- Underworld / Hell (F)
+    {0x600u, 0.98f, 0.48f, -1.0f},   // hell-f1 gates: dark Mordor basalt canyon over blazing lava river
+    {0x601u, 1.00f, 0.45f, -1.0f},   // hell-f2 BOSS Skorne arena: fiery underworld pit under blood-red sky
+    // ---- Town / Forsaken Province (G)
+    {0x700u, 0.82f, 0.90f, -1.0f},   // town-g1 docks: eerie gothic horror night mist
+    {0x701u, 0.80f, 0.85f, -1.0f},   // town-g2 burning square: dark-fantasy siege pyres at night
+    {0x703u, 0.68f, 1.15f,  0.12f},  // town-g4 plague catacombs: creepy dark crypt with readable arches
+    {0x704u, 0.52f, 1.15f,  0.38f},  // town-g5 BOSS Plague Fiend graveyard: torchlit Barrow-downs cobbled ring
+    // ---- Battlefield (H)
+    {0x800u, 0.68f, 1.15f,  0.18f},  // battle-h1 siege gate: grim Helm's Deep night with readable doors
+    {0x801u, 0.76f, 1.05f,  0.12f},  // battle-h2 trenches: fire-lit siege trenches & readable palisades
+    {0x802u, 0.82f, 0.80f,  0.10f},  // battle-h3 dark citadel: burning braziers over crimson abyss
+    {0x803u, 0.95f, 0.75f, -1.0f},   // battle-h4 BOSS Wraith tower: brooding storm-shrouded fiery deck
+    // ---- Ice (I)
+    {0x900u, 0.48f, 0.68f, -1.0f},   // ice-i1 frozen docks: twilight glaciers & warm lantern boards
+    {0x902u, 0.50f, 0.80f, -1.0f},   // ice-i3 frozen mine: snowy cavern with deep rock contrast
+    {0x904u, 0.56f, 0.90f, -1.0f},   // ice-i5 BOSS Yeti peak: dramatic alpine storm contrast
+    // ---- Dream (J)
+    {0xA01u, 0.95f, 0.75f, -1.0f},   // dream-j2 boardwalk/hedge: darker surreal night so lanterns pop
+    {0xA02u, 0.76f, 1.15f,  0.12f},  // dream-j3 haunted manor: creepy gothic woodwork & readable portraits
+    {0xA04u, 0.82f, 1.05f, -1.0f},   // dream-j6 twisted alley: eerie violet-lit dark alley
+    {0xA05u, 0.95f, 0.45f, -1.0f},   // dream-j5 BOSS Garm void: cosmic purple nebula & glowing ancient pillars
+    // ---- Sky (K)
+    {0xB02u, 0.28f, 0.95f, -1.0f},   // sky-k3 cloud fortress: rich sunlit deck contrast
+    {0xB03u, 0.28f, 0.95f, -1.0f},   // sky-k4 sky galleons: warm ship shadows against bright clouds
+    {0xB04u, 0.36f, 0.95f, -1.0f},   // sky-k5 BOSS Sky arena: dramatic emerald-mist floating stone platform
+    // ---- Secret (S)
+    {0xC04u, 0.52f, 1.10f,  0.15f},  // secret-s5 canyon trench: readable canyon walls
+    {0xC06u, 0.35f, 1.00f, -1.0f},   // secret-s7 farm: crisp sunlit pasture
+    {0xC07u, 0.45f, 1.00f, -1.0f},   // secret-s8 hedge maze: shaded garden corridors
+    {0xC08u, 0.65f, 0.75f, -1.0f},   // secret-s9 starfire: blazing cosmic fire without highlight clipping
     {0xFFFFFFFFu, -1.0f, 1.0f, -1.0f},   // (end marker; entries are added above it)
 };
 inline const LevelArt* find_level_art(unsigned id) {
@@ -289,21 +327,14 @@ inline float curve_at(const Values& v, float y) {
 // "land0,land1,pool0,pool1,floor0,floor1,emit0,emit1,reach0,reach1,pool_rt0,pool_rt1,knee0,knee1".
 struct Targets { float land[2], pool[2], floor[2], emit[2], reach[2], pool_rt[2], knee[2]; };
 inline constexpr int kTargetFields = 14;
-inline constexpr Targets kTargets[3] = {
+inline constexpr Targets kTargets[2] = {
     {{1.0f, 1.0f}, {1.0f, 1.0f}, {0.0f, 0.0f}, {1.0f, 1.0f}, {1.0f, 1.0f}, {1.0f, 1.0f}, {1.0f, 1.0f}},                 // arcade (unused)
-    // lightfix 2026-12-02: the fill lands higher and the floor is three to five times the old one (the old dark sank the unlit
-    // parts of a room to 1..9 of 255: pitch black), the traced lights are brighter, reach less far and keep hotter cores, and on
-    // ray-traced frames the baked pools are compressed further because the traced lights light them again (docs/
-    // NEXTGEN_OPTIONS_lightfix.md has the tables)
-    // art-light 2026-12-02 (whole-game pass): the daylight end of land / pool / floor / pool_rt is reached through (1 - d)^2
-    // (resolve), so daylight realms and levels keep their sun (desert-c1 High was 66 against 106 arcade, mount-b1 68 against
-    // 121) while crypts keep the lightfix values; the traced light is less hot (lava, torch walls and fire pools blew out to
-    // flat orange and white: hell-f2 105 against 76, mount-b5 100 against 44, temple-e2 109 against 81)
-    {{0.55f, 0.16f}, {1.00f, 0.92f}, {0.60f, 0.30f}, {1.1f, 1.15f}, {0.9f, 0.75f}, {1.00f, 0.70f}, {0.9f, 0.8f}},       // moody
-    {{0.55f, 0.05f}, {1.00f, 0.85f}, {0.60f, 0.19f}, {1.25f, 1.35f}, {0.75f, 0.55f}, {1.00f, 0.55f}, {0.8f, 0.65f}},    // dark
+    // Enhanced dark gothic fantasy profile: rich daylight shadow contrast on open stages, deep cinematic darkness in dungeons
+    // and night realms with sculpted torch/lava/spell pools and a shadow floor that keeps architecture and detail readable.
+    {{0.48f, 0.07f}, {1.00f, 0.88f}, {0.52f, 0.22f}, {1.20f, 1.38f}, {0.78f, 0.58f}, {0.95f, 0.56f}, {0.82f, 0.68f}},   // enhanced
 };
 inline const Targets& targets(int mood) {
-    static Targets t[3] = {kTargets[0], kTargets[1], kTargets[2]};
+    static Targets t[2] = {kTargets[0], kTargets[1]};
     static const bool once = [] {
         if (const char* e = std::getenv("GDL_SCENE_LIGHTING_MOOD_TARGETS"); e && *e) {
             const int m = parse_mood(std::getenv("GDL_SCENE_LIGHTING_MOOD"));
@@ -322,7 +353,7 @@ inline const Targets& targets(int mood) {
         return true;
     }();
     (void)once;
-    return t[std::clamp(mood, 0, 2)];
+    return t[std::clamp(mood, 0, 1)];
 }
 
 // level_id: the game's level id (0x8021CBE8: realm << 8 | level), ~0u = unknown; rt: a ray-traced frame
@@ -334,7 +365,6 @@ inline Values resolve(int mood, int realm, unsigned level_id, bool rt = false) {
     const Level* lv = find_level(level_id);
     const LevelArt* la = find_level_art(level_id);                       // [art-light] the level's own art direction
     const float d = la && la->darkness >= 0.0f ? la->darkness : kArt[r].darkness;
-    const bool dark = mood >= kDark;
     // targets: the level the realm's median baked fill lands on (so a realm whose baked fill is already dark is compressed
     // less, a bright one more), and the share of the brightest pools that remains
     const Targets& tg = targets(mood);
@@ -352,11 +382,11 @@ inline Values resolve(int mood, int realm, unsigned level_id, bool rt = false) {
     v.darkness = d;
     solve_curve(b.lm50, b.lm95, v.fill, v.pool, v.s, v.p);
     // actors: the ambient follows the fill but more gently (readability), the key light stays
-    v.actor_ambient = dark ? lerp(0.80f, 0.45f, d) : lerp(0.92f, 0.70f, d);
-    v.actor_guard = dark ? lerp(0.80f, 0.58f, d) : lerp(0.92f, 0.78f, d);
-    v.actor_rim = dark ? lerp(0.10f, 0.30f, d) : 0.0f;
-    v.fog = dark ? lerp(0.85f, 0.35f, d) : lerp(0.95f, 0.65f, d);
-    const float prop_default = dark ? 0.60f : 0.70f;
+    v.actor_ambient = lerp(0.82f, 0.48f, d);
+    v.actor_guard = lerp(0.82f, 0.60f, d);
+    v.actor_rim = lerp(0.08f, 0.28f, d);
+    v.fog = lerp(0.84f, 0.36f, d);
+    const float prop_default = 0.62f;
     float prop_tune = -1.0f;
     static const char* const tune = std::getenv("GDL_SCENE_LIGHTING_MOOD_TUNE");
     if (tune && *tune) {
@@ -540,14 +570,14 @@ void relight_final(inout float3 c, float a, VsOut i, float3 base, float3 n) {
 // Development override: GDL_SCENE_LIGHTING_MOOD_EXPOSURE="ev_max_crypt" (current mood).
 struct ExposureArt { float ev_max_crypt; };
 inline const ExposureArt& exposure_art(int mood) {
-    static ExposureArt t[3] = {{0.5f}, {0.05f}, {0.0f}};
+    static ExposureArt t[2] = {{0.5f}, {0.04f}};
     static const bool once = [] {
         if (const char* e = std::getenv("GDL_SCENE_LIGHTING_MOOD_EXPOSURE"); e && *e)
             t[parse_mood(std::getenv("GDL_SCENE_LIGHTING_MOOD"))].ev_max_crypt = static_cast<float>(std::atof(e));
         return true;
     }();
     (void)once;
-    return t[std::clamp(mood, 0, 2)];
+    return t[std::clamp(mood, 0, 1)];
 }
 
 // Renderer-side state: decided at construction.
@@ -594,7 +624,7 @@ struct State {
         }
         if (exact565) specular = 0.0f;
         if (const char* v = std::getenv("GDL_SCENE_RT_SPECULAR_ROUGHNESS"); v && *v) specular_roughness = std::clamp(static_cast<float>(std::atof(v)), 0.0f, 1.0f);
-        mood = explicit_mood >= 0 ? std::min(explicit_mood, static_cast<int>(kDark)) : parse_mood(std::getenv("GDL_SCENE_LIGHTING_MOOD"));
+        mood = explicit_mood >= 0 ? std::min(explicit_mood, static_cast<int>(kEnhanced)) : parse_mood(std::getenv("GDL_SCENE_LIGHTING_MOOD"));
         if (exact565) mood = kArcade;
         const auto flag = [](const char* name, bool dflt) { const char* v = std::getenv(name); return v && *v ? std::atoi(v) != 0 : dflt; };
         debug = !exact565 && flag("GDL_SCENE_LIGHTING_MOOD_DEBUG", false);
@@ -698,8 +728,7 @@ struct State {
     // only trims (a bright pool darkens the room a little, an unlit room opens a little), so dark stays visibly dark.
     template <class X> void exposure(X& x, bool rt, const Values* v = nullptr) const {
         (void)rt;
-        if (mood == kMoody) { x.ev_min = -0.3f; x.ev_max = 0.4f; x.key = 0.13f; x.strength = 0.5f; x.toe = 0.2f; x.bloom = 0.9f; }   // [art-light] bloom 1.0 -> 0.9
-        else if (mood >= kDark) { x.ev_min = -0.2f; x.ev_max = 0.25f; x.key = 0.10f; x.strength = 0.5f; x.toe = 0.2f; x.bloom = 0.8f; }   // [art-light] bloom 1.3 -> 0.8: lava and fire bloomed into white blobs, torches into balls
+        if (mood >= kEnhanced) { x.ev_min = -0.25f; x.ev_max = 0.28f; x.key = 0.11f; x.strength = 0.5f; x.toe = 0.22f; x.bloom = 0.85f; }
         if (mood > kArcade && v) {
             // [art-light] how far the eye opens follows the art direction: a daylight level may open by the mood's limit, a crypt
             // hardly at all (the whole-game pass found the moody exposure lifting dark levels above arcade: mount-b5 44 -> 76,
@@ -716,20 +745,19 @@ struct State {
     template <class R> void fill_rt(R& r, const Values& v, bool gameplay) const {
         r.specular = specular; r.specular_roughness = specular_roughness;
         if (!on() || !gameplay) return;
-        const bool dark = mood >= kDark;
         r.on = true;
         r.curve[0] = v.s; r.curve[1] = v.p; r.curve[2] = v.floor;
         r.unshaded = v.unshaded; r.actor_ambient = v.actor_ambient; r.pre_scale = v.pre_scale;
         // lightfix: 0.92 / 0.75 / 0.85 / 0.90 took a shadowed or occluded piece of world down to a twelfth of its already
         // compressed baked light (black walls under ray tracing); the lower caps keep the mood's floor visible
-        r.shadow_world = 0.75f;
-        r.shadow_far = dark ? 0.60f : 0.55f;
-        r.ao_world = dark ? 0.60f : 0.50f;
-        r.ao_actor = dark ? 0.82f : 0.78f;
-        r.self_floor = dark ? 0.36f : 0.42f;
-        r.bounce_world = dark ? 0.90f : 0.70f;
-        r.bounce_gain = dark ? 0.25f : 0.12f;
-        r.bounce_lo = dark ? 0.55f : 0.72f;
+        r.shadow_world = 0.78f;
+        r.shadow_far = 0.62f;
+        r.ao_world = 0.60f;
+        r.ao_actor = 0.82f;
+        r.self_floor = 0.38f;
+        r.bounce_world = 0.92f;
+        r.bounce_gain = 0.26f;
+        r.bounce_lo = 0.56f;
         static const char* const caps = std::getenv("GDL_SCENE_LIGHTING_MOOD_RTCAPS");   // development: "shadow_world,shadow_far,ao_world,ao_actor"
         if (caps && *caps) {
             float c[4] = {-1, -1, -1, -1};
@@ -740,7 +768,7 @@ struct State {
             if (c[3] >= 0) r.ao_actor = c[3];
         }
         r.emit_scale = v.rt_emit; r.reach_scale = v.rt_reach; r.knee_scale = v.rt_knee;   // lightfix: tighter, brighter pools of traced light
-        r.world_floor = dark ? 0.45f : 0.5f;                     // lightfix: traced shadows / occlusion keep half the compressed baked light
+        r.world_floor = 0.46f;                     // lightfix: traced shadows / occlusion keep nearly half the compressed baked light
     }
 };
 

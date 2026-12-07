@@ -58,8 +58,8 @@ struct OnePole {   // y += a (x - y), per channel
     void clear() { y.fill(0); }
 };
 
-inline float db_to_gain(float db) { return std::pow(10.0f, db / 20.0f); }
-inline float gain_to_db(float g) { return 20.0f * std::log10(g + 1e-12f); }
+inline float db_to_gain(float db) { return std::exp2f(db * 0.16609640474436812f); }
+inline float gain_to_db(float g) { return 6.020599913279624f * std::log2f(g + 1e-12f); }
 
 // Music: DC block, optional spectral band replication ("air"), gentle widening, bass kept central.
 class MusicChain {
@@ -71,10 +71,12 @@ public:
         band_hp_.highpass(8200, fs); band_lp_.lowpass(15600, fs, 0.6);
         for (auto &b : post_) b.highpass(15800, fs, 0.7071);
         carrier_step_ = 2 * kPi * 7800.0 / fs;
+        cos_step_ = std::cos(carrier_step_);
+        sin_step_ = std::sin(carrier_step_);
+        cr_ = 1.0; ci_ = 0.0; osc_n_ = 0;
         env_a_ = float(1 - std::exp(-1 / (0.02 * fs)));
         side_hp_.lowpass(280, fs); bass_lp_.lowpass(140, fs);
         dc_r_ = float(1 - 2 * kPi * 4.0 / fs);
-        phase_ = 0;
     }
     void run(float &l, float &r) {
         // DC blocker
@@ -85,8 +87,14 @@ public:
         }
         float out[2] = {x[0], x[1]};
         if (air_) {
-            const float carrier = float(std::cos(phase_)) * 2.0f;
-            phase_ += carrier_step_; if (phase_ > 2 * kPi) phase_ -= 2 * kPi;
+            const float carrier = float(cr_) * 2.0f;
+            const double nc = cr_ * cos_step_ - ci_ * sin_step_;
+            ci_ = cr_ * sin_step_ + ci_ * cos_step_;
+            cr_ = nc;
+            if ((++osc_n_ & 4095u) == 0u) {
+                const double inv = 1.0 / std::sqrt(cr_ * cr_ + ci_ * ci_);
+                cr_ *= inv; ci_ *= inv;
+            }
             for (unsigned c = 0; c < 2; ++c) {
                 const float band = band_lp_.run(c, band_hp_.run(c, x[c]));
                 const float shifted = post_[c].run(0, band * carrier);
@@ -108,7 +116,8 @@ private:
     Biquad band_hp_, band_lp_;
     std::array<Biquad, 2> post_;
     OnePole side_hp_, bass_lp_;
-    double phase_ = 0, carrier_step_ = 0;
+    double carrier_step_ = 0, cos_step_ = 1, sin_step_ = 0, cr_ = 1, ci_ = 0;
+    uint32_t osc_n_ = 0;
     float env_a_ = 0, dc_r_ = 0.9995f;
     std::array<float, 2> dc_x_{}, dc_y_{};
 };
@@ -131,11 +140,13 @@ public:
         float band[2] = {ess_bp_.run(0, x[0]), ess_bp_.run(1, x[1])};
         const float level = std::max(std::abs(band[0]), std::abs(band[1]));
         ess_env_ += (level > ess_env_ ? ess_att_ : ess_rel_) * (level - ess_env_);
-        const float db = gain_to_db(ess_env_);
-        float cut = 0;   // dB of band reduction
-        if (db > kEssThreshold) cut = (db - kEssThreshold) * (1.0f - 1.0f / 4.0f);
-        const float keep = 1.0f - db_to_gain(-cut);   // fraction of the band removed
-        for (unsigned c = 0; c < 2; ++c) x[c] -= keep * band[c] * 1.0f;
+        if (ess_env_ > kEssThresholdLin) {
+            const float db = gain_to_db(ess_env_);
+            const float cut = (db - kEssThreshold) * (1.0f - 1.0f / 4.0f);
+            const float keep = 1.0f - db_to_gain(-cut);   // fraction of the band removed
+            x[0] -= keep * band[0];
+            x[1] -= keep * band[1];
+        }
         // Level matching: 2:1 above -32 dBFS (soft knee 6 dB), +2.5 dB make-up (quiet lines come up, loud ones stay).
         const float peak = std::max(std::abs(x[0]), std::abs(x[1]));
         const float pd = gain_to_db(peak);
@@ -149,7 +160,7 @@ public:
         level_ = std::max(std::abs(l), std::abs(r));
     }
     float last_level() const { return level_; }
-    static constexpr float kEssThreshold = -34.0f, kCompThreshold = -32.0f, kKnee = 6.0f, kMakeupDb = 2.5f;
+    static constexpr float kEssThreshold = -34.0f, kEssThresholdLin = 0.019952623f, kCompThreshold = -32.0f, kKnee = 6.0f, kMakeupDb = 2.5f;
 private:
     double fs_ = 48000;
     Biquad hp_, mud_, presence_, air_, ess_bp_;
@@ -172,6 +183,7 @@ public:
         const bool active = env_ > kThreshold;
         const float target = active ? depth_db_ * (narrator ? 1.0f : 0.33f) : 0.0f;
         gain_db_ += (target < gain_db_ ? att_ : rel_) * (target - gain_db_);
+        if (!active && gain_db_ > -1e-4f) { gain_db_ = 0.0f; return 1.0f; }
         return db_to_gain(gain_db_);
     }
     float current_db() const { return gain_db_; }

@@ -66,8 +66,8 @@ std::string ago(uint64_t when) {
 }
 const char *heading_of(ProfilePurpose p) {
     switch (p) {
-    case ProfilePurpose::NewGame: return "New Game";
-    case ProfilePurpose::Load: return "Load Game";
+    case ProfilePurpose::NewGame: return "New Profile";
+    case ProfilePurpose::Load: return "Load Profile";
     case ProfilePurpose::Online: return "Multiplayer";
     default: return "Join the Game";
     }
@@ -142,7 +142,7 @@ void ProfileScreen::submit() {
     }
     if (const auto existing = profile::find(name)) {
         // New Game starts from an empty save: a name there is always new. Anywhere else a saved name is that hero.
-        if (purpose_ == ProfilePurpose::NewGame) { error_ = name + " is already a saved game. Load it, or type another name."; play(UiSound::Back); return; }
+        if (purpose_ == ProfilePurpose::NewGame) { error_ = name + " is already a saved profile. Load it, or type another name."; play(UiSound::Back); return; }
         play(UiSound::Select);
         finish(ProfileResult::Kind::Hero, existing->name, false);
         return;
@@ -377,15 +377,15 @@ void ProfileScreen::draw(float ui_scale) {
 
     // ---- Heading: what this is, and for whom.
     {
-        const char *title = mode_ == Mode::Confirm ? "New Game" : heading_of(purpose_);
+        const char *title = mode_ == Mode::Confirm ? "New Profile" : heading_of(purpose_);
         const float px = std::round(38 * s);
         const ImVec2 e = theme::title_font()->CalcTextSizeA(px, FLT_MAX, 0, title);
         float y = head.Min.y + std::round(head.GetHeight() * 0.18f);
         L::title(list, "header", "title", ImVec2(cx - e.x * 0.5f, y), title, px, with_alpha(c.text, in), head.GetWidth());
         y += e.y + std::round(4 * s);
         std::string sub;
-        if (mode_ == Mode::Keyboard) sub = purpose_ == ProfilePurpose::Online ? "Enter your name: it is your name online too" : "Enter your hero's name";
-        else if (mode_ == Mode::List) sub = purpose_ == ProfilePurpose::Join ? "Choose your hero" : "Choose a saved game";
+        if (mode_ == Mode::Keyboard) sub = purpose_ == ProfilePurpose::Online ? "Enter your name: it is your name online too" : purpose_ == ProfilePurpose::NewGame ? "Enter a profile name" : "Enter your hero's name";
+        else if (mode_ == Mode::List) sub = purpose_ == ProfilePurpose::Join ? "Choose your hero" : "Choose a profile";
         if (purpose_ == ProfilePurpose::Join && mode_ != Mode::Confirm) sub = "Player " + std::to_string(player_ + 1) + "  \xC2\xB7  " + sub;
         if (!sub.empty()) {
             const ImVec2 se = ui::text_size(sub.c_str(), ui::Font::Semibold, ui::size::kLead);
@@ -465,7 +465,7 @@ void ProfileScreen::draw(float ui_scale) {
         const float room = body.Max.y - y - std::round(30 * s);
         const int visible = std::max(1, int(room / rh));
         if (rows_.empty()) {
-            const char *none = "No saved games yet. Choose New Game to start one.";
+            const char *none = "No profiles yet. Choose New Profile to start one.";
             const ImVec2 e = ui::text_size(none, ui::Font::Semibold, ui::size::kLead);
             L::text(list, "body", "empty", ImVec2(cx - std::min(e.x, body.GetWidth()) * 0.5f, y + std::round(40 * s)), none, ui::Font::Semibold,
                     ui::size::kLead, with_alpha(c.secondary, in), body.GetWidth());
@@ -529,8 +529,8 @@ void ProfileScreen::draw(float ui_scale) {
         list->AddRect(a, b, ui::fade(c.accent, 0.55f), 6 * s, std::max(1.0f, s));
         L::region("modal", ImRect(a, b));
         const std::string who = deleting_ && !rows_.empty() ? rows_[size_t(row_)].name : std::string();
-        const std::string question = deleting_ ? "Delete " + who + "?" : std::string("Start a new game?");
-        const std::string detail = deleting_ ? who + " and all their progress are lost." : std::string("This erases the saved game: every hero and all their progress.");
+        const std::string question = deleting_ ? "Delete " + who + "?" : std::string("Start a new profile?");
+        const std::string detail = deleting_ ? who + " and all their progress are lost." : std::string("This erases the saved profiles: every hero and all their progress.");
         const ImVec2 q = ui::text_size(question.c_str(), ui::Font::Semibold, ui::size::kLead);
         L::text(list, "modal", "question", ImVec2(cx - std::min(q.x, pw - 32 * s) * 0.5f, a.y + std::round(26 * s)), question, ui::Font::Semibold, ui::size::kLead, c.text, pw - 32 * s);
         const ImVec2 d = ui::text_size(detail.c_str(), ui::Font::Regular, ui::size::kBody);

@@ -6,7 +6,8 @@
   "inputs": [
     {
       "id": "disk",
-      "label": "Gauntlet Dark Legacy DL 2.52 hard disk: gauntdl.chd, or a raw gauntdl.img dump.",
+      "label": "Hard disk image (gauntdl.chd or gauntdl.img)",
+      "help": "Gauntlet Dark Legacy DL 2.52 MAME hard disk CHD (gauntdl.chd) or raw 3.0 GiB disk dump (gauntdl.img).",
       "role": "disc",
       "formats": [
         { "type": "file", "extensions": ["chd", "img"] }
@@ -14,7 +15,8 @@
     },
     {
       "id": "rom-set",
-      "label": "The matching MAME ROM set gauntdl.zip, containing the DL 2.52 boot, sound and security ROMs.",
+      "label": "MAME ROM set (gauntdl.zip)",
+      "help": "The matching MAME gauntdl.zip archive containing the DL 2.52 boot, sound and security ROMs.",
       "role": "game",
       "formats": [
         { "type": "file", "extensions": ["zip"] }
@@ -22,12 +24,17 @@
     }
   ],
   "prepare": {
-    "program": ["GauntletDL.exe"],
+    "program": [
+      "GauntletDL.exe",
+      "GauntletDL.app",
+      "GauntletDL-Linux-x64.AppImage",
+      "GauntletDL"
+    ],
     "args": [
       "--prepare",
-      "--disk", "{input:disk}",
-      "--rom-zip", "{input:rom-set}",
-      "--data", "{data}"
+      "--disk={input:disk}",
+      "--rom-zip={input:rom-set}",
+      "--data={data}"
     ],
     "label": "Checking and importing the arcade disk and ROM set",
     "done": [
@@ -35,10 +42,16 @@
       "{data}/game/gauntdl.zip",
       "{data}/game/gauntdl.img",
       "{data}/game/vmunix.elf"
-    ]
+    ],
+    "keeps_copy": true
   },
   "start": {
-    "program": ["GauntletDL.exe"],
+    "program": [
+      "GauntletDL.exe",
+      "GauntletDL.app",
+      "GauntletDL-Linux-x64.AppImage",
+      "GauntletDL"
+    ],
     "args": ["--data", "{data}"]
   },
   "config": [
@@ -47,20 +60,24 @@
       "format": "ini",
       "file": [{ "path": "{data}/gdl_settings.ini" }],
       "new": {
-        "width": "1280",
-        "height": "720",
+        "width": "1920",
+        "height": "1080",
         "window_mode": "windowed",
         "aspect_mode": "original",
-        "widescreen": "0",
-        "aspect_ratio": "4:3",
+        "widescreen": "1",
+        "aspect_ratio": "auto",
         "vsync": "1",
         "render_cap": "0",
-        "renderer": "software",
-        "internal_scale": "1",
+        "game_rate": "uncapped",
+        "renderer": "gpu_fast",
+        "internal_scale": "0",
         "aa_mode": "off",
         "frame_generation": "off",
+        "crt_preset": "off",
         "vrr": "1",
+        "quality_source": "default",
         "volume": "1",
+        "audio_sound_design": "enhanced",
         "skip_boot": "1",
         "glyph_style": "auto",
         "p1_up": "W",
@@ -131,21 +148,34 @@
         { "label": "2560 x 1440", "set": { "width": "2560", "height": "1440" } },
         { "label": "3840 x 2160", "set": { "width": "3840", "height": "2160" } }
       ],
-      "defaults": { "width": "1280", "height": "720" }
+      "defaults": { "width": "1920", "height": "1080" }
     },
     {
       "id": "aspect",
       "label": "Game view",
       "group": "Display",
-      "help": "Original keeps the arcade 4:3 composition; widescreen expands only the 3D view.",
+      "help": "Auto widescreen fills the display; Arcade 4:3 keeps the original composition.",
       "choices": [
+        { "label": "Auto widescreen", "set": { "widescreen": "1", "aspect_ratio": "auto" } },
         { "label": "Arcade 4:3", "set": { "widescreen": "0", "aspect_ratio": "4:3" } },
         { "label": "16:10 widescreen", "set": { "widescreen": "1", "aspect_ratio": "16:10" } },
         { "label": "16:9 widescreen", "set": { "widescreen": "1", "aspect_ratio": "16:9" } },
         { "label": "21:9 widescreen", "set": { "widescreen": "1", "aspect_ratio": "21:9" } },
         { "label": "32:9 widescreen", "set": { "widescreen": "1", "aspect_ratio": "32:9" } }
       ],
-      "defaults": { "widescreen": "0", "aspect_ratio": "4:3" }
+      "defaults": { "widescreen": "1", "aspect_ratio": "auto" }
+    },
+    {
+      "id": "game-rate",
+      "label": "Frame rate mode",
+      "group": "Display",
+      "help": "Arcade keeps the original 30 FPS timing; 60 FPS and Uncapped smooth gameplay and camera motion.",
+      "choices": [
+        { "label": "Uncapped", "set": { "game_rate": "uncapped" } },
+        { "label": "60 FPS", "set": { "game_rate": "60" } },
+        { "label": "Arcade 30 FPS", "set": { "game_rate": "arcade" } }
+      ],
+      "defaults": { "game_rate": "uncapped" }
     },
     {
       "id": "vsync",
@@ -175,19 +205,19 @@
       "id": "renderer",
       "label": "Renderer",
       "group": "Graphics",
-      "help": "Software is the reference renderer. GPU renderers draw on Direct3D 12.",
+      "help": "GPU fast is the default Direct3D 12 renderer. Software is the reference arcade renderer.",
       "choices": [
-        { "label": "Software reference", "set": { "renderer": "software" } },
+        { "label": "GPU fast", "set": { "renderer": "gpu_fast" } },
         { "label": "GPU exact", "set": { "renderer": "gpu_exact" } },
-        { "label": "GPU fast", "set": { "renderer": "gpu_fast" } }
+        { "label": "Software reference", "set": { "renderer": "software" } }
       ],
-      "defaults": { "renderer": "software" }
+      "defaults": { "renderer": "gpu_fast" }
     },
     {
       "id": "upscaling",
       "label": "Anti-aliasing and upscaling",
       "group": "Graphics",
-      "help": "DLSS needs an NVIDIA RTX GPU; FSR and MSAA can work on other cards.",
+      "help": "DLSS needs an NVIDIA RTX GPU; FSR, XeSS and MSAA work on other cards.",
       "choices": [
         { "label": "Off", "set": { "aa_mode": "off" } },
         { "label": "MSAA 2x", "set": { "aa_mode": "msaa2" } },
@@ -209,6 +239,19 @@
         { "label": "DLSS frame generation", "set": { "frame_generation": "dlss_g" } }
       ],
       "defaults": { "frame_generation": "off" }
+    },
+    {
+      "id": "crt-preset",
+      "label": "CRT filter",
+      "group": "Graphics",
+      "help": "Optional CRT shader preset over the finished picture.",
+      "choices": [
+        { "label": "Off", "set": { "crt_preset": "off" } },
+        { "label": "Clean", "set": { "crt_preset": "clean" } },
+        { "label": "Arcade cabinet", "set": { "crt_preset": "arcade_cabinet" } },
+        { "label": "Consumer TV", "set": { "crt_preset": "consumer_tv" } }
+      ],
+      "defaults": { "crt_preset": "off" }
     },
     {
       "id": "vrr",
@@ -235,16 +278,28 @@
       "defaults": { "volume": "1" }
     },
     {
-      "id": "skip-boot",
-      "label": "Skip start-up screens",
-      "group": "Advanced",
-      "advanced": true,
-      "help": "Runs the unchanged boot sequence as fast as possible until the title screen is ready.",
+      "id": "hd-sound",
+      "label": "HD sound",
+      "group": "Audio",
+      "help": "Enhanced plays the rebuilt sound effects and realm ambience; Original plays the arcade audio only.",
       "choices": [
-        { "label": "On", "set": { "skip_boot": "1" } },
-        { "label": "Off", "set": { "skip_boot": "0" } }
+        { "label": "Enhanced", "set": { "audio_sound_design": "enhanced" } },
+        { "label": "Original", "set": { "audio_sound_design": "original" } }
       ],
-      "defaults": { "skip_boot": "1" }
+      "defaults": { "audio_sound_design": "enhanced" }
+    },
+    {
+      "id": "glyph-style",
+      "label": "Controller prompts",
+      "group": "Controls",
+      "help": "Button icons shown in menus. Auto follows the connected controller or launcher hint.",
+      "choices": [
+        { "label": "Auto", "set": { "glyph_style": "auto" } },
+        { "label": "Xbox", "set": { "glyph_style": "xbox" } },
+        { "label": "PlayStation", "set": { "glyph_style": "playstation" } },
+        { "label": "Nintendo", "set": { "glyph_style": "nintendo" } }
+      ],
+      "defaults": { "glyph_style": "auto" }
     },
     {
       "id": "p1-keys",
@@ -275,6 +330,18 @@
         "p1_start": "Return",
         "p1_coin": "5"
       }
+    },
+    {
+      "id": "skip-boot",
+      "label": "Skip start-up screens",
+      "group": "Advanced",
+      "advanced": true,
+      "help": "Runs the unchanged boot sequence as fast as possible until the title screen is ready.",
+      "choices": [
+        { "label": "On", "set": { "skip_boot": "1" } },
+        { "label": "Off", "set": { "skip_boot": "0" } }
+      ],
+      "defaults": { "skip_boot": "1" }
     }
   ],
   "groups": [

@@ -12,7 +12,8 @@
 
 namespace gdl {
 
-enum class UiSound { Move, Select, Back, Join1, Join2, Join3, Join4, Count };
+// Turbo1..3: a player's turbo charged to tier 1 (rage 30), 2 (60), 3 (full), rising and heavier each tier.
+enum class UiSound { Move, Select, Back, Join1, Join2, Join3, Join4, Turbo1, Turbo2, Turbo3, Count };
 
 // The samples of one sound: 48 kHz interleaved stereo float, peak below 0.2.
 std::vector<float> synthesise_ui_sound(UiSound sound);
@@ -25,6 +26,8 @@ public:
     UiSounds &operator=(const UiSounds&)=delete;
     // Opens the device on first use (never throws); `volume` is the settings volume (0..1).
     void play(UiSound sound,float volume);
+    // Releases SDL audio streams/device before SDL_Quit(). Safe to call multiple times.
+    void close();
     static constexpr int kRate=48000;
 private:
     bool open();

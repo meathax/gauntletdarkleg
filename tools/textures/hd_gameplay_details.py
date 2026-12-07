@@ -95,21 +95,23 @@ def pickup_background(width, height, scale, accent):
 
 
 def pickup_lettering(canvas, lines, accent, scale):
-    font = ImageFont.truetype(str(hd_hud_text.FONTS / hd_hud_text.GOTHIC), (21 if len(lines) == 1 else 17) * scale)
-    bounds = [font.getbbox(line) for line in lines]
-    width_ratio = min(1.0, 46 * scale / max(box[2] - box[0] for box in bounds))
+    size = (25 if len(lines) == 1 else 21) * scale
+    while True:
+        font = hd_hud_text.font(hd_hud_text.HERO_DISPLAY, size)
+        bounds = [font.getbbox(line) for line in lines]
+        if max(box[2] - box[0] for box in bounds) <= 44 * scale:
+            break
+        size -= 1
     warm = np.float32((246, 229, 197))
     bottom = warm * 0.62 + np.asarray(accent, dtype=np.float32) * 0.38
     for i, (line, box) in enumerate(zip(lines, bounds)):
         ink = Image.new("L", (box[2] - box[0], box[3] - box[1]))
         ImageDraw.Draw(ink).text((-box[0], -box[1]), line, font=font, fill=255)
-        if width_ratio < 1.0:
-            ink = ink.resize((round(ink.width * width_ratio), ink.height), Image.Resampling.LANCZOS)
         stroke = Image.new("L", (ink.width + 12, ink.height + 12))
         stroke.paste(ink, (6, 6))
         shadow = stroke.filter(ImageFilter.MaxFilter(11))
         x = 85 * scale - stroke.width // 2
-        y = round((32 + (i - (len(lines) - 1) / 2) * 18) * scale) - stroke.height // 2
+        y = round((32 + (i - (len(lines) - 1) / 2) * 20) * scale) - stroke.height // 2
         canvas.paste((14, 10, 15, 255), (x, y + 2, x + stroke.width, y + stroke.height + 2), shadow)
         ramp = np.linspace(0, 1, stroke.height, dtype=np.float32)[:, None, None]
         rgb = np.broadcast_to((warm * (1 - ramp) + bottom * ramp).round().astype(np.uint8),

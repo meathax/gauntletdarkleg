@@ -16,7 +16,6 @@ Deterministic: no generated detail.
 """
 import numpy as np
 import cv2
-from PIL import Image
 import hd_hud_metal as M
 
 S = 8

@@ -300,11 +300,14 @@ void FlashApplyToNode(const FlashState *s, gaddr node, gaddr guard)
  * touched), else 1. */
 int32_t FlashEffectStep(FlashState *s, gaddr node, gaddr guard)
 {
-    float period, phase;
+    int32_t fields;
+    float period, phase, step;
 
     if (!(0.0f < s->period))
         return 0;
-    phase = s->rate * (float)(GVAR(int32_t, G_FIELDS_THIS_FRAME) >> 1) + s->phase;
+    fields = GVAR(int32_t, G_FIELDS_THIS_FRAME);
+    step = (fields == 1 && GVAR(int32_t, 0x8021CC34u) == 1) ? 0.5f : (float)(fields >> 1);
+    phase = s->rate * step + s->phase;
     period = s->period;
     s->phase = phase;
     if (period <= phase) {

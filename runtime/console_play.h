@@ -46,6 +46,8 @@ constexpr uint32_t kCoinReady=0x8020E1E8u, kPricing=0x8020E214u;
 constexpr uint32_t kStrNone=0x8012BFC4u;          // "___"
 constexpr uint32_t kHealth=0x758u;
 constexpr uint32_t kState=0xC8u, kBarred=0xD0u, kCode=0x220u, kGold=0x7B0u, kContinueSeconds=0x94Cu, kContinueFields=0x950u;
+constexpr uint32_t kHelpActive=0x8021D09Cu, kHelpTimer=0x8021D0A8u, kHelpPause=0x8021D0C4u, kHelpLimit=0x8021D0C8u;
+constexpr uint32_t kHelpLimitArcade=0x80u;
 
 // Guest RAM, little-endian, physical = address & 0x1FFFFFFF; out of range reads 0, writes are dropped.
 struct Ram {
@@ -82,8 +84,8 @@ Refusal take_refusal();
 // Continues since start: paid (full health, gold taken) and free (half health, no gold).
 struct ContinueCounts { int paid=0, free=0; };
 ContinueCounts continue_counts();
-// Per host poll: hold free play and the continue counter (each only when its flag is set).
-void hold(const Ram &ram,bool hold_free_play,bool hold_continue);
+// Per host poll: hold free play, the continue counter, and help-message suppression (each only when its flag is set).
+void hold(const Ram &ram,bool hold_free_play,bool hold_continue,bool hide_notifications=false);
 
 // ---- Remembered heroes (setting skip_code_entry): the initials and code of every hero made or
 // entered on this PC are kept in <saves>/heroes.txt ("ABC 123 <last use> <slot>" per line), with the

@@ -53,6 +53,8 @@ public:
     // A named hero's start (docs/save_game.md): the title goes to black and takes no input until hide()
     // (the game's character select is up) or hold_start(false) (the start was given up: the title comes back).
     void hold_start(bool on);
+    // True once the start-game fade to black has reached full black (or when no start hold is active).
+    bool start_black() const;
     FrontEndScreen screen() const {return screen_;}
     bool active() const {return screen_!=FrontEndScreen::None;}
     bool confirming() const {return confirm_;}
@@ -110,10 +112,14 @@ public:
     void wake(){touch();}
     // Diagnostic (tests/pc_menu_capture.cpp): the title as it is once the launch picture is up (no black, awake).
     void skip_launch_gate();
+    // True once the game is attract-ready and the launch boot black curtain has started lifting on the title screen.
+    bool launch_revealed() const;
+    // True once the main menu text menu is actually appearing on the title screen (past boot/restart black hold).
+    bool title_menu_revealed() const;
     // The title has faded away for idleness (runtime/platform.cpp decides which inputs bring it back).
     bool asleep() const {return idle_hidden();}
 private:
-    // Five seconds by default. GDL_FRONT_END_IDLE=0 keeps diagnostics visible.
+    // Off (0) by default: the menus stay up. GDL_FRONT_END_IDLE=SECONDS brings the idle fade back.
     static double idle_seconds();
     bool idle_hidden() const;
     void touch();
@@ -147,7 +153,7 @@ private:
     int cursor_=0,player_=0,confirm_cursor_=1;
     bool in_play_=false,confirm_=false,ready_=false,gamepad_last_=false;
     int pad_style_=0;
-    double shown_at_=0,moved_at_=0;
+    double moved_at_=0;
     float highlight_=0; // animated cursor position (item index)
     float visible_=1;   // title fade: 1 shown, 0 hidden by idleness
     bool boot_asleep_=true; // the first title of a launch starts hidden until a wake input
@@ -168,6 +174,8 @@ private:
     uint32_t chooser_pad_=0;
     uint32_t menu_pad_=0;          // the controller that moved the cursor off Start Game
     bool starting_=false;          // a join began: the title goes to black
+    uint64_t start_hold_id_=0;     // ... or, with a held picture (presenter_picture.h), dissolves into the character select
+    double start_hold_at_=0;
     // Transitions (steady-clock seconds).
     Ramp curtain_;                 // black over the picture: 0 clear, 1 black
     bool hold_black_=false;        // keep black until the arcade is ready (boot, Exit to Menu)

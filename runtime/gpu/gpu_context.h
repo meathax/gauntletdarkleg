@@ -124,6 +124,8 @@ public:
     // Producer. Returns a texture nobody else uses, of at least the given size.
     SourceImage* begin_write(uint32_t width,uint32_t height);
     void end_write(SourceImage* image);
+    // A write that failed before end_write: forget it (nothing is published).
+    void cancel_write();
     // Consumer, once per displayed frame. Finished images wait in a short
     // queue (the simulation delivers them in bursts when it catches up after
     // a stall; showing only the newest dropped up to 18% of them). Returns the

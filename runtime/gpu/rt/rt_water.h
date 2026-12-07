@@ -19,15 +19,25 @@ namespace gdl::rt {
 struct WaterParams {
     float viewp[4] = {}, screen[4] = {}, rtsize[4] = {}, jitter[4] = {}, window[4] = {}, light[4] = {}, shadeg[4] = {};
     float max_ray = 300.0f, offset = 0.12f, eta = 1.0f / 1.33f;
+    bool need_refraction = true;    // false for solid ice / opaque water (solid_reflect only reads reflection)
     uint32_t surface_srv = 0;       // heap index of the water surface target (octahedral normal, view depth, coverage)
+    bool relight_on = false;
+    float relight[4] = {1.0f, 1.0f, 0.0f, 1.0f};   // s, p, floor, pre_scale
+    float relight_emit = 1.0f;
+    uint32_t light_count = 0;
+    float light_pos[16][4] = {};
+    float light_col[16][4] = {};
 };
 
 class RtWater {
 public:
     static constexpr uint32_t kSlots = 2;          // UAV descriptors used in the renderer's heap (reflection, refraction)
+    static constexpr uint32_t kCbStride = 1024;
+    static constexpr uint32_t kMaxRuns = 64;       // distinct constant slots per frame context (multiple flush_water runs per frame)
 
     RtWater(ID3D12Device* device, ID3D12DescriptorHeap* heap, uint32_t first_slot, uint32_t width, uint32_t height)
         : heap_(heap), first_(first_slot) {
+        try {  // the destructor does not run when a creation below throws: release what exists
         inc_ = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
         check(device->CreateRootSignature(0, kCSWater, sizeof kCSWater, __uuidof(ID3D12RootSignature), reinterpret_cast<void**>(&rs_)), "rt water root signature");
         D3D12_COMPUTE_PIPELINE_STATE_DESC cd{};
@@ -39,7 +49,7 @@ public:
             D3D12_RESOURCE_DESC rd{};
             rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D; rd.Width = width; rd.Height = height; rd.DepthOrArraySize = 1; rd.MipLevels = 1;
             rd.Format = DXGI_FORMAT_R16G16B16A16_FLOAT; rd.SampleDesc.Count = 1; rd.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
-            check(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr,
+            check(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, nullptr,
                                                   __uuidof(ID3D12Resource), reinterpret_cast<void**>(&tex_[i])), "rt water target");
             D3D12_UNORDERED_ACCESS_VIEW_DESC u{};
             u.Format = DXGI_FORMAT_R16G16B16A16_FLOAT; u.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
@@ -48,19 +58,21 @@ public:
         for (int c = 0; c < 2; ++c) {
             D3D12_HEAP_PROPERTIES hp{}; hp.Type = D3D12_HEAP_TYPE_UPLOAD;
             D3D12_RESOURCE_DESC rd{};
-            rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER; rd.Width = 1024; rd.Height = 1; rd.DepthOrArraySize = 1; rd.MipLevels = 1;
+            rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER; rd.Width = kCbStride * kMaxRuns; rd.Height = 1; rd.DepthOrArraySize = 1; rd.MipLevels = 1;
             rd.SampleDesc.Count = 1; rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
             check(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
                                                   __uuidof(ID3D12Resource), reinterpret_cast<void**>(&cb_[c])), "rt water constants");
             D3D12_RANGE none{0, 0};
             check(cb_[c]->Map(0, &none, reinterpret_cast<void**>(&cb_p_[c])), "map rt water constants");
         }
+        } catch (...) { release_all(); throw; }
     }
-    ~RtWater() {
-        for (auto* c : cb_) if (c) c->Release();
-        for (auto* t : tex_) if (t) t->Release();
-        if (pso_) pso_->Release();
-        if (rs_) rs_->Release();
+    ~RtWater() { release_all(); }
+    void release_all() {
+        for (auto*& c : cb_) if (c) { c->Release(); c = nullptr; }
+        for (auto*& t : tex_) if (t) { t->Release(); t = nullptr; }
+        if (pso_) { pso_->Release(); pso_ = nullptr; }
+        if (rs_) { rs_->Release(); rs_ = nullptr; }
     }
     RtWater(const RtWater&) = delete;
     RtWater& operator=(const RtWater&) = delete;
@@ -76,21 +88,40 @@ public:
         struct Cb {
             float viewp[4], screen[4], rtsize[4], jit[4], window[4], light[4], shadeg[4], rays[4];
             uint32_t idx0[4], idx1[4];
+            float rl0[4], lpos[16][4], lcol[16][4];
         } cb{};
+        static_assert(sizeof(Cb) <= 1024);
         std::memcpy(cb.viewp, p.viewp, 16); std::memcpy(cb.screen, p.screen, 16); std::memcpy(cb.rtsize, p.rtsize, 16);
         std::memcpy(cb.jit, p.jitter, 16); std::memcpy(cb.window, p.window, 16); std::memcpy(cb.light, p.light, 16);
         std::memcpy(cb.shadeg, p.shadeg, 16);
-        cb.rays[0] = p.max_ray; cb.rays[1] = p.offset; cb.rays[2] = p.eta;
-        cb.idx0[0] = p.surface_srv; cb.idx0[3] = first_; cb.idx1[0] = first_ + 1;
-        std::memcpy(cb_p_[ctx & 1], &cb, sizeof cb);
-        if (in_srv_) {
+        cb.rays[0] = p.max_ray; cb.rays[1] = p.offset; cb.rays[2] = p.eta; cb.rays[3] = p.relight_emit;
+        cb.idx0[0] = p.surface_srv; cb.idx0[1] = p.relight_on ? 1u : 0u; cb.idx0[2] = p.light_count > 16u ? 16u : p.light_count; cb.idx0[3] = first_;
+        cb.idx1[0] = first_ + 1; cb.idx1[1] = p.need_refraction ? 1u : 0u;
+        std::memcpy(cb.rl0, p.relight, 16);
+        if (cb.idx0[2] > 0) {
+            std::memcpy(cb.lpos, p.light_pos, cb.idx0[2] * 16);
+            std::memcpy(cb.lcol, p.light_col, cb.idx0[2] * 16);
+        }
+        static_assert(sizeof cb <= kCbStride);
+        const unsigned c = ctx & 1u;
+        const uint32_t slot = cb_slot_[c]++ & (kMaxRuns - 1u);
+        const uint64_t cb_off = static_cast<uint64_t>(slot) * kCbStride;
+        std::memcpy(cb_p_[c] + cb_off, &cb, sizeof cb);
+        const uint32_t ntex = p.need_refraction ? 2u : 1u;
+        {
             D3D12_RESOURCE_BARRIER b[2]{};
-            for (int i = 0; i < 2; ++i) barrier(b[i], tex_[i], D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-            cmd->ResourceBarrier(2, b);
+            UINT nb = 0;
+            for (uint32_t i = 0; i < ntex; ++i) {
+                if (in_srv_[i]) {
+                    barrier(b[nb++], tex_[i], D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                    in_srv_[i] = false;
+                }
+            }
+            if (nb) cmd->ResourceBarrier(nb, b);
         }
         cmd->SetComputeRootSignature(rs_);
         cmd->SetPipelineState(pso_);
-        cmd->SetComputeRootConstantBufferView(0, cb_[ctx & 1]->GetGPUVirtualAddress());
+        cmd->SetComputeRootConstantBufferView(0, cb_[c]->GetGPUVirtualAddress() + cb_off);
         cmd->SetComputeRootShaderResourceView(1, tlas);
         cmd->SetComputeRootShaderResourceView(2, geos);
         cmd->SetComputeRootShaderResourceView(3, vb);
@@ -98,10 +129,14 @@ public:
         const uint32_t gx = (static_cast<uint32_t>(p.window[2]) - static_cast<uint32_t>(p.window[0]) + 7) / 8;
         const uint32_t gy = (static_cast<uint32_t>(p.window[3]) - static_cast<uint32_t>(p.window[1]) + 7) / 8;
         if (gx && gy) cmd->Dispatch(gx, gy, 1);
-        D3D12_RESOURCE_BARRIER b[2]{};
-        for (int i = 0; i < 2; ++i) barrier(b[i], tex_[i], D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-        cmd->ResourceBarrier(2, b);
-        in_srv_ = true;
+        {
+            D3D12_RESOURCE_BARRIER b[2]{};
+            for (uint32_t i = 0; i < ntex; ++i) {
+                barrier(b[i], tex_[i], D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+                in_srv_[i] = true;
+            }
+            cmd->ResourceBarrier(ntex, b);
+        }
     }
 
 private:
@@ -124,7 +159,8 @@ private:
     ID3D12Resource* tex_[2] = {};
     ID3D12Resource* cb_[2] = {};
     uint8_t* cb_p_[2] = {};
-    bool in_srv_ = false;
+    uint32_t cb_slot_[2] = {};
+    bool in_srv_[2] = {true, true};
 };
 
 } // namespace gdl::rt

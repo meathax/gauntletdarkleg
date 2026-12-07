@@ -273,30 +273,21 @@ struct VoodooDevice::Impl {
     // Mutable: quiet_bus_ticks() (const) fills the same cache advance_bus uses.
     mutable bool deadline_cached=false;
     mutable uint64_t event_remaining=0;
-    // Every input of next_event() and the clock it is measured from. A guest
-    // access that leaves all of them unchanged leaves the cached deadline exact.
-    struct EventInputs {
-        Time now,screen_end,scanline_zero;
-        std::optional<Time> blank_start,blank_stop,operation_end;
-        bool is_stalled=false;
-        bool operator==(const EventInputs&)const=default;
-    };
-    EventInputs event_inputs()const{return {now,screen_end,scanline_zero,blank_start,blank_stop,operation_end,is_stalled};}
+    uint32_t event_inputs_gen=0;
     // The deadline cache is invalid while an access runs (owner callbacks may
     // advance the device and must recompute it, as before). Afterwards it is
     // restored only when the access changed neither the clock nor any input of
-    // next_event(), so the restored value equals a fresh short_delta(next_event(),now).
+    // next_event() (tracked by event_inputs_gen), avoiding a 120-byte copy/memcmp.
     struct DeadlineScope {
-        Impl& p;bool was_cached;uint64_t remaining;
-        explicit DeadlineScope(Impl& impl):p(impl),was_cached(impl.deadline_cached),remaining(impl.event_remaining) {
-            if(was_cached)before=p.event_inputs();
+        Impl& p;bool was_cached;uint64_t remaining;uint32_t gen;
+        explicit DeadlineScope(Impl& impl)
+            :p(impl),was_cached(impl.deadline_cached),remaining(impl.event_remaining),gen(impl.event_inputs_gen) {
             p.deadline_cached=false;
         }
         ~DeadlineScope() {
-            if(was_cached&&!p.deadline_cached&&p.event_inputs()==before){p.event_remaining=remaining;p.deadline_cached=true;}
+            if(was_cached&&!p.deadline_cached&&p.event_inputs_gen==gen){p.event_remaining=remaining;p.deadline_cached=true;}
             else p.deadline_cached=false;
         }
-        EventInputs before{};
     };
 
     std::optional<Time> operation_end;
@@ -477,6 +468,7 @@ struct VoodooDevice::Impl {
         scanline_zero=now.plus_atto(until_position(0));
         if(vpos()==0)last_partial_scanline=0;
         blank_start=now.plus_atto(until_position(vsyncstart));
+        ++event_inputs_gen;
         const uint32_t fw=visible_right-xoffs+1,fh=visible_bottom-yoffs+1;
         if(scanout.width!=fw||scanout.height!=fh) {
             scanout.width=fw;scanout.height=fh;scanout.rgba.assign(size_t(fw)*fh,0xff000000u);
@@ -561,7 +553,7 @@ struct VoodooDevice::Impl {
 #endif
             if(callbacks.frame)callbacks.frame(scanout);
         }
-        phase=0;screen_end=now.plus_atto(period);
+        phase=0;screen_end=now.plus_atto(period);++event_inputs_gen;
     }
     void complete_swap() {
         update_partial(int32_t(vpos()));
@@ -570,15 +562,15 @@ struct VoodooDevice::Impl {
         if(dump)dump_layout();
         if(swaps_pending)--swaps_pending;
         blank_count=0;swap_pending=false;
-        if(busy()){operation_end=now;flush_fifos();}
+        if(busy()){operation_end=now;++event_inputs_gen;flush_fifos();}
         check_stall();
     }
     void start_blank() {
-        blank_start.reset();
+        blank_start.reset();++event_inputs_gen;
         if(busy())flush_fifos();
         blank_count=std::min(blank_count+1,250u);
         if(swap_pending&&blank_count>=bits(swap_command,1,8))complete_swap();
-        blank_stop=now.plus_atto(until_position(0));
+        blank_stop=now.plus_atto(until_position(0));++event_inputs_gen;
         is_vblank=true;if(callbacks.vblank)callbacks.vblank(true);
         if(bits(reg(R::reg_intrCtrl),2)) {
             store(R::reg_intrCtrl,(reg(R::reg_intrCtrl)&~0x80000000u)|(1u<<8));notify_irq(true);
@@ -586,7 +578,7 @@ struct VoodooDevice::Impl {
     }
     void stop_blank() {
         blank_stop.reset();is_vblank=false;if(callbacks.vblank)callbacks.vblank(false);
-        blank_start=now.plus_atto(until_position(vsyncstart));
+        blank_start=now.plus_atto(until_position(vsyncstart));++event_inputs_gen;
         if(bits(reg(R::reg_intrCtrl),3)) {
             store(R::reg_intrCtrl,(reg(R::reg_intrCtrl)&~0x80000000u)|(1u<<9));notify_irq(true);
         }
@@ -595,7 +587,7 @@ struct VoodooDevice::Impl {
         if(!is_stalled)return;
         const auto i0=reg(R::reg_fbiInit0);
         bool resume=bits(i0,13)?memory.items()<64*bits(i0,14,11):pci.free()>2*bits(i0,6,5);
-        if(resume||!busy())is_stalled=false;
+        if(resume||!busy()){is_stalled=false;++event_inputs_gen;}
     }
     void enqueue(uint32_t address,uint32_t data,uint32_t mask) {
         if(!(mask&0xffff0000u))address|=WordFifo::NO_16_31;
@@ -610,9 +602,9 @@ struct VoodooDevice::Impl {
                 if(memory.free()<2)fail("framebuffer FIFO overflow");
                 const auto pair=pci.pop_pair();memory.push_pair(pair);
             }
-            if(bits(i0,4)&&memory.items()>=64*bits(i0,14,11))is_stalled=true;
+            if(bits(i0,4)&&memory.items()>=64*bits(i0,14,11)){is_stalled=true;++event_inputs_gen;}
         }
-        if(bits(i0,4)&&pci.free()<=2*bits(i0,6,5))is_stalled=true;
+        if(bits(i0,4)&&pci.free()<=2*bits(i0,6,5)){is_stalled=true;++event_inputs_gen;}
     }
     uint32_t execute_register(uint16_t target,uint32_t data,bool normalized_chipmask=false) {
         uint32_t index=target&255,chipmask=(target>>8)&15;
@@ -843,16 +835,16 @@ struct VoodooDevice::Impl {
         try {
             while(operation_end&&*operation_end<=now) {
                 const uint32_t cost=execute_fifos();
-                if(!cost){operation_end.reset();break;}
+                if(!cost){operation_end.reset();++event_inputs_gen;break;}
                 // Immediate swaps may have moved operation_end to now.
-                operation_end=operation_end->plus_gpu(cost);
+                operation_end=operation_end->plus_gpu(cost);++event_inputs_gen;
             }
         } catch(...) {in_flush=false;throw;}
         in_flush=false;check_stall();
     }
     void start_command_fifo_if_idle() {
         if(busy())return;
-        const uint32_t cost=execute_command_fifo();if(cost)operation_end=now.plus_gpu(cost);
+        const uint32_t cost=execute_command_fifo();if(cost){operation_end=now.plus_gpu(cost);++event_inputs_gen;}
     }
     void write(uint32_t address,uint32_t value,uint32_t mask) {
         if(address>=0x1000000||(address&3))fail("unaligned/out-of-range PCI write");
@@ -874,7 +866,7 @@ struct VoodooDevice::Impl {
             if(index==R::reg_swapbufferCMD)++swaps_pending;
             if(bits(reg(R::reg_fbiInit7),8)){++ignored_fifo_writes;return;}
             if(pending&&(init_en&2)){enqueue(encoded,value,mask);return;}
-            const uint32_t cost=execute_register(encoded,value,true);if(cost)operation_end=now.plus_gpu(cost);
+            const uint32_t cost=execute_register(encoded,value,true);if(cost){operation_end=now.plus_gpu(cost);++event_inputs_gen;}
         } else if(address<0x800000) {
             if(pending&&(init_en&2))enqueue(WordFifo::TYPE_LFB|((address-0x400000)/4),value,mask);
             else lfb_write(address-0x400000,value,mask);
@@ -965,7 +957,7 @@ struct VoodooDevice::Impl {
                     if(now.sec==UINT64_MAX)fail("clock overflow");
                     fraction-=second;++now.sec;
                 }
-                now.atto=fraction;phase+=delta;event_remaining-=delta;
+                now.atto=fraction;phase+=delta;event_remaining-=delta;++event_inputs_gen;
                 if(phase>=period)fail("cached advance crossed an unhandled screen deadline");
                 return;
             }
@@ -973,14 +965,14 @@ struct VoodooDevice::Impl {
         advance_to(now.plus_bus(ticks));
     }
     void advance_to(Time target) {
-        deadline_cached=false;
+        deadline_cached=false;++event_inputs_gen;
         while(true) {
             Time next=next_event();
             if(target<next){step_to(target);return;}
             if(next<now)next=now;
             step_to(next);
             if(screen_end<=now)screen_frame();
-            if(scanline_zero<=now){last_partial_scanline=0;scanline_zero=now.plus_atto(until_position(0));}
+            if(scanline_zero<=now){last_partial_scanline=0;scanline_zero=now.plus_atto(until_position(0));++event_inputs_gen;}
             if(blank_start&&*blank_start<=now)start_blank();
             if(blank_stop&&*blank_stop<=now)stop_blank();
             if(is_stalled&&operation_end&&*operation_end<=now)flush_fifos();
@@ -1000,6 +992,7 @@ uint64_t VoodooDevice::quiet_bus_ticks()const noexcept{
     const uint64_t next=p.event_remaining;
     return next?(next-1)/bus_tick:0;
 }
+uint32_t VoodooDevice::event_generation()const noexcept{return impl_->event_inputs_gen;}
 void VoodooDevice::advance_attoseconds(uint64_t attoseconds){impl_->advance_to(impl_->now.plus_atto(attoseconds));}
 uint32_t VoodooDevice::read(uint32_t offset,uint32_t){Impl::DeadlineScope guard(*impl_);return impl_->read(offset);}
 void VoodooDevice::write(uint32_t offset,uint32_t value,uint32_t mask){Impl::DeadlineScope guard(*impl_);impl_->write(offset,value,mask);}
@@ -1050,7 +1043,7 @@ void VoodooDevice::state(gdl::StateArchive& ar) {
         p.scanout.width!=p.visible_right-p.xoffs+1||p.scanout.height!=p.visible_bottom-p.yoffs+1)))
         throw std::runtime_error("invalid video checkpoint");
     if(ar.reading()) {
-        p.deadline_cached=false;p.command_scratch_active=false;p.clut_dirty=true;
+        p.deadline_cached=false;++p.event_inputs_gen;p.command_scratch_active=false;p.clut_dirty=true;
         if(p.dump) {
             p.dump->record(VoodooDump::reset,{});p.dumped_layout.fill(~0u);p.dumped_clut_valid=false;
             p.dump_layout();p.dump->record(VoodooDump::init_enable,{p.init_en});

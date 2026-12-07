@@ -189,7 +189,7 @@ bool pillarbox_off() { static const bool off = env_number("GDL_SCENE_PILLARBOX",
 constexpr const char* kRecreateOptions[] = {
     "GDL_SCENE_RT_WORLD", "GDL_SCENE_RT_VOLUMETRICS", "GDL_SCENE_PT", "GDL_SCENE_CONTACT_SHADOWS", "GDL_SCENE_RT_SHADOW_LIGHTS", "GDL_SCENE_MATERIAL_MAPS",
     "GDL_SCENE_PARALLAX_RELIEF", "GDL_SCENE_WATER_QUALITY", "GDL_SCENE_GPU_FX", "GDL_SCENE_DECALS", "GDL_SCENE_DRAW_DISTANCE",
-    "GDL_SCENE_SPECIAL_FX", "GDL_SCENE_SPFX_FLASH", "GDL_SCENE_SPFX_DISTORTION", "GDL_SCENE_REDUCED_MOTION",   // special_fx (renderer constructor)
+    "GDL_SCENE_SPECIAL_FX", "GDL_SCENE_TURBO_CUES", "GDL_SCENE_SPFX_FLASH", "GDL_SCENE_SPFX_DISTORTION", "GDL_SCENE_REDUCED_MOTION",   // special_fx (renderer constructor)
     "GDL_SCENE_SKY",
     "GDL_SCENE_AUTO_EXPOSURE",   // auto exposure and tone curve (scene_exposure.h): its passes exist only when on
     "GDL_SCENE_LIGHTING_MOOD", "GDL_SCENE_RT_SPECULAR",   // lighting mood and traced specular (scene_relight.h)
@@ -198,6 +198,7 @@ constexpr const char* kRecreateOptions[] = {
     "GDL_SCENE_LIVING_FOG",   // living fog (scene_fog_flow.h, rt_fog.hlsl): its passes exist only when on
     "GDL_SCENE_CHARACTER_SHADING", "GDL_SCENE_DELIT",
     "GDL_SCENE_BOUNCE_QUALITY", "GDL_SCENE_BOUNCE_DEPTH", "GDL_SCENE_TRANSLUCENT_SHADOWS",   // bounce / shadow
+    "GDL_SCENE_RT_REFLECTIONS", "GDL_SCENE_GOD_RAYS", "GDL_SCENE_WEATHER", "GDL_SCENE_INTERACTIVE_SURFACES", "GDL_SCENE_WORLD_PROPS", "GDL_SCENE_COLOR_GRADING",
     "GDL_SCENE_PROPS",    // 3D pickups: the pack is loaded when the renderer is created (load_props)
     "GDL_SCENE_ARROWS",   // smooth floor arrows (read by the renderer constructor)
     "GDL_SCENE_SLIME", "GDL_SCENE_SLIME_SPAWNERS"};   // living slimes / slime generators: both change the scene shader source
@@ -212,7 +213,7 @@ std::string recreate_option_default(const std::string& name) {
     if (name == "GDL_SCENE_DELIT") return "auto";       // de-lit albedo (scene_delit.h): unset = auto
     if (name == "GDL_SCENE_DRAW_DISTANCE") return "arcade";
     if (name == "GDL_SCENE_LIGHTING_MOOD") return "arcade";   // lighting mood (scene_relight.h): unset = arcade
-    if (name == "GDL_SCENE_PROPS") return "0";          // 3D pickups: unset = off
+    if (name == "GDL_SCENE_PROPS" || name == "GDL_SCENE_WORLD_PROPS") return "0";          // 3D pickups & world props: unset = off
     if (name == "GDL_SCENE_ARROWS") return "1";         // smooth floor arrows: unset = on
     if (name == "GDL_SCENE_SLIME" || name == "GDL_SCENE_SLIME_SPAWNERS") return "1";   // slime shading: unset = on
     if (name == "GDL_SCENE_RT_SHADOW_LIGHTS") return "4";   // gdl::rt::kDefaultShadowLights
@@ -697,7 +698,7 @@ private:
                 w_last_state_ = st.game_state; w_last_models_ = st.model_count; w_last_model_sig_ = sig; w_have_last_ = true;
                 if (item->flush || forget_.exchange(false) || !w_started_) {
                     if (const uint32_t v = content_variant_.load(); v != w_content_variant_) { w_content_.clear(); w_content_variant_ = v; }
-                    w_meshes_.clear(); w_textures_.clear(); w_lightmaps_.clear(); if (w_tsrc_) { w_tsrc_->reset(); w_prewarm_tsrc_->reset(); }
+                    w_meshes_.clear(); w_textures_.clear(); w_lightmaps_.clear(); w_tex_pending_.clear(); w_lm_pending_.clear(); if (w_tsrc_) { w_tsrc_->reset(); w_prewarm_tsrc_->reset(); }
                     prewarm_ = Prewarm{}; prewarm_.active = prewarm_enabled_ && prepare_; w_started_ = true;
                 }
                 if (prewarm_.active) w_ram_ = ram;      // the snapshot the pre-warming reads
@@ -746,13 +747,85 @@ private:
         PreparedTex out; out.tid = tid;
         gdl::scene::TextureDesc d; gdl::scene::TextureKey key;
         if (w_tsrc_->describe(ram, tid, d) && w_tsrc_->resolve(ram, tid, key)) {
-            out.tex = content(key);
-            if (!out.tex && !have_renderer()) { w_textures_.erase(tid); return; }     // not created yet: the renderer builds it itself
             out.texture_mode = d.texture_mode;
             if ((d.flags & 0x20) && d.uv_slot < 20) out.uv_slot = static_cast<int16_t>(d.uv_slot);
             out.aspect = static_cast<uint8_t>((d.tlod >> 20) & 7);
+            const auto it = w_content_.find(key);
+            if (it != w_content_.end()) {
+                ++content_hits_;
+                out.tex = it->second;
+                item.textures.push_back(std::move(out));
+                return;
+            }
+            if (!optional) {
+                w_tex_pending_.push_back(PendingTex{std::move(out), std::move(key)});
+                return;
+            }
+            out.tex = content(key);
+            if (!out.tex && !have_renderer()) { w_textures_.erase(tid); return; }     // not created yet: the renderer builds it itself
         } else if (optional) { w_textures_.erase(tid); return; }
         item.textures.push_back(std::move(out));
+    }
+    // World textures missed in w_content_ during prepare(): deduplicated by content key and built across
+    // lm_threads_ threads (HD texture PNG/WebP decode, mip chain, material pack, placed D3D12 upload), just as
+    // build_lightmaps() does, so level / hub transitions (e.g. character select -> journey hub) do not stall on
+    // one core for ~1.5 s.
+    void build_textures(Item& item) {
+        if (w_tex_pending_.empty()) return;
+        std::vector<PendingTex> list; list.swap(w_tex_pending_);
+        std::vector<gdl::scene::TextureKey> unique_keys;
+        std::vector<size_t> key_idx(list.size());
+        std::unordered_map<gdl::scene::TextureKey, size_t, KeyHash> seen;
+        seen.reserve(list.size());
+        for (size_t i = 0; i < list.size(); ++i) {
+            auto [it, inserted] = seen.emplace(list[i].key, unique_keys.size());
+            if (inserted) unique_keys.push_back(list[i].key);
+            key_idx[i] = it->second;
+        }
+        std::vector<std::shared_ptr<gdl::scene_render::PreparedTexture>> built(unique_keys.size());
+        std::atomic<int64_t> read_ns{0}, create_ns{0};
+        std::atomic<uint64_t> built_count{0};
+        {
+            std::lock_guard lock(renderer_mutex_);
+            if (!renderer_) { for (const auto& p : list) w_textures_.erase(p.out.tid); return; }
+            std::atomic<size_t> next{0};
+            auto run = [&] {
+                for (size_t i; (i = next.fetch_add(1)) < unique_keys.size();) {
+                    try {
+                        gdl::scene::Image img;
+                        const auto r0 = Clock::now();
+                        const bool read_ok = w_tsrc_->read(unique_keys[i], img);
+                        const auto r1 = Clock::now();
+                        read_ns.fetch_add(std::chrono::duration_cast<std::chrono::nanoseconds>(r1 - r0).count(), std::memory_order_relaxed);
+                        if (!read_ok) continue;
+                        built[i] = renderer_->prepare_texture(img.rgba.data(), img.width, img.height, 0, true, unique_keys[i].character_model);
+                        create_ns.fetch_add(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - r1).count(), std::memory_order_relaxed);
+                        built_count.fetch_add(1, std::memory_order_relaxed);
+                    } catch (const std::exception&) {}
+                }
+            };
+            const unsigned threads = unique_keys.size() >= 4 ? std::min<unsigned>(lm_threads_, static_cast<unsigned>(unique_keys.size())) : 1u;
+            std::vector<std::thread> pool;
+            struct PoolJoin { std::vector<std::thread>& p; ~PoolJoin() { for (std::thread& t : p) if (t.joinable()) t.join(); } } join_pool{pool};   // a throw while starting or running must not leave joinable threads (std::terminate)
+            for (unsigned k = 1; k < threads; ++k) pool.emplace_back([&] {
+                SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                run();
+            });
+            run();
+            for (std::thread& t : pool) t.join();
+        }
+        w_read_ms_ += double(read_ns.load(std::memory_order_relaxed)) * 1e-6;
+        w_create_ms_ += double(create_ns.load(std::memory_order_relaxed)) * 1e-6;
+        const uint64_t n = built_count.load(std::memory_order_relaxed);
+        w_built_ += n;
+        content_built_ += n;
+        if (w_content_.size() + unique_keys.size() >= content_limit) w_content_.clear();
+        for (size_t i = 0; i < unique_keys.size(); ++i)
+            if (built[i]) w_content_.emplace(std::move(unique_keys[i]), built[i]);
+        for (size_t i = 0; i < list.size(); ++i) {
+            list[i].out.tex = built[key_idx[i]];
+            item.textures.push_back(std::move(list[i].out));
+        }
     }
     bool have_renderer() { std::lock_guard lock(renderer_mutex_); return renderer_ != nullptr; }
     // The GPU texture with these texels: from the content cache, or read from the disk image, decoded and
@@ -847,7 +920,11 @@ private:
         };
         const unsigned threads = list.size() >= 16 && lm_cache_ ? lm_threads_ : 1;
         std::vector<std::thread> pool;
-        for (unsigned k = 1; k < threads; ++k) pool.emplace_back(run);
+        struct PoolJoin { std::vector<std::thread>& p; ~PoolJoin() { for (std::thread& t : p) if (t.joinable()) t.join(); } } join_pool{pool};   // a throw while starting or running must not leave joinable threads (std::terminate)
+        for (unsigned k = 1; k < threads; ++k) pool.emplace_back([&] {
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+            run();
+        });
         run();
         for (std::thread& t : pool) t.join();
         for (size_t i = 0; i < list.size(); ++i) {
@@ -967,6 +1044,7 @@ private:
                 }
             }
         }
+        build_textures(item);
     }
 
     // ------------------------------------------------------------ presenter thread
@@ -1526,7 +1604,7 @@ private:
         ro.pbr_texture_detail = static_cast<unsigned>(std::clamp(env_number("GDL_SCENE_PBR_TEXTURES", 0), 0.0, 2.0));
         ro.transparent_surfaces = static_cast<unsigned>(std::clamp(env_number("GDL_SCENE_TRANSPARENCY", 0), 0.0, 1.0));
         ro.environment_lighting = static_cast<unsigned>(std::clamp(env_number("GDL_SCENE_ENVIRONMENT", 0), 0.0, 2.0));
-        ro.geometry_detail = static_cast<unsigned>(std::clamp(env_number("GDL_SCENE_GEOMETRY", 0), 0.0, 2.0));
+        ro.geometry_detail = static_cast<unsigned>(std::clamp(env_number("GDL_SCENE_GEOMETRY", 0), 0.0, 3.0));
         ro.adaptive_quality = 0;
         ro.enhancements = static_cast<unsigned>(env_number("GDL_SCENE_ENHANCEMENTS", 0)) & gdl::scene::kSceneEnhancementMask;
         ro.gore_level = static_cast<unsigned>(env_gore_level());
@@ -1538,19 +1616,19 @@ private:
         ro.jitter = jitter_; ro.jitter_phases = jitter_phases_;
         ro.upscale_ratio = jitter_ && w ? float(region_w_ ? region_w_ : w) / float(w) : 1.0f;
         // 2D layer (HUD, text, blits) apart from the 3D picture: at output resolution, or on the arcade grid
-        uint32_t& layer_width_ = plan.layer_width; uint32_t& layer_height_ = plan.layer_height; float& layer_aspect_ = plan.layer_aspect;
+        uint32_t& plan_layer_width = plan.layer_width; uint32_t& plan_layer_height = plan.layer_height; float& plan_layer_aspect = plan.layer_aspect;
         // widescreen with the HUD in its 4:3 layout: the layer is 4:3 and the presenter puts it where the 4:3 picture
         // would be, so HUD, text and 2D screens keep the size and place they have at 4:3
         const bool hud_4_3 = aspect > 4.0f / 3.0f + 0.01f;
         if (hud_style_ == HudStyle::highres) {   // output size, after the upscaler
-            layer_height_ = region_h_ ? region_h_ : h;
-            layer_width_ = hud_4_3 ? static_cast<uint32_t>(std::lround(layer_height_ * 4.0 / 3.0)) : (region_w_ ? region_w_ : w);
+            plan_layer_height = region_h_ ? region_h_ : h;
+            plan_layer_width = hud_4_3 ? static_cast<uint32_t>(std::lround(plan_layer_height * 4.0 / 3.0)) : (region_w_ ? region_w_ : w);
             // same parity as the picture's width: the centred 4:3 HUD then has equal margins and maps 1:1 (presenter, hud_layout.h)
-            if (hud_4_3 && region_w_ && ((layer_width_ ^ region_w_) & 1u)) ++layer_width_;
+            if (hud_4_3 && region_w_ && ((plan_layer_width ^ region_w_) & 1u)) ++plan_layer_width;
         }
-        else if (hud_style_ == HudStyle::original) { layer_height_ = 384; layer_width_ = hud_4_3 ? 512u : static_cast<uint32_t>(std::lround(384.0 * double(aspect))); }
-        if (hud_4_3 && layer_width_) layer_aspect_ = 4.0f / 3.0f;
-        ro.layer_width = layer_width_; ro.layer_height = layer_height_;
+        else if (hud_style_ == HudStyle::original) { plan_layer_height = 384; plan_layer_width = hud_4_3 ? 512u : static_cast<uint32_t>(std::lround(384.0 * double(aspect))); }
+        if (hud_4_3 && plan_layer_width) plan_layer_aspect = 4.0f / 3.0f;
+        ro.layer_width = plan_layer_width; ro.layer_height = plan_layer_height;
         ro.layer_arcade_grid = hud_style_ == HudStyle::original;
         ro.fill_hud_band = hud_4_3 && env_number("GDL_SCENE_FILL_BAND", 1) != 0;
         std::error_code ec;
@@ -1749,6 +1827,8 @@ private:
             return h;
         }
     };
+    struct PendingTex { PreparedTex out; gdl::scene::TextureKey key; };
+    std::vector<PendingTex> w_tex_pending_;
     std::unordered_map<gdl::scene::TextureKey, std::shared_ptr<gdl::scene_render::PreparedTexture>, KeyHash> w_content_;
     uint64_t w_texture_revision_=0;
     std::mutex lm_cache_mutex_;
@@ -1985,13 +2065,13 @@ struct OffscreenDiagnostic {
                 for (size_t pos = 0; pos < all.size();) {
                     const size_t end = std::min(all.find('|', pos), all.size()), colon = all.find(':', pos);
                     if (colon < end) {
-                        ApplyStep step{std::strtod(all.substr(pos, colon - pos).c_str(), nullptr), all.substr(colon + 1, end - colon - 1), {}};
-                        for (size_t q = 0; q < step.text.size();) {
-                            const size_t stop_at = std::min(step.text.find(';', q), step.text.size()), eq = step.text.find('=', q);
-                            if (eq < stop_at) step.variables.emplace_back(step.text.substr(q, eq - q), step.text.substr(eq + 1, stop_at - eq - 1));
+                        ApplyStep entry{std::strtod(all.substr(pos, colon - pos).c_str(), nullptr), all.substr(colon + 1, end - colon - 1), {}};
+                        for (size_t q = 0; q < entry.text.size();) {
+                            const size_t stop_at = std::min(entry.text.find(';', q), entry.text.size()), eq = entry.text.find('=', q);
+                            if (eq < stop_at) entry.variables.emplace_back(entry.text.substr(q, eq - q), entry.text.substr(eq + 1, stop_at - eq - 1));
                             q = stop_at + 1;
                         }
-                        apply_script.push_back(std::move(step));
+                        apply_script.push_back(std::move(entry));
                     }
                     pos = end + 1;
                 }
@@ -2019,11 +2099,11 @@ struct OffscreenDiagnostic {
                     if (cls >= 0) last_class = cls;
                 }
                 if (apply_next < apply_script.size() && now >= apply_script[apply_next].at) {
-                    const ApplyStep& step = apply_script[apply_next++];
+                    const ApplyStep& entry = apply_script[apply_next++];
                     const uint64_t before = g_creations.load();
-                    gdl::gpu::scene_source_apply(step.variables);
+                    gdl::gpu::scene_source_apply(entry.variables);
                     for (int k = 0; k < 300 && !stop.load() && g_creations.load() == before; ++k) std::this_thread::sleep_for(std::chrono::milliseconds(10));
-                    std::fprintf(stderr, "APPLY SCRIPT at %.1f s: %s -> renderer creations %llu -> %llu\n", now, step.text.c_str(),
+                    std::fprintf(stderr, "APPLY SCRIPT at %.1f s: %s -> renderer creations %llu -> %llu\n", now, entry.text.c_str(),
                                  (unsigned long long)before, (unsigned long long)g_creations.load());
                     continue;
                 }

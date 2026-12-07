@@ -25,6 +25,7 @@ public:
     static constexpr uint32_t dsp_clock_hz=16000000;
     static constexpr size_t boot_rom_bytes=32768,dram_words=0x200000;
     explicit Dcs2(const uint8_t* boot_rom,size_t length);
+    ~Dcs2();
     Dcs2(const Dcs2&)=delete;
     Dcs2(Dcs2&&)=delete; // fetch_view_ points into this object's own members
     Dcs2& operator=(Dcs2&&)=delete;
@@ -82,7 +83,7 @@ public:
                                              uint32_t numerator,uint32_t denominator)>;
     void set_stem_roles(std::vector<StemRole> roles);
     void set_stem_pcm_callback(StemPcmCallback callback){stem_pcm_=std::move(callback);}
-    unsigned stem_shadow_count()const noexcept{return unsigned(shadows_.size());}
+    unsigned stem_shadow_count()const noexcept{return unsigned(shadow_workers_.empty()?shadows_.size():shadow_workers_.size());}
     // replay_seconds: wall time the shadows used, estimated from every 64th call.
     struct StemStats {uint64_t blocks=0,journal_entries=0,journal_peak=0,desyncs=0,created=0,fifo_overflow=0;double replay_seconds=0;};
     const StemStats& stem_stats()const noexcept{return stem_stats_;}
@@ -233,8 +234,11 @@ private:
     bool is_shadow_=false,journaling_=false,roles_pending_=false;
     unsigned sample_counter_=0,verify_calls_=0;
     unsigned depth_=0;
+    struct ShadowWorker;
     std::vector<JEntry> journal_;
     std::vector<std::unique_ptr<Dcs2>> shadows_;
+    std::vector<std::unique_ptr<ShadowWorker>> shadow_workers_;
+    uint64_t last_shadow_sync_=0;
     std::vector<StemRole> pending_roles_;
     std::deque<PcmBlock> primary_blocks_,shadow_blocks_;
     StemPcmCallback stem_pcm_;
@@ -255,8 +259,11 @@ private:
     void shadow_drain_outputs();
     void apply_roles();
     bool outer_exit();
+    void stop_shadow_workers(bool drain);
+    bool flush_shadow_journal(bool force);
+    bool drain_shadow_blocks(bool wait_for_all);
     void drop_shadows(const char* reason);
-    void after_restore(){if(!is_shadow_&&(journaling_||!shadows_.empty())){drop_shadows(nullptr);roles_pending_=!pending_roles_.empty();}}
+    void after_restore(){if(!is_shadow_&&(journaling_||!shadows_.empty()||!shadow_workers_.empty())){drop_shadows(nullptr);roles_pending_=!pending_roles_.empty();}}
     DcsCommandFilter host_filter_;  // host sound overhaul only; not board state, never archived
     // Cached static proof only: the core still checks IRQ/trace/loop state,
     // and the board still bounds every interval before timer/mailbox events.

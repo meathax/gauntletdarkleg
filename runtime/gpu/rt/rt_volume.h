@@ -39,11 +39,11 @@ struct VolumeLook {
 inline VolumeLook volume_look(int realm) {
     VolumeLook l;
     switch (realm) {
-    case 1:  l.density = 1.00f; l.gain = 1.00f; l.anisotropy = 0.50f; l.tint[0] = 1.00f; l.tint[1] = 0.93f; l.tint[2] = 0.82f; l.air_tau = 0.10f; break;                      // castle: torchlit dust
-    case 2:  l.density = 1.00f; l.gain = 0.60f; l.anisotropy = 0.40f; l.tint[0] = 1.00f; l.tint[1] = 0.80f; l.tint[2] = 0.62f; l.air_tau = 0.12f; l.bank = 0.35f; break;     // mountain: haze lit by lava
-    case 3:  l.density = 0.80f; l.gain = 1.10f; l.anisotropy = 0.60f; l.tint[0] = 1.00f; l.tint[1] = 0.92f; l.tint[2] = 0.74f; l.air_tau = 0.12f; l.key = 1.3f; break;       // desert: sun shafts in dust
-    case 4:  l.density = 1.00f; l.gain = 0.75f; l.anisotropy = 0.60f; l.tint[0] = 0.90f; l.tint[1] = 1.00f; l.tint[2] = 0.82f; l.air_tau = 0.10f; l.bank = 0.55f; l.key = 1.2f; break;   // forest: ground mist, canopy shafts
-    case 5:  l.density = 1.00f; l.gain = 1.00f; l.anisotropy = 0.50f; l.tint[0] = 1.00f; l.tint[1] = 0.90f; l.tint[2] = 0.78f; l.air_tau = 0.12f; break;                      // temple
+    case 1:  l.density = 1.00f; l.gain = 1.00f; l.anisotropy = 0.55f; l.tint[0] = 1.00f; l.tint[1] = 0.93f; l.tint[2] = 0.82f; l.air_tau = 0.10f; break;                      // castle: torchlit dust
+    case 2:  l.density = 1.00f; l.gain = 0.60f; l.anisotropy = 0.42f; l.tint[0] = 1.00f; l.tint[1] = 0.80f; l.tint[2] = 0.62f; l.air_tau = 0.12f; l.bank = 0.35f; break;     // mountain: haze lit by lava
+    case 3:  l.density = 0.80f; l.gain = 1.10f; l.anisotropy = 0.62f; l.tint[0] = 1.00f; l.tint[1] = 0.92f; l.tint[2] = 0.74f; l.air_tau = 0.12f; l.key = 1.3f; break;       // desert: sun shafts in dust
+    case 4:  l.density = 1.00f; l.gain = 0.75f; l.anisotropy = 0.62f; l.tint[0] = 0.90f; l.tint[1] = 1.00f; l.tint[2] = 0.82f; l.air_tau = 0.10f; l.bank = 0.55f; l.key = 1.2f; break;   // forest: ground mist, canopy shafts
+    case 5:  l.density = 1.00f; l.gain = 1.00f; l.anisotropy = 0.58f; l.tint[0] = 1.00f; l.tint[1] = 0.90f; l.tint[2] = 0.78f; l.air_tau = 0.12f; break;                      // temple: golden incense shafts
     case 6:  l.density = 1.00f; l.gain = 0.80f; l.anisotropy = 0.35f; l.tint[0] = 1.00f; l.tint[1] = 0.62f; l.tint[2] = 0.45f; l.air_tau = 0.14f; l.bank = 0.30f; break;     // hell: ember haze, kept thin
     case 7:  l.density = 0.80f; l.gain = 0.95f; l.anisotropy = 0.50f; l.tint[0] = 1.00f; l.tint[1] = 0.95f; l.tint[2] = 0.85f; l.air_tau = 0.08f; l.key = 1.1f; break;       // town
     case 8:  l.density = 1.00f; l.gain = 1.00f; l.anisotropy = 0.45f; l.tint[0] = 1.00f; l.tint[1] = 0.90f; l.tint[2] = 0.80f; l.air_tau = 0.12f; break;                      // battleground: smoke and dust
@@ -83,6 +83,10 @@ struct VolumeParams {
     float view_to_world[12] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0}; // current view -> world, 3 rows
     bool history_valid = false;
     uint32_t srv_depth = 0, srv_gbuf = 0, srv_albedo = 0, srv_motion = 0, srv_material = 0;
+    int god_rays = 0;               // 0 off, 1 standard, 2 high (crepuscular sun/moon volumetric shafts)
+    float god_ray_dir[3] = {0, 1, 0}; // view-space unit direction towards sun/moon
+    float god_ray_rgb[3] = {1, 1, 1}; // shaft tint
+    float god_ray_strength = 0.0f;
 };
 
 // The ray-traced scene of the frame (RtLighting accessors); tlas 0 = none
@@ -95,43 +99,45 @@ struct VolumeTimings { double volume_ms = 0, contact_ms = 0, apply_ms = 0; };
 // ---------------------------------------------------------------- living fog (GDL_SCENE_LIVING_FOG, docs/NEXTGEN_OPTIONS_fog.md)
 // Per-realm look of the living fog, on top of VolumeLook (which keeps the scatter gain, anisotropy, tint and key shafts).
 struct FogLook {
-    float ground = 0.28f;         // ground layer: optical depth of a full bank seen straight down
-    float ground_height = 1.3f;   // its height in world units (the rolling top reaches 1.65 of it in the banks)
-    float ground_cap = 0.30f;     // opacity the ground layer never exceeds (enemies and pickups stay readable)
-    float cover = 0.55f;          // share of level floor the banks cover, 0..1 (pits below the ground level stay filled)
-    float wisp = 0.95f;           // contrast of the wisps inside it, 0..1 (art pass: 0.85 -> 0.95)
-    float air = 1.0f;             // air density scale
-    float air_height = 14.0f;     // scale height of the air haze above the ground level (world units)
-    float air_contrast = 2.8f;    // contrast of the drifting banks of the air (art pass: 2.2 -> 2.8, banks instead of a lift)
-    float ambient = 3.60f;        // how much paler than its surroundings the ground mist lies (gain of the light it scatters; art pass 1.8 -> 3.6)
-    float mist[3] = {0.92f, 0.95f, 1.0f};   // colour of the mist under white light
+    float ground = 0.62f;         // ground layer: optical depth of a full bank seen straight down
+    float ground_height = 1.85f;  // its height in world units (the rolling top reaches ~1.65 of it in the banks)
+    float ground_cap = 0.40f;     // opacity the ground layer never exceeds (enemies, traps and pickups stay readable)
+    float cover = 0.58f;          // share of level floor the banks cover, 0..1 (pits below the ground level stay filled)
+    float wisp = 0.94f;           // contrast of the filigree tendrils inside it, 0..1
+    float air = 1.75f;            // air density scale
+    float air_height = 15.0f;     // scale height of the air haze above the ground level (world units)
+    float air_contrast = 3.0f;    // contrast of the drifting curtains of the air
+    float ambient = 1.50f;        // lit-surround paleness multiplier (balanced so mist glows organically, never chalky milk)
+    float mist[3] = {0.84f, 0.91f, 1.04f};   // colour of the mist under white light
     float wind_speed = 1.0f;      // world units per second
     float wind_angle = 0.6f;      // direction in the ground plane, radians
     float source = 1.0f;          // strength of the local sources
-    float pale_dark = 1.80f;      // how much paler than a dark surround the ground mist lies (ambient is for lit places; art pass 1.2 -> 1.8)
+    float pale_dark = 1.35f;      // how much paler than a dark surround the ground mist lies
     float graze = 0.35f;          // share of the ground layer left at a grazing view (17 degrees; full from 67 degrees up)
-    float glow_air = 0.24f;       // soft limit of the lights' glow in the air (brightness added; less where the picture is lit)
-    float glow_ground = 0.34f;    // ... and in the ground layer (art pass: 0.20 -> 0.34)
-    float art_clear = 0.85f;      // art pass: share of the ground layer cleared over glowing art (fire rings, runes, gems; 0 = none)
-    float mist2[3] = {1, 1, 1};   // art pass: second hue of the ground mist (multiplier, normalised to luminance 1 when set) ...
+    float glow_air = 0.28f;       // soft limit of the lights' glow in the air (brightness added; less where the picture is lit)
+    float glow_ground = 0.42f;    // ... and in the ground layer
+    float art_clear = 0.85f;      // share of the ground layer cleared over glowing art (fire rings, runes, gems; 0 = none)
+    float mist2[3] = {1, 1, 1};   // second hue of the ground mist (multiplier, normalised to luminance 1 when set) ...
     float mist2_mix = 0.0f;       // ... and how far the slow banks swing to it (0 = one colour)
-    float air_glow_k = 1.0f;      // art pass: scale of the lights' scatter in the air (Underworld embers, dungeon torches)
-    float air_pale = 1.25f;       // art pass: how much paler than what lies behind them the air's banks are (smoky realms less)
-    float key_bound = 0.6f;       // art pass: the key light in the fog never brighter than this x the picture round it (lava-lit caves less)
-    float glow_core = 0.15f;      // art pass 2: core of the lights' inverse-square glow fall-off (share of the glow's reach) ...
-    float glow_gain = 1.5f;       // ... its gain (the old flat fall-off peaked at 1) ...
-    float glow_hole = 0.14f;      // ... and the share of the reach where it is held back (the emitter's own art glows there)
-    float glow_rel = 0.8f;        // art pass 2: the glow never adds more than this x the plain mean brightness of the picture round it
-    float glow_card = 0.35f;      // art pass 2: scale of the glow of lights that sit on a flame card (torches, lanterns: the card paints its own halo)
-    float glow_art = 0.6f;        // art pass 2: ... and on other small glowing art (a pixie, hand glows, spell cards)
-    float pool_raise = 1.6f;      // art pass 2: how far the mist in a pool of light is raised towards the floor under it (1 = not: dark mist silhouetted on the pool)
-    float air_max = 0.14f;        // art pass 2: most the air may take of the picture (was a constant; sky decks more)
-    // art pass 3 (menu levels: Medium = moody + RT High, High = dark + path tracing). Daylight gets airy depth, not a milky lift:
-    float day_pale = 1.35f;       // paleness of the mist over a daylit floor (the picture round it bright): `ambient` is held to it there (0 = off)
-    float day_near = 1.0f;        // share of the ground layer left before the scene's focus (the floor at the player's feet; 1 = all)
-    float haze = 0.0f;            // aerial haze: the air's light thins before the focus and grows beyond it (0 = even)
+    float shadow_mist[3] = {0.68f, 0.82f, 1.26f}; // cool gothic nocturnal hue in unlit shadows (normalised to luminance 1)
+    float dark_floor = 0.010f;    // subtle spectral moonlight floor in deep unlit rooms so tendrils read over dark stone
+    float air_glow_k = 1.25f;     // scale of the lights' scatter in the air (Underworld embers, dungeon torches)
+    float air_pale = 1.08f;       // how much paler than what lies behind them the air's banks are (smoky realms less)
+    float key_bound = 0.55f;      // the key light in the fog never brighter than this x the picture round it
+    float glow_core = 0.16f;      // core of the lights' inverse-square glow fall-off (share of the glow's reach) ...
+    float glow_gain = 1.75f;      // ... its gain ...
+    float glow_hole = 0.12f;      // ... and the share of the reach where it is held back (the emitter's own art glows there)
+    float glow_rel = 1.35f;       // glow limit relative to surround brightness (with dark-room floor in shader)
+    float glow_card = 0.58f;      // scale of the glow of lights that sit on a flame card (torches, braziers, lanterns)
+    float glow_art = 0.72f;       // ... and on other small glowing art (a pixie, hand glows, spell cards)
+    float pool_raise = 1.24f;     // how far the mist in a pool of light is raised towards the floor under it
+    float air_max = 0.16f;        // most the air may take of the picture
+    // Daylight & open lit places get airy depth, never a milky lift:
+    float day_pale = 1.12f;       // paleness of the mist over a daylit floor (0 = off)
+    float day_near = 1.0f;        // share of the ground layer left before the scene's focus (1 = all)
+    float haze = 0.25f;           // aerial haze: the air's light thins before the focus and grows beyond it (0 = even)
     float air_floor = 0.10f;      // density of the air between its banks (of the mean)
-    float air_cap = 0.07f;        // soft limit of the air's ambient light (was a constant)
+    float air_cap = 0.065f;       // soft limit of the air's ambient light
     // cloud wisps (sky decks): two sheets anchored to the heroes' floor, drifting with the wind
     float cloud = 0.0f;           // opacity of the lower sheet, under the decks (0 = no clouds)
     float cloud_level = 1.4f;     // their light against the brightest of the picture (sunlit white, at most 0.92)
@@ -141,109 +147,277 @@ struct FogLook {
     float cloud_cover = 0.50f;    // noise threshold of the wisps (lower = more of the sky covered)
     float cloud_size = 40.0f;     // units per noise tile (size of the banks)
     float cloud_far = 1.4f;       // the lower sheet shows where the surface lies beyond this x the focus depth (the island, a lower deck stay clear)
-    float glow_nort = 1.0f;       // the lights' glow limits without a ray-traced scene (the world then shows less of the lights than the fog would)
-    // smoke pass (agent smoke, 2026-12-03): thin wisps rising from fires and lava, leaning with the shared wind (0 = none)
-    float plume = 1.0f;
+    float glow_nort = 0.85f;      // the lights' glow limits without a ray-traced scene
+    float plume = 1.0f;           // thin wisps rising from fires, crypts and lava, leaning with the shared wind (0 = none)
+    float swamp = 1.0f;           // stagnant water (FogSourceKind::Swamp) tints the ground mist round it
+    float swamp_col[3] = {0.54f, 1.18f, 0.44f};
+    float tint = 1.15f;           // scale of every source's tint (FogTint) in this realm
+    int realm = -1;
+    float flash = 1.0f;
+    uint32_t footstep = 0;
+    // mist pass (2026-12-07): the ground mist is a body of mist with a height fall-off instead of a slab with a top
+    float rise = 0.62f;           // its scale height, x ground_height (it thins by e every rise x ground_height units up)
+    float even = 0.26f;           // share of the mist left in the lanes between its banks (0 = bare floor there, 1 = one even sheet)
+    float shelter = 0.35f;        // extra mist against walls, in corners and under ledges, where the air is still
+    float stir = 1.0f;            // how far mist that was stirred (a hero running through it, a blast) is kicked up
 };
-// level: the level inside the realm (0x8021CBE8 & 255), -1 = unknown; per-level looks follow the realm's (art pass)
+// Curated Dark Gothic Fantasy Living Fog profiles per realm and stage (level = 0x8021CBE8 & 255, -1 = unknown).
+// Direct, calibrated optical depths and caps (no stacked post-multipliers) so every bank preserves its curling tendrils,
+// shadow-to-torch chiaroscuro, sunken pit pooling, and crisp enemy/pickup readability.
 inline FogLook fog_look(int realm, int level = -1) {
     FogLook l;
     const auto set = [&](float ground, float height, float cap, float cover, float r, float g, float b, float wind, float angle) {
         l.ground = ground; l.ground_height = height; l.ground_cap = cap; l.cover = cover;
         l.mist[0] = r; l.mist[1] = g; l.mist[2] = b; l.wind_speed = wind; l.wind_angle = angle;
     };
-    // art pass (2026-12-02): every realm judged under the High preset lighting. The banks read as structure (thicker, paler,
-    // with clear lanes between them) instead of a thin lift; each realm has its own character; caps stay at or under 0.40 so
-    // enemies, pickups, traps and exits read through.
     const auto hue2 = [&](float r, float g, float b, float mix) { l.mist2[0] = r; l.mist2[1] = g; l.mist2[2] = b; l.mist2_mix = mix; };
-    // art pass 2: the darkest rooms (castle A2 / A6, battlefield H2): the mist is there but dark. It lies a little darker than the
-    // dark round it and is not raised in the pools of light, so its banks read as shadow drifting across the lit floor; cold, with a
-    // faint blue second hue; denser banks. Only the lights near it (torches, spells) make it glow.
-    const auto dark_room = [&] {
-        // (a thinner, taller layer under a higher cap: its banks vary instead of lying at the cap everywhere, so they read as shapes)
-        l.pale_dark = 0.56f; l.ambient = 0.86f; l.pool_raise = 1.0f; l.ground = 0.30f; l.ground_height *= 1.25f; l.ground_cap = 0.44f; l.cover = 0.62f;
-        l.mist[0] = 0.74f; l.mist[1] = 0.86f; l.mist[2] = 1.10f; l.air_pale = 0.85f;
-        l.mist2[0] = 0.80f; l.mist2[1] = 0.95f; l.mist2[2] = 1.30f; l.mist2_mix = 0.5f;
+    const auto shd = [&](float r, float g, float b, float dfloor) {
+        l.shadow_mist[0] = r; l.shadow_mist[1] = g; l.shadow_mist[2] = b; l.dark_floor = dfloor;
     };
-    // art pass 3: daylight and open lit places (judged at the menu's Medium = moody mood + RT High, and High = dark + path tracing).
-    // The mist's paleness over a daylit floor is `day_pale` everywhere (it only acts where the picture round it is bright); here
-    // also depth: the floor at the heroes' feet clear (the ground layer thins to a quarter before the focus), the air's light thin
-    // near and as before in the distance (aerial haze), the air's ambient under a lower limit
-    const auto daylight = [&] { l.day_near = 0.25f; l.haze = 0.6f; l.air_cap = 0.06f; };
-    // smoke pass (agent smoke, 2026-12-03, user: the smoke about 30 % more visible): the smoke realms (lava caves, Underworld,
-    // battlefield, the fire nebula) get 2.4 x the ground layer's depth and 2.5 x the air, under a cap at most 0.44 (enemies,
-    // pickups and exits read through). Measured at the menu's Medium: mean |fog - off| over the ten smoke snapshots 3.01 -> 3.73
-    // (+24 %, with the clear zones round characters and the Underworld's lower glow; without the Underworld 2.79 -> 3.65, +31 %)
-    const auto smoky = [&] { l.ground *= 2.4f; l.air *= 2.5f; l.ground_cap = std::min(l.ground_cap * 1.32f, 0.44f); };
+    const auto open_air = [&](float near_share = 0.50f, float haze = 0.50f) {
+        l.day_near = near_share; l.haze = haze; l.air_cap = 0.058f;
+    };
     switch (realm) {
-    case 1:                                                                                              // castle: cold floor mist in the halls
-        set(0.30f, 1.3f, 0.36f, 0.50f, 0.86f, 0.92f, 1.00f, 0.7f, 0.5f);
-        if (level == 1) { l.air = 1.35f; l.air_glow_k = 1.3f; l.glow_ground = 0.40f; l.mist[0] = 0.84f; l.mist[1] = 0.90f; l.mist[2] = 0.96f; }  // A6 dungeon: torch-lit haze
-        if (level == 0) { l.ambient = 3.0f; l.cover = 0.45f; }                                             // A1 courtyard by day: patches, no veil
-        if (level == 5) { l.cover = 0.45f; l.graze = 0.30f; }                                              // A5 Chimera roof: low boss camera
-        if (level == 1 || level == 2) dark_room();                                                         // art pass 2: A6 dungeon, A2 barracks
-        if (level == 0 || level == 4) daylight();                                                          // art pass 3: A1 courtyard, A4 lightning hall (lit open floor)
+    case 1: // Castle Stronghold: gothic moonlit slate-indigo tendrils & warm torch-hearth glow
+        set(0.60f, 1.80f, 0.38f, 0.55f, 0.80f, 0.89f, 1.05f, 0.72f, 0.5f);
+        shd(0.64f, 0.80f, 1.30f, 0.012f);
+        hue2(1.18f, 0.95f, 0.76f, 0.34f);
+        l.ambient = 1.40f; l.pale_dark = 1.36f; l.air = 1.75f; l.air_glow_k = 1.40f; l.glow_ground = 0.46f;
+        if (level == 0) { // A1 Courtyard: overcast fortress mist hugging cobbles, never chalky
+            l.ground = 0.52f; l.ground_height = 1.75f; l.ground_cap = 0.34f; l.cover = 0.52f;
+            l.ambient = 1.35f; l.day_pale = 1.10f; l.dark_floor = 0.007f; open_air(0.54f, 0.45f);
+        } else if (level == 1 || level == 2) { // A6 Dungeon & A2 Barracks: haunting cold crypt mist curling down dark stairs + rich torch pools
+            l.ground = 0.76f; l.ground_height = 2.05f; l.ground_cap = 0.43f; l.cover = 0.62f;
+            l.ambient = 1.36f; l.pale_dark = 1.44f; l.dark_floor = 0.016f; l.air = 1.95f; l.air_glow_k = 1.50f; l.glow_ground = 0.50f;
+            hue2(0.76f, 0.92f, 1.28f, 0.45f);
+        } else if (level == 3) { // A3 Armory: ankle-to-knee gothic slate mist around weapon tables & pillars
+            l.ground = 0.54f; l.ground_height = 1.65f; l.ground_cap = 0.35f; l.cover = 0.54f;
+            l.ambient = 1.32f; l.day_pale = 1.06f; l.dark_floor = 0.011f;
+        } else if (level == 4) { // A4 Treasury: dark stone framing crackling blue arcane lightning
+            l.ground = 0.58f; l.ground_height = 1.75f; l.ground_cap = 0.36f; l.cover = 0.54f;
+            l.glow_air = 0.34f; l.glow_ground = 0.50f; l.dark_floor = 0.012f; open_air(0.58f, 0.42f);
+        } else if (level == 5) { // A5 Chimera Rooftop Boss: stormy battlement mist blazing gold round twin braziers
+            l.ground = 0.58f; l.ground_height = 1.80f; l.ground_cap = 0.36f; l.cover = 0.54f;
+            l.graze = 0.34f; l.dark_floor = 0.010f; l.air_glow_k = 1.45f; l.glow_ground = 0.48f;
+        }
         break;
-    case 2:
-        if (level <= 0) { set(0.32f, 1.4f, 0.36f, 0.52f, 0.92f, 0.97f, 1.00f, 1.0f, 2.1f); l.ambient = 3.8f; daylight(); }        // B1 valley: cool valley mist
-        else { set(0.20f, 1.3f, 0.32f, 0.40f, 0.86f, 0.80f, 0.76f, 1.4f, 2.1f); l.ambient = 1.0f; l.pale_dark = 1.1f; l.air = 0.85f; l.air_pale = 0.6f; l.key_bound = 0.25f; l.glow_air = 0.10f; l.glow_ground = 0.18f;
-               hue2(1.25f, 0.90f, 0.70f, 0.40f); l.glow_nort = 0.4f; smoky(); }                                                 // lava caves: smoke and steam, barely paler than the lava-lit rock (a pale veil brightened the caves; art pass 3: B5 without ray tracing +6 from the lights' glow)
+    case 2: // Mountain Kingdom: Nordic highland valley mist (B1/B2) & Mount Doom lava caverns (B3..B6)
+        if (level <= 1) {
+            set(0.62f, 2.0f, 0.38f, 0.56f, 0.85f, 0.94f, 1.05f, 1.05f, 2.1f);
+            shd(0.66f, 0.85f, 1.26f, 0.008f);
+            hue2(0.80f, 0.96f, 1.22f, 0.42f);
+            l.ambient = 1.40f; l.day_pale = 1.10f; l.air = 1.75f; open_air(0.50f, 0.52f);
+        } else {
+            set(0.82f, 2.1f, 0.43f, 0.58f, 0.94f, 0.78f, 0.70f, 1.35f, 2.1f);
+            shd(1.28f, 0.68f, 0.62f, 0.014f);
+            hue2(1.62f, 0.72f, 0.38f, 0.64f);
+            l.ambient = 1.42f; l.pale_dark = 1.38f; l.air = 1.95f; l.air_pale = 0.85f; l.key_bound = 0.38f;
+            l.air_glow_k = 1.32f; l.glow_air = 0.28f; l.glow_ground = 0.44f; l.tint = 1.30f;
+            if (level == 5) { l.graze = 0.32f; l.ground_cap = 0.39f; } // B6 Dragon boss
+        }
         break;
-    case 3:  set(0.24f, 0.9f, 0.32f, 0.45f, 1.00f, 0.94f, 0.84f, 2.6f, 0.2f); l.wisp = 1.0f; l.ambient = 3.2f; l.air = 1.1f;
-             hue2(1.08f, 1.00f, 0.88f, 0.35f); daylight(); break;                                                     // desert: dust drifting low, fast
-    case 4:  set(0.48f, 1.8f, 0.44f, 0.62f, 0.86f, 1.00f, 0.92f, 0.6f, 1.3f); l.air = 1.2f; l.ambient = 4.4f;
-             hue2(0.95f, 1.05f, 0.86f, 0.30f); daylight();                                                            // forest: swamp mist, green to yellow
-             if (level == 1) l.ambient = 2.6f;   // [verify] D2 clearing by day: the swamp mist's paleness laid a milky veil over the sunlit floor and its enemies (menu Medium +18 luma with RT, +19 without; now +12)
-             break;
-    case 5:  set(0.26f, 1.2f, 0.34f, 0.48f, 1.00f, 0.95f, 0.86f, 0.5f, 2.8f); l.air = 1.15f; l.air_glow_k = 1.2f; l.glow_core = 0.30f;   // (art pass 2: lamp-lit incense keeps a wider glow)
-             hue2(1.10f, 1.00f, 0.78f, 0.30f); daylight(); break;                                                     // temple: incense, gold
-    case 6:  set(0.30f, 1.6f, 0.36f, 0.52f, 0.78f, 0.70f, 0.66f, 1.0f, 4.0f); l.ambient = 1.2f; l.pale_dark = 1.2f; l.air = 1.1f; l.air_pale = 0.7f; l.key_bound = 0.3f; l.air_height = 9.0f;
-             l.air_glow_k = 1.1f; l.glow_air = 0.18f; l.glow_ground = 0.28f; hue2(1.40f, 0.85f, 0.55f, 0.50f); smoky();
-             // smoke pass (transparent-effects audit): the lava glow in the denser smoke washed the right half of desert_to_hell at
-             // 36 s orange-white at High; the lights' glow in the Underworld is scaled back (the glow grows with the density)
-             l.air_glow_k *= 0.45f; l.glow_air *= 0.55f; l.glow_ground *= 0.6f;
-             break;  // Underworld: smoke and ember-lit haze
-    case 7:  set(0.30f, 1.4f, 0.36f, 0.52f, 0.88f, 0.94f, 1.00f, 0.9f, 5.1f); l.ambient = 3.8f; break;             // province: cool evening mist (art pass 3: not a daylight look, the towns are dusk; it sank G4 / G5 near the camera)
-    case 8:  set(0.30f, 2.2f, 0.38f, 0.50f, 0.92f, 0.90f, 0.88f, 1.3f, 3.3f); l.air = 1.0f; l.air_pale = 0.8f; l.key_bound = 0.3f; l.air_contrast = 3.2f; l.glow_air = 0.10f; l.ambient = 2.4f; l.pale_dark = 1.5f;
-             hue2(1.12f, 1.00f, 0.84f, 0.40f);                                                                        // battlefield: smoke and dust, tall
-             if (level == 1) dark_room();                                                                             // art pass 2: H2, the darkest
-             else smoky();                                                                                            // smoke pass (H2 keeps its dark-room look)
-             if (level == 2 || level == 3) { l.ambient = 1.6f; l.pale_dark = 1.2f; l.pool_raise = 1.2f; }           // art pass 2: H3 / H4 at night: the mist in the torch pools no white sheet
-             break;
-    case 9:  set(0.42f, 0.9f, 0.40f, 0.70f, 0.86f, 0.95f, 1.00f, 2.2f, 0.9f); l.wisp = 1.0f; l.ambient = 3.0f; daylight(); break;  // ice: low, breath-like blown fog
-    case 10: set(0.34f, 1.6f, 0.34f, 0.58f, 0.92f, 0.86f, 1.00f, 0.5f, 1.9f); l.ambient = 2.6f; hue2(1.20f, 0.85f, 0.95f, 0.55f);
-             l.glow_core = 0.32f; daylight();
-             if (level == 0) l.glow_core = 0.15f;   // smoke pass (transparent-effects audit): J1's booth lamps laid a beige veil over the booth and its vendor (booth luma off 67.5, wide glow 75-78, 0.15: 68.7)
-             break;                                                                   // dream: violet and rose, lighter than before (art pass 2: its lantern-lit banks keep a wider glow)
-    // art pass 3: the sky decks get real cloud wisps: a sheet under the decks (over the void, the lake, the acid; full strength only
-    // where the surface lies 9 units under it and far beyond the focus, so a lower deck or the island stays clear) and a thin one
-    // over the heroes' heads (at most 0.10),
-    // both drifting with the fast wind; the deck mist itself is lighter (it was the milky part) and the air is plain again
-    case 11: set(0.24f, 1.4f, 0.30f, 0.44f, 1.00f, 1.00f, 1.00f, 3.0f, 0.4f); l.ambient = 3.4f; l.wisp = 1.0f; l.air = 1.2f; l.air_contrast = 3.2f; l.air_max = 0.16f;
-             daylight(); l.cloud = 0.55f; l.cloud_level = 1.5f; l.cloud_below = 4.0f; l.cloud_above = 3.5f; l.cloud_upper = 0.18f; l.cloud_cover = 0.46f; l.cloud_size = 36.0f; l.cloud_far = 1.75f;
-             break;
-    // art pass 3: the hidden levels are each a world of their own; a look per level instead of one realm mist
-    case 12:
-        l.ground = 0.36f; l.ground_cap = 0.36f; l.cover = 0.58f;
+    case 3: // Desert Ruins & Pharaonic Tombs: warm golden-ochre dust & bronze-umber tomb shadows
+        set(0.42f, 1.45f, 0.29f, 0.46f, 1.14f, 0.88f, 0.58f, 2.3f, 0.2f);
+        shd(1.06f, 0.78f, 0.62f, 0.005f);
+        hue2(1.30f, 0.90f, 0.54f, 0.56f);
+        l.wisp = 0.96f; l.ambient = 1.36f; l.day_pale = 1.08f; l.air = 1.65f; open_air(0.46f, 0.55f);
+        if (level == 3) { // C4 Sunken Tomb: shaded arcane burial chamber
+            l.ground = 0.68f; l.ground_height = 1.85f; l.ground_cap = 0.40f; l.cover = 0.56f;
+            l.wind_speed = 0.75f; l.day_near = 0.82f; l.dark_floor = 0.013f; shd(0.72f, 0.84f, 1.24f, 0.013f); hue2(0.76f, 0.96f, 1.32f, 0.48f);
+        } else if (level == 4) { // C5 Genie boss arena
+            l.wind_speed = 0.95f; l.graze = 0.32f; l.ground_cap = 0.28f;
+        }
+        break;
+    case 4: // Dark Forest & Dead Marshes: eldritch bog-jade mist & Mirkwood canopy tendrils
+        set(0.78f, 2.05f, 0.43f, 0.60f, 0.72f, 1.00f, 0.78f, 0.62f, 1.3f);
+        shd(0.56f, 0.94f, 0.92f, 0.012f);
+        hue2(0.80f, 1.12f, 0.58f, 0.52f);
+        l.ambient = 1.46f; l.day_pale = 1.14f; l.air = 1.90f; l.air_glow_k = 1.35f; l.glow_ground = 0.46f;
+        if (level == 0) { // D1 Dead Marshes: lush haunted emerald bog mist over stagnant water, translucent on boardwalks
+            l.ground = 0.96f; l.ground_height = 2.35f; l.ground_cap = 0.46f; l.cover = 0.65f;
+            l.mist[0] = 0.64f; l.mist[1] = 1.02f; l.mist[2] = 0.54f;
+            shd(0.52f, 0.98f, 0.76f, 0.013f); hue2(0.72f, 1.18f, 0.44f, 0.64f);
+            l.ambient = 1.54f; l.day_pale = 1.18f; l.day_near = 0.78f; l.haze = 0.50f;
+        } else if (level == 1) { // D2 Woodland Clearing: delicate dappled fern wisps, grass & spiders stay crisp
+            l.ground = 0.48f; l.ground_height = 1.60f; l.ground_cap = 0.32f; l.cover = 0.48f;
+            l.mist[0] = 0.76f; l.mist[1] = 1.00f; l.mist[2] = 0.72f;
+            l.ambient = 1.32f; l.day_pale = 1.06f; l.dark_floor = 0.006f; open_air(0.42f, 0.48f);
+        } else { // D3..D5 Mirkwood night bridges, hollow trunk & Spider Queen boss
+            shd(0.56f, 0.88f, 1.10f, 0.013f); hue2(1.18f, 0.98f, 0.66f, 0.42f);
+            if (level == 4) { l.graze = 0.32f; l.ground_cap = 0.38f; }
+        }
+        break;
+    case 5: // Temple / Gothic Cathedral & Crypts: golden lantern incense shafts & cold sepulchral slate mist
+        set(0.82f, 2.0f, 0.43f, 0.60f, 1.04f, 0.88f, 0.68f, 0.52f, 2.8f);
+        shd(0.64f, 0.78f, 1.30f, 0.014f);
+        hue2(1.32f, 0.92f, 0.56f, 0.55f);
+        l.ambient = 1.52f; l.pale_dark = 1.42f; l.day_pale = 1.16f; l.air = 1.95f;
+        l.air_glow_k = 1.45f; l.glow_core = 0.26f; l.glow_ground = 0.48f; l.day_near = 0.88f; l.haze = 0.35f;
+        break;
+    case 6: // Underworld / Hell: roaring obsidian-ash smoke & glowing crimson hellfire magma mist
+        set(0.96f, 2.35f, 0.46f, 0.62f, 1.22f, 0.60f, 0.40f, 1.05f, 4.0f);
+        shd(1.18f, 0.48f, 0.56f, 0.016f);
+        hue2(1.72f, 0.62f, 0.30f, 0.70f);
+        l.ambient = 1.62f; l.pale_dark = 1.48f; l.day_pale = 1.22f; l.air = 2.0f; l.air_height = 12.0f; l.air_pale = 0.82f; l.key_bound = 0.38f;
+        l.air_glow_k = 1.22f; l.glow_air = 0.28f; l.glow_ground = 0.46f; l.tint = 1.38f;
+        break;
+    case 7: // Forsaken Province / Cursed Town: Bloodborne-style nocturnal indigo-slate fog & warm pyre glow
+        set(0.78f, 2.05f, 0.42f, 0.60f, 0.82f, 0.90f, 1.06f, 0.85f, 5.1f);
+        shd(0.60f, 0.76f, 1.34f, 0.014f);
+        hue2(1.26f, 0.92f, 0.62f, 0.48f);
+        l.ambient = 1.42f; l.pale_dark = 1.40f; l.day_pale = 1.08f; l.air = 1.85f; l.air_glow_k = 1.38f; l.glow_ground = 0.46f;
+        if (level == 3) { // G4 Plague Catacombs: eerie creeping necro-emerald crypt vapour
+            l.ground = 0.86f; l.ground_height = 2.15f; l.ground_cap = 0.45f; l.cover = 0.63f;
+            l.mist[0] = 0.68f; l.mist[1] = 0.98f; l.mist[2] = 0.92f;
+            shd(0.54f, 0.92f, 1.12f, 0.016f); hue2(0.66f, 1.16f, 0.76f, 0.56f);
+        } else if (level == 4) { // G5 Lich Graveyard Boss: Barrow-downs corpse-candle teal coiling round tombstones
+            l.ground = 0.88f; l.ground_height = 2.15f; l.ground_cap = 0.45f; l.cover = 0.63f; l.graze = 0.34f;
+            l.mist[0] = 0.70f; l.mist[1] = 0.96f; l.mist[2] = 1.06f;
+            shd(0.56f, 0.88f, 1.24f, 0.015f); hue2(0.66f, 1.12f, 1.18f, 0.58f);
+        }
+        break;
+    case 8: // Siege Battlefield: tall charred war-smoke, cold iron-slate trench mist & burning siege embers
+        set(0.80f, 2.25f, 0.43f, 0.58f, 0.92f, 0.84f, 0.80f, 1.30f, 3.3f);
+        shd(0.66f, 0.78f, 1.20f, 0.014f);
+        hue2(1.38f, 0.82f, 0.52f, 0.56f);
+        l.ambient = 1.42f; l.pale_dark = 1.38f; l.air = 1.90f; l.air_pale = 0.86f; l.key_bound = 0.38f;
+        l.air_contrast = 3.2f; l.air_glow_k = 1.40f; l.glow_air = 0.30f; l.glow_ground = 0.48f;
+        if (level == 1) { // H2 Dark Siege Trenches: haunting cold iron-slate mist pooling in trenches
+            l.ground = 0.86f; l.ground_cap = 0.44f; l.dark_floor = 0.016f;
+            l.mist[0] = 0.78f; l.mist[1] = 0.86f; l.mist[2] = 1.06f; hue2(0.78f, 0.92f, 1.28f, 0.48f);
+        } else if (level == 2 || level == 3) { // H3 Dark Citadel & H4 Wraith Storm-Tower: crimson abyss & blazing torch halos
+            l.ground = 0.72f; l.ground_height = 1.95f; l.ground_cap = 0.40f; l.pool_raise = 1.20f; l.glow_air = 0.32f; l.glow_ground = 0.50f;
+            l.mist[0] = 1.02f; l.mist[1] = 0.82f; l.mist[2] = 0.74f;
+            shd(0.92f, 0.62f, 0.88f, 0.012f); hue2(1.48f, 0.76f, 0.48f, 0.60f);
+        }
+        break;
+    case 9: // Ice Kingdom: crisp arctic spindrift ribbons & deep twilight glacial cyan mist
+        set(0.72f, 1.75f, 0.40f, 0.62f, 0.80f, 0.94f, 1.08f, 2.1f, 0.9f);
+        shd(0.58f, 0.82f, 1.36f, 0.010f);
+        hue2(0.70f, 0.95f, 1.36f, 0.52f);
+        l.wisp = 0.96f; l.ambient = 1.42f; l.day_pale = 1.12f; l.air = 1.80f; open_air(0.56f, 0.50f);
+        break;
+    case 10: // Dream / Nightmare Realm: eldritch amethyst-indigo tendrils swinging to spectral rose
+        set(0.70f, 2.05f, 0.40f, 0.58f, 0.88f, 0.76f, 1.12f, 0.55f, 1.9f);
+        shd(0.74f, 0.64f, 1.36f, 0.012f);
+        hue2(1.32f, 0.74f, 1.12f, 0.64f);
+        l.ambient = 1.40f; l.day_pale = 1.10f; l.glow_core = (level == 0 ? 0.16f : 0.28f);
+        l.air = 1.80f; open_air(0.54f, 0.48f);
+        break;
+    case 11: // Sky Citadels: sunlit cloud seas below & silver-gold wind wisps across the decks
+        set(0.46f, 1.75f, 0.32f, 0.48f, 0.98f, 0.98f, 1.02f, 2.8f, 0.4f);
+        shd(0.74f, 0.86f, 1.20f, 0.005f);
+        hue2(1.10f, 0.98f, 0.86f, 0.38f);
+        l.wisp = 0.96f; l.ambient = 1.48f; l.day_pale = 1.15f; l.air = 1.85f; l.air_contrast = 3.2f; l.air_max = 0.22f;
+        open_air(0.42f, 0.55f);
+        l.cloud = 0.68f; l.cloud_level = 1.5f; l.cloud_below = 4.0f; l.cloud_above = 3.5f;
+        l.cloud_upper = 0.24f; l.cloud_cover = 0.40f; l.cloud_size = 36.0f; l.cloud_far = 1.75f;
+        break;
+    case 12: // Secret Stages: tailored per bonus world
+        set(0.68f, 2.4f, 0.40f, 0.56f, 0.88f, 0.92f, 1.02f, 0.8f, 1.2f);
         switch (level) {
-        case 0: l.ground = 0.0f; l.air = 0.7f; l.air_height = 6.0f; l.mist[0] = 0.96f; l.mist[1] = 0.98f; l.mist[2] = 1.0f; break;   // S1 office: no smoke on the carpet, a faint dusty air
-        case 1: set(0.30f, 1.2f, 0.34f, 0.55f, 1.00f, 0.86f, 1.00f, 0.6f, 1.2f); hue2(0.86f, 1.00f, 1.20f, 0.55f); daylight(); break;  // S2 mushroom land: pastel pink to lilac
-        case 2: l.ground = 0.0f; l.air = 0.5f; l.mist[0] = 0.80f; l.mist[1] = 0.70f; l.mist[2] = 1.00f; break;             // S3 space: no floor mist, a faint violet air (a nebula sheet greyed the stars)
-        case 3: set(0.34f, 1.1f, 0.36f, 0.60f, 0.80f, 0.92f, 1.10f, 0.4f, 0.8f); hue2(0.85f, 1.00f, 1.25f, 0.45f); break;   // S4 blue tile maze: cold dry-ice mist
-        case 4: set(0.30f, 1.0f, 0.34f, 0.55f, 1.00f, 0.86f, 0.76f, 2.0f, 2.4f); l.wisp = 1.0f; hue2(1.15f, 0.95f, 0.80f, 0.35f); break;  // S5 red canyon: dust in the trenches
-        case 5: set(0.36f, 1.0f, 0.36f, 0.62f, 0.88f, 0.96f, 1.00f, 1.2f, 0.3f); break;                                   // S6 canals: low mist over the water
-        case 8: set(0.20f, 1.3f, 0.30f, 0.40f, 0.90f, 0.78f, 0.70f, 1.0f, 3.0f); l.ambient = 1.2f; l.air_pale = 0.7f; hue2(1.40f, 0.85f, 0.55f, 0.45f); smoky(); break;  // S9 fire nebula: ember smoke, no pale veil
+        case 0: l.ground = 0.0f; l.air = 0.45f; l.air_height = 6.0f; l.dark_floor = 0.0f; l.mist[0] = 0.96f; l.mist[1] = 0.98f; l.mist[2] = 1.0f; break; // S1 office
+        case 1: set(0.62f, 2.4f, 0.38f, 0.55f, 1.00f, 0.86f, 1.02f, 0.6f, 1.2f); hue2(0.84f, 0.98f, 1.22f, 0.55f); open_air(0.50f, 0.45f); break;      // S2 mushroom land
+        case 2: l.ground = 0.0f; l.air = 0.35f; l.dark_floor = 0.0f; l.mist[0] = 0.80f; l.mist[1] = 0.70f; l.mist[2] = 1.00f; break;                   // S3 space
+        case 3: set(0.84f, 2.3f, 0.44f, 0.64f, 0.78f, 0.92f, 1.12f, 0.45f, 0.8f); hue2(0.82f, 0.98f, 1.26f, 0.48f); break;                             // S4 dry-ice maze
+        case 4: set(0.64f, 2.1f, 0.38f, 0.54f, 1.02f, 0.86f, 0.74f, 1.9f, 2.4f); hue2(1.20f, 0.92f, 0.72f, 0.45f); break;                              // S5 red canyon
+        case 5: set(0.82f, 2.3f, 0.43f, 0.62f, 0.84f, 0.96f, 1.04f, 1.1f, 0.3f); hue2(0.80f, 0.98f, 1.24f, 0.48f); break;                              // S6 canals
+        case 6: set(0.64f, 2.4f, 0.38f, 0.54f, 1.00f, 0.92f, 0.80f, 0.8f, 1.6f); hue2(1.22f, 0.96f, 0.70f, 0.48f); open_air(0.52f, 0.45f); break;      // S7 golden arena
+        case 7: set(0.70f, 2.6f, 0.40f, 0.56f, 0.84f, 0.90f, 1.08f, 1.0f, 2.2f); hue2(0.82f, 0.92f, 1.28f, 0.52f); break;                              // S8 violet arena
+        case 8: set(0.80f, 2.7f, 0.42f, 0.54f, 0.92f, 0.76f, 0.68f, 1.0f, 3.0f); shd(1.24f, 0.66f, 0.70f, 0.014f); hue2(1.52f, 0.78f, 0.46f, 0.58f); break; // S9 fire nebula
         default: break;
         }
         break;
-    default: l.ground = 0.25f; break;
+    default: break;
     }
+        // Low, ankle-to-knee height so ground mist settles naturally on floors without swallowing props or walls
+        l.realm = realm;
+    l.flash = (realm == 10 || realm == 11) ? 1.5f : 1.0f;
+    l.footstep = (realm == 3 || realm == 8 || realm == 6 || (realm == 2 && level >= 1) || (realm == 12 && level == 4)) ? 7u
+               : realm == 9 ? 12u : 0u;   // kSmokeDust, kSmokeSnow
     return l;
 }
 struct FogActor { float pos[3] = {}; float radius = 1.0f; float vel[3] = {}; float strength = 1.0f; };     // world space; velocity in units per second
 struct FogBlast { float pos[3] = {}; float radius = 1.0f; float strength = 1.0f; float age = 0.0f; };      // age 0..1 over its life
 struct FogSource { float pos[3] = {}; float radius = 1.0f; float ground = 0.0f; float air = 0.0f;         // extra fog the ground layer rests at; haze dome
-                  float plume = 0.0f; float plume_height = 0.0f; };                                          // smoke pass: a rising wisp of smoke (amount, height in units)
+                  float plume = 0.0f; float plume_height = 0.0f;                                             // smoke pass: a rising wisp of smoke (amount, height in units)
+                  uint32_t style = 0;                                                                         // fog sources pass: how its smoke looks (FogSmokeStyle)
+                  uint32_t tint = 0;                                                                          // fog colour pass: the hue the ground mist takes round it (FogTint)
+                  float custom_rgb[3] = {0.0f, 0.0f, 0.0f};                                                   // per-source custom smoke colour (e.g. enemy blood colour)
+                  bool has_custom_rgb = false; };
+// fog colour pass (2026-12-05, user: fog coloured to match the place and the situation): the ground mist round a source turns
+// the source's colour, strongest over it and fading a few units past it (generalises the fog layer pass's swamp green)
+enum FogTint : uint32_t { kTintNone = 0, kTintSwamp, kTintLava, kTintGrave, kTintWater, kTintFire, kTintVent, kTintWarp, kTintCold };
+// hue (multiplier rgb, normalised to luminance 1 by the caller) and strength 0..1 of a tint under a realm's look
+inline void fog_tint_colour(uint32_t tint, const FogLook& look, float out[4]) {
+    float r = 1, g = 1, b = 1, k = 0;
+    switch (tint) {
+    case kTintSwamp: r = look.swamp_col[0]; g = look.swamp_col[1]; b = look.swamp_col[2]; k = look.swamp; break;   // murky bog emerald
+    case kTintLava:  r = 1.68f; g = 0.70f; b = 0.34f; k = 0.85f; break;    // molten ember-crimson haze over lava
+    case kTintGrave: r = 0.64f; g = 1.08f; b = 1.14f; k = 0.78f; break;    // spectral corpse-candle teal seeping from crypts & bone piles
+    case kTintWater: r = 0.76f; g = 0.96f; b = 1.28f; k = 0.55f; break;    // moonlit slate-blue mist on open water
+    case kTintFire:  r = 1.62f; g = 0.88f; b = 0.40f; k = 0.78f; break;    // rich warm hearth-amber haze round torches, pyres & braziers
+    case kTintVent:  r = 0.94f; g = 0.98f; b = 1.10f; k = 0.32f; break;    // cool dungeon grate & cauldron vapour
+    case kTintWarp:  r = 0.74f; g = 0.82f; b = 1.48f; k = 0.68f; break;    // arcane eldritch indigo round warp pads
+    case kTintCold:  r = 0.74f; g = 0.94f; b = 1.36f; k = 0.60f; break;    // glacial frost-cyan over ice and snow
+    default: break;
+    }
+    const float l = std::max(0.2126f * r + 0.7152f * g + 0.0722f * b, 1e-3f);
+    out[0] = r / l; out[1] = g / l; out[2] = b / l; out[3] = std::clamp(k * look.tint, 0.0f, 1.0f);
+}
+// fog sources pass (agent fog-sources, 2026-12-04): the look of a source's smoke in fog_smoke() of rt_fog.hlsl. Soot is the smoke
+// pass's look (greyed picture light x 0.85, plume 0.28 / puff 0.15 at most), unchanged
+enum FogSmokeStyle : uint32_t { kSmokeSoot = 0, kSmokeCard, kSmokeBlack, kSmokeGreen, kSmokeAcid, kSmokeCold, kSmokeMist, kSmokeDust,
+                                kSmokeThin, kSmokeTrap, kSmokeBoss, kSmokeHeat,
+                                kSmokeSnow, kSmokeSwirl, kSmokeRing,
+                                kSmokeFireBlast, kSmokeAcidBlast, kSmokeColdBlast, kSmokeBlastRing, kSmokeAcidRing,
+                                kSmokeDeath, kSmokeDeathTrail, kSmokeBloodMist,
+                                kSmokeStyles };   // fog events pass + enhanced explosions + Death black smoke + blood mist
+static_assert(kSmokeSnow == 12u && kSmokeDust == 7u, "FogLook::footstep holds these values");
+// fog events pass: styles drawn as a hollow ring round their axis (the shader reads a negative squash): the swirl turns slowly
+inline bool fog_smoke_ring(uint32_t style) {
+    return style == kSmokeSwirl || style == kSmokeRing || style == kSmokeBlastRing || style == kSmokeAcidRing || style == kSmokeDeath;
+}
+// tint rgb x the light, brightness floor (in the picture's units: a poison cloud still shows in the dark); cap (most of the picture
+// it may take), vertical squash (2 = half as tall: a low cloud), how far it loses the light's colour, brightness
+inline void fog_smoke_style(uint32_t style, bool puff, const FogLook& look, float sty[4], float stk[4]) {
+    const float cap = puff ? 0.15f : 0.28f;
+    float t[4] = {1, 1, 1, 0}, k[4] = {cap, 1.0f, 0.5f, 0.85f};
+    const auto set = [&](float r, float g, float b, float floor, float c, float squash, float grey, float bright) {
+        const float l = 0.2126f * r + 0.7152f * g + 0.0722f * b;         // the hue only: luminance 1
+        t[0] = r / l; t[1] = g / l; t[2] = b / l; t[3] = floor; k[0] = c; k[1] = squash; k[2] = grey; k[3] = bright;
+    };
+    switch (style) {
+    case kSmokeCard:  set(1.00f, 1.00f, 1.00f, 0.0f, 0.38f, 1.0f, 0.55f, 0.80f); break;    // the game's smoke cards: a fuller grey plume
+    case kSmokeBlack: set(1.00f, 0.98f, 0.95f, 0.0f, 0.40f, 1.0f, 0.70f, 0.40f); break;    // black smoke: dark over a lit floor, never pale
+    case kSmokeGreen: set(0.80f, 1.12f, 0.62f, 0.0f, 0.38f, 1.0f, 0.35f, 0.70f); break;    // green smoke cards (sky deck engines)
+    case kSmokeAcid:  set(look.swamp_col[0], look.swamp_col[1], look.swamp_col[2], 0.020f, 0.34f, 2.2f, 0.15f, 1.10f); break;   // the swamp's green: low poison cloud
+    case kSmokeCold:  set(0.78f, 0.95f, 1.35f, 0.015f, 0.26f, 1.0f, 0.65f, 1.25f); break;  // blue fire: cold blue-white puff
+    case kSmokeMist:  set(0.96f, 1.00f, 1.06f, 0.010f, 0.22f, 2.4f, 0.70f, 1.30f); break;  // water spray: pale mist on the ground
+    case kSmokeDust:  set(1.10f, 1.00f, 0.82f, 0.0f, 0.18f, 1.5f, 0.50f, 0.90f); break;    // dust
+    case kSmokeThin:  set(1.00f, 0.98f, 0.96f, 0.0f, 0.22f, 1.0f, 0.65f, 0.55f); break;    // a generator's thin dark smoke
+    case kSmokeTrap:  set(1.00f, 0.97f, 0.92f, 0.0f, 0.26f, 1.0f, 0.60f, 0.45f); break;    // a flame trap's burst of soot
+    case kSmokeBoss:  set(1.05f, 0.98f, 0.90f, 0.0f, 0.18f, 1.0f, 0.50f, 0.70f); break;    // a boss's breath: short haze
+    case kSmokeHeat:  set(1.15f, 1.00f, 0.82f, 0.0f, 0.07f, 1.0f, 0.00f, 1.25f); break;    // heat haze over a fire wall: a faint warm shimmer
+    // fog events pass
+    case kSmokeSnow:  set(0.95f, 0.98f, 1.06f, 0.030f, 0.22f, 1.3f, 0.80f, 1.40f); break;  // snow kicked up by running feet: white powder
+    case kSmokeSwirl: set(0.70f, 0.86f, 1.45f, 0.100f, 0.32f, -1.4f, 0.40f, 2.00f); break; // a warp pad's slow glowing swirl (hollow, turning)
+    case kSmokeRing:  set(1.06f, 1.00f, 0.90f, 0.012f, 0.20f, -2.6f, 0.55f, 1.05f); break; // dust ring of a hero landing (hollow, flat)
+    // enhanced volumetric explosion plumes & shockwave rings (living fog)
+    case kSmokeFireBlast: set(1.32f, 0.70f, 0.32f, 0.064f, 0.36f, 0.95f, 0.42f, 0.65f); break; // fiery pyroclastic explosion plume: hot ember belly inside rolling soot
+    case kSmokeAcidBlast: set(0.48f, 1.20f, 0.26f, 0.070f, 0.40f, 1.45f, 0.12f, 1.05f); break; // green barrel & acid explosion: dense luminous toxic cloud
+    case kSmokeColdBlast: set(0.58f, 0.86f, 1.35f, 0.060f, 0.34f, 1.00f, 0.40f, 1.10f); break; // arcane/blue-fire explosion: electric icy vapour plume
+    case kSmokeBlastRing: set(1.22f, 0.75f, 0.36f, 0.056f, 0.27f, -2.2f, 0.38f, 1.05f); break; // fiery ground shockwave torus sweeping outward
+    case kSmokeAcidRing:  set(0.50f, 1.18f, 0.28f, 0.062f, 0.31f, -2.2f, 0.15f, 1.12f); break; // toxic emerald shockwave torus for green barrel blasts
+    // Enemy Death character pitch-black volumetric shroud & lingering smoke trail
+    case kSmokeDeath:      set(0.74f, 0.80f, 1.24f, 0.0f, 0.26f, -1.15f, 0.76f, 0.045f); break; // swirling pitch-black vortex shroud around enemy Death
+    case kSmokeDeathTrail: set(0.72f, 0.78f, 1.20f, 0.0f, 0.28f,  1.25f, 0.76f, 0.050f); break; // lingering pitch-black smoke clouds trailing behind enemy Death
+    // Enemy death volumetric blood mist (default crimson; overridden per enemy via FogSource::custom_rgb)
+    case kSmokeBloodMist:  set(1.65f, 0.07f, 0.06f, 0.032f, 0.18f, 1.25f, 0.16f, 0.24f); break;
+    default: break;
+    }
+    for (int i = 0; i < 4; ++i) { sty[i] = t[i]; stk[i] = k[i]; }
+}
 struct FogParams {
     int level = 0;                 // 1 standard, 2 high
     float mood_light = 1.0f;       // level of the key light in the fog: the lighting mood's level of the authored fog colour (1 arcade)
@@ -261,14 +435,23 @@ struct FogParams {
     uint32_t blast_count = 0;
     FogSource sources[16];
     uint32_t source_count = 0;
+    float smoke_along = 2.5f;           // fog sources pass: most a plume seen along its axis thickens (1 = as the smoke pass)
+    // fog events pass: a lightning flash (or a magic potion's blast) scattered by the air: world position and reach, colour and
+    // strength (0 = none; FogSmoke::update)
+    float flash[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+    float flash_rgb[4] = {1.0f, 1.0f, 1.0f, 0.0f};
     ID3D12Resource* colour = nullptr;   // the lit picture so far (render-target state, DXGI_FORMAT_R8G8B8A8_UNORM)
     uint32_t samples = 1;               // its sample count, which is the depth buffer's too
+    float water_box[8][4] = {};         // lo.x, lo.z, hi.x, hi.z (world) of level water surfaces (for ground-mist continuity)
+    float water_top[2][4] = {};         // water surface world y, four per row
+    uint32_t water_count = 0;
 };
 
 class RtVolume {
 public:
-    static constexpr uint32_t kSlots = 24;                  // descriptors used in the renderer's heap (0..6 volume and contact, 8..22 living fog)
+    static constexpr uint32_t kSlots = 32;                  // descriptors used in the renderer's heap (0..6 volume/contact UAVs, 8..23 living fog, 24..30 volume/contact SRVs, 31 fog bright SRV)
     static constexpr uint32_t kMaxGridX = 200, kMaxGridY = 120, kMaxSlices = 64;
+    static constexpr uint32_t kVolSrvOff = 24;              // SRV slot = UAV slot + kVolSrvOff for vol_[0..2], coldepth_, contact_[0..2]
 
     // rt_pipelines false (living fog on a device without ray tracing): only execute_screen_space() and execute_fog() without a
     // scene may be called
@@ -293,18 +476,25 @@ public:
             u.Format = DXGI_FORMAT_R16G16B16A16_FLOAT; u.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE3D;
             u.Texture3D.WSize = kMaxSlices;
             dev_->CreateUnorderedAccessView(vol_[i].get(), nullptr, &u, cpu(first_ + i));
+            dev_->CreateShaderResourceView(vol_[i].get(), nullptr, cpu(first_ + kVolSrvOff + i));
+            vol_st_[i] = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
         }
         coldepth_ = committed(tex2d_desc(kMaxGridX, kMaxGridY, DXGI_FORMAT_R32_FLOAT), D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "column depth");
         {
             D3D12_UNORDERED_ACCESS_VIEW_DESC u{};
             u.Format = DXGI_FORMAT_R32_FLOAT; u.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
             dev_->CreateUnorderedAccessView(coldepth_.get(), nullptr, &u, cpu(first_ + 3));
+            dev_->CreateShaderResourceView(coldepth_.get(), nullptr, cpu(first_ + kVolSrvOff + 3));
+            coldepth_st_ = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
         }
-        for (int i = 0; i < 3; ++i) {      // contact: raw, history A, history B
-            contact_[i] = committed(tex2d_desc(width, height, DXGI_FORMAT_R16G16B16A16_FLOAT), D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "contact target");
+        for (int i = 0; i < 3; ++i) {      // contact: raw (R16G16_UNORM: encoded valid/vis + ao), history A/B (R32_UINT: packed vis/ao/len/logz)
+            const DXGI_FORMAT fmt = i == 0 ? DXGI_FORMAT_R16G16_UNORM : DXGI_FORMAT_R32_UINT;
+            contact_[i] = committed(tex2d_desc(width, height, fmt), D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "contact target");
             D3D12_UNORDERED_ACCESS_VIEW_DESC u{};
-            u.Format = DXGI_FORMAT_R16G16B16A16_FLOAT; u.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+            u.Format = fmt; u.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
             dev_->CreateUnorderedAccessView(contact_[i].get(), nullptr, &u, cpu(first_ + 4 + i));
+            dev_->CreateShaderResourceView(contact_[i].get(), nullptr, cpu(first_ + kVolSrvOff + 4 + i));
+            contact_st_[i] = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
         }
         for (int i = 0; i < kRing; ++i) {
             cb_p_[i] = map(cb_[i], sizeof(Cb));
@@ -325,6 +515,10 @@ public:
         Cb cb{};
         const Grid g = fill_constants(cb, p, ring);
         std::memcpy(cb_p_[ring], &cb, sizeof cb);
+        const uint32_t cur = static_cast<uint32_t>(frame_ & 1), prv = cur ^ 1;
+        const D3D12_RESOURCE_STATES kUav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        const D3D12_RESOURCE_STATES kSr = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+        BarrierBatch bb;
         list->EndQuery(qheap_.get(), D3D12_QUERY_TYPE_TIMESTAMP, 0);
         list->SetComputeRootSignature(rs_.get());
         list->SetComputeRootConstantBufferView(0, cb_[ring]->GetGPUVirtualAddress());
@@ -333,24 +527,39 @@ public:
         list->SetComputeRootShaderResourceView(3, scene.vb);
         list->SetComputeRootShaderResourceView(4, scene.ib);
         if (p.volume > 0) {
+            bb.move(vol_[prv].get(), vol_st_[prv], kSr);
+            bb.move(vol_[cur].get(), vol_st_[cur], kUav);
+            bb.flush(list);
             list->SetPipelineState(inject_.get());
             list->Dispatch((g.x + 3) / 4, (g.y + 3) / 4, (g.z + 3) / 4);
-            uav_barrier(list);
+            bb.move(vol_[cur].get(), vol_st_[cur], kSr);
+            bb.move(vol_[2].get(), vol_st_[2], kUav);
+            bb.move(coldepth_.get(), coldepth_st_, kUav);
+            bb.flush(list);
             list->SetPipelineState(integrate_.get());
             list->Dispatch((g.x + 7) / 8, (g.y + 7) / 8, 1);
-            uav_barrier(list);
         }
         list->EndQuery(qheap_.get(), D3D12_QUERY_TYPE_TIMESTAMP, 1);
         const uint32_t gx = (p.window[2] - p.window[0] + 7) / 8, gy = (p.window[3] - p.window[1] + 7) / 8;
         if (p.contact > 0 && gx && gy) {
+            bb.move(contact_[0].get(), contact_st_[0], kUav);
+            bb.flush(list);
             list->SetPipelineState(contact_raw_.get());
             list->Dispatch(gx, gy, 1);
-            uav_barrier(list);
+            bb.move(contact_[0].get(), contact_st_[0], kSr);
+            bb.move(contact_[1 + prv].get(), contact_st_[1 + prv], kSr);
+            bb.move(contact_[1 + cur].get(), contact_st_[1 + cur], kUav);
+            bb.flush(list);
             list->SetPipelineState(contact_temporal_.get());
             list->Dispatch(gx, gy, 1);
-            uav_barrier(list);
         }
         list->EndQuery(qheap_.get(), D3D12_QUERY_TYPE_TIMESTAMP, 2);
+        if (p.volume > 0) {
+            bb.move(vol_[2].get(), vol_st_[2], kSr);
+            bb.move(coldepth_.get(), coldepth_st_, kSr);
+        }
+        if (p.contact > 0) bb.move(contact_[1 + cur].get(), contact_st_[1 + cur], kSr);
+        bb.flush(list);
         list->SetGraphicsRootSignature(rs_.get());
         list->SetGraphicsRootConstantBufferView(0, cb_[ring]->GetGPUVirtualAddress());
         list->SetGraphicsRootShaderResourceView(1, scene.tlas);
@@ -426,8 +635,8 @@ public:
         // ---- top-down maps: a window of N x N cells round the point the camera looks at, world anchored (toroidal)
         const float ref = cb.ext[0], far_z = cb.vol[3];
         int k = fog_cell_level_;
-        while (k < 2 && ref > 90.0f * static_cast<float>(1 << k)) ++k;
-        while (k > 0 && ref < 70.0f * static_cast<float>(1 << (k - 1))) --k;
+        while (k < 2 && ref > 115.0f * static_cast<float>(1 << k)) ++k;
+        while (k > 0 && ref < 65.0f * static_cast<float>(1 << (k - 1))) --k;
         const float cell = (fog_n_ >= 192 ? 1.0f : 1.5f) * static_cast<float>(1 << k);
         const float focus[3] = {p.view_to_world[2] * ref + p.view_to_world[3], p.view_to_world[6] * ref + p.view_to_world[7],
                                 p.view_to_world[10] * ref + p.view_to_world[11]};
@@ -448,39 +657,43 @@ public:
         c.map[0] = cell; c.map[1] = n; c.map[2] = 1.0f / n; c.map[3] = fog_base_y_;
         c.org[0] = static_cast<float>(org[0]); c.org[1] = static_cast<float>(org[1]);
         c.org[2] = static_cast<float>(fog_org_[0]); c.org[3] = static_cast<float>(fog_org_[1]);
-        c.floor[0] = p.has_floor ? p.floor_y : focus[1]; c.floor[1] = p.has_floor ? 1.0f : 0.0f; c.floor[2] = far_z * 0.62f; c.floor[3] = far_z * 0.96f;
+        c.floor[0] = p.has_floor ? p.floor_y : focus[1]; c.floor[1] = p.has_floor ? 1.0f : 0.0f; c.floor[2] = far_z * 0.72f; c.floor[3] = far_z * 0.98f;
         const float gh = std::max(look.ground_height, 0.2f);
-        c.ground[0] = look.ground * 1.6f / gh; c.ground[1] = gh; c.ground[2] = look.ground_cap; c.ground[3] = look.wisp;   // art pass: 0.6 -> 1.6, the banks reach their cap seen from above (the gameplay camera looks down through 2-3 units of it)
-        c.air[0] = look.air; c.air[1] = look.air_height; c.air[2] = look.air_contrast; c.air[3] = look.source * 0.4f;
+        c.ground[0] = look.ground * 1.6f / gh; c.ground[1] = gh; c.ground[2] = look.ground_cap; c.ground[3] = std::clamp(look.wisp, 0.0f, 0.96f);
+        c.air[0] = look.air; c.air[1] = look.air_height; c.air[2] = look.air_contrast; c.air[3] = look.source * 0.45f;
         for (int i = 0; i < 3; ++i) {
-            c.amb[i] = look.mist[i] * look.air_pale;            // the air: its banks a little paler than what lies behind them (1.25; smoke less)
+            c.amb[i] = look.mist[i] * look.air_pale;            // the air: its banks a little paler than what lies behind them
         }
-        c.amb[3] = 0.90f;
-        c.tint[0] = 2.0f * look.air_glow_k;   // lights show more in this fog than in the thin haze of the plain volume (x the realm's share)
-        c.tint[1] = 2.0f;                  // the ground layer catches the lights more than the air (it is denser where they reach the floor; art pass 1.0 -> 2.0: in the dark the mist shows where the lights reach it)
-        c.tint[2] = look.key_bound;                  // the key light in the fog never brighter than 0.6 x the picture round it
+        c.amb[3] = 0.68f;                                       // preserve rich warm/magical colour in lit fog (no grey milk)
+        c.tint[0] = 2.2f * look.air_glow_k;                     // volumetric light scatter gain in the air
+        c.tint[1] = 2.6f;                                       // and in the ground mist where torches, lava & spells illuminate it
+        c.tint[2] = look.key_bound;                             // the key light in the fog never brighter than this x the picture round it
         for (int i = 0; i < 3; ++i) c.mist[i] = look.mist[i];
         c.mist[3] = look.ambient;          // the mist's ambient light against the picture's brightness in lit places ...
         c.wind[3] = look.pale_dark;        // ... and in dark ones (the lights make it show there)
         c.wind[2] = std::clamp(fp.mood_light, 0.0f, 1.0f);    // the key light in the fog follows the lighting mood
         c.tint[3] = 1.0f - std::clamp(look.air_max, 0.0f, 0.3f);   // the air never takes more than 14 percent (art pass 2: per realm, sky 22)
         c.cap[0] = 0.07f; c.cap[1] = 0.55f;      // art pass: air ambient 0.10 -> 0.07 (no flat lift), mist ambient 0.30 -> 0.55 (lit banks read)
-        c.cap[2] = fp.level >= 2 ? 5.0f : 3.0f; c.cap[3] = fp.level >= 2 ? 3.0f : 2.0f;
+        c.cap[2] = fp.level >= 2 ? 6.0f : 4.0f; c.cap[3] = fp.level >= 2 ? 3.0f : 2.0f;
         c.noise[2] = look.glow_air; c.noise[3] = look.glow_ground;
         if (!scene) { c.noise[2] *= look.glow_nort; c.noise[3] *= look.glow_nort; }   // art pass 3: without ray tracing the world does not show the lights the fog glows with
         const double s_air = 1.0 / 64.0, s_top = 1.0 / 44.0, s_wisp = 1.0 / 18.0;
         c.scale[0] = static_cast<float>(s_air); c.scale[1] = static_cast<float>(s_top); c.scale[2] = static_cast<float>(s_wisp);
         c.scale[3] = std::clamp(look.graze, 0.0f, 1.0f);
         const auto wrap = [](double x) { return static_cast<float>(x - std::floor(x)); };
-        const double wx = fp.wind[0], wz = fp.wind[1], tr = fp.wind_travel;
-        c.off_air[0] = wrap(wx * tr * 1.6 * s_air); c.off_air[1] = 0.0f; c.off_air[2] = wrap(wz * tr * 1.6 * s_air);      // the air above moves faster than the ground layer
+        const double wx = fp.wind[0], wz = fp.wind[1];
+        const double gnd_scale = 0.14 / std::max(1.0, static_cast<double>(look.wind_speed) * 0.55);
+        const double tr = fp.wind_travel * gnd_scale, tr_air = fp.wind_travel * 0.18;
+        c.off_air[0] = wrap(wx * tr_air * 1.3 * s_air); c.off_air[1] = 0.0f; c.off_air[2] = wrap(wz * tr_air * 1.3 * s_air);  // slow upper-air drift
         c.off_gnd[0] = wrap(wx * tr * s_top); c.off_gnd[1] = wrap(wz * tr * s_top);
-        c.off_gnd[2] = wrap(tr * 1.3 * 0.62 * s_wisp); c.off_gnd[3] = wrap(tr * 0.12 * s_wisp);          // wisps: in their own frame (along, across the wind), a little faster than the banks
-        c.noise[0] = 0.62f - 0.24f * std::clamp(look.cover, 0.0f, 1.0f); c.noise[1] = 0.22f;
+        c.off_gnd[2] = wrap(tr * 1.15 * 0.62 * s_wisp); c.off_gnd[3] = wrap(tr * 0.08 * s_wisp);          // slow, tranquil mist cloud drift
+        c.noise[0] = 0.55f - 0.24f * std::clamp(look.cover, 0.0f, 1.0f); c.noise[1] = 0.18f;
         c.wind[0] = fp.wind[0]; c.wind[1] = fp.wind[1];
-        c.off_ev[0] = wrap(fp.time * 0.012); c.off_ev[1] = wrap(fp.time * 0.020); c.off_ev[2] = wrap(fp.time * 0.045);
+        c.off_ev[0] = wrap(fp.time * 0.0045); c.off_ev[1] = wrap(fp.time * 0.0020); c.off_ev[2] = wrap(fp.time * 0.0040);
         c.dbg[0] = static_cast<float>(fp.debug);
         c.dbg[1] = static_cast<float>(fp.ablate);
+        c.dbg[2] = std::max(fp.smoke_along, 1.0f);   // fog sources pass: most a plume seen along its axis thickens
+        c.dbg[3] = std::clamp(look.wind_speed * 0.15f, 0.12f, 0.65f);  // gentle realm wind speed for flow-field drift
         const uint32_t na = std::min<uint32_t>(fp.actor_count, 16), nb = std::min<uint32_t>(fp.blast_count, 8), ns = std::min<uint32_t>(fp.source_count, 16);
         c.counts[0] = static_cast<float>(na); c.counts[1] = static_cast<float>(nb); c.counts[2] = static_cast<float>(ns);
         c.counts[3] = std::max(look.pool_raise, 0.0f);                       // art pass 2
@@ -491,15 +704,17 @@ public:
         c.u0[0] = first_ + kFogAcc; c.u0[1] = first_ + kFogCand; c.u0[2] = first_ + kFogScratchA; c.u0[3] = first_ + kFogScratchB;
         c.u1[0] = first_ + kFogLevelUav; c.u1[1] = first_ + kFogLevelSrv; c.u1[2] = first_ + kFogFlowUav + fcur * 2; c.u1[3] = first_ + kFogFlowSrv + fcur * 2;
         c.u2[0] = first_ + kFogFlowSrv + fprev * 2; c.u2[1] = first_ + kFogNoiseSrv; c.u2[2] = first_ + kFogNoiseUav; c.u2[3] = first_ + kFogColourSrv;
-        c.u3[0] = first_ + kFogSceneUav; c.u3[1] = first_ + kFogSceneSrv; c.u3[2] = first_ + kFogBrightUav;
+        c.u3[0] = first_ + kFogSceneUav; c.u3[1] = first_ + kFogSceneSrv; c.u3[2] = first_ + kFogBrightUav; c.u3[3] = first_ + kFogBrightSrv;
         {   // second hue of the ground mist, normalised to luminance 1 so it shifts the hue, not the brightness
             const float l = 0.2126f * look.mist2[0] + 0.7152f * look.mist2[1] + 0.0722f * look.mist2[2];
             for (int i = 0; i < 3; ++i) c.mist2[i] = look.mist2[i] / std::max(l, 1e-3f);
             c.mist2[3] = std::clamp(look.mist2_mix, 0.0f, 1.0f);
         }
-        c.art[0] = look.art_clear; c.art[1] = 0.42f; c.art[2] = 0.80f; c.art[3] = 1.6f;   // glowing art: bright, and 1.6 x brighter than round it
+        c.art[0] = look.art_clear; c.art[1] = 0.54f; c.art[2] = 0.92f; c.art[3] = 2.05f;  // glowing art: genuinely emissive, >2x brighter than surround
         c.glow[0] = std::max(look.glow_core, 0.01f); c.glow[1] = look.glow_gain; c.glow[2] = std::clamp(look.glow_hole, 0.0f, 0.9f);   // art pass 2
         c.glow[3] = std::max(look.glow_rel, 0.0f);
+        c.body[0] = std::clamp(look.rise, 0.2f, 1.5f); c.body[1] = std::clamp(look.even, 0.0f, 1.0f);    // mist pass
+        c.body[2] = std::clamp(look.shelter, 0.0f, 1.5f); c.body[3] = std::clamp(look.stir, 0.0f, 3.0f);
         c.day[0] = std::max(look.day_pale, 0.0f); c.day[1] = std::clamp(look.day_near, 0.0f, 1.0f);    // art pass 3
         c.day[2] = std::clamp(look.haze, 0.0f, 0.9f); c.day[3] = std::clamp(look.air_floor, 0.0f, 1.0f);
         c.cap[0] = std::max(look.air_cap, 0.0f);
@@ -509,10 +724,32 @@ public:
         c.cloud2[2] = 1.0f / std::max(look.cloud_size, 1.0f); c.cloud2[3] = look.cloud_above > 0.0f ? std::clamp(look.cloud_upper, 0.0f, 1.0f) : 0.0f;
         {   // the sheets drift along the wind in their own frame (stretched 0.55 along it): the lower at 1.6 x the wind, the upper 2.2 x
             const double cs = 0.55 / std::max(static_cast<double>(look.cloud_size), 1.0);
-            c.off_air[3] = wrap(fp.wind_travel * 1.6 * cs); c.off_ev[3] = wrap(fp.wind_travel * 2.2 * cs);
+            c.off_air[3] = wrap(tr * 1.6 * cs); c.off_ev[3] = wrap(tr * 2.2 * cs);
         }
         c.cloud3[0] = std::max(look.cloud_far, 0.0f);
-        c.cloud3[1] = wrap(fp.time * 1.3 * 0.6 / 7.0); c.cloud3[2] = std::max(look.plume, 0.0f);   // smoke pass: the plumes' noise rises 1.3 units / s (tiles of 7 units, height squashed 0.6)
+        {   // fog layer pass: the swamp mist's hue
+            const float sl = 0.2126f * look.swamp_col[0] + 0.7152f * look.swamp_col[1] + 0.0722f * look.swamp_col[2];
+            for (int i = 0; i < 3; ++i) c.swamp[i] = look.swamp_col[i] / std::max(sl, 1e-3f);
+            // the tint loop visits the sources up to the last tinted one (0: no tint this frame, the loop is skipped)
+            uint32_t visit = 0;
+            for (uint32_t i = 0; i < 16; ++i) {
+                float* t = c.tsrc[i];
+                t[0] = t[1] = t[2] = 1.0f; t[3] = 0.0f;
+                if (i < std::min<uint32_t>(fp.source_count, 16u) && fp.sources[i].tint) fog_tint_colour(fp.sources[i].tint, look, t);
+                if (t[3] > 0.0f) visit = i + 1;
+            }
+            c.swamp[3] = static_cast<float>(visit);
+        }
+        {   // gothic pass: cool nocturnal shadow tint (normalised to luminance 1) + dark-room spectral floor
+            const float gl = 0.2126f * look.shadow_mist[0] + 0.7152f * look.shadow_mist[1] + 0.0722f * look.shadow_mist[2];
+            for (int i = 0; i < 3; ++i) c.gothic[i] = look.shadow_mist[i] / std::max(gl, 1e-3f);
+            c.gothic[3] = std::max(look.dark_floor, 0.0f);
+        }
+        {   // fog events pass: the flash (strength 0: the apply pass skips it)
+            for (int i = 0; i < 3; ++i) { c.flash[0][i] = fp.flash[i]; c.flash[1][i] = fp.flash_rgb[i]; }
+            c.flash[0][3] = std::max(fp.flash[3], 1.0f); c.flash[1][3] = std::clamp(fp.flash_rgb[3], 0.0f, 2.0f);
+        }
+        c.cloud3[1] = wrap(fp.time * 0.55 * 0.6 / 7.0); c.cloud3[2] = std::max(look.plume, 0.0f);   // smoke pass: plumes rise gently at 0.55 units / s
         for (uint32_t i = 0; i < na; ++i) {
             const FogActor& a = fp.actors[i];
             const float v[8] = {a.pos[0], a.pos[1], a.pos[2], a.radius, a.vel[0], a.vel[1], a.vel[2], a.strength};
@@ -537,25 +774,51 @@ public:
                 o[0] = o[1] = o[2] = 0.0f; o[3] = -1e30f;
                 if (i >= ns || fp.sources[i].plume == 0.0f) continue;
                 const FogSource& s = fp.sources[i];
-                const bool puff = s.plume < 0.0f;
+                const bool puff = s.plume < 0.0f, upright = fog_smoke_ring(s.style);   // (fog events pass: rings stand upright, as wide as the source)
                 const float h = puff ? s.radius * 0.5f : std::max(s.plume_height, 1.0f);
-                const float ax[3] = {puff ? 0.0f : c.wind[0] * h * 0.8f, h, puff ? 0.0f : c.wind[1] * h * 0.8f};
+                const float ax[3] = {(puff || upright) ? 0.0f : c.wind[0] * h * 0.8f, h, (puff || upright) ? 0.0f : c.wind[1] * h * 0.8f};
                 const float y0 = puff ? s.pos[1] + s.radius * 0.45f : s.pos[1];
-                const float wide = std::max(puff ? s.radius : s.radius * 0.77f, 0.032f);          // the shader holds w * w at 1e-3 at least
+                const float wide = std::max(puff || upright ? s.radius : s.radius * 0.77f, 0.032f);          // the shader holds w * w at 1e-3 at least
                 const float r = 0.5f * std::sqrt(ax[0] * ax[0] + ax[1] * ax[1] + ax[2] * ax[2]) + 2.4495f * wide;
                 o[0] = s.pos[0] + 0.5f * ax[0]; o[1] = y0 + 0.5f * ax[1]; o[2] = s.pos[2] + 0.5f * ax[2];
                 o[3] = r * r * 1.04f + 0.05f;
+                fog_smoke_style(s.style, puff, look, c.smoke_sty[i], c.smoke_stk[i]);
+                if (s.has_custom_rgb) {
+                    const float cr = std::max(s.custom_rgb[0], 0.005f);
+                    const float cg = std::max(s.custom_rgb[1], 0.005f);
+                    const float cbl = std::max(s.custom_rgb[2], 0.005f);
+                    const float l = std::max(0.2126f * cr + 0.7152f * cg + 0.0722f * cbl, 1e-3f);
+                    c.smoke_sty[i][0] = std::min(cr / l, 4.5f);
+                    c.smoke_sty[i][1] = std::min(cg / l, 4.5f);
+                    c.smoke_sty[i][2] = std::min(cbl / l, 4.5f);
+                    const float bright = std::clamp(1.45f * l, 0.18f, 0.75f);
+                    c.smoke_stk[i][3] = bright;
+                    c.smoke_sty[i][3] = 0.13f * bright;
+                }
                 visit = i + 1;
             }
             c.cloud3[3] = static_cast<float>(visit);
         }
         std::memcpy(c.bn, kFogBlueNoise, sizeof c.bn);
+        std::memset(c.water_box, 0, sizeof c.water_box);
+        std::memset(c.water_top, 0, sizeof c.water_top);
+        std::memset(c.water_n, 0, sizeof c.water_n);
+        const uint32_t nw = std::min<uint32_t>(fp.water_count, 8u);
+        c.water_n[0] = static_cast<float>(nw);
+        for (uint32_t i = 0; i < nw; ++i) std::memcpy(c.water_box[i], fp.water_box[i], 16);
+        std::memcpy(c.water_top, fp.water_top, sizeof c.water_top);
         std::memcpy(cbf1_p_[ring], &c, sizeof c);
         static const bool fog_debug = std::getenv("GDL_SCENE_VOL_DEBUG") != nullptr;
         if (fog_debug)
             std::fprintf(stderr, "living fog: level %d grid %ux%ux%u rays %s history %d maps %d cell %.2f org %d %d base %.1f floor %.1f (%d) actors %u blasts %u sources %u dt %.4f\n",
                          fp.level, g.x, g.y, g.z, scene ? "traced" : "depth", hist ? 1 : 0, maps_hist ? 1 : 0, cell, org[0], org[1], fog_base_y_, c.floor[0],
                          p.has_floor ? 1 : 0, na, nb, ns, fp.dt);
+        if (fog_debug && std::atoi(std::getenv("GDL_SCENE_VOL_DEBUG")) >= 3)        // fog sources pass: the sources (world space)
+            for (uint32_t i = 0; i < ns; ++i) {
+                const FogSource& s = fp.sources[i];
+                std::fprintf(stderr, "  fog source %2u: pos %7.1f %7.1f %7.1f r %5.2f ground %5.2f air %4.2f plume %5.2f h %5.2f style %u\n", i,
+                             s.pos[0], s.pos[1], s.pos[2], s.radius, s.ground, s.air, s.plume, s.plume_height, s.style);
+            }
         if (fog_debug && std::atoi(std::getenv("GDL_SCENE_VOL_DEBUG")) >= 2)        // art pass 2: the lights the fog scatters (view space)
             for (uint32_t i = 0; i < std::min<uint32_t>(p.light_count, 24); ++i) {
                 const DynamicLight& l = p.lights[i];
@@ -589,13 +852,20 @@ public:
             fog_noise_ready_ = true;
         }
         // the lit picture, averaged: the ambient light of the fog
+        const uint32_t vcur = static_cast<uint32_t>(fog_frame_ & 1), vprv = vcur ^ 1;
+        BarrierBatch bb;
         transition(list, fp.colour, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         list->SetPipelineState(fog_scene_pso_[ms].get());
         list->Dispatch((sgx + 7) / 8, (sgy + 7) / 8, 1);
         list->SetPipelineState(fog_bright_pso_[ms].get());                // art pass: the glowing art, half resolution
         list->Dispatch(((w_ + 1) / 2 + 7) / 8, ((h_ + 1) / 2 + 7) / 8, 1);
-        transition(list, fp.colour, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
-        transition(list, fog_scene_.get(), kUav, kSr);
+        {
+            D3D12_RESOURCE_BARRIER b[3]{};
+            b[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION; b[0].Transition = {fp.colour, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET};
+            b[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION; b[1].Transition = {fog_scene_.get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, kUav, kSr};
+            b[2].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION; b[2].Transition = {fog_bright_.get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, kUav, kSr};
+            list->ResourceBarrier(3, b);
+        }
         list->EndQuery(fog_qheap_.get(), D3D12_QUERY_TYPE_TIMESTAMP, 3);
         // ground level: splat, merge, opening (3 cells), closing (5 cells), eased result
         list->SetPipelineState(fog_map_.get());
@@ -609,10 +879,10 @@ public:
         list->EndQuery(fog_qheap_.get(), D3D12_QUERY_TYPE_TIMESTAMP, 6);
         list->SetPipelineState(fog_map_.get());
         map_pass(1, 0, kFogScratchA, kFogScratchA);
-        map_pass(2, 3, kFogScratchA, kFogScratchB); map_pass(3, 3, kFogScratchB, kFogScratchA);
+        map_pass(2, 2, kFogScratchA, kFogScratchB); map_pass(3, 2, kFogScratchB, kFogScratchA);
+        map_pass(4, 2, kFogScratchA, kFogScratchB); map_pass(5, 2, kFogScratchB, kFogScratchA);
         map_pass(4, 3, kFogScratchA, kFogScratchB); map_pass(5, 3, kFogScratchB, kFogScratchA);
-        map_pass(4, 5, kFogScratchA, kFogScratchB); map_pass(5, 5, kFogScratchB, kFogScratchA);
-        map_pass(2, 5, kFogScratchA, kFogScratchB); map_pass(3, 5, kFogScratchB, kFogScratchA);
+        map_pass(2, 3, kFogScratchA, kFogScratchB); map_pass(3, 3, kFogScratchB, kFogScratchA);
         map_pass(6, 0, kFogScratchA, kFogScratchA);
         transition(list, fog_level_.get(), kUav, kSr);
         // wake and sources
@@ -622,6 +892,9 @@ public:
         transition(list, fog_flow_[fcur].get(), kUav, kSr);
         // froxels
         list->EndQuery(fog_qheap_.get(), D3D12_QUERY_TYPE_TIMESTAMP, 4);
+        bb.move(vol_[vprv].get(), vol_st_[vprv], kSr);
+        bb.move(vol_[vcur].get(), vol_st_[vcur], kUav);
+        bb.flush(list);
         if (scene) {
             list->SetComputeRootSignature(rs_fog_rt_.get());
             list->SetComputeRootConstantBufferView(0, b0);
@@ -635,12 +908,17 @@ public:
             list->SetPipelineState(fog_inject_ss_[ms].get());
         }
         list->Dispatch((g.x + 3) / 4, (g.y + 3) / 4, (g.z + 3) / 4);
-        uav_barrier(list);
+        bb.move(vol_[vcur].get(), vol_st_[vcur], kSr);
+        bb.move(vol_[2].get(), vol_st_[2], kUav);
+        bb.move(coldepth_.get(), coldepth_st_, kUav);
+        bb.flush(list);
         list->EndQuery(fog_qheap_.get(), D3D12_QUERY_TYPE_TIMESTAMP, 5);
         if (scene) bind();
         list->SetPipelineState(fog_integrate_[ms].get());
         list->Dispatch((g.x + 7) / 8, (g.y + 7) / 8, 1);
-        uav_barrier(list);
+        bb.move(vol_[2].get(), vol_st_[2], kSr);
+        bb.move(coldepth_.get(), coldepth_st_, kSr);
+        bb.flush(list);
         list->EndQuery(fog_qheap_.get(), D3D12_QUERY_TYPE_TIMESTAMP, 1);
         // apply
         list->SetGraphicsRootSignature(rs_fog_.get());
@@ -654,9 +932,14 @@ public:
         list->ResolveQueryData(fog_qheap_.get(), D3D12_QUERY_TYPE_TIMESTAMP, 0, kFogQueries, fog_qbuf_[ring].get(), 0);
         fog_recorded_[ring] = true;
         // back to the states the next frame starts from; the flow textures change roles
-        transition(list, fog_level_.get(), kSr, kUav);
-        transition(list, fog_scene_.get(), kSr, kUav);
-        transition(list, fog_flow_[fprev].get(), kSr, kUav);
+        {
+            D3D12_RESOURCE_BARRIER b[4]{};
+            b[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION; b[0].Transition = {fog_level_.get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, kSr, kUav};
+            b[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION; b[1].Transition = {fog_scene_.get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, kSr, kUav};
+            b[2].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION; b[2].Transition = {fog_bright_.get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, kSr, kUav};
+            b[3].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION; b[3].Transition = {fog_flow_[fprev].get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, kSr, kUav};
+            list->ResourceBarrier(4, b);
+        }
         fog_flow_cur_ = fprev;
         fog_org_[0] = org[0]; fog_org_[1] = org[1];
         fog_ok_ = true;
@@ -681,6 +964,7 @@ private:
         uint32_t srv0[4], u0[4], u1[4];
         float fogt[16][4];
         float light_data[72][4];
+        float gr_dir[4], gr_col[4];
     };
 
     static void check(HRESULT hr, const char* what) {
@@ -873,6 +1157,16 @@ private:
             // the lights in the haze as well (the key light above already follows the lit scale)
             if (const float fade = std::clamp(p.shade[2] / 255.0f, 0.0f, 1.0f); fade < 1.0f) rgb[3] *= fade;
         }
+        if (p.god_rays > 0 && p.god_ray_strength > 1e-4f) {
+            const float gdl = std::sqrt(p.god_ray_dir[0] * p.god_ray_dir[0] + p.god_ray_dir[1] * p.god_ray_dir[1] + p.god_ray_dir[2] * p.god_ray_dir[2]);
+            const float inv = gdl > 1e-4f ? 1.0f / gdl : 1.0f;
+            cb.gr_dir[0] = p.god_ray_dir[0] * inv; cb.gr_dir[1] = p.god_ray_dir[1] * inv; cb.gr_dir[2] = p.god_ray_dir[2] * inv;
+            cb.gr_dir[3] = static_cast<float>(std::clamp(p.god_rays, 0, 2));
+            const float fade = std::clamp(p.shade[2] / 255.0f, 0.0f, 1.0f);
+            const float gain = p.god_ray_strength * (p.god_rays >= 2 ? 1.35f : 0.92f) * fade;
+            cb.gr_col[0] = p.god_ray_rgb[0] * gain; cb.gr_col[1] = p.god_ray_rgb[1] * gain; cb.gr_col[2] = p.god_ray_rgb[2] * gain;
+            cb.gr_col[3] = p.god_rays >= 2 ? 0.76f : 0.68f;
+        }
         return g;
     }
 
@@ -883,6 +1177,20 @@ private:
     Ref<ID3D12RootSignature> rs_, rs_ss_;
     Ref<ID3D12PipelineState> inject_, integrate_, contact_raw_, contact_temporal_, apply_, contact_ss_;
     Ref<ID3D12Resource> vol_[3], coldepth_, contact_[3];
+    D3D12_RESOURCE_STATES vol_st_[3] = {}, coldepth_st_ = D3D12_RESOURCE_STATE_UNORDERED_ACCESS, contact_st_[3] = {};
+    struct BarrierBatch {
+        D3D12_RESOURCE_BARRIER b[8]{};
+        UINT n = 0;
+        void move(ID3D12Resource* r, D3D12_RESOURCE_STATES& st, D3D12_RESOURCE_STATES to) {
+            if (st == to) return;
+            b[n] = {};
+            b[n].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            b[n].Transition = {r, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, st, to};
+            st = to;
+            ++n;
+        }
+        void flush(ID3D12GraphicsCommandList* cmd) { if (n) { cmd->ResourceBarrier(n, b); n = 0; } }
+    };
     Ref<ID3D12Resource> cb_[kRing], qbuf_[kRing];
     uint8_t* cb_p_[kRing] = {};
     bool recorded_[kRing] = {};
@@ -896,15 +1204,24 @@ private:
     // ---------------------------------------------------------------- living fog (execute_fog)
     // descriptor slots after first_ (UAV / SRV pairs where a pass samples the texture)
     enum : uint32_t { kFogAcc = 8, kFogCand, kFogScratchA, kFogScratchB, kFogLevelUav, kFogLevelSrv, kFogFlowUav, kFogFlowSrv, kFogFlow1Uav, kFogFlow1Srv,
-                      kFogNoiseUav, kFogNoiseSrv, kFogSceneUav, kFogSceneSrv, kFogColourSrv, kFogBrightUav };   // 8..23
+                      kFogNoiseUav, kFogNoiseSrv, kFogSceneUav, kFogSceneSrv, kFogColourSrv, kFogBrightUav, kFogBrightSrv = 31 };   // 8..23, 31 (24..30: vol/contact SRVs)
     static constexpr uint32_t kFogQueries = 8;       // start, end of the compute passes, end of the apply pass; GDL_SCENE_FOG_TIMING: picture grids, maps and flow, inject
     struct CbFog {                  // FogFrame of rt_fog.hlsl
         float lf[4], map[4], org[4], floor[4], ground[4], air[4], amb[4], tint[4], cap[4], scale[4], off_air[4], off_gnd[4], off_ev[4], noise[4], mist[4], wind[4], dbg[4], counts[4], scene[4], art[4], mist2[4], glow[4];
         float day[4], cloud[4], cloud2[4], cloud3[4];     // art pass 3
+        float swamp[4];                                   // fog layer pass: swamp mist hue (rgb, luminance 1), strength
+        float gothic[4];                                  // gothic pass: nocturnal shadow hue (rgb, luminance 1), dark-room floor (w)
+        float flash[2][4];                                // fog events pass: lightning flash: world position / reach, colour / strength (lf_flash)
         float smoke[16][4];                               // smoke pass: bounding sphere of each source's smoke (lf_smoke)
+        float smoke_sty[16][4], smoke_stk[16][4];         // fog sources pass: look of each source's smoke (lf_sty, lf_stk; fog_smoke_style)
+        float tsrc[16][4];                                // fog colour pass: each source's ground-mist hue and strength (lf_tsrc; fog_tint_colour)
         uint32_t u0[4], u1[4], u2[4], u3[4];
         float actor[32][4], blast[16][4], src[32][4];
         uint32_t bn[1024];
+        float water_box[8][4];
+        float water_top[2][4];
+        float water_n[4];
+        float body[4];                                    // mist pass: lf_body
     };
     static void transition(ID3D12GraphicsCommandList* cmd, ID3D12Resource* r, D3D12_RESOURCE_STATES from, D3D12_RESOURCE_STATES to) {
         D3D12_RESOURCE_BARRIER b{};
@@ -949,8 +1266,9 @@ private:
             dev_->CreateShaderResourceView(fog_flow_[1].get(), nullptr, cpu(first_ + kFogFlow1Srv));
             fog_flow_cur_ = 0;
             fog_scene_ = fog_tex2d(32, 32, DXGI_FORMAT_R16G16B16A16_FLOAT, kFogSceneUav);
-            fog_bright_ = fog_tex2d((w_ + 1) / 2, (h_ + 1) / 2, DXGI_FORMAT_R32_FLOAT, kFogBrightUav);      // art pass: glowing art (R32: a typed UAV load of R16 through RWTexture2D<float> read garbage)
+            fog_bright_ = fog_tex2d((w_ + 1) / 2, (h_ + 1) / 2, DXGI_FORMAT_R16_UNORM, kFogBrightUav);       // art pass: glowing art (half-res UNORM, read as L1-cached SRV)
             dev_->CreateShaderResourceView(fog_scene_.get(), nullptr, cpu(first_ + kFogSceneSrv));
+            dev_->CreateShaderResourceView(fog_bright_.get(), nullptr, cpu(first_ + kFogBrightSrv));
             {
                 D3D12_RESOURCE_DESC d = tex3d_desc(64, 64, 64);
                 d.Format = DXGI_FORMAT_R8G8B8A8_UNORM;

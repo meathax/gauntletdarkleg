@@ -57,6 +57,7 @@ static const uint RS_AUX_LIGHTS = 0;          // 2 parities x 128 lights x 32 by
 static const uint RS_AUX_COUNT = 8192;        // 2 parities x light count
 static const uint RS_AUX_MAP = 8208;          // 128 words: current index of the previous frame's light (0xFFFF = gone)
 static const uint RS_AUX_INV = 8720;          // 128 words: previous index of the current frame's light (0xFFFF = new)
+static const uint RS_AUX_PREV_VIEW = 9232;    // 128 x 16 bytes: previous frame's lights pre-transformed into current view space
 static const uint RS_NO_LIGHT = 0xFFFFu;
 
 // ---------------------------------------------------------------- DI reservoir: 8 bytes
@@ -85,15 +86,15 @@ float di_target(Surface s, LightView lv, uint light, out float3 value) {
     value = t.value;
     return lum(t.value);
 }
-// target of the previous frame's light j (as it was: position, range, colour, intensity) at this surface: the history technique's
-// own target, for the pairwise weights of temporal reuse
+// target of the previous frame's light j (as it was: position pre-transformed to current view space, colour, intensity)
 float di_target_prev(Surface s, LightView lv, uint j) {
     if (j == RS_NO_LIGHT) return 0.0;
     RWByteAddressBuffer aux = ResourceDescriptorHeap[rs_aux];
     const uint pb = RS_AUX_LIGHTS + ((((rs_di_cfg >> 20) & 1u) ^ 1u) * 128u + j) * 32u;      // the other parity: the previous frame
-    const float4 pp = asfloat(aux.Load4(pb)), pc = asfloat(aux.Load4(pb + 16u));
+    const float4 pv = asfloat(aux.Load4(RS_AUX_PREV_VIEW + j * 16u));
+    const float4 pc = asfloat(aux.Load4(pb + 16u));
     LightTerm t;
-    if (!light_term(s, lv, float4(world_to_view(pp.xyz), pp.w), pc, t)) return 0.0;
+    if (!light_term(s, lv, pv, pc, t)) return 0.0;
     return lum(t.value);
 }
 // streaming weighted selection (one random number per candidate)
@@ -138,8 +139,20 @@ float3 di_shade(Surface s, LightView lv, DiRes r, float3 o, int2 px, out float v
     vis = pt_shadow_u(o, r.light, r2_frac(px, 4u));
     return value * (r.W * vis);
 }
-// the emitted-light signal of the trace pass holds the world-cache light (rgb); its alpha carries the crowd easing of the pixel from
-// CSRestirDi to the shading pass (the trace pass writes 1)
+// CSRestirDi owns raw_dl directly (write-only, no read-modify-write): combines the world radiance cache light
+// with the direct ReSTIR light so CSTrace, CSTraceGi, and CSRestirDi touch disjoint UAVs and overlap on the GPU.
+float3 di_cache_light(Surface s, int2 px, inout uint seed) {
+    const uint dbgv = (uint)gi_ref.w;
+    if (dbgv == 6u || dbgv == 12u || dbgv == 13u) return 0.0;
+    float3 cache_light;
+    const bool phase_px = all(uint2(px & 1) == phase_offset());
+    return pt_query_light(s.p, s.n, phase_px, seed, cache_light) ? cache_light * pt2.z : 0.0;
+}
+void di_write_full(int2 px, float3 cache_light, float3 dl, float crowd) {
+    RWTexture2D<float4> raw_dl = ResourceDescriptorHeap[u5.x];
+    const uint dbgv = (uint)gi_ref.w;
+    raw_dl[px] = float4(cache_light + (dbgv == 7u ? 0.0 : dl * crowd), 1.0);
+}
 void di_write(int2 px, float3 dl) {
     RWTexture2D<float4> raw_dl = ResourceDescriptorHeap[u5.x];
     const float4 cur = raw_dl[px];
@@ -164,6 +177,8 @@ void CSRestirLights(uint3 id : SV_DispatchThreadID) {
             if (i < n_prev) {
                 const uint pb = RS_AUX_LIGHTS + (prv * 128u + i) * 32u;
                 const float4 pp = asfloat(aux.Load4(pb)), pc = asfloat(aux.Load4(pb + 16u));
+                // Pre-transform previous-frame light position into current view space once per frame (avoids millions of world_to_view in CSRestirDi)
+                aux.Store4(RS_AUX_PREV_VIEW + i * 16u, asuint(float4(world_to_view(pp.xyz), pp.w)));
                 const float tol = max(pp.w * 0.12, up_dir.w * 0.35);
                 float best_d = tol * tol;
                 for (uint j = 0; j < n_cur; ++j) {
@@ -209,26 +224,135 @@ void CSRestirLights(uint3 id : SV_DispatchThreadID) {
 void CSRestirDi(uint3 id : SV_DispatchThreadID) {
     const int2 px = int2(id.xy) + int2(window.xy);
     if (px.x >= (int)window.z || px.y >= (int)window.w) return;
+#ifdef RESTIR_DI_FAST4
+    const bool shade_here = true;
+    RWTexture2D<uint2> dst = ResourceDescriptorHeap[rs_di_cur];
+#else
     const bool shade_here = di_cfg_shade_here();
     RWTexture2D<uint2> dst = ResourceDescriptorHeap[shade_here ? rs_di_cur : rs_di_tmp];
-    const Surface s = surface(px);
-    if (!s.valid) { dst[px] = uint2(0, 0); return; }
-    const LightView lv = light_view(s);
-    uint seed = hash(px.x * 7919u + px.y * 104729u + (uint)screen.w * 15485863u + 0x2545F491u);
+#endif
+    const Surface s = surface_trace(px);
+    if (!s.valid) {
+        RWTexture2D<float4> raw_dl = ResourceDescriptorHeap[u5.x];
+        raw_dl[px] = 0.0;
+        dst[px] = uint2(0, 0);
+        return;
+    }
     // ---- canonical: RIS over the candidates of the pixel's light-grid cell
     RWByteAddressBuffer grid = ResourceDescriptorHeap[pu0.y];
     const uint base = pt_grid_cell(px, s.p.z) * 17u;
-    const uint n = min(min(grid.Load(base * 4u), (uint)pt1.x), 16u);
+    const uint n_cell_total = grid.Load(base * 4u);
+    const uint n = min(min(n_cell_total, (uint)pt1.x), 16u);
+    const uint n_all = min((uint)pt1.w, 128u);
+    // CSLightGrid stores n_total (every frame light whose range intersects this froxel's conservative AABB).
+    // When n_cell_total <= n and the pixel lies within the grid far plane (pt4.w), 100% of lights that can reach this
+    // pixel are already in the cell, so global fallback picks (k_glob) are mathematically unnecessary (and drop variance).
+    const float grid_zfar = pt4.w > 0.0 ? pt4.w : (pt2.x * exp2((float)pu1.z / pt2.y));
+    const bool cell_truncated = (n_cell_total > n) || (s.p.z > grid_zfar);
+    const uint k_glob = (cell_truncated && n_all > n) ? di_cfg_global() : 0u;
+    uint seed = hash(px.x * 7919u + px.y * 104729u + (uint)screen.w * 15485863u + 0x2545F491u);
+    if (n == 0u && k_glob == 0u) {
+        const float3 cache_l = di_cache_light(s, px, seed);
+#ifndef RESTIR_DI_FAST4
+        if (!shade_here) {
+            RWTexture2D<float4> raw_dl = ResourceDescriptorHeap[u5.x];
+            raw_dl[px] = float4(cache_l, 1.0);
+        } else
+#endif
+        {
+            di_write_full(px, cache_l, 0.0, 1.0);
+        }
+        dst[px] = uint2(0, 0);
+        return;
+    }
+#ifdef RESTIR_DI_FAST4
+    const uint kx = di_cfg_split() ? min(u6.y, 4u) : 0u;
+    const bool exact = true;
+    const bool fast4 = true;
+    const float dens_a = 1.0;
+    const bool direct_fit = k_glob == 0u && kx > 0u && n <= kx;
+    DlTop4 top4 = dl_top4_init();
+    uint contributing = 0u;
+    uint4 mask = uint4(0u, 0u, 0u, 0u);
+    Picker pk = picker_init();
+    const float dens_b = n_all > 0u ? (float)k_glob / (float)n_all : 0.0;
+    uint pick2 = 0u;
+    float p2 = 0.0;
+    float3 v_c = 0.0, v_2 = 0.0;
+    bool have_vc = false, have_v2 = false;
+    const float inv_dens = 1.0 / max(dens_a + dens_b, 1e-20);
+    const float scene_range = max(up_dir.w, 1.0) * 12.0;
+    if (direct_fit) {
+        // Fast path: all cell lights fit in top4 and no global picks exist. Load all <=4 indices in one 128-bit read and
+        // run only the cheap sphere + hemisphere cull here; full light_term is evaluated once in the shading loop below.
+        const uint4 ids = grid.Load4((base + 1u) * 4u);
+        for (uint k = 0; k < n; ++k) {
+            const uint li = k == 0u ? ids.x : k == 1u ? ids.y : k == 2u ? ids.z : ids.w;
+            if (li >= (uint)pt1.w) continue;
+            const PtLight l = pt_lights[li];
+            if (l.color_intensity.w <= 0.0) continue;
+            const float3 delta = l.pos_range.xyz - s.p;
+            if (dot(s.n, delta) <= 0.0) continue;
+            const float range = l.pos_range.w > 0.0 ? l.pos_range.w : scene_range;
+            const float d2 = dot(delta, delta);
+            if (d2 <= 1e-6 || d2 >= range * range) continue;
+            if (contributing == 0u) top4.idx.x = li;
+            else if (contributing == 1u) top4.idx.y = li;
+            else if (contributing == 2u) top4.idx.z = li;
+            else top4.idx.w = li;
+            ++contributing;
+        }
+    }
+    const float3 cache_l = di_cache_light(s, px, seed);
+    if (direct_fit && contributing == 0u) {
+        di_write_full(px, cache_l, 0.0, 1.0);
+        dst[px] = uint2(0, 0);
+        return;
+    }
+    const LightView lv = light_view(s);
+    if (!direct_fit) {
+        for (uint k = 0; k < n; ++k) {
+            const uint li = grid.Load((base + 1u + k) * 4u);
+            if (k_glob > 0u)
+                mask |= select(uint4(0u, 1u, 2u, 3u) == ((li >> 5) & 3u).xxxx, uint4(1u, 1u, 1u, 1u) << (li & 31u), uint4(0u, 0u, 0u, 0u));
+            float3 v;
+            const float p = di_target(s, lv, li, v);
+            if (p <= 0.0) continue;
+            ++contributing;
+            if (kx > 0u) {
+                uint ei; float ep;
+                if (dl_top4_insert_evict(top4, kx, li, p, ei, ep)) {
+                    const float w = ep * inv_dens;
+                    if (picker_add(pk, w, rnd(seed))) { pk.pick = ei; pk.p = ep; have_vc = (ei == li); if (have_vc) v_c = v; }
+                    if (rnd(seed) * pk.wsum < w) { pick2 = ei; p2 = ep; have_v2 = (ei == li); if (have_v2) v_2 = v; }
+                }
+            } else {
+                const float w = p * inv_dens;
+                if (picker_add(pk, w, rnd(seed))) { pk.pick = li; pk.p = p; v_c = v; have_vc = true; }
+                if (rnd(seed) * pk.wsum < w) { pick2 = li; p2 = p; v_2 = v; have_v2 = true; }
+            }
+        }
+        if (contributing == 0u && k_glob == 0u) {
+            di_write_full(px, cache_l, 0.0, 1.0);
+            dst[px] = uint2(0, 0);
+            return;
+        }
+    }
+    uint nx = 0u;
+    uint4 exmask = uint4(0u, 0u, 0u, 0u);
+    if (direct_fit) {
+        nx = contributing;
+    } else {
+        nx = dl_top4_count(top4, kx);
+        if (k_glob > 0u || contributing > nx) exmask = dl_top4_mask(top4, nx);
+    }
+    const bool vis_mode = true;
+#else
+    const LightView lv = light_view(s);
     const uint k_init = di_cfg_init();
     uint4 mask = uint4(0u, 0u, 0u, 0u);    // the canonical domain: the lights of the cell (a vector, not an array: no local memory)
     uint contributing = 0u;
     Picker pk = picker_init();
-    // Two candidate strategies combined with the balance heuristic (multi-strategy RIS): A = the cell's candidates (every one of them:
-    // "density" 1 per cell light, or k_init uniform picks: k_init / n), B = k_glob uniform picks among ALL lights of the frame (k_glob / N).
-    // A candidate's weight is target / (density_A + density_B), W = sum of weights / target of the selection: an unbiased estimate of the
-    // sum over every light, so the lights the grid truncation drops (beyond the 8 / 12 / 16 best of the froxel) are covered by B.
-    const uint n_all = min((uint)pt1.w, 128u);
-    const uint k_glob = n_all > n ? di_cfg_global() : 0u;
     const bool exact = k_init == 0u || k_init >= n;
     const float dens_a = exact ? 1.0 : (n > 0u ? (float)k_init / (float)n : 0.0);
     const float dens_b = n_all > 0u ? (float)k_glob / (float)n_all : 0.0;
@@ -237,159 +361,222 @@ void CSRestirDi(uint3 id : SV_DispatchThreadID) {
     // history has no sample to spend the second shadow ray on
     uint pick2 = 0u;
     float p2 = 0.0;
+    float3 v_c = 0.0, v_2 = 0.0;
+    bool have_vc = false, have_v2 = false;
     // Split (like the per-pixel estimator): the K brightest lights of the pixel (the shadowed-lights setting) are shaded exactly with
     // their own shadow rays every frame, and the reservoir covers the other lights (its target is 0 for those). Every nearby torch then
     // casts its own shadow without pick noise.
     const uint kx = (exact && di_cfg_split()) ? dl_exact_count() : 0u;
+    const bool fast4 = kx <= 4u;
+    DlTop4 top4 = dl_top4_init();
     DlTop top = dl_top_init();
-    float cand_p[16];
-    uint cand_li[16];
-    for (uint k0 = 0; k0 < n; ++k0) {
-        const uint li = grid.Load((base + 1u + k0) * 4u);
-        cand_li[k0] = li;
-        float3 v;
-        cand_p[k0] = exact ? di_target(s, lv, li, v) : 0.0;
-        if (kx > 0u && cand_p[k0] > 0.0) dl_top_insert(top, kx, li, cand_p[k0]);
-    }
-    uint nx = 0u;
-    [unroll] for (uint jx = 0; jx < kMaxExact; ++jx) if (jx < kx && top.w[jx] > 0.0) nx = jx + 1u;
-    float wex_unused;
-    const uint4 exmask = dl_top_mask(top, nx, wex_unused);
+    const float inv_dens = 1.0 / max(dens_a + dens_b, 1e-20);
+    const bool direct_fit = exact && k_glob == 0u && kx > 0u && n <= kx;
     for (uint k = 0; k < n; ++k) {
-        const uint li = cand_li[k];
-        mask |= select(uint4(0u, 1u, 2u, 3u) == ((li >> 5) & 3u).xxxx, uint4(1u, 1u, 1u, 1u) << (li & 31u), uint4(0u, 0u, 0u, 0u));
+        const uint li = grid.Load((base + 1u + k) * 4u);
+        if (k_glob > 0u)
+            mask |= select(uint4(0u, 1u, 2u, 3u) == ((li >> 5) & 3u).xxxx, uint4(1u, 1u, 1u, 1u) << (li & 31u), uint4(0u, 0u, 0u, 0u));
         if (exact) {
-            // every candidate: the selection is exactly proportional to the target over the cell
-            const float p = cand_p[k];
+            // Single-pass RIS over the cell: top-kx lights stay in DlTop4 (registers) or DlTop (>4); evicted lights stream into pk / pick2
+            float3 v;
+            const float p = di_target(s, lv, li, v);
             if (p <= 0.0) continue;
+            if (direct_fit) {
+                if (fast4) {
+                    if (contributing == 0u) { top4.idx.x = li; top4.w.x = p; }
+                    else if (contributing == 1u) { top4.idx.y = li; top4.w.y = p; }
+                    else if (contributing == 2u) { top4.idx.z = li; top4.w.z = p; }
+                    else { top4.idx.w = li; top4.w.w = p; }
+                } else {
+                    top.idx[contributing] = li; top.w[contributing] = p;
+                }
+                ++contributing;
+                continue;
+            }
             ++contributing;
-            if (dl_in_mask(exmask, li)) continue;
-            if (picker_add(pk, p / (dens_a + dens_b), rnd(seed))) { pk.pick = li; pk.p = p; }
-            if (rnd(seed) * pk.wsum < p / (dens_a + dens_b)) { pick2 = li; p2 = p; }
+            if (kx > 0u) {
+                uint ei; float ep;
+                const bool evicted = fast4 ? dl_top4_insert_evict(top4, kx, li, p, ei, ep)
+                                           : dl_top_insert_evict(top, kx, li, p, ei, ep);
+                if (evicted) {
+                    const float w = ep * inv_dens;
+                    if (picker_add(pk, w, rnd(seed))) { pk.pick = ei; pk.p = ep; have_vc = (ei == li); if (have_vc) v_c = v; }
+                    if (rnd(seed) * pk.wsum < w) { pick2 = ei; p2 = ep; have_v2 = (ei == li); if (have_v2) v_2 = v; }
+                }
+            } else {
+                const float w = p * inv_dens;
+                if (picker_add(pk, w, rnd(seed))) { pk.pick = li; pk.p = p; v_c = v; have_vc = true; }
+                if (rnd(seed) * pk.wsum < w) { pick2 = li; p2 = p; v_2 = v; have_v2 = true; }
+            }
         } else {
             // the crowd count still covers every candidate of the cell
             PtLight l = pt_lights[li];
             const float3 dlt = l.pos_range.xyz - s.p;
-            const float dist = length(dlt);
             const float range = l.pos_range.w > 0.0 ? l.pos_range.w : lv.scene_range;
-            if (l.color_intensity.w > 0.0 && dist > 1e-3 && dist < range && dot(s.n, dlt) > 0.0) ++contributing;
+            const float d2 = dot(dlt, dlt);
+            if (l.color_intensity.w > 0.0 && d2 > 1e-6 && d2 < range * range && dot(s.n, dlt) > 0.0) ++contributing;
         }
     }
-    if (!exact) {
-        for (uint j = 0; j < k_init; ++j) {
-            const uint li = grid.Load((base + 1u + min((uint)(rnd(seed) * n), n - 1u)) * 4u);
-            float3 v;
-            const float p = di_target(s, lv, li, v);
-            if (picker_add(pk, p / (dens_a + dens_b), rnd(seed))) { pk.pick = li; pk.p = p; }
-            if (p > 0.0 && rnd(seed) * pk.wsum < p / (dens_a + dens_b)) { pick2 = li; p2 = p; }
+    const float3 cache_l = di_cache_light(s, px, seed);
+    if (contributing == 0u && k_glob == 0u) {
+        if (!shade_here) {
+            RWTexture2D<float4> raw_dl = ResourceDescriptorHeap[u5.x];
+            raw_dl[px] = float4(cache_l, 1.0);
+        } else {
+            di_write_full(px, cache_l, 0.0, 1.0);
         }
+        dst[px] = uint2(0, 0);
+        return;
     }
-    for (uint g = 0; g < k_glob; ++g) {
-        const uint li = min((uint)(rnd(seed) * n_all), n_all - 1u);
-        const uint wsel = (li >> 5) & 3u;
-        const uint mw = wsel == 0u ? mask.x : wsel == 1u ? mask.y : wsel == 2u ? mask.z : mask.w;
-        const bool in_cell = (mw & (1u << (li & 31u))) != 0u;
-        float3 v;
-        const float p = dl_in_mask(exmask, li) ? 0.0 : di_target(s, lv, li, v);
-        if (picker_add(pk, p / ((in_cell ? dens_a : 0.0) + dens_b), rnd(seed))) { pk.pick = li; pk.p = p; }
-        if (p > 0.0 && rnd(seed) * pk.wsum < p / ((in_cell ? dens_a : 0.0) + dens_b)) { pick2 = li; p2 = p; }
+    uint nx = 0u;
+    uint4 exmask = uint4(0u, 0u, 0u, 0u);
+    if (direct_fit) {
+        nx = contributing;
+    } else if (fast4) {
+        nx = dl_top4_count(top4, kx);
+        if (k_glob > 0u || contributing > nx) exmask = dl_top4_mask(top4, nx);
+    } else {
+        for (uint jx = 0; jx < kx; ++jx) if (top.w[jx] > 0.0) nx = jx + 1u;
+        float wex_unused;
+        if (k_glob > 0u || contributing > nx) exmask = dl_top_mask(top, nx, wex_unused);
     }
-    // the crowd easing of the pixel (as the per-pixel estimator applies it) goes to the shading pass through the signal's alpha
-    {
-        RWTexture2D<float4> raw_dl = ResourceDescriptorHeap[u5.x];
-        raw_dl[px] = float4(raw_dl[px].rgb, pt_crowd((float)contributing));
-    }
-    DiRes rc = di_empty();
-    float pc_c = 0.0;                       // target of the canonical sample
-    if (pk.p > 0.0) {
-        rc.light = pk.pick; rc.u = (floor(r2_frac(px, 4u) * 256.0) + 0.5) / 256.0;     // as stored (8 bits per axis)
-        rc.W = pk.wsum / pk.p; rc.m = 1u; pc_c = pk.p;
-    } else rc.m = 1u;
-    // ---- temporal reuse (pairwise MIS of two techniques: canonical / reprojected history)
-    // Visibility-aware mode (shading in this pass): the combining target is target x visibility. The canonical sample's shadow ray is the
-    // ray the per-pixel estimator traces anyway, the history's sample gets one more; the selected sample's visibility is then known, so the
-    // shading needs no further ray (2 shadow rays per pixel). The history converges towards the lights this pixel actually sees: in a
-    // penumbra or behind a pillar the pick no longer wastes its ray on an occluded light. MIS: the canonical technique's density is
-    // Mc x target (it chose without visibility), the history's Mp x previous target x visibility (its reservoir already followed visibility;
-    // the visibility of this frame stands in for the previous frame's).
     const bool vis_mode = shade_here && di_cfg_visibility();
+#endif
+    const float crowd = pt_crowd((float)contributing);
+    // When all lights of the frame fit in the cell (k_glob == 0) and every contributing light is already in top[0..nx-1],
+    // the residual reservoir is identically empty: skip global picks, reprojection, history loads, and MIS completely,
+    // while sharing the single top[0..nx-1] shading loop below (avoids duplicating RayQuery state machines).
+    const bool skip_res = exact && k_glob == 0u && contributing <= nx;
+    DiRes r = di_empty();
+    float vis_sel = 1.0;
+    float3 v_sel = 0.0;
+    bool have_vsel = false;
     const float3 o = ray_origin_of(s);
-    float vis_c = 1.0;
-    if (vis_mode && pc_c > 0.0) vis_c = pt_shadow_u(o, rc.light, rc.u);
-    // the history: reprojected reservoir, its light in this frame (map) and in the previous one (its own target)
-    DiRes rp = di_empty();
-    uint mapped = RS_NO_LIGHT;
-    float Mp = 0.0, pc_p = 0.0, pp_p = 0.0;
-    RWByteAddressBuffer aux = ResourceDescriptorHeap[rs_aux];
-    float3 v;
-    if (di_cfg_temporal() && temporal.w > 0.5) {
-        int2 q;
-        RWTexture2D<float4> zn = ResourceDescriptorHeap[u1.z];
-        RWTexture2D<float4> zn_prev = ResourceDescriptorHeap[u1.w];
-        if (reproject(px, q)) {
-            const float4 zc = zn[px], zp = zn_prev[q];
-            if (zp.w > 0.5 && surfaces_similar(zc.x, oct_decode(zc.yz), zp.x, oct_decode(zp.yz), 0.08, 0.9)) {
-                RWTexture2D<uint2> prev = ResourceDescriptorHeap[rs_di_prev];
-                rp = di_unpack(prev[q]);
-                mapped = aux.Load(RS_AUX_MAP + rp.light * 4u);
-                Mp = (float)min(rp.m, di_cfg_mcap());
-                if (Mp > 0.0 && mapped != RS_NO_LIGHT && rp.W > 0.0) {
-                    pc_p = dl_in_mask(exmask, mapped) ? 0.0 : di_target(s, lv, mapped, v);
-                    pp_p = pc_p > 0.0 ? di_target_prev(s, lv, rp.light) : 0.0;
+    if (!skip_res) {
+#ifndef RESTIR_DI_FAST4
+        if (!exact) {
+            for (uint j = 0; j < k_init; ++j) {
+                const uint li = grid.Load((base + 1u + min((uint)(rnd(seed) * n), n - 1u)) * 4u);
+                float3 v;
+                const float p = di_target(s, lv, li, v);
+                if (picker_add(pk, p / (dens_a + dens_b), rnd(seed))) { pk.pick = li; pk.p = p; v_c = v; have_vc = true; }
+                if (p > 0.0 && rnd(seed) * pk.wsum < p / (dens_a + dens_b)) { pick2 = li; p2 = p; v_2 = v; have_v2 = true; }
+            }
+        }
+#endif
+        for (uint g = 0; g < k_glob; ++g) {
+            const uint li = min((uint)(rnd(seed) * n_all), n_all - 1u);
+            const uint wsel = (li >> 5) & 3u;
+            const uint mw = wsel == 0u ? mask.x : wsel == 1u ? mask.y : wsel == 2u ? mask.z : mask.w;
+            const bool in_cell = (mw & (1u << (li & 31u))) != 0u;
+            float3 v;
+            const float p = dl_in_mask(exmask, li) ? 0.0 : di_target(s, lv, li, v);
+            if (picker_add(pk, p / ((in_cell ? dens_a : 0.0) + dens_b), rnd(seed))) { pk.pick = li; pk.p = p; v_c = v; have_vc = true; }
+            if (p > 0.0 && rnd(seed) * pk.wsum < p / ((in_cell ? dens_a : 0.0) + dens_b)) { pick2 = li; p2 = p; v_2 = v; have_v2 = true; }
+        }
+        DiRes rc = di_empty();
+        float pc_c = 0.0;                       // target of the canonical sample
+        if (pk.p > 0.0) {
+            rc.light = pk.pick; rc.u = (floor(r2_frac(px, 4u) * 256.0) + 0.5) / 256.0;     // as stored (8 bits per axis)
+            rc.W = pk.wsum / pk.p; rc.m = 1u; pc_c = pk.p;
+        } else rc.m = 1u;
+        float vis_c = 1.0;
+        if (vis_mode && pc_c > 0.0) vis_c = pt_shadow_u(o, rc.light, rc.u);
+        // the history: reprojected reservoir, its light in this frame (map) and in the previous one (its own target)
+        DiRes rp = di_empty();
+        uint mapped = RS_NO_LIGHT;
+        float Mp = 0.0, pc_p = 0.0, pp_p = 0.0;
+        RWByteAddressBuffer aux = ResourceDescriptorHeap[rs_aux];
+        float3 v_p = 0.0;
+        if (di_cfg_temporal() && temporal.w > 0.5) {
+            int2 q;
+            Texture2D<uint> zn_prev = ResourceDescriptorHeap[u1.w];
+            if (reproject(px, q)) {
+                const float4 zp = unpack_zn(zn_prev.Load(int3(q, 0)));
+                if (zp.w > 0.5 && surfaces_similar(s.p.z, s.n, zp.x, oct_decode(zp.yz), 0.08, 0.9)) {
+                    RWTexture2D<uint2> prev = ResourceDescriptorHeap[rs_di_prev];
+                    rp = di_unpack(prev[q]);
+                    mapped = aux.Load(RS_AUX_MAP + rp.light * 4u);
+                    Mp = (float)min(rp.m, di_cfg_mcap());
+                    if (Mp > 0.0 && mapped != RS_NO_LIGHT && rp.W > 0.0) {
+                        pc_p = dl_in_mask(exmask, mapped) ? 0.0 : di_target(s, lv, mapped, v_p);
+                        pp_p = pc_p > 0.0 ? di_target_prev(s, lv, rp.light) : 0.0;
+                    }
                 }
             }
         }
+        // Combine the mutually-exclusive second shadow ray (history sample vs second canonical sample) into a single
+        // coherent pt_shadow_u call: eliminates a duplicate inline RayQuery and avoids serializing divergent warp lanes.
+        const bool second = vis_mode && pc_p <= 0.0 && p2 > 0.0;
+        const float Nc = second ? 2.0 : 1.0;
+        DiRes r2s = rc;
+        r2s.light = pick2; r2s.u = (floor(r2_frac(px, 6u) * 256.0) + 0.5) / 256.0;
+        const bool trace_2p = vis_mode && (pc_p > 0.0 || second);
+        const float vis_2p = trace_2p ? pt_shadow_u(o, pc_p > 0.0 ? mapped : pick2, pc_p > 0.0 ? rp.u : r2s.u) : 0.0;
+        const float vis_2 = second ? vis_2p : 0.0;
+        const float vis_p = (vis_mode && pc_p > 0.0) ? vis_2p : (pc_p > 0.0 ? 1.0 : 0.0);
+        const float vm_c = vis_mode ? vis_c : 1.0;
+        const float pp_c = (Mp > 0.0 && pc_c > 0.0 && vm_c > 0.0) ? di_target_prev(s, lv, aux.Load(RS_AUX_INV + rc.light * 4u)) : 0.0;
+        const float pp_2 = (Mp > 0.0 && second && vis_2 > 0.0) ? di_target_prev(s, lv, aux.Load(RS_AUX_INV + pick2 * 4u)) : 0.0;
+        const float m_c = pc_c > 0.0 ? pc_c / (Nc * pc_c + Mp * pp_c * vm_c) : 0.0;
+        const float m_2 = second ? p2 / (Nc * p2 + Mp * pp_2 * vis_2) : 0.0;
+        const float hp = Mp * pp_p * vis_p;
+        const float m_p = hp > 0.0 ? hp / (Nc * pc_p + hp) : 0.0;
+        const float tc = pc_c * vm_c, t2 = p2 * vis_2, tp = pc_p * vis_p;          // combining targets
+        const float wc = m_c * tc * rc.W, w2 = m_2 * t2 * (pk.wsum / max(p2, 1e-20)), wp = m_p * tp * rp.W;
+        const float wsum = wc + w2 + wp;
+        r = rc;
+        r.m = (uint)min(Nc + Mp, (float)di_cfg_mcap());
+        vis_sel = vm_c;
+        v_sel = v_c;
+        have_vsel = have_vc;
+        if (wsum > 0.0) {
+            const float x = rnd(seed) * wsum;
+            if (x < wp) { r.light = mapped; r.u = rp.u; r.W = wsum / tp; vis_sel = vis_p; v_sel = v_p; have_vsel = true; }
+            else if (x < wp + w2) { r.light = pick2; r.u = r2s.u; r.W = wsum / t2; vis_sel = vis_2; v_sel = v_2; have_vsel = have_v2; }
+            else { r.W = wsum / tc; }
+        } else r.W = 0.0;
     }
-    // Generalized balance-heuristic MIS over the canonical technique (Nc samples, confidence 1 each, density = target) and the history
-    // (confidence Mp, density = the previous frame's target x visibility): each technique's density uses its own target, so a light
-    // that changed its intensity or vanished weighs correctly; a history light that is gone, or a canonical light that did not exist
-    // before, has no counterpart in the other technique. In the visibility-aware mode the second shadow ray goes to the history sample,
-    // or, when the history has none, to a second canonical sample (so a disocclusion or a changed light keeps two samples).
-    // The history keeps its point of the emitter disk: a visibility-aware reservoir selected that (light, point) pair, so its weight
-    // holds only together with the same point (a fresh point counted the penumbra twice: measured 0.82 dark).
-    const bool second = vis_mode && pc_p <= 0.0 && p2 > 0.0;
-    const float Nc = second ? 2.0 : 1.0;
-    DiRes r2s = rc;
-    r2s.light = pick2; r2s.u = (floor(r2_frac(px, 6u) * 256.0) + 0.5) / 256.0;
-    const float vis_2 = second ? pt_shadow_u(o, pick2, r2s.u) : 0.0;
-    const float vis_p = (vis_mode && pc_p > 0.0) ? pt_shadow_u(o, mapped, rp.u) : (pc_p > 0.0 ? 1.0 : 0.0);
-    const float vm_c = vis_mode ? vis_c : 1.0;
-    const float pp_c = (Mp > 0.0 && pc_c > 0.0) ? di_target_prev(s, lv, aux.Load(RS_AUX_INV + rc.light * 4u)) : 0.0;
-    const float pp_2 = (Mp > 0.0 && second) ? di_target_prev(s, lv, aux.Load(RS_AUX_INV + pick2 * 4u)) : 0.0;
-    const float m_c = pc_c > 0.0 ? pc_c / (Nc * pc_c + Mp * pp_c * vm_c) : 0.0;
-    const float m_2 = second ? p2 / (Nc * p2 + Mp * pp_2 * vis_2) : 0.0;
-    const float hp = Mp * pp_p * vis_p;
-    const float m_p = hp > 0.0 ? hp / (Nc * pc_p + hp) : 0.0;
-    const float tc = pc_c * vm_c, t2 = p2 * vis_2, tp = pc_p * vis_p;          // combining targets
-    const float wc = m_c * tc * rc.W, w2 = m_2 * t2 * (pk.wsum / max(p2, 1e-20)), wp = m_p * tp * rp.W;
-    const float wsum = wc + w2 + wp;
-    DiRes r = rc;
-    r.m = (uint)min(Nc + Mp, (float)di_cfg_mcap());
-    float vis_sel = vm_c;
-    if (wsum > 0.0) {
-        const float x = rnd(seed) * wsum;
-        if (x < wp) { r.light = mapped; r.u = rp.u; r.W = wsum / tp; vis_sel = vis_p; }
-        else if (x < wp + w2) { r.light = pick2; r.u = r2s.u; r.W = wsum / t2; vis_sel = vis_2; }
-        else { r.W = wsum / tc; }
-    } else r.W = 0.0;
-    if (shade_here) {
+#ifdef RESTIR_DI_FAST4
+    {
+        float3 dl = 0.0;
+        if (r.W > 0.0) {
+            if (!have_vsel) { if (di_target(s, lv, r.light, v_sel) <= 0.0) v_sel = 0.0; }
+            dl = v_sel * (r.W * vis_sel);
+        }
+        [loop] for (uint j = 0; j < nx; ++j) {
+            const uint li = dl_top4_idx(top4, j);
+            const PtLight l = pt_lights[li];
+            LightTerm lt;
+            if (light_term(s, lv, l.pos_range, l.color_intensity, lt)) dl += lt.value * pt_shadow_l(o, l, r2_frac(px, 3u + 8u * j));
+        }
+        di_write_full(px, cache_l, dl, crowd);
+    }
+#else
+    if (!shade_here) {
+        RWTexture2D<float4> raw_dl = ResourceDescriptorHeap[u5.x];
+        raw_dl[px] = float4(cache_l, crowd);
+    } else {
         float3 dl = 0.0;
         if (vis_mode) {
-            float3 v;
-            if (r.W > 0.0 && di_target(s, lv, r.light, v) > 0.0) dl = v * (r.W * vis_sel);
-            [unroll] for (uint j = 0; j < kMaxExact; ++j) {
-                if (j < nx) {
-                    float3 tv;
-                    if (di_target(s, lv, top.idx[j], tv) > 0.0) dl += tv * pt_shadow_u(o, top.idx[j], r2_frac(px, 3u + 8u * j));
-                }
+            if (r.W > 0.0) {
+                if (!have_vsel) { if (di_target(s, lv, r.light, v_sel) <= 0.0) v_sel = 0.0; }
+                dl = v_sel * (r.W * vis_sel);
+            }
+            [loop] for (uint j = 0; j < nx; ++j) {
+                const uint li = fast4 ? dl_top4_idx(top4, j) : top.idx[j];
+                const PtLight l = pt_lights[li];
+                LightTerm lt;
+                if (light_term(s, lv, l.pos_range, l.color_intensity, lt)) dl += lt.value * pt_shadow_l(o, l, r2_frac(px, 3u + 8u * j));
             }
         } else {
             float vis;
             dl = di_shade(s, lv, r, o, px, vis);
             if (di_cfg_discard() && vis <= 0.0) r.W = 0.0;
         }
-        di_write(px, dl);
+        di_write_full(px, cache_l, dl, crowd);
     }
+#endif
     dst[px] = di_pack(r);
 }
 
@@ -401,9 +588,14 @@ void CSRestirDiSpatial(uint3 id : SV_DispatchThreadID) {
     if (px.x >= (int)window.z || px.y >= (int)window.w) return;
     RWTexture2D<uint2> src = ResourceDescriptorHeap[rs_di_tmp];
     RWTexture2D<uint2> dst = ResourceDescriptorHeap[rs_di_cur];
-    RWTexture2D<float4> zn = ResourceDescriptorHeap[u1.z];
-    const Surface s = surface(px);
-    if (!s.valid) { dst[px] = uint2(0, 0); return; }
+    RWTexture2D<uint> zn = ResourceDescriptorHeap[u1.z];
+    const Surface s = surface_trace(px);
+    if (!s.valid) {
+        RWTexture2D<float4> raw_dl = ResourceDescriptorHeap[u5.x];
+        raw_dl[px] = 0.0;
+        dst[px] = uint2(0, 0);
+        return;
+    }
     const LightView lv = light_view(s);
     uint seed = hash(px.x * 15731u + px.y * 789221u + (uint)screen.w * 1376312589u + 0x68E31DA4u);
     const DiRes rc = di_unpack(src[px]);
@@ -420,7 +612,7 @@ void CSRestirDiSpatial(uint3 id : SV_DispatchThreadID) {
         const float a = rot + i * 2.39996323, rr = radius * sqrt((i + rnd(seed)) / k);
         const int2 q = px + int2(round(float2(cos(a), sin(a)) * max(rr, 1.0)));
         if (any(q < int2(window.xy)) || any(q >= int2(window.zw)) || all(q == px)) continue;
-        const float4 zq = zn[q];
+        const float4 zq = unpack_zn(zn[q]);
         if (zq.w < 0.5 || !surfaces_similar(s.p.z, s.n, zq.x, oct_decode(zq.yz), 0.1, 0.9)) continue;
         nb[kk++] = q;
     }
@@ -438,7 +630,7 @@ void CSRestirDiSpatial(uint3 id : SV_DispatchThreadID) {
     DiRes sel = rc;
     float sel_p = pc_c;
     for (uint j2 = 0; j2 < kk; ++j2) {
-        const Surface sq = surface(nb[j2]);
+        const Surface sq = surface_trace(nb[j2]);
         const LightView lq = light_view(sq);
         const DiRes rq = nr[j2];
         const float Mq = (float)max(rq.m, 1u), mcs = Mc / (float)kk;
@@ -507,7 +699,7 @@ bool gi_receiver(int2 blk, out int2 px, out Surface s) {
     s = (Surface)0;
     s.valid = false;
     if (any(px < int2(window.xy)) || any(px >= int2(window.zw))) return false;
-    s = surface(px);
+    s = surface_gi(px);
     if (!s.valid) return false;
     if ((s.material == 7u || s.material == 8u) && quality.z >= 3.0) return false;     // reflections: traced by CSTrace
     return true;
@@ -556,10 +748,10 @@ bool gi_trace(float3 o, float3 d, out float3 xs, out float3 ns, out float3 lgi, 
     GeoRecord g = geos[q.CommittedInstanceID() + q.CommittedGeometryIndex()];
     xs = o + d * q.CommittedRayT();
     float3 albedo;
-    lgi = shade_hit(g, q.CommittedPrimitiveIndex(), q.CommittedTriangleBarycentrics(), q.CommittedObjectToWorld3x4(), d, xs, true,
+    lgi = shade_hit(g, q.CommittedPrimitiveIndex(), q.CommittedTriangleBarycentrics(), q.CommittedObjectToWorld3x4(), d, xs, false, true,
                     albedo, ns, lge);
-    float3 hit_e, hit_g;
-    if (pt_hit(xs + ns * max(up_dir.w * 0.02, 0.01), ns, false, hit_e, hit_g)) lgi += albedo * hit_g * pt1.z;
+    float3 hit_g;
+    if (pt_hit_gi(xs + ns * max(up_dir.w * 0.02, 0.01), ns, hit_g)) lgi += albedo * hit_g * pt1.z;
     return true;
 }
 
@@ -583,8 +775,10 @@ void CSRestirGi(uint3 id : SV_DispatchThreadID) {
     GiRes rc = gi_empty();
     float pc_c = 0.0;
     const float azimuth = frac(rnd(seed) + ign(float2(px), screen.w) * 0.618);
+    const float inv_nr = 1.0 / (float)nr;
+    float3 nt, nb; basis(s.n, nt, nb);
     for (uint k = 0; k < nr; ++k) {
-        const float3 d = cosine_dir(s.n, (k + rnd(seed)) / nr, frac(azimuth + k * 0.618034));
+        const float3 d = cosine_dir_basis(nt, nb, s.n, (k + rnd(seed)) * inv_nr, frac(azimuth + k * 0.618034));
         GiRes y;
         gi_trace(o, d, y.xs, y.ns, y.lgi, y.lge);
         const float3 dv = y.xs - o;
@@ -607,9 +801,9 @@ void CSRestirGi(uint3 id : SV_DispatchThreadID) {
         if (reproject(px, q)) {
             const int2 pblk = q >> 1;
             const int2 ppx = pblk * 2 + int2(phase_of((uint)screen.w - 1u));
-            RWTexture2D<float4> zn_prev = ResourceDescriptorHeap[u1.w];
+            Texture2D<uint> zn_prev = ResourceDescriptorHeap[u1.w];
             if ((uint)pblk.x < bw && all(ppx >= int2(window.xy)) && all(ppx < int2(window.zw))) {
-                const float4 zp = zn_prev[ppx];
+                const float4 zp = unpack_zn(zn_prev.Load(int3(ppx, 0)));
                 if (zp.w > 0.5 && surfaces_similar(s.p.z, s.n, zp.x, oct_decode(zp.yz), 0.1, 0.85)) {
                     RWStructuredBuffer<uint4> prev = ResourceDescriptorHeap[rs_gi_prev];
                     const GiRes rp = gi_load(prev, (uint)pblk.y * bw + (uint)pblk.x);

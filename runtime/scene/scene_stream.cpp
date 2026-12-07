@@ -110,6 +110,7 @@ bool stream_write_end(std::FILE* f, const StreamEnd& end) {
 }
 
 bool SceneStreamReader::open(const std::string& path) {
+    if (f_) { std::fclose(f_); f_ = nullptr; }     // a second open() (or one after a failed open) must not leak the first handle
     f_ = std::fopen(path.c_str(), "rb");
     if (!f_) { error_ = "cannot open " + path; return false; }
     std::setvbuf(f_, nullptr, _IOFBF, 1 << 20);

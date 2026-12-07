@@ -96,6 +96,14 @@ struct RenderOptions {
     // (off|low|high|0..2; unset = off). Decided at construction (shader variant); never with exact565. With material_model != 0
     // the damp and the puddles also change roughness and highlights; without it the layer is the albedo part alone.
     int surface_weathering = -1;
+    // Dynamic realm weather (scene_weather.h): rainstorms with animated puddle raindrop ripples, exterior wall rain rivulets,
+    // distant lightning flashes in Living Fog, alpine blizzards, sand sheets, and volcanic ash/ember squalls (auto-suppressed
+    // indoors). 0 off, 1 standard, 2 high; -1 = GDL_SCENE_WEATHER (off|standard|high|0..2; unset = off).
+    int dynamic_weather = -1;
+    // Interactive 2D surface simulation (scene_ripples.h): 256x256 world-anchored sliding-grid 2D wave-equation water/puddle
+    // ripples & wakes plus persistent recessed snow/sand/mud footprints & drag trails. 0 off, 1 on;
+    // -1 = GDL_SCENE_INTERACTIVE_SURFACES (off|on|0|1; unset = off).
+    int interactive_surfaces = -1;
     // Character shading (docs/NEXTGEN_OPTIONS_characters.md): per-texel skin / metal / cloth / hair / leather / gem shading,
     // light-relative rim and specular occlusion on heroes, enemies and bosses. 0 off, 1 enhanced, 2 ultra; -1 = from
     // GDL_SCENE_CHARACTER_SHADING (off|enhanced|ultra|0..2; unset = off). Decided at construction (shader variant).
@@ -105,7 +113,7 @@ struct RenderOptions {
     int slime_enemies = -1;
     unsigned transparent_surfaces = 0;    // 0 arcade composition, 1 enhanced refraction/absorption
     unsigned environment_lighting = 0;    // 0 authored only, 1 balanced hemisphere, 2 high environment fill
-    unsigned geometry_detail = 0;         // 0 original, 1 smoothed, 2 smooth long edges on all faces
+    unsigned geometry_detail = 0;         // 0 original, 1 smoothed, 2 enhanced, 3 ultra (GPU PN-triangle tessellation + high-budget displacement)
     unsigned adaptive_quality = 0;        // 0 fixed, 1 balanced, 2 performance-preserving high
     unsigned gpu_fx = 0;                  // GPU smoke / fire simulation: 0 off, 1 standard, 2 high (GDL_SCENE_GPU_FX)
     bool chimney_smoke = true;            // Sky deck chimney / engine smoke columns as soft simulated plumes, even with gpu_fx 0 (GDL_SCENE_CHIMNEY_SMOKE=0 off)
@@ -146,6 +154,9 @@ struct RenderOptions {
     // that actors part; with and without ray tracing. 0 off, 1 standard, 2 high; -1 = environment GDL_SCENE_LIVING_FOG
     // (off|standard|high|0..2; unset = off). rt_volumetrics stays the grid quality. Replaces the analytic ground mist while on.
     int living_fog = -1;
+    // Ray-traced volumetric sun & moon god rays: shadowed crepuscular light shafts through arches, canopies and towers in
+    // the volumetric fog grid (rt_fog.hlsl / rt_volume.hlsl). 0 off, 1 standard, 2 high; -1 = GDL_SCENE_GOD_RAYS (unset = off).
+    int god_rays = -1;
     // Shadowed lights of the ray-traced lighting: the brightest dynamic lights of each pixel that cast their own shadow every
     // frame (1..16, gdl::rt::Params::shadow_lights); -1 = environment GDL_SCENE_RT_SHADOW_LIGHTS, unset = 4.
     int rt_shadow_lights = -1;
@@ -158,11 +169,21 @@ struct RenderOptions {
     // rt_world_radius: world units around the camera for "nearby", 0 = GDL_SCENE_RT_WORLD_RADIUS, unset = 140.
     int rt_world = -1;
     float rt_world_radius = 0.0f;
-    // Path tracing (docs/raytracing.md section 12): 0 off, 1 low, 2 medium, 3 high; -1 = GDL_SCENE_PT (off|low|medium|high|on).
+    // Path tracing (docs/raytracing.md section 12): 0 off, 1 low, 2 medium, 3 high, 4 ultra (Unleashed); -1 = GDL_SCENE_PT (off|low|medium|high|ultra|on).
     // When on it supersedes the RTGI tier (rt_gi_level): the bounce rays end in a world-space radiance cache and the lights
     // (every torch, lava pool, rune, gem, spell and emissive surface) are sampled as area lights from a light grid. The direct
     // tier rt_level still selects shadows / ambient occlusion. Needs DXR 1.1 like the other tiers.
     int path_tracing = -1;
+    // Per-realm SDR cinematic color grading (scene_grade.h, pure SDR split-toning + filmic contrast, zero HUD impact):
+    // 0 off, 1 subtle, 2 gothic; -1 = GDL_SCENE_COLOR_GRADING (off|subtle|gothic|0..2; unset = off).
+    int color_grading = -1;
+    // High-poly 3D world props (barrels, explosive/poison barrels, treasure chests with articulated lids):
+    // 0 off, 1 on; -1 = GDL_SCENE_WORLD_PROPS (off|on|0|1; unset = off). Separate from pickup_models.
+    int world_props = -1;
+    // Ray-traced glossy reflections (runtime/gpu/rt): dedicated GGX VNDF specular RT pass decoupled from diffuse GI,
+    // with virtual-hit-point temporal reprojection and roughness-adaptive bilateral denoising. 0 off, 1 standard, 2 high;
+    // -1 = GDL_SCENE_RT_REFLECTIONS (off|standard|high|0..2; unset = off). Inert without ray-traced lighting.
+    int rt_reflections = -1;
     // Bounce lighting of the ray-traced GI and path tracing (docs/raytracing.md): bounce_quality 0 off, 1 low, 2 medium,
     // 3 high scales the bounce ray budget and cache update rate; bounce_depth 1..4 is the path-tracing indirect bounce
     // count. -1 = GDL_SCENE_BOUNCE_QUALITY / GDL_SCENE_BOUNCE_DEPTH (unset = high / 2). Inert without a ray-traced scene.
@@ -185,7 +206,7 @@ struct RenderOptions {
     int delit_albedo = -1;
     // Lighting mood (scene_relight.h, docs/NEXTGEN_OPTIONS_relight.md): the baked light (light maps, vertex shade, ambient) is
     // compressed per realm so dark places are dark and the light sources carry the picture; ray-traced shadows and occlusion
-    // are no longer capped. 0 arcade, 1 moody, 2 dark; -1 = GDL_SCENE_LIGHTING_MOOD (arcade|moody|dark), unset = arcade.
+    // are no longer capped. 0 arcade, 1 enhanced; -1 = GDL_SCENE_LIGHTING_MOOD (arcade|enhanced), unset = arcade.
     // Works without ray tracing. Decided at construction; never with exact565.
     int lighting_mood = -1;
     // Specular highlights of the ray-traced lights (a GGX lobe per light in the composite): 0 off, 1 on; -1 =
@@ -388,7 +409,7 @@ public:
     int rt_level() const;
     int rt_gi_level() const;              // the RTGI tier, or the path-tracing tier when that is on (it includes the indirect lighting)
     int pt_level() const;                 // path-tracing tier in use (0 = off)
-    int lighting_mood() const;            // lighting mood in use: 0 arcade, 1 moody, 2 dark (scene_relight.h)
+    int lighting_mood() const;            // lighting mood in use: 0 arcade, 1 enhanced (scene_relight.h)
     void set_pt_level(int level);         // switches between off and a tier (the cache restarts)
     // The captures are no longer consecutive (frames were presented without a capture: loading, a restored state, netplay
     // rollback): the casters remembered from drawn frames are dropped. The world residency validates itself against every

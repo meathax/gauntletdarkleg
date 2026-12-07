@@ -228,7 +228,8 @@ void loadScene() {
     float cam[14];
     int32_t smoke;
     if (fread(magic, 1, 8, f) != 8 || memcmp(magic, "GDLUPSC1", 8) != 0) fatal("bad scene magic");
-    fread(n, 4, 4, f); fread(cam, 4, 14, f); fread(&smoke, 4, 1, f);
+    auto rd = [&](void* dst, size_t size, size_t count) { if (fread(dst, size, count, f) != count) fatal("scene file is truncated"); };
+    rd(n, 4, 4); rd(cam, 4, 14); rd(&smoke, 4, 1);
     g_cam0.right = {cam[0], cam[1], cam[2]}; g_cam0.up = {cam[3], cam[4], cam[5]}; g_cam0.fwd = {cam[6], cam[7], cam[8]};
     g_cam0.eye = {cam[9], cam[10], cam[11]};
     g_hfov = cam[12]; g_near = cam[13];
@@ -237,24 +238,25 @@ void loadScene() {
     g_tex.resize(n[0]);
     for (uint32_t i = 0; i < n[0]; ++i) {
         uint32_t h[3];
-        fread(h, 4, 3, f);
+        rd(h, 4, 3);
         g_tex[i].w = h[0]; g_tex[i].h = h[1]; g_tex[i].cls = h[2];
         texels[i].resize((size_t)h[0] * h[1] * 4);
-        fread(texels[i].data(), 1, texels[i].size(), f);
+        rd(texels[i].data(), 1, texels[i].size());
     }
     g_verts.resize(n[1]);
     for (uint32_t i = 0; i < n[1]; ++i) {
         struct { float p[3]; float uv[2]; uint8_t c[4]; } v;
-        fread(&v, 24, 1, f);
+        rd(&v, 24, 1);
         Vertex& o = g_verts[i];
         memcpy(o.pos, v.p, 12); memcpy(o.prev, v.p, 12); memcpy(o.uv, v.uv, 8); memcpy(o.rgba, v.c, 4);
     }
     g_draws.resize(n[2]);
     for (uint32_t i = 0; i < n[2]; ++i) {
         uint32_t d[4];
-        fread(d, 4, 4, f);
+        rd(d, 4, 4);
         Draw& o = g_draws[i];
         o.first = d[0]; o.count = d[1]; o.tex = d[2]; o.group = d[3];
+        if ((uint64_t)o.first + o.count > g_verts.size() || o.tex >= g_tex.size() || o.group >= n[3]) fatal("scene draw %u is out of range", i);
         Vec3 c{0, 0, 0};
         for (uint32_t k = 0; k < o.count; ++k) { const float* p = g_verts[o.first + k].pos; c = c + Vec3{p[0], p[1], p[2]}; }
         o.centroid = c * (1.0f / (float)std::max(1u, o.count));
@@ -262,7 +264,7 @@ void loadScene() {
     g_groups.resize(n[3]);
     for (uint32_t i = 0; i < n[3]; ++i) {
         struct { float c[3]; uint32_t kind; } g;
-        fread(&g, 16, 1, f);
+        rd(&g, 16, 1);
         g_groups[i].centre = {g.c[0], g.c[1], g.c[2]};
         g_groups[i].kind = g.kind;
     }
@@ -882,7 +884,6 @@ FrameInputs renderFrame(uint32_t frame, double t, double tPrev, D3D12_CPU_DESCRI
 
     g_cmd->EndQuery(g_queryHeap, D3D12_QUERY_TYPE_TIMESTAMP, 0);
     const float zero[4] = {0, 0, 0, 0};
-    Tex* none4[4] = {nullptr, nullptr, nullptr, nullptr};
     if (g_accumSamples > 0) {
         // supersampling by accumulating jittered passes of the same instant
         static const float rgss[4][2] = {{-0.125f, -0.375f}, {0.375f, -0.125f}, {-0.375f, 0.125f}, {0.125f, 0.375f}};
@@ -964,7 +965,6 @@ FrameInputs renderFrame(uint32_t frame, double t, double tPrev, D3D12_CPU_DESCRI
         Tex* s[4] = {&g_hudless, &g_ui, nullptr, nullptr};
         postPass(postPso(g_psComposite, DXGI_FORMAT_R8G8B8A8_UNORM, 0, "composite"), s, targetRtv, A.outW, A.outH, postCb(ext && A.extGamma > 0.0f ? 1.0f / A.extGamma : 0.0f, 0, 0, &g_hudless, A.outW, A.outH));
     }
-    (void)none4;
     g_cmd->EndQuery(g_queryHeap, D3D12_QUERY_TYPE_TIMESTAMP, 3);
     g_cmd->ResolveQueryData(g_queryHeap, D3D12_QUERY_TYPE_TIMESTAMP, 0, 4, g_queryBuf, 0);
     return in;

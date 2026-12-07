@@ -124,12 +124,14 @@ inline void end(){
 // Draws `text` at `at` (top-left); returns its size. `limit` > 0 shortens it with an ellipsis to fit,
 // and the log records the full width it needed against the room it had.
 inline ImVec2 text(ImDrawList *list,const char *layer,const std::string &id,ImVec2 at,const std::string &value,ui::Font font,float size,ImU32 color,float limit=0){
-    const ImVec2 full=ui::text_size(value.c_str(),font,size);
-    std::string shown=value;
-    if(limit>0&&full.x>limit)shown=ui::fit_end(value,font,size,limit);
+    // The full width is only needed to decide on a cut and for the layout log: skip measuring (and copying) otherwise.
+    ImVec2 full(0,0);
+    if(limit>0||log().enabled)full=ui::text_size(value.c_str(),font,size);
+    std::string fitted;const std::string *shown=&value;
+    if(limit>0&&full.x>limit){fitted=ui::fit_end(value,font,size,limit);shown=&fitted;}
     ui::push_font(font,size);
-    const ImVec2 e=ImGui::CalcTextSize(shown.c_str());
-    if(list)list->AddText(ImVec2(std::round(at.x),std::round(at.y)),color,shown.c_str());
+    const ImVec2 e=ImGui::CalcTextSize(shown->c_str());
+    if(list)list->AddText(ImVec2(std::round(at.x),std::round(at.y)),color,shown->c_str());
     ui::pop_font();
     item(layer,id,ImRect(at,at+e),full.x,limit>0?limit:full.x);
     return e;

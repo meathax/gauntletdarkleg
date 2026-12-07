@@ -505,12 +505,23 @@ GpuImage PresenterStage::evaluate(const FrameTime& time, ID3D12GraphicsCommandLi
     }
     f.reset = reset;
 
-    // Inputs into shader-resource state, output into UAV; the module's dispatch; everything back.
-    barrier(cmd, in.color, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, kRead);
-    barrier(cmd, in.depth, in.depth_state, kRead);
-    barrier(cmd, in.motion, in.motion_state, kRead);
-    if (in.particle_mask) barrier(cmd, in.particle_mask, in.mask_state, kRead);
-    barrier(cmd, m.output, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    // Inputs into shader-resource state, output into UAV; the module's dispatch; everything back (batched barriers).
+    {
+        D3D12_RESOURCE_BARRIER b[5]{};
+        UINT nb = 0;
+        const auto add = [&](ID3D12Resource* res, D3D12_RESOURCE_STATES from, D3D12_RESOURCE_STATES to) {
+            if (!res || from == to) return;
+            b[nb].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            b[nb].Transition = {res, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, from, to};
+            ++nb;
+        };
+        add(in.color, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, kRead);
+        add(in.depth, in.depth_state, kRead);
+        add(in.motion, in.motion_state, kRead);
+        if (in.particle_mask) add(in.particle_mask, in.mask_state, kRead);
+        add(m.output, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        if (nb) cmd->ResourceBarrier(nb, b);
+    }
     Resources r;
     r.colour = in.color; r.depth = in.depth; r.motion = in.motion; r.reactiveMask = in.particle_mask; r.output = m.output;
     r.inputState = kRead; r.outputState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
@@ -545,10 +556,6 @@ GpuImage PresenterStage::evaluate(const FrameTime& time, ID3D12GraphicsCommandLi
         std::lock_guard lock(m.mutex);
         ++m.st.failures;
     }
-    D3D12_RESOURCE_BARRIER uav{};
-    uav.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
-    uav.UAV.pResource = m.output;
-    cmd->ResourceBarrier(1, &uav);
     // Motion blur: from the scene's own motion vectors and depth, after the upscaler, on the 3D picture only (the 2D
     // layer is composited later). Left sharp on a reset (cut, gap, state restore: the vectors do not describe the
     // picture before this one) and while the source holds one picture (pause: it would stay smeared).
@@ -569,29 +576,26 @@ GpuImage PresenterStage::evaluate(const FrameTime& time, ID3D12GraphicsCommandLi
                     in.source_time + 1e-6 < m.lastSourceTime || in.source_time - m.lastSourceTime > kMaxSourceStep;
         if (held || blurReset) blurWanted = false;
     }
+    D3D12_RESOURCE_STATES outputCurState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
     if (blurWanted) {
         if (!m.blur) m.blur = std::make_unique<MotionBlur>(m.device);
         if (m.blur->ready()) {
             barrier(cmd, m.output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, kRead);
+            outputCurState = kRead;
             MotionBlurFrame mf;
             mf.level = blurLevel; mf.renderW = in.width; mf.renderH = in.height; mf.outW = outW; mf.outH = outH;
             mf.nearPlane = f.nearPlane; mf.frameTimeMs = f.frameTimeMs; mf.frameIndex = f.frameIndex;
-            if (ID3D12Resource* r = m.blur->apply(cmd, m.output, in.motion, in.depth, mf)) {
-                shown = r; blurred = true;
+            if (ID3D12Resource* blurOut = m.blur->apply(cmd, m.output, in.motion, in.depth, mf)) {
+                shown = blurOut; blurred = true;
                 if (m.dump.wanted(m.st.motionBlurFrames, in.source_time)) {
                     m.dump.lastSourceTime = in.source_time;
-                    ID3D12Resource* const src[3] = {m.output, r, in.motion};
+                    ID3D12Resource* const src[3] = {m.output, blurOut, in.motion};
                     const D3D12_RESOURCE_STATES stt[3] = {kRead, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, kRead};
                     m.dump.record(m.device, cmd, src, stt, m.st.motionBlurFrames, time.frame_index);
                     if (in.particle_mask) m.dump.copy(m.device, cmd, 5, in.particle_mask, kRead);
                 }
             }
-            barrier(cmd, m.output, kRead, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-        } else {
-            barrier(cmd, m.output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
         }
-    } else {
-        barrier(cmd, m.output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
     }
     {
         std::lock_guard lock(m.mutex);
@@ -602,10 +606,22 @@ GpuImage PresenterStage::evaluate(const FrameTime& time, ID3D12GraphicsCommandLi
         }
         if (m.blur && !m.blur->error().empty()) m.st.motionBlurError = m.blur->error();
     }
-    if (in.particle_mask) barrier(cmd, in.particle_mask, kRead, in.mask_state);
-    barrier(cmd, in.motion, kRead, in.motion_state);
-    barrier(cmd, in.depth, kRead, in.depth_state);
-    barrier(cmd, in.color, kRead, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    {
+        D3D12_RESOURCE_BARRIER b[5]{};
+        UINT nb = 0;
+        const auto add = [&](ID3D12Resource* res, D3D12_RESOURCE_STATES from, D3D12_RESOURCE_STATES to) {
+            if (!res || from == to) return;
+            b[nb].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            b[nb].Transition = {res, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, from, to};
+            ++nb;
+        };
+        add(m.output, outputCurState, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        if (in.particle_mask) add(in.particle_mask, kRead, in.mask_state);
+        add(in.motion, kRead, in.motion_state);
+        add(in.depth, kRead, in.depth_state);
+        add(in.color, kRead, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        if (nb) cmd->ResourceBarrier(nb, b);
+    }
 
     m.blurPrev = ok && temporal;
     const bool temporalRan = ok && temporal && !usedCopy;

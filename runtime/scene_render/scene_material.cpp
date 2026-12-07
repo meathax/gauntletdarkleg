@@ -23,15 +23,15 @@ constexpr std::array<MaterialProfile, 10> kConservativeProfiles{{
 
 constexpr std::array<MaterialProfile, 10> kEnhancedProfiles{{
     {MaterialClass::kUnknown, 1.0f, 0.0f, 0.0f, 1.0f, MaterialConfidence::kFallback, true},
-    {MaterialClass::kLightmappedWorld, 0.92f, 0.0f, 0.0f, 1.0f, MaterialConfidence::kAuthored, false},
-    {MaterialClass::kLitSurface, 0.78f, 0.0f, 0.0f, 1.0f, MaterialConfidence::kMeasured, false},
-    {MaterialClass::kPrelitSurface, 0.86f, 0.0f, 0.0f, 1.0f, MaterialConfidence::kAuthored, false},
+    {MaterialClass::kLightmappedWorld, 0.86f, 0.0f, 0.0f, 1.0f, MaterialConfidence::kAuthored, false},
+    {MaterialClass::kLitSurface, 0.74f, 0.0f, 0.0f, 1.0f, MaterialConfidence::kMeasured, false},
+    {MaterialClass::kPrelitSurface, 0.82f, 0.0f, 0.0f, 1.0f, MaterialConfidence::kAuthored, false},
     {MaterialClass::kEmissiveEffect, 0.72f, 0.0f, 1.0f, 0.0f, MaterialConfidence::kAuthored, false},
-    {MaterialClass::kTransparentSurface, 0.34f, 0.0f, 0.0f, 0.75f, MaterialConfidence::kMeasured, false},
+    {MaterialClass::kTransparentSurface, 0.32f, 0.0f, 0.0f, 0.75f, MaterialConfidence::kMeasured, false},
     {MaterialClass::kSmoke, 1.0f, 0.0f, 0.0f, 0.5f, MaterialConfidence::kMeasured, false},
-    {MaterialClass::kReflectiveMetal, 0.34f, 0.58f, 0.0f, 1.0f, MaterialConfidence::kMeasured, false},
-    {MaterialClass::kWater, 0.14f, 0.0f, 0.0f, 1.0f, MaterialConfidence::kMeasured, false},
-    {MaterialClass::kGlass, 0.12f, 0.0f, 0.0f, 0.25f, MaterialConfidence::kMeasured, false},
+    {MaterialClass::kReflectiveMetal, 0.30f, 0.86f, 0.0f, 1.0f, MaterialConfidence::kMeasured, false},
+    {MaterialClass::kWater, 0.12f, 0.0f, 0.0f, 1.0f, MaterialConfidence::kMeasured, false},
+    {MaterialClass::kGlass, 0.10f, 0.0f, 0.0f, 0.25f, MaterialConfidence::kMeasured, false},
 }};
 
 bool is_water(const SurfaceDraw& state) {
@@ -124,12 +124,27 @@ TextureFinish texture_finish(std::string_view name) {
         {"FOG", F::Vapour}, {"CLOUD", F::Vapour}, {"STEAM", F::Vapour}, {"SMOKE", F::Vapour}, {"LIGHTRAY", F::Vapour},
         {"DRIP", F::Vapour},
         {"GRASS", F::Foliage}, {"LEAF", F::Foliage}, {"LEAVES", F::Foliage}, {"MOSS", F::Foliage},
+        {"VINE", F::Foliage}, {"OVERGRO", F::Foliage}, {"BUSH", F::Foliage}, {"FERN", F::Foliage},
+        {"IVY", F::Foliage}, {"SHRUB", F::Foliage}, {"HEDGE", F::Foliage},
         {"BARK", F::Timber}, {"WOOD", F::Timber}, {"PLANK", F::Timber}, {"TIMBER", F::Timber},
+        {"TREE", F::Timber}, {"LOG", F::Timber}, {"CRATE", F::Timber}, {"BARREL", F::Timber},
+        {"DECK", F::Timber}, {"BEAM", F::Timber},
         {"STONE", F::Stone}, {"ROCK", F::Stone}, {"BRICK", F::Stone}, {"COBBLE", F::Stone},
-        {"MARBLE", F::Stone}, {"GRAVEL", F::Stone}, {"CLIFF", F::Stone},
-        {"METAL", F::Metal}, {"STEEL", F::Metal}, {"ARMOR", F::Metal}, {"CHAINMAIL", F::Metal},
-        {"CLOTH", F::Fabric}, {"LEATHER", F::Fabric}, {"FUR", F::Fabric},
-        {"FLESH", F::Skin}, {"SKIN", F::Skin}, {"BLOOD", F::Liquid}, {"WATER", F::Liquid}
+        {"MARBLE", F::Stone}, {"GRAVEL", F::Stone}, {"CLIFF", F::Stone}, {"TILE", F::Stone},
+        {"CHECKER", F::Stone}, {"BUTTRESS", F::Stone}, {"CREVASSE", F::Stone}, {"PILLAR", F::Stone},
+        {"SLAB", F::Stone}, {"GRANITE", F::Stone}, {"SLATE", F::Stone}, {"WALL", F::Stone},
+        {"IRON", F::Metal}, {"CHAIN", F::Metal}, {"METAL", F::Metal}, {"STEEL", F::Metal},
+        {"ARMOR", F::Metal}, {"CHAINMAIL", F::Metal}, {"GOLD", F::Metal}, {"SILVER", F::Metal},
+        {"CHROME", F::Metal}, {"BRASS", F::Metal},
+        {"BRONZE", F::Metal}, {"COPPER", F::Metal}, {"SWORD", F::Metal}, {"SHIELD", F::Metal},
+        {"BLADE", F::Metal}, {"GRATE", F::Metal},
+        {"CLOTH", F::Fabric}, {"LEATHER", F::Fabric}, {"FUR", F::Fabric}, {"FLAG", F::Fabric},
+        {"BANNER", F::Fabric}, {"TENT", F::Fabric}, {"SAIL", F::Fabric}, {"AWNING", F::Fabric},
+        {"ROPE", F::Fabric}, {"CARPET", F::Fabric}, {"RUG", F::Fabric}, {"TAPESTRY", F::Fabric},
+        {"FLESH", F::Skin}, {"SKIN", F::Skin},
+        {"BLOOD", F::Liquid}, {"WATER", F::Liquid}, {"RIVER", F::Liquid}, {"MARSH", F::Liquid},
+        {"SEA", F::Liquid}, {"MURKY", F::Liquid}, {"POOL", F::Liquid}, {"POND", F::Liquid},
+        {"STREAM", F::Liquid}, {"FOUNTAIN", F::Liquid}
     };
     for (const auto& rule : rules)
         if (name.find(rule.word) != std::string_view::npos) return rule.finish;

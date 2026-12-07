@@ -33,6 +33,8 @@
 #include "update_check.h"
 #include "lan_multiplayer.h"
 #include "gpu/presenter.h"
+#include "gpu/presenter_picture.h"
+#include "hero_roster.h"
 #ifdef _WIN32
 #include "game_icon.h"
 #ifndef NOMINMAX
@@ -83,6 +85,8 @@ void scene_source_set_title_camera(bool shown) GDL_OPTIONAL_STAGE;   // [title c
 #include "audio_ring.h"
 #include "audio_enhance_record.h"
 #include <filesystem>
+#include <functional>
+#include <future>
 #include <vector>
 #include <sstream>
 #include <set>
@@ -192,6 +196,148 @@ struct Platform::Impl {
     // performance overlay etc.), so while it stays hidden ImGui is told to leave
     // the cursor alone; with the pointer in use ImGui manages it as usual.
     bool cursor_hidden=false;
+    // [stock view] F9 swaps the session between the player's settings and the stock arcade picture, and back.
+    // Stock: the arcade's own Voodoo renderer (scene renderer off) shown on its native 512x384 grid (the post stage
+    // point-samples it when the renderer started above 1x, GDL_NATIVE_GRID), 4:3, game at the arcade 30 frames, no
+    // interpolation / frame generation / anti-aliasing / upscaler / CRT / HDR / picture adjustments / HD packs or
+    // effects. Window size and mode, vsync, audio and controls stay as they are. Nothing is saved: the settings
+    // file and the menu keep the player's settings, and opening the menu returns to them first.
+    bool stock_view=false;
+    // Seamless transition across major screen and level switches after the main menu
+    // (Character Select 0x400A -> Journey Select 0x400C -> Rune/Level Map 0x400D/0x400E -> Level 0x400F / Shop 0x4012):
+    // masks disk loads and first-frame scene preparation, then lifts as soon as the presenter has actually shown
+    // the new screen (disabled in stock arcade view). With the D3D12 presenter the old screen's last picture is
+    // held (presenter_picture.h "Picture hold"), drifts slowly towards the viewer while the game loads, and
+    // cross-fades into the new screen: no black, no frozen frame, no cut. Without it: a dip through black.
+    struct ScreenTransition {
+        enum Phase { Idle, FadeOut, Hold, FadeIn };
+        Phase phase = Idle;
+        uint32_t last_state = 0;
+        uint32_t target_state = 0;
+        double start_at = 0, t0 = 0, hold_since = 0;
+        uint64_t start_shown_b = 0;
+        float alpha = 0.0f;
+        float fade_from = 0.0f;
+        uint64_t hold_id = 0;          // the held picture of this transition (0: dip through black)
+        double began = 0;              // when the picture was held (drift clock)
+        static constexpr double kFadeOut = 0.14;
+        static constexpr double kFadeIn  = 0.22;
+        static constexpr double kCrossFade = 0.45;
+        bool held() const { return hold_id && gdl::gpu::picture::hold_valid(hold_id); }
+        // The held picture's slow push towards the viewer: 0 at the hold, eases to 1 over ~3 s and keeps creeping.
+        float drift(double now) const {
+            const double t = std::max(0.0, now - began);
+            return float(1.0 - std::exp(-t / 1.6));
+        }
+        static constexpr double kMaxHold = 2.50;
+        static float smooth(double x) {
+            const float t = float(std::clamp(x, 0.0, 1.0));
+            return t * t * (3.0f - 2.0f * t);
+        }
+        static bool is_major_screen(uint32_t s) {
+            return s == 0x400Au || s == 0x400Cu || s == 0x400Du || s == 0x400Eu || s == 0x400Fu || s == 0x4012u;
+        }
+        static bool should_transition(uint32_t from, uint32_t to) {
+            if (from == to || !is_major_screen(from) || !is_major_screen(to)) return false;
+            // Character Select -> Journey Select, and all major screen/map/level/shop switches thereafter.
+            if (from == 0x400Au) return to == 0x400Cu || to == 0x400Du || to == 0x400Eu || to == 0x400Fu;
+            return to != 0x400Au;
+        }
+        bool active() const { return phase != Idle && alpha > 0.002f; }
+        float update(double now, uint32_t guest_state, bool enabled) {
+            if (!enabled) {
+                last_state = guest_state;
+                phase = Idle;
+                alpha = 0.0f;
+                hold_id = 0;
+                return 0.0f;
+            }
+            if (should_transition(last_state, guest_state)) {
+                target_state = guest_state;
+                start_shown_b = gdl::gpu::picture::shown_b.load(std::memory_order_acquire);
+                if (phase == Idle || phase == FadeIn) {
+                    fade_from = alpha;
+                    phase = FadeOut;
+                    start_at = t0 = hold_since = now;
+                    // Hold the old screen's picture (still on screen: the game reports its new state before it draws it).
+                    // A transition that interrupts a cross-fade keeps the picture it already holds.
+                    if (!(hold_id && alpha > 0.002f)) { hold_id = gdl::gpu::picture::request_hold(); began = now; }
+                } else {
+                    // Already fading out or holding black: extend hold seamlessly for the chained screen.
+                    start_at = hold_since = now;
+                }
+            }
+            last_state = guest_state;
+            if (phase == FadeOut && hold_id) {
+                // Held picture: it is the picture already on screen, so it covers at once (nothing to fade to).
+                if (held()) { phase = Hold; hold_since = now; alpha = 1.0f; }
+                else if (now - t0 > 0.25) hold_id = 0;      // no copy arrived: dip through black instead
+                else alpha = fade_from;
+            }
+            if (phase == FadeOut && !hold_id) {
+                const double u = (now - t0) / kFadeOut;
+                alpha = fade_from + (1.0f - fade_from) * smooth(u);
+                if (u >= 1.0) { phase = Hold; hold_since = now; alpha = 1.0f; }
+            }
+            if (phase == Hold) {
+                alpha = 1.0f;
+                namespace pic = gdl::gpu::picture;
+                const int64_t t_ns = pic::now_ns();
+                const int64_t start_ns = t_ns - int64_t((now - start_at) * 1e9);
+                bool ready = false;
+                if (guest_state != target_state) {
+                    ready = true;
+                } else if (pic::taken_ns.load(std::memory_order_relaxed) > start_ns - 1000000000) {
+                    ready = pic::shown_state.load(std::memory_order_relaxed) == target_state &&
+                            pic::shown_b.load(std::memory_order_acquire) >= start_shown_b + 1;
+                } else if (pic::a_content_ns.load(std::memory_order_relaxed) > start_ns - 1000000000) {
+                    ready = pic::a_resume_ns.load(std::memory_order_relaxed) > start_ns;
+                } else {
+                    ready = (now - hold_since) >= 0.25;
+                }
+                if (ready || (now - start_at) >= kMaxHold) { phase = FadeIn; t0 = now; }
+            }
+            if (phase == FadeIn) {
+                const double u = (now - t0) / (hold_id ? kCrossFade : kFadeIn);
+                alpha = 1.0f - smooth(u);
+                if (u >= 1.0) { phase = Idle; alpha = 0.0f; hold_id = 0; }
+            }
+            return alpha;
+        }
+    } journey_transition;
+    PcSettings stock_mine;
+    static inline bool native_grid_view=false;   // read by apply_presentation_stages
+    static PcSettings stock_visuals(const PcSettings &mine) {
+        PcSettings s=mine;
+        apply_enhancement_preset(s,EnhancementPreset::Off);
+        apply_preset(s,"arcade_original");
+        // start-up only options keep the running values, so the session's settings say what actually runs
+        s.renderer=mine.renderer;s.pixel_stats=mine.pixel_stats;s.depth_buffer=mine.depth_buffer;s.render_workers=mine.render_workers;
+        s.preset=mine.preset;s.quality_source=mine.quality_source;
+        s.scene_source=false;s.internal_scale=1u;s.interpolation=false;s.frame_generation="off";
+        s.game_rate="arcade";s.render_cap=0u;
+        s.aa_mode="off";s.anti_aliasing="off";s.texture_filter="original";s.anisotropy=1u;s.dither="original";
+        s.aspect_mode="original";s.aspect_ratio="4:3";s.widescreen=false;s.integer_scaling=false;s.ambient_light=false;
+        s.hud_style="original_pixels";s.hd_world_textures="original";s.hd_hud_textures="original";s.hd_movies="original";
+        s.crt_preset="off";s.beam_simulation=false;s.hdr=false;
+        s.gamma=1.0f;s.sharpness=0.0f;s.saturation=1.0f;s.scanline_strength=0.0f;s.brightness=0.0f;s.contrast=1.0f;
+        s.colour_assist="off";s.hud_opacity=100u;
+        s.motion_blur="off";s.draw_distance="arcade";s.special_fx="off";s.adaptive_quality="off";s.hardware_fog=false;
+        s.title_cinematic_camera="off";s.select_3d_models="off";s.floor_arrows="original";s.living_slimes="off";s.slime_generators="off";
+        s.damage_reactions=s.projectile_feedback=s.keep_hero_weapon=s.dismemberment=s.summoning_effects="off";
+        s.death_spectacle=s.realm_atmosphere=s.battle_marks=s.ground_mist=s.gore="off";
+        return s;
+    }
+    void toggle_stock_view() {
+        const bool on=!stock_view;
+        const PcSettings target=on?stock_visuals(settings):stock_mine;
+        if(on)stock_mine=settings;
+        native_grid_view=on;
+        try{apply(target);}
+        catch(const std::exception &error){native_grid_view=stock_view;std::cerr<<"Stock arcade view: "<<error.what()<<std::endl;return;}
+        stock_view=on;
+        std::cerr<<"Stock arcade view "<<(on?"on":"off")<<std::endl;
+    }
     void update_cursor() {
         const bool hide=focused&&!((menu&&menu->is_open())||screen||front.active()||front.transition_active());
         if(hide==cursor_hidden)return;
@@ -279,9 +425,6 @@ struct Platform::Impl {
     }
     // ---- end couch join
     std::string capture_path;
-    // Debug save states (F6): the root folder, the folder waiting for the simulation, and the pop-up text.
-    std::string debug_state_root;std::atomic<bool> debug_state_flag{false};
-    std::mutex debug_state_mutex;std::string debug_state_pending,debug_state_note;
     // Host screens (runtime/ui): first-run import, players screen. Drawn above everything.
     std::shared_ptr<HostScreen> screen;
     // HD movies (runtime/movie_playback.h): drawn over the movie blit while a movie plays.
@@ -300,10 +443,6 @@ struct Platform::Impl {
     void update_multiplayer_toasts() {
         const auto now=SDL_GetTicks();
         party_toasts::expire(multiplayer_toasts,now);
-        if(capture_path.empty()) {   // after the F6 picture was taken, so the pop-up is not in it
-            std::string note;{std::lock_guard<std::mutex> lock(debug_state_mutex);note.swap(debug_state_note);}
-            if(!note.empty()){party_toasts::Toast t;t.kind=party_toasts::Kind::Info;t.text=std::move(note);party_toasts::push(multiplayer_toasts,std::move(t),now);}
-        }
         if(!multiplayer)return;
         using N=net::MultiplayerNotification::Kind;
         for(auto& note:multiplayer->take_notifications()) {
@@ -431,6 +570,21 @@ struct Platform::Impl {
     }
     uint64_t operator_pulse_until=0; // SDL ticks: the operator test switch is held until then
     std::array<std::atomic<uint32_t>,4> rumble_requests{}; // low<<24 | high<<16 | ms; 0 none
+    std::array<std::atomic<int>,4> turbo_requests{}; // turbo tier 1..3 reached; 0 none
+    std::array<uint64_t,4> turbo_second_thump{};   // SDL ticks of the full-tier cue's second thump; 0 none
+    void play_turbo_cues() {
+        const uint64_t now=SDL_GetTicks();
+        for(unsigned p=0;p<4;++p) {
+            if(turbo_second_thump[p]&&now>=turbo_second_thump[p]){turbo_second_thump[p]=0;rumble_requests[p].store((230u<<24)|(140u<<16)|140u,std::memory_order_release);}
+            const int tier=turbo_requests[p].exchange(0,std::memory_order_acq_rel);
+            if(tier<1||tier>3||!settings.turbo_cues[p])continue;
+            ui_sounds.play(UiSound(int(UiSound::Turbo1)+tier-1),settings.volume);
+            // a tick per tier (stronger each), at full a first thump now and a heavier one 170 ms later
+            static constexpr uint32_t tick[3]={(40u<<24)|(115u<<16)|60u,(80u<<24)|(160u<<16)|75u,(170u<<24)|(110u<<16)|90u};
+            rumble_requests[p].store(tick[tier-1],std::memory_order_release);
+            if(tier==3)turbo_second_thump[p]=now+170;
+        }
+    }
     void play_rumble() {
         for(unsigned p=0;p<4;++p) {
             const uint32_t r=rumble_requests[p].exchange(0,std::memory_order_acq_rel);
@@ -509,9 +663,13 @@ struct Platform::Impl {
             pc_menu_host_info().build.empty()?std::string("GDLNative-0.1.0"):pc_menu_host_info().build);
         multiplayer_shared.store(multiplayer.get(),std::memory_order_release);
         if(seat_sink)multiplayer->set_seat_table_sink(seat_sink);
+        if(multiplayer_wake)multiplayer->set_network_wake(multiplayer_wake);
+        // Transports on the service thread (every ~2 ms), on the same clock as pump().
+        multiplayer->start_network_thread([]{return std::uint64_t(SDL_GetTicks());});
         // Online you are your hero (docs/save_game.md), from the first contact with the service on.
         if(const auto hero=profile::last()){multiplayer->set_player_name(hero->name);multiplayer->set_local_hero(profile::encode_hero(*hero));}
     }
+    std::function<void()> multiplayer_wake;
     std::function<void(const std::vector<uint8_t>&)> seat_sink;   // the party's seat table (main.cpp: profile_play::apply_table)
     // The title's online note (docs/multiplayer.md). GDL_ONLINE_PRESENCE=0 turns it off
     // (tests, captures and players who never want the title to go online).
@@ -528,9 +686,11 @@ struct Platform::Impl {
         front.set_online_presence({presence.available,presence.players,presence.joinable_games});
     }
     // Title update note: one silent check per run once the title is up (setting update_check;
-    // GDL_ONLINE_PRESENCE=0 keeps tests and captures offline too).
+    // GDL_ONLINE_PRESENCE=0 keeps tests and captures offline too). Never run our own update
+    // check when started by RecompLauncher or Quiver Launcher (RECOMPLAUNCHER=1).
     void service_update_check() {
-        const bool wanted=settings.update_check&&online_presence_enabled();
+        const char *managed=std::getenv("RECOMPLAUNCHER");
+        const bool wanted=settings.update_check&&online_presence_enabled()&&!(managed&&*managed);
         if(wanted&&front.screen()==FrontEndScreen::Title)update_checker.start();
         front.set_update_available(wanted&&update_checker.available());
     }
@@ -607,12 +767,13 @@ struct Platform::Impl {
     double report_at=[]{const char *v=std::getenv("GDL_PRESENT_REPORT_AT");return v?std::strtod(v,nullptr):0.0;}();
     std::atomic<uint32_t> desired_render_options{1};
     std::atomic<uint64_t> simulation_cycles{0};
+    std::atomic<float> audio_reserve_ms{0.0f},audio_queue_smooth{-1.0f};std::atomic<int64_t> audio_queue_at{0};
     uint64_t source_sequence=0,metrics_presentations=0,metrics_source=0,metrics_cycles=0;
     double display_fps=0,source_fps=0,game_speed=0;
     std::chrono::steady_clock::time_point metrics_time=std::chrono::steady_clock::now();
     std::atomic<float> desired_gain{1.0f};
     // Attract sound off: the game's own sound (DCS and HD engine) is faded out while the title attract runs (UI thread).
-    std::atomic<float> attract_game_gain{0.0f};float attract_game_fade=1.0f;   // gain 0 until the boot picture showsfloat attract_game_fade=1.0f;
+    std::atomic<float> attract_game_gain{0.0f};float attract_game_fade=1.0f;   // gain 0 until the boot picture shows
     float game_gain() const {return desired_gain.load(std::memory_order_relaxed)*gdl::attract_curtain().audio_gain()*attract_game_gain.load(std::memory_order_relaxed);}
     // The stream and these fields have one owner: the simulation/audio thread.
     SDL_AudioStream *audio=nullptr;
@@ -628,7 +789,44 @@ struct Platform::Impl {
     SDL_AudioStream *engine_audio=nullptr;
     // Title theme: its own device stream (UI thread opens it; SDL's audio thread pulls the loop).
     std::vector<int16_t> theme;unsigned theme_rate=0;std::atomic<size_t> theme_pos{0};
-    SDL_AudioStream *theme_audio=nullptr;bool theme_running=false;float theme_fade=0,theme_applied=-1,theme_cap=1,theme_normal=1;
+    SDL_AudioStream *theme_audio=nullptr;bool theme_running=false;float theme_fade=0,theme_applied=-1,theme_normal=1;
+    unsigned theme_audio_generation=0;
+    std::atomic<float> theme_cap{1};
+    // Playlist: the UI thread loads the next track into theme_next and sets theme_next_ready; the audio thread swaps
+    // it in at the end of the current track (theme_swapped tells the UI thread to free the old one and load the next).
+    std::function<std::vector<int16_t>(size_t)> theme_loader;size_t theme_tracks=0,theme_track=0;
+    std::future<std::vector<int16_t>> theme_loading;
+    std::vector<int16_t> theme_next;float theme_next_cap=1;
+    std::atomic<bool> theme_next_ready{false},theme_swapped{false};
+    static float prepare_theme(std::vector<int16_t> &pcm,unsigned rate) {
+        // 20 ms ramps at both ends so track changes and loops never click; returns the no-clip gain cap.
+        const size_t frames=pcm.size()/2,ramp=std::min<size_t>(frames/4,size_t(rate)/50);
+        for(size_t f=0;f<ramp;++f) {
+            const float k=float(f)/float(ramp);
+            for(int c=0;c<2;++c){pcm[2*f+c]=int16_t(pcm[2*f+c]*k);pcm[2*(frames-1-f)+c]=int16_t(pcm[2*(frames-1-f)+c]*k);}
+        }
+        int peak=1;for(const int16_t v:pcm)peak=std::max(peak,std::abs(int(v)));
+        return 0.95f*32767.0f/float(peak);
+    }
+    void update_title_playlist() {
+        if(theme_tracks<2||!theme_loader)return;
+        if(theme_swapped.exchange(false,std::memory_order_acq_rel)){theme_next.clear();theme_next.shrink_to_fit();}
+        if(theme_next_ready.load(std::memory_order_acquire))return;
+        if(!theme_loading.valid()&&theme_next.empty()) {
+            theme_track=(theme_track+1)%theme_tracks;
+            theme_loading=std::async(std::launch::async,[load=theme_loader,i=theme_track]{
+                try{return load(i);}catch(const std::exception &e){std::cerr<<"Menu music track "<<i<<" unavailable: "<<e.what()<<'\n';return std::vector<int16_t>{};}
+            });
+            return;
+        }
+        if(theme_loading.valid()&&theme_loading.wait_for(std::chrono::seconds(0))==std::future_status::ready) {
+            auto pcm=theme_loading.get();
+            if(pcm.size()<4)return;   // unreadable: the next call moves on to the track after it
+            theme_next_cap=prepare_theme(pcm,theme_rate);
+            theme_next=std::move(pcm);
+            theme_next_ready.store(true,std::memory_order_release);
+        }
+    }
     std::chrono::steady_clock::time_point theme_clock{};
     std::vector<int16_t> theme_buffer;
     static void SDLCALL theme_pull(void *opaque,SDL_AudioStream *stream,int additional,int) {
@@ -636,8 +834,21 @@ struct Platform::Impl {
         const size_t frames=additional>0?size_t(additional)/4:0,total=self.theme.size()/2;
         if(!frames||!total)return;
         self.theme_buffer.resize(frames*2);
-        size_t pos=self.theme_pos.load(std::memory_order_relaxed);
-        for(size_t f=0;f<frames;++f){if(pos>=total)pos=0;self.theme_buffer[2*f]=self.theme[2*pos];self.theme_buffer[2*f+1]=self.theme[2*pos+1];++pos;}
+        size_t pos=self.theme_pos.load(std::memory_order_relaxed),total_now=total;
+        for(size_t f=0;f<frames;++f) {
+            if(pos>=total_now) {
+                pos=0;
+                // End of the track: the next playlist track if it is loaded, else this one again.
+                if(self.theme_next_ready.load(std::memory_order_acquire)) {
+                    self.theme.swap(self.theme_next);
+                    self.theme_cap.store(self.theme_next_cap,std::memory_order_relaxed);
+                    total_now=self.theme.size()/2;
+                    self.theme_next_ready.store(false,std::memory_order_relaxed);
+                    self.theme_swapped.store(true,std::memory_order_release);
+                }
+            }
+            self.theme_buffer[2*f]=self.theme[2*pos];self.theme_buffer[2*f+1]=self.theme[2*pos+1];++pos;
+        }
         self.theme_pos.store(pos,std::memory_order_relaxed);
         SDL_PutAudioStreamData(stream,self.theme_buffer.data(),int(frames*4));
     }
@@ -647,28 +858,67 @@ struct Platform::Impl {
         theme_clock=now;
         // Attract sound off (default): the arcade attract audio is muted on the title and the theme plays alone,
         // independent of the fly-over curtain, so it runs on through every dip to black.
-        if(!boot_revealed&&!wait_for_frame&&gdl::attract_curtain().value()<0.98f)boot_revealed=true;
+        const uint32_t status=game_status.load(std::memory_order_relaxed);
+        const bool attract_ready=(status&Platform::StatusAttractReady)!=0;
+        const bool attract_visible=!wait_for_frame&&attract_ready&&front.launch_revealed()&&gdl::attract_curtain().value()<0.98f;
+        if(!boot_revealed) {
+            if(front.screen()==FrontEndScreen::Title) {
+                if(attract_visible)boot_revealed=true;
+            } else if(!settings_only&&!screen&&!wait_for_frame&&(status&Platform::StatusValid)!=0&&gdl::attract_curtain().value()<0.98f) {
+                boot_revealed=true;
+            }
+        }
+        const bool on_title_idle=!settings_only&&front.screen()==FrontEndScreen::Title&&!front.starting();
         const bool title_attract=!settings_only&&front.screen()==FrontEndScreen::Title&&settings.attract_sound=="off";
-        attract_game_fade=title_attract?std::max(0.0f,attract_game_fade-dt/0.3f):std::min(1.0f,attract_game_fade+dt/1.0f);
+        // Fade game audio in crisply (0.35 s) once the title lifts so Character Select's audio lands cleanly.
+        attract_game_fade=title_attract?std::max(0.0f,attract_game_fade-dt/0.3f):std::min(1.0f,attract_game_fade+dt/0.35f);
         attract_game_gain.store(boot_revealed?attract_game_fade*attract_game_fade:0.0f,std::memory_order_relaxed);
         if(theme.empty())return;
-        const bool want=boot_revealed&&title_attract&&!audio_paused;
-        theme_fade=want?std::min(1.0f,theme_fade+dt/1.5f):std::max(0.0f,theme_fade-dt/1.0f);
+        update_title_playlist();
+        // Start the title theme as soon as the main menu text menu appears (not before, during hidden boot or
+        // Exit-to-Menu black); fade out cleanly (0.35 s) when Start/Continue dips to black so it never bleeds
+        // over Character Select.
+        const bool title_menu_visible=!wait_for_frame&&front.title_menu_revealed();
+        // Start Game: the theme plays on under the transition and cross-fades with the character select's own music
+        // (it used to be gone 0.35 s after the press, leaving silence until the arcade's screen came up).
+        const bool start_bridge=!settings_only&&front.screen()==FrontEndScreen::Title&&front.starting()&&theme_fade>0.0f;
+        const bool want=(on_title_idle||start_bridge)&&(title_menu_visible||start_bridge)&&settings.attract_sound=="off"&&!audio_paused;
+        const float fade_out_s=0.6f;
+        theme_fade=want?std::min(1.0f,theme_fade+dt/0.35f):std::max(0.0f,theme_fade-dt/fade_out_s);
         if(theme_fade<=0.0f) {
             // Silent: stop pulling; the next title starts the theme from its beginning.
             if(theme_audio&&theme_running){SDL_PauseAudioStreamDevice(theme_audio);SDL_ClearAudioStream(theme_audio);theme_running=false;theme_pos.store(0);}
             return;
         }
+        if(theme_audio&&theme_audio_generation!=audio_device_generation.load()) {
+            SDL_DestroyAudioStream(theme_audio);theme_audio=nullptr;theme_running=false;theme_applied=-1;
+        }
         if(!theme_audio) {
+            SDL_AudioDeviceID chosen=SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK;
+            {
+                std::lock_guard lock(audio_device_mutex);
+                theme_audio_generation=audio_device_generation.load();
+                if(!desired_audio_device.empty()) {
+                    int count=0;
+                    if(SDL_AudioDeviceID *ids=SDL_GetAudioPlaybackDevices(&count)) {
+                        for(int i=0;i<count;++i)if(const char *name=SDL_GetAudioDeviceName(ids[i]))if(desired_audio_device==name)chosen=ids[i];
+                        SDL_free(ids);
+                    }
+                }
+            }
             SDL_AudioSpec spec{};spec.format=SDL_AUDIO_S16;spec.channels=2;spec.freq=int(theme_rate);
-            theme_audio=SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK,&spec,&Impl::theme_pull,this);
+            theme_audio=SDL_OpenAudioDeviceStream(chosen,&spec,&Impl::theme_pull,this);
+            if(!theme_audio&&chosen!=SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK)theme_audio=SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK,&spec,&Impl::theme_pull,this);
             if(!theme_audio){std::cerr<<"Title theme: no audio stream ("<<SDL_GetError()<<")\n";theme.clear();return;}
             theme_applied=-1;
         }
-        // The game's normal level for the stream: the player's volume and the same output boost the game stream gets.
+        // Keep the title theme clearly audible (~-20 dBFS RMS) even if the player lowers Loudness boost to 0 dB,
+        // while staying well below the no-clip cap.
         const float t=theme_fade*theme_fade*(3.0f-2.0f*theme_fade);
-        const float level=std::min(theme_normal*std::pow(10.0f,host_output_gain_db()/20.0f),theme_cap);
-        const float gain=level*desired_gain.load(std::memory_order_relaxed)*t;
+        const float boost_db=std::max(host_output_gain_db(),kDefaultHostOutputGainDb)+8.0f;
+        const float level=std::min(theme_normal*std::pow(10.0f,boost_db/20.0f),theme_cap.load(std::memory_order_relaxed));
+        const float menu=std::clamp(settings.menu_music_volume,0.0f,100.0f)/100.0f;   // Menu music volume (default 80 %)
+        const float gain=level*desired_gain.load(std::memory_order_relaxed)*t*menu;
         if(std::abs(gain-theme_applied)>1e-4f){SDL_SetAudioStreamGain(theme_audio,gain);theme_applied=gain;}
         if(!theme_running){SDL_ResumeAudioStreamDevice(theme_audio);theme_running=true;}
     }
@@ -716,9 +966,10 @@ struct Platform::Impl {
         if(gain!=engine_applied_gain){SDL_SetAudioStreamGain(engine_audio,gain);engine_applied_gain=gain;}
     }
     PlatformAudioDiagnostics audio_stats;
-    // Adaptive cushion state (simulation/audio thread only).
-    double cushion_ms=40.0;bool cushion_armed=false,was_dry=false,audio_legacy=false,audio_mode_checked=false;
-    std::chrono::steady_clock::time_point last_dry{},last_cushion_decay{};
+    // Smooth dynamic rate control & cushion state (audio feeder thread only).
+    double cushion_ms=110.0;float audio_trim=1.0f,applied_ratio=-1.0f;
+    bool was_dry=false,audio_legacy=false,audio_mode_checked=false;
+    std::vector<float> audio_ramp_buf;
     // GDL_AUDIO_TRACE=FILE: one line per queued block (wall ms, queue ms before
     // the block, frames, game ms). Diagnostic; opened on first use.
     FILE *audio_trace=nullptr;bool audio_trace_checked=false;
@@ -756,6 +1007,7 @@ struct Platform::Impl {
         }
         for(auto &d:devices)if(d.pad)SDL_CloseGamepad(d.pad);
         for(auto &v:virtual_pads){if(v.second)SDL_CloseJoystick(v.second);SDL_DetachVirtualJoystick(v.first);}
+        ui_sounds.close();
         if(engine_audio)SDL_DestroyAudioStream(engine_audio);
         if(audio)SDL_DestroyAudioStream(audio);
         if(audio_trace)std::fclose(audio_trace);
@@ -879,6 +1131,7 @@ struct Platform::Impl {
         }
         v.emplace_back("GDL_SCENE_ASPECT",aspect);
         v.emplace_back("GDL_SCENE_CULL_MARGIN","1.15");
+        v.emplace_back("GDL_NATIVE_GRID",native_grid_view?"1":"0");   // F9 stock view
         // Every option the scene renderer or a presenter stage re-reads on Apply comes from the one list in settings.cpp
         // (explicit values, so that an Apply can also turn an option off); it carries GDL_SCENE_RT .. GDL_SCENE_GORE and
         // GDL_MOTION_BLUR (a step of the upscale stage, read by stage_glue.cpp from the same list).
@@ -1044,7 +1297,12 @@ struct Platform::Impl {
         }
         // GDL_PRESENT_REPORT_AT=seconds: an interim statistics report (to difference against the final one).
         if(report_at>0&&std::chrono::duration<double>(now-created).count()>=report_at){report_at=0;std::fprintf(stderr,"PRESENTER interim report%c%s",10,presenter_report().c_str());}
-        const bool wanted=(menu&&menu->is_open())||front.active()||front.transition_active()||settings.show_performance||(!focused&&!input_without_focus)||screen||!multiplayer_toasts.empty()||!achievement_queue.empty()||health_hint::wanted(SDL_GetTicks())||hero_overlay::select_wanted()||quality_plaque_active()||movies->active();
+        const double now_s=std::chrono::duration<double>(now.time_since_epoch()).count();
+        const uint32_t guest_state=hero_roster::snapshot().select.game_state;
+        const bool jt_enabled=!stock_view&&!(menu&&menu->is_open())&&!front.active()&&!front.transition_active()&&!screen&&!movies->active();
+        gdl::gpu::picture::hold_supported.store(true,std::memory_order_relaxed);   // this is the presenter's overlay path
+        journey_transition.update(now_s,guest_state,jt_enabled);
+        const bool wanted=(menu&&menu->is_open())||front.active()||front.transition_active()||journey_transition.active()||settings.show_performance||(!focused&&!input_without_focus)||screen||!multiplayer_toasts.empty()||!achievement_queue.empty()||health_hint::wanted(SDL_GetTicks())||hero_overlay::select_wanted()||quality_plaque_active()||movies->active();
         if(!wanted) {
             if(overlay_shown){presenter->set_overlay(nullptr);overlay_shown=false;}
             return;
@@ -1093,7 +1351,7 @@ struct Platform::Impl {
             // re-checks its swap chain kind on the new options
             if(presenter)apply_presentation_stages(next);
 #endif
-            if(presenter){presenter->set_options(present_options(next));uint32_t pw=0,ph=0;window_pixels(pw,ph,next.window_mode=="borderless");presenter->resize(pw,ph);if(video_changed)presenter->display_changed();}
+            if(presenter){presenter->set_options(present_options(next));uint32_t pw=0,ph=0;window_pixels(pw,ph,next.window_mode=="borderless");if(pw&&ph)presenter->resize(pw,ph);if(video_changed)presenter->display_changed();}
             if(texture)check(SDL_SetTextureScaleMode(texture,(next.integer_scaling||next.scaling_filter=="nearest")?SDL_SCALEMODE_NEAREST:SDL_SCALEMODE_LINEAR),"scaling filter");
         }catch(const std::exception &error) {
             const std::string reason=error.what();
@@ -1208,6 +1466,7 @@ struct Platform::Impl {
     }
     void open_menu() {
         ImGui::SetCurrentContext(imgui);
+        if(stock_view)toggle_stock_view();   // the menu shows and saves the player's own settings
         auto &io=ImGui::GetIO();io.ClearEventsQueue();io.ClearInputKeys();io.ClearInputMouse();
         ImGui::ClearActiveID();io.AddFocusEvent(focused);
         float mouse_x=0,mouse_y=0;SDL_GetMouseState(&mouse_x,&mouse_y);io.AddMousePosEvent(mouse_x,mouse_y);
@@ -1323,7 +1582,12 @@ struct Platform::Impl {
     }
     unsigned presentation_cap() const {
         // Menu navigation stays responsive even with a very low gameplay cap.
-        return (menu&&menu->is_open())||front.active()?60u:gdl::game_rate::present_cap(settings.game_rate,settings.render_cap);
+        if((menu&&menu->is_open())||front.active())return 60u;
+        // Headless (SDL offscreen driver: nothing is ever seen): an uncapped software clear+present here spun a whole core
+        // (SDL_FillSurfaceRect ~5000/s), slowing the simulation in every headless measurement (benchmark 2026-12-05).
+        static const bool unseen=[]{const char* d=SDL_GetCurrentVideoDriver();return d&&std::string_view(d)=="offscreen";}();
+        const unsigned cap=gdl::game_rate::present_cap(settings.game_rate,settings.render_cap);
+        return unseen&&(cap==0||cap>60u)?60u:cap;
     }
     // Presenter mode: how often the main thread hands a frame over / ticks the
     // UI. The presenter thread applies vsync and the render cap itself.
@@ -1344,6 +1608,7 @@ struct Platform::Impl {
     // Starts an ImGui frame; the HD movie frame (if one plays) goes into the background draw list, under every window.
     void new_frame(bool sdl_renderer) {
         if(sdl_renderer)ImGui_ImplSDLRenderer3_NewFrame();
+        if(!menu_theme::hud_font_atlas().valid)menu_theme::ensure_loaded(pc_menu_host_info().disk_image);
         ImGui_ImplSDL3_NewFrame();ImGui::NewFrame();
         movies->draw(settings.integer_scaling);
         draw_multiplayer_toasts();
@@ -1353,6 +1618,11 @@ struct Platform::Impl {
         ImGui::SetCurrentContext(imgui);
         bool drawn=false;
         const bool movie=movies->active();
+        gdl::gpu::picture::hold_supported.store(!sdl_renderer&&presenter!=nullptr,std::memory_order_relaxed);
+        const float jt_alpha=journey_transition.update(
+            std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(),
+            hero_roster::snapshot().select.game_state,
+            !stock_view&&!(menu&&menu->is_open())&&!front.active()&&!front.transition_active()&&!screen&&!movie);
         if(screen) {
             io_gamepad_nav(true);
             new_frame(sdl_renderer);
@@ -1378,7 +1648,7 @@ struct Platform::Impl {
             front.set_game_ready((game_status.load(std::memory_order_relaxed)&Platform::StatusAttractReady)!=0);
             front.draw(settings.ui_scale);
             ImGui::Render();drawn=true;
-        }else if(settings.show_performance||(!focused&&!input_without_focus)||!multiplayer_toasts.empty()||!achievement_queue.empty()||health_hint::wanted(SDL_GetTicks())||hero_overlay::select_wanted()||quality_plaque_active()){
+        }else if(jt_alpha>0.002f||settings.show_performance||(!focused&&!input_without_focus)||!multiplayer_toasts.empty()||!achievement_queue.empty()||health_hint::wanted(SDL_GetTicks())||hero_overlay::select_wanted()||quality_plaque_active()){
             const auto now=std::chrono::steady_clock::now();
             const double dt=std::chrono::duration<double>(now-metrics_time).count();
             if(dt>=.5){
@@ -1393,6 +1663,21 @@ struct Platform::Impl {
             if(hero_overlay::select_wanted()) {
                 select3d::draw(settings,settings.aspect_mode=="original"||settings.widescreen);   // select3d hook: 3D heroes under the panels
                 hero_overlay::draw_select(settings.ui_scale,settings.aspect_mode=="original"||settings.widescreen);
+            }
+            if(jt_alpha>0.002f) {
+                const ImVec2 display=ImGui::GetIO().DisplaySize;
+                if(display.x>0&&display.y>0) {
+                    const int a=std::clamp(int(std::lround(jt_alpha*255.0f)),0,255);
+                    if(journey_transition.held()) {
+                        // The held picture drifts 3.5% towards the viewer and dims a touch while the game loads,
+                        // then dissolves into the new screen.
+                        const float k=journey_transition.drift(std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count());
+                        const float inset=0.5f*(1.0f-1.0f/(1.0f+0.035f*k));
+                        const int v=int(std::lround(255.0f*(1.0f-0.10f*k)));
+                        ImGui::GetForegroundDrawList()->AddImage(ImTextureID(gdl::gpu::picture::hold_texture_id),ImVec2(0,0),display,
+                                                                 ImVec2(inset,inset),ImVec2(1.0f-inset,1.0f-inset),IM_COL32(v,v,v,a));
+                    }else ImGui::GetForegroundDrawList()->AddRectFilled(ImVec2(0,0),display,IM_COL32(0,0,0,a));
+                }
             }
             if(settings.show_performance) {
                 ImGui::SetNextWindowPos(ImVec2(12,12));ImGui::SetNextWindowBgAlpha(.78f);
@@ -1624,7 +1909,11 @@ Platform::Platform(const PcSettings &settings,SaveSettings save,bool settings_on
     impl->render();
     probe_mark("render");
 }
-Platform::~Platform()=default;
+Platform::~Platform(){
+    // The audio feeder reaches Impl through `impl`, which unique_ptr clears before ~Impl runs (libc++ reset): join it
+    // first, or a feeder still starting up (a short-lived Platform) reads through a null pointer.
+    if(impl)impl->stop_audio_feeder();
+}
 #ifdef _WIN32
 // Diagnostic (r9_raytrace): GDL_TEST_APPLY_RT="SECONDS:LEVEL,..." sends the menu's Apply of ray_traced_lighting=LEVEL
 // to the scene source at those host seconds after the first pump, as the options menu does, for headless checks of
@@ -1704,7 +1993,8 @@ bool Platform::pump() {
         if(impl->presenter&&event.window.windowID==SDL_GetWindowID(impl->window)) {
             if(event.type==SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED||event.type==SDL_EVENT_WINDOW_RESIZED||event.type==SDL_EVENT_WINDOW_ENTER_FULLSCREEN||
                event.type==SDL_EVENT_WINDOW_LEAVE_FULLSCREEN||event.type==SDL_EVENT_WINDOW_RESTORED||event.type==SDL_EVENT_WINDOW_MAXIMIZED) {
-                uint32_t w=0,h=0;impl->window_pixels(w,h);impl->presenter->resize(w,h);
+                uint32_t w=0,h=0;impl->window_pixels(w,h);
+                if(w&&h)impl->presenter->resize(w,h);   // a minimised window reports 0x0: keep the last real size
             }
             if(event.type==SDL_EVENT_WINDOW_DISPLAY_CHANGED||event.type==SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED||event.type==SDL_EVENT_WINDOW_HDR_STATE_CHANGED)impl->presenter->display_changed();
         }
@@ -1719,26 +2009,10 @@ bool Platform::pump() {
         // focus. Say so where a player holding only a controller will see it.
         if(event.type==SDL_EVENT_WINDOW_FOCUS_LOST||event.type==SDL_EVENT_WINDOW_FOCUS_GAINED)
             SDL_SetWindowTitle(impl->window,impl->focused?"Gauntlet Dark Legacy":"Gauntlet Dark Legacy - click this window to play (controls are off while it is not focused)");
-        // F6: debug save state (docs/debug_save_states.md), anywhere but a key-binding capture. Folder named by local time; the picture is the next one shown.
-        if(event.type==SDL_EVENT_KEY_DOWN&&!event.key.repeat&&event.key.scancode==SDL_SCANCODE_F6&&!impl->settings_only&&!impl->menu->capturing()&&!impl->debug_state_root.empty()) {
-            const auto now=std::chrono::system_clock::now();const std::time_t t=std::chrono::system_clock::to_time_t(now);
-            std::tm tm{};
-#ifdef _WIN32
-            localtime_s(&tm,&t);
-#else
-            localtime_r(&t,&tm);
-#endif
-            char name[40];std::strftime(name,sizeof name,"%Y%m%d-%H%M%S",&tm);
-            const auto ms=int(std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count()%1000);
-            const auto text=[](const std::filesystem::path &p){const auto u=p.u8string();return std::string(u.begin(),u.end());};
-            const auto dir=std::filesystem::u8path(impl->debug_state_root)/(std::string(name)+"-"+(ms<100?ms<10?"00":"0":"")+std::to_string(ms));
-            std::error_code ec;std::filesystem::create_directories(dir,ec);
-            if(ec)std::cerr<<"Debug state: cannot make "<<text(dir)<<": "<<ec.message()<<'\n';
-            else {
-                impl->capture_path=(dir/"screen.ppm").string();
-                {std::lock_guard<std::mutex> lock(impl->debug_state_mutex);impl->debug_state_pending=text(dir);}
-                impl->debug_state_flag.store(true,std::memory_order_release);
-            }
+        // [stock view] F9: the player's settings <-> the stock arcade picture (toggle_stock_view).
+        if(event.type==SDL_EVENT_KEY_DOWN&&!event.key.repeat&&event.key.scancode==SDL_SCANCODE_F9&&!impl->settings_only&&
+           !impl->menu->capturing()&&!impl->menu->is_open()&&!impl->screen) {
+            impl->toggle_stock_view();
             continue;
         }
         if(impl->screen) {
@@ -1818,6 +2092,7 @@ bool Platform::pump() {
     }
     impl->update_multiplayer_toasts();
     impl->update_achievement_toasts();
+    impl->play_turbo_cues();
     impl->play_rumble();
     impl->read_inputs();
     impl->update_cursor();
@@ -1861,6 +2136,7 @@ void Platform::menu_apply_and_save_for_test(const PcSettings &draft){
 void Platform::apply_settings(const PcSettings &settings){
     ImGui::SetCurrentContext(impl->imgui);
     if(impl->menu->is_open())throw std::runtime_error("Use the open settings transaction to apply changes.");
+    impl->stock_view=false;impl->native_grid_view=false;
     impl->apply(settings);
     impl->menu=std::make_unique<PcMenu>(settings,impl->menu_callbacks);
 }
@@ -1925,6 +2201,12 @@ PlatformPresentationDiagnostics Platform::presentation_diagnostics()const{
 }
 uint32_t Platform::requested_render_options()const{return impl->desired_render_options.load(std::memory_order_acquire);}
 void Platform::set_simulation_cycles(uint64_t cycles){impl->simulation_cycles.store(cycles,std::memory_order_relaxed);}
+double Platform::audio_queue_ms() const {
+    const int64_t at=impl->audio_queue_at.load(std::memory_order_relaxed);
+    if(!at||gdl::gpu::picture::now_ns()-at>250000000)return -1.0;
+    return double(impl->audio_queue_smooth.load(std::memory_order_relaxed));
+}
+void Platform::set_audio_reserve_ms(double ms){impl->audio_reserve_ms.store(float(std::clamp(ms,0.0,400.0)),std::memory_order_relaxed);}
 bool Platform::presentation_due()const {
     return impl->presentation_clock.due(std::chrono::steady_clock::now(),impl->presenter?Impl::presenter_tick_rate:impl->presentation_cap());
 }
@@ -1948,6 +2230,10 @@ void Platform::push_audio_record(const uint32_t *header,size_t header_words,cons
         throw std::runtime_error("host audio queue exceeded ten seconds; real-time scheduling is required");
 }
 void Platform::audio_feeder_main() {
+#ifdef _WIN32
+    // Keep audio feeding above normal/background texture & shader workers so transitions never starve playback.
+    SetThreadPriority(GetCurrentThread(),THREAD_PRIORITY_HIGHEST);
+#endif
     auto &I=*impl;std::vector<float> block;uint32_t header[4];
     for(;;) {
         if(I.audio_ring->available()>=4) {
@@ -2022,7 +2308,7 @@ void Platform::feed_audio(const float *stereo,size_t frames,unsigned source_rate
             }
             impl->next_audio_open_attempt=now+std::chrono::seconds(1);++impl->audio_stats.dropped_blocks;return;
         }
-        impl->source_rate=source_rate;impl->source_channels=channels;impl->applied_gain=-1.0f;
+        impl->source_rate=source_rate;impl->source_channels=channels;impl->applied_gain=-1.0f;impl->applied_ratio=-1.0f;impl->audio_trim=1.0f;
         impl->audio_stats.device_opened=true;
         SDL_AudioSpec device{};
         if(SDL_GetAudioStreamFormat(impl->audio,nullptr,&device)){impl->audio_stats.device_rate=device.freq;impl->audio_stats.device_channels=device.channels;impl->device_format=device.format;impl->dev_channels.store(device.channels);impl->dev_format.store(int(device.format));impl->dev_rate.store(device.freq);}
@@ -2047,49 +2333,75 @@ void Platform::feed_audio(const float *stereo,size_t frames,unsigned source_rate
         const char *mode=std::getenv("GDL_AUDIO_CUSHION"); // "legacy" = the fixed 60 ms cushion, for before/after measurements
         impl->audio_legacy=mode&&std::string(mode)=="legacy";
     }
-    // Host playback only (captures and the guest are untouched): keep sound close
-    // to the picture and free of gaps.
-    //  - The real-time pacing repays up to 100 ms of lost time, which keeps
-    //    about 95 ms queued whenever the game runs at full speed. A stall shorter
-    //    than what is queued is silent, and after a longer one the repaid time
-    //    refills the queue by itself.
-    //  - If the queue runs dry again within a second, the game is running below
-    //    real time and nothing refills the queue: every block would then arrive
-    //    at an empty queue and click. Only then a cushion of silence is queued
-    //    before the block. It starts at 40 ms, grows to 60 ms when that repeats
-    //    and shrinks back after 20 quiet seconds.
-    //  - Cushion plus repaid time can exceed the 100 ms target; playback then
-    //    runs 0.6% (above 108 ms) or 2% (above 125 ms) fast until it is back.
-    //  - A backlog above half a second is discarded once.
-    const uint64_t backlog_bytes=uint64_t(source_rate)*bpf/2;
+    // Host playback only (captures and the guest are untouched): keep sound
+    // seamless and pitch-stable across menu, disk-load, and level transitions.
+    //  - Target ~110 ms queued so brief transition stalls are absorbed without
+    //    ever running dry or inserting silence mid-playback.
+    //  - Smooth, slew-limited dynamic rate control (within +/-0.4%, inaudible)
+    //    gently refills a drained queue or drains excess queue back to 110 ms
+    //    without abrupt pitch steps or resampling discontinuities.
+    //  - Only a truly empty queue (queued == 0) triggers a cushion + 12 ms
+    //    raised-cosine fade-in; a backlog above 750 ms is discarded once.
+    // Outside play the pacing keeps the game a little ahead of real time (set_audio_reserve_ms): the queue holds that
+    // much more, so the half-second slow spells at every screen change no longer run it dry. The targets move with it.
+    const double reserve=double(impl->audio_reserve_ms.load(std::memory_order_relaxed));
+    {
+        const float before=impl->audio_queue_smooth.load(std::memory_order_relaxed);
+        impl->audio_queue_smooth.store(before<0.0f?float(queue_ms):before+0.1f*(float(queue_ms)-before),std::memory_order_relaxed);
+        impl->audio_queue_at.store(gdl::gpu::picture::now_ns(),std::memory_order_relaxed);
+    }
+    const uint64_t backlog_bytes=uint64_t(source_rate)*bpf*3/4+uint64_t(double(source_rate)*reserve/1000.0)*bpf;
     const bool backlog=uint64_t(queued)>backlog_bytes;
     if(backlog){check(SDL_ClearAudioStream(impl->audio),"audio resync");++stats.resyncs;}
-    const bool dry=impl->audio_legacy?!queued:(queue_ms<2.0);
-    float trim=1.0f;bool repeated_dry=false;
+    const bool dry=!queued;
+    float target_trim=1.0f;
     if(!impl->audio_legacy) {
-        const auto now=std::chrono::steady_clock::now();
-        if(dry&&stats.blocks) {
-            // Dry again within a second of the last dry block: nothing is refilling the queue.
-            repeated_dry=impl->last_dry!=std::chrono::steady_clock::time_point{}&&now-impl->last_dry<std::chrono::seconds(1);
-            if(repeated_dry&&impl->cushion_armed)impl->cushion_ms=std::min(60.0,impl->cushion_ms*1.5);
-            impl->cushion_armed=repeated_dry;
-            impl->last_cushion_decay=now;
-        }else if(!dry&&impl->cushion_ms>40.0&&now-impl->last_dry>std::chrono::seconds(20)&&now-impl->last_cushion_decay>std::chrono::seconds(20)) {
-            impl->cushion_ms=std::max(40.0,impl->cushion_ms/1.5);impl->last_cushion_decay=now;
+        const double q_eff=backlog?0.0:queue_ms-reserve;
+        if(q_eff<85.0) {
+            const double t=std::clamp((85.0-q_eff)/60.0,0.0,1.0);
+            target_trim=float(1.0-0.0035*t);
+        }else if(q_eff>135.0) {
+            const double t=std::clamp((q_eff-135.0)/105.0,0.0,1.0);
+            target_trim=float(1.0+0.0040*t);
+            if(q_eff>240.0)target_trim=float(std::min(1.0060,1.0040+0.0020*(q_eff-240.0)/120.0));
         }
-        if(dry)impl->last_dry=now;
-        if(queue_ms>125.0)trim=1.02f;else if(queue_ms>108.0)trim=1.006f;
-        if(trim!=1.0f)++stats.trimmed_blocks;
+        const float max_step=0.0003f;
+        impl->audio_trim+=std::clamp(target_trim-impl->audio_trim,-max_step,max_step);
+        if(std::abs(impl->audio_trim-1.0f)<1e-5f)impl->audio_trim=1.0f;
+        if(impl->audio_trim!=1.0f)++stats.trimmed_blocks;
+    }else {
+        impl->audio_trim=1.0f;
     }
-    check(SDL_SetAudioStreamFrequencyRatio(impl->audio,frequency_ratio*trim),"audio frequency ratio");
-    // The first block of a stream and a cleared backlog always get a cushion.
-    if(backlog||(dry&&(impl->audio_legacy||!stats.blocks||repeated_dry))) {
-        const size_t cushion_frames=size_t(double(source_rate)*impl->cushion_ms/1000.0);
+    const float desired_ratio=frequency_ratio*impl->audio_trim;
+    if(std::abs(desired_ratio-impl->applied_ratio)>1e-6f) {
+        check(SDL_SetAudioStreamFrequencyRatio(impl->audio,desired_ratio),"audio frequency ratio");
+        impl->applied_ratio=desired_ratio;
+    }
+    // Prime 110 ms on start, backlog resync, or silent/muted dry; if audible playback
+    // genuinely ran dry (queued == 0), insert a modest 40 ms safety cushion and let
+    // smooth DRC refill to 110 ms so there is no large dead gap.
+    const bool need_cushion=backlog||dry;
+    if(need_cushion) {
+        const double pad_ms=impl->audio_legacy?60.0:((!stats.blocks||backlog||gain<0.005f)?impl->cushion_ms:40.0);
+        const size_t cushion_frames=size_t(double(source_rate)*pad_ms/1000.0);
         const std::vector<float> silence(cushion_frames*channels,0.0f); // whole float frames
         check(SDL_PutAudioStreamData(impl->audio,silence.data(),int(silence.size()*4)),"audio cushion");
-        stats.silence_ms+=impl->cushion_ms;
+        stats.silence_ms+=pad_ms;
     }
-    check(SDL_PutAudioStreamData(impl->audio,stereo,int(frames*bpf)),"audio queue");
+    // Apply a 12 ms raised-cosine fade-in after a dry underrun or backlog resync so resuming audio never clicks.
+    const float *submit_ptr=stereo;
+    if((backlog||(dry&&stats.blocks))&&frames>0) {
+        const size_t total_samples=frames*channels;
+        impl->audio_ramp_buf.assign(stereo,stereo+total_samples);
+        const size_t ramp_frames=std::min<size_t>(frames,std::max<size_t>(1,size_t(source_rate)*12/1000));
+        for(size_t f=0;f<ramp_frames;++f) {
+            const float u=float(f)/float(ramp_frames);
+            const float k=0.5f-0.5f*std::cos(3.14159265358979323846f*u);
+            for(unsigned c=0;c<channels;++c)impl->audio_ramp_buf[f*channels+c]*=k;
+        }
+        submit_ptr=impl->audio_ramp_buf.data();
+    }
+    check(SDL_PutAudioStreamData(impl->audio,submit_ptr,int(frames*bpf)),"audio queue");
     stats.cushion_ms=impl->cushion_ms;
     if(stats.blocks) {
         if(queue_ms<2.0){++stats.dry_blocks;if(!impl->was_dry)++stats.dry_episodes;}
@@ -2149,16 +2461,12 @@ void Platform::submit_dcs_audio(const int16_t *samples,size_t frames,uint32_t nu
     record.encode(stereo.data(),m.data(),v.data(),impl->enhance_record);
     push_audio_record(impl->enhance_record.data(),impl->enhance_record.size(),nullptr,0);
 }
+void Platform::set_title_playlist(std::function<std::vector<int16_t>(size_t)> load,size_t tracks) {
+    impl->theme_loader=std::move(load);impl->theme_tracks=tracks;impl->theme_track=0;
+}
 void Platform::set_title_music(std::vector<int16_t> pcm,unsigned rate,float normal) {
     if(pcm.size()<4||rate<8000)return;
-    // 20 ms ramps at both ends so the loop point never clicks.
-    const size_t frames=pcm.size()/2,ramp=std::min<size_t>(frames/4,size_t(rate)/50);
-    for(size_t f=0;f<ramp;++f){
-        const float k=float(f)/float(ramp);
-        for(int c=0;c<2;++c){pcm[2*f+c]=int16_t(pcm[2*f+c]*k);pcm[2*(frames-1-f)+c]=int16_t(pcm[2*(frames-1-f)+c]*k);}
-    }
-    int peak=1;for(const int16_t v:pcm)peak=std::max(peak,std::abs(int(v)));
-    impl->theme_cap=0.95f*32767.0f/float(peak);   // never clip the loudest moment
+    impl->theme_cap.store(Impl::prepare_theme(pcm,rate));   // never clip the loudest moment
     impl->theme_normal=normal;
     impl->theme=std::move(pcm);impl->theme_rate=rate;impl->theme_pos.store(0);
 }
@@ -2268,6 +2576,7 @@ std::vector<JoinRequest> Platform::take_title_joins(){auto joins=std::move(impl-
 void Platform::set_title_join_progress(int joining){impl->title_joining=joining;}
 void Platform::release_title_join(int player){impl->front.release_join(player);}
 void Platform::hold_title_start(bool on){impl->front.hold_start(on);}
+bool Platform::front_end_start_black()const{return impl->front.start_black();}
 std::string Platform::front_end_transition(float *progress)const{return impl->front.transition_phase(progress);}
 std::array<JoinSlot,4> Platform::title_join_slots()const{return impl->front.join_slots();}
 bool Platform::multiplayer_synchronizing()const{const auto *m=impl->shared_multiplayer();return m&&m->synchronizing();}
@@ -2293,18 +2602,17 @@ std::optional<std::array<PadState,4>> Platform::multiplayer_inputs(
     if(active_players)*active_players=inputs->active_players;
     return inputs->pads;
 }
+std::int64_t Platform::multiplayer_take_clock_nudge_us(){auto *m=impl->shared_multiplayer();return m?m->take_clock_nudge_us():0;}
 void Platform::request_capture(const std::string &path){impl->capture_path=path;}
-void Platform::set_debug_state_root(const std::string &root){impl->debug_state_root=root;}
-std::string Platform::take_debug_state_request(){
-    if(!impl->debug_state_flag.exchange(false,std::memory_order_acquire))return {};
-    std::lock_guard<std::mutex> lock(impl->debug_state_mutex);return std::exchange(impl->debug_state_pending,{});
-}
-void Platform::note_debug_state(const std::string &text){std::lock_guard<std::mutex> lock(impl->debug_state_mutex);impl->debug_state_note=text;}
 void Platform::set_movie_shown(const MovieShown &shown){impl->movies->submit(shown);}
 std::string Platform::movie_showing() const {return impl->movies->showing();}
 void Platform::set_title_continue(const std::string &name){impl->front.set_continue(name);}
 void Platform::open_multiplayer_screen(){impl->open_multiplayer();}
 void Platform::play_ui_sound(UiSound sound){impl->ui_sounds.play(sound,impl->settings.volume);}
+void Platform::set_multiplayer_wake(std::function<void()> wake){
+    impl->multiplayer_wake=std::move(wake);
+    if(impl->multiplayer)impl->multiplayer->set_network_wake(impl->multiplayer_wake);
+}
 void Platform::set_multiplayer_seat_sink(std::function<void(const std::vector<uint8_t>&)> sink){
     impl->seat_sink=std::move(sink);
     if(impl->multiplayer)impl->multiplayer->set_seat_table_sink(impl->seat_sink);
@@ -2352,6 +2660,10 @@ void Platform::rumble(int player,float low,float high,unsigned ms){
     if(player<0||player>3)return;
     const uint32_t packed=(uint32_t(std::clamp(low,0.0f,1.0f)*255.0f)<<24)|(uint32_t(std::clamp(high,0.0f,1.0f)*255.0f)<<16)|std::min(ms,65535u);
     impl->rumble_requests[size_t(player)].store(packed?packed:1u,std::memory_order_release);
+}
+void Platform::turbo_cue(int player,int tier){
+    if(player<0||player>3||tier<1||tier>3)return;
+    impl->turbo_requests[size_t(player)].store(tier,std::memory_order_release);
 }
 void Platform::set_virtual_axis(uint32_t id,int axis,int16_t value) {
     for(auto &v:impl->virtual_pads)if(v.first==id){check(SDL_SetJoystickVirtualAxis(v.second,axis,value),"virtual axis");return;}

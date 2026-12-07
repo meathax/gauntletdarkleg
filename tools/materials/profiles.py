@@ -34,19 +34,19 @@ SKIP_WORDS = ("CLOUD", "FOG", "MIST", "MYST", "HAZE", "RAIN", "SMOKE", "PARTICLE
 # tanh compression; slope = normal slope scale; rough = (base, structure gain, valley gain); metal = amount (mask below);
 # emit = ("none"|"hot"|"peak", gain, rt gain); cls = renderer class override; hscale = height range in texture tiles.
 PROFILES = {
-    "stone":   dict(id=1,  dog=(0.8, 2.6), valley=2.6, ridge=0.8, band=2.0, gain=2.2, slope=3.4, rough=(0.80, 0.30, 0.20), metal=0.0, emit=("none", 0, 0), cls="none", hscale=0.035),
-    "brick":   dict(id=2,  dog=(0.8, 3.0), valley=3.4, ridge=0.6, band=1.6, gain=2.4, slope=3.8, rough=(0.84, 0.25, 0.22), metal=0.0, emit=("none", 0, 0), cls="none", hscale=0.045),
-    "tile":    dict(id=3,  dog=(0.7, 2.4), valley=3.0, ridge=0.9, band=1.2, gain=2.2, slope=3.0, rough=(0.62, 0.25, 0.25), metal=0.0, emit=("none", 0, 0), cls="none", hscale=0.025),
-    "wood":    dict(id=4,  dog=(0.7, 3.2), valley=2.0, ridge=1.2, band=2.4, gain=2.0, slope=2.8, rough=(0.74, 0.25, 0.15), metal=0.0, emit=("none", 0, 0), cls="none", hscale=0.03),
+    "stone":   dict(id=1,  dog=(0.8, 2.6), valley=2.6, ridge=0.9, band=2.0, gain=2.2, slope=3.4, rough=(0.78, 0.30, 0.22), metal=0.0, emit=("none", 0, 0), cls="none", hscale=0.035),
+    "brick":   dict(id=2,  dog=(0.8, 3.0), valley=3.4, ridge=0.7, band=1.6, gain=2.4, slope=3.8, rough=(0.82, 0.26, 0.24), metal=0.0, emit=("none", 0, 0), cls="none", hscale=0.045),
+    "tile":    dict(id=3,  dog=(0.7, 2.4), valley=3.0, ridge=0.9, band=1.2, gain=2.2, slope=3.0, rough=(0.50, 0.26, 0.30), metal=0.0, emit=("none", 0, 0), cls="none", hscale=0.025),
+    "wood":    dict(id=4,  dog=(0.7, 3.2), valley=2.0, ridge=1.2, band=2.4, gain=2.0, slope=2.8, rough=(0.70, 0.26, 0.18), metal=0.0, emit=("none", 0, 0), cls="none", hscale=0.03),
     "bark":    dict(id=5,  dog=(0.9, 3.4), valley=3.0, ridge=1.0, band=2.2, gain=2.2, slope=4.2, rough=(0.88, 0.2, 0.15), metal=0.0, emit=("none", 0, 0), cls="none", hscale=0.05),
-    "foliage": dict(id=6,  dog=(0.8, 2.8), valley=1.6, ridge=1.4, band=1.8, gain=1.8, slope=2.2, rough=(0.78, 0.25, 0.1),  metal=0.0, emit=("none", 0, 0), cls="none", hscale=0.02),
+    "foliage": dict(id=6,  dog=(0.8, 2.8), valley=1.6, ridge=1.4, band=1.8, gain=1.8, slope=2.2, rough=(0.76, 0.25, 0.1),  metal=0.0, emit=("none", 0, 0), cls="none", hscale=0.02),
     "soil":    dict(id=7,  dog=(0.9, 3.0), valley=1.8, ridge=1.4, band=2.4, gain=2.0, slope=2.6, rough=(0.92, 0.15, 0.08), metal=0.0, emit=("none", 0, 0), cls="none", hscale=0.03),
     "snow":    dict(id=8,  dog=(1.2, 4.0), valley=1.0, ridge=1.0, band=1.4, gain=1.6, slope=1.5, rough=(0.84, 0.12, 0.06), metal=0.0, emit=("none", 0, 0), cls="none", hscale=0.02),
-    "ice":     dict(id=9,  dog=(1.4, 4.2), valley=1.2, ridge=0.8, band=1.2, gain=1.6, slope=1.4, rough=(0.22, 0.25, 0.1), metal=0.0, emit=("none", 0, 0), cls="none", hscale=0.02),
-    "marble":  dict(id=23, dog=(1.4, 5.0), valley=1.2, ridge=0.4, band=0.5, gain=1.2, slope=0.9, rough=(0.58, 0.12, 0.10), metal=0.0, emit=("none", 0, 0), cls="none", hscale=0.008),
-    "metal":   dict(id=10, dog=(0.7, 2.2), valley=2.4, ridge=1.6, band=1.6, gain=2.2, slope=2.6, rough=(0.40, 0.30, 0.25), metal=0.88, emit=("none", 0, 0), cls="metal", hscale=0.02),
-    "gold":    dict(id=11, dog=(0.7, 2.4), valley=2.0, ridge=1.8, band=1.6, gain=2.2, slope=2.4, rough=(0.30, 0.28, 0.20), metal=0.96, emit=("none", 0, 0), cls="metal", hscale=0.02),
-    "leather": dict(id=12, dog=(0.8, 2.6), valley=1.8, ridge=1.2, band=2.0, gain=1.8, slope=2.2, rough=(0.62, 0.25, 0.15), metal=0.0, emit=("none", 0, 0), cls="none", hscale=0.02),
+    "ice":     dict(id=9,  dog=(1.4, 4.2), valley=1.2, ridge=0.8, band=1.2, gain=1.6, slope=1.4, rough=(0.18, 0.24, 0.18), metal=0.0, emit=("none", 0, 0), cls="none", hscale=0.02),
+    "marble":  dict(id=23, dog=(1.4, 5.0), valley=1.2, ridge=0.4, band=0.5, gain=1.2, slope=0.9, rough=(0.36, 0.14, 0.14), metal=0.0, emit=("none", 0, 0), cls="none", hscale=0.008),
+    "metal":   dict(id=10, dog=(0.7, 2.2), valley=2.4, ridge=1.6, band=1.6, gain=2.2, slope=2.6, rough=(0.34, 0.30, 0.28), metal=0.90, emit=("none", 0, 0), cls="metal", hscale=0.02),
+    "gold":    dict(id=11, dog=(0.7, 2.4), valley=2.0, ridge=1.8, band=1.6, gain=2.2, slope=2.4, rough=(0.24, 0.26, 0.22), metal=0.96, emit=("none", 0, 0), cls="metal", hscale=0.02),
+    "leather": dict(id=12, dog=(0.8, 2.6), valley=1.8, ridge=1.2, band=2.0, gain=1.8, slope=2.2, rough=(0.50, 0.24, 0.18), metal=0.0, emit=("none", 0, 0), cls="none", hscale=0.02),
     "cloth":   dict(id=13, dog=(0.7, 2.0), valley=1.2, ridge=1.0, band=1.6, gain=1.6, slope=1.8, rough=(0.92, 0.15, 0.05), metal=0.0, emit=("none", 0, 0), cls="none", hscale=0.015),
     "char":    dict(id=14, dog=(0.8, 2.6), valley=1.8, ridge=1.2, band=1.8, gain=1.8, slope=2.0, rough=(0.66, 0.25, 0.15), metal=0.0, emit=("none", 0, 0), cls="none", hscale=0.02),
     "skin":    dict(id=15, dog=(1.0, 3.0), valley=1.0, ridge=0.8, band=1.2, gain=1.4, slope=1.4, rough=(0.56, 0.2, 0.1),  metal=0.0, emit=("none", 0, 0), cls="none", hscale=0.012),
@@ -93,7 +93,8 @@ def features(rgba):
     gy = np.abs(np.roll(lum, -1, 0) - np.roll(lum, 1, 0)).mean()
     warm = (r > g * 1.1) & (g > b * 0.9) & (peak > 0.6) & (sat > 0.45)
     hue = np.degrees(np.arctan2(np.sqrt(3.0) * (g - b), 2.0 * r - g - b)) % 360.0
-    hot = (sat > 0.74) & (peak > 0.82) & (hue < 46.0)
+    # Require incandescent orange/yellow cores (not dark red rock walls like mount-b5)
+    hot = (sat > 0.74) & (peak > 0.84) & (lum > 0.42) & (hue >= 10.0) & (hue < 48.0)
     goldish = (sat > 0.55) & (peak > 0.62) & (hue >= 40.0) & (hue < 64.0)
     brown = (sat > 0.28) & (peak < 0.74) & (hue >= 8.0) & (hue < 44.0)
     return dict(
@@ -164,8 +165,11 @@ def derive(rgba, profile):
     l1 = _blur_wrap(lum, p["dog"][0] + 0.35)       # a little wider than the texel noise of the 16-bit art
     l2 = _blur_wrap(lum, p["dog"][1])
     band = l1 - l2                                      # structure; the broad painted light (low frequencies) is gone
-    valley = np.clip(_morph(_morph(l1, 2, "max"), 2, "min") - l1, 0, 1)      # thin dark crevices (closing minus image)
-    ridge = np.clip(l1 - _morph(_morph(l1, 2, "min"), 2, "max"), 0, 1)       # thin bright ridges (image minus opening)
+    # Multi-scale crevices & ridges: fine (r=1) captures grain/micro-cracks, medium (r=2) captures mortar/seams
+    valley_f = np.clip(_morph(_morph(l1, 1, "max"), 1, "min") - l1, 0, 1)
+    ridge_f = np.clip(l1 - _morph(_morph(l1, 1, "min"), 1, "max"), 0, 1)
+    valley = 0.65 * np.clip(_morph(_morph(l1, 2, "max"), 2, "min") - l1, 0, 1) + 0.35 * valley_f
+    ridge = 0.65 * np.clip(l1 - _morph(_morph(l1, 2, "min"), 2, "max"), 0, 1) + 0.35 * ridge_f
     raw = p["band"] * band + p["ridge"] * ridge - p["valley"] * valley
     height = 0.5 + 0.5 * np.tanh(raw * p["gain"] * 4.0)
     emis_kind, emis_gain, rt_gain = p["emit"]
@@ -192,7 +196,8 @@ def derive(rgba, profile):
     local = np.clip(np.abs(lum - l2) * 4.0, 0, 1)
     rough = np.clip(rb + rs * (local - 0.25) + rv * valley * 4.0, 0.06, 1.0)
     if profile in ("metal", "gold"):
-        rough = np.clip(rough + 0.25 * (1.0 - smoothstep(0.15, 0.6, l1)), 0.12, 1.0)      # dark worn metal is duller
+        # dark worn metal is duller; raised edges/ridges are burnished smoother
+        rough = np.clip(rough + 0.25 * (1.0 - smoothstep(0.15, 0.6, l1)) - 0.14 * np.clip(ridge * 5.0, 0, 1), 0.10, 1.0)
     metal = np.zeros_like(lum)
     if p["metal"] > 0:
         shine = smoothstep(0.12, 0.45, l1) * (1.0 - 0.8 * np.clip(valley * 6.0, 0, 1))

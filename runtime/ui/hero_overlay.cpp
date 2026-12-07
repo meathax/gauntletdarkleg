@@ -1,4 +1,5 @@
 #include "ui/hero_overlay.h"
+#include "move_file_retry.h"
 #include "hero_roster.h"
 #include "code_char_art.h"
 #include "menu_theme.h"
@@ -279,10 +280,23 @@ void write_sidecar(const std::string &key, int gold, int player) {
     std::error_code ec;
     std::filesystem::create_directories(std::filesystem::u8path(folder), ec);
     const auto path = std::filesystem::u8path(folder) / (key + ".txt");
-    std::ofstream f(path, std::ios::trunc);
-    f << "# Gauntlet Dark Legacy PC port: values the host read from the game's saved hero (display only)\n";
-    if (gold >= 0) f << "gold=" << gold << "\n";
-    if (player >= 0) f << "player=" << player << "\n";
+    // Written beside the sidecar and moved over it, so a failed or interrupted write never leaves a truncated file.
+    const auto tmp = std::filesystem::u8path(folder) / (key + ".txt.tmp");
+    {
+        std::ofstream f(tmp, std::ios::trunc);
+        f << "# Gauntlet Dark Legacy PC port: values the host read from the game's saved hero (display only)\n";
+        if (gold >= 0) f << "gold=" << gold << "\n";
+        if (player >= 0) f << "player=" << player << "\n";
+        f.flush();
+        if (!f) { std::filesystem::remove(tmp, ec); return; }
+    }
+#ifdef _WIN32
+    if (!gdl::move_file_retrying(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+        std::filesystem::remove(tmp, ec);
+#else
+    std::filesystem::rename(tmp, path, ec);
+    if (ec) std::filesystem::remove(tmp, ec);
+#endif
 }
 void read_sidecar(const std::string &key) {
     auto &s = svc();
@@ -504,8 +518,7 @@ bool title_process_event(const SDL_Event &e) {
     case SDL_EVENT_MOUSE_BUTTON_DOWN: {
         t.pad_last = false;
         if (t.details) {
-            if (!inside(t.details_rect, e.button.x, e.button.y) || e.button.button == SDL_BUTTON_RIGHT) t.details = false;
-            else t.details = false; // a click on the details closes them too
+            t.details = false; // any click closes the details, on them or outside
             return true;
         }
         for (size_t i = 0; i < t.rects.size(); ++i)

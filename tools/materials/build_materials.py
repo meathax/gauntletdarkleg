@@ -16,7 +16,6 @@ The pack never replaces or edits the game's textures; at run time a texture with
 """
 import argparse
 import collections
-import hashlib
 import json
 import os
 import sys

@@ -24,8 +24,8 @@
 //   PSContactSS is the screen-space version for frames without ray tracing (depth buffer only).
 
 #define RSV "RootFlags(CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED), CBV(b0), SRV(t0), SRV(t1), SRV(t2), SRV(t3), " \
-            "StaticSampler(s0, filter=FILTER_MIN_MAG_MIP_LINEAR, addressU=TEXTURE_ADDRESS_WRAP, addressV=TEXTURE_ADDRESS_WRAP), " \
-            "StaticSampler(s1, filter=FILTER_MIN_MAG_MIP_LINEAR, addressU=TEXTURE_ADDRESS_CLAMP, addressV=TEXTURE_ADDRESS_CLAMP)"
+            "StaticSampler(s0, filter=FILTER_MIN_MAG_MIP_LINEAR, addressU=TEXTURE_ADDRESS_WRAP, addressV=TEXTURE_ADDRESS_WRAP, addressW=TEXTURE_ADDRESS_WRAP), " \
+            "StaticSampler(s1, filter=FILTER_MIN_MAG_MIP_LINEAR, addressU=TEXTURE_ADDRESS_CLAMP, addressV=TEXTURE_ADDRESS_CLAMP, addressW=TEXTURE_ADDRESS_CLAMP)"
 #define RSS "RootFlags(CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED), CBV(b0)"
 
 cbuffer VolFrame : register(b0) {
@@ -55,6 +55,8 @@ cbuffer VolFrame : register(b0) {
     uint4 u1;            // contact raw, contact history (previous), contact history (this frame), material SRV
     float4 fogt[16];     // authored fog table, 64 entries 0..255
     float4 light_data[72];   // 24 lights: position / range, direction / kind, colour / intensity
+    float4 gr_dir;       // sun/moon god rays: view-space unit direction toward light, w = level (0 off, 1 standard, 2 high)
+    float4 gr_col;       // sun/moon god rays: rgb = shaft colour * strength, w = anisotropy g
 };
 
 RaytracingAccelerationStructure scene : register(t0);
@@ -77,6 +79,8 @@ SamplerState s_wrap : register(s0);
 SamplerState s_clamp : register(s1);
 
 static const float PI = 3.14159265;
+static const uint kVolSrvOff = 24u;           // SRV descriptor = UAV descriptor + kVolSrvOff (rt_volume.h)
+static const float3 kVolInvMax = float3(1.0 / 200.0, 1.0 / 120.0, 1.0 / 64.0);   // 1 / (kMaxGridX, kMaxGridY, kMaxSlices)
 
 // ---------------------------------------------------------------- helpers
 uint hash(uint x) { x ^= x >> 16; x *= 0x7feb352d; x ^= x >> 15; x *= 0x846ca68b; x ^= x >> 16; return x; }
@@ -97,10 +101,14 @@ void basis(float3 n, out float3 t, out float3 b) {
     t = float3(1.0 + s * n.x * n.x * a, s * c, -s * n.x);
     b = float3(c, s + n.y * n.y * a, -n.y);
 }
-float3 cosine_dir(float3 n, float u1, float u2) {
+float3 cosine_dir_basis(float3 t, float3 b, float3 n, float u1, float u2) {
     float r = sqrt(u1), phi = 2.0 * PI * u2;
+    float sp, cp; sincos(phi, sp, cp);
+    return t * (r * cp) + b * (r * sp) + n * sqrt(max(0.0, 1.0 - u1));
+}
+float3 cosine_dir(float3 n, float u1, float u2) {
     float3 t, b; basis(n, t, b);
-    return normalize(t * (r * cos(phi)) + b * (r * sin(phi)) + n * sqrt(max(0.0, 1.0 - u1)));
+    return cosine_dir_basis(t, b, n, u1, u2);
 }
 
 // view position of a (continuous) target pixel position at view depth z; the unjittered projection
@@ -225,7 +233,7 @@ float density_at(float3 pw, float z0, float z1) {
 void CSVolInject(uint3 id : SV_DispatchThreadID) {
     const uint W = (uint)grid.x, H = (uint)grid.y, D = (uint)vol.y;
     if (id.x >= W || id.y >= H || id.z >= D) return;
-    RWTexture3D<float4> hist_prev = ResourceDescriptorHeap[u0.x];
+    Texture3D<float4> hist_prev = ResourceDescriptorHeap[u0.x + kVolSrvOff];
     RWTexture3D<float4> hist_cur = ResourceDescriptorHeap[u0.y];
     const float frame = screen.w;
     // low-discrepancy jitter inside the froxel (R3 sequence), scrambled per cell
@@ -241,59 +249,79 @@ void CSVolInject(uint3 id : SV_DispatchThreadID) {
     float3 ray = normalize(p);
     float sigma = density_at(pw, z0, z1);
 
-    // lights: importance-sampled shadow rays
-    float3 cand_c[25];
-    float cand_w[25];
-    float3 cand_dir[25];
-    float cand_reach[25];
+    // lights: zero-array single-pass weighted reservoir sampling (1 or 2 rays, eliminates 800 B/thread local arrays)
+    const uint rays = clamp((uint)misc.z, 1u, 2u);
+    uint seed = hash(cell ^ ((uint)frame * 2654435761u));
+    float3 sel_c0 = 0.0, sel_d0 = light_dir.xyz; float sel_w0 = 0.0, sel_r0 = key.w; bool sel_k0 = true;
+    float3 sel_c1 = 0.0, sel_d1 = light_dir.xyz; float sel_w1 = 0.0, sel_r1 = key.w; bool sel_k1 = true;
     float wsum = 0.0;
-    uint n = 0;
     {
-        // the key light: phase from the view direction
         float3 c = key.rgb * henyey(dot(ray, light_dir.xyz), tune.z);
-        cand_c[n] = c; cand_w[n] = lum(c); cand_dir[n] = light_dir.xyz; cand_reach[n] = key.w;
-        wsum += cand_w[n]; ++n;
+        float w = lum(c);
+        if (w > 1e-6) {
+            wsum = w;
+            sel_c0 = c; sel_w0 = w; sel_d0 = light_dir.xyz; sel_r0 = key.w; sel_k0 = true;
+            sel_c1 = c; sel_w1 = w; sel_d1 = light_dir.xyz; sel_r1 = key.w; sel_k1 = true;
+        }
     }
     const uint nl = min((uint)misc.x, 24u);
+    const float max_range = ext.x * 0.28;
+    const float def_range = max(up_dir.w, 1.0) * 12.0;
     for (uint i = 0; i < nl; ++i) {
         float4 pr = light_data[i * 3];
         float4 dk = light_data[i * 3 + 1];
         float4 ci = light_data[i * 3 + 2];
         if (dk.w > 0.5 || ci.w <= 0.0) continue;
         float3 delta = pr.xyz - p;
-        float dist = length(delta);
-        // the haze round an emitter is tighter than its surface light, and never wider than a share of the scene: the game's own
-        // lights have ranges of the whole room and would otherwise veil it
-        float range = min((pr.w > 0.0 ? pr.w : max(up_dir.w, 1.0) * 12.0) * 0.8, ext.x * 0.28);
-        if (dist <= 1e-3 || dist >= range) continue;
-        float3 l = delta / dist;
+        float range = min((pr.w > 0.0 ? pr.w : def_range) * 0.8, max_range);
+        float d2 = dot(delta, delta);
+        if (d2 <= 1e-6 || d2 >= range * range) continue;
+        float inv_d = rsqrt(d2);
+        float dist = d2 * inv_d;
+        float3 l = delta * inv_d;
         float fall = saturate(1.0 - dist / range);
-        fall = fall * fall * fall;                       // a halo round the emitter, not a veil over the room
-        float3 c = ci.rgb * ci.w * fall * henyey(dot(ray, l), tune.z);
-        float reach = max(dist - min(range * 0.25, dist * 0.6), 1e-3);     // stop at the emitter
-        cand_c[n] = c; cand_w[n] = lum(c); cand_dir[n] = l; cand_reach[n] = reach;
-        wsum += cand_w[n]; ++n;
+        fall = fall * fall * fall;
+        float3 c = ci.rgb * (ci.w * fall * henyey(dot(ray, l), tune.z));
+        float w = lum(c);
+        if (w <= 1e-6) continue;
+        wsum += w;
+        float reach = max(dist - min(range * 0.25, dist * 0.6), 1e-3);
+        if (rnd(seed) * wsum < w) { sel_c0 = c; sel_w0 = w; sel_d0 = l; sel_r0 = reach; sel_k0 = false; }
+        if (rays > 1u && rnd(seed) * wsum < w) { sel_c1 = c; sel_w1 = w; sel_d1 = l; sel_r1 = reach; sel_k1 = false; }
     }
     float3 scatter = 0.0;
     if (wsum > 1e-5 && sigma > 0.0) {
-        uint seed = hash(cell ^ ((uint)frame * 2654435761u));
-        const uint rays = (uint)misc.z;
-        for (uint r = 0; r < rays; ++r) {
-            // stratified pick over the candidate weights
-            float u = (r + rnd(seed)) / rays * wsum;
-            uint pick = 0;
-            float acc = 0.0;
-            for (uint k = 0; k < n; ++k) { acc += cand_w[k]; if (u <= acc) { pick = k; break; } pick = k; }
-            if (cand_w[pick] <= 1e-6) continue;
-            float3 d = cand_dir[pick];
-            float3 o = p;
-            if (pick == 0) {         // key light: a small cone
+        const float inv_rays = 1.0 / (float)rays;
+        [loop] for (uint r = 0; r < rays; ++r) {
+            float3 sc = r == 0u ? sel_c0 : sel_c1;
+            float sw = r == 0u ? sel_w0 : sel_w1;
+            float3 d = r == 0u ? sel_d0 : sel_d1;
+            float sr = r == 0u ? sel_r0 : sel_r1;
+            bool is_key = r == 0u ? sel_k0 : sel_k1;
+            if (sw <= 1e-6) continue;
+            if (is_key) {
                 float3 t, b; basis(d, t, b);
                 float a = 2.0 * PI * rnd(seed), rr = sqrt(rnd(seed)) * light_dir.w;
-                d = normalize(d + (t * cos(a) + b * sin(a)) * rr);
+                float sa, ca; sincos(a, sa, ca);
+                d = normalize(d + (t * ca + b * sa) * rr);
             }
-            float vis = trace_visibility(o, d, cand_reach[pick], 0xFF);
-            scatter += cand_c[pick] * (wsum / cand_w[pick]) * vis / rays;
+            float vis = trace_visibility(p, d, sr, 0xFF);
+            scatter += sc * ((wsum / sw) * vis * inv_rays);
+        }
+    }
+    if (gr_dir.w > 0.5) {
+        float3 gd = gr_dir.xyz;
+        float3 gt, gb; basis(gd, gt, gb);
+        float ga = 2.0 * PI * rnd(seed), gr = sqrt(rnd(seed)) * 0.035;
+        float sga, cga; sincos(ga, sga, cga);
+        gd = normalize(gd + (gt * cga + gb * sga) * gr);
+        float gvis = trace_visibility(p, gd, key.w, 0xFF);
+        if (gvis > 0.01) {
+            float alt = bank.x > 0.0 ? smoothstep(-1.0, 3.5, pw.y - bank.z) : 1.0;
+            float phase = lerp(henyey(dot(ray, gr_dir.xyz), gr_col.w), 0.45, 0.28);
+            float dust = 0.55 + 0.75 * vnoise(pw * (7.0 / max(ext.x, 10.0)) + float3(bank.w * 0.04, -bank.w * 0.02, bank.w * 0.03));
+            float shaft_sigma = max(sigma, 0.35 / max(ext.x, 10.0));
+            scatter += gr_col.rgb * (phase * gvis * alt * dust * (shaft_sigma / max(sigma, 1e-4)));
         }
     }
     // in-scattered radiance per unit length and extinction
@@ -309,15 +337,8 @@ void CSVolInject(uint3 id : SV_DispatchThreadID) {
             float kp = vol.y * log(pp.z / vol.z) / log(vol.w / vol.z);
             float3 g = float3(uvp * grid.xy - 0.5, kp - 0.5);
             if (all(g > -0.5) && g.x < grid.x - 0.5 && g.y < grid.y - 0.5 && g.z < vol.y - 0.5) {
-                int3 b = (int3)floor(g);
-                float3 f = g - b;
-                float4 h = 0.0;
-                [unroll] for (int c = 0; c < 8; ++c) {
-                    int3 o = int3(c & 1, (c >> 1) & 1, (c >> 2) & 1);
-                    float w = (o.x ? f.x : 1.0 - f.x) * (o.y ? f.y : 1.0 - f.y) * (o.z ? f.z : 1.0 - f.z);
-                    int3 q = clamp(b + o, int3(0, 0, 0), int3((int)W - 1, (int)H - 1, (int)D - 1));
-                    h += hist_prev[uint3(q)] * w;
-                }
+                const float3 sc = clamp(g, 0.0, float3((float)(W - 1u), (float)(H - 1u), (float)(D - 1u))) + 0.5;
+                float4 h = hist_prev.SampleLevel(s_clamp, sc * kVolInvMax, 0);
                 // blend: ~12 frames of history, faster where the new sample differs a lot (a moving light)
                 float dl = abs(lum(now.rgb) - lum(h.rgb)) / (lum(now.rgb) + lum(h.rgb) + 0.01);
                 float alpha = clamp(0.08 + 0.5 * saturate(dl * 1.5 - 0.3), 0.08, 0.6);
@@ -335,7 +356,7 @@ void CSVolInject(uint3 id : SV_DispatchThreadID) {
 void CSVolIntegrate(uint3 id : SV_DispatchThreadID) {
     const uint W = (uint)grid.x, H = (uint)grid.y, D = (uint)vol.y;
     if (id.x >= W || id.y >= H) return;
-    RWTexture3D<float4> hist_cur = ResourceDescriptorHeap[u0.y];
+    Texture3D<float4> hist_cur = ResourceDescriptorHeap[u0.y + kVolSrvOff];
     RWTexture3D<float4> integ = ResourceDescriptorHeap[u0.z];
     RWTexture2D<float> coldepth = ResourceDescriptorHeap[u0.w];
     float2 uvc = (float2(id.xy) + 0.5) * grid.zw;
@@ -345,7 +366,7 @@ void CSVolIntegrate(uint3 id : SV_DispatchThreadID) {
     float3 acc = 0.0;
     float T = 1.0;
     for (uint k = 0; k < D; ++k) {
-        float4 h = hist_cur[uint3(id.xy, k)];
+        float4 h = hist_cur.Load(int4(id.xy, k, 0));
         float len = (slice_z(k + 1.0) - slice_z(k)) * rl;
         float sigma = max(h.a, 0.0);
         float Tk = exp(-sigma * len);
@@ -369,8 +390,8 @@ void CSVolIntegrate(uint3 id : SV_DispatchThreadID) {
 
 // integrated volume at a view depth zq for a pixel: (scattered light, transmittance)
 float4 volume_lookup(float2 pix, float zq) {
-    RWTexture3D<float4> integ = ResourceDescriptorHeap[u0.z];
-    RWTexture2D<float> coldepth = ResourceDescriptorHeap[u0.w];
+    Texture3D<float4> integ = ResourceDescriptorHeap[u0.z + kVolSrvOff];
+    Texture2D<float> coldepth = ResourceDescriptorHeap[u0.w + kVolSrvOff];
     const int W = (int)grid.x, H = (int)grid.y, D = (int)vol.y;
     zq = clamp(zq, vol.z, vol.w);
     float t = vol.y * log2(zq / vol.z) / log2(vol.w / vol.z);        // node coordinate, 0 = the camera
@@ -382,37 +403,40 @@ float4 volume_lookup(float2 pix, float zq) {
     float4 acc = 0.0;
     float wsum = 0.0;
     const float inv_zq = 1.0 / max(zq, 1e-3);
+    const float tz = min(t - 0.5, (float)D - 0.5) * kVolInvMax.z;
     [unroll] for (int c = 0; c < 4; ++c) {
         int2 o = int2(c & 1, c >> 1);
         float w = (o.x ? f.x : 1.0 - f.x) * (o.y ? f.y : 1.0 - f.y);
         int2 q = clamp(b + o, int2(0, 0), int2(W - 1, H - 1));
         // columns whose footprint holds something nearer than this pixel count less: exp(-8*max(log(zq/cd),0)) == min(cd/zq, 1)^8
-        float r = saturate(max(coldepth[q], 1e-3) * inv_zq);
+        float r = saturate(max(coldepth.Load(int3(q, 0)), 1e-3) * inv_zq);
         r *= r; r *= r; r *= r;
         w *= max(r, 0.02);
-        float4 v0 = m0 == 0 ? float4(0, 0, 0, 1) : integ[uint3(q, m0 - 1)];
-        float4 v1 = integ[uint3(q, m0)];
-        acc += lerp(v0, v1, fz) * w;
+        float4 v = m0 == 0 ? lerp(float4(0, 0, 0, 1), integ.Load(int4(q, 0, 0)), fz)
+                           : integ.SampleLevel(s_clamp, float3((float2(q) + 0.5) * kVolInvMax.xy, tz), 0);
+        acc += v * w;
         wsum += w;
     }
     return acc / max(wsum, 1e-4);
 }
 
-// ---------------------------------------------------------------- contact: raw
+// ---------------------------------------------------------------- contact: raw (R16G16_UNORM: x = 0 invalid else (1 + vis*65534)/65535, y = ao)
 [RootSignature(RSV)]
 [numthreads(8, 8, 1)]
 void CSContactRaw(uint3 id : SV_DispatchThreadID) {
     int2 px = int2(id.xy) + int2(window.xy);
     if (px.x >= (int)window.z || px.y >= (int)window.w) return;
-    RWTexture2D<float4> raw = ResourceDescriptorHeap[u1.x];
+    RWTexture2D<float2> raw = ResourceDescriptorHeap[u1.x];
     Texture2D<float> dep = ResourceDescriptorHeap[srv0.x];
     Texture2D<float4> gb = ResourceDescriptorHeap[srv0.y];
     Texture2D<float4> mat = ResourceDescriptorHeap[u1.w];
     float d = dep.Load(int3(px, 0));
+    if (d <= 0.0) { raw[px] = float2(0.0, 0.0); return; }
     float4 g = gb.Load(int3(px, 0));
     uint cls = (uint)floor(g.z * 0.25 + 1e-3);
+    if (cls == 0) { raw[px] = float2(0.0, 0.0); return; }
     uint material = (uint)round(mat.Load(int3(px, 0)).x * 255.0);
-    if (d <= 0.0 || cls == 0 || material == 7u || material == 8u) { raw[px] = float4(1, 1, 0, 0); return; }
+    if (material == 7u || material == 8u) { raw[px] = float2(0.0, 0.0); return; }
     float3 n = oct_decode(g.xy);
     float3 p = view_pos(px, d);
     const float scale = max(up_dir.w, 1.0);
@@ -423,43 +447,81 @@ void CSContactRaw(uint3 id : SV_DispatchThreadID) {
     // low-poly mesh of an object never occludes its own drawn skin
     const uint mask = cls == 1 ? 2u : 1u;
     float vis = 1.0;
-    if (contact.x > 0.5) {
+    if (contact.x > 0.5 && dot(n, light_dir.xyz) > -0.15) {
         float3 t, b; basis(light_dir.xyz, t, b);
         float a = 2.0 * PI * n0, rr = sqrt(rnd(seed)) * light_dir.w * 2.0;
-        float3 dl = normalize(light_dir.xyz + (t * cos(a) + b * sin(a)) * rr);
-        vis = dot(n, light_dir.xyz) > -0.15 ? trace_visibility(o, dl, contact.y, mask) : 1.0;
+        float sa, ca; sincos(a, sa, ca);
+        float3 dl = normalize(light_dir.xyz + (t * ca + b * sa) * rr);
+        vis = trace_visibility(o, dl, contact.y, mask);
     }
     float ao = 1.0;
     {
         uint rays = contact.x > 1.5 ? 2u : 1u;
+        float3 nt, nb; basis(n, nt, nb);
+        const float inv_rays = 1.0 / (float)rays;
+        const float inv_cz = 1.0 / contact.z;
         float acc = 0.0;
         for (uint k = 0; k < rays; ++k) {
-            float3 dr = cosine_dir(n, frac(n0 + (k + 0.5) / rays), rnd(seed));
+            float3 dr = cosine_dir_basis(nt, nb, n, frac(n0 + (k + 0.5) * inv_rays), rnd(seed));
             float h = trace_distance(o, dr, contact.z, mask);
-            float x = saturate(h / contact.z);
+            float x = saturate(h * inv_cz);
             acc += x * (2.0 - x);                    // quadratic: nearby hits darken, grazing ones barely
         }
-        ao = acc / rays;
+        ao = acc * inv_rays;
     }
-    raw[px] = float4(vis, ao, p.z, 1.0);
+    raw[px] = float2((1.0 + saturate(vis) * 65534.0) / 65535.0, saturate(ao));
 }
 
 // ---------------------------------------------------------------- contact: temporal accumulation
+// Compact 32-bit contact history (R32_UINT): 8-bit vis, 8-bit ao, 4-bit len (0 = invalid, 1..14), 12-bit log2 depth
+// (0.34% relative precision vs 4-5% edge threshold). Halves VRAM bandwidth in CSContactTemporal and 9-tap PSApply.
+uint pack_ct(float2 va, float z, float len) {
+    const uint lv = min((uint)round(max(len, 0.0)), 15u);
+    if (lv == 0u) return 0u;
+    const uint vx = (uint)round(saturate(va.x) * 255.0);
+    const uint vy = (uint)round(saturate(va.y) * 255.0);
+    const float lz = clamp((log2(clamp(z, 0.0625, 65536.0)) + 4.0) * (4095.0 / 20.0), 0.0, 4095.0);
+    return vx | (vy << 8) | (lv << 16) | ((uint)round(lz) << 20);
+}
+float4 unpack_ct(uint p) {
+    const uint lv = (p >> 16) & 15u;
+    if (lv == 0u) return float4(1.0, 1.0, 0.0, 0.0);
+    return float4(float(p & 255u) * (1.0 / 255.0),
+                  float((p >> 8) & 255u) * (1.0 / 255.0),
+                  exp2(float(p >> 20) * (20.0 / 4095.0) - 4.0),
+                  (float)lv);
+}
+
+groupshared float2 ct_raw[100];    // 10x10 tile of raw contact (encoded valid/vis, ao)
 [RootSignature(RSV)]
 [numthreads(8, 8, 1)]
-void CSContactTemporal(uint3 id : SV_DispatchThreadID) {
-    int2 px = int2(id.xy) + int2(window.xy);
-    if (px.x >= (int)window.z || px.y >= (int)window.w) return;
-    RWTexture2D<float4> raw = ResourceDescriptorHeap[u1.x];
-    RWTexture2D<float4> hp = ResourceDescriptorHeap[u1.y];
-    RWTexture2D<float4> hc = ResourceDescriptorHeap[u1.z];
+void CSContactTemporal(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
+    const int2 win_min = int2(window.xy), win_max = int2(window.zw);
+    const int2 grp_origin = win_min + int2(gid.xy) * 8;
+    const int2 px = grp_origin + int2(gtid.xy);
+    Texture2D<float2> raw = ResourceDescriptorHeap[u1.x + kVolSrvOff];
+    Texture2D<uint> hp = ResourceDescriptorHeap[u1.y + kVolSrvOff];
+    RWTexture2D<uint> hc = ResourceDescriptorHeap[u1.z];
+    Texture2D<float> dep = ResourceDescriptorHeap[srv0.x];
     Texture2D<float2> mvt = ResourceDescriptorHeap[srv0.w];
-    float4 cur = raw[px];
-    if (cur.w < 0.5) { hc[px] = float4(1, 1, 0, 0); return; }
-    float2 mn = cur.xy, mx = cur.xy;
+    const uint tid = gtid.y * 8u + gtid.x;
+    for (uint e = tid; e < 100u; e += 64u) {
+        const int2 q = clamp(grp_origin + int2(int(e % 10u) - 1, int(e / 10u) - 1), win_min, win_max - 1);
+        ct_raw[e] = raw.Load(int3(q, 0));
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (px.x >= win_max.x || px.y >= win_max.y) return;
+    const float2 raw_cur = ct_raw[(gtid.y + 1u) * 10u + (gtid.x + 1u)];
+    if (raw_cur.x <= 0.0) { hc[px] = 0u; return; }
+    const float2 cur_va = float2(saturate((raw_cur.x * 65535.0 - 1.0) / 65534.0), raw_cur.y);
+    const float cur_z = screen.z / max(dep.Load(int3(px, 0)), 1e-7);
+    float2 mn = cur_va, mx = cur_va;
     [unroll] for (int y = -1; y <= 1; ++y) [unroll] for (int x = -1; x <= 1; ++x) {
-        float4 v = raw[clamp(px + int2(x, y), int2(window.xy), int2(window.zw) - 1)];
-        if (v.w > 0.5) { mn = min(mn, v.xy); mx = max(mx, v.xy); }
+        float2 v = ct_raw[(int(gtid.y) + 1 + y) * 10 + (int(gtid.x) + 1 + x)];
+        if (v.x > 0.0) {
+            float2 va = float2(saturate((v.x * 65535.0 - 1.0) / 65534.0), v.y);
+            mn = min(mn, va); mx = max(mx, va);
+        }
     }
     float4 acc = 0.0;
     float wsum = 0.0;
@@ -469,23 +531,27 @@ void CSContactTemporal(uint3 id : SV_DispatchThreadID) {
         float2 f = prevp - b;
         float bw[4] = {(1 - f.x) * (1 - f.y), f.x * (1 - f.y), (1 - f.x) * f.y, f.x * f.y};
         int2 offs[4] = {int2(0, 0), int2(1, 0), int2(0, 1), int2(1, 1)};
+        const float inv_z = 1.0 / max(cur_z, 1e-3);
         [unroll] for (int k = 0; k < 4; ++k) {
+            if (bw[k] < 1e-4) continue;
             int2 q = b + offs[k];
-            if (any(q < int2(window.xy)) || any(q >= int2(window.zw))) continue;
-            float4 h = hp[q];
-            if (h.w < 0.5) continue;
-            if (abs(h.z - cur.z) / max(cur.z, 1e-3) > 0.05) continue;
+            if (any(q < win_min) || any(q >= win_max)) continue;
+            const uint hraw = hp.Load(int3(q, 0));
+            if (hraw == 0u) continue;
+            const float4 h = unpack_ct(hraw);
+            if (abs(h.z - cur_z) * inv_z > 0.05) continue;
             acc += h * bw[k]; wsum += bw[k];
         }
     }
-    float4 outv = float4(cur.xy, cur.z, 1.0);
+    float2 out_va = cur_va;
+    float out_len = 1.0;
     if (wsum > 0.05) {
         acc /= wsum;
-        float len = min(acc.w + 1.0, 14.0);
+        out_len = min(acc.w + 1.0, 14.0);
         float2 hs = clamp(acc.xy, mn - 0.12, mx + 0.12);
-        outv = float4(lerp(hs, cur.xy, 1.0 / len), cur.z, len);
+        out_va = lerp(hs, cur_va, 1.0 / out_len);
     }
-    hc[px] = outv;
+    hc[px] = pack_ct(out_va, cur_z, out_len);
 }
 
 // ---------------------------------------------------------------- apply (dual-source blend: dst * mul + add)
@@ -506,38 +572,42 @@ CompOut PSApply(float4 pos : SV_Position) {
     // ---- contact term
     float cf = 1.0;
     if (contact.x > 0.5 && d > 0.0) {
-        Texture2D<float4> gb = ResourceDescriptorHeap[srv0.y];
-        Texture2D<float4> al = ResourceDescriptorHeap[srv0.z];
-        Texture2D<float4> mat = ResourceDescriptorHeap[u1.w];
-        RWTexture2D<float4> hc = ResourceDescriptorHeap[u1.z];
-        float4 g = gb.Load(int3(px, 0));
-        uint cls = (uint)floor(g.z * 0.25 + 1e-3);
-        float4 m = mat.Load(int3(px, 0));
-        uint material = (uint)round(m.x * 255.0);
-        if (cls != 0 && material != 7u && material != 8u) {
-            float4 c0 = hc[px];
-            float2 sum = 0.0; float wsum = 0.0;
-            if (c0.w < 0.5) c0.z = 1e9;                           // no sample here (outside the traced window): the filter finds none either
+        Texture2D<uint> hc = ResourceDescriptorHeap[u1.z + kVolSrvOff];
+        const uint c0_raw = hc.Load(int3(px, 0));
+        if (c0_raw != 0u) {
+            const float4 c0 = unpack_ct(c0_raw);
+            float2 sum = c0.xy * 2.0; float wsum = 2.0;
             const float inv_dz = -1.44269504 / max(c0.z * 0.025, 0.05);
+            const int2 win_lo = int2(window.xy), win_hi = int2(window.zw);
             [unroll] for (int y = -1; y <= 1; ++y) [unroll] for (int x = -1; x <= 1; ++x) {
+                if (x == 0 && y == 0) continue;
                 int2 q = px + int2(x, y);
-                if (any(q < int2(window.xy)) || any(q >= int2(window.zw))) continue;
-                float4 h = hc[q];
-                if (h.w < 0.5) continue;
-                float w = exp2(abs(h.z - c0.z) * inv_dz) * (x == 0 && y == 0 ? 2.0 : 1.0);
+                if (any(q < win_lo) || any(q >= win_hi)) continue;
+                const uint hraw = hc.Load(int3(q, 0));
+                if (hraw == 0u) continue;
+                const float4 h = unpack_ct(hraw);
+                float w = exp2(abs(h.z - c0.z) * inv_dz);
                 sum += h.xy * w; wsum += w;
             }
-            float2 va = wsum > 1e-4 ? sum / wsum : float2(1, 1);
-            bool world = cls == 1;
-            float s_sh = world ? cstr.x : cstr.y, s_ao = world ? cstr.z : cstr.w;
-            cf = lerp(1.0, va.x, s_sh * contact.w) * lerp(1.0, va.y, s_ao * contact.w);
-            if (!world) cf = max(cf, 0.62);                       // enemy readability: characters never go dark
-            else cf = max(cf, 0.35);
-            float fogvis = al.Load(int3(px, 0)).a;
-            cf = lerp(1.0, cf, fogvis);
-            cf = lerp(cf, 1.0, saturate(m.w));                    // a glowing surface is the light
-            if (dbg == 6) { o.mul = 0; o.add = float4(cf.xxx, 1); return o; }
-            if (dbg == 7) { o.mul = 0; o.add = float4(world ? 1 : 0, cls == 2 ? 1 : 0, cls == 3 ? 1 : 0, 1); return o; }
+            const float2 va = sum / wsum;
+            // Skip G-buffer / material / albedo texture reads on fully unoccluded pixels (~75% of 4K screen) when not in debug view.
+            if (va.x < 0.999 || va.y < 0.999 || dbg == 6 || dbg == 7) {
+                Texture2D<float4> gb = ResourceDescriptorHeap[srv0.y];
+                Texture2D<float4> al = ResourceDescriptorHeap[srv0.z];
+                Texture2D<float4> mat = ResourceDescriptorHeap[u1.w];
+                const float4 g = gb.Load(int3(px, 0));
+                const uint cls = (uint)floor(g.z * 0.25 + 1e-3);
+                const float4 m = mat.Load(int3(px, 0));
+                const bool world = cls == 1;
+                const float s_sh = world ? cstr.x : cstr.y, s_ao = world ? cstr.z : cstr.w;
+                cf = lerp(1.0, va.x, s_sh * contact.w) * lerp(1.0, va.y, s_ao * contact.w);
+                cf = max(cf, world ? 0.35 : 0.62);                    // enemy readability: characters never go dark
+                const float fogvis = al.Load(int3(px, 0)).a;
+                cf = lerp(1.0, cf, fogvis);
+                cf = lerp(cf, 1.0, saturate(m.w));                    // a glowing surface is the light
+                if (dbg == 6) { o.mul = 0; o.add = float4(cf.xxx, 1); return o; }
+                if (dbg == 7) { o.mul = 0; o.add = float4(world ? 1 : 0, cls == 2 ? 1 : 0, cls == 3 ? 1 : 0, 1); return o; }
+            }
         } else if (dbg == 6) { o.mul = 0; o.add = float4(1, 1, 1, 1); return o; }
     }
     mul *= cf;
@@ -592,91 +662,103 @@ CompOut PSContactSS(float4 pos : SV_Position) {
     const float thickness = max(scale * 0.5, p.z * 0.03);
     float n0 = ign(float2(px), 0.0);                       // fixed per pixel: stable in motion
     float3 o3 = p + n * max(p.z * 0.003, scale * 0.015);
-    // Contact shadow towards the key light. The march is the same for every pixel (no per-pixel start offset: a hard hit
-    // behind a jittered start stippled every shadow edge) and steps about 1.5 target pixels at a time, so thin occluders
-    // are not straddled (wider steps hatched the floor beside them); a hit counts by how deep the point lies behind the
-    // surface and less the further along the ray it is, so the edge is a ramp.
+    const int2 win_min = int2(window.xy), win_max = int2(window.zw);
+    // Precompute affine view_pos / project_to factors once per pixel (reused across up to 96 inner-loop taps)
+    const float px_sx = viewp.x * rtsize.x / screen.x, px_sy = -viewp.y * rtsize.y / screen.y;
+    const float px_bx = viewp.z * rtsize.x / screen.x + jit.x, px_by = (screen.y - viewp.w) * rtsize.y / screen.y + jit.y;
+    const float vp_sx = screen.x * rtsize.z / viewp.x, vp_sy = -screen.y * rtsize.w / viewp.y;
+    const float vp_bx = (0.5 - jit.x) * vp_sx - viewp.z / viewp.x;
+    const float vp_by = (screen.y - (0.5 - jit.y) * screen.y * rtsize.w - viewp.w) / viewp.y;
+    // Contact shadow towards the key light.
     float shadow = 1.0;
     if (dot(n, light_dir.xyz) > -0.1) {
-        // the depth is read at whole pixels: on a surface seen at a slant that is up to a pixel's worth of depth off the
-        // ray's own position, which hatched sloped floors with self-shadow; the bias carries that slope
         const float base = max(p.z * 0.004, scale * 0.02);
         const float bias = base + (abs(dx.z) + abs(dy.z)) * 1.25;
-        const float2 ray_a = project_to(o3 + light_dir.xyz * (contact.y * 0.04), viewp), ray_b = project_to(o3 + light_dir.xyz * (contact.y * 0.94), viewp);
+        const float3 sp_a = o3 + light_dir.xyz * (contact.y * 0.04);
+        const float3 sp_b = o3 + light_dir.xyz * (contact.y * 0.94);
+        const float2 ray_a = float2(sp_a.x / max(sp_a.z, 1e-4) * px_sx + px_bx, sp_a.y / max(sp_a.z, 1e-4) * px_sy + px_by);
+        const float2 ray_b = float2(sp_b.x / max(sp_b.z, 1e-4) * px_sx + px_bx, sp_b.y / max(sp_b.z, 1e-4) * px_sy + px_by);
         const uint steps = (uint)clamp(ceil(length(ray_b - ray_a) / 1.5), 6.0, contact.x > 1.5 ? 48.0 : 24.0);
-        float before = 1e9;                              // how far behind the scene the previous point lay (none yet)
-        bool inside = false;                             // the ray went through a surface and has not come out
-        for (uint i = 0; i < steps && shadow > 0.02; ++i) {
-            float t = (i + 0.5) / steps;
-            float3 sp = o3 + light_dir.xyz * (contact.y * t * 0.9 + contact.y * 0.04);
-            float2 sq = project_to(sp, viewp);
-            int2 q = int2(floor(sq + jit.xy));
-            if (any(q < int2(window.xy)) || any(q >= int2(window.zw))) break;
+        const float inv_steps = 1.0 / (float)steps;
+        const float3 dp = light_dir.xyz * (contact.y * 0.9 * inv_steps);
+        float3 sp = sp_a + dp * 0.5;
+        const float ramp_hi = bias + base * 3.0;
+        const float thick_lo = thickness * 0.6;
+        float before = 1e9;
+        bool inside = false;
+        for (uint i = 0; i < steps && shadow > 0.02; ++i, sp += dp) {
+            const float inv_sz = rcp(max(sp.z, 1e-4));
+            const int2 q = int2(floor(float2(sp.x * inv_sz * px_sx + px_bx, sp.y * inv_sz * px_sy + px_by)));
+            if (any(q < win_min) || any(q >= win_max)) break;
             float sd = dep.Load(int3(q, 0));
             if (sd <= 0.0) { before = -1e9; inside = false; continue; }
-            float bz = screen.z / sd;
-            float diff = sp.z - bz;
-            float hit = smoothstep(bias, bias + base * 3.0, diff) * (1.0 - smoothstep(thickness * 0.6, thickness, diff));
-            // a steep face (the side of a wall) takes the ray from in front to deeper than the thickness within one step:
-            // the window above then caught it only on some pixels (streaks with the period of the step); a ray that was in
-            // front one step ago and is behind now went through a surface, and stays inside it until it is in front again
-            // (the step of the crossing itself may lie only just behind: the ramp alone left single lighter pixels)
-            if (diff <= bias) inside = false;
-            else if (before <= bias) inside = true;
-            if (inside) hit = max(hit, smoothstep(bias, bias + base * 3.0, diff));
+            float diff = sp.z - screen.z * rcp(sd);
+            if (diff <= bias) {
+                inside = false; before = diff; continue;
+            }
+            if (before <= bias) inside = true;
+            float hit = smoothstep(bias, ramp_hi, diff);
+            if (!inside) hit *= 1.0 - smoothstep(thick_lo, thickness, diff);
             before = diff;
+            const float t = (i + 0.5) * inv_steps;
             shadow = min(shadow, 1.0 - hit * (1.0 - 0.6 * t * t));
         }
     }
-    // Ambient occlusion from the horizons round the pixel (GTAO, Jimenez et al. 2016): in each slice of the view the highest
-    // surface within the reach on either side bounds the arc of sky a surface facing n still sees; the cosine-weighted arc
-    // is integrated in closed form. Open ground comes out at exactly 1 (the horizons start on the surface's own plane).
+    // Ambient occlusion from the horizons round the pixel (GTAO, Jimenez et al. 2016)
     float occ = 0.0;
+    const float fog_vis = fogc.w > 0.5 ? (1.0 - saturate(fog_f(p.z))) : 1.0;
     const float reach = max(ext.y, 0.5);
-    const float reach_px = min(reach * viewp.x / p.z * rtsize.x / screen.x, rtsize.y * 0.12);
-    if (reach_px > 2.0) {
+    const float reach_px = min(reach * px_sx / p.z, rtsize.y * 0.12);
+    if (reach_px > 2.0 && fog_vis > 0.01) {
         const uint slices = contact.x > 1.5 ? 6u : 3u;
         const uint hsteps = contact.x > 1.5 ? 4u : 3u;
+        const float inv_slices = 1.0 / (float)slices;
+        const float inv_hsteps = 1.0 / (float)hsteps;
+        const float reach2 = reach * reach;
+        const float inv_reach_fade = 1.0 / (reach * 0.6);
         const float3 V = normalize(-p);
         const float n1 = ign(float2(px) + 17.0, 0.0);
         float vis = 0.0;
         for (uint sl = 0; sl < slices; ++sl) {
-            const float phi = (sl + n0) / slices * PI;
-            const float2 om = float2(cos(phi), sin(phi));                    // target pixels (y down)
-            const float3 d3 = float3(om.x, -om.y, 0.0);                     // the same direction in view space (y up)
+            const float phi = (sl + n0) * inv_slices * PI;
+            float2 om; sincos(phi, om.y, om.x);                               // target pixels (y down)
+            const float3 d3 = float3(om.x, -om.y, 0.0);                       // view space (y up)
             const float3 ortho = d3 - V * dot(d3, V);
             const float3 axis = normalize(cross(d3, V));
             const float3 pn = n - axis * dot(n, axis);
             const float pnl = max(length(pn), 1e-4);
             const float cn = saturate(dot(pn, V) / pnl);
             const float na = (dot(ortho, pn) >= 0.0 ? 1.0 : -1.0) * acos(cn);
-            const float low0 = cos(na + 0.5 * PI), low1 = cos(na - 0.5 * PI);
+            const float sn = sin(na);
+            const float low0 = -sn, low1 = sn;                                // cos(na + pi/2) = -sin(na), cos(na - pi/2) = sin(na)
             float hc0 = low0, hc1 = low1;
+            const float sl_jit = frac(n1 + sl * 0.618034);
             for (uint st = 0; st < hsteps; ++st) {
-                float t = (st + frac(n1 + sl * 0.618034)) / hsteps;
-                t = t * t;                                                   // denser near the pixel
+                float t = (st + sl_jit) * inv_hsteps;
+                t = t * t;                                                    // denser near the pixel
                 const float2 off = om * max(reach_px * t, 1.5);
-                for (int side = 0; side < 2; ++side) {
+                [unroll] for (int side = 0; side < 2; ++side) {
                     const int2 q = int2(floor(pos.xy + (side == 0 ? off : -off)));
-                    if (any(q < int2(window.xy)) || any(q >= int2(window.zw))) continue;
+                    if (any(q < win_min) || any(q >= win_max)) continue;
                     const float sd = dep.Load(int3(q, 0));
-                    if (sd <= 0.0) continue;                                 // open sky: no horizon
-                    const float3 dv = view_pos(q, sd) - p;
-                    const float dl = length(dv);
-                    const float w = saturate((reach - dl) / (reach * 0.6));  // fades out towards the reach
-                    const float hc = dot(dv / max(dl, 1e-4), V);
+                    if (sd <= 0.0) continue;                                  // open sky: no horizon
+                    const float qz = screen.z * rcp(sd);
+                    const float3 dv = float3((q.x * vp_sx + vp_bx) * qz, (q.y * vp_sy + vp_by) * qz, qz) - p;
+                    const float d2 = dot(dv, dv);
+                    if (d2 >= reach2) continue;                               // beyond reach: w == 0, skip rsqrt + dot
+                    const float inv_dl = rsqrt(max(d2, 1e-8));
+                    const float w = saturate((reach - d2 * inv_dl) * inv_reach_fade);
+                    const float hc = dot(dv, V) * inv_dl;
                     if (side == 0) hc0 = max(hc0, lerp(low0, hc, w));
                     else hc1 = max(hc1, lerp(low1, hc, w));
                 }
             }
             const float h0 = na + clamp(-acos(clamp(hc1, -1.0, 1.0)) - na, -0.5 * PI, 0.5 * PI);
             const float h1 = na + clamp(acos(clamp(hc0, -1.0, 1.0)) - na, -0.5 * PI, 0.5 * PI);
-            const float sn = sin(na);
             vis += pnl * ((cn + 2.0 * h0 * sn - cos(2.0 * h0 - na)) + (cn + 2.0 * h1 * sn - cos(2.0 * h1 - na))) * 0.25;
         }
-        occ = saturate(1.0 - vis / slices);
-        occ = saturate((occ - 0.04) * 1.6);                 // depth-normal noise floor out, creases kept
-        if (fogc.w > 0.5) occ *= 1.0 - saturate(fog_f(p.z));   // nothing to occlude inside the authored fog
+        occ = saturate(1.0 - vis * inv_slices);
+        occ = saturate((occ - 0.04) * 1.6) * fog_vis;
     }
     float cf = lerp(1.0, shadow, cstr.y * contact.w) * (1.0 - cstr.w * contact.w * occ);
     cf = max(cf, 0.55);

@@ -35,10 +35,81 @@
     // Class maps (scene_char_classify.h): one per (texture, identity prior), built when a character draw first uses the texture
     // and kept until the texture cache is flushed. The map is a small texture of its own, bound to t1 of the draw (character
     // draws have no light map); the draw's flags tell the shader (kCharMapBit). 0 = no map: the shader keeps its texel rules.
+    struct CharWear { float wet = 0.0f, blood = 0.0f, frost = 0.0f, ember = 0.0f; };
+    std::unordered_map<uint32_t, CharWear> character_wear;            // root node -> dynamic wetness, combat blood, frost & ember wear
+    float character_wear_time = -1.0f;
+    uint32_t character_wear_level = ~0u;
+
+    void character_update_wear(const GuestRam& ram, const SceneFrame& f) {
+        if (!character_level) return;
+        const uint32_t cur_lvl = ram.ok(0x8021CBE8u) ? ram.u32(0x8021CBE8u) : 0u;
+        if (cur_lvl != character_wear_level) { character_wear.clear(); character_wear_level = cur_lvl; character_wear_time = -1.0f; }
+        const float now = f.state.game_time;
+        const bool first = character_wear_time < 0.0f || now < character_wear_time;
+        const float dt = first ? 0.0f : std::clamp(now - character_wear_time, 0.0f, 0.25f);
+        character_wear_time = now;
+        const float rain_wet = std::clamp(cur_weather.rain_ripples * 0.85f + cur_weather.wetness_boost * 0.65f, 0.0f, 0.90f);
+        const float snow_frost = cur_weather.kind == weather::Kind::kBlizzard ? std::clamp(cur_weather.snow_drift * 0.35f, 0.0f, 0.32f) : 0.0f;
+        // Decay existing wear smoothly over time
+        if (!first && dt > 0.0f) {
+            for (auto& [node, w] : character_wear) {
+                w.wet = std::max(rain_wet, w.wet - dt * 0.08f);
+                w.blood = std::max(0.0f, w.blood - dt * 0.075f);
+                w.frost = std::max(snow_frost, w.frost - dt * 0.11f);
+                w.ember = std::max(0.0f, w.ember - dt * 0.13f);
+            }
+        }
+        // Seed live roots with realm weather wetness / blizzard rime immediately (including frame-1 snapshots)
+        for (const auto& [root, fl] : character_roots) {
+            CharWear& w = character_wear[root];
+            if (rain_wet > w.wet) w.wet = first ? rain_wet : std::min(rain_wet, w.wet + dt * 0.45f);
+            if (snow_frost > w.frost) w.frost = first ? snow_frost : std::min(snow_frost, w.frost + dt * 0.30f);
+        }
+        // Combat hits & elemental impacts coat struck actors with restrained battle splatter, frost rime, or ember char
+        for (const SceneHit& hit : f.gore.hits) {
+            const float age = now - hit.born;
+            if (age < 0.0f || age > 0.5f) continue;
+            uint32_t node = hit.node;
+            for (unsigned depth = 0; node && depth < 12; ++depth) {
+                const auto it = std::lower_bound(character_roots.begin(), character_roots.end(), std::make_pair(node, 0u));
+                if (it != character_roots.end() && it->first == node) {
+                    CharWear& w = character_wear[node];
+                    const float r = hit.colour[0], g = hit.colour[1], b = hit.colour[2];
+                    if (b > r * 1.25f && b > 0.45f) w.frost = std::min(1.0f, w.frost + 0.55f);
+                    else if (r > 0.65f && g > 0.25f && b < 0.30f) w.ember = std::min(1.0f, w.ember + 0.55f);
+                    else w.blood = std::min(1.0f, w.blood + 0.45f);
+                    break;
+                }
+                if (!ram.ok(node, 0x1Cu)) break;
+                node = ram.u32(node + 0x18u);
+            }
+        }
+        if (character_wear.size() > 256) character_wear.clear();
+    }
+
+    float character_pack_wear(const GuestRam& ram, const SceneObject& o) const {
+        if (!character_level || character_wear.empty()) return 0.0f;
+        uint32_t node = o.node;
+        for (unsigned depth = 0; node && depth < 24; ++depth) {
+            const auto it = character_wear.find(node);
+            if (it != character_wear.end()) {
+                const CharWear& w = it->second;
+                const uint32_t w6 = static_cast<uint32_t>(std::clamp(w.wet, 0.0f, 1.0f) * 63.0f + 0.5f);
+                const uint32_t b6 = static_cast<uint32_t>(std::clamp(w.blood, 0.0f, 1.0f) * 63.0f + 0.5f);
+                const uint32_t f6 = static_cast<uint32_t>(std::clamp(w.frost, 0.0f, 1.0f) * 63.0f + 0.5f);
+                const uint32_t e6 = static_cast<uint32_t>(std::clamp(w.ember, 0.0f, 1.0f) * 63.0f + 0.5f);
+                return static_cast<float>(w6 | (b6 << 6) | (f6 << 12) | (e6 << 18));
+            }
+            if (!ram.ok(node, 0x1Cu)) break;
+            node = depth == 0 ? o.parent : ram.u32(node + 0x18u);
+        }
+        return 0.0f;
+    }
+
     std::unordered_map<uint64_t, uint32_t> character_maps;
     uint32_t char_map_srv = 0;                                        // t1 of the draw being submitted (submit())
     uint32_t character_class_map(const Tex& t, DrawCB& cb) {
-        if (!t.chr_texels || t.chr_hash == 0) return 0;
+        if (!t.chr_texels || t.chr_hash == 0 || !t.chr_w || !t.chr_h) return 0;
         const uint32_t prior = (cb.rtpad[0] >> kCharPriorShift) & 7u;
         const uint64_t key = t.chr_hash ^ (static_cast<uint64_t>(prior + 1) * 0x9E3779B97F4A7C15ull) ^ (t.clamp_s ? 0x1000000ull : 0ull) ^ (t.clamp_t ? 0x2000000ull : 0ull);
         uint32_t srv;
@@ -48,11 +119,11 @@
             charclass::Params params;
             params.clamp_s = t.clamp_s; params.clamp_t = t.clamp_t; params.prior = prior;
             std::vector<uint8_t> map;
-            charclass::classify(t.chr_texels->data(), t.w, t.h, params, map);
+            charclass::classify(t.chr_texels->data(), t.chr_w, t.chr_h, params, map);
             srv = 0;
             if (next_srv < kSrvTextureEnd) {
                 const uint32_t mode = (t.clamp_s ? 0x40u : 0u) | (t.clamp_t ? 0x80u : 0u);
-                const auto prepared = prepare(map.data(), t.w, t.h, mode, false);
+                const auto prepared = prepare(map.data(), t.chr_w, t.chr_h, mode, false);
                 const Tex m = install(*prepared, mode);
                 if (m.valid) srv = m.srv;
             }
@@ -194,6 +265,7 @@ struct CharMat {
     float gold;                                     // share of the metal that is gold / brass (tints F0)
     float rough;                                    // roughness for the lobes and the ray-traced G-buffer
     float cavity;                                   // 0 in a painted crevice, 1 on an open surface (specular occlusion)
+    float eye_glow;                                 // vivid emissive monster/boss eyes piercing dark dungeons
     float2 strand;                                  // hair / fur stroke direction in texture space (unit), or 0
     float3 dbg;                                     // diagnostics (GDL_SCENE_CHARACTER_DEBUG=2: hue, saturation, value; 3: ridge, coherence, contrast)
 };
@@ -214,17 +286,20 @@ CharMat character_material(VsOut i, float3 base, bool ultra) {
     const float2 uv = (flags & F_AFFINE) ? i.uvn : i.uv;
     uint width, height, levels;
     tex0.GetDimensions(0, width, height, levels);
-    const float2 texel = 1.0 / max(float2(width, height), float2(1.0, 1.0));
+    const float2 tsize = max(float2(width, height), float2(1.0, 1.0));
+    const float2 texel = 1.0 / tsize;
     const float2 gx = ddx(uv), gy = ddy(uv);
+    const float2 dx_t = gx * tsize, dy_t = gy * tsize;
+    const float char_lod = max(0.0, 0.5 * log2(max(max(dot(dx_t, dx_t), dot(dy_t, dy_t)), 1e-6)));
     const bool cs = (flags & F_CLAMP_S0) != 0, ct = (flags & F_CLAMP_T0) != 0;
-    // class colour from a softer footprint (about one texel of blur): one painted region gets one class, no speckle
-    const float3 soft = sample_tex(tex0, uv, gx * 2.0 + float2(texel.x * 1.2, 0), gy * 2.0 + float2(0, texel.y * 1.2), cs, ct).rgb;
+    // class colour from a softer footprint (about one texel of blur): explicit-LOD bilinear instead of 16x anisotropic SampleGrad
+    const float3 soft = sample_tex_lod(tex0, uv, char_lod + 1.0, cs, ct).rgb;
     // 3 x 3 texel neighbourhood: local contrast, cavity, the Hessian (ridges = painted strands, blobs = gems) and the
     // structure tensor (coherent strokes) of the luminance
     float t[9];
     [unroll] for (int q = 0; q < 9; ++q) {
         const float2 o = float2(q % 3 - 1, q / 3 - 1) * texel;
-        t[q] = q == 4 ? texture_luma(base) : texture_luma(sample_tex(tex0, uv + o, gx, gy, cs, ct).rgb);
+        t[q] = q == 4 ? texture_luma(base) : texture_luma(sample_tex_lod(tex0, uv + o, char_lod, cs, ct).rgb);
     }
     const float l = t[4];
     const float avg = (t[0] + t[1] + t[2] + t[3] + t[5] + t[6] + t[7] + t[8]) * 0.125;
@@ -299,6 +374,15 @@ CharMat character_material(VsOut i, float3 base, bool ultra) {
     m.rough = m.skin * 0.52 + m.leather * 0.50 + m.hair * 0.42 + m.metal * lerp(0.24, 0.40, saturate(contrast * 4.0)) +
               m.gem * 0.10 + m.cloth * 0.86;
     m.cavity = 0.55 + 0.45 * saturate(1.0 - max(avg - l, 0.0) * 4.0);   // soft: a per-texel mask on every lobe reads as foil
+    // Menacing glowing monster/boss eyes (Ultra): tiny bright highly-saturated spots set inside dark fur/hide/stone
+    const bool is_hero = (rtpad0 & CHAR_HERO) != 0u;
+    const float dark_surround = 1.0 - smoothstep(0.14, 0.34, avg);
+    const float vivid_spot = smoothstep(0.66, 0.86, s) * smoothstep(0.46, 0.72, v) * smoothstep(0.06, 0.18, l - avg);
+    m.eye_glow = (ultra && !is_hero) ? saturate(vivid_spot * (0.45 + 0.55 * dark_surround) * (0.35 + 0.65 * blob)) : 0.0;
+    // Dynamic rain wetness lowers character roughness for glistening wet armor, leather & skin
+    const uint wear_pk = (uint)(spfx.w + 0.5);
+    const float wear_wet = float(wear_pk & 63u) * (1.0 / 63.0);
+    if (wear_wet > 0.01) m.rough = lerp(m.rough, 0.16, wear_wet * 0.58 * (1.0 - m.hair * 0.5));
     m.dbg = float3(h / 360.0, s, v);
 #if GDL_CHARACTER_DEBUG == 3
     m.dbg = float3(ridge, coherence, saturate(contrast * 8.0));
@@ -360,6 +444,31 @@ float3 character_shade(VsOut i, float3 c, float3 base, float3 nrm, CharMat m) {
     const float3 view = normalize(-i.vp.xyz);
     float3 n = character_normal(i, nrm, m);
     if (dot(n, view) < 0.0) n = -n;
+    // Ultra procedural micro-PBR surface grain: hammered metal scratches, leather pebble grain & subtle fabric weave
+    if (ultra) {
+        const float2 mu = i.uv * 48.0;
+        const float grain_m = frac(sin(dot(floor(mu * float2(1.0, 4.0)), float2(127.1, 311.7))) * 43758.5453) - 0.5;
+        const float grain_l = sin(mu.x * 3.1) * cos(mu.y * 3.1) * 0.5;
+        const float micro = grain_m * m.metal * 0.08 + grain_l * (m.leather * 0.07 + m.cloth * 0.035);
+        const float3 t_aux = normalize(abs(n.y) < 0.9 ? cross(n, float3(0, 1, 0)) : cross(n, float3(1, 0, 0)));
+        n = normalize(n + t_aux * micro);
+    }
+    // Dynamic character wetness, combat blood/slime splatter & elemental frost/ember wear (packed 4x6-bit in spfx.w)
+    const uint wear_pk = (uint)(spfx.w + 0.5);
+    const float wear_wet = float(wear_pk & 63u) * (1.0 / 63.0);
+    const float wear_blood = float((wear_pk >> 6u) & 63u) * (1.0 / 63.0);
+    const float wear_frost = float((wear_pk >> 12u) & 63u) * (1.0 / 63.0);
+    const float wear_ember = float((wear_pk >> 18u) & 63u) * (1.0 / 63.0);
+    if (wear_wet > 0.01) {
+        // Rain-soaked darkening on absorbent cloth/leather/hair + slick wet specular sheen
+        const float absorb = m.cloth * 0.24 + m.leather * 0.16 + m.hair * 0.14 + m.skin * 0.07;
+        c *= 1.0 - wear_wet * absorb;
+    }
+    if (wear_blood > 0.02) {
+        const float sp = frac(sin(dot(floor(i.local_pos * 14.0), float3(12.9898, 78.233, 37.719))) * 43758.5453);
+        const float bmask = smoothstep(0.68, 0.92, sp) * wear_blood * (0.45 + 0.55 * (1.0 - m.skin));
+        c = lerp(c, c * float3(0.55, 0.14, 0.14) + float3(0.14, 0.012, 0.015), bmask * 0.55);
+    }
     // the game's light, in the convention of the vertex shade: mode 1 mirrors z, mode 3 uses -dot(n, light)
     const float3 raw_l = shademode == 1 ? float3(light.x, light.y, -light.z) : -light.xyz;
     const float l_len = length(raw_l);
@@ -389,21 +498,29 @@ float3 character_shade(VsOut i, float3 c, float3 base, float3 nrm, CharMat m) {
         // two-lobe skin specular (broad sheen and a tighter oily lobe), F0 0.028, with a soft fresnel sheen at grazing view
         add += (char_ggx(n, view, L, 0.55) * 0.07 + char_ggx(n, view, L, 0.32) * 0.035) * spec_occ * m.skin;
         // grazing skin sheen only where the key light actually reaches (was pow 2 x 0.18: lit the whole outline of arms and legs)
-        add += base * pow(1.0 - nv, 4.0) * key * lam * lam * 0.06 * m.skin;
+        const float omnv = 1.0 - nv, omnv2 = omnv * omnv, omnv4 = omnv2 * omnv2;
+        add += base * omnv4 * key * lam * lam * 0.06 * m.skin;
     }
-    // ---- metal armour: GGX with a coloured F0, reflections of the level's sky / ground (ray traced with RT Ultra)
+    const float omnv_c = 1.0 - nv, omnv2_c = omnv_c * omnv_c, omnv4_c = omnv2_c * omnv2_c;
+    // ---- metal armour: GGX with a coloured F0, multi-scatter compensation, and horizon-banded sky/ground reflection
     if (m.metal > 0.01) {
         const float3 f0 = lerp(float3(0.62, 0.62, 0.64), saturate(base * 1.35), lerp(0.65, 0.95, m.gold));   // tinted by the art (grey F0 read as chrome)
         const float3 h = normalize(view + L);
-        const float3 fres = f0 + (1.0 - f0) * pow(1.0 - saturate(dot(view, h)), 5.0);
-        add += min(char_ggx(n, view, L, m.rough) * fres, 2.0) * spec_occ * (ultra ? 0.55 : 0.45) * m.metal;
+        const float omvh = 1.0 - saturate(dot(view, h)), omvh2 = omvh * omvh;
+        const float3 fres = f0 + (1.0 - f0) * (omvh2 * omvh2 * omvh);
+        const float3 ms_comp = 1.0 + f0 * (0.40 * m.rough * m.rough);
+        add += min(char_ggx(n, view, L, m.rough) * fres * ms_comp, 2.2) * spec_occ * (ultra ? 0.62 : 0.50) * m.metal;
         const float3 r = reflect(-view, n);
         const float up = dot(world_y.xyz, r);
-        const float3 sky = lerp(performance.yzw, fogc.rgb, 0.35) + float3(0.10, 0.10, 0.11);
-        const float3 env = lerp(fogc.rgb * 0.40 + 0.02, sky, smoothstep(-0.35, 0.55, up));
-        const float3 fenv = f0 + (max(1.0 - m.rough, f0) - f0) * pow(1.0 - nv, 5.0);
-        add += env * fenv * (1.0 - m.rough) * (0.25 + 0.75 * lit) * (ultra ? 0.30 : 0.22) * m.metal * m.cavity;
-        c *= 1.0 - 0.12 * m.metal * (1.0 - m.gold * 0.5);                              // metal has little diffuse
+        const float3 sky = lerp(performance.yzw, fogc.rgb, 0.30) + float3(0.11, 0.11, 0.12);
+        const float3 gnd = fogc.rgb * 0.36 + 0.015;
+        const float3 hor = lerp(gnd, sky, 0.60) * (1.0 + 0.25 * (1.0 - m.rough));
+        const float band = 0.22 + m.rough * 0.45;
+        const float3 env = up >= 0.0 ? lerp(hor, sky, smoothstep(0.0, band, up))
+                                     : lerp(hor, gnd, smoothstep(0.0, band, -up));
+        const float3 fenv = f0 + (max(1.0 - m.rough, f0) - f0) * (omnv4_c * omnv_c);
+        add += env * fenv * (1.0 - m.rough * 0.85) * (0.25 + 0.75 * lit) * (ultra ? 0.34 : 0.25) * m.metal * m.cavity;
+        c *= 1.0 - 0.18 * m.metal * (1.0 - m.gold * 0.45);                             // metal has little diffuse
     }
     // ---- cloth: Charlie sheen, almost no specular
     if (m.cloth > 0.01) {
@@ -414,10 +531,12 @@ float3 character_shade(VsOut i, float3 c, float3 base, float3 nrm, CharMat m) {
         // Charlie sheen peaks at grazing view, i.e. on every silhouette of a low-poly mesh: keep it small and on the lit side
         add += sheen * min(char_sheen(n, view, L, 0.55), 1.0) * key * lam * (ultra ? 0.16 : 0.12) * m.cloth * m.cavity * fabric;
     }
-    // ---- leather: broad low specular plus a faint sheen
+    // ---- leather: oiled satin GGX specular, grazing dielectric sheen, and subtle sky reflection
     if (m.leather > 0.01) {
-        add += char_ggx(n, view, L, 0.46) * 0.05 * spec_occ * m.leather;
-        add += sqrt(saturate(base)) * min(char_sheen(n, view, L, 0.65), 1.0) * key * lam * 0.05 * m.leather;
+        add += char_ggx(n, view, L, 0.42) * 0.075 * spec_occ * m.leather;
+        add += sqrt(saturate(base)) * min(char_sheen(n, view, L, 0.60), 1.0) * key * lam * 0.06 * m.leather;
+        const float3 lenv = lerp(fogc.rgb * 0.4, performance.yzw + 0.06, saturate(dot(world_y.xyz, reflect(-view, n)) * 0.5 + 0.5));
+        add += lenv * (0.04 + 0.22 * omnv4_c) * (0.25 + 0.75 * lit) * 0.14 * m.leather * m.cavity;
     }
     // ---- hair / fur: Kajiya-Kay strands along the painted stroke direction (two lobes on Ultra)
     if (m.hair > 0.01 && dot(m.strand, m.strand) > 0.25) {
@@ -440,7 +559,7 @@ float3 character_shade(VsOut i, float3 c, float3 base, float3 nrm, CharMat m) {
     // ---- gems: sharp glints that twinkle with the view, and a faint inner light (Ultra)
     if (m.gem > 0.01) {
         const float3 h = normalize(view + L);
-        const float glint = pow(saturate(dot(n, h)), 180.0) * 3.0 + pow(1.0 - nv, 4.0) * 0.35;
+        const float glint = pow(saturate(dot(n, h)), 180.0) * 3.0 + omnv4_c * 0.35;
         add += (saturate(base) * 0.6 + 0.4) * glint * key * m.gem * 0.35;
         add += base * m.gem * 0.10 * (0.5 + 0.5 * sin(dot(i.vp.xyz, float3(3.1, 2.3, 1.7)) + nv * 6.0));
     }
@@ -448,7 +567,7 @@ float3 character_shade(VsOut i, float3 c, float3 base, float3 nrm, CharMat m) {
     // any light direction, so every silhouette edge of the low-poly meshes lit up white and bloom spread it into a halo: heroes and
     // enemies looked like glowing cut-outs). Now the edge brightens only on surfaces the key light reaches (N.L > 0) and only when
     // that light comes from behind the character relative to the camera; with the usual overhead light and steep camera there is none.
-    const float rim = pow(1.0 - nv, 4.0);
+    const float rim = omnv4_c;
     const float backlit = smoothstep(0.05, 0.65, dot(L, -view));
     const float toward = lam * backlit;
     const float rim_class = m.metal * 0.42 + m.skin * 0.24 + m.cloth * 0.26 + m.leather * 0.22 + m.hair * 0.32 + m.gem * 0.3;
@@ -463,6 +582,14 @@ float3 character_shade(VsOut i, float3 c, float3 base, float3 nrm, CharMat m) {
     // light on top of the game-lit colour: characters looked chrome-plated and blown out). Now at most about a quarter of the texel's
     // level, and added into the headroom only (a screen blend), so lit colours never clip to white or lose their hue.
     add = min(add, float3(0.30, 0.30, 0.30) * (0.20 + saturate(texture_luma(base))));
+    // Rain-sheen clearcoat glint & elemental frost/ember edge wear + glowing monster eyes (pierce dark dungeons)
+    if (wear_wet > 0.01) {
+        const float wet_glint = char_ggx(n, view, L, 0.15) * spec_occ * wear_wet * 0.16;
+        add += float3(0.82, 0.90, 1.0) * min(wet_glint, 0.22);
+    }
+    if (wear_frost > 0.02) add += float3(0.50, 0.86, 1.0) * (omnv2_c * 0.35 + 0.08) * wear_frost * 0.45;
+    if (wear_ember > 0.02) add += float3(1.0, 0.36, 0.06) * (omnv2_c * 0.42 + 0.10) * wear_ember * 0.55;
+    if (m.eye_glow > 0.02) add += saturate(base * 1.45) * m.eye_glow * 0.95;
     return c + add * saturate(1.0 - c) * fogk;
 }
 )HLSL";

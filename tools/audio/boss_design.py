@@ -16,8 +16,7 @@ import re
 FIXED_POOLS = {
     # Chimera lion head and other big cats.
     "lion_roar": ["bigsoundbank/large_beast_growl/cat-roar-1-s1881.flac", "bigsoundbank/large_beast_growl/cat-roar-2-s1882.flac",
-                  "bigsoundbank/large_beast_growl/cat-roar-3-s1883.flac", "soundbible/large_beast_growl/1282-Lion-Roar.wav",
-                  "soundbible/large_beast_growl/1416-Lion.wav", "wikimedia/beast_roars/Lion_raring-sound1TamilNadu178.ogg"],
+                  "bigsoundbank/large_beast_growl/cat-roar-3-s1883.flac", "soundbible/large_beast_growl/1416-Lion.wav", "wikimedia/beast_roars/Lion_raring-sound1TamilNadu178.ogg"],
     # Chimera eagle head, flying screeches.
     "eagle": ["soundbible/boss_dragon_roar/1497-Pterodactyl-Scream.wav", "soundbible/boss_dragon_roar/1860-Pterodactyl-Screech.wav",
               "mixkit/roars/creature-long-screech.wav", "sonniss/2026/344 Audio - Dinosaurs Vol. 1/ANMLRept_Raptor Flair_344 Audio_Dinosaurs.wav"],
@@ -33,11 +32,16 @@ FIXED_POOLS = {
                   "mixkit/whoosh_sword/swirling-whoosh.wav", "bigsoundbank/wind/strong-wind-2-s0152.wav"],
     # Yeti frost breath and ice blades.
     "frost": ["mixkit/magic/icicles-spell-whoosh.wav", "mixkit/magic/thin-icicles-spell.wav",
-              "archive_org/cold-winter-wind-sound-effect/Cold-winter-wind-sound-effect.mp3"],
+              "archive_org/cold-winter-wind-sound-effect/Cold-winter-wind-sound-effect.mp3",
+              # frost casts (Sonniss GDC, tools/audio/audit/fetch_sfx.py)
+              "sonniss_archive/sfx_design/magic_ice/Magic_Spells_CastLong_Frost03.flac",
+              "sonniss_archive/sfx_design/magic_ice/Magic_Spells_CastShort_Ice_General24.flac",
+              "sonniss_archive/sfx_design/magic_ice/Magic_Spells_Impact_Ice13.flac",
+              "sonniss_archive/sfx_design/magic_ice/MAGIC ICE Whoosh, Ice Bloc, Debris 01.flac"],
     # Dragon, chimera and skorne flame breath.
     "fire_breath": ["mixkit/roars/fire-breathing-dragon.wav", "soundbible/boss_dragon_roar/2127-Dragon-Fire-Breath-and-Roar.wav",
                     "mixkit/fire_explosion/aggressive-fire-flame.wav", "mixkit/fire_explosion/big-fire-flame-burning.wav",
-                    "opengameart/superpowers-assets-sound-effects/sound effects/top-down-shooter/flame-thrower.wav"],
+                    "sonniss_archive/sfx_design/magic_fire/Steampunk Weapons - Firestorm Flamer - set_1.flac"],
     # Wraith: a dark shape passing and sweeping.
     "wraith_pass": ["mixkit/ghost/monster-wraith-passing-by.wav", "mixkit/ghost/ghostly-whoosh-passing.wav",
                     "mixkit/magic/terror-sweep-of-darkness.wav"],

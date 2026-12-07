@@ -334,12 +334,6 @@ float resolve_aspect() {
     return h > 0 ? std::max(float(w) / float(h), 4.0f / 3.0f) : 4.0f / 3.0f;
 }
 
-bool region_is(uint8_t* rdram, const std::vector<uint32_t>& image) {
-    for (size_t i = 0; i < image.size(); ++i)
-        if (word(rdram, kRegion + uint32_t(i) * 4u) != image[i]) return false;
-    return true;
-}
-
 // Builds the region image (param block + variants) from the live original words; empty when the game's
 // words are not the expected ones.
 std::vector<uint32_t> build_image(uint8_t* rdram, std::string& why) {
@@ -361,7 +355,7 @@ std::vector<uint32_t> build_image(uint8_t* rdram, std::string& why) {
     put(kEisW, e.w);
     put(kDrawW, d.w);
     const std::vector<uint32_t> fit = fit_wide(&word(rdram, kFit.entry));
-    if (kFitCopy + fit.size() * 4u > kRegionEnd) { why = "variant layout overflow (EnemyIsOnScreen " + std::to_string(e.w.size()) + " words, MBDrawFrame wrapper " + std::to_string(d.w.size()) + ")"; return {}; }
+    if (kFitCopy + fit.size() * 4u > kRegionEnd) { why = "variant layout overflow (CameraFitExtent copy " + std::to_string(fit.size()) + " words)"; return {}; }
     put(kFitCopy, fit);
     const Code pw = placed_wide();
     if (pw.pc() > kRegionEnd || kFitCopy + fit.size() * 4u > kPlacedVar) { why = "variant layout overflow (placed-creature variant)"; return {}; }

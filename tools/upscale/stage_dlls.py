@@ -6,7 +6,7 @@ usage: python -I tools/upscale/stage_dlls.py THIRD_PARTY_DIR DEST_DIR [--techniq
 This list is the shipping list of docs/upscalers.md section 14: production (not development)
 Streamline DLLs only, every file unmodified. The committed production bundle is required and hash-checked before copying.
 """
-import filecmp, os, shutil, sys, pathlib, hashlib, json
+import os, shutil, sys, pathlib, hashlib, json
 
 FILES = {
     "dlss": [

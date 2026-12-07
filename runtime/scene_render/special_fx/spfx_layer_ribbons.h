@@ -139,7 +139,7 @@ private:
         }
         const float sp2 = e.velocity[0] * e.velocity[0] + e.velocity[1] * e.velocity[1] + e.velocity[2] * e.velocity[2];
         if (sp2 < (4.0f * f.unit) * (4.0f * f.unit)) return false;            // slower than 4 u/s: not a flying effect
-        if (e.owner >= 0 && e.category != Category::kShot && e.category != Category::kMagic) {
+        if (e.owner >= 0 && e.owner < 4 && e.category != Category::kShot && e.category != Category::kMagic) {
             const SpfxHero& h = heroes[e.owner];
             float d2 = 0; for (int k = 0; k < 3; ++k) { const float d = e.centre[k] - h.centre[k]; d2 += d * d; }
             const float reach = std::max(2.0f * f.unit, 1.0f * h.height);

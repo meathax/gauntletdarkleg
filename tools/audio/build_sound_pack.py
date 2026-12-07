@@ -23,7 +23,7 @@ STAGE = ROOT / "build/hd_sound_raw"  # version 1 pack before compression (remove
 def manifest_entries():
     """Repo-relative file path -> manifest record, for every source that lists files."""
     by_file = {}
-    for man in LIB.glob("*/MANIFEST*.json"):
+    for man in LIB.rglob("MANIFEST*.json"):  # nested too: ambience_cuts/, world_cuts/, combat/, sfx_design/...
         data = json.loads(man.read_text(encoding="utf-8"))
         records = data if isinstance(data, list) else data.get("files", data.get("items", []))
         for rec in records:
@@ -46,6 +46,19 @@ def credit_for(path, by_file):
         if parent.as_posix() in by_file:
             return by_file[parent.as_posix()]
     return None
+
+
+def credit_text(rec, by_file, depth=0):
+    """Attribution of a record, following derived clips (cuts, curated slices) back to their source recording."""
+    rec = rec or {}
+    text = rec.get("attribution_text") or rec.get("attribution") or rec.get("credit") or ""
+    if text or depth > 3:
+        return text
+    for key in ("derived_from", "source", "source_file"):
+        src = rec.get(key)
+        if isinstance(src, str) and src in by_file:
+            return credit_text(by_file[src], by_file, depth + 1)
+    return ""
 
 
 def main():
@@ -72,8 +85,15 @@ def main():
         rel = f.relative_to(ROOT).as_posix()
         source = rel.split("/sfx/", 1)[1].split("/", 1)[0]
         rec = credit_for(f, by_file)
+        for _ in range(3):  # a derived clip without its own licence inherits its source recording's record
+            if not rec or rec.get("licence") or rec.get("license"):
+                break
+            src = next((rec[k] for k in ("derived_from", "source", "source_file") if isinstance(rec.get(k), str)), None)
+            if src is None or credit_for(ROOT / src, by_file) is None:
+                break
+            rec = credit_for(ROOT / src, by_file)
         lic = (rec or {}).get("licence") or (rec or {}).get("license") or ""
-        if source == "sonniss":
+        if source == "sonniss" or (source == "sonniss_archive" and not lic):
             lic = "Sonniss #GameAudioGDC Bundle licence (royalty-free, no attribution required)"
         elif source == "kenney":
             lic = "CC0 (Kenney)"
@@ -81,7 +101,7 @@ def main():
             lic = "Public Domain Mark (archive.org item metadata)"
         elif source == "99sounds" and not lic:
             lic = "99Sounds licence (royalty-free, no attribution required)"
-        text = (rec or {}).get("attribution_text") or ""
+        text = credit_text(rec, by_file)
         if not lic:
             unknown.append(rel)
         groups.setdefault(lic or "UNKNOWN", []).append((f.name, text))

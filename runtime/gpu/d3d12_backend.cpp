@@ -122,7 +122,8 @@ public:
         check(device_->CreateCommandList(0,D3D12_COMMAND_LIST_TYPE_DIRECT,contexts_[0].upload_allocator.get(),nullptr,__uuidof(ID3D12GraphicsCommandList),reinterpret_cast<void**>(upload_list_.put())),"CreateCommandList");
         check(upload_list_->Close(),"Close");
         check(device_->CreateFence(0,D3D12_FENCE_FLAG_NONE,__uuidof(ID3D12Fence),reinterpret_cast<void**>(fence_.put())),"CreateFence");
-        event_=CreateEventW(nullptr,FALSE,FALSE,nullptr);
+        event_.h=CreateEventW(nullptr,FALSE,FALSE,nullptr);
+        if(!event_.h)throw std::runtime_error("D3D12: CreateEvent failed");
 
         D3D12_DESCRIPTOR_HEAP_DESC rtv{};rtv.Type=D3D12_DESCRIPTOR_HEAP_TYPE_RTV;rtv.NumDescriptors=4;
         check(device_->CreateDescriptorHeap(&rtv,__uuidof(ID3D12DescriptorHeap),reinterpret_cast<void**>(rtv_heap_.put())),"RTV heap");
@@ -152,7 +153,6 @@ public:
     }
     ~D3D12Backend() override {
         try{wait_for(fence_value_);}catch(...){}
-        if(event_)CloseHandle(event_);
     }
 
     void reset() override {sync();}
@@ -290,6 +290,7 @@ public:
         // The upload rides in this context's staging buffer and its own command
         // list, executed before the draws of the same flush. No GPU wait.
         staging_used_=(staging_used_+511)&~uint64_t(511);
+        if(total>staging_bytes)throw std::runtime_error("D3D12: texture upload larger than the staging buffer");
         if(staging_used_+total>staging_bytes){flush();staging_used_=0;}
         Context& c=contexts_[current_];
         for(UINT level=0;level<levels;++level) {
@@ -492,6 +493,7 @@ public:
         if(!w||!h||!shared_)return;
         flush();   // everything drawn so far is submitted before the copy
         SourceExchange& exchange=source_exchange();
+        struct WriteGuard{SourceExchange& e;bool done=false;~WriteGuard(){if(!done)e.cancel_write();}} write_guard{exchange};   // a throwing check() must not leave the write open
         SourceImage* image=exchange.begin_write(w,h);
         const unsigned slot=publish_next_;publish_next_=(publish_next_+1)%publish_count;
         wait_for(publish_fences_[slot]);
@@ -515,7 +517,7 @@ public:
         image->shader_resource=true;
         image->image_width=w;image->image_height=h;image->base_width=width;image->base_height=height;
         image->sequence=sequence;image->bus_ticks=bus_ticks;image->refresh_attoseconds=refresh_attoseconds;
-        exchange.end_write(image);
+        exchange.end_write(image);write_guard.done=true;
         ++publishes_;
     }
     unsigned scale() const override {return scale_;}
@@ -752,8 +754,8 @@ private:
     };
     void wait_for(uint64_t value) {
         if(!fence_||fence_->GetCompletedValue()>=value)return;
-        check(fence_->SetEventOnCompletion(value,event_),"SetEventOnCompletion");
-        WaitForSingleObject(event_,INFINITE);
+        check(fence_->SetEventOnCompletion(value,event_.h),"SetEventOnCompletion");
+        WaitForSingleObject(event_.h,INFINITE);
         ++gpu_waits_;
         const HRESULT removed=device_->GetDeviceRemovedReason();
         if(FAILED(removed))check(removed,"device removed");
@@ -912,7 +914,7 @@ private:
     Com<ID3D12Resource> scanout_;
     Com<ID3D12GraphicsCommandList> list_;
     Com<ID3D12Fence> fence_;
-    HANDLE event_=nullptr;
+    struct EventHandle {HANDLE h=nullptr;EventHandle()=default;EventHandle(const EventHandle&)=delete;EventHandle& operator=(const EventHandle&)=delete;~EventHandle(){if(h)CloseHandle(h);}} event_;   // closed even when the constructor throws
     uint64_t fence_value_=0;
     Com<ID3D12DescriptorHeap> rtv_heap_,dsv_heap_,srv_heap_;
     UINT rtv_size_=0,srv_size_=0;

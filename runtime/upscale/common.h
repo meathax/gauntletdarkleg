@@ -18,7 +18,7 @@ template <class T> struct Com {
     T* p = nullptr;
     Com() = default;
     Com(const Com& o) : p(o.p) { if (p) p->AddRef(); }
-    Com& operator=(const Com& o) { if (o.p) o.p->AddRef(); reset(); p = o.p; return *this; }
+    Com& operator=(const Com& o) { T* np = o.p; if (np) np->AddRef(); reset(); p = np; return *this; }   // np first: o may be *this
     ~Com() { reset(); }
     void reset() { if (p) { p->Release(); p = nullptr; } }
     T* operator->() const { return p; }
