@@ -1,4 +1,4 @@
-# Gauntlet: Dark Legacy Arcade Enhanced
+# Gauntlet: Dark Legacy - Enhanced, Native PC Recompilation
 
 > [Visit my Patreon](https://www.patreon.com/cw/Meathax) for updates on my projects! Your support keeps these ports coming!
 >
@@ -8,11 +8,13 @@
 
 An enhanced native PC port of Gauntlet: Dark Legacy arcade version: widescreen co-op, with online play, ray tracing, HD textures, an HD HUD and unlocked frame rates.
 
-![Maximum lighting and atmosphere across Castle, Underworld, Dungeon, Barracks, Ice Domain and Town](docs/screenshots/showcase/GDL-Lighting-MaxSettings-4K.webp)
+![Gauntlet: Dark Legacy Arcade Enhanced title screen with Multiplayer, Hall of Heroes and Achievements](docs/screenshots/readme/title-screen-menu.webp)
 
 | | |
 | --- | --- |
-| ![Path tracing off and on in the same frame: dungeon torchlight, barracks fire and cauldron, underworld lava](docs/screenshots/readme/path-tracing-before-after.webp) | ![HD character select artwork for all eight heroes: Warrior, Valkyrie, Wizard, Archer, Dwarf, Knight, Jester and Sorceress](docs/screenshots/readme/heroes-character-select.webp) |
+| ![Maximum lighting and atmosphere across Castle, Underworld, Dungeon, Barracks, Ice Domain and Town](docs/screenshots/showcase/GDL-Lighting-MaxSettings-4K.webp) | ![Path tracing off and on in the same frame: dungeon torchlight, barracks fire and cauldron, underworld lava](docs/screenshots/readme/path-tracing-before-after.webp) |
+| ![Widescreen gameplay on Mountain Peak with snow, combat gore and HD HUD](docs/screenshots/readme/mountain-peak-gore.webp) | ![Upscaled HD cinematic cutscene of an orc emerging from a generator](docs/screenshots/readme/hd-cinematic-orc.webp) |
+| ![HD character select artwork for all eight heroes: Warrior, Valkyrie, Wizard, Archer, Dwarf, Knight, Jester and Sorceress](docs/screenshots/readme/heroes-character-select.webp) | ![Redrawn HD Mountain realm map screen with HD HUD](docs/screenshots/readme/mountain-realm-map-hd.webp) |
 
 ![Redrawn HD HUD player panels for Warrior, Falconess, Sorceress and Valkyrie](docs/screenshots/readme/hd-hud-player-panels.webp)
 
