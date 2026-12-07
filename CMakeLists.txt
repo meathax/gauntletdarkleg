@@ -39,11 +39,15 @@ target_compile_definitions(gdl_output_paths PUBLIC GDL_PROJECT_ROOT="${CMAKE_CUR
 add_library(gdl_audio_output STATIC runtime/audio_output.cpp runtime/audio_enhance.cpp runtime/sound_events.cpp
   runtime/sound_engine.cpp runtime/audio_decode.cpp runtime/stb_vorbis_impl.c)
 # HD sound packer (tools/audio/build_sound_pack.py): sound map -> hd_sound/sound_design.gdlsnd.
-add_executable(gdl_sound_pack tools/audio/sound_pack.cpp)
-target_link_libraries(gdl_sound_pack PRIVATE gdl_audio_output)
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tools/audio/sound_pack.cpp")
+  add_executable(gdl_sound_pack tools/audio/sound_pack.cpp)
+  target_link_libraries(gdl_sound_pack PRIVATE gdl_audio_output)
+endif()
 # Per-level ambience preview (docs/audio/AMBIENCE.md): engine output for one level, beds and spots only, as a WAV.
-add_executable(gdl_ambience_preview tools/audio/ambience_preview.cpp)
-target_link_libraries(gdl_ambience_preview PRIVATE gdl_audio_output)
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tools/audio/ambience_preview.cpp")
+  add_executable(gdl_ambience_preview tools/audio/ambience_preview.cpp)
+  target_link_libraries(gdl_ambience_preview PRIVATE gdl_audio_output)
+endif()
 target_include_directories(gdl_audio_output PUBLIC runtime)
 target_link_libraries(gdl_audio_output PUBLIC gdl_output_paths)
 # libopus 1.4 (portable C, third_party/PINS.md): HD sound pack version 3 clips and streamed ambience beds are Opus.
@@ -354,7 +358,7 @@ if(GDL_ENABLE_SDL)
     if(TARGET gdl_port)
       target_compile_definitions(gdl_port PRIVATE GDL_HAS_SDL=1)
       target_link_libraries(gdl_port PRIVATE gdl_platform gdl_input_adapter)
-      if(APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
+      if((APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux") AND EXISTS "${CMAKE_SOURCE_DIR}/tools/package/native_archive.py")
         add_custom_target(gdl_native_archive
           COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/tools/package/native_archive.py"
                   "$<TARGET_FILE:gdl_port>" "${CMAKE_BINARY_DIR}/packages"
