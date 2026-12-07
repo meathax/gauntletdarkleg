@@ -1,47 +1,42 @@
 # Gauntlet: Dark Legacy Arcade Enhanced
 
-> Visit [my Patreon](https://www.patreon.com/cw/Meathax) for development updates and previews of what's coming next! Your support keeps these ports coming!
+> [Visit my Patreon](https://www.patreon.com/cw/Meathax) for updates on my projects! Your support keeps these ports coming!
+>
+> [Join the Sloppy Goblins](https://discord.gg/aeMXqasU5) discord for updates and news!
 
 [![Get it on RecompLauncher](docs/screenshots/readme/recomplauncher-badge.svg)](https://recomplauncher.com/)
 
 An enhanced native PC port of Gauntlet: Dark Legacy arcade version: widescreen co-op, with online play, ray tracing, HD textures, an HD HUD and unlocked frame rates.
 
-<p align="center">
-  <img src="docs/screenshots/readme/hd-hud-player-panels.webp" alt="The HD HUD: four player panels with gold, level and health around the skull centrepiece" width="100%">
-</p>
-
-<p align="center">
-  <img src="docs/screenshots/readme/heroes-character-select.webp" alt="HD character select artwork for all eight heroes: Warrior, Valkyrie, Wizard, Archer, Dwarf, Knight, Jester and Sorceress" width="100%">
-</p>
+| | |
+| --- | --- |
+| ![HD character select artwork for all eight heroes: Warrior, Valkyrie, Wizard, Archer, Dwarf, Knight, Jester and Sorceress](docs/screenshots/readme/heroes-character-select.webp) | ![The HD HUD: original arcade art vs 4K HD HUD pack in gameplay](docs/screenshots/showcase/GDL-HD-HUD-4K.webp) |
+| ![Path tracing off and on in the same frame: dungeon torchlight, barracks fire and cauldron, underworld lava](docs/screenshots/readme/path-tracing-before-after.webp) | ![Maximum lighting and atmosphere across Castle, Underworld, Dungeon, Barracks, Ice Domain and Town](docs/screenshots/showcase/GDL-Lighting-MaxSettings-4K.webp) |
+| ![HD world and environment textures before and after across Castle, Mountain, Desert and Forest](docs/screenshots/showcase/GDL-HD-Environment-BeforeAfter-4K.webp) | ![Combat gore: dismemberment, gib bursts, blood pools and elemental shards](docs/screenshots/showcase/GDL-Gore-Collage-4K.webp) |
+| ![HD hero textures before and after comparison](docs/screenshots/showcase/GDL-HD-Heroes-Textures-BeforeAfter-4K.webp) | ![HD enemy textures before and after comparison](docs/screenshots/showcase/GDL-HD-Enemies-Textures-BeforeAfter-4K.webp) |
 
 > [!IMPORTANT]
 > Bring your own **Gauntlet Dark Legacy DL 2.52 arcade data**: the hard disk (`gauntdl.chd`, or a raw `gauntdl.img` dump) and the matching MAME ROM set `gauntdl.zip`. No original game data is included with this release — no disk image, ROMs, game art or audio — so you must provide your own legally obtained copy. First-run setup builds everything that needs it from your files.
 
-## Features
+## Key features
 
-<p align="center">
-  <img src="docs/screenshots/readme/path-tracing-before-after.webp" alt="Path tracing off and on in the same frame: dungeon torchlight, barracks fire and cauldron, underworld lava" width="100%">
-</p>
-
-| | |
-| --- | --- |
-| **Widescreen** | 16:9 and ultrawide supported. |
-| **High framerates** | Real 60 FPS, or higher uncapped framerates with interpolation. |
-| **Controller support** | Xbox or PS5 button prompts. |
-| **Public multiplayer lobbies** | Drop-in, drop-out public lobbies, or direct connection and LAN. |
-| **Path tracing** | ReSTIR light sampling with DLSS Ray Reconstruction. |
-| **Ray-traced lighting** | Soft shadows, ambient occlusion, reflections and global illumination. |
-| **HD assets** | A complete HD texture overhaul built in, a complete HD HUD, and cinematics upscaled with SeedVR2. |
-| **3D models replace 2D items** | High-quality 3D models with special effects replace all of the 2D items in the game world. |
-| **Dynamic, interactive living fog** | Volumetric fog that actually moves, shifts and interacts with the players, enemies and objects in the world. |
-| **Combat** | Dismemberment, blood and gore; gibs and guts fly, with elemental death bursts and lasting impact decals. |
-| **Upscaling** | DLSS, FSR and XeSS upscaling, with frame generation, Ray Reconstruction and Reflex. |
-| **PBR materials** | Surface relief, glowing materials, glass refraction, and separate shading for skin, metal and cloth. |
-| **Rebuilt water** | Waves, reflections, refraction, foam and caustics, plus flowing rivers, glowing lava and glassy ice. |
-| **Sky and atmosphere** | A sun or moon per realm, volumetric clouds and living fog. |
-| **Auto exposure and lighting mood** | Bloom, a filmic tone curve and genuinely dark dungeons. |
-| **GPU effects** | Smoke and fire, special attacks with glow, heat haze and shockwaves. |
-| **And more** | Many more features to discover! |
+- **Widescreen** - 16:9 and ultrawide supported.
+- **High framerates** - real 60 FPS, or higher uncapped framerates with interpolation.
+- **Controller support** - Xbox or PS5 button prompts.
+- **Public multiplayer lobbies** - drop-in, drop-out public lobbies, or direct connection and LAN.
+- **Path tracing** - ReSTIR light sampling with DLSS Ray Reconstruction.
+- **Ray-traced lighting** - soft shadows, ambient occlusion, reflections and global illumination.
+- **HD assets** - a complete HD texture overhaul built in, a complete HD HUD, and cinematics upscaled with SeedVR2.
+- **3D models replace 2D items** - high-quality 3D models with special effects replace all of the 2D items in the game world.
+- **Dynamic, interactive living fog** - volumetric fog that actually moves, shifts and interacts with the players, enemies and objects in the world.
+- **Combat** - dismemberment, blood and gore; gibs and guts fly, with elemental death bursts and lasting impact decals.
+- **Upscaling** - DLSS, FSR and XeSS upscaling, with frame generation, Ray Reconstruction and Reflex.
+- **PBR materials** - surface relief, glowing materials, glass refraction, and separate shading for skin, metal and cloth.
+- **Rebuilt water** - waves, reflections, refraction, foam and caustics, plus flowing rivers, glowing lava and glassy ice.
+- **Sky and atmosphere** - a sun or moon per realm, volumetric clouds and living fog.
+- **Auto exposure and lighting mood** - bloom, a filmic tone curve and genuinely dark dungeons.
+- **GPU effects** - smoke and fire, special attacks with glow, heat haze and shockwaves.
+- **And more** - many more features to discover!
 
 ## Play
 
