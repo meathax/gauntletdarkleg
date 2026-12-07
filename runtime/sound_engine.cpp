@@ -798,11 +798,15 @@ struct SoundEngine::Impl {
     // Chooses the loops that play: per rule its VOICES nearest sources within FAR, then the loudest kMaxEmitVoices overall
     // (a playing loop counts 30% louder, so two equal sources do not swap back and forth). New loops start on a random clip
     // of the pool at a random point and fade in; the ones left out fade out.
+    struct EmitCand { int rule; uint32_t key; float score; };
+    std::vector<EmitCand> emit_cands_scratch;
+    std::vector<std::pair<float, const world_sound::Source *>> emit_near_scratch;
+    std::vector<world_sound::Source> emit_box_scratch;
     void emit_select() {
-        struct Cand { int rule; uint32_t key; float score; };
-        std::vector<Cand> cands;
-        std::vector<std::pair<float, const world_sound::Source *>> near_src;
-        std::vector<world_sound::Source> box_tmp;
+        auto &cands = emit_cands_scratch;
+        auto &near_src = emit_near_scratch;
+        auto &box_tmp = emit_box_scratch;
+        cands.clear();
         for (size_t ri = 0; ri < emit_rules.size(); ++ri) {
             const EmitRule &e = emit_rules[ri];
             if (e.scope == -1 || emit_scope[e.kind] != e.scope) continue;
@@ -825,7 +829,7 @@ struct SoundEngine::Impl {
                 if (score > 1e-4f) cands.push_back({int(ri), key, score});
             }
         }
-        std::sort(cands.begin(), cands.end(), [](const Cand &a, const Cand &b) { return a.score > b.score; });
+        std::sort(cands.begin(), cands.end(), [](const EmitCand &a, const EmitCand &b) { return a.score > b.score; });
         if (cands.size() > kMaxEmitVoices) cands.resize(kMaxEmitVoices);
         for (auto &v : evoices) {
             v.target = 0;
@@ -1208,11 +1212,24 @@ struct SoundEngine::Impl {
         }
     }
 
+    static const char *enemy_death_cue(uint32_t kind) {
+        static constexpr const char *kNames[30] = {
+            "SCORPION", "TROLL", "DEMON", "RAT", "GRUNT", "KNIGHT", "SNAKE", "SORCERER",
+            "MUMMY", "SPIDER", "LIZARDMAN", "TREEFOLK", "MAGGOT", "ZOMBIE", "PLAGUE", "WOLF",
+            "ICE_GRUNT", "ICE_DEMON", "DOG", "SKELETON", "GHOST", "ACID", "HAND", "IMP",
+            "BRUTE", "STATUE", "GOLEM", "DEATH", "IT", "GARGOYLE"
+        };
+        return kind < 30u ? kNames[kind] : nullptr;
+    }
+
     struct CreatureStepState {
         uint32_t node = 0;
+        uint32_t kind = 0;
         float x = 0.f, y = 0.f, z = 0.f;
+        float health = 0.f;
         float accum = 0.f;
         bool valid = false;
+        bool death_fired = false;
     };
     struct PlayerCache {
         bool active = false;
@@ -1231,6 +1248,7 @@ struct SoundEngine::Impl {
         PlayerCache players[4]{};
         float last_enemy_step_t = -10.f;
         float next_idle_voice_t = -1.f;
+        float last_death_kind_t[30]{};
         uint32_t last_level = 0xFFFFFFFFu;
         uint32_t level = 0xFFFFFFFFu, realm = 0;  // of the current update (for player steps raised by event())
         surface_hints::WaterSet water;
@@ -1248,15 +1266,17 @@ struct SoundEngine::Impl {
         world_tap.level = level_id;
         world_tap.realm = realm;
         if (!in_play) {
-            for (auto &c : world_tap.creatures) c.valid = false;
+            for (auto &c : world_tap.creatures) { c.valid = false; c.death_fired = false; c.node = 0; }
             for (auto &p : world_tap.players) { p.active = false; p.prev_t = -1.f; }
+            for (float &t : world_tap.last_death_kind_t) t = -10.f;
             world_tap.next_idle_voice_t = -1.f;
             return;
         }
         if (level_id != world_tap.last_level) {
             world_tap.last_level = level_id;
-            for (auto &c : world_tap.creatures) c.valid = false;
+            for (auto &c : world_tap.creatures) { c.valid = false; c.death_fired = false; c.node = 0; }
             for (auto &p : world_tap.players) { p.prev_t = -1.f; p.run_ref = 0.f; p.speed = 0.f; p.last_step_t = -10.f; }
+            for (float &t : world_tap.last_death_kind_t) t = -10.f;
             world_tap.last_enemy_step_t = -10.f;
             world_tap.next_idle_voice_t = -1.f;
         }
@@ -1298,17 +1318,60 @@ struct SoundEngine::Impl {
         IdleCandidate idle_cands[25];
         unsigned idle_n = 0;
 
+        const bool has_host_deaths = by_key.count("ENEMY_DEATH/GRUNT") > 0;
         for (uint32_t i = 0; i < 25u; ++i) {
             auto &cs = world_tap.creatures[i];
-            if (i >= count) { cs.valid = false; continue; }
+            if (i >= count) {
+                if (has_host_deaths && cs.valid && !cs.death_fired && cs.health <= 0.f) {
+                    if (const char *dcue = enemy_death_cue(cs.kind)) {
+                        if (gt < world_tap.last_death_kind_t[cs.kind] || gt - world_tap.last_death_kind_t[cs.kind] >= 0.045f) {
+                            SoundEvent dev;
+                            dev.bank = "ENEMY_DEATH"; dev.name = dcue; dev.game_time = gt; dev.has_pos = true;
+                            dev.pos[0] = cs.x; dev.pos[1] = cs.y; dev.pos[2] = cs.z;
+                            if (fire("ENEMY_DEATH", dcue, dev)) world_tap.last_death_kind_t[cs.kind] = gt;
+                        }
+                    }
+                    cs.death_fired = true;
+                }
+                cs.valid = false;
+                continue;
+            }
             const uint32_t cr = kCreatures + i * kCreatureStride;
             const uint32_t state = r.u32(cr + 0x9Cu);
             const uint32_t node = r.u32(cr + 0x04u);
             const float health = r.f32(cr + 0x1E4u);
-            if (state == 0 || state == 10 || node == 0 || !(health > 0.f)) { cs.valid = false; continue; }
             const uint32_t kind = r.u32(cr);
             const float pos[3] = {r.f32(cr + 0x2Cu), r.f32(cr + 0x30u), r.f32(cr + 0x34u)};
-            if (!std::isfinite(pos[0]) || !std::isfinite(pos[1]) || !std::isfinite(pos[2])) { cs.valid = false; continue; }
+            const bool pos_ok = std::isfinite(pos[0]) && std::isfinite(pos[1]) && std::isfinite(pos[2]);
+
+            const bool entering_dying = (state == 10 && (!cs.death_fired || cs.node != node));
+            const bool killed_same = (cs.valid && !cs.death_fired && node != 0 && node == cs.node && !(health > 0.f));
+            const bool retired_dead = (cs.valid && !cs.death_fired && (state == 0 || node == 0) && cs.health <= 0.f);
+            if (has_host_deaths && (entering_dying || killed_same || retired_dead)) {
+                const uint32_t dkind = (entering_dying || killed_same) ? kind : cs.kind;
+                if (const char *dcue = enemy_death_cue(dkind)) {
+                    if (gt < world_tap.last_death_kind_t[dkind] || gt - world_tap.last_death_kind_t[dkind] >= 0.045f) {
+                        SoundEvent dev;
+                        dev.bank = "ENEMY_DEATH"; dev.name = dcue; dev.game_time = gt; dev.has_pos = true;
+                        if ((entering_dying || killed_same) && pos_ok) {
+                            dev.pos[0] = pos[0]; dev.pos[1] = pos[1]; dev.pos[2] = pos[2];
+                        } else {
+                            dev.pos[0] = cs.x; dev.pos[1] = cs.y; dev.pos[2] = cs.z;
+                        }
+                        if (fire("ENEMY_DEATH", dcue, dev)) world_tap.last_death_kind_t[dkind] = gt;
+                    }
+                }
+                cs.death_fired = true;
+                cs.node = node;
+                cs.valid = false;
+                continue;
+            }
+            if (state == 0 || state == 10 || node == 0 || !(health > 0.f)) {
+                if (state == 0 || node == 0) cs.death_fired = false;
+                cs.valid = false;
+                continue;
+            }
+            if (!pos_ok) { cs.valid = false; continue; }
 
             const float ldx = pos[0] - listener[0], ldz = pos[2] - listener[2];
             const float dist2 = ldx * ldx + ldz * ldz;
@@ -1317,9 +1380,13 @@ struct SoundEngine::Impl {
             }
 
             if (!cs.valid || cs.node != node) {
-                cs.node = node; cs.x = pos[0]; cs.y = pos[1]; cs.z = pos[2]; cs.accum = 0.f; cs.valid = true;
+                cs.node = node; cs.kind = kind; cs.health = health;
+                cs.x = pos[0]; cs.y = pos[1]; cs.z = pos[2]; cs.accum = 0.f;
+                cs.valid = true; cs.death_fired = false;
                 continue;
             }
+            cs.kind = kind;
+            cs.health = health;
             const float dx = pos[0] - cs.x, dz = pos[2] - cs.z;
             cs.x = pos[0]; cs.y = pos[1]; cs.z = pos[2];
             const float ds = std::hypot(dx, dz);
@@ -1375,6 +1442,29 @@ struct SoundEngine::Impl {
                 world_tap.next_idle_voice_t = gt + 2.8f + rand01() * 3.0f;
             }
         }
+    }
+
+    // Returns true when `e` is a non-boss enemy arcade death cue that is already handled by our guaranteed per-kind
+    // host DEATH/* cues in update_world_taps(). The map's replace rule still mutes the low-fi arcade sample.
+    bool host_enemy_death(const SoundEvent &e) const {
+        if (!by_key.count("ENEMY_DEATH/GRUNT")) return false;
+        const std::string ub = upper(e.bank);
+        if (ub == "WAR" || ub == "VAL" || ub == "WIZ" || ub == "ARC" ||
+            ub == "DWF" || ub == "KNI" || ub == "SOR" || ub == "JES") return false;
+        std::string un = upper(e.name);
+        if (un.rfind("S_", 0) == 0) un.erase(0, 2);
+        const bool is_boss_bank = (ub == "DRAGON" || ub == "CHIMERA" || ub == "GENIE" || ub == "SPIDER" ||
+                                   ub == "PBOSS" || ub == "YETI" || ub == "WRAITH" || ub == "LICH" ||
+                                   ub == "SKORNE1" || ub == "SKORNE2" || ub == "GARM");
+        if (is_boss_bank && !(ub == "LICH" && un.rfind("MAG", 0) == 0) &&
+            !(ub == "GARM" && un.rfind("BGRUNT", 0) == 0)) return false;
+        // Golem kill: GOL<A-K>KILLCLOSE / FAR
+        if (un.size() >= 10 && un.rfind("GOL", 0) == 0 && un.find("KILL", 4) == 4) return true;
+        // Monster death: <STEM>[digit]DIE<C|F>...
+        const size_t pos = un.find("DIE");
+        if (pos != std::string::npos && pos >= 2 && pos + 3 < un.size() &&
+            (un[pos + 3] == 'C' || un[pos + 3] == 'F')) return true;
+        return false;
     }
 
     // A player footstep from the game (S_STEPROCK1/2 in play; S_STEPSTAIR/WOOD/MET/WATER/SNOW are rarer). Plays the
@@ -1989,10 +2079,11 @@ void SoundEngine::event(const SoundEvent &e) {
     const auto it = d.by_key.find(upper(e.bank) + "/" + upper(e.name));
     // A player footstep plays the material-aware host cue (STEP/PLR_*) instead of the map's arcade-step rules; those
     // rules still mute the arcade sample (replace) and play only when the map has no host step cues.
-    const bool host_step = d.player_step(e);
+    // Likewise, non-boss enemy deaths play guaranteed per-kind host cues (DEATH/*) from update_world_taps().
+    const bool host_handled = d.player_step(e) || d.host_enemy_death(e);
     if (it != d.by_key.end()) {
         ++d.st.matched;
-        if (!host_step)
+        if (!host_handled)
             for (int ri : it->second) d.start(ri, e);
     }
 }
@@ -2432,11 +2523,14 @@ void sound_engine_configure(const std::string &map_path) {
 
 void sound_engine_poll(const uint8_t *ram, size_t size) {
     auto &h = host();
-    std::shared_ptr<SoundEngine> e;
+    std::shared_ptr<SoundEngine> e, old_engine;
+    std::thread old_loader;
+    bool need_disarm = false;
     {
         std::lock_guard<std::mutex> lock(h.m);
-        if (const char *p = std::getenv("GDL_SOUND_MAP"); p && *p) h.wanted = p;  // the environment wins
+        if (const char *p = std::getenv("GDL_SOUND_MAP"); p && *p && h.wanted != p) h.wanted = p;  // the environment wins
         if (h.ready) {  // install a finished load
+            old_engine = std::move(h.engine);
             h.engine = std::move(h.ready);
             h.loaded = h.loading;
             h.loading.clear();
@@ -2444,12 +2538,15 @@ void sound_engine_poll(const uint8_t *ram, size_t size) {
             set_sound_event_sink([weak](const SoundEvent &ev) { if (auto s = weak.lock()) s->event(ev); });
         }
         if (h.loading.empty() && h.wanted != h.loaded) {
-            if (h.engine || !h.loaded.empty()) { h.engine.reset(); h.loaded.clear(); set_sound_event_sink({}); disarm(); }
-            if (h.loader.joinable()) h.loader.join();  // finished: loading is empty
+            if (h.engine || !h.loaded.empty()) { old_engine = std::move(h.engine); h.loaded.clear(); set_sound_event_sink({}); need_disarm = true; }
+            if (h.loader.joinable()) old_loader = std::move(h.loader);  // finished: loading is empty
             if (!h.wanted.empty()) start_load(h, h.wanted);
         }
         e = h.engine;
     }
+    if (need_disarm) disarm();
+    if (old_loader.joinable()) old_loader.join();
+    old_engine.reset();  // free large PCM banks outside h.m so the audio thread never stalls
     hd_gore_audio_active.store(static_cast<bool>(e), std::memory_order_relaxed);
     if (!e) {
         std::vector<PendingGoreCue> discard;

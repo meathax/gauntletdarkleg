@@ -27,7 +27,7 @@
     // unwrapped scroll offset of each slot (same units as uv_vel * seconds): the exact position of the scrolling picture. A pattern advected with
     // velocity * absolute game time jumps by (velocity change) * time every time the per-frame velocity estimate wobbles (render frames and logic ticks
     // do not line up), which flickered the ice; the position itself is monotonic.
-    float uv_phase[20][2] = {};
+    double uv_phase[20][2] = {};
     double uv_step_time[20] = {-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};      // game time of the last offset step per slot
     double uv_prev_time = -1.0;
     int fluid_realm = -1;               // realm of the frame (9 = ice): opaque water of the ice realm is frozen
@@ -43,7 +43,7 @@
         ++fluid_frame_no;
         if (!water_level) { fluid_build_boxes(ram, f, v); return; }
         const double now = st.game_time;
-        if (uv_prev_time >= 0.0 && now < uv_prev_time - 1.0) { fluid_sticky.clear(); fluid_lava_mesh.clear(); lava_bounds_cache.clear(); }   // a new scene: forget what was learnt
+        if (uv_prev_time >= 0.0 && now < uv_prev_time - 1.0) { fluid_sticky.clear(); fluid_lava_mesh.clear(); lava_bounds_cache.clear(); fluid_uv_basis_cache.clear(); }   // a new scene: forget what was learnt
         if (uv_prev_time >= 0.0 && now > uv_prev_time + 1e-4 && now < uv_prev_time + 0.5) {
             // the offsets move in steps per logic tick: a velocity taken between two render frames is 0 on frames without a tick and a multiple on
             // the others, which flipped the flow direction and speed; measure it from one step to the next instead and keep it between steps
@@ -76,7 +76,7 @@
                     // keep float precision over a long session: past 1024 texture repeats drop whole multiples of 256 (an integer
                     // number of repeats of the texture and of every aspect reduction, so the picture itself never jumps; only the
                     // advected noise of the surface shifts, once per several hours of an unbroken scroll)
-                    if (std::fabs(uv_phase[k][c]) > 1024.0f) uv_phase[k][c] = std::fmod(uv_phase[k][c], 256.0f);
+                    if (std::fabs(uv_phase[k][c]) > 1024.0) uv_phase[k][c] = std::fmod(uv_phase[k][c], 256.0);
                 }
         }
         if (now != uv_prev_time) {
@@ -86,15 +86,83 @@
         fluid_build_boxes(ram, f, v);
     }
 
-    // uv velocity of a water batch's texture in the uv space of the shader (draw constant particle.xy)
-    void fluid_flow(DrawCB& cb, const Tex* t0) {
-        if (!t0 || !t0->valid || t0->uv_slot < 0 || t0->uv_slot >= 20) return;
-        float vu = uv_vel[t0->uv_slot][0] * 256.0f, vv = uv_vel[t0->uv_slot][1] * 256.0f;
-        float pu = uv_phase[t0->uv_slot][0] * 256.0f, pv = uv_phase[t0->uv_slot][1] * 256.0f;
-        static const float red[8] = {1, 1, 0.5f, 0.5f, 0.25f, 0.25f, 0.125f, 0.125f};
+    // Object-space UV tangent basis (dP/d(glide_u), dP/d(glide_v)) per (mesh, tri_tex), computed in double precision once and cached.
+    // Computing the world-space flow velocity and displacement on the host avoids inverting noisy 2x2 pixel-quad ddx/ddy derivatives in the
+    // pixel shader, which amplified float quantization by the growing scroll phase into horizontal scanline streaks on scrolling ice/water.
+    struct FluidUvBasis { double du[3] = {}; double dv[3] = {}; bool valid = false; };
+    struct FluidUvKey {
+        const Mesh* mesh;
+        uint32_t tex;
+        bool operator==(const FluidUvKey& o) const { return mesh == o.mesh && tex == o.tex; }
+    };
+    struct FluidUvKeyHash {
+        size_t operator()(const FluidUvKey& k) const {
+            return (reinterpret_cast<uintptr_t>(k.mesh) * 1315423911ULL) ^ (static_cast<size_t>(k.tex) * 2654435761ULL);
+        }
+    };
+    std::unordered_map<FluidUvKey, FluidUvBasis, FluidUvKeyHash> fluid_uv_basis_cache;
+    const FluidUvBasis& fluid_uv_basis(const Mesh* mesh, uint32_t tri_tex) {
+        static const FluidUvBasis kEmpty{};
+        if (!mesh || mesh->pos.empty() || mesh->uv.empty()) return kEmpty;
+        const FluidUvKey key{mesh, tri_tex};
+        auto it = fluid_uv_basis_cache.find(key);
+        if (it != fluid_uv_basis_cache.end()) return it->second;
+        if (fluid_uv_basis_cache.size() > 4096) fluid_uv_basis_cache.clear();
+        FluidUvBasis b{};
+        double pu_sum[3] = {}, pv_sum[3] = {}, area_sum = 0.0;
+        const size_t np = mesh->pos.size() / 3, nu = mesh->uv.size() / 2;
+        for (const MeshTri& t : mesh->tris) {
+            if (t.tex != tri_tex) continue;
+            if (t.i0 >= np || t.i1 >= np || t.i2 >= np || t.i0 >= nu || t.i1 >= nu || t.i2 >= nu) continue;
+            const float* p0 = &mesh->pos[size_t(t.i0) * 3];
+            const float* p1 = &mesh->pos[size_t(t.i1) * 3];
+            const float* p2 = &mesh->pos[size_t(t.i2) * 3];
+            const float* u0 = &mesh->uv[size_t(t.i0) * 2];
+            const float* u1 = &mesh->uv[size_t(t.i1) * 2];
+            const float* u2 = &mesh->uv[size_t(t.i2) * 2];
+            const double dp1[3] = {double(p1[0]) - p0[0], double(p1[1]) - p0[1], double(p1[2]) - p0[2]};
+            const double dp2[3] = {double(p2[0]) - p0[0], double(p2[1]) - p0[1], double(p2[2]) - p0[2]};
+            const double du1[2] = {double(u1[0]) - u0[0], double(u1[1]) - u0[1]};
+            const double du2[2] = {double(u2[0]) - u0[0], double(u2[1]) - u0[1]};
+            const double det = du1[0] * du2[1] - du1[1] * du2[0];
+            if (std::fabs(det) < 1e-12) continue;
+            const double cr[3] = {dp1[1] * dp2[2] - dp1[2] * dp2[1], dp1[2] * dp2[0] - dp1[0] * dp2[2], dp1[0] * dp2[1] - dp1[1] * dp2[0]};
+            const double area = std::sqrt(cr[0] * cr[0] + cr[1] * cr[1] + cr[2] * cr[2]);
+            if (area < 1e-12) continue;
+            const double inv_det = area / det;
+            for (int c = 0; c < 3; ++c) {
+                pu_sum[c] += (du2[1] * dp1[c] - du1[1] * dp2[c]) * inv_det;
+                pv_sum[c] += (du1[0] * dp2[c] - du2[0] * dp1[c]) * inv_det;
+            }
+            area_sum += area;
+        }
+        if (area_sum > 0.0) {
+            for (int c = 0; c < 3; ++c) { b.du[c] = pu_sum[c] / area_sum; b.dv[c] = pv_sum[c] / area_sum; }
+            b.valid = true;
+        }
+        return fluid_uv_basis_cache.emplace(key, b).first->second;
+    }
+
+    // world-space XZ flow velocity (particle.xy) and unwrapped world-space XZ flow displacement (particle.zw) of a scrolling fluid batch
+    void fluid_flow(DrawCB& cb, const Tex* t0, const Mesh* mesh, const Mat34& world, uint32_t tri_tex) {
+        cb.particle[0] = cb.particle[1] = cb.particle[2] = cb.particle[3] = 0.0f;
+        if (!t0 || !t0->valid || t0->uv_slot < 0 || t0->uv_slot >= 20 || !mesh) return;
+        const FluidUvBasis& b = fluid_uv_basis(mesh, tri_tex);
+        if (!b.valid) return;
+        double vu = double(uv_vel[t0->uv_slot][0]) * 256.0, vv = double(uv_vel[t0->uv_slot][1]) * 256.0;
+        double pu = uv_phase[t0->uv_slot][0] * 256.0, pv = uv_phase[t0->uv_slot][1] * 256.0;
+        static const double red[8] = {1.0, 1.0, 0.5, 0.5, 0.25, 0.25, 0.125, 0.125};
         if (t0->aspect >= 2) { if (t0->aspect & 1) { vv *= red[t0->aspect]; pv *= red[t0->aspect]; } else { vu *= red[t0->aspect]; pu *= red[t0->aspect]; } }
-        cb.particle[0] = vu * cb.uvs[0]; cb.particle[1] = vv * cb.uvs[1];
-        cb.particle[2] = pu * cb.uvs[0]; cb.particle[3] = pv * cb.uvs[1];
+        const double su = std::fabs(cb.uvx[0]) > 1e-6f ? 1.0 / double(cb.uvx[0]) : 0.0;
+        const double sv = std::fabs(cb.uvx[1]) > 1e-6f ? 1.0 / double(cb.uvx[1]) : 0.0;
+        const double du_wx = (double(world[0]) * b.du[0] + double(world[3]) * b.du[1] + double(world[6]) * b.du[2]) * su;
+        const double du_wz = (double(world[2]) * b.du[0] + double(world[5]) * b.du[1] + double(world[8]) * b.du[2]) * su;
+        const double dv_wx = (double(world[0]) * b.dv[0] + double(world[3]) * b.dv[1] + double(world[6]) * b.dv[2]) * sv;
+        const double dv_wz = (double(world[2]) * b.dv[0] + double(world[5]) * b.dv[1] + double(world[8]) * b.dv[2]) * sv;
+        cb.particle[0] = static_cast<float>(-(du_wx * vu + dv_wx * vv));
+        cb.particle[1] = static_cast<float>(-(du_wz * vu + dv_wz * vv));
+        cb.particle[2] = static_cast<float>(-(du_wx * pu + dv_wx * pv));
+        cb.particle[3] = static_cast<float>(-(du_wz * pu + dv_wz * pv));
     }
 
     // ---- classification of opaque fluid surfaces: 1 lava, 2 ice (water the game draws solid: a frozen lake). Sets the shader
@@ -147,12 +215,12 @@
         if (!water) { auto it = fluid_sticky.find(tid); water = it != fluid_sticky.end() && it->second == 3; }
         return water && !fluid_level_surface(*g, world, tri_tex);
     }
-    uint32_t fluid_classify(const Tex* t0, const DrawState& ds, uint32_t tid, DrawCB& cb, float& rt_emission, bool named_lava, bool named_water, uint32_t goo = 0,
-                            bool level = true) {
+    uint32_t fluid_classify(const Tex* t0, const DrawState& ds, uint32_t tid, DrawCB& cb, float& rt_emission, bool named_lava, bool named_water, uint32_t goo,
+                            bool level, const Mesh* mesh, const Mat34& world, uint32_t tri_tex) {
         if (!t0 || !t0->valid || !ds.zwrite || (cb.flags & (F_SCREEN | F_PARTICLE | F_EXACT | F_HOST_GLOW | F_WATER))) return 0;
         if (goo && !named_lava && !named_water) {
             cb.rtpad[2] |= ((goo & 7u) << 18) | ((water_level & 3u) << 14);
-            fluid_flow(cb, t0);
+            fluid_flow(cb, t0, mesh, world, tri_tex);
             return 0;
         }
         uint32_t kind = 0;
@@ -168,7 +236,7 @@
         else if (tid != kNoTexture) { auto it = fluid_sticky.find(tid); if (it != fluid_sticky.end()) kind = it->second; }
         if (kind == 3 && !level) return 0;      // [art-surfaces] named water on a steep face: not a body of water (fluid_level_surface)
         if (!kind) return 0;
-        if (kind == 3 || kind == 1 || kind == 2) fluid_flow(cb, t0);      // lava and ice move with the scroll of their texture too (lava creeps when it does not scroll)
+        if (kind == 3 || kind == 1 || kind == 2) fluid_flow(cb, t0, mesh, world, tri_tex);      // lava and ice move with the scroll of their texture too (lava creeps when it does not scroll)
         const bool solid_reflect = kind >= 2 && water_on && water_level >= 2;        // resolved by the water resolve pass (reflection), see flush_water
         cb.rtpad[2] |= (kind << 12) | ((water_level & 3u) << 14) | (solid_reflect ? (1u << 16) : 0u);
         if (kind == 3 && water_on && ocean_water_realm()) cb.rtpad[2] |= 1u << 17;      // ocean water: see ocean_pending in scene_renderer.cpp
@@ -365,6 +433,7 @@
     void fluid_forget_textures() {
         fluid_water_names.clear(); fluid_goo_names.clear(); fluid_sticky.clear(); lava_checked.clear(); water_checked.clear();
         fluid_lava_mesh.clear();     // keyed by Mesh*: flush_caches frees the meshes right after (geo.clear()), an address can be reused by another mesh
+        fluid_uv_basis_cache.clear();
     }
     bool fluid_named_water(const GuestRam& ram, uint32_t tid) {
         if (tid == kNoTexture || !tsrc) return false;

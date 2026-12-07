@@ -774,7 +774,8 @@ void fx_gather(const GuestRam& ram, const SceneFrame& f, const ViewState& v) {
             if (b.kind != kGoreMistBurst) continue;
             if (b.material != GoreMaterial::kFlesh && b.material != GoreMaterial::kIchor &&
                 b.material != GoreMaterial::kAcid && b.material != GoreMaterial::kEctoplasm &&
-                b.material != GoreMaterial::kWood) continue;
+                b.material != GoreMaterial::kWood && b.material != GoreMaterial::kIce &&
+                b.material != GoreMaterial::kCharred) continue;
             const float age = f.state.game_time - b.born;
             if (age < -0.05f || age > 0.35f) continue;
             uint32_t bt = 0;
@@ -789,11 +790,11 @@ void fx_gather(const GuestRam& ram, const SceneFrame& f, const ViewState& v) {
             const float count_scale = gl * std::clamp(r, 0.75f, 1.45f) * scale;
             const bool aimed = (b.dir[0] * b.dir[0] + b.dir[2] * b.dir[2]) > 0.01f;
             const float dx = aimed ? b.dir[0] : 0.0f, dz = aimed ? b.dir[2] : 0.0f;
-            // Use the enemy's own blood/fluid colour from its GoreProfile (red, dark claret, green ichor, acid, ectoplasm, sap)
+            // Use the enemy's own blood/fluid or elemental death mist colour (blood, ichor, acid, ectoplasm, sap, ice frost, fire cinder, lightning ozone)
             const float rgb[3] = {
-                std::clamp(b.colour[0], 0.005f, 0.90f),
-                std::clamp(b.colour[1], 0.005f, 0.90f),
-                std::clamp(b.colour[2], 0.005f, 0.90f),
+                std::clamp(b.colour[0], 0.005f, 0.96f),
+                std::clamp(b.colour[1], 0.005f, 0.96f),
+                std::clamp(b.colour[2], 0.005f, 0.96f),
             };
             const uint32_t seed = fx_hash(h_pos, bt, fxr.frame);
 

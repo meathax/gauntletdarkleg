@@ -230,7 +230,10 @@ void GoreTracker::add_limb_bleed(std::span<const LimbBleed> bleed, GoreState& ou
         if (dry) {
             if (b.falls) continue;
             // splinters, grit or ice shards knocked off where the piece slams the floor, and a dust patch
-            const unsigned chips = std::clamp(amount_for(b.overkill ? 3u : 2u, level_) / 2u, 1u, 10u);
+            const bool is_ice_chip = (p.material == GoreMaterial::kIce);
+            const unsigned chips = is_ice_chip
+                ? std::clamp(amount_for(b.overkill ? 5u : 4u, level_) / 2u, 2u, 16u)
+                : std::clamp(amount_for(b.overkill ? 3u : 2u, level_) / 2u, 1u, 10u);
             const float land[3] = {b.land[0], b.floor_y + 0.05f, b.land[2]};
             for (unsigned i = 0; i < chips; ++i) {
                 const float a = random_unit(random) * 2.0f * kPi;
@@ -241,7 +244,9 @@ void GoreTracker::add_limb_bleed(std::span<const LimbBleed> bleed, GoreState& ou
                 chip.velocity[0] = std::cos(a) * outward + b.velocity[0] * 0.25f;
                 chip.velocity[1] = (1.8f + random_unit(random) * 3.0f) * lift;
                 chip.velocity[2] = std::sin(a) * outward + b.velocity[2] * 0.25f;
-                chip.radius = std::clamp((0.045f + random_unit(random) * 0.065f) * scale, 0.035f, 0.18f);
+                chip.radius = is_ice_chip
+                    ? std::clamp((0.060f + random_unit(random) * 0.088f) * scale, 0.048f, 0.24f)
+                    : std::clamp((0.045f + random_unit(random) * 0.065f) * scale, 0.035f, 0.18f);
                 chip.born = b.born + b.flight;
                 chip.bounce = material_bounce(p.material);
                 for (int axis = 0; axis < 3; ++axis) {
@@ -1610,16 +1615,6 @@ void GoreTracker::observe_landings(const FrameState& frame) {
                 gdl::push_gore_cue(cue, l.pos, l.at);
         }
     }
-    // Blood droplets landing on the floor (at most one wet drip splat per capture interval).
-    for (const GoreDrop& d : state_.drops) {
-        if (d.fall) continue;
-        const float land_at = d.born + d.flight;
-        if (land_at > from && land_at <= to) {
-            const float drop_pos[3] = {d.origin[0] + d.velocity[0] * d.flight, d.floor_y, d.origin[2] + d.velocity[2] * d.flight};
-            gdl::push_gore_cue("BLOOD_DROP_SPLAT", drop_pos, land_at);
-            break;
-        }
-    }
     std::erase_if(limb_lands_, [&](const LimbLand& l) { return l.at < from - 0.5f; });
 }
 
@@ -1830,13 +1825,14 @@ void GoreTracker::spawn_death(const GuestRam& ram, const FrameState& frame, unsi
     if ((element == 1 || element == 2) && (base.material == GoreMaterial::kBone || base.material == GoreMaterial::kStone ||
                                            base.material == GoreMaterial::kIce))
         p.fluid = {0.10f, 0.09f, 0.08f};
-    if (element == 3) p.fragments = static_cast<uint8_t>(std::min(36, p.fragments * 3 / 2 + 5));   // shatters
+    const bool is_ice = (p.material == GoreMaterial::kIce);
+    if (is_ice) p.fragments = static_cast<uint8_t>(std::min(48, static_cast<int>(p.fragments) * 2 + 6));   // shatters into abundant chunky ice shards
     if (element == 4) {                                                                   // dissolves: slumps
         p.fragments = static_cast<uint8_t>(std::max(3, p.fragments * 3 / 5));
         p.drops = static_cast<uint8_t>(p.drops / 2);
     }
     if (explosive || overkill) {
-        p.fragments = static_cast<uint8_t>(std::min(36, static_cast<int>(p.fragments) + (kamikaze ? 14 : explosive ? 6 : 4) + (overkill ? 4 : 0)));
+        p.fragments = static_cast<uint8_t>(std::min(is_ice ? 48 : 36, static_cast<int>(p.fragments) + (kamikaze ? 14 : explosive ? 6 : 4) + (overkill ? 4 : 0)));
         p.drops = static_cast<uint8_t>(std::min(72, static_cast<int>(p.drops) + (kamikaze ? 28 : explosive ? 16 : 8) + (overkill ? 10 : 0)));
         p.scale *= kamikaze ? 1.48f : (explosive && overkill) ? 1.38f : explosive ? 1.26f : 1.18f;
     }
@@ -1922,9 +1918,9 @@ void GoreTracker::spawn_death(const GuestRam& ram, const FrameState& frame, unsi
         const float burst_pos[3] = {center[0], center[1], center[2]};
         gdl::push_gore_cue(explosive ? "KAMIKAZE_GORE" : "BLOOD_BURST", burst_pos, now);
     }
-    // kill-type motion: ice shards fly fast and small, an acid body slumps instead of bursting
-    const float kill_speed = (element == 3 ? 1.32f : element == 4 ? 0.45f : 1.0f) * (overkill ? 1.22f : 1.0f);
-    const float kill_size = element == 3 ? 0.68f : element == 4 ? 0.85f : 1.0f;
+    // kill-type motion: ice shards burst fast and chunky, an acid body slumps instead of bursting
+    const float kill_speed = (is_ice ? 1.28f : element == 4 ? 0.45f : 1.0f) * (overkill ? 1.22f : 1.0f);
+    const float kill_size = is_ice ? 1.24f : element == 4 ? 0.85f : 1.0f;
     // Boss kills detonate across 3 staggered shockwaves (0.0s, 0.22s, 0.48s) for a cataclysmic eruption.
     auto wave_delay = [&](unsigned idx) -> float {
         if (!boss_kill) return 0.0f;
@@ -2072,9 +2068,11 @@ void GoreTracker::spawn_death(const GuestRam& ram, const FrameState& frame, unsi
     // meat/viscera gibs around the body centre alongside the severed limbs.
     const bool dismembering = dismembers() && gore_dismembers(kind) && !boss_kill;
     const unsigned base_fragments = amount_for(p.fragments, detail);
-    const unsigned fragments = dismembering ? std::max(4u, (base_fragments * 7u + 4u) / 10u + 2u) : base_fragments + 2u;
+    const unsigned fragments = is_ice
+        ? (base_fragments + 4u)
+        : (dismembering ? std::max(4u, (base_fragments * 7u + 4u) / 10u + 2u) : base_fragments + 2u);
     const float gib_scale = dismembering ? 0.62f : 0.78f;
-    const float gib_max = dismembering ? 0.24f : 0.36f;
+    const float gib_max = is_ice ? (dismembering ? 0.34f : 0.46f) : (dismembering ? 0.24f : 0.36f);
     const float bounce = material_bounce(p.material);
     const bool drip = liquid && !cauterised;
     const bool has_bones = base.material == GoreMaterial::kFlesh && element != 3 && element != 4 && p.scale >= 0.75f;
@@ -2266,12 +2264,17 @@ void GoreTracker::spawn_death(const GuestRam& ram, const FrameState& frame, unsi
             r.material = p.material;
             state_.ribbons.push_back(r);
         }
-        // A short unlit cloud of fine spray at the moment of death (fire deaths are cauterised).
+    }
+    const bool elemental_mist = (element >= 1 && element <= 4) || is_ice;
+    if (drip || elemental_mist) {
+        // Billowing volumetric death mist spray: blood/ichor/ectoplasm aerosol for normal kills,
+        // and elemental mist blasts (icy frost, fiery cinder, electric ozone, corrosive acid) for elemental kills.
         GoreBurst mist;
         std::memcpy(mist.origin, pos, sizeof(pos));
         mist.origin[1] += height * 0.55f;
         if (surface_count) std::copy_n(center.begin(), 3, mist.origin);
-        mist.radius = kamikaze ? std::max(scale * 2.55f, 2.75f) : scale * 1.45f;
+        const bool ice_blast = (element == 3 || is_ice);
+        mist.radius = kamikaze ? std::max(scale * 2.55f, 2.75f) : scale * (ice_blast ? 1.65f : 1.45f);
         mist.born = now;
         mist.kind = kGoreMistBurst;
         if (kamikaze) {
@@ -2280,10 +2283,20 @@ void GoreTracker::spawn_death(const GuestRam& ram, const FrameState& frame, unsi
             // the spray cloud is thrown out of the far side along the blow (drawn like the hit puff)
             mist.dir[0] = bx; mist.dir[2] = bz;
             mist.origin[0] += bx * scale * 0.25f; mist.origin[2] += bz * scale * 0.25f;
-            mist.radius = scale * (1.6f + 0.35f * push);
-            mist.life = 0.60f;
+            mist.radius = scale * ((ice_blast ? 1.75f : 1.6f) + 0.35f * push);
+            mist.life = ice_blast ? 0.72f : 0.60f;
         }
-        for (unsigned c = 0; c < 3; ++c) mist.colour[c] = std::min(1.0f, p.fluid[c] * (kamikaze ? 1.35f : 1.25f));
+        if (element == 1) {
+            mist.colour[0] = 0.92f; mist.colour[1] = 0.30f; mist.colour[2] = 0.04f; // fiery cinder mist blast
+        } else if (element == 2) {
+            mist.colour[0] = 0.28f; mist.colour[1] = 0.56f; mist.colour[2] = 0.95f; // electric ozone mist blast
+        } else if (ice_blast) {
+            mist.colour[0] = 0.42f; mist.colour[1] = 0.78f; mist.colour[2] = 0.96f; // glacial icy frost blast
+        } else if (element == 4) {
+            mist.colour[0] = 0.28f; mist.colour[1] = 0.72f; mist.colour[2] = 0.06f; // corrosive acid mist blast
+        } else {
+            for (unsigned c = 0; c < 3; ++c) mist.colour[c] = std::min(1.0f, p.fluid[c] * (kamikaze ? 1.35f : 1.25f));
+        }
         mist.material = p.material;
         state_.bursts.push_back(mist);
     }

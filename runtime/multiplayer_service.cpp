@@ -347,7 +347,7 @@ struct MultiplayerService::Impl {
         if(transport==Transport::Lan)lan.leave();
         runtime.stop();runtime_peers.clear();outbound.clear();
         launched_=false;launch_request_=false;launch_waiting_=false;
-        lan_start_announced_=false;ready_peers.clear();reset_session_tracking();
+        lan_start_announced_=false;ready_peers.clear();member_heroes.clear();reset_session_tracking();
         status=reason;
     }
 
@@ -484,11 +484,11 @@ struct MultiplayerService::Impl {
         if(transport==Transport::Eos&&eos) {
             eos->tick(now_ms);
             eos->set_in_game(launched_||syncing);
-            sync_pump(now_ms);
             if(!syncing)status=eos->status();
             flush_outbound();
             for(const auto& packet:eos->take_packets())
                 accept_packet(packet.from,packet.bytes);
+            sync_pump(now_ms);
         }
 #endif
         service_presence(now_ms);
@@ -783,7 +783,7 @@ bool MultiplayerService::host_lan() {
     impl_->transport=Impl::Transport::Lan;
     impl_->sync_cancel();impl_->runtime.stop();impl_->runtime_peers.clear();impl_->outbound.clear();
     impl_->launched_=false;impl_->launch_request_=false;impl_->launch_waiting_=false;
-    impl_->lan_start_announced_=false;impl_->ready_peers.clear();impl_->reset_session_tracking();
+    impl_->lan_start_announced_=false;impl_->ready_peers.clear();impl_->member_heroes.clear();impl_->reset_session_tracking();
     return impl_->lan.host();
 }
 
@@ -797,7 +797,7 @@ bool MultiplayerService::search_lan() {
     impl_->transport=Impl::Transport::Lan;
     impl_->sync_cancel();impl_->runtime.stop();impl_->runtime_peers.clear();impl_->outbound.clear();
     impl_->launched_=false;impl_->launch_request_=false;impl_->launch_waiting_=false;
-    impl_->lan_start_announced_=false;impl_->ready_peers.clear();impl_->reset_session_tracking();
+    impl_->lan_start_announced_=false;impl_->ready_peers.clear();impl_->member_heroes.clear();impl_->reset_session_tracking();
     return impl_->lan.search();
 }
 
@@ -810,7 +810,7 @@ bool MultiplayerService::host_eos(const std::string& room_name) {
     impl_->transport=Impl::Transport::Eos;
     impl_->sync_cancel();impl_->runtime.stop();impl_->runtime_peers.clear();impl_->outbound.clear();
     impl_->launched_=false;impl_->launch_request_=false;impl_->launch_waiting_=false;
-    impl_->lan_start_announced_=false;impl_->ready_peers.clear();impl_->reset_session_tracking();
+    impl_->lan_start_announced_=false;impl_->ready_peers.clear();impl_->member_heroes.clear();impl_->reset_session_tracking();
     return impl_->eos->host(room_name);
 #else
     return impl_->ensure_eos();
@@ -826,7 +826,7 @@ bool MultiplayerService::search_eos() {
     impl_->transport=Impl::Transport::Eos;
     impl_->sync_cancel();impl_->runtime.stop();impl_->runtime_peers.clear();impl_->outbound.clear();
     impl_->launched_=false;impl_->launch_request_=false;impl_->launch_waiting_=false;
-    impl_->lan_start_announced_=false;impl_->ready_peers.clear();impl_->reset_session_tracking();
+    impl_->lan_start_announced_=false;impl_->ready_peers.clear();impl_->member_heroes.clear();impl_->reset_session_tracking();
     return impl_->eos->search();
 #else
     return impl_->ensure_eos();
@@ -856,7 +856,7 @@ bool MultiplayerService::quick_join() {
         if(!impl_->ensure_eos()){impl_->status="Online play is not available right now";return false;}
         if(impl_->transport==Impl::Transport::Lan)impl_->lan.leave();
         impl_->transport=Impl::Transport::Eos;
-        impl_->outbound.clear();impl_->runtime_peers.clear();impl_->ready_peers.clear();impl_->reset_session_tracking();
+        impl_->outbound.clear();impl_->runtime_peers.clear();impl_->ready_peers.clear();impl_->member_heroes.clear();impl_->reset_session_tracking();
         impl_->eos->search();
         impl_->status="No open online games right now - searching";return false;
     }

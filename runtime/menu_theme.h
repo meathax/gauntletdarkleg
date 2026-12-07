@@ -9,6 +9,7 @@
 
 #include "imgui.h"
 #include "ui.h"
+#include <cstdint>
 #include <string>
 #include <vector>
 

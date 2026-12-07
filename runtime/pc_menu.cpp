@@ -71,9 +71,13 @@ void apply_enhancement_level(gdl::PcSettings &s,int level){
     if(level!=3)return;
     // Maximum quality: the strongest choice of every enhancement. Motion blur is a taste filter, not quality; the
     // special-attack flash / distortion switches and reduced motion are comfort switches whose last choice is the
-    // weaker one (flash off, distortion off, reduced motion on), so the preset leaves them as they are.
+    // weaker one (flash off, distortion off, reduced motion on); the remaining five are independent preferences not
+    // governed by visit_enhancement_preset(), so all four tiers leave them untouched for clean Off/Low/Medium/High round-tripping.
     for(const auto &option:gdl::graphics_options()) {
-        static constexpr const char *kept[]={"motion_blur","special_fx_flash","special_fx_distortion","reduced_motion"};
+        static constexpr const char *kept[]={
+            "motion_blur","special_fx_flash","special_fx_distortion","reduced_motion",
+            "title_cinematic_camera","hd_movies","living_slimes","slime_generators","select_3d_models"
+        };
         if(std::none_of(std::begin(kept),std::end(kept),[&](const char *k){return std::strcmp(option.key,k)==0;}))
             s.*option.member=option.choices.back().value;
     }
@@ -82,9 +86,10 @@ void apply_enhancement_level(gdl::PcSettings &s,int level){
     s.material_remaster=true;s.pbr_texture_detail="derived";s.material_maps="high";s.transparent_surfaces="enhanced";
     s.realm_atmosphere=s.ground_mist=s.battle_marks=s.projectile_feedback="on";
 }
-int matching_enhancement_level(const gdl::PcSettings &s){
+int matching_enhancement_level(const gdl::PcSettings &s,bool rt_blocked=false){
     for(int level=0;level<enhancement_levels;++level){
         gdl::PcSettings probe=s;apply_enhancement_level(probe,level);
+        if(rt_blocked)gdl::graphics_disable_ray_tracing(probe);
         if(probe==s)return level;
     }
     return -1;
@@ -101,7 +106,7 @@ bool copy_tab_fields(gdl::PcSettings &to,const gdl::PcSettings &from,int tab){
         to.render_cap=from.render_cap;to.gamma=from.gamma;to.hdr=from.hdr;to.hdr_peak=from.hdr_peak;to.hdr_paper_white=from.hdr_paper_white;
         to.ui_scale=from.ui_scale;to.show_performance=from.show_performance;to.pause_unfocused=from.pause_unfocused;to.skip_boot=from.skip_boot;to.update_check=from.update_check;
         to.console_saves=from.console_saves;to.free_play=from.free_play;to.health_gold_cost=from.health_gold_cost;
-        to.continue_countdown=from.continue_countdown;to.ingame_notifications=from.ingame_notifications;to.boss_pace=from.boss_pace;to.game_rate=from.game_rate;to.health_hint=from.health_hint;to.code_characters=from.code_characters;
+        to.continue_countdown=from.continue_countdown;to.ingame_notifications=from.ingame_notifications;to.boss_pace=from.boss_pace;to.game_rate=from.game_rate;to.health_hint=from.health_hint;
         to.colour_assist=from.colour_assist;to.hud_opacity=from.hud_opacity;to.menu_high_contrast=from.menu_high_contrast;
         return true;
     case 1: // Enhancements: the preset's options, upscaling and frame rate, HUD style, CRT look
@@ -125,6 +130,9 @@ bool copy_tab_fields(gdl::PcSettings &to,const gdl::PcSettings &from,int tab){
         to.operator_keys=from.operator_keys;to.operator_pad=from.operator_pad;to.axis_deadzone=from.axis_deadzone;
         to.stick_sensitivity=from.stick_sensitivity;to.joystick_mode=from.joystick_mode;
         to.glyph_style=from.glyph_style;to.start_opens_pause=from.start_opens_pause;
+        return true;
+    case 4: // Cheats
+        to.cheat_unlock_characters=from.cheat_unlock_characters;to.code_characters=from.code_characters;
         return true;
     default:return false;
     }
@@ -210,7 +218,7 @@ void copy_preview_fields(gdl::PcSettings &to,const gdl::PcSettings &from){
     X("audio_dynamics",audio_dynamics) X("audio_spatial",audio_spatial) X("audio_reverb",audio_reverb) X("audio_sound_design",audio_sound_design) \
     X("audio_music",audio_music) X("audio_voice",audio_voice) X("audio_ducking",audio_ducking) X("attract_sound",attract_sound) \
     X("ray_traced_lighting",ray_traced_lighting) X("ray_traced_gi",ray_traced_gi) X("draw_distance",draw_distance) \
-    X("motion_blur",motion_blur) X("gpu_fx",gpu_fx) X("decals",decals) X("path_tracing",path_tracing) X("rt_reflections",rt_reflections) X("god_rays",god_rays) \
+    X("motion_blur",motion_blur) X("gpu_fx",gpu_fx) X("decals",decals) X("path_tracing",path_tracing) X("rt_reflections",rt_reflections) X("bounce_quality",bounce_quality) X("bounce_depth",bounce_depth) X("translucent_shadows",translucent_shadows) X("god_rays",god_rays) \
     X("special_fx",special_fx) X("special_fx_flash",special_fx_flash) X("special_fx_distortion",special_fx_distortion) X("reduced_motion",reduced_motion) \
     X("contact_shadows",contact_shadows) X("parallax_relief",parallax_relief) X("water_quality",water_quality) \
     X("volumetric_lighting",volumetric_lighting) X("scene_depth_of_field",scene_depth_of_field) X("title_cinematic_camera",title_cinematic_camera) \
@@ -234,6 +242,7 @@ std::string shown(int v){return std::to_string(v);}
 std::string shown(float v){char text[32];std::snprintf(text,sizeof(text),"%.3g",double(v));return text;}
 
 std::string row_value(const gdl::PcSettings &s,const std::string &key,int player){
+    if(key=="frame_generation")return s.frame_generation!="off"?s.frame_generation:(s.interpolation?std::string("smooth"):std::string("arcade"));
 #define GDL_VALUE(name,field) if(key==name)return shown(s.field);
     GDL_MENU_FIELDS(GDL_VALUE)
 #undef GDL_VALUE
@@ -246,6 +255,7 @@ std::string row_value(const gdl::PcSettings &s,const std::string &key,int player
 
 void row_reset(gdl::PcSettings &s,const std::string &key,int player){
     const gdl::PcSettings d;
+    if(key=="frame_generation"){s.frame_generation=d.frame_generation;s.interpolation=d.interpolation;return;}
 #define GDL_RESET(name,field) if(key==name){s.field=d.field;sync_companions(s,key);return;}
     GDL_MENU_FIELDS(GDL_RESET)
 #undef GDL_RESET
@@ -858,6 +868,7 @@ struct PcMenu::Impl {
             if(transaction.requires_revert()){transaction.revert();return true;}
             if(event.type==SDL_EVENT_KEY_DOWN&&event.key.scancode==SDL_SCANCODE_ESCAPE&&ImGui::GetCurrentContext()){
                 if(ImGui::IsPopupOpen(nullptr,ImGuiPopupFlags_AnyPopupId|ImGuiPopupFlags_AnyPopupLevel)){
+                    profile_dialog=ProfileDialog::None;
                     ImGui::ClosePopupToLevel(0,true);return true;
                 }
                 if(ImGui::GetActiveID()){ImGui::ClearActiveID();return true;}
@@ -920,8 +931,9 @@ struct PcMenu::Impl {
         if(s.window_mode=="fullscreen")row("Refresh rate","Exclusive fullscreen refresh rate. Automatic uses the monitor's preferred rate.",[&](float width){
             static constexpr unsigned rates[]={0,60,75,90,100,120,144,165,180,200,240,360};
             std::vector<std::string> names={"Automatic","60 Hz","75 Hz","90 Hz","100 Hz","120 Hz","144 Hz","165 Hz","180 Hz","200 Hz","240 Hz","360 Hz"};
-            int index=0;for(unsigned i=0;i<12;++i)if(s.fullscreen_refresh==rates[i])index=int(i);
-            if(ui::dropdown("##refresh",names,index,width))s.fullscreen_refresh=rates[index];
+            int index=-1;for(unsigned i=0;i<12;++i)if(s.fullscreen_refresh==rates[i])index=int(i);
+            if(index<0){names.push_back(std::to_string(s.fullscreen_refresh)+" Hz (custom)");index=int(names.size()-1);}
+            if(ui::dropdown("##refresh",names,index,width)&&index>=0&&index<12)s.fullscreen_refresh=rates[index];
         },"fullscreen_refresh");
         if(scene_ok())setting_row("widescreen","Widescreen","Fills the width of your display with the 3D view; the HUD keeps its arcade layout.",[&](float){
             if(ui::toggle("##widescreen",s.widescreen)){
@@ -1157,7 +1169,7 @@ struct PcMenu::Impl {
         quality_rows();          // options extras: Detect best settings
         row("Preset","Off is the original arcade look. High turns every enhancement on at maximum quality. Changing any option below shows Custom.",[&](float width){
             static const std::vector<std::string> labels={"Off","Low","Medium","High"};
-            int index=matching_enhancement_level(s);
+            int index=matching_enhancement_level(s,!ray_tracing_block().empty());
             if(ui::dropdown("##enhancement_preset",labels,index,width,"Custom")){
                 apply_enhancement_level(s,index);
                 rt_for_fog=false;   // the preset chose the lighting tier: fog off must not switch it off later
@@ -1187,9 +1199,13 @@ struct PcMenu::Impl {
                  "FSR Quality","FSR Balanced","FSR Performance","FSR Ultra Performance",
                  "XeSS Ultra Quality","XeSS Quality","XeSS Balanced","XeSS Performance","MSAA 2x (no ray tracing)","MSAA 4x (no ray tracing)","MSAA 8x (no ray tracing)"},s.aa_mode,width);
             if(selected&&s.aa_mode!="off")need_scene();
-            if(selected&&s.aa_mode.compare(0,4,"msaa")==0&&(s.ray_traced_lighting!="off"||s.ray_traced_gi!="off"||s.path_tracing!="off"||s.rt_reflections!="off")){
-                s.ray_traced_lighting=s.ray_traced_gi=s.path_tracing=s.rt_reflections=s.volumetric_lighting="off";rt_for_fog=false;
-                set_feedback("Ray tracing turned off for MSAA (use DLAA or an upscaler to combine with ray tracing).");
+            if(selected&&s.aa_mode.compare(0,4,"msaa")==0){
+                const bool cleared_rt=gdl::graphics_disable_ray_tracing(s);
+                const bool cleared_extra=s.water_quality!="off"||s.contact_shadows!="off"||s.volumetric_lighting!="off";
+                if(cleared_rt||cleared_extra){
+                    s.water_quality=s.contact_shadows=s.volumetric_lighting="off";rt_for_fog=false;
+                    set_feedback("Ray tracing, water and contact shadows turned off for MSAA (use DLAA or an upscaler to combine them).");
+                }
             }
         });
         // One control for smooth high frame rates: built-in motion interpolation, optionally with vendor frame generation.

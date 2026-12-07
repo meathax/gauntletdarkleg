@@ -5,7 +5,7 @@
     bool syncing=false,sync_guest_ready=false,sync_captured=false;
     bool sync_failed=false;
     bool sync_have_begin=false; // guest: the authority's Begin for this sync was accepted
-    uint64_t sync_epoch=0,sync_sequence=0,sync_started=0,sync_hash=0;
+    uint64_t sync_epoch=0,sync_sequence=0,sync_started=0,sync_hash=0,sync_ready_hash=0;
     uint64_t sync_ready_next=0; // guest: earliest UI time for the next Ready repeat
     uint64_t sync_request_ms=0; // guest: last checkpoint Request sent while waiting for Begin
     uint64_t sync_failed_at=0,sync_settled_ms=0;
@@ -58,10 +58,15 @@
         for(const auto& m:roster_entries())current.emplace(m.id,m.player);
         if(hosting_unlocked()) {
             for(const auto& [id,player]:applied_members) {
-                if(current.count(id)||!runtime_peers.count(id))continue;
+                if(current.count(id))continue;
+                member_heroes.erase(id);
+                if(!runtime_peers.count(id))continue;
                 if(!runtime.disconnect(id)){status=runtime.last_error();continue;}
                 runtime_peers.erase(id);
             }
+        } else {
+            for(const auto& [id,player]:applied_members)
+                if(!current.count(id))member_heroes.erase(id);
         }
         applied_members=std::move(current);
         applied_roster_key=roster_key();
@@ -78,13 +83,13 @@
         syncing=sync_guest_ready=sync_captured=sync_failed=false;
         sync_state.clear();sync_receiver.clear();sync_offsets.clear();sync_ready.clear();sync_resumed.clear();
         sync_headers.clear();sync_accepted.clear();sync_early_inputs.clear();
-        sync_roster_key.clear();applied_roster_key.clear();sync_authority.clear();sync_ready_next=0;
+        sync_roster_key.clear();applied_roster_key.clear();sync_authority.clear();sync_ready_next=0;sync_ready_hash=0;
         applied_members.clear();sync_have_begin=false;sync_failed_at=0;sync_retries=0;
     }
     void sync_begin(uint64_t now) {
         const bool migrating=launched_&&!sync_authority.empty()&&sync_authority!=owner_id();
         syncing=true;sync_guest_ready=sync_captured=sync_failed=sync_have_begin=false;sync_failed_at=0;
-        sync_started=now;sync_authority=owner_id();sync_roster_key=roster_key();sync_ready_next=0;
+        sync_started=now;sync_authority=owner_id();sync_roster_key=roster_key();sync_ready_next=0;sync_ready_hash=0;
         sync_state.clear();sync_receiver.clear();sync_offsets.clear();sync_ready.clear();sync_resumed.clear();
         sync_headers.clear();sync_accepted.clear();sync_early_inputs.clear();
         runtime.stop();runtime_peers.clear();outbound.clear();
@@ -146,21 +151,25 @@
             if(std::string(packet.payload.begin(),packet.payload.end())!=roster_key())return;
             if(peer==sync_authority&&packet.epoch<=sync_epoch) {
                 if(packet.epoch==sync_epoch&&syncing&&!sync_failed)
-                    transport_send(peer,encode_sync({SyncMessage::Accepted,sync_epoch}),true);
+                    transport_send(peer,encode_sync({SyncMessage::Accepted,sync_epoch,0,0,0,local_hero}),true);
                 return;
             }
             sync_begin(now);sync_epoch=packet.epoch;sync_authority=peer;
-            try {sync_receiver.begin(packet.total,packet.hash);sync_have_begin=true;transport_send(peer,encode_sync({SyncMessage::Accepted,sync_epoch}),true);}
+            try {sync_receiver.begin(packet.total,packet.hash);sync_have_begin=true;transport_send(peer,encode_sync({SyncMessage::Accepted,sync_epoch,0,0,0,local_hero}),true);}
             catch(const std::exception& ex){sync_failed=true;error=ex.what();}
             return;
         }
         if(!syncing||packet.epoch!=sync_epoch||owner!=sync_authority||sync_failed)return;
-        if(packet.kind==SyncMessage::Accepted&&hosting_unlocked())sync_accepted[peer]=true;
+        if(packet.kind==SyncMessage::Accepted&&hosting_unlocked()) {
+            if(!packet.payload.empty()&&packet.payload.size()<=1024)member_heroes[peer]=packet.payload;
+            sync_accepted[peer]=true;
+        }
         else if(packet.kind==SyncMessage::Data&&peer==owner&&!hosting_unlocked()) {
             if(!sync_receiver.append(packet)){sync_failed=true;error="Invalid checkpoint stream";}
         } else if(packet.kind==SyncMessage::Ready&&hosting_unlocked()) {
             if(packet.hash==sync_hash)sync_ready[peer]=true;
         } else if(packet.kind==SyncMessage::Resume&&peer==owner&&sync_guest_ready&&roster_key()==sync_roster_key) {
+            if(!packet.payload.empty()&&seat_sink)seat_sink(packet.payload);
             sync_finish();
         }
     }
@@ -220,8 +229,8 @@
             // and rehash the whole checkpoint.
             if(sync_guest_ready&&now>=sync_ready_next) {
                 sync_ready_next=now+250;
-                const auto hash=checkpoint_hash(sync_receiver.bytes());
-                transport_send(owner,encode_sync({SyncMessage::Ready,sync_epoch,0,0,hash}),true);
+                if(!sync_ready_hash)sync_ready_hash=checkpoint_hash(sync_receiver.bytes());
+                transport_send(owner,encode_sync({SyncMessage::Ready,sync_epoch,0,0,sync_ready_hash}),true);
             }
             return;
         }
@@ -252,10 +261,14 @@
             }
         }
         if(all_ready&&sync_guest_ready) {
+            const auto table=seat_table();
             bool sent=true;
             for(const auto& m:roster_entries())if(!m.local&&!sync_resumed.count(m.id)) {
-                if(sync_send(m.id,SyncMessage::Resume))sync_resumed[m.id]=true;else sent=false;
+                if(sync_send(m.id,SyncMessage::Resume,0,table))sync_resumed[m.id]=true;else sent=false;
             }
-            if(sent)sync_finish();
+            if(sent) {
+                if(!table.empty()&&seat_sink)seat_sink(table);
+                sync_finish();
+            }
         }
     }

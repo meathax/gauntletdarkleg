@@ -285,9 +285,11 @@ InterpResult SceneInterpolator::interpolate(const SceneFrame& a, const SceneFram
     }
     used_a_.assign(na, 0);
 
-    auto emit = [&](const SceneObject& src, const Mat34& world_raw, uint8_t kind, uint8_t reason, int ia, int ib) -> SceneObject& {
+    auto emit = [&](const SceneObject& src, const Mat34& world_raw, uint8_t kind, uint8_t reason, int ia, int ib,
+                    bool force_scale = false) -> SceneObject& {
         out.objects.push_back(src);
         SceneObject& o = out.objects.back();
+        if (force_scale) o.has_scale = 1;
         o.mv_raw = mat_concat(v.view_matrix, world_raw);
         o.model_view = o.mv_raw;
         if (o.billboard_applied) apply_billboard(o.model_view, o.billboard_applied, o.has_scale != 0, st.billboard_rot);
@@ -348,7 +350,8 @@ InterpResult SceneInterpolator::interpolate(const SceneFrame& a, const SceneFram
         res.max_object_step = std::max(res.max_object_step, d);
         // shape and state from B, except across a model swap in the first half
         const SceneObject& src = (kind == kObjSwapMatched && first_half) ? oa : ob;
-        SceneObject& o = emit(src, mat_interpolate(wa, wb, t), kind, kExNone, ia, static_cast<int>(ib));
+        SceneObject& o = emit(src, mat_interpolate(wa, wb, t), kind, kExNone, ia, static_cast<int>(ib),
+                              oa.has_scale != 0 || ob.has_scale != 0);
         o.transparency = static_cast<int16_t>(std::lround(lerp(oa.transparency, ob.transparency, t)));
         o.bright = static_cast<int16_t>(std::lround(lerp(oa.bright, ob.bright, t)));
         o.colour = lerp_colour(oa.colour, ob.colour, t);

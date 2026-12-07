@@ -376,7 +376,7 @@ private:
         return false;
     }
     void visit(const GuestRam& s, SceneFrame& f, uint32_t node, const Mat34& parent, unsigned depth,
-               bool in_alpha, bool include_culled);
+               bool in_alpha, bool include_culled, bool in_scale = false);
     void read_state(const GuestRam& s, SceneFrame& f);
     void read_alpha_lists(const GuestRam& s, SceneFrame& f);
     void read_special(const GuestRam& s, SceneFrame& f);

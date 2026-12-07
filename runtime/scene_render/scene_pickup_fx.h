@@ -1833,10 +1833,17 @@ public:
         return level;
     }
     template <class Ram> void scan(const Ram& ram) {
-        node_item_.clear(); items_.clear();
+        node_item_.clear(); items_.clear(); item_roots_.clear();
         const uint32_t base = ram.u32(0x8021CDA8u);
         const int32_t n = static_cast<int32_t>(ram.u32(0x8021CDA0u));
         if (n <= 0 || n > 4096 || !ram.ok(base, static_cast<uint32_t>(n) * 0xD8u)) return;
+        for (int32_t i = 0; i < n; ++i) {
+            const uint32_t it = base + static_cast<uint32_t>(i) * 0xD8u;
+            if (static_cast<int16_t>(ram.u16(it + 0xACu)) == -1) continue;
+            const uint32_t node = ram.u32(it + 4);
+            if (node && ram.ok(node, 0x24u)) item_roots_.insert(node);
+        }
+        std::vector<std::pair<uint32_t, uint32_t>> world_enters, pickup_enters;
         for (int32_t i = 0; i < n; ++i) {
             const uint32_t it = base + static_cast<uint32_t>(i) * 0xD8u;
             if (static_cast<int16_t>(ram.u16(it + 0xACu)) == -1) continue;
@@ -1876,16 +1883,18 @@ public:
                 else if (std::strcmp(name, "TREAS_MISC4") == 0) item.band = 9;
             }
             items_.push_back(item);
-            node_item_[node] = idx;
-            enter(ram, ram.u32(node + 0x1Cu), idx, 0);
+            (cls == 1 ? pickup_enters : world_enters).emplace_back(node, idx);
         }
+        for (const auto& [node, idx] : world_enters) { node_item_[node] = idx; enter(ram, ram.u32(node + 0x1Cu), idx, 0); }
+        for (const auto& [node, idx] : pickup_enters) { node_item_[node] = idx; enter(ram, ram.u32(node + 0x1Cu), idx, 0); }
     }
     // The item a draw belongs to (parent is the item or below it, or the mesh hangs on the item node itself), or -1.
     int item_of(const gdl::scene::SceneObject& o) const {
-        auto it = node_item_.find(o.parent);
+        auto it = node_item_.find(o.node);
         if (it != node_item_.end()) return static_cast<int>(it->second);
-        it = node_item_.find(o.node);
-        return (it != node_item_.end() && items_[it->second].node == o.node) ? static_cast<int>(it->second) : -1;
+        if (item_roots_.count(o.node)) return -1;
+        it = node_item_.find(o.parent);
+        return it != node_item_.end() ? static_cast<int>(it->second) : -1;
     }
     // The blob shadow under the item (a flat card of at most 8 triangles: type 11, or type 9 under the elemental icons)
     // stays and does not count for the effect's size; everything else of the item is the arcade's effect.
@@ -1929,10 +1938,12 @@ public:
 
 private:
     std::unordered_map<uint32_t, uint32_t> node_item_;
+    std::unordered_set<uint32_t> item_roots_;
     std::vector<Item> items_;
     std::unordered_map<std::string, int> noted_;
     template <class Ram> void enter(const Ram& ram, uint32_t child, uint32_t idx, unsigned depth) {
-        for (unsigned k = 0; child && k < 16 && depth < 4 && ram.ok(child, 0x24u); ++k, child = ram.u32(child + 0x20u)) {
+        for (unsigned k = 0; child && k < 64 && depth < 8 && ram.ok(child, 0x24u); ++k, child = ram.u32(child + 0x20u)) {
+            if (item_roots_.count(child)) continue;
             node_item_[child] = idx;
             enter(ram, ram.u32(child + 0x1Cu), idx, depth + 1);
         }

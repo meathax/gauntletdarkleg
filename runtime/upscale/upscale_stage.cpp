@@ -476,8 +476,15 @@ GpuImage PresenterStage::evaluate(const FrameTime& time, ID3D12GraphicsCommandLi
     const bool temporal = in.temporal_inputs_valid;
     Upscaler* u = nullptr;
     if (temporal) {
-        m.ensure(outW, outH, in.width, in.height);
-        u = m.up.get();
+        // Always maintain the upscaler at the SDK's optimal render resolution for (outW, outH, quality).
+        // Passing in.width/in.height here would lock DLSS/FSR/XeSS to a stale input size (such as a 4K
+        // frame rendered while Streamline was still starting in the background, or a held frame from
+        // before a quality change), which render_request() would then hand back forever. If this frame
+        // does not match the upscaler's render size yet, copy it for this transition frame so the next
+        // render_request() resizes the scene renderer cleanly.
+        m.ensure(outW, outH, 0, 0);
+        if (m.up && !m.upIsCopy && m.up->renderWidth() == in.width && m.up->renderHeight() == in.height)
+            u = m.up.get();
     }
     if (!u || m.upIsCopy) {
         if (!m.copy) {

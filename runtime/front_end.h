@@ -62,7 +62,7 @@ public:
     void set_player(int player){player_=player<0?0:player>3?3:player;}
     void set_game_ready(bool ready);
     void set_status(std::string text){status_=std::move(text);}
-    // Pause menu: the health item's detail ("P1 - 125 gold (you have 900)"); empty: the arcade's "Add Health".
+    // Pause menu: the health item's detail ("P1 - 250 gold (you have 900)"); empty: the arcade's "Add Health".
     void set_health_detail(std::string text){health_detail_=std::move(text);}
     void set_online_presence(OnlinePresence presence){presence_=presence;}
     // Title only: a small "Update available" note in the bottom-right corner.

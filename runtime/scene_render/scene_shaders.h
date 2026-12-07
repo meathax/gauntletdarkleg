@@ -1355,34 +1355,16 @@ float3 fl_world(VsOut i) {
 uint fluid_tier() { return (rtpad2 >> 14u) & 3u; }      // water_quality: 1 standard, 2 enhanced, 3 ultra
 float3 water_waves(float2 p, float t, uint tier, float2 fdir, float fs, float fphase);      // defined with the water pass below
 float water_caustic(float2 p, float t, uint tier);
-// flow of the scrolling texture of this draw (host: particle.xy = uv units per second) as a world direction and a speed in world units per second
+// flow of the scrolling texture of this draw (host: particle.xy = world xz velocity in world units per second, particle.zw = world xz displacement)
 void fluid_flow_dir(VsOut i, out float2 dir, out float speed) {
     dir = float2(1.0, 0.0); speed = 0.0;
-    if (dot(particle.xy, particle.xy) < 1e-10) return;
-    const float2 fuv = (flags & F_AFFINE) ? i.uvn : i.uv;
-    const float2 fdx = ddx(fuv), fdy = ddy(fuv);
-    const float fdet = fdx.x * fdy.y - fdx.y * fdy.x;
-    if (abs(fdet) < 1e-14) return;
-    const float3 pu = (fdy.y * ddx(i.vp.xyz) - fdx.y * ddy(i.vp.xyz)) / fdet;
-    const float3 pv = (fdx.x * ddy(i.vp.xyz) - fdy.x * ddx(i.vp.xyz)) / fdet;
-    // particle.xy is the velocity of the texture offset; the picture moves the other way (uv' = uv + offset), and the water flows with the picture
-    const float3 wv = -(pu * particle.x + pv * particle.y);
-    const float2 fw = float2(dot(world_x.xyz, wv), dot(world_z.xyz, wv));
-    const float m = length(fw);
-    if (m > 1e-4) { dir = fw / m; speed = min(m, 8.0); }      // world units per second
+    const float m = length(particle.xy);
+    if (m > 1e-4) { dir = particle.xy / m; speed = min(m, 8.0); }      // world units per second
 }
-// how far the picture has travelled over the surface since the scroll began, as a world xz displacement (host: particle.zw = the unwrapped uv offset).
-// Exact and continuous, unlike velocity * game time, which jumps whenever the per-frame velocity estimate changes.
+// how far the picture has travelled over the surface since the scroll began, as a world xz displacement (computed per-batch in double precision on the host:
+// avoids inverting noisy 2x2 pixel-quad ddx/ddy derivatives which amplified quantization into horizontal scanline streaks as the scroll phase grew).
 float2 fluid_flow_shift(VsOut i) {
-    if (dot(particle.zw, particle.zw) < 1e-12) return float2(0.0, 0.0);
-    const float2 fuv = (flags & F_AFFINE) ? i.uvn : i.uv;
-    const float2 fdx = ddx(fuv), fdy = ddy(fuv);
-    const float fdet = fdx.x * fdy.y - fdx.y * fdy.x;
-    if (abs(fdet) < 1e-14) return float2(0.0, 0.0);
-    const float3 pu = (fdy.y * ddx(i.vp.xyz) - fdx.y * ddy(i.vp.xyz)) / fdet;
-    const float3 pv = (fdx.x * ddy(i.vp.xyz) - fdy.x * ddx(i.vp.xyz)) / fdet;
-    const float3 wv = -(pu * particle.z + pv * particle.w);
-    return float2(dot(world_x.xyz, wv), dot(world_z.xyz, wv));
+    return particle.zw;
 }
 // opaque water (a river or moat the game draws solid, a scrolling texture): animated ripple normals along the flow, fresnel
 // reflection of the level's sky, sun glints and light patterns moving over the texture. No refraction: nothing is seen through it.
@@ -1490,7 +1472,7 @@ float3 lv_vor_s(float2 p) {
 }
 // normal bent by a height field (surface gradient, Mikkelsen): dHdx / dHdy are the screen derivatives of the height in world units
 float3 lv_bump(float3 n, float3 P, float dHdx, float dHdy, float k) {
-    const float3 dpdx = ddx(P), dpdy = ddy(P);
+    const float3 dpdx = ddx_fine(P), dpdy = ddy_fine(P);
     const float3 r1 = cross(dpdy, n), r2 = cross(n, dpdx);
     const float det = dot(dpdx, r1);
     if (abs(det) < 1e-12) return n;
@@ -1725,7 +1707,7 @@ float2 ice_plane(float3 wp, float3 wn) {
 // fade of a pattern of the given period (pattern-plane units) once a pixel covers more than ~1/8 of it: detail finer than a few pixels
 // only aliases, and on drifting ice/water the aliasing reads as a flickering speckle (foot = pattern units per pixel)
 float ice_detail(float period, float foot) { return 1.0 - smoothstep(period * 0.125, period * 0.33, foot); }
-float ice_foot(float2 q) { return max(length(float2(ddx(q.x), ddx(q.y))), length(float2(ddy(q.x), ddy(q.y)))); }
+float ice_foot(float2 q) { return max(length(float2(ddx_fine(q.x), ddx_fine(q.y))), length(float2(ddy_fine(q.x), ddy_fine(q.y)))); }
 float3 ice_surface(VsOut i, float3 n0, float3 wn, float2 q, bool bumped, out float gloss, out float frost, out float snow) {
     const float up = saturate(wn.y);
     const float foot = ice_foot(q);
@@ -1740,22 +1722,23 @@ float3 ice_surface(VsOut i, float3 n0, float3 wn, float2 q, bool bumped, out flo
     float fn = 0.0;
     if (n1f > 0.31) fn = (2.0 * n1f + lv_noise(float2(1.6 * pf.x + 1.2 * pf.y, -1.2 * pf.x + 1.6 * pf.y) + 17.3)) * (1.0 / 3.0);
     frost = smoothstep(0.54, 0.80, fn) * (0.35 + 0.65 * up);
-    const float2 ps = float2(q.x * 0.10, q.y * 0.36) + float2(7.7, 3.1);
+    const float sw = (lv_noise(q * 0.08 + float2(11.3, 5.9)) - 0.5) * 1.4;
+    const float2 ps = float2(q.x * 0.10 + sw * 0.18, q.y * 0.34 - sw * 0.32) + float2(7.7, 3.1);
     const float n1s = lv_noise(ps);
     float sn = 0.0;
-    if (n1s > 0.43) sn = (2.0 * n1s + lv_noise(float2(1.6 * ps.x + 1.2 * ps.y, -1.2 * ps.x + 1.6 * ps.y) + 17.3)) * (1.0 / 3.0);
-    // drifts are broken up by a fine mottle: a solid white patch of several units reads as a glowing column (and mirrors like one)
-    snow = smoothstep(0.62, 0.70, sn) * smoothstep(0.5, 0.85, up);
+    if (n1s > 0.35) sn = (2.0 * n1s + lv_noise(float2(1.6 * ps.x + 1.2 * ps.y, -1.2 * ps.x + 1.6 * ps.y) + 17.3)) * (1.0 / 3.0);
+    // drifts are broken up by a fine mottle and soft edges so they read as wind-swept snow/slush rather than hard white cutouts
+    snow = smoothstep(0.55, 0.78, sn) * smoothstep(0.5, 0.85, up);
     // (soft, lower-frequency mottle: the former hard 2.3/unit holes made a leopard speckle that shimmered as the water drifted;
     // it fades to its mean where it gets too fine for the pixel)
     if (snow > 0.0) {
         const float mk = ice_detail(1.0 / 1.5, foot);
-        const float w = 0.10 + 1.2 * foot * 1.5;                                    // edge width grows with the footprint
-        const float m = smoothstep(0.50 - 0.20 - w, 0.50 + 0.20 + w, lv_noise(q * 1.5 + 17.0));
-        snow *= lerp(0.70, 0.45 + 0.55 * m, mk) * 0.85;
+        const float w = 0.12 + 1.2 * foot * 1.5;                                    // edge width grows with the footprint
+        const float m = smoothstep(0.50 - 0.22 - w, 0.50 + 0.22 + w, lv_noise(q * 1.5 + 17.0));
+        snow *= lerp(0.72, 0.48 + 0.52 * m, mk) * 0.72;
     }
-    gloss = saturate(1.0 - max(snow, frost * 0.85));
-    return bumped ? lv_bump(n0, i.vp.xyz, ddx(H), ddy(H), 2.2) : n0;
+    gloss = saturate(1.0 - max(snow, frost * 0.80));
+    return bumped ? lv_bump(n0, i.vp.xyz, ddx_fine(H), ddy_fine(H), 2.2) : n0;
 }
 float3 ice_shade(VsOut i, float3 c, float3 base, float3 nrm) {
     const float t = jit.z;
@@ -1769,7 +1752,7 @@ float3 ice_shade(VsOut i, float3 c, float3 base, float3 nrm) {
     float3 wp = fl_world(i);
     wp.xz -= fluid_flow_shift(i) * 0.5;                              // 0 where the game does not scroll the texture
     const float2 q = ice_plane(wp, wn);
-    const float foot = max(length(float2(ddx(q.x), ddx(q.y))), length(float2(ddy(q.x), ddy(q.y))));
+    const float foot = ice_foot(q);
     float gloss, frost, snow;
     const float3 nb = ice_surface(i, n0, wn, q, true, gloss, frost, snow);
     const float up = saturate(wn.y);
@@ -1784,7 +1767,7 @@ float3 ice_shade(VsOut i, float3 c, float3 base, float3 nrm) {
     const float L = clamp(texture_luma(c) / max(texture_luma(base), 0.05), 0.12, 1.3);
     // body: thin ice is pale, thick ice deep blue-green; the arcade colour only tints it
     const float th = saturate((lv_noise(q * 0.05 + 40.0) - 0.5) * 2.6 + 0.5);
-    const float3 deep = lerp(float3(0.40, 0.66, 0.92), float3(0.03, 0.20, 0.46), th);
+    const float3 deep = lerp(float3(0.36, 0.70, 0.94), float3(0.02, 0.17, 0.42), th);
     const float bright = clamp(texture_luma(blur) * 2.4, 0.30, 1.2);                   // keep the authored depth: dark ice stays dark
     float3 col = lerp(deep * bright, blur * float3(0.80, 1.0, 1.25), 0.40);
     col *= lerp(1.0, clamp(base / max(blur, float3(0.04, 0.04, 0.04)), 0.75, 1.3), 0.10);
@@ -1832,7 +1815,7 @@ float3 ice_shade(VsOut i, float3 c, float3 base, float3 nrm) {
     col += float3(0.05, 0.12, 0.20) * (0.4 + 0.6 * ndl * sun) * L;      // light carried through the ice
     // frost: fine white crystals on the cold side; snow drifts on top
     const float crystal = frost > 0.05 ? 1.0 + 0.30 * (lv_noise(q * 14.0) - 0.5) * ice_detail(1.0 / 14.0, foot) : 1.0;
-    col = lerp(col, float3(0.84, 0.91, 0.97) * (0.40 + 0.60 * L) * crystal, frost * 0.80);
+    col = lerp(col, float3(0.84, 0.91, 0.97) * (0.40 + 0.60 * L) * crystal, frost * 0.68);
     col = lerp(col, float3(0.93, 0.96, 1.00) * (0.30 + 0.55 * L + 0.35 * ndl * sun), snow);
     // sharp specular and sky mirror (the resolve pass takes over where it runs): clear parts only
     const float ndv = saturate(dot(nb, V));

@@ -479,7 +479,9 @@ public:
                 b.material != gdl::scene::GoreMaterial::kIchor &&
                 b.material != gdl::scene::GoreMaterial::kAcid &&
                 b.material != gdl::scene::GoreMaterial::kEctoplasm &&
-                b.material != gdl::scene::GoreMaterial::kWood) continue;
+                b.material != gdl::scene::GoreMaterial::kWood &&
+                b.material != gdl::scene::GoreMaterial::kIce &&
+                b.material != gdl::scene::GoreMaterial::kCharred) continue;
             const double age = time - static_cast<double>(b.born);
             if (age < -0.05 || age > 0.35) continue;
             uint32_t bt = 0;
@@ -532,7 +534,7 @@ public:
             Puff p;
             p.r = base_r;
             p.has_custom_rgb = true;
-            for (int k = 0; k < 3; ++k) p.custom_rgb[k] = std::clamp(b.colour[k], 0.005f, 0.90f);
+            for (int k = 0; k < 3; ++k) p.custom_rgb[k] = std::clamp(b.colour[k], 0.005f, 0.96f);
             if (aimed) {
                 const float push_speed = std::clamp(b.radius * 1.1f, 0.9f, 2.2f);
                 p.push_vel[0] = b.dir[0] * push_speed;

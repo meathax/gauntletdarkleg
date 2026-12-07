@@ -58,7 +58,7 @@ inline const char *gore_landing_cue_name(unsigned material, bool first) {
     switch (material) {
         case 0: return first ? "GIB_FLESH_LAND" : nullptr;
         case 1: case 7: return first ? "GIB_SLIME_SPLAT" : nullptr;
-        case 2: return "GIB_BONE_CLATTER";
+        case 2: return nullptr; // bone landing clatter removed
         case 3: return "GIB_WOOD_CLACK";
         case 4: case 8: return first ? "GIB_STONE_CRUMBLE" : nullptr;
         case 5: return first ? "GIB_ICE_SHATTER" : nullptr;
@@ -142,7 +142,7 @@ inline unsigned landing_sound(unsigned material, bool first) {
     switch (material) {
         case 0: return first ? MeatSlap : 0u;
         case 1: case 7: return first ? SlimeSplat : 0u;
-        case 2: return BoneClatter;
+        case 2: return 0u; // bone landing clatter removed
         case 3: return WoodKnock;
         case 4: case 8: return first ? StoneThud : 0u;
         case 5: return first ? IceShatter : 0u;

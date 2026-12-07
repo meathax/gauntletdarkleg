@@ -20,7 +20,7 @@ std::vector<float> vegas_pcm_to_stereo(const int16_t *samples,size_t frames);
 // ceiling -1 dBFS) so the boosted signal never clips. Gain 0 dB is the exact
 // unity conversion. The setter, level diagnostics and processing state are
 // synchronized for the platform callback and diagnostic/reporting threads.
-constexpr float kDefaultHostOutputGainDb=12.0f,kMaxHostOutputGainDb=24.0f;
+constexpr float kDefaultHostOutputGainDb=0.0f,kMaxHostOutputGainDb=24.0f;
 void set_host_output_gain_db(float db);   // clamped to 0..kMaxHostOutputGainDb
 float host_output_gain_db();
 struct HostOutputLevelStats { uint64_t frames=0,limited_frames=0; float peak_in=0,peak_out=0; };

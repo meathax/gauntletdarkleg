@@ -37,7 +37,7 @@ struct PcSettings {
     bool start_opens_pause=true;
     bool update_check=true; // title screen: a small note when a newer release is published (runtime/update_check.h)
     float volume=1.0f;
-    float audio_boost_db=12.0f; // host makeup gain with limiter (audio_output.h), 0..24 dB
+    float audio_boost_db=0.0f; // host makeup gain with limiter (audio_output.h), 0..24 dB
     float audio_music_volume=100.0f;   // music stem level 0..100 %, gain (p/100)^2 (needs audio_music = enhanced)
     float menu_music_volume=80.0f;     // title/main menu music playlist 0..100 %, linear gain p/100
     float audio_ambience_volume=75.0f; // HD ambience (beds, living wind, and gothic spots) 0..100 %, gain (p/100)^1.45
@@ -256,7 +256,7 @@ struct PcSettings {
     // Play style (docs/console_play.md): home-game rules instead of the coin-op ones.
     bool console_saves=true;        // save heroes at quit, at pause and every minute in a level (the game's own commit)
     bool free_play=true;            // no coins: the I/O ASIC free-play bit is held set
-    float health_gold_cost=0.25f;   // gold per health point bought in free play (0: health is free, the arcade's free play); half the former 0.5
+    float health_gold_cost=0.5f;    // gold per health point bought in free play (0: health is free, the arcade's free play)
     bool continue_countdown=false;  // off: the continue offer waits (Fight still counts it down to give up)
     bool ingame_notifications=false; // off: hide the arcade's central on-screen notification banners (turbo callouts, hints, tips, level-ups)
     // The 26 secret code characters (passport codes such as ICE/600) can be chosen by any player on the character select

@@ -529,6 +529,66 @@ struct SceneRenderer::Impl {
         const size_t index = tid & 0xffff;
         return index < it->second.size() && it->second[index];
     }
+    // Plain hit/death puff billboards (EXPLBIG_ / EXPLDSML_, spawned by EffectStartHitPlain): suppressed on broken
+    // standard wooden barrels (BAROBJ, sub 0x2B) so wooden barrels shatter cleanly without a mini explosion flash.
+    std::unordered_map<uint32_t, std::vector<bool>> texture_hit_puff;
+    bool named_hit_puff(const GuestRam& ram, uint32_t tid) {
+        if (!tsrc || tid == kNoTexture) return false;
+        auto [it, added] = texture_hit_puff.try_emplace(tid >> 16);
+        if (added)
+            for (const auto& name : tsrc->texture_names(ram, tid >> 16))
+                it->second.push_back(name.starts_with("EXPLBIG") || name.starts_with("EXPLDSML"));
+        const size_t index = tid & 0xffff;
+        return index < it->second.size() && it->second[index];
+    }
+    struct BrokenWoodBarrel { float pos[3]; float seen; };
+    std::vector<BrokenWoodBarrel> broken_wood_barrels;
+    float broken_wood_barrels_time = -1.0f;
+    void scan_broken_wood_barrels(const GuestRam& ram, float now) {
+        if (broken_wood_barrels_time >= 0.0f && (now < broken_wood_barrels_time - 0.05f || now - broken_wood_barrels_time > 5.0f))
+            broken_wood_barrels.clear();
+        broken_wood_barrels_time = now;
+        std::erase_if(broken_wood_barrels, [&](const BrokenWoodBarrel& b) { return now - b.seen > 0.75f; });
+        const uint32_t base = ram.u32(0x8021CDA8u);
+        const int32_t n = static_cast<int32_t>(ram.u32(0x8021CDA0u));
+        if (n <= 0 || n > 4096 || !ram.ok(base, static_cast<uint32_t>(n) * 0xD8u)) return;
+        for (int32_t i = 0; i < n; ++i) {
+            const uint32_t it = base + static_cast<uint32_t>(i) * 0xD8u;
+            const uint16_t item_flags = ram.u16(it + 0xACu);
+            if (static_cast<int16_t>(item_flags) == -1) continue;
+            const uint32_t info = ram.u32(it);
+            if (!info || !ram.ok(info, 0x38u)) continue;
+            const uint32_t cls = ram.u32(info);
+            if (cls != 2u && cls != 10u) continue;
+            const uint32_t sub = ram.u32(info + 4u);
+            if (sub == 0x2Cu || sub == 0x2Du) continue; // explosive (BAREXP) and poison (BARPOI) barrels keep their blast
+            char name[17] = {};
+            for (unsigned k = 0; k < 16; ++k) name[k] = static_cast<char>(ram.u8(info + 0x28u + k));
+            const bool is_std_barrel = sub == 0x2Bu || std::strncmp(name, "BAROBJ", 6) == 0;
+            if (!is_std_barrel) continue;
+            const int8_t state = static_cast<int8_t>(ram.u8(it + 0xB0u));
+            const int8_t want = static_cast<int8_t>(ram.u8(it + 0xB2u));
+            if ((item_flags & 1u) == 0 && state <= 0 && want <= 0) continue;
+            float pos[3];
+            ram.floats(it + 0x48u, pos, 3);
+            bool merged = false;
+            for (auto& b : broken_wood_barrels) {
+                const float dx = b.pos[0] - pos[0], dz = b.pos[2] - pos[2];
+                if (dx * dx + dz * dz < 1.0f) { b.pos[0] = pos[0]; b.pos[1] = pos[1]; b.pos[2] = pos[2]; b.seen = now; merged = true; break; }
+            }
+            if (!merged && broken_wood_barrels.size() < 64)
+                broken_wood_barrels.push_back({{pos[0], pos[1], pos[2]}, now});
+        }
+    }
+    bool is_broken_wood_barrel_puff(const GuestRam& ram, const SceneObject& o, uint32_t tid) {
+        if (opt.exact565 || broken_wood_barrels.empty() || !named_hit_puff(ram, tid)) return false;
+        const float wx = o.world[9], wy = o.world[10], wz = o.world[11];
+        for (const auto& b : broken_wood_barrels) {
+            const float dx = wx - b.pos[0], dy = wy - b.pos[1], dz = wz - b.pos[2];
+            if (dx * dx + dz * dz <= 42.25f && std::abs(dy) <= 8.0f) return true;
+        }
+        return false;
+    }
     // ---- authored material maps (material_pack.h): loaded at init, attached per texture content hash in prepare()
     MaterialPack pack;
     bool maps_on = false;                 // pack loaded, material model on and material_maps > 0
@@ -1926,10 +1986,15 @@ struct SceneRenderer::Impl {
         const float card_h = icon ? icon->height : (hi - lo) * (sy > 0.0f ? sy : 1.0f);
         // kPropFitBox: into the height and the width of what it replaces (a heap is wide and low; a model of other proportions must not spill over)
         const float fit_h = (icon && (m.flags & kPropFitBox)) ? std::min(card_h, icon->width / m.width) : card_h;
-        const float size = fit_h * m.fit * prop_pulse(m.flags, time);
+        const float pop = props.pop_scale(card, time);
+        const float size = fit_h * m.fit * prop_pulse(m.flags, time) * pop;
         const float phase = static_cast<float>((card.parent * 2654435761u) >> 8) * (6.2831853f / 16777216.0f);
         // kPropPart: one particular draw of the item, followed in its own frame (scene_props.h part_world)
-        if (m.flags & kPropPart) return PropLibrary::part_world(m, w, g);
+        if (m.flags & kPropPart) {
+            Mat34 pw = PropLibrary::part_world(m, w, g);
+            if (pop < 1.0f) for (int k = 0; k < 9; ++k) pw[k] *= pop;
+            return pw;
+        }
         // kPropGameYaw: the game turns this draw itself (power-up icons); take its yaw from the world x axis
         // kPropRock: flat things with no flipbook swing to and fro about facing the camera instead of turning right round,
         // so they are never seen edge-on
@@ -2375,7 +2440,9 @@ struct SceneRenderer::Impl {
         adopt_textures.clear();
     }
     void forget_mesh(const Mesh* m) {
-        mesh_cache.erase(m); mask_card_cache.erase(m); soft_obj_cache.erase(m);
+        mesh_cache.erase(m); mask_card_cache.erase(m); soft_obj_cache.erase(m); glow_obj_cache.erase(m);
+        fluid_lava_mesh.erase(m); ws_mesh.erase(m);
+        for (auto it = fluid_uv_basis_cache.begin(); it != fluid_uv_basis_cache.end();) it = it->first.mesh == m ? fluid_uv_basis_cache.erase(it) : std::next(it);
         if (rt) rt->forget_mesh(m);
         for (auto it = rt_ghosts.begin(); it != rt_ghosts.end();) it = it->second.mesh == m ? rt_ghosts.erase(it) : std::next(it);
         for (auto it = world_res.begin(); it != world_res.end();) it = it->second.mesh == m ? world_res.erase(it) : std::next(it);
@@ -4856,8 +4923,9 @@ struct SceneRenderer::Impl {
                 spfx.core->set_adaptive(opt.adaptive_quality ? std::clamp((1.0f - adaptive_scale_) / (1.0f - lowest), 0.0f, 1.0f) : 0.0f);
             }
             spfx_scan(ram, f, v, jx, jy);                       // special_fx: emitters of this frame (spfx_core.inl)
+            if (!opt.exact565) scan_broken_wood_barrels(ram, st.game_time);
             if (props_on) {
-                props.scan_items(ram);
+                props.scan_items(ram, st.game_time);
                 props_time = st.game_time;
                 for (const SceneObject& o : f.objects)              // icon meshes: bounds and carrier per item (scene_props.h)
                     if (props.has_item(o)) if (const Mesh* g = geo.get(ram, o)) props.gather(o, *g);
@@ -5298,6 +5366,10 @@ struct SceneRenderer::Impl {
                         if (audit_on()) audit("B %08X %zu %d %s fx_replaced\n", o.node, static_cast<size_t>(&b - gm.batches.data()), g->mesh_type, audit_tex_name(ram, b.tex));
                         continue;
                     }
+                    if (is_broken_wood_barrel_puff(ram, o, b.tex)) {
+                        if (audit_on()) audit("B %08X %zu %d %s wood_barrel_puff_suppressed\n", o.node, static_cast<size_t>(&b - gm.batches.data()), g->mesh_type, audit_tex_name(ram, b.tex));
+                        continue;
+                    }
                     // node texture override (+0x28 / +0x2C): replaces the texture whose index equals the
                     // selector, or every texture when the selector is below -1
                     uint32_t tid = b.tex;
@@ -5521,8 +5593,9 @@ struct SceneRenderer::Impl {
                             ++stats.relief_draws;
                         }
                     }
+                    const Mat34 fluid_world = water_level ? mat_concat(v.cam_matrix, o.model_view) : Mat34{};
                     const uint32_t fluid_k = water_level ? fluid_classify(t0, ds, tid, cb, map_rt_emission, fx_kind_of(ram, tid) == kFxLava, fluid_named_water(ram, tid), fluid_goo_kind(ram, tid),
-                                                                    !fluid_steep_water(ram, g, mat_concat(v.cam_matrix, o.model_view), tid, b.tex)) : 0u;     // lava, ice, opaque water: scene_fluids.inl ([art-surfaces] level only)
+                                                                    !fluid_steep_water(ram, g, fluid_world, tid, b.tex), g, fluid_world, b.tex) : 0u;     // lava, ice, opaque water: scene_fluids.inl ([art-surfaces] level only)
                     if (weathering_level && t0 && t0->valid) {
                         // surface weathering (scene_weathering.h mark_draw): the light-mapped world only; liquids, luminous, see-through,
                         // scrolling and animated surfaces never (rtpad[2] bits 9..11; particle.xyz = how far the piece has slid)
@@ -5577,7 +5650,7 @@ struct SceneRenderer::Impl {
                         WaterBatch w;
                         w.ds = ds; w.cb = cb;
                         w.cb.flags |= F_WATER;
-                        fluid_flow(w.cb, t0);
+                        fluid_flow(w.cb, t0, g, fluid_world, b.tex);
                         w.zw = ocean_sorted;
                         if (ocean_sorted) { ++stats.ocean_batches; }
                         w.cb.relief[0] = static_cast<float>(water_level);
@@ -7626,13 +7699,16 @@ struct SceneRenderer::Impl {
         texture_finishes.clear();
         texture_glass.clear();
         texture_beacon.clear();
+        texture_hit_puff.clear();
+        broken_wood_barrels.clear();
+        broken_wood_barrels_time = -1.0f;
         fxr.kinds.clear();
         animated_tids.clear();
         arrow_tids.clear();
         // texture ids are model slot << 16 | index and the slots are reused by the next level: what was learnt from the names
         // (water, goo, lava) must go with the textures, or the next level's sea keeps the previous level's "not water" verdict
         audit_names.clear(); audit_name_retry.clear(); fluid_forget_textures(); ws_forget(); ooze_models.clear();
-        tex_cache.clear(); hud_tex_cache.clear(); hud_hd_tex_cache.clear(); hud_alias_cache.clear(); lm_cache.clear(); mesh_cache.clear(); mask_card_cache.clear(); limb_meshes.clear(); retire(textures); material_leases.clear(); character_maps.clear();
+        tex_cache.clear(); hud_tex_cache.clear(); hud_hd_tex_cache.clear(); hud_alias_cache.clear(); lm_cache.clear(); mesh_cache.clear(); mask_card_cache.clear(); glow_obj_cache.clear(); soft_obj_cache.clear(); limb_meshes.clear(); retire(textures); material_leases.clear(); character_maps.clear();
         hd_movie_res = {}; hd_movie_tex = Tex(); hd_movie_name.clear(); hd_movie_frame = -1;   // its descriptor is reused
         if (rtvol) rtvol->reset_history();
         exposure_reset = true;   // [exposure] a level load: the next frame adopts its metered exposure at once

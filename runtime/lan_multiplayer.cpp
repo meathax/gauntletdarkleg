@@ -397,9 +397,10 @@ struct LanMultiplayer::Impl {
         if(!reader.empty()||!result.count(player_slot))return false;
         for(auto& [slot,peer]:result) {
             if(slot==0&&!host_role)peer.endpoint=host_endpoint;
-            auto old=peers.find(slot);
-            if(old!=peers.end())peer.endpoint=old->second.endpoint;
-            if(slot==0&&!host_role)peer.endpoint=host_endpoint;
+            else if(peer.endpoint.sin_addr.s_addr==0) {
+                auto old=peers.find(slot);
+                if(old!=peers.end())peer.endpoint=old->second.endpoint;
+            }
         }
         peers=std::move(result);occupied_players=occupied;rebuild_roster();return true;
     }
@@ -472,8 +473,11 @@ struct LanMultiplayer::Impl {
             reject_join(endpoint,"Invalid join request",now_ms);return;
         }
         if(build!=build_id){reject_join(endpoint,"Build version does not match",now_ms);return;}
-        for(const auto& [slot,peer]:peers)
+        for(auto& [slot,peer]:peers)
             if(endpoint_key(peer.endpoint)==endpoint_key(endpoint)) {
+                peer.last_seen_ms=now_ms;
+                name=trim_player_name(std::move(name));
+                if(!name.empty()&&name.size()<=63&&name!=peer.name){peer.name=name;rebuild_roster();broadcast_roster(now_ms);}
                 std::vector<std::uint8_t> accept;put_string(accept,current_room);put8(accept,std::uint8_t(slot));
                 const auto roster_bytes=roster_payload();accept.insert(accept.end(),roster_bytes.begin(),roster_bytes.end());
                 send_datagram(endpoint,LanDatagramKind::JoinAccept,std::move(accept),true,now_ms);return;
@@ -498,7 +502,7 @@ struct LanMultiplayer::Impl {
         if(!pending_join)return;
         Reader reader(payload);std::string room;std::uint8_t slot=0;
         if(!reader.take_string(room)||room.empty()||!reader.take8(slot)||slot==0||slot>3)return;
-        host_endpoint=endpoint;current_room=room;player_slot=slot;pending_join=false;joined=true;last_host_seen_ms=0;
+        host_endpoint=endpoint;current_room=room;player_slot=slot;pending_join=false;joined=true;last_host_seen_ms=std::max<std::uint64_t>(1,last_now_ms);
         const std::size_t prefix=2+room.size()+1;
         if(prefix>payload.size())return;
         const std::vector<std::uint8_t> roster_bytes(payload.begin()+prefix,payload.end());
@@ -617,8 +621,13 @@ struct LanMultiplayer::Impl {
         }
     }
     void service_reliable(std::uint64_t now_ms) {
+        bool join_timed_out=false;
         for(auto it=pending_reliable.begin();it!=pending_reliable.end();) {
-            if(now_ms>=it->expire_ms){it=pending_reliable.erase(it);continue;}
+            if(now_ms>=it->expire_ms){
+                if(pending_join&&it->bytes.size()>5&&it->bytes[5]==std::uint8_t(LanDatagramKind::JoinRequest))
+                    join_timed_out=true;
+                it=pending_reliable.erase(it);continue;
+            }
             if(now_ms>=it->next_retry_ms) {
                 send_raw(it->endpoint,it->bytes);
                 it->retransmitted=true;
@@ -626,6 +635,7 @@ struct LanMultiplayer::Impl {
             }
             ++it;
         }
+        if(join_timed_out&&pending_join){reset_room();set_status("LAN join timed out");}
     }
     void service_heartbeats(std::uint64_t now_ms) {
         if(!joined||now_ms<next_heartbeat_ms)return;
@@ -755,9 +765,9 @@ void LanMultiplayer::leave() {
     if(self.opened&&self.joined) {
         if(self.host_role) {
             for(const auto& [slot,peer]:self.peers)if(slot!=0)
-                self.send_datagram(peer.endpoint,LanDatagramKind::Leave);
+                for(int k=0;k<3;++k)self.send_datagram(peer.endpoint,LanDatagramKind::Leave);
         } else {
-            self.send_datagram(self.host_endpoint,LanDatagramKind::Leave);
+            for(int k=0;k<3;++k)self.send_datagram(self.host_endpoint,LanDatagramKind::Leave);
         }
     }
     self.reset_room();self.set_status("Left LAN room");
@@ -796,7 +806,7 @@ bool LanMultiplayer::remove_member(const std::string& peer) {
     if(!self.opened||!self.host_role||!self.joined)return false;
     for(auto it=self.peers.begin();it!=self.peers.end();++it) {
         if(it->second.id!=peer||it->first==0)continue;
-        self.send_datagram(it->second.endpoint,LanDatagramKind::Leave);
+        for(int k=0;k<3;++k)self.send_datagram(it->second.endpoint,LanDatagramKind::Leave);
         self.purge_endpoint(it->second.endpoint);
         self.occupied_players&=std::uint16_t(~(1u<<it->first));
         self.peers.erase(it);self.rebuild_roster();self.broadcast_roster(self.last_now_ms);

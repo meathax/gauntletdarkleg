@@ -129,8 +129,17 @@ unsigned apply_billboard(Mat34& m, unsigned mode, bool has_scale, const float ro
         }
         return 1;
     }
-    if (mode == 4 && !has_scale) {
-        for (int k = 0; k < 9; ++k) m[k] = rot[k];
+    if (mode == 4) {
+        if (has_scale) {
+            for (int c = 0; c < 3; ++c) {
+                const float len = std::sqrt(m[3 * c] * m[3 * c] + m[3 * c + 1] * m[3 * c + 1] + m[3 * c + 2] * m[3 * c + 2]);
+                m[3 * c] = rot[3 * c] * len;
+                m[3 * c + 1] = rot[3 * c + 1] * len;
+                m[3 * c + 2] = rot[3 * c + 2] * len;
+            }
+        } else {
+            for (int k = 0; k < 9; ++k) m[k] = rot[k];
+        }
         return 4;
     }
     return 0;
@@ -325,7 +334,7 @@ void SceneCapture::read_state(const GuestRam& s, SceneFrame& f) {
 }
 
 void SceneCapture::visit(const GuestRam& s, SceneFrame& f, uint32_t node, const Mat34& parent, unsigned depth,
-                         bool in_alpha, bool include_culled) {
+                         bool in_alpha, bool include_culled, bool in_scale) {
     // Mirrors MBTraverseNodes 0x800ABB78 / MBTraverseAlphaTree: skip the subtree when flag 0x2 is
     // set, concatenate parent o local (with the scale vector when flag 0x8 is set), dispatch when
     // flag 0x1 is clear, then recurse into the children; siblings follow +0x20.
@@ -350,9 +359,10 @@ void SceneCapture::visit(const GuestRam& s, SceneFrame& f, uint32_t node, const 
             } else {
                 m = mat_concat(parent, local);
             }
+            const bool scaled = in_scale || ((flags & 8) != 0);
             const Mat34 raw = m;
             unsigned bb = (flags >> 24) & 0xF;
-            const unsigned applied = apply_billboard(m, bb, (flags & 8) != 0, f.state.billboard_rot);
+            const unsigned applied = apply_billboard(m, bb, scaled, f.state.billboard_rot);
             if (applied) bb = 0;
             if (!(flags & 1)) {
                 if (ntype == 2) {
@@ -381,7 +391,7 @@ void SceneCapture::visit(const GuestRam& s, SceneFrame& f, uint32_t node, const 
                             o.tex_sel = s.s16(node + 0x2C);
                             o.uv_anim_slot = s.u8(node + 0x2E);
                             if (flags & 0x10000000) s.floats(G_UV_ANIM + o.uv_anim_slot * 16u, o.uv_anim, 4);
-                            o.has_scale = (flags & 8) != 0;
+                            o.has_scale = scaled ? 1 : 0;
                             o.scale[0] = scale[0]; o.scale[1] = scale[1]; o.scale[2] = scale[2];
                             o.depth = static_cast<uint16_t>(depth);
                             o.in_alpha_subtree = in_alpha;
@@ -449,7 +459,7 @@ void SceneCapture::visit(const GuestRam& s, SceneFrame& f, uint32_t node, const 
             }
             const uint32_t child = s.u32(node + 0x1C);
             if (child) {
-                if (depth < kMaxDepth) visit(s, f, child, m, depth + 1, in_alpha || ntype == 10, include_culled);
+                if (depth < kMaxDepth) visit(s, f, child, m, depth + 1, in_alpha || ntype == 10, include_culled, scaled);
                 else ++f.stats.truncated;
             }
         } else {

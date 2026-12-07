@@ -369,7 +369,8 @@ struct EosMultiplayer::Impl {
                     if(!data||!data->ClientData)return;
                     auto& self=*static_cast<Impl*>(data->ClientData);
                     if(data->LocalUserId==self.local) {
-                        self.logged_in=false;
+                        // EOS fires AuthExpiration ~10 min before actual expiry so we can refresh seamlessly;
+                        // keep logged_in=true so active P2P lockstep traffic continues uninterrupted during refresh.
                         self.failed=false;
                         self.login_backoff_ms=500;
                         self.next_login_retry_ms=0;

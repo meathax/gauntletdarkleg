@@ -237,7 +237,17 @@ static void retire_unseated_heroes(gdl::Machine &machine,std::uint16_t unseated)
     for(unsigned p=0;p<4;++p) {
         if(!((unseated>>p)&1u)||!((in_game>>p)&1u))continue;
         const uint32_t base=0x8021E3F0u+p*0x964u;
-        if(guest_word(machine,base+0xC8u)!=1u)continue; // only a hero in play
+        const uint32_t pstate=guest_word(machine,base+0xC8u);
+        if(pstate==11u) { // unseated player in continue countdown: expire immediately so a drop-in cannot hijack them
+            const size_t sec_off=(base+0x94Cu)&0x1FFFFFFFu,fld_off=(base+0x950u)&0x1FFFFFFFu;
+            if(sec_off+4<=machine.ram.size()&&fld_off+4<=machine.ram.size()) {
+                const uint32_t zero=0;
+                std::memcpy(machine.ram.data()+sec_off,&zero,4);
+                std::memcpy(machine.ram.data()+fld_off,&zero,4);
+            }
+            continue;
+        }
+        if(pstate!=1u)continue; // only a hero in play
         const size_t offset=(base+0x758u)&0x1FFFFFFFu;
         if(offset+4>machine.ram.size())continue;
         float health;std::memcpy(&health,machine.ram.data()+offset,4);
@@ -700,8 +710,10 @@ class LiveInput {
             // The guest thread advances the network timeline itself with this pad the moment a
             // tick is due or input arrives (poll_guest), instead of once per rendered frame.
             {std::lock_guard lock(pending_mutex);net_pad_=pads[0];has_net_pad_=true;}
-            const auto authoritative=platform.multiplayer_inputs(absolute_tick-origin,pads[0],&seated);
+            const auto tick=absolute_tick-origin;
+            const auto authoritative=platform.multiplayer_inputs(tick,pads[0],&seated);
             if(!authoritative)return std::nullopt;
+            shaped_network_tick_=tick;
             shaped_seated_=seated;
             return network_inputs(*authoritative);
         }
@@ -845,6 +857,7 @@ class LiveInput {
     // of `pending` (under pending_mutex) and of the last shaped tick (UI thread).
     static constexpr std::uint16_t kAllSeated=0xF;
     std::uint16_t guest_seated_=kAllSeated,pending_seated_=kAllSeated,shaped_seated_=kAllSeated;
+    std::uint64_t shaped_network_tick_=0;
     gdl::HostPause pause;
     uint32_t render_options=~0u;
     // Guest-side audit, owned by the simulation thread: every IOASIC input read
@@ -953,11 +966,15 @@ public:
         if(next) {
             {
                 std::lock_guard<std::mutex> lock(pending_mutex);
-                pending=std::move(*next);
                 if(platform.multiplayer_active()) {
-                    pending_network_tick_=absolute_network_tick();
-                    has_pending_network_=true;
-                    pending_seated_=shaped_seated_;
+                    if(!has_pending_network_||shaped_network_tick_>=pending_network_tick_) {
+                        pending=std::move(*next);
+                        pending_network_tick_=shaped_network_tick_;
+                        has_pending_network_=true;
+                        pending_seated_=shaped_seated_;
+                    }
+                } else {
+                    pending=std::move(*next);
                 }
             }
             pending_ready.notify_one();
@@ -2859,11 +2876,27 @@ int main(int argc,char **argv) {
                     r.kind="user_exit";return r;
                 }
                 if(r.kind=="network_checkpoint"&&platform) {
+                    if(attract_demo_active) {
+                        input->demo_port=nullptr;input->demo_sio=nullptr;
+                        if(!attract_saved.empty())machine.load_network_state(attract_saved);
+                        attract_saved.clear();attract_demo_active=false;attract_demo_live.store(false);demo_replay.reset();
+                    }
+                    // Keep host and guest on identical arcade/multiplayer console rules on tick 0 after sync
+                    // before the first poll_guest() runs, preventing instant RAM/clock divergence.
+                    g_console_style=ConsoleStyle{};
+                    gdl_game_rate_60=0;
+                    if(machine.cpu_clock_multiplier()!=1u){
+                        gdl::game_rate::retune_clock(machine.ram.data(),machine.ram.size(),machine.cpu_clock_multiplier(),1u);
+                        machine.set_cpu_clock_multiplier(1u);
+                    }
                     while(platform->multiplayer_synchronizing()&&!input->stopped()) {
                         platform->multiplayer_checkpoint_work([&]{auto bytes=machine.save_network_state();input->reset_network_clock();return bytes;},
                             [&](const auto& bytes){machine.load_network_state(bytes);input->reset_network_clock();gdl::profile_play::reset_tracking();});
                         std::this_thread::sleep_for(std::chrono::milliseconds(5));
                     }
+                    g_console_style=ConsoleStyle{};
+                    gdl_game_rate_60=0;
+                    machine.set_cpu_clock_multiplier(1u);
                     network_rebased.store(true);
                     entry=machine.ctx.pc;continue;
                 }
@@ -3104,6 +3137,7 @@ pacing_slips+=uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(giv
                     if(play&&!attract_demo_active&&!prepare_castle&&input_replay.empty()&&!(platform->multiplayer_active()||platform->multiplayer_launched()||platform->multiplayer_synchronizing()))hold_map_for_announcer(machine);
                     if(play&&!attract_demo_active&&!prepare_castle)console_play_poll(machine,play_saves,platform.get());
                     {static bool game_rate_ours=false;static const bool game_rate_in_replay=std::getenv("GDL_GAME_RATE_IN_REPLAY")!=nullptr;   // diagnostic: the bot (GDL_AUTOPLAY) runs as a replay
+                     if(platform->multiplayer_active()||platform->multiplayer_launched()||platform->multiplayer_synchronizing())game_rate_ours=false;
                        // real 60 pictures a second in a level (runtime/game_rate.h); replays and demos keep 30
                      gdl::game_rate::apply(machine.ram.data(),machine.ram.size(),play&&!attract_demo_active&&!prepare_castle&&(input_replay.empty()?g_console_style.game_rate!=0:game_rate_in_replay&&gdl::game_rate::mode_of(settings.game_rate)!=0),game_rate_ours);
                      gdl_game_rate_60=uint8_t(game_rate_ours);
@@ -3214,7 +3248,7 @@ pacing_slips+=uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(giv
                 const bool start_ready=platform->front_end_start_black();
                 const bool director_on=attract_director_allowed&&platform->front_end_screen()==gdl::FrontEndScreen::Title&&!start_waiting&&
                     !(held_action!=gdl::FrontEndAction::None&&start_ready)&&!(!pending_start.empty()&&start_ready)&&!profile_screen&&
-                    !platform->multiplayer_active()&&!platform->multiplayer_launched();
+                    !platform->screen_active()&&!platform->multiplayer_active()&&!platform->multiplayer_launched()&&!platform->multiplayer_synchronizing();
                 attract_director_on.store(director_on,std::memory_order_relaxed);
                 // The boot black belongs to the director once it runs; left before it ever did (a start, a join): release it.
                 if(boot_cover.load(std::memory_order_relaxed)&&(director_on||platform->front_end_screen()!=gdl::FrontEndScreen::Title)) {
@@ -3250,10 +3284,12 @@ pacing_slips+=uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(giv
                     }
                     break;
                 }
-                case gdl::FrontEndAction::BuyHealth:
+                case gdl::FrontEndAction::BuyHealth:{
                     platform->hide_front_end();
-                    if(input->request_start(platform->front_end_player(),false))std::cout<<"Front end: Add Health for player "<<platform->front_end_player()+1<<std::endl;
+                    const int buy_p=platform->multiplayer_active()?int(platform->multiplayer_local_player()):platform->front_end_player();
+                    if(input->request_start(buy_p,false))std::cout<<"Front end: Add Health for player "<<buy_p+1<<std::endl;
                     break;
+                }
                 case gdl::FrontEndAction::Continue:
                     if(const auto hero=gdl::profile::last()){pending_start=hero->name;platform->hold_title_start(true);std::cout<<"Front end: Continue as "<<hero->name<<std::endl;}
                     break;

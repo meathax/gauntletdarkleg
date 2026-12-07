@@ -94,19 +94,24 @@ std::string sound_event_json(const SoundEvent &e) {
         for (char c : s) { if (c == '"' || c == '\\') o.push_back('\\'); o.push_back(c); }
         return o;
     };
+    auto clamp_n = [](int n, size_t cap) -> size_t {
+        if (n <= 0) return 0;
+        const size_t u = static_cast<size_t>(n);
+        return u < cap ? u : cap - 1;
+    };
     char buf[512];
     int n = std::snprintf(buf, sizeof buf,
         "{\"id\":%d,\"bank_no\":%d,\"index\":%d,\"dcs\":%d,\"t\":%.4f,\"bank\":\"%s\",\"name\":\"%s\","
         "\"state\":%u,\"realm\":%u,\"level\":%d",
         e.id, e.id >> 16, e.id & 0xFFF, e.dcs_index, double(e.game_time), esc(e.bank).c_str(), esc(e.name).c_str(),
         e.game_state, e.realm, e.level);
-    std::string s(buf, size_t(n > 0 ? n : 0));
+    std::string s(buf, clamp_n(n, sizeof buf));
     if (e.has_cue) {
         n = std::snprintf(buf, sizeof buf, ",\"vol\":%d,\"pan\":%d,\"prio\":%d", e.volume, e.pan, e.priority);
-        s.append(buf, size_t(n > 0 ? n : 0));
+        s.append(buf, clamp_n(n, sizeof buf));
         if (e.has_pos) {
             n = std::snprintf(buf, sizeof buf, ",\"pos\":[%.3f,%.3f,%.3f]", double(e.pos[0]), double(e.pos[1]), double(e.pos[2]));
-            s.append(buf, size_t(n > 0 ? n : 0));
+            s.append(buf, clamp_n(n, sizeof buf));
         }
     }
     s += "}";

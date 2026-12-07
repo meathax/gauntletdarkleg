@@ -75,17 +75,21 @@
     std::string profile_dialog_error;bool profile_replace_armed=false;
     double profile_delete_armed=-10;std::string profile_delete_name;
     ProfileStore profile_store()const{return ProfileStore(host_info().settings_file);}
+    std::vector<std::pair<std::string,PcSettings>> profile_cache;
     void refresh_profiles(){
         profiles=profile_store().list();profiles_listed=true;
+        profile_cache.clear();
+        const auto store=profile_store();
+        for(const auto &p:profiles){
+            if(!p.error.empty())continue;
+            try{profile_cache.emplace_back(p.name,store.load(p.name));}catch(const std::exception&){}
+        }
         if(!profile_target.empty()&&std::none_of(profiles.begin(),profiles.end(),[&](const SettingsProfile &p){return p.name==profile_target;}))profile_target.clear();
     }
     // The profile whose options the draft holds now (empty: none).
     std::string matching_profile(){
-        const auto store=profile_store();
-        for(const auto &p:profiles){
-            if(!p.error.empty())continue;
-            try{if(ProfileStore::same(transaction.draft(),store.load(p.name)))return p.name;}catch(const std::exception&){}
-        }
+        for(const auto &[name,saved]:profile_cache)
+            if(ProfileStore::same(transaction.draft(),saved))return name;
         return {};
     }
     std::string matched_profile;double matched_at=-10;
@@ -273,6 +277,7 @@
     }
     void quality_rows(){
         const bool can=can_preview();
+        if(!can&&!quality_run&&quality_note.empty())return;
         const std::string label=quality_run?"Measuring "+std::to_string(quality_run->step())+" of "+std::to_string(quality_run->steps())+"...":std::string("Detect best settings");
         row("Detect best settings",can?"Measures this PC on the paused game and picks the highest preset (with DLSS, FSR or XeSS if needed) that keeps up with your display. Apply to keep it.":
             "Open the options from the game (with the native 3D renderer) to measure this PC.",[&](float width){

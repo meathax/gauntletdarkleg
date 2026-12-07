@@ -574,10 +574,17 @@ struct Platform::Impl {
     std::array<uint64_t,4> turbo_second_thump{};   // SDL ticks of the full-tier cue's second thump; 0 none
     void play_turbo_cues() {
         const uint64_t now=SDL_GetTicks();
+        const bool online=multiplayer&&multiplayer->active();
+        const unsigned local_seat=online?(multiplayer->local_player()&3u):0u;
         for(unsigned p=0;p<4;++p) {
-            if(turbo_second_thump[p]&&now>=turbo_second_thump[p]){turbo_second_thump[p]=0;rumble_requests[p].store((230u<<24)|(140u<<16)|140u,std::memory_order_release);}
+            if(turbo_second_thump[p]&&now>=turbo_second_thump[p]){
+                turbo_second_thump[p]=0;
+                if(!online||p==local_seat)rumble_requests[p].store((230u<<24)|(140u<<16)|140u,std::memory_order_release);
+            }
             const int tier=turbo_requests[p].exchange(0,std::memory_order_acq_rel);
-            if(tier<1||tier>3||!settings.turbo_cues[p])continue;
+            if(online&&p!=local_seat)continue;
+            const unsigned cfg_slot=online?0u:p;
+            if(tier<1||tier>3||!settings.turbo_cues[cfg_slot])continue;
             ui_sounds.play(UiSound(int(UiSound::Turbo1)+tier-1),settings.volume);
             // a tick per tier (stronger each), at full a first thump now and a heavier one 170 ms later
             static constexpr uint32_t tick[3]={(40u<<24)|(115u<<16)|60u,(80u<<24)|(160u<<16)|75u,(170u<<24)|(110u<<16)|90u};
@@ -586,10 +593,14 @@ struct Platform::Impl {
         }
     }
     void play_rumble() {
+        const bool online=multiplayer&&multiplayer->active();
+        const unsigned local_seat=online?(multiplayer->local_player()&3u):0u;
         for(unsigned p=0;p<4;++p) {
             const uint32_t r=rumble_requests[p].exchange(0,std::memory_order_acq_rel);
-            if(!r||!settings.rumble[p])continue;
-            auto *d=device(assigned[p]);
+            if(online&&p!=local_seat)continue;
+            const unsigned cfg_slot=online?0u:p;
+            if(!r||!settings.rumble[cfg_slot])continue;
+            auto *d=device(assigned[cfg_slot]);
             if(!d||!d->pad)continue;
             const float k=std::clamp(settings.rumble_strength,0.0f,1.0f);
             const Uint16 low=Uint16(float((r>>24)&255u)/255.0f*k*65535.0f),high=Uint16(float((r>>16)&255u)/255.0f*k*65535.0f);
@@ -610,13 +621,14 @@ struct Platform::Impl {
         return ((status>>(4+(p&3)))&1u)!=0;
     }
     void open_pause(int player) {
+        const int seat=(multiplayer&&multiplayer->active()?int(multiplayer->local_player()):player)&3;
         const uint32_t status=game_status.load(std::memory_order_relaxed);
-        const int price=health_price.load(std::memory_order_relaxed),gold=player_gold[size_t(player&3)].load(std::memory_order_relaxed);
-        front.set_health_detail(price<0?"":price==0?"P"+std::to_string(player+1)+" - free":
-            "P"+std::to_string(player+1)+" - "+std::to_string(price)+" gold (you have "+std::to_string(gold)+")");
-        front.show_pause(player,(status&Platform::StatusValid)&&((status>>(4+player))&1u));
+        const int price=health_price.load(std::memory_order_relaxed),gold=player_gold[size_t(seat)].load(std::memory_order_relaxed);
+        front.set_health_detail(price<0?"":price==0?"P"+std::to_string(seat+1)+" - free":
+            "P"+std::to_string(seat+1)+" - "+std::to_string(price)+" gold (you have "+std::to_string(gold)+")");
+        front.show_pause(seat,(status&Platform::StatusValid)&&((status>>(4+seat))&1u));
         release_latch=true;
-        std::cout<<"Front end: pause menu opened by player "<<player+1<<std::endl;
+        std::cout<<"Front end: pause menu opened by player "<<seat+1<<std::endl;
     }
     void handle_front_action() {
         const auto action=front.take_action();
@@ -784,11 +796,11 @@ struct Platform::Impl {
     AudioEnhancer enhancer;std::vector<float> enhanced;std::vector<uint32_t> enhance_record;
     SDL_AudioFormat device_format=SDL_AUDIO_UNKNOWN;
     float applied_gain=-1.0f;
-    bool audio_paused=false,audio_unavailable_warned=false;
+    std::atomic<bool> audio_paused{false};bool audio_unavailable_warned=false;
     // Host sound engine (sound_engine.h): its own 48 kHz float stream on the game's device, pulled by SDL.
     SDL_AudioStream *engine_audio=nullptr;
     // Title theme: its own device stream (UI thread opens it; SDL's audio thread pulls the loop).
-    std::vector<int16_t> theme;unsigned theme_rate=0;std::atomic<size_t> theme_pos{0};
+    std::vector<int16_t> theme;unsigned theme_rate=0;std::atomic<size_t> theme_pos{0};std::atomic<bool> theme_loaded{false};
     SDL_AudioStream *theme_audio=nullptr;bool theme_running=false;float theme_fade=0,theme_applied=-1,theme_normal=1;
     unsigned theme_audio_generation=0;
     std::atomic<float> theme_cap{1};
@@ -873,7 +885,7 @@ struct Platform::Impl {
         // Fade game audio in crisply (0.35 s) once the title lifts so Character Select's audio lands cleanly.
         attract_game_fade=title_attract?std::max(0.0f,attract_game_fade-dt/0.3f):std::min(1.0f,attract_game_fade+dt/0.35f);
         attract_game_gain.store(boot_revealed?attract_game_fade*attract_game_fade:0.0f,std::memory_order_relaxed);
-        if(theme.empty())return;
+        if(!theme_loaded.load(std::memory_order_acquire))return;
         update_title_playlist();
         // Start the title theme as soon as the main menu text menu appears (not before, during hidden boot or
         // Exit-to-Menu black); fade out cleanly (0.35 s) when Start/Continue dips to black so it never bleeds
@@ -882,7 +894,7 @@ struct Platform::Impl {
         // Start Game: the theme plays on under the transition and cross-fades with the character select's own music
         // (it used to be gone 0.35 s after the press, leaving silence until the arcade's screen came up).
         const bool start_bridge=!settings_only&&front.screen()==FrontEndScreen::Title&&front.starting()&&theme_fade>0.0f;
-        const bool want=(on_title_idle||start_bridge)&&(title_menu_visible||start_bridge)&&settings.attract_sound=="off"&&!audio_paused;
+        const bool want=(on_title_idle||start_bridge)&&(title_menu_visible||start_bridge)&&settings.attract_sound=="off"&&!audio_paused.load(std::memory_order_acquire);
         const float fade_out_s=0.6f;
         theme_fade=want?std::min(1.0f,theme_fade+dt/0.35f):std::max(0.0f,theme_fade-dt/fade_out_s);
         if(theme_fade<=0.0f) {
@@ -915,7 +927,7 @@ struct Platform::Impl {
         // Keep the title theme clearly audible (~-20 dBFS RMS) even if the player lowers Loudness boost to 0 dB,
         // while staying well below the no-clip cap.
         const float t=theme_fade*theme_fade*(3.0f-2.0f*theme_fade);
-        const float boost_db=std::max(host_output_gain_db(),kDefaultHostOutputGainDb)+8.0f;
+        const float boost_db=std::max(host_output_gain_db(),12.0f)+8.0f;
         const float level=std::min(theme_normal*std::pow(10.0f,boost_db/20.0f),theme_cap.load(std::memory_order_relaxed));
         const float menu=std::clamp(settings.menu_music_volume,0.0f,100.0f)/100.0f;   // Menu music volume (default 80 %)
         const float gain=level*desired_gain.load(std::memory_order_relaxed)*t*menu;
@@ -990,6 +1002,8 @@ struct Platform::Impl {
     }
 
     ~Impl() {
+        multiplayer_shared.store(nullptr,std::memory_order_release);
+        multiplayer.reset(); // stop net_thread before SDL_Quit() tears down SDL_GetTicks()
         stop_audio_feeder();
         if(theme_audio){SDL_DestroyAudioStream(theme_audio);theme_audio=nullptr;}
         menu.reset();
@@ -1114,6 +1128,7 @@ struct Platform::Impl {
         v.emplace_back("GDL_SCENE_SOURCE",s.scene_source?"1":"0");
         v.emplace_back("GDL_SCENE_ANISO",std::to_string(s.anisotropy));
         v.emplace_back("GDL_RENDER_SCALE",s.internal_scale?std::to_string(s.internal_scale):std::string("match"));
+        v.emplace_back("GDL_SCENE_INTERNAL",s.internal_scale?std::to_string(s.internal_scale):std::string("match"));
         if(s.aa_mode=="off"||s.aa_mode.compare(0,4,"msaa")==0)
             v.emplace_back("GDL_SCENE_MSAA",s.aa_mode.compare(0,4,"msaa")==0?s.aa_mode.substr(4):std::string("1"));
         else
@@ -1130,7 +1145,8 @@ struct Platform::Impl {
             aspect=text.str();
         }
         v.emplace_back("GDL_SCENE_ASPECT",aspect);
-        v.emplace_back("GDL_SCENE_CULL_MARGIN","1.15");
+        v.emplace_back("GDL_SCENE_CULL_MARGIN",s.widescreen?"1.15":"1.0");
+        v.emplace_back("GDL_WIDE_ACTIVATION",(s.widescreen&&s.wide_gameplay)?"1":"0");
         v.emplace_back("GDL_NATIVE_GRID",native_grid_view?"1":"0");   // F9 stock view
         // Every option the scene renderer or a presenter stage re-reads on Apply comes from the one list in settings.cpp
         // (explicit values, so that an Apply can also turn an option off); it carries GDL_SCENE_RT .. GDL_SCENE_GORE and
@@ -1337,7 +1353,6 @@ struct Platform::Impl {
     }
     void apply(const PcSettings &next) {
         next.validate();
-        gdl::sound_engine_configure(next.audio_sound_design=="enhanced"?sound_design_map():std::string());
         const auto compiled=compile_keys(next);
         // A changed joystick mode is stored for the next start; this session
         // keeps the mode the game was started with (active_joystick_mode).
@@ -1358,6 +1373,9 @@ struct Platform::Impl {
             try {
                 if(video_changed)apply_window(previous);
                 if(renderer)check(SDL_SetRenderVSync(renderer,previous.vsync?1:0),"restore vsync");
+#ifdef _WIN32
+                if(presenter)apply_presentation_stages(previous);
+#endif
                 if(presenter)presenter->set_options(present_options(previous));
                 if(texture)check(SDL_SetTextureScaleMode(texture,(previous.integer_scaling||previous.scaling_filter=="nearest")?SDL_SCALEMODE_NEAREST:SDL_SCALEMODE_LINEAR),"restore scaling filter");
                 display_state_dirty=false;
@@ -1366,6 +1384,7 @@ struct Platform::Impl {
         }
         display_state_dirty=false;
         settings=next;keys=compiled;
+        gdl::sound_engine_configure(next.audio_sound_design=="enhanced"?sound_design_map():std::string());
         textures::select(next.hd_world_textures=="enhanced");
         textures::select_hud(next.hd_hud_textures=="enhanced");
         movies->set_enabled(next.hd_movies=="enhanced");
@@ -2469,10 +2488,12 @@ void Platform::set_title_music(std::vector<int16_t> pcm,unsigned rate,float norm
     impl->theme_cap.store(Impl::prepare_theme(pcm,rate));   // never clip the loudest moment
     impl->theme_normal=normal;
     impl->theme=std::move(pcm);impl->theme_rate=rate;impl->theme_pos.store(0);
+    impl->theme_loaded.store(true,std::memory_order_release);
 }
 void Platform::set_audio_paused(bool paused) {
-    if(impl->audio_paused==paused)return;
+    if(impl->audio_paused.load(std::memory_order_acquire)==paused)return;
     std::lock_guard feed_lock(impl->audio_feed_mutex);
+    if(impl->audio_paused.load(std::memory_order_relaxed)==paused)return;
     if(impl->audio) {
         if(impl->engine_audio){if(paused)SDL_PauseAudioStreamDevice(impl->engine_audio);else SDL_ResumeAudioStreamDevice(impl->engine_audio);}
         if(paused)check(SDL_PauseAudioStreamDevice(impl->audio),"pause audio");
@@ -2482,7 +2503,7 @@ void Platform::set_audio_paused(bool paused) {
             check(SDL_ResumeAudioStreamDevice(impl->audio),"resume audio");
         }
     }
-    impl->audio_paused=paused;
+    impl->audio_paused.store(paused,std::memory_order_release);
 }
 void Platform::title(const std::string &text){check(SDL_SetWindowTitle(impl->window,text.c_str()),"window title");}
 void Platform::set_input_without_focus(bool enabled) {

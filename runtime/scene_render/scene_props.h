@@ -170,21 +170,37 @@ public:
     // Per frame: every node of an item with a model -> (model, item node), from the item array (docs/game_state_map.md
     // section 3). The item's draws hang below its type-10 node: item -> holder (type 2) -> card / icon meshes, possibly
     // deeper (the hammer icon's head and handle are separate nodes), so the whole subtree is entered.
-    template <class Ram> void scan_items(const Ram& ram) {
+    template <class Ram> void scan_items(const Ram& ram, float game_time = -1.0f) {
         nodes_.clear(); icons_.clear(); cards_.clear(); inv_.clear(); part_draws_.clear(); part_items_.clear(); part_of_.clear();
-        flips_.clear();
+        item_roots_.clear(); flips_.clear();
         if (models_.empty()) return;
+        if (game_time >= 0.0f) {
+            if (last_scan_time_ >= 0.0f && (game_time < last_scan_time_ - 0.05f || game_time - last_scan_time_ > 5.0f)) {
+                spawn_times_.clear();
+                has_scanned_ = false;
+            }
+            last_scan_time_ = game_time;
+        }
         scan_flips(ram);
         const uint32_t base = ram.u32(0x8021CDA8u);
         const int32_t n = static_cast<int32_t>(ram.u32(0x8021CDA0u));
         const uint32_t realm = ram.u32(0x8021CE90u);                   // 1 = A (castle) .. 11 = K (sky); per-realm records: NAME@<letter>
         if (n <= 0 || n > 4096 || !ram.ok(base, static_cast<uint32_t>(n) * 0xD8u)) return;
+        struct PendingItem {
+            uint32_t node = 0;
+            uint32_t cls = 0;
+            const PropModel* m = nullptr;
+            const std::vector<const PropModel*>* parts = nullptr;
+        };
+        std::vector<PendingItem> pending;
+        pending.reserve(static_cast<size_t>(n));
         for (int32_t i = 0; i < n; ++i) {
             const uint32_t it = base + static_cast<uint32_t>(i) * 0xD8u;
             const uint16_t item_flags = ram.u16(it + 0xACu);
             if (static_cast<int16_t>(item_flags) == -1) continue;
             const uint32_t info = ram.u32(it), node = ram.u32(it + 4);
             if (!node || !ram.ok(node, 0x24u) || !ram.ok(info, 0x38u)) continue;
+            item_roots_.insert(node);
             const uint32_t cls = ram.u32(info);
             char name[17] = {};
             for (unsigned k = 0; k < 16; ++k) name[k] = static_cast<char>(ram.u8(info + 0x28u + k));
@@ -194,6 +210,10 @@ public:
             const bool world = (cls == 2 || cls == 10) && ((m && (m->flags & kPropWorld)) || log_level() >= 2);
             if (cls != 1 && !world) continue;
             if (cls != 1 && m && !(m->flags & kPropWorld)) m = nullptr;
+            if (cls == 1 && game_time >= 0.0f) {
+                const bool from_container = ram.u32(it + 0xD0u) != 0 || ram.u8(it + 0xB3u) != 0xFFu;
+                spawn_times_.try_emplace(node, (has_scanned_ && from_container) ? game_time : -1.0f);
+            }
             if (log_level() >= 2) {                                    // inventory: every pickup item, with or without a model
                 inv_[node] = name;
                 enter_inv(ram, ram.u32(node + 0x1Cu), name, 0);
@@ -208,12 +228,43 @@ public:
                 if ((item_flags & 1u) != 0 || state > 0 || want > 0) m = nullptr;
             }
             if (!m) continue;
-            nodes_[node] = {m, node};
-            enter(ram, ram.u32(node + 0x1Cu), m, node, 0);
             auto pn = parts_by_name_.find(name);
-            if (pn != parts_by_name_.end()) part_items_[node] = &pn->second;
+            pending.push_back({node, cls, m, pn != parts_by_name_.end() ? &pn->second : nullptr});
+        }
+        // Enter world props (chests/barrels) first, then pickups (class 1), and never descend into another item's root node:
+        // a pickup spawned inside a chest's holder node (+0xCC) keeps its own 3D model regardless of item-slot order.
+        for (int pass = 0; pass < 2; ++pass) {
+            for (const PendingItem& p : pending) {
+                if ((p.cls == 1) != (pass == 1)) continue;
+                nodes_[p.node] = {p.m, p.node};
+                enter(ram, ram.u32(p.node + 0x1Cu), p.m, p.node, 0);
+                if (p.parts) part_items_[p.node] = p.parts;
+            }
+        }
+        if (game_time >= 0.0f) {
+            for (auto it = spawn_times_.begin(); it != spawn_times_.end();) {
+                if (!item_roots_.count(it->first)) it = spawn_times_.erase(it);
+                else ++it;
+            }
+            has_scanned_ = true;
         }
         if (log_level() == 1) std::fprintf(stderr, "props: %d items, %zu nodes with a model\n", n, nodes_.size());
+    }
+    // Quick grow-in scale for container-released pickups that are not already scaled by the game's own MB_NODE_HAS_SCALE
+    // opening animation (enemy_update.c item_pickup, which scales 0.2 -> 1.0 when the container has a NULL1 holder node).
+    float pop_scale(const gdl::scene::SceneObject& o, float time) const {
+        if (o.has_scale || time < 0.0f) return 1.0f;
+        auto it = find(o);
+        if (it == nodes_.end()) return 1.0f;
+        auto st = spawn_times_.find(it->second.item);
+        if (st == spawn_times_.end() || st->second < 0.0f) return 1.0f;
+        constexpr float kPopDuration = 0.25f;
+        const float dt = time - st->second;
+        if (dt >= kPopDuration) return 1.0f;
+        if (dt <= 0.0f) return 0.15f;
+        const float u = dt / kPopDuration;
+        const float ease = 1.0f - (1.0f - u) * (1.0f - u);
+        return 0.15f + 0.85f * ease;
     }
     // The arcade's pickup cards are flipbooks: 15 pre-rendered pictures of the item turning once round (APPLE_, 3_KEYS_ ...
     // in /powerups), a free-running texture animation (AnimTexAnim; anim_tex.c AnimFileTexAnimsTick 0x8006F010) that every
@@ -503,12 +554,15 @@ private:
     std::unordered_map<uint32_t, CardPick> cards_;        // item -> the card that carries the model
     std::unordered_map<uint32_t, std::string> inv_;       // log level 2: node -> item type name, all pickup items
     std::unordered_set<std::string> noted_;
-    std::unordered_set<uint32_t> carriers_, keep_;
+    std::unordered_set<uint32_t> carriers_, keep_, item_roots_;
+    std::unordered_map<uint32_t, float> spawn_times_;     // item root node -> game_time first seen (-1 = no synthetic pop-in)
+    float last_scan_time_ = -1.0f;
+    bool has_scanned_ = false;
     std::unordered_map<uint32_t, NodeEntry>::const_iterator find(const gdl::scene::SceneObject& o) const {
-        auto it = nodes_.find(o.parent);
+        auto it = nodes_.find(o.node);
         if (it != nodes_.end()) return it;
-        it = nodes_.find(o.node);
-        return (it != nodes_.end() && it->second.item == o.node) ? it : nodes_.end();     // the mesh hangs on the item node itself
+        if (item_roots_.count(o.node)) return nodes_.end();                                // an unmodeled item reparented under a container
+        return nodes_.find(o.parent);
     }
     std::string file_;
     struct Flip { int32_t count, step, current; };
@@ -541,13 +595,15 @@ private:
     }
 
     template <class Ram> void enter(const Ram& ram, uint32_t child, const PropModel* m, uint32_t item, unsigned depth) {
-        for (unsigned k = 0; child && k < 16 && depth < 4 && ram.ok(child, 0x24u); ++k, child = ram.u32(child + 0x20u)) {
+        for (unsigned k = 0; child && k < 64 && depth < 8 && ram.ok(child, 0x24u); ++k, child = ram.u32(child + 0x20u)) {
+            if (item_roots_.count(child)) continue;                                        // never descend into a child item (pickup inside a container)
             nodes_[child] = {m, item};
             enter(ram, ram.u32(child + 0x1Cu), m, item, depth + 1);
         }
     }
     template <class Ram> void enter_inv(const Ram& ram, uint32_t child, const char* name, unsigned depth) {
-        for (unsigned k = 0; child && k < 16 && depth < 4 && ram.ok(child, 0x24u); ++k, child = ram.u32(child + 0x20u)) {
+        for (unsigned k = 0; child && k < 64 && depth < 8 && ram.ok(child, 0x24u); ++k, child = ram.u32(child + 0x20u)) {
+            if (item_roots_.count(child)) continue;
             inv_[child] = name;
             enter_inv(ram, ram.u32(child + 0x1Cu), name, depth + 1);
         }
