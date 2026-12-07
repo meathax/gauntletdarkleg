@@ -63,3 +63,9 @@ Gauntlet Dark Legacy is by Midway Games; the Gauntlet series began at Atari Game
 No original game data is included with this release: no disk image, ROMs, game art or sound are distributed. You must provide your own legally obtained Gauntlet Dark Legacy arcade data to play it.
 
 The original code, art and audio belong to their rights holders; this source grants no right to redistribute them. Third-party components keep their own licenses: [notices](THIRD_PARTY_NOTICES.md).
+
+## My other PC Recompilation projects
+
+- **[Smash T.V. Enhanced PC Recompilation](https://github.com/meathax/smashport)**
+- **[Sin & Punishment: Star Successor PC Recompiled](https://github.com/meathax/sinandpun)**
+- **[In the Hunt Enhanced PC Recompilation](https://github.com/meathax/inthehunt)**
