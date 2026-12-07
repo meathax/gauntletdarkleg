@@ -1810,6 +1810,14 @@ Platform::Platform(const PcSettings &settings,SaveSettings save,bool settings_on
         if(large)SendMessageW(hwnd,WM_SETICON,ICON_BIG,reinterpret_cast<LPARAM>(large));
         if(small)SendMessageW(hwnd,WM_SETICON,ICON_SMALL,reinterpret_cast<LPARAM>(small));
     }
+#else
+    if(const char *base=SDL_GetBasePath()) {
+        const std::string icon_path=std::string(base)+"GauntletDL.bmp";
+        if(SDL_Surface *icon=SDL_LoadBMP(icon_path.c_str())) {
+            SDL_SetWindowIcon(impl->window,icon);
+            SDL_DestroySurface(icon);
+        }
+    }
 #endif
     // A hidden window has no focus yet but has not lost it either: input stays live until the first focus event.
     impl->focused=wait_for_frame||(SDL_GetWindowFlags(impl->window)&SDL_WINDOW_INPUT_FOCUS)!=0;

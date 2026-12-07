@@ -1696,6 +1696,7 @@ int main(int argc,char **argv) {
         // Scripted runs point the program at a private settings file without
         // changing its command line (which would leave play mode).
         if(!settings_given)if(const char *override_path=std::getenv("GDL_SETTINGS_FILE"))if(*override_path)settings_path=override_path;
+        const bool settings_file_missing=!std::filesystem::exists(std::filesystem::u8path(settings_path));
         gdl::PcSettings settings=gdl::PcSettings::load(settings_path);
         phase("settings_loaded");
         // Options extras: the first-start quality detection runs only when no enhancement choice was ever saved: no settings
@@ -1707,6 +1708,35 @@ int main(int argc,char **argv) {
             while(std::getline(in,line)){if(!line.empty()&&line.back()=='\r')line.pop_back();if(line=="quality_source=default")return true;}
             return false;
         }();
+#if defined(__linux__)
+        if(settings_file_missing||quality_never_chosen) {
+            auto env_set=[](const char *name){const char *v=std::getenv(name);return v&&*v&&std::string(v)!="0";};
+            bool is_steam_deck=env_set("SteamDeck")||env_set("STEAM_DECK")||env_set("GAMESCOPE_WAYLAND_DISPLAY");
+            if(!is_steam_deck) {
+                std::ifstream osrel("/etc/os-release");std::string line;
+                while(std::getline(osrel,line))if(line=="ID=steamos"||line=="ID=\"steamos\""){is_steam_deck=true;break;}
+            }
+            if(settings_file_missing) {
+                settings.renderer="software";
+                settings.anisotropy=4;
+                settings.render_workers=0;
+                settings.audio_sound_design="enhanced";
+                settings.hd_movies="enhanced";
+            }
+            if(is_steam_deck) {
+                settings.width=1280;
+                settings.height=800;
+                settings.window_mode="borderless";
+                settings.vsync=true;
+                settings.game_rate="60";
+                settings.render_cap=60;
+                settings.scaling_filter="linear";
+                settings.anisotropy=4;
+                settings.render_workers=0;
+                settings.glyph_style="auto";
+            }
+        }
+#endif
         const gdl::PcSettings file_settings=settings; // what the user's file holds, before command-line overrides
         std::string save_dir,menu_save_test,mod_pack;bool no_saves=false;PlaySaves play_saves;
         std::string elf="extract/gauntdl_game_complete.elf",disk=found_disk.empty()?std::string("roms/gauntdl.img"):found_disk.string(),snapshot,disk_info,save_settings,ram_image,cpu_state,nile_state,uart_state,disk_overlay;
