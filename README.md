@@ -46,7 +46,7 @@ Get it from **[RecompLauncher](https://recomplauncher.com)** or **[Quiver Launch
 
 Launcher catalogs and release pages can take time to sync, so check that you have the latest version — if a new release does not appear yet, refresh the launcher or check back shortly.
 
-Windows x64 (Windows 10 or 11, Direct3D 12 GPU, Microsoft Visual C++ 2015–2022 x64 runtime): extract the release ZIP, then use Easy Setup in RecompLauncher or run `GauntletDL.exe`, select your `gauntdl.chd` or `gauntdl.img` and the matching `gauntdl.zip`, and choose **Accept & install**. Linux x64: use the tarball or the AppImage (software arcade renderer, no HD packs yet).
+Windows x64 (Windows 10 or 11, Direct3D 12 GPU, Microsoft Visual C++ 2015–2022 x64 runtime): extract the release ZIP, then use Easy Setup in RecompLauncher or run `GauntletDL.exe`, select your `gauntdl.chd` or `gauntdl.img` and the matching `gauntdl.zip`, and choose **Accept & install**.
 
 Full controller support is built in. Saves live in `%LOCALAPPDATA%\GauntletDL\saves`.
 
