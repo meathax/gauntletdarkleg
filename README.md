@@ -46,7 +46,9 @@ Get it from **[RecompLauncher](https://recomplauncher.com)** or **[Quiver Launch
 
 Launcher catalogs and release pages can take time to sync, so check that you have the latest version — if a new release does not appear yet, refresh the launcher or check back shortly.
 
-Windows x64 (Windows 10 or 11, Direct3D 12 GPU, Microsoft Visual C++ 2015–2022 x64 runtime): extract the release ZIP, then use Easy Setup in RecompLauncher or run `GauntletDL.exe`, select your `gauntdl.chd` or `gauntdl.img` and the matching `gauntdl.zip`, and choose **Accept & install**. Linux x64: use the `.tar.gz` tarball (software arcade renderer, no HD packs yet).
+Windows x64 (Windows 10 or 11, Direct3D 12 GPU, Microsoft Visual C++ 2015–2022 x64 runtime): extract the release ZIP, then use Easy Setup in RecompLauncher or run `GauntletDL.exe`, select your `gauntdl.chd` or `gauntdl.img` and the matching `gauntdl.zip`, and choose **Accept & install**.
+
+Linux x64 & Steam Deck: download the prebuilt `.tar.gz` from the [latest release](https://github.com/meathax/gauntletdarkleg/releases/latest) (or install via RecompLauncher / Quiver Launcher), extract it, and run `./GauntletDL`. **No compiler (`clang`), extra system packages, or SteamOS read-only filesystem unlock is needed.** Includes the software arcade renderer, full HD sound overhaul, 1080p HD cinematics, and Steam Deck `1280 x 800` support (Windows-only features such as D3D12 ray tracing and HD world/HUD texture packs are not yet on Linux).
 
 Full controller support is built in. Saves live in `%LOCALAPPDATA%\GauntletDL\saves`.
 

@@ -358,6 +358,10 @@ if(GDL_ENABLE_SDL)
     if(TARGET gdl_port)
       target_compile_definitions(gdl_port PRIVATE GDL_HAS_SDL=1)
       target_link_libraries(gdl_port PRIVATE gdl_platform gdl_input_adapter)
+      if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        # Keep the Linux player portable across distros (including SteamOS) with no libstdc++/libgcc version coupling.
+        target_link_options(gdl_port PRIVATE -static-libstdc++ -static-libgcc)
+      endif()
       if((APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux") AND EXISTS "${CMAKE_SOURCE_DIR}/tools/package/native_archive.py")
         add_custom_target(gdl_native_archive
           COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/tools/package/native_archive.py"

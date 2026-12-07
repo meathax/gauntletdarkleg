@@ -1238,7 +1238,8 @@ struct Platform::Impl {
     void create_sdl_renderer() {
         renderer=SDL_CreateRenderer(window,nullptr);
         if(!renderer)throw std::runtime_error(SDL_GetError());
-        check(SDL_SetRenderVSync(renderer,settings.vsync?1:0),"vsync setting");
+        if(!SDL_SetRenderVSync(renderer,settings.vsync?1:0))
+            std::fprintf(stderr,"SDL vsync setting unavailable (%s); continuing\n",SDL_GetError());
     }
     // The presenter failed (device removed, swap chain lost): continue with the
     // SDL renderer. Software frames keep arriving through present_frame.
@@ -1360,7 +1361,10 @@ struct Platform::Impl {
         const bool video_changed=display_state_dirty||next.width!=previous.width||next.height!=previous.height||next.window_mode!=previous.window_mode||next.fullscreen_refresh!=previous.fullscreen_refresh;
         try {
             if(video_changed)apply_window(next);
-            if(renderer&&(display_state_dirty||next.vsync!=previous.vsync))check(SDL_SetRenderVSync(renderer,next.vsync?1:0),"vsync setting");
+            if(renderer&&(display_state_dirty||next.vsync!=previous.vsync)) {
+                if(!SDL_SetRenderVSync(renderer,next.vsync?1:0))
+                    std::fprintf(stderr,"SDL vsync setting unavailable (%s); continuing\n",SDL_GetError());
+            }
 #ifdef _WIN32
             // stages first: a frame-generation change must be known to the device provider before the presenter
             // re-checks its swap chain kind on the new options
@@ -1372,7 +1376,7 @@ struct Platform::Impl {
             const std::string reason=error.what();
             try {
                 if(video_changed)apply_window(previous);
-                if(renderer)check(SDL_SetRenderVSync(renderer,previous.vsync?1:0),"restore vsync");
+                if(renderer)SDL_SetRenderVSync(renderer,previous.vsync?1:0);
 #ifdef _WIN32
                 if(presenter)apply_presentation_stages(previous);
 #endif

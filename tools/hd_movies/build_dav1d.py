@@ -27,7 +27,10 @@ def main():
     if hashlib.sha256(tar.read_bytes()).hexdigest() != SHA256:
         raise SystemExit("dav1d tarball SHA-256 mismatch")
     with tarfile.open(tar) as t:
-        t.extractall(work, filter="data")
+        if hasattr(tarfile, "data_filter"):
+            t.extractall(work, filter="data")
+        else:
+            t.extractall(work)
     src, out, inst = work / f"dav1d-{VERSION}", work / "out", work / "install"
     shutil.rmtree(out, ignore_errors=True)
     subprocess.run(["meson", "setup", str(out), str(src), "--buildtype=release", "--default-library=static",

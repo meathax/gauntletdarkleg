@@ -919,7 +919,7 @@ struct PcMenu::Impl {
             if(ui::dropdown("##mode",names,index,width))s.window_mode=index==1?"borderless":index==2?"fullscreen":"windowed";
         },"window_mode");
         if(s.window_mode!="borderless")row("Resolution","Screen resolution. The 3D scene renders at this size; the upscalers in Enhancements trade it for speed.",[&](float width){
-            std::vector<std::array<int,2>> sizes={{1280,720},{1600,900},{1920,1080},{2560,1080},{2560,1440},{3440,1440},{3840,2160},{1024,768},{1280,960},{1600,1200},{1920,1440}};
+            std::vector<std::array<int,2>> sizes={{1280,720},{1280,800},{1600,900},{1920,1080},{2560,1080},{2560,1440},{3440,1440},{3840,2160},{1024,768},{1280,960},{1600,1200},{1920,1440}};
             if(host.display_capabilities){try{const auto caps=host.display_capabilities();for(const auto &m:caps.modes)
                 if(std::none_of(sizes.begin(),sizes.end(),[&](const std::array<int,2> &v){return v[0]==m.width&&v[1]==m.height;}))sizes.push_back({m.width,m.height});}catch(const std::exception&){}}
             std::vector<std::string> names;int index=-1;

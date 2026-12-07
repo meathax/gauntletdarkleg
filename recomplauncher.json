@@ -144,6 +144,7 @@
       "help": "The size of the window, or the exclusive-fullscreen output.",
       "choices": [
         { "label": "1280 x 720", "set": { "width": "1280", "height": "720" } },
+        { "label": "1280 x 800 (Steam Deck)", "set": { "width": "1280", "height": "800" } },
         { "label": "1920 x 1080", "set": { "width": "1920", "height": "1080" } },
         { "label": "2560 x 1440", "set": { "width": "2560", "height": "1440" } },
         { "label": "3840 x 2160", "set": { "width": "3840", "height": "2160" } }
