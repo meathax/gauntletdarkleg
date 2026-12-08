@@ -3194,6 +3194,7 @@ pacing_slips+=uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(giv
                     // HD movies (runtime/movie_playback.h): which movie frame the game shows. Read only.
                     platform->set_movie_shown(gdl::read_movie_shown([&](uint32_t a){return guest_word(machine,a);},machine.ctx.cycles));
                     if(!attract_demo_active)hero_roster_poll(machine);   // hero panels / saved-hero cards (read only)
+                    gdl::achievements::tracker().set_player_mask(platform->multiplayer_active()?1u<<(platform->multiplayer_local_player()&3u):0xFu);
                     if(play&&!attract_demo_active)gdl::achievements::tracker().poll([&](uint32_t a){return guest_word(machine,a);});   // read only
                     if(play&&!attract_demo_active)gdl::kill_sound_tracker().poll([&](uint32_t a){return guest_word(machine,a);});      // read only
                     if(play&&!attract_demo_active)lock_cabinet_volume(machine);   // play only: tests and replays keep the arcade's CMOS volume
@@ -3366,6 +3367,7 @@ pacing_slips+=uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(giv
                     break;
                 }
                 case gdl::FrontEndAction::LoadGame:show_profile(gdl::ProfileScreen::list(0,gdl::ProfilePurpose::Load));break;
+                case gdl::FrontEndAction::ChangeHero:show_profile(gdl::ProfileScreen::list(0,gdl::ProfilePurpose::Online));break;
                 case gdl::FrontEndAction::Multiplayer:
                     // The lobby needs a hero (the party's name for this player): name one first.
                     show_profile(gdl::ProfileScreen::keyboard(0,gdl::ProfilePurpose::Online));
@@ -3386,6 +3388,12 @@ pacing_slips+=uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(giv
                 else if(game_seen&&front_end&&!platform->multiplayer_launched()&&(status&gdl::Platform::StatusAttractReady)&&platform->front_end_screen()==gdl::FrontEndScreen::None&&!platform->settings_open()) {
                     game_seen=false;std::cout<<"Front end: the game ended; back to the title"<<std::endl;platform->show_title();
                     if(!platform->multiplayer_active())gdl::profile_play::clear_seats();
+                }
+                // A party's game over: the session lives on, so the party gets its lobby (roster, Back to game, Leave)
+                // where single player gets the title.
+                else if(game_seen&&front_end&&platform->multiplayer_launched()&&!platform->multiplayer_synchronizing()&&(status&gdl::Platform::StatusAttractReady)&&
+                        platform->front_end_screen()==gdl::FrontEndScreen::None&&!platform->settings_open()&&!platform->screen_active()) {
+                    game_seen=false;std::cout<<"Front end: the party's game ended; back to the lobby"<<std::endl;platform->open_multiplayer_screen();
                 }
                 platform->set_title_join_progress(input->joining_player());
                 // ---- The save (docs/save_game.md).
@@ -3419,6 +3427,7 @@ pacing_slips+=uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(giv
                     } else if(r.kind==K::Cancel) {
                         if(erase_pending&&r.purpose==gdl::ProfilePurpose::NewGame){erase_pending=false;std::cout<<"Front end: New Game cancelled; the save is kept"<<std::endl;}
                         else if(r.purpose==gdl::ProfilePurpose::Join)std::cout<<"Front end: player "<<r.player+1<<" did not join"<<std::endl;
+                        else if(r.purpose==gdl::ProfilePurpose::Online&&gdl::profile::last())platform->open_multiplayer_screen();   // hero kept: back to the lobby
                     }
                 }
                 // Players 2-4 (and a player 1 whose hero is not known) press Start in the game: the game holds still while

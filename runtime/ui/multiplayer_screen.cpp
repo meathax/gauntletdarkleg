@@ -668,7 +668,7 @@ bool MultiplayerScreen::process_event(const SDL_Event &event) {
         }
         if (key != SDL_SCANCODE_ESCAPE && key != SDL_SCANCODE_F5) show_focus_ = true;
         switch (key) {
-        case SDL_SCANCODE_ESCAPE: if (!event.key.repeat) back(); return true;
+        case SDL_SCANCODE_ESCAPE: case SDL_SCANCODE_BACKSPACE: if (!event.key.repeat) back(); return true;
         case SDL_SCANCODE_UP: move_ = Move::Up; return true;
         case SDL_SCANCODE_DOWN: move_ = Move::Down; return true;
         case SDL_SCANCODE_LEFT: move_ = Move::Left; return true;
@@ -906,31 +906,35 @@ void MultiplayerScreen::draw_browser(float scale) {
         const std::string name = state_.player_name.empty() ? "Player" : state_.player_name;
         const float nw = text_width(name, ui::Font::Semibold, ui::size::kLead);
         const float lw = text_width("Playing as", ui::Font::Regular, ui::size::kDetail);
-        const float w = lw + nw + ui::px(name_locked_ ? 40 : 62);
+        const bool chip_live = !name_locked_ || hero_change_;   // locked name: the chip changes hero instead
+        const float w = lw + nw + ui::px(!chip_live ? 40 : 62);
         const ImRect chip(ImVec2(body.Max.x - w, y), ImVec2(body.Max.x, y + bar_h));
         int id = -1;
         bool pressed = false;
-        if (!name_locked_) {
+        if (chip_live) {
             ImGui::SetCursorScreenPos(chip.Min);
             id = nav(1);
             pressed = ImGui::InvisibleButton("##name-chip", chip.GetSize());
             track_hover(id);
         }
-        const bool hot = !name_locked_ && (ImGui::IsItemHovered() || (focused(id) && show));
+        const bool hot = chip_live && (ImGui::IsItemHovered() || (focused(id) && show));
         list->AddRectFilled(chip.Min, chip.Max, hot ? IM_COL32(48, 34, 28, 235) : IM_COL32(12, 9, 10, 210), bar_h * 0.5f);
         list->AddRect(chip.Min, chip.Max, ui::fade(hot ? c.accent : c.separator, 0.9f), bar_h * 0.5f, std::max(1.0f, ui::px(1)));
         const float ty = chip.Min.y + std::round((bar_h - ui::px(16)) * 0.5f);
         text_at(list, ImVec2(chip.Min.x + ui::px(18), ty + ui::px(2)), "Playing as", ui::Font::Regular, ui::size::kDetail, c.tertiary);
         text_at(list, ImVec2(chip.Min.x + ui::px(26) + lw, ty), name, ui::Font::Semibold, ui::size::kLead, c.accent);
-        if (!name_locked_) {   // a small quill
+        if (chip_live) {   // a small quill
             const ImVec2 q(chip.Max.x - ui::px(24), chip.GetCenter().y);
             const float s = ui::px(7);
             list->AddLine(q + ImVec2(-s, s), q + ImVec2(s * 0.8f, -s * 0.8f), hot ? c.accent : c.secondary, std::max(1.0f, ui::px(1.6f)));
             list->AddTriangleFilled(q + ImVec2(-s, s), q + ImVec2(-s * 0.55f, s * 0.2f), q + ImVec2(-s * 0.2f, s * 0.55f), hot ? c.accent : c.secondary);
         }
-        if (!name_locked_ && focused(id) && show) ring(list, chip, bar_h * 0.5f);
+        if (chip_live && focused(id) && show) ring(list, chip, bar_h * 0.5f);
         L::item("body", "player-name", chip);
-        if (!name_locked_ && (pressed || activated(id))) open_dialog(Dialog::Name);
+        if (chip_live && (pressed || activated(id))) {
+            if (name_locked_) dispatch(Action::ChangeHero);
+            else open_dialog(Dialog::Name);
+        }
         y += bar_h + ui::px(18);
     }
 
@@ -1189,6 +1193,7 @@ void MultiplayerScreen::draw_browser(float scale) {
         {theme::Prompt::Start, -1, "", nullptr, "Host"},
         {theme::Prompt::Back, -1, "Esc", nullptr, "Back"},
     };
+    if (device == L::Device::Keyboard) prompts.insert(prompts.end() - 1, {theme::Prompt::Extra, -1, "F1", nullptr, "Options"});
     if (device == L::Device::Keyboard)
         prompts.erase(std::remove_if(prompts.begin(), prompts.end(), [](const L::Prompt &p) { return p.key && !*p.key; }), prompts.end());
     const float ph = ui::px(24);
@@ -1426,6 +1431,7 @@ void MultiplayerScreen::draw_lobby(float scale) {
     if (can_launch()) prompts.push_back({theme::Prompt::Start, -1, "", nullptr, "Start game"});
     prompts.push_back({theme::Prompt::Back, -1, "Esc", nullptr,
                        state_.in_game ? "Back to game" : state_.hosting ? "Close lobby" : "Leave"});
+    if (device == L::Device::Keyboard) prompts.insert(prompts.end() - 1, {theme::Prompt::Extra, -1, "F1", nullptr, "Options"});
     if (device == L::Device::Keyboard)
         prompts.erase(std::remove_if(prompts.begin(), prompts.end(), [](const L::Prompt &p) { return p.key && !*p.key; }), prompts.end());
     const float ph = ui::px(24);

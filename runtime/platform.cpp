@@ -25,6 +25,7 @@
 #include "audio_enhance.h"
 #include "pc_menu.h"
 #include "ui/layout.h"
+#include "ui/loading_text.h"
 #include <unordered_map>
 #include "gamepad_bindings.h"
 #include "input_adapter.h"
@@ -358,28 +359,7 @@ struct Platform::Impl {
     } journey_transition;
     PcSettings stock_mine;
     static inline bool native_grid_view=false;   // read by apply_presentation_stages
-    static PcSettings stock_visuals(const PcSettings &mine) {
-        PcSettings s=mine;
-        apply_enhancement_preset(s,EnhancementPreset::Off);
-        apply_preset(s,"arcade_original");
-        // start-up only options keep the running values, so the session's settings say what actually runs
-        s.renderer=mine.renderer;s.pixel_stats=mine.pixel_stats;s.depth_buffer=mine.depth_buffer;s.render_workers=mine.render_workers;
-        s.preset=mine.preset;s.quality_source=mine.quality_source;
-        s.scene_source=false;s.internal_scale=1u;s.interpolation=false;s.frame_generation="off";
-        s.game_rate="arcade";s.render_cap=0u;
-        s.aa_mode="off";s.anti_aliasing="off";s.texture_filter="original";s.anisotropy=1u;s.dither="original";
-        s.aspect_mode="original";s.aspect_ratio="4:3";s.widescreen=false;s.integer_scaling=false;s.ambient_light=false;
-        s.hud_style="original_pixels";s.hd_world_textures="original";s.hd_hud_textures="original";s.hd_movies="original";
-        s.crt_preset="off";s.beam_simulation=false;s.hdr=false;
-        s.gamma=1.0f;s.sharpness=0.0f;s.saturation=1.0f;s.scanline_strength=0.0f;s.brightness=0.0f;s.contrast=1.0f;
-        s.colour_assist="off";s.hud_opacity=100u;
-        s.motion_blur="off";s.draw_distance="arcade";s.special_fx="off";s.adaptive_quality="off";s.hardware_fog=false;
-        s.title_cinematic_camera="off";s.select_3d_models="off";s.floor_arrows="original";s.living_slimes="off";s.slime_generators="off";
-        s.damage_reactions=s.projectile_feedback=s.keep_hero_weapon=s.dismemberment=s.summoning_effects="off";
-        s.death_spectacle=s.realm_atmosphere=s.battle_marks=s.ground_mist=s.gore="off";
-        s.audio_kill_sound="off";
-        return s;
-    }
+    static PcSettings stock_visuals(const PcSettings &mine) { PcSettings s=mine;apply_arcade_original(s);return s; }
     void toggle_stock_view() {
         const bool on=!stock_view;
         const PcSettings target=on?stock_visuals(settings):stock_mine;
@@ -574,6 +554,17 @@ struct Platform::Impl {
     bool multiplayer_was_launched=false;
     // In-game party pop-ups (runtime/ui/party_toasts.h): joins, drop-ins, departures, host changes.
     std::vector<party_toasts::Toast> multiplayer_toasts;
+    // Options opened over the lobby (F1 / L3+R3): the lobby waits here and comes back when the menu closes.
+    std::shared_ptr<HostScreen> parked_lobby;
+    // A party seats one player per PC: a second controller pressing Start is told so, at most every 5 s.
+    uint64_t extra_pad_notice_ms=0;
+    void extra_pad_notice() {
+        const auto now=SDL_GetTicks();
+        if(extra_pad_notice_ms&&now-extra_pad_notice_ms<5000)return;
+        extra_pad_notice_ms=std::max<uint64_t>(1,now);
+        party_toasts::Toast toast;toast.kind=party_toasts::Kind::Info;toast.text="One player per PC in a party - controller 1 plays";
+        party_toasts::push(multiplayer_toasts,std::move(toast),now);
+    }
 
     void update_multiplayer_toasts() {
         const auto now=SDL_GetTicks();
@@ -761,6 +752,7 @@ struct Platform::Impl {
         const int price=health_price.load(std::memory_order_relaxed),gold=player_gold[size_t(seat)].load(std::memory_order_relaxed);
         front.set_health_detail(price<0?"":price==0?"P"+std::to_string(seat+1)+" - free":
             "P"+std::to_string(seat+1)+" - "+std::to_string(price)+" gold (you have "+std::to_string(gold)+")");
+        front.set_party(multiplayer&&(multiplayer->active()||multiplayer->launched())?(multiplayer->snapshot().hosting?2:1):0);
         front.show_pause(seat,(status&Platform::StatusValid)&&((status>>(4+seat))&1u));
         release_latch=true;
         std::cout<<"Front end: pause menu opened by player "<<seat+1<<std::endl;
@@ -770,7 +762,10 @@ struct Platform::Impl {
         switch(action) {
         case FrontEndAction::None:break;
         case FrontEndAction::Options:std::cout<<"Front end: options"<<std::endl;open_menu();break;
-        case FrontEndAction::Multiplayer:quick_join_pending=false;open_multiplayer();break;
+        case FrontEndAction::Multiplayer:
+            // From the title the controller that chose it plays this PC's seat (only pad slot 0 is sent to a party).
+            if(front.screen()!=FrontEndScreen::Pause&&!(multiplayer&&multiplayer->active()))if(const uint32_t pad=front.chooser_pad())swap_assignment(assigned,0,pad);
+            quick_join_pending=false;open_multiplayer();break;
         case FrontEndAction::QuickJoin:
             // The controller that chose it plays player 1, as for Continue.
             if(const uint32_t pad=front.chooser_pad())swap_assignment(assigned,0,pad);
@@ -849,7 +844,8 @@ struct Platform::Impl {
         if(!hero){front_action=FrontEndAction::Multiplayer;std::cout<<"Multiplayer: the player names a hero first"<<std::endl;return;}
         const bool quick=quick_join_pending;quick_join_pending=false;
         ensure_multiplayer();
-        if(multiplayer->player_name().empty())multiplayer->set_player_name(hero->name);
+        // The party name is the hero's name (docs/save_game.md); it follows a newly loaded hero, but never changes inside a room.
+        if(multiplayer->player_name().empty()||(multiplayer->snapshot().room_id.empty()&&multiplayer->player_name()!=hero->name))multiplayer->set_player_name(hero->name);
         multiplayer->set_local_hero(profile::encode_hero(*hero));
         auto lobby=std::make_shared<MultiplayerScreen>(
             [this,local_address=net::lan_local_address()]{
@@ -879,9 +875,12 @@ struct Platform::Impl {
                     if(multiplayer->launched()||multiplayer->synchronizing())front_action=FrontEndAction::ExitToMenu;
                     multiplayer->leave();break;
                 case MultiplayerScreenActionType::Launch:multiplayer->launch();break;
+                case MultiplayerScreenActionType::ChangeHero:front_action=FrontEndAction::ChangeHero;break;
                 case MultiplayerScreenActionType::Close:if(!multiplayer->launched()&&!multiplayer->synchronizing())multiplayer->leave();break;
                 }
             });
+        lobby->set_name_locked(true);
+        lobby->set_hero_change(front.screen()==FrontEndScreen::Title&&multiplayer->snapshot().room_id.empty());
         screen=std::move(lobby);
         release_latch=true;
         // Quick Join: straight into the best open game; if it has gone since the title lit up, the lobby
@@ -1137,6 +1136,11 @@ struct Platform::Impl {
 
     ~Impl() {
         multiplayer_shared.store(nullptr,std::memory_order_release);
+        // Closing the game says goodbye: without it the party waits out a timeout (8 s for a guest, 15 s for a host).
+        if(multiplayer&&!multiplayer->snapshot().room_id.empty()) {
+            multiplayer->leave();
+            for(int i=0;i<10;++i){multiplayer->pump(SDL_GetTicks());SDL_Delay(5);}
+        }
         multiplayer.reset(); // stop net_thread before SDL_Quit() tears down SDL_GetTicks()
         stop_audio_feeder();
         if(theme_audio){SDL_DestroyAudioStream(theme_audio);theme_audio=nullptr;}
@@ -1453,7 +1457,7 @@ struct Platform::Impl {
         const bool jt_enabled=!stock_view&&!(menu&&menu->is_open())&&!front.active()&&!front.transition_active()&&!screen&&!movies->active();
         gdl::gpu::picture::hold_supported.store(true,std::memory_order_relaxed);   // this is the presenter's overlay path
         journey_transition.update(now_s,guest_state,jt_enabled);
-        const bool wanted=(menu&&menu->is_open())||front.active()||front.transition_active()||journey_transition.active()||settings.show_performance||(!focused&&!input_without_focus)||screen||!multiplayer_toasts.empty()||!achievement_queue.empty()||health_hint::wanted(SDL_GetTicks())||hero_overlay::select_wanted()||quality_plaque_active()||movies->active();
+        const bool wanted=(menu&&menu->is_open())||front.active()||front.transition_active()||journey_transition.active()||loading_text::visible()||settings.show_performance||(!focused&&!input_without_focus)||screen||!multiplayer_toasts.empty()||!achievement_queue.empty()||health_hint::wanted(SDL_GetTicks())||hero_overlay::select_wanted()||quality_plaque_active()||movies->active();
         if(!wanted) {
             if(overlay_shown){presenter->set_overlay(nullptr);overlay_shown=false;}
             return;
@@ -1675,6 +1679,8 @@ struct Platform::Impl {
         io.ClearEventsQueue();io.ClearInputKeys();io.ClearInputMouse();
         release_latch=true;
         if(front.active())front.replay_enter();
+        if(parked_lobby&&!screen)screen=std::move(parked_lobby);
+        parked_lobby.reset();
     }
     void read_inputs() {
         int keycount=0;const bool *keyboard=SDL_GetKeyboardState(&keycount);
@@ -1808,7 +1814,7 @@ struct Platform::Impl {
             front.set_game_ready((game_status.load(std::memory_order_relaxed)&Platform::StatusAttractReady)!=0);
             front.draw(settings.ui_scale);
             ImGui::Render();drawn=true;
-        }else if(jt_alpha>0.002f||settings.show_performance||(!focused&&!input_without_focus)||!multiplayer_toasts.empty()||!achievement_queue.empty()||health_hint::wanted(SDL_GetTicks())||hero_overlay::select_wanted()||quality_plaque_active()){
+        }else if(jt_alpha>0.002f||loading_text::visible()||settings.show_performance||(!focused&&!input_without_focus)||!multiplayer_toasts.empty()||!achievement_queue.empty()||health_hint::wanted(SDL_GetTicks())||hero_overlay::select_wanted()||quality_plaque_active()){
             const auto now=std::chrono::steady_clock::now();
             const double dt=std::chrono::duration<double>(now-metrics_time).count();
             if(dt>=.5){
@@ -1839,6 +1845,8 @@ struct Platform::Impl {
                     }else ImGui::GetForegroundDrawList()->AddRectFilled(ImVec2(0,0),display,IM_COL32(0,0,0,a));
                 }
             }
+            // "Loading..." over the black dip into a level (ui/loading_text.h); it fades out as the level appears.
+            loading_text::draw(ImGui::GetIO().DisplaySize,settings.ui_scale,journey_transition.held()?0.0f:jt_alpha);
             if(settings.show_performance) {
                 ImGui::SetNextWindowPos(ImVec2(12,12));ImGui::SetNextWindowBgAlpha(.78f);
                 if(ImGui::Begin("Performance##gdl-overlay",nullptr,ImGuiWindowFlags_NoDecoration|ImGuiWindowFlags_AlwaysAutoResize|ImGuiWindowFlags_NoSavedSettings|ImGuiWindowFlags_NoInputs)){
@@ -2188,6 +2196,14 @@ bool Platform::pump() {
             impl->toggle_stock_view();
             continue;
         }
+        // Options from the lobby, as from everywhere else: the lobby steps aside (the room is kept) and returns after.
+        if(impl->screen&&!impl->settings_only&&!impl->menu->is_open()) {
+            if(auto *lobby=dynamic_cast<MultiplayerScreen*>(impl->screen.get())) {
+                const bool wants=(event.type==SDL_EVENT_KEY_DOWN&&!event.key.repeat&&event.key.scancode==SDL_SCANCODE_F1)||
+                    (event.type==SDL_EVENT_GAMEPAD_BUTTON_DOWN&&event.gbutton.button==SDL_GAMEPAD_BUTTON_GUIDE)||is_menu_chord(event);
+                if(wants&&!lobby->modal()){impl->parked_lobby=std::move(impl->screen);impl->open_menu();continue;}
+            }
+        }
         if(impl->screen) {
             // A host screen takes every event (the game and the menu underneath get none).
             if(!impl->screen->process_event(event))ImGui_ImplSDL3_ProcessEvent(&event);
@@ -2207,6 +2223,10 @@ bool Platform::pump() {
             const int wake=title_wake_input(event);
             if(wake>0){impl->front.wake();continue;}
             if(wake<0)continue;
+        }
+        if(event.type==SDL_EVENT_GAMEPAD_BUTTON_DOWN&&event.gbutton.button==SDL_GAMEPAD_BUTTON_START&&impl->multiplayer&&impl->multiplayer->active()&&
+           !impl->menu->is_open()&&!impl->front.active()&&impl->player_of(event.gbutton.which)>0) {
+            impl->extra_pad_notice();continue;   // not a pause for the local seat, and there is no seat to join
         }
         const bool key_down=event.type==SDL_EVENT_KEY_DOWN&&!event.key.repeat;
         const bool f1=key_down&&event.key.scancode==SDL_SCANCODE_F1,escape=key_down&&event.key.scancode==SDL_SCANCODE_ESCAPE;
@@ -2260,7 +2280,7 @@ bool Platform::pump() {
         impl->multiplayer->pump(SDL_GetTicks());
         const bool launched=impl->multiplayer->launched();
         if(impl->multiplayer_was_launched&&!launched&&!impl->multiplayer->synchronizing()) {
-            impl->front_action=FrontEndAction::ExitToMenu;impl->screen.reset();
+            impl->front_action=FrontEndAction::ExitToMenu;impl->screen.reset();impl->parked_lobby.reset();
         }
         impl->multiplayer_was_launched=launched;
     }

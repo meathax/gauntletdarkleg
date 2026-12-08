@@ -62,7 +62,8 @@ enum class MultiplayerScreenActionType {
     JoinEndpoint,
     Leave,
     Launch,
-    Close
+    Close,
+    ChangeHero   // the "Playing as" chip with a locked name: the host shows the saved heroes
 };
 
 struct MultiplayerScreenAction {
@@ -94,6 +95,10 @@ public:
     void select_network(bool lan);
     // The name comes from the player's hero (docs/save_game.md) by default, and can be edited unless locked.
     void set_name_locked(bool locked) { name_locked_ = locked; }
+    // With a locked name the chip can still offer another saved hero (title lobby, outside a room).
+    void set_hero_change(bool on) { hero_change_ = on; }
+    // A dialog or the on-screen keyboard is up: the host leaves every key to the screen.
+    bool modal() const { return dialog_ != Dialog::None || osk_open_; }
     bool osk_open() const { return osk_open_; }
 
 private:
@@ -183,6 +188,7 @@ private:
     std::vector<std::string> recent_addresses_;
     std::string saved_name_;
     bool name_locked_ = false;
+    bool hero_change_ = false;
     std::uint64_t last_search_ms_ = 0;
     std::uint64_t list_updated_ms_ = 0;
     std::size_t last_room_count_ = 0;

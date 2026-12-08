@@ -20,7 +20,6 @@
 #include "particle_effects.h"
 #include "scene_material.h"
 #include "shop_typography.h"
-#include "map_overlay_rects.h"
 #include "material_pack.h"
 #include "scene_props.h"
 #include "scene_delit.h"
@@ -3630,14 +3629,6 @@ struct SceneRenderer::Impl {
                 float ytop = (y + 383.0f) * sy;
                 float ybot = (fl & 0x10) ? ytop - h : (y + 383.0f - h) * sy;
                 float xl = b.x * sx, xr = (b.x + w) * sx;
-                if (arcade_tex.hd_art && b.cls == kBlitHud) {
-                    if (const auto* ov = gdl::scene::find_map_overlay_rect(arcade_tex.hud_key)) {
-                        xl = ov->x0 * sx; xr = ov->x1 * sx;
-                        ytop = (383.0f - ov->y0) * sy; ybot = (383.0f - ov->y1) * sy;
-                        sl = 0.0f; sr = 256.0f * fs;
-                        tt = 0.0f; tb = 256.0f * ft;
-                    }
-                }
                 if (select_type && b.cls == kBlitHud && b.address != 0) {
                     for (unsigned player = 0; player < 4; ++player) {
                         const uint32_t tab = 0x8021E000u + player * 0x1c; // CS_HUD_BLITS

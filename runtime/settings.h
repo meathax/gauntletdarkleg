@@ -323,6 +323,10 @@ bool preset_matches(const PcSettings &settings,const std::string &id);
 enum class EnhancementPreset { Custom=-1, Off=0, Low, Medium, High, Maximum, Ultra, PathTraced };
 void apply_enhancement_preset(PcSettings &settings,EnhancementPreset preset);
 EnhancementPreset matching_enhancement_preset(const PcSettings &settings);
+// The "Arcade" preset (and F9 stock view): every enhancement and picture option off, the arcade's own renderer, 4:3,
+// arcade game rate: the original arcade game. Window, vsync, audio, controls and start-up-only options are kept.
+void apply_arcade_original(PcSettings &settings);
+bool matches_arcade_original(const PcSettings &settings);
 
 // ---- What the port does with each setting today.
 enum class SettingStatus { Live,Bridged,Stored };

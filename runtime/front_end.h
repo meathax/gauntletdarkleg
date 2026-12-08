@@ -28,7 +28,8 @@ enum class FrontEndScreen { None, Title, Pause };
 enum class FrontEndAction { None, StartGame, Multiplayer, Options, Exit, Resume, BuyHealth, ExitToMenu, Achievements,
                             HallOfHeroes,
                             Continue, NewGame, LoadGame,      // the save (docs/save_game.md)
-                            QuickJoin };                      // title: the best open public game (docs/multiplayer.md)
+                            QuickJoin,
+                            ChangeHero };                     // lobby: pick another saved hero for the party                      // title: the best open public game (docs/multiplayer.md)
 
 // What the platform knows about the controllers for couch join (refreshed every pump).
 // The title's online note (docs/multiplayer.md): shown only when the service answered.
@@ -59,12 +60,15 @@ public:
     bool active() const {return screen_!=FrontEndScreen::None;}
     bool confirming() const {return confirm_;}
     int player() const {return player_;}
+    int party_=0;
     void set_player(int player){player_=player<0?0:player>3?3:player;}
     void set_game_ready(bool ready);
     void set_status(std::string text){status_=std::move(text);}
     // Pause menu: the health item's detail ("P1 - 250 gold (you have 900)"); empty: the arcade's "Add Health".
     void set_health_detail(std::string text){health_detail_=std::move(text);}
     void set_online_presence(OnlinePresence presence){presence_=presence;}
+    // Pause menu in a network party (the game cannot stop for one player): 0 no party, 1 guest, 2 host.
+    void set_party(int role){party_=role;}
     // Title only: a small "Update available" note in the bottom-right corner.
     void set_update_available(bool available){update_available_=available;}
     // SDL events while a screen is shown. True: consumed.

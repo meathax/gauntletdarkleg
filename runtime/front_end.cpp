@@ -5,6 +5,7 @@
 #include "pc_menu.h"
 #include "ui.h"
 #include "ui/layout.h"
+#include "ui/loading_text.h"
 #include "imgui.h"
 #include <SDL3/SDL.h>
 #include <algorithm>
@@ -301,7 +302,7 @@ std::vector<FrontEnd::Item> FrontEnd::items() const {
         list.push_back({FrontEndAction::Resume,"Resume",""});
         list.push_back({FrontEndAction::Achievements,"Achievements",""});
         list.push_back({FrontEndAction::Options,"Options",""});
-        list.push_back({FrontEndAction::ExitToMenu,"Exit to Menu",""});
+        list.push_back({FrontEndAction::ExitToMenu,party_?"Leave Party":"Exit to Menu",""});
         list.push_back({FrontEndAction::Multiplayer,"Multiplayer Party",""});
     }
     return list;
@@ -411,7 +412,7 @@ void FrontEnd::choose(FrontEndAction action,uint32_t pad,bool from_pad){
         status_=presence_.shown?"No open online games right now.":"Online play is not connected.";
         play(UiSound::Back);return;
     }
-    if(action==FrontEndAction::QuickJoin){status_.clear();chooser_pad_=from_pad?pad:0;}
+    if(action==FrontEndAction::QuickJoin||(action==FrontEndAction::Multiplayer&&screen_==FrontEndScreen::Title)){status_.clear();chooser_pad_=from_pad?pad:0;}
     if(action==FrontEndAction::StartGame&&join_context_.enabled){
         // Start Game is a join: by the controller that chose it, else keyboard player 1.
         if(from_pad)join_pad(pad);else join_keyboard(0);
@@ -754,9 +755,9 @@ void FrontEnd::draw_screen(FrontEndScreen which,float ui_scale,float fade,float 
         }
     }else{
         const float px=std::round(44*s);
-        const ImVec2 e=L::heading(list,"body","paused",cx,y,"Paused",px,body.GetWidth()*0.5f);
+        const ImVec2 e=L::heading(list,"body","paused",cx,y,party_?"Party Menu":"Paused",px,body.GetWidth()*0.5f);
         y+=e.y+std::round(6*s);
-        const std::string who="Player "+std::to_string(player_+1);
+        const std::string who="Player "+std::to_string(player_+1)+(party_?" - the game keeps running":"");
         const ImVec2 w=ui::text_size(who.c_str(),ui::Font::Semibold,ui::size::kBody);
         L::text(list,"body","player",ImVec2(cx-w.x*0.5f,y),who,ui::Font::Semibold,ui::size::kBody,alpha(kHero[std::clamp(player_,0,3)],in));
         y+=w.y+std::round(30*s);
@@ -809,11 +810,12 @@ void FrontEnd::draw_screen(FrontEndScreen which,float ui_scale,float fade,float 
         theme::stone_panel(list,a,b,6*s,true);
         list->AddRect(a,b,ui::fade(c.accent,0.55f),6*s,std::max(1.0f,s));
         L::region("modal",ImRect(a,b));
-        const char *question="End this game and return to the title?";
+        const char *question=party_==2?"You are the host. Leaving ends a LAN game for everyone; an online party moves to a new host.":
+            party_==1?"Leave the party? The other players keep playing.":"End this game and return to the title?";
         const ImVec2 q=ui::text_size(question,ui::Font::Semibold,ui::size::kLead);
         L::text(list,"modal","question",ImVec2(cx-std::min(q.x,pw-32*s)*0.5f,a.y+std::round(28*s)),question,ui::Font::Semibold,ui::size::kLead,c.text,pw-32*s);
         const float bw=std::min(std::round(200*s),(pw-std::round(60*s))*0.5f),bh=std::round(42*s),by=b.y-bh-std::round(26*s);
-        const char *labels[2]={"Exit to Menu","Keep Playing"};
+        const char *labels[2]={party_?"Leave Party":"Exit to Menu","Keep Playing"};
         for(int i=0;i<2;++i){
             const float bx=i==0?cx-bw-std::round(10*s):cx+std::round(10*s);
             confirm_rects.push_back({bx,by+slide,bx+bw,by+bh+slide});
@@ -939,6 +941,19 @@ void FrontEnd::draw(float ui_scale){
             target->AddImage(ImTextureID(gpu::picture::hold_texture_id),ImVec2(0,0),display,ImVec2(inset,inset),ImVec2(1.0f-inset,1.0f-inset),
                              IM_COL32(v,v,v,int(255.0f*curtain+0.5f)));
         }else target->AddRectFilled(ImVec2(0,0),display,IM_COL32(0,0,0,int(255.0f*curtain+0.5f)));
+    }
+    // "Loading..." while the picture is black for a load (ui/loading_text.h): the arcade starting or restarting,
+    // an attract fly-over loading behind the lit title, Start Game / Exit to Menu without a held picture.
+    {
+        const bool held=!exiting_&&!hold_black_&&gpu::picture::hold_valid(start_hold_id_);
+        float black=held?0.0f:curtain;
+        if(title&&active()){
+            black=std::max(black,std::clamp(attract_curtain().value(),0.0f,1.0f));
+            if(!ready_||hold_black_)black=1.0f;
+        }
+        // Clear of the title's own bottom-right notes (online pill in the footer, update pill in the corner).
+        const float lift=title&&active()?(presence_alpha_>0.0f?std::round(display.y*0.12f):update_alpha_>0.0f?std::round(34*s):0.0f):0.0f;
+        loading_text::draw(display,ui_scale,black,lift);
     }
     L::end();
 }

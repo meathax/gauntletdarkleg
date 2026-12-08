@@ -501,6 +501,8 @@ void dimmed(bool dim,Control control){
     }
 }
 
+// Rules every PC in a party shares (main.cpp network_inputs): the rows that set them are shown, greyed, with the reason.
+std::string party_fixed(){return gdl::pc_menu_multiplayer()?"online and LAN parties play by one shared set of rules (free play, health at 0.5 gold, no continue countdown, balanced bosses, arcade 30 FPS), so every PC runs the same game":"";}
 template<class Control>
 void setting_row(const char *key,const char *label,const char *description,Control control,const std::string &blocked={}){
     const auto *info=gdl::setting_info(key);
@@ -955,7 +957,7 @@ struct PcMenu::Impl {
             static const std::vector<const char*> values={"arcade","60","uncapped"};
             static const std::vector<std::string> names={"Arcade (30 FPS)","60 FPS","Uncapped"};
             choice("##game_rate",values,names,s.game_rate,width);
-        });
+        },party_fixed());
         setting_row("render_cap","Frame rate limit","Caps the displayed frame rate to save power and heat. Game speed never changes.",[&](float width){
             static constexpr unsigned caps[]={0,30,60,90,120,144,165,240,360};
             std::vector<std::string> names={"Unlimited","30 FPS","60 FPS","90 FPS","120 FPS","144 FPS","165 FPS","240 FPS","360 FPS"};
@@ -1002,35 +1004,35 @@ struct PcMenu::Impl {
         accessibility_rows();    // options extras: under Interface
 
         section("Play style");
-        row("Save progress automatically","Your heroes are saved every minute in a level, when you pause and when you close the game, not only at exits and game over.",[&](float){
+        setting_row("console_saves","Save progress automatically","Your heroes are saved every minute in a level, when you pause and when you close the game, not only at exits and game over.",[&](float){
             if(ui::toggle("##console_saves",s.console_saves))s.console_saves=!s.console_saves;
-        },"console_saves");
-        row("Free play","No coins: start, join and continue whenever you like. Off uses the arcade's coin pricing.",[&](float){
+        },party_fixed());
+        setting_row("free_play","Free play","No coins: start, join and continue whenever you like. Off uses the arcade's coin pricing.",[&](float){
             if(ui::toggle("##free_play",s.free_play))s.free_play=!s.free_play;
-        },"free_play");
-        if(s.free_play)row("Health cost in gold","Gold per health point when you buy health or continue. A top-up needs the full price. A continue you can pay for brings you back at full health; without the gold it is free at half health. 0 makes health free.",[&](float width){
+        },party_fixed());
+        if(s.free_play)setting_row("health_gold_cost","Health cost in gold","Gold per health point when you buy health or continue. A top-up needs the full price. A continue you can pay for brings you back at full health; without the gold it is free at half health. 0 makes health free.",[&](float width){
             field(width,[&]{ImGui::SliderFloat("##health_gold",&s.health_gold_cost,0.0f,4.0f,s.health_gold_cost>0.0f?"%.2f gold":"Free",ImGuiSliderFlags_AlwaysClamp);});
-        },"health_gold_cost");
+        },party_fixed());
         if(s.free_play)row("Buy health hint","Shows the button that buys health, with the price, inside the bottom of your HUD plate. Smart: only when your health is low and you can pay for it. Always: whenever you can pay.",[&](float width){
             static const std::vector<const char*> values={"smart","always","off"};
             static const std::vector<std::string> names={"Smart","Always","Off"};
             choice("##health_hint",values,names,s.health_hint,width);
         },"health_hint");
-        row("Continue countdown","When on, a fallen hero's continue offer runs out after a few seconds, as in the arcade.",[&](float){
+        setting_row("continue_countdown","Continue countdown","When on, a fallen hero's continue offer runs out after a few seconds, as in the arcade.",[&](float){
             if(ui::toggle("##continue_countdown",s.continue_countdown))s.continue_countdown=!s.continue_countdown;
-        },"continue_countdown");
-        row("On-screen notifications","Shows the arcade's central parchment banners in play: turbo attack callouts, hints, tips and level-ups. Off hides them completely. Local play only.",[&](float){
+        },party_fixed());
+        setting_row("ingame_notifications","On-screen notifications","Shows the arcade's central parchment banners in play: turbo attack callouts, hints, tips and level-ups. Off hides them completely. Local play only.",[&](float){
             if(ui::toggle("##ingame_notifications",s.ingame_notifications))s.ingame_notifications=!s.ingame_notifications;
-        },"ingame_notifications");
-        row("Boss pace","How fast bosses go down. Arcade is the original: the same long fight for one hero as for four. Balanced halves a solo fight and shortens group fights; Fast cuts them to about a third. Local play only.",[&](float width){
+        },party_fixed());
+        setting_row("boss_pace","Boss pace","How fast bosses go down. Arcade is the original: the same long fight for one hero as for four. Balanced halves a solo fight and shortens group fights; Fast cuts them to about a third. Local play only.",[&](float width){
             static const std::vector<const char*> values={"arcade","balanced","fast"};
             static const std::vector<std::string> names={"Arcade (original)","Balanced","Fast"};
             choice("##boss_pace",values,names,s.boss_pace,width);
-        },"boss_pace");
+        },party_fixed());
         // Heroes are named and saved by the game's own New Game / Load Game screens (docs/save_game.md).
 
         section("Game & System");
-        const bool operator_ok=info.game_session&&bool(host.host_action);
+        const bool operator_ok=info.game_session&&bool(host.host_action)&&!gdl::pc_menu_multiplayer();   // a party never sees operator switches
         if(operator_ok)row("Arcade operator menu","The original cabinet service menu: difficulty, free play and starting lives.",[&](float width){
             if(ui::button("Open operator menu",ui::Kind::Secondary,width,operator_ok))host_action("operator_menu");
         });
@@ -1195,15 +1197,19 @@ struct PcMenu::Impl {
         }
         section("Quality preset");
         quality_rows();          // options extras: Detect best settings
-        row("Preset","Off is the original arcade look. High turns every enhancement on at maximum quality. Changing any option below shows Custom.",[&](float width){
-            static const std::vector<std::string> labels={"Off","Low","Medium","High"};
-            int index=matching_enhancement_level(s,!ray_tracing_block().empty());
+        row("Preset","Arcade turns everything off: the original arcade game exactly (its own renderer, 4:3, arcade rate, no picture adjustments). Off turns the enhancements off. High turns every enhancement on at maximum quality. Changing any option below shows Custom.",[&](float width){
+            // Arcade (shown first, the lowest tier) = the original arcade game; then the enhancement levels 0..3.
+            static const std::vector<std::string> labels={"Arcade","Off","Low","Medium","High"};
+            const int matched=matching_enhancement_level(s,!ray_tracing_block().empty());
+            int index=gdl::matches_arcade_original(s)?0:matched<0?-1:matched+1;
             if(ui::dropdown("##enhancement_preset",labels,index,width,"Custom")){
-                apply_enhancement_level(s,index);
                 rt_for_fog=false;   // the preset chose the lighting tier: fog off must not switch it off later
-                if(index>0){
+                const int level=index-1;
+                if(level<0)gdl::apply_arcade_original(s);
+                else apply_enhancement_level(s,level);
+                if(level>0){
                     need_scene();
-                    if(index==3)if(const auto aa=best_native_aa();!aa.empty()&&(s.aa_mode=="off"||s.aa_mode.compare(0,4,"msaa")==0))s.aa_mode=aa;
+                    if(level==3)if(const auto aa=best_native_aa();!aa.empty()&&(s.aa_mode=="off"||s.aa_mode.compare(0,4,"msaa")==0))s.aa_mode=aa;
                     if(const auto kept_off=enforce_hardware(s);!kept_off.empty())
                         set_feedback("Not supported by this PC, kept off: "+kept_off);
                     else if(s.ray_traced_lighting!="off"||s.ray_traced_gi!="off"||s.path_tracing!="off"||s.water_quality!="off")
@@ -1211,7 +1217,8 @@ struct PcMenu::Impl {
                 }
             }
             note_highlight("##enhancement_preset","preset",[&](PcSettings &c,int i){
-                apply_enhancement_level(c,i);
+                if(i==0){gdl::apply_arcade_original(c);return;}
+                apply_enhancement_level(c,i-1);
                 if(!ray_tracing_block().empty())graphics_disable_ray_tracing(c);
             });
         });

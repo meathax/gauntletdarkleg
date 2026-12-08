@@ -62,6 +62,8 @@ public:
     void poll(const ReadWord &read);
     // Tracking off while a cheat, replay or test runs; the reason is shown on the Achievements screen.
     void set_tracking(bool on, const std::string &reason = {});
+    // Seats whose deeds count (bit per player). A network party counts only this PC's seat.
+    void set_player_mask(unsigned mask);
     // UI thread.
     Snapshot snapshot() const;
     std::vector<const Definition *> take_new_unlocks();

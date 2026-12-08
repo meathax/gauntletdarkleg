@@ -27,7 +27,7 @@ An enhanced native PC port of Gauntlet: Dark Legacy arcade version: widescreen c
 - **Fully uncapped frame rates**
 - **Next-generation path-traced lighting** — ray-traced shadows, DLSS, DLAA, and frame generation.
 - **Insane gore** — enemies burst apart as actual character models separate their body parts and spurt blood and gore as they bounce on the ground leaving gore trails. Every enemy has its own unique gore and death — e.g., an ice enemy shatters into icy chunks with a white cloud of ice mist instead of blood, a toxic enemy bursts with green blood and chunks, and more.
-- **Multiplayer** — drop-in, drop-out online multiplayer with public lobbies, LAN, and direct connection.
+- **Multiplayer** — drop-in, drop-out play for up to four players with public online lobbies, LAN, and direct connection (LAN or port-forwarded). One player per PC; your saved hero joins the party, and the party menus work as in single player.
 - **Complete texture & PBR overhaul** — every texture in the game redrawn/upscaled with attention to the game's aesthetic, detailed materials, and PBR.
 - **Redrawn HD HUD & character portraits** — every HUD element redrawn with high-quality, true-to-aesthetic artwork, including new high-quality large character portraits for all characters and secret characters.
 - **3D models replacing 2D artwork** — high-quality 3D models replace much of the low-resolution 2D artwork, with all pickups, power-ups, food, keys, and more replaced by real 3D models with special effects.

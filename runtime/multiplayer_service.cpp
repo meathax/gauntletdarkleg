@@ -34,6 +34,11 @@ constexpr std::uint64_t kStallNoticeMs=1500;     // "Waiting for <player>" toast
 constexpr std::uint64_t kPeerTimeoutMs=8000;     // host drops a silent player
 constexpr std::uint64_t kHostTimeoutMs=15000;    // guest gives up on a silent host
 constexpr std::uint64_t kSyncTimeoutMs=60000;    // whole-party checkpoint transfer
+constexpr std::uint64_t kSyncReadyMs=30000;      // host removes a guest that has the whole state but never reports Ready
+constexpr std::uint64_t kKickRetryMs=3000;       // a removal that did not take is tried again, then done locally
+constexpr std::uint64_t kSyncAcceptMs=10000;     // host removes a guest that never answers the sync's Begin
+constexpr std::uint64_t kInputTimeoutMs=20000;   // host drops a player whose link answers but whose game sends no input
+constexpr std::uint64_t kHostStallMs=30000;      // guest gives up on a host whose link answers but whose game sends no ticks
 constexpr std::size_t kMaxOutbound=1024;
 // Late input (docs/multiplayer.md): the host waits this long past a tick's due time for a
 // guest's input (redundant copies recover a lost packet within one 33 ms frame), then plays
@@ -154,6 +159,9 @@ struct MultiplayerService::Impl {
     std::unordered_map<std::string,PeerLink> links;
     std::uint64_t next_ping_ms=0;
     std::uint64_t delay_lower_since=0,delay_changed_ms=0;
+    std::unordered_map<std::string,std::uint64_t> input_heard; // host: last input of the running epoch per guest
+    struct KickTry { std::uint64_t at=0; unsigned count=0; };
+    std::unordered_map<std::string,KickTry> kick_tries;   // host: removals asked of the transport and not yet seen in the roster
     std::uint64_t blocked_since=0;   // advance() has refused the next tick since this pump time
     bool stall_notified=false;
     std::unordered_map<std::string,bool> timed_out;
@@ -304,7 +312,7 @@ struct MultiplayerService::Impl {
     }
     void reset_session_tracking() {
         blocked_since=0;stall_notified=false;delay_lower_since=delay_changed_ms=0;timed_out.clear();
-        fills.clear();overrides_seen=0;override_hold_until=0;
+        fills.clear();overrides_seen=0;override_hold_until=0;input_heard.clear();kick_tries.clear();
         stamped_until=0;slack_min_us=-1;catch_budget_us=0;slack_samples=slack_late=0;clock_nudge_us.store(0,std::memory_order_relaxed);
     }
     void mark_links_alive(std::uint64_t now) {
@@ -322,20 +330,40 @@ struct MultiplayerService::Impl {
             if(!names.empty()){notify("Waiting for "+names+"...",Kind::Warning);stall_notified=true;}
         }
         if(hosting_unlocked()) {
+            const auto waiting=runtime.waiting_on();
+            std::vector<std::string> stubborn;
             for(const auto& [id,player]:runtime_peers) {
-                if(player==local_player_unlocked()||timed_out.count(id))continue;
+                if(player==local_player_unlocked())continue;
+                if(timed_out.count(id)) {
+                    // Still seated: the removal failed (an Internet kick reports its error later, or not at all).
+                    auto& tried=kick_tries[id];
+                    if(now-tried.at<kKickRetryMs)continue;
+                    tried.at=now;
+                    if(++tried.count<=2)transport_kick(id);else stubborn.push_back(id);
+                    continue;
+                }
                 const auto link=links.find(id);
-                if(link==links.end()||!link->second.last_heard||now-link->second.last_heard<kPeerTimeoutMs)continue;
+                const bool silent=link!=links.end()&&link->second.last_heard&&now-link->second.last_heard>=kPeerTimeoutMs;
+                // The probes are answered by the peer's network thread: a game that hung (or was stopped) behind a
+                // healthy link would be filled for ever at a crawl. No input while the timeline waits on it = gone.
+                auto& heard=input_heard[id];if(!heard)heard=now;
+                const bool stuck=!silent&&std::find(waiting.begin(),waiting.end(),id)!=waiting.end()&&now-heard>=kInputTimeoutMs;
+                if(!silent&&!stuck)continue;
                 timed_out[id]=true;
-                notify(member_name(id)+" lost connection",Kind::LostConnection,member_name(id),member_slot(id));
+                notify(member_name(id)+(stuck?" stopped responding":" lost connection"),Kind::LostConnection,member_name(id),member_slot(id));
                 // Removing the member from the room neutralizes the slot without a resync.
-                transport_kick(id);
+                transport_kick(id);kick_tries[id]={now,0};
             }
+            // The room would not let go of it: neutralize the seat in the host's ticks anyway, so play goes on.
+            for(const auto& id:stubborn)if(runtime.disconnect(id))runtime_peers.erase(id);
         } else {
             const auto link=links.find(host_peer_id());
             if(link!=links.end()&&link->second.last_heard&&now-link->second.last_heard>=kHostTimeoutMs) {
                 notify("Lost connection to the host - session ended",Kind::Warning);
                 end_session("Lost connection to the host");
+            } else if(blocked_since&&now-blocked_since>=kHostStallMs) {
+                notify("The host stopped responding - session ended",Kind::Warning);
+                end_session("The host stopped responding");
             }
         }
     }
@@ -1075,7 +1103,10 @@ void MultiplayerService::checkpoint_work(const std::function<std::vector<uint8_t
     std::unique_lock lock(impl_->mutex);
     if(!impl_->syncing||impl_->sync_failed||impl_->sync_guest_ready)return;
     const bool host=impl_->hosting_unlocked();
-    if(!host&&!impl_->sync_receiver.complete())return;
+    if(!host&&!impl_->sync_receiver.complete()) {
+        if(impl_->sync_receiver.corrupt()){impl_->sync_failed=true;impl_->error="The party's game state arrived damaged";}
+        return;
+    }
     const auto epoch=impl_->sync_epoch;
     const auto authority=impl_->sync_authority;
     auto bytes=host?std::vector<uint8_t>{}:impl_->sync_receiver.bytes();

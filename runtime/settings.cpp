@@ -850,6 +850,33 @@ void apply_enhancement_preset(PcSettings &settings,EnhancementPreset preset) {
     visit_enhancement_preset(preset,[&](auto member,auto value){settings.*member=value;});
 }
 
+void apply_arcade_original(PcSettings &s) {
+    const PcSettings mine=s;
+    apply_enhancement_preset(s,EnhancementPreset::Off);
+    apply_preset(s,"arcade_original");
+    // start-up only / non-visual options keep the player's values (window, vsync, audio and controls are never touched)
+    s.renderer=mine.renderer;s.pixel_stats=mine.pixel_stats;s.depth_buffer=mine.depth_buffer;s.render_workers=mine.render_workers;
+    s.preset=mine.preset;s.quality_source=mine.quality_source;
+    s.scene_source=false;s.internal_scale=1u;s.interpolation=false;s.frame_generation="off";
+    s.game_rate="arcade";s.render_cap=0u;
+    s.aa_mode="off";s.anti_aliasing="off";s.texture_filter="original";s.anisotropy=1u;s.dither="original";
+    s.aspect_mode="original";s.aspect_ratio="4:3";s.widescreen=false;s.integer_scaling=false;s.ambient_light=false;
+    s.hud_style="original_pixels";s.hd_world_textures="original";s.hd_hud_textures="original";s.hd_movies="original";
+    s.crt_preset="off";s.beam_simulation=false;s.hdr=false;
+    s.gamma=1.0f;s.sharpness=0.0f;s.saturation=1.0f;s.scanline_strength=0.0f;s.brightness=0.0f;s.contrast=1.0f;
+    s.colour_assist="off";s.hud_opacity=100u;
+    s.motion_blur="off";s.draw_distance="arcade";s.special_fx="off";s.adaptive_quality="off";s.hardware_fog=false;
+    s.title_cinematic_camera="off";s.select_3d_models="off";s.floor_arrows="original";s.living_slimes="off";s.slime_generators="off";
+    s.damage_reactions=s.projectile_feedback=s.keep_hero_weapon=s.dismemberment=s.summoning_effects="off";
+    s.death_spectacle=s.realm_atmosphere=s.battle_marks=s.ground_mist=s.gore="off";
+    s.audio_kill_sound="off";
+}
+
+bool matches_arcade_original(const PcSettings &settings) {
+    PcSettings probe=settings;apply_arcade_original(probe);
+    return probe==settings;
+}
+
 EnhancementPreset matching_enhancement_preset(const PcSettings &settings) {
     for(auto preset:{EnhancementPreset::Off,EnhancementPreset::Low,EnhancementPreset::Medium,EnhancementPreset::High,
                      EnhancementPreset::Maximum,EnhancementPreset::Ultra,EnhancementPreset::PathTraced}){

@@ -101,7 +101,7 @@ class CheckpointReceiver {
 public:
     void begin(uint64_t size,uint64_t hash) {
         if(!size||size>StateArchive::limit)throw std::runtime_error("invalid checkpoint size");
-        expected_=size;hash_=hash;bytes_.clear();bytes_.reserve(size);pending_.clear();pending_bytes_=0;
+        expected_=size;hash_=hash;bytes_.clear();bytes_.reserve(size);pending_.clear();pending_bytes_=0;verdict_=0;
     }
     bool append(const SyncPacket& p) {
         if(p.total!=expected_||p.hash!=hash_||p.offset>expected_||p.payload.size()>expected_-p.offset)return false;
@@ -121,9 +121,17 @@ public:
         }
         return true;
     }
-    bool complete()const{return expected_&&bytes_.size()==expected_&&checkpoint_hash(bytes_)==hash_;}
+    // The hash of a full state is taken once (it is megabytes, and this is asked on every game-thread pass).
+    bool complete()const {
+        if(!expected_||bytes_.size()!=expected_)return false;
+        if(!verdict_)verdict_=checkpoint_hash(bytes_)==hash_?1:2;
+        return verdict_==1;
+    }
+    bool corrupt()const{return expected_&&bytes_.size()==expected_&&!complete();}
     size_t size()const{return bytes_.size();}
     const std::vector<uint8_t>& bytes()const{return bytes_;}
-    void clear(){bytes_.clear();pending_.clear();pending_bytes_=0;expected_=hash_=0;}
+    void clear(){bytes_.clear();pending_.clear();pending_bytes_=0;expected_=hash_=0;verdict_=0;}
+private:
+    mutable int verdict_=0; // 0 not hashed yet, 1 matches, 2 damaged
 };
 }

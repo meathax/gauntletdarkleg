@@ -1,3 +1,4 @@
+#include <atomic>
 // Achievements tracker. Guest RAM addresses: docs/game_state_map.md and docs/achievements.md (all read only).
 #include "achievements.h"
 #include "rl_client.h"
@@ -15,6 +16,7 @@
 #include <sstream>
 
 namespace gdl::achievements {
+static std::atomic<unsigned> g_player_mask{0xFu};   // seats whose deeds count (Tracker::set_player_mask)
 
 const char *tier_name(Tier tier) {
     switch (tier) {
@@ -296,6 +298,7 @@ void Tracker::load(const std::string &file, const std::string &version) {
               << (file.empty() ? std::string("not saved") : file) << ")" << std::endl;
 }
 
+void Tracker::set_player_mask(unsigned mask) { g_player_mask.store(mask & 0xFu, std::memory_order_relaxed); }
 void Tracker::set_tracking(bool on, const std::string &reason) {
     std::lock_guard lock(mutex_);
     s_->tracking = on;
@@ -339,7 +342,7 @@ void Tracker::poll(const ReadWord &read) {
         const uint32_t base = G_PLAYERS + p * kPlayerSize;
         State::Player &pl = s.players[p];
         const uint32_t pstate = read(base + P_STATE);
-        const bool present = ((in_game >> p) & 1u) && pstate != 0 && (state & 0xC000u) == 0x4000u;
+        const bool present = ((in_game >> p) & 1u) && ((g_player_mask.load(std::memory_order_relaxed) >> p) & 1u) && pstate != 0 && (state & 0xC000u) == 0x4000u;
         if (!present) { pl = {}; continue; }
         const uint32_t kills = read(base + P_KILLS), gens = read(base + P_GENERATORS), gold = read(base + P_TREASURE),
                        keys = read(base + P_KEYS), pots = read(base + P_POTIONS), magic_held = read(base + P_MAGIC_HELD),

@@ -251,6 +251,7 @@ struct PendingReliable {
     std::uint64_t next_retry_ms=0,expire_ms=0,sent_ms=0;
     std::uint32_t sequence=0;
     bool retransmitted=false;
+    unsigned retries=0;
 };
 
 // Handshake packets give up quickly; game data must survive any outage shorter than
@@ -288,6 +289,9 @@ struct LanMultiplayer::Impl {
         return value?value:1u;
     }
     std::uint64_t next_search_ms=0,next_heartbeat_ms=0,last_host_seen_ms=0,last_now_ms=0;
+    std::uint64_t join_deadline_ms=0;          // guest: a join that got no answer by then is given up
+    mutable std::uint32_t roster_version=0;    // host: stamps every roster sent, so an old copy never replaces a newer one
+    std::uint32_t roster_seen=0;               // guest: newest roster installed
     sockaddr_in host_endpoint{};
     std::uint16_t occupied_players=0;
     unsigned player_slot=0;
@@ -338,7 +342,10 @@ struct LanMultiplayer::Impl {
                        std::vector<std::uint8_t> payload={},bool reliable=false,std::uint64_t now_ms=0) {
         LanDatagram packet{kind,sequence(),reliable,std::move(payload)};
         const auto bytes=encode_lan_datagram(packet);
-        if(bytes.empty()||!send_raw(destination,bytes))return false;
+        if(bytes.empty())return false;
+        // A reliable datagram whose first send failed is still queued: the retransmit timer delivers it. Reporting
+        // failure made callers repeat a whole broadcast, queueing a second copy for every peer that had got it.
+        if(!send_raw(destination,bytes)&&!reliable)return false;
         if(reliable)pending_reliable.push_back({bytes,destination,now_ms+retry_delay(destination),
             now_ms+(kind==LanDatagramKind::UserData?kUserDataExpireMs:kHandshakeExpireMs),now_ms,packet.sequence});
         return true;
@@ -374,6 +381,7 @@ struct LanMultiplayer::Impl {
             put8(payload,std::uint8_t(slot));put_string(payload,peer.name);
             put_string(payload,address_of(peer.endpoint));put16(payload,ntohs(peer.endpoint.sin_port));
         }
+        put32(payload,++roster_version);
         return payload;
     }
     bool install_roster(const std::vector<std::uint8_t>& payload) {
@@ -394,7 +402,10 @@ struct LanMultiplayer::Impl {
             if(inet_pton(AF_INET,address.c_str(),&numeric)==1){peer_endpoint.sin_addr=numeric;peer_endpoint.sin_port=htons(port);}
             result.emplace(slot,Peer{slot,std::move(name),lan_peer_id(room,slot),peer_endpoint,0});
         }
-        if(!reader.empty()||!result.count(player_slot))return false;
+        std::uint32_t version=0;
+        if(!reader.take32(version)||!reader.empty()||!result.count(player_slot))return false;
+        if(version<roster_seen)return true;   // a late retransmit of an older roster
+        roster_seen=version;
         for(auto& [slot,peer]:result) {
             if(slot==0&&!host_role)peer.endpoint=host_endpoint;
             else if(peer.endpoint.sin_addr.s_addr==0) {
@@ -420,7 +431,7 @@ struct LanMultiplayer::Impl {
         return peer&&send_datagram(peer->endpoint,LanDatagramKind::UserData,payload,reliable,now_ms);
     }
     void reset_room() {
-        current_room.clear();joined=false;pending_join=false;host_role=false;started_=false;
+        current_room.clear();joined=false;pending_join=false;host_role=false;started_=false;join_deadline_ms=0;roster_seen=0;
         occupied_players=0;player_slot=0;peers.clear();roster.clear();pending_reliable.clear();
         seen_reliable.clear();seen_reliable_set.clear();srtt_ms.clear();
         std::memset(&host_endpoint,0,sizeof(host_endpoint));
@@ -499,7 +510,7 @@ struct LanMultiplayer::Impl {
         set_status("Player joined the LAN room");
     }
     void handle_join_accept(const sockaddr_in& endpoint,const std::vector<std::uint8_t>& payload) {
-        if(!pending_join)return;
+        if(!pending_join||endpoint_key(endpoint)!=endpoint_key(host_endpoint))return;   // only the host that was asked
         Reader reader(payload);std::string room;std::uint8_t slot=0;
         if(!reader.take_string(room)||room.empty()||!reader.take8(slot)||slot==0||slot>3)return;
         host_endpoint=endpoint;current_room=room;player_slot=slot;pending_join=false;joined=true;last_host_seen_ms=std::max<std::uint64_t>(1,last_now_ms);
@@ -539,6 +550,11 @@ struct LanMultiplayer::Impl {
             acknowledge(endpoint,decoded->sequence,now_ms);
             if(!remember_reliable(endpoint,decoded->sequence))return;
         }
+        // Any valid datagram proves the link, not only the once-a-second heartbeat.
+        if(joined) {
+            if(host_role){if(auto peer=peer_at_endpoint(endpoint))peer->last_seen_ms=now_ms;}
+            else if(endpoint_key(endpoint)==endpoint_key(host_endpoint))last_host_seen_ms=now_ms;
+        }
         switch(decoded->kind) {
         case LanDatagramKind::DiscoveryQuery:handle_query(endpoint,decoded->payload,now_ms);break;
         case LanDatagramKind::DiscoveryReply:
@@ -547,7 +563,7 @@ struct LanMultiplayer::Impl {
         case LanDatagramKind::JoinRequest:handle_join(endpoint,decoded->payload,now_ms);break;
         case LanDatagramKind::JoinAccept:handle_join_accept(endpoint,decoded->payload);break;
         case LanDatagramKind::JoinReject: {
-            if(!pending_join)break;
+            if(!pending_join||endpoint_key(endpoint)!=endpoint_key(host_endpoint))break;
             Reader reader(decoded->payload);std::string reason;
             if(reader.take_string(reason)&&reader.empty())set_status(reason.empty()?"LAN join rejected":reason);
             reset_room();break;
@@ -631,21 +647,28 @@ struct LanMultiplayer::Impl {
             if(now_ms>=it->next_retry_ms) {
                 send_raw(it->endpoint,it->bytes);
                 it->retransmitted=true;
-                it->next_retry_ms=now_ms+retry_delay(it->endpoint);
+                // Back off (x2 per retry, at most 1 s): megabytes of checkpoint must not hammer a peer that went away.
+                it->next_retry_ms=now_ms+std::min<std::uint64_t>(1000,retry_delay(it->endpoint)<<std::min(it->retries,5u));
+                ++it->retries;
             }
             ++it;
         }
-        if(join_timed_out&&pending_join){reset_room();set_status("LAN join timed out");}
+        // Also a join whose request was acknowledged but never answered, or never left this PC.
+        if(pending_join&&(join_timed_out||(join_deadline_ms&&now_ms>=join_deadline_ms))){reset_room();set_status("LAN join timed out");}
     }
     void service_heartbeats(std::uint64_t now_ms) {
         if(!joined||now_ms<next_heartbeat_ms)return;
         next_heartbeat_ms=now_ms+1000;
         if(host_role) {
-            for(const auto& [slot,peer]:peers)if(slot!=0)
+            // The roster rides along once a second, so a guest that missed an update heals itself.
+            const auto roster_now=roster_payload();
+            for(const auto& [slot,peer]:peers)if(slot!=0) {
                 send_datagram(peer.endpoint,LanDatagramKind::Heartbeat);
+                send_datagram(peer.endpoint,LanDatagramKind::Roster,roster_now);
+            }
             std::vector<unsigned> dropped;
             for(const auto& [slot,peer]:peers)
-                if(slot!=0&&peer.last_seen_ms&&now_ms>peer.last_seen_ms+6000)dropped.push_back(slot);
+                if(slot!=0&&peer.last_seen_ms&&now_ms>peer.last_seen_ms+8000)dropped.push_back(slot);
             bool changed=false;
             for(unsigned slot:dropped) {
                 purge_endpoint(peers[slot].endpoint);
@@ -654,7 +677,7 @@ struct LanMultiplayer::Impl {
             if(changed){rebuild_roster();broadcast_roster(now_ms);set_status("LAN player timed out");}
         } else {
             send_datagram(host_endpoint,LanDatagramKind::Heartbeat);
-            if(last_host_seen_ms&&now_ms>last_host_seen_ms+7000) {
+            if(last_host_seen_ms&&now_ms>last_host_seen_ms+15000) {
                 reset_room();set_status("LAN host timed out");
             }
         }
@@ -689,12 +712,25 @@ bool LanMultiplayer::open(const std::string& player_name,const std::string& buil
     self.socket=::socket(AF_INET,SOCK_DGRAM,IPPROTO_UDP);
     if(self.socket==INVALID_SOCKET){error=winsock_error("Could not create LAN socket");self.close_socket();return false;}
     int enabled=1;
+#ifdef _WIN32
+    // On Windows SO_REUSEADDR lets a second copy of the game (or a hung one) bind the same port; each datagram then
+    // reaches only one of them and joins time out with no reason given. Own the port instead.
+    setsockopt(self.socket,SOL_SOCKET,SO_EXCLUSIVEADDRUSE,reinterpret_cast<const char*>(&enabled),sizeof(enabled));
+#else
     setsockopt(self.socket,SOL_SOCKET,SO_REUSEADDR,reinterpret_cast<const char*>(&enabled),sizeof(enabled));
+#endif
     setsockopt(self.socket,SOL_SOCKET,SO_BROADCAST,reinterpret_cast<const char*>(&enabled),sizeof(enabled));
     sockaddr_in bind_address{};
     bind_address.sin_family=AF_INET;bind_address.sin_port=htons(port);bind_address.sin_addr.s_addr=htonl(INADDR_ANY);
+    bool shared_port=false;
     if(bind(self.socket,reinterpret_cast<sockaddr*>(&bind_address),sizeof(bind_address))==SOCKET_ERROR) {
-        error=winsock_error("Could not bind LAN discovery port");self.close_socket();return false;
+        // The port belongs to another copy of the game on this PC: carry on from a free port. This copy can search,
+        // join and host by address; LAN searches cannot find a room it hosts.
+        bind_address.sin_port=0;
+        if(port==0||bind(self.socket,reinterpret_cast<sockaddr*>(&bind_address),sizeof(bind_address))==SOCKET_ERROR) {
+            error=winsock_error("Could not bind LAN discovery port");self.close_socket();return false;
+        }
+        shared_port=true;port=0;
     }
 #ifdef _WIN32
     u_long nonblocking=1;
@@ -707,7 +743,8 @@ bool LanMultiplayer::open(const std::string& player_name,const std::string& buil
         error=winsock_error("Could not set LAN socket nonblocking");self.close_socket();return false;
     }
 #endif
-    self.bind_port=port;self.player_name=trimmed;self.build_id=build_id;self.opened=true;self.set_status("LAN transport ready");
+    self.bind_port=port;self.player_name=trimmed;self.build_id=build_id;self.opened=true;
+    self.set_status(shared_port?"Another copy of the game uses the LAN port - this one can join, but LAN searches will not find a room it hosts":"LAN transport ready");
     error.clear();return true;
 }
 
@@ -756,8 +793,9 @@ bool LanMultiplayer::join(const LanEndpoint& endpoint) {
         [&](const LanRoom& room){return room.endpoint.address==endpoint.address&&room.endpoint.port==endpoint.port;});
     if(found!=self.public_rooms.end())requested=found->id;
     put_string(payload,requested);put_string(payload,self.build_id);put_string(payload,self.player_name);
-    return self.send_datagram(*resolved,LanDatagramKind::JoinRequest,std::move(payload),true,
-                              self.last_now_ms);
+    self.join_deadline_ms=self.last_now_ms+6000;
+    if(self.send_datagram(*resolved,LanDatagramKind::JoinRequest,std::move(payload),true,self.last_now_ms))return true;
+    self.reset_room();self.set_status("LAN host could not be reached");return false;
 }
 
 void LanMultiplayer::leave() {
