@@ -191,7 +191,7 @@ struct Platform::Impl {
     }
     std::array<SDL_JoystickID,4> assigned{};
     std::array<PadState,4> input{},raw_input{};
-    std::array<std::array<SDL_Scancode,9>,4> keys{};
+    std::array<std::array<SDL_Scancode,10>,4> keys{};
     bool focused=true,release_latch=false,nav_release_latch=false,quit=false,display_state_dirty=false;
     struct NavRelease {SDL_JoystickID device;int button=-1,axis=-1,direction=1;};
     std::vector<NavRelease> nav_releases;
@@ -399,6 +399,7 @@ struct Platform::Impl {
     std::atomic<uint32_t> select_players{0};
     std::array<uint8_t,4> cfg_route{{0,1,2,3}};     // slot -> the player of the options whose controls it uses
     std::array<std::array<bool,2>,4> shoulder_held{};
+    std::array<bool,4> buy_held{};   // Buy health binding (action 9) held last poll: a buy is its rising edge
     struct SlotMove { int from=-1,to=-1; uint64_t since=0; } slot_move;
     uint32_t slot_move_seen=0;
     bool automatic_slot(unsigned p) const {
@@ -696,6 +697,7 @@ struct Platform::Impl {
     }
     uint64_t operator_pulse_until=0; // SDL ticks: the operator test switch is held until then
     std::array<std::atomic<uint32_t>,4> rumble_requests{}; // low<<24 | high<<16 | ms; 0 none
+    std::atomic<uint32_t> rumble_kinds{0xFu};               // Platform::RumbleKind groups switched on (from settings, each pump)
     std::array<std::atomic<int>,4> turbo_requests{}; // turbo tier 1..3 reached; 0 none
     std::array<uint64_t,4> turbo_second_thump{};   // SDL ticks of the full-tier cue's second thump; 0 none
     void play_turbo_cues() {
@@ -721,6 +723,8 @@ struct Platform::Impl {
     void play_rumble() {
         const bool online=multiplayer&&multiplayer->active();
         const unsigned local_seat=online?(multiplayer->local_player()&3u):0u;
+        rumble_kinds.store((settings.rumble_hits?uint32_t(Platform::RumbleHit):0u)|(settings.rumble_combat?uint32_t(Platform::RumbleCombat):0u)|
+                           (settings.rumble_pickups?uint32_t(Platform::RumblePickup):0u)|(settings.rumble_progress?uint32_t(Platform::RumbleProgress):0u),std::memory_order_relaxed);
         for(unsigned p=0;p<4;++p) {
             const uint32_t r=rumble_requests[p].exchange(0,std::memory_order_acq_rel);
             if(online&&p!=local_seat)continue;
@@ -731,7 +735,9 @@ struct Platform::Impl {
             const float k=std::clamp(settings.rumble_strength,0.0f,1.0f);
             const Uint16 low=Uint16(float((r>>24)&255u)/255.0f*k*65535.0f),high=Uint16(float((r>>16)&255u)/255.0f*k*65535.0f);
             const bool ok=SDL_RumbleGamepad(d->pad,low,high,r&0xFFFFu);
-            std::cout<<"Rumble: player "<<p+1<<" low "<<low<<" high "<<high<<" for "<<(r&0xFFFFu)<<" ms on "<<d->name<<(ok?"":" (the controller has no motors)")<<std::endl;
+            // kills and pickups rumble many times a second: log the first of each pad and any failure only
+            static std::array<bool,4> logged{};
+            if(!ok||!logged[p]){logged[p]=true;std::cout<<"Rumble: player "<<p+1<<" low "<<low<<" high "<<high<<" for "<<(r&0xFFFFu)<<" ms on "<<d->name<<(ok?"":" (the controller has no motors)")<<std::endl;}
         }
     }
     int player_of(SDL_JoystickID id) const {
@@ -1236,8 +1242,8 @@ struct Platform::Impl {
         assign_devices();
     }
     auto compile_keys(const PcSettings &next) {
-        std::array<std::array<SDL_Scancode,9>,4> compiled{};
-        for(unsigned p=0;p<4;++p)for(unsigned a=0;a<9;++a) {
+        std::array<std::array<SDL_Scancode,10>,4> compiled{};
+        for(unsigned p=0;p<4;++p)for(unsigned a=0;a<10;++a) {
             const auto &name=next.keys[p][a];
             compiled[p][a]=name.empty()?SDL_SCANCODE_UNKNOWN:SDL_GetScancodeFromName(name.c_str());
             if(!name.empty()&&compiled[p][a]==SDL_SCANCODE_UNKNOWN)throw std::runtime_error("Unknown keyboard binding: "+name);
@@ -1709,6 +1715,15 @@ struct Platform::Impl {
             // Start of a player who is not in the game joins (docs/save_game.md); in the game it is the pause menu.
             const bool start_button=pad&&SDL_GetGamepadButton(pad,SDL_GAMEPAD_BUTTON_START);
             if(route&&(south||(start_button&&!start_pauses(int(p)))))s.buttons|=Start;
+            // Buy health with gold (action 9, host only: never a game input): this player's bound key or controller
+            // button, default H / Keypad 4 and Y. One buy per press, for a player who is alive in a level.
+            {
+                const auto key=keys[c][9];
+                const bool held=(key!=SDL_SCANCODE_UNKNOWN&&int(key)<keycount&&keyboard[key])||gameplay_binding(d,settings.gamepad_bindings[c][9]);
+                if(held&&!buy_held[p]&&!settings_only&&!release_latch&&!(menu&&menu->is_open())&&!front.active()&&!screen&&front_action==FrontEndAction::None&&
+                   (status&Platform::StatusValid)&&((status>>(4+guest_player))&1u)){front.set_player(int(guest_player));front_action=FrontEndAction::BuyHealth;}
+                buy_held[p]=held;
+            }
             s.digital_buttons=s.buttons;
             // select3d: the right stick turns this player's 3D hero on the select screen (host-only, never the game's input)
             select3d::set_turn(int(guest_player),pad&&!(menu&&menu->is_open())?float(SDL_GetGamepadAxis(pad,SDL_GAMEPAD_AXIS_RIGHTX))/32767.0f:0.0f);
@@ -2243,18 +2258,6 @@ bool Platform::pump() {
         if(open_pause) {
             impl->open_pause(event.type==SDL_EVENT_GAMEPAD_BUTTON_DOWN?impl->player_of(event.gbutton.which):0);
             impl->latch_navigation_release(event);continue;
-        }
-        // Buy health with gold: Y on a controller, H (player 1) or Keypad 4 (player 2) on the keyboard.
-        if(!impl->settings_only&&!impl->menu->is_open()&&!impl->front.active()&&impl->front_action==FrontEndAction::None) {
-            int buyer=-1;
-            if(event.type==SDL_EVENT_GAMEPAD_BUTTON_DOWN&&event.gbutton.button==SDL_GAMEPAD_BUTTON_NORTH)buyer=impl->player_of(event.gbutton.which);
-            else if(key_down&&event.key.scancode==SDL_SCANCODE_H)buyer=0;
-            else if(key_down&&event.key.scancode==SDL_SCANCODE_KP_4)buyer=1;
-            if(buyer>=0) {
-                const int seat=impl->multiplayer&&impl->multiplayer->active()&&buyer==0?int(impl->multiplayer->local_player()):buyer;
-                const uint32_t status=impl->game_status.load(std::memory_order_relaxed);
-                if((status&Platform::StatusValid)&&((status>>(4+seat))&1u)){impl->front.set_player(seat);impl->front_action=FrontEndAction::BuyHealth;continue;}
-            }
         }
         if(f1||gamepad_toggle||(escape&&(impl->menu->is_open()||impl->settings_only))) {
             if(impl->menu->is_open()) {
@@ -2853,11 +2856,15 @@ std::string Platform::players_screen_slots()const{
 }
 void *Platform::native_window()const{return impl->window;}
 void Platform::pulse_operator_test(unsigned ms){impl->operator_pulse_until=SDL_GetTicks()+ms;std::cout<<"Operator test switch pressed for "<<ms<<" ms (Gameplay page)"<<std::endl;}
-void Platform::rumble(int player,float low,float high,unsigned ms){
-    // Any thread (the simulation thread reports damage): queued, played by pump() on the UI thread.
-    if(player<0||player>3)return;
-    const uint32_t packed=(uint32_t(std::clamp(low,0.0f,1.0f)*255.0f)<<24)|(uint32_t(std::clamp(high,0.0f,1.0f)*255.0f)<<16)|std::min(ms,65535u);
-    impl->rumble_requests[size_t(player)].store(packed?packed:1u,std::memory_order_release);
+void Platform::rumble(int player,float low,float high,unsigned ms,RumbleKind kind){
+    // Any thread (the simulation thread reports game events): queued, played by pump() on the UI thread.
+    if(player<0||player>3||!(impl->rumble_kinds.load(std::memory_order_relaxed)&uint32_t(kind)))return;
+    const uint32_t l=uint32_t(std::clamp(low,0.0f,1.0f)*255.0f),h=uint32_t(std::clamp(high,0.0f,1.0f)*255.0f),t=std::min(ms,65535u);
+    auto &slot=impl->rumble_requests[size_t(player)];
+    uint32_t old=slot.load(std::memory_order_relaxed),packed;
+    do {   // merge with a request not yet played: the stronger of each motor, the longer time
+        packed=(std::max(l,old>>24)<<24)|(std::max(h,(old>>16)&255u)<<16)|std::max(t,old&0xFFFFu);
+    } while(!slot.compare_exchange_weak(old,packed?packed:1u,std::memory_order_acq_rel,std::memory_order_relaxed));
 }
 void Platform::turbo_cue(int player,int tier){
     if(player<0||player>3||tier<1||tier>3)return;

@@ -129,6 +129,7 @@ static int run_option_preview_job(const gdl::PcMenuHostInfo &about) {
 #include <mutex>
 #include <condition_variable>
 #include <bit>
+#include <bitset>
 #include <thread>
 #include <array>
 #include <fstream>
@@ -1599,7 +1600,11 @@ __declspec(dllimport) void *__stdcall GetCurrentThread(void);
 __declspec(dllimport) void *__stdcall GetCurrentProcess(void);
 __declspec(dllimport) int __stdcall SetThreadPriority(void *thread,int priority);
 __declspec(dllimport) int __stdcall SetProcessInformation(void *process,int information_class,void *information,unsigned long size);
+__declspec(dllimport) int __stdcall TerminateProcess(void *process,unsigned int code);
+void __cdecl _cexit(void);
 }
+#else
+#include <unistd.h>
 #endif
 namespace {
 class PreciseSleep {
@@ -1642,8 +1647,55 @@ void raise_thread_priority() {
     SetThreadPriority(GetCurrentThread(),1/*THREAD_PRIORITY_ABOVE_NORMAL*/);
 #endif
 }
+// Exit deadline. A closed game must leave the process list: shutdown joins many threads (presenter, scene
+// builder, sound loader, update check, network) and unloads GPU and vendor libraries, and any one of them that
+// never returns used to leave a windowless process the player had to end by hand. Each stage of the shutdown
+// arms a deadline; a detached thread ends the process when it passes. Arming again replaces the deadline.
+[[noreturn]] void end_process_now(int code) {
+    std::fflush(stdout);std::fflush(stderr);
+#ifdef _WIN32
+    TerminateProcess(GetCurrentProcess(),static_cast<unsigned>(code));
+#endif
+    std::_Exit(code);
+}
+std::atomic<long long> g_exit_deadline_ms{0};
+std::atomic<int> g_exit_deadline_code{0};
+std::atomic<const char*> g_exit_deadline_stage{""};
+void arm_exit_deadline(int ms,int code,const char *stage) {
+    const auto now_ms=[]{return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();};
+    g_exit_deadline_code.store(code);g_exit_deadline_stage.store(stage);
+    g_exit_deadline_ms.store(static_cast<long long>(now_ms())+ms);
+    static std::once_flag started;
+    std::call_once(started,[now_ms]{
+        try {
+            std::thread([now_ms]{
+                for(;;) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                    if(static_cast<long long>(now_ms())<g_exit_deadline_ms.load())continue;
+                    std::fprintf(stderr,"Exit: %s did not finish in time; the process is ended now\n",g_exit_deadline_stage.load());
+                    end_process_now(g_exit_deadline_code.load());
+                }
+            }).detach();
+        } catch(...) {}
+    });
+}
+int gdl_main(int argc,char **argv);
 }
 int main(int argc,char **argv) {
+    const int code=gdl_main(argc,argv);
+    // Static destructors and library unloading are bounded too. On Windows the process is ended right after the
+    // destructors: returning would stop the deadline thread first and then unload every library with nothing
+    // left to end a stuck one.
+    arm_exit_deadline(10000,code,"the final clean-up");
+#ifdef _WIN32
+    _cexit();
+    end_process_now(code);
+#else
+    return code;
+#endif
+}
+namespace {
+int gdl_main(int argc,char **argv) {
     // Destroyed after every other local of main (machine, video route), before static destruction.
     struct LiveRendererStop{~LiveRendererStop(){gdl::graphics::VoodooDevice::stop_live_renderer();}} live_renderer_stop;
     const auto program_start=std::chrono::steady_clock::now();
@@ -2063,6 +2115,8 @@ int main(int argc,char **argv) {
         // Diagnostic (checkpoint key audits): GDL_TEST_LOCAL_RTC=YYYY-MM-DDTHH:MM:SS stands in for the local clock.
         if(const char *t=std::getenv("GDL_TEST_LOCAL_RTC");t&&*t&&!rtc_given&&rtc_state.empty())rtc_seed=t;
         const bool prepare_castle=std::getenv("GDL_PREPARE_CASTLE_CACHE")!=nullptr;
+        // An unseen background preparer (castle, fly-over and demo checkpoints) never outlives this limit.
+        if(prepare_castle||std::getenv("GDL_ATTRACT_DEMO_PREPARE"))arm_exit_deadline(10*60*1000,1,"the background checkpoint preparer");
         if(no_saves&&!save_dir.empty())throw std::runtime_error("--no-saves and --save-dir are alternatives");
         const bool explicit_persistence=!disk_overlay.empty()||!nvram_image.empty()||!save_nvram.empty()||!pic_nvram.empty()||!save_pic_nvram.empty();
         if(!save_dir.empty()&&explicit_persistence)throw std::runtime_error("--save-dir replaces --disk-overlay, --nvram-image, --save-nvram, --pic-nvram-image and --save-pic-nvram");
@@ -3007,7 +3061,11 @@ int main(int argc,char **argv) {
             auto test_stall_next=std::chrono::steady_clock::now()+std::chrono::seconds(20);
             // The title screen: in a session the player started, or asked for.
             const bool front_end=native_boot&&!replay&&(implicit_play||title_screen);
-            const bool log_game_state=front_end||!ui_capture.empty()||!virtual_pad_styles.empty();uint32_t last_game_state=~0u,last_players_in_game=~0u;float last_health[4]={NAN,NAN,NAN,NAN};int last_turbo_tier[4]={-1,-1,-1,-1};uint32_t last_player_class[4]={~0u,~0u,~0u,~0u};
+            const bool log_game_state=front_end||!ui_capture.empty()||!virtual_pad_styles.empty();uint32_t last_game_state=~0u,last_players_in_game=~0u;float last_health[4]={NAN,NAN,NAN,NAN};int last_turbo_tier[4]={-1,-1,-1,-1};
+            // Vibration watch (player record fields as runtime/achievements/achievements.cpp reads them); seen=false is no baseline yet.
+            struct RumbleWatch{bool seen=false;uint32_t state=0,kills=0,gens=0,gold=0,keys=0,pots=0,magic=0,runes=0,level=0,powers=0;float rage=NAN;};
+            RumbleWatch rumble_watch[4];uint32_t rumble_last_game_state=0;
+            uint32_t last_player_class[4]={~0u,~0u,~0u,~0u};
             if(front_end)platform->show_title();
             // Title attract (runtime/attract_director.h): only the fly-over demos, in random order, dipped
             // through black. The UI thread says when the title owns the attract; GDL_ATTRACT_DIRECTOR=0 turns it off.
@@ -3241,7 +3299,48 @@ pacing_slips+=uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(giv
                             const float hit=std::min(1.0f,(last_health[p]-health)/40.0f);
                             platform->rumble(int(p),0.35f+0.65f*hit,0.25f+0.5f*hit,unsigned(120+200*hit));
                         }
+                        // Food: health rising by a meal (40..160) while alive.
+                        if(playing&&std::isfinite(health)&&std::isfinite(last_health[p])&&health-last_health[p]>=40.0f&&health-last_health[p]<=160.0f)
+                            platform->rumble(int(p),0.15f,0.35f,120,gdl::Platform::RumblePickup);
                         last_health[p]=playing?health:NAN;
+                        {
+                            // Every other event: counters and states of the player record (docs/game_state_map.md section 2,
+                            // achievements.cpp P_*). Gains count only from one alive sample to the next, so a saved hero
+                            // loading or counters resetting between levels plays nothing.
+                            RumbleWatch &w=rumble_watch[p];
+                            const uint32_t pstate=guest_word(machine,base+0xC8u);
+                            const bool present=!attract_demo_active&&((in_game>>p)&1u)&&pstate!=0&&(state&0xC000u)==0x4000u;
+                            if(!present){w=RumbleWatch{};}
+                            else {
+                                const uint32_t kills=guest_word(machine,base+0x1CCu),gens=guest_word(machine,base+0x1D0u),gold=guest_word(machine,base+0x1D4u),
+                                               keys=guest_word(machine,base+0x1D8u),pots=guest_word(machine,base+0x1DCu),magic=guest_word(machine,base+0x778u),
+                                               runes=uint32_t(std::bitset<13>(guest_word(machine,base+0x7B8u)&0x1FFFu).count()),level=guest_word(machine,base+0x7A0u);
+                                uint32_t powers=0;
+                                for(unsigned i=0;i<10;++i){const uint32_t b=guest_word(machine,base+0x108u+i*16u);float secs;std::memcpy(&secs,&b,4);if(std::isfinite(secs)&&secs>0.5f)powers|=1u<<i;}
+                                if(w.seen) {
+                                    const bool alive=pstate==1u&&w.state==1u;
+                                    auto gained=[&](uint32_t now_v,uint32_t last){return alive&&now_v>last&&now_v-last<5000u?now_v-last:0u;};
+                                    if(w.state==1u&&(pstate==10u||pstate==11u))platform->rumble(int(p),1.0f,0.8f,650,gdl::Platform::RumbleHit);       // died / fell
+                                    if((w.state==10u||w.state==11u)&&pstate==1u)platform->rumble(int(p),0.25f,0.5f,180,gdl::Platform::RumbleHit);     // revived
+                                    if(const uint32_t k=gained(kills,w.kills))platform->rumble(int(p),std::min(0.6f,0.12f+0.08f*float(k)),0.45f,60,gdl::Platform::RumbleCombat);
+                                    if(gained(gens,w.gens))platform->rumble(int(p),0.7f,0.55f,240,gdl::Platform::RumbleCombat);
+                                    if(alive&&magic<w.magic&&w.magic-magic<=2u)platform->rumble(int(p),1.0f,1.0f,550,gdl::Platform::RumbleCombat); // magic potion blast
+                                    if(gained(gold,w.gold))platform->rumble(int(p),0.0f,0.3f,45,gdl::Platform::RumblePickup);
+                                    if(gained(keys,w.keys))platform->rumble(int(p),0.1f,0.45f,80,gdl::Platform::RumblePickup);
+                                    if(gained(pots,w.pots))platform->rumble(int(p),0.2f,0.5f,100,gdl::Platform::RumblePickup);
+                                    if(alive&&(powers&~w.powers))platform->rumble(int(p),0.2f,0.55f,150,gdl::Platform::RumblePickup);
+                                    if(alive&&runes>w.runes)platform->rumble(int(p),0.4f,0.6f,250,gdl::Platform::RumblePickup);
+                                    if(alive&&level>w.level&&level>=1u&&level<=99u)platform->rumble(int(p),0.5f,0.7f,350,gdl::Platform::RumbleProgress);
+                                }
+                                {   // turbo attack: rage falling by a tier's worth (25+) at once while alive; the slow drain is far smaller
+                                    uint32_t rb=guest_word(machine,base+0x75Cu);float r;std::memcpy(&r,&rb,4);
+                                    if(w.seen&&pstate==1u&&w.state==1u&&std::isfinite(r)&&std::isfinite(w.rage)&&w.rage-r>=25.0f)
+                                        platform->rumble(int(p),0.9f,0.9f,400,gdl::Platform::RumbleCombat);
+                                    w.rage=std::isfinite(r)?r:NAN;
+                                }
+                                w.seen=true;w.state=pstate;w.kills=kills;w.gens=gens;w.gold=gold;w.keys=keys;w.pots=pots;w.magic=magic;w.runes=runes;w.level=level;w.powers=powers;
+                            }
+                        }
                         // Turbo ready cues (setting pN_turbo_cues): rage (+0x75C, float 0..100) rising to a turbo tier
                         // (30, 60, full) chimes and rumbles; the tier a hero already has when first seen plays nothing.
                         bits=guest_word(machine,base+0x75Cu);float rage;std::memcpy(&rage,&bits,4);
@@ -3249,6 +3348,15 @@ pacing_slips+=uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(giv
                         if(tier>0&&last_turbo_tier[p]>=0&&tier>last_turbo_tier[p])platform->turbo_cue(int(p),tier);
                         last_turbo_tier[p]=tier;
                     }
+                    // Level complete (play -> tally 0x4011): a pulse for everyone in it, a long heavy one after a boss lair
+                    // (level type 0x8021D16C 0x1E..0x28, as achievements.cpp counts bosses).
+                    if(!attract_demo_active&&state==0x4011u&&rumble_last_game_state!=0x4011u&&(rumble_last_game_state&0xC000u)==0x4000u) {
+                        const int type=int32_t(guest_word(machine,0x8021D16Cu));
+                        const bool boss=type>=0x1E&&type<=0x28;
+                        for(unsigned p=0;p<4;++p)if((in_game>>p)&1u)
+                            platform->rumble(int(p),boss?1.0f:0.4f,boss?0.8f:0.6f,boss?900u:300u,gdl::Platform::RumbleProgress);
+                    }
+                    rumble_last_game_state=state;
                     if(log_game_state&&in_game!=last_players_in_game){last_players_in_game=in_game;std::cout<<"Players in game: mask 0x"<<std::hex<<in_game<<std::dec<<" at game time "<<double(machine.ctx.cycles)/250000000.0<<" s"<<std::endl;}
                     // Character class (+0x08) and state (+0xC8) of each joined player (read only; docs/cheats.md checks).
                     for(unsigned p=0;log_game_state&&p<4;++p){
@@ -3615,7 +3723,12 @@ pacing_slips+=uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(giv
                     }
                     if(!presented)std::this_thread::sleep_for(std::chrono::milliseconds(1));
                 }
+                // The window is closing: a game thread that does not stop cannot be saved from either.
+                arm_exit_deadline(30000,3,"stopping the game");
                 result=simulation.get();host_pacing_slips=pacing_slips;
+                // Saving and reporting; other stops may show an error box, which waits for the player.
+                if(result.kind=="user_exit")arm_exit_deadline(180000,3,"saving the game");
+                else g_exit_deadline_ms.store(std::numeric_limits<long long>::max());
             }catch(...){input->request_stop();if(simulation.valid())simulation.wait();throw;}
         }else
 #endif
@@ -3624,6 +3737,7 @@ pacing_slips+=uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(giv
 #ifdef _WIN32
             gdl::gpu::stop_offscreen_presenter();
 #endif
+            arm_exit_deadline(10000,prepare_castle?(prepared_castle?0:1):(demo_prepare_ok?0:1),"the preparer's shutdown");
             return prepare_castle?(prepared_castle?0:1):(demo_prepare_ok?0:1);
         }
         // Closed during a demo run: the player's own machine state (saves) comes back first.
@@ -3681,24 +3795,10 @@ pacing_slips+=uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(giv
         if(!disk_overlay.empty()&&!party_state){machine.save_disk_overlay(disk_overlay);std::cout<<"Saved completed disk-sector writes to overlay: "<<disk_overlay<<"\n";}
         if(!save_nvram.empty()&&!party_state){machine.save_nvram_image(save_nvram);std::cout<<"Saved CMOS image: "<<save_nvram<<"\n";}
         if(!save_pic_nvram.empty()&&!party_state){machine.save_pic_nvram_image(save_pic_nvram);std::cout<<"Saved PIC2 NVRAM: "<<save_pic_nvram<<"\n";}
-#ifdef GDL_HAS_SDL
-        // The saves just written decide the next start's checkpoint. When they no longer match the stored one
-        // (any session that played, and the very first one), prepare it now in the background, so the next
-        // launch restores the castle (about 1.5 s) instead of booting the arcade start-up (10-15 s).
-        if(castle_configured&&!prepare_castle&&result.kind=="user_exit"&&!std::getenv("GDL_NO_CASTLE_REFRESH")) {
-            try {
-                gdl::CastleBootCache next;
-                next.configure(save_dir,executable_path(argv[0]),disk,rom_zip,castle_profile(rtc_seed));
-                if(next.stored_key()!=next.key) {
-                    unsigned long child=0;
-                    if(gdl::castle_refresh_spawn({},false,0,&child)==0&&child) {
-                        gdl::castle_pending_mark(next.file,next.key,child);
-                        std::cout<<"Fast boot: the saves changed; the castle checkpoint for the next start is prepared in the background\n";
-                    } else std::cerr<<"Fast boot: the background castle checkpoint could not be started\n";
-                }
-            } catch(const std::exception& e){std::cerr<<"Castle checkpoint refresh skipped: "<<e.what()<<'\n';}
-        }
-#endif
+        // Nothing is left running once the game is closed: no checkpoint preparer is started here (the next start
+        // after a played session boots the arcade start-up and stores its own castle checkpoint), and one started
+        // earlier in this session is ended.
+        gdl::background_children_stop();
         std::cout<<"STOP "<<result.kind<<": "<<result.message<<"\nPC=0x"<<std::hex<<result.pc<<" address=0x"<<result.address
                  <<" status=0x"<<machine.ctx.cp0[12]<<" cause=0x"<<machine.ctx.cp0[13]<<" EPC=0x"<<machine.ctx.cp0[14]
                  <<std::dec<<" instructions="<<result.instructions<<" cycles="<<result.cycles<<"\n";
@@ -3730,12 +3830,16 @@ pacing_slips+=uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(giv
             }
         }
 #endif
+        // Everything the player keeps is written; what is left is tearing down threads, the window and the GPU.
+        arm_exit_deadline(10000,result.kind=="halted"||result.kind=="user_exit"?0:2,"the shutdown");
         return result.kind=="halted"||result.kind=="user_exit"?0:2;
     }catch(const std::exception&e){
         std::cerr<<"ERROR: "<<e.what()<<"\n";
+        gdl::background_children_stop();
 #ifdef GDL_HAS_SDL
         if(error_box&&!std::getenv("GDL_NO_MESSAGE_BOX")&&!std::getenv("RECOMPLAUNCHER"))gdl::Platform::show_error("Gauntlet Dark Legacy",e.what());
 #endif
         return 1;
     }
+}
 }

@@ -1904,6 +1904,25 @@ void gdl_step_predecoded(recomp_context *ctx,uint32_t pc,uint32_t raw,uint32_t m
         if(m.ram.size()>=0x21CC9Cu&&read_ram_word<uint32_t>(m.ram.data()+0x21CC98u)==1u)
             GDL_FPR_S(ctx,3)=0.5f;
     }
+    // 60 Hz game rate: PlayerFloorStep (0x8003170C) decides whether a step may leave a floor edge, cross to the
+    // next floor or drop, from the length of this frame's step: its probes look one step (plus the body radius)
+    // ahead. With half-length 60 Hz steps a player could no longer cross gaps and edges the arcade's 30 Hz step
+    // crosses (Docks: from the winged lift to the exit platform), and could settle on floors the arcade never
+    // reaches. The routine is therefore given the 30 Hz step (twice this frame's, exact in binary) at both call
+    // sites and the step it hands back is halved again, so the decision is the arcade's and the speed is unchanged.
+    if(__builtin_expect(gdl_game_rate_60!=0,0)) {
+        const uint32_t p=pc&~0x20000000u;
+        const bool call=(p==0x8003480Cu||p==0x80034FB0u)&&raw==0x0C00C5C3u;
+        if(call||p==0x80034814u||p==0x80034FB8u) {
+            const uint32_t vel=(uint32_t(ctx->r29)+0x30u)&0x7FFFFFu;   // the caller's step vector
+            if(m.ram.size()>=0x800000u&&vel<=0x800000u-12u)
+                for(uint32_t i=0;i<12;i+=4) {
+                    float f; std::memcpy(&f,m.ram.data()+vel+i,4);
+                    f*=call?2.0f:0.5f;
+                    std::memcpy(m.ram.data()+vel+i,&f,4);
+                }
+        }
+    }
     if(!try_quiet_instruction_hook(m,ctx,pc,raw,metadata))
         step_predecoded<false>(ctx,pc,raw,metadata);
     // InputDecodeMoves has completed all four records; preserve its combo and

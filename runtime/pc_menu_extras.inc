@@ -60,7 +60,7 @@
         setting_row("hud_opacity","HUD opacity","How solid the HUD is over the 3D game. The game's own 2D screens and menus stay solid.",[&](float width){
             int percent=int(s.hud_opacity);
             field(width,[&]{if(ImGui::SliderInt("##hud_opacity",&percent,40,100,"%d%%",ImGuiSliderFlags_AlwaysClamp))s.hud_opacity=unsigned(percent);});
-        },scene_ok()?std::string():std::string("the HUD opacity needs the native 3D renderer"));
+        });
         setting_row("menu_high_contrast","High-contrast menu text","Brighter text and labels and a darker backdrop in these menus.",[&](float){
             if(ui::toggle("##menu_high_contrast",s.menu_high_contrast))s.menu_high_contrast=!s.menu_high_contrast;
         });
@@ -269,7 +269,6 @@
                 auto &d=transaction.draft();
                 copy_preview_fields(d,r.settings);d.aa_mode=r.aa_mode;d.scene_source=r.settings.scene_source;
                 d.interpolation=r.settings.interpolation;
-                enforce_hardware(d);   // nothing this PC cannot run stays on (a stale frame generator, Reflex)
                 quality_note=r.title+" "+r.detail+". Apply to keep it; Revert tab undoes it.";
                 set_feedback(r.title);
                 previewed=show;   // update_preview sends the draft's preview next

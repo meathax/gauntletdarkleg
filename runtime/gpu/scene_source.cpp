@@ -1238,8 +1238,12 @@ private:
         // Only once the scanout has a newly swapped frame since the flush capture was picked up: until then it still shows the very frame the
         // old scene shows (measured at Start Game: one 4:3 pillarboxed, low-resolution copy of the attract castle between the
         // widescreen castle and the select screen, build/agent_transitions), so the old scene is held instead.
+        // Not while a movie plays: a stage movie runs over the level load, whose models arrive one by one, each a flush whose
+        // preparation competes with the load. The old scene is then the movie frame before, not a stale screen, and the scanout
+        // is the low-resolution arcade movie frame at the arcade's brighter level: single bright, soft frames in the HD movie
+        // (measured on a player's recording of the Sky stage movie: 20 of 110 frames, mean level x 1.5).
         if (const int64_t since = flush_prepare_since_ns_.load(std::memory_order_acquire);
-            since && flush_fallback_ms_ > 0 && steady_ns() - since > int64_t(flush_fallback_ms_ * 1e6) &&
+            since && flush_fallback_ms_ > 0 && last_item_->frame.movie_frame < 0 && steady_ns() - since > int64_t(flush_fallback_ms_ * 1e6) &&
             gdl::gpu::picture::a_generation.load(std::memory_order_acquire) != flush_a_generation_.load(std::memory_order_relaxed)) {
             row_.result = 5;
             count_fallback(in_window);

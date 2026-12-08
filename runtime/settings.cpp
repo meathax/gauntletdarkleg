@@ -25,7 +25,7 @@
 
 namespace {
 namespace fs=std::filesystem;
-constexpr const char *actions[]={"up","down","left","right","attack","magic","turbo","start","coin"};
+constexpr const char *actions[]={"up","down","left","right","attack","magic","turbo","start","coin","health"};
 // SDL 3.2.24 button enum suffixes, with GDL's two digital trigger bindings.
 // Guide is deliberately reserved for opening the PC menu.
 constexpr const char *gamepad_tokens[]={
@@ -243,6 +243,8 @@ constexpr BoolField bool_fields[]={
     {"interpolation",&PcSettings::interpolation},{"crt_bezel",&PcSettings::crt_bezel},
     {"menu_high_contrast",&PcSettings::menu_high_contrast},
     {"special_fx_tiered",&PcSettings::special_fx_tiered},
+    {"rumble_hits",&PcSettings::rumble_hits},{"rumble_combat",&PcSettings::rumble_combat},
+    {"rumble_pickups",&PcSettings::rumble_pickups},{"rumble_progress",&PcSettings::rumble_progress},
 };
 constexpr UnsignedField unsigned_fields[]={
     {"internal_scale",&PcSettings::internal_scale,0,8},
@@ -492,7 +494,7 @@ bool assign_setting(PcSettings &s,const std::string &key,const std::string &valu
             else if(key==prefix+"hold_to_attack_rate"){s.hold_to_attack_rate[p]=nonnegative(value);found=true;}
             else if(key==prefix+"stick_sensitivity"){s.stick_sensitivity[p]=real(value);found=true;}
             else if(key==prefix+"rumble"){s.rumble[p]=boolean(value);found=true;}
-            for(unsigned a=0;a<9;a++) {
+            for(unsigned a=0;a<10;a++) {
                 if(key==prefix+actions[a]){s.keys[p][a]=value;found=true;}
                 else if(key==prefix+"pad_"+actions[a]){s.gamepad_bindings[p][a]=value;found=true;}
             }
@@ -553,7 +555,7 @@ void PcSettings::validate() const {
         if(gamepad_devices[p]!="auto"&&gamepad_devices[p]!="none")
             for(unsigned previous=0;previous<p;previous++)
                 if(gamepad_devices[p]==gamepad_devices[previous])throw std::runtime_error("a gamepad device is assigned to more than one player");
-        for(unsigned a=0;a<9;a++) {
+        for(unsigned a=0;a<10;a++) {
             text_value(keys[p][a],128,"keyboard binding");
             const auto &binding=gamepad_bindings[p][a];
             if(binding=="guide")throw std::runtime_error("Guide is reserved for the PC settings menu");
@@ -606,7 +608,7 @@ PcSettings merge_menu_changes(const PcSettings &file,const PcSettings &session,c
         GDL_MERGE(gamepad_devices[player]);GDL_MERGE(analog_deadzone[player]);
         GDL_MERGE(hold_to_attack[player]);GDL_MERGE(turbo_cues[player]);GDL_MERGE(hold_to_attack_rate[player]);GDL_MERGE(axis_deadzone[player]);
         GDL_MERGE(stick_sensitivity[player]);GDL_MERGE(rumble[player]);
-        for(unsigned action=0;action<9;++action){GDL_MERGE(keys[player][action]);GDL_MERGE(gamepad_bindings[player][action]);}
+        for(unsigned action=0;action<10;++action){GDL_MERGE(keys[player][action]);GDL_MERGE(gamepad_bindings[player][action]);}
     }
     for(unsigned n=0;n<OperatorSwitchCount;++n){GDL_MERGE(operator_keys[n]);GDL_MERGE(operator_pad[n]);}
     GDL_MERGE(crt_params);
@@ -724,7 +726,7 @@ void PcSettings::save(const std::string &path,const OutputPathGuard *supplied_gu
         serialized<<"p"<<p+1<<"_axis_deadzone="<<axis_deadzone[p]<<"\np"<<p+1<<"_hold_to_attack="<<hold_to_attack[p]
                   <<"\np"<<p+1<<"_hold_to_attack_rate="<<hold_to_attack_rate[p]<<"\np"<<p+1<<"_turbo_cues="<<turbo_cues[p]<<"\n";
         serialized<<"p"<<p+1<<"_stick_sensitivity="<<stick_sensitivity[p]<<"\np"<<p+1<<"_rumble="<<rumble[p]<<"\n";
-        for(unsigned a=0;a<9;a++) {
+        for(unsigned a=0;a<10;a++) {
             serialized<<"p"<<p+1<<"_"<<actions[a]<<"="<<keys[p][a]<<"\n";
             serialized<<"p"<<p+1<<"_pad_"<<actions[a]<<"="<<gamepad_bindings[p][a]<<"\n";
         }
@@ -1028,7 +1030,7 @@ const std::vector<SettingInfo> &setting_catalog() {
         {"console_saves","Play style","Save progress automatically","0, 1","1",S::Live,"heroes in a level are saved with the game's own commit (PassportPlayerCommit) every minute, when the pause menu opens and when the window closes; the save files are written within 2 s of a change (docs/console_play.md)"},
         {"free_play","Play style","Free play","0, 1","1",S::Live,"holds the I/O ASIC free-play bit (0x8020E214 bit 0): starting, joining and continuing need no coins; off: the operator's pricing (coins); local play only"},
         {"health_gold_cost","Play style","Health cost in gold","0-4 gold per health point","0.5",S::Live,"free play only: buying health and continuing cost this much gold per health point of one purchase (operator option, 300-1000 health); a top-up needs the full price; a continue with the price comes back at full health, without it free at half health; 0: free"},
-        {"health_hint","Play style","Buy health hint","smart, always, off","smart",S::Live,"free play with gold-priced health: a badge inside the bottom-right of a player's HUD plate shows the buy button (Y / triangle / X, H or Keypad 4), a heart and the price; smart: only while that player's health is under 400 and they can pay, two heartbeats then still, dims after 6 s, beats again only after the health recovered over 600; always: whenever they can pay; off: never (runtime/ui/health_hint.h)"},
+        {"health_hint","Play style","Buy health hint","smart, always, off","smart",S::Live,"free play with gold-priced health: a badge inside the bottom-right of a player's HUD plate shows the buy button (default Y / triangle / X, H or Keypad 4; rebind pN_health / pN_pad_health), a heart and the price; smart: only while that player's health is under 400 and they can pay, two heartbeats then still, dims after 6 s, beats again only after the health recovered over 600; always: whenever they can pay; off: never (runtime/ui/health_hint.h)"},
         {"game_rate","Display","Game frame rate","arcade, 60, uncapped","uncapped",S::Live,"g_minFieldsPerFrame (0x8021CC34) held at 1 in a level being played (runtime/game_rate.h): the game runs its logic and drawing 60 times a second instead of 30, same game speed; 60 also caps presentation at 60, uncapped leaves it to the frame rate limit and interpolation. Local play only; demos, movies, replays keep 30"},
         {"boss_pace","Play style","Boss pace","arcade, balanced, fast","balanced",S::Live,"damage factor of each hero against bosses by heroes in play (table 0x801570B8, CritterHurt): arcade 1/0.5/0.3/0.2 for 1-4 players, balanced 2/0.9/0.55/0.4, fast 3/1.25/0.75/0.55; local play only (runtime/boss_pace.h)"},
         {"continue_countdown","Play style","Continue countdown","0, 1","0",S::Live,"off: the continue offer does not time out; Fight, Magic or Turbo still count it down to give up"},
@@ -1042,12 +1044,16 @@ const std::vector<SettingInfo> &setting_catalog() {
         {"pN_hold_to_attack","Controls","Hold Fight to repeat","0, 1","0",S::Live,""},
         {"pN_turbo_cues","Controls","Turbo ready cues","0, 1","1",S::Live,"GDL_SCENE_TURBO_CUES (hex mask of players). When rage reaches a turbo tier (30, 60, full): the gauge lights with tier notches, a rising chime, a rumble tick (a double thump at full), the hero glows and a ring pulses out; at full the gauge and the face frame glow in the player's colour."},
         {"pN_stick_sensitivity","Controls","Stick sensitivity","0.25-3","1",S::Live,"multiplies the left stick's travel before the 8-way threshold and the 49-way reading",true},
-        {"pN_rumble","Controls","Vibration","0, 1","1",S::Live,"the controller vibrates when that player's character loses health"},
+        {"pN_rumble","Controls","Vibration","0, 1","1",S::Live,"that player's controller vibrates at game events (the groups below); 0 switches all vibration off for that player"},
         {"rumble_strength","Controls","Vibration strength","0-1","0.7",S::Live,""},
+        {"rumble_hits","Controls","Vibrate: hits and deaths","0, 1","1",S::Live,"damage taken (stronger for bigger hits), death, falling, revival"},
+        {"rumble_combat","Controls","Vibrate: combat","0, 1","1",S::Live,"enemy kills (a light tick), generators destroyed, magic potion blasts, turbo attacks"},
+        {"rumble_pickups","Controls","Vibrate: pickups","0, 1","1",S::Live,"food, magic potions, keys, treasure, power-ups, runes"},
+        {"rumble_progress","Controls","Vibrate: progress","0, 1","1",S::Live,"level complete, boss defeated, character level-up"},
         {"glyph_style","Controls","Button prompts","auto, xbox, playstation, nintendo","auto",S::Live,"auto follows the controller used last"},
         {"pN_hold_to_attack_rate","Controls","Repeat rate","2-30 per second","10",S::Live,""},
-        {"pN_up .. pN_coin","Controls","Keyboard bindings (up, down, left, right, attack, magic, turbo, start, coin)","SDL key name or empty","see docs/controls.md",S::Live,""},
-        {"pN_pad_up .. pN_pad_coin","Controls","Controller bindings","button token or empty","see docs/controls.md",S::Live,""},
+        {"pN_up .. pN_health","Controls","Keyboard bindings (up, down, left, right, attack, magic, turbo, start, coin, health = buy health)","SDL key name or empty","see docs/controls.md",S::Live,""},
+        {"pN_pad_up .. pN_pad_health","Controls","Controller bindings","button token or empty","see docs/controls.md",S::Live,""},
         {"key_test","Controls","Operator test switch (keyboard)","SDL key name or empty","F2",S::Live,""},
         {"key_service","Controls","Service credit (keyboard)","SDL key name or empty","9",S::Live,""},
         {"key_tilt","Controls","Tilt switch (keyboard)","SDL key name or empty","(empty)",S::Live,""},

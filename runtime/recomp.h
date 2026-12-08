@@ -450,6 +450,10 @@ static inline __attribute__((always_inline)) int gdl_block_hooked(uint32_t first
     /* 60 Hz game rate (runtime/game_rate.h): FlashEffectStep 0x800764DC shifts g_fieldsThisFrame right by 1,
      * which truncates to 0 on 1-field frames and stalls enemy death/hit flashes forever. */
     if ((first_pc & ~UINT32_C(0x20000000)) == UINT32_C(0x800764F8) && gdl_game_rate_60) return 1;
+    /* 60 Hz game rate: the two PlayerFloorStep (0x8003170C) call sites of the player move routine, 0x8003480C and
+     * 0x80034FB0, and their return points. The floor step is given the 30 Hz step (runtime.cpp, same addresses). */
+    if (gdl_game_rate_60 && (((first_pc & ~UINT32_C(0x20000000)) - UINT32_C(0x80034780)) < UINT32_C(0x98)
+                             || ((first_pc & ~UINT32_C(0x20000000)) - UINT32_C(0x80034F94)) < UINT32_C(0x28))) return 1;
     return 0;
 }
 static inline __attribute__((always_inline)) int gdl_block_enter3(recomp_context *ctx, const uint8_t *rdram,

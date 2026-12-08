@@ -123,7 +123,9 @@ bool copy_tab_fields(gdl::PcSettings &to,const gdl::PcSettings &from,int tab){
         return true;
     case 3: // Controls: every player, bindings, cabinet switches, prompts
         to.gamepad_devices=from.gamepad_devices;to.analog_deadzone=from.analog_deadzone;to.smooth_analog=from.smooth_analog;
-        to.rumble=from.rumble;to.rumble_strength=from.rumble_strength;to.hold_to_attack=from.hold_to_attack;to.turbo_cues=from.turbo_cues;
+        to.rumble=from.rumble;to.rumble_strength=from.rumble_strength;
+        to.rumble_hits=from.rumble_hits;to.rumble_combat=from.rumble_combat;to.rumble_pickups=from.rumble_pickups;to.rumble_progress=from.rumble_progress;
+        to.hold_to_attack=from.hold_to_attack;to.turbo_cues=from.turbo_cues;
         to.hold_to_attack_rate=from.hold_to_attack_rate;to.keys=from.keys;to.gamepad_bindings=from.gamepad_bindings;
         to.operator_keys=from.operator_keys;to.operator_pad=from.operator_pad;to.axis_deadzone=from.axis_deadzone;
         to.stick_sensitivity=from.stick_sensitivity;to.joystick_mode=from.joystick_mode;
@@ -140,7 +142,7 @@ std::function<bool(const std::string&,float)> &gallery_hook(){static std::functi
 constexpr unsigned operator_player=4;
 gdl::PcMenuHostInfo &host_info(){static gdl::PcMenuHostInfo info;return info;}
 std::atomic<unsigned> operator_inputs{0};
-constexpr const char *actions[]={"Up","Down","Left","Right","Fight","Magic","Turbo","Start","Coin"};
+constexpr const char *actions[]={"Up","Down","Left","Right","Fight","Magic","Turbo","Start","Coin","Buy health"};
 constexpr int trigger_threshold=16000;
 float available_width(){return std::max(40.0f,ImGui::GetContentRegionAvail().x/ui::scale());}
 void words(const std::string &text,ImU32 color,float size=ui::size::kBody){
@@ -216,7 +218,7 @@ void copy_preview_fields(gdl::PcSettings &to,const gdl::PcSettings &from){
     X("frame_generation",frame_generation) X("low_latency",low_latency) X("vsync",vsync) \
     X("vrr",vrr) X("render_cap",render_cap) X("crt_preset",crt_preset) \
     X("hdr",hdr) X("hdr_paper_white",hdr_paper_white) X("hdr_peak",hdr_peak) X("start_opens_pause",start_opens_pause) \
-    X("glyph_style",glyph_style) X("rumble_strength",rumble_strength) X("audio_device",audio_device) \
+    X("glyph_style",glyph_style) X("rumble_strength",rumble_strength) X("rumble_hits",rumble_hits) X("rumble_combat",rumble_combat) X("rumble_pickups",rumble_pickups) X("rumble_progress",rumble_progress) X("audio_device",audio_device) \
     X("audio_dynamics",audio_dynamics) X("audio_spatial",audio_spatial) X("audio_reverb",audio_reverb) X("audio_sound_design",audio_sound_design) X("audio_kill_sound",audio_kill_sound) \
     X("audio_music",audio_music) X("audio_voice",audio_voice) X("audio_ducking",audio_ducking) X("attract_sound",attract_sound) \
     X("ray_traced_lighting",ray_traced_lighting) X("ray_traced_gi",ray_traced_gi) X("draw_distance",draw_distance) \
@@ -939,14 +941,14 @@ struct PcMenu::Impl {
             if(index<0){names.push_back(std::to_string(s.fullscreen_refresh)+" Hz (custom)");index=int(names.size()-1);}
             if(ui::dropdown("##refresh",names,index,width)&&index>=0&&index<12)s.fullscreen_refresh=rates[index];
         },"fullscreen_refresh");
-        if(scene_ok())setting_row("widescreen","Widescreen","Fills the width of your display with the 3D view; the HUD keeps its arcade layout.",[&](float){
+        setting_row("widescreen","Widescreen","Fills the width of your display with the 3D view; the HUD keeps its arcade layout.",[&](float){
             if(ui::toggle("##widescreen",s.widescreen)){
                 s.widescreen=!s.widescreen;
                 sync_companions(s,"widescreen");
                 if(s.widescreen)need_scene();
             }
         });
-        if(scene_ok()&&s.widescreen)setting_row("wide_gameplay","Widescreen gameplay","The game plays across your whole screen: enemies and generators wake up, and players can walk, anywhere you can see. Off keeps the arcade's 4:3 rules.",[&](float){
+        if(s.widescreen)setting_row("wide_gameplay","Widescreen gameplay","The game plays across your whole screen: enemies and generators wake up, and players can walk, anywhere you can see. Off keeps the arcade's 4:3 rules.",[&](float){
             if(ui::toggle("##wide_gameplay",s.wide_gameplay))s.wide_gameplay=!s.wide_gameplay;
         });
         setting_row("ambient_light","Ambient light","Lights the black borders beside the 4:3 picture with a soft glow of its colours.",[&](float){
@@ -1074,10 +1076,9 @@ struct PcMenu::Impl {
     }
 
     // ======== 2. Enhancements (Unified Tab + Single Top Preset) ========
-    bool scene_ok()const{return scene_source_block().empty();}
     void need_scene(){
         auto &s=transaction.draft();
-        if(!s.scene_source&&scene_ok()){s.scene_source=true;set_feedback("Native 3D GPU pipeline enabled for this enhancement");}
+        if(!s.scene_source){s.scene_source=true;set_feedback("Native 3D GPU pipeline enabled for this enhancement");}
     }
     void clear_msaa_if_needed(const char *for_what){
         auto &s=transaction.draft();
@@ -1117,8 +1118,6 @@ struct PcMenu::Impl {
     }
     std::string option_block(const GraphicsOption &option){
         const auto &s=transaction.draft();
-        if(option.needs==OptionNeeds::RayTracing)
-            if(auto reason=ray_tracing_block();!reason.empty())return reason;
         if(std::strcmp(option.key,"ray_traced_gi")==0&&s.path_tracing!="off")
             return "path tracing is active and handles bounce lighting";
         return {};
@@ -1161,28 +1160,6 @@ struct PcMenu::Impl {
         },option_block(*option));
     }
 
-    // Failsafe for the presets and the quality detection: whatever they chose, nothing this PC's hardware cannot run
-    // stays on. Ray-traced options (path tracing, GI, reflections...) go back to their defaults without a DXR 1.1 card;
-    // an upscaler / native AA the card cannot run becomes the same kind from another vendor, else Off; frame generation
-    // falls back to plain smooth motion; Reflex goes off. Returns what was changed, for the feedback line ("" = nothing).
-    std::string enforce_hardware(PcSettings &c){
-        std::string changed;
-        auto add=[&](const std::string &what){changed+=(changed.empty()?"":", ")+what;};
-        if(const auto reason=ray_tracing_block();!reason.empty()&&graphics_disable_ray_tracing(c))add("ray tracing ("+reason+")");
-        if(c.aa_mode!="off"&&!technique(c.aa_mode).available){
-            const bool native=c.aa_mode=="dlaa"||c.aa_mode=="fsr_native"||c.aa_mode=="xess_native";
-            std::string next="off";
-            for(const char *mode:native?std::initializer_list<const char*>{"dlaa","fsr_native","xess_native"}:
-                                        std::initializer_list<const char*>{"dlss_quality","fsr_quality","xess_quality"})
-                if(technique(mode).available){next=mode;break;}
-            add(c.aa_mode+" (now "+next+")");c.aa_mode=next;
-        }
-        if(c.frame_generation=="dlss_g"||c.frame_generation=="fsr_fg")if(!technique(c.frame_generation).available){
-            add("frame generation");c.frame_generation="off";
-        }
-        if(c.low_latency&&!technique("reflex").available){add("NVIDIA Reflex");c.low_latency=false;}
-        return changed;
-    }
     // The best native-resolution anti-aliasing this PC can run (High preset); empty when none can.
     std::string best_native_aa(){
         for(const char *mode:{"dlaa","fsr_native","xess_native"})if(technique(mode).available)return mode;
@@ -1190,17 +1167,12 @@ struct PcMenu::Impl {
     }
     void enhancements_page(){
         auto &s=transaction.draft();
-        if(!scene_ok()){
-            section("Enhancements unavailable");
-            note("Visual enhancements need the native 3D GPU renderer: "+scene_source_block()+".",ui::palette().tertiary);
-            return;
-        }
         section("Quality preset");
         quality_rows();          // options extras: Detect best settings
         row("Preset","Arcade turns everything off: the original arcade game exactly (its own renderer, 4:3, arcade rate, no picture adjustments). Off turns the enhancements off. High turns every enhancement on at maximum quality. Changing any option below shows Custom.",[&](float width){
             // Arcade (shown first, the lowest tier) = the original arcade game; then the enhancement levels 0..3.
             static const std::vector<std::string> labels={"Arcade","Off","Low","Medium","High"};
-            const int matched=matching_enhancement_level(s,!ray_tracing_block().empty());
+            const int matched=matching_enhancement_level(s);
             int index=gdl::matches_arcade_original(s)?0:matched<0?-1:matched+1;
             if(ui::dropdown("##enhancement_preset",labels,index,width,"Custom")){
                 rt_for_fog=false;   // the preset chose the lighting tier: fog off must not switch it off later
@@ -1210,16 +1182,13 @@ struct PcMenu::Impl {
                 if(level>0){
                     need_scene();
                     if(level==3)if(const auto aa=best_native_aa();!aa.empty()&&(s.aa_mode=="off"||s.aa_mode.compare(0,4,"msaa")==0))s.aa_mode=aa;
-                    if(const auto kept_off=enforce_hardware(s);!kept_off.empty())
-                        set_feedback("Not supported by this PC, kept off: "+kept_off);
-                    else if(s.ray_traced_lighting!="off"||s.ray_traced_gi!="off"||s.path_tracing!="off"||s.water_quality!="off")
+                    if(s.ray_traced_lighting!="off"||s.ray_traced_gi!="off"||s.path_tracing!="off"||s.water_quality!="off")
                         clear_msaa_if_needed("the selected preset");
                 }
             }
             note_highlight("##enhancement_preset","preset",[&](PcSettings &c,int i){
                 if(i==0){gdl::apply_arcade_original(c);return;}
                 apply_enhancement_level(c,i-1);
-                if(!ray_tracing_block().empty())graphics_disable_ray_tracing(c);
             });
         });
         performance_readout();
@@ -1247,28 +1216,23 @@ struct PcMenu::Impl {
         setting_row("frame_generation","Smooth frame rate","Smooth motion draws extra 3D frames up to your refresh rate at true arcade speed; frame generation doubles it again.",[&](float width){
             const std::vector<const char*> values={"arcade","smooth","dlss_g","fsr_fg"};
             const std::vector<std::string> names={"Off (arcade frame rate)","Smooth motion","Smooth motion + DLSS Frame Generation","Smooth motion + FSR Frame Generation"};
-            std::vector<std::string> shown=names;std::vector<bool> greyed(values.size(),false);
-            for(size_t i=2;i<values.size();++i)if(!technique(values[i]).available){shown[i]+="  (not available)";greyed[i]=true;}
+            // Never greyed or refused on what was detected (a wrong detection must not lock the player out): a choice
+            // this PC really cannot run is skipped by the game, and the line below says what was detected.
             int index=s.frame_generation=="dlss_g"?2:s.frame_generation=="fsr_fg"?3:s.interpolation?1:0;
-            if(ui::dropdown("##framerate",shown,index,width,"",greyed)){
-                const std::string chosen=values[size_t(index)];
-                if(index>=2&&!technique(chosen).available)set_feedback(names[size_t(index)]+" is not available: "+technique(chosen).reason);
-                else{
-                    s.interpolation=index>0;
-                    s.frame_generation=index>=2?chosen:"off";
-                    if(index>0)need_scene();
-                }
+            if(ui::dropdown("##framerate",names,index,width)){
+                s.interpolation=index>0;
+                s.frame_generation=index>=2?values[size_t(index)]:"off";
+                if(index>0)need_scene();
             }
-            // a saved choice this PC cannot run (settings from another PC): the game plays without it
-            if(index>=2)if(const auto status=technique(values[size_t(index)]);!status.available){ui::gap(5);words(names[size_t(index)]+" is not available: "+status.reason+". The game runs without it.",ui::palette().tertiary,ui::size::kDetail);}
+            if(index>=2)if(const auto status=technique(values[size_t(index)]);!status.available){ui::gap(5);words(names[size_t(index)]+" was not detected on this PC: "+status.reason+". If it cannot run, the game plays without it.",ui::palette().tertiary,ui::size::kDetail);}
         });
-        if(technique("reflex").available)setting_row("low_latency","NVIDIA Reflex","Lowers input latency on NVIDIA graphics cards.",[&](float){
+        setting_row("low_latency","NVIDIA Reflex","Lowers input latency on NVIDIA graphics cards.",[&](float){
             if(ui::toggle("##reflex",s.low_latency))s.low_latency=!s.low_latency;
         });
 
         section("Lighting & Ray Tracing");
         if(const auto reason=ray_tracing_block();!reason.empty())
-            note("Ray tracing is not available on this graphics card ("+reason+").",ui::palette().tertiary);
+            note("Ray tracing was not detected on this graphics card ("+reason+"). The options stay selectable; they have no effect if the card really cannot trace rays.",ui::palette().tertiary);
         option_row("ray_traced_lighting");
         option_row("ray_traced_gi");
         option_row("path_tracing");
@@ -1461,7 +1425,7 @@ struct PcMenu::Impl {
             float percent=100.0f*s.analog_deadzone[player]/32767.0f;
             field(width,[&]{if(ImGui::SliderFloat("##threshold",&percent,0.0f,3000000.0f/32767.0f,"%.0f%%",ImGuiSliderFlags_AlwaysClamp))s.analog_deadzone[player]=std::clamp(int(std::lround(percent*32767.0f/100.0f)),0,30000);});
         },"p.threshold");
-        row("Vibration","Controller rumble when taking damage.",[&](float){if(ui::toggle("##rumble",s.rumble[player]))s.rumble[player]=!s.rumble[player];},"p.rumble");
+        row("Vibration","Controller rumble for this player. Off disables all vibration on this player's controller.",[&](float){if(ui::toggle("##rumble",s.rumble[player]))s.rumble[player]=!s.rumble[player];},"p.rumble");
         if(s.rumble[player])setting_row("rumble_strength","Vibration strength","Rumble intensity across all players with vibration enabled.",[&](float width){
             float percent=s.rumble_strength*100.0f;
             const bool test=bool(host.host_action);
@@ -1469,6 +1433,16 @@ struct PcMenu::Impl {
             field(half,[&]{if(ImGui::SliderFloat("##rumblestrength",&percent,0.0f,100.0f,"%.0f%%",ImGuiSliderFlags_AlwaysClamp))s.rumble_strength=percent/100.0f;});
             if(test){ImGui::SameLine(0,ui::px(8));if(ui::button("Test",ui::Kind::Ghost,width-half-8.0f))host_action("rumble_test:"+std::to_string(player)+":"+std::to_string(int(std::lround(s.rumble_strength*100.0f))));}
         });
+        if(s.rumble[player]) {
+            setting_row("rumble_hits","Vibrate on hits and deaths","Damage taken (stronger for bigger hits), death, falling and revival. Applies to every player.",[&](float){
+                if(ui::toggle("##rumblehits",s.rumble_hits))s.rumble_hits=!s.rumble_hits;});
+            setting_row("rumble_combat","Vibrate in combat","A light tick per enemy killed, a thump for generators, magic potion blasts and turbo attacks. Applies to every player.",[&](float){
+                if(ui::toggle("##rumblecombat",s.rumble_combat))s.rumble_combat=!s.rumble_combat;});
+            setting_row("rumble_pickups","Vibrate on pickups","Food, magic potions, keys, treasure, power-ups and runes. Applies to every player.",[&](float){
+                if(ui::toggle("##rumblepickups",s.rumble_pickups))s.rumble_pickups=!s.rumble_pickups;});
+            setting_row("rumble_progress","Vibrate on progress","Level complete, boss defeated and character level-ups. Applies to every player.",[&](float){
+                if(ui::toggle("##rumbleprogress",s.rumble_progress))s.rumble_progress=!s.rumble_progress;});
+        }
         row("Turbo ready cues","Lights the gauge, chimes and rumbles when your turbo charges to the next tier (30, 60, full); the hero glows and the face frame shines at full.",[&](float){if(ui::toggle("##turbocues",s.turbo_cues[player]))s.turbo_cues[player]=!s.turbo_cues[player];},"p.turbo");
         row("Hold Fight to repeat","Automatically repeats attacks while Fight is held down.",[&](float){if(ui::toggle("##hold",s.hold_to_attack[player]))s.hold_to_attack[player]=!s.hold_to_attack[player];},"p.hold");
         if(s.hold_to_attack[player])row("Repeat rate","Attacks per second while Fight is held.",[&](float width){
@@ -1478,7 +1452,7 @@ struct PcMenu::Impl {
 
         section("Button Mapping");
         chip_header();
-        for(unsigned a=0;a<9;++a)binding_row(a);
+        for(unsigned a=0;a<10;++a)binding_row(a);
         row("Reset buttons","Restores default keyboard and controller bindings for this player.",[&](float width){
             if(ui::button("Reset to defaults",ui::Kind::Secondary,width)){
                 const PcSettings defaults;s.keys[player]=defaults.keys[player];s.gamepad_bindings[player]=defaults.gamepad_bindings[player];
@@ -1530,21 +1504,11 @@ struct PcMenu::Impl {
         if(host.technique_status){try{return host.technique_status(name);}catch(const std::exception &e){return {false,e.what()};}}
         return pc_menu_technique_status(name,host_info());
     }
-    std::string scene_source_block()const{
-        const auto &info=host_info();
-        if(info.scene_source_switchable||info.scene_source_from_environment)return {};
-        return "this build starts the scene renderer only when GDL_SCENE_SOURCE=1 is set before the program starts";
-    }
     bool technique_choice(const char *id,const std::vector<const char*> &values,const std::vector<std::string> &names,std::string &value,float width){
-        std::vector<std::string> shown=names;std::vector<bool> greyed(values.size(),false);
-        for(size_t i=0;i<values.size();++i)if(!technique(values[i]).available){shown[i]+="  (not available)";greyed[i]=true;}
+        // Never greyed or refused on what was detected: see the frame generation row.
         int index=index_of(values,value);
-        if(ui::dropdown(id,shown,index,width,"",greyed)){
-            const auto status=technique(values[size_t(index)]);
-            if(status.available){value=values[size_t(index)];return true;}
-            set_feedback(names[size_t(index)]+" is not available: "+status.reason);
-        }
-        if(const auto status=technique(value);!status.available){ui::gap(5);words(names[size_t(index_of(values,value))]+" is not available: "+status.reason+".",ui::palette().tertiary,ui::size::kDetail);}
+        if(ui::dropdown(id,names,index,width)){value=values[size_t(index)];return true;}
+        if(const auto status=technique(value);!status.available){ui::gap(5);words(names[size_t(index_of(values,value))]+" was not detected on this PC: "+status.reason+". If it cannot run, the game plays without it.",ui::palette().tertiary,ui::size::kDetail);}
         return false;
     }
     double reset_saves_armed=-10.0;

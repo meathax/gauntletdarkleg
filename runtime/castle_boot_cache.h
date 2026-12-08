@@ -81,8 +81,7 @@ struct CastleBootCache {
         throw std::runtime_error("castle cache staging unavailable");
     }
 };
-// Background refresh (runtime/castle_refresh.cpp). A session whose quit changed the saves leaves a stale checkpoint;
-// castle_refresh_spawn() starts this program again without a window (GDL_PREPARE_CASTLE_CACHE=background, --headless)
+// Background refresh (runtime/castle_refresh.cpp). castle_refresh_spawn() starts this program again without a window (GDL_PREPARE_CASTLE_CACHE=background, --headless)
 // to boot unseen and write the checkpoint for the new saves, so the next launch restores it instead of booting.
 // The preparer marks <cache>.pending with its key and process id; a start that finds no valid checkpoint but a
 // pending preparer for the same key waits for it rather than booting a second time.
@@ -93,6 +92,9 @@ int castle_refresh_spawn(const std::vector<std::string>& args,bool wait,unsigned
 // The same start of this program for another background job: `env` is set for the child only.
 int background_spawn(const std::vector<std::string>& args,const std::vector<std::pair<std::string,std::string>>& env,
                      bool wait,unsigned timeout_ms=0,unsigned long *child=nullptr);
+// Ends every detached child this process started that is still running: a closed game leaves nothing behind in
+// the process list. A preparer cut short leaves no checkpoint (it is staged, then renamed); a later start makes it.
+void background_children_stop();
 // pid 0: this process. A parent marks its child at once, so a start right after cannot miss the preparer.
 void castle_pending_mark(const std::filesystem::path& cache,const std::string& key,unsigned long pid=0);
 void castle_pending_clear(const std::filesystem::path& cache);

@@ -232,18 +232,19 @@ struct PcSettings {
     }
     std::string gore="off";           // off|low|medium|high|extreme persistent per-enemy death remains
 
-    std::array<std::array<std::string,9>,4> keys{{
-        {{"W","S","A","D","J","K","L","Return","5"}},
-        {{"Up","Down","Left","Right","Keypad 1","Keypad 2","Keypad 3","Keypad Enter","6"}},
-        {{"","","","","","","","",""}},{{"","","","","","","","",""}}
+    // Actions 0..8 are the arcade inputs (input_state.h PadButton order); 9 is Buy health (host action, never a game input).
+    std::array<std::array<std::string,10>,4> keys{{
+        {{"W","S","A","D","J","K","L","Return","5","H"}},
+        {{"Up","Down","Left","Right","Keypad 1","Keypad 2","Keypad 3","Keypad Enter","6","Keypad 4"}},
+        {{"","","","","","","","","",""}},{{"","","","","","","","","",""}}
     }};
     // Stable GDL tokens mapped explicitly to SDL enums by the host. Empty means
     // unbound; left_trigger/right_trigger are digital trigger actions.
-    std::array<std::array<std::string,9>,4> gamepad_bindings{{
-        {{"dpad_up","dpad_down","dpad_left","dpad_right","south","east","west","start","back"}},
-        {{"dpad_up","dpad_down","dpad_left","dpad_right","south","east","west","start","back"}},
-        {{"dpad_up","dpad_down","dpad_left","dpad_right","south","east","west","start","back"}},
-        {{"dpad_up","dpad_down","dpad_left","dpad_right","south","east","west","start","back"}}
+    std::array<std::array<std::string,10>,4> gamepad_bindings{{
+        {{"dpad_up","dpad_down","dpad_left","dpad_right","south","east","west","start","back","north"}},
+        {{"dpad_up","dpad_down","dpad_left","dpad_right","south","east","west","start","back","north"}},
+        {{"dpad_up","dpad_down","dpad_left","dpad_right","south","east","west","start","back","north"}},
+        {{"dpad_up","dpad_down","dpad_left","dpad_right","south","east","west","start","back","north"}}
     }};
     // auto assigns an available pad, none disables the pad, and any other value
     // is an opaque host device identity. One explicit identity owns one player.
@@ -281,6 +282,9 @@ struct PcSettings {
     // Controller vibration when the player's character is hurt (docs/controls.md, "Rumble").
     std::array<bool,4> rumble{{true,true,true,true}};
     float rumble_strength=0.7f;
+    // Vibration event groups (all players): hits taken and deaths; kills, generators, magic and turbo attacks;
+    // pickups (food, potions, keys, treasure, power-ups, runes); level complete, boss beaten, level-ups.
+    bool rumble_hits=true,rumble_combat=true,rumble_pickups=true,rumble_progress=true;
     // Button prompts: auto follows the controller used last; xbox|playstation|nintendo force a style.
     std::string glyph_style="auto";
     // Playback device by SDL name; empty is the system default (follows Windows' choice).

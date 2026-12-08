@@ -206,9 +206,12 @@ public:
     // Presses the cabinet's operator test switch for `ms` milliseconds once the menus are closed
     // (the Gameplay page's "Open the operator menu"). Seen through operator_switches().
     void pulse_operator_test(unsigned ms);
-    // Rumble on a player's controller (low and high frequency motor 0..1, duration ms); no-op
-    // without a controller, with rumble off for that player, or a pad without motors.
-    void rumble(int player,float low,float high,unsigned ms);
+    // Vibration event groups, each switched by its own setting (rumble_hits, rumble_combat, rumble_pickups, rumble_progress).
+    enum RumbleKind : uint32_t { RumbleHit=1u, RumbleCombat=2u, RumblePickup=4u, RumbleProgress=8u };
+    // Rumble on a player's controller (low and high frequency motor 0..1, duration ms), any thread; no-op
+    // without a controller, with rumble off for that player or for that event group, or a pad without motors.
+    // Requests arriving before the next pump() merge (the stronger motor values and the longer time win).
+    void rumble(int player,float low,float high,unsigned ms,RumbleKind kind=RumbleHit);
     // A player's turbo charged to tier 1..3 (rage 30, 60, full): the rising chime and a rumble tick (a double thump at
     // full), any thread, played by pump(); no-op with turbo ready cues off for that player (rumble also needs rumble on).
     void turbo_cue(int player,int tier);

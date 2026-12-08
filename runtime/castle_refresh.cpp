@@ -4,6 +4,7 @@
 #include <cstdlib>
 #include <fstream>
 #include <iterator>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -104,6 +105,22 @@ bool castle_pending_active(const std::filesystem::path& cache,const std::string&
 
 namespace {
 int spawn_self(const std::vector<std::string>& args,bool wait,unsigned timeout_ms,unsigned long *child);
+// The detached children this process started (wait=false), for background_children_stop().
+std::mutex g_children_mutex;
+#ifdef _WIN32
+std::vector<HANDLE> g_children;
+#else
+std::vector<pid_t> g_children;
+#endif
+}
+void background_children_stop() {
+    std::lock_guard<std::mutex> lock(g_children_mutex);
+#ifdef _WIN32
+    for(HANDLE h:g_children){TerminateProcess(h,1);CloseHandle(h);}   // fails harmlessly on one that already ended
+#else
+    for(pid_t pid:g_children){int status=0;if(waitpid(pid,&status,WNOHANG)==0)kill(pid,SIGTERM);}
+#endif
+    g_children.clear();
 }
 int castle_refresh_spawn(const std::vector<std::string>& args,bool wait,unsigned timeout_ms,unsigned long *child) {
     // This program, without a window: it boots unseen to the castle, writes the checkpoint for the current
@@ -175,7 +192,9 @@ int spawn_self(const std::vector<std::string>& args,bool wait,unsigned timeout_m
         if(WaitForSingleObject(info.hProcess,timeout_ms)!=WAIT_OBJECT_0)result=-2;      // still running: it finishes alone
         else if(GetExitCodeProcess(info.hProcess,&code))result=int(code);
     }
-    CloseHandle(info.hThread);CloseHandle(info.hProcess);
+    CloseHandle(info.hThread);
+    if(wait)CloseHandle(info.hProcess);
+    else{std::lock_guard<std::mutex> lock(g_children_mutex);g_children.push_back(info.hProcess);}
     return result;
 #else
     std::error_code ec;const auto self=std::filesystem::read_symlink("/proc/self/exe",ec);
@@ -197,7 +216,7 @@ int spawn_self(const std::vector<std::string>& args,bool wait,unsigned timeout_m
     posix_spawnattr_destroy(&attr);
     if(r!=0)return -1;
     if(child)*child=static_cast<unsigned long>(pid);
-    if(!wait)return 0;
+    if(!wait){std::lock_guard<std::mutex> lock(g_children_mutex);g_children.push_back(pid);return 0;}
     const auto end=std::chrono::steady_clock::now()+std::chrono::milliseconds(timeout_ms);
     for(;;) {
         int status=0;const pid_t done=waitpid(pid,&status,WNOHANG);
