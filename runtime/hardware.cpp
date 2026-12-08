@@ -1448,6 +1448,18 @@ bool gdl_hardware_video_diagnostics(gdl_video_diagnostics *state){
 }
 bool gdl_hardware_read(uint32_t p,unsigned size,uint64_t* value){
     last_unmapped=false;
+    if(size==4&&!(p&3)&&decoded_generation==decode_generation&&voodoo_fast_valid&&voodoo&&value&&
+       uint64_t(p)>=voodoo_fast_phys_base&&uint64_t(p)+4<=voodoo_fast_phys_end){
+        const uint32_t address=voodoo_fast_addr_hi|(uint32_t(uint64_t(p)-voodoo_fast_phys_base)&voodoo_fast_addr_mask);
+        if(address>=voodoo_fast_bar&&uint64_t(address)+4<=uint64_t(voodoo_fast_bar)+0x1000000u){
+            HardwareAccess access(device_bit(DevVoodoo));if(!access)return false;
+            ++clock_stats.accesses;++clock_stats.access_voodoo;
+            const uint32_t off=address-voodoo_fast_bar;
+            return voodoo_result([&]{
+                *value=voodoo->read(off,0xffffffffu);
+            });
+        }
+    }
     Route route;HardwareAccess access(access_devices(p,size,false,route));if(!access)return false;
     ++clock_stats.accesses;if(p>=Base&&p<Base+0x340)++clock_stats.access_nile;
     if(!value||(size!=1&&size!=2&&size!=4&&size!=8))return reject("invalid bus read width");

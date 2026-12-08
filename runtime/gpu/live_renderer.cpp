@@ -214,8 +214,25 @@ private:
     }
     void run() {
         try {
-            std::unique_ptr<GpuBackend> gpu=create_d3d12_backend(scale_,false,exact_);
-            VoodooState state(gpu.get());
+            std::unique_ptr<GpuBackend> gpu;
+            VoodooState state(nullptr);
+            uint32_t dim_w=0,dim_h=0;
+            bool cpu_copy_needed=false;
+            auto sync_gpu=[&](bool force)->GpuBackend* {
+                const bool suppress=!force&&!cpu_copy_needed&&picture::b_suppresses_a.load(std::memory_order_relaxed);
+                if(suppress) {
+                    state.set_backend(nullptr);
+                    return nullptr;
+                }
+                if(!gpu) {
+                    gpu=create_d3d12_backend(scale_,false,exact_);
+                    if(dim_w&&dim_h)gpu->set_dimensions(dim_w,dim_h);
+                }
+                state.set_backend(gpu.get());
+                return gpu.get();
+            };
+            // When scene_source does not suppress Source A, keep eager startup semantics identical to before.
+            sync_gpu(false);
             uint64_t swaps=0,swaps_published=0;   // presenter_picture.h: scanouts that carry a newly swapped frame
             started_.store(1);started_.notify_all();
             std::vector<uint32_t> w;
@@ -225,8 +242,9 @@ private:
             while(pop(tag,w)) {
                 ++records_;
                 if(tag!=tag_stop&&abandon_.load(std::memory_order_acquire))continue;
+                GpuBackend* active=(tag==tag_stop)?gpu.get():sync_gpu(false);
                 switch(tag) {
-                case uint32_t(DumpTag::reset):state.reset();gpu->reset();break;
+                case uint32_t(DumpTag::reset):state.reset();if(gpu)gpu->reset();break;
                 case uint32_t(DumpTag::checkpoint):state.restore_checkpoint(w.data(),w.size());break;
                 case uint32_t(DumpTag::init_enable):if(!w.empty())state.set_init_enable(w[0]);break;
                 case uint32_t(DumpTag::reg):
@@ -244,7 +262,10 @@ private:
                     if(w.size()<13)break;
                     state.set_layout(w.data(),w.size());
                     width=w[9];height=w[10];
-                    if(w[0])gpu->set_dimensions(std::max(w[0],width),std::max(height,w[8]+1));
+                    if(w[0]) {
+                        dim_w=std::max(w[0],width);dim_h=std::max(height,w[8]+1);
+                        if(active)active->set_dimensions(dim_w,dim_h);
+                    }
                     break;
                 case uint32_t(DumpTag::clut):
                     if(w.size()>=32){std::memcpy(clut,w.data(),128);clut_valid=true;publish_dac_tables(clut);}   // source B (scene_source.cpp)
@@ -252,7 +273,7 @@ private:
                 case uint32_t(DumpTag::partial):
                     if(w.size()<3)break;
                     state.flush_lfb();
-                    gpu->latch_scanout(state.front_buffer(),w[0],w[1],w[2]!=0,clut_valid?clut:nullptr,state.yorigin());
+                    if(active)active->latch_scanout(state.front_buffer(),w[0],w[1],w[2]!=0,clut_valid?clut:nullptr,state.yorigin());
                     break;
                 case tag_read_frame: {
                     if(w.size()<9)break;
@@ -263,28 +284,37 @@ private:
                     frame.info.sequence=uint64_t(w[2])|(uint64_t(w[3])<<32);
                     frame.info.bus_ticks=uint64_t(w[4])|(uint64_t(w[5])<<32);
                     frame.info.refresh_attoseconds=uint64_t(w[6])|(uint64_t(w[7])<<32);
+                    if(frame.info.cpu_copy&&source_exchange().consumer_attached.load(std::memory_order_relaxed)) {
+                        // A live consumer explicitly requested CPU readback (--video-out / capture): wake Source A GPU.
+                        cpu_copy_needed=true;
+                        active=sync_gpu(true);
+                    } else if(frame.info.cpu_copy&&!picture::b_suppresses_a.load(std::memory_order_relaxed)) {
+                        active=sync_gpu(true);
+                    }
                     {
                         std::lock_guard lock(frame_mutex_);
                         if(!spare_.empty()){frame.rgba=std::move(spare_.back());spare_.pop_back();}
                     }
                     // Window path: hand the image to the presenter on the GPU (no wait).
-                    if(source_exchange().consumer_attached.load(std::memory_order_relaxed))
-                        gpu->publish_scanout(w[0],w[1],frame.info.sequence,frame.info.bus_ticks,frame.info.refresh_attoseconds);
+                    if(active&&source_exchange().consumer_attached.load(std::memory_order_relaxed))
+                        active->publish_scanout(w[0],w[1],frame.info.sequence,frame.info.bus_ticks,frame.info.refresh_attoseconds);
                     if(swaps!=swaps_published){swaps_published=swaps;picture::note_a_content();}
-                    if(frame.info.cpu_copy)gpu->read_scanout(w[0],w[1],frame.rgba);   // waits for the GPU on this thread only
-                    else frame.rgba.clear();
+                    if(frame.info.cpu_copy) {
+                        if(active)active->read_scanout(w[0],w[1],frame.rgba);   // waits for the GPU on this thread only
+                        else frame.rgba.assign(size_t(w[0])*w[1],0xff000000u);
+                    } else frame.rgba.clear();
                     {
                         std::lock_guard lock(frame_mutex_);
                         completed_.push_back(std::move(frame));
-                        backend_statistics_=gpu->statistics();
+                        backend_statistics_=active?active->statistics():"suppressed (scene_source active)";
                     }
                     frames_done_.fetch_add(1);
                     frames_done_.notify_all();
                     break;
                 }
                 case tag_stop:
-                    gpu->finish();
-                    {std::lock_guard lock(frame_mutex_);backend_statistics_=gpu->statistics();}
+                    if(gpu)gpu->finish();
+                    {std::lock_guard lock(frame_mutex_);backend_statistics_=gpu?gpu->statistics():"suppressed (scene_source active)";}
                     return;
                 default:break;   // frame markers, LFB reads, raw framebuffer words
                 }

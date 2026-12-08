@@ -404,12 +404,22 @@ float4 volume_lookup(float2 pix, float zq) {
     float wsum = 0.0;
     const float inv_zq = 1.0 / max(zq, 1e-3);
     const float tz = min(t - 0.5, (float)D - 0.5) * kVolInvMax.z;
+    float cd[4];
+    bool all_clear = m0 > 0 && b.x >= 0 && b.y >= 0 && b.x + 1 < W && b.y + 1 < H;
+    [unroll] for (int c = 0; c < 4; ++c) {
+        int2 q = clamp(b + int2(c & 1, c >> 1), int2(0, 0), int2(W - 1, H - 1));
+        cd[c] = coldepth.Load(int3(q, 0));
+        all_clear = all_clear && (cd[c] >= zq);
+    }
+    if (all_clear) {
+        return integ.SampleLevel(s_clamp, float3((g + 0.5) * kVolInvMax.xy, tz), 0);
+    }
     [unroll] for (int c = 0; c < 4; ++c) {
         int2 o = int2(c & 1, c >> 1);
         float w = (o.x ? f.x : 1.0 - f.x) * (o.y ? f.y : 1.0 - f.y);
         int2 q = clamp(b + o, int2(0, 0), int2(W - 1, H - 1));
         // columns whose footprint holds something nearer than this pixel count less: exp(-8*max(log(zq/cd),0)) == min(cd/zq, 1)^8
-        float r = saturate(max(coldepth.Load(int3(q, 0)), 1e-3) * inv_zq);
+        float r = saturate(max(cd[c], 1e-3) * inv_zq);
         r *= r; r *= r; r *= r;
         w *= max(r, 0.02);
         float4 v = m0 == 0 ? lerp(float4(0, 0, 0, 1), integ.Load(int4(q, 0, 0)), fz)
@@ -575,21 +585,34 @@ CompOut PSApply(float4 pos : SV_Position) {
         Texture2D<uint> hc = ResourceDescriptorHeap[u1.z + kVolSrvOff];
         const uint c0_raw = hc.Load(int3(px, 0));
         if (c0_raw != 0u) {
-            const float4 c0 = unpack_ct(c0_raw);
-            float2 sum = c0.xy * 2.0; float wsum = 2.0;
-            const float inv_dz = -1.44269504 / max(c0.z * 0.025, 0.05);
             const int2 win_lo = int2(window.xy), win_hi = int2(window.zw);
-            [unroll] for (int y = -1; y <= 1; ++y) [unroll] for (int x = -1; x <= 1; ++x) {
-                if (x == 0 && y == 0) continue;
-                int2 q = px + int2(x, y);
-                if (any(q < win_lo) || any(q >= win_hi)) continue;
-                const uint hraw = hc.Load(int3(q, 0));
-                if (hraw == 0u) continue;
-                const float4 h = unpack_ct(hraw);
-                float w = exp2(abs(h.z - c0.z) * inv_dz);
-                sum += h.xy * w; wsum += w;
+            static const int2 kOff8[8] = {
+                int2(-1, -1), int2(0, -1), int2(1, -1),
+                int2(-1,  0),              int2(1,  0),
+                int2(-1,  1), int2(0,  1), int2(1,  1)
+            };
+            uint hn[8];
+            bool all_one = (c0_raw & 0xFFFFu) == 0xFFFFu;
+            [unroll] for (int k = 0; k < 8; ++k) {
+                int2 q = px + kOff8[k];
+                uint hr = (all(q >= win_lo) && all(q < win_hi)) ? hc.Load(int3(q, 0)) : 0u;
+                hn[k] = hr;
+                all_one = all_one && (hr == 0u || (hr & 0xFFFFu) == 0xFFFFu);
             }
-            const float2 va = sum / wsum;
+            float2 va = float2(1.0, 1.0);
+            if (!all_one) {
+                const float4 c0 = unpack_ct(c0_raw);
+                float2 sum = c0.xy * 2.0; float wsum = 2.0;
+                const float inv_dz = -1.44269504 / max(c0.z * 0.025, 0.05);
+                [unroll] for (int k = 0; k < 8; ++k) {
+                    const uint hraw = hn[k];
+                    if (hraw == 0u) continue;
+                    const float4 h = unpack_ct(hraw);
+                    float w = exp2(abs(h.z - c0.z) * inv_dz);
+                    sum += h.xy * w; wsum += w;
+                }
+                va = sum / wsum;
+            }
             // Skip G-buffer / material / albedo texture reads on fully unoccluded pixels (~75% of 4K screen) when not in debug view.
             if (va.x < 0.999 || va.y < 0.999 || dbg == 6 || dbg == 7) {
                 Texture2D<float4> gb = ResourceDescriptorHeap[srv0.y];

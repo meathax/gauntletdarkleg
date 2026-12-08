@@ -296,7 +296,7 @@ inline ClassResult seed_classify(std::string_view raw_name, std::string_view dir
     else if (starts("BLOODHIT")) { set(Category::kImpact, Element::kBlood, kW1, 27); r.flags |= kClassFlagNoLight; }
     else if (starts("BLOCKFX")) set(Category::kImpact, Element::kSteel, kW1, 28);
     else if (starts("SPARKS") || starts("HITSPARK")) set(Category::kImpact, Element::kSteel, kW1, 29);
-    else if (starts("EXPLOSION") || starts("GEN_DEST_FX")) set(Category::kImpact, Element::kFire, kW3, 30);
+    else if (starts("EXPLOSION")) set(Category::kImpact, Element::kFire, kW3, 30);
     else if (starts("EXPSMALL")) set(Category::kImpact, Element::kFire, kW2, 30);
     // pick-up icons in /powerups, /powerups2 (breath, phoenix, potion icons on the floor): W0 power-up glints, not attacks
     if (r.hit && dir_lower.find("/powerups") != std::string_view::npos) { r.category = Category::kPowerUp; r.weight = kW0; }

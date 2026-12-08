@@ -492,8 +492,8 @@ struct DlssUpscaler : Upscaler {
         opt.useAutoExposure = sl::Boolean::eFalse;
         opt.preExposure = 1.0f;
         opt.exposureScale = 1.0f;
-        // Module default: preset M for DLAA (measured best trade on the port's content); SDK default otherwise.
-        int p = preset ? preset : (q == Quality::NativeAA ? 13 : 0);
+        // Module default: preset K for DLAA (user decision 2026-12-08: 2.7 ms cheaper per 4K frame than M, which measured 3..5 dB better); SDK default otherwise.
+        int p = preset ? preset : (q == Quality::NativeAA ? 11 : 0);
         if (p) {
             sl::DLSSPreset sp = static_cast<sl::DLSSPreset>(p);
             opt.dlaaPreset = opt.qualityPreset = opt.balancedPreset = opt.performancePreset = opt.ultraPerformancePreset = sp;

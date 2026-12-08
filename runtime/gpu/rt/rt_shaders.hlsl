@@ -562,11 +562,13 @@ float trace_visibility_hard(float3 o, float3 d, float tmax, uint mask) {
 float trace_visibility_soft(float3 o, float3 d, float tmax, uint mask) {
     const float pass_through = pt4.z > 1.5 ? 0.4 : 0.7;   // high: 40% survives each translucent surface, low: 70%
     float trans = 1.0;
-    RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> q;
+    // Translucent instances (mask 0x08, g.tint.w > 1.5) are always non-opaque candidates and never call
+    // CommitNonOpaqueTriangleHit(), so ACCEPT_FIRST_HIT_AND_END_SEARCH terminates immediately on any opaque
+    // or alpha-passing cutout occluder while still visiting every translucent surface along unblocked rays.
+    RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> q;
     RayDesc r; r.Origin = o; r.Direction = d; r.TMin = 0.0; r.TMax = tmax;
     q.TraceRayInline(scene, RAY_FLAG_NONE, mask, r);
     while (q.Proceed()) {
-        if (q.CommittedStatus() == COMMITTED_TRIANGLE_HIT) { q.Abort(); return 0.0; }
         if (q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) {
             GeoRecord g = geos[q.CandidateInstanceID() + q.CandidateGeometryIndex()];
             if (g.tex != 0) {
@@ -580,8 +582,6 @@ float trace_visibility_soft(float3 o, float3 d, float tmax, uint mask) {
                 continue;
             }   // translucent: pass through, keep marching
             q.CommitNonOpaqueTriangleHit();
-            q.Abort();
-            return 0.0;
         }
     }
     return q.CommittedStatus() == COMMITTED_TRIANGLE_HIT ? 0.0 : trans;
@@ -2001,10 +2001,15 @@ float3 rl_specular(Surface s, int2 px, float3 e) {
     const float inv_4ndotv_pi = PI / (4.0 * ndotv);
     const float scene_range = max(up_dir.w, 1.0) * 12.0;
     float3 spec = 0.0, unshadowed = 0.0;
+    uint4 cached_ids = 0;
     for (uint k = 0; k < n; ++k) {
         float4 pr, ci;
         float radius;
-        if (path) { PtLight l = pt_lights[grid.Load((base + 1u + k) * 4u)]; pr = l.pos_range; ci = l.color_intensity; radius = l.radius.x; }
+        if (path) {
+            if ((k & 3u) == 0u) cached_ids = grid.Load4((base + 1u + k) * 4u);
+            const uint li = (k & 3u) == 0u ? cached_ids.x : (k & 3u) == 1u ? cached_ids.y : (k & 3u) == 2u ? cached_ids.z : cached_ids.w;
+            PtLight l = pt_lights[li]; pr = l.pos_range; ci = l.color_intensity; radius = l.radius.x;
+        }
         else {
             if (light_data[k * 3 + 1].w > 0.5) continue;
             pr = light_data[k * 3]; ci = light_data[k * 3 + 2]; radius = pr.w * 0.08;
@@ -2262,6 +2267,12 @@ CompOut PSComposite(float4 pos : SV_Position) {
         float3 e = fdl.Load(int3(px, 0)).rgb;
         if (u6.w != 0u) { Texture2D<float4> raw_emissive = ResourceDescriptorHeap[u6.z]; e += raw_emissive.Load(int3(px, 0)).rgb; }
         e = max(e, 0.0);
+#ifdef GDL_RELIGHT
+        // dark world (rl3.z > 0): the wide, low tail of the traced light (bounce of bounce, the far skirt of every source: the same
+        // grey in every corner of every room, measured 21 of 255 at the 5th percentile of castle-a3) is taken down below the
+        // level rl3.z; the pools round the sources keep theirs. Hue kept. This is what lets a dark room be dark with path tracing on.
+        if (rl_on() && rl3.z > 0.0) { const float el = lum(e); e *= el * el / (el * el + rl3.z * rl3.z); }
+#endif
         if (max(e.r, max(e.g, e.b)) > 1e-5) {
             float3 a = s.albedo * e * emit.x;
 #ifdef GDL_RELIGHT
@@ -2592,12 +2603,13 @@ void CSTraceGlossy(uint3 id : SV_DispatchThreadID) {
     const uint rlvl = rt_refl_level();
     if (rlvl == 0u) { out_refl[px] = float4(0, 0, 0, -1.0); return; }
     const Surface s = surface_trace(px);
-    const float r_cut = rlvl >= 2u ? 0.66 : 0.48;
+    const float r_cut = rlvl >= 2u ? 0.63 : 0.46;
     const bool eligible = s.valid &&
                           (s.roughness <= r_cut || s.metallic >= 0.35 || s.material == 7u || s.material == 8u) &&
                           s.material != 4u && s.material != 6u && s.emission < 0.75;
     if (!eligible) { out_refl[px] = float4(0, 0, 0, -1.0); return; }
-    if (rlvl == 1u && s.roughness > 0.22 && s.material != 7u && s.material != 8u && !all(uint2(px & 1) == phase_offset())) {
+    const float half_rate_rough = rlvl >= 2u ? 0.34 : 0.22;
+    if (s.roughness > half_rate_rough && s.metallic < 0.35 && s.material != 7u && s.material != 8u && !all(uint2(px & 1) == phase_offset())) {
         out_refl[px] = float4(0, 0, 0, -2.0);
         return;
     }
@@ -2629,12 +2641,17 @@ float2 refl_project_prev(float3 p) {
     return float2(gx * rtsize.x / screen.x, (screen.y - gy) * rtsize.y / screen.y) - 0.5 + jit.zw;
 }
 
+groupshared uint tr_refl_any;
+groupshared float4 tr_refl_raw[100];
+groupshared uint tr_refl_zn[100];
+
 [RootSignature(RS)]
 [numthreads(8, 8, 1)]
-void CSTemporalRefl(uint3 id : SV_DispatchThreadID) {
+void CSTemporalRefl(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_GroupIndex) {
     const int2 win_min = int2(window.xy), win_max = int2(window.zw);
-    const int2 px = win_min + int2(id.xy);
-    if (px.x >= win_max.x || px.y >= win_max.y) return;
+    const int2 base_px = win_min + int2(gid.xy) * 8;
+    const int2 px = base_px + int2(gtid.xy);
+    const bool inside = px.x < win_max.x && px.y < win_max.y;
     Texture2D<float4> raw_r = ResourceDescriptorHeap[pass_src];
     Texture2D<float4> prev_r = ResourceDescriptorHeap[u8.y];
     RWTexture2D<float4> cur_r = ResourceDescriptorHeap[u8.z];
@@ -2642,21 +2659,50 @@ void CSTemporalRefl(uint3 id : SV_DispatchThreadID) {
     Texture2D<uint> zn_prev = ResourceDescriptorHeap[u1.w];
     Texture2D<float2> mvt = ResourceDescriptorHeap[srv0.w];
     Texture2D<float4> mat = ResourceDescriptorHeap[u4.w];
-    const float4 zc = unpack_zn(zn.Load(int3(px, 0)));
-    if (zc.w < 0.5) { cur_r[px] = float4(0, 0, 0, 0); return; }
-    float4 own = raw_r.Load(int3(px, 0));
-    if (own.a < -0.5 && own.a > -1.5) { cur_r[px] = float4(0, 0, 0, 0); return; }
+    uint zraw = 0u;
+    float4 zc = 0.0;
+    float4 own = float4(0, 0, 0, -1.0);
+    if (inside) {
+        zraw = zn.Load(int3(px, 0));
+        zc = unpack_zn(zraw);
+        if (zc.w >= 0.5) own = raw_r.Load(int3(px, 0));
+    }
+    const bool active = inside && zc.w >= 0.5 && !(own.a < -0.5 && own.a > -1.5);
+    if (gi == 0u) tr_refl_any = 0u;
+    GroupMemoryBarrierWithGroupSync();
+    if (WaveActiveAnyTrue(active) && WaveIsFirstLane()) tr_refl_any = 1u;
+    GroupMemoryBarrierWithGroupSync();
+    if (tr_refl_any == 0u) {
+        if (inside) cur_r[px] = float4(0, 0, 0, 0);
+        return;
+    }
+    // Load 10x10 tile (8x8 interior + 1px clamped border) once into LDS instead of 9-17 global fetches per pixel
+    tr_refl_raw[(gtid.y + 1) * 10 + (gtid.x + 1)] = inside ? raw_r.Load(int3(px, 0)) : float4(0, 0, 0, -1.0);
+    tr_refl_zn[(gtid.y + 1) * 10 + (gtid.x + 1)] = zraw;
+    if (gi < 36u) {
+        uint bx, by;
+        if (gi < 10u) { bx = gi; by = 0u; }
+        else if (gi < 20u) { bx = gi - 10u; by = 9u; }
+        else { const uint s = gi - 20u; bx = (s & 1u) != 0u ? 9u : 0u; by = 1u + (s >> 1u); }
+        const int2 q = clamp(base_px + int2(bx, by) - 1, win_min, win_max - 1);
+        tr_refl_raw[by * 10u + bx] = raw_r.Load(int3(q, 0));
+        tr_refl_zn[by * 10u + bx] = zn.Load(int3(q, 0));
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (!inside) return;
+    if (!active) { cur_r[px] = float4(0, 0, 0, 0); return; }
     const float3 n0 = oct_decode(zc.yz);
     const float rough = mat.Load(int3(px, 0)).g;
+    const int cx = int(gtid.x) + 1, cy = int(gtid.y) + 1;
     if (own.a < -1.5) {
         float3 sg = 0.0; float st = 0.0, sw = 0.0;
         [unroll] for (int dy = -1; dy <= 1; ++dy)
             [unroll] for (int dx = -1; dx <= 1; ++dx) {
                 if (dx == 0 && dy == 0) continue;
-                const int2 q = clamp(px + int2(dx, dy), win_min, win_max - 1);
-                const float4 rq = raw_r.Load(int3(q, 0));
+                const int idx = (cy + dy) * 10 + (cx + dx);
+                const float4 rq = tr_refl_raw[idx];
                 if (rq.a <= 0.0) continue;
-                const float4 zq = unpack_zn(zn.Load(int3(q, 0)));
+                const float4 zq = unpack_zn(tr_refl_zn[idx]);
                 if (zq.w < 0.5) continue;
                 const float dz = abs(zq.x - zc.x) / max(zc.x, 1e-3);
                 const float wn = saturate(dot(oct_decode(zq.yz), n0));
@@ -2672,8 +2718,7 @@ void CSTemporalRefl(uint3 id : SV_DispatchThreadID) {
     [unroll] for (int dy = -1; dy <= 1; ++dy)
         [unroll] for (int dx = -1; dx <= 1; ++dx) {
             if (dx == 0 && dy == 0) continue;
-            const int2 q = clamp(px + int2(dx, dy), win_min, win_max - 1);
-            const float4 rq = raw_r.Load(int3(q, 0));
+            const float4 rq = tr_refl_raw[(cy + dy) * 10 + (cx + dx)];
             if (rq.a > 0.0) { m1 += rq.rgb; m2 += rq.rgb * rq.rgb; cnt += 1.0; }
         }
     m1 /= cnt; m2 /= cnt;
@@ -2724,23 +2769,103 @@ void CSTemporalRefl(uint3 id : SV_DispatchThreadID) {
     }
 }
 
+groupshared uint ar_any;
+groupshared uint2 ar_rgbr[256];    // up to 16x16 (step <= 2: 8 + 4*2 = 16): packed half4(r, g, b, rough), ~0u when invalid
+groupshared uint ar_zn[256];
+
 [RootSignature(RS)]
 [numthreads(8, 8, 1)]
-void CSAtrousRefl(uint3 id : SV_DispatchThreadID) {
+void CSAtrousRefl(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_GroupIndex) {
     const int2 win_min = int2(window.xy), win_max = int2(window.zw);
-    const int2 px = win_min + int2(id.xy);
-    if (px.x >= win_max.x || px.y >= win_max.y) return;
+    const int2 base_px = win_min + int2(gid.xy) * 8;
+    const int2 px = base_px + int2(gtid.xy);
+    const bool inside = px.x < win_max.x && px.y < win_max.y;
     Texture2D<float4> src = ResourceDescriptorHeap[pass_src];
     RWTexture2D<float4> dst = ResourceDescriptorHeap[pass_dst];
     Texture2D<uint> zn = ResourceDescriptorHeap[pass_pad0];
     Texture2D<float4> mat = ResourceDescriptorHeap[u4.w];
-    const float4 c = src.Load(int3(px, 0));
-    if (c.a <= 0.0) { dst[px] = c; return; }
-    const float4 z0 = unpack_zn(zn.Load(int3(px, 0)));
-    if (z0.w < 0.5) { dst[px] = c; return; }
-    const float r0 = mat.Load(int3(px, 0)).g;
     const int step = max((int)pass_step, 1);
-    if (step > 1 && r0 < 0.11) { dst[px] = c; return; }
+    float4 c = 0.0;
+    uint zraw = 0u;
+    float4 z0 = 0.0;
+    float r0 = 1.0;
+    if (inside) {
+        c = src.Load(int3(px, 0));
+        if (c.a > 0.0) {
+            zraw = zn.Load(int3(px, 0));
+            z0 = unpack_zn(zraw);
+            if (z0.w >= 0.5) r0 = mat.Load(int3(px, 0)).g;
+        }
+    }
+    const bool need_filter = inside && c.a > 0.0 && z0.w >= 0.5 && !(step > 1 && r0 < 0.11);
+    if (gi == 0u) ar_any = 0u;
+    GroupMemoryBarrierWithGroupSync();
+    if (WaveActiveAnyTrue(need_filter) && WaveIsFirstLane()) ar_any = 1u;
+    GroupMemoryBarrierWithGroupSync();
+    if (ar_any == 0u) {
+        if (inside) dst[px] = c;
+        return;
+    }
+    if (step <= 2) {
+        const int apron = 2 * step;
+        const int tw = 8 + 2 * apron;
+        const uint total = uint(tw * tw);
+        const int2 origin = base_px - apron;
+        for (uint e = gi; e < total; e += 64u) {
+            const int tx = int(e % uint(tw)), ty = int(e / uint(tw));
+            const int2 q = origin + int2(tx, ty);
+            uint2 pr = uint2(0u, 0x7C000000u);   // rough = NaN/Inf sentinel -> invalid
+            uint pz = 0u;
+            if (all(q >= win_min) && all(q < win_max)) {
+                const float4 rq = src.Load(int3(q, 0));
+                if (rq.a > 0.0) {
+                    const uint zq_raw = zn.Load(int3(q, 0));
+                    if ((zq_raw & 0x80000000u) != 0u || unpack_zn(zq_raw).w >= 0.5) {
+                        const float rq_r = mat.Load(int3(q, 0)).g;
+                        pr = uint2(pack_h2(rq.r, rq.g), pack_h2(rq.b, rq_r));
+                        pz = zq_raw;
+                    }
+                }
+            }
+            ar_rgbr[e] = pr;
+            ar_zn[e] = pz;
+        }
+        GroupMemoryBarrierWithGroupSync();
+        if (!inside) return;
+        if (!need_filter) { dst[px] = c; return; }
+        const float3 n0 = oct_decode(z0.yz);
+        const float l0 = lum(c.rgb);
+        const float inv_z = 1.0 / max(z0.x * 0.02 * step + 1e-3, 1e-4);
+        const float l_phi = lerp(0.18, 0.55, saturate(r0 * 1.8)) * (l0 + 0.06);
+        static const float kw[3] = {3.0 / 8.0, 1.0 / 4.0, 1.0 / 16.0};
+        float3 sum = c.rgb * (kw[0] * kw[0]);
+        float wsum = kw[0] * kw[0];
+        const int centre = (int(gtid.y) + apron) * tw + int(gtid.x) + apron;
+        [unroll] for (int dy = -2; dy <= 2; ++dy)
+            [unroll] for (int dx = -2; dx <= 2; ++dx) {
+                if ((dx == 0 && dy == 0) || (abs(dx) == 2 && abs(dy) == 2)) continue;
+                const int e = centre + (dy * tw + dx) * step;
+                const uint pz = ar_zn[e];
+                if (pz == 0u) continue;
+                const float4 zq = unpack_zn(pz);
+                if (zq.w < 0.5) continue;
+                const float wn = dot(oct_decode(zq.yz), n0);
+                if (wn <= 0.80) continue;
+                const uint2 pr = ar_rgbr[e];
+                const float2 rg = unpack_h2(pr.x), br = unpack_h2(pr.y);
+                const float3 rq_rgb = float3(rg, br.x);
+                const float wr = exp2(-abs(br.y - r0) * 14.0);
+                const float wz = exp2(-abs(zq.x - z0.x) * inv_z * 1.44269504);
+                const float wl = exp2(-abs(lum(rq_rgb) - l0) / max(l_phi, 1e-3) * 1.44269504);
+                float wnn = wn * wn; wnn *= wnn; wnn *= wnn; wnn *= wnn; wnn *= wnn;
+                const float w = kw[abs(dx)] * kw[abs(dy)] * wz * wnn * wr * wl;
+                sum += rq_rgb * w;
+                wsum += w;
+            }
+        dst[px] = float4(sum / max(wsum, 1e-5), c.a);
+        return;
+    }
+    if (!need_filter) { dst[px] = c; return; }
     const float3 n0 = oct_decode(z0.yz);
     const float l0 = lum(c.rgb);
     const float inv_z = 1.0 / max(z0.x * 0.02 * step + 1e-3, 1e-4);

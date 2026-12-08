@@ -92,11 +92,13 @@ public:
     enum class Dialog { None, Host, JoinAddress, Name, ConfirmLeave };
     void open_dialog(Dialog dialog);
     void select_network(bool lan);
-    // The name comes from the player's hero (docs/save_game.md): shown, not edited here.
+    // The name comes from the player's hero (docs/save_game.md) by default, and can be edited unless locked.
     void set_name_locked(bool locked) { name_locked_ = locked; }
+    bool osk_open() const { return osk_open_; }
 
 private:
     enum class Move { None, Up, Down, Left, Right, Next, Prev };
+    enum class OskTarget { None, DialogEdit, BrowserSearch };
 
     void refresh();
     void dispatch(MultiplayerScreenActionType type, std::string value = {});
@@ -112,6 +114,16 @@ private:
     void load_prefs();
     void save_prefs() const;
     void remember_address(const std::string &address);
+
+    // On-screen controller keyboard (also accepts physical keyboard & mouse input).
+    void open_osk(OskTarget target, const std::string &title, const std::string &initial, std::size_t max_len);
+    void close_osk(bool accept);
+    void osk_append(const std::string &utf8);
+    void osk_backspace();
+    void osk_move(int dx, int dy);
+    void osk_press(int index);
+    bool process_osk_event(const SDL_Event &event);
+    void draw_osk(float scale);
 
     // Focus: every control registers itself with a row while drawing; the pad and the arrow keys
     // move between rows and along a row. Hovering with the mouse moves the focus too.
@@ -135,7 +147,7 @@ private:
     Move move_ = Move::None;
     bool scroll_to_focus_ = false;
     bool want_text_focus_ = false; // focus the dialog's text field next frame
-    bool release_text_ = false;    // pad B while typing: stop typing
+    bool release_text_ = false;    // leave active text input cleanly
     int dialog_focus_ = 0;         // focus to restore when the dialog closes
     int default_focus_ = -1;       // focus to take once this frame's layout is known
     bool nav_live_ = true;         // false while the screen draws underneath a dialog
@@ -143,7 +155,20 @@ private:
     bool dialog_fresh_ = false;    // the dialog draws for the first time
     bool lobby_focused_ = false;   // the lobby view has put the focus on its main button
     bool browser_focused_ = false; // the browser has put the focus on Quick Play
+    bool was_in_room_ = false;     // tracks browser <-> lobby transitions
+    bool activate_from_pad_ = false; // true when activate_ came from a gamepad press
     bool axis_up_ = false, axis_down_ = false, axis_left_ = false, axis_right_ = false;
+
+    // On-screen keyboard state.
+    bool osk_open_ = false;
+    OskTarget osk_target_ = OskTarget::None;
+    std::string osk_title_;
+    std::string osk_text_;
+    std::size_t osk_max_ = 63;
+    int osk_key_ = 0;
+    bool osk_upper_ = true;
+    struct OskRect { float x0, y0, x1, y1; };
+    std::vector<OskRect> osk_rects_;
 
     Dialog dialog_ = Dialog::None;
     bool lan_ = false; // network the browser shows (and Host / Quick Play use)

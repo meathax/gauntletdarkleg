@@ -148,7 +148,7 @@ public:
         const bool di_spatial = c.di_spatial > 0 && !c.di_visibility;
         rc[8] = std::min(c.di_initial, 31u) | (std::min(c.di_spatial, 15u) << 5) | (std::min(std::max(c.di_mcap, 1u), 511u) << 9) |
                 ((c.di_temporal && di_hist) ? 1u << 18 : 0u) | (c.di_discard ? 1u << 19 : 0u) | (cur << 20) | (di_spatial ? 0u : 1u << 21) | (std::min(c.di_global, 15u) << 22) |
-                (c.di_visibility ? 1u << 26 : 0u) | ((c.di_split && c.di_visibility) ? 1u << 27 : 0u);
+                (c.di_visibility ? 1u << 26 : 0u) | ((c.di_split && c.di_visibility) ? 1u << 27 : 0u) | (group_off() ? 1u << 28 : 0u);
         const bool gi_spatial = c.gi_spatial > 0;
         rc[9] = std::min(std::max(c.gi_rays, 1u), 15u) | (std::min(c.gi_spatial, 15u) << 4) | (std::min(std::max(c.gi_mcap, 1u), 511u) << 8) |
                 ((c.gi_temporal && gi_hist) ? 1u << 17 : 0u) | (gi_spatial ? 0u : 1u << 18) | (bw_ << 19);
@@ -237,6 +237,8 @@ private:
     D3D12_CPU_DESCRIPTOR_HANDLE cpu(uint32_t i) const { auto h = heap_->GetCPUDescriptorHandleForHeapStart(); h.ptr += static_cast<SIZE_T>(i) * inc_; return h; }
     uint32_t slot(uint32_t t) const { return first_ + t; }
     void mark(ID3D12GraphicsCommandList* cmd, const char* label) { if (marker_) marker_(cmd, label); }
+    // GDL_SCENE_RESTIR_GROUP=0 (test hook): every exact light traces its own shadow ray (no shared ray for clustered lights)
+    static bool group_off() { static const bool off = [] { const char* e = std::getenv("GDL_SCENE_RESTIR_GROUP"); return e && *e == '0'; }(); return off; }
     static void uav_barrier(ID3D12GraphicsCommandList* cmd) {
         D3D12_RESOURCE_BARRIER b{}; b.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV; b.UAV.pResource = nullptr;
         cmd->ResourceBarrier(1, &b);

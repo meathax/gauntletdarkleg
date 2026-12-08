@@ -286,7 +286,7 @@ struct Voice {
     double pos = 0, step = 1;  // clip frames; step = clip rate / mix rate * pitch
     size_t wait = 0;           // output frames before the voice starts
     float gain = 1;
-    bool spatial = false, has_pos = false, started = false;
+    bool spatial = false, has_pos = false, started = false, dramatic_blast = false;
     float src[3] = {0, 0, 0};
     float vel[3] = {0, 0, 0};  // units per second (moving ambience spots)
     bool moving = false;
@@ -1000,13 +1000,23 @@ struct SoundEngine::Impl {
         x *= .85f * std::min(1.f, flat / 4.f);
         gl = std::sqrt(.5f * (1.f - x));
         gr = std::sqrt(.5f * (1.f + x));
-        const float atten = 1.f / (1.f + std::max(0.f, dist - 8.f) / 25.f);
+        const float atten = v.dramatic_blast
+            ? (1.f / (1.f + std::max(0.f, dist - 18.f) / 48.f))
+            : (1.f / (1.f + std::max(0.f, dist - 8.f) / 25.f));
         const bool behind = front < 0.f;
         float cutoff = 20000.f / (1.f + dist / 45.f);  // air absorption
         if (behind) cutoff = std::min(cutoff, 20000.f - 13000.f * std::min(1.f, -front / std::max(flat, 1e-3f)));  // head shadow
         const float g = v.gain * atten * (behind ? .88f : 1.f);
         gl *= g; gr *= g;
         lp = std::min(1.f, 1.f - std::exp(-2.f * kPi * cutoff / float(mix_rate)));
+    }
+
+    static bool is_explosion_cue(const std::string &name) {
+        if (name.find("GENKILL") != std::string::npos) return false;
+        return name.find("EXPLO") != std::string::npos ||
+               name.find("BARREL_GAS") != std::string::npos ||
+               name.find("BOMB") != std::string::npos ||
+               name.find("BLAST") != std::string::npos;
     }
 
     void start(int ri, const SoundEvent &e) {
@@ -1035,7 +1045,10 @@ struct SoundEngine::Impl {
         v.step = double(kRate) / mix_rate * pitch;
         v.wait = size_t((start_delay + r.delay) * mix_rate);
         const float vol = e.has_cue && e.volume > 0 ? std::min(1.f, float(e.volume) / 255.f) : 1.f;
-        v.gain = r.gain * vol * std::pow(10.f, (rand01() - .5f) * 2.f / 20.f);  // +-1 dB
+        const bool blast = is_explosion_cue(r.name);
+        const float blast_boost = blast ? 1.8836f : 1.f;  // +5.5 dB louder, dramatic punch for barrel & combat explosions
+        v.gain = r.gain * vol * blast_boost * std::pow(10.f, (rand01() - .5f) * 2.f / 20.f);  // +-1 dB
+        v.dramatic_blast = blast;
         v.spatial = r.spatial;
         v.has_pos = e.has_pos;
         if (e.has_pos) std::copy(e.pos, e.pos + 3, v.src);

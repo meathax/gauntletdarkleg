@@ -312,6 +312,7 @@ public:
         live_.set_sink(&LiveSceneSource::capture_sink, this);
         gdl_set_pc_event_handler(&LiveSceneSource::guest_event, this);
         gdl::gpu::set_scene_source(this);
+        update_a_suppression();
         ram_pool_.resize(ram_buffers);
         for (unsigned i = 0; i < ram_buffers; ++i) ram_free_.push_back(static_cast<int>(i));
     }
@@ -347,6 +348,7 @@ public:
         internal_resolution_ = internal && *internal ? internal : scale && *scale ? scale : "match";
         auto env = [](const char* n) { const char* v = scene_getenv(n); return std::string(v ? v : ""); };
         set_hud(env("GDL_HUD_STYLE"), env("GDL_HUD_SCALE"), env("GDL_HUD_FILTER"));
+        update_a_suppression();
     }
     // ---- guest thread
     // Frames drawn by the "draw one frame and wait for the field" helper FUN_800135D8 (MBDrawFrame called from
@@ -433,7 +435,17 @@ public:
     std::string scene_request_[6];
     std::atomic<bool> scene_pending_{false};
 public:
-    void request_enabled(bool enabled) { enabled_.store(enabled, std::memory_order_release); }
+    void update_a_suppression() const {
+        const bool pairs = scene_getenv("GDL_SCENE_PAIRS") != nullptr;
+        gdl::gpu::picture::b_suppresses_a.store(
+            enabled_.load(std::memory_order_relaxed) && !failed_ && !g_force_a.load(std::memory_order_relaxed) &&
+            !pairs && scanout_fallback_ == 0,
+            std::memory_order_release);
+    }
+    void request_enabled(bool enabled) {
+        enabled_.store(enabled, std::memory_order_release);
+        update_a_suppression();
+    }
     // Any thread (menu Apply): HUD style / scale / filter; applied at the next displayed frame (the targets are
     // recreated when the style changes). Empty strings keep the default. Names of the settings accepted too.
     void request_hud(const std::string& style, const std::string& scale, const std::string& filter) {
@@ -535,6 +547,7 @@ public:
         return wide_.load(std::memory_order_relaxed) ? current_aspect_.load(std::memory_order_relaxed) : 4.0f / 3.0f;
     }
     ~LiveSceneSource() override {
+        gdl::gpu::picture::b_suppresses_a.store(false, std::memory_order_release);
         gdl::gpu::set_scene_source(nullptr);
         stop_.store(true);
         if (build_) { if (build_->thread.joinable()) build_->thread.join(); build_.reset(); g_rebuilding.store(false); }
@@ -570,7 +583,12 @@ public:
             row_.frame = time.frame_index;
             const auto t0 = Clock::now();
             row_.t0 = seconds_of(t0);
-            if (g_force_a.load(std::memory_order_relaxed)) { g_last_result.store(6u, std::memory_order_relaxed); return false; }
+            if (g_force_a.load(std::memory_order_relaxed)) {
+                gdl::gpu::picture::b_suppresses_a.store(false, std::memory_order_relaxed);
+                g_last_result.store(6u, std::memory_order_relaxed);
+                return false;
+            }
+            update_a_suppression();
             bool shown = frame(time, cmd, image);
             if (shown && last_item_) g_last_cap_vbl.store(last_item_->vbl_count, std::memory_order_relaxed);
             // No arcade scanout ever (user, 2026-11-29): whenever the scene source has nothing new (a level / screen change
@@ -599,6 +617,7 @@ public:
         } catch (const std::exception& e) {
             std::fprintf(stderr, "scene source stopped (%s); showing the Voodoo-level picture\n", e.what());
             failed_ = true;
+            gdl::gpu::picture::b_suppresses_a.store(false, std::memory_order_release);
             return false;
         }
     }
@@ -2112,6 +2131,7 @@ struct OffscreenDiagnostic {
                     for (int k = 0; k < int(pburst) && !stop.load(); ++k) {
                         for (int which = 0; which < 2; ++which) {
                             g_force_a.store(which == 0);
+                            if (which == 0) gdl::gpu::picture::b_suppresses_a.store(false, std::memory_order_release);
                             const std::string tmp = pdir + "/pair_tmp.ppm";
                             if (presenter->capture_back_buffer(tmp, 2000)) {
                                 char name[128]; std::snprintf(name, sizeof name, "/pair_%08.3f_%d_%c_r%u_v%u.ppm", stamp, k, which ? 'B' : 'A', g_last_result.load(), g_last_cap_vbl.load());
@@ -2162,7 +2182,7 @@ void start_scene_source() {
     static std::unique_ptr<OffscreenDiagnostic> offscreen = [] {
         std::unique_ptr<OffscreenDiagnostic> d;
         const char* v = scene_getenv("GDL_SCENE_OFFSCREEN");
-        if (g_live_source && v && *v) { d = std::make_unique<OffscreenDiagnostic>(); d->start(v); }
+        if (v && *v) { d = std::make_unique<OffscreenDiagnostic>(); d->start(v); }   // also with the scene source off: the stock picture (source A) on the same presenter a window uses
         return d;
     }();
 }

@@ -34,6 +34,7 @@ void machine_network_state(Machine& m,StateArchive& ar) {
             throw std::runtime_error("checkpoint CPU state is inconsistent");
         c.runtime=&m;c.quiet=&m.quiet_state;
         c.f_odd=c.mips3_float_mode?&c.fregs[1].u32l:&c.fregs[0].u32h;
+        m.game_loaded=true;
         m.cp0_materialized_cycles=c.cycles;m.pending_hotspot_cycles=0;
         m.deferred_bus_cycles=m.bus_quiet_cycles=0;m.quiet_hooks_armed=false;
         m.fault_deadline=0;m.next_host_poll=c.instructions;

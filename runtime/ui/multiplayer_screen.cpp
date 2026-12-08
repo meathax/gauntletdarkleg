@@ -11,7 +11,9 @@
 #include "pc_menu.h"
 #include "ui.h"
 
+#include <SDL3/SDL_clipboard.h>
 #include <SDL3/SDL_events.h>
+#include <SDL3/SDL_keyboard.h>
 #include <SDL3/SDL_timer.h>
 #include <imgui.h>
 #include <imgui_internal.h>
@@ -48,6 +50,57 @@ std::string trim(std::string text) {
     while (!text.empty() && std::isspace(static_cast<unsigned char>(text.front()))) text.erase(text.begin());
     while (!text.empty() && std::isspace(static_cast<unsigned char>(text.back()))) text.pop_back();
     return text;
+}
+
+std::string default_lobby_name(const std::string &player_name) {
+    const std::string base = trim(player_name);
+    return (base.empty() ? std::string("Player") : base) + "'s game";
+}
+
+void ensure_sdl_text_input(bool active) {
+    SDL_Window *win = SDL_GetKeyboardFocus();
+    if (!win) return;
+    if (active && !SDL_TextInputActive(win)) SDL_StartTextInput(win);
+}
+
+enum class OskKeyKind { Char, Shift, Space, Clear, Delete, Done };
+struct OskKey {
+    OskKeyKind kind;
+    char lower_ch;
+    char upper_ch;
+    const char *label;
+    int row;
+    int col;
+    int span;
+};
+
+const std::vector<OskKey> &osk_keys() {
+    static const std::vector<OskKey> k = [] {
+        std::vector<OskKey> v;
+        const char *row0 = "1234567890";
+        for (int c = 0; c < 10; ++c) v.push_back({OskKeyKind::Char, row0[c], row0[c], nullptr, 0, c, 1});
+        const char *row1 = "qwertyuiop";
+        for (int c = 0; c < 10; ++c)
+            v.push_back({OskKeyKind::Char, row1[c], char(row1[c] - 'a' + 'A'), nullptr, 1, c, 1});
+        const char *row2 = "asdfghjkl";
+        for (int c = 0; c < 9; ++c)
+            v.push_back({OskKeyKind::Char, row2[c], char(row2[c] - 'a' + 'A'), nullptr, 2, c, 1});
+        v.push_back({OskKeyKind::Char, '-', '-', nullptr, 2, 9, 1});
+        v.push_back({OskKeyKind::Shift, 0, 0, "a/A", 3, 0, 1});
+        const char *row3 = "zxcvbnm";
+        for (int c = 0; c < 7; ++c)
+            v.push_back({OskKeyKind::Char, row3[c], char(row3[c] - 'a' + 'A'), nullptr, 3, c + 1, 1});
+        v.push_back({OskKeyKind::Char, '.', '.', nullptr, 3, 8, 1});
+        v.push_back({OskKeyKind::Char, ':', ':', nullptr, 3, 9, 1});
+        v.push_back({OskKeyKind::Space, ' ', ' ', "Space", 4, 0, 3});
+        v.push_back({OskKeyKind::Char, '\'', '\'', nullptr, 4, 3, 1});
+        v.push_back({OskKeyKind::Char, '_', '_', nullptr, 4, 4, 1});
+        v.push_back({OskKeyKind::Clear, 0, 0, "Clear", 4, 5, 1});
+        v.push_back({OskKeyKind::Delete, 0, 0, "Delete", 4, 6, 2});
+        v.push_back({OskKeyKind::Done, 0, 0, "Done", 4, 8, 2});
+        return v;
+    }();
+    return k;
 }
 
 // The arcade's four heroes: red Warrior, blue Valkyrie, yellow Wizard, green Archer.
@@ -198,14 +251,14 @@ void MultiplayerScreen::quick_play() {
         dispatch(Action::Join, room->id);
         return;
     }
-    hosted_name_ = lan_ ? std::string{} : trim(state_.player_name) + "'s game";
+    hosted_name_ = lan_ ? std::string{} : default_lobby_name(state_.player_name);
     dispatch(lan_ ? Action::HostLan : Action::HostEos, hosted_name_);
 }
 
 void MultiplayerScreen::host() {
     if (in_room() || state_.busy) return;
     std::string name = trim(edit_text_);
-    if (name.empty()) name = trim(state_.player_name) + "'s game";
+    if (name.empty()) name = default_lobby_name(state_.player_name);
     hosted_name_ = host_lan_ ? std::string{} : name;
     lan_ = host_lan_;
     save_prefs();
@@ -234,21 +287,23 @@ void MultiplayerScreen::open_dialog(Dialog dialog) {
     dialog_fresh_ = true;
     focus_ = 0;
     last_rows_.clear();
+    const bool pad = L::gamepad_last();
     switch (dialog) {
     case Dialog::Host:
-        edit_text_ = trim(state_.player_name) + "'s game";
+        edit_text_ = default_lobby_name(state_.player_name);
         host_lan_ = lan_;
-        want_text_focus_ = false;
+        want_text_focus_ = !pad && !host_lan_;
         break;
     case Dialog::JoinAddress:
         edit_text_.clear();
-        want_text_focus_ = true;
+        want_text_focus_ = !pad;
         break;
     case Dialog::Name:
         edit_text_ = state_.player_name;
-        want_text_focus_ = true;
+        want_text_focus_ = !pad;
         break;
     default:
+        want_text_focus_ = false;
         break;
     }
 }
@@ -381,27 +436,236 @@ void MultiplayerScreen::apply_move() {
     ui::request_frames(2);
 }
 
+// ---- On-screen keyboard --------------------------------------------------------------------
+
+void MultiplayerScreen::open_osk(OskTarget target, const std::string &title, const std::string &initial, std::size_t max_len) {
+    osk_open_ = true;
+    osk_target_ = target;
+    osk_title_ = title;
+    osk_text_ = initial.substr(0, max_len);
+    osk_max_ = max_len;
+    osk_key_ = 10; // 'Q' / 'q'
+    osk_upper_ = osk_text_.empty();
+    osk_rects_.clear();
+    if (ImGui::GetCurrentContext()) ImGui::ClearActiveID();
+    ensure_sdl_text_input(true);
+    ui::request_frames(2);
+}
+
+void MultiplayerScreen::close_osk(bool accept) {
+    if (accept) {
+        if (osk_target_ == OskTarget::DialogEdit) edit_text_ = osk_text_;
+        else if (osk_target_ == OskTarget::BrowserSearch) filter_ = osk_text_;
+    }
+    osk_open_ = false;
+    osk_target_ = OskTarget::None;
+    osk_rects_.clear();
+    ui::request_frames(2);
+}
+
+void MultiplayerScreen::osk_append(const std::string &utf8) {
+    for (unsigned char c : utf8) {
+        if (c < 0x20u || c == 0x7Fu) continue;
+        if (osk_text_.size() >= osk_max_) break;
+        osk_text_.push_back(static_cast<char>(c));
+    }
+    ui::request_frames(2);
+}
+
+void MultiplayerScreen::osk_backspace() {
+    if (osk_text_.empty()) return;
+    while (!osk_text_.empty() && (static_cast<unsigned char>(osk_text_.back()) & 0xC0u) == 0x80u)
+        osk_text_.pop_back();
+    if (!osk_text_.empty()) osk_text_.pop_back();
+    ui::request_frames(2);
+}
+
+void MultiplayerScreen::osk_move(int dx, int dy) {
+    const auto &keys = osk_keys();
+    if (keys.empty()) return;
+    osk_key_ = std::clamp(osk_key_, 0, int(keys.size()) - 1);
+    const OskKey &cur = keys[size_t(osk_key_)];
+    int best = osk_key_;
+    if (dx) {
+        std::vector<int> row;
+        for (int i = 0; i < int(keys.size()); ++i)
+            if (keys[size_t(i)].row == cur.row) row.push_back(i);
+        const auto at = std::find(row.begin(), row.end(), osk_key_) - row.begin();
+        best = row[size_t((at + dx + int(row.size())) % int(row.size()))];
+    } else if (dy) {
+        const int rows = 5, target = (cur.row + dy + rows) % rows;
+        const float mid = float(cur.col) + float(cur.span) * 0.5f;
+        float gap = FLT_MAX;
+        for (int i = 0; i < int(keys.size()); ++i) {
+            const OskKey &k = keys[size_t(i)];
+            if (k.row != target) continue;
+            const float d = mid < float(k.col) ? float(k.col) - mid : mid > float(k.col + k.span) ? mid - float(k.col + k.span) : 0.0f;
+            if (d < gap) { gap = d; best = i; }
+        }
+    }
+    osk_key_ = best;
+    ui::request_frames(2);
+}
+
+void MultiplayerScreen::osk_press(int index) {
+    const auto &keys = osk_keys();
+    if (index < 0 || index >= int(keys.size())) return;
+    osk_key_ = index;
+    const OskKey &k = keys[size_t(index)];
+    switch (k.kind) {
+    case OskKeyKind::Char:
+        if (osk_text_.size() < osk_max_) {
+            osk_text_.push_back(osk_upper_ ? k.upper_ch : k.lower_ch);
+            if (osk_upper_ && k.upper_ch >= 'A' && k.upper_ch <= 'Z' && osk_text_.size() == 1)
+                osk_upper_ = false; // auto-lowercase after initial capital
+        }
+        break;
+    case OskKeyKind::Shift:
+        osk_upper_ = !osk_upper_;
+        break;
+    case OskKeyKind::Space:
+        if (osk_text_.size() < osk_max_) osk_text_.push_back(' ');
+        break;
+    case OskKeyKind::Clear:
+        osk_text_.clear();
+        osk_upper_ = true;
+        break;
+    case OskKeyKind::Delete:
+        osk_backspace();
+        break;
+    case OskKeyKind::Done:
+        close_osk(true);
+        break;
+    }
+    ui::request_frames(2);
+}
+
+bool MultiplayerScreen::process_osk_event(const SDL_Event &event) {
+    switch (event.type) {
+    case SDL_EVENT_TEXT_INPUT:
+        if (event.text.text) osk_append(event.text.text);
+        return true;
+    case SDL_EVENT_KEY_DOWN: {
+        const auto key = event.key.scancode;
+        const bool ctrl = (event.key.mod & SDL_KMOD_CTRL) != 0;
+        if (ctrl && key == SDL_SCANCODE_V) {
+            if (char *clip = SDL_GetClipboardText()) {
+                osk_append(clip);
+                SDL_free(clip);
+            }
+            return true;
+        }
+        if (key == SDL_SCANCODE_BACKSPACE) { osk_backspace(); return true; }
+        if (key == SDL_SCANCODE_LEFT) { osk_move(-1, 0); return true; }
+        if (key == SDL_SCANCODE_RIGHT) { osk_move(1, 0); return true; }
+        if (key == SDL_SCANCODE_UP) { osk_move(0, -1); return true; }
+        if (key == SDL_SCANCODE_DOWN) { osk_move(0, 1); return true; }
+        if (!event.key.repeat && (key == SDL_SCANCODE_RETURN || key == SDL_SCANCODE_KP_ENTER)) {
+            close_osk(true);
+            return true;
+        }
+        if (!event.key.repeat && key == SDL_SCANCODE_ESCAPE) {
+            close_osk(false);
+            return true;
+        }
+        return true;
+    }
+    case SDL_EVENT_GAMEPAD_BUTTON_DOWN: {
+        show_focus_ = true;
+        switch (static_cast<SDL_GamepadButton>(event.gbutton.button)) {
+        case SDL_GAMEPAD_BUTTON_DPAD_LEFT: osk_move(-1, 0); break;
+        case SDL_GAMEPAD_BUTTON_DPAD_RIGHT: osk_move(1, 0); break;
+        case SDL_GAMEPAD_BUTTON_DPAD_UP: osk_move(0, -1); break;
+        case SDL_GAMEPAD_BUTTON_DPAD_DOWN: osk_move(0, 1); break;
+        case SDL_GAMEPAD_BUTTON_SOUTH: osk_press(osk_key_); break;
+        case SDL_GAMEPAD_BUTTON_EAST: close_osk(false); break;
+        case SDL_GAMEPAD_BUTTON_WEST: osk_backspace(); break;
+        case SDL_GAMEPAD_BUTTON_NORTH:
+            if (osk_text_.size() < osk_max_) { osk_text_.push_back(' '); ui::request_frames(2); }
+            break;
+        case SDL_GAMEPAD_BUTTON_LEFT_SHOULDER:
+        case SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER:
+            osk_upper_ = !osk_upper_;
+            ui::request_frames(2);
+            break;
+        case SDL_GAMEPAD_BUTTON_START: close_osk(true); break;
+        default: break;
+        }
+        return true;
+    }
+    case SDL_EVENT_GAMEPAD_AXIS_MOTION: {
+        const int v = event.gaxis.value;
+        auto edge = [&](bool now, bool &was, int dx, int dy) { if (now && !was) osk_move(dx, dy); was = now; };
+        if (event.gaxis.axis == SDL_GAMEPAD_AXIS_LEFTY) {
+            edge(v < -16000, axis_up_, 0, -1);
+            edge(v > 16000, axis_down_, 0, 1);
+        } else if (event.gaxis.axis == SDL_GAMEPAD_AXIS_LEFTX) {
+            edge(v < -16000, axis_left_, -1, 0);
+            edge(v > 16000, axis_right_, 1, 0);
+        }
+        return true;
+    }
+    case SDL_EVENT_MOUSE_MOTION: {
+        const float x = event.motion.x, y = event.motion.y;
+        for (std::size_t i = 0; i < osk_rects_.size(); ++i) {
+            const auto &r = osk_rects_[i];
+            if (x >= r.x0 && x <= r.x1 && y >= r.y0 && y <= r.y1) { osk_key_ = int(i); break; }
+        }
+        return true;
+    }
+    case SDL_EVENT_MOUSE_BUTTON_DOWN: {
+        if (event.button.button == SDL_BUTTON_RIGHT) { close_osk(false); return true; }
+        if (event.button.button != SDL_BUTTON_LEFT) return true;
+        const float x = event.button.x, y = event.button.y;
+        for (std::size_t i = 0; i < osk_rects_.size(); ++i) {
+            const auto &r = osk_rects_[i];
+            if (x >= r.x0 && x <= r.x1 && y >= r.y0 && y <= r.y1) { osk_press(int(i)); return true; }
+        }
+        return true;
+    }
+    case SDL_EVENT_KEY_UP:
+    case SDL_EVENT_TEXT_EDITING:
+    case SDL_EVENT_GAMEPAD_BUTTON_UP:
+    case SDL_EVENT_MOUSE_BUTTON_UP:
+    case SDL_EVENT_MOUSE_WHEEL:
+        return true;
+    default:
+        return false;
+    }
+}
+
 // ---- Input ---------------------------------------------------------------------------------
 
 bool MultiplayerScreen::process_event(const SDL_Event &event) {
+    if (osk_open_) return process_osk_event(event);
     const bool typing = ImGui::GetCurrentContext() && ImGui::GetIO().WantTextInput;
     auto back = [&] {
         if (dialog_ != Dialog::None) { dialog_ = Dialog::None; focus_ = dialog_focus_; last_rows_.clear(); }
-        else if (in_room()) request_leave();
+        else if (in_room()) {
+            if (state_.in_game) done_ = true;
+            else request_leave();
+        }
         else close();
     };
     if (event.type == SDL_EVENT_KEY_DOWN) {
         const auto key = event.key.scancode;
+        const bool shift = (event.key.mod & SDL_KMOD_SHIFT) != 0;
         if (typing) {
-            // Enter in a dialog's field confirms the dialog; everything else types.
-            if ((key == SDL_SCANCODE_RETURN || key == SDL_SCANCODE_KP_ENTER) && dialog_ != Dialog::None &&
-                dialog_ != Dialog::ConfirmLeave) {
-                activate_ = -2; // confirm the dialog
-                return false;
+            // Enter confirms the dialog; Up/Down/Tab/Esc cleanly leave the text field; everything else types.
+            if (key == SDL_SCANCODE_RETURN || key == SDL_SCANCODE_KP_ENTER) {
+                release_text_ = true;
+                if (dialog_ != Dialog::None && dialog_ != Dialog::ConfirmLeave) activate_ = -2;
+                return true;
             }
+            if (key == SDL_SCANCODE_ESCAPE) {
+                if (!event.key.repeat) release_text_ = true;
+                return true;
+            }
+            if (key == SDL_SCANCODE_UP) { release_text_ = true; move_ = Move::Up; show_focus_ = true; return true; }
+            if (key == SDL_SCANCODE_DOWN) { release_text_ = true; move_ = Move::Down; show_focus_ = true; return true; }
+            if (key == SDL_SCANCODE_TAB) { release_text_ = true; move_ = shift ? Move::Prev : Move::Next; show_focus_ = true; return true; }
             return false;
         }
-        const bool shift = (event.key.mod & SDL_KMOD_SHIFT) != 0;
         if (key != SDL_SCANCODE_ESCAPE && key != SDL_SCANCODE_F5) show_focus_ = true;
         switch (key) {
         case SDL_SCANCODE_ESCAPE: if (!event.key.repeat) back(); return true;
@@ -413,7 +677,7 @@ bool MultiplayerScreen::process_event(const SDL_Event &event) {
         case SDL_SCANCODE_RETURN:
         case SDL_SCANCODE_KP_ENTER:
         case SDL_SCANCODE_SPACE:
-            if (!event.key.repeat) activate_ = focus_;
+            if (!event.key.repeat) { activate_ = focus_; activate_from_pad_ = false; }
             return true;
         case SDL_SCANCODE_F5:
             if (dialog_ == Dialog::None) search();
@@ -425,10 +689,22 @@ bool MultiplayerScreen::process_event(const SDL_Event &event) {
         refresh();
         show_focus_ = true;
         if (typing) {
-            if (event.gbutton.button == SDL_GAMEPAD_BUTTON_EAST) release_text_ = true;
-            if (event.gbutton.button == SDL_GAMEPAD_BUTTON_SOUTH || event.gbutton.button == SDL_GAMEPAD_BUTTON_START) {
+            switch (static_cast<SDL_GamepadButton>(event.gbutton.button)) {
+            case SDL_GAMEPAD_BUTTON_DPAD_UP: release_text_ = true; move_ = Move::Up; break;
+            case SDL_GAMEPAD_BUTTON_DPAD_DOWN: release_text_ = true; move_ = Move::Down; break;
+            case SDL_GAMEPAD_BUTTON_DPAD_LEFT: release_text_ = true; move_ = Move::Left; break;
+            case SDL_GAMEPAD_BUTTON_DPAD_RIGHT: release_text_ = true; move_ = Move::Right; break;
+            case SDL_GAMEPAD_BUTTON_EAST: release_text_ = true; break;
+            case SDL_GAMEPAD_BUTTON_SOUTH:
+                release_text_ = true;
+                activate_ = focus_;
+                activate_from_pad_ = true;
+                break;
+            case SDL_GAMEPAD_BUTTON_START:
                 release_text_ = true;
                 if (dialog_ != Dialog::None) activate_ = -2;
+                break;
+            default: break;
             }
             return true;
         }
@@ -437,7 +713,7 @@ bool MultiplayerScreen::process_event(const SDL_Event &event) {
         case SDL_GAMEPAD_BUTTON_DPAD_DOWN: move_ = Move::Down; break;
         case SDL_GAMEPAD_BUTTON_DPAD_LEFT: move_ = Move::Left; break;
         case SDL_GAMEPAD_BUTTON_DPAD_RIGHT: move_ = Move::Right; break;
-        case SDL_GAMEPAD_BUTTON_SOUTH: activate_ = focus_; break;
+        case SDL_GAMEPAD_BUTTON_SOUTH: activate_ = focus_; activate_from_pad_ = true; break;
         case SDL_GAMEPAD_BUTTON_EAST: back(); break;
         case SDL_GAMEPAD_BUTTON_LEFT_SHOULDER:
             if (dialog_ == Dialog::None) select_network(false);
@@ -502,9 +778,17 @@ void MultiplayerScreen::draw(float ui_scale) {
         !ImGui::IsAnyItemActive() && SDL_GetTicks() - last_search_ms_ >= 10000)
         search();
 
+    if (in_room() != was_in_room_) {
+        was_in_room_ = in_room();
+        last_rows_.clear();
+        lobby_focused_ = false;
+        browser_focused_ = false;
+        if (osk_open_) close_osk(false);
+    }
+
     if (ImGui::GetIO().MouseDelta.x != 0 || ImGui::GetIO().MouseDelta.y != 0) show_focus_ = false;
     // Focus moves use the layout drawn last frame; the controls register again as they draw.
-    apply_move();
+    if (!osk_open_) apply_move();
     rows_.clear();
 
     L::begin("multiplayer", display);
@@ -517,30 +801,38 @@ void MultiplayerScreen::draw(float ui_scale) {
                  ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoSavedSettings |
                      ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse | ImGuiWindowFlags_NoNav |
                      ImGuiWindowFlags_NoBringToFrontOnFocus);
-    // With a dialog open the screen underneath draws but takes no focus.
+    // With a dialog or OSK open the screen underneath draws but takes no focus.
     const Dialog drawn_dialog = dialog_;
     const bool modal = dialog_ != Dialog::None;
-    if (modal) ImGui::BeginDisabled();
+    const bool suppress_under = modal || osk_open_;
+    if (suppress_under) ImGui::BeginDisabled();
     std::vector<int> saved_rows;
-    if (modal) { saved_rows.swap(rows_); nav_live_ = false; }
+    if (suppress_under) { saved_rows.swap(rows_); nav_live_ = false; }
     if (in_room()) draw_lobby(scale);
     else draw_browser(scale);
-    if (modal) { rows_.swap(saved_rows); ImGui::EndDisabled(); nav_live_ = true; }
+    if (suppress_under) { rows_.swap(saved_rows); ImGui::EndDisabled(); nav_live_ = true; }
     ImGui::End();
     ImGui::PopStyleVar();
 
-    if (modal) draw_dialog(scale);
+    if (modal) {
+        if (osk_open_) { ImGui::BeginDisabled(); nav_live_ = false; }
+        draw_dialog(scale);
+        if (osk_open_) { ImGui::EndDisabled(); nav_live_ = true; }
+    }
+    if (osk_open_) draw_osk(scale);
+    if (ImGui::GetIO().WantTextInput || osk_open_) ensure_sdl_text_input(true);
 
     // When a dialog opened or closed this frame the controls registered belong to two layouts:
     // drop them and let the next frame register the screen now shown.
     if (dialog_ != drawn_dialog) last_rows_.clear();
-    else {
+    else if (!osk_open_) {
         last_rows_ = rows_;
         if (!last_rows_.empty()) focus_ = std::clamp(focus_, 0, int(last_rows_.size()) - 1);
         if (default_focus_ >= 0 && default_focus_ < int(last_rows_.size())) focus_ = default_focus_;
         default_focus_ = -1;
     }
     activate_ = -1;
+    activate_from_pad_ = false;
     scroll_to_focus_ = false;
     L::end();
 }
@@ -616,11 +908,15 @@ void MultiplayerScreen::draw_browser(float scale) {
         const float lw = text_width("Playing as", ui::Font::Regular, ui::size::kDetail);
         const float w = lw + nw + ui::px(name_locked_ ? 40 : 62);
         const ImRect chip(ImVec2(body.Max.x - w, y), ImVec2(body.Max.x, y + bar_h));
-        ImGui::SetCursorScreenPos(chip.Min);
-        const int id = nav(1);
-        const bool pressed = ImGui::InvisibleButton("##name-chip", chip.GetSize());
-        track_hover(id);
-        const bool hot = ImGui::IsItemHovered() || (focused(id) && show);
+        int id = -1;
+        bool pressed = false;
+        if (!name_locked_) {
+            ImGui::SetCursorScreenPos(chip.Min);
+            id = nav(1);
+            pressed = ImGui::InvisibleButton("##name-chip", chip.GetSize());
+            track_hover(id);
+        }
+        const bool hot = !name_locked_ && (ImGui::IsItemHovered() || (focused(id) && show));
         list->AddRectFilled(chip.Min, chip.Max, hot ? IM_COL32(48, 34, 28, 235) : IM_COL32(12, 9, 10, 210), bar_h * 0.5f);
         list->AddRect(chip.Min, chip.Max, ui::fade(hot ? c.accent : c.separator, 0.9f), bar_h * 0.5f, std::max(1.0f, ui::px(1)));
         const float ty = chip.Min.y + std::round((bar_h - ui::px(16)) * 0.5f);
@@ -632,9 +928,9 @@ void MultiplayerScreen::draw_browser(float scale) {
             list->AddLine(q + ImVec2(-s, s), q + ImVec2(s * 0.8f, -s * 0.8f), hot ? c.accent : c.secondary, std::max(1.0f, ui::px(1.6f)));
             list->AddTriangleFilled(q + ImVec2(-s, s), q + ImVec2(-s * 0.55f, s * 0.2f), q + ImVec2(-s * 0.2f, s * 0.55f), hot ? c.accent : c.secondary);
         }
-        if (focused(id) && show) ring(list, chip, bar_h * 0.5f);
+        if (!name_locked_ && focused(id) && show) ring(list, chip, bar_h * 0.5f);
         L::item("body", "player-name", chip);
-        if ((pressed || activated(id)) && !name_locked_) open_dialog(Dialog::Name);
+        if (!name_locked_ && (pressed || activated(id))) open_dialog(Dialog::Name);
         y += bar_h + ui::px(18);
     }
 
@@ -714,13 +1010,51 @@ void MultiplayerScreen::draw_browser(float scale) {
         list->AddRect(badge.Min, badge.Max, ui::fade(c.accent, 0.45f), badge.GetHeight() * 0.5f);
         text_at(list, badge.Min + ImVec2(ui::px(8), ui::px(3)), count, ui::Font::Semibold, ui::size::kDetail, c.accent);
 
-        // From the right: refresh, hide full, search.
+        // Toolbar on the right: compute positions right-to-left, then register & draw left-to-right
+        // so D-pad / arrow navigation matches visual order (Search -> Hide full -> Refresh).
         const float rh = 36, refresh_w = 36;
-        float right = body.Max.x;
-        ImGui::SetCursorScreenPos(ImVec2(right - ui::px(refresh_w), y));
-        int id;
+        const char *full_label = "Hide full";
+        const float full_w = text_width(full_label, ui::Font::Semibold, ui::size::kBody) + ui::px(46);
+        const ImRect rr(ImVec2(body.Max.x - ui::px(refresh_w), y), ImVec2(body.Max.x, y + ui::px(rh)));
+        const ImRect tr(ImVec2(rr.Min.x - ui::px(10) - full_w, y), ImVec2(rr.Min.x - ui::px(10), y + ui::px(rh)));
+        const float search_right = tr.Min.x - ui::px(10);
+        const float search_w = std::max(120.0f, std::min(300.0f, (search_right - body.Min.x) / scale - he.x / scale - cw / scale - 40.0f));
+        const ImRect sr(ImVec2(search_right - ui::px(search_w), y), ImVec2(search_right, y + ui::px(rh)));
         {
-            const ImRect rr(ImVec2(right - ui::px(refresh_w), y), ImVec2(right, y + ui::px(rh)));
+            ImGui::SetCursorScreenPos(sr.Min);
+            const int id = nav(3);
+            std::array<char, 96> buffer{};
+            std::snprintf(buffer.data(), buffer.size(), "%s", filter_.c_str());
+            const ImGuiID field = ImGui::GetCurrentWindow()->GetID("##lobby-search");
+            if (activated(id)) {
+                if (activate_from_pad_) open_osk(OskTarget::BrowserSearch, "Search lobbies", filter_, 95);
+                else { ImGui::SetKeyboardFocusHere(); ensure_sdl_text_input(true); }
+            }
+            if (release_text_ && ImGui::GetActiveID() == field) { ImGui::ClearActiveID(); release_text_ = false; }
+            if (ui::search_box("##lobby-search", buffer.data(), buffer.size(), "Search", search_w)) filter_ = buffer.data();
+            if (ImGui::IsMouseHoveringRect(sr.Min, sr.Max) && (ImGui::GetIO().MouseDelta.x != 0 || ImGui::GetIO().MouseDelta.y != 0)) focus_ = id;
+            if (focused(id) && show && ImGui::GetActiveID() != field) ring(list, sr, ui::px(10));
+            L::item("body", "lobby-search", sr);
+        }
+        {
+            ImGui::SetCursorScreenPos(tr.Min);
+            const int id = nav(3);
+            const bool pressed = ImGui::InvisibleButton("##full", tr.GetSize());
+            track_hover(id);
+            const bool hot = ImGui::IsItemHovered() || (focused(id) && show);
+            list->AddRectFilled(tr.Min, tr.Max, hot ? IM_COL32(48, 34, 28, 235) : IM_COL32(12, 9, 10, 210), tr.GetHeight() * 0.5f);
+            list->AddRect(tr.Min, tr.Max, ui::fade(hide_full_ || hot ? c.accent : c.separator, 0.9f), tr.GetHeight() * 0.5f, std::max(1.0f, ui::px(1)));
+            // A check box: a gem when on.
+            const ImVec2 bc(tr.Min.x + ui::px(18), tr.GetCenter().y);
+            list->AddRect(bc - ImVec2(ui::px(6), ui::px(6)), bc + ImVec2(ui::px(6), ui::px(6)), hide_full_ ? c.accent : c.tertiary, ui::px(2), std::max(1.0f, ui::px(1.3f)));
+            if (hide_full_) theme::gem(list, bc, ui::px(4.5f), c.accent);
+            text_at(list, ImVec2(tr.Min.x + ui::px(32), tr.Min.y + std::round((tr.GetHeight() - ui::px(15)) * 0.5f)), full_label, ui::Font::Semibold, ui::size::kBody,
+                    hide_full_ ? c.text : c.secondary);
+            if (focused(id) && show) ring(list, tr, tr.GetHeight() * 0.5f);
+            L::item("body", "filter:full", tr);
+            if (pressed || activated(id)) hide_full_ = !hide_full_;
+        }
+        {
             ImGui::SetCursorScreenPos(rr.Min);
             const int rid = nav(3);
             const bool pressed = ImGui::InvisibleButton("##refresh", rr.GetSize());
@@ -739,44 +1073,6 @@ void MultiplayerScreen::draw_browser(float scale) {
             if (focused(rid) && show) ring(list, rr, rr.GetHeight() * 0.5f);
             L::item("body", "button:Refresh", rr);
             if ((pressed || activated(rid)) && idle) search();
-            right = rr.Min.x - ui::px(10);
-        }
-        {
-            const char *label = "Hide full";
-            const float tw = text_width(label, ui::Font::Semibold, ui::size::kBody) + ui::px(46);
-            const ImRect tr(ImVec2(right - tw, y), ImVec2(right, y + ui::px(rh)));
-            ImGui::SetCursorScreenPos(tr.Min);
-            id = nav(3);
-            const bool pressed = ImGui::InvisibleButton("##full", tr.GetSize());
-            track_hover(id);
-            const bool hot = ImGui::IsItemHovered() || (focused(id) && show);
-            list->AddRectFilled(tr.Min, tr.Max, hot ? IM_COL32(48, 34, 28, 235) : IM_COL32(12, 9, 10, 210), tr.GetHeight() * 0.5f);
-            list->AddRect(tr.Min, tr.Max, ui::fade(hide_full_ || hot ? c.accent : c.separator, 0.9f), tr.GetHeight() * 0.5f, std::max(1.0f, ui::px(1)));
-            // A check box: a gem when on.
-            const ImVec2 bc(tr.Min.x + ui::px(18), tr.GetCenter().y);
-            list->AddRect(bc - ImVec2(ui::px(6), ui::px(6)), bc + ImVec2(ui::px(6), ui::px(6)), hide_full_ ? c.accent : c.tertiary, ui::px(2), std::max(1.0f, ui::px(1.3f)));
-            if (hide_full_) theme::gem(list, bc, ui::px(4.5f), c.accent);
-            text_at(list, ImVec2(tr.Min.x + ui::px(32), tr.Min.y + std::round((tr.GetHeight() - ui::px(15)) * 0.5f)), label, ui::Font::Semibold, ui::size::kBody,
-                    hide_full_ ? c.text : c.secondary);
-            if (focused(id) && show) ring(list, tr, tr.GetHeight() * 0.5f);
-            L::item("body", "filter:full", tr);
-            if (pressed || activated(id)) hide_full_ = !hide_full_;
-            right = tr.Min.x - ui::px(10);
-        }
-        {
-            const float search_w = std::min(300.0f, (right - body.Min.x) / scale - he.x / scale - cw / scale - 40.0f);
-            const ImRect sr(ImVec2(right - ui::px(search_w), y), ImVec2(right, y + ui::px(rh)));
-            ImGui::SetCursorScreenPos(sr.Min);
-            id = nav(3);
-            std::array<char, 96> buffer{};
-            std::snprintf(buffer.data(), buffer.size(), "%s", filter_.c_str());
-            const ImGuiID field = ImGui::GetCurrentWindow()->GetID("##lobby-search");
-            if (activated(id)) ImGui::SetKeyboardFocusHere();
-            if (release_text_ && ImGui::GetActiveID() == field) { ImGui::ClearActiveID(); release_text_ = false; }
-            if (ui::search_box("##lobby-search", buffer.data(), buffer.size(), "Search", search_w)) filter_ = buffer.data();
-            if (ImGui::IsMouseHoveringRect(sr.Min, sr.Max) && ImGui::GetIO().MouseDelta.x != 0) focus_ = id;
-            if (focused(id) && show && ImGui::GetActiveID() != field) ring(list, sr, ui::px(10));
-            L::item("body", "lobby-search", sr);
         }
         y += ui::px(48);
     }
@@ -932,9 +1228,9 @@ void MultiplayerScreen::draw_lobby(float scale) {
     const float hcx = std::round(header.GetCenter().x);
     const ImVec2 he = L::heading(list, "header", "title", hcx, header.Min.y, room_name.c_str(), std::round(36 * scale), header.GetWidth() * 0.6f);
     {
-        std::string where = lan_room ? "Local network" : "Online  \xC2\xB7  Public";
+        std::string where = lan_room ? "Local network  \xC2\xB7  Drop-in / drop-out" : "Online  \xC2\xB7  Public  \xC2\xB7  Drop-in / drop-out";
         if (lan_room && state_.hosting && !state_.local_address.empty()) where += "  \xC2\xB7  " + state_.local_address;
-        if (state_.in_game) where += "  \xC2\xB7  Game in progress, players can drop in";
+        if (state_.in_game) where += "  \xC2\xB7  Game in progress";
         const std::string status = state_.status.empty() ? where : where + "  \xC2\xB7  " + state_.status;
         const float sw = text_width(status, ui::Font::Regular, ui::size::kBody) + (state_.busy ? ui::px(20) : 0);
         const float sy = header.Min.y + he.y + ui::px(6);
@@ -1075,43 +1371,20 @@ void MultiplayerScreen::draw_lobby(float scale) {
     }
     (void)y;
 
-    // Footer: Start game (host) or waiting, Leave.
+    // Footer: Leave (left) and Start game / Back to game (right).
+    // Compute positions right-to-left, then register & draw left-to-right so D-pad / arrow
+    // navigation matches visual order (Close/Leave <- -> Back to game/Start game).
     const float bh = 44;
     const float button_y = footer.Min.y + std::round((footer.GetHeight() - ui::px(bh)) * 0.5f);
-    float right = footer.Max.x;
-    int primary_id = -1;
-    if (state_.in_game) {
-        const float w = 190;
-        right -= ui::px(w);
-        ImGui::SetCursorScreenPos(ImVec2(right, button_y));
-        primary_id = nav(6);
-        const bool pressed = ui::button("Back to game", ui::Kind::Primary, w, true, bh);
-        track_hover(primary_id);
-        const ImRect r(ImGui::GetItemRectMin(), ImGui::GetItemRectMax());
-        if (focused(primary_id) && show) ring(list, r, r.GetHeight() * 0.5f);
-        L::item("footer", "button:Back to game", r);
-        if (pressed || activated(primary_id)) { done_ = true; }
-    } else if (state_.hosting) {
-        const float w = 210;
-        right -= ui::px(w);
-        ImGui::SetCursorScreenPos(ImVec2(right, button_y));
-        primary_id = nav(6);
-        const std::string label = "Start game  (" + std::to_string(filled) + "/" + std::to_string(kSlots) + ")##start";
-        const bool pressed = ui::button(label.c_str(), ui::Kind::Primary, w, can_launch() && !state_.busy, bh);
-        track_hover(primary_id);
-        const ImRect r(ImGui::GetItemRectMin(), ImGui::GetItemRectMax());
-        if (focused(primary_id) && show) ring(list, r, r.GetHeight() * 0.5f);
-        L::item("footer", "button:Start game", r);
-        if ((pressed || activated(primary_id)) && can_launch() && !state_.busy) dispatch(Action::Launch);
-    } else {
-        const std::string waiting = "Waiting for the host to start";
-        const float ww = text_width(waiting, ui::Font::Semibold, ui::size::kBody);
-        right -= ww + ui::px(40);
-        ui::spinner(ImVec2(right + ui::px(10), footer.GetCenter().y), ui::px(7), c.accent);
-        text_at(list, ImVec2(right + ui::px(26), footer.GetCenter().y - ui::px(9)), waiting, ui::Font::Semibold, ui::size::kBody, c.accent);
-    }
-    right -= ui::px(12) + ui::px(150);
-    ImGui::SetCursorScreenPos(ImVec2(right, button_y));
+    const bool has_back = state_.in_game;
+    const bool has_start = !state_.in_game && state_.hosting;
+    const float primary_w = has_back ? 190.0f : has_start ? 210.0f : 0.0f;
+    const std::string waiting = "Waiting for the host to start";
+    const float waiting_w = (!has_back && !has_start) ? text_width(waiting, ui::Font::Semibold, ui::size::kBody) + ui::px(40) : 0.0f;
+    const float primary_x = footer.Max.x - (primary_w > 0.0f ? ui::px(primary_w) : waiting_w);
+    const float leave_x = primary_x - ui::px(12) - ui::px(150);
+
+    ImGui::SetCursorScreenPos(ImVec2(leave_x, button_y));
     const int leave_id = nav(6);
     const bool leave = ui::button(state_.hosting ? "Close lobby##leave" : "Leave lobby##leave", ui::Kind::Secondary, 150, true, bh);
     track_hover(leave_id);
@@ -1119,19 +1392,45 @@ void MultiplayerScreen::draw_lobby(float scale) {
     if (focused(leave_id) && show) ring(list, lr, lr.GetHeight() * 0.5f);
     L::item("footer", "button:Leave", lr);
     if (leave || activated(leave_id)) request_leave();
+
+    int primary_id = -1;
+    if (has_back) {
+        ImGui::SetCursorScreenPos(ImVec2(primary_x, button_y));
+        primary_id = nav(6);
+        const bool pressed = ui::button("Back to game", ui::Kind::Primary, primary_w, true, bh);
+        track_hover(primary_id);
+        const ImRect r(ImGui::GetItemRectMin(), ImGui::GetItemRectMax());
+        if (focused(primary_id) && show) ring(list, r, r.GetHeight() * 0.5f);
+        L::item("footer", "button:Back to game", r);
+        if (pressed || activated(primary_id)) { done_ = true; }
+    } else if (has_start) {
+        ImGui::SetCursorScreenPos(ImVec2(primary_x, button_y));
+        primary_id = nav(6);
+        const std::string label = "Start game  (" + std::to_string(filled) + "/" + std::to_string(kSlots) + ")##start";
+        const bool pressed = ui::button(label.c_str(), ui::Kind::Primary, primary_w, can_launch() && !state_.busy, bh);
+        track_hover(primary_id);
+        const ImRect r(ImGui::GetItemRectMin(), ImGui::GetItemRectMax());
+        if (focused(primary_id) && show) ring(list, r, r.GetHeight() * 0.5f);
+        L::item("footer", "button:Start game", r);
+        if ((pressed || activated(primary_id)) && can_launch() && !state_.busy) dispatch(Action::Launch);
+    } else {
+        ui::spinner(ImVec2(primary_x + ui::px(10), footer.GetCenter().y), ui::px(7), c.accent);
+        text_at(list, ImVec2(primary_x + ui::px(26), footer.GetCenter().y - ui::px(9)), waiting, ui::Font::Semibold, ui::size::kBody, c.accent);
+    }
     // Default focus on the main action when the lobby first opens.
-    if (!lobby_focused_ && primary_id >= 0) { default_focus_ = primary_id; lobby_focused_ = true; }
+    if (!lobby_focused_) { default_focus_ = primary_id >= 0 ? primary_id : leave_id; lobby_focused_ = true; }
 
     L::Device device = L::current_device();
     L::forced_device(device);
     std::vector<L::Prompt> prompts = {{theme::Prompt::Confirm, -1, "Enter", nullptr, "Select"}};
     if (can_launch()) prompts.push_back({theme::Prompt::Start, -1, "", nullptr, "Start game"});
-    prompts.push_back({theme::Prompt::Back, -1, "Esc", nullptr, state_.hosting ? "Close lobby" : "Leave"});
+    prompts.push_back({theme::Prompt::Back, -1, "Esc", nullptr,
+                       state_.in_game ? "Back to game" : state_.hosting ? "Close lobby" : "Leave"});
     if (device == L::Device::Keyboard)
         prompts.erase(std::remove_if(prompts.begin(), prompts.end(), [](const L::Prompt &p) { return p.key && !*p.key; }), prompts.end());
     const float ph = ui::px(24);
     L::prompts(list, ImVec2(footer.Min.x, footer.Min.y + std::round((footer.GetHeight() - ph) * 0.5f)), ph,
-               std::max(0.0f, right - footer.Min.x - ui::px(12)), prompts, device);
+               std::max(0.0f, leave_x - footer.Min.x - ui::px(12)), prompts, device);
 }
 
 void MultiplayerScreen::draw_dialog(float scale) {
@@ -1159,7 +1458,7 @@ void MultiplayerScreen::draw_dialog(float scale) {
     const ImVec2 pos(std::round((display.x - w) * 0.5f), std::round((display.y - h) * 0.5f));
     ImGui::SetNextWindowPos(pos);
     ImGui::SetNextWindowSize(ImVec2(w, h));
-    ImGui::SetNextWindowFocus();
+    if (!osk_open_) ImGui::SetNextWindowFocus();
     ImGui::Begin("##mp_dialog", nullptr,
                  ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoSavedSettings |
                      ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoNav);
@@ -1172,17 +1471,47 @@ void MultiplayerScreen::draw_dialog(float scale) {
     const float inner_w = (w - pad * 2) / ui::scale();
 
     auto close_dialog = [&] { dialog_ = Dialog::None; focus_ = dialog_focus_; };
-    auto field = [&](const char *id_text, const char *hint, int row, std::size_t max) {
+    auto field = [&](const char *id_text, const char *hint, const char *osk_title, int row, std::size_t max) {
+        const float osk_btn_w = 56.0f;
+        const float gap_w = 8.0f;
+        const float field_w = std::max(120.0f, inner_w - osk_btn_w - gap_w);
         const int id = nav(row);
         std::array<char, 128> buffer{};
         std::snprintf(buffer.data(), std::min(buffer.size(), max + 1), "%s", edit_text_.c_str());
         const ImGuiID gid = ImGui::GetCurrentWindow()->GetID(id_text);
-        if (want_text_focus_ || activated(id)) { ImGui::SetKeyboardFocusHere(); want_text_focus_ = false; focus_ = id; }
+        if (want_text_focus_) {
+            ImGui::SetKeyboardFocusHere();
+            ensure_sdl_text_input(true);
+            want_text_focus_ = false;
+            focus_ = id;
+        } else if (activated(id)) {
+            if (activate_from_pad_) {
+                open_osk(OskTarget::DialogEdit, osk_title, edit_text_, max);
+            } else {
+                ImGui::SetKeyboardFocusHere();
+                ensure_sdl_text_input(true);
+                focus_ = id;
+            }
+        }
         if (release_text_ && ImGui::GetActiveID() == gid) { ImGui::ClearActiveID(); release_text_ = false; }
         const ImVec2 at = ImGui::GetCursorScreenPos();
-        if (ui::text_field(id_text, buffer.data(), std::min(buffer.size(), max + 1), hint, inner_w)) edit_text_ = buffer.data();
-        const ImRect r(at, at + ImVec2(ui::px(inner_w), ui::px(36)));
+        if (ui::text_field(id_text, buffer.data(), std::min(buffer.size(), max + 1), hint, field_w)) edit_text_ = buffer.data();
+        const ImRect r(at, at + ImVec2(ui::px(field_w), ui::px(36)));
+        if (nav_live_ && ImGui::IsMouseHoveringRect(r.Min, r.Max) &&
+            (ImGui::GetIO().MouseDelta.x != 0 || ImGui::GetIO().MouseDelta.y != 0 || ImGui::IsMouseClicked(0)))
+            focus_ = id;
         if (focused(id) && show && ImGui::GetActiveID() != gid) ring(list, r, ui::px(10));
+
+        // On-screen keyboard button right beside the field (also reachable via D-pad / mouse).
+        ImGui::SetCursorScreenPos(ImVec2(r.Max.x + ui::px(gap_w), at.y));
+        const int kid = nav(row);
+        ImGui::PushID(id_text);
+        const bool kpressed = ui::button("ABC##osk", ui::Kind::Secondary, osk_btn_w, true, 36);
+        track_hover(kid);
+        const ImRect kr(ImGui::GetItemRectMin(), ImGui::GetItemRectMax());
+        if (focused(kid) && show) ring(list, kr, kr.GetHeight() * 0.5f);
+        ImGui::PopID();
+        if (kpressed || activated(kid)) open_osk(OskTarget::DialogEdit, osk_title, edit_text_, max);
         return id;
     };
     struct Btn { const char *label; ui::Kind kind; bool enabled; };
@@ -1214,10 +1543,10 @@ void MultiplayerScreen::draw_dialog(float scale) {
 
     switch (dialog_) {
     case Dialog::Host: {
-        heading("Host a lobby", host_lan_ ? "Local network games are listed under your player name."
-                                          : "Name it so players can spot it in the browser.");
+        heading("Host a lobby", host_lan_ ? "Local drop-in / drop-out game listed under your player name."
+                                          : "Public drop-in / drop-out lobby. Name it so players can spot it.");
         ImGui::SetCursorScreenPos(box.Min + ImVec2(pad, pad + ui::px(70)));
-        field("##lobby-name", "Lobby name", 0, 63);
+        field("##lobby-name", "Lobby name", "Lobby name", 0, 63);
         // Network choice.
         ImGui::SetCursorScreenPos(box.Min + ImVec2(pad, pad + ui::px(124)));
         const float half = (inner_w - 8) * 0.5f;
@@ -1235,7 +1564,7 @@ void MultiplayerScreen::draw_dialog(float scale) {
         ImGui::SameLine(0, ui::px(8));
         choice("Local network", true, state_.lan_available);
         const int pressed = buttons({{"Cancel", ui::Kind::Secondary, true}, {"Create lobby", ui::Kind::Primary, !state_.busy}}, 2);
-        if (dialog_fresh_) default_focus_ = int(rows_.size()) - 1;
+        if (dialog_fresh_ && (L::gamepad_last() || host_lan_)) default_focus_ = int(rows_.size()) - 1;
         if (pressed == 0) close_dialog();
         else if (pressed == 1 || confirm) host();
         break;
@@ -1243,12 +1572,16 @@ void MultiplayerScreen::draw_dialog(float scale) {
     case Dialog::JoinAddress: {
         heading("Join by address", "Your friend's IP address, e.g. 192.168.1.20");
         ImGui::SetCursorScreenPos(box.Min + ImVec2(pad, pad + ui::px(70)));
-        field("##join-address", "IP address or host:port", 0, 127);
+        field("##join-address", "IP address or host:port", "Server address", 0, 127);
         if (!recent_addresses_.empty()) {
             text_at(list, box.Min + ImVec2(pad, pad + ui::px(118)), "Recent", ui::Font::Semibold, ui::size::kSmall, c.tertiary);
-            ImGui::SetCursorScreenPos(box.Min + ImVec2(pad, pad + ui::px(138)));
+            float rx = box.Min.x + pad;
+            const float ry = box.Min.y + pad + ui::px(138);
+            const float rmax = box.Max.x - pad;
             for (std::size_t i = 0; i < recent_addresses_.size(); ++i) {
-                if (i) ImGui::SameLine(0, ui::px(8));
+                const float est_w = text_width(recent_addresses_[i], ui::Font::Semibold, ui::size::kBody) + ui::px(32);
+                if (i > 0 && rx + est_w > rmax) break;
+                ImGui::SetCursorScreenPos(ImVec2(rx, ry));
                 const int id = nav(1);
                 ImGui::PushID(int(i));
                 const bool pressed = ui::button(recent_addresses_[i].c_str(), ui::Kind::Secondary, 0, true, 32);
@@ -1257,6 +1590,7 @@ void MultiplayerScreen::draw_dialog(float scale) {
                 if (focused(id) && show) ring(list, r, r.GetHeight() * 0.5f);
                 ImGui::PopID();
                 if (pressed || activated(id)) edit_text_ = recent_addresses_[i];
+                rx = r.Max.x + ui::px(8);
             }
         }
         const std::string address = trim(edit_text_);
@@ -1273,7 +1607,7 @@ void MultiplayerScreen::draw_dialog(float scale) {
     case Dialog::Name: {
         heading("Your name", "Shown to everyone in your lobby.");
         ImGui::SetCursorScreenPos(box.Min + ImVec2(pad, pad + ui::px(70)));
-        field("##player-name", "Player name", 0, 63);
+        field("##player-name", "Player name", "Your name", 0, 63);
         const std::string name = trim(edit_text_);
         const int pressed = buttons({{"Cancel", ui::Kind::Secondary, true}, {"Save", ui::Kind::Primary, !name.empty()}}, 1);
         if (pressed == 0) close_dialog();
@@ -1307,8 +1641,114 @@ void MultiplayerScreen::draw_dialog(float scale) {
     }
     ImGui::End();
     dialog_fresh_ = false;
-    if (outside && dialog_ != Dialog::None) close_dialog();
+    if (outside && !osk_open_ && dialog_ != Dialog::None) close_dialog();
     if (release_text_) release_text_ = false;
+}
+
+void MultiplayerScreen::draw_osk(float scale) {
+    const auto &c = ui::palette();
+    const ImVec2 display = ImGui::GetIO().DisplaySize;
+    ImDrawList *list = ImGui::GetForegroundDrawList();
+    list->AddRectFilled(ImVec2(0, 0), display, IM_COL32(4, 2, 6, 195));
+
+    const float kw = std::round(54 * scale), kh = std::round(44 * scale), kg = std::round(6 * scale);
+    const float gw = 10 * kw + 9 * kg, gh = 5 * kh + 4 * kg;
+    const float pad = std::round(24 * scale);
+    const float panel_w = std::min(display.x - std::round(32 * scale), gw + pad * 2);
+    const float header_h = std::round(118 * scale);
+    const float footer_h = std::round(40 * scale);
+    const float panel_h = header_h + gh + footer_h + pad * 2;
+    const ImVec2 pos(std::round((display.x - panel_w) * 0.5f), std::round((display.y - panel_h) * 0.5f));
+    const ImRect box(pos, pos + ImVec2(panel_w, panel_h));
+
+    list->AddRectFilled(box.Min + ImVec2(0, ui::px(8)), box.Max + ImVec2(0, ui::px(8)), IM_COL32(0, 0, 0, 160), ui::px(8));
+    theme::stone_panel(list, box.Min, box.Max, ui::px(6), true, 1.0f);
+    theme::frame(list, box.Min, box.Max);
+
+    const float cx = std::round(box.GetCenter().x);
+    float y = box.Min.y + pad;
+    const float tpx = std::round(26 * scale);
+    const ImVec2 te = theme::title_font()->CalcTextSizeA(tpx, FLT_MAX, 0, osk_title_.c_str());
+    L::title(list, "modal", "osk-title", ImVec2(std::round(cx - te.x * 0.5f), y), osk_title_.c_str(), tpx,
+             IM_COL32(244, 214, 150, 255), panel_w - pad * 2);
+    y += te.y + std::round(12 * scale);
+
+    // Live text preview box with blinking caret.
+    const ImRect tb(ImVec2(box.Min.x + pad, y), ImVec2(box.Max.x - pad, y + std::round(44 * scale)));
+    list->AddRectFilled(tb.Min, tb.Max, IM_COL32(14, 10, 14, 240), ui::px(6));
+    list->AddRect(tb.Min, tb.Max, ui::fade(c.accent, 0.85f), ui::px(6), std::max(1.5f, ui::px(1.6f)));
+    const float tx = tb.Min.x + std::round(14 * scale);
+    const float text_max_w = tb.GetWidth() - std::round(32 * scale);
+    const std::string shown = ui::fit_end(osk_text_, ui::Font::Semibold, ui::size::kLead, text_max_w);
+    const ImVec2 se = ui::text_size(shown.c_str(), ui::Font::Semibold, ui::size::kLead);
+    const float ty = tb.Min.y + std::round((tb.GetHeight() - se.y) * 0.5f);
+    text_at(list, ImVec2(tx, ty), shown, ui::Font::Semibold, ui::size::kLead, c.text);
+    if (std::fmod(ImGui::GetTime(), 1.0) < 0.6) {
+        const float cx_caret = tx + se.x + std::round(2 * scale);
+        list->AddRectFilled(ImVec2(cx_caret, tb.Min.y + std::round(10 * scale)),
+                            ImVec2(cx_caret + std::max(2.0f, std::round(2 * scale)), tb.Max.y - std::round(10 * scale)),
+                            c.accent);
+    }
+    const std::string counter = std::to_string(osk_text_.size()) + " / " + std::to_string(osk_max_);
+    const float cw = text_width(counter, ui::Font::Regular, ui::size::kSmall);
+    text_at(list, ImVec2(tb.Max.x - cw - std::round(12 * scale), tb.Min.y + std::round((tb.GetHeight() - ui::px(12)) * 0.5f)),
+            counter, ui::Font::Regular, ui::size::kSmall, c.tertiary);
+    y = tb.Max.y + std::round(16 * scale);
+
+    // Key grid.
+    const float gx = std::round(cx - gw * 0.5f);
+    const auto &keys = osk_keys();
+    osk_rects_.clear();
+    osk_rects_.reserve(keys.size());
+    for (std::size_t i = 0; i < keys.size(); ++i) {
+        const OskKey &k = keys[i];
+        const float x0 = gx + float(k.col) * (kw + kg);
+        const float y0 = y + float(k.row) * (kh + kg);
+        const float x1 = x0 + float(k.span) * kw + float(k.span - 1) * kg;
+        const float y1 = y0 + kh;
+        osk_rects_.push_back({x0, y0, x1, y1});
+        const bool on = int(i) == osk_key_;
+        const bool is_done = k.kind == OskKeyKind::Done;
+        const bool is_shift_on = k.kind == OskKeyKind::Shift && osk_upper_;
+        const ImU32 fill = on ? ui::fade(c.accent, 0.34f)
+                              : is_done ? IM_COL32(96, 64, 24, 240)
+                              : is_shift_on ? IM_COL32(64, 48, 28, 240)
+                                            : IM_COL32(28, 22, 26, 235);
+        list->AddRectFilled(ImVec2(x0, y0), ImVec2(x1, y1), fill, std::round(4 * scale));
+        list->AddRect(ImVec2(x0, y0), ImVec2(x1, y1), on ? c.accent : is_done ? ui::fade(c.accent, 0.7f) : IM_COL32(84, 66, 58, 255),
+                      std::round(4 * scale), on ? std::max(1.5f, 2 * scale) : std::max(1.0f, scale));
+        if (on) L::focus_bar(list, ImRect(ImVec2(x0, y0), ImVec2(x1, y1)), scale, 0.35f);
+        if (k.kind == OskKeyKind::Char) {
+            const char ch[2] = {osk_upper_ ? k.upper_ch : k.lower_ch, 0};
+            const ImVec2 ke = ui::text_size(ch, ui::Font::Semibold, ui::size::kLead);
+            text_at(list, ImVec2(x0 + (x1 - x0 - ke.x) * 0.5f, y0 + (kh - ke.y) * 0.5f), ch,
+                    ui::Font::Semibold, ui::size::kLead, on ? c.accent : c.text);
+        } else {
+            const char *lbl = k.kind == OskKeyKind::Shift ? (osk_upper_ ? "ABC" : "abc") : k.label;
+            const ImVec2 ke = ui::text_size(lbl, ui::Font::Semibold, ui::size::kBody);
+            text_at(list, ImVec2(x0 + (x1 - x0 - ke.x) * 0.5f, y0 + (kh - ke.y) * 0.5f), lbl,
+                    ui::Font::Semibold, ui::size::kBody, on || is_done ? IM_COL32(255, 240, 210, 255) : c.text);
+        }
+    }
+
+    // Prompts along the bottom of the OSK panel.
+    L::Device device = L::current_device();
+    L::forced_device(device);
+    std::vector<L::Prompt> prompts = {
+        {theme::Prompt::Confirm, -1, "Enter", nullptr, device == L::Device::Keyboard ? "Done" : "Type"},
+        {theme::Prompt::Alternate, -1, "Backspace", nullptr, "Delete"},
+        {theme::Prompt::Extra, -1, "Space", nullptr, "Space"},
+        {theme::Prompt::PagePrev, int(theme::Prompt::PageNext), "", nullptr, "Case"},
+        {theme::Prompt::Start, -1, "", nullptr, "Done"},
+        {theme::Prompt::Back, -1, "Esc", nullptr, "Cancel"},
+    };
+    if (device == L::Device::Keyboard)
+        prompts.erase(std::remove_if(prompts.begin(), prompts.end(), [](const L::Prompt &p) { return p.key && !*p.key; }), prompts.end());
+    const float ph = ui::px(22);
+    const float used = L::prompts(nullptr, ImVec2(), ph, panel_w - pad * 2, prompts, device);
+    L::prompts(list, ImVec2(std::round(cx - used * 0.5f), box.Max.y - pad - ph + std::round(6 * scale)),
+               ph, panel_w - pad * 2, prompts, device);
+    ui::request_frames(1); // keep caret blinking smoothly
 }
 
 } // namespace gdl

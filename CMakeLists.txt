@@ -207,7 +207,7 @@ if(GDL_BUILD_GAME)
   add_library(gdl_game OBJECT ${GDL_GENERATED} "${GDL_TABLE}" runtime/fast_support.cpp)
   target_include_directories(gdl_game PRIVATE runtime "${GDL_GENERATED_DIR}")
   if(CMAKE_C_COMPILER_ID MATCHES "Clang|GNU")
-    target_compile_options(gdl_game PRIVATE -O2 -fno-strict-aliasing -fno-fast-math -ffp-contract=off -frounding-math -fexceptions -funwind-tables -Wno-unused-variable -Wno-unused-label)
+    target_compile_options(gdl_game PRIVATE -O3 -fno-strict-aliasing -fno-fast-math -ffp-contract=off -frounding-math -fexceptions -funwind-tables -Wno-unused-variable -Wno-unused-label)
   endif()
   add_executable(gdl_port runtime/main.cpp runtime/native_boot.cpp runtime/castle_refresh.cpp runtime/network_machine_state.cpp ${GDL_HARDWARE_SOURCES} $<TARGET_OBJECTS:gdl_game>)
   if(WIN32)
@@ -1050,8 +1050,10 @@ if(GDL_ENABLE_THINLTO OR GDL_ENABLE_RASTER_THINLTO)
       gdl_port gdl_runtime_tests gdl_glide_game_fixture)
   endif()
   if(GDL_ENABLE_RASTER_THINLTO)
-    list(APPEND GDL_THINLTO_IPO_TARGETS gdl_voodoo_raster)
-    list(APPEND GDL_THINLTO_ARCHIVES gdl_voodoo_raster)
+    # The device model, command FIFO and Glide decoder run on the simulation thread for every MMIO write (about a fifth
+    # of that thread, 2026-12-08 profile): without bitcode their small accessors stay calls across archive boundaries.
+    list(APPEND GDL_THINLTO_IPO_TARGETS gdl_voodoo_raster gdl_voodoo_device gdl_voodoo_fifo gdl_glide_bridge)
+    list(APPEND GDL_THINLTO_ARCHIVES gdl_voodoo_raster gdl_voodoo_device gdl_voodoo_fifo gdl_glide_bridge)
     list(APPEND GDL_THINLTO_LINK_TARGETS
       gdl_voodoo_parallel_tests gdl_voodoo_raster_tests
       gdl_voodoo_setup_fixture_replay gdl_voodoo_device_tests gdl_voodoo_fixture_replay

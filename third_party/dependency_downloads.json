@@ -321,8 +321,8 @@
   "adapted_files": [
     {
       "target_path": "third_party/recomp_common_ui/ui.cpp",
-      "bytes": 37556,
-      "sha256": "87862e3a0a007523f2262f9a1df0aa7223486e9e8f60ae5f7b06b28abafdb5e4",
+      "bytes": 38411,
+      "sha256": "4d70e1623fc7ea18c2cc98b4535553d0d22a5b912d8226229a4c65d6585ad4e2",
       "upstream_file": "third_party/recomp_common_ui/upstream/ui.cpp",
       "upstream_sha256": "bd1830a5868f3f8eb45c5883b019520d2910e790d098a2018bca2c6fb0b7b495",
       "changes": [
@@ -334,7 +334,7 @@
         "Allow a dropdown preview that is not a selectable item.",
         "Optional game palette, text-role fonts, rounding fraction and bevelled rims (ui_gdl.h) for the PC menu theme.",
         "Load the embedded Alegreya and Cinzel OFL fonts when the build carries them (ProggyForever otherwise).",
-        "Report the entry highlighted in an open dropdown list (dropdown_highlight, ui_gdl.h) for the options menu's live preview."
+        "Report the entry highlighted in an open dropdown list (dropdown_highlight, ui_gdl.h) for the options menu's live preview.", "Dropdown entries can be greyed and unselectable (disabled list, ui_gdl.h): options this PC's hardware cannot run."
       ]
     }
   ]

@@ -36,7 +36,7 @@ static bool luminous_texture(std::string_view name) {
                         "LIGHT_BEAM_", "BLASTBEAM", "BEAM", "LITEFX_LP", "GREENLIGHTBRIGHTNEW",
                         "LAVA", "FLAVA", "LAVAPOOL", "LAVAFAL", "LAVA_STREAM", "GOLIGHT",
                         "EXPLOSION", "EXPSMALL", "CFLAMEXP", "CFLAMEBLUEXP",
-                        "GEN_DEST_FX", "FBALL_EXP", "FBALL_EXP_ARC", "FBALL_EXP_GRN", "FBALL_LP",
+                        "FBALL_EXP", "FBALL_EXP_ARC", "FBALL_EXP_GRN", "FBALL_LP",
                         "DEM_FBALL", "POT_ACID", "POT_ACID_FX", "POT_ARC", "BIO_ARC", "DEATH_ARC",
                         "GARARC", "SUPER_ARC", "TRANSPORTBEAM", "WRAATCK01FLARE", "WRAROARHIT",
                         "BOMB_SPARKS",
@@ -390,19 +390,38 @@ void gather_dynamic_lights(const GuestRam& ram, const SceneFrame& f, const ViewS
         }
         world(cue.position, cue.colour.data(), power * 1.24f * (boss ? 1.6f : 1.f), (scale + cue.scale * 2.f) * 1.18f, 2.6f);
     }
-    // Active hero teleporter & level-exit arcane portal light (illuminates world, hero, living fog & swirling mist)
+    // Active & idle teleporter + level-exit portal light (illuminates world, hero, living fog & swirling white mist)
     for (const TeleportSite& ts : teleport_fx.sites()) {
+        if (ts.kind == TeleportKind::IdlePad) {
+            const float pulse = 0.84f + 0.16f * std::sin(f.state.game_time * 3.8f + static_cast<float>(ts.key & 0xFFu) * 0.6f);
+            const float rgb[3] = {0.86f, 0.93f, 1.00f};
+            const float lpos[3] = {ts.pos[0], ts.pos[1] + 1.4f, ts.pos[2]};
+            world(lpos, rgb, 1.45f * pulse, std::clamp(ts.radius * 3.2f, scale * 2.2f, scale * 6.5f), 1.6f);
+            continue;
+        }
         const bool is_exit = (ts.kind == TeleportKind::LevelExit);
         const float pulse = 0.88f + 0.12f * std::sin(f.state.game_time * 14.0f + static_cast<float>(ts.hero_slot) * 1.7f);
-        const float burst_boost = ts.transit ? 1.65f : 1.0f;
+        const float burst_boost = (ts.transit || (ts.onset && ts.kind == TeleportKind::Departure)) ? 1.85f : 1.0f;
         const float rgb[3] = {
-            is_exit ? 0.82f : 0.46f,
-            is_exit ? 0.62f : 0.72f,
+            is_exit ? 0.82f : 0.86f,
+            is_exit ? 0.62f : 0.94f,
             is_exit ? 1.00f : 1.00f
         };
         const float lpos[3] = {ts.pos[0], ts.pos[1] + ts.height * 0.48f, ts.pos[2]};
-        const float energy = (is_exit ? 4.6f : 4.2f) * ts.intensity * pulse * burst_boost;
-        const float range = std::clamp(ts.radius * (is_exit ? 5.2f : 4.5f), scale * 3.0f, scale * 10.5f);
+        const float energy = (is_exit ? 4.6f : 4.5f) * ts.intensity * pulse * burst_boost;
+        const float range = std::clamp(ts.radius * (is_exit ? 5.2f : 4.8f), scale * 3.0f, scale * 11.0f);
         world(lpos, rgb, energy, range, 3.2f);
+    }
+    // Active floor/wall danger emitter lights (fire, toxic, frost, electric) synced to real damage timing
+    for (const TrapEmitter& te : trap_fx.emitters()) {
+        const float flk = 0.86f + 0.14f * std::sin(f.state.game_time * 18.0f + static_cast<float>(te.key & 0xFFu) * 0.9f);
+        float rgb[3] = {1.00f, 0.48f, 0.12f};
+        if (te.element == TrapElement::Toxic) { rgb[0] = 0.28f; rgb[1] = 1.00f; rgb[2] = 0.20f; }
+        else if (te.element == TrapElement::FrostSteam) { rgb[0] = 0.68f; rgb[1] = 0.90f; rgb[2] = 1.00f; }
+        else if (te.element == TrapElement::Electric) { rgb[0] = 0.48f; rgb[1] = 0.82f; rgb[2] = 1.00f; }
+        const float lpos[3] = {te.pos[0] + te.dir[0] * 1.4f, te.pos[1] + te.dir[1] * 1.4f + 0.6f, te.pos[2] + te.dir[2] * 1.4f};
+        const float energy = (te.phase == TrapPhase::Damaging ? 3.2f : 1.0f) * te.intensity * flk;
+        const float range = std::clamp(te.radius * (te.phase == TrapPhase::Damaging ? 3.8f : 2.2f), scale * 2.5f, scale * 8.5f);
+        world(lpos, rgb, energy, range, 2.2f);
     }
 }

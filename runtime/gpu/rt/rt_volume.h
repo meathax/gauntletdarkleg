@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -514,6 +515,14 @@ public:
         const uint32_t ring = static_cast<uint32_t>(frame_ % kRing);
         Cb cb{};
         const Grid g = fill_constants(cb, p, ring);
+        {
+            // Contact occlusion rays (High: 2 per pixel) were tuned at 2560x1440. Above that one ray per pixel keeps that ray density
+            // per screen area (4K: 2.25 rays per 1440p pixel) for a signal its temporal pass and 3x3 apply filter blur over the same
+            // screen area. The shader reads contact.x > 1.5 as "2 rays". GDL_SCENE_CONTACT_DENSITY=0 keeps the full count.
+            static const bool density = [] { const char* e = std::getenv("GDL_SCENE_CONTACT_DENSITY"); return !(e && *e == '0'); }();
+            const float px = static_cast<float>(std::max(1u, p.window[2] - p.window[0])) * static_cast<float>(std::max(1u, p.window[3] - p.window[1]));
+            if (density && cb.contact[0] > 1.5f && px > 2560.0f * 1440.0f * 1.1f) cb.contact[0] = 1.25f;
+        }
         std::memcpy(cb_p_[ring], &cb, sizeof cb);
         const uint32_t cur = static_cast<uint32_t>(frame_ & 1), prv = cur ^ 1;
         const D3D12_RESOURCE_STATES kUav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
@@ -648,9 +657,10 @@ public:
             fog_base_y_ = std::floor(p.has_floor ? p.floor_y : focus[1]);
         }
         fog_cell_level_ = k;
-        // ---- living fog constants (b1)
+        // ---- living fog constants (b1); fog_cb_.bn (4 KB blue noise) is initialized once in ensure_fog()
         CbFog& c = fog_cb_;                                       // filled here, copied once: the upload memory is never read
-        std::memset(&c, 0, sizeof c);
+        std::memset(&c, 0, offsetof(CbFog, bn));
+        std::memset(c.water_box, 0, sizeof(CbFog) - offsetof(CbFog, water_box));
         const FogLook& look = fp.look;
         const float n = static_cast<float>(fog_n_);
         c.lf[0] = static_cast<float>(fp.level); c.lf[1] = hist ? 1.0f : 8.0f; c.lf[2] = std::clamp(fp.dt, 0.0f, 0.05f); c.lf[3] = maps_hist ? 0.0f : 1.0f;
@@ -799,10 +809,6 @@ public:
             }
             c.cloud3[3] = static_cast<float>(visit);
         }
-        std::memcpy(c.bn, kFogBlueNoise, sizeof c.bn);
-        std::memset(c.water_box, 0, sizeof c.water_box);
-        std::memset(c.water_top, 0, sizeof c.water_top);
-        std::memset(c.water_n, 0, sizeof c.water_n);
         const uint32_t nw = std::min<uint32_t>(fp.water_count, 8u);
         c.water_n[0] = static_cast<float>(nw);
         for (uint32_t i = 0; i < nw; ++i) std::memcpy(c.water_box[i], fp.water_box[i], 16);
@@ -841,7 +847,16 @@ public:
             pc[0] = op; pc[1] = radius; pc[2] = first_ + src; pc[3] = first_ + dst;
             list->SetComputeRoot32BitConstants(2, 4, pc, 0);
             list->Dispatch(fog_n_ / 8, fog_n_ / 8, 1);
-            uav_barrier(list);
+            if (op == 0) {
+                ID3D12Resource* rs[2] = {fog_acc_.get(), fog_scratch_[1].get()};
+                uav_barriers(list, rs, 2);
+            } else if (op == 1) {
+                ID3D12Resource* rs[3] = {fog_scratch_[0].get(), fog_scratch_[1].get(), fog_cand_.get()};
+                uav_barriers(list, rs, 3);
+            } else if (op <= 5) {
+                ID3D12Resource* rs[2] = {fog_scratch_[0].get(), fog_scratch_[1].get()};
+                uav_barriers(list, rs, 2);
+            }
         };
         list->EndQuery(fog_qheap_.get(), D3D12_QUERY_TYPE_TIMESTAMP, 0);
         bind();
@@ -851,7 +866,7 @@ public:
             transition(list, fog_noise_.get(), kUav, kSr);
             fog_noise_ready_ = true;
         }
-        // the lit picture, averaged: the ambient light of the fog
+        // the lit picture, averaged: the ambient light of the fog (overlapped with CSFogSplat when history is valid)
         const uint32_t vcur = static_cast<uint32_t>(fog_frame_ & 1), vprv = vcur ^ 1;
         BarrierBatch bb;
         transition(list, fp.colour, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
@@ -859,23 +874,33 @@ public:
         list->Dispatch((sgx + 7) / 8, (sgy + 7) / 8, 1);
         list->SetPipelineState(fog_bright_pso_[ms].get());                // art pass: the glowing art, half resolution
         list->Dispatch(((w_ + 1) / 2 + 7) / 8, ((h_ + 1) / 2 + 7) / 8, 1);
+        if (maps_hist) {
+            list->SetPipelineState(fog_splat_[ms].get());
+            list->Dispatch((p.window[2] - p.window[0] + 31u) / 32u, (p.window[3] - p.window[1] + 31u) / 32u, 1);
+        }
         {
-            D3D12_RESOURCE_BARRIER b[3]{};
+            D3D12_RESOURCE_BARRIER b[5]{};
             b[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION; b[0].Transition = {fp.colour, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET};
             b[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION; b[1].Transition = {fog_scene_.get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, kUav, kSr};
             b[2].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION; b[2].Transition = {fog_bright_.get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, kUav, kSr};
-            list->ResourceBarrier(3, b);
+            if (maps_hist) {
+                b[3].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV; b[3].UAV.pResource = fog_acc_.get();
+                b[4].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV; b[4].UAV.pResource = fog_scratch_[1].get();
+                list->ResourceBarrier(5, b);
+            } else {
+                list->ResourceBarrier(3, b);
+            }
         }
         list->EndQuery(fog_qheap_.get(), D3D12_QUERY_TYPE_TIMESTAMP, 3);
         // ground level: splat, merge, opening (3 cells), closing (5 cells), eased result
-        list->SetPipelineState(fog_map_.get());
-        if (!maps_hist) map_pass(0, 0, kFogScratchA, kFogScratchA);
-        list->SetPipelineState(fog_splat_[ms].get());
-        {
-            const uint32_t stride = maps_hist ? 32u : 8u;         // 8 x 8 threads; every fourth pixel, or every pixel on the first frame
-            list->Dispatch((p.window[2] - p.window[0] + stride - 1) / stride, (p.window[3] - p.window[1] + stride - 1) / stride, 1);
+        if (!maps_hist) {
+            list->SetPipelineState(fog_map_.get());
+            map_pass(0, 0, kFogScratchA, kFogScratchA);
+            list->SetPipelineState(fog_splat_[ms].get());
+            list->Dispatch((p.window[2] - p.window[0] + 7u) / 8u, (p.window[3] - p.window[1] + 7u) / 8u, 1);
+            ID3D12Resource* rs[2] = {fog_acc_.get(), fog_scratch_[1].get()};
+            uav_barriers(list, rs, 2);
         }
-        uav_barrier(list);
         list->EndQuery(fog_qheap_.get(), D3D12_QUERY_TYPE_TIMESTAMP, 6);
         list->SetPipelineState(fog_map_.get());
         map_pass(1, 0, kFogScratchA, kFogScratchA);
@@ -884,17 +909,21 @@ public:
         map_pass(4, 3, kFogScratchA, kFogScratchB); map_pass(5, 3, kFogScratchB, kFogScratchA);
         map_pass(2, 3, kFogScratchA, kFogScratchB); map_pass(3, 3, kFogScratchB, kFogScratchA);
         map_pass(6, 0, kFogScratchA, kFogScratchA);
-        transition(list, fog_level_.get(), kUav, kSr);
-        // wake and sources
-        list->EndQuery(fog_qheap_.get(), D3D12_QUERY_TYPE_TIMESTAMP, 7);
-        list->SetPipelineState(fog_flow_pso_.get());
-        list->Dispatch(fog_n_ / 8, fog_n_ / 8, 1);
-        transition(list, fog_flow_[fcur].get(), kUav, kSr);
-        // froxels
-        list->EndQuery(fog_qheap_.get(), D3D12_QUERY_TYPE_TIMESTAMP, 4);
+        {
+            D3D12_RESOURCE_BARRIER b[2]{};
+            b[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION; b[0].Transition = {fog_level_.get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, kUav, kSr};
+            b[1].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV; b[1].UAV.pResource = fog_scratch_[1].get();
+            list->ResourceBarrier(2, b);
+        }
         bb.move(vol_[vprv].get(), vol_st_[vprv], kSr);
         bb.move(vol_[vcur].get(), vol_st_[vcur], kUav);
         bb.flush(list);
+        // wake and sources (overlapped with froxel injection — CSFogInject only reads fog_level_, never fog_flow_)
+        list->EndQuery(fog_qheap_.get(), D3D12_QUERY_TYPE_TIMESTAMP, 7);
+        list->SetPipelineState(fog_flow_pso_.get());
+        list->Dispatch(fog_n_ / 8, fog_n_ / 8, 1);
+        // froxels
+        list->EndQuery(fog_qheap_.get(), D3D12_QUERY_TYPE_TIMESTAMP, 4);
         if (scene) {
             list->SetComputeRootSignature(rs_fog_rt_.get());
             list->SetComputeRootConstantBufferView(0, b0);
@@ -908,6 +937,10 @@ public:
             list->SetPipelineState(fog_inject_ss_[ms].get());
         }
         list->Dispatch((g.x + 3) / 4, (g.y + 3) / 4, (g.z + 3) / 4);
+        {
+            D3D12_RESOURCE_STATES flow_st = kUav;
+            bb.move(fog_flow_[fcur].get(), flow_st, kSr);
+        }
         bb.move(vol_[vcur].get(), vol_st_[vcur], kSr);
         bb.move(vol_[2].get(), vol_st_[2], kUav);
         bb.move(coldepth_.get(), coldepth_st_, kUav);
@@ -1032,6 +1065,14 @@ private:
     static void uav_barrier(ID3D12GraphicsCommandList* cmd) {
         D3D12_RESOURCE_BARRIER b{}; b.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV; b.UAV.pResource = nullptr;
         cmd->ResourceBarrier(1, &b);
+    }
+    static void uav_barriers(ID3D12GraphicsCommandList* cmd, ID3D12Resource* const* res, UINT count) {
+        D3D12_RESOURCE_BARRIER b[4]{};
+        for (UINT i = 0; i < count; ++i) {
+            b[i].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+            b[i].UAV.pResource = res[i];
+        }
+        cmd->ResourceBarrier(count, b);
     }
     // the results of the frame that used this ring entry four executions ago (finished: the renderer keeps two in flight)
     void read_timings(ID3D12CommandQueue* queue) {
@@ -1287,6 +1328,7 @@ private:
             D3D12_QUERY_HEAP_DESC qh{};
             qh.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP; qh.Count = kFogQueries;
             check(dev_->CreateQueryHeap(&qh, __uuidof(ID3D12QueryHeap), reinterpret_cast<void**>(fog_qheap_.put())), "living fog query heap");
+            std::memcpy(fog_cb_.bn, kFogBlueNoise, sizeof fog_cb_.bn);
             fog_made_ = true;
         }
         if (!fog_apply_[ms].get()) {

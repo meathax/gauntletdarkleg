@@ -171,6 +171,7 @@ struct Params {
         float reach_scale = 1.0f;         // lightfix: reach of the dynamic lights per mood (x kLightReach): tighter pools in dark
         float knee_scale = 1.0f;          // lightfix: soft knee of the emitted light per mood (x kLightKnee / kPtKnee): brighter pool cores
         float world_floor = 0.0f;         // lightfix: least composite factor (shadow x occlusion x bounce) of the light-mapped world
+        float emit_toe = 0.0f;            // dark world: irradiance below which the traced light's wide tail is taken down (0 = off)
     } relight;
     // Next-gen SDR RT extensions:
     //   rt_reflections: 0 off, 1 standard (checkerboard rough + full mirror), 2 high (full-res GGX VNDF on all glossy/wet/puddle/metal surfaces)
@@ -641,13 +642,22 @@ public:
         }
         if (gx && gy && !p.external_denoiser) {
             const uint32_t ax = (p.window[2] - p.window[0] + 15) / 16, ay = (p.window[3] - p.window[1] + 15) / 16;   // 16 x 16 groups of the a-trous tiles
+            const int hist_refl_cur = cur == 0 ? kHistRefl0 : kHistRefl1;
             const uint32_t tm_rc[12] = {srv_slot(kRawSa), srv_slot(kRawGi), srv_slot(kRawDl), srv_slot(kRawGe), srv_slot(zn_cur),
                                         0, 0, 0, 0, 0, 0, 0};
             cmd->SetComputeRoot32BitConstants(1, 12, tm_rc, 0);
             cmd->SetPipelineState(temporal_.get());
             cmd->Dispatch(gx, gy, 1);
             pmark(cmd.get(), "temporal");
+            if (refl_on) {
+                const uint32_t tr_rc[12] = {0u, srv_slot(kRawRefl), 0u, 0u, 0u, 0u, 0u, 0u, srv_slot(zn_cur), 0u, 0u, 0u};
+                cmd->SetComputeRoot32BitConstants(1, 12, tr_rc, 0);
+                cmd->SetPipelineState(temporal_refl_.get());
+                cmd->Dispatch(gx, gy, 1);
+                pmark(cmd.get(), "refl_temporal");
+            }
             // a-trous: history -> A (1) -> B (2) -> A (4); emitted light always runs 2 passes: kEmitIn -> kFiltDlA -> kFiltDlB
+            // Reflection a-trous (steps 1 and 2) touches disjoint resources and shares the same two barrier batches.
             const bool two = p.level <= kLow;
             const int sa_src[3] = {hist_sa_cur, two ? kFiltSaB : kFiltSaA, kFiltSaB};
             const int sa_dst[3] = {two ? kFiltSaB : kFiltSaA, two ? kFiltSaA : kFiltSaB, kFiltSaA};
@@ -655,6 +665,8 @@ public:
             const int gi_dst[3] = {two ? kFiltGiB : kFiltGiA, two ? kFiltGiA : kFiltGiB, kFiltGiA};
             const int dl_src[3] = {kEmitIn, kFiltDlA, kFiltDlB};
             const int dl_dst[3] = {kFiltDlA, kFiltDlB, kFiltDlA};
+            const int rf_src[2] = {hist_refl_cur, kFiltReflA};
+            const int rf_dst[2] = {kFiltReflA, kFiltReflB};
             const uint32_t steps[3] = {1u, 2u, 4u};
             // bit 0: shadow / AO (direct RT on), bit 1: emitted light (steps 1 and 2 only: torch shadows stay crisp;
             // only when there is any: lights or RTGI), bit 2: bounce (RTGI on). Idle channels cost no taps.
@@ -668,6 +680,7 @@ public:
                     if (direct_bit) { bb.to(this, sa_src[k], kSrv); bb.to(this, sa_dst[k], kUav); }
                     if (gi_bit && tex_[kFiltGiA]) { bb.to(this, gi_src[k], kSrv); bb.to(this, gi_dst[k], kUav); }
                     if (k < 2 && emit_bit) { bb.to(this, dl_src[k], kSrv); bb.to(this, dl_dst[k], kUav); }
+                    if (k < 2 && refl_on) { bb.to(this, rf_src[k], kSrv); bb.to(this, rf_dst[k], kUav); }
                     bb.flush(cmd.get());
                 }
                 const uint32_t a[12] = {steps[k], srv_slot(sa_src[k]), slot(sa_dst[k]), flags,
@@ -677,34 +690,13 @@ public:
                 cmd->SetPipelineState(steps[k] == 1 ? atrous1_.get() : steps[k] == 2 ? atrous2_.get() : atrous_.get());   // one variant per step
                 cmd->Dispatch(ax, ay, 1);
                 if (k < 2) pmark(cmd.get(), k == 0 ? "atrous1" : "atrous2");
-            }
-            if (refl_on) {
-                const int hist_refl_cur = cur == 0 ? kHistRefl0 : kHistRefl1;
-                const uint32_t tr_rc[12] = {0u, srv_slot(kRawRefl), 0u, 0u, 0u, 0u, 0u, 0u, srv_slot(zn_cur), 0u, 0u, 0u};
-                cmd->SetComputeRoot32BitConstants(1, 12, tr_rc, 0);
-                cmd->SetPipelineState(temporal_refl_.get());
-                cmd->Dispatch(gx, gy, 1);
-                pmark(cmd.get(), "refl_temporal");
-                {
-                    BarrierBatch bb;
-                    bb.to(this, hist_refl_cur, kSrv);
-                    bb.to(this, kFiltReflA, kUav);
-                    bb.flush(cmd.get());
+                if (k < 2 && refl_on) {
+                    const uint32_t rr[12] = {steps[k], srv_slot(rf_src[k]), slot(rf_dst[k]), 0, 0, 0, 0, 0, srv_slot(zn_cur), 0, 0, 0};
+                    cmd->SetComputeRoot32BitConstants(1, 12, rr, 0);
+                    cmd->SetPipelineState(atrous_refl_.get());
+                    cmd->Dispatch(gx, gy, 1);
+                    if (k == 1) pmark(cmd.get(), "refl_atrous");
                 }
-                const uint32_t r1[12] = {1u, srv_slot(hist_refl_cur), slot(kFiltReflA), 0, 0, 0, 0, 0, srv_slot(zn_cur), 0, 0, 0};
-                cmd->SetComputeRoot32BitConstants(1, 12, r1, 0);
-                cmd->SetPipelineState(atrous_refl_.get());
-                cmd->Dispatch(gx, gy, 1);
-                {
-                    BarrierBatch bb;
-                    bb.to(this, kFiltReflA, kSrv);
-                    bb.to(this, kFiltReflB, kUav);
-                    bb.flush(cmd.get());
-                }
-                const uint32_t r2[12] = {2u, srv_slot(kFiltReflA), slot(kFiltReflB), 0, 0, 0, 0, 0, srv_slot(zn_cur), 0, 0, 0};
-                cmd->SetComputeRoot32BitConstants(1, 12, r2, 0);
-                cmd->Dispatch(gx, gy, 1);
-                pmark(cmd.get(), "refl_atrous");
             }
             {
                 // Transition final filtered targets to SRV for PSComposite
@@ -1174,11 +1166,13 @@ private:
         cb.counts[1] = interleave ? gi_rays_interleaved[gi_level] : gi_rays[gi_level];
         // The ray counts were tuned at 2560x1440. Above that the same count per pixel multiplies the rays per screen area
         // (x2.25 at 4K) for signals the temporal + a-trous denoiser blurs over the same screen area: keep the 1440p ray
-        // density per screen area instead (at most halved; 4K Ultra AO: 2 rays/px, 4K High bounce: 4 rays/traced px).
-        // GDL_SCENE_PT_GI_DENSITY=0 keeps the full count.
+        // density per screen area instead (bounce: at most halved, 4K High: 4 rays/traced px).
+        // Occlusion (2026-12-08): 0.6 of that density, 4K Ultra 1 ray/px (was 2), 3440x1440 Ultra 2. Measured on the MAX
+        // benchmark scene and two other realms at 4K: trace pass -0.7..-0.85 ms, picture 53..65 dB against the 2-ray one
+        // (two runs of the same build differ by 58..70 dB). GDL_SCENE_PT_GI_DENSITY=0 keeps the full counts.
         static const bool density = [] { const char* e = std::getenv("GDL_SCENE_PT_GI_DENSITY"); return !(e && *e == '0'); }();
         if (density && pt_pixels_ > 2560.0f * 1440.0f * 1.1f && cb.counts[0] > 1.0f)
-            cb.counts[0] = std::max(1.0f, std::round(cb.counts[0] * std::max(0.5f, 2560.0f * 1440.0f / pt_pixels_)));
+            cb.counts[0] = std::max(1.0f, std::floor(cb.counts[0] * 0.6f * 2560.0f * 1440.0f / pt_pixels_ + 0.5f));
         if (pt > 0) {
             // path tracing: more bounce rays than the RTGI tiers (2 / 5 / 8 per traced pixel, interleaved; full rate for DLSS-RR 1 / 2 / 3)
             static const float pt_gi[4] = {0, 2, 5, 8}, pt_gi_full[4] = {0, 1, 2, 3};
@@ -1188,6 +1182,10 @@ private:
             if (pt_budget_ < 0.6f) cb.counts[1] = std::max(1.0f, cb.counts[1] - 1.0f);
             if (pt_budget_ < 0.45f) cb.counts[1] = std::max(1.0f, cb.counts[1] - 1.0f);
         }
+        // test hooks (tools/perf/rt_ab.py): ray counts of the occlusion and of the bounce
+        static const float e_ao = pt_env("GDL_SCENE_RT_AO_RAYS", -1.0f), e_gi = pt_env("GDL_SCENE_RT_GI_RAYS", -1.0f);
+        if (e_ao >= 0.0f && cb.counts[0] > 0.0f) cb.counts[0] = e_ao;
+        if (e_gi >= 0.0f && cb.counts[1] > 0.0f) cb.counts[1] = e_gi;
         cb.counts[2] = lvl > 0 ? 1.0f : 0.0f;
         cb.counts[3] = gi_level > 0 ? 1.0f : 0.0f;
         // ao on lit / pre-lit ambient, ao on light-mapped world, bounce strength, shadow strength on baked surfaces
@@ -1295,7 +1293,7 @@ private:
         const Params::Relight& rl = p.relight;
         cb.rl0[0] = rl.curve[0]; cb.rl0[1] = rl.curve[1]; cb.rl0[2] = rl.curve[2]; cb.rl0[3] = rl.on ? 1.0f : 0.0f;
         cb.rl1[0] = rl.unshaded; cb.rl1[1] = rl.actor_ambient; cb.rl1[2] = rl.shadow_far; cb.rl1[3] = rl.self_floor;
-        cb.rl3[0] = rl.pre_scale; cb.rl3[1] = rl.specular_roughness; cb.rl3[2] = 0.0f; cb.rl3[3] = rl.world_floor;
+        cb.rl3[0] = rl.pre_scale; cb.rl3[1] = rl.specular_roughness; cb.rl3[2] = rl.on ? rl.emit_toe : 0.0f; cb.rl3[3] = rl.world_floor;
         cb.rl2[0] = rl.bounce_world; cb.rl2[1] = rl.specular; cb.rl2[2] = rl.specular_bound; cb.rl2[3] = rl.specular_size;
         // Next-gen SDR RT extensions: glossy reflections, unleashed PT, floor RTAO + character self-shadowing, RGB translucent shadows
         const uint32_t rlvl = static_cast<uint32_t>(std::clamp(p.rt_reflections, 0, 2));

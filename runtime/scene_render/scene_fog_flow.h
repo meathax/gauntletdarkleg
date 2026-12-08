@@ -117,7 +117,8 @@ inline FogSourceKind fog_source_kind(std::string_view raw) {
         if ((ev & 2u) && b == "MAGIC_FX_LIGHT") return FogSourceKind::MagicFlash;
         if ((ev & 4u) && (b == "DTH_BLOOD" || b == "DTH_PLASMA" || b == "DTH_ARMOR" || b == "DTH_YMAGIC")) return FogSourceKind::Death;
         // Note: EXPLBIG_ / EXPLDSML_ are HITDIEFFACE / HITCOLFFACE (normal barrel/crate/skeleton hit & death puffs), NOT explosions!
-        if (b.starts_with("EXPLOSION") || b == "POT_FIRE_EFX" || b.starts_with("GEN_DEST_FX")) return FogSourceKind::BigBurst;
+        // Note: GEN_DEST_FX (enemy spawner destruction) excluded — big spawner explosion removed.
+        if (b.starts_with("EXPLOSION") || b == "POT_FIRE_EFX") return FogSourceKind::BigBurst;
         if (b.starts_with("EXPSMALL") || b.starts_with("FBALL_EXP") ||
             b == "CFLAMEXP" || b == "DTH_FIRE" || b == "FIRE_HIT" || b == "FIRE_POTION") return FogSourceKind::Burst;
         // plain flame cards and burning debris (battlefield fires, burning floor patches; the torch class of scene_gpu_fx.inl)

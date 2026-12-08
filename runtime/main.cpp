@@ -12,6 +12,7 @@
 #include "profile_play.h"
 #include "save_profile.h"
 #include "achievements/achievements.h"
+#include "combat_audio.h"
 #include "fsys.h"
 #include "protected_outputs.h"
 #include "audio_output.h"
@@ -683,14 +684,15 @@ class LiveInput {
         const bool network=platform.multiplayer_active();
         const unsigned players=network?1:4;
         for(unsigned p=0;p<players;++p) {
-            if((!settings.smooth_analog||network)&&(use_49way||network)&&settings.axis_deadzone[p]>0) {
-                const int64_t x=pads[p].x,y=pads[p].y,zone=settings.axis_deadzone[p];
+            const unsigned c=platform.config_player(p);   // whose settings slot p plays with (a player who changed slot keeps theirs)
+            if(!settings.smooth_analog&&(use_49way||network)&&settings.axis_deadzone[c]>0) {
+                const int64_t x=pads[p].x,y=pads[p].y,zone=settings.axis_deadzone[c];
                 if(x*x+y*y<zone*zone){pads[p].x=0;pads[p].y=0;}
             }
-            if(settings.hold_to_attack[p]&&(pads[p].buttons&gdl::Attack)) {
+            if(settings.hold_to_attack[c]&&(pads[p].buttons&gdl::Attack)) {
                 // Game time, not wall time: the repeat keeps its rate when the
                 // game runs slow and stands still while the game is paused.
-                const uint64_t half_period=250000000ull/(2ull*settings.hold_to_attack_rate[p]);
+                const uint64_t half_period=250000000ull/(2ull*settings.hold_to_attack_rate[c]);
                 if((cycles/half_period)&1u){pads[p].buttons&=~uint32_t(gdl::Attack);pads[p].digital_buttons&=~uint32_t(gdl::Attack);}
             }
         }
@@ -705,8 +707,25 @@ class LiveInput {
             }
             std::uint16_t seated=0;
             // This PC's per-player choices ride with its player's input (PadState::flags), so every peer
-            // simulates the same ones at the same tick: code characters are this player's own cosmetic pick.
-            pads[0].flags=settings.code_characters?gdl::kPadCodeCharacters:0;
+            // simulates the same ones at the same tick: code characters and smooth analog movement.
+            pads[0].flags=(settings.code_characters?gdl::kPadCodeCharacters:0)|
+                          (settings.smooth_analog?gdl::kPadSmoothAnalog:0);
+            if(settings.smooth_analog&&pads[0].connected&&settings.analog_deadzone[0]>0) {
+                // Pre-apply this PC's analog deadzone so every peer computes the exact same smooth
+                // analog vector from pads[p] with deadzone=0.
+                const float fx=pads[0].x/(pads[0].x<0?32768.f:32767.f);
+                const float fy=pads[0].y/(pads[0].y<0?32768.f:32767.f);
+                const float radius=std::hypot(fx,fy);
+                const float zone=std::clamp(settings.analog_deadzone[0],0,30000)/32767.f;
+                if(radius<=zone) {
+                    pads[0].x=0;pads[0].y=0;
+                } else {
+                    const float strength=(std::min(radius,1.f)-zone)/(1.f-zone);
+                    const float scale=strength/radius;
+                    pads[0].x=int16_t(std::clamp(std::lround(fx*scale*32767.f),-32768l,32767l));
+                    pads[0].y=int16_t(std::clamp(std::lround(fy*scale*32767.f),-32768l,32767l));
+                }
+            }
             // The guest thread advances the network timeline itself with this pad the moment a
             // tick is due or input arrives (poll_guest), instead of once per rendered frame.
             {std::lock_guard lock(pending_mutex);net_pad_=pads[0];has_net_pad_=true;}
@@ -719,7 +738,7 @@ class LiveInput {
         }
         auto next=gdl::map_pad_inputs(pads,use_49way);
         for(unsigned p=0;p<4;++p)
-            next.analog[p]=gdl::analog_movement(pads[p],settings.smooth_analog&&!network,settings.analog_deadzone[p]);
+            next.analog[p]=gdl::analog_movement(pads[p],settings.smooth_analog&&!network,settings.analog_deadzone[platform.config_player(p)]);
         // Same isolation as the player controls: nothing while the PC menu is
         // open or while a control held at its closing is still down.
         if(!network&&!state.settings_open&&!state.gameplay_release_pending)next.system&=uint16_t(~gdl::operator_system_mask(held));
@@ -837,17 +856,17 @@ class LiveInput {
     struct WakeLink {std::mutex mutex;LiveInput* owner=nullptr;};
     std::shared_ptr<WakeLink> wake_link_=std::make_shared<WakeLink>();
     // Online/LAN play: everything the game gets is a function of the host's authoritative pads,
-    // never of this PC's settings, or peers would simulate different games. The joystick is
-    // always the cabinet's 49-way (its DIP switch is part of the game state); 8-way and
-    // keyboard pads drive it through their digital directions.
+    // never of this PC's local settings, or peers would simulate different games. Use the same
+    // deterministic home-play defaults as single player (smooth analog per-player via PadState::flags,
+    // free play, gold health, no continue countdown, balanced boss pace) across all peers.
     static gdl::GauntdlInputs network_inputs(const std::array<gdl::PadState,4> &pads) {
         auto next=gdl::map_pad_inputs(pads,true);
-        for(unsigned p=0;p<4;++p)next.analog[p]=gdl::analog_movement(pads[p],false,0);
+        for(unsigned p=0;p<4;++p)next.analog[p]=gdl::analog_movement(pads[p],(pads[p].flags&gdl::kPadSmoothAnalog)!=0,0);
         next.unlock_characters=false;
         next.code_characters=0;
         for(unsigned p=0;p<4;++p)if(pads[p].flags&gdl::kPadCodeCharacters)next.code_characters|=uint8_t(1u<<p);
-        next.free_play=false;next.continue_countdown=true;next.console_saves=false;next.ingame_notifications=true;
-        next.health_gold=0.0f;next.boss_pace=0u;next.game_rate=0u;
+        next.free_play=true;next.continue_countdown=false;next.console_saves=false;next.ingame_notifications=false;
+        next.health_gold=0.5f;next.boss_pace=gdl::boss_pace::mode_of("balanced");next.game_rate=0u;
         return next;
     }
     std::atomic<std::uint64_t> network_origin_{std::numeric_limits<std::uint64_t>::max()};
@@ -1546,7 +1565,7 @@ void bridge_renderer_settings(const gdl::PcSettings &settings) {
         std::cout<<"Renderer option "<<variable.first<<"="<<variable.second<<" from settings (renderer="<<settings.renderer<<")\n";
     }
 #ifdef _WIN32
-    if(scene) {
+    if(scene||std::getenv("GDL_SCENE_OFFSCREEN")) {   // GDL_SCENE_OFFSCREEN alone: the headless presenter for the stock picture (tools/perf base presets)
         gdl::gpu::start_scene_source();
     }
 #else
@@ -2313,7 +2332,10 @@ int main(int argc,char **argv) {
 #else
             SDL_SetHintWithPriority(SDL_HINT_VIDEO_DRIVER,"offscreen",SDL_HINT_OVERRIDE);
 #endif
-            SDL_SetHintWithPriority(SDL_HINT_AUDIO_DRIVER,"dummy",SDL_HINT_OVERRIDE);
+            // GDL_HEADLESS_AUDIO=real (tools/perf): the real audio device, so paced measurements see the device clock a player has
+            // (the dummy driver consumes late, which the audio-queue rate control answers by slowing the game about 2%).
+            if(const char *real=std::getenv("GDL_HEADLESS_AUDIO");!(real&&std::string_view(real)=="real"))
+                SDL_SetHintWithPriority(SDL_HINT_AUDIO_DRIVER,"dummy",SDL_HINT_OVERRIDE);
             SDL_SetHintWithPriority(SDL_HINT_RENDER_DRIVER,"software",SDL_HINT_OVERRIDE);
 #ifdef _WIN32
             if(_putenv_s("GDL_PRESENTER","sdl"))throw std::runtime_error("cannot set GDL_PRESENTER");
@@ -2648,6 +2670,7 @@ int main(int argc,char **argv) {
                 if(!bytes.empty()) {
                     machine.options=options;
                     machine.load_network_state(bytes,/*preserve_on_error=*/false);
+                    if(machine.elf_path.empty()&&elf_from_disk)machine.elf_path=disk+":/CODE/vmunix";
                     machine.set_rtc(rtc_seed);
                     entry=machine.ctx.pc;
                     resumed_castle=true;flyover_started=prepare_flyovers;
@@ -3157,10 +3180,22 @@ pacing_slips+=uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(giv
                     // A demo run is the attract to the front end: its game is nobody's (no saves, heroes or achievements).
                     const uint32_t status=attract_demo_active?attract_status_hold:game_status(machine,g_fast_boot.load(std::memory_order_relaxed));
                     platform->set_game_status(status);
+                    {
+                        // Player slot on the select screen (LB / RB, profile_play.h move_player): each record's state, who
+                        // is in the game or told to wait, and whether the select screen is up. Read only.
+                        uint32_t packed=0;
+                        if(!attract_demo_active) {
+                            for(unsigned p=0;p<4;++p)packed|=(std::min(guest_word(machine,0x8021E3F0u+p*0x964u+0xC8u),15u))<<(4u*p);
+                            packed|=(guest_word(machine,0x8021CC44u)&0xFu)<<16|(guest_word(machine,0x8021CC20u)&0xFu)<<20;
+                            if(guest_word(machine,0x8021CC00u)==0x400Au&&gdl_profile_no_timers)packed|=gdl::Platform::SelectScreenUp;
+                        }
+                        platform->set_select_players(packed);
+                    }
                     // HD movies (runtime/movie_playback.h): which movie frame the game shows. Read only.
                     platform->set_movie_shown(gdl::read_movie_shown([&](uint32_t a){return guest_word(machine,a);},machine.ctx.cycles));
                     if(!attract_demo_active)hero_roster_poll(machine);   // hero panels / saved-hero cards (read only)
                     if(play&&!attract_demo_active)gdl::achievements::tracker().poll([&](uint32_t a){return guest_word(machine,a);});   // read only
+                    if(play&&!attract_demo_active)gdl::kill_sound_tracker().poll([&](uint32_t a){return guest_word(machine,a);});      // read only
                     if(play&&!attract_demo_active)lock_cabinet_volume(machine);   // play only: tests and replays keep the arcade's CMOS volume
                     if(play&&!attract_demo_active)silence_insert_coins_voice(machine);
                     if(play&&!attract_demo_active)retitle_insert_coins_text(machine);
@@ -3169,7 +3204,7 @@ pacing_slips+=uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(giv
                     {static bool game_rate_ours=false;static const bool game_rate_in_replay=std::getenv("GDL_GAME_RATE_IN_REPLAY")!=nullptr;   // diagnostic: the bot (GDL_AUTOPLAY) runs as a replay
                      if(platform->multiplayer_active()||platform->multiplayer_launched()||platform->multiplayer_synchronizing())game_rate_ours=false;
                        // real 60 pictures a second in a level (runtime/game_rate.h); replays and demos keep 30
-                     gdl::game_rate::apply(machine.ram.data(),machine.ram.size(),play&&!attract_demo_active&&!prepare_castle&&(input_replay.empty()?g_console_style.game_rate!=0:game_rate_in_replay&&gdl::game_rate::mode_of(settings.game_rate)!=0),game_rate_ours);
+                     gdl::game_rate::apply(machine.ram.data(),machine.ram.size(),(play||game_rate_in_replay)&&!attract_demo_active&&!prepare_castle&&(input_replay.empty()?g_console_style.game_rate!=0:game_rate_in_replay&&gdl::game_rate::mode_of(settings.game_rate)!=0),game_rate_ours);
                      gdl_game_rate_60=uint8_t(game_rate_ours);
                      {const unsigned from=machine.cpu_clock_multiplier(),to=gdl::game_rate::clock_multiplier(game_rate_ours);
                       if(from!=to){gdl::game_rate::retune_clock(machine.ram.data(),machine.ram.size(),from,to);machine.set_cpu_clock_multiplier(to);}}
@@ -3188,7 +3223,7 @@ pacing_slips+=uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(giv
                         const bool online=platform->multiplayer_active()||platform->multiplayer_launched()||platform->multiplayer_synchronizing();
                         if(online&&!g_online_saves_held.exchange(true))std::cout<<"Save: a party runs on this machine; this PC's save files wait until it is over"<<std::endl;
                         gdl_profile_hooks=uint8_t(!attract_demo_active);
-                        gdl_profile_no_timers=uint8_t(!attract_demo_active&&!online);
+                        gdl_profile_no_timers=uint8_t(!attract_demo_active);
                         g_players_joined.store(guest_word(machine,0x8021CC44u)&0xFu,std::memory_order_relaxed);
                         if(!attract_demo_active)profile_capture(machine,online?(1u<<(platform->multiplayer_local_player()&3u)):0xFu);
                     }

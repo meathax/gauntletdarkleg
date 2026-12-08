@@ -11,6 +11,7 @@
 // Data: runtime/hero_roster.* (read-only guest RAM / NVRAM).
 
 #include <SDL3/SDL_events.h>
+#include <array>
 #include <string>
 
 namespace gdl {
@@ -21,7 +22,9 @@ namespace hero_overlay {
 bool select_wanted();
 // Inside an ImGui frame. `side_bands`: the arcade picture is a centred 4:3 (aspect "original" or
 // widescreen), so the space beside it is free.
-void draw_select(float ui_scale, bool side_bands);
+// `slot_prompts`: per player slot, -1 or the glyph style (0 Xbox, 1 PlayStation, 2 Nintendo) of the controller whose
+// LB / RB moves that choosing player to another free slot (Platform, "Player slot"): "LB < n > RB" under the heading.
+void draw_select(float ui_scale, bool side_bands, const std::array<int, 4> &slot_prompts = {{-1, -1, -1, -1}});
 // The title's hero cards (inside the title's ImGui frame, after FrontEnd::draw). `visibility` is
 // the title's idle fade (0..1).
 void draw_title(float ui_scale, float visibility);

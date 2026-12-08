@@ -88,6 +88,37 @@ void sparkle(ImDrawList *list,const ImRect &r,float t,float s,float k){
         list->AddQuadFilled(ImVec2(c.x-R,c.y),ImVec2(c.x,c.y-r2),ImVec2(c.x+R,c.y),ImVec2(c.x,c.y+r2),col);
     }
 }
+// Continuous ambient sparkle while Quick Join is active on the main menu:
+// softly twinkling gold stars around the word and a gentle glint sweep every few seconds.
+void ambient_sparkle(ImDrawList *list,const ImRect &r,double clock,float s,float k){
+    const float w=r.GetWidth(),h=r.GetHeight();
+    // Periodic soft glint sweep across the word (1.1s sweep every 3.8s).
+    const float cycle=float(std::fmod(clock,3.8));
+    if(cycle<1.1f){
+        const float sweep=cycle/1.1f;
+        const float x=r.Min.x-h+(w+2*h)*sweep,bw=std::max(5.0f,h*0.42f);
+        const float a=std::sin(sweep*3.14159f)*0.36f*k;
+        const ImU32 on=IM_COL32(255,244,204,int(255*a)),off=IM_COL32(255,244,204,0);
+        list->PushClipRect(ImVec2(r.Min.x-4*s,r.Min.y),ImVec2(r.Max.x+4*s,r.Max.y),true);
+        list->AddRectFilledMultiColor(ImVec2(x-bw,r.Min.y),ImVec2(x,r.Max.y),off,on,on,off);
+        list->AddRectFilledMultiColor(ImVec2(x,r.Min.y),ImVec2(x+bw,r.Max.y),on,off,off,on);
+        list->PopClipRect();
+    }
+    // Gentle twinkling four-point gold stars at staggered phases around the word.
+    static const float spots[6][3]={{0.02f,0.14f,0.00f},{0.26f,-0.16f,0.45f},{0.52f,1.02f,0.95f},
+                                    {0.76f,0.04f,1.40f},{0.98f,0.68f,1.85f},{0.18f,0.90f,2.20f}};
+    for(const auto &p:spots){
+        const float phase=float(std::fmod(clock+p[2],2.6))/2.6f;
+        if(phase>=0.48f)continue;
+        const float g=std::sin((phase/0.48f)*3.14159f);
+        const float R=std::round((3.0f+4.2f*g)*s),r2=std::max(1.0f,R*0.22f);
+        const ImVec2 c(r.Min.x+w*p[0],r.Min.y+h*p[1]);
+        const ImU32 col=IM_COL32(255,242,196,int(215*g*k)),glow=IM_COL32(255,204,108,int(65*g*k));
+        list->AddCircleFilled(c,R*0.85f,glow);
+        list->AddQuadFilled(ImVec2(c.x,c.y-R),ImVec2(c.x+r2,c.y),ImVec2(c.x,c.y+R),ImVec2(c.x-r2,c.y),col);
+        list->AddQuadFilled(ImVec2(c.x-R,c.y),ImVec2(c.x,c.y-r2),ImVec2(c.x+R,c.y),ImVec2(c.x,c.y+r2),col);
+    }
+}
 float smooth(float t){t=std::clamp(t,0.0f,1.0f);return t*t*(3.0f-2.0f*t);}
 float ease_out(float t){t=std::clamp(t,0.0f,1.0f);const float u=1.0f-t;return 1.0f-u*u*u;}
 // Multiplies the alpha of vertices [first,end) by k and moves them down by dy.
@@ -612,6 +643,7 @@ void FrontEnd::draw_screen(FrontEndScreen which,float ui_scale,float fade,float 
             const ImVec2 e=font->CalcTextSizeA(item_px,FLT_MAX,0,label.c_str());
             const ImVec2 at(text_x+dx+nudge,std::round(iy+(item_h-e.y)*0.5f));
             const bool enabled=entries[i].enabled;
+            const bool quick_lit=entries[i].action==FrontEndAction::QuickJoin&&enabled;
             if(!enabled){
                 // Inactive (Quick Join without an open game): still readable, plainly greyed, no gold.
                 if(chosen)theme::gem(list,ImVec2(left+std::round(20*s)+dx,iy+item_h*0.5f),std::round(6*s),alpha(IM_COL32(150,144,136,255),0.6f*k));
@@ -624,13 +656,27 @@ void FrontEnd::draw_screen(FrontEndScreen which,float ui_scale,float fade,float 
                 const int n=list->VtxBuffer.Size-first;
                 ImGui::ShadeVertsLinearColorGradientKeepAlpha(list,first+n/2,list->VtxBuffer.Size,ImVec2(0,at.y+e.y*0.2f),ImVec2(0,at.y+e.y*0.95f),
                                                               IM_COL32(255,238,190,255),IM_COL32(226,160,62,255));
+            }else if(quick_lit){
+                // Active Quick Join with an open public lobby: lit in warm gold even when not selected.
+                const float pulse=0.84f+0.16f*float(std::sin(clock*3.0)*0.5+0.5);
+                const float gy=iy+item_h*0.5f;
+                list->AddCircleFilled(ImVec2(left+std::round(20*s)+dx,gy),std::round(8.5f*s),alpha(c.accent,0.22f*pulse*k));
+                theme::gem(list,ImVec2(left+std::round(20*s)+dx,gy),std::round(4.5f*s),alpha(c.accent,0.85f*pulse*k));
+                const int first=list->VtxBuffer.Size;
+                L::title(list,"body","item:"+label,at,label.c_str(),item_px,alpha(IM_COL32_WHITE,0.94f*pulse*k),col_w-(at.x-left));
+                const int n=list->VtxBuffer.Size-first;
+                ImGui::ShadeVertsLinearColorGradientKeepAlpha(list,first+n/2,list->VtxBuffer.Size,ImVec2(0,at.y+e.y*0.2f),ImVec2(0,at.y+e.y*0.95f),
+                                                              IM_COL32(255,236,178,255),IM_COL32(220,154,54,255));
             }else{
                 L::title(list,"body","item:"+label,at,label.c_str(),item_px,alpha(IM_COL32(222,208,186,255),0.78f*k),col_w-(at.x-left));
             }
-            // Quick Join lighting up: a short sparkle across the word (rate-limited by kSparkleCooldown).
-            if(entries[i].action==FrontEndAction::QuickJoin&&enabled){
+            // Active Quick Join: gentle ambient sparkle while an open public lobby is live,
+            // plus a brighter burst when it first lights up.
+            if(quick_lit){
+                const ImRect qr(at,ImVec2(at.x+e.x,at.y+e.y));
+                ambient_sparkle(list,qr,clock,s,k);
                 const float t=float(now_seconds()-sparkle_at_)/kSparkleLength;
-                if(t>=0.0f&&t<1.0f)sparkle(list,ImRect(at,ImVec2(at.x+e.x,at.y+e.y)),t,s,k);
+                if(t>=0.0f&&t<1.0f)sparkle(list,qr,t,s,k);
             }
             // Continue: the hero's name beside it, quietly.
             if(!entries[i].detail.empty()){

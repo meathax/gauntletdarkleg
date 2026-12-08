@@ -118,6 +118,14 @@ public:
     enum GameStatus:uint32_t { StatusStartRoute=0x0Fu,StatusInPlay=0xF0u,StatusAttractReady=0x100u,StatusGameRunning=0x200u,
                                StatusFreePlay=0x400u,StatusCreditsShift=16,StatusValid=0x80000000u };
     void set_game_status(uint32_t status);
+    // Player slot on the character select (LB / RB; runtime/profile_play.h move_player). Simulation thread: bits
+    // 4p..4p+3 the state of player p's record, bits 16..19 who is in the game, bits 20..23 who is told to wait,
+    // SelectScreenUp while the game's select screen takes the choice.
+    enum SelectPlayers:uint32_t { SelectScreenUp=0x01000000u };
+    void set_select_players(uint32_t packed);
+    // UI thread: whose settings (player 0..3 of the options) the player in `slot` plays with. A player who changed
+    // slot keeps their own controls; otherwise the slot's.
+    unsigned config_player(unsigned slot) const;
     // Play style (docs/console_play.md), simulation thread: the gold price of one health purchase
     // (-1: health costs a credit, the arcade rule) and each player's gold, for the pause menu.
     void set_health_offer(int price,const std::array<int,4> &gold);

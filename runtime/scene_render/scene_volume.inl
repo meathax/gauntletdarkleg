@@ -398,15 +398,26 @@
                     list.add_clear(f.heroes[p].feet, 1.85f);
         }
         for (const auto& gen : f.gore.generators) list.add(FogSourceKind::Grave, gen.position, std::clamp(gen.radius * 1.6f, 1.5f, 5.0f));   // what creatures crawl out of
-        // Active hero teleporters & level-exit portals: seamless volumetric Living Fog mist + arcane vapor puff
-        // (Avoids kSmokeSwirl's hard ring boundary; the dynamic arcane portal light illuminates this living fog)
+        // Active & idle teleporters + level-exit portals: seamless volumetric Living Fog mist + white burst puff
         for (const TeleportSite& ts : teleport_fx.sites()) {
+            if (ts.kind == TeleportKind::IdlePad) {
+                list.add(FogSourceKind::Warp, ts.pos, std::clamp(ts.radius * 0.85f, 1.5f, 3.2f));
+                continue;
+            }
             const float r_scale = ts.kind == TeleportKind::LevelExit ? 1.40f
                                 : ts.kind == TeleportKind::PreCharge ? (0.75f + 0.35f * ts.phase)
-                                : (1.05f + 0.30f * ts.intensity);
-            list.add(FogSourceKind::Water, ts.pos, std::clamp(ts.radius * r_scale, 2.0f, 4.5f));
+                                : (1.15f + 0.35f * ts.intensity);
+            list.add(FogSourceKind::Water, ts.pos, std::clamp(ts.radius * r_scale, 2.2f, 5.2f));
             if (ts.transit || (ts.onset && (ts.kind == TeleportKind::Departure || ts.kind == TeleportKind::LevelExit)))
-                list.add(FogSourceKind::Cold, ts.pos, ts.radius * 1.55f);
+                list.add(FogSourceKind::Cold, ts.pos, ts.radius * 2.15f);
+        }
+        // Active floor/wall danger emitters: timed volumetric haze / toxic fog spray during real damage phase
+        for (const TrapEmitter& te : trap_fx.emitters()) {
+            if (te.phase != TrapPhase::Damaging) continue;
+            const FogSourceKind fk = (te.element == TrapElement::Toxic) ? FogSourceKind::Acid
+                                   : (te.element == TrapElement::FrostSteam) ? FogSourceKind::Cold
+                                   : FogSourceKind::Trap;
+            list.add(fk, te.pos, std::clamp(te.radius * 1.25f, 1.8f, 4.5f));
         }
         // Death character: active swirling pitch-black volumetric shroud + long-lingering black smoke trail clouds
         FogDeathInput death_in[8];
@@ -480,6 +491,23 @@
             fp.look.glow_core *= tune[6]; fp.look.glow_gain *= tune[7]; fp.look.glow_hole *= tune[8]; fp.look.pale_dark *= tune[9];
             fp.look.glow_air *= tune[10]; fp.look.glow_ground *= tune[11];
         }
+        if (relight_.on() && relight::lit_as_play(f.state.game_state)) {
+            // [dark-world] the mist in a dark world. What made it a grey veil over every room was not its ambient but the lights
+            // in it: their scatter reaches its soft limit almost everywhere (castle-a3: +13 of 255 on the mean from the air, +15
+            // from the ground layer, the 5th percentile of the picture lifted from 0 to 11). The limits fall with the level's
+            // darkness, so the fog still glows round a torch, a fire or a spell and is dark between them; the ambient paleness
+            // and the unlit floor follow. Development: GDL_SCENE_LIGHTING_MOOD_FOG="limits,cap,ambient,floor" (factors at
+            // darkness 1; darkness 0 is half way to them)
+            static const std::array<float, 4> k = [] {
+                std::array<float, 4> a{0.40f, 0.85f, 0.75f, 0.50f};
+                if (const char* e = std::getenv("GDL_SCENE_LIGHTING_MOOD_FOG")) std::sscanf(e, "%f,%f,%f,%f", &a[0], &a[1], &a[2], &a[3]);
+                return a;
+            }();
+            const float w = 0.5f + 0.5f * std::clamp(relight_values.darkness, 0.0f, 1.0f);
+            const auto m = [w](float factor) { return 1.0f + (factor - 1.0f) * w; };
+            fp.look.glow_air *= m(k[0]); fp.look.glow_ground *= m(k[0]); fp.look.glow_rel *= m(k[0]);
+            fp.look.ground_cap *= m(k[1]); fp.look.ambient *= m(k[2]); fp.look.dark_floor *= m(k[3]);
+        }
         static const char* const fog_set_env = std::getenv("GDL_SCENE_FOG_SET");
         if (const char* e = fog_set_env) {   // diagnostic launch switch (tools only, art pass 3): name=value,... sets look values
             gdl::rt::FogLook& l = fp.look;
@@ -547,13 +575,13 @@
         // Active teleport vortices ripple the surrounding Living Fog outward / inward
         for (const TeleportSite& ts : teleport_fx.sites()) {
             if (fp.blast_count >= 4u) break;
-            if (ts.kind == TeleportKind::PreCharge) continue;
+            if (ts.kind == TeleportKind::PreCharge || ts.kind == TeleportKind::IdlePad) continue;
             gdl::rt::FogBlast b;
             for (int k = 0; k < 3; ++k) b.pos[k] = ts.pos[k];
-            b.radius = std::clamp(ts.radius * (ts.kind == TeleportKind::LevelExit ? 3.2f : 2.6f), 2.5f, 9.5f);
-            b.strength = std::clamp(0.42f * ts.intensity, 0.08f, 0.58f);
-            b.age = ts.kind == TeleportKind::Arrival ? (0.15f + 0.65f * ts.phase)
-                  : ts.kind == TeleportKind::Departure ? (0.65f - 0.50f * ts.phase)
+            b.radius = std::clamp(ts.radius * (ts.kind == TeleportKind::LevelExit ? 3.2f : 3.4f), 2.8f, 11.5f);
+            b.strength = std::clamp((ts.onset || ts.transit ? 0.65f : 0.45f) * ts.intensity, 0.10f, 0.72f);
+            b.age = ts.kind == TeleportKind::Arrival ? (0.12f + 0.68f * ts.phase)
+                  : ts.kind == TeleportKind::Departure ? (0.10f + 0.62f * ts.phase)
                   : std::clamp(0.20f + 0.72f * ts.phase, 0.05f, 0.92f);
             fp.blasts[fp.blast_count++] = b;
         }

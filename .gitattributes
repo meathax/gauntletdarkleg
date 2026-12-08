@@ -1,2 +1,6 @@
 # Store every file byte-for-byte: several vendor files are hash-pinned.
 * -text
+
+# Suppress massive generated diffs in git diff/show (still tracked normally).
+runtime/gpu/rt/*_dxil.h -diff
+ready/**/*.json -diff

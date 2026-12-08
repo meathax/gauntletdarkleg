@@ -19,9 +19,10 @@ static uint8_t fx_texture_kind(std::string_view name) {
     if (name.starts_with("LAVA") || name.starts_with("FLAVA")) return kFxLava;
     if (has("FLAMEJET") || is("FIRE_WALL")) return kFxHazard;
     if (is("FIRE_HIT") || is("DTH_FIRE") || is("FIRE_POTION")) return kFxFireHit;
-    // Big fire explosions: generator destruction (GEN_DEST_FX), fire potion area blast (POT_FIRE_EFX on /weapons 0x81..0x8d; shields filtered below)
+    // Big fire explosions: fire potion area blast (POT_FIRE_EFX on /weapons 0x81..0x8d; shields filtered below)
     // Note: EXPLBIG_ / EXPLDSML_ are HITDIEFFACE / HITCOLFFACE (plain hit/death puffs on wooden barrels, crates, skeletons, golems) — NOT explosions!
-    if (name.starts_with("EXPLOSION") || is("POT_FIRE_EFX") || name.starts_with("GEN_DEST_FX")) return kFxExplosion | 32;
+    // Note: GEN_DEST_FX (enemy spawner destruction) is intentionally excluded — big spawner explosion removed.
+    if (name.starts_with("EXPLOSION") || is("POT_FIRE_EFX")) return kFxExplosion | 32;
     // Big acid / toxic explosions: green potion area blast (POT_ACID on /weapons 0x67..0x73; shield filtered below), green fireball blasts (FBALL_EXP_GRN)
     // Note: POT_ACID_FX is ACIDDIE (acid enemy death), GAS_AMULET is a /powerups pickup icon — NOT explosions!
     if (is("POT_ACID") || is("FBALL_EXP_GRN")) return kFxExplosion | 16 | 32;
@@ -616,6 +617,28 @@ void fx_gather(const GuestRam& ram, const SceneFrame& f, const ViewState& v) {
                 uint32_t tid = batch.tex;
                 if (o.tex_override && tid != kNoTexture && (o.tex_sel < -1 ||
                     (o.tex_sel >= 0 && (tid & 0xffff) == static_cast<unsigned>(o.tex_sel)))) tid = o.tex_override;
+                if (tid != kNoTexture && std::string_view(audit_tex_name(ram, tid)).starts_with("GEN_DEST_FX")) {
+                    // Suppress the big flat explosion billboard on enemy spawner destruction
+                    fxr.replaced.insert((static_cast<uint64_t>(o.node) << 8) | b);
+                    continue;
+                }
+                // Replace basic flat flame/toxic/steam/electric jet sprites on active floor danger emitters
+                // while keeping the solid grate/nozzle base mesh intact.
+                if (full && particles && trap_fx.any() &&
+                    (trap_fx.is_emitter_node(o.node) || (o.parent && trap_fx.is_emitter_node(o.parent)))) {
+                    const auto st = object_state(o, *mesh, o.model_view[11], f.state.shade);
+                    const bool is_translucent = (st.blend_src != 1 || st.blend_dst != 0);
+                    const std::string_view tname = tid != kNoTexture ? audit_tex_name(ram, tid) : std::string_view{};
+                    auto has_kw = [&](std::string_view w) { return tname.find(w) != std::string_view::npos; };
+                    const bool is_jet_tex = has_kw("FLAME") || has_kw("FIRE") || has_kw("GAS") || has_kw("TOXIC") ||
+                                            has_kw("ACID") || has_kw("POIS") || has_kw("STEAM") || has_kw("SMOKE") ||
+                                            has_kw("JET") || has_kw("SPRAY") || has_kw("MIST") || has_kw("SLIME") ||
+                                            has_kw("ELEC") || has_kw("ARC") || has_kw("SPARK");
+                    if (is_translucent || is_jet_tex) {
+                        fxr.replaced.insert((static_cast<uint64_t>(o.node) << 8) | b);
+                        continue;
+                    }
+                }
                 uint8_t cls = fx_kind_of(ram, tid);
                 // Object-level disambiguation on /weapons where multiple objects share one texture:
                 // - 0x51 EXPLOSIONCF (red exploding barrel BAREXP & kamikaze AI 0x12) uses FBALL_EXP -> promote to big explosion
@@ -1033,7 +1056,7 @@ void fx_gather(const GuestRam& ram, const SceneFrame& f, const ViewState& v) {
 
     // ---- Enhanced hero teleporter & level-exit swirling living-fog vortex FX (scene_teleport_fx.h)
     if (full && particles && teleport_fx.any()) {
-        const uint32_t tp_cap = high ? 220u : 110u;
+        const uint32_t tp_cap = high ? 340u : 170u;
         uint32_t tp_spent = 0;
         auto tp_emit = [&](uint64_t key, uint64_t salt, FxKind kind, const float pos[3], float rad, const float vel[3],
                            float spread_v, const float rgb[3], float heat, float size, float life, float opacity, uint32_t n) {
@@ -1044,54 +1067,92 @@ void fx_gather(const GuestRam& ram, const SceneFrame& f, const ViewState& v) {
             fx_group(kind, pos, rad, vel, spread_v, rgb, heat, size, life, opacity, n,
                      fx_hash(static_cast<uint32_t>(key), static_cast<uint32_t>(salt), fxr.frame));
         };
-        const float arcane_indigo[3] = {0.42f, 0.34f, 0.96f};
-        const float arcane_cyan[3]   = {0.44f, 0.82f, 1.00f};
-        const float arcane_flash[3]  = {0.72f, 0.84f, 1.00f};
+        const float white_mist[3]    = {0.96f, 0.98f, 1.00f};
+        const float pearl_mist[3]    = {0.84f, 0.91f, 1.00f};
+        const float arcane_flash[3]  = {0.94f, 0.97f, 1.00f};
         const float exit_amethyst[3] = {0.74f, 0.42f, 1.00f};
         const float exit_gold[3]     = {1.00f, 0.84f, 0.50f};
 
         for (const TeleportSite& ts : teleport_fx.sites()) {
+            const bool is_idle = (ts.kind == TeleportKind::IdlePad);
             const bool is_exit = (ts.kind == TeleportKind::LevelExit);
             const bool is_bloom = (ts.kind == TeleportKind::Arrival || ts.kind == TeleportKind::DepartAfterglow || ts.kind == TeleportKind::ArriveAfterglow);
             const bool is_pre = (ts.kind == TeleportKind::PreCharge);
             const float inten = ts.intensity;
             const float h = ts.height;
-            const float* mist_col = is_exit ? exit_amethyst : arcane_indigo;
-            const float* arc_col  = is_exit ? exit_gold : arcane_cyan;
-            const float* ring_col = is_exit ? exit_amethyst : arcane_cyan;
-            const float spin_rate = is_exit ? 5.6f : (ts.kind == TeleportKind::Departure ? (4.4f + 3.2f * ts.phase) : 5.2f);
-            const float orbit = fxr.now * spin_rate + static_cast<float>(ts.key & 0xFFu) * 0.73f;
             const float floor_pos[3] = {ts.pos[0], ts.pos[1] + 0.24f, ts.pos[2]};
             const float body_pos[3]  = {ts.pos[0], ts.pos[1] + h * 0.50f, ts.pos[2]};
             auto tp_rate = [&](uint64_t salt, float per_sec) {
                 return fxr.book.accumulate(ts.key ^ salt, per_sec * inten * scale, fxr.dt, fxr.frame);
             };
 
-            // 1. Onset / Transit dramatic bursts (shockwave rune rings + starburst flash + swirling mist surge)
-            if (ts.transit) {
-                const float zero_v[3] = {0.0f, 0.0f, 0.0f};
-                const float up_flash[3] = {0.0f, 0.45f, 0.0f};
-                // Ground-hugging expanding arcane rune shockwave ring(s)
-                tp_emit(ts.key, 0xA01u, kFxShock, floor_pos, 0.06f, zero_v, 0.0f, ring_col, 1.35f,
-                        ts.radius * 1.45f, 0.58f, 0.92f, 1u);
-                if (ts.kind == TeleportKind::Arrival) {
-                    // Second inner staggered amethyst ring on arrival materialization
-                    tp_emit(ts.key, 0xA02u, kFxShock, floor_pos, 0.06f, zero_v, 0.0f, arcane_indigo, 1.15f,
-                            ts.radius * 1.05f, 0.78f, 0.76f, 1u);
+            // 0. Idle transporter pad (before standing on it): graceful white swirling teleporter mist + soft motes
+            if (is_idle) {
+                const float idle_orbit = fxr.now * 2.6f + static_cast<float>(ts.key & 0xFFu) * 0.47f;
+                const int arms = high ? 3 : 2;
+                const float idle_rate = high ? 11.0f : 6.0f;
+                for (int arm = 0; arm < arms; ++arm) {
+                    const float ang = idle_orbit + static_cast<float>(arm) * (6.283185f / static_cast<float>(arms));
+                    const float ox = std::cos(ang), oz = std::sin(ang);
+                    const float tx = -oz, tz = ox;
+                    const float r_swirl = ts.radius * (0.72f + 0.14f * std::sin(fxr.now * 1.9f + static_cast<float>(arm) * 2.1f));
+                    const float mpos[3] = {
+                        ts.pos[0] + ox * r_swirl,
+                        ts.pos[1] + 0.35f + 0.32f * static_cast<float>(arm),
+                        ts.pos[2] + oz * r_swirl
+                    };
+                    const float mvel[3] = {
+                        tx * 3.1f - ox * 0.45f,
+                        0.95f + 0.20f * static_cast<float>(arm),
+                        tz * 3.1f - oz * 0.45f
+                    };
+                    const uint32_t mn = tp_rate(0xA40u + static_cast<uint64_t>(arm), idle_rate);
+                    tp_emit(ts.key, 0xA40u + static_cast<uint64_t>(arm), kFxTeleportMist, mpos, 0.48f, mvel, 0.85f,
+                            (arm & 1) ? pearl_mist : white_mist, 0.35f,
+                            0.78f + 0.14f * static_cast<float>(arm), 1.35f,
+                            0.38f, mn);
                 }
-                // Luminous starburst core flash at torso height
-                tp_emit(ts.key, 0xA03u, kFxFlash, body_pos, 0.25f, up_flash, 0.0f, arcane_flash, 1.45f,
-                        ts.radius * (ts.kind == TeleportKind::Arrival ? 1.55f : 1.15f), 0.36f, 0.88f, 1u);
-                // Explosive swirling bloom of living fog + helical ribbons + sparks
-                const float surge_v[3] = {0.0f, 1.65f, 0.0f};
-                tp_emit(ts.key, 0xA04u, kFxTeleportMist, body_pos, ts.radius * 0.75f, surge_v, 3.6f, mist_col,
-                        1.0f, 1.05f, 1.65f, 0.56f, high ? 20u : 10u);
-                tp_emit(ts.key, 0xA05u, kFxEmber, body_pos, ts.radius * 0.55f, surge_v, 7.8f, arc_col,
-                        1.0f, 0.16f, 0.72f, 0.95f, high ? 18u : 9u);
+                // Rising luminous white motes drifting up from the idle pad
+                const uint32_t imote_n = tp_rate(0xA48u, high ? 8.0f : 4.0f);
+                const float imvel[3] = {0.0f, 1.55f, 0.0f};
+                tp_emit(ts.key, 0xA48u, kFxMote, floor_pos, ts.radius * 0.78f, imvel, 0.9f, white_mist, 1.0f, 0.10f, 1.45f, 0.72f, imote_n);
+                continue;
+            }
+
+            const float* mist_col = is_exit ? exit_amethyst : white_mist;
+            const float* arc_col  = is_exit ? exit_gold : pearl_mist;
+            const float* ring_col = is_exit ? exit_amethyst : white_mist;
+            const float spin_rate = is_exit ? 5.6f : (ts.kind == TeleportKind::Departure ? (4.8f + 3.6f * ts.phase) : 5.4f);
+            const float orbit = fxr.now * spin_rate + static_cast<float>(ts.key & 0xFFu) * 0.73f;
+
+            // 1. Activation & Transit dramatic bursts: BIG FAST WHITE FOG/MIST CLOUD EXPLOSION right on the hero!
+            const bool activate_burst = (ts.onset && ts.kind == TeleportKind::Departure);
+            if (ts.transit || activate_burst) {
+                const float zero_v[3] = {0.0f, 0.0f, 0.0f};
+                const float up_flash[3] = {0.0f, 0.55f, 0.0f};
+                // Ground-hugging fast expanding white shockwave ring(s)
+                tp_emit(ts.key, 0xA01u, kFxShock, floor_pos, 0.06f, zero_v, 0.0f, ring_col, 1.45f,
+                        ts.radius * 1.75f, 0.48f, 0.94f, 1u);
+                if (ts.kind == TeleportKind::Arrival || activate_burst) {
+                    tp_emit(ts.key, 0xA02u, kFxShock, floor_pos, 0.06f, zero_v, 0.0f, pearl_mist, 1.25f,
+                            ts.radius * 1.25f, 0.65f, 0.80f, 1u);
+                }
+                // Bright crisp white core flash at torso height
+                tp_emit(ts.key, 0xA03u, kFxFlash, body_pos, 0.30f, up_flash, 0.0f, arcane_flash, 1.55f,
+                        ts.radius * 1.75f, 0.30f, 0.92f, 1u);
+                // Big fast billowing pure-white fog/mist cloud explosion bursting outward around the hero
+                const float fast_up[3] = {0.0f, 2.20f, 0.0f};
+                const float low_up[3]  = {0.0f, 0.90f, 0.0f};
+                tp_emit(ts.key, 0xA04u, kFxTeleportMist, body_pos, ts.radius * 0.65f, fast_up, 8.4f, white_mist,
+                        1.05f, 1.45f, 1.05f, 0.74f, high ? 36u : 18u);
+                tp_emit(ts.key, 0xA07u, kFxTeleportMist, floor_pos, ts.radius * 0.55f, low_up, 9.6f, pearl_mist,
+                        0.85f, 1.30f, 0.95f, 0.64f, high ? 20u : 10u);
+                tp_emit(ts.key, 0xA05u, kFxEmber, body_pos, ts.radius * 0.55f, fast_up, 9.2f, white_mist,
+                        1.0f, 0.15f, 0.62f, 0.95f, high ? 20u : 10u);
             } else if (ts.onset && !is_pre) {
                 const float zero_v[3] = {0.0f, 0.0f, 0.0f};
-                tp_emit(ts.key, 0xA06u, kFxShock, floor_pos, 0.06f, zero_v, 0.0f, ring_col, 1.10f,
-                        ts.radius * (is_exit ? 1.65f : 1.25f), 0.65f, 0.78f, 1u);
+                tp_emit(ts.key, 0xA06u, kFxShock, floor_pos, 0.06f, zero_v, 0.0f, ring_col, 1.15f,
+                        ts.radius * (is_exit ? 1.65f : 1.35f), 0.60f, 0.80f, 1u);
             }
 
             // Periodic pulsing rune ring during Level Exit ascent
@@ -1167,6 +1228,124 @@ void fx_gather(const GuestRam& ram, const SceneFrame& f, const ViewState& v) {
                 const float mvel[3] = {0.0f, is_exit ? 3.2f : 2.2f, 0.0f};
                 tp_emit(ts.key, 0xA30u, kFxMote, body_pos, ts.radius * 0.95f, mvel, 1.85f,
                         is_exit ? exit_gold : arcane_flash, 1.0f, 0.14f, 1.15f, 0.85f * std::min(inten, 1.0f), mote_n);
+            }
+        }
+    }
+
+    // ---- Enhanced floor / wall danger emitter FX (fire, toxic/acid, frost/steam, electric) timed to real damage (scene_trap_fx.h)
+    if (full && particles && trap_fx.any()) {
+        const uint32_t tr_cap = high ? 320u : 160u;
+        uint32_t tr_spent = 0;
+        auto tr_emit = [&](uint64_t key, uint64_t salt, FxKind kind, const float pos[3], float rad, const float vel[3],
+                           float spread_v, const float rgb[3], float heat, float size, float life, float opacity, uint32_t n) {
+            if (!n || tr_spent >= tr_cap) return;
+            n = std::min(n, tr_cap - tr_spent);
+            if (!n) return;
+            tr_spent += n;
+            fx_group(kind, pos, rad, vel, spread_v, rgb, heat, size, life, opacity, n,
+                     fx_hash(static_cast<uint32_t>(key), static_cast<uint32_t>(salt), fxr.frame));
+        };
+
+        const float fire_core[3]  = {1.00f, 0.82f, 0.34f};
+        const float fire_outer[3] = {1.00f, 0.40f, 0.08f};
+        const float fire_mist[3]  = {0.95f, 0.52f, 0.20f};
+        const float toxic_hi[3]   = {0.62f, 1.00f, 0.20f};
+        const float toxic_deep[3] = {0.20f, 0.94f, 0.24f};
+        const float frost_hi[3]   = {0.88f, 0.96f, 1.00f};
+        const float frost_mid[3]  = {0.56f, 0.84f, 1.00f};
+        const float elec_hi[3]    = {0.72f, 0.94f, 1.00f};
+        const float elec_arc[3]   = {0.42f, 0.72f, 1.00f};
+
+        for (const TrapEmitter& te : trap_fx.emitters()) {
+            const float dx = te.dir[0], dy = te.dir[1], dz = te.dir[2];
+            const float base_pos[3] = {te.pos[0], te.pos[1] + (te.horizontal ? 0.85f : 0.25f), te.pos[2]};
+            const float mid_pos[3]  = {base_pos[0] + dx * 1.4f, base_pos[1] + dy * 1.4f, base_pos[2] + dz * 1.4f};
+            const float r_sc = std::clamp(te.radius * 0.45f, 0.75f, 1.65f);
+            auto tr_rate = [&](uint64_t salt, float per_sec) {
+                return fxr.book.accumulate(te.key ^ salt, per_sec * scale, fxr.dt, fxr.frame);
+            };
+
+            if (te.element == TrapElement::Fire) {
+                if (te.onset) {
+                    // Ignition flash + sudden upward/outward fire jet burst + spark shower right at damage onset
+                    const float zero_v[3] = {0.0f, 0.0f, 0.0f};
+                    const float jet_v[3]  = {dx * 7.2f, dy * 7.2f + 1.4f, dz * 7.2f};
+                    tr_emit(te.key, 0xE01u, kFxFlash, base_pos, 0.18f, zero_v, 0.0f, fire_core, 1.45f, 1.65f * r_sc, 0.22f, 0.88f, 1u);
+                    tr_emit(te.key, 0xE02u, kFxFlame, base_pos, 0.42f * r_sc, jet_v, 2.2f, fire_core, 1.50f, 0.92f * r_sc, 0.48f, 0.92f, high ? 14u : 8u);
+                    tr_emit(te.key, 0xE03u, kFxEmber, base_pos, 0.38f * r_sc, jet_v, 4.5f, fire_outer, 1.25f, 0.085f * r_sc, 0.85f, 0.96f, high ? 18u : 9u);
+                }
+                if (te.phase == TrapPhase::Damaging) {
+                    // Roaring animated fire column + billowing heated mist/spray + rising incandescent sparks
+                    const float jet_fast[3] = {dx * 6.8f, dy * 6.8f + 0.8f, dz * 6.8f};
+                    const float jet_mid[3]  = {dx * 4.4f, dy * 4.4f + 0.6f, dz * 4.4f};
+                    const float mist_v[3]   = {dx * 5.2f, dy * 5.2f + 1.1f, dz * 5.2f};
+                    tr_emit(te.key, 0xE10u, kFxFlame, base_pos, 0.34f * r_sc, jet_fast, 1.15f, fire_core, 1.38f, 0.86f * r_sc, 0.44f, 0.90f, tr_rate(0xE10u, high ? 34.0f : 18.0f));
+                    tr_emit(te.key, 0xE11u, kFxFlame, mid_pos,  0.46f * r_sc, jet_mid,  1.55f, fire_outer, 1.18f, 1.05f * r_sc, 0.52f, 0.84f, tr_rate(0xE11u, high ? 28.0f : 14.0f));
+                    tr_emit(te.key, 0xE12u, kFxTeleportMist, mid_pos, 0.55f * r_sc, mist_v, 2.35f, fire_mist, 0.85f, 0.92f * r_sc, 0.78f, 0.34f, tr_rate(0xE12u, high ? 14.0f : 7.0f));
+                    tr_emit(te.key, 0xE13u, kFxEmber, base_pos, 0.40f * r_sc, jet_fast, 3.60f, fire_core, 1.15f, 0.072f * r_sc, 0.92f, 0.95f, tr_rate(0xE13u, high ? 22.0f : 10.0f));
+                } else if (te.phase == TrapPhase::Telegraph) {
+                    // Pre-eruption pilot flicker & glowing embers warning the player
+                    const float warn_v[3] = {dx * 2.2f, dy * 2.2f + 0.4f, dz * 2.2f};
+                    tr_emit(te.key, 0xE14u, kFxFlame, base_pos, 0.25f * r_sc, warn_v, 0.65f, fire_outer, 1.05f, 0.46f * r_sc, 0.32f, 0.68f, tr_rate(0xE14u, high ? 10.0f : 5.0f));
+                    tr_emit(te.key, 0xE15u, kFxEmber, base_pos, 0.30f * r_sc, warn_v, 1.80f, fire_core, 1.0f, 0.058f * r_sc, 0.65f, 0.88f, tr_rate(0xE15u, high ? 10.0f : 5.0f));
+                } else {
+                    // Cooldown residual ember & heat mist dissipation
+                    const float cool_v[3] = {dx * 1.4f, dy * 1.4f + 0.8f, dz * 1.4f};
+                    tr_emit(te.key, 0xE16u, kFxTeleportMist, base_pos, 0.42f * r_sc, cool_v, 1.10f, fire_mist, 0.45f, 0.72f * r_sc, 0.95f, 0.22f, tr_rate(0xE16u, high ? 6.0f : 3.0f));
+                }
+            } else if (te.element == TrapElement::Toxic) {
+                if (te.onset) {
+                    // Pressurized toxic chemical eruption + emerald ground ring + dense mist blast
+                    const float zero_v[3] = {0.0f, 0.0f, 0.0f};
+                    const float spray_v[3] = {dx * 6.2f, dy * 6.2f + 1.2f, dz * 6.2f};
+                    tr_emit(te.key, 0xE20u, kFxShock, base_pos, 0.06f, zero_v, 0.0f, toxic_hi, 1.15f, te.radius * 1.20f, 0.52f, 0.78f, 1u);
+                    tr_emit(te.key, 0xE21u, kFxTeleportMist, base_pos, 0.48f * r_sc, spray_v, 3.6f, toxic_deep, 0.75f, 1.12f * r_sc, 1.05f, 0.64f, high ? 18u : 10u);
+                    tr_emit(te.key, 0xE22u, kFxWisp, base_pos, 0.42f * r_sc, spray_v, 2.8f, toxic_hi, 1.05f, 0.58f * r_sc, 0.75f, 0.78f, high ? 12u : 6u);
+                }
+                if (te.phase == TrapPhase::Damaging) {
+                    // Animated pressurized toxic spray: billowing venomous fog/mist + luminous acid wisps + sputtering droplets
+                    const float jet_v[3]   = {dx * 5.6f, dy * 5.6f + 0.9f, dz * 5.6f};
+                    const float cloud_v[3] = {dx * 3.4f, dy * 3.4f + 0.7f, dz * 3.4f};
+                    tr_emit(te.key, 0xE23u, kFxTeleportMist, base_pos, 0.44f * r_sc, jet_v,   2.2f, toxic_deep, 0.65f, 1.02f * r_sc, 1.08f, 0.56f, tr_rate(0xE23u, high ? 28.0f : 15.0f));
+                    tr_emit(te.key, 0xE24u, kFxTeleportMist, mid_pos,  0.62f * r_sc, cloud_v, 2.8f, toxic_hi,   0.85f, 1.18f * r_sc, 1.25f, 0.44f, tr_rate(0xE24u, high ? 20.0f : 10.0f));
+                    tr_emit(te.key, 0xE25u, kFxWisp, base_pos, 0.42f * r_sc, jet_v, 2.1f, toxic_hi, 1.10f, 0.54f * r_sc, 0.72f, 0.76f, tr_rate(0xE25u, high ? 18.0f : 9.0f));
+                    tr_emit(te.key, 0xE26u, kFxEmber, base_pos, 0.38f * r_sc, jet_v, 3.4f, toxic_hi, 1.05f, 0.072f * r_sc, 0.80f, 0.88f, tr_rate(0xE26u, high ? 16.0f : 8.0f));
+                } else if (te.phase == TrapPhase::Telegraph) {
+                    // Bubbling toxic mist seeping out before full eruption
+                    const float seep_v[3] = {dx * 1.8f, dy * 1.8f + 0.4f, dz * 1.8f};
+                    tr_emit(te.key, 0xE27u, kFxTeleportMist, base_pos, 0.36f * r_sc, seep_v, 1.0f, toxic_deep, 0.50f, 0.65f * r_sc, 0.85f, 0.34f, tr_rate(0xE27u, high ? 9.0f : 5.0f));
+                    tr_emit(te.key, 0xE28u, kFxWisp, base_pos, 0.30f * r_sc, seep_v, 1.2f, toxic_hi, 0.90f, 0.34f * r_sc, 0.55f, 0.58f, tr_rate(0xE28u, high ? 7.0f : 4.0f));
+                } else {
+                    // Lingering toxic fumes dissipating
+                    const float drift_v[3] = {dx * 1.1f, dy * 1.1f + 0.6f, dz * 1.1f};
+                    tr_emit(te.key, 0xE29u, kFxTeleportMist, base_pos, 0.50f * r_sc, drift_v, 1.3f, toxic_deep, 0.35f, 0.88f * r_sc, 1.15f, 0.28f, tr_rate(0xE29u, high ? 8.0f : 4.0f));
+                }
+            } else if (te.element == TrapElement::FrostSteam) {
+                const float jet_v[3] = {dx * 5.8f, dy * 5.8f + 0.8f, dz * 5.8f};
+                if (te.onset) {
+                    tr_emit(te.key, 0xE30u, kFxTeleportMist, base_pos, 0.45f * r_sc, jet_v, 3.8f, frost_hi, 0.70f, 1.15f * r_sc, 1.05f, 0.62f, high ? 16u : 8u);
+                }
+                if (te.phase == TrapPhase::Damaging) {
+                    tr_emit(te.key, 0xE31u, kFxTeleportMist, base_pos, 0.45f * r_sc, jet_v, 2.4f, frost_hi,  0.65f, 1.05f * r_sc, 1.00f, 0.54f, tr_rate(0xE31u, high ? 28.0f : 14.0f));
+                    tr_emit(te.key, 0xE32u, kFxWisp, mid_pos, 0.50f * r_sc, jet_v, 2.0f, frost_mid, 1.00f, 0.48f * r_sc, 0.75f, 0.72f, tr_rate(0xE32u, high ? 14.0f : 7.0f));
+                } else {
+                    const float low_v[3] = {dx * 1.5f, dy * 1.5f + 0.5f, dz * 1.5f};
+                    tr_emit(te.key, 0xE33u, kFxTeleportMist, base_pos, 0.38f * r_sc, low_v, 1.1f, frost_mid, 0.40f, 0.70f * r_sc, 0.90f, 0.26f, tr_rate(0xE33u, high ? 8.0f : 4.0f));
+                }
+            } else if (te.element == TrapElement::Electric) {
+                const float jet_v[3] = {dx * 5.4f, dy * 5.4f + 1.2f, dz * 5.4f};
+                if (te.onset) {
+                    const float zero_v[3] = {0.0f, 0.0f, 0.0f};
+                    tr_emit(te.key, 0xE40u, kFxFlash, base_pos, 0.15f, zero_v, 0.0f, elec_hi, 1.50f, 1.50f * r_sc, 0.20f, 0.90f, 1u);
+                }
+                if (te.phase == TrapPhase::Damaging) {
+                    tr_emit(te.key, 0xE41u, kFxTeleportArc, base_pos, 0.40f * r_sc, jet_v, 3.2f, elec_arc, 1.25f, 0.26f * r_sc, 0.45f, 0.92f, tr_rate(0xE41u, high ? 26.0f : 14.0f));
+                    tr_emit(te.key, 0xE42u, kFxEmber, base_pos, 0.35f * r_sc, jet_v, 4.6f, elec_hi, 1.20f, 0.070f * r_sc, 0.65f, 0.95f, tr_rate(0xE42u, high ? 24.0f : 12.0f));
+                    tr_emit(te.key, 0xE43u, kFxTeleportMist, mid_pos, 0.50f * r_sc, jet_v, 2.0f, elec_arc, 0.60f, 0.82f * r_sc, 0.78f, 0.32f, tr_rate(0xE43u, high ? 10.0f : 5.0f));
+                } else {
+                    const float warn_v[3] = {dx * 1.8f, dy * 1.8f + 0.6f, dz * 1.8f};
+                    tr_emit(te.key, 0xE44u, kFxEmber, base_pos, 0.28f * r_sc, warn_v, 2.2f, elec_hi, 1.0f, 0.055f * r_sc, 0.48f, 0.82f, tr_rate(0xE44u, high ? 10.0f : 5.0f));
+                }
             }
         }
     }

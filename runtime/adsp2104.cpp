@@ -24,7 +24,11 @@ namespace {
 constexpr int CLEAR_LINE=0;
 using u32=uint32_t;
 constexpr uint64_t BIT(uint64_t value,unsigned shift,unsigned bits=1){return (value>>shift)&((uint64_t(1)<<bits)-1);}
+#if defined(__GNUC__) || defined(__clang__)
+inline unsigned gdl_countl_zero(uint32_t value){return value?unsigned(__builtin_clz(value)):32u;}
+#else
 unsigned gdl_countl_zero(uint32_t value){unsigned n=0;while(n<32&&!(value&0x80000000u)){++n;value<<=1;}return n;}
+#endif
 unsigned gdl_countl_one(uint32_t value){return gdl_countl_zero(~value);}
 namespace util { int32_t sext(uint32_t value,unsigned bits){const uint32_t sign=1u<<(bits-1);return int32_t((value&((1u<<bits)-1))^sign)-int32_t(sign);} }
 }

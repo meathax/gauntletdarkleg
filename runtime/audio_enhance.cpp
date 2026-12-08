@@ -8,10 +8,76 @@
 #include <chrono>
 #include <cmath>
 #include <stdexcept>
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__clang__) || defined(__GNUC__))
+#include <immintrin.h>
+#define GDL_RESAMPLER_AVX2 1
+#endif
 
 namespace gdl {
 namespace {
 constexpr double kPi = 3.14159265358979323846;
+
+#if GDL_RESAMPLER_AVX2
+bool resampler_has_avx2() {
+    static const bool ok = __builtin_cpu_supports("avx2");
+    return ok;
+}
+__attribute__((target("avx2"))) inline float hsum256_exact(__m256 v) {
+    const __m128 s4 = _mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps(v, 1));
+    const __m128 h2 = _mm_hadd_ps(s4, s4);
+    return _mm_cvtss_f32(_mm_hadd_ps(h2, h2));
+}
+__attribute__((target("avx2"))) void fir128_stereo_avx2(
+    const float *c0, const float *d, float fr, const float *x0, const float *x1, float &ol, float &orr) {
+    const __m256 vfr = _mm256_set1_ps(fr);
+    __m256 va = _mm256_setzero_ps(), vb = _mm256_setzero_ps();
+    for (int k = 0; k < 128; k += 8) {
+        const __m256 vc = _mm256_add_ps(_mm256_loadu_ps(c0 + k), _mm256_mul_ps(vfr, _mm256_loadu_ps(d + k)));
+        va = _mm256_add_ps(va, _mm256_mul_ps(_mm256_loadu_ps(x0 + k), vc));
+        vb = _mm256_add_ps(vb, _mm256_mul_ps(_mm256_loadu_ps(x1 + k), vc));
+    }
+    ol = hsum256_exact(va);
+    orr = hsum256_exact(vb);
+}
+__attribute__((target("avx2"))) void fir128_multi2_avx2(
+    const float *c0, const float *d, float fr,
+    const float *ax0, const float *ax1, const float *bx0, const float *bx1,
+    float &oa0, float &oa1, float &ob0, float &ob1) {
+    const __m256 vfr = _mm256_set1_ps(fr);
+    __m256 va0 = _mm256_setzero_ps(), va1 = _mm256_setzero_ps();
+    __m256 vb0 = _mm256_setzero_ps(), vb1 = _mm256_setzero_ps();
+    for (int k = 0; k < 128; k += 8) {
+        const __m256 vc = _mm256_add_ps(_mm256_loadu_ps(c0 + k), _mm256_mul_ps(vfr, _mm256_loadu_ps(d + k)));
+        va0 = _mm256_add_ps(va0, _mm256_mul_ps(_mm256_loadu_ps(ax0 + k), vc));
+        va1 = _mm256_add_ps(va1, _mm256_mul_ps(_mm256_loadu_ps(ax1 + k), vc));
+        vb0 = _mm256_add_ps(vb0, _mm256_mul_ps(_mm256_loadu_ps(bx0 + k), vc));
+        vb1 = _mm256_add_ps(vb1, _mm256_mul_ps(_mm256_loadu_ps(bx1 + k), vc));
+    }
+    oa0 = hsum256_exact(va0); oa1 = hsum256_exact(va1);
+    ob0 = hsum256_exact(vb0); ob1 = hsum256_exact(vb1);
+}
+__attribute__((target("avx2"))) void fir128_multi3_avx2(
+    const float *c0, const float *d, float fr,
+    const float *ax0, const float *ax1, const float *bx0, const float *bx1, const float *cx0, const float *cx1,
+    float &oa0, float &oa1, float &ob0, float &ob1, float &oc0, float &oc1) {
+    const __m256 vfr = _mm256_set1_ps(fr);
+    __m256 va0 = _mm256_setzero_ps(), va1 = _mm256_setzero_ps();
+    __m256 vb0 = _mm256_setzero_ps(), vb1 = _mm256_setzero_ps();
+    __m256 vc0 = _mm256_setzero_ps(), vc1 = _mm256_setzero_ps();
+    for (int k = 0; k < 128; k += 8) {
+        const __m256 vc = _mm256_add_ps(_mm256_loadu_ps(c0 + k), _mm256_mul_ps(vfr, _mm256_loadu_ps(d + k)));
+        va0 = _mm256_add_ps(va0, _mm256_mul_ps(_mm256_loadu_ps(ax0 + k), vc));
+        va1 = _mm256_add_ps(va1, _mm256_mul_ps(_mm256_loadu_ps(ax1 + k), vc));
+        vb0 = _mm256_add_ps(vb0, _mm256_mul_ps(_mm256_loadu_ps(bx0 + k), vc));
+        vb1 = _mm256_add_ps(vb1, _mm256_mul_ps(_mm256_loadu_ps(bx1 + k), vc));
+        vc0 = _mm256_add_ps(vc0, _mm256_mul_ps(_mm256_loadu_ps(cx0 + k), vc));
+        vc1 = _mm256_add_ps(vc1, _mm256_mul_ps(_mm256_loadu_ps(cx1 + k), vc));
+    }
+    oa0 = hsum256_exact(va0); oa1 = hsum256_exact(va1);
+    ob0 = hsum256_exact(vb0); ob1 = hsum256_exact(vb1);
+    oc0 = hsum256_exact(vc0); oc1 = hsum256_exact(vc1);
+}
+#endif
 
 std::atomic<uint64_t> g_options{0};
 std::atomic<uint8_t> g_room{uint8_t(AudioRoom::Unknown)};
@@ -72,6 +138,9 @@ public:
         size_t out_n = 0;
         const float *h0_base = hist[0].data() + start;
         const float *h1_base = hist[1].data() + start;
+#if GDL_RESAMPLER_AVX2
+        const bool use_avx2 = resampler_has_avx2();
+#endif
         while (true) {
             const auto n = size_t(pos);
             if (n + kHalf >= size) break;
@@ -82,16 +151,24 @@ public:
             // Fused interpolation + stereo FIR dot product in one pass (avoids writing/re-reading a 512-byte stack buffer)
             const float *c0 = &table[size_t(p) * kTaps], *d = &delta[size_t(p) * kTaps];
             const float *x0 = h0_base + base, *x1 = h1_base + base;
-            float a[8] = {}, b[8] = {};
-            for (int k = 0; k < kTaps; k += 8) {
-                for (int j = 0; j < 8; ++j) {
-                    const float c = c0[k + j] + fr * d[k + j];
-                    a[j] += x0[k + j] * c;
-                    b[j] += x1[k + j] * c;
+            float ol = 0.0f, orr = 0.0f;
+#if GDL_RESAMPLER_AVX2
+            if (use_avx2) {
+                fir128_stereo_avx2(c0, d, fr, x0, x1, ol, orr);
+            } else
+#endif
+            {
+                float a[8] = {}, b[8] = {};
+                for (int k = 0; k < kTaps; k += 8) {
+                    for (int j = 0; j < 8; ++j) {
+                        const float c = c0[k + j] + fr * d[k + j];
+                        a[j] += x0[k + j] * c;
+                        b[j] += x1[k + j] * c;
+                    }
                 }
+                ol = ((a[0] + a[4]) + (a[1] + a[5])) + ((a[2] + a[6]) + (a[3] + a[7]));
+                orr = ((b[0] + b[4]) + (b[1] + b[5])) + ((b[2] + b[6]) + (b[3] + b[7]));
             }
-            const float ol = ((a[0] + a[4]) + (a[1] + a[5])) + ((a[2] + a[6]) + (a[3] + a[7]));
-            const float orr = ((b[0] + b[4]) + (b[1] + b[5])) + ((b[2] + b[6]) + (b[3] + b[7]));
             if (out_n < out_cap) {
                 lp[out_n] = ol; rp[out_n] = orr;
             } else {
@@ -160,6 +237,9 @@ public:
         size_t out_n = 0;
         double pos = a.pos;
         auto sum8 = [](const float v[8]) { return ((v[0] + v[4]) + (v[1] + v[5])) + ((v[2] + v[6]) + (v[3] + v[7])); };
+#if GDL_RESAMPLER_AVX2
+        const bool use_avx2 = resampler_has_avx2();
+#endif
         while (true) {
             const auto n = size_t(pos);
             if (n + kHalf >= size) break;
@@ -169,40 +249,56 @@ public:
             const float fr = float(f - p);
             const float *c0 = &a.table[size_t(p) * kTaps], *d = &a.delta[size_t(p) * kTaps];
             const float *ax0 = ah0 + idx, *ax1 = ah1 + idx;
-            float a0[8] = {}, a1[8] = {}, b0[8] = {}, b1[8] = {}, c0s[8] = {}, c1s[8] = {};
-            if (sync_b && sync_c) {
-                const float *bx0 = bh0 + idx, *bx1 = bh1 + idx, *cx0 = ch0 + idx, *cx1 = ch1 + idx;
-                for (int k = 0; k < kTaps; k += 8) {
-                    for (int j = 0; j < 8; ++j) {
-                        const float cf = c0[k + j] + fr * d[k + j];
-                        a0[j] += ax0[k + j] * cf; a1[j] += ax1[k + j] * cf;
-                        b0[j] += bx0[k + j] * cf; b1[j] += bx1[k + j] * cf;
-                        c0s[j] += cx0[k + j] * cf; c1s[j] += cx1[k + j] * cf;
+            float oa0 = 0.0f, oa1 = 0.0f, ob0 = 0.0f, ob1 = 0.0f, oc0 = 0.0f, oc1 = 0.0f;
+#if GDL_RESAMPLER_AVX2
+            if (use_avx2) {
+                if (sync_b && sync_c) {
+                    fir128_multi3_avx2(c0, d, fr, ax0, ax1, bh0 + idx, bh1 + idx, ch0 + idx, ch1 + idx, oa0, oa1, ob0, ob1, oc0, oc1);
+                } else if (sync_b) {
+                    fir128_multi2_avx2(c0, d, fr, ax0, ax1, bh0 + idx, bh1 + idx, oa0, oa1, ob0, ob1);
+                } else {
+                    fir128_multi2_avx2(c0, d, fr, ax0, ax1, ch0 + idx, ch1 + idx, oa0, oa1, oc0, oc1);
+                }
+            } else
+#endif
+            {
+                float a0[8] = {}, a1[8] = {}, b0[8] = {}, b1[8] = {}, c0s[8] = {}, c1s[8] = {};
+                if (sync_b && sync_c) {
+                    const float *bx0 = bh0 + idx, *bx1 = bh1 + idx, *cx0 = ch0 + idx, *cx1 = ch1 + idx;
+                    for (int k = 0; k < kTaps; k += 8) {
+                        for (int j = 0; j < 8; ++j) {
+                            const float cf = c0[k + j] + fr * d[k + j];
+                            a0[j] += ax0[k + j] * cf; a1[j] += ax1[k + j] * cf;
+                            b0[j] += bx0[k + j] * cf; b1[j] += bx1[k + j] * cf;
+                            c0s[j] += cx0[k + j] * cf; c1s[j] += cx1[k + j] * cf;
+                        }
+                    }
+                } else if (sync_b) {
+                    const float *bx0 = bh0 + idx, *bx1 = bh1 + idx;
+                    for (int k = 0; k < kTaps; k += 8) {
+                        for (int j = 0; j < 8; ++j) {
+                            const float cf = c0[k + j] + fr * d[k + j];
+                            a0[j] += ax0[k + j] * cf; a1[j] += ax1[k + j] * cf;
+                            b0[j] += bx0[k + j] * cf; b1[j] += bx1[k + j] * cf;
+                        }
+                    }
+                } else {
+                    const float *cx0 = ch0 + idx, *cx1 = ch1 + idx;
+                    for (int k = 0; k < kTaps; k += 8) {
+                        for (int j = 0; j < 8; ++j) {
+                            const float cf = c0[k + j] + fr * d[k + j];
+                            a0[j] += ax0[k + j] * cf; a1[j] += ax1[k + j] * cf;
+                            c0s[j] += cx0[k + j] * cf; c1s[j] += cx1[k + j] * cf;
+                        }
                     }
                 }
-            } else if (sync_b) {
-                const float *bx0 = bh0 + idx, *bx1 = bh1 + idx;
-                for (int k = 0; k < kTaps; k += 8) {
-                    for (int j = 0; j < 8; ++j) {
-                        const float cf = c0[k + j] + fr * d[k + j];
-                        a0[j] += ax0[k + j] * cf; a1[j] += ax1[k + j] * cf;
-                        b0[j] += bx0[k + j] * cf; b1[j] += bx1[k + j] * cf;
-                    }
-                }
-            } else {
-                const float *cx0 = ch0 + idx, *cx1 = ch1 + idx;
-                for (int k = 0; k < kTaps; k += 8) {
-                    for (int j = 0; j < 8; ++j) {
-                        const float cf = c0[k + j] + fr * d[k + j];
-                        a0[j] += ax0[k + j] * cf; a1[j] += ax1[k + j] * cf;
-                        c0s[j] += cx0[k + j] * cf; c1s[j] += cx1[k + j] * cf;
-                    }
-                }
+                oa0 = sum8(a0); oa1 = sum8(a1);
+                if (sync_b) { ob0 = sum8(b0); ob1 = sum8(b1); }
+                if (sync_c) { oc0 = sum8(c0s); oc1 = sum8(c1s); }
             }
-            const float oa0 = sum8(a0), oa1 = sum8(a1);
             if (out_n < out_cap) { la_p[out_n] = oa0; ra_p[out_n] = oa1; } else { la.push_back(oa0); ra.push_back(oa1); }
-            if (sync_b) { const float ob0 = sum8(b0), ob1 = sum8(b1); if (out_n < out_cap) { lb_p[out_n] = ob0; rb_p[out_n] = ob1; } else { lb->push_back(ob0); rb->push_back(ob1); } }
-            if (sync_c) { const float oc0 = sum8(c0s), oc1 = sum8(c1s); if (out_n < out_cap) { lc_p[out_n] = oc0; rc_p[out_n] = oc1; } else { lc->push_back(oc0); rc->push_back(oc1); } }
+            if (sync_b) { if (out_n < out_cap) { lb_p[out_n] = ob0; rb_p[out_n] = ob1; } else { lb->push_back(ob0); rb->push_back(ob1); } }
+            if (sync_c) { if (out_n < out_cap) { lc_p[out_n] = oc0; rc_p[out_n] = oc1; } else { lc->push_back(oc0); rc->push_back(oc1); } }
             ++out_n;
             pos += step;
         }

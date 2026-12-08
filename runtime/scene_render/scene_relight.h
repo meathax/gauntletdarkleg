@@ -182,17 +182,17 @@ struct Art { float darkness; };
 inline constexpr Art kArt[kRealms] = {
     {0.50f},   // test
     {0.78f},   // castle: gothic halls, dungeons, courtyards
-    {0.62f},   // mountain: deep caverns and highland cliffs
-    {0.26f},   // desert: dramatic golden-hour sandstone ruins
+    {0.66f},   // mountain: deep caverns and highland cliffs
+    {0.40f},   // desert: dramatic golden-hour sandstone ruins
     {0.68f},   // forest: dark Mirkwood/Fangorn canopy
     {0.90f},   // temple: gothic cathedral & crypts
     {0.98f},   // underworld: Mordor basalt & molten lava abyss
     {0.76f},   // town: cursed gothic village at night
     {0.82f},   // battlefield: grim night siege
-    {0.48f},   // ice: twilight alpine snow & glacial caves
+    {0.56f},   // ice: twilight alpine snow & glacial caves
     {0.88f},   // dream: eerie moonlit dark-fantasy nightmare
-    {0.24f},   // sky: sunlit cloud decks with rich shadow depth
-    {0.65f},   // secret: varied bonus stages
+    {0.36f},   // sky: sunlit cloud decks with rich shadow depth
+    {0.68f},   // secret: varied bonus stages
 };
 
 // [art-light] Art direction of one level where it is not its realm's (whole-game dark gothic fantasy pass across all 60
@@ -206,27 +206,27 @@ struct LevelArt { unsigned id; float darkness, emit, ev_max; };
 inline constexpr LevelArt kLevelArt[] = {
     // id      darkness emit  ev_max
     // ---- Castle (A)
-    {0x100u, 0.45f, 1.05f, -1.0f},   // castle-a1 courtyard: overcast gothic fortress walls with deep shadows
-    {0x101u, 0.88f, 0.95f,  0.10f},  // castle-a6 dungeon: deep Moria dungeon with readable stairs & chains
-    {0x102u, 0.52f, 1.10f,  0.10f},  // castle-a2 barracks: candlelit timber barracks, dark yet readable
-    {0x103u, 0.66f, 1.10f,  0.08f},  // castle-a3 armory: torchlit stone armory with crisp floor detail
+    {0x100u, 0.58f, 1.05f, -1.0f},   // castle-a1 courtyard: overcast gothic fortress walls with deep shadows
+    {0x101u, 0.88f, 0.95f, -1.0f},   // castle-a6 dungeon: deep Moria dungeon with readable stairs & chains
+    {0x102u, 0.60f, 1.10f, -1.0f},   // castle-a2 barracks: candlelit timber barracks, dark yet readable
+    {0x103u, 0.66f, 1.10f, -1.0f},   // castle-a3 armory: torchlit stone armory with crisp floor detail
     {0x104u, 0.80f, 0.90f, -1.0f},   // castle-a4 treasury: dark stone framing bright arcane/lightning effects
     {0x105u, 0.66f, 1.15f, -1.0f},   // castle-a5 BOSS Chimera rooftop: stormy gothic sky & blazing twin braziers
     // ---- Mountain (B)
-    {0x200u, 0.22f, 1.00f, -1.0f},   // mount-b1 highland valley: crisp daylight with rich cliff shadows
-    {0x201u, 0.55f, 0.95f, -1.0f},   // mount-b2 cliff portal: dusk mountain pass
+    {0x200u, 0.36f, 1.00f, -1.0f},   // mount-b1 highland valley: crisp daylight with rich cliff shadows
+    {0x201u, 0.60f, 0.95f, -1.0f},   // mount-b2 cliff portal: dusk mountain pass
     {0x202u, 0.66f, 1.05f, -1.0f},   // mount-b3 caverns: deep subterranean caves with warm pools
     {0x203u, 0.62f, 1.05f, -1.0f},   // mount-b4 chasm bridge: dark rock over glowing lava fissure
     {0x204u, 0.92f, 0.42f, -1.0f},   // mount-b5 lava cave: Mount Doom molten glow against dark obsidian
     {0x205u, 0.86f, 0.95f, -1.0f},   // mount-b6 BOSS Dragon lair: volcanic cavern, firelight on dragon scales
     // ---- Desert (C)
-    {0x301u, 0.34f, 0.95f, -1.0f},   // desert-c2 oasis/obelisks: golden-hour sandstone contrast
-    {0x302u, 0.30f, 0.95f, -1.0f},   // desert-c3 cliffs/scaffolds: dramatic sunlit canyon shadows
+    {0x301u, 0.44f, 0.95f, -1.0f},   // desert-c2 oasis/obelisks: golden-hour sandstone contrast
+    {0x302u, 0.56f, 0.95f, -1.0f},   // desert-c3 cliffs/scaffolds: dramatic sunlit canyon shadows
     {0x303u, 0.56f, 1.00f, -1.0f},   // desert-c4 sunken tomb: shaded chamber so the arcane vortex glows
-    {0x304u, 0.48f, 0.72f, -1.0f},   // desert-c5 BOSS Genie arena: golden-hour colosseum, glowing Genie & fires
+    {0x304u, 0.64f, 0.72f, -1.0f},   // desert-c5 BOSS Genie arena: golden-hour colosseum, glowing Genie & fires
     // ---- Forest (D)
     {0x400u, 0.60f, 1.00f, -1.0f},   // forest-d1 swamp: Dead Marshes emerald twilight
-    {0x401u, 0.42f, 1.00f, -1.0f},   // forest-d2 clearing: dappled dark-woodland shade
+    {0x401u, 0.52f, 1.00f, -1.0f},   // forest-d2 clearing: dappled dark-woodland shade
     {0x402u, 0.92f, 0.58f, -1.0f},   // forest-d3 night tree bridges: Mirkwood mist & golden lanterns
     {0x403u, 0.80f, 0.68f, -1.0f},   // forest-d4 hollow trunk: warm torchlit interior
     {0x404u, 0.82f, 0.85f, -1.0f},   // forest-d5 BOSS Spider Queen: misty dark canopy, glistening web & torches
@@ -239,30 +239,30 @@ inline constexpr LevelArt kLevelArt[] = {
     // ---- Town / Forsaken Province (G)
     {0x700u, 0.82f, 0.90f, -1.0f},   // town-g1 docks: eerie gothic horror night mist
     {0x701u, 0.80f, 0.85f, -1.0f},   // town-g2 burning square: dark-fantasy siege pyres at night
-    {0x703u, 0.68f, 1.15f,  0.12f},  // town-g4 plague catacombs: creepy dark crypt with readable arches
-    {0x704u, 0.52f, 1.15f,  0.38f},  // town-g5 BOSS Plague Fiend graveyard: torchlit Barrow-downs cobbled ring
+    {0x703u, 0.68f, 1.15f, -1.0f},   // town-g4 plague catacombs: creepy dark crypt with readable arches
+    {0x704u, 0.60f, 1.15f, -1.0f},   // town-g5 BOSS Plague Fiend graveyard: torchlit Barrow-downs cobbled ring
     // ---- Battlefield (H)
-    {0x800u, 0.68f, 1.15f,  0.18f},  // battle-h1 siege gate: grim Helm's Deep night with readable doors
-    {0x801u, 0.76f, 1.05f,  0.12f},  // battle-h2 trenches: fire-lit siege trenches & readable palisades
-    {0x802u, 0.82f, 0.80f,  0.10f},  // battle-h3 dark citadel: burning braziers over crimson abyss
+    {0x800u, 0.68f, 1.15f, -1.0f},   // battle-h1 siege gate: grim Helm's Deep night with readable doors
+    {0x801u, 0.76f, 1.05f, -1.0f},   // battle-h2 trenches: fire-lit siege trenches & readable palisades
+    {0x802u, 0.82f, 0.80f, -1.0f},   // battle-h3 dark citadel: burning braziers over crimson abyss
     {0x803u, 0.95f, 0.75f, -1.0f},   // battle-h4 BOSS Wraith tower: brooding storm-shrouded fiery deck
     // ---- Ice (I)
-    {0x900u, 0.48f, 0.68f, -1.0f},   // ice-i1 frozen docks: twilight glaciers & warm lantern boards
-    {0x902u, 0.50f, 0.80f, -1.0f},   // ice-i3 frozen mine: snowy cavern with deep rock contrast
-    {0x904u, 0.56f, 0.90f, -1.0f},   // ice-i5 BOSS Yeti peak: dramatic alpine storm contrast
+    {0x900u, 0.56f, 0.68f, -1.0f},   // ice-i1 frozen docks: twilight glaciers & warm lantern boards
+    {0x902u, 0.58f, 0.80f, -1.0f},   // ice-i3 frozen mine: snowy cavern with deep rock contrast
+    {0x904u, 0.62f, 0.90f, -1.0f},   // ice-i5 BOSS Yeti peak: dramatic alpine storm contrast
     // ---- Dream (J)
     {0xA01u, 0.95f, 0.75f, -1.0f},   // dream-j2 boardwalk/hedge: darker surreal night so lanterns pop
-    {0xA02u, 0.76f, 1.15f,  0.12f},  // dream-j3 haunted manor: creepy gothic woodwork & readable portraits
+    {0xA02u, 0.76f, 1.15f, -1.0f},   // dream-j3 haunted manor: creepy gothic woodwork & readable portraits
     {0xA04u, 0.82f, 1.05f, -1.0f},   // dream-j6 twisted alley: eerie violet-lit dark alley
     {0xA05u, 0.95f, 0.45f, -1.0f},   // dream-j5 BOSS Garm void: cosmic purple nebula & glowing ancient pillars
     // ---- Sky (K)
-    {0xB02u, 0.28f, 0.95f, -1.0f},   // sky-k3 cloud fortress: rich sunlit deck contrast
-    {0xB03u, 0.28f, 0.95f, -1.0f},   // sky-k4 sky galleons: warm ship shadows against bright clouds
-    {0xB04u, 0.36f, 0.95f, -1.0f},   // sky-k5 BOSS Sky arena: dramatic emerald-mist floating stone platform
+    {0xB02u, 0.50f, 0.95f, -1.0f},   // sky-k3 cloud fortress: rich sunlit deck contrast
+    {0xB03u, 0.48f, 0.95f, -1.0f},   // sky-k4 sky galleons: warm ship shadows against bright clouds
+    {0xB04u, 0.44f, 0.95f, -1.0f},   // sky-k5 BOSS Sky arena: dramatic emerald-mist floating stone platform
     // ---- Secret (S)
-    {0xC04u, 0.52f, 1.10f,  0.15f},  // secret-s5 canyon trench: readable canyon walls
-    {0xC06u, 0.35f, 1.00f, -1.0f},   // secret-s7 farm: crisp sunlit pasture
-    {0xC07u, 0.45f, 1.00f, -1.0f},   // secret-s8 hedge maze: shaded garden corridors
+    {0xC04u, 0.58f, 1.10f, -1.0f},   // secret-s5 canyon trench: readable canyon walls
+    {0xC06u, 0.42f, 1.00f, -1.0f},   // secret-s7 farm: crisp sunlit pasture
+    {0xC07u, 0.52f, 1.00f, -1.0f},   // secret-s8 hedge maze: shaded garden corridors
     {0xC08u, 0.65f, 0.75f, -1.0f},   // secret-s9 starfire: blazing cosmic fire without highlight clipping
     {0xFFFFFFFFu, -1.0f, 1.0f, -1.0f},   // (end marker; entries are added above it)
 };
@@ -327,11 +327,13 @@ inline float curve_at(const Values& v, float y) {
 // "land0,land1,pool0,pool1,floor0,floor1,emit0,emit1,reach0,reach1,pool_rt0,pool_rt1,knee0,knee1".
 struct Targets { float land[2], pool[2], floor[2], emit[2], reach[2], pool_rt[2], knee[2]; };
 inline constexpr int kTargetFields = 14;
+// [dark-world] irradiance below which the wide tail of the traced light is taken down, {daylight, crypt} (0 = off)
+inline constexpr float kEmitToe[2] = {0.03f, 0.08f};
 inline constexpr Targets kTargets[2] = {
     {{1.0f, 1.0f}, {1.0f, 1.0f}, {0.0f, 0.0f}, {1.0f, 1.0f}, {1.0f, 1.0f}, {1.0f, 1.0f}, {1.0f, 1.0f}},                 // arcade (unused)
     // Enhanced dark gothic fantasy profile: rich daylight shadow contrast on open stages, deep cinematic darkness in dungeons
     // and night realms with sculpted torch/lava/spell pools and a shadow floor that keeps architecture and detail readable.
-    {{0.48f, 0.07f}, {1.00f, 0.88f}, {0.52f, 0.22f}, {1.20f, 1.38f}, {0.78f, 0.58f}, {0.95f, 0.56f}, {0.82f, 0.68f}},   // enhanced
+    {{0.42f, 0.09f}, {1.00f, 0.88f}, {0.46f, 0.34f}, {1.30f, 1.60f}, {0.78f, 0.58f}, {0.95f, 0.56f}, {0.75f, 0.60f}},   // enhanced (dark world 2026-12-08: deeper fill, hotter pools)
 };
 inline const Targets& targets(int mood) {
     static Targets t[2] = {kTargets[0], kTargets[1]};
@@ -570,7 +572,7 @@ void relight_final(inout float3 c, float a, VsOut i, float3 base, float3 n) {
 // Development override: GDL_SCENE_LIGHTING_MOOD_EXPOSURE="ev_max_crypt" (current mood).
 struct ExposureArt { float ev_max_crypt; };
 inline const ExposureArt& exposure_art(int mood) {
-    static ExposureArt t[2] = {{0.5f}, {0.04f}};
+    static ExposureArt t[2] = {{0.5f}, {0.80f}};   // dark world: an unlit room may open (one at a third of the key by 0.8 stops): the darkest stages stay readable; the key itself is low
     static const bool once = [] {
         if (const char* e = std::getenv("GDL_SCENE_LIGHTING_MOOD_EXPOSURE"); e && *e)
             t[parse_mood(std::getenv("GDL_SCENE_LIGHTING_MOOD"))].ev_max_crypt = static_cast<float>(std::atof(e));
@@ -666,7 +668,7 @@ struct State {
         // albedo in the hue of its light map (relight_rt_normal / relight_rt_hue; unchanged when the mood does not apply)
         // (the normal before the G-buffer line, so that the weathering's G-buffer normal starts from it as well)
         static const char* const gb_line = "    o.gb = float4(oct_encode(n), cls * 4.0 + min(i.nv.w, 3.99), RELIGHT_AMBIENT(i));";
-        static const char* const al_line = "    o.al = float4(saturate(apply_gore_stains(base, i)), 1.0 - rc.fog_s);\n";
+        static const char* const al_line = "    o.al = float4(saturate(base * g_stain_mul + g_stain_add), 1.0 - rc.fog_s);\n";   // (text of scene_shaders.h PSRT since d507939f8)
         const size_t at_gb = source.find(gb_line, at), at_al = source.find(al_line, at);
         if (at_gb != std::string::npos && at_al != std::string::npos && at_al > at_gb) {
             source.insert(at_al + std::strlen(al_line), "    o.al.rgb *= relight_rt_hue(i);   // lighting mood (scene_relight.h)\n");
@@ -728,7 +730,7 @@ struct State {
     // only trims (a bright pool darkens the room a little, an unlit room opens a little), so dark stays visibly dark.
     template <class X> void exposure(X& x, bool rt, const Values* v = nullptr) const {
         (void)rt;
-        if (mood >= kEnhanced) { x.ev_min = -0.25f; x.ev_max = 0.28f; x.key = 0.11f; x.strength = 0.5f; x.toe = 0.22f; x.bloom = 0.85f; }
+        if (mood >= kEnhanced) { x.ev_min = -0.30f; x.ev_max = 0.20f; x.key = 0.095f; x.strength = 0.5f; x.toe = 0.22f; x.bloom = 0.85f; }
         if (mood > kArcade && v) {
             // [art-light] how far the eye opens follows the art direction: a daylight level may open by the mood's limit, a crypt
             // hardly at all (the whole-game pass found the moody exposure lifting dark levels above arcade: mount-b5 44 -> 76,
@@ -758,17 +760,18 @@ struct State {
         r.bounce_world = 0.92f;
         r.bounce_gain = 0.26f;
         r.bounce_lo = 0.56f;
-        static const char* const caps = std::getenv("GDL_SCENE_LIGHTING_MOOD_RTCAPS");   // development: "shadow_world,shadow_far,ao_world,ao_actor"
-        if (caps && *caps) {
-            float c[4] = {-1, -1, -1, -1};
-            std::sscanf(caps, "%f,%f,%f,%f", c, c + 1, c + 2, c + 3);
-            if (c[0] >= 0) r.shadow_world = c[0];
-            if (c[1] >= 0) r.shadow_far = c[1];
-            if (c[2] >= 0) r.ao_world = c[2];
-            if (c[3] >= 0) r.ao_actor = c[3];
-        }
         r.emit_scale = v.rt_emit; r.reach_scale = v.rt_reach; r.knee_scale = v.rt_knee;   // lightfix: tighter, brighter pools of traced light
         r.world_floor = 0.46f;                     // lightfix: traced shadows / occlusion keep nearly half the compressed baked light
+        r.emit_toe = lerp(kEmitToe[0], kEmitToe[1], v.darkness);   // [dark-world] the traced light's grey tail (rt_shaders.hlsl PSComposite)
+        // development: "shadow_world,shadow_far,ao_world,ao_actor,self_floor,bounce_world,bounce_gain,bounce_lo,world_floor,emit_toe"
+        static const char* const caps = std::getenv("GDL_SCENE_LIGHTING_MOOD_RTCAPS");
+        if (caps && *caps) {
+            float c[10] = {-1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
+            std::sscanf(caps, "%f,%f,%f,%f,%f,%f,%f,%f,%f,%f", c, c + 1, c + 2, c + 3, c + 4, c + 5, c + 6, c + 7, c + 8, c + 9);
+            float* dst[10] = {&r.shadow_world, &r.shadow_far, &r.ao_world, &r.ao_actor, &r.self_floor, &r.bounce_world, &r.bounce_gain,
+                              &r.bounce_lo, &r.world_floor, &r.emit_toe};
+            for (int k = 0; k < 10; ++k) if (c[k] >= 0) *dst[k] = c[k];
+        }
     }
 };
 

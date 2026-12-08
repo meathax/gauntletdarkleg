@@ -15,9 +15,11 @@ struct PadState {
     // value at the same tick. 0 everywhere = the original game.
     std::uint8_t flags=0;
 };
-// PadState::flags: this player may walk to the secret code characters on the select screen (setting
-// code_characters of the PC the player sits at; runtime/code_characters.h). A cosmetic model choice.
+// PadState::flags: per-player choices that travel with the input so every peer simulates them deterministically.
+// kPadCodeCharacters: this player may walk to the secret code characters on the select screen (runtime/code_characters.h).
+// kPadSmoothAnalog: this player uses smooth analog movement (analog deadzone is pre-applied to x/y before sending).
 inline constexpr std::uint8_t kPadCodeCharacters=1u;
-inline constexpr std::uint8_t kPadKnownFlags=kPadCodeCharacters;
+inline constexpr std::uint8_t kPadSmoothAnalog=2u;
+inline constexpr std::uint8_t kPadKnownFlags=kPadCodeCharacters|kPadSmoothAnalog;
 
 } // namespace gdl

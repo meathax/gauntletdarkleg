@@ -150,6 +150,8 @@ class VoodooState {
 public:
     explicit VoodooState(Backend* backend);
     ~VoodooState();
+    void set_backend(Backend* backend);
+    Backend* backend() const {return backend_;}
     void reset();
     void restore_checkpoint(const uint32_t* words,size_t count);
     void set_init_enable(uint32_t value){init_enable_=value;}
@@ -198,9 +200,13 @@ private:
     TextureInfo prepare_texture(unsigned index);
     void ncc_write(Tmu& tmu,uint32_t index,uint32_t value);
     bool fill_draw_state(DrawState& state);
+    void flush_checkpoint_fb();
     uint32_t expand_lfb(uint32_t lfbmode,uint32_t data,uint32_t color[2],uint16_t depth[2]) const;
 
     Backend* backend_;
+    std::vector<uint8_t> checkpoint_fb_;
+    std::array<uint32_t,3> checkpoint_offsets_{{0xffffffffu,0xffffffffu,0xffffffffu}};
+    uint32_t checkpoint_aux_=0;
     std::unique_ptr<glide::Decoder> decoder_;
     std::unique_ptr<glide::Packet> packet_;
     std::array<uint32_t,256> fbi_{};

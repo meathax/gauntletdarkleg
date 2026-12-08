@@ -18,6 +18,7 @@
 // Everything a hook does depends only on guest state and the seat table, so every PC of an online party
 // does the same at the same instruction (the seat table travels with the party's checkpoints).
 #include "console_play.h"
+#include <atomic>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -71,6 +72,43 @@ struct Capture { int slot=-1; std::string name; std::vector<uint8_t> block; bool
 std::vector<Capture> poll(const console::Ram &ram,unsigned owned);
 // Simulation thread: forget what was captured and brought in (a board reset, a checkpoint).
 void reset_tracking();
+
+// ---- Player slot on the character select screen (docs/pc_front_end.md, "Player slot": LB / RB).
+// A choosing player (record state 4 while the game is on its select screen, state 0x400A) moves to a free slot
+// (record state 0, not in the game): the game's whole player record, the slot's passport block and class table and
+// the in-game bit change places with the free slot's, and the hero's seat goes with them. The game then loads the
+// character data and the panel of the new slot itself (record +0x960 = 0, as after a continue), and the game's own
+// HudPanelSet / PlayerPanelSetup are run for the slot left behind so its panel is an empty one again. It happens at
+// CsCountdownUpdate's entry, the select screen's per-frame call between the game's own routines, so the game never
+// sees half a move. Local play only: a party's slots are the host's seats.
+constexpr uint32_t kSelectScreen=0x400Au, kGameStateWord=0x8021CC00u, kInGameWord=0x8021CC44u, kWaitingWord=0x8021CC20u;
+constexpr uint32_t kClasses=0x80193110u, kClassesBytes=0x140u;                 // G_PP_CLASSES: PassportClasses[4]
+constexpr uint32_t kLatched=0x8021D790u, kRepeat=0x8021D6E0u, kLatch100=0x8021D710u; // per-player switch words
+constexpr uint32_t kRecIndex=0x0u, kRecState=0xC8u, kRecDataLoaded=0x960u;
+constexpr uint32_t kHudPanelSet=0x80021FE0u, kPlayerPanelSetup=0x80082B50u;   // HudPanelSet(player, code), PlayerPanelSetup(player)
+// Whether `from` may move to `to` now.
+bool can_move(const console::Ram &ram,int from,int to);
+// Simulation thread: the move itself (guest memory, the seats and what this module tracks per slot). False: nothing changed.
+bool move_player(const console::Ram &ram,int from,int to);
+// The request and its answer (inline: the platform layer asks without linking this module's hooks).
+inline std::atomic<uint32_t> move_request{0};   // 0x100 | from << 2 | to; 0 none
+inline std::atomic<uint32_t> move_done{0};      // serial << 8 | ok << 4 | from << 2 | to
+// Any thread: ask for a move at the select screen's next frame. False while another request waits.
+inline bool request_move(int from,int to){
+    if(from<0||from>3||to<0||to>3||from==to)return false;
+    uint32_t none=0;
+    return move_request.compare_exchange_strong(none,0x100u|uint32_t(from)<<2|uint32_t(to),std::memory_order_acq_rel);
+}
+// Any thread: withdraw a request the game has not taken.
+inline void cancel_move(){move_request.store(0,std::memory_order_release);}
+// The latest request the game took: `serial` counts them (0: none yet).
+struct MoveResult { uint32_t serial=0; int from=-1,to=-1; bool ok=false; };
+inline MoveResult move_result(){
+    const uint32_t v=move_done.load(std::memory_order_acquire);
+    return {v>>8,int((v>>2)&3u),int(v&3u),((v>>4)&1u)!=0};
+}
+// Simulation thread, after a move: per-slot host state kept elsewhere changes places too (runtime.cpp).
+extern void (*on_move)(int from,int to);
 
 // gdl_step_predecoded, before the instruction at pc runs. May transfer (never returns then).
 void step(struct ::recomp_context *ctx,const console::Ram &ram,uint32_t pc,uint32_t raw);

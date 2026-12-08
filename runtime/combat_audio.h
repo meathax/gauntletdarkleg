@@ -16,10 +16,15 @@ enum CombatSound : unsigned {
     BowSnap = 1, SurfaceTick = 2, CreatureThud = 4,
     BoneClatter = 8, WoodKnock = 16, StoneThud = 32, MeatSlap = 64, SlimeSplat = 128, IceShatter = 256,
     GoreBurstSplat = 512,
+    KillConfirm = 1024,
+    SpawnerKill = 2048,
 };
-inline constexpr unsigned kCombatVoices = 10;
+inline constexpr unsigned kCombatVoices = 12;
 inline constexpr unsigned kSyntheticGoreMask =
     BoneClatter | WoodKnock | StoneThud | MeatSlap | SlimeSplat | IceShatter | GoreBurstSplat;
+
+// Toggleable via Options > Audio > Kill sound (default on; off in stock arcade view).
+inline std::atomic<bool> kill_sound_enabled{true};
 
 // When HD Sound is active, 3D spatialized gore/gib foley plays via SoundEngine ("GORE/*") and the synthetic
 // sine-wave gore beeps above are muted. Switching Settings > Audio > HD sound to Original clears this flag.
@@ -74,8 +79,18 @@ struct CombatVoices {
     std::array<float, kCombatVoices> remaining{};
     std::array<float, kCombatVoices> low{};      // one-pole low-pass state (thuds, slaps)
     uint32_t noise = 5489u;
+    uint32_t kill_step = 0u;                     // subtle pitch variation across consecutive kills
+    float kill_pitch = 1.0f;
     void mix(std::vector<float>& stereo, double rate, unsigned events) {
-        constexpr float durations[kCombatVoices] = {.036f, .022f, .065f, .030f, .048f, .095f, .085f, .105f, .155f, .165f};
+        constexpr float durations[kCombatVoices] = {
+            .036f, .022f, .065f, .030f, .048f, .095f, .085f, .105f, .155f, .165f,
+            .195f, // 10: KillConfirm (crisp dark gothic kill confirmation)
+            .580f  // 11: SpawnerKill (resonant dark gothic cathedral bell + obsidian shatter)
+        };
+        if (events & KillConfirm) {
+            constexpr float kSteps[4] = {1.000f, 1.028f, 0.986f, 1.045f};
+            kill_pitch = kSteps[(kill_step++) & 3u];
+        }
         for (unsigned i = 0; i < kCombatVoices; ++i)
             if (events & (1u << i)) { remaining[i] = durations[i]; low[i] = 0.f; }
         const float step = 1.f / static_cast<float>(rate);
@@ -84,11 +99,12 @@ struct CombatVoices {
             if (std::all_of(remaining.begin(), remaining.end(), [](float r) { return r <= 0; })) break;
             noise = noise * 1664525u + 1013904223u;
             const float hiss = float(noise >> 8) / 8388608.f - 1.f;
-            float sample = 0;
+            float sample_l = 0.f, sample_r = 0.f;
             for (unsigned i = 0; i < kCombatVoices; ++i) {
                 if (remaining[i] <= 0) continue;
                 const float t = durations[i] - remaining[i];
                 const float env = remaining[i] / durations[i];
+                float sample = 0.f;
                 switch (i) {
                 case 0: case 1: case 2: {        // bow snap, surface tick, creature thud
                     const float hz = i == 0 ? 740.f : i == 1 ? 2450.f : 105.f;
@@ -126,14 +142,119 @@ struct CombatVoices {
                     sample += env * env * (.014f * low[i] + .011f * env * thump) + crunch;
                     break;
                 }
+                case 10: {                       // KillConfirm: crisp, subtle, catchy dark-gothic kill confirmation
+                    const float p = kill_pitch;
+                    // 1) Ultra-tight steel/bone hit-confirm click (0..18 ms)
+                    const float click_env = t < 0.018f ? (1.f - t / 0.018f) : 0.f;
+                    const float click = click_env * click_env * (
+                        0.052f * std::sin(tau * 2680.f * p * t) +
+                        0.034f * std::sin(tau * 4120.f * p * t) +
+                        0.018f * hiss);
+                    // 2) Subtle chesty sub-thump (0..45 ms)
+                    const float thump_env = std::exp(-t * 58.f);
+                    const float thump = thump_env * 0.044f * std::sin(tau * (128.f - 62.f * std::min(t / 0.045f, 1.f)) * t);
+                    // 3) Dark gothic obsidian minor-fifth chime (D5 + A5 + faint F6 harmonic shimmer, gentle stereo width)
+                    const float attack = std::min(1.f, t / 0.005f);
+                    const float bell_env = attack * std::exp(-t * 17.5f);
+                    const float shim_env = attack * std::exp(-t * 26.0f);
+                    const float f1 = 587.33f * p;  // D5
+                    const float f2 = 880.00f * p;  // A5 (dark gothic fifth)
+                    const float f3 = 1396.9f * p;  // F6 (minor third shimmer)
+                    const float bl = bell_env * (0.046f * std::sin(tau * f1 * t) + 0.030f * std::sin(tau * (f2 * 1.003f) * t))
+                                   + shim_env * 0.016f * std::sin(tau * f3 * t);
+                    const float br = bell_env * (0.046f * std::sin(tau * (f1 * 0.998f) * t) + 0.030f * std::sin(tau * f2 * t))
+                                   + shim_env * 0.016f * std::sin(tau * (f3 * 1.004f) * t);
+                    sample_l += click + thump + bl;
+                    sample_r += click + thump + br;
+                    remaining[i] -= step;
+                    continue;
                 }
+                case 11: {                       // SpawnerKill: distinct dark gothic cathedral seal-shatter & resonant bell chord
+                    low[i] += .16f * (hiss - low[i]);
+                    // 1) Heavy obsidian shatter + deep sub-bass drop (0..110 ms)
+                    const float drop_env = std::exp(-t * 24.f);
+                    const float sub_hz = 148.f - 104.f * std::min(t / 0.11f, 1.f);
+                    const float drop = drop_env * (0.095f * std::sin(tau * sub_hz * t) + 0.038f * low[i]);
+                    const float crack_env = t < 0.042f ? (1.f - t / 0.042f) : 0.f;
+                    const float crack = crack_env * crack_env * (
+                        0.055f * std::sin(tau * 1820.f * t) +
+                        0.036f * std::sin(tau * 3240.f * t) +
+                        0.026f * hiss);
+                    // 2) Resonant dark gothic minor cathedral toll (D4 + A4 + F5 + shimmering E6 overtone)
+                    const float atk = std::min(1.f, t / 0.012f);
+                    const float ch_env = atk * std::exp(-t * 5.6f);
+                    const float hi_env = atk * std::exp(-t * 9.5f);
+                    const float tl = ch_env * (0.068f * std::sin(tau * 293.66f * t) + 0.050f * std::sin(tau * 441.2f * t) + 0.034f * std::sin(tau * 698.46f * t))
+                                   + hi_env * (0.022f * std::sin(tau * 1174.66f * t) + 0.014f * std::sin(tau * 1318.51f * t));
+                    const float tr = ch_env * (0.068f * std::sin(tau * 294.40f * t) + 0.050f * std::sin(tau * 440.0f * t) + 0.034f * std::sin(tau * 700.20f * t))
+                                   + hi_env * (0.022f * std::sin(tau * 1178.00f * t) + 0.014f * std::sin(tau * 1315.20f * t));
+                    sample_l += drop + crack + tl;
+                    sample_r += drop + crack + tr;
+                    remaining[i] -= step;
+                    continue;
+                }
+                }
+                sample_l += sample;
+                sample_r += sample;
                 remaining[i] -= step;
             }
-            for (unsigned ch = 0; ch < 2; ++ch)
-                stereo[n+ch] = std::clamp(stereo[n+ch] + sample, -1.f, 1.f);
+            stereo[n]     = std::clamp(stereo[n]     + sample_l, -1.f, 1.f);
+            stereo[n + 1] = std::clamp(stereo[n + 1] + sample_r, -1.f, 1.f);
         }
     }
 };
+
+// Read-only per-frame tracker over player kill (P_KILLS +0x1CC) and spawner kill (P_GENERATORS +0x1D0) counters.
+// Fires KillConfirm / SpawnerKill on the exact frame a player kills an enemy or destroys a monster spawner.
+struct KillSoundTracker {
+    struct Slot {
+        bool valid = false;
+        uint32_t kills = 0;
+        uint32_t gens = 0;
+    };
+    std::array<Slot, 4> slots{};
+    bool was_play = false;
+
+    template <class ReadU32>
+    void poll(ReadU32 &&read_u32) {
+        constexpr uint32_t kGameState = 0x8021CC00u;
+        constexpr uint32_t kPlayers = 0x8021E3F0u, kStride = 0x964u;
+        constexpr uint32_t kState = 0xC8u, kKills = 0x1CCu, kGens = 0x1D0u;
+        const bool in_play = (read_u32(kGameState) == 0x400Fu);
+        if (!in_play) {
+            if (was_play) { for (auto &s : slots) s.valid = false; was_play = false; }
+            return;
+        }
+        was_play = true;
+        const bool enabled = kill_sound_enabled.load(std::memory_order_relaxed);
+        unsigned fire_mask = 0u;
+        for (uint32_t p = 0; p < 4u; ++p) {
+            const uint32_t rec = kPlayers + p * kStride;
+            const bool active = (read_u32(rec + kState) == 1u);
+            auto &s = slots[p];
+            if (!active) { s.valid = false; continue; }
+            const uint32_t k = read_u32(rec + kKills);
+            const uint32_t g = read_u32(rec + kGens);
+            if (!s.valid) {
+                s.valid = true; s.kills = k; s.gens = g;
+                continue;
+            }
+            if (enabled) {
+                // Guard against profile load / reset jumps (> 20 kills or > 8 spawners in a single frame)
+                if (k > s.kills && (k - s.kills) <= 20u) fire_mask |= KillConfirm;
+                if (g > s.gens && (g - s.gens) <= 8u) fire_mask |= SpawnerKill;
+            }
+            s.kills = k;
+            s.gens = g;
+        }
+        if (fire_mask) pending_combat_sounds.fetch_or(fire_mask, std::memory_order_relaxed);
+    }
+};
+
+inline KillSoundTracker &kill_sound_tracker() {
+    static KillSoundTracker t;
+    return t;
+}
 
 // Sound of a chunk of `material` (gdl::scene::GoreMaterial as an integer) touching the floor; 0 = silent.
 // first: the first contact (later hops of bone and wood clatter again, the rest only sound once).

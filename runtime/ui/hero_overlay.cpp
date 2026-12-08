@@ -1,4 +1,5 @@
 #include "ui/hero_overlay.h"
+#include "ui/slot_plate_art.h"
 #include "move_file_retry.h"
 #include "hero_roster.h"
 #include "code_char_art.h"
@@ -397,7 +398,54 @@ bool select_wanted() {
     return false;
 }
 
-void draw_select(float ui_scale, bool side_bands) {
+// Gothic shoulder-button plates flank the arcade's own player number.
+static void slot_prompt(ImDrawList *l, int p, int style, float pic_x, float pic_y, float u) {
+    static ImTextureData *plate = [] {
+        R::Image image;
+        image.w = art::kSlotPlateWidth;
+        image.h = art::kSlotPlateHeight;
+        image.rgba.reserve(std::size(art::kSlotPlate));
+        for (uint32_t texel : art::kSlotPlate) {
+            const uint32_t gray = texel & 0xff;
+            image.rgba.push_back(IM_COL32(gray, gray, gray, texel >> 8));
+        }
+        ImTextureData *texture = make_texture(image.w, image.h);
+        upload(texture, 0, 0, image);
+        return texture;
+    }();
+
+    constexpr float column_x[] = {0, 112, 288, 400};
+    constexpr const char *labels[][2] = {{"LB", "RB"}, {"L1", "R1"}, {"L", "R"}};
+    const auto &buttons = labels[style == 1 ? 1 : style == 2 ? 2 : 0];
+    const float mid = pic_x + (column_x[p] + 56.0f) * u, cy = pic_y + 38.5f * u;
+    const ImVec2 half(13.0f * u, 6.9f * u);
+    const ImU32 accent = rgb(R::player_colour(p));
+    const float px = std::round(10.7f * u);
+    ImFont *font = semibold();
+
+    for (int i = 0; i < 2; ++i) {
+        const float side = i == 0 ? -1.0f : 1.0f;
+        const ImVec2 center(mid + side * 30.5f * u, cy);
+        l->AddImage(plate->GetTexRef(), center - half, center + half);
+        const ImVec2 size = measure(font, px, buttons[i]);
+        const ImFontGlyph *cap = font->GetFontBaked(px)->FindGlyph(buttons[i][0]);
+        const ImVec2 at(std::round(center.x - size.x * 0.5f), std::round(cy - (cap->Y0 + cap->Y1) * 0.5f));
+        text(l, font, px, at, kIvory, buttons[i]);
+        l->AddText(font, px, at + ImVec2(std::max(1.0f, std::round(0.33f * u)), 0), kIvory, buttons[i]);
+
+        // Each arrow is cut like a gemstone, with a pewter setting and a lit upper facet.
+        const float x = mid + side * 12.3f * u;
+        const ImVec2 tip(x + side * 3.3f * u, cy), top(x - side * 2.8f * u, cy - 3.4f * u);
+        const ImVec2 heel(x - side * 1.5f * u, cy), bottom(top.x, cy + 3.4f * u);
+        l->AddTriangleFilled(tip, top, heel, mix(accent, kIvory, 0.36f));
+        l->AddTriangleFilled(tip, heel, bottom, mix(accent, kPewterDark, 0.26f));
+        const ImVec2 outline[] = {tip, top, heel, bottom};
+        l->AddPolyline(outline, 4, kPewter, std::max(1.0f, 0.65f * u), ImDrawFlags_Closed);
+    }
+}
+
+
+void draw_select(float ui_scale, bool side_bands, const std::array<int, 4> &slot_prompts) {
     const auto &sn = snap();
     if (!sn.select.active) return;
     const ImVec2 display = ImGui::GetIO().DisplaySize;
@@ -414,8 +462,12 @@ void draw_select(float ui_scale, bool side_bands) {
     const float s = std::clamp(display.y / 1080.0f, 0.5f, 4.0f) * std::clamp(ui_scale, 0.75f, 1.5f);
     // Free bands beside the picture (16:9 with aspect "original" / widescreen): nothing is drawn. The side-band hero
     // cards were removed (2026-12-02): the arcade's own bottom HUD shows the same class, statistics and level.
-    if (band >= 150.0f * s) return;
     ui::apply_style(s);
+    for (int p = 0; p < 4; ++p) {
+        const R::SelectPlayer &pl = sn.select.players[size_t(p)];
+        if (slot_prompts[size_t(p)] >= 0 && pl.shown && !pl.chosen) slot_prompt(l, p, slot_prompts[size_t(p)], pic_x, pic_y, u);
+    }
+    if (band >= 150.0f * s) return;
     for (int p = 0; p < 4; ++p) {
         const R::SelectPlayer &pl = sn.select.players[size_t(p)];
         if (!pl.shown) continue;
@@ -825,6 +877,16 @@ void service(Platform &platform) {
             if (t - s.select_since > 2.5 && !s.select_done_n[size_t(std::min(shown, 4))] && all_chosen_or_choosing) {
                 s.select_done_n[size_t(std::min(shown, 4))] = true;
                 platform.request_capture((std::filesystem::u8path(s.diag_dir) / ("hero_select_" + std::to_string(shown) + "p.ppm")).u8string());
+            }
+            // And one per set of occupied slots (player slot changes, LB / RB): hero_select_slots_<mask>.ppm.
+            unsigned mask = 0;
+            for (int p = 0; p < 4; ++p) mask |= sn.select.players[size_t(p)].shown ? 1u << p : 0u;
+            static double mask_since = -1; static unsigned mask_now = 0; static bool mask_done[16] = {};
+            if (mask != mask_now) { mask_now = mask; mask_since = t; }
+            else if (t - mask_since > 1.2 && t - s.select_since > 3.2 && !mask_done[mask]) {
+                mask_done[mask] = true;
+                char name[40]; std::snprintf(name, sizeof name, "hero_select_slots_%x.ppm", mask);
+                platform.request_capture((std::filesystem::u8path(s.diag_dir) / name).u8string());
             }
         } else { s.select_players = shown; s.select_since = -1; }
         const bool on_title = platform.front_end_screen() == FrontEndScreen::Title && !platform.front_end_confirming() && sn.roster_valid &&

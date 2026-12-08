@@ -138,6 +138,16 @@ constexpr uint32_t tmu_ram_bytes=4u<<20,tmu_mask=tmu_ram_bytes-1,page_shift=12;
 VoodooState::VoodooState(Backend* backend):backend_(backend),decoder_(std::make_unique<glide::Decoder>()),packet_(std::make_unique<glide::Packet>()){reset();}
 VoodooState::~VoodooState()=default;
 
+void VoodooState::set_backend(Backend* backend) {
+    if(backend_==backend)return;
+    backend_=backend;
+    if(backend_) {
+        fog_sent_=false;
+        for(auto& t:tmu_)t.cache.clear();
+        flush_checkpoint_fb();
+    }
+}
+
 void VoodooState::reset() {
     fbi_.fill(0);fbi_startw_=fbi_dwdx_=fbi_dwdy_=0;
     for(auto& t:tmu_) {
@@ -148,6 +158,7 @@ void VoodooState::reset() {
     fogblend_.fill(0);fogdelta_.fill(0);++fog_epoch_;fog_sent_=false;
     sverts_=0;front_=0;back_=1;buffers_=2;
     lfb_raw_.clear();lfb_pipe_.clear();
+    checkpoint_fb_.clear();
     ++census.resets;
 }
 
@@ -173,26 +184,33 @@ void VoodooState::restore_checkpoint(const uint32_t* words,size_t count) {
     std::vector<uint8_t> fb(2*1024*1024);ar.bytes(fb.data(),fb.size());
     std::array<uint32_t,3> offsets{};uint32_t aux=0;ar(offsets,aux);
     fog_sent_=false;++fog_epoch_;lfb_raw_.clear();lfb_pipe_.clear();
-    if(!backend_||!rowpixels_||rowpixels_>4096||yorigin_>4095)return;
+    checkpoint_fb_=std::move(fb);checkpoint_offsets_=offsets;checkpoint_aux_=aux;
+    flush_checkpoint_fb();
+}
+
+void VoodooState::flush_checkpoint_fb() {
+    if(!backend_||checkpoint_fb_.empty())return;
+    if(!rowpixels_||rowpixels_>4096||yorigin_>4095){checkpoint_fb_.clear();return;}
     const uint32_t rows=yorigin_+1;
     std::vector<LfbPixel> pixels;pixels.reserve(rowpixels_);
-    auto word=[&](uint64_t at){return uint16_t(fb[at]|uint16_t(fb[at+1])<<8);};
+    auto word=[&](uint64_t at){return uint16_t(checkpoint_fb_[at]|uint16_t(checkpoint_fb_[at+1])<<8);};
     for(unsigned target=0;target<3;++target) {
-        if(offsets[target]==0xffffffffu)continue;
+        if(checkpoint_offsets_[target]==0xffffffffu)continue;
         for(uint32_t y=0;y<rows;++y) {
             pixels.clear();
             for(uint32_t x=0;x<rowpixels_;++x) {
-                const uint64_t address=uint64_t(offsets[target])+2*(uint64_t(y)*rowpixels_+x);
-                if(address+1>=fb.size())break;
+                const uint64_t address=uint64_t(checkpoint_offsets_[target])+2*(uint64_t(y)*rowpixels_+x);
+                if(address+1>=checkpoint_fb_.size())break;
                 const auto color=word(address);LfbPixel p;p.x=x;p.y=y;p.has_rgb=true;
                 p.rgba=0xff000000u|uint32_t(((color>>11)*255)/31)<<16|uint32_t((((color>>5)&63)*255)/63)<<8|uint32_t((color&31)*255/31);
-                const uint64_t depth=uint64_t(aux)+2*(uint64_t(y)*rowpixels_+x);
-                if(depth+1<fb.size()){p.depth=word(depth);p.has_depth=true;}
+                const uint64_t depth=uint64_t(checkpoint_aux_)+2*(uint64_t(y)*rowpixels_+x);
+                if(depth+1<checkpoint_fb_.size()){p.depth=word(depth);p.has_depth=true;}
                 pixels.push_back(p);
             }
             if(!pixels.empty())backend_->lfb_raw(target,(1u<<9)|(1u<<10),pixels.data(),pixels.size());
         }
     }
+    checkpoint_fb_.clear();
 }
 
 void VoodooState::passive(uint32_t chipmask,uint32_t index,uint32_t value) {
@@ -452,6 +470,18 @@ void VoodooState::draw_triangle() {
 }
 
 void VoodooState::vertex_packet(const uint32_t* words,size_t count) {
+    if(!backend_) {
+        if(count) {
+            // Packet type 3 header word carries sSetupMode assumptions via decoder; only decode if tiny,
+            // otherwise skip full vertex unpacking and triangle setup while Source B owns display.
+            const uint32_t header=words[0];
+            if((header&7u)==3u) {
+                // Packet 3 load/draw triangles: sverts_ resets at end of strip/list; no GPU consumer is attached.
+                sverts_=0;
+                return;
+            }
+        }
+    }
     // Scratch owned by this object, not function-local statics: see tables().
     glide::Packet& packet=*packet_;
     const auto status=decoder_->decode_into(packet,words,count,0);
@@ -477,6 +507,7 @@ void VoodooState::vertex_packet(const uint32_t* words,size_t count) {
 
 void VoodooState::setup_and_draw_triangle() {
     ++census.setup_triangles;
+    if(!backend_)return;
     // Same rule as the software device (check_setup): coordinates outside
     // signed 12.4 or not finite saturate, every vertex alike. An unclipped
     // triangle that leaves the framebuffer needs nothing here: the render
@@ -565,6 +596,7 @@ bool VoodooState::fill_draw_state(DrawState& s) {
 }
 
 void VoodooState::triangle() {
+    if(!backend_){++census.triangles;return;}
     flush_lfb();
     DrawState s;
     if(!fill_draw_state(s)){++census.null_target;return;}
@@ -641,6 +673,7 @@ void VoodooState::triangle() {
 }
 
 void VoodooState::fastfill() {
+    if(!backend_){++census.fastfills;return;}
     flush_lfb();
     DrawState s;
     ++census.fastfills;
@@ -660,6 +693,7 @@ void VoodooState::fastfill() {
 
 void VoodooState::swap(uint32_t command) {
     flush_lfb();
+    checkpoint_fb_.clear();
     ++census.swaps;++census.swap_command[command];
     if(!bits(command,9)){front_=(front_+1)%buffers_;back_=(front_+1)%buffers_;}
 }
@@ -707,6 +741,7 @@ uint32_t VoodooState::expand_lfb(uint32_t lfbmode,uint32_t data,uint32_t color[2
 
 void VoodooState::write_lfb(uint32_t byte_offset,uint32_t data,uint32_t mem_mask) {
     ++census.lfb_words;
+    if(!backend_)return;
     const uint32_t lfbmode=fbi_[lfbMode],fbzmode=fbi_[fbzMode];
     ++census.lfb_mode[lfbmode];++census.lfb_fbzmode[fbzmode];
     if(bits(lfbmode,12)){data=__builtin_bswap32(data);mem_mask=__builtin_bswap32(mem_mask);}

@@ -52,6 +52,7 @@ struct PcSettings {
     std::string attract_sound="off";        // off|on: off mutes the arcade attract audio and loops the castle theme over the title fly-overs
     std::string audio_ducking="on";         // off|on: the music dips under the narrator (needs audio_voice = enhanced)
     std::string audio_sound_design="enhanced";  // original|enhanced: host sound engine with the gothic sound map (docs/audio/SOUND_ENGINE.md)
+    std::string audio_kill_sound="on";          // off|on: subtle dark gothic kill confirmation & spawner destruction sounds
     float ui_scale=1.0f;
 
     // ---- Enhancement and GPU options. High-speed GPU gameplay is enabled by default,
@@ -95,7 +96,7 @@ struct PcSettings {
     bool interpolation=true;              // interpolate between logic frames (scene source)
     std::string interpolation_latency="automatic"; // automatic|smoothest (3 fields)
     std::string frame_generation="off";   // off|dlss_g|fsr_fg (vendor frame generation; an older file's "interpolation" sets interpolation=1)
-    std::string dlss_preset="auto";       // auto (M for DLAA)|j|k|l|m
+    std::string dlss_preset="auto";       // auto (K for DLAA)|j|k|l|m
     bool low_latency=false;               // NVIDIA Reflex
     bool vrr=true;                        // VRR-aware pacing
     // CRT / post chain (docs/post_chain.md, "Presenter stage"): the look, its

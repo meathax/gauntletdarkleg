@@ -457,11 +457,14 @@ void CSFogMap(uint3 id : SV_DispatchThreadID) {
         RWTexture2D<float4> level = ResourceDescriptorHeap[lf_u1.x];
         static const float k5[5] = {1.0, 4.0, 6.0, 4.0, 1.0};
         static const float k3[3] = {1.0, 2.0, 1.0};
+        float2 sv[25];
         float sum = 0.0, wsum = 0.0;
         for (int y = -2; y <= 2; ++y) for (int x = -2; x <= 2; ++x) {
+            const int idx = (y + 2) * 5 + (x + 2);
             int2 w = wc + int2(x, y);
-            if (any(w < org) || any(w >= org + N)) continue;
-            float4 v = src[fog_mod(w, N)];
+            if (any(w < org) || any(w >= org + N)) { sv[idx] = float2(0.0, 0.0); continue; }
+            float2 v = src[fog_mod(w, N)].xy;
+            sv[idx] = v;
             if (v.y < 0.5) continue;
             float wt = k5[x + 2] * k5[y + 2];
             sum += v.x * wt; wsum += wt;
@@ -488,7 +491,7 @@ void CSFogMap(uint3 id : SV_DispatchThreadID) {
             w_norm += kw;
             if (cv.y > 0.5) c_low = min(c_low, cv.x);
             if ((x != 0 || y != 0) && conf > 0.5) {
-                float4 nv = src[wt_idx];
+                float2 nv = sv[(y + 2) * 5 + (x + 2)];
                 const float dist_w = (abs(x) <= 1 && abs(y) <= 1) ? 1.0 : 0.55;
                 if (nv.y > 0.5 && nv.x > lvl + 0.85 && nv.x < lvl + 16.0)
                     ledge = max(ledge, saturate((nv.x - lvl - 0.85) * 0.38) * dist_w);
@@ -504,7 +507,7 @@ void CSFogMap(uint3 id : SV_DispatchThreadID) {
             float target_clamped = min(raw_t, c_ref + slack);
             // ... and the blur may not drag a floor that is part of the envelope (a platform, a ledge, a wide stair) down to a
             // lower floor beside it: the level sagged over the last cells of every platform and the mist cleared along its rim
-            const float4 self_env = src[t];
+            const float2 self_env = sv[12];
             if (c.y > 0.5 && self_env.y > 0.5 && self_env.x > c.x - 0.35)
                 target_clamped = max(target_clamped, c.x - lerp(0.90, 0.08, smoothstep(1.8, 3.0, c.x - raw_t)));
             float k_lvl = 1.0 - exp(-max(lf.z, 0.008) * 3.5);
@@ -939,7 +942,7 @@ float3 fog_light_lookup(float2 pix, float zq) {
 // The four froxel columns round a pixel and their weights (bilinear x the depth test against the column's nearest surface):
 // the same for the air (volume_lookup, rt_volume.hlsl) and for the light near the surface (fog_light_lookup), so the apply
 // pass works them out once
-struct FogCols { int2 q[4]; float w[4]; };
+struct FogCols { int2 q[4]; float w[4]; float2 uv_hw; bool hw_ok; };
 FogCols fog_columns(float2 pix, float zq) {
     Texture2D<float> coldepth = ResourceDescriptorHeap[u0.w + kVolSrvOff];
     const int W = (int)grid.x, H = (int)grid.y;
@@ -949,14 +952,19 @@ FogCols fog_columns(float2 pix, float zq) {
     float2 f = g - b;
     const float inv_zq = 1.0 / max(zq, 1e-3);
     FogCols c;
+    c.uv_hw = (g + 0.5) * kVolInvMax.xy;
+    bool hw_ok = b.x >= 0 && b.y >= 0 && b.x + 1 < W && b.y + 1 < H;
     [unroll] for (int k = 0; k < 4; ++k) {
         int2 o = int2(k & 1, k >> 1);
         float w = (o.x ? f.x : 1.0 - f.x) * (o.y ? f.y : 1.0 - f.y);
         int2 q = clamp(b + o, int2(0, 0), int2(W - 1, H - 1));
-        float r = saturate(max(coldepth.Load(int3(q, 0)), 1e-3) * inv_zq);
+        float cd = coldepth.Load(int3(q, 0));
+        hw_ok = hw_ok && (cd >= zq);
+        float r = saturate(max(cd, 1e-3) * inv_zq);
         r *= r; r *= r; r *= r;
         c.q[k] = q; c.w[k] = w * max(r, 0.02);
     }
+    c.hw_ok = hw_ok;
     return c;
 }
 // volume_lookup (rt_volume.hlsl) over those columns (t = precomputed slice coordinate in 0..D)
@@ -964,8 +972,11 @@ float4 fog_volume_lookup(FogCols cols, float t) {
     Texture3D<float4> integ = ResourceDescriptorHeap[u0.z + kVolSrvOff];
     const int D = (int)vol.y;
     int m0 = min((int)floor(t), D - 1);
-    float fz = t - m0;
     const float tz = min(t - 0.5, (float)D - 0.5) * kVolInvMax.z;
+    if (cols.hw_ok && m0 > 0) {
+        return integ.SampleLevel(s_clamp, float3(cols.uv_hw, tz), 0);
+    }
+    float fz = t - m0;
     float4 acc = 0.0;
     float wsum = 0.0;
     [unroll] for (int c = 0; c < 4; ++c) {
@@ -982,8 +993,12 @@ float3 fog_light_lookup_c(FogCols cols, float t) {
     const int D = (int)vol.y;
     const float tz = (clamp(t - 0.5, 0.0, (float)(D - 1)) + 0.5) * kVolInvMax.z;
     float4 acc = 0.0;
-    [unroll] for (int c = 0; c < 4; ++c) {
-        acc += hist.SampleLevel(s_clamp, float3((float2(cols.q[c]) + 0.5) * kVolInvMax.xy, tz), 0) * cols.w[c];
+    if (cols.hw_ok) {
+        acc = hist.SampleLevel(s_clamp, float3(cols.uv_hw, tz), 0);
+    } else {
+        [unroll] for (int c = 0; c < 4; ++c) {
+            acc += hist.SampleLevel(s_clamp, float3((float2(cols.q[c]) + 0.5) * kVolInvMax.xy, tz), 0) * cols.w[c];
+        }
     }
     return max(acc.rgb, 0.0) / max(acc.a, 1e-7) * look.w;
 }
@@ -1009,7 +1024,15 @@ float fog_body_lrho(float h, float inv_hs, float inv_hp) { return h >= 0.0 ? -h 
 // nearest one: each of the four cells counts by its bilinear weight, not at all when its floor lies over the point, and less
 // the further its floor lies under it. Over even ground all four agree and this is the plain bilinear level.
 // x = level, y = confidence, z = wall proximity, w = share of that level that comes from floors the camera saw (not carried over)
-float4 fog_level_fit(float2 xz, float y) {
+// cover (spill pass, 2026-12-08): the share of the ground round the point that carries that level. Past the rim of a ledge the
+// level is still the upper floor's as long as one of the four cells holds it, then it switched to the lower floor's at the
+// cell's border: the mist of the upper floor stood out over the drop one cell wide and ended there as if cut, in the shape of
+// the map's cells (stair steps along a slanted rim, blocks and strips of mist hanging in front of the wall under it). cover
+// is 1 over the floor and at the foot of a wall (a floor over the point is solid ground, not a drop) and falls to 0 across
+// the cell past a rim, bilinear and so without a step; fog_body lets the mist sink and thin into wisps by it. A cell the map
+// knows nothing of counts as a drop too: under a rim the wall took the upper floor's level wherever the cell before it was
+// never seen and the lower floor's where it was, so the pool profile hung down the wall in cell-wide tabs.
+float4 fog_level_fit(float2 xz, float y, out float cover) {
     Texture2D<float4> lv = ResourceDescriptorHeap[lf_u1.y];
     const int N = (int)lf_map.y;
     const float2 c = xz / lf_map.x;
@@ -1019,6 +1042,7 @@ float4 fog_level_fit(float2 xz, float y) {
     const int2 b = (int2)floor(g);
     const float2 f = g - b;
     float wl = 0.0, sl = 0.0, wb = 0.0, sb = 0.0, wall = 0.0, seen = 0.0;
+    float4 cl = 0.0, cwt = 0.0;
     [unroll] for (int k = 0; k < 4; ++k) {
         const int2 o = int2(k & 1, k >> 1);
         const float bw = (o.x ? f.x : 1.0 - f.x) * (o.y ? f.y : 1.0 - f.y);
@@ -1031,8 +1055,12 @@ float4 fog_level_fit(float2 xz, float y) {
         const float fit = bw * s.g * smoothstep(-0.9, -0.3, up) * exp(-max(up, 0.0) * 0.8);
         wb += bw * s.g; sb += bw * s.g * l;
         wl += fit; sl += fit * l;
+        cl[k] = l; cwt[k] = bw;
     }
     const float known = wl > 1e-12 ? sl / wl : (wb > 1e-5 ? sb / wb : lf_floor.x);
+    // (a cell supports the level when its floor lies near it, or over the point; a floor far under the level is the drop)
+    const float4 sup = max(1.0 - smoothstep(0.5, 1.7, known - cl), 1.0 - smoothstep(0.0, 0.3, y - cl));
+    cover = wb > 1e-5 ? saturate(dot(cwt, sup)) : 1.0;
     const float w = smoothstep(0.0, 0.6, saturate(wb)) * edge_k;
     const float h_out = lf_floor.y > 0.5 ? lerp(lf_floor.x, known, w) : known;
     return float4(h_out, max(w, lf_floor.y), wall * edge_k, seen * edge_k);
@@ -1091,17 +1119,25 @@ float2 fog_body(FogBody b) {
     if (span <= b.hs * 0.004) return 0.0;
     float acc = 0.0, tsum = 0.0;
     float4 lvs = float4(b.L0, b.conf0, b.wall0, 1.0);
+    float cov = 1.0;
     for (uint i = 0; i < b.n; ++i) {
         const float h = fog_body_height(m0 - span * ((i + b.jit) / b.n), b.hs, b.hp);
         const float t = (h - h0) * b.inv_s;
         float ht = h, cf = b.conf0, wall = b.wall0;
         if (b.vary) {
             // (the level under every other sample: two samples lie about as far apart as the map's cells are wide)
-            if ((i & 1u) == 0u) { const float3 p = b.P + b.d * t; lvs = fog_level_fit(p.xz, p.y); }
+            if ((i & 1u) == 0u) { const float3 p = b.P + b.d * t; lvs = fog_level_fit(p.xz, p.y, cov); }
             ht = h - (lvs.x - b.L0);
             cf = lvs.y * lerp(lvs.w, 1.0, b.pool); wall = lvs.z;
         }
-        const float w = fog_body_noise(b.qw0 + b.dqw * t, b.oct3);
+        const float w = fog_body_noise(b.qw0 + b.dqw * t, b.oct3 && (i + 1u >= (b.n >> 1)));
+        // Past a rim the mist has no floor under it (cover < 1): it rolls over the edge, sinks (the level drops away under it)
+        // and thins out, sooner where its billows are thin, so it leaves the rim as wisps and not along a line
+        // (under the level only a place with ground all round it is a pit that holds mist; a wall under a rim holds none)
+        const float sp = 1.0 - cov;
+        const float under = saturate(-ht * 3.0);
+        ht += sp * sp * b.hs * 2.2;
+        const float spill = lerp(smoothstep(0.0, 1.0, saturate(cov + cov * sp * (w - 0.5) * 3.0)), smoothstep(0.7, 1.0, cov), under);
         const float up = saturate(max(ht, 0.0) * inv_hs * 0.5);          // 0 at the ground .. 1 two scale heights up
         // even and calm at the ground, torn into wisps towards its top: the mist stands higher where its billows are thick
         // (their local scale height k x hs) and what moved through it kicks it up
@@ -1109,7 +1145,7 @@ float2 fog_body(FogBody b) {
         const float k = 0.64 + 0.76 * w + lf_body.w * b.stir;
         const float lr = fog_body_lrho(ht, inv_hs, inv_hp) - fog_body_lrho(h, inv_hs, inv_hp) - max(ht, 0.0) * inv_hs * (1.0 / k - 1.0);
         // (sheltered against a wall and in a corner the mist lies a little thicker: lf_body.z)
-        const float g = min(exp(lr), 6.0) * cf * dens * (1.0 + lf_body.z * wall * (1.0 - up));
+        const float g = min(exp(lr), 6.0) * cf * dens * spill * (1.0 + lf_body.z * wall * (1.0 - up));
         acc += g; tsum += g * t;
     }
     return float2(span * b.inv_s * acc / b.n, acc > 1e-5 ? tsum / acc : 0.0);
@@ -1328,7 +1364,8 @@ CompOut fog_apply(float4 pos, bool ms) {
         // a wall, a prop, a rim, or stands off its level) the level of the floor under it
         float4 lv = fog_level_full(pw.xz);
         bool vary = lv.z > 0.02 || abs(pw.y - lv.x) > 0.25 || lv.y < 0.97;
-        if (vary) lv = fog_level_fit(pw.xz, pw.y + 0.1);
+        float cov_s = 1.0;
+        if (vary) lv = fog_level_fit(pw.xz, pw.y + 0.1, cov_s);
         const float h0 = pw.y - lv.x;
         const float wall_prox = lv.z;
         // (the mist ends 2.9 scale heights over its level: walls above that, roofs and tall props leave here)
@@ -1350,6 +1387,7 @@ CompOut fog_apply(float4 pos, bool ms) {
             const float pix_thin = lerp(max(lf_scale.w, 0.60), 1.0, smoothstep(0.12, 0.42, dir.y));
             const float thin_flow = smoothstep(0.12, 0.72, fl.z), thin_low = min(cam_thin, pix_thin);
             const float thin_day = lerp(max(lf_day.y, 0.55), 1.0, smoothstep(0.45, 1.35, zq_g / lf_cloud.z));
+            if (lf_ground.z * 1.18 * thin_flow * thin_low * thin_day > 1e-4) {
             FogBody b;
             // (a surface far under the level: the stretch starts just under the level, where the mist of a ledge before it can lie)
             const float lift0 = max(-lf_ground.y * 0.6 - h0, 0.0) * step(h0, -lf_ground.y * 1.95);
@@ -1362,15 +1400,16 @@ CompOut fog_apply(float4 pos, bool ms) {
             // Shallow trenches, steps and marshes under the level pool deeper; a surface far under it is a shaft, a cliff or a lower
             // room seen past a ledge: the level over it is not its floor, and no slab of mist may cling to its walls
             b.pool = 1.0 - smoothstep(lf_ground.y * 0.90, lf_ground.y * 1.95, -h0);
-            // (a surface high in the mist has little of it in front: fewer samples carry it)
-            b.n = clamp((uint)ceil(lf_cap.z * 0.78 * sqrt(saturate(fog_body_mass(h0, b.hs, b.hp) / b.hs))), 2u, (uint)lf_cap.z);
+            // (a surface high in the mist has little of it in front: fewer samples carry it; flat floors converge in 4 stratified taps)
+            const uint n_cap = (vary && zq < lf_cloud.z * 0.85) ? (uint)lf_cap.z : min((uint)lf_cap.z, 4u);
+            b.n = clamp((uint)ceil(lf_cap.z * 0.72 * sqrt(saturate(fog_body_mass(h0, b.hs, b.hp) / b.hs))), 2u, n_cap);
             b.jit = fog_bn(px);
             b.qw0 = fog_wisp_coord(b.P, fl.xy, bk.yz);
             const float2 along = lf_wind.xy, across = float2(-lf_wind.y, lf_wind.x);
             b.dqw = float3(dot(dir.xz, along) * 0.62 - dir.y * 0.18, dir.y * 1.35, dot(dir.xz, across) * 1.15) * lf_scale.z;
             b.contrast = saturate(lf_ground.w);
             // distance-gate the 4x-frequency detail octave in the far field (sub-pixel there; saves 3D texture bandwidth and aliasing)
-            b.oct3 = lf_cap.w > 2.5 && zq < lf_cloud.z * 1.15;
+            b.oct3 = lf_cap.w > 2.5 && zq < lf_cloud.z * 0.85;
             b.stir = fl.w;
             const float2 body = fog_body(b);
             // lf_ground.x is the extinction the realm's look asks of a slab H deep; the body's own depth over level ground is its
@@ -1454,6 +1493,7 @@ CompOut fog_apply(float4 pos, bool ms) {
             } else {
                 opacity = 0.0;
             }
+            }
         }
     }
     float3 m_surf = 1.0 - opacity;
@@ -1465,7 +1505,8 @@ CompOut fog_apply(float4 pos, bool ms) {
         // keeps only its thin share (lf_cloud2.w), so the wisps cross the decks without hiding anyone. Each sheet is where the
         // view ray crosses its height before the surface: surface, ground layer, lower sheet, upper sheet, air.
         const float3 cw = cw_e, sw = sw_e;
-        const float3 W = fog_cloud_light(surround);
+        float3 W = 0.0;
+        bool have_W = false;
         // (debug view 25: the painted sky of K3 / K4 lies at 2.5-3 x the focus depth, K1's island and K4's lower ship at 1.0-1.5;
         // a height test cannot tell them apart, K1's floor reference lies 20 units over its island)
         const float void_k = smoothstep(lf_cloud3.x, lf_cloud3.x + 0.6, zq / lf_cloud.z);
@@ -1483,6 +1524,8 @@ CompOut fog_apply(float4 pos, bool ms) {
             q += (n0.ga - 0.5) * 0.35;
             const float n = 0.68 * n0.r + 0.32 * nz.SampleLevel(s_wrap, float3(q.x * 2.7, lf_off_ev.z + 0.61, q.y * 2.7), 0).b;
             const float a = a_max * smoothstep(lf_cloud.w, lf_cloud.w + 0.22, n);
+            if (a <= 1e-5) continue;
+            if (!have_W) { W = fog_cloud_light(surround); have_W = true; }
             // directional sunlit top / soft shadowed underside relief along the key light
             const float3 clw = fog_dir_to_world(light_dir.xyz);
             const float2 sun_step = float2(dot(clw.xz, along) * 0.55, dot(clw.xz, across)) * (lf_cloud2.z * 3.5);

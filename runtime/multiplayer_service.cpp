@@ -429,7 +429,7 @@ struct MultiplayerService::Impl {
     MultiplayerPresence presence;
     void service_presence(std::uint64_t now_ms) {
 #ifdef GDL_HAS_EOS
-        constexpr std::uint64_t kRefreshMs=20000,kRetryMs=60000,kStaleMs=90000;
+        constexpr std::uint64_t kRefreshMs=10000,kRetryMs=60000,kStaleMs=90000;
         if(eos&&eos->search_generation()!=presence_generation) {
             presence_generation=eos->search_generation();presence_seen_ms=now_ms;
             MultiplayerPresence next;next.available=true;
@@ -437,7 +437,7 @@ struct MultiplayerService::Impl {
                 next.players+=room.members;
                 if(!room.compatible)continue;
                 ++next.games;
-                if(room.members<room.max_members)++next.joinable_games;
+                if(room.max_members==0||room.members<room.max_members)++next.joinable_games;
             }
             presence=next;
         }

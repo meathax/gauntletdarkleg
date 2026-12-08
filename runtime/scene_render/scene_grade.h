@@ -19,6 +19,7 @@ struct GradeCB {
     float cfg[4];      // grade_strength (0..1), sssss_on (0/1), near_z, vignette_strength
     float shd[4];      // shadow split-tone rgb, s_curve_strength
     float hlt[4];      // highlight split-tone rgb, saturation_boost
+    float ext[4];      // depth (gamma of the luminance, > 1 = deeper mids), black point, vibrance of muted colours, unused
 };
 
 struct RealmGradeProfile {
@@ -27,24 +28,41 @@ struct RealmGradeProfile {
     float contrast;
     float saturation;
     float vignette;
+    float depth;       // gamma of the luminance: the mids and shadows sink, the lights stay
+    float black;       // black point: this level of the picture becomes black (takes the haze off the shadows)
+    float vibrance;    // extra saturation of muted colours only (stone, cloth, earth): rich without neon effects
 };
 
+// Enhanced world style (2026-12-08): one dark, rich grade per realm. Shadows fall to a cold or coloured near-black, the
+// lights of the realm (torch, lava, moon, frost) keep a warm or vivid core, muted surfaces gain colour, the frame closes in.
+// Development override (factors on the realm's values): GDL_SCENE_GRADE_TUNE="contrast,saturation,vignette,depth,black,vibrance,tint"
 inline RealmGradeProfile realm_grade_profile(uint32_t realm) {
-    // Curated per-realm dark gothic fantasy SDR split-toning & contrast (all values restrained to preserve readability)
+    RealmGradeProfile g;
     switch (realm) {
-        case 1:  return {{0.94f, 0.97f, 1.05f}, {1.05f, 1.00f, 0.93f}, 0.14f, 1.04f, 0.10f}; // Castle: twilight slate / candle amber
-        case 2:  return {{0.95f, 0.94f, 1.03f}, {1.07f, 0.99f, 0.90f}, 0.16f, 1.05f, 0.11f}; // Mountain: volcanic ash / forge copper
-        case 3:  return {{0.97f, 0.94f, 1.03f}, {1.06f, 1.01f, 0.91f}, 0.13f, 1.04f, 0.08f}; // Desert: dusk violet / sun-baked ochre
-        case 4:  return {{0.92f, 1.01f, 0.99f}, {1.03f, 1.02f, 0.93f}, 0.14f, 1.05f, 0.10f}; // Forest: haunted emerald / mossy gold
-        case 5:  return {{0.95f, 0.97f, 1.03f}, {1.06f, 1.01f, 0.92f}, 0.14f, 1.04f, 0.09f}; // Temple: antique bronze-slate / torch gold
-        case 6:  return {{0.98f, 0.91f, 0.99f}, {1.08f, 0.96f, 0.89f}, 0.17f, 1.05f, 0.12f}; // Underworld: obsidian plum / hellfire crimson
-        case 7:  return {{0.91f, 0.96f, 1.06f}, {1.05f, 1.00f, 0.92f}, 0.15f, 1.04f, 0.11f}; // Town: moonlit Prussian blue / lantern gold
-        case 8:  return {{0.94f, 0.96f, 1.02f}, {1.05f, 0.98f, 0.92f}, 0.15f, 1.03f, 0.11f}; // Battlefield: siege ash / ember bronze
-        case 9:  return {{0.90f, 0.97f, 1.08f}, {1.01f, 1.02f, 1.04f}, 0.13f, 1.03f, 0.08f}; // Ice: glacial sapphire / frost silver
-        case 10: return {{0.97f, 0.92f, 1.07f}, {1.04f, 0.99f, 1.02f}, 0.14f, 1.05f, 0.10f}; // Dream: velvet violet / moon rose
-        case 11: return {{0.93f, 0.97f, 1.06f}, {1.06f, 1.01f, 0.93f}, 0.13f, 1.04f, 0.08f}; // Sky: storm slate / cloud-break gold
-        default: return {{0.95f, 0.97f, 1.04f}, {1.04f, 1.00f, 0.94f}, 0.12f, 1.03f, 0.08f}; // Hub / fallback
+        //            shadow tint            highlight tint         contr  sat    vign   depth  black   vibr
+        case 1:  g = {{0.84f, 0.93f, 1.12f}, {1.10f, 1.00f, 0.86f}, 0.31f, 1.10f, 0.30f, 1.12f, 0.012f, 0.26f}; break; // Castle: cold slate night / candle amber
+        case 2:  g = {{0.88f, 0.90f, 1.10f}, {1.12f, 0.98f, 0.84f}, 0.32f, 1.12f, 0.30f, 1.12f, 0.012f, 0.26f}; break; // Mountain: ash blue / forge copper
+        case 3:  g = {{0.92f, 0.86f, 1.10f}, {1.12f, 1.00f, 0.82f}, 0.29f, 1.12f, 0.26f, 1.10f, 0.011f, 0.28f}; break; // Desert: dusk violet / burnt gold
+        case 4:  g = {{0.80f, 1.00f, 0.96f}, {1.08f, 1.04f, 0.84f}, 0.31f, 1.12f, 0.30f, 1.14f, 0.012f, 0.26f}; break; // Forest: black emerald / lantern gold
+        case 5:  g = {{0.88f, 0.92f, 1.08f}, {1.12f, 1.00f, 0.84f}, 0.31f, 1.10f, 0.30f, 1.12f, 0.012f, 0.26f}; break; // Temple: crypt slate / torch gold
+        case 6:  g = {{1.00f, 0.80f, 0.92f}, {1.14f, 0.94f, 0.80f}, 0.34f, 1.14f, 0.32f, 1.14f, 0.013f, 0.22f}; break; // Underworld: obsidian plum / hellfire
+        case 7:  g = {{0.80f, 0.92f, 1.14f}, {1.10f, 1.00f, 0.84f}, 0.32f, 1.10f, 0.32f, 1.14f, 0.013f, 0.26f}; break; // Town: moonlit Prussian blue / lantern
+        case 8:  g = {{0.86f, 0.90f, 1.06f}, {1.12f, 0.96f, 0.84f}, 0.32f, 1.08f, 0.32f, 1.14f, 0.013f, 0.24f}; break; // Battlefield: siege ash / ember
+        case 9:  g = {{0.78f, 0.94f, 1.18f}, {1.00f, 1.03f, 1.08f}, 0.29f, 1.10f, 0.26f, 1.10f, 0.011f, 0.26f}; break; // Ice: deep sapphire / frost
+        case 10: g = {{0.92f, 0.82f, 1.16f}, {1.08f, 0.98f, 1.04f}, 0.31f, 1.14f, 0.30f, 1.12f, 0.012f, 0.28f}; break; // Dream: velvet violet / moon rose
+        case 11: g = {{0.84f, 0.92f, 1.14f}, {1.12f, 1.02f, 0.86f}, 0.29f, 1.10f, 0.26f, 1.10f, 0.011f, 0.26f}; break; // Sky: storm slate / cloud-break gold
+        default: g = {{0.88f, 0.93f, 1.10f}, {1.08f, 1.00f, 0.88f}, 0.27f, 1.08f, 0.24f, 1.09f, 0.010f, 0.22f}; break; // Hub / fallback
     }
+    static const std::array<float, 7> tune = [] {
+        std::array<float, 7> k{1, 1, 1, 1, 1, 1, 1};
+        if (const char* e = std::getenv("GDL_SCENE_GRADE_TUNE"))
+            std::sscanf(e, "%f,%f,%f,%f,%f,%f,%f", &k[0], &k[1], &k[2], &k[3], &k[4], &k[5], &k[6]);
+        return k;
+    }();
+    g.contrast *= tune[0]; g.saturation = 1.0f + (g.saturation - 1.0f) * tune[1]; g.vignette *= tune[2];
+    g.depth = 1.0f + (g.depth - 1.0f) * tune[3]; g.black *= tune[4]; g.vibrance *= tune[5];
+    for (int k = 0; k < 3; ++k) { g.shadow[k] = 1.0f + (g.shadow[k] - 1.0f) * tune[6]; g.highlight[k] = 1.0f + (g.highlight[k] - 1.0f) * tune[6]; }
+    return g;
 }
 
 static constexpr const char* kGradeShader = R"HLSL(
@@ -53,6 +71,7 @@ cbuffer GradeCB : register(b0) {
     float4 cfg;
     float4 shd;
     float4 hlt;
+    float4 ext;
 };
 Texture2D<float4> src_col : register(t0);
 Texture2D<float4> mat_tex : register(t1);
@@ -116,31 +135,43 @@ float4 PSGrade(VsOut i) : SV_Target0 {
         }
     }
 
-    // 2. Per-realm SDR cinematic dark-fantasy split-toning, restrained S-curve contrast & subtle vignette
+    // 2. Enhanced world style: black point, depth, per-realm split tone, filmic contrast, rich colour, closing frame
     float gstr = saturate(cfg.x);
     if (gstr > 0.001) {
-        float lum = dot(c, float3(0.2126, 0.7152, 0.0722));
-        // Split-tone tinting: cool realm shadows vs warm torch/realm highlights, neutral mid-anchor
-        float sh_w = (1.0 - smoothstep(0.06, 0.52, lum)) * smoothstep(0.005, 0.05, lum);
-        float hi_w = smoothstep(0.36, 0.88, lum);
+        // black point: the level the haze and the flat fill leave in the shadows becomes black (soft, no clipped step)
+        float bp = ext.y * gstr;
+        float l0 = dot(c, float3(0.2126, 0.7152, 0.0722));
+        float l1 = max(l0 - bp, 0.0) / (1.0 - bp);
+        l1 = lerp(l1, l0, smoothstep(0.35, 0.80, l0));              // the lights are not moved
+        float3 g = c * (l1 / max(l0, 1e-4));
+        // depth: the mids and shadows sink (gamma of the luminance), the lights keep their level
+        float gl = dot(g, float3(0.2126, 0.7152, 0.0722));
+        float dl = pow(max(gl, 1e-5), lerp(1.0, ext.x, gstr));
+        g *= dl / max(gl, 1e-4);
+        // split tone: realm colour in the shadows, the colour of the realm's light in the highlights, neutral mid-anchor
+        float lum = dl;
+        float sh_w = 1.0 - smoothstep(0.04, 0.46, lum);
+        float hi_w = smoothstep(0.34, 0.86, lum);
         float3 tint = lerp(float3(1.0, 1.0, 1.0), shd.rgb, sh_w * gstr) *
                       lerp(float3(1.0, 1.0, 1.0), hlt.rgb, hi_w * gstr);
-        float3 g = c * tint;
-        // Restrained filmic SDR S-curve that protects deep dungeon shadow readability and softly rolls off bright peaks
-        float gl = dot(g, float3(0.2126, 0.7152, 0.0722));
+        tint /= max(dot(tint, float3(0.2126, 0.7152, 0.0722)), 1e-3);   // a tint changes the colour, not the level
+        g *= tint;
+        // filmic S-curve about the mid tones
+        gl = dot(g, float3(0.2126, 0.7152, 0.0722));
         float sc = gl * gl * (3.0 - 2.0 * gl);
-        float toe_protect = smoothstep(0.02, 0.16, gl);
-        float target_l = lerp(gl, sc, shd.w * gstr * toe_protect);
-        // Gentle SDR highlight roll-off above 0.84 so glowing runes/torches retain warm core colour instead of clipping white
+        float target_l = lerp(gl, sc, shd.w * gstr * smoothstep(0.0, 0.22, gl));   // the toe is not crushed twice (depth already sank it)
+        // highlight roll-off above 0.84 so runes, torches and lava keep a coloured core instead of clipping white
         float shoulder = target_l > 0.84 ? (0.84 + (target_l - 0.84) / (1.0 + (target_l - 0.84) * 0.75 * gstr)) : target_l;
         g *= shoulder / max(gl, 1e-4);
-        // Subtle saturation polish (protecting already-vivid magic effects from clipping)
+        // rich colour: vibrance lifts muted colours (stone, cloth, earth) most, vivid effects least; then the realm's saturation
         float fl = dot(g, float3(0.2126, 0.7152, 0.0722));
-        float sat = lerp(1.0, hlt.w, gstr * (1.0 - smoothstep(0.65, 0.95, fl)));
+        float mx = max(g.r, max(g.g, g.b)), mn = min(g.r, min(g.g, g.b));
+        float cs = (mx - mn) / max(mx, 1e-4);
+        float sat = lerp(1.0, hlt.w, gstr) * (1.0 + ext.z * gstr * (1.0 - cs) * (1.0 - smoothstep(0.70, 0.98, fl)));
         g = max(lerp(fl.xxx, g, sat), 0.0);
-        // Subtle gothic edge vignette pulling eye into the arena
+        // the frame closes in on the arena
         float2 d = i.uv * 2.0 - 1.0;
-        float vig = 1.0 - cfg.w * gstr * saturate(dot(d, d) * 0.52 - 0.18);
+        float vig = 1.0 - cfg.w * gstr * saturate(dot(d, d) * 0.52 - 0.14);
         c = saturate(g * vig);
     }
     return float4(c, src.a);

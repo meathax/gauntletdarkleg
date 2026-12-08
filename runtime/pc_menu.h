@@ -26,6 +26,7 @@ struct MenuInputSnapshot {
 struct MenuDisplayMode { int width=0,height=0;float refresh_hz=0; };
 struct MenuDisplayCapabilities {
     bool hdr=false,vrr=false;
+    bool hdr_known=false; // hdr is a real answer from the display (false: no presenter yet, nothing is greyed)
     std::vector<MenuDisplayMode> modes; // exclusive-fullscreen modes of the window's display
 };
 // Facts about this session for the About and Saves pages. The host sets them

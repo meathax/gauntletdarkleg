@@ -119,6 +119,12 @@ inline std::vector<ShopGlyph> shop_glyphs(const scene::GuestRam& ram, const scen
         const float centre = run.centre();
         float height = tally ? (number ? 18.f : 16.f) : run.y < 310 ? 15.f : 13.f;
         float top = run.y - (tally ? 2.f : 1.f);
+        if (number && !centre_panel) {
+            // The atlas digits sit lower in their 64-px cell (~y 20..52) than the arcade font 0xD
+            // (stat rows 0x146..0x164) and font 4 (health row 0x16D); align them to their labels.
+            if (run.y == 0x146 || run.y == 0x150 || run.y == 0x15a || run.y == 0x164) top = run.y - 4.25f;
+            else if (run.y == 0x16d) top = run.y - 1.7f;
+        }
         if (number && centre_panel && run.y == 344) height = 22.f;
         float max_width = centre_panel ? 56.f : 98.f;
         if (number && tally) max_width = 58.f;

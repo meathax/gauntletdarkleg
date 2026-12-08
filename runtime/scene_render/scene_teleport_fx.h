@@ -24,6 +24,7 @@ enum class TeleportKind : uint8_t {
     DepartAfterglow = 3, // lingering swirling mist dissipating at source pad after vanish
     ArriveAfterglow = 4, // lingering mist unwinding around hero after materialization finishes
     LevelExit = 5,       // ascending/descending level-exit portal vortex (exit_timer 50..0)
+    IdlePad = 6,         // idle transporter pad in the level emitting swirling white mist before activation
 };
 
 struct TeleportSite {
@@ -62,7 +63,7 @@ public:
         frame_ = 0;
     }
 
-    void update(const gdl::scene::SceneFrame& f, float now, bool allow) {
+    void update(const gdl::scene::GuestRam& ram, const gdl::scene::SceneFrame& f, float now, bool allow) {
         sites_.clear();
         hero_active_ = {};
         ++frame_;
@@ -233,6 +234,54 @@ public:
 
             tr.prev_fade = fade;
             tr.prev_exit = exit_t;
+        }
+
+        // 3. Idle transporter pads in the level (G_ITEMS class 11: transporters) emitting swirling white mist
+        if (f.state.game_state == 0x400Fu && ram.ok(0x8021CDA0u, 12u)) {
+            const uint32_t item_count = std::min<uint32_t>(ram.u32(0x8021CDA0u), 1024u);
+            const uint32_t items_base = ram.u32(0x8021CDA8u);
+            if (items_base && item_count > 0) {
+                uint32_t idle_added = 0;
+                for (uint32_t i = 0; i < item_count && idle_added < 16u; ++i) {
+                    const uint32_t it = items_base + i * 0xD8u;
+                    if (!ram.ok(it, 0xD8u)) break;
+                    const uint16_t flags = ram.u16(it + 0xACu);
+                    if (flags == 0xFFFFu) continue;
+                    const uint32_t def = ram.u32(it);
+                    if (!def || !ram.ok(def, 0x50u) || ram.i32(def) != 11) continue; // class 11: transporter
+                    const uint32_t node = ram.u32(it + 0x04u);
+                    if (!node) continue;
+                    float pos[3] = {};
+                    ram.floats(it + 0x2Cu, pos, 3);
+                    if (!std::isfinite(pos[0]) || !std::isfinite(pos[1]) || !std::isfinite(pos[2])) continue;
+                    // Distance cull to nearby camera focus so distant rooms don't spend particles
+                    const float dx = pos[0] - f.camera.target[0];
+                    const float dz = pos[2] - f.camera.target[2];
+                    if (dx * dx + dz * dz > 75.0f * 75.0f) continue;
+                    // Skip if an active departure/arrival vortex is already right on top of this pad
+                    bool covered = false;
+                    for (const TeleportSite& active : sites_) {
+                        if (active.kind == TeleportKind::IdlePad) continue;
+                        const float ax = active.pos[0] - pos[0], az = active.pos[2] - pos[2];
+                        if (ax * ax + az * az < 16.0f) { covered = true; break; }
+                    }
+                    if (covered) continue;
+                    const float rad = std::clamp(ram.f32(it + 0xBCu), 1.6f, 3.6f);
+                    TeleportSite pad;
+                    pad.key = 0x54455000ull + (static_cast<uint64_t>(i) << 12) + (node & 0xFFFu);
+                    pad.hero_slot = -1;
+                    pad.kind = TeleportKind::IdlePad;
+                    pad.onset = false;
+                    pad.transit = false;
+                    for (int k = 0; k < 3; ++k) pad.pos[k] = pos[k];
+                    pad.height = 3.8f;
+                    pad.radius = std::isfinite(rad) ? rad : 2.2f;
+                    pad.phase = 0.0f;
+                    pad.intensity = 0.72f;
+                    sites_.push_back(pad);
+                    ++idle_added;
+                }
+            }
         }
     }
 

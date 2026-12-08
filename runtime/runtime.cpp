@@ -1742,6 +1742,14 @@ uint8_t gdl_code_characters=0;
 }
 static gdl::cheats::TurboLatch g_cheat_turbo; // simulation thread only
 static int g_code_name_pending=-1;            // simulation thread: code character whose name the next TextDraw shows
+// A player moved to another slot on the select screen (runtime/profile_play.h move_player): the per-slot host state
+// of the select hooks goes with them (the Turbo twin latch, the code character the player is on).
+static const bool g_slot_move_hooked=(gdl::profile_play::on_move=[](int from,int to){
+    std::swap(g_cheat_turbo.twin[from],g_cheat_turbo.twin[to]);
+    std::swap(g_cheat_turbo.held[from],g_cheat_turbo.held[to]);
+    auto &code=gdl::code_characters::state().code;
+    std::swap(code[size_t(from)],code[size_t(to)]);
+},true);
 // Code characters (runtime/code_characters.h). `clamp`: the cursor clamp (before the cheat's wrap); otherwise the
 // Turbo tests (after the cheat's latch) and PlayerLoad's model load.
 static void code_characters_name_step(gdl::Machine &m,recomp_context *ctx,uint32_t pc,uint32_t raw) {

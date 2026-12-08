@@ -27,7 +27,7 @@ namespace gdl::upscale {
 struct StageConfig {
     Technique technique = Technique::None;  // None: bilinear copy to the output size (no jitter requested)
     Quality quality = Quality::NativeAA;
-    int dlssPreset = 0;                     // 0: module default (M for DLAA); 10 = J ... 13 = M
+    int dlssPreset = 0;                     // 0: module default (K for DLAA); 10 = J ... 13 = M
     float sharpness = -1.0f;                // <0: inputPolicy() suggestion (FSR only uses it)
     bool hdrColour = false;                 // colour input is scene-referred HDR
     // Motion blur from the scene's motion vectors (motion_blur.h): applied to the upscaled picture, before the 2D layer.

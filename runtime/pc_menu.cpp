@@ -71,13 +71,10 @@ void apply_enhancement_level(gdl::PcSettings &s,int level){
     if(level!=3)return;
     // Maximum quality: the strongest choice of every enhancement. Motion blur is a taste filter, not quality; the
     // special-attack flash / distortion switches and reduced motion are comfort switches whose last choice is the
-    // weaker one (flash off, distortion off, reduced motion on); the remaining five are independent preferences not
-    // governed by visit_enhancement_preset(), so all four tiers leave them untouched for clean Off/Low/Medium/High round-tripping.
+    // weaker one (flash off, distortion off, reduced motion on). No tier touches those four; every other table option is
+    // set by visit_enhancement_preset() at every tier (tests/pc_menu_layout_tests.cpp checks the coverage).
     for(const auto &option:gdl::graphics_options()) {
-        static constexpr const char *kept[]={
-            "motion_blur","special_fx_flash","special_fx_distortion","reduced_motion",
-            "title_cinematic_camera","hd_movies","living_slimes","slime_generators","select_3d_models"
-        };
+        static constexpr const char *kept[]={"motion_blur","special_fx_flash","special_fx_distortion","reduced_motion"};
         if(std::none_of(std::begin(kept),std::end(kept),[&](const char *k){return std::strcmp(option.key,k)==0;}))
             s.*option.member=option.choices.back().value;
     }
@@ -120,6 +117,7 @@ bool copy_tab_fields(gdl::PcSettings &to,const gdl::PcSettings &from,int tab){
         to.volume=from.volume;to.audio_boost_db=from.audio_boost_db;to.audio_music_volume=from.audio_music_volume;to.menu_music_volume=from.menu_music_volume;to.audio_ambience_volume=from.audio_ambience_volume;to.audio_device=from.audio_device;
         to.audio_spatial=from.audio_spatial;to.audio_dynamics=from.audio_dynamics;to.audio_reverb=from.audio_reverb;
         to.audio_sound_design=from.audio_sound_design;
+        to.audio_kill_sound=from.audio_kill_sound;
         to.audio_resampler=from.audio_resampler;
         to.audio_music=from.audio_music;to.audio_voice=from.audio_voice;to.audio_ducking=from.audio_ducking;to.attract_sound=from.attract_sound;
         return true;
@@ -157,6 +155,10 @@ void sync_companions(gdl::PcSettings &s,const std::string &key){
         s.pbr_texture_detail=pbr?"derived":"original";
         s.material_maps=pbr?"high":"standard";
         s.transparent_surfaces=pbr?"enhanced":"original";
+    }else if(key=="lighting_mood"){   // one world style: the exposure and the colour grade follow it
+        const bool enhanced=s.lighting_mood!="arcade";
+        s.auto_exposure=enhanced?"on":"off";
+        s.color_grading=enhanced?"gothic":"off";
     }else if(key=="sky_quality"){
         s.realm_atmosphere=s.sky_quality!="off"?"on":"off";
         s.ground_mist=s.sky_quality=="ultra"?"on":"off";
@@ -215,7 +217,7 @@ void copy_preview_fields(gdl::PcSettings &to,const gdl::PcSettings &from){
     X("vrr",vrr) X("render_cap",render_cap) X("crt_preset",crt_preset) \
     X("hdr",hdr) X("hdr_paper_white",hdr_paper_white) X("hdr_peak",hdr_peak) X("start_opens_pause",start_opens_pause) \
     X("glyph_style",glyph_style) X("rumble_strength",rumble_strength) X("audio_device",audio_device) \
-    X("audio_dynamics",audio_dynamics) X("audio_spatial",audio_spatial) X("audio_reverb",audio_reverb) X("audio_sound_design",audio_sound_design) \
+    X("audio_dynamics",audio_dynamics) X("audio_spatial",audio_spatial) X("audio_reverb",audio_reverb) X("audio_sound_design",audio_sound_design) X("audio_kill_sound",audio_kill_sound) \
     X("audio_music",audio_music) X("audio_voice",audio_voice) X("audio_ducking",audio_ducking) X("attract_sound",attract_sound) \
     X("ray_traced_lighting",ray_traced_lighting) X("ray_traced_gi",ray_traced_gi) X("draw_distance",draw_distance) \
     X("motion_blur",motion_blur) X("gpu_fx",gpu_fx) X("decals",decals) X("path_tracing",path_tracing) X("rt_reflections",rt_reflections) X("bounce_quality",bounce_quality) X("bounce_depth",bounce_depth) X("translucent_shadows",translucent_shadows) X("god_rays",god_rays) \
@@ -964,7 +966,11 @@ struct PcMenu::Impl {
         setting_row("gamma","Brightness","1.00 is the original arcade brightness; higher brightens dark corridors.",[&](float width){
             field(width,[&]{ImGui::SliderFloat("##gamma",&s.gamma,.5f,2.5f,"%.2f",ImGuiSliderFlags_AlwaysClamp);});
         });
-        setting_row("hdr","HDR","High dynamic range output. Needs an HDR display with Windows HDR on.",[&](float){if(ui::toggle("##hdr",s.hdr))s.hdr=!s.hdr;});
+        // Greyed while the display reports no HDR. A saved On stays reachable so it can be switched off (the presenter
+        // shows SDR meanwhile).
+        std::string hdr_block;
+        if(!s.hdr&&host.display_capabilities){try{if(const auto caps=host.display_capabilities();caps.hdr_known&&!caps.hdr)hdr_block="this display does not report HDR (check the monitor and Windows HDR)";}catch(const std::exception&){}}
+        setting_row("hdr","HDR","High dynamic range output. Needs an HDR display with Windows HDR on.",[&](float){if(ui::toggle("##hdr",s.hdr))s.hdr=!s.hdr;},hdr_block);
         if(s.hdr){
             setting_row("hdr_peak","HDR peak brightness","Match your display's peak brightness in nits.",[&](float width){
                 int nits=int(s.hdr_peak);
@@ -1153,6 +1159,28 @@ struct PcMenu::Impl {
         },option_block(*option));
     }
 
+    // Failsafe for the presets and the quality detection: whatever they chose, nothing this PC's hardware cannot run
+    // stays on. Ray-traced options (path tracing, GI, reflections...) go back to their defaults without a DXR 1.1 card;
+    // an upscaler / native AA the card cannot run becomes the same kind from another vendor, else Off; frame generation
+    // falls back to plain smooth motion; Reflex goes off. Returns what was changed, for the feedback line ("" = nothing).
+    std::string enforce_hardware(PcSettings &c){
+        std::string changed;
+        auto add=[&](const std::string &what){changed+=(changed.empty()?"":", ")+what;};
+        if(const auto reason=ray_tracing_block();!reason.empty()&&graphics_disable_ray_tracing(c))add("ray tracing ("+reason+")");
+        if(c.aa_mode!="off"&&!technique(c.aa_mode).available){
+            const bool native=c.aa_mode=="dlaa"||c.aa_mode=="fsr_native"||c.aa_mode=="xess_native";
+            std::string next="off";
+            for(const char *mode:native?std::initializer_list<const char*>{"dlaa","fsr_native","xess_native"}:
+                                        std::initializer_list<const char*>{"dlss_quality","fsr_quality","xess_quality"})
+                if(technique(mode).available){next=mode;break;}
+            add(c.aa_mode+" (now "+next+")");c.aa_mode=next;
+        }
+        if(c.frame_generation=="dlss_g"||c.frame_generation=="fsr_fg")if(!technique(c.frame_generation).available){
+            add("frame generation");c.frame_generation="off";
+        }
+        if(c.low_latency&&!technique("reflex").available){add("NVIDIA Reflex");c.low_latency=false;}
+        return changed;
+    }
     // The best native-resolution anti-aliasing this PC can run (High preset); empty when none can.
     std::string best_native_aa(){
         for(const char *mode:{"dlaa","fsr_native","xess_native"})if(technique(mode).available)return mode;
@@ -1176,8 +1204,8 @@ struct PcMenu::Impl {
                 if(index>0){
                     need_scene();
                     if(index==3)if(const auto aa=best_native_aa();!aa.empty()&&(s.aa_mode=="off"||s.aa_mode.compare(0,4,"msaa")==0))s.aa_mode=aa;
-                    if(const auto reason=ray_tracing_block();!reason.empty()&&graphics_disable_ray_tracing(s))
-                        set_feedback("Ray-traced options kept off: "+reason);
+                    if(const auto kept_off=enforce_hardware(s);!kept_off.empty())
+                        set_feedback("Not supported by this PC, kept off: "+kept_off);
                     else if(s.ray_traced_lighting!="off"||s.ray_traced_gi!="off"||s.path_tracing!="off"||s.water_quality!="off")
                         clear_msaa_if_needed("the selected preset");
                 }
@@ -1212,10 +1240,10 @@ struct PcMenu::Impl {
         setting_row("frame_generation","Smooth frame rate","Smooth motion draws extra 3D frames up to your refresh rate at true arcade speed; frame generation doubles it again.",[&](float width){
             const std::vector<const char*> values={"arcade","smooth","dlss_g","fsr_fg"};
             const std::vector<std::string> names={"Off (arcade frame rate)","Smooth motion","Smooth motion + DLSS Frame Generation","Smooth motion + FSR Frame Generation"};
-            std::vector<std::string> shown=names;
-            for(size_t i=2;i<values.size();++i)if(!technique(values[i]).available)shown[i]+="  (not available)";
+            std::vector<std::string> shown=names;std::vector<bool> greyed(values.size(),false);
+            for(size_t i=2;i<values.size();++i)if(!technique(values[i]).available){shown[i]+="  (not available)";greyed[i]=true;}
             int index=s.frame_generation=="dlss_g"?2:s.frame_generation=="fsr_fg"?3:s.interpolation?1:0;
-            if(ui::dropdown("##framerate",shown,index,width)){
+            if(ui::dropdown("##framerate",shown,index,width,"",greyed)){
                 const std::string chosen=values[size_t(index)];
                 if(index>=2&&!technique(chosen).available)set_feedback(names[size_t(index)]+" is not available: "+technique(chosen).reason);
                 else{
@@ -1224,6 +1252,8 @@ struct PcMenu::Impl {
                     if(index>0)need_scene();
                 }
             }
+            // a saved choice this PC cannot run (settings from another PC): the game plays without it
+            if(index>=2)if(const auto status=technique(values[size_t(index)]);!status.available){ui::gap(5);words(names[size_t(index)]+" is not available: "+status.reason+". The game runs without it.",ui::palette().tertiary,ui::size::kDetail);}
         });
         if(technique("reflex").available)setting_row("low_latency","NVIDIA Reflex","Lowers input latency on NVIDIA graphics cards.",[&](float){
             if(ui::toggle("##reflex",s.low_latency))s.low_latency=!s.low_latency;
@@ -1243,7 +1273,6 @@ struct PcMenu::Impl {
         option_row("god_rays");
         option_row("contact_shadows");
         option_row("lighting_mood");
-        option_row("auto_exposure");
         option_row("rt_specular");
         option_row("baked_light_sources");
         option_row("hero_light");
@@ -1295,7 +1324,6 @@ struct PcMenu::Impl {
         option_row("scene_depth_of_field");
         option_row("title_cinematic_camera");   // [title camera]
         option_row("motion_blur");
-        option_row("color_grading");
         setting_row("hud_style","HUD","Sharp draws the HUD and text at screen resolution; Original keeps the arcade's 512x384 pixels.",[&](float width){
             std::vector<const char*> values={"high_res","original_pixels"};
             std::vector<std::string> names={"Sharp (recommended)","Original arcade pixels"};
@@ -1350,6 +1378,9 @@ struct PcMenu::Impl {
         });
         setting_row("audio_sound_design","HD sound","Enhanced: the HD sound pack - deep gothic impacts, creature voices, fire, stone and magic placed around you, and a living ambience for every realm under the music. Original: the arcade sound and music only.",[&](float width){
             choice("##sounddesign",{"original","enhanced"},{"Original","Enhanced (HD)"},s.audio_sound_design,width);
+        });
+        setting_row("audio_kill_sound","Kill sound","Plays a subtle dark gothic confirmation sound the moment an enemy you kill dies, and a distinct cathedral shatter cue when you destroy an enemy spawner.",[&](float width){
+            choice("##killsound",{"off","on"},{"Off","On"},s.audio_kill_sound,width);
         });
         setting_row("audio_music","Music","Enhanced: the music is decoded apart from the effects by a second sound board and brought to the device rate with a wider, fuller sound. Original: the arcade mix. Turning Enhanced on needs a restart of the game.",[&](float width){
             choice("##music",{"original","enhanced"},{"Original","Enhanced"},s.audio_music,width);
@@ -1498,10 +1529,10 @@ struct PcMenu::Impl {
         return "this build starts the scene renderer only when GDL_SCENE_SOURCE=1 is set before the program starts";
     }
     bool technique_choice(const char *id,const std::vector<const char*> &values,const std::vector<std::string> &names,std::string &value,float width){
-        std::vector<std::string> shown=names;
-        for(size_t i=0;i<values.size();++i)if(!technique(values[i]).available)shown[i]+="  (not available)";
+        std::vector<std::string> shown=names;std::vector<bool> greyed(values.size(),false);
+        for(size_t i=0;i<values.size();++i)if(!technique(values[i]).available){shown[i]+="  (not available)";greyed[i]=true;}
         int index=index_of(values,value);
-        if(ui::dropdown(id,shown,index,width)){
+        if(ui::dropdown(id,shown,index,width,"",greyed)){
             const auto status=technique(values[size_t(index)]);
             if(status.available){value=values[size_t(index)];return true;}
             set_feedback(names[size_t(index)]+" is not available: "+status.reason);

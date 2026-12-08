@@ -159,8 +159,9 @@ void CSBlur(uint3 id : SV_DispatchThreadID) {
     float2 rp = (float2(id.xy) + 0.5) * float2(render_size) / float2(out_size);
     int2 ri = min(int2(rp), int2(render_size) - 1);
     float2 vn = tile_tex.Load(int3(ri / int(tile), 0));
-    float vnl = length(vn);
-    if (vnl < dead) { col_out[id.xy] = c0; return; }
+    float vnl2 = dot(vn, vn);
+    if (vnl2 < dead * dead) { col_out[id.xy] = c0; return; }
+    float vnl = sqrt(vnl2);
     float lvx = prep_len(mv_tex.Load(int3(ri, 0)));
     float zx = lin_z(depth_tex.Load(int3(ri, 0)));
     float j = ign(float2(id.xy), frame) - 0.5;
@@ -252,8 +253,10 @@ public:
         c.nearPlane = f.nearPlane > 0 ? f.nearPlane : 1.0f;
         c.frame = static_cast<float>(f.frameIndex & 63u);
 
-        // descriptors: this call's 3 passes use 18 slots of the ring
-        const unsigned base = (ring_++ % kRing) * kPerCall;
+        // descriptors: this call's 3 passes use 18 slots of the ring; static/null slots are pre-initialized and
+        // input SRVs are updated only when the resource pointer for this ring slot changes.
+        const unsigned ringSlot = ring_++ % kRing;
+        const unsigned base = ringSlot * kPerCall;
         auto cpu = [&](unsigned i) { D3D12_CPU_DESCRIPTOR_HANDLE h = heap_->GetCPUDescriptorHandleForHeapStart(); h.ptr += size_t(base + i) * inc_; return h; };
         auto gpu = [&](unsigned i) { D3D12_GPU_DESCRIPTOR_HANDLE h = heap_->GetGPUDescriptorHandleForHeapStart(); h.ptr += uint64_t(base + i) * inc_; return h; };
         auto srv = [&](unsigned slot, ID3D12Resource* r, DXGI_FORMAT fmt) {
@@ -262,23 +265,21 @@ public:
             d.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
             device_->CreateShaderResourceView(r, &d, cpu(slot));
         };
-        auto uav = [&](unsigned slot, ID3D12Resource* r, DXGI_FORMAT fmt) {
-            D3D12_UNORDERED_ACCESS_VIEW_DESC d{};
-            d.Format = fmt; d.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
-            device_->CreateUnorderedAccessView(r, nullptr, &d, cpu(slot));
-        };
-        auto nullSrv = [&](unsigned slot) { srv(slot, nullptr, DXGI_FORMAT_R32_FLOAT); };
-        auto nullUav = [&](unsigned slot) { uav(slot, nullptr, DXGI_FORMAT_R32_FLOAT); };
-        // pass 1: tile max   (t0 mv, t1 depth | u0 tiles0)
-        srv(0, motion, DXGI_FORMAT_R16G16_FLOAT); srv(1, depth, DXGI_FORMAT_R32_FLOAT); nullSrv(2); nullSrv(3);
-        uav(4, tiles_[0], DXGI_FORMAT_R16G16_FLOAT); nullUav(5);
-        // pass 2: neighbour max (t3 tiles0 | u0 tiles1)
-        nullSrv(6); nullSrv(7); nullSrv(8); srv(9, tiles_[0], DXGI_FORMAT_R16G16_FLOAT);
-        uav(10, tiles_[1], DXGI_FORMAT_R16G16_FLOAT); nullUav(11);
-        // pass 3: blur (t0 mv, t1 depth, t2 colour, t3 tiles1 | u1 out)
-        srv(12, motion, DXGI_FORMAT_R16G16_FLOAT); srv(13, depth, DXGI_FORMAT_R32_FLOAT); srv(14, colour, DXGI_FORMAT_R16G16B16A16_FLOAT);
-        srv(15, tiles_[1], DXGI_FORMAT_R16G16_FLOAT);
-        nullUav(16); uav(17, out_, DXGI_FORMAT_R16G16B16A16_FLOAT);
+        RingCache& rc = ringCache_[ringSlot];
+        if (rc.motion != motion) {
+            srv(0, motion, DXGI_FORMAT_R16G16_FLOAT);
+            srv(12, motion, DXGI_FORMAT_R16G16_FLOAT);
+            rc.motion = motion;
+        }
+        if (rc.depth != depth) {
+            srv(1, depth, DXGI_FORMAT_R32_FLOAT);
+            srv(13, depth, DXGI_FORMAT_R32_FLOAT);
+            rc.depth = depth;
+        }
+        if (rc.colour != colour) {
+            srv(14, colour, DXGI_FORMAT_R16G16B16A16_FLOAT);
+            rc.colour = colour;
+        }
 
         ID3D12DescriptorHeap* heaps[] = {heap_};
         cmd->SetDescriptorHeaps(1, heaps);
@@ -364,7 +365,31 @@ private:
         hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV; hd.NumDescriptors = kRing * kPerCall; hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
         if (FAILED(device_->CreateDescriptorHeap(&hd, __uuidof(ID3D12DescriptorHeap), reinterpret_cast<void**>(&heap_)))) { fail("motion blur: descriptor heap failed"); return; }
         inc_ = device_->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        initNullDescriptors();
         ready_ = true;
+    }
+
+    D3D12_CPU_DESCRIPTOR_HANDLE cpuAt(unsigned ringSlot, unsigned slot) const {
+        D3D12_CPU_DESCRIPTOR_HANDLE h = heap_->GetCPUDescriptorHandleForHeapStart();
+        h.ptr += size_t(ringSlot * kPerCall + slot) * inc_;
+        return h;
+    }
+    void writeSrv(unsigned ringSlot, unsigned slot, ID3D12Resource* r, DXGI_FORMAT fmt) {
+        D3D12_SHADER_RESOURCE_VIEW_DESC d{};
+        d.Format = fmt; d.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D; d.Texture2D.MipLevels = 1;
+        d.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        device_->CreateShaderResourceView(r, &d, cpuAt(ringSlot, slot));
+    }
+    void writeUav(unsigned ringSlot, unsigned slot, ID3D12Resource* r, DXGI_FORMAT fmt) {
+        D3D12_UNORDERED_ACCESS_VIEW_DESC d{};
+        d.Format = fmt; d.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+        device_->CreateUnorderedAccessView(r, nullptr, &d, cpuAt(ringSlot, slot));
+    }
+    void initNullDescriptors() {
+        for (unsigned r = 0; r < kRing; ++r) {
+            for (unsigned s : {2u, 3u, 6u, 7u, 8u}) writeSrv(r, s, nullptr, DXGI_FORMAT_R32_FLOAT);
+            for (unsigned u : {5u, 11u, 16u}) writeUav(r, u, nullptr, DXGI_FORMAT_R32_FLOAT);
+        }
     }
 
     ID3D12Resource* make(uint32_t w, uint32_t h, DXGI_FORMAT fmt, D3D12_RESOURCE_STATES state, const wchar_t* name) {
@@ -386,6 +411,7 @@ private:
             out_ = make(ow, oh, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, L"motion blur output");
             if (!out_) return fail("motion blur: output texture failed");
             outW_ = ow; outH_ = oh;
+            for (unsigned r = 0; r < kRing; ++r) writeUav(r, 17, out_, DXGI_FORMAT_R16G16B16A16_FLOAT);
         }
         if (!tiles_[0] || tx != tx_ || ty != ty_) {
             release(tiles_[0]); release(tiles_[1]);
@@ -393,9 +419,22 @@ private:
             tiles_[1] = make(tx, ty, DXGI_FORMAT_R16G16_FLOAT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, L"motion blur neighbour max");
             if (!tiles_[0] || !tiles_[1]) return fail("motion blur: tile textures failed");
             tx_ = tx; ty_ = ty;
+            for (unsigned r = 0; r < kRing; ++r) {
+                writeUav(r, 4, tiles_[0], DXGI_FORMAT_R16G16_FLOAT);
+                writeSrv(r, 9, tiles_[0], DXGI_FORMAT_R16G16_FLOAT);
+                writeUav(r, 10, tiles_[1], DXGI_FORMAT_R16G16_FLOAT);
+                writeSrv(r, 15, tiles_[1], DXGI_FORMAT_R16G16_FLOAT);
+            }
         }
         return true;
     }
+
+    struct RingCache {
+        ID3D12Resource* motion = nullptr;
+        ID3D12Resource* depth = nullptr;
+        ID3D12Resource* colour = nullptr;
+    };
+    RingCache ringCache_[kRing] = {};
 
     ID3D12Device* device_ = nullptr;
     ID3D12RootSignature* root_ = nullptr;

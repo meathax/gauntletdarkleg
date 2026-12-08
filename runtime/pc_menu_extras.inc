@@ -269,6 +269,7 @@
                 auto &d=transaction.draft();
                 copy_preview_fields(d,r.settings);d.aa_mode=r.aa_mode;d.scene_source=r.settings.scene_source;
                 d.interpolation=r.settings.interpolation;
+                enforce_hardware(d);   // nothing this PC cannot run stays on (a stale frame generator, Reflex)
                 quality_note=r.title+" "+r.detail+". Apply to keep it; Revert tab undoes it.";
                 set_feedback(r.title);
                 previewed=show;   // update_preview sends the draft's preview next

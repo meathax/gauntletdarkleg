@@ -159,6 +159,7 @@ const std::vector<StringField> &string_fields() {
         {"audio_ducking",&PcSettings::audio_ducking,{"off","on"}},
         {"attract_sound",&PcSettings::attract_sound,{"off","on"}},
         {"audio_sound_design",&PcSettings::audio_sound_design,{"original","enhanced"}},
+        {"audio_kill_sound",&PcSettings::audio_kill_sound,{"off","on"}},
         {"ray_traced_lighting",&PcSettings::ray_traced_lighting,{"off","low","medium","high","ultra"}},
         {"ray_traced_gi",&PcSettings::ray_traced_gi,{"off","low","medium","high"}},
         {"rt_world_geometry",&PcSettings::rt_world_geometry,{"off","nearby","full"}},
@@ -320,7 +321,7 @@ void set_preset_options(PcSettings &s,const std::string &id) {
         s.character_shading=high?"ultra":medium?"enhanced":"off";   // docs/NEXTGEN_OPTIONS_characters.md
         s.pickup_models=low?"off":"on";                              // docs/NEXTGEN_OPTIONS_props.md
         s.world_props=high?"on":"off";
-        s.color_grading=high?"gothic":medium?"subtle":"off";
+        s.color_grading="gothic";   // follows lighting_mood (one world style: Arcade | Enhanced)
         s.select_3d_models="off";                                    // runtime/select3d: removed (2D art redrawn instead)
         s.hd_world_textures="enhanced";
         s.hd_hud_textures="enhanced";
@@ -388,7 +389,7 @@ void set_preset_options(PcSettings &s,const std::string &id) {
     s.character_shading=enhanced?"enhanced":"off";
     s.pickup_models=enhanced?"on":"off";
     s.world_props="off";
-    s.color_grading=enhanced?"subtle":"off";
+    s.color_grading=enhanced?"gothic":"off";
     s.select_3d_models="off";   // runtime/select3d: removed; the select art is the redrawn 2D panels
     s.hd_world_textures=original?"original":"enhanced";
     s.hd_hud_textures=original?"original":"enhanced";
@@ -832,9 +833,16 @@ static void visit_enhancement_preset(EnhancementPreset preset,Visit visit) {
     field(&PcSettings::character_shading,   "off",      "off",      "enhanced", "enhanced", "ultra",    "ultra",    "ultra");
     field(&PcSettings::pickup_models,       "off",      "off",      "on",       "on",       "on",       "on",       "on");
     field(&PcSettings::world_props,         "off",      "off",      "off",      "on",       "on",       "on",       "on");
-    field(&PcSettings::color_grading,       "off",      "off",      "subtle",   "gothic",   "gothic",   "gothic",   "gothic");
+    field(&PcSettings::color_grading,       "off",      "gothic",   "gothic",   "gothic",   "gothic",   "gothic",   "gothic");
     field(&PcSettings::hd_world_textures,   "original", "enhanced", "enhanced", "enhanced", "enhanced", "enhanced", "enhanced");
     field(&PcSettings::hd_hud_textures,     "original", "enhanced", "enhanced", "enhanced", "enhanced", "enhanced", "enhanced");
+    // On by default and close to free, so on at every tier (Off stays equal to the default settings): choosing a preset
+    // puts them back on. Motion blur (taste) and the flash / distortion / reduced-motion comfort switches are the only
+    // table options no preset touches.
+    field(&PcSettings::living_slimes,       "on",       "on",       "on",       "on",       "on",       "on",       "on");
+    field(&PcSettings::slime_generators,    "on",       "on",       "on",       "on",       "on",       "on",       "on");
+    field(&PcSettings::hd_movies,           "enhanced", "enhanced", "enhanced", "enhanced", "enhanced", "enhanced", "enhanced");
+    field(&PcSettings::title_cinematic_camera,"on",     "on",       "on",       "on",       "on",       "on",       "on");
 }
 
 void apply_enhancement_preset(PcSettings &settings,EnhancementPreset preset) {
@@ -938,8 +946,8 @@ const std::vector<SettingInfo> &setting_catalog() {
         {"transparent_surfaces","Surfaces","Transparent surfaces","original, enhanced","original",S::Live,"GDL_SCENE_TRANSPARENCY. Enhanced adds screen-space refraction, absorption and Fresnel reflection for classified water and glass while Original preserves captured blend behavior.",true},
         {"environment_lighting","Lighting","Environment lighting","off, low, high","off",S::Live,"GDL_SCENE_ENVIRONMENT. Low adds restrained per-scene sky/ground material and reflection fill; High adds a stronger bounded response. Off keeps the captured lighting response."},
         {"sky_quality","Water","Sky and atmosphere","off, enhanced, ultra","off",S::Live,"GDL_SCENE_SKY (off, enhanced, ultra). Takes each level's sky colours from its own backdrop art: smooth, de-banded distant backdrops, height fog and aerial perspective so distant scenery fades into its horizon, an authored sun or moon per realm with glare, a high cloud layer, and that sky lighting ray-traced and environment lighting. Ultra adds ray-marched cloud banks over the void of the sky levels. Indoor levels get no sky. Off is the arcade picture."},
-        {"lighting_mood","Lighting","Lighting mood","arcade, enhanced","arcade",S::Live,"GDL_SCENE_LIGHTING_MOOD (arcade, enhanced). Compresses the baked fill light per stage and boss arena for a dark gothic fantasy look; actors keep their key light (docs/NEXTGEN_OPTIONS_relight.md)."},
-        {"auto_exposure","Lighting","Auto exposure","off, on","off",S::Live,"GDL_SCENE_AUTO_EXPOSURE (off, on). Histogram exposure of the 3D picture, white-preserving tone curve, bloom of real intensities; limits follow the lighting mood (docs/NEXTGEN_OPTIONS_exposure.md)."},
+        {"lighting_mood","Lighting","World lighting & colour","arcade, enhanced","arcade",S::Live,"GDL_SCENE_LIGHTING_MOOD (arcade, enhanced). Compresses the baked fill light per stage and boss arena for a dark gothic fantasy look; actors keep their key light (docs/NEXTGEN_OPTIONS_relight.md)."},
+        {"auto_exposure","Lighting","Auto exposure","off, on","off",S::Live,"GDL_SCENE_AUTO_EXPOSURE (off, on). Histogram exposure of the 3D picture, white-preserving tone curve, bloom of real intensities; limits follow the lighting mood (docs/NEXTGEN_OPTIONS_exposure.md). Follows lighting_mood since the single world style (Arcade | Enhanced): the stored value is not read.",true},
         {"rt_specular","Lighting","Ray-traced highlights","off, on","off",S::Live,"GDL_SCENE_RT_SPECULAR (off, on). GGX highlight of each traced light on the material's roughness and metal; needs ray-traced lighting."},
         {"baked_light_sources","Lighting","Level light sources","off, on","off",S::Live,"GDL_SCENE_BAKED_LIGHTS (off, on). Light pools of the level's light maps become shadowed lights; daylight pools are left out (docs/NEXTGEN_OPTIONS_lights.md)."},
         {"hero_light","Lighting","Hero light","off, soft, strong","off",S::Live,"GDL_SCENE_HERO_LIGHT (off, soft, strong). A class-tinted light carried by each hero; strength follows the lighting mood."},
@@ -954,7 +962,7 @@ const std::vector<SettingInfo> &setting_catalog() {
         {"character_shading","Surfaces","Character shading","off, enhanced, ultra","off",S::Live,"GDL_SCENE_CHARACTER_SHADING (off, enhanced, ultra). Heroes, enemies and bosses get a shading model per painted region instead of one generic surface: skin with soft scattering past the shadow line, metal armour with sharp highlights and reflections, cloth with a soft sheen, hair and fur with strand highlights, leather, and gems that glint (Ultra). A rim light follows the scene light and keeps characters readable in dark dungeons. Works with ray-traced lighting on or off. Costs under 0.1 ms on an RTX 4090 at 1440p; changing it recreates the scene renderer on Apply."},
         {"pickup_models","Surfaces","3D pickups","off, on","off",S::Live,"GDL_SCENE_PROPS (0, 1). Keys, apples and the hammer power-up are drawn as textured 3D models instead of the arcade's flat picture cards: gold, fruit skin, steel and wood with their own normal, roughness and metal maps, lit by the game's lights, casting and receiving ray-traced and path-traced light. They stand where the card stood, at its size, and turn like it. Other pickups keep their cards. Keys, food, bottles and the time and invulnerability icons carry a glint (a light sweep over the model, four-ray sparkles and a few drifting motes) so they stand out on a dark floor. Pickup behaviour is unchanged. No measurable cost on an RTX 4090; changing it recreates the scene renderer on Apply."},
         {"world_props","Surfaces","3D barrels & chests","off, on","off",S::Live,"GDL_SCENE_WORLD_PROPS (0, 1). Replaces wooden, explosive and poison barrels and treasure chests with high-detail procedural 3D PBR models including articulated lids and coin mounds. Collision and gameplay stay unchanged."},
-        {"color_grading","Post & HDR","Cinematic colour grading","off, subtle, gothic","off",S::Live,"GDL_SCENE_COLOR_GRADING (off, subtle, gothic). Per-realm dark gothic fantasy SDR split-toning and filmic contrast applied to 3D gameplay only. Never touches the HUD, text or menus."},
+        {"color_grading","Post & HDR","Cinematic colour grading","off, subtle, gothic","off",S::Live,"GDL_SCENE_COLOR_GRADING (off, subtle, gothic). Per-realm dark gothic fantasy SDR split-toning and filmic contrast applied to 3D gameplay only. Never touches the HUD, text or menus. Follows lighting_mood since the single world style (Arcade | Enhanced): the stored value is not read.",true},
         {"select_3d_models","Surfaces","3D heroes on select screen (removed)","off, on","off",S::Stored,"the 3D heroes were removed; the select screen shows the redrawn 2D art whatever this says"},
         {"hd_world_textures","Surfaces","HD world textures","original, enhanced","original",S::Live,"GDL_HD_TEXTURES (0, 1). Uses bundled redrawn character outfits and the optional hd_textures pack for terrain, buildings and props. Unlisted textures keep their arcade art. Switches on Apply."},
         {"hd_movies","Surfaces","HD cinematics","enhanced, original","enhanced",S::Live,"Shows the cinematics upscaled offline with SeedVR2-7B (optional hd_movies pack beside the program) in the 4:3 picture, with the game's own timing, fades and soundtrack; text the game prints over a movie stays the original. Original shows the arcade's 256 x 256 frames. Inert without the pack. The pack holds only derived art; the game still reads the player's own data. Arcade Original preset: original."},
@@ -1028,6 +1036,7 @@ const std::vector<SettingInfo> &setting_catalog() {
         {"audio_dynamics","Audio","Dynamic range","full, tv, night","full",S::Live,"full keeps the original dynamics; tv and night compress loud and quiet passages closer together for speakers and late-night play"},
         {"audio_spatial","Audio","Speaker layout","stereo, wide, headphones, surround_5_1, surround_7_1","stereo",S::Live,"headphones = virtual speakers with a spherical-head model; surround upmixes to 5.1/7.1 when the device has the channels, otherwise plays stereo"},
         {"audio_sound_design","Audio","HD sound","original, enhanced","enhanced",S::Live,"enhanced plays the HD sound pack (hd_sound/sound_design.gdlsnd next to the game, docs/audio/SOUND_ENGINE.md): heavy impacts, creature voices, fire, stone and magic placed around you, and an ambience bed for every realm, on its own 48 kHz stream; original plays only the arcade sound and music"},
+        {"audio_kill_sound","Audio","Kill sound","off, on","on",S::Live,"on plays a subtle dark gothic confirmation cue the instant an enemy you kill dies, and a distinct cathedral bell shatter cue when you destroy an enemy spawner"},
         {"audio_reverb","Audio","Room ambience","off, subtle, realm","off",S::Live,"a quiet synthetic room; realm picks open air, hall, chamber or cavern from the current realm"},
         {"audio_music","Audio","Music","original, enhanced","enhanced",S::Live,"enhanced runs the board's music apart from the effects (a second sound board decodes it from your own game data) and resamples, widens and extends it at the device rate; original plays the arcade mix untouched (docs/audio/STEMS.md). Turning enhanced ON takes effect at the next start (the second sound board is created at start); switching to original applies at once"},
         {"audio_voice","Audio","Voices","original, enhanced","enhanced",S::Live,"enhanced runs the narrator and character voices apart from the effects and clears them up (rumble filter, presence, de-esser, level matching); original leaves them in the arcade mix. Turning enhanced ON takes effect at the next start (the second sound board is created at start); switching to original applies at once"},
@@ -1116,7 +1125,10 @@ std::vector<std::pair<std::string,std::string>> scene_option_environment(const P
     add("GDL_SCENE_SKY",settings.sky_quality,settings.sky_quality!="off");   // sky and atmosphere (scene_sky.h)
     add("GDL_SCENE_LIGHTING_MOOD",settings.lighting_mood,settings.lighting_mood!="arcade");   // scene_relight.h
     add("GDL_SCENE_RT_SPECULAR",settings.rt_specular,settings.rt_specular!="off");
-    add("GDL_SCENE_AUTO_EXPOSURE",settings.auto_exposure,settings.auto_exposure!="off");      // scene_exposure.h
+    // One world style (2026-12-08): the exposure and the colour grade are parts of lighting_mood = enhanced, not choices of
+    // their own; the auto_exposure / color_grading keys of older files are read and ignored here.
+    const bool world_enhanced=settings.lighting_mood!="arcade";
+    add("GDL_SCENE_AUTO_EXPOSURE",world_enhanced?"on":"off",world_enhanced);      // scene_exposure.h
     add("GDL_SCENE_BAKED_LIGHTS",settings.baked_light_sources,settings.baked_light_sources!="off");   // scene_light_sources.h
     add("GDL_SCENE_HERO_LIGHT",settings.hero_light,settings.hero_light!="off");
     add("GDL_SCENE_LIVING_FLAMES",settings.living_flames,settings.living_flames!="off");
@@ -1133,7 +1145,7 @@ std::vector<std::pair<std::string,std::string>> scene_option_environment(const P
     add("GDL_SCENE_CHARACTER_SHADING",settings.character_shading,settings.character_shading!="off");
     add("GDL_SCENE_PROPS",settings.pickup_models=="on"?"1":"0",settings.pickup_models!="off");   // 3D pickup models (scene_props.h)
     add("GDL_SCENE_WORLD_PROPS",settings.world_props=="on"?"1":"0",settings.world_props!="off"); // 3D barrels & chests (world_props.gdlprop)
-    add("GDL_SCENE_COLOR_GRADING",settings.color_grading,settings.color_grading!="off");         // per-realm SDR cinematic grading (scene_grade.h)
+    add("GDL_SCENE_COLOR_GRADING",world_enhanced?"gothic":"off",world_enhanced);         // per-realm SDR cinematic grading (scene_grade.h)
     add("GDL_HD_TEXTURES",settings.hd_world_textures=="enhanced"?"1":"0",settings.hd_world_textures!="enhanced");
     add("GDL_HD_HUD",settings.hd_hud_textures=="enhanced"?"1":"0",settings.hd_hud_textures!="enhanced");
     add("GDL_SCENE_ENHANCEMENTS",std::to_string(settings.enhancement_mask()),true);

@@ -43,5 +43,9 @@ inline void note_take(uint32_t game_state,uint32_t field_count){
     state.store(game_state,std::memory_order_relaxed);field.store(field_count,std::memory_order_relaxed);
     taken_ns.store(now_ns(),std::memory_order_relaxed);takes.fetch_add(1,std::memory_order_release);
 }
+// True while scene_source (source B) owns presentation and will not fall back to arcade scanouts (source A).
+// Live::run() keeps VoodooState's CPU state/TMU RAM/CLUT/swap timing current without allocating or submitting
+// background Voodoo D3D12 draws until source A is actually needed (e.g. F9 stock view or diagnostic pairs).
+inline std::atomic<bool> b_suppresses_a{false};
 }
 #endif

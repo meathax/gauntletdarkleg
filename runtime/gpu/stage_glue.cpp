@@ -35,6 +35,7 @@
 #include "upscale_stage.h"
 #include "sl_device.h"
 #include "fsr_framegen.h"
+#include "rt/rt_lighting.h"     // gdl::rt::device_supported (presentation_technique_status)
 #endif
 #include <atomic>
 #include <cctype>
@@ -305,6 +306,7 @@ private:
 };
 GlueProvider* g_glue = nullptr;     // lives until process exit (never destroyed)
 #endif
+std::atomic<bool> g_stages_installed{false};   // install_presenter_stages ran: the shared device exists
 // Frame generation wanted at start and why it is off (also without the upscale module).
 const char* framegen_block_reason(const Vars* list) {
 
@@ -324,7 +326,15 @@ void apply(const Vars* list) {
             // the provider decides what can run once Streamline / the device exist (startup)
             gdl::gpu::shared_context();
             const char* block = framegen_block_reason(list);
-            g_glue->set_requested(parse_framegen(var(list, "GDL_FRAMEGEN", "off")), block);
+            const FrameGen asked = parse_framegen(var(list, "GDL_FRAMEGEN", "off"));
+            // Failsafe: a settings file that asks for DLSS Frame Generation on a card Streamline says cannot run it
+            // (below RTX 40, old driver) never reaches the swap chain.
+            static std::string unsupported;
+            if (!block && asked == FrameGen::Dlss && gdl::upscale::streamline::active()) {
+                const gdl::upscale::streamline::Support sup = gdl::upscale::streamline::support(gdl::gpu::shared_context().adapter_luid);
+                if (!sup.frameGeneration) { unsupported = "DLSS Frame Generation cannot run on this graphics card: " + sup.frameGenerationReason; block = unsupported.c_str(); }
+            }
+            g_glue->set_requested(asked, block);
             g_glue->set_reflex(flag(list, "GDL_REFLEX"));
             if (g_glue->effective() != FrameGen::Off) wanted = true;
         }
@@ -390,7 +400,72 @@ void install_device_provider_early() {
     }
 #endif
 }
-void install_presenter_stages() { apply(nullptr); }
+void install_presenter_stages() { apply(nullptr); g_stages_installed.store(true); }
+// What this PC's graphics card can really run, for the options menu (which greys what it cannot): `name` is an aa_mode
+// or frame_generation value, "reflex" or "ray_tracing". 1 yes, 0 no (*reason says why, in plain words), -1 not known
+// (no device yet, Streamline still starting, or a feature this session did not load). Never creates the device. UI thread.
+int presentation_technique_status(const std::string& name, std::string* reason) {
+    if (!g_stages_installed.load()) return -1;      // the presenter (and with it the shared device) does not exist yet
+    auto no = [&](std::string why) { if (reason) *reason = std::move(why); return 0; };
+    GpuContext* ctx = nullptr;
+    try { ctx = &shared_context(); } catch (const std::exception&) { return -1; }
+    if (!ctx->device || !ctx->adapter) return -1;
+    if (name == "ray_tracing") {
+        static int state = -1; static std::string why;
+        if (state < 0) state = gdl::rt::device_supported(ctx->device, &why) ? 1 : 0;
+        return state ? 1 : no(why);
+    }
+#ifdef GDL_HAVE_UPSCALE
+    DXGI_ADAPTER_DESC1 ad{};
+    if (FAILED(ctx->adapter->GetDesc1(&ad))) return -1;
+    const bool dlss_g = name == "dlss_g", reflex = name == "reflex";
+    if (name == "dlaa" || name.rfind("dlss_", 0) == 0 || reflex) {
+        if (ad.VendorId != 0x10DE)
+            return no(reflex ? "NVIDIA Reflex needs an NVIDIA graphics card" :
+                      dlss_g ? "DLSS Frame Generation needs an NVIDIA GeForce RTX 40 series or newer graphics card" :
+                               "DLSS needs an NVIDIA GeForce RTX graphics card");
+        // GeForce GTX has no DLSS; DLSS Frame Generation starts at the RTX 40 series. Read from the card's name, because
+        // Streamline can only be asked about frame generation in a session that loaded it.
+        std::string card; for (const wchar_t* c = ad.Description; *c; ++c) card.push_back(*c < 128 ? static_cast<char>(*c) : '?');
+        if (!reflex && card.find("GeForce GTX") != std::string::npos) return no("DLSS needs an NVIDIA GeForce RTX graphics card (this is a " + card + ")");
+        if (dlss_g) {
+            if (const size_t at = card.find("GeForce RTX "); at != std::string::npos) {
+                const int model = std::atoi(card.c_str() + at + 12);
+                if (model >= 1000 && model < 4000) return no("DLSS Frame Generation needs a GeForce RTX 40 series or newer (this is a " + card + ")");
+            }
+        }
+        namespace sl = gdl::upscale::streamline;
+        GlueProvider* glue = nullptr; { std::lock_guard lock(g_mutex); glue = g_glue; }
+        if (!sl::active()) {
+            if (sl::startPending() || !glue) return -1;
+            const std::string err = glue->inner.streamline_error();
+            return err.empty() ? -1 : no("NVIDIA Streamline did not start (" + err + ")");
+        }
+        static std::mutex cache_mutex; static uint32_t cached_gen = 0; static sl::Support cached;
+        sl::Support sup;
+        { std::lock_guard lock(cache_mutex);
+          if (cached_gen != sl::generation()) { cached = sl::support(ctx->adapter_luid); cached_gen = sl::generation(); }
+          sup = cached; }
+        const bool ok = dlss_g ? sup.frameGeneration : reflex ? sup.reflex : sup.dlss;
+        if (ok) return 1;
+        const std::string& why = dlss_g ? sup.frameGenerationReason : reflex ? sup.reflexReason : sup.dlssReason;
+        if (why.find("started without") != std::string::npos) return -1;   // not loaded this session: nothing known
+        return no((dlss_g ? "this graphics card or driver cannot run DLSS Frame Generation: " : reflex ? "this graphics card or driver cannot run NVIDIA Reflex: " :
+                            "this graphics card or driver cannot run DLSS: ") + why);
+    }
+    const bool fsr = name.rfind("fsr_", 0) == 0, xess = name.rfind("xess_", 0) == 0;
+    if (fsr || xess) {
+        // File present and signed by its vendor (checked once: the signature check is slow).
+        static std::mutex list_mutex; static bool listed = false; static std::vector<upscale::Availability> list;
+        std::lock_guard lock(list_mutex);
+        if (!listed) { list = upscale::enumerate(ctx->adapter_luid, ad.VendorId); listed = true; }
+        for (const upscale::Availability& a : list)
+            if (a.technique == (fsr ? upscale::Technique::Fsr : upscale::Technique::Xess)) return a.available ? 1 : no(a.reason);
+        return -1;
+    }
+#endif
+    return -1;
+}
 void apply_presentation_settings(const std::vector<std::pair<std::string, std::string>>& variables) { apply(&variables); }
 void remove_presenter_stages() {
     std::lock_guard lock(g_mutex);

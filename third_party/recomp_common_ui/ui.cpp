@@ -503,6 +503,10 @@ int dropdown_highlight(const char* id_text) {
 }
 
 bool dropdown(const char* id_text, const std::vector<std::string>& labels, int& index, float width, const char* unselected_label) {
+    return dropdown(id_text, labels, index, width, unselected_label, std::vector<bool>());
+}
+
+bool dropdown(const char* id_text, const std::vector<std::string>& labels, int& index, float width, const char* unselected_label, const std::vector<bool>& disabled) {
     ImGuiWindow* window = ImGui::GetCurrentWindow();
     ImGuiID id = window->GetID(id_text);
     ImVec2 box(px(width), px(36));
@@ -537,11 +541,19 @@ bool dropdown(const char* id_text, const std::vector<std::string>& labels, int& 
         for (size_t i = 0; i < labels.size(); i++) {
             ImGui::PushID(static_cast<int>(i));
             // list_item applies px() itself; pass logical units exactly once.
-            if (list_item(labels[i].c_str(), static_cast<int>(i) == index, width - 12.0f)) {
+            const bool greyed = i < disabled.size() && disabled[i];
+            ImDrawList* item_list = ImGui::GetWindowDrawList();
+            const int first_vertex = item_list->VtxBuffer.Size;
+            if (list_item(labels[i].c_str(), static_cast<int>(i) == index, width - 12.0f) && !greyed) {
                 index = static_cast<int>(i);
                 changed = true;
                 ImGui::CloseCurrentPopup();
             }
+            if (greyed)     // an entry this PC cannot run: drawn at 40 % and never chosen
+                for (int v = first_vertex; v < item_list->VtxBuffer.Size; ++v) {
+                    ImU32& color = item_list->VtxBuffer[v].col;
+                    color = (color & ~IM_COL32_A_MASK) | ((((color >> IM_COL32_A_SHIFT) & 0xffu) * 40u / 100u) << IM_COL32_A_SHIFT);
+                }
             if (static_cast<int>(i) == index) {
                 ImGui::SetItemDefaultFocus();  // (the arrow keys and a gamepad start from the one chosen)
             }

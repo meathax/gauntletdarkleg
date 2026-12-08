@@ -82,7 +82,6 @@ const std::vector<Recipe> &recipes() {
         {"bounce_depth","castle",Kind::Still,""},
         {"translucent_shadows","castle",Kind::Still,""},
         {"lighting_mood","castle",Kind::Still,""},
-        {"auto_exposure","castle",Kind::Still,""},
         {"rt_specular","castle",Kind::Still,""},
         {"baked_light_sources","castle",Kind::Still,""},
         {"hero_light","castle",Kind::Still,"",0.55},
@@ -161,7 +160,7 @@ PcSettings capture_settings(const std::string &scene_id,const std::string &optio
         if(option=="bounce_quality")s.ray_traced_gi="high";
         if(option=="bounce_depth")s.path_tracing="high";
         // the lighting mood is made for ray-traced light and an adapting exposure (docs/NEXTGEN_OPTIONS_exposure.md section 1)
-        if(option=="lighting_mood"){s.ray_traced_lighting="high";s.auto_exposure="on";}
+        if(option=="lighting_mood")s.ray_traced_lighting="high";
         if(option=="surface_weathering")set_with_companions(s,"material_model","pbr");   // a layer of the PBR material path
         if(!value.empty())set_with_companions(s,option,value);
     }

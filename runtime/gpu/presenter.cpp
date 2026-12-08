@@ -385,7 +385,7 @@ public:
         }
         SetEvent(wake_);
     }
-    bool gpu_source_active() const override {return source_exchange().published.load(std::memory_order_relaxed)!=0;}
+    bool gpu_source_active() const override {return source_exchange().published.load(std::memory_order_relaxed)!=0||picture::b_suppresses_a.load(std::memory_order_relaxed);}
     bool healthy() const override {return !failed_.load();}
     std::string error() const override {std::lock_guard lock(mutex_);return error_;}
     DisplayInfo display() const override {std::lock_guard lock(mutex_);return display_;}
@@ -1667,7 +1667,7 @@ private:
             b.inputs_readable=kind_==SwapChainKind::fsr_frame_generation;
             if(source_b->image_for(time,list_.get(),b)){image=b;have=from_b=true;base_width_=b.base_width;base_height_=b.base_height;}
         }
-        if(!have)have=source_a(slot,upload_used,upload_map,image);
+        if(!have){picture::b_suppresses_a.store(false,std::memory_order_relaxed);have=source_a(slot,upload_used,upload_map,image);}
         else {
             // Source A keeps running under source B: its images are taken and
             // not shown, so the queue stays short for the moment B has nothing.

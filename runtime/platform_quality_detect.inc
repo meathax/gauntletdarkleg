@@ -23,9 +23,9 @@
 #endif
         if(env.refresh_hz<=0)if(const SDL_DisplayMode *mode=SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(window)))env.refresh_hz=mode->refresh_rate;
         env.ray_tracing=pc_menu_ray_tracing_status().available;
-        const auto &info=pc_menu_host_info();
-        for(const char *mode:{"dlaa","fsr_native","xess_native"})if(pc_menu_technique_status(mode,info).available){env.native_aa=mode;break;}
-        for(const char *mode:{"dlss_quality","fsr_quality","xess_quality"})if(pc_menu_technique_status(mode,info).available){env.upscaler=mode;break;}
+        // what this graphics card can run, not only which vendor files are installed
+        for(const char *mode:{"dlaa","fsr_native","xess_native"})if(hardware_technique_status(mode).available){env.native_aa=mode;break;}
+        for(const char *mode:{"dlss_quality","fsr_quality","xess_quality"})if(hardware_technique_status(mode).available){env.upscaler=mode;break;}
         quality_test_environment(env);
         return env;
     }
