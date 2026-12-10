@@ -741,6 +741,8 @@ void AudioEnhancer::process_stems(const float *in, const float *music, const flo
     const float lsb = m.dither ? std::ldexp(1.0f, 1 - int(m.dither)) : 0.0f;
     for (size_t i = 0; i < n; ++i) {
         float l = x[2 * i] * gain, r = x[2 * i + 1] * gain;
+        if (!std::isfinite(l)) l = 0;   // a NaN/inf would poison the compressor, reverb and filter states for good
+        if (!std::isfinite(r)) r = 0;
         if (comp) { const float g = m.comp.gain(std::max(std::abs(l), std::abs(r))); l *= g; r *= g; }
         float wl = 0, wr = 0;
         if (rev) m.reverb.run(l, r, wl, wr);

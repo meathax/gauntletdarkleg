@@ -9,6 +9,7 @@
 #include "layout.h"
 #include "menu_theme.h"
 #include "pc_menu.h"
+#include "user_data_path.h"
 #include "ui.h"
 
 #include <SDL3/SDL_clipboard.h>
@@ -120,9 +121,10 @@ const char *slot_hero(unsigned player) {
 
 std::filesystem::path prefs_path() {
     std::filesystem::path root;
-    if (const char *data = std::getenv("GDL_DATA_ROOT"); data && *data) root = std::filesystem::u8path(data);
-    else if (const char *app = std::getenv("LOCALAPPDATA"); app && *app)
-        root = std::filesystem::u8path(app) / "GauntletDL";
+    // env_path reads the wide environment on Windows: a non-ASCII profile folder survives (getenv is the ANSI form).
+    if (auto data = env_path("GDL_DATA_ROOT"); !data.empty()) root = std::move(data);
+    else if (auto app = env_path("LOCALAPPDATA"); !app.empty())
+        root = app / "GauntletDL";
     return root.empty() ? root : root / "multiplayer.ini";
 }
 

@@ -26,12 +26,18 @@ struct PcSettings {
     // Source B owns enhanced texture filtering. Source A remains the original
     // arcade framebuffer for readbacks and fallback; filtering it again on the
     // simulation CPU cannot improve Source B's displayed textures.
+    // Off Windows there is no Source B: the arcade renderer draws the picture, whatever scene_source says.
+#ifdef _WIN32
     unsigned arcade_anisotropy() const { return scene_source ? 1u : anisotropy; }
+#else
+    unsigned arcade_anisotropy() const { return anisotropy; }
+#endif
     unsigned render_workers=0; // 0 automatic; 1 serial; 2-8 bounded workers.
     unsigned fullscreen_refresh=0; // 0 selects the display's preferred refresh.
     float gamma=1.0f,sharpness=0.0f,scanline_strength=0.0f;
     bool show_performance=false,pause_unfocused=false;
     bool skip_boot=true; // skip intro pages unseen; fade into the first actual attract gameplay
+    bool fast_loading=false; // player choice: the level-loading movie between levels is fast-forwarded (main.cpp host_poll), its sound muted meanwhile; never changes gameplay
     // Controller Start opens the pause menu; A gives the arcade START only while the
     // player is not in play (docs/pc_front_end.md). Off: Start is the arcade START.
     bool start_opens_pause=true;
@@ -85,6 +91,7 @@ struct PcSettings {
     // without the upscaler, MSAA or interpolation; high_res draws it at output
     // resolution. hud_scale: fit (non-integer, hud_filter) or integer.
     std::string hud_style="high_res";       // original_pixels|high_res|inline (inside the 3D picture)
+    bool minimal_hud=false;                 // gameplay: the split-screen HUD strips (ui/split_hud.h) instead of the arcade plates
     std::string hud_scale="fit";          // fit|integer (a number from an older file reads as fit)
     std::string hud_filter="sharp";       // sharp (sharp bilinear)|nearest, for hud_scale=fit
     float safe_area=1.0f;                 // legacy setting retained for old files
@@ -200,7 +207,6 @@ struct PcSettings {
     std::string character_shading="off";   // off|enhanced|ultra
     // Keys, food and power-ups drawn as textured 3D models with PBR maps instead of the arcade's flat cards (docs/NEXTGEN_OPTIONS_props.md).
     std::string pickup_models="off";       // off|on
-    std::string world_props="off";         // off|on: high-poly 3D barrels (wood/explosive/poison) & treasure chests with animated lids
     std::string color_grading="off";       // off|subtle|gothic: per-realm SDR cinematic split-toning & contrast (3D gameplay only)
     std::string select_3d_models="off";     // off|on: 3D heroes on the character-select screen (runtime/select3d)
     // HD world textures: the optional hd_textures pack beside the program (docs/HD_WORLD_TEXTURES.md); inert without the pack.
@@ -266,6 +272,8 @@ struct PcSettings {
     bool code_characters=true;
     std::string health_hint="smart";  // smart|always|off: the Buy health pill over a player's HUD plate (ui/health_hint.h)
     std::string game_rate="uncapped"; // arcade|60|uncapped: game logic and drawing rate in a level (runtime/game_rate.h)
+    std::string splitscreen_hud_size="normal";  // small|normal|large: split screen, each player's HUD strip (ui/split_hud.h)
+    std::string splitscreen_2p_layout="auto";  // auto|side|stacked: split screen, how two players share the screen (scene_render/split_layout.h)
     std::string boss_pace="balanced"; // arcade|balanced|fast: boss damage table by players in play (runtime/boss_pace.h)
     // Cabinet switches: test, service credit, tilt.
     // Keyboard names are SDL scancode names; pad tokens as above, any controller.

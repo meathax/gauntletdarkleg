@@ -36,7 +36,8 @@ constexpr int SOCKET_ERROR = -1;
 
 namespace gdl::net {
 namespace {
-constexpr std::uint8_t kProtocolVersion=1;
+// 2: in-session state samples ("GDLH" in the input channel), deterministic online stick vector, arcade screen rules online.
+constexpr std::uint8_t kProtocolVersion=2;
 constexpr std::uint32_t kMagic=0x344c4447; // GDL4 in little endian
 constexpr std::size_t kDatagramHeader=20;
 constexpr std::size_t kMaxPayload=60*1024;
@@ -823,6 +824,13 @@ void LanMultiplayer::close() {
 void LanMultiplayer::tick(std::uint64_t now_ms) {
     auto& self=*impl_;
     if(!self.opened)return;
+    if(self.last_now_ms==0&&now_ms!=0) {
+        // join() ran before the first tick (the caller's clock was unknown, so it stamped
+        // times from 0): move those deadlines onto the real clock, or the request would be
+        // declared expired at once and the join would time out before the host could answer.
+        for(auto& item:self.pending_reliable){item.next_retry_ms+=now_ms;item.expire_ms+=now_ms;item.sent_ms=now_ms;}
+        if(self.join_deadline_ms)self.join_deadline_ms+=now_ms;
+    }
     self.last_now_ms=now_ms;
     self.receive_all(now_ms);
     self.service_search(now_ms);

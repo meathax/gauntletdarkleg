@@ -17,6 +17,11 @@ namespace {
 // A report older than this (game time) no longer counts: MoviePlayFrame advances `elapsed` every logic
 // frame (2 or 3 fields), so a movie that stopped playing is dropped within about 5 fields.
 constexpr uint64_t kStaleCycles=5ull*250000000ull/57ull;
+// ...or within twice the movie's own update interval when that is longer: the stage intros (movieA1..K1) play at
+// 10 frames per second, and `elapsed`, frame and fade then change only every 5.7 fields,
+// past the 5-field limit, so the overlay dropped to the arcade frame for the last moments of every movie frame
+// (the flicker of the stage intros on the SDL/Linux path). The interval counted is capped at half a second.
+constexpr uint64_t kMaxInterval=250000000ull/2;
 // Decode-ahead ring (2026-11-18, perf_pacing): the worker keeps up to kAhead frames from the one the game shows
 // decoded in advance, so a busy moment (level load, other processes) is absorbed instead of making playback skip
 // frames to catch up (the skip left a seam at the CREDITS text boxes). Frames decode independently.
@@ -71,6 +76,7 @@ void MovieOverlay::load_pack(const std::filesystem::path &folder){
     cv_.notify_all();
     if(std::getenv("GDL_MOVIE_LOG"))std::cout<<"HD movies: "<<(ok?std::to_string(frames_.size())+" movies in "+folder_.u8string():why)<<std::endl;
 }
+bool MovieOverlay::stale() const {return shown_.cycles-last_change_>std::max(kStaleCycles,2*change_interval_);}
 bool MovieOverlay::available() const {std::lock_guard l(mutex_);return !frames_.empty();}
 void MovieOverlay::set_enabled(bool enhanced){std::lock_guard l(mutex_);enabled_=enhanced;cv_.notify_all();}
 std::string bands_text(const MovieShown &s){
@@ -80,7 +86,7 @@ std::string bands_text(const MovieShown &s){
 bool MovieOverlay::want(MovieShown &out,bool decode) const {
     if(!enabled_||frames_.empty()||!shown_.valid)return false;
     if(!decode&&(shown_.fade>=255||renderer_draws()))return false;
-    if(shown_.cycles-last_change_>kStaleCycles)return false;
+    if(stale())return false;
     const auto f=frames_.find(shown_.name);
     if(f==frames_.end()||shown_.frame<0||unsigned(shown_.frame)>=f->second)return false;
     out=shown_;return true;
@@ -89,7 +95,10 @@ void MovieOverlay::submit(const MovieShown &s){
     // GDL_MOVIE_LOG (launch switch, read once instead of per submitted frame): set = log, "2..." = also probes.
     static const int movie_log=[]{const char *v=std::getenv("GDL_MOVIE_LOG");return !v?0:v[0]=='2'?2:1;}();
     std::lock_guard l(mutex_);
-    if(s.valid&&(!shown_.valid||s.name!=shown_.name||s.elapsed!=last_elapsed_||s.frame!=shown_.frame)){last_change_=s.cycles;last_elapsed_=s.elapsed;}
+    if(s.valid&&(!shown_.valid||s.name!=shown_.name||s.elapsed!=last_elapsed_||s.frame!=shown_.frame||s.fade!=shown_.fade)){
+        change_interval_=shown_.valid&&s.name==shown_.name?std::min(s.cycles-last_change_,kMaxInterval):0;
+        last_change_=s.cycles;last_elapsed_=s.elapsed;
+    }
     if(s.valid&&s.name!=last_name_){
         last_name_=s.name;
         if(movie_log)std::cout<<"Movie shown: "<<s.name<<" frame "<<s.frame<<" at game time "<<double(s.cycles)/250000000.0<<" s"<<(s.text?" (with text: "+std::to_string(s.text_count)+" entries, boxes kept "+bands_text(s)+")":"")<<std::endl;
@@ -118,7 +127,7 @@ bool MovieOverlay::hd_frame(const char *name,int32_t frame,movies::HdFrame &out)
     if(!best){const auto fi=first_.find(name);if(fi!=first_.end()&&fi->second.frame<=frame)best=&fi->second;}
     if(!best){
         // Nothing of this movie decoded yet (its first frame): decode this one here, once, rather than show the arcade frame.
-        const std::filesystem::path pack=folder_/(std::string(name)+".gdlmv");
+        const std::filesystem::path folder=folder_,pack=folder/(std::string(name)+".gdlmv");
         l.unlock();
         movies::PackReader reader;Decoded d;d.name=name;d.frame=frame;bool ok=reader.open(pack);
         if(ok){d.width=int(reader.width());d.height=int(reader.height());
@@ -126,6 +135,7 @@ bool MovieOverlay::hd_frame(const char *name,int32_t frame,movies::HdFrame &out)
             ok=reader.decode_rgba(unsigned(frame),px->data(),size_t(d.width)*4);d.rgba=std::move(px);}
         l.lock();
         if(!ok){++hd_refused_;return false;}
+        if(folder!=folder_||!frames_.count(name)){++hd_refused_;return false;} // a pack was loaded meanwhile: this frame is from the old one
         ready_.push_back(std::move(d));best=&ready_.back();++hd_sync_;
     }
     ++hd_served_;
@@ -146,7 +156,7 @@ void MovieOverlay::worker(){
     // The requested frame, then the next ones ahead of it (prefetch), so a playing movie never waits.
     // The playing movie keeps its reader (an AV1 decoder decodes in order; reopening it means a new start at a key frame);
     // the first frames of the other movies use their own.
-    std::unique_ptr<movies::PackReader> play_reader,first_reader;std::string play_name,first_name;
+    std::unique_ptr<movies::PackReader> play_reader,first_reader;std::string play_name,first_name;std::filesystem::path play_folder,first_folder;
     std::unique_lock l(mutex_);
     for(;;){
         std::string name;int32_t frame=-1;bool first_job=false;
@@ -172,8 +182,9 @@ void MovieOverlay::worker(){
         bool ok=true;std::string why;const auto t_decode=std::chrono::steady_clock::now();
         try{
             auto &reader=first_job?first_reader:play_reader;auto &reader_name=first_job?first_name:play_name;
-            if(!reader||reader_name!=name){
-                reader=std::make_unique<movies::PackReader>();reader_name=name;
+            auto &reader_folder=first_job?first_folder:play_folder; // a reader of the previous pack folder must not serve the new pack
+            if(!reader||reader_name!=name||reader_folder!=folder){
+                reader=std::make_unique<movies::PackReader>();reader_name=name;reader_folder=folder;
                 ok=reader->open(folder/(name+".gdlmv"),&why);
             }
             if(ok){
@@ -187,7 +198,8 @@ void MovieOverlay::worker(){
         l.lock();
         if(!ok){
             std::cerr<<"HD movies: cannot show "<<name<<" frame "<<frame<<" ("<<why<<"); showing the original"<<std::endl;
-            frames_.erase(name);play_reader.reset();first_reader.reset();play_name.clear();first_name.clear();continue;
+            if(folder==folder_)frames_.erase(name); // not the entry of a pack loaded meanwhile (load_pack)
+            play_reader.reset();first_reader.reset();play_name.clear();first_name.clear();continue;
         }
         if(std::getenv("GDL_MOVIE_LOG")&&std::getenv("GDL_MOVIE_LOG")[0]=='3')
             std::fprintf(stderr,"HD MOVIE decode %s %d %.1f ms%s (request %s %d)%c",name.c_str(),frame,
@@ -284,7 +296,7 @@ std::string MovieOverlay::showing() const {std::lock_guard l(mutex_);return show
 std::string MovieOverlay::capture_due(){
     if(captures_dir_.empty())return {};
     std::lock_guard l(mutex_);
-    if(!shown_.valid||shown_.cycles-last_change_>kStaleCycles||shown_.fade>=255)return {};
+    if(!shown_.valid||stale()||shown_.fade>=255)return {};
     MovieShown w;const bool overlay=want(w),renderer=renderer_draws()&&enabled_&&frames_.count(shown_.name);
     const bool enhanced=overlay||renderer;
     if(overlay&&tex_name_!=shown_.name)return {}; // wait until an Enhanced frame is up

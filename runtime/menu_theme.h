@@ -25,6 +25,7 @@ enum class Art {
     Claws,       // /shop S3_LOWR_BORDR: pewter claws (lower border; not loaded at present)
     Plaque,      // /shop SELECT_BOARDER: pewter plaque (not loaded at present)
     AchievementEmblems, // achievement IDs followed by tier stars and locks
+    HudItems,    // the minimal HUD icons: 80 x 104 cells (key, potion, runestone, gold, heart, quest, ...)
     Count
 };
 

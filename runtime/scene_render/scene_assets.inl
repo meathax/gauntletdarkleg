@@ -34,15 +34,8 @@
         if (opt.exact565) return;
         const char* env = std::getenv("GDL_SCENE_PROPS");
         const bool want_pickups = env && *env && *env != '0';
-        const int want_world = opt.world_props >= 0 ? (opt.world_props > 0 ? 1 : 0) : [] {
-            const char* w = std::getenv("GDL_SCENE_WORLD_PROPS");
-            if (!w || !*w) return 0;
-            std::string s(w);
-            for (char& ch : s) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-            return (s == "1" || s == "on" || s == "true" || s == "yes") ? 1 : 0;
-        }();
-        if (!want_pickups && !want_world) return;
-        if (want_pickups) {
+        if (!want_pickups) return;
+        {
             std::vector<std::string> candidates;
             if (const char* p = std::getenv("GDL_SCENE_PROPS_PACK")) if (*p) candidates.push_back(p);
             candidates.push_back(executable_folder() + "/props3d/props3d.gdlprop");     // package
@@ -57,25 +50,6 @@
                     break;
                 }
                 props_status = "pickup models: " + why;
-            }
-        }
-        if (want_world) {
-            std::vector<std::string> wcand;
-            if (const char* p = std::getenv("GDL_SCENE_WORLD_PROPS_PACK")) if (*p) wcand.push_back(p);
-            wcand.push_back(executable_folder() + "/props3d/world_props.gdlprop");
-            wcand.push_back("assets/props3d/world_props.gdlprop");
-            for (const std::string& c : wcand) {
-                std::string why;
-                const size_t before = props.size();
-                if (props.append(c, &why)) {
-                    props_on = true;
-                    if (!want_pickups) props_status = "world props " + c + " (" + std::to_string(props.size() - before) + " models)";
-                    else props_status += " + world props (" + std::to_string(props.size() - before) + " models)";
-                    const std::string maps = c.substr(0, c.size() - 8) + ".gdlmat";
-                    if (opt.material_model && map_level && props_world_maps.open(maps, &why)) { maps_on = true; props_status += ", maps " + maps; }
-                    break;
-                }
-                if (!want_pickups) props_status = "world props: " + why;
             }
         }
         if (debug_log || std::getenv("GDL_SCENE_MATERIAL_LOG")) std::fprintf(stderr, "scene renderer: %s\n", props_status.c_str());
@@ -195,7 +169,7 @@
     // there is none, it is damaged, or the budget is used up (the draw then keeps the derived PBR path).
     std::shared_ptr<PreparedMaterial> prepare_material(uint64_t hash) {
         if (!maps_on || !hash) return nullptr;
-        MaterialPack* source = pack.contains(hash) ? &pack : props_maps.contains(hash) ? &props_maps : props_world_maps.contains(hash) ? &props_world_maps : nullptr;
+        MaterialPack* source = pack.contains(hash) ? &pack : props_maps.contains(hash) ? &props_maps : nullptr;
         if (!source) return nullptr;
         std::unique_ptr<MaterialEntry> entry = source->read(hash, map_max_dim);
         if (!entry) return nullptr;
@@ -260,7 +234,11 @@
     }
     // Render thread, command list open: copies the maps once and gives this texture entry four consecutive descriptors.
     void install_material(const std::shared_ptr<PreparedMaterial>& shared, Tex& t) {
-        if (next_srv + kMapCount >= kSrvTextureEnd) return;
+        if (next_srv + kMapCount >= kSrvTextureEnd) {
+            static bool warned = false;      // no descriptors left for the material maps of this texture: it keeps the derived material (once per run)
+            if (!warned) { warned = true; std::fprintf(stderr, "scene renderer: texture descriptors exhausted; material maps of further textures are not installed\n"); }
+            return;
+        }
         PreparedMaterial& pm = *shared;
         if (!pm.leased) { pm.leased = true; material_leases.push_back(shared); }       // counted as resident until the cache flush
         if (!pm.installed) {
@@ -336,7 +314,7 @@
         const unsigned n = static_cast<unsigned>(levels.size());
         const D3D12_RESOURCE_DESC d = tex_desc(w, h, kColour, 1, n, D3D12_RESOURCE_FLAG_NONE);
         const auto prep_t1 = std::chrono::steady_clock::now();
-        out->tex = texture_storage(d);
+        out->tex = texture_storage(d, &out->gpu_bytes);
         const auto prep_t2 = std::chrono::steady_clock::now();
         prep_ns_mips += std::chrono::duration_cast<std::chrono::nanoseconds>(prep_t1 - prep_t0).count();
         prep_ns_storage += std::chrono::duration_cast<std::chrono::nanoseconds>(prep_t2 - prep_t1).count();
@@ -412,7 +390,11 @@
     // Render thread, command list open: the copy, the state change and the descriptor.
     Tex install(PreparedTexture& pt, uint32_t texture_mode) {
         Tex t;
-        if (next_srv >= kSrvTextureEnd || !pt.tex) return t;
+        if (next_srv >= kSrvTextureEnd || !pt.tex) {
+            static bool warned = false;      // the descriptor range for textures is full: later textures draw as missing (once per run)
+            if (next_srv >= kSrvTextureEnd && !warned) { warned = true; std::fprintf(stderr, "scene renderer: texture descriptors exhausted (%u); further textures are not installed until the next cache flush\n", static_cast<unsigned>(kSrvTextureEnd - kSrvFirstTexture)); }
+            return t;
+        }
         if (!pt.installed) {
             for (unsigned l = 0; l < pt.fp.size(); ++l) {
                 D3D12_TEXTURE_COPY_LOCATION dst{}, src{};
@@ -550,8 +532,9 @@
     }
     void forget_mesh(const Mesh* m) {
         mesh_cache.erase(m); mask_card_cache.erase(m); soft_obj_cache.erase(m); glow_obj_cache.erase(m);
-        fluid_lava_mesh.erase(m); ws_mesh.erase(m);
+        fluid_lava_mesh.erase(m); ws_mesh.erase(m); fog_mesh_sources.erase(m);   // all keyed by Mesh*: a freed address may be reused by another mesh
         for (auto it = fluid_uv_basis_cache.begin(); it != fluid_uv_basis_cache.end();) it = it->first.mesh == m ? fluid_uv_basis_cache.erase(it) : std::next(it);
+        spfx.samples.clear();   // special_fx sample indices are keyed by a hash of (Mesh*, texture): drop them so a reused address cannot return another mesh's vertices
         if (rt) rt->forget_mesh(m);
         for (auto it = rt_ghosts.begin(); it != rt_ghosts.end();) it = it->second.mesh == m ? rt_ghosts.erase(it) : std::next(it);
         for (auto it = world_res.begin(); it != world_res.end();) it = it->second.mesh == m ? world_res.erase(it) : std::next(it);
@@ -599,6 +582,33 @@
         }
         return it->second;
     }
+    // The solid frame of an arrow's flipbook (arrow tid -> frame id, 0 = none found). The flipbook is 15 wipe-on frames
+    // (8 x 8, alpha 0..0xDF growing) then 7 identical solid frames (4 x 4, darker soft rim, 0xFF inside) per loop. Filling the
+    // wipe-on frames' holes (below) leaves them a flat 0xDF alpha with a different rim, so the arrow still pulsed by about
+    // 12 % of its opacity once per loop. Every frame of the loop now draws the solid frame, so the arrow looks the same at
+    // every moment. The solid frame is found among the records that follow the arrow's own: small, all red, all alpha >= 0xC0.
+    std::unordered_map<uint32_t, uint32_t> arrow_solid_frames;
+    uint32_t arrow_solid_frame(const GuestRam& ram, uint32_t tid) {
+        auto it = arrow_solid_frames.find(tid);
+        if (it != arrow_solid_frames.end()) return it->second;
+        uint32_t found = 0;
+        if (tsrc) {
+            for (uint32_t k = 1; k <= 48 && !found; ++k) {
+                const uint32_t cand = tid + k;
+                TextureDesc d;
+                if ((cand >> 16) != (tid >> 16) || !tsrc->describe(ram, cand, d)) { if (k == 1) return 0; break; }   // records not there yet: ask again
+                if (d.width > 4 || d.height > 4) continue;
+                Image img;
+                if (!tsrc->load(ram, cand, img) || !img.width || !img.height) continue;
+                bool solid = true;
+                for (size_t p = 0; p + 3 < img.rgba.size() && solid; p += 4)
+                    solid = img.rgba[p] >= 0xC0 && img.rgba[p + 1] <= 0x70 && img.rgba[p + 2] <= 0x10 && img.rgba[p + 3] >= 0xC0;
+                if (solid) found = cand;
+            }
+        }
+        arrow_solid_frames.emplace(tid, found);
+        return found;
+    }
     Tex texture(const GuestRam& ram, uint32_t tid, bool world_texture=true) {
         if (tid == kLimbCapFleshTex || tid == kLimbCapIchorTex) {
             auto it = tex_cache.find(tid);
@@ -641,7 +651,12 @@
         if (is_prop_texture(tid)) return cached_texture(ram, tid, world_texture);
         const uint32_t frame = tsrc ? tsrc->frame_id(ram, tid) : tid;
         Tex t = cached_texture(ram, frame, world_texture);
-        if (frame != tid && smooth_arrows && world_texture && arrow_texture(ram, tid)) {
+        const uint32_t arrow_solid = (frame != tid && smooth_arrows && world_texture && arrow_texture(ram, tid)) ? arrow_solid_frame(ram, tid) : 0;
+        if (arrow_solid && arrow_solid != frame) {
+            const Tex& solid = cached_texture(ram, arrow_solid, world_texture);
+            if (solid.valid) t = solid;
+        }
+        if (!arrow_solid && frame != tid && smooth_arrows && world_texture && arrow_texture(ram, tid)) {
             // Floor guide arrows (RED_ARROW): the game swaps their record through a wipe-on flipbook, 8 x 8 frames whose alpha
             // fills in column by column, then solid 4 x 4 frames, and restarts; sections of the arrow blink out at every
             // restart (the arcade does the same). Every frame is one red with only the alpha changing, so smooth arrows draw
@@ -728,6 +743,7 @@
 
     // A code character's select column (textures::hud_alias, runtime/code_char_art.cpp) in place of the HUD texture
     // `base` of tid; null when no alias holds or its image is not in the pack. Built once per pack key.
+    std::unordered_map<std::string, std::pair<std::shared_ptr<PreparedTexture>, uint32_t>> hud_alias_kept;   // survives flush_caches
     const Tex* hud_alias_texture(const GuestRam& ram, uint32_t tid, const Tex& base) {
         const std::string alias = gdl::textures::hud_alias(base.hud_key);
         if (alias.empty()) return nullptr;
@@ -736,8 +752,19 @@
             Tex t;
             Image img;
             TextureDesc d;
-            if (next_srv < kSrvTextureEnd && tsrc && tsrc->describe(ram, tid, d) && tsrc->load(ram, tid, img)) {
-                t = install(*prepare(img.rgba.data(), img.width, img.height, d.texture_mode, false, true, &alias), d.texture_mode);
+            // The pack image is read and decoded once per run: kept across cache flushes (hud_alias_kept), so the
+            // first frame of the next screen only makes the descriptor again. Reading them in that frame was most
+            // of the 0.3 s it still took after the class maps left it (measured 2026-12-09).
+            const auto kept = hud_alias_kept.find(alias);
+            if (kept != hud_alias_kept.end()) {
+                if (next_srv < kSrvTextureEnd && kept->second.first) {
+                    t = install(*kept->second.first, kept->second.second);
+                    t.uv_slot = base.uv_slot; t.aspect = base.aspect;
+                }
+            } else if (next_srv < kSrvTextureEnd && tsrc && tsrc->describe(ram, tid, d) && tsrc->load(ram, tid, img)) {
+                const auto prepared = prepare(img.rgba.data(), img.width, img.height, d.texture_mode, false, true, &alias);
+                hud_alias_kept.emplace(alias, std::make_pair(prepared, d.texture_mode));
+                t = install(*prepared, d.texture_mode);
                 t.uv_slot = base.uv_slot; t.aspect = base.aspect;
             }
             it = hud_alias_cache.emplace(alias, t).first;
@@ -745,6 +772,32 @@
         return it->second.valid && it->second.hd_art ? &it->second : nullptr;
     }
 
+    // Enhanced item models (scene_props.h): their textures are large, and preparing one (mips, GPU copy source) takes
+    // 20-90 ms. Prepared once per run and kept across cache flushes; in the game a thread prepares them all at start
+    // (prop_warm), so no screen's first frame pays for them (0.3 s of every level start, measured 2026-12-09).
+    std::mutex prop_lock; std::thread prop_thread; std::atomic<bool> prop_stop{false};
+    std::unordered_map<uint64_t, std::shared_ptr<PreparedTexture>> prop_kept;   // under prop_lock
+    std::shared_ptr<PreparedTexture> prop_prepared(uint32_t tid, const PropModel& m, bool world_texture) {
+        const uint64_t key = (static_cast<uint64_t>(world_texture ? 1 : 0) << 32) | tid;
+        {
+            std::lock_guard<std::mutex> hold(prop_lock);
+            if (const auto it = prop_kept.find(key); it != prop_kept.end()) return it->second;
+        }
+        auto prepared = prepare(m.albedo.data(), m.tex_w, m.tex_h, 0, world_texture);
+        std::lock_guard<std::mutex> hold(prop_lock);
+        return prop_kept.try_emplace(key, std::move(prepared)).first->second;
+    }
+    void prop_warm() {            // render thread, once, when the game's first textures are adopted
+        if (prop_thread.joinable()) return;
+        prop_thread = std::thread([this] {
+            for (size_t i = 0; !prop_stop.load(); ++i) {
+                const PropModel* m = props.model(i);
+                if (!m) break;
+                if (!m->albedo.empty() && m->tex_w && m->tex_h) prop_prepared(kPropTextureBase | static_cast<uint32_t>(i), *m, true);
+            }
+        });
+    }
+    void prop_close() { prop_stop.store(true); if (prop_thread.joinable()) prop_thread.join(); }
     const Tex& cached_texture(const GuestRam& ram, uint32_t tid, bool world_texture) {
         const bool hud_hd = !world_texture && hud_hd_on();
         auto& cache=world_texture?tex_cache:hud_hd?hud_hd_tex_cache:hud_tex_cache;
@@ -761,7 +814,7 @@
         struct Timer { std::chrono::steady_clock::time_point t0; RenderStats& s; ~Timer() { s.tex_load_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(); ++s.built_textures; } } timer{b0, stats};
         if (is_prop_texture(tid)) {
             if (const PropModel* m = props.model(tid & 0xFFFFFu)) {
-                t = upload(m->albedo.data(), m->tex_w, m->tex_h, 0, world_texture);
+                if (next_srv < kSrvTextureEnd) t = install(*prop_prepared(tid, *m, world_texture), 0);
                 ++stats.textures;
             }
             return cache.emplace(tid, t).first->second;

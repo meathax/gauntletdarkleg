@@ -30,9 +30,9 @@ std::string date_of(int64_t when) {
     const std::time_t t = std::time_t(when);
     std::tm tm{};
 #ifdef _WIN32
-    localtime_s(&tm, &t);
+    if (localtime_s(&tm, &t) != 0) return {};   // a corrupt time stamp: no date, and strftime never sees a zeroed tm
 #else
-    localtime_r(&t, &tm);
+    if (!localtime_r(&t, &tm)) return {};
 #endif
     char buf[32];
     std::strftime(buf, sizeof buf, "%d %b %Y", &tm);
@@ -74,7 +74,7 @@ bool AchievementsScreen::process_event(const SDL_Event &event) {
     }
     if (event.type == SDL_EVENT_GAMEPAD_AXIS_MOTION) {
         // The left stick steps like the d-pad (once per push); the right stick scrolls freely.
-        static bool held[2] = {false, false};
+        bool (&held)[2] = stick_held_;   // per screen: a stick still held when the screen closed must not swallow the next push
         const int v = event.gaxis.value;
         if (event.gaxis.axis == SDL_GAMEPAD_AXIS_LEFTY || event.gaxis.axis == SDL_GAMEPAD_AXIS_LEFTX) {
             bool &h = held[event.gaxis.axis == SDL_GAMEPAD_AXIS_LEFTY ? 1 : 0];

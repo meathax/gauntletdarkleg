@@ -129,8 +129,9 @@ public:
     // Play style (docs/console_play.md), simulation thread: the gold price of one health purchase
     // (-1: health costs a credit, the arcade rule) and each player's gold, for the pause menu.
     void set_health_offer(int price,const std::array<int,4> &gold);
-    // Simulation thread: each player's health and who is alive in a level (bit n = player n+1), for the Buy health hint.
-    void set_hint_players(const std::array<int,4> &health,unsigned in_level);
+    // Simulation thread: each player's health, who is alive in a level and whose plate a pick-up card covers
+    // (bit n = player n+1), for the Buy health hint.
+    void set_hint_players(const std::array<int,4> &health,unsigned in_level,unsigned cards=0);
     // Simulation thread: the game refused a health purchase for want of gold (the hint shows what is missing).
     void note_health_refusal(int player,int price,int gold);
     uint32_t game_status() const;
@@ -150,6 +151,11 @@ public:
     std::vector<JoinRequest> take_title_joins();
     void set_title_join_progress(int joining); // the player being pressed in now (-1 none)
     void release_title_join(int player);       // that player's join was given up
+    // Split-screen co-op on / off (main menu "Continue (Splitscreen)"): the scene renderer stays on (it draws the panes,
+    // always the window's full shape) and F9's stock arcade view is unavailable. Not saved.
+    void set_split_mode(bool on);
+    // set_split_mode(false) from another thread (the simulation thread): the UI thread applies it at its next frame
+    void request_split_off();
     void hold_title_start(bool on);            // a hero's start: the title stays black until the game is up (FrontEnd::hold_start)
     bool front_end_start_black() const;        // true once the start-game curtain has reached full black (FrontEnd::start_black)
     std::array<JoinSlot,4> title_join_slots() const;

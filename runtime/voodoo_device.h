@@ -80,5 +80,9 @@ public:
     // by a function-local static, and draining it from static destruction raced already-destroyed statics and
     // the CRT exit lock (heap corruption, access violations, a 20 s hang). No device operation may follow.
     static void stop_live_renderer();
+    // Online party: the pixel statistics registers the game reads must hold the same values on every PC, whatever
+    // renderer each one chose. A GPU renderer then keeps the exact (software depth/alpha test) counts even when
+    // its setting is "fast"; the software renderer always has them. Off: the configured mode again.
+    void set_party_statistics(bool on);
 };
 } // namespace gdl::graphics

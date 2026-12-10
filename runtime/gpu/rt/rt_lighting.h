@@ -27,6 +27,7 @@
 
 #include "rt_shaders_dxil.h"
 #include "rt_restir.h"
+#include "../../frame_contexts.h"
 
 namespace gdl::rt {
 
@@ -202,19 +203,22 @@ public:
         inc_ = dev_->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
         // root signature from the compute shader (embedded RS), pipelines
         check(dev_->CreateRootSignature(0, kCSTrace, sizeof kCSTrace, __uuidof(ID3D12RootSignature), reinterpret_cast<void**>(rs_.put())), "rt root signature");
-        trace_ = compute(kCSTrace, sizeof kCSTrace);
-        trace_split_ = compute(kCSTraceSplit, sizeof kCSTraceSplit);
-        trace_refl_ = compute(kCSTraceRefl, sizeof kCSTraceRefl);
-        trace_gi_ = compute(kCSTraceGi, sizeof kCSTraceGi);
-        trace_gi_pt_ = compute(kCSTraceGiPt, sizeof kCSTraceGiPt);
-        temporal_ = compute(kCSTemporal, sizeof kCSTemporal);
-        atrous_ = compute(kCSAtrous, sizeof kCSAtrous);
-        atrous1_ = compute(kCSAtrous1, sizeof kCSAtrous1);
-        atrous2_ = compute(kCSAtrous2, sizeof kCSAtrous2);
+        // every pipeline of the start (these, ReSTIR's, the composites) is one batch made side by side on the worker pool, each
+        // through the on-disk pipeline library (scene_pso.h): they are compute / raster pipelines with inline ray queries
+        gdl::pso::Batch batch;
+        cs(batch, trace_, kCSTrace, sizeof kCSTrace);
+        cs(batch, trace_split_, kCSTraceSplit, sizeof kCSTraceSplit);
+        cs(batch, trace_refl_, kCSTraceRefl, sizeof kCSTraceRefl);
+        cs(batch, trace_gi_, kCSTraceGi, sizeof kCSTraceGi);
+        cs(batch, trace_gi_pt_, kCSTraceGiPt, sizeof kCSTraceGiPt);
+        cs(batch, temporal_, kCSTemporal, sizeof kCSTemporal);
+        cs(batch, atrous_, kCSAtrous, sizeof kCSAtrous);
+        cs(batch, atrous1_, kCSAtrous1, sizeof kCSAtrous1);
+        cs(batch, atrous2_, kCSAtrous2, sizeof kCSAtrous2);
         if (pt_enabled_) {
-            grid_ = compute(kCSLightGrid, sizeof kCSLightGrid);
-            cache_update_ = compute(kCSCacheUpdate, sizeof kCSCacheUpdate);
-            cache_clear_ = compute(kCSCacheClear, sizeof kCSCacheClear);
+            cs(batch, grid_, kCSLightGrid, sizeof kCSLightGrid);
+            cs(batch, cache_update_, kCSCacheUpdate, sizeof kCSCacheUpdate);
+            cs(batch, cache_clear_, kCSCacheClear, sizeof kCSCacheClear);
             // world-space radiance cache and the view-space light grid: raw buffers, kept in UNORDERED_ACCESS
             cache_buf_ = committed(buffer_desc(static_cast<uint64_t>(kCacheCells) * kCacheBytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS),
                                    D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON, "rt radiance cache");   // buffers start in COMMON and promote to UAV on first use
@@ -228,33 +232,14 @@ public:
             u.Buffer.NumElements = kGridWords;
             dev_->CreateUnorderedAccessView(grid_buf_.get(), nullptr, &u, cpu(first_ + kGridSlot));
             if (restir_env_mode() != 0)
-                restir_ = std::make_unique<RtRestir>(dev_.get(), heap_, first_ + kRestirSlot, width, height, rs_.get());
+                restir_ = std::make_unique<RtRestir>(dev_.get(), heap_, first_ + kRestirSlot, width, height, rs_.get(), &batch);
         }
-        {
-            D3D12_GRAPHICS_PIPELINE_STATE_DESC d{};
-            d.pRootSignature = rs_.get();
-            d.VS = {kVSComposite, sizeof kVSComposite};
-            d.PS = {kPSComposite, sizeof kPSComposite};
-            D3D12_RENDER_TARGET_BLEND_DESC& b = d.BlendState.RenderTarget[0];
-            b.BlendEnable = TRUE; b.BlendOp = b.BlendOpAlpha = D3D12_BLEND_OP_ADD;
-            b.SrcBlend = D3D12_BLEND_ONE; b.DestBlend = D3D12_BLEND_SRC1_COLOR;     // dst * mul + add
-            b.SrcBlendAlpha = D3D12_BLEND_ZERO; b.DestBlendAlpha = D3D12_BLEND_ONE;
-            b.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
-            d.SampleMask = ~0u;
-            d.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID; d.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
-            d.RasterizerState.DepthClipEnable = TRUE;
-            d.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
-            d.NumRenderTargets = 1; d.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
-            d.SampleDesc.Count = 1;
-            check(dev_->CreateGraphicsPipelineState(&d, __uuidof(ID3D12PipelineState), reinterpret_cast<void**>(composite_.put())), "rt composite pipeline");
-            d.PS = {kPSCompositeFast, sizeof kPSCompositeFast};
-            check(dev_->CreateGraphicsPipelineState(&d, __uuidof(ID3D12PipelineState), reinterpret_cast<void**>(composite_fast_.put())), "rt composite fast pipeline");
-            // character shading: the composite with the softened skin terminator and the smooth armour reflection weight
-            d.PS = {kPSCompositeChar, sizeof kPSCompositeChar};
-            check(dev_->CreateGraphicsPipelineState(&d, __uuidof(ID3D12PipelineState), reinterpret_cast<void**>(composite_char_.put())), "rt character composite pipeline");
-            d.PS = {kPSCompositeCharFast, sizeof kPSCompositeCharFast};
-            check(dev_->CreateGraphicsPipelineState(&d, __uuidof(ID3D12PipelineState), reinterpret_cast<void**>(composite_char_fast_.put())), "rt character composite fast pipeline");
-        }
+        ps(batch, composite_, kPSComposite, sizeof kPSComposite, "rt composite pipeline");
+        ps(batch, composite_fast_, kPSCompositeFast, sizeof kPSCompositeFast, "rt composite fast pipeline");
+        // character shading: the composite with the softened skin terminator and the smooth armour reflection weight
+        ps(batch, composite_char_, kPSCompositeChar, sizeof kPSCompositeChar, "rt character composite pipeline");
+        ps(batch, composite_char_fast_, kPSCompositeCharFast, sizeof kPSCompositeCharFast, "rt character composite fast pipeline");
+        batch.run();
         // own targets: one UAV each, all kept in UNORDERED_ACCESS
         // the targets of the bounce, of the DLSS-RR guides and the light reservoirs of the (retired) per-pixel scatter are created on
         // the first frame that uses them (ensure_targets); until then a null view reads 0 and drops writes, which is what the
@@ -302,6 +287,14 @@ public:
         ++c_->nq;
     }
     // host (render thread) time of the ray-tracing work of a frame, by label: profile only
+    // At creation (the screen is still black): the pipelines the first ray-traced frame would otherwise create, about
+    // 0.37 s of driver compile on the title screen's first frame (measured 2026-12-09, RTX 4090).
+    void warm(bool relight, bool reflections) {     // one batch: the variants of both are made side by side
+        gdl::pso::Batch batch;
+        if (relight) use_relight(true, &batch);
+        if (reflections) use_refl(relight, &batch);
+        batch.run();
+    }
     void host_ms(const char* label, double ms) { if (prof_) prof_.host_frame[label] += ms; }
     struct HostTimer {
         RtLighting* rt; const char* label; std::chrono::steady_clock::time_point t0;
@@ -352,7 +345,7 @@ public:
             }
             prof_.host_frame.clear();
         }
-        c_ = &ctx_[ctx & 1];
+        c_ = &ctx_[ctx & (kFrameContexts - 1u)];
         read_timings(*c_, queue);
         c_->dead.clear();
         for (const PoolRange& r : c_->dead_ranges) pool_free(r);
@@ -732,6 +725,9 @@ public:
     }
     // Next frame has no usable history (cut, level change, first frame after a size change).
     void reset_history() { history_ok_ = false; }
+    // Split screen: the next frame is another pane of the picture just traced (its own window of the same targets): it
+    // reads and writes the same history buffers as the pane before it, so every pane keeps its own history.
+    void same_picture() { if (frame_) --frame_; if (restir_) restir_->same_picture(); }
     bool history_ok() const { return history_ok_; }
     void mark_history() { history_ok_ = true; }
     const Timings& timings() const { return timings_; }
@@ -885,7 +881,7 @@ private:
                               p.rt_reflections > 0, c_->has_translucent && p.translucent_shadows > 0 && p.rgb_translucent_shadows};
         bool made = false;
         for (int i = 0; i < kTexCount; ++i)
-            if (!tex_[i] && need[target_set(i)]) { make_target(i); made = true; }
+            if (!tex_[i] && need[target_set(i)]) { history_ok_ = false; made = true; make_target(i); }   // reset first: a throw part way keeps the rest from reading unmade history
         if (made) history_ok_ = false;
     }
     static uint64_t align(uint64_t v, uint64_t a) { return (v + a - 1) / a * a; }
@@ -950,20 +946,52 @@ private:
     }
     // Lighting mood / specular of the traced lights: the Rl variants of the shaders that read them (rt_shaders.hlsl GDL_RELIGHT),
     // created on the first frame that needs them. Off: the pipelines of the unchanged shaders, as before.
-    void use_relight(bool on) {
+    // outer: the caller's batch (warm), which runs them; without one the missing pipelines are made here, side by side.
+    void use_relight(bool on, gdl::pso::Batch* outer = nullptr) {
         relight_ = on;
-        if (restir_) restir_->use_relight(on);
-        if (!on || trace_rl_) return;
-        trace_rl_ = compute(kCSTraceRl, sizeof kCSTraceRl);
-        trace_split_rl_ = compute(kCSTraceSplitRl, sizeof kCSTraceSplitRl);
-        trace_refl_rl_ = compute(kCSTraceReflRl, sizeof kCSTraceReflRl);
-        trace_gi_rl_ = compute(kCSTraceGiRl, sizeof kCSTraceGiRl);
-        trace_gi_pt_rl_ = compute(kCSTraceGiPtRl, sizeof kCSTraceGiPtRl);
-        if (pt_enabled_) cache_update_rl_ = compute(kCSCacheUpdateRl, sizeof kCSCacheUpdateRl);
+        gdl::pso::Batch own;
+        gdl::pso::Batch& b = outer ? *outer : own;
+        if (restir_) restir_->use_relight(on, &b);
+        if (on && !composite_char_rl_fast_) {      // the marker: a creation that threw part way is repeated, never half used
+            cs(b, trace_rl_, kCSTraceRl, sizeof kCSTraceRl);
+            cs(b, trace_split_rl_, kCSTraceSplitRl, sizeof kCSTraceSplitRl);
+            cs(b, trace_refl_rl_, kCSTraceReflRl, sizeof kCSTraceReflRl);
+            cs(b, trace_gi_rl_, kCSTraceGiRl, sizeof kCSTraceGiRl);
+            cs(b, trace_gi_pt_rl_, kCSTraceGiPtRl, sizeof kCSTraceGiPtRl);
+            if (pt_enabled_) cs(b, cache_update_rl_, kCSCacheUpdateRl, sizeof kCSCacheUpdateRl);
+            ps(b, composite_rl_, kPSCompositeRl, sizeof kPSCompositeRl, "rt composite pipeline (relight)");
+            ps(b, composite_rl_fast_, kPSCompositeRlFast, sizeof kPSCompositeRlFast, "rt composite fast pipeline (relight)");
+            ps(b, composite_char_rl_, kPSCompositeCharRl, sizeof kPSCompositeCharRl, "rt character composite pipeline (relight)");
+            ps(b, composite_char_rl_fast_, kPSCompositeCharRlFast, sizeof kPSCompositeCharRlFast, "rt character composite fast pipeline (relight)");
+            b.on_fail([this] { composite_char_rl_fast_ = {}; });
+        }
+        own.run();
+    }
+    void use_refl(bool relight, gdl::pso::Batch* outer = nullptr) {
+        gdl::pso::Batch own;
+        gdl::pso::Batch& b = outer ? *outer : own;
+        if (!atrous_refl_) {
+            cs(b, trace_glossy_, kCSTraceGlossy, sizeof kCSTraceGlossy);
+            cs(b, temporal_refl_, kCSTemporalRefl, sizeof kCSTemporalRefl);
+            cs(b, atrous_refl_, kCSAtrousRefl, sizeof kCSAtrousRefl);
+            b.on_fail([this] { atrous_refl_ = {}; });
+        }
+        if (relight && !trace_glossy_rl_) cs(b, trace_glossy_rl_, kCSTraceGlossyRl, sizeof kCSTraceGlossyRl);
+        own.run();
+    }
+    // batch entries: one pipeline into its own slot (the slots of a batch are distinct, so the jobs share nothing)
+    void cs(gdl::pso::Batch& b, Ref<ID3D12PipelineState>& dst, const uint8_t* code, size_t n) {
+        b.add([this, &dst, code, n] { dst = compute(code, n); });
+    }
+    void ps(gdl::pso::Batch& b, Ref<ID3D12PipelineState>& dst, const uint8_t* code, size_t n, const char* what) {
+        b.add([this, &dst, code, n, what] { dst = composite(code, n, what); });
+    }
+    // the composite: full-screen triangle, dual-source blend into the RGBA8 picture
+    Ref<ID3D12PipelineState> composite(const uint8_t* code, size_t n, const char* what) {
         D3D12_GRAPHICS_PIPELINE_STATE_DESC d{};
         d.pRootSignature = rs_.get();
         d.VS = {kVSComposite, sizeof kVSComposite};
-        d.PS = {kPSCompositeRl, sizeof kPSCompositeRl};
+        d.PS = {code, n};
         D3D12_RENDER_TARGET_BLEND_DESC& b = d.BlendState.RenderTarget[0];
         b.BlendEnable = TRUE; b.BlendOp = b.BlendOpAlpha = D3D12_BLEND_OP_ADD;
         b.SrcBlend = D3D12_BLEND_ONE; b.DestBlend = D3D12_BLEND_SRC1_COLOR;     // dst * mul + add
@@ -975,27 +1003,16 @@ private:
         d.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
         d.NumRenderTargets = 1; d.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
         d.SampleDesc.Count = 1;
-        check(dev_->CreateGraphicsPipelineState(&d, __uuidof(ID3D12PipelineState), reinterpret_cast<void**>(composite_rl_.put())), "rt composite pipeline (relight)");
-        d.PS = {kPSCompositeRlFast, sizeof kPSCompositeRlFast};
-        check(dev_->CreateGraphicsPipelineState(&d, __uuidof(ID3D12PipelineState), reinterpret_cast<void**>(composite_rl_fast_.put())), "rt composite fast pipeline (relight)");
-        d.PS = {kPSCompositeCharRl, sizeof kPSCompositeCharRl};
-        check(dev_->CreateGraphicsPipelineState(&d, __uuidof(ID3D12PipelineState), reinterpret_cast<void**>(composite_char_rl_.put())), "rt character composite pipeline (relight)");
-        d.PS = {kPSCompositeCharRlFast, sizeof kPSCompositeCharRlFast};
-        check(dev_->CreateGraphicsPipelineState(&d, __uuidof(ID3D12PipelineState), reinterpret_cast<void**>(composite_char_rl_fast_.put())), "rt character composite fast pipeline (relight)");
+        Ref<ID3D12PipelineState> p;
+        check(gdl::pso::create_graphics(dev_.get(), &d, GDL_PSO_SITE, reinterpret_cast<void**>(p.put())), what);
+        return p;
     }
-    void use_refl(bool relight) {
-        if (!trace_glossy_) {
-            trace_glossy_ = compute(kCSTraceGlossy, sizeof kCSTraceGlossy);
-            temporal_refl_ = compute(kCSTemporalRefl, sizeof kCSTemporalRefl);
-            atrous_refl_ = compute(kCSAtrousRefl, sizeof kCSAtrousRefl);
-        }
-        if (relight && !trace_glossy_rl_) trace_glossy_rl_ = compute(kCSTraceGlossyRl, sizeof kCSTraceGlossyRl);
-    }
+    // any thread; through the on-disk pipeline library (scene_pso.h)
     Ref<ID3D12PipelineState> compute(const uint8_t* code, size_t n) {
         D3D12_COMPUTE_PIPELINE_STATE_DESC d{};
         d.pRootSignature = rs_.get(); d.CS = {code, n};
         Ref<ID3D12PipelineState> p;
-        check(dev_->CreateComputePipelineState(&d, __uuidof(ID3D12PipelineState), reinterpret_cast<void**>(p.put())), "rt compute pipeline");
+        check(gdl::pso::create_compute(dev_.get(), &d, GDL_PSO_SITE, reinterpret_cast<void**>(p.put())), "rt compute pipeline");
         return p;
     }
     D3D12_CPU_DESCRIPTOR_HANDLE cpu(uint32_t i) const { auto h = heap_->GetCPUDescriptorHandleForHeapStart(); h.ptr += static_cast<SIZE_T>(i) * inc_; return h; }
@@ -1387,7 +1404,7 @@ private:
     Ref<ID3D12Resource> tex_[kTexCount];
     D3D12_RESOURCE_STATES tex_state_[kTexCount] = {};
     Ref<ID3D12QueryHeap> qheap_;
-    Ctx ctx_[2];
+    Ctx ctx_[kFrameContexts];
     Ctx* c_ = nullptr;
     std::unordered_map<const void*, Blas> blas_;
     std::vector<Ref<ID3D12Resource>> graveyard_;

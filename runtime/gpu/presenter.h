@@ -78,6 +78,7 @@ struct OverlayFrame {
     std::vector<uint16_t> indices;
     std::vector<OverlayCommand> commands;
     std::vector<OverlayTexture> textures;   // creations/updates to apply before drawing
+    bool hud_only=false;              // in-game HUD only (no menu): a frame generator keeps running, this as its UI layer
 };
 
 struct DisplayInfo {

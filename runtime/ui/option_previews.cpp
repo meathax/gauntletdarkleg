@@ -90,6 +90,11 @@ const std::vector<Recipe> &recipes() {
         {"living_fog","forest",Kind::Still,""},
         {"living_slimes","",Kind::None,"Seen in levels with floor slimes and acid pools"},
         {"slime_generators","",Kind::None,"Seen in levels with slime generators"},
+        // reflections, god rays and the 3D props are still pictures; weather and water ripples only show in motion
+        {"rt_reflections","ice",Kind::Still,""},
+        {"god_rays","forest",Kind::Still,""},   // the castle sample's air is too thin for shafts (mean difference 0.5)
+        {"dynamic_weather","",Kind::None,"Seen only in motion: rain, blizzards, embers and lightning"},
+        {"interactive_surfaces","",Kind::None,"Seen only in motion: ripples and boot trails form as heroes move"},
     };
     return list;
 }
@@ -154,6 +159,10 @@ PcSettings capture_settings(const std::string &scene_id,const std::string &optio
         // Comparisons isolate the option: what it needs is on in both pictures.
         if(option=="parallax_relief")set_with_companions(s,"material_model","pbr");
         if(option=="volumetric_lighting")s.ray_traced_lighting="low";
+        // reflections ride on the traced lighting and need glossy (PBR) surfaces: no change at all on the arcade materials
+        if(option=="rt_reflections"){s.ray_traced_lighting="high";set_with_companions(s,"material_model","pbr");}
+        // god rays are scattered in the volumetric fog grid of the traced lighting: inert without both
+        if(option=="god_rays"){s.ray_traced_lighting="high";s.volumetric_lighting="high";}
         if(option=="water_quality")set_with_companions(s,"material_model","pbr");   // the material pack names the water surfaces
         // the traced-light options act on ray-traced lighting; bounce on the traced bounce (GI), bounce depth on path tracing
         if(option=="rt_specular"||option=="baked_light_sources"||option=="hero_light"||option=="translucent_shadows")s.ray_traced_lighting="high";

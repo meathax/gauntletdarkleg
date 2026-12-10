@@ -1,5 +1,6 @@
 #include "gdl_runtime.h"
 #include "analog_movement.h"
+#include "splitscreen.h"
 #include "cheats.h"
 #include "code_characters.h"
 #include "console_play.h"
@@ -23,6 +24,9 @@
 #if defined(_WIN32) && defined(__x86_64__)
 #include <setjmp.h>
 #include <xmmintrin.h>
+#endif
+#if defined(__linux__)
+#include <sys/mman.h>
 #endif
 
 #if defined(_WIN32) && defined(__x86_64__)
@@ -397,14 +401,34 @@ void *gdl_guest_ram_allocate(size_t bytes) {
         VirtualFree(p,0,0x8000u/*MEM_RELEASE*/);
     }
     throw std::bad_alloc();
+#elif defined(__linux__)
+    // Same layout as Windows: guest RAM, then inaccessible address space up to 512 MiB. The RAM part asks for
+    // transparent huge pages: recompiled code touches guest RAM all over, and 2 MiB pages cut TLB misses
+    // (8 MiB of RAM is 4 entries instead of 2048). mmap memory is zero filled like VirtualAlloc.
+    constexpr size_t reserve=0x20000000u;
+    const size_t commit=bytes?bytes:1;
+    const size_t span=commit<=reserve?reserve:commit;
+    void *p=::mmap(nullptr,span,PROT_NONE,MAP_PRIVATE|MAP_ANONYMOUS|MAP_NORESERVE,-1,0);
+    if(p==MAP_FAILED)throw std::bad_alloc();
+    if(::mprotect(p,commit,PROT_READ|PROT_WRITE)!=0){::munmap(p,span);throw std::bad_alloc();}
+#ifdef MADV_HUGEPAGE
+    ::madvise(p,commit,MADV_HUGEPAGE);
+#endif
+    return p;
 #else
     return ::operator new(bytes);
 #endif
 }
-void gdl_guest_ram_release(void *memory,size_t) noexcept {
+void gdl_guest_ram_release(void *memory,size_t bytes) noexcept {
 #ifdef _WIN32
+    (void)bytes;
     if(memory)VirtualFree(memory,0,0x8000u/*MEM_RELEASE*/);
+#elif defined(__linux__)
+    constexpr size_t reserve=0x20000000u;
+    const size_t commit=bytes?bytes:1;
+    if(memory)::munmap(memory,commit<=reserve?reserve:commit);
 #else
+    (void)bytes;
     ::operator delete(memory);
 #endif
 }
@@ -810,6 +834,11 @@ RunResult Machine::run(uint32_t entry,const RunOptions &run_options) {
     // Floating-point environment is thread-local. A windowed host executes this
     // context on its simulation worker after imports were performed on the UI.
     const int host_rounding[]={FE_TONEAREST,FE_TOWARDZERO,FE_UPWARD,FE_DOWNWARD};
+#if GDL_NATIVE_X64_FP_ENVIRONMENT
+    // Flush-to-zero / denormals-are-zero change results; a driver or library can leave them set on this thread.
+    // Guest arithmetic is IEEE on every PC (lockstep parties compare bit for bit), all exceptions masked.
+    _mm_setcsr((_mm_getcsr()&~0x8040u)|0x1F80u);
+#endif
     fesetround(host_rounding[ctx.fcr31&3]);feclearexcept(FE_ALL_EXCEPT);
     if(!options.instruction_budget) throw std::invalid_argument("instruction budget must be nonzero");
     if(options.diagnostic_clock&&options.mame_interpreter_costs)throw std::invalid_argument("select only one clock profile");
@@ -1742,6 +1771,7 @@ uint8_t gdl_code_characters=0;
 }
 static gdl::cheats::TurboLatch g_cheat_turbo; // simulation thread only
 static int g_code_name_pending=-1;            // simulation thread: code character whose name the next TextDraw shows
+namespace gdl::console { int code_name_pending(){return g_code_name_pending;} void set_code_name_pending(int k){g_code_name_pending=k;} }
 // A player moved to another slot on the select screen (runtime/profile_play.h move_player): the per-slot host state
 // of the select hooks goes with them (the Turbo twin latch, the code character the player is on).
 static const bool g_slot_move_hooked=(gdl::profile_play::on_move=[](int from,int to){
@@ -1923,8 +1953,11 @@ void gdl_step_predecoded(recomp_context *ctx,uint32_t pc,uint32_t raw,uint32_t m
                 }
         }
     }
+    // Split-screen co-op (runtime/splitscreen.h): per-player camera passes, stick heading, leash.
+    if(__builtin_expect(gdl_splitscreen!=0,0))gdl::splitscreen::pre(m.ram.data(),m.ram.size(),ctx,pc,raw);
     if(!try_quiet_instruction_hook(m,ctx,pc,raw,metadata))
         step_predecoded<false>(ctx,pc,raw,metadata);
+    if(__builtin_expect(gdl_splitscreen!=0,0))gdl::splitscreen::post(m.ram.data(),m.ram.size(),ctx,pc,raw);
     // InputDecodeMoves has completed all four records; preserve its combo and
     // button handling, replacing only live stick heading and strength.
     if(pc==0x80019a74u && raw==0x8fbf0030u)

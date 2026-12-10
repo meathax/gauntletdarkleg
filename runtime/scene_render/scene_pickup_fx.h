@@ -39,6 +39,8 @@
 #define NOMINMAX
 #endif
 #include "shader_disk_cache.h"
+#include "scene_pso.h"
+#include "frame_contexts.h"
 #include <windows.h>
 #include <d3d12.h>
 #include <d3dcompiler.h>
@@ -1747,7 +1749,7 @@ private:
             char name[128];
             std::snprintf(name, sizeof name, "/pfx_%s%s_%u_%016llx.cso", entry, kind >= 0 ? kind_text : "", msaa_, static_cast<unsigned long long>(h));
             cache = cache_ + name;
-            if (FILE* f = std::fopen(cache.c_str(), "rb")) {
+            if (FILE* f = gdl::shader_cache_fopen(cache, "rb")) {
                 std::fseek(f, 0, SEEK_END);
                 const long n = std::ftell(f);
                 std::fseek(f, 0, SEEK_SET);
@@ -1799,7 +1801,7 @@ private:
         d.RTVFormats[0] = mask ? DXGI_FORMAT_R8_UNORM : DXGI_FORMAT_R8G8B8A8_UNORM;
         d.SampleDesc.Count = mask ? 1u : msaa_;
         ID3D12PipelineState* pso = nullptr;
-        check(dev_->CreateGraphicsPipelineState(&d, __uuidof(ID3D12PipelineState), reinterpret_cast<void**>(&pso)), mask ? "mask pipeline" : "pipeline");
+        check(gdl::pso::create_graphics(dev_, &d, GDL_PSO_SITE, reinterpret_cast<void**>(&pso)), mask ? "mask pipeline" : "pipeline");
         return pso;
     }
     ID3D12Device* dev_ = nullptr;
@@ -1809,7 +1811,7 @@ private:
     ID3D12PipelineState* pso_[kPfxKindCount] = {};
     ID3D12PipelineState* pso_mask_ = nullptr;
     ID3D12QueryHeap* query_ = nullptr;
-    Ctx ctx_[2];
+    Ctx ctx_[kFrameContexts];
 };
 
 // ------------------------------------------------------------------------------------------------ item lookup
@@ -1957,7 +1959,7 @@ struct PickupFxRuntime {
     std::vector<PickupFxGpuInst> list;
     bool on = false;                  // effects active for this renderer (pickup models on, not exact)
     bool scanned = false;             // items scanned for the current frame
-    uint32_t ran[2] = {0, 0};
+    uint32_t ran[kFrameContexts] = {};
     double ms_sum = 0.0; uint32_t ms_count = 0;
 };
 

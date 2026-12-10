@@ -307,6 +307,20 @@ struct SceneFrame {
     // kind 9, flag 8 -> +0xFC bit 8; GameMiscPerFrame 0x800148E8). Creatures only animate, spawns are refused with the
     // reason "STOP TIME", class-8 items reset. 0 also when the capture has no hero state (streams).
     int32_t items_frozen = 0;
+    // Split screen (runtime/splitscreen.h, experimental): each tracked player's own game camera, camera-to-world in the
+    // layout of view.cam_matrix, from the records published at 0x8000E040 + 0x140 * player. split_mask 0: not split.
+    // The drawn view (view.*) is split_owner's camera.
+    uint32_t split_mask = 0, split_owner = 0;
+    bool split_mode = false;   // split-screen co-op is on (header +0x10), split or not right now
+    std::array<Mat34, 4> split_cam{};
+    // The help scroll of this frame (missiles.c HelpMessageShow/Draw): G_HELP_ACTIVE, its blit record (G_HELP_BLITS
+    // [G_HELP_BLIT_SLOT]), G_HELP_PLAYER, G_HELP_COLOUR (its glyphs' colour) and whether it is for everyone (the global
+    // colour HELP_COLOURS[4] or G_HELP_FORCED). Captured with the frame: split screen moves it into its player's pane.
+    uint32_t help_active = 0, help_blit = 0, help_player = 0, help_colour = 0;
+    bool help_global = false;
+    // Split screen only (set per pane by the scene source, never captured or streamed): per blit {scale, dx, dy}, the
+    // placed rectangle in 512 x 384 HUD pixels (y up) becomes rect * scale + (dx, dy). Empty or scale 0: as placed.
+    std::vector<std::array<float, 3>> blit_place;
 
     void clear();
     void reserve_default();

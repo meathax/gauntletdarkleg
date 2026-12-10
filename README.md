@@ -6,7 +6,7 @@
 
 [![Get it on RecompLauncher](docs/screenshots/readme/recomplauncher-badge.svg)](https://recomplauncher.com/)
 
-An enhanced native PC port of Gauntlet: Dark Legacy arcade version: widescreen co-op, with online play, ray tracing, HD textures, an HD HUD and unlocked frame rates.
+An enhanced native PC port of Gauntlet: Dark Legacy arcade version: widescreen co-op, with split-screen and online play, ray tracing, HD textures, an HD HUD and unlocked frame rates.
 
 ![Gauntlet: Dark Legacy Arcade Enhanced title screen with Multiplayer, Hall of Heroes and Achievements](docs/screenshots/readme/title-screen-menu.webp)
 
@@ -25,18 +25,23 @@ An enhanced native PC port of Gauntlet: Dark Legacy arcade version: widescreen c
 
 - **Widescreen and ultrawide support**
 - **Fully uncapped frame rates**
-- **Next-generation path-traced lighting** — ray-traced shadows, DLSS, DLAA, and frame generation.
+- **Next-generation path-traced lighting** — ray-traced shadows, DLSS, DLAA, and frame generation. Quality presets from Low to Ultra (path tracing), picked for your PC on first start; Arcade restores the original picture.
 - **Insane gore** — enemies burst apart as actual character models separate their body parts and spurt blood and gore as they bounce on the ground leaving gore trails. Every enemy has its own unique gore and death — e.g., an ice enemy shatters into icy chunks with a white cloud of ice mist instead of blood, a toxic enemy bursts with green blood and chunks, and more.
+- **Split-screen co-op (beta)** — up to four players on one PC (Windows), picked from **Play (Splitscreen Beta)** on the title screen. Every player gets their own camera, so heroes are no longer tied to one shared screen: **players can wander off on their own**, explore different parts of a level and meet up again later. Each pane has its own slim HUD, sound and pause options, players can drop in and out, and defeated players keep their pane until they continue. Two players can play side by side or stacked; three or four share a full-window widescreen grid. Ray tracing, path tracing and the upscalers work in every pane.
 - **Multiplayer** — drop-in, drop-out play for up to four players with public online lobbies, LAN, and direct connection (LAN or port-forwarded). One player per PC; your saved hero joins the party, and the party menus work as in single player.
 - **Complete texture & PBR overhaul** — every texture in the game redrawn/upscaled with attention to the game's aesthetic, detailed materials, and PBR.
 - **Redrawn HD HUD & character portraits** — every HUD element redrawn with high-quality, true-to-aesthetic artwork, including new high-quality large character portraits for all characters and secret characters.
 - **3D models replacing 2D artwork** — high-quality 3D models replace much of the low-resolution 2D artwork, with all pickups, power-ups, food, keys, and more replaced by real 3D models with special effects.
+- **HD world objects** — barrels, treasure chests, gates, switches, exit portals and monster generators keep their original arcade models with new detailed HD textures (Kandinsky ImageSR 2.0, upscaled from the arcade art).
 - **True living fog** — volumetric fog fills the scene with fantasy ambience, moving, breathing, and interacting with objects.
 - **Total sound overhaul** — hundreds of new sounds fill the game with ambience; actions with no sounds before get high-quality audio, every enemy has their own unique new sounds, and every realm gets its own ambient soundscape.
 - **High-quality water & hazards** — rebuilt water, flowing ice rivers, burning lava lakes, and misty green swamps.
 - **Weather** — rain, snow, and high-quality weather effects added.
+- **Minimal HUD option** — slim per-player strips with painted gold, health, key, potion, runestone, quest and power-up icons instead of the full HUD plates; the same HUD is used in split screen.
+- **Full controller vibration** — rumble for gameplay events, with per-group toggles.
 - **Per-object motion blur**
 - **Achievements** — full achievement system with RecompLauncher achievement support.
+- **Update check** — the title screen shows when a newer release is out and opens its release page.
 - **Hall of Heroes** — tracks your progress.
 - **And so much more!**
 
@@ -60,7 +65,7 @@ Configure `CMakeLists.txt` with CMake and Ninja using Clang and Python, point `G
 
 ## Credits and license
 
-Gauntlet Dark Legacy is by Midway Games; the Gauntlet series began at Atari Games. This is an unofficial port built with AI-assisted coding, automated tests and MAME 0.289 as the behavior reference. Thanks to Mr-Wiseguy and contributors (**[N64Recomp](https://github.com/N64Recomp/N64Recomp)**), Aaron Giles (the **MAME ADSP-21xx** core used for DCS sound), the **[MAME](https://www.mamedev.org/)** team for the Voodoo, DCS/ADSP, I/O and disk device behaviour this port follows, **[SDL 3](https://libsdl.org/)**, **[Dear ImGui](https://github.com/ocornut/imgui)** (Omar Cornut), **[libchdr](https://github.com/rtissera/libchdr)**, **[libwebp](https://chromium.googlesource.com/webm/libwebp)**, recomp-common / wiiparty-recomp menu widgets, Alegreya (Juan Pablo del Peral) and Cinzel (Natanael Gama) fonts, **[slang-shaders](https://github.com/libretro/slang-shaders)** and **[librashader](https://github.com/SnowflakePowered/librashader)**. Upscaling and frame generation use NVIDIA Streamline (DLSS, DLAA, Reflex), AMD FidelityFX (FSR) and Intel XeSS. Online lobbies use Epic Online Services. HD texture models: TextureDAT2 by Philip Hofmann (CC BY 4.0), 4x-PBRify by Kim2091, Real-ESRGAN by Xintao Wang et al., Stable Diffusion XL by Stability AI, ControlNet-Tile SDXL by xinsir, sdxl-vae-fp16-fix by madebyollin and CLIP by OpenAI; full attributions in `hd_textures/ATTRIBUTION.md`.
+Gauntlet Dark Legacy is by Midway Games; the Gauntlet series began at Atari Games. This is an unofficial port built with AI-assisted coding, automated tests and MAME 0.289 as the behavior reference. Thanks to Mr-Wiseguy and contributors (**[N64Recomp](https://github.com/N64Recomp/N64Recomp)**), Aaron Giles (the **MAME ADSP-21xx** core used for DCS sound), the **[MAME](https://www.mamedev.org/)** team for the Voodoo, DCS/ADSP, I/O and disk device behaviour this port follows, **[SDL 3](https://libsdl.org/)**, **[Dear ImGui](https://github.com/ocornut/imgui)** (Omar Cornut), **[libchdr](https://github.com/rtissera/libchdr)**, **[libwebp](https://chromium.googlesource.com/webm/libwebp)**, recomp-common / wiiparty-recomp menu widgets, Alegreya (Juan Pablo del Peral) and Cinzel (Natanael Gama) fonts, **[slang-shaders](https://github.com/libretro/slang-shaders)** and **[librashader](https://github.com/SnowflakePowered/librashader)**. Upscaling and frame generation use NVIDIA Streamline (DLSS, DLAA, Reflex), AMD FidelityFX (FSR) and Intel XeSS. Online lobbies use Epic Online Services. HD texture models: TextureDAT2 by Philip Hofmann (CC BY 4.0), 4x-PBRify by Kim2091, Real-ESRGAN by Xintao Wang et al., Kandinsky ImageSR 2.0 by the Kandinsky team (Sber AI), Stable Diffusion XL by Stability AI, ControlNet-Tile SDXL by xinsir, sdxl-vae-fp16-fix by madebyollin and CLIP by OpenAI; full attributions in `hd_textures/ATTRIBUTION.md`.
 
 No original game data is included with this release: no disk image, ROMs, game art or sound are distributed. You must provide your own legally obtained Gauntlet Dark Legacy arcade data to play it.
 

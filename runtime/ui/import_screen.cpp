@@ -154,7 +154,7 @@ void ImportScreen::show_for_test(const std::string &name){
     else if(name=="ready"){step_=Step::Ready;succeeded_=true;}
 }
 void ImportScreen::draw(float ui_scale){
-    {std::lock_guard lock(mailbox()->mutex);auto &b=*mailbox();if(b.zip_new){set_zip(b.zip);b.zip_new=false;}if(b.disk_new){set_disk(b.disk);b.disk_new=false;}}
+    if(!running_){std::lock_guard lock(mailbox()->mutex);auto &b=*mailbox();if(b.zip_new){set_zip(b.zip);b.zip_new=false;}if(b.disk_new){set_disk(b.disk);b.disk_new=false;}}
     if(zip_check_&&zip_check_->load()!=0){std::lock_guard l(*zip_check_mutex_);zip_ok_=zip_check_->load()==1;zip_note_=*zip_check_text_;zip_check_.reset();}
     if(!test_view_)finish_worker();
     // Success proceeds into the game automatically; re-import closes back to its menu.
@@ -226,7 +226,7 @@ void ImportScreen::draw(float ui_scale){
         ImGui::SetCursorScreenPos(ImVec2(left+row_w-ui::px(bw),y+std::round(4*s)));
         if(ui::button(roms?"Choose...##roms":"Choose...##disk",ui::Kind::Secondary,bw,!running_))open_dialog(roms);
         L::last_item("body",std::string("choose:")+label);
-        const float room=row_w-ui::px(bw)-std::round(14*s);
+        const float room=std::max(1.0f,row_w-ui::px(bw)-std::round(14*s)); // never 0 or less: that would mean no limit
         const ImVec2 e=L::text(list,"body",std::string("file:")+label,ImVec2(left,y),label,ui::Font::Semibold,ui::size::kBody,c.text,room);
         float ly=y+e.y+std::round(6*s);
         const std::string shown=path.empty()?std::string("Not chosen: use Choose, or drop the file on this window"):ui::fit_start(path,ui::Font::Regular,ui::size::kDetail+0.5f,room);
@@ -237,7 +237,7 @@ void ImportScreen::draw(float ui_scale){
             const float mark=std::round(ui::px(ui::size::kDetail)*0.9f);
             if(ok)ui::check_mark(ImVec2(left+mark*0.5f,ly+mark*0.6f),mark,col);
             else if(note!="Checking...")ui::cross_mark(ImVec2(left+mark*0.5f,ly+mark*0.6f),mark,col);
-            const ImVec2 ne=L::text(list,"body",std::string("note:")+label,ImVec2(left+mark+std::round(8*s),ly),note,ui::Font::Regular,ui::size::kDetail+0.5f,col,room-mark-8*s);
+            const ImVec2 ne=L::text(list,"body",std::string("note:")+label,ImVec2(left+mark+std::round(8*s),ly),note,ui::Font::Regular,ui::size::kDetail+0.5f,col,std::max(1.0f,room-mark-8*s));
             ly+=ne.y;
         }
         y=std::max(ly,y+ui::px(36))+std::round(22*s);

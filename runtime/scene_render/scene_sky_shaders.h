@@ -122,7 +122,8 @@ float3 sky_body(float3 d, float cs) {
     const float disc = smoothstep(body.z, body.y, cs);
     float3 col;
     if (body.x > 0.5) {
-        const float3 u = normalize(cross(sun.xyz, float3(0, 1, 0))), v = cross(sun.xyz, u);
+        const float3 cu = cross(sun.xyz, float3(0, 1, 0));
+        const float3 u = dot(cu, cu) > 1e-10 ? normalize(cu) : float3(1, 0, 0), v = cross(sun.xyz, u);   // a moon straight overhead: no NaN
         const float rad = max(sqrt(1.0 - body.y * body.y), 1e-4);
         const float2 p = float2(dot(d, u), dot(d, v)) / rad;
         const float maria = sky_vnoise(float3(p * 2.3, 1.7)) * 0.6 + sky_vnoise(float3(p * 5.1, 4.2)) * 0.4;

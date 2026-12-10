@@ -40,7 +40,18 @@ struct PcMenuHostInfo {
     // The scene source can be started from the settings (runtime/gpu provides
     // start_scene_source), or GDL_SCENE_SOURCE was already set at the start.
     bool scene_source_switchable=false,scene_source_from_environment=false;
+    // Whether this build has the Direct3D 12 pipeline (GPU arcade renderer, scene renderer, presenter stages). The Linux
+    // and macOS players do not: they draw with the arcade's software renderer through SDL, so everything that needs the
+    // pipeline (the 3D enhancements, upscalers, HDR, widescreen, CRT filter, split-screen views) is hidden or greyed
+    // with the reason, and nothing offers it (docs/linux_portability.md "Options on Linux"). Tests set it either way.
+#ifdef _WIN32
+    bool gpu_pipeline=true;
+#else
+    bool gpu_pipeline=false;
+#endif
 };
+// The reason an option cannot work in this build ("" when it can): see PcMenuHostInfo::gpu_pipeline.
+std::string pc_menu_platform_block(const char *key);
 // Whether a technique can run: an aa_mode or frame_generation value, "reflex" or
 // "ray_tracing". Reason in plain words when not.
 struct MenuTechniqueStatus { bool available=true;std::string reason; };
@@ -140,6 +151,8 @@ public:
     PcMenu(const PcMenu&)=delete;
     PcMenu& operator=(const PcMenu&)=delete;
     void open();
+    // Split-screen local co-op (pause menu): the same screen with only the Local Co-op page.
+    void open_coop();
     bool close(); // Discards unsaved changes. False if a preview cannot revert.
     bool is_open()const;
     bool capturing()const;

@@ -462,14 +462,16 @@ public:
         inc_ = dev_->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
         check(dev_->CreateRootSignature(0, kVolCSVolInject, sizeof kVolCSVolInject, __uuidof(ID3D12RootSignature), reinterpret_cast<void**>(rs_.put())), "volume root signature");
         check(dev_->CreateRootSignature(0, kVolPSContactSS, sizeof kVolPSContactSS, __uuidof(ID3D12RootSignature), reinterpret_cast<void**>(rs_ss_.put())), "contact root signature");
+        gdl::pso::Batch batch;         // made side by side, each through the on-disk pipeline library (scene_pso.h)
         if (rt_pipelines) {            // these hold ray queries
-            inject_ = compute(kVolCSVolInject, sizeof kVolCSVolInject);
-            integrate_ = compute(kVolCSVolIntegrate, sizeof kVolCSVolIntegrate);
-            contact_raw_ = compute(kVolCSContactRaw, sizeof kVolCSContactRaw);
-            contact_temporal_ = compute(kVolCSContactTemporal, sizeof kVolCSContactTemporal);
+            batch.add([this] { inject_ = compute(kVolCSVolInject, sizeof kVolCSVolInject); });
+            batch.add([this] { integrate_ = compute(kVolCSVolIntegrate, sizeof kVolCSVolIntegrate); });
+            batch.add([this] { contact_raw_ = compute(kVolCSContactRaw, sizeof kVolCSContactRaw); });
+            batch.add([this] { contact_temporal_ = compute(kVolCSContactTemporal, sizeof kVolCSContactTemporal); });
         }
-        apply_ = graphics(rs_.get(), kVolVSApply, sizeof kVolVSApply, kVolPSApply, sizeof kVolPSApply);
-        contact_ss_ = graphics(rs_ss_.get(), kVolVSApplySS, sizeof kVolVSApplySS, kVolPSContactSS, sizeof kVolPSContactSS);
+        batch.add([this] { apply_ = graphics(rs_.get(), kVolVSApply, sizeof kVolVSApply, kVolPSApply, sizeof kVolPSApply); });
+        batch.add([this] { contact_ss_ = graphics(rs_ss_.get(), kVolVSApplySS, sizeof kVolVSApplySS, kVolPSContactSS, sizeof kVolPSContactSS); });
+        batch.run();
         // volume: two history grids and the integrated grid (RGBA16F), the footprint depth of each column (R32F)
         for (int i = 0; i < 3; ++i) {
             vol_[i] = committed(tex3d_desc(kMaxGridX, kMaxGridY, kMaxSlices), D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "volume grid");
@@ -509,6 +511,9 @@ public:
     // Ray-traced frame: volume (when p.volume > 0) and contact (when p.contact > 0), applied into the bound colour
     // target (render target 0, viewport and scissor set by the caller; descriptor heap set; depth, G-buffer, albedo,
     // motion and material in a shader-resource state). Leaves the graphics root signature as ours.
+    // At creation: the living fog's pipelines and maps, which its first frame (a level's intro) would otherwise create
+    // (0.03-0.23 s of that frame, measured 2026-12-09).
+    void warm_fog(int level, bool rt) { FogParams fp; fp.level = level; fp.samples = 1; ensure_fog(fp, rt); }
     void execute(ID3D12GraphicsCommandList* list, const VolumeParams& p, const VolumeScene& scene, ID3D12CommandQueue* queue) {
         if (p.volume <= 0 && p.contact <= 0) return;
         read_timings(queue);
@@ -1037,7 +1042,7 @@ private:
         D3D12_COMPUTE_PIPELINE_STATE_DESC d{};
         d.pRootSignature = rs_.get(); d.CS = {code, n};
         Ref<ID3D12PipelineState> p;
-        check(dev_->CreateComputePipelineState(&d, __uuidof(ID3D12PipelineState), reinterpret_cast<void**>(p.put())), "volume compute pipeline");
+        check(gdl::pso::create_compute(dev_, &d, GDL_PSO_SITE, reinterpret_cast<void**>(p.put())), "volume compute pipeline");
         return p;
     }
     // full-screen triangle, dual-source blend into one RGBA8 target: dst * mul + add
@@ -1058,7 +1063,7 @@ private:
         d.NumRenderTargets = 1; d.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
         d.SampleDesc.Count = samples;
         Ref<ID3D12PipelineState> p;
-        check(dev_->CreateGraphicsPipelineState(&d, __uuidof(ID3D12PipelineState), reinterpret_cast<void**>(p.put())), "volume apply pipeline");
+        check(gdl::pso::create_graphics(dev_, &d, GDL_PSO_SITE, reinterpret_cast<void**>(p.put())), "volume apply pipeline");
         return p;
     }
     D3D12_CPU_DESCRIPTOR_HANDLE cpu(uint32_t i) const { auto h = heap_->GetCPUDescriptorHandleForHeapStart(); h.ptr += static_cast<SIZE_T>(i) * inc_; return h; }
@@ -1275,7 +1280,7 @@ private:
         D3D12_COMPUTE_PIPELINE_STATE_DESC d{};
         d.pRootSignature = rs; d.CS = {code, n};
         Ref<ID3D12PipelineState> p;
-        check(dev_->CreateComputePipelineState(&d, __uuidof(ID3D12PipelineState), reinterpret_cast<void**>(p.put())), "living fog compute pipeline");
+        check(gdl::pso::create_compute(dev_, &d, GDL_PSO_SITE, reinterpret_cast<void**>(p.put())), "living fog compute pipeline");
         return p;
     }
     Ref<ID3D12Resource> fog_tex2d(uint32_t w, uint32_t h, DXGI_FORMAT f, uint32_t uav_slot, D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS) {
@@ -1288,12 +1293,16 @@ private:
     // objects of the living fog, on first use (nothing of it exists while the option is off)
     void ensure_fog(const FogParams& fp, bool rt) {
         const uint32_t ms = fp.samples > 1 ? 1u : 0u;
+        // the pipelines this call is missing are one batch, made side by side through the pipeline library (scene_pso.h) and run
+        // below; when one fails the markers of the sets in the batch are cleared, so the next call repeats them (as before)
+        gdl::pso::Batch batch;
         if (!fog_made_) {
             fog_n_ = fp.level >= 2 ? 192u : 128u;
             check(dev_->CreateRootSignature(0, kFogCSFogMap, sizeof kFogCSFogMap, __uuidof(ID3D12RootSignature), reinterpret_cast<void**>(rs_fog_.put())), "living fog root signature");
-            fog_noise_init_ = fog_compute(rs_fog_.get(), kFogCSFogNoiseInit, sizeof kFogCSFogNoiseInit);
-            fog_map_ = fog_compute(rs_fog_.get(), kFogCSFogMap, sizeof kFogCSFogMap);
-            fog_flow_pso_ = fog_compute(rs_fog_.get(), kFogCSFogFlow, sizeof kFogCSFogFlow);
+            batch.add([this] { fog_noise_init_ = fog_compute(rs_fog_.get(), kFogCSFogNoiseInit, sizeof kFogCSFogNoiseInit); });
+            batch.add([this] { fog_map_ = fog_compute(rs_fog_.get(), kFogCSFogMap, sizeof kFogCSFogMap); });
+            batch.add([this] { fog_flow_pso_ = fog_compute(rs_fog_.get(), kFogCSFogFlow, sizeof kFogCSFogFlow); });
+            batch.on_fail([this] { fog_made_ = false; });
             const D3D12_RESOURCE_STATES sr = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
             fog_acc_ = fog_tex2d(fog_n_, fog_n_, DXGI_FORMAT_R32_UINT, kFogAcc);
             fog_cand_ = fog_tex2d(fog_n_, fog_n_, DXGI_FORMAT_R32G32B32A32_FLOAT, kFogCand);
@@ -1332,21 +1341,24 @@ private:
             fog_made_ = true;
         }
         if (!fog_apply_[ms].get()) {
-            fog_scene_pso_[ms] = ms ? fog_compute(rs_fog_.get(), kFogCSFogSceneMS, sizeof kFogCSFogSceneMS) : fog_compute(rs_fog_.get(), kFogCSFogScene, sizeof kFogCSFogScene);
-            fog_bright_pso_[ms] = ms ? fog_compute(rs_fog_.get(), kFogCSFogBrightMS, sizeof kFogCSFogBrightMS) : fog_compute(rs_fog_.get(), kFogCSFogBright, sizeof kFogCSFogBright);
-            fog_splat_[ms] = ms ? fog_compute(rs_fog_.get(), kFogCSFogSplatMS, sizeof kFogCSFogSplatMS) : fog_compute(rs_fog_.get(), kFogCSFogSplat, sizeof kFogCSFogSplat);
-            fog_integrate_[ms] = ms ? fog_compute(rs_fog_.get(), kFogCSFogIntegrateMS, sizeof kFogCSFogIntegrateMS)
-                                    : fog_compute(rs_fog_.get(), kFogCSFogIntegrate, sizeof kFogCSFogIntegrate);
-            fog_apply_[ms] = ms ? graphics(rs_fog_.get(), kFogVSFogApply, sizeof kFogVSFogApply, kFogPSFogApplyMS, sizeof kFogPSFogApplyMS, fp.samples)
-                                : graphics(rs_fog_.get(), kFogVSFogApply, sizeof kFogVSFogApply, kFogPSFogApply, sizeof kFogPSFogApply);
+            batch.add([this, ms] { fog_scene_pso_[ms] = ms ? fog_compute(rs_fog_.get(), kFogCSFogSceneMS, sizeof kFogCSFogSceneMS) : fog_compute(rs_fog_.get(), kFogCSFogScene, sizeof kFogCSFogScene); });
+            batch.add([this, ms] { fog_bright_pso_[ms] = ms ? fog_compute(rs_fog_.get(), kFogCSFogBrightMS, sizeof kFogCSFogBrightMS) : fog_compute(rs_fog_.get(), kFogCSFogBright, sizeof kFogCSFogBright); });
+            batch.add([this, ms] { fog_splat_[ms] = ms ? fog_compute(rs_fog_.get(), kFogCSFogSplatMS, sizeof kFogCSFogSplatMS) : fog_compute(rs_fog_.get(), kFogCSFogSplat, sizeof kFogCSFogSplat); });
+            batch.add([this, ms] { fog_integrate_[ms] = ms ? fog_compute(rs_fog_.get(), kFogCSFogIntegrateMS, sizeof kFogCSFogIntegrateMS)
+                                                           : fog_compute(rs_fog_.get(), kFogCSFogIntegrate, sizeof kFogCSFogIntegrate); });
+            const uint32_t samples = fp.samples;
+            batch.add([this, ms, samples] { fog_apply_[ms] = ms ? graphics(rs_fog_.get(), kFogVSFogApply, sizeof kFogVSFogApply, kFogPSFogApplyMS, sizeof kFogPSFogApplyMS, samples)
+                                                                : graphics(rs_fog_.get(), kFogVSFogApply, sizeof kFogVSFogApply, kFogPSFogApply, sizeof kFogPSFogApply); });
+            batch.on_fail([this, ms] { fog_apply_[ms] = {}; });
         }
         if (rt && !fog_inject_rt_.get()) {
             check(dev_->CreateRootSignature(0, kFogCSFogInject, sizeof kFogCSFogInject, __uuidof(ID3D12RootSignature), reinterpret_cast<void**>(rs_fog_rt_.put())), "living fog root signature (rays)");
-            fog_inject_rt_ = fog_compute(rs_fog_rt_.get(), kFogCSFogInject, sizeof kFogCSFogInject);
+            batch.add([this] { fog_inject_rt_ = fog_compute(rs_fog_rt_.get(), kFogCSFogInject, sizeof kFogCSFogInject); });
         }
         if (!rt && !fog_inject_ss_[ms].get())
-            fog_inject_ss_[ms] = ms ? fog_compute(rs_fog_.get(), kFogCSFogInjectSSMS, sizeof kFogCSFogInjectSSMS)
-                                    : fog_compute(rs_fog_.get(), kFogCSFogInjectSS, sizeof kFogCSFogInjectSS);
+            batch.add([this, ms] { fog_inject_ss_[ms] = ms ? fog_compute(rs_fog_.get(), kFogCSFogInjectSSMS, sizeof kFogCSFogInjectSSMS)
+                                                           : fog_compute(rs_fog_.get(), kFogCSFogInjectSS, sizeof kFogCSFogInjectSS); });
+        batch.run();
         if (fog_colour_ != fp.colour) {               // once: the picture belongs to the renderer for its whole life
             D3D12_SHADER_RESOURCE_VIEW_DESC sd{};
             sd.Format = DXGI_FORMAT_R8G8B8A8_UNORM; sd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;

@@ -31,7 +31,8 @@ constexpr char kProtocolAttribute[]="GDL_PROTOCOL";
 constexpr char kStateAttribute[]="GDL_STATE"; // "lobby" or "playing"
 constexpr char kMemberNameAttribute[]="GDL_PLAYER";
 constexpr char kMemberSlotAttribute[]="GDL_SLOT";
-constexpr char kProtocol[]="2";
+// 3: in-session state samples ("GDLH" in the input channel), deterministic online stick vector, arcade screen rules online.
+constexpr char kProtocol[]="3";
 constexpr std::uint8_t kControlChannel=0,kInputChannel=1;
 constexpr std::size_t kMaxQueuedPackets=1024;
 // Browser ping: a separate P2P socket and channel, so probes from players who are not in the
@@ -719,7 +720,7 @@ struct EosMultiplayer::Impl {
                     room.details=details;
                     room.value.id=info->LobbyId?info->LobbyId:"";
                     room.value.name=attribute(details,kNameAttribute);
-                    room.value.members=info->MaxMembers-info->AvailableSlots;
+                    room.value.members=info->AvailableSlots<info->MaxMembers?info->MaxMembers-info->AvailableSlots:0;
                     room.value.max_members=info->MaxMembers;
                     room.value.compatible=
                         attribute(details,kBuildAttribute)==self.build_id&&
@@ -779,6 +780,10 @@ struct EosMultiplayer::Impl {
             candidate.id=id;
             candidate.member={text,member_attribute(details,id,kMemberNameAttribute),
                               0,id==local,id==owner};
+            if(!candidate.member.local) {   // peer-published text: bounded, no control characters
+                if(candidate.member.name.size()>63)candidate.member.name.resize(63);
+                for(auto& c:candidate.member.name)if(static_cast<unsigned char>(c)<32)c=' ';
+            }
             if(candidate.member.name.empty())
                 candidate.member.name=candidate.member.id.substr(
                     0,std::min<std::size_t>(8,candidate.member.id.size()));

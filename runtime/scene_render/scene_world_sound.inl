@@ -151,7 +151,7 @@
     bool ws_wind_edge(const GuestRam& ram, const SceneFrame& f, gdl::world_sound::Source& out) {
         float c[3] = {}; int n = 0;
         if (!f.heroes_valid) return false;
-        for (int p = 0; p < 4; ++p) if (f.heroes[p].present && std::isfinite(f.heroes[p].feet[1])) { for (int k = 0; k < 3; ++k) c[k] += f.heroes[p].feet[k]; ++n; }
+        for (int p = 0; p < 4; ++p) if (f.heroes[p].present && std::isfinite(f.heroes[p].feet[0] + f.heroes[p].feet[1] + f.heroes[p].feet[2])) { for (int k = 0; k < 3; ++k) c[k] += f.heroes[p].feet[k]; ++n; }
         if (!n) return false;
         for (float& v : c) v /= float(n);
         constexpr int G = 24; constexpr float S = 2.0f;

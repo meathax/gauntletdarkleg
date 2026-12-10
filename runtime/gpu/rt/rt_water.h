@@ -13,6 +13,8 @@
 #include <string>
 
 #include "rt_water_dxil.h"
+#include "../../scene_render/scene_pso.h"
+#include "../../frame_contexts.h"
 
 namespace gdl::rt {
 
@@ -33,7 +35,7 @@ class RtWater {
 public:
     static constexpr uint32_t kSlots = 2;          // UAV descriptors used in the renderer's heap (reflection, refraction)
     static constexpr uint32_t kCbStride = 1024;
-    static constexpr uint32_t kMaxRuns = 64;       // distinct constant slots per frame context (multiple flush_water runs per frame)
+    static constexpr uint32_t kMaxRuns = 256;      // distinct constant slots per frame context (multiple flush_water runs per frame)
 
     RtWater(ID3D12Device* device, ID3D12DescriptorHeap* heap, uint32_t first_slot, uint32_t width, uint32_t height)
         : heap_(heap), first_(first_slot) {
@@ -43,7 +45,8 @@ public:
         D3D12_COMPUTE_PIPELINE_STATE_DESC cd{};
         cd.pRootSignature = rs_;
         cd.CS = {kCSWater, sizeof kCSWater};
-        check(device->CreateComputePipelineState(&cd, __uuidof(ID3D12PipelineState), reinterpret_cast<void**>(&pso_)), "rt water pipeline");
+        // through the on-disk pipeline library (scene_pso.h): a compute pipeline with inline ray queries
+        check(gdl::pso::create_compute(device, &cd, GDL_PSO_SITE, reinterpret_cast<void**>(&pso_)), "rt water pipeline");
         for (int i = 0; i < 2; ++i) {
             D3D12_HEAP_PROPERTIES hp{}; hp.Type = D3D12_HEAP_TYPE_DEFAULT;
             D3D12_RESOURCE_DESC rd{};
@@ -55,7 +58,7 @@ public:
             u.Format = DXGI_FORMAT_R16G16B16A16_FLOAT; u.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
             device->CreateUnorderedAccessView(tex_[i], nullptr, &u, cpu(first_ + i));
         }
-        for (int c = 0; c < 2; ++c) {
+        for (unsigned c = 0; c < kFrameContexts; ++c) {
             D3D12_HEAP_PROPERTIES hp{}; hp.Type = D3D12_HEAP_TYPE_UPLOAD;
             D3D12_RESOURCE_DESC rd{};
             rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER; rd.Width = kCbStride * kMaxRuns; rd.Height = 1; rd.DepthOrArraySize = 1; rd.MipLevels = 1;
@@ -103,7 +106,9 @@ public:
             std::memcpy(cb.lcol, p.light_col, cb.idx0[2] * 16);
         }
         static_assert(sizeof cb <= kCbStride);
-        const unsigned c = ctx & 1u;
+        const unsigned c = ctx & (kFrameContexts - 1u);
+        // a new frame context: its previous use has completed (the renderer waits on its fence), so its constants restart at slot 0
+        if (c != last_ctx_) { cb_slot_[c] = 0; last_ctx_ = c; }
         const uint32_t slot = cb_slot_[c]++ & (kMaxRuns - 1u);
         const uint64_t cb_off = static_cast<uint64_t>(slot) * kCbStride;
         std::memcpy(cb_p_[c] + cb_off, &cb, sizeof cb);
@@ -157,9 +162,10 @@ private:
     ID3D12RootSignature* rs_ = nullptr;
     ID3D12PipelineState* pso_ = nullptr;
     ID3D12Resource* tex_[2] = {};
-    ID3D12Resource* cb_[2] = {};
-    uint8_t* cb_p_[2] = {};
-    uint32_t cb_slot_[2] = {};
+    ID3D12Resource* cb_[kFrameContexts] = {};
+    uint8_t* cb_p_[kFrameContexts] = {};
+    uint32_t cb_slot_[kFrameContexts] = {};
+    unsigned last_ctx_ = ~0u;
     bool in_srv_[2] = {true, true};
 };
 

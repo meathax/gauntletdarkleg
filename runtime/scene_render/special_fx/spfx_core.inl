@@ -79,7 +79,7 @@ void spfx_init() {
         spfx.layers.push_back(std::move(layer));
     }
     if (!spfx.layers.empty())
-        for (int k = 0; k < 2; ++k) {
+        for (unsigned k = 0; k < kFrameContexts; ++k) {
             spfx.ring[k] = committed(buffer_desc(1u << 20), D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, "special fx upload ring");
             void* p = nullptr;
             check(spfx.ring[k]->Map(0, nullptr, &p), "Map special fx ring");
@@ -502,7 +502,7 @@ void spfx_node_mask(const uint32_t* nodes, uint32_t count, D3D12_CPU_DESCRIPTOR_
 }
 static void* spfx_cb_upload(void* u, uint32_t bytes, D3D12_GPU_VIRTUAL_ADDRESS* gpu) {
     Impl* self = static_cast<Impl*>(u);
-    const unsigned k = self->ctx_index & 1u;
+    const unsigned k = self->ctx_index & (kFrameContexts - 1u);
     const uint32_t at = (self->spfx.ring_used + 255u) & ~255u;
     if (!self->spfx.ring_p[k] || at + bytes > (1u << 20)) return nullptr;
     self->spfx.ring_used = at + bytes;
@@ -511,7 +511,7 @@ static void* spfx_cb_upload(void* u, uint32_t bytes, D3D12_GPU_VIRTUAL_ADDRESS* 
 }
 gdl::spfx::SpfxRecordContext spfx_context(gdl::spfx::SpfxStage stage, uint32_t slot) {
     gdl::spfx::SpfxRecordContext c;
-    c.cmd = cmd.get(); c.device = device.get(); c.ctx_index = ctx_index & 1u; c.msaa = opt.msaa; c.stage = stage;
+    c.cmd = cmd.get(); c.device = device.get(); c.ctx_index = ctx_index & (kFrameContexts - 1u); c.msaa = opt.msaa; c.stage = stage;
     c.colour_rtv = rtv(0); c.motion_rtv = rtv(1);
     c.dsv = dsv_heap->GetCPUDescriptorHandleForHeapStart();
     c.srv_heap = srv_heap.get();
@@ -531,7 +531,7 @@ void spfx_stage(gdl::spfx::SpfxStage stage, const D3D12_CPU_DESCRIPTOR_HANDLE* t
     if (!spfx.scanned) return;
     const gdl::spfx::SpfxFrame& sf = spfx.core->frame();
     const bool lights = stage == gdl::spfx::kStageAfterOpaque && spfx.lights && sf.light_count && spfx.core->layer_on(gdl::spfx::kLayerLights);
-    if (stage == gdl::spfx::kStageAfterOpaque) spfx.lights_drawn[ctx_index & 1u] = 0;
+    if (stage == gdl::spfx::kStageAfterOpaque) spfx.lights_drawn[ctx_index & (kFrameContexts - 1u)] = 0;
     if (!lights && !(spfx.layer_stages & stage)) return;
     const D3D12_RESOURCE_STATES sr = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
     D3D12_RESOURCE_BARRIER b = transition(depth.get(), D3D12_RESOURCE_STATE_DEPTH_WRITE, sr);
@@ -541,7 +541,7 @@ void spfx_stage(gdl::spfx::SpfxStage stage, const D3D12_CPU_DESCRIPTOR_HANDLE* t
     if (lights) {
         const bool skip_shadowed = rt_frame && spfx.level >= 2;      // those are ray-traced lights (spfx_rt_lights)
         const uint32_t n = spfx.lights->draw(cmd.get(), ctx_index, sf, spfx.view, srv_gpu_const(kSrvDepth), skip_shadowed, gdl::spfx::kLightGain);
-        spfx.lights_drawn[ctx_index & 1u] = n ? n : 1u;                // stamps were written either way
+        spfx.lights_drawn[ctx_index & (kFrameContexts - 1u)] = n ? n : 1u;                // stamps were written either way
     }
     uint32_t slot = 0;
     for (auto& layer : spfx.layers) {
@@ -549,7 +549,7 @@ void spfx_stage(gdl::spfx::SpfxStage stage, const D3D12_CPU_DESCRIPTOR_HANDLE* t
             const gdl::spfx::SpfxRecordContext c = spfx_context(stage, slot);
             cmd->OMSetRenderTargets(1, &colour_rtv, FALSE, nullptr);
             layer->record(c);
-            spfx.layer_ran[ctx_index & 1u] = 1;
+            spfx.layer_ran[ctx_index & (kFrameContexts - 1u)] = 1;
         }
         ++slot;
     }
@@ -581,18 +581,18 @@ void spfx_mask(const D3D12_CPU_DESCRIPTOR_HANDLE& mask_rtv) {
 }
 void spfx_resolve() {
     if (!spfx.on) return;
-    if (spfx.lights && spfx.lights_drawn[ctx_index & 1u]) spfx.lights->resolve(cmd.get(), ctx_index);
-    for (auto& layer : spfx.layers) layer->resolve(cmd.get(), ctx_index & 1u);
+    if (spfx.lights && spfx.lights_drawn[ctx_index & (kFrameContexts - 1u)]) spfx.lights->resolve(cmd.get(), ctx_index);
+    for (auto& layer : spfx.layers) layer->resolve(cmd.get(), ctx_index & (kFrameContexts - 1u));
 }
 // RenderOptions::sync only (the offline tools): GPU time of the frame that just finished.
 void spfx_read() {
     if (!spfx.on) return;
     double light = 0, layers = 0;
-    if (spfx.lights && spfx.lights_drawn[ctx_index & 1u]) light = spfx.lights->read_ms(queue.get(), ctx_index);
+    if (spfx.lights && spfx.lights_drawn[ctx_index & (kFrameContexts - 1u)]) light = spfx.lights->read_ms(queue.get(), ctx_index);
     static const bool prof = std::getenv("GDL_SPFX_PROF") != nullptr;   // PROFILING (fxperf): GPU ms per layer
     char line[512]; int at = prof ? std::snprintf(line, sizeof line, "spfxgpu lights %.4f", light) : 0;
     for (auto& layer : spfx.layers) {
-        const double ms = layer->read_ms(queue.get(), ctx_index & 1u);
+        const double ms = layer->read_ms(queue.get(), ctx_index & (kFrameContexts - 1u));
         layers += ms;
         if (prof && at > 0 && at < 480) at += std::snprintf(line + at, sizeof line - at, " %s %.4f", layer->name(), ms);
     }
@@ -715,6 +715,8 @@ void spfx_hud_shimmer(const GuestRam& ram, const SceneFrame& f, bool layer) {
         }
         const float full_w = st.full_w > 0.0f ? st.full_w : 0.0f;
         const float gh = gauge ? gy1 - gy0 : 0.0f;
+        // game time went back (a new level, a reload): the tier-up of the old run must not flash again when the clock passes it
+        if (now - st.cross_time < -1.0f) { st.cross_tier = 0; st.cross_time = -10.0f; }
         const float since = now - st.cross_time;
         // flashes off (or reduced motion): the tier-up light is a soft, slower glow at a third of the strength
         const float flash = (st.cross_tier > 0 && since >= 0.0f && since < 0.6f)

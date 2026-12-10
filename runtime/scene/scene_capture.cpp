@@ -156,7 +156,7 @@ void particle_evaluate(const ParticleSystem& ps, Particle& p) {
         const float* pr = ps.params[i];
         vals[i] = pr[ph + 1] != 0.0f ? pr[ph + 1] * age + pr[ph] : pr[ph];
     }
-    for (int i = 0; i < 4; ++i) p.bgra[i] = static_cast<uint8_t>(static_cast<int32_t>(vals[i]) & 255);
+    for (int i = 0; i < 4; ++i) p.bgra[i] = (vals[i] >= -2147483648.0f && vals[i] < 2147483648.0f) ? static_cast<uint8_t>(static_cast<int32_t>(vals[i]) & 255) : 0;   // guest garbage (NaN / huge): no UB, 0 as the x64 conversion gave
     p.alpha_raw = vals[3];
     p.size = vals[4];
 }
@@ -191,6 +191,11 @@ void SceneFrame::clear() {
     stats = CaptureStats{};
     heroes_valid = false;
     items_frozen = 0;
+    split_mask = split_owner = 0;
+    split_mode = false;
+    help_active = help_blit = help_player = help_colour = 0;
+    help_global = false;
+    blit_place.clear();
 }
 
 void SceneFrame::reserve_default() {
@@ -732,6 +737,31 @@ void SceneCapture::capture(const uint8_t* ram, SceneFrame& f, bool include_culle
     rebuild_draw_order(f);
     read_special(s, f);
     read_heroes(s, f);
+    // split screen: the players' cameras runtime/splitscreen.cpp publishes (header "SPL1", owner, player mask)
+    if (s.ok(0x8000E000u, 0x10) && s.u32(0x8000E000u) == 0x314C5053u) {
+        const uint32_t owner = s.u32(0x8000E004u), mask = s.u32(0x8000E008u) & 0xFu;
+        f.split_mode = s.ok(0x8000E010u, 4) && s.u32(0x8000E010u) == 1u;
+        const bool fresh = s.ok(0x8000E014u, 4) && s.ok(0x8021CC18u, 4) && s.u32(0x8021CC18u) - s.u32(0x8000E014u) <= 2u;
+        if (fresh && owner < 4 && (mask >> owner & 1u)) {
+            for (uint32_t k = 0; k < 4; ++k) {
+                if (!(mask >> k & 1u)) continue;
+                const uint32_t rec = 0x8000E040u + 0x140u * k;
+                for (uint32_t i = 0; i < 9; ++i) f.split_cam[k][i] = s.f32(rec + 4 + 4 * i);
+                for (uint32_t i = 0; i < 3; ++i) f.split_cam[k][9 + i] = s.f32(rec + 0x28 + 4 * i);
+            }
+            f.split_mask = mask; f.split_owner = owner;
+        }
+    }
+    // the help scroll (missiles.c): G_HELP_ACTIVE 0x8021D09C, G_HELP_BLIT_SLOT 0x8021D0B4 into G_HELP_BLITS 0x80234D10,
+    // G_HELP_PLAYER 0x8021D0B0, G_HELP_COLOUR 0x8021D0BC; for everyone with HELP_COLOURS[4] (0x80155DCC) or G_HELP_FORCED
+    if (s.ok(0x8021D09Cu, 0x24) && s.u32(0x8021D09Cu) != 0) {
+        const uint32_t slot = s.u32(0x8021D0B4u);
+        f.help_active = s.u32(0x8021D09Cu);
+        f.help_blit = slot < 4 && s.ok(0x80234D10u + slot * 4u, 4) ? s.u32(0x80234D10u + slot * 4u) : 0;
+        f.help_player = s.u32(0x8021D0B0u);
+        f.help_colour = s.u32(0x8021D0BCu);
+        f.help_global = (s.ok(0x80155DCCu, 4) && f.help_colour == s.u32(0x80155DCCu)) || s.u32(0x8021D0A0u) != 0;
+    }
     gore_.observe(s, f.state, f.gore, f.objects);
     limbs_.apply(gore_, f, s);
     gore_.add_limb_bleed(limbs_.bleed(), f.gore, s);

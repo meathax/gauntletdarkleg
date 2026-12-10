@@ -265,21 +265,13 @@ public:
             d.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
             device_->CreateShaderResourceView(r, &d, cpu(slot));
         };
-        RingCache& rc = ringCache_[ringSlot];
-        if (rc.motion != motion) {
-            srv(0, motion, DXGI_FORMAT_R16G16_FLOAT);
-            srv(12, motion, DXGI_FORMAT_R16G16_FLOAT);
-            rc.motion = motion;
-        }
-        if (rc.depth != depth) {
-            srv(1, depth, DXGI_FORMAT_R32_FLOAT);
-            srv(13, depth, DXGI_FORMAT_R32_FLOAT);
-            rc.depth = depth;
-        }
-        if (rc.colour != colour) {
-            srv(14, colour, DXGI_FORMAT_R16G16B16A16_FLOAT);
-            rc.colour = colour;
-        }
+        // Always written: a texture recreated at the same pointer value (the allocator reuses addresses after a resize or a
+        // quality change) would otherwise leave this slot's descriptors on the freed resource. Five view writes per frame.
+        srv(0, motion, DXGI_FORMAT_R16G16_FLOAT);
+        srv(12, motion, DXGI_FORMAT_R16G16_FLOAT);
+        srv(1, depth, DXGI_FORMAT_R32_FLOAT);
+        srv(13, depth, DXGI_FORMAT_R32_FLOAT);
+        srv(14, colour, DXGI_FORMAT_R16G16B16A16_FLOAT);
 
         ID3D12DescriptorHeap* heaps[] = {heap_};
         cmd->SetDescriptorHeaps(1, heaps);
@@ -428,13 +420,6 @@ private:
         }
         return true;
     }
-
-    struct RingCache {
-        ID3D12Resource* motion = nullptr;
-        ID3D12Resource* depth = nullptr;
-        ID3D12Resource* colour = nullptr;
-    };
-    RingCache ringCache_[kRing] = {};
 
     ID3D12Device* device_ = nullptr;
     ID3D12RootSignature* root_ = nullptr;

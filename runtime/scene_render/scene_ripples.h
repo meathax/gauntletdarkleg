@@ -14,6 +14,8 @@
 #define NOMINMAX
 #endif
 #include "shader_disk_cache.h"
+#include "scene_pso.h"
+#include "frame_contexts.h"
 #include <windows.h>
 #include <d3d12.h>
 #include <d3dcompiler.h>
@@ -203,7 +205,7 @@ public:
         }
         D3D12_COMPUTE_PIPELINE_STATE_DESC pd{};
         pd.pRootSignature = rs_; pd.CS = {cs->GetBufferPointer(), cs->GetBufferSize()};
-        hr = dev_->CreateComputePipelineState(&pd, __uuidof(ID3D12PipelineState), reinterpret_cast<void**>(&pso_));
+        hr = gdl::pso::create_compute(dev_, &pd, GDL_PSO_SITE, reinterpret_cast<void**>(&pso_));
         cs->Release();
         if (FAILED(hr)) throw std::runtime_error("ripple sim CreateComputePipelineState");
 
@@ -226,6 +228,8 @@ public:
             ud.Format = td.Format; ud.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
             dev_->CreateUnorderedAccessView(tex_[i], nullptr, &ud, cpu(uav_[i]));
 
+        }
+        for (unsigned i = 0; i < kFrameContexts; ++i) {
             D3D12_HEAP_PROPERTIES uhp{}; uhp.Type = D3D12_HEAP_TYPE_UPLOAD;
             D3D12_RESOURCE_DESC bd{};
             bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER; bd.Width = 2048; bd.Height = 1; bd.DepthOrArraySize = 1;
@@ -284,7 +288,7 @@ public:
             cb.stamp_t[i][0] = f.stamps[i].trail_amp; cb.stamp_t[i][1] = f.stamps[i].wake_amp;
             cb.stamp_t[i][2] = f.stamps[i].vx; cb.stamp_t[i][3] = f.stamps[i].vz;
         }
-        std::memcpy(cb_p_[ctx & 1u], &cb, sizeof cb);
+        std::memcpy(cb_p_[ctx & (kFrameContexts - 1u)], &cb, sizeof cb);
 
         const D3D12_RESOURCE_STATES sr = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
         D3D12_RESOURCE_BARRIER b{};
@@ -297,7 +301,7 @@ public:
 
         cmd->SetComputeRootSignature(rs_);
         cmd->SetPipelineState(pso_);
-        cmd->SetComputeRootConstantBufferView(0, cb_[ctx & 1u]->GetGPUVirtualAddress());
+        cmd->SetComputeRootConstantBufferView(0, cb_[ctx & (kFrameContexts - 1u)]->GetGPUVirtualAddress());
         cmd->SetComputeRootDescriptorTable(1, gpu(srv_[src]));
         cmd->SetComputeRootDescriptorTable(2, gpu(uav_[dst]));
         cmd->Dispatch(kSize / 8u, kSize / 8u, 1u);
@@ -318,8 +322,8 @@ public:
 
 private:
     void release_all() {
+        for (auto*& c : cb_) if (c) { c->Release(); c = nullptr; }
         for (int i = 0; i < 2; ++i) {
-            if (cb_[i]) { cb_[i]->Release(); cb_[i] = nullptr; }
             if (tex_[i]) { tex_[i]->Release(); tex_[i] = nullptr; }
         }
         if (pso_) { pso_->Release(); pso_ = nullptr; }
@@ -338,8 +342,8 @@ private:
     ID3D12RootSignature* rs_ = nullptr;
     ID3D12PipelineState* pso_ = nullptr;
     ID3D12Resource* tex_[2] = {};
-    ID3D12Resource* cb_[2] = {};
-    uint8_t* cb_p_[2] = {};
+    ID3D12Resource* cb_[kFrameContexts] = {};   // per frame context (tex_ is the simulation ping-pong)
+    uint8_t* cb_p_[kFrameContexts] = {};
     unsigned cur_ = 0;
     uint32_t step_seq_ = 0;
     int org_x_ = 0, org_z_ = 0;

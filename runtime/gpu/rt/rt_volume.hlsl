@@ -339,6 +339,7 @@ void CSVolInject(uint3 id : SV_DispatchThreadID) {
             if (all(g > -0.5) && g.x < grid.x - 0.5 && g.y < grid.y - 0.5 && g.z < vol.y - 0.5) {
                 const float3 sc = clamp(g, 0.0, float3((float)(W - 1u), (float)(H - 1u), (float)(D - 1u))) + 0.5;
                 float4 h = hist_prev.SampleLevel(s_clamp, sc * kVolInvMax, 0);
+                if (!all(isfinite(h))) h = now;       // a non-finite history texel would be blended into every later frame
                 // blend: ~12 frames of history, faster where the new sample differs a lot (a moving light)
                 float dl = abs(lum(now.rgb) - lum(h.rgb)) / (lum(now.rgb) + lum(h.rgb) + 0.01);
                 float alpha = clamp(0.08 + 0.5 * saturate(dl * 1.5 - 0.3), 0.08, 0.6);

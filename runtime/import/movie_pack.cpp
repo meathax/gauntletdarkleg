@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <system_error>
+#include "../user_data_path.h"
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -19,7 +20,7 @@ namespace gdl::movies {
 namespace fs=std::filesystem;
 
 fs::path enhanced_folder(){
-    if(const char *p=std::getenv("GDL_MOVIE_DIR"))if(*p)return fs::u8path(p);
+    if(auto dir=gdl::env_path("GDL_MOVIE_DIR");!dir.empty())return dir;
 #ifdef _WIN32
     wchar_t buffer[32768];const DWORD n=GetModuleFileNameW(nullptr,buffer,DWORD(sizeof(buffer)/sizeof(buffer[0])));
     if(n&&n<sizeof(buffer)/sizeof(buffer[0]))return fs::path(buffer).parent_path()/"hd_movies";
@@ -42,6 +43,8 @@ bool load_enhanced(const fs::path &folder,EnhancedSet &out,std::string *why){
         if(key.rfind("movie.",0)==0){
             const auto comma=value.find(',');if(comma==std::string::npos)return fail("the Enhanced movies manifest is damaged");
             const std::string name=key.substr(6);
+            // The name becomes a file name inside the folder: no separators, no "..".
+            if(name.empty()||name.find_first_of("/\\:")!=std::string::npos||name.find("..")!=std::string::npos)return fail("the Enhanced movies manifest names an invalid movie");
             const unsigned long frames=std::strtoul(value.c_str(),nullptr,10);
             const unsigned long long bytes=std::strtoull(value.c_str()+comma+1,nullptr,10);
             const fs::path pack=folder/(name+".gdlmv");

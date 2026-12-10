@@ -668,7 +668,7 @@ void VoodooState::triangle() {
     const int64_t w[7][3]={{fbi_startw_,fbi_dwdx_,fbi_dwdy_},{a.starts,a.dsdx,a.dsdy},{a.startt,a.dtdx,a.dtdy},{a.startw,a.dwdx,a.dwdy},
         {b.starts,b.dsdx,b.dsdy},{b.startt,b.dtdx,b.dtdy},{b.startw,b.dwdx,b.dwdy}};
     for(unsigned i=0;i<7;++i)for(unsigned j=0;j<3;++j){p.w[i][j][0]=int32_t(uint32_t(uint64_t(w[i][j])));p.w[i][j][1]=int32_t(w[i][j]>>32);}
-    if((vx[1]-vx[0])*(vy[2]-vy[0])==(vx[2]-vx[0])*(vy[1]-vy[0])){++census.degenerate;return;}
+    if(int64_t(vx[1]-vx[0])*(vy[2]-vy[0])==int64_t(vx[2]-vx[0])*(vy[1]-vy[0])){++census.degenerate;return;}
     backend_->triangle(s,out);
 }
 

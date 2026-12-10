@@ -102,6 +102,18 @@ Refusal take_refusal() {
     return r;
 }
 
+PartyState party_state() {
+    if(const unsigned more=requested.exchange(0,std::memory_order_acq_rel))pending|=more;
+    PartyState s;s.pending=uint8_t(pending&0xFu);s.returning=uint8_t(returning);s.saved_ra=saved_ra;
+    for(unsigned p=0;p<4;++p)if(half_health[p])s.half_health|=uint8_t(1u<<p);
+    return s;
+}
+void set_party_state(const PartyState &s) {
+    requested.store(0,std::memory_order_release);
+    pending=s.pending&0xFu;returning=s.returning!=0;saved_ra=s.saved_ra;
+    for(unsigned p=0;p<4;++p)half_health[p]=((s.half_health>>p)&1u)!=0;
+    update_armed();
+}
 void hold(const Ram &ram,bool hold_free_play,bool hold_continue,bool hide_notifications) {
     if(const unsigned more=requested.exchange(0,std::memory_order_acq_rel))pending|=more;
     // Nobody left who could be committed (out of a level, no passport): the request is done.
@@ -186,7 +198,16 @@ void heroes_write_locked() {
     const std::filesystem::path path(hero_path),tmp=path.string()+".tmp";
     {std::ofstream f(tmp,std::ios::binary|std::ios::trunc);f.write(text.data(),std::streamsize(text.size()));f.flush();if(!f){f.close();std::filesystem::remove(tmp,ec);return;}}
     std::filesystem::rename(tmp,path,ec);
-    if(ec)std::filesystem::remove(tmp,ec);
+    if(ec) {
+        // Could not replace in place: move the old file aside (never delete it) so a failed second rename cannot lose it.
+        const std::filesystem::path bakp=path.string()+".bak";
+        std::error_code e2;
+        std::filesystem::remove(bakp,e2);
+        std::filesystem::rename(path,bakp,e2);
+        std::filesystem::rename(tmp,path,ec);
+        if(ec){std::filesystem::rename(bakp,path,e2);std::filesystem::remove(tmp,e2);}
+        else std::filesystem::remove(bakp,e2);
+    }
 }
 bool note_locked(const std::string &initials,const std::string &code,uint64_t used,int slot=-1) {
     if(!letters(initials)||!digits(code))return false;
@@ -207,7 +228,11 @@ void heroes_open(const std::string &path) {
     std::lock_guard lock(hero_mutex);
     hero_path=path;hero_rows.clear();
     if(path.empty())return;
-    std::ifstream in(path,std::ios::binary);std::string line;
+    // A crash between the two renames of a save leaves only <path>.bak: read that instead of starting with no heroes.
+    std::error_code rec_ec;
+    const std::string bak=path+".bak";
+    const bool use_bak=!std::filesystem::exists(std::filesystem::path(path),rec_ec)&&std::filesystem::exists(std::filesystem::path(bak),rec_ec);
+    std::ifstream in(use_bak?bak:path,std::ios::binary);std::string line;
     while(std::getline(in,line)) {
         if(line.empty()||line[0]=='#')continue;
         std::istringstream f(line);std::string i,c;uint64_t used=0;int slot=-1;

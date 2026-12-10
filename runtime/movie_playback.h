@@ -157,7 +157,8 @@ private:
     bool want(MovieShown &out,bool decode=false) const;
     void request(const std::string &name,int32_t frame);
     mutable std::mutex mutex_;std::condition_variable cv_;
-    MovieShown shown_;uint32_t last_elapsed_=0;uint64_t last_change_=0;std::string last_name_;int last_reject_=-1;uint32_t last_raw_blit_=0;
+    bool stale() const;   // the shown movie has not advanced for too long (mutex_ held)
+    MovieShown shown_;uint32_t last_elapsed_=0;uint64_t last_change_=0,change_interval_=0;std::string last_name_;int last_reject_=-1;uint32_t last_raw_blit_=0;
     std::map<std::string,unsigned> frames_;std::filesystem::path folder_;
     bool enabled_=false;
     std::string request_name_;int32_t request_frame_=-1;

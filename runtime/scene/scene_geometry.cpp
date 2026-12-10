@@ -1,6 +1,10 @@
 // Geometry and texture decoding. See scene_geometry.h.
 #include "scene_geometry.h"
 
+#include <cstdlib>
+#include <cstdio>
+#include <chrono>
+#include <mutex>
 #include <algorithm>
 #include <cctype>
 
@@ -436,6 +440,22 @@ std::string TextureSource::model_dir(const GuestRam& s, uint32_t model) const {
 std::vector<std::string> TextureSource::texture_names(const GuestRam& s, uint32_t model) const {
     if (!files_) return {};
     const std::string path = model_dir(s, model) + "/objects.rom";
+    // One disk read per file for the whole run. The names never change, and a dozen renderer caches (finish, glass,
+    // beacon, fluids, effects, sound...) each ask per model after every cache flush: read from the disk image each
+    // time, that was 1.6 s of the 1.9 s the first frame of a level took (measured 2026-12-09, Courtyard, 2 players).
+    static std::mutex cache_lock;
+    static std::unordered_map<std::string, std::vector<std::string>> cache;
+    {
+        std::lock_guard<std::mutex> hold(cache_lock);
+        if (const auto it = cache.find(path); it != cache.end()) return it->second;
+    }
+    std::vector<std::string> read = read_texture_names(path);
+    if (read.empty()) return read;       // missing or not readable yet: not kept, the next call asks again
+    std::lock_guard<std::mutex> hold(cache_lock);
+    return cache.try_emplace(path, std::move(read)).first->second;
+}
+
+std::vector<std::string> TextureSource::read_texture_names(const std::string& path) const {
     const int64_t size = files_->file_size(path);
     uint32_t header[3]{};
     if (size < 104 || files_->pread(path, 92, header, sizeof header) != sizeof header) return {};

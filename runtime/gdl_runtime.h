@@ -23,6 +23,8 @@ uint64_t gdl_hardware_quiet_bus_ticks(void);
 uint8_t gdl_hardware_irq_lines(void);
 bool gdl_hardware_attach_disk(const char *path,uint8_t *ram,size_t ram_bytes);
 void gdl_hardware_detach_disk(void);
+void gdl_hardware_finish_video(void);
+void gdl_hardware_set_party_video(int on);
 void gdl_hardware_set_dma_write_callback(void (*callback)(uint32_t,size_t,void*),void *opaque);
 void gdl_hardware_set_cpu_wait_callback(void (*callback)(uint32_t,void*),void *opaque);
 void gdl_hardware_set_cpu_observe_callback(void (*callback)(void*),void *opaque);

@@ -461,6 +461,7 @@ struct PostChain::Impl {
 
         check(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(fence.put())), "CreateFence");
         fence_event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        if (!fence_event) throw std::runtime_error("post chain: CreateEventW failed");
     }
 
     ID3D12PipelineState* pso_for(DXGI_FORMAT fmt, bool beam) {

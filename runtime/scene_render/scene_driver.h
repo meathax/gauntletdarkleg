@@ -106,6 +106,9 @@ void object_origins(const gdl::scene::SceneFrame& frame, const std::vector<gdl::
 // prev_index argument of SceneRenderer::render). Returns the number of objects found.
 uint32_t pair_with_previous(const std::vector<ObjectOrigin>& cur, const std::vector<ObjectOrigin>& prev, std::vector<int>& index);
 
+// PaneFrame index of "the previous displayed frame for pane i": kPanePrevious + i (posed only, nothing else changes).
+constexpr int kPanePrevious = 16;
+
 class SceneDriver {
 public:
     // renderer may be null: advance() still works (statistics, tests), present() renders nothing.
@@ -144,8 +147,22 @@ public:
     // characters' HUD aliases of exactly these captures; the display can be up to two captures behind the newest).
     using BeforeRender = void (*)(void* user, uint64_t sequence_a, uint64_t sequence_b);
     void set_before_render(BeforeRender f, void* user) { before_render_ = f; before_render_user_ = user; }
+    // Split screen (split_view.h): when set and the shown frame is split, present() renders the frame once per pane.
+    // pane(user, i, shown, out) builds pane i's frame into out (false: no more panes); rendered(user, i) follows each
+    // render (the caller copies the pane out of the colour target). The panes have no motion-vector history.
+    using PaneFrame = bool (*)(void* user, int index, const gdl::scene::SceneFrame& shown, gdl::scene::SceneFrame& out);
+    using PaneRendered = void (*)(void* user, int index);
+    void set_panes(PaneFrame f, PaneRendered r, void* user) { pane_frame_ = f; pane_rendered_ = r; pane_user_ = user; }
+    // Panes the last present() drew (0: a normal frame).
+    int panes_drawn() const { return panes_drawn_; }
 
 private:
+    PaneFrame pane_frame_ = nullptr;
+    PaneRendered pane_rendered_ = nullptr;
+    void* pane_user_ = nullptr;
+    int panes_drawn_ = 0, last_panes_ = 0;
+    gdl::scene::SceneFrame pane_prev_;   // the previous displayed frame as the pane being drawn saw it (motion vectors)
+    gdl::scene::SceneFrame pane_;
     BeforeRender before_render_ = nullptr;
     void* before_render_user_ = nullptr;
     // time: when the capture is shown on the field clock: its present field when known, else its capture

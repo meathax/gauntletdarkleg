@@ -7,6 +7,10 @@
 //
 // Candidates, best first: High (with the best native anti-aliasing this PC has), High with a quality-mode upscaler
 // (DLSS, FSR or XeSS Quality), Medium, Medium upscaled, Low, Low upscaled. The first that fits the frame budget wins;
+// On a card that can trace rays, Medium with the ray-traced options off (and its upscaled form) is tried between Medium
+// and Low: Medium's ray tracing costs about twice its other enhancements together (measured 2026-12-10, 1080p: 6.2 ms
+// against 2.9 ms where Low is 0.7 ms), so a slow ray-tracing card keeps the materials, particles and effects instead of
+// dropping straight to Low.
 // when none does, Off. A candidate fits when its measured GPU time is at most kHeadroom of one frame at the target rate:
 // the display's refresh rate with smooth motion (interpolation draws a frame per refresh), at most kMaxTargetHz, or the
 // arcade's 60 without it; the frame-rate limit lowers it. Ray-traced options are left off when the card cannot trace rays.
@@ -27,6 +31,7 @@ struct QualityCandidate {
     std::string aa_mode="off";
     PcSettings settings;        // the full settings to show and measure
     double measured_ms=-1;      // < 0 not measured (yet), 0 measurement failed
+    bool rt_off=false;          // the level's ray-traced options switched off on a card that could trace rays
 };
 struct QualityResult {
     int level=0;
@@ -34,6 +39,7 @@ struct QualityResult {
     PcSettings settings;        // quality_source=detected
     double measured_ms=0,target_fps=60,budget_ms=1000.0/60;
     std::string title,detail;   // "Quality set to High", "for your NVIDIA GeForce RTX 4090"
+    bool rt_off=false;          // chosen with the ray-traced options off although the card can trace rays
 };
 
 constexpr double kQualityHeadroom=0.8;   // a candidate may use 80% of a frame (HUD, upscaler, presenter, spikes)
@@ -78,6 +84,9 @@ class QualityRun {
 public:
     QualityRun(const PcSettings &base,QualityEnvironment env,double settle=2.5,double sample=2.0);
     bool tick(double now,double gpu_ms,PcSettings &show);
+    // The window lost focus or is minimised: the candidate's settle and sample time start again (the GPU timings of a
+    // background window are not those of the game).
+    void restart_phase(double now){if(phase_start_>=0){phase_start_=now;samples_.clear();last_sample_=-1;}}
     bool done()const{return finished_;}
     QualityResult result()const{return probe_.result();}
     int step()const{return int(steps_done_)+1;}        // 1-based number of the candidate being measured

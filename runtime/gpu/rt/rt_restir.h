@@ -26,6 +26,7 @@
 #include <stdexcept>
 
 #include "rt_restir_dxil.h"
+#include "../../scene_render/scene_pso.h"     // on-disk pipeline library and start-up batches (gdl::pso)
 
 namespace gdl::rt {
 
@@ -51,16 +52,20 @@ class RtRestir {
 public:
     static constexpr uint32_t kSlots = 8;            // DI x3, GI x3, light map, (spare)
 
-    RtRestir(ID3D12Device5* dev, ID3D12DescriptorHeap* heap, uint32_t first_slot, uint32_t w, uint32_t h, ID3D12RootSignature* rs)
+    RtRestir(ID3D12Device5* dev, ID3D12DescriptorHeap* heap, uint32_t first_slot, uint32_t w, uint32_t h, ID3D12RootSignature* rs,
+             gdl::pso::Batch* batch = nullptr)      // batch: the owner's start-up batch; the pipelines exist once it has run
         : dev_(dev), heap_(heap), first_(first_slot), w_(w), h_(h), bw_((w + 1) / 2), bh_((h + 1) / 2), rs_(rs) {
         try {  // the destructor does not run when a creation below throws: release what exists
         inc_ = dev_->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-        lights_ = compute(kCSRestirLights, sizeof kCSRestirLights);
-        di_ = compute(kCSRestirDi, sizeof kCSRestirDi);
-        di_fast_ = compute(kCSRestirDiFast, sizeof kCSRestirDiFast);
-        di_spatial_ = compute(kCSRestirDiSpatial, sizeof kCSRestirDiSpatial);
-        gi_ = compute(kCSRestirGi, sizeof kCSRestirGi);
-        gi_spatial_ = compute(kCSRestirGiSpatial, sizeof kCSRestirGiSpatial);
+        gdl::pso::Batch own;        // made side by side (scene_pso.h)
+        gdl::pso::Batch& b = batch ? *batch : own;
+        b.add([this] { lights_ = compute(kCSRestirLights, sizeof kCSRestirLights); });
+        b.add([this] { di_ = compute(kCSRestirDi, sizeof kCSRestirDi); });
+        b.add([this] { di_fast_ = compute(kCSRestirDiFast, sizeof kCSRestirDiFast); });
+        b.add([this] { di_spatial_ = compute(kCSRestirDiSpatial, sizeof kCSRestirDiSpatial); });
+        b.add([this] { gi_ = compute(kCSRestirGi, sizeof kCSRestirGi); });
+        b.add([this] { gi_spatial_ = compute(kCSRestirGiSpatial, sizeof kCSRestirGiSpatial); });
+        own.run();                  // (nothing when the owner runs them)
         aux_ = committed(buffer(kAuxBytes), D3D12_RESOURCE_STATE_COMMON, "restir light map");
         D3D12_UNORDERED_ACCESS_VIEW_DESC a{};
         a.Format = DXGI_FORMAT_R32_TYPELESS; a.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
@@ -82,8 +87,9 @@ public:
     uint64_t bytes() const { return bytes_; }
     // reservoirs of one part, on its first use (record(): before any command touches them)
     void ensure_di() {
-        if (di_res_[0]) return;
+        if (di_res_[2]) return;       // (a creation that threw part way is finished on the next call, never half used)
         for (int i = 0; i < 3; ++i) {
+            if (di_res_[i]) continue;
             D3D12_RESOURCE_DESC d{};
             d.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D; d.Width = w_; d.Height = h_; d.DepthOrArraySize = 1; d.MipLevels = 1;
             d.Format = DXGI_FORMAT_R32G32_UINT; d.SampleDesc.Count = 1; d.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
@@ -95,8 +101,9 @@ public:
         }
     }
     void ensure_gi() {
-        if (gi_res_[0]) return;
+        if (gi_res_[2]) return;
         for (int i = 0; i < 3; ++i) {
+            if (gi_res_[i]) continue;
             const uint64_t gi_bytes = static_cast<uint64_t>(bw_) * bh_ * 32;
             gi_res_[i] = committed(buffer(gi_bytes), D3D12_RESOURCE_STATE_COMMON, "restir gi reservoirs");
             D3D12_UNORDERED_ACCESS_VIEW_DESC g{};
@@ -110,6 +117,15 @@ public:
     void set_marker(std::function<void(ID3D12GraphicsCommandList*, const char*)> m) { marker_ = std::move(m); }
     // root constant pass_pad3 of the trace pass: bit 0 = ReSTIR DI owns the dynamic light, bit 1 = ReSTIR GI owns the bounce
     static uint32_t trace_flags(const RestirConfig& c, bool interleave) { return (c.di ? 1u : 0u) | ((c.gi && interleave) ? 2u : 0u); }
+
+    // Split screen (RtLighting::same_picture): the next record() is another pane of the picture just recorded, in its own window of
+    // the same reservoir targets. Steps the reservoir parity back so every pane of a picture uses the same ping-pong parity and its
+    // own previous-picture reservoirs, exactly as the lighting history does. A no-op unless the last pane recorded.
+    void same_picture() {
+        if (!advanced_) return;
+        advanced_ = false;
+        --frame_; last_frame_ = pic_last_; last_di_ = pic_di_; last_gi_ = pic_gi_;
+    }
 
     // Dispatches CSRestirLights (1 threadgroup) ahead of CSTrace so it overlaps with CSLightGrid / CSCacheUpdate
     // instead of draining the GPU between CSTrace and CSRestirDi. Caller issues the UAV barrier before CSRestirDi.
@@ -131,6 +147,7 @@ public:
     // lighting's history is valid this frame. interleave: the bounce is traced on one pixel per 2x2 block (own denoiser).
     void record(ID3D12GraphicsCommandList* cmd, const RestirConfig& c, const uint32_t window[4], bool history, bool interleave,
                 bool lights_prepared = false, uint32_t shadow_lights = 4, bool skip_final_uav_barrier = false) {
+        pic_last_ = last_frame_; pic_di_ = last_di_; pic_gi_ = last_gi_; advanced_ = true;   // what same_picture() restores (every path below advances frame_)
         const bool gi = c.gi && interleave;
         if (!c.di && !gi) { last_frame_ = ~0ull; ++frame_; return; }
         if (c.di) ensure_di();
@@ -217,21 +234,28 @@ private:
 public:
     // Lighting mood / specular of the traced lights (rt_lighting.h use_relight): the Rl variants of the passes that evaluate the
     // light term or shade a bounce hit, created on first use. Off: the pipelines of the unchanged shaders.
-    void use_relight(bool on) {
+    // batch: the owner's batch (it runs them side by side with its own); without one they are made here.
+    void use_relight(bool on, gdl::pso::Batch* batch = nullptr) {
         relight_ = on;
-        if (!on || di_rl_) return;
-        di_rl_ = compute(kCSRestirDiRl, sizeof kCSRestirDiRl);
-        di_fast_rl_ = compute(kCSRestirDiFastRl, sizeof kCSRestirDiFastRl);
-        di_spatial_rl_ = compute(kCSRestirDiSpatialRl, sizeof kCSRestirDiSpatialRl);
-        gi_rl_ = compute(kCSRestirGiRl, sizeof kCSRestirGiRl);
-        gi_spatial_rl_ = compute(kCSRestirGiSpatialRl, sizeof kCSRestirGiSpatialRl);
+        if (!on || gi_spatial_rl_) return;      // the marker: a creation that threw part way is repeated, never half used
+        gdl::pso::Batch own;
+        gdl::pso::Batch& b = batch ? *batch : own;
+        b.add([this] { set(di_rl_, compute(kCSRestirDiRl, sizeof kCSRestirDiRl)); });
+        b.add([this] { set(di_fast_rl_, compute(kCSRestirDiFastRl, sizeof kCSRestirDiFastRl)); });
+        b.add([this] { set(di_spatial_rl_, compute(kCSRestirDiSpatialRl, sizeof kCSRestirDiSpatialRl)); });
+        b.add([this] { set(gi_rl_, compute(kCSRestirGiRl, sizeof kCSRestirGiRl)); });
+        b.add([this] { set(gi_spatial_rl_, compute(kCSRestirGiSpatialRl, sizeof kCSRestirGiSpatialRl)); });
+        b.on_fail([this] { set(gi_spatial_rl_, nullptr); });
+        own.run();
     }
 private:
+    static void set(ID3D12PipelineState*& dst, ID3D12PipelineState* p) { if (dst) dst->Release(); dst = p; }   // (a repeated set replaces the old one)
+    // any thread; through the on-disk pipeline library (scene_pso.h): plain compute pipelines with inline ray queries
     ID3D12PipelineState* compute(const uint8_t* code, size_t n) {
         D3D12_COMPUTE_PIPELINE_STATE_DESC d{};
         d.pRootSignature = rs_; d.CS = {code, n};
         ID3D12PipelineState* p = nullptr;
-        check(dev_->CreateComputePipelineState(&d, __uuidof(ID3D12PipelineState), reinterpret_cast<void**>(&p)), "restir compute pipeline");
+        check(gdl::pso::create_compute(dev_, &d, GDL_PSO_SITE, reinterpret_cast<void**>(&p)), "restir compute pipeline");
         return p;
     }
     D3D12_CPU_DESCRIPTOR_HANDLE cpu(uint32_t i) const { auto h = heap_->GetCPUDescriptorHandleForHeapStart(); h.ptr += static_cast<SIZE_T>(i) * inc_; return h; }
@@ -256,6 +280,8 @@ private:
     ID3D12Resource* aux_ = nullptr;
     uint64_t bytes_ = 0, frame_ = 1, last_frame_ = ~0ull;
     bool last_di_ = false, last_gi_ = false;
+    uint64_t pic_last_ = ~0ull;                       // last_frame_ / last_di_ / last_gi_ before the latest record() (split screen)
+    bool pic_di_ = false, pic_gi_ = false, advanced_ = false;
     std::function<void(ID3D12GraphicsCommandList*, const char*)> marker_;
 };
 

@@ -166,9 +166,10 @@ int HeroRig::find_seq(const char* n) const {
 
 // ---- the private RAM
 HeroStore::HeroStore() : ram_(kGuestRamSize, 0) {}
-void HeroStore::w32(uint32_t a, uint32_t v) { std::memcpy(p(a), &v, 4); }
-void HeroStore::wf(uint32_t a, float v) { std::memcpy(p(a), &v, 4); }
-uint32_t HeroStore::r32(uint32_t a) const { uint32_t v; std::memcpy(&v, ram_.data() + (a - kGuestBase), 4); return v; }
+// Offsets inside model / animation files are data: an address outside the private RAM is ignored (read as 0).
+void HeroStore::w32(uint32_t a, uint32_t v) { if (GuestRam(ram_.data()).ok(a)) std::memcpy(p(a), &v, 4); }
+void HeroStore::wf(uint32_t a, float v) { if (GuestRam(ram_.data()).ok(a)) std::memcpy(p(a), &v, 4); }
+uint32_t HeroStore::r32(uint32_t a) const { uint32_t v = 0; if (GuestRam(ram_.data()).ok(a)) std::memcpy(&v, ram_.data() + (a - kGuestBase), 4); return v; }
 uint32_t HeroStore::alloc(uint32_t bytes, uint32_t align) {
     const uint32_t a = (heap_ + align - 1) & ~(align - 1);
     if (a + bytes > kHeapEnd || a + bytes < a) return 0;
@@ -241,7 +242,9 @@ uint32_t HeroStore::load_anim(FileSource& files, const std::string& path) {
 
 int HeroStore::find_object(int model, const std::string& name) const {
     const GuestRam s(ram_.data());
+    if (model < 0 || model >= 256) return -1;
     const uint32_t base = s.u32(G_MODEL_BASE + 4u * model);
+    if (!s.ok(base, 0x68)) return -1;
     const uint32_t recs = base + s.u32(base + 0x58);
     const uint32_t indexed = s.u32(base + 0x50);
     const uint32_t n = indexed ? indexed : s.u32(base + 0x60);
@@ -293,17 +296,23 @@ bool HeroStore::build(FileSource& files, HeroRig& rig) {
     uint32_t set = 0;
     const std::string names[2] = {hf.tree, class_abbr(anim_class(rig.cls))};
     for (const auto& want : names) {
-        for (uint32_t i = 0; i < s.u32(file) && !set; ++i) {
+        for (uint32_t i = 0; i < s.u32(file) && i < 64 && !set; ++i) {
             const uint32_t e = s.u32(file + 4) + i * 0x24u;
+            if (!s.ok(e, 0x24)) break;
             char nm[0x21] = {}; std::memcpy(nm, s.ptr(e), 0x20);
             if (want == nm) set = file + s.u32(e + 0x20);
         }
         if (set) break;
     }
-    if (!set) set = file + s.u32(s.u32(file + 4) + 0x20);
+    if (!set) {
+        const uint32_t e0 = s.u32(file + 4);
+        if (!s.ok(e0, 0x24)) { rig.error = "bad animation tree"; return false; }
+        set = file + s.u32(e0 + 0x20);
+    }
+    if (!s.ok(set, 0x38)) { rig.error = "bad animation tree"; return false; }
     const uint32_t seqs = s.u32(set + 0), data = s.u32(set + 4), swaps = s.u32(set + 8), defs = s.u32(set + 12);
     const int count = int(s.i32(set + 16)), seq_count = int(s.u16(set + 0x14));
-    if (count <= 0 || count > 0x200 || !s.ok(defs, uint32_t(count) * 0x3C) || !data) { rig.error = "bad animation tree"; return false; }
+    if (count <= 0 || count > 0x200 || !s.ok(defs, uint32_t(count) * 0x3C) || !s.ok(data, 28)) { rig.error = "bad animation tree"; return false; }
     char set_name[0x1F] = {}; std::memcpy(set_name, s.ptr(set + 0x18), 0x1E);
     rig.data_header = data;
     for (int q = 0; q < seq_count && s.ok(seqs + uint32_t(q) * 0x30u, 0x30); ++q) {
@@ -408,6 +417,8 @@ void HeroStore::bind_player(int pl, const HeroRig* rig) {
 
 void HeroStore::pose(HeroRig& rig, int seq, float frame, const Mat34& placement) {
     const GuestRam s(ram_.data());
+    if (!std::isfinite(frame)) frame = 0.0f;
+    frame = std::clamp(frame, -1.0e6f, 1.0e6f);
     std::memcpy(p(rig.player_node + 0x3C), placement.data(), 48);
     if (seq < 0 || seq >= int(rig.seqs.size())) seq = rig.idle_seq;
     const int frames = seq >= 0 && seq < int(rig.seqs.size()) ? rig.seqs[size_t(seq)].frames : 1;

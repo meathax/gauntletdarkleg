@@ -14,6 +14,7 @@
 // Nothing runs while nothing is alive.
 
 #include "spfx_api.h"
+#include "../scene_pso.h"
 #include "spfx_colorlog.h"
 #include "spfx_particles_kinds.h"
 #include "spfx_particles_shaders.h"
@@ -83,9 +84,9 @@ public:
             D3D12_COMPUTE_PIPELINE_STATE_DESC cd{};
             cd.pRootSignature = root_;
             cd.CS = {cs->GetBufferPointer(), cs->GetBufferSize()};
-            const HRESULT h1 = dev_->CreateComputePipelineState(&cd, __uuidof(ID3D12PipelineState), reinterpret_cast<void**>(&pso_sim_));
+            const HRESULT h1 = gdl::pso::create_compute(dev_, &cd, GDL_PSO_SITE, reinterpret_cast<void**>(&pso_sim_));
             cd.CS = {cl->GetBufferPointer(), cl->GetBufferSize()};
-            const HRESULT h2 = dev_->CreateComputePipelineState(&cd, __uuidof(ID3D12PipelineState), reinterpret_cast<void**>(&pso_clear_));
+            const HRESULT h2 = gdl::pso::create_compute(dev_, &cd, GDL_PSO_SITE, reinterpret_cast<void**>(&pso_clear_));
             cs->Release(); cl->Release();
             check(h1, "particle sim pipeline"); check(h2, "particle clear pipeline");
             ID3DBlob* vs = compile(kSpfxParticleShader, "spfx_part", "VSPart", "vs_5_0", ic.msaa, cache);
@@ -525,7 +526,7 @@ private:
         d.RTVFormats[0] = fmt;
         d.SampleDesc.Count = samples;
         ID3D12PipelineState* pso = nullptr;
-        check(dev_->CreateGraphicsPipelineState(&d, __uuidof(ID3D12PipelineState), reinterpret_cast<void**>(&pso)), mask ? "particle mask pipeline" : "particle pipeline");
+        check(gdl::pso::create_graphics(dev_, &d, GDL_PSO_SITE, reinterpret_cast<void**>(&pso)), mask ? "particle mask pipeline" : "particle pipeline");
         return pso;
     }
     void release() {

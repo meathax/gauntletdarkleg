@@ -225,6 +225,7 @@
         const float wy0 = win_y0(v), wy1 = std::min(384.0f, v.clip_ymax);
         p.window[0] = static_cast<uint32_t>(std::floor(wx0 * kx + 0.5f)); p.window[2] = std::min(opt.width, static_cast<uint32_t>(std::floor(wx1 * kx + 0.5f)));
         p.window[1] = static_cast<uint32_t>(std::floor((384.0f - wy1) * ky + 0.5f)); p.window[3] = std::min(opt.height, static_cast<uint32_t>(std::floor((384.0f - wy0) * ky + 0.5f)));
+        pane_window(p.window);   // split screen: only this pane's rectangle (its history stays its own)
         p.viewp[0] = v.xscale; p.viewp[1] = v.yscale; p.viewp[2] = v.xcenter + wide_dx; p.viewp[3] = v.ycenter;
         if (prev) {
             const ViewState& pv = prev->view;
@@ -302,11 +303,22 @@
         set_scissor(true, v);
         if (gdl::rt::RtLighting::profiling())
             rt->host_ms("host_apply", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - host_apply_t0).count());
-        rt->execute(cmd.get(), p);
-        gpu_mark("rt_lighting");
-        rt_traced = true;
-        rt_volume_apply(ram, f, prev, v, p);
-        gpu_mark("rt_volume");
+        // A throw in execute (a target or pipeline that could not be made) happens on the CPU while recording; the rt textures'
+        // states are tracked as recorded, so the list stays valid. The G-buffer / motion barriers below and the main-pass rebind
+        // are still emitted, the frame completes without the lighting, and ray tracing is off from the next frame (one message).
+        // (set_rt_level / set_pt_level can turn it on again deliberately.)
+        bool rt_failed_now = false;
+        try { rt->execute(cmd.get(), p); }
+        catch (const std::exception& e) { rt_failed_now = true; std::fprintf(stderr, "scene: ray-traced lighting failed (%s): ray tracing is off for this session\n", e.what()); }
+        catch (...) { rt_failed_now = true; std::fprintf(stderr, "scene: ray-traced lighting failed (unknown error): ray tracing is off for this session\n"); }
+        if (rt_failed_now) {
+            rt_level = 0; rt_gi_level = 0; rt_pt_level = 0;
+        } else {
+            gpu_mark("rt_lighting");
+            rt_traced = true;
+            rt_volume_apply(ram, f, prev, v, p);
+            gpu_mark("rt_volume");
+        }
         for (auto& x : b) std::swap(x.Transition.StateBefore, x.Transition.StateAfter);
         cmd->ResourceBarrier(5, b);
         // the main pass again
@@ -344,7 +356,11 @@
         stats.gpu_ms = last_gpu_ms;
         stats.quality_scale = adaptive_scale_;
     }
-    void read_gpu_time() { for (FrameCtx& c : ctx) if (c.fence == std::max(ctx[0].fence, ctx[1].fence)) { read_gpu_time(c); break; } }
+    void read_gpu_time() {
+        uint64_t newest = 0;
+        for (const FrameCtx& c : ctx) newest = std::max(newest, c.fence);
+        for (FrameCtx& c : ctx) if (c.fence == newest) { read_gpu_time(c); break; }
+    }
     double last_gpu_ms = 0;
     float adaptive_scale_ = 1.0f;
 

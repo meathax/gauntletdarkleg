@@ -1,3 +1,12 @@
+    // Everything a scene pipeline is built from. pso() fills it from the draw in flight; pso_enumerate() fills it for every
+    // variant a frame can ask for: both go through pso_key() and pso_build(), so the pre-created set cannot drift from the lazy one.
+    struct PsoVariant {
+        uint8_t blend_src = 0, blend_dst = 0;
+        bool depth_test = false, zwrite = false, a2c = false, cull = false, particle = false;
+        bool no_motion = false, rt_frame = false, glow_overlay = false, cutout_overlay = false, slime_draw = false;
+        uint8_t tess_mode = 0, solid_variant = 0;
+        uint32_t fluid_draw = 0;
+    };
     Com<ID3DBlob> compile(const char* entry, const char* target, const char* extra_macro = nullptr) {
         // bytecode cache: <dir>/scene_<entry>_<fnv1a of the source>.cso
         std::string built;
@@ -15,7 +24,7 @@
             char name[96];
             std::snprintf(name, sizeof name, "/scene_%s_%016llx.cso", entry, static_cast<unsigned long long>(h));
             cache = opt.shader_cache_dir + name;
-            if (FILE* f = std::fopen(cache.c_str(), "rb")) {
+            if (FILE* f = gdl::shader_cache_fopen(cache, "rb")) {
                 std::fseek(f, 0, SEEK_END);
                 const long n = std::ftell(f);
                 std::fseek(f, 0, SEEK_SET);
@@ -69,6 +78,7 @@
     }
 
     void init() {
+        gdl::pso::StageTimer stage;
         if (binding.device && binding.queue) {
             binding.device->AddRef(); *device.put() = binding.device;
             binding.queue->AddRef(); *queue.put() = binding.queue;
@@ -114,6 +124,9 @@
         check(cmd->Close(), "Close");
         check(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, __uuidof(ID3D12Fence), reinterpret_cast<void**>(fence.put())), "CreateFence");
         fence_event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        // driver pipelines kept on disk between runs (scene_pso.h); the stamp makes every new build start its own file
+        gdl::pso::library().open(device.get(), opt.shader_cache_dir, __DATE__ " " __TIME__);
+        stage.stage("device");
 
         // descriptor heaps
         D3D12_DESCRIPTOR_HEAP_DESC hd{};
@@ -229,6 +242,7 @@
             device->CreateShaderResourceView(bloom_b.get(), nullptr, srv_cpu(kSrvBloomB));
         }
 
+        stage.stage("targets");
         // buffers
         vb_static_p = map_buffer(vb_static, kStaticVb, "static vertices");
         ib_static_p = map_buffer(ib_static, kStaticIb, "static indices");
@@ -248,6 +262,7 @@
             try {
                 rt = std::make_unique<gdl::rt::RtLighting>(device.get(), srv_heap.get(), kSrvRt, w, h, vb_static.get(), ib_static.get(),
                                                            rt_pt_requested > 0);
+                rt->warm(true, opt.rt_reflections > 0);
                 rt_level = rt_requested;
                 rt_gi_level = rt_gi_requested;
                 rt_pt_level = rt_pt_requested;
@@ -256,7 +271,13 @@
                 std::fprintf(stderr, "scene renderer: ray-traced lighting not available: %s\n", e.what());
             }
         }
+        stage.stage("rt");
         if (rt) delit_configure();
+        // The volume pass and the living fog made on their first frame (the title's, a level intro's) stalled it: made here.
+        if ((volume_tier() > 0 || contact_tier() > 0 || living_fog_level() > 0) && ensure_volume() && living_fog_level() > 0) {
+            try { rtvol->warm_fog(living_fog_level(), rt != nullptr); } catch (const std::exception&) {}   // the first fog frame reports it
+        }
+        stage.stage("volume");
         if (water_on && water_level >= 3 && rt) {
             try {
                 rt_water = std::make_unique<gdl::rt::RtWater>(device.get(), srv_heap.get(), kSrvWaterUav, w, h);
@@ -272,6 +293,7 @@
             c.cb_frame_p = map_buffer(c.cb_frame, 4096, "frame constants");
             c.query_buf = committed(buffer_desc(8 * (2 + kPassMarks)), D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, "query buffer");
         }
+        stage.stage("rt_water,bufs");
         pass_profiler_open();     // GDL_SCENE_GPU_PASSES (scene_perf.inl)
         D3D12_QUERY_HEAP_DESC qh{};
         qh.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP; qh.Count = 2 + kPassMarks;
@@ -290,6 +312,7 @@
             if (!grade_pass.init(device.get(), kColour, opt.msaa, opt.shader_cache_dir))
                 std::fprintf(stderr, "scene renderer: grade/SSSSS pass not available\n");
         }
+        stage.stage("ripples,grade");
         // root signature: b0 per draw, b1 per frame, t0 / t1 / t2 / t3..t6 / t7 tables, four static samplers
         D3D12_DESCRIPTOR_RANGE ranges[5]{};
         for (int k = 0; k < 4; ++k) { ranges[k].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV; ranges[k].NumDescriptors = 1; ranges[k].BaseShaderRegister = k; }
@@ -322,6 +345,7 @@
             throw std::runtime_error(std::string("root signature: ") + (error ? static_cast<const char*>(error->GetBufferPointer()) : "?"));
         check(device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), __uuidof(ID3D12RootSignature), reinterpret_cast<void**>(root.put())), "CreateRootSignature");
 
+        stage.stage("rootsig");
         {   // the scene shader variants, slowest first (compile_parallel)
             std::vector<CompileJob> jobs;
             static const char* const fk[4] = {nullptr, "GDL_FLUID_LAVA", "GDL_FLUID_ICE", "GDL_FLUID_MISC"};
@@ -343,6 +367,19 @@
             if (opt.particle_quality) jobs.push_back({&gs_particle, opt.particle_quality > 1 ? "GSParticleUltra" : "GSParticle", "gs_5_0", nullptr});
             jobs.push_back({&ps_mask, "PSMask", "ps_5_0", nullptr});
             jobs.push_back({&vs, "VS", "vs_5_0", nullptr});
+            // the small shaders: compiled with the rest (each compile() on its own rebuilt and hashed the whole shader text)
+            if (soft_on || spfx.soft) jobs.push_back({&ps_soft_depth, opt.msaa > 1 ? "PSSoftDepthMS" : "PSSoftDepth", "ps_5_0", nullptr});
+            jobs.push_back({&vs_post, "VSPost", "vs_5_0", nullptr}); jobs.push_back({&ps_accum, "PSAccum", "ps_5_0", nullptr});
+            jobs.push_back({&ps_smoke, "PSSmoke", "ps_5_0", nullptr});
+            jobs.push_back({&ps_deliver, opt.msaa > 1 ? "PSDeliverMS" : "PSDeliver", "ps_5_0", nullptr});
+            jobs.push_back({&ps_down, "PSDown", "ps_5_0", nullptr});
+            jobs.push_back({&ps_down_depth, opt.msaa > 1 ? "PSDownDepthMS" : "PSDownDepth", "ps_5_0", nullptr});
+            jobs.push_back({&ps_ratio, "PSRatio", "ps_5_0", nullptr}); jobs.push_back({&ps_smooth, "PSSmooth", "ps_5_0", nullptr});
+            jobs.push_back({&ps_apply, "PSApply", "ps_5_0", nullptr}); jobs.push_back({&ps_lo_refresh, "PSLoRefresh", "ps_5_0", nullptr});
+            if (bloom_on) {
+                jobs.push_back({&ps_bloom_down, "PSBloomDown", "ps_5_0", nullptr}); jobs.push_back({&ps_bloom_h, "PSBloomBlurH", "ps_5_0", nullptr});
+                jobs.push_back({&ps_bloom_v, "PSBloomBlurV", "ps_5_0", nullptr}); jobs.push_back({&ps_bloom_add, "PSBloomAdd", "ps_5_0", nullptr});
+            }
             compile_parallel(jobs);
             if (solid_on) {
                 ps_solid = early_z_blob(ps.get()); ps_rt_solid = early_z_blob(ps_rt.get());
@@ -350,65 +387,138 @@
                 for (int k = 1; k < 4; ++k) { ps_fluid_solid[k] = early_z_blob(ps_fluid[k].get()); ps_rt_fluid_solid[k] = early_z_blob(ps_rt_fluid[k].get()); }
             }
         }
-        if (soft_on || spfx.soft) ps_soft_depth = compile(opt.msaa > 1 ? "PSSoftDepthMS" : "PSSoftDepth", "ps_5_0");
-        vs_post = compile("VSPost", "vs_5_0"); ps_accum = compile("PSAccum", "ps_5_0"); ps_smoke = compile("PSSmoke", "ps_5_0");
-        ps_deliver = compile(opt.msaa > 1 ? "PSDeliverMS" : "PSDeliver", "ps_5_0");
-        ps_down = compile("PSDown", "ps_5_0");
-        ps_down_depth = compile(opt.msaa > 1 ? "PSDownDepthMS" : "PSDownDepth", "ps_5_0");
-        ps_ratio = compile("PSRatio", "ps_5_0"); ps_smooth = compile("PSSmooth", "ps_5_0"); ps_apply = compile("PSApply", "ps_5_0");
-        ps_lo_refresh = compile("PSLoRefresh", "ps_5_0");
-        pso_deliver = make_special(kSpDeliver);
-        pso_smoke = make_special(kSpSmoke);
-        pso_accum = make_special(kSpAccum);
-        pso_mask = make_special(kSpMask);
-        if (spfx.level) pso_node_mask = make_special(kSpNodeMask);
-        if (water_on) {
-            pso_water_surface = make_special(kSpWaterSurface);
-            pso_water_surface_nocull = make_special(kSpWaterSurfaceNoCull);
-            pso_water_surface_z = make_special(kSpWaterSurfaceZ);
-            pso_water_surface_z_nocull = make_special(kSpWaterSurfaceZNoCull);
-            pso_water_resolve = make_special(kSpWaterResolve);
-        }
-        if (soft_on || spfx.soft) pso_soft_depth = make_special(kSpSoftDepth);
-        pso_layer = make_special(kSpLayer);
-        pso_layer_add = make_special(kSpLayerAdd);
-        pso_down = make_special(kSpDown);
-        pso_down_depth = make_special(kSpDownDepth);
-        pso_lo_exact = make_special(kSpLoExact);
-        pso_lo_exact_noz = make_special(kSpLoExactNoZ);
-        pso_lo_refresh = make_special(kSpLoRefresh);
-        pso_ratio = make_special(kSpRatio);
-        pso_smooth = make_special(kSpSmooth);
-        pso_apply = make_special(kSpApply);
-        fx_init();
-        pfx_init();
-        spfx_init();
-        sky_init();
-        exposure_init();   // [exposure] auto exposure, tone curve and its bloom (scene_exposure.inl); nothing exists when off
+        stage.stage("compile");
+        // The effect layers build their own objects (their own shaders and pipelines, their own descriptor slots) and need only the
+        // device and the compiled scene shaders: run together with the scene pipelines. spfx_init takes the GPU effects of fx_init.
+        gdl::pso::parallel_for(5, [&](size_t task) {
+            switch (task) {
+                case 0: precreate_pipelines(); break;
+                case 1: fx_init(); spfx_init(); break;
+                case 2: pfx_init(); break;
+                case 3: sky_init(); break;
+                default: exposure_init(); break;
+            }
+        });
+        stage.stage("pipelines+fx");   // [exposure] auto exposure, tone curve and its bloom (scene_exposure.inl); nothing exists when off
         // [exposure] the lighting mood decides how far the eye may open in an unlit room (NEXTGEN_OPTIONS_exposure.md section 4)
         relight_.exposure(exposure_mood, rt_level > 0 || rt_pt_level > 0);   // [lightfix] per-mood limits live in scene_relight.h (also per frame)
-        if (bloom_on) {
-            ps_bloom_down = compile("PSBloomDown", "ps_5_0"); ps_bloom_h = compile("PSBloomBlurH", "ps_5_0");
-            ps_bloom_v = compile("PSBloomBlurV", "ps_5_0"); ps_bloom_add = compile("PSBloomAdd", "ps_5_0");
-            pso_bloom_down = make_special(kSpBloomDown); pso_bloom_h = make_special(kSpBloomH);
-            pso_bloom_v = make_special(kSpBloomV); pso_bloom_add = make_special(kSpBloomAdd);
+    }
+
+    // Every special pipeline and every scene pipeline variant a frame can ask for, created here on a pool of threads so that no
+    // frame waits for a driver compile (pso_enumerate() lists the variants; pso() stays the lazy fallback).
+    void precreate_pipelines() {
+        struct SpecialJob { Com<ID3D12PipelineState>* out; int kind; };
+        std::vector<SpecialJob> sj = {{&pso_deliver, kSpDeliver}, {&pso_smoke, kSpSmoke}, {&pso_accum, kSpAccum}, {&pso_mask, kSpMask}};
+        if (spfx.level) sj.push_back({&pso_node_mask, kSpNodeMask});
+        if (water_on) {
+            sj.push_back({&pso_water_surface, kSpWaterSurface}); sj.push_back({&pso_water_surface_nocull, kSpWaterSurfaceNoCull});
+            sj.push_back({&pso_water_surface_z, kSpWaterSurfaceZ}); sj.push_back({&pso_water_surface_z_nocull, kSpWaterSurfaceZNoCull});
+            sj.push_back({&pso_water_resolve, kSpWaterResolve});
         }
-        if (opt.precreate_states) {
-            // every state object the draw rules can ask for, so that no frame waits for a compile
-            static const uint8_t blends[5][2] = {{1, 5}, {4, 1}, {1, 4}, {2, 0}, {4, 0}};
-            for (const auto& b : blends)
-                for (int dt = 0; dt < 2; ++dt)
-                    for (int zw = 0; zw < 2; ++zw)
-                        for (int cull = 0; cull < 2; ++cull)
-                            for (int a2c = 0; a2c < ((opt.msaa > 1 && b[0] == 4 && b[1] == 0) ? 2 : 1); ++a2c) {
-                                DrawState st;
-                                st.blend_src = b[0]; st.blend_dst = b[1]; st.depth_test = dt != 0; st.zwrite = zw != 0;
-                                pso(st, a2c != 0, cull != 0, false);
-                                if (rt) { rt_frame = true; n_targets = 5; pso(st, a2c != 0, cull != 0, false); rt_frame = false; n_targets = 2; }
-                                if (gs_particle) {
-                                    pso(st, a2c != 0, cull != 0, true);
-                                    if (rt) { rt_frame = true; n_targets = 5; pso(st, a2c != 0, cull != 0, true); rt_frame = false; n_targets = 2; }
+        if (soft_on || spfx.soft) sj.push_back({&pso_soft_depth, kSpSoftDepth});
+        sj.push_back({&pso_layer, kSpLayer}); sj.push_back({&pso_layer_add, kSpLayerAdd}); sj.push_back({&pso_down, kSpDown});
+        sj.push_back({&pso_down_depth, kSpDownDepth}); sj.push_back({&pso_lo_exact, kSpLoExact}); sj.push_back({&pso_lo_exact_noz, kSpLoExactNoZ});
+        sj.push_back({&pso_lo_refresh, kSpLoRefresh}); sj.push_back({&pso_ratio, kSpRatio}); sj.push_back({&pso_smooth, kSpSmooth});
+        sj.push_back({&pso_apply, kSpApply});
+        if (bloom_on) {
+            sj.push_back({&pso_bloom_down, kSpBloomDown}); sj.push_back({&pso_bloom_h, kSpBloomH});
+            sj.push_back({&pso_bloom_v, kSpBloomV}); sj.push_back({&pso_bloom_add, kSpBloomAdd});
+        }
+        std::vector<PsoVariant> pv;
+        if (opt.precreate_states) pso_enumerate(pv);
+        std::vector<Com<ID3D12PipelineState>> built(pv.size());
+        gdl::pso::parallel_for(sj.size() + pv.size(), [&](size_t i) {
+            if (i < sj.size()) *sj[i].out = make_special(sj[i].kind);
+            else built[i - sj.size()] = pso_build(pv[i - sj.size()]);
+        });
+        for (size_t i = 0; i < pv.size(); ++i) psos.emplace(pso_key(pv[i]), std::move(built[i]));
+        if (gdl::pso::log_on()) { const auto& c = gdl::pso::counters();
+            std::fprintf(stderr, "SCENE PSO precreated: %zu special + %zu scene pipelines (thread-ms: create %.0f, hash %.0f, library lock wait %.0f; library hits %u misses %u)\n", sj.size(), pv.size(),
+                         c.create_us.load() * 1e-3, c.hash_us.load() * 1e-3, c.lock_wait_us.load() * 1e-3, c.lib_hits.load(), c.lib_misses.load()); }
+    }
+    // The scene pipeline variants a frame can ask for with the options in effect (submit() and the draw rules pick them): the
+    // blend / depth / cull / alpha-to-coverage grid as plain and ray-traced G-buffer draws with and without the particle geometry
+    // shader, the early-depth shaders (solid_variant), cut-out and slime cards, fluids, the tessellated draws and glow cards.
+    void pso_enumerate(std::vector<PsoVariant>& out) const {
+        static const uint8_t blends[5][2] = {{1, 5}, {4, 1}, {1, 4}, {2, 0}, {4, 0}};
+        std::unordered_set<uint32_t> seen;
+        const auto add = [&](const PsoVariant& v) { if (seen.insert(pso_key(v)).second) out.push_back(v); };
+        const auto make = [&](int b, bool dt, bool zw, bool cull, bool rtf) {
+            PsoVariant v;
+            v.blend_src = blends[b][0]; v.blend_dst = blends[b][1]; v.depth_test = dt; v.zwrite = zw; v.cull = cull; v.rt_frame = rtf;
+            return v;
+        };
+        const int rt_modes = rt ? 2 : 1;
+        // GDL_SCENE_PSO_LEGACY=1: only the grid the renderer pre-created before 2026-12-09 (for before / after comparison runs)
+        static const bool legacy = [] { const char* e = std::getenv("GDL_SCENE_PSO_LEGACY"); return e && std::atoi(e) != 0; }();
+        for (int b = 0; b < 5; ++b)
+            for (int dt = 0; dt < 2; ++dt)
+                for (int zw = 0; zw < 2; ++zw)
+                    for (int cull = 0; cull < 2; ++cull)
+                        for (int a2c = 0; a2c < ((opt.msaa > 1 && blends[b][0] == 4 && blends[b][1] == 0) ? 2 : 1); ++a2c)
+                            for (int rtf = 0; rtf < rt_modes; ++rtf)
+                                for (int part = 0; part < (gs_particle ? 2 : 1); ++part) {
+                                    PsoVariant v = make(b, dt != 0, zw != 0, cull != 0, rtf != 0);
+                                    v.a2c = a2c != 0; v.particle = part != 0;
+                                    add(v);
+                                    if (part && zw && !legacy) { v.no_motion = true; add(v); }       // particles never own the motion vector (submit)
                                 }
+        if (opt.exact565 || legacy) return;            // the arcade-exact path: one blend-less grid, no variants
+        // early depth test (solid_ok): depth-tested draws, shaded after the test. Ray-traced frames pick the world / pom shaders too.
+        if (solid_on)
+            for (int b = 0; b < 5; ++b)
+                for (int zw = 0; zw < 2; ++zw)
+                    for (int cull = 0; cull < 2; ++cull)
+                        for (int rtf = 0; rtf < rt_modes; ++rtf)
+                            for (int sv = 1; sv <= (rtf ? 3 : 1); ++sv) {
+                                if ((sv == 2 && !ps_rt_solid_world) || (sv == 3 && !ps_rt_solid_pom)) continue;
+                                PsoVariant v = make(b, true, zw != 0, cull != 0, rtf != 0);
+                                v.solid_variant = static_cast<uint8_t>(sv);
+                                add(v);
+                            }
+        // alpha-blended cut-out cards (cutout_overlay) and living slime cards: blend 1/5 with z write, ray-traced frames
+        for (int dt = 0; dt < 2; ++dt)
+            for (int cull = 0; cull < 2; ++cull) {
+                if (rt) { PsoVariant v = make(0, dt != 0, true, cull != 0, true); v.cutout_overlay = true; add(v); }
+                if (slime_level && ps_slime)
+                    for (int rtf = 0; rtf < rt_modes; ++rtf)
+                        for (int cut = 0; cut <= rtf; ++cut) {
+                            PsoVariant v = make(0, dt != 0, true, cull != 0, rtf != 0);
+                            v.slime_draw = true; v.cutout_overlay = cut != 0; add(v);
+                        }
+            }
+        // ordinary geometry drawn without a motion vector (the realm hub's summoned objects, scene_hub_summon.inl)
+        for (int dt = 0; dt < 2; ++dt)
+            for (int cull = 0; cull < 2; ++cull)
+                for (int rtf = 0; rtf < rt_modes; ++rtf) { PsoVariant v = make(0, dt != 0, true, cull != 0, rtf != 0); v.no_motion = true; add(v); }
+        // luminous glow cards (F_GLOW_CARD)
+        for (int dt = 0; dt < 2; ++dt)
+            for (int zw = 0; zw < 2; ++zw)
+                for (int cull = 0; cull < 2; ++cull)
+                    for (int rtf = 0; rtf < rt_modes; ++rtf) { PsoVariant v = make(0, dt != 0, zw != 0, cull != 0, rtf != 0); v.glow_overlay = true; add(v); }
+        // fluids (lava, ice, water and goo): own pixel shaders, opaque or alpha-blended, with the early depth test where it applies
+        if (water_on)
+            for (uint32_t k = 1; k < 4; ++k)
+                for (int rtf = 0; rtf < rt_modes; ++rtf)
+                    for (int b : {0, 4})
+                        for (int dt = 0; dt < 2; ++dt)
+                            for (int zw = 0; zw < 2; ++zw)
+                                for (int cull = 0; cull < 2; ++cull)
+                                    for (int sv = 0; sv <= (dt && solid_on ? 1 : 0); ++sv) {
+                                        PsoVariant v = make(b, dt != 0, zw != 0, cull != 0, rtf != 0);
+                                        v.fluid_draw = k; v.solid_variant = static_cast<uint8_t>(sv); add(v);
+                                    }
+        // tessellated world draws (displacement patches / PN triangles): depth-writing, drawn with the early-depth shaders too
+        for (uint8_t tm = 1; tm <= 2; ++tm) {
+            if ((tm == 1 && !(hs_disp && ds_disp)) || (tm == 2 && !(hs_pn && ds_pn))) continue;
+            for (int b : {0, 4})
+                for (int dt = 0; dt < 2; ++dt)
+                    for (int cull = 0; cull < 2; ++cull)
+                        for (int rtf = 0; rtf < rt_modes; ++rtf)
+                            for (int sv = 0; sv <= (dt && solid_on ? (rtf ? 3 : 1) : 0); ++sv) {
+                                if ((sv == 2 && !ps_rt_solid_world) || (sv == 3 && !ps_rt_solid_pom)) continue;
+                                PsoVariant v = make(b, dt != 0, true, cull != 0, rtf != 0);
+                                v.tess_mode = tm; v.solid_variant = static_cast<uint8_t>(sv); add(v);
                             }
         }
     }
@@ -538,20 +648,54 @@
             }
         }
         Com<ID3D12PipelineState> out;
-        check(device->CreateGraphicsPipelineState(&d, __uuidof(ID3D12PipelineState), reinterpret_cast<void**>(out.put())), "special pipeline");
+        check(gdl::pso::create_graphics(device.get(), &d, GDL_PSO_SITE, reinterpret_cast<void**>(out.put())), "special pipeline");
         return out;
     }
 
-    ID3D12PipelineState* pso(const DrawState& st, bool a2c, bool cull, bool particle) {
+    uint32_t pso_key(const PsoVariant& v) const {
         const bool exact = opt.exact565;
-        const uint32_t key = (exact ? 0u : (st.blend_src | st.blend_dst << 4)) | (st.depth_test ? 0x100u : 0) | (st.zwrite ? 0x200u : 0) |
-                             (a2c ? 0x400u : 0) | (cull ? 0x800u : 0) | ((no_motion && st.zwrite) ? 0x1000u : 0) |
-                             (rt_frame ? 0x2000u : 0) | (particle ? 0x4000u : 0) | (tess_mode == 1u ? 0x20000u : 0u) | (tess_mode == 2u ? 0x8000000u : 0u) |
-                             ((glow_overlay && rt_frame && st.zwrite) ? 0x40000u : 0u) |
-                             ((cutout_overlay && !glow_overlay && rt_frame && st.zwrite) ? 0x80000u : 0u) |
-                             ((glow_overlay && !exact) ? 0x100000u : 0u) | (fluid_draw << 21) | (slime_draw ? 0x800000u : 0u) | (static_cast<uint32_t>(solid_variant) << 25);
+        return (exact ? 0u : (v.blend_src | v.blend_dst << 4)) | (v.depth_test ? 0x100u : 0) | (v.zwrite ? 0x200u : 0) |
+               (v.a2c ? 0x400u : 0) | (v.cull ? 0x800u : 0) | ((v.no_motion && v.zwrite) ? 0x1000u : 0) |
+               (v.rt_frame ? 0x2000u : 0) | (v.particle ? 0x4000u : 0) | (v.tess_mode == 1u ? 0x20000u : 0u) | (v.tess_mode == 2u ? 0x8000000u : 0u) |
+               ((v.glow_overlay && v.rt_frame && v.zwrite) ? 0x40000u : 0u) |
+               ((v.cutout_overlay && !v.glow_overlay && v.rt_frame && v.zwrite) ? 0x80000u : 0u) |
+               ((v.glow_overlay && !exact) ? 0x100000u : 0u) | (v.fluid_draw << 21) | (v.slime_draw ? 0x800000u : 0u) | (static_cast<uint32_t>(v.solid_variant) << 25);
+    }
+    PsoVariant pso_current(const DrawState& st, bool a2c, bool cull, bool particle) const {
+        PsoVariant v;
+        v.blend_src = st.blend_src; v.blend_dst = st.blend_dst; v.depth_test = st.depth_test; v.zwrite = st.zwrite;
+        v.a2c = a2c; v.cull = cull; v.particle = particle; v.no_motion = no_motion; v.rt_frame = rt_frame;
+        v.glow_overlay = glow_overlay; v.cutout_overlay = cutout_overlay; v.slime_draw = slime_draw;
+        v.tess_mode = tess_mode; v.solid_variant = solid_variant; v.fluid_draw = fluid_draw;
+        return v;
+    }
+    ID3D12PipelineState* pso(const DrawState& st, bool a2c, bool cull, bool particle) {
+        const PsoVariant v = pso_current(st, a2c, cull, particle);
+        const uint32_t key = pso_key(v);
+        if (key == last_pso_key && last_pso) return last_pso;     // runs of draws with one state: no map lookup
         auto it = psos.find(key);
-        if (it != psos.end()) return it->second.get();
+        if (it != psos.end()) { last_pso_key = key; last_pso = it->second.get(); return last_pso; }
+        if (gdl::pso::log_on() && gdl::pso::building().load() == 0)
+            std::fprintf(stderr, "SCENE PSO late variant: blend %u/%u dt%d zw%d a2c%d cull%d part%d nomo%d rt%d tess%u glow%d cut%d slime%d fluid%u solid%u (key %08x)\n",
+                         v.blend_src, v.blend_dst, v.depth_test, v.zwrite, v.a2c, v.cull, v.particle, v.no_motion, v.rt_frame, v.tess_mode, v.glow_overlay, v.cutout_overlay, v.slime_draw, v.fluid_draw, v.solid_variant, key);
+        Com<ID3D12PipelineState> p = pso_build(v);
+        ID3D12PipelineState* raw = p.get();
+        psos.emplace(key, std::move(p));
+        last_pso_key = key; last_pso = raw;
+        return raw;
+    }
+    uint32_t last_pso_key = 0;
+    ID3D12PipelineState* last_pso = nullptr;        // render thread only; psos never erases, so the pointer stays valid
+    // Builds the pipeline of one variant. Reads only members that are final once init() has compiled the shaders, so several
+    // threads may call it at once (the driver's CreateGraphicsPipelineState is free-threaded on one device).
+    Com<ID3D12PipelineState> pso_build(const PsoVariant& v) const {
+        const bool exact = opt.exact565;
+        const bool rt_frame = v.rt_frame, glow_overlay = v.glow_overlay, cutout_overlay = v.cutout_overlay;
+        const uint8_t tess_mode = v.tess_mode, solid_variant = v.solid_variant;
+        const uint32_t fluid_draw = v.fluid_draw;
+        const bool no_motion = v.no_motion, slime_draw = v.slime_draw, particle = v.particle;
+        DrawState st; st.blend_src = v.blend_src; st.blend_dst = v.blend_dst; st.depth_test = v.depth_test; st.zwrite = v.zwrite;
+        const bool a2c = v.a2c, cull = v.cull;
         static const D3D12_INPUT_ELEMENT_DESC layout[] = {
             {"POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
             {"TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 12, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
@@ -658,8 +802,6 @@
         }
         d.SampleDesc.Count = opt.msaa;
         Com<ID3D12PipelineState> p;
-        check(device->CreateGraphicsPipelineState(&d, __uuidof(ID3D12PipelineState), reinterpret_cast<void**>(p.put())), "scene pipeline");
-        ID3D12PipelineState* raw = p.get();
-        psos.emplace(key, std::move(p));
-        return raw;
+        check(gdl::pso::create_graphics(device.get(), &d, GDL_PSO_SITE, reinterpret_cast<void**>(p.put())), "scene pipeline");
+        return p;
     }

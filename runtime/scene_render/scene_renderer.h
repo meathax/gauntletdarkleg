@@ -177,9 +177,6 @@ struct RenderOptions {
     // Per-realm SDR cinematic color grading (scene_grade.h, pure SDR split-toning + filmic contrast, zero HUD impact):
     // 0 off, 1 subtle, 2 gothic; -1 = GDL_SCENE_COLOR_GRADING (off|subtle|gothic|0..2; unset = off).
     int color_grading = -1;
-    // High-poly 3D world props (barrels, explosive/poison barrels, treasure chests with articulated lids):
-    // 0 off, 1 on; -1 = GDL_SCENE_WORLD_PROPS (off|on|0|1; unset = off). Separate from pickup_models.
-    int world_props = -1;
     // Ray-traced glossy reflections (runtime/gpu/rt): dedicated GGX VNDF specular RT pass decoupled from diffuse GI,
     // with virtual-hit-point temporal reprojection and roughness-adaptive bilateral denoising. 0 off, 1 standard, 2 high;
     // -1 = GDL_SCENE_RT_REFLECTIONS (off|standard|high|0..2; unset = off). Inert without ray-traced lighting.
@@ -298,6 +295,7 @@ struct RenderStats {
     // beside the 4:3 area belongs to it (runtime/gpu/scene_source.cpp: GpuImage::layer_backdrop).
     bool full_frame_2d = false;
     uint32_t textures = 0, lightmaps = 0, textures_missing = 0, meshes = 0, copies = 0, smoke_passes = 0, pipeline_states = 0;
+    uint32_t late_pso = 0;                // pipelines created after the renderer was built (cumulative, all renderers of the process; scene_pso.h)
     uint32_t sprites = 0, waits = 0;
     uint32_t gore_pools = 0, gore_fragments = 0, gore_drops = 0;
     // GPU effects (gpu_fx / decals): spawn groups and new particles of the frame, decals drawn, GPU ms of the newest synced frame
@@ -351,6 +349,9 @@ struct RenderStats {
 
 // A texture created and filled off the render thread (SceneRenderer::prepare_texture).
 struct PreparedTexture;
+// Video memory the texture holds while alive (all mips at the device's allocation size, plus its de-lit copy and material
+// maps): what a cache that keeps prepared textures counts against its budget.
+uint64_t prepared_texture_bytes(const PreparedTexture& texture);
 
 class SceneRenderer {
 public:
@@ -366,6 +367,9 @@ public:
     void adopt_texture(uint32_t tid, std::shared_ptr<PreparedTexture> texture, uint32_t texture_mode, int16_t uv_slot, uint8_t aspect);
     void adopt_lightmap(uint32_t model, uint32_t offset_word_address, std::shared_ptr<PreparedTexture> texture);
     void adopt_mesh(uint32_t lodrec, std::unique_ptr<gdl::scene::Mesh> mesh);
+    // Another model was loaded in place into this model slot (a hero at continue / join): forget what was learnt from
+    // its texture names. Its textures and meshes are replaced as the new ones are adopted; nothing else is flushed.
+    void forget_model(uint32_t model);
     // GPU objects the renderer has finished with (upload buffers of installed textures, the textures of a
     // flushed cache) are handed to this function instead of being released inside render() / flush_caches():
     // releasing a few hundred of them costs the calling thread tens of milliseconds. The receiver drops the
@@ -429,6 +433,10 @@ public:
     // Specular albedo and roughness come from the conservative renderer material classification.
     void rt_guides(ID3D12Resource** gbuffer, ID3D12Resource** albedo) const;
     float game_width() const;             // 512 for 4:3
+    // Split screen: the part of the next renders that is shown (x0, y0, x1, y1 as fractions of the target); rasterisation
+    // is scissored to it. nullptr: the whole target. pane: the split-screen pane (0..3; -1 none): it keeps its own
+    // auto-exposure adaptation.
+    void set_pane_window(const float* window, int pane = -1, int player = -1);
     ID3D12Device* device() const;
     ID3D12CommandQueue* queue() const;
 

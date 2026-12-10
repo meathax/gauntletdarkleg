@@ -7,15 +7,23 @@
     static constexpr uint32_t kPassMarks = 48;                 // timestamps 2 .. 2 + kPassMarks - 1 of the query heap
     FILE* pass_log = nullptr;
     uint64_t pass_frame = 0;
-    uint32_t pass_n[2] = {0, 0};
-    const char* pass_names[2][kPassMarks] = {};
+    uint32_t pass_n[kFrameContexts] = {};
+    const char* pass_names[kFrameContexts][kPassMarks] = {};
 
     void pass_profiler_open() {
         if (const char* path = std::getenv("GDL_SCENE_GPU_PASSES")) if (*path) pass_log = std::fopen(path, "ab");
     }
     void pass_profiler_close() { if (pass_log) { std::fclose(pass_log); pass_log = nullptr; } }
     // Render thread, command list open: a named point between two passes.
+    void prof_mark(const char* name) {
+        if (prof_on) {   // GDL_SCENE_LOAD_PROFILE: host time of each stage, printed for a long frame
+            const auto now = std::chrono::steady_clock::now();
+            const double ms = std::chrono::duration<double, std::milli>(now - prof_mark0).count(); prof_mark0 = now;
+            if (ms > 5.0 && prof_marks.size() < 400) { char b[64]; std::snprintf(b, sizeof b, " %s %.0f", name, ms); prof_marks += b; }
+        }
+    }
     void gpu_mark(const char* name) {
+        prof_mark(name);
         if (!pass_log) return;
         uint32_t& n = pass_n[ctx_index];
         if (n >= kPassMarks) return;

@@ -25,12 +25,10 @@ constexpr unsigned char kShopAdvance[] = {
 };
 
 // The arcade HUD's four player plates along the bottom of the 4:3 picture (fractions of its width / height),
-// measured on the HUD (P1 yellow, P2 blue, credits in the middle, P3 red, P4 green): left, right, the HEALTH
-// column centre (87.5 / 512 into each plate), and the vertical centre of the footer row matching Kills.
+// measured on the HUD (P1 yellow, P2 blue, credits in the middle, P3 red, P4 green): left and right (the HEALTH
+// column centre is 87.5 / 512 into each plate).
 constexpr float kPlateL[4] = {0.003f, 0.222f, 0.566f, 0.784f};
 constexpr float kPlateR[4] = {0.219f, 0.436f, 0.781f, 0.998f};
-constexpr float kHealthOffset = 87.5f / 512.0f;
-constexpr float kFooterMidY = 0.9725f;
 // The arcade's player colours: yellow, blue, red, green.
 constexpr ImU32 kHero[4] = {IM_COL32(246, 206, 70, 255), IM_COL32(92, 140, 236, 255), IM_COL32(228, 72, 58, 255), IM_COL32(86, 190, 100, 255)};
 
@@ -85,7 +83,7 @@ void mark_seen() { for (bool &b : g_labelled) b = true; }
 bool wanted(uint64_t now_ms) { return now_ms < g_busy_until; }
 
 void draw(ImDrawList *list, ImVec2 pos, ImVec2 size, float ui_scale, bool side_bands, Mode mode, int price,
-          const std::array<Seat, 4> &seats, uint64_t now) {
+          const std::array<Seat, 4> &seats, uint64_t now, const std::array<ImVec2, 4> *anchors, unsigned anchor_mask) {
     if (!list || size.x <= 0 || size.y <= 0) return;
     // The 4:3 picture the HUD is drawn in.
     const float pic_w = side_bands ? std::min(size.x, size.y * 4.0f / 3.0f) : size.x;
@@ -98,6 +96,7 @@ void draw(ImDrawList *list, ImVec2 pos, ImVec2 size, float ui_scale, bool side_b
     if (!theme::hud_font_atlas().valid) theme::ensure_loaded(std::string());
     const theme::Image hud_atlas = theme::hud_font_atlas();
     ImFont *font = theme::gothic_font();   // fallback when the HD HUD pack is disabled
+    if (!font) font = ui::font(ui::Font::Regular);   // the gothic face failed to load: never dereference null
 
     auto atlas_text_width = [](const char *text, float height) {
         float w = 0.0f;
@@ -129,6 +128,50 @@ void draw(ImDrawList *list, ImVec2 pos, ImVec2 size, float ui_scale, bool side_b
         return x512;
     };
 
+    // The button / key that buys health for a seat: width at `height` px, drawn at `at` when `draw`.
+    auto prompt_glyph = [&](const Seat &seat, ImVec2 at, float height, bool draw) -> float {
+        ImDrawList *dl = draw ? list : nullptr;
+        const std::string &b = seat.binding;
+        const bool pad = seat.device == Device::Xbox || seat.device == Device::PlayStation || seat.device == Device::Nintendo;
+        if (pad) {
+            const theme::Pad style = seat.device == Device::PlayStation ? theme::Pad::PlayStation
+                                   : seat.device == Device::Nintendo ? theme::Pad::Nintendo : theme::Pad::Xbox;
+            static constexpr struct { const char *token; theme::Prompt prompt; } kPrompts[] = {
+                {"south", theme::Prompt::Confirm}, {"east", theme::Prompt::Back}, {"west", theme::Prompt::Alternate},
+                {"north", theme::Prompt::Extra}, {"left_shoulder", theme::Prompt::PagePrev}, {"right_shoulder", theme::Prompt::PageNext},
+                {"left_trigger", theme::Prompt::Before}, {"right_trigger", theme::Prompt::After}, {"start", theme::Prompt::Start},
+                {"back", theme::Prompt::Select}};
+            for (const auto &k : kPrompts)
+                if (b == k.token) return theme::pad_glyph(dl, at, height, k.prompt, style);
+            // the rest of the controller (d-pad, stick clicks, paddles, extra buttons): a labelled cap
+            static constexpr struct { const char *token, *label; } kCaps[] = {
+                {"dpad_up", "D-Up"}, {"dpad_down", "D-Down"}, {"dpad_left", "D-Left"}, {"dpad_right", "D-Right"},
+                {"left_stick", "L3"}, {"right_stick", "R3"}, {"left_paddle1", "P3"}, {"left_paddle2", "P4"},
+                {"right_paddle1", "P1"}, {"right_paddle2", "P2"}, {"touchpad", "Pad"}, {"misc1", "M1"}, {"misc2", "M2"},
+                {"misc3", "M3"}, {"misc4", "M4"}, {"misc5", "M5"}, {"misc6", "M6"}};
+            const char *label = "?";
+            for (const auto &k : kCaps) if (b == k.token) label = k.label;
+            return theme::keycap(dl, at, height, label);
+        }
+        // a key: SDL's name, shortened to fit the plate
+        std::string key = b;
+        auto swap_prefix = [&](const char *from, const char *to) {
+            const size_t n = std::strlen(from);
+            if (key.compare(0, n, from) == 0) key = to + key.substr(n);
+        };
+        swap_prefix("Keypad ", "Num ");
+        swap_prefix("Left ", "L");
+        swap_prefix("Right ", "R");
+        if (key == "Return") key = "Enter";
+        if (key == "Backspace") key = "Bksp";
+        return theme::keycap(dl, at, height, key.c_str());
+    };
+    // ImGui shapes are opaque: fade what was drawn since vertex `v0`.
+    auto fade_since = [&](int v0, float a) {
+        if (a >= 0.999f) return;
+        for (int i = v0; i < list->VtxBuffer.Size; ++i) list->VtxBuffer[i].col = alpha(list->VtxBuffer[i].col, a);
+    };
+
     for (int p = 0; p < 4; ++p) {
         State &st = g_state[size_t(p)];
         const Seat &seat = seats[size_t(p)];
@@ -136,41 +179,52 @@ void draw(ImDrawList *list, ImVec2 pos, ImVec2 size, float ui_scale, bool side_b
         if (seat.in_level && st.last_gold >= 0 && price > 0 && st.last_gold - seat.gold >= price && seat.health > st.last_health) {
             st.bought = now; st.gain = seat.health - st.last_health;
         } else if (seat.in_level && price == 0 && st.last_health >= 0 && seat.health - st.last_health >= 200 && st.shown > 0.5f) {
-            st.bought = now; st.gain = seat.health - st.last_health;   // free health: a jump while the pill was up
+            st.bought = now; st.gain = seat.health - st.last_health;   // free health: a jump while the prompt was up
         }
         st.last_health = seat.in_level ? seat.health : -1;
         st.last_gold = seat.in_level ? seat.gold : -1;
 
-        const bool can_buy = mode != Mode::Off && price >= 0 && seat.in_level && seat.device != Device::None && seat.gold >= price && seat.health < 9999;
-        // Low with hysteresis: a hint that is up stays until the health is clearly back (food, a top-up).
-        const bool low = seat.health < (st.since ? kKeep : kLow);
+        const bool placed = !anchors || (anchor_mask >> p & 1u);   // the Minimal HUD shows this player's HEALTH
+        // Only while this player can afford a top-up (and has a button for it).
+        const bool can_buy = placed && mode != Mode::Off && price >= 0 && seat.in_level && seat.device != Device::None &&
+                             !seat.binding.empty() && seat.gold >= price && seat.health < 9999;
+        const bool low = seat.health < kLow;
         const bool critical = seat.health < kCritical;
-        if (seat.health >= kRearm || !seat.in_level) st.armed = true;
         const bool recent_buy = st.bought && now - st.bought < 1400;
-        // Only show "Buy <cost>" when the player can actually afford and buy health.
         st.refused = 0;
-        const bool want = can_buy && (mode == Mode::Always || low) && !recent_buy;
-        if (want && !st.since) { st.since = now; st.beat = st.armed && low; if (low) st.armed = false; }
+        const bool want = can_buy && !recent_buy && !seat.card;
+        if (want && !st.since) st.since = now;
         if (!want) st.since = 0;
-        st.shown = std::clamp(st.shown + (want ? dt / 0.28f : -dt / 0.35f), 0.0f, 1.0f);
+        // A pick-up card rising over the plate: out of its way at once.
+        st.shown = std::clamp(st.shown + (want ? dt / 0.22f : -dt / (seat.card ? 0.06f : 0.30f)), 0.0f, 1.0f);
 
-        // Geometry: clean "Buy <cost>" text directly centred under the HEALTH number, matching Kills size & style.
-        const float plate_l = pic.x + kPlateL[p] * pic_w, plate_r = pic.x + kPlateR[p] * pic_w;
-        const float footer_y = pic.y + kFooterMidY * pic_h;
-        const float label_px = std::round(36 * u), num_px = std::round(40 * u), gap = std::round(7 * u);
+        // Geometry (arcade HUD, 512 x 384 units, y above the bottom): centred on the HEALTH number (85.9 into the plate,
+        // measured on the HD panel), and halfway between its digits' ink (bottom at 19.7) and the plate's bottom silver
+        // line (at -0.5, the bottom of the picture).
+        const float sx = pic_w / 512.0f, sy = pic_h / 384.0f;
+        const float plate_l512 = kPlateL[p] * 512.0f, plate_r512 = kPlateR[p] * 512.0f;
+        constexpr float kRowMid = 10.6f, kGlyphH = 8.8f, kTextH = 12.0f, kGap = 1.8f, kHealthX = 85.9f;
+        const float row_mid512 = kRowMid;
+        const float glyph_px = std::round(kGlyphH * sy);
+        const bool atlas_text = hud_atlas.valid && !anchors;
         const char *label_text = "Buy";
-        const std::string price_text = price > 0 ? std::to_string(price) : std::string("Free");
-        const ImVec2 le = label_text[0] ? font->CalcTextSizeA(label_px, FLT_MAX, 0, label_text) : ImVec2(0, 0);
-        const ImVec2 pe = font->CalcTextSizeA(num_px, FLT_MAX, 0, price_text.c_str());
-        const float w = (label_text[0] ? le.x + gap : 0.0f) + pe.x;
-        const float health_cx = plate_l + kHealthOffset * pic_w;
-        const float cx = std::clamp(health_cx, plate_l + w * 0.5f + 8 * u, plate_r - w * 0.5f - 10 * u);
+        const float text_px = std::round(36 * u);
+        const float glyph_w512 = prompt_glyph(seat, ImVec2(0, 0), glyph_px, false) / sx;
+        const float text_w512 = atlas_text ? atlas_text_width(label_text, kTextH) : font->CalcTextSizeA(text_px, FLT_MAX, 0, label_text).x / sx;
+        const float w512 = glyph_w512 + kGap + text_w512;
+        float x512 = std::clamp(plate_l512 + kHealthX - w512 * 0.5f, plate_l512 + 52.0f, plate_r512 - w512 - 3.0f);
+        float mid_y = pic.y + (384.0f - row_mid512) * sy;
+        if (anchors) {   // Minimal HUD: just above the strip, on its HEALTH column
+            x512 = ((*anchors)[size_t(p)].x - pic.x) / sx - w512 * 0.5f;
+            mid_y = (*anchors)[size_t(p)].y - std::round(10 * u) - glyph_px * 0.5f;
+        }
+        const float cx = pic.x + (x512 + w512 * 0.5f) * sx;
         if (st.shown > 0) st.pos_x = cx;
 
         // ---- The purchase: a gold ring opening, embers and "+N" rising in the hero's colour.
-        if (st.bought && now - st.bought < 1400) {
+        if (st.bought && now - st.bought < 1400 && placed && !seat.card) {
             const float t = float(now - st.bought) / 1400.0f;
-            const ImVec2 c(st.pos_x, footer_y);
+            const ImVec2 c(st.pos_x, mid_y);
             const float ring = ease_out(std::min(1.0f, t * 2.2f));
             list->AddCircle(c, 30 * u * (0.6f + 1.4f * ring), IM_COL32(255, 214, 120, int(200 * (1.0f - ring))), 40, std::max(1.0f, 2.5f * u * (1.0f - ring) + 1));
             for (int i = 0; i < 10; ++i) {
@@ -194,61 +248,46 @@ void draw(ImDrawList *list, ImVec2 pos, ImVec2 size, float ui_scale, bool side_b
         g_busy_until = std::max(g_busy_until, now + 400);
         g_labelled[p] = true;
 
-        // ---- Visibility, gentle rise, continuous quiet heartbeat and dimming.
-        const float age = st.since ? float(now - st.since) / 1000.0f : 10.0f;
+        // ---- Visibility, a small rise in, and a slow heartbeat on "Buy" while the health is low.
         const float vis = ease_out(st.shown);
-        float dim = (mode == Mode::Always && !low) ? 0.65f : age > 6.0f ? std::max(0.75f, 1.0f - (age - 6.0f) / 1.5f * 0.25f) : 1.0f;
-        if (critical) dim = std::max(dim, 0.95f);
-        // Heartbeat: two strong lub-dubs when it first appears, then a gentle ongoing pulse while low.
         float heart_beat = 0;
-        if (st.beat && age < 2.0f) {
-            auto bump = [&](float t0) { const float x = (age - t0) / 0.16f; return x > 0 && x < 1 ? std::sin(x * 3.14159f) : 0.0f; };
-            heart_beat = bump(0.30f) + 0.6f * bump(0.48f) + bump(1.10f) + 0.6f * bump(1.28f);
-        } else if (low || critical) {
+        if (low) {
             const float period = critical ? 1.05f : 1.55f;
             const float ph = std::fmod(float(now % 100000u) / 1000.0f, period);
             auto bump = [&](float t0) { const float x = (ph - t0) / 0.15f; return x > 0 && x < 1 ? std::sin(x * 3.14159f) : 0.0f; };
             heart_beat = (bump(0.0f) + 0.55f * bump(0.18f)) * (critical ? 0.95f : 0.65f);
+            g_busy_until = std::max(g_busy_until, now + 400);
         }
-        const float a = vis * dim;
+        const float a = vis;
         const float rise = std::round((1.0f - vis) * 4 * u);
-        const float mid_y = std::round(footer_y + rise);
+        mid_y = std::round(mid_y + rise);
+        float x = std::round(pic.x + x512 * sx);
 
-        // Contents: "Buy <cost>" rendered with the exact same HD HUD atlas, size, colours & baseline as Kills.
-        const ImU32 label_col = alpha(mix(IM_COL32(0xD8, 0xB2, 0x5A, 255), IM_COL32(255, 232, 160, 255), 0.35f * heart_beat), a);
-        const ImU32 num_col = alpha(mix(IM_COL32(0xFF, 0xED, 0xC6, 255), IM_COL32(255, 255, 240, 255), 0.35f * heart_beat), a);
-        if (hud_atlas.valid) {
-            // Exact same 512 x 384 metrics as Kills in scene_renderer.cpp:
-            // label_h = 11.2, number_h = 13.8, gap = 2.5, top = 17.0, shadow dx=0.7 dy=-0.7 alpha=160/255.
-            constexpr float label_h = 11.2f, number_h = 13.8f, gap512 = 2.5f, top512 = 17.0f;
-            const float w512 = atlas_text_width(label_text, label_h) + gap512 + atlas_text_width(price_text.c_str(), number_h);
-            const float plate_l512 = kPlateL[p] * 512.0f, plate_r512 = kPlateR[p] * 512.0f;
-            const float health_cx512 = plate_l512 + 87.5f;
-            const float x_base = std::clamp(health_cx512 - w512 * 0.5f, plate_l512 + 6.0f, plate_r512 - w512 - 5.0f);
-            const float top_anim = top512 - rise * (384.0f / pic_h);
+        if (anchors) {   // the strip's own underlay, so the prompt reads over any scene
+            list->AddRectFilled(ImVec2(x - 8 * u, mid_y - glyph_px * 0.5f - 4 * u), ImVec2(x + w512 * sx + 8 * u, mid_y + glyph_px * 0.5f + 4 * u),
+                                IM_COL32(0, 0, 0, int(150 * a)), 6 * u);
+        }
+        // The button / key.
+        const int v0 = list->VtxBuffer.Size;
+        const float gw = prompt_glyph(seat, ImVec2(x, std::round(mid_y - glyph_px * 0.5f)), glyph_px, true);
+        fade_since(v0, a);
+        x += gw + kGap * sx;
+
+        // "Buy" in the HD HUD lettering (the Kills tally's atlas, its cream number colour and soft shadow).
+        const ImU32 text_col = alpha(mix(IM_COL32(0xFF, 0xED, 0xC6, 255), IM_COL32(255, 214, 120, 255), 0.6f * heart_beat), a);
+        if (atlas_text) {
+            const float x_text512 = (x - pic.x) / sx;
+            const float top512 = row_mid512 + kTextH * 0.5f + 0.8f - rise / sy;   // the atlas ink sits low in its cell
             for (int pass = 0; pass < 2; ++pass) {
                 const float dx = pass ? 0.0f : 0.7f, dy = pass ? 0.0f : -0.7f;
-                const ImU32 lc = pass ? label_col : IM_COL32(0, 0, 0, int(160 * a));
-                const ImU32 nc = pass ? num_col : IM_COL32(0, 0, 0, int(160 * a));
-                float px = x_base + dx;
-                px = draw_atlas_text(label_text, px, top_anim - (number_h - label_h) * 0.45f + dy, label_h, lc) + gap512;
-                draw_atlas_text(price_text.c_str(), px, top_anim + dy, number_h, nc);
+                draw_atlas_text(label_text, x_text512 + dx, top512 + dy, kTextH, pass ? text_col : IM_COL32(0, 0, 0, int(160 * a)));
             }
         } else {
-            float x = std::round(cx - w * 0.5f);
+            const ImVec2 te = font->CalcTextSizeA(text_px, FLT_MAX, 0, label_text);
+            const ImVec2 tp(std::round(x), std::round(mid_y - te.y * 0.5f));
             const float o = std::max(1.0f, 1.8f * u);
-            const ImU32 sc = IM_COL32(0, 0, 0, int(190 * a));
-            auto draw_shadowed = [&](float px, ImVec2 pos_at, ImU32 col, const char *txt) {
-                list->AddText(font, px, pos_at + ImVec2(o, o * 1.15f), sc, txt);
-                list->AddText(font, px, pos_at, col, txt);
-            };
-            if (label_text[0]) {
-                const ImVec2 lp(x, std::round(mid_y - le.y * 0.5f + (num_px - label_px) * 0.14f));
-                draw_shadowed(label_px, lp, label_col, label_text);
-                x += le.x + gap;
-            }
-            const ImVec2 tp(std::round(x), std::round(mid_y - pe.y * 0.5f));
-            draw_shadowed(num_px, tp, num_col, price_text.c_str());
+            list->AddText(font, text_px, tp + ImVec2(o, o * 1.15f), IM_COL32(0, 0, 0, int(190 * a)), label_text);
+            list->AddText(font, text_px, tp, text_col, label_text);
         }
     }
 }

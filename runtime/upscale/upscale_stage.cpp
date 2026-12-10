@@ -300,9 +300,16 @@ struct PresenterStage::Impl {
         if (!fence) {
             if (FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, __uuidof(ID3D12Fence), reinterpret_cast<void**>(&fence)))) { fence = nullptr; return; }
             fenceEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+            if (!fenceEvent) return;
         }
+        if (!fenceEvent) return;
         if (FAILED(queue->Signal(fence, ++fenceValue))) return;
-        if (fence->GetCompletedValue() < fenceValue && SUCCEEDED(fence->SetEventOnCompletion(fenceValue, fenceEvent))) WaitForSingleObject(fenceEvent, 10000);
+        if (fence->GetCompletedValue() >= fenceValue || FAILED(fence->SetEventOnCompletion(fenceValue, fenceEvent))) return;
+        // A timed-out wait must not fall through to releasing resources the GPU still reads (as presenter wait_for):
+        // stop on device removal (nothing executes any more), otherwise keep waiting up to a minute.
+        for (int tries = 0; WaitForSingleObject(fenceEvent, 10000) != WAIT_OBJECT_0; ++tries) {
+            if (FAILED(device->GetDeviceRemovedReason()) || fence->GetCompletedValue() >= fenceValue || tries >= 5) return;
+        }
     }
 
     void applyConfig() {
@@ -336,12 +343,12 @@ struct PresenterStage::Impl {
         }
         if (up && (up->outputWidth() != outW || up->outputHeight() != outH)) {
             waitIdle();
-            if (up->resize(upIsCopy ? renderW : 0, upIsCopy ? renderH : 0, outW, outH)) { needReset = true; ++st.recreations; }
+            if (up->resize(upIsCopy ? renderW : 0, upIsCopy ? renderH : 0, outW, outH)) { needReset = true; std::lock_guard lock(mutex); ++st.recreations; }
             else up.reset();
         }
         if (up && renderW && renderH && (up->renderWidth() != renderW || up->renderHeight() != renderH)) {
             waitIdle();
-            if (up->resize(renderW, renderH, outW, outH)) { needReset = true; ++st.recreations; }
+            if (up->resize(renderW, renderH, outW, outH)) { needReset = true; std::lock_guard lock(mutex); ++st.recreations; }
             else up.reset();
         }
         if (up) return;

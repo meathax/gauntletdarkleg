@@ -116,6 +116,11 @@ public:
     // caller; 0 on the host. Lock-free.
     std::int64_t take_clock_nudge_us();
     std::string last_error() const;
+    // In-session divergence check. Simulation thread, at the exact boundary of `tick` (every
+    // kStateHashIntervalTicks of the running epoch): two hashes of this PC's guest state, one of the execution
+    // position and one of the game's own state. The host sends them to the party; a guest whose hashes for the
+    // same tick differ logs it and asks the host for a fresh checkpoint (the join path), rate limited.
+    void report_state(std::uint64_t tick,std::uint64_t exec_hash,std::uint64_t game_hash,std::uint64_t ram_hash=0);
     // Tests only: bind the LAN transport to another UDP port (0 = any) so a host and a
     // guest can share one machine. Call before the first LAN action.
     void set_lan_port(std::uint16_t port);
@@ -124,5 +129,9 @@ private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };
+
+inline constexpr std::uint64_t kStateHashIntervalTicks=30;   // one second of ticks
+// report_state on the service the game runs (the one whose network thread was started); nothing without one.
+void report_state_hash(std::uint64_t tick,std::uint64_t exec_hash,std::uint64_t game_hash,std::uint64_t ram_hash=0);
 
 } // namespace gdl::net

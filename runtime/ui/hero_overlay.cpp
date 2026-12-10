@@ -429,7 +429,7 @@ static void slot_prompt(ImDrawList *l, int p, int style, float pic_x, float pic_
         l->AddImage(plate->GetTexRef(), center - half, center + half);
         const ImVec2 size = measure(font, px, buttons[i]);
         const ImFontGlyph *cap = font->GetFontBaked(px)->FindGlyph(buttons[i][0]);
-        const ImVec2 at(std::round(center.x - size.x * 0.5f), std::round(cy - (cap->Y0 + cap->Y1) * 0.5f));
+        const ImVec2 at(std::round(center.x - size.x * 0.5f), std::round(cy - (cap ? (cap->Y0 + cap->Y1) * 0.5f : size.y * 0.5f)));   // no glyph (no fallback): centre by the line height
         text(l, font, px, at, kIvory, buttons[i]);
         l->AddText(font, px, at + ImVec2(std::max(1.0f, std::round(0.33f * u)), 0), kIvory, buttons[i]);
 

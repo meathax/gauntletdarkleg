@@ -1,3 +1,4 @@
+#include <cstdlib>
 #include "gdl_runtime.h"
 #include "state_archive.h"
 #include "code_characters.h"
@@ -9,7 +10,8 @@ void machine_network_state(Machine& m,StateArchive& ar) {
     uint64_t signature=0x3154454e4c4447ull;ar(signature);
     if(signature!=0x3154454e4c4447ull)throw std::runtime_error("unsupported network checkpoint");
     const uint32_t profile=uint32_t(m.options.diagnostic_clock)|(uint32_t(m.options.mame_interpreter_costs)<<1)|
-        (uint32_t(m.options.mame_drc_hotspots)<<2)|(uint32_t(m.options.dispatch_guest_exceptions)<<3);
+        (uint32_t(m.options.mame_drc_hotspots)<<2)|(uint32_t(m.options.dispatch_guest_exceptions)<<3)|
+        (uint32_t(std::getenv("GDL_VOODOO_STATS_ZERO")!=nullptr)<<4);   // diagnostic that changes what the game reads
     auto received_profile=profile;ar(received_profile);
     if(received_profile!=profile)throw std::runtime_error("checkpoint CPU execution profile mismatch");
     auto& c=m.ctx;
@@ -38,6 +40,11 @@ void machine_network_state(Machine& m,StateArchive& ar) {
         m.cp0_materialized_cycles=c.cycles;m.pending_hotspot_cycles=0;
         m.deferred_bus_cycles=m.bus_quiet_cycles=0;m.quiet_hooks_armed=false;
         m.fault_deadline=0;m.next_host_poll=c.instructions;
+        // Board time continues from the loaded counter at the current clock ratio. A base left over from this PC's
+        // own earlier game (a 60 Hz session moved it) made time_cycles() jump on this PC alone once the loaded
+        // counter passed it: the network tick (and so every pad) then landed at a different game time than on the
+        // other PCs of a party.
+        m.time_base=m.time_cycle_base=c.cycles;
     }
 }
 }

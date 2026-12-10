@@ -4,6 +4,9 @@
 // written and the run is byte-identical to the arcade. See docs/widescreen_gameplay.md.
 #pragma once
 
+#include <cstddef>
+#include <cstdint>
+
 namespace gdl::widescreen {
 
 // The shared view description. Horizontal extents are multiples of the arcade's 4:3 width (1 = arcade).
@@ -17,5 +20,7 @@ struct ViewDescription {
 
 // Current description (updated at every game frame while enabled; all extents 1 when off).
 ViewDescription view_description();
+// Online party: while held the module writes nothing into the game and removes what it installed.
+void party_hold(uint8_t* rdram, size_t size, bool hold);
 
 }

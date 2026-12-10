@@ -65,7 +65,7 @@ void stems_poll(const uint8_t *ram, size_t size);
 // The level a shadow gives the plays it does not want (volume byte << 8). Not 0: a voice at volume 0 stops being played
 // out by the board (it never finishes and keeps its slot), which makes the shadow's voice allocation diverge from the
 // primary's within a minute. 1/255 is -48 dB.
-constexpr uint16_t kMuteVolume = 0x0100;
+constexpr uint16_t kMuteVolume = kDcsMuteVolume;
 
 class DcsStemFilter {
 public:

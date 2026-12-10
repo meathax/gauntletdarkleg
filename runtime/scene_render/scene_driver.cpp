@@ -266,6 +266,27 @@ bool SceneDriver::present(double display_fields, const GuestRam& ram, const Outp
     if (renderer_) renderer_->set_title_finish(title_camera_.weight());
     const SceneFrame* prev = previous();
     if (before_render_) before_render_(before_render_user_, shown.sequence_a, shown.sequence_b);
+    panes_drawn_ = 0;
+    if (pane_frame_) {
+        bool pane_reset = false;
+        for (int i = 0; i < 4 && pane_frame_(pane_user_, i, *f, pane_); ++i) {
+            // the previous displayed frame from the same player's camera: motion vectors, so temporal history holds
+            const bool paired = prev && pane_frame_(pane_user_, kPanePrevious + i, *prev, pane_prev_);
+            if (!paired) pane_reset = true;
+            renderer_->render(ram, pane_, paired ? &pane_prev_ : nullptr, paired ? &prev_index_ : nullptr, out, &shown.info);
+            if (pane_rendered_) pane_rendered_(pane_user_, i);
+            panes_drawn_ = i + 1;
+        }
+        const bool panes_changed = panes_drawn_ != last_panes_;
+        last_panes_ = panes_drawn_;
+        if (panes_changed) shown.reset_history = true;   // split <-> whole picture, another number of panes
+        if (panes_drawn_) { if (pane_reset) shown.reset_history = true; return true; }
+        // index -1: a shared (unsplit) frame while split screen is on, with the frame the pane source made of it
+        if (pane_frame_(pane_user_, -1, *f, pane_)) {
+            renderer_->render(ram, pane_, prev, prev ? &prev_index_ : nullptr, out, &shown.info);
+            return true;
+        }
+    }
     renderer_->render(ram, *f, prev, prev ? &prev_index_ : nullptr, out, &shown.info);
     return true;
 }

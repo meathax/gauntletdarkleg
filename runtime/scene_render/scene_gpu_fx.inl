@@ -139,7 +139,7 @@ DecalDesc fx_decal(DecalKind kind, const float pos[3], float radius, float now, 
     switch (kind) {
     case DecalKind::kScorch:    d.life = 150.0f * quiet; d.fade_out = 30.0f; d.fade_in = 0.9f;   // soot shows as the fireball dies, not under it (ray-traced frames draw decals after the fireball)
                                 d.rgb[0] = 0.11f; d.rgb[1] = 0.09f; d.rgb[2] = 0.08f; d.opacity = 0.88f; d.glow = 1.0f; break;
-    case DecalKind::kBlood:     d.life = 110.0f; d.fade_out = 35.0f; d.rgb[0] = 0.36f; d.rgb[1] = 0.04f; d.rgb[2] = 0.04f; d.opacity = 0.86f; d.wet = 1.0f; break;
+    case DecalKind::kBlood:     d.life = kGoreBloodLife; d.fade_out = kGoreBloodFade; d.rgb[0] = 0.36f; d.rgb[1] = 0.04f; d.rgb[2] = 0.04f; d.opacity = 0.86f; d.wet = 1.0f; break;
     case DecalKind::kAcid:      d.life = 80.0f; d.fade_out = 25.0f; d.rgb[0] = 0.42f; d.rgb[1] = 0.66f; d.rgb[2] = 0.16f; d.opacity = 0.80f; d.glow = 0.8f; d.wet = 0.8f; break;
     case DecalKind::kCrack:     d.life = 400.0f; d.fade_out = 90.0f; d.rgb[0] = 0.26f; d.rgb[1] = 0.24f; d.rgb[2] = 0.23f; d.opacity = 0.92f; break;
     case DecalKind::kFootprint: d.life = 16.0f; d.fade_out = 9.0f; d.rgb[0] = 0.34f; d.rgb[1] = 0.06f; d.rgb[2] = 0.05f; d.opacity = 0.80f; d.wet = 1.0f; d.below = 1.1f; d.above = 0.5f; break;

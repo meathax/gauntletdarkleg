@@ -23,6 +23,7 @@ private:
     bool follow_ = true;   // scroll to keep the cursor in view (off while the wheel scrolls)
     double opened_ = -1, tab_at_ = -1, moved_at_ = -1;
     float scroll_ = 0, target_ = 0, row_h_ = 1, max_scroll_ = 0;
+    bool stick_held_[2] = {false, false};
     void move(int by);
     void set_tab(int tab);
 };

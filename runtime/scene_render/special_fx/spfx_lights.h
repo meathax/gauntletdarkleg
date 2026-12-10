@@ -8,7 +8,9 @@
 // ray-traced lighting) go through the ray-traced light list instead and are skipped here.
 
 #include "shader_disk_cache.h"
+#include "../scene_pso.h"
 #include "spfx_api.h"
+#include "frame_contexts.h"
 
 #include <d3dcompiler.h>
 
@@ -122,7 +124,7 @@ public:
             d.NumRenderTargets = 1;
             d.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
             d.SampleDesc.Count = msaa_;
-            const HRESULT hr = dev_->CreateGraphicsPipelineState(&d, __uuidof(ID3D12PipelineState), reinterpret_cast<void**>(&pso_));
+            const HRESULT hr = gdl::pso::create_graphics(dev_, &d, GDL_PSO_SITE, reinterpret_cast<void**>(&pso_));
             vs->Release(); ps->Release();
             check(hr, "light pipeline");
             for (Ctx& c : ctx_) {
@@ -134,7 +136,7 @@ public:
                 const D3D12_RESOURCE_DESC rd = buffer(16);
                 check(dev_->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, __uuidof(ID3D12Resource), reinterpret_cast<void**>(&c.read)), "light timestamps");
             }
-            D3D12_QUERY_HEAP_DESC qh{}; qh.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP; qh.Count = 4;
+            D3D12_QUERY_HEAP_DESC qh{}; qh.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP; qh.Count = 2 * kFrameContexts;
             if (FAILED(dev_->CreateQueryHeap(&qh, __uuidof(ID3D12QueryHeap), reinterpret_cast<void**>(&query_)))) query_ = nullptr;
         } catch (...) { release(); throw; }
     }
@@ -145,7 +147,7 @@ public:
     // Records the lights of `frame` that are not shadowed ray-traced lights (skip_shadowed). The colour target is bound
     // by the caller; depth must be in PIXEL_SHADER_RESOURCE state. Returns the number of lights drawn.
     uint32_t draw(ID3D12GraphicsCommandList* cmd, unsigned ctx, const SpfxFrame& frame, const SpfxView& view, D3D12_GPU_DESCRIPTOR_HANDLE depth, bool skip_shadowed, float strength) {
-        Ctx& c = ctx_[ctx & 1];
+        Ctx& c = ctx_[ctx & (kFrameContexts - 1u)];
         SpfxLightCB cb{};
         std::memcpy(cb.vproj, view.vproj, 16);
         cb.scr[0] = view.game_w; cb.scr[1] = view.game_h; cb.scr[2] = view.near_z;
@@ -172,17 +174,17 @@ public:
             cmd->DrawInstanced(6, n, 0, 0);
         }
         stamp(cmd, ctx, 1);
-        drawn_[ctx & 1] = n;
+        drawn_[ctx & (kFrameContexts - 1u)] = n;
         return n;
     }
-    void resolve(ID3D12GraphicsCommandList* cmd, unsigned ctx) { if (query_) cmd->ResolveQueryData(query_, D3D12_QUERY_TYPE_TIMESTAMP, (ctx & 1) * 2, 2, ctx_[ctx & 1].read, 0); }
-    void stamp(ID3D12GraphicsCommandList* cmd, unsigned ctx, unsigned k) { if (query_) cmd->EndQuery(query_, D3D12_QUERY_TYPE_TIMESTAMP, (ctx & 1) * 2 + k); }
+    void resolve(ID3D12GraphicsCommandList* cmd, unsigned ctx) { if (query_) cmd->ResolveQueryData(query_, D3D12_QUERY_TYPE_TIMESTAMP, (ctx & (kFrameContexts - 1u)) * 2, 2, ctx_[ctx & (kFrameContexts - 1u)].read, 0); }
+    void stamp(ID3D12GraphicsCommandList* cmd, unsigned ctx, unsigned k) { if (query_) cmd->EndQuery(query_, D3D12_QUERY_TYPE_TIMESTAMP, (ctx & (kFrameContexts - 1u)) * 2 + k); }
     double read_ms(ID3D12CommandQueue* queue, unsigned ctx) {
         UINT64 freq = 0; uint64_t* t = nullptr; D3D12_RANGE rr{0, 16};
-        if (!query_ || FAILED(queue->GetTimestampFrequency(&freq)) || !freq || FAILED(ctx_[ctx & 1].read->Map(0, &rr, reinterpret_cast<void**>(&t)))) return 0.0;
+        if (!query_ || FAILED(queue->GetTimestampFrequency(&freq)) || !freq || FAILED(ctx_[ctx & (kFrameContexts - 1u)].read->Map(0, &rr, reinterpret_cast<void**>(&t)))) return 0.0;
         const double ms = t[1] > t[0] ? double(t[1] - t[0]) * 1000.0 / double(freq) : 0.0;
         D3D12_RANGE none{0, 0};
-        ctx_[ctx & 1].read->Unmap(0, &none);
+        ctx_[ctx & (kFrameContexts - 1u)].read->Unmap(0, &none);
         return ms;
     }
 
@@ -228,7 +230,7 @@ private:
             char name[128];
             std::snprintf(name, sizeof name, "/spfx_%s_%u_%016llx.cso", entry, msaa_, static_cast<unsigned long long>(h));
             cache = cache_ + name;
-            if (FILE* f = std::fopen(cache.c_str(), "rb")) {
+            if (FILE* f = gdl::shader_cache_fopen(cache, "rb")) {
                 std::fseek(f, 0, SEEK_END);
                 const long n = std::ftell(f);
                 std::fseek(f, 0, SEEK_SET);
@@ -256,8 +258,8 @@ private:
     ID3D12RootSignature* root_ = nullptr;
     ID3D12PipelineState* pso_ = nullptr;
     ID3D12QueryHeap* query_ = nullptr;
-    Ctx ctx_[2];
-    uint32_t drawn_[2] = {};
+    Ctx ctx_[kFrameContexts];
+    uint32_t drawn_[kFrameContexts] = {};
 };
 
 } // namespace gdl::spfx

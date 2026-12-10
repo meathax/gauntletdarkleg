@@ -222,7 +222,7 @@ void FrontEnd::hide(){
     hold_black_=false;screen_=FrontEndScreen::None;confirm_=false;starting_=false;
 }
 void FrontEnd::replay_enter(){enter_at_=now_seconds();}
-void FrontEnd::skip_launch_gate(){boot_gate_=false;boot_asleep_=false;boot_lift_pending_=false;hold_black_=false;curtain_.set(0.0f);ready_=true;visible_=1;enter_at_=last_input_=now_seconds();}
+void FrontEnd::skip_launch_gate(){boot_loading_=false;boot_gate_=false;boot_asleep_=false;boot_lift_pending_=false;hold_black_=false;curtain_.set(0.0f);ready_=true;visible_=1;enter_at_=last_input_=now_seconds();}
 bool FrontEnd::launch_revealed() const {
     return screen_==FrontEndScreen::Title&&ready_&&!hold_black_&&!boot_gate_&&curtain_.value(now_seconds())<0.98f;
 }
@@ -288,8 +288,12 @@ std::vector<FrontEnd::Item> FrontEnd::items() const {
     std::vector<Item> list;
     const FrontEndScreen which=active()?screen_:leaving_;
     if(which==FrontEndScreen::Title){
-        // The single save (docs/save_game.md): Continue (the last hero played) left of New Profile.
-        if(!continue_.empty())list.push_back({FrontEndAction::Continue,"Continue",continue_});
+        // The single save (docs/save_game.md): Play (Continue: the last hero played) left of New Profile.
+        if(!continue_.empty())list.push_back({FrontEndAction::Continue,"Play",continue_});
+        // Split screen (experimental): Play with one camera and one pane per local player (runtime/splitscreen.h).
+        // Its views are drawn by the scene renderer: not offered where the build has none (Linux, macOS), where it would
+        // run the per-player cameras behind one shared picture.
+        if(!continue_.empty()&&pc_menu_host_info().gpu_pipeline)list.push_back({FrontEndAction::ContinueSplit,"Play (Splitscreen Beta)",continue_});
         list.push_back({FrontEndAction::NewGame,"New Profile",""});
         list.push_back({FrontEndAction::LoadGame,"Load Profile",""});
         list.push_back({FrontEndAction::Multiplayer,"Multiplayer",""});
@@ -302,6 +306,7 @@ std::vector<FrontEnd::Item> FrontEnd::items() const {
         list.push_back({FrontEndAction::Resume,"Resume",""});
         list.push_back({FrontEndAction::Achievements,"Achievements",""});
         list.push_back({FrontEndAction::Options,"Options",""});
+        if(split_&&!party_)list.push_back({FrontEndAction::CoopOptions,"Local Co-op",""});
         list.push_back({FrontEndAction::ExitToMenu,party_?"Leave Party":"Exit to Menu",""});
         list.push_back({FrontEndAction::Multiplayer,"Multiplayer Party",""});
     }
@@ -318,7 +323,7 @@ std::string FrontEnd::selected_label() const {
     const auto list=items();
     if(cursor_<0||cursor_>=int(list.size()))return {};
     const auto &item=list[size_t(cursor_)];
-    return item.action==FrontEndAction::Continue&&!item.detail.empty()?item.label+"  \xC2\xB7  "+item.detail:item.label;
+    return (item.action==FrontEndAction::Continue||item.action==FrontEndAction::ContinueSplit)&&!item.detail.empty()?item.label+"  \xC2\xB7  "+item.detail:item.label;
 }
 void FrontEnd::move(int direction){
     if(confirm_){
@@ -418,7 +423,7 @@ void FrontEnd::choose(FrontEndAction action,uint32_t pad,bool from_pad){
         if(from_pad)join_pad(pad);else join_keyboard(0);
         return;
     }
-    if(action==FrontEndAction::Continue||action==FrontEndAction::NewGame||action==FrontEndAction::LoadGame)
+    if(action==FrontEndAction::Continue||action==FrontEndAction::ContinueSplit||action==FrontEndAction::NewGame||action==FrontEndAction::LoadGame)
         chooser_pad_=from_pad?pad:0;
     if(action==FrontEndAction::Resume)play(UiSound::Back);
     else if(action!=FrontEndAction::None)play(UiSound::Select);
@@ -431,6 +436,17 @@ void FrontEnd::back(){
     const auto list=items();
     for(size_t i=0;i<list.size();++i)if(list[i].action==FrontEndAction::Exit&&cursor_!=int(i)){cursor_=int(i);play(UiSound::Back);}
 }
+// Y / U / click on the title's update card: the release's page in the player's browser.
+void FrontEnd::open_update_page(){
+    if(screen_!=FrontEndScreen::Title||!update_available_||confirm_||starting_||exiting_)return;
+    if(update_url_.rfind("https://github.com/",0)!=0)return; // only ever the project's own release page
+    const double now=now_seconds();
+    if(now-update_opened_at_<1.5)return;                     // one page per press, not one per double tap
+    update_open_ok_=SDL_OpenURL(update_url_.c_str());
+    update_opened_at_=now;
+    play(update_open_ok_?UiSound::Select:UiSound::Back);
+}
+
 bool FrontEnd::process_event(const SDL_Event &event){
     if(!active())return false;
     // Fading to black for Exit to Menu: the choice is made, nothing else is taken.
@@ -462,6 +478,7 @@ bool FrontEnd::process_event(const SDL_Event &event){
         else if(key==SDL_SCANCODE_DOWN||key==SDL_SCANCODE_S||((confirm_||title)&&(key==SDL_SCANCODE_RIGHT||key==SDL_SCANCODE_D)))move(1);
         else if(!event.key.repeat&&(key==SDL_SCANCODE_RETURN||key==SDL_SCANCODE_KP_ENTER||key==SDL_SCANCODE_SPACE))confirm_current(0,false);
         else if(!event.key.repeat&&(key==SDL_SCANCODE_ESCAPE||key==SDL_SCANCODE_BACKSPACE))back();
+        else if(!event.key.repeat&&event.key.key==SDLK_U)open_update_page(); // the key labelled U on any layout
         return true;
     }
     case SDL_EVENT_KEY_UP:case SDL_EVENT_TEXT_INPUT:case SDL_EVENT_TEXT_EDITING:return true;
@@ -482,6 +499,7 @@ bool FrontEnd::process_event(const SDL_Event &event){
         case SDL_GAMEPAD_BUTTON_DPAD_RIGHT:if(confirm_||title){move(1);menu_pad_=event.gbutton.which;}break;
         case SDL_GAMEPAD_BUTTON_SOUTH:confirm_current(event.gbutton.which,true);break;
         case SDL_GAMEPAD_BUTTON_EAST:back();break;
+        case SDL_GAMEPAD_BUTTON_NORTH:open_update_page();break;
         case SDL_GAMEPAD_BUTTON_START:
             // Title: Start chooses, like the arcade's start button. Pause: Start resumes.
             if(screen_==FrontEndScreen::Pause&&!confirm_){pending_=FrontEndAction::Resume;play(UiSound::Back);}
@@ -507,6 +525,7 @@ bool FrontEnd::process_event(const SDL_Event &event){
     }
     case SDL_EVENT_MOUSE_MOTION:{
         if(starting_)return true;
+        update_hot_=inside(update_rect_,event.motion.x,event.motion.y);
         const auto &rects=confirm_?confirm_rects_:rects_;
         for(size_t i=0;i<rects.size();++i)if(inside(rects[i],event.motion.x,event.motion.y)){
             if(confirm_){if(confirm_cursor_!=int(i))play(UiSound::Move);confirm_cursor_=int(i);}
@@ -519,6 +538,7 @@ bool FrontEnd::process_event(const SDL_Event &event){
         if(starting_)return true;
         if(event.button.button==SDL_BUTTON_RIGHT){back();return true;}
         if(event.button.button!=SDL_BUTTON_LEFT)return true;
+        if(inside(update_rect_,event.button.x,event.button.y)){open_update_page();return true;}
         const auto &rects=confirm_?confirm_rects_:rects_;
         for(size_t i=0;i<rects.size();++i)if(inside(rects[i],event.button.x,event.button.y)){
             if(confirm_){confirm_cursor_=int(i);choose(FrontEndAction::None);}
@@ -605,7 +625,7 @@ void FrontEnd::draw_screen(FrontEndScreen which,float ui_scale,float fade,float 
         const float list_top=y;
         const float base_h=std::round(52*s),avail_h=std::max(1.0f,f.footer.Min.y-list_top-std::round(12*s));
         const float item_h=entries.empty()?base_h:std::min(base_h,std::floor(avail_h/float(entries.size())));
-        const float item_px=std::round(33.0f*s*std::min(1.0f,item_h/std::max(1.0f,base_h))),text_x=left+std::round(40*s);
+        const float item_px=std::max(1.0f,std::round(33.0f*s*std::min(1.0f,item_h/std::max(1.0f,base_h)))),text_x=left+std::round(40*s);
         const float hero_px=ui::size::kLead;
         // The focus band is as wide as the longest choice plus room for the gem, the same on every row.
         float widest=0;
@@ -707,6 +727,7 @@ void FrontEnd::draw_screen(FrontEndScreen which,float ui_scale,float fade,float 
             const ImVec2 nb(std::round(f.safe.Max.x),std::round(foot.Min.y+(foot.GetHeight()+nh)*0.5f)),na(nb.x-nw,nb.y-nh);
             const float k=presence_alpha_;
             L::region("status",ImRect(na,nb));
+            presence_top_=na.y;
             list->AddRectFilled(na,nb,IM_COL32(10,7,8,int(200*k)),nh*0.5f);
             list->AddRect(na,nb,alpha(c.accent,0.30f*k),nh*0.5f,std::max(1.0f,s));
             const bool live=presence_live_;
@@ -838,19 +859,81 @@ void FrontEnd::draw_screen(FrontEndScreen which,float ui_scale,float fade,float 
     const float used=L::prompts(nullptr,ImVec2(),ph,foot.GetWidth(),prompts,d);
     if(!prompts.empty())L::prompts(list,ImVec2(std::round(cx-used*0.5f),foot.Min.y+std::round((foot.GetHeight()-ph)*0.5f)),ph,foot.GetWidth(),prompts,d);
     }
-    // Update note (setting update_check): a small pill in the bottom-right corner of the title,
-    // only once a newer release was found; it eases in and fades with the screen.
+    // Update note (setting update_check): a card in the bottom-right corner of the title, only once a newer
+    // release was found. It names the installed and the new version; Y on a controller, U on the keyboard or a
+    // click opens that release's page. It rises in, sits above the online pill and fades with the screen.
     if(title){
-        if(interactive)update_alpha_=std::clamp(update_alpha_+(update_available_&&!confirm?1.0f:-1.0f)*std::min(ImGui::GetIO().DeltaTime,0.1f)/0.35f,0.0f,1.0f);
+        const bool usable=update_available_&&!confirm;
+        if(interactive){
+            update_alpha_=std::clamp(update_alpha_+(usable?1.0f:-1.0f)*std::min(ImGui::GetIO().DeltaTime,0.1f)/0.35f,0.0f,1.0f);
+            update_rect_={0,0,0,0};update_lift_=0;
+            if(presence_alpha_<=0.0f)presence_top_=0;
+        }
         if(update_alpha_>0.0f){
-            static const char *kNote="Update available";
-            const float npx=ui::size::kDetail,nh=std::round(24*s),npad=std::round(12*s),margin=std::round(16*s);
-            const ImVec2 e=ui::text_size(kNote,ui::Font::Semibold,npx);
-            const ImVec2 nb(std::round(display.x-margin),std::round(display.y-margin)),na(nb.x-(e.x+npad*2),nb.y-nh);
-            const float k=update_alpha_;
-            list->AddRectFilled(na,nb,IM_COL32(12,10,16,int(170*k)),nh*0.5f);
-            list->AddRect(na,nb,alpha(c.accent,0.35f*k),nh*0.5f,std::max(1.0f,s));
-            L::text(list,"body","update",ImVec2(na.x+npad,na.y+std::round((nh-e.y)*0.5f)),kNote,ui::Font::Semibold,npx,alpha(c.text,k),e.x+1);
+            const double now=now_seconds();
+            const float k=update_alpha_,ease=1.0f-(1.0f-k)*(1.0f-k);
+            const int first=list->VtxBuffer.Size;
+            const float px=ui::size::kBody,hpx=ui::size::kDetail;
+            const float pad=std::round(14*s),bar=std::round(3*s),gap=std::round(8*s),sp=std::round(6*s),margin=std::round(16*s);
+            const float ph=std::round(22*s),dot=std::round(3.5f*s),arrow=std::round(18*s),radius=std::round(8*s);
+            const std::string have=update_current_.empty()?std::string("unknown"):update_current_;
+            const std::string want=update_version_.empty()?std::string("newer"):update_version_;
+            const float opened=float(now-update_opened_at_);
+            const bool just_opened=opened>=0.0f&&opened<3.0f;
+            const L::Device dev=L::current_device();
+            const L::Prompt go{theme::Prompt::Extra,-1,"U",nullptr,just_opened?(update_open_ok_?"Opened in your browser":"Could not open the browser"):"Open download page"};
+            const char *kHead="UPDATE AVAILABLE",*kHave="Installed",*kWant="New";
+            const ImVec2 eh=ui::text_size(kHead,ui::Font::Semibold,hpx);
+            const ImVec2 e1=ui::text_size(kHave,ui::Font::Regular,px),e2=ui::text_size(have.c_str(),ui::Font::Semibold,px);
+            const ImVec2 e3=ui::text_size(kWant,ui::Font::Regular,px),e4=ui::text_size(want.c_str(),ui::Font::Semibold,px);
+            const float row2=e1.x+sp+e2.x+gap+arrow+gap+e3.x+sp+e4.x,row3=L::prompt(nullptr,ImVec2(),ph,go,dev,9);
+            const float inner=std::max({eh.x+dot*2+gap,row2,row3}),lh=std::max(e1.y,e2.y),rule=std::max(1.0f,std::round(s));
+            const float w=pad+bar+gap+inner+pad,h=pad+eh.y+gap+lh+gap+rule+gap+ph+pad;
+            // Bottom-right corner; above the online pill while that is shown.
+            float bottom=std::round(display.y-margin);
+            if(presence_top_>0.0f)bottom=std::round(bottom+(std::min(bottom,presence_top_-gap)-bottom)*presence_alpha_);
+            const ImVec2 nb(std::round(display.x-margin),bottom),na(nb.x-w,nb.y-h);
+            const bool hot=usable&&update_hot_&&!gamepad_last_;
+            const float flash=just_opened?std::max(0.0f,1.0f-opened/0.5f):0.0f;
+            const float breath=0.5f+0.5f*float(std::sin(now*2.6));
+            L::region("update",ImRect(na,nb));
+            list->AddRectFilled(ImVec2(na.x,na.y+std::round(2*s)),ImVec2(nb.x,nb.y+std::round(3*s)),IM_COL32(0,0,0,90),radius); // soft drop shadow
+            list->AddRectFilled(na,nb,IM_COL32(14,11,18,235),radius);
+            if(hot||flash>0.0f)list->AddRectFilled(na,nb,alpha(c.accent,(hot?0.10f:0.0f)+0.28f*flash),radius);
+            list->AddRect(na,nb,alpha(c.accent,hot?0.90f:0.38f+0.22f*breath),radius,std::max(1.0f,s));
+            list->AddRectFilled(ImVec2(na.x+pad,na.y+pad),ImVec2(na.x+pad+bar,nb.y-pad),c.accent,bar*0.5f);                     // accent spine
+            const float x0=na.x+pad+bar+gap;
+            // Row 1: a breathing dot and the heading.
+            float y=na.y+pad;
+            const ImVec2 dc(x0+dot,y+eh.y*0.5f);
+            list->AddCircleFilled(dc,dot*(1.5f+1.1f*breath),alpha(c.accent,0.26f*(1.0f-breath)));
+            list->AddCircleFilled(dc,dot,c.accent);
+            L::text(list,"body","update:head",ImVec2(x0+dot*2+gap,y),kHead,ui::Font::Semibold,hpx,c.accent);
+            // Row 2: Installed v1.5 -> New v1.6.
+            y+=eh.y+gap;
+            float x=x0;
+            x+=L::text(list,"body","update:have_label",ImVec2(x,y),kHave,ui::Font::Regular,px,c.secondary).x+sp;
+            x+=L::text(list,"body","update:have",ImVec2(x,y),have,ui::Font::Semibold,px,c.text).x+gap;
+            {
+                const float ym=std::round(y+lh*0.5f),head=std::round(4*s),thick=std::max(1.5f,1.5f*s);
+                const ImU32 ac=alpha(c.secondary,0.9f);
+                list->AddLine(ImVec2(x,ym),ImVec2(x+arrow,ym),ac,thick);
+                list->AddLine(ImVec2(x+arrow-head,ym-head),ImVec2(x+arrow,ym),ac,thick);
+                list->AddLine(ImVec2(x+arrow-head,ym+head),ImVec2(x+arrow,ym),ac,thick);
+            }
+            x+=arrow+gap;
+            x+=L::text(list,"body","update:want_label",ImVec2(x,y),kWant,ui::Font::Regular,px,c.secondary).x+sp;
+            L::text(list,"body","update:want",ImVec2(x,y),want,ui::Font::Semibold,px,c.accent);
+            // Row 3, under a hairline: the shortcut.
+            y+=lh+gap;
+            list->AddRectFilled(ImVec2(x0,y),ImVec2(nb.x-pad,y+rule),alpha(c.secondary,0.22f));
+            y+=rule+gap;
+            L::prompt(list,ImVec2(x0,y),ph,go,dev,9);
+            fade_vertices(list,first,k,std::round((1.0f-ease)*10*s));
+            if(interactive){
+                if(usable)update_rect_={na.x,na.y,nb.x,nb.y};
+                update_lift_=display.y-na.y+gap;
+            }
         }
     }
     // Everything this screen drew fades together; only its panels slide (the dimming stays put).
@@ -865,6 +948,9 @@ void FrontEnd::draw(float ui_scale){
     // GDL_FRONT_END_DEMO_SLOTS=open (four open slots) or mixed (in game, joining, ready, open).
     if(!join_context_.enabled&&screen_==FrontEndScreen::Title){
         static const std::string demo=[]{const char *v=std::getenv("GDL_FRONT_END_DEMO_SLOTS");return std::string(v?v:"");}();
+        // GDL_FRONT_END_DEMO_UPDATE=v9.9: the update card with that version, for galleries (nothing is fetched).
+        static const std::string demo_update=[]{const char *v=std::getenv("GDL_FRONT_END_DEMO_UPDATE");return std::string(v?v:"");}();
+        if(!demo_update.empty()){set_update_available(true,demo_update,"https://github.com/meathax/gauntletdarkleg/releases/tag/"+demo_update,"v1.5");update_alpha_=1.0f;}
         if(demo=="open"||demo=="mixed"||demo=="keys"){
             JoinContext context;context.enabled=true;
             context.devices.assigned={9001,9002,9003,9004};
@@ -942,18 +1028,18 @@ void FrontEnd::draw(float ui_scale){
                              IM_COL32(v,v,v,int(255.0f*curtain+0.5f)));
         }else target->AddRectFilled(ImVec2(0,0),display,IM_COL32(0,0,0,int(255.0f*curtain+0.5f)));
     }
-    // "Loading..." while the picture is black for a load (ui/loading_text.h): the arcade starting or restarting,
-    // an attract fly-over loading behind the lit title, Start Game / Exit to Menu without a held picture.
+    // "Loading..." (ui/loading_text.h): only while the game boots, from the launch's first black frame until the
+    // title picture comes up. One shot per run: Exit to Menu, Start Game and fly-over changes never show it.
     {
-        const bool held=!exiting_&&!hold_black_&&gpu::picture::hold_valid(start_hold_id_);
-        float black=held?0.0f:curtain;
-        if(title&&active()){
-            black=std::max(black,std::clamp(attract_curtain().value(),0.0f,1.0f));
-            if(!ready_||hold_black_)black=1.0f;
+        if(boot_loading_){
+            const float dip=std::clamp(attract_curtain().value(),0.0f,1.0f);
+            const bool lifting=ready_&&!hold_black_&&!boot_gate_;
+            // Over once the black lifts onto a fly-over, or the choices are up over a fly-over still loading.
+            if(!(title&&active())||(lifting&&(dip<0.97f||(curtain<=0.0f&&visible_>0.5f))))boot_loading_=false;
         }
         // Clear of the title's own bottom-right notes (online pill in the footer, update pill in the corner).
-        const float lift=title&&active()?(presence_alpha_>0.0f?std::round(display.y*0.12f):update_alpha_>0.0f?std::round(34*s):0.0f):0.0f;
-        loading_text::draw(display,ui_scale,black,lift);
+        const float lift=title&&active()?(update_alpha_>0.0f&&update_lift_>0.0f?update_lift_:presence_alpha_>0.0f?std::round(display.y*0.12f):0.0f):0.0f;
+        loading_text::draw(display,ui_scale,boot_loading_,lift);
     }
     L::end();
 }

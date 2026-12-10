@@ -1804,7 +1804,8 @@ PsOut shade_pixel(VsOut i, out float3 base) {
     RELIGHT_FINAL(c, a, i, base, nrm);   // lighting mood: actor rim, unshadowed effect lights
     o.col = float4(c, a);
     // motion vector: previous minus current position, in target pixels, x right, y down
-    float2 nc = i.cur.xy / i.cur.w, np = i.prv.xy / i.prv.w;
+    // a point behind the previous camera (prv.w <= 0) has no previous screen position: zero motion, never inf / NaN into the upscaler
+    float2 nc = i.cur.xy / i.cur.w, np = i.prv.w > 1e-4 ? i.prv.xy / i.prv.w : nc;
     o.mv = (np - nc) * float2(0.5 * rt.x, -0.5 * rt.y);
     return o;
 }

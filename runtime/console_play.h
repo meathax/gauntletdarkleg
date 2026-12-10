@@ -75,6 +75,14 @@ bool free_play(const Ram &ram);
 
 // ---- Host requests (simulation thread).
 void request_save(unsigned players);      // commit these players at the next PlayerUpdate entry they qualify at
+// Simulation-thread state the hooks act on that is not in guest memory: it travels with a party's checkpoint
+// (main.cpp) so every PC resumes with the host's. set_party_state also drops requests still on their way.
+struct PartyState { uint8_t pending=0,returning=0,half_health=0; uint64_t saved_ra=0; };
+PartyState party_state();
+void set_party_state(const PartyState &state);
+// The code character whose name the next TextDraw shows (runtime.cpp; -1 none): the same kind of state.
+int code_name_pending();
+void set_code_name_pending(int k);
 bool save_busy();                         // a request is waiting or a commit is running
 uint64_t saves_completed();               // commits that returned, since start
 void set_gold_health(bool on,float gold_per_health);

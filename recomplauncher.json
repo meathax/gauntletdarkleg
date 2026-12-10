@@ -27,7 +27,6 @@
     "program": [
       "GauntletDL.exe",
       "GauntletDL.app",
-      "GauntletDL-Linux-x64.AppImage",
       "GauntletDL"
     ],
     "args": [
@@ -49,7 +48,6 @@
     "program": [
       "GauntletDL.exe",
       "GauntletDL.app",
-      "GauntletDL-Linux-x64.AppImage",
       "GauntletDL"
     ],
     "args": ["--data", "{data}"]

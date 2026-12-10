@@ -108,19 +108,54 @@
 
     std::unordered_map<uint64_t, uint32_t> character_maps;
     uint32_t char_map_srv = 0;                                        // t1 of the draw being submitted (submit())
+    // ---- class maps off the frame (the game; an offline render still classifies in place)
+    // Classifying one texture costs 10-40 ms of CPU. Done in the draw loop, the first frame after every cache flush
+    // (level intro, level start, a new creature type) stood still for it: 1.6 s of the 1.85 s the first frame of the
+    // Courtyard took (measured 2026-12-09, 4K, path tracing). A worker thread classifies; until its map is ready the
+    // draw goes without one (kCharMapBit clear: the shader's own estimate), for a few frames. Finished maps are kept
+    // across cache flushes, so only the descriptor is made again.
+    struct CharJob { uint64_t key; std::shared_ptr<const std::vector<uint8_t>> texels; uint32_t w, h; charclass::Params params; };
+    struct CharDone { uint32_t w = 0, h = 0, mode = 0; std::vector<uint8_t> map; std::shared_ptr<PreparedTexture> prepared; };
+    bool character_async = false;                                     // set once textures are adopted (live_source)
+    std::mutex character_lock; std::condition_variable character_wake;
+    std::deque<CharJob> character_jobs; bool character_stop = false; std::vector<std::thread> character_threads;   // 3 workers
+    std::unordered_map<uint64_t, CharDone> character_done;            // under character_lock until `prepared` is set by the render thread
+    std::unordered_map<uint64_t, std::shared_ptr<PreparedTexture>> character_kept;   // render thread only; survives flush_caches
+    std::unordered_set<uint64_t> character_pending;                   // render thread only
+    uint32_t character_installs = 0;                                  // this frame (reset in character_begin_frame)
+    void character_worker() {
+        for (;;) {
+            CharJob job;
+            {
+                std::unique_lock<std::mutex> hold(character_lock);
+                character_wake.wait(hold, [this] { return character_stop || !character_jobs.empty(); });
+                if (character_stop) return;
+                job = std::move(character_jobs.front()); character_jobs.pop_front();
+            }
+            CharDone done; done.w = job.w; done.h = job.h;
+            done.mode = (job.params.clamp_s ? 0x40u : 0u) | (job.params.clamp_t ? 0x80u : 0u);
+            charclass::classify(job.texels->data(), job.w, job.h, job.params, done.map);
+            std::lock_guard<std::mutex> hold(character_lock);
+            character_done.emplace(job.key, std::move(done));
+        }
+    }
+    void character_close() {
+        { std::lock_guard<std::mutex> hold(character_lock); character_stop = true; }
+        character_wake.notify_all();
+        for (std::thread& th : character_threads) if (th.joinable()) th.join();
+    }
     uint32_t character_class_map(const Tex& t, DrawCB& cb) {
         if (!t.chr_texels || t.chr_hash == 0 || !t.chr_w || !t.chr_h) return 0;
         const uint32_t prior = (cb.rtpad[0] >> kCharPriorShift) & 7u;
         const uint64_t key = t.chr_hash ^ (static_cast<uint64_t>(prior + 1) * 0x9E3779B97F4A7C15ull) ^ (t.clamp_s ? 0x1000000ull : 0ull) ^ (t.clamp_t ? 0x2000000ull : 0ull);
-        uint32_t srv;
+        uint32_t srv = 0;
         const auto it = character_maps.find(key);
         if (it != character_maps.end()) srv = it->second;
-        else {
+        else if (!character_async) {
             charclass::Params params;
             params.clamp_s = t.clamp_s; params.clamp_t = t.clamp_t; params.prior = prior;
             std::vector<uint8_t> map;
             charclass::classify(t.chr_texels->data(), t.chr_w, t.chr_h, params, map);
-            srv = 0;
             if (next_srv < kSrvTextureEnd) {
                 const uint32_t mode = (t.clamp_s ? 0x40u : 0u) | (t.clamp_t ? 0x80u : 0u);
                 const auto prepared = prepare(map.data(), t.chr_w, t.chr_h, mode, false);
@@ -128,6 +163,32 @@
                 if (m.valid) srv = m.srv;
             }
             character_maps.emplace(key, srv);
+        } else {
+            const uint32_t mode = (t.clamp_s ? 0x40u : 0u) | (t.clamp_t ? 0x80u : 0u);
+            auto kept = character_kept.find(key);
+            if (kept == character_kept.end() && character_pending.count(key) && character_installs < 12) {
+                CharDone done; bool ready = false;                    // at most 12 GPU textures made in one frame
+                {
+                    std::lock_guard<std::mutex> hold(character_lock);
+                    if (const auto d = character_done.find(key); d != character_done.end()) { done = std::move(d->second); character_done.erase(d); ready = true; }
+                }
+                if (ready) {
+                    character_pending.erase(key);
+                    if (character_kept.size() > 4096) character_kept.clear();
+                    kept = character_kept.emplace(key, prepare(done.map.data(), done.w, done.h, done.mode, false)).first;
+                    ++character_installs;
+                }
+            }
+            if (kept != character_kept.end()) {
+                if (kept->second && next_srv < kSrvTextureEnd) { const Tex m = install(*kept->second, mode); if (m.valid) srv = m.srv; }
+                character_maps.emplace(key, srv);
+            } else if (character_pending.insert(key).second) {
+                CharJob job{key, t.chr_texels, t.chr_w, t.chr_h, {}};
+                job.params.clamp_s = t.clamp_s; job.params.clamp_t = t.clamp_t; job.params.prior = prior;
+                { std::lock_guard<std::mutex> hold(character_lock); character_jobs.push_back(std::move(job)); }
+                if (character_threads.empty()) for (int k = 0; k < 3; ++k) character_threads.emplace_back([this] { character_worker(); });
+                character_wake.notify_one();
+            }
         }
         if (srv) cb.rtpad[0] |= kCharMapBit;
         return srv;
@@ -184,6 +245,7 @@
             std::fprintf(stderr, "character shading: level %d, roots %zu, objects %u: actor draws %u, other lit draws %u\n",
                          character_level, character_roots.size(), character_counts[2], character_counts[0], character_counts[1]);
         character_roots.clear();
+        character_installs = 0;
         character_counts[0] = character_counts[1] = character_counts[2] = 0;
         if (!character_level) return;
         for (unsigned p = 0; p < 4; ++p) {

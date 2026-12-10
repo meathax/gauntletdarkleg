@@ -2,6 +2,8 @@
 // and binds the save to every byte of the original disk; it is not authentication.
 #include "move_file_retry.h"
 #include "ide.h"
+#include "save_writer.h"
+#include <atomic>
 #include <algorithm>
 #include <chrono>
 #include <cstring>
@@ -156,20 +158,14 @@ uint64_t IdeController::original_disk_crc64(){
     if(report)std::fprintf(stderr,"overlay identity: full_crc=0x%016llx\n",(unsigned long long)crc);
     overlay_disk_crc_=crc;overlay_disk_crc_valid_=true;return crc;
 }
-void IdeController::save_overlay(const std::filesystem::path& path){
-    if(!attached())throw std::runtime_error("cannot save detached IDE disk");
-    if(path.empty())throw std::runtime_error("empty IDE overlay path");
-    if(overlay_.size()>MaxSavedSectors)throw std::runtime_error("IDE overlay exceeds 256 MiB save limit");
-    if(std::filesystem::exists(path)&&std::filesystem::equivalent(path,image_path_))
-        throw std::runtime_error("IDE overlay cannot replace its original disk image");
-    // Nothing was written since this same file was loaded or saved: it is current.
-    {std::error_code ec;if(!overlay_dirty()&&std::filesystem::exists(path,ec)&&std::filesystem::equivalent(path,overlay_saved_path_,ec)&&!ec)return;}
-    const uint64_t identity=original_disk_crc64();
-    std::array<uint8_t,64> header{};std::memcpy(header.data(),Magic,8);
-    put(&header[8],1,4);put(&header[12],HeaderSize,4);
-    put(&header[16],image_sectors_*512,8);put(&header[24],identity,8);
-    put(&header[32],geometry_.cylinders,4);put(&header[36],geometry_.heads,4);
-    put(&header[40],geometry_.sectors,4);put(&header[44],512,4);put(&header[48],overlay_.size(),8);
+namespace {
+// Set by a failed background write: the next save of this process writes again even when nothing changed since.
+std::atomic<bool> overlay_write_failed{false};
+std::chrono::steady_clock::time_point overlay_next_verify{};
+// The durable half of a save: the file exactly as the synchronous code always wrote it (header, sorted records, CRC-64 footer;
+// temporary file in its own folder, flush, atomic replace). Runs on the caller's thread, or on the SaveWriter thread with the
+// snapshot the simulation thread took.
+void write_overlay_file(const std::filesystem::path& path,const std::array<uint8_t,64>& header,const std::vector<uint8_t>& records){
     if(std::filesystem::exists(path)){
         std::array<uint8_t,64> previous{};std::ifstream in(path,std::ios::binary);
         exact_read(in,previous.data(),previous.size());
@@ -186,28 +182,75 @@ void IdeController::save_overlay(const std::filesystem::path& path){
     }
     if(temporary.directory.empty())throw std::runtime_error("cannot reserve temporary IDE save directory");
     temporary.file=temporary.directory/"overlay.tmp";
-    std::vector<uint32_t> sectors;sectors.reserve(overlay_.size());
-    for(const auto& record:overlay_)sectors.push_back(record.first);
-    std::sort(sectors.begin(),sectors.end());
     {
         std::ofstream out(temporary.file,std::ios::binary|std::ios::trunc);
         if(!out)throw std::runtime_error("cannot create temporary IDE save");
         exact_write(out,header.data(),header.size());uint64_t crc=crc64(0,header.data(),header.size());
-        std::array<uint8_t,516> record{};
-        for(uint32_t sector:sectors){
-            if(sector>=image_sectors_)throw std::runtime_error("out-of-range sector in IDE overlay");
-            put(record.data(),sector,4);
-            const auto& bytes=overlay_.at(sector);std::copy(bytes.begin(),bytes.end(),record.begin()+4);
-            exact_write(out,record.data(),record.size());crc=crc64(crc,record.data(),record.size());
-        }
+        exact_write(out,records.data(),records.size());crc=crc64(crc,records.data(),records.size());
         std::array<uint8_t,8> footer{};put(footer.data(),crc,8);exact_write(out,footer.data(),footer.size());
         out.flush();if(!out)throw std::runtime_error("cannot flush IDE save overlay");
         out.close();if(!out)throw std::runtime_error("cannot close IDE save overlay");
     }
     atomic_replace(temporary.file,path);
-    overlay_saved_generation_=overlay_generation_;overlay_saved_valid_=true;overlay_saved_path_=std::filesystem::absolute(path);
+}
+}
+void IdeController::save_overlay(const std::filesystem::path& path){
+    if(!attached())throw std::runtime_error("cannot save detached IDE disk");
+    if(path.empty())throw std::runtime_error("empty IDE overlay path");
+    if(overlay_.size()>MaxSavedSectors)throw std::runtime_error("IDE overlay exceeds 256 MiB save limit");
+    // A periodic save (AsyncSaveScope) only copies the bytes here; SaveWriter writes them. Any other save is synchronous and
+    // first waits for the writer, so files are never written out of order.
+    const bool background=AsyncSaveScope::active();
+    const bool retry=overlay_write_failed.load(std::memory_order_relaxed);
+    // Nothing was written since this same file was loaded or saved: it is current. Nothing dirty costs no file system
+    // call at all between the checks that the file still exists (every 30 s in the background; every call otherwise).
+    if(!overlay_dirty()&&!retry) {
+        const auto now=std::chrono::steady_clock::now();
+        if(background&&path.is_absolute()&&path==overlay_saved_path_&&now<overlay_next_verify)return;
+        std::error_code ec;
+        if(std::filesystem::exists(path,ec)&&std::filesystem::equivalent(path,overlay_saved_path_,ec)&&!ec){
+            overlay_next_verify=now+std::chrono::seconds(30);
+            return;
+        }
+    }
+    if(std::filesystem::exists(path)&&std::filesystem::equivalent(path,image_path_))
+        throw std::runtime_error("IDE overlay cannot replace its original disk image");
+    const uint64_t identity=original_disk_crc64();
+    std::array<uint8_t,64> header{};std::memcpy(header.data(),Magic,8);
+    put(&header[8],1,4);put(&header[12],HeaderSize,4);
+    put(&header[16],image_sectors_*512,8);put(&header[24],identity,8);
+    put(&header[32],geometry_.cylinders,4);put(&header[36],geometry_.heads,4);
+    put(&header[40],geometry_.sectors,4);put(&header[44],512,4);put(&header[48],overlay_.size(),8);
+    std::vector<uint32_t> sectors;sectors.reserve(overlay_.size());
+    for(const auto& record:overlay_)sectors.push_back(record.first);
+    std::sort(sectors.begin(),sectors.end());
+    std::vector<uint8_t> records(sectors.size()*RecordSize);
+    {
+        size_t at=0;
+        for(uint32_t sector:sectors){
+            if(sector>=image_sectors_)throw std::runtime_error("out-of-range sector in IDE overlay");
+            put(&records[at],sector,4);
+            const auto& bytes=overlay_.at(sector);std::copy(bytes.begin(),bytes.end(),records.begin()+ptrdiff_t(at)+4);
+            at+=RecordSize;
+        }
+    }
+    const uint64_t generation=overlay_generation_;
+    const auto absolute=std::filesystem::absolute(path);
+    if(background){
+        SaveWriter::get().submit("overlay:"+absolute.string(),[path,header,records=std::move(records)]{
+            try{write_overlay_file(path,header,records);overlay_write_failed.store(false,std::memory_order_relaxed);}
+            catch(...){overlay_write_failed.store(true,std::memory_order_relaxed);throw;}
+        });
+    }else{
+        SaveWriter::get().flush();
+        write_overlay_file(path,header,records);
+        overlay_write_failed.store(false,std::memory_order_relaxed);
+    }
+    overlay_saved_generation_=generation;overlay_saved_valid_=true;overlay_saved_path_=absolute;
+    overlay_next_verify=std::chrono::steady_clock::now()+std::chrono::seconds(30);
 }
 void IdeController::load_overlay(const std::filesystem::path& path){
+    SaveWriter::get().flush();   // a background save of this file must be on disk before it is read back
     if(!attached())throw std::runtime_error("cannot load overlay without original disk");
     if(phase_!=Phase::Idle||(bm_status_&1))throw std::runtime_error("cannot replace IDE overlay during a transfer");
     std::ifstream in(path,std::ios::binary|std::ios::ate);

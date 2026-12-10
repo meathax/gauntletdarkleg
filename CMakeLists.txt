@@ -23,8 +23,35 @@ if(GDL_PGO_PROFILE)
   if(NOT EXISTS "${GDL_PGO_PROFILE}")
     message(FATAL_ERROR "GDL_PGO_PROFILE ${GDL_PGO_PROFILE} does not exist")
   endif()
-  add_compile_options("-fprofile-use=${GDL_PGO_PROFILE}" -Wno-profile-instr-unprofiled -Wno-profile-instr-out-of-date -Wno-backend-plugin)
-  message(STATUS "GDL PGO profile: ${GDL_PGO_PROFILE}")
+  # A function whose code changed after training loses its profile ("function control flow change detected
+  # (hash mismatch)", -Wbackend-plugin). GDL_PGO_STALE_POLICY: ignore (default), warn, or error. The Linux release
+  # recipe uses error: one hot runtime function losing its profile cost ~20 % on 2026-12-09. The generated
+  # recompiler code (gdl_game) is always exempt: retrain after regenerating it (tools/pgo/build_pgo.py).
+  set(GDL_PGO_STALE_POLICY "ignore" CACHE STRING "Stale PGO profile in hand-written code: ignore, warn or error")
+  if(GDL_PGO_STALE_POLICY STREQUAL "error")
+    set(GDL_PGO_STALE_FLAG -Werror=backend-plugin)
+  elseif(GDL_PGO_STALE_POLICY STREQUAL "warn")
+    set(GDL_PGO_STALE_FLAG -Wbackend-plugin)
+  elseif(GDL_PGO_STALE_POLICY STREQUAL "ignore")
+    set(GDL_PGO_STALE_FLAG -Wno-backend-plugin)
+  else()
+    message(FATAL_ERROR "GDL_PGO_STALE_POLICY must be ignore, warn or error (got ${GDL_PGO_STALE_POLICY})")
+  endif()
+  add_compile_options("-fprofile-use=${GDL_PGO_PROFILE}" -Wno-profile-instr-unprofiled -Wno-profile-instr-out-of-date ${GDL_PGO_STALE_FLAG})
+  message(STATUS "GDL PGO profile: ${GDL_PGO_PROFILE} (stale functions: ${GDL_PGO_STALE_POLICY})")
+endif()
+# Linux x86-64 microarchitecture level for the second player binary (tools/package/build_linux_player.sh).
+# Empty = baseline x86-64. "x86-64-v3" builds the AVX2/FMA/BMI2 variant that the baseline player re-executes on
+# CPUs that support it (runtime/isa_variant.h). Floating-point contraction stays off everywhere so the variant
+# computes bit-identical results (FMA would change rounding: replays, saves and online sessions must agree).
+set(GDL_X86_64_LEVEL "" CACHE STRING "Linux x86-64 microarchitecture level (empty or x86-64-v3)")
+if(GDL_X86_64_LEVEL)
+  if(NOT GDL_X86_64_LEVEL STREQUAL "x86-64-v3")
+    message(FATAL_ERROR "GDL_X86_64_LEVEL must be empty or x86-64-v3 (got ${GDL_X86_64_LEVEL})")
+  endif()
+  add_compile_options(-march=${GDL_X86_64_LEVEL} -mtune=generic -ffp-contract=off)
+  add_compile_definitions(GDL_ISA_VARIANT_BUILD=1)
+  message(STATUS "GDL x86-64 level: ${GDL_X86_64_LEVEL}")
 endif()
 find_package(Python3 3.11 REQUIRED COMPONENTS Interpreter)
 find_package(Threads REQUIRED)
@@ -62,7 +89,7 @@ target_include_directories(gdl_analog_movement PUBLIC runtime)
 add_library(gdl_save_profile STATIC runtime/save_profile.cpp)
 target_include_directories(gdl_save_profile PUBLIC runtime)
 set_target_properties(gdl_save_profile PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON)
-add_library(gdl_runtime STATIC runtime/runtime.cpp runtime/console_play.cpp runtime/profile_play.cpp runtime/elf.cpp runtime/state_io.cpp runtime/mame_hotspots.cpp runtime/guest_interp.cpp)
+add_library(gdl_runtime STATIC runtime/runtime.cpp runtime/console_play.cpp runtime/profile_play.cpp runtime/elf.cpp runtime/state_io.cpp runtime/mame_hotspots.cpp runtime/guest_interp.cpp runtime/splitscreen.cpp)
 target_link_libraries(gdl_runtime PUBLIC gdl_analog_movement gdl_save_profile)
 set_target_properties(gdl_runtime PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON)
 target_include_directories(gdl_runtime PUBLIC runtime)
@@ -207,7 +234,8 @@ if(GDL_BUILD_GAME)
   add_library(gdl_game OBJECT ${GDL_GENERATED} "${GDL_TABLE}" runtime/fast_support.cpp)
   target_include_directories(gdl_game PRIVATE runtime "${GDL_GENERATED_DIR}")
   if(CMAKE_C_COMPILER_ID MATCHES "Clang|GNU")
-    target_compile_options(gdl_game PRIVATE -O3 -fno-strict-aliasing -fno-fast-math -ffp-contract=off -frounding-math -fexceptions -funwind-tables -Wno-unused-variable -Wno-unused-label)
+    target_compile_options(gdl_game PRIVATE -O3 -fno-strict-aliasing -fno-fast-math -ffp-contract=off -frounding-math -fexceptions -funwind-tables -Wno-unused-variable -Wno-unused-label
+      -Wno-backend-plugin)  # generated code: exempt from GDL_PGO_STALE_POLICY
   endif()
   add_executable(gdl_port runtime/main.cpp runtime/native_boot.cpp runtime/castle_refresh.cpp runtime/network_machine_state.cpp ${GDL_HARDWARE_SOURCES} $<TARGET_OBJECTS:gdl_game>)
   if(WIN32)
@@ -322,29 +350,34 @@ if(GDL_ENABLE_SDL)
         "gdl_font_gothic=${CMAKE_CURRENT_SOURCE_DIR}/third_party/fonts/grenze_gotisch/GrenzeGotisch-Bold.ttf"
         "gdl_font_title=${CMAKE_CURRENT_SOURCE_DIR}/third_party/fonts/new_rocker/NewRocker-Regular.ttf"
         "gdl_achievement_emblems=${CMAKE_CURRENT_SOURCE_DIR}/assets/achievement_emblems/menu.rgba"
+        "gdl_hud_items=${CMAKE_CURRENT_SOURCE_DIR}/assets/hud/minimal_items.rgba"
       DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tools/embed_files.py"
         "${CMAKE_CURRENT_SOURCE_DIR}/third_party/fonts/alegreya/Alegreya-Variable.ttf"
         "${CMAKE_CURRENT_SOURCE_DIR}/third_party/fonts/cinzel/Cinzel-Variable.ttf"
         "${CMAKE_CURRENT_SOURCE_DIR}/third_party/fonts/grenze_gotisch/GrenzeGotisch-Variable.ttf"
         "${CMAKE_CURRENT_SOURCE_DIR}/third_party/fonts/new_rocker/NewRocker-Regular.ttf"
         "${CMAKE_CURRENT_SOURCE_DIR}/assets/achievement_emblems/menu.rgba"
-      COMMENT "Embedding the PC menu fonts and achievement emblems"
+        "${CMAKE_CURRENT_SOURCE_DIR}/assets/hud/minimal_items.rgba"
+      COMMENT "Embedding the PC menu fonts and interface artwork"
       VERBATIM)
     add_library(gdl_pc_menu STATIC runtime/pc_menu.cpp runtime/ui/option_previews.cpp runtime/gpu/scene_preview_capture.cpp runtime/quality_detect.cpp runtime/settings_profiles.cpp runtime/front_end.cpp runtime/menu_theme.cpp runtime/fsys.cpp runtime/ui/multiplayer_screen.cpp runtime/ui/health_hint.cpp "${GDL_COMMON_UI_VENDOR}/ui.cpp" "${GDL_MENU_FONTS_CPP}")
     add_dependencies(gdl_pc_menu gdl_pc_ui_verify)
     target_include_directories(gdl_pc_menu PUBLIC runtime "${GDL_COMMON_UI_VENDOR}")
     target_link_libraries(gdl_pc_menu PUBLIC gdl_settings_transaction gdl_imgui)
     add_library(gdl_platform STATIC runtime/platform.cpp runtime/ui_sounds.cpp runtime/ui/achievements_screen.cpp runtime/ui/hall_of_heroes_screen.cpp runtime/ui/profile_screen.cpp runtime/update_check.cpp)
-    # Title update check (runtime/update_check.h): the release tag this build is made from.
+    # Title update check (runtime/update_check.h): the release this source is, read from the committed
+    # RELEASE_VERSION file (bumped in the release commit). Never `git describe`: the release tags live on the
+    # public branch, are not ancestors of this history and do not exist in a source archive, so it answered
+    # v1.2 for every build and each one announced an update. -DGDL_RELEASE_VERSION=vX.Y overrides.
     if(NOT DEFINED GDL_RELEASE_VERSION)
-      execute_process(COMMAND git describe --tags --abbrev=0 --match "v[0-9]*"
-        WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}" OUTPUT_VARIABLE GDL_GIT_RELEASE_TAG
-        OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET RESULT_VARIABLE GDL_GIT_TAG_RESULT)
-      if(NOT GDL_GIT_TAG_RESULT EQUAL 0)
-        set(GDL_GIT_RELEASE_TAG "")
-      endif()
-      set(GDL_RELEASE_VERSION "${GDL_GIT_RELEASE_TAG}") # re-read each configure; -DGDL_RELEASE_VERSION=vX.Y overrides
+      set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/RELEASE_VERSION")
+      file(STRINGS "${CMAKE_SOURCE_DIR}/RELEASE_VERSION" GDL_RELEASE_VERSION LIMIT_COUNT 1)
+      string(STRIP "${GDL_RELEASE_VERSION}" GDL_RELEASE_VERSION)
     endif()
+    if(NOT GDL_RELEASE_VERSION MATCHES "^v[0-9]+([.][0-9]+)+$")
+      message(FATAL_ERROR "RELEASE_VERSION must hold one line such as v1.5 (got '${GDL_RELEASE_VERSION}')")
+    endif()
+    message(STATUS "Release version: ${GDL_RELEASE_VERSION}")
     set_source_files_properties(runtime/update_check.cpp PROPERTIES COMPILE_DEFINITIONS "GDL_RELEASE_VERSION=\"${GDL_RELEASE_VERSION}\"")
     if(WIN32)
       target_link_libraries(gdl_platform PRIVATE winhttp)
@@ -400,6 +433,10 @@ if(GDL_BUILD_TESTS)
   add_test(NAME sha256_fast COMMAND gdl_sha256_tests)
   add_test(NAME sha256_portable COMMAND gdl_sha256_tests)
   set_tests_properties(sha256_portable PROPERTIES ENVIRONMENT "GDL_SHA256_PORTABLE=1")
+  # Boot checkpoint files (runtime/castle_boot_cache.h): damaged, cut, empty and earlier-layout files read as absent.
+  add_executable(gdl_castle_boot_cache_tests tests/castle_boot_cache_tests.cpp)
+  target_include_directories(gdl_castle_boot_cache_tests PRIVATE runtime)
+  add_test(NAME castle_boot_cache COMMAND gdl_castle_boot_cache_tests)
   if(TARGET gdl_import)
     # Audit N4: a non-ASCII profile / data folder in the environment must resolve exactly (wide getenv on Windows).
     add_executable(gdl_user_data_path_tests tests/user_data_path_tests.cpp runtime/fsys.cpp)
@@ -585,7 +622,23 @@ if(GDL_BUILD_TESTS)
   target_include_directories(gdl_boss_fx_tests PRIVATE runtime/scene_render)
   target_compile_features(gdl_boss_fx_tests PRIVATE cxx_std_20)
   add_test(NAME boss_fx COMMAND gdl_boss_fx_tests ${CMAKE_SOURCE_DIR}/assets/fx/tune)
+  # Final output limiter: nothing may leave the port above -1 dBFS true peak.
+  add_executable(gdl_audio_final_limiter_tests tests/audio_final_limiter_tests.cpp runtime/dcs_stems.cpp)
+  target_link_libraries(gdl_audio_final_limiter_tests PRIVATE gdl_audio_output)
+  if(EXISTS ${CMAKE_SOURCE_DIR}/build/rtgi-evidence/live-gameplay/audio.gdlpcm)
+    add_test(NAME audio_final_limiter COMMAND gdl_audio_final_limiter_tests
+      ${CMAKE_SOURCE_DIR}/build/rtgi-evidence/live-gameplay/audio.gdlpcm)
+  else()
+    add_test(NAME audio_final_limiter COMMAND gdl_audio_final_limiter_tests)
+  endif()
+  set_tests_properties(audio_final_limiter PROPERTIES TIMEOUT 600)
   if(TARGET SDL3::SDL3-static)
+    # Every sound source through the one master bus (SDL dummy audio driver, no device).
+    add_executable(gdl_audio_master_bus_tests tests/audio_master_bus_tests.cpp)
+    target_include_directories(gdl_audio_master_bus_tests PRIVATE runtime)
+    target_link_libraries(gdl_audio_master_bus_tests PRIVATE SDL3::SDL3-static)
+    add_test(NAME audio_master_bus COMMAND gdl_audio_master_bus_tests)
+    set_tests_properties(audio_master_bus PROPERTIES TIMEOUT 120)
     # Offline render/measurement of the host audio path (docs/AUDIO_ENHANCEMENTS.md).
     add_executable(gdl_audio_render tools/audio/gdl_audio_render.cpp)
     target_link_libraries(gdl_audio_render PRIVATE gdl_audio_output SDL3::SDL3-static)
@@ -804,6 +857,9 @@ if(GDL_BUILD_TESTS)
   target_link_libraries(gdl_settings_tests PRIVATE gdl_settings)
   add_test(NAME pc_settings COMMAND gdl_settings_tests)
   add_executable(gdl_update_check_tests tests/update_check_tests.cpp runtime/update_check.cpp)
+  if(DEFINED GDL_RELEASE_VERSION)
+    target_compile_definitions(gdl_update_check_tests PRIVATE "GDL_RELEASE_VERSION=\"${GDL_RELEASE_VERSION}\"")
+  endif()
   target_include_directories(gdl_update_check_tests PRIVATE runtime)
   if(WIN32)
     target_link_libraries(gdl_update_check_tests PRIVATE winhttp)

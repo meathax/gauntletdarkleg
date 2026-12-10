@@ -148,6 +148,8 @@ const FsysHeader& FsysDisk::header(uint32_t inode) const {
 void FsysDisk::index_tree(uint32_t inode, const std::string& path,
     std::unordered_set<uint32_t>& ancestors) {
     const auto& h = header(inode);
+    // A crafted directory DAG (shared subdirectories) can expand exponentially; a valid volume is far smaller.
+    if (entries_.size() >= (size_t(1) << 20)) throw FsysError("directory tree has too many entries");
     if (path_indices_.find(path) != path_indices_.end()) throw FsysError("duplicate path " + path);
     path_indices_.emplace(path, entries_.size());
     entries_.push_back({path, inode, h.size, h.kind == directory_kind, h.generation});

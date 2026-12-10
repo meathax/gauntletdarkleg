@@ -1,0 +1,178 @@
+#pragma once
+// The one place where every host sound meets before the audio device (see audio_master_limiter.h).
+//
+// SDL sums the streams of a device itself and hard-clamps the sum at full scale, and each of our layers (the arcade DCS
+// stream, the HD sound engine, the title theme, the menu sounds) is limited on its own, so their sum could clip. The bus
+// owns ONE logical SDL device and does the mixing itself, in float without any clamp, inside the device's post-mix
+// callback (the SDL audio thread): it pulls every registered stream (SDL converts each to the device format: rate, channels,
+// the per-stream gain and frequency ratio all still apply), adds them, and runs the sum through the MasterLimiter. Streams are
+// plain SDL_AudioStreams that are NOT bound to a device (SDL_GetAudioStreamData is called on them here), so their owners
+// keep using SDL_PutAudioStreamData / SDL_ClearAudioStream / SDL_SetAudioStreamGain exactly as before.
+//
+// Pause: streams added as `pausable` (the game's DCS stream and the HD engine) are skipped while paused, which freezes
+// their queues like SDL_PauseAudioStreamDevice did; the others (menu sounds, title theme) keep playing.
+// A stream must be remove()d before it is destroyed; close() drops them all (call it before destroying streams at exit).
+#include "audio_master_limiter.h"
+#include <SDL3/SDL.h>
+#include <algorithm>
+#include <atomic>
+#include <mutex>
+#include <vector>
+
+namespace gdl {
+
+class MasterBus {
+public:
+    static MasterBus &get() { static MasterBus bus; return bus; }
+
+    // Opens (or switches to) the playback device `wanted` (SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK or a physical id).
+    // Idempotent for the device already open. Returns the logical device id, 0 on failure. Any thread.
+    SDL_AudioDeviceID open(SDL_AudioDeviceID wanted) {
+        std::lock_guard<std::mutex> og(open_m_);
+        return open_locked(wanted);
+    }
+    // The device already open, else the system default (menu sounds that may come before the game's audio).
+    SDL_AudioDeviceID open_current() {
+        std::lock_guard<std::mutex> og(open_m_);
+        if (const SDL_AudioDeviceID d = dev_.load()) return d;
+        return open_locked(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK);
+    }
+    SDL_AudioDeviceID device() const { return dev_.load(); }
+    // The format streams must convert to (float, the device's channels and rate); false before a device is open.
+    bool mix_spec(SDL_AudioSpec &out) const {
+        std::lock_guard<std::mutex> lk(m_);
+        if (!dev_.load() || mix_.freq <= 0) return false;
+        out = mix_;
+        return true;
+    }
+    // The device's native sample format (S16, F32, ...), channels and rate.
+    bool native_spec(SDL_AudioSpec &out) const {
+        std::lock_guard<std::mutex> lk(m_);
+        if (!dev_.load() || native_.freq <= 0) return false;
+        out = native_;
+        return true;
+    }
+    void add(SDL_AudioStream *stream, bool pausable, bool active = true) {
+        if (!stream) return;
+        std::lock_guard<std::mutex> lk(m_);
+        for (auto &s : src_) if (s.stream == stream) { s.pausable = pausable; s.active = active; return; }
+        if (mix_.freq > 0) SDL_SetAudioStreamFormat(stream, nullptr, &mix_);
+        src_.push_back({stream, pausable, active});
+    }
+    // Waits for a running mix block to finish, so the stream may be destroyed afterwards.
+    void remove(SDL_AudioStream *stream) {
+        std::lock_guard<std::mutex> lk(m_);
+        for (size_t i = 0; i < src_.size(); ++i)
+            if (src_[i].stream == stream) { src_.erase(src_.begin() + std::ptrdiff_t(i)); return; }
+    }
+    void set_active(SDL_AudioStream *stream, bool active) {
+        std::lock_guard<std::mutex> lk(m_);
+        for (auto &s : src_) if (s.stream == stream) s.active = active;
+    }
+    // Optional observer of the final, limited bus output (what the device receives), called on the SDL audio thread
+    // with the bus mutex held (it must not call back into the bus). Unset = one relaxed atomic load per block.
+    using Tap = void (*)(void *user, const float *interleaved, size_t frames, int channels, int freq);
+    void set_tap(Tap fn, void *user) {
+        std::lock_guard<std::mutex> lk(m_);
+        tap_user_ = user;
+        tap_.store(fn, std::memory_order_release);
+    }
+    void set_paused(bool paused) { paused_.store(paused, std::memory_order_release); }
+    // Drops every stream and closes the device (before the streams are destroyed at exit).
+    void close() {
+        std::lock_guard<std::mutex> og(open_m_);
+        const SDL_AudioDeviceID d = dev_.exchange(0);
+        wanted_ = 0;
+        if (d && (SDL_WasInit(SDL_INIT_AUDIO) & SDL_INIT_AUDIO)) SDL_CloseAudioDevice(d);
+        std::lock_guard<std::mutex> lk(m_);
+        src_.clear();
+        mix_ = SDL_AudioSpec{};
+        native_ = SDL_AudioSpec{};
+        cfg_channels_ = cfg_freq_ = 0;
+    }
+    MasterLimiter::Stats limiter_stats() const { std::lock_guard<std::mutex> lk(m_); return limiter_.stats(); }
+    // Look-ahead delay the limiter adds to everything, in milliseconds.
+    double latency_ms() const {
+        std::lock_guard<std::mutex> lk(m_);
+        return mix_.freq > 0 ? 1000.0 * double(limiter_.latency_frames()) / double(mix_.freq) : 0.0;
+    }
+
+private:
+    MasterBus() = default;
+    SDL_AudioDeviceID open_locked(SDL_AudioDeviceID wanted) {
+        if (dev_.load() && wanted_ == wanted) return dev_.load();
+        if (const SDL_AudioDeviceID old = dev_.exchange(0)) SDL_CloseAudioDevice(old);   // joins its thread: m_ is not held
+        wanted_ = 0;
+        const SDL_AudioDeviceID d = SDL_OpenAudioDevice(wanted, nullptr);
+        if (!d) return 0;
+        SDL_AudioSpec native{};
+        int frames = 0;
+        if (!SDL_GetAudioDeviceFormat(d, &native, &frames) || native.freq <= 0 || native.channels <= 0) {
+            native.format = SDL_AUDIO_F32; native.channels = 2; native.freq = 48000;   // corrected by the first block
+        }
+        {
+            std::lock_guard<std::mutex> lk(m_);
+            native_ = native;
+            cfg_channels_ = cfg_freq_ = 0;   // the next block reconfigures (and clears) the limiter
+            mix_ = native;
+            mix_.format = SDL_AUDIO_F32;
+            for (auto &s : src_) SDL_SetAudioStreamFormat(s.stream, nullptr, &mix_);
+        }
+        SDL_SetAudioPostmixCallback(d, &MasterBus::postmix, this);
+        wanted_ = wanted;
+        dev_.store(d);
+        return d;
+    }
+    struct Source { SDL_AudioStream *stream; bool pausable, active; };
+
+    static void SDLCALL postmix(void *userdata, const SDL_AudioSpec *spec, float *buffer, int buflen) {
+        auto &b = *static_cast<MasterBus *>(userdata);
+        const int channels = spec->channels > 0 ? spec->channels : 2;
+        const size_t samples = size_t(buflen > 0 ? buflen : 0) / sizeof(float);
+        const size_t frames = samples / size_t(channels);
+        if (!frames) return;
+        std::lock_guard<std::mutex> lk(b.m_);
+        if (channels != b.cfg_channels_ || spec->freq != b.cfg_freq_) {   // first block, or the device changed format
+            b.cfg_channels_ = channels;
+            b.cfg_freq_ = spec->freq;
+            b.mix_ = *spec;
+            b.mix_.format = SDL_AUDIO_F32;
+            b.limiter_.configure(unsigned(channels), double(spec->freq));
+            for (auto &s : b.src_) SDL_SetAudioStreamFormat(s.stream, nullptr, &b.mix_);
+        }
+        if (b.scratch_.size() < samples) b.scratch_.resize(samples);
+        const bool paused = b.paused_.load(std::memory_order_acquire);
+        float *tmp = b.scratch_.data();
+        for (auto &s : b.src_) {
+            if (!s.active || (s.pausable && paused)) continue;
+            const int got = SDL_GetAudioStreamData(s.stream, tmp, int(samples * sizeof(float)));
+            if (got <= 0) continue;
+            const size_t n = size_t(got) / sizeof(float);
+            if (n < samples) {   // the stream ran dry inside this block: end its signal with a short fade instead of a step (click)
+                const size_t got_frames = n / size_t(channels), fade = std::min<size_t>(got_frames, size_t(spec->freq / 500));   // 2 ms
+                for (size_t f = 0; f < fade; ++f) {
+                    const float k = 1.0f - float(f + 1) / float(fade + 1);
+                    for (int c = 0; c < channels; ++c) tmp[(got_frames - fade + f) * size_t(channels) + size_t(c)] *= k;
+                }
+            }
+            for (size_t i = 0; i < n; ++i) buffer[i] += tmp[i];
+        }
+        b.limiter_.process(buffer, frames);
+        if (const Tap tap = b.tap_.load(std::memory_order_acquire)) tap(b.tap_user_, buffer, frames, channels, spec->freq);
+    }
+
+    mutable std::mutex m_;      // sources, formats, limiter (held by the audio thread for one block)
+    std::mutex open_m_;         // device open/close (never held together with m_ while waiting on the device thread)
+    std::atomic<SDL_AudioDeviceID> dev_{0};
+    SDL_AudioDeviceID wanted_ = 0;
+    SDL_AudioSpec native_{}, mix_{};
+    int cfg_channels_ = 0, cfg_freq_ = 0;   // what the limiter is configured for (audio thread, under m_)
+    std::vector<Source> src_;
+    std::vector<float> scratch_;
+    std::atomic<bool> paused_{false};
+    std::atomic<Tap> tap_{nullptr};
+    void *tap_user_ = nullptr;
+    MasterLimiter limiter_;
+};
+
+}  // namespace gdl

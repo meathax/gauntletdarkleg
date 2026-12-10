@@ -214,6 +214,9 @@ float4 unpack_zn(uint p) {
                   (p & 0x8000u) != 0u ? 2.0 : 1.0);
 }
 float lum(float3 c) { return dot(c, float3(0.2126, 0.7152, 0.0722)); }
+// non-finite signals (a NaN / inf from one bad ray or a corrupt history texel) are dropped to 0 so they never enter an accumulation
+float3 fin3(float3 v) { return all(isfinite(v)) ? v : float3(0.0, 0.0, 0.0); }
+float4 fin4(float4 v) { return all(isfinite(v)) ? v : float4(0.0, 0.0, 0.0, 0.0); }
 #ifdef GDL_RELIGHT
 // lighting mood: the baked level remapped as the scene shader does it (scene_relight.h relight_level / relight_lm)
 bool rl_on() { return rl0.w > 0.5; }
@@ -1528,7 +1531,7 @@ void CSTemporal(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
     for (uint e = tid; e < 100u; e += 64u) {
         const int2 q = clamp(grp_origin + int2(int(e % 10u) - 1, int(e / 10u) - 1), win_min, win_max - 1);
         tm_sa[e] = raw_sa.Load(int3(q, 0)).xy;
-        if (dl_on) tm_dl[e] = raw_dl.Load(int3(q, 0)).rgb;
+        if (dl_on) tm_dl[e] = fin3(raw_dl.Load(int3(q, 0)).rgb);
     }
     const int2 ph = int2(phase_offset());
     const int2 grp_even = grp_origin & ~1;
@@ -1541,8 +1544,8 @@ void CSTemporal(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
             if (zq.w >= 0.5 && zq.w < 1.5) {
                 const float4 sq = raw_gi.Load(int3(q, 0));
                 if (abs(sq.w - 1.0) <= 0.25) {
-                    g_rgb = sq.rgb;
-                    e_rgb = raw_ge.Load(int3(q, 0)).rgb;
+                    g_rgb = fin3(sq.rgb);
+                    e_rgb = fin3(raw_ge.Load(int3(q, 0)).rgb);
                     z_val = float4(oct_decode(zq.yz), zq.x);
                 }
             }
@@ -1569,7 +1572,7 @@ void CSTemporal(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
     const bool read_own_gi = gi_on && (is_refl || !gather_gi || is_phase);
     float4 own = read_own_gi ? raw_gi.Load(int3(px, 0)) : float4(0, 0, 0, 0);
     bool has_gi = own.w > 0.5;
-    float3 gi = own.rgb, ge = (read_own_gi && has_gi && !is_refl && own.w < 1.5) ? raw_ge.Load(int3(px, 0)).rgb : float3(0, 0, 0);
+    float3 gi = fin3(own.rgb), ge = (read_own_gi && has_gi && !is_refl && own.w < 1.5) ? fin3(raw_ge.Load(int3(px, 0)).rgb) : float3(0, 0, 0);
     if (!has_gi && gather_gi) {
         const int2 base = (px & ~1) + ph;
         const int2 blk = ((px & ~1) - grp_even) >> 1;
@@ -1618,10 +1621,10 @@ void CSTemporal(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
             float nd = dot(oct_decode(pz.yz), n);
             if (nd < 0.8) continue;
             acc_sa += unpack_sa(h_sa.Load(int3(q, 0))) * w;
-            if (dl_on) acc_dl += h_dl.Load(int3(q, 0)) * w;
+            if (dl_on) acc_dl += fin4(h_dl.Load(int3(q, 0))) * w;
             if (gi_on) {
-                float4 hg = h_gi.Load(int3(q, 0));
-                if (hg.w > 0.0) { acc_gi += hg * w; acc_ge += h_ge.Load(int3(q, 0)) * w; wsum_gi += w; }
+                float4 hg = fin4(h_gi.Load(int3(q, 0)));
+                if (hg.w > 0.0) { acc_gi += hg * w; acc_ge += fin4(h_ge.Load(int3(q, 0))) * w; wsum_gi += w; }
             }   // a history without any bounce sample yet is skipped
             wsum += w;
         }
@@ -2514,8 +2517,9 @@ void CSCacheUpdate(uint3 id : SV_DispatchThreadID) {
             }
         }
     }
-    acc_l *= inv_nrays; acc_g *= inv_nrays;
-    const float3 old_l = asfloat(cache.Load3(base + 32)), old_g = asfloat(cache.Load3(base + 48));
+    // a non-finite sample or stored value would stay in the cell for ever (the cache is only cleared on a cut): dropped to 0
+    acc_l = fin3(acc_l * inv_nrays); acc_g = fin3(acc_g * inv_nrays);
+    const float3 old_l = fin3(asfloat(cache.Load3(base + 32))), old_g = fin3(asfloat(cache.Load3(base + 48)));
     float3 new_l = acc_l, new_g = acc_g;
     if (count > 0u) {
         // firefly guard: a single ray may not lift the mean by more than a bounded factor
@@ -2665,7 +2669,7 @@ void CSTemporalRefl(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint 
     if (inside) {
         zraw = zn.Load(int3(px, 0));
         zc = unpack_zn(zraw);
-        if (zc.w >= 0.5) own = raw_r.Load(int3(px, 0));
+        if (zc.w >= 0.5) own = fin4(raw_r.Load(int3(px, 0)));
     }
     const bool active = inside && zc.w >= 0.5 && !(own.a < -0.5 && own.a > -1.5);
     if (gi == 0u) tr_refl_any = 0u;
@@ -2677,7 +2681,7 @@ void CSTemporalRefl(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint 
         return;
     }
     // Load 10x10 tile (8x8 interior + 1px clamped border) once into LDS instead of 9-17 global fetches per pixel
-    tr_refl_raw[(gtid.y + 1) * 10 + (gtid.x + 1)] = inside ? raw_r.Load(int3(px, 0)) : float4(0, 0, 0, -1.0);
+    tr_refl_raw[(gtid.y + 1) * 10 + (gtid.x + 1)] = inside ? fin4(raw_r.Load(int3(px, 0))) : float4(0, 0, 0, -1.0);
     tr_refl_zn[(gtid.y + 1) * 10 + (gtid.x + 1)] = zraw;
     if (gi < 36u) {
         uint bx, by;
@@ -2685,7 +2689,7 @@ void CSTemporalRefl(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint 
         else if (gi < 20u) { bx = gi - 10u; by = 9u; }
         else { const uint s = gi - 20u; bx = (s & 1u) != 0u ? 9u : 0u; by = 1u + (s >> 1u); }
         const int2 q = clamp(base_px + int2(bx, by) - 1, win_min, win_max - 1);
-        tr_refl_raw[by * 10u + bx] = raw_r.Load(int3(q, 0));
+        tr_refl_raw[by * 10u + bx] = fin4(raw_r.Load(int3(q, 0)));
         tr_refl_zn[by * 10u + bx] = zn.Load(int3(q, 0));
     }
     GroupMemoryBarrierWithGroupSync();
@@ -2752,7 +2756,7 @@ void CSTemporalRefl(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint 
             if (pz.w < 0.5) continue;
             if (abs(pz.x - zc.x) * inv_z > 0.06) continue;
             if (dot(oct_decode(pz.yz), n0) < 0.85) continue;
-            const float4 hr = prev_r.Load(int3(q, 0));
+            const float4 hr = fin4(prev_r.Load(int3(q, 0)));
             if (hr.a <= 0.0) continue;
             acc += hr * bw[k];
             wsum += bw[k];

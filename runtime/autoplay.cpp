@@ -8,6 +8,7 @@
 //   "char_steps"     character-select cursor steps for player 1 (player n uses char_steps+n-1)
 //   "coin_health"    buy health (coin, coin, start) when a player's health is below this (default 400; 0 = never)
 //   "continues"      how many continue countdowns each player answers with credits (default 1000000)
+//   "join_after"     players 2..4 join one after another, player n+1 no earlier than n*join_after board seconds
 //   "cell"           navigation cell size in world units (default 1.0)
 //   "idle_exit"      1 = stand still on the exit until everybody is there (default 1)
 //   "goal"           "exit" (default) | "explore" (visit every item before the exit)
@@ -119,7 +120,7 @@ class Bot final : public gdl::ReplayBot {
     uint32_t last_frame=~0u,last_state=~0u,frames=0,state_frames=0;
     uint64_t cycle=0;
     std::string mode="play",goal="exit";
-    unsigned players=1;int realm=-1,char_steps=0;float coin_health=400,cell=1.0f;long continues=1000000;
+    unsigned players=1;int realm=-1,char_steps=0;float coin_health=400,cell=1.0f;long continues=1000000;double join_after=0;
     uint32_t rng=1;
 
     struct Step {uint32_t buttons;int frames;};
@@ -492,8 +493,12 @@ class Bot final : public gdl::ReplayBot {
         return true;
     }
     // Joystick direction that moves the player along world direction (dx,dz).
+    int steer_player=-1;   // player being steered (split-screen camera choice)
     int stick_for(float dx,float dz) const {
-        const uint32_t cam=G_CAMERAS+CAMERA_STRIDE*(r32(G_CUR_CAMERA)%6);
+        uint32_t cam=G_CAMERAS+CAMERA_STRIDE*(r32(G_CUR_CAMERA)%6);
+        // Split-screen runs (runtime/splitscreen.h): each player steers by their own published camera.
+        if(steer_player>=0&&r32(0x8000E000u)==0x314C5053u&&r32(0x8021CC18u)-r32(0x8000E014u)<=2u&&(r32(0x8000E008u)>>steer_player&1u))   // fresh (not a boss fight)
+            cam=0x8000E040u+0x140u*uint32_t(steer_player);
         const float yaw=rf(cam+0x80);
         const float fx=-std::sin(yaw),fz=-std::cos(yaw);     // screen "up" on the ground
         const float rx=fz,rz=-fx;                              // screen "right" (the world is left-handed seen from above)
@@ -712,6 +717,7 @@ class Bot final : public gdl::ReplayBot {
             // Join: at the title, or beside players already in a game.
             if(assist&&finished)return 0;      // the planned game is over: watch the attract loop
             if(tassist&&ta_start_at>0&&seconds()<ta_start_at)return 0;
+            if(join_after>0&&index>0&&seconds()<join_after*double(index))return 0;   // late joins: player n+1 after n*join_after s
             if(state_frames>60&&p.state_frames>30&&(attract||gs==GS_PLAY||gs==GS_SELECT)){coin_and_start(p);p.queue.push_back({0,60});}
             return 0;
         case PS_PLAY:
@@ -779,6 +785,7 @@ class Bot final : public gdl::ReplayBot {
         if(tassist)test_assist(state);
         for(unsigned i=0;i<4;++i)if(drive[i]) {
             Player &p=pl[i];
+            steer_player=int(i);
             p.held=decide(p,i,state);
         }
         if(log&&frames%150==0) {
@@ -808,14 +815,14 @@ public:
             record<<"GDL_INPUT_REPLAY_V1\n# Recorded by the auto-player (GDL_AUTOPLAY_RECORD, script "<<path<<").\n"
                   <<"# Each row is a pad change at the exact input-read cycle; replaying it reproduces the run.\n"<<std::flush;
         }
-        if(const char *p=std::getenv("GDL_AUTOPLAY_DUMP")){dump_dir=p;std::filesystem::create_directories(dump_dir);}
+        if(const char *p=std::getenv("GDL_AUTOPLAY_DUMP")){dump_dir=p;std::error_code ec;std::filesystem::create_directories(dump_dir,ec);}
         if(const char *p=std::getenv("GDL_AUTOPLAY_DUMP_AT")){std::stringstream s(p);std::string t;while(std::getline(s,t,','))dump_at.push_back(std::strtod(t.c_str(),nullptr));}
         if(script.count("mode"))mode=script["mode"];
         if(script.count("goal"))goal=script["goal"];
         players=unsigned(std::clamp(num("players",1),0.0,4.0));
         realm=int(num("realm",-1));char_steps=int(num("char_steps",0));
-        coin_health=float(num("coin_health",400));continues=long(num("continues",1000000));
-        cell=float(std::clamp(num("cell",1.0),0.25,8.0));rng=uint32_t(num("seed",1));
+        coin_health=float(num("coin_health",400));continues=long(num("continues",1000000));join_after=num("join_after",0);
+        cell=float(std::clamp(num("cell",1.0),0.25,8.0));rng=uint32_t(int64_t(std::clamp(num("seed",1),-4e9,4e9)));
         for(unsigned p=0;p<4;++p)drive[p]=p<players;
         assist=num("diagnostic_assist_writes_guest_ram",0)!=0&&mode=="play";
         {

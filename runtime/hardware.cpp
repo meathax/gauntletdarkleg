@@ -76,6 +76,7 @@ bool dispatching_dcs_completion=false;
 bool pending_dcs_completion=false;
 bool pumping_dcs_submission=false;
 std::unique_ptr<gdl::graphics::VoodooDevice> voodoo;
+bool party_video=false;   // gdl_hardware_set_party_video
 unsigned host_render_workers=0,host_anisotropy=1;
 bool voodoo_pci_irq=false;
 void (*frame_callback)(const uint32_t*,uint32_t,uint32_t,uint64_t,uint64_t,uint64_t,void*)=nullptr;
@@ -374,6 +375,7 @@ void connect_voodoo(){
     };
     voodoo=std::make_unique<gdl::graphics::VoodooDevice>(std::move(callbacks));
     voodoo->raster().set_render_options(host_render_workers,host_anisotropy);
+    if(party_video)voodoo->set_party_statistics(true);
 }
 bool dcs_result(bool ok){
     if(!ok){error_detail=dcs?std::string(dcs->last_error()):"DCS2 is not attached";error=error_detail.c_str();}
@@ -1203,6 +1205,15 @@ bool gdl_hardware_save_disk_overlay(const char* path){
     if(!path||!*path)return reject("empty IDE overlay path");
     try{ide->save_overlay(std::filesystem::u8path(path));error="";return true;}
     catch(const std::exception& e){error_detail=e.what();error=error_detail.c_str();return false;}
+}
+// Raster work still queued when the game stops runs here, before the process's static objects go: the device is one
+// of them, and its queued spans read tables that are destroyed before it (an access violation at exit).
+void gdl_hardware_finish_video(void){if(voodoo){try{voodoo->raster().flush();}catch(...){}}}
+// Online party on or off (simulation thread): see VoodooDevice::set_party_statistics.
+void gdl_hardware_set_party_video(int on){
+    if(party_video==(on!=0))return;
+    party_video=on!=0;
+    if(voodoo)voodoo->set_party_statistics(party_video);
 }
 void gdl_hardware_detach_disk(void){
     HardwareAccess access;access.checked();

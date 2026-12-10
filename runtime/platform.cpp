@@ -1,3 +1,6 @@
+#if defined(__SSE__)||defined(_M_X64)
+#include <xmmintrin.h>
+#endif
 #include "import/texture_cache.h"
 #include "import/movie_pack.h"
 #include "movie_playback.h"
@@ -16,8 +19,10 @@
 #include "ui/achievements_screen.h"
 #include "ui/hall_of_heroes_screen.h"
 #include "ui/health_hint.h"
+#include "ui/split_hud.h"
 #include "ui/achievement_toasts.h"
 #include "ui_sounds.h"
+#include "audio_master_bus.h"
 #include "combat_audio.h"
 #include "attract_director.h"
 #include "platform.h"
@@ -359,7 +364,11 @@ struct Platform::Impl {
     } journey_transition;
     PcSettings stock_mine;
     static inline bool native_grid_view=false;   // read by apply_presentation_stages
-    static PcSettings stock_visuals(const PcSettings &mine) { PcSettings s=mine;apply_arcade_original(s);return s; }
+    // Split-screen co-op (runtime/splitscreen.h, Platform::set_split_mode): the panes are drawn by the scene renderer, so
+    // it stays on whatever the settings say (not saved) and F9's stock view is unavailable.
+    static inline std::atomic<bool> split_off_request{false};   // Platform::request_split_off, applied in draw_ui
+    static inline std::atomic<bool> split_mode{[]{const char *e=std::getenv("GDL_SPLITSCREEN");return e&&*e&&*e!='0';}()};
+    static PcSettings stock_visuals(const PcSettings &mine) { PcSettings s=mine;apply_arcade_original(s);s.fast_loading=false;return s; }
     void toggle_stock_view() {
         const bool on=!stock_view;
         const PcSettings target=on?stock_visuals(settings):stock_mine;
@@ -387,7 +396,7 @@ struct Platform::Impl {
     bool settings_only=false;
     std::atomic<uint32_t> game_status{0};
     std::atomic<int> health_price{-1};std::array<std::atomic<int>,4> player_gold{};
-    std::array<std::atomic<int>,4> player_health{};std::atomic<unsigned> level_players{0};   // the Buy health hint (ui/health_hint.h)
+    std::array<std::atomic<int>,4> player_health{};std::atomic<unsigned> level_players{0},card_players{0};   // the Buy health hint (ui/health_hint.h)
     std::atomic<uint32_t> refusal_serial{0};std::atomic<int> refusal_player{-1},refusal_price{0},refusal_gold{0};uint32_t refusal_seen=0;
     // A (South) held since it gave the arcade START: its normal action stays
     // off until it is released, so a join press never becomes a Fight press.
@@ -600,6 +609,13 @@ struct Platform::Impl {
     }
     // Buy health hint (ui/health_hint.h): per player, what buys for them (their controller's face style, or the
     // keyboard keys of players 1 and 2) and whether they are in a level with the gold for it.
+    // What the Buy health binding (action 9) of player p's controls is: the bound controller button when p plays on a
+    // controller, else the bound key (empty when nothing is bound).
+    std::string hint_binding(int p,health_hint::Device device) {
+        const size_t c=multiplayer&&multiplayer->active()?0u:cfg_route[size_t(p)];
+        const bool pad=device==health_hint::Device::Xbox||device==health_hint::Device::PlayStation||device==health_hint::Device::Nintendo;
+        return pad?settings.gamepad_bindings[c][9]:settings.keys[c][9];
+    }
     health_hint::Device hint_device(int p) {
         if(auto *d=device(assigned[size_t(p)]);d&&d->pad) {
             int style=prompt_style_override();
@@ -613,9 +629,9 @@ struct Platform::Impl {
         }
         return cfg_route[size_t(p)]==0?health_hint::Device::KeyboardP1:cfg_route[size_t(p)]==1?health_hint::Device::KeyboardP2:health_hint::Device::None;
     }
-    void draw_health_hint(const ImGuiViewport *vp) {
+    void draw_health_hint(const ImGuiViewport *vp,const std::array<ImVec2,4> *anchors=nullptr,unsigned anchor_mask=0) {
         std::array<health_hint::Seat,4> seats{};
-        const unsigned level=level_players.load(std::memory_order_relaxed);
+        const unsigned level=level_players.load(std::memory_order_relaxed),cards=card_players.load(std::memory_order_relaxed);
         const bool online=multiplayer&&multiplayer->active();
         for(int p=0;p<4;++p) {
             auto &s=seats[size_t(p)];
@@ -624,6 +640,15 @@ struct Platform::Impl {
             s.health=player_health[size_t(p)].load(std::memory_order_relaxed);
             s.gold=player_gold[size_t(p)].load(std::memory_order_relaxed);
             s.device=hint_device(online?0:p);   // online this PC plays with player 1's controls
+            s.card=((cards>>p)&1u)!=0;
+            s.binding=hint_binding(online?0:p,s.device);
+            if(s.binding.empty()&&s.device!=health_hint::Device::None&&s.device!=health_hint::Device::KeyboardP1&&s.device!=health_hint::Device::KeyboardP2) {
+                // a controller with no Buy health button: the player's key, if one is bound
+                const size_t c=online?0u:cfg_route[size_t(p)];
+                if(!settings.keys[c][9].empty()){s.binding=settings.keys[c][9];s.device=c==0?health_hint::Device::KeyboardP1:health_hint::Device::KeyboardP2;}
+            }
+            if(s.device==health_hint::Device::None&&!s.binding.empty())s.device=health_hint::Device::KeyboardP1;   // players 3/4 on keys
+            if(s.binding.empty())s.device=health_hint::Device::None;   // nothing buys for them: no prompt
         }
         if(const uint32_t serial=refusal_serial.load(std::memory_order_acquire);serial!=refusal_seen) {
             refusal_seen=serial;
@@ -631,11 +656,24 @@ struct Platform::Impl {
             health_hint::refused(online?(who==int(multiplayer->local_player())?who:-1):who,refusal_price.load(std::memory_order_relaxed),refusal_gold.load(std::memory_order_relaxed),SDL_GetTicks());
         }
         health_hint::draw(ImGui::GetForegroundDrawList(),vp->WorkPos,vp->WorkSize,settings.ui_scale,settings.aspect_mode=="original"||settings.widescreen,
-                          health_hint::mode_of(settings.health_hint.c_str()),health_price.load(std::memory_order_relaxed),seats,SDL_GetTicks());
+                          health_hint::mode_of(settings.health_hint.c_str()),health_price.load(std::memory_order_relaxed),seats,SDL_GetTicks(),anchors,anchor_mask);
     }
     void draw_multiplayer_toasts() {
+        gdl::scene_render::split::g_layout_mode.store(std::max(0,gdl::scene_render::split::layout_mode_of(settings.splitscreen_2p_layout.c_str())),std::memory_order_relaxed);
+        gdl::scene_render::split::g_hud_scale.store(gdl::scene_render::split::hud_scale_of(settings.splitscreen_hud_size.c_str()),std::memory_order_relaxed);
+        gdl::scene_render::split::g_minimal_hud.store(settings.minimal_hud,std::memory_order_relaxed);
         // The Buy health pill over each player's HUD plate (ui/health_hint.h).
-        if(!(menu&&menu->is_open())&&!front.active()&&!screen) draw_health_hint(ImGui::GetMainViewport());
+        if(!(menu&&menu->is_open())&&!front.active()&&!screen) {
+            // split screen: each player's HUD strip in their pane (ui/split_hud.h); the arcade's plates are not drawn then.
+            // The Minimal HUD (standard game) keeps the Buy health hint, over each strip's HEALTH.
+            if(split_hud::wanted()) {
+                const auto *vp=ImGui::GetMainViewport();
+                std::array<ImVec2,4> anchors{};
+                const unsigned anchored=split_hud::draw(ImGui::GetForegroundDrawList(),vp->WorkPos,vp->WorkSize,SDL_GetTicks(),&anchors);
+                if(anchored)draw_health_hint(vp,&anchors,anchored);
+            }
+            else draw_health_hint(ImGui::GetMainViewport());
+        }
         {
             const auto* vp=ImGui::GetMainViewport();
             achievement_toasts::draw(ImGui::GetForegroundDrawList(),vp->WorkPos,vp->WorkSize,settings.ui_scale,achievement_queue,SDL_GetTicks());
@@ -759,6 +797,7 @@ struct Platform::Impl {
         front.set_health_detail(price<0?"":price==0?"P"+std::to_string(seat+1)+" - free":
             "P"+std::to_string(seat+1)+" - "+std::to_string(price)+" gold (you have "+std::to_string(gold)+")");
         front.set_party(multiplayer&&(multiplayer->active()||multiplayer->launched())?(multiplayer->snapshot().hosting?2:1):0);
+        front.set_split(split_mode.load(std::memory_order_relaxed));
         front.show_pause(seat,(status&Platform::StatusValid)&&((status>>(4+seat))&1u));
         release_latch=true;
         std::cout<<"Front end: pause menu opened by player "<<seat+1<<std::endl;
@@ -768,6 +807,7 @@ struct Platform::Impl {
         switch(action) {
         case FrontEndAction::None:break;
         case FrontEndAction::Options:std::cout<<"Front end: options"<<std::endl;open_menu();break;
+        case FrontEndAction::CoopOptions:std::cout<<"Front end: local co-op options"<<std::endl;open_menu(true);break;
         case FrontEndAction::Multiplayer:
             // From the title the controller that chose it plays this PC's seat (only pad slot 0 is sent to a party).
             if(front.screen()!=FrontEndScreen::Pause&&!(multiplayer&&multiplayer->active()))if(const uint32_t pad=front.chooser_pad())swap_assignment(assigned,0,pad);
@@ -784,7 +824,7 @@ struct Platform::Impl {
         case FrontEndAction::Resume:front.hide();release_latch=true;std::cout<<"Front end: resume"<<std::endl;break;
         case FrontEndAction::Exit:std::cout<<"Front end: exit"<<std::endl;quit=true;break;
         case FrontEndAction::StartGame:take_title_claims();front_action=action;break;
-        case FrontEndAction::Continue:case FrontEndAction::NewGame:case FrontEndAction::LoadGame:
+        case FrontEndAction::Continue:case FrontEndAction::ContinueSplit:case FrontEndAction::NewGame:case FrontEndAction::LoadGame:
             // The controller that chose it plays player 1 (an automatic one moves there for this session).
             if(const uint32_t pad=front.chooser_pad())swap_assignment(assigned,0,pad);
             front_action=action;break;
@@ -840,7 +880,7 @@ struct Platform::Impl {
         const char *managed=std::getenv("RECOMPLAUNCHER");
         const bool wanted=settings.update_check&&online_presence_enabled()&&!(managed&&*managed);
         if(wanted&&front.screen()==FrontEndScreen::Title)update_checker.start();
-        front.set_update_available(wanted&&update_checker.available());
+        front.set_update_available(wanted&&update_checker.available(),update_checker.latest(),update_checker.url(),build_release_version());
     }
     // Title Quick Join: the lobby opens and joins the best open public game at once (also after naming a hero).
     bool quick_join_pending=false;
@@ -935,7 +975,7 @@ struct Platform::Impl {
     AudioEnhancer enhancer;std::vector<float> enhanced;std::vector<uint32_t> enhance_record;
     SDL_AudioFormat device_format=SDL_AUDIO_UNKNOWN;
     float applied_gain=-1.0f;
-    std::atomic<bool> audio_paused{false};bool audio_unavailable_warned=false;
+    std::atomic<bool> audio_paused{false};bool audio_unavailable_warned=false;bool audio_overflow_warned=false;
     // Host sound engine (sound_engine.h): its own 48 kHz float stream on the game's device, pulled by SDL.
     SDL_AudioStream *engine_audio=nullptr;
     // Title theme: its own device stream (UI thread opens it; SDL's audio thread pulls the loop).
@@ -1038,11 +1078,11 @@ struct Platform::Impl {
         theme_fade=want?std::min(1.0f,theme_fade+dt/0.35f):std::max(0.0f,theme_fade-dt/fade_out_s);
         if(theme_fade<=0.0f) {
             // Silent: stop pulling; the next title starts the theme from its beginning.
-            if(theme_audio&&theme_running){SDL_PauseAudioStreamDevice(theme_audio);SDL_ClearAudioStream(theme_audio);theme_running=false;theme_pos.store(0);}
+            if(theme_audio&&theme_running){gdl::MasterBus::get().set_active(theme_audio,false);SDL_ClearAudioStream(theme_audio);theme_running=false;theme_pos.store(0);}
             return;
         }
         if(theme_audio&&theme_audio_generation!=audio_device_generation.load()) {
-            SDL_DestroyAudioStream(theme_audio);theme_audio=nullptr;theme_running=false;theme_applied=-1;
+            gdl::MasterBus::get().remove(theme_audio);SDL_DestroyAudioStream(theme_audio);theme_audio=nullptr;theme_running=false;theme_applied=-1;
         }
         if(!theme_audio) {
             SDL_AudioDeviceID chosen=SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK;
@@ -1058,9 +1098,16 @@ struct Platform::Impl {
                 }
             }
             SDL_AudioSpec spec{};spec.format=SDL_AUDIO_S16;spec.channels=2;spec.freq=int(theme_rate);
-            theme_audio=SDL_OpenAudioDeviceStream(chosen,&spec,&Impl::theme_pull,this);
-            if(!theme_audio&&chosen!=SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK)theme_audio=SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK,&spec,&Impl::theme_pull,this);
+            // The title theme is one source of the master bus (audio_master_bus.h): the bus sums every sound and limits the sum.
+            auto &bus=gdl::MasterBus::get();
+            SDL_AudioDeviceID dev=bus.device();   // the game's audio opened it (and picks it again on a device change)
+            if(!dev)dev=bus.open(chosen);
+            if(!dev&&chosen!=SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK)dev=bus.open(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK);
+            SDL_AudioSpec dst{};
+            if(dev&&bus.mix_spec(dst))theme_audio=SDL_CreateAudioStream(&spec,&dst);
             if(!theme_audio){std::cerr<<"Title theme: no audio stream ("<<SDL_GetError()<<")\n";theme.clear();return;}
+            SDL_SetAudioStreamGetCallback(theme_audio,&Impl::theme_pull,this);
+            bus.add(theme_audio,false,false);   // not paused with the game; inactive until the theme starts
             theme_applied=-1;
         }
         // Keep the title theme clearly audible (~-20 dBFS RMS) even if the player lowers Loudness boost to 0 dB,
@@ -1071,7 +1118,7 @@ struct Platform::Impl {
         const float menu=std::clamp(settings.menu_music_volume,0.0f,100.0f)/100.0f;   // Menu music volume (default 80 %)
         const float gain=level*desired_gain.load(std::memory_order_relaxed)*t*menu;
         if(std::abs(gain-theme_applied)>1e-4f){SDL_SetAudioStreamGain(theme_audio,gain);theme_applied=gain;}
-        if(!theme_running){SDL_ResumeAudioStreamDevice(theme_audio);theme_running=true;}
+        if(!theme_running){gdl::MasterBus::get().set_active(theme_audio,true);theme_running=true;}
     }
     SDL_AudioDeviceID engine_device=SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK;
     float engine_applied_gain=-1.0f;
@@ -1095,23 +1142,27 @@ struct Platform::Impl {
         for(const char *rel:{"hd_sound/sound_design.gdlsnd","../../hd_sound/sound_design.gdlsnd","../hd_sound/sound_design.gdlsnd",
                              "../../tools/audio/maps/sound_design.map","../tools/audio/maps/sound_design.map"}) {
             const std::string p=b+rel;
-            if(FILE *f=std::fopen(p.c_str(),"rb")){std::fclose(f);return p;}
+            {SDL_PathInfo info{};if(SDL_GetPathInfo(p.c_str(),&info)&&info.type==SDL_PATHTYPE_FILE)return p;}   // SDL takes UTF-8; fopen would read it as the ANSI code page and miss a non-ASCII install folder
         }
         return {};
     }
     void sync_engine_audio(SDL_AudioDeviceID device,double queue_ms) {
         gdl::sound_engine_set_start_delay(queue_ms/1000.0);
         if(!gdl::sound_engine_active()) {
-            if(engine_audio){SDL_DestroyAudioStream(engine_audio);engine_audio=nullptr;}
+            if(engine_audio){gdl::MasterBus::get().remove(engine_audio);SDL_DestroyAudioStream(engine_audio);engine_audio=nullptr;}
             return;
         }
         if(!engine_audio) {
             SDL_AudioSpec spec{};spec.format=SDL_AUDIO_F32;spec.channels=2;spec.freq=int(gdl::SoundEngine::kRate);
-            engine_audio=SDL_OpenAudioDeviceStream(device,&spec,&Impl::engine_pull,this);
-            if(!engine_audio&&device!=SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK)engine_audio=SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK,&spec,&Impl::engine_pull,this);
+            (void)device;   // the engine plays on the master bus' device with everything else
+            auto &bus=gdl::MasterBus::get();
+            SDL_AudioSpec dst{};
+            if(!bus.mix_spec(dst))return;
+            engine_audio=SDL_CreateAudioStream(&spec,&dst);
             if(!engine_audio)return;
+            SDL_SetAudioStreamGetCallback(engine_audio,&Impl::engine_pull,this);
             engine_applied_gain=-1.0f;
-            if(!audio_paused)SDL_ResumeAudioStreamDevice(engine_audio);
+            bus.add(engine_audio,true);   // paused with the game (the bus skips it while audio_paused)
         }
         const float gain=game_gain();
         if(gain!=engine_applied_gain){SDL_SetAudioStreamGain(engine_audio,gain);engine_applied_gain=gain;}
@@ -1136,8 +1187,8 @@ struct Platform::Impl {
     std::mutex audio_feed_mutex,audio_error_mutex;std::string audio_error;
     std::atomic<int> dev_rate{0},dev_channels{0},dev_format{int(SDL_AUDIO_UNKNOWN)};
     void stop_audio_feeder() {
-        if(!audio_feeder.joinable())return;
-        audio_feeder_stop.store(true,std::memory_order_release);audio_feeder.join();
+        if(audio_feeder.joinable()){audio_feeder_stop.store(true,std::memory_order_release);audio_feeder.join();}
+        gdl::MasterBus::get().close();   // streams are destroyed after this: the audio thread no longer pulls them
     }
 
     ~Impl() {
@@ -1267,9 +1318,13 @@ struct Platform::Impl {
         v.emplace_back("GDL_CRT_PRESET",s.crt_preset_path);
         v.emplace_back("GDL_CRT_SOURCE",s.crt_source);
         v.emplace_back("GDL_HUD_STYLE",s.hud_style);
+        gdl::scene_render::split::g_layout_mode.store(std::max(0,gdl::scene_render::split::layout_mode_of(s.splitscreen_2p_layout.c_str())),std::memory_order_relaxed);   // split_layout.h
+        gdl::scene_render::split::g_hud_scale.store(gdl::scene_render::split::hud_scale_of(s.splitscreen_hud_size.c_str()),std::memory_order_relaxed);
+        gdl::scene_render::split::g_minimal_hud.store(s.minimal_hud,std::memory_order_relaxed);
+        gdl::scene_render::split::g_hud_opacity.store(std::clamp(float(s.hud_opacity)/100.0f,0.4f,1.0f),std::memory_order_relaxed);   // the strips of ui/split_hud.h
         v.emplace_back("GDL_HUD_SCALE",s.hud_scale);
         v.emplace_back("GDL_HUD_FILTER",s.hud_filter);
-        v.emplace_back("GDL_SCENE_SOURCE",s.scene_source?"1":"0");
+        v.emplace_back("GDL_SCENE_SOURCE",(s.scene_source||split_mode.load())?"1":"0");
         v.emplace_back("GDL_SCENE_ANISO",std::to_string(s.anisotropy));
         v.emplace_back("GDL_RENDER_SCALE",s.internal_scale?std::to_string(s.internal_scale):std::string("match"));
         v.emplace_back("GDL_SCENE_INTERNAL",s.internal_scale?std::to_string(s.internal_scale):std::string("match"));
@@ -1291,7 +1346,7 @@ struct Platform::Impl {
         v.emplace_back("GDL_SCENE_ASPECT",aspect);
         v.emplace_back("GDL_SCENE_CULL_MARGIN",s.widescreen?"1.15":"1.0");
         v.emplace_back("GDL_WIDE_ACTIVATION",(s.widescreen&&s.wide_gameplay)?"1":"0");
-        v.emplace_back("GDL_NATIVE_GRID",native_grid_view?"1":"0");   // F9 stock view
+        v.emplace_back("GDL_NATIVE_GRID",(native_grid_view&&!split_mode.load())?"1":"0");   // F9 stock view
         // Every option the scene renderer or a presenter stage re-reads on Apply comes from the one list in settings.cpp
         // (explicit values, so that an Apply can also turn an option off); it carries GDL_SCENE_RT .. GDL_SCENE_GORE and
         // GDL_MOTION_BLUR (a step of the upscale stage, read by stage_glue.cpp from the same list).
@@ -1306,6 +1361,8 @@ struct Platform::Impl {
         if(gpu::apply_presentation_settings)gpu::apply_presentation_settings(v);
         if(gpu::scene_source_apply)gpu::scene_source_apply(v);
     }
+#else
+    static void apply_presentation_stages(const PcSettings &) {}   // no GPU presentation stages off Windows
 #endif
     static gpu::PresentOptions present_options(const PcSettings &s) {
         gpu::PresentOptions o;
@@ -1463,7 +1520,7 @@ struct Platform::Impl {
         const bool jt_enabled=!stock_view&&!(menu&&menu->is_open())&&!front.active()&&!front.transition_active()&&!screen&&!movies->active();
         gdl::gpu::picture::hold_supported.store(true,std::memory_order_relaxed);   // this is the presenter's overlay path
         journey_transition.update(now_s,guest_state,jt_enabled);
-        const bool wanted=(menu&&menu->is_open())||front.active()||front.transition_active()||journey_transition.active()||loading_text::visible()||settings.show_performance||(!focused&&!input_without_focus)||screen||!multiplayer_toasts.empty()||!achievement_queue.empty()||health_hint::wanted(SDL_GetTicks())||hero_overlay::select_wanted()||quality_plaque_active()||movies->active();
+        const bool wanted=(menu&&menu->is_open())||front.active()||front.transition_active()||journey_transition.active()||loading_text::visible()||settings.show_performance||(!focused&&!input_without_focus)||screen||!multiplayer_toasts.empty()||!achievement_queue.empty()||health_hint::wanted(SDL_GetTicks())||split_hud::wanted()||hero_overlay::select_wanted()||quality_plaque_active()||movies->active();
         if(!wanted) {
             if(overlay_shown){presenter->set_overlay(nullptr);overlay_shown=false;}
             return;
@@ -1471,7 +1528,14 @@ struct Platform::Impl {
         if(!force&&overlay_shown&&now-ui_tick_time<std::chrono::microseconds(16600))return;   // 60 Hz is enough for the menu
         ui_tick_time=now;
         presentation_stats.presentations=presenter->statistics().presents;
-        if(draw_ui(false)){presenter->set_overlay(snapshot_overlay());overlay_shown=true;}
+        if(draw_ui(false)) {
+            auto frame=snapshot_overlay();
+            // only in-game HUD drawing (Minimal HUD strips, Buy health hint, toasts): the presenter hands it to a frame
+            // generator as its UI layer instead of suspending generation as a menu does
+            if(frame)frame->hud_only=!(menu&&menu->is_open())&&!front.active()&&!front.transition_active()&&!journey_transition.active()&&
+                !loading_text::visible()&&(focused||input_without_focus)&&!screen&&!hero_overlay::select_wanted()&&!quality_plaque_active()&&!movies->active();
+            presenter->set_overlay(std::move(frame));overlay_shown=true;
+        }
     }
     void apply_window(const PcSettings &next) {
         if(SDL_GetWindowFlags(window)&SDL_WINDOW_FULLSCREEN)check(SDL_SetWindowFullscreen(window,false),"leave fullscreen");
@@ -1632,7 +1696,7 @@ struct Platform::Impl {
         }),nav_releases.end());
         return nav_releases.empty();
     }
-    void open_menu() {
+    void open_menu(bool coop=false) {
         ImGui::SetCurrentContext(imgui);
         if(stock_view)toggle_stock_view();   // the menu shows and saves the player's own settings
         auto &io=ImGui::GetIO();io.ClearEventsQueue();io.ClearInputKeys();io.ClearInputMouse();
@@ -1657,7 +1721,8 @@ struct Platform::Impl {
         for(int k=0;k<count;++k)if(keyboard[k])keyboard_releases.push_back(static_cast<SDL_Scancode>(k));
         nav_release_latch=!nav_releases.empty();
         menu->set_close_label(front.active()?"Back":settings_only?"Close":"Resume game");
-        menu->open();release_latch=true;
+        if(coop)menu->open_coop();else menu->open();
+        release_latch=true;
         menu_opened_at=std::chrono::steady_clock::now();
     }
     void reset_metrics(){
@@ -1746,7 +1811,7 @@ struct Platform::Impl {
         keyboard_releases.erase(std::remove_if(keyboard_releases.begin(),keyboard_releases.end(),[&](SDL_Scancode key){return int(key)>=keycount||!keyboard[key];}),keyboard_releases.end());
         operator_held=0;
         if(!(menu&&menu->is_open())&&!front.active())for(unsigned n=0;n<OperatorSwitchCount;++n) {
-            if(operator_names[n]!=settings.operator_keys[n]||operator_codes[n]==SDL_SCANCODE_UNKNOWN) {
+            if(operator_names[n]!=settings.operator_keys[n]) {   // an unresolved name stays unresolved: looked up once per change, not per frame
                 operator_names[n]=settings.operator_keys[n];
                 operator_codes[n]=operator_names[n].empty()?SDL_SCANCODE_UNKNOWN:SDL_GetScancodeFromName(operator_names[n].c_str());
             }
@@ -1796,6 +1861,7 @@ struct Platform::Impl {
         draw_quality_plaque();
     }
     bool draw_ui(bool sdl_renderer) {
+        if(split_off_request.exchange(false)&&split_mode.exchange(false)&&presenter)apply_presentation_stages(settings);
         ImGui::SetCurrentContext(imgui);
         bool drawn=false;
         const bool movie=movies->active();
@@ -1829,7 +1895,7 @@ struct Platform::Impl {
             front.set_game_ready((game_status.load(std::memory_order_relaxed)&Platform::StatusAttractReady)!=0);
             front.draw(settings.ui_scale);
             ImGui::Render();drawn=true;
-        }else if(jt_alpha>0.002f||loading_text::visible()||settings.show_performance||(!focused&&!input_without_focus)||!multiplayer_toasts.empty()||!achievement_queue.empty()||health_hint::wanted(SDL_GetTicks())||hero_overlay::select_wanted()||quality_plaque_active()){
+        }else if(jt_alpha>0.002f||loading_text::visible()||settings.show_performance||(!focused&&!input_without_focus)||!multiplayer_toasts.empty()||!achievement_queue.empty()||health_hint::wanted(SDL_GetTicks())||split_hud::wanted()||hero_overlay::select_wanted()||quality_plaque_active()){
             const auto now=std::chrono::steady_clock::now();
             const double dt=std::chrono::duration<double>(now-metrics_time).count();
             if(dt>=.5){
@@ -1860,8 +1926,8 @@ struct Platform::Impl {
                     }else ImGui::GetForegroundDrawList()->AddRectFilled(ImVec2(0,0),display,IM_COL32(0,0,0,a));
                 }
             }
-            // "Loading..." over the black dip into a level (ui/loading_text.h); it fades out as the level appears.
-            loading_text::draw(ImGui::GetIO().DisplaySize,settings.ui_scale,journey_transition.held()?0.0f:jt_alpha);
+            // The boot's "Loading..." (ui/loading_text.h) finishing its fade-out if the title left early; never shown here.
+            loading_text::draw(ImGui::GetIO().DisplaySize,settings.ui_scale,false);
             if(settings.show_performance) {
                 ImGui::SetNextWindowPos(ImVec2(12,12));ImGui::SetNextWindowBgAlpha(.78f);
                 if(ImGui::Begin("Performance##gdl-overlay",nullptr,ImGuiWindowFlags_NoDecoration|ImGuiWindowFlags_AlwaysAutoResize|ImGuiWindowFlags_NoSavedSettings|ImGuiWindowFlags_NoInputs)){
@@ -2003,6 +2069,14 @@ Platform::Platform(const PcSettings &settings,SaveSettings save,bool settings_on
             if(create.hwnd&&gpu::install_presenter_stages) {
                 try{gpu::install_presenter_stages();}
                 catch(const std::exception &e){std::fprintf(stderr,"Presenter stages unavailable (%s)\n",e.what());}
+            }
+#endif
+#ifdef _WIN32
+            // GDL_HEADLESS_PRESENTER=1 (diagnostic, --headless): the SDL offscreen window has no native handle, so give
+            // the presenter a never-shown native window; GDL_PRESENT_CAPTURE then saves the real picture with the overlay.
+            if(!create.hwnd&&std::getenv("GDL_HEADLESS_PRESENTER")) {
+                create.hwnd=CreateWindowExW(WS_EX_NOACTIVATE|WS_EX_TOOLWINDOW,L"STATIC",L"GDL headless presenter",WS_POPUP,
+                                            -32000,-32000,int(create.width),int(create.height),nullptr,nullptr,GetModuleHandleW(nullptr),nullptr);
             }
 #endif
             if(create.hwnd)impl->presenter=api->create(create,&error);
@@ -2207,7 +2281,7 @@ bool Platform::pump() {
             SDL_SetWindowTitle(impl->window,impl->focused?"Gauntlet Dark Legacy":"Gauntlet Dark Legacy - click this window to play (controls are off while it is not focused)");
         // [stock view] F9: the player's settings <-> the stock arcade picture (toggle_stock_view).
         if(event.type==SDL_EVENT_KEY_DOWN&&!event.key.repeat&&event.key.scancode==SDL_SCANCODE_F9&&!impl->settings_only&&
-           !impl->menu->capturing()&&!impl->menu->is_open()&&!impl->screen) {
+           !impl->menu->capturing()&&!impl->menu->is_open()&&!impl->screen&&!Impl::split_mode.load()) {
             impl->toggle_stock_view();
             continue;
         }
@@ -2279,6 +2353,35 @@ bool Platform::pump() {
     impl->front.update_join(impl->title_joining,impl->game_status.load(std::memory_order_relaxed));
     impl->service_online_presence();
     impl->service_update_check();
+    {   // Headless party test (tools/net/party_test.py): GDL_PARTY_TEST=host:N hosts a LAN room and starts the game
+        // with N players in it; GDL_PARTY_TEST=join:ADDRESS joins the room at ADDRESS. GDL_PARTY_TEST_PORT: own port.
+        static const char *spec=std::getenv("GDL_PARTY_TEST");
+        static int stage=0;static Uint64 next=0,since=0;
+        if(spec&&*spec&&stage<3&&SDL_GetTicks()>=next&&(impl->game_status.load(std::memory_order_relaxed)&StatusValid)) {
+            next=SDL_GetTicks()+500;
+            impl->ensure_multiplayer();
+            auto &m=*impl->multiplayer;
+            const std::string text=spec;const bool host=text.rfind("host:",0)==0;
+            if(stage==0) {
+                if(const char *port=std::getenv("GDL_PARTY_TEST_PORT");port&&*port)m.set_lan_port(std::uint16_t(std::atoi(port)));
+                m.set_player_name(host?"TestHost":"TestGuest");
+                const bool ok=host?m.host_lan():m.join_endpoint(text.size()>5?text.substr(5):std::string());
+                std::cout<<"Party test: "<<(host?"hosting":"joining")<<(ok?" started":" failed")<<" - "<<m.snapshot().status<<std::endl;
+                if(ok){stage=1;since=SDL_GetTicks();}
+            } else if(stage==1) {
+                const auto state=m.snapshot();
+                const size_t wanted=host?size_t(std::max(1,std::atoi(text.c_str()+5))):0;
+                if(host&&state.members.size()>=wanted&&SDL_GetTicks()-since>=2000) {
+                    std::cout<<"Party test: launching with "<<state.members.size()<<" players - "<<(m.launch()?"ok":"refused")<<std::endl;
+                    stage=3;
+                } else if(!host&&!state.room_id.empty()) {
+                    std::cout<<"Party test: in room "<<state.room_id<<std::endl;stage=3;
+                } else if(!host&&SDL_GetTicks()-since>=8000) {
+                    std::cout<<"Party test: join got no answer ("<<state.status<<"), trying again"<<std::endl;stage=0;
+                }
+            }
+        }
+    }
     if(impl->multiplayer) {
         impl->multiplayer->pump(SDL_GetTicks());
         const bool launched=impl->multiplayer->launched();
@@ -2431,6 +2534,12 @@ void Platform::audio_feeder_main() {
     // Keep audio feeding above normal/background texture & shader workers so transitions never starve playback.
     SetThreadPriority(GetCurrentThread(),THREAD_PRIORITY_HIGHEST);
 #endif
+#if defined(__SSE__)||defined(_M_X64)
+    // Flush denormals to zero on THIS thread only: idle reverb/filter tails otherwise run on the slow denormal path. This thread
+    // plays host sound; the arcade-exact PCM capture (audio_output.cpp) takes int16 samples on the simulation thread and never
+    // passes through here, and the simulation thread's MXCSR (guest floating point) is untouched.
+    _mm_setcsr(_mm_getcsr()|0x8040u);   // FTZ (bit 15) | DAZ (bit 6)
+#endif
     auto &I=*impl;std::vector<float> block;uint32_t header[4];
     for(;;) {
         if(I.audio_ring->available()>=4) {
@@ -2475,8 +2584,9 @@ void Platform::feed_audio(const float *stereo,size_t frames,unsigned source_rate
        !std::isfinite(frequency_ratio)||frequency_ratio<0.01f||frequency_ratio>100.0f)throw std::runtime_error("invalid audio buffer/rate");
     SDL_AudioSpec spec{};spec.format=SDL_AUDIO_F32;spec.channels=int(channels);spec.freq=int(source_rate);
     if(impl->audio&&impl->opened_audio_generation!=impl->audio_device_generation.load()) {
+        gdl::MasterBus::get().remove(impl->audio);
         SDL_DestroyAudioStream(impl->audio);impl->audio=nullptr;impl->dev_rate.store(0);impl->next_audio_open_attempt={};
-        if(impl->engine_audio){SDL_DestroyAudioStream(impl->engine_audio);impl->engine_audio=nullptr;}
+        if(impl->engine_audio){gdl::MasterBus::get().remove(impl->engine_audio);SDL_DestroyAudioStream(impl->engine_audio);impl->engine_audio=nullptr;}
     }
     if(!impl->audio) {
         const auto now=std::chrono::steady_clock::now();
@@ -2494,9 +2604,14 @@ void Platform::feed_audio(const float *stereo,size_t frames,unsigned source_rate
                 std::cout<<"Audio output: "<<(chosen==SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK?"system default (\""+impl->desired_audio_device+"\" is not connected)":impl->desired_audio_device)<<std::endl;
             }
         }
-        impl->audio=SDL_OpenAudioDeviceStream(chosen,&spec,nullptr,nullptr);
-        impl->engine_device=impl->audio?chosen:SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK;
-        if(!impl->audio&&chosen!=SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK)impl->audio=SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK,&spec,nullptr,nullptr);
+        // Every host sound plays through the master bus (audio_master_bus.h): one device, the sum of all streams, one final limiter.
+        auto &bus=gdl::MasterBus::get();
+        SDL_AudioDeviceID dev=bus.open(chosen);
+        if(!dev&&chosen!=SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK)dev=bus.open(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK);
+        impl->engine_device=dev?dev:SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK;
+        SDL_AudioSpec mix_dst{};
+        if(dev&&bus.mix_spec(mix_dst))impl->audio=SDL_CreateAudioStream(&spec,&mix_dst);
+        if(impl->audio)bus.add(impl->audio,true);
         if(!impl->audio) {
             if(!impl->audio_unavailable_warned) {
                 std::cerr<<"Host audio playback unavailable: "<<SDL_GetError()
@@ -2508,8 +2623,8 @@ void Platform::feed_audio(const float *stereo,size_t frames,unsigned source_rate
         impl->source_rate=source_rate;impl->source_channels=channels;impl->applied_gain=-1.0f;impl->applied_ratio=-1.0f;impl->audio_trim=1.0f;
         impl->audio_stats.device_opened=true;
         SDL_AudioSpec device{};
-        if(SDL_GetAudioStreamFormat(impl->audio,nullptr,&device)){impl->audio_stats.device_rate=device.freq;impl->audio_stats.device_channels=device.channels;impl->device_format=device.format;impl->dev_channels.store(device.channels);impl->dev_format.store(int(device.format));impl->dev_rate.store(device.freq);}
-        if(!impl->audio_paused)check(SDL_ResumeAudioStreamDevice(impl->audio),"audio resume");
+        if(bus.native_spec(device)){impl->audio_stats.device_rate=device.freq;impl->audio_stats.device_channels=device.channels;impl->device_format=device.format;impl->dev_channels.store(device.channels);impl->dev_format.store(int(device.format));impl->dev_rate.store(device.freq);}
+        bus.set_paused(impl->audio_paused.load());
         if(impl->audio_unavailable_warned) {
             std::cerr<<"Host audio playback recovered; playing current DSP output without an outage backlog.\n";
             impl->audio_unavailable_warned=false;
@@ -2520,9 +2635,14 @@ void Platform::feed_audio(const float *stereo,size_t frames,unsigned source_rate
     }
     const float gain=impl->game_gain();
     if(gain!=impl->applied_gain){check(SDL_SetAudioStreamGain(impl->audio,gain),"audio volume");impl->applied_gain=gain;}
-    const int queued=SDL_GetAudioStreamQueued(impl->audio);
+    int queued=SDL_GetAudioStreamQueued(impl->audio);
     if(queued<0)throw std::runtime_error(SDL_GetError());
-    if(uint64_t(queued)+frames*bpf>uint64_t(source_rate)*bpf*10)throw std::runtime_error("host audio queue exceeded ten seconds; real-time scheduling is required");
+    if(uint64_t(queued)+frames*bpf>uint64_t(source_rate)*bpf*10) {
+        // The device stopped draining (unplugged, suspended, stalled driver). Host playback only: drop the backlog and
+        // carry on (the feeder used to die here for good); the arcade-exact capture does not pass through this stream.
+        check(SDL_ClearAudioStream(impl->audio),"audio overflow resync");++impl->audio_stats.resyncs;queued=0;
+        if(!impl->audio_overflow_warned){impl->audio_overflow_warned=true;std::cerr<<"Host audio queue exceeded ten seconds; backlog dropped, playback continues.\n";}
+    }
     auto &stats=impl->audio_stats;
     const double queue_ms=double(queued)/double(bpf)*1000.0/double(source_rate);
     if(!impl->audio_mode_checked) {
@@ -2673,13 +2793,12 @@ void Platform::set_audio_paused(bool paused) {
     std::lock_guard feed_lock(impl->audio_feed_mutex);
     if(impl->audio_paused.load(std::memory_order_relaxed)==paused)return;
     if(impl->audio) {
-        if(impl->engine_audio){if(paused)SDL_PauseAudioStreamDevice(impl->engine_audio);else SDL_ResumeAudioStreamDevice(impl->engine_audio);}
-        if(paused)check(SDL_PauseAudioStreamDevice(impl->audio),"pause audio");
-        else {
+        // The bus skips the game's streams (DCS and HD engine) while paused, so their queues freeze; menu sounds keep playing.
+        if(!paused) {
             const float gain=impl->game_gain();
             if(gain!=impl->applied_gain){check(SDL_SetAudioStreamGain(impl->audio,gain),"audio volume");impl->applied_gain=gain;}
-            check(SDL_ResumeAudioStreamDevice(impl->audio),"resume audio");
         }
+        gdl::MasterBus::get().set_paused(paused);
     }
     impl->audio_paused.store(paused,std::memory_order_release);
 }
@@ -2746,9 +2865,10 @@ void Platform::set_virtual_button(uint32_t id,int button,bool down) {
 void Platform::set_game_status(uint32_t status){impl->game_status.store(status,std::memory_order_relaxed);}
 void Platform::set_select_players(uint32_t packed){impl->select_players.store(packed,std::memory_order_relaxed);}
 unsigned Platform::config_player(unsigned slot)const{return slot<4?impl->cfg_route[slot]:0u;}
-void Platform::set_hint_players(const std::array<int,4> &health,unsigned in_level){
+void Platform::set_hint_players(const std::array<int,4> &health,unsigned in_level,unsigned cards){
     for(size_t p=0;p<4;++p)impl->player_health[p].store(health[p],std::memory_order_relaxed);
     impl->level_players.store(in_level&15u,std::memory_order_relaxed);
+    impl->card_players.store(cards&15u,std::memory_order_relaxed);
 }
 void Platform::note_health_refusal(int player,int price,int gold){
     impl->refusal_player.store(player,std::memory_order_relaxed);impl->refusal_price.store(price,std::memory_order_relaxed);
@@ -2777,6 +2897,13 @@ std::vector<JoinRequest> Platform::take_title_joins(){auto joins=std::move(impl-
 void Platform::set_title_join_progress(int joining){impl->title_joining=joining;}
 void Platform::release_title_join(int player){impl->front.release_join(player);}
 void Platform::hold_title_start(bool on){impl->front.hold_start(on);}
+void Platform::request_split_off(){Impl::split_off_request.store(true);}
+void Platform::set_split_mode(bool on) {
+    Impl::split_off_request.store(false);   // this later choice supersedes a pending request
+    if(Impl::split_mode.exchange(on)==on)return;
+    if(on&&impl->stock_view){impl->toggle_stock_view();return;}   // back to the player's settings (re-applied with the scene renderer)
+    if(impl->presenter)Impl::apply_presentation_stages(impl->settings);
+}
 bool Platform::front_end_start_black()const{return impl->front.start_black();}
 std::string Platform::front_end_transition(float *progress)const{return impl->front.transition_phase(progress);}
 std::array<JoinSlot,4> Platform::title_join_slots()const{return impl->front.join_slots();}

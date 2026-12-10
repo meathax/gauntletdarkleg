@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -42,6 +43,7 @@ constexpr float kPi = 3.14159265f;
 
 // Guest addresses (docs/game_state_map.md, src/audio/game_sound.h, src/audio/dcs_service_send.h).
 constexpr uint32_t kCamIndex = 0x8021CF04u, kCamBase = 0x8022C290u, kCamStride = 0x140u;
+constexpr uint32_t kSplitHeader = 0x8000E000u;   // split-screen camera records (runtime/splitscreen.h)
 constexpr uint32_t kLevelId = 0x8021CBE8u;  // realm << 8 | level index (docs/game_state_map.md)
 constexpr uint32_t kGsLoading = 0x8021CDD0u, kGsDcsStatus = 0x801540C4u, kDcsState = 0x8020E24Cu;
 
@@ -92,7 +94,7 @@ struct OpusIndex {
         auto u16 = [&](size_t i) { return unsigned(uint8_t(d[i])) | unsigned(uint8_t(d[i + 1])) << 8; };
         preskip = u16(0); channels = u16(2);
         const uint32_t n = uint32_t(u16(4)) | uint32_t(u16(6)) << 16;
-        if ((channels != 1 && channels != 2) || n == 0 || n > (1u << 24)) return false;
+        if ((channels != 1 && channels != 2) || n == 0 || n > (1u << 24) || n > (d.size() - 8) / 3) return false;  // each packet needs >= 3 bytes: bounds the reserve below
         size_t at = 8;
         off.reserve(n); len.reserve(n);
         for (uint32_t i = 0; i < n; ++i) {
@@ -122,32 +124,54 @@ struct BedClip {
 };
 // Sequential decoder for one playing streamed bed. Logical frame L (0 = where the bed entered) is clip frame
 // (start + L) mod nframes; the last kRing decoded frames are kept, enough for any mix block.
+// The audio thread never builds or feeds one (that was a decoder creation, a seek and a 64 KB ring inside mix() under the
+// engine mutex): create_async() makes an empty shell, the bed worker thread (BedWorker) builds the decoder (prepare) and keeps
+// kAhead frames decoded in front of the reader, and a dropped stream is torn down on that thread too. The mix skips a stream
+// until ready(); frame() still decodes in place under dec_m_ if the worker is ever behind, so the result never depends on it.
 class BedStream {
 public:
-    static constexpr size_t kRing = 16384;
-    BedStream(const BedClip &c, size_t start) : n_(std::max<size_t>(1, c.nframes)), pos_(start % std::max<size_t>(1, c.nframes)) {
+    static constexpr size_t kRing = 16384, kAhead = 8192;
+    BedStream(const BedClip &c, size_t start)
+        : n_(std::max<size_t>(1, c.nframes)), pos_(start % std::max<size_t>(1, c.nframes)), data_(c.ogg), ix_(c.opus) {}
+    ~BedStream() { if (v_) stb_vorbis_close(v_); if (od_) opus_decoder_destroy(od_); }
+    BedStream(const BedStream &) = delete;
+    BedStream &operator=(const BedStream &) = delete;
+    static std::shared_ptr<BedStream> create_async(const BedClip &c, size_t start);   // after BedWorker
+    bool ready() const { return ready_.load(std::memory_order_acquire); }
+    // Builds the decoder (worker thread, or in place for tools and tests).
+    void prepare() { std::lock_guard<std::mutex> g(dec_m_); prepare_locked(); }
+    // Worker thread: builds the decoder if needed and decodes until kAhead frames in front of the reader.
+    void top_up() {
+        if (ready() && decoded_.load(std::memory_order_acquire) >= read_.load(std::memory_order_relaxed) + kAhead) return;
+        std::lock_guard<std::mutex> g(dec_m_);
+        prepare_locked();
+        while (decoded_.load(std::memory_order_relaxed) < read_.load(std::memory_order_relaxed) + kAhead) fill();
+    }
+    // Returns the two samples of logical frame L, decoding in place only if the worker has not got there yet.
+    const int16_t *frame(uint64_t L) {
+        read_.store(L, std::memory_order_relaxed);
+        if (ready() && decoded_.load(std::memory_order_acquire) > L) return &ring_[size_t(L % kRing) * 2];
+        std::lock_guard<std::mutex> g(dec_m_);
+        prepare_locked();
+        while (decoded_.load(std::memory_order_relaxed) <= L) fill();
+        return &ring_[size_t(L % kRing) * 2];
+    }
+private:
+    void prepare_locked() {
+        if (ready_.load(std::memory_order_relaxed)) return;
         ring_.assign(kRing * 2, 0);
-        if (c.opus) {
-            data_ = c.ogg; ix_ = c.opus;
+        if (ix_) {
             int err = 0;
             od_ = opus_decoder_create(48000, 2, &err);
             if (err != OPUS_OK) od_ = nullptr;
             opus_seek(pos_);
-            return;
+        } else if (data_) {
+            int err = 0;
+            v_ = stb_vorbis_open_memory(reinterpret_cast<const unsigned char *>(data_->data()), int(data_->size()), &err, nullptr);
+            if (v_ && pos_ && !stb_vorbis_seek(v_, unsigned(pos_))) { stb_vorbis_seek_start(v_); pos_ = 0; }
         }
-        int err = 0;
-        v_ = stb_vorbis_open_memory(reinterpret_cast<const unsigned char *>(c.ogg->data()), int(c.ogg->size()), &err, nullptr);
-        if (v_ && pos_ && !stb_vorbis_seek(v_, unsigned(pos_))) { stb_vorbis_seek_start(v_); pos_ = 0; }
+        ready_.store(true, std::memory_order_release);
     }
-    ~BedStream() { if (v_) stb_vorbis_close(v_); if (od_) opus_decoder_destroy(od_); }
-    BedStream(const BedStream &) = delete;
-    BedStream &operator=(const BedStream &) = delete;
-    // Decodes until logical frame L is available; returns its two samples.
-    const int16_t *frame(uint64_t L) {
-        while (decoded_ <= L) fill();
-        return &ring_[size_t(L % kRing) * 2];
-    }
-private:
     // Opus: decode from packet (clip frame f + pre-skip) / frame, after an 80 ms pre-roll from a reset decoder
     // (RFC 6716 section 4.4: the decoder converges within it), dropping the samples before f.
     void opus_seek(size_t f) {
@@ -175,11 +199,12 @@ private:
         }
         if (got == 0) { got = std::min<size_t>(ix_ ? ix_->frame : 960, n_ - pos_); std::fill(tmp, tmp + got * 2, int16_t(0)); }
         const size_t take = std::min(got - from, n_ - pos_);
+        const uint64_t base = decoded_.load(std::memory_order_relaxed);
         for (size_t f = 0; f < take; ++f) {
-            const size_t k = size_t((decoded_ + f) % kRing) * 2;
+            const size_t k = size_t((base + f) % kRing) * 2;
             ring_[k] = tmp[(from + f) * 2]; ring_[k + 1] = tmp[(from + f) * 2 + 1];
         }
-        decoded_ += take;
+        decoded_.store(decoded_.load(std::memory_order_relaxed) + take, std::memory_order_release);
         pos_ += take;
         if (pos_ >= n_) { pos_ = 0; opus_seek(0); }  // loop point (the clip is loop-crossfaded)
     }
@@ -190,11 +215,12 @@ private:
         size_t got = 0;
         if (v_) got = size_t(std::max(0, stb_vorbis_get_samples_short_interleaved(v_, 2, tmp, int(want * 2))));
         if (got == 0) { std::fill(tmp, tmp + want * 2, int16_t(0)); got = want; }  // damaged stream: silence, keep time
+        const uint64_t base = decoded_.load(std::memory_order_relaxed);
         for (size_t f = 0; f < got; ++f) {
-            const size_t k = size_t((decoded_ + f) % kRing) * 2;
+            const size_t k = size_t((base + f) % kRing) * 2;
             ring_[k] = tmp[f * 2]; ring_[k + 1] = tmp[f * 2 + 1];
         }
-        decoded_ += got;
+        decoded_.store(base + got, std::memory_order_release);
         pos_ += got;
         if (pos_ >= n_) { pos_ = 0; if (v_) stb_vorbis_seek_start(v_); }  // loop point (the clip is loop-crossfaded)
     }
@@ -204,13 +230,62 @@ private:
     std::shared_ptr<const OpusIndex> ix_;
     size_t pkt_ = 0, skip_ = 0;
     size_t n_, pos_;
-    uint64_t decoded_ = 0;
+    std::atomic<uint64_t> decoded_{0};   // frames decoded so far (published after the ring writes)
+    std::atomic<uint64_t> read_{0};      // the reader's latest logical frame: the worker stays kAhead frames in front of it
+    std::atomic<bool> ready_{false};
+    std::mutex dec_m_;                   // decoder state: the worker and an in-place decode never run together
     std::vector<int16_t> ring_;
 };
+// The bed worker: one thread (started when a sound pack is installed, never on the audio thread) that finishes new streams
+// and keeps them decoded ahead of the mix, and that frees dropped ones. Leaked on purpose (it outlives static destruction, the
+// streams it touches are shared_ptr owned while it works).
+class BedWorker {
+public:
+    static BedWorker &get() { static BedWorker *w = new BedWorker; return *w; }
+    void add(const std::shared_ptr<BedStream> &s) {
+        { std::lock_guard<std::mutex> l(m_); list_.push_back(s); }
+        cv_.notify_one();
+    }
+    void retire(BedStream *s) {   // the last owner let go: tear the decoder down here, not on the audio thread
+        { std::lock_guard<std::mutex> l(m_); dead_.push_back(s); }
+        cv_.notify_one();
+    }
+private:
+    BedWorker() { std::thread([this] { run(); }).detach(); }
+    void run() {
+        std::vector<std::shared_ptr<BedStream>> work;
+        std::vector<BedStream *> dead;
+        for (;;) {
+            {
+                std::unique_lock<std::mutex> lk(m_);
+                if (list_.empty() && dead_.empty()) cv_.wait_for(lk, std::chrono::milliseconds(250));
+                else cv_.wait_for(lk, std::chrono::milliseconds(4));
+                dead.swap(dead_);
+                for (auto it = list_.begin(); it != list_.end();) {
+                    if (auto sp = it->lock()) { work.push_back(std::move(sp)); ++it; } else it = list_.erase(it);
+                }
+            }
+            for (BedStream *d : dead) delete d;
+            dead.clear();
+            for (auto &sp : work) sp->top_up();
+            work.clear();   // a stream whose last owner was this list is released here (deleter -> retire -> next lap)
+        }
+    }
+    std::mutex m_;
+    std::condition_variable cv_;
+    std::vector<std::weak_ptr<BedStream>> list_;
+    std::vector<BedStream *> dead_;
+};
+inline std::shared_ptr<BedStream> BedStream::create_async(const BedClip &c, size_t start) {
+    std::shared_ptr<BedStream> s(new BedStream(c, start), [](BedStream *p) { BedWorker::get().retire(p); });
+    BedWorker::get().add(s);
+    return s;
+}
 const std::vector<int16_t> &BedClip::decoded() const {
     if (!streamed()) return pcm;
     std::vector<int16_t> out(nframes * 2, 0);
     BedStream s(*this, 0);
+    s.prepare();
     for (size_t f = 0; f < nframes; ++f) { const int16_t *x = s.frame(f); out[f * 2] = x[0]; out[f * 2 + 1] = x[1]; }
     pcm.swap(out);
     return pcm;
@@ -294,6 +369,7 @@ struct Voice {
     float gl = 0, gr = 0, lp = 1;  // current (ramped) channel gains and low-pass coefficient
     float lp_state[2] = {0, 0};
     uint64_t serial = 0;
+    size_t fade_left = 0, fade_total = 0;  // stolen while sounding: a short release ramp (output frames) instead of a hard cut
 };
 
 float hermite(const int16_t *x, size_t n, size_t stride, size_t ch, double pos) {
@@ -464,6 +540,30 @@ struct SoundEngine::Impl {
     float master = 1.f;
     float listener[3] = {0, 0, 0};
     float yaw = 0;
+    // Split-screen co-op (runtime/splitscreen.h): every player's camera target and yaw; each positional sound is heard
+    // from the nearest one. Empty outside split frames (the drawn camera alone).
+    float lis[4][4] = {};
+    int nlis = 0;
+    void listener_for(const float *src, const float *&L, float &Y) const {
+        L = listener; Y = yaw;
+        float best = 1e30f;
+        for (int i = 0; i < nlis; ++i) {
+            const float dx = src[0] - lis[i][0], dy = src[1] - lis[i][1], dz = src[2] - lis[i][2];
+            const float d2 = dx * dx + dy * dy + dz * dz;
+            if (d2 < best) { best = d2; L = lis[i]; Y = lis[i][3]; }
+        }
+    }
+    // The distance from source s to the nearest listener, q its nearest point to that listener.
+    float nearest_listener(const world_sound::Source &s, float q[3], const float *&L, float &Y) const {
+        L = listener; Y = yaw;
+        float d = world_sound::nearest(s, listener, q);
+        for (int i = 0; i < nlis; ++i) {
+            float qi[3];
+            const float di = world_sound::nearest(s, lis[i], qi);
+            if (i == 0 || di < d) { d = di; std::copy(qi, qi + 3, q); L = lis[i]; Y = lis[i][3]; }
+        }
+        return d;
+    }
     double mix_rate = kRate, start_delay = 0;
     uint64_t serial = 0;
     uint32_t rng = 0x9E3779B9u;
@@ -581,6 +681,7 @@ struct SoundEngine::Impl {
             for (int i = 0; i < N; ++i) {
                 auto &ln = line[size_t(i)];
                 low[size_t(i)] += damp * (ln[pos[size_t(i)]] - low[size_t(i)]);
+                if (std::fabs(low[size_t(i)]) < 1e-20f) low[size_t(i)] = 0.f;  // no denormal tail; lets all_zero() trigger
                 y[i] = low[size_t(i)] * g[size_t(i)];
                 sum += y[i];
             }
@@ -588,7 +689,8 @@ struct SoundEngine::Impl {
             l = r = 0;
             for (int i = 0; i < N; ++i) {
                 auto &ln = line[size_t(i)];
-                ln[pos[size_t(i)]] = y[i] - sum + in;
+                const float nv = y[i] - sum + in;
+                ln[pos[size_t(i)]] = std::fabs(nv) < 1e-20f ? 0.f : nv;
                 if (++pos[size_t(i)] >= ln.size()) pos[size_t(i)] = 0;
                 (i & 1 ? r : l) += y[i];
             }
@@ -609,6 +711,7 @@ struct SoundEngine::Impl {
 
     void install(std::vector<Clip> new_clips, std::vector<Rule> new_rules, std::vector<BedClip> new_bed_clips, std::vector<Bed> new_beds,
                  float new_master) {
+        BedWorker::get();  // start the bed worker here (a loader thread), never on the audio thread
         std::lock_guard<std::mutex> lock(m);
         clips = std::move(new_clips);
         rules = std::move(new_rules);
@@ -814,8 +917,8 @@ struct SoundEngine::Impl {
             for_sources(e.kind, e.scope, [&](const world_sound::Source &s) { box_tmp.push_back(s); });
             near_src.clear();
             for (const auto &s : box_tmp) {
-                float q[3];
-                const float d = world_sound::nearest(s, listener, q);
+                float q[3]; const float *L; float Y;
+                const float d = nearest_listener(s, q, L, Y);
                 if (d < e.far_d) near_src.push_back({d, &s});
             }
             const size_t take = std::min<size_t>(near_src.size(), std::max(1u, e.voices));
@@ -846,7 +949,7 @@ struct SoundEngine::Impl {
             v.clip = b.clips[size_t(rand01() * float(b.clips.size())) % b.clips.size()];
             const BedClip &bc = bed_clips[size_t(v.clip)];
             v.pos = double(rand01()) * double(bc.frames());
-            if (bc.streamed()) { v.stream = std::make_shared<BedStream>(bc, size_t(v.pos)); v.pos -= std::floor(v.pos); }
+            if (bc.streamed()) { v.stream = BedStream::create_async(bc, size_t(v.pos)); v.pos -= std::floor(v.pos); }
             v.pitch = 1.f + e.pitch * (2.f * rand01() - 1.f);
             v.ph1 = rand01() * 2 * kPi; v.ph2 = rand01() * 2 * kPi;
             v.hz1 = .04f + .06f * rand01(); v.hz2 = .013f + .03f * rand01();
@@ -870,8 +973,8 @@ struct SoundEngine::Impl {
             for_sources(s.kind, s.scope, [&](const world_sound::Source &src) {
                 if (n >= 32) return;
                 if ((src.flags & world_sound::kDynamic) && src.kind == world_sound::kBoat && src.speed < .5f) return;  // a boat at rest
-                float q[3];
-                const float d = world_sound::nearest(src, listener, q);
+                float q[3]; const float *L; float Y;
+                const float d = nearest_listener(src, q, L, Y);
                 if (d >= s.far_d) return;
                 pick[n] = src; weight[n] = 1.f / (1.f + d * .25f); total += weight[n]; ++n;
             });
@@ -913,9 +1016,10 @@ struct SoundEngine::Impl {
         for (auto &v : evoices) {
             const EmitRule &e = emit_rules[size_t(v.rule)];
             world_sound::Source s;
+            const float *L = listener; float Y = yaw;
             if (find_source(v.key, e.scope, s)) {
                 float q[3];
-                world_sound::nearest(s, listener, q);
+                nearest_listener(s, q, L, Y);
                 std::copy(q, q + 3, v.src);
                 v.speed = s.speed;
                 v.extent = std::max(s.hi[0] - s.lo[0], s.hi[2] - s.lo[2]);
@@ -923,11 +1027,12 @@ struct SoundEngine::Impl {
             } else {
                 v.found = false;
                 v.target = 0;
+                listener_for(v.src, L, Y);
             }
             if (ambience_realm < 0) v.target = 0;
-            const float dx = v.src[0] - listener[0], dy = v.src[1] - listener[1], dz = v.src[2] - listener[2];
-            const float right = dx * -std::cos(yaw) + dz * std::sin(yaw);
-            const float front = dx * -std::sin(yaw) + dz * -std::cos(yaw);
+            const float dx = v.src[0] - L[0], dy = v.src[1] - L[1], dz = v.src[2] - L[2];
+            const float right = dx * -std::cos(Y) + dz * std::sin(Y);
+            const float front = dx * -std::sin(Y) + dz * -std::cos(Y);
             const float flat = std::sqrt(right * right + front * front);
             const float dist = std::sqrt(flat * flat + dy * dy);
             v.ph1 += 2 * kPi * v.hz1 * block_dt; v.ph2 += 2 * kPi * v.hz2 * block_dt;
@@ -960,7 +1065,10 @@ struct SoundEngine::Impl {
                 float l, r;
                 const uint64_t i = uint64_t(v.pos);
                 const float t = float(v.pos - double(i));
-                if (v.stream) {
+                if (v.stream && !v.stream->ready()) {   // decoder still being built off the audio thread: silent until then
+                    l = r = 0.f;
+                    v.pos += step;   // time keeps running, so the loop stays aligned with its PCM form
+                } else if (v.stream) {
                     const int16_t *x0 = v.stream->frame(i);
                     const float l0 = float(x0[0]), r0 = float(x0[1]);
                     const int16_t *x1 = v.stream->frame(i + 1);
@@ -990,9 +1098,11 @@ struct SoundEngine::Impl {
 
     void spatialise(const Voice &v, float &gl, float &gr, float &lp) const {
         if (!v.spatial || !v.has_pos) { gl = gr = v.gain; lp = 1.f; return; }
-        const float dx = v.src[0] - listener[0], dy = v.src[1] - listener[1], dz = v.src[2] - listener[2];
-        const float right = dx * -std::cos(yaw) + dz * std::sin(yaw);
-        const float front = dx * -std::sin(yaw) + dz * -std::cos(yaw);
+        const float *L; float Y;
+        listener_for(v.src, L, Y);
+        const float dx = v.src[0] - L[0], dy = v.src[1] - L[1], dz = v.src[2] - L[2];
+        const float right = dx * -std::cos(Y) + dz * std::sin(Y);
+        const float front = dx * -std::sin(Y) + dz * -std::cos(Y);
         const float flat = std::sqrt(right * right + front * front);
         const float dist = std::sqrt(flat * flat + dy * dy);
         // Pan: the lateral share of the direction; close sources stay near the centre, 15% always reaches the far ear.
@@ -1029,14 +1139,29 @@ struct SoundEngine::Impl {
             pick = r.clips[(size_t(std::find(r.clips.begin(), r.clips.end(), pick) - r.clips.begin()) + 1) % r.clips.size()];
         r.last_clip = pick;
         r.last_time = e.game_time;
-        unsigned same = 0;
-        size_t oldest_same = SIZE_MAX;
-        for (size_t i = 0; i < voices.size(); ++i)
+        // A stolen voice that is already sounding gets a ~4 ms release ramp (finished and removed by mix()); one still
+        // waiting to start, or any steal while mix() is not running (dying voices pile up), is removed at once.
+        auto steal = [&](size_t i) {
+            Voice &sv = voices[i];
+            if (sv.wait || sv.fade_total || voices.size() >= kMaxVoices + 16) { voices.erase(voices.begin() + std::ptrdiff_t(i)); return; }
+            sv.fade_total = sv.fade_left = std::max<size_t>(1, size_t(0.004 * mix_rate));
+        };
+        unsigned same = 0, live = 0;
+        size_t oldest_same = SIZE_MAX, oldest = SIZE_MAX;
+        for (size_t i = 0; i < voices.size(); ++i) {
+            if (voices[i].fade_total) continue;  // already being released
+            ++live;
+            if (oldest == SIZE_MAX || voices[i].serial < voices[oldest].serial) oldest = i;
             if (voices[i].rule == ri) { ++same; if (oldest_same == SIZE_MAX || voices[i].serial < voices[oldest_same].serial) oldest_same = i; }
-        if (same >= kMaxPerRule) { voices.erase(voices.begin() + std::ptrdiff_t(oldest_same)); ++st.stolen; }
-        if (voices.size() >= kMaxVoices) {
-            voices.erase(std::min_element(voices.begin(), voices.end(), [](const Voice &a, const Voice &b) { return a.serial < b.serial; }));
-            ++st.stolen;
+        }
+        if (same >= kMaxPerRule) {
+            steal(oldest_same); ++st.stolen; --live;
+        }
+        if (live >= kMaxVoices) {
+            oldest = SIZE_MAX;
+            for (size_t i = 0; i < voices.size(); ++i)
+                if (!voices[i].fade_total && (oldest == SIZE_MAX || voices[i].serial < voices[oldest].serial)) oldest = i;
+            if (oldest != SIZE_MAX) { steal(oldest); ++st.stolen; }
         }
         Voice v;
         v.clip = &clips[size_t(pick)];
@@ -1386,7 +1511,9 @@ struct SoundEngine::Impl {
             }
             if (!pos_ok) { cs.valid = false; continue; }
 
-            const float ldx = pos[0] - listener[0], ldz = pos[2] - listener[2];
+            const float *L; float Y;
+            listener_for(pos, L, Y);
+            const float ldx = pos[0] - L[0], ldz = pos[2] - L[2];
             const float dist2 = ldx * ldx + ldz * ldz;
             if (dist2 <= 32.f * 32.f && idle_n < 25u) {
                 idle_cands[idle_n++] = {cr, kind, {pos[0], pos[1], pos[2]}};
@@ -1517,11 +1644,11 @@ struct SoundEngine::Impl {
             ch = pc.char_id;
             const float at[3] = {pc.pos[0], pc.pos[1], pc.pos[2]};
             if (!named) mat = resolve_mat_at(e.has_pos ? e.pos : at);
-            // Walk vs run: ground speed against the hero's recent top speed. Full level at a run, about -3.5 dB at a
-            // slow walk, -4.4 dB for a step on the spot (turning, attacking).
+            // Walk vs run: ground speed against the hero's recent top speed. Full level at a run, about -2.4 dB at a
+            // slow walk, -3.1 dB for a step on the spot (turning, attacking).
             const float ref = std::max(pc.run_ref, 1e-3f);
             const float f = std::clamp(pc.speed / ref, 0.f, 1.f);
-            level = 0.6f + 0.4f * f * f * (3.f - 2.f * f);
+            level = 0.7f + 0.3f * f * f * (3.f - 2.f * f);
             // Left/right: the foot lands 0.35 units to the side of the heading, alternating.
             pc.foot = !pc.foot;
             const float side = pc.foot ? 0.35f : -0.35f;
@@ -1532,9 +1659,10 @@ struct SoundEngine::Impl {
             mat = level_default_mat(world_tap.level, world_tap.realm);
         }
         ev.pos_addr = 0;  // stays where the foot landed
-        const int32_t vol = e.has_cue && e.volume > 0 ? e.volume : 255;
+        // The arcade plays every hero step at half volume (127); the host step sets its own level in the map
+        // (tools/audio/footsteps/pools.py), so only walk/run scales it. Measured: tools/audio/mix_audit.py.
         ev.has_cue = true;
-        ev.volume = std::max<int32_t>(1, int32_t(float(vol) * level + 0.5f));
+        ev.volume = std::max<int32_t>(1, int32_t(255.f * level + 0.5f));
         const std::string cue = std::string(player_gear_prefix(ch)) + mat_suffix(mat);
         if (!fire("STEP", cue, ev)) return false;
         ++st.footstep_cues;
@@ -1594,7 +1722,9 @@ bool SoundEngine::load_map(const std::string &path, std::string &error, std::vec
         if (tok.empty()) continue;
         if (tok[0] == "master_gain_db") {
             if (tok.size() != 2) return fail("master_gain_db takes one number");
-            master = std::pow(10.f, std::strtof(tok[1].c_str(), nullptr) / 20.f);
+            float master_db = 0.f;
+            if (!number(tok[1], master_db)) return fail("master_gain_db takes one finite number");  // inf/nan would poison the whole mix
+            master = std::pow(10.f, std::clamp(master_db, -120.f, 60.f) / 20.f);
             continue;
         }
         if (tok[0] == "ambverb") {  // ambverb SCOPE RT60 DAMP WET: the engine reverb while SCOPE plays
@@ -1925,6 +2055,7 @@ struct Reader {
     uint32_t version = 1;
     std::vector<VorbisJob> *jobs = nullptr;  // version 2: compressed clips, decoded after the whole pack is read
     uint64_t size = 0;                       // file size: a claimed payload larger than what is left fails before it is allocated
+    uint64_t pcm_budget = uint64_t(1) << 31; // decoded samples a version 2/3 pack may claim in total (the claim is allocated before its payload is read)
     uint64_t left() { const std::streamoff at = in.tellg(); return at < 0 || uint64_t(at) > size ? 0 : size - uint64_t(at); }
     template <class T> T get() { T v{}; if (!in.read(reinterpret_cast<char *>(&v), sizeof v)) ok = false; return v; }
     std::string str() { const uint32_t n = get<uint32_t>(); if (!ok || n > 256) { ok = false; return {}; } std::string s(n, '\0'); if (!in.read(s.data(), n)) ok = false; return s; }
@@ -1940,6 +2071,7 @@ struct Reader {
         const uint32_t n = get<uint32_t>();
         if (!ok || n > (1u << 28)) { ok = false; return; }
         if (version == 1 && uint64_t(n) * 2 > left()) { ok = false; return; }
+        if (version != 1) { if (n > pcm_budget) { ok = false; return; } pcm_budget -= n; }
         v.resize(n);
         if (version == 1) {
             if (!in.read(reinterpret_cast<char *>(v.data()), std::streamsize(size_t(n) * 2))) ok = false;
@@ -2148,6 +2280,20 @@ void SoundEngine::update(const uint8_t *ram, size_t size) {
             d.listener[0] = tx; d.listener[1] = ty; d.listener[2] = tz; d.yaw = yaw;
         }
     }
+    // Split screen: every player's view is a listener (header 0x8000E000 "SPL1", +8 player mask, records 0x140 apart).
+    d.nlis = 0;
+    if (r.ok(kSplitHeader, 0x1C) && r.u32(kSplitHeader) == 0x314C5053u && r.u32(0x8021CC18u) - r.u32(kSplitHeader + 0x14) <= 2u) {
+        const uint32_t mask = r.u32(kSplitHeader + 8) & r.u32(kSplitHeader + 0x18);   // +0x18: players in play
+        for (uint32_t k = 0; k < 4; ++k) {
+            if (!(mask & (1u << k))) continue;
+            const uint32_t rec = kSplitHeader + 0x40u + kCamStride * k;
+            const float x = r.f32(rec + 0xF8), y = r.f32(rec + 0xFC), z = r.f32(rec + 0x100), w = r.f32(rec + 0x80);
+            if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z) || !std::isfinite(w) || std::fabs(x) > 1e5f ||
+                std::fabs(z) > 1e5f) continue;
+            float *l = d.lis[d.nlis++];
+            l[0] = x; l[1] = y; l[2] = z; l[3] = w;
+        }
+    }
     // Moving sources follow their entity; a jump means the slot was reused, so the voice keeps its last position.
     for (auto &v : d.voices) {
         if (!v.pos_addr || !r.ok(v.pos_addr, 12)) continue;
@@ -2273,12 +2419,13 @@ void SoundEngine::mix(float *stereo, size_t frames, double rate) {
             const bool is_wx = b.realm >= kWeatherScope;
             const bool on = is_wx ? (wx_scope != -1 && b.realm == wx_scope) : (scope != -1 && b.realm == scope);
             const float target = on ? 1.f : 0.f;
+            if (b.clips.empty()) continue;  // a pack bed without clips (nothing to pick; the modulo below would divide by zero)
             if (b.level <= 0.f && target <= 0.f) { b.current = -1; b.stream.reset(); continue; }
             if (b.current < 0) {  // entering: a random clip from a random point
                 b.current = b.clips[size_t(d.rand01() * float(b.clips.size())) % b.clips.size()];
                 b.pos = double(d.rand01()) * double(d.bed_clips[size_t(b.current)].frames());
                 const BedClip &e = d.bed_clips[size_t(b.current)];
-                if (e.streamed()) { b.stream = std::make_shared<BedStream>(e, size_t(b.pos)); b.pos -= std::floor(b.pos); }
+                if (e.streamed()) { b.stream = BedStream::create_async(e, size_t(b.pos)); b.pos -= std::floor(b.pos); }
             }
             const BedClip &c = d.bed_clips[size_t(b.current)];
             const size_t n = c.frames();
@@ -2290,6 +2437,15 @@ void SoundEngine::mix(float *stereo, size_t frames, double rate) {
             const float base_gain = b.gain;
             b.gain = base_gain * swell;  // restored after this block
             struct Restore { Bed &b; float g; ~Restore() { b.gain = g; } } restore{b, base_gain};
+            if (b.stream && !b.stream->ready()) {
+                // Its decoder is still being built off this thread: silent until then, but time and the fade keep
+                // running so a streamed bed stays sample-aligned with what the same bed as PCM would play.
+                for (size_t f = 0; f < frames; ++f) {
+                    b.level = target > b.level ? std::min(target, b.level + ramp) : std::max(target, b.level - ramp);
+                    b.pos += step;
+                }
+                continue;
+            }
             if (b.stream) {  // streamed: pos is the logical frame since entry and only grows
                 for (size_t f = 0; f < frames; ++f) {
                     b.level = target > b.level ? std::min(target, b.level + ramp) : std::max(target, b.level - ramp);
@@ -2341,7 +2497,8 @@ void SoundEngine::mix(float *stereo, size_t frames, double rate) {
         // Subtle 3D Doppler pitch shift for moving fly-by spots (bats, wings, ghosts, sweeping gusts)
         double step_eff = v.step;
         if (v.moving && v.has_pos) {
-            const float dx = v.src[0] - d.listener[0], dy = v.src[1] - d.listener[1], dz = v.src[2] - d.listener[2];
+            const float *L; float Y; d.listener_for(v.src, L, Y); (void)Y;
+            const float dx = v.src[0] - L[0], dy = v.src[1] - L[1], dz = v.src[2] - L[2];
             const float dist = std::max(1.f, std::sqrt(dx * dx + dy * dy + dz * dz));
             const float radial = (dx * v.vel[0] + dy * v.vel[1] + dz * v.vel[2]) / dist;  // >0 moving away
             const float doppler = std::clamp(1.f - radial / 220.f, 0.93f, 1.07f);
@@ -2350,7 +2507,8 @@ void SoundEngine::mix(float *stereo, size_t frames, double rate) {
         // Reverb send: positional voices send more as they recede (more room, less direct), 2-D ones a little.
         float send = .35f;
         if (v.spatial && v.has_pos) {
-            const float dx = v.src[0] - d.listener[0], dy = v.src[1] - d.listener[1], dz = v.src[2] - d.listener[2];
+            const float *L; float Y; d.listener_for(v.src, L, Y); (void)Y;
+            const float dx = v.src[0] - L[0], dy = v.src[1] - L[1], dz = v.src[2] - L[2];
             send = .5f + .5f * std::min(1.f, std::sqrt(dx * dx + dy * dy + dz * dz) / 30.f);
         }
         send *= v.gain * vamb;
@@ -2367,9 +2525,14 @@ void SoundEngine::mix(float *stereo, size_t frames, double rate) {
             v.gl += sl; v.gr += sr; v.lp += slp;
             v.lp_state[0] += v.lp * (l - v.lp_state[0]);
             v.lp_state[1] += v.lp * (r - v.lp_state[1]);
-            d.bus[2 * f] += v.lp_state[0] * v.gl;
-            d.bus[2 * f + 1] += v.lp_state[1] * v.gr;
-            d.send[f] += .5f * (v.lp_state[0] + v.lp_state[1]) * send;
+            float rg = 1.f;  // release ramp of a stolen voice
+            if (v.fade_total) {
+                if (!v.fade_left) { v.pos = double(n); break; }
+                rg = float(v.fade_left--) / float(v.fade_total);
+            }
+            d.bus[2 * f] += v.lp_state[0] * v.gl * rg;
+            d.bus[2 * f + 1] += v.lp_state[1] * v.gr * rg;
+            d.send[f] += .5f * (v.lp_state[0] + v.lp_state[1]) * send * rg;
             v.pos += step_eff;
         }
         v.gl = tl; v.gr = tr; v.lp = tlp;
@@ -2432,7 +2595,10 @@ void SoundEngine::mix(float *stereo, size_t frames, double rate) {
     // Bus peak limiter (-1 dBFS, instant attack, 150 ms release) so stacked voices never clip.
     const float ceiling = .89125f, release = float(1.0 - std::exp(-1.0 / (d.mix_rate * .15)));
     for (size_t f = 0; f < frames; ++f) {
-        const float l = d.bus[2 * f] * d.master, r = d.bus[2 * f + 1] * d.master, peak = std::max(std::fabs(l), std::fabs(r));
+        float l = d.bus[2 * f] * d.master, r = d.bus[2 * f + 1] * d.master;
+        if (!std::isfinite(l)) l = 0.f;  // a NaN/inf from any stage must never reach the device (the comparison limiter below ignores NaN)
+        if (!std::isfinite(r)) r = 0.f;
+        const float peak = std::max(std::fabs(l), std::fabs(r));
         d.limiter += (1.f - d.limiter) * release;
         if (peak * d.limiter > ceiling) d.limiter = ceiling / peak;
         stereo[2 * f] += l * d.limiter;

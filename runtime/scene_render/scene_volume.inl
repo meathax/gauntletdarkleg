@@ -17,7 +17,26 @@
     FogLightTracker fog_lights;                                                                            // blasts and projectile wakes from the dynamic lights
     bool fog_cut = true;                                                                                   // smoke pass: this frame starts afresh
     FogSmoke fog_smoke;                                                                                    // smoke pass: puffs left by explosions and burning impacts
-    std::unordered_map<uint32_t, std::vector<uint8_t>> fog_names;                                           // per model: FogSourceKind of each texture
+    // split screen: the living fog is run once per pane within a frame. What it remembers from frame to frame (smoke puffs, light
+    // tracker, focus, camera) belongs to one pane's view: it is kept per pane slot (0 = no panes) and swapped in when the pane changes.
+    struct FogPaneSim {
+        FogLightTracker lights; FogSmoke smoke;
+        float last_time = -1.0f, eye[3] = {}, fwd[3] = {0, 0, 1}, focus = -1.0f; bool eye_known = false;
+    };
+    FogPaneSim fog_pane_sim[5];
+    void fog_pane_switch(unsigned from, unsigned to) {
+        if (from > 4u || to > 4u) return;
+        FogPaneSim& s = fog_pane_sim[from];
+        s.lights = std::move(fog_lights); s.smoke = std::move(fog_smoke);
+        s.last_time = fog_last_time; s.focus = fog_focus; s.eye_known = fog_eye_known;
+        std::copy_n(fog_eye, 3, s.eye); std::copy_n(fog_fwd, 3, s.fwd);
+        FogPaneSim& n = fog_pane_sim[to];
+        fog_lights = std::move(n.lights); fog_smoke = std::move(n.smoke);
+        n.lights = FogLightTracker(); n.smoke = FogSmoke();
+        fog_last_time = n.last_time; fog_focus = n.focus; fog_eye_known = n.eye_known;
+        std::copy_n(n.eye, 3, fog_eye); std::copy_n(n.fwd, 3, fog_fwd);
+    }
+    std::unordered_map<uint32_t, std::vector<uint8_t>> fog_names;                                        // per model: FogSourceKind of each texture
     std::unordered_map<const Mesh*, std::vector<std::pair<uint8_t, std::array<float, 3>>>> fog_mesh_sources;  // per mesh: its source batches (object space)
     std::vector<float> fog_scratch_floats;                                                                  // reusable scratch for ref_depth / scene_scale medians
     std::unique_ptr<gdl::rt::Params> fog_ss_lights;                                                         // reusable dynamic-light gather buffer (non-RT path)
@@ -201,11 +220,12 @@
         for (uint32_t i = 0; i < q.light_count; ++i) q.lights[i] = p.lights[i];
         q.history_valid = p.history_valid;
         q.srv_depth = p.srv_depth; q.srv_gbuf = p.srv_gbuf; q.srv_albedo = p.srv_albedo; q.srv_motion = p.srv_motion; q.srv_material = p.srv_material;
-        volume_extras(q, ram, f, prev, v);
+        prof_mark("volume_setup"); volume_extras(q, ram, f, prev, v); prof_mark("volume_extras");
         gdl::rt::VolumeScene s;
         s.tlas = rt->tlas_address(); s.geos = rt->geo_address(); s.vb = vb_static->GetGPUVirtualAddress(); s.ib = ib_static->GetGPUVirtualAddress();
         rtvol->execute(cmd.get(), q, s, queue.get());
         vol_timings = rtvol->timings();
+        prof_mark("volume_execute");
         if (living) living_fog_run(q, ram, f, prev, v, &s, colour.get(), 1);
     }
 
@@ -529,8 +549,15 @@
             }
         }
         const float t = f.state.game_time;
+        // split screen: this pane's own fog memory (smoke, lights, focus, camera) comes back; the froxel history covers the whole
+        // target and is another camera's, so it starts afresh (sim_hist: the continuity of this pane's own simulation)
+        const bool pane_changed = (pane_slot != 0 || fog_pane_slot != 0) && pane_slot != fog_pane_slot;
+        if (pane_changed) fog_pane_switch(fog_pane_slot, pane_slot);
         // the fog did not run for a while (a menu, the hub, a pause in another state): what it remembers is from another moment
         if (fog_last_time >= 0.0f && (t < fog_last_time || t - fog_last_time > 0.25f)) q.history_valid = false;
+        bool sim_hist = q.history_valid;
+        if (pane_changed) q.history_valid = false;
+        fog_pane_slot = pane_slot;
         fog_last_time = t;
         {   // a camera jump the driver did not call a cut (a teleport, a cut inside a level): start afresh, as on a cut
             const float eye[3] = {q.view_to_world[3], q.view_to_world[7], q.view_to_world[11]};
@@ -538,7 +565,7 @@
             const float reach = std::clamp(q.ref_depth > 0.0f ? q.ref_depth : 60.0f, 30.0f, 800.0f);
             const float dx = eye[0] - fog_eye[0], dy = eye[1] - fog_eye[1], dz = eye[2] - fog_eye[2];
             const float turn = fwd[0] * fog_fwd[0] + fwd[1] * fog_fwd[1] + fwd[2] * fog_fwd[2];
-            if (fog_eye_known && (dx * dx + dy * dy + dz * dz > 0.25f * reach * reach || turn < 0.85f)) q.history_valid = false;
+            if (fog_eye_known && (dx * dx + dy * dy + dz * dz > 0.25f * reach * reach || turn < 0.85f)) { q.history_valid = false; sim_hist = false; }
             std::copy_n(eye, 3, fog_eye); std::copy_n(fwd, 3, fog_fwd);
             fog_eye_known = true;
         }
@@ -585,12 +612,12 @@
                   : std::clamp(0.20f + 0.72f * ts.phase, 0.05f, 0.92f);
             fp.blasts[fp.blast_count++] = b;
         }
-        fog_lights.update(q, t, fp.dt, !q.history_valid || !prev, fp);
-        fog_cut = !q.history_valid || !prev;                     // smoke pass
+        fog_lights.update(q, t, fp.dt, !sim_hist || !prev, fp);
+        fog_cut = !sim_hist || !prev;                            // smoke pass
         const float ref = std::clamp(q.ref_depth > 0.0f ? q.ref_depth : q.scene_scale * 20.0f, 30.0f, 800.0f);
         {   // art pass 3: the focus depth the daylight looks grade against (clear floor before it, haze beyond), smoothed over about
             // 1.2 s so median-object-depth jitter never shifts froxel slices, air density, far fade or map cell scale as the camera moves
-            const float k = (q.history_valid && fog_focus > 0.0f) ? 1.0f - std::exp(-fp.dt / 1.2f) : 1.0f;
+            const float k = (sim_hist && fog_focus > 0.0f) ? 1.0f - std::exp(-fp.dt / 1.2f) : 1.0f;
             fog_focus += (ref - fog_focus) * k;
             fp.focus = fog_focus;
             q.ref_depth = fog_focus;
@@ -638,6 +665,7 @@
         const float wy0 = win_y0(v), wy1 = std::min(384.0f, v.clip_ymax);
         q.window[0] = static_cast<uint32_t>(std::floor(wx0 * kx + 0.5f)); q.window[2] = std::min(opt.width, static_cast<uint32_t>(std::floor(wx1 * kx + 0.5f)));
         q.window[1] = static_cast<uint32_t>(std::floor((384.0f - wy1) * ky + 0.5f)); q.window[3] = std::min(opt.height, static_cast<uint32_t>(std::floor((384.0f - wy0) * ky + 0.5f)));
+        pane_window(q.window);   // split screen: only this pane's rectangle
         if (q.window[2] <= q.window[0] + 8 || q.window[3] <= q.window[1] + 8) return;
         q.viewp[0] = v.xscale; q.viewp[1] = v.yscale; q.viewp[2] = v.xcenter + wide_dx; q.viewp[3] = v.ycenter;
         q.screen[0] = game_w; q.screen[1] = 384.0f; q.screen[2] = v.near_z > 0 ? v.near_z : 1.0f;

@@ -205,7 +205,6 @@ const std::vector<StringField> &string_fields() {
         {"geometry_detail",&PcSettings::geometry_detail,{"original","smoothed","enhanced","ultra"}},
         {"character_shading",&PcSettings::character_shading,{"off","enhanced","ultra"}},
         {"pickup_models",&PcSettings::pickup_models,{"off","on"}},
-        {"world_props",&PcSettings::world_props,{"off","on"}},
         {"color_grading",&PcSettings::color_grading,{"off","subtle","gothic"}},
         {"select_3d_models",&PcSettings::select_3d_models,{"off","on"}},
         {"hd_world_textures",&PcSettings::hd_world_textures,{"original","enhanced"}},
@@ -215,6 +214,8 @@ const std::vector<StringField> &string_fields() {
         {"projectile_feedback",&PcSettings::projectile_feedback,{"off","on"}},
         {"keep_hero_weapon",&PcSettings::keep_hero_weapon,{"off","on"}},
         {"boss_pace",&PcSettings::boss_pace,{"arcade","balanced","fast"}},
+        {"splitscreen_2p_layout",&PcSettings::splitscreen_2p_layout,{"auto","side","stacked"}},
+        {"splitscreen_hud_size",&PcSettings::splitscreen_hud_size,{"small","normal","large"}},
         {"game_rate",&PcSettings::game_rate,{"arcade","60","uncapped"}},
         {"health_hint",&PcSettings::health_hint,{"smart","always","off"}},
         {"summoning_effects",&PcSettings::summoning_effects,{"off","on"}},
@@ -235,9 +236,9 @@ const std::vector<StringField> &string_fields() {
 constexpr BoolField bool_fields[]={
     {"smooth_analog",&PcSettings::smooth_analog},
     {"cheat_unlock_characters",&PcSettings::cheat_unlock_characters},
-    {"console_saves",&PcSettings::console_saves},{"free_play",&PcSettings::free_play},{"continue_countdown",&PcSettings::continue_countdown},{"ingame_notifications",&PcSettings::ingame_notifications},
+    {"console_saves",&PcSettings::console_saves},{"free_play",&PcSettings::free_play},{"continue_countdown",&PcSettings::continue_countdown},{"minimal_hud",&PcSettings::minimal_hud},{"ingame_notifications",&PcSettings::ingame_notifications},
     {"code_characters",&PcSettings::code_characters},
-    {"material_remaster",&PcSettings::material_remaster},{"hdr",&PcSettings::hdr},{"hardware_fog",&PcSettings::hardware_fog},{"crt_hot_reload",&PcSettings::crt_hot_reload},{"start_opens_pause",&PcSettings::start_opens_pause},{"update_check",&PcSettings::update_check},
+    {"material_remaster",&PcSettings::material_remaster},{"hdr",&PcSettings::hdr},{"hardware_fog",&PcSettings::hardware_fog},{"crt_hot_reload",&PcSettings::crt_hot_reload},{"start_opens_pause",&PcSettings::start_opens_pause},{"update_check",&PcSettings::update_check},{"fast_loading",&PcSettings::fast_loading},
     {"widescreen",&PcSettings::widescreen},{"ambient_light",&PcSettings::ambient_light},{"wide_activation",&PcSettings::wide_activation},{"wide_gameplay",&PcSettings::wide_gameplay},{"low_latency",&PcSettings::low_latency},{"vrr",&PcSettings::vrr},
     {"arcade_slowdown",&PcSettings::arcade_slowdown},{"scene_source",&PcSettings::scene_source},
     {"interpolation",&PcSettings::interpolation},{"crt_bezel",&PcSettings::crt_bezel},
@@ -322,7 +323,6 @@ void set_preset_options(PcSettings &s,const std::string &id) {
         s.geometry_detail=high?"enhanced":medium?"smoothed":"original";
         s.character_shading=high?"ultra":medium?"enhanced":"off";   // docs/NEXTGEN_OPTIONS_characters.md
         s.pickup_models=low?"off":"on";                              // docs/NEXTGEN_OPTIONS_props.md
-        s.world_props=high?"on":"off";
         s.color_grading="gothic";   // follows lighting_mood (one world style: Arcade | Enhanced)
         s.select_3d_models="off";                                    // runtime/select3d: removed (2D art redrawn instead)
         s.hd_world_textures="enhanced";
@@ -390,7 +390,6 @@ void set_preset_options(PcSettings &s,const std::string &id) {
     s.geometry_detail=enhanced?"smoothed":"original";
     s.character_shading=enhanced?"enhanced":"off";
     s.pickup_models=enhanced?"on":"off";
-    s.world_props="off";
     s.color_grading=enhanced?"gothic":"off";
     s.select_3d_models="off";   // runtime/select3d: removed; the select art is the redrawn 2D panels
     s.hd_world_textures=original?"original":"enhanced";
@@ -834,7 +833,6 @@ static void visit_enhancement_preset(EnhancementPreset preset,Visit visit) {
     field(&PcSettings::geometry_detail,     "original", "original", "smoothed", "smoothed", "ultra",    "enhanced", "ultra");
     field(&PcSettings::character_shading,   "off",      "off",      "enhanced", "enhanced", "ultra",    "ultra",    "ultra");
     field(&PcSettings::pickup_models,       "off",      "off",      "on",       "on",       "on",       "on",       "on");
-    field(&PcSettings::world_props,         "off",      "off",      "off",      "on",       "on",       "on",       "on");
     field(&PcSettings::color_grading,       "off",      "gothic",   "gothic",   "gothic",   "gothic",   "gothic",   "gothic");
     field(&PcSettings::hd_world_textures,   "original", "enhanced", "enhanced", "enhanced", "enhanced", "enhanced", "enhanced");
     field(&PcSettings::hd_hud_textures,     "original", "enhanced", "enhanced", "enhanced", "enhanced", "enhanced", "enhanced");
@@ -912,6 +910,7 @@ const std::vector<SettingInfo> &setting_catalog() {
         {"aspect_ratio","Display","Widescreen shape","4:3, 16:10, 16:9, 21:9, 32:9, auto, custom","auto",S::Live,"GDL_SCENE_ASPECT (re-read on Apply) with widescreen and the scene source on (4:3 and auto: the display's shape); wide views use the port-side cull, margin 1.15 (GDL_SCENE_CULL_MARGIN)",true},
         {"custom_aspect","Display","Custom aspect (width/height)","1.0-4.0","1.7777778",S::Live,"GDL_SCENE_ASPECT (re-read on Apply) when aspect_ratio=custom; values up to 1.3 give 4:3",true},
         {"hud_style","Display","HUD and text","original_pixels, high_res, inline","high_res",S::Live,"with the scene source on; GDL_HUD_STYLE at start, re-read on Apply"},
+        {"minimal_hud","Display","Minimal HUD","0, 1","0",S::Live,"with the scene source on: in levels the arcade's bottom HUD plates are replaced by one slim strip per player in the game, centred along the bottom (the split-screen HUD)"},
         {"hud_scale","Display","HUD scaling","fit, integer","fit",S::Live,"with the scene source on; GDL_HUD_SCALE at start, re-read on Apply",true},
         {"hud_filter","Display","HUD filter (fit)","sharp, nearest","sharp",S::Live,"with the scene source on; GDL_HUD_FILTER at start, re-read on Apply",true},
         {"safe_area","Display","Legacy widescreen play area","0.5-1.0","1",S::Stored,"Retained for old settings files. Gameplay movement and enemy activation always use the arcade's 4:3 limits."},
@@ -921,6 +920,7 @@ const std::vector<SettingInfo> &setting_catalog() {
         {"show_performance","Display","Performance overlay","0, 1","0",S::Live,""},
         {"pause_unfocused","Display","Pause when unfocused","0, 1","0",S::Live,""},
         {"update_check","Display","Check for updates","0, 1","1",S::Live,"once per run on the title screen; shows a small 'Update available' note only when a newer release is published, silent otherwise"},
+        {"fast_loading","Display","Fast loading","0, 1","0",S::Live,"off (default): the arcade's own timing; on: the level-loading movie (game state 0x400D) is fast-forwarded about 4x (the simulation runs unpaced and pacing is re-anchored when it ends), its sound faded out over 30 ms, discarded on the host while it runs fast and faded back in over 30 ms at 1:1 (the arcade-exact capture is untouched); applies at once; never online, in the stock arcade view (F9), in attract demos or while paused; GDL_FAST_LOADING=0/1 overrides; never changes gameplay"},
         {"skip_boot","Display","Skip start-up screens","0, 1","1",S::Live,"applies at the next start or board reset; skip intro pages through arcade inputs, then fade into the first attract gameplay"},
         {"renderer","Advanced","Renderer","software, gpu_exact, gpu_fast","gpu_fast",S::Bridged,"GDL_RENDERER and GDL_RENDER_EXACT; read once, so a change applies at the next start",true},
         {"internal_scale","Advanced","Internal resolution","1-8 (multiples of 512x384), 0 (match output)","0",S::Bridged,"GDL_RENDER_SCALE for gpu_fast; gpu_exact and software always render 1x",true},
@@ -990,7 +990,6 @@ const std::vector<SettingInfo> &setting_catalog() {
         {"geometry_detail","Surfaces","Geometry detail","original, smoothed, enhanced, ultra","original",S::Live,"GDL_SCENE_GEOMETRY (0, 1, 2, 3). Original uses the exact triangle list, Smoothed and Enhanced refine silhouettes on CPU, and Ultra adds adaptive GPU PN-triangle tessellation and high-budget surface displacement. Collision and gameplay stay unchanged."},
         {"character_shading","Surfaces","Character shading","off, enhanced, ultra","off",S::Live,"GDL_SCENE_CHARACTER_SHADING (off, enhanced, ultra). Heroes, enemies and bosses get a shading model per painted region instead of one generic surface: skin with soft scattering past the shadow line, metal armour with sharp highlights and reflections, cloth with a soft sheen, hair and fur with strand highlights, leather, and gems that glint (Ultra). A rim light follows the scene light and keeps characters readable in dark dungeons. Works with ray-traced lighting on or off. Costs under 0.1 ms on an RTX 4090 at 1440p; changing it recreates the scene renderer on Apply."},
         {"pickup_models","Surfaces","3D pickups","off, on","off",S::Live,"GDL_SCENE_PROPS (0, 1). Keys, apples and the hammer power-up are drawn as textured 3D models instead of the arcade's flat picture cards: gold, fruit skin, steel and wood with their own normal, roughness and metal maps, lit by the game's lights, casting and receiving ray-traced and path-traced light. They stand where the card stood, at its size, and turn like it. Other pickups keep their cards. Keys, food, bottles and the time and invulnerability icons carry a glint (a light sweep over the model, four-ray sparkles and a few drifting motes) so they stand out on a dark floor. Pickup behaviour is unchanged. No measurable cost on an RTX 4090; changing it recreates the scene renderer on Apply."},
-        {"world_props","Surfaces","3D barrels & chests","off, on","off",S::Live,"GDL_SCENE_WORLD_PROPS (0, 1). Replaces wooden, explosive and poison barrels and treasure chests with high-detail procedural 3D PBR models including articulated lids and coin mounds. Collision and gameplay stay unchanged."},
         {"color_grading","Post & HDR","Cinematic colour grading","off, subtle, gothic","off",S::Live,"GDL_SCENE_COLOR_GRADING (off, subtle, gothic). Per-realm dark gothic fantasy SDR split-toning and filmic contrast applied to 3D gameplay only. Never touches the HUD, text or menus. Follows lighting_mood since the single world style (Arcade | Enhanced): the stored value is not read.",true},
         {"select_3d_models","Surfaces","3D heroes on select screen (removed)","off, on","off",S::Stored,"the 3D heroes were removed; the select screen shows the redrawn 2D art whatever this says"},
         {"hd_world_textures","Surfaces","HD world textures","original, enhanced","original",S::Live,"GDL_HD_TEXTURES (0, 1). Uses bundled redrawn character outfits and the optional hd_textures pack for terrain, buildings and props. Unlisted textures keep their arcade art. Switches on Apply."},
@@ -1030,8 +1029,10 @@ const std::vector<SettingInfo> &setting_catalog() {
         {"console_saves","Play style","Save progress automatically","0, 1","1",S::Live,"heroes in a level are saved with the game's own commit (PassportPlayerCommit) every minute, when the pause menu opens and when the window closes; the save files are written within 2 s of a change (docs/console_play.md)"},
         {"free_play","Play style","Free play","0, 1","1",S::Live,"holds the I/O ASIC free-play bit (0x8020E214 bit 0): starting, joining and continuing need no coins; off: the operator's pricing (coins); local play only"},
         {"health_gold_cost","Play style","Health cost in gold","0-4 gold per health point","0.5",S::Live,"free play only: buying health and continuing cost this much gold per health point of one purchase (operator option, 300-1000 health); a top-up needs the full price; a continue with the price comes back at full health, without it free at half health; 0: free"},
-        {"health_hint","Play style","Buy health hint","smart, always, off","smart",S::Live,"free play with gold-priced health: a badge inside the bottom-right of a player's HUD plate shows the buy button (default Y / triangle / X, H or Keypad 4; rebind pN_health / pN_pad_health), a heart and the price; smart: only while that player's health is under 400 and they can pay, two heartbeats then still, dims after 6 s, beats again only after the health recovered over 600; always: whenever they can pay; off: never (runtime/ui/health_hint.h)"},
-        {"game_rate","Display","Game frame rate","arcade, 60, uncapped","uncapped",S::Live,"g_minFieldsPerFrame (0x8021CC34) held at 1 in a level being played (runtime/game_rate.h): the game runs its logic and drawing 60 times a second instead of 30, same game speed; 60 also caps presentation at 60, uncapped leaves it to the frame rate limit and interpolation. Local play only; demos, movies, replays keep 30"},
+        {"health_hint","Play style","Buy health hint","smart, always, off","smart",S::Live,"free play with gold-priced health: just under a player's HEALTH number in their HUD plate, their Buy health button (default Y / triangle / X, H or Keypad 4; rebind pN_health / pN_pad_health) and \"Buy\", whenever they can pay for a top-up (a slow heartbeat while health is under 400); hidden while a pick-up card covers the plate; smart and always behave the same; off: never (runtime/ui/health_hint.h)"},
+        {"game_rate","Display","Game frame rate","arcade, 60, uncapped","uncapped",S::Live,"g_minFieldsPerFrame (0x8021CC34) held at 1 in a level being played (runtime/game_rate.h): the game runs its logic and drawing 60 times a second instead of 30, same game speed; 60 also caps presentation at 60, uncapped leaves it to the frame rate limit and interpolation. Local play only; demos, movies, replays keep 30. A level that runs below 92% speed at 60 for 6 s falls back to 30 (Governor, runtime/game_rate.h; GDL_GAME_RATE_GOVERNOR=0 off)"},
+        {"splitscreen_2p_layout","Local Co-op","Two-player split screen","auto, side, stacked","auto",S::Live,"split screen (beta) with two players: side by side (each half the width, full height) or top and bottom (full width, half height); auto: side by side below a 2.0 picture aspect (4:3, 16:10, 16:9), top and bottom at 2.0 and wider (21:9, 32:9); GDL_SPLITSCREEN_LAYOUT=auto|side|stacked overrides it (runtime/scene_render/split_layout.h)"},
+        {"splitscreen_hud_size","Local Co-op","Player HUD size","small, normal, large","normal",S::Live,"split screen (beta): the size of each player's HUD strip at the bottom of their view (0.8x, 1x, 1.25x; runtime/ui/split_hud.h)"},
         {"boss_pace","Play style","Boss pace","arcade, balanced, fast","balanced",S::Live,"damage factor of each hero against bosses by heroes in play (table 0x801570B8, CritterHurt): arcade 1/0.5/0.3/0.2 for 1-4 players, balanced 2/0.9/0.55/0.4, fast 3/1.25/0.75/0.55; local play only (runtime/boss_pace.h)"},
         {"continue_countdown","Play style","Continue countdown","0, 1","0",S::Live,"off: the continue offer does not time out; Fight, Magic or Turbo still count it down to give up"},
         {"ingame_notifications","Play style","On-screen notifications","0, 1","0",S::Live,"off: hides the arcade's central parchment notification banners in play (turbo attack callouts, hints, tips, level-ups) by holding G_HELP_LIMIT (0x8021D0C8) at 0 and dismissing any active banner; on restores the arcade limit (0x80); local play only"},
@@ -1177,7 +1178,6 @@ std::vector<std::pair<std::string,std::string>> scene_option_environment(const P
     add("GDL_SCENE_GEOMETRY",settings.geometry_detail=="ultra"?"3":settings.geometry_detail=="enhanced"?"2":settings.geometry_detail=="smoothed"?"1":"0",settings.geometry_detail!="original");
     add("GDL_SCENE_CHARACTER_SHADING",settings.character_shading,settings.character_shading!="off");
     add("GDL_SCENE_PROPS",settings.pickup_models=="on"?"1":"0",settings.pickup_models!="off");   // 3D pickup models (scene_props.h)
-    add("GDL_SCENE_WORLD_PROPS",settings.world_props=="on"?"1":"0",settings.world_props!="off"); // 3D barrels & chests (world_props.gdlprop)
     add("GDL_SCENE_COLOR_GRADING",world_enhanced?"gothic":"off",world_enhanced);         // per-realm SDR cinematic grading (scene_grade.h)
     add("GDL_HD_TEXTURES",settings.hd_world_textures=="enhanced"?"1":"0",settings.hd_world_textures!="enhanced");
     add("GDL_HD_HUD",settings.hd_hud_textures=="enhanced"?"1":"0",settings.hd_hud_textures!="enhanced");

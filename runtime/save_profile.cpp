@@ -140,7 +140,11 @@ void open(const std::filesystem::path &folder){
     save_folder=folder;rows.clear();last_name.clear();retired.clear();++changes;
     const auto path=file();
     if(path.empty())return;
-    std::ifstream in(path,std::ios::binary);std::string line;
+    // A crash between the two renames of write_locked leaves only profile.txt.bak (the previous good save): read that instead of starting empty.
+    std::error_code rec_ec;
+    const auto bak=path.string()+".bak";
+    const bool use_bak=!std::filesystem::exists(path,rec_ec)&&std::filesystem::exists(bak,rec_ec);
+    std::ifstream in(use_bak?std::filesystem::path(bak):path,std::ios::binary);std::string line;
     while(std::getline(in,line)){
         const auto f=split_tabs(line);
         if(f.size()>=2&&f[0]=="last")last_name=f[1];

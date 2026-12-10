@@ -52,6 +52,8 @@ struct Toast {
     std::uint64_t start = 0;   // ms; 0 = still queued
 };
 inline constexpr std::uint64_t kShowMs = 6200;
+inline constexpr float kCardScale = 0.75f;   // card size relative to the original 600 px design (smaller: less distracting)
+inline constexpr float kSmallTextBoost = 1.1f;   // header, tier tag and description: ~83% of the original sizes
 
 inline void push(std::deque<Toast> &queue, const achievements::Definition *def) { queue.push_back({def, 0}); }
 inline bool active(const std::deque<Toast> &queue) { return !queue.empty(); }
@@ -111,7 +113,7 @@ inline ImRect placement(ImVec2 view_pos, ImVec2 view_size, float s, float h) {
     const float guard = std::max(300.0f * s, view_size.x * 0.35f) + std::round(26 * s);
     const float right = view_pos.x + view_size.x - margin;
     float w = std::min(want_w, right - (cx + guard)), y = view_pos.y + margin;
-    if (w < std::round(420 * s)) {
+    if (w < want_w) {   // never squeeze the card: the header and tier tag need its full width
         w = std::min(want_w, view_size.x - 2 * margin);
         y = view_pos.y + std::round(view_size.y * 0.13f) + margin;
     }
@@ -124,19 +126,23 @@ inline void draw(ImDrawList *list, ImVec2 view_pos, ImVec2 view_size, float ui_s
     using namespace detail;
     while (!queue.empty() && queue.front().start && now >= queue.front().start + kShowMs) queue.pop_front();
     if (queue.empty() || view_size.x < 64 || view_size.y < 64) return;
+    if (!queue.front().def) { queue.pop_front(); return; }   // no definition to show: drop it, never dereference null
     Toast &t = queue.front();
     if (!t.start) t.start = now;
     const auto *d = t.def;
-    const float s = std::clamp(view_size.y / 1080.0f, 0.55f, 3.0f) * std::clamp(ui_scale, 0.75f, 2.0f);
+    const float s = kCardScale * std::clamp(view_size.y / 1080.0f, 0.55f, 3.0f) * std::clamp(ui_scale, 0.75f, 2.0f);
     const float age = float(now - std::min(now, t.start)), left = float(t.start + kShowMs - std::min(now, t.start + kShowMs));
     const float in = std::clamp(age / 520.0f, 0.0f, 1.0f), out = std::clamp(left / 520.0f, 0.0f, 1.0f);
     const float alpha = std::min(std::clamp(age / 160.0f, 0.0f, 1.0f), out);
     // Fonts and text layout first: the card is as tall as its (wrapped) description needs.
     ImFont *gothic = menu_theme::gothic_font(), *body = ui::font(ui::Font::Regular);
+    if (!gothic) gothic = body;   // the gothic face failed to load
     const float width = placement(view_pos, view_size, s, 0).GetWidth();
     const float cut = std::round(16 * s), mr = std::round(44 * s);
     const float tx = std::round(cut + 10 * s + mr * 2.72f + 14 * s), text_w = width - tx - cut - std::round(6 * s);   // relative to a.x
-    const float hsz = std::round(24 * s), tsz0 = std::round(46 * s), dsz = std::round(22 * s), dline = std::round(dsz * 1.1f);
+    // Small text shrinks less than the card (the faces lose their word gaps and even spacing below ~15 px at 1080 lines).
+    const float ts = s * kSmallTextBoost;
+    const float hsz = std::round(24 * ts), tsz0 = std::round(46 * s), dsz = std::round(22 * ts), dline = std::round(dsz * 1.1f);
     std::string lines[3];
     int line_count = 0;
     {
@@ -265,9 +271,9 @@ inline void draw(ImDrawList *list, ImVec2 view_pos, ImVec2 view_size, float ui_s
     const float x0 = a.x + tx, x1 = x0 + text_w, hy = a.y + std::round(14 * s);
     // tier and points tag: "Heroic  25" in a pointed tag
     const std::string pts = std::to_string(d->points), tn = achievements::tier_name(d->tier);
-    const float csz = std::round(21 * s), psz = std::round(27 * s);
+    const float csz = std::round(21 * ts), psz = std::round(27 * ts);
     const float tn_w = gothic->CalcTextSizeA(csz, FLT_MAX, 0, tn.c_str()).x, pt_w = gothic->CalcTextSizeA(psz, FLT_MAX, 0, pts.c_str()).x;
-    const float chip_h = std::round(32 * s), tip = std::round(chip_h * 0.5f), chip_w = std::round(tn_w + pt_w + 12 * s + tip * 1.8f);
+    const float chip_h = std::round(32 * ts), tip = std::round(chip_h * 0.5f), chip_w = std::round(tn_w + pt_w + 12 * s + tip * 1.8f);
     const ImVec2 ca(std::round(x1 - chip_w), std::round(hy + hsz * 0.55f - chip_h * 0.5f)), cb(ca.x + chip_w, ca.y + chip_h);
     auto chip = [&]() {
         list->PathLineTo(ImVec2(ca.x, ca.y + tip)); list->PathLineTo(ImVec2(ca.x + tip * 0.6f, ca.y));
@@ -311,7 +317,7 @@ inline void draw(ImDrawList *list, ImVec2 view_pos, ImVec2 view_size, float ui_s
     // More unlocks waiting: a small "+N" tag hanging under the card.
     if (queue.size() > 1) {
         const std::string more = "+" + std::to_string(queue.size() - 1);
-        const float msz = std::round(21 * s);
+        const float msz = std::round(21 * ts);
         ImFont *head = gothic;
         const ImVec2 me = head->CalcTextSizeA(msz, FLT_MAX, 0, more.c_str());
         const ImVec2 mp(std::round(b.x - cut - me.x - 4 * s), std::round(b.y + 6 * s));

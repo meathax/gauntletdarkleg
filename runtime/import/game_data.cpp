@@ -25,7 +25,18 @@ namespace gdl::import {
 namespace fs=std::filesystem;
 namespace {
 std::string u8(const fs::path &p){const auto s=p.u8string();return std::string(s.begin(),s.end());}
-fs::path from_u8(const std::string &s){return fs::u8path(s);}
+fs::path from_u8(const std::string &s){
+#ifdef __cpp_char8_t
+    return fs::path(std::u8string(s.begin(),s.end()));   // C++20: u8path is deprecated
+#else
+    return fs::u8path(s);
+#endif
+}
+bool same_name_ci(const std::string &a,const std::string &b){   // ZIP member names: ASCII case-insensitive (Linux file names are not)
+    if(a.size()!=b.size())return false;
+    for(size_t i=0;i<a.size();++i){char x=a[i],y=b[i];if(x>='A'&&x<='Z')x=char(x+32);if(y>='A'&&y<='Z')y=char(y+32);if(x!=y)return false;}
+    return true;
+}
 std::string hex32(uint32_t v){char t[16];std::snprintf(t,sizeof t,"%08x",v);return t;}
 std::string mib(uint64_t bytes){char t[32];std::snprintf(t,sizeof t,"%.1f GB",double(bytes)/1e9);return t;}
 uint16_t le16(const uint8_t *p){return uint16_t(p[0]|(p[1]<<8));}
@@ -47,8 +58,10 @@ struct Writer {
 };
 void write_atomically(const fs::path &target,const std::string &bytes){
     auto tmp=target;tmp+=".tmp";
-    {Writer w(tmp);w.write(bytes.data(),bytes.size());w.close();}
-    std::error_code ec;fs::rename(tmp,target,ec);
+    std::error_code ec;
+    try{Writer w(tmp);w.write(bytes.data(),bytes.size());w.close();}
+    catch(...){fs::remove(tmp,ec);throw;}   // a full disk leaves no half-written temporary behind
+    fs::rename(tmp,target,ec);
     if(ec){fs::remove(tmp,ec);throw std::runtime_error("cannot replace "+u8(target));}
 }
 std::string now_text(){
@@ -90,7 +103,7 @@ std::vector<uint8_t> zip_read(std::ifstream &in,uint64_t file_size,const ZipMemb
     uint8_t lh[30];in.seekg(m.local);in.read(reinterpret_cast<char*>(lh),30);
     if(!in||le32(lh)!=0x04034b50u)throw std::runtime_error(label+": "+m.name+" is damaged (bad local header).");
     const uint64_t start=uint64_t(m.local)+30+le16(lh+26)+le16(lh+28);
-    if(start+m.packed>file_size||m.size>64u*1024*1024)throw std::runtime_error(label+": "+m.name+" is damaged (data out of range).");
+    if(start+m.packed>file_size||m.size>64u*1024*1024||m.packed>128u*1024*1024)throw std::runtime_error(label+": "+m.name+" is damaged (data out of range).");
     std::vector<uint8_t> packed(m.packed);in.seekg(std::streamoff(start));in.read(reinterpret_cast<char*>(packed.data()),std::streamsize(m.packed));
     if(!in)throw std::runtime_error(label+": cannot read "+m.name+".");
     if(m.method==0)return packed;
@@ -111,7 +124,7 @@ std::map<std::string,std::string> read_ini(const fs::path &p){
 // one sequential loop; the first-boot import was bound by single-threaded LZMA/FLAC decoding (about 35 s).
 std::string decompress_chd(const fs::path &disk,const ChdInfo &info,Writer &w,Progress &progress){
     const uint64_t logical=info.logical_bytes;const uint32_t hb=info.hunk_bytes;
-    if(!hb)throw std::runtime_error("the CHD has no hunk size");
+    if(!hb||hb>(64u<<20))throw std::runtime_error("the CHD has an unusable hunk size ("+std::to_string(hb)+" bytes)");   // the ring below is sized from it
     const uint64_t needed=std::min<uint64_t>(info.total_hunks,(logical+hb-1)/hb);
     const uint32_t per_batch=std::max<uint32_t>(1,(4u<<20)/hb);
     const uint64_t batches=(needed+per_batch-1)/per_batch;
@@ -233,7 +246,7 @@ void verify_rom_set(const fs::path &rom_zip){
     const auto members=zip_directory(in,size,label);
     for(const auto &want:kRomFiles){
         const ZipMember *m=nullptr;
-        for(const auto &x:members){const auto slash=x.name.find_last_of("/\\");if((slash==std::string::npos?x.name:x.name.substr(slash+1))==want.name){m=&x;break;}}
+        for(const auto &x:members){const auto slash=x.name.find_last_of("/\\");if(same_name_ci(slash==std::string::npos?x.name:x.name.substr(slash+1),want.name)){m=&x;break;}}
         if(!m)throw std::runtime_error(label+" does not contain "+want.name+" ("+want.what+"). This is not the MAME gauntdl ROM set, or an incomplete one."+where);
         const auto bytes=zip_read(in,size,*m,label);
         const uint32_t crc=crc32(bytes.data(),bytes.size());
@@ -264,6 +277,8 @@ GameData import_game_data(const fs::path &folder,const fs::path &rom_zip,const f
         std::error_code ec;
         fs::create_directories(folder,ec);
         if(!fs::is_directory(folder,ec))throw std::runtime_error("Cannot create the data folder:\n"+u8(folder));
+        // Leftovers of an import that was killed: partial copies are never used, remove them (a retry would truncate them anyway).
+        for(const char *stale:{"gauntdl.img.partial","vmunix.elf.tmp","gauntdl.zip.tmp","game_data.ini.tmp"})fs::remove(folder/stale,ec);
         stage(Stage::CheckingRoms,0,u8(rom_zip.filename()));
         verify_rom_set(rom_zip);
         cancelled(progress);
@@ -308,6 +323,7 @@ GameData import_game_data(const fs::path &folder,const fs::path &rom_zip,const f
                 }catch(const std::exception &e){
                     w.out.close();std::error_code e2;fs::remove(partial,e2);
                     if(progress.cancel.load())throw;
+                    if(std::string(e.what()).rfind("cannot write",0)==0||std::string(e.what()).rfind("cannot create",0)==0)throw;   // disk full etc.: not the CHD's fault
                     throw std::runtime_error(u8(disk.filename())+" is damaged: "+e.what()+". Get a good copy of the CHD (MAME's -verify reports damaged CHDs)."+where);
                 }
             }

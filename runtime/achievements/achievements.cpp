@@ -185,6 +185,7 @@ struct Tracker::State {
         unlocked[d.key] = unix_now();
         fresh.push_back(&d);
         dirty = true;
+        last_save = {};   // save at the end of this poll: an unlock lost to a crash would fire (and pop up) again
         std::cout << "Achievement unlocked: " << d.title << " (" << d.points << ")" << std::endl;
         launcher.event(std::string("ach_") + d.key, frame);
     }
@@ -330,8 +331,8 @@ void Tracker::poll(const ReadWord &read) {
         const int realm = int(level >> 8);
         if (realm >= 1 && realm <= 11) s.realms_seen |= 1u << realm;
         if (realm == 12) {
-            const uint32_t bit = 1u << (level & 0xFFu);
-            if (!(s.secrets & bit)) { s.secrets |= bit; s.dirty = true; }
+            const uint32_t bit = (level & 0xFFu) < 32 ? 1u << (level & 0xFFu) : 0u;   // shift by >= 32 is undefined
+            if (bit && !(s.secrets & bit)) { s.secrets |= bit; s.dirty = true; }
             s.unlock_id(14, frame);
         }
     }

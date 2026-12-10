@@ -65,7 +65,7 @@ bool LauncherClient::connect(const std::string &version) {
         if (GetLastError() != ERROR_PIPE_BUSY || !WaitNamedPipeA(path.c_str(), 1000)) break;
     }
     if (h == INVALID_HANDLE_VALUE) return false;
-    DWORD mode = PIPE_READMODE_BYTE;
+    DWORD mode = PIPE_READMODE_BYTE | PIPE_NOWAIT;   // a full pipe makes WriteFile return at once (send_line bounds the wait)
     SetNamedPipeHandleState(h, &mode, nullptr, nullptr);
     pipe_ = h;
 #else
@@ -95,10 +95,14 @@ bool LauncherClient::send_line(const std::string &json) {
     if (!connected_) return false;
     const std::string line = json + "\n";
 #ifdef _WIN32
-    DWORD written = 0;
-    if (!WriteFile(static_cast<HANDLE>(pipe_), line.data(), DWORD(line.size()), &written, nullptr) || written != line.size()) {
-        close();
-        return false;
+    size_t sent = 0;
+    int stalls = 0;   // a launcher that stops reading must not hang the game thread: give up after about 0.25 s (as on Linux)
+    while (sent < line.size()) {
+        DWORD written = 0;
+        if (!WriteFile(static_cast<HANDLE>(pipe_), line.data() + sent, DWORD(line.size() - sent), &written, nullptr)) { close(); return false; }
+        if (written) { sent += written; continue; }
+        if (++stalls >= 250) { close(); return false; }
+        Sleep(1);
     }
 #else
     size_t sent = 0;

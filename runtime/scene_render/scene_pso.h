@@ -1,0 +1,360 @@
+#pragma once
+// Pipeline state creation for the scene renderer: counters for "late" creations (after the renderer was built), and an
+// ID3D12PipelineLibrary that keeps the driver's compiled pipelines on disk between runs (next to the .cso cache).
+//
+//   GDL_SCENE_PSO_LOG=1            one stderr line per pipeline created after construction ("late"), and a summary
+//   GDL_SCENE_PIPELINE_LIBRARY=0   switches the on-disk pipeline library off
+//
+// Threads: create_graphics / create_compute may be called from any thread. The library object is guarded by one mutex
+// (Load / Store / Serialize); the driver's Create* call itself runs outside the lock, so misses compile in parallel.
+// A pipeline library is a pure cache: any failure (missing file, other driver, other adapter, damaged blob, E_INVALIDARG,
+// D3D12_ERROR_ADAPTER_NOT_FOUND, D3D12_ERROR_DRIVER_VERSION_MISMATCH) falls back to an empty library or to plain creation.
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <mutex>
+#include <exception>
+#include <functional>
+#include <string>
+#include <thread>
+#include <vector>
+#include <windows.h>
+#include <d3d12.h>
+#include <dxgi1_4.h>
+#include "../shader_disk_cache.h"     // (relative: the ray-tracing headers bring this file into targets without runtime/ on their path)
+
+#define GDL_PSO_STR2(x) #x
+#define GDL_PSO_STR(x) GDL_PSO_STR2(x)
+#define GDL_PSO_SITE (__FILE__ ":" GDL_PSO_STR(__LINE__))
+
+namespace gdl::pso {
+
+struct Counters {
+    std::atomic<uint32_t> created{0}, late{0}, lib_hits{0}, lib_misses{0};
+    std::atomic<uint64_t> late_us{0}, create_us{0}, hash_us{0}, lock_wait_us{0};
+};
+inline Counters& counters() { static Counters c; return c; }
+// Renderers under construction (any thread): a creation while this is 0 happens in a frame, which is a "late" one.
+inline std::atomic<int>& building() { static std::atomic<int> b{0}; return b; }
+struct BuildScope {
+    BuildScope() { building().fetch_add(1); }
+    ~BuildScope() { building().fetch_sub(1); }
+};
+inline bool log_on() {
+    static const bool v = [] { const char* e = std::getenv("GDL_SCENE_PSO_LOG"); return e && std::atoi(e) != 0; }();
+    return v;
+}
+inline bool library_enabled() {
+    static const bool v = [] { const char* e = std::getenv("GDL_SCENE_PIPELINE_LIBRARY"); return !(e && std::atoi(e) == 0); }();
+    return v;
+}
+inline const char* short_site(const char* site) {
+    const char* s = site;
+    for (const char* p = site; *p; ++p) if (*p == '/' || *p == '\\') s = p + 1;
+    return s;
+}
+
+inline void note(const char* site, uint64_t key, double ms, bool hit) {
+    Counters& c = counters();
+    c.created.fetch_add(1, std::memory_order_relaxed);
+    c.create_us.fetch_add(static_cast<uint64_t>(ms * 1000.0), std::memory_order_relaxed);
+    if (building().load(std::memory_order_relaxed) == 0) {
+        c.late.fetch_add(1, std::memory_order_relaxed);
+        c.late_us.fetch_add(static_cast<uint64_t>(ms * 1000.0), std::memory_order_relaxed);
+        if (log_on()) std::fprintf(stderr, "SCENE PSO late: %s key=%08llx %.2f ms%s\n", short_site(site), static_cast<unsigned long long>(key), ms, hit ? " (library)" : "");
+    }
+}
+
+// ---- hashing of a pipeline description (stable across runs: no pointers)
+struct Hasher {
+    uint64_t h = 0x9E3779B97F4A7C15ull;
+    void mix(uint64_t v) { h ^= v; h *= 0xff51afd7ed558ccdull; h ^= h >> 32; h *= 0xc4ceb9fe1a85ec53ull; h ^= h >> 29; }
+    void u(uint64_t v) { mix(v); }
+    void bytes(const void* p, size_t n) {
+        const uint8_t* b = static_cast<const uint8_t*>(p);
+        mix(n);
+        size_t i = 0;
+        for (; i + 8 <= n; i += 8) { uint64_t w; std::memcpy(&w, b + i, 8); mix(w); }
+        uint64_t t = 0;
+        std::memcpy(&t, b + i, n - i);
+        mix(t);
+    }
+    void str(const char* s) { bytes(s ? s : "", s ? std::strlen(s) : 0); }
+    void code(const D3D12_SHADER_BYTECODE& c) { bytes(c.pShaderBytecode, c.pShaderBytecode ? c.BytecodeLength : 0); }
+    void flt(float f) { uint32_t v; std::memcpy(&v, &f, 4); mix(v); }
+};
+inline uint64_t hash_desc(const D3D12_GRAPHICS_PIPELINE_STATE_DESC& d, const char* site) {
+    Hasher x;
+    x.str(site);
+    x.code(d.VS); x.code(d.PS); x.code(d.DS); x.code(d.HS); x.code(d.GS);
+    x.u(d.StreamOutput.NumEntries);
+    x.u(d.BlendState.AlphaToCoverageEnable); x.u(d.BlendState.IndependentBlendEnable);
+    for (const D3D12_RENDER_TARGET_BLEND_DESC& r : d.BlendState.RenderTarget) {
+        x.u(r.BlendEnable); x.u(r.LogicOpEnable); x.u(r.SrcBlend); x.u(r.DestBlend); x.u(r.BlendOp);
+        x.u(r.SrcBlendAlpha); x.u(r.DestBlendAlpha); x.u(r.BlendOpAlpha); x.u(r.LogicOp); x.u(r.RenderTargetWriteMask);
+    }
+    x.u(d.SampleMask);
+    const D3D12_RASTERIZER_DESC& z = d.RasterizerState;
+    x.u(z.FillMode); x.u(z.CullMode); x.u(z.FrontCounterClockwise); x.u(static_cast<uint32_t>(z.DepthBias)); x.flt(z.DepthBiasClamp);
+    x.flt(z.SlopeScaledDepthBias); x.u(z.DepthClipEnable); x.u(z.MultisampleEnable); x.u(z.AntialiasedLineEnable);
+    x.u(z.ForcedSampleCount); x.u(z.ConservativeRaster);
+    const D3D12_DEPTH_STENCIL_DESC& s = d.DepthStencilState;
+    x.u(s.DepthEnable); x.u(s.DepthWriteMask); x.u(s.DepthFunc); x.u(s.StencilEnable); x.u(s.StencilReadMask); x.u(s.StencilWriteMask);
+    for (const D3D12_DEPTH_STENCILOP_DESC* o : {&s.FrontFace, &s.BackFace}) { x.u(o->StencilFailOp); x.u(o->StencilDepthFailOp); x.u(o->StencilPassOp); x.u(o->StencilFunc); }
+    x.u(d.InputLayout.NumElements);
+    for (UINT i = 0; i < d.InputLayout.NumElements; ++i) {
+        const D3D12_INPUT_ELEMENT_DESC& e = d.InputLayout.pInputElementDescs[i];
+        x.str(e.SemanticName); x.u(e.SemanticIndex); x.u(e.Format); x.u(e.InputSlot); x.u(e.AlignedByteOffset); x.u(e.InputSlotClass); x.u(e.InstanceDataStepRate);
+    }
+    x.u(d.IBStripCutValue); x.u(d.PrimitiveTopologyType); x.u(d.NumRenderTargets);
+    for (DXGI_FORMAT f : d.RTVFormats) x.u(f);
+    x.u(d.DSVFormat); x.u(d.SampleDesc.Count); x.u(d.SampleDesc.Quality); x.u(d.NodeMask); x.u(d.Flags);
+    return x.h;
+}
+inline uint64_t hash_desc(const D3D12_COMPUTE_PIPELINE_STATE_DESC& d, const char* site) {
+    Hasher x;
+    x.str(site); x.code(d.CS); x.u(d.NodeMask); x.u(d.Flags);
+    return x.h;
+}
+
+// ---- the library
+class Library {
+public:
+    // Opens (or replaces) the library for this device. `dir` is the UTF-8 folder of the .cso cache; `stamp` identifies
+    // the code that builds the descriptions (a new executable starts a new library file).
+    void open(ID3D12Device* dev, const std::string& dir, const std::string& stamp) {
+        if (!dev || dir.empty() || !library_enabled()) return;
+        std::lock_guard<std::mutex> g(m_);
+        if (dev_ == dev && lib_) return;
+        save_locked();
+        close_locked();
+        dev_ = dev;
+        ID3D12Device1* dev1 = nullptr;
+        if (FAILED(dev->QueryInterface(__uuidof(ID3D12Device1), reinterpret_cast<void**>(&dev1))) || !dev1) return;
+        dev1_ = dev1;
+        file_ = dir + "/pipeline_lib_" + adapter_key(dev) + "_" + hex(Hasher_of(stamp)) + ".bin";
+        std::string bytes;
+        bool loaded = false;
+        if (gdl::shader_cache_read_any(file_, bytes, size_t(1) << 30)) {
+            blobs_.emplace_back(std::move(bytes));
+            const std::string& b = blobs_.back();       // the library reads this memory for as long as it lives (kept in blobs_)
+            loaded = SUCCEEDED(dev1_->CreatePipelineLibrary(b.data(), b.size(), __uuidof(ID3D12PipelineLibrary), reinterpret_cast<void**>(&lib_))) && lib_;
+            if (!loaded) lib_ = nullptr;
+            // Loads are serialised per library object: more read-only objects over the same blob let the pre-creation threads load
+            // side by side (they only Load; every Store and the serialisation go through the main object, which holds all entries)
+            for (unsigned i = 0; loaded && i < kReaders; ++i)
+                if (FAILED(dev1_->CreatePipelineLibrary(b.data(), b.size(), __uuidof(ID3D12PipelineLibrary), reinterpret_cast<void**>(&rd_[i])))) rd_[i] = nullptr;
+        }
+        if (!loaded) {
+            if (FAILED(dev1_->CreatePipelineLibrary(nullptr, 0, __uuidof(ID3D12PipelineLibrary), reinterpret_cast<void**>(&lib_)))) lib_ = nullptr;
+        }
+        on_.store(lib_ != nullptr);
+        prune_old(dir);
+    }
+    bool active() const { return on_.load(std::memory_order_relaxed); }
+    HRESULT load_or_create(const D3D12_GRAPHICS_PIPELINE_STATE_DESC* d, uint64_t key, void** out, bool& hit) {
+        return go(key, out, hit, [&](ID3D12PipelineLibrary* l, const wchar_t* n, void** o) { return l->LoadGraphicsPipeline(n, d, __uuidof(ID3D12PipelineState), o); },
+                  [&](void** o) { return dev_->CreateGraphicsPipelineState(d, __uuidof(ID3D12PipelineState), o); });
+    }
+    HRESULT load_or_create(const D3D12_COMPUTE_PIPELINE_STATE_DESC* d, uint64_t key, void** out, bool& hit) {
+        return go(key, out, hit, [&](ID3D12PipelineLibrary* l, const wchar_t* n, void** o) { return l->LoadComputePipeline(n, d, __uuidof(ID3D12PipelineState), o); },
+                  [&](void** o) { return dev_->CreateComputePipelineState(d, __uuidof(ID3D12PipelineState), o); });
+    }
+    // Writes the library when something was stored since the last write (atomic temp + rename; failures are ignored).
+    void save() { std::lock_guard<std::mutex> g(m_); save_locked(); }
+    ID3D12Device* device() const { return dev_; }
+
+private:
+    static uint64_t Hasher_of(const std::string& s) { Hasher h; h.bytes(s.data(), s.size()); return h.h; }
+    static std::string hex(uint64_t v) { char b[20]; std::snprintf(b, sizeof b, "%016llx", static_cast<unsigned long long>(v)); return b; }
+    static std::string adapter_key(ID3D12Device* dev) {
+        std::string k = "unknown";
+        IDXGIFactory4* f = nullptr;
+        if (SUCCEEDED(CreateDXGIFactory1(__uuidof(IDXGIFactory4), reinterpret_cast<void**>(&f))) && f) {
+            IDXGIAdapter1* a = nullptr;
+            if (SUCCEEDED(f->EnumAdapterByLuid(dev->GetAdapterLuid(), __uuidof(IDXGIAdapter1), reinterpret_cast<void**>(&a))) && a) {
+                DXGI_ADAPTER_DESC1 ad{};
+                LARGE_INTEGER umd{};
+                a->GetDesc1(&ad);
+                if (FAILED(a->CheckInterfaceSupport(__uuidof(IDXGIDevice), &umd))) umd.QuadPart = 0;
+                char b[96];
+                std::snprintf(b, sizeof b, "%04x_%04x_%02x_%016llx", ad.VendorId, ad.DeviceId, ad.Revision, static_cast<unsigned long long>(umd.QuadPart));
+                k = b;
+                a->Release();
+            }
+            f->Release();
+        }
+        return k;
+    }
+    // other builds' files of this adapter that have not been written for a day: the executables that made them are gone
+    void prune_old(const std::string& dir) {
+        const std::string mine = file_.substr(dir.size() + 1);
+        const std::string prefix = mine.substr(0, mine.rfind('_') + 1);
+        WIN32_FIND_DATAW fd;
+        const std::wstring w = gdl::shader_cache_wide(dir) + L"\\" + gdl::shader_cache_wide(prefix) + L"*.bin";
+        HANDLE h = FindFirstFileW(w.c_str(), &fd);
+        if (h == INVALID_HANDLE_VALUE) return;
+        FILETIME now;
+        GetSystemTimeAsFileTime(&now);
+        const uint64_t n = (uint64_t(now.dwHighDateTime) << 32) | now.dwLowDateTime;
+        do {
+            const uint64_t t = (uint64_t(fd.ftLastWriteTime.dwHighDateTime) << 32) | fd.ftLastWriteTime.dwLowDateTime;
+            std::string name;
+            for (const wchar_t* c = fd.cFileName; *c; ++c) name.push_back(static_cast<char>(*c));
+            if (name != mine && n > t && n - t > 864000000000ull) DeleteFileW((gdl::shader_cache_wide(dir) + L"\\" + fd.cFileName).c_str());
+        } while (FindNextFileW(h, &fd));
+        FindClose(h);
+    }
+    template <class Load, class Make>
+    HRESULT go(uint64_t key, void** out, bool& hit, Load load, Make make) {
+        hit = false;
+        wchar_t name[24];
+        std::swprintf(name, 24, L"p%016llx", static_cast<unsigned long long>(key));
+        // one slot per thread, handed out in turn: the threads of one parallel_for pool (12 at most) get slots of their own, where
+        // a hash of the thread id put several on one lock (the large ray-query pipelines take ~40 ms each to load)
+        static std::atomic<unsigned> next_slot{0};
+        thread_local const unsigned slot = next_slot.fetch_add(1, std::memory_order_relaxed);
+        const unsigned reader = slot % (kReaders + 1);
+        if (reader > 0 && rd_[reader - 1]) {         // a read-only object over the saved blob: its own lock, so threads load in parallel
+            std::lock_guard<std::mutex> g(rm_[reader - 1]);
+            if (rd_[reader - 1]) {
+                const HRESULT hr = load(rd_[reader - 1], name, out);
+                if (SUCCEEDED(hr) && *out) { hit = true; counters().lib_hits.fetch_add(1, std::memory_order_relaxed); return hr; }
+                *out = nullptr;
+            }
+        }
+        {
+            const auto w0 = std::chrono::steady_clock::now();
+            std::lock_guard<std::mutex> g(m_);
+            counters().lock_wait_us.fetch_add(static_cast<uint64_t>(std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - w0).count()), std::memory_order_relaxed);
+            if (lib_) {
+                const HRESULT hr = load(lib_, name, out);
+                if (SUCCEEDED(hr) && *out) { hit = true; counters().lib_hits.fetch_add(1, std::memory_order_relaxed); return hr; }
+                *out = nullptr;
+                if (hr == D3D12_ERROR_DRIVER_VERSION_MISMATCH || hr == D3D12_ERROR_ADAPTER_NOT_FOUND) reset_locked();   // the blob is for another driver
+            }
+        }
+        counters().lib_misses.fetch_add(1, std::memory_order_relaxed);
+        const HRESULT hr = make(out);              // outside the lock: misses compile in parallel
+        if (SUCCEEDED(hr) && *out) {
+            std::lock_guard<std::mutex> g(m_);
+            if (lib_) {
+                ID3D12PipelineState* ps = static_cast<ID3D12PipelineState*>(*out);
+                if (SUCCEEDED(lib_->StorePipeline(name, ps))) dirty_ = true;      // E_INVALIDARG (name taken) leaves the library as it is
+            }
+        }
+        return hr;
+    }
+    void drop_readers() {   // (only called with m_ held, before any pipeline is stored in the new library)
+        for (unsigned i = 0; i < kReaders; ++i) { std::lock_guard<std::mutex> g(rm_[i]); rd_[i] = nullptr; }
+    }
+    void reset_locked() {   // a library that cannot serve this driver: start an empty one (the old object and its blob stay alive, pipelines may reference them)
+        lib_ = nullptr;
+        drop_readers();
+        if (dev1_ && SUCCEEDED(dev1_->CreatePipelineLibrary(nullptr, 0, __uuidof(ID3D12PipelineLibrary), reinterpret_cast<void**>(&lib_)))) dirty_ = true;
+        else lib_ = nullptr;
+        on_.store(lib_ != nullptr);
+    }
+    void save_locked() {
+        if (!lib_ || !dirty_ || file_.empty()) return;
+        const SIZE_T n = lib_->GetSerializedSize();
+        if (n == 0) return;
+        std::vector<uint8_t> buf(n);
+        if (SUCCEEDED(lib_->Serialize(buf.data(), n)) && gdl::shader_cache_store(file_, buf.data(), n)) dirty_ = false;
+    }
+    void close_locked() {   // objects are kept (pipelines of a replaced device may still reference them); only the state is dropped
+        lib_ = nullptr; on_.store(false); drop_readers(); dev1_ = nullptr; dev_ = nullptr; dirty_ = false; file_.clear();
+    }
+    std::mutex m_;
+    ID3D12Device* dev_ = nullptr;
+    ID3D12Device1* dev1_ = nullptr;
+    ID3D12PipelineLibrary* lib_ = nullptr;
+    static constexpr unsigned kReaders = 11;     // + the main object = the 12 threads parallel_for uses at most
+    ID3D12PipelineLibrary* rd_[kReaders] = {};
+    std::mutex rm_[kReaders];
+    std::vector<std::string> blobs_;     // the memory a library was created from (heap buffers: they do not move when the vector grows)
+    std::string file_;
+    bool dirty_ = false;
+    std::atomic<bool> on_{false};
+};
+inline Library& library() { static Library* l = new Library; return *l; }    // never destroyed: pipelines may outlive static destruction
+
+inline HRESULT create_graphics(ID3D12Device* dev, const D3D12_GRAPHICS_PIPELINE_STATE_DESC* d, const char* site, void** out, uint64_t key = 0) {
+    const auto t0 = std::chrono::steady_clock::now();
+    bool hit = false;
+    const uint64_t k = key ? key : hash_desc(*d, site);
+    counters().hash_us.fetch_add(static_cast<uint64_t>(std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count()), std::memory_order_relaxed);
+    HRESULT hr;
+    Library& lib = library();
+    if (lib.active() && lib.device() == dev) hr = lib.load_or_create(d, k, out, hit);
+    else hr = dev->CreateGraphicsPipelineState(d, __uuidof(ID3D12PipelineState), out);
+    note(site, k, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(), hit);
+    return hr;
+}
+inline HRESULT create_compute(ID3D12Device* dev, const D3D12_COMPUTE_PIPELINE_STATE_DESC* d, const char* site, void** out) {
+    const auto t0 = std::chrono::steady_clock::now();
+    bool hit = false;
+    const uint64_t k = hash_desc(*d, site);
+    HRESULT hr;
+    Library& lib = library();
+    if (lib.active() && lib.device() == dev) hr = lib.load_or_create(d, k, out, hit);
+    else hr = dev->CreateComputePipelineState(d, __uuidof(ID3D12PipelineState), out);
+    note(site, k, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(), hit);
+    return hr;
+}
+
+// fn(i) for i in [0, n) on a pool of threads (the calling thread works too); the first exception is rethrown after all joined.
+// GDL_SCENE_PSO_SERIAL=1 runs them one after the other on the calling thread (comparison runs).
+template <class F>
+void parallel_for(size_t n, F&& fn) {
+    if (n == 0) return;
+    static const bool serial = [] { const char* e = std::getenv("GDL_SCENE_PSO_SERIAL"); return e && std::atoi(e) != 0; }();
+    const unsigned hw = std::max(2u, std::thread::hardware_concurrency());
+    const size_t threads = serial ? 1 : std::min<size_t>(n, std::clamp(hw / 2u, 2u, 12u));
+    std::atomic<size_t> next{0};
+    std::exception_ptr first;
+    std::mutex em;
+    const auto work = [&] {
+        for (size_t i; (i = next.fetch_add(1)) < n;) {
+            try { fn(i); } catch (...) { std::lock_guard<std::mutex> g(em); if (!first) first = std::current_exception(); }
+        }
+    };
+    std::vector<std::thread> pool;
+    for (size_t t = 1; t < threads; ++t) pool.emplace_back(work);
+    work();
+    for (std::thread& t : pool) t.join();
+    if (first) std::rethrow_exception(first);
+}
+
+// A set of pipelines made side by side (the ray-traced lighting, its ReSTIR passes, the volume and the living fog collect theirs
+// here: runtime/gpu/rt). Each job creates one pipeline into its own slot. When one throws, the on_fail steps clear the "made"
+// markers of the sets in the batch, so a later call repeats the set instead of using half of it; the exception is rethrown.
+struct Batch {
+    std::vector<std::function<void()>> jobs, undo;
+    void add(std::function<void()> f) { jobs.push_back(std::move(f)); }
+    void on_fail(std::function<void()> f) { undo.push_back(std::move(f)); }
+    void run() {
+        if (jobs.empty()) return;
+        try { parallel_for(jobs.size(), [&](size_t i) { jobs[i](); }); }
+        catch (...) { for (auto& u : undo) u(); jobs.clear(); undo.clear(); throw; }
+        jobs.clear(); undo.clear();
+    }
+};
+
+// GDL_INIT_TIMING=1: wall time of each construction stage on stderr.
+struct StageTimer {
+    std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now(), last = t0;
+    bool on = [] { const char* e = std::getenv("GDL_INIT_TIMING"); return e && std::atoi(e) != 0; }() || log_on();
+    void stage(const char* what) {
+        if (!on) return;
+        const auto n = std::chrono::steady_clock::now();
+        std::fprintf(stderr, "SCENE INIT %-14s %8.1f ms (at %8.1f ms)\n", what, std::chrono::duration<double, std::milli>(n - last).count(), std::chrono::duration<double, std::milli>(n - t0).count());
+        last = n;
+    }
+};
+
+}  // namespace gdl::pso

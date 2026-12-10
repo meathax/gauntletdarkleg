@@ -110,6 +110,9 @@ public:
             auto& slot=pending_[p.offset];
             if(!slot.empty())return slot==p.payload;
             if(pending_bytes_+p.payload.size()>expected_)return false;
+            // A sender uses ~1100-byte chunks: far more waiting chunks than that means 1-byte
+            // chunks at scattered offsets, which would cost ~100x the declared size in map nodes.
+            if(pending_.size()>expected_/512+16){pending_.erase(p.offset);return false;}
             slot=p.payload;pending_bytes_+=slot.size();
             return true;
         }

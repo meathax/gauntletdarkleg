@@ -336,7 +336,13 @@ public:
             for(unsigned unit=0;unit<2;++unit) {
                 op.srv[unit]=0;
                 if(!(s.tex_present&(1u<<unit)))continue;
-                const auto& entry=textures_.at(s.tex[unit].hash);
+                const auto found=textures_.find(s.tex[unit].hash);
+                if(found==textures_.end()) {
+                    // never defined (a caller bug): skip this triangle instead of failing the whole renderer
+                    if(!missing_texture_logged_){missing_texture_logged_=true;std::fprintf(stderr,"D3D12: triangle skipped, texture %016llx was never defined\n",(unsigned long long)s.tex[unit].hash);}
+                    ++skipped_masked_;return;
+                }
+                const auto& entry=found->second;
                 op.srv[unit]=entry.slot;
                 (unit?op.constants.miplevel1:op.constants.miplevel0)=entry.first_lod;
             }
@@ -908,7 +914,7 @@ private:
     unsigned current_=0;
     uint64_t staging_used_=0,gpu_waits_=0,latches_=0,shader_cache_hits_=0;
     double shader_compile_ms_=0;
-    bool uploads_pending_=false;
+    bool uploads_pending_=false,missing_texture_logged_=false;
     Com<ID3D12RootSignature> scanout_root_;
     Com<ID3D12PipelineState> scanout_pso_;
     Com<ID3D12Resource> scanout_;

@@ -236,6 +236,17 @@ inline float gore_dryness(float age) {
     return u * u * (3.0f - 2.0f * u);
 }
 
+// Retained remains are timed: chunks go after about 30 s, blood on the floor after a minute. Each fades out over
+// the end of its life (chunks quickly, blood slowly) and is dropped once fully gone.
+inline constexpr float kGoreChunkLife = 30.0f, kGoreChunkFade = 4.0f;
+inline constexpr float kGoreBloodLife = 60.0f, kGoreBloodFade = 20.0f;
+
+// 1 while fresh, easing to 0 over the last `fade` seconds of `life`.
+inline float gore_life_fade(float age, float life, float fade) {
+    const float u = std::clamp((life - age) / std::max(0.001f, fade), 0.0f, 1.0f);
+    return u * u * (3.0f - 2.0f * u);
+}
+
 // Pools and splats spread out after they land instead of appearing at full size.
 inline float gore_spread(float age, float duration) {
     if (age <= 0.0f) return 0.0f;

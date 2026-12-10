@@ -72,6 +72,50 @@ inline void retune_clock(uint8_t *ram,size_t size,unsigned from,unsigned to){
     }
 }
 
+// Speed governor (2026-12-09). The 60 rate doubles the emulated CPU work in a level; a host CPU with less than about
+// twice the needed single-thread speed (measured headroom at 60 on an i9-13900KF: 46%, docs/benchmark.md) cannot hold
+// real time, and the game then runs slow (reported: 60% on a Ryzen 7 PRO 3700). The pacing records the real time it
+// gives up because the simulation is behind (pacing slips, microseconds). When a level at 60 loses more than 8% of real
+// time over two consecutive 3 s windows of board time, the level falls back to the arcade rate (30, unchanged CPU clock),
+// which costs half the emulation work. It retries at the next level; after two levels fall back it stays at the arcade
+// rate for the session. GDL_GAME_RATE_GOVERNOR=0 turns it off.
+struct Governor {
+    static constexpr uint64_t kWindow=750000000ull;   // 3 s of 250 MHz board time
+    static constexpr double kMinSpeed=0.92,kSlowMotion=0.75;   // below kSlowMotion one window is enough: nobody should play 3 more seconds of that
+    static constexpr uint64_t kSettle=750000000ull;   // 3 s of board time after a screen change before anything is measured
+    uint64_t start_cycles=0,start_slips=0,screen_cycles=0;
+    uint32_t screen_state=0;
+    // Every call, before feed(): the game state word (0x8021CC00).
+    void screen(uint32_t state,uint64_t board_cycles){if(state!=screen_state){screen_state=state;screen_cycles=board_cycles;}}
+    bool armed=false,tripped=false,latched=false;
+    int strikes=0,levels_tripped=0;
+    double last_speed=1.0;
+    // `measuring`: a level runs at 60 (or this governor holds it at 30). `in_level`: a level is in play.
+    // Returns true on the call that trips.
+    bool feed(bool measuring,bool in_level,uint64_t board_cycles,uint64_t slips_us){
+        static const bool off=[]{const char *v=std::getenv("GDL_GAME_RATE_GOVERNOR");return v&&*v=='0';}();
+        if(off)return false;
+        if(!in_level&&tripped&&!latched)tripped=false;   // the next level tries 60 again
+        // The first seconds after a screen change (hero select, map, the level itself) are its load: the picture is held
+        // while its textures and models are prepared and the simulation waits for that, which is real time lost to
+        // loading, not a slow CPU. Measured 2026-12-09 on an i9-13900KF: a four-player level fell back to 30 within 5 s
+        // of its start for that reason alone.
+        if(board_cycles<screen_cycles||board_cycles-screen_cycles<kSettle){armed=false;strikes=0;return false;}
+        if(tripped||!measuring){armed=false;strikes=0;return false;}
+        if(!armed||slips_us<start_slips||board_cycles<start_cycles){armed=true;start_cycles=board_cycles;start_slips=slips_us;return false;}
+        const uint64_t span=board_cycles-start_cycles;
+        if(span<kWindow)return false;
+        const double game_us=double(span)/250.0,lost_us=double(slips_us-start_slips);
+        last_speed=game_us/(game_us+lost_us);
+        start_cycles=board_cycles;start_slips=slips_us;
+        if(last_speed>=kMinSpeed){strikes=0;return false;}
+        if(++strikes<2&&last_speed>=kSlowMotion)return false;
+        tripped=true;strikes=0;armed=false;
+        if(++levels_tripped>=2)latched=true;
+        return true;
+    }
+};
+
 // GDL_GAME_RATE_LOG=1 (diagnostic): every 300 fields, the pictures the game drew per second (g_swapDoneCount 0x8021CC80
 // against g_vblCount 0x8021CC94) and the game state, on stderr.
 inline void log(const uint8_t *ram,size_t size){

@@ -44,6 +44,7 @@ struct Hooks {
     // Saves the presented back buffer as a binary PPM; false when nothing could be captured.
     std::function<bool(const std::string& ppm)> capture;
     std::function<uint64_t()> creations;          // renderer creations so far
+    std::function<bool()> rebuilding;             // optional: a new renderer is being built in the background (scene_source_rebuilding)
     std::function<unsigned()> last_result;        // trace code of the last presented frame (0 and 5: the 3D scene)
     std::function<void(uint32_t& game_state, uint32_t& vbl, uint64_t& captures)> capture_state;
     std::function<void(const Variables&)> apply;  // scene_source_apply

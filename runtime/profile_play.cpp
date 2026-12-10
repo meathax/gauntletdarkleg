@@ -146,9 +146,10 @@ bool apply_table(const std::vector<uint8_t> &t){
         if(!s.set)continue;
         const auto clash=[&]{for(int q=0;q<p;++q)if(next[size_t(q)].set&&next[size_t(q)].initials==s.initials&&next[size_t(q)].code==s.code)return true;return false;};
         for(int n=0;n<100&&clash();++n) {
-            char b[4];std::snprintf(b,sizeof b,"9%02d",(std::atoi(s.code.c_str())-900+1)%100);
-            s.code=b;
-            while(profile::reserved_code(s.code)){std::snprintf(b,sizeof b,"9%02d",(std::atoi(s.code.c_str())-900+1)%100);s.code=b;}
+            char b[4];
+            auto next_code=[&]{std::snprintf(b,sizeof b,"9%02d",(((std::atoi(s.code.c_str())-900+1)%100)+100)%100);s.code=b;};
+            next_code();
+            for(int r=0;r<100&&profile::reserved_code(s.code);++r)next_code();   // bounded: never spin on a full table
         }
     }
     std::lock_guard lock(seat_mutex);

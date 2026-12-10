@@ -582,11 +582,24 @@ void corners(ImDrawList *list, ImVec2 a, ImVec2 b, float size, ImU32 col) {
     theme::filigree(list, ImVec2(b.x - 2, b.y - 2), ImVec2(-1, -1), size, col);
 }
 
+// The saved heroes, copied and sorted again only when the save changed (draw() ran this every frame).
+const std::vector<profile::Hero> &cached_heroes() {
+    static std::vector<profile::Hero> list;
+    static uint64_t generation = 0;
+    static bool have = false;
+    if (!have || generation != profile::generation()) {
+        generation = profile::generation();
+        list = profile::heroes();
+        have = true;
+    }
+    return list;
+}
+
 }  // namespace
 
 HallOfHeroesScreen::HallOfHeroesScreen() {
     // Default to the active Continue hero save if present.
-    const auto saves = profile::heroes();
+    const auto &saves = cached_heroes();
     if (const auto active = profile::last()) {
         for (size_t i = 0; i < saves.size(); ++i)
             if (saves[i].name == active->name) { save_index_ = int(i); break; }
@@ -621,7 +634,7 @@ void HallOfHeroesScreen::move_selection(int delta) {
 }
 
 void HallOfHeroesScreen::cycle_save(int delta) {
-    const auto saves = profile::heroes();
+    const auto &saves = cached_heroes();
     if (saves.size() <= 1) return;
     save_index_ = (save_index_ + delta + int(saves.size())) % int(saves.size());
     selected_at_ = -1.0;
@@ -735,7 +748,7 @@ void HallOfHeroesScreen::draw(float ui_scale) {
     const float cx = std::round((head.Min.x + head.Max.x) * 0.5f);
 
     // ---- Current save game data.
-    const auto saves = profile::heroes();
+    const auto &saves = cached_heroes();
     SaveProgress save;
     if (!saves.empty()) {
         save_index_ = std::clamp(save_index_, 0, int(saves.size()) - 1);

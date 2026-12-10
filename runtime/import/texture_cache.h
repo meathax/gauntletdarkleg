@@ -24,6 +24,7 @@
 #include <unordered_map>
 #include <utility>
 #include <vector>
+#include "../user_data_path.h"
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -55,8 +56,9 @@ inline std::filesystem::path pack_path(bool hud=false) {
     std::filesystem::path folder;
     if(!hud){ std::lock_guard lock(path_mutex); folder=root; }
     if(folder.empty()){
-        const char* p=std::getenv(hud?"GDL_HUD_TEXTURE_DIR":"GDL_TEXTURE_DIR");
-        folder=p?std::filesystem::u8path(p):program_folder()/(hud?"hd_hud":"hd_textures");
+        // Wide environment on Windows (non-ASCII folders survive); not the deprecated u8path.
+        folder=gdl::env_path(hud?"GDL_HUD_TEXTURE_DIR":"GDL_TEXTURE_DIR");
+        if(folder.empty())folder=program_folder()/(hud?"hd_hud":"hd_textures");
     }
     std::error_code ec;
     if(std::filesystem::is_regular_file(folder/"index.txt",ec))return folder;
@@ -92,9 +94,11 @@ inline std::shared_ptr<const Index> read_index(std::filesystem::path folder, uin
     if(!next->pack.empty()){
         std::ifstream in(next->pack/"index.txt");std::string key,ext;
         while(in>>key>>ext){
-            if(key.size()!=16)continue;
+            // Keys become file names: no path separators or dots (a pack index must not reach outside its folder).
+            auto plain=[](const std::string& k){return k.find_first_of("/\\.:")==std::string::npos;};
+            if(key.size()!=16||!plain(key))continue;
             const size_t at=ext.find('@');
-            if(at!=std::string::npos){if(ext.size()-at-1!=16)continue;next->alias[key]=ext.substr(at+1);ext.resize(at);}
+            if(at!=std::string::npos){if(ext.size()-at-1!=16||!plain(ext.substr(at+1)))continue;next->alias[key]=ext.substr(at+1);ext.resize(at);}
             next->files[key]=ext=="png"?'p':ext=="webp"?'w':'j';
         }
     }

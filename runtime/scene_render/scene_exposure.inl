@@ -21,11 +21,29 @@
     float exposure_camera[12] = {};
     uint32_t exposure_game_state = 0, exposure_vbl = 0;
     float exposure_time = 0.0f;
+    // Split screen: every pane adapts on its own (scene_driver renders the panes one after another in a frame). The
+    // history above is the current slot's; the others wait here (slot 0: the whole picture, 1 + k: pane k).
+    struct ExposureHistory { bool reset = true, seen = false; float camera[12] = {}; uint32_t game_state = 0, vbl = 0; float time = 0.0f; };
+    ExposureHistory exposure_hist[ExposurePass::kSlots];
+    unsigned exposure_slot = 0, pane_slot = 0;   // pane_slot: set_pane_window
+    unsigned exposure_key = 0;                   // exposure history: 0 whole picture, 1 + player of the pane
+    unsigned sky_pane_slot = 0, fog_pane_slot = 0;
+    unsigned rt_pane_slot = 0;                   // pane_slot of the last RT frame (its history is that view's)
+    void exposure_use_slot(unsigned s) {
+        if (s == exposure_slot) return;
+        ExposureHistory& a = exposure_hist[exposure_slot];
+        a.reset = exposure_reset; a.seen = exposure_seen; std::memcpy(a.camera, exposure_camera, sizeof a.camera);
+        a.game_state = exposure_game_state; a.vbl = exposure_vbl; a.time = exposure_time;
+        const ExposureHistory& b = exposure_hist[s];
+        exposure_reset = b.reset; exposure_seen = b.seen; std::memcpy(exposure_camera, b.camera, sizeof b.camera);
+        exposure_game_state = b.game_state; exposure_vbl = b.vbl; exposure_time = b.time;
+        exposure_slot = s;
+    }
     uint64_t exposure_frames = 0, exposure_resets = 0;
     float exposure_knots[99] = {}, exposure_table[1536] = {};   // the DAC table the shader tables were built from, and they
     bool exposure_tables_valid = false;
     struct ExposureLogFile { FILE* f = nullptr; ~ExposureLogFile() { if (f) std::fclose(f); } } exposure_log;
-    struct ExposureSent { uint64_t frame = 0; float time = 0, dt = 0; bool reset = false; } exposure_sent[2];
+    struct ExposureSent { uint64_t frame = 0; float time = 0, dt = 0; bool reset = false; } exposure_sent[kFrameContexts];
 
     void exposure_init() {
         int on = opt.auto_exposure >= 0 ? opt.auto_exposure : auto_exposure_parse(std::getenv("GDL_SCENE_AUTO_EXPOSURE"));
@@ -61,6 +79,8 @@
     bool exposure_apply(const float* dac, const SceneFrame& f, const SceneFrame* prev, const ViewState& v, const D3D12_VIEWPORT& vp,
                         const D3D12_CPU_DESCRIPTOR_HANDLE* targets, const D3D12_CPU_DESCRIPTOR_HANDLE& dsv) {
         if (!exposure) return false;
+        exposure_use_slot(exposure_key);
+        exposure->set_slot(exposure_slot);
         // development log, offline tools (sync): a "-" line for a frame that is not exposed, so the log has one line per frame
         const auto skipped = [&] { if (exposure_log.f && opt.sync) std::fputs("-\n", exposure_log.f); return false; };
         if (stats.objects + stats.polys + stats.particles == 0) {      // a 2D screen (menu, movie, loading): no 3D picture to expose

@@ -292,6 +292,8 @@ void gdl_site_register(uint32_t pc, const uint64_t *counter);
 extern uint8_t gdl_cheat_unlock_characters;
 /* Cheats "Code characters on the select screen" (runtime/code_characters.h); 0 = the original game. */
 extern uint8_t gdl_code_characters;
+/* Split-screen co-op (runtime/splitscreen.h); 0 = the original game. */
+extern uint8_t gdl_splitscreen;
 extern uint8_t gdl_console_save_armed;  /* runtime/console_play.h */
 extern uint8_t gdl_console_gold_health;
 extern uint8_t gdl_profile_hooks;       /* runtime/profile_play.h */
@@ -422,6 +424,18 @@ static inline __attribute__((always_inline)) int gdl_block_hooked(uint32_t first
     // Accepted-instruction enhancement hooks: input decode (once per frame)
     // and PlayerActionAnimate entry.
     if(first_pc==UINT32_C(0x80019A74)||first_pc==UINT32_C(0x8006F820))return 1;
+    // Split-screen co-op (runtime/splitscreen.h): CameraUpdateAll up to its `jr ra` delay slot, the entries of
+    // CameraInitAll and PlayerActionUpdate, and PlayerScreenEdgeLimit up to its game-flag test at 0x8005D830.
+    if(gdl_splitscreen&&(((first_pc&~UINT32_C(0x20000000))-UINT32_C(0x80060DC8))<UINT32_C(0x36C)
+                         ||(first_pc&~UINT32_C(0x20000000))==UINT32_C(0x800551C8)
+                         ||(first_pc&~UINT32_C(0x20000000))==UINT32_C(0x80033D14)
+                         ||((first_pc&~UINT32_C(0x20000000))-UINT32_C(0x8005D7F8))<=UINT32_C(0x38)
+                     ||((first_pc&~UINT32_C(0x20000000))-UINT32_C(0x800A48F0))<=UINT32_C(0x44)
+                     ||((first_pc&~UINT32_C(0x20000000))-UINT32_C(0x8003D6D4))<=UINT32_C(0x70)
+                     ||((first_pc&~UINT32_C(0x20000000))-UINT32_C(0x8003F87C))<=UINT32_C(0x14)
+                     // sound: world-emitter distance (0x80040370) and AudioPan 0x80045AC4..its `jr ra`
+                     ||((first_pc&~UINT32_C(0x20000000))-UINT32_C(0x80040368))<=UINT32_C(0x8)
+                     ||((first_pc&~UINT32_C(0x20000000))-UINT32_C(0x80045AC4))<=UINT32_C(0x74)))return 1;
     // Cheats tab: the select screen's two PassportClassLevel return sites run their
     // hooked companion only while "Unlock all characters" is on (runtime/cheats.h).
     // Also the Turbo tests at 0x8008418C / 0x8008425C (Turbo toggles the twin): every block starting

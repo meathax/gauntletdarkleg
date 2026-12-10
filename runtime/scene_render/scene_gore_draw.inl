@@ -113,7 +113,8 @@
         auto draw_pool = [&](const GorePool& pool, bool remains_pool) {
             const float spread = pool.grow > 0.0f ? gore_spread(time - pool.born, pool.grow)
                                                   : (time >= pool.born ? 1.0f : 0.0f);
-            if (spread <= 0.0f || !visible(pool.center)) return;
+            const float life_fade = gore_life_fade(time - pool.born, kGoreBloodLife, kGoreBloodFade);
+            if (spread <= 0.0f || life_fade <= 0.0f || !visible(pool.center)) return;
             // Liquids land glossy and dry over about 15 s: the sheen goes, the colour darkens
             // (blood to a dark coagulated maroon-black, slime to a duller green) and the rim dries darkest.
             float colour[3] = {pool.colour[0], pool.colour[1], pool.colour[2]};
@@ -153,7 +154,7 @@
                 ring[i][1] = pool.center[1] + ((i % 3 == 0) ? 0.0025f : 0.0f);
                 ring[i][2] = pool.center[2] + sa * x + ca * z * 0.86f;
             }
-            pool_count += emit_fan(pools + pool_count, pool.center, ring, fan20.uv, segments, colour, pool.alpha, pool.material,
+            pool_count += emit_fan(pools + pool_count, pool.center, ring, fan20.uv, segments, colour, pool.alpha * life_fade, pool.material,
                                    sheen, rim, true);
             // View-dependent glossy wet specular glint on fresh liquid pools (fades out as blood dries)
             if (remains_pool && liquid && dry < 0.85f && pool.radius_x * spread > 0.35f) {
@@ -184,7 +185,7 @@
                                 std::min(1.0f, colour[2] * 1.4f + 0.22f)
                             };
                             pool_count += emit_fan(pools + pool_count, gc, gring, reinterpret_cast<const float(*)[2]>(hex_uv.data()), 6,
-                                                   glint_col, std::min(0.28f, spec * 0.34f), GoreMaterial::kGlow, 0.0f, 1.0f, false);
+                                                   glint_col, std::min(0.28f, spec * 0.34f) * life_fade, GoreMaterial::kGlow, 0.0f, 1.0f, false);
                         }
                     }
                 }
@@ -211,7 +212,7 @@
                 const GoreFragmentPath path = gore_fragment_path(fragment);
                 if (fragment.fall && age >= path.contact) continue;
                 const GoreFragmentPose pose = gore_fragment_pose(fragment, path, age);
-                if (pose.shrink >= 0.99f) continue;
+                if (pose.shrink >= 0.99f || age >= kGoreChunkLife) continue;
                 float vp[3];
                 mat_xform(v.view_matrix, pose.position.data(), vp);
                 if (vp[2] < near_z) continue;
@@ -229,7 +230,8 @@
             if (fragment.fall || fe.px_r < 1.5f) continue;
             const float rest_y = fragment.floor_y + gore_rest_lift(fragment);
             const float above = std::max(0.0f, fe.pose.position[1] - rest_y);
-            const float strength = std::clamp(1.0f - above / 2.5f, 0.0f, 1.0f) * (1.0f - fe.pose.shrink);
+            const float strength = std::clamp(1.0f - above / 2.5f, 0.0f, 1.0f) * (1.0f - fe.pose.shrink) *
+                                   gore_life_fade(fe.age, kGoreChunkLife, kGoreChunkFade);
             if (strength <= 0.02f) continue;
             const float centre[3] = {fe.pose.position[0], fragment.floor_y + 0.03f, fe.pose.position[2]};
             const GoreShapeDims dims = gore_shape_dims(fragment.shape);
@@ -245,7 +247,8 @@
         }
         if (pools && remains) for (const GoreDrop& drop : f.gore.drops) {
             const float landed = time - drop.born - drop.flight;
-            if (landed < 0.0f || drop.fall) continue;
+            const float drop_fade = gore_life_fade(landed, kGoreBloodLife, kGoreBloodFade);
+            if (landed < 0.0f || drop.fall || drop_fade <= 0.0f) continue;
             const auto p = gore_drop_at(drop, drop.flight);
             if (!visible(p.data())) continue;
             const float spread = gore_spread(landed, 0.12f);
@@ -283,7 +286,7 @@
                 ring[i][2] = p[2] + uz * along + ux * side;
             }
             pool_count += emit_fan(pools + pool_count, p.data(), ring, reinterpret_cast<const float(*)[2]>(hex_uv.data()), 6,
-                                   drop_col, 0.88f, drop.material, drop_sheen, drop_rim, liquid_drop);
+                                   drop_col, 0.88f * drop_fade, drop.material, drop_sheen, drop_rim, liquid_drop);
         }
         if (pool_count) {
             bind_vb(1);
@@ -468,13 +471,21 @@
         }
         uint32_t fragment_first = 0;
         Vertex* fragments = frag_budget ? dyn(frag_budget, fragment_first) : nullptr;
-        uint32_t fragment_count = 0;
-        if (fragments) for (const FragEval& fe : visible_frags) {
+        uint32_t fragment_count = 0, opaque_count = 0;
+        // Pass 0: solid chunks (depth-written). Pass 1: chunks fading out at the end of their life, drawn after the solid
+        // ones without depth writes and with their back faces dropped, so a translucent chunk never hides its own faces
+        // or a neighbour (no flicker); chunks are near convex, so their remaining front faces do not overlap.
+        if (fragments) for (int pass = 0; pass < 2; ++pass) for (const FragEval& fe : visible_frags) {
             const GoreFragment& fragment = f.gore.fragments[fe.idx];
             const float age = fe.age;
             const GoreFragmentPath& path = fe.path;
             const GoreFragmentPose& pose = fe.pose;
             const bool hi_lod = fe.px_r >= 4.2f;
+            // end of life: the chunk turns translucent and sinks a little into the floor as it goes
+            const float chunk_fade = gore_life_fade(age, kGoreChunkLife, kGoreChunkFade);
+            const bool fading = chunk_fade < 1.0f;
+            if (fading != (pass == 1)) continue;
+            const float sink = fragment.fall ? 0.0f : (1.0f - chunk_fade) * fragment.radius * 0.6f;
             const unsigned nverts = hi_lod ? 12u : 6u;
             const uint8_t* indices = hi_lod ? shard_indices : oct_indices;
             const unsigned nfaces = hi_lod ? 20u : 8u;
@@ -510,8 +521,8 @@
                 for (int axis = 0; axis < 3; ++axis) {
                     const float size = 1.0f - pose.shrink, psize = 1.0f - prev.shrink;
                     const float flat = axis == 1 ? 1.0f - pose.flatten : 1.0f, pflat = axis == 1 ? 1.0f - prev.flatten : 1.0f;
-                    const float lift = axis == 1 ? pose.rise - fragment.radius * dims.height * 0.82f * pose.flatten : 0.0f;
-                    const float plift = axis == 1 ? prev.rise - fragment.radius * dims.height * 0.82f * prev.flatten : 0.0f;
+                    const float lift = axis == 1 ? pose.rise - fragment.radius * dims.height * 0.82f * pose.flatten - sink : 0.0f;
+                    const float plift = axis == 1 ? prev.rise - fragment.radius * dims.height * 0.82f * prev.flatten - sink : 0.0f;
                     corners[i][axis] = pose.position[axis] + lift + size * flat * (m[axis * 3] * local[0] +
                                        m[axis * 3 + 1] * local[1] + m[axis * 3 + 2] * local[2]);
                     previous[i][axis] = prev.position[axis] + plift + psize * pflat * (pm[axis * 3] * local[0] +
@@ -535,6 +546,11 @@
                                       (a[2]+b[2]+c[2]-3*pose.position[2])*n[2];
                 const float length = std::sqrt(n[0]*n[0] + n[1]*n[1] + n[2]*n[2]);
                 const float sign = (out_dir < 0.0f ? -1.0f : 1.0f) / std::max(length, 1e-12f);
+                if (fading) {
+                    const float to_cam = (3*cam_pos[0]-a[0]-b[0]-c[0])*n[0] + (3*cam_pos[1]-a[1]-b[1]-c[1])*n[1] +
+                                         (3*cam_pos[2]-a[2]-b[2]-c[2])*n[2];
+                    if (to_cam * sign <= 0.0f) continue;   // back face
+                }
                 const float lambert = std::max(0.0f, (n[0]*key_light[0] + n[1]*key_light[1] + n[2]*key_light[2]) * sign);
                 const float variation = 0.88f + static_cast<float>((face * 11u + fragment.seed) % 17u) / 17.0f * 0.20f;
                 const float shade = (0.34f + 0.68f * lambert) * variation;
@@ -557,7 +573,7 @@
                 }
                 for (unsigned corner = 0; corner < 3; ++corner) {
                     const uint8_t index = indices[face * 3 + corner];
-                    if (!project(corners[index], previous[index], fragments[fragment_count], colour, 1.0f)) {
+                    if (!project(corners[index], previous[index], fragments[fragment_count], colour, chunk_fade)) {
                         complete = false;
                         break;
                     }
@@ -567,16 +583,25 @@
                 }
             }
             if (!complete) fragment_count = fragment_start;
+            if (pass == 0) opaque_count = fragment_count;
             ++stats.gore_fragments;
         }
         if (fragment_count) {
             bind_vb(1);
-            DrawState ds = particle_state(0, 0);
-            ds.zwrite = true;
             DrawCB cb{};
             cb.flags = F_SCREEN | F_AFFINE;
-            if (submit(ds, cb, &gore_tex, nullptr, false, fog_on))
-                cmd->DrawInstanced(fragment_count, 1, fragment_first, 0);
+            if (opaque_count) {
+                DrawState ds = particle_state(0, 0);
+                ds.zwrite = true;
+                if (submit(ds, cb, &gore_tex, nullptr, false, fog_on))
+                    cmd->DrawInstanced(opaque_count, 1, fragment_first, 0);
+            }
+            if (fragment_count > opaque_count) {
+                DrawState ds = particle_state(0, 0);
+                ds.zwrite = false;
+                if (submit(ds, cb, &gore_tex, nullptr, false, fog_on))
+                    cmd->DrawInstanced(fragment_count - opaque_count, 1, fragment_first + opaque_count, 0);
+            }
         }
         if (gore_perf) {
             static uint32_t perf_n = 0;

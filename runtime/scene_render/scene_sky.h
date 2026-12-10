@@ -20,6 +20,8 @@
 #define NOMINMAX
 #endif
 #include "shader_disk_cache.h"
+#include "scene_pso.h"
+#include "frame_contexts.h"
 #include <windows.h>
 #include <d3d12.h>
 #include <d3dcompiler.h>
@@ -726,7 +728,7 @@ private:
             char name[128];
             std::snprintf(name, sizeof name, "/sky_%s_%u_%016llx.cso", entry, (msaa_ > 1 ? 1u : 0u) | (std::getenv("GDL_SCENE_SKY_VIEW") ? 2u : 0u) | (half_ ? 4u : 0u) | (std::getenv("GDL_SCENE_SKY_PANORAMA") ? 8u : 0u), static_cast<unsigned long long>(h));
             cache = cache_ + name;
-            if (FILE* f = std::fopen(cache.c_str(), "rb")) {
+            if (FILE* f = gdl::shader_cache_fopen(cache, "rb")) {
                 std::fseek(f, 0, SEEK_END);
                 const long n = std::ftell(f);
                 std::fseek(f, 0, SEEK_SET);
@@ -789,20 +791,20 @@ private:
         D3D12_COMPUTE_PIPELINE_STATE_DESC cd{};
         cd.pRootSignature = root_;
         cd.CS = {cs->GetBufferPointer(), cs->GetBufferSize()};
-        check(dev_->CreateComputePipelineState(&cd, __uuidof(ID3D12PipelineState), reinterpret_cast<void**>(&pso_measure_)), "sky measure pipeline");
+        check(gdl::pso::create_compute(dev_, &cd, GDL_PSO_SITE, reinterpret_cast<void**>(&pso_measure_)), "sky measure pipeline");
         cd.CS = {vscan->GetBufferPointer(), vscan->GetBufferSize()};
-        check(dev_->CreateComputePipelineState(&cd, __uuidof(ID3D12PipelineState), reinterpret_cast<void**>(&pso_void_scan_)), "sky void scan pipeline");
+        check(gdl::pso::create_compute(dev_, &cd, GDL_PSO_SITE, reinterpret_cast<void**>(&pso_void_scan_)), "sky void scan pipeline");
         cd.CS = {vdist->GetBufferPointer(), vdist->GetBufferSize()};
-        check(dev_->CreateComputePipelineState(&cd, __uuidof(ID3D12PipelineState), reinterpret_cast<void**>(&pso_void_dist_)), "sky void dist pipeline");
+        check(gdl::pso::create_compute(dev_, &cd, GDL_PSO_SITE, reinterpret_cast<void**>(&pso_void_dist_)), "sky void dist pipeline");
         vscan->Release(); vdist->Release();
         if (half_) {
             ID3DBlob *cm = blob[7], *cr = blob[8];
             cd.pRootSignature = root_march_;
             cd.CS = {cm->GetBufferPointer(), cm->GetBufferSize()};
-            check(dev_->CreateComputePipelineState(&cd, __uuidof(ID3D12PipelineState), reinterpret_cast<void**>(&pso_cmarch_)), "sky cloud march pipeline");
+            check(gdl::pso::create_compute(dev_, &cd, GDL_PSO_SITE, reinterpret_cast<void**>(&pso_cmarch_)), "sky cloud march pipeline");
             cd.pRootSignature = root_resolve_;
             cd.CS = {cr->GetBufferPointer(), cr->GetBufferSize()};
-            check(dev_->CreateComputePipelineState(&cd, __uuidof(ID3D12PipelineState), reinterpret_cast<void**>(&pso_cres_)), "sky cloud resolve pipeline");
+            check(gdl::pso::create_compute(dev_, &cd, GDL_PSO_SITE, reinterpret_cast<void**>(&pso_cres_)), "sky cloud resolve pipeline");
             cm->Release(); cr->Release();
         }
         vs->Release(); bg->Release(); air->Release(); cs->Release();
@@ -835,7 +837,7 @@ private:
         d.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
         d.SampleDesc.Count = msaa_;
         ID3D12PipelineState* pso = nullptr;
-        check(dev_->CreateGraphicsPipelineState(&d, __uuidof(ID3D12PipelineState), reinterpret_cast<void**>(&pso)), blend ? "sky aerial pipeline" : "sky background pipeline");
+        check(gdl::pso::create_graphics(dev_, &d, GDL_PSO_SITE, reinterpret_cast<void**>(&pso)), blend ? "sky aerial pipeline" : "sky background pipeline");
         return pso;
     }
 
@@ -870,7 +872,7 @@ private:
     bool deck_world_below_ = false;
     int sky_hold_ = 0;
     uint32_t epoch_ = 0;
-    Ctx ctx_[2];
+    Ctx ctx_[kFrameContexts];
 };
 
 } // namespace gdl::scene_render

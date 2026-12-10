@@ -37,8 +37,13 @@
 #include <cstring>
 #include <string>
 #include <vector>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#endif
 
 extern "C" {
 void gdl_set_pc_event_handler(void (*handler)(recomp_context*, uint8_t*, uint32_t, void*), void* user);
@@ -253,6 +258,7 @@ uint64_t fnv(const uint32_t* w, uint32_t n) {
 
 struct State {
     bool configured = false, requested = false, census = false, installed = false, refused = false, mech_test = false;
+    bool party = false;     // an online party runs: every PC keeps the arcade 4:3 rules (party_hold)
     uint32_t placed_word = 0;
     uint32_t view_wide[4] = {}, view_base_tan[4] = {}, view_base_cos[4] = {};
     bool view_have[4] = {};
@@ -330,8 +336,12 @@ float resolve_aspect() {
         unsigned w = 0, h = 0;
         if (std::sscanf(o, "%ux%u", &w, &h) == 2 && h) return std::max(float(w) / float(h), 4.0f / 3.0f);
     }
+#ifdef _WIN32
     const int w = GetSystemMetrics(SM_CXSCREEN), h = GetSystemMetrics(SM_CYSCREEN);
     return h > 0 ? std::max(float(w) / float(h), 4.0f / 3.0f) : 4.0f / 3.0f;
+#else
+    return 4.0f / 3.0f;
+#endif
 }
 
 // Builds the region image (param block + variants) from the live original words; empty when the game's
@@ -547,6 +557,7 @@ void report() {
 
 void on_event(recomp_context*, uint8_t* rdram, uint32_t pc, void*) {
     if (!rdram) return;
+    if (g.party) return;                            // online party: nothing is written (party_hold took it out)
     if (pc == kLoadFramePc) { if (g.installed) apply_views(rdram); return; }   // frames drawn by the loading helper
     if (pc != kFramePc) return;
     if (!g.configured) { configure(); std::atexit(report); }
@@ -556,7 +567,9 @@ void on_event(recomp_context*, uint8_t* rdram, uint32_t pc, void*) {
         return;
     }
     ++g.frames;
-    const float aspect = resolve_aspect();
+    float aspect = resolve_aspect();
+    if (!(aspect >= 4.0f / 3.0f)) aspect = 4.0f / 3.0f;   // NaN or narrower than 4:3
+    aspect = std::min(aspect, 8.0f);                     // a silly window shape must not push the guest limits out of range
     g.vd.display_aspect = aspect;
     g.vd.safe_area = g.safe_area;
     g.vd.view_extent = std::max(1.0f, aspect / (4.0f / 3.0f));
@@ -582,6 +595,19 @@ void on_event(recomp_context*, uint8_t* rdram, uint32_t pc, void*) {
 struct Registrar { Registrar() { gdl_set_pc_event_handler(&on_event, nullptr); } } g_registrar;
 
 } // namespace
+
+// Online party (runtime/main.cpp): the rules this module writes come from this PC's window, settings and OS,
+// so two PCs would play different games (a hero stopped at the 4:3 screen limit on one PC and walking on
+// on the other). While `hold` is set nothing is written and anything installed is taken out first, so the
+// checkpoint the host sends and every peer's game carry the arcade 4:3 rules. The picture stays wide.
+void party_hold(uint8_t* rdram, size_t, bool hold) {
+    if (hold && !g.party) {
+        if (rdram && g.installed) uninstall(rdram);
+        g.vd = ViewDescription{};
+        std::fprintf(stderr, "WIDE gameplay: held for the online party (arcade 4:3 rules on every PC)\n");
+    }
+    g.party = hold;
+}
 
 ViewDescription view_description() {
     ViewDescription d;

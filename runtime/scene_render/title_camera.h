@@ -206,6 +206,13 @@ public:
         Mat34 cn{};                                    // new camera -> old camera
         for (int k = 0; k < 9; ++k) cn[k] = r[k];
         for (int k = 0; k < 3; ++k) cn[9 + k] = p.eye[k];
+        transform(f, cn, p.zoom);
+    }
+    // The same with the new camera given directly: cn maps new-camera space to old-camera space (columns, translation
+    // = new eye); split screen poses each player's camera so.
+    static void transform(gdl::scene::SceneFrame& f, const gdl::scene::Mat34& cn, float zoom) {
+        using gdl::scene::Mat34;
+        struct { float zoom; } p{zoom};
         const Mat34 d = gdl::scene::mat_rigid_inverse(cn);   // old camera -> new camera
         gdl::scene::ViewState& v = f.view;
         v.view_matrix = gdl::scene::mat_concat(d, v.view_matrix);

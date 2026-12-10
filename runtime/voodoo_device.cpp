@@ -1053,6 +1053,10 @@ void VoodooDevice::state(gdl::StateArchive& ar) {
 }
 VoodooRaster& VoodooDevice::raster(){return impl_->pixels;}
 const VoodooRaster& VoodooDevice::raster()const{return impl_->pixels;}
+void VoodooDevice::set_party_statistics(bool on) {
+    if(render_config().mode!=RenderMode::gpu)return;
+    impl_->pixels.set_pixel_mode(on||render_config().exact_pixel_statistics?VoodooRaster::PixelMode::tests_only:VoodooRaster::PixelMode::none);
+}
 void VoodooDevice::stop_live_renderer() {
 #ifdef _WIN32
     Impl::forget_live();

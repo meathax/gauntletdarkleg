@@ -257,6 +257,9 @@
     FlBox wa_boxes[8];
     unsigned wa_box_n = 0;
     std::unordered_map<uint32_t, uint32_t> water_checked;
+    struct MergeMemo { unsigned cap = 0; std::vector<FlBox> in, out; };     // fluid_build_boxes: last merge inputs and results
+    MergeMemo merge_memo[4];
+    unsigned merge_memo_next = 0;
     bool fluid_tid_water(const GuestRam& ram, uint32_t tid) {
         if (tid == kNoTexture || fluid_realm == 9) return false;
         auto st = fluid_sticky.find(tid);
@@ -317,6 +320,7 @@
                 if (!is_lava) for (unsigned k = 0; k < nw; ++k) is_water = is_water || t.tex == water[k];
                 if (!is_lava && !is_water) continue;
                 float q[3][3];
+                if (static_cast<size_t>(std::max({t.i0, t.i1, t.i2})) * 3 + 2 >= mesh->pos.size()) continue;
                 for (int c = 0; c < 3; ++c) {
                     const uint32_t idx = c == 0 ? t.i0 : c == 1 ? t.i1 : t.i2;
                     mat_xform(w, &mesh->pos[idx * 3], q[c]);
@@ -340,9 +344,22 @@
                     for (int k = 0; k < 3; ++k) { it->second.lo[k] = std::min(it->second.lo[k], q[c][k]); it->second.hi[k] = std::max(it->second.hi[k], q[c][k]); }
             }
         }
-        auto merge_boxes = [](std::unordered_map<uint64_t, Cell>& cmap, FlBox* dst, unsigned cap) -> unsigned {
+        auto merge_boxes = [this](std::unordered_map<uint64_t, Cell>& cmap, FlBox* dst, unsigned cap) -> unsigned {
             std::vector<FlBox> boxes;
+            boxes.reserve(cmap.size());
             for (auto& kv : cmap) boxes.push_back(FlBox{{kv.second.lo[0], kv.second.lo[1], kv.second.lo[2]}, {kv.second.hi[0], kv.second.hi[1], kv.second.hi[2]}});
+            // The merge below is O(n^3) in the cells over the cap. A static pool gives the same cells (same order) every frame, so the
+            // result of the last few inputs is kept and reused when the input matches bit for bit (result-identical).
+            MergeMemo* memo = nullptr;
+            if (boxes.size() > cap) {
+                for (MergeMemo& m : merge_memo)
+                    if (m.cap == cap && m.in.size() == boxes.size() && std::memcmp(m.in.data(), boxes.data(), boxes.size() * sizeof(FlBox)) == 0) {
+                        for (unsigned k = 0; k < m.out.size(); ++k) dst[k] = m.out[k];
+                        return static_cast<unsigned>(m.out.size());
+                    }
+                memo = &merge_memo[merge_memo_next++ % 4];
+                memo->cap = cap; memo->in = boxes;
+            }
             auto gap = [](const FlBox& a, const FlBox& b) {
                 const float dx = std::max({0.0f, a.lo[0] - b.hi[0], b.lo[0] - a.hi[0]}), dz = std::max({0.0f, a.lo[2] - b.hi[2], b.lo[2] - a.hi[2]});
                 return std::hypot(dx, dz) + std::fabs(a.hi[1] - b.hi[1]) * 4.0f;
@@ -356,6 +373,7 @@
                 boxes.erase(boxes.begin() + static_cast<std::ptrdiff_t>(bj));
             }
             for (unsigned k = 0; k < boxes.size(); ++k) dst[k] = boxes[k];
+            if (memo) memo->out = boxes;
             return static_cast<unsigned>(boxes.size());
         };
         fl_box_n = merge_boxes(cells, fl_boxes, 16);

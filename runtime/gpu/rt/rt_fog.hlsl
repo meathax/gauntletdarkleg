@@ -236,8 +236,10 @@ void fog_scene(uint3 id, bool ms) {
     }
     held /= max(wsum, 1e-3);
     if (((uint)lf_dbg.y & 32u) != 0u) held = sum;                // diagnostic (GDL_SCENE_FOG_ABLATE 32): the plain mean, as before
-    const float4 now = float4(held, lum(sum));
-    const float4 prev = sa[id.xy];
+    float4 now = float4(held, lum(sum));
+    if (!all(isfinite(now))) now = float4(0.0, 0.0, 0.0, 0.0);      // (a non-finite picture texel must not enter the running mean)
+    float4 prev = sa[id.xy];
+    if (!all(isfinite(prev))) prev = now;
     sa[id.xy] = lf.w > 0.5 ? now : lerp(prev, now, 0.35);
 }
 [RootSignature(RSF)] [numthreads(8, 8, 1)] void CSFogScene(uint3 id : SV_DispatchThreadID) { fog_scene(id, false); }
@@ -665,6 +667,7 @@ void CSFogFlow(uint3 id : SV_DispatchThreadID) {
         rho = lerp(rho, max(target * 0.52, 0.38), saturate(core * sa.x * fade * dt * 1.5));
         stir += ring * sa.x * fade * dt * 0.22;
     }
+    if (!all(isfinite(float4(v, rho, stir)))) { v = float2(0.0, 0.0); rho = target; stir = 0.0; }    // a non-finite cell would spread through the map for ever
     float vl = length(v);
     if (vl > 2.0) v *= 2.0 / vl;
     cur[t] = float4(v, clamp(rho, 0.38, 1.65), min(stir, 0.5));
@@ -865,6 +868,7 @@ void fog_inject(uint3 id, bool rt, bool ms) {
             if (all(g > -0.5) && g.x < grid.x - 0.5 && g.y < grid.y - 0.5 && g.z < vol.y - 0.5) {
                 const float3 sc = clamp(g, 0.0, float3((float)(W - 1u), (float)(H - 1u), (float)(D - 1u))) + 0.5;
                 float4 h = hist_prev.SampleLevel(s_clamp, sc * kVolInvMax, 0);
+                if (!all(isfinite(h))) h = now;       // a non-finite history texel would be blended into every later frame
                 // colour-aware responsiveness: fast spell lights (e.g. blue/green magic over orange torchlight) react cleanly without ghosting
                 float dl = length(now.rgb - h.rgb) / (lum(now.rgb) + lum(h.rgb) + 0.01);
                 float alpha = clamp(0.035 + 0.45 * saturate(dl * 1.4 - 0.45), 0.035, 0.55);

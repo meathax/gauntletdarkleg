@@ -37,6 +37,8 @@ bool gdl_hardware_load_disk_overlay(const char *path);
 bool gdl_hardware_discard_disk_overlay(void); /* New Game: the disk as shipped (no saved heroes or high scores) */
 bool gdl_hardware_save_disk_overlay(const char *path);
 void gdl_hardware_detach_disk(void);
+void gdl_hardware_finish_video(void);
+void gdl_hardware_set_party_video(int on);
 void gdl_hardware_set_dma_write_callback(void (*callback)(uint32_t,size_t,void*), void *opaque);
 enum {
     GDL_RESET_IOASIC=0, GDL_RESET_AUDIO=1, GDL_RESET_ETHERNET=2,

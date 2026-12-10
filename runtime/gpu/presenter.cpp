@@ -592,12 +592,13 @@ private:
         std::lock_guard lock(mutex_);
         requested_output_=options_.format;hdr_paper_white_=options_.hdr_paper_white;hdr_peak_=options_.hdr_peak;hdr_srgb_=options_.hdr_srgb_decode;
     }
-    void create_swap_chain() {
+    void create_swap_chain(uint32_t want_w=0,uint32_t want_h=0) {
         DeviceProvider& provider=device_provider();
         read_output_options();
         output_=choose_output(requested_output_,output_note_);
         format_=back_buffer_format(output_);
-        width_=std::max<uint32_t>(pending_width_,8);height_=std::max<uint32_t>(pending_height_,8);
+        if(!want_w||!want_h){std::lock_guard lock(mutex_);want_w=pending_width_;want_h=pending_height_;}   // resize() writes them from other threads
+        width_=std::max<uint32_t>(want_w,8);height_=std::max<uint32_t>(want_h,8);
         if(offscreen_) {
             kind_=SwapChainKind::plain;
             create_offscreen_buffers();
@@ -843,8 +844,7 @@ private:
                     leave_exclusive();
                     if(latency_waitable_){CloseHandle(latency_waitable_);latency_waitable_=nullptr;}
                     swap_chain_.reset();provider.swap_chain_released();
-                    pending_width_=w;pending_height_=h;
-                    create_swap_chain();
+                    create_swap_chain(w,h);
                 } else {
                     // Format changes (SDR <-> HDR10 <-> scRGB) are a ResizeBuffers with the new format, then SetColorSpace1.
                     output_=output;output_note_=note;format_=back_buffer_format(output_);
@@ -963,7 +963,7 @@ private:
                     continue;
                 }
                 DeviceProvider& provider=device_provider();
-                provider.frame_conditions(overlay_!=nullptr);
+                provider.frame_conditions(overlay_!=nullptr&&!overlay_->hud_only);   // in-game HUD overlays do not suspend generation
                 frame_generation_=provider.frame_generation_active();
                 if(frame_generation_) {
                     // A frame generator doubles the rate (docs/upscalers.md 13): the port renders at half the
@@ -1309,7 +1309,7 @@ private:
     // The picture with the 2D layer over it, at the picture's size, for a registered post stage (which takes
     // one image). R16G16B16A16_FLOAT so that an upscaler's output keeps its precision.
     GpuImage composite_layer(const GpuImage& image,unsigned slot_index,float layer_opacity=1.0f) {
-        if(!composite_pso_||!composite_layer_pso_||!image.color||!image.width||!image.height)return image;
+        if(!composite_pso_||!composite_layer_pso_||!image.color||!image.width||!image.height||!image.layer||!image.layer_width||!image.layer_height)return image;
         auto result=[&]{
             GpuImage out=image;
             out.color=composite_.get();out.texture_width=image.width;out.texture_height=image.height;out.format=DXGI_FORMAT_R16G16B16A16_FLOAT;
@@ -1423,7 +1423,7 @@ private:
         c.effect[0]=options.integer_scaling&&grid?0.0f:float(unsigned(options.filter));
         // Sharpening: what the upscaler has already applied (FSR RCAS) is taken off, so the picture is not sharpened twice.
         c.effect[1]=options.gamma>0?1.0f/options.gamma:1.0f;c.effect[2]=options.scanline_strength;c.effect[3]=std::max(0.0f,options.sharpness-(sharpen_dedupe_?image.sharpened:0.0f));
-        c.extra[0]=float(bh);c.extra[1]=1.0f/float(image.texture_width);c.extra[2]=1.0f/float(image.texture_height);
+        c.extra[0]=float(bh);c.extra[1]=1.0f/float(image.texture_width?image.texture_width:image.width);c.extra[2]=1.0f/float(image.texture_height?image.texture_height:image.height);
         if(options.saturation!=1.0f||options.brightness!=0.0f||options.contrast!=1.0f) {
             c.adjust[0]=options.contrast;c.adjust[1]=options.brightness;c.adjust[2]=options.saturation;c.adjust[3]=1.0f;
         }
@@ -1616,6 +1616,22 @@ private:
             list_->DrawIndexedInstanced(command.index_count,1,command.index_offset,INT(command.vertex_offset),0);
         }
     }
+    // An in-game HUD overlay also into ui_ (the frame generator's UI layer, RGBA8 premultiplied: ui_pso_ blends
+    // SRC_ALPHA / INV_SRC_ALPHA with alpha ONE / INV_SRC_ALPHA, and the SDR back buffer it is built for is RGBA8 too),
+    // over the 2D layer when this frame drew one; `draw` is bound again afterwards.
+    void draw_overlay_ui(const OverlayFrame& frame,const RenderTarget& draw,Slot& slot,unsigned slot_index) {
+        if(pipeline_format_!=DXGI_FORMAT_R8G8B8A8_UNORM)return;
+        auto to_rt=barrier(ui_.get(),read_state,D3D12_RESOURCE_STATE_RENDER_TARGET);
+        list_->ResourceBarrier(1,&to_rt);
+        D3D12_CPU_DESCRIPTOR_HANDLE ui_rtv=rtv_heap_->GetCPUDescriptorHandleForHeapStart();ui_rtv.ptr+=size_t(rtv_ui_index)*rtv_size_;
+        list_->OMSetRenderTargets(1,&ui_rtv,FALSE,nullptr);
+        if(!ui_now_){const float clear[4]={0,0,0,0};list_->ClearRenderTargetView(ui_rtv,clear,0,nullptr);}
+        draw_overlay(frame,draw,slot,slot_index);
+        to_rt=barrier(ui_.get(),D3D12_RESOURCE_STATE_RENDER_TARGET,read_state);
+        list_->ResourceBarrier(1,&to_rt);
+        list_->OMSetRenderTargets(1,&draw.rtv,FALSE,nullptr);
+        ui_now_=true;
+    }
     // Returns true when the presented frame showed an image not shown before.
     bool render_and_present(const PresentOptions& options,bool vsync) {
         if((!swap_chain_&&!offscreen_)||!width_||!height_)return false;
@@ -1730,9 +1746,11 @@ private:
         } else {
             bind_common(draw);
             // HUD-free inputs for a frame generator that is loaded: the post stage path has none (the 2D layer is inside
-            // the picture before the look is applied, docs/upscalers.md 13.1); a menu overlay suspends generation.
+            // the picture before the look is applied, docs/upscalers.md 13.1); a menu overlay suspends generation. An in-game
+            // HUD overlay (hud_only) goes into the UI layer too (SDR only: the UI target is RGBA8).
             hud_free_now_=ui_now_=false;
-            const bool hud_free=have&&from_b&&!overlay_&&(hud_free_test_||provider.frame_generation_requested());
+            const bool hud_overlay=overlay_&&overlay_->hud_only;
+            const bool hud_free=have&&from_b&&(!overlay_||(hud_overlay&&output_==OutputFormat::sdr8))&&(hud_free_test_||provider.frame_generation_requested());
             if(hud_free)ensure_hud_free(slot);
             builtin_post(options,image,draw,slot_index,hud_free);
         }
@@ -1741,7 +1759,10 @@ private:
         // select3d hook: host overlay renderers submit their textures' GPU work before the overlay is recorded
         release_external_slots();
         if(overlay_)if(OverlayTextureSource* external=overlay_texture_source.load()){external->frame(width_,height_);bind_common(draw);}
-        if(overlay_)draw_overlay(*overlay_,draw,slot,slot_index);
+        if(overlay_) {
+            draw_overlay(*overlay_,draw,slot,slot_index);
+            if(overlay_->hud_only&&hud_free_now_&&ui_)draw_overlay_ui(*overlay_,draw,slot,slot_index);
+        }
         else if(hold_test_&&have) {
             // measurement only (GDL_PRESENT_HOLD_TEST=1, headless checks): every 4 s hold the picture, then draw it back
             // for 2 s exactly as a screen change does (drifting, dissolving), so GDL_PRESENT_DUMP shows the whole path.

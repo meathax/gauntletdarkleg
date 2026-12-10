@@ -41,6 +41,14 @@ void limb_split(const Mesh& mesh, unsigned pieces, std::vector<uint8_t>* assign,
                 float (*wounds)[4] = nullptr);
 // The triangles of one piece (code from limb_piece_code), all vertices kept + per-loop solid raw-meat cut caps.
 std::unique_ptr<Mesh> limb_submesh(const Mesh& mesh, uint8_t code, uint8_t limb_mat = 0);
+// SceneObject::limb_mat bit 7 (the GoreMaterial is in the low bits): the piece is cut from the mesh without its bomb.
+inline constexpr uint8_t kLimbNoBomb = 0x80;
+// A bomber (creature AI 0x12) carries its bomb as one connected part of its single body mesh: a 12-sided drum, 24 wall
+// triangles of one texture and 4..12 cap triangles of a second one, neither texture used anywhere else in the mesh (the
+// red barrel of the grunt, skeleton, troll, lizard man; the kegs of the others). The bomb bursts when the bomber dies
+// (EnemyKill 0x80026F84), so it is never a severed piece: removes its triangles. False (mesh unchanged) unless exactly
+// one such part is found.
+bool limb_strip_bomb(Mesh& mesh);
 
 class LimbTracker {
 public:

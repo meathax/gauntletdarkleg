@@ -22,6 +22,8 @@
 #define NOMINMAX
 #endif
 #include "shader_disk_cache.h"
+#include "scene_pso.h"
+#include "frame_contexts.h"
 #include <windows.h>
 #include <d3d12.h>
 #include <d3dcompiler.h>
@@ -136,6 +138,7 @@ public:
     static constexpr uint32_t kCbStride = 256;
     static constexpr uint32_t kTableBytes = 1536 * 4;        // xp_table: fwd[768], inv[768]
     static constexpr uint32_t kStateWords = 9;               // [art-light] + [8]: the unclamped goal of the effect guard
+    static constexpr uint32_t kSlots = 5;                    // adaptation states: the whole picture, split-screen panes 0..3
     static constexpr DXGI_FORMAT kGlowFormat = DXGI_FORMAT_R11G11B10_FLOAT;   // the renderer's bloom targets
 
     ExposurePass(ID3D12Device* device, unsigned msaa, std::string cache_dir = {}) : dev_(device), msaa_(msaa), cache_(std::move(cache_dir)) {
@@ -143,7 +146,7 @@ public:
         try {
             build_root();
             create_pipelines();
-            D3D12_RESOURCE_DESC d = buffer(kStateWords * 4);
+            D3D12_RESOURCE_DESC d = buffer(kStateWords * 4 * kSlots);
             d.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
             state_ = create(d, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON, "exposure state");
             tables_ = create(buffer(kTableBytes), D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON, "exposure tables");
@@ -163,6 +166,8 @@ public:
     ExposurePass(const ExposurePass&) = delete;
     ExposurePass& operator=(const ExposurePass&) = delete;
 
+    // Which adaptation state the next meter / bind / finish use (0: the whole picture, 1 + k: split-screen pane k).
+    void set_slot(unsigned s) { slot_ = s < kSlots ? s : 0; }
     // Meter and adapt (compute). colour_copy: descriptor of the single-sample copy of the 3D picture so far.
     // tables: the 1536 floats of exposure_tables() when they changed (or were never sent), else null. They live in a
     // buffer in video memory: per-pixel lookups in a table of the upload heap cost several times as much.
@@ -183,7 +188,7 @@ public:
         cmd->SetComputeRootDescriptorTable(1, colour_copy);
         cmd->SetComputeRootShaderResourceView(6, tables_->GetGPUVirtualAddress());
         transition(cmd, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-        cmd->SetComputeRootUnorderedAccessView(4, state_->GetGPUVirtualAddress());
+        cmd->SetComputeRootUnorderedAccessView(4, state_->GetGPUVirtualAddress() + slot_ * kStateWords * 4);
         cmd->SetPipelineState(pso_meter_);
         cmd->Dispatch(1, 1, 1);
         transition(cmd, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
@@ -194,7 +199,7 @@ public:
         cmd->SetGraphicsRootConstantBufferView(0, ctx_[c].cb->GetGPUVirtualAddress());
         cmd->SetGraphicsRootDescriptorTable(1, colour_copy);
         cmd->SetGraphicsRootDescriptorTable(2, glow);
-        cmd->SetGraphicsRootShaderResourceView(3, state_->GetGPUVirtualAddress());
+        cmd->SetGraphicsRootShaderResourceView(3, state_->GetGPUVirtualAddress() + slot_ * kStateWords * 4);
         cmd->SetGraphicsRootShaderResourceView(6, tables_->GetGPUVirtualAddress());
         cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     }
@@ -229,7 +234,7 @@ public:
     void finish(ID3D12GraphicsCommandList* cmd, unsigned c, bool copy) {
         if (copy) {
             transition(cmd, D3D12_RESOURCE_STATE_COPY_SOURCE);
-            cmd->CopyBufferRegion(ctx_[c].readback, 0, state_, 0, kStateWords * 4);
+            cmd->CopyBufferRegion(ctx_[c].readback, 0, state_, slot_ * kStateWords * 4, kStateWords * 4);
             ctx_[c].copied = true;
         }
         transition(cmd, D3D12_RESOURCE_STATE_COMMON);
@@ -343,7 +348,7 @@ private:
             char name[128];
             std::snprintf(name, sizeof name, "/exposure_%s_%d_%016llx.cso", entry, variant, static_cast<unsigned long long>(h));
             cache = cache_ + name;
-            if (FILE* f = std::fopen(cache.c_str(), "rb")) {
+            if (FILE* f = gdl::shader_cache_fopen(cache, "rb")) {
                 std::fseek(f, 0, SEEK_END);
                 const long n = std::ftell(f);
                 std::fseek(f, 0, SEEK_SET);
@@ -390,7 +395,7 @@ private:
             D3D12_COMPUTE_PIPELINE_STATE_DESC cd{};
             cd.pRootSignature = root_;
             cd.CS = {cs->GetBufferPointer(), cs->GetBufferSize()};
-            check(dev_->CreateComputePipelineState(&cd, __uuidof(ID3D12PipelineState), reinterpret_cast<void**>(&pso_meter_)), "meter pipeline");
+            check(gdl::pso::create_compute(dev_, &cd, GDL_PSO_SITE, reinterpret_cast<void**>(&pso_meter_)), "meter pipeline");
         } catch (...) {
             vs->Release(); bright->Release(); blur->Release(); tone->Release(); cs->Release();
             if (tone_add) tone_add->Release();
@@ -423,7 +428,7 @@ private:
         d.RTVFormats[0] = format;
         d.SampleDesc.Count = samples;
         ID3D12PipelineState* pso = nullptr;
-        check(dev_->CreateGraphicsPipelineState(&d, __uuidof(ID3D12PipelineState), reinterpret_cast<void**>(&pso)), what);
+        check(gdl::pso::create_graphics(dev_, &d, GDL_PSO_SITE, reinterpret_cast<void**>(&pso)), what);
         return pso;
     }
 
@@ -433,8 +438,9 @@ private:
     ID3D12RootSignature* root_ = nullptr;
     ID3D12PipelineState *pso_meter_ = nullptr, *pso_bright_ = nullptr, *pso_blur_ = nullptr, *pso_tone_ = nullptr, *pso_ratio_ = nullptr, *pso_add_ = nullptr;
     ID3D12Resource *state_ = nullptr, *tables_ = nullptr;
+    uint32_t slot_ = 0;                                    // set_slot
     D3D12_RESOURCE_STATES state_now_ = D3D12_RESOURCE_STATE_COMMON, tables_now_ = D3D12_RESOURCE_STATE_COMMON;
-    Ctx ctx_[2];
+    Ctx ctx_[kFrameContexts];
 };
 
 } // namespace gdl::scene_render

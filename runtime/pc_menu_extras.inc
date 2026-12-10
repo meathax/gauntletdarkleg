@@ -74,7 +74,13 @@
     std::array<char,40> profile_name{};      // the dialog's text field
     std::string profile_dialog_error;bool profile_replace_armed=false;
     double profile_delete_armed=-10;std::string profile_delete_name;
-    ProfileStore profile_store()const{return ProfileStore(host_info().settings_file);}
+    // Built once per settings file (the constructor resolves the absolute folder): the Profiles rows ask every drawn frame.
+    mutable std::string profile_store_for;mutable ProfileStore profile_store_cache{std::string()};
+    ProfileStore profile_store()const{
+        const std::string &file=host_info().settings_file;
+        if(file!=profile_store_for){profile_store_cache=ProfileStore(file);profile_store_for=file;}
+        return profile_store_cache;
+    }
     std::vector<std::pair<std::string,PcSettings>> profile_cache;
     void refresh_profiles(){
         profiles=profile_store().list();profiles_listed=true;

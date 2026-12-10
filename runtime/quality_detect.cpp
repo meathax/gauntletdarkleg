@@ -67,6 +67,12 @@ QualityProbe::QualityProbe(const PcSettings &base,QualityEnvironment env):base_(
         const std::string native=level==3?env_.native_aa:std::string("off");
         candidates_.push_back({level,native.empty()?std::string("off"):native,quality_candidate_settings(base_,level,native,env_),-1});
         if(!env_.upscaler.empty())candidates_.push_back({level,env_.upscaler,quality_candidate_settings(base_,level,env_.upscaler,env_),-1});
+        if(level==2&&env_.ray_tracing){
+            // Medium without its ray tracing (see quality_detect.h), before Low
+            QualityEnvironment raster=env_;raster.ray_tracing=false;
+            candidates_.push_back({level,"off",quality_candidate_settings(base_,level,"off",raster),-1,true});
+            if(!env_.upscaler.empty())candidates_.push_back({level,env_.upscaler,quality_candidate_settings(base_,level,env_.upscaler,raster),-1,true});
+        }
     }
 }
 const QualityCandidate *QualityProbe::current()const{return done()?nullptr:&candidates_[next_];}
@@ -77,7 +83,7 @@ void QualityProbe::skip_hopeless(){
         const auto &c=candidates_[next_];
         if(next_==0||c.aa_mode!=env_.upscaler||env_.upscaler.empty())return;
         const auto &prev=candidates_[next_-1];
-        if(prev.level!=c.level||prev.measured_ms<=0)return;
+        if(prev.level!=c.level||prev.rt_off!=c.rt_off||prev.measured_ms<=0)return;
         if(prev.measured_ms*0.5<=1000.0/quality_target_fps(c.settings,env_.refresh_hz)*kQualityHeadroom)return;
         candidates_[next_].measured_ms=0;++next_;
     }
@@ -94,7 +100,7 @@ QualityResult QualityProbe::result()const{
     QualityResult r;
     if(chosen_>=0){
         const auto &c=candidates_[size_t(chosen_)];
-        r.level=c.level;r.aa_mode=c.aa_mode;r.settings=c.settings;r.measured_ms=c.measured_ms;
+        r.level=c.level;r.aa_mode=c.aa_mode;r.settings=c.settings;r.measured_ms=c.measured_ms;r.rt_off=c.rt_off;
     }else{
         r.level=0;r.aa_mode="off";r.settings=quality_candidate_settings(base_,0,"off",env_);
     }
@@ -103,6 +109,7 @@ QualityResult QualityProbe::result()const{
     r.title=std::string("Quality set to ")+quality_level_name(r.level);
     const std::string aa=quality_aa_name(r.aa_mode);
     if(!aa.empty()&&r.aa_mode!="dlaa"&&r.aa_mode!="fsr_native"&&r.aa_mode!="xess_native")r.title+=" with "+aa;
+    if(r.rt_off)r.title+=", ray tracing off";
     r.detail=env_.gpu_name.empty()?std::string("for this PC"):"for your "+env_.gpu_name;
     return r;
 }

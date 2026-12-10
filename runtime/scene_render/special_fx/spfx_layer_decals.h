@@ -10,6 +10,7 @@
 // scene; only upward-facing surfaces take one. Palette colours come from the effect's own art (§2.2).
 
 #include "spfx_api.h"
+#include "../scene_pso.h"
 #include "spfx_decals_shaders.h"
 #include "spfx_particles_util.h"
 
@@ -135,7 +136,7 @@ public:
             d.NumRenderTargets = 1;
             d.RTVFormats[0] = ic.colour_format;
             d.SampleDesc.Count = ic.msaa;
-            const HRESULT hr = dev_->CreateGraphicsPipelineState(&d, __uuidof(ID3D12PipelineState), reinterpret_cast<void**>(&pso_));
+            const HRESULT hr = gdl::pso::create_graphics(dev_, &d, GDL_PSO_SITE, reinterpret_cast<void**>(&pso_));
             vs->Release(); ps->Release();
             check(hr, "decal pipeline");
             timer_.init(dev_);

@@ -13,6 +13,12 @@
     uint64_t quality_plaque_until=0,quality_plaque_from=0;
     bool quality_plaque_active()const{return quality_plaque_until&&SDL_GetTicks()<quality_plaque_until+400;}
     void start_quality_autodetect(){
+#ifndef _WIN32
+        // Nothing to measure or choose without the Direct3D 12 scene renderer: before, this waited 90 s for a 3D frame
+        // time at every start and saved nothing.
+        std::cout<<"Quality detection: not run (this build has no Direct3D 12 scene renderer)"<<std::endl;
+        return;
+#endif
         autodetect_requested=true;autodetect_since=std::chrono::steady_clock::now();
         std::cout<<"Quality detection: waiting for the 3D scene of the attract sequence"<<std::endl;
     }
@@ -42,8 +48,14 @@
     void autodetect_tick(){
         if(!autodetect_requested)return;
         if((menu&&menu->is_open())||screen){stop_autodetect("the options or a host screen were opened");return;}
-        const double t=std::chrono::duration<double>(std::chrono::steady_clock::now()-autodetect_since).count();
         const bool test=quality_test_measurement(0)>=0;
+        // GPU times of an unfocused or minimised window are skewed: measure again from the start of the step once it is back
+        if(!test&&(!focused||(SDL_GetWindowFlags(window)&SDL_WINDOW_MINIMIZED))){
+            if(autodetect)autodetect->restart_phase(std::chrono::duration<double>(std::chrono::steady_clock::now()-autodetect_since).count());
+            else autodetect_since=std::chrono::steady_clock::now();
+            return;
+        }
+        const double t=std::chrono::duration<double>(std::chrono::steady_clock::now()-autodetect_since).count();
         double ms=0;
 #ifdef _WIN32
         if(gpu::scene_source_frame_stats)gpu::scene_source_frame_stats(&ms,nullptr,nullptr);

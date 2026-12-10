@@ -256,7 +256,7 @@
         const auto& w = o.world;
         for (size_t i = 0; i + 2 < g.pos.size(); i += 3) {
             const float x = g.pos[i], y = g.pos[i + 1], z = g.pos[i + 2];
-            const float wx = w[0] * x + w[1] * y + w[2] * z + w[3], wz = w[8] * x + w[9] * y + w[10] * z + w[11];
+            const float wx = w[0] * x + w[3] * y + w[6] * z + w[9], wz = w[2] * x + w[5] * y + w[8] * z + w[11];   // Mat34: basis columns, translation at 9..11 (mat_xform)
             x0 = std::min(x0, wx); x1 = std::max(x1, wx); z0 = std::min(z0, wz); z1 = std::max(z1, wz);
         }
         return std::max(x1 - x0, z1 - z0) > 300.0f * D;

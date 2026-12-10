@@ -150,7 +150,19 @@ Result run(const Tasks& t, const Hooks& h) {
         h.apply(shot.variables);
         // A recreated renderer shows its first frames only after the preparation thread has rebuilt what it needs; the
         // stability test below covers that and the temporal accumulation of the lighting.
-        for (int k = 0; k < 40 && h.creations() == before; ++k) h.sleep(0.05);
+        // A background build can take longer than this wait on a busy PC (the child runs below normal priority): without
+        // `rebuilding` the old renderer's picture would settle and be stored, and the next shot's change would drop the
+        // build before it was ever shown (both pictures of the pair equal). So wait for the build to be installed.
+        {
+            const double wait_began = h.now();
+            bool seen = false;
+            for (int idle = 0;;) {
+                if (h.stopping()) return Result::stopped;
+                if (h.rebuilding && h.rebuilding()) { seen = true; idle = 0; if (h.now() - wait_began > h.first_picture_max) break; }
+                else if (h.creations() != before || ++idle > (seen ? 20 : 40)) break;
+                h.sleep(0.05);
+            }
+        }
         // The settling time counts from the first 3D picture: a ray-traced renderer can take many seconds to build its
         // acceleration structures and shaders, and the arcade picture (source A) is shown meanwhile.
         const double began = h.now();

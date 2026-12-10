@@ -572,7 +572,68 @@ void limb_split(const Mesh& mesh, unsigned pieces, std::vector<uint8_t>* assign,
     }
 }
 
+bool limb_strip_bomb(Mesh& mesh) {
+    const size_t nt = mesh.tris.size(), nv = mesh.pos.size() / 3;
+    if (nt < 28) return false;
+    const WeldedMesh w = weld_mesh_positions(mesh);
+    if (w.v_pid.size() < nv) return false;
+    // connected parts over welded positions, as limb_split
+    std::vector<int> uf(nt, -1), owner(w.pos.size(), -1);
+    auto find = [&uf](int x) { while (uf[x] != x) { uf[x] = uf[uf[x]]; x = uf[x]; } return x; };
+    for (size_t t = 0; t < nt; ++t) {
+        const MeshTri& tr = mesh.tris[t];
+        if (tr.i0 >= nv || tr.i1 >= nv || tr.i2 >= nv) continue;
+        uf[t] = static_cast<int>(t);
+        for (uint32_t vi : {tr.i0, tr.i1, tr.i2}) {
+            const uint32_t pid = w.v_pid[vi];
+            if (pid >= owner.size()) continue;
+            if (owner[pid] < 0) { owner[pid] = static_cast<int>(t); continue; }
+            const int a = find(static_cast<int>(t)), b = find(owner[pid]);
+            if (a != b) uf[a] = b;
+        }
+    }
+    struct Part { uint32_t tex[2] = {}, count[2] = {}, kinds = 0, tris = 0; };
+    std::unordered_map<int, Part> parts;
+    std::unordered_map<uint32_t, int> tex_part;     // texture -> the one part that uses it, -2 = several
+    for (size_t t = 0; t < nt; ++t) {
+        if (uf[t] < 0) continue;
+        const int root = find(static_cast<int>(t));
+        const uint32_t tex = mesh.tris[t].tex;
+        Part& p = parts[root];
+        ++p.tris;
+        uint32_t k = 0;
+        while (k < std::min<uint32_t>(p.kinds, 2u) && p.tex[k] != tex) ++k;
+        if (k < 2) {
+            if (k == p.kinds) { p.tex[k] = tex; ++p.kinds; }
+            ++p.count[k];
+        } else {
+            p.kinds = 3;                            // a third texture: not the bomb
+        }
+        auto [it, fresh] = tex_part.try_emplace(tex, root);
+        if (!fresh && it->second != root) it->second = -2;
+    }
+    int bomb = -1;
+    unsigned found = 0;
+    for (const auto& [root, p] : parts) {
+        if (p.kinds != 2 || p.tris < 28 || p.tris > 36 || std::max(p.count[0], p.count[1]) != 24) continue;
+        if (tex_part[p.tex[0]] != root || tex_part[p.tex[1]] != root) continue;
+        bomb = root;
+        ++found;
+    }
+    if (found != 1) return false;
+    size_t keep = 0;
+    for (size_t t = 0; t < nt; ++t)
+        if (uf[t] < 0 || find(static_cast<int>(t)) != bomb) mesh.tris[keep++] = mesh.tris[t];
+    mesh.tris.resize(keep);
+    return true;
+}
+
 std::unique_ptr<Mesh> limb_submesh(const Mesh& mesh, uint8_t code, uint8_t limb_mat) {
+    if (limb_mat & kLimbNoBomb) {       // a bomber's piece: cut from the body without the bomb, as GoreTracker planned it
+        Mesh body = mesh;
+        limb_strip_bomb(body);
+        return limb_submesh(body, code, static_cast<uint8_t>(limb_mat & ~kLimbNoBomb));
+    }
     const unsigned pieces = code >> 4, index = (code & 15u) - 1u;
     if (pieces < 2 || pieces > kLimbMaxPieces || index >= pieces) return nullptr;
     std::vector<uint8_t> assign;
@@ -878,7 +939,7 @@ void LimbTracker::spawn(const DismemberEvent& ev, const SceneObject& part, float
     const GoreMaterial mat = ev.element == 3 ? GoreMaterial::kIce :
                              (ev.element == 1 || ev.element == 2) && prof.material == GoreMaterial::kFlesh ? GoreMaterial::kCharred :
                              prof.material;
-    l.obj.limb_mat = static_cast<uint8_t>(mat);
+    l.obj.limb_mat = static_cast<uint8_t>(static_cast<uint8_t>(mat) | (ev.bomb_stripped ? kLimbNoBomb : 0));
 
     const float scale = len3(&l.basis[0]);
     const float local_r = piece && std::isfinite(piece[3]) && piece[3] > 0.0f ? piece[3] : part.radius;

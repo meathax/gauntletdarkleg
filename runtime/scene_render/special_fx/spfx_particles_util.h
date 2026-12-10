@@ -6,6 +6,7 @@
 
 #include "shader_disk_cache.h"
 #include "spfx_api.h"
+#include "frame_contexts.h"
 
 #include <d3dcompiler.h>
 #include <wincodec.h>
@@ -71,7 +72,7 @@ inline ID3DBlob* compile(const char* src, const char* tag, const char* entry, co
         char name[160];
         std::snprintf(name, sizeof name, "/%s_%s_%u_%016llx.cso", tag, entry, msaa, static_cast<unsigned long long>(h));
         cache = cache_dir + name;
-        if (FILE* f = std::fopen(cache.c_str(), "rb")) {
+        if (FILE* f = gdl::shader_cache_fopen(cache, "rb")) {
             std::fseek(f, 0, SEEK_END);
             const long n = std::ftell(f);
             std::fseek(f, 0, SEEK_SET);
@@ -127,7 +128,11 @@ inline Image load_png(const std::string& file) {
     const HRESULT co = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     IWICImagingFactory* f = nullptr;
     IWICBitmapDecoder* dec = nullptr; IWICBitmapFrameDecode* frame = nullptr; IWICFormatConverter* conv = nullptr;
-    std::wstring w(file.begin(), file.end());
+    std::wstring w;   // UTF-8 path (falls back to the ANSI page): widening bytes one by one garbled any non-ASCII install folder
+    for (UINT cp : {static_cast<UINT>(CP_UTF8), static_cast<UINT>(CP_ACP)}) {
+        const int n = MultiByteToWideChar(cp, cp == CP_UTF8 ? MB_ERR_INVALID_CHARS : 0, file.data(), static_cast<int>(file.size()), nullptr, 0);
+        if (n > 0) { w.resize(static_cast<size_t>(n)); MultiByteToWideChar(cp, cp == CP_UTF8 ? MB_ERR_INVALID_CHARS : 0, file.data(), static_cast<int>(file.size()), w.data(), n); break; }
+    }
     HRESULT hr = CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&f));
     if (SUCCEEDED(hr)) hr = f->CreateDecoderFromFilename(w.c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnLoad, &dec);
     if (SUCCEEDED(hr)) hr = dec->GetFrame(0, &frame);
@@ -202,7 +207,8 @@ public:
             sd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING; sd.Texture2D.MipLevels = kMips;
             dev->CreateShaderResourceView(tex_, &sd, srv);
             uploaded_ = true;
-        } else if (up_ && ++frames_ > 4) {
+            up_tick_ = GetTickCount64();
+        } else if (up_ && ++frames_ > 4 && GetTickCount64() - up_tick_ > 2000) {   // split-screen calls this once per pane: also wait real time for the copy
             rel(up_);   // frames in flight are 2: the copy has long finished
         }
     }
@@ -215,6 +221,7 @@ private:
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp_[kMips] = {};
     bool uploaded_ = false;
     uint32_t frames_ = 0, w_ = 0;
+    uint64_t up_tick_ = 0;
     uint64_t bytes_ = 0;
 };
 
@@ -222,30 +229,30 @@ private:
 class Timer {
 public:
     void init(ID3D12Device* dev) {
-        D3D12_QUERY_HEAP_DESC qh{}; qh.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP; qh.Count = 4;
+        D3D12_QUERY_HEAP_DESC qh{}; qh.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP; qh.Count = 2 * kFrameContexts;
         if (FAILED(dev->CreateQueryHeap(&qh, __uuidof(ID3D12QueryHeap), reinterpret_cast<void**>(&q_)))) { q_ = nullptr; return; }
         for (auto& r : read_) r = committed(dev, buffer_desc(16), D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST, "layer timestamps");
     }
-    void stamp(ID3D12GraphicsCommandList* cmd, unsigned ctx, unsigned k) { if (q_) { cmd->EndQuery(q_, D3D12_QUERY_TYPE_TIMESTAMP, (ctx & 1) * 2 + k); if (k) written_[ctx & 1] = true; } }
+    void stamp(ID3D12GraphicsCommandList* cmd, unsigned ctx, unsigned k) { if (q_) { cmd->EndQuery(q_, D3D12_QUERY_TYPE_TIMESTAMP, (ctx & (kFrameContexts - 1u)) * 2 + k); if (k) written_[ctx & (kFrameContexts - 1u)] = true; } }
     void resolve(ID3D12GraphicsCommandList* cmd, unsigned ctx) {
-        if (q_ && written_[ctx & 1]) { cmd->ResolveQueryData(q_, D3D12_QUERY_TYPE_TIMESTAMP, (ctx & 1) * 2, 2, read_[ctx & 1], 0); resolved_[ctx & 1] = true; }
-        written_[ctx & 1] = false;
+        if (q_ && written_[ctx & (kFrameContexts - 1u)]) { cmd->ResolveQueryData(q_, D3D12_QUERY_TYPE_TIMESTAMP, (ctx & (kFrameContexts - 1u)) * 2, 2, read_[ctx & (kFrameContexts - 1u)], 0); resolved_[ctx & (kFrameContexts - 1u)] = true; }
+        written_[ctx & (kFrameContexts - 1u)] = false;
     }
     double read_ms(ID3D12CommandQueue* queue, unsigned ctx) {
-        if (!q_ || !resolved_[ctx & 1]) return 0.0;
-        resolved_[ctx & 1] = false;
+        if (!q_ || !resolved_[ctx & (kFrameContexts - 1u)]) return 0.0;
+        resolved_[ctx & (kFrameContexts - 1u)] = false;
         UINT64 freq = 0; uint64_t* t = nullptr; D3D12_RANGE rr{0, 16};
-        if (FAILED(queue->GetTimestampFrequency(&freq)) || !freq || FAILED(read_[ctx & 1]->Map(0, &rr, reinterpret_cast<void**>(&t)))) return 0.0;
+        if (FAILED(queue->GetTimestampFrequency(&freq)) || !freq || FAILED(read_[ctx & (kFrameContexts - 1u)]->Map(0, &rr, reinterpret_cast<void**>(&t)))) return 0.0;
         const double ms = t[1] > t[0] ? double(t[1] - t[0]) * 1000.0 / double(freq) : 0.0;
         D3D12_RANGE none{0, 0};
-        read_[ctx & 1]->Unmap(0, &none);
+        read_[ctx & (kFrameContexts - 1u)]->Unmap(0, &none);
         return ms;
     }
     void release() { rel(q_); for (auto& r : read_) rel(r); }
 private:
     ID3D12QueryHeap* q_ = nullptr;
-    ID3D12Resource* read_[2] = {};
-    bool written_[2] = {}, resolved_[2] = {};
+    ID3D12Resource* read_[kFrameContexts] = {};
+    bool written_[kFrameContexts] = {}, resolved_[kFrameContexts] = {};
 };
 
 inline uint32_t pack_rgb(const float c[3]) {

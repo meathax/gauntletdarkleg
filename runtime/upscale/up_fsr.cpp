@@ -213,6 +213,9 @@ void frame(ID3D12GraphicsCommandList* cmd, const FrameData& f, const Inputs& in,
     cfg.frameID = g_fgFrame;
     ffxReturnCode_t rc = g_ffx.Configure(&g_fgCtx, &cfg.header);
     if (rc != FFX_API_RETURN_OK) logMsg(2, "FSR frame generation configure failed: %u", rc);
+    // Generation off or no depth / motion for this frame (menus, source A: the caller passes empty inputs): there is
+    // nothing to prepare, and a prepare dispatch with null resources fails every frame.
+    if (!enabled || !in.depth || !in.motion) { ++g_fgFrame; return; }
 
     ffxDispatchDescFrameGenerationPrepareCameraInfo cam{};
     cam.header.type = FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATION_PREPARE_CAMERAINFO;

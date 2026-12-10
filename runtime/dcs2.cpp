@@ -149,11 +149,18 @@ struct Dcs2::ShadowWorker {
             }
             const bool sample=(++sample_counter&63u)==0;
             const auto started=sample?std::chrono::steady_clock::now():std::chrono::steady_clock::time_point{};
-            for(const JEntry& e:*batch){
-                if(!shadow->error_.empty())break;
-                shadow->shadow_event(e);
+            try{
+                for(const JEntry& e:*batch){
+                    if(!shadow->error_.empty())break;
+                    shadow->shadow_event(e);
+                }
+                shadow->shadow_drain_outputs();
+            }catch(const std::exception& ex){
+                // An escaping exception would terminate the process from this worker thread; fail the stem instead.
+                if(shadow->error_.empty())shadow->error_=ex.what();
+            }catch(...){
+                if(shadow->error_.empty())shadow->error_="unknown exception";
             }
-            shadow->shadow_drain_outputs();
             const double dt=sample?64.0*std::chrono::duration<double>(std::chrono::steady_clock::now()-started).count():0.0;
             bool err=false;
             std::string msg;

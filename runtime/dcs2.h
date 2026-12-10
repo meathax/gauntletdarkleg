@@ -144,7 +144,7 @@ public:
         const auto expected=identity;ar(identity);
         if(identity!=expected)throw std::runtime_error("checkpoint sound ROM mismatch");
         ar(transfer_,program_,iram_,sram_,dram_,sdrc_,control_,rom_page_,dram_page_,sdrc_seed_,sram_enabled_,latch_,input_,output_,pre_output_,output_control_,progflags_,input_empty_,output_full_,reset_asserted_,polling_value_,polling_count_,cycles_,output_control_cycles_,sequence_,pcm_frames_,bus_phase_,cycle_debt_,timer_enabled_,timer_ignore_,timer_start_cycles_,timer_start_count_,timer_scale_,timer_period_,timers_fired_,audio_ireg_,audio_size_,audio_increment_,sample_period_,audio_floor_,audio_whole_,audio_remainder_,audio_denominator_,audio_fraction_,timers_,timer_check_deadline_,sync_);
-        if(dram_.size()!=dram_words||audio_ireg_>=8||!audio_denominator_)throw std::runtime_error("invalid DCS checkpoint");
+        if(dram_.size()!=dram_words||audio_ireg_>=8||!audio_denominator_||!timer_scale_)throw std::runtime_error("invalid DCS checkpoint");
         Adsp2104::Snapshot cpu{};if(!ar.reading())cpu_.save(cpu);ar(cpu);
         if(ar.reading()){after_restore();cpu_.restore(cpu);remap();invalidate_quiet_prefixes();spec_undo_.clear();ahead_=0;spec_holdoff_=0;error_.clear();}
     }

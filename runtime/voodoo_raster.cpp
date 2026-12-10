@@ -887,6 +887,11 @@ std::vector<uint16_t> VoodooRaster::read_surface(Surface which,u32 x,u32 y,u32 w
 const std::vector<uint8_t>& VoodooRaster::framebuffer_bytes(){flush();return impl_->fb;}
 void VoodooRaster::state(gdl::StateArchive& ar) {
     flush();auto& p=*impl_;voodoo::save_proxy proxy(ar);
+    // The pixel statistics the game reads (fbiPixelsIn .. fbiPixelsOut) are the registers plus counts still held per
+    // render thread. Those are not saved: fold them into the registers before a save, and drop this PC's own before
+    // a load, or the PC that loads a state reports other counts than the PC that made it (an online party's guests
+    // against their host: the game keeps what it reads).
+    p.update_statistics(!ar.reading());
     p.m_reg.register_save(proxy);for(auto& t:p.m_tmu)t.register_save(proxy);
     p.m_renderer->register_save(proxy);
     // Keep framebuffer/texture allocations stable: FIFOs and TMUs borrow them.

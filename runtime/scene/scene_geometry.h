@@ -186,6 +186,7 @@ public:
     // word in RAM was rewritten to a texture-memory address at load. Returns false if unavailable.
     bool lightmap_file_offset(const GuestRam& s, const LightMapDesc& lm, uint32_t& offset);
     std::vector<std::string> texture_names(const GuestRam& s, uint32_t model) const;
+    std::vector<std::string> read_texture_names(const std::string& path) const;   // uncached disk read
     bool load(const GuestRam& s, uint32_t tid, Image& out);                  // follows aliases
     bool load_lightmap(const GuestRam& s, const LightMapDesc& lm, Image& out);
     bool read_lightmap(const std::string& model_path, const LightMapDesc& lm, uint32_t offset, Image& out);

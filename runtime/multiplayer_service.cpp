@@ -174,6 +174,22 @@ struct MultiplayerService::Impl {
     std::int64_t slack_min_us=-1,catch_budget_us=0;
     unsigned slack_samples=0,slack_late=0;
     std::atomic<std::int64_t> clock_nudge_us{0};
+    // In-session divergence check. Every kStateHashIntervalTicks the simulation thread hashes its guest state at
+    // the exact boundary of a tick (report_state). The host sends its sample to the party; a guest compares it
+    // with its own sample of the same tick and epoch. A mismatch means the two PCs no longer simulate the same
+    // game: the guest asks the host for a fresh checkpoint (the join path), at most kDesyncMaxResyncs times a
+    // session and never within kDesyncResyncGapMs of the last one.
+    struct StateSample { std::uint64_t tick=0,exec=0,game=0,ram=0; };   // ram: the whole guest memory (0: not hashed)
+    static bool memory_differs(const StateSample& a,const StateSample& b){return a.ram&&b.ram&&a.ram!=b.ram;}
+    static constexpr std::size_t kStateSamples=32;
+    static constexpr std::uint64_t kDesyncResyncGapMs=20000;
+    static constexpr unsigned kDesyncMaxResyncs=5;
+    std::deque<StateSample> local_states,host_states;
+    std::uint64_t state_epoch=0,desync_resync_ms=0,desyncs_seen=0;
+    unsigned desync_resyncs=0;
+    bool desync_gave_up=false;
+    unsigned exec_only_logged=0;   // execution-only differences reported (log only, never a resync)
+    std::string desync_room;   // the room the counters above belong to (every sync resets the session tracking, not these)
     void stamp_arrivals() {
         if(!runtime.active()||runtime.host())return;
         const auto until=runtime.available_until();
@@ -314,6 +330,7 @@ struct MultiplayerService::Impl {
         blocked_since=0;stall_notified=false;delay_lower_since=delay_changed_ms=0;timed_out.clear();
         fills.clear();overrides_seen=0;override_hold_until=0;input_heard.clear();kick_tries.clear();
         stamped_until=0;slack_min_us=-1;catch_budget_us=0;slack_samples=slack_late=0;clock_nudge_us.store(0,std::memory_order_relaxed);
+        local_states.clear();host_states.clear();state_epoch=0;   // the resync counters live as long as the room (compare_states)
     }
     void mark_links_alive(std::uint64_t now) {
         for(const auto& m:roster_entries())if(!m.local)links[m.id].last_heard=now;
@@ -644,6 +661,107 @@ struct MultiplayerService::Impl {
             }
         }
     }
+    // State sample on the wire: rides as the payload of a SyncMessage::Input packet (which carries the epoch), so
+    // it needs no new sync message kind. 40 bytes: "GDLH", version 2, three zero bytes, tick, exec hash, game hash,
+    // whole-memory hash.
+    static std::vector<std::uint8_t> encode_state(const StateSample& sample) {
+        std::vector<std::uint8_t> out{'G','D','L','H',2,0,0,0};
+        for(const auto value:{sample.tick,sample.exec,sample.game,sample.ram})
+            for(unsigned i=0;i<8;++i)out.push_back(std::uint8_t(value>>(8*i)));
+        return out;
+    }
+    static bool is_state_packet(const std::vector<std::uint8_t>& bytes) {
+        return bytes.size()==40&&bytes[0]=='G'&&bytes[1]=='D'&&bytes[2]=='L'&&bytes[3]=='H'&&bytes[4]==2&&
+            !bytes[5]&&!bytes[6]&&!bytes[7];
+    }
+    static StateSample decode_state(const std::vector<std::uint8_t>& bytes) {
+        StateSample sample;std::size_t at=8;
+        for(auto* value:{&sample.tick,&sample.exec,&sample.game,&sample.ram})
+            for(unsigned i=0;i<8;++i)*value|=std::uint64_t(bytes[at++])<<(8*i);
+        return sample;
+    }
+    void state_epoch_check() {
+        if(state_epoch==sync_epoch)return;
+        local_states.clear();host_states.clear();state_epoch=sync_epoch;
+    }
+    static void keep_state(std::deque<StateSample>& samples,const StateSample& sample) {
+        samples.push_back(sample);
+        while(samples.size()>kStateSamples)samples.pop_front();
+    }
+    void report_state(const StateSample& sample) {
+        if(!runtime.active()||syncing||!launched_)return;
+        state_epoch_check();
+        if(runtime.host()) {
+            if(applied_members.size()<2)return;   // nobody to tell
+            outbound.push_back({std::string(),encode_state(sample),true,true});
+            flush_outbound();
+            return;
+        }
+        keep_state(local_states,sample);
+        compare_states(last_pump_ms);
+    }
+    void receive_state(const std::string& peer,std::uint64_t epoch,const std::vector<std::uint8_t>& bytes,std::uint64_t now) {
+        if(hosting_unlocked()||syncing||!launched_||!runtime.active()||runtime.host()||epoch!=sync_epoch||peer!=owner_id())return;
+        state_epoch_check();
+        keep_state(host_states,decode_state(bytes));
+        compare_states(now);
+    }
+    void compare_states(std::uint64_t now) {
+        std::optional<std::pair<StateSample,StateSample>> diverged;
+        std::optional<std::uint64_t> settled;
+        for(const auto& mine:local_states) {
+            for(const auto& theirs:host_states) {
+                if(mine.tick!=theirs.tick)continue;
+                settled=mine.tick;
+                if((mine.exec!=theirs.exec||mine.game!=theirs.game||memory_differs(mine,theirs))&&!diverged)diverged.emplace(mine,theirs);
+            }
+        }
+        if(!settled)return;
+        // GDL_PARTY_TEST (tools/net/party_test.py): a line for every compared sample, so a clean run is evidence too.
+        static const bool trace=std::getenv("GDL_PARTY_TEST")!=nullptr;
+        if(trace&&!diverged){std::fprintf(stderr,"Multiplayer: in sync with the host at tick %llu\n",static_cast<unsigned long long>(*settled));std::fflush(stderr);}
+        const auto drop=[&](std::deque<StateSample>& samples){
+            while(!samples.empty()&&samples.front().tick<=*settled)samples.pop_front();
+        };
+        drop(local_states);drop(host_states);
+        if(!diverged)return;
+        const auto& [mine,theirs]=*diverged;
+        const bool state_differs=mine.game!=theirs.game||memory_differs(mine,theirs);
+        if(!state_differs&&exec_only_logged++>=5)return;   // keep the log readable
+        ++desyncs_seen;
+        if(const auto room=transport_room();room!=desync_room){desync_room=room;desync_resyncs=0;desync_resync_ms=0;desync_gave_up=false;}
+        const char* what=mine.game!=theirs.game?(mine.exec!=theirs.exec?"execution and game state differ":"game state (player records / game words) differs")
+                         :mine.exec!=theirs.exec?"execution (program counter / instruction or cycle count) differs"
+                         :"guest memory outside the player records differs";
+        std::fprintf(stderr,"Multiplayer: OUT OF SYNC with the host at tick %llu (epoch %llx): %s; local exec %016llx game %016llx memory %016llx, host exec %016llx game %016llx memory %016llx\n",
+                     static_cast<unsigned long long>(mine.tick),static_cast<unsigned long long>(sync_epoch),what,
+                     static_cast<unsigned long long>(mine.exec),static_cast<unsigned long long>(mine.game),static_cast<unsigned long long>(mine.ram),
+                     static_cast<unsigned long long>(theirs.exec),static_cast<unsigned long long>(theirs.game),static_cast<unsigned long long>(theirs.ram));
+        std::fflush(stderr);
+        // A difference in the game's state or anywhere in its memory pauses the party: memory that differs is a
+        // divergence that reaches play sooner or later, and one checkpoint now is cheaper than a visible split. An
+        // execution-only difference (same memory) is logged; if it matters, memory follows at a later sample.
+        if(!state_differs)return;
+        if(desync_resyncs>=kDesyncMaxResyncs) {
+            if(!desync_gave_up) {
+                desync_gave_up=true;
+                std::fprintf(stderr,"Multiplayer: still out of sync after %u resynchronizations; not asking again this session\n",desync_resyncs);
+                std::fflush(stderr);
+                notify("Out of sync with the host - leave and join again",Kind::Warning);
+            }
+            return;
+        }
+        if(desync_resync_ms&&now-std::min(now,desync_resync_ms)<kDesyncResyncGapMs)return;   // rate limit
+        const auto owner=owner_id();
+        if(owner.empty())return;
+        ++desync_resyncs;desync_resync_ms=std::max<std::uint64_t>(1,now);
+        notify("Out of sync with the host - resynchronizing",Kind::Warning);
+        // The guest side of a roster change (sync_pump): stop this epoch and ask the owner for its checkpoint.
+        // The owner answers a kRequestStopped Request of the running epoch with a fresh sync for the whole party.
+        local_states.clear();host_states.clear();
+        sync_started=now;send_request(owner,now);
+        syncing=true;sync_guest_ready=sync_have_begin=false;runtime.stop();
+    }
     void queue_outbound() {
         auto packets=runtime.take_outbound();
         outbound.insert(outbound.end(),std::make_move_iterator(packets.begin()),
@@ -678,6 +796,10 @@ struct MultiplayerService::Impl {
     void accept_packet(const std::string& peer,const std::vector<std::uint8_t>& bytes) {
         links[peer].last_heard=last_pump_ms;
         if(const auto decoded=decode_sync(bytes)) {
+            if(decoded->kind==SyncMessage::Input&&is_state_packet(decoded->payload)) {
+                receive_state(peer,decoded->epoch,decoded->payload,last_pump_ms);
+                return;
+            }
             if(decoded->kind==SyncMessage::Input)woke=true;
         if(decoded->kind==SyncMessage::Ping)send_probe(peer,true,decoded->hash);
             else if(decoded->kind==SyncMessage::Pong)record_rtt(peer,decoded->hash,last_pump_ms);
@@ -768,7 +890,22 @@ struct MultiplayerService::Impl {
 MultiplayerService::MultiplayerService(std::string build_id):impl_(std::make_unique<Impl>()) {
     impl_->build_id=std::move(build_id);
 }
+namespace {
+// The service the game runs (Platform's one instance, registered by start_network_thread): where the
+// simulation thread's state samples go. Tests call MultiplayerService::report_state directly.
+std::mutex g_state_reporter_mutex;
+MultiplayerService* g_state_reporter=nullptr;
+}
+void report_state_hash(std::uint64_t tick,std::uint64_t exec_hash,std::uint64_t game_hash,std::uint64_t ram_hash) {
+    std::lock_guard lock(g_state_reporter_mutex);
+    if(g_state_reporter)g_state_reporter->report_state(tick,exec_hash,game_hash,ram_hash);
+}
+void MultiplayerService::report_state(std::uint64_t tick,std::uint64_t exec_hash,std::uint64_t game_hash,std::uint64_t ram_hash) {
+    std::lock_guard lock(impl_->mutex);
+    impl_->report_state({tick,exec_hash,game_hash,ram_hash});
+}
 MultiplayerService::~MultiplayerService() {
+    {std::lock_guard lock(g_state_reporter_mutex);if(g_state_reporter==this)g_state_reporter=nullptr;}
     impl_->net_stop.store(true,std::memory_order_release);
     if(impl_->net_thread.joinable())impl_->net_thread.join();
 }
@@ -1004,6 +1141,25 @@ void MultiplayerService::pump(std::uint64_t now_ms) {
 
 void MultiplayerService::start_network_thread(std::function<std::uint64_t()> clock_ms) {
     if(!clock_ms||impl_->net_running.exchange(true))return;
+#ifdef _WIN32
+    if(std::getenv("GDL_PARTY_TEST")) {
+        // Party test: where an access violation happened (addresses relative to the executable, for llvm-nm).
+        AddVectoredExceptionHandler(1,[](EXCEPTION_POINTERS *info)->LONG {
+            static std::atomic<int> shown{0};
+            if(info->ExceptionRecord->ExceptionCode==EXCEPTION_ACCESS_VIOLATION&&shown.fetch_add(1)<4) {
+                const auto base=reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
+                void *frames[24];const USHORT n=CaptureStackBackTrace(0,24,frames,nullptr);
+                std::fprintf(stderr,"PARTY TEST FAULT thread %lu rip exe+%llx address %llx stack",GetCurrentThreadId(),
+                    static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(info->ExceptionRecord->ExceptionAddress)-base),
+                    static_cast<unsigned long long>(info->ExceptionRecord->ExceptionInformation[1]));
+                for(USHORT i=0;i<n;++i)std::fprintf(stderr," %llx",static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(frames[i])-base));
+                std::fputc(10,stderr);std::fflush(stderr);
+            }
+            return EXCEPTION_CONTINUE_SEARCH;
+        });
+    }
+#endif
+    {std::lock_guard lock(g_state_reporter_mutex);g_state_reporter=this;}
     impl_->net_clock=std::move(clock_ms);
     impl_->net_thread=std::thread([impl=impl_.get()]{
 #ifdef _WIN32

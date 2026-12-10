@@ -61,6 +61,7 @@ Loaded &loaded(){static Loaded value;return value;}
 extern "C" { extern const unsigned char gdl_font_gothic[]; extern const unsigned gdl_font_gothic_size; }
 extern "C" { extern const unsigned char gdl_font_title[]; extern const unsigned gdl_font_title_size; }
 extern "C" { extern const unsigned char gdl_achievement_emblems[]; extern const unsigned gdl_achievement_emblems_size; }
+extern "C" { extern const unsigned char gdl_hud_items[]; extern const unsigned gdl_hud_items_size; }
 // The game's own 32-pixel bitmap lettering (FONT32) blurs when scaled to menu sizes on large screens; the menus use
 // New Rocker, a vector face in the same spirit (also the HD HUD's lettering). GDL_MENU_GAME_LETTERING=1 brings FONT32 back.
 bool game_lettering(){
@@ -187,6 +188,15 @@ void load_from_disk(const std::string &path){
         emblems.pixels.resize(width * height);
         std::memcpy(emblems.pixels.data(), gdl_achievement_emblems, gdl_achievement_emblems_size);
     }
+    // The minimal HUD's painted icons: 80 x 104 RGBA cells side by side, embedded so the HUD needs no external art pack.
+    constexpr unsigned hud_cell = 80u * 104u * 4u;
+    if (gdl_hud_items_size >= hud_cell && gdl_hud_items_size % hud_cell == 0) {
+        auto &items = l.images[size_t(Art::HudItems)];
+        items.w = int(gdl_hud_items_size / hud_cell) * 80;
+        items.h = 104;
+        items.pixels.resize(size_t(items.w) * size_t(items.h));
+        std::memcpy(items.pixels.data(), gdl_hud_items, gdl_hud_items_size);
+    }
     if(const char *off=std::getenv("GDL_MENU_ART");off&&std::string(off)=="0"){l.status="Game art: off (GDL_MENU_ART=0); drawn theme";return;}
     if(path.empty())return;
     std::error_code ec;
@@ -219,8 +229,8 @@ void load_from_disk(const std::string &path){
             "Game art: not found in the disk image; drawn theme";
     }catch(const std::exception &e){
         l.status=std::string("Game art: could not read the disk image (")+e.what()+"); drawn theme";
-        // The achievement emblems are embedded in the executable, not read from the disk image: keep them.
-        for(size_t i=0;i<l.images.size();++i)if(i!=size_t(Art::AchievementEmblems))l.images[i]=Rgba{};
+        // The achievement emblems and HUD items are embedded in the executable, not read from the disk image: keep them.
+        for(size_t i=0;i<l.images.size();++i)if(i!=size_t(Art::AchievementEmblems)&&i!=size_t(Art::HudItems))l.images[i]=Rgba{};
         l.title_alpha.clear();l.art=false;
     }
 }

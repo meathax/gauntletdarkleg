@@ -61,14 +61,18 @@ constexpr int map_legacy_page(unsigned page){
     return page<page_count?table[page]:TGeneral;
 }
 
-// ---- The Enhancements tab's quality preset: Off, Low, Medium, High (High = every enhancement at its maximum).
-constexpr int enhancement_levels=4;
+// ---- The Enhancements tab's quality preset: Off, Low, Medium, High, Ultra (path tracing).
+// Ultra = every enhancement at its maximum, path tracing included (the only tier with it, the most taxing option).
+// High = every other enhancement at its maximum with path tracing off and a lighter ray-tracing set.
+// Every tier above Off draws the HD world and HUD textures with the HUD at output resolution.
+constexpr int enhancement_levels=5;
 void apply_enhancement_level(gdl::PcSettings &s,int level){
     using P=gdl::EnhancementPreset;
     if(level<0||level>=enhancement_levels)return;
     gdl::apply_enhancement_preset(s,level==0?P::Off:level==1?P::Low:level==2?P::High:P::PathTraced);
-    s.rt_shadow_lights="4";   // only High raises it (below); every other level puts it back, or Off after High reads Custom
-    if(level!=3)return;
+    s.rt_shadow_lights="4";   // only High / Ultra raise it (below); every other level puts it back
+    if(level>=1){s.hd_world_textures=s.hd_hud_textures="enhanced";if(s.hud_style=="original_pixels")s.hud_style="high_res";}
+    if(level<3)return;
     // Maximum quality: the strongest choice of every enhancement. Motion blur is a taste filter, not quality; the
     // special-attack flash / distortion switches and reduced motion are comfort switches whose last choice is the
     // weaker one (flash off, distortion off, reduced motion on). No tier touches those four; every other table option is
@@ -82,6 +86,12 @@ void apply_enhancement_level(gdl::PcSettings &s,int level){
     s.hero_light="soft";   // strong costs twice soft for about +1 of 255 (docs/NEXTGEN_OPTIONS_lightfix.md)
     s.material_remaster=true;s.pbr_texture_detail="derived";s.material_maps="high";s.transparent_surfaces="enhanced";
     s.realm_atmosphere=s.ground_mist=s.battle_marks=s.projectile_feedback="on";
+    if(level==4)return;
+    // High: no path tracing and a more conservative ray-tracing set (still above Medium's high lighting / medium GI).
+    s.path_tracing="off";
+    s.ray_traced_lighting="high";s.ray_traced_gi="high";s.rt_reflections="standard";s.volumetric_lighting="medium";
+    s.bounce_quality="high";s.bounce_depth="2";s.translucent_shadows="low";
+    s.rt_world_geometry="nearby";s.rt_shadow_lights="8";
 }
 int matching_enhancement_level(const gdl::PcSettings &s,bool rt_blocked=false){
     for(int level=0;level<enhancement_levels;++level){
@@ -101,9 +111,9 @@ bool copy_tab_fields(gdl::PcSettings &to,const gdl::PcSettings &from,int tab){
         to.window_mode=from.window_mode;to.width=from.width;to.height=from.height;to.fullscreen_refresh=from.fullscreen_refresh;
         to.widescreen=from.widescreen;to.wide_gameplay=from.wide_gameplay;to.aspect_ratio=from.aspect_ratio;to.ambient_light=from.ambient_light;to.vsync=from.vsync;
         to.render_cap=from.render_cap;to.gamma=from.gamma;to.hdr=from.hdr;to.hdr_peak=from.hdr_peak;to.hdr_paper_white=from.hdr_paper_white;
-        to.ui_scale=from.ui_scale;to.show_performance=from.show_performance;to.pause_unfocused=from.pause_unfocused;to.skip_boot=from.skip_boot;to.update_check=from.update_check;
+        to.ui_scale=from.ui_scale;to.show_performance=from.show_performance;to.pause_unfocused=from.pause_unfocused;to.skip_boot=from.skip_boot;to.fast_loading=from.fast_loading;to.update_check=from.update_check;
         to.console_saves=from.console_saves;to.free_play=from.free_play;to.health_gold_cost=from.health_gold_cost;
-        to.continue_countdown=from.continue_countdown;to.ingame_notifications=from.ingame_notifications;to.boss_pace=from.boss_pace;to.game_rate=from.game_rate;to.health_hint=from.health_hint;
+        to.continue_countdown=from.continue_countdown;to.ingame_notifications=from.ingame_notifications;to.boss_pace=from.boss_pace;to.game_rate=from.game_rate;to.health_hint=from.health_hint;to.splitscreen_2p_layout=from.splitscreen_2p_layout;to.splitscreen_hud_size=from.splitscreen_hud_size;
         to.colour_assist=from.colour_assist;to.hud_opacity=from.hud_opacity;to.menu_high_contrast=from.menu_high_contrast;
         return true;
     case 1: // Enhancements: the preset's options, upscaling and frame rate, HUD style, CRT look
@@ -182,7 +192,7 @@ void sync_companions(gdl::PcSettings &s,const std::string &key){
 // or revert. A catalogue note that says "next start" (skip_boot, renderer, joystick_mode) marks what is read once.
 const char *apply_timing_of(const std::string &key){
     if(key=="window_mode"||key=="resolution"||key=="width"||key=="height"||key=="fullscreen_refresh")return "confirm";
-    if(key=="ui_scale"||key=="menu_high_contrast")return "instant";
+    if(key=="ui_scale"||key=="menu_high_contrast"||key=="fast_loading")return "instant";
     if(key=="colour_assist"||key=="hud_opacity")return "preview";   // presenter options (options extras)
     if(const auto *option=gdl::graphics_option(key.c_str())){
         if(option->apply==gdl::OptionApply::Restart)return "restart";
@@ -202,17 +212,18 @@ void copy_preview_fields(gdl::PcSettings &to,const gdl::PcSettings &from){
     to.transparent_surfaces=from.transparent_surfaces;to.realm_atmosphere=from.realm_atmosphere;to.ground_mist=from.ground_mist;
     to.projectile_feedback=from.projectile_feedback;to.battle_marks=from.battle_marks;to.floor_arrows=from.floor_arrows;
     to.rt_world_geometry=from.rt_world_geometry;to.rt_shadow_lights=from.rt_shadow_lights;to.delit_albedo=from.delit_albedo;
-    to.crt_preset=from.crt_preset;to.crt_source=from.crt_source;to.hud_style=from.hud_style;
+    to.crt_preset=from.crt_preset;to.crt_source=from.crt_source;to.hud_style=from.hud_style;to.minimal_hud=from.minimal_hud;
     to.colour_assist=from.colour_assist;to.hud_opacity=from.hud_opacity;
+    to.auto_exposure=from.auto_exposure;to.color_grading=from.color_grading;   // the lighting_mood row's companions (sync_companions), no longer table options
 }
 
 #define GDL_MENU_FIELDS(X) \
     X("smooth_analog",smooth_analog) X("cheat_unlock_characters",cheat_unlock_characters) \
-    X("console_saves",console_saves) X("free_play",free_play) X("health_gold_cost",health_gold_cost) X("continue_countdown",continue_countdown) X("ingame_notifications",ingame_notifications) X("code_characters",code_characters) X("boss_pace",boss_pace) X("game_rate",game_rate) X("health_hint",health_hint) \
+    X("console_saves",console_saves) X("free_play",free_play) X("health_gold_cost",health_gold_cost) X("continue_countdown",continue_countdown) X("ingame_notifications",ingame_notifications) X("code_characters",code_characters) X("boss_pace",boss_pace) X("game_rate",game_rate) X("health_hint",health_hint) X("splitscreen_2p_layout",splitscreen_2p_layout) X("splitscreen_hud_size",splitscreen_hud_size) \
     X("window_mode",window_mode) X("fullscreen_refresh",fullscreen_refresh) \
-    X("ui_scale",ui_scale) X("show_performance",show_performance) X("pause_unfocused",pause_unfocused) X("skip_boot",skip_boot) X("update_check",update_check) X("volume",volume) \
+    X("ui_scale",ui_scale) X("show_performance",show_performance) X("pause_unfocused",pause_unfocused) X("skip_boot",skip_boot) X("fast_loading",fast_loading) X("update_check",update_check) X("volume",volume) \
     X("audio_boost_db",audio_boost_db) X("audio_music_volume",audio_music_volume) X("menu_music_volume",menu_music_volume) X("audio_ambience_volume",audio_ambience_volume) X("widescreen",widescreen) X("wide_gameplay",wide_gameplay) X("ambient_light",ambient_light) \
-    X("hud_style",hud_style) X("renderer",renderer) X("internal_scale",internal_scale) \
+    X("hud_style",hud_style) X("minimal_hud",minimal_hud) X("renderer",renderer) X("internal_scale",internal_scale) \
     X("scene_source",scene_source) X("anisotropy",anisotropy) \
     X("gamma",gamma) X("aa_mode",aa_mode) X("interpolation",interpolation) \
     X("frame_generation",frame_generation) X("low_latency",low_latency) X("vsync",vsync) \
@@ -232,7 +243,7 @@ void copy_preview_fields(gdl::PcSettings &to,const gdl::PcSettings &from){
     X("lighting_mood",lighting_mood) X("auto_exposure",auto_exposure) X("rt_specular",rt_specular) \
     X("baked_light_sources",baked_light_sources) X("hero_light",hero_light) X("living_flames",living_flames) \
     X("surface_weathering",surface_weathering) X("living_fog",living_fog) X("dynamic_weather",dynamic_weather) X("interactive_surfaces",interactive_surfaces) \
-    X("geometry_detail",geometry_detail) X("character_shading",character_shading) X("pickup_models",pickup_models) X("world_props",world_props) X("color_grading",color_grading) X("select_3d_models",select_3d_models) /* select3d */ \
+    X("geometry_detail",geometry_detail) X("character_shading",character_shading) X("pickup_models",pickup_models) X("color_grading",color_grading) X("select_3d_models",select_3d_models) /* select3d */ \
     X("hd_world_textures",hd_world_textures) X("hd_hud_textures",hd_hud_textures) X("hd_movies",hd_movies) X("gore",gore) \
     X("colour_assist",colour_assist) X("hud_opacity",hud_opacity) X("menu_high_contrast",menu_high_contrast)
 #define GDL_MENU_PLAYER_FIELDS(X) \
@@ -291,7 +302,7 @@ void log_row(const char *key,const char *label,bool usable){
     if(!path||!*path)return;
     static std::unordered_map<std::string,bool> seen;
     const char *tab=tab_names[std::clamp(g_tab,0,int(tab_count)-1)];
-    const std::string id=std::string(key?key:"-")+"\t"+label+"\t"+tab;
+    const std::string id=std::string(key?key:"-")+"\t"+label+"\t"+tab+(host_info().gpu_pipeline?"":"\treduced");   // the reduced menu is logged apart
     static std::unordered_map<std::string,int> frame_of;
     const int frame=ImGui::GetCurrentContext()?ImGui::GetFrameCount():0;
     auto &last=frame_of[id];
@@ -511,10 +522,13 @@ void setting_row(const char *key,const char *label,const char *description,Contr
     const bool stored=info&&info->status==gdl::SettingStatus::Stored;
     if(stored&&!std::getenv("GDL_MENU_SHOW_HIDDEN"))return;
     std::string text=description?description:"";
+    const std::string platform=blocked.empty()?gdl::pc_menu_platform_block(key):std::string();
+    const bool off=!blocked.empty()||!platform.empty();
     if(stored)text=std::string("Not available yet: ")+info->note+".";
     else if(!blocked.empty())text=std::string("Not available: ")+blocked+".";
+    else if(!platform.empty())text=std::string("Not available: ")+platform+".";
     else if(std::strcmp(apply_timing_of(key),"restart")==0)text+=std::string(text.empty()?"":" ")+"Takes effect at the next start of the game.";
-    row(label,text.c_str(),[&](float width){dimmed(stored||!blocked.empty(),[&]{control(width);});},key,!stored&&blocked.empty());
+    row(label,text.c_str(),[&](float width){dimmed(stored||off,[&]{control(width);});},key,!stored&&!off);
 }
 
 int index_of(const std::vector<const char*> &values,const std::string &value){
@@ -566,6 +580,7 @@ struct PcMenu::Impl {
     PcMenuCallbacks host;
     SettingsTransaction transaction;
     bool opened=false,request_focus=false;
+    bool coop_only=false;   // open_coop: the Local Co-op page alone (split-screen pause menu)
     int page=0,player=0;
     BindingDialog binding_dialog=BindingDialog::None;
     unsigned binding_player=0,binding_action=0;
@@ -573,6 +588,18 @@ struct PcMenu::Impl {
     uint32_t capture_instance=0;
     std::unordered_map<uint32_t,std::array<bool,2>> trigger_armed;
     std::vector<MenuGamepad> devices;
+    // The host's display-mode and audio-device lists allocate and query SDL: asked at most twice a second, not on every drawn frame.
+    double caps_at=-10,audio_list_at=-10;MenuDisplayCapabilities caps_cache;std::vector<std::string> audio_cache;
+    const MenuDisplayCapabilities &display_caps(){
+        const double now=ImGui::GetTime();
+        if(now-caps_at>0.5||now<caps_at){caps_at=now;caps_cache=host.display_capabilities();}   // may throw: the caller keeps its guard
+        return caps_cache;
+    }
+    const std::vector<std::string> &audio_device_names(){
+        const double now=ImGui::GetTime();
+        if(now-audio_list_at>0.5||now<audio_list_at){audio_list_at=now;audio_cache=host.audio_devices();}
+        return audio_cache;
+    }
     std::string feedback,error;
     float previous_volume=1.0f;
     std::array<ImGuiID,tab_count> page_focus{};
@@ -887,7 +914,9 @@ struct PcMenu::Impl {
             binding_dialog=BindingDialog::None;set_feedback("Controller disconnected; binding unchanged");return false;
         }
         if(event.type==SDL_EVENT_KEY_DOWN){
-            if(!binding_gamepad&&!event.key.repeat&&event.key.scancode!=SDL_SCANCODE_UNKNOWN){
+            if(!binding_gamepad&&!event.key.repeat&&event.key.scancode==SDL_SCANCODE_F1){
+                set_feedback("F1 and Escape are reserved for the settings menu; press another key");   // validate() would reject the draft at Apply
+            }else if(!binding_gamepad&&!event.key.repeat&&event.key.scancode!=SDL_SCANCODE_UNKNOWN){
                 const char *name=SDL_GetScancodeName(event.key.scancode);
                 if(name&&*name)set_binding(name);
             }
@@ -926,7 +955,7 @@ struct PcMenu::Impl {
         },"window_mode");
         if(s.window_mode!="borderless")row("Resolution","Screen resolution. The 3D scene renders at this size; the upscalers in Enhancements trade it for speed.",[&](float width){
             std::vector<std::array<int,2>> sizes={{1280,720},{1280,800},{1600,900},{1920,1080},{2560,1080},{2560,1440},{3440,1440},{3840,2160},{1024,768},{1280,960},{1600,1200},{1920,1440}};
-            if(host.display_capabilities){try{const auto caps=host.display_capabilities();for(const auto &m:caps.modes)
+            if(host.display_capabilities){try{const auto &caps=display_caps();for(const auto &m:caps.modes)
                 if(std::none_of(sizes.begin(),sizes.end(),[&](const std::array<int,2> &v){return v[0]==m.width&&v[1]==m.height;}))sizes.push_back({m.width,m.height});}catch(const std::exception&){}}
             std::vector<std::string> names;int index=-1;
             for(size_t i=0;i<sizes.size();++i){names.push_back(std::to_string(sizes[i][0])+" x "+std::to_string(sizes[i][1]));if(s.width==sizes[i][0]&&s.height==sizes[i][1])index=int(i);}
@@ -955,9 +984,11 @@ struct PcMenu::Impl {
             if(ui::toggle("##ambient_light",s.ambient_light))s.ambient_light=!s.ambient_light;
         });
         setting_row("vsync","VSync","Prevents tearing. Turn off on G-SYNC or FreeSync monitors for the lowest latency.",[&](float){if(ui::toggle("##vsync",s.vsync))s.vsync=!s.vsync;});
-        setting_row("game_rate","Game frame rate","How often the game itself moves and draws in a level. Arcade is the original 30 pictures a second. 60 FPS runs the game at a real 60 and shows 60. Uncapped runs the same real 60 and smooth motion fills in up to your display's rate. Game speed is the same in all three. Local play only.",[&](float width){
-            static const std::vector<const char*> values={"arcade","60","uncapped"};
-            static const std::vector<std::string> names={"Arcade (30 FPS)","60 FPS","Uncapped"};
+        setting_row("game_rate","Game frame rate","How often the game itself moves and draws in a level. Arcade is the original 30 pictures a second. 60 FPS runs the game at a real 60 and shows 60. Uncapped runs the same real 60 and smooth motion fills in up to your display's rate. Game speed is the same in all three. If this PC cannot run a level at full speed at 60, that level falls back to Arcade automatically. Local play only.",[&](float width){
+            std::vector<const char*> values={"arcade","60","uncapped"};
+            std::vector<std::string> names={"Arcade (30 FPS)","60 FPS","Uncapped"};
+            // Uncapped is 60 plus smooth motion, which the scene renderer draws: without it the choice is not offered
+            if(!host_info().gpu_pipeline&&s.game_rate!="uncapped"){values.pop_back();names.pop_back();}
             choice("##game_rate",values,names,s.game_rate,width);
         },party_fixed());
         setting_row("render_cap","Frame rate limit","Caps the displayed frame rate to save power and heat. Game speed never changes.",[&](float width){
@@ -973,7 +1004,7 @@ struct PcMenu::Impl {
         // Greyed while the display reports no HDR. A saved On stays reachable so it can be switched off (the presenter
         // shows SDR meanwhile).
         std::string hdr_block;
-        if(!s.hdr&&host.display_capabilities){try{if(const auto caps=host.display_capabilities();caps.hdr_known&&!caps.hdr)hdr_block="this display does not report HDR (check the monitor and Windows HDR)";}catch(const std::exception&){}}
+        if(!s.hdr&&host.display_capabilities){try{if(const auto &caps=display_caps();caps.hdr_known&&!caps.hdr)hdr_block="this display does not report HDR (check the monitor and Windows HDR)";}catch(const std::exception&){}}
         setting_row("hdr","HDR","High dynamic range output. Needs an HDR display with Windows HDR on.",[&](float){if(ui::toggle("##hdr",s.hdr))s.hdr=!s.hdr;},hdr_block);
         if(s.hdr){
             setting_row("hdr_peak","HDR peak brightness","Match your display's peak brightness in nits.",[&](float width){
@@ -1000,6 +1031,9 @@ struct PcMenu::Impl {
         row("Skip start-up screens","Goes straight to the title and attract mode instead of the arcade self-tests. Takes effect at the next start of the game.",[&](float){
             if(ui::toggle("##skip_boot",s.skip_boot))s.skip_boot=!s.skip_boot;
         },"skip_boot");
+        row("Fast loading","Fast-forwards the loading movie between levels (about 4x shorter). Its music is silenced while it runs fast. Gameplay is unchanged.",[&](float){
+            if(ui::toggle("##fast_loading",s.fast_loading))s.fast_loading=!s.fast_loading;
+        },"fast_loading");
         row("Check for updates","On the title screen, shows a small note when a newer version is released.",[&](float){
             if(ui::toggle("##update_check",s.update_check))s.update_check=!s.update_check;
         },"update_check");
@@ -1015,7 +1049,7 @@ struct PcMenu::Impl {
         if(s.free_play)setting_row("health_gold_cost","Health cost in gold","Gold per health point when you buy health or continue. A top-up needs the full price. A continue you can pay for brings you back at full health; without the gold it is free at half health. 0 makes health free.",[&](float width){
             field(width,[&]{ImGui::SliderFloat("##health_gold",&s.health_gold_cost,0.0f,4.0f,s.health_gold_cost>0.0f?"%.2f gold":"Free",ImGuiSliderFlags_AlwaysClamp);});
         },party_fixed());
-        if(s.free_play)row("Buy health hint","Shows the button that buys health, with the price, inside the bottom of your HUD plate. Smart: only when your health is low and you can pay for it. Always: whenever you can pay.",[&](float width){
+        if(s.free_play)row("Buy health hint","Shows the button that buys health and \"Buy\" just under your HEALTH number, whenever you have the gold for a top-up.",[&](float width){
             static const std::vector<const char*> values={"smart","always","off"};
             static const std::vector<std::string> names={"Smart","Always","Off"};
             choice("##health_hint",values,names,s.health_hint,width);
@@ -1031,6 +1065,8 @@ struct PcMenu::Impl {
             static const std::vector<std::string> names={"Arcade (original)","Balanced","Fast"};
             choice("##boss_pace",values,names,s.boss_pace,width);
         },party_fixed());
+        section("Split screen (beta)");
+        split_screen_rows();
         // Heroes are named and saved by the game's own New Game / Load Game screens (docs/save_game.md).
 
         section("Game & System");
@@ -1065,7 +1101,7 @@ struct PcMenu::Impl {
                 set_feedback("All settings restored to defaults; apply to save");transaction.clear_message();
             }
         });
-        if(s.renderer!="gpu_fast"||!s.scene_source)
+        if(host_info().gpu_pipeline&&(s.renderer!="gpu_fast"||!s.scene_source))
             note("This settings file selects a reference renderer; Reset all settings restores the fast GPU renderer.",ui::palette().tertiary);
 
         section("About");
@@ -1167,11 +1203,24 @@ struct PcMenu::Impl {
     }
     void enhancements_page(){
         auto &s=transaction.draft();
+        if(!host_info().gpu_pipeline){
+            // No Direct3D 12 pipeline (Linux, macOS): the rows that work with the arcade renderer, and one line for the rest.
+            section("Picture");
+            note("This version draws the game with the original arcade renderer. Ray tracing, materials, effects, upscaling, widescreen and the CRT filter need the Direct3D 12 renderer of the Windows version and are not shown here.",ui::palette().tertiary);
+            setting_row("anisotropy","Texture filtering","Keeps floor and wall textures sharp at steep angles. Uses a little more processor time.",[&](float width){
+                static constexpr unsigned levels[]={1,2,4,8,16};
+                int index=0;for(unsigned i=0;i<5;++i)if(s.anisotropy==levels[i])index=int(i);
+                if(ui::dropdown("##aniso",{"Off","2x","4x","8x","16x"},index,width))s.anisotropy=levels[index];
+            });
+            option_row("hd_movies");
+            option_row("hd_hud_textures");
+            return;
+        }
         section("Quality preset");
         quality_rows();          // options extras: Detect best settings
-        row("Preset","Arcade turns everything off: the original arcade game exactly (its own renderer, 4:3, arcade rate, no picture adjustments). Off turns the enhancements off. High turns every enhancement on at maximum quality. Changing any option below shows Custom.",[&](float width){
-            // Arcade (shown first, the lowest tier) = the original arcade game; then the enhancement levels 0..3.
-            static const std::vector<std::string> labels={"Arcade","Off","Low","Medium","High"};
+        row("Preset","Arcade turns everything off: the original arcade game exactly (its own renderer, 4:3, arcade rate, no picture adjustments). Off turns the enhancements off. High turns every enhancement on with lighter ray tracing and no path tracing. Ultra (path tracing) turns every enhancement on at maximum, path tracing included: the most demanding. Changing any option below shows Custom.",[&](float width){
+            // Arcade (shown first, the lowest tier) = the original arcade game; then the enhancement levels 0..4.
+            static const std::vector<std::string> labels={"Arcade","Off","Low","Medium","High","Ultra (path tracing)"};
             const int matched=matching_enhancement_level(s);
             int index=gdl::matches_arcade_original(s)?0:matched<0?-1:matched+1;
             if(ui::dropdown("##enhancement_preset",labels,index,width,"Custom")){
@@ -1181,7 +1230,7 @@ struct PcMenu::Impl {
                 else apply_enhancement_level(s,level);
                 if(level>0){
                     need_scene();
-                    if(level==3)if(const auto aa=best_native_aa();!aa.empty()&&(s.aa_mode=="off"||s.aa_mode.compare(0,4,"msaa")==0))s.aa_mode=aa;
+                    if(level>=3)if(const auto aa=best_native_aa();!aa.empty()&&(s.aa_mode=="off"||s.aa_mode.compare(0,4,"msaa")==0))s.aa_mode=aa;
                     if(s.ray_traced_lighting!="off"||s.ray_traced_gi!="off"||s.path_tracing!="off"||s.water_quality!="off")
                         clear_msaa_if_needed("the selected preset");
                 }
@@ -1257,7 +1306,6 @@ struct PcMenu::Impl {
         option_row("geometry_detail");
         option_row("character_shading");
         option_row("pickup_models");
-        option_row("world_props");
         option_row("hd_world_textures");
         option_row("hd_hud_textures");
         option_row("hd_movies");   // HD cinematics (movie_playback.h)
@@ -1302,6 +1350,9 @@ struct PcMenu::Impl {
             choice("##hudstyle",values,names,s.hud_style,width);
             note_highlight("##hudstyle","hud_style",[&](PcSettings &c,int i){c.hud_style=values[size_t(i)];});
         });
+        setting_row("minimal_hud","Minimal HUD","In levels, one slim strip per player along the bottom instead of the arcade's HUD plates. It grows and stays centred as players join and leave. Needs the enhanced renderer.",[&](float){
+            if(ui::toggle("##minimal_hud",s.minimal_hud))s.minimal_hud=!s.minimal_hud;
+        });
         setting_row("crt_preset","CRT filter","Optional retro CRT tube and scanline look.",[&](float width){
             std::vector<const char*> looks={"off","royale","kurozumi","guest","guest_hd","lottes","zfast"};
             std::vector<std::string> names={"Off","CRT Royale","CRT Royale Kurozumi","CRT Guest Advanced","CRT Guest Advanced HD","CRT Lottes","zfast CRT"};
@@ -1332,9 +1383,9 @@ struct PcMenu::Impl {
         setting_row("audio_ambience_volume","Ambience volume","Level of each realm's gothic soundscape under the music - cinema-wide beds, living wind gusts, ravens, bells and distant echoes. Needs HD sound.",[&](float width){
             field(width,[&]{ImGui::SliderFloat("##ambiencevol",&s.audio_ambience_volume,0.0f,100.0f,"%.0f%%",ImGuiSliderFlags_AlwaysClamp);});
         });
-        setting_row("audio_device","Output device","Playback device. System default follows Windows.",[&](float width){
+        setting_row("audio_device","Output device","Playback device. System default follows the system's choice.",[&](float width){
             std::vector<std::string> names={"System default"},values={""};
-            if(host.audio_devices){try{for(auto &n:host.audio_devices()){values.push_back(n);names.push_back(n);}}catch(const std::exception&){}}
+            if(host.audio_devices){try{for(const auto &n:audio_device_names()){values.push_back(n);names.push_back(n);}}catch(const std::exception&){}}
             int index=0;for(size_t i=0;i<values.size();++i)if(values[i]==s.audio_device)index=int(i);
             if(index==0&&!s.audio_device.empty()){values.push_back(s.audio_device);names.push_back(s.audio_device+" (not connected)");index=int(values.size()-1);}
             if(ui::dropdown("##audiodevice",names,index,width))s.audio_device=values[size_t(index)];
@@ -1580,6 +1631,36 @@ struct PcMenu::Impl {
     }
 
     // ======== 5. Cheats (docs/cheats.md) ========
+    // Local Co-op (split screen, beta): opened from the pause menu while the players share split views (open_coop).
+    // The two split-screen choices: on General (Play style) and on the pause menu's Local Co-op page.
+    void split_screen_rows(){
+        auto &s=transaction.draft();
+        row("Two-player split screen","How two players share the screen. Auto puts them side by side on 4:3, 16:10 and 16:9 screens and top and bottom on 21:9 and wider.",[&](float width){
+            static const std::vector<const char*> values={"auto","side","stacked"};
+            static const std::vector<std::string> names={"Auto","Side by side","Top and bottom"};
+            choice("##splitscreen_2p_layout",values,names,s.splitscreen_2p_layout,width);
+        },"splitscreen_2p_layout");
+        row("Player HUD size","The size of each player's health, gold and items strip at the bottom of their view.",[&](float width){
+            static const std::vector<const char*> values={"small","normal","large"};
+            static const std::vector<std::string> names={"Small","Normal","Large"};
+            choice("##splitscreen_hud_size",values,names,s.splitscreen_hud_size,width);
+        },"splitscreen_hud_size");
+    }
+    void coop_page(){
+        auto &s=transaction.draft();
+        note("Split screen (beta): each player has their own view. Changes show as soon as you apply them.",ui::palette().tertiary);
+        section("Views");
+        if(host_info().gpu_pipeline)split_screen_rows();   // the split views are drawn by the scene renderer
+        section("Shared rules");
+        setting_row("continue_countdown","Continue countdown","When on, a fallen hero's continue offer runs out after a few seconds, as in the arcade.",[&](float){
+            if(ui::toggle("##continue_countdown",s.continue_countdown))s.continue_countdown=!s.continue_countdown;
+        },party_fixed());
+        setting_row("boss_pace","Boss pace","How fast bosses go down. Arcade is the original: the same long fight for one hero as for four. Balanced halves a solo fight and shortens group fights; Fast cuts them to about a third.",[&](float width){
+            static const std::vector<const char*> values={"arcade","balanced","fast"};
+            static const std::vector<std::string> names={"Arcade (original)","Balanced","Fast"};
+            choice("##boss_pace",values,names,s.boss_pace,width);
+        },party_fixed());
+    }
     void cheats_page(){
         auto &s=transaction.draft();
         note("Cheats change how the game plays. Only the code characters are on by default.",ui::palette().tertiary);
@@ -1599,6 +1680,7 @@ struct PcMenu::Impl {
     bool request_back=false,open_leave_popup=false,close_after=false;
     float tab_glide=-1;
     void step_page(int direction){
+        if(coop_only)return;
         page=(page+direction+tab_count)%tab_count;
         focus_content=true;
     }
@@ -1610,34 +1692,38 @@ struct PcMenu::Impl {
     }
     void header(ImDrawList *list,const ImRect &band,float s){
         const auto &c=ui::palette();
+        // Local Co-op alone: one title in the tab's place.
+        static const char *const coop_names[]={"Local Co-op"};
+        const char *const *names=coop_only?coop_names:tab_names;
+        const int count=coop_only?1:int(tab_count),current=coop_only?0:page;
         // The tabs in the game's lettering; the open one in gold with a gem under it.
         const float tab_h=std::round(36*s),y=band.Max.y-tab_h-std::round(5*s);
         const float room=band.GetWidth();
         ImFont *lettering=theme::title_font();
         std::array<float,tab_count> widths{};float total=0,tab_size=std::round(21*s),pad=std::round(22*s);
-        auto tab_width=[&](int t){return lettering->CalcTextSizeA(tab_size,FLT_MAX,0,tab_names[t]).x;};
+        auto tab_width=[&](int t){return lettering->CalcTextSizeA(tab_size,FLT_MAX,0,names[t]).x;};
         for(int attempt=0;attempt<8;++attempt){
-            float text=0;for(int t=0;t<tab_count;++t)text+=tab_width(t);
-            pad=std::clamp(std::floor((room-text)/(2.0f*tab_count)),std::round(6*s),std::round(28*s));
-            total=0;for(int t=0;t<tab_count;++t){widths[size_t(t)]=tab_width(t)+2*pad;total+=widths[size_t(t)];}
+            float text=0;for(int t=0;t<count;++t)text+=tab_width(t);
+            pad=std::clamp(std::floor((room-text)/(2.0f*count)),std::round(6*s),std::round(28*s));
+            total=0;for(int t=0;t<count;++t){widths[size_t(t)]=tab_width(t)+2*pad;total+=widths[size_t(t)];}
             if(total<=room)break;
             tab_size=std::max(8.0f,tab_size-std::max(1.0f,std::round(s)));
         }
         float x=std::max(std::round(band.Min.x+(band.GetWidth()-total)*0.5f),band.Min.x);
         const float tabs_x=x;
         ImGui::PushItemFlag(ImGuiItemFlags_NoNav,true);
-        for(int t=0;t<tab_count;++t){
+        for(int t=0;t<count;++t){
             const ImRect r(ImVec2(x,y),ImVec2(x+widths[size_t(t)],y+tab_h));
             ImGui::SetCursorScreenPos(r.Min);
             ImGui::PushID(t);
-            if(ImGui::InvisibleButton("##tab",r.GetSize())&&page!=t){page=t;focus_content=true;}
+            if(ImGui::InvisibleButton("##tab",r.GetSize())&&current!=t&&!coop_only){page=t;focus_content=true;}
             const bool hovered=ImGui::IsItemHovered();
             ImGui::PopID();
-            const bool active=page==t;
-            const ImVec2 e=lettering->CalcTextSizeA(tab_size,FLT_MAX,0,tab_names[t]);
+            const bool active=current==t;
+            const ImVec2 e=lettering->CalcTextSizeA(tab_size,FLT_MAX,0,names[t]);
             const ImVec2 at(r.Min.x+pad,r.Min.y+std::round((tab_h-e.y)*0.5f));
             const int first=list->VtxBuffer.Size;
-            gdl::ui_layout::title(list,"header",std::string("tab:")+tab_names[t],at,tab_names[t],tab_size,
+            gdl::ui_layout::title(list,"header",std::string("tab:")+names[t],at,names[t],tab_size,
                 active?IM_COL32_WHITE:hovered?c.text:ui::fade(c.secondary,0.85f));
             if(active){
                 const int n=list->VtxBuffer.Size-first;
@@ -1647,11 +1733,11 @@ struct PcMenu::Impl {
             x+=widths[size_t(t)];
         }
         ImGui::PopItemFlag();
-        float ux=tabs_x;for(int t=0;t<page;++t)ux+=widths[size_t(t)];
+        float ux=tabs_x;for(int t=0;t<current;++t)ux+=widths[size_t(t)];
         if(tab_glide<0)tab_glide=ux;
         tab_glide+=(ux-tab_glide)*std::min(1.0f,ImGui::GetIO().DeltaTime*18.0f);
         {
-            const float x0=tab_glide+pad*0.5f,x1=tab_glide+widths[size_t(page)]-pad*0.5f,ly=y+tab_h-std::max(2.0f,2*s);
+            const float x0=tab_glide+pad*0.5f,x1=tab_glide+widths[size_t(current)]-pad*0.5f,ly=y+tab_h-std::max(2.0f,2*s);
             const ImU32 gold=c.accent,clear=ui::fade(c.accent,0.0f);const float mid=(x0+x1)*0.5f,t=std::max(1.0f,std::round(1.5f*s));
             list->AddRectFilledMultiColor(ImVec2(x0,ly),ImVec2(mid,ly+t),clear,gold,gold,clear);
             list->AddRectFilledMultiColor(ImVec2(mid,ly),ImVec2(x1,ly+t),gold,clear,clear,gold);
@@ -1859,7 +1945,7 @@ struct PcMenu::Impl {
         std::vector<gdl::ui_layout::Prompt> items;std::vector<Act> acts;
         items.push_back({theme::Prompt::Confirm,-1,"Enter",nullptr,"Select"});acts.push_back(ASelect);
         items.push_back({theme::Prompt::Back,-1,"Esc",nullptr,host.close_label=="Resume game"?"Resume":"Back"});acts.push_back(ABack);
-        items.push_back({theme::Prompt::PagePrev,int(theme::Prompt::PageNext),"Q","E","Tab"});acts.push_back(APage);
+        if(!coop_only){items.push_back({theme::Prompt::PagePrev,int(theme::Prompt::PageNext),"Q","E","Tab"});acts.push_back(APage);}
         if(changed){
             // options extras: Revert tab (this tab's changes), and Revert all when other tabs have changes too
             const bool here=tab_changed(page),elsewhere=changes_elsewhere();
@@ -2045,11 +2131,11 @@ struct PcMenu::Impl {
         if(request_back){request_back=false;if(!ImGui::IsPopupOpen(nullptr,ImGuiPopupFlags_AnyPopupId|ImGuiPopupFlags_AnyPopupLevel))back();if(!opened)return;}
         load_test_scene();
         read_peek();
-        gdl::ui_layout::begin((std::string("options:")+tab_names[page]).c_str(),display);
+        gdl::ui_layout::begin((std::string("options:")+(coop_only?"Local Co-op":tab_names[page])).c_str(),display);
         const auto f=gdl::ui_layout::make_frame(display,s,42,46,preview_band()?136.0f:48.0f);
         const ImRect col_header=gdl::ui_layout::column(f.header,1120,s),col_body=gdl::ui_layout::column(f.body,1120,s);
         const ImRect col_help=gdl::ui_layout::column(f.help,1120,s),col_footer=gdl::ui_layout::column(f.footer,1120,s);
-        const ImRect col_list(col_body.Min,ImVec2(col_body.Max.x,col_body.Max.y-std::round(14*s)));
+        const ImRect col_list(col_body.Min,ImVec2(col_body.Max.x,std::max(col_body.Min.y+1.0f,col_body.Max.y-std::round(14*s))));   // never negative: ImGui reads a negative child size as "the rest"
         gdl::ui_layout::region("header",col_header);gdl::ui_layout::region("body",col_body);
         gdl::ui_layout::region("help",col_help);gdl::ui_layout::region("footer",col_footer);
         // In a game session the game stays visible so applied changes are seen at once: only a light dim instead of the
@@ -2094,19 +2180,20 @@ struct PcMenu::Impl {
         if(request_focus&&open_frames<=1)focus_content=true;
         if(focus_content){
             focus_content=false;
-            if(const ImGuiID remembered=page_focus[size_t(page)]){ImGui::SetFocusID(remembered,content_window);g.NavCursorVisible=true;}
+            if(const ImGuiID remembered=coop_only?0:page_focus[size_t(page)]){ImGui::SetFocusID(remembered,content_window);g.NavCursorVisible=true;}
             else rows().focus_first=true;
         }
         if(auto &draft=transaction.draft();draft.preset!="custom"&&!preset_matches(draft,draft.preset))draft.preset="custom";
         g_tab=page;
-        switch(page){
+        if(coop_only)coop_page();
+        else switch(page){
             case TEnhancements:enhancements_page();break;
             case TAudio:audio_page();break;
             case TControls:controls_page();break;
             case TCheats:cheats_page();break;
             default:general_page();break;
         }
-        tab_tools_rows();        // options extras: Restore defaults for this tab
+        if(!coop_only)tab_tools_rows();        // options extras: Restore defaults for this tab
         ui::gap(18);
         const float scroll_y=ImGui::GetScrollY(),scroll_max=ImGui::GetScrollMaxY();
         const ImVec2 page_min=content_window->Pos,page_max=content_window->Pos+content_window->Size;
@@ -2185,6 +2272,7 @@ void PcMenu::open(){
     if(impl->opened)return;
     impl->transaction.cancel();impl->transaction.clear_message();impl->feedback.clear();impl->error.clear();impl->opened=true;impl->request_focus=true;
     impl->previewed.reset();impl->highlight.reset();impl->peek=Impl::Peek::None;impl->restart_note.clear();impl->perf_at=-10;
+    impl->coop_only=std::getenv("GDL_MENU_COOP")!=nullptr;   // diagnostic: the Local Co-op page alone
     impl->shown_page=-1;impl->open_frames=0;impl->open_on_page=false;impl->busy_last=false;impl->last_focus_valid=false;
     impl->open_leave_popup=impl->request_back=impl->close_after=false;   // a close from the host must not leave a stale request for the next open
     menu_theme::ensure_loaded(host_info().disk_image);
@@ -2210,6 +2298,11 @@ void PcMenu::open(){
     if(const char *g=std::getenv("GDL_UI_GALLERY");g&&std::string(g)=="options_remap"){
         impl->page=TControls;impl->player=0;impl->edit_binding(4,true);impl->binding_dialog=Impl::BindingDialog::Waiting;
     }
+}
+void PcMenu::open_coop(){
+    if(impl->opened)return;
+    open();
+    impl->coop_only=true;impl->focus_content=true;impl->page=0;   // the co-op settings belong to General (tab_changed, Revert)
 }
 bool PcMenu::close(){return impl->close();}
 bool PcMenu::is_open()const{return impl->opened;}
@@ -2262,6 +2355,16 @@ PcSettings pc_menu_preview_settings(const PcSettings &saved,const PcSettings &dr
 }
 void PcMenu::set_close_label(const std::string &label){impl->host.close_label=label;}
 void set_pc_menu_host_info(PcMenuHostInfo info){host_info()=std::move(info);}
+std::string pc_menu_platform_block(const char *key){
+    if(!key||host_info().gpu_pipeline)return {};
+    static const char *const works[]={"hd_movies","hd_hud_textures"};   // read without the scene renderer (movies, front-end art)
+    static const char *const needs[]={"widescreen","wide_gameplay","ambient_light","hdr","hdr_peak","hdr_paper_white","aa_mode","frame_generation",
+        "low_latency","hud_style","minimal_hud","crt_preset","colour_assist","hud_opacity","splitscreen_2p_layout","splitscreen_hud_size"};
+    const auto in=[&](const char *const *list,size_t n){for(size_t i=0;i<n;++i)if(std::strcmp(list[i],key)==0)return true;return false;};
+    if(in(works,std::size(works)))return {};
+    if(in(needs,std::size(needs))||graphics_option(key))return "it needs the Direct3D 12 renderer, which this version of the game does not have";
+    return {};
+}
 const PcMenuHostInfo &pc_menu_host_info(){return host_info();}
 void publish_operator_inputs(unsigned held){operator_inputs.store(held,std::memory_order_relaxed);}
 bool pc_menu_ships_nvidia(const PcMenuHostInfo &info){

@@ -208,6 +208,24 @@ InterpResult SceneInterpolator::interpolate(const SceneFrame& a, const SceneFram
     out.heroes = first_half ? a.heroes : b.heroes;
     out.heroes_valid = a.heroes_valid && b.heroes_valid;
     out.items_frozen = first_half ? a.items_frozen : b.items_frozen;
+    // split screen: the players' cameras move with the drawn view (positions and rotation entries linear, as the
+    // renderer re-orthonormalises nothing: the step between two captures is small)
+    out.split_mask = first_half ? a.split_mask : b.split_mask;
+    out.split_owner = first_half ? a.split_owner : b.split_owner;
+    out.split_mode = b.split_mode;
+    out.split_cam = first_half ? a.split_cam : b.split_cam;
+    // the help scroll belongs to the blits, which are the newer frame's (below)
+    out.help_active = b.help_active; out.help_blit = b.help_blit; out.help_player = b.help_player;
+    out.help_colour = b.help_colour; out.help_global = b.help_global;
+    if (a.split_mask == b.split_mask && a.split_owner == b.split_owner)
+        for (size_t p = 0; p < 4; ++p) {
+            // a camera that snapped (re-seeded, respawned) between the captures: its newer pose, never a sheared blend
+            const auto& ca = a.split_cam[p]; const auto& cb = b.split_cam[p];
+            const float dx = cb[9] - ca[9], dy = cb[10] - ca[10], dz = cb[11] - ca[11];
+            const float turn = ca[2] * cb[2] + ca[5] * cb[5] + ca[8] * cb[8];   // forward axes (third column)
+            if (dx * dx + dy * dy + dz * dz > 400.0f || turn < 0.9f) { out.split_cam[p] = cb; continue; }
+            for (size_t k = 0; k < 12; ++k) out.split_cam[p][k] = lerp(ca[k], cb[k], t);
+        }
     for (size_t p = 0; p < out.heroes.size(); ++p)
         if (a.heroes[p].present && b.heroes[p].present && a.heroes[p].node == b.heroes[p].node)
             for (int k = 0; k < 3; ++k) {
@@ -449,14 +467,27 @@ InterpResult SceneInterpolator::interpolate(const SceneFrame& a, const SceneFram
         }
         if (pa) {
             const float life = static_cast<float>(pa->phase_split) + static_cast<float>(pa->life_tail);
+            // B's particles chained by ring slot: the same "any B particle with this slot and a birth within half a tick"
+            // test as a full scan, without the quadratic cost
+            thread_local std::vector<int32_t> slot_head, slot_next;
+            uint32_t max_slot = 0;
+            for (uint32_t j = 0; j < pb.particle_count; ++j) max_slot = std::max<uint32_t>(max_slot, b.particles[pb.first_particle + j].slot);
+            slot_head.assign(static_cast<size_t>(max_slot) + 1, -1);
+            slot_next.assign(pb.particle_count, -1);
+            for (uint32_t j = 0; j < pb.particle_count; ++j) {
+                int32_t& h = slot_head[b.particles[pb.first_particle + j].slot];
+                slot_next[j] = h;
+                h = static_cast<int32_t>(j);
+            }
             for (uint32_t i = 0; i < pa->particle_count; ++i) {
                 Particle q = a.particles[pa->first_particle + i];
                 const float birth_a = static_cast<float>(pa->tick_last) - q.age;
                 bool in_b = false;
-                for (uint32_t j = 0; j < pb.particle_count && !in_b; ++j) {
-                    const Particle& r = b.particles[pb.first_particle + j];
-                    in_b = r.slot == q.slot && std::fabs((static_cast<float>(pb.tick_last) - r.age) - birth_a) < 0.5f;
-                }
+                if (q.slot <= max_slot && pb.particle_count)
+                    for (int32_t j = slot_head[q.slot]; j >= 0 && !in_b; j = slot_next[j]) {
+                        const Particle& r = b.particles[pb.first_particle + j];
+                        in_b = std::fabs((static_cast<float>(pb.tick_last) - r.age) - birth_a) < 0.5f;
+                    }
                 if (in_b) continue;
                 q.age += t * dT;                                      // expired between A and B
                 if (q.age >= life) continue;

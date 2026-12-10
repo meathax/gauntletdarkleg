@@ -28,8 +28,10 @@ enum class FrontEndScreen { None, Title, Pause };
 enum class FrontEndAction { None, StartGame, Multiplayer, Options, Exit, Resume, BuyHealth, ExitToMenu, Achievements,
                             HallOfHeroes,
                             Continue, NewGame, LoadGame,      // the save (docs/save_game.md)
-                            QuickJoin,
-                            ChangeHero };                     // lobby: pick another saved hero for the party                      // title: the best open public game (docs/multiplayer.md)
+                            QuickJoin,                        // title: the best open public game (docs/multiplayer.md)
+                            ChangeHero,                       // lobby: pick another saved hero for the party
+                            ContinueSplit,                    // title: Continue in split screen (experimental, runtime/splitscreen.h)
+                            CoopOptions };                    // pause, split screen only: the Local Co-op options
 
 // What the platform knows about the controllers for couch join (refreshed every pump).
 // The title's online note (docs/multiplayer.md): shown only when the service answered.
@@ -69,8 +71,17 @@ public:
     void set_online_presence(OnlinePresence presence){presence_=presence;}
     // Pause menu in a network party (the game cannot stop for one player): 0 no party, 1 guest, 2 host.
     void set_party(int role){party_=role;}
-    // Title only: a small "Update available" note in the bottom-right corner.
-    void set_update_available(bool available){update_available_=available;}
+    // Pause menu in split-screen local co-op: offers "Local Co-op" (its own options screen).
+    void set_split(bool on){split_=on;}
+    // Title only: an "Update available" card in the bottom-right corner. It names the installed version
+    // (`current`) and the newer release (`version`); Y on a controller, U on the keyboard or a click opens `url`.
+    void set_update_available(bool available,const std::string &version={},const std::string &url={},const std::string &current={}){
+        update_available_=available;
+        if(!available)return;
+        if(update_version_!=version)update_version_=version;
+        if(update_url_!=url)update_url_=url;
+        if(update_current_!=current)update_current_=current;
+    }
     // SDL events while a screen is shown. True: consumed.
     bool process_event(const SDL_Event &event);
     // Inside an ImGui frame, after menu_theme::ensure_loaded. Also call while
@@ -166,7 +177,14 @@ private:
     OnlinePresence presence_;
     float presence_alpha_=0; // eases in when the counts arrive, out when they go stale
     std::string presence_note_;bool presence_live_=false;
-    bool update_available_=false;float update_alpha_=0;
+    bool update_available_=false;float update_alpha_=0;std::string update_version_; // the newer release's tag, shown in the note
+    std::string update_url_,update_current_;      // that release's web page; the version this build is
+    std::array<float,4> update_rect_{};           // the card's hit box (all zero while it cannot be used)
+    bool update_hot_=false,update_open_ok_=false; // mouse over the card; the browser took the page
+    double update_opened_at_=-1e9;                // when the page was last opened (feedback, and one page per press)
+    float update_lift_=0,presence_top_=0;         // room the card takes from the bottom; top of the online pill
+    void open_update_page();
+    bool split_=false;
     // Hit rectangles of the last frame (mouse), screen pixels: x0,y0,x1,y1.
     std::vector<std::array<float,4>> rects_;
     std::vector<std::array<float,4>> confirm_rects_;
@@ -186,6 +204,7 @@ private:
     bool seen_not_ready_=false;    // Exit to Menu: the restart has been seen (stale "ready" ignored)
     double hold_since_=0;
     bool boot_gate_=true,boot_lift_pending_=true; // the launch's first title (see set_game_ready)
+    bool boot_loading_=true;       // "Loading..." is owed: the launch has not shown its first picture yet (one shot)
     uint64_t boot_b_=0;double boot_ready_at_=0,boot_b_seen_=0;
     bool exiting_=false;           // Exit to Menu: fading to black before the board reset
     double enter_at_=0;            // entrance of the current screen

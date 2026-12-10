@@ -3,6 +3,7 @@
 #include "internal.h"
 
 #include <cmath>
+#include <mutex>
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
@@ -39,13 +40,18 @@ const char* qualityName(Quality q) {
     }
 }
 
-void setDllFolder(const std::wstring& folder) { g_dllFolder = folder; }
+// The Streamline start runs on a background thread while the presenter thread asks for the same folder: the lazy first
+// fill must not race.
+std::mutex g_dllFolderMutex;
+
+void setDllFolder(const std::wstring& folder) { std::lock_guard lock(g_dllFolderMutex); g_dllFolder = folder; }
 
 const std::wstring& dllFolder() {
+    std::lock_guard lock(g_dllFolderMutex);
     if (g_dllFolder.empty()) {
-        wchar_t exe[MAX_PATH];
-        GetModuleFileNameW(nullptr, exe, MAX_PATH);
-        std::wstring dir = exe;
+        wchar_t exe[MAX_PATH * 4];
+        const DWORD n = GetModuleFileNameW(nullptr, exe, static_cast<DWORD>(std::size(exe)));
+        std::wstring dir(exe, n < std::size(exe) ? n : 0);
         size_t p = dir.find_last_of(L"\\/");
         g_dllFolder = (p == std::wstring::npos ? std::wstring(L".") : dir.substr(0, p)) + L"\\runtime_dlls";
     }
@@ -153,7 +159,7 @@ bool inverse4(const float* a, float* out) {
     for (int c = 0; c < 4; ++c) {
         int piv = c;
         for (int r = c + 1; r < 4; ++r) if (std::fabs(m[r][c]) > std::fabs(m[piv][c])) piv = r;
-        if (std::fabs(m[piv][c]) < 1e-30) return false;
+        if (!(std::fabs(m[piv][c]) >= 1e-30)) return false;      // also NaN
         if (piv != c) for (int j = 0; j < 8; ++j) std::swap(m[c][j], m[piv][j]);
         double d = m[c][c];
         for (int j = 0; j < 8; ++j) m[c][j] /= d;
@@ -188,6 +194,10 @@ struct NullUpscaler : Upscaler {
     ID3D12PipelineState* pso = nullptr;
     ID3D12DescriptorHeap* heap = nullptr;
     UINT inc = 0;
+    // Descriptor pairs are rewritten per call while earlier command lists may still be executing (their input may be another
+    // texture each frame): a ring deeper than the presenter's frames in flight keeps each list's pair untouched.
+    static constexpr UINT kRing = 8;
+    UINT ringIndex = 0;
 
     ~NullUpscaler() override { release(rs); release(pso); release(heap); }
 
@@ -228,7 +238,7 @@ struct NullUpscaler : Upscaler {
         }
         if (ok) {
             D3D12_DESCRIPTOR_HEAP_DESC hd{};
-            hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV; hd.NumDescriptors = 2; hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+            hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV; hd.NumDescriptors = 2 * kRing; hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
             ok = SUCCEEDED(device->CreateDescriptorHeap(&hd, __uuidof(ID3D12DescriptorHeap), reinterpret_cast<void**>(&heap)));
             inc = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
         }
@@ -239,7 +249,9 @@ struct NullUpscaler : Upscaler {
 
     bool evaluate(ID3D12GraphicsCommandList* cmd, const Resources& res, const FrameData&) override {
         if (!res.colour || !res.output) return false;
+        const UINT pair = ringIndex; ringIndex = (ringIndex + 1) % kRing;
         D3D12_CPU_DESCRIPTOR_HANDLE c = heap->GetCPUDescriptorHandleForHeapStart();
+        c.ptr += (SIZE_T)pair * 2 * inc;
         D3D12_RESOURCE_DESC sd = res.colour->GetDesc();
         D3D12_SHADER_RESOURCE_VIEW_DESC sv{};
         sv.Format = sd.Format; sv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
@@ -248,6 +260,7 @@ struct NullUpscaler : Upscaler {
         c.ptr += inc;
         device->CreateUnorderedAccessView(res.output, nullptr, nullptr, c);
         D3D12_GPU_DESCRIPTOR_HANDLE g = heap->GetGPUDescriptorHandleForHeapStart();
+        g.ptr += (UINT64)pair * 2 * inc;
         cmd->SetDescriptorHeaps(1, &heap);
         cmd->SetComputeRootSignature(rs);
         cmd->SetPipelineState(pso);

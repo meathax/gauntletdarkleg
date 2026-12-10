@@ -11,7 +11,9 @@
 // No input layout: vertices come from t3 by SV_VertexID / SV_InstanceID (one shared dynamic buffer per layer per frame).
 
 #include "shader_disk_cache.h"
+#include "../scene_pso.h"
 #include "spfx_api.h"
+#include "frame_contexts.h"
 
 #include <d3dcompiler.h>
 
@@ -127,7 +129,7 @@ inline ID3DBlob* compile(const char* src, const char* tag, const char* entry, co
         char name[160];
         std::snprintf(name, sizeof name, "/spfx_%s_%s_%u_%016llx.cso", tag, entry, msaa, static_cast<unsigned long long>(h));
         cache = cache_dir + name;
-        if (FILE* f = std::fopen(cache.c_str(), "rb")) {
+        if (FILE* f = gdl::shader_cache_fopen(cache, "rb")) {
             std::fseek(f, 0, SEEK_END);
             const long n = std::ftell(f);
             std::fseek(f, 0, SEEK_SET);
@@ -207,7 +209,7 @@ inline ID3D12PipelineState* make_pso(ID3D12Device* dev, ID3D12RootSignature* roo
     d.RTVFormats[0] = fmt;
     d.SampleDesc.Count = std::max(1u, samples);
     ID3D12PipelineState* pso = nullptr;
-    check(dev->CreateGraphicsPipelineState(&d, __uuidof(ID3D12PipelineState), reinterpret_cast<void**>(&pso)), "pipeline");
+    check(gdl::pso::create_graphics(dev, &d, GDL_PSO_SITE, reinterpret_cast<void**>(&pso)), "pipeline");
     return pso;
 }
 
@@ -215,7 +217,7 @@ inline ID3D12PipelineState* make_pso(ID3D12Device* dev, ID3D12RootSignature* roo
 class Timer {
 public:
     void init(ID3D12Device* dev) {
-        D3D12_QUERY_HEAP_DESC qh{}; qh.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP; qh.Count = 4;
+        D3D12_QUERY_HEAP_DESC qh{}; qh.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP; qh.Count = 2 * kFrameContexts;
         if (FAILED(dev->CreateQueryHeap(&qh, __uuidof(ID3D12QueryHeap), reinterpret_cast<void**>(&query_)))) { query_ = nullptr; return; }
         D3D12_HEAP_PROPERTIES hp{}; hp.Type = D3D12_HEAP_TYPE_READBACK;
         const D3D12_RESOURCE_DESC rd = buffer_desc(16);
@@ -223,29 +225,29 @@ public:
             if (FAILED(dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, __uuidof(ID3D12Resource), reinterpret_cast<void**>(&r)))) { release(); return; }
     }
     void stamp(ID3D12GraphicsCommandList* cmd, unsigned ctx, unsigned k) {
-        if (query_) cmd->EndQuery(query_, D3D12_QUERY_TYPE_TIMESTAMP, (ctx & 1) * 2 + k);
-        stamped_[ctx & 1] |= 1u << k;
+        if (query_) cmd->EndQuery(query_, D3D12_QUERY_TYPE_TIMESTAMP, (ctx & (kFrameContexts - 1u)) * 2 + k);
+        stamped_[ctx & (kFrameContexts - 1u)] |= 1u << k;
     }
     void resolve(ID3D12GraphicsCommandList* cmd, unsigned ctx) {
-        if (query_ && stamped_[ctx & 1] == 3u) cmd->ResolveQueryData(query_, D3D12_QUERY_TYPE_TIMESTAMP, (ctx & 1) * 2, 2, read_[ctx & 1], 0);
-        resolved_[ctx & 1] = stamped_[ctx & 1] == 3u;
-        stamped_[ctx & 1] = 0;
+        if (query_ && stamped_[ctx & (kFrameContexts - 1u)] == 3u) cmd->ResolveQueryData(query_, D3D12_QUERY_TYPE_TIMESTAMP, (ctx & (kFrameContexts - 1u)) * 2, 2, read_[ctx & (kFrameContexts - 1u)], 0);
+        resolved_[ctx & (kFrameContexts - 1u)] = stamped_[ctx & (kFrameContexts - 1u)] == 3u;
+        stamped_[ctx & (kFrameContexts - 1u)] = 0;
     }
     double read_ms(ID3D12CommandQueue* queue, unsigned ctx) {
         UINT64 freq = 0; uint64_t* t = nullptr; D3D12_RANGE rr{0, 16};
-        if (!query_ || !resolved_[ctx & 1] || FAILED(queue->GetTimestampFrequency(&freq)) || !freq || FAILED(read_[ctx & 1]->Map(0, &rr, reinterpret_cast<void**>(&t)))) return 0.0;
+        if (!query_ || !resolved_[ctx & (kFrameContexts - 1u)] || FAILED(queue->GetTimestampFrequency(&freq)) || !freq || FAILED(read_[ctx & (kFrameContexts - 1u)]->Map(0, &rr, reinterpret_cast<void**>(&t)))) return 0.0;
         const double ms = t[1] > t[0] ? double(t[1] - t[0]) * 1000.0 / double(freq) : 0.0;
         D3D12_RANGE none{0, 0};
-        read_[ctx & 1]->Unmap(0, &none);
+        read_[ctx & (kFrameContexts - 1u)]->Unmap(0, &none);
         return ms;
     }
     void release() { rel(query_); for (auto& r : read_) rel(r); }
     ~Timer() { release(); }
 private:
     ID3D12QueryHeap* query_ = nullptr;
-    ID3D12Resource* read_[2] = {};
-    uint32_t stamped_[2] = {};
-    bool resolved_[2] = {};
+    ID3D12Resource* read_[kFrameContexts] = {};
+    uint32_t stamped_[kFrameContexts] = {};
+    bool resolved_[kFrameContexts] = {};
 };
 
 // Binds the common root signature and the CB; restores the renderer's viewport (full target) and 3D-window scissor.

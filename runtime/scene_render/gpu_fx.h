@@ -13,6 +13,8 @@
 #define NOMINMAX
 #endif
 #include "shader_disk_cache.h"
+#include "scene_pso.h"
+#include "frame_contexts.h"
 #include <windows.h>
 #include <d3d12.h>
 #include <d3dcompiler.h>
@@ -112,9 +114,10 @@ public:
                   uint32_t new_total, uint32_t head, bool reset) {
         if (!particles_) return;
         Ctx& c = ctx_[ctx];
-        cb.cnt[0] = pool_; cb.cnt[1] = static_cast<uint32_t>(groups.size()); cb.cnt[2] = new_total; cb.cnt[3] = head;
+        const size_t ng = std::min<size_t>(groups.size(), kMaxGroups);      // the upload buffer holds kMaxGroups (callers already stop there)
+        cb.cnt[0] = pool_; cb.cnt[1] = static_cast<uint32_t>(ng); cb.cnt[2] = new_total; cb.cnt[3] = head;
         std::memcpy(c.cb_p, &cb, sizeof cb);
-        if (!groups.empty()) std::memcpy(c.groups_p, groups.data(), groups.size() * sizeof(FxGroup));
+        if (ng) std::memcpy(c.groups_p, groups.data(), ng * sizeof(FxGroup));
         const bool step = reset || cb.tm[3] > 0.0f || new_total > 0;
         if (!step) return;
         barrier(cmd, pool_res_, pool_state_, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
@@ -163,6 +166,10 @@ public:
         if (!decals_ || list.empty()) return;
         Ctx& c = ctx_[ctx];
         const uint32_t n = static_cast<uint32_t>(std::min<size_t>(list.size(), kMaxDecals));
+        if (list.size() > kMaxDecals && !warned_decals_) {     // the caller limits the list to 128, so this should never happen
+            warned_decals_ = true;
+            std::fprintf(stderr, "gpu fx: decal list of %zu exceeds the upload buffer (%u); the farthest are not drawn\n", list.size(), kMaxDecals);
+        }
         std::memcpy(c.decals_p, list.data(), n * sizeof(FxDecalGpu));
         cb.misc[1] = static_cast<float>(n);
         std::memcpy(c.cb_p + kCbStride, &cb, sizeof cb);
@@ -208,7 +215,7 @@ public:
             char name[128];
             std::snprintf(name, sizeof name, "/fx_%s_%u_%016llx.cso", entry, samples, static_cast<unsigned long long>(h));
             cache = cache_dir + name;
-            if (FILE* f = std::fopen(cache.c_str(), "rb")) {
+            if (FILE* f = gdl::shader_cache_fopen(cache, "rb")) {
                 std::fseek(f, 0, SEEK_END);
                 const long n = std::ftell(f);
                 std::fseek(f, 0, SEEK_SET);
@@ -332,9 +339,9 @@ private:
             D3D12_COMPUTE_PIPELINE_STATE_DESC cd{};
             cd.pRootSignature = cs_root_;
             cd.CS = {cs->GetBufferPointer(), cs->GetBufferSize()};
-            check(dev_->CreateComputePipelineState(&cd, __uuidof(ID3D12PipelineState), reinterpret_cast<void**>(&pso_sim_)), "fx sim pipeline");
+            check(gdl::pso::create_compute(dev_, &cd, GDL_PSO_SITE, reinterpret_cast<void**>(&pso_sim_)), "fx sim pipeline");
             cd.CS = {clear->GetBufferPointer(), clear->GetBufferSize()};
-            check(dev_->CreateComputePipelineState(&cd, __uuidof(ID3D12PipelineState), reinterpret_cast<void**>(&pso_clear_)), "fx clear pipeline");
+            check(gdl::pso::create_compute(dev_, &cd, GDL_PSO_SITE, reinterpret_cast<void**>(&pso_clear_)), "fx clear pipeline");
             cs->Release(); clear->Release();
             ID3DBlob* vs = compile("VSParticle", "vs_5_0", msaa_, cache_);
             ID3DBlob* ps = compile("PSParticle", "ps_5_0", msaa_, cache_);
@@ -382,21 +389,21 @@ private:
         d.RTVFormats[0] = mask ? DXGI_FORMAT_R8_UNORM : DXGI_FORMAT_R8G8B8A8_UNORM;
         d.SampleDesc.Count = mask ? 1u : msaa_;
         ID3D12PipelineState* pso = nullptr;
-        check(dev_->CreateGraphicsPipelineState(&d, __uuidof(ID3D12PipelineState), reinterpret_cast<void**>(&pso)), mask ? "fx mask pipeline" : decal ? "fx decal pipeline" : "fx particle pipeline");
+        check(gdl::pso::create_graphics(dev_, &d, GDL_PSO_SITE, reinterpret_cast<void**>(&pso)), mask ? "fx mask pipeline" : decal ? "fx decal pipeline" : "fx particle pipeline");
         return pso;
     }
 
     ID3D12Device* dev_ = nullptr;
     unsigned msaa_ = 1;
     uint32_t pool_ = 0;
-    bool particles_ = false, decals_ = false;
+    bool particles_ = false, decals_ = false, warned_decals_ = false;
     std::string cache_;
     ID3D12RootSignature *gfx_root_ = nullptr, *cs_root_ = nullptr;
     ID3D12PipelineState *pso_sim_ = nullptr, *pso_clear_ = nullptr, *pso_particle_ = nullptr, *pso_decal_ = nullptr, *pso_mask_ = nullptr;
     ID3D12Resource* pool_res_ = nullptr;
     D3D12_RESOURCE_STATES pool_state_ = D3D12_RESOURCE_STATE_COMMON;   // a buffer in COMMON is readable by the first draw without a barrier
     ID3D12QueryHeap* query_ = nullptr;
-    Ctx ctx_[2];
+    Ctx ctx_[kFrameContexts];
 };
 
 // Per-renderer state of the effects (one member of SceneRenderer::Impl).
@@ -419,7 +426,7 @@ struct FxRuntime {
     std::unordered_set<uint32_t> named;                  // debug: texture ids already listed
     std::unordered_set<uint64_t> replaced;               // (node << 8 | batch) of flat torch flames the GPU flames stand in for
     std::unordered_map<uint64_t, std::pair<float, uint32_t>> torch_age;   // replace key -> (effect time first emitting, frame last seen): the flat flame is dropped only once the GPU flame has grown
-    uint32_t ran[2] = {0, 0};                            // per frame context: bit 0 particles, bit 1 decals drawn
+    uint32_t ran[kFrameContexts] = {};                            // per frame context: bit 0 particles, bit 1 decals drawn
     float lights[32][4] = {};
 };
 

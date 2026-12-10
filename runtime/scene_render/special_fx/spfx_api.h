@@ -393,7 +393,7 @@ struct SpfxInitContext {
 struct SpfxRecordContext {
     ID3D12GraphicsCommandList* cmd = nullptr;
     ID3D12Device* device = nullptr;
-    unsigned ctx_index = 0;      // 0 / 1: double-buffered per-frame resources (frames in flight)
+    unsigned ctx_index = 0;      // 0 .. kFrameContexts-1: per-frame resource ring (frames in flight)
     unsigned msaa = 1;
     SpfxStage stage = kStageAfterOpaque;
     // Bound on entry: colour alone, no depth view; viewport and the 3D-window scissor of the scene are set.

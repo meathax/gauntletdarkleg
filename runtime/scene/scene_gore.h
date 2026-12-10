@@ -278,6 +278,7 @@ struct DismemberEvent {
     bool explosive = false;
     bool overkill = false;
     bool use_prev_pose = false;     // true: look up parts in LimbTracker::prev_objects_ first (living pose)
+    bool bomb_stripped = false;     // a bomber (AI 0x12): the cut was planned on the body without its bomb (limb_strip_bomb)
     DeathStyle style = DeathStyle::kRupture;
     float energy = 1.0f;
     // A single-mesh body is cut anatomically into splits[j] real body parts (limb_split);

@@ -24,7 +24,7 @@
 namespace gdl::previews {
 
 constexpr int kThumbW=320,kThumbH=180;
-constexpr int kRecipeVersion=1;      // bump when a scene or recipe changes
+constexpr int kRecipeVersion=2;     // bump when a scene or recipe changes
 constexpr double kNoChangeShare=0.002; // fewer clearly changed pixels than this
 constexpr double kNoChangeMean=1.2;    // and a smaller mean difference (0..255; a soft haze changes every pixel a little):
                                        // "no visible change in the sample level"

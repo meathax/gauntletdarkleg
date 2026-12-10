@@ -1,4 +1,5 @@
 #include "ui_sounds.h"
+#include "audio_master_bus.h"
 #include <SDL3/SDL.h>
 #include <algorithm>
 #include <cmath>
@@ -102,24 +103,36 @@ std::vector<float> synthesise_ui_sound(UiSound sound){
 void UiSounds::close(){
     const bool sdl_audio=(SDL_WasInit(SDL_INIT_AUDIO)&SDL_INIT_AUDIO)!=0;
     for(auto *&s:streams_){
-        if(s){if(sdl_audio)SDL_DestroyAudioStream(static_cast<SDL_AudioStream*>(s));s=nullptr;}
+        if(s){
+            if(sdl_audio){MasterBus::get().remove(static_cast<SDL_AudioStream*>(s));SDL_DestroyAudioStream(static_cast<SDL_AudioStream*>(s));}
+            s=nullptr;
+        }
     }
-    if(device_){if(sdl_audio)SDL_CloseAudioDevice(SDL_AudioDeviceID(device_));device_=0;}
+    device_=0;   // the device belongs to the master bus (audio_master_bus.h), which closes it
     ok_=false;
 }
 UiSounds::~UiSounds(){ close(); }
 bool UiSounds::open(){
-    if(tried_)return ok_;
-    tried_=true;
+    if(ok_&&MasterBus::get().device())return true; // (SDL moves a logical device of the default to the new default itself when the old one goes away)
+    if(ok_)close();   // the bus was closed under us: start over on the next device
+    // A failed open is retried at most every 5 seconds, so menu sounds recover after the device returns.
+    const uint64_t now=SDL_GetTicks();
+    if(tried_&&now-last_try_ms_<5000)return false;
+    tried_=true;last_try_ms_=now;
     if(const char *v=std::getenv("GDL_MENU_SOUNDS");v&&std::string(v)=="0")return false;
     if(!(SDL_WasInit(SDL_INIT_AUDIO)&SDL_INIT_AUDIO)&&!SDL_InitSubSystem(SDL_INIT_AUDIO))return false;
+    // The menu sounds are sources of the master bus: they share the game's device (the sum of every sound goes through
+    // one final limiter) and keep playing while the game is paused.
     SDL_AudioSpec spec{};spec.format=SDL_AUDIO_F32;spec.channels=2;spec.freq=kRate;
-    const SDL_AudioDeviceID device=SDL_OpenAudioDevice(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK,&spec);
-    if(!device){std::cout<<"Menu sounds: no playback device ("<<SDL_GetError()<<")"<<std::endl;return false;}
+    auto &bus=MasterBus::get();
+    const SDL_AudioDeviceID device=bus.open_current();
+    SDL_AudioSpec dst{};
+    if(!device||!bus.mix_spec(dst)){std::cout<<"Menu sounds: no playback device ("<<SDL_GetError()<<")"<<std::endl;return false;}
     device_=device;
     for(size_t i=0;i<size_t(UiSound::Count);++i){
-        SDL_AudioStream *stream=SDL_CreateAudioStream(&spec,nullptr);
-        if(!stream||!SDL_BindAudioStream(device,stream)){if(stream)SDL_DestroyAudioStream(stream);continue;}
+        SDL_AudioStream *stream=SDL_CreateAudioStream(&spec,&dst);
+        if(!stream)continue;
+        bus.add(stream,false);
         streams_[i]=stream;pcm_[i]=synthesise_ui_sound(UiSound(i));
     }
     ok_=true;

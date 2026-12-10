@@ -35,6 +35,13 @@ inline bool read_ppm(const std::filesystem::path &path,Image &out) {
     f>>magic>>w>>h>>max;
     if(magic!="P6"||w<=0||h<=0||w>16384||h>16384||max!=255)return false;
     f.get();
+    // A damaged header must not make a huge allocation: the file has to hold all the pixels it promises.
+    {
+        std::error_code size_ec;
+        const auto total=std::filesystem::file_size(path,size_ec);
+        const auto at=f.tellg();
+        if(size_ec||at<0||uintmax_t(total)<uintmax_t(at)+uintmax_t(w)*uintmax_t(h)*3u)return false;
+    }
     std::vector<unsigned char> raw(size_t(w)*size_t(h)*3);
     f.read(reinterpret_cast<char*>(raw.data()),std::streamsize(raw.size()));
     if(f.gcount()!=std::streamsize(raw.size()))return false;
@@ -68,6 +75,7 @@ inline Image downscale(const Image &src,int w,int h) {
 // source's own shape (height fh = fw). Clamped to the picture.
 inline Image crop(const Image &src,double fx,double fy,double fw) {
     if(fw>=0.999&&fx<=0&&fy<=0)return src;
+    if(src.w<=0||src.h<=0||src.rgba.size()<size_t(src.w)*size_t(src.h))return src;   // nothing to cut (clamp(1, 0) is undefined)
     const int w=std::clamp(int(src.w*fw+0.5),1,src.w),h=std::clamp(int(src.h*fw+0.5),1,src.h);
     const int x0=std::clamp(int(src.w*fx+0.5),0,src.w-w),y0=std::clamp(int(src.h*fy+0.5),0,src.h-h);
     Image out;out.w=w;out.h=h;out.rgba.resize(size_t(w)*size_t(h));
@@ -178,9 +186,9 @@ inline bool read_png(const std::filesystem::path &path,Image &out) {
     }
     const size_t stride=size_t(w)*4+1;
     if(raw.size()<stride*size_t(h))return false;
+    for(int y=0;y<h;++y)if(raw[size_t(y)*stride]!=0)return false;   // checked first: `out` is never left half filled
     out.w=w;out.h=h;out.rgba.resize(size_t(w)*size_t(h));
     for(int y=0;y<h;++y){
-        if(raw[size_t(y)*stride]!=0)return false;
         const unsigned char *r=&raw[size_t(y)*stride+1];
         for(int x=0;x<w;++x)out.rgba[size_t(y)*size_t(w)+size_t(x)]=uint32_t(r[x*4])|(uint32_t(r[x*4+1])<<8)|(uint32_t(r[x*4+2])<<16)|(uint32_t(r[x*4+3])<<24);
     }

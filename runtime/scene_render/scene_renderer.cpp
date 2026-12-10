@@ -1,4 +1,5 @@
 #include "shader_disk_cache.h"
+#include "scene_pso.h"
 #include "import/texture_cache.h"
 #include "import/movie_frames.h"
 // Direct3D 12 scene renderer. See scene_renderer.h and docs/scene_render.md.
@@ -15,6 +16,7 @@
 #include <d3dcompiler.h>
 
 #include "scene_renderer.h"
+#include "split_view.h"
 #include "scene_draw_distance.h"
 #include "rt_world_policy.h"
 #include "particle_effects.h"
@@ -50,6 +52,7 @@
 #include "world_sound_hints.h"  // world sound sources for the sound engine's emitters (scene_world_sound.inl)
 #include "scene_grade.h"        // skin-masked Jimenez SSSSS + per-realm SDR cinematic color grading
 #include "scene/gore_motion.h"
+#include "frame_contexts.h"
 #include "gpu/rt/rt_lighting.h"
 #include "gpu/rt/rt_water.h"
 #include "scene_fluid_hashes.h"
@@ -72,6 +75,8 @@
 #include <cstring>
 #include <map>
 #include <mutex>
+#include <deque>
+#include <condition_variable>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -217,6 +222,7 @@ constexpr uint32_t kSrvWhite = 0, kSrvDst = 1, kSrvPostCol = 2, kSrvPostMv = 3, 
                    kSrvSpfx = kSrvSky - 64 /* special_fx layers: 8 blocks of gdl::spfx::kSrvPerLayer */,
                    kSrvRipples = kSrvSpfx - 4 /* 2D interactive ripple/footprint ping-pong SRV/UAVs */,
                    kSrvTextureEnd = kSrvRipples;   // textures end where the ray-tracing slots begin
+static_assert(SkyPass::kSlots == 24, "kSrvSky reserves 24 descriptors: keep it equal to SkyPass::kSlots");
 // special pipeline states (make_special)
 enum { kSpMask = 1000, kSpDeliver = 0, kSpSmoke, kSpAccum, kSpLayer, kSpDown, kSpDownDepth, kSpLoExact, kSpLoExactNoZ, kSpRatio, kSpSmooth, kSpApply,
        kSpBloomDown, kSpBloomH, kSpBloomV, kSpBloomAdd, kSpWaterSurface = 1010, kSpWaterSurfaceNoCull, kSpWaterResolve, kSpSoftDepth,
@@ -477,6 +483,7 @@ struct PreparedTexture {
     Com<ID3D12Resource> tex, up;
     std::vector<D3D12_PLACED_SUBRESOURCE_FOOTPRINT> fp;
     uint32_t w = 0, h = 0, texture_mode = 0;
+    uint64_t gpu_bytes = 0;               // allocation size of tex (all mips, GetResourceAllocationInfo); prepared_texture_bytes() adds the extras
     uint64_t content_hash = 0;            // material_content_hash of the decoded texels (world textures), 0 = not computed
     uint64_t hud_key = 0;                 // HUD pack identity of the arcade texels (Tex::hud_key), 0 = none / aliased copy
     std::shared_ptr<PreparedMaterial> material;  // authored maps of this texture, if the pack has an entry
@@ -610,7 +617,6 @@ struct SceneRenderer::Impl {
     // ---- 3D pickup models (scene_props.h): the item cards they replace, their maps in a second GDLMAT pack
     PropLibrary props;
     MaterialPack props_maps;
-    MaterialPack props_world_maps;
     bool props_on = false;
     float props_time = 0.0f;                  // game time of the frame whose item scan PropLibrary holds (flip_turn)
     std::string props_status = "pickup models: off";
@@ -650,6 +656,10 @@ struct SceneRenderer::Impl {
     std::array<KillSession, 4> kill_session_{};
     float game_w = 512.0f, wide_dx = 0.0f;
     GeometryCache geo;
+    const bool prof_on = std::getenv("GDL_SCENE_LOAD_PROFILE") != nullptr;
+    const double prof_ms = [] { const char* v = std::getenv("GDL_SCENE_LOAD_PROFILE"); const double m = v ? std::atof(v) : 0.0; return m > 1.0 ? m : 100.0; }();   // =N: frames over N ms (default 100)
+    double prof_install_ms = 0, prof_mesh_ms = 0, prof_rt_ms = 0, prof_wait_ms = 0; size_t prof_installed = 0; uint32_t prof_meshes = 0, prof_rt_meshes = 0;
+    std::chrono::steady_clock::time_point prof_end0{}, prof_mark0{}; std::string prof_marks;
     LightSources light_sources;           // [lights] scene_light_sources.h (idle unless one of its three options is on)
 
     Com<ID3D12Device> device;
@@ -666,8 +676,8 @@ struct SceneRenderer::Impl {
     uint8_t* texture_upload_data = nullptr;
     uint64_t texture_upload_used = 0;
     static constexpr uint64_t texture_upload_capacity = 4 * 1024 * 1024;
-    // Two frame contexts: render() records into the one that is not in flight, so it never has to
-    // wait for the frame it submitted last. Everything the GPU reads from CPU-written memory while
+    // kFrameContexts frame contexts (a ring; split-screen renders once per pane): render() records into the one that
+    // is not in flight, so it never has to wait for the frame it submitted last. Everything the GPU reads from CPU-written memory while
     // a frame executes (dynamic vertices, per-draw and per-frame constants, texture upload buffers)
     // belongs to the context.
     struct FrameCtx {
@@ -679,8 +689,8 @@ struct SceneRenderer::Impl {
         uint64_t timing_fence = 0;        // fence whose timestamp was already consumed by adaptive quality
         bool submitted = false;
     };
-    FrameCtx ctx[2];
-    unsigned ctx_index = 1;
+    FrameCtx ctx[kFrameContexts];
+    unsigned ctx_index = kFrameContexts - 1;
     FrameCtx* fx = nullptr;
     uint32_t waits_total = 0;
     Com<ID3D12GraphicsCommandList> cmd;
@@ -721,14 +731,14 @@ struct SceneRenderer::Impl {
         std::vector<std::unique_ptr<gdl::spfx::SpfxLayer>> layers;
         uint32_t layer_stages = 0;        // union of the layers' stages
         gdl::spfx::SpfxView view;
-        Com<ID3D12Resource> ring[2];
-        uint8_t* ring_p[2] = {};
+        Com<ID3D12Resource> ring[kFrameContexts];
+        uint8_t* ring_p[kFrameContexts] = {};
         uint32_t ring_used = 0;
         bool on = false, scanned = false, soft = false;
         uint8_t level = 0;                // 0 off, 1 standard, 2 high
         bool flash = true, distortion = true, reduced_motion = false;
-        uint32_t lights_drawn[2] = {};
-        uint32_t layer_ran[2] = {};
+        uint32_t lights_drawn[kFrameContexts] = {};
+        uint32_t layer_ran[kFrameContexts] = {};
         double light_ms_sum = 0, layer_ms_sum = 0; uint32_t ms_count = 0;
         std::unordered_map<uint64_t, std::vector<uint32_t>> samples;   // (mesh, texture) -> vertex indices of its triangles (<= 16)
         gdl::spfx::SpfxFlatSet plain;   // (fxcore3) objects without effect art (open addressing)
@@ -1063,9 +1073,15 @@ struct SceneRenderer::Impl {
         light_sources_set_mood(relight_.mood);   // [lights] hero-light strength follows the lighting mood
         game_w = 512.0f * opt.aspect / (4.0f / 3.0f);
         wide_dx = (game_w - 512.0f) * 0.5f;
-        init();
+        {
+            gdl::pso::BuildScope building;      // pipelines made past this scope are "late" (scene_pso.h)
+            init();
+        }
+        gdl::pso::library().save();             // the library file, when this start stored anything new
     }
     ~Impl() {
+        try { gdl::pso::library().save(); } catch (...) {}
+        character_close(); prop_close();
         try { wait(); read_gpu_time(); } catch (...) {}
         pass_profiler_close();
         if (fence_event) CloseHandle(fence_event);
@@ -1093,19 +1109,20 @@ struct SceneRenderer::Impl {
         return static_cast<uint8_t*>(p);
     }
     std::atomic<uint64_t> prep_ns_mips{0}, prep_ns_storage{0}, prep_ns_copy{0}, prep_count{0};   // preparation cost split (GDL_SCENE_TRACE report)
-    Com<ID3D12Resource> texture_storage(const D3D12_RESOURCE_DESC& desc) {
+    Com<ID3D12Resource> texture_storage(const D3D12_RESOURCE_DESC& desc, uint64_t* allocated_bytes = nullptr) {
         constexpr uint64_t capacity = 16 * 1024 * 1024;
         constexpr GUID owner_id{0xfd75b3bd, 0x1250, 0x4ec3, {0x83,0x40,0x36,0xcf,0x01,0x33,0x5a,0x62}};
         // The allocation size of a texture depends only on its shape (width, height, mip count): asked once per shape, not per
         // texture (GetResourceAllocationInfo was a measurable part of building thousands of light maps).
         D3D12_RESOURCE_ALLOCATION_INFO allocation{};
         {
-            const uint64_t shape = (static_cast<uint64_t>(desc.Width) << 24) ^ (static_cast<uint64_t>(desc.Height) << 8) ^ desc.MipLevels;
+            const uint64_t shape = (static_cast<uint64_t>(desc.Width) << 24) ^ (static_cast<uint64_t>(desc.Height) << 8) ^ desc.MipLevels ^ (static_cast<uint64_t>(desc.Format) << 48);   // the format too: BC5 and RGBA8 maps of one shape differ in size
             std::lock_guard lock(texture_heap_mutex);
             const auto found = allocation_cache.find(shape);
             if (found != allocation_cache.end()) allocation = found->second;
             else { allocation = device->GetResourceAllocationInfo(0, 1, &desc); allocation_cache.emplace(shape, allocation); }
         }
+        if (allocated_bytes) *allocated_bytes = allocation.SizeInBytes != UINT64_MAX ? allocation.SizeInBytes : 0;
         if (allocation.Alignment && allocation.SizeInBytes && allocation.SizeInBytes <= capacity / 4) {
             Com<ID3D12Heap> owner;
             uint64_t offset = 0;
@@ -1523,8 +1540,16 @@ struct SceneRenderer::Impl {
         return static_cast<int32_t>(first);
     }
 
+    bool dyn_full_logged = false;      // the one-time log of a dropped dynamic layer (dyn)
     Vertex* dyn(uint32_t count, uint32_t& first) {
-        if (vb_dyn_used + static_cast<uint64_t>(count) * sizeof(Vertex) > kDynVb) { ++stats.dyn_dropped; return nullptr; }
+        if (vb_dyn_used + static_cast<uint64_t>(count) * sizeof(Vertex) > kDynVb) {
+            if (++stats.dyn_dropped == 1 && !dyn_full_logged) {       // the layer is dropped silently otherwise
+                dyn_full_logged = true;
+                std::fprintf(stderr, "SCENE: dynamic vertex buffer full: a layer of %u vertices (%llu bytes) was dropped, %llu of %llu bytes in use\n",
+                             count, static_cast<unsigned long long>(count) * sizeof(Vertex), static_cast<unsigned long long>(vb_dyn_used), static_cast<unsigned long long>(kDynVb));
+            }
+            return nullptr;
+        }
         first = static_cast<uint32_t>(vb_dyn_used / sizeof(Vertex));
         Vertex* v = reinterpret_cast<Vertex*>(fx->vb_dyn_p + vb_dyn_used);
         vb_dyn_used += static_cast<uint64_t>(count) * sizeof(Vertex);
@@ -1602,10 +1627,30 @@ struct SceneRenderer::Impl {
             r.left = static_cast<LONG>(std::floor(x0 * kx + 0.5f)); r.right = static_cast<LONG>(std::floor(x1 * kx + 0.5f));
             r.top = static_cast<LONG>(std::floor((384.0f - y1) * ky + 0.5f)); r.bottom = static_cast<LONG>(std::floor((384.0f - y0) * ky + 0.5f));
         }
+        if (pane_on) {   // split screen: only the pane's window of this render is shown (scene_source.cpp split_pane_rendered)
+            r.left = std::max<LONG>(r.left, static_cast<LONG>(std::floor(pane_win[0] * opt.width)));
+            r.top = std::max<LONG>(r.top, static_cast<LONG>(std::floor(pane_win[1] * opt.height)));
+            r.right = std::min<LONG>(r.right, static_cast<LONG>(std::ceil(pane_win[2] * opt.width)));
+            r.bottom = std::min<LONG>(r.bottom, static_cast<LONG>(std::ceil(pane_win[3] * opt.height)));
+            if (r.right < r.left) r.right = r.left;
+            if (r.bottom < r.top) r.bottom = r.top;
+        }
         scissor_cur = r;
         cmd->RSSetScissorRects(1, &r);
     }
     D3D12_RECT scissor_cur{0, 0, 0, 0};
+    // split screen: a window (target pixels, x0 y0 x1 y1) cut down to the pane being drawn
+    void pane_window(uint32_t w[4]) const {
+        if (!pane_on) return;
+        w[0] = std::max(w[0], static_cast<uint32_t>(std::floor(pane_win[0] * opt.width)));
+        w[1] = std::max(w[1], static_cast<uint32_t>(std::floor(pane_win[1] * opt.height)));
+        w[2] = std::min(w[2], static_cast<uint32_t>(std::ceil(pane_win[2] * opt.width)));
+        w[3] = std::min(w[3], static_cast<uint32_t>(std::ceil(pane_win[3] * opt.height)));
+        if (w[2] < w[0]) w[2] = w[0];
+        if (w[3] < w[1]) w[3] = w[1];
+    }
+    bool pane_on = false;                  // set_pane_window
+    float pane_win[4] = {0.0f, 0.0f, 1.0f, 1.0f};
     // screen bounds of a mesh under a model-view matrix (target pixels); false when a corner is behind the near plane (then the whole window counts)
     bool mesh_screen_rect(const GpuMesh& gm, const float mv[12], float xs, float ys, float cx, float cy, float near_z, int32_t out[4]) const {
         const float kx = opt.width / game_w, ky = opt.height / 384.0f;
@@ -1625,13 +1670,15 @@ struct SceneRenderer::Impl {
     void render(const GuestRam& ram, const SceneFrame& f, const SceneFrame* prev, const std::vector<int>* prev_index,
                 const OutputTargets& out, FrameInfo* info) {
         const auto cpu0 = std::chrono::steady_clock::now();
-        // record into the context that is not in flight; it was last used two frames ago, so its
+        // record into the context that is not in flight; it was last used kFrameContexts renders ago, so its
         // fence has normally passed and nothing waits
-        ctx_index ^= 1;
+        ctx_index = (ctx_index + 1) % kFrameContexts;
         fx = &ctx[ctx_index];
         if (fx->submitted && fence->GetCompletedValue() < fx->fence) { wait_value(fx->fence); ++waits_total; }
+        prof_wait_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - cpu0).count();
         read_gpu_time(*fx);
-        if (ctx[ctx_index ^ 1].submitted && fence->GetCompletedValue() >= ctx[ctx_index ^ 1].fence) read_gpu_time(ctx[ctx_index ^ 1]);
+        // the other contexts, oldest first (the newest last, so last_gpu_ms ends as the latest finished frame); read_gpu_time skips unfinished ones
+        for (unsigned j = 1; j < kFrameContexts; ++j) read_gpu_time(ctx[(ctx_index + j) % kFrameContexts]);
         retire(fx->pending_uploads);
         sky_begin_frame();
         character_begin_frame(ram);
@@ -1647,6 +1694,14 @@ struct SceneRenderer::Impl {
             const bool ext = opt.rt_external_denoiser || gdl::rt::ray_reconstruction_requested();
             if (ext != rt_ext) rt->reset_history();       // the own denoiser restarts from this frame's samples
             rt_ext = ext;
+            // Split screen: the panes are different cameras rendered one after another into the same history, so a
+            // pane (and the first whole picture after panes) starts from its own samples instead of another view's.
+            // Split screen: each pane traces only its own rectangle (pane_window) and the later panes of a picture keep
+            // the history buffers of the first, so every pane carries its own history. The volumes keep one history for
+            // the whole target: it restarts whenever the pane changes.
+            if (pane_slot > 1) rt->same_picture();
+            if (rtvol && (pane_slot != 0 || rt_pane_slot != 0) && pane_slot != rt_pane_slot) rtvol->reset_history();
+            rt_pane_slot = pane_slot;
         }
         check(fx->alloc->Reset(), "allocator Reset");
         check(cmd->Reset(fx->alloc.get(), nullptr), "list Reset");
@@ -1676,7 +1731,9 @@ struct SceneRenderer::Impl {
         ensure_neutral_materials();
         const auto adopt_t0 = std::chrono::steady_clock::now();
         const size_t adopting = adopt_textures.size();
+        prof_mesh_ms = prof_rt_ms = 0.0; prof_meshes = prof_rt_meshes = 0; prof_marks.clear(); prof_mark0 = adopt_t0;
         install_adopted();
+        prof_install_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - adopt_t0).count(); prof_installed = adopting;
         if (adopting > 200 && std::getenv("GDL_SCENE_PREP_SPLIT"))
             std::fprintf(stderr, "SCENE ADOPT: install_adopted %zu textures took %.2f ms\n", adopting, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - adopt_t0).count());
         const ViewState& v = f.view;
@@ -1814,6 +1871,8 @@ struct SceneRenderer::Impl {
         const uint32_t phases = opt.jitter_phases ? opt.jitter_phases
                                                   : std::max(1u, static_cast<uint32_t>(std::ceil(8.0f * opt.upscale_ratio * opt.upscale_ratio - 0.001f)));
         if (opt.jitter) {
+            // split screen: every pane of a frame has the jitter of its first pane (one picture for the upscaler)
+            if (pane_slot > 1 && jitter_index > 0) --jitter_index;
             jidx = (opt.jitter_start + jitter_index++) % phases + 1;
             auto halton = [](uint32_t i, uint32_t base) { float f = 1.0f, r = 0.0f; while (i) { f /= base; r += f * (i % base); i /= base; } return r; };
             jx = halton(jidx, 2) - 0.5f; jy = halton(jidx, 3) - 0.5f;
@@ -1868,6 +1927,7 @@ struct SceneRenderer::Impl {
         std::memcpy(fx->cb_frame_p, &fc, sizeof fc);
 
         // ---- pass setup
+        prof_mark("frame_begin");
         ID3D12DescriptorHeap* heaps[] = {srv_heap.get()};
         cmd->SetDescriptorHeaps(1, heaps);
         ripple_srv_active = kSrvWhite;
@@ -1958,7 +2018,12 @@ struct SceneRenderer::Impl {
         cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         D3D12_INDEX_BUFFER_VIEW ibv{ib_static->GetGPUVirtualAddress(), static_cast<UINT>(kStaticIb), DXGI_FORMAT_R32_UINT};
         cmd->IASetIndexBuffer(&ibv);
-        if (sky) { sky_prepare(ram, f, prev, v, jx, jy); sky_background(v, vp, targets, dsv); }   // sky option: where the level draws nothing
+        if (sky) {
+            // split screen: the cloud history covers the whole target, so a pane does not reuse another camera's
+            if ((pane_slot != 0 || sky_pane_slot != 0) && pane_slot != sky_pane_slot) sky->reset_history();
+            sky_pane_slot = pane_slot;
+            sky_prepare(ram, f, prev, v, jx, jy); sky_background(v, vp, targets, dsv);
+        }   // sky option: where the level draws nothing
         gpu_mark("setup_sky");
         const float white[3] = {1, 1, 1};
         const float xs = v.xscale, ys = v.yscale, cx = v.xcenter + wide_dx, cy = v.ycenter;
@@ -2201,7 +2266,7 @@ struct SceneRenderer::Impl {
                 const uint16_t oi = (*order)[k];
                 const bool rt_only = oi >= f.objects.size();      // a world object of the ray-traced scene: records only, never drawn
                 const SceneObject& o_src = rt_only ? rt_extra_objs[oi - f.objects.size()] : f.objects[oi];
-                if (rt_frame && !rt_applied && k == rt_split) rt_apply(ram, f, prev, vp, v, targets, dsv, jx, jy);
+                if (rt_frame && !rt_applied && k == rt_split) { prof_mark("before_rt"); rt_apply(ram, f, prev, vp, v, targets, dsv, jx, jy); prof_mark("rt_apply"); }
                 if (!fx_decals_done && (rt_frame ? k >= rt_split : o_src.deferred)) { fx_decals_done = true; flush_water(targets, dsv, fog_on); flush_water(targets, dsv, fog_on, false, true); fx_decals(f, v, jx, jy, targets, dsv); spfx_stage(gdl::spfx::kStageAfterOpaque, targets, dsv); }
                 if (sky && !sky_done && (rt_frame ? (rt_applied && k >= rt_split) : o_src.deferred)) sky_aerial_apply(v, vp, targets, dsv);
                 if (fx_decals_done && !gore_done && (!sky || sky_done)) gore_pass();
@@ -2306,7 +2371,10 @@ struct SceneRenderer::Impl {
                 if (opt.debug_only_type != -2 && g->mesh_type != opt.debug_only_type) continue;
                 if (rt_only && !mesh_cache.count(g) && !rt_world_room(*g)) continue;     // keep room in the static buffers for what is drawn
                 if (rt_only && !rt->has_mesh(g) && rt->blas_count() >= world_blas_cap) continue;
+                const bool prof_new_mesh = prof_on && !mesh_cache.count(g);
+                const auto prof_m0 = prof_new_mesh ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
                 const GpuMesh& gm = gpu_mesh(ram, *g);
+                if (prof_new_mesh) { prof_mesh_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - prof_m0).count(); ++prof_meshes; }
                 // keyframe morph: the creature's body blended towards the neighbouring key of its flipbook (scene_interp.h)
                 const int32_t draw_vbase = rt_only || prop || ooze || prop_fx > 0.0f || o_src.limb_piece ? static_cast<int32_t>(gm.vbase)
                                                                                                           : morph_vertices(ram, o_src, gm);
@@ -2375,7 +2443,7 @@ struct SceneRenderer::Impl {
                         });
                         if (found != f.gore.hits.end()) {
                             for (unsigned k = 0; k < 3; ++k)
-                                impact_rgb |= uint32_t(found->colour[k] * 255.0f) << (k * 8);
+                                impact_rgb |= static_cast<uint32_t>(std::clamp(found->colour[k] * 255.0f, 0.0f, 255.0f)) << (k * 8);   // a colour above 1 must not spill into the next byte
                             const float left = 1.0f - (st.game_time - found->born) / kHitFlashLife;   // snappy: bright, then quickly gone
                             // special_fx: the flash follows the weight of the attacker's move (hit_reaction.h, plan 4F)
                                             impact_strength = static_cast<uint32_t>(std::min(255.0f, left * left * 255.0f * (spfx.on ? hit_attack_scale(f, *found) : 1.0f)));
@@ -2908,7 +2976,7 @@ struct SceneRenderer::Impl {
                 }
                 if (rt_inst && rt_recs.size() == gm.batches.size()) {
                     bool ok = rt->has_mesh(g);
-                    if (!ok) ok = rt->add_mesh(g, gm.vbase, gm.vertex_count, rt_batches);
+                    if (!ok) { const auto r0 = std::chrono::steady_clock::now(); ok = rt->add_mesh(g, gm.vbase, gm.vertex_count, rt_batches); prof_rt_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - r0).count(); ++prof_rt_meshes; }
                     bool cut = false;
                     for (const auto& r : rt_recs) cut = cut || r.tint[3] > 0.0f;
                     float rows[3][4];
@@ -2930,7 +2998,7 @@ struct SceneRenderer::Impl {
                     // the soft shadow ray lets a share of the light through (trace_visibility_soft). The object is still drawn
                     // blended after the composite; only its shadow joins the ray-traced scene.
                     bool ok = rt->has_mesh(g);
-                    if (!ok) ok = rt->add_mesh(g, gm.vbase, gm.vertex_count, rt_batches);
+                    if (!ok) { const auto r0 = std::chrono::steady_clock::now(); ok = rt->add_mesh(g, gm.vbase, gm.vertex_count, rt_batches); prof_rt_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - r0).count(); ++prof_rt_meshes; }
                     if (ok) {
                         for (auto& r : rt_recs) r.tint[3] = std::max(r.tint[3], 2.0f);
                         float rows[3][4];
@@ -2939,7 +3007,7 @@ struct SceneRenderer::Impl {
                     }
                 }
             }
-            if (rt_frame && !rt_applied) rt_apply(ram, f, prev, vp, v, targets, dsv, jx, jy);
+            if (rt_frame && !rt_applied) { prof_mark("before_rt"); rt_apply(ram, f, prev, vp, v, targets, dsv, jx, jy); prof_mark("rt_apply"); }
             flush_water(targets, dsv, fog_on);
             flush_water(targets, dsv, fog_on, false, true);
             flush_water(targets, dsv, fog_on, true);
@@ -3239,8 +3307,27 @@ struct SceneRenderer::Impl {
             blit_order.clear();
             item_icons.clear();
             blit_order.reserve(f.blits.size());
+            // Pick-up cards (PickupPopupsUpdate, src/game/pickups_hud.c: 24 slots at 0x8021E070, stride 0x20, states
+            // 1..4 create / rise / hold / sink, blits icon +0x14, extra +0x18, label +0x1C) slide up over a player's
+            // plate: they go after everything else of the HUD (panel item icons, relaid numbers, the Kills tally,
+            // turbo cues), so nothing of the plate shows through them.
+            std::array<uint32_t, 72> popup_blits{};
+            size_t popup_count = 0;
+            for (uint32_t slot = 0; slot < 24; ++slot) {
+                const uint32_t pp = 0x8021E070u + slot * 0x20u;
+                const int32_t pstate = ram.i32(pp);
+                if (pstate < 1 || pstate > 4) continue;
+                for (uint32_t field : {0x14u, 0x18u, 0x1Cu})
+                    if (const uint32_t a = ram.u32(pp + field)) popup_blits[popup_count++] = a;
+            }
+            std::vector<uint32_t> popup_order;
             for (uint32_t i = 0; i < f.blits.size(); ++i) {
                 const BlitRecord& b = f.blits[i];
+                if (popup_count && b.address != 0 &&
+                    std::find(popup_blits.begin(), popup_blits.begin() + popup_count, b.address) != popup_blits.begin() + popup_count) {
+                    popup_order.push_back(i);
+                    continue;
+                }
                 TextureDesc dd;
                 const int ytop_hud = 383 - (b.y < 0 ? -b.y : b.y);
                 const bool icon = b.cls == kBlitHud && tsrc && tsrc->describe(ram, b.tex, dd) && dd.width == 16 && dd.height == 16 &&
@@ -3249,6 +3336,8 @@ struct SceneRenderer::Impl {
             }
             const size_t first_icon = blit_order.size();
             blit_order.insert(blit_order.end(), item_icons.begin(), item_icons.end());
+            const size_t first_popup = blit_order.size();
+            blit_order.insert(blit_order.end(), popup_order.begin(), popup_order.end());
             // HelpMessageShow (missiles.c) sizes a 64x32 scroll to the text.
             // Long one-line messages need taller paper and unstretched ends.
             const BlitRecord* help = nullptr;
@@ -3501,9 +3590,12 @@ struct SceneRenderer::Impl {
             // together when fitting it under its label in the HD player panel.
             struct HudNumberRun { int left = 512, right = 0; };
             std::array<HudNumberRun, 300> hud_number_runs{};
-            const bool gameplay_type = st.game_state == 0x400fu && hud_hd_on();
-            const bool select_type = st.game_state == 0x400au && hud_hd_on();
-            const bool shop_type = st.game_state == 0x4011u && hud_hd_on();
+            // The HD panels are drawn only with the HUD pack (hd_hud_textures enhanced): with the arcade's plates the
+            // glyphs stay where the arcade puts them (a relaid run would overlap the arcade labels).
+            const bool hud_pack_plates = hud_hd_on() && gdl::textures::hud_enabled.load();
+            const bool gameplay_type = st.game_state == 0x400fu && hud_pack_plates;
+            const bool select_type = st.game_state == 0x400au && hud_pack_plates;
+            const bool shop_type = st.game_state == 0x4011u && hud_pack_plates;
             const Tex* shop_font = shop_type ? stage_hud_art(43) : nullptr;
             const auto shop_layout = shop_font ? shop_glyphs(ram, f) : std::vector<ShopGlyph>{};
             if (gameplay_type || select_type) {
@@ -3516,8 +3608,79 @@ struct SceneRenderer::Impl {
                     run.right = std::max(run.right, glyph.x + glyph.w);
                 }
             }
+            // The Kills tally and the turbo cues close the plate; drawn just before the first pick-up card (or after the
+            // HUD when none is up), so a card rising over the plate covers them too.
+            bool hud_tail_drawn = false;
+            auto draw_hud_tail = [&]() {
+                hud_tail_drawn = true;
+                // Update per-game kill counts (gains made in play since this player joined the game;
+                // excludes lifetime kills loaded from a saved hero's previous games).
+                {
+                    const uint32_t in_game = ram.u32(0x8021CC44u) & 0xFu;
+                    const bool playing = st.game_state == 0x400fu;
+                    const bool in_session_state = (st.game_state & 0xC000u) == 0x4000u;
+                    for (unsigned player = 0; player < 4; ++player) {
+                        const uint32_t base = 0x8021E3F0u + player * 0x964u;
+                        const uint32_t pstate = ram.u32(base + 0xC8u);
+                        const bool present = ((in_game >> player) & 1u) && pstate != 0 && in_session_state;
+                        auto& ks = kill_session_[player];
+                        if (!present) {
+                            ks = {};
+                            continue;
+                        }
+                        const uint32_t raw_kills = ram.u32(base + 0x1CCu);
+                        if (st.game_state == 0x400au) {
+                            // Character select always begins a fresh game.
+                            ks.tracked = true;
+                            ks.last_raw = raw_kills;
+                            ks.total = 0;
+                            continue;
+                        }
+                        if (!ks.tracked) {
+                            ks.tracked = true;
+                            ks.last_raw = raw_kills;
+                            // On mid-level attach or offline snapshot, recover kills made in this level so far.
+                            const uint32_t level_start = ram.u32(base + 0x1E8u);
+                            ks.total = (playing && raw_kills >= level_start && raw_kills - level_start < 5000u)
+                                           ? (raw_kills - level_start)
+                                           : 0u;
+                            continue;
+                        }
+                        if (playing && raw_kills >= ks.last_raw && raw_kills - ks.last_raw < 5000u)
+                            ks.total += raw_kills - ks.last_raw;
+                        ks.last_raw = raw_kills;
+                    }
+                }
+                // Kill tally inside the bottom-left footer of each shown HD player panel
+                // (paired with the Buy Health badge in the bottom-right footer).
+                if (gameplay_type) {
+                    const Tex* kill_font = nullptr;
+                    for (unsigned player = 0; player < 4; ++player) {
+                        if (!hud_panel_seen[player]) continue;
+                        const uint32_t kills = kill_session_[player].total;
+                        if (kills > 9999999u) continue;
+                        if (!kill_font && !(kill_font = stage_hud_art(43))) break;
+                        char number[12];
+                        std::snprintf(number, sizeof(number), "%u", kills);
+                        constexpr float label_h = 11.2f, number_h = 13.8f, gap = 2.5f, top = 17.0f;
+                        const float left = ram.u16(0x80152ED0u + player * 2) - 8.0f;   // SS_POPUP_X
+                        const float width = hud_text_width("Kills", label_h) + gap + hud_text_width(number, number_h);
+                        const float x = std::max(left + 10.5f, left + 22.0f - width * 0.5f);
+                        // Soft offset shadow first so the type reads cleanly over the plate.
+                        for (int pass = 0; pass < 2; ++pass) {
+                            const float dx = pass ? 0.0f : 0.7f, dy = pass ? 0.0f : -0.7f;
+                            const uint8_t a = pass ? 0 : 95;
+                            float px = draw_hud_text(*kill_font, "Kills", x + dx, top - (number_h - label_h) * 0.45f + dy,
+                                                     label_h, pass ? 0xd8b25au : 0x000000u, a);
+                            draw_hud_text(*kill_font, number, px + gap, top + dy, number_h, pass ? 0xffedc6u : 0x000000u, a);
+                        }
+                    }
+                }
+                if (hud_shimmer) spfx_hud_shimmer(ram, f, layer);
+            };
             for (size_t oi = 0; oi < blit_order.size(); ++oi) {
                 const BlitRecord& b = f.blits[blit_order[oi]];
+                if (oi == first_popup && !hud_tail_drawn) draw_hud_tail();
                 if (message_art && objective_row && b.cls == kBlitHud && b.address == title_paper) {
                     message_drawn = draw_stage_hud(*message_art, 44, 468, 328, 106);
                     if (message_drawn) continue;
@@ -3551,7 +3714,7 @@ struct SceneRenderer::Impl {
                         (b.colour & 0xFFFFFFu) == 0xFF0000u)
                         stage_timer_drawn = draw_stage_hud(*stage_plate, 206, 306, 106, 43);
                 }
-                const bool item_icon = oi >= first_icon;
+                const bool item_icon = oi >= first_icon && oi < first_popup;
                 TextureDesc d;
                 if (!tsrc || !tsrc->describe(ram, b.tex, d)) { if (stats.blits_no_desc++ < 8) stats.blit_skip_tex[stats.blits_no_desc - 1] = b.tex; continue; }
                 Tex blit_hold;
@@ -3862,7 +4025,10 @@ struct SceneRenderer::Impl {
                     xl = 394 * sx; xr = 496 * sx;
                     ytop = 370 * sy; ybot = 268 * sy;
                 }
-                const bool help_paper = &b == help && d.width == 64 && d.height == 32;
+                // split screen duplicates a global help scroll into every pane (scene_source.cpp split_pane_frame): each copy
+                // is the same record, so each gets the taller paper
+                const bool help_paper = help && (&b == help || (!f.blit_place.empty() && b.address == help->address && b.cls == kBlitHud && b.x == help->x &&
+                                        b.y == help->y)) && d.width == 64 && d.height == 32;
                 const bool event_paper = help_paper || (b.cls == kBlitHud && b.address != 0 &&
                     (b.address == title_paper || b.address == continue_paper) && d.width == 64 && d.height == 32);
                 if (help_paper && help_height > h) {
@@ -3874,6 +4040,12 @@ struct SceneRenderer::Impl {
                            ybot / sy >= help_bottom) {
                     ytop += help_text_shift * sy;
                     ybot += help_text_shift * sy;
+                }
+                // split screen: a blit moved into a pane (the help scroll), after every arcade-space adjustment above
+                if (blit_order[oi] < f.blit_place.size() && f.blit_place[blit_order[oi]][0] > 0.0f) {
+                    const std::array<float, 3>& pl = f.blit_place[blit_order[oi]];
+                    xl = xl * pl[0] + pl[1] * sx; xr = xr * pl[0] + pl[1] * sx;
+                    ytop = ytop * pl[0] + pl[2] * sy; ybot = ybot * pl[0] + pl[2] * sy;
                 }
                 if (shop) {
                     const int ch = shop->ch;
@@ -3959,70 +4131,7 @@ struct SceneRenderer::Impl {
                 ++stats.blits;
                 if (hud_shimmer) spfx_hud_note(ram, b, w, xl, xr, ybot, ytop, oow, sl * ku, sr * ku, tt * kv, tb * kv);
             }
-            // Update per-game kill counts (gains made in play since this player joined the game;
-            // excludes lifetime kills loaded from a saved hero's previous games).
-            {
-                const uint32_t in_game = ram.u32(0x8021CC44u) & 0xFu;
-                const bool playing = st.game_state == 0x400fu;
-                const bool in_session_state = (st.game_state & 0xC000u) == 0x4000u;
-                for (unsigned player = 0; player < 4; ++player) {
-                    const uint32_t base = 0x8021E3F0u + player * 0x964u;
-                    const uint32_t pstate = ram.u32(base + 0xC8u);
-                    const bool present = ((in_game >> player) & 1u) && pstate != 0 && in_session_state;
-                    auto& ks = kill_session_[player];
-                    if (!present) {
-                        ks = {};
-                        continue;
-                    }
-                    const uint32_t raw_kills = ram.u32(base + 0x1CCu);
-                    if (st.game_state == 0x400au) {
-                        // Character select always begins a fresh game.
-                        ks.tracked = true;
-                        ks.last_raw = raw_kills;
-                        ks.total = 0;
-                        continue;
-                    }
-                    if (!ks.tracked) {
-                        ks.tracked = true;
-                        ks.last_raw = raw_kills;
-                        // On mid-level attach or offline snapshot, recover kills made in this level so far.
-                        const uint32_t level_start = ram.u32(base + 0x1E8u);
-                        ks.total = (playing && raw_kills >= level_start && raw_kills - level_start < 5000u)
-                                       ? (raw_kills - level_start)
-                                       : 0u;
-                        continue;
-                    }
-                    if (playing && raw_kills >= ks.last_raw && raw_kills - ks.last_raw < 5000u)
-                        ks.total += raw_kills - ks.last_raw;
-                    ks.last_raw = raw_kills;
-                }
-            }
-            // Kill tally inside the bottom-left footer of each shown HD player panel
-            // (paired with the Buy Health badge in the bottom-right footer).
-            if (gameplay_type) {
-                const Tex* kill_font = nullptr;
-                for (unsigned player = 0; player < 4; ++player) {
-                    if (!hud_panel_seen[player]) continue;
-                    const uint32_t kills = kill_session_[player].total;
-                    if (kills > 9999999u) continue;
-                    if (!kill_font && !(kill_font = stage_hud_art(43))) break;
-                    char number[12];
-                    std::snprintf(number, sizeof(number), "%u", kills);
-                    constexpr float label_h = 11.2f, number_h = 13.8f, gap = 2.5f, top = 17.0f;
-                    const float left = ram.u16(0x80152ED0u + player * 2) - 8.0f;   // SS_POPUP_X
-                    const float width = hud_text_width("Kills", label_h) + gap + hud_text_width(number, number_h);
-                    const float x = std::max(left + 10.5f, left + 22.0f - width * 0.5f);
-                    // Soft offset shadow first so the type reads cleanly over the plate.
-                    for (int pass = 0; pass < 2; ++pass) {
-                        const float dx = pass ? 0.0f : 0.7f, dy = pass ? 0.0f : -0.7f;
-                        const uint8_t a = pass ? 0 : 95;
-                        float px = draw_hud_text(*kill_font, "Kills", x + dx, top - (number_h - label_h) * 0.45f + dy,
-                                                 label_h, pass ? 0xd8b25au : 0x000000u, a);
-                        draw_hud_text(*kill_font, number, px + gap, top + dy, number_h, pass ? 0xffedc6u : 0x000000u, a);
-                    }
-                }
-            }
-            if (hud_shimmer) spfx_hud_shimmer(ram, f, layer);
+            if (!hud_tail_drawn) draw_hud_tail();
         }
         {
             unsigned cells = 0;
@@ -4054,6 +4163,12 @@ struct SceneRenderer::Impl {
         cmd->ResourceBarrier(1, &db);
         const D3D12_CPU_DESCRIPTOR_HANDLE ot[2] = {{out.colour}, {out.motion}};
         const D3D12_CPU_DESCRIPTOR_HANDLE od{out.depth};
+        if (pane_slot == 1) {   // split screen: the first pane of a picture empties it (the dividers stay black, far, still)
+            const float black[4] = {0.0f, 0.0f, 0.0f, 1.0f}, still[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            cmd->ClearRenderTargetView(ot[0], black, 0, nullptr);
+            cmd->ClearRenderTargetView(ot[1], still, 0, nullptr);
+            cmd->ClearDepthStencilView(od, D3D12_CLEAR_FLAG_DEPTH, 0.0f, 0, 0, nullptr);
+        }
         cmd->OMSetRenderTargets(2, ot, FALSE, &od);
         set_graphics_root_descriptor_table(2, kSrvPostCol);
         set_graphics_root_descriptor_table(3, kSrvPostMv);
@@ -4071,9 +4186,10 @@ struct SceneRenderer::Impl {
             // particle coverage (reactive mask): the particle triangles again, into the target of the caller
             const D3D12_CPU_DESCRIPTOR_HANDLE mt{out.particle_mask};
             cmd->OMSetRenderTargets(1, &mt, FALSE, &od);
-            cmd->ClearRenderTargetView(mt, zero, 0, nullptr);
             cmd->RSSetViewports(1, &vp);
             set_scissor(true, v);
+            // split screen: later panes keep the coverage of the panes before them
+            if (pane_slot > 1) cmd->ClearRenderTargetView(mt, zero, 1, &scissor_cur); else cmd->ClearRenderTargetView(mt, zero, 0, nullptr);
             bound_vb = -1;
             bind_vb(1);
             override_pso = pso_mask.get();
@@ -4093,6 +4209,7 @@ struct SceneRenderer::Impl {
         pfx_resolve();
         spfx_resolve();
         sky_end_frame();
+        prof_end0 = std::chrono::steady_clock::now();
         check(cmd->Close(), "Close");
         ID3D12CommandList* lists[] = {cmd.get()};
         queue->ExecuteCommandLists(1, lists);
@@ -4101,6 +4218,7 @@ struct SceneRenderer::Impl {
         fx->fence = fence_value;
         fx->submitted = true;
         stats.pipeline_states = static_cast<uint32_t>(psos.size());
+        stats.late_pso = gdl::pso::counters().late.load(std::memory_order_relaxed);
         stats.srv_used = next_srv - kSrvFirstTexture; stats.srv_capacity = kSrvTextureEnd - kSrvFirstTexture;
         if (audit_on()) {
             audit("T objects %u draws %u triangles %u particles %u polys %u blits %u textures %u missing %u srv %u/%u draws_dropped %u dyn_dropped %u fx_groups %u fx_spawned %u fx_decals %u\n",
@@ -4146,6 +4264,10 @@ struct SceneRenderer::Impl {
         if (opt.sync) { wait_value(fence_value); read_gpu_time(*fx); fx_read_stamps(); pfx_read(); spfx_read(); }
         if (opt.sync) exposure_read();   // [exposure] development log of the meter (scene_exposure.inl)
         stats.cpu_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - cpu0).count();
+        if (prof_on && stats.cpu_ms > prof_ms)   // GDL_SCENE_LOAD_PROFILE=1: where a long frame went (loads)
+            std::fprintf(stderr, "SCENE RENDER slow: %.1f ms; install %zu textures %.1f ms; %u new meshes %.1f ms (decode %.1f); %u RT meshes %.1f ms; built %u textures %.1f ms; submit+rest %.1f ms; wait %.1f ms; stages over 5 ms:%s\n",
+                         stats.cpu_ms, prof_installed, prof_install_ms, prof_meshes, prof_mesh_ms, stats.mesh_decode_ms, prof_rt_meshes, prof_rt_ms, stats.built_textures, stats.tex_load_ms,
+                         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - prof_end0).count(), prof_wait_ms, prof_marks.c_str());
         stats.material_textures = map_textures->load();
         stats.material_vram_bytes = map_resident->load();
     }
@@ -4189,7 +4311,7 @@ struct SceneRenderer::Impl {
         broken_wood_barrels_time = -1.0f;
         fxr.kinds.clear();
         animated_tids.clear();
-        arrow_tids.clear();
+        arrow_tids.clear(); arrow_solid_frames.clear();
         // texture ids are model slot << 16 | index and the slots are reused by the next level: what was learnt from the names
         // (water, goo, lava) must go with the textures, or the next level's sea keeps the previous level's "not water" verdict
         audit_names.clear(); audit_name_retry.clear(); fluid_forget_textures(); ws_forget(); ooze_models.clear();
@@ -4197,6 +4319,7 @@ struct SceneRenderer::Impl {
         hd_movie_res = {}; hd_movie_tex = Tex(); hd_movie_name.clear(); hd_movie_frame = -1;   // its descriptor is reused
         if (rtvol) rtvol->reset_history();
         exposure_reset = true;   // [exposure] a level load: the next frame adopts its metered exposure at once
+        for (auto& h : exposure_hist) h.reset = true;   // every split-screen pane too
         living_fog_forget();            // living fog: source classes learnt from this level's texture names (scene_volume.inl)
         teleport_fx.clear();
         trap_fx.clear();
@@ -4223,7 +4346,13 @@ std::shared_ptr<PreparedTexture> SceneRenderer::prepare_texture(const uint8_t* r
                                                                bool world_texture, const std::string& character_model) const {
     return impl_->prepare(rgba, width, height, texture_mode, world_texture, false, nullptr, character_model);
 }
+// Video memory a prepared texture holds while it is alive: its own allocation, its de-lit copy and its authored material maps.
+uint64_t prepared_texture_bytes(const PreparedTexture& t) {
+    return t.gpu_bytes + (t.delit ? t.delit->gpu_bytes : 0) + (t.material ? t.material->bytes : 0);
+}
 void SceneRenderer::adopt_texture(uint32_t tid, std::shared_ptr<PreparedTexture> texture, uint32_t texture_mode, int16_t uv_slot, uint8_t aspect) {
+    impl_->character_async = std::getenv("GDL_SCENE_CHAR_SYNC") == nullptr;   // the game: class maps off the frame
+    if (impl_->character_async) impl_->prop_warm();
     impl_->adopt_textures.push_back(Impl::AdoptTex{false, tid, {0, 0}, std::move(texture), uv_slot, aspect, texture_mode});
 }
 void SceneRenderer::adopt_lightmap(uint32_t model, uint32_t offset_word_address, std::shared_ptr<PreparedTexture> texture) {
@@ -4231,6 +4360,16 @@ void SceneRenderer::adopt_lightmap(uint32_t model, uint32_t offset_word_address,
     impl_->adopt_textures.push_back(Impl::AdoptTex{true, 0, {model, offset_word_address}, std::move(texture), -1, 0, mode});
 }
 void SceneRenderer::adopt_mesh(uint32_t lodrec, std::unique_ptr<gdl::scene::Mesh> mesh) { impl_->adopt_mesh(lodrec, std::move(mesh)); }
+void SceneRenderer::forget_model(uint32_t model) {
+    Impl& r = *impl_;
+    r.texture_finishes.erase(model); r.texture_glass.erase(model); r.texture_beacon.erase(model); r.texture_hit_puff.erase(model);
+    r.ooze_models.erase(model); r.audit_name_retry.erase(model);
+    const auto of_model = [model](uint32_t tid) { return (tid >> 16) == model; };
+    for (auto it = r.audit_names.begin(); it != r.audit_names.end();) it = of_model(it->first) ? r.audit_names.erase(it) : std::next(it);
+    for (auto it = r.arrow_tids.begin(); it != r.arrow_tids.end();) it = of_model(it->first) ? r.arrow_tids.erase(it) : std::next(it);
+    for (auto it = r.arrow_solid_frames.begin(); it != r.arrow_solid_frames.end();) it = of_model(it->first) ? r.arrow_solid_frames.erase(it) : std::next(it);
+    for (auto it = r.animated_tids.begin(); it != r.animated_tids.end();) it = of_model(*it) ? r.animated_tids.erase(it) : std::next(it);
+}
 void SceneRenderer::set_retire_sink(std::function<void(std::shared_ptr<void>)> sink) { impl_->retire_sink = std::move(sink); }
 uint32_t SceneRenderer::refresh_texture_state(const GuestRam& ram) { return impl_->refresh_texture_state(ram); }
 void SceneRenderer::wait_for_gpu() { impl_->wait(); impl_->read_gpu_time(); }
@@ -4291,6 +4430,13 @@ void SceneRenderer::rt_guides(ID3D12Resource** gbuffer, ID3D12Resource** albedo)
     if (albedo) *albedo = impl_->rt ? impl_->albedo.get() : nullptr;
 }
 float SceneRenderer::game_width() const { return impl_->game_w; }
+void SceneRenderer::set_pane_window(const float* window, int pane, int player) {
+    impl_->pane_on = window != nullptr;
+    impl_->pane_slot = pane >= 0 && pane < 4 ? unsigned(pane + 1) : 0u;
+    // the exposure follows the player, not the pane (another arrangement moves the players between panes)
+    impl_->exposure_key = window ? (player >= 0 && player < 4 ? unsigned(player + 1) : impl_->pane_slot) : 0u;
+    if (window) for (int k = 0; k < 4; ++k) impl_->pane_win[k] = std::clamp(window[k], 0.0f, 1.0f);
+}
 ID3D12Device* SceneRenderer::device() const { return impl_->device.get(); }
 ID3D12CommandQueue* SceneRenderer::queue() const { return impl_->queue.get(); }
 
@@ -4403,29 +4549,79 @@ uint32_t select_wide(const GuestRam& s, SceneFrame& f, float aspect, uint32_t* r
     const auto bound = [](float original, float pixels, float scale) {
         return scale > 0.0f ? std::max(original, pixels / scale) : original;
     };
-    const Plane left = plane(bound(horizontal, v.xcenter + extra - std::max(0.0f, v.clip_xmin), v.xscale));
-    const Plane right = plane(bound(horizontal, std::min(512.0f, v.clip_xmax) + extra - v.xcenter, v.xscale));
-    const float bottom_y = full_height && extra > 0.0f ? 0.0f : std::max(0.0f, v.clip_ymin);
-    const Plane bottom = plane(bound(v.tan_v, v.ycenter - bottom_y, v.yscale));
-    const Plane top = plane(bound(v.tan_v, std::min(384.0f, v.clip_ymax) - v.ycenter, v.yscale));
+    // Split screen (split_view.h, split_layout.h): every player's camera, the frustum widened to what the panes show
+    // (stacked halves: twice the normal width; side by side: 1.41 times the normal height).
+    gdl::scene::Mat34 views[4];
+    int n_views = 1;
+    float split_x = 1.0f, split_y = 1.0f;
+    if (split::active(f)) {
+        int pl[4];
+        const int n = split::players(f, pl);
+        n_views = 0;
+        for (int k = 0; k < n; ++k) views[n_views++] = gdl::scene::mat_rigid_inverse(split::relative(f, pl[k]));
+        split::reach(n, split::side_by_side(n, aspect), split_x, split_y);
+    }
+    const Plane left = plane(split_x * bound(horizontal, v.xcenter + extra - std::max(0.0f, v.clip_xmin), v.xscale));
+    const Plane right = plane(split_x * bound(horizontal, std::min(512.0f, v.clip_xmax) + extra - v.xcenter, v.xscale));
+    // split panes draw the whole render, the arcade's HUD band too (scene_source.cpp split_pane_frame)
+    const float bottom_y = (full_height && extra > 0.0f) || n_views > 1 ? 0.0f : std::max(0.0f, v.clip_ymin);
+    const Plane bottom = plane(split_y * bound(v.tan_v, v.ycenter - bottom_y, v.yscale));
+    const Plane top = plane(split_y * bound(v.tan_v, std::min(384.0f, v.clip_ymax) - v.ycenter, v.yscale));
     const float near_z = v.near_z;
     uint32_t kept = 0, removed = 0;
     size_t w = 0;
     for (size_t i = 0; i < f.objects.size(); ++i) {
         SceneObject& o = f.objects[i];       // edited in place (a removed object is overwritten by the compaction below)
+        if ((o.vis & 0x10) && n_views > 1 && o.lodrec && !o.billboard && !o.billboard_applied && s.ok(o.objdef, 0x8C)) {
+            // split screen: drawn for the drawn view, maybe nearer another player: only a finer LOD (scene_draw_distance.h)
+            float d2 = 1e30f;
+            for (int view = 0; view < n_views; ++view) {
+                const float c[3] = {o.model_view[9], o.model_view[10], o.model_view[11]}; float q[3];
+                gdl::scene::mat_xform(views[view], c, q);
+                d2 = std::min(d2, q[0] * q[0] + q[1] * q[1] + q[2] * q[2]);
+            }
+            const uint32_t od = o.objdef;
+            const int32_t nl = s.i32(od + 8);
+            if (nl > 0 && nl <= 4) {
+                int lod = 0;
+                while (lod < nl - 1 && d2 > s.f32(od + 0xC + lod * 0x20)) ++lod;
+                if (lod < o.lod) {
+                    o.lod = static_cast<uint8_t>(lod);
+                    o.vis = static_cast<uint8_t>((o.vis & ~7u) | 0x10 | lod);
+                    o.lodrec = od + 0xC + lod * 0x20u;
+                    o.lod_flags = s.u32(o.lodrec + 4);
+                    o.path = (o.lod_flags & 8) ? kPathMesh : kPathC;
+                    o.mesh_type = (o.lod_flags & 8) ? static_cast<int8_t>(s.i32(o.lodrec + 0x1C)) : -1;
+                    o.deferred = alpha_deferred(o.flags, o.lod_flags, o.transparency, o.in_alpha_subtree != 0);
+                }
+            }
+        }
         if (!(o.vis & 0x10)) {
             bool keep = false;
             const uint32_t od = o.objdef;
             if (s.ok(od, 0x8C)) {
                 const float maxd = s.f32(od), r = s.f32(od + 4);
-                const float x = o.model_view[9], y = o.model_view[10], z = o.model_view[11];
-                const float d2 = x * x + y * y + z * z;
-                // MBObjectCull 0x800A4794: beyond the draw distance of the object record (+0) it is culled
-                if (!(maxd <= 0.0f || d2 < maxd * maxd)) ++g_wide_distance_rejects;
-                if (maxd <= 0.0f || d2 < maxd * maxd) {
+                float d2 = 0.0f;
+                for (int view = 0; view < n_views && !keep; ++view) {
+                    float x = o.model_view[9], y = o.model_view[10], z = o.model_view[11];
+                    if (n_views > 1 || split_x > 1.0f || split_y > 1.0f) {
+                        const float c[3] = {x, y, z}; float q[3];
+                        gdl::scene::mat_xform(views[view], c, q);
+                        x = q[0]; y = q[1]; z = q[2];
+                    }
+                    d2 = x * x + y * y + z * z;
+                    // MBObjectCull 0x800A4794: beyond the draw distance of the object record (+0) it is culled
+                    if (!(maxd <= 0.0f || d2 < maxd * maxd)) { if (view == 0) ++g_wide_distance_rejects; continue; }
                     // MBFrustumCullSphere 0x800A47F0
                     keep = z + r > near_z && left.contains(x, z, r) && right.contains(-x, z, r) &&
                            bottom.contains(y, z, r) && top.contains(-y, z, r);
+                }
+                if (keep && n_views > 1) {   // split screen: the LOD of the nearest player's view, not the first that keeps it
+                    for (int view = 0; view < n_views; ++view) {
+                        const float c[3] = {o.model_view[9], o.model_view[10], o.model_view[11]}; float q[3];
+                        gdl::scene::mat_xform(views[view], c, q);
+                        d2 = std::min(d2, q[0] * q[0] + q[1] * q[1] + q[2] * q[2]);
+                    }
                 }
                 if (keep) {
                     // LOD rule of MBDrawObjectNode 0x800A18DC: first LOD whose squared-distance threshold is not exceeded

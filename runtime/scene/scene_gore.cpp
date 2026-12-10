@@ -37,6 +37,26 @@ uint32_t random_next(uint32_t& value) {
 
 float random_unit(uint32_t& value) { return static_cast<float>(random_next(value)) / 4294967295.0f; }
 
+// Seed bits from a game time; a float to integer conversion that does not fit is undefined, so a negative or
+// non-finite clock (corrupt guest memory) gives 0. Identical to the plain cast for every value that fit before.
+uint32_t time_bits(float time, float scale) {
+    const float x = time * scale;
+    return std::isfinite(x) && std::fabs(x) < 4.0e18f ? static_cast<uint32_t>(static_cast<int64_t>(x)) : 0u;
+}
+
+// The retained-remains pool caps (bounded inside kDynVb 32 MiB); oldest entries go first.
+void cap_remains(GoreState& s, GoreLevel level) {
+    auto cap = [](auto& entries, size_t maximum) {
+        if (entries.size() > maximum) entries.erase(entries.begin(), entries.end() - maximum);
+    };
+    const bool extreme = level == GoreLevel::kExtreme, high = level == GoreLevel::kHigh;
+    cap(s.pools, extreme ? 1536 : high ? 768 : 448); cap(s.marks, 96);
+    cap(s.fragments, extreme ? 1536 : high ? 768 : 512);
+    cap(s.drops, extreme ? 7168 : high ? 3584 : 2048); cap(s.splashes, 160);
+    cap(s.ribbons, extreme ? 384 : high ? 256 : 160);
+    cap(s.bursts, 128); cap(s.impacts, 40);
+}
+
 float clamp_scale(float height) { return std::clamp(height * 0.5f, 0.85f, 4.0f); }
 
 
@@ -577,6 +597,9 @@ void GoreTracker::add_limb_bleed(std::span<const LimbBleed> bleed, GoreState& ou
     out.drops.insert(out.drops.end(), state_.drops.begin() + drops_start, state_.drops.end());
     out.splashes.insert(out.splashes.end(), state_.splashes.begin() + splashes_start, state_.splashes.end());
     out.ribbons.insert(out.ribbons.end(), state_.ribbons.begin() + ribbons_start, state_.ribbons.end());
+    // observe() capped the pools before these pieces bled: keep the retained state and the capture inside the caps
+    cap_remains(state_, level_);
+    cap_remains(out, level_);
 }
 
 bool gore_dismembers(uint32_t enemy_kind) {
@@ -698,6 +721,11 @@ void GoreTracker::observe(const GuestRam& ram, const FrameState& frame, GoreStat
         out.clear();
         return;
     }
+    // A corrupt clock or step would poison every age and blend (NaN never expires): keep what is retained as it is.
+    if (!std::isfinite(frame.game_time) || !std::isfinite(frame.dt)) { out = state_; out.combat_sounds = 0; return; }
+    // The arcade clock only runs forward inside a level: a save-state load or a restart that goes back leaves
+    // remains born in the future that would never expire (and sounds that would replay), so start afresh.
+    if (have_level_ && sound_time_ >= 0.0f && frame.game_time < sound_time_ - 0.5f) clear_level();
     const uint32_t realm = ram.u32(G_REALM);
     const uint32_t level_data = ram.u32(G_LEVEL_HEADER);
     const uint32_t world = ram.u32(G_LEVEL_WORLD);
@@ -887,7 +915,7 @@ void GoreTracker::observe(const GuestRam& ram, const FrameState& frame, GoreStat
         DeathStyle death_style = DeathStyle::kRupture;
         float death_energy = 1.0f;
         uint32_t style_rng = 0x517CC1B7u ^ (kind * 0x9E3779B9u) ^ (i * 0x85EBCA6Bu) ^
-                             static_cast<uint32_t>(frame.game_time * 1000.0f) ^ ((deaths_ + 1u) * 0x27D4EB2Du);
+                             time_bits(frame.game_time, 1000.0f) ^ ((deaths_ + 1u) * 0x27D4EB2Du);
         if (!style_rng) style_rng = 0xA511E9B3u;
         if (trigger_death || late_dismember) {
             const GoreBlow& b = frame.game_time - previous.blow_time < 0.5f ? previous.blow : GoreBlow{};
@@ -1034,6 +1062,9 @@ void GoreTracker::observe(const GuestRam& ram, const FrameState& frame, GoreStat
                     float local[3] = {};
                     if (ram.u32(G_MODEL_BASE + 4 * part.model) == part.model_base &&
                         decode_lod(ram, part.model, part.lodrec, mesh) && !mesh.tris.empty()) {
+                        // A bomber's bomb (the red barrel it carries, part of its body mesh) bursts when it dies
+                        // (EnemyKill 0x80026F84): it must not be thrown and left lying on the floor as a severed piece.
+                        if (kamikaze && limb_strip_bomb(mesh)) ev.bomb_stripped = true;
                         unsigned pieces = 0;
                         if (articulated_rig) {
                             // Articulated rigs already have real separate limb nodes: keep each limb intact,
@@ -1140,14 +1171,16 @@ void GoreTracker::observe(const GuestRam& ram, const FrameState& frame, GoreStat
         return f.fall && frame.game_time - f.born > gore_fragment_path(f).contact;
     });
     std::erase_if(state_.drops, [&](const GoreDrop& d) { return d.fall && frame.game_time - d.born > d.flight; });
+    // Timed remains: chunks after kGoreChunkLife, floor blood after kGoreBloodLife (both faded out by then).
+    std::erase_if(state_.fragments, [&](const GoreFragment& f) { return frame.game_time - f.born > kGoreChunkLife; });
+    std::erase_if(state_.drops, [&](const GoreDrop& d) { return frame.game_time - d.born - d.flight > kGoreBloodLife; });
+    std::erase_if(state_.pools, [&](const GorePool& p) { return frame.game_time - p.born > kGoreBloodLife; });
+    std::erase_if(state_.marks, [&](const GorePool& p) { return frame.game_time - p.born > kGoreBloodLife; });
     observe_landings(frame);
     std::sort(dismembered_nodes_.begin(), dismembered_nodes_.end());
     dismembered_nodes_.erase(std::unique(dismembered_nodes_.begin(), dismembered_nodes_.end()), dismembered_nodes_.end());
     std::sort(state_.departing_parts.begin(), state_.departing_parts.end());
     state_.departing_parts.erase(std::unique(state_.departing_parts.begin(), state_.departing_parts.end()), state_.departing_parts.end());
-    auto cap = [](auto& entries, size_t maximum) {
-        if (entries.size() > maximum) entries.erase(entries.begin(), entries.end() - maximum);
-    };
     std::erase_if(state_.impacts, [&](const GoreBurst& b) {
         return frame.game_time - b.born > 0.85f;
     });
@@ -1157,13 +1190,8 @@ void GoreTracker::observe(const GuestRam& ram, const FrameState& frame, GoreStat
     std::erase_if(state_.elemental, [&](const ElementalDeath& e) { return frame.game_time - e.born > kElementalDeathLife; });
     std::erase_if(state_.splashes, [&](const GoreSplash& s) { return frame.game_time - s.born > 0.35f; });
     std::erase_if(state_.ribbons, [&](const GoreRibbon& r) { return frame.game_time > r.born + r.flight + r.duration + 0.05f; });
-    // retained remains grow with the per-death amounts for sustained carnage (bounded inside kDynVb 32 MiB)
-    const bool extreme = level_ == GoreLevel::kExtreme, high = level_ == GoreLevel::kHigh;
-    cap(state_.pools, extreme ? 1536 : high ? 768 : 448); cap(state_.marks, 96);
-    cap(state_.fragments, extreme ? 1536 : high ? 768 : 512);
-    cap(state_.drops, extreme ? 7168 : high ? 3584 : 2048); cap(state_.splashes, 160);
-    cap(state_.ribbons, extreme ? 384 : high ? 256 : 160);
-    cap(state_.bursts, 128); cap(state_.impacts, 40);
+    // retained remains grow with the per-death amounts for sustained carnage
+    cap_remains(state_, level_);
     out = state_;
 }
 
@@ -1454,7 +1482,7 @@ void GoreTracker::observe_generators(const GuestRam& ram, const FrameState& fram
                 s.radius = radius;
                 s.born = now;
                 s.colour = colour;
-                s.seed = node * 2654435761u ^ static_cast<uint32_t>(now * 997.0f);
+                s.seed = node * 2654435761u ^ time_bits(now, 997.0f);
                 claim(s, radius * 4.0f + 10.0f);
                 if (state_.summons.size() >= 24) state_.summons.erase(state_.summons.begin());
                 state_.summons.push_back(s);
@@ -1716,6 +1744,7 @@ void GoreTracker::spawn_impact(const GuestRam& ram, const FrameState& frame, uns
         GorePool mark;
         std::copy_n(impact.origin, 3, mark.center);
         mark.center[1] += 0.025f;
+        mark.born = frame.game_time;   // without it the timed fade-out removes the mark on the frame it is made
         mark.radius_x = height * (death ? 0.70f : 0.22f);
         mark.radius_z = mark.radius_x * 0.73f;
         mark.seed = slot * 673u ^ frame.vbl_count * 17299u;
@@ -1838,7 +1867,7 @@ void GoreTracker::spawn_death(const GuestRam& ram, const FrameState& frame, unsi
     }
     if (element == 1 || element == 2) p.drops = static_cast<uint8_t>(p.drops / 3);   // cooked: little runs
     uint32_t random = 0x9E3779B9u ^ (kind * 0x85EBCA6Bu) ^ (slot * 0xC2B2AE35u) ^
-                      (static_cast<uint32_t>(frame.game_time * 1000.0f)) ^ ++deaths_;
+                      time_bits(frame.game_time, 1000.0f) ^ ++deaths_;
     if (!random) random = 0xA511E9B3u;
 
     float pos[3];
@@ -1915,7 +1944,9 @@ void GoreTracker::spawn_death(const GuestRam& ram, const FrameState& frame, unsi
     const bool cauterised = p.material == GoreMaterial::kCharred;
     if (level_ != GoreLevel::kOff && (explosive || overkill || boss_kill || liquid)) {
         state_.combat_sounds |= GoreBurstSplat;
-        const float burst_pos[3] = {center[0], center[1], center[2]};
+        // no decoded body (a boss, or a pose that did not decode): the body centre, not the world origin
+        const float burst_pos[3] = {surface_count ? center[0] : pos[0], surface_count ? center[1] : pos[1] + height * 0.5f,
+                                    surface_count ? center[2] : pos[2]};
         gdl::push_gore_cue(explosive ? "KAMIKAZE_GORE" : "BLOOD_BURST", burst_pos, now);
     }
     // kill-type motion: ice shards burst fast and chunky, an acid body slumps instead of bursting
@@ -2379,7 +2410,7 @@ void GoreTracker::spawn_hit_spray(const GuestRam& ram, const FrameState& frame, 
     const float floor = body_f32(ram, cr, 0x30u);
     if (!std::isfinite(floor)) return;
     uint32_t random = 0x7F4A7C15u ^ (slot * 0x9E3779B9u) ^
-                      static_cast<uint32_t>(frame.game_time * 4096.0f) ^ (++sprays_ * 0x85EBCA6Bu);
+                      time_bits(frame.game_time, 4096.0f) ^ (++sprays_ * 0x85EBCA6Bu);
     if (!random) random = 0x2545F491u;
 
     // Blood leaves the far side of the body along the blow.

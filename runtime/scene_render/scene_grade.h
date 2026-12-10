@@ -11,6 +11,7 @@
 #include <cstring>
 #include <string>
 #include "shader_disk_cache.h"
+#include "scene_pso.h"
 
 namespace gdl::scene_render {
 
@@ -199,7 +200,7 @@ struct GradePass {
             char name[96];
             std::snprintf(name, sizeof name, "/grade_%s_%016llx.cso", entry, static_cast<unsigned long long>(h));
             cache = cache_dir + name;
-            if (FILE* f = std::fopen(cache.c_str(), "rb")) {
+            if (FILE* f = gdl::shader_cache_fopen(cache, "rb")) {
                 std::fseek(f, 0, SEEK_END);
                 const long n = std::ftell(f);
                 std::fseek(f, 0, SEEK_SET);
@@ -275,8 +276,7 @@ struct GradePass {
         d.NumRenderTargets = 1;
         d.RTVFormats[0] = colour_fmt;
         d.SampleDesc.Count = msaa;
-        const HRESULT hr_pso = dev->CreateGraphicsPipelineState(&d, __uuidof(ID3D12PipelineState),
-                                                                reinterpret_cast<void**>(&pso));
+        const HRESULT hr_pso = gdl::pso::create_graphics(dev, &d, GDL_PSO_SITE, reinterpret_cast<void**>(&pso));
         vs->Release(); ps->Release();
         if (FAILED(hr_pso)) { release(); return false; }
         ready = true;

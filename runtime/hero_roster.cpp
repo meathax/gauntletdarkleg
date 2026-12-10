@@ -430,7 +430,9 @@ bool write_png(const std::string &path, const Image &im) {
     std::filesystem::create_directories(target.parent_path(), ec);
     {
         std::ofstream f(temp, std::ios::binary | std::ios::trunc);
-        if (!f.write(reinterpret_cast<const char *>(o.data()), std::streamsize(o.size()))) { f.close(); std::filesystem::remove(temp, ec); return false; }
+        f.write(reinterpret_cast<const char *>(o.data()), std::streamsize(o.size()));
+        f.close();   // flush now: a full disk must fail here, not leave a truncated PNG renamed into place
+        if (!f) { std::filesystem::remove(temp, ec); return false; }
     }
     std::filesystem::rename(temp, target, ec);
     if (ec) { std::filesystem::remove(temp, ec); return false; }
@@ -486,6 +488,13 @@ bool read_ppm(const std::string &path, Image &im) {
     std::string magic; int w = 0, h = 0, max = 0;
     if (!(f >> magic >> w >> h >> max) || magic != "P6" || w <= 0 || h <= 0 || w > 16384 || h > 16384 || max != 255) return false;
     f.get();
+    {   // the pixel data must really be in the file before the header's size is allocated
+        const auto here = f.tellg();
+        f.seekg(0, std::ios::end);
+        const auto end = f.tellg();
+        f.seekg(here);
+        if (here < 0 || end < here || uint64_t(end - here) < uint64_t(w) * uint64_t(h) * 3) return false;
+    }
     std::vector<uint8_t> px(size_t(w) * size_t(h) * 3);
     if (!f.read(reinterpret_cast<char *>(px.data()), std::streamsize(px.size()))) return false;
     im.w = w; im.h = h; im.rgba.resize(size_t(w) * size_t(h));

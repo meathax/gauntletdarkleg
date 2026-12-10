@@ -283,11 +283,13 @@ private:
     // Reflex: low latency while asked for or while DLSS-G runs (it requires it); the frame limit is half the
     // display rate while DLSS-G is the generator (it doubles to the display rate), none otherwise.
     void apply_reflex() {
-        if (!gdl::upscale::streamline::active()) { reflex_note_ = reflex_ ? " (Streamline not running)" : ""; return; }
+        if (!gdl::upscale::streamline::active()) { std::lock_guard lock(mutex_); reflex_note_ = reflex_ ? " (Streamline not running)" : ""; return; }
         FrameGen e; { std::lock_guard lock(mutex_); e = effective_; }
         const uint32_t limit = e == FrameGen::Dlss && hz_ > 1 ? static_cast<uint32_t>(2e6 / hz_) : 0;
         const bool ok = gdl::upscale::streamline::setReflex(reflex_ || e == FrameGen::Dlss ? 1 : 0, limit);
-        reflex_note_ = ok ? (limit ? " (frame limit " + std::to_string(limit) + " us)" : std::string()) : " (setReflex failed)";
+        const std::string note = ok ? (limit ? " (frame limit " + std::to_string(limit) + " us)" : std::string()) : " (setReflex failed)";
+        std::lock_guard lock(mutex_);   // status_text() reads it from another thread
+        reflex_note_ = note;
     }
     std::mutex mutex_;
     bool use_streamline_ = false, dlssg_loaded_ = false, always_ = false;
