@@ -16,6 +16,8 @@
 #undef GDL_FAST_RAM
 #undef GDL_FAST_LOAD
 #undef GDL_FAST_STORE
+#undef GDL_COLD_BY_WIDTH
+#undef GDL_COLD_PC_RAW
 #undef GDL_FP_COLD
 #undef GDL_FBITS
 #undef GDL_TRUNC_W_S

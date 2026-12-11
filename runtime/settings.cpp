@@ -303,10 +303,10 @@ void set_preset_options(PcSettings &s,const std::string &id) {
         s.rt_reflections=high?"high":"off";
         s.scene_depth_of_field=high?"cinematic":"off";
         s.particle_quality=high?"ultra":medium?"enhanced":"original";
-        s.material_model=low?"original":"pbr";
+        s.material_model="pbr";   // surfaces on at every tier (2026-12-11)
         s.pbr_texture_detail=high?"derived":"original";
-        s.material_maps=low?"off":medium?"standard":"high"; // docs/NEXTGEN_OPTIONS_materials.md
-        s.parallax_relief=low?"off":medium?"low":"high";    // docs/NEXTGEN_OPTIONS_surfaces.md
+        s.material_maps=low?"standard":"high"; // docs/NEXTGEN_OPTIONS_materials.md
+        s.parallax_relief=low?"low":"high";    // docs/NEXTGEN_OPTIONS_surfaces.md
         s.water_quality=low?"off":medium?"standard":"ultra"; // these three presets use no MSAA, which the water needs
         s.rt_world_geometry="nearby";s.motion_blur="off";   // world: never full; motion blur is a taste option
         s.draw_distance=low?"arcade":medium?"extended":"max";   // docs/NEXTGEN_OPTIONS_drawdistance.md
@@ -372,8 +372,8 @@ void set_preset_options(PcSettings &s,const std::string &id) {
     s.particle_quality=enhanced?"ultra":"original";
     s.material_model=enhanced?"pbr":"original";
     s.pbr_texture_detail=enhanced?"derived":"original";
-    s.material_maps=enhanced?"standard":"off";
-    s.parallax_relief=enhanced?"low":"off";
+    s.material_maps=enhanced?"high":"off";
+    s.parallax_relief=enhanced?"high":"off";
     s.water_quality="off"; // the enhanced presets use MSAA 4x, with which the water keeps the arcade look
     s.rt_world_geometry="nearby";s.motion_blur="off";
     s.draw_distance=enhanced?"extended":"arcade";
@@ -812,10 +812,10 @@ static void visit_enhancement_preset(EnhancementPreset preset,Visit visit) {
     field(&PcSettings::decals,              "off",      "off",      "low",      "high",     "high",     "high",     "high");
     field(&PcSettings::gore,                "off",      "off",      "low",      "high",     "extreme",  "high",     "extreme");
     field(&PcSettings::material_remaster,   false,      false,      true,       true,       true,       true,       true);
-    field(&PcSettings::material_model,      "original", "original", "pbr",      "pbr",      "pbr",      "pbr",      "pbr");
+    field(&PcSettings::material_model,      "original", "pbr",      "pbr",      "pbr",      "pbr",      "pbr",      "pbr");
     field(&PcSettings::pbr_texture_detail,  "original", "original", "derived",  "derived",  "derived",  "derived",  "derived");
-    field(&PcSettings::material_maps,       "standard", "standard", "standard", "high",     "high",     "high",     "high");
-    field(&PcSettings::parallax_relief,     "off",      "off",      "off",      "low",      "high",     "high",     "high");
+    field(&PcSettings::material_maps,       "standard", "standard", "high",     "high",     "high",     "high",     "high");
+    field(&PcSettings::parallax_relief,     "off",      "low",      "high",     "high",     "high",     "high",     "high");
     field(&PcSettings::water_quality,       "off",      "off",      "standard", "enhanced", "ultra",    "enhanced", "ultra");
     field(&PcSettings::transparent_surfaces,"original", "original", "enhanced", "enhanced", "enhanced", "enhanced", "enhanced");
     field(&PcSettings::environment_lighting,"off",      "off",      "low",      "low",      "high",     "high",     "high");

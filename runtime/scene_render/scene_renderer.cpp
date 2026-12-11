@@ -2689,7 +2689,7 @@ struct SceneRenderer::Impl {
                             }
                             if (mi.roughness_force >= 0.0f) material.roughness = mi.roughness_force;
                             if (mi.metallic_force >= 0.0f) material.metallic = mi.metallic_force;
-                            cb.matmap[0] = static_cast<float>(mi.map_mask & 15u);
+                            cb.matmap[0] = static_cast<float>((mi.map_mask & 15u) | ((mi.map_mask & 4u) ? mi.height_lod_bias << 4 : 0u));
                             cb.matmap[1] = mi.normal_strength * (map_level >= 2 ? 1.2f : 1.0f);
                             cb.matmap[2] = mi.emissive_gain;
                             cb.matmap[3] = mi.height_scale;
@@ -2722,7 +2722,7 @@ struct SceneRenderer::Impl {
                         if (depth > 0.0f) {
                             cb.relief[0] = relief_level > 1 ? 1.0f : 0.85f;
                             cb.relief[1] = depth;
-                            cb.relief[2] = relief_level > 1 ? 28.0f : 12.0f;
+                            cb.relief[2] = relief_level > 1 ? 40.0f : 16.0f;   // deeper boosted rock relief (pack height_scale x1.7) needs finer layers
                             uint32_t packed = (authored ? 1u : 0u) | ((relief_level > 1 ? 3u : 1u) << 2) | ((relief_level > 1 ? 10u : 4u) << 4);
                             // true displacement: close architecture with an authored height map (the world and its props), not
                             // characters (animated joints would crack): the draw becomes a patch list, and the parallax keeps

@@ -187,6 +187,18 @@ __attribute__((noinline))
 #endif
 void gdl_cold_store(recomp_context *, uint8_t *, uint32_t address, unsigned width, uint64_t value,
                     uint32_t pc, uint32_t raw, uint32_t refund, uint32_t back, int *bail);
+/* The same two operations with the width in the name and a shorter argument
+ * list (second-generation prelude, recomp_fast_begin.h): `pc_raw` is the
+ * instruction word in the high half and the instruction address before
+ * ctx->pc_bias in the low half; the bail answer is `back != 0`, which the
+ * caller knows. Both pointers are still passed, for the reason above. */
+#define GDL_COLD_ACCESS_W(w) \
+    __attribute__((noinline)) uint64_t gdl_cold_load_w##w(recomp_context *, uint8_t *, uint32_t address, \
+                                                           uint64_t pc_raw, uint32_t refund, uint32_t back); \
+    __attribute__((noinline)) void gdl_cold_store_w##w(recomp_context *, uint8_t *, uint32_t address, uint64_t value, \
+                                                        uint64_t pc_raw, uint32_t refund, uint32_t back);
+GDL_COLD_ACCESS_W(1) GDL_COLD_ACCESS_W(2) GDL_COLD_ACCESS_W(4) GDL_COLD_ACCESS_W(8)
+#undef GDL_COLD_ACCESS_W
 uint8_t gdl_load8(recomp_context *, uint8_t *, uint64_t address);
 uint16_t gdl_load16(recomp_context *, uint8_t *, uint64_t address);
 uint32_t gdl_load32(recomp_context *, uint8_t *, uint64_t address);
@@ -433,6 +445,8 @@ static inline __attribute__((always_inline)) int gdl_block_hooked(uint32_t first
                      ||((first_pc&~UINT32_C(0x20000000))-UINT32_C(0x800A48F0))<=UINT32_C(0x44)
                      ||((first_pc&~UINT32_C(0x20000000))-UINT32_C(0x8003D6D4))<=UINT32_C(0x70)
                      ||((first_pc&~UINT32_C(0x20000000))-UINT32_C(0x8003F87C))<=UINT32_C(0x14)
+                     // ambient sound posts: their 40-unit camera distance test at 0x8003F4E4
+                     ||((first_pc&~UINT32_C(0x20000000))-UINT32_C(0x8003F4D8))<=UINT32_C(0xC)
                      // sound: world-emitter distance (0x80040370) and AudioPan 0x80045AC4..its `jr ra`
                      ||((first_pc&~UINT32_C(0x20000000))-UINT32_C(0x80040368))<=UINT32_C(0x8)
                      ||((first_pc&~UINT32_C(0x20000000))-UINT32_C(0x80045AC4))<=UINT32_C(0x74)))return 1;
@@ -517,12 +531,20 @@ static __attribute__((noinline)) int gdl_block_resume_admit(recomp_context *ctx,
     if (!q->armed || total > q->quiet || delay || ctx->llbit || (status & 0x18u) ||
         (!pending && (status & 7u) == 1u && ((uint32_t)ctx->cp0[13] & status & 0xff00u)))
         return 0;
+    /* All `count` words equal: the differences are gathered without an early
+     * exit, so the compiler compares several words per step. Nothing is
+     * written before the answer, and every word read lies in the block. */
     const uint8_t *src = rdram + (first_pc & UINT32_C(0x7FFFFF));
+    uint32_t changed = 0;
+#if defined(__clang__)
+#pragma clang loop vectorize_width(4) interleave_count(1)   /* remainders are short: four words per step from four up */
+#endif
     for (uint32_t k = 0; k < count; ++k) {
         uint32_t live;
         __builtin_memcpy(&live, src + (size_t)k * 4u, 4);
-        if (live != words[k]) return 0;
+        changed |= live ^ words[k];
     }
+    if (changed) return 0;
     ctx->cycles += total; q->quiet -= total; q->deferred += total;
     ctx->pending_cycles = last_cost; ctx->instructions += count;
     ctx->pc = last_pc; ctx->previous_pc = last_pc; ctx->previous_instruction = last_raw;

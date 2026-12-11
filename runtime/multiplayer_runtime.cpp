@@ -76,7 +76,7 @@ bool MultiplayerRuntime::begin(SessionRole role,const std::vector<MultiplayerPee
 
 void MultiplayerRuntime::stop() {
     session_.reset();
-    player_by_peer_.clear();
+    player_by_peer_.clear();extra_by_peer_.clear();
     host_peer_.clear();
     next_tick_=0;
     last_local_.reset();
@@ -86,7 +86,37 @@ void MultiplayerRuntime::stop() {
 
 std::string MultiplayerRuntime::peer_for_player(unsigned player) const {
     for(const auto& [peer,slot]:player_by_peer_)if(slot==player)return peer;
+    for(const auto& [peer,mask]:extra_by_peer_)if(player<kPlayers&&(mask&(1u<<player)))return peer;
     return {};
+}
+
+std::uint16_t MultiplayerRuntime::seats_of(const std::string& peer) const {
+    std::uint16_t mask=0;
+    if(const auto it=player_by_peer_.find(peer);it!=player_by_peer_.end())mask=std::uint16_t(1u<<it->second);
+    if(const auto it=extra_by_peer_.find(peer);it!=extra_by_peer_.end())mask=std::uint16_t(mask|it->second);
+    return mask;
+}
+
+bool MultiplayerRuntime::add_seat(const std::string& peer,unsigned player) {
+    if(!session_||!host()||player>=kPlayers)return false;
+    const auto owner=player_by_peer_.find(peer);
+    if(owner==player_by_peer_.end())return fail("cannot seat a guest for an unknown PC");
+    if(!session_->add_player(player,owner->second==session_->local_player()))return false;
+    extra_by_peer_[peer]=std::uint16_t(extra_by_peer_[peer]|(1u<<player));
+    return true;
+}
+
+bool MultiplayerRuntime::remove_seat(unsigned player) {
+    if(!session_||!host()||player>=kPlayers||player==session_->local_player())return false;
+    bool found=false;
+    for(auto& [peer,mask]:extra_by_peer_)if(mask&(1u<<player)){mask=std::uint16_t(mask&~(1u<<player));found=true;}
+    if(!found||!(session_->active_players()&(1u<<player)))return false;
+    try{session_->disconnect_player(player);}catch(const std::exception& e){return fail(e.what());}
+    return true;
+}
+
+void MultiplayerRuntime::set_local_extra(std::uint16_t mask) {
+    if(session_&&!host())session_->set_local_extra(mask);
 }
 
 bool MultiplayerRuntime::host() const noexcept {
@@ -115,19 +145,22 @@ bool MultiplayerRuntime::fail(const std::string& error) {
     return false;
 }
 
-bool MultiplayerRuntime::record_local(std::uint64_t tick,const PadState& pad) {
+bool MultiplayerRuntime::record_local(std::uint64_t tick,const std::array<PadState,kPlayers>& pads) {
     if(!session_)return fail("multiplayer session is inactive");
     std::string error;
-    if(last_local_&&last_local_->tick==tick) {
-        (void)pad;
-        return true;
-    }
-    if(!session_->submit_local(tick,pad,error))return fail(error);
-    last_local_=PlayerInputFrame{tick,session_->local_player(),pad};
+    if(last_local_&&*last_local_==tick)return true;
+    if(!session_->submit_local(tick,pads,error))return fail(error);
+    last_local_=tick;
     return true;
 }
 
 std::optional<TickInputs> MultiplayerRuntime::advance(std::uint64_t tick,const PadState& local_pad,bool fill) {
+    std::array<PadState,kPlayers> pads{};
+    if(session_)pads[session_->local_player()]=local_pad;
+    return advance(tick,pads,fill);
+}
+
+std::optional<TickInputs> MultiplayerRuntime::advance(std::uint64_t tick,const std::array<PadState,kPlayers>& local_pad,bool fill) {
     last_filled_=0;
     if(!session_)return {};
     if(tick<next_tick_) {
@@ -151,7 +184,7 @@ std::optional<TickInputs> MultiplayerRuntime::advance(std::uint64_t tick,const P
     auto inputs=session_->take(tick);
     if(!inputs)return {};
     ++next_tick_;
-    if(last_local_&&last_local_->tick<next_tick_)last_local_.reset();
+    if(last_local_&&*last_local_<next_tick_)last_local_.reset();
     last_error_.clear();
     return inputs;
 }
@@ -173,9 +206,9 @@ bool MultiplayerRuntime::receive(const std::string& peer,const std::vector<std::
     std::string error;
     bool ok=false;
     if(session_->role()==SessionRole::Host) {
-        const auto player=player_by_peer_.find(peer);
-        if(player==player_by_peer_.end())return fail("network packet came from an unknown player");
-        ok=session_->receive_input(player->second,bytes,error);
+        const auto seats=seats_of(peer);
+        if(!seats)return fail("network packet came from an unknown player");
+        ok=session_->receive_input(seats,bytes,error);
     } else {
         if(peer!=host_peer_)return fail("authoritative packet did not come from the host");
         ok=session_->receive_host_tick(bytes,error);
@@ -190,6 +223,12 @@ bool MultiplayerRuntime::disconnect(const std::string& peer) {
     if(player->second==session_->local_player())return fail("cannot disconnect the local player");
     try {
         session_->disconnect_player(player->second);
+        // the PC's local guests leave with it
+        if(const auto extra=extra_by_peer_.find(peer);extra!=extra_by_peer_.end()) {
+            for(unsigned p=0;p<kPlayers;++p)
+                if((extra->second&(1u<<p))&&(session_->active_players()&(1u<<p)))session_->disconnect_player(p);
+            extra_by_peer_.erase(extra);
+        }
     } catch(const std::exception& e) {
         return fail(e.what());
     }
@@ -201,9 +240,9 @@ std::vector<std::string> MultiplayerRuntime::waiting_on() const {
     std::vector<std::string> result;
     if(!session_)return result;
     if(session_->role()==SessionRole::Host) {
-        const auto missing=session_->missing_players(next_tick_);
+        const auto missing=std::uint16_t(session_->missing_players(next_tick_)&~session_->fresh_players());
         for(const auto& [peer,player]:player_by_peer_)
-            if(player!=session_->local_player()&&(missing&(1u<<player)))result.push_back(peer);
+            if(player!=session_->local_player()&&(missing&seats_of(peer)))result.push_back(peer);
         std::sort(result.begin(),result.end());
     } else if(!host_peer_.empty())result.push_back(host_peer_);
     return result;
@@ -218,7 +257,9 @@ std::vector<MultiplayerPacket> MultiplayerRuntime::take_outbound() {
     for(const auto& packet:packets) {
         result.push_back({target,packet.bytes,packet.reliable,host()});
         recent_.push_back(packet.bytes);
-        while(recent_.size()>kRedundantFrames)recent_.pop_front();
+        // a guest PC sends one frame per seat it plays a tick: the batch keeps the same span of ticks
+        const std::size_t keep=host()?kRedundantFrames:kRedundantFrames*std::size_t(__builtin_popcount(session_->local_players()));
+        while(recent_.size()>keep)recent_.pop_front();
     }
     if(!packets.empty()) {
         std::vector<std::uint8_t> batch(std::begin(kBatchMagic),std::end(kBatchMagic));

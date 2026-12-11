@@ -208,11 +208,13 @@ inline void publish(const uint8_t* ram, size_t size, bool free_play) {
     const uint32_t state = rd32(ram, size, 0x8021CC00u) & 0xFFFFu;
     const bool header = rd32(ram, size, 0x8000E000u) == 0x314C5053u;
     const bool fresh = rd32(ram, size, 0x8021CC18u) - rd32(ram, size, 0x8000E014u) <= 2u;   // not a boss fight's stale header
-    if (header && fresh && state == 0x400Fu) s.mask = rd32(ram, size, 0x8000E008u) & 0xFu;
+    // online: this PC's own seats only (split_signal.h view_mask)
+    if (header && fresh && state == 0x400Fu) s.mask = rd32(ram, size, 0x8000E008u) & gdl::scene_render::split::view_mask();
     s.split = __builtin_popcount(s.mask) >= 2;
     s.in_game = rd32(ram, size, 0x8021CC44u) & 0xFu;
     // shared stretches of a split-screen game (header +0x10): the same strips, side by side along the bottom
-    s.shared = !s.split && header && rd32(ram, size, 0x8000E010u) == 1u && state == 0x400Fu && s.in_game != 0;
+    // (online with one own seat the picture is a standard one: the Minimal HUD below if the player chose it)
+    s.shared = !s.split && !gdl::scene_render::split::own_view() && header && rd32(ram, size, 0x8000E010u) == 1u && state == 0x400Fu && s.in_game != 0;
     // Minimal HUD (option minimal_hud) in the standard game: the same strips, one centred row for the players in the game
     if (!s.split && !s.shared && gdl::scene_render::split::g_minimal_hud.load(std::memory_order_relaxed) && state == 0x400Fu && s.in_game != 0)
         s.shared = s.minimal = true;
@@ -388,7 +390,7 @@ inline unsigned draw(ImDrawList* list, ImVec2 pos, ImVec2 size, uint64_t now, st
     const auto pulse = [&](uint64_t since, uint64_t ms) { return since && now - since < ms ? 1.0f - float(now - since) / float(ms) : 0.0f; };
     const auto idle = [&](int p) {
         const uint64_t quiet = now - detail::g_track[size_t(p)].active;
-        if (quiet <= detail::kIdleAfter) return 1.0f;
+        if (s.minimal || quiet <= detail::kIdleAfter) return 1.0f;   // the Minimal HUD never dims
         return 1.0f - (1.0f - detail::kIdleAlpha) * std::min(1.0f, float(quiet - detail::kIdleAfter) / float(detail::kIdleFade));
     };
 
@@ -625,8 +627,9 @@ inline unsigned draw(ImDrawList* list, ImVec2 pos, ImVec2 size, uint64_t now, st
         }
     }
 
-    // one small box: level, free play, the join prompt for empty slots (bottom right of the last pane)
-    {
+    // one small box: level, free play, the join prompt for empty slots (bottom right of the last pane);
+    // never in the minimal HUD (user, 2026-12-11)
+    if (!s.minimal) {
         const Rect& pr = panes[n - 1];
         std::string info = s.level;
         if (s.free_play) info += info.empty() ? "Free Play" : "   Free Play";
@@ -643,7 +646,7 @@ inline unsigned draw(ImDrawList* list, ImVec2 pos, ImVec2 size, uint64_t now, st
             list->AddRectFilled(ImVec2(bx0, by0), ImVec2(bx1, by1), IM_COL32(0, 0, 0, 120), 5.0f * u);
             shadowed(label_font, px, ImVec2(bx0 + pad, by0 + pad * 0.5f), dim, info.c_str());
             const uint64_t age = now - detail::g_on_since;   // bright while the HUD is new, then it stands back
-            detail::fade(list, v0, vis * opacity * (age < 7000 ? 1.0f : 1.0f - 0.45f * std::min(1.0f, float(age - 7000) / 700.0f)));
+            detail::fade(list, v0, vis * opacity * (s.minimal || age < 7000 ? 1.0f : 1.0f - 0.45f * std::min(1.0f, float(age - 7000) / 700.0f)));
         }
     }
     return on ? anchored : 0;

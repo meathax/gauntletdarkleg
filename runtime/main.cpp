@@ -805,7 +805,7 @@ class LiveInput {
         const uint64_t cycles=guest_cycles.load(std::memory_order_relaxed);
         const bool network=platform.multiplayer_active();
         g_fast_loading_pref.store(settings.fast_loading&&!network,std::memory_order_relaxed);   // F9 stock view: its settings carry fast_loading=false
-        const unsigned players=network?1:4;
+        const unsigned players=4;   // online too: controllers 2..4 can play local guests' seats (docs/multiplayer.md)
         for(unsigned p=0;p<players;++p) {
             const unsigned c=platform.config_player(p);   // whose settings slot p plays with (a player who changed slot keeps theirs)
             if(!settings.smooth_analog&&(use_49way||network)&&settings.axis_deadzone[c]>0) {
@@ -843,47 +843,57 @@ class LiveInput {
             if(static const char *party_test=std::getenv("GDL_PARTY_TEST");party_test&&*party_test) {
                 // Headless party test (tools/net/party_test.py): this PC's player mashes its own pattern, a new one every
                 // 200 ms of wall time, so the two PCs feed the party different, unsynchronized input.
+                // GDL_PARTY_TEST_GUESTS=N: controllers 2..N+1 mash too (local guests, docs/multiplayer.md).
                 static std::mt19937 rng{std::random_device{}()};
-                static gdl::PadState held{};static auto next=std::chrono::steady_clock::time_point{};
+                static const unsigned guests=[]{const char *g=std::getenv("GDL_PARTY_TEST_GUESTS");return g?std::min(3u,unsigned(std::atoi(g))):0u;}();
+                static std::array<gdl::PadState,4> held{};static auto next=std::chrono::steady_clock::time_point{};
                 if(const auto now=std::chrono::steady_clock::now();now>=next) {
                     next=now+std::chrono::milliseconds(200);
-                    const uint32_t r=rng();
-                    held=gdl::PadState{};held.connected=true;
-                    if(r&1u)held.buttons|=gdl::Attack;
-                    if((r&0x0Eu)==0x0Eu)held.buttons|=gdl::Start;
-                    if((r&0x30u)==0x30u)held.buttons|=gdl::Magic;
-                    if((r&0xC0u)==0xC0u)held.buttons|=gdl::Turbo;
-                    static const int16_t dir[3]={-32000,0,32000};
-                    held.x=dir[(r>>8)%3u];held.y=dir[(r>>12)%3u];
-                    if(held.x<0)held.buttons|=gdl::Left;if(held.x>0)held.buttons|=gdl::Right;
-                    if(held.y<0)held.buttons|=gdl::Up;if(held.y>0)held.buttons|=gdl::Down;
-                    held.digital_buttons=held.buttons;
+                    for(unsigned c=0;c<=guests;++c) {
+                        const uint32_t r=rng();
+                        auto &h=held[c];
+                        h=gdl::PadState{};h.connected=true;
+                        if(r&1u)h.buttons|=gdl::Attack;
+                        if((r&0x0Eu)==0x0Eu)h.buttons|=gdl::Start;
+                        if((r&0x30u)==0x30u)h.buttons|=gdl::Magic;
+                        if((r&0xC0u)==0xC0u)h.buttons|=gdl::Turbo;
+                        static const int16_t dir[3]={-32000,0,32000};
+                        h.x=dir[(r>>8)%3u];h.y=dir[(r>>12)%3u];
+                        if(h.x<0)h.buttons|=gdl::Left;if(h.x>0)h.buttons|=gdl::Right;
+                        if(h.y<0)h.buttons|=gdl::Up;if(h.y>0)h.buttons|=gdl::Down;
+                        h.digital_buttons=h.buttons;
+                    }
                 }
-                pads[0]=held;
+                for(unsigned c=0;c<=guests;++c)pads[c]=held[c];
             }
-            pads[0].flags=(settings.code_characters?gdl::kPadCodeCharacters:0)|
-                          (settings.smooth_analog?gdl::kPadSmoothAnalog:0);
-            if(settings.smooth_analog&&pads[0].connected&&settings.analog_deadzone[0]>0) {
-                // Pre-apply this PC's analog deadzone so every peer computes the exact same smooth
-                // analog vector from pads[p] with deadzone=0.
-                const float fx=pads[0].x/(pads[0].x<0?32768.f:32767.f);
-                const float fy=pads[0].y/(pads[0].y<0?32768.f:32767.f);
-                const float radius=std::hypot(fx,fy);
-                const float zone=std::clamp(settings.analog_deadzone[0],0,30000)/32767.f;
-                if(radius<=zone) {
-                    pads[0].x=0;pads[0].y=0;
-                } else {
-                    const float strength=(std::min(radius,1.f)-zone)/(1.f-zone);
-                    const float scale=strength/radius;
-                    pads[0].x=int16_t(std::clamp(std::lround(fx*scale*32767.f),-32768l,32767l));
-                    pads[0].y=int16_t(std::clamp(std::lround(fy*scale*32767.f),-32768l,32767l));
+            // Every local controller (0: this PC's seat, 1..3: its local guests, docs/multiplayer.md); the service
+            // sends the pads of the seats this PC plays.
+            for(unsigned c=0;c<4;++c) {
+                const unsigned cfg=platform.config_player(c);
+                pads[c].flags=(settings.code_characters?gdl::kPadCodeCharacters:0)|
+                              (settings.smooth_analog?gdl::kPadSmoothAnalog:0);
+                if(settings.smooth_analog&&pads[c].connected&&settings.analog_deadzone[cfg]>0) {
+                    // Pre-apply this PC's analog deadzone so every peer computes the exact same smooth
+                    // analog vector from pads[p] with deadzone=0.
+                    const float fx=pads[c].x/(pads[c].x<0?32768.f:32767.f);
+                    const float fy=pads[c].y/(pads[c].y<0?32768.f:32767.f);
+                    const float radius=std::hypot(fx,fy);
+                    const float zone=std::clamp(settings.analog_deadzone[cfg],0,30000)/32767.f;
+                    if(radius<=zone) {
+                        pads[c].x=0;pads[c].y=0;
+                    } else {
+                        const float strength=(std::min(radius,1.f)-zone)/(1.f-zone);
+                        const float scale=strength/radius;
+                        pads[c].x=int16_t(std::clamp(std::lround(fx*scale*32767.f),-32768l,32767l));
+                        pads[c].y=int16_t(std::clamp(std::lround(fy*scale*32767.f),-32768l,32767l));
+                    }
                 }
             }
-            // The guest thread advances the network timeline itself with this pad the moment a
+            // The guest thread advances the network timeline itself with these pads the moment a
             // tick is due or input arrives (poll_guest), instead of once per rendered frame.
-            {std::lock_guard lock(pending_mutex);net_pad_=pads[0];has_net_pad_=true;}
+            {std::lock_guard lock(pending_mutex);net_pads_=pads;has_net_pad_=true;}
             const auto tick=absolute_tick-origin;
-            const auto authoritative=platform.multiplayer_inputs(tick,pads[0],&seated);
+            const auto authoritative=platform.multiplayer_inputs(tick,pads,&seated);
             if(!authoritative)return std::nullopt;
             shaped_network_tick_=tick;
             shaped_seated_=seated;
@@ -939,7 +949,10 @@ class LiveInput {
             if(!press)continue;
             if(running&&((joined>>p)&1u))continue;                       // in the game: continue, buy in, as the arcade
             if(running&&gdl::profile_play::seated(p))continue;           // their hero is known: they join with it
-            pad.buttons&=~keys;pad.digital_buttons&=~keys;
+            // Out of a game a coin stays the cabinet's (a credit and the battery-backed coin counters); only START is
+            // held back so the arcade never starts a game past the hero flow. The title, when shown, blocks all input.
+            const uint32_t held_back=running?keys:uint32_t(gdl::Start);
+            pad.buttons&=~held_back;pad.digital_buttons&=~held_back;
             if(edge&&running)join_asks_.push_back(p);
         }
     }
@@ -1003,7 +1016,7 @@ class LiveInput {
     gdl::GauntdlInputs pending;
     std::mutex pending_mutex;
     std::condition_variable pending_ready;
-    gdl::PadState net_pad_{};bool has_net_pad_=false; // this PC's latest shaped pad for the network (pending_mutex)
+    std::array<gdl::PadState,4> net_pads_{};bool has_net_pad_=false; // this PC's latest shaped pads for the network (pending_mutex)
     // The multiplayer service wakes the guest thread when input or ticks arrive; the link
     // outlives this object, so a wake racing the destructor finds no owner instead of a dangling one.
     struct WakeLink {std::mutex mutex;LiveInput* owner=nullptr;};
@@ -1232,7 +1245,7 @@ public:
                 // Advance the timeline here as soon as the tick can be played (inputs/ticks
                 // arrived: the service wakes this wait), not at the next UI frame.
                 if(has_net_pad_&&network_origin_.load(std::memory_order_acquire)!=std::numeric_limits<std::uint64_t>::max()) {
-                    const auto pad=net_pad_;
+                    const auto pad=net_pads_;
                     lock.unlock();
                     std::uint16_t seated=kAllSeated;
                     const auto authoritative=platform.multiplayer_inputs(target,pad,&seated);
@@ -1621,7 +1634,11 @@ static void console_play_poll(gdl::Machine &machine,PlaySaves &saves,gdl::Platfo
         for(int p=0;p<4;++p)gold[size_t(p)]=int(ram.u32(gdl::console::record(p)+gdl::console::kGold));
         platform->set_health_offer(c.free_play&&gdl::console::free_play(ram)?gdl::console::health_price(ram,c.health_gold):-1,gold);
         std::array<int,4> health{};unsigned in_level=0;
-        const bool level=(ram.u32(gdl::console::kGameState)&0xC000u)==0x4000u;
+        // Only in play (0x400F, 0x400B), and never while a movie is on the screen (a cinematic inside a level keeps the
+        // play state and the players' records: the Buy hint would sit over it, e.g. in split screen where no plate hides it).
+        const uint32_t game_state=ram.u32(gdl::console::kGameState)&0xFFFFu;
+        const gdl::MovieShown movie=gdl::read_movie_shown([&](uint32_t a){return guest_word(machine,a);},machine.ctx.cycles);
+        const bool level=(game_state==0x400Fu||game_state==0x400Bu)&&!(movie.valid&&movie.fade<255);
         for(int p=0;p<4;++p) {
             {const float hp=ram.f32(gdl::console::record(p)+gdl::console::kHealth);   // a float in the record; guest RAM may hold NaN/inf: float->int would be undefined
              health[size_t(p)]=std::isfinite(hp)?int(std::clamp(hp,-1.0e6f,1.0e6f)):0;}
@@ -1861,6 +1878,9 @@ void __cdecl _cexit(void);
 }
 #else
 #include <unistd.h>
+#if defined(__linux__)
+#include <sys/prctl.h>
+#endif
 #endif
 namespace {
 class PreciseSleep {
@@ -1901,6 +1921,10 @@ void request_game_scheduling() {
 void raise_thread_priority() {
 #ifdef _WIN32
     SetThreadPriority(GetCurrentThread(),1/*THREAD_PRIORITY_ABOVE_NORMAL*/);
+#else
+    // Linux: the simulation thread decides the frame rate; a desktop's background work must not preempt it
+    // (rtkit / setpriority through SDL; refused quietly without permission, as before).
+    SDL_SetCurrentThreadPriority(SDL_THREAD_PRIORITY_HIGH);
 #endif
 }
 // Exit deadline. A closed game must leave the process list: shutdown joins many threads (presenter, scene
@@ -1939,6 +1963,12 @@ int gdl_main(int argc,char **argv);
 }
 int main(int argc,char **argv) {
     gdl::maybe_exec_isa_variant(argv);   // Linux: switch to the x86-64-v3 player when the CPU has it
+#if defined(__linux__)
+    // Linux rounds every timed sleep up by the thread's timer slack (50 us default, often more for desktop
+    // sessions under a power profile): the simulation's 2 ms pacing waits and the presentation loop's 1 ms
+    // naps then woke late in bursts. 1 ns slack, inherited by every thread created after this.
+    prctl(PR_SET_TIMERSLACK,1UL,0UL,0UL,0UL);
+#endif
     const int code=gdl_main(argc,argv);
     // Static destructors and library unloading are bounded too. On Windows the process is ended right after the
     // destructors: returning would stop the deadline thread first and then unload every library with nothing
@@ -3309,11 +3339,20 @@ int gdl_main(int argc,char **argv) {
                                  <<(at==n&&again.size()==size?"identical":"first difference at byte "+std::to_string(at))<<std::endl;
                     };
                     const auto capture_party=[&]{
+                        // Every player has their own camera online (runtime/splitscreen.h party_*): the split hooks run
+                        // on every PC from this checkpoint on, their host-side state travelling behind the machine state.
+                        gdl::splitscreen::party_begin();
                         auto bytes=machine.save_network_state();
                         // The host resumes from exactly what the guests load: loading resets every derived and cached
                         // field a save does not carry, on the host as on them.
                         machine.load_network_state(bytes);
                         verify_party(bytes,bytes.size());
+                        {
+                            const auto split=gdl::splitscreen::party_save();
+                            if(!gdl::splitscreen::party_load(split.data(),split.size()))throw std::runtime_error("split screen state did not round-trip");
+                            bytes.insert(bytes.end(),split.begin(),split.end());
+                            for(unsigned i=0;i<4;++i)bytes.push_back(uint8_t(uint32_t(split.size())>>(8*i)));
+                        }
                         const auto console=gdl::console::party_state();
                         gdl::console::set_party_state(console);   // also drops save requests still on their way
                         const uint32_t name=uint32_t(int32_t(gdl::console::code_name_pending()));
@@ -3332,8 +3371,15 @@ int gdl_main(int argc,char **argv) {
                         uint32_t name=0;
                         for(unsigned i=0;i<8;++i)console.saved_ra|=uint64_t(t[8+i])<<(8*i);
                         for(unsigned i=0;i<4;++i)name|=uint32_t(t[16+i])<<(8*i);
-                        machine.load_network_state(std::vector<uint8_t>(bytes.begin(),bytes.end()-std::ptrdiff_t(kPartyTrailer)));
-                        verify_party(bytes,bytes.size()-kPartyTrailer);
+                        // [machine state][split hooks][u32 split size]["GDLP" trailer]
+                        size_t end=bytes.size()-kPartyTrailer;
+                        if(end<4)throw std::runtime_error("the party's game state is from a different build");
+                        uint32_t split_size=0;for(unsigned i=0;i<4;++i)split_size|=uint32_t(bytes[end-4+i])<<(8*i);
+                        if(size_t(split_size)+4>end)throw std::runtime_error("the party's game state is from a different build");
+                        end-=4+size_t(split_size);
+                        machine.load_network_state(std::vector<uint8_t>(bytes.begin(),bytes.begin()+std::ptrdiff_t(end)));
+                        verify_party(bytes,end);
+                        if(!gdl::splitscreen::party_load(bytes.data()+end,split_size))throw std::runtime_error("the party's split screen state is from a different build");
                         gdl::console::set_party_state(console);
                         gdl::console::set_code_name_pending(int(int32_t(name)));
                         input->reset_network_clock();gdl::profile_play::reset_tracking();
@@ -3443,8 +3489,10 @@ int gdl_main(int argc,char **argv) {
                     // Split screen keeps part of its state in guest memory and takes it out at the game's next camera
                     // update: let the game reach it first (about a second at most), or this PC alone would rewrite
                     // the party's state afterwards.
+                    // A party's own split state travels with its checkpoint (splitscreen::party_save): only a local
+                    // split game (before the first party checkpoint) is switched off first.
                     static unsigned split_wait=0;
-                    if(__atomic_load_n(&gdl_splitscreen,__ATOMIC_RELAXED)&&split_wait<4000u) {
+                    if(__atomic_load_n(&gdl_splitscreen,__ATOMIC_RELAXED)&&!gdl::splitscreen::party()&&split_wait<4000u) {
                         if(!split_wait++){gdl::splitscreen::set_enabled(false);platform->request_split_off();}
                     } else {
                         split_wait=0;
@@ -3638,7 +3686,7 @@ pacing_slips+=uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(giv
                     // HD movies (runtime/movie_playback.h): which movie frame the game shows. Read only.
                     platform->set_movie_shown(gdl::read_movie_shown([&](uint32_t a){return guest_word(machine,a);},machine.ctx.cycles));
                     if(!attract_demo_active)hero_roster_poll(machine);   // hero panels / saved-hero cards (read only)
-                    gdl::achievements::tracker().set_player_mask(platform->multiplayer_active()?1u<<(platform->multiplayer_local_player()&3u):0xFu);
+                    gdl::achievements::tracker().set_player_mask(platform->multiplayer_active()?unsigned(platform->multiplayer_local_players()):0xFu);
                     if(play&&!attract_demo_active)gdl::achievements::tracker().poll([&](uint32_t a){return guest_word(machine,a);});   // read only
                     if(play&&!attract_demo_active)gdl::kill_sound_tracker().poll([&](uint32_t a){return guest_word(machine,a);});      // read only
                     hide_attract_extras(machine,g_hide_attract_extras.load(std::memory_order_relaxed)&&
@@ -3653,7 +3701,11 @@ pacing_slips+=uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(giv
                     if(play&&!attract_demo_active&&!prepare_castle)console_play_poll(machine,play_saves,platform.get());
                     // split screen is local only and ends with its game: an online party (also opened from the pause menu, which
                     // main never sees) or the attract demo after a game over switches it off
-                    if(gdl::splitscreen::enabled()&&(attract_demo_active||platform->multiplayer_active()||platform->multiplayer_launched()||platform->multiplayer_synchronizing())){
+                    if(gdl::splitscreen::party()&&!(platform->multiplayer_active()||platform->multiplayer_launched()||platform->multiplayer_synchronizing())){
+                        gdl::splitscreen::party_end();platform->request_split_off();   // the party is over: this PC alone again
+                        std::cout<<"Split screen off: party ended"<<std::endl;
+                    }
+                    if(gdl::splitscreen::enabled()&&!gdl::splitscreen::party()&&(attract_demo_active||platform->multiplayer_active()||platform->multiplayer_launched()||platform->multiplayer_synchronizing())){
                         gdl::splitscreen::set_enabled(false);platform->request_split_off();   // simulation thread: the UI thread applies it
                         std::cout<<"Split screen off: "<<(attract_demo_active?"attract demo":"online party")<<std::endl;
                     }

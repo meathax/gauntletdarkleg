@@ -91,6 +91,8 @@ public:
     bool start();
     // Host: remove a guest (sync timeout / lost connection) and tell the others.
     bool remove_member(const std::string& peer);
+    // Host: seats held by local guests (docs/multiplayer.md); a joining PC gets another one, or "Room is full".
+    void set_reserved_players(std::uint16_t mask);
 
     bool ready() const;
     bool hosting() const;

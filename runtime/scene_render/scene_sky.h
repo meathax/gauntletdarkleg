@@ -149,11 +149,14 @@ public:
         use_depth_ = (msaa_ == 1) && !std::getenv("GDL_SCENE_SKY_PANORAMA");
         void_tw_ = std::max(1u, (w_ + 63u) / 64u);
         void_th_ = std::max(1u, (h_ + 63u) / 64u);
+        mask_me_ = std::max(1u, (w_ + 127u) / 128u);
         half_ = quality_ > 1 && heap_ && !std::getenv("GDL_SCENE_SKY_CLOUD_FULL") && half_supported();
         if (const char* s = std::getenv("GDL_SCENE_SKY_CLOUD_STEPS")) steps_ = std::clamp(std::atoi(s), 2, 12);
         build_root();
         create_pipelines();
-        D3D12_RESOURCE_DESC d = buffer((kLutEntries + void_tw_ * void_th_) * 16);
+        // the table, the void tiles, then the open-void bit mask of the edge searches (sky_open_void in scene_sky_shaders.h):
+        // h_ rows of surface bits and h_ rows of open bits, mask_me_ float4 (128 pixels) per row
+        D3D12_RESOURCE_DESC d = buffer((kLutEntries + void_tw_ * void_th_ + 2u * mask_me_ * h_) * 16);
         d.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
         lut_ = create(d, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON, "sky table");
         for (Ctx& c : ctx_) {
@@ -172,7 +175,7 @@ public:
         rel(lut_); rel(query_);
         rel(cur0_); rel(cur1_); rel(hist0_[0]); rel(hist0_[1]); rel(hist1_[0]); rel(hist1_[1]);
         rel(pso_cmarch_); rel(pso_cres_); rel(root_march_); rel(root_resolve_);
-        rel(pso_bg_); rel(pso_air_); rel(pso_air_s_); rel(pso_measure_); rel(pso_void_scan_); rel(pso_void_dist_); rel(root_);
+        rel(pso_bg_); rel(pso_air_); rel(pso_air_s_); rel(pso_measure_); rel(pso_void_scan_); rel(pso_void_dist_); rel(pso_void_bits_); rel(pso_void_open_); rel(root_);
         rel(dev_);
     }
     SkyPass(const SkyPass&) = delete;
@@ -432,6 +435,13 @@ public:
             cmd->ResourceBarrier(1, &ub);
             cmd->SetComputeRoot32BitConstant(5, 1u, 0);
             cmd->Dispatch((void_tw_ + 7u) / 8u, (void_th_ + 7u) / 8u, 1);
+            // the open-void bits the edge searches of the surface pass read (one bit per pixel in place of nine depth reads per tap)
+            cmd->ResourceBarrier(1, &ub);
+            cmd->SetPipelineState(pso_void_bits_);
+            cmd->Dispatch((mask_me_ + 7u) / 8u, (h_ + 7u) / 8u, 1);
+            cmd->ResourceBarrier(1, &ub);
+            cmd->SetPipelineState(pso_void_open_);
+            cmd->Dispatch((mask_me_ + 7u) / 8u, (h_ + 7u) / 8u, 1);
         }
         transition(cmd, lut_, lut_state_, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         // half-resolution clouds: march (compute), temporal resolve (compute); the aerial pass upsamples the result
@@ -768,13 +778,13 @@ private:
     void create_pipelines() {
         // The entry points compile side by side (FXC is single-threaded; the two halves of the aerial pass take the longest, a few
         // seconds each on a cold cache). A failure is reported once every compile has finished.
-        static constexpr const char* kEntry[9][2] = {{"VSSky", "vs_5_0"}, {"PSSkyBackground", "ps_5_0"}, {"PSSkyAerialEmpty", "ps_5_0"},
+        static constexpr const char* kEntry[11][2] = {{"VSSky", "vs_5_0"}, {"PSSkyBackground", "ps_5_0"}, {"PSSkyAerialEmpty", "ps_5_0"},
             {"PSSkyAerialSurface", "ps_5_0"}, {"CSSkyMeasure", "cs_5_0"}, {"CSSkyVoidScan", "cs_5_0"}, {"CSSkyVoidDist", "cs_5_0"},
-            {"CSCloudMarch", "cs_5_0"}, {"CSCloudResolve", "cs_5_0"}};
-        const int n = half_ ? 9 : 7;
-        std::future<ID3DBlob*> jobs[9];
+            {"CSSkyVoidBits", "cs_5_0"}, {"CSSkyVoidOpen", "cs_5_0"}, {"CSCloudMarch", "cs_5_0"}, {"CSCloudResolve", "cs_5_0"}};
+        const int n = half_ ? 11 : 9;
+        std::future<ID3DBlob*> jobs[11];
         for (int k = 0; k < n; ++k) jobs[k] = std::async(std::launch::async, [this, k] { return compile(kEntry[k][0], kEntry[k][1]); });
-        ID3DBlob* blob[9] = {};
+        ID3DBlob* blob[11] = {};
         std::exception_ptr failed;
         for (int k = 0; k < n; ++k) {
             try { blob[k] = jobs[k].get(); } catch (...) { if (!failed) failed = std::current_exception(); }
@@ -797,8 +807,13 @@ private:
         cd.CS = {vdist->GetBufferPointer(), vdist->GetBufferSize()};
         check(gdl::pso::create_compute(dev_, &cd, GDL_PSO_SITE, reinterpret_cast<void**>(&pso_void_dist_)), "sky void dist pipeline");
         vscan->Release(); vdist->Release();
+        cd.CS = {blob[7]->GetBufferPointer(), blob[7]->GetBufferSize()};
+        check(gdl::pso::create_compute(dev_, &cd, GDL_PSO_SITE, reinterpret_cast<void**>(&pso_void_bits_)), "sky void bits pipeline");
+        cd.CS = {blob[8]->GetBufferPointer(), blob[8]->GetBufferSize()};
+        check(gdl::pso::create_compute(dev_, &cd, GDL_PSO_SITE, reinterpret_cast<void**>(&pso_void_open_)), "sky void open pipeline");
+        blob[7]->Release(); blob[8]->Release();
         if (half_) {
-            ID3DBlob *cm = blob[7], *cr = blob[8];
+            ID3DBlob *cm = blob[9], *cr = blob[10];
             cd.pRootSignature = root_march_;
             cd.CS = {cm->GetBufferPointer(), cm->GetBufferSize()};
             check(gdl::pso::create_compute(dev_, &cd, GDL_PSO_SITE, reinterpret_cast<void**>(&pso_cmarch_)), "sky cloud march pipeline");
@@ -849,6 +864,8 @@ private:
     ID3D12RootSignature* root_ = nullptr;
     ID3D12PipelineState *pso_bg_ = nullptr, *pso_air_ = nullptr, *pso_air_s_ = nullptr, *pso_measure_ = nullptr;   // pso_air_: empty pixels, pso_air_s_: surfaces
     ID3D12PipelineState *pso_void_scan_ = nullptr, *pso_void_dist_ = nullptr;
+    ID3D12PipelineState *pso_void_bits_ = nullptr, *pso_void_open_ = nullptr;   // open-void bit mask (sky_open_void)
+    uint32_t mask_me_ = 1;                                                      // its float4 elements per row
     bool use_depth_ = false;
     uint32_t void_tw_ = 1, void_th_ = 1;
     // half-resolution clouds

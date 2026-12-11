@@ -3,6 +3,7 @@
 #include "network_session.h"
 
 #include <cstdint>
+#include <array>
 #include <deque>
 #include <memory>
 #include <optional>
@@ -65,6 +66,18 @@ public:
     // last pads (last_filled() names them). Used after a grace period, so one bad link
     // does not freeze the party.
     std::optional<TickInputs> advance(std::uint64_t tick,const PadState& local_pad,bool fill=false);
+    // Every seat this PC plays: pads indexed by player slot (local_players()).
+    std::optional<TickInputs> advance(std::uint64_t tick,const std::array<PadState,kPlayers>& local_pads,bool fill=false);
+    // Local guests (docs/multiplayer.md): extra seats a PC plays besides its own.
+    //   host: add_seat(peer, player) seats `player` for that PC (this PC: its own peer id) from the next tick;
+    //         remove_seat(player) frees one again. Both false if it does not apply.
+    //   guest: set_local_extra(mask) the extra seats the host's seat list gives this PC.
+    bool add_seat(const std::string& peer,unsigned player);
+    bool remove_seat(unsigned player);
+    void set_local_extra(std::uint16_t mask);
+    std::uint16_t local_players() const noexcept {return session_?session_->local_players():0;}
+    // every seat a peer plays (its own slot and its guests'); 0 unknown
+    std::uint16_t seats_of(const std::string& peer) const;
     std::uint16_t last_filled() const noexcept {return last_filled_;}
     // Client: every tick below this has arrived from the host without a gap.
     std::uint64_t available_until() const {return session_&&!host()?session_->available_until():0;}
@@ -80,12 +93,13 @@ private:
     bool begin(SessionRole role,const std::vector<MultiplayerPeer>& peers,unsigned local_player,
                std::uint64_t input_delay_ticks,std::string* error);
     bool fail(const std::string& error);
-    bool record_local(std::uint64_t tick,const PadState& pad);
+    bool record_local(std::uint64_t tick,const std::array<PadState,kPlayers>& pads);
     std::unique_ptr<NetworkSession> session_;
     std::unordered_map<std::string,unsigned> player_by_peer_;
+    std::unordered_map<std::string,std::uint16_t> extra_by_peer_;   // host: local guests' seats by PC
     std::string host_peer_;
     std::uint64_t next_tick_=0;
-    std::optional<PlayerInputFrame> last_local_;
+    std::optional<std::uint64_t> last_local_;   // tick of the last local submission
     std::uint16_t last_filled_=0;
     // Loss recovery: every packet the session sends reliably is repeated in an unreliable
     // batch with the ones before it (kRedundantFrames), so a lost datagram costs one frame

@@ -1392,8 +1392,7 @@ private:
     // Built-in post stage: clear, then scale the image into the aspect rectangle.
     void builtin_post(const PresentOptions& options,const GpuImage& image,const RenderTarget& target,unsigned slot_index,bool hud_free=false) {
         const float black[4]={0,0,0,1};
-        list_->ClearRenderTargetView(target.rtv,black,0,nullptr);
-        if(!image.color||!image.width||!image.height)return;
+        if(!image.color||!image.width||!image.height){list_->ClearRenderTargetView(target.rtv,black,0,nullptr);return;}
         const uint32_t bw=base_width_?base_width_:image.width,bh=base_height_?base_height_:image.height;
         // widescreen with the HUD in its 4:3 layout: the wide 3D picture fills its aspect rectangle (integer
         // scaling is for the arcade grid, which here is the 4:3 layer's business, see below). The geometry is
@@ -1412,6 +1411,12 @@ private:
         hud_layout::LayerInput lin;lin.layer_w=image.layer_width;lin.layer_h=image.layer_height;lin.layer_aspect=hud_4_3?image.layer_aspect:0.0f;
         lin.image_aspect=image.aspect;lin.integer=image.layer_integer;
         const hud_layout::Rect lrect=image.layer&&image.layer_width&&image.layer_height?hud_layout::layer_rect(pic,lin):pic;
+        // Black beside the picture (bars). Where the picture's rectangle holds every pixel centre of the target and nothing is
+        // cut off it (no 2D-screen columns), the blit below writes every pixel (one opaque triangle over the viewport, no
+        // blending, full scissor, alpha 1 as the clear), so the clear's result would never be read: it is left out (a full
+        // 4K clear per frame, perf pass 2026-12-11).
+        const bool covered=!bars&&x<=0.0f&&y<=0.0f&&x+w>=float(target.width)&&y+h>=float(target.height);
+        if(!covered)list_->ClearRenderTargetView(target.rtv,black,0,nullptr);
         device_->CreateShaderResourceView(image.color,nullptr,srv_cpu(srv_source_base+slot_index));
         Constants c{};
         c.sizes[0]=float(image.width);c.sizes[1]=float(image.height);c.sizes[2]=w;c.sizes[3]=h;

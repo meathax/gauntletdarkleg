@@ -566,13 +566,18 @@ struct Platform::Impl {
     std::vector<party_toasts::Toast> multiplayer_toasts;
     // Options opened over the lobby (F1 / L3+R3): the lobby waits here and comes back when the menu closes.
     std::shared_ptr<HostScreen> parked_lobby;
-    // A party seats one player per PC: a second controller pressing Start is told so, at most every 5 s.
-    uint64_t extra_pad_notice_ms=0;
-    void extra_pad_notice() {
+    // Local guests (docs/multiplayer.md): this PC's controller 2..4 pressing Start in a party asks the host for a seat.
+    // The game then splits this PC's picture between its players (split_signal.h g_view_mask) with the split HUD.
+    // Repeated presses while the answer is on its way send nothing new (at most one request a second).
+    std::array<uint64_t,4> guest_request_ms{};
+    void join_as_guest(int controller) {
+        if(controller<=0||controller>3||!multiplayer)return;
         const auto now=SDL_GetTicks();
-        if(extra_pad_notice_ms&&now-extra_pad_notice_ms<5000)return;
-        extra_pad_notice_ms=std::max<uint64_t>(1,now);
-        party_toasts::Toast toast;toast.kind=party_toasts::Kind::Info;toast.text="One player per PC in a party - controller 1 plays";
+        if(guest_request_ms[size_t(controller)]&&now-guest_request_ms[size_t(controller)]<1000)return;
+        guest_request_ms[size_t(controller)]=std::max<uint64_t>(1,now);
+        if(!multiplayer->request_guest_seat(unsigned(controller)))return;
+        party_toasts::Toast toast;toast.kind=party_toasts::Kind::Info;
+        toast.text="Controller "+std::to_string(controller+1)+" is joining the party - press Start again in the game to play";
         party_toasts::push(multiplayer_toasts,std::move(toast),now);
     }
 
@@ -636,12 +641,12 @@ struct Platform::Impl {
         for(int p=0;p<4;++p) {
             auto &s=seats[size_t(p)];
             // Online only this PC's own seat gets a hint (the others buy on their own PCs).
-            s.in_level=((level>>p)&1u)&&(!online||p==int(multiplayer->local_player()));
+            s.in_level=((level>>p)&1u)&&(!online||controller_of_seat(unsigned(p))>=0);
             s.health=player_health[size_t(p)].load(std::memory_order_relaxed);
             s.gold=player_gold[size_t(p)].load(std::memory_order_relaxed);
-            s.device=hint_device(online?0:p);   // online this PC plays with player 1's controls
+            s.device=hint_device(online?std::max(0,controller_of_seat(unsigned(p))):p);   // online: the controller playing that seat
             s.card=((cards>>p)&1u)!=0;
-            s.binding=hint_binding(online?0:p,s.device);
+            s.binding=hint_binding(online?std::max(0,controller_of_seat(unsigned(p))):p,s.device);
             if(s.binding.empty()&&s.device!=health_hint::Device::None&&s.device!=health_hint::Device::KeyboardP1&&s.device!=health_hint::Device::KeyboardP2) {
                 // a controller with no Buy health button: the player's key, if one is bound
                 const size_t c=online?0u:cfg_route[size_t(p)];
@@ -731,6 +736,9 @@ struct Platform::Impl {
                 else SDL_RumbleGamepad(d->pad,0,0,0);
                 std::cout<<"Rumble test: player "<<player+1<<" at "<<std::lround(strength*100.0f)<<"% on "<<d->name<<std::endl;
             }else throw std::runtime_error("No controller is assigned to this player.");
+        }else if(action=="stock_view") {
+            // F9 from a virtual-pad script ("MS host stock_view 0"), so headless runs can test the stock arcade view.
+            if(!settings_only&&!party_view)toggle_stock_view();
         }else throw std::runtime_error("unknown action "+action);
     }
     uint64_t operator_pulse_until=0; // SDL ticks: the operator test switch is held until then
@@ -741,15 +749,15 @@ struct Platform::Impl {
     void play_turbo_cues() {
         const uint64_t now=SDL_GetTicks();
         const bool online=multiplayer&&multiplayer->active();
-        const unsigned local_seat=online?(multiplayer->local_player()&3u):0u;
         for(unsigned p=0;p<4;++p) {
+            const int ctl=controller_of_seat(p);   // online: this PC's controller for seat p (-1: another PC's seat)
             if(turbo_second_thump[p]&&now>=turbo_second_thump[p]){
                 turbo_second_thump[p]=0;
-                if(!online||p==local_seat)rumble_requests[p].store((230u<<24)|(140u<<16)|140u,std::memory_order_release);
+                if(ctl>=0)rumble_requests[p].store((230u<<24)|(140u<<16)|140u,std::memory_order_release);
             }
             const int tier=turbo_requests[p].exchange(0,std::memory_order_acq_rel);
-            if(online&&p!=local_seat)continue;
-            const unsigned cfg_slot=online?0u:cfg_route[p];
+            if(ctl<0)continue;
+            const unsigned cfg_slot=online?cfg_route[unsigned(ctl)]:cfg_route[p];
             if(tier<1||tier>3||!settings.turbo_cues[cfg_slot])continue;
             ui_sounds.play(UiSound(int(UiSound::Turbo1)+tier-1),settings.volume);
             // a tick per tier (stronger each), at full a first thump now and a heavier one 170 ms later
@@ -760,15 +768,15 @@ struct Platform::Impl {
     }
     void play_rumble() {
         const bool online=multiplayer&&multiplayer->active();
-        const unsigned local_seat=online?(multiplayer->local_player()&3u):0u;
         rumble_kinds.store((settings.rumble_hits?uint32_t(Platform::RumbleHit):0u)|(settings.rumble_combat?uint32_t(Platform::RumbleCombat):0u)|
                            (settings.rumble_pickups?uint32_t(Platform::RumblePickup):0u)|(settings.rumble_progress?uint32_t(Platform::RumbleProgress):0u),std::memory_order_relaxed);
         for(unsigned p=0;p<4;++p) {
             const uint32_t r=rumble_requests[p].exchange(0,std::memory_order_acq_rel);
-            if(online&&p!=local_seat)continue;
-            const unsigned cfg_slot=online?0u:cfg_route[p];
+            const int ctl=controller_of_seat(p);
+            if(ctl<0)continue;
+            const unsigned cfg_slot=online?cfg_route[unsigned(ctl)]:cfg_route[p];
             if(!r||!settings.rumble[cfg_slot])continue;
-            auto *d=device(assigned[online?0u:p]);
+            auto *d=device(assigned[online?unsigned(ctl):p]);
             if(!d||!d->pad)continue;
             const float k=std::clamp(settings.rumble_strength,0.0f,1.0f);
             const Uint16 low=Uint16(float((r>>24)&255u)/255.0f*k*65535.0f),high=Uint16(float((r>>16)&255u)/255.0f*k*65535.0f);
@@ -784,14 +792,30 @@ struct Platform::Impl {
     }
     // Start pauses for a player in the game. A player who is not joins instead (docs/save_game.md): that press goes
     // to the game, where the host asks for the player's name first.
+    // Online (docs/multiplayer.md): local controller c plays seat online_seat(c): controller 0 this PC's own seat,
+    // 1..3 the local guests' seats the host gave them (-1: none yet). Offline the controller is the seat.
+    int online_seat(int controller) const {
+        if(!(multiplayer&&multiplayer->active()))return controller;
+        return controller<=0?int(multiplayer->local_player()):multiplayer->controller_seat(unsigned(controller));
+    }
+    // The local controller that plays a seat online (-1: another PC's); offline the seat itself.
+    int controller_of_seat(unsigned seat) const {
+        if(!(multiplayer&&multiplayer->active()))return int(seat);
+        for(int c=0;c<4;++c)if(online_seat(c)==int(seat))return c;
+        return -1;
+    }
     bool start_pauses(int player) const {
         const uint32_t status=game_status.load(std::memory_order_relaxed);
         if(!(status&Platform::StatusValid)||!(status&Platform::StatusGameRunning))return true;
-        const int p=multiplayer&&multiplayer->active()?int(multiplayer->local_player()):player;   // online: this PC's seat
+        const int p=online_seat(player);   // online: the seat this controller plays
+        if(p<0)return false;
         return ((status>>(4+(p&3)))&1u)!=0;
     }
     void open_pause(int player) {
-        const int seat=(multiplayer&&multiplayer->active()?int(multiplayer->local_player()):player)&3;
+        const int guest_seat=online_seat(player);
+        const int seat=(guest_seat<0?online_seat(0):guest_seat)&3;
+        // a local guest's own pause: Drop Out gives up their seat only (the PC stays in the party)
+        front.set_guest_controller(multiplayer&&multiplayer->active()&&player>0&&guest_seat>=0?player:0);
         const uint32_t status=game_status.load(std::memory_order_relaxed);
         const int price=health_price.load(std::memory_order_relaxed),gold=player_gold[size_t(seat)].load(std::memory_order_relaxed);
         front.set_health_detail(price<0?"":price==0?"P"+std::to_string(seat+1)+" - free":
@@ -807,6 +831,9 @@ struct Platform::Impl {
         switch(action) {
         case FrontEndAction::None:break;
         case FrontEndAction::Options:std::cout<<"Front end: options"<<std::endl;open_menu();break;
+        case FrontEndAction::DropOut:   // a local guest gives up their seat of the party (the host frees it at once)
+            if(multiplayer&&front.guest_controller()>0){std::cout<<"Front end: controller "<<front.guest_controller()+1<<" drops out of the party"<<std::endl;multiplayer->drop_guest_seat(unsigned(front.guest_controller()));}
+            break;
         case FrontEndAction::CoopOptions:std::cout<<"Front end: local co-op options"<<std::endl;open_menu(true);break;
         case FrontEndAction::Multiplayer:
             // From the title the controller that chose it plays this PC's seat (only pad slot 0 is sent to a party).
@@ -1441,6 +1468,7 @@ struct Platform::Impl {
         if(!renderer)throw std::runtime_error(SDL_GetError());
         if(!SDL_SetRenderVSync(renderer,settings.vsync?1:0))
             std::fprintf(stderr,"SDL vsync setting unavailable (%s); continuing\n",SDL_GetError());
+        query_sdl_vsync();
     }
     // The presenter failed (device removed, swap chain lost): continue with the
     // SDL renderer. Software frames keep arriving through present_frame.
@@ -1572,6 +1600,7 @@ struct Platform::Impl {
             if(renderer&&(display_state_dirty||next.vsync!=previous.vsync)) {
                 if(!SDL_SetRenderVSync(renderer,next.vsync?1:0))
                     std::fprintf(stderr,"SDL vsync setting unavailable (%s); continuing\n",SDL_GetError());
+                query_sdl_vsync();
             }
 #ifdef _WIN32
             // stages first: a frame-generation change must be known to the device provider before the presenter
@@ -1584,7 +1613,7 @@ struct Platform::Impl {
             const std::string reason=error.what();
             try {
                 if(video_changed)apply_window(previous);
-                if(renderer)SDL_SetRenderVSync(renderer,previous.vsync?1:0);
+                if(renderer){SDL_SetRenderVSync(renderer,previous.vsync?1:0);query_sdl_vsync();}
 #ifdef _WIN32
                 if(presenter)apply_presentation_stages(previous);
 #endif
@@ -1764,7 +1793,7 @@ struct Platform::Impl {
         for(unsigned p=0;p<4;++p) {
             auto &s=raw_input[p];s={};
             auto *d=device(assigned[p]);SDL_Gamepad *pad=d?d->pad:nullptr;s.connected=pad!=nullptr;
-            const unsigned guest_player=multiplayer&&multiplayer->active()&&p==0?multiplayer->local_player():p;
+            const unsigned guest_player=unsigned(std::max(0,online_seat(int(p))))&3u;   // online: the seat this controller plays
             const unsigned c=cfg_route[p];   // whose controls: a player who changed slot keeps their own
             const bool route=remap&&(status&Platform::StatusValid)&&((status>>guest_player)&1u);
             const bool south=pad&&SDL_GetGamepadButton(pad,SDL_GAMEPAD_BUTTON_SOUTH);
@@ -1827,13 +1856,43 @@ struct Platform::Impl {
         if((!focused&&!input_without_focus)||release_latch||(menu&&menu->is_open())||front.active()||screen)for(auto &s:input){const bool connected=s.connected;s={};s.connected=connected;}
     }
     unsigned presentation_cap() const {
-        // Menu navigation stays responsive even with a very low gameplay cap.
-        if((menu&&menu->is_open())||front.active())return 60u;
         // Headless (SDL offscreen driver: nothing is ever seen): an uncapped software clear+present here spun a whole core
         // (SDL_FillSurfaceRect ~5000/s), slowing the simulation in every headless measurement (benchmark 2026-12-05).
         static const bool unseen=[]{const char* d=SDL_GetCurrentVideoDriver();return d&&std::string_view(d)=="offscreen";}();
-        const unsigned cap=gdl::game_rate::present_cap(settings.game_rate,settings.render_cap);
-        return unseen&&(cap==0||cap>60u)?60u:cap;
+        // Menu navigation stays responsive even with a very low gameplay cap.
+        const bool menu_shown=(menu&&menu->is_open())||front.active();
+        const unsigned cap=menu_shown?60u:gdl::game_rate::present_cap(settings.game_rate,settings.render_cap);
+        if(unseen)return cap==0||cap>60u?60u:cap;
+        return sdl_vsync_paces(cap)?0u:cap;
+    }
+    // SDL renderer (Linux, and Windows after a presenter failure) with working VSync: a software cap at or above
+    // the display rate only beats against the blocking present. A 60 cap on a 60.05 Hz display skipped one refresh
+    // every ~20 s and a 59.95 Hz one drifted the hand-over phase through each refresh (a doubled, then a dropped
+    // frame); every new game frame now goes out at the next refresh. Caps below the refresh rate keep the clock.
+    bool sdl_vsync_paces(unsigned cap) const {
+        if(presenter||!renderer||!settings.vsync||!sdl_vsync_on||sdl_vsync_unreliable)return false;
+        float hz=0.f;
+        if(const SDL_DisplayMode *mode=SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(window)))hz=mode->refresh_rate;
+        if(!(hz>1.f))hz=60.f;   // unknown refresh (some Wayland compositors): VSync still blocks at the real rate
+        return cap==0||float(cap)>=hz-1.5f;
+    }
+    // VSync that never blocks (some drivers accept the interval and ignore it, a minimised Wayland window...) must
+    // not spin the main thread: 30 presents in a row under 2 ms each put the software cap back for this session.
+    bool sdl_vsync_on=false,sdl_vsync_unreliable=false;
+    unsigned sdl_fast_presents=0;
+    void query_sdl_vsync() {
+        int interval=0;
+        sdl_vsync_on=renderer&&SDL_GetRenderVSync(renderer,&interval)&&interval!=0;
+        sdl_fast_presents=0;
+    }
+    void note_sdl_present(std::chrono::steady_clock::duration took) {
+        if(!sdl_vsync_on||sdl_vsync_unreliable)return;
+        if(took<std::chrono::milliseconds(2)) {
+            if(++sdl_fast_presents>=30) {
+                sdl_vsync_unreliable=true;
+                std::fprintf(stderr,"SDL VSync does not block on this display; presentation uses the frame-rate cap instead\n");
+            }
+        }else sdl_fast_presents=0;
     }
     // Presenter mode: how often the main thread hands a frame over / ticks the
     // UI. The presenter thread applies vsync and the render cap itself.
@@ -1860,7 +1919,24 @@ struct Platform::Impl {
         draw_multiplayer_toasts();
         draw_quality_plaque();
     }
+    // Online every player has their own camera (runtime/splitscreen.h party_*, docs/multiplayer.md): while a party runs
+    // the scene renderer draws this PC's own seats (split_signal.h g_view_mask), whatever the renderer settings say.
+    bool party_view=false;
+    void sync_party_view() {
+        const auto *m=shared_multiplayer();
+        const bool party=m&&(m->active()||m->launched()||m->synchronizing());
+        gdl::scene_render::split::g_view_mask.store(party?m->local_player_mask()&0xFu:0u,std::memory_order_relaxed);
+        if(party==party_view)return;
+        party_view=party;
+        if(party) {
+            split_off_request.store(false);
+            if(split_mode.exchange(true))return;
+            if(stock_view){toggle_stock_view();return;}   // back to the player's settings (re-applied with the scene renderer)
+            if(presenter)apply_presentation_stages(settings);
+        } else if(split_mode.exchange(false)&&presenter)apply_presentation_stages(settings);
+    }
     bool draw_ui(bool sdl_renderer) {
+        sync_party_view();
         if(split_off_request.exchange(false)&&split_mode.exchange(false)&&presenter)apply_presentation_stages(settings);
         ImGui::SetCurrentContext(imgui);
         bool drawn=false;
@@ -1999,7 +2075,9 @@ struct Platform::Impl {
         }
         if(draw_ui(true))ImGui_ImplSDLRenderer3_RenderDrawData(ImGui::GetDrawData(),renderer);
         if(!capture_path.empty())save_capture();
+        const auto present_start=std::chrono::steady_clock::now();
         check(SDL_RenderPresent(renderer),"frame present");
+        note_sdl_present(std::chrono::steady_clock::now()-present_start);
         ++presentation_stats.presentations;
     }
 };
@@ -2281,8 +2359,8 @@ bool Platform::pump() {
             SDL_SetWindowTitle(impl->window,impl->focused?"Gauntlet Dark Legacy":"Gauntlet Dark Legacy - click this window to play (controls are off while it is not focused)");
         // [stock view] F9: the player's settings <-> the stock arcade picture (toggle_stock_view).
         if(event.type==SDL_EVENT_KEY_DOWN&&!event.key.repeat&&event.key.scancode==SDL_SCANCODE_F9&&!impl->settings_only&&
-           !impl->menu->capturing()&&!impl->menu->is_open()&&!impl->screen&&!Impl::split_mode.load()) {
-            impl->toggle_stock_view();
+           !impl->menu->capturing()&&!impl->menu->is_open()&&!impl->screen&&!Impl::split_mode.load()&&!impl->party_view) {
+            impl->toggle_stock_view();   // not in a party: each player's own camera needs the scene renderer
             continue;
         }
         // Options from the lobby, as from everywhere else: the lobby steps aside (the room is kept) and returns after.
@@ -2314,8 +2392,9 @@ bool Platform::pump() {
             if(wake<0)continue;
         }
         if(event.type==SDL_EVENT_GAMEPAD_BUTTON_DOWN&&event.gbutton.button==SDL_GAMEPAD_BUTTON_START&&impl->multiplayer&&impl->multiplayer->active()&&
-           !impl->menu->is_open()&&!impl->front.active()&&impl->player_of(event.gbutton.which)>0) {
-            impl->extra_pad_notice();continue;   // not a pause for the local seat, and there is no seat to join
+           !impl->menu->is_open()&&!impl->front.active()&&impl->player_of(event.gbutton.which)>0&&
+           impl->multiplayer->controller_seat(unsigned(impl->player_of(event.gbutton.which)))<0) {
+            impl->join_as_guest(impl->player_of(event.gbutton.which));continue;   // a local guest takes a seat of the party
         }
         const bool key_down=event.type==SDL_EVENT_KEY_DOWN&&!event.key.repeat;
         const bool f1=key_down&&event.key.scancode==SDL_SCANCODE_F1,escape=key_down&&event.key.scancode==SDL_SCANCODE_ESCAPE;
@@ -2379,6 +2458,27 @@ bool Platform::pump() {
                 } else if(!host&&SDL_GetTicks()-since>=8000) {
                     std::cout<<"Party test: join got no answer ("<<state.status<<"), trying again"<<std::endl;stage=0;
                 }
+            }
+        }
+        // Local guests (docs/multiplayer.md): GDL_PARTY_TEST_GUESTS=N seats controllers 2..N+1 of this PC
+        // GDL_PARTY_TEST_GUEST_AT seconds (default 6) after its game runs; GDL_PARTY_TEST_GUEST_DROP=S drops the last
+        // one again S seconds after that.
+        static const unsigned guests=[]{const char *g=std::getenv("GDL_PARTY_TEST_GUESTS");return g?std::min(3u,unsigned(std::atoi(g))):0u;}();
+        static Uint64 active_since=0;static unsigned guest_stage=0;
+        if(spec&&*spec&&guests&&impl->multiplayer) {
+            auto &m=*impl->multiplayer;
+            if(!m.active()||m.synchronizing())active_since=0;
+            else if(!active_since)active_since=SDL_GetTicks();
+            const auto env_s=[](const char *n,int d){const char *v=std::getenv(n);return Uint64(1000)*Uint64(v?std::atoi(v):d);};
+            if(active_since&&guest_stage==0&&SDL_GetTicks()-active_since>=env_s("GDL_PARTY_TEST_GUEST_AT",6)) {
+                for(unsigned c=1;c<=guests;++c)std::cout<<"Party test: controller "<<c+1<<" asks for a seat - "<<(m.request_guest_seat(c)?"sent":"refused")<<std::endl;
+                guest_stage=1;
+            } else if(guest_stage==1&&m.controller_seat(guests)>=0) {
+                std::cout<<"Party test: local players 0x"<<std::hex<<m.local_player_mask()<<std::dec<<std::endl;guest_stage=2;active_since=SDL_GetTicks();
+            } else if(guest_stage==2&&std::getenv("GDL_PARTY_TEST_GUEST_DROP")&&SDL_GetTicks()-active_since>=env_s("GDL_PARTY_TEST_GUEST_DROP",0)) {
+                std::cout<<"Party test: controller "<<guests+1<<" drops out - "<<(m.drop_guest_seat(guests)?"sent":"refused")<<std::endl;guest_stage=3;
+            } else if(guest_stage==3&&m.controller_seat(guests)<0) {
+                std::cout<<"Party test: local players 0x"<<std::hex<<m.local_player_mask()<<std::dec<<" after the drop"<<std::endl;guest_stage=4;
             }
         }
     }
@@ -2533,6 +2633,9 @@ void Platform::audio_feeder_main() {
 #ifdef _WIN32
     // Keep audio feeding above normal/background texture & shader workers so transitions never starve playback.
     SetThreadPriority(GetCurrentThread(),THREAD_PRIORITY_HIGHEST);
+#else
+    // Linux/macOS: SDL asks rtkit (or setpriority where allowed) for a raised priority; refused quietly elsewhere.
+    SDL_SetCurrentThreadPriority(SDL_THREAD_PRIORITY_HIGH);
 #endif
 #if defined(__SSE__)||defined(_M_X64)
     // Flush denormals to zero on THIS thread only: idle reverb/filter tails otherwise run on the slow denormal path. This thread
@@ -2915,6 +3018,7 @@ void Platform::multiplayer_checkpoint_work(const std::function<std::vector<uint8
 bool Platform::multiplayer_active()const{const auto *m=impl->shared_multiplayer();return m&&m->active();}
 bool Platform::multiplayer_launched()const{const auto *m=impl->shared_multiplayer();return m&&m->launched();}
 unsigned Platform::multiplayer_local_player()const{const auto *m=impl->shared_multiplayer();return m?m->local_player():0;}
+std::uint16_t Platform::multiplayer_local_players()const{const auto *m=impl->shared_multiplayer();return m?m->local_player_mask():0;}
 bool Platform::take_multiplayer_launch() {
     if(!impl->multiplayer)return false;
     const bool requested=impl->multiplayer->take_launch_request();
@@ -2922,10 +3026,10 @@ bool Platform::take_multiplayer_launch() {
     return requested;
 }
 std::optional<std::array<PadState,4>> Platform::multiplayer_inputs(
-    std::uint64_t tick,const PadState& local_pad,std::uint16_t *active_players) {
+    std::uint64_t tick,const std::array<PadState,4>& local_pads,std::uint16_t *active_players) {
     auto *m=impl->shared_multiplayer();
     if(!m||!m->active())return std::array<PadState,4>{};
-    const auto inputs=m->advance(tick,local_pad);
+    const auto inputs=m->advance(tick,local_pads);
     if(!inputs)return std::nullopt;
     if(active_players)*active_players=inputs->active_players;
     return inputs->pads;

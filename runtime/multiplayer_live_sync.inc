@@ -143,6 +143,7 @@
         const auto roster=roster_entries();
         const bool member=std::any_of(roster.begin(),roster.end(),[&](const RosterEntry& m){return m.id==peer&&!m.local;});
         if(!member)return;
+        if(packet.kind==SyncMessage::Seat||packet.kind==SyncMessage::Seats){guest_seat_packet(peer,packet);return;}
         if(packet.kind==SyncMessage::Request) {
             if(!packet.payload.empty()&&packet.payload.size()<=1024)member_heroes[peer]=packet.payload;
             if(hosting_unlocked()&&launched_&&!syncing) {

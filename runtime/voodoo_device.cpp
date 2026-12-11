@@ -17,6 +17,7 @@ namespace voodoo { class save_proxy; }
 #include "voodoo_regs.h"
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
@@ -307,6 +308,9 @@ struct VoodooDevice::Impl {
     std::array<uint8_t,64> green{};
     uint8_t dac_result=0;
     bool clut_dirty=true;
+    // RGB565 -> RGBA scanout colour for every pixel value, derived from red/green/blue (rebuilt when the
+    // CLUT is recomputed): one lookup per pixel instead of three (Linux profile 2026-12-11).
+    std::vector<uint32_t> scanout_lut;bool scanout_lut_dirty=true;
     int32_t last_partial_scanline=0;
     Frame scanout;
     VoodooDump* const dump=voodoo_dump();
@@ -351,10 +355,14 @@ struct VoodooDevice::Impl {
     const uint64_t statistics_zero_after=[]{const char* v=std::getenv("GDL_VOODOO_STATS_ZERO_AFTER");return v?std::strtoull(v,nullptr,0):0ull;}();
     uint64_t stats_reads_seen=0;
     const char* const progress_file=std::getenv("GDL_VOODOO_PROGRESS_FILE");
+    // Diagnostic (GDL_FRAME_TIME_LOG=path): host steady-clock nanoseconds at every scanout, one line each,
+    // for frame-time percentiles and hitch hunting (read once at start; no cost when unset).
+    std::FILE* const frame_time_log=[]{const char* v=std::getenv("GDL_FRAME_TIME_LOG");return v&&*v?std::fopen(v,"w"):nullptr;}();
     // GDL_VOODOO_STATS_VALUE: the value returned for the masked registers (default 0).
     const uint32_t statistics_forced_value=[]{const char* v=std::getenv("GDL_VOODOO_STATS_VALUE");return v?uint32_t(std::strtoul(v,nullptr,0)):0u;}();
     uint64_t lfb_read_count=0,lfb_read_hash=1469598103934665603ull,stats_read_hash=1469598103934665603ull;
     ~Impl() {
+        if(frame_time_log)std::fclose(frame_time_log);
 #ifdef _WIN32
         Impl* self=this;
         if(live_owner.compare_exchange_strong(self,nullptr))pending_frame_drain.store(nullptr);
@@ -483,7 +491,7 @@ struct VoodooDevice::Impl {
         };
         for(uint32_t c=0;c<32;++c){uint32_t expanded=(c<<3)|(c>>2);red[c]=interpolate(expanded,16);blue[c]=interpolate(expanded,0);}
         for(uint32_t c=0;c<64;++c)green[c]=interpolate((c<<2)|(c>>4),8);
-        clut_dirty=false;
+        clut_dirty=false;scanout_lut_dirty=true;
     }
     void update_partial(int32_t line) {
         if(!timing_configured||!callbacks.frame||line<last_partial_scanline)return;
@@ -509,19 +517,31 @@ struct VoodooDevice::Impl {
         if(live){last_partial_scanline=line+1;return;}
         const auto layout=pixels.device_layout();
         const auto framebuffer=pixels.framebuffer_storage();
+        if(scanout_lut_dirty&&first<=last) {
+            scanout_lut.resize(65536);
+            for(uint32_t pixel=0;pixel<65536;++pixel)
+                scanout_lut[pixel]=uint32_t(red[pixel>>11])|(uint32_t(green[(pixel>>5)&63])<<8)|(uint32_t(blue[pixel&31])<<16)|0xff000000u;
+            scanout_lut_dirty=false;
+        }
+        const uint32_t* const lut=scanout_lut.data();
         for(int32_t y=first;y<=last;++y) {
             const size_t row=size_t(y-int32_t(yoffs))*scanout.width;
             if(blank) {std::fill_n(scanout.rgba.data()+row,scanout.width,0xff000000u);continue;}
             const uint64_t address=uint64_t(layout.color_offsets[layout.front_buffer])+uint64_t(y-int32_t(yoffs))*layout.rowpixels*2;
             if(address+uint64_t(scanout.width)*2>framebuffer.size())fail("scanout leaves framebuffer memory");
-            for(uint32_t x=0;x<scanout.width;++x) {
-                const uint16_t pixel=uint16_t(framebuffer[address+x*2])|(uint16_t(framebuffer[address+x*2+1])<<8);
-                scanout.rgba[row+x]=uint32_t(red[pixel>>11])|(uint32_t(green[(pixel>>5)&63])<<8)|(uint32_t(blue[pixel&31])<<16)|0xff000000u;
-            }
+            const uint8_t* const source=&framebuffer[address];
+            uint32_t* const target=scanout.rgba.data()+row;
+            for(uint32_t x=0;x<scanout.width;++x)
+                target[x]=lut[uint32_t(source[x*2])|(uint32_t(source[x*2+1])<<8)];
         }
         last_partial_scanline=line+1;
     }
     void screen_frame() {
+        if(frame_time_log) {
+            std::fprintf(frame_time_log,"%lld\n",(long long)std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count());
+            if((frame_count&255)==0)std::fflush(frame_time_log);
+        }
         if(busy()&&!bits(reg(R::reg_fbiInit1),12))flush_fifos();
         if(timing_configured) {
             update_partial(int32_t(visible_bottom));

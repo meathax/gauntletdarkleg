@@ -11,7 +11,8 @@
 //        that player's camera for the rest of the frame (arcade draw, activation, culling).
 //      - PlayerActionUpdate (0x80033D14): the stick heading is relative to the moving player's own camera yaw
 //        (camera 0 yaw 0x8022C310 is swapped for the call and restored at the next CameraUpdateAll).
-//      - PlayerScreenEdgeLimit: the screen-edge leash is off (game flag 0x20 seen at its test, 0x8005D830).
+//      - PlayerScreenEdgeLimit: the screen-edge leash is off (game flag 0x20 forced in v0 at 0x8005D834, after its load),
+//        so every player walks the whole level on their own.
 //      - Activation: MBSphereInView (0x800A48F0) and EnemyIsOnScreen (0x8003D6D4, also its drawn-node answer) report
 //        "on screen" when any player's camera sees the sphere (outside the camera passes), so creatures, generators
 //        and items near every player wake as they would for the drawn view.
@@ -30,6 +31,7 @@
 #pragma once
 #include <cstddef>
 #include <cstdint>
+#include <vector>
 
 struct recomp_context;
 
@@ -45,4 +47,19 @@ void set_enabled(bool on);
 bool enabled();
 // The board restarts (Exit to Menu, the game's own reboot): forget the session, write nothing into the new boot.
 void board_reset(uint8_t* ram, size_t size);
+
+// Online party (docs/multiplayer.md "Every player has their own camera"): the hooks run on every PC of the party, so
+// their effect on the game (each player's camera, leash off, activation, spawns, sound) is the same everywhere and
+// each PC draws only the panes of its own seats. Nothing a PC chooses for itself reaches the hooks then: the
+// activation reach is the widest any pane layout shows (2 x 1.41), and set_enabled() is ignored.
+// Simulation thread, at the party checkpoint (main.cpp capture_party / restore_party):
+//   party_begin()  before the host saves: hooks on, from a clean state if they were off (no pass can be running then)
+//   party_save()   every host-side field of the hooks (camera contexts, pass state, counters), appended to the checkpoint
+//   party_load()   the same fields on every PC (the host loads its own); false: malformed
+//   party_end()    the party is over: off at the next camera update, as set_enabled(false)
+void party_begin();
+std::vector<uint8_t> party_save();
+bool party_load(const uint8_t* data, size_t size);
+void party_end();
+bool party();
 }

@@ -162,6 +162,7 @@ Adsp2104::Adsp2104(Adsp2104Bus& bus):bus_(bus),
 
  reset();
  set_translation(translation_default());
+ set_blocks(blocks_default());
 }
 inline uint16_t Adsp2104::data_read(uint32_t address){
 	const uint32_t a=address&0x3fff;
@@ -1148,66 +1149,162 @@ void Adsp2104::set_translation(bool enabled){
  if(!enabled){decoded_.reset();return;}
  if(!decoded_)decoded_.reset(new Decoded[0x4000]);
 }
+bool Adsp2104::blocks_default()noexcept{
+ // Read once per process: GDL_DCS_BLOCKS=0 keeps the per-instruction run-ahead loop.
+ static const bool enabled=[]{const char* v=std::getenv("GDL_DCS_BLOCKS");return !(v&&*v=='0');}();
+ return enabled;
+}
+void Adsp2104::set_blocks(bool enabled){
+ if(enabled==bool(block_at_))return;
+ if(enabled)block_at_.reset(new BlockFn[0x4000]());else block_at_.reset();
+ // Cached entries carry the block length of the previous setting: decode again.
+ if(decoded_)decoded_.reset(new Decoded[0x4000]);
+}
 namespace {
-// Static run-ahead classes (decode_entry). KUnsafe must be zero: a fresh
+// Static run-ahead classes (classify). KUnsafe must be zero: a fresh
 // entry {0xffffffff, KUnsafe, address 0, interpreter} is already correct.
 enum : uint8_t {KUnsafe,KPrivate,KSlow,KDag1Read,KDag1Write,KDag2Read,KDag2Write,KProgramWrite,KImmRead,KImmWrite};
-}
-void Adsp2104::decode_entry(Decoded& d,uint32_t pc,uint32_t op)noexcept{
- // Mirrors speculation_plan for an instruction at pc (<0x4000) once the
- // per-state conditions it tests first (trace, chip, ASTAT range, pending
- // MSTAT timer edge, eligible IRQ) are known to hold. Every opcode whose plan
- // reads any other state (popped/written MSTAT, group3 registers) or that can
- // change those conditions (MSTAT, IMASK, ICNTL, IFC, ASTAT writes, status
- // pops) is KSlow: it is planned by speculation_plan itself and the
- // conditions are re-evaluated after it runs.
- d.op=op;d.fn=fixed_lookup(op);d.address=0;
- uint8_t k=KUnsafe;
+struct StaticClass {uint8_t kind;uint16_t address;};
+// Mirrors speculation_plan for an instruction at pc (<0x4000) once the
+// per-state conditions it tests first (trace, chip, ASTAT range, pending
+// MSTAT timer edge, eligible IRQ) are known to hold. Every opcode whose plan
+// reads any other state (popped/written MSTAT, group3 registers) or that can
+// change those conditions (MSTAT, IMASK, ICNTL, IFC, ASTAT writes, status
+// pops) is KSlow: it is planned by speculation_plan itself and the
+// conditions are re-evaluated after it runs. One definition serves the
+// per-address cache (decode_entry) and the translated blocks (block_step).
+constexpr StaticClass classify(uint32_t pc,uint32_t op)noexcept{
  const unsigned high=(op>>16)&0xff;
- if(op&0xff000000u){d.fn=nullptr;d.kind=KUnsafe;return;}
+ if(op&0xff000000u)return {KUnsafe,0};
  switch(high){
  case 0x00:case 0x03:case 0x05:case 0x06:case 0x07:case 0x08:case 0x09:case 0x0b:
  case 0x0e:case 0x0f:case 0x10:
  case 0x14:case 0x15:case 0x16:case 0x17:
  case 0x1c:case 0x1d:case 0x1e:case 0x1f:
-  d.kind=KPrivate;return;
- case 0x02:d.kind=(op&0x8000)?KUnsafe:KPrivate;return;
- case 0x04:case 0x0a:case 0x0c:d.kind=KSlow;return;
+  return {KPrivate,0};
+ case 0x02:return {uint8_t((op&0x8000)?KUnsafe:KPrivate),0};
+ case 0x04:case 0x0a:case 0x0c:return {KSlow,0};
  case 0x0d:{
   const unsigned sg=(op>>8)&3,dg=(op>>10)&3;
-  if(sg==3||dg==3)k=KSlow;
-  else k=(dg==0||((op>>4)&15)<12)?KPrivate:KUnsafe;
-  d.kind=k;return;
+  if(sg==3||dg==3)return {KSlow,0};
+  return {uint8_t((dg==0||((op>>4)&15)<12)?KPrivate:KUnsafe),0};
  }
- case 0x11:d.kind=(op&0x8000)?KProgramWrite:KPrivate;return;
- case 0x12:d.kind=(op&0x8000)?KDag1Write:KDag1Read;return;
- case 0x13:d.kind=(op&0x8000)?KDag2Write:KDag2Read;return;
- case 0x18:case 0x19:case 0x1a:case 0x1b:d.kind=((op>>4)&0x3fff)==pc?KUnsafe:KPrivate;return;
+ case 0x11:return {uint8_t((op&0x8000)?KProgramWrite:KPrivate),0};
+ case 0x12:return {uint8_t((op&0x8000)?KDag1Write:KDag1Read),0};
+ case 0x13:return {uint8_t((op&0x8000)?KDag2Write:KDag2Read),0};
+ case 0x18:case 0x19:case 0x1a:case 0x1b:return {uint8_t(((op>>4)&0x3fff)==pc?KUnsafe:KPrivate),0};
  default:break;
  }
- if(high<0x20)k=KUnsafe;
- else if(high<=0x33)k=KPrivate;
- else if(high<=0x3b)k=(op&15)<12?KPrivate:KUnsafe;
- else if(high<=0x3f)k=KSlow;
- else if(high<=0x57)k=KPrivate;
- else if(high<=0x5f)k=KProgramWrite;
- else if(high<=0x67)k=KDag1Read;
- else if(high<=0x6f)k=KDag1Write;
- else if(high<=0x77)k=KDag2Read;
- else if(high<=0x7f)k=KDag2Write;
- else if(high<=0x9f){
+ if(high<0x20)return {KUnsafe,0};
+ if(high<=0x33)return {KPrivate,0};
+ if(high<=0x3b)return {uint8_t((op&15)<12?KPrivate:KUnsafe),0};
+ if(high<=0x3f)return {KSlow,0};
+ if(high<=0x57)return {KPrivate,0};
+ if(high<=0x5f)return {KProgramWrite,0};
+ if(high<=0x67)return {KDag1Read,0};
+ if(high<=0x6f)return {KDag1Write,0};
+ if(high<=0x77)return {KDag2Read,0};
+ if(high<=0x7f)return {KDag2Write,0};
+ if(high<=0x9f){
   const unsigned group=(high>>2)&3;
-  if(group==3)k=KSlow;
-  else{
-   d.address=uint16_t((op>>4)&0x3fff);
-   if(high<=0x8f)k=(group==0||(op&15)<12)?KImmRead:KUnsafe;
-   else k=KImmWrite;
-  }
+  if(group==3)return {KSlow,0};
+  const uint16_t address=uint16_t((op>>4)&0x3fff);
+  if(high<=0x8f)return {uint8_t((group==0||(op&15)<12)?KImmRead:KUnsafe),address};
+  return {KImmWrite,address};
  }
- else if(high<=0xaf)k=KDag1Write;
- else if(high<=0xbf)k=KDag2Write;
- else k=KDag1Read;
- d.kind=k;
+ if(high<=0xaf)return {KDag1Write,0};
+ if(high<=0xbf)return {KDag2Write,0};
+ return {KDag1Read,0};
+}
+}
+void Adsp2104::decode_entry(Decoded& d,uint32_t pc,uint32_t op)noexcept{
+ d.op=op;d.fn=(op&0xff000000u)?nullptr:fixed_lookup(op);
+ const StaticClass c=classify(pc,op);
+ d.kind=c.kind;d.address=c.address;d.block=0;
+ if(BlockFn* const blocks=block_at_.get()){
+  unsigned length=0;
+  if(const BlockFn fn=block_lookup(pc,op,length)){blocks[pc]=fn;d.block=uint8_t(length);}
+ }
+}
+// Translated blocks. block_step is one iteration of run_planned_translated for
+// the instruction OP at address PC, with everything that depends only on
+// (PC, OP) resolved at compile time: 1 = admitted and executed, 0 = not
+// admitted here (nothing done; the per-instruction loop decides and reports),
+// -1 = executed but charged other than one cycle.
+template<uint32_t PC,uint32_t OP>
+GDL_ADSP_ALWAYS_INLINE inline int Adsp2104::block_step(const SpecGate& gate,uint64_t& done){
+ constexpr StaticClass c=classify(PC,OP);
+ // The loop fetches the word at pc and looks its class up; here both are
+ // known as long as pc and the program word are the ones compiled for.
+ if(m_pc!=PC||fetch_word(PC)!=OP)return 0;
+ switch(c.kind){
+ case KPrivate:break;
+ case KDag1Read:case KDag1Write:{
+  const uint32_t i=m_i[(OP>>2)&3];
+  const uint32_t a=((m_mstat&MSTAT_REVERSE)?m_reverse_table[i&0x3fff]:i)&0x3fff;
+  if(c.kind==KDag1Read){if(a==gate.poll_address||!gate.fast_read[a])return 0;}
+  else if(!gate.fast_write[a])return 0;
+  break;
+ }
+ case KDag2Read:case KDag2Write:{
+  const uint32_t a=m_i[4+((OP>>2)&3)]&0x3fff;
+  if(c.kind==KDag2Read){if(a==gate.poll_address||!gate.fast_read[a])return 0;}
+  else if(!gate.fast_write[a])return 0;
+  break;
+ }
+ case KImmRead:if(c.address==gate.poll_address||!gate.fast_read[c.address&0x3fff])return 0;break;
+ case KImmWrite:if(!gate.fast_write[c.address&0x3fff])return 0;break;
+ // Unsafe, slow-planned and program-store instructions, and data without a
+ // direct pointer, stay with the per-instruction loop.
+ default:return 0;
+ }
+ m_icount=1;m_ppc=PC;
+ execute_op<true,OP>(OP);
+ if(m_icount!=0)return -1;
+ ++done;
+ return 1;
+}
+template<uint32_t PC,uint32_t OP,uint32_t... REST>
+GDL_ADSP_ALWAYS_INLINE inline int Adsp2104::block_steps(const SpecGate& gate,uint64_t& done){
+ const int result=block_step<PC,OP>(gate,done);
+ if constexpr(sizeof...(REST)==0)return result;
+ else{
+  if(result<=0)return result;
+  return block_steps<PC+1,REST...>(gate,done);
+ }
+}
+template<uint32_t PC,uint32_t... OPS>
+bool Adsp2104::fixed_block(Adsp2104& cpu,const SpecGate& gate,uint64_t budget,uint64_t& done){
+ for(;;){
+  const uint64_t before=done;
+  if(cpu.block_steps<PC,OPS...>(gate,done)<0)return false;
+  // A loop body returns to its first word: take the next pass here while the
+  // budget still covers a whole pass and the last one made progress.
+  if(done==before||cpu.m_pc!=PC||budget-done<sizeof...(OPS))return true;
+ }
+}
+namespace {
+template<class... T> constexpr uint32_t block_first(uint32_t first,T...)noexcept{return first;}
+template<class... T> constexpr uint8_t block_count(T...)noexcept{return uint8_t(sizeof...(T));}
+}
+Adsp2104::BlockFn Adsp2104::block_lookup(uint32_t pc,uint32_t op,unsigned& length)noexcept{
+ struct Entry {uint16_t pc;uint8_t length;uint32_t first;BlockFn fn;};
+ static constexpr Entry table[]={
+#define GDL_ADSP_BLOCK(start,...) {start,block_count(__VA_ARGS__),block_first(__VA_ARGS__),&Adsp2104::fixed_block<start,__VA_ARGS__>},
+#include "adsp2104_blocks.inc"
+#undef GDL_ADSP_BLOCK
+ };
+ const Entry* end=table+sizeof(table)/sizeof(table[0]);
+ const Entry* it=std::lower_bound(table,end,pc,[](const Entry& e,uint32_t v){return e.pc<v;});
+ if(it==end||it->pc!=pc||it->first!=op)return nullptr;
+ length=it->length;return it->fn;
+}
+size_t Adsp2104::translated_blocks()noexcept{
+ return 0
+#define GDL_ADSP_BLOCK(start,...) +1
+#include "adsp2104_blocks.inc"
+#undef GDL_ADSP_BLOCK
+ ;
 }
 inline bool Adsp2104::planned_globals_safe()const noexcept{
  return !(trace||m_chip_type!=CHIP_TYPE_ADSP2104||m_astat>0xff||
@@ -1437,6 +1534,15 @@ Adsp2104::SpecStop Adsp2104::run_planned_translated(uint64_t budget,const SpecGa
   if(!safe||pc>0x3fff)return SpecStop::Unsafe;
   Decoded& d=table[pc];
   if(d.op!=op)decode_entry(d,pc,op);
+  if(const unsigned length=d.block){
+   // A translated block starts here: it makes this loop's decisions for its
+   // own instructions and stops in front of the first one it cannot admit.
+   if(budget-done>=length){
+    const uint64_t before=done;
+    if(!block_at_[pc](*this,gate,budget,done))return SpecStop::Cycles;
+    if(done!=before)continue;
+   }
+  }
   const uint8_t kind=d.kind;const FixedFn fn=d.fn;
   bool write=false;
   switch(kind){
@@ -1505,6 +1611,23 @@ Adsp2104::SpecStop Adsp2104::run_planned(uint64_t budget,const SpecGate& gate,ui
   }
   if(execute_planned(op)!=1)return SpecStop::Cycles;
   ++done;
+ }
+ return SpecStop::Budget;
+}
+Adsp2104::SpecStop Adsp2104::peek_planned(const SpecGate& gate,uint32_t& op,uint16_t& address){
+ // The admission of run_planned's first iteration (the translated loop makes
+ // the same decisions from its cached classes), with nothing executed.
+ op=fetch_word(m_pc&0x3fff);
+ address=0;
+ const Plan plan=speculation_plan(op,address);
+ if(plan==Plan::Unsafe)return SpecStop::Unsafe;
+ if(plan==Plan::DataRead&&address==gate.poll_address)return SpecStop::Poll;
+ if(plan==Plan::ProgramWrite){
+  if(address<gate.program_guard)return SpecStop::Unsafe;
+ }else if(plan!=Plan::Private){
+  const bool write=plan==Plan::DataWrite;
+  if(!(write?gate.fast_write:gate.fast_read)[address&0x3fff]&&!gate.slow_private(gate.context,address,write))
+   return SpecStop::Data;
  }
  return SpecStop::Budget;
 }

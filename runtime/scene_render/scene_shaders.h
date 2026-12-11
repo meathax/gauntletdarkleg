@@ -42,7 +42,7 @@ cbuffer Draw : register(b0) {
     float4 rtmaterial;           // material class, roughness, metallic, emission
     float4 particle;             // element, energy, deterministic seed, authored motion strength
     float4 stain_sphere[8], stain_pigment[8];
-    float4 matmap;               // authored material maps: map mask (1 normal, 2 rough/metal, 4 height/emissive, 8 albedo), normal strength, emissive gain, height scale
+    float4 matmap;               // authored material maps: map mask (1 normal, 2 rough/metal, 4 height/emissive, 8 albedo; x / 16 = top levels the pack left off the height map), normal strength, emissive gain, height scale
     float4 mattint;              // authored material maps: rgb albedo tint, a = roughness bias
     float4 relief;               // surface relief: strength (0 = none), depth (fraction of a texture tile), max steps, packed flags
     float4 summon_origin;        // summoning: floor point of a materialising creature (view space), w = 1 / height
@@ -367,8 +367,11 @@ VsOut DS(PatchTess t, float3 b : SV_DomainLocation, const OutputPatch<VsOut, 3> 
         uint he_w, he_h; mat_he.GetDimensions(he_w, he_h);
         const float uv_span = max(length(u1), max(length(u2), length(u2 - u1)));
         const float seg = max(min(t.inside, min(t.edge[0], min(t.edge[1], t.edge[2]))), 1.0);
-        const float vertex_texels = uv_span * float(max(he_w, he_h)) / seg;
-        const float h_lod = max(log2(max(vertex_texels, 1.0)) + 0.5, ultra_disp ? 0.65 : 1.0);
+        // he_skip: top levels the pack left off the height map (material_pack.h height_lod_bias). The level numbers
+        // below are those of the full chain, so the same stored level is read whatever the pack left out.
+        const float he_skip = float(((uint)(matmap.x + 0.5)) >> 4);
+        const float vertex_texels = uv_span * float(max(he_w, he_h)) * exp2(he_skip) / seg;
+        const float h_lod = max(max(log2(max(vertex_texels, 1.0)) + 0.5, ultra_disp ? 0.65 : 1.0) - he_skip, 0.0);
         const float h = mat_he.SampleLevel(s_ww, o.uv, h_lod).r;   // 1 = towards the viewer
         const float depth = (h - 0.5) * relief.y * (ultra_disp ? 1.12 : 1.0) * tile * relief.x * border * distance_fade;
         const float3 moved = o.vp.xyz + n * depth;
@@ -730,7 +733,8 @@ float2 parallax_uv(VsOut i, float2 uv) {
     if (length(off * tsize) < 0.25) return uv;
     const float base_lod = max(0.0, log2(max(footprint, 1e-4)));
     // authored height uses a 2.2x wider footprint (log2(2.2) = 1.1375) so fine grain is not relief
-    const float h_lod = authored ? (base_lod + 1.1375) : base_lod;
+    // (minus the top levels the pack left off the height map: the same stored level as with the full chain)
+    const float h_lod = authored ? max(base_lod + 1.1375 - float(((uint)(matmap.x + 0.5)) >> 4), 0.0) : base_lod;
     const float3 base_mip3 = authored ? float3(0, 0, 0) : tex0.SampleLevel(s_ww, uv + off * 0.5, 3.0).rgb;
     const float n_steps = max(lerp(relief.z * 0.4, relief.z, saturate(1.0 - ndv)), 3.0);
     const uint n = (uint)ceil(n_steps);
@@ -1097,7 +1101,7 @@ bool apply_material_maps(VsOut i, float3 base, inout float3 n, inout float rough
         // Fade with texel footprint so distant surfaces never alias or darken artificially.
         uint hw, hh, hl;
         mat_he.GetDimensions(0, hw, hh, hl);
-        const float2 hsize = max(float2(hw, hh), float2(1.0, 1.0));
+        const float2 hsize = max(float2(hw, hh), float2(1.0, 1.0)) * exp2(float(mask >> 4));   // size of the full chain
         const float hfoot = max(length(duv_dx * hsize), length(duv_dy * hsize));
         const float hresolve = 1.0 - smoothstep(1.2, 4.0, hfoot);
         const float cav_raw = lerp(0.62, 1.04, smoothstep(0.18, 0.68, he.x));

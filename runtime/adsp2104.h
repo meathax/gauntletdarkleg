@@ -176,6 +176,10 @@ public:
   uint32_t poll_address=0x10000,program_guard=0;
  };
  SpecStop run_planned(uint64_t budget,const SpecGate& gate,uint64_t& done,uint32_t& opcode,uint16_t& address);
+ // What run_planned would do with the instruction at pc() under the same gate,
+ // without executing anything: Budget when it would be admitted and run, else
+ // the stop (and opcode/address) run_planned reports before its first execution.
+ SpecStop peek_planned(const SpecGate& gate,uint32_t& opcode,uint16_t& address);
  // Ahead-of-time translated execution (docs/dcs_decoupling.md). Every
  // distinct instruction word of the known DCS2 program images
  // (runtime/adsp2104_fixed.inc, tools/dcs_translate/gen_adsp_fixed.py) is
@@ -191,6 +195,20 @@ public:
  void set_translation(bool enabled);
  bool translation()const noexcept{return bool(decoded_);}
  static size_t translated_opcodes()noexcept;
+ // Translated blocks (runtime/adsp2104_blocks.inc, tools/dcs_translate/
+ // gen_adsp_blocks.py): straight-line runs of the DCS2 OS program compiled
+ // into one function each for run_planned. A block performs, in front of
+ // every one of its instructions, the same admission the per-instruction loop
+ // performs (the word at that address still equals the opcode it was compiled
+ // for, pc is that address, the static class and live data address pass the
+ // gate) and otherwise stops in front of it, so the batch executes exactly the
+ // same instructions with the same stops; only the dispatch between them is
+ // gone. Needs translation; the default comes from GDL_DCS_BLOCKS (0 = off),
+ // read once per process.
+ static bool blocks_default()noexcept;
+ void set_blocks(bool enabled);
+ bool blocks()const noexcept{return bool(block_at_);}
+ static size_t translated_blocks()noexcept;
  // Architectural register snapshot for rollback into this same object.
  struct Snapshot {unsigned char core[1024];unsigned char alt[96];uint64_t instructions=0;};
  void save(Snapshot& snapshot)const;
@@ -217,10 +235,20 @@ private:
  // Translation cache (derived, never part of the snapshot). kind classifies
  // the run-ahead plan statically; see decode_entry.
  using FixedFn=void(*)(Adsp2104&);
- struct Decoded {uint32_t op=0xffffffffu;uint8_t kind=0;uint8_t pad=0;uint16_t address=0;FixedFn fn=nullptr;};
+ // block: instructions in the translated block that starts here (0 = none).
+ struct Decoded {uint32_t op=0xffffffffu;uint8_t kind=0;uint8_t block=0;uint16_t address=0;FixedFn fn=nullptr;};
  std::unique_ptr<Decoded[]> decoded_;
  template<uint32_t OP> static void fixed_op(Adsp2104& cpu);
  static FixedFn fixed_lookup(uint32_t op)noexcept;
+ // Runs whole passes of one block while budget-done covers a pass; returns
+ // false when an executed instruction charged other than one cycle (done
+ // excludes it), true otherwise (done advanced by what ran, possibly nothing).
+ using BlockFn=bool(*)(Adsp2104&,const SpecGate&,uint64_t budget,uint64_t& done);
+ std::unique_ptr<BlockFn[]> block_at_;
+ template<uint32_t PC,uint32_t OP> inline int block_step(const SpecGate& gate,uint64_t& done);
+ template<uint32_t PC,uint32_t OP,uint32_t... REST> inline int block_steps(const SpecGate& gate,uint64_t& done);
+ template<uint32_t PC,uint32_t... OPS> static bool fixed_block(Adsp2104& cpu,const SpecGate& gate,uint64_t budget,uint64_t& done);
+ static BlockFn block_lookup(uint32_t pc,uint32_t op,unsigned& length)noexcept;
  void decode_entry(Decoded& entry,uint32_t address,uint32_t op)noexcept;
  inline bool planned_globals_safe()const noexcept;
  SpecStop run_planned_translated(uint64_t budget,const SpecGate& gate,uint64_t& done,uint32_t& opcode,uint16_t& address);

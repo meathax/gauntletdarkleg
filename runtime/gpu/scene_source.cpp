@@ -110,6 +110,33 @@ using Clock = std::chrono::steady_clock;
 constexpr double field_hz = 60.386;     // guest vertical blank rate (docs/phase0_measurements.md)
 constexpr uint32_t model_base_table = 0x80247F30u, model_texture_table = 0x80249B30u;
 
+// Guest RAM pages written between captures, kept for the preparation thread (2026-12-11, perf pass). The capture
+// copies only the written pages into its three buffers (SceneLive::copy_snapshot); the preparation thread then copied
+// all 8 MiB of every capture into one of its own buffers (0.5 ms and 480 MB per second of memory traffic at 60
+// captures per second). The same page lists now go with each capture's sequence number, so that copy also takes only
+// the pages written since its buffer last held a snapshot (LiveSceneSource::copy_ram): the same bytes as a full copy
+// (GDL_SCENE_RAM_VERIFY=1 compares every copy, GDL_SCENE_RAM_FULL=1 copies everything as before).
+struct PageLog {
+    struct Entry { uint64_t sequence = 0; bool all = false; std::vector<uint32_t> pages; };
+    static constexpr size_t kMaxEntries = 256;   // more unread captures than this (no preparation thread): the lists are dropped
+    std::mutex mutex;
+    std::deque<Entry> entries;                   // ascending sequence; guest thread appends, preparation thread removes
+    std::vector<std::vector<uint32_t>> spare;    // page lists the preparation thread has finished with (capacity kept)
+    uint64_t reset_sequence = 0;                 // lists of the captures up to this one were dropped: older buffers copy everything
+    Entry pending; bool pending_valid = false;   // guest thread only: the query of the capture being made
+};
+PageLog* g_page_log = nullptr;                   // the scene source's (one per process), set before the query is installed
+// SceneLive::WrittenPages, guest thread: the runtime's query, its answer also noted for the capture being made.
+size_t page_log_query(const void* base, size_t bytes, uint32_t* pages, size_t max) {
+    const size_t n = gdl_guest_ram_written_pages(base, bytes, pages, max);
+    if (PageLog* const log = g_page_log) {
+        if (n == SIZE_MAX) log->pending.all = true;
+        else log->pending.pages.insert(log->pending.pages.end(), pages, pages + n);
+        log->pending_valid = true;
+    }
+    return n;
+}
+
 std::atomic<unsigned> g_last_result{9};   // diagnostic: result of the last image_for (trace codes; 5 = held)
 std::atomic<bool> g_pacing_pressure{false};
 std::atomic<bool> g_force_a{false};       // diagnostic GDL_SCENE_PAIRS: the next frames show source A (trace code 6)
@@ -307,8 +334,13 @@ public:
         live_.set_ram_snapshot(SceneLive::RamSnapshot::kEvery);
         // Incremental RAM snapshots (only the pages written since a buffer's last snapshot; same bytes).
         // GDL_SCENE_RAM_FULL=1 copies all 8 MiB each time as before; GDL_SCENE_RAM_VERIFY=1 compares every snapshot.
-        if (gdl_guest_ram_written_pages && env_number("GDL_SCENE_RAM_FULL", 0) == 0)
-            live_.set_written_pages_query(&gdl_guest_ram_written_pages, env_number("GDL_SCENE_RAM_VERIFY", 0) != 0);
+        if (gdl_guest_ram_written_pages && env_number("GDL_SCENE_RAM_FULL", 0) == 0) {
+            // GDL_SCENE_RAM_POOL_FULL=1: the preparation thread's copy alone takes all 8 MiB as before (comparison)
+            page_log_on_ = env_number("GDL_SCENE_RAM_POOL_FULL", 0) == 0;
+            ram_verify_ = env_number("GDL_SCENE_RAM_VERIFY", 0) != 0;
+            if (page_log_on_) g_page_log = &page_log_;
+            live_.set_written_pages_query(page_log_on_ ? &page_log_query : &gdl_guest_ram_written_pages, ram_verify_);
+        }
         load_frames_ = env_number("GDL_SCENE_LOAD_FRAMES", 1) != 0;
         hold_ = env_number("GDL_SCENE_LOAD_HOLD", 1) != 0;
         lm_cache_ = env_number("GDL_SCENE_LIGHTMAP_CACHE", 1) != 0;
@@ -372,12 +404,12 @@ public:
         LiveSceneSource* self = static_cast<LiveSceneSource*>(user);
         if (pc == SceneLive::kCapturePc) self->captured_since_present_ = true;
         else if (pc == kLoadDrawReturnPc) {
-            if (self->load_frames_ && rdram) { self->live_.capture_event(rdram); self->load_captures_.fetch_add(1, std::memory_order_relaxed); self->captured_since_present_ = true; }
+            if (self->load_frames_ && rdram) { self->live_.capture_event(rdram); self->capture_published(); self->load_captures_.fetch_add(1, std::memory_order_relaxed); self->captured_since_present_ = true; }
         } else if (pc == SceneLive::kPresentPc) {
             if (!self->captured_since_present_ && ctx && rdram) {
                 const uint32_t status = static_cast<uint32_t>(ctx->cp0[12]), epc = static_cast<uint32_t>(ctx->cp0[14]);
                 const bool in_spin = epc >= 0x800136CCu && epc < 0x800136DCu;
-                if (in_spin && self->load_frames_) { self->live_.capture_event(rdram); self->load_captures_.fetch_add(1, std::memory_order_relaxed); }
+                if (in_spin && self->load_frames_) { self->live_.capture_event(rdram); self->capture_published(); self->load_captures_.fetch_add(1, std::memory_order_relaxed); }
                 else {
                     if (self->uncaptured_presents_.fetch_add(1, std::memory_order_relaxed) < 32 && scene_getenv("GDL_SCENE_LOG_UNCAPTURED"))
                         std::fprintf(stderr, "SCENE uncaptured present: status %08X EPC %08X vbl %u state %04X\n", status, epc,
@@ -387,6 +419,19 @@ public:
             self->captured_since_present_ = false;
         } else if (pc == SceneLive::kSystemSwapPc) self->captured_since_present_ = false;
         SceneLive::pc_event(ctx, rdram, pc, &self->live_);
+        if (pc == SceneLive::kCapturePc) self->capture_published();
+    }
+    // The preparation thread waits for a capture on an event (2026-12-11, perf pass). It polled SceneLive::acquire()
+    // every 0.3 ms on a high-resolution timer: 3,300 wake-ups per second for 60 captures, and a new capture still
+    // waited for the next poll. The guest thread now signals after the capture is published (so the woken thread
+    // always finds it) and the thread sleeps in between. While pre-warming is held back it keeps the 0.3 ms poll.
+    // GDL_SCENE_PREP_POLL=1: the poll as before (comparison).
+    HANDLE capture_signal_ = env_number("GDL_SCENE_PREP_POLL", 0) != 0 ? nullptr : CreateEventW(nullptr, FALSE, FALSE, nullptr);     // auto-reset; null: the poll
+    void capture_published() { if (capture_signal_) SetEvent(capture_signal_); }
+    void wait_for_capture() {
+        // an event set while the thread was busy leaves it signalled: the wait then returns at once and acquire() decides
+        if (capture_signal_ && !prewarm_.active) WaitForSingleObject(capture_signal_, 50);      // the timeout only bounds the stop check
+        else short_wait(std::chrono::microseconds(300));
     }
     // Swaps (0x800FB548 and system-text presents) counted when each capture was made, by sequence number.
     static void capture_sink(const SceneLive::Published& p, const uint8_t* rdram, void* user) {
@@ -397,7 +442,83 @@ public:
             self->aliases_at_[p.sequence & 255] = std::move(aliases);
         }
         self->swaps_at_[p.sequence & 255].store(self->live_.presents() + self->live_.source_a_presents(), std::memory_order_relaxed);
+        // The pages this capture's snapshot found written (page_log_query, a moment ago on this thread), filed under its
+        // sequence number before the capture is published: the preparation thread finds them when it acquires it.
+        if (PageLog& log = self->page_log_; log.pending_valid) {
+            std::vector<uint32_t> next;
+            {
+                std::lock_guard lock(log.mutex);
+                if (log.entries.size() >= PageLog::kMaxEntries) {
+                    // nobody reads the lists (no preparation thread yet, or it waits for the presenter): drop them all,
+                    // this capture's included; buffers that hold an older snapshot are copied whole again
+                    for (PageLog::Entry& e : log.entries) if (log.spare.size() < 8) { e.pages.clear(); log.spare.push_back(std::move(e.pages)); }
+                    log.entries.clear();
+                    log.reset_sequence = p.sequence;
+                    log.pending.pages.clear(); log.pending.all = false;
+                } else {
+                    if (!log.spare.empty()) { next = std::move(log.spare.back()); log.spare.pop_back(); }
+                    log.pending.sequence = p.sequence;
+                    log.entries.push_back(std::move(log.pending));
+                    log.pending = PageLog::Entry{};
+                    log.pending.pages = std::move(next);
+                }
+            }
+            log.pending_valid = false;
+        }
     }
+    // Preparation thread: the capture's RAM snapshot into one of this source's buffers. With the page lists only the
+    // pages written since the buffer's own snapshot are copied; every other page of it already holds the same bytes.
+    void copy_ram(int slot, const SceneLive::Published& p) {
+        std::vector<uint8_t>& ram = ram_pool_[static_cast<size_t>(slot)];
+        constexpr size_t kPages = gdl::scene::kGuestRamSize / 4096;
+        uint64_t copied = kPages;
+        bool full = true;
+        if (page_log_on_) {
+            if (w_page_seq_.empty()) { w_page_seq_.assign(kPages, 0); w_slot_seq_.assign(ram_pool_.size(), 0); }
+            uint64_t reset = 0;
+            {
+                std::lock_guard lock(page_log_.mutex);
+                reset = page_log_.reset_sequence;
+                // only the lists up to this capture: a later capture's pages stay for the buffer that takes that capture
+                while (!page_log_.entries.empty() && page_log_.entries.front().sequence <= p.sequence) {
+                    PageLog::Entry& e = page_log_.entries.front();
+                    if (e.all) std::fill(w_page_seq_.begin(), w_page_seq_.end(), e.sequence);
+                    else for (const uint32_t page : e.pages) if (page < kPages) w_page_seq_[page] = e.sequence;
+                    if (page_log_.spare.size() < 8) { e.pages.clear(); page_log_.spare.push_back(std::move(e.pages)); }
+                    page_log_.entries.pop_front();
+                }
+            }
+            const uint64_t have = w_slot_seq_[static_cast<size_t>(slot)];     // the capture this buffer holds (0: none)
+            full = !have || have < reset || have >= p.sequence || ram.size() != gdl::scene::kGuestRamSize || p.ram.size() != gdl::scene::kGuestRamSize;
+            if (!full) {
+                copied = 0;
+                const uint8_t* const src = p.ram.data();
+                uint8_t* const dst = ram.data();
+                for (size_t page = 0; page < kPages;) {
+                    if (w_page_seq_[page] <= have) { ++page; continue; }
+                    size_t end = page + 1;
+                    while (end < kPages && w_page_seq_[end] > have) ++end;
+                    std::memcpy(dst + page * 4096, src + page * 4096, (end - page) * 4096);
+                    copied += end - page;
+                    page = end;
+                }
+                if (ram_verify_) {
+                    uint64_t differing = 0;
+                    for (size_t i = 0; i < gdl::scene::kGuestRamSize; ++i) differing += dst[i] != src[i];
+                    pool_mismatches_.fetch_add(differing, std::memory_order_relaxed);
+                }
+            }
+            w_slot_seq_[static_cast<size_t>(slot)] = p.sequence;
+        }
+        if (full) ram = p.ram;                          // assignment keeps the capacity: no allocation in steady state
+        pool_copies_.fetch_add(1, std::memory_order_relaxed);
+        pool_pages_copied_.fetch_add(copied, std::memory_order_relaxed);
+    }
+    PageLog page_log_;
+    bool page_log_on_ = false, ram_verify_ = false;                 // set in the constructor
+    std::vector<uint64_t> w_page_seq_, w_slot_seq_;                 // preparation thread: per page the last capture that found it written; per buffer the capture it holds
+    std::atomic<uint64_t> pool_copies_{0}, pool_pages_copied_{0}, pool_mismatches_{0};
+    std::atomic<double> prep_cpu_ms_{0.0};
     std::atomic<uint64_t> swaps_at_[256] = {};
     std::mutex alias_mutex_;                                             // aliases_at_: guest thread writes, worker reads
     std::shared_ptr<const gdl::textures::HudAliases> aliases_at_[256];   // by capture sequence, like swaps_at_
@@ -553,6 +674,7 @@ public:
         gdl::gpu::picture::b_suppresses_a.store(false, std::memory_order_release);
         gdl::gpu::set_scene_source(nullptr);
         stop_.store(true);
+        capture_published();      // wakes the preparation thread (the event itself stays open: the guest thread may still signal it)
         if (build_) { if (build_->thread.joinable()) build_->thread.join(); build_.reset(); g_rebuilding.store(false); }
         if (worker_.joinable()) worker_.join();
         retire_cv_.notify_all();
@@ -705,7 +827,7 @@ private:
                     w_idle_step_ms_ = ms; w_idle_step_low_ = lower; w_idle_steps_ms_ += ms; ++w_idle_steps_;
                     if (ms > 20.0) { ++prewarm_slow_steps_; if (trace_path_) std::fprintf(stderr, "SCENE PREWARM slow step: %.1f ms (thread CPU %.1f ms, low priority %d, state 0x%04X)\n", ms, thread_cpu_ms() - cpu0, int(lower), w_last_state_ & 0xFFFFu); }
                 }
-                if (!worked) short_wait(std::chrono::microseconds(300));
+                if (!worked) wait_for_capture();
                 continue;
             }
             // GDL_SCENE_TRACE: a capture that waited for this thread (taken later than 50 ms after it was made), and what the
@@ -745,7 +867,7 @@ private:
             { std::lock_guard lock(alias_mutex_); item->hud_aliases = aliases_at_[p->sequence & 255]; }
             item->ram = slot;
             std::vector<uint8_t>& ram = ram_pool_[static_cast<size_t>(slot)];
-            if (p->has_ram) ram = p->ram;               // assignment keeps the capacity: no allocation in steady state
+            if (p->has_ram) copy_ram(slot, *p);         // the pages written since this buffer's snapshot (the same bytes as all of it)
             const bool have_ram = ram.size() >= gdl::scene::kGuestRamSize;
             if (have_ram) {
                 const GuestRam gr(ram.data());
@@ -836,6 +958,7 @@ private:
                 }
             }
             item->prep_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+            if (trace_path_) prep_cpu_ms_.store(thread_cpu_ms(), std::memory_order_relaxed);     // GDL_SCENE_TRACE: this thread's CPU time so far (report())
             item->ready_lag_ms = (double(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count()) - double(item->capture_time_ns)) * 1e-6;
             std::lock_guard lock(queue_mutex_);
             queue_.push_back(std::move(item));
@@ -1691,7 +1814,8 @@ private:
         auto* self = static_cast<LiveSceneSource*>(user);
         if (index < 0) {   // a shared frame while split screen is on (boss fights, level intros): the split HUD stays
             // ... and the Minimal HUD (option minimal_hud) in the standard game: the same frame without the arcade plates
-            self->shared_hud_ = (shown.split_mode || gdl::scene_render::split::g_minimal_hud.load(std::memory_order_relaxed)) &&
+            // (online with one own seat the picture is a standard one: the HUD is the player's choice)
+            self->shared_hud_ = ((shown.split_mode && !gdl::scene_render::split::own_view()) || gdl::scene_render::split::g_minimal_hud.load(std::memory_order_relaxed)) &&
                                 (shown.state.game_state & 0xFFFFu) == 0x400Fu && self->split_count_ == 0;
             if (!self->shared_hud_) return false;
             out = shown;
@@ -1732,8 +1856,15 @@ private:
         }
         out = shown;
         out.blit_place.clear();
-        self->filter_hud(index, shown, out);
+        // online, one own player over the whole picture (split_view.h): the game's HUD stays unless they chose the
+        // Minimal HUD; its 3D window keeps the arcade's (the HUD band) then, as in the standard picture
+        const bool own_arcade_hud = self->split_count_ == 1 && gdl::scene_render::split::own_view() && !gdl::scene_render::split::g_minimal_hud.load(std::memory_order_relaxed);
+        if (!own_arcade_hud) self->filter_hud(index, shown, out);
         self->pose_pane(out, shown, self->split_panes_[index]);
+        if (own_arcade_hud) {
+            out.view.clip_xmin = shown.view.clip_xmin; out.view.clip_xmax = shown.view.clip_xmax;
+            out.view.clip_ymin = shown.view.clip_ymin; out.view.clip_ymax = shown.view.clip_ymax;
+        }
         gdl::scene::rebuild_draw_order(out);
         return true;
     }
@@ -2091,6 +2222,9 @@ private:
         std::fprintf(stderr, "SCENE RAM SNAPSHOTS: %llu snapshots, %llu pages copied (%.1f%% of full copies), verify mismatching bytes %llu\n",
                      (unsigned long long)live_.snapshots(), (unsigned long long)live_.pages_copied(),
                      live_.snapshots() ? 100.0 * double(live_.pages_copied()) / (double(live_.snapshots()) * 2048.0) : 0.0, (unsigned long long)live_.snapshot_mismatches());
+        std::fprintf(stderr, "SCENE RAM PREPARATION COPIES: %llu copies, %llu pages copied (%.1f%% of full copies), verify mismatching bytes %llu; preparation thread CPU %.0f ms (with GDL_SCENE_TRACE)\n",
+                     (unsigned long long)pool_copies_.load(), (unsigned long long)pool_pages_copied_.load(),
+                     pool_copies_.load() ? 100.0 * double(pool_pages_copied_.load()) / (double(pool_copies_.load()) * 2048.0) : 0.0, (unsigned long long)pool_mismatches_.load(), prep_cpu_ms_.load());
         std::fprintf(stderr, "SCENE LATENCY BUDGET: applied %.2f ms (target %.2f ms, override %.1f ms)\n", budget_ms_, budget_target_ms_, budget_override_ms_);
         if (renderer_) {
             std::fprintf(stderr, "SCENE RT: direct level %d, GI level %d, available %d, status \"%s\"; latest instances %u, BLAS %u, offscreen casters %u, trace %.3f ms\n",

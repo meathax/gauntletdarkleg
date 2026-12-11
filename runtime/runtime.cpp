@@ -735,6 +735,40 @@ struct UnmappedAccesses {
 } unmapped_accesses;
 }
 
+// The device half of Machine::read and Machine::write (`physical` is outside RAM) for the cold access path of the
+// fast blocks (gdl_cold_*_w below), which reaches the device without the general translation. These repeat the
+// last part of Machine::read/Machine::write below statement for statement: keep the two in step.
+[[gnu::noinline,gnu::cold]] static uint64_t mmio_read_refused(Machine &m,uint32_t va,uint32_t physical,unsigned width) {
+    if(gdl_hardware_last_access_unmapped()&&!unmapped_accesses.stop) {
+        unmapped_accesses.note(false,physical,width,m.ctx.pc,va);
+        m.trace_event("unmapped_read",m.ctx.pc,physical,width);
+        return 0;
+    }
+    m.trace_event("unsupported_mmio_read",m.ctx.pc,physical,width);
+    throw Stop("unsupported_mmio_read","unimplemented physical read "+hex32(physical)+" width "+std::to_string(width)+": "+gdl_hardware_last_error(),m.ctx.pc,va);
+}
+[[gnu::noinline,gnu::cold]] static void mmio_write_refused(Machine &m,uint32_t va,uint32_t physical,unsigned width,uint64_t value) {
+    if(gdl_hardware_last_access_unmapped()&&!unmapped_accesses.stop) {
+        unmapped_accesses.note(true,physical,width,m.ctx.pc,va);
+        m.trace_event("unmapped_write",m.ctx.pc,physical,value);
+        return;
+    }
+    m.trace_event("unsupported_mmio_write",m.ctx.pc,physical,value);
+    throw Stop("unsupported_mmio_write","unimplemented physical write "+hex32(physical)+" width "+std::to_string(width)+": "+gdl_hardware_last_error(),m.ctx.pc,va);
+}
+static inline uint64_t mmio_read(Machine &m,uint32_t va,uint32_t physical,unsigned width) {
+    uint64_t value=0;
+    if(m.mmio_observer)m.mmio_observer(m,physical,width,false);
+    if(!gdl_hardware_read(physical,width,&value)) [[unlikely]] return mmio_read_refused(m,va,physical,width);
+    m.trace_event("mmio_read",m.ctx.pc,physical,value);
+    return value;
+}
+static inline void mmio_write(Machine &m,uint32_t va,uint32_t physical,unsigned width,uint64_t value) {
+    if(m.mmio_observer)m.mmio_observer(m,physical,width,true);
+    if(!gdl_hardware_write(physical,width,value)) [[unlikely]] {mmio_write_refused(m,va,physical,width,value);return;}
+    m.trace_event("mmio_write",m.ctx.pc,physical,value);
+}
+
 uint64_t Machine::read(uint64_t address,unsigned width) {
     uint32_t va=(uint32_t)address;
     uint32_t physical=translate(va,width,false);
@@ -1342,7 +1376,10 @@ void rearm_after_bus_access(gdl::Machine &m,recomp_context *ctx) {
     if(m.quiet_hooks_armed||m.deferred_bus_cycles||!m.executing||!m.bus_clock_deferred||
        !m.cp0_clock_deferred||ctx->bus_remainder>=m.bus_divisor)return;
     constexpr uint64_t maximum=65536;
-    const uint64_t quiet=std::min<uint64_t>(gdl_hardware_quiet_bus_ticks(),ticks_cap(m,maximum));
+    // Divisor 10 is the 2x CPU clock of the 60 Hz game rate, where this runs after every device access: the cap is
+    // the same expression as ticks_cap with the divisor a constant (no division instruction).
+    const uint64_t cap=m.bus_divisor==10?(maximum*2+9)/10:ticks_cap(m,maximum);
+    const uint64_t quiet=std::min<uint64_t>(gdl_hardware_quiet_bus_ticks(),cap);
     m.bus_quiet_cycles=std::min<uint64_t>(maximum,cycles_within_ticks(m,quiet,ctx->bus_remainder));
     arm_quiet_instruction_hooks(m,ctx);
 }
@@ -2070,6 +2107,58 @@ void gdl_cold_store(recomp_context *c,uint8_t *,uint32_t a,unsigned width,uint64
         default:store_fixed<uint64_t>(c,a,v);break;
     }
 }
+extern "C++" {
+namespace {
+// An aligned KSEG0/KSEG1 address in kernel mode (or EXL/ERL) that lies outside RAM: Machine::translate returns
+// address&0x1fffffff for it without raising anything, direct_ram_address refuses it, and Machine::read/write go to
+// the device. This is what nearly every cold access of a fast block is (the Voodoo command FIFO above all).
+template<unsigned Width>
+inline bool kernel_device_address(const gdl::Machine &m,uint32_t address,uint32_t &physical) {
+    if((address&(0xc0000000u|(Width-1)))!=0x80000000u)return false;
+    const uint32_t status=(uint32_t)m.ctx.cp0[12];
+    if(!(status&(SR_EXL|SR_ERL))&&(status&0x18))return false;
+    physical=address&0x1fffffffu;
+    return (uint64_t)physical+Width>m.ram.size();
+}
+template<typename Word> [[gnu::noinline]] uint64_t cold_load_general(recomp_context *c,uint32_t a) {return load_fixed<Word>(c,a);}
+template<typename Word> [[gnu::noinline]] void cold_store_general(recomp_context *c,uint32_t a,uint64_t v) {store_fixed<Word>(c,a,v);}
+// The same operations as load_fixed/store_fixed, with the device case first and decided once. Every other case
+// (RAM outside the inline window, TLB segments, user/supervisor mode, misalignment) takes the general path unchanged.
+template<typename Word>
+inline uint64_t cold_load(recomp_context *c,uint32_t a,uint64_t pc_raw,uint32_t refund,uint32_t back) {
+    int bail;
+    refund_fast_block(c,uint32_t(pc_raw)+c->pc_bias,uint32_t(pc_raw>>32),refund,back,&bail);
+    auto &m=machine(c);uint32_t physical;
+    if(kernel_device_address<sizeof(Word)>(m,a,physical)) [[likely]] {
+        const Word value=Word(gdl::mmio_read(m,a,physical,sizeof(Word)));
+        rearm_after_bus_access(m,c);
+        return value;
+    }
+    return cold_load_general<Word>(c,a);
+}
+template<typename Word>
+inline void cold_store(recomp_context *c,uint32_t a,uint64_t v,uint64_t pc_raw,uint32_t refund,uint32_t back) {
+    int bail;
+    refund_fast_block(c,uint32_t(pc_raw)+c->pc_bias,uint32_t(pc_raw>>32),refund,back,&bail);
+    auto &m=machine(c);uint32_t physical;
+    if(kernel_device_address<sizeof(Word)>(m,a,physical)) [[likely]] {
+        if(m.ctx.llbit&&(physical>>5)==(m.ctx.ll_address>>5))m.ctx.llbit=0;
+        gdl::mmio_write(m,a,physical,sizeof(Word),v);
+        rearm_after_bus_access(m,c);
+        return;
+    }
+    cold_store_general<Word>(c,a,v);
+}
+}
+}
+uint64_t gdl_cold_load_w1(recomp_context *c,uint8_t *,uint32_t a,uint64_t pc_raw,uint32_t refund,uint32_t back) {return cold_load<uint8_t>(c,a,pc_raw,refund,back);}
+uint64_t gdl_cold_load_w2(recomp_context *c,uint8_t *,uint32_t a,uint64_t pc_raw,uint32_t refund,uint32_t back) {return cold_load<uint16_t>(c,a,pc_raw,refund,back);}
+uint64_t gdl_cold_load_w4(recomp_context *c,uint8_t *,uint32_t a,uint64_t pc_raw,uint32_t refund,uint32_t back) {return cold_load<uint32_t>(c,a,pc_raw,refund,back);}
+uint64_t gdl_cold_load_w8(recomp_context *c,uint8_t *,uint32_t a,uint64_t pc_raw,uint32_t refund,uint32_t back) {return cold_load<uint64_t>(c,a,pc_raw,refund,back);}
+void gdl_cold_store_w1(recomp_context *c,uint8_t *,uint32_t a,uint64_t v,uint64_t pc_raw,uint32_t refund,uint32_t back) {cold_store<uint8_t>(c,a,v,pc_raw,refund,back);}
+void gdl_cold_store_w2(recomp_context *c,uint8_t *,uint32_t a,uint64_t v,uint64_t pc_raw,uint32_t refund,uint32_t back) {cold_store<uint16_t>(c,a,v,pc_raw,refund,back);}
+void gdl_cold_store_w4(recomp_context *c,uint8_t *,uint32_t a,uint64_t v,uint64_t pc_raw,uint32_t refund,uint32_t back) {cold_store<uint32_t>(c,a,v,pc_raw,refund,back);}
+void gdl_cold_store_w8(recomp_context *c,uint8_t *,uint32_t a,uint64_t v,uint64_t pc_raw,uint32_t refund,uint32_t back) {cold_store<uint64_t>(c,a,v,pc_raw,refund,back);}
 uint8_t gdl_load8(recomp_context *c,uint8_t *,uint64_t a) { return load_fixed<uint8_t>(c,a); }
 uint16_t gdl_load16(recomp_context *c,uint8_t *,uint64_t a) { return load_fixed<uint16_t>(c,a); }
 uint32_t gdl_load32(recomp_context *c,uint8_t *,uint64_t a) { return load_fixed<uint32_t>(c,a); }

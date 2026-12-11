@@ -867,15 +867,19 @@ float4 sky_aerial_empty_end(float4 pos, float3 d, float a, float fill, float3 v,
 // every surface pixel whose sparse probe happened to land on it faded towards the horizon colour, which drew evenly spaced bright
 // lines parallel to the gap and stacked wedges along it (the mountain cliffs, worst near the camera). A tap is void only when it is
 // empty and not closed in by surface four pixels away on both sides along one of the four screen axes.
+// The test is asked up to 72 times per surface pixel by the edge searches below, at taps scattered over a disc hundreds of pixels
+// wide; nine depth reads per tap were most of the cost of the aerial pass at a map edge. Its answer is a function of the depth
+// buffer and the window only, so it is worked out once per frame for every pixel, as one bit each, by CSSkyVoidBits and
+// CSSkyVoidOpen (below; SkyPass::aerial runs them whenever edge.x > 0, the only case that asks) into the sky table behind the
+// void tiles, and read back here: bit (x & 31) of word ((x >> 5) & 3) of the float4 at (x >> 7) of the pixel's row. First the
+// rows of surface bits (in the window and depth > 0), then the rows of open-void bits. q is inside the window (every caller
+// clamps it), where "not a surface bit" is exactly "scene_depth(q) > 0.0 is false".
+uint sky_mask_stride() { return (uint(rtsize.x) + 127u) >> 7; }                                               // float4 per row
+uint sky_mask_base() { return 19u + ((uint(rtsize.x) + 63u) >> 6) * ((uint(rtsize.y) + 63u) >> 6); }         // after the void tiles
 bool sky_open_void(int2 q) {
-    if (scene_depth(q) > 0.0) return false;
-    const int2 lo = int2(window.xy), hi = int2(window.zw) - 1;
-    const int2 axes[4] = {int2(4, 0), int2(0, 4), int2(3, 3), int2(3, -3)};
-    [unroll] for (int k = 0; k < 4; ++k) {
-        const int2 a = q + axes[k], b = q - axes[k];
-        if (all(a >= lo) && all(a <= hi) && all(b >= lo) && all(b <= hi) && scene_depth(a) > 0.0 && scene_depth(b) > 0.0) return false;
-    }
-    return true;
+    const uint4 w = asuint(skylut[sky_mask_base() + (uint(rtsize.y) + (uint)q.y) * sky_mask_stride() + ((uint)q.x >> 7)]);
+    const uint c = ((uint)q.x >> 5) & 3u;
+    return (((c == 0u ? w.x : (c == 1u ? w.y : (c == 2u ? w.z : w.w))) >> ((uint)q.x & 31u)) & 1u) != 0u;
 }
 // map-edge fade (sky_aerial_surface_begin): Vogel disc of 32 taps, per tap (i * 2.3999632, sqrt((i + 0.5) / 32)) as float32
 static const float2 kSkyEdgeDisc[32] = {
@@ -1380,5 +1384,58 @@ void CSSkyVoidDist(uint3 id : SV_DispatchThreadID) {
         }
         skyout[idx].z = best2 < 1e17 ? sqrt(best2) * 64.0 : 1e9;
     }
+}
+// ---- open-void bits (sky_open_void): one thread per float4 of the mask = 128 pixels of one row.
+// Surface bits: the pixel is inside the window and holds a surface (the two conditions sky_open_void asked of every neighbour).
+[numthreads(8, 8, 1)]
+void CSSkyVoidBits(uint3 id : SV_DispatchThreadID) {
+    const uint me = sky_mask_stride();
+    if (id.x >= me || id.y >= uint(rtsize.y)) return;
+    const int2 lo = int2(window.xy), hi = int2(window.zw) - 1;
+    const int y = (int)id.y;
+    uint bits[4] = {0u, 0u, 0u, 0u};
+    if (y >= lo.y && y <= hi.y) {
+        [loop] for (uint c = 0u; c < 4u; ++c) {
+            uint b = 0u;
+            [loop] for (uint i = 0u; i < 32u; ++i) {
+                const int x = (int)(id.x * 128u + c * 32u + i);
+                if (x >= lo.x && x <= hi.x && scene_depth(int2(x, y)) > 0.0) b |= 1u << i;
+            }
+            bits[c] = b;
+        }
+    }
+    skyout[sky_mask_base() + id.y * me + id.x] = asfloat(uint4(bits[0], bits[1], bits[2], bits[3]));
+}
+// the surface bits of the 32 pixels from x = wx * 32 on in row y (nothing outside the target), and the same seen n pixels to the
+// right (n > 0) or left (n < 0): bit i = the surface bit of pixel (wx * 32 + i + n, y)
+uint sky_surface_word(int wx, int y) {
+    const uint me = sky_mask_stride();
+    if (wx < 0 || wx >= (int)(me * 4u) || y < 0 || y >= (int)rtsize.y) return 0u;
+    const uint4 w = asuint(skyout[sky_mask_base() + (uint)y * me + ((uint)wx >> 2)]);
+    const uint c = (uint)wx & 3u;
+    return c == 0u ? w.x : (c == 1u ? w.y : (c == 2u ? w.z : w.w));
+}
+uint sky_surface_shift(int wx, int y, int n) {
+    const uint c = sky_surface_word(wx, y);
+    if (n > 0) return (c >> (uint)n) | (sky_surface_word(wx + 1, y) << (uint)(32 - n));
+    return (c << (uint)(-n)) | (sky_surface_word(wx - 1, y) >> (uint)(32 + n));
+}
+// Open bits: empty, and not closed in by surface on both sides along one of the four screen axes (4, 0), (0, 4), (3, 3), (3, -3).
+// Rows outside the window are never asked and are not written.
+[numthreads(8, 8, 1)]
+void CSSkyVoidOpen(uint3 id : SV_DispatchThreadID) {
+    const uint me = sky_mask_stride();
+    const int y = (int)id.y;
+    if (id.x >= me || y < int(window.y) || y > int(window.w) - 1) return;
+    uint open[4] = {0u, 0u, 0u, 0u};
+    [loop] for (uint c = 0u; c < 4u; ++c) {
+        const int wx = (int)(id.x * 4u + c);
+        const uint closed = (sky_surface_shift(wx, y, 4) & sky_surface_shift(wx, y, -4))
+                          | (sky_surface_word(wx, y + 4) & sky_surface_word(wx, y - 4))
+                          | (sky_surface_shift(wx, y + 3, 3) & sky_surface_shift(wx, y - 3, -3))
+                          | (sky_surface_shift(wx, y - 3, 3) & sky_surface_shift(wx, y + 3, -3));
+        open[c] = ~(sky_surface_word(wx, y) | closed);
+    }
+    skyout[sky_mask_base() + (uint(rtsize.y) + id.y) * me + id.x] = asfloat(uint4(open[0], open[1], open[2], open[3]));
 }
 )HLSL";

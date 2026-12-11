@@ -31,7 +31,8 @@ enum class FrontEndAction { None, StartGame, Multiplayer, Options, Exit, Resume,
                             QuickJoin,                        // title: the best open public game (docs/multiplayer.md)
                             ChangeHero,                       // lobby: pick another saved hero for the party
                             ContinueSplit,                    // title: Continue in split screen (experimental, runtime/splitscreen.h)
-                            CoopOptions };                    // pause, split screen only: the Local Co-op options
+                            CoopOptions,                      // pause, split screen only: the Local Co-op options
+                            DropOut };                        // pause of a local guest in a party: give up their seat
 
 // What the platform knows about the controllers for couch join (refreshed every pump).
 // The title's online note (docs/multiplayer.md): shown only when the service answered.
@@ -63,6 +64,7 @@ public:
     bool confirming() const {return confirm_;}
     int player() const {return player_;}
     int party_=0;
+    int guest_controller_=0;
     void set_player(int player){player_=player<0?0:player>3?3:player;}
     void set_game_ready(bool ready);
     void set_status(std::string text){status_=std::move(text);}
@@ -71,6 +73,10 @@ public:
     void set_online_presence(OnlinePresence presence){presence_=presence;}
     // Pause menu in a network party (the game cannot stop for one player): 0 no party, 1 guest, 2 host.
     void set_party(int role){party_=role;}
+    // The pause menu was opened by a local guest of an online party (their controller, 0 = not a guest): it offers
+    // Drop Out (their seat only) instead of Leave Party (docs/multiplayer.md).
+    void set_guest_controller(int controller){guest_controller_=controller;}
+    int guest_controller() const {return guest_controller_;}
     // Pause menu in split-screen local co-op: offers "Local Co-op" (its own options screen).
     void set_split(bool on){split_=on;}
     // Title only: an "Update available" card in the bottom-right corner. It names the installed version

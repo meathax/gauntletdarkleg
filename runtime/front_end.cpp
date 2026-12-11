@@ -307,8 +307,12 @@ std::vector<FrontEnd::Item> FrontEnd::items() const {
         list.push_back({FrontEndAction::Achievements,"Achievements",""});
         list.push_back({FrontEndAction::Options,"Options",""});
         if(split_&&!party_)list.push_back({FrontEndAction::CoopOptions,"Local Co-op",""});
-        list.push_back({FrontEndAction::ExitToMenu,party_?"Leave Party":"Exit to Menu",""});
-        list.push_back({FrontEndAction::Multiplayer,"Multiplayer Party",""});
+        if(party_&&guest_controller_>0) {   // a local guest: their own seat only; the PC's player keeps the party
+            list.push_back({FrontEndAction::DropOut,"Drop Out",""});
+        } else {
+            list.push_back({FrontEndAction::ExitToMenu,party_?"Leave Party":"Exit to Menu",""});
+            list.push_back({FrontEndAction::Multiplayer,"Multiplayer Party",""});
+        }
     }
     return list;
 }

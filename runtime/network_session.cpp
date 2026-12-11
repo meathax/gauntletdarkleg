@@ -52,6 +52,22 @@ NetworkSession::NetworkSession(SessionRole role,unsigned local_player,std::uint1
 }
 
 bool NetworkSession::submit_local(std::uint64_t input_tick,const PadState& pad,std::string& error) {
+    std::array<PadState,kPlayers> pads{};
+    pads[local_player_]=pad;
+    return submit_local(input_tick,pads,error);
+}
+
+bool NetworkSession::add_player(unsigned player,bool local) {
+    if(role_!=SessionRole::Host||!player_bit(player)||(active_players_&(1u<<player)))return false;
+    active_players_=std::uint16_t(active_players_|(1u<<player));
+    host_inputs_.set_active_players(active_players_);
+    fresh_=std::uint16_t(fresh_|(1u<<player));
+    last_pads_[player]=PadState{};last_pads_[player].connected=true;
+    if(local)local_extra_=std::uint16_t(local_extra_|(1u<<player));
+    return true;
+}
+
+bool NetworkSession::submit_local(std::uint64_t input_tick,const std::array<PadState,kPlayers>& pads,std::string& error) {
     if(!(active_players_&(1u<<local_player_))) {
         error="local player is disconnected";
         return false;
@@ -67,13 +83,18 @@ bool NetworkSession::submit_local(std::uint64_t input_tick,const PadState& pad,s
     // Delay grew (or first input after the neutral pre-fill): repeat this pad into the gap
     // so the host never waits for a tick nobody will send.
     for(auto tick=last_local_target_+1;tick<=target;++tick) {
-        const PlayerInputFrame frame{tick,local_player_,pad};
-        if(role_==SessionRole::Host) {
-            if(!host_inputs_.submit(frame,error))return false;
-        } else {
-            outbound_.push_back({encode_input(frame),true});
-            sent_local_.push_back(frame);
-            if(sent_local_.size()>64)sent_local_.pop_front();
+        for(unsigned player=0;player<kPlayers;++player) {
+            if(!(local_players()&(1u<<player)))continue;
+            // the host seats its own guests itself; a guest PC's extra seats count once the host's ticks carry them
+            // (sent before that, an input is simply late and dropped)
+            if(role_==SessionRole::Host&&!(active_players_&(1u<<player)))continue;
+            const PlayerInputFrame frame{tick,player,pads[player]};
+            if(role_==SessionRole::Host) {
+                if(!host_inputs_.submit(frame,error))return false;
+            } else {
+                outbound_.push_back({encode_input(frame),true});
+                if(player==local_player_){sent_local_.push_back(frame);if(sent_local_.size()>64)sent_local_.pop_front();}
+            }
         }
     }
     last_local_target_=target;
@@ -84,14 +105,10 @@ void NetworkSession::set_input_delay(std::uint64_t ticks) noexcept {
     input_delay_ticks_=std::clamp(ticks,kMinInputDelayTicks,kMaxInputDelayTicks);
 }
 
-bool NetworkSession::receive_input(unsigned sender_player,const std::vector<std::uint8_t>& bytes,
+bool NetworkSession::receive_input(std::uint16_t sender_players,const std::vector<std::uint8_t>& bytes,
                                    std::string& error) {
     if(role_!=SessionRole::Host) {
         error="clients cannot accept authoritative player input";
-        return false;
-    }
-    if(!player_bit(sender_player)||!(active_players_&(1u<<sender_player))) {
-        error="input arrived for a disconnected player";
         return false;
     }
     const auto frame=decode_input(bytes);
@@ -99,7 +116,10 @@ bool NetworkSession::receive_input(unsigned sender_player,const std::vector<std:
         error="malformed network input packet";
         return false;
     }
-    if(frame->player!=sender_player) {
+    // A seat removed a moment ago (a local guest dropped out): its PC may still send a few inputs. Late, not hostile;
+    // nothing is taken from them.
+    if(player_bit(frame->player)&&!(active_players_&(1u<<frame->player))){error.clear();return true;}
+    if(!player_bit(frame->player)||!(sender_players&(1u<<frame->player))) {
         error="network peer tried to submit another player's input";
         return false;
     }
@@ -161,13 +181,15 @@ std::optional<InputPacket> NetworkSession::make_authoritative_tick(std::uint64_t
             "authoritative ticks must be produced in order";
         return {};
     }
+    fresh_=std::uint16_t(fresh_&active_players_&~host_inputs_.present(tick));   // a seat's first input ends its neutral start
     auto inputs=host_inputs_.take(tick);
-    if(!inputs&&fill) {
+    const auto waiting=std::uint16_t(active_players_&~host_inputs_.present(tick)&~fresh_);
+    if(!inputs&&(fill||waiting==0)) {
         auto partial=host_inputs_.take_partial(tick);
         const auto missing=std::uint16_t(active_players_&~partial.active_players);
         for(unsigned player=0;player<kPlayers;++player)
             if(missing&(1u<<player)){partial.pads[player]=last_pads_[player];partial.pads[player].connected=true;}
-        if(filled)*filled=missing;
+        if(filled)*filled=std::uint16_t(missing&~fresh_);
         inputs=partial;
     }
     if(!inputs) {
@@ -209,6 +231,8 @@ void NetworkSession::set_active_players(std::uint16_t mask) {
     if(!valid_player_mask(mask))throw std::invalid_argument("network active-player mask must fit four players");
     if(!(mask&(1u<<local_player_)))throw std::invalid_argument("network local player must remain active");
     active_players_=mask;
+    fresh_=std::uint16_t(fresh_&mask);
+    if(role_==SessionRole::Host)local_extra_=std::uint16_t(local_extra_&mask);
     host_inputs_.set_active_players(mask);
 }
 

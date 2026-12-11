@@ -63,6 +63,8 @@ public:
     Executor() {
         // Spinning is only useful when the spinning threads have cores of their own.
         spin_ = std::thread::hardware_concurrency() >= 6;
+        // GDL_RASTER_WORKER_SPIN: pause iterations a worker waits for the next flush before sleeping.
+        worker_spin_ = environment_number("GDL_RASTER_WORKER_SPIN", worker_spin, 10000000);
         try {
             for (unsigned id = 1; id < max_threads; ++id)
                 workers_.emplace_back([this, id] { worker(id); });
@@ -83,33 +85,47 @@ public:
         // Different raster instances may flush concurrently. A process has one
         // bounded worker pool; serialize dispatches without changing job order.
         std::lock_guard dispatch(dispatch_);
+        if (jobs.size() > std::numeric_limits<uint32_t>::max())
+            throw std::overflow_error("Raster work list overflow");
+        const uint32_t count = uint32_t(jobs.size());
+        uint32_t generation;
+        unsigned sleepers = 0;
         {
             std::lock_guard lock(state_);
             jobs_ = &jobs;
-            next_.store(0, std::memory_order_relaxed);
+            count_ = count;
             threads_ = threads;
             anisotropy_ = anisotropy;
-            remaining_.store(threads - 1, std::memory_order_relaxed);
+            // Completion counts claimed-and-unfinished JOBS, not threads: a worker that wakes after
+            // the others have drained the list has nothing to report, so the dispatcher never waits
+            // for a sleeping worker's kernel wake-up (measured on Linux/WSL 2: ~20 % of the main
+            // thread's time sat in this wait). The cursor carries the generation in its high half,
+            // so a late worker can only claim jobs of the flush it was woken for, while it is live.
+            pending_.store(count, std::memory_order_relaxed);
             error_ = nullptr;
-            generation_.fetch_add(1, std::memory_order_release);
+            generation = uint32_t(generation_.fetch_add(1, std::memory_order_release) + 1);
+            cursor_.store(uint64_t(generation) << 32, std::memory_order_release);
+            // Only a worker blocked in its condition variable needs a wake (a futex syscall on the
+            // dispatcher); one still spinning or running sees the new generation under this mutex.
+            for (unsigned id = 1; id < threads; ++id)
+                if (sleeping_[id - 1]) sleepers |= 1u << id;
         }
         // Sleeping workers outside this selection need not contend for the
         // state mutex on every flush. Shutdown still wakes the entire pool.
-        // A worker that is still in its short post-flush spin sees the new
-        // generation without a kernel wake; notify on its condvar is then cheap.
         for (unsigned id = 1; id < threads; ++id)
-            ready_[id - 1].notify_one();
-        execute(0, jobs, anisotropy);
-        // The jobs are usually all claimed by now; the last worker is typically
+            if (sleepers & (1u << id)) ready_[id - 1].notify_one();
+        execute(0, jobs, count, generation, anisotropy);
+        // The jobs are usually all claimed by now; a worker is typically
         // still finishing its final unit. A brief spin avoids a sleep/wake cycle.
         if (spin_)
-            for (unsigned i = 0; i < main_spin && remaining_.load(std::memory_order_acquire) != 0; ++i)
+            for (unsigned i = 0; i < main_spin && pending_.load(std::memory_order_acquire) != 0; ++i)
                 cpu_relax();
         std::exception_ptr error;
         {
             std::unique_lock lock(state_);
-            complete_.wait(lock, [this] { return remaining_.load(std::memory_order_acquire) == 0; });
+            complete_.wait(lock, [this] { return pending_.load(std::memory_order_acquire) == 0; });
             jobs_ = nullptr;
+            count_ = 0;
             error = error_;
         }
         if (error) std::rethrow_exception(error);
@@ -128,16 +144,32 @@ private:
         std::lock_guard lock(state_);
         if (!error_) error_ = std::current_exception();
     }
-    void execute(unsigned id, const std::vector<Job> &jobs, unsigned anisotropy) noexcept {
+    // Claim the next job of `generation`; false once that flush has no unclaimed job left.
+    bool claim(uint32_t generation, uint32_t count, uint32_t &index) noexcept {
+        uint64_t cursor = cursor_.load(std::memory_order_relaxed);
+        do {
+            if (uint32_t(cursor >> 32) != generation || uint32_t(cursor) >= count) return false;
+        } while (!cursor_.compare_exchange_weak(cursor, cursor + 1, std::memory_order_relaxed));
+        index = uint32_t(cursor);
+        return true;
+    }
+    void execute(unsigned id, const std::vector<Job> &jobs, uint32_t count, uint32_t generation,
+                 unsigned anisotropy) noexcept {
+        uint32_t index;
         try {
+            // Set up before claiming: a claimed job must always be finished and counted.
             setup_math::ScopedDeviceEnvironment environment;
             RenderContext context(anisotropy, true);
-            for (;;) {
-                const size_t index = next_.fetch_add(1, std::memory_order_relaxed);
-                if (index >= jobs.size()) break;
+            if (!claim(generation, count, index)) return;
+            do {
                 try { jobs[index].callback(jobs[index].parameter, int(id)); }
                 catch (...) { remember_error(); }
-            }
+                // The finisher of the last job wakes the dispatcher (under the mutex: no lost wakeup).
+                if (pending_.fetch_sub(1, std::memory_order_acq_rel) == 1 && id != 0) {
+                    std::lock_guard notify(state_);
+                    complete_.notify_one();
+                }
+            } while (claim(generation, count, index));
         } catch (...) { remember_error(); }
     }
     void worker(unsigned id) noexcept {
@@ -146,41 +178,44 @@ private:
             // Flushes arrive in bursts (one per draw/state change): spin briefly for the next one
             // before paying for a condition-variable sleep and wake.
             if (spin_)
-                for (unsigned i = 0; i < worker_spin && generation_.load(std::memory_order_acquire) == seen &&
+                for (unsigned i = 0; i < worker_spin_ && generation_.load(std::memory_order_acquire) == seen &&
                                      !stopping_.load(std::memory_order_relaxed); ++i)
                     cpu_relax();
             std::unique_lock lock(state_);
-            ready_[id - 1].wait(lock, [this, &seen] {
-                return stopping_.load(std::memory_order_relaxed) || generation_.load(std::memory_order_relaxed) != seen;
-            });
+            while (!stopping_.load(std::memory_order_relaxed) && generation_.load(std::memory_order_relaxed) == seen) {
+                sleeping_[id - 1] = true;
+                ready_[id - 1].wait(lock);
+                sleeping_[id - 1] = false;
+            }
             if (stopping_.load(std::memory_order_relaxed)) return;
             seen = generation_.load(std::memory_order_relaxed);
-            if (id >= threads_) continue;
+            // A late wake can find the flush already finished (jobs_ cleared) or a newer one live;
+            // claim() only ever hands out jobs of the generation read here, while it is current.
+            if (id >= threads_ || !jobs_) continue;
             const auto *jobs = jobs_;
+            const uint32_t count = count_, generation = uint32_t(seen);
             const unsigned anisotropy = anisotropy_;
             lock.unlock();
-            execute(id, *jobs, anisotropy);
-            // Only the last finisher touches the mutex (to avoid a lost wakeup of the dispatcher).
-            if (remaining_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-                std::lock_guard notify(state_);
-                complete_.notify_one();
-            }
+            execute(id, *jobs, count, generation, anisotropy);
         }
     }
     std::mutex dispatch_, state_;
     std::array<std::condition_variable, max_threads - 1> ready_;
+    std::array<bool, max_threads - 1> sleeping_{}; // guarded by state_
     std::condition_variable complete_;
     std::vector<std::thread> workers_;
     const std::vector<Job> *jobs_ = nullptr;
     // The job cursor is hammered by every participating thread: keep it, and the
     // completion counter, off the cache lines of the mutexes and condition variables.
-    alignas(64) std::atomic<size_t> next_{0};
-    alignas(64) std::atomic<unsigned> remaining_{0};
+    alignas(64) std::atomic<uint64_t> cursor_{0}; // generation << 32 | next job index
+    alignas(64) std::atomic<uint32_t> pending_{0}; // jobs not yet finished in the live flush
     alignas(64) std::atomic<uint64_t> generation_{0};
+    uint32_t count_ = 0;
     unsigned threads_ = 1, anisotropy_ = 1;
     std::exception_ptr error_;
     std::atomic<bool> stopping_{false};
     bool spin_ = false;
+    unsigned worker_spin_ = worker_spin;
 };
 
 std::shared_ptr<Executor> acquire_executor() {

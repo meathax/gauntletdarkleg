@@ -11,6 +11,7 @@
 #pragma once
 #include "scene_capture.h"
 #include "split_layout.h"
+#include "split_signal.h"
 
 #include <algorithm>
 #include <cmath>
@@ -18,13 +19,21 @@
 
 namespace gdl::scene_render::split {
 
-// Players of a split frame in screen order (lowest number first); fewer than two: not split.
+// Players of a split frame this PC shows (split_signal.h view_mask: online, its own seats only), in screen order
+// (lowest number first).
 inline int players(const gdl::scene::SceneFrame& f, int out[4]) {
     int n = 0;
-    for (int k = 0; k < 4; ++k) if (f.split_mask >> k & 1u) out[n++] = k;
+    const uint32_t m = f.split_mask & view_mask();
+    for (int k = 0; k < 4; ++k) if (m >> k & 1u) out[n++] = k;
     return n;
 }
-inline bool active(const gdl::scene::SceneFrame& f) { int p[4]; return players(f, p) >= 2; }
+// Panes are drawn: two or more players, or (online) this PC's one player when the drawn view is another player's.
+// One player whose camera is the drawn view needs no pane: the standard frame is already theirs.
+inline bool active(const gdl::scene::SceneFrame& f) {
+    int p[4];
+    const int n = players(f, p);
+    return n >= 2 || (n == 1 && g_view_mask.load(std::memory_order_relaxed) != 0 && uint32_t(p[0]) != f.split_owner);
+}
 
 // Player k's camera in the drawn view's camera space: maps k's camera space to the drawn camera space.
 inline gdl::scene::Mat34 relative(const gdl::scene::SceneFrame& f, int k) {
@@ -43,7 +52,12 @@ struct Pane {
 inline int layout(const gdl::scene::SceneFrame& f, uint32_t W, uint32_t H, float game_w, Pane out[4]) {
     int p[4];
     const int n = players(f, p);
-    if (n < 2 || W < 16 || H < 16) return 0;
+    if (!active(f) || W < 16 || H < 16) return 0;
+    if (n == 1) {   // online, one own player: their camera over the whole picture at the normal view's scale
+        Pane& q = out[0];
+        q = Pane{}; q.player = p[0]; q.w = W; q.h = H; q.zoom = 1.0f;
+        return 1;
+    }
     Rect<uint32_t> r[4];
     const bool side = side_by_side(n, float(W) / float(H));
     rects<uint32_t>(n, W, H, float(W) / float(H), r, side ? 1 : 0);

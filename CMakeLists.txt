@@ -37,14 +37,47 @@ if(GDL_PGO_PROFILE)
   else()
     message(FATAL_ERROR "GDL_PGO_STALE_POLICY must be ignore, warn or error (got ${GDL_PGO_STALE_POLICY})")
   endif()
-  add_compile_options("-fprofile-use=${GDL_PGO_PROFILE}" -Wno-profile-instr-unprofiled -Wno-profile-instr-out-of-date ${GDL_PGO_STALE_FLAG})
+  # Clang keys the counters of a file-local function (static, anonymous namespace, lambda) by the path its source
+  # file was compiled from, so a profile trained in another checkout silently misses every such function when this
+  # tree is built (2026-12-11: 784 hand-written functions holding 26 % of all counts, the board clock and bus
+  # hooks among them). tools/pgo/rekey_profile.py rewrites those paths to this source tree (counters and hashes
+  # untouched; a plain copy when they already match). GDL_PGO_REKEY=OFF uses the profile exactly as trained.
+  option(GDL_PGO_REKEY "Re-key file-local PGO records to this source tree" ON)
+  set(GDL_PGO_PROFILE_USE "${GDL_PGO_PROFILE}")
+  if(GDL_PGO_REKEY AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tools/pgo/rekey_profile.py")
+    find_package(Python3 3.11 REQUIRED COMPONENTS Interpreter)
+    get_filename_component(GDL_COMPILER_DIR "${CMAKE_CXX_COMPILER}" DIRECTORY)
+    find_program(GDL_LLVM_PROFDATA NAMES llvm-profdata HINTS "${GDL_COMPILER_DIR}" /usr/lib/llvm-22/bin)
+    if(GDL_LLVM_PROFDATA)
+      if(GDL_GENERATED_DIR)
+        set(GDL_PGO_GENERATED_DIR "${GDL_GENERATED_DIR}")
+      else()
+        set(GDL_PGO_GENERATED_DIR "${CMAKE_CURRENT_SOURCE_DIR}/recomp/generated")
+      endif()
+      execute_process(COMMAND "${Python3_EXECUTABLE}" -I "${CMAKE_CURRENT_SOURCE_DIR}/tools/pgo/rekey_profile.py"
+          --profile "${GDL_PGO_PROFILE}" --source-root "${CMAKE_CURRENT_SOURCE_DIR}" --generated-dir "${GDL_PGO_GENERATED_DIR}"
+          --out "${CMAKE_CURRENT_BINARY_DIR}/pgo/rekeyed.profdata" --llvm-profdata "${GDL_LLVM_PROFDATA}"
+        RESULT_VARIABLE GDL_PGO_REKEY_RESULT OUTPUT_VARIABLE GDL_PGO_REKEY_OUTPUT ERROR_VARIABLE GDL_PGO_REKEY_ERROR
+        OUTPUT_STRIP_TRAILING_WHITESPACE)
+      if(GDL_PGO_REKEY_RESULT EQUAL 0)
+        set(GDL_PGO_PROFILE_USE "${CMAKE_CURRENT_BINARY_DIR}/pgo/rekeyed.profdata")
+        message(STATUS "GDL PGO ${GDL_PGO_REKEY_OUTPUT}")
+      else()
+        message(WARNING "GDL PGO re-key failed; using the profile as trained: ${GDL_PGO_REKEY_ERROR}")
+      endif()
+    else()
+      message(WARNING "GDL PGO re-key skipped (llvm-profdata not found); file-local functions trained in another checkout lose their profile")
+    endif()
+  endif()
+  add_compile_options("-fprofile-use=${GDL_PGO_PROFILE_USE}" -Wno-profile-instr-unprofiled -Wno-profile-instr-out-of-date ${GDL_PGO_STALE_FLAG})
   message(STATUS "GDL PGO profile: ${GDL_PGO_PROFILE} (stale functions: ${GDL_PGO_STALE_POLICY})")
 endif()
-# Linux x86-64 microarchitecture level for the second player binary (tools/package/build_linux_player.sh).
-# Empty = baseline x86-64. "x86-64-v3" builds the AVX2/FMA/BMI2 variant that the baseline player re-executes on
-# CPUs that support it (runtime/isa_variant.h). Floating-point contraction stays off everywhere so the variant
+# x86-64 microarchitecture level for the second player binary (Linux: tools/package/build_linux_player.sh;
+# Windows: tools/package/make_play_build.py --v3). Empty = baseline x86-64. "x86-64-v3" builds the AVX2/FMA/BMI2
+# variant that the baseline player hands over to on CPUs that support it (runtime/isa_variant.h: exec on Linux,
+# a waited-for child process on Windows). Floating-point contraction stays off everywhere so the variant
 # computes bit-identical results (FMA would change rounding: replays, saves and online sessions must agree).
-set(GDL_X86_64_LEVEL "" CACHE STRING "Linux x86-64 microarchitecture level (empty or x86-64-v3)")
+set(GDL_X86_64_LEVEL "" CACHE STRING "x86-64 microarchitecture level of this player (empty or x86-64-v3)")
 if(GDL_X86_64_LEVEL)
   if(NOT GDL_X86_64_LEVEL STREQUAL "x86-64-v3")
     message(FATAL_ERROR "GDL_X86_64_LEVEL must be empty or x86-64-v3 (got ${GDL_X86_64_LEVEL})")

@@ -82,14 +82,19 @@
 #else
 #define GDL_FP_COLD() do { } while (0)
 #endif
+/* The cold call names the width and packs the instruction word with its
+ * address (gdl_k_pc carries ctx->pc_bias; taking it off again leaves the
+ * translator's constant, and the runtime adds the bias back). */
+#define GDL_COLD_BY_WIDTH(T,name) (sizeof(T) == 4 ? name##_w4 : sizeof(T) == 1 ? name##_w1 : sizeof(T) == 2 ? name##_w2 : name##_w8)
+#define GDL_COLD_PC_RAW() (((uint64_t)gdl_k_raw << 32) | (uint64_t)(uint32_t)(gdl_k_pc - ctx->pc_bias))
 #define GDL_FAST_LOAD(T,e) __extension__ ({ const uint32_t gdl_le = (uint32_t)(e); T gdl_lv; \
     if (__builtin_expect(GDL_FAST_RAM(gdl_le, sizeof(T)), 1)) __builtin_memcpy(&gdl_lv, rdram + (gdl_le & UINT32_C(0x7FFFFF)), sizeof(T)); \
-    else { GDL_FP_COLD(); gdl_lv = (T)gdl_cold_load(ctx, rdram, gdl_le, (unsigned)sizeof(T), gdl_k_pc, gdl_k_raw, gdl_k_r, gdl_k_n, &(int){0}); \
+    else { GDL_FP_COLD(); gdl_lv = (T)GDL_COLD_BY_WIDTH(T, gdl_cold_load)(ctx, rdram, gdl_le, GDL_COLD_PC_RAW(), gdl_k_r, gdl_k_n); \
            gdl_bail = (gdl_k_n != 0); } \
     gdl_lv; })
 #define GDL_FAST_STORE(T,e,v) do { const uint32_t gdl_se = (uint32_t)(e); const T gdl_sv = (T)(v); \
     if (__builtin_expect(GDL_FAST_RAM(gdl_se, sizeof(T)), 1)) __builtin_memcpy(rdram + (gdl_se & UINT32_C(0x7FFFFF)), &gdl_sv, sizeof(T)); \
-    else { GDL_FP_COLD(); gdl_cold_store(ctx, rdram, gdl_se, (unsigned)sizeof(T), (uint64_t)gdl_sv, gdl_k_pc, gdl_k_raw, gdl_k_r, gdl_k_n, &(int){0}); \
+    else { GDL_FP_COLD(); GDL_COLD_BY_WIDTH(T, gdl_cold_store)(ctx, rdram, gdl_se, (uint64_t)gdl_sv, GDL_COLD_PC_RAW(), gdl_k_r, gdl_k_n); \
            gdl_bail = (gdl_k_n != 0); } } while (0)
 #define gdl_load8(c,r,a) GDL_FAST_LOAD(uint8_t,(a))
 #define gdl_load16(c,r,a) GDL_FAST_LOAD(uint16_t,(a))

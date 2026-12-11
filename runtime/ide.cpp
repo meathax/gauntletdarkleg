@@ -11,6 +11,11 @@
 #endif
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#else
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #endif
 
 // Independently implemented from the ATA register behavior in MAME 0.289
@@ -55,13 +60,30 @@ void IdeController::map_image(const std::filesystem::path& image) {
     if (!view) { CloseHandle(mapping); return; }
     mapping_ = mapping; mapped_ = static_cast<const uint8_t*>(view);
 #else
-    (void)image;
+    // Linux/macOS: the same read-only mapping. Without it every sector read was an lseek plus a read on the
+    // simulation thread (a stall source on slow storage such as an SD card).
+    if (const char* v = std::getenv("GDL_IDE_NO_MAP"); v && *v && *v != '0') return;
+    const int fd = ::open(image.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return;
+    struct stat info{};
+    const uint64_t length = image_sectors_ * 512;
+    void* view = MAP_FAILED;
+    if (::fstat(fd, &info) == 0 && uint64_t(info.st_size) == length && length &&
+        length <= uint64_t(std::numeric_limits<size_t>::max()))
+        view = ::mmap(nullptr, size_t(length), PROT_READ, MAP_PRIVATE, fd, 0);
+    ::close(fd); // the mapping keeps the file open
+    if (view == MAP_FAILED) return;
+    ::madvise(view, size_t(length), MADV_RANDOM);
+    mapped_ = static_cast<const uint8_t*>(view);
+    mapping_ = reinterpret_cast<void*>(uintptr_t(length)); // POSIX: the mapped length, for munmap
 #endif
 }
 void IdeController::unmap_image() noexcept {
 #ifdef _WIN32
     if (mapped_) UnmapViewOfFile(mapped_);
     if (mapping_) CloseHandle(static_cast<HANDLE>(mapping_));
+#else
+    if (mapped_) ::munmap(const_cast<uint8_t*>(mapped_), size_t(reinterpret_cast<uintptr_t>(mapping_)));
 #endif
     mapped_ = nullptr; mapping_ = nullptr;
 }

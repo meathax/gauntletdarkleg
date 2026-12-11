@@ -57,7 +57,13 @@ struct MaterialEntryHeader {
     float metallic_force, roughness_force;      // < 0: none (the class profile applies where the map is absent)
     uint32_t flags;
     uint32_t map_offset[kMapCount], map_size[kMapCount], map_format[kMapCount];
-    uint32_t pad[10];
+    // map_skip: 4 bits per map, the number of top levels that map leaves out (its first stored level is width >> skip).
+    // The roughness map of a large entry is stored one level down: roughness is smooth, so the package keeps its
+    // download small (tools/materials/shrink_pack.py). So is the height map of a large entry without emission: the
+    // relief passes read it at least one level down anyway (scene_shaders.h parallax_uv, displacement), and
+    // MaterialInfo::height_lod_bias keeps their level choice on the same stored data. The normal map keeps full detail.
+    uint32_t map_skip;
+    uint32_t pad[9];
 };
 #pragma pack(pop)
 static_assert(sizeof(MaterialPackHeader) == 32);
@@ -75,6 +81,7 @@ struct MaterialInfo {
     float metallic_force = -1.0f, roughness_force = -1.0f;
     uint32_t map_mask = 0;
     uint32_t profile = 0;             // authoring profile id (tools/materials/profiles.py), 0 = unknown
+    uint32_t height_lod_bias = 0;     // top levels the pack left off the height map, beyond those max_dim drops anyway
 };
 
 // One map of an entry, level 0 = the first level that is kept.
@@ -204,14 +211,16 @@ public:
             if (!(h.map_mask & (1u << k))) continue;
             const uint32_t format = h.map_format[k];
             if (format != kMapFormatBC5 && format != kMapFormatRGBA8) return nullptr;
-            if (format == kMapFormatBC5 && ((h.width & 3) || (h.height & 3))) return nullptr;
+            const uint32_t skip = (h.map_skip >> (4 * k)) & 15u;
+            if (skip >= h.mip_count) return nullptr;
+            uint32_t w = std::max(1u, static_cast<uint32_t>(h.width) >> skip), hh = std::max(1u, static_cast<uint32_t>(h.height) >> skip);
+            if (format == kMapFormatBC5 && ((w & 3) || (hh & 3))) return nullptr;
             if (static_cast<uint64_t>(h.map_offset[k]) + h.map_size[k] > rec.size) return nullptr;
             // levels in the blob; sizes must add up to the declared size
             struct Raw { uint32_t w, h; size_t off, size; };
             std::vector<Raw> raw;
             size_t off = h.map_offset[k];
-            uint32_t w = h.width, hh = h.height;
-            for (uint32_t l = 0; l < h.mip_count; ++l) {
+            for (uint32_t l = skip; l < h.mip_count; ++l) {
                 const size_t s = material_level_size(format, w, hh);
                 if (off + s > static_cast<size_t>(h.map_offset[k]) + h.map_size[k]) return nullptr;
                 raw.push_back({w, hh, off, s});
@@ -223,6 +232,17 @@ public:
             while (max_dim && first + 1 < raw.size() && std::max(raw[first].w, raw[first].h) > max_dim &&
                    (format != kMapFormatBC5 || (raw[first + 1].w >= 4 && raw[first + 1].h >= 4)))
                 ++first;
+            if (k == kMapHeightEmissive && skip) {
+                // The first level the full chain would have kept under max_dim; the shader corrects its explicit
+                // height levels by the difference, so a pack with the top level left out shades like the full one.
+                uint32_t full_first = 0, fw = h.width, fh = h.height;
+                while (max_dim && full_first + 1 < h.mip_count && std::max(fw, fh) > max_dim &&
+                       (format != kMapFormatBC5 || (fw / 2 >= 4 && fh / 2 >= 4))) {
+                    ++full_first; fw = std::max(1u, fw / 2); fh = std::max(1u, fh / 2);
+                }
+                const uint32_t stored_first = skip + static_cast<uint32_t>(first);
+                info.height_lod_bias = stored_first > full_first ? std::min(stored_first - full_first, 15u) : 0u;
+            }
             MaterialMapData& m = entry->maps[k];
             m.format = format; m.width = raw[first].w; m.height = raw[first].h;
             for (size_t l = first; l < raw.size(); ++l) {

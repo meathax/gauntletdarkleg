@@ -1,3 +1,4 @@
+#include "scene_render/split_signal.h"
 #include "sound_engine.h"
 
 #include "audio_decode.h"
@@ -1391,7 +1392,80 @@ struct SoundEngine::Impl {
         uint32_t level = 0xFFFFFFFFu, realm = 0;  // of the current update (for player steps raised by event())
         surface_hints::WaterSet water;
         uint32_t water_serial = 0xFFFFFFFFu;
+        // Barrel breaks (section 4 of update_world_taps): the broken bit of every barrel item, the recent host break
+        // cues, and the arcade's own barrel cues held back until the item scan has run.
+        struct BarrelSlot { uint32_t info = 0; bool broken = true; };
+        struct BarrelFire { float pos[3]; float t; int type; };
+        std::vector<BarrelSlot> barrels;
+        bool barrels_primed = false;
+        BarrelFire barrel_fires[8]{};
+        unsigned barrel_fire_n = 0;
+        std::vector<SoundEvent> barrel_pending;
+        void reset_barrels() {
+            barrels.clear(); barrels_primed = false; barrel_pending.clear();
+            for (auto &f : barrel_fires) f.t = -10.f;
+        }
     } world_tap;
+
+    // Arcade barrel cue (S_BARREL_WOOD<r> / S_BARREL_EXPLO<r> / S_BARREL_GAS<r>): 0 wood, 1 explosive, 2 poison, else -1.
+    static int barrel_cue_type(const std::string &name) {
+        std::string un = upper(name);
+        if (un.rfind("S_", 0) == 0) un.erase(0, 2);
+        if (un.rfind("BARREL_WOOD", 0) == 0) return 0;
+        if (un.rfind("BARREL_EXPLO", 0) == 0) return 1;
+        if (un.rfind("BARREL_GAS", 0) == 0) return 2;
+        return -1;
+    }
+    bool has_host_barrels() const { return by_key.count("BREAK/BARREL_WOOD") > 0; }
+    // The arcade's barrel cue only arrives when its sound command got a voice, so a break could stay silent (the map's
+    // replace rule mutes the arcade sample either way). The item scan below raises a guaranteed host cue instead; the
+    // arcade cue is held here and played only when no barrel broke with it (other breakables share S_BARREL_WOOD).
+    bool hold_barrel_cue(const SoundEvent &e) {
+        if (!has_host_barrels() || barrel_cue_type(e.name) < 0) return false;
+        if (world_tap.barrel_pending.size() < 16) world_tap.barrel_pending.push_back(e);
+        return true;
+    }
+    void update_barrel_breaks(const GuestRam &r, float gt) {
+        static const char *const kCue[3] = {"BARREL_WOOD", "BARREL_EXPLO", "BARREL_GAS"};
+        constexpr uint32_t kItemBase = 0x8021CDA8u, kItemCount = 0x8021CDA0u, kItemStride = 0xD8u;
+        auto &w = world_tap;
+        const uint32_t base = r.u32(kItemBase);
+        const int32_t n = int32_t(r.u32(kItemCount));
+        if (has_host_barrels() && n > 0 && n <= 4096 && r.ok(base, size_t(n) * kItemStride)) {
+            if (w.barrels.size() != size_t(n)) { w.barrels.assign(size_t(n), {}); w.barrels_primed = false; }
+            for (int32_t i = 0; i < n; ++i) {
+                auto &s = w.barrels[size_t(i)];
+                const uint32_t it = base + uint32_t(i) * kItemStride, info = r.u32(it);
+                const uint16_t flags = r.u16(it + 0xACu);
+                uint32_t sub = 0;
+                const bool barrel = int16_t(flags) != -1 && info && r.ok(info, 0x38) &&
+                                    (r.u32(info) == 2u || r.u32(info) == 10u) && (sub = r.u32(info + 4u)) >= 0x2Bu && sub <= 0x2Du;
+                if (!barrel) { s.info = 0; s.broken = true; continue; }
+                const bool broken = (flags & 1u) != 0;  // set by ItemDamage when the barrel breaks / blows up
+                if (w.barrels_primed && s.info == info && !s.broken && broken) {
+                    SoundEvent ev;
+                    ev.bank = "BREAK"; ev.name = kCue[sub - 0x2Bu]; ev.game_time = gt;
+                    for (int k = 0; k < 3; ++k) ev.pos[k] = r.f32(it + 0x48u + 4u * uint32_t(k));
+                    ev.has_pos = std::isfinite(ev.pos[0]) && std::isfinite(ev.pos[1]) && std::isfinite(ev.pos[2]);
+                    if (fire(ev.bank, ev.name, ev)) {
+                        auto &f = w.barrel_fires[w.barrel_fire_n++ % 8u];
+                        std::copy(ev.pos, ev.pos + 3, f.pos); f.t = gt; f.type = int(sub - 0x2Bu);
+                    }
+                }
+                s.info = info; s.broken = broken;
+            }
+            w.barrels_primed = true;
+        }
+        for (const SoundEvent &e : w.barrel_pending) {
+            const int type = barrel_cue_type(e.name);
+            bool hosted = false;
+            for (const auto &f : w.barrel_fires)
+                if (f.type == type && std::fabs(gt - f.t) <= 0.4f &&
+                    (!e.has_pos || std::hypot(e.pos[0] - f.pos[0], e.pos[2] - f.pos[2]) < 4.f)) { hosted = true; break; }
+            if (!hosted) fire(e.bank, e.name, e);
+        }
+        w.barrel_pending.clear();
+    }
 
     FloorMat resolve_mat_at(const float pos[3]) const {
         if (surface_hints::in_water(world_tap.water, world_tap.level, pos)) return FloorMat::Water;
@@ -1408,6 +1482,7 @@ struct SoundEngine::Impl {
             for (auto &p : world_tap.players) { p.active = false; p.prev_t = -1.f; }
             for (float &t : world_tap.last_death_kind_t) t = -10.f;
             world_tap.next_idle_voice_t = -1.f;
+            world_tap.reset_barrels();
             return;
         }
         if (level_id != world_tap.last_level) {
@@ -1417,6 +1492,7 @@ struct SoundEngine::Impl {
             for (float &t : world_tap.last_death_kind_t) t = -10.f;
             world_tap.last_enemy_step_t = -10.f;
             world_tap.next_idle_voice_t = -1.f;
+            world_tap.reset_barrels();
         }
         {   // the renderer's water surfaces (only re-copied when it published a new set)
             const surface_hints::WaterSet w = surface_hints::read_water();
@@ -1424,6 +1500,9 @@ struct SoundEngine::Impl {
         }
         const float gt = r.f32(sound_tap::kGameTime);
         if (!std::isfinite(gt) || gt < 0.f) return;
+
+        // 4. Barrel breaks (wood, explosive, poison): guaranteed host cues BREAK/BARREL_* (tools/audio/combat/pools.py).
+        update_barrel_breaks(r, gt);
 
         // 1. Cache active players: position, hero class, heading and ground speed (run vs walk for their steps).
         for (int p = 0; p < 4; ++p) {
@@ -2225,7 +2304,8 @@ void SoundEngine::event(const SoundEvent &e) {
     // A player footstep plays the material-aware host cue (STEP/PLR_*) instead of the map's arcade-step rules; those
     // rules still mute the arcade sample (replace) and play only when the map has no host step cues.
     // Likewise, non-boss enemy deaths play guaranteed per-kind host cues (DEATH/*) from update_world_taps().
-    const bool host_handled = d.player_step(e) || d.host_enemy_death(e);
+    // Barrel cues wait for the item scan (hold_barrel_cue), which plays the host break cue or releases them.
+    const bool host_handled = d.player_step(e) || d.host_enemy_death(e) || (it != d.by_key.end() && d.hold_barrel_cue(e));
     if (it != d.by_key.end()) {
         ++d.st.matched;
         if (!host_handled)
@@ -2283,7 +2363,8 @@ void SoundEngine::update(const uint8_t *ram, size_t size) {
     // Split screen: every player's view is a listener (header 0x8000E000 "SPL1", +8 player mask, records 0x140 apart).
     d.nlis = 0;
     if (r.ok(kSplitHeader, 0x1C) && r.u32(kSplitHeader) == 0x314C5053u && r.u32(0x8021CC18u) - r.u32(kSplitHeader + 0x14) <= 2u) {
-        const uint32_t mask = r.u32(kSplitHeader + 8) & r.u32(kSplitHeader + 0x18);   // +0x18: players in play
+        // +0x18: players in play; online, this PC hears from its own players' views only (split_signal.h view_mask)
+        const uint32_t mask = r.u32(kSplitHeader + 8) & r.u32(kSplitHeader + 0x18) & gdl::scene_render::split::view_mask();
         for (uint32_t k = 0; k < 4; ++k) {
             if (!(mask & (1u << k))) continue;
             const uint32_t rec = kSplitHeader + 0x40u + kCamStride * k;

@@ -13,6 +13,8 @@
 //   "idle_exit"      1 = stand still on the exit until everybody is there (default 1)
 //   "goal"           "exit" (default) | "explore" (visit every item before the exit)
 //   "seed"           seed of the deterministic tie-break generator (default 1)
+//   "hold"           bit mask of players (1 = player 1) who join and then stand still in the level, while the others
+//                    play on alone (split-screen: how far apart the players can get)
 //
 // GDL_AUTOPLAY_RECORD=PATH writes every pad change the bot makes, at the exact input-read cycle, as a
 // GDL_INPUT_REPLAY_V1 file. Without the assists the bot only presses buttons, so replaying that file
@@ -120,7 +122,7 @@ class Bot final : public gdl::ReplayBot {
     uint32_t last_frame=~0u,last_state=~0u,frames=0,state_frames=0;
     uint64_t cycle=0;
     std::string mode="play",goal="exit";
-    unsigned players=1;int realm=-1,char_steps=0;float coin_health=400,cell=1.0f;long continues=1000000;double join_after=0;
+    unsigned players=1,hold=0;int realm=-1,char_steps=0;float coin_health=400,cell=1.0f;long continues=1000000;double join_after=0;
     uint32_t rng=1;
 
     struct Step {uint32_t buttons;int frames;};
@@ -542,6 +544,7 @@ class Bot final : public gdl::ReplayBot {
     uint32_t play(Player &p,unsigned index) {
         const Cell here=cell_of(p.x,p.z,p.y);
         visited.insert(here);blocked_cells.erase(here);
+        if(hold>>index&1u)return 0;   // "hold": this player stands still (split-screen separation runs)
         for(const auto &i:items)if(std::hypot(i.x-p.x,i.z-p.z)<(solid(i)?2.5f:1.2f)&&std::fabs(i.y-p.y)<4)items_visited.insert(i.index);
         if(mode=="probe") {
             // Eight directions, 45 frames each, without and with Fight; log the motion.
@@ -564,7 +567,7 @@ class Bot final : public gdl::ReplayBot {
         for(unsigned j=0;j<4;++j) {
             const uint32_t Q=G_PLAYERS+PLAYER_STRIDE*j;
             if(int(r32(Q+P_STATE))==PS_ON_EXIT&&ptr(r32(Q+P_ON_ITEM))&&ptr(item_base))exit_wait=int((r32(Q+P_ON_ITEM)-item_base)/ITEM_STRIDE);
-            if(leader<0&&drive[j]&&pl[j].state==PS_PLAY)leader=int(j);
+            if(leader<0&&drive[j]&&!(hold>>j&1u)&&pl[j].state==PS_PLAY)leader=int(j);
         }
         bool follow=false;
         if(exit_wait>=0&&find_item(exit_wait)) {
@@ -790,7 +793,8 @@ class Bot final : public gdl::ReplayBot {
         }
         if(log&&frames%150==0) {
             log<<seconds()<<" t gs "<<std::hex<<state<<std::dec;
-            for(unsigned i=0;i<4;++i)if(drive[i])log<<" | P"<<i+1<<" s"<<pl[i].state<<" ("<<pl[i].x<<' '<<pl[i].y<<' '<<pl[i].z<<") hp "<<pl[i].hp<<" tgt "<<pl[i].target<<" b "<<pl[i].held;
+            for(unsigned i=0;i<4;++i)if(drive[i])log<<" | P"<<i+1<<" s"<<pl[i].state<<" ("<<pl[i].x<<' '<<pl[i].y<<' '<<pl[i].z<<") hp "<<pl[i].hp<<" tgt "<<pl[i].target<<" b "<<pl[i].held<<" vl "<<int(r32(G_PLAYERS+PLAYER_STRIDE*i+0x938u));
+            for(unsigned i=0;i<4;++i)if(drive[i]){int n=0;for(const auto &e:enemies)if(std::hypot(e.x-pl[i].x,e.z-pl[i].z)<12.f&&std::fabs(e.y-pl[i].y)<6.f)++n;log<<" | P"<<i+1<<" near "<<n;}
             log<<" vis "<<visited.size()<<" blk "<<blocked_edges.size()<<'/'<<blocked_cells.size()<<" enemies "<<enemies.size()<<" gens "<<std::count_if(enemies.begin(),enemies.end(),[](const Enemy &e){return e.generator>=0;})
                <<" agree "<<(agree_n?agree_sum/float(agree_n):0.0f);
             if(assist)log<<" | assist level "<<std::hex<<r32(G_LEVEL)<<std::dec<<" phase "<<phase<<" target "<<target_i<<'/'<<targets.size()<<" hp writes "<<hp_writes<<" teleports "<<teleports<<" exit mode "<<int(r32(G_EXIT_MODE));
@@ -819,7 +823,7 @@ public:
         if(const char *p=std::getenv("GDL_AUTOPLAY_DUMP_AT")){std::stringstream s(p);std::string t;while(std::getline(s,t,','))dump_at.push_back(std::strtod(t.c_str(),nullptr));}
         if(script.count("mode"))mode=script["mode"];
         if(script.count("goal"))goal=script["goal"];
-        players=unsigned(std::clamp(num("players",1),0.0,4.0));
+        players=unsigned(std::clamp(num("players",1),0.0,4.0));hold=unsigned(num("hold",0));
         realm=int(num("realm",-1));char_steps=int(num("char_steps",0));
         coin_health=float(num("coin_health",400));continues=long(num("continues",1000000));join_after=num("join_after",0);
         cell=float(std::clamp(num("cell",1.0),0.25,8.0));rng=uint32_t(int64_t(std::clamp(num("seed",1),-4e9,4e9)));

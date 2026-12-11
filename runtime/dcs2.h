@@ -239,6 +239,7 @@ private:
     std::vector<std::unique_ptr<Dcs2>> shadows_;
     std::vector<std::unique_ptr<ShadowWorker>> shadow_workers_;
     uint64_t last_shadow_sync_=0;
+    bool block_unsynced_=false;   // a primary PCM block was produced after the last journal hand-over
     std::vector<StemRole> pending_roles_;
     std::deque<PcmBlock> primary_blocks_,shadow_blocks_;
     StemPcmCallback stem_pcm_;
@@ -275,6 +276,9 @@ private:
     // that bus time has not reached; cycles_ always remains bus time.
     using Undo=Adsp2104UndoWord;
     bool run_ahead_=false,spec_guard_=false,spec_log_=false,spec_blocked_=false;
+    // Shadows only: the run in progress read the shadow's FIFO copy; the cycle of the next journal entry.
+    bool spec_fifo_reads_=false;
+    uint64_t spec_limit_=UINT64_MAX;
     uint64_t ahead_=0,spec_consumed_=0,spec_holdoff_=0;
     unsigned spec_cap_=64;
     uint32_t spec_polling_count_=0;

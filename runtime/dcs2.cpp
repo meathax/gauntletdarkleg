@@ -32,6 +32,11 @@ constexpr uint16_t OUTPUT_EMPTY=0x400,INPUT_EMPTY=0x800;
 constexpr unsigned run_ahead_min_cap=64,run_ahead_max_cap=16384;
 constexpr uint64_t run_ahead_low_water=256,run_ahead_max_depth=1u<<17,run_ahead_holdoff=256;
 constexpr uint64_t boot_clone_limit=4000000;   // DSP cycles (0.25 s)
+// Journal hand-over to the stem shadow workers (flush_shadow_journal); scheduling only, results do not depend on it.
+// 32768 DSP cycles = 2 ms of board time: at most that much work is left for a shadow when the primary finishes a
+// PCM block (7.68 ms), and the worker threads are woken a few hundred times a second instead of several thousand.
+constexpr size_t shadow_batch_entries=256;
+constexpr uint64_t shadow_batch_cycles=32768,shadow_block_poll=2048;
 // Read once: the stem verify check sits on the per-sync path, and getenv scans
 // the whole environment (it was 68% of sim-thread time).
 const bool stem_verify_clone=std::getenv("GDL_STEM_VERIFY_CLONE")!=nullptr;
@@ -78,6 +83,9 @@ void Dcs2::shadow_drain_outputs(){
 }
 void Dcs2::shadow_run_to(uint64_t cycle){
     if(cycle>cycles_&&error_.empty()){
+        // Nothing reaches a shadow before its next journal stamp, so its run-ahead stops there (speculate) and no
+        // journal entry ever finds it ahead of bus time.
+        spec_limit_=cycle;
         if(run_ahead_)quiet_bus_ticks();   // lets the shadow run its private instructions ahead as the primary does
         advance_dsp_cycles(cycle-cycles_);
     }
@@ -263,7 +271,7 @@ void Dcs2::apply_roles(){
             if(stem_verify_clone)shadows_.push_back(std::move(shadow));
             else shadow_workers_.push_back(std::make_unique<ShadowWorker>(std::move(shadow)));
         }
-        journal_.clear();journal_.reserve(64);journaling_=true;last_shadow_sync_=cycles_;++stem_stats_.created;
+        journal_.clear();journal_.reserve(shadow_batch_entries+8);journaling_=true;last_shadow_sync_=cycles_;block_unsynced_=false;++stem_stats_.created;
     }catch(const std::exception& e){
         stop_shadow_workers(false);shadows_.clear();journaling_=false;
         std::fprintf(stderr,"DCS stems unavailable: %s\n",e.what());
@@ -271,13 +279,22 @@ void Dcs2::apply_roles(){
 }
 bool Dcs2::flush_shadow_journal(bool force){
     if(shadow_workers_.empty())return true;
-    if(!force&&journal_.size()<32&&(cycles_-last_shadow_sync_)<8192&&primary_blocks_.empty())return true;
+    // Hand the journal over when it is long, when the shadows would otherwise fall behind bus time, and once right
+    // after each finished block of the primary: the entries up to here (bus time is at or past the block) are all a
+    // shadow needs to produce its block of the same position. While a block still waits for the shadows after that,
+    // a hand-over every shadow_block_poll cycles covers a shadow whose audio timer runs a few cycles later than the
+    // primary's. Hand-over points only decide when the shadows run, never what they compute: each entry is applied
+    // at its own cycle stamp.
+    const uint64_t since=cycles_-last_shadow_sync_;
+    const bool block_due=block_unsynced_||(!primary_blocks_.empty()&&since>=shadow_block_poll);
+    if(!force&&journal_.size()<shadow_batch_entries&&since<shadow_batch_cycles&&!block_due)return true;
+    block_unsynced_=false;
     journal_.push_back({JSync,0,cycles_});
     stem_stats_.journal_entries+=journal_.size();
     stem_stats_.journal_peak=std::max<uint64_t>(stem_stats_.journal_peak,journal_.size());
     auto batch=std::make_shared<std::vector<JEntry>>();
     batch->swap(journal_);
-    journal_.reserve(64);
+    journal_.reserve(shadow_batch_entries+8);
     last_shadow_sync_=cycles_;
     for(auto& w:shadow_workers_)w->enqueue(batch);
     return true;
@@ -745,12 +762,16 @@ uint16_t Dcs2::read_data(uint16_t address){
     case 0x402:++stats_.dsp_control_reads;output_control_cycles_=cycles_;return output_control_;
     case 0x403:{
         ++stats_.dsp_status_reads;
+        if(spec_guard_)spec_fifo_reads_=true;
         uint16_t value=(latch_&INPUT_EMPTY?0:0x80)|(latch_&OUTPUT_EMPTY?0x40:0);
         if(transfer_.state)value|=8;
         else if(fifo_status_)value|=fifo_status_(cpu_.pc())&0x38;
         return value;
     }
-    case 0x404:case 0x405:case 0x406:case 0x407:++stats_.dsp_fifo_reads;return fifo_read_?fifo_read_(cpu_.pc()):0xffff;
+    case 0x404:case 0x405:case 0x406:case 0x407:
+        ++stats_.dsp_fifo_reads;
+        if(spec_guard_)spec_fifo_reads_=true;
+        return fifo_read_?fifo_read_(cpu_.pc()):0xffff;
     default:return 0xffff;
     }
 }
@@ -878,7 +899,7 @@ void Dcs2::transfer_audio(){
         // Bounded above (0x800 words): no heap allocation per audio block.
         std::array<int16_t,0x800> samples;
         for(unsigned i=0;i<count;++i){samples[i]=int16_t(read_data(uint16_t(address)));address+=audio_increment_;}
-        if(journaling_&&!is_shadow_)primary_blocks_.push_back({std::vector<int16_t>(samples.begin(),samples.begin()+count),dsp_clock_hz,sample_period_});
+        if(journaling_&&!is_shadow_){primary_blocks_.push_back({std::vector<int16_t>(samples.begin(),samples.begin()+count),dsp_clock_hz,sample_period_});block_unsynced_=true;}
         else pcm_(samples.data(),count/2,dsp_clock_hz,sample_period_);
         pcm_frames_+=count/2;
         ++stats_.pcm_blocks;stats_.pcm_frames+=count/2;
@@ -1034,6 +1055,15 @@ bool Dcs2::advance_dsp_cycles(uint64_t count){
                         stats_.self_jump_folds+=amount/2+(amount&1);
                         cycles_+=amount;cycle_debt_=unsigned(amount&1);continue;
                     }
+                    if(is_shadow_&&run_ahead_&&cycles_>=spec_holdoff_){
+                        // A shadow advances in long strides between journal
+                        // stamps and never receives the quiet-window queries
+                        // that start run-ahead for the primary, so it asks
+                        // here: the same exact batch executor instead of one
+                        // scalar step (with event processing) per instruction.
+                        speculate();
+                        if(ahead_)continue;
+                    }
                     {
                         const unsigned limit=cpu_.quiet_prefix_limit(
                             unsigned(std::min<uint64_t>(32,amount)));
@@ -1104,7 +1134,11 @@ bool Dcs2::private_data(uint16_t address,bool write)const noexcept{
     // or control register, or reads as open bus.
     if(address==0xb5d)return false;
     if((write?write_map_:read_map_)[address].kind!=Mapping::Unmapped)return true;
-    return address>=0x3800&&address<0x3a00;
+    if(address>=0x3800&&address<0x3a00)return true;
+    // A shadow reads its own copy of the sound FIFO (status 0x403, data 0x404-0x407), which only journal entries
+    // fill, and its latches change only at journal entries, timers and the DSP's own mailbox accesses: all outside
+    // a shadow's run (speculate). The primary's FIFO belongs to the host and stays coupled.
+    return is_shadow_&&!write&&address>=0x403&&address<=0x407;
 }
 void Dcs2::require_bus_time(const char* operation)const{
     if(spec_guard_||ahead_)throw std::logic_error(std::string("DCS run-ahead reached a board effect: ")+operation);
@@ -1116,11 +1150,14 @@ void Dcs2::set_run_ahead(bool enabled){
 }
 void Dcs2::commit_speculation()noexcept{
     // Bus time has reached the run-ahead point: nothing can roll back now.
-    spec_undo_.clear();spec_consumed_=0;spec_blocked_=false;++stats_.ahead_commits;
+    spec_undo_.clear();spec_consumed_=0;spec_blocked_=false;spec_fifo_reads_=false;++stats_.ahead_commits;
     spec_cap_=std::min(spec_cap_*2,run_ahead_max_cap);
 }
 void Dcs2::settle(){
     if(!ahead_)return;
+    // FIFO words a shadow's run consumed are not in the undo log; such a run ends before the next journal entry
+    // (speculate), so nothing can ask for this. Fail the shadow rather than continue from a wrong state.
+    if(spec_fifo_reads_)throw std::logic_error("DCS shadow run-ahead that read the FIFO was asked to roll back");
     // Undo every speculative memory write, restore the registers and polling
     // counter saved when this run started, then replay exactly the cycles bus
     // time has already covered. The replay is deterministic: it starts from
@@ -1156,11 +1193,36 @@ void Dcs2::speculate(){
     if(room<=taken){++stats_.stop_deadline;return;}
     const uint64_t depth=spec_consumed_+ahead_;
     if(depth>=run_ahead_max_depth){++stats_.stop_cap;return;}
-    const uint64_t budget=std::min({room-taken,uint64_t(spec_cap_),run_ahead_max_depth-depth});
+    uint64_t budget=std::min({room-taken,uint64_t(spec_cap_),run_ahead_max_depth-depth});
+    if(is_shadow_){
+        // A shadow's host is the journal: every host action is an entry with a cycle stamp, applied when bus time
+        // is exactly there (shadow_run_to). A run that ends at the next stamp can therefore never be rolled back,
+        // which is what lets it include reads of the shadow's own FIFO copy (private_data).
+        if(spec_limit_<=cycles_||spec_limit_-cycles_<=taken){++stats_.stop_cap;return;}
+        budget=std::min(budget,spec_limit_-cycles_-taken);
+    }
     spec_blocked_=false;
+    // The interpreter runs the plan/admit/execute loop itself (one call per
+    // batch); the polling-loop fold and every stop's statistics stay here.
+    Adsp2104::SpecGate gate;
+    gate.fast_read=fast_read_.data();gate.fast_write=fast_write_.data();
+    gate.slow_private=[](void* board,uint16_t address,bool write){return static_cast<Dcs2*>(board)->private_data(address,write);};
+    gate.context=this;gate.poll_address=0xb5d;gate.program_guard=uint32_t(program_.size());
     if(!ahead_){
+        // A new run whose first instruction is not admitted executes nothing, so
+        // there is nothing to undo or replay: report that stop exactly as the
+        // batch would (same flags and statistics) without the register snapshot.
+        uint32_t opcode=0;uint16_t address=0;
+        const Adsp2104::SpecStop first=cpu_.peek_planned(gate,opcode,address);
+        if(first==Adsp2104::SpecStop::Unsafe||first==Adsp2104::SpecStop::Data){
+            ++stats_.ahead_sessions;spec_blocked_=true;
+            if(first==Adsp2104::SpecStop::Unsafe){++stats_.stop_unsafe;++stats_.unsafe_opcode[(opcode>>16)&0xff];}
+            else ++stats_.stop_address[address>=0x400&&address<0x408?0:address>=0x480&&address<0x484?1:
+                address==0xb5d?2:address>=0x3fe0?3:4];
+            return;
+        }
         cpu_.save(spec_snapshot_);spec_polling_count_=polling_count_;
-        spec_undo_.clear();spec_consumed_=0;++stats_.ahead_sessions;
+        spec_undo_.clear();spec_consumed_=0;spec_fifo_reads_=false;++stats_.ahead_sessions;
     }
     struct Guard {
         Dcs2& board;
@@ -1168,12 +1230,6 @@ void Dcs2::speculate(){
         ~Guard(){board.spec_guard_=board.spec_log_=false;}
     } guard(*this);
     uint64_t done=0;
-    // The interpreter runs the plan/admit/execute loop itself (one call per
-    // batch); the polling-loop fold and every stop's statistics stay here.
-    Adsp2104::SpecGate gate;
-    gate.fast_read=fast_read_.data();gate.fast_write=fast_write_.data();
-    gate.slow_private=[](void* board,uint16_t address,bool write){return static_cast<Dcs2*>(board)->private_data(address,write);};
-    gate.context=this;gate.poll_address=0xb5d;gate.program_guard=uint32_t(program_.size());
     while(done<budget){
         uint32_t opcode=0;uint16_t address=0;
         const uint64_t before=done;

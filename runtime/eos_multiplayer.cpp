@@ -165,6 +165,8 @@ struct EosMultiplayer::Impl {
     bool device_id_created=false;
     bool in_game=false;
     unsigned local_slot=0;
+    std::uint16_t reserved_players=0;     // local guests' seats (EosMultiplayer::set_reserved_players)
+    std::vector<std::string> overflow;    // members without a seat (the party is full)
     std::uint64_t last_tick_ms=0,next_login_retry_ms=0,login_backoff_ms=500;
     std::uint64_t next_roster_refresh_ms=0;
     std::string player_name,build_id,current_lobby,status,error_text,room_name;
@@ -810,7 +812,7 @@ struct EosMultiplayer::Impl {
         for(auto& candidate:candidates) {
             if(candidate.assigned)continue;
             for(unsigned slot=0;slot<used.size();++slot)
-                if(!used[slot]) {
+                if(!used[slot]&&!(reserved_players&(1u<<slot))) {   // local guests' seats are taken (set_reserved_players)
                     candidate.member.player=slot;
                     candidate.assigned=true;
                     used[slot]=true;
@@ -818,6 +820,9 @@ struct EosMultiplayer::Impl {
                 }
         }
 
+        // no seat left for a member (local guests hold the rest): the host lets it go (tick() kicks it)
+        overflow.clear();
+        for(const auto& candidate:candidates)if(!candidate.assigned&&!candidate.member.local)overflow.push_back(candidate.member.id);
         const bool was_host=host_role;
         host_role=false;
         std::vector<EosMember> members;
@@ -1131,6 +1136,10 @@ void EosMultiplayer::tick(std::uint64_t now_ms) {
     self.last_tick_ms=now_ms;
     if(!self.platform)return;
     EOS_Platform_Tick(self.platform);
+    if(!self.overflow.empty()) {   // members the full party has no seat for
+        const auto overflow=std::move(self.overflow);self.overflow.clear();
+        if(hosting())for(const auto& id:overflow)remove_member(id);
+    }
     if(!self.logged_in&&!self.authenticating&&self.next_login_retry_ms&&
        now_ms>=self.next_login_retry_ms) {
         self.next_login_retry_ms=0;
@@ -1159,6 +1168,11 @@ void EosMultiplayer::set_in_game(bool in_game) {
     if(self.in_game==in_game)return;
     self.in_game=in_game;
     if(hosting())self.update_lobby_attributes();
+}
+
+void EosMultiplayer::set_reserved_players(std::uint16_t mask) {
+    if(impl_->reserved_players==(mask&0xFu))return;
+    impl_->reserved_players=std::uint16_t(mask&0xFu);impl_->roster_dirty=true;
 }
 
 bool EosMultiplayer::remove_member(const std::string& peer) {

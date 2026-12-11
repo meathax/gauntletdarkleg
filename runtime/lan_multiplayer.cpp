@@ -295,6 +295,7 @@ struct LanMultiplayer::Impl {
     std::uint32_t roster_seen=0;               // guest: newest roster installed
     sockaddr_in host_endpoint{};
     std::uint16_t occupied_players=0;
+    std::uint16_t reserved_players=0;   // host: local guests' seats (set_reserved_players)
     unsigned player_slot=0;
     std::map<unsigned,Peer> peers;
     std::map<std::string,FoundRoom> found;
@@ -446,7 +447,7 @@ struct LanMultiplayer::Impl {
         if(!host_role||!joined)return;
         std::vector<std::uint8_t> payload;
         put_string(payload,current_room);put_string(payload,player_name);put_string(payload,build_id);
-        put8(payload,std::uint8_t(peers.size()));put8(payload,std::uint8_t(kLanMaxPlayers));
+        put8(payload,std::uint8_t(std::min<std::size_t>(kLanMaxPlayers,peers.size()+std::size_t(__builtin_popcount(reserved_players)))));put8(payload,std::uint8_t(kLanMaxPlayers));
         put8(payload,started_?1:0);
         // Echo the searcher's stamp so it can show this room's round trip (older searchers send none).
         Reader stamp_reader(query);std::uint32_t stamp=0;
@@ -494,7 +495,7 @@ struct LanMultiplayer::Impl {
                 const auto roster_bytes=roster_payload();accept.insert(accept.end(),roster_bytes.begin(),roster_bytes.end());
                 send_datagram(endpoint,LanDatagramKind::JoinAccept,std::move(accept),true,now_ms);return;
             }
-        const auto slot=first_free_lan_player(occupied_players);
+        const auto slot=first_free_lan_player(std::uint16_t(occupied_players|reserved_players));
         if(!slot){reject_join(endpoint,"Room is full",now_ms);return;}
         name=trim_player_name(std::move(name));
         // open() limits names to 63 bytes. A longer one would push the roster past
@@ -723,6 +724,12 @@ bool LanMultiplayer::open(const std::string& player_name,const std::string& buil
     setsockopt(self.socket,SOL_SOCKET,SO_BROADCAST,reinterpret_cast<const char*>(&enabled),sizeof(enabled));
     sockaddr_in bind_address{};
     bind_address.sin_family=AF_INET;bind_address.sin_port=htons(port);bind_address.sin_addr.s_addr=htonl(INADDR_ANY);
+    // GDL_LAN_BIND=127.0.0.1 (tools/net/party_test.py): this PC only. Windows Firewall never asks about a loopback
+    // socket, so unattended tests run without a permission prompt; parties on one PC join by address.
+    if(const char *only=std::getenv("GDL_LAN_BIND");only&&*only) {
+        in_addr a{};
+        if(inet_pton(AF_INET,only,&a)==1)bind_address.sin_addr=a;
+    }
     bool shared_port=false;
     if(bind(self.socket,reinterpret_cast<sockaddr*>(&bind_address),sizeof(bind_address))==SOCKET_ERROR) {
         // The port belongs to another copy of the game on this PC: carry on from a free port. This copy can search,
@@ -871,6 +878,7 @@ const std::string& LanMultiplayer::room_id() const {return impl_->current_room;}
 const std::vector<LanRoom>& LanMultiplayer::rooms() const {return impl_->public_rooms;}
 const std::vector<LanMember>& LanMultiplayer::members() const {return impl_->roster;}
 unsigned LanMultiplayer::local_player() const {return impl_->player_slot;}
+void LanMultiplayer::set_reserved_players(std::uint16_t mask){impl_->reserved_players=std::uint16_t(mask&0xFu);}
 
 bool LanMultiplayer::send(const std::string& peer,const std::vector<std::uint8_t>& bytes,bool reliable) {
     return impl_->send_user(peer,bytes,reliable,impl_->last_now_ms);

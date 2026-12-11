@@ -52,7 +52,7 @@ inline bool side_by_side(int players, float aspect) {
 //   (mostly far floor and sky above the heroes) with quadrant-sized heroes, at 1.0 only half the normal width.
 constexpr float kZoom = 0.5f;
 constexpr float kSideZoom = 0.70710678f;
-inline float zoom_for(int players, bool side) { return players == 2 && side ? kSideZoom : kZoom; }
+inline float zoom_for(int players, bool side) { return players == 1 ? 1.0f : players == 2 && side ? kSideZoom : kZoom; }   // 1: online own view (split_view.h)
 
 // How much of the normal view's width and height the widest / tallest pane shows (at least 1; the culling bound).
 inline void reach(int players, bool side, float& ex, float& ey) {

@@ -20,6 +20,16 @@
 #else
 #define GDL_VOODOO_FAST_ENV 0
 #endif
+// Inline save/restore of the exact glibc x86-64 effect (fegetenv, fesetenv(FE_DFL_ENV), fesetenv(saved));
+// checked bit for bit (MXCSR, x87 control word, x87 status bits 0-13) by tools/perf/fenv_equivalence_glibc.cpp.
+// The glibc sequence (fnstenv/fldenv three times) cost about 330 ns per scope on Linux, measured 2026-12-11.
+#if !GDL_VOODOO_FAST_ENV && defined(__linux__) && defined(__GLIBC__) && defined(__x86_64__) && \
+    !defined(GDL_VOODOO_CRT_ENV)
+#include <xmmintrin.h>
+#define GDL_VOODOO_GLIBC_FAST_ENV 1
+#else
+#define GDL_VOODOO_GLIBC_FAST_ENV 0
+#endif
 
 namespace gdl::graphics::setup_math {
 // The guest CPU installs its FCSR rounding mode on the simulation thread. The
@@ -30,7 +40,26 @@ class ScopedDeviceEnvironment {
 public:
     ScopedDeviceEnvironment() {
         if (depth_) { ++depth_; return; }
-#if GDL_VOODOO_FAST_ENV
+#if GDL_VOODOO_GLIBC_FAST_ENV
+        // glibc FE_DFL_ENV: x87 control word gets every exception mask, round to nearest and extended
+        // precision (other bits kept); the x87 exception flags are cleared (rest of the status word
+        // kept); MXCSR becomes exactly 0x1f80 (flags, FTZ, DAZ cleared, masks set, nearest).
+        saved_mxcsr_ = _mm_getcsr();
+        __asm__ __volatile__("fnstcw %0" : "=m"(saved_cw_));
+        uint16_t sw;
+        __asm__ __volatile__("fnstsw %0" : "=a"(sw));
+        saved_flags_ = uint16_t(sw & 0x3fu);
+        const uint16_t cw = uint16_t((saved_cw_ | 0x033fu) & ~0x0c00u);
+        if (saved_flags_) {
+            X87Env e;
+            __asm__ __volatile__("fnstenv %0" : "=m"(e) : : "memory");
+            e.cw = cw; e.sw = uint16_t(e.sw & ~0x3fu); e.ip = 0; e.cs = 0; e.op = 0; e.dp = 0; e.ds = 0;
+            __asm__ __volatile__("fldenv %0" : : "m"(e) : "memory");
+        } else if (cw != saved_cw_) {
+            __asm__ __volatile__("fldcw %0" : : "m"(cw));
+        }
+        _mm_setcsr(0x1f80u);
+#elif GDL_VOODOO_FAST_ENV
         // Fast path (2026-11-18, agent perf_pacing): the same states as the CRT sequence below
         // (fegetenv, fesetenv(FE_DFL_ENV), MXCSR 0x1f80; fesetenv(saved), MXCSR restore), checked
         // bit for bit by tools/perf/fenv_equivalence.cpp. The CRT path cost about 270 ns per scope.
@@ -75,7 +104,28 @@ public:
     ScopedDeviceEnvironment(const ScopedDeviceEnvironment&) = delete;
     ScopedDeviceEnvironment& operator=(const ScopedDeviceEnvironment&) = delete;
 private:
-#if GDL_VOODOO_FAST_ENV
+#if GDL_VOODOO_GLIBC_FAST_ENV
+    struct X87Env { uint16_t cw, r0, sw, r1, tw, r2; uint32_t ip; uint16_t cs, op; uint32_t dp; uint16_t ds, r3; };
+    void restore() noexcept {
+        // glibc fesetenv(saved): control word bits 0-5 and 8-11 and the exception flags come from the
+        // saved environment, every other x87 bit stays as it is; MXCSR is the saved one.
+        uint16_t sw, current;
+        __asm__ __volatile__("fnstsw %0" : "=a"(sw));
+        __asm__ __volatile__("fnstcw %0" : "=m"(current));
+        const uint16_t cw = uint16_t((current & ~0x0f3fu) | (saved_cw_ & 0x0f3fu));
+        if ((sw & 0x3fu) != saved_flags_) {
+            X87Env e;
+            __asm__ __volatile__("fnstenv %0" : "=m"(e) : : "memory");
+            e.cw = cw; e.sw = uint16_t((e.sw & ~0x3fu) | saved_flags_);
+            __asm__ __volatile__("fldenv %0" : : "m"(e) : "memory");
+        } else if (cw != current) {
+            __asm__ __volatile__("fldcw %0" : : "m"(cw));
+        }
+        _mm_setcsr(saved_mxcsr_);
+    }
+    unsigned saved_mxcsr_ = 0x1f80u;
+    uint16_t saved_cw_ = 0x037f, saved_flags_ = 0;
+#elif GDL_VOODOO_FAST_ENV
     // fesetenv of this CRT turns the reserved x87 precision control 01 into 11.
     static uint16_t restored_cw(uint16_t cw) noexcept { return (cw & 0x300u) == 0x100u ? uint16_t(cw | 0x300u) : cw; }
     struct X87Env { uint16_t cw, r0, sw, r1, tw, r2; uint32_t ip; uint16_t cs, op; uint32_t dp; uint16_t ds, r3; };

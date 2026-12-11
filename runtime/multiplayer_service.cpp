@@ -391,6 +391,7 @@ struct MultiplayerService::Impl {
 #endif
         if(transport==Transport::Lan)lan.leave();
         runtime.stop();runtime_peers.clear();outbound.clear();
+        guest_seats.clear();apply_guest_seats();
         launched_=false;launch_request_=false;launch_waiting_=false;
         lan_start_announced_=false;ready_peers.clear();member_heroes.clear();reset_session_tracking();
         status=reason;
@@ -468,6 +469,7 @@ struct MultiplayerService::Impl {
     }
 
 #include "multiplayer_live_sync.inc"
+#include "multiplayer_guest_seats.inc"
     bool presence_watch=false;
     std::uint64_t presence_next_ms=0,presence_seen_ms=0;
     unsigned presence_generation=0;
@@ -541,6 +543,7 @@ struct MultiplayerService::Impl {
         adapt_input_delay(now_ms);
         service_watchdogs(now_ms);
         observe_membership(now_ms);
+        maintain_guest_seats();
         queue_outbound();
         flush_outbound();
     }
@@ -632,6 +635,7 @@ struct MultiplayerService::Impl {
             error=detail;status=detail;return false;
         }
         for(const auto& peer:roster)runtime_peers.emplace(peer.id,peer.player);
+        apply_guest_seats();   // local guests keep their seats in every epoch
         reset_session_tracking();mark_links_alive(last_pump_ms);
         error.clear();return true;
     }
@@ -1108,6 +1112,7 @@ void MultiplayerService::leave() {
 #endif
     impl_->runtime.stop();
     impl_->runtime_peers.clear();
+    impl_->guest_seats.clear();impl_->apply_guest_seats();
     impl_->outbound.clear();impl_->launched_=false;impl_->launch_request_=false;
     impl_->launch_waiting_=false;impl_->lan_start_announced_=false;impl_->ready_peers.clear();
     impl_->reset_session_tracking();
@@ -1121,6 +1126,7 @@ void MultiplayerService::close() {
 #ifdef GDL_HAS_EOS
     if(impl_->eos)impl_->eos->close();
 #endif
+    impl_->guest_seats.clear();impl_->apply_guest_seats();
     impl_->lan_open=false;impl_->transport=Impl::Transport::None;
     impl_->runtime.stop();impl_->outbound.clear();
     impl_->runtime_peers.clear();
@@ -1247,6 +1253,10 @@ MultiplayerServiceSnapshot MultiplayerService::snapshot() const {
                                       member.local?-1:impl_->ping_ms(member.id)});
     }
 #endif
+    // local guests (multiplayer_guest_seats.inc): a row each, under the PC that plays them
+    const auto me=impl_->local_id();
+    for(const auto& g:impl_->guest_seats)
+        result.members.push_back({"guest:"+std::to_string(g.slot),g.name,g.slot,g.owner==me,false,-1});
     return result;
 }
 
@@ -1316,12 +1326,65 @@ unsigned MultiplayerService::local_player() const {
     return impl_->runtime.active()?impl_->runtime.local_player():impl_->local_player_unlocked();
 }
 
+std::uint16_t MultiplayerService::local_player_mask() const {
+    std::lock_guard lock(impl_->mutex);
+    const unsigned own=impl_->runtime.active()?impl_->runtime.local_player():impl_->local_player_unlocked();
+    return std::uint16_t((1u<<(own&3u))|impl_->local_guest_mask());
+}
+
+int MultiplayerService::controller_seat(unsigned controller) const {
+    std::lock_guard lock(impl_->mutex);
+    return impl_->controller_slot(controller);
+}
+
+bool MultiplayerService::request_guest_seat(unsigned controller,const std::string& name) {
+    std::lock_guard lock(impl_->mutex);
+    if(impl_->transport_room().empty()||controller==0||controller>=kPlayers)return false;
+    if(impl_->controller_slot(controller)>=0)return true;
+    const auto me=impl_->local_id();
+    if(me.empty())return false;
+    if(impl_->hosting_unlocked()) {
+        const auto refused=impl_->host_add_guest(me,controller,name);
+        if(!refused.empty()){impl_->notify(refused,Impl::Kind::Warning);return false;}
+        return true;
+    }
+    impl_->send_control(encode_sync({SyncMessage::Seat,0,controller,kPlayers,Impl::kSeatAdd,{name.begin(),name.end()}}),false);
+    return true;
+}
+
+bool MultiplayerService::drop_guest_seat(unsigned controller) {
+    std::lock_guard lock(impl_->mutex);
+    if(impl_->controller_slot(controller)<0||controller==0)return false;
+    const auto me=impl_->local_id();
+    if(impl_->hosting_unlocked())impl_->host_drop_guest(me,controller);
+    else impl_->send_control(encode_sync({SyncMessage::Seat,0,controller,kPlayers,Impl::kSeatDrop,{}}),false);
+    return true;
+}
+
+std::optional<TickInputs> MultiplayerService::advance(std::uint64_t tick,const std::array<PadState,kPlayers>& controller_pads) {
+    std::array<PadState,kPlayers> by_slot{};
+    {
+        std::lock_guard lock(impl_->mutex);
+        for(unsigned c=0;c<kPlayers;++c) {
+            const int slot=impl_->controller_slot(c);
+            if(slot>=0&&slot<int(kPlayers))by_slot[size_t(slot)]=controller_pads[c];
+        }
+    }
+    return advance_slots(tick,by_slot);
+}
+
 std::uint64_t MultiplayerService::next_tick() const {
     std::lock_guard lock(impl_->mutex);
     return impl_->runtime.next_tick();
 }
 
 std::optional<TickInputs> MultiplayerService::advance(std::uint64_t tick,const PadState& local_pad) {
+    std::array<PadState,kPlayers> pads{};
+    pads[0]=local_pad;
+    return advance(tick,pads);
+}
+
+std::optional<TickInputs> MultiplayerService::advance_slots(std::uint64_t tick,const std::array<PadState,kPlayers>& local_pad) {
     std::lock_guard lock(impl_->mutex);
     const bool due=impl_->runtime.active()&&tick==impl_->runtime.next_tick();
     auto result=impl_->runtime.advance(tick,local_pad);

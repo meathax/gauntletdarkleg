@@ -3,6 +3,7 @@
 #include "splitscreen.h"
 #include "recomp.h"
 #include "scene_render/split_signal.h"
+#include "scene_render/split_layout.h"
 
 #include <algorithm>
 #include <cmath>
@@ -24,7 +25,10 @@ namespace {
 constexpr uint32_t kCamUpdateAll = 0x80060DC8u, kCamUpdateRet = 0x8006112Cu;   // CameraUpdateAll entry, its `jr ra`
 constexpr uint32_t kCamInitAll = 0x800551C8u;                                    // CameraInitAll entry
 constexpr uint32_t kPlayerAction = 0x80033D14u;                                  // PlayerActionUpdate entry (a0 = player)
-constexpr uint32_t kEdgeFlagsLoad = 0x8005D830u, kEdgeFlagsWord = 0x8C42CCF0u;   // PlayerScreenEdgeLimit: lw v0, G_GAME_FLAGS
+// PlayerScreenEdgeLimit: `lw v0, G_GAME_FLAGS` at 0x8005D830; the flag is forced at the NEXT instruction (addiu a0, a0, -0x1C10).
+// The instruction hook runs before the translated instruction it names, so a value written "after" the load itself
+// was overwritten by the load and the leash stayed on (found 2026-12-10: players could not leave each other's screen).
+constexpr uint32_t kEdgeFlagsUse = 0x8005D834u, kEdgeFlagsUseWord = 0x2484E3F0u;
 // Activation (stage 3): what the game asks "is it on screen" must count every player's view.
 constexpr uint32_t kSphereInView = 0x800A48F0u, kSphereRet = 0x800A4934u, kSphereWord = 0x27BDFFD0u;   // MBSphereInView
 constexpr uint32_t kOnScreen = 0x8003D6D4u, kOnScreenOut = 0x8003D744u, kOnScreenWord = 0x27BDFFE8u, kOnScreenOutWord = 0x8FBF0010u;   // EnemyIsOnScreen
@@ -36,6 +40,9 @@ constexpr uint32_t kSpawnDistCmp = 0x8003F890u, kSpawnDistWord = 0x4602003Cu;   
 // distance and s2 the item position + 4 (y). AudioPan (game_sound_core.c) pans from where the sound lands on the drawn
 // view: a1 = sp+0x10 marks its positional path (a3 = the position), v0 is the pan at its `jr ra`.
 constexpr uint32_t kEmitDist = 0x80040370u, kEmitDistWord = 0x864200A0u;
+// Ambient sound posts (item_post, enemy_update.c) play while the drawn camera's target is within 40: at the compare
+// f2 is that distance and s2 the post position + 4 (y).
+constexpr uint32_t kPostDist = 0x8003F4E4u, kPostDistWord = 0x4600103Cu;   // c.lt.s f2, f0 (f0 = 40)
 constexpr uint32_t kPanEntry = 0x80045AC4u, kPanEntryWord = 0x27BDFFE0u, kPanPos = 0x80045AECu, kPanPosWord = 0x27A50010u;
 constexpr uint32_t kPanRet = 0x80045B38u;
 constexpr uint32_t kCurView = 0x8021D1F4u;   // G_MB_CUR_VIEW: MBView (+0x24 tan_h, +0x28 tan_v, +0x34 cos_h, +0x38 cos_v, +0x5C near_z)
@@ -86,7 +93,9 @@ uint32_t g_entry_frame = 0;                // G_FRAME_COUNT at that entry (a rep
 std::atomic<bool> g_on_request{false};    // set_enabled(true) while an off was pending: apply_off switches back on
 bool g_activation = true;   // GDL_SPLITSCREEN_ACTIVATION=0: the drawn view alone (A/B checks)
 uint32_t g_sphere_pos = 0, g_sphere_radius = 0, g_onscreen_item = 0, g_pan_pos = 0;
-uint64_t g_sound_moved = 0;
+uint64_t g_sound_moved = 0, g_edge_off = 0, g_seen_own_pane = 0, g_post_moved = 0;
+float g_reach_x = 1.f, g_reach_y = 1.f;   // what each pane shows, in widths / heights of the normal view (split_layout.h)
+std::atomic<bool> g_party{false};         // online party: deterministic (party_begin / party_load), see splitscreen.h
 
 inline uint32_t phys(uint32_t a) { return a & 0x1FFFFFFFu; }
 inline uint32_t rd(const uint8_t* ram, uint32_t a) { uint32_t v; std::memcpy(&v, ram + phys(a), 4); return v; }
@@ -233,6 +242,19 @@ void begin_frame(uint8_t* ram, recomp_context* ctx) {
     const bool split = eligible(ram) && __builtin_popcount(mask | hold) >= 2;
     const bool one = !split && mask && __builtin_popcount(mask) == 1 && eligible(ram);
     g_panes = split ? mask | hold : 0;
+    {   // the activation frustum follows the panes' reach (split_layout.h), as the renderer's culling does
+        const int n = __builtin_popcount(g_panes);
+        g_reach_x = g_reach_y = 1.f;
+        if (n >= 2 && g_party.load(std::memory_order_relaxed)) {
+            // every PC must wake the same creatures: the widest reach of any layout (stacked halves / the 3-player
+            // bottom pane: 2 widths; side by side: 1.41 heights), whatever this PC's window and layout setting
+            g_reach_x = 2.f; g_reach_y = 1.41421356f;
+        } else if (n >= 2) {
+            float aspect = gdl::scene_render::split::g_picture_aspect.load(std::memory_order_relaxed);   // split_signal.h
+            if (!(aspect > 0.1f)) aspect = 16.f / 9.f;   // not published yet (no picture: headless runs)
+            gdl::scene_render::split::reach(n, gdl::scene_render::split::side_by_side(n, aspect), g_reach_x, g_reach_y);
+        }
+    }
     // re-seed after a shared stretch (no camera passes last frame: boss fight, movie, map) from the shared camera
     if (!g_split && (split || (one && g_npass == 0))) for (int k = 0; k < 4; ++k) if (k != g_owner) g_ctx[k].valid = false;
     // A player out of play (defeated, out of continues) keeps the pane they had (the split HUD shows their continue
@@ -307,11 +329,13 @@ void end_pass(uint8_t* ram, recomp_context* ctx) {
     if (!g_probe_path.empty()) { probe_diff(ram); if (g_frames % 600 == 0) probe_write(); }
 }
 inline float rdf(const uint8_t* ram, uint32_t a) { float f; std::memcpy(&f, ram + phys(a), 4); return f; }
-// MBFrustumCullSphere 0x800A47F0 (visible = not outside the near or a side plane) with player k's camera and the drawn
-// view's projection; the sphere is in world space.
-bool sphere_in_view_of(const uint8_t* ram, int k, const float w[3], float r) {
-    float rec[13];   // record 0 of the context: +4 rot[9] (columns, camera-to-world), +0x28 pos
-    std::memcpy(rec, g_ctx[k].data.data(), sizeof rec);
+// MBFrustumCullSphere 0x800A47F0 (visible = not outside the near or a side plane) with a camera record (+4 rot[9],
+// columns, camera-to-world; +0x28 pos) and the drawn view's projection widened by what a pane shows (g_reach_x / _y:
+// a stacked half or the 3-player bottom pane shows twice the normal width, a side-by-side pane 1.41 times its height);
+// the sphere is in world space.
+bool sphere_in_view_of(const uint8_t* ram, const uint8_t* record, const float w[3], float r) {
+    float rec[13];
+    std::memcpy(rec, record, sizeof rec);
     const float* rot = rec + 1; const float* pos = rec + 10;
     const float d[3] = {w[0] - pos[0], w[1] - pos[1], w[2] - pos[2]};
     const float x = rot[0] * d[0] + rot[1] * d[1] + rot[2] * d[2];
@@ -319,7 +343,9 @@ bool sphere_in_view_of(const uint8_t* ram, int k, const float w[3], float r) {
     const float z = rot[6] * d[0] + rot[7] * d[1] + rot[8] * d[2];
     const uint32_t v = rd(ram, kCurView);
     if (v < 0x80000000u || phys(v) + 0x60 > 0x800000u) return false;
-    const float tan_h = rdf(ram, v + 0x24), tan_v = rdf(ram, v + 0x28), cos_h = rdf(ram, v + 0x34), cos_v = rdf(ram, v + 0x38);
+    float tan_h = rdf(ram, v + 0x24), tan_v = rdf(ram, v + 0x28), cos_h = rdf(ram, v + 0x34), cos_v = rdf(ram, v + 0x38);
+    if (g_reach_x > 1.f) { tan_h *= g_reach_x; cos_h = 1.f / std::sqrt(1.f + tan_h * tan_h); }
+    if (g_reach_y > 1.f) { tan_v *= g_reach_y; cos_v = 1.f / std::sqrt(1.f + tan_v * tan_v); }
     const float near_z = rdf(ram, v + 0x5C);
     if (!(z + r > near_z)) return false;
     const float eh = z * tan_h, ev = z * tan_v;
@@ -327,14 +353,16 @@ bool sphere_in_view_of(const uint8_t* ram, int k, const float w[3], float r) {
     if (r <= -((y + ev) * cos_v) || r <= -((ev - y) * cos_v)) return false;
     return true;
 }
-// True when a player other than the one whose camera is drawn sees the sphere (split frames, outside the camera passes:
-// the camera's own visibility tests keep seeing its own view only).
+// True when a pane shows the sphere although the drawn view does not (split frames, outside the camera passes: the
+// camera's own visibility tests keep seeing its own view only): another player's camera, or the drawn player's own
+// camera with the wider reach of their pane.
 bool seen_by_other(const uint8_t* ram, uint32_t pos_addr, float r) {
     if (!g_activation || !live(ram) || g_looping || pos_addr < 0x80000000u || phys(pos_addr) + 12 > 0x800000u) return false;
     ++g_seen_tests;
     const float w[3] = {rdf(ram, pos_addr), rdf(ram, pos_addr + 4), rdf(ram, pos_addr + 8)};
     for (int k = 0; k < 4; ++k)
-        if (k != g_owner && (g_play_mask >> k & 1u) && g_ctx[k].valid && g_ctx[k].data.size() >= kCamStride && sphere_in_view_of(ram, k, w, r)) { ++g_seen_other; return true; }
+        if (k != g_owner && (g_play_mask >> k & 1u) && g_ctx[k].valid && g_ctx[k].data.size() >= kCamStride && sphere_in_view_of(ram, g_ctx[k].data.data(), w, r)) { ++g_seen_other; return true; }
+    if ((g_reach_x > 1.f || g_reach_y > 1.f) && g_owner >= 0 && (g_play_mask >> g_owner & 1u) && sphere_in_view_of(ram, ram + phys(kCameras), w, r)) { ++g_seen_own_pane; return true; }
     return false;
 }
 
@@ -357,6 +385,14 @@ void spawn_distance(const uint8_t* ram, recomp_context* ctx) {
     const uint32_t y = uint32_t(ctx->r18);
     if (y < 0x80000004u || phys(y) + 8 > 0x800000u) return;
     if (nearest_other(rdf(ram, y - 4), rdf(ram, y), rdf(ram, y + 4), GDL_FPR_S(ctx, 2)) >= 0) ++g_spawn_moved;
+}
+
+// Ambient sound post: plays while the nearest player's camera target is within 40.
+void post_distance(const uint8_t* ram, recomp_context* ctx) {
+    if (!live(ram) || g_looping) return;
+    const uint32_t y = uint32_t(ctx->r18);
+    if (y < 0x80000004u || phys(y) + 8 > 0x800000u) return;
+    if (nearest_other(rdf(ram, y - 4), rdf(ram, y), rdf(ram, y + 4), GDL_FPR_S(ctx, 2)) >= 0) ++g_post_moved;
 }
 
 // World-emitter volume: the distance to the nearest player's camera target.
@@ -448,16 +484,17 @@ struct Init {
     ~Init() {
         if (!g_frames) return;
         probe_write();
-        std::fprintf(stderr, "SPLITSCREEN: frames %llu split %llu passes %llu; view tests %llu seen only by another player %llu; spawn distances from another camera %llu; sounds from another camera %llu; repeated hook entries %llu, abandoned passes %llu\n",
+        std::fprintf(stderr, "SPLITSCREEN: frames %llu split %llu passes %llu; view tests %llu seen only by another player %llu; spawn distances from another camera %llu; sounds from another camera %llu; repeated hook entries %llu, abandoned passes %llu; edge limits switched off %llu; seen only by the drawn player's wider pane %llu (reach %.2f x %.2f); sound posts from another camera %llu\n",
                      (unsigned long long)g_frames, (unsigned long long)g_split_frames, (unsigned long long)g_passes,
                      (unsigned long long)g_seen_tests, (unsigned long long)g_seen_other, (unsigned long long)g_spawn_moved,
-                     (unsigned long long)g_sound_moved, (unsigned long long)g_repeats, (unsigned long long)g_abandoned);
+                     (unsigned long long)g_sound_moved, (unsigned long long)g_repeats, (unsigned long long)g_abandoned, (unsigned long long)g_edge_off, (unsigned long long)g_seen_own_pane, double(g_reach_x), double(g_reach_y), (unsigned long long)g_post_moved);
     }
 } g_init;
 
 } // namespace
 
 void set_enabled(bool on) {
+    if (g_party.load()) return;   // a party's hooks follow the party (party_begin / party_end), never a menu
     gdl::scene_render::split::g_split_wanted.store(on);
     if (!on) { g_on_request.store(false); if (__atomic_load_n(&gdl_splitscreen, __ATOMIC_SEQ_CST)) g_off_request.store(true); return; }
     g_off_request.store(false);
@@ -480,6 +517,77 @@ void board_reset(uint8_t* ram, size_t size) {
         else __atomic_store_n(&gdl_splitscreen, uint8_t(0), __ATOMIC_SEQ_CST);
     }
 }
+namespace {
+// Every host-side field the hooks read or write, in one fixed order (party_save / party_load).
+template <class F> void each_field(F&& f) {
+    f(&g_owner, sizeof g_owner); f(&g_reseed, sizeof g_reseed); f(&g_split, sizeof g_split);
+    f(&g_frame_seen, sizeof g_frame_seen); f(&g_looping, sizeof g_looping); f(&g_real_ra, sizeof g_real_ra);
+    f(g_order, sizeof g_order); f(&g_npass, sizeof g_npass); f(&g_ipass, sizeof g_ipass);
+    f(g_hid, sizeof g_hid); f(&g_nhid, sizeof g_nhid); f(&g_count_saved, sizeof g_count_saved);
+    f(&g_yaw_over, sizeof g_yaw_over); f(&g_yaw_resident, sizeof g_yaw_resident);
+    f(&g_frames, sizeof g_frames); f(&g_split_frames, sizeof g_split_frames);
+    f(&g_in_pass, sizeof g_in_pass); f(&g_entry_ra, sizeof g_entry_ra); f(&g_entry_frame, sizeof g_entry_frame);
+    f(&g_panes, sizeof g_panes); f(&g_play_mask, sizeof g_play_mask);
+    f(&g_sphere_pos, sizeof g_sphere_pos); f(&g_sphere_radius, sizeof g_sphere_radius);
+    f(&g_onscreen_item, sizeof g_onscreen_item); f(&g_pan_pos, sizeof g_pan_pos);
+    f(&g_reach_x, sizeof g_reach_x); f(&g_reach_y, sizeof g_reach_y);
+}
+constexpr uint32_t kPartyMagic = 0x50544C53u;   // "SLTP"
+void reset_state() {
+    g_reseed = true; g_split = false; g_looping = false; g_in_pass = false; g_npass = 0; g_ipass = 0; g_nhid = 0;
+    g_yaw_over = false; for (Ctx& c : g_ctx) c.valid = false; g_owner = -1; g_frame_seen = 0;
+    g_panes = 0; g_play_mask = 0; g_frames = 0; g_split_frames = 0; g_entry_ra = 0; g_entry_frame = 0; g_real_ra = 0;
+    g_sphere_pos = g_sphere_radius = g_onscreen_item = g_pan_pos = 0; g_reach_x = g_reach_y = 1.f; g_count_saved = 0;
+    for (int& o : g_order) o = 0;
+    for (Hidden& h : g_hid) h = Hidden{0, 0};
+}
+} // namespace
+
+void party_begin() {
+    g_off_request.store(false); g_on_request.store(false);
+    if (!g_party.exchange(true) && !__atomic_load_n(&gdl_splitscreen, __ATOMIC_SEQ_CST)) { g_restart.store(false); reset_state(); }
+    else if (g_restart.exchange(false)) reset_state();   // a menu switch-on the game thread never applied
+    gdl::scene_render::split::g_split_wanted.store(true);
+    __atomic_store_n(&gdl_splitscreen, uint8_t(1), __ATOMIC_SEQ_CST);
+}
+std::vector<uint8_t> party_save() {
+    std::vector<uint8_t> out;
+    const auto put = [&](const void* p, size_t n) { const auto* b = static_cast<const uint8_t*>(p); out.insert(out.end(), b, b + n); };
+    const uint32_t magic = kPartyMagic, bytes = uint32_t(g_bytes);
+    put(&magic, 4); put(&bytes, 4);
+    each_field(put);
+    for (const Ctx& c : g_ctx) {
+        const uint8_t v = c.valid && c.data.size() == g_bytes;
+        put(&v, 1);
+        if (v) put(c.data.data(), g_bytes);
+    }
+    return out;
+}
+bool party_load(const uint8_t* data, size_t size) {
+    size_t at = 0;
+    const auto get = [&](void* p, size_t n) { if (at + n > size) { at = size + 1; return; } std::memcpy(p, data + at, n); at += n; };
+    uint32_t magic = 0, bytes = 0;
+    get(&magic, 4); get(&bytes, 4);
+    if (magic != kPartyMagic || bytes != g_bytes) return false;
+    each_field(get);
+    for (Ctx& c : g_ctx) {
+        uint8_t v = 0; get(&v, 1);
+        c.valid = v != 0;
+        if (c.valid) { c.data.resize(g_bytes); get(c.data.data(), g_bytes); }
+    }
+    if (at != size) { reset_state(); return false; }
+    g_off_request.store(false); g_on_request.store(false); g_restart.store(false);
+    g_party.store(true);
+    gdl::scene_render::split::g_split_wanted.store(true);
+    __atomic_store_n(&gdl_splitscreen, uint8_t(1), __ATOMIC_SEQ_CST);
+    return true;
+}
+void party_end() {
+    if (!g_party.exchange(false)) return;
+    set_enabled(false);
+}
+bool party() { return g_party.load(); }
+
 bool enabled() { return __atomic_load_n(&gdl_splitscreen, __ATOMIC_ACQUIRE) != 0 && !g_off_request.load(); }
 
 void pre(uint8_t* ram, size_t size, recomp_context* ctx, uint32_t pc, uint32_t raw) {
@@ -512,9 +620,13 @@ void pre(uint8_t* ram, size_t size, recomp_context* ctx, uint32_t pc, uint32_t r
         break;
     case kSpawnDistCmp: if (raw == kSpawnDistWord) spawn_distance(ram, ctx); break;
     case kEmitDist: if (raw == kEmitDistWord) emitter_distance(ram, ctx); break;
+    case kPostDist: if (raw == kPostDistWord) post_distance(ram, ctx); break;
     case kPanEntry: if (raw == kPanEntryWord) g_pan_pos = 0; break;
     case kPanPos: if (raw == kPanPosWord) g_pan_pos = uint32_t(ctx->r7); break;
     case kPanRet: if (raw == kRetWord) pan_result(ram, ctx); break;
+    case kEdgeFlagsUse:   // v0 = G_GAME_FLAGS (loaded by the instruction before): flag 0x20 = no screen-edge limit
+        if (raw == kEdgeFlagsUseWord && live(ram)) { ctx->r2 = sext(uint32_t(ctx->r2) | 0x20u); ++g_edge_off; }
+        break;
     case kOnScreen: if (raw == kOnScreenWord) g_onscreen_item = uint32_t(ctx->r4); break;
     case kOnScreenOut:   // also reached from the drawn-node answer (the arcade drew the drawn view only)
         if (raw == kOnScreenOutWord && uint32_t(ctx->r2) == 0 && g_onscreen_item >= 0x80000000u && phys(g_onscreen_item) + 0xC0 <= 0x800000u)
@@ -526,7 +638,7 @@ void pre(uint8_t* ram, size_t size, recomp_context* ctx, uint32_t pc, uint32_t r
 
 void post(uint8_t* ram, size_t size, recomp_context* ctx, uint32_t pc, uint32_t raw) {
     if (size < 0x800000) return;
-    if ((pc & ~0x20000000u) == kEdgeFlagsLoad && raw == kEdgeFlagsWord && live(ram)) ctx->r2 = sext(uint32_t(ctx->r2) | 0x20u);
+    (void)ram; (void)ctx; (void)pc; (void)raw;   // nothing: the hook runs before the translated instruction, see kEdgeFlagsUse
 }
 
 } // namespace gdl::splitscreen

@@ -8,7 +8,8 @@
 
 namespace gdl::net {
 // Ping/Pong carry the sender's millisecond clock in `hash` (unreliable link probes).
-enum class SyncMessage:uint8_t { Request=1, Begin=2, Data=3, Ready=4, Resume=5, Input=6, Accepted=7, Ping=8, Pong=9 };
+// Seat / Seats: local guests' seats (multiplayer_guest_seats.inc).
+enum class SyncMessage:uint8_t { Request=1, Begin=2, Data=3, Ready=4, Resume=5, Input=6, Accepted=7, Ping=8, Pong=9, Seat=10, Seats=11 };
 struct SyncPacket {SyncMessage kind;uint64_t epoch=0,offset=0,total=0,hash=0;std::vector<uint8_t> payload;};
 inline std::vector<uint8_t> encode_sync(const SyncPacket& p) {
     std::vector<uint8_t> out{'G','D','S',2,uint8_t(p.kind)};
@@ -16,7 +17,7 @@ inline std::vector<uint8_t> encode_sync(const SyncPacket& p) {
     out.insert(out.end(),p.payload.begin(),p.payload.end());return out;
 }
 inline std::optional<SyncPacket> decode_sync(const std::vector<uint8_t>& bytes) {
-    if(bytes.size()<37||bytes.size()>1170||bytes[0]!='G'||bytes[1]!='D'||bytes[2]!='S'||bytes[3]!=2||bytes[4]<1||bytes[4]>9)return {};
+    if(bytes.size()<37||bytes.size()>1170||bytes[0]!='G'||bytes[1]!='D'||bytes[2]!='S'||bytes[3]!=2||bytes[4]<1||bytes[4]>11)return {};
     SyncPacket p{SyncMessage(bytes[4])};size_t at=5;
     for(auto* v:{&p.epoch,&p.offset,&p.total,&p.hash})for(unsigned i=0;i<8;++i)*v|=uint64_t(bytes[at++])<<(i*8);
     if(p.total>StateArchive::limit||p.offset>p.total)return {};

@@ -111,6 +111,14 @@ public:
     unsigned local_player() const;
     std::uint64_t next_tick() const;
     std::optional<TickInputs> advance(std::uint64_t tick,const PadState& local_pad);
+    // Every local controller's pad (index = local controller: 0 plays this PC's own seat, 1..3 its local guests).
+    std::optional<TickInputs> advance(std::uint64_t tick,const std::array<PadState,kPlayers>& controller_pads);
+    // Local guests (docs/multiplayer.md): this PC's controller 1..3 takes a further seat of the party / gives it up.
+    // The host answers asynchronously (controller_seat() turns >= 0, or a notification says why not).
+    bool request_guest_seat(unsigned controller,const std::string& name={});
+    bool drop_guest_seat(unsigned controller);
+    int controller_seat(unsigned controller) const;   // its player slot, -1 none
+    std::uint16_t local_player_mask() const;          // every seat this PC plays (bit n = player n+1)
     // Guest: microseconds the game clock should move (positive = run that much earlier, i.e.
     // briefly faster; negative = later) to stay just behind the host's ticks. Consumed by the
     // caller; 0 on the host. Lock-free.
@@ -126,6 +134,7 @@ public:
     void set_lan_port(std::uint16_t port);
 
 private:
+    std::optional<TickInputs> advance_slots(std::uint64_t tick,const std::array<PadState,kPlayers>& pads_by_slot);
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };

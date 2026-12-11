@@ -178,10 +178,12 @@ public:
     bool multiplayer_active() const;
     bool multiplayer_launched() const;
     unsigned multiplayer_local_player() const;
+    std::uint16_t multiplayer_local_players() const;   // every seat this PC plays online (its own + local guests)
     bool take_multiplayer_launch();
     // active_players (optional): the tick's authoritative seat mask (bit p = player p seated).
+    // local_pads: every local controller's pad (0: this PC's own seat, 1..3: its local guests, docs/multiplayer.md).
     std::optional<std::array<PadState,4>> multiplayer_inputs(
-        std::uint64_t tick,const PadState& local_pad,std::uint16_t *active_players=nullptr);
+        std::uint64_t tick,const std::array<PadState,4>& local_pads,std::uint16_t *active_players=nullptr);
     // Online guest: microseconds to move the game clock earlier (negative: later) so it stays
     // just behind the host's ticks; consumed by the call.
     std::int64_t multiplayer_take_clock_nudge_us();

@@ -45,6 +45,9 @@ public:
     bool search();
     bool join(const std::string& lobby_id);
     bool remove_member(const std::string& peer);
+    // Seats held by local guests (docs/multiplayer.md): a member who joins takes another one; with none left the
+    // host removes it (the party is full).
+    void set_reserved_players(std::uint16_t mask);
     // Host: advertise whether the game is running (shown as "Drop in" in browsers).
     void set_in_game(bool in_game);
     void leave();

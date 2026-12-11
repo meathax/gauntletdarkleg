@@ -9,6 +9,7 @@
 #include <memory>
 #include <mutex>
 #include <sstream>
+#include <utility>
 
 namespace gdl::code_char_art {
 namespace {
@@ -132,12 +133,29 @@ const char *name_of(const std::string &dir) {
     return "";
 }
 
+// The four empty-slot bases (128 x 64) are drawn under the tally/shop columns and under the empty player columns of
+// the character select. The pack image of each continues the shop's tower painting; the select screen shows a variant
+// continuing its own castle column instead (tools/textures/hd_select_empty_bases.py, SELECT_ALIAS), in game state
+// 0x400A (docs/game_state_map.md). A pack without the variant keeps the shared image (an alias whose image is missing
+// is not used).
+constexpr std::array<std::pair<uint64_t, const char *>, 4> kEmptyBaseAliases{{
+    {0x200fae6bd3346c02ull, "e0b45ac10000c001"},
+    {0xeeeab22eeb74ad31ull, "e0b45ac10000c002"},
+    {0x3f3082a56bc2bf02ull, "e0b45ac10000c003"},
+    {0xaf0856d9c7201bb9ull, "e0b45ac10000c004"},
+}};
+constexpr uint32_t kCharacterSelectState = 0x400Au;
+
 std::shared_ptr<const textures::HudAliases> capture_aliases(const uint8_t *ram, size_t size) {
     static std::shared_ptr<const textures::HudAliases> last;
-    if (art_table().empty()) { last.reset(); return nullptr; }
     const hero_roster::Guest g{ram, size};
-    forget_now(g);
-    auto now = aliases(g, art_table());
+    textures::HudAliases now;
+    if (!art_table().empty()) {
+        forget_now(g);
+        now = aliases(g, art_table());
+    }
+    if (g.u32(code_characters::kGameState) == kCharacterSelectState)
+        for (const auto &[key, alias] : kEmptyBaseAliases) now.emplace(key, alias);
     if (now.empty()) { last.reset(); return nullptr; }
     if (!last || *last != now) last = std::make_shared<const textures::HudAliases>(std::move(now));
     return last;

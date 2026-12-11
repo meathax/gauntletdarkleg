@@ -48,7 +48,17 @@ public:
     std::uint16_t active_players() const noexcept {return active_players_;}
 
     bool submit_local(std::uint64_t input_tick,const PadState& pad,std::string& error);
-    bool receive_input(unsigned sender_player,const std::vector<std::uint8_t>& bytes,std::string& error);
+    // Every seat this PC plays (local_players()): pads indexed by player slot.
+    bool submit_local(std::uint64_t input_tick,const std::array<PadState,kPlayers>& pads,std::string& error);
+    // sender_players: every seat the sending PC plays (its own and its local guests'); the frame must be for one.
+    bool receive_input(std::uint16_t sender_players,const std::vector<std::uint8_t>& bytes,std::string& error);
+    // Local guests (docs/multiplayer.md): seats this PC plays besides local_player(). Host: add_player() seats them.
+    void set_local_extra(std::uint16_t mask) noexcept {local_extra_=std::uint16_t(mask&0xFu&~(1u<<local_player_));}
+    std::uint16_t local_players() const noexcept {return std::uint16_t((1u<<local_player_)|local_extra_);}
+    // Host: seat a player from the next produced tick. Until its first input arrives the seat plays a neutral pad
+    // without holding the party (its PC learns of the seat one round trip later). False: already seated.
+    bool add_player(unsigned player,bool local);
+    std::uint16_t fresh_players() const noexcept {return fresh_;}
     bool receive_host_tick(const std::vector<std::uint8_t>& bytes,std::string& error);
     // fill: produce the tick even if guests' inputs are missing, repeating each missing
     // player's last authoritative pad (filled receives those players). Every peer applies the
@@ -74,6 +84,8 @@ private:
     unsigned local_player_;
     std::uint64_t input_delay_ticks_;
     std::uint16_t active_players_;
+    std::uint16_t local_extra_=0;   // local guests' seats
+    std::uint16_t fresh_=0;         // host: seats added this epoch whose first input has not arrived (neutral until then)
     InputBuffer host_inputs_;
     std::deque<InputPacket> authoritative_;
     std::uint64_t next_host_tick_=0;
