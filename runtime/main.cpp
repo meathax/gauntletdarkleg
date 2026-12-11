@@ -2285,7 +2285,8 @@ int gdl_main(int argc,char **argv) {
                     return !ec&&gdl::import::path_text(abs)==stored;
                 };
                 if(gdl::import::load(data_folder,existing)&&
-                   ((!disk_given&&!rom_zip_given)||(disk_given&&rom_zip_given&&same_source(disk,existing.source_disk)&&same_source(rom_zip,existing.source_roms)))) {
+                   (!disk_given||same_source(disk,existing.source_disk))&&
+                   (!rom_zip_given||same_source(rom_zip,existing.source_roms))) {
                     if(launcher)std::cout<<"progress 1 Already built\n"<<std::flush;
                     else std::cout<<"Import: already built in "<<gdl::import::path_text(data_folder)<<"\n"<<std::flush;
                     return 0;

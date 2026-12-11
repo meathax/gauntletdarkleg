@@ -4,7 +4,7 @@
 >
 > [Join the Sloppy Goblins](https://discord.gg/aeMXqasU5) discord for updates and news!
 
-[![Get it on RecompLauncher](docs/screenshots/readme/recomplauncher-badge.svg)](https://recomplauncher.com/)
+[![Get it on RecompLauncher](docs/screenshots/readme/recomplauncher-badge.svg)](https://recomplauncher.com/game/gauntletdarkleg)
 
 An enhanced native PC port of Gauntlet: Dark Legacy arcade version: widescreen co-op, with split-screen and online play, ray tracing, HD textures, an HD HUD and unlocked frame rates.
 
@@ -47,13 +47,13 @@ An enhanced native PC port of Gauntlet: Dark Legacy arcade version: widescreen c
 
 ## Play
 
-Get it from **[RecompLauncher](https://recomplauncher.com)** or **[Quiver Launcher](https://quiverlauncher.com)**, or from the [latest release](https://github.com/meathax/gauntletdarkleg/releases/latest).
+Get it from **[RecompLauncher](https://recomplauncher.com/game/gauntletdarkleg)** or **[Quiver Launcher](https://quiverlauncher.com)**, or from the [latest release](https://github.com/meathax/gauntletdarkleg/releases/latest).
 
 Launcher catalogs and release pages can take time to sync, so check that you have the latest version — if a new release does not appear yet, refresh the launcher or check back shortly.
 
 Windows x64 (Windows 10 or 11, Direct3D 12 GPU, Microsoft Visual C++ 2015–2022 x64 runtime): extract the release ZIP, then use Easy Setup in RecompLauncher or run `GauntletDL.exe`, select your `gauntdl.chd` or `gauntdl.img` and the matching `gauntdl.zip`, and choose **Accept & install**.
 
-Linux x64 & Steam Deck: download the prebuilt `.tar.gz` from the [latest release](https://github.com/meathax/gauntletdarkleg/releases/latest) (or install via RecompLauncher / Quiver Launcher), extract it, and run `./GauntletDL`. **No compiler (`clang`), extra system packages, or SteamOS read-only filesystem unlock is needed.** Includes the software arcade renderer, full HD sound overhaul, 1080p HD cinematics, and Steam Deck `1280 x 800` support (Windows-only features such as D3D12 ray tracing and HD world/HUD texture packs are not yet on Linux).
+Linux x64 & Steam Deck: download the prebuilt `.tar.gz` or `.AppImage` from the [latest release](https://github.com/meathax/gauntletdarkleg/releases/latest) (or install via RecompLauncher / Quiver Launcher), extract it, and run `./GauntletDL` (or the `.AppImage`). **No compiler (`clang`), extra system packages, or SteamOS read-only filesystem unlock is needed.** Includes the software arcade renderer, full HD sound overhaul, 1080p HD cinematics, and Steam Deck `1280 x 800` support (Windows-only features such as D3D12 ray tracing and HD world/HUD texture packs are not yet on Linux).
 
 Full controller support is built in. Saves live in `%LOCALAPPDATA%\GauntletDL\saves`.
 
