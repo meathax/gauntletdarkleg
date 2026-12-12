@@ -10,6 +10,7 @@
 #include <cstring>
 #include <deque>
 #include <mutex>
+#include <span>
 #include <sstream>
 #include <stdexcept>
 #include <thread>
@@ -186,7 +187,7 @@ private:
     void wake(){std::atomic_thread_fence(std::memory_order_seq_cst);if(sleeping_.load(std::memory_order_acquire))head_.notify_one();}
 
     // ------------------------------------------------------------ renderer thread
-    bool pop(uint32_t& tag,std::vector<uint32_t>& words) {
+    bool pop(uint32_t& tag,std::vector<uint32_t>& words,std::span<uint32_t>& record) {
         const uint64_t tail=tail_.load(std::memory_order_relaxed);
         for(unsigned spin=0;;++spin) {
             uint64_t head=head_.load(std::memory_order_acquire);
@@ -201,12 +202,15 @@ private:
         }
         const uint32_t word=ring_[tail&ring_mask];
         const uint64_t count=word>>8;
-        words.resize(count);
         const uint64_t at=(tail+1)&ring_mask,first=std::min(count,ring_words-at);
+        // Runs alternate between tiny register writes and bulk texture data.
+        // Copy directly into retained storage without zeroing the growing suffix.
+        if(words.size()<count)words.resize(count);
         if(count) {
             std::memcpy(words.data(),ring_.data()+at,first*4);
             if(count>first)std::memcpy(words.data()+first,ring_.data(),(count-first)*4);
         }
+        record={words.data(),size_t(count)};
         tag=word&255;
         tail_.store(tail+count+1,std::memory_order_release);
         tail_.notify_one();
@@ -235,11 +239,12 @@ private:
             sync_gpu(false);
             uint64_t swaps=0,swaps_published=0;   // presenter_picture.h: scanouts that carry a newly swapped frame
             started_.store(1);started_.notify_all();
-            std::vector<uint32_t> w;
+            std::vector<uint32_t> scratch;
+            std::span<uint32_t> w;
             uint32_t tag=0,width=0,height=0;
             uint8_t clut[128]={};
             bool clut_valid=false;
-            while(pop(tag,w)) {
+            while(pop(tag,scratch,w)) {
                 ++records_;
                 if(tag!=tag_stop&&abandon_.load(std::memory_order_acquire))continue;
                 GpuBackend* active=(tag==tag_stop)?gpu.get():sync_gpu(false);
@@ -338,7 +343,10 @@ private:
     uint64_t write_=0,tail_cache_=0,open_head_=0,frames_requested_=0,ring_full_waits_=0,frame_waits_=0;
     uint32_t open_tag_=0,open_count_=0,next_address_=0;
     // shared
-    std::atomic<uint64_t> head_{0},tail_{0},frames_done_{0},frames_taken_{0},records_{0};
+    // Keep per-record consumer writes off the producer's publication line.
+    alignas(64) std::atomic<uint64_t> head_{0};
+    alignas(64) std::atomic<uint64_t> tail_{0},records_{0};
+    alignas(64) std::atomic<uint64_t> frames_done_{0},frames_taken_{0};
     std::atomic<bool> failed_{false},stop_{false},sleeping_{false};
     std::atomic<bool> abandon_{false};   // shutting down: queued records are popped, not rendered
     std::atomic<int> started_{0};

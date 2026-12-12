@@ -45,6 +45,8 @@ const std::vector<Recipe> &recipes() {
     static const std::vector<Recipe> list={
         {"motion_blur","",Kind::None,"Seen only in motion"},
         {"title_cinematic_camera","",Kind::None,"Seen only behind the title screen, in motion"},
+        {"camera_smoothing","",Kind::None,"Seen only in motion"},
+        {"camera_stick","",Kind::None,"Seen only in play"},
         {"ray_traced_lighting","castle",Kind::Still,""},
         {"ray_traced_gi","castle",Kind::Still,""},
         {"path_tracing","castle",Kind::Still,""},

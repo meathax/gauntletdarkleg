@@ -1,0 +1,273 @@
+// SPDX-License-Identifier: BSD-3-Clause
+#pragma once
+// Player camera (settings camera_smoothing, camera_stick): a host-side rig on top of the game's own gameplay camera.
+//
+//  * Smoothing: the displayed camera follows the game's camera through a critically damped spring (no overshoot), so
+//    starts, stops and the 30 Hz steps of the arcade camera ease instead of snapping. The distance along the view axis
+//    (the game pulling back when players spread out) follows more slowly than the pan. The lag is softly limited to a
+//    small share of the picture, and a camera cut snaps.
+//  * Right stick: forward / back zooms in / out (focal length; the level stays where the stick left it), left / right
+//    slides the view sideways and returns to the centre when the stick is released. The slide is a lens shift (the
+//    projection centre moves, as for a split pane), not a camera move: the camera can never enter a wall beside it, the
+//    perspective and the screen directions of the controls stay the game's.
+//
+// Presentation only, as the title camera (title_camera.h): the pose is applied to the displayed frame with
+// TitleCamera::transform; the guest, its input, its culling and what every other PC of an online party sees are never
+// touched. One state per player: split screen and online give every player their own; the standard game's one shared
+// camera is moved by one player (camera_rig_signal.h g_shared_player).
+//
+// A zoomed-out or panned view shows more than the game culled for: cull_need() is the factor the port-side cull has to
+// widen the view by (scene_source.cpp). Header only; deterministic given the times and sticks passed in
+// (tests: player_camera_tests.cpp).
+
+#include "scene_capture.h"
+
+#include <algorithm>
+#include <cmath>
+
+namespace gdl::scene_render {
+
+struct CameraRigTuning {
+    // ---- stick
+    float deadzone = 0.20f, outer = 0.94f;      // radial dead zone and full deflection
+    float cross = 0.40f;                         // the weaker axis gives way by this share of the stronger (no zoom while panning)
+    float zoom_in = 1.60f, zoom_out = 0.80f;     // focal multiplier limits
+    float stick_ease_s = 0.075f;                 // the stick itself is eased (no jerk when it is pushed or let go; a short glide out)
+    float zoom_rate = 0.90f;                     // octaves per second at full deflection
+    float zoom_soft = 0.16f;                     // octaves before a limit over which the rate fades (the zoom lands on its limits)
+    float zoom_omega = 9.0f;                     // spring of the shown zoom towards the chosen one (1/s)
+    float zoom_detent = 0.035f, detent_rate = 0.12f;   // |log2 zoom| below which a released stick settles on 1x; its speed
+    float pan_max = 0.46f;                       // sideways travel as a share of half the visible width
+    float pan_omega_out = 9.0f, pan_omega_back = 4.6f; // spring of the pan while pushed / while returning (1/s)
+    float ease_in_s = 0.45f, ease_out_s = 0.30f; // the rig fades with gameplay (level play <-> movies, boss camera, menus)
+    // ---- smoothing, per level (index 1 subtle, 2 smooth)
+    float follow_omega[3] = {0.0f, 17.0f, 9.5f};     // sideways / vertical follow (lag at constant speed = 2 / omega seconds)
+    float dolly_omega[3] = {0.0f, 7.5f, 4.5f};       // along the view axis
+    float turn_omega[3] = {0.0f, 14.0f, 8.0f};       // rotation (first order)
+    float lag_limit[3] = {0.0f, 0.045f, 0.07f};       // lateral lag as a share of half the visible width (soft limit)
+    float dolly_limit[3] = {0.0f, 0.06f, 0.10f};     // lag along the view axis as a share of the distance to the players
+    // ---- cuts
+    float cut_turn_deg = 9.0f, cut_step = 0.30f;     // per displayed frame: turn, or step as a share of the distance
+    float cut_gap_s = 0.25f;
+};
+
+struct RigPose {
+    gdl::scene::Mat34 cn{{1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0}};   // rig camera -> game camera (TitleCamera::transform)
+    float zoom = 1.0f;
+    float shift = 0.0f;       // lens shift to the right, as a share of half the visible width (the caller moves xcenter left by it)
+    bool identity = true;
+};
+
+class PlayerCameraRig {
+public:
+    CameraRigTuning tuning;
+
+    void set_smoothing(int level) { smoothing_ = std::clamp(level, 0, 2); }
+    void set_stick_enabled(bool on) { stick_enabled_ = on; }
+
+    // Once per displayed frame, before any pose(): host time in seconds (monotonic), the players' right sticks (raw,
+    // x right, y down). cut: the driver reset its history (a level change, a gap).
+    void begin_frame(double now, const float sx[4], const float sy[4], bool cut) {
+        const double gap = have_time_ ? now - last_now_ : 1e9;
+        dt_ = static_cast<float>(std::clamp(gap, 0.0, 0.1));
+        snap_ = cut || gap > tuning.cut_gap_s || gap < 0.0;
+        last_now_ = now; have_time_ = true;
+        moved_ = false; need_ = 1.0f;
+        for (int k = 0; k < 4; ++k) {
+            Player& p = pl_[k];
+            p.prev = p.cur; p.cur = RigPose(); p.posed = false;
+            float x = 0.0f, y = 0.0f;
+            if (stick_enabled_ && p.gameplay) shape(sx[k], sy[k], x, y);
+            if (!stick_enabled_) { p.zt = 0.0f; p.pt = 0.0f; }
+            {   // ease the stick: a first-order lag, so every response below starts and ends without a jerk
+                const float a = 1.0f - std::exp(-dt_ / tuning.stick_ease_s);
+                p.fx += (x - p.fx) * a; p.fy += (y - p.fy) * a;
+                if (x == 0.0f && std::fabs(p.fx) < 2e-3f) p.fx = 0.0f;
+                if (y == 0.0f && std::fabs(p.fy) < 2e-3f) p.fy = 0.0f;
+                x = p.fx; y = p.fy;
+            }
+            p.gameplay = false;                         // set again by this frame's pose()
+            // zoom: the stick is a rate; the chosen level stays
+            const float lo = std::log2(tuning.zoom_out), hi = std::log2(tuning.zoom_in);
+            if (y != 0.0f) {
+                // the rate fades over the last stretch before the limit it is heading for
+                const float room = y < 0.0f ? hi - p.zt : p.zt - lo;
+                const float fade = std::clamp(room / tuning.zoom_soft, 0.0f, 1.0f);
+                p.zt = std::clamp(p.zt - y * tuning.zoom_rate * (0.12f + 0.88f * fade * (2.0f - fade)) * dt_, lo, hi);
+            }
+            else if (std::fabs(p.zt) < tuning.zoom_detent) {        // next to 1x: settle on it
+                const float step = tuning.detent_rate * dt_;
+                p.zt = p.zt > 0.0f ? std::max(0.0f, p.zt - step) : std::min(0.0f, p.zt + step);
+            }
+            spring(p.zs, p.zv, p.zt, tuning.zoom_omega, dt_);
+            // pan: the stick is a position; it comes back on its own
+            if (stick_enabled_) p.pt = x;
+            const bool out = std::fabs(p.pt) > std::fabs(p.ps) && p.pt * p.ps >= 0.0f;
+            spring(p.ps, p.pv, p.pt, out ? tuning.pan_omega_out : tuning.pan_omega_back, dt_);
+            if (std::fabs(p.ps) < 1e-5f && std::fabs(p.pv) < 1e-5f && p.pt == 0.0f) p.ps = p.pv = 0.0f;
+            if (std::fabs(p.zs - p.zt) < 1e-5f && std::fabs(p.zv) < 1e-5f) { p.zs = p.zt; p.zv = 0.0f; }
+            if (x != 0.0f || y != 0.0f || p.zv != 0.0f || p.pv != 0.0f || p.ps != 0.0f) p.busy = true; else p.busy = false;
+        }
+    }
+
+    // The rig pose of player k for this displayed frame. game_cam: that player's game camera (camera -> world);
+    // depth: distance from the camera to what it looks at (<= 0: unknown, no lag limit); half_width: tangent
+    // of half the visible width; gameplay: level play with the gameplay camera (the rig fades out otherwise);
+    // smooth_ok: the picture is interpolated (smoothing a camera that steps with the captures would judder).
+    const RigPose& pose(int k, const gdl::scene::Mat34& game_cam, float depth, float half_width, bool gameplay, bool smooth_ok = true) {
+        using namespace gdl::scene;
+        Player& p = pl_[std::clamp(k, 0, 3)];
+        if (p.posed) return p.cur;
+        p.posed = true; p.gameplay = gameplay;
+        p.w = gameplay ? std::min(1.0f, p.w + dt_ / tuning.ease_in_s) : std::max(0.0f, p.w - dt_ / tuning.ease_out_s);
+        const float w = p.w * p.w * (3.0f - 2.0f * p.w);
+        float norm = 0; for (int i = 0; i < 9; ++i) norm += game_cam[i] * game_cam[i];
+        const bool valid = std::fabs(norm - 3.0f) < 0.05f;
+        RigPose r;
+        // ---- smoothing
+        const int level = gameplay && smooth_ok && valid ? smoothing_ : 0;
+        if (level > 0) {
+            const bool sized = depth > 0.0f && half_width > 0.0f;
+            const float lat = sized ? tuning.lag_limit[level] * depth * half_width : 0.0f, dol = sized ? tuning.dolly_limit[level] * depth : 0.0f;
+            bool snap = snap_ || !p.have;
+            if (!snap) {
+                const float dx = game_cam[9] - p.last[9], dy = game_cam[10] - p.last[10], dz = game_cam[11] - p.last[11];
+                float tr = 0; for (int i = 0; i < 9; ++i) tr += game_cam[i] * p.last[i];
+                const float turn = std::acos(std::clamp(0.5f * (tr - 1.0f), -1.0f, 1.0f)) * 57.29578f;
+                if (turn > tuning.cut_turn_deg || (depth > 0.0f && std::sqrt(dx * dx + dy * dy + dz * dz) > tuning.cut_step * depth)) snap = true;
+            }
+            if (snap) {
+                for (int i = 0; i < 3; ++i) { p.pos[i] = p.slow[i] = game_cam[9 + i]; p.vel[i] = p.slowv[i] = 0.0f; }
+                for (int i = 0; i < 9; ++i) p.rot[i] = game_cam[i];
+            } else {
+                // The spring stiffens as the lag nears its limit (a state of the spring, so the shown speed stays
+                // continuous: a limit on the output alone would kink it when the game's camera stops).
+                float d2 = 0, s2 = 0, v2 = 0;
+                for (int i = 0; i < 3; ++i) {
+                    const float d = p.pos[i] - game_cam[9 + i], e = p.slow[i] - game_cam[9 + i];
+                    d2 += d * d; s2 += e * e; v2 += p.vel[i] * p.vel[i] + p.slowv[i] * p.slowv[i];
+                }
+                if (d2 < 1e-7f && s2 < 1e-7f && v2 < 1e-5f) {      // at rest: exactly the game's camera
+                    for (int i = 0; i < 3; ++i) { p.pos[i] = p.slow[i] = game_cam[9 + i]; p.vel[i] = p.slowv[i] = 0.0f; }
+                } else {
+                    const float kf = lat > 0.0f ? std::min(8.0f, 1.0f + d2 / (lat * lat)) : 1.0f, kd = dol > 0.0f ? std::min(8.0f, 1.0f + s2 / (dol * dol)) : 1.0f;
+                    for (int i = 0; i < 3; ++i) {
+                        spring(p.pos[i], p.vel[i], game_cam[9 + i], tuning.follow_omega[level] * kf, dt_);
+                        spring(p.slow[i], p.slowv[i], game_cam[9 + i], tuning.dolly_omega[level] * kd, dt_);
+                    }
+                }
+                const float a = 1.0f - std::exp(-tuning.turn_omega[level] * dt_);
+                float rd = 0;
+                for (int i = 0; i < 9; ++i) { rd = std::max(rd, std::fabs(game_cam[i] - p.rot[i])); p.rot[i] += (game_cam[i] - p.rot[i]) * a; }
+                if (rd < 1e-6f) for (int i = 0; i < 9; ++i) p.rot[i] = game_cam[i];
+                else orthonormalise(p.rot);
+            }
+            p.last = game_cam; p.have = true;
+            // the smoothed camera in the game camera's space: fast sideways, slow along the view axis
+            Mat34 s;
+            for (int i = 0; i < 9; ++i) s[i] = p.rot[i];
+            for (int i = 0; i < 3; ++i) s[9 + i] = p.pos[i];
+            r.cn = mat_concat(mat_rigid_inverse(game_cam), s);
+            float e[3]; for (int i = 0; i < 3; ++i) e[i] = p.slow[i] - game_cam[9 + i];
+            r.cn[11] = e[0] * game_cam[6] + e[1] * game_cam[7] + e[2] * game_cam[8];
+            if (sized) {       // the bound the cull relies on (twice the limit; the stiffening spring rarely gets near it)
+                const float l2 = 2.0f * lat, z2 = 2.0f * dol;
+                r.cn[9] = l2 * std::tanh(r.cn[9] / l2); r.cn[10] = l2 * std::tanh(r.cn[10] / l2);
+                r.cn[11] = z2 * std::tanh(r.cn[11] / z2);
+            }
+            for (int i = 9; i < 12; ++i) r.cn[i] *= w;
+            need_ = std::max(need_, 1.0f + 4.0f * tuning.lag_limit[level]);
+        } else p.have = false;
+        // ---- stick: zoom about the view axis, slide along the camera's right axis
+        r.zoom = std::exp2(w * p.zs);
+        r.shift = w * p.ps * tuning.pan_max;
+        {   // what the cull must keep: the widest this view can get before the next captures arrive
+            const float pan = std::max(std::fabs(p.ps), std::fabs(p.pt)) * tuning.pan_max * w;
+            const float zoom = std::min(1.0f, std::exp2(w * std::min(p.zs, p.zt) - 0.06f * (p.zt < p.zs ? 1.0f : 0.0f)));
+            if (pan > 0.0f || zoom < 1.0f) need_ = std::max(need_, (1.0f + pan) / zoom);
+        }
+        static const Mat34 kIdentity{{1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0}};
+        float diff = std::max(std::fabs(r.zoom - 1.0f), std::fabs(r.shift)), change = std::max(std::fabs(r.zoom - p.prev.zoom), std::fabs(r.shift - p.prev.shift));
+        for (int i = 0; i < 12; ++i) { diff = std::max(diff, std::fabs(r.cn[i] - kIdentity[i])); change = std::max(change, std::fabs(r.cn[i] - p.prev.cn[i])); }
+        r.identity = diff < 1e-6f;
+        if (r.identity) r = RigPose();
+        if (change > 1e-6f || p.busy || (p.w > 0.0f && p.w < 1.0f && !r.identity)) moved_ = true;
+        p.cur = r;
+        return p.cur;
+    }
+    // Player k's pose of the previous displayed frame (motion vectors of a split pane).
+    const RigPose& previous(int k) const { return pl_[std::clamp(k, 0, 3)].prev; }
+
+    // The picture changed since the previous displayed frame, or will at the next (a spring still settling).
+    bool moving() const { return moved_; }
+    // Factor by which the port-side cull has to widen the view for this frame's poses (1: the game's own cull is enough).
+    float cull_need() const { return need_; }
+    float zoom(int k) const { return std::exp2(pl_[k & 3].zs); }      // diagnostics
+    float pan(int k) const { return pl_[k & 3].ps; }
+    // Tests and tools: put player k's stick state where a held stick would have left it.
+    void force(int k, float zoom, float pan) { Player& p = pl_[k & 3]; p.zt = p.zs = std::log2(zoom); p.zv = 0; p.pt = p.ps = pan; p.pv = 0; p.w = 1.0f; p.gameplay = true; }
+    void reset() { *this = PlayerCameraRig(); }
+
+    // Radial dead zone, rescaled; the weaker axis gives way to the stronger; a gentle curve near the centre.
+    void shape(float sx, float sy, float& x, float& y) const {
+        x = y = 0.0f;
+        const float m = std::sqrt(sx * sx + sy * sy);
+        if (!(m > tuning.deadzone)) return;
+        const float g = std::min(1.0f, (m - tuning.deadzone) / (tuning.outer - tuning.deadzone)) / m;
+        float ax = sx * g, ay = sy * g;
+        const float fx = std::fabs(ax), fy = std::fabs(ay);
+        const float nx = std::max(0.0f, fx - tuning.cross * fy), ny = std::max(0.0f, fy - tuning.cross * fx);
+        ax = std::copysign(nx, ax); ay = std::copysign(ny, ay);
+        x = ax * (0.45f + 0.55f * std::fabs(ax)); y = ay * (0.45f + 0.55f * std::fabs(ay));
+    }
+
+    // Critically damped spring, exact for a constant target over dt (stable at any frame time).
+    static void spring(float& x, float& v, float target, float omega, float dt) {
+        if (!(dt > 0.0f) || !(omega > 0.0f)) return;
+        const float d = x - target, t = (v + omega * d) * dt, e = std::exp(-omega * dt);
+        v = (v - omega * t) * e;
+        x = target + (d + t) * e;
+    }
+
+private:
+    static void orthonormalise(float r[9]) {
+        auto norm = [](float* a) { const float l = std::sqrt(a[0] * a[0] + a[1] * a[1] + a[2] * a[2]); if (l > 0) { a[0] /= l; a[1] /= l; a[2] /= l; } };
+        float *x = r, *y = r + 3, *z = r + 6;
+        norm(z);
+        float d = x[0] * z[0] + x[1] * z[1] + x[2] * z[2];
+        for (int i = 0; i < 3; ++i) x[i] -= d * z[i];
+        norm(x);
+        const float d1 = y[0] * z[0] + y[1] * z[1] + y[2] * z[2], d2 = y[0] * x[0] + y[1] * x[1] + y[2] * x[2];
+        for (int i = 0; i < 3; ++i) y[i] -= d1 * z[i] + d2 * x[i];
+        norm(y);
+    }
+    struct Player {
+        float zt = 0, zs = 0, zv = 0;      // log2 zoom: chosen, shown, speed
+        float pt = 0, ps = 0, pv = 0;      // pan -1..1: wanted, shown, speed
+        float fx = 0, fy = 0;              // the eased stick
+        float w = 0;                       // gameplay ease 0..1 (linear)
+        bool gameplay = false, posed = false, busy = false, have = false;
+        float pos[3] = {}, vel[3] = {}, slow[3] = {}, slowv[3] = {}, rot[9] = {};
+        gdl::scene::Mat34 last{};
+        RigPose cur, prev;
+    };
+    Player pl_[4];
+    int smoothing_ = 1;
+    bool stick_enabled_ = true, have_time_ = false, snap_ = true, moved_ = false;
+    double last_now_ = 0;
+    float dt_ = 0, need_ = 1.0f;
+};
+
+// Distance from the drawn camera to what the game's camera looks at, along the view axis (<= 0: unknown).
+inline float camera_focus_depth(const gdl::scene::SceneFrame& f) {
+    const gdl::scene::Mat34& c = f.view.cam_matrix;
+    float d = 0; for (int i = 0; i < 3; ++i) d += (f.camera.target[i] - c[9 + i]) * c[6 + i];
+    const float nz = f.view.near_z > 0.0f ? f.view.near_z : 1.0f;
+    return d > 4.0f * nz && std::isfinite(d) ? d : 0.0f;
+}
+// Level play seen through the game's gameplay camera (runtime/splitscreen.h: state 0x400F, camera 0 in mode 3).
+inline bool camera_in_gameplay(const gdl::scene::SceneFrame& f) {
+    return (f.state.game_state & 0xFFFFu) == 0x400Fu && f.camera.index == 0 && f.camera.mode == 3 && f.view.xscale > 0.0f;
+}
+
+} // namespace gdl::scene_render

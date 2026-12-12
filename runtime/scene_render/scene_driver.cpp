@@ -1,5 +1,7 @@
 // SceneDriver: captures in, displayed frames out. See scene_driver.h and docs/scene_render.md section 12.
 #include "scene_driver.h"
+#include "camera_rig_signal.h"
+#include "split_view.h"
 #include "scene_draw_distance.h"
 
 #include <algorithm>
@@ -264,6 +266,25 @@ bool SceneDriver::present(double display_fields, const GuestRam& ram, const Outp
         shown.repeat = false;                  // the picture moves even on the same capture
     }
     if (renderer_) renderer_->set_title_finish(title_camera_.weight());
+    // [player camera] after the title camera (never both: the title is not level play). The unsplit picture is posed here,
+    // in place, so that it is next frame's motion-vector history; split panes are posed by the pane source.
+    if (f == &cur_) {
+        float sx[4], sy[4];
+        for (int k = 0; k < 4; ++k) { sx[k] = camrig::g_stick_x[k].load(std::memory_order_relaxed); sy[k] = camrig::g_stick_y[k].load(std::memory_order_relaxed); }
+        player_camera_.set_smoothing(camrig::g_smoothing.load(std::memory_order_relaxed));
+        player_camera_.set_stick_enabled(camrig::g_stick_enabled.load(std::memory_order_relaxed));
+        player_camera_.begin_frame(display_fields / 60.3864734, sx, sy, shown.reset_history);
+        if (!split::active(cur_) && !title_camera_.moving()) {
+            const uint32_t own = split::g_view_mask.load(std::memory_order_relaxed) & 0xFu;
+            int k = camrig::g_shared_player.load(std::memory_order_relaxed) & 3;
+            if (split::own_view()) for (int i = 0; i < 4; ++i) if (own >> i & 1u) k = i;   // online: this PC's one seat
+            const float game_w = renderer_ ? renderer_->game_width() : 512.0f;
+            const RigPose& rp = player_camera_.pose(k, cur_.view.cam_matrix, camera_focus_depth(cur_),
+                                                    cur_.view.xscale > 0.0f ? 0.5f * game_w / cur_.view.xscale : 0.0f,
+                                                    camera_in_gameplay(cur_), smoothing_allowed());
+            if (!rp.identity) { TitleCamera::transform(cur_, rp.cn, rp.zoom); cur_.view.xcenter -= rp.shift * 0.5f * game_w; }
+        }
+    }
     const SceneFrame* prev = previous();
     if (before_render_) before_render_(before_render_user_, shown.sequence_a, shown.sequence_b);
     panes_drawn_ = 0;
@@ -280,13 +301,14 @@ bool SceneDriver::present(double display_fields, const GuestRam& ram, const Outp
         const bool panes_changed = panes_drawn_ != last_panes_;
         last_panes_ = panes_drawn_;
         if (panes_changed) shown.reset_history = true;   // split <-> whole picture, another number of panes
-        if (panes_drawn_) { if (pane_reset) shown.reset_history = true; return true; }
+        if (panes_drawn_) { if (pane_reset) shown.reset_history = true; if (player_camera_.moving()) shown.repeat = false; return true; }
         // index -1: a shared (unsplit) frame while split screen is on, with the frame the pane source made of it
         if (pane_frame_(pane_user_, -1, *f, pane_)) {
             renderer_->render(ram, pane_, prev, prev ? &prev_index_ : nullptr, out, &shown.info);
             return true;
         }
     }
+    if (player_camera_.moving()) shown.repeat = false;   // [player camera] the picture moves even on the same capture
     renderer_->render(ram, *f, prev, prev ? &prev_index_ : nullptr, out, &shown.info);
     return true;
 }

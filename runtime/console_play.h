@@ -22,6 +22,12 @@
 //    field counter rec+0x950 wraps (src/game/player_main.c, state 11); holding it
 //    at 59 stops the time-out, while Fight/Magic/Turbo presses still count the
 //    seconds down so a player can give up.
+//  - On-screen notifications off: the arcade's help scrolls (level-ups, turbo attack
+//    callouts, hints, tips) still run in full - HelpMessageShow (0x8008B014) marks them
+//    shown, starts their narrator line and keeps them for their time, so the same lines
+//    play as with the scrolls on - but nothing is drawn and play does not pause for
+//    them: HelpMessageDraw (0x8008A908) takes its own "no text" exit and the scroll's
+//    blit is sized 0x0, and the reading pause HelpMessageShow sets is stored as 0.
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -32,6 +38,7 @@ extern "C" {
 // Simulation thread only. Read by gdl_block_enter3 (recomp.h) and gdl_step_predecoded.
 extern uint8_t gdl_console_save_armed;  // a save request or a running commit: PlayerUpdate's entry block is refused
 extern uint8_t gdl_console_gold_health; // gold-priced health on: the two credit return sites are refused
+extern uint8_t gdl_console_hide_notifications; // help scrolls hidden: the text test and the pause store are refused
 }
 
 namespace gdl::console {
@@ -48,6 +55,9 @@ constexpr uint32_t kHealth=0x758u;
 constexpr uint32_t kState=0xC8u, kBarred=0xD0u, kCode=0x220u, kGold=0x7B0u, kContinueSeconds=0x94Cu, kContinueFields=0x950u;
 constexpr uint32_t kHelpActive=0x8021D09Cu, kHelpTimer=0x8021D0A8u, kHelpPause=0x8021D0C4u, kHelpLimit=0x8021D0C8u;
 constexpr uint32_t kHelpLimitArcade=0x80u;
+constexpr uint32_t kHelpBlitSlot=0x8021D0B4u, kHelpBlits=0x80234D10u;   // G_HELP_BLIT_SLOT, G_HELP_BLITS[3]
+constexpr uint32_t kHelpTextTest=0x8008A98Cu, kHelpTextTestRaw=0x04400181u;   // HelpMessageDraw: bltz v0 (message text < 0: draw nothing)
+constexpr uint32_t kHelpPauseStore=0x8008B570u, kHelpPauseStoreRaw=0xAC62D0C4u; // HelpMessageShow: sw v0, G_HELP_PAUSE (0x1E / 0x3C)
 
 // Guest RAM, little-endian, physical = address & 0x1FFFFFFF; out of range reads 0, writes are dropped.
 struct Ram {
@@ -92,7 +102,7 @@ Refusal take_refusal();
 // Continues since start: paid (full health, gold taken) and free (half health, no gold).
 struct ContinueCounts { int paid=0, free=0; };
 ContinueCounts continue_counts();
-// Per host poll: hold free play, the continue counter, and help-message suppression (each only when its flag is set).
+// Per host poll: hold free play, the continue counter, and hidden help scrolls (each only when its flag is set).
 void hold(const Ram &ram,bool hold_free_play,bool hold_continue,bool hide_notifications=false);
 
 // ---- Remembered heroes (setting skip_code_entry): the initials and code of every hero made or

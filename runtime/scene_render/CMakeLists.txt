@@ -51,6 +51,11 @@ add_executable(gdl_title_camera_tests title_camera_tests.cpp)
 target_include_directories(gdl_title_camera_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/..)
 target_link_libraries(gdl_title_camera_tests PRIVATE gdl_scene -static)
 
+# Player camera (player_camera.h): smoothing, right-stick zoom / pan, cull need. Exit code 0 = pass; --trace prints the feel curves.
+add_executable(gdl_player_camera_tests player_camera_tests.cpp)
+target_include_directories(gdl_player_camera_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/..)
+target_link_libraries(gdl_player_camera_tests PRIVATE gdl_scene -static)
+
 # HD texture packs naming .webp images (runtime/import/texture_cache.h): libwebp for the renderer tools.
 include(${CMAKE_CURRENT_SOURCE_DIR}/../import/texture_webp.cmake)
 if(TARGET gdl_texture_webp)

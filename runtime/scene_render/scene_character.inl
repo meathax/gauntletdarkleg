@@ -205,6 +205,7 @@
         const size_t at = source.find(anchor);
         if (at == std::string::npos) throw std::runtime_error("character shading: shade_pixel anchor not found in the scene shader");
         source.insert(at, kCharacterHlsl);
+        if (const char* h = std::getenv("GDL_SCENE_HERO_LIGHT"); h && (h[0] == '0' || std::string_view(h) == "off")) source.insert(at, "#define GDL_NO_HERO_LIGHT\n");
         if (std::getenv("GDL_SCENE_CHARACTER_DEBUG")) source.insert(at, std::string("#define GDL_CHARACTER_DEBUG ") + std::getenv("GDL_SCENE_CHARACTER_DEBUG") + "\n");   // class view
         return source;
     }
@@ -250,7 +251,10 @@
         if (!character_level) return;
         for (unsigned p = 0; p < 4; ++p) {
             const uint32_t player = kCharPlayerBase + p * kCharPlayerSize;
-            if (!ram.ok(player, 0xCCu) || ram.u32(player + 0xC8u) != 1) continue;
+            if (!ram.ok(player, 0xCCu)) continue;
+            // on screen as a hero: playing (1), standing on an exit (6), being revived (10) (docs/game_state_map.md)
+            const uint32_t pstate = ram.u32(player + 0xC8u);
+            if (pstate != 1 && pstate != 6 && pstate != 10) continue;
             const uint32_t node = ram.u32(player + 0x0Cu);
             if (character_log) std::fprintf(stderr, "character shading: player %u character %u node %08X\n", p, ram.u32(player + 8u), node);
             if (node) character_roots.emplace_back(node, kCharHero);
@@ -644,6 +648,31 @@ float3 character_shade(VsOut i, float3 c, float3 base, float3 nrm, CharMat m) {
     // light on top of the game-lit colour: characters looked chrome-plated and blown out). Now at most about a quarter of the texel's
     // level, and added into the headroom only (a screen blend), so lit colours never clip to white or lose their hue.
     add = min(add, float3(0.30, 0.30, 0.30) * (0.20 + saturate(texture_luma(base))));
+    // ---- hero light (2026-12-12; GDL_SCENE_HERO_LIGHT=0 leaves it out): a gothic two-tone rig on the player heroes only, fixed to
+    // the camera so it reads the same in every room. A cold moonlight kicker from above and behind catches ONE side of the far
+    // silhouette (never the whole outline: that was the glowing cut-out of 2026-11-27), a dim candle-amber key from the near
+    // side models the form, and the side turned away from it sinks a little (chiaroscuro). Strongest in dark places, eased in
+    // daylight; bounded and added into the headroom like the rest, so nothing clips or blooms into a halo.
+#ifndef GDL_NO_HERO_LIGHT
+    if ((rtpad0 & CHAR_HERO) != 0u) {
+        const float3 up = normalize(world_y.xyz);
+        float3 side = cross(up, view);
+        const float side_len = length(side);
+        side = side_len > 1e-3 ? side / side_len : float3(1.0, 0.0, 0.0);
+        const float gloom = 1.0 - 0.25 * smoothstep(0.35, 0.90, ambient);
+        const float3 K = normalize(up * 0.60 - view * 0.70 + side * 0.40);          // moon: above, behind, to one side
+        const float3 W = normalize(view * 0.55 + up * 0.35 - side * 0.75);          // candle: near side, opposite the moon
+        const float kick = smoothstep(-0.25, 0.45, dot(n, K)) * omnv_c * sqrt(omnv_c);
+        const float3 moon = lerp(float3(0.50, 0.64, 1.00), performance.yzw, 0.20);  // cold steel blue, a little of the realm's sky
+        const float kick_class = m.metal * 1.0 + m.hair * 0.75 + m.cloth * 0.60 + m.leather * 0.55 + m.skin * 0.50 + m.gem * 0.8;
+        float3 hero = moon * (0.35 + 0.65 * saturate(base * 1.3)) * kick * kick_class * 2.70 * gloom * m.cavity;
+        const float warm = saturate((dot(n, W) + 0.25) / 1.25);
+        hero += base * float3(1.00, 0.62, 0.30) * (warm * warm * 0.46 * gloom);
+        hero += float3(1.00, 0.72, 0.42) * (min(char_ggx(n, view, W, max(m.rough, 0.25)), 1.5) * 0.10 * m.metal * m.cavity * gloom);
+        c *= 1.0 - 0.60 * saturate(-dot(n, W)) * (1.0 - omnv2_c) * fogk;            // the far side sinks; the lit rim stays
+        add += min(hero, float3(0.66, 0.74, 0.90));
+    }
+#endif
     // Rain-sheen clearcoat glint & elemental frost/ember edge wear + glowing monster eyes (pierce dark dungeons)
     if (wear_wet > 0.01) {
         const float wet_glint = char_ggx(n, view, L, 0.15) * spec_occ * wear_wet * 0.16;

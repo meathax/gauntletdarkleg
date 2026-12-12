@@ -61,6 +61,8 @@
 #include "../scene_render/scene_driver.h"
 #include "../scene_render/scene_renderer.h"
 #include "../scene_render/scene_draw_distance.h"
+#include "../scene_render/camera_rig_signal.h"
+#include "../scene_render/player_camera.h"
 #include "../scene_render/split_view.h"
 #include "../scene_render/split_signal.h"
 #include "../user_data_path.h"
@@ -926,18 +928,22 @@ private:
                                                         !wide_.load(std::memory_order_relaxed) && draw_distance_.load(std::memory_order_relaxed) == 0,
                                                         current_aspect_.load());
                 // the cull that SceneDriver::submit would do, here, so that the prepared set is the drawn set
+                // [player camera] a pulled-back or panned view shows more than the game's: the cull widens with it
+                const float rig_need = std::max(1.0f, gdl::scene_render::camrig::g_cull_need.load(std::memory_order_relaxed));
                 if (gdl::scene_render::split::active(item->frame))   // the game's split header (runtime/splitscreen.h)
                     gdl::scene_render::select_wide(gr, item->frame, current_aspect_.load(), nullptr,
-                                                   cull_margin_.load(std::memory_order_relaxed), current_fill_band_.load());
+                                                   cull_margin_.load(std::memory_order_relaxed) * rig_need, current_fill_band_.load());
                 else if (const int dd = draw_distance_.load(std::memory_order_relaxed); dd > 0) {
                     const bool wide = wide_.load(std::memory_order_relaxed);
                     gdl::scene_render::select_draw_distance(gr, item->frame, wide ? current_aspect_.load() : 4.0f / 3.0f,
-                                                            wide ? cull_margin_.load(std::memory_order_relaxed) : 1.0f,
+                                                            (wide ? cull_margin_.load(std::memory_order_relaxed) : 1.0f) * rig_need,
                                                             wide && current_fill_band_.load(), dd);
                 } else if (wide_.load(std::memory_order_relaxed))
                     gdl::scene_render::select_wide(gr, item->frame, current_aspect_.load(), nullptr,
-                                                   cull_margin_.load(std::memory_order_relaxed),
+                                                   cull_margin_.load(std::memory_order_relaxed) * rig_need,
                                                    current_fill_band_.load());
+                else if (rig_need > 1.0f)
+                    gdl::scene_render::select_wide(gr, item->frame, 4.0f / 3.0f, nullptr, rig_need, false);
                 // a level / screen change: its capture is not ready for a while (light maps, textures): the presenter
                 // shows the arcade scanout meanwhile (frame(), flush_prepare_since_ns_) instead of the old scene
                 if (item->flush) {
@@ -1456,7 +1462,7 @@ private:
         if (split_on != split_culled_) {
             split_culled_ = split_on;   // other players' panes need what the drawn view culled
             wide_ = aspect_ == 0.0f || aspect_ > 4.0f / 3.0f + 0.01f || split_on;   // the window's shape (above)
-            live_.set_include_culled(wide_ || rt_world_radius_.load() > 0.0f || draw_distance_.load() > 0 || split_culled_);
+            update_include_culled();
         }
         gdl::gpu::RenderRequest req; req.width = w; req.height = h;
         if (image.upscale) req = image.upscale->render_request(w, h);
@@ -1586,7 +1592,8 @@ private:
         // refresh of the same capture has exactly the same resolved scene and HUD.
         const bool reusable = !interpolate_ && !jitter_ && !image.inputs_readable &&
                               renderer_->rt_level() == 0 && renderer_->rt_gi_level() == 0 &&
-                              !driver_->title_camera().moving();      // [title camera] the drift moves the same capture
+                              !driver_->title_camera().moving() &&    // [title camera] the drift moves the same capture
+                              !player_camera_busy();                  // [player camera] so do a settling spring and a held stick
         if (reusable && reused_frame_ && reused_frame_->sequence_b == last_item_->sequence &&
             !new_scene && !dac_changed && !flushed_since_shown_) {
             shown = *reused_frame_;
@@ -1601,6 +1608,7 @@ private:
                 return false;
             }
             if (reusable) reused_frame_ = shown;
+            publish_camera_cull();   // [player camera]
         }
         if (log_blits_) {
             const auto& rs = renderer_->stats();
@@ -1760,6 +1768,36 @@ private:
         if (dsv_) { dsv_->Release(); dsv_ = nullptr; }
         release_split();
     }
+    // ---- [player camera] (scene_render/player_camera.h)
+    // A stick is held or a spring is still settling: another refresh of the same capture is not the same picture.
+    bool player_camera_busy() const {
+        if (driver_->player_camera().moving()) return true;
+        if (!gdl::scene_render::camrig::g_stick_enabled.load(std::memory_order_relaxed)) return false;
+        for (int k = 0; k < 4; ++k) {
+            const float x = gdl::scene_render::camrig::g_stick_x[k].load(std::memory_order_relaxed), y = gdl::scene_render::camrig::g_stick_y[k].load(std::memory_order_relaxed);
+            if (x * x + y * y > 0.03f) return true;
+        }
+        return false;
+    }
+    // What the rig's poses need of the port-side cull (camera_rig_signal.h g_cull_need): raised at once, lowered only after
+    // it has been lower for a while, in steps, so that the captured set does not change with every small move.
+    void publish_camera_cull() {
+        float need = driver_->player_camera().cull_need();
+        need = need > 1.001f ? std::ceil(need * 10.0f) * 0.1f : 1.0f;
+        const auto now = Clock::now();
+        if (need >= camera_need_) { camera_need_ = need; camera_need_since_ = now; }
+        else if (std::chrono::duration<double>(now - camera_need_since_).count() > 1.5) { camera_need_ = need; camera_need_since_ = now; }
+        if (camera_need_ != gdl::scene_render::camrig::g_cull_need.load(std::memory_order_relaxed)) {
+            gdl::scene_render::camrig::g_cull_need.store(camera_need_, std::memory_order_relaxed);
+            update_include_culled();
+        }
+    }
+    void update_include_culled() {
+        live_.set_include_culled(wide_ || rt_world_radius_.load() > 0.0f || draw_distance_.load() > 0 || split_culled_ ||
+                                 gdl::scene_render::camrig::g_cull_need.load(std::memory_order_relaxed) > 1.0f);
+    }
+    float camera_need_ = 1.0f;
+    Clock::time_point camera_need_since_{};
     // ---- split screen (scene_render/split_view.h; GDL_SPLITSCREEN=1, experimental)
     // Each pane is a render with that player's camera into its own rectangle of the same targets (split_view.h).
     // The arcade's bottom HUD band without the HUD the split HUD replaces (ui/split_hud.h). index >= 0: pane `index`
@@ -1832,7 +1870,7 @@ private:
             const gdl::scene_render::split::Pane& pane = self->split_panes_[i];
             if (!(shown.split_mask >> pane.player & 1u) || shown.split_owner > 3 || !(shown.split_mask >> shown.split_owner & 1u)) return false;
             out = shown;
-            self->pose_pane(out, shown, pane);
+            self->pose_pane(out, shown, pane, true);
             return true;
         }
         if (index == 0) {
@@ -1869,9 +1907,20 @@ private:
         return true;
     }
     // `out` (a copy of `shown`) seen by the pane's player: their camera, the pane's zoom and projection centre.
-    void pose_pane(gdl::scene::SceneFrame& out, const gdl::scene::SceneFrame& shown, const gdl::scene_render::split::Pane& pane) const {
-        gdl::scene_render::TitleCamera::transform(out, gdl::scene_render::split::relative(shown, pane.player), pane.zoom);
-        out.view.xcenter += pane.cx; out.view.ycenter += pane.cy;
+    // previous: `shown` is the previous displayed frame (motion vectors): the player's rig pose of that frame.
+    void pose_pane(gdl::scene::SceneFrame& out, const gdl::scene::SceneFrame& shown, const gdl::scene_render::split::Pane& pane, bool previous = false) const {
+        gdl::scene::Mat34 rel = gdl::scene_render::split::relative(shown, pane.player);
+        float zoom = pane.zoom, shift = 0.0f;
+        {   // [player camera] this player's own smoothing, zoom and pan on their own game camera
+            gdl::scene_render::PlayerCameraRig& rig = driver_->player_camera();
+            // half of what the pane shows of its render, as a tangent
+            const float half = shown.view.xscale > 0.0f && width_ ? 0.5f * renderer_->game_width() * (float(pane.w) / float(width_)) / (shown.view.xscale * pane.zoom) : 0.0f;
+            const gdl::scene_render::RigPose& rp = previous ? rig.previous(pane.player)
+                : rig.pose(pane.player, shown.split_cam[pane.player], gdl::scene_render::camera_focus_depth(shown), half, true, driver_->smoothing_allowed());
+            if (!rp.identity) { rel = gdl::scene::mat_concat(rel, rp.cn); zoom *= rp.zoom; shift = rp.shift * 0.5f * renderer_->game_width() * float(pane.w) / float(std::max<uint32_t>(width_, 1)); }
+        }
+        gdl::scene_render::TitleCamera::transform(out, rel, zoom);
+        out.view.xcenter += pane.cx - shift; out.view.ycenter += pane.cy;
         // The arcade's 3D window leaves out its HUD band (and the widescreen fill clears the band's 4:3 columns); a pane
         // can show any part of its render (side by side: the full height), and the split HUD replaces the arcade's.
         out.view.clip_xmin = 0.0f; out.view.clip_xmax = 512.0f; out.view.clip_ymin = 0.0f; out.view.clip_ymax = 384.0f;
@@ -2595,7 +2644,7 @@ private:
         // draw distance (scene_draw_distance.h): extended / max cull the captured node tree on this side at any aspect
         draw_distance_.store(gdl::scene_render::draw_distance_parse(scene_getenv("GDL_SCENE_DRAW_DISTANCE")) > 0 ?
                              gdl::scene_render::draw_distance_parse(scene_getenv("GDL_SCENE_DRAW_DISTANCE")) : 0);
-        live_.set_include_culled(wide_ || rt_world_radius_.load() > 0.0f || draw_distance_.load() > 0 || split_culled_);
+        update_include_culled();
     }
     std::atomic<int> draw_distance_{0};
     bool prepare_ = true, flushed_since_shown_ = false;

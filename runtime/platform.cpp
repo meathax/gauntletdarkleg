@@ -20,6 +20,7 @@
 #include "ui/hall_of_heroes_screen.h"
 #include "ui/health_hint.h"
 #include "ui/split_hud.h"
+#include "scene_render/camera_rig_signal.h"
 #include "ui/achievement_toasts.h"
 #include "ui_sounds.h"
 #include "audio_master_bus.h"
@@ -457,6 +458,7 @@ struct Platform::Impl {
                 const size_t a=size_t(r.from),b=size_t(r.to);
                 std::swap(assigned[a],assigned[b]);std::swap(cfg_route[a],cfg_route[b]);
                 std::swap(south_latch[a],south_latch[b]);std::swap(shoulder_held[a],shoulder_held[b]);
+                std::swap(buy_held[a],buy_held[b]);
                 ui_sounds.play(UiSound(int(UiSound::Join1)+r.to),settings.volume);
                 const Device *d=device(assigned[b]);
                 std::cout<<"Player slot: "<<(d?d->name:std::string("the controller"))<<" now plays player "<<r.to+1<<" (was player "<<r.from+1<<")"<<std::endl;
@@ -667,6 +669,8 @@ struct Platform::Impl {
         gdl::scene_render::split::g_layout_mode.store(std::max(0,gdl::scene_render::split::layout_mode_of(settings.splitscreen_2p_layout.c_str())),std::memory_order_relaxed);
         gdl::scene_render::split::g_hud_scale.store(gdl::scene_render::split::hud_scale_of(settings.splitscreen_hud_size.c_str()),std::memory_order_relaxed);
         gdl::scene_render::split::g_minimal_hud.store(settings.minimal_hud,std::memory_order_relaxed);
+        gdl::scene_render::camrig::g_smoothing.store(settings.camera_smoothing=="off"?0:settings.camera_smoothing=="smooth"?2:1,std::memory_order_relaxed);   // [player camera]
+        gdl::scene_render::camrig::g_stick_enabled.store(settings.camera_stick!="off",std::memory_order_relaxed);
         // The Buy health pill over each player's HUD plate (ui/health_hint.h).
         if(!(menu&&menu->is_open())&&!front.active()&&!screen) {
             // split screen: each player's HUD strip in their pane (ui/split_hud.h); the arcade's plates are not drawn then.
@@ -1348,6 +1352,8 @@ struct Platform::Impl {
         gdl::scene_render::split::g_layout_mode.store(std::max(0,gdl::scene_render::split::layout_mode_of(s.splitscreen_2p_layout.c_str())),std::memory_order_relaxed);   // split_layout.h
         gdl::scene_render::split::g_hud_scale.store(gdl::scene_render::split::hud_scale_of(s.splitscreen_hud_size.c_str()),std::memory_order_relaxed);
         gdl::scene_render::split::g_minimal_hud.store(s.minimal_hud,std::memory_order_relaxed);
+        gdl::scene_render::camrig::g_smoothing.store(s.camera_smoothing=="off"?0:s.camera_smoothing=="smooth"?2:1,std::memory_order_relaxed);   // [player camera]
+        gdl::scene_render::camrig::g_stick_enabled.store(s.camera_stick!="off",std::memory_order_relaxed);
         gdl::scene_render::split::g_hud_opacity.store(std::clamp(float(s.hud_opacity)/100.0f,0.4f,1.0f),std::memory_order_relaxed);   // the strips of ui/split_hud.h
         v.emplace_back("GDL_HUD_SCALE",s.hud_scale);
         v.emplace_back("GDL_HUD_FILTER",s.hud_filter);
@@ -1790,6 +1796,14 @@ struct Platform::Impl {
         // (StatusStartRoute, read from guest RAM by the host).
         const uint32_t status=game_status.load(std::memory_order_relaxed);
         const bool remap=settings.start_opens_pause&&!settings_only;
+        // [player camera] (scene_render/player_camera.h) the right stick zooms and slides the view: host only, never a game
+        // input. Split screen and online: every player their own view; the shared camera: the lowest-numbered player in the game.
+        const bool own_cameras=split_mode.load(std::memory_order_relaxed)||party_view;
+        int cam_shared=0;
+        if(status&Platform::StatusValid)for(int k=3;k>=0;--k)if((status>>(4+k))&1u)cam_shared=k;
+        float cam_x[4]={},cam_y[4]={};
+        const bool host_controls=(focused||input_without_focus)&&!release_latch&&!settings_only&&
+            !(menu&&menu->is_open())&&!front.active()&&!screen;
         for(unsigned p=0;p<4;++p) {
             auto &s=raw_input[p];s={};
             auto *d=device(assigned[p]);SDL_Gamepad *pad=d?d->pad:nullptr;s.connected=pad!=nullptr;
@@ -1814,13 +1828,17 @@ struct Platform::Impl {
             {
                 const auto key=keys[c][9];
                 const bool held=(key!=SDL_SCANCODE_UNKNOWN&&int(key)<keycount&&keyboard[key])||gameplay_binding(d,settings.gamepad_bindings[c][9]);
-                if(held&&!buy_held[p]&&!settings_only&&!release_latch&&!(menu&&menu->is_open())&&!front.active()&&!screen&&front_action==FrontEndAction::None&&
+                if(held&&!buy_held[p]&&host_controls&&front_action==FrontEndAction::None&&
                    (status&Platform::StatusValid)&&((status>>(4+guest_player))&1u)){front.set_player(int(guest_player));front_action=FrontEndAction::BuyHealth;}
                 buy_held[p]=held;
             }
             s.digital_buttons=s.buttons;
             // select3d: the right stick turns this player's 3D hero on the select screen (host-only, never the game's input)
-            select3d::set_turn(int(guest_player),pad&&!(menu&&menu->is_open())?float(SDL_GetGamepadAxis(pad,SDL_GAMEPAD_AXIS_RIGHTX))/32767.0f:0.0f);
+            select3d::set_turn(int(guest_player),pad&&host_controls?float(SDL_GetGamepadAxis(pad,SDL_GAMEPAD_AXIS_RIGHTX))/32767.0f:0.0f);
+            if(pad&&host_controls&&(own_cameras||int(guest_player)==cam_shared)) {
+                cam_x[guest_player]=float(SDL_GetGamepadAxis(pad,SDL_GAMEPAD_AXIS_RIGHTX))/32767.0f;
+                cam_y[guest_player]=float(SDL_GetGamepadAxis(pad,SDL_GAMEPAD_AXIS_RIGHTY))/32767.0f;
+            }
             if(pad) {
                 s.x=SDL_GetGamepadAxis(pad,SDL_GAMEPAD_AXIS_LEFTX);s.y=SDL_GetGamepadAxis(pad,SDL_GAMEPAD_AXIS_LEFTY);
                 // Stick sensitivity (pN_stick_sensitivity): 1.0 is the controller's own travel.
@@ -1834,6 +1852,8 @@ struct Platform::Impl {
                 if(s.y>deadzone)s.buttons|=Down;
             }
         }
+        gdl::scene_render::camrig::g_shared_player.store(cam_shared,std::memory_order_relaxed);
+        for(int k=0;k<4;++k){gdl::scene_render::camrig::g_stick_x[k].store(cam_x[k],std::memory_order_relaxed);gdl::scene_render::camrig::g_stick_y[k].store(cam_y[k],std::memory_order_relaxed);}
         service_slot_move();
         if(release_latch&&gameplay_neutral())release_latch=false;
         if(nav_release_latch&&navigation_released())nav_release_latch=false;

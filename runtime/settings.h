@@ -167,6 +167,8 @@ struct PcSettings {
     std::string rt_shadow_lights="4";      // 1|2|3|4|6|8|12|16
     std::string scene_depth_of_field="off"; // off|cinematic
     std::string title_cinematic_camera="on"; // on|off: slow host-side camera drift, warm grade and soft background behind the title (scene renderer)
+    std::string camera_smoothing="subtle";   // off|subtle|smooth: the displayed camera eases after the game's own (scene_render/player_camera.h)
+    std::string camera_stick="on";           // on|off: right stick zooms (kept) and slides the view sideways (returns)
     std::string particle_quality="original"; // original|enhanced|ultra
     // GPU smoke and fire simulation, and projected persistent decals (RenderOptions::gpu_fx / decals).
     std::string gpu_fx="off";             // off|standard|high
@@ -271,7 +273,8 @@ struct PcSettings {
     // screen, past the end of the row, like a normal hero (runtime/code_characters.h); off: only the arcade's code entry.
     bool code_characters=true;
     std::string health_hint="smart";  // smart|always|off: the Buy health pill over a player's HUD plate (ui/health_hint.h)
-    std::string game_rate="uncapped"; // arcade|60|uncapped: game logic and drawing rate in a level (runtime/game_rate.h)
+    std::string game_rate="arcade"; // arcade|60|uncapped: game logic and drawing rate in a level (runtime/game_rate.h). Arcade is the default
+                                    // (2026-12-12): correct speed on every PC, and interpolation still fills up to the display rate; 60 / uncapped are experimental
     std::string splitscreen_hud_size="normal";  // small|normal|large: split screen, each player's HUD strip (ui/split_hud.h)
     std::string splitscreen_2p_layout="auto";  // auto|side|stacked: split screen, how two players share the screen (scene_render/split_layout.h)
     std::string boss_pace="balanced"; // arcade|balanced|fast: boss damage table by players in play (runtime/boss_pace.h)

@@ -18,6 +18,7 @@
 #include "scene_renderer.h"
 #include "hit_reaction.h"
 #include "title_camera.h"
+#include "player_camera.h"
 
 #include <cstdint>
 #include <unordered_map>
@@ -142,6 +143,10 @@ public:
     // [title camera] Cinematic title camera (title_camera.h): enable / target set by the caller; applied to each displayed
     // frame in present() with the display time in seconds (display_fields / field rate).
     TitleCamera& title_camera() { return title_camera_; }
+    // [player camera] Smoothing and right-stick zoom / pan (player_camera.h): stepped once per displayed frame in present();
+    // the unsplit picture is posed there, split panes by the pane source (pose of each pane's player).
+    PlayerCameraRig& player_camera() { return player_camera_; }
+    bool smoothing_allowed() const { return opt_.interpolate && !opt_.snap_to_captures; }
     // Called by present() after advance() and before rendering, with the captures the displayed frame is built from
     // (sequence_a 0 = B alone). The caller installs state that belongs to those captures (scene_source: the code
     // characters' HUD aliases of exactly these captures; the display can be up to two captures behind the newest).
@@ -184,6 +189,7 @@ private:
     gdl::scene::SceneInterpolator interp_, pair_interp_;
     HitReactor hit_reactor_;           // victim hit-stop and squash on the displayed frame (hit_reaction.h)
     TitleCamera title_camera_;         // [title camera] presentation-only title drift (title_camera.h)
+    PlayerCameraRig player_camera_;    // [player camera] presentation-only smoothing, zoom and pan (player_camera.h)
     gdl::scene::SceneFrame cur_, prev_, scratch_;
     std::vector<ObjectOrigin> cur_origin_, prev_origin_;
     std::vector<int> prev_index_;

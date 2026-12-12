@@ -236,7 +236,7 @@ void copy_preview_fields(gdl::PcSettings &to,const gdl::PcSettings &from){
     X("motion_blur",motion_blur) X("gpu_fx",gpu_fx) X("decals",decals) X("path_tracing",path_tracing) X("rt_reflections",rt_reflections) X("bounce_quality",bounce_quality) X("bounce_depth",bounce_depth) X("translucent_shadows",translucent_shadows) X("god_rays",god_rays) \
     X("special_fx",special_fx) X("special_fx_flash",special_fx_flash) X("special_fx_distortion",special_fx_distortion) X("reduced_motion",reduced_motion) \
     X("contact_shadows",contact_shadows) X("parallax_relief",parallax_relief) X("water_quality",water_quality) \
-    X("volumetric_lighting",volumetric_lighting) X("scene_depth_of_field",scene_depth_of_field) X("title_cinematic_camera",title_cinematic_camera) \
+    X("volumetric_lighting",volumetric_lighting) X("scene_depth_of_field",scene_depth_of_field) X("title_cinematic_camera",title_cinematic_camera) X("camera_smoothing",camera_smoothing) X("camera_stick",camera_stick) \
     X("keep_hero_weapon",keep_hero_weapon) X("summoning_effects",summoning_effects) X("living_slimes",living_slimes) X("slime_generators",slime_generators) X("dismemberment",dismemberment) X("damage_reactions",damage_reactions) \
     X("death_spectacle",death_spectacle) X("particle_quality",particle_quality) \
     X("material_model",material_model) X("environment_lighting",environment_lighting) X("sky_quality",sky_quality) \
@@ -288,7 +288,7 @@ const char *row_effect(const std::string &key){
         {"low_latency","Reduces input latency on NVIDIA GPUs."},
         {"vsync","Prevents tearing; turn off on G-SYNC / FreeSync monitors for lowest latency."},
         {"render_cap","Limits presented FPS to save power without changing game logic speed."},
-        {"game_rate","How often the game itself runs and draws in a level: Arcade 30, or a real 60."},
+        {"game_rate","How often the game itself runs in a level: Arcade 30 (recommended), or an experimental real 60."},
         {"anisotropy","GPU anisotropic filtering costs virtually nothing on modern graphics cards."},
         {"hdr","Requires an HDR monitor with Windows HDR enabled."},
         {"window_mode","Borderless switches apps instantly; Exclusive fullscreen can lower latency."},
@@ -984,9 +984,9 @@ struct PcMenu::Impl {
             if(ui::toggle("##ambient_light",s.ambient_light))s.ambient_light=!s.ambient_light;
         });
         setting_row("vsync","VSync","Prevents tearing. Turn off on G-SYNC or FreeSync monitors for the lowest latency.",[&](float){if(ui::toggle("##vsync",s.vsync))s.vsync=!s.vsync;});
-        setting_row("game_rate","Game frame rate","How often the game itself moves and draws in a level. Arcade is the original 30 pictures a second. 60 FPS runs the game at a real 60 and shows 60. Uncapped runs the same real 60 and smooth motion fills in up to your display's rate. Game speed is the same in all three. If this PC cannot run a level at full speed at 60, that level falls back to Arcade automatically. Local play only.",[&](float width){
+        setting_row("game_rate","Game frame rate",!host_info().gpu_pipeline?"How often the game itself moves and draws in a level. Arcade is the original 30 pictures a second at the correct game speed on every PC. 60 FPS is experimental: it runs the game itself at a real 60, which doubles the processor work and can play in slow motion on slower PCs. A level that cannot hold full speed at 60 falls back to Arcade automatically. Local play only.":"How often the game itself moves in a level. Arcade is the original 30 steps a second at the correct game speed on every PC; smooth motion still fills the picture in up to your display's rate, so the frame rate stays uncapped. The two 60 choices are experimental: they run the game itself at a real 60, which doubles the processor work and can play in slow motion on slower PCs. A level that cannot hold full speed at 60 falls back to Arcade automatically. Local play only.",[&](float width){
             std::vector<const char*> values={"arcade","60","uncapped"};
-            std::vector<std::string> names={"Arcade (30 FPS)","60 FPS","Uncapped"};
+            std::vector<std::string> names={"Arcade 30 (recommended)","60 FPS (experimental)","Uncapped 60 (experimental)"};
             // Uncapped is 60 plus smooth motion, which the scene renderer draws: without it the choice is not offered
             if(!host_info().gpu_pipeline&&s.game_rate!="uncapped"){values.pop_back();names.pop_back();}
             choice("##game_rate",values,names,s.game_rate,width);
@@ -1057,7 +1057,7 @@ struct PcMenu::Impl {
         setting_row("continue_countdown","Continue countdown","When on, a fallen hero's continue offer runs out after a few seconds, as in the arcade.",[&](float){
             if(ui::toggle("##continue_countdown",s.continue_countdown))s.continue_countdown=!s.continue_countdown;
         },party_fixed());
-        setting_row("ingame_notifications","On-screen notifications","Shows the arcade's central parchment banners in play: turbo attack callouts, hints, tips and level-ups. Off hides them completely. Local play only.",[&](float){
+        setting_row("ingame_notifications","On-screen notifications","Shows the arcade's central parchment banners in play: turbo attack callouts, hints, tips and level-ups. Off hides the banners; the narrator still speaks them. Local play only.",[&](float){
             if(ui::toggle("##ingame_notifications",s.ingame_notifications))s.ingame_notifications=!s.ingame_notifications;
         },party_fixed());
         setting_row("boss_pace","Boss pace","How fast bosses go down. Arcade is the original: the same long fight for one hero as for four. Balanced halves a solo fight and shortens group fights; Fast cuts them to about a third. Local play only.",[&](float width){
@@ -1214,6 +1214,7 @@ struct PcMenu::Impl {
             });
             option_row("hd_movies");
             option_row("hd_hud_textures");
+            note("In this version HD HUD textures apply to the menus and front-end art only. The HUD inside a level is drawn by the arcade renderer and keeps the arcade art.",ui::palette().tertiary);
             return;
         }
         section("Quality preset");
@@ -1340,6 +1341,8 @@ struct PcMenu::Impl {
         option_row("gore");
 
         section("Camera & Screen Filters");
+        option_row("camera_smoothing");         // [player camera]
+        option_row("camera_stick");
         option_row("scene_depth_of_field");
         option_row("title_cinematic_camera");   // [title camera]
         option_row("motion_blur");

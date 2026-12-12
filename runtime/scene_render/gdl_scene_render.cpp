@@ -42,6 +42,7 @@
 #include "scene_offscreen.h"
 #include "scene_renderer.h"
 #include "scene_draw_distance.h"
+#include "player_camera.h"
 
 #include <algorithm>
 #include <cmath>
@@ -199,6 +200,7 @@ int main(int argc, char** argv) {
     std::string flush_other;
     bool free_cam = false;                 // --cam RIGHT,UP,FORWARD[,YAW,PITCH,ROLL,ZOOM]: free camera for edge/horizon review (title_camera.h pose)
     TitlePose cam_pose;
+    bool rig_on = false; float rig_zoom = 1.0f, rig_pan = 0.0f;   // --rig ZOOM,PAN: the player camera (player_camera.h) with the stick held there
     float mv_step = 0.25f, mv_scale = 1.0f / 32.0f, margin = 1.0f;
     int bench = 0;
     for (int i = 1; i < argc; ++i) {
@@ -247,6 +249,7 @@ int main(int argc, char** argv) {
         else if (a == "--shader-cache") opt.shader_cache_dir = next();
         else if (a == "--only-type") opt.debug_only_type = std::atoi(next().c_str());
         else if (a == "--warp") binding.warp = true;
+        else if (a == "--rig") { const std::string t = next(); if (std::sscanf(t.c_str(), "%f,%f", &rig_zoom, &rig_pan) < 1) { std::fprintf(stderr, "bad --rig\n"); return 1; } rig_on = true; }
         else if (a == "--cam") {
             float v[7] = {0, 0, 0, 0, 0, 0, 1};
             const std::string t = next();
@@ -294,8 +297,19 @@ int main(int argc, char** argv) {
         SceneFrame fh, fa, fb;
         bool have_history = false;
         auto capture = [&](const std::vector<uint8_t>& ram, SceneFrame& f) {
-            cap.capture(ram.data(), f, wide_cull || check_cull || draw_distance > 0 || free_cam);
+            cap.capture(ram.data(), f, wide_cull || check_cull || draw_distance > 0 || free_cam || rig_on);
             if (free_cam) TitleCamera::transform(f, cam_pose);
+            if (rig_on) {
+                PlayerCameraRig rig;
+                const float none[4] = {0, 0, 0, 0};
+                rig.begin_frame(0.0, none, none, true);
+                rig.force(0, rig_zoom, rig_pan);
+                const float half = f.view.xscale > 0.0f ? 0.5f * 512.0f * std::max(opt.aspect, 4.0f / 3.0f) / (4.0f / 3.0f) / f.view.xscale : 0.0f;
+                const RigPose& rp = rig.pose(0, f.view.cam_matrix, camera_focus_depth(f), half, true, false);
+                std::printf("rig: gameplay %d (state %04X camera %u mode %u) depth %.1f half %.3f zoom %.3f shift %.3f need %.2f\n", camera_in_gameplay(f) ? 1 : 0,
+                            f.state.game_state & 0xFFFFu, f.camera.index, f.camera.mode, camera_focus_depth(f), half, rp.zoom, rp.shift, rig.cull_need());
+                if (!rp.identity) { TitleCamera::transform(f, rp.cn, rp.zoom); f.view.xcenter -= rp.shift * 0.5f * 512.0f * std::max(opt.aspect, 4.0f / 3.0f) / (4.0f / 3.0f); }
+            }
             const GuestRam s(ram.data());
             if (check_cull) {
                 // every candidate goes through the port-side test and LOD rule; compare with the game

@@ -35,10 +35,10 @@ std::vector<uint8_t> unhex(const std::string &s){
     return out;
 }
 std::filesystem::path file(){return save_folder.empty()?std::filesystem::path():save_folder/"profile.txt";}
-void write_locked(){
+bool write_locked(){
     ++changes;
     const auto path=file();
-    if(path.empty())return;
+    if(path.empty())return true;
     std::ostringstream out;
     out<<"gdl-profile 1\n# The save's heroes (docs/save_game.md): name, initials, code, created, last played, pending, passport block.\n";
     if(!last_name.empty())out<<"last\t"<<last_name<<'\n';
@@ -48,21 +48,16 @@ void write_locked(){
     const std::string text=out.str();
     std::error_code ec;
     std::filesystem::create_directories(path.parent_path(),ec);
-    const auto tmp=path.string()+".tmp";
-    bool written=false;
-    {std::ofstream f(tmp,std::ios::binary|std::ios::trunc);f.write(text.data(),std::streamsize(text.size()));f.flush();written=bool(f);}
-    if(!written){std::filesystem::remove(tmp,ec);return;}
+    auto tmp=path;tmp+=".tmp";
+    std::ofstream f(tmp,std::ios::binary|std::ios::trunc);
+    if(!f)return false;
+    f.write(text.data(),std::streamsize(text.size()));
+    f.close();
+    if(!f){std::filesystem::remove(tmp,ec);return false;}
+    // A failed replacement must leave both the original and any recovery copy intact.
     std::filesystem::rename(tmp,path,ec);
-    if(ec){
-        // The target could not be replaced in place: move the old save aside (not delete it) so a failed second rename never loses it.
-        const auto bak=path.string()+".bak";
-        std::error_code e2;
-        std::filesystem::remove(bak,e2);
-        std::filesystem::rename(path,bak,e2);
-        std::filesystem::rename(tmp,path,ec);
-        if(ec){std::filesystem::rename(bak,path,e2);std::filesystem::remove(tmp,e2);}
-        else std::filesystem::remove(bak,e2);
-    }
+    if(ec){std::filesystem::remove(tmp,ec);return false;}
+    return true;
 }
 Hero *find_locked(const std::string &name){
     for(auto &h:rows)if(h.name==name)return &h;
@@ -140,9 +135,9 @@ void open(const std::filesystem::path &folder){
     save_folder=folder;rows.clear();last_name.clear();retired.clear();++changes;
     const auto path=file();
     if(path.empty())return;
-    // A crash between the two renames of write_locked leaves only profile.txt.bak (the previous good save): read that instead of starting empty.
+    // Older versions could leave only profile.txt.bak after an interrupted save.
     std::error_code rec_ec;
-    const auto bak=path.string()+".bak";
+    auto bak=path;bak+=".bak";
     const bool use_bak=!std::filesystem::exists(path,rec_ec)&&std::filesystem::exists(bak,rec_ec);
     std::ifstream in(use_bak?std::filesystem::path(bak):path,std::ios::binary);std::string line;
     while(std::getline(in,line)){
@@ -201,7 +196,12 @@ Created create(const std::string &raw){
         if(!reserved_code(b)&&!key_taken_locked(h.initials,b))h.code=b;
     }
     if(h.code.empty()){r.error="No passport is left for names starting "+name.substr(0,3)+".";return r;}
-    rows.push_back(h);if(last_name.empty())last_name=name;write_locked();
+    const auto previous_last=last_name;
+    rows.push_back(h);if(last_name.empty())last_name=name;
+    if(!write_locked()){
+        rows.pop_back();last_name=previous_last;
+        r.error="Could not save hero. Check the save folder and free space.";return r;
+    }
     r.ok=true;r.hero=h;return r;
 }
 bool remove(const std::string &raw){
@@ -209,13 +209,18 @@ bool remove(const std::string &raw){
     const std::string name=normalize_name(raw);
     const auto it=std::find_if(rows.begin(),rows.end(),[&](const Hero &h){return h.name==name;});
     if(it==rows.end())return false;
-    retired.insert(it->initials+" "+it->code);
-    rows.erase(it);
+    const auto previous_last=last_name;
+    const Hero removed=*it;
+    const auto key=it->initials+" "+it->code;
+    retired.insert(key);
+    const auto next=rows.erase(it);
     if(last_name==name){
         last_name.clear();uint64_t best=0;
         for(const auto &h:rows)if(h.used>=best){best=h.used;last_name=h.name;}
     }
-    write_locked();return true;
+    if(write_locked())return true;
+    rows.insert(next,removed);retired.erase(key);last_name=previous_last;
+    return false;
 }
 void touch(const std::string &name,bool continue_hero){
     std::lock_guard lock(mutex);

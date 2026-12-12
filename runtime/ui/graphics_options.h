@@ -51,6 +51,14 @@ inline const std::vector<GraphicsOption> &graphics_options() {
          "Subtle per-object and camera motion blur on the 3D scene. Never blurs the HUD, text or menus, and stays sharp while paused.",
          &PcSettings::motion_blur,S,L,
          {{"off","Off",C::None},{"low","Low",C::Low},{"high","High",C::Low}}},
+        {"camera_smoothing","upscaling","Camera smoothing",
+         "The camera eases into and out of its moves instead of stepping with the arcade's. Subtle stays tight on the players; Smooth glides more. Off is the arcade camera.",
+         &PcSettings::camera_smoothing,S,L,
+         {{"off","Off",C::None},{"subtle","Subtle",C::None},{"smooth","Smooth",C::None}},"subtle"},
+        {"camera_stick","upscaling","Right stick camera",
+         "Right stick forward and back zooms in and out and stays where you leave it; left and right slides the view and returns to the centre. In split screen and online every player moves their own view.",
+         &PcSettings::camera_stick,S,L,
+         {{"off","Off",C::None},{"on","On",C::None}},"on"},
         {"title_cinematic_camera","upscaling","Cinematic title camera",
          "Behind the title screen the attract scene slowly drifts, with a warm grade and soft background. Off during play; menus stay still.",
          &PcSettings::title_cinematic_camera,S,L,
@@ -264,7 +272,7 @@ inline const OptionChoice &graphics_choice(const GraphicsOption &option,const st
 // apply just as live but show only in motion or at game events (motion blur, hit and death effects, spawns, simulated
 // smoke, new decals and remains, power-up weapons) or outside play (depth of field), so the menu does not claim a preview.
 inline bool graphics_previews_paused(const GraphicsOption &option) {
-    static const char *const in_play[]={"motion_blur","scene_depth_of_field","title_cinematic_camera","damage_reactions","death_spectacle","dismemberment","summoning_effects",
+    static const char *const in_play[]={"motion_blur","scene_depth_of_field","title_cinematic_camera","camera_smoothing","camera_stick","damage_reactions","death_spectacle","dismemberment","summoning_effects",
         "keep_hero_weapon","gpu_fx","decals","gore","special_fx","special_fx_flash","special_fx_distortion","reduced_motion"};
     if(option.apply!=OptionApply::Live)return false;
     for(const char *key:in_play)if(std::strcmp(option.key,key)==0)return false;

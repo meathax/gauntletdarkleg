@@ -1961,8 +1961,8 @@ void gdl_step_predecoded(recomp_context *ctx,uint32_t pc,uint32_t raw,uint32_t m
     // Named heroes: entry fill, names, time limits (runtime/profile_play.h).
     if(__builtin_expect(gdl_profile_hooks!=0,0))
         gdl::profile_play::step(ctx,{m.ram.data(),m.ram.size()},pc,raw);
-    // Console play: save injection at PlayerUpdate's entry, gold-priced health (runtime/console_play.h).
-    if(__builtin_expect((gdl_console_save_armed|gdl_console_gold_health)!=0,0))
+    // Console play: save injection at PlayerUpdate's entry, gold-priced health, hidden help scrolls (runtime/console_play.h).
+    if(__builtin_expect((gdl_console_save_armed|gdl_console_gold_health|gdl_console_hide_notifications)!=0,0))
         gdl::console::step(ctx,{m.ram.data(),m.ram.size()},pc,raw);
     // 60 Hz game rate (runtime/game_rate.h): FlashEffectStep (0x800764DC) advances phase by
     // rate * (float)(g_fieldsThisFrame >> 1). At 60 Hz g_fieldsThisFrame == 1 truncates to 0,

@@ -1,0 +1,18 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// Player camera (player_camera.h): what the host (runtime/platform.cpp) tells the presenter thread, and what the presenter
+// tells the preparation thread's cull.
+#pragma once
+#include <atomic>
+
+namespace gdl::scene_render::camrig {
+// Right stick of the controller that plays guest player k, -1..1 raw (x right, y down as SDL); 0 while a menu or another
+// screen has the controller, and for players who may not move the view (shared camera: everyone but g_shared_player).
+inline std::atomic<float> g_stick_x[4], g_stick_y[4];
+// The player whose stick moves the one shared camera of the standard game (the lowest-numbered player in the game).
+inline std::atomic<int> g_shared_player{0};
+inline std::atomic<int> g_smoothing{1};          // settings camera_smoothing: 0 off, 1 subtle, 2 smooth
+inline std::atomic<bool> g_stick_enabled{true};  // settings camera_stick
+// The port-side cull keeps what a view widened by this factor sees (1 = the game's own view): a pulled-back or panned
+// camera shows more than the game culled for. Written by the presenter, read by the preparation thread.
+inline std::atomic<float> g_cull_need{1.0f};
+}

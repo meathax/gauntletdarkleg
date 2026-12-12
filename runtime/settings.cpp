@@ -177,6 +177,8 @@ const std::vector<StringField> &string_fields() {
         {"rt_shadow_lights",&PcSettings::rt_shadow_lights,{"1","2","3","4","6","8","12","16"}},
         {"scene_depth_of_field",&PcSettings::scene_depth_of_field,{"off","cinematic"}},
         {"title_cinematic_camera",&PcSettings::title_cinematic_camera,{"on","off"}},
+        {"camera_smoothing",&PcSettings::camera_smoothing,{"off","subtle","smooth"}},
+        {"camera_stick",&PcSettings::camera_stick,{"on","off"}},
         {"particle_quality",&PcSettings::particle_quality,{"original","enhanced","ultra"}},
         {"gpu_fx",&PcSettings::gpu_fx,{"off","standard","high"}},
         {"decals",&PcSettings::decals,{"off","low","high"}},
@@ -628,7 +630,7 @@ PcSettings PcSettings::load(const std::string &path) {
     }
     std::string line;unsigned line_number=0;bool widescreen_seen=false,aspect_ratio_seen=false;
     bool projectile_feedback_seen=false,keep_hero_weapon_seen=false,summoning_effects_seen=false;
-    bool pickup_models_seen=false,special_fx_tiered_seen=false;
+    bool pickup_models_seen=false,special_fx_tiered_seen=false,game_rate_reviewed=false;
     while(std::getline(in,line)) {
         ++line_number;
         if(line_number==1&&line.compare(0,3,"\xef\xbb\xbf")==0)line.erase(0,3);
@@ -644,6 +646,7 @@ PcSettings PcSettings::load(const std::string &path) {
             if(key=="summoning_effects")summoning_effects_seen=true;
             if(key=="pickup_models")pickup_models_seen=true;
             if(key=="special_fx_tiered")special_fx_tiered_seen=true;
+            if(key=="game_rate_reviewed"){game_rate_reviewed=true;continue;}
             if(!assign_setting(s,key,value)) {
                 // A key of another build. Keep the line; the last one wins,
                 // as for known keys.
@@ -655,6 +658,9 @@ PcSettings PcSettings::load(const std::string &path) {
         }
     }
     if(in.bad())throw file_error("PC settings read failed",file);
+    // A file saved while the real 60 rate was the default (before 2026-12-12) holds that default, not a choice: slower PCs
+    // ran levels in slow motion with it. Once, such a file goes back to the arcade rate; 60 / uncapped chosen after that stay.
+    if(!game_rate_reviewed)s.game_rate="arcade";
     // Older builds bundled shot effects with damage reactions.
     if(!projectile_feedback_seen)s.projectile_feedback=s.damage_reactions;
     // A file saved before summoning effects existed follows its damage reactions (on in every tier).
@@ -710,7 +716,7 @@ void PcSettings::save(const std::string &path,const OutputPathGuard *supplied_gu
        <<"\nanti_aliasing="<<anti_aliasing<<"\nanisotropy="<<anisotropy<<"\nrender_workers="<<render_workers
        <<"\nfullscreen_refresh="<<fullscreen_refresh<<"\ngamma="<<gamma<<"\nsharpness="<<sharpness
        <<"\nscanline_strength="<<scanline_strength<<"\nshow_performance="<<show_performance
-       <<"\npause_unfocused="<<pause_unfocused<<"\nskip_boot="<<skip_boot<<"\n";
+       <<"\npause_unfocused="<<pause_unfocused<<"\nskip_boot="<<skip_boot<<"\ngame_rate_reviewed=1\n";
     serialized<<"# Enhancement options. docs/pc_settings_menu.md lists which of them the port acts on today.\n";
     for(const auto &field:string_fields())serialized<<field.key<<"="<<this->*field.member<<"\n";
     for(const auto &field:unsigned_fields)serialized<<field.key<<"="<<this->*field.member<<"\n";
@@ -843,6 +849,7 @@ static void visit_enhancement_preset(EnhancementPreset preset,Visit visit) {
     field(&PcSettings::slime_generators,    "on",       "on",       "on",       "on",       "on",       "on",       "on");
     field(&PcSettings::hd_movies,           "enhanced", "enhanced", "enhanced", "enhanced", "enhanced", "enhanced", "enhanced");
     field(&PcSettings::title_cinematic_camera,"on",     "on",       "on",       "on",       "on",       "on",       "on");
+    field(&PcSettings::camera_smoothing,    "subtle",   "subtle",   "subtle",   "subtle",   "subtle",   "subtle",   "subtle");
 }
 
 void apply_enhancement_preset(PcSettings &settings,EnhancementPreset preset) {
@@ -866,7 +873,7 @@ void apply_arcade_original(PcSettings &s) {
     s.gamma=1.0f;s.sharpness=0.0f;s.saturation=1.0f;s.scanline_strength=0.0f;s.brightness=0.0f;s.contrast=1.0f;
     s.colour_assist="off";s.hud_opacity=100u;
     s.motion_blur="off";s.draw_distance="arcade";s.special_fx="off";s.adaptive_quality="off";s.hardware_fog=false;
-    s.title_cinematic_camera="off";s.select_3d_models="off";s.floor_arrows="original";s.living_slimes="off";s.slime_generators="off";
+    s.title_cinematic_camera="off";s.camera_smoothing="off";s.select_3d_models="off";s.floor_arrows="original";s.living_slimes="off";s.slime_generators="off";
     s.damage_reactions=s.projectile_feedback=s.keep_hero_weapon=s.dismemberment=s.summoning_effects="off";
     s.death_spectacle=s.realm_atmosphere=s.battle_marks=s.ground_mist=s.gore="off";
     s.audio_kill_sound="off";
@@ -944,6 +951,8 @@ const std::vector<SettingInfo> &setting_catalog() {
         {"contact_shadows","Lighting","Contact shadows","off, low, high","off",S::Live,"GDL_SCENE_CONTACT_SHADOWS (off, low, high). Contact shadows and occlusion on characters, props and the ground around them: ray traced while ray-traced lighting is on (low about 0.1 ms, high 0.15 ms at 1440p on an RTX 4090), otherwise screen space (0.1 / 0.2 ms; single-sample pictures only, so not with MSAA). Works with and without ray tracing. Changing it recreates the scene renderer on Apply."},
         {"rt_shadow_lights","Lighting","Shadow-casting lights","1, 2, 3, 4, 6, 8, 12, 16","4",S::Live,"GDL_SCENE_RT_SHADOW_LIGHTS (1-16). With ray-traced lighting or path tracing: the brightest scene lights at each spot (torches, braziers, lava, spells, effect lights) that cast their own shadow every frame, so a character between several torches throws one shadow per torch; the other lights share one sampled shadow. Each step costs one shadow ray per pixel. While ray-traced lighting is on, the game's round blob shadows under characters, enemies and items are left out: the traced shadows replace them. Changing it recreates the scene renderer on Apply.",true},
         {"volumetric_lighting","Lighting","Volumetric fog","off, low, medium, high","off",S::Live,"GDL_SCENE_RT_VOLUMETRICS (off, low, medium, high; the legacy GDL_SCENE_VOLUMETRICS 0/1/2 is sent too: medium reads as low there). Fog and haze that the scene's real lights shine through (torch halos, lava glow, dust in sunlight, shafts through gaps), inside the game's own fog, never hiding enemies or hazards; low is the cheapest grid, high the finest (about 0.05 / 0.1 / 0.3 ms on an RTX 4090). Sent as off unless ray-traced lighting or global illumination is on. Older files with off, low or high load unchanged. Changing it recreates the scene renderer on Apply."},
+        {"camera_smoothing","Graphics","Camera smoothing","off, subtle, smooth","subtle",S::Live,"The displayed camera follows the game's own camera through a critically damped spring, so starts, stops and the arcade's 30 Hz camera steps ease; pull-backs follow more slowly than the pan; the lag is limited and camera cuts snap. Scene renderer with frame interpolation only; presentation only (runtime/scene_render/player_camera.h)."},
+        {"camera_stick","Graphics","Right stick camera","on, off","on",S::Live,"Right stick forward / back zooms the view in / out (1.6x to 0.8x; the level stays), left / right slides it sideways and it returns to the centre on release. Split screen and online: every player moves their own view; the standard game's shared camera: the lowest-numbered player in the game. Scene renderer only; presentation only (runtime/scene_render/player_camera.h)."},
         {"title_cinematic_camera","Graphics","Cinematic title camera","on, off","on",S::Live,"GDL_SCENE_TITLE_CAMERA (1, 0). While the title screen is shown over the attract sequence, the 3D scene behind it slowly drifts (push-in, slight parallax and sway), with a warm grade and a soft background. Presentation only: the game, its camera and its culling are unchanged, the drift stays inside what the arcade drew, restarts at the attract's camera cuts, and eases back in 0.5 s for Start Game, other screens and gameplay. HUD, logo and menus stay fixed. Needs the native scene renderer."},
         {"scene_depth_of_field","Lighting","Depth of field","off, cinematic","off",S::Live,"GDL_SCENE_DOF. Cinematic applies a restrained depth-dependent finish only outside player-controlled level play; HUD and text remain separate."},
         {"particle_quality","Effects","Particles and fluid effects","original, enhanced, ultra","original",S::Live,"GDL_SCENE_PARTICLES. Enhanced softens captured particle coverage on the GPU; Ultra adds a bounded additive emissive lift. Original preserves the exact captured effect."},
@@ -1030,12 +1039,12 @@ const std::vector<SettingInfo> &setting_catalog() {
         {"free_play","Play style","Free play","0, 1","1",S::Live,"holds the I/O ASIC free-play bit (0x8020E214 bit 0): starting, joining and continuing need no coins; off: the operator's pricing (coins); local play only"},
         {"health_gold_cost","Play style","Health cost in gold","0-4 gold per health point","0.5",S::Live,"free play only: buying health and continuing cost this much gold per health point of one purchase (operator option, 300-1000 health); a top-up needs the full price; a continue with the price comes back at full health, without it free at half health; 0: free"},
         {"health_hint","Play style","Buy health hint","smart, always, off","smart",S::Live,"free play with gold-priced health: just under a player's HEALTH number in their HUD plate, their Buy health button (default Y / triangle / X, H or Keypad 4; rebind pN_health / pN_pad_health) and \"Buy\", whenever they can pay for a top-up (a slow heartbeat while health is under 400); hidden while a pick-up card covers the plate; smart and always behave the same; off: never (runtime/ui/health_hint.h)"},
-        {"game_rate","Display","Game frame rate","arcade, 60, uncapped","uncapped",S::Live,"g_minFieldsPerFrame (0x8021CC34) held at 1 in a level being played (runtime/game_rate.h): the game runs its logic and drawing 60 times a second instead of 30, same game speed; 60 also caps presentation at 60, uncapped leaves it to the frame rate limit and interpolation. Local play only; demos, movies, replays keep 30. A level that runs below 92% speed at 60 for 6 s falls back to 30 (Governor, runtime/game_rate.h; GDL_GAME_RATE_GOVERNOR=0 off)"},
+        {"game_rate","Display","Game frame rate","arcade, 60, uncapped","arcade",S::Live,"g_minFieldsPerFrame (0x8021CC34) held at 1 in a level being played (runtime/game_rate.h): the game runs its logic and drawing 60 times a second instead of 30, same game speed; 60 also caps presentation at 60, uncapped leaves it to the frame rate limit and interpolation. Local play only; demos, movies, replays keep 30. A level that runs below 92% speed at 60 for 6 s falls back to 30 (Governor, runtime/game_rate.h; GDL_GAME_RATE_GOVERNOR=0 off)"},
         {"splitscreen_2p_layout","Local Co-op","Two-player split screen","auto, side, stacked","auto",S::Live,"split screen (beta) with two players: side by side (each half the width, full height) or top and bottom (full width, half height); auto: side by side below a 2.0 picture aspect (4:3, 16:10, 16:9), top and bottom at 2.0 and wider (21:9, 32:9); GDL_SPLITSCREEN_LAYOUT=auto|side|stacked overrides it (runtime/scene_render/split_layout.h)"},
         {"splitscreen_hud_size","Local Co-op","Player HUD size","small, normal, large","normal",S::Live,"split screen (beta): the size of each player's HUD strip at the bottom of their view (0.8x, 1x, 1.25x; runtime/ui/split_hud.h)"},
         {"boss_pace","Play style","Boss pace","arcade, balanced, fast","balanced",S::Live,"damage factor of each hero against bosses by heroes in play (table 0x801570B8, CritterHurt): arcade 1/0.5/0.3/0.2 for 1-4 players, balanced 2/0.9/0.55/0.4, fast 3/1.25/0.75/0.55; local play only (runtime/boss_pace.h)"},
         {"continue_countdown","Play style","Continue countdown","0, 1","0",S::Live,"off: the continue offer does not time out; Fight, Magic or Turbo still count it down to give up"},
-        {"ingame_notifications","Play style","On-screen notifications","0, 1","0",S::Live,"off: hides the arcade's central parchment notification banners in play (turbo attack callouts, hints, tips, level-ups) by holding G_HELP_LIMIT (0x8021D0C8) at 0 and dismissing any active banner; on restores the arcade limit (0x80); local play only"},
+        {"ingame_notifications","Play style","On-screen notifications","0, 1","0",S::Live,"off: hides the arcade's central parchment notification banners in play (turbo attack callouts, hints, tips, level-ups) without a reading pause; the game still runs them, so their narrator lines play exactly as with the banners on (runtime/console_play.h); local play only"},
         {"code_characters","Cheats","Code characters on the select screen","0, 1","1",S::Live,"Left/Right past either end of the character select row (clamp at 0x80084174; after the hidden twins with the Unlock cheat) walks the 26 code characters of G_PASSPORT_MODELS 0x80152F4C for any player, without initials or PIN; the game loads the base class (entry +4) and PlayerLoad (0x8001D7E0) gets the character's model directory in record +0xD0; off: only the arcade's passport code in the bound player slot; online and LAN it applies to the player at this PC only and travels in that player's synced input (PadState::flags), so every peer loads the same models (runtime/code_characters.h)"},
         {"start_opens_pause","Controls","Controller Start opens the pause menu","0, 1","1",S::Live,"on: a controller's Start pauses and A presses the arcade START only while that player is not in play (joining, continue); off: Start is the arcade START"},
         {"pN_gamepad_device","Controls","Player N controller","auto, none, a controller identity","auto",S::Live,"N is 1-4"},

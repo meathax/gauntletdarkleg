@@ -707,15 +707,16 @@ struct SceneRenderer::Impl {
     std::vector<MaskDraw> mask_draws;
     struct PreviousParticleMatch { float age; const Particle* particle; };
     struct PreviousParticleSlot {
+        uint64_t serial = 0;
         PreviousParticleMatch first{};
         std::vector<PreviousParticleMatch> later;
     };
-    struct PreviousParticleSystem {
-        const ParticleSystem* system = nullptr;
-        std::unordered_map<uint16_t, PreviousParticleSlot> slots;
-        bool indexed = false;
-    };
-    std::unordered_map<uint32_t, PreviousParticleSystem> previous_particles;
+    std::unordered_map<uint32_t, const ParticleSystem*> previous_particles;
+    // Only one system is queried at a time. Ring indices are uint16_t, so
+    // this scratch stays bounded even as emitters appear and disappear.
+    std::vector<PreviousParticleSlot> particle_slots;
+    uint64_t particle_serial = 0;
+    std::vector<uint32_t> popup_order;
     GoreStains gore_stains;
     std::vector<uint32_t> actor_nodes_sorted;
     std::unordered_map<uint32_t, uint8_t> actor_lineage_cache;   // per-frame memoized gore body ancestry: 1 = non-body, 2 = body
@@ -3061,10 +3062,8 @@ struct SceneRenderer::Impl {
                 previous_particles.clear();
                 if (prev) {
                     previous_particles.reserve(prev->psys.size());
-                    for (const ParticleSystem& q : prev->psys) {
-                        const auto [it, inserted] = previous_particles.try_emplace(q.psys);
-                        if (inserted) it->second.system = &q;
-                    }
+                    for (const ParticleSystem& q : prev->psys)
+                        previous_particles.try_emplace(q.psys, &q);
                 }
                 for (const ParticleSystem& ps : f.psys) {
                     if (ps.evaluator == 255 || ps.particle_count == 0) continue;
@@ -3074,9 +3073,10 @@ struct SceneRenderer::Impl {
                     t0.clamp_s = t0.clamp_t = true;                 // preset 0x8C2410C8: clamp S and T
                     const float big = static_cast<float>(std::max(t0.w, t0.h));
                     const float us = big / (256.0f * t0.w), vs_ = big / (256.0f * t0.h);
-                    PreviousParticleSystem* previous = nullptr;
+                    const ParticleSystem* previous = nullptr;
                     const auto previous_it = previous_particles.find(ps.psys);
-                    if (previous_it != previous_particles.end()) previous = &previous_it->second;
+                    if (previous_it != previous_particles.end()) previous = previous_it->second;
+                    bool indexed = false;
                     DrawState ds = particle_state(ps.flags, ps.node_flags);
                     if (opt.debug_particles_write_depth) ds.zwrite = true;
                     const ParticleProfile profile = particle_profile(
@@ -3095,29 +3095,32 @@ struct SceneRenderer::Impl {
                         // previous position: the same ring slot in the previous frame, else this position under the previous view
                         const float* wp = q.pos;
                         if (previous) {
-                            if (!previous->indexed) {
-                                const ParticleSystem& pps = *previous->system;
-                                previous->slots.reserve(pps.particle_count);
+                            if (!indexed) {
+                                const ParticleSystem& pps = *previous;
+                                if (++particle_serial == 0) { particle_slots.clear(); ++particle_serial; }
                                 for (uint32_t j = 0; j < pps.particle_count; ++j) {
                                     const Particle& pq = prev->particles[pps.first_particle + j];
                                     if (pq.age != pq.age) continue;
-                                    const auto [it, inserted] = previous->slots.try_emplace(pq.slot);
-                                    PreviousParticleSlot& slot = it->second;
+                                    if (pq.slot >= particle_slots.size()) particle_slots.resize(size_t(pq.slot) + 1);
+                                    PreviousParticleSlot& slot = particle_slots[pq.slot];
                                     const PreviousParticleMatch match{pq.age, &pq};
                                     // Running age minima are exactly the entries that can be the first match;
                                     // they decrease in scan order and are therefore binary-searchable.
-                                    if (inserted) slot.first = match;
+                                    if (slot.serial != particle_serial) {
+                                        slot.serial = particle_serial;
+                                        slot.first = match;
+                                        slot.later.clear();
+                                    }
                                     else {
                                         const float last_age = slot.later.empty() ? slot.first.age : slot.later.back().age;
                                         if (pq.age < last_age) slot.later.push_back(match);
                                     }
                                 }
-                                previous->indexed = true;
+                                indexed = true;
                             }
                             if (q.age == q.age) {
-                                const auto slot_it = previous->slots.find(q.slot);
-                                if (slot_it != previous->slots.end()) {
-                                    const PreviousParticleSlot& slot = slot_it->second;
+                                if (q.slot < particle_slots.size() && particle_slots[q.slot].serial == particle_serial) {
+                                    const PreviousParticleSlot& slot = particle_slots[q.slot];
                                     const PreviousParticleMatch* match = nullptr;
                                     if (slot.first.age <= q.age) match = &slot.first;
                                     else {
@@ -3320,7 +3323,7 @@ struct SceneRenderer::Impl {
                 for (uint32_t field : {0x14u, 0x18u, 0x1Cu})
                     if (const uint32_t a = ram.u32(pp + field)) popup_blits[popup_count++] = a;
             }
-            std::vector<uint32_t> popup_order;
+            popup_order.clear();
             for (uint32_t i = 0; i < f.blits.size(); ++i) {
                 const BlitRecord& b = f.blits[i];
                 if (popup_count && b.address != 0 &&

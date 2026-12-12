@@ -96,7 +96,7 @@ public:
             count_ = count;
             threads_ = threads;
             anisotropy_ = anisotropy;
-            // Completion counts claimed-and-unfinished JOBS, not threads: a worker that wakes after
+            // Completion counts jobs not yet reported, not threads: a worker that wakes after
             // the others have drained the list has nothing to report, so the dispatcher never waits
             // for a sleeping worker's kernel wake-up (measured on Linux/WSL 2: ~20 % of the main
             // thread's time sat in this wait). The cursor carries the generation in its high half,
@@ -161,15 +161,18 @@ private:
             setup_math::ScopedDeviceEnvironment environment;
             RenderContext context(anisotropy, true);
             if (!claim(generation, count, index)) return;
+            uint32_t finished = 0;
             do {
                 try { jobs[index].callback(jobs[index].parameter, int(id)); }
                 catch (...) { remember_error(); }
-                // The finisher of the last job wakes the dispatcher (under the mutex: no lost wakeup).
-                if (pending_.fetch_sub(1, std::memory_order_acq_rel) == 1 && id != 0) {
-                    std::lock_guard notify(state_);
-                    complete_.notify_one();
-                }
+                ++finished;
             } while (claim(generation, count, index));
+            // Publish once per participant. No thread consumes partial progress, and
+            // our first claim keeps this generation alive through the final callback.
+            if (pending_.fetch_sub(finished, std::memory_order_acq_rel) == finished && id != 0) {
+                std::lock_guard notify(state_);
+                complete_.notify_one();
+            }
         } catch (...) { remember_error(); }
     }
     void worker(unsigned id) noexcept {

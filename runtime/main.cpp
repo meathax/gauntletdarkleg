@@ -2086,7 +2086,7 @@ int gdl_main(int argc,char **argv) {
                 settings.height=800;
                 settings.window_mode="borderless";
                 settings.vsync=true;
-                settings.game_rate="60";
+                settings.game_rate="arcade";   // the real 60 rate doubles the emulated CPU work: slow motion on the Deck
                 settings.render_cap=60;
                 settings.scaling_filter="linear";
                 settings.anisotropy=4;

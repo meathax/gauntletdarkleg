@@ -90,8 +90,11 @@ public:
     // poly_manager::wait() resets its arrays whenever work is queued; poly_array::repopulate() then copies the
     // last palette of every tracking index to the front of the array in ascending index order, and a copy can
     // land on a later index's own last item that has not been copied yet, so that index (e.g. TMU1's NCC table,
-    // palette 6) silently holds another table (TMU0's, palette 2). MAME 0.289 has this fault; real hardware does
-    // not. With GDL_VOODOO_TABLE_FIX=1 the TMUs rebuild their texture and table from the registers after every reset.
+    // palette 6) silently holds another table (TMU0's, palette 2), and the same happens to TMU1's texture; a texture
+    // also keeps a pointer into the palette array that a reset moves. MAME 0.289 has this fault; real hardware does
+    // not. The TMUs therefore rebuild their texture and table from the registers after every reset (on by default since
+    // 2026-12-12: heroes drawn with other textures, e.g. a cloud-textured Dwarf axe, in the software renderer that
+    // the Linux version uses). GDL_VOODOO_TABLE_FIX=0 restores MAME's behaviour (diagnostic only).
     bool work_pending=false;
     std::function<void()> after_reset;
     void wait(char const* reason="unspecified") {
@@ -377,9 +380,9 @@ VoodooRaster::Impl::Impl(){
         m_renderer=std::make_unique<RasterRenderer>(services,0x8d1,m_shared->rgb565,m_reg,&m_tmu[0].regs(),&m_tmu[1].regs());
     }
     m_renderer->fbi_regs=&m_reg;
-    // GDL_VOODOO_TABLE_FIX=1 repairs the reference's palette fault (see RasterRenderer::wait). Off by default: the 160 s
-    // replay's final frame and RAM snapshot are recorded with the fault, so the gate keeps the reference behaviour.
-    if(const char* fix=std::getenv("GDL_VOODOO_TABLE_FIX");fix&&*fix=='1')m_renderer->after_reset=[this]{for(auto& unit:m_tmu)unit.post_load();};
+    // Repair of the reference's texture/palette fault (see RasterRenderer::wait); GDL_VOODOO_TABLE_FIX=0 turns it off.
+    {const char* fix=std::getenv("GDL_VOODOO_TABLE_FIX");
+     if(!(fix&&*fix=='0'))m_renderer->after_reset=[this]{for(auto& unit:m_tmu)unit.post_load();};}
     m_renderer->tmu_regs[0]=&m_tmu[0].regs();m_renderer->tmu_regs[1]=&m_tmu[1].regs();
     if(const char* selftest=std::getenv("GDL_VOODOO_COUNT_SELFTEST")) {
         static std::once_flag once;

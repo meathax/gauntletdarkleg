@@ -18,8 +18,11 @@ inline AnisotropicFootprint anisotropic_footprint(double dsdx, double dsdy,
     // J*transpose(J) gives the two texture-space footprint axes, including
     // sheared/rotated polygons, not merely horizontal and vertical lengths.
     const double a = dsdx * dsdx + dsdy * dsdy;
-    const double b = dsdx * dtdx + dsdy * dtdy;
     const double c = dtdx * dtdx + dtdy * dtdy;
+    // Both eigenvalues are nonnegative, so the trace bounds the major
+    // eigenvalue. Leave a rounding margin at the one-texel boundary.
+    if (a + c < 0.999999999999) return result;
+    const double b = dsdx * dtdx + dsdy * dtdy;
     const double major_squared = 0.5 * (a + c + std::hypot(a - c, 2 * b));
     if (!std::isfinite(major_squared) || major_squared <= 1) return result;
     result.major = std::sqrt(major_squared);

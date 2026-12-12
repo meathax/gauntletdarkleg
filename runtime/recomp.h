@@ -308,6 +308,7 @@ extern uint8_t gdl_code_characters;
 extern uint8_t gdl_splitscreen;
 extern uint8_t gdl_console_save_armed;  /* runtime/console_play.h */
 extern uint8_t gdl_console_gold_health;
+extern uint8_t gdl_console_hide_notifications;
 extern uint8_t gdl_profile_hooks;       /* runtime/profile_play.h */
 extern uint8_t gdl_profile_no_timers;
 extern uint8_t gdl_game_rate_60;        /* runtime/game_rate.h: 1 while 60 Hz level rate is active */
@@ -469,6 +470,10 @@ static inline __attribute__((always_inline)) int gdl_block_hooked(uint32_t first
     // and the two in-game credit return sites while health costs gold.
     if(first_pc==UINT32_C(0x80020280)&&gdl_console_save_armed)return 1;
     if((first_pc==UINT32_C(0x8001841C)||first_pc==UINT32_C(0x8002115C))&&gdl_console_gold_health)return 1;
+    // On-screen notifications off: HelpMessageDraw's text test 0x8008A98C (block 0x8008A988) and HelpMessageShow's
+    // pause store 0x8008B570 (its own block), with a little margin for the blocks around them.
+    if(gdl_console_hide_notifications&&(((first_pc&~UINT32_C(0x20000000))-UINT32_C(0x8008A984))<=UINT32_C(0x8)
+                                        ||((first_pc&~UINT32_C(0x20000000))-UINT32_C(0x8008B568))<=UINT32_C(0x8)))return 1;
     /* Named heroes (runtime/profile_play.h): entry fill, names, time limits. */
     {
         const int profile_block = gdl_profile_block(first_pc);

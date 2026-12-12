@@ -232,7 +232,12 @@ bool ProfileScreen::process_event(const SDL_Event &event) {
         }
         deleting_ = false;
         if (yes && !rows_.empty()) {
-            profile::remove(rows_[size_t(row_)].name);
+            if (!profile::remove(rows_[size_t(row_)].name)) {
+                error_ = "Could not delete hero. Check the save folder and free space.";
+                play(UiSound::Back);
+                return;
+            }
+            error_.clear();
             play(UiSound::Select);
             refresh_rows();
         } else play(UiSound::Back);

@@ -18,6 +18,7 @@
 extern "C" {
 uint8_t gdl_console_save_armed=0;
 uint8_t gdl_console_gold_health=0;
+uint8_t gdl_console_hide_notifications=0;
 }
 
 namespace gdl::console {
@@ -31,7 +32,6 @@ std::array<bool,4> half_health{};    // a free continue: the revived player gets
 std::atomic<int> free_continues{0},paid_continues{0};
 unsigned pending=0;                   // players still to commit (simulation thread)
 bool returning=false;                 // a commit is running; ra is to be put back at its return
-bool notifications_suppressed=false;  // simulation thread: we lowered G_HELP_LIMIT to 0 and must restore 0x80 when re-enabled
 uint64_t saved_ra=0;
 uint64_t sext(uint32_t v){return uint64_t(int64_t(int32_t(v)));}
 bool same_pc(uint32_t a,uint32_t b){return (a|0x20000000u)==(b|0x20000000u);} // kseg0 / kseg1
@@ -136,16 +136,26 @@ void hold(const Ram &ram,bool hold_free_play,bool hold_continue,bool hide_notifi
             const uint32_t rec=record(p);
             if(ram.u32(rec+kState)==11u&&int32_t(ram.u32(rec+kContinueSeconds))>0)ram.put32(rec+kContinueFields,0x3Bu);
         }
-    if(hide_notifications) {
-        if(ram.u32(kHelpLimit)!=0u){ram.put32(kHelpLimit,0u);notifications_suppressed=true;}
-        if(ram.u32(kHelpActive)!=0u){ram.put32(kHelpTimer,0u);ram.put32(kHelpPause,0u);}
-    } else if(notifications_suppressed) {
-        if(ram.u32(kGameState)!=0u&&ram.u32(kHelpLimit)==0u)ram.put32(kHelpLimit,kHelpLimitArcade);
-        notifications_suppressed=false;
-    }
+    // Hidden help scrolls keep the arcade limit: lowering it (as builds before 1.6.2 did) also dropped the narrator lines
+    // the scrolls start (level-ups, turbo attack names, hints). step() hides the scroll instead.
+    gdl_console_hide_notifications=uint8_t(hide_notifications);
+    // A limit of 0 is never the game's own (HelpMessagesReset sets 0x80): only an older build's hold, e.g. in a state
+    // it saved. Put the arcade limit back.
+    if(ram.u32(kGameState)!=0u&&ram.u32(kHelpLimit)==0u)ram.put32(kHelpLimit,kHelpLimitArcade);
+    if(hide_notifications&&ram.u32(kHelpActive)!=0u)ram.put32(kHelpPause,0u);
 }
 
 void step(recomp_context *ctx,const Ram &ram,uint32_t pc,uint32_t raw) {
+    if(gdl_console_hide_notifications&&(ram.u32(kGameState)&0x8000u)==0u) {
+        if(raw==kHelpTextTestRaw&&same_pc(pc,kHelpTextTest)) {
+            ctx->r2=sext(0xFFFFFFFFu);   // as a message without text: HelpMessageDraw leaves without drawing
+            const uint32_t slot=ram.u32(kHelpBlitSlot);
+            const uint32_t blit=slot<3u?ram.u32(kHelpBlits+slot*4u):0u;
+            if(blit)ram.put32(blit+0xCu,0u);   // MBBlit width / height 0x0: the scroll draws nothing
+            return;
+        }
+        if(raw==kHelpPauseStoreRaw&&same_pc(pc,kHelpPauseStore)){ctx->r2=0;return;}   // no reading pause
+    }
     if(gdl_console_save_armed&&raw==kPlayerUpdateFirst&&same_pc(pc,kPlayerUpdate)) {
         if(returning){ctx->r31=saved_ra;returning=false;completed.fetch_add(1,std::memory_order_acq_rel);}
         while(pending) {
