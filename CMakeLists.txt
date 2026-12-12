@@ -288,6 +288,8 @@ if(GDL_BUILD_GAME)
   endif()
   target_link_libraries(gdl_port PRIVATE gdl_runtime gdl_settings gdl_audio_output gdl_video_output gdl_input_replay gdl_native_renderer)
   target_sources(gdl_port PRIVATE runtime/autoplay.cpp) # opt-in diagnostic auto-player (GDL_AUTOPLAY)
+  # HD HUD textures over the arcade (Voodoo) picture in the SDL presenter (Linux): runtime/hud_overlay.h.
+  target_sources(gdl_port PRIVATE runtime/hud_overlay.cpp)
   # Live scene capture and recorder (GDL_SCENE_RECORD=<file>). Linked as objects: scene_record.cpp registers itself from a static object.
   add_library(gdl_scene_record OBJECT runtime/scene/scene_capture.cpp runtime/scene/scene_geometry.cpp runtime/scene/scene_gore.cpp runtime/scene/scene_limbs.cpp runtime/scene/scene_live.cpp runtime/scene/scene_stream.cpp runtime/scene/scene_record.cpp)
   set_target_properties(gdl_scene_record PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON)

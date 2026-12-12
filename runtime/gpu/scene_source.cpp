@@ -84,6 +84,8 @@
 #include <thread>
 #include <condition_variable>
 #include <unordered_map>
+#include "scene_load_workers.h"
+#include "../scene/particle_texture_lookup.h"
 #include <unordered_set>
 #include <vector>
 #ifdef _WIN32
@@ -110,7 +112,7 @@ using gdl::scene::SceneLive;
 using gdl::scene::kNoTexture;
 using Clock = std::chrono::steady_clock;
 constexpr double field_hz = 60.386;     // guest vertical blank rate (docs/phase0_measurements.md)
-constexpr uint32_t model_base_table = 0x80247F30u, model_texture_table = 0x80249B30u;
+constexpr uint32_t model_base_table = 0x80247F30u;
 
 // Guest RAM pages written between captures, kept for the preparation thread (2026-12-11, perf pass). The capture
 // copies only the written pages into its three buffers (SceneLive::copy_snapshot); the preparation thread then copied
@@ -1047,14 +1049,7 @@ private:
                 }
             };
             const unsigned threads = unique_keys.size() >= 4 ? std::min<unsigned>(lm_threads_, static_cast<unsigned>(unique_keys.size())) : 1u;
-            std::vector<std::thread> pool;
-            struct PoolJoin { std::vector<std::thread>& p; ~PoolJoin() { for (std::thread& t : p) if (t.joinable()) t.join(); } } join_pool{pool};   // a throw while starting or running must not leave joinable threads (std::terminate)
-            for (unsigned k = 1; k < threads; ++k) pool.emplace_back([&] {
-                SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-                run();
-            });
-            run();
-            for (std::thread& t : pool) t.join();
+            load_workers_.run(threads, run, init_load_worker);
         }
         w_read_ms_ += double(read_ns.load(std::memory_order_relaxed)) * 1e-6;
         w_create_ms_ += double(create_ns.load(std::memory_order_relaxed)) * 1e-6;
@@ -1177,14 +1172,7 @@ private:
             }
         };
         const unsigned threads = miss.size() >= 16 && lm_cache_ ? lm_threads_ : 1;
-        std::vector<std::thread> pool;
-        struct PoolJoin { std::vector<std::thread>& p; ~PoolJoin() { for (std::thread& t : p) if (t.joinable()) t.join(); } } join_pool{pool};   // a throw while starting or running must not leave joinable threads (std::terminate)
-        for (unsigned k = 1; k < threads; ++k) pool.emplace_back([&] {
-            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-            run();
-        });
-        run();
-        for (std::thread& t : pool) t.join();
+        load_workers_.run(threads, run, init_load_worker);
         for (size_t i = 0; i < list.size(); ++i) {
             PreparedTex out; out.lightmap = true; out.model = list[i].model; out.offset_word = list[i].offset_word_address; out.tex = std::move(tex[i]);
             item.textures.push_back(std::move(out));      // null: not available (the renderer does not try again)
@@ -1310,17 +1298,10 @@ private:
         for (const gdl::scene::Poly& p : item.frame.polys) need_texture(item, ram, p.tex);
         // UI has its own original-only renderer cache; never adopt an enhanced world texture into it.
         const uint32_t models = item.frame.state.model_count;
+        gdl::scene::ParticleTextureLookup particle_textures;
         for (const gdl::scene::ParticleSystem& ps : item.frame.psys) {
-            // texture id of the record address, as SceneRenderer does it
-            for (uint32_t m = 0; m < models && m < 0x700; ++m) {
-                const uint32_t base = ram.u32(model_base_table + 4 * m), tbl = ram.u32(model_texture_table + 4 * m);
-                if (!ram.ok(base, 0x68)) continue;
-                const int32_t n = ram.i32(base + 0x64);
-                if (n > 0 && ps.texture_record >= tbl && ps.texture_record < tbl + static_cast<uint32_t>(n) * 0x50 && (ps.texture_record - tbl) % 0x50 == 0) {
-                    need_texture(item, ram, (m << 16) | ((ps.texture_record - tbl) / 0x50));
-                    break;
-                }
-            }
+            const auto tid = particle_textures.find(ram, ps.texture_record, models);
+            if (tid != gdl::scene::kNoTexture) need_texture(item, ram, tid);
         }
         build_textures(item);
     }
@@ -2509,6 +2490,8 @@ private:
     std::unordered_map<std::string, Cached> w_lm_content_;     // light maps by content
     std::vector<gdl::scene::LightMapDesc> w_lm_pending_;
     std::atomic<uint64_t> lm_hits_{0}, lm_built_{0}, lm_read_ns_{0}, lm_prepare_ns_{0};   // thread time of light-map reads / texture preparation
+    static void init_load_worker() { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL); }
+    gdl::SceneLoadWorkers load_workers_;
     unsigned lm_threads_ = std::max(1u, std::min(16u, std::thread::hardware_concurrency() / 2));
     bool lm_cache_ = true;      // GDL_SCENE_LIGHTMAP_CACHE=0: no content cache, one thread (as before round 6; for comparison)
     static constexpr size_t content_limit = 30000;     // entry-count sanity cap only (map size); the real bound is content_budget_ bytes

@@ -206,18 +206,29 @@ float3 fog_scene_tap(uint3 id, uint k, bool ms, out float w) {
 void fog_scene(uint3 id, bool ms) {
     if (id.x >= (uint)lf_scene.x || id.y >= (uint)lf_scene.y) return;
     RWTexture2D<float4> sa = ResourceDescriptorHeap[lf_u3.x];
+    const float2 cell = (window.zw - window.xy) * lf_scene.zw;
+    const float2 base = window.xy + float2(id.xy) * cell;
+    const int2 win_lo = int2(window.xy), win_hi = int2(window.zw) - 1;
     // Hold the cell's brightest third at the ~67th percentile (12th of 36 samples) so a bright pillar, wall torch or
     // sunlit rim never washes adjacent dark stone in chalky grey while keeping the ambient spatially smooth across geometry.
     float t[12] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
     uint ng = 0;
+    uint2 wmask = uint2(0u, 0u);
     float3 sum = 0.0;
     float wsum = 0.0;
     for (uint k = 0; k < 36; ++k) {
-        float w;
-        const float3 c = fog_scene_tap(id, k, ms, w);
+        const int2 q = clamp(int2(base + (float2(k % 6u, k / 6u) + 0.5) * cell / 6.0), win_lo, win_hi);
+        float3 c;
+        if (ms) { Texture2DMS<float4> col = ResourceDescriptorHeap[lf_u2.w]; c = col.Load(q, 0).rgb; }
+        else { Texture2D<float4> col = ResourceDescriptorHeap[lf_u2.w]; c = col.Load(int3(q, 0)).rgb; }
+        const float d_tap = fog_depth(q, ms);
+        const float z_tap = d_tap > 0.0 ? screen.z / d_tap : 1e9;
+        const bool fg = d_tap > 0.0 && z_tap < lf_cloud.z * 2.1;
+        const float w = fg ? 1.0 : 0.03;
         sum += c * w;
         wsum += w;
-        if (w >= 1.0) {
+        if (fg) {
+            if (k < 32u) wmask.x |= (1u << k); else wmask.y |= (1u << (k - 32u));
             ++ng;
             float v = lum(c);
             [unroll] for (int i = 0; i < 12; ++i) { const float hi = max(t[i], v); v = min(t[i], v); t[i] = hi; }
@@ -228,14 +239,21 @@ void fog_scene(uint3 id, bool ms) {
     float cap = 1e9;
     [unroll] for (uint i = 0; i < 12; ++i) if (i + 1u == top && ng > 0u) cap = t[i];
     float3 held = 0.0;
-    for (uint k2 = 0; k2 < 36; ++k2) {
-        float w;
-        const float3 c = fog_scene_tap(id, k2, ms, w);
-        const float l = lum(c);
-        held += c * (w * (l > cap ? cap / l : 1.0));
+    if (((uint)lf_dbg.y & 32u) != 0u) {
+        held = sum;                                                  // diagnostic (GDL_SCENE_FOG_ABLATE 32): the plain mean, as before
+    } else {
+        for (uint k2 = 0; k2 < 36; ++k2) {
+            const int2 q = clamp(int2(base + (float2(k2 % 6u, k2 / 6u) + 0.5) * cell / 6.0), win_lo, win_hi);
+            float3 c;
+            if (ms) { Texture2DMS<float4> col = ResourceDescriptorHeap[lf_u2.w]; c = col.Load(q, 0).rgb; }
+            else { Texture2D<float4> col = ResourceDescriptorHeap[lf_u2.w]; c = col.Load(int3(q, 0)).rgb; }
+            const bool fg = k2 < 32u ? ((wmask.x & (1u << k2)) != 0u) : ((wmask.y & (1u << (k2 - 32u))) != 0u);
+            const float w = fg ? 1.0 : 0.03;
+            const float l = lum(c);
+            held += c * (w * (l > cap ? cap / l : 1.0));
+        }
+        held /= max(wsum, 1e-3);
     }
-    held /= max(wsum, 1e-3);
-    if (((uint)lf_dbg.y & 32u) != 0u) held = sum;                // diagnostic (GDL_SCENE_FOG_ABLATE 32): the plain mean, as before
     float4 now = float4(held, lum(sum));
     if (!all(isfinite(now))) now = float4(0.0, 0.0, 0.0, 0.0);      // (a non-finite picture texel must not enter the running mean)
     float4 prev = sa[id.xy];
@@ -894,9 +912,13 @@ void fog_integrate(uint3 id, bool ms) {
     float rl = length(pos_at(pix, 1.0));
     float3 acc = 0.0;
     float T = 1.0;
+    const float z_ratio = pow(vol.w / vol.z, 1.0 / vol.y);
+    float z0 = vol.z;
     for (uint k = 0; k < D; ++k) {
         float4 h = hist_cur.Load(int4(id.xy, k, 0));
-        float len = (slice_z(k + 1.0) - slice_z(k)) * rl;
+        const float z1 = (k + 1u == D) ? vol.w : z0 * z_ratio;
+        float len = (z1 - z0) * rl;
+        z0 = z1;
         float sigma = max(h.a, 0.0);
         float Tk = exp(-sigma * len);
         float3 s = max(h.rgb, 0.0) * (sigma > 1e-6 ? (1.0 - Tk) / sigma : len);
@@ -1220,6 +1242,7 @@ float4 fog_smoke(float3 cw, float3 sw, float3 amb) {
         const float prof = dark_death
             ? (puff ? smoothstep(5.8, 1.8, x2) : smoothstep(0.0, 0.32, t) * pow(1.0 - t, 1.55) * smoothstep(5.8, 1.6, x2) * (ring ? 0.12 + 1.45 * x2 : 1.0))
             : ((puff ? 1.0 : smoothstep(0.0, 0.14, t) * (1.0 - t) * (1.0 - t)) * (ring ? 0.15 + 2.2 * x2 : 1.0));
+        if (prof <= 0.0) continue;
         float2 dq = dd.xz;
         if (ring) {   // (8 turns per wrap of lf_off_ev.x: seamless)
             float sn, cs;
@@ -1362,6 +1385,7 @@ CompOut fog_apply(float4 pos, bool ms) {
         const float3 dir = normalize(cw - pw);                         // towards the eye
         elev = dir.y;
         const float fade = 1.0 - smoothstep(lf_floor.z, lf_floor.w, zq_g);
+        if (fade > 0.0) {
         const float hs_n = lf_body.x * lf_ground.y;                    // scale height of the mist over level ground
         const float inv_s = 1.0 / max(dir.y, 0.55);
         // The ground level this pixel's mist lies on: the plain lookup over even ground; where the map holds a step (the pixel is
@@ -1373,7 +1397,7 @@ CompOut fog_apply(float4 pos, bool ms) {
         const float h0 = pw.y - lv.x;
         const float wall_prox = lv.z;
         // (the mist ends 2.9 scale heights over its level: walls above that, roofs and tall props leave here)
-        if (fade > 0.0 && lv.y > 0.0 && h0 < hs_n * 3.5) {
+        if (lv.y > 0.0 && h0 < hs_n * 3.5) {
             // The mist in front of the surface is the mist of the floor before it: its flow and its banks are read where its
             // weight lies on the view ray, not under the surface (a wall has no floor of its own)
             const float3 pc = pw + dir * (hs_n * 0.7 * inv_s);
@@ -1452,9 +1476,10 @@ CompOut fog_apply(float4 pos, bool ms) {
                 const float lraw = lraw_cache;
                 float3 mist_amb = fog_mist_ambient_c(sg_grid.rgb, lraw);
                 const float3 mist_base = mist_amb;
+                bool mist_raised = false;
                 {
                     const float lb = lraw * 0.88, la = lum(mist_amb);
-                    if (lb > la && (abl & 16u) == 0u) mist_amb *= clamp(lb / max(la, 1e-4), 1.0, max(lf_counts.w, 1.0));
+                    if (lb > la && (abl & 16u) == 0u) { mist_amb *= clamp(lb / max(la, 1e-4), 1.0, max(lf_counts.w, 1.0)); mist_raised = true; }
                     opacity *= 1.0 - 0.5 * smoothstep(0.72, 0.95, lraw);
                 }
                 if (lf_mist2.w > 0.0) {
@@ -1488,8 +1513,8 @@ CompOut fog_apply(float4 pos, bool ms) {
                 // the layer scatters the lights the froxels found near the surface (shadowed) and the ambient light of the picture
                 // round it, each under its own soft limit: it glows round a torch, a lava flow or a spell and stays dim away from them
                 const float3 lights_g = fog_soft(fog_light_lookup_c(cols, slice_t) * (lf_tint.y * opacity * shade), lf_noise.w * glow_room) * ((abl & 8u) ? 0.0 : 1.0);
-                const float3 amb_g = fog_soft(mist_amb * (opacity * shade) * hue, lf_cap.y) * ((abl & 2u) ? 0.0 : 1.0);
                 const float3 base_g = fog_soft(mist_base * (opacity * shade) * hue, lf_cap.y) * ((abl & 2u) ? 0.0 : 1.0);
+                const float3 amb_g = mist_raised ? fog_soft(mist_amb * (opacity * shade) * hue, lf_cap.y) * ((abl & 2u) ? 0.0 : 1.0) : base_g;
                 // art pass 2: the mist's raise in a pool of light and the lights' glow in the layer are the same light (the floor
                 // under the mist shows the pool the lamp makes): the layer takes the larger of the two, not their sum, which laid a
                 // white-hot pool on the planks by battle-h3's low lantern
@@ -1498,6 +1523,7 @@ CompOut fog_apply(float4 pos, bool ms) {
                 opacity = 0.0;
             }
             }
+        }
         }
     }
     float3 m_surf = 1.0 - opacity;

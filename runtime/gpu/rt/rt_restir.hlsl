@@ -500,11 +500,13 @@ void CSRestirDi(uint3 id : SV_DispatchThreadID) {
                 if (zp.w > 0.5 && surfaces_similar(s.p.z, s.n, zp.x, oct_decode(zp.yz), 0.08, 0.9)) {
                     RWTexture2D<uint2> prev = ResourceDescriptorHeap[rs_di_prev];
                     rp = di_unpack(prev[q]);
-                    mapped = aux.Load(RS_AUX_MAP + rp.light * 4u);
                     Mp = (float)min(rp.m, di_cfg_mcap());
-                    if (Mp > 0.0 && mapped != RS_NO_LIGHT && rp.W > 0.0) {
-                        pc_p = dl_in_mask(exmask, mapped) ? 0.0 : di_target(s, lv, mapped, v_p);
-                        pp_p = pc_p > 0.0 ? di_target_prev(s, lv, rp.light) : 0.0;
+                    if (Mp > 0.0 && rp.W > 0.0) {
+                        mapped = aux.Load(RS_AUX_MAP + rp.light * 4u);
+                        if (mapped != RS_NO_LIGHT) {
+                            pc_p = dl_in_mask(exmask, mapped) ? 0.0 : di_target(s, lv, mapped, v_p);
+                            pp_p = pc_p > 0.0 ? di_target_prev(s, lv, rp.light) : 0.0;
+                        }
                     }
                 }
             }

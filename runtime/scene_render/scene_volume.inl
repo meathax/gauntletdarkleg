@@ -36,11 +36,10 @@
         fog_last_time = n.last_time; fog_focus = n.focus; fog_eye_known = n.eye_known;
         std::copy_n(n.eye, 3, fog_eye); std::copy_n(n.fwd, 3, fog_fwd);
     }
-    std::unordered_map<uint32_t, std::vector<uint8_t>> fog_names;                                        // per model: FogSourceKind of each texture
     std::unordered_map<const Mesh*, std::vector<std::pair<uint8_t, std::array<float, 3>>>> fog_mesh_sources;  // per mesh: its source batches (object space)
     std::vector<float> fog_scratch_floats;                                                                  // reusable scratch for ref_depth / scene_scale medians
     std::unique_ptr<gdl::rt::Params> fog_ss_lights;                                                         // reusable dynamic-light gather buffer (non-RT path)
-    void living_fog_forget() { fog_names.clear(); fog_mesh_sources.clear(); fog_swamp_probe.clear(); }                               // level change: texture ids are reused
+    void living_fog_forget() { fog_mesh_sources.clear(); fog_swamp_probe.clear(); }                         // level change: texture ids are reused
     int living_fog_level() const { return (living_fog_failed || opt.exact565) ? 0 : std::clamp(opt.living_fog, 0, 2); }
     // gameplay only: menus, the hub and the title keep their authored look
     // art pass: also the level-start frame (0x400B), which the lighting already draws as play: the fog switched on one frame late (a pop)
@@ -231,20 +230,7 @@
 
     // ---- living fog: what the frame feeds it, then the passes (after the contact term, on the lit picture)
     uint8_t fog_name_kind(const GuestRam& ram, uint32_t tid) {
-        if (!tsrc || tid == kNoTexture) return 0;
-        auto [it, added] = fog_names.try_emplace(tid >> 16);
-        if (added) {
-            // diagnostic (tools only): GDL_SCENE_FOG_NAMES=FILE appends "class name" for every texture name seen, to find what smokes and steams
-            static const std::string log_path = [] { const char* e = std::getenv("GDL_SCENE_FOG_NAMES"); return e ? std::string(e) : std::string(); }();
-            FILE* log = log_path.empty() ? nullptr : std::fopen(log_path.c_str(), "ab");
-            for (const auto& name : tsrc->texture_names(ram, tid >> 16)) {
-                it->second.push_back(static_cast<uint8_t>(fog_source_kind(name)));
-                if (log) std::fprintf(log, "%u %s\n", static_cast<unsigned>(it->second.back()), name.c_str());
-            }
-            if (log) std::fclose(log);
-        }
-        const size_t index = tid & 0xffff;
-        return index < it->second.size() ? it->second[index] : uint8_t{0};
+        return tex_traits(ram, tid).fog_kind;
     }
     // fog layer pass: the forest's swamp water mostly has no name; the renderer knows it by its texels (fluid_hash::is_water,
     // the water list that includes the green swamp). World water whose mean colour is green is a swamp: a thick green mist
@@ -272,6 +258,7 @@
     std::vector<std::array<float, 4>> fog_art_points;
     std::vector<std::array<float, 4>> fog_clears;     // smoke pass: characters, enemies and pickups of the frame (world position, radius)
     void living_fog_mark_cards(const GuestRam& ram, const SceneFrame& f, gdl::rt::VolumeParams& q, float card_scale, float art_scale) {
+        if (q.light_count == 0) return;
         fog_art_points.clear();
         for (auto index : f.draw_order) {                                       // batch centres of small drawn objects (view space)
             const SceneObject& o = f.objects[index];

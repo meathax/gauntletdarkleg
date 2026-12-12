@@ -2,6 +2,7 @@
 // Device-boundary adapter. Pixel math, texture lookup, polygon edge rules and
 // selected device register methods are the pinned MAME implementation.
 #include "voodoo_raster.h"
+#include "hud_overlay_hook.h"
 #include "voodoo_setup_math.h"
 #include "voodoo.h"
 #include "endianness.h"
@@ -107,6 +108,7 @@ public:
     voodoo_regs* tmu_regs[2]={nullptr,nullptr};
     u64 tests_only_textured=0,tests_only_untextured=0,setup_out_of_range=0,setup_saturated=0,unclipped_clipped=0;
     bool force_pixels=false;    // set around register-path triangles
+    bool suppress_colour=false; // set around HD HUD overlay packets (set_colour_suppressed)
     u64 skipped=0;
     voodoo_regs* fbi_regs=nullptr;
     // GDL_VOODOO_COUNT_CHECK: compare span_pixels with the rasteriser for every triangle drawn in software.
@@ -165,7 +167,7 @@ public:
     }
     u32 enqueue_triangle(poly_data& poly,vertex_t const* vert) {
         work_pending=true;
-        if(mode==VoodooRaster::PixelMode::full||force_pixels) {
+        if((mode==VoodooRaster::PixelMode::full&&!suppress_colour)||force_pixels) {
             const u32 pixels=voodoo_renderer::enqueue_triangle(poly,vert);
             if(count_check) {
                 const u32 walked=span_pixels(vert);
@@ -180,7 +182,7 @@ public:
             return pixels;
         }
         ++skipped;
-        if(mode==VoodooRaster::PixelMode::tests_only)return enqueue_tests_only(poly,vert);
+        if(mode==VoodooRaster::PixelMode::tests_only||(suppress_colour&&mode==VoodooRaster::PixelMode::full))return enqueue_tests_only(poly,vert);
         const u32 pixels=span_pixels(vert);
         // fbiPixelsIn counts span pixels before clipping and before every test,
         // i.e. exactly this scan-conversion count; the guest reads it each frame.
@@ -363,6 +365,8 @@ struct VoodooRaster::Impl {
     void end_forced_clip();
     void log_setup_event(const char* kind,const setup_vertex* v) const;
     u64 append_batch(const glide::VertexBatch&);
+    u64 texture_writes=0;      // HD HUD overlay: texture memory generation (hud_overlay_hook.h)
+    bool offer_hud(const glide::VertexBatch&);
     u32 write(u16 encoded,u32 value);
     void swap_pixels(u32 data,u32 elapsed_vblanks);
     void write_texture_bounded(u32 offset,u32 value);
@@ -708,7 +712,37 @@ u64 VoodooRaster::Impl::append_batch(const glide::VertexBatch& batch){
     return cycles;
 }
 
+// HD HUD overlay (hud_overlay_hook.h): offer an independent textured triangle with its state. true: the host draws it.
+bool VoodooRaster::Impl::offer_hud(const glide::VertexBatch& batch){
+    const auto hook=gdl::hud_overlay::raster_triangle_hook;
+    // setup_mode parameter bits: 3 Wb, 4 W0, 5 S0/T0 (glide_bridge.cpp: header bits 10..17)
+    if(!hook||batch.command>1||batch.vertices.size()!=3||!(batch.setup_mode&0x20)||!(batch.setup_mode&0x18))return false;
+    using V=glide::Vertex;
+    gdl::hud_overlay::RasterTriangle t{};
+    for(int i=0;i<3;++i){
+        const auto& v=batch.vertices[size_t(i)];
+        t.x[i]=v.value(V::x);t.y[i]=v.value(V::y);
+        t.oow[i]=(batch.setup_mode&0x10)?v.value(V::w0):v.value(V::wb);
+        t.sow[i]=v.value(V::s0);t.tow[i]=v.value(V::t0);
+    }
+    // TMU 0 passing TMU 1 through: colour and alpha combine both "other x factor", factor = 1 - zero (mselect 0 with
+    // reverse_blend clear inverts the factor), nothing local added, no inversion. The texture is then TMU 1's.
+    const u32 mode0=m_tmu[0].regs().read(voodoo_regs::reg_textureMode);
+    const bool pass=BIT(mode0,12,9)==0&&BIT(mode0,21,9)==0;
+    const unsigned unit=pass?1u:0u;
+    const auto& tmu=m_tmu[unit].regs();
+    t.tmu=unit;
+    t.fbz_color_path=m_reg.read(voodoo_regs::reg_fbzColorPath);t.alpha_mode=m_reg.read(voodoo_regs::reg_alphaMode);
+    t.fbz_mode=m_reg.read(voodoo_regs::reg_fbzMode);t.color0=m_reg.read(voodoo_regs::reg_color0);
+    t.texture_mode=tmu.read(voodoo_regs::reg_textureMode);t.tlod=tmu.read(voodoo_regs::reg_tLOD);t.tex_base=tmu.read(voodoo_regs::reg_texBaseAddr);
+    u32 ncc[12];
+    for(u32 i=0;i<12;++i)ncc[i]=tmu.read(voodoo_regs::reg_nccTable+(BIT(t.texture_mode,5)?12u:0u)+i);
+    t.ncc=ncc;t.tmem=tex[unit].data();t.tmem_size=u32(tex[unit].size());t.texture_writes=texture_writes;
+    t.yorigin=m_renderer->yorigin();
+    return hook(t);
+}
 void VoodooRaster::Impl::write_texture_bounded(u32 word_offset,u32 value){
+    ++texture_writes;
     const u32 tmu=BIT(word_offset,19,2),lod=BIT(word_offset,15,4);
     if(tmu>=2||lod>8)return; // Pinned absent-unit/out-of-range-LOD behavior.
     const auto& regs=m_tmu[tmu].regs();
@@ -830,7 +864,14 @@ uint64_t VoodooRaster::replay(const glide::Packet& packet){
     u64 cycles=0;
     for(const auto& op:packet.operations){
         if(auto* w=std::get_if<glide::RegisterWrite>(&op))cycles+=write_register(w->encoded_target,w->raw_value);
-        else if(auto* batch=std::get_if<glide::VertexBatch>(&op))cycles+=impl_->append_batch(*batch);
+        else if(auto* batch=std::get_if<glide::VertexBatch>(&op)){
+            if(impl_->offer_hud(*batch)){
+                // HD HUD overlay: tests, statistics and cost as before, no colour (the host draws this triangle).
+                struct Restore{bool& flag;~Restore(){flag=false;}} restore{impl_->m_renderer->suppress_colour};
+                impl_->m_renderer->suppress_colour=true;
+                cycles+=impl_->append_batch(*batch);
+            } else cycles+=impl_->append_batch(*batch);
+        }
         else if(auto* memory=std::get_if<glide::MemoryWrite>(&op)){
             for(size_t i=0;i<memory->words.size();++i){u64 at=u64(memory->address)+4*i;if(at>0xffffffffu)unsupported("memory packet address overflow");
                 if(memory->space==glide::MemorySpace::texture_port)write_texture(u32(at),memory->words[i]);
@@ -849,6 +890,7 @@ uint64_t VoodooRaster::replay(const glide::Packet& packet){
         detail<<"]}";throw std::runtime_error(detail.str());
     }
 }
+void VoodooRaster::set_colour_suppressed(bool suppressed){impl_->m_renderer->suppress_colour=suppressed;}
 void VoodooRaster::set_pixel_mode(PixelMode mode){flush();impl_->m_renderer->mode=mode;}
 VoodooRaster::PixelMode VoodooRaster::pixel_mode() const{return impl_->m_renderer->mode;}
 uint64_t VoodooRaster::skipped_triangles() const{return impl_->m_renderer->skipped;}
@@ -863,7 +905,10 @@ VoodooRaster::RenderDiagnostics VoodooRaster::render_diagnostics() const{
     const auto state=raster_work::diagnostics(impl_->work_queue);
     return {state.queued_units,state.serial_flushes,state.parallel_flushes,state.unsafe_serial_flushes,state.threads,state.anisotropy};
 }
-void VoodooRaster::complete_swap(u32 command,u32 elapsed_vblanks){setup_math::ScopedDeviceEnvironment environment;impl_->swap_pixels(command,elapsed_vblanks);}
+void VoodooRaster::complete_swap(u32 command,u32 elapsed_vblanks){
+    setup_math::ScopedDeviceEnvironment environment;impl_->swap_pixels(command,elapsed_vblanks);
+    if(const auto hook=gdl::hud_overlay::raster_swap_hook)hook();   // HD HUD overlay: the drawn frame is on screen
+}
 uint8_t VoodooRaster::displayed_buffer() const{return u8(impl_->m_frontbuf);}
 uint32_t VoodooRaster::register_value(unsigned bank,uint8_t index) const{
     if(bank>2)unsupported("invalid register bank");return bank==0?impl_->m_reg.read(index):impl_->m_tmu[bank-1].regs().read(index);

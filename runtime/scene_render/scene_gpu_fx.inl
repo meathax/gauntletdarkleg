@@ -47,17 +47,7 @@ static uint8_t fx_texture_kind(std::string_view name) {
 }
 
 uint8_t fx_kind_of(const GuestRam& ram, uint32_t tid) {
-    if (!tsrc || tid == kNoTexture) return 0;
-    auto found = fxr.kinds.find(tid >> 16);
-    if (found == fxr.kinds.end()) {
-        std::vector<uint8_t> classes;
-        const auto names = tsrc->texture_names(ram, tid >> 16);
-        for (const auto& name : names) classes.push_back(fx_texture_kind(name));
-        if (names.empty()) return 0;                 // not available yet: ask again next time
-        found = fxr.kinds.emplace(tid >> 16, std::move(classes)).first;
-    }
-    const size_t index = tid & 0xffff;
-    return index < found->second.size() ? found->second[index] : 0;
+    return tex_traits(ram, tid).fx_kind;
 }
 
 void fx_init() {

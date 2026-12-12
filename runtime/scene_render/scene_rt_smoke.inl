@@ -284,7 +284,9 @@
             }
             water_frame.light_count = wl;
         }
-        if (rt_level >= gdl::rt::kHigh || rt_pt_level > 0 || p.rt_reflections > 0) copy_destination(p.window);
+        // PSComposite only reads kSrvDst (u4.z) in its screen-space fallback (p.rt_reflections == 0, quality.z >= 3) on pixels
+        // whose G-buffer material is 7 (metal) or 8 (opaque non-water-pass water). Skip the 4K copy + barriers otherwise.
+        if (p.rt_reflections == 0 && (rt_level >= gdl::rt::kHigh || rt_pt_level > 0) && rt_has_ssr_surface) copy_destination(p.window);
         if (rt_debug_log)
             std::fprintf(stderr, "rt: light %.3f %.3f %.3f I %.1f shade %.1f %.1f %.1f %.1f scale %.2f instances %u blas %u lights %u window %u %u %u %u camY %.2f %.2f %.2f\n",
                          st.light_vec[0], st.light_vec[1], st.light_vec[2], st.light_intensity, st.shade[0], st.shade[1], st.shade[2], st.shade[3],
@@ -330,6 +332,7 @@
         D3D12_INDEX_BUFFER_VIEW ibv{ib_static->GetGPUVirtualAddress(), static_cast<UINT>(kStaticIb), DXGI_FORMAT_R32_UINT};
         cmd->IASetIndexBuffer(&ibv);
         bound_vb = -1;
+        refraction_copy_at = ~0u;
     }
 
     // GPU time of the frame recorded in a context; only when that frame has finished

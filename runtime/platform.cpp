@@ -71,6 +71,7 @@ void scene_source_set_title_camera(bool shown) GDL_OPTIONAL_STAGE;   // [title c
 #endif
 #define SDL_MAIN_HANDLED
 #include <SDL3/SDL.h>
+#include "hud_overlay.h"
 #include "imgui.h"
 #include "imgui_internal.h"
 #include "imgui_impl_sdl3.h"
@@ -2077,6 +2078,7 @@ struct Platform::Impl {
                 std::cout<<"UI capture "<<path<<": "<<(presenter->capture_back_buffer(path)?"saved":"failed")<<std::endl;
             }
             // The presenter thread presents; this thread only ticks the UI.
+            hud_overlay::presenting.store(false,std::memory_order_relaxed);
             presentation_clock.begin_frame(std::chrono::steady_clock::now(),presenter_tick_rate);
             presenter_tick(true);
             return;
@@ -2092,8 +2094,20 @@ struct Platform::Impl {
             const auto fit=presentation_rect(out_w,out_h,texture_width,texture_height,settings);
             SDL_FRect destination{fit.x,fit.y,fit.width,fit.height};
             check(SDL_RenderTexture(renderer,texture,nullptr,&destination),"frame draw");
-        }
+            // HD HUD textures over the arcade picture (runtime/hud_overlay.h): not in the stock arcade view.
+            hud_overlay::presenting.store(!stock_view,std::memory_order_relaxed);
+            if(hud_overlay::draw_hook)hud_overlay::draw_hook(renderer,fit.x,fit.y,fit.width,fit.height,texture_width,texture_height);
+        } else hud_overlay::presenting.store(false,std::memory_order_relaxed);
         if(draw_ui(true))ImGui_ImplSDLRenderer3_RenderDrawData(ImGui::GetDrawData(),renderer);
+        // GDL_SDL_SHOTS=PREFIX,EVERY,COUNT (diagnostic, headless checks of the SDL presenter): every EVERY-th presented
+        // frame is saved as PREFIX<n>.ppm, COUNT pictures in all.
+        if(static const char *shots=std::getenv("GDL_SDL_SHOTS");shots&&*shots&&capture_path.empty()) {
+            static std::string prefix;static unsigned every=0,count=0,frames=0,taken=0;
+            if(!every){const std::string s(shots);const auto a=s.find(','),b=s.find(',',a==std::string::npos?a:a+1);
+                prefix=s.substr(0,a);every=a==std::string::npos?60u:std::max(1u,unsigned(std::atoi(s.c_str()+a+1)));
+                count=b==std::string::npos?10u:unsigned(std::atoi(s.c_str()+b+1));}
+            if(taken<count&&++frames%every==0)capture_path=prefix+std::to_string(taken++)+".ppm";
+        }
         if(!capture_path.empty())save_capture();
         const auto present_start=std::chrono::steady_clock::now();
         check(SDL_RenderPresent(renderer),"frame present");

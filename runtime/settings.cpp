@@ -630,7 +630,7 @@ PcSettings PcSettings::load(const std::string &path) {
     }
     std::string line;unsigned line_number=0;bool widescreen_seen=false,aspect_ratio_seen=false;
     bool projectile_feedback_seen=false,keep_hero_weapon_seen=false,summoning_effects_seen=false;
-    bool pickup_models_seen=false,special_fx_tiered_seen=false,game_rate_reviewed=false;
+    bool pickup_models_seen=false,special_fx_tiered_seen=false,game_rate_reviewed=false,code_characters_reviewed=false;
     while(std::getline(in,line)) {
         ++line_number;
         if(line_number==1&&line.compare(0,3,"\xef\xbb\xbf")==0)line.erase(0,3);
@@ -647,6 +647,7 @@ PcSettings PcSettings::load(const std::string &path) {
             if(key=="pickup_models")pickup_models_seen=true;
             if(key=="special_fx_tiered")special_fx_tiered_seen=true;
             if(key=="game_rate_reviewed"){game_rate_reviewed=true;continue;}
+            if(key=="code_characters_reviewed"){code_characters_reviewed=true;continue;}
             if(!assign_setting(s,key,value)) {
                 // A key of another build. Keep the line; the last one wins,
                 // as for known keys.
@@ -661,6 +662,7 @@ PcSettings PcSettings::load(const std::string &path) {
     // A file saved while the real 60 rate was the default (before 2026-12-12) holds that default, not a choice: slower PCs
     // ran levels in slow motion with it. Once, such a file goes back to the arcade rate; 60 / uncapped chosen after that stay.
     if(!game_rate_reviewed)s.game_rate="arcade";
+    if(!code_characters_reviewed)s.code_characters=false;   // one-time: files written while it was on by default
     // Older builds bundled shot effects with damage reactions.
     if(!projectile_feedback_seen)s.projectile_feedback=s.damage_reactions;
     // A file saved before summoning effects existed follows its damage reactions (on in every tier).
@@ -716,7 +718,7 @@ void PcSettings::save(const std::string &path,const OutputPathGuard *supplied_gu
        <<"\nanti_aliasing="<<anti_aliasing<<"\nanisotropy="<<anisotropy<<"\nrender_workers="<<render_workers
        <<"\nfullscreen_refresh="<<fullscreen_refresh<<"\ngamma="<<gamma<<"\nsharpness="<<sharpness
        <<"\nscanline_strength="<<scanline_strength<<"\nshow_performance="<<show_performance
-       <<"\npause_unfocused="<<pause_unfocused<<"\nskip_boot="<<skip_boot<<"\ngame_rate_reviewed=1\n";
+       <<"\npause_unfocused="<<pause_unfocused<<"\nskip_boot="<<skip_boot<<"\ngame_rate_reviewed=1\ncode_characters_reviewed=1\n";
     serialized<<"# Enhancement options. docs/pc_settings_menu.md lists which of them the port acts on today.\n";
     for(const auto &field:string_fields())serialized<<field.key<<"="<<this->*field.member<<"\n";
     for(const auto &field:unsigned_fields)serialized<<field.key<<"="<<this->*field.member<<"\n";
@@ -1045,7 +1047,7 @@ const std::vector<SettingInfo> &setting_catalog() {
         {"boss_pace","Play style","Boss pace","arcade, balanced, fast","balanced",S::Live,"damage factor of each hero against bosses by heroes in play (table 0x801570B8, CritterHurt): arcade 1/0.5/0.3/0.2 for 1-4 players, balanced 2/0.9/0.55/0.4, fast 3/1.25/0.75/0.55; local play only (runtime/boss_pace.h)"},
         {"continue_countdown","Play style","Continue countdown","0, 1","0",S::Live,"off: the continue offer does not time out; Fight, Magic or Turbo still count it down to give up"},
         {"ingame_notifications","Play style","On-screen notifications","0, 1","0",S::Live,"off: hides the arcade's central parchment notification banners in play (turbo attack callouts, hints, tips, level-ups) without a reading pause; the game still runs them, so their narrator lines play exactly as with the banners on (runtime/console_play.h); local play only"},
-        {"code_characters","Cheats","Code characters on the select screen","0, 1","1",S::Live,"Left/Right past either end of the character select row (clamp at 0x80084174; after the hidden twins with the Unlock cheat) walks the 26 code characters of G_PASSPORT_MODELS 0x80152F4C for any player, without initials or PIN; the game loads the base class (entry +4) and PlayerLoad (0x8001D7E0) gets the character's model directory in record +0xD0; off: only the arcade's passport code in the bound player slot; online and LAN it applies to the player at this PC only and travels in that player's synced input (PadState::flags), so every peer loads the same models (runtime/code_characters.h)"},
+        {"code_characters","Cheats","Code characters on the select screen","0, 1","0",S::Live,"Left/Right past either end of the character select row (clamp at 0x80084174; after the hidden twins with the Unlock cheat) walks the 26 code characters of G_PASSPORT_MODELS 0x80152F4C for any player, without initials or PIN; the game loads the base class (entry +4) and PlayerLoad (0x8001D7E0) gets the character's model directory in record +0xD0; off: only the arcade's passport code in the bound player slot; online and LAN it applies to the player at this PC only and travels in that player's synced input (PadState::flags), so every peer loads the same models (runtime/code_characters.h)"},
         {"start_opens_pause","Controls","Controller Start opens the pause menu","0, 1","1",S::Live,"on: a controller's Start pauses and A presses the arcade START only while that player is not in play (joining, continue); off: Start is the arcade START"},
         {"pN_gamepad_device","Controls","Player N controller","auto, none, a controller identity","auto",S::Live,"N is 1-4"},
         {"smooth_analog","Controls","Smooth analog movement","0, 1","1",S::Live,"Continuous stick direction and speed for local play; off restores arcade movement."},

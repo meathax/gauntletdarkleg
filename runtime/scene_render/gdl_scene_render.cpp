@@ -170,6 +170,7 @@ int main(int argc, char** argv) {
     std::string out, disk_path, history;
     RenderOptions opt;
     opt.sync = true;
+    if (const char* sc = std::getenv("GDL_SHADER_CACHE")) if (*sc) opt.shader_cache_dir = sc;
     // ray-traced debug view for offline measurement (the composite's dbg views: 1 shadow, 2 AO, 3 bounce, 4 factor, 5 emitted)
     if (const char* view = std::getenv("GDL_SCENE_RT_VIEW")) opt.rt_debug = std::atoi(view);
     if (const char* features = std::getenv("GDL_SCENE_ENHANCEMENTS")) opt.enhancements = static_cast<unsigned>(std::atoi(features)) & kSceneEnhancementMask;

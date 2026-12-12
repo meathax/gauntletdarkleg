@@ -44,7 +44,7 @@ if(EXISTS "${GDL_LIBCHDR_DIR}/unity.c")
   # HD world / HUD texture packs may name .webp images (runtime/import/texture_cache.h, tools/textures/webp_pack.py).
   # Every target compiling a texture_cache.h user links gdl_texture_webp; without it .webp entries are skipped.
   include("${CMAKE_CURRENT_LIST_DIR}/texture_webp.cmake")
-  foreach(t gdl_scene_source gdl_pc_menu gdl_platform)
+  foreach(t gdl_scene_source gdl_pc_menu gdl_platform gdl_port)
     if(TARGET ${t})
       target_link_libraries(${t} PRIVATE gdl_texture_webp)
     endif()

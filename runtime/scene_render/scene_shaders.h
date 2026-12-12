@@ -1051,7 +1051,7 @@ float2 material_height_emissive(float2 uv, float2 gx, float2 gy) { return materi
 //   relief   change of N.L the map causes (bump lighting of the baked light), 0 without a normal map
 //   emis     emissive mask * gain (0 without maps)
 //   albedo   colour multiplier (entry tint and optional albedo override)
-bool apply_material_maps(VsOut i, float3 base, inout float3 n, inout float roughness, inout float metallic,
+bool apply_material_maps(VsOut i, float3 base, float3 vp_dx, float3 vp_dy, inout float3 n, inout float roughness, inout float metallic,
                          out float relief, out float emis, out float3 albedo, out float cavity) {
     relief = 0.0; emis = 0.0; albedo = float3(1.0, 1.0, 1.0); cavity = 1.0;
     if (!material_maps_active()) return false;
@@ -1064,7 +1064,7 @@ bool apply_material_maps(VsOut i, float3 base, inout float3 n, inout float rough
         const float3 view = normalize(-i.vp.xyz);
         if (dot(n, view) < 0.0) n = -n;
         const float det = duv_dx.x * duv_dy.y - duv_dx.y * duv_dy.x;
-        const float3 px = ddx(i.vp.xyz), py = ddy(i.vp.xyz);
+        const float3 px = vp_dx, py = vp_dy;
         // surface derivatives of the position by u and by v (solve the 2 x 2 system of the screen derivatives)
         float3 pu = duv_dy.y * px - duv_dx.y * py;
         float3 pv = duv_dx.x * py - duv_dy.x * px;
@@ -1474,7 +1474,7 @@ PsOut shade_pixel(VsOut i, out float3 base) {
     float metallic = rtmaterial.z;
     float map_relief, map_emis;
     float3 map_albedo;
-    const bool maps = apply_material_maps(i, base, nrm, roughness, metallic, map_relief, map_emis, map_albedo, map_cavity);
+    const bool maps = apply_material_maps(i, base, vp_dx, vp_dy, nrm, roughness, metallic, map_relief, map_emis, map_albedo, map_cavity);
     float reliefGain = 1.0;
     if (!maps) {
         reliefGain = derive_pbr_detail(i, base, nrm, roughness, emission);
@@ -1695,22 +1695,23 @@ PsOut shade_pixel(VsOut i, out float3 base) {
 #endif
 #ifndef GDL_WATER_PASS
     {
-        const float caust_foot = max(length(vp_dx), length(vp_dy));
         [branch] if (scene_surface && (lava_n.y > 0.5 || lava_n.z > 0.5) && lava_n.x > 0.5 && material_class != 4.0 && material_class != 6.0 &&
                      !(flags & (F_PARTICLE | F_HOST_GLOW | F_WATER))) {
             // the glow & animated molten caustic up-lighting ripples of lava on nearby cavern walls, arches and bosses
             const float glow = lava_glow_sum(i, nrm);
             [branch] if (glow > 0.003) {
+                const float caust_foot = max(length(vp_dx), length(vp_dy));
                 const float3 wp = fl_world(i);
                 const float ripple = env_caustic_pattern(float2(wp.x * 0.85 + wp.z * 0.45, wp.y * 0.9 - wp.z * 0.35), jit.z * 0.75, caust_foot);
                 if (lava_n.y > 0.5)
-                    c += base * float3(1.0, 0.36, 0.07) * glow * (0.72 + 0.35 * ripple) * (0.93 + 0.07 * sin(jit.z * 2.9 + dot(i.vp.xz, float2(0.7, 0.4)))) * (1.0 - fog_share(i));
+                    c += base * float3(1.0, 0.36, 0.07) * glow * (0.72 + 0.35 * ripple) * (0.93 + 0.07 * sin(jit.z * 2.9 + dot(i.vp.xz, float2(0.7, 0.4)))) * (1.0 - fog_s);
                 else
-                    c += base * float3(1.0, 0.42, 0.10) * (glow * ripple * 0.34) * (1.0 - fog_share(i));
+                    c += base * float3(1.0, 0.42, 0.10) * (glow * ripple * 0.34) * (1.0 - fog_s);
             }
         }
         [branch] if (scene_surface && water_n.y > 0.01 && water_n.x > 0.5 && material_class != 4.0 && material_class != 6.0 &&
                      !(flags & (F_PARTICLE | F_HOST_GLOW | F_WATER))) {
+            const float caust_foot = max(length(vp_dx), length(vp_dy));
             c += water_caustics_add(i, nrm, base, caust_foot);
         }
     }

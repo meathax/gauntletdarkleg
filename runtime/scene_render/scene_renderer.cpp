@@ -16,6 +16,7 @@
 #include <d3dcompiler.h>
 
 #include "scene_renderer.h"
+#include "../scene/particle_texture_lookup.h"
 #include "split_view.h"
 #include "scene_draw_distance.h"
 #include "rt_world_policy.h"
@@ -448,7 +449,8 @@ struct Tex {
 // combine_words (MBMeshTexChange2 0x800B9EE0): modes whose TMU0 textureMode reads TMU1 (all but the default 0x8C241009)
 inline bool combine_mode_uses_tex1(uint8_t m) { return m <= 7 || m == 9 || m == 10; }
 struct Batch { uint32_t tex; int32_t lightmap; uint32_t first, count; float center[3] = {}; unsigned triangles = 0;
-                uint32_t tex2 = kNoTexture; uint8_t tex2_mode = 0xFF, tex2_param = 0, tex2_env = 0; };   // two-texture item (MeshTri), else none
+                uint32_t tex2 = kNoTexture; uint8_t tex2_mode = 0xFF, tex2_param = 0, tex2_env = 0;
+                mutable const Tex* lm_ptr = nullptr; };   // two-texture item (MeshTri), else none; lm_ptr caches valid lm_cache entry
 struct GpuMesh {
     uint32_t vbase = 0, vertex_count = 0;
     float bmin[3] = {0, 0, 0}, bmax[3] = {0, 0, 0};      // local bounding box (screen bounds of the water runs)
@@ -512,57 +514,89 @@ struct SceneRenderer::Impl {
     float gam_cache[99] = {}, gam_cache_g[3] = {};   // render(): gamma curve per channel for the last gamma value
     bool gam_cache_valid[3] = {};
     TextureSource* tsrc;
-    std::unordered_map<uint32_t, std::vector<std::pair<TextureFinish, bool>>> texture_finishes;   // per model: looked up per batch
     std::vector<uint32_t> blit_order_scratch, item_icons_scratch;   // render(): 2D layer draw order, reused every frame
-    std::pair<TextureFinish, bool> finish_for(const GuestRam& ram, uint32_t tid) {
-        if (!tsrc || tid == kNoTexture) return {TextureFinish::Painted, false};
-        auto [it, added] = texture_finishes.try_emplace(tid >> 16);
-        if (added)
-            for (const auto& name : tsrc->texture_names(ram, tid >> 16))
-                it->second.emplace_back(texture_finish(name), luminous_texture(name));
-        const size_t index = tid & 0xffff;
-        return index < it->second.size() ? it->second[index] : std::make_pair(TextureFinish::Painted, false);
+    // Unified O(1) per-model texture-name traits (replaces 8 separate per-batch hash maps: finish, luminous, glass, beacon,
+    // hit_puff, fx_kind, fog_kind, water, goo). 4 bytes per texture slot, flat-indexed by model = tid >> 16.
+    struct TexNameTraits {
+        TextureFinish finish = TextureFinish::Painted;
+        uint8_t fx_kind = 0;
+        uint8_t fog_kind = 0;
+        uint8_t flags = 0;
+        static constexpr uint8_t kLuminous  = 1u << 0;
+        static constexpr uint8_t kGlass     = 1u << 1;
+        static constexpr uint8_t kBeacon    = 1u << 2;
+        static constexpr uint8_t kHitPuff   = 1u << 3;
+        static constexpr uint8_t kWater     = 1u << 4;
+        static constexpr uint8_t kGooSludge = 1u << 5;
+        bool luminous()   const { return (flags & kLuminous) != 0u; }
+        bool glass()      const { return (flags & kGlass) != 0u; }
+        bool beacon()     const { return (flags & kBeacon) != 0u; }
+        bool hit_puff()   const { return (flags & kHitPuff) != 0u; }
+        bool water()      const { return (flags & kWater) != 0u; }
+        uint32_t goo()    const { return (flags & kGooSludge) ? 2u : 0u; }
+        std::pair<TextureFinish, bool> finish_pair() const { return {finish, luminous()}; }
+    };
+    struct ModelTraitSlot {
+        bool ready = false;
+        uint32_t retry_frame = ~0u;
+        std::vector<TexNameTraits> entries;
+    };
+    static constexpr uint32_t kFlatModelCap = 1024u;
+    std::vector<ModelTraitSlot> model_traits_flat;
+    std::unordered_map<uint32_t, ModelTraitSlot> model_traits_overflow;
+    static TexNameTraits build_tex_name_traits(const std::string& name) {
+        TexNameTraits t;
+        t.finish = texture_finish(name);
+        t.fx_kind = fx_texture_kind(name);
+        t.fog_kind = static_cast<uint8_t>(fog_source_kind(name));
+        if (luminous_texture(name)) t.flags |= TexNameTraits::kLuminous;
+        if (name.find("GLASS") != std::string::npos || name.find("WINDOW") != std::string::npos || name.find("PANE") != std::string::npos)
+            t.flags |= TexNameTraits::kGlass;
+        if (name.starts_with("BEACONBRIGHT")) t.flags |= TexNameTraits::kBeacon;
+        if (name.starts_with("EXPLBIG") || name.starts_with("EXPLDSML")) t.flags |= TexNameTraits::kHitPuff;
+        if (!name.empty()) {
+            std::string up = name;
+            for (char& ch : up) ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
+            if (up.find("WATER") != std::string::npos || up.find("RIVER") != std::string::npos || up.find("LAKE") != std::string::npos ||
+                up.find("MURKY") != std::string::npos || up.find("_SEA") != std::string::npos || up.find("WHITECAPS") != std::string::npos)
+                t.flags |= TexNameTraits::kWater;
+            if (up.find("SLUDGE") != std::string::npos || up.find("OOZE") != std::string::npos || up.find("TARPIT") != std::string::npos)
+                t.flags |= TexNameTraits::kGooSludge;
+        }
+        return t;
     }
-    // Texture names that say "glass": the one name evidence (besides the material pack) that a translucent grey draw is a pane
-    // and not a shadow blob, a light shaft or a spirit effect (docs/scene_render.md section 19.8).
-    std::unordered_map<uint32_t, std::vector<bool>> texture_glass;
-    bool named_glass(const GuestRam& ram, uint32_t tid) {
-        if (!tsrc || tid == kNoTexture) return false;
-        auto [it, added] = texture_glass.try_emplace(tid >> 16);
-        if (added)
-            for (const auto& name : tsrc->texture_names(ram, tid >> 16)) {
-                bool glass = false;
-                for (const char* word : {"GLASS", "WINDOW", "PANE"})
-                    glass = glass || name.find(word) != std::string::npos;
-                it->second.push_back(glass);
+    TexNameTraits tex_traits(const GuestRam& ram, uint32_t tid) {
+        if (!tsrc || tid == kNoTexture) return {};
+        const uint32_t model = tid >> 16;
+        ModelTraitSlot* slot = nullptr;
+        if (model < kFlatModelCap) {
+            if (model >= model_traits_flat.size()) model_traits_flat.resize(model + 1u);
+            slot = &model_traits_flat[model];
+        } else {
+            slot = &model_traits_overflow[model];
+        }
+        if (!slot->ready) {
+            if (slot->retry_frame != ~0u && fluid_frame_no - slot->retry_frame < 30u) return {};
+            const auto names = tsrc->texture_names(ram, model);
+            if (names.empty()) { slot->retry_frame = fluid_frame_no; return {}; }
+            slot->entries.resize(names.size());
+            static const std::string fog_log_path = [] { const char* e = std::getenv("GDL_SCENE_FOG_NAMES"); return e ? std::string(e) : std::string(); }();
+            FILE* fog_log = (!fog_log_path.empty() && fog_logged_models.insert(model).second) ? std::fopen(fog_log_path.c_str(), "ab") : nullptr;
+            for (size_t i = 0; i < names.size(); ++i) {
+                slot->entries[i] = build_tex_name_traits(names[i]);
+                if (fog_log) std::fprintf(fog_log, "%u %s\n", static_cast<unsigned>(slot->entries[i].fog_kind), names[i].c_str());
             }
-        const size_t index = tid & 0xffff;
-        return index < it->second.size() && it->second[index];
+            if (fog_log) std::fclose(fog_log);
+            slot->ready = true;
+        }
+        const size_t index = tid & 0xffffu;
+        return index < slot->entries.size() ? slot->entries[index] : TexNameTraits{};
     }
-    // Sky / Spire post beacons (BEACONBRIGHT): rendered procedurally as a forged-iron lantern post with a smooth
-    // pulsing crimson-rose beacon glow, immune to corrupt or opaque animation frames.
-    std::unordered_map<uint32_t, std::vector<bool>> texture_beacon;
-    bool named_beacon(const GuestRam& ram, uint32_t tid) {
-        if (!tsrc || tid == kNoTexture) return false;
-        auto [it, added] = texture_beacon.try_emplace(tid >> 16);
-        if (added)
-            for (const auto& name : tsrc->texture_names(ram, tid >> 16))
-                it->second.push_back(name.starts_with("BEACONBRIGHT"));
-        const size_t index = tid & 0xffff;
-        return index < it->second.size() && it->second[index];
-    }
-    // Plain hit/death puff billboards (EXPLBIG_ / EXPLDSML_, spawned by EffectStartHitPlain): suppressed on broken
-    // standard wooden barrels (BAROBJ, sub 0x2B) so wooden barrels shatter cleanly without a mini explosion flash.
-    std::unordered_map<uint32_t, std::vector<bool>> texture_hit_puff;
-    bool named_hit_puff(const GuestRam& ram, uint32_t tid) {
-        if (!tsrc || tid == kNoTexture) return false;
-        auto [it, added] = texture_hit_puff.try_emplace(tid >> 16);
-        if (added)
-            for (const auto& name : tsrc->texture_names(ram, tid >> 16))
-                it->second.push_back(name.starts_with("EXPLBIG") || name.starts_with("EXPLDSML"));
-        const size_t index = tid & 0xffff;
-        return index < it->second.size() && it->second[index];
-    }
+    std::unordered_set<uint32_t> fog_logged_models;
+    std::pair<TextureFinish, bool> finish_for(const GuestRam& ram, uint32_t tid) { return tex_traits(ram, tid).finish_pair(); }
+    bool named_glass(const GuestRam& ram, uint32_t tid) { return tex_traits(ram, tid).glass(); }
+    bool named_beacon(const GuestRam& ram, uint32_t tid) { return tex_traits(ram, tid).beacon(); }
+    bool named_hit_puff(const GuestRam& ram, uint32_t tid) { return tex_traits(ram, tid).hit_puff(); }
     struct BrokenWoodBarrel { float pos[3]; float seen; };
     std::vector<BrokenWoodBarrel> broken_wood_barrels;
     float broken_wood_barrels_time = -1.0f;
@@ -868,6 +902,17 @@ struct SceneRenderer::Impl {
     std::vector<Com<ID3D12Resource>> textures;
     uint32_t next_srv = kSrvFirstTexture;
     std::unordered_map<uint32_t, Tex> tex_cache, hud_tex_cache, hud_hd_tex_cache;   // the HUD pack's own cache (hud_hd_on)
+    // Flat O(1) direct index into tex_cache (stable node pointers) for standard world textures (model < 512, idx < 4096).
+    static constexpr uint32_t kFlatTexModels = 512u, kFlatTexEntries = 4096u;
+    std::vector<std::vector<const Tex*>> world_tex_ptrs;
+    void set_world_tex_ptr(uint32_t tid, const Tex* ptr) {
+        const uint32_t model = tid >> 16, idx = tid & 0xFFFFu;
+        if (model >= kFlatTexModels || idx >= kFlatTexEntries) return;
+        if (model >= world_tex_ptrs.size()) world_tex_ptrs.resize(model + 1u);
+        auto& vec = world_tex_ptrs[model];
+        if (idx >= vec.size()) vec.resize(idx + 1u, nullptr);
+        vec[idx] = ptr;
+    }
     std::unordered_map<std::string, Tex> hud_alias_cache;   // HUD pack images shown through textures::hud_alias, by pack key
     struct LmKeyHash { size_t operator()(const std::pair<uint32_t, uint32_t>& k) const { return std::hash<uint64_t>()((static_cast<uint64_t>(k.first) << 32) | k.second); } };
     std::unordered_map<std::pair<uint32_t, uint32_t>, Tex, LmKeyHash> lm_cache;   // looked up per batch
@@ -928,7 +973,7 @@ struct SceneRenderer::Impl {
     int rt_requested = 0, rt_gi_requested = 0;
     std::string rt_why;                   // why it is not available
     bool rt_frame = false;                // this frame draws the G-buffer and runs the lighting
-    bool rt_applied = false, rt_prev_frame = false;
+    bool rt_applied = false, rt_prev_frame = false, rt_has_ssr_surface = false;
     bool rt_ext = false, rt_traced = false;   // this frame: DLSS Ray Reconstruction denoises (rt_guides.h); the trace ran
     float rt_prev_jit[2] = {0, 0};
     unsigned n_targets = 2;               // render targets of the main pass (5 with RT guides/material)
@@ -1670,6 +1715,7 @@ struct SceneRenderer::Impl {
 
     void render(const GuestRam& ram, const SceneFrame& f, const SceneFrame* prev, const std::vector<int>* prev_index,
                 const OutputTargets& out, FrameInfo* info) {
+        particle_textures.reset();
         const auto cpu0 = std::chrono::steady_clock::now();
         // record into the context that is not in flight; it was last used kFrameContexts renders ago, so its
         // fence has normally passed and nothing waits
@@ -1685,7 +1731,7 @@ struct SceneRenderer::Impl {
         character_begin_frame(ram);
         rt_frame = rt && (rt_level > 0 || rt_gi_level > 0 || rt_pt_level > 0);
         n_targets = rt_frame ? 5 : 2;
-        rt_applied = false; rt_traced = false;
+        rt_applied = false; rt_traced = false; rt_has_ssr_surface = false;
         if (rt_frame) {
             ++rt_frame_no;
             world_emitted = world_built = 0;
@@ -2505,6 +2551,7 @@ struct SceneRenderer::Impl {
                 rows_from(*pm, object_cb.pmv);
                 object_cb.tint[0] = object_cb.tint[1] = object_cb.tint[2] = 1.0f; object_cb.tint[3] = static_cast<float>(o.bright);
                 const bool death_flash = is_enemy_death_flash(ram, o);
+                const Mat34 fluid_world = water_level ? mat_concat(v.cam_matrix, o.model_view) : Mat34{};
                 for (const Batch& b : gm.batches) {
                     float ac[3] = {o.model_view[9], o.model_view[10], o.model_view[11]};      // audit: view position of the batch centre
                     if (audit_on()) mat_xform(o.model_view, b.center, ac);
@@ -2540,9 +2587,18 @@ struct SceneRenderer::Impl {
                             t0 = &authored;
                         }
                     }
-                    const std::pair<TextureFinish, bool> fin_tid = finish_for(ram, tid);   // one lookup per batch (tid is final here)
+                    const TexNameTraits tt = tex_traits(ram, tid);   // single O(1) flat lookup for all texture-name traits of tid
+                    const std::pair<TextureFinish, bool> fin_tid = tt.finish_pair();
                     const bool authored_lightmap = b.lightmap >= 0 && static_cast<size_t>(b.lightmap) < g->lightmaps.size();
-                    const Tex* t1 = (opt.lightmaps && authored_lightmap) ? &lightmap(ram, g->lightmaps[b.lightmap]) : nullptr;
+                    const Tex* t1 = nullptr;
+                    if (opt.lightmaps && authored_lightmap) {
+                        if (b.lm_ptr) t1 = b.lm_ptr;
+                        else {
+                            const Tex& lm_tex = lightmap(ram, g->lightmaps[b.lightmap]);
+                            if (lm_tex.valid) b.lm_ptr = &lm_tex;
+                            t1 = &lm_tex;
+                        }
+                    }
                     DrawCB cb = object_cb;
                     if (t0 && t0->valid) {
                         const float big = static_cast<float>(std::max(t0->w, t0->h));
@@ -2621,7 +2677,7 @@ struct SceneRenderer::Impl {
                         // (the temple's light shafts used to be replaced by a darkened copy of what lies behind them).
                         const bool pack_class = t0 && t0->mat_srv && t0->mat.cls == static_cast<uint32_t>(material.cls);
                         const bool named = material.cls == MaterialClass::kWater ? fin_tid.first == TextureFinish::Liquid
-                                                                                 : named_glass(ram, tid);
+                                                                                 : tt.glass();
                         const bool map_water = material.cls == MaterialClass::kWater && g->mesh_type == 7 && t1 && t1->valid &&
                                                !(t0 && t0->mat_srv);
                         if (!pack_class && !named && !map_water)
@@ -2652,18 +2708,18 @@ struct SceneRenderer::Impl {
                     // card around each Spire / Docks lamp, pulsing with the beacon. Emissive; the G-buffer is alpha-tested
                     // (F_GLOW_CARD, pso()): opaque texels are self-lit art, the surface seen through the rest keeps its own lighting.
                     // Its light reaches the scene as a dynamic light (gather_dynamic_lights, luminous names).
-                    const bool beacon_card = !opt.exact565 && named_beacon(ram, tid);
+                    const bool beacon_card = !opt.exact565 && tt.beacon();
                     bool glow_card = false;
                     if (beacon_card || (!opt.exact565 && t0 && t0->valid && !t0->opaque && material.cls != MaterialClass::kEmissiveEffect &&
                         material.cls != MaterialClass::kSmoke && fin_tid.second &&
                         fin_tid.first != TextureFinish::Vapour &&      // light shafts (LIGHTRAY) keep the soft-shaft path
-                        fx_kind_of(ram, tid) == 0)) {      // fire, lava and spell art keep their measured look (GPU flames stand in)
+                        tt.fx_kind == 0)) {      // fire, lava and spell art keep their measured look (GPU flames stand in)
                         material = material_profile_for(SurfaceMaterial{MaterialClass::kEmissiveEffect}, opt.material_model != 0);
                         material.emission = std::clamp(static_cast<float>(o.bright) / 255.0f + 0.5f, 0.5f, 2.0f);
                         glow_card = true;
                         if (beacon_card) { cb.uvs[0] = 2.0f / 256.0f; cb.uvs[1] = 1.0f / 256.0f; }
                     }
-                    if (water_level && !ds.zwrite && t0 && t0->valid && (fluid_hash::is_water(t0->content_hash) || fluid_named_water(ram, tid)) &&
+                    if (water_level && !ds.zwrite && t0 && t0->valid && (fluid_hash::is_water(t0->content_hash) || tt.water()) &&
                         material.cls != MaterialClass::kWater && material.cls != MaterialClass::kEmissiveEffect && material.cls != MaterialClass::kSmoke)
                         material = material_profile_for(SurfaceMaterial{MaterialClass::kWater}, opt.material_model != 0);   // known water texture the colour rule missed (green swamp)
                     float map_rt_emission = 0.0f;
@@ -2671,7 +2727,7 @@ struct SceneRenderer::Impl {
                     // liquid: its near-mirror roughness map made brick and carpet glossy. Named liquids and panes (frozen pools) keep it.
                     const bool pack_liquid_on_opaque = t0 && t0->mat_srv && ds.zwrite &&
                         (t0->mat.cls == static_cast<uint32_t>(MaterialClass::kWater) || t0->mat.cls == static_cast<uint32_t>(MaterialClass::kGlass)) &&
-                        fin_tid.first != TextureFinish::Liquid && !named_glass(ram, tid);
+                        fin_tid.first != TextureFinish::Liquid && !tt.glass();
                     if (maps_on && opt.material_model && t0 && t0->valid && t0->mat_srv && !pack_liquid_on_opaque) {
                         // authored material maps (material_pack.h): constants for the shader, class override, and the
                         // mean roughness / metallic / emission that the per-draw ray-tracing records carry
@@ -2743,9 +2799,8 @@ struct SceneRenderer::Impl {
                             ++stats.relief_draws;
                         }
                     }
-                    const Mat34 fluid_world = water_level ? mat_concat(v.cam_matrix, o.model_view) : Mat34{};
-                    const uint32_t fluid_k = water_level ? fluid_classify(t0, ds, tid, cb, map_rt_emission, fx_kind_of(ram, tid) == kFxLava, fluid_named_water(ram, tid), fluid_goo_kind(ram, tid),
-                                                                    !fluid_steep_water(ram, g, fluid_world, tid, b.tex), g, fluid_world, b.tex) : 0u;     // lava, ice, opaque water: scene_fluids.inl ([art-surfaces] level only)
+                    const uint32_t fluid_k = water_level ? fluid_classify(t0, ds, tid, cb, map_rt_emission, tt.fx_kind == kFxLava, tt.water(), tt.goo(),
+                                                                          g, fluid_world, b.tex) : 0u;     // lava, ice, opaque water: scene_fluids.inl ([art-surfaces] level only)
                     if (weathering_level && t0 && t0->valid) {
                         // surface weathering (scene_weathering.h mark_draw): the light-mapped world only; liquids, luminous, see-through,
                         // scrolling and animated surfaces never (rtpad[2] bits 9..11; particle.xyz = how far the piece has slid)
@@ -2756,10 +2811,10 @@ struct SceneRenderer::Impl {
                         wi.plain = !backdrop && !(cb.flags & (F_SCREEN | F_PARTICLE | F_EXACT | F_HOST_GLOW | F_WATER | F_SOFT | F_ALPHA_MASK1)) && tid == b.tex;
                         wi.moving_texture = cb.uvx[0] != 1.0f || cb.uvx[1] != 1.0f || cb.uvx[2] != 0.0f || cb.uvx[3] != 0.0f || t0->uv_slot >= 0 ||
                                             (tsrc && tsrc->frame_id(ram, tid) != tid);
-                        wi.liquid = fluid_k != 0u || (cb.rtpad[2] & ((3u << 12) | (7u << 18) | kSlimePoolBit)) != 0u || fluid_named_water(ram, tid) ||
-                                    fluid_goo_kind(ram, tid) != 0u || fluid_hash::is_water(t0->content_hash) || fluid_hash::is_lava(t0->content_hash);
+                        wi.liquid = fluid_k != 0u || (cb.rtpad[2] & ((3u << 12) | (7u << 18) | kSlimePoolBit)) != 0u || tt.water() ||
+                                    tt.goo() != 0u || fluid_hash::is_water(t0->content_hash) || fluid_hash::is_lava(t0->content_hash);
                         wi.world = &o.world[0]; wi.node_key = world_node_key(o); wi.mesh = g;
-                        wi.luminous = glow_card || fin_tid.second || fx_kind_of(ram, tid) != 0 || material.emission > 0.0f || map_rt_emission > 0.0f;
+                        wi.luminous = glow_card || fin_tid.second || tt.fx_kind != 0 || material.emission > 0.0f || map_rt_emission > 0.0f;
                         weathering::mark_draw(weathering_state, wi, cb.rtpad[2], cb.particle);
                         if (weathering::logging()) weathering::log_draw(tid, audit_tex_name(ram, tid), wi, cb.rtpad[2]);
                     }
@@ -2776,7 +2831,7 @@ struct SceneRenderer::Impl {
                         cb.rtmaterial[3] = 0.0f;
                     const uint32_t material_id = static_cast<uint32_t>(material.cls);
                     // lighting mood (scene_relight.h): self-lit, liquid and sky-sized vertex-shaded art keeps its arcade level
-                    if (relight_.shader_on() && relight::keeps_level(cb.rtclass, material_id, material.emission, fx_kind_of(ram, tid) == kFxLava || fluid_named_water(ram, tid) ||
+                    if (relight_.shader_on() && relight::keeps_level(cb.rtclass, material_id, material.emission, tt.fx_kind == kFxLava || tt.water() ||
                             fin_tid.first == TextureFinish::Liquid || fin_tid.first == TextureFinish::Vapour, o.radius, relight_.big_radius))
                         cb.rtpad[2] |= relight::kKeepBit;
                     if (t0 && t0->mat_srv && t0->mat.profile < 24) ++stats.fluid_profile[t0->mat.profile];
@@ -2784,7 +2839,7 @@ struct SceneRenderer::Impl {
                     // water proper: the material pack calls the texture water, or (no pack entry) it is a light-mapped world surface; the
                     // colour rule alone also catches blue magic floors and spirit tails, which keep the arcade composition
                     const bool pack_water = (t0 && t0->mat_srv && t0->mat.cls == static_cast<uint32_t>(MaterialClass::kWater)) ||
-                                            (t0 && t0->valid && (fluid_hash::is_water(t0->content_hash) || fluid_named_water(ram, tid)));
+                                            (t0 && t0->valid && (fluid_hash::is_water(t0->content_hash) || tt.water()));
                     const bool world_water = g->mesh_type == 7 && t1 && t1->valid && !(t0 && t0->mat_srv);
                     // ocean water (fluid_classify bit 17) the game draws in the alpha-sorted list: collected like translucent water, the run is resolved
                     // before the next other batch, so everything drawn before it in the sorted order lies in the picture and the depth the resolve reads
@@ -2894,7 +2949,7 @@ struct SceneRenderer::Impl {
                             cb.particle[1] = static_cast<float>(o.node & 0xFFFFu) * (1.0f / 65536.0f);
                         }
                     }
-                    else if (!opt.exact565 && opt.gpu_fx > 0 && fx_active() && !fin_tid.second && (fx_kind_of(ram, tid) & 15u) == kFxFuse &&
+                    else if (!opt.exact565 && opt.gpu_fx > 0 && fx_active() && !fin_tid.second && (tt.fx_kind & 15u) == kFxFuse &&
                              ds.zwrite && ds.blend_src == 1 && ds.blend_dst == 5 && t0 && t0->valid && t0->cutout) {
                         // Jester/Hyena lit bomb sprite (BOMB/BOMB00..04): when the GPU fuse fire is active, clip the old 2D spark top half
                         // and semi-transparent halo so only the crisp opaque bomb body writes depth and G-buffer (no phantom transparent outline).
@@ -2950,6 +3005,8 @@ struct SceneRenderer::Impl {
                         card_ds.atest_ref < 8)
                         card_ds.atest_ref = 8;
                     if (slime_level && !rt_only) slime_batch(ram, o, *g, card_ds, cb, t0);   // living slime card (scene_slime.inl)
+                    if (rt_frame && !rt_applied && (material_id == 7u || material_id == 8u || (character_level > 0 && (cb.rtpad[0] & kCharFlag) != 0u)))
+                        rt_has_ssr_surface = true;
                     solid_draw = solid_ok(card_ds, cb, submit_t0);
                     const bool submitted = submit(card_ds, cb, submit_t0, (cb.flags & F_ALPHA_MASK1) ? mask_t1 : t1, !two_sided, fog_on);
                     glow_overlay = false; cutout_overlay = false;
@@ -4306,19 +4363,17 @@ struct SceneRenderer::Impl {
         wait();
         spfx_flush();
         adopt_textures.clear();
-        texture_finishes.clear();
-        texture_glass.clear();
-        texture_beacon.clear();
-        texture_hit_puff.clear();
+        model_traits_flat.clear();
+        model_traits_overflow.clear();
+        fog_logged_models.clear();
         broken_wood_barrels.clear();
         broken_wood_barrels_time = -1.0f;
-        fxr.kinds.clear();
         animated_tids.clear();
         arrow_tids.clear(); arrow_solid_frames.clear();
         // texture ids are model slot << 16 | index and the slots are reused by the next level: what was learnt from the names
         // (water, goo, lava) must go with the textures, or the next level's sea keeps the previous level's "not water" verdict
         audit_names.clear(); audit_name_retry.clear(); fluid_forget_textures(); ws_forget(); ooze_models.clear();
-        tex_cache.clear(); hud_tex_cache.clear(); hud_hd_tex_cache.clear(); hud_alias_cache.clear(); lm_cache.clear(); mesh_cache.clear(); mask_card_cache.clear(); glow_obj_cache.clear(); soft_obj_cache.clear(); limb_meshes.clear(); retire(textures); material_leases.clear(); character_maps.clear();
+        tex_cache.clear(); world_tex_ptrs.clear(); hud_tex_cache.clear(); hud_hd_tex_cache.clear(); hud_alias_cache.clear(); lm_cache.clear(); mesh_cache.clear(); mask_card_cache.clear(); glow_obj_cache.clear(); soft_obj_cache.clear(); limb_meshes.clear(); retire(textures); material_leases.clear(); character_maps.clear();
         hd_movie_res = {}; hd_movie_tex = Tex(); hd_movie_name.clear(); hd_movie_frame = -1;   // its descriptor is reused
         if (rtvol) rtvol->reset_history();
         exposure_reset = true;   // [exposure] a level load: the next frame adopts its metered exposure at once
@@ -4365,7 +4420,9 @@ void SceneRenderer::adopt_lightmap(uint32_t model, uint32_t offset_word_address,
 void SceneRenderer::adopt_mesh(uint32_t lodrec, std::unique_ptr<gdl::scene::Mesh> mesh) { impl_->adopt_mesh(lodrec, std::move(mesh)); }
 void SceneRenderer::forget_model(uint32_t model) {
     Impl& r = *impl_;
-    r.texture_finishes.erase(model); r.texture_glass.erase(model); r.texture_beacon.erase(model); r.texture_hit_puff.erase(model);
+    if (model < r.model_traits_flat.size()) r.model_traits_flat[model] = {};
+    r.model_traits_overflow.erase(model);
+    r.fog_logged_models.erase(model);
     r.ooze_models.erase(model); r.audit_name_retry.erase(model);
     const auto of_model = [model](uint32_t tid) { return (tid >> 16) == model; };
     for (auto it = r.audit_names.begin(); it != r.audit_names.end();) it = of_model(it->first) ? r.audit_names.erase(it) : std::next(it);

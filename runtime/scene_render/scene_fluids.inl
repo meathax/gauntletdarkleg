@@ -177,19 +177,8 @@
     std::unordered_map<uint32_t, uint8_t> fluid_sticky;      // texture id -> kind once seen: animated frames (lava has 61) are not all in the pack or the hash list
     // Goo: sludge / tar surfaces the game names (own material in the shader, rtpad2 bits 18..20: 2 sludge / tar; slime is not shaded). No static acid, poison, blood or
     // tar surface exists in the recorded scenes (acid is GPU smoke, blood a decal): they are not named here.
-    std::unordered_map<uint32_t, uint8_t> fluid_goo_names;
     uint32_t fluid_goo_kind(const GuestRam& ram, uint32_t tid) {
-        if (tid == kNoTexture || !tsrc) return 0;
-        auto it = fluid_goo_names.find(tid);
-        if (it == fluid_goo_names.end()) {
-            std::string n = audit_tex_name(ram, tid);
-            for (char& ch : n) ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
-            uint8_t k = 0;
-            // slime is not shaded (its swell pattern jumped; removed at the user's request, 2026-11-30): the arcade texture stays
-            if (n != "?") { if (n.find("SLUDGE") != std::string::npos || n.find("OOZE") != std::string::npos || n.find("TARPIT") != std::string::npos) k = 2; }
-            it = fluid_goo_names.emplace(tid, k).first;
-        }
-        return it->second;
+        return tex_traits(ram, tid).goo();
     }
     // [art-surfaces] A texture the game names as water is a lake, river or moat only where it lies level. The same art on a steep face
     // (town-g5's ghost gates are WATER quads stood upright, lit green by their light map) became an ocean surface reflecting the town's
@@ -216,7 +205,7 @@
         return water && !fluid_level_surface(*g, world, tri_tex);
     }
     uint32_t fluid_classify(const Tex* t0, const DrawState& ds, uint32_t tid, DrawCB& cb, float& rt_emission, bool named_lava, bool named_water, uint32_t goo,
-                            bool level, const Mesh* mesh, const Mat34& world, uint32_t tri_tex) {
+                            const Mesh* mesh, const Mat34& world, uint32_t tri_tex) {
         if (!t0 || !t0->valid || !ds.zwrite || (cb.flags & (F_SCREEN | F_PARTICLE | F_EXACT | F_HOST_GLOW | F_WATER))) return 0;
         if (goo && !named_lava && !named_water) {
             cb.rtpad[2] |= ((goo & 7u) << 18) | ((water_level & 3u) << 14);
@@ -234,7 +223,7 @@
         }
         if (kind) fluid_sticky[tid] = static_cast<uint8_t>(kind);
         else if (tid != kNoTexture) { auto it = fluid_sticky.find(tid); if (it != fluid_sticky.end()) kind = it->second; }
-        if (kind == 3 && !level) return 0;      // [art-surfaces] named water on a steep face: not a body of water (fluid_level_surface)
+        if (kind == 3 && (!mesh || !fluid_level_surface(*mesh, world, tri_tex))) return 0;   // [art-surfaces] named water on a steep face: not a body of water (fluid_level_surface)
         if (!kind) return 0;
         if (kind == 3 || kind == 1 || kind == 2) fluid_flow(cb, t0, mesh, world, tri_tex);      // lava and ice move with the scroll of their texture too (lava creeps when it does not scroll)
         const bool solid_reflect = kind >= 2 && water_on && water_level >= 2;        // resolved by the water resolve pass (reflection), see flush_water
@@ -289,12 +278,17 @@
         if ((t.mat_srv && t.mat.profile == 18) || fluid_hash::is_lava(t.content_hash)) { fluid_sticky[tid] = 1; return true; }
         return false;
     }
+    struct FluidCell { float lo[3], hi[3]; };
+    std::unordered_map<uint64_t, FluidCell> fluid_cells_scratch, fluid_wcells_scratch;
     void fluid_build_boxes(const GuestRam& ram, const SceneFrame& f, const ViewState& v) {
         const bool want_boxes = (water_on && water_level >= 2);
         const bool want_water_fog = living_fog_level() > 0;
         if (!want_boxes && !want_water_fog) return;
-        struct Cell { float lo[3], hi[3]; };
-        std::unordered_map<uint64_t, Cell> cells, wcells;
+        using Cell = FluidCell;
+        auto& cells = fluid_cells_scratch;
+        auto& wcells = fluid_wcells_scratch;
+        cells.clear();
+        wcells.clear();
         for (auto index : f.draw_order) {
             const SceneObject& o = f.objects[index];
             const Mesh* mesh = geo.get(ram, o);
@@ -444,26 +438,12 @@
             fc.water_top[k >> 2][k & 3] = wa_boxes[k].hi[1];
         }
     }
-    // a texture the game itself names as water (WATER, RIVER*, LAKE*, MURKY*, *_SEA*, WHITECAPS; S1_MARSH is the marsh ground, not water): the pack and the hash
-    // list know most of them, but not all (the town's WATER is in neither); cached per texture id
-    std::unordered_map<uint32_t, uint8_t> fluid_water_names;
     // the texture flush (a new level): every per-texture-id verdict above belongs to the textures that are going
     void fluid_forget_textures() {
-        fluid_water_names.clear(); fluid_goo_names.clear(); fluid_sticky.clear(); lava_checked.clear(); water_checked.clear();
+        fluid_sticky.clear(); lava_checked.clear(); water_checked.clear();
         fluid_lava_mesh.clear();     // keyed by Mesh*: flush_caches frees the meshes right after (geo.clear()), an address can be reused by another mesh
         fluid_uv_basis_cache.clear();
     }
     bool fluid_named_water(const GuestRam& ram, uint32_t tid) {
-        if (tid == kNoTexture || !tsrc) return false;
-        auto it = fluid_water_names.find(tid);
-        if (it == fluid_water_names.end()) {
-            std::string n = audit_tex_name(ram, tid);
-            for (char& ch : n) ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
-            const bool water = n != "?" && (n.find("WATER") != std::string::npos || n.find("RIVER") != std::string::npos || n.find("LAKE") != std::string::npos ||
-                                            n.find("MURKY") != std::string::npos || n.find("_SEA") != std::string::npos ||
-                                            n.find("WHITECAPS") != std::string::npos);
-            if (audit_name_unknown) return false;        // the slot's names are not readable yet: ask again later, do not keep "not water"
-            it = fluid_water_names.emplace(tid, water ? 1 : 0).first;
-        }
-        return it->second != 0;
+        return tex_traits(ram, tid).water();
     }

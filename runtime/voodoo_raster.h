@@ -83,6 +83,9 @@ public:
     void set_pixel_work(bool enabled){set_pixel_mode(enabled?PixelMode::full:PixelMode::none);}
     bool pixel_work() const {return pixel_mode()==PixelMode::full;}
     uint64_t skipped_triangles() const;
+    // HD HUD overlay (runtime/hud_overlay_queue.h): while set, setup triangles run as in tests_only (exact
+    // statistics and cost, no colour store) whatever the pixel mode. Owner thread, around one vertex packet.
+    void set_colour_suppressed(bool suppressed);
     // Setup triangles with a start or gradient outside the integer range of its
     // register (or a non-finite determinant). They are converted exactly as the
     // reference does (most negative integer) and drawn; never a stop.

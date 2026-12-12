@@ -1214,7 +1214,6 @@ struct PcMenu::Impl {
             });
             option_row("hd_movies");
             option_row("hd_hud_textures");
-            note("In this version HD HUD textures apply to the menus and front-end art only. The HUD inside a level is drawn by the arcade renderer and keeps the arcade art.",ui::palette().tertiary);
             return;
         }
         section("Quality preset");
@@ -1675,7 +1674,7 @@ struct PcMenu::Impl {
             [&](float){if(ui::toggle("##unlock_characters",s.cheat_unlock_characters))s.cheat_unlock_characters=!s.cheat_unlock_characters;},blocked);
         // Only a model swap: allowed online and LAN, each player's own choice travels in their synced input.
         setting_row("code_characters","Code characters",
-            "Every player can pick the 26 secret code characters (Ice General, Sumner, Stick Figure and the rest) on the character select screen, each with its own portrait: keep moving Left or Right past the end of the row. They play as their base class; only the look changes. Off: only the arcade's initials and PIN codes. Works online and LAN too: it is your own choice for your hero, other players keep theirs.",
+            "Every player can pick the 26 secret code characters (Ice General, Sumner, Stick Figure and the rest) on the character select screen, each with its own portrait: keep moving Left or Right past the end of the row. They play as their base class and the game HUD shows that class name; only the look and the panel colour change. Off (default): only the arcade's initials and PIN codes. Works online and LAN too: it is your own choice for your hero, other players keep theirs.",
             [&](float){if(ui::toggle("##code_characters",s.code_characters))s.code_characters=!s.code_characters;});
     }
 

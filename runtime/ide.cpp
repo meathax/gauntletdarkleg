@@ -292,6 +292,19 @@ void IdeController::read_bytes(uint64_t offset, void* output, size_t length) con
             throw std::runtime_error("IDE direct read failed");
     }
     auto* dst = static_cast<uint8_t*>(output);
+    if (overlay_.empty()) return;
+    // Large FSYS reads often span thousands of untouched sectors. When
+    // changes are sparse, visit the changed sectors and clip both ends.
+    if (overlay_.size() < length / (4 * 512)) {
+        const uint64_t end = offset + length;
+        for (const auto& [sector, data] : overlay_) {
+            const uint64_t start = uint64_t(sector) * 512;
+            if (start >= end || start + 512 <= offset) continue;
+            const auto lo = std::max(start, offset), hi = std::min(start + 512, end);
+            std::memcpy(dst + (lo - offset), data.data() + (lo - start), hi - lo);
+        }
+        return;
+    }
     while (length) {
         const uint32_t sector = static_cast<uint32_t>(offset / 512);
         const size_t within = static_cast<size_t>(offset % 512);

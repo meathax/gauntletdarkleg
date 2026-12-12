@@ -6,6 +6,8 @@
 //   "realm"          realm id to choose in the journey hub (1 castle, 2 mountain, 3 desert, 4 forest,
 //                    7 province, 9 ice, 10 dream, 11 sky, 5/6/8 the late realms); default: whatever is offered
 //   "char_steps"     character-select cursor steps for player 1 (player n uses char_steps+n-1)
+//   "char_down"      character-select steps down the class list first, the same for every player (the list has two columns:
+//                    left/right changes column, up/down changes class row)
 //   "coin_health"    buy health (coin, coin, start) when a player's health is below this (default 400; 0 = never)
 //   "continues"      how many continue countdowns each player answers with credits (default 1000000)
 //   "join_after"     players 2..4 join one after another, player n+1 no earlier than n*join_after board seconds
@@ -122,7 +124,7 @@ class Bot final : public gdl::ReplayBot {
     uint32_t last_frame=~0u,last_state=~0u,frames=0,state_frames=0;
     uint64_t cycle=0;
     std::string mode="play",goal="exit";
-    unsigned players=1,hold=0;int realm=-1,char_steps=0;float coin_health=400,cell=1.0f;long continues=1000000;double join_after=0;
+    unsigned players=1,hold=0;int realm=-1,char_steps=0,char_down=0;float coin_health=400,cell=1.0f;long continues=1000000;double join_after=0;
     uint32_t rng=1;
 
     struct Step {uint32_t buttons;int frames;};
@@ -747,6 +749,7 @@ class Bot final : public gdl::ReplayBot {
             if(gs==GS_JOURNEY)return journey(p,index);
             if(gs==GS_SELECT&&p.state==4&&!p.cursor_done) {
                 p.cursor_done=1;
+                for(int i=0;i<char_down;++i)tap(p,DOWN,5,10);
                 for(int i=0;i<char_steps+int(index);++i)tap(p,RIGHT,5,10);
                 return 0;
             }
@@ -824,7 +827,7 @@ public:
         if(script.count("mode"))mode=script["mode"];
         if(script.count("goal"))goal=script["goal"];
         players=unsigned(std::clamp(num("players",1),0.0,4.0));hold=unsigned(num("hold",0));
-        realm=int(num("realm",-1));char_steps=int(num("char_steps",0));
+        realm=int(num("realm",-1));char_steps=int(num("char_steps",0));char_down=int(num("char_down",0));
         coin_health=float(num("coin_health",400));continues=long(num("continues",1000000));join_after=num("join_after",0);
         cell=float(std::clamp(num("cell",1.0),0.25,8.0));rng=uint32_t(int64_t(std::clamp(num("seed",1),-4e9,4e9)));
         for(unsigned p=0;p<4;++p)drive[p]=p<players;

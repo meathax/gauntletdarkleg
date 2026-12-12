@@ -271,7 +271,9 @@ struct PcSettings {
     bool ingame_notifications=false; // off: hide the arcade's central on-screen notification banners (turbo callouts, hints, tips, level-ups)
     // The 26 secret code characters (passport codes such as ICE/600) can be chosen by any player on the character select
     // screen, past the end of the row, like a normal hero (runtime/code_characters.h); off: only the arcade's code entry.
-    bool code_characters=true;
+    // Off by default since 2026-12-12: one Left on the select screen put a player on the Ice General, whose arcade look
+    // (purple body, cloud-textured hammer, another slot's panel colour) was reported as a broken Dwarf.
+    bool code_characters=false;
     std::string health_hint="smart";  // smart|always|off: the Buy health pill over a player's HUD plate (ui/health_hint.h)
     std::string game_rate="arcade"; // arcade|60|uncapped: game logic and drawing rate in a level (runtime/game_rate.h). Arcade is the default
                                     // (2026-12-12): correct speed on every PC, and interpolation still fills up to the display rate; 60 / uncapped are experimental

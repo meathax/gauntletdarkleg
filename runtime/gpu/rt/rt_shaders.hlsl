@@ -323,17 +323,19 @@ Surface surface_trace(int2 px) {
     return s;
 }
 // Lean surface read for GI bounce passes that never touch albedo, direct/ambient shade, or roughness/metallic/emission
-Surface surface_gi(int2 px) {
+Surface surface_gi(int2 px, bool need_mat = true) {
     Texture2D<float> dep = ResourceDescriptorHeap[srv0.x];
     Texture2D<float4> gb = ResourceDescriptorHeap[srv0.y];
-    Texture2D<float4> mat = ResourceDescriptorHeap[u4.w];
     Surface s = (Surface)0;
     float d = dep.Load(int3(px, 0));
     if (d <= 0.0) { s.valid = false; return s; }
     float4 g = gb.Load(int3(px, 0));
     s.cls = (uint)floor(g.z * 0.25 + 1e-3);
     if (s.cls == 0) { s.valid = false; return s; }
-    s.material = (uint)round(mat.Load(int3(px, 0)).x * 255.0);
+    if (need_mat) {
+        Texture2D<float4> mat = ResourceDescriptorHeap[u4.w];
+        s.material = (uint)round(mat.Load(int3(px, 0)).x * 255.0);
+    }
     s.n = oct_decode(g.xy);
     s.p = view_pos(px, d);
     s.valid = true;
@@ -601,17 +603,9 @@ float trace_visibility_hard_t(float3 o, float3 d, float tmax, uint mask) {
     }
     return q.CommittedStatus() == COMMITTED_TRIANGLE_HIT ? q.CommittedRayT() : tmax;
 }
-float trace_visibility(float3 o, float3 d, float tmax, uint mask) {
-    [branch] if (pt4.z > 0.5 && (mask & 0x08u) != 0u) return trace_visibility_soft(o, d, tmax, mask);
-    return trace_visibility_hard(o, d, tmax, mask);
-}
-// RGB colored transmissive shadow query: light passing through stained glass, crystals, acid barriers or colored
-// translucent surfaces picks up their jewel-toned hue instead of grey attenuation.
-float trace_visibility_rgb(float3 o, float3 d, float tmax, uint mask, out float3 rgb_tint) {
+// RGB colored transmissive shadow query against mask 0x08u only (opaque casters tested separately by caller).
+float trace_trans_rgb_only(float3 o, float3 d, float tmax, out float3 rgb_tint) {
     rgb_tint = float3(1.0, 1.0, 1.0);
-    if (!rt_rgb_trans() || pt4.z <= 0.5 || (mask & 0x08u) == 0u) return trace_visibility(o, d, tmax, mask);
-    const uint opaque_mask = mask & ~0x08u;
-    if (opaque_mask != 0u && trace_visibility_hard(o, d, tmax, opaque_mask) == 0.0) return 0.0;
     const float pass_through = pt4.z > 1.5 ? 0.45 : 0.72;
     float trans = 1.0;
     RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> q;
@@ -639,6 +633,33 @@ float trace_visibility_rgb(float3 o, float3 d, float tmax, uint mask, out float3
         }
     }
     return trans;
+}
+float trace_visibility(float3 o, float3 d, float tmax, uint mask) {
+    if ((mask & 0x08u) == 0u) return trace_visibility_hard(o, d, tmax, mask);
+    // Unified single-RayQuery visibility: avoids duplicating inline RayQuery register state machines across hard/soft branches.
+    const bool soft = pt4.z > 0.5;
+    const float pass_through = pt4.z > 1.5 ? 0.4 : 0.7;
+    float trans = 1.0;
+    RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> q;
+    RayDesc r; r.Origin = o; r.Direction = d; r.TMin = 0.0; r.TMax = tmax;
+    q.TraceRayInline(scene, RAY_FLAG_NONE, mask, r);
+    while (q.Proceed()) {
+        if (q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) {
+            GeoRecord g = geos[q.CandidateInstanceID() + q.CandidateGeometryIndex()];
+            if (g.tex != 0) {
+                uint3 k = tri_indices(g, q.CandidatePrimitiveIndex());
+                Texture2D t = ResourceDescriptorHeap[g.tex];
+                if (t.SampleLevel(s_wrap, bary_uv(g, k, q.CandidateTriangleBarycentrics()), 0).a <= g.c0.y) continue;
+            }
+            if (soft && g.tint.w > 1.5) {
+                trans *= pass_through;
+                if (trans < 0.005) { q.Abort(); return 0.0; }
+                continue;
+            }
+            q.CommitNonOpaqueTriangleHit();
+        }
+    }
+    return q.CommittedStatus() == COMMITTED_TRIANGLE_HIT ? 0.0 : trans;
 }
 
 // closest hit distance (or tmax) for ambient occlusion
@@ -1262,11 +1283,15 @@ void CSTrace(uint3 id : SV_DispatchThreadID) {
         float3 so = shadow_origin + d * self_skip;
         const float reach = radii.z - self_skip;
         if (lit) {
-            vis = trace_visibility_rgb(so, d, reach, rt_rgb_trans() ? 0x0Au : 0x02u, sh_tint);
-            if (vis > 0.0) {
-                float3 w_tint = 1.0;
-                vis *= trace_visibility_rgb(so, d, up_dir.w * 3.0, rt_rgb_trans() ? 0x09u : 0x01u, w_tint);
-                sh_tint *= w_tint;
+            vis = trace_visibility_hard(so, d, reach, 0x02u);
+            if (vis > 0.0) vis = trace_visibility_hard(so, d, up_dir.w * 3.0, 0x01u);
+            if (vis > 0.0 && rt_rgb_trans() && pt4.z > 0.5) {
+                vis *= trace_trans_rgb_only(so, d, reach, sh_tint);
+                if (vis > 0.0) {
+                    float3 w_tint = 1.0;
+                    vis *= trace_trans_rgb_only(so, d, up_dir.w * 3.0, w_tint);
+                    sh_tint *= w_tint;
+                }
             }
             if (enh_ao_sh) {
                 const float ndl_s = smoothstep(-0.08, 0.22, dot(s.n, light_dir.xyz));
@@ -1291,7 +1316,7 @@ void CSTrace(uint3 id : SV_DispatchThreadID) {
             }
             if (vis > 0.0 && rt_rgb_trans() && pt4.z > 0.5) {
                 float3 t_tint = 1.0;
-                const float tv = trace_visibility_rgb(so, d, reach, 0x08u, t_tint);
+                const float tv = trace_trans_rgb_only(so, d, reach, t_tint);
                 vis *= tv;
                 sh_tint *= t_tint;
             }
@@ -1451,9 +1476,10 @@ void CSTraceGi(uint3 id : SV_DispatchThreadID) {
     const int2 base = (int2(window.xy) & ~1) + int2(phase_offset());
     const int2 px = base + int2(id.xy) * 2;
     if (px.x < (int)window.x || px.y < (int)window.y || px.x >= (int)window.z || px.y >= (int)window.w) return;
-    const Surface s = surface_gi(px);
+    const bool check_refl = rt_refl_level() == 0u && quality.z >= 3.0;
+    const Surface s = surface_gi(px, check_refl);
     if (!s.valid) return;
-    if (rt_refl_level() == 0u && (s.material == 7u || s.material == 8u) && quality.z >= 3.0) return;   // reflective pixels traced in CSTrace
+    if (check_refl && (s.material == 7u || s.material == 8u)) return;   // reflective pixels traced in CSTrace
     const uint ngi = (uint)counts.y;
     if (ngi == 0u) return;
     uint seed = hash(px.x * 1973u + px.y * 9277u + (uint)screen.w * 26699u + 0x517CC1B7u);
@@ -2606,12 +2632,16 @@ void CSTraceGlossy(uint3 id : SV_DispatchThreadID) {
     RWTexture2D<float4> out_refl = ResourceDescriptorHeap[u8.x];
     const uint rlvl = rt_refl_level();
     if (rlvl == 0u) { out_refl[px] = float4(0, 0, 0, -1.0); return; }
-    const Surface s = surface_trace(px);
+    // Pre-check 4-byte material buffer before loading 4-byte depth + 8-byte G-buffer + decoding view position/normal (~85% early-out on rough surfaces).
+    Texture2D<float4> mat_pre = ResourceDescriptorHeap[u4.w];
+    const float4 mp = mat_pre.Load(int3(px, 0));
+    const uint mp_id = (uint)round(mp.x * 255.0);
     const float r_cut = rlvl >= 2u ? 0.63 : 0.46;
-    const bool eligible = s.valid &&
-                          (s.roughness <= r_cut || s.metallic >= 0.35 || s.material == 7u || s.material == 8u) &&
-                          s.material != 4u && s.material != 6u && s.emission < 0.75;
-    if (!eligible) { out_refl[px] = float4(0, 0, 0, -1.0); return; }
+    const bool mat_ok = (mp.y <= r_cut || mp.z >= 0.35 || mp_id == 7u || mp_id == 8u) &&
+                        mp_id != 4u && mp_id != 6u && mp.w < 0.75;
+    if (!mat_ok) { out_refl[px] = float4(0, 0, 0, -1.0); return; }
+    const Surface s = surface_trace(px);
+    if (!s.valid) { out_refl[px] = float4(0, 0, 0, -1.0); return; }
     const float half_rate_rough = rlvl >= 2u ? 0.34 : 0.22;
     if (s.roughness > half_rate_rough && s.metallic < 0.35 && s.material != 7u && s.material != 8u && !all(uint2(px & 1) == phase_offset())) {
         out_refl[px] = float4(0, 0, 0, -2.0);

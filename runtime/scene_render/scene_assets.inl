@@ -522,6 +522,7 @@
             } else {
                 auto [it, fresh] = tex_cache.try_emplace(a.tid, t);
                 if (!fresh) { ++tex_gen; it->second = t; }
+                set_world_tex_ptr(a.tid, &it->second);
                 if (t.valid) ++stats.textures; else ++stats.textures_missing;
             }
         }
@@ -799,10 +800,16 @@
     }
     void prop_close() { prop_stop.store(true); if (prop_thread.joinable()) prop_thread.join(); }
     const Tex& cached_texture(const GuestRam& ram, uint32_t tid, bool world_texture) {
+        if (world_texture) {
+            const uint32_t model = tid >> 16, idx = tid & 0xFFFFu;
+            if (model < world_tex_ptrs.size() && idx < world_tex_ptrs[model].size())
+                if (const Tex* p = world_tex_ptrs[model][idx]) return *p;
+        }
         const bool hud_hd = !world_texture && hud_hd_on();
         auto& cache=world_texture?tex_cache:hud_hd?hud_hd_tex_cache:hud_tex_cache;
         auto it = cache.find(tid);
         if (it != cache.end()) {
+            if (world_texture) set_world_tex_ptr(tid, &it->second);
             if (hud_hd && it->second.hud_key)
                 if (const Tex* alias = hud_alias_texture(ram, tid, it->second)) return *alias;
             return it->second;
@@ -817,7 +824,9 @@
                 if (next_srv < kSrvTextureEnd) t = install(*prop_prepared(tid, *m, world_texture), 0);
                 ++stats.textures;
             }
-            return cache.emplace(tid, t).first->second;
+            const Tex& prop_stored = cache.emplace(tid, t).first->second;
+            if (world_texture) set_world_tex_ptr(tid, &prop_stored);
+            return prop_stored;
         }
         gdl::scene::TextureKey source;
         if (tid != kNoTexture && tsrc && tsrc->describe(ram, tid, d) && tsrc->resolve(ram, tid, source) && tsrc->read(source, img)) {
@@ -830,6 +839,7 @@
             ++stats.textures_missing;
         }
         const Tex& stored = cache.emplace(tid, t).first->second;
+        if (world_texture) set_world_tex_ptr(tid, &stored);
         if (hud_hd && stored.hud_key)
             if (const Tex* alias = hud_alias_texture(ram, tid, stored)) return *alias;
         return stored;
@@ -887,14 +897,9 @@
     }
 
     // texture id of a texture record address (particle systems hold the record pointer)
+    gdl::scene::ParticleTextureLookup particle_textures;
     uint32_t record_tid(const GuestRam& s, uint32_t rec, uint32_t model_count) {
-        for (uint32_t m = 0; m < model_count && m < 0x700; ++m) {
-            const uint32_t base = s.u32(0x80247F30 + 4 * m), tbl = s.u32(0x80249B30 + 4 * m);
-            if (!s.ok(base, 0x68)) continue;
-            const int32_t n = s.i32(base + 0x64);
-            if (n > 0 && rec >= tbl && rec < tbl + static_cast<uint32_t>(n) * 0x50 && (rec - tbl) % 0x50 == 0) return (m << 16) | ((rec - tbl) / 0x50);
-        }
-        return kNoTexture;
+        return particle_textures.find(s, rec, model_count);
     }
 
     // Swamp levelD1 stone crossing: five deck edges, but only two end walls

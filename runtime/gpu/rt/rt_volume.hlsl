@@ -197,8 +197,9 @@ float vnoise(float3 p) {
     return lerp(a, b, f.z);
 }
 float henyey(float c, float g) {
-    float g2 = g * g;
-    return (1.0 - g2) / (4.0 * PI * pow(max(1.0 + g2 - 2.0 * g * c, 1e-3), 1.5)) * 4.0 * PI;   // normalised to 1 at g = 0
+    const float g2 = g * g;
+    const float inv_x = rsqrt(max(1.0 + g2 - 2.0 * g * c, 1e-3));
+    return (1.0 - g2) * (inv_x * inv_x * inv_x);   // normalised to 1 at g = 0
 }
 
 // extinction per game unit at a sample (z0..z1 = its slice, for the authored fog's optical depth)
@@ -366,9 +367,13 @@ void CSVolIntegrate(uint3 id : SV_DispatchThreadID) {
     float rl = length(pr);                            // ray length per unit of view depth
     float3 acc = 0.0;
     float T = 1.0;
+    const float z_ratio = pow(vol.w / vol.z, 1.0 / vol.y);
+    float z0 = vol.z;
     for (uint k = 0; k < D; ++k) {
         float4 h = hist_cur.Load(int4(id.xy, k, 0));
-        float len = (slice_z(k + 1.0) - slice_z(k)) * rl;
+        const float z1 = (k + 1u == D) ? vol.w : z0 * z_ratio;
+        float len = (z1 - z0) * rl;
+        z0 = z1;
         float sigma = max(h.a, 0.0);
         float Tk = exp(-sigma * len);
         float3 s = max(h.rgb, 0.0) * (sigma > 1e-6 ? (1.0 - Tk) / sigma : len);
@@ -405,13 +410,19 @@ float4 volume_lookup(float2 pix, float zq) {
     float wsum = 0.0;
     const float inv_zq = 1.0 / max(zq, 1e-3);
     const float tz = min(t - 0.5, (float)D - 0.5) * kVolInvMax.z;
-    float cd[4];
-    bool all_clear = m0 > 0 && b.x >= 0 && b.y >= 0 && b.x + 1 < W && b.y + 1 < H;
-    [unroll] for (int c = 0; c < 4; ++c) {
-        int2 q = clamp(b + int2(c & 1, c >> 1), int2(0, 0), int2(W - 1, H - 1));
-        cd[c] = coldepth.Load(int3(q, 0));
-        all_clear = all_clear && (cd[c] >= zq);
+    float4 cd;
+    const bool in_interior = b.x >= 0 && b.y >= 0 && b.x + 1 < W && b.y + 1 < H;
+    if (in_interior) {
+        const float4 gd = coldepth.GatherRed(s_clamp, (float2(b) + 1.0) * kVolInvMax.xy);
+        cd = float4(gd.w, gd.z, gd.x, gd.y);
+    } else {
+        cd = float4(
+            coldepth.Load(int3(clamp(b + int2(0, 0), int2(0, 0), int2(W - 1, H - 1)), 0)),
+            coldepth.Load(int3(clamp(b + int2(1, 0), int2(0, 0), int2(W - 1, H - 1)), 0)),
+            coldepth.Load(int3(clamp(b + int2(0, 1), int2(0, 0), int2(W - 1, H - 1)), 0)),
+            coldepth.Load(int3(clamp(b + int2(1, 1), int2(0, 0), int2(W - 1, H - 1)), 0)));
     }
+    const bool all_clear = m0 > 0 && in_interior && all(cd >= zq);
     if (all_clear) {
         return integ.SampleLevel(s_clamp, float3((g + 0.5) * kVolInvMax.xy, tz), 0);
     }
