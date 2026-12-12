@@ -198,6 +198,7 @@ def main():
     changes.append({'old':old,'new':new,'count':1,'purpose':'Opt-in derivative-based anisotropic texture sampling.'})
     old='\tthread_stats_block &threadstats = m_thread_stats[threadid];'
     new=old+'\n\tconst unsigned gdl_anisotropy=gdl::graphics::raster_work::active_anisotropy;'
+    new+='\n\tgdl_scanline_filter gdl_filter0, gdl_filter1;'
     if render.count(old)!=2:raise ValueError('Pinned raster thread context pattern changed')
     render=render.replace(old,new)
     changes.append({'old':old,'new':new,'count':2})
@@ -206,7 +207,7 @@ def main():
         new=(f'(gdl_anisotropy>1 ? gdl_fetch_anisotropic(*poly.tex{unit}, texmode{unit}, dither, x, '
              f'iters{unit}, itert{unit}, iterw{unit}, lod{unit}, m_bilinear_mask, '
              f'double(poly.ds{unit}dx), double(poly.ds{unit}dy), double(poly.dt{unit}dx), double(poly.dt{unit}dy), '
-             f'double(poly.dw{unit}dx), double(poly.dw{unit}dy), gdl_anisotropy) : '+old+')')
+             f'double(poly.dw{unit}dx), double(poly.dw{unit}dy), gdl_anisotropy, gdl_filter{unit}) : '+old+')')
         if render.count(old)!=1:raise ValueError('Pinned texture sampling call changed')
         render=render.replace(old,new)
         changes.append({'old':old,'new':new,'count':1,'purpose':'Keep original sampler at1x; use true texture footprint at2/4/8/16x.'})

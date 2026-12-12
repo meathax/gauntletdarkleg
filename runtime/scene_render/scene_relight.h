@@ -378,7 +378,8 @@ inline Values resolve(int mood, int realm, unsigned level_id, bool rt = false) {
     v.pool = rt ? lerp(tg.pool_rt[0], tg.pool_rt[1], day) : lerp(tg.pool[0], tg.pool[1], day);
     v.floor = lerp(tg.floor[0], tg.floor[1], day);
     v.rt_emit = lerp(tg.emit[0], tg.emit[1], d);
-    v.rt_reach = lerp(tg.reach[0], tg.reach[1], d);
+    // Confine overlapping lights in crypts without taking intensity from the source.
+    v.rt_reach = lerp(tg.reach[0], tg.reach[1], d) * (1.0f - 0.09f * d);
     v.rt_knee = lerp(tg.knee[0], tg.knee[1], d);
     if (la) { v.rt_emit *= la->emit; v.ev_max = la->ev_max; v.level_emit = la->emit; }
     v.darkness = d;
@@ -436,7 +437,13 @@ bool relight_solid() { return (blend_src == 4 && blend_dst == 0) || (blend_src =
 float3 relight_lm(float3 l) {
     if (!relight_scene()) return l;
     const float y = max(l.r, max(l.g, l.b));
-    return y > 1e-4 ? l * (relight_level(y) / y) : l;
+    if (y <= 1e-4) return l;
+    const float level = relight_level(y);
+    // Cool skylight in the gaps between baked pools. Preserve dyed light
+    // (lava, magical windows) and let bright pools keep their own hue.
+    const float neutral = min(l.r, min(l.g, l.b)) / y;
+    const float shade = relight_lc[2].w * neutral * (1.0 - smoothstep(0.12, 0.72, level));
+    return l * (level / y) * (1.0 + float3(-0.36, -0.13, 0.20) * shade);
 }
 // [art-light] Light-map read under the mood. The curve's p (up to 4) multiplies the relative gradients of the light map, so the
 // creases of plain bilinear filtering between 8-bit texels (a texel-sized staircase where a smooth ramp crosses a few codes)
@@ -536,10 +543,27 @@ void relight_final(inout float3 c, float a, VsOut i, float3 base, float3 n) {
     const float clear = ((flags & F_FOG) && (flags & F_FOG_ON)) ? 1.0 - saturate(fog_factor(1.0 / max(i.cur.w, 1e-6))) : 1.0;   // 1 - fog share
     float3 v = normalize(-i.vp.xyz);
     if (dot(n, v) < 0.0) n = -n;
+    // A world-locked moon key on architecture only. Use the broad surface
+    // normal so fine stone relief doesn't shimmer during camera movement.
+    // Keep the local lights additive over this colder, darker base.
+    if (rtclass == 1u && relight_lc[2].w > 0.0) {
+        const float3 moon = -0.54 * world_x.xyz + 0.72 * world_y.xyz + 0.435 * world_z.xyz;
+        const float facing = saturate(dot(relight_plain_normal(i, n), moon));
+        const float key = facing * facing;
+        const float y = dot(c, float3(0.2126, 0.7152, 0.0722));
+        const float peak = max(c.r, max(c.g, c.b));
+        const float chroma = (peak - min(c.r, min(c.g, c.b))) / max(peak, 0.001);
+        const float shade = (1.0 - smoothstep(0.36, 0.82, peak)) * (1.0 - smoothstep(0.65, 0.98, chroma));
+        const float3 silver = lerp(c, y.xxx, 0.40) * (float3(0.48, 0.62, 0.85) + key * float3(0.32, 0.39, 0.50));
+        const float strength = saturate(1.35 * relight_lc[2].w) * clear * saturate(a);
+        c = lerp(c, silver, strength * shade);
+    }
     if (relight1.w > 0.0 && rtclass == 2u) {
         // rim: the edge of an actor catches a little light of its own texture colour, so its outline reads on a dark floor
         const float rim = pow(saturate(1.0 - dot(n, v)), 3.0);
-        c += base * (rim * relight1.w * clear * a);
+        // Cool upper edge against warm floors, keeping the original rim on the feet.
+        const float sky = saturate(0.5 + 0.5 * dot(world_y.xyz, n)) * relight_lc[2].w;
+        c += base * (rim * relight1.w * clear * a) * (1.0 + float3(-0.10, 0.24, 0.78) * sky);
     }
     const int count = (int)relight2.y;
     if (count > 0 && rtclass != 0u) {
@@ -695,9 +719,9 @@ struct State {
         r0[0] = 1.0f; r0[1] = 1.0f; r0[2] = 0.0f; r0[3] = debug ? 1.0f : 0.0f;
         r1[0] = 1.0f; r1[1] = 1.0f; r1[2] = 1.0f; r1[3] = 0.0f;
         r2[0] = 1.0f; r2[1] = r2[2] = r2[3] = 0.0f;
-        if (lc) lc[0][3] = lc[1][3] = 0.0f;
+        if (lc) lc[0][3] = lc[1][3] = lc[2][3] = 0.0f;
         if (!on() || !gameplay) return;
-        if (lc) { lc[0][3] = world_hue; lc[1][3] = world_flat; }
+        if (lc) { lc[0][3] = world_hue; lc[1][3] = world_flat; lc[2][3] = v.darkness; }
         r2[0] = v.pre_scale;
         r0[0] = v.s; r0[1] = v.p; r0[2] = v.floor;
         r1[0] = v.unshaded; r1[1] = v.actor_ambient; r1[2] = v.actor_guard; r1[3] = v.actor_rim;
@@ -715,11 +739,14 @@ struct State {
             const float peak = std::max({l.color_intensity[0], l.color_intensity[1], l.color_intensity[2]});
             if (!(peak > 1e-4f)) continue;
             for (int k = 0; k < 3; ++k) { lp[m][k] = l.position_range[k]; lc[m][k] = l.color_intensity[k] / peak * l.color_intensity[3]; }
-            lp[m][3] = l.position_range[3] * reach;     // (lc[m][3] is not the light's: fill_frame's world shares, art-light2)
+            const float warmth = std::clamp((l.color_intensity[0] - l.color_intensity[2]) / peak, 0.0f, 1.0f);
+            lc[m][1] *= 1.0f - 0.06f * warmth;
+            lc[m][2] *= 1.0f - 0.18f * warmth;
+            lp[m][3] = l.position_range[3] * reach * (1.0f - 0.09f * lc[2][3]);
             ++m;
         }
         r2[1] = static_cast<float>(m);
-        r2[2] = forward_gain * gain_scale;   // [art-light] x the level's emitter factor (kLevelArt)
+        r2[2] = forward_gain * gain_scale * (1.0f + 0.30f * lc[2][3]);
         r2[3] = 1.1f;      // soft knee
     }
 
@@ -730,7 +757,7 @@ struct State {
     // only trims (a bright pool darkens the room a little, an unlit room opens a little), so dark stays visibly dark.
     template <class X> void exposure(X& x, bool rt, const Values* v = nullptr) const {
         (void)rt;
-        if (mood >= kEnhanced) { x.ev_min = -0.30f; x.ev_max = 0.20f; x.key = 0.095f; x.strength = 0.5f; x.toe = 0.22f; x.bloom = 0.85f; }
+        if (mood >= kEnhanced) { x.ev_min = -0.42f; x.ev_max = 0.20f; x.key = 0.090f; x.strength = 0.5f; x.toe = 0.18f; x.bloom = 0.66f; }
         if (mood > kArcade && v) {
             // [art-light] how far the eye opens follows the art direction: a daylight level may open by the mood's limit, a crypt
             // hardly at all (the whole-game pass found the moody exposure lifting dark levels above arcade: mount-b5 44 -> 76,

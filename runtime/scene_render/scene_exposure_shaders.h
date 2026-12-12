@@ -22,6 +22,7 @@ cbuffer ExposureCB : register(b0) {
                         // share of the glow withheld over light that is already bright (art-light2: painted halos)
     float4 xp_bloom;    // bloom strength (0 = none), threshold, half width of its knee, share of unsaturated light that glows
     float4 xp_misc;     // dither (8-bit steps), highlight headroom, manual bias (stops), weight of the picture's corners
+    float4 xp_cinema;   // x: enhanced gameplay strength, zero for arcade
 };
 cbuffer ExposureMode : register(b1) {
     uint xp_unused;
@@ -232,6 +233,30 @@ float xp_noise(float2 p) { return frac(52.9829189 * frac(dot(p, float2(0.0671105
 #ifndef XP_MODE
 #define XP_MODE 0
 #endif
+// Work in display-linear light before the DAC inverse. Use the same curve
+// for the resolved picture and both MSAA blend terms.
+float3 xp_finish(float3 x, float e, float2 pixel) {
+    float3 y = xp_tone(x, e);
+    if (xp_cinema.x > 0.0) {
+        const float peak = xp_max3(y);
+        const float2 uv = (pixel - xp_window.xy) / max(xp_window.zw - xp_window.xy, 1.0);
+        const float2 q = uv * 2.0 - 1.0;
+        const float edge = smoothstep(0.22, 1.82, dot(q, q));
+        const float shadows = 1.0 - smoothstep(0.035, 0.43, peak);
+        const float warm = saturate((y.r - y.b) / max(peak, 0.01));
+        // Preserve black, saturated magic and specular cores. Keep a little
+        // steel blue in the shade and amber around practical light sources.
+        const float neutral = min(y.r, min(y.g, y.b)) / max(peak, 0.01);
+        const float3 split = float3(-0.28, -0.08, 0.24) * (neutral * shadows)
+                           + float3(0.13, -0.045, -0.21) * (warm * (1.0 - shadows));
+        y *= 1.0 + xp_cinema.x * (split - (0.41 * edge + 0.20 * shadows) * (1.0 - smoothstep(0.40, 0.96, peak)));
+        // Smooth shoulder, scaled by peak channel to avoid hue changes.
+        const float m = xp_max3(y);
+        const float excess = max(m - 0.62, 0.0);
+        y *= 1.0 - xp_cinema.x * (excess * excess / ((1.65 + excess) * max(m, 0.001)));
+    }
+    return xp_encode(y);
+}
 float4 PSExposureTone(float4 pos : SV_Position) : SV_Target0 {
     const float3 c = xp_colour.Load(int3(pos.xy, 0)).rgb;
     const float e = xp_exposure();
@@ -247,11 +272,11 @@ float4 PSExposureTone(float4 pos : SV_Position) : SV_Target0 {
         glow *= 1.0 - xp_curve.w * smoothstep(0.12, 0.55, xp_max3(x) * e);
     }
 #if XP_MODE == 1
-    return float4(saturate(xp_encode(xp_tone(x, e)) / max(c, 0.5 / 255.0) * 0.5), 1.0);
+    return float4(saturate(xp_finish(x, e, pos.xy) / max(c, 0.5 / 255.0) * 0.5), 1.0);
 #elif XP_MODE == 2
-    return float4(max(xp_encode(xp_tone(x + glow, e)) - xp_encode(xp_tone(x, e)), 0.0), 0.0);
+    return float4(max(xp_finish(x + glow, e, pos.xy) - xp_finish(x, e, pos.xy), 0.0), 0.0);
 #else
-    float3 lit = xp_encode(xp_tone(x + glow, e));
+    float3 lit = xp_finish(x + glow, e, pos.xy);
     // the 8-bit steps of the source are stretched where the exposure lifts or deepens: a fixed, screen-locked triangular
     // dither of under one step hides the banding that would show in smooth fog and sky (none at exposure 1)
     lit += (xp_noise(pos.xy) + xp_noise(pos.xy + 17.31) - 1.0) * xp_misc.x * saturate((max(e, 1.0 / e) - 1.0) * 3.0) / 255.0;

@@ -1814,8 +1814,8 @@ struct SceneRenderer::Impl {
             std::copy_n(rows[0], 4, fc.world_x);
             std::copy_n(rows[1], 4, fc.world_y);
             std::copy_n(rows[2], 4, fc.world_z);
-        } else if ((opt.environment_lighting || water_on || water_level) && !opt.exact565) {
-            // environment lighting needs world "up" for its hemisphere (the shader reads world_y.xyz only)
+        } else if ((opt.environment_lighting || water_on || water_level || relight_.on()) && !opt.exact565) {
+            // The cool actor rim also needs world up when sky, water and environment lighting are disabled.
             float rows[3][4];
             rows_from(v.cam_matrix, rows);
             std::copy_n(rows[0], 4, fc.world_x);

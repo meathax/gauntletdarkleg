@@ -37,30 +37,45 @@ Color sample(const std::vector<uint8_t>&data,int w,int h,float x,float y){
     for(unsigned k=0;k<3;++k)out[k]=(a[k]+(b[k]-a[k])*fx)*(1-fy)+(c[k]+(d[k]-c[k])*fx)*fy;
     return out;
 }
-void fxaa(const std::vector<uint8_t>&in,std::vector<uint8_t>&out,int w,int h,bool high){
+void fxaa(const std::vector<uint8_t>&in,std::vector<uint8_t>&out,int w,int h,bool high,std::vector<float>& rows){
     out=in;
     const float threshold=high?1.f/16.f:1.f/8.f;
     const float minimum=high?4.f:8.f,span=high?12.f:8.f;
-    for(int y=0;y<h;++y)for(int x=0;x<w;++x){
-        const auto center=pixel(in,w,h,x,y);
-        const float lm=luma(center),ln=luma(pixel(in,w,h,x,y-1)),ls=luma(pixel(in,w,h,x,y+1));
-        const float le=luma(pixel(in,w,h,x+1,y)),lw=luma(pixel(in,w,h,x-1,y));
-        const float lo=std::min({lm,ln,ls,le,lw}),hi=std::max({lm,ln,ls,le,lw});
-        if(hi-lo<std::max(minimum,hi*threshold))continue;
-        const float nw=luma(pixel(in,w,h,x-1,y-1)),ne=luma(pixel(in,w,h,x+1,y-1));
-        const float sw=luma(pixel(in,w,h,x-1,y+1)),se=luma(pixel(in,w,h,x+1,y+1));
-        float dx=-((nw+ne)-(sw+se)),dy=(nw+sw)-(ne+se);
-        const float reduction=std::max((nw+ne+sw+se)*(.25f*.125f),255.f/128.f);
-        const float reciprocal=1.f/(std::min(std::abs(dx),std::abs(dy))+reduction);
-        dx=std::clamp(dx*reciprocal,-span,span);dy=std::clamp(dy*reciprocal,-span,span);
-        const auto a=sample(in,w,h,x-dx/6.f,y-dy/6.f),b=sample(in,w,h,x+dx/6.f,y+dy/6.f);
-        const auto c=sample(in,w,h,x-dx*.5f,y-dy*.5f),d=sample(in,w,h,x+dx*.5f,y+dy*.5f);
-        Color narrow{},wide{};
-        for(unsigned k=0;k<3;++k){narrow[k]=.5f*(a[k]+b[k]);wide[k]=.5f*narrow[k]+.25f*(c[k]+d[k]);}
-        const float luminance=luma(wide);
-        const auto &chosen=luminance<lo||luminance>hi?narrow:wide;
-        const size_t p=(size_t(y)*w+x)*4;
-        for(unsigned k=0;k<3;++k)out[p+k]=byte(chosen[k]);
+    // Keep the 3x3 neighborhood hot. Duplicate the edge texels to match pixel().
+    const int stride=w+2;
+    rows.resize(3*stride);
+    auto fill=[&](int y){
+        float* row=rows.data()+(y%3)*stride+1;
+        const auto* p=in.data()+size_t(y)*w*4;
+        for(int x=0;x<w;++x,p+=4)row[x]=luma({float(p[0]),float(p[1]),float(p[2])});
+        row[-1]=row[0];row[w]=row[w-1];
+        return row;
+    };
+    float* middle=fill(0);
+    float* north=middle;
+    for(int y=0;y<h;++y){
+        float* south=y+1<h?fill(y+1):middle;
+        for(int x=0;x<w;++x){
+            const float lm=middle[x],ln=north[x],ls=south[x];
+            const float le=middle[x+1],lw=middle[x-1];
+            const float lo=std::min({lm,ln,ls,le,lw}),hi=std::max({lm,ln,ls,le,lw});
+            if(hi-lo<std::max(minimum,hi*threshold))continue;
+            const float nw=north[x-1],ne=north[x+1];
+            const float sw=south[x-1],se=south[x+1];
+            float dx=-((nw+ne)-(sw+se)),dy=(nw+sw)-(ne+se);
+            const float reduction=std::max((nw+ne+sw+se)*(.25f*.125f),255.f/128.f);
+            const float reciprocal=1.f/(std::min(std::abs(dx),std::abs(dy))+reduction);
+            dx=std::clamp(dx*reciprocal,-span,span);dy=std::clamp(dy*reciprocal,-span,span);
+            const auto a=sample(in,w,h,x-dx/6.f,y-dy/6.f),b=sample(in,w,h,x+dx/6.f,y+dy/6.f);
+            const auto c=sample(in,w,h,x-dx*.5f,y-dy*.5f),d=sample(in,w,h,x+dx*.5f,y+dy*.5f);
+            Color narrow{},wide{};
+            for(unsigned k=0;k<3;++k){narrow[k]=.5f*(a[k]+b[k]);wide[k]=.5f*narrow[k]+.25f*(c[k]+d[k]);}
+            const float luminance=luma(wide);
+            const auto &chosen=luminance<lo||luminance>hi?narrow:wide;
+            const size_t p=(size_t(y)*w+x)*4;
+            for(unsigned k=0;k<3;++k)out[p+k]=byte(chosen[k]);
+        }
+        north=middle;middle=south;
     }
 }
 }
@@ -72,7 +87,7 @@ const void *PresentationEffects::process(const void *rgba,int w,int h,int pitch,
     image_.resize(bytes);pitch_=w*4;
     for(int y=0;y<h;++y)std::memcpy(image_.data()+size_t(y)*pitch_,static_cast<const uint8_t*>(rgba)+size_t(y)*pitch,pitch_);
     if(s.anti_aliasing!="off"){
-        fxaa(image_,scratch_,w,h,s.anti_aliasing=="fxaa_high");image_.swap(scratch_);
+        fxaa(image_,scratch_,w,h,s.anti_aliasing=="fxaa_high",luma_rows_);image_.swap(scratch_);
     }
     if(s.sharpness>0){
         scratch_=image_;
@@ -87,13 +102,18 @@ const void *PresentationEffects::process(const void *rgba,int w,int h,int pitch,
         }
         image_.swap(scratch_);
     }
-    if(s.gamma!=lut_gamma_){
-        for(unsigned i=0;i<256;++i)gamma_lut_[i]=byte(255.f*std::pow(float(i)/255.f,1.f/s.gamma));
+    if(s.gamma!=lut_gamma_||s.scanline_strength!=lut_scanline_){
+        for(unsigned i=0;i<256;++i){
+            gamma_lut_[i]=byte(255.f*std::pow(float(i)/255.f,1.f/s.gamma));
+            scanline_lut_[i]=byte(gamma_lut_[i]*(1.f-s.scanline_strength));
+        }
         lut_gamma_=s.gamma;
+        lut_scanline_=s.scanline_strength;
     }
     if(s.gamma!=1||s.scanline_strength>0)for(int y=0;y<h;++y){
-        const float gain=(y&1)?1.f-s.scanline_strength:1.f;
-        for(int x=0;x<w;++x){const size_t p=(size_t(y)*w+x)*4;for(unsigned k=0;k<3;++k)image_[p+k]=byte(gamma_lut_[image_[p+k]]*gain);}
+        if(!(y&1)&&s.gamma==1)continue;
+        const auto& lut=(y&1)?scanline_lut_:gamma_lut_;
+        for(int x=0;x<w;++x){const size_t p=(size_t(y)*w+x)*4;for(unsigned k=0;k<3;++k)image_[p+k]=lut[image_[p+k]];}
     }
     return image_.data();
 }

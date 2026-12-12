@@ -13,6 +13,9 @@
 #include <string>
 #include <thread>
 #include <vector>
+#if defined(__linux__)
+#include <sched.h>
+#endif
 
 namespace gdl::graphics::raster_work {
 namespace {
@@ -32,8 +35,20 @@ unsigned environment_number(const char *name, unsigned fallback, unsigned maximu
     return value;
 }
 
+unsigned available_cpus() {
+#if defined(__linux__)
+    // hardware_concurrency can report the host count inside a restricted
+    // launcher or cpuset. Spinning there can starve the simulation itself.
+    cpu_set_t allowed;
+    if (sched_getaffinity(0, sizeof allowed, &allowed) == 0) {
+        const int n = CPU_COUNT(&allowed);
+        if (n > 0) return unsigned(n);
+    }
+#endif
+    return std::thread::hardware_concurrency();
+}
 unsigned default_threads() {
-    const unsigned available = std::thread::hardware_concurrency();
+    const unsigned available = available_cpus();
     const unsigned automatic = std::max(1u, std::min(available ? available : 1u, 4u));
     const unsigned selected = environment_number("GDL_RASTER_THREADS", 0, max_threads);
     return selected ? selected : automatic;
@@ -62,7 +77,7 @@ class Executor {
 public:
     Executor() {
         // Spinning is only useful when the spinning threads have cores of their own.
-        spin_ = std::thread::hardware_concurrency() >= 6;
+        spin_ = available_cpus() >= 6;
         // GDL_RASTER_WORKER_SPIN: pause iterations a worker waits for the next flush before sleeping.
         worker_spin_ = environment_number("GDL_RASTER_WORKER_SPIN", worker_spin, 10000000);
         try {

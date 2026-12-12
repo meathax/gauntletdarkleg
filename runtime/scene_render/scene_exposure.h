@@ -102,6 +102,7 @@ struct ExposureTuning {
 
 struct ExposureConstants {      // HLSL ExposureCB
     float window[4] = {}, size[4] = {}, meter[4] = {}, range[4] = {}, adapt[4] = {}, curve[4] = {}, bloom[4] = {}, misc[4] = {};
+    float cinema[4] = {};
 };
 
 // The tables of the shaders (xp_table) from the 33 x 3 knots of the delivery's DAC table (FrameCB::gam, 0..255; a scene

@@ -18,8 +18,9 @@ public:
     int output_pitch() const {return pitch_;}
 private:
     std::vector<uint8_t> image_,scratch_;
-    std::array<uint8_t,256> gamma_lut_{};
-    float lut_gamma_=-1;
+    std::vector<float> luma_rows_;
+    std::array<uint8_t,256> gamma_lut_{},scanline_lut_{};
+    float lut_gamma_=-1,lut_scanline_=-1;
     int pitch_=0;
 };
 }

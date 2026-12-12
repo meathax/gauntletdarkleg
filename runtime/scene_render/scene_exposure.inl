@@ -120,6 +120,8 @@
         const ExposureTuning& t = exposure_tuning;
         const bool glow = bloom_on && mood.bloom > 0.0f && t.bloom > 0.0f;
         ExposureConstants k;
+        if (relight_.on() && relight::lit_as_play(st.game_state))
+            k.cinema[0] = 0.32f + 0.68f * relight_values.darkness;
         k.window[0] = static_cast<float>(window.left); k.window[1] = static_cast<float>(window.top);
         k.window[2] = static_cast<float>(window.right); k.window[3] = static_cast<float>(window.bottom);
         k.size[0] = static_cast<float>(opt.width); k.size[1] = static_cast<float>(opt.height); k.size[2] = 1.0f / opt.width; k.size[3] = 1.0f / opt.height;
