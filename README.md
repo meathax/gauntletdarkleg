@@ -1,3 +1,5 @@
+**[Visit the Gauntlet Dark Legacy game page](https://meathax.github.io/index.html)**
+
 # Gauntlet: Dark Legacy - Enhanced, Native PC Recompilation
 
 > [Visit my Patreon](https://www.patreon.com/cw/Meathax) for updates on my projects! Your support keeps these ports coming!
