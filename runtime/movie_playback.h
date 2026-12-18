@@ -33,6 +33,7 @@ struct MovieShown {
     int32_t frame=-1;       // texture index (= frame of textures.rom)
     int fade=255;           // blit transparency: 0 opaque .. 255 invisible
     uint32_t elapsed=0;     // MoviePlay.elapsed: changes every logic frame while MoviePlayFrame runs
+    uint32_t rate=0;        // MovieDef.rate, before enough reports arrive to measure the cadence
     uint64_t cycles=0;      // game time of the report (250 MHz cycles)
     bool text=false;        // the game prints text this frame (over the movie)
     // Rows (arcade screen, 0..384 from the top) of the text lines over the movie: left out of the Enhanced frame.
@@ -76,7 +77,7 @@ template<class Word> MovieShown read_movie_shown(Word word,uint64_t cycles) {
     s.reject=4;
     if(path.rfind("movies/",0)!=0||path.size()<8)return s;
     s.reject=0;
-    s.name=path.substr(7);s.frame=frame;s.fade=int(byte(blit+5));s.elapsed=elapsed;
+    s.name=path.substr(7);s.frame=frame;s.fade=int(byte(blit+5));s.elapsed=elapsed;s.rate=word(def+12);
     const int32_t tc=int32_t(word(kTextCount)),tl=int32_t(word(kTextLastCount));
     s.text_count=std::max(tc,tl);
     s.text=s.text_count>0;
@@ -109,7 +110,10 @@ template<class Word> MovieShown read_movie_shown(Word word,uint64_t cycles) {
             }
             if(tallest>0&&tallest<128)h=int(float(tallest)*yscale+0.5f);
         }else x1=x0+512;   // unknown font: the whole row
-        MovieShown::Box b{int16_t(std::max(0.0,x0-2)),int16_t(std::max(0,y-h-2)),int16_t(std::min(512.0,x1+2)),int16_t(std::min(384,y+h+2))};
+        // Clamped to the int16 range before the cast (guest x/y are raw 32-bit words): same boxes for every on-screen value.
+        const int64_t ya=int64_t(y)-h-2,yb=int64_t(y)+h+2;
+        MovieShown::Box b{int16_t(std::clamp(x0-2,0.0,32767.0)),int16_t(std::clamp<int64_t>(ya,0,32767)),
+                          int16_t(std::clamp(x1+2,-32768.0,512.0)),int16_t(std::clamp<int64_t>(yb,-32768,384))};
         if(b.x1<=b.x0||b.y1<=b.y0)continue;
         bool merged=false;   // overlapping boxes become one
         for(int q=0;q<s.boxes;++q){auto &o=s.box[q];
@@ -151,6 +155,7 @@ public:
     std::string capture_due();
 private:
     struct Decoded {std::string name;int32_t frame=-1;int width=0,height=0;std::shared_ptr<const std::vector<uint8_t>> rgba;};
+    const Decoded *decoded(const std::string &name,int32_t frame) const; // mutex held, never a future frame
     void worker();
     // decode: the frame is wanted decoded (also while the blit is still invisible, so it is ready when the fade starts);
     // otherwise drawn by this overlay (visible, and the scene renderer is not drawing the HD frames itself).
@@ -167,6 +172,9 @@ private:
     std::thread thread_;bool stop_=false;
     // UI thread only.
     std::unique_ptr<ImTextureData> texture_;std::string tex_name_;int32_t tex_frame_=-1;bool registered_=false;
+    // Replaced textures (frame size changed): still registered so the backend sees WantDestroy and frees its copy;
+    // unregistered and deleted in draw() once their Status is Destroyed.
+    std::vector<std::unique_ptr<ImTextureData>> retired_;
     std::string showing_;
     uint64_t draws_=0,behind_draws_=0;int32_t max_behind_=0; // playback lag: draws that showed an older frame than the game
     // Scene renderer requests (hd_frame): served, served an older frame, decoded on the spot (movie start), refused.

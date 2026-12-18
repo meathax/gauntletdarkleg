@@ -62,9 +62,6 @@ private:
     std::shared_ptr<const VideoFrame> latest_;
     struct BufferPool;
     std::shared_ptr<BufferPool> pool_;
-    // Pixel storage of a retired frame nobody references (producer thread only): reused by the next
-    // publish, so a frame per scanout does not allocate (and page-fault) a new buffer every time.
-    std::vector<uint32_t> spare_;
 public:
     FrameStore();
     ~FrameStore();

@@ -4,12 +4,13 @@
 #include "import/texture_cache.h"
 #include "import/movie_pack.h"
 #include "movie_playback.h"
-#include "game_rate.h"
 #include "ui/hero_overlay.h"
 #include "select3d/select3d_overlay.h"   // select3d hook
 #include "ui/import_screen.h"
 #include "ui/multiplayer_screen.h"
 #include "ui/party_toasts.h"
+#include "ui/companion_cue.h"
+#include "save_health.h"
 #include "colour_assist.h"
 #include "quality_detect.h"
 #include "ui/quality_toast.h"
@@ -20,6 +21,7 @@
 #include "ui/hall_of_heroes_screen.h"
 #include "ui/health_hint.h"
 #include "ui/split_hud.h"
+#include "ui/perf_overlay.h"
 #include "scene_render/camera_rig_signal.h"
 #include "ui/achievement_toasts.h"
 #include "ui_sounds.h"
@@ -30,13 +32,16 @@
 #include "audio_output.h"
 #include "audio_enhance.h"
 #include "pc_menu.h"
+#include "ui/companion_party.h"
 #include "ui/layout.h"
 #include "ui/loading_text.h"
 #include <unordered_map>
 #include "gamepad_bindings.h"
+#include "rally_input.h"
 #include "input_adapter.h"
 #include "video_output.h"
 #include "presentation_clock.h"
+#include "perf_hub.h"
 #include "presentation_effects.h"
 #include "multiplayer_service.h"
 #include "update_check.h"
@@ -84,6 +89,8 @@ void scene_source_set_title_camera(bool shown) GDL_OPTIONAL_STAGE;   // [title c
 #include <cstring>
 #include <chrono>
 #include <ctime>
+#include <optional>
+#include <tuple>
 #include <utility>
 #include <algorithm>
 #include <limits>
@@ -197,8 +204,13 @@ struct Platform::Impl {
         }
     }
     std::array<SDL_JoystickID,4> assigned{};
+    std::array<std::string,4> unplugged{};
     std::array<PadState,4> input{},raw_input{};
-    std::array<std::array<SDL_Scancode,10>,4> keys{};
+    struct ActionBinding {
+        SDL_Scancode key=SDL_SCANCODE_UNKNOWN;
+        SDL_GamepadButton button=SDL_GAMEPAD_BUTTON_INVALID;
+    };
+    std::array<std::array<ActionBinding,10>,4> keys{};
     bool focused=true,release_latch=false,nav_release_latch=false,quit=false,display_state_dirty=false;
     struct NavRelease {SDL_JoystickID device;int button=-1,axis=-1,direction=1;};
     std::vector<NavRelease> nav_releases;
@@ -220,7 +232,20 @@ struct Platform::Impl {
     // performance overlay etc.), so while it stays hidden ImGui is told to leave
     // the cursor alone; with the pointer in use ImGui manages it as usual.
     bool cursor_hidden=false;
-    // [stock view] F9 swaps the session between the player's settings and the stock arcade picture, and back.
+    // F8: what every pass and thread costs, as bars (ui/perf_overlay.h, docs/perf_overlay.md). Not saved.
+    perf_overlay::Overlay diagnostics;
+    perf_overlay::Session diagnostic_session() const {
+        perf_overlay::Session s;
+        s.game_speed=game_speed;
+        s.scene_renderer=presenter&&!stock_view&&(settings.scene_source||split_mode.load());
+        s.upscaler=stock_view?std::string("off"):settings.aa_mode;s.vsync=settings.vsync;
+        s.frame_cap=settings.render_cap;s.frame_generation=frame_generation_in_use(settings);
+#ifdef _WIN32
+        if(gpu::scene_source_frame_stats){double ms=0;gpu::scene_source_frame_stats(&ms,&s.vram_used,&s.vram_budget);}
+#endif
+        return s;
+    }
+    // [stock view] F10 swaps the session between the player's settings and the stock arcade picture, and back.
     // Stock: the arcade's own Voodoo renderer (scene renderer off) shown on its native 512x384 grid (the post stage
     // point-samples it when the renderer started above 1x, GDL_NATIVE_GRID), 4:3, game at the arcade 30 frames, no
     // interpolation / frame generation / anti-aliasing / upscaler / CRT / HDR / picture adjustments / HD packs or
@@ -367,12 +392,22 @@ struct Platform::Impl {
     PcSettings stock_mine;
     static inline bool native_grid_view=false;   // read by apply_presentation_stages
     // Split-screen co-op (runtime/splitscreen.h, Platform::set_split_mode): the panes are drawn by the scene renderer, so
-    // it stays on whatever the settings say (not saved) and F9's stock view is unavailable.
+    // it stays on whatever the settings say (not saved) and F10's stock view is unavailable.
     static inline std::atomic<bool> split_off_request{false};   // Platform::request_split_off, applied in draw_ui
     static inline std::atomic<bool> split_mode{[]{const char *e=std::getenv("GDL_SPLITSCREEN");return e&&*e&&*e!='0';}()};
-    static PcSettings stock_visuals(const PcSettings &mine) { PcSettings s=mine;apply_arcade_original(s);s.fast_loading=false;return s; }
+    static PcSettings stock_visuals(const PcSettings &mine) {
+        PcSettings s=mine;
+        apply_arcade_original(s);
+        // F10 only previews the picture. The saved arcade preset also changes audio.
+        s.audio_kill_sound=mine.audio_kill_sound;
+        s.fast_loading=false;
+        return s;
+    }
     void toggle_stock_view() {
         const bool on=!stock_view;
+        // A quality detection in flight would finish by saving the stock picture as the player's settings (it builds
+        // its result on `settings`): stop it, as opening the options does (nothing saved; it runs again next start).
+        if(on&&autodetect_requested)stop_autodetect("the stock arcade view was switched on");
         const PcSettings target=on?stock_visuals(settings):stock_mine;
         if(on)stock_mine=settings;
         native_grid_view=on;
@@ -409,8 +444,11 @@ struct Platform::Impl {
     // the player's own controls and options go with them (cfg_route) until nobody is in the game.
     std::atomic<uint32_t> select_players{0};
     std::array<uint8_t,4> cfg_route{{0,1,2,3}};     // slot -> the player of the options whose controls it uses
+    uint64_t controller_revision=1;
     std::array<std::array<bool,2>,4> shoulder_held{};
     std::array<bool,4> buy_held{};   // Buy health binding (action 9) held last poll: a buy is its rising edge
+    RallyBindings rally_bindings;
+    std::array<RallyInput,4> rally{};
     struct SlotMove { int from=-1,to=-1; uint64_t since=0; } slot_move;
     uint32_t slot_move_seen=0;
     bool automatic_slot(unsigned p) const {
@@ -431,10 +469,12 @@ struct Platform::Impl {
     int slot_move_target(int p,int dir) {
         const uint32_t packed=select_players.load(std::memory_order_relaxed);
         if(!slot_moves_allowed()||((packed>>(4*p))&15u)!=4u||!automatic_slot(unsigned(p)))return -1;
+        if(ai_seats.load(std::memory_order_relaxed)&(1u<<p))return -1;
         if(auto *d=device(assigned[size_t(p)]);!d||!d->pad)return -1;
         for(int k=1;k<4;++k) {
             const int t=(p+dir*k+8)&3;
-            if(((packed>>(4*t))&15u)==0u&&!((packed>>(16+t))&1u)&&!((packed>>(20+t))&1u)&&automatic_slot(unsigned(t)))return t;
+            if(((packed>>(4*t))&15u)==0u&&!((packed>>(16+t))&1u)&&!((packed>>(20+t))&1u)&&
+               !(ai_seats.load(std::memory_order_relaxed)&(1u<<t))&&automatic_slot(unsigned(t)))return t;
         }
         return -1;
     }
@@ -458,8 +498,10 @@ struct Platform::Impl {
             if(r.ok) {
                 const size_t a=size_t(r.from),b=size_t(r.to);
                 std::swap(assigned[a],assigned[b]);std::swap(cfg_route[a],cfg_route[b]);
+                ++controller_revision;
                 std::swap(south_latch[a],south_latch[b]);std::swap(shoulder_held[a],shoulder_held[b]);
                 std::swap(buy_held[a],buy_held[b]);
+                std::swap(rally[a],rally[b]);
                 ui_sounds.play(UiSound(int(UiSound::Join1)+r.to),settings.volume);
                 const Device *d=device(assigned[b]);
                 std::cout<<"Player slot: "<<(d?d->name:std::string("the controller"))<<" now plays player "<<r.to+1<<" (was player "<<r.from+1<<")"<<std::endl;
@@ -484,9 +526,6 @@ struct Platform::Impl {
                 if(to>=0&&profile_play::request_move(p,to))slot_move={p,to,now};
             }
         }
-        if(slot_move.from>=0)for(int p:{slot_move.from,slot_move.to}) {
-            auto &s=raw_input[size_t(p)];const bool connected=s.connected;s={};s.connected=connected;
-        }
     }
     FrontEndAction front_action=FrontEndAction::None;
     // ---- Couch join and front-end transitions (docs/pc_front_end.md "Couch join"; agent frontend_join).
@@ -496,39 +535,14 @@ struct Platform::Impl {
     std::chrono::steady_clock::time_point menu_opened_at{};
     bool sound_hooked=false;
     void refresh_join_context() {
+        if(front.active()){
+            const CompanionParty party{companion_humans()};
+            front.set_companion_count(party.count(settings),party.capacity());
+        }
         if(!sound_hooked){sound_hooked=true;front.set_sound_hook([this](UiSound sound){ui_sounds.play(sound,settings.volume);});}
-        JoinContext context;
-        // The title has no couch join any more (docs/save_game.md): players 2-4 join in the game, where they name themselves.
-        context.enabled=false;
-        const std::string this_session=":session:"+session+":";
-        for(unsigned p=0;p<4;++p) {
-            const auto &v=settings.gamepad_devices[p];
-            // As assign_devices: another session's session-only key counts as Automatic.
-            context.devices.preference[p]=v.find(":session:")!=std::string::npos&&v.find(this_session)==std::string::npos?std::string("auto"):v;
-            context.devices.assigned[p]=assigned[p];
-            context.start_keys[p]=int(keys[p][7]); // action 7 = Start (input_state.h)
-        }
-        for(const auto &d:devices) {
-            JoinPadInfo info;info.id=d.id;info.key=d.key;info.name=d.name;
-            // The title shows the full name when it fits, else a short friendly one by controller type.
-            const std::string session_tag=" (session only)";
-            if(info.name.size()>session_tag.size()&&info.name.compare(info.name.size()-session_tag.size(),session_tag.size(),session_tag)==0)
-                info.name.resize(info.name.size()-session_tag.size());
-            switch(SDL_GetGamepadType(d.pad)) {
-            case SDL_GAMEPAD_TYPE_PS3:info.style=1;info.short_name="DualShock 3";break;
-            case SDL_GAMEPAD_TYPE_PS4:info.style=1;info.short_name="DualShock 4";break;
-            case SDL_GAMEPAD_TYPE_PS5:info.style=1;info.short_name="DualSense";break;
-            case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_PRO:info.style=2;info.short_name="Switch Pro";break;
-            case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_LEFT:case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_RIGHT:
-            case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_PAIR:info.style=2;info.short_name="Joy-Con";break;
-            case SDL_GAMEPAD_TYPE_XBOX360:info.style=0;info.short_name="Xbox 360 controller";break;
-            case SDL_GAMEPAD_TYPE_XBOXONE:info.style=0;info.short_name="Xbox controller";break;
-            default:info.style=3;info.short_name="Controller";break;
-            }
-            if(prompt_style_override()>=0)info.style=prompt_style_override();
-            context.pads.push_back(std::move(info));
-        }
-        front.set_join_context(std::move(context));
+        // Only the gallery installs its own title join slots. Clear those each pump.
+        // In normal play players 2-4 join in game, so no title roster is needed.
+        front.set_join_context({});
     }
     // A title claim: an automatic controller moves to the slot it claimed for this session
     // (the players screen's "next free slot"; explicit selections never move).
@@ -567,6 +581,9 @@ struct Platform::Impl {
     bool multiplayer_was_launched=false;
     // In-game party pop-ups (runtime/ui/party_toasts.h): joins, drop-ins, departures, host changes.
     std::vector<party_toasts::Toast> multiplayer_toasts;
+    CompanionCue companion_cue;
+    std::atomic<bool> companions_leaving_note{false};   // simulation thread: a party is starting from a game with AI companions
+    std::atomic<std::uint8_t> ai_seats{0};   // seats this PC's AI team-mates play (Platform::set_ai_seats)
     // Options opened over the lobby (F1 / L3+R3): the lobby waits here and comes back when the menu closes.
     std::shared_ptr<HostScreen> parked_lobby;
     // Local guests (docs/multiplayer.md): this PC's controller 2..4 pressing Start in a party asks the host for a seat.
@@ -584,9 +601,28 @@ struct Platform::Impl {
         party_toasts::push(multiplayer_toasts,std::move(toast),now);
     }
 
+    bool save_warning=false;
+    Uint64 next_save_warning=0;
     void update_multiplayer_toasts() {
         const auto now=SDL_GetTicks();
         party_toasts::expire(multiplayer_toasts,now);
+        const bool failed=save_health::failed.load()!=0;
+        if(failed!=save_warning||(failed&&now>=next_save_warning)){
+            party_toasts::Toast t;
+            t.kind=failed?party_toasts::Kind::SaveFailed:party_toasts::Kind::SaveRestored;
+            auto end=std::remove_if(multiplayer_toasts.begin(),multiplayer_toasts.end(),[](const auto& item){
+                return item.kind==party_toasts::Kind::SaveFailed||item.kind==party_toasts::Kind::SaveRestored;
+            });
+            multiplayer_toasts.erase(end,multiplayer_toasts.end());
+            t.text=failed?"Save failed - check disk space and folder permissions":"Saving restored";
+            party_toasts::push(multiplayer_toasts,std::move(t),now);
+            save_warning=failed;next_save_warning=now+15000;
+        }
+        if(companions_leaving_note.exchange(false)) {
+            party_toasts::Toast t;t.kind=party_toasts::Kind::Info;
+            t.text="AI companions leave the game - they play offline only";
+            party_toasts::push(multiplayer_toasts,std::move(t),now);
+        }
         if(!multiplayer)return;
         using N=net::MultiplayerNotification::Kind;
         for(auto& note:multiplayer->take_notifications()) {
@@ -620,7 +656,7 @@ struct Platform::Impl {
     // What the Buy health binding (action 9) of player p's controls is: the bound controller button when p plays on a
     // controller, else the bound key (empty when nothing is bound).
     std::string hint_binding(int p,health_hint::Device device) {
-        const size_t c=multiplayer&&multiplayer->active()?0u:cfg_route[size_t(p)];
+        const size_t c=cfg_route[size_t(p)];
         const bool pad=device==health_hint::Device::Xbox||device==health_hint::Device::PlayStation||device==health_hint::Device::Nintendo;
         return pad?settings.gamepad_bindings[c][9]:settings.keys[c][9];
     }
@@ -640,19 +676,22 @@ struct Platform::Impl {
     void draw_health_hint(const ImGuiViewport *vp,const std::array<ImVec2,4> *anchors=nullptr,unsigned anchor_mask=0) {
         std::array<health_hint::Seat,4> seats{};
         const unsigned level=level_players.load(std::memory_order_relaxed),cards=card_players.load(std::memory_order_relaxed);
-        const bool online=multiplayer&&multiplayer->active();
+        const unsigned ai=ai_seats.load(std::memory_order_relaxed);
         for(int p=0;p<4;++p) {
             auto &s=seats[size_t(p)];
-            // Online only this PC's own seat gets a hint (the others buy on their own PCs).
-            s.in_level=((level>>p)&1u)&&(!online||controller_of_seat(unsigned(p))>=0);
+            // Each local human uses their own controls, including guest seats
+            // assigned to a different player number by the host.
+            const int ctl=controller_of_seat(unsigned(p));
+            if(ctl<0||(ai&(1u<<p)))continue;
+            s.in_level=((level>>p)&1u)!=0;
             s.health=player_health[size_t(p)].load(std::memory_order_relaxed);
             s.gold=player_gold[size_t(p)].load(std::memory_order_relaxed);
-            s.device=hint_device(online?std::max(0,controller_of_seat(unsigned(p))):p);   // online: the controller playing that seat
+            s.device=hint_device(ctl);
             s.card=((cards>>p)&1u)!=0;
-            s.binding=hint_binding(online?std::max(0,controller_of_seat(unsigned(p))):p,s.device);
+            s.binding=hint_binding(ctl,s.device);
             if(s.binding.empty()&&s.device!=health_hint::Device::None&&s.device!=health_hint::Device::KeyboardP1&&s.device!=health_hint::Device::KeyboardP2) {
                 // a controller with no Buy health button: the player's key, if one is bound
-                const size_t c=online?0u:cfg_route[size_t(p)];
+                const size_t c=cfg_route[size_t(ctl)];
                 if(!settings.keys[c][9].empty()){s.binding=settings.keys[c][9];s.device=c==0?health_hint::Device::KeyboardP1:health_hint::Device::KeyboardP2;}
             }
             if(s.device==health_hint::Device::None&&!s.binding.empty())s.device=health_hint::Device::KeyboardP1;   // players 3/4 on keys
@@ -661,7 +700,8 @@ struct Platform::Impl {
         if(const uint32_t serial=refusal_serial.load(std::memory_order_acquire);serial!=refusal_seen) {
             refusal_seen=serial;
             const int who=refusal_player.load(std::memory_order_relaxed);
-            health_hint::refused(online?(who==int(multiplayer->local_player())?who:-1):who,refusal_price.load(std::memory_order_relaxed),refusal_gold.load(std::memory_order_relaxed),SDL_GetTicks());
+            if(who>=0&&who<4&&seats[size_t(who)].in_level)
+                health_hint::refused(who,refusal_price.load(std::memory_order_relaxed),refusal_gold.load(std::memory_order_relaxed),SDL_GetTicks());
         }
         health_hint::draw(ImGui::GetForegroundDrawList(),vp->WorkPos,vp->WorkSize,settings.ui_scale,settings.aspect_mode=="original"||settings.widescreen,
                           health_hint::mode_of(settings.health_hint.c_str()),health_price.load(std::memory_order_relaxed),seats,SDL_GetTicks(),anchors,anchor_mask);
@@ -698,8 +738,10 @@ struct Platform::Impl {
     std::mutex audio_device_mutex;std::string desired_audio_device;
     std::atomic<unsigned> audio_device_generation{0};unsigned opened_audio_generation=0;
     void host_action(const std::string &action) {
-        if(action=="achievements") {open_achievements();return;}
         if(action=="players") {
+            // The join screen applies and saves the player's settings (menu->set_player_devices): leave the stock
+            // arcade view first, as opening the options does, or stock_view stays set over the player's settings.
+            if(stock_view)toggle_stock_view();
             auto pads=[this]{
                 std::vector<PlayersScreenPad> result;
                 for(const auto &d:devices) {
@@ -742,8 +784,10 @@ struct Platform::Impl {
                 std::cout<<"Rumble test: player "<<player+1<<" at "<<std::lround(strength*100.0f)<<"% on "<<d->name<<std::endl;
             }else throw std::runtime_error("No controller is assigned to this player.");
         }else if(action=="stock_view") {
-            // F9 from a virtual-pad script ("MS host stock_view 0"), so headless runs can test the stock arcade view.
+            // F10 from a virtual-pad script ("MS host stock_view 0"), so headless runs can test the stock arcade view.
             if(!settings_only&&!party_view)toggle_stock_view();
+        }else if(action=="perf_overlay") {
+            if(!settings_only)diagnostics.toggle();   // F8 from a virtual-pad script ("MS host perf_overlay 0")
         }else throw std::runtime_error("unknown action "+action);
     }
     uint64_t operator_pulse_until=0; // SDL ticks: the operator test switch is held until then
@@ -792,8 +836,8 @@ struct Platform::Impl {
         }
     }
     int player_of(SDL_JoystickID id) const {
-        for(unsigned p=0;p<4;++p)if(assigned[p]==id)return int(p);
-        return 0;
+        for(unsigned p=0;p<4;++p)if(id&&assigned[p]==id)return int(p);
+        return -1;
     }
     // Start pauses for a player in the game. A player who is not joins instead (docs/save_game.md): that press goes
     // to the game, where the host asks for the player's name first.
@@ -803,17 +847,35 @@ struct Platform::Impl {
         if(!(multiplayer&&multiplayer->active()))return controller;
         return controller<=0?int(multiplayer->local_player()):multiplayer->controller_seat(unsigned(controller));
     }
+    // Use the same seat ownership for the title, pause, co-op and options
+    // menus, including when a friend has taken over a configured AI hero.
+    // Offline play only: a party has no AI companions and its menus do not offer them.
+    unsigned companion_humans() const {
+        if(front.screen()==FrontEndScreen::Title)return 1u;
+        const unsigned ai=ai_seats.load(std::memory_order_relaxed);
+        const auto status=game_status.load(std::memory_order_relaxed);
+        // START also takes a credit during a continue. That player's seat
+        // remains occupied until the arcade actually clears the joined bit.
+        const unsigned playing=(status&Platform::StatusValid)&&(status&Platform::StatusGameRunning)
+            ?(select_players.load(std::memory_order_relaxed)>>16)&0xFu:0u;
+        const unsigned humans=playing&~ai;
+        if(front.screen()==FrontEndScreen::Pause)return humans|(1u<<front.player());
+        return humans?humans:1u;
+    }
     // The local controller that plays a seat online (-1: another PC's); offline the seat itself.
     int controller_of_seat(unsigned seat) const {
+        if(seat>=4)return -1;
         if(!(multiplayer&&multiplayer->active()))return int(seat);
         for(int c=0;c<4;++c)if(online_seat(c)==int(seat))return c;
         return -1;
     }
     bool start_pauses(int player) const {
+        if(player<0||player>=4)return false;
         const uint32_t status=game_status.load(std::memory_order_relaxed);
         if(!(status&Platform::StatusValid)||!(status&Platform::StatusGameRunning))return true;
         const int p=online_seat(player);   // online: the seat this controller plays
         if(p<0)return false;
+        if(ai_seats.load(std::memory_order_relaxed)&(1u<<(p&3)))return false;
         return ((status>>(4+(p&3)))&1u)!=0;
     }
     void open_pause(int player) {
@@ -840,6 +902,9 @@ struct Platform::Impl {
             if(multiplayer&&front.guest_controller()>0){std::cout<<"Front end: controller "<<front.guest_controller()+1<<" drops out of the party"<<std::endl;multiplayer->drop_guest_seat(unsigned(front.guest_controller()));}
             break;
         case FrontEndAction::CoopOptions:std::cout<<"Front end: local co-op options"<<std::endl;open_menu(true);break;
+        case FrontEndAction::Companions:   // offline play only: a party never opens the companion page
+            if(!(multiplayer&&(multiplayer->active()||multiplayer->launched()||multiplayer->synchronizing())))open_menu(false,companion_humans());
+            break;
         case FrontEndAction::Multiplayer:
             // From the title the controller that chose it plays this PC's seat (only pad slot 0 is sent to a party).
             if(front.screen()!=FrontEndScreen::Pause&&!(multiplayer&&multiplayer->active()))if(const uint32_t pad=front.chooser_pad())swap_assignment(assigned,0,pad);
@@ -857,6 +922,7 @@ struct Platform::Impl {
         case FrontEndAction::Exit:std::cout<<"Front end: exit"<<std::endl;quit=true;break;
         case FrontEndAction::StartGame:take_title_claims();front_action=action;break;
         case FrontEndAction::Continue:case FrontEndAction::ContinueSplit:case FrontEndAction::NewGame:case FrontEndAction::LoadGame:
+        case FrontEndAction::NewSplit:case FrontEndAction::LoadSplit:
             // The controller that chose it plays player 1 (an automatic one moves there for this session).
             if(const uint32_t pad=front.chooser_pad())swap_assignment(assigned,0,pad);
             front_action=action;break;
@@ -985,6 +1051,7 @@ struct Platform::Impl {
     uint64_t overlay_texture_id=1;
     bool overlay_shown=false;
     std::chrono::steady_clock::time_point ui_tick_time{},created=std::chrono::steady_clock::now();
+    uint64_t ui_tick_source=~0ull;   // source_sequence of the game picture the last UI tick drew over (presenter_tick)
     struct Capture{std::string path;double seconds;};
     std::vector<Capture> captures;
     double report_at=[]{const char *v=std::getenv("GDL_PRESENT_REPORT_AT");return v?std::strtod(v,nullptr):0.0;}();
@@ -1017,8 +1084,9 @@ struct Platform::Impl {
     std::atomic<float> theme_cap{1};
     // Playlist: the UI thread loads the next track into theme_next and sets theme_next_ready; the audio thread swaps
     // it in at the end of the current track (theme_swapped tells the UI thread to free the old one and load the next).
+    struct LoadedThemeTrack { std::vector<int16_t> pcm; float cap=1.0f; };
     std::function<std::vector<int16_t>(size_t)> theme_loader;size_t theme_tracks=0,theme_track=0;
-    std::future<std::vector<int16_t>> theme_loading;
+    std::future<LoadedThemeTrack> theme_loading;
     std::vector<int16_t> theme_next;float theme_next_cap=1;
     std::atomic<bool> theme_next_ready{false},theme_swapped{false};
     static float prepare_theme(std::vector<int16_t> &pcm,unsigned rate) {
@@ -1037,16 +1105,22 @@ struct Platform::Impl {
         if(theme_next_ready.load(std::memory_order_acquire))return;
         if(!theme_loading.valid()&&theme_next.empty()) {
             theme_track=(theme_track+1)%theme_tracks;
-            theme_loading=std::async(std::launch::async,[load=theme_loader,i=theme_track]{
-                try{return load(i);}catch(const std::exception &e){std::cerr<<"Menu music track "<<i<<" unavailable: "<<e.what()<<'\n';return std::vector<int16_t>{};}
+            const unsigned rate=theme_rate;
+            theme_loading=std::async(std::launch::async,[load=theme_loader,i=theme_track,rate]{
+                LoadedThemeTrack out;
+                try{
+                    out.pcm=load(i);
+                    if(out.pcm.size()>=4)out.cap=prepare_theme(out.pcm,rate);
+                }catch(const std::exception &e){std::cerr<<"Menu music track "<<i<<" unavailable: "<<e.what()<<'\n';out.pcm.clear();}
+                return out;
             });
             return;
         }
         if(theme_loading.valid()&&theme_loading.wait_for(std::chrono::seconds(0))==std::future_status::ready) {
-            auto pcm=theme_loading.get();
-            if(pcm.size()<4)return;   // unreadable: the next call moves on to the track after it
-            theme_next_cap=prepare_theme(pcm,theme_rate);
-            theme_next=std::move(pcm);
+            auto loaded=theme_loading.get();
+            if(loaded.pcm.size()<4)return;   // unreadable: the next call moves on to the track after it
+            theme_next_cap=loaded.cap;
+            theme_next=std::move(loaded.pcm);
             theme_next_ready.store(true,std::memory_order_release);
         }
     }
@@ -1121,23 +1195,17 @@ struct Platform::Impl {
             {
                 std::lock_guard lock(audio_device_mutex);
                 theme_audio_generation=audio_device_generation.load();
-                if(!desired_audio_device.empty()) {
-                    int count=0;
-                    if(SDL_AudioDeviceID *ids=SDL_GetAudioPlaybackDevices(&count)) {
-                        for(int i=0;i<count;++i)if(const char *name=SDL_GetAudioDeviceName(ids[i]))if(desired_audio_device==name)chosen=ids[i];
-                        SDL_free(ids);
-                    }
-                }
+                chosen=find_audio_device_locked(desired_audio_device);
             }
             SDL_AudioSpec spec{};spec.format=SDL_AUDIO_S16;spec.channels=2;spec.freq=int(theme_rate);
             // The title theme is one source of the master bus (audio_master_bus.h): the bus sums every sound and limits the sum.
             auto &bus=gdl::MasterBus::get();
-            SDL_AudioDeviceID dev=bus.device();   // the game's audio opened it (and picks it again on a device change)
-            if(!dev)dev=bus.open(chosen);
+            SDL_AudioDeviceID dev=bus.open(chosen);   // the title can be the only active output during a switch
             if(!dev&&chosen!=SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK)dev=bus.open(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK);
             SDL_AudioSpec dst{};
             if(dev&&bus.mix_spec(dst))theme_audio=SDL_CreateAudioStream(&spec,&dst);
-            if(!theme_audio){std::cerr<<"Title theme: no audio stream ("<<SDL_GetError()<<")\n";theme.clear();return;}
+            // theme_loaded off too: with it left on, every pump re-tried the device open and printed this line again.
+            if(!theme_audio){std::cerr<<"Title theme: no audio stream ("<<SDL_GetError()<<")\n";theme.clear();theme_loaded.store(false,std::memory_order_release);return;}
             SDL_SetAudioStreamGetCallback(theme_audio,&Impl::theme_pull,this);
             bus.add(theme_audio,false,false);   // not paused with the game; inactive until the theme starts
             theme_applied=-1;
@@ -1202,8 +1270,33 @@ struct Platform::Impl {
     PlatformAudioDiagnostics audio_stats;
     // Smooth dynamic rate control & cushion state (audio feeder thread only).
     double cushion_ms=110.0;float audio_trim=1.0f,applied_ratio=-1.0f;
-    bool was_dry=false,audio_legacy=false,audio_mode_checked=false;
-    std::vector<float> audio_ramp_buf;
+    bool was_dry=false,audio_legacy=false,audio_plain=false,audio_mode_checked=false;
+    // Slow-game follow mode (feed_audio): the PCM production rate over windows of at least 0.5 s of steady feeding.
+    std::chrono::steady_clock::time_point audio_last_feed{};
+    double audio_window_frames=0,audio_window_s=0,audio_production=1.0;
+    int audio_slow_windows=0,audio_fast_windows=0;bool audio_follow=false;
+    std::vector<float> audio_ramp_buf,audio_silence_buf;
+    // Scratch buffers for DCS stem conversion on the simulation thread.
+    std::vector<float> dcs_music_buf,dcs_voice_buf;
+    // Cached playback device list (guarded by audio_device_mutex, refreshed on SDL_EVENT_AUDIO_DEVICE_ADDED/REMOVED).
+    struct CachedAudioDevice { SDL_AudioDeviceID id=0; std::string name; };
+    std::vector<CachedAudioDevice> cached_audio_devices;
+    bool audio_devices_dirty=true;
+    SDL_AudioDeviceID find_audio_device_locked(const std::string &wanted) {
+        if(wanted.empty())return SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK;
+        if(audio_devices_dirty) {
+            cached_audio_devices.clear();
+            int count=0;
+            if(SDL_AudioDeviceID *ids=SDL_GetAudioPlaybackDevices(&count)) {
+                cached_audio_devices.reserve(size_t(count));
+                for(int i=0;i<count;++i)if(const char *name=SDL_GetAudioDeviceName(ids[i]))cached_audio_devices.push_back({ids[i],name});
+                SDL_free(ids);
+            }
+            audio_devices_dirty=false;
+        }
+        for(const auto &d:cached_audio_devices)if(d.name==wanted)return d.id;
+        return SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK;
+    }
     // GDL_AUDIO_TRACE=FILE: one line per queued block (wall ms, queue ms before
     // the block, frames, game ms). Diagnostic; opened on first use.
     FILE *audio_trace=nullptr;bool audio_trace_checked=false;
@@ -1262,6 +1355,7 @@ struct Platform::Impl {
         return nullptr;
     }
     void assign_devices() {
+        ++controller_revision; // includes a changed device list even if all four slots stayed put
         const auto previous=assigned;
         assigned.fill(0);
         std::set<SDL_JoystickID> taken;
@@ -1284,8 +1378,14 @@ struct Platform::Impl {
         for(unsigned p=0;p<4;++p)if(preference_of(p)=="auto"&&device(previous[p])&&!taken.count(previous[p])) {
             assigned[p]=previous[p];taken.insert(previous[p]);
         }
-        for(unsigned p=0;p<4;++p)if(preference_of(p)=="auto"&&!assigned[p]) {
-            for(auto &d:devices)if(!taken.count(d.id)){assigned[p]=d.id;taken.insert(d.id);break;}
+        fill_auto_pads(devices,unplugged,assigned,taken,preference_of);
+        for(unsigned p=0;p<4;++p)if(assigned[p]&&!unplugged[p].empty()){
+            if(const auto* pad=device(assigned[p]);pad&&pad->key==unplugged[p]){
+                party_toasts::Toast t;t.kind=party_toasts::Kind::PadRestored;
+                t.text="Player "+std::to_string(p+1)+" controller reconnected";
+                party_toasts::push(multiplayer_toasts,std::move(t),SDL_GetTicks());
+            }
+            unplugged[p].clear();
         }
     }
     void add(SDL_JoystickID id) {
@@ -1320,20 +1420,29 @@ struct Platform::Impl {
     }
     void remove(SDL_JoystickID id) {
         for(auto it=devices.begin();it!=devices.end();++it)if(it->id==id) {
+            for(unsigned p=0;p<4;++p)if(assigned[p]==id){
+                if(!it->session_only)unplugged[p]=it->key;
+                party_toasts::Toast t;t.kind=party_toasts::Kind::PadLost;
+                t.text="Player "+std::to_string(p+1)+" controller disconnected";
+                party_toasts::push(multiplayer_toasts,std::move(t),SDL_GetTicks());
+            }
             SDL_CloseGamepad(it->pad);devices.erase(it);break;
         }
         assign_devices();
     }
     auto compile_keys(const PcSettings &next) {
-        std::array<std::array<SDL_Scancode,10>,4> compiled{};
+        decltype(keys) compiled{};
         for(unsigned p=0;p<4;++p)for(unsigned a=0;a<10;++a) {
             const auto &name=next.keys[p][a];
-            compiled[p][a]=name.empty()?SDL_SCANCODE_UNKNOWN:SDL_GetScancodeFromName(name.c_str());
-            if(!name.empty()&&compiled[p][a]==SDL_SCANCODE_UNKNOWN)throw std::runtime_error("Unknown keyboard binding: "+name);
-            if(compiled[p][a]==SDL_SCANCODE_F1||compiled[p][a]==SDL_SCANCODE_ESCAPE)
+            auto &action=compiled[p][a];
+            action.key=name.empty()?SDL_SCANCODE_UNKNOWN:SDL_GetScancodeFromName(name.c_str());
+            if(!name.empty()&&action.key==SDL_SCANCODE_UNKNOWN)throw std::runtime_error("Unknown keyboard binding: "+name);
+            if(action.key==SDL_SCANCODE_F1||action.key==SDL_SCANCODE_ESCAPE)
                 throw std::runtime_error("F1 and Escape are reserved for PC settings.");
             const auto &binding=next.gamepad_bindings[p][a];
-            if(!binding.empty()&&binding!="left_trigger"&&binding!="right_trigger"&&gamepad_binding_button(binding)<0)
+            if(binding.empty()||binding=="left_trigger"||binding=="right_trigger")continue;
+            action.button=static_cast<SDL_GamepadButton>(gamepad_binding_button(binding));
+            if(action.button==SDL_GAMEPAD_BUTTON_INVALID)
                 throw std::runtime_error("Unknown controller binding: "+binding);
         }
         return compiled;
@@ -1341,8 +1450,38 @@ struct Platform::Impl {
 #ifdef _WIN32
     // Menu Apply: upscaler, CRT look and HUD style switch at the next frame without a restart
     // (docs/gpu_live.md "Round 4"; DLSS needs a session started with it).
-    static void apply_presentation_stages(const PcSettings &s) {
-        std::vector<std::pair<std::string,std::string>> v;
+    // Everything one push of the presentation stages hands over: the option list the scene renderer and the presenter
+    // stages re-read, and the split-screen / camera values kept in atomics. apply() compares the state it would push with
+    // the last one pushed (from any caller), so nothing a stage reads can be missed by a hand-written list of inputs:
+    // the F10 stock view (native_grid_view) and the party split (split_mode) are not settings fields and were missed
+    // (audits c_ui-3 and c_ui-8, 2026-12-17).
+    struct StageState {
+        std::vector<std::pair<std::string,std::string>> env;
+        int split_layout=0,camera_smoothing=1;
+        float split_hud_scale=1.0f,hud_opacity=1.0f;
+        bool minimal_hud=false,camera_stick=true;
+        bool operator==(const StageState &o)const{
+            return std::tie(env,split_layout,camera_smoothing,split_hud_scale,hud_opacity,minimal_hud,camera_stick)==
+                   std::tie(o.env,o.split_layout,o.camera_smoothing,o.split_hud_scale,o.hud_opacity,o.minimal_hud,o.camera_stick);
+        }
+        bool operator!=(const StageState &o)const{return !(*this==o);}
+    };
+    std::optional<StageState> last_stages;   // the last state pushed (apply, preview, party split, stock view)
+    void apply_presentation_stages(const PcSettings &s){push_presentation_stages(presentation_stage_state(s));}
+    void push_presentation_stages(StageState state) {
+        gdl::scene_render::split::g_layout_mode.store(state.split_layout,std::memory_order_relaxed);   // split_layout.h
+        gdl::scene_render::split::g_hud_scale.store(state.split_hud_scale,std::memory_order_relaxed);
+        gdl::scene_render::split::g_minimal_hud.store(state.minimal_hud,std::memory_order_relaxed);
+        gdl::scene_render::camrig::g_smoothing.store(state.camera_smoothing,std::memory_order_relaxed);   // [player camera]
+        gdl::scene_render::camrig::g_stick_enabled.store(state.camera_stick,std::memory_order_relaxed);
+        gdl::scene_render::split::g_hud_opacity.store(state.hud_opacity,std::memory_order_relaxed);   // the strips of ui/split_hud.h
+        if(gpu::apply_presentation_settings)gpu::apply_presentation_settings(state.env);
+        if(gpu::scene_source_apply)gpu::scene_source_apply(state.env);
+        last_stages=std::move(state);
+    }
+    static StageState presentation_stage_state(const PcSettings &s) {
+        StageState state;
+        auto &v=state.env;
         const bool upscaler=s.aa_mode=="dlaa"||s.aa_mode.rfind("dlss_",0)==0||s.aa_mode.rfind("fsr_",0)==0||s.aa_mode.rfind("xess_",0)==0;
         v.emplace_back("GDL_UPSCALER",upscaler?s.aa_mode:std::string("none"));
         v.emplace_back("GDL_DLSS_PRESET",s.dlss_preset);
@@ -1350,12 +1489,12 @@ struct Platform::Impl {
         v.emplace_back("GDL_CRT_PRESET",s.crt_preset_path);
         v.emplace_back("GDL_CRT_SOURCE",s.crt_source);
         v.emplace_back("GDL_HUD_STYLE",s.hud_style);
-        gdl::scene_render::split::g_layout_mode.store(std::max(0,gdl::scene_render::split::layout_mode_of(s.splitscreen_2p_layout.c_str())),std::memory_order_relaxed);   // split_layout.h
-        gdl::scene_render::split::g_hud_scale.store(gdl::scene_render::split::hud_scale_of(s.splitscreen_hud_size.c_str()),std::memory_order_relaxed);
-        gdl::scene_render::split::g_minimal_hud.store(s.minimal_hud,std::memory_order_relaxed);
-        gdl::scene_render::camrig::g_smoothing.store(s.camera_smoothing=="off"?0:s.camera_smoothing=="smooth"?2:1,std::memory_order_relaxed);   // [player camera]
-        gdl::scene_render::camrig::g_stick_enabled.store(s.camera_stick!="off",std::memory_order_relaxed);
-        gdl::scene_render::split::g_hud_opacity.store(std::clamp(float(s.hud_opacity)/100.0f,0.4f,1.0f),std::memory_order_relaxed);   // the strips of ui/split_hud.h
+        state.split_layout=std::max(0,gdl::scene_render::split::layout_mode_of(s.splitscreen_2p_layout.c_str()));
+        state.split_hud_scale=gdl::scene_render::split::hud_scale_of(s.splitscreen_hud_size.c_str());
+        state.minimal_hud=s.minimal_hud;
+        state.camera_smoothing=s.camera_smoothing=="off"?0:s.camera_smoothing=="smooth"?2:1;
+        state.camera_stick=s.camera_stick!="off";
+        state.hud_opacity=std::clamp(float(s.hud_opacity)/100.0f,0.4f,1.0f);
         v.emplace_back("GDL_HUD_SCALE",s.hud_scale);
         v.emplace_back("GDL_HUD_FILTER",s.hud_filter);
         v.emplace_back("GDL_SCENE_SOURCE",(s.scene_source||split_mode.load())?"1":"0");
@@ -1366,7 +1505,7 @@ struct Platform::Impl {
             v.emplace_back("GDL_SCENE_MSAA",s.aa_mode.compare(0,4,"msaa")==0?s.aa_mode.substr(4):std::string("1"));
         else
             v.emplace_back("GDL_SCENE_MSAA","1");
-        v.emplace_back("GDL_SCENE_INTERPOLATE",s.interpolation?"1":"0");
+        v.emplace_back("GDL_SCENE_INTERPOLATE",smooth_motion(s)?"1":"0");   // Original (30): no in-between frames
         v.emplace_back("GDL_SCENE_LATENCY",s.interpolation_latency=="smoothest"?"3":"0");
         std::string aspect=s.widescreen?s.aspect_ratio:std::string("4:3");
         if((aspect=="4:3"||aspect=="auto")&&s.widescreen)aspect="window";
@@ -1380,28 +1519,40 @@ struct Platform::Impl {
         v.emplace_back("GDL_SCENE_ASPECT",aspect);
         v.emplace_back("GDL_SCENE_CULL_MARGIN",s.widescreen?"1.15":"1.0");
         v.emplace_back("GDL_WIDE_ACTIVATION",(s.widescreen&&s.wide_gameplay)?"1":"0");
-        v.emplace_back("GDL_NATIVE_GRID",(native_grid_view&&!split_mode.load())?"1":"0");   // F9 stock view
+        v.emplace_back("GDL_NATIVE_GRID",(native_grid_view&&!split_mode.load())?"1":"0");   // F10 stock view
         // Every option the scene renderer or a presenter stage re-reads on Apply comes from the one list in settings.cpp
         // (explicit values, so that an Apply can also turn an option off); it carries GDL_SCENE_RT .. GDL_SCENE_GORE and
         // GDL_MOTION_BLUR (a step of the upscale stage, read by stage_glue.cpp from the same list).
         for(auto &e:scene_option_environment(s,true))v.push_back(std::move(e));
         // frame generation / Reflex (docs/gpu_live.md "Round 5"): GDL_FRAMEGEN and GDL_REFLEX from the
         // environment win, as at start; the post stage's HDR encode follows the presenter's HDR options
-        v.emplace_back("GDL_FRAMEGEN",std::getenv("GDL_FRAMEGEN")?std::string(std::getenv("GDL_FRAMEGEN")):s.frame_generation);
+        v.emplace_back("GDL_FRAMEGEN",std::getenv("GDL_FRAMEGEN")?std::string(std::getenv("GDL_FRAMEGEN")):frame_generation_in_use(s));
         v.emplace_back("GDL_REFLEX",std::getenv("GDL_REFLEX")?std::string(std::getenv("GDL_REFLEX")):std::string(s.low_latency?"1":"0"));
         {const auto o=present_options(s);
          v.emplace_back("GDL_HDR_PAPER_WHITE",std::to_string(o.hdr_paper_white));v.emplace_back("GDL_HDR_PEAK",std::to_string(o.hdr_peak));
          v.emplace_back("GDL_HDR_SDR_DECODE",o.hdr_srgb_decode?"srgb":"gamma22");}
-        if(gpu::apply_presentation_settings)gpu::apply_presentation_settings(v);
-        if(gpu::scene_source_apply)gpu::scene_source_apply(v);
+        return state;
     }
 #else
-    static void apply_presentation_stages(const PcSettings &) {}   // no GPU presentation stages off Windows
+    void apply_presentation_stages(const PcSettings &) {}   // no GPU presentation stages off Windows
 #endif
+    // The presenter's options as last handed over (apply, preview), compared as built (environment overrides included).
+    std::optional<gpu::PresentOptions> last_present;
+    static bool same_present_options(const gpu::PresentOptions &a,const gpu::PresentOptions &b) {
+        // The structured binding names every member: a field added to PresentOptions stops this from compiling until it
+        // is compared here too.
+        auto fields=[](const gpu::PresentOptions &o){
+            const auto &[sync,cap,aspect,integer,ambient,filter,gamma,scanlines,sharpness,saturation,brightness,contrast,
+                         assist,matrix,hud_opacity,format,paper_white,peak,srgb]=o;
+            return std::tie(sync,cap,aspect,integer,ambient,filter,gamma,scanlines,sharpness,saturation,brightness,contrast,
+                            assist,matrix,hud_opacity,format,paper_white,peak,srgb);
+        };
+        return fields(a)==fields(b);
+    }
     static gpu::PresentOptions present_options(const PcSettings &s) {
         gpu::PresentOptions o;
         o.sync=s.vsync?gpu::SyncMode::vsync:(s.vrr?gpu::SyncMode::vrr:gpu::SyncMode::immediate);
-        o.frame_cap=gdl::game_rate::present_cap(s.game_rate,s.render_cap);
+        o.frame_cap=s.render_cap;
         o.aspect=s.aspect_mode=="original"?gpu::AspectMode::original_4_3:gpu::AspectMode::stretch;
         o.integer_scaling=s.integer_scaling;
         o.ambient_light=s.ambient_light;
@@ -1479,9 +1630,11 @@ struct Platform::Impl {
     }
     // The presenter failed (device removed, swap chain lost): continue with the
     // SDL renderer. Software frames keep arriving through present_frame.
+    bool presenter_lost=false;   // present_frame: GPU-resident frames (no pixels) may still arrive after the fall-back
     void fall_back_to_sdl() {
         std::fprintf(stderr,"Direct3D 12 presenter stopped (%s); continuing with the SDL renderer\n",presenter->error().c_str());
-        presenter.reset();overlay_shown=false;
+        presenter.reset();overlay_shown=false;last_overlay_valid=false;presenter_lost=true;
+        gpu::picture::scene_startup.store(gpu::picture::SceneStartup::Failed);
         ImGui::SetCurrentContext(imgui);
         if(imgui_sdl){ImGui_ImplSDL3_Shutdown();imgui_sdl=false;}
         auto &io=ImGui::GetIO();
@@ -1493,12 +1646,59 @@ struct Platform::Impl {
         if(!ImGui_ImplSDLRenderer3_Init(renderer))throw std::runtime_error("ImGui renderer initialization failed");
         imgui_renderer=true;uploaded_frame.reset();
     }
+    // Cached copy of the last submitted overlay frame so unchanged UI frames (static HUD / pause / title)
+    // skip heap allocations and presenter->set_overlay() completely.
+    bool last_overlay_valid=false,last_overlay_hud_only=false;
+    float last_overlay_pos[2]={0,0},last_overlay_size[2]={0,0};
+    std::vector<uint8_t> last_overlay_vertices;
+    std::vector<uint16_t> last_overlay_indices;
+    std::vector<gpu::OverlayCommand> last_overlay_commands;
     // Deep copy of the finished ImGui frame for the presenter thread. Texture
     // requests are honoured here, on the thread that owns the context.
-    std::unique_ptr<gpu::OverlayFrame> snapshot_overlay() {
+    // Returns nullptr when `allow_skip` is true and the frame is byte-identical to the last submitted frame.
+    std::unique_ptr<gpu::OverlayFrame> snapshot_overlay(bool hud_only,bool allow_skip) {
         ImDrawData *data=ImGui::GetDrawData();
-        auto frame=std::make_unique<gpu::OverlayFrame>();
+        bool has_texture_work=false;
         if(data->Textures)for(ImTextureData *texture:*data->Textures) {
+            if(texture->Status==ImTextureStatus_WantCreate||texture->Status==ImTextureStatus_WantUpdates||
+               (texture->Status==ImTextureStatus_WantDestroy&&texture->UnusedFrames>0)){has_texture_work=true;break;}
+        }
+        const size_t total_vtx_bytes=size_t(data->TotalVtxCount)*sizeof(ImDrawVert);
+        const size_t total_idx=size_t(data->TotalIdxCount);
+        size_t command_count=0;
+        for(const ImDrawList *list:data->CmdLists)
+            for(const ImDrawCmd &command:list->CmdBuffer)if(!command.UserCallback&&command.ElemCount)++command_count;
+        static_assert(sizeof(ImDrawVert)==20&&sizeof(ImDrawIdx)==2,"overlay hand-over assumes the default ImGui vertex and index layout");
+        // Fast path: unchanged static overlay (zero heap allocations, zero presenter lock/upload).
+        if(allow_skip&&last_overlay_valid&&!has_texture_work&&hud_only==last_overlay_hud_only&&
+           data->DisplayPos.x==last_overlay_pos[0]&&data->DisplayPos.y==last_overlay_pos[1]&&
+           data->DisplaySize.x==last_overlay_size[0]&&data->DisplaySize.y==last_overlay_size[1]&&
+           total_vtx_bytes==last_overlay_vertices.size()&&total_idx==last_overlay_indices.size()&&
+           command_count==last_overlay_commands.size()) {
+            bool same=true;
+            size_t v_off=0,i_off=0,c_off=0;
+            uint32_t v_base=0,i_base=0;
+            for(const ImDrawList *list:data->CmdLists) {
+                const size_t vb=size_t(list->VtxBuffer.Size)*sizeof(ImDrawVert);
+                if(vb&&(std::memcmp(last_overlay_vertices.data()+v_off,list->VtxBuffer.Data,vb)!=0)){same=false;break;}
+                const size_t ic=size_t(list->IdxBuffer.Size);
+                if(ic&&(std::memcmp(last_overlay_indices.data()+i_off,list->IdxBuffer.Data,ic*sizeof(uint16_t))!=0)){same=false;break;}
+                for(const ImDrawCmd &command:list->CmdBuffer) {
+                    if(command.UserCallback||!command.ElemCount)continue;
+                    const auto &prev=last_overlay_commands[c_off++];
+                    if(prev.clip[0]!=command.ClipRect.x||prev.clip[1]!=command.ClipRect.y||
+                       prev.clip[2]!=command.ClipRect.z||prev.clip[3]!=command.ClipRect.w||
+                       prev.texture!=uint64_t(command.GetTexID())||prev.index_count!=command.ElemCount||
+                       prev.index_offset!=i_base+command.IdxOffset||prev.vertex_offset!=v_base+command.VtxOffset){same=false;break;}
+                }
+                if(!same)break;
+                v_off+=vb;i_off+=ic;
+                v_base+=uint32_t(list->VtxBuffer.Size);i_base+=uint32_t(list->IdxBuffer.Size);
+            }
+            if(same)return nullptr;
+        }
+        auto frame=std::make_unique<gpu::OverlayFrame>();
+        if(has_texture_work&&data->Textures)for(ImTextureData *texture:*data->Textures) {
             if(texture->Status==ImTextureStatus_OK)continue;
             if(texture->Status==ImTextureStatus_WantCreate||texture->Status==ImTextureStatus_WantUpdates) {
                 gpu::OverlayTexture t;
@@ -1518,13 +1718,17 @@ struct Platform::Impl {
         }
         frame->display_pos[0]=data->DisplayPos.x;frame->display_pos[1]=data->DisplayPos.y;
         frame->display_size[0]=data->DisplaySize.x;frame->display_size[1]=data->DisplaySize.y;
-        frame->vertices.reserve(size_t(data->TotalVtxCount)*sizeof(ImDrawVert));frame->indices.reserve(size_t(data->TotalIdxCount));
-        static_assert(sizeof(ImDrawVert)==20&&sizeof(ImDrawIdx)==2,"overlay hand-over assumes the default ImGui vertex and index layout");
+        frame->hud_only=hud_only;
+        frame->vertices.resize(total_vtx_bytes);
+        frame->indices.resize(total_idx);
+        frame->commands.reserve(command_count);
+        size_t v_off=0,i_off=0;
+        uint32_t vertex_base=0,index_base=0;
         for(const ImDrawList *list:data->CmdLists) {
-            const uint32_t vertex_base=uint32_t(frame->vertices.size()/sizeof(ImDrawVert)),index_base=uint32_t(frame->indices.size());
-            const auto *bytes=reinterpret_cast<const uint8_t*>(list->VtxBuffer.Data);
-            frame->vertices.insert(frame->vertices.end(),bytes,bytes+size_t(list->VtxBuffer.Size)*sizeof(ImDrawVert));
-            frame->indices.insert(frame->indices.end(),list->IdxBuffer.Data,list->IdxBuffer.Data+list->IdxBuffer.Size);
+            const size_t vb=size_t(list->VtxBuffer.Size)*sizeof(ImDrawVert);
+            if(vb){std::memcpy(frame->vertices.data()+v_off,list->VtxBuffer.Data,vb);v_off+=vb;}
+            const size_t ic=size_t(list->IdxBuffer.Size);
+            if(ic){std::memcpy(frame->indices.data()+i_off,list->IdxBuffer.Data,ic*sizeof(uint16_t));i_off+=ic;}
             for(const ImDrawCmd &command:list->CmdBuffer) {
                 if(command.UserCallback||!command.ElemCount)continue;
                 gpu::OverlayCommand c;
@@ -1533,12 +1737,21 @@ struct Platform::Impl {
                 c.index_offset=index_base+command.IdxOffset;c.vertex_offset=vertex_base+command.VtxOffset;
                 frame->commands.push_back(c);
             }
+            vertex_base+=uint32_t(list->VtxBuffer.Size);
+            index_base+=uint32_t(list->IdxBuffer.Size);
         }
+        last_overlay_valid=true;
+        last_overlay_hud_only=hud_only;
+        last_overlay_pos[0]=frame->display_pos[0];last_overlay_pos[1]=frame->display_pos[1];
+        last_overlay_size[0]=frame->display_size[0];last_overlay_size[1]=frame->display_size[1];
+        last_overlay_vertices.assign(frame->vertices.begin(),frame->vertices.end());
+        last_overlay_indices.assign(frame->indices.begin(),frame->indices.end());
+        last_overlay_commands.assign(frame->commands.begin(),frame->commands.end());
         return frame;
     }
     // Presenter mode: the menu and overlays tick here, from pump(), whether or
     // not the game produces frames (paused, loading, settings-only window).
-    void presenter_tick(bool force) {
+    void presenter_tick() {
         if(!presenter)return;
         if(!presenter->healthy()){fall_back_to_sdl();return;}
         const auto now=std::chrono::steady_clock::now();
@@ -1551,25 +1764,42 @@ struct Platform::Impl {
         // GDL_PRESENT_REPORT_AT=seconds: an interim statistics report (to difference against the final one).
         if(report_at>0&&std::chrono::duration<double>(now-created).count()>=report_at){report_at=0;std::fprintf(stderr,"PRESENTER interim report%c%s",10,presenter_report().c_str());}
         const double now_s=std::chrono::duration<double>(now.time_since_epoch()).count();
-        const uint32_t guest_state=hero_roster::snapshot().select.game_state;
+        const uint32_t guest_state=hero_roster::game_state();
         const bool jt_enabled=!stock_view&&!(menu&&menu->is_open())&&!front.active()&&!front.transition_active()&&!screen&&!movies->active();
         gdl::gpu::picture::hold_supported.store(true,std::memory_order_relaxed);   // this is the presenter's overlay path
         journey_transition.update(now_s,guest_state,jt_enabled);
-        const bool wanted=(menu&&menu->is_open())||front.active()||front.transition_active()||journey_transition.active()||loading_text::visible()||settings.show_performance||(!focused&&!input_without_focus)||screen||!multiplayer_toasts.empty()||!achievement_queue.empty()||health_hint::wanted(SDL_GetTicks())||split_hud::wanted()||hero_overlay::select_wanted()||quality_plaque_active()||movies->active();
+        const uint64_t hud_now=SDL_GetTicks();
+        const bool wanted=(menu&&menu->is_open())||front.active()||front.transition_active()||journey_transition.active()||loading_text::visible()||settings.show_performance||diagnostics.on()||(!focused&&!input_without_focus)||screen||!multiplayer_toasts.empty()||!achievement_queue.empty()||
+                          health_hint::wanted(hud_now)||companion_cue.active(hud_now)||split_hud::wanted()||hero_overlay::select_wanted()||quality_plaque_active()||movies->active();
         if(!wanted) {
-            if(overlay_shown){presenter->set_overlay(nullptr);overlay_shown=false;}
+            if(overlay_shown){presenter->set_overlay(nullptr);overlay_shown=false;last_overlay_valid=false;}
             return;
         }
-        if(!force&&overlay_shown&&now-ui_tick_time<std::chrono::microseconds(16600))return;   // 60 Hz is enough for the menu
-        ui_tick_time=now;
+        // The presenter keeps showing the last overlay every refresh, so the UI needs a new ImGui frame only for a new game
+        // picture (HUD anchors follow the game) and otherwise at 120 Hz with a menu, screen, title or movie up (hover and
+        // animations), 60 Hz for HUD-only drawing. render() is called at presenter_tick_rate (500 Hz) with the same game
+        // picture: when it forced a tick, the whole overlay was built and deep-copied up to 500 times a second (audit
+        // c_ui-1, 2026-12-17). The first frame of a shown overlay always draws. "Animated" is every overlay that is not the
+        // in-game HUD (the hud_only list below, without the focus condition): menus, screens, title, journey transition,
+        // loading text, character select, quality plaque, movies.
+        auto animated=[&]{
+            return (menu&&menu->is_open())||front.active()||front.transition_active()||journey_transition.active()||
+                loading_text::visible()||screen||hero_overlay::select_wanted()||quality_plaque_active()||movies->active();
+        };
+        const auto min_interval=std::chrono::microseconds(animated()?8333:16600);
+        const bool new_picture=source_sequence!=ui_tick_source;
+        if(overlay_shown&&!new_picture&&now-ui_tick_time<min_interval)return;
+        ui_tick_time=now;ui_tick_source=source_sequence;
+        const perf::CpuZone zone("ui");
         presentation_stats.presentations=presenter->statistics().presents;
         if(draw_ui(false)) {
-            auto frame=snapshot_overlay();
             // only in-game HUD drawing (Minimal HUD strips, Buy health hint, toasts): the presenter hands it to a frame
             // generator as its UI layer instead of suspending generation as a menu does
-            if(frame)frame->hud_only=!(menu&&menu->is_open())&&!front.active()&&!front.transition_active()&&!journey_transition.active()&&
-                !loading_text::visible()&&(focused||input_without_focus)&&!screen&&!hero_overlay::select_wanted()&&!quality_plaque_active()&&!movies->active();
-            presenter->set_overlay(std::move(frame));overlay_shown=true;
+            const bool hud_only=!animated()&&(focused||input_without_focus);   // as it stands after draw_ui
+            // Identical draw data is not handed over again (the presenter keeps the last overlay); audit c_ui-2.
+            auto frame=snapshot_overlay(hud_only,overlay_shown);
+            if(frame)presenter->set_overlay(std::move(frame));
+            overlay_shown=true;
         }
     }
     void apply_window(const PcSettings &next) {
@@ -1602,6 +1832,18 @@ struct Platform::Impl {
         // keeps the mode the game was started with (active_joystick_mode).
         const PcSettings previous=settings;
         const bool video_changed=display_state_dirty||next.width!=previous.width||next.height!=previous.height||next.window_mode!=previous.window_mode||next.fullscreen_refresh!=previous.fullscreen_refresh;
+#ifdef _WIN32
+        StageState stages=presentation_stage_state(next);
+        const bool stages_changed=display_state_dirty||!last_stages||stages!=*last_stages;
+#else
+        const bool stages_changed=false;
+#endif
+        const gpu::PresentOptions present=present_options(next);
+        const bool present_changed=display_state_dirty||!last_present||!same_present_options(present,*last_present);
+        // Without a presenter (other systems, or after fall_back_to_sdl) the retained picture is re-processed by
+        // PresentationEffects, which also reads fields neither list covers (anti_aliasing): any change counts there.
+        const bool options_changed=video_changed||stages_changed||present_changed||(!presenter&&!(next==previous));
+        const bool scale_mode_changed=video_changed||next.integer_scaling!=previous.integer_scaling||next.scaling_filter!=previous.scaling_filter;
         try {
             if(video_changed)apply_window(next);
             if(renderer&&(display_state_dirty||next.vsync!=previous.vsync)) {
@@ -1612,26 +1854,29 @@ struct Platform::Impl {
 #ifdef _WIN32
             // stages first: a frame-generation change must be known to the device provider before the presenter
             // re-checks its swap chain kind on the new options
-            if(presenter)apply_presentation_stages(next);
+            if(presenter&&stages_changed)push_presentation_stages(std::move(stages));
 #endif
-            if(presenter){presenter->set_options(present_options(next));uint32_t pw=0,ph=0;window_pixels(pw,ph,next.window_mode=="borderless");if(pw&&ph)presenter->resize(pw,ph);if(video_changed)presenter->display_changed();}
-            if(texture)check(SDL_SetTextureScaleMode(texture,(next.integer_scaling||next.scaling_filter=="nearest")?SDL_SCALEMODE_NEAREST:SDL_SCALEMODE_LINEAR),"scaling filter");
+            if(presenter){
+                if(options_changed){presenter->set_options(present);last_present=present;}
+                if(video_changed){uint32_t pw=0,ph=0;window_pixels(pw,ph,next.window_mode=="borderless");if(pw&&ph)presenter->resize(pw,ph);presenter->display_changed();}
+            }
+            if(texture&&scale_mode_changed)check(SDL_SetTextureScaleMode(texture,(next.integer_scaling||next.scaling_filter=="nearest")?SDL_SCALEMODE_NEAREST:SDL_SCALEMODE_LINEAR),"scaling filter");
         }catch(const std::exception &error) {
             const std::string reason=error.what();
             try {
                 if(video_changed)apply_window(previous);
                 if(renderer){SDL_SetRenderVSync(renderer,previous.vsync?1:0);query_sdl_vsync();}
 #ifdef _WIN32
-                if(presenter)apply_presentation_stages(previous);
+                if(presenter&&stages_changed)apply_presentation_stages(previous);
 #endif
-                if(presenter)presenter->set_options(present_options(previous));
-                if(texture)check(SDL_SetTextureScaleMode(texture,(previous.integer_scaling||previous.scaling_filter=="nearest")?SDL_SCALEMODE_NEAREST:SDL_SCALEMODE_LINEAR),"restore scaling filter");
+                if(presenter&&options_changed){last_present=present_options(previous);presenter->set_options(*last_present);}
+                if(texture&&scale_mode_changed)check(SDL_SetTextureScaleMode(texture,(previous.integer_scaling||previous.scaling_filter=="nearest")?SDL_SCALEMODE_NEAREST:SDL_SCALEMODE_LINEAR),"restore scaling filter");
                 display_state_dirty=false;
             }catch(const std::exception &rollback) {display_state_dirty=true;throw std::runtime_error(reason+"; display restore failed: "+rollback.what());}
             throw std::runtime_error(reason);
         }
         display_state_dirty=false;
-        settings=next;keys=compiled;
+        settings=next;keys=compiled;rally_bindings.resolve(next);
         gdl::sound_engine_configure(next.audio_sound_design=="enhanced"?sound_design_map():std::string());
         gdl::kill_sound_enabled.store(next.audio_kill_sound=="on",std::memory_order_relaxed);
         textures::select(next.hd_world_textures=="enhanced");
@@ -1641,10 +1886,12 @@ struct Platform::Impl {
         if(next.audio_device!=previous.audio_device){std::lock_guard lock(audio_device_mutex);desired_audio_device=next.audio_device;++audio_device_generation;}
         desired_gain.store(next.volume,std::memory_order_relaxed);
         desired_render_options.store((next.render_workers<<8)|next.arcade_anisotropy(),std::memory_order_release);
-        uploaded_frame.reset(); // Reapply image effects to the next retained scanout.
-        reset_metrics();
+        if(options_changed||video_changed){
+            uploaded_frame.reset(); // Reapply image effects to the next retained scanout.
+            reset_metrics();
+            presentation_clock.reset();
+        }
         assign_devices();
-        presentation_clock.reset();
     }
     // ---- Options menu live preview and performance readout (2026-11-26, agent options_nextgen; runtime/pc_menu.cpp).
     // preview: the scene renderer and the presenter's CRT / HUD stages re-read the menu's preview settings through the same
@@ -1655,8 +1902,9 @@ struct Platform::Impl {
         next.validate();
 #ifdef _WIN32
         if(!presenter)return;
-        apply_presentation_stages(next);
-        presenter->set_options(present_options(next)); // colour assist and HUD opacity preview on the paused game
+        apply_presentation_stages(next);   // recorded as the last state pushed: the next Apply compares with the preview
+        last_present=present_options(next);
+        presenter->set_options(*last_present); // colour assist and HUD opacity preview on the paused game
         textures::select(next.hd_world_textures=="enhanced");
         textures::select_hud(next.hd_hud_textures=="enhanced");
         movies->set_enabled(next.hd_movies=="enhanced");
@@ -1710,7 +1958,11 @@ struct Platform::Impl {
         return p;
     }
     bool gameplay_neutral() const {
-        for(const auto &state:raw_input) {
+        for(unsigned p=0;p<raw_input.size();++p) {
+            const auto &state=raw_input[p];
+            // Diagonal travel can exceed the radial dead zone while neither
+            // axis reaches the digital threshold. Wait for actual neutral.
+            if(analog_movement(state,settings.smooth_analog,settings.analog_deadzone[cfg_route[p]]).strength>0)return false;
             if(active_joystick_mode=="49way") {
                 if(state.digital_buttons||(state.buttons&(Start|Coin)))return false;
                 if((calibrate_axis49(state.x,false)>>4)!=3||(calibrate_axis49(state.y,true)>>4)!=3)return false;
@@ -1732,7 +1984,7 @@ struct Platform::Impl {
         }),nav_releases.end());
         return nav_releases.empty();
     }
-    void open_menu(bool coop=false) {
+    void open_menu(bool coop=false,unsigned squad_humans=0) {
         ImGui::SetCurrentContext(imgui);
         if(stock_view)toggle_stock_view();   // the menu shows and saves the player's own settings
         auto &io=ImGui::GetIO();io.ClearEventsQueue();io.ClearInputKeys();io.ClearInputMouse();
@@ -1757,7 +2009,8 @@ struct Platform::Impl {
         for(int k=0;k<count;++k)if(keyboard[k])keyboard_releases.push_back(static_cast<SDL_Scancode>(k));
         nav_release_latch=!nav_releases.empty();
         menu->set_close_label(front.active()?"Back":settings_only?"Close":"Resume game");
-        if(coop)menu->open_coop();else menu->open();
+        if(squad_humans)menu->open_companions(squad_humans,cfg_route);
+        else if(coop)menu->open_coop();else menu->open();
         release_latch=true;
         menu_opened_at=std::chrono::steady_clock::now();
     }
@@ -1785,11 +2038,36 @@ struct Platform::Impl {
         auto &io=ImGui::GetIO();io.WantTextInput=false;
         io.ClearEventsQueue();io.ClearInputKeys();io.ClearInputMouse();
         release_latch=true;
-        if(front.active())front.replay_enter();
+        if(front.active()){
+            if(menu->squad_saved())front.focus_play();
+            front.replay_enter();
+        }
         if(parked_lobby&&!screen)screen=std::move(parked_lobby);
         parked_lobby.reset();
     }
+    void track_rally_event(const SDL_Event &event) {
+        if(event.type==SDL_EVENT_GAMEPAD_AXIS_MOTION) {
+            if(!focused&&!input_without_focus)return;
+            const auto &axis=event.gaxis;
+            if(axis.axis!=SDL_GAMEPAD_AXIS_LEFT_TRIGGER&&axis.axis!=SDL_GAMEPAD_AXIS_RIGHT_TRIGGER)return;
+            const int p=player_of(axis.which);
+            if(p<0)return;
+            auto &order=axis.axis==SDL_GAMEPAD_AXIS_LEFT_TRIGGER?rally[p].regroup:rally[p].send;
+            order.note_trigger(axis.value,online_seat(p));
+        }else if((event.type==SDL_EVENT_KEY_DOWN||event.type==SDL_EVENT_KEY_UP)&&!event.key.repeat&&focused) {
+            const auto key=event.key.scancode;
+            if(key==SDL_SCANCODE_UNKNOWN)return;
+            for(int p=0;p<4;++p) {
+                const auto c=cfg_route[p];
+                if(key==RallyBindings::codes[c])rally[p].regroup.note_key(event.type==SDL_EVENT_KEY_DOWN,online_seat(p));
+                if(key==RallyBindings::send_codes[c])rally[p].send.note_key(event.type==SDL_EVENT_KEY_DOWN,online_seat(p));
+            }
+        }
+    }
     void read_inputs() {
+        // Apply completed slot swaps before sampling either controller. The
+        // result frame must already use the new player's buttons and bindings.
+        service_slot_move();
         int keycount=0;const bool *keyboard=SDL_GetKeyboardState(&keycount);
         // Controller remap (setting start_opens_pause): the physical Start
         // button opens the pause menu and never reaches the game; A (South)
@@ -1798,46 +2076,70 @@ struct Platform::Impl {
         const uint32_t status=game_status.load(std::memory_order_relaxed);
         const bool remap=settings.start_opens_pause&&!settings_only;
         // [player camera] (scene_render/player_camera.h) the right stick zooms and slides the view: host only, never a game
-        // input. Split screen and online: every player their own view; the shared camera: the lowest-numbered player in the game.
+        // input. The lowest-numbered human in play controls the shared view.
         const bool own_cameras=split_mode.load(std::memory_order_relaxed)||party_view;
         int cam_shared=0;
-        if(status&Platform::StatusValid)for(int k=3;k>=0;--k)if((status>>(4+k))&1u)cam_shared=k;
+        const unsigned humans=((status&Platform::StatusInPlay)>>4)&~unsigned(ai_seats.load(std::memory_order_relaxed));
+        if((status&Platform::StatusValid)&&humans)cam_shared=__builtin_ctz(humans);
         float cam_x[4]={},cam_y[4]={};
         const bool host_controls=(focused||input_without_focus)&&!release_latch&&!settings_only&&
             !(menu&&menu->is_open())&&!front.active()&&!screen;
+        // Companion orders (LT/RT, R/T): offline play only, a party has no companions to call.
+        const bool rally_live=host_controls&&!party_view&&(status&Platform::StatusValid)&&!movies->active()&&
+            !front.transition_active()&&!journey_transition.active()&&!loading_text::visible();
         for(unsigned p=0;p<4;++p) {
             auto &s=raw_input[p];s={};
             auto *d=device(assigned[p]);SDL_Gamepad *pad=d?d->pad:nullptr;s.connected=pad!=nullptr;
-            const unsigned guest_player=unsigned(std::max(0,online_seat(int(p))))&3u;   // online: the seat this controller plays
+            const int seat=online_seat(int(p));
+            const bool seated=seat>=0&&seat<4;
+            const unsigned guest_player=seated?unsigned(seat):0u;
             const unsigned c=cfg_route[p];   // whose controls: a player who changed slot keeps their own
-            const bool route=remap&&(status&Platform::StatusValid)&&((status>>guest_player)&1u);
+            const bool route=seated&&remap&&(status&Platform::StatusValid)&&((status>>guest_player)&1u);
             const bool south=pad&&SDL_GetGamepadButton(pad,SDL_GAMEPAD_BUTTON_SOUTH);
             if(!south)south_latch[p]=false;else if(route)south_latch[p]=true;
-            for(unsigned a=0;a<9;++a) {
-                const auto key=keys[c][a];
-                if(key!=SDL_SCANCODE_UNKNOWN&&int(key)<keycount&&keyboard[key])s.buttons|=1u<<a;
-                const auto &binding=settings.gamepad_bindings[c][a];
-                if(remap&&binding=="start")continue;
-                if(binding=="south"&&south_latch[p])continue;
-                if(gameplay_binding(d,binding))s.buttons|=1u<<a;
-            }
+            // Resolve ordinary button names on Apply. Triggers and stick clicks still use
+            // the shared thresholds and menu chord timing in gameplay_binding.
+            const auto held_action=[&](unsigned a) {
+                const auto [key,button]=keys[c][a];
+                if(key!=SDL_SCANCODE_UNKNOWN&&int(key)<keycount&&keyboard[key])return true;
+                if(!pad)return false;
+                if(button==SDL_GAMEPAD_BUTTON_SOUTH)return south&&(a==9||!south_latch[p]);
+                if(button==SDL_GAMEPAD_BUTTON_START&&remap&&a!=9)return false;
+                if(button==SDL_GAMEPAD_BUTTON_INVALID||button==SDL_GAMEPAD_BUTTON_LEFT_STICK||button==SDL_GAMEPAD_BUTTON_RIGHT_STICK)
+                    return gameplay_binding(d,settings.gamepad_bindings[c][a]);
+                return SDL_GetGamepadButton(pad,button);
+            };
+            for(unsigned a=0;a<9;++a)if(held_action(a))s.buttons|=1u<<a;
             // Start of a player who is not in the game joins (docs/save_game.md); in the game it is the pause menu.
-            const bool start_button=pad&&SDL_GetGamepadButton(pad,SDL_GAMEPAD_BUTTON_START);
-            if(route&&(south||(start_button&&!start_pauses(int(p)))))s.buttons|=Start;
+            // On an AI companion's controller, Start takes over the hero instead of opening pause.
+            if(route&&(south||(pad&&SDL_GetGamepadButton(pad,SDL_GAMEPAD_BUTTON_START)&&!start_pauses(int(p)))))s.buttons|=Start;
+            else if(seated&&host_controls&&(ai_seats.load(std::memory_order_relaxed)&(1u<<guest_player))&&
+                    pad&&SDL_GetGamepadButton(pad,SDL_GAMEPAD_BUTTON_START))s.buttons|=Start;
             // Buy health with gold (action 9, host only: never a game input): this player's bound key or controller
             // button, default H / Keypad 4 and Y. One buy per press, for a player who is alive in a level.
             {
-                const auto key=keys[c][9];
-                const bool held=(key!=SDL_SCANCODE_UNKNOWN&&int(key)<keycount&&keyboard[key])||gameplay_binding(d,settings.gamepad_bindings[c][9]);
-                if(held&&!buy_held[p]&&host_controls&&front_action==FrontEndAction::None&&
+                const bool held=held_action(9);
+                if(seated&&!(ai_seats.load(std::memory_order_relaxed)&(1u<<guest_player))&&
+                   held&&!buy_held[p]&&host_controls&&front_action==FrontEndAction::None&&
                    (status&Platform::StatusValid)&&((status>>(4+guest_player))&1u)){front.set_player(int(guest_player));front_action=FrontEndAction::BuyHealth;}
                 buy_held[p]=held;
             }
+            // The controls follow the local profile. Only a playing human may issue orders.
+            const auto key_down=[&](SDL_Scancode key){
+                return key!=SDL_SCANCODE_UNKNOWN&&int(key)<keycount&&keyboard[key];
+            };
+            const int lt=pad?SDL_GetGamepadAxis(pad,SDL_GAMEPAD_AXIS_LEFT_TRIGGER):0;
+            const int rt=pad?SDL_GetGamepadAxis(pad,SDL_GAMEPAD_AXIS_RIGHT_TRIGGER):0;
+            const int caller=rally_live&&seated&&(humans&(1u<<guest_player))?seat:-1;
+            rally[p].sample(s,caller,
+                {key_down(RallyBindings::codes[c]),focused&&rally_bindings.keys[c],lt,pad&&rally_bindings.triggers[c]},
+                {key_down(RallyBindings::send_codes[c]),focused&&rally_bindings.send_keys[c],rt,pad&&rally_bindings.send_triggers[c]});
             s.digital_buttons=s.buttons;
             // select3d: the right stick turns this player's 3D hero on the select screen (host-only, never the game's input)
-            select3d::set_turn(int(guest_player),pad&&host_controls?float(SDL_GetGamepadAxis(pad,SDL_GAMEPAD_AXIS_RIGHTX))/32767.0f:0.0f);
-            if(pad&&host_controls&&(own_cameras||int(guest_player)==cam_shared)) {
-                cam_x[guest_player]=float(SDL_GetGamepadAxis(pad,SDL_GAMEPAD_AXIS_RIGHTX))/32767.0f;
+            const float right_x=pad&&host_controls?float(SDL_GetGamepadAxis(pad,SDL_GAMEPAD_AXIS_RIGHTX))/32767.0f:0.0f;
+            select3d::set_turn(seat,right_x);
+            if(seated&&pad&&host_controls&&(own_cameras||seat==cam_shared)) {
+                cam_x[guest_player]=right_x;
                 cam_y[guest_player]=float(SDL_GetGamepadAxis(pad,SDL_GAMEPAD_AXIS_RIGHTY))/32767.0f;
             }
             if(pad) {
@@ -1855,12 +2157,14 @@ struct Platform::Impl {
         }
         gdl::scene_render::camrig::g_shared_player.store(cam_shared,std::memory_order_relaxed);
         for(int k=0;k<4;++k){gdl::scene_render::camrig::g_stick_x[k].store(cam_x[k],std::memory_order_relaxed);gdl::scene_render::camrig::g_stick_y[k].store(cam_y[k],std::memory_order_relaxed);}
-        service_slot_move();
+        if(slot_move.from>=0)for(int p:{slot_move.from,slot_move.to}) {
+            auto &s=raw_input[size_t(p)];const bool connected=s.connected;s={};s.connected=connected;
+        }
         if(release_latch&&gameplay_neutral())release_latch=false;
         if(nav_release_latch&&navigation_released())nav_release_latch=false;
         keyboard_releases.erase(std::remove_if(keyboard_releases.begin(),keyboard_releases.end(),[&](SDL_Scancode key){return int(key)>=keycount||!keyboard[key];}),keyboard_releases.end());
         operator_held=0;
-        if(!(menu&&menu->is_open())&&!front.active())for(unsigned n=0;n<OperatorSwitchCount;++n) {
+        if(!(menu&&menu->is_open())&&!front.active()&&!screen)for(unsigned n=0;n<OperatorSwitchCount;++n) {
             if(operator_names[n]!=settings.operator_keys[n]) {   // an unresolved name stays unresolved: looked up once per change, not per frame
                 operator_names[n]=settings.operator_keys[n];
                 operator_codes[n]=operator_names[n].empty()?SDL_SCANCODE_UNKNOWN:SDL_GetScancodeFromName(operator_names[n].c_str());
@@ -1882,7 +2186,7 @@ struct Platform::Impl {
         static const bool unseen=[]{const char* d=SDL_GetCurrentVideoDriver();return d&&std::string_view(d)=="offscreen";}();
         // Menu navigation stays responsive even with a very low gameplay cap.
         const bool menu_shown=(menu&&menu->is_open())||front.active();
-        const unsigned cap=menu_shown?60u:gdl::game_rate::present_cap(settings.game_rate,settings.render_cap);
+        const unsigned cap=menu_shown?60u:settings.render_cap;
         if(unseen)return cap==0||cap>60u?60u:cap;
         return sdl_vsync_paces(cap)?0u:cap;
     }
@@ -1962,15 +2266,29 @@ struct Platform::Impl {
         ImGui::SetCurrentContext(imgui);
         bool drawn=false;
         const bool movie=movies->active();
+        const uint32_t guest_state=hero_roster::game_state();
         gdl::gpu::picture::hold_supported.store(!sdl_renderer&&presenter!=nullptr,std::memory_order_relaxed);
-        const float jt_alpha=journey_transition.update(
+        // Presenter mode: presenter_tick (the only caller with sdl_renderer false) has just advanced the transition for
+        // this tick. A second update here had a near-zero time step, so it always counted as a smooth frame and the
+        // "2 consecutive smooth frames" gate into gameplay was met within one tick.
+        const float jt_alpha=!sdl_renderer?journey_transition.alpha:journey_transition.update(
             std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(),
-            hero_roster::snapshot().select.game_state,
+            guest_state,
             !stock_view&&!(menu&&menu->is_open())&&!front.active()&&!front.transition_active()&&!screen&&!movie);
+        const uint64_t hud_now=SDL_GetTicks();
+        if(companion_cue.active(hud_now)) {
+            // A boss finish can carry into the tally. Never replay an old call after a menu or camera transition.
+            const bool tally=companion_cue.victory&&guest_state==0x4011u;
+            if((guest_state!=0x400Fu&&!tally)||party_view||stock_view||movie||screen||front.active()||front.transition_active()||
+               (menu&&menu->is_open())||(!focused&&!input_without_focus)||journey_transition.active()||loading_text::visible())
+                companion_cue={};
+            else companion_cue.seats&=ai_seats.load(std::memory_order_relaxed);
+        }
         if(screen) {
             io_gamepad_nav(true);
             new_frame(sdl_renderer);
-            screen->draw(settings.ui_scale);ImGui::Render();drawn=true;
+            screen->draw(settings.ui_scale);if(diagnostics.on())diagnostics.draw(diagnostic_session());
+            ImGui::Render();drawn=true;
             if(screen->done()){
                 screen.reset();release_latch=true;auto &io=ImGui::GetIO();io.ClearEventsQueue();io.ClearInputKeys();
             }
@@ -1991,8 +2309,10 @@ struct Platform::Impl {
             new_frame(sdl_renderer);
             front.set_game_ready((game_status.load(std::memory_order_relaxed)&Platform::StatusAttractReady)!=0);
             front.draw(settings.ui_scale);
+            if(diagnostics.on())diagnostics.draw(diagnostic_session());
             ImGui::Render();drawn=true;
-        }else if(jt_alpha>0.002f||loading_text::visible()||settings.show_performance||(!focused&&!input_without_focus)||!multiplayer_toasts.empty()||!achievement_queue.empty()||health_hint::wanted(SDL_GetTicks())||split_hud::wanted()||hero_overlay::select_wanted()||quality_plaque_active()){
+        }else if(jt_alpha>0.002f||loading_text::visible()||settings.show_performance||diagnostics.on()||(!focused&&!input_without_focus)||!multiplayer_toasts.empty()||!achievement_queue.empty()||
+                 health_hint::wanted(hud_now)||companion_cue.active(hud_now)||split_hud::wanted()||hero_overlay::select_wanted()||quality_plaque_active()){
             const auto now=std::chrono::steady_clock::now();
             const double dt=std::chrono::duration<double>(now-metrics_time).count();
             if(dt>=.5){
@@ -2003,10 +2323,14 @@ struct Platform::Impl {
                 metrics_presentations=presentation_stats.presentations;metrics_source=source_sequence;metrics_cycles=cycles;metrics_time=now;
             }
             new_frame(sdl_renderer);
+            if(companion_cue.active(hud_now)) {
+                const auto *vp=ImGui::GetMainViewport();
+                companion_cue.draw(ImGui::GetForegroundDrawList(),vp->WorkPos,vp->WorkSize,settings.hud_opacity,hud_now);
+            }
             // Character select: hero panels beside the arcade's picture (display only, no input).
             if(hero_overlay::select_wanted()) {
                 select3d::draw(settings,settings.aspect_mode=="original"||settings.widescreen);   // select3d hook: 3D heroes under the panels
-                hero_overlay::draw_select(settings.ui_scale,settings.aspect_mode=="original"||settings.widescreen,slot_prompts());
+                hero_overlay::draw_select(settings.ui_scale,settings.aspect_mode=="original"||settings.widescreen,slot_prompts(),ai_seats.load(std::memory_order_relaxed));
             }
             if(jt_alpha>0.002f) {
                 const ImVec2 display=ImGui::GetIO().DisplaySize;
@@ -2025,7 +2349,8 @@ struct Platform::Impl {
             }
             // The boot's "Loading..." (ui/loading_text.h) finishing its fade-out if the title left early; never shown here.
             loading_text::draw(ImGui::GetIO().DisplaySize,settings.ui_scale,false);
-            if(settings.show_performance) {
+            if(diagnostics.on())diagnostics.draw(diagnostic_session());
+            else if(settings.show_performance) {
                 ImGui::SetNextWindowPos(ImVec2(12,12));ImGui::SetNextWindowBgAlpha(.78f);
                 if(ImGui::Begin("Performance##gdl-overlay",nullptr,ImGuiWindowFlags_NoDecoration|ImGuiWindowFlags_AlwaysAutoResize|ImGuiWindowFlags_NoSavedSettings|ImGuiWindowFlags_NoInputs)){
                     ImGui::Text("Presentation  %.1f FPS",display_fps);
@@ -2047,6 +2372,7 @@ struct Platform::Impl {
             ImGui::Render();drawn=true;
         }else if(movie){
             new_frame(sdl_renderer);
+            if(diagnostics.on())diagnostics.draw(diagnostic_session());
             ImGui::Render();drawn=true;
         }
         if(const std::string shot=movies->capture_due();!shot.empty())capture_path=shot;
@@ -2080,7 +2406,7 @@ struct Platform::Impl {
             // The presenter thread presents; this thread only ticks the UI.
             hud_overlay::presenting.store(false,std::memory_order_relaxed);
             presentation_clock.begin_frame(std::chrono::steady_clock::now(),presenter_tick_rate);
-            presenter_tick(true);
+            presenter_tick();
             return;
         }
         // Reserve the next presentation at frame START. SDL_RenderPresent may
@@ -2112,6 +2438,7 @@ struct Platform::Impl {
         const auto present_start=std::chrono::steady_clock::now();
         check(SDL_RenderPresent(renderer),"frame present");
         note_sdl_present(std::chrono::steady_clock::now()-present_start);
+        if(perf::on())perf::hub().present(perf::now_seconds());
         ++presentation_stats.presentations;
     }
 };
@@ -2128,12 +2455,17 @@ Platform::Platform(const PcSettings &settings,SaveSettings save,bool settings_on
     gdl::sound_engine_configure(settings.audio_sound_design=="enhanced"?Impl::sound_design_map():std::string());
     gdl::kill_sound_enabled.store(settings.audio_kill_sound=="on",std::memory_order_relaxed);
     impl->desired_render_options.store((settings.render_workers<<8)|settings.arcade_anisotropy());
+    // Choose the packs before the first renderer takes its texture revision.
+    // A change during compilation would discard that entire build.
+    textures::select(settings.hd_world_textures=="enhanced");
+    textures::select_hud(settings.hd_hud_textures=="enhanced");
     // Initialize video first so the window and D3D12 presenter (which starts SceneRenderer pipeline
     // compilation on its worker thread) come up immediately, overlapping with the slower gamepad/audio
     // subsystem enumeration (WGI/DirectInput/HIDAPI/WASAPI) below.
     check(SDL_Init(SDL_INIT_VIDEO),"SDL video initialization");
     probe_mark("sdl_video");
     impl->keys=impl->compile_keys(settings);
+    impl->rally_bindings.resolve(settings);
     impl->wait_for_frame=wait_for_frame;
     impl->window=SDL_CreateWindow("Gauntlet Dark Legacy \xE2\x80\x94 native PC port",settings.width,settings.height,SDL_WINDOW_RESIZABLE|SDL_WINDOW_HIGH_PIXEL_DENSITY|(wait_for_frame?SDL_WINDOW_HIDDEN:0));
     if(!impl->window)throw std::runtime_error(SDL_GetError());
@@ -2208,7 +2540,11 @@ Platform::Platform(const PcSettings &settings,SaveSettings save,bool settings_on
             }
         }
     }
-    if(!impl->presenter)impl->create_sdl_renderer();
+    if(!impl->presenter){
+        if(gpu::picture::scene_startup.load()==gpu::picture::SceneStartup::Preparing)
+            gpu::picture::scene_startup.store(gpu::picture::SceneStartup::Failed);
+        impl->create_sdl_renderer();
+    }
     probe_mark("presenter");
     check(SDL_InitSubSystem(SDL_INIT_GAMEPAD|SDL_INIT_AUDIO),"SDL gamepad/audio initialization");
     probe_mark("sdl_init");
@@ -2236,6 +2572,7 @@ Platform::Platform(const PcSettings &settings,SaveSettings save,bool settings_on
     callbacks.apply=[this](const PcSettings &next){impl->apply(next);};
     callbacks.save=[save](const PcSettings &next){if(!save)throw std::runtime_error("Settings cannot be saved in this session.");save(next);};
     callbacks.close_label=settings_only?"Close":"Resume game";
+    if(!settings_only)callbacks.companion_humans=[this]{return impl->companion_humans();};
     impl->settings_only=settings_only;
     callbacks.devices=[this] {
         std::vector<MenuGamepad> result;
@@ -2275,8 +2612,6 @@ Platform::Platform(const PcSettings &settings,SaveSettings save,bool settings_on
         }
         return names;
     };
-    textures::select(settings.hd_world_textures=="enhanced");
-    textures::select_hud(settings.hd_hud_textures=="enhanced");
     impl->movies->load_pack(movies::enhanced_folder());
     impl->movies->set_enabled(settings.hd_movies=="enhanced");
     probe_mark("movies");
@@ -2287,6 +2622,20 @@ Platform::Platform(const PcSettings &settings,SaveSettings save,bool settings_on
     probe_mark("menu");
     impl->render();
     probe_mark("render");
+}
+void Platform::wait_for_scene_renderer(){
+    namespace pic=gpu::picture;
+    if(pic::scene_startup.load()==pic::SceneStartup::Inactive)return;
+    std::cout<<"Preparing the graphics cache for the current settings..."<<std::endl;
+    // The presenter compiles and installs independently. Service window
+    // messages without accepting player input in this hidden process.
+    while(pic::scene_startup.load()==pic::SceneStartup::Preparing){
+        if(!impl->presenter||!impl->presenter->healthy())throw std::runtime_error("Graphics presenter stopped during preparation");
+        SDL_PumpEvents();
+        SDL_Delay(16);
+    }
+    if(pic::scene_startup.load()!=pic::SceneStartup::Installed)throw std::runtime_error("Scene renderer preparation failed");
+    std::cout<<"Graphics cache prepared"<<std::endl;
 }
 Platform::~Platform(){
     // The audio feeder reaches Impl through `impl`, which unique_ptr clears before ~Impl runs (libc++ reset): join it
@@ -2356,6 +2705,7 @@ static void note_menu_input(const SDL_Event &event){
 }
 
 bool Platform::pump() {
+    static const bool named=(perf::name_thread("window_ui"),true);(void)named;   // the F8 overlay's thread list
     ImGui::SetCurrentContext(impl->imgui);
 #ifdef _WIN32
     test_apply_rt();
@@ -2365,12 +2715,20 @@ bool Platform::pump() {
     impl->update_title_music();
     SDL_Event event;
     while(SDL_PollEvent(&event)) {
+        if(event.type==SDL_EVENT_AUDIO_DEVICE_REMOVED||event.type==SDL_EVENT_AUDIO_DEVICE_ADDED) {
+            // Reuse the settings-change path. Re-enumerate on the next
+            // audio block without losing the player's preferred device.
+            std::lock_guard lock(impl->audio_device_mutex);
+            impl->audio_devices_dirty=true;
+            if(gdl::MasterBus::get().output_changed(event.adevice,impl->desired_audio_device))
+                ++impl->audio_device_generation;
+        }
         if(event.type==SDL_EVENT_QUIT){impl->quit=true;return false;}
         if(event.type==SDL_EVENT_WINDOW_CLOSE_REQUESTED&&event.window.windowID==SDL_GetWindowID(impl->window)){impl->quit=true;return false;}
         if((event.type==SDL_EVENT_RENDER_DEVICE_RESET||event.type==SDL_EVENT_RENDER_TARGETS_RESET)&&
            event.render.windowID==SDL_GetWindowID(impl->window)) {
             impl->invalidate_guest_texture();
-            if(event.type==SDL_EVENT_RENDER_DEVICE_RESET)ImGui_ImplSDLRenderer3_DestroyDeviceObjects();
+            if(event.type==SDL_EVENT_RENDER_DEVICE_RESET){ImGui_ImplSDLRenderer3_DestroyDeviceObjects();hud_overlay::device_reset.store(true,std::memory_order_relaxed);}
         }
         if(impl->presenter&&event.window.windowID==SDL_GetWindowID(impl->window)) {
             if(event.type==SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED||event.type==SDL_EVENT_WINDOW_RESIZED||event.type==SDL_EVENT_WINDOW_ENTER_FULLSCREEN||
@@ -2391,8 +2749,14 @@ bool Platform::pump() {
         // focus. Say so where a player holding only a controller will see it.
         if(event.type==SDL_EVENT_WINDOW_FOCUS_LOST||event.type==SDL_EVENT_WINDOW_FOCUS_GAINED)
             SDL_SetWindowTitle(impl->window,impl->focused?"Gauntlet Dark Legacy":"Gauntlet Dark Legacy - click this window to play (controls are off while it is not focused)");
-        // [stock view] F9: the player's settings <-> the stock arcade picture (toggle_stock_view).
-        if(event.type==SDL_EVENT_KEY_DOWN&&!event.key.repeat&&event.key.scancode==SDL_SCANCODE_F9&&!impl->settings_only&&
+        // F8: the diagnostic overlay (GPU time per pass, processor time per thread). Under the options it stays as it is.
+        if(event.type==SDL_EVENT_KEY_DOWN&&!event.key.repeat&&event.key.scancode==SDL_SCANCODE_F8&&!impl->settings_only&&
+           !impl->menu->capturing()&&!impl->menu->is_open()) {
+            impl->diagnostics.toggle();
+            continue;
+        }
+        // [stock view] F10: the player's settings <-> the stock arcade picture (toggle_stock_view).
+        if(event.type==SDL_EVENT_KEY_DOWN&&!event.key.repeat&&event.key.scancode==SDL_SCANCODE_F10&&!impl->settings_only&&
            !impl->menu->capturing()&&!impl->menu->is_open()&&!impl->screen&&!Impl::split_mode.load()&&!impl->party_view) {
             impl->toggle_stock_view();   // not in a party: each player's own camera needs the scene renderer
             continue;
@@ -2455,9 +2819,13 @@ bool Platform::pump() {
         if(!impl->menu->is_open()&&impl->front.active()&&impl->front.process_event(event)){impl->handle_front_action();continue;}
         if(event.type==SDL_EVENT_KEY_DOWN&&std::find(impl->keyboard_releases.begin(),impl->keyboard_releases.end(),event.key.scancode)!=impl->keyboard_releases.end())continue;
         if(event.type==SDL_EVENT_TEXT_INPUT&&!impl->keyboard_releases.empty())continue;
+        if(!impl->menu->is_open()&&!impl->front.active())impl->track_rally_event(event);
+        // Every event goes to the SDL backend, menu open or not: it keeps its own button state (a mouse button released
+        // after the menu closed must still clear the backend's capture bit, SDL_CaptureMouse in its NewFrame) and window
+        // bookkeeping. With the menu closed the io queue is emptied so gameplay input never reaches a later menu frame.
+        // Withholding gameplay events from the backend saved nothing measurable and left the mouse captured (audit c_ui-6,
+        // 2026-12-17).
         ImGui_ImplSDL3_ProcessEvent(&event);
-        // The backend still receives window/mouse bookkeeping while hidden, but
-        // gameplay key/mouse events must not accumulate for a future menu frame.
         if(!impl->menu->is_open())ImGui::GetIO().ClearEventsQueue();
     }
     impl->menu->tick();
@@ -2475,7 +2843,19 @@ bool Platform::pump() {
             impl->ensure_multiplayer();
             auto &m=*impl->multiplayer;
             const std::string text=spec;const bool host=text.rfind("host:",0)==0;
-            if(stage==0) {
+            // GDL_PARTY_TEST_HOST_PLAYERS=N: the host opens its room once N heroes (its own and AI companions) play a
+            // level of its own game, so the party starts from a game with companions in it.
+            static const unsigned own_game=[]{const char *v=std::getenv("GDL_PARTY_TEST_HOST_PLAYERS");return v?unsigned(std::atoi(v)):0u;}();
+            const unsigned playing=unsigned(__builtin_popcount((impl->game_status.load(std::memory_order_relaxed)&StatusInPlay)>>4));   // in a level
+            // GDL_PARTY_TEST_HOST_WAIT=S: and only S seconds after that, so the level is under way (its intro waits for a press).
+            static const Uint64 own_wait=[]{const char *v=std::getenv("GDL_PARTY_TEST_HOST_WAIT");return v?Uint64(std::atoi(v))*1000u:0u;}();
+            static Uint64 own_since=0;
+            if(playing<own_game)own_since=0;else if(!own_since)own_since=SDL_GetTicks();
+            if(stage==0&&host&&(playing<own_game||SDL_GetTicks()-own_since<own_wait)) {
+                static unsigned shown=~0u;
+                if(shown!=playing){shown=playing;std::cout<<"Party test: host's own game has "<<playing<<" of "<<own_game<<" heroes"<<std::endl;}
+            } else if(stage==0) {
+                if(host&&own_game)std::cout<<"Party test: host's own game has "<<playing<<" heroes, AI seats 0x"<<std::hex<<unsigned(impl->ai_seats.load())<<std::dec<<std::endl;
                 if(const char *port=std::getenv("GDL_PARTY_TEST_PORT");port&&*port)m.set_lan_port(std::uint16_t(std::atoi(port)));
                 m.set_player_name(host?"TestHost":"TestGuest");
                 const bool ok=host?m.host_lan():m.join_endpoint(text.size()>5?text.substr(5):std::string());
@@ -2535,7 +2915,7 @@ bool Platform::pump() {
     impl->update_title_camera();   // [title camera]
     // Presenter mode: the menu's own tick. main.cpp presents only while the
     // game delivers frames; the menu must also work when it does not.
-    impl->presenter_tick(false);
+    impl->presenter_tick();
     return !impl->quit;
 }
 const std::array<PadState,4> &Platform::pads()const{return impl->input;}
@@ -2550,8 +2930,10 @@ PlatformInputDiagnostics Platform::input_diagnostics()const {
     return result;
 }
 const PcSettings &Platform::settings()const{return impl->settings;}
+uint64_t Platform::controller_revision()const{return impl->controller_revision;}
 std::vector<ControllerInfo> Platform::controllers()const {
     std::vector<ControllerInfo> result;
+    result.reserve(impl->devices.size());
     for(const auto &d:impl->devices) {
         ControllerInfo info;info.id=d.key;info.name=d.name;info.instance_id=d.id;
         for(unsigned p=0;p<4;++p)if(impl->assigned[p]==d.id)info.assigned_player=int(p);
@@ -2564,6 +2946,7 @@ void Platform::open_settings(){impl->open_menu();impl->read_inputs();}
 void Platform::start_quality_autodetect(){impl->start_quality_autodetect();}
 void Platform::menu_apply_and_save_for_test(const PcSettings &draft){
     ImGui::SetCurrentContext(impl->imgui);
+    if(impl->stock_view)impl->toggle_stock_view();   // the menu applies and saves the player's own settings
     std::string error;
     if(!impl->menu->apply_and_save_for_test(draft,error))throw std::runtime_error("menu Apply & save failed: "+error);
 }
@@ -2615,6 +2998,9 @@ void Platform::present_frame(const std::shared_ptr<const VideoFrame>& frame) {
         impl->reveal_frame();
         return;
     }
+    // After the presenter was lost (fall_back_to_sdl) the Direct3D 12 renderer's frames still carry no pixels (the
+    // picture stayed on the GPU): keep the window, the menu and the last software picture alive instead of throwing.
+    if(impl->presenter_lost&&frame&&frame->width&&frame->height&&frame->rgba.empty()){impl->render();return;}
     if(!frame||!frame->width||!frame->height||frame->width>16384||frame->height>16384||
        uint64_t(frame->width)*frame->height!=frame->rgba.size())
         throw std::runtime_error("invalid immutable guest framebuffer");
@@ -2641,8 +3027,8 @@ double Platform::audio_queue_ms() const {
     return double(impl->audio_queue_smooth.load(std::memory_order_relaxed));
 }
 void Platform::set_audio_reserve_ms(double ms){impl->audio_reserve_ms.store(float(std::clamp(ms,0.0,400.0)),std::memory_order_relaxed);}
-bool Platform::presentation_due()const {
-    return impl->presentation_clock.due(std::chrono::steady_clock::now(),impl->presenter?Impl::presenter_tick_rate:impl->presentation_cap());
+std::chrono::steady_clock::duration Platform::presentation_delay()const {
+    return impl->presentation_clock.delay(std::chrono::steady_clock::now(),impl->presenter?Impl::presenter_tick_rate:impl->presentation_cap());
 }
 void Platform::submit_audio(const float *stereo,size_t frames,unsigned source_rate,float frequency_ratio,unsigned channels) {
     if(!stereo||!frames)return;
@@ -2664,6 +3050,7 @@ void Platform::push_audio_record(const uint32_t *header,size_t header_words,cons
         throw std::runtime_error("host audio queue exceeded ten seconds; real-time scheduling is required");
 }
 void Platform::audio_feeder_main() {
+    gdl::perf::name_thread("audio");
 #ifdef _WIN32
     // Keep audio feeding above normal/background texture & shader workers so transitions never starve playback.
     SetThreadPriority(GetCurrentThread(),THREAD_PRIORITY_HIGHEST);
@@ -2733,11 +3120,7 @@ void Platform::feed_audio(const float *stereo,size_t frames,unsigned source_rate
             std::lock_guard lock(impl->audio_device_mutex);
             impl->opened_audio_generation=impl->audio_device_generation.load();
             if(!impl->desired_audio_device.empty()) {
-                int count=0;
-                if(SDL_AudioDeviceID *ids=SDL_GetAudioPlaybackDevices(&count)) {
-                    for(int i=0;i<count;++i)if(const char *name=SDL_GetAudioDeviceName(ids[i]))if(impl->desired_audio_device==name)chosen=ids[i];
-                    SDL_free(ids);
-                }
+                chosen=impl->find_audio_device_locked(impl->desired_audio_device);
                 std::cout<<"Audio output: "<<(chosen==SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK?"system default (\""+impl->desired_audio_device+"\" is not connected)":impl->desired_audio_device)<<std::endl;
             }
         }
@@ -2784,8 +3167,11 @@ void Platform::feed_audio(const float *stereo,size_t frames,unsigned source_rate
     const double queue_ms=double(queued)/double(bpf)*1000.0/double(source_rate);
     if(!impl->audio_mode_checked) {
         impl->audio_mode_checked=true;
-        const char *mode=std::getenv("GDL_AUDIO_CUSHION"); // "legacy" = the fixed 60 ms cushion, for before/after measurements
+        // For before/after measurements: "legacy" = the fixed 60 ms cushion; "plain" = the rate control without slow mode
+        // (below), as before 2026-12-17.
+        const char *mode=std::getenv("GDL_AUDIO_CUSHION");
         impl->audio_legacy=mode&&std::string(mode)=="legacy";
+        impl->audio_plain=mode&&std::string(mode)=="plain";
     }
     // Host playback only (captures and the guest are untouched): keep sound
     // seamless and pitch-stable across menu, disk-load, and level transitions.
@@ -2807,19 +3193,57 @@ void Platform::feed_audio(const float *stereo,size_t frames,unsigned source_rate
     const uint64_t backlog_bytes=uint64_t(source_rate)*bpf*3/4+uint64_t(double(source_rate)*reserve/1000.0)*bpf;
     const bool backlog=uint64_t(queued)>backlog_bytes;
     if(backlog){check(SDL_ClearAudioStream(impl->audio),"audio resync");++stats.resyncs;}
-    const bool dry=!queued;
+    // The DCS program runs in lockstep with board time: below 100% game speed its PCM arrives slower than real time and
+    // the +/-0.4% rate control cannot hold the queue. The stream then ran dry on nearly every block (80% speed: 4,643
+    // underrun blocks in a 30 s window, audit s_pacing-4, 2026-12-17), a crackle on every device period. The missing
+    // share of real time has to be filled; following the game's rate would drop music and voices in pitch (20% at 80%
+    // speed, almost four semitones) and leave them out of step with the host spot sounds, which play at real time. So
+    // the pitch stays: measure the production rate against the nominal one (0.5 s windows: block timing jitter stays
+    // near 1%); after 1 s below 97% ("slow mode") the low-queue slowdown may reach 2% (a third of a semitone, which
+    // absorbs a game at 98% or more without any gap), and a queue under one device period gets a faded silence cushion
+    // sized to the deficit, so the shortfall becomes one short gap about every half second instead of an underrun in
+    // every period. After 1 s above 99% the usual control takes over. Slow mode at full speed is harmless: the queue
+    // then holds its 110 ms and no cushion goes in.
+    // A gap of more than 100 ms between blocks (pause, menu, load) is a stall, not a slow game: the window starts again.
+    {
+        const auto now=std::chrono::steady_clock::now();
+        const double gap=impl->audio_last_feed==std::chrono::steady_clock::time_point{}?1.0:std::chrono::duration<double>(now-impl->audio_last_feed).count();
+        impl->audio_last_feed=now;
+        if(gap>0.1||backlog||impl->audio_legacy||impl->audio_plain){impl->audio_window_frames=0;impl->audio_window_s=0;}
+        else {
+            impl->audio_window_frames+=double(frames);impl->audio_window_s+=gap;
+            if(impl->audio_window_s>=0.5) {
+                const double ratio=impl->audio_window_frames/(impl->audio_window_s*double(source_rate)*double(frequency_ratio));
+                impl->audio_window_frames=0;impl->audio_window_s=0;
+                impl->audio_production=impl->audio_follow?0.5*impl->audio_production+0.5*ratio:ratio;
+                if(ratio<0.97){++impl->audio_slow_windows;impl->audio_fast_windows=0;}
+                else{impl->audio_slow_windows=0;impl->audio_fast_windows=ratio>0.99?impl->audio_fast_windows+1:0;}
+                if(!impl->audio_follow&&impl->audio_slow_windows>=2) {
+                    impl->audio_follow=true;
+                    std::cerr<<"Host audio: the game runs at "<<int(ratio*100.0+0.5)<<"% of real time; short faded gaps fill the shortfall\n";
+                }else if(impl->audio_follow&&impl->audio_fast_windows>=2) {
+                    impl->audio_follow=false;
+                    std::cerr<<"Host audio: the game is back at full speed\n";
+                }
+            }
+        }
+    }
+    // In slow mode a queue under one device period (about 10 ms) gets the cushion: one faded gap instead of an underrun
+    // in every period.
+    const bool slow=!impl->audio_legacy&&!impl->audio_plain&&impl->audio_follow;
+    const bool dry=!queued||(slow&&queue_ms<10.0);
     float target_trim=1.0f;
+    const float max_step=0.0003f;
     if(!impl->audio_legacy) {
         const double q_eff=backlog?0.0:queue_ms-reserve;
         if(q_eff<85.0) {
             const double t=std::clamp((85.0-q_eff)/60.0,0.0,1.0);
-            target_trim=float(1.0-0.0035*t);
+            target_trim=float(1.0-(slow?0.02:0.0035)*t);
         }else if(q_eff>135.0) {
             const double t=std::clamp((q_eff-135.0)/105.0,0.0,1.0);
             target_trim=float(1.0+0.0040*t);
             if(q_eff>240.0)target_trim=float(std::min(1.0060,1.0040+0.0020*(q_eff-240.0)/120.0));
         }
-        const float max_step=0.0003f;
         impl->audio_trim+=std::clamp(target_trim-impl->audio_trim,-max_step,max_step);
         if(std::abs(impl->audio_trim-1.0f)<1e-5f)impl->audio_trim=1.0f;
         if(impl->audio_trim!=1.0f)++stats.trimmed_blocks;
@@ -2836,10 +3260,15 @@ void Platform::feed_audio(const float *stereo,size_t frames,unsigned source_rate
     // smooth DRC refill to 110 ms so there is no large dead gap.
     const bool need_cushion=backlog||dry;
     if(need_cushion) {
-        const double pad_ms=impl->audio_legacy?60.0:((!stats.blocks||backlog||gain<0.005f)?impl->cushion_ms:40.0);
+        // Slow mode: the queue drains at (playback rate - production rate) of real time, so a cushion of half a second
+        // of that deficit lasts about half a second (80% speed with the 2% slowdown: 90 ms of silence twice a second; a
+        // plain 40 ms cushion would run out about five times a second); 40-150 ms.
+        const double slow_pad=std::clamp(500.0*(double(impl->audio_trim)-impl->audio_production),40.0,150.0);
+        const double pad_ms=impl->audio_legacy?60.0:((!stats.blocks||backlog||gain<0.005f)?impl->cushion_ms:slow?slow_pad:40.0);
         const size_t cushion_frames=size_t(double(source_rate)*pad_ms/1000.0);
-        const std::vector<float> silence(cushion_frames*channels,0.0f); // whole float frames
-        check(SDL_PutAudioStreamData(impl->audio,silence.data(),int(silence.size()*4)),"audio cushion");
+        const size_t need_samples=cushion_frames*channels;
+        if(impl->audio_silence_buf.size()<need_samples)impl->audio_silence_buf.assign(need_samples,0.0f); // whole float frames
+        check(SDL_PutAudioStreamData(impl->audio,impl->audio_silence_buf.data(),int(need_samples*4)),"audio cushion");
         stats.silence_ms+=pad_ms;
     }
     // Apply a 12 ms raised-cosine fade-in after a dry underrun or backlog resync so resuming audio never clicks.
@@ -2902,17 +3331,22 @@ void Platform::submit_dcs_audio(const int16_t *samples,size_t frames,uint32_t nu
     record.options=options;record.device_rate=unsigned(device_rate);record.device_channels=unsigned(std::max(device_channels,2));
     record.dither=dither;record.nominal_hz=rate.nominal_hz;record.frequency_ratio=rate.frequency_ratio;
     auto stereo=host_pcm_to_stereo_unity(samples,frames,record.source_rate);
-    std::vector<float> m,v;
+    const float *m_ptr=nullptr,*v_ptr=nullptr;
     if(options.stems()&&(music||voice)) {
         record.flags|=gdl::AudioEnhanceRecord::kStems;
-        if(music&&options.music!=AudioEnhanceOptions::Music::Original)m=host_pcm_to_stereo_unity(music,frames,record.source_rate);
-        if(voice&&options.voice!=AudioEnhanceOptions::Voice::Original)v=host_pcm_to_stereo_unity(voice,frames,record.source_rate);
-        if(!m.empty())record.flags|=gdl::AudioEnhanceRecord::kMusic;
-        if(!v.empty())record.flags|=gdl::AudioEnhanceRecord::kVoice;
+        auto convert_stem=[frames](const int16_t *src,std::vector<float> &dst){
+            dst.resize(frames*2);
+            for(size_t i=0;i<frames;++i){
+                dst[i*2]=float(src[i*2+1])*(1.0f/32768.0f);
+                dst[i*2+1]=float(src[i*2])*(1.0f/32768.0f);
+            }
+        };
+        if(music&&options.music!=AudioEnhanceOptions::Music::Original&&frames){convert_stem(music,impl->dcs_music_buf);m_ptr=impl->dcs_music_buf.data();record.flags|=gdl::AudioEnhanceRecord::kMusic;}
+        if(voice&&options.voice!=AudioEnhanceOptions::Voice::Original&&frames){convert_stem(voice,impl->dcs_voice_buf);v_ptr=impl->dcs_voice_buf.data();record.flags|=gdl::AudioEnhanceRecord::kVoice;}
     }
     record.gain_db=host_output_gain_db();
     record.inputs=gdl::AudioEnhanceInputs::current();
-    record.encode(stereo.data(),m.data(),v.data(),impl->enhance_record);
+    record.encode(stereo.data(),m_ptr,v_ptr,impl->enhance_record);
     push_audio_record(impl->enhance_record.data(),impl->enhance_record.size(),nullptr,0);
 }
 void Platform::set_title_playlist(std::function<std::vector<int16_t>(size_t)> load,size_t tracks) {
@@ -3039,7 +3473,7 @@ void Platform::set_split_mode(bool on) {
     Impl::split_off_request.store(false);   // this later choice supersedes a pending request
     if(Impl::split_mode.exchange(on)==on)return;
     if(on&&impl->stock_view){impl->toggle_stock_view();return;}   // back to the player's settings (re-applied with the scene renderer)
-    if(impl->presenter)Impl::apply_presentation_stages(impl->settings);
+    if(impl->presenter)impl->apply_presentation_stages(impl->settings);
 }
 bool Platform::front_end_start_black()const{return impl->front.start_black();}
 std::string Platform::front_end_transition(float *progress)const{return impl->front.transition_phase(progress);}
@@ -3053,6 +3487,19 @@ bool Platform::multiplayer_active()const{const auto *m=impl->shared_multiplayer(
 bool Platform::multiplayer_launched()const{const auto *m=impl->shared_multiplayer();return m&&m->launched();}
 unsigned Platform::multiplayer_local_player()const{const auto *m=impl->shared_multiplayer();return m?m->local_player():0;}
 std::uint16_t Platform::multiplayer_local_players()const{const auto *m=impl->shared_multiplayer();return m?m->local_player_mask():0;}
+int Platform::seat_of_controller(int controller)const{return impl->online_seat(controller);}
+int Platform::controller_of_seat(unsigned seat)const{return impl->controller_of_seat(seat);}
+bool Platform::multiplayer_hosting()const{const auto *m=impl->shared_multiplayer();return m&&m->hosting();}
+void Platform::note_companions_leaving(){impl->companions_leaving_note.store(true);}
+void Platform::set_ai_seats(std::uint8_t seats){impl->ai_seats.store(seats&0xFu,std::memory_order_relaxed);}
+void Platform::companion_cues(unsigned rally_mask,unsigned victory_mask,bool directed) {
+    if((rally_mask||victory_mask)&&!impl->stock_view)
+        impl->companion_cue.signal(rally_mask,victory_mask,SDL_GetTicks(),directed);
+}
+unsigned Platform::local_human_seats()const{
+    const unsigned local=multiplayer_active()?multiplayer_local_players():0xFu;
+    return local&~unsigned(impl->ai_seats.load(std::memory_order_relaxed));
+}
 bool Platform::take_multiplayer_launch() {
     if(!impl->multiplayer)return false;
     const bool requested=impl->multiplayer->take_launch_request();

@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <atomic>
 #include <mutex>
+#include <string>
 #include <vector>
 
 namespace gdl {
@@ -38,6 +39,18 @@ public:
         return open_locked(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK);
     }
     SDL_AudioDeviceID device() const { return dev_.load(); }
+    // SDL migrates a logical default output automatically. An explicitly
+    // opened endpoint instead keeps draining the mix silently after removal.
+    // SDL sends a removal for its logical id as well as the physical one.
+    bool output_changed(const SDL_AudioDeviceEvent &event, const std::string &preferred) {
+        if (event.recording || preferred.empty()) return false;
+        std::lock_guard<std::mutex> og(open_m_);
+        if (event.type == SDL_EVENT_AUDIO_DEVICE_REMOVED)
+            return event.which && event.which == dev_.load();
+        if (event.type != SDL_EVENT_AUDIO_DEVICE_ADDED || wanted_ == event.which) return false;
+        const char *name = SDL_GetAudioDeviceName(event.which);
+        return name && preferred == name;
+    }
     // The format streams must convert to (float, the device's channels and rate); false before a device is open.
     bool mix_spec(SDL_AudioSpec &out) const {
         std::lock_guard<std::mutex> lk(m_);
@@ -86,6 +99,7 @@ public:
         if (d && (SDL_WasInit(SDL_INIT_AUDIO) & SDL_INIT_AUDIO)) SDL_CloseAudioDevice(d);
         std::lock_guard<std::mutex> lk(m_);
         src_.clear();
+        paused_.store(false);
         mix_ = SDL_AudioSpec{};
         native_ = SDL_AudioSpec{};
         cfg_channels_ = cfg_freq_ = 0;
@@ -101,15 +115,21 @@ private:
     MasterBus() = default;
     SDL_AudioDeviceID open_locked(SDL_AudioDeviceID wanted) {
         if (dev_.load() && wanted_ == wanted) return dev_.load();
-        if (const SDL_AudioDeviceID old = dev_.exchange(0)) SDL_CloseAudioDevice(old);   // joins its thread: m_ is not held
-        wanted_ = 0;
         const SDL_AudioDeviceID d = SDL_OpenAudioDevice(wanted, nullptr);
         if (!d) return 0;
+        // Keep the old output working until the replacement can pull audio.
+        // Never let two device threads consume the same stream concurrently.
+        if (!SDL_PauseAudioDevice(d) || !SDL_SetAudioPostmixCallback(d, &MasterBus::postmix, this)) {
+            SDL_CloseAudioDevice(d);
+            return 0;
+        }
         SDL_AudioSpec native{};
         int frames = 0;
         if (!SDL_GetAudioDeviceFormat(d, &native, &frames) || native.freq <= 0 || native.channels <= 0) {
             native.format = SDL_AUDIO_F32; native.channels = 2; native.freq = 48000;   // corrected by the first block
         }
+        if (const SDL_AudioDeviceID old = dev_.exchange(0)) SDL_CloseAudioDevice(old);   // m_ is not held
+        wanted_ = 0;
         {
             std::lock_guard<std::mutex> lk(m_);
             native_ = native;
@@ -118,7 +138,10 @@ private:
             mix_.format = SDL_AUDIO_F32;
             for (auto &s : src_) SDL_SetAudioStreamFormat(s.stream, nullptr, &mix_);
         }
-        SDL_SetAudioPostmixCallback(d, &MasterBus::postmix, this);
+        if (!SDL_ResumeAudioDevice(d)) {
+            SDL_CloseAudioDevice(d);
+            return 0;
+        }
         wanted_ = wanted;
         dev_.store(d);
         return d;

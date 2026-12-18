@@ -22,6 +22,9 @@ const bool stop_on_untranslated=std::getenv("GDL_STOP_ON_UNTRANSLATED")!=nullptr
 struct Stats {
     uint64_t instructions=0,units=0,entries=0;
     std::set<uint32_t> distinct;
+    // Entry addresses already in `distinct`, direct-mapped: the widescreen gameplay variants enter the interpreter
+    // about 3 million times in benchmark1 at a few dozen addresses, and a std::set insert on each was measurable.
+    uint32_t seen[256]={};
     uint32_t expected_next=0;
     bool logged_cap=false;
     ~Stats() {
@@ -352,8 +355,10 @@ GuestInterpStats guest_interp_stats() {
     return {stats.instructions,stats.units,stats.entries,stats.distinct.size()};
 }
 
-void guest_interpret(uint8_t *rdram,recomp_context *ctx,uint32_t pc) {
-    auto &m=*static_cast<Machine*>(ctx->runtime);
+namespace {
+// One unit (see guest_interpret). Returns false when a helper owns the continuation (SYSCALL, BREAK, ERET), as the
+// generated "return;": the caller must then go back to the dispatcher.
+bool interpret_unit(Machine &m,uint8_t *rdram,recomp_context *ctx,uint32_t pc) {
     if((pc&0xc0000000u)!=0x80000000u) {
         const uint32_t physical=fetch_physical(m,pc); // may raise the TLB/address-error fetch exception
         if((uint64_t)physical+4>m.ram.size())
@@ -362,11 +367,15 @@ void guest_interpret(uint8_t *rdram,recomp_context *ctx,uint32_t pc) {
     }
     if(pc!=stats.expected_next) {
         ++stats.entries;
-        if(stats.distinct.insert(pc).second) {
-            if(stats.distinct.size()<=64)
-                std::fprintf(stderr,"GDL interpreter: running untranslated RAM code at 0x%08x (ra=0x%08x, word 0x%08x)\n",
-                    pc,(uint32_t)ctx->r31,fetch(m,pc));
-            else if(!stats.logged_cap){stats.logged_cap=true;std::fprintf(stderr,"GDL interpreter: more than 64 distinct addresses, further ones are only counted\n");}
+        uint32_t &seen=stats.seen[(pc>>2)&255u];
+        if(seen!=pc) {
+            seen=pc;
+            if(stats.distinct.insert(pc).second) {
+                if(stats.distinct.size()<=64)
+                    std::fprintf(stderr,"GDL interpreter: running untranslated RAM code at 0x%08x (ra=0x%08x, word 0x%08x)\n",
+                        pc,(uint32_t)ctx->r31,fetch(m,pc));
+                else if(!stats.logged_cap){stats.logged_cap=true;std::fprintf(stderr,"GDL interpreter: more than 64 distinct addresses, further ones are only counted\n");}
+            }
         }
     }
     ++stats.units;
@@ -376,9 +385,9 @@ void guest_interpret(uint8_t *rdram,recomp_context *ctx,uint32_t pc) {
     const uint32_t w=fetch(m,pc);
     if(!GDL_INSTRUCTION_IS_BRANCH(w)) {
         gdl_step(ctx,pc,w);
-        if(exec(rdram,ctx,pc,w))return;
+        if(exec(rdram,ctx,pc,w))return false;
         ctx->pc=pc+4;stats.expected_next=ctx->pc;
-        return;
+        return true;
     }
     // Control transfer: hook, condition/target captured before the delay
     // slot, link write, then the delay slot (only when taken for a likely
@@ -408,7 +417,7 @@ void guest_interpret(uint8_t *rdram,recomp_context *ctx,uint32_t pc) {
         }
         if(link)ctx->r31=S32G(pc+8);
     }
-    if(likely&&!taken){ctx->pc=pc+8;stats.expected_next=ctx->pc;return;}
+    if(likely&&!taken){ctx->pc=pc+8;stats.expected_next=ctx->pc;return true;}
     ctx->in_delay_slot=1;ctx->branch_pc=pc;
     const uint32_t d=fetch(m,pc+4);
     if(GDL_INSTRUCTION_IS_BRANCH(d)) {
@@ -416,8 +425,36 @@ void guest_interpret(uint8_t *rdram,recomp_context *ctx,uint32_t pc) {
         unsupported(ctx,pc+4,d); // a branch in a delay slot is undefined; the translator rejects it too
     }
     gdl_step(ctx,pc+4,d);
-    if(exec(rdram,ctx,pc+4,d))return;
+    if(exec(rdram,ctx,pc+4,d))return false;
     ctx->in_delay_slot=0;
     ctx->pc=taken?target:pc+8;stats.expected_next=ctx->pc;
+    return true;
+}
+} // namespace
+
+void guest_interpret(uint8_t *rdram,recomp_context *ctx,uint32_t pc) {
+    interpret_unit(*static_cast<Machine*>(ctx->runtime),rdram,ctx,pc);
+}
+
+void guest_interpret_run(uint8_t *rdram,recomp_context *ctx,uint32_t pc) {
+    auto &m=*static_cast<Machine*>(ctx->runtime);
+    // gdl_dispatch, given the next PC, would: retire the pending instruction, reject a misaligned PC, offer it to
+    // pc_hook, look for a translated chunk and, finding none, hand an eligible RAM address straight back here.
+    // While that is the outcome, stay here instead. Skipping the dispatcher's retirement only leaves the instruction
+    // pending for the next unit's own hook, which retires it exactly as the dispatcher would (or, inside a proved
+    // quiet interval, defers it as it does between two translated instructions). The next unit's hook therefore
+    // makes the same decisions: interrupts, host poll, slice and budget stops. A pc_hook sees every dispatched PC,
+    // so with one installed every unit still goes back through the dispatcher. The bound only keeps a guest loop
+    // that never reaches translated code from staying here unobserved; returning is always exact.
+    // Each unit was a dispatcher round trip with the fully hooked instruction path (the widescreen gameplay
+    // variants: about 13 units per EnemyIsOnScreen call, 37 million units in one benchmark1 replay).
+    for(unsigned n=0;n<4096u;++n) {
+        if(!interpret_unit(m,rdram,ctx,pc))return;
+        const uint32_t next=ctx->pc,low=next&0x1fffffffu;
+        if(ctx->in_delay_slot||(next&3)||m.pc_hook||(low>=0x1fc00000u&&low<0x1fc80000u)||   // boot ROM: dispatcher stop
+           m.find_function(next)||!guest_interp_eligible(m,next))return;
+        ctx->pc_bias=(next>=0xa0000000u&&next<0xc0000000u)?0x20000000u:0;
+        pc=next;
+    }
 }
 }

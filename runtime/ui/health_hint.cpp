@@ -212,7 +212,10 @@ void draw(ImDrawList *list, ImVec2 pos, ImVec2 size, float ui_scale, bool side_b
         const float glyph_w512 = prompt_glyph(seat, ImVec2(0, 0), glyph_px, false) / sx;
         const float text_w512 = atlas_text ? atlas_text_width(label_text, kTextH) : font->CalcTextSizeA(text_px, FLT_MAX, 0, label_text).x / sx;
         const float w512 = glyph_w512 + kGap + text_w512;
-        float x512 = std::clamp(plate_l512 + kHealthX - w512 * 0.5f, plate_l512 + 52.0f, plate_r512 - w512 - 3.0f);
+        // Not std::clamp: a wide keycap ("Num Enter") makes the upper bound smaller than the lower one, which std::clamp
+        // may not be given (hardened standard libraries abort). Same result as before for every width.
+        const float x_want = plate_l512 + kHealthX - w512 * 0.5f, x_lo = plate_l512 + 52.0f, x_hi = plate_r512 - w512 - 3.0f;
+        float x512 = x_want < x_lo ? x_lo : x_hi < x_want ? x_hi : x_want;
         float mid_y = pic.y + (384.0f - row_mid512) * sy;
         if (anchors) {   // Minimal HUD: just above the strip, on its HEALTH column
             x512 = ((*anchors)[size_t(p)].x - pic.x) / sx - w512 * 0.5f;

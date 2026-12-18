@@ -52,7 +52,7 @@ struct Availability {
 
 // Folder the vendor DLLs are loaded from. Default: <folder of the executable>\runtime_dlls.
 void setDllFolder(const std::wstring& folder);
-const std::wstring& dllFolder();
+std::wstring dllFolder();   // a copy: setDllFolder() may run on another thread
 
 // Development switch: accept DLLs whose signature cannot be verified (never set in a release build).
 void setAllowUnsignedDlls(bool allow);

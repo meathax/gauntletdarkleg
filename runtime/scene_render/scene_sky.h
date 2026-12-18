@@ -27,6 +27,7 @@
 #include <d3dcompiler.h>
 
 #include "scene_sky_shaders.h"
+#include "scene_weather.h"
 
 #include <algorithm>
 #include <cmath>
@@ -99,7 +100,7 @@ inline SkyRealm sky_realm(int realm) {
     }
 }
 
-struct SkyConstants {             // HLSL SkyCB, 464 bytes
+struct SkyConstants {             // HLSL SkyCB, 496 bytes
     float v2w[3][4] = {};
     float viewp[4] = {}, screen[4] = {}, rtsize[4] = {}, frame[4] = {};
     float sun[4] = {}, sun_col[4] = {}, haze[4] = {}, haze_tint[4] = {}, backdrop[4] = {};
@@ -107,8 +108,10 @@ struct SkyConstants {             // HLSL SkyCB, 464 bytes
     float fogm[4] = {}, fogp[4] = {}, hcl[4] = {}, hcl2[4] = {}, body[4] = {}, body2[4] = {}, dbg[4] = {}, edge[4] = {};
     float land[4] = {}, ridge[4] = {}, landp[4] = {}, edge2[4] = {};
     float focusw[4] = {};          // world x, z of the players' centroid, 1 when known, -
+    float storm[4] = {};           // light through broken cloud (rgb), overcast strength
+    float strike[4] = {};          // azimuth unit vector (xz), pulse, storm seed
 };
-static_assert(sizeof(SkyConstants) == 464);
+static_assert(sizeof(SkyConstants) == 496);
 
 // What the renderer passes for one frame.
 struct SkyFrame {
@@ -132,6 +135,9 @@ struct SkyFrame {
     bool has_focus = false;             // the players' centroid (world x, z) is known (focus_xz)
     float focus_xz[2] = {};
     float panorama = 0.0f;              // test hook (GDL_SCENE_SKY_PANORAMA): every pixel shows the sky, rays lifted by this much
+    weather::Kind weather_kind = weather::kDry;
+    float weather_strength = 0.0f;
+    float lightning = 0.0f;
 };
 
 class SkyPass {
@@ -209,6 +215,9 @@ public:
     // recorded before this call are never handed out again (frames in flight would bring the old level's sky back for a few frames),
     // and the cloud history starts afresh.
     void reset_history() { reset_ = true; ++epoch_; hist_valid_ = false; prev_valid_ = false; sky_hold_ = 0; }
+    // split screen pane switch: only the cloud history belongs to the other camera. The epoch stays, or read_back would
+    // reject every table for as long as two panes are drawn (no sky table, so no cloud deck and no void facts)
+    void reset_pane_history() { reset_ = true; hist_valid_ = false; prev_valid_ = false; }
 
     // The constants of a frame for a quality level and target size, as the shaders read them (also the specification the fog tests check).
     static SkyConstants make_constants(const SkyFrame& f, int quality, uint32_t w, uint32_t h, SkyRealm* realm_out = nullptr, float* ref_out = nullptr) {
@@ -278,10 +287,40 @@ public:
         k.flags[2] = art.openness > 0.0f ? (quality > 1 ? 1.0f : 0.75f) : 0.35f;   // space keeps its stars sharp
         k.flags[3] = 0.010f;
         // high clouds (open realms): slab above the playfield; shadows on far art (all tiers), the march of the sky pixels (ultra)
-        const bool high = art.hcloud > 0.0f && art.openness > 0.5f && !std::getenv("GDL_SCENE_SKY_NO_HIGH_CLOUDS");
+        // The outdoor castle shares its sky preset with the halls. Only a live rain profile opens the courtyard sky.
+        const bool courtyard = f.realm == 1 && f.weather_kind == weather::kRain && f.weather_strength > 0.0f;
+        const bool high = ((art.hcloud > 0.0f && art.openness > 0.5f) || courtyard) && !std::getenv("GDL_SCENE_SKY_NO_HIGH_CLOUDS");
         k.hcl[0] = high ? 1.0f : 0.0f;
         k.hcl[1] = floor_y + art.cloud_alt * ref; k.hcl[2] = k.hcl[1] + 1.1f * ref; k.hcl[3] = art.hcloud;
         k.hcl2[0] = 1.6f / ref; k.hcl2[1] = 0.010f * ref; k.hcl2[2] = quality > 1 ? 0.22f : 0.16f; k.hcl2[3] = 0.55f / ref;
+        if (high && f.weather_kind != weather::kDry && f.weather_strength > 0.0f) {
+            // The weather profile has already suppressed sheltered maps. Keep the light of each realm in the gaps.
+            const float w = std::clamp(f.weather_strength, 0.0f, 1.0f);
+            const auto overcast = [&](float r, float g, float b) {
+                k.storm[0] = r; k.storm[1] = g; k.storm[2] = b; k.storm[3] = w;
+            };
+            switch (f.weather_kind) {
+                case weather::kRain:      overcast(0.36f, 0.46f, 0.66f); break;  // steel blue
+                case weather::kBlizzard:  overcast(0.66f, 0.80f, 0.93f); break;
+                case weather::kSandstorm: overcast(0.86f, 0.53f, 0.27f); break;
+                case weather::kEmbers:    overcast(0.66f, 0.24f, 0.14f); break;
+                default: break;
+            }
+            if (courtyard) k.flags[1] = background ? 1.0f : 0.5f;
+            k.hcl[3] += (0.76f - k.hcl[3]) * w;
+            k.hcl2[0] *= 1.0f + 0.55f * w;
+            k.hcl2[1] = 0.046f;       // noise cells per second, independent of camera zoom and changing gusts
+            k.hcl2[2] += 0.10f * w;
+            k.haze[0] *= 1.0f + 0.45f * w;   // preserve playfield exclusion and the realm opacity cap
+            for (int i = 0; i < 3; ++i) k.fogm[i] += (k.storm[i] * 0.64f - k.fogm[i]) * (0.58f * w);
+            if (f.lightning > 0.0f && f.weather_kind == weather::kRain) {
+                // One channel per storm, stable across return strokes and camera turns.
+                const float seed = std::floor(f.time / weather::kLightningPeriod) + f.realm * 17.0f + f.level;
+                const float az = std::atan2(sw[2], sw[0]) + 0.52f * std::sin(seed * 2.39f);
+                k.strike[0] = std::cos(az); k.strike[1] = std::sin(az);
+                k.strike[2] = std::clamp(f.lightning, 0.0f, 1.0f); k.strike[3] = seed;
+            }
+        }
         k.dbg[0] = f.panorama;
         // raised-camera card test of the sky decks (scene_sky_shaders.h); GDL_SCENE_SKY_BOWL=0 turns it and the bowl skip (scene_sky.inl) off
         static const bool bowl_off = std::getenv("GDL_SCENE_SKY_BOWL") && std::atoi(std::getenv("GDL_SCENE_SKY_BOWL")) == 0;

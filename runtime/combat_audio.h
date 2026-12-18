@@ -34,6 +34,13 @@ struct PendingGoreCue {
     const char *name = nullptr;  // static literal under bank "GORE"
     float pos[3] = {0.f, 0.f, 0.f};
     float game_time = 0.f;
+    // Destruction layers (destruction_audio.h) only; plain gore cues keep the defaults and play exactly as before.
+    bool layer = false;                // shaped host layer: seeded clip/pitch pick, never steals or delays game voices
+    const char *bank = nullptr;        // nullptr = "GORE"
+    const char *fallback = nullptr;    // played instead when the map has no rule for bank/name (static literal)
+    const char *fallback_bank = nullptr;
+    uint32_t seed = 0;
+    float pitch = 1.f, gain = 1.f, delay = 0.f;
 };
 
 inline std::mutex &gore_cue_mutex() { static std::mutex m; return m; }
@@ -49,6 +56,17 @@ inline void push_gore_cue(const char *name, const float pos[3], float game_time)
     if (pos) { c.pos[0] = pos[0]; c.pos[1] = pos[1]; c.pos[2] = pos[2]; }
     c.game_time = game_time;
     q.push_back(c);
+}
+
+// Destruction layer (destruction_audio.h); same queue and bound as push_gore_cue. Returns whether it was queued.
+inline bool push_gore_layer(const PendingGoreCue &c) {
+    if (!c.name || !hd_gore_audio_active.load(std::memory_order_relaxed)) return false;
+    std::lock_guard<std::mutex> lock(gore_cue_mutex());
+    auto &q = gore_cue_queue();
+    if (q.size() >= 64) return false;
+    q.push_back(c);
+    q.back().layer = true;
+    return true;
 }
 
 inline void drain_gore_cues(std::vector<PendingGoreCue> &out) {

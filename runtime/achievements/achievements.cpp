@@ -1,12 +1,15 @@
-#include <atomic>
 // Achievements tracker. Guest RAM addresses: docs/game_state_map.md and docs/achievements.md (all read only).
 #include "achievements.h"
 #include "rl_client.h"
 
+#include "../perf_hub.h"
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <filesystem>
@@ -14,9 +17,10 @@
 #include <iostream>
 #include <map>
 #include <sstream>
+#include <thread>
+#include <utility>
 
 namespace gdl::achievements {
-static std::atomic<unsigned> g_player_mask{0xFu};   // seats whose deeds count (Tracker::set_player_mask)
 
 const char *tier_name(Tier tier) {
     switch (tier) {
@@ -109,14 +113,162 @@ float as_float(uint32_t v) { float f; std::memcpy(&f, &v, 4); return f; }
 int64_t unix_now() {
     return std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
 }
+
+// Writes `text` to `file` through a temporary file and a rename. False (with a message) when it could not.
+bool write_file(const std::string &file, const std::string &text) {
+    const auto path = std::filesystem::u8path(file);
+    std::error_code ec;
+    std::filesystem::create_directories(path.parent_path(), ec);
+    auto temp = path;
+    temp += ".tmp";
+    {
+        std::ofstream out(temp, std::ios::binary | std::ios::trunc);
+        out << text;
+        out.close(); // Buffered errors can first appear when flushing on close.
+        if (!out) {
+            std::cerr << "Achievements: cannot write " << temp.string() << std::endl;
+            std::filesystem::remove(temp, ec);
+            return false;
+        }
+    }
+    std::filesystem::rename(temp, path, ec);
+    if (ec) {
+        std::cerr << "Achievements: cannot save " << path.string() << ": " << ec.message() << std::endl;
+        std::filesystem::remove(temp, ec);
+        return false;
+    }
+    return true;
+}
+
+// File saves and every RecompLauncher pipe operation, on a thread of their own. Tracker::poll runs on the simulation
+// thread (from the host poll, about 4,000 times a second): it used to write the file there every 10 s in combat
+// (create_directories, write, close, rename: 1-10 ms on NTFS with a virus scanner), peek the launcher pipe on every
+// poll, and reconnect there (up to four 1 s pipe waits) when the launcher went away. Now it only hands over the file
+// image and the event names. Started on first use; a run without a save file and without RL_SESSION never starts it.
+class Io {
+public:
+    ~Io() { stop(); }
+    void configure(const std::string &file, const std::string &version) {
+        std::lock_guard lock(m_);
+        file_ = file;
+        version_ = version;
+        const char *session = std::getenv("RL_SESSION");
+        launcher_wanted_ = session && *session;
+        if (launcher_wanted_) { connect_now_ = true; start_locked(); }
+    }
+    // Every key unlocked so far: sent again whenever the launcher (re)connects (an unlock fires once).
+    void unlocked(const std::string &key) {
+        std::lock_guard lock(m_);
+        unlocked_.push_back(key);
+    }
+    void event(const std::string &key, uint64_t frame) {
+        std::lock_guard lock(m_);
+        if (!launcher_wanted_) return;
+        events_.emplace_back(key, frame);
+        cv_.notify_one();
+    }
+    void frame(uint64_t f) { frame_.store(f, std::memory_order_relaxed); }
+    // The newest file image replaces one not yet written.
+    void save(std::string text) {
+        std::unique_lock lock(m_);
+        if (file_.empty()) return;
+        if (quit_) {   // the thread has stopped (process exit): write here
+            const std::string file = file_;
+            lock.unlock();
+            if (!write_file(file, text)) failed_.store(true, std::memory_order_relaxed);
+            return;
+        }
+        image_ = std::move(text);
+        have_image_ = true;
+        start_locked();
+        cv_.notify_one();
+    }
+    // Waits until every image handed over is on disk. Without the thread: nothing is pending.
+    void wait_saved() {
+        std::unique_lock lock(m_);
+        idle_.wait(lock, [&] { return !have_image_ && !writing_; });
+    }
+    // A write failed since the last call (the tracker keeps its changes and tries again later).
+    bool take_failure() { return failed_.exchange(false, std::memory_order_relaxed); }
+    void stop() {
+        {
+            std::lock_guard lock(m_);
+            quit_ = true;
+            cv_.notify_one();
+        }
+        if (thread_.joinable()) thread_.join();
+    }
+
+private:
+    void start_locked() {
+        if (!thread_.joinable() && !quit_) thread_ = std::thread([this] { run(); });
+    }
+    void run() {
+        using clock = std::chrono::steady_clock;
+        gdl::perf::name_thread("achievements");
+        LauncherClient launcher;
+        clock::time_point last_connect{};
+        std::unique_lock lock(m_);
+        for (;;) {
+            // Launcher messages ("list") are answered within 100 ms; without a launcher the thread only wakes for work.
+            const auto has_work = [&] { return quit_ || have_image_ || !events_.empty() || connect_now_; };
+            if (launcher_wanted_) cv_.wait_for(lock, std::chrono::milliseconds(100), has_work);
+            else cv_.wait(lock, has_work);
+            std::string image, file = file_;
+            const bool write = have_image_;
+            if (write) { image.swap(image_); have_image_ = false; writing_ = true; }
+            std::vector<std::pair<std::string, uint64_t>> events;
+            events.swap(events_);
+            const bool wanted = launcher_wanted_, connect_now = connect_now_;
+            connect_now_ = false;
+            const std::string version = version_;
+            const bool quit = quit_;
+            lock.unlock();
+            if (write) {
+                if (!write_file(file, image)) failed_.store(true, std::memory_order_relaxed);
+                lock.lock();
+                writing_ = false;
+                if (!have_image_) idle_.notify_all();
+                lock.unlock();
+            }
+            if (wanted && !quit) {
+                const auto now = clock::now();
+                bool resent = false;
+                if (!launcher.connected() && (connect_now || now - last_connect > std::chrono::seconds(30))) {
+                    last_connect = now;
+                    if (launcher.connect(version)) {
+                        std::vector<std::string> keys;
+                        { std::lock_guard relock(m_); keys = unlocked_; }
+                        const uint64_t f = frame_.load(std::memory_order_relaxed);
+                        for (const auto &key : keys) launcher.event("ach_" + key, f);
+                        resent = true;   // covers `events`: unlocked() is called before event() for every key
+                    }
+                }
+                if (!resent) for (const auto &[key, f] : events) launcher.event("ach_" + key, f);
+                launcher.pump();
+            }
+            lock.lock();
+            if (quit_ && !have_image_) return;
+        }
+    }
+
+    std::mutex m_;
+    std::condition_variable cv_, idle_;
+    std::thread thread_;
+    std::string file_, version_, image_;
+    std::vector<std::string> unlocked_;
+    std::vector<std::pair<std::string, uint64_t>> events_;
+    std::atomic<uint64_t> frame_{0};
+    std::atomic<bool> failed_{false};
+    bool have_image_ = false, writing_ = false, quit_ = false, launcher_wanted_ = false, connect_now_ = false;
+};
 }  // namespace
 
 struct Tracker::State {
     std::string file, version;
     bool loaded = false, tracking = true, dirty = false;
     std::string paused_reason;
-    LauncherClient launcher;
-    std::chrono::steady_clock::time_point last_save{}, last_connect{};
+    std::chrono::steady_clock::time_point last_save{};
 
     // persisted
     std::map<std::string, int64_t> unlocked;          // key -> unix time
@@ -135,6 +287,7 @@ struct Tracker::State {
     }
 
     // per session (not persisted)
+    std::atomic<unsigned> player_mask{0xFu};
     uint32_t last_frame = ~0u, last_state = 0, level = ~0u;
     struct Player {
         bool tracked = false, turbo_full = false;
@@ -187,18 +340,19 @@ struct Tracker::State {
         dirty = true;
         last_save = {};   // save at the end of this poll: an unlock lost to a crash would fire (and pop up) again
         std::cout << "Achievement unlocked: " << d.title << " (" << d.points << ")" << std::endl;
-        launcher.event(std::string("ach_") + d.key, frame);
+        io.unlocked(d.key);
+        io.event(d.key, frame);
     }
     void unlock_id(int id, uint64_t frame) {
         for (const auto &d : definitions()) if (d.id == id) { unlock(d, frame); return; }
     }
     void check_counts(uint64_t frame) {
-        for (const auto &d : definitions())
-            if (!unlocked.count(d.key) && d.target > 0 && progress(d) >= d.target) {
-                // single-moment achievements unlock where they happen, not from progress
-                if (d.target == 1 && d.id != 1) continue;
-                unlock(d, frame);
-            }
+        // Single events unlock at the event site. Only look up an unlock
+        // key when its numeric threshold has actually been reached.
+        for (const auto &d : definitions()) {
+            if (!d.target || (d.target == 1 && d.id != 1)) continue;
+            if (progress(d) >= d.target) unlock(d, frame);
+        }
     }
 
     // ---- persistence: simple key=value lines ----
@@ -238,8 +392,7 @@ struct Tracker::State {
             }
         }
     }
-    void save_file() {
-        if (file.empty()) return;
+    std::string file_image() const {
         std::ostringstream o;
         o << "# Gauntlet Dark Legacy: Recompiled achievements. Lifetime totals; edit at your own risk.\n";
         o << "kills=" << kills << "\ngenerators=" << generators << "\ntreasure=" << treasure << "\nkeys=" << keys
@@ -251,31 +404,18 @@ struct Tracker::State {
         for (const auto &[key, h] : heroes)
             o << "hero." << key << "=" << h.kills << "," << h.generators << "," << h.treasure << "," << h.potions << ","
               << h.levels << "," << uint64_t(h.seconds) << "\n";
-        const auto path = std::filesystem::u8path(file);
-        std::error_code ec;
-        std::filesystem::create_directories(path.parent_path(), ec);
-        auto temp = path;
-        temp += ".tmp";
-        {
-            std::ofstream out(temp, std::ios::binary | std::ios::trunc);
-            out << o.str();
-            if (!out) {
-                std::cerr << "Achievements: cannot write " << temp.string() << std::endl;
-                out.close(); std::filesystem::remove(temp, ec);
-                last_save = std::chrono::steady_clock::now();   // retry in 10 s, not on every poll
-                return;
-            }
-        }
-        std::filesystem::rename(temp, path, ec);
-        if (ec) {
-            std::cerr << "Achievements: cannot save " << path.string() << ": " << ec.message() << std::endl;
-            std::filesystem::remove(temp, ec);
-            last_save = std::chrono::steady_clock::now();
-            return;
-        }
+        return o.str();
+    }
+    // Hands the current totals to the I/O thread. A failed write comes back through Io::take_failure (poll), which
+    // marks the totals changed again: the next try is 10 s later, as before.
+    void save_file() {
+        if (file.empty()) return;
+        io.save(file_image());
         dirty = false;
         last_save = std::chrono::steady_clock::now();
     }
+
+    Io io;   // last member: its thread stops first
 };
 
 Tracker::Tracker() : s_(std::make_unique<State>()) {}
@@ -292,14 +432,13 @@ void Tracker::load(const std::string &file, const std::string &version) {
     s_->version = version;
     s_->load_file();
     s_->loaded = true;
-    if (s_->launcher.connect(version))
-        for (const auto &[key, when] : s_->unlocked) s_->launcher.event("ach_" + key, 0);   // resend: an unlock fires once
-    s_->last_connect = std::chrono::steady_clock::now();
+    for (const auto &[key, when] : s_->unlocked) s_->io.unlocked(key);
+    s_->io.configure(file, version);   // with RL_SESSION: connects and resends every unlock on the I/O thread
     std::cout << "Achievements: " << s_->unlocked.size() << " of " << definitions().size() << " unlocked ("
               << (file.empty() ? std::string("not saved") : file) << ")" << std::endl;
 }
 
-void Tracker::set_player_mask(unsigned mask) { g_player_mask.store(mask & 0xFu, std::memory_order_relaxed); }
+void Tracker::set_player_mask(unsigned mask) { s_->player_mask.store(mask & 0xFu, std::memory_order_relaxed); }
 void Tracker::set_tracking(bool on, const std::string &reason) {
     std::lock_guard lock(mutex_);
     s_->tracking = on;
@@ -310,10 +449,10 @@ void Tracker::poll(const ReadWord &read) {
     std::lock_guard lock(mutex_);
     State &s = *s_;
     if (!s.loaded || !s.tracking) return;
-    s.launcher.pump();
     const uint32_t frame = read(G_FRAME);
     if (frame == s.last_frame) return;
     s.last_frame = frame;
+    s.io.frame(frame);
     const uint32_t state = read(G_STATE), level = read(G_LEVEL);
     const uint32_t in_game = read(G_IN_GAME) & 0xFu;
     const float now = as_float(read(G_TIME));
@@ -324,12 +463,17 @@ void Tracker::poll(const ReadWord &read) {
     // ---- level entry ----
     if (playing && level != s.level) {
         s.level = level;
+        s.recent_kills.clear();
+        s.creature_state.clear();
         s.level_hit = s.level_fall = s.level_magic_used = false;
         s.level_start = now;
         s.level_type = int32_t(read(G_LEVEL_TYPE));
         for (auto &pl : s.players) { pl.turbo_full = false; pl.magic_blast_until = -1.0f; pl.magic_blast_kills = 0; }
         const int realm = int(level >> 8);
-        if (realm >= 1 && realm <= 11) s.realms_seen |= 1u << realm;
+        if (realm >= 1 && realm <= 11 && !(s.realms_seen & (1u << realm))) {
+            s.realms_seen |= 1u << realm;
+            s.dirty = true;
+        }
         if (realm == 12) {
             const uint32_t bit = (level & 0xFFu) < 32 ? 1u << (level & 0xFFu) : 0u;   // shift by >= 32 is undefined
             if (bit && !(s.secrets & bit)) { s.secrets |= bit; s.dirty = true; }
@@ -339,30 +483,49 @@ void Tracker::poll(const ReadWord &read) {
     if (!playing && state != kStateTally && (state & 0xC000u) != 0x4000u) s.level = ~0u;   // attract / boot: forget the level
 
     // ---- players ----
+    const unsigned personal = in_game & s.player_mask.load(std::memory_order_relaxed);
     for (unsigned p = 0; p < 4; ++p) {
         const uint32_t base = G_PLAYERS + p * kPlayerSize;
         State::Player &pl = s.players[p];
         const uint32_t pstate = read(base + P_STATE);
-        const bool present = ((in_game >> p) & 1u) && ((g_player_mask.load(std::memory_order_relaxed) >> p) & 1u) && pstate != 0 && (state & 0xC000u) == 0x4000u;
+        const bool present = ((in_game >> p) & 1u) && pstate != 0 && (state & 0xC000u) == 0x4000u;
         if (!present) { pl = {}; continue; }
+        const uint32_t magic_held = read(base + P_MAGIC_HELD);
+        const float health = as_float(read(base + P_HEALTH));
+        // Challenges that require the whole party to avoid hits, falls or
+        // magic still observe companions and remote players.
+        const bool live = playing && pstate == 1 && pl.state == 1;
+        const bool cast = live && magic_held < pl.magic_held && pl.magic_held - magic_held <= 2;
+        if (live && std::isfinite(health) && std::isfinite(pl.health) && health - pl.health <= -2.0f) s.level_hit = true;
+        if (playing && (pstate == 10 || pstate == 11) && pl.state == 1) s.level_fall = true;
+        if (cast) s.level_magic_used = true;
+        if (!(personal & (1u << p))) {
+            // Start fresh personal counters if a human takes over later.
+            pl = {};
+            pl.state = pstate; pl.health = health; pl.magic_held = magic_held;
+            continue;
+        }
         const uint32_t kills = read(base + P_KILLS), gens = read(base + P_GENERATORS), gold = read(base + P_TREASURE),
-                       keys = read(base + P_KEYS), pots = read(base + P_POTIONS), magic_held = read(base + P_MAGIC_HELD),
+                       keys = read(base + P_KEYS), pots = read(base + P_POTIONS),
                        runes = uint32_t(popcount(read(base + P_RUNES) & 0x1FFFu));
-        const float health = as_float(read(base + P_HEALTH)), rage = as_float(read(base + P_RAGE));
-        if (!pl.tracked) {
-            // first sight of this hero (joined, or a saved hero loaded): its counters are the baseline
+        const float rage = as_float(read(base + P_RAGE));
+        // A mid-level drop-in goes through passport entry and character
+        // selection while everyone else is still playing. PassportPlayerLoad
+        // copies lifetime totals into the record during those states.
+        if (!pl.tracked || (pstate >= 2 && pstate <= 5)) {
             pl = {};
             pl.tracked = true;
             pl.kills = kills; pl.generators = gens; pl.treasure = gold; pl.keys = keys; pl.potions = pots; pl.runes = runes;
             pl.magic_held = magic_held;
             pl.health = health;
+            pl.seen_at = now;
             pl.rage = rage;
             pl.turbo_full = std::isfinite(rage) && rage >= 99.0f;
             for (int i = 0; i < 10; ++i) pl.secs[i] = as_float(read(base + P_POWERUPS + i * 16));
             pl.state = pstate;
             continue;
         }
-        // Only gains made in play count: counters reset or a saved hero loads outside the play state.
+        // Only gains made in play count.
         auto gain = [playing](uint32_t now_v, uint32_t &last) -> uint32_t {
             const uint32_t d = playing && now_v >= last && now_v - last < 5000 ? now_v - last : 0;
             last = now_v;
@@ -371,20 +534,27 @@ void Tracker::poll(const ReadWord &read) {
         const uint32_t k = gain(kills, pl.kills), gk = gain(gens, pl.generators), gt = gain(gold, pl.treasure),
                        gp = gain(pots, pl.potions);
         s.kills += k; s.generators += gk; s.treasure += gt;
-        s.keys += gain(keys, pl.keys); s.potions += gp;
+        const uint32_t key_gain = gain(keys, pl.keys);
+        s.keys += key_gain; s.potions += gp;
+        if (k || gk || gt || gp || key_gain) s.dirty = true;
         if (playing) {
             const float dt = now - pl.seen_at;
-            const double alive = pstate == 1 && std::isfinite(dt) && dt > 0.0f && dt < 1.0f ? double(dt) : 0.0;
+            const double alive = live && s.last_state == kStatePlay && std::isfinite(dt) && dt > 0.0f && dt < 1.0f ? double(dt) : 0.0;
             if (k || gk || gt || gp || alive > 0.0) {
                 if (HeroRecord *h = s.hero_of(read, p, base)) {
                     h->kills += k; h->generators += gk; h->treasure += gt; h->potions += gp; h->seconds += alive;
-                    if (k || gk || gt || gp) s.dirty = true;
+                    s.dirty = true;
                 }
             }
         }
         pl.seen_at = now;
+        // A potion and the kills from its blast can arrive in one poll.
+        if (cast) {
+            pl.magic_blast_until = now + 2.5f;
+            pl.magic_blast_kills = 0;
+        }
         if (k) {
-            s.dirty = true;
+            if (!s.recent_kills.empty() && now < s.recent_kills.back().first) s.recent_kills.clear();
             s.recent_kills.emplace_back(now, k);
             uint32_t sum = 0;
             while (!s.recent_kills.empty() && now - s.recent_kills.front().first > 5.0f) s.recent_kills.pop_front();
@@ -397,7 +567,7 @@ void Tracker::poll(const ReadWord &read) {
         }
         if (runes > pl.runes && playing) s.unlock_id(13, frame);
         pl.runes = runes;
-        s.best_runes = std::max(s.best_runes, runes);
+        if (runes > s.best_runes) { s.best_runes = runes; s.dirty = true; }
         if (pstate == 1) {
             const uint32_t cls = read(base + P_CLASS);
             if (cls < 16 && !(s.classes & (1u << cls))) { s.classes |= 1u << cls; s.dirty = true; }
@@ -405,10 +575,9 @@ void Tracker::poll(const ReadWord &read) {
             const uint32_t lvl = read(base + P_LEVEL);
             if (lvl >= 1 && lvl <= 99 && lvl > s.best_level) { s.best_level = lvl; s.dirty = true; }
         }
-        if (playing && pstate == 1 && pl.state == 1) {
+        if (live) {
             if (std::isfinite(health) && std::isfinite(pl.health)) {
                 const float change = health - pl.health;
-                if (change <= -2.0f) s.level_hit = true;                                            // a hit (drain is ~1/s)
                 if (change >= 40.0f && change <= 160.0f && pl.health < 100.0f) s.unlock_id(3, frame);   // food
             }
             if (std::isfinite(rage)) {
@@ -420,13 +589,7 @@ void Tracker::poll(const ReadWord &read) {
                     pl.turbo_full = false;
                 }
             }
-            if (magic_held < pl.magic_held && pl.magic_held - magic_held <= 2) {
-                s.level_magic_used = true;
-                pl.magic_blast_until = now + 2.5f;
-                pl.magic_blast_kills = 0;
-            }
         }
-        if (playing && (pstate == 10 || pstate == 11) && pl.state == 1) s.level_fall = true;
         if (playing && pstate == 1) {
             int active_powers = 0;
             for (int i = 0; i < 10; ++i) {
@@ -445,18 +608,23 @@ void Tracker::poll(const ReadWord &read) {
 
     // ---- creatures: kinds slain & Death banished ----
     const uint32_t count = std::min<uint32_t>(read(G_CREATURE_COUNT), 40);
-    s.creature_state.resize(40, 0);
+    s.creature_state.resize(count, 0);
     for (uint32_t i = 0; i < count; ++i) {
         const uint32_t cr = G_CREATURES + i * kCreatureSize;
-        const uint32_t cs = read(cr + 0x9C), kind = read(cr), killer = rd16(cr + 0x1DE);
-        if (playing && s.creature_state[i] == 1) {
-            if (cs == 10 && kind < 30 && !(s.kinds & (1u << kind))) {
-                s.kinds |= 1u << kind;
-                s.dirty = true;
-            }
-            if (kind == kDeathKind && (cs == 10 || (cs == 0 && killer < 4))) s.unlock_id(12, frame);
-        }
+        const uint32_t cs = read(cr + 0x9C);
+        const bool died = playing && s.creature_state[i] == 1 && (cs == 10 || cs == 0);
         s.creature_state[i] = cs;
+        if (!died) continue;
+        // EnemyKill records the zero-based attacker at +0x1DE. Ignore
+        // environmental kills and attacks by companions or other PCs.
+        const uint32_t killer = rd16(cr + 0x1DE);
+        if (killer >= 4 || !(personal & (1u << killer))) continue;
+        const uint32_t kind = read(cr);
+        if (cs == 10 && kind < 30 && !(s.kinds & (1u << kind))) {
+            s.kinds |= 1u << kind;
+            s.dirty = true;
+        }
+        if (kind == kDeathKind) s.unlock_id(12, frame);
     }
 
     // ---- items: barrels and chests smashed ----
@@ -468,10 +636,13 @@ void Tracker::poll(const ReadWord &read) {
             for (uint32_t i = 0; i < n; ++i) {
                 const uint32_t it = base + i * kItemSize;
                 const uint32_t def = read(it);
-                const bool live = rd16(it + 0xAC) != 0xFFFFu && rd8(it + 0xB7) != 0xFFu;
                 const bool crate = def >= 0x80000000u && def < 0x80800000u && read(def) == 2;
                 State::Item &prev = s.items[i];
-                if (prev.alive && prev.def == def && !live) { ++s.crates; s.dirty = true; }
+                // Only crates and previously live crates can affect the
+                // counter. A reused definition may have changed in place.
+                const bool same = prev.alive && prev.def == def;
+                const bool live = (crate || same) && rd16(it + 0xAC) != 0xFFFFu && rd8(it + 0xB7) != 0xFFu;
+                if (same && !live) { ++s.crates; s.dirty = true; }
                 prev.def = def;
                 prev.alive = live && crate;
             }
@@ -487,7 +658,7 @@ void Tracker::poll(const ReadWord &read) {
         if (popcount(in_game) >= 2) s.unlock_id(15, frame);
         if (realm >= 1 && realm <= 11 && index < 32) { s.completed[realm] |= 1u << index; s.dirty = true; }
         for (unsigned p = 0; p < 4; ++p)
-            if ((in_game >> p) & 1u)
+            if ((personal >> p) & 1u)
                 if (HeroRecord *h = s.hero_of(read, p, G_PLAYERS + p * kPlayerSize)) { ++h->levels; s.dirty = true; }
         for (unsigned p = 0; p < 4; ++p) {
             const float h = as_float(read(G_PLAYERS + p * kPlayerSize + P_HEALTH));
@@ -497,7 +668,8 @@ void Tracker::poll(const ReadWord &read) {
         if (!s.level_hit && elapsed >= 60.0f) s.unlock_id(27, frame);
         if (s.level_type < 0 && realm >= 1 && realm <= 11 && elapsed > 5.0f && elapsed <= 120.0f) s.unlock_id(38, frame);
         if (s.level_type >= kBossFirst && s.level_type <= kBossLast) {
-            s.bosses |= 1u << (s.level_type - kBossFirst);
+            const uint32_t bit = 1u << (s.level_type - kBossFirst);
+            if (!(s.bosses & bit)) { s.bosses |= bit; s.dirty = true; }
             s.unlock_id(11, frame);
             if (!s.level_fall) s.unlock_id(28, frame);
             if (!s.level_magic_used) s.unlock_id(39, frame);
@@ -510,13 +682,9 @@ void Tracker::poll(const ReadWord &read) {
     s.last_state = state;
 
     s.check_counts(frame);
+    if (s.io.take_failure()) s.dirty = true;
     const auto t = std::chrono::steady_clock::now();
     if (s.dirty && t - s.last_save > std::chrono::seconds(10)) s.save_file();
-    if (!s.launcher.connected() && t - s.last_connect > std::chrono::seconds(30)) {
-        s.last_connect = t;
-        if (s.launcher.connect(s.version))
-            for (const auto &[key, when] : s.unlocked) s.launcher.event("ach_" + key, frame);
-    }
 }
 
 Snapshot Tracker::snapshot() const {
@@ -558,7 +726,9 @@ std::vector<const Definition *> Tracker::take_new_unlocks() {
 
 void Tracker::flush() {
     std::lock_guard lock(mutex_);
-    if (s_ && s_->dirty) s_->save_file();
+    if (!s_) return;
+    if (s_->dirty) s_->save_file();
+    s_->io.wait_saved();   // on disk when this returns (exit, tests)
 }
 
 }  // namespace gdl::achievements

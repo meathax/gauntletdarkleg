@@ -21,13 +21,17 @@
 
 #include <d3d12.h>
 #include <d3dcompiler.h>
+#include "../shader_disk_cache.h"
+#include "../scene_render/scene_pso.h"
 
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <string>
 
 namespace gdl::upscale {
@@ -336,20 +340,55 @@ private:
         const HRESULT hr = device_->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), __uuidof(ID3D12RootSignature), reinterpret_cast<void**>(&root_));
         blob->Release();
         if (FAILED(hr)) { fail("motion blur: CreateRootSignature failed"); return; }
+        std::string cacheDir;
+        {
+            std::error_code ec;
+            const wchar_t* root = _wgetenv(L"GDL_DATA_ROOT");
+            if (!root || !*root) root = _wgetenv(L"RECOMPLAUNCHER_DATA");
+            std::filesystem::path dir = (root && *root)
+                ? (std::filesystem::path(root) / "cache" / "upscale")
+                : (std::filesystem::temp_directory_path(ec) / "gdl_upscale_shaders");
+            if (!ec) {
+                std::filesystem::create_directories(dir, ec);
+                if (!ec) {
+                    const auto u8 = dir.u8string();
+                    cacheDir.assign(reinterpret_cast<const char*>(u8.data()), u8.size());
+                }
+            }
+        }
         const char* entries[3] = {"CSTile", "CSNeigh", "CSBlur"};
         for (int i = 0; i < 3; ++i) {
             ID3DBlob *code = nullptr, *log = nullptr;
-            const HRESULT ch = D3DCompile(mb_detail::kShader, sizeof mb_detail::kShader - 1, "motion_blur", nullptr, nullptr, entries[i], "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code, &log);
-            if (FAILED(ch)) {
-                std::string why = std::string("motion blur shader: ") + (log ? static_cast<const char*>(log->GetBufferPointer()) : entries[i]);
-                if (log) log->Release();
-                fail(why);
-                return;
+            std::string cpath;
+            if (!cacheDir.empty()) {
+                uint64_t h = 1469598103934665603ull;
+                auto mix = [&](const char* s, size_t n) { for (size_t k = 0; k < n; ++k) { h ^= static_cast<uint8_t>(s[k]); h *= 1099511628211ull; } };
+                mix(mb_detail::kShader, sizeof mb_detail::kShader - 1);
+                mix(entries[i], std::strlen(entries[i]) + 1);
+                mix("cs_5_0", 7);
+                char nm[96];
+                std::snprintf(nm, sizeof nm, "/mb_%s_%016llx.cso", entries[i], static_cast<unsigned long long>(h));
+                cpath = cacheDir + nm;
+                std::string bytes;
+                if (gdl::shader_cache_read(cpath, bytes) && gdl::shader_cache_valid_dxbc(bytes) &&
+                    SUCCEEDED(D3DCreateBlob(bytes.size(), &code))) {
+                    std::memcpy(code->GetBufferPointer(), bytes.data(), bytes.size());
+                }
             }
-            if (log) log->Release();
+            if (!code) {
+                const HRESULT ch = D3DCompile(mb_detail::kShader, sizeof mb_detail::kShader - 1, "motion_blur", nullptr, nullptr, entries[i], "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code, &log);
+                if (FAILED(ch)) {
+                    std::string why = std::string("motion blur shader: ") + (log ? static_cast<const char*>(log->GetBufferPointer()) : entries[i]);
+                    if (log) log->Release();
+                    fail(why);
+                    return;
+                }
+                if (log) log->Release();
+                if (!cpath.empty()) gdl::shader_cache_store(cpath, code->GetBufferPointer(), code->GetBufferSize());
+            }
             D3D12_COMPUTE_PIPELINE_STATE_DESC d{};
             d.pRootSignature = root_; d.CS = {code->GetBufferPointer(), code->GetBufferSize()};
-            const HRESULT ph = device_->CreateComputePipelineState(&d, __uuidof(ID3D12PipelineState), reinterpret_cast<void**>(&pso_[i]));
+            const HRESULT ph = gdl::pso::create_compute(device_, &d, GDL_PSO_SITE, reinterpret_cast<void**>(&pso_[i]));
             code->Release();
             if (FAILED(ph)) { fail("motion blur: CreateComputePipelineState failed"); return; }
         }

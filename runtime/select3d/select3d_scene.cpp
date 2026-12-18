@@ -25,6 +25,7 @@ void build_stage_frame(HeroStore& store, FileSource& files, const Request::Colum
         const Request::Column& c = columns[p];
         shown[p] = -1;
         if (c.pose.cls < 0) { store.bind_player(p, nullptr); continue; }
+        f.state.game_time = std::max(f.state.game_time, float(c.pose.anim_time));
         HeroRig* rig = store.hero(files, c.pose.cls, c.colour, c.level);
         if (!rig) { store.bind_player(p, nullptr); continue; }
         store.bind_player(p, rig);

@@ -382,6 +382,12 @@ void spfx_scan(const GuestRam& ram, const SceneFrame& f, const ViewState& v, flo
         }
     }
     for (auto& layer : spfx.layers) layer->prepare(sf, sv);
+    // Consume before the opaque/deferred split so a translucent fitted hero
+    // never gets a second silhouette drawn from the old arcade limbs.
+    for (auto& actor : this->heroes) if (actor.ready) {
+        for (auto& layer : spfx.layers)
+            if (layer->take_hero_rim(actor.root, actor.aura)) break;
+    }
     lap(9);
     if (prof) {
         const double ms_per = std::chrono::duration<double, std::milli>(t_scan - t0).count() / std::max<double>(1.0, static_cast<double>(pc[0] + pc[1] + pc[2] + pc[3] + pc[4] + pc[5] + pc[6] + pc[7]));

@@ -40,6 +40,7 @@
 #include "scene_geometry.h"
 #include "scene_offscreen.h"
 #include "scene_renderer.h"
+#include "scene_weather.h"
 #include "scene_stream.h"
 #include "upscale_offline.h"
 #include "gpu/rt/rt_lighting.h"
@@ -49,7 +50,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <memory>
+#include <chrono>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace gdl::scene;
@@ -74,7 +77,9 @@ int main(int argc, char** argv) {
     double steps_from = 0, steps_to = -1;
     bool want_steps = false;
     double rate = 120.0, field_hz = 250000000.0 / 4140000.0, from = 0, to = -1;
-    bool render = false, compare = false, wide_cull = false;
+    bool render = false, compare = false, wide_cull = false, realtime = false;
+    double realtime_from = -1;
+    std::chrono::steady_clock::time_point realtime_start;
     int world_mode = -1;                  // --rt-world: -1 environment / default, 0..2
     float world_radius = 0.0f;
     bool world_stream = false;
@@ -91,8 +96,8 @@ int main(int argc, char** argv) {
     if (const char* features = std::getenv("GDL_SCENE_ENHANCEMENTS")) ro.enhancements = static_cast<unsigned>(std::atoi(features)) & kSceneEnhancementMask;
     if (const char* g = std::getenv("GDL_SCENE_GORE")) {
         const std::string level = g;
-        ro.gore_level = level == "low" ? 1u : level == "medium" ? 2u : level == "high" ? 3u : level == "extreme" ? 4u
-                      : static_cast<unsigned>(std::clamp(std::atoi(g), 0, 4));
+        ro.gore_level = level == "low" ? 1u : level == "medium" ? 2u : level == "high" ? 3u : level == "extreme" ? 4u : level == "carnage" ? 5u
+                      : static_cast<unsigned>(std::clamp(std::atoi(g), 0, 5));
     }
     DriverOptions dopt;
     double title_on = -1, title_off = -1;       // [title camera]
@@ -151,6 +156,7 @@ int main(int argc, char** argv) {
         else if (a == "--gpu-fx") ro.gpu_fx = static_cast<unsigned>(std::clamp(std::atoi(next().c_str()), 0, 2));
         else if (a == "--decals") ro.decals = static_cast<unsigned>(std::clamp(std::atoi(next().c_str()), 0, 2));
         else if (a == "--log") log_path = next();
+        else if (a == "--realtime") realtime = true;     // pace the window at --rate: what background work has time for, as in the game
         // [title camera] --title-camera ON:OFF: the title is shown from ON to OFF seconds (title_camera.h); --title-log FILE
         else if (a == "--title-camera") { const std::string v = next(); if (std::sscanf(v.c_str(), "%lf:%lf", &title_on, &title_off) != 2) { std::fprintf(stderr, "bad --title-camera\n"); return 1; } }
         else if (a == "--title-log") title_log_path = next();
@@ -158,12 +164,12 @@ int main(int argc, char** argv) {
         else stream = a;
     }
     if (const char* value = std::getenv("GDL_SCENE_DOF")) ro.depth_of_field = std::atoi(value) != 0;
-    if (const char* value = std::getenv("GDL_SCENE_PARTICLES")) ro.particle_quality = std::clamp(static_cast<unsigned>(std::atoi(value)), 0u, 2u);
+    if (const char* value = std::getenv("GDL_SCENE_PARTICLES")) ro.particle_quality = static_cast<unsigned>(std::clamp(std::atoi(value), 0, 2));
     if (const char* value = std::getenv("GDL_SCENE_MATERIALS")) ro.material_model = std::clamp(std::atoi(value), 0, 1);
     if (const char* value = std::getenv("GDL_SCENE_PBR_TEXTURES")) ro.pbr_texture_detail = std::clamp(std::atoi(value), 0, 2);
     if (const char* value = std::getenv("GDL_SCENE_TRANSPARENCY")) ro.transparent_surfaces = std::clamp(std::atoi(value), 0, 1);
     if (const char* value = std::getenv("GDL_SCENE_ENVIRONMENT")) ro.environment_lighting = std::clamp(std::atoi(value), 0, 2);
-    if (const char* value = std::getenv("GDL_SCENE_GEOMETRY")) ro.geometry_detail = std::clamp(std::atoi(value), 0, 2);
+    if (const char* value = std::getenv("GDL_SCENE_GEOMETRY")) ro.geometry_detail = std::clamp(std::atoi(value), 0, 3);   // 3 = ultra, as the game and gdl_scene_render
     if (const char* value = std::getenv("GDL_SCENE_ADAPTIVE")) ro.adaptive_quality = std::clamp(std::atoi(value), 0, 2);
     if (const char* value = std::getenv("GDL_SCENE_GPU_FX")) { if (!ro.gpu_fx) ro.gpu_fx = static_cast<unsigned>(std::clamp(std::atoi(value), 0, 2)); }
     if (const char* value = std::getenv("GDL_SCENE_DECALS")) { if (!ro.decals) ro.decals = static_cast<unsigned>(std::clamp(std::atoi(value), 0, 2)); }
@@ -177,6 +183,7 @@ int main(int argc, char** argv) {
     ro.rt_world = world_mode; ro.rt_world_radius = world_radius;
     const int world_eff = world_mode >= 0 ? world_mode : [] { const int m = rt_world_parse(std::getenv("GDL_SCENE_RT_WORLD")); return m < 0 ? 1 : m; }();
     const bool world_on = render && world_eff > 0 && !world_stream && (ro.rt_level > 0 || ro.rt_gi_level > 0 || ro.path_tracing > 0);
+    const bool weather_cover = render && !ro.exact565 && weather::parse_level(ro.dynamic_weather, std::getenv("GDL_SCENE_WEATHER")) > 0;
     const float world_collect = world_eff == 2 ? 1e9f : rt_world_collect_radius(world_radius > 0.0f ? world_radius : rt_world_default_radius());
     const bool exporting = !export_prefix.empty();
     if (exporting) ro.gamma = false;      // 3D and 2D are delivered apart; the gamma table is applied after the composite
@@ -228,7 +235,7 @@ int main(int argc, char** argv) {
         pending.reserve_default();
         std::vector<uint8_t> ram, ram_next;
         SceneCapture world_capture;
-        SceneFrame world_snapshot, world_tmp;     // node tree of the newest RAM key frame (--rt-world)
+        SceneFrame world_snapshot, world_tmp;     // node tree of the newest RAM key frame (RT and weather)
         bool have_world = false;
         bool have_pending = false, eof = false, have_ram = false, have_ram_next = false;
         StreamEnd end;
@@ -284,7 +291,17 @@ int main(int argc, char** argv) {
             while (have_pending && static_cast<double>(pending_meta.vbl_count) <= T) {
                 if (have_ram_next) {
                     ram.swap(ram_next); have_ram = true; have_ram_next = false;
-                    if (world_on) { world_capture.reset(); world_capture.capture(ram.data(), world_snapshot, true); have_world = true; }
+                    if (world_on || (weather_cover && !world_stream)) {
+                        world_capture.reset();
+                        world_capture.capture(ram.data(), world_snapshot, true);
+                        if (weather_cover) {
+                            // A roof visible at the key frame can leave the view before the next key.
+                            // Keep the entire tree as candidates, sharing the poses across that interval.
+                            for (auto& o : world_snapshot.objects) o.vis &= ~0x10u;
+                            world_snapshot.retain_water_world(false);
+                        }
+                        have_world = true;
+                    }
                     if (renderer) refreshed += renderer->refresh_texture_state(GuestRam(ram.data()));
                 }
                 if (have_last) {
@@ -296,8 +313,14 @@ int main(int argc, char** argv) {
                     }
                 }
                 const GuestRam gr(have_ram ? ram.data() : nullptr);
-                if (world_on && have_world && have_ram && world_snapshot.state.game_state == pending.state.game_state &&
-                    world_snapshot.state.model_count == pending.state.model_count) {
+                const bool matching_world = have_world && have_ram && world_snapshot.state.game_state == pending.state.game_state &&
+                    world_snapshot.state.model_count == pending.state.model_count;
+                if (weather_cover) {
+                    pending.water_world.reset();
+                    if (world_stream) pending.retain_water_world(false);
+                    else if (matching_world) pending.water_world = world_snapshot.water_world;
+                }
+                if (world_on && matching_world) {
                     // every object of the key frame's tree, placed by its world matrix under this capture's camera; the
                     // objects this capture drew are skipped by the renderer, the rest are the world around the camera
                     world_tmp.clear();
@@ -338,6 +361,10 @@ int main(int argc, char** argv) {
             driver.title_camera().set_target(seconds >= title_on && seconds < title_off);   // [title camera]
             if (in_window) {
                 if (!have_ram) { std::fprintf(stderr, "the stream has no RAM key frame before %.2f s: cannot render\n", seconds); return 1; }
+                if (realtime) {
+                    if (realtime_from < 0) { realtime_from = seconds; realtime_start = std::chrono::steady_clock::now(); }
+                    std::this_thread::sleep_until(realtime_start + std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(seconds - realtime_from)));
+                }
                 if (driver.present(T, GuestRam(ram.data()), off->targets(exporting, exporting), shown)) {
                     if (!title_log_path.empty()) {     // [title camera] one line per drawn frame
                         static FILE* tl = std::fopen(title_log_path.c_str(), "w");

@@ -3,6 +3,8 @@
 // Build: the gdl_player_camera_tests target of runtime/scene_render/CMakeLists.txt. Exit code 0 = pass.
 // --trace: prints the response curves (time, value) used to tune the feel.
 #include "player_camera.h"
+#include "scene_interp.h"
+#include "foot_trail.h"
 
 #include <cmath>
 #include <cstdio>
@@ -17,6 +19,10 @@ int failures = 0;
 
 Mat34 cam_at(float x, float y, float z) { return Mat34{{1, 0, 0, 0, 1, 0, 0, 0, 1, x, y, z}}; }
 constexpr float kDepth = 300.0f, kHalf = 0.6f, kDt = 1.0f / 120.0f;
+Mat34 orbit(float yaw) {
+    const float c = std::cos(yaw), s = std::sin(yaw);
+    return Mat34{{c,0,-s, 0,1,0, s,0,c, -s*kDepth,0,-c*kDepth}};
+}
 
 struct Sim {
     PlayerCameraRig rig;
@@ -33,6 +39,122 @@ struct Sim {
 int main(int argc, char** argv) {
     const bool trace = argc > 1 && !std::strcmp(argv[1], "--trace");
     const Mat34 still = cam_at(0, 0, 0);
+    {   // Shared P4 is moving with a chosen zoom when a human takes over P1.
+        Sim s;
+        s.rig.force(3, 1.45f, 0);
+        auto shared = [&](int owner, int frame, bool cut = false) {
+            s.rig.begin_frame(frame / 60., s.sx, s.sy, cut);
+            return s.rig.pose_shared(owner, cam_at(.1f*frame,0,0), 24, kHalf, true, true);
+        };
+        RigPose before;
+        for (int i=0; i<90; ++i) before=shared(3,i);
+        auto after=shared(0,90);
+        CHECK(std::fabs(after.zoom-before.zoom)<.001f, "shared handoff changed zoom immediately");
+        CHECK(std::fabs(after.cn[9]-before.cn[9])<.001f && before.cn[9]<-.1f, "shared handoff dropped follow lag");
+        for (int i=91; i<=210; ++i) {
+            const auto r=shared(0,i);
+            CHECK(r.zoom<=after.zoom && r.zoom>=1.f, "shared handoff overshoot");
+            after=r;
+        }
+        CHECK(after.zoom==1.f && std::fabs(s.rig.zoom(3)-1.45f)<1e-5f, "handoff lost a player's zoom");
+        CHECK(shared(3,211,true).cn[9]==0.f,"carried lag across a camera cut");
+    }
+    {   // A shared stretch after split play starts with that player's own view.
+        Sim s;
+        s.rig.force(1,1.25f,0); s.rig.force(3,.85f,0);
+        s.rig.begin_frame(0,s.sx,s.sy,false);
+        s.rig.pose_shared(1,still,24,kHalf,true,true);
+        s.rig.begin_frame(kDt,s.sx,s.sy,false);
+        for(int k : {1,3}) s.rig.pose(k,still,24,kHalf,true);
+        s.rig.begin_frame(2*kDt,s.sx,s.sy,false);
+        CHECK(std::fabs(s.rig.pose_shared(3,still,24,kHalf,true,true).zoom-.85f)<1e-5f,"borrowed another pane's zoom");
+    }
+    // A turn about a stationary hero should keep the hero centred, including
+    // a direction reversal and a stop. Measure in fractions of the full width.
+    for (int level : {1,2}) for (int hz : {30,60,144}) {
+        Sim s; s.rig.set_smoothing(level);
+        float drift = 0, bob = 0, eased = 0;
+        for (int i = -hz; i < 3*hz; ++i) {
+            const float t = std::clamp(float(i)/hz, 0.f, 2.f);
+            const auto cam = orbit(1.f - std::fabs(1.f - t));
+            const auto r = s.step(cam, true, false, 1.f/hz);
+            const auto view = mat_rigid_inverse(mat_concat(cam, r.cn));
+            drift = std::max(drift, std::fabs(view[9]) / (2*kHalf*view[11]));
+            bob = std::max(bob, std::fabs(view[11]/kDepth - 1));
+            eased = std::max(eased, std::fabs(r.cn[6]));
+        }
+        if (trace) std::printf("orbit %d at %d Hz: peak drift %.5f%%, depth change %.5f%%\n",level,hz,100*drift,100*bob);
+        CHECK(drift < 0.001f && bob < 0.001f && eased > .005f, "orbit %d at %d Hz: drift %.5f bob %.5f turn %.5f",level,hz,drift,bob,eased);
+    }
+    {
+        // Two published views, with different ranges and viewing directions.
+        std::vector<uint8_t> ram(kGuestRamSize);
+        auto write = [&](size_t address, auto value) {
+            static_assert(sizeof(value)==4);
+            std::memcpy(ram.data()+address, &value, 4);
+        };
+        write(0xE000,0x314C5053u); write(0xE004,1u); write(0xE008,10u); write(0xE010,1u);
+        for (int k : {1,3}) {
+            const auto cam = k==1 ? still : orbit(.8f);
+            const size_t rec = 0xE040 + 0x140*k;
+            for (int i=0; i<12; ++i) write(rec+4+4*i,cam[i]);
+            for (int i=0; i<3; ++i) write(rec+0xF8+4*i,cam[9+i]+cam[6+i]*(k==1 ? 24.f : 56.f));
+        }
+        auto capture = std::make_unique<SceneCapture>();
+        SceneFrame f;
+        capture->capture(ram.data(),f);
+        CHECK(f.split_depth[1]==24 && std::fabs(f.split_depth[3]-56.f)<1e-4f,"wrong per-player camera depth");
+        for (unsigned flag : {0x21CC4Cu,0x157168u}) {
+            write(flag,1u);
+            capture->capture(ram.data(),f);
+            CHECK(f.split_mode && !f.split_mask && !f.split_depth[3],"scripted camera kept split panes");
+            write(flag,0u);
+            capture->capture(ram.data(),f);
+            CHECK(f.split_mask==10 && f.split_depth[1]==24,"split did not resume after scripted camera");
+        }
+        write(0x21CC18,4u);
+        capture->capture(ram.data(),f);
+        CHECK(!f.split_mask && !f.split_depth[3],"stale depth survived a camera change");
+    }
+    {
+        SceneFrame a,b,out;
+        a.serial=1; b.serial=2; a.view.active=b.view.active=true;
+        a.view.cam_matrix=b.view.cam_matrix=still;
+        a.split_mask=10; b.split_mask=14; a.split_owner=b.split_owner=1;
+        a.split_cam[1]=b.split_cam[1]=still;
+        a.split_cam[3]=still; b.split_cam[3]=orbit(.3f);
+        b.split_cam[3][9]=4; b.split_cam[3][11]=0;
+        a.split_depth[3]=30; b.split_depth[3]=50;
+        SceneInterpolator interp;
+        interp.interpolate(a,b,.25f,out);
+        CHECK(out.split_mask==10 && out.split_depth[3]==35 && out.split_cam[3][9]==1,"existing pane stalled on join");
+        CHECK(std::fabs(out.split_cam[3][6]-std::sin(.075f))<1e-5f,"pane turn lost rigid rotation");
+        b.split_cam[3][9]=500;
+        interp.interpolate(a,b,.25f,out);
+        CHECK(out.split_cam[3][9]==0 && out.split_depth[3]==30,"pane glided across a respawn");
+        interp.interpolate(a,b,.75f,out);
+        CHECK(out.split_cam[3][9]==500 && out.split_depth[3]==50,"pane missed respawn");
+    }
+    {
+        float lag=0;
+        for(int hz:{30,60,144}){
+            Sim s;FootTrail trail;int steps=0;
+            auto stamp=[&](float,float z,float,float wave,float,float){
+                if(wave){CHECK((z>0)==(steps%2==0),"alternating boots");++steps;}
+            };
+            for(int i=0;i<hz;++i)s.step(still,true,false,1.f/hz);
+            RigPose r;
+            for(int i=0;i<=hz;++i){
+                const float x=10.f*i/hz;
+                trail.advance(x,0,false,stamp);
+                r=s.step(cam_at(x,0,0),true,false,1.f/hz);
+            }
+            trail.advance(10,0,false,stamp);trail.advance(100,0,false,stamp);
+            CHECK(steps==10,"steps at %d Hz: %d",hz,steps);
+            if(hz==30)lag=r.cn[9];
+            CHECK(std::fabs(lag-r.cn[9])<.03f,"camera lag at %d Hz: %.4f vs %.4f",hz,r.cn[9],lag);
+        }
+    }
     {   // ---- rest: nothing held, camera still: identity and no extra cull beyond the smoothing margin
         Sim s; s.rig.set_smoothing(0);
         RigPose r; for (int i = 0; i < 240; ++i) r = s.step(still);

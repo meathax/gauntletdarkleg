@@ -2,6 +2,8 @@
 #include "gdl_runtime.h"
 #include "state_archive.h"
 #include "code_characters.h"
+// A floating-point register is a union of one double, two floats or two words: no padding (state_archive.h).
+template<> struct gdl::CheckpointRawBytes<fpr>:std::bool_constant<sizeof(fpr)==8> {};
 namespace gdl {
 void hardware_network_state(StateArchive& ar);
 void hardware_checkpoint_barrier();
@@ -40,17 +42,18 @@ void machine_network_state(Machine& m,StateArchive& ar) {
         m.cp0_materialized_cycles=c.cycles;m.pending_hotspot_cycles=0;
         m.deferred_bus_cycles=m.bus_quiet_cycles=0;m.quiet_hooks_armed=false;
         m.fault_deadline=0;m.next_host_poll=c.instructions;
-        // Board time continues from the loaded counter at the current clock ratio. A base left over from this PC's
-        // own earlier game (a 60 Hz session moved it) made time_cycles() jump on this PC alone once the loaded
+        // Board time continues from the loaded counter. A base left over from this PC's own earlier game (a session
+        // at the since removed 60 Hz game rate moved it) made time_cycles() jump on this PC alone once the loaded
         // counter passed it: the network tick (and so every pad) then landed at a different game time than on the
         // other PCs of a party.
         m.time_base=m.time_cycle_base=c.cycles;
     }
 }
 }
-std::vector<uint8_t> Machine::save_network_state() {
+std::vector<uint8_t> Machine::save_network_state(size_t reserve_bytes) {
     if(executing||ctx.in_delay_slot)throw std::runtime_error("checkpoint requires an unwound instruction boundary");
     materialize_cpu_clock();hardware_checkpoint_barrier();std::vector<uint8_t> bytes;StateArchive ar(bytes);
+    if(reserve_bytes<=StateArchive::limit)bytes.reserve(reserve_bytes);
     machine_network_state(*this,ar);return bytes;
 }
 void Machine::load_network_state(const std::vector<uint8_t>& bytes,bool preserve_on_error) {
@@ -59,8 +62,19 @@ void Machine::load_network_state(const std::vector<uint8_t>& bytes,bool preserve
         StateArchive ar{bytes};machine_network_state(*this,ar);ar.finish();
         return;
     }
-    const auto backup=save_network_state();
+    exchange_network_state(bytes);
+}
+// A temporary demo needs this very same rollback image when it finishes.
+std::vector<uint8_t> Machine::exchange_network_state(const std::vector<uint8_t>& bytes) {
+    // The incoming machine has the same RAM and device layout. Size the
+    // rollback buffer once instead of copying RAM on each vector growth.
+    auto backup=save_network_state(bytes.size());
     try {StateArchive ar{bytes};machine_network_state(*this,ar);ar.finish();}
-    catch(...) {StateArchive ar{backup};machine_network_state(*this,ar);throw;}
+    catch(...) {
+        // The mutable archive constructor is a writer and clears the vector.
+        const auto& saved=backup;
+        StateArchive ar{saved};machine_network_state(*this,ar);ar.finish();throw;
+    }
+    return backup;
 }
 }

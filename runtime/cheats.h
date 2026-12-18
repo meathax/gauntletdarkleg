@@ -58,6 +58,13 @@ constexpr uint32_t kPlayerSwitches=0x8021D6F0u,kTurboBit=0x800u;
 // level return sites; they are refused while the cheat is on (runtime/recomp.h).
 constexpr uint32_t kHookRangeFirst=0x80084170u,kHookRangeEnd=0x80084280u;
 struct TurboLatch{bool twin[4]{},held[4]{};};
+// The select hook and roster poll run on the simulation thread. A fresh
+// player must not inherit the previous occupant's twin or held-button edge.
+inline TurboLatch turbo_latch{};
+inline void forget_turbo(TurboLatch &l,uint32_t joined,uint32_t game_state){
+    for(unsigned p=0;p<4;++p)
+        if(!(joined&(1u<<p))||(game_state&0xF000u)==0x8000u)l.twin[p]=l.held[p]=false;
+}
 // Returns the register value the andi at `pc` should see; `reg` is v1 at site A, v0 at site B.
 inline uint64_t select_turbo(TurboLatch &l,uint32_t pc,uint32_t raw,uint64_t s6,uint64_t reg){
     const uint32_t site=pc&~0x20000000u;

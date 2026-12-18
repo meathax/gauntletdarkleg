@@ -26,7 +26,7 @@ struct MenuInputSnapshot {
 struct MenuDisplayMode { int width=0,height=0;float refresh_hz=0; };
 struct MenuDisplayCapabilities {
     bool hdr=false,vrr=false;
-    bool hdr_known=false; // hdr is a real answer from the display (false: no presenter yet, nothing is greyed)
+    bool hdr_known=false; // only hide HDR on a confirmed SDR display
     std::vector<MenuDisplayMode> modes; // exclusive-fullscreen modes of the window's display
 };
 // Facts about this session for the About and Saves pages. The host sets them
@@ -42,8 +42,8 @@ struct PcMenuHostInfo {
     bool scene_source_switchable=false,scene_source_from_environment=false;
     // Whether this build has the Direct3D 12 pipeline (GPU arcade renderer, scene renderer, presenter stages). The Linux
     // and macOS players do not: they draw with the arcade's software renderer through SDL, so everything that needs the
-    // pipeline (the 3D enhancements, upscalers, HDR, widescreen, CRT filter, split-screen views) is hidden or greyed
-    // with the reason, and nothing offers it (docs/linux_portability.md "Options on Linux"). Tests set it either way.
+    // pipeline (the 3D enhancements, upscalers, HDR, widescreen, CRT filter, split-screen views) is hidden.
+    // Tests set it either way.
 #ifdef _WIN32
     bool gpu_pipeline=true;
 #else
@@ -52,13 +52,14 @@ struct PcMenuHostInfo {
 };
 // The reason an option cannot work in this build ("" when it can): see PcMenuHostInfo::gpu_pipeline.
 std::string pc_menu_platform_block(const char *key);
+// The Frame rate row's choices (settings render_cap, gdl::kRenderCaps), in menu order.
+std::vector<std::string> pc_menu_frame_rate_names();
 // Whether a technique can run: an aa_mode or frame_generation value, "reflex" or
 // "ray_tracing". Reason in plain words when not.
 struct MenuTechniqueStatus { bool available=true;std::string reason; };
 // Whether this graphics card can trace rays (DXR 1.1, shader model 6.6, resource binding tier 3). The
 // scene renderer knows once it has a device (gdl::rt::device_supported); the host reports it here and the
-// menu greys every option that needs ray tracing, with the reason as its explanation. Until it is
-// reported (the settings-only window has no device) nothing is greyed. Thread-safe.
+// menu reports the reason without locking out a manual choice. Thread-safe.
 void set_pc_menu_ray_tracing(bool supported,const std::string &reason);
 // Whether this graphics card can trace rays: available is false only after the host reported it can not.
 MenuTechniqueStatus pc_menu_ray_tracing_status();
@@ -142,6 +143,9 @@ struct PcMenuCallbacks {
     std::function<void(const PcSettings&)> preview;
     // Optional: measured frame timing (MenuPerformance). Called at most twice a second while the menu is open.
     std::function<MenuPerformance()> performance;
+    // Human seats this PC must keep free on every companion editing page.
+    // Local player indices offline, local controller indices in a party.
+    std::function<unsigned()> companion_humans;
 };
 
 class PcMenu {
@@ -153,6 +157,8 @@ public:
     void open();
     // Split-screen local co-op (pause menu): the same screen with only the Local Co-op page.
     void open_coop();
+    void open_companions(unsigned human_slots,std::array<uint8_t,4> controls={{0,1,2,3}});
+    bool squad_saved() const;
     bool close(); // Discards unsaved changes. False if a preview cannot revert.
     bool is_open()const;
     bool capturing()const;

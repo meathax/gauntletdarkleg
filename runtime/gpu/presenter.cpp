@@ -7,7 +7,9 @@
 #include "presenter_picture.h"
 #include "strip_compare.h"
 #include <d3dcompiler.h>
+#include "../perf_hub.h"
 #include "../shader_disk_cache.h"
+#include "../scene_render/scene_pso.h"
 #include <cstdlib>
 #include <filesystem>
 #include <algorithm>
@@ -242,7 +244,7 @@ constexpr unsigned back_buffers=3;        // Streamline wants three; it may redu
 constexpr unsigned overlay_texture_slots=24;
 constexpr unsigned srv_source_base=0;     // frame_slots descriptors for the source image
 constexpr unsigned srv_overlay_base=frame_slots;
-constexpr unsigned srv_layer_base=srv_overlay_base+overlay_texture_slots;   // frame_slots descriptors for the 2D layer
+constexpr unsigned srv_layer_base=srv_overlay_base+overlay_texture_slots*frame_slots;
 constexpr unsigned srv_hdr_index=srv_layer_base+frame_slots;   // the linear picture of an HDR10 frame (encode pass)
 constexpr unsigned srv_ambient_index=srv_hdr_index+1;          // the ambient light grid (16x32, time-smoothed)
 constexpr unsigned srv_hold_index=srv_ambient_index+1;         // the held picture of a screen change (presenter_picture.h)
@@ -288,12 +290,33 @@ struct OwnedEvent {
     operator HANDLE() const {return h;}
 };
 
+// Driver background shader work (ID3D12Device6::SetBackgroundProcessingMode). By default the D3D12 runtime lets the
+// driver run "D3D Background Thread"s that profile and recompile shaders already in use; with the scene renderer's
+// thousand-odd pipelines the NVIDIA compiler (nvgpucomp64) kept four of them busy for the whole session, about two
+// cores, writing to the D3D shader cache (2026-12-17 profile of a 4K four-hero benchmark). GDL_D3D_BACKGROUND_WORK:
+// 0 = DISABLE_BACKGROUND_WORK, 1 or unset = the driver's default. Once per device.
+void limit_driver_background_work(ID3D12Device* device) {
+    static ID3D12Device* done=nullptr;
+    if(!device||device==done)return;
+    done=device;
+    const char* v=std::getenv("GDL_D3D_BACKGROUND_WORK");
+    if(!(v&&*v=='0'))return;
+    ID3D12Device6* d6=nullptr;
+    if(SUCCEEDED(device->QueryInterface(__uuidof(ID3D12Device6),reinterpret_cast<void**>(&d6)))&&d6) {
+        const HRESULT hr=d6->SetBackgroundProcessingMode(D3D12_BACKGROUND_PROCESSING_MODE_DISABLE_BACKGROUND_WORK,
+                                                         D3D12_MEASUREMENTS_ACTION_KEEP_ALL,nullptr,nullptr);
+        std::fprintf(stderr,"D3D12 driver background work: disabled (hr=0x%08lx)\n",static_cast<unsigned long>(hr));
+        d6->Release();
+    }
+}
+
 class D3D12Presenter final : public Presenter {
 public:
     explicit D3D12Presenter(const PresenterCreate& create):hwnd_(static_cast<HWND>(create.hwnd)),offscreen_(create.offscreen||!create.hwnd),
         offscreen_display_hdr_(create.offscreen_display_hdr||std::getenv("GDL_PRESENT_TEST_FORMAT")!=nullptr),options_(create.options),pending_width_(create.width),pending_height_(create.height) {
         context_=&shared_context();
         device_=context_->device;queue_=context_->queue;
+        limit_driver_background_work(device_);
         // Tests (headless): GDL_PRESENT_TEST_FORMAT=hdr10|scrgb asks for that output format on the offscreen
         // presenter (simulated HDR display) or, with GDL_HDR_FORCE=1, on a hidden-window swap chain.
         if(const char* f=std::getenv("GDL_PRESENT_TEST_FORMAT")) {
@@ -348,6 +371,7 @@ public:
         if(watch_thread_.joinable())watch_thread_.join();
         source_exchange().consumer_attached.store(false);
         source_exchange().wake_event.store(nullptr);
+        (void)source_exchange().waiting();   // takes the exchange lock: an end_write that already read the old handle has signalled it before wake_ closes
         try{wait_idle();}catch(...){}
         if(std::getenv("GDL_PRESENT_LOG"))std::fprintf(stderr,"PRESENTER: frames %llu, latency-object timeouts on the vsync-off path %llu%s\n",
             (unsigned long long)frame_index_,(unsigned long long)waitable_timeouts_total_,free_waitable_?"":" (path disabled)");
@@ -361,9 +385,25 @@ public:
         SetEvent(wake_);
     }
     void display_changed() override {{std::lock_guard lock(mutex_);display_pending_=true;resize_pending_=true;}SetEvent(wake_);}
-    // A change of output format (SDR / HDR10 / scRGB) or of the frame-generation swap chain is applied on the
-    // presenter thread by the resize path (ResizeBuffers with the new format, or a new swap chain).
-    void set_options(const PresentOptions& options) override {{std::lock_guard lock(mutex_);options_=options;redraw_=true;resize_pending_=true;}SetEvent(wake_);}
+    // A change of output format (SDR / HDR10 / scRGB) or sync/HDR metadata is applied on the
+    // presenter thread by the resize path; pure picture/HUD slider tweaks only redraw. The frame-generation swap chain
+    // (FSR frame generation on/off) is not part of PresentOptions: the presenter thread compares the provider's swap-chain
+    // kind once per options change (options_dirty_), one virtual call instead of a resize per slider tick.
+    void set_options(const PresentOptions& options) override {
+        {
+            std::lock_guard lock(mutex_);
+            const bool need_resize=
+                options.format!=options_.format||
+                options.sync!=options_.sync||
+                options.hdr_paper_white!=options_.hdr_paper_white||
+                options.hdr_peak!=options_.hdr_peak||
+                options.hdr_srgb_decode!=options_.hdr_srgb_decode;
+            options_=options;
+            redraw_=true;options_dirty_=true;
+            if(need_resize)resize_pending_=true;
+        }
+        SetEvent(wake_);
+    }
     void submit_cpu_image(const uint32_t* rgba,uint32_t width,uint32_t height,uint64_t sequence) override {
         if(!rgba||!width||!height)return;
         {
@@ -413,8 +453,10 @@ private:
         uint64_t vertex_bytes=0,index_bytes=0,upload_bytes=0;
         void* vertex_map=nullptr,*index_map=nullptr;   // overlay buffers stay mapped for the buffer's lifetime (upload heap)
         std::vector<Ref<ID3D12Resource>> garbage;     // released when the slot is reused
+        uint64_t overlay_ids[overlay_texture_slots]{};
+        unsigned overlay_count=0;
     };
-    struct UiTexture { Ref<ID3D12Resource> texture; uint32_t width=0,height=0,slot=0; };
+    struct UiTexture { Ref<ID3D12Resource> texture; uint32_t width=0,height=0; };
     struct TraceRow { uint64_t frame; double wake,submit,done; uint32_t present_count,fs_present,fs_present_refresh,fs_sync_refresh; int32_t pixels; uint8_t fresh,from_b,vsync; uint64_t fence; double slot_wait_ms; double list_gpu_ms=-1;
         // GPU time of the parts of the list (timestamps after the source, after the upscaler) and CPU recording time
         // of the presentation part (upscale stage, post stage / built-in scaling, menu, HDR encode) without the source.
@@ -459,7 +501,7 @@ private:
                 char name[96];std::snprintf(name,sizeof name,"/presenter_%s_%016llx.cso",entry,static_cast<unsigned long long>(h));
                 cache=cache_dir+name;
                 std::string bytes;
-                if(gdl::shader_cache_read(cache,bytes)&&SUCCEEDED(D3DCreateBlob(bytes.size(),code.put()))){
+                if(gdl::shader_cache_read(cache,bytes)&&gdl::shader_cache_valid_dxbc(bytes)&&SUCCEEDED(D3DCreateBlob(bytes.size(),code.put()))){
                     std::memcpy(code->GetBufferPointer(),bytes.data(),bytes.size());return code;
                 }
             }
@@ -471,10 +513,23 @@ private:
         vs_blit_=compile("vs_blit","vs_5_0");ps_blit_=compile("ps_blit","ps_5_0");ps_layer_=compile("ps_layer","ps_5_0");
         vs_ui_=compile("vs_ui","vs_5_0");ps_ui_=compile("ps_ui","ps_5_0");ps_encode_=compile("ps_encode_pq","ps_5_0");
         ps_ambient_sample_=compile("ps_ambient_sample","ps_5_0");ps_ambient_=compile("ps_ambient","ps_5_0");
+        // Prewarm SDR8, HDR10 (R10G10B10A2 + FP16 draw target) and scRGB (FP16) pipelines at boot so HDR toggle has zero PSO stutter.
+        gdl::pso::BuildScope build_scope;
+        for(DXGI_FORMAT fmt : {DXGI_FORMAT_R8G8B8A8_UNORM,DXGI_FORMAT_R16G16B16A16_FLOAT,DXGI_FORMAT_R10G10B10A2_UNORM})
+            create_format_pipelines(fmt);
     }
+    struct FormatPipelines { Ref<ID3D12PipelineState> blit,ambient,layer,ui; };
+    std::unordered_map<uint32_t,FormatPipelines> format_psos_;
     // Pipelines depend on the back-buffer format (SDR now; HDR10 / scRGB later).
     void create_format_pipelines(DXGI_FORMAT format) {
         if(format==pipeline_format_&&blit_pso_)return;
+        auto cached=format_psos_.find(static_cast<uint32_t>(format));
+        if(cached!=format_psos_.end()) {
+            blit_pso_=cached->second.blit;ambient_pso_=cached->second.ambient;
+            layer_pso_=cached->second.layer;ui_pso_=cached->second.ui;
+            pipeline_format_=format;
+            return;
+        }
         D3D12_GRAPHICS_PIPELINE_STATE_DESC d{};
         d.pRootSignature=root_.get();
         d.VS={vs_blit_->GetBufferPointer(),vs_blit_->GetBufferSize()};d.PS={ps_blit_->GetBufferPointer(),ps_blit_->GetBufferSize()};
@@ -483,25 +538,26 @@ private:
         d.RasterizerState.FillMode=D3D12_FILL_MODE_SOLID;d.RasterizerState.CullMode=D3D12_CULL_MODE_NONE;d.RasterizerState.DepthClipEnable=TRUE;
         d.PrimitiveTopologyType=D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
         d.NumRenderTargets=1;d.RTVFormats[0]=format;d.SampleDesc.Count=1;
-        ok(device_->CreateGraphicsPipelineState(&d,__uuidof(ID3D12PipelineState),out(blit_pso_)),"blit pipeline");
+        FormatPipelines fp;
+        ok(gdl::pso::create_graphics(device_,&d,GDL_PSO_SITE,out(fp.blit)),"blit pipeline");
         {
             D3D12_GRAPHICS_PIPELINE_STATE_DESC a=d;
             a.PS={ps_ambient_->GetBufferPointer(),ps_ambient_->GetBufferSize()};
-            ok(device_->CreateGraphicsPipelineState(&a,__uuidof(ID3D12PipelineState),out(ambient_pso_)),"ambient pipeline");
+            ok(gdl::pso::create_graphics(device_,&a,GDL_PSO_SITE,out(fp.ambient)),"ambient pipeline");
             if(!ambient_sample_pso_) {
                 // the grid update blends the new sample over the previous grid (weight in alpha)
                 a.PS={ps_ambient_sample_->GetBufferPointer(),ps_ambient_sample_->GetBufferSize()};a.RTVFormats[0]=DXGI_FORMAT_R16G16B16A16_FLOAT;
                 auto& ab=a.BlendState.RenderTarget[0];
                 ab.BlendEnable=TRUE;ab.SrcBlend=D3D12_BLEND_SRC_ALPHA;ab.DestBlend=D3D12_BLEND_INV_SRC_ALPHA;ab.BlendOp=D3D12_BLEND_OP_ADD;
                 ab.SrcBlendAlpha=D3D12_BLEND_ONE;ab.DestBlendAlpha=D3D12_BLEND_ZERO;ab.BlendOpAlpha=D3D12_BLEND_OP_ADD;
-                ok(device_->CreateGraphicsPipelineState(&a,__uuidof(ID3D12PipelineState),out(ambient_sample_pso_)),"ambient grid pipeline");
+                ok(gdl::pso::create_graphics(device_,&a,GDL_PSO_SITE,out(ambient_sample_pso_)),"ambient grid pipeline");
             }
         }
         if(!encode_pso_) {
             // HDR10 last pass: linear FP16 picture -> PQ into the R10G10B10A2 back buffer
             D3D12_GRAPHICS_PIPELINE_STATE_DESC e=d;
             e.PS={ps_encode_->GetBufferPointer(),ps_encode_->GetBufferSize()};e.RTVFormats[0]=DXGI_FORMAT_R10G10B10A2_UNORM;
-            ok(device_->CreateGraphicsPipelineState(&e,__uuidof(ID3D12PipelineState),out(encode_pso_)),"PQ encode pipeline");
+            ok(gdl::pso::create_graphics(device_,&e,GDL_PSO_SITE,out(encode_pso_)),"PQ encode pipeline");
         }
         {
             D3D12_GRAPHICS_PIPELINE_STATE_DESC l=d;
@@ -509,16 +565,16 @@ private:
             auto& lb=l.BlendState.RenderTarget[0];
             lb.BlendEnable=TRUE;lb.SrcBlend=D3D12_BLEND_ONE;lb.DestBlend=D3D12_BLEND_INV_SRC_ALPHA;lb.BlendOp=D3D12_BLEND_OP_ADD;
             lb.SrcBlendAlpha=D3D12_BLEND_ONE;lb.DestBlendAlpha=D3D12_BLEND_INV_SRC_ALPHA;lb.BlendOpAlpha=D3D12_BLEND_OP_ADD;
-            ok(device_->CreateGraphicsPipelineState(&l,__uuidof(ID3D12PipelineState),out(layer_pso_)),"layer pipeline");
+            ok(gdl::pso::create_graphics(device_,&l,GDL_PSO_SITE,out(fp.layer)),"layer pipeline");
             if(!composite_pso_) {
                 // the same two pipelines for the composite target of the 2D layer (composite_layer)
                 D3D12_GRAPHICS_PIPELINE_STATE_DESC c=d;c.RTVFormats[0]=DXGI_FORMAT_R16G16B16A16_FLOAT;
-                ok(device_->CreateGraphicsPipelineState(&c,__uuidof(ID3D12PipelineState),out(composite_pso_)),"composite pipeline");
+                ok(gdl::pso::create_graphics(device_,&c,GDL_PSO_SITE,out(composite_pso_)),"composite pipeline");
                 l.RTVFormats[0]=DXGI_FORMAT_R16G16B16A16_FLOAT;
-                ok(device_->CreateGraphicsPipelineState(&l,__uuidof(ID3D12PipelineState),out(composite_layer_pso_)),"composite layer pipeline");
+                ok(gdl::pso::create_graphics(device_,&l,GDL_PSO_SITE,out(composite_layer_pso_)),"composite layer pipeline");
                 // the 2D layer drawn alone into the RGBA8 UI target of a frame generator (premultiplied, alpha accumulated)
                 l.RTVFormats[0]=DXGI_FORMAT_R8G8B8A8_UNORM;
-                ok(device_->CreateGraphicsPipelineState(&l,__uuidof(ID3D12PipelineState),out(ui_layer_pso_)),"UI layer pipeline");
+                ok(gdl::pso::create_graphics(device_,&l,GDL_PSO_SITE,out(ui_layer_pso_)),"UI layer pipeline");
             }
         }
         static const D3D12_INPUT_ELEMENT_DESC layout[]={
@@ -530,7 +586,9 @@ private:
         auto& blend=d.BlendState.RenderTarget[0];
         blend.BlendEnable=TRUE;blend.SrcBlend=D3D12_BLEND_SRC_ALPHA;blend.DestBlend=D3D12_BLEND_INV_SRC_ALPHA;blend.BlendOp=D3D12_BLEND_OP_ADD;
         blend.SrcBlendAlpha=D3D12_BLEND_ONE;blend.DestBlendAlpha=D3D12_BLEND_INV_SRC_ALPHA;blend.BlendOpAlpha=D3D12_BLEND_OP_ADD;
-        ok(device_->CreateGraphicsPipelineState(&d,__uuidof(ID3D12PipelineState),out(ui_pso_)),"overlay pipeline");
+        ok(gdl::pso::create_graphics(device_,&d,GDL_PSO_SITE,out(fp.ui)),"overlay pipeline");
+        blit_pso_=fp.blit;ambient_pso_=fp.ambient;layer_pso_=fp.layer;ui_pso_=fp.ui;
+        format_psos_.emplace(static_cast<uint32_t>(format),std::move(fp));
         pipeline_format_=format;
     }
     static DXGI_FORMAT back_buffer_format(OutputFormat f) {
@@ -639,8 +697,16 @@ private:
         exclusive_=false;
         if(!want_exclusive_||!swap_chain_){fullscreen_text_="borderless";return;}
         const HRESULT hr=swap_chain_->SetFullscreenState(TRUE,nullptr);
-        if(SUCCEEDED(hr)){exclusive_=true;fullscreen_text_="exclusive";}
-        else {char t[96];std::snprintf(t,sizeof t,"exclusive (failed: 0x%08lx), borderless",(unsigned long)hr);fullscreen_text_=t;}
+        if(SUCCEEDED(hr)) {
+            exclusive_=true;fullscreen_text_="exclusive";
+            // Flip-model swap chain: the buffers must be resized after the fullscreen transition and before the
+            // next Present. Both callers have just acquired the back buffers, with the GPU idle and the provider
+            // not yet told about them, so nothing else holds a reference.
+            for(auto& b:back_)b.reset();
+            ok(swap_chain_->ResizeBuffers(0,width_,height_,format_,swap_flags_),"ResizeBuffers (exclusive)");
+            apply_color_space();
+            acquire_back_buffers();
+        } else {char t[96];std::snprintf(t,sizeof t,"exclusive (failed: 0x%08lx), borderless",(unsigned long)hr);fullscreen_text_=t;}
     }
     void leave_exclusive() {
         if(exclusive_&&swap_chain_)swap_chain_->SetFullscreenState(FALSE,nullptr);
@@ -924,6 +990,7 @@ private:
     }
     // ------------------------------------------------------------ presenter thread
     void run() {
+        perf::name_thread("render");
         // Frame pacing: the presenter's short bursts of work must not wait behind background processes
         // for a scheduler quantum (measured 20-90 ms render stalls under full machine load, 2026-11-18).
         SetThreadPriority(GetCurrentThread(),THREAD_PRIORITY_ABOVE_NORMAL);
@@ -932,12 +999,15 @@ private:
             bool last_active=false;
             while(true) {
                 PresentOptions options;
-                bool resize,redraw,overlay_changed,capture;
+                bool resize,redraw,overlay_changed,capture,options_changed;
                 {
                     std::lock_guard lock(mutex_);
                     if(stop_)break;
                     options=options_;resize=resize_pending_;redraw=redraw_;overlay_changed=overlay_pending_;capture=!capture_path_.empty()&&!capture_done_;
+                    options_changed=options_dirty_;options_dirty_=false;
                 }
+                // An options change that switched FSR frame generation (its proxy swap chain) on or off: a new swap chain.
+                if(!resize&&!offscreen_&&options_changed)resize=device_provider().swap_chain_kind()!=kind_;
                 // Streamline came up in the background (deferred start): the next swap chain is its proxy.
                 if(!resize&&!offscreen_) {
                     const uint32_t generation=device_provider().state_generation();
@@ -954,16 +1024,14 @@ private:
                 // One displayed frame per refresh with vsync: wait for the vertical
                 // blank first, then take the newest image, so at most one frame is
                 // ever queued (no frame-latency waitable object is used).
-                const bool source_ready=source_exchange().waiting()!=0||cpu_ready();
                 const bool every_refresh=continuous_||scene_source.load()!=nullptr||post_stage.load()!=nullptr;
                 // With a scene source (or a post stage) every displayed frame is a new picture, with
                 // vsync and without it: without vsync the loop runs as fast as the frame cap allows.
-                if(!source_ready&&!redraw&&!overlay_changed&&!capture&&!every_refresh) {
+                if(!every_refresh&&!redraw&&!overlay_changed&&!capture&&!source_exchange().waiting()&&!cpu_ready()) {
                     WaitForSingleObject(wake_,100);
                     continue;
                 }
                 DeviceProvider& provider=device_provider();
-                provider.frame_conditions(overlay_!=nullptr&&!overlay_->hud_only);   // in-game HUD overlays do not suspend generation
                 frame_generation_=provider.frame_generation_active();
                 if(frame_generation_) {
                     // A frame generator doubles the rate (docs/upscalers.md 13): the port renders at half the
@@ -1069,7 +1137,7 @@ private:
     static double seconds_now(){return std::chrono::duration<double>(Clock::now().time_since_epoch()).count();}
     void copy_strips(unsigned slot_index,ID3D12Resource* back) {
         Strip& s=strips_[slot_index];
-        if(!s.buffer||s.width!=width_||s.height!=height_) {
+        if(!s.buffer||s.width!=width_||s.height!=height_||s.fp.Footprint.Format!=format_) {   // a format change (SDR <-> HDR) keeps the size
             D3D12_RESOURCE_DESC d{};
             d.Dimension=D3D12_RESOURCE_DIMENSION_TEXTURE2D;d.Width=width_;d.Height=strip_rows;d.DepthOrArraySize=1;d.MipLevels=1;d.Format=format_;d.SampleDesc.Count=1;
             UINT64 total=0;
@@ -1091,7 +1159,7 @@ private:
     // Pixels of the strip that differ from the frame before by more than 6 levels in a channel.
     void finish_strip(Strip& s) {
         if(s.row<0||!s.map)return;
-        const size_t bytes=size_t(s.width)*(format_==DXGI_FORMAT_R16G16B16A16_FLOAT?8:4);
+        const size_t bytes=size_t(s.width)*(s.fp.Footprint.Format==DXGI_FORMAT_R16G16B16A16_FLOAT?8:4);   // the strip's own format: format_ may have changed since it was copied
         const int64_t differing=strip_compare_update(s.map+s.fp.Offset,s.fp.Footprint.RowPitch,strip_rows,bytes,prev_strip_);
         if(differing>=0&&size_t(s.row)<trace_.size())trace_[size_t(s.row)].pixels=int32_t(differing);
         s.row=-1;
@@ -1128,11 +1196,12 @@ private:
     }
     Slot& begin_slot() {
         Slot& slot=slots_[frame_index_%frame_slots];
-        const bool tracing=trace_path_||pixels_;
+        const bool tracing=measuring_=trace_path_||pixels_||perf::on();   // perf: the F8 diagnostic overlay
         const double wait_start=tracing?seconds_now():0;
         wait_for(slot.fence);
         if(tracing)slot_wait_ms_=(seconds_now()-wait_start)*1000.0;
-        if(tracing&&timing_rows_[frame_index_%frame_slots]>=0) {
+        if(perf::on())perf::hub().cpu("wait_gpu",slot_wait_ms_);
+        if(timing_rows_[frame_index_%frame_slots]>=0) {
             // the list of this slot has finished: its two timestamps
             const unsigned k=unsigned(frame_index_%frame_slots);
             uint64_t* ticks=nullptr;D3D12_RANGE r{size_t(k)*8*timing_points,size_t(k+1)*8*timing_points};
@@ -1144,12 +1213,17 @@ private:
                     TraceRow& tr=trace_[size_t(row)];
                     tr.list_gpu_ms=ms(0,3);tr.source_gpu_ms=ms(0,1);tr.upscale_gpu_ms=ms(1,2);tr.post_gpu_ms=ms(2,3);
                 }
+                if(perf::on()&&t[3]>t[0]&&timing_frequency_) {
+                    const perf::Item items[]={{"present_source",std::max(ms(0,1),0.0)},{"upscaler",std::max(ms(1,2),0.0)},{"post",std::max(ms(2,3),0.0)}};
+                    perf::hub().gpu(items,3);
+                }
                 D3D12_RANGE none{0,0};timing_buffer_->Unmap(0,&none);
             }
             timing_rows_[k]=-1;
         }
         finish_strip(strips_[frame_index_%frame_slots]);
         slot.garbage.clear();
+        slot.overlay_count=0;
         ok(slot.allocator->Reset(),"allocator Reset");
         ok(list_->Reset(slot.allocator.get(),nullptr),"list Reset");
         return slot;
@@ -1195,7 +1269,7 @@ private:
             image.texture_width=s->width;image.texture_height=s->height;image.fresh=fresh;image.sequence=s->sequence;
             image.source_time=double(s->sequence);
             base_width_=s->base_width;base_height_=s->base_height;
-            image.base_width=s->base_width;image.base_height=s->base_height;   // the post stage's arcade grid (F9 stock view, CRT native source)
+            image.base_width=s->base_width;image.base_height=s->base_height;   // the post stage's arcade grid (F10 stock view, CRT native source)
             {std::lock_guard lock(mutex_);cpu_pending_=false;}
             return true;
         }
@@ -1520,50 +1594,46 @@ private:
         for(auto& t:textures) {
             auto found=ui_textures_.find(t.id);
             if(!t.width||!t.height) {
-                if(found!=ui_textures_.end()){slot.garbage.push_back(found->second.texture);ui_slot_used_[found->second.slot]=false;ui_textures_.erase(found);}
+                if(found!=ui_textures_.end()){slot.garbage.push_back(found->second.texture);ui_textures_.erase(found);}
                 continue;
             }
             if(t.rgba.size()<size_t(t.width)*t.height)continue;
             bool fresh=false;
             if(found==ui_textures_.end()||found->second.width!=t.width||found->second.height!=t.height) {
                 UiTexture entry;
-                if(found!=ui_textures_.end()){slot.garbage.push_back(found->second.texture);entry.slot=found->second.slot;}
-                else {
-                    unsigned free_slot=0;while(free_slot<overlay_texture_slots&&ui_slot_used_[free_slot])++free_slot;
-                    if(free_slot==overlay_texture_slots)continue;   // more menu textures than descriptors: skipped
-                    ui_slot_used_[free_slot]=true;entry.slot=free_slot;
-                }
+                if(found!=ui_textures_.end())slot.garbage.push_back(found->second.texture);
+                else if(ui_textures_.size()>=overlay_texture_slots)continue;
                 entry.texture=create_texture(t.width,t.height);entry.width=t.width;entry.height=t.height;
-                device_->CreateShaderResourceView(entry.texture.get(),nullptr,srv_cpu(srv_overlay_base+entry.slot));
                 ui_textures_[t.id]=entry;found=ui_textures_.find(t.id);fresh=true;
             }
             upload_pixels(slot,upload_used,found->second.texture.get(),fresh,t.rgba.data(),t.width,t.height,upload_map);
         }
         textures.clear();
     }
-    // select3d hook: the descriptor slot of a texture of the OverlayTextureSource (false: not one of its ids).
-    bool external_slot(uint64_t id,unsigned& slot_out) {
-        OverlayTextureSource* source=overlay_texture_source.load();
-        ID3D12Resource* resource=source?source->texture(id):nullptr;
-        if(!resource)return false;
-        auto found=external_textures_.find(id);
-        if(found!=external_textures_.end()&&found->second.resource==resource){slot_out=found->second.slot;return true;}
-        if(found!=external_textures_.end()){external_retired_.emplace_back(frame_index_+frame_slots,found->second.slot);external_textures_.erase(found);}
-        unsigned free_slot=0;while(free_slot<overlay_texture_slots&&ui_slot_used_[free_slot])++free_slot;
-        if(free_slot==overlay_texture_slots)return false;
-        ui_slot_used_[free_slot]=true;
-        device_->CreateShaderResourceView(resource,nullptr,srv_cpu(srv_overlay_base+free_slot));
-        external_textures_[id]=ExternalTexture{resource,free_slot};
-        slot_out=free_slot;
+    // Each fenced list owns its descriptors. Replacing an ImGui texture can
+    // otherwise change what a previous frame samples while it is in flight.
+    bool overlay_srv(Slot& slot,unsigned slot_index,uint64_t id,unsigned& descriptor) {
+        const unsigned base=srv_overlay_base+slot_index*overlay_texture_slots;
+        for(unsigned i=0;i<slot.overlay_count;++i)if(slot.overlay_ids[i]==id){descriptor=base+i;return true;}
+        if(slot.overlay_count>=overlay_texture_slots)return false;
+        const auto texture=ui_textures_.find(id);
+        ID3D12Resource* resource=nullptr;
+        if(texture!=ui_textures_.end())resource=texture->second.texture.get();
+        else {
+            OverlayTextureSource* source=overlay_texture_source.load();
+            resource=source?source->texture(id):nullptr;
+            if(!resource)return false;
+            // The source can rotate or release its own textures next frame.
+            auto& keep=slot.garbage.emplace_back();
+            resource->AddRef();
+            *keep.put()=resource;
+        }
+        descriptor=base+slot.overlay_count;
+        slot.overlay_ids[slot.overlay_count++]=id;
+        device_->CreateShaderResourceView(resource,nullptr,srv_cpu(descriptor));
         return true;
     }
-    void release_external_slots() {
-        for(auto it=external_retired_.begin();it!=external_retired_.end();) {
-            if(frame_index_>=it->first){ui_slot_used_[it->second]=false;it=external_retired_.erase(it);}else ++it;
-        }
-    }
-    void draw_overlay(const OverlayFrame& frame,const RenderTarget& target,Slot& slot,unsigned slot_index) {
-        if(frame.commands.empty()||frame.vertices.empty()||frame.indices.empty()||frame.display_size[0]<=0||frame.display_size[1]<=0)return;
+    void upload_overlay(const OverlayFrame& frame,Slot& slot,unsigned slot_index) {
         {
             ID3D12Resource* before=slot.vertices.get();
             ensure_buffer(slot.vertices,slot.vertex_bytes,frame.vertices.size(),slot);
@@ -1583,6 +1653,11 @@ private:
         std::memcpy(constants_map_+(size_t(slot_index)*constants_per_slot+5)*constant_stride,&c,sizeof c);
         set_hdr_constants(c);   // the menu in an HDR frame: SDR colours at paper white, blended in linear light
         std::memcpy(constants_map_+(size_t(slot_index)*constants_per_slot+1)*constant_stride,&c,sizeof c);
+    }
+    void draw_overlay(const OverlayFrame& frame,const RenderTarget& target,Slot& slot,unsigned slot_index,bool reuse_upload=false) {
+        if(frame.commands.empty()||frame.vertices.empty()||frame.indices.empty()||frame.display_size[0]<=0||frame.display_size[1]<=0)return;
+        if(!reuse_upload)upload_overlay(frame,slot,slot_index);
+        const float l=frame.display_pos[0],t=frame.display_pos[1];
         // ImGui coordinates are in window points; the back buffer is in pixels.
         const float sx=float(target.width)/frame.display_size[0],sy=float(target.height)/frame.display_size[1];
         const D3D12_VIEWPORT viewport{0,0,float(target.width),float(target.height),0,1};
@@ -1608,16 +1683,14 @@ private:
                 list_->SetGraphicsRootConstantBufferView(0,constants_->GetGPUVirtualAddress()+(uint64_t(slot_index)*constants_per_slot+1)*constant_stride);
                 continue;
             }
-            const auto texture=ui_textures_.find(command.texture);
             unsigned srv_slot=0;
-            if(texture!=ui_textures_.end())srv_slot=texture->second.slot;
-            else if(!external_slot(command.texture,srv_slot))continue;   // select3d hook
+            if(!overlay_srv(slot,slot_index,command.texture,srv_slot))continue;
             D3D12_RECT clip{LONG(std::floor((command.clip[0]-l)*sx)),LONG(std::floor((command.clip[1]-t)*sy)),LONG(std::ceil((command.clip[2]-l)*sx)),LONG(std::ceil((command.clip[3]-t)*sy))};
             clip.left=std::max<LONG>(clip.left,0);clip.top=std::max<LONG>(clip.top,0);
             clip.right=std::min<LONG>(clip.right,LONG(target.width));clip.bottom=std::min<LONG>(clip.bottom,LONG(target.height));
             if(clip.right<=clip.left||clip.bottom<=clip.top)continue;
             list_->RSSetScissorRects(1,&clip);
-            list_->SetGraphicsRootDescriptorTable(1,srv_gpu(srv_overlay_base+srv_slot));
+            list_->SetGraphicsRootDescriptorTable(1,srv_gpu(srv_slot));
             list_->DrawIndexedInstanced(command.index_count,1,command.index_offset,INT(command.vertex_offset),0);
         }
     }
@@ -1631,7 +1704,9 @@ private:
         D3D12_CPU_DESCRIPTOR_HANDLE ui_rtv=rtv_heap_->GetCPUDescriptorHandleForHeapStart();ui_rtv.ptr+=size_t(rtv_ui_index)*rtv_size_;
         list_->OMSetRenderTargets(1,&ui_rtv,FALSE,nullptr);
         if(!ui_now_){const float clear[4]={0,0,0,0};list_->ClearRenderTargetView(ui_rtv,clear,0,nullptr);}
-        draw_overlay(frame,draw,slot,slot_index);
+        // Same frame and slot as the just-recorded back-buffer draw. Rebind the
+        // draw state, keeping its geometry and projection in upload memory.
+        draw_overlay(frame,draw,slot,slot_index,true);
         to_rt=barrier(ui_.get(),D3D12_RESOURCE_STATE_RENDER_TARGET,read_state);
         list_->ResourceBarrier(1,&to_rt);
         list_->OMSetRenderTargets(1,&draw.rtv,FALSE,nullptr);
@@ -1641,18 +1716,6 @@ private:
     bool render_and_present(const PresentOptions& options,bool vsync) {
         if((!swap_chain_&&!offscreen_)||!width_||!height_)return false;
         DeviceProvider& provider=device_provider();
-        provider.begin_frame(uint32_t(frame_index_));
-        FrameTime time;
-        time.frame_index=frame_index_;time.display_hz=refresh_hz_;time.vsync_locked=vsync&&!frame_generation_;
-        time.display_interval=frame_generation_?2.0/refresh_hz_:
-            vsync?1.0/refresh_hz_:(options.frame_cap?1.0/options.frame_cap:(free_interval_>0?free_interval_:1.0/60.386));
-        time.display_time=std::chrono::duration<double>(Clock::now().time_since_epoch()).count()+time.display_interval;
-        const unsigned slot_index=unsigned(frame_index_%frame_slots);
-        Slot& slot=begin_slot();
-        const bool timed=(trace_path_||pixels_)&&ensure_timing();
-        if(timed)list_->EndQuery(timing_heap_.get(),D3D12_QUERY_TYPE_TIMESTAMP,UINT(timing_points*(frame_index_%frame_slots)));
-        uint64_t upload_used=0;uint8_t* upload_map=nullptr;
-        if(slot.upload)ok(slot.upload->Map(0,nullptr,reinterpret_cast<void**>(&upload_map)),"Map upload");
         // Overlay hand-over first: its texture updates need upload memory sized before anything is written.
         std::vector<OverlayTexture> textures;
         {
@@ -1665,15 +1728,26 @@ private:
                 if(overlay_)overlay_->textures.clear();
             }
         }
+        // Suspend generation on the first menu frame, using the overlay
+        // just acquired for this list. A HUD-only overlay can still run.
+        provider.frame_conditions(overlay_!=nullptr&&!overlay_->hud_only);
+        provider.begin_frame(uint32_t(frame_index_));
+        FrameTime time;
+        time.frame_index=frame_index_;time.display_hz=refresh_hz_;time.vsync_locked=vsync&&!frame_generation_;
+        time.display_interval=frame_generation_?2.0/refresh_hz_:
+            vsync?1.0/refresh_hz_:(options.frame_cap?1.0/options.frame_cap:(free_interval_>0?free_interval_:1.0/60.386));
+        time.display_time=std::chrono::duration<double>(Clock::now().time_since_epoch()).count()+time.display_interval;
+        const unsigned slot_index=unsigned(frame_index_%frame_slots);
+        Slot& slot=begin_slot();
+        const bool timed=measuring_&&ensure_timing();
+        if(timed)list_->EndQuery(timing_heap_.get(),D3D12_QUERY_TYPE_TIMESTAMP,UINT(timing_points*(frame_index_%frame_slots)));
+        uint64_t upload_used=0;uint8_t* upload_map=nullptr;
         {
             // Size this frame's upload memory once: overlay textures plus a possible software frame.
             uint64_t need=0;
             for(const auto& t:textures)if(t.width&&t.height)need+=upload_size(t.width,t.height);
             {std::lock_guard lock(mutex_);if(cpu_pending_)need+=upload_size(cpu_width_,cpu_height_);}
-            if(need) {
-                if(slot.upload&&slot.upload_bytes<need&&upload_map){slot.upload->Unmap(0,nullptr);upload_map=nullptr;}
-                map_upload(slot,need,upload_map);
-            }
+            if(need)map_upload(slot,need,upload_map);
         }
         if(!textures.empty())apply_overlay_textures(textures,slot,upload_used,upload_map);
 
@@ -1701,7 +1775,7 @@ private:
         provider.marker(FrameMarker::simulation_end);
         provider.marker(FrameMarker::render_submit_start);
         if(timed)list_->EndQuery(timing_heap_.get(),D3D12_QUERY_TYPE_TIMESTAMP,UINT(timing_points*slot_index+1));
-        const double cpu_stage_start=(trace_path_||pixels_)?seconds_now():0;
+        const double cpu_stage_start=measuring_?seconds_now():0;
         const unsigned index=swap_chain_?swap_chain_->GetCurrentBackBufferIndex():unsigned(frame_index_%buffer_count_);   // every frame (Streamline rule)
         if(index>=buffer_count_)throw std::runtime_error("presenter: back buffer index out of range");
         RenderTarget target;
@@ -1731,6 +1805,8 @@ private:
             std::copy_n(logo_rect,4,image.layer_logo_rect);
         }
         if(timed)list_->EndQuery(timing_heap_.get(),D3D12_QUERY_TYPE_TIMESTAMP,UINT(timing_points*slot_index+2));
+        const double cpu_post_start=measuring_?seconds_now():0;
+        hud_free_now_=ui_now_=false;
         if(PostStage* stage=post_stage.load()) {
             // The 2D layer goes into the picture before the post stage (the HUD goes through the CRT).
             if(have&&image.layer)image=composite_layer(image,slot_index,options.hud_opacity);
@@ -1753,7 +1829,6 @@ private:
             // HUD-free inputs for a frame generator that is loaded: the post stage path has none (the 2D layer is inside
             // the picture before the look is applied, docs/upscalers.md 13.1); a menu overlay suspends generation. An in-game
             // HUD overlay (hud_only) goes into the UI layer too (SDR only: the UI target is RGBA8).
-            hud_free_now_=ui_now_=false;
             const bool hud_overlay=overlay_&&overlay_->hud_only;
             const bool hud_free=have&&from_b&&(!overlay_||(hud_overlay&&output_==OutputFormat::sdr8))&&(hud_free_test_||provider.frame_generation_requested());
             if(hud_free)ensure_hud_free(slot);
@@ -1762,7 +1837,6 @@ private:
         // Picture hold: a screen change keeps this picture (before the overlay) to cross-fade from
         if(have)capture_hold(draw,slot);
         // select3d hook: host overlay renderers submit their textures' GPU work before the overlay is recorded
-        release_external_slots();
         if(overlay_)if(OverlayTextureSource* external=overlay_texture_source.load()){external->frame(width_,height_);bind_common(draw);}
         if(overlay_) {
             draw_overlay(*overlay_,draw,slot,slot_index);
@@ -1864,7 +1938,12 @@ private:
         }
         if(source_b)source_b->end_frame(list_.get(),from_b);
         if(upload_map)slot.upload->Unmap(0,nullptr);
-        cpu_present_ms_=(trace_path_||pixels_)?(seconds_now()-cpu_stage_start)*1000.0:-1;
+        cpu_present_ms_=measuring_?(seconds_now()-cpu_stage_start)*1000.0:-1;
+        if(measuring_&&perf::on()) {
+            perf::hub().cpu("upscaler",(cpu_post_start-cpu_stage_start)*1000.0);
+            perf::hub().cpu("post",cpu_present_ms_-(cpu_post_start-cpu_stage_start)*1000.0);
+            perf::g_counters.out_width.store(width_,std::memory_order_relaxed);perf::g_counters.out_height.store(height_,std::memory_order_relaxed);
+        }
         if(timed) {
             const UINT k=UINT(frame_index_%frame_slots);
             list_->EndQuery(timing_heap_.get(),D3D12_QUERY_TYPE_TIMESTAMP,timing_points*k+3);
@@ -1893,7 +1972,7 @@ private:
         const bool tear=!vsync&&tearing_&&!exclusive_;
         // DLSS-G presents its frames itself and wants the application's sync interval 0 (the frame limit is Reflex's)
         const UINT interval=(frame_generation_&&kind_==SwapChainKind::streamline)?0u:(vsync?1u:0u);
-        const double submit_time=(trace_path_||pixels_)?seconds_now():0;
+        const double submit_time=measuring_?seconds_now():0;
         // GDL_PRESENT_BENCH=N (measurement, vsync off only): every frame is rendered and executed, only
         // every Nth is presented. Where something outside the program holds Present to the refresh rate
         // (driver vsync, a driver frame limit) this still shows how many pictures per second the sources produce.
@@ -1904,7 +1983,8 @@ private:
             probe_seen_|=probe_image_;
             std::fprintf(stderr,"Timing: presenter showed the first %s image%c",probe_image_==2?"scene (source B)":"arcade (source A)",10);
         }
-        const double done_time=(trace_path_||pixels_)?seconds_now():0;
+        const double done_time=measuring_?seconds_now():0;
+        if(measuring_&&perf::on()){perf::hub().cpu("present_call",(done_time-submit_time)*1000.0);perf::hub().present(perf::now_seconds());}
         provider.marker(FrameMarker::present_end);
         if(hr==DXGI_ERROR_DEVICE_REMOVED||hr==DXGI_ERROR_DEVICE_RESET)throw HrError("Present (device removed)",FAILED(device_->GetDeviceRemovedReason())?device_->GetDeviceRemovedReason():hr);
         ok(hr,"Present");
@@ -1913,7 +1993,10 @@ private:
         {
             UINT last=0;
             const bool fresh_now=have&&image.fresh;
-            if(swap_chain_&&vsync&&fresh_now&&SUCCEEDED(swap_chain_->GetLastPresentCount(&last)))fresh_presents_.push_back(last);
+            if(swap_chain_&&vsync&&fresh_now&&SUCCEEDED(swap_chain_->GetLastPresentCount(&last))) {
+                fresh_presents_.push_back(last);
+                if(fresh_presents_.size()>1024)fresh_presents_.pop_front();   // statistics unavailable for a long time: do not grow
+            }
             DXGI_FRAME_STATISTICS fs{};
             if(swap_chain_&&vsync&&SUCCEEDED(swap_chain_->GetFrameStatistics(&fs))) {
                 while(!fresh_presents_.empty()&&fresh_presents_.front()<=fs.PresentCount) {
@@ -2070,12 +2153,6 @@ private:
     uint32_t cpu_texture_width_=0,cpu_texture_height_=0;
     uint64_t cpu_shown_sequence_=0;
     std::unordered_map<uint64_t,UiTexture> ui_textures_;
-    bool ui_slot_used_[overlay_texture_slots]={};
-    // select3d hook: overlay textures of the OverlayTextureSource (descriptor slots taken from the overlay pool; a slot whose
-    // resource changed is released frame_slots frames later, when no list in flight reads its old descriptor)
-    struct ExternalTexture { ID3D12Resource* resource=nullptr; unsigned slot=0; };
-    std::unordered_map<uint64_t,ExternalTexture> external_textures_;
-    std::vector<std::pair<uint64_t,unsigned>> external_retired_;   // (frame index to free at, slot)
     std::unique_ptr<OverlayFrame> overlay_;
     Sleeper sleeper_;
     const bool continuous_=std::getenv("GDL_PRESENT_EVERY_REFRESH")!=nullptr;
@@ -2129,6 +2206,7 @@ private:
     static constexpr unsigned timing_points=4;   // list start, after the source, after the upscaler, list end
     int64_t timing_rows_[frame_slots]={-1,-1,-1};
     double cpu_present_ms_=-1;
+    bool measuring_=false;      // this frame is timed (trace, pixel trace or the diagnostic overlay); set by begin_slot
     bool timing_failed_=false;
     bool ensure_timing() {
         if(timing_heap_)return true;
@@ -2156,7 +2234,7 @@ private:
     std::condition_variable capture_cv_;
     PresentOptions options_;
     uint32_t pending_width_=0,pending_height_=0;
-    bool resize_pending_=false,display_pending_=false,redraw_=true,stop_=false;
+    bool resize_pending_=false,display_pending_=false,redraw_=true,stop_=false,options_dirty_=false;
     const bool boot_probe_=std::getenv("GDL_BOOT_PROBE")!=nullptr;
     unsigned probe_image_=0,probe_seen_=0;   // this frame's picture (1 source A, 2 fresh source B); kinds already reported
     uint32_t provider_generation_=0;   // DeviceProvider::state_generation() last seen by the presenter thread

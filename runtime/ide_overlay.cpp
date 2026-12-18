@@ -159,14 +159,16 @@ uint64_t IdeController::original_disk_crc64(){
     overlay_disk_crc_=crc;overlay_disk_crc_valid_=true;return crc;
 }
 namespace {
-// Set by a failed background write: the next save of this process writes again even when nothing changed since.
-std::atomic<bool> overlay_write_failed{false};
-std::chrono::steady_clock::time_point overlay_next_verify{};
 // The durable half of a save: the file exactly as the synchronous code always wrote it (header, sorted records, CRC-64 footer;
 // temporary file in its own folder, flush, atomic replace). Runs on the caller's thread, or on the SaveWriter thread with the
 // snapshot the simulation thread took.
 void write_overlay_file(const std::filesystem::path& path,const std::array<uint8_t,64>& header,const std::vector<uint8_t>& records){
-    if(std::filesystem::exists(path)){
+    // An empty file holds no save to protect (left by a full disk or a crash): replace it. Before, its unreadable
+    // header made this and every later save throw until the player deleted the file.
+    std::error_code size_error;
+    const bool empty=std::filesystem::exists(path)&&std::filesystem::is_regular_file(path)&&
+                     std::filesystem::file_size(path,size_error)==0&&!size_error;
+    if(std::filesystem::exists(path)&&!empty){
         std::array<uint8_t,64> previous{};std::ifstream in(path,std::ios::binary);
         exact_read(in,previous.data(),previous.size());
         if(std::memcmp(previous.data(),header.data(),48)!=0)
@@ -201,15 +203,15 @@ void IdeController::save_overlay(const std::filesystem::path& path){
     // A periodic save (AsyncSaveScope) only copies the bytes here; SaveWriter writes them. Any other save is synchronous and
     // first waits for the writer, so files are never written out of order.
     const bool background=AsyncSaveScope::active();
-    const bool retry=overlay_write_failed.load(std::memory_order_relaxed);
+    if(!background)SaveWriter::get().flush();
     // Nothing was written since this same file was loaded or saved: it is current. Nothing dirty costs no file system
     // call at all between the checks that the file still exists (every 30 s in the background; every call otherwise).
-    if(!overlay_dirty()&&!retry) {
+    if(!overlay_dirty()) {
         const auto now=std::chrono::steady_clock::now();
-        if(background&&path.is_absolute()&&path==overlay_saved_path_&&now<overlay_next_verify)return;
+        if(background&&path.is_absolute()&&path==overlay_saved_path_&&now<overlay_next_verify_)return;
         std::error_code ec;
         if(std::filesystem::exists(path,ec)&&std::filesystem::equivalent(path,overlay_saved_path_,ec)&&!ec){
-            overlay_next_verify=now+std::chrono::seconds(30);
+            overlay_next_verify_=now+std::chrono::seconds(30);
             return;
         }
     }
@@ -237,17 +239,18 @@ void IdeController::save_overlay(const std::filesystem::path& path){
     const uint64_t generation=overlay_generation_;
     const auto absolute=std::filesystem::absolute(path);
     if(background){
-        SaveWriter::get().submit("overlay:"+absolute.string(),[path,header,records=std::move(records)]{
-            try{write_overlay_file(path,header,records);overlay_write_failed.store(false,std::memory_order_relaxed);}
-            catch(...){overlay_write_failed.store(true,std::memory_order_relaxed);throw;}
+        auto failed=std::make_shared<std::atomic<bool>>(false);
+        SaveWriter::get().submit("overlay:"+absolute.string(),[absolute,header,records=std::move(records),failed]{
+            try{write_overlay_file(absolute,header,records);}
+            catch(...){failed->store(true,std::memory_order_relaxed);throw;}
         });
+        overlay_write_failed_=std::move(failed);
     }else{
-        SaveWriter::get().flush();
         write_overlay_file(path,header,records);
-        overlay_write_failed.store(false,std::memory_order_relaxed);
+        overlay_write_failed_.reset();
     }
     overlay_saved_generation_=generation;overlay_saved_valid_=true;overlay_saved_path_=absolute;
-    overlay_next_verify=std::chrono::steady_clock::now()+std::chrono::seconds(30);
+    overlay_next_verify_=std::chrono::steady_clock::now()+std::chrono::seconds(30);
 }
 void IdeController::load_overlay(const std::filesystem::path& path){
     SaveWriter::get().flush();   // a background save of this file must be on disk before it is read back
@@ -280,6 +283,8 @@ void IdeController::load_overlay(const std::filesystem::path& path){
     if(get(footer.data(),8)!=crc)throw std::runtime_error("IDE save overlay checksum mismatch");
     if(get(&header[24],8)!=original_disk_crc64())throw std::runtime_error("IDE save belongs to a different original disk");
     overlay_.swap(next);
+    overlay_write_failed_.reset();
+    overlay_next_verify_={};
     ++overlay_generation_;
     overlay_saved_generation_=overlay_generation_;overlay_saved_valid_=true;overlay_saved_path_=std::filesystem::absolute(path);
 }

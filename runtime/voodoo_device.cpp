@@ -6,6 +6,7 @@
 #include "voodoo_device.h"
 #include "voodoo_raster.h"
 #include "voodoo_setup_math.h"
+#include "voodoo_scanout.h"
 #include "voodoo_fifo.h"
 #include "glide_bridge.h"
 #ifdef _WIN32
@@ -328,9 +329,8 @@ struct VoodooDevice::Impl {
     // only by the end-of-run drain (video_output.h) after the simulation stopped.
     void deliver_gpu_frames(bool wait_all) {
         if(!live||!callbacks.frame)return;
-        // End of run with the presenter attached: the last scanout was shown
-        // from the GPU only; fetch its pixels once if a consumer now wants them
-        // (FrameStore::save_last).
+        // The latest scanout may be GPU-only or skipped during fast loading.
+        // Fetch its pixels once if FrameStore::save_last now needs them.
         if(wait_all&&last_request_valid&&!last_request.cpu_copy&&cpu_frames_requested()) {
             last_request.cpu_copy=true;last_request_valid=false;
             live->request_frame(last_request);
@@ -517,7 +517,12 @@ struct VoodooDevice::Impl {
         if(live){last_partial_scanline=line+1;return;}
         const auto layout=pixels.device_layout();
         const auto framebuffer=pixels.framebuffer_storage();
-        if(scanout_lut_dirty&&first<=last) {
+#if GDL_SCANOUT_AVX2
+        static const bool vector_scanout=__builtin_cpu_supports("avx2");
+#else
+        constexpr bool vector_scanout=false;
+#endif
+        if(!vector_scanout&&scanout_lut_dirty&&first<=last) {
             scanout_lut.resize(65536);
             for(uint32_t pixel=0;pixel<65536;++pixel)
                 scanout_lut[pixel]=uint32_t(red[pixel>>11])|(uint32_t(green[(pixel>>5)&63])<<8)|(uint32_t(blue[pixel&31])<<16)|0xff000000u;
@@ -531,6 +536,12 @@ struct VoodooDevice::Impl {
             if(address+uint64_t(scanout.width)*2>framebuffer.size())fail("scanout leaves framebuffer memory");
             const uint8_t* const source=&framebuffer[address];
             uint32_t* const target=scanout.rgba.data()+row;
+#if GDL_SCANOUT_AVX2
+            if(vector_scanout) {
+                gdl::scanout::convert(target,source,scanout.width,red.data(),green.data(),blue.data());
+                continue;
+            }
+#endif
             for(uint32_t x=0;x<scanout.width;++x)
                 target[x]=lut[uint32_t(source[x*2])|(uint32_t(source[x*2+1])<<8)];
         }
@@ -565,10 +576,14 @@ struct VoodooDevice::Impl {
                 gpu::LiveRenderer::FrameInfo info;
                 info.width=scanout.width;info.height=scanout.height;info.sequence=scanout.sequence;
                 info.bus_ticks=scanout.bus_ticks;info.refresh_attoseconds=scanout.refresh_attoseconds;
-                // No CPU copy when the presenter shows the image and nobody captures frames.
-                info.cpu_copy=!gpu::LiveRenderer::presenter_attached()||cpu_frames_requested();
+                // A gallery or soak capture must see every scanout. Otherwise
+                // retain timing even for skipped frames so a final readback
+                // labels the current GPU image with its own sequence and size.
+                const bool capture=cpu_frames_requested();
+                const bool skip=!capture&&scanout_run_ahead.load(std::memory_order_relaxed)&&(scanout.sequence&3u)!=0;
+                info.cpu_copy=capture||(!skip&&!gpu::LiveRenderer::presenter_attached());
                 last_request=info;last_request_valid=true;
-                live->request_frame(info);
+                if(!skip)live->request_frame(info);
             } else
 #endif
             if(callbacks.frame)callbacks.frame(scanout);
@@ -1063,7 +1078,10 @@ void VoodooDevice::state(gdl::StateArchive& ar) {
         p.scanout.width!=p.visible_right-p.xoffs+1||p.scanout.height!=p.visible_bottom-p.yoffs+1)))
         throw std::runtime_error("invalid video checkpoint");
     if(ar.reading()) {
-        p.deadline_cached=false;++p.event_inputs_gen;p.command_scratch_active=false;p.clut_dirty=true;
+        p.deadline_cached=false;++p.event_inputs_gen;p.command_scratch_active=false;
+        // The 16-bit scanout table is a host cache of the restored red/green/blue: rebuild it, and keep clut_dirty as
+        // saved so a capture of the restored machine is byte for byte the one it came from.
+        p.scanout_lut_dirty=true;
         if(p.dump) {
             p.dump->record(VoodooDump::reset,{});p.dumped_layout.fill(~0u);p.dumped_clut_valid=false;
             p.dump_layout();p.dump->record(VoodooDump::init_enable,{p.init_en});

@@ -3,7 +3,7 @@
     // general_page (profile and accessibility sections), enhancements_page (Detect best settings), draw (tab tools rows,
     // high-contrast palette, dialogs, detection tick), footer (Revert tab / Revert all prompts).
 
-    // ---- Undo: Revert tab and Restore defaults for this tab (pc_menu_copy_tab decides which options belong to a tab).
+    // ---- Undo: Revert tab and Reset entire tab (pc_menu_copy_tab decides which options belong to a tab).
     bool tab_changed(int tab)const{return pc_menu_tab_differs(transaction.draft(),transaction.saved(),tab);}
     // Changes outside the current tab (other tabs, or options of no tab such as a profile switch's renderer keys).
     bool changes_elsewhere()const{
@@ -27,10 +27,14 @@
     void tab_tools_rows(){
         PcSettings probe;
         if(!pc_menu_copy_tab(probe,probe,page))return;
-        section("This Tab");
         const bool at_defaults=!pc_menu_tab_differs(transaction.draft(),PcSettings{},page);
-        row("Restore defaults","Sets every option on this tab to its default. Apply to save it; Revert tab undoes it.",[&](float width){
-            if(ui::button(at_defaults?"Already at defaults":"Restore defaults for this tab",ui::Kind::Secondary,width,!at_defaults))restore_tab_defaults();
+        if(at_defaults)return;
+        section("This Tab");
+        row("Restore defaults","Reset all sections in this tab. Revert tab undoes this before saving.",[&](float width){
+            if(ui::button("Reset entire tab",ui::Kind::Secondary,width)){
+                restore_tab_defaults();
+                focus_content=true;
+            }
         });
     }
 
@@ -51,13 +55,13 @@
     void accessibility_rows(){
         auto &s=transaction.draft();
         section("Accessibility");
-        setting_row("colour_assist","Colour-blind assist","Shifts the colours of the whole picture so the four player colours stay apart. The game itself is unchanged.",[&](float width){
+        setting_row("colour_assist","Colour-blind assist","Adjust colours to help tell players apart.",[&](float width){
             static const std::vector<const char*> values={"off","protanopia","deuteranopia","tritanopia"};
             static const std::vector<std::string> names={"Off","Protanopia (red-weak)","Deuteranopia (green-weak)","Tritanopia (blue-weak)"};
             choice("##colour_assist",values,names,s.colour_assist,width);
             note_highlight("##colour_assist","colour_assist",[&](PcSettings &c,int i){c.colour_assist=values[size_t(i)];});
         });
-        setting_row("hud_opacity","HUD opacity","How solid the HUD is over the 3D game. The game's own 2D screens and menus stay solid.",[&](float width){
+        setting_row("hud_opacity","HUD opacity","Fade the in-game HUD while keeping menus fully visible.",[&](float width){
             int percent=int(s.hud_opacity);
             field(width,[&]{if(ImGui::SliderInt("##hud_opacity",&percent,40,100,"%d%%",ImGuiSliderFlags_AlwaysClamp))s.hud_opacity=unsigned(percent);});
         });
@@ -66,7 +70,7 @@
         });
     }
 
-    // ---- Profiles (General tab, at the top): named settings files beside the settings file (runtime/settings_profiles.h).
+    // ---- Profiles (General tab, System section): named settings files beside the settings file (runtime/settings_profiles.h).
     enum class ProfileDialog { None,Save,Rename };
     ProfileDialog profile_dialog=ProfileDialog::None;bool open_profile_popup=false;
     std::vector<SettingsProfile> profiles;bool profiles_listed=false;
@@ -127,7 +131,7 @@
         if(!profiles_listed)refresh_profiles();
         if(ImGui::GetTime()-matched_at>1.0){matched_profile=matching_profile();matched_at=ImGui::GetTime();}
         if(profile_target.empty()&&!matched_profile.empty())profile_target=matched_profile;
-        row("Profile","Switches every option, control and binding to a saved profile; applies and saves at once (a display change asks to keep or revert).",[&](float width){
+        row("Profile","Load and save all settings immediately, including bindings. Confirm display changes.",[&](float width){
             std::vector<std::string> names;std::vector<int> map;
             int index=-1;
             for(size_t i=0;i<profiles.size();++i){
@@ -142,7 +146,7 @@
                 else switch_profile(p.name);
             }
         });
-        row("Save as profile","Saves the options shown in this menu (display, enhancements, audio, controls and bindings) as a named profile.",[&](float width){
+        row("Save as profile","Save your current settings and bindings under a new name.",[&](float width){
             if(ui::button("Save current as profile...",ui::Kind::Secondary,width))open_profile_dialog(ProfileDialog::Save);
         });
         if(!profile_target.empty()){
@@ -285,7 +289,7 @@
         const bool can=can_preview();
         if(!can&&!quality_run&&quality_note.empty())return;
         const std::string label=quality_run?"Measuring "+std::to_string(quality_run->step())+" of "+std::to_string(quality_run->steps())+"...":std::string("Detect best settings");
-        row("Detect best settings",can?"Measures this PC on the paused game and picks the highest preset (with DLSS, FSR or XeSS if needed) that keeps up with your display. Apply to keep it.":
+        row("Detect best settings",can?"Test the paused scene and suggest a preset for your display. Apply to keep it.":
             "Open the options from the game (with the native 3D renderer) to measure this PC.",[&](float width){
             if(ui::button(label.c_str(),quality_run?ui::Kind::Primary:ui::Kind::Secondary,width,can&&!quality_run))start_quality_run();
         });

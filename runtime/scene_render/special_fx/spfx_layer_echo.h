@@ -389,7 +389,9 @@ public:
                         transition(c, mask_, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
                     }
                     if (i == 0 || use_mask || (masked && capture_node_[i - 1])) bind_capture();
-                    c.cmd->DrawInstanced(6, 1, 0, i);
+                    // SV_InstanceID does not include StartInstanceLocation: point the instance buffer at capture i instead
+                    c.cmd->SetGraphicsRootShaderResourceView(4, sb + static_cast<D3D12_GPU_VIRTUAL_ADDRESS>(i) * sizeof(EI));
+                    c.cmd->DrawInstanced(6, 1, 0, 0);
                 }
                 transition(c, atlas_, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
                 post::restore_view_state(c);

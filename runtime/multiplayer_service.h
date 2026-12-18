@@ -56,8 +56,18 @@ struct MultiplayerServiceSnapshot {
     unsigned input_delay_ticks=0; // 0 outside a running session
 };
 
+// The game rules a party plays by (what network_inputs feeds the game, the netcode's deterministic choices): part
+// of every build ID, so builds with different rules never share a room even when their sources match otherwise.
+inline constexpr unsigned kNetworkRulesVersion=5;
+// The ID rooms and lobbies compare (an exact match is required to join). Deterministic: the rules version, the
+// source (GDL_NET_SOURCE_ID: commit and a hash of the generated game code, set by the build from a clean
+// checkout) and the OS and CPU (cross-platform lockstep is not verified yet). A build without a source ID keeps
+// `fallback` (its compile date and time): only the very same executable matches it.
+std::string network_build_id(const std::string& fallback);
+
 class MultiplayerService {
 public:
+    // build_id: the fallback for network_build_id (tests pass a fixed name).
     explicit MultiplayerService(std::string build_id);
     ~MultiplayerService();
     MultiplayerService(const MultiplayerService&)=delete;
@@ -104,6 +114,7 @@ public:
     // UI-thread consumption; each membership change is delivered once.
     std::vector<MultiplayerNotification> take_notifications();
     bool synchronizing() const;
+    bool hosting() const;
     void checkpoint_work(const std::function<std::vector<uint8_t>()>& capture,
                          const std::function<void(const std::vector<uint8_t>&)>& restore);
     bool active() const;
@@ -119,10 +130,14 @@ public:
     bool drop_guest_seat(unsigned controller);
     int controller_seat(unsigned controller) const;   // its player slot, -1 none
     std::uint16_t local_player_mask() const;          // every seat this PC plays (bit n = player n+1)
+    std::uint16_t occupied_seats() const;             // every seat currently held in the party (roster + guests)
     // Guest: microseconds the game clock should move (positive = run that much earlier, i.e.
     // briefly faster; negative = later) to stay just behind the host's ticks. Consumed by the
     // caller; 0 on the host. Lock-free.
     std::int64_t take_clock_nudge_us();
+    // Guest: authoritative ticks that have arrived and not been played yet (0 on the host). Two or more mean this
+    // PC is behind the host; the service then nudges the clock forward until they are played. Lock-free.
+    std::uint64_t ticks_waiting() const;
     std::string last_error() const;
     // In-session divergence check. Simulation thread, at the exact boundary of `tick` (every
     // kStateHashIntervalTicks of the running epoch): two hashes of this PC's guest state, one of the execution

@@ -107,20 +107,31 @@ float dist3(const float* a, const float* b) {
     const float x = a[0] - b[0], y = a[1] - b[1], z = a[2] - b[2];
     return std::sqrt(x * x + y * y + z * z);
 }
-} // namespace
 
-Mat34 mat_interpolate(const Mat34& a, const Mat34& b, float t) {
-    const Basis ra = orthonormal(a), rb = orthonormal(b);
-    const Basis r = from_quat(slerp(to_quat(ra), to_quat(rb), t));
+// The flip test and the blend need the same rotation decomposition. Keep it
+// local to this match so a changed frame never reuses another pair's result.
+struct Rotation {
+    Basis basis;
+    Quat quat;
+    explicit Rotation(const Mat34& m) : basis(orthonormal(m)), quat(to_quat(basis)) {}
+};
+
+Mat34 blend_transform(const Mat34& a, const Mat34& b, const Rotation& ra, const Rotation& rb, float t) {
+    const Basis r = from_quat(slerp(ra.quat, rb.quat, t));
     Mat34 out;
     for (int j = 0; j < 3; ++j) {
         // stretch column j expressed in the frame of each endpoint, interpolated linearly
         float u[3];
-        for (int i = 0; i < 3; ++i) u[i] = lerp(dot3(ra.r[i], &a[3 * j]), dot3(rb.r[i], &b[3 * j]), t);
+        for (int i = 0; i < 3; ++i) u[i] = lerp(dot3(ra.basis.r[i], &a[3 * j]), dot3(rb.basis.r[i], &b[3 * j]), t);
         for (int k = 0; k < 3; ++k) out[3 * j + k] = r.r[0][k] * u[0] + r.r[1][k] * u[1] + r.r[2][k] * u[2];
     }
     for (int k = 0; k < 3; ++k) out[9 + k] = lerp(a[9 + k], b[9 + k], t);
     return out;
+}
+} // namespace
+
+Mat34 mat_interpolate(const Mat34& a, const Mat34& b, float t) {
+    return blend_transform(a, b, Rotation(a), Rotation(b), t);
 }
 
 float mat_rotation_angle_deg(const Mat34& a, const Mat34& b) {
@@ -200,6 +211,7 @@ InterpResult SceneInterpolator::interpolate(const SceneFrame& a, const SceneFram
     info_.clear();
     info_.reserve(a.objects.size() + b.objects.size());
     out.serial = b.serial;
+    out.water_world = first_half ? a.water_world : b.water_world;
     // The draw set switches disappearing objects at the midpoint. Publish new death
     // effects at the same boundary so the burst cannot lead the departing mesh.
     out.gore = first_half ? a.gore : b.gore;
@@ -208,26 +220,30 @@ InterpResult SceneInterpolator::interpolate(const SceneFrame& a, const SceneFram
     out.heroes = first_half ? a.heroes : b.heroes;
     out.heroes_valid = a.heroes_valid && b.heroes_valid;
     out.items_frozen = first_half ? a.items_frozen : b.items_frozen;
-    // split screen: the players' cameras move with the drawn view (positions and rotation entries linear, as the
-    // renderer re-orthonormalises nothing: the step between two captures is small)
+    // A join or departure changes the layout at the midpoint. Keep the surviving
+    // panes moving throughout, with the same rigid rotation blend as the main view.
     out.split_mask = first_half ? a.split_mask : b.split_mask;
     out.split_owner = first_half ? a.split_owner : b.split_owner;
     out.split_mode = b.split_mode;
     out.split_cam = first_half ? a.split_cam : b.split_cam;
+    out.split_depth = first_half ? a.split_depth : b.split_depth;
     // the help scroll belongs to the blits, which are the newer frame's (below)
     out.help_active = b.help_active; out.help_blit = b.help_blit; out.help_player = b.help_player;
     out.help_colour = b.help_colour; out.help_global = b.help_global;
-    if (a.split_mask == b.split_mask && a.split_owner == b.split_owner)
-        for (size_t p = 0; p < 4; ++p) {
-            // a camera that snapped (re-seeded, respawned) between the captures: its newer pose, never a sheared blend
-            const auto& ca = a.split_cam[p]; const auto& cb = b.split_cam[p];
-            const float dx = cb[9] - ca[9], dy = cb[10] - ca[10], dz = cb[11] - ca[11];
-            const float turn = ca[2] * cb[2] + ca[5] * cb[5] + ca[8] * cb[8];   // forward axes (third column)
-            if (dx * dx + dy * dy + dz * dz > 400.0f || turn < 0.9f) { out.split_cam[p] = cb; continue; }
-            for (size_t k = 0; k < 12; ++k) out.split_cam[p][k] = lerp(ca[k], cb[k], t);
-        }
+    for (size_t p = 0; p < 4; ++p) {
+        if (!(a.split_mask & b.split_mask & (1u << p))) continue;
+        const auto& ca = a.split_cam[p]; const auto& cb = b.split_cam[p];
+        // Respawns and hard cuts switch with the layout. Never fly between distant cameras.
+        if (dist3(&ca[9], &cb[9]) > opt.camera_jump_min || mat_rotation_angle_deg(ca, cb) > opt.camera_turn_deg) continue;
+        out.split_cam[p] = mat_interpolate(ca, cb, t);
+        if (a.split_depth[p] > 0 && b.split_depth[p] > 0)
+            out.split_depth[p] = lerp(a.split_depth[p], b.split_depth[p], t);
+    }
+    // A teleport switches the model at the midpoint. Keep the hero's FX,
+    // lighting and fog disturbance with it instead of sweeping across the map.
     for (size_t p = 0; p < out.heroes.size(); ++p)
-        if (a.heroes[p].present && b.heroes[p].present && a.heroes[p].node == b.heroes[p].node)
+        if (a.heroes[p].present && b.heroes[p].present && a.heroes[p].node == b.heroes[p].node &&
+            dist3(a.heroes[p].feet, b.heroes[p].feet) <= opt.teleport_min)
             for (int k = 0; k < 3; ++k) {
                 out.heroes[p].centre[k] = lerp(a.heroes[p].centre[k], b.heroes[p].centre[k], t);
                 out.heroes[p].feet[k] = lerp(a.heroes[p].feet[k], b.heroes[p].feet[k], t);
@@ -333,7 +349,16 @@ InterpResult SceneInterpolator::interpolate(const SceneFrame& a, const SceneFram
             if (oa.generation == ob.generation) kind = kObjMatched;
             else if (oa.obj_id != ob.obj_id && (oa.obj_id >> 16) == (ob.obj_id >> 16) && oa.parent == ob.parent &&
                      ob.generation == oa.generation + 1) kind = kObjSwapMatched;
-            else ia = -1;
+            else {
+                // The allocator reused this address. Holding both one-sided
+                // draws would show a ghost and give two meshes the same node.
+                used_a_[ia] = 1;
+                ++res.only_a;
+                ++res.only_b;
+                if (first_half) emit(oa, mat_concat(va.cam_matrix, oa.mv_raw), kObjOnlyA, kExNone, ia, -1);
+                else emit(ob, wb, kObjOnlyB, kExNone, -1, static_cast<int>(ib));
+                continue;
+            }
         }
         if (ia < 0) {
             ++res.only_b;
@@ -346,31 +371,32 @@ InterpResult SceneInterpolator::interpolate(const SceneFrame& a, const SceneFram
         used_a_[ia] = 1;
         const Mat34 wa = mat_concat(va.cam_matrix, oa.mv_raw);
         // exclusion tests (design 3.4)
-        uint8_t reason = kExNone;
-        const float d = dist3(&wa[9], &wb[9]);
-        const float limit = std::max(opt.teleport_radius_factor * std::max(oa.radius, ob.radius), opt.teleport_min);
-        if (d > limit && (oa.step < 0 || d > opt.teleport_ratio * oa.step)) reason = kExTeleport;
-        else if ((det3(wa) < 0) != (det3(wb) < 0)) reason = kExMirror;
-        else if (mat_rotation_angle_deg(wa, wb) > opt.flip_deg) reason = kExRotation;
-        else {
-            for (int c = 0; c < 3; ++c) {
-                const float la = std::sqrt(dot3(&wa[3 * c], &wa[3 * c])), lb = std::sqrt(dot3(&wb[3 * c], &wb[3 * c]));
-                if (la > 1e-12f && lb > 1e-12f && (lb > la * opt.scale_ratio || la > lb * opt.scale_ratio)) reason = kExScale;
-            }
-        }
-        if (reason != kExNone) {
+        const auto hold = [&](uint8_t reason) {
             ++res.excluded;
             if (first_half) emit(oa, wa, kObjHeldA, reason, ia, static_cast<int>(ib));
             else emit(ob, wb, kObjHeldB, reason, ia, static_cast<int>(ib));
-            continue;
+        };
+        const float d = dist3(&wa[9], &wb[9]);
+        const float limit = std::max(opt.teleport_radius_factor * std::max(oa.radius, ob.radius), opt.teleport_min);
+        if (d > limit && (oa.step < 0 || d > opt.teleport_ratio * oa.step)) { hold(kExTeleport); continue; }
+        if ((det3(wa) < 0) != (det3(wb) < 0)) { hold(kExMirror); continue; }
+        const Rotation ra(wa), rb(wb);
+        if (quat_angle_deg(ra.quat, rb.quat) > opt.flip_deg) { hold(kExRotation); continue; }
+        bool scale_jump = false;
+        for (int c = 0; c < 3; ++c) {
+            const float la = std::sqrt(dot3(&wa[3 * c], &wa[3 * c])), lb = std::sqrt(dot3(&wb[3 * c], &wb[3 * c]));
+            if (la > 1e-12f && lb > 1e-12f && (lb > la * opt.scale_ratio || la > lb * opt.scale_ratio)) scale_jump = true;
         }
+        if (scale_jump) { hold(kExScale); continue; }
         if (kind == kObjMatched) ++res.matched; else ++res.swap_matched;
         res.max_object_step = std::max(res.max_object_step, d);
         // shape and state from B, except across a model swap in the first half
         const SceneObject& src = (kind == kObjSwapMatched && first_half) ? oa : ob;
-        SceneObject& o = emit(src, mat_interpolate(wa, wb, t), kind, kExNone, ia, static_cast<int>(ib),
+        SceneObject& o = emit(src, blend_transform(wa, wb, ra, rb, t), kind, kExNone, ia, static_cast<int>(ib),
                               oa.has_scale != 0 || ob.has_scale != 0);
         o.transparency = static_cast<int16_t>(std::lround(lerp(oa.transparency, ob.transparency, t)));
+        if (o.transparency != src.transparency)
+            o.deferred = alpha_deferred(o.flags, o.lod_flags, o.transparency, o.in_alpha_subtree != 0);
         o.bright = static_cast<int16_t>(std::lround(lerp(oa.bright, ob.bright, t)));
         o.colour = lerp_colour(oa.colour, ob.colour, t);
         for (int k = 0; k < 3; ++k) o.scale[k] = lerp(oa.scale[k], ob.scale[k], t);

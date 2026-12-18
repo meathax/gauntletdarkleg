@@ -29,6 +29,7 @@ cbuffer FxCB : register(b0) {
     uint4 cnt;                    // pool size, group count, new particles, ring head
     float4 amb;                   // ambient rgb, key light gain
     float4 lights[32];            // 16 x { view position, range }, { colour, intensity }
+    float4 storm;                 // weather kind, gust, lightning, intensity
 };
 cbuffer Frame : register(b1) {
     float4 fogc;
@@ -39,20 +40,23 @@ cbuffer Frame : register(b1) {
     float4 light;                 // light vector xyz (view space, direction of travel), intensity
     float4 shadeg;                // lit scale, lit offset, pre-lit scale, pre-lit offset
     float4 fogt[16];
-};
+    float4 shelter_pad[233];     // c23..255, skip scene-only fields to c256
+)HLSL"
+#include "scene_shelter_shader.inl"
+R"HLSL(
 
 struct Particle {
     float4 a;   // pos xyz, age
     float4 b;   // vel xyz, life
     float4 c;   // colour rgb, size
-    float4 d;   // heat, kind, seed (0..1), opacity
+    float4 d;   // heat, kind + 16 * weather kind, seed (0..1), opacity
 };
 struct Group {
     float4 pos_radius;    // world position, spawn radius
     float4 vel_spread;    // base velocity, random speed
     float4 col_heat;      // colour rgb, heat
     float4 size_life;     // size, life, rise (+ up, - down), drag
-    float4 extra;         // opacity, turbulence, unused, unused
+    float4 extra;         // opacity, pre-warm, layer half-height, weather kind
     uint4 kcfs;           // kind, count, first (index within the frame's new particles), seed
 };
 RWStructuredBuffer<Particle> pool_rw : register(u0);
@@ -134,10 +138,22 @@ Particle spawn(Group g, uint k) {
         p.c = float4(g.col_heat.xyz * (0.85 + 0.3 * rnd(s)), g.size_life.x * (0.7 + 0.6 * rnd(s)));
     }
     p.d = float4(g.col_heat.w, (float)g.kcfs.x, rnd(s), g.extra.x);
-    if (g.extra.y > 0.01) {
-        // Pre-warmed weather particles start mid-flight at a random visible age fraction
-        const float init_t = lerp(0.15, 0.72, rnd(s)) * g.extra.y;
-        p.a.w = init_t * p.b.w;
+    if (g.extra.w > 0.0) {
+        // The horizontal disc and height are independent. Pre-warm along the actual trajectory
+        // so drops are already at street level on entry and no gap trails the initial wave.
+        float angle = u.x * 6.283185;
+        float radius = sqrt(u.z) * g.pos_radius.w;
+        p.a.xyz = g.pos_radius.xyz + float3(cos(angle) * radius, (u.y * 2.0 - 1.0) * g.extra.z, sin(angle) * radius);
+        p.d.y += g.extra.w * 16.0;
+        p.b.w = g.size_life.y * lerp(0.87, 1.13, rnd(s));
+        float age = (g.extra.y > 0.0 ? p.b.w : tm.w) * rnd(s);
+        p.a.w = age;
+        p.a.xyz += p.b.xyz * age;
+        if (g.kcfs.x == 6u && g.col_heat.w > 0.5) {
+            p.a.y -= 3.5 * age * age;
+            p.b.y -= 7.0 * age;
+        }
+        if (g.kcfs.x == 5u) p.d.x *= lerp(0.08, 1.0, smoothstep(0.25, 0.85, p.d.z));
     }
     return p;
 }
@@ -160,7 +176,13 @@ void CSSim(uint3 id : SV_DispatchThreadID) {
     float life = p.b.w;
     if (p.a.w >= life) return;
     float dt = tm.w;
-    uint kind = (uint)(p.d.y + 0.5);
+    uint tag = (uint)(p.d.y + 0.5);
+    uint kind = tag & 15u;
+    bool weather = tag >= 16u;
+    if (weather && (tag >> 4u) != (uint)storm.x) {
+        pool_rw[slot] = (Particle)0;
+        return;
+    }
     float seed = p.d.z;
     float t = saturate(p.a.w / life);
     float3 pos = p.a.xyz, vel = p.b.xyz;
@@ -258,6 +280,21 @@ void CSSim(uint3 id : SV_DispatchThreadID) {
             sin(tm.z * 11.3 + seed * 47.0) * cos(tm.z * 5.7 + seed * 13.0),
             sin(tm.z * 8.9 + seed * 31.0) * 0.65,
             cos(tm.z * 10.7 + seed * 61.0) * sin(tm.z * 4.3 + seed * 23.0)) * 4.2;
+    }
+    if (weather) {
+        // A travelling front sweeps neighbouring particles together. Small-scale curl still
+        // breaks up individual flakes. Cinders climb in furnace updrafts as cold ash falls.
+        float wave = sin(dot(pos.xz, float2(0.22, 0.13)) - tm.z * 1.85 + pos.y * 0.14);
+        wind_mul *= 0.90 + 0.70 * storm.y + 0.32 * wave;
+        if (kind == 0u) {
+            rise = 0.08 + 0.28 * wave; drag = 0.68; tg = 0.36; wind_mul *= 1.55;
+        } else if (kind == 2u) {
+            rise = 1.25 + wave; drag = 0.72; tg = 1.6; wind_mul *= 1.8;
+        } else if (kind == 4u) {
+            rise = -12.0; drag = 0.30; tg = 0.12;
+        } else if (kind == 6u && p.d.x < 0.2) {
+            extra_acc.y += wave * (0.70 + storm.y);
+        }
     }
     vel += (float3(0, rise, 0) + simp.xyz * wind_mul + turb * tg + extra_acc) * dt;
     vel *= exp(-drag * dt);
@@ -372,6 +409,7 @@ struct PVs {
     float4 b : TEXCOORD2;   // colour, heat
     float4 vp : TEXCOORD3;  // view centre xyz, world radius
     float4 c : TEXCOORD4;   // 2D motion direction xy, stretch, key-light visibility
+    float3 world : TEXCOORD5; // interpolated billboard position for weather shelter
 };
 static const float2 quad_pos[6] = {float2(-1, -1), float2(-1, 1), float2(1, 1), float2(-1, -1), float2(1, 1), float2(1, -1)};
 
@@ -381,14 +419,20 @@ PVs VSParticle(uint vid : SV_VertexID, uint iid : SV_InstanceID) {
     Particle p = pool_ro[iid];
     float life = p.b.w;
     if (!(p.a.w < life) || p.c.w <= 0.0) return o;
-    uint kind = (uint)(p.d.y + 0.5);
+    uint tag = (uint)(p.d.y + 0.5);
+    uint kind = tag & 15u;
+    bool weather = tag >= 16u;
+    if (weather && (tag >> 4u) != (uint)storm.x) return o;
     float t = saturate(p.a.w / life);
     float3 v = to_view(p.a.xyz);
     float near_fade = saturate((v.z - scr.z * 2.5) / (scr.z * 5.0));
     if (v.z < scr.z * 2.5) return o;
+    [branch] if (weather) {
+        if (!wx_exposed(p.a.xyz)) return o;
+    }
     float size = p.c.w;
     float stretch = 1.0;
-    if (kind == 0u) size *= 1.0 + 2.05 * sqrt(t);
+    if (kind == 0u) size *= weather ? (0.85 + 0.62 * sqrt(t)) : (1.0 + 2.05 * sqrt(t));
     else if (kind == 1u) {
         if (p.d.x > 1.05) size *= (0.65 + 0.95 * smoothstep(0.0, 0.28, t)) * (1.0 - 0.42 * t * t);
         else              size *= (1.0 - 0.55 * t) * (0.85 + 0.32 * smoothstep(0.0, 0.14, t));
@@ -405,26 +449,43 @@ PVs VSParticle(uint vid : SV_VertexID, uint iid : SV_InstanceID) {
     else if (kind == 14u) size *= (p.d.x >= 0.5) ? (0.72 + 1.85 * pow(t, 0.52)) : (0.58 + 1.45 * pow(t, 0.56));
     else if (kind == 15u) size *= (0.70 + 0.52 * sin(3.14159 * t)) * (1.0 - 0.25 * t);
     // bounded screen coverage: no particle fills more than misc.z of the target height (shockwaves & blast flashes get wider headroom)
-    float px = size / v.z * vproj.y * (tgt.y / scr.y);
+    float px = size / v.z * abs(vproj.y) * (tgt.y / scr.y);
     float cap = misc.z * tgt.y * ((kind == 8u || kind == 9u) ? 2.6 : (kind == 10u || kind == 14u ? 1.35 : (kind == 13u ? 1.25 : (kind == 1u && p.d.x > 1.05 ? 1.45 : 1.0))));
     float cover = 1.0;
+    if (weather) {
+        cap = min(cap, tgt.y * (kind == 0u ? 0.12 : (kind == 6u && p.d.x > 0.5 ? 0.004 : 0.009)));
+        near_fade *= smoothstep(2.0, 9.0, v.z);
+    }
     if (px > cap) { cover = cap / px; size *= cover; cover = cover * cover; }
     float2 corner = quad_pos[vid];
     float2 dir2 = float2(0, 1);
     float3 vv = dir_to_view(p.b.xyz);
     float width_scale = 1.0;
-    if (kind == 2u) {
+    if (weather && kind == 0u) {
+        // Flat windrows of ground mist, powder or dust, foreshortened down the wind.
+        float3 wind = dir_to_view(simp.xyz);
+        dir2 = wind.xy / max(length(wind.xy), 1e-4);
+        stretch = 1.1 + min(length(wind.xy) * 0.55, 1.4);
+        width_scale = 0.45 + 0.18 * p.d.z;
+    } else if (kind == 2u) {
         float sp = length(vv.xy);
         dir2 = sp > 1e-3 ? vv.xy / sp : float2(0, -1);
         stretch = 1.0 + min(sp * 0.72, 5.5);
         width_scale = 0.68;
     } else if (kind == 6u) {
+        if (weather) vv.xy -= v.xy * (vv.z / v.z);
         float sp = length(vv.xy);
         dir2 = sp > 1e-3 ? vv.xy / sp : float2(0, -1);
         if (p.d.x > 0.5) {
             // Compact, realistic motion-blurred raindrop (not long laser streaks)
             stretch = (2.05 + min(sp * 0.20, 2.75)) * (0.80 + 0.40 * p.d.z);
             width_scale = 0.26;
+            if (weather) {
+                // Retain subpixel drops at distance. Widen the quad, conserving its integrated opacity.
+                stretch = 1.0 + min(sp * 0.29, 6.2) * (0.72 + 0.48 * p.d.z);
+                width_scale = clamp(1.25 / max(px, 0.01), 0.33, 2.5);
+                cover *= min(1.0, 0.40 / width_scale);
+            }
         } else if (p.d.x > 0.2) {
             // Wind-whipped desert sand grit
             stretch = (1.35 + min(sp * 0.14, 1.85)) * (0.85 + 0.30 * p.d.z);
@@ -462,6 +523,12 @@ PVs VSParticle(uint vid : SV_VertexID, uint iid : SV_InstanceID) {
         stretch = 2.4 + min(sp * 0.68, 5.8);
         width_scale = 0.44;
     }
+    // Test both ends of elongated drops and sparks so a visible centre cannot drag a streak
+    // through a roof edge. Use the same projected direction and extent as the drawn quad.
+    [branch] if (weather && (kind == 6u || kind == 2u)) {
+        float3 trail = (vrow0.xyz * dir2.x + vrow1.xyz * dir2.y) * (size * stretch);
+        if (!wx_exposed(p.a.xyz - trail) || !wx_exposed(p.a.xyz + trail)) return o;
+    }
     float3 vp;
     if (kind == 8u) {
         // horizontal world-space shockwave ring sweeping across the dungeon floor
@@ -470,11 +537,12 @@ PVs VSParticle(uint vid : SV_VertexID, uint iid : SV_InstanceID) {
         if (vp.z < scr.z * 0.6) vp.z = scr.z * 0.6;
     } else {
         float2 off = corner * size;
-        if (kind == 2u || kind == 6u || kind == 11u || kind == 12u || kind == 13u || kind == 14u || kind == 15u) {
+        if ((weather && kind == 0u) || kind == 2u || kind == 6u || kind == 11u || kind == 12u || kind == 13u || kind == 14u || kind == 15u) {
             float2 nrm = float2(-dir2.y, dir2.x);
             off = dir2 * corner.y * size * stretch + nrm * corner.x * size * width_scale;
         }
         vp = v + float3(off, -0.0);
+        if (weather) o.world = p.a.xyz + vrow0.xyz * off.x + vrow1.xyz * off.y;
     }
     o.pos = fx_project(vp);
     o.uv = corner;
@@ -500,9 +568,15 @@ float4 particle_color(PVs i) {
     float2 q = i.uv;
     float r2 = dot(q, q);
     if (r2 >= 1.0) discard;
-    float t = i.a.x, seed = i.a.z, op = i.a.w;
-    uint kind = (uint)(i.a.y + 0.5);
+    float t = saturate(i.a.x), seed = i.a.z, op = i.a.w;
+    uint tag = (uint)(i.a.y + 0.5);
+    uint kind = tag & 15u;
+    bool weather = tag >= 16u;
     float rad = i.vp.w;
+    // Clip large banks of mist and dust at the roof footprint, including the reactive mask.
+    [branch] if (weather) {
+        if (!wx_exposed(i.world)) discard;
+    }
     float zs = scene_z_pixel(uint2(i.pos.xy));
     float zfront = kind == 8u ? i.vp.z - 0.35 : (i.vp.z - sqrt(1.0 - r2) * rad * 0.9);
     float soft = kind == 8u ? saturate((zs - zfront) / 0.85) : saturate((zs - zfront) / (rad * 0.9 + 0.05));
@@ -512,7 +586,17 @@ float4 particle_color(PVs i) {
     float3 col = 0;
     float alpha = 0;
     float2 w = rot2(q, seed * 6.2831 + t * (seed - 0.5) * 1.6);
-    if (kind == 0u) {
+    if (weather && kind == 0u) {
+        // Folded wisps advect down the long axis. Keep their edges soft against the playfield.
+        float2 uv = q * float2(2.4, 1.25) + seed * 33.0;
+        uv.y -= t * 1.6;
+        float fold = vnoise(uv);
+        float mist = 0.62 * fold + 0.38 * vnoise(uv * 2.6 + fold * 2.0);
+        float envelope = smoothstep(0.0, 0.28, t) * (1.0 - smoothstep(0.48, 1.0, t));
+        alpha = smoothstep(0.16, 0.78, mist) * (1.0 - r2) * envelope * op * soft * (0.65 + 0.35 * storm.w);
+        float3 L = lighting(i.vp.xyz, float3(0, 0, -1), 0.75, i.c.w);
+        col = lerp(i.b.rgb * (0.38 + min(L, 1.0)) + storm.z * float3(0.3, 0.4, 0.55), fogc.rgb, fog) * alpha;
+    } else if (kind == 0u) {
         // billowy puff: two warped noise octaves thresholded into lobes, a radial window keeps the quad edge invisible
         float r = sqrt(r2);
         float2 w2 = w * 1.5 + float2(seed * 19.0, t * 0.45);
@@ -565,6 +649,11 @@ float4 particle_color(PVs i) {
         float flick = 0.62 + 0.38 * sin(tm.z * 37.0 + seed * 61.0);
         float life_fade = (1.0 - smoothstep(0.50, 1.0, t));
         float3 hot = lerp(i.b.rgb, float3(1.0, 0.96, 0.82), saturate(0.45 + 0.50 * core));
+        if (weather) {
+            hot = lerp(i.b.rgb, float3(0.60, 0.052, 0.006), t * t) + float3(0.45, 0.28, 0.09) * core * (1.0 - t);
+            flick = 0.78 + 0.22 * sin(tm.z * (6.0 + seed * 4.0) + seed * 31.0);
+            life_fade *= smoothstep(0.0, 0.1, t);
+        }
         col = hot * (g * 1.55 + core * 0.95) * flick * life_fade * op * soft * (1.0 - fog);
         alpha = 0;
     } else if (kind == 3u) {
@@ -601,6 +690,7 @@ float4 particle_color(PVs i) {
         if (i.b.w > 0.1) {
             float rim = smoothstep(0.10, 0.42, shape) * (1.0 - smoothstep(0.35, 0.78, shape));
             float pulse = 0.50 + 0.50 * sin(tm.z * 9.0 + seed * 43.0);
+            if (weather) pulse *= 1.0 - smoothstep(0.2, 0.85, t);
             col += float3(1.0, 0.36, 0.08) * i.b.w * rim * pulse * life_fade * op * soft * (1.0 - fog);
         }
         col = lerp(col, fogc.rgb * alpha, fog);
@@ -608,16 +698,18 @@ float4 particle_color(PVs i) {
         // Slanted raindrop (heat > 0.5), desert sand grit (0.2 < heat <= 0.5), or blizzard snow (heat <= 0.2)
         float life_fade = smoothstep(0.0, 0.08, t) * (1.0 - smoothstep(0.76, 1.0, t));
         float3 L = lighting(i.vp.xyz, float3(0, 0, -1), 0.9, 1.0);
+        if (weather) L = min(L, 1.35) + storm.z * float3(0.38, 0.49, 0.73);
         if (i.b.w > 0.5) {
             // Teardrop profile: fuller glistening leading head (+q.y) with fine tapering motion-blur tail (-q.y)
-            float along = smoothstep(-1.0, 0.42, q.y) * smoothstep(1.0, 0.52, q.y);
+            float along = smoothstep(-1.0, 0.42, q.y) * (1.0 - smoothstep(0.52, 1.0, q.y));
             float w_taper = lerp(0.42, 1.05, smoothstep(-0.95, 0.48, q.y));
             float qx = q.x / max(w_taper, 0.20);
             float body = exp(-qx * qx * 11.5) * along;
             // Subtle specular water-bead glint near the droplet head catching torchlight & moonlight
-            float head_d2 = q.x * q.x * 16.0 + pow((q.y - 0.44) * 2.6, 2.0);
-            float glint = exp(-head_d2) * (0.45 + 0.55 * sin(tm.z * 11.0 + seed * 53.0));
-            float mask = saturate(body + glint * 0.55);
+            float head_d2 = q.x * q.x * 16.0 + (q.y - 0.44) * (q.y - 0.44) * 6.76;
+            float glint = exp(-head_d2) * (0.55 + 0.45 * sin(tm.z * 11.0 + seed * 53.0));
+            if (weather) body = exp(-qx * qx * 6.0) * along;
+            float mask = saturate(body + glint * 0.42);
             float3 drop_col = i.b.rgb * (0.16 + L * 1.65) + float3(0.88, 0.93, 1.0) * glint * (0.08 + 0.42 * max(L.r, max(L.g, L.b)));
             col = drop_col * mask * life_fade * op * soft * (1.0 - fog * 0.68);
             alpha = saturate(mask * 0.20 * life_fade * op * soft);
@@ -631,6 +723,13 @@ float4 particle_color(PVs i) {
             // Soft gothic blizzard snowflake with delicate crystalline shimmer
             float shimmer = 0.78 + 0.22 * sin(tm.z * (4.5 + seed * 3.5) + seed * 67.0);
             float flake = (exp(-r2 * 4.8) * 0.78 + exp(-r2 * 14.0) * 0.35) * (0.76 + 0.24 * vnoise(w * 3.2 + seed * 11.0));
+            if (weather) {
+                // A few tumbling ice facets catch the light. Fade out fine detail on tiny flakes.
+                float2 facet = rot2(w, t * (3.0 + 5.0 * seed));
+                float edge = min(abs(facet.x), abs(abs(facet.x) * 0.5 - abs(facet.y) * 0.866));
+                float radius_px = rad * abs(vproj.y) * tgt.y / (scr.y * i.vp.z);
+                flake += 0.26 * exp(-edge * edge * 60.0 - r2 * 1.7) * smoothstep(2.5, 6.5, radius_px);
+            }
             col = i.b.rgb * (0.26 + L * 1.25) * flake * shimmer * life_fade * op * soft;
             alpha = saturate(flake * 0.36 * life_fade * op * soft);
             col = lerp(col, fogc.rgb * alpha, fog * 0.62);
@@ -703,7 +802,7 @@ float4 particle_color(PVs i) {
         float head_r = length(float2(gq.x * 1.75, (gq.y - 0.38) * 1.60));
         float head = exp(-head_r * head_r * 5.2);
         // subtle hollow phantom eye sockets inside the ghostly head wisp
-        float eyes = exp(-(pow(abs(gq.x) - 0.11, 2.0) * 240.0 + pow(gq.y - 0.40, 2.0) * 190.0));
+        float eyes = exp(-((abs(gq.x) - 0.11) * (abs(gq.x) - 0.11) * 240.0 + (gq.y - 0.40) * (gq.y - 0.40) * 190.0));
         float width_t = lerp(0.14, 0.52, smoothstep(-0.95, 0.38, gq.y));
         float tail_x = gq.x / max(width_t, 0.10);
         float tail = exp(-tail_x * tail_x * 4.2) * smoothstep(-1.0, -0.08, gq.y) * smoothstep(0.86, 0.18, gq.y);

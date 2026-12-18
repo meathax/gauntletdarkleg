@@ -1,4 +1,5 @@
 #pragma once
+#include <cstring>
 #include "state_archive.h"
 #include <map>
 #include <optional>
@@ -58,14 +59,14 @@ inline std::vector<uint8_t> compress_checkpoint(const std::vector<uint8_t>& raw)
     flush(raw.size());
     return out;
 }
-inline std::vector<uint8_t> decompress_checkpoint(const std::vector<uint8_t>& packed) {
-    if(packed.size()<12||packed[0]!='G'||packed[1]!='D'||packed[2]!='Z'||packed[3]!='1')
+inline std::vector<uint8_t> decompress_checkpoint(const std::vector<uint8_t>& packed,size_t offset=0) {
+    if(offset>packed.size()||packed.size()-offset<12||std::memcmp(packed.data()+offset,"GDZ1",4))
         throw std::runtime_error("checkpoint stream is not compressed state");
     uint64_t size=0;
-    for(unsigned i=0;i<8;++i)size|=uint64_t(packed[4+i])<<(8*i);
+    for(unsigned i=0;i<8;++i)size|=uint64_t(packed[offset+4+i])<<(8*i);
     if(!size||size>StateArchive::limit)throw std::runtime_error("invalid checkpoint size");
     std::vector<uint8_t> raw;raw.reserve(size_t(size));
-    size_t at=12;
+    size_t at=offset+12;
     while(at<packed.size()) {
         const uint8_t tag=packed[at++];uint64_t length=0;
         if(tag>1||!detail::get_varint(packed,at,length)||!length||length>size-raw.size())

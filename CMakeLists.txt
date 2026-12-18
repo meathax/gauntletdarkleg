@@ -142,6 +142,7 @@ add_library(gdl_select3d_core STATIC runtime/select3d/select3d_bridge.cpp runtim
 target_include_directories(gdl_select3d_core PUBLIC runtime runtime/scene runtime/select3d)
 set_target_properties(gdl_select3d_core PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON)
 add_library(gdl_presentation_effects STATIC runtime/presentation_effects.cpp)
+set_target_properties(gdl_presentation_effects PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON)   # std::binary_semaphore (row-band workers)
 target_include_directories(gdl_presentation_effects PUBLIC runtime)
 add_library(gdl_data_pack STATIC runtime/data_pack.cpp runtime/import/hashes.cpp)
 target_include_directories(gdl_data_pack PUBLIC runtime PRIVATE runtime/import)
@@ -172,6 +173,13 @@ if(WIN32)
     add_library(gdl_eos_multiplayer STATIC runtime/eos_multiplayer.cpp)
     target_include_directories(gdl_eos_multiplayer PUBLIC runtime PRIVATE "${GDL_EOS_SDK}/Include")
     target_link_libraries(gdl_eos_multiplayer PRIVATE "${GDL_EOS_SDK}/Lib/EOSSDK-Win64-Shipping.lib")
+    if(MSVC)
+      target_link_libraries(gdl_eos_multiplayer INTERFACE delayimp.lib)
+      target_link_options(gdl_eos_multiplayer INTERFACE /DELAYLOAD:EOSSDK-Win64-Shipping.dll)
+    elseif(CMAKE_CXX_COMPILER_LINKER_ID STREQUAL "LLD")
+      target_link_libraries(gdl_eos_multiplayer INTERFACE delayimp)
+      target_link_options(gdl_eos_multiplayer INTERFACE "LINKER:--delayload=EOSSDK-Win64-Shipping.dll")
+    endif()
     target_compile_definitions(gdl_eos_multiplayer PUBLIC GDL_HAS_EOS=1)
     add_custom_command(TARGET gdl_eos_multiplayer POST_BUILD
       COMMAND "${CMAKE_COMMAND}" -E copy_if_different
@@ -201,6 +209,15 @@ if(WIN32)
 endif()
 add_library(gdl_multiplayer_service STATIC runtime/multiplayer_service.cpp)
 target_include_directories(gdl_multiplayer_service PUBLIC runtime)
+# Network build ID (runtime/multiplayer_service.h network_build_id): written at every build, so it never goes stale.
+add_custom_target(gdl_net_source_id
+  COMMAND "${CMAKE_COMMAND}" "-DSOURCE=${CMAKE_SOURCE_DIR}" "-DGENERATED=${GDL_GENERATED_DIR}"
+    "-DCOMPILER=${CMAKE_CXX_COMPILER_ID} ${CMAKE_CXX_COMPILER_VERSION}"
+    "-DOUT=${CMAKE_CURRENT_BINARY_DIR}/net/gdl_net_source_id.h" -P "${CMAKE_SOURCE_DIR}/runtime/net_source_id.cmake"
+  BYPRODUCTS "${CMAKE_CURRENT_BINARY_DIR}/net/gdl_net_source_id.h"
+  VERBATIM)
+add_dependencies(gdl_multiplayer_service gdl_net_source_id)
+target_include_directories(gdl_multiplayer_service PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/net")
 target_link_libraries(gdl_multiplayer_service PUBLIC gdl_netplay gdl_lan_multiplayer gdl_save_profile)
 if(TARGET gdl_eos_multiplayer)
   target_link_libraries(gdl_multiplayer_service PUBLIC gdl_eos_multiplayer)
@@ -288,16 +305,24 @@ if(GDL_BUILD_GAME)
   endif()
   target_link_libraries(gdl_port PRIVATE gdl_runtime gdl_settings gdl_audio_output gdl_video_output gdl_input_replay gdl_native_renderer)
   target_sources(gdl_port PRIVATE runtime/autoplay.cpp) # opt-in diagnostic auto-player (GDL_AUTOPLAY)
+  # The companion tests include autoplay.cpp without the split-screen hooks.
+  set_source_files_properties(runtime/autoplay.cpp PROPERTIES COMPILE_DEFINITIONS GDL_COMPANION_CAMERA)
   # HD HUD textures over the arcade (Voodoo) picture in the SDL presenter (Linux): runtime/hud_overlay.h.
   target_sources(gdl_port PRIVATE runtime/hud_overlay.cpp)
   # Live scene capture and recorder (GDL_SCENE_RECORD=<file>). Linked as objects: scene_record.cpp registers itself from a static object.
   add_library(gdl_scene_record OBJECT runtime/scene/scene_capture.cpp runtime/scene/scene_geometry.cpp runtime/scene/scene_gore.cpp runtime/scene/scene_limbs.cpp runtime/scene/scene_live.cpp runtime/scene/scene_stream.cpp runtime/scene/scene_record.cpp)
   set_target_properties(gdl_scene_record PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON)
+  if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
+    target_compile_options(gdl_scene_record PRIVATE -fno-math-errno)
+  endif()
   target_sources(gdl_port PRIVATE $<TARGET_OBJECTS:gdl_scene_record>)
   if(WIN32) # source B live (GDL_SCENE_SOURCE=1), docs/gpu_live.md
       add_library(gdl_scene_source OBJECT runtime/gpu/scene_source.cpp runtime/gpu/scene_preview_capture.cpp runtime/scene_render/scene_driver.cpp runtime/scene_render/scene_renderer.cpp runtime/scene_render/scene_material.cpp runtime/scene_render/scene_state.cpp runtime/scene/scene_interp.cpp)
     target_include_directories(gdl_scene_source PRIVATE runtime runtime/gpu runtime/scene runtime/scene_render)
     set_target_properties(gdl_scene_source PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON)
+    if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
+      target_compile_options(gdl_scene_source PRIVATE -fno-math-errno)
+    endif()
     target_sources(gdl_port PRIVATE $<TARGET_OBJECTS:gdl_scene_source>)
     # select3d: the hero renderer registers itself with the presenter from a static object (linked as objects)
     add_library(gdl_select3d_renderer OBJECT runtime/select3d/select3d_renderer.cpp runtime/select3d/hero_rig.cpp runtime/select3d/select3d_scene.cpp)
@@ -378,28 +403,39 @@ if(GDL_ENABLE_SDL)
     # program needs no font files beside it. Game art and the game's own font
     # are read from the user's disk image at run time (runtime/menu_theme.cpp).
     set(GDL_MENU_FONTS_CPP "${CMAKE_CURRENT_BINARY_DIR}/gdl_menu_fonts.cpp")
+    set(GDL_MENU_EMBED_ITEMS
+      "gdl_font_body=${CMAKE_CURRENT_SOURCE_DIR}/third_party/fonts/alegreya/Alegreya-Variable.ttf"
+      "gdl_font_label=${CMAKE_CURRENT_SOURCE_DIR}/third_party/fonts/cinzel/Cinzel-Variable.ttf"
+      "gdl_font_gothic=${CMAKE_CURRENT_SOURCE_DIR}/third_party/fonts/grenze_gotisch/GrenzeGotisch-Bold.ttf"
+      "gdl_font_title=${CMAKE_CURRENT_SOURCE_DIR}/third_party/fonts/new_rocker/NewRocker-Regular.ttf"
+      "gdl_achievement_emblems=${CMAKE_CURRENT_SOURCE_DIR}/assets/achievement_emblems/menu.rgba"
+      "gdl_hud_items=${CMAKE_CURRENT_SOURCE_DIR}/assets/hud/minimal_items.rgba")
+    set(GDL_MENU_EMBED_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tools/embed_files.py")
+    set(GDL_MENU_EMBED_MISSING "")
+    foreach(_item IN LISTS GDL_MENU_EMBED_ITEMS)
+      string(REGEX REPLACE "^[^=]*=" "" _path "${_item}")
+      if(EXISTS "${_path}")
+        list(APPEND GDL_MENU_EMBED_DEPENDS "${_path}")
+      else()
+        file(RELATIVE_PATH _rel "${CMAKE_CURRENT_SOURCE_DIR}" "${_path}")
+        list(APPEND GDL_MENU_EMBED_MISSING "${_rel}")
+      endif()
+    endforeach()
+    if(GDL_MENU_EMBED_MISSING)
+      string(JOIN ", " _missing_str ${GDL_MENU_EMBED_MISSING})
+      message(STATUS "Optional embedded menu assets not found (${_missing_str}); runtime fallbacks will be used")
+    endif()
     add_custom_command(OUTPUT "${GDL_MENU_FONTS_CPP}"
-      COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/embed_files.py" "${GDL_MENU_FONTS_CPP}"
-        "gdl_font_body=${CMAKE_CURRENT_SOURCE_DIR}/third_party/fonts/alegreya/Alegreya-Variable.ttf"
-        "gdl_font_label=${CMAKE_CURRENT_SOURCE_DIR}/third_party/fonts/cinzel/Cinzel-Variable.ttf"
-        "gdl_font_gothic=${CMAKE_CURRENT_SOURCE_DIR}/third_party/fonts/grenze_gotisch/GrenzeGotisch-Bold.ttf"
-        "gdl_font_title=${CMAKE_CURRENT_SOURCE_DIR}/third_party/fonts/new_rocker/NewRocker-Regular.ttf"
-        "gdl_achievement_emblems=${CMAKE_CURRENT_SOURCE_DIR}/assets/achievement_emblems/menu.rgba"
-        "gdl_hud_items=${CMAKE_CURRENT_SOURCE_DIR}/assets/hud/minimal_items.rgba"
-      DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tools/embed_files.py"
-        "${CMAKE_CURRENT_SOURCE_DIR}/third_party/fonts/alegreya/Alegreya-Variable.ttf"
-        "${CMAKE_CURRENT_SOURCE_DIR}/third_party/fonts/cinzel/Cinzel-Variable.ttf"
-        "${CMAKE_CURRENT_SOURCE_DIR}/third_party/fonts/grenze_gotisch/GrenzeGotisch-Variable.ttf"
-        "${CMAKE_CURRENT_SOURCE_DIR}/third_party/fonts/new_rocker/NewRocker-Regular.ttf"
-        "${CMAKE_CURRENT_SOURCE_DIR}/assets/achievement_emblems/menu.rgba"
-        "${CMAKE_CURRENT_SOURCE_DIR}/assets/hud/minimal_items.rgba"
+      COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/embed_files.py" --optional "${GDL_MENU_FONTS_CPP}"
+        ${GDL_MENU_EMBED_ITEMS}
+      DEPENDS ${GDL_MENU_EMBED_DEPENDS}
       COMMENT "Embedding the PC menu fonts and interface artwork"
       VERBATIM)
     add_library(gdl_pc_menu STATIC runtime/pc_menu.cpp runtime/ui/option_previews.cpp runtime/gpu/scene_preview_capture.cpp runtime/quality_detect.cpp runtime/settings_profiles.cpp runtime/front_end.cpp runtime/menu_theme.cpp runtime/fsys.cpp runtime/ui/multiplayer_screen.cpp runtime/ui/health_hint.cpp "${GDL_COMMON_UI_VENDOR}/ui.cpp" "${GDL_MENU_FONTS_CPP}")
     add_dependencies(gdl_pc_menu gdl_pc_ui_verify)
     target_include_directories(gdl_pc_menu PUBLIC runtime "${GDL_COMMON_UI_VENDOR}")
     target_link_libraries(gdl_pc_menu PUBLIC gdl_settings_transaction gdl_imgui)
-    add_library(gdl_platform STATIC runtime/platform.cpp runtime/ui_sounds.cpp runtime/ui/achievements_screen.cpp runtime/ui/hall_of_heroes_screen.cpp runtime/ui/profile_screen.cpp runtime/update_check.cpp)
+    add_library(gdl_platform STATIC runtime/platform.cpp runtime/ui/perf_overlay.cpp runtime/ui_sounds.cpp runtime/ui/achievements_screen.cpp runtime/ui/hall_of_heroes_screen.cpp runtime/ui/profile_screen.cpp runtime/update_check.cpp)
     # Title update check (runtime/update_check.h): the release this source is, read from the committed
     # RELEASE_VERSION file (bumped in the release commit). Never `git describe`: the release tags live on the
     # public branch, are not ancestors of this history and do not exist in a source archive, so it answered
@@ -510,6 +546,12 @@ if(GDL_BUILD_TESTS)
   add_executable(gdl_input_replay_tests tests/input_replay_tests.cpp runtime/ioasic.cpp)
   target_link_libraries(gdl_input_replay_tests PRIVATE gdl_input_replay)
   add_test(NAME input_replay COMMAND gdl_input_replay_tests)
+  add_executable(gdl_network_analog_tests tests/network_analog_tests.cpp)
+  target_include_directories(gdl_network_analog_tests PRIVATE runtime)
+  if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
+    target_compile_options(gdl_network_analog_tests PRIVATE -frounding-math)   # the test changes the FPU rounding mode
+  endif()
+  add_test(NAME network_analog_rounding COMMAND gdl_network_analog_tests)
   add_executable(gdl_netplay_tests tests/netplay_tests.cpp)
   target_link_libraries(gdl_netplay_tests PRIVATE gdl_netplay)
   add_test(NAME four_player_netplay_protocol COMMAND gdl_netplay_tests)
@@ -519,6 +561,10 @@ if(GDL_BUILD_TESTS)
   add_executable(gdl_multiplayer_service_tests tests/multiplayer_service_tests.cpp)
   target_link_libraries(gdl_multiplayer_service_tests PRIVATE gdl_multiplayer_service)
   add_test(NAME multiplayer_service_lan_launch COMMAND gdl_multiplayer_service_tests)
+  add_executable(gdl_multiplayer_guest_tests tests/multiplayer_guest_tests.cpp)
+  target_link_libraries(gdl_multiplayer_guest_tests PRIVATE gdl_multiplayer_service)
+  add_test(NAME multiplayer_guest_seats COMMAND gdl_multiplayer_guest_tests)
+  set_tests_properties(multiplayer_guest_seats PROPERTIES TIMEOUT 60)
   if(TARGET gdl_eos_multiplayer)
     add_executable(gdl_eos_multiplayer_smoke tests/eos_multiplayer_smoke.cpp)
     target_link_libraries(gdl_eos_multiplayer_smoke PRIVATE gdl_eos_multiplayer)
@@ -535,6 +581,12 @@ if(GDL_BUILD_TESTS)
   add_executable(gdl_hero_roster_tests tests/hero_roster_tests.cpp runtime/hero_roster.cpp)
   target_include_directories(gdl_hero_roster_tests PRIVATE runtime)
   add_test(NAME hero_roster COMMAND gdl_hero_roster_tests)
+  add_executable(gdl_hero_workers_tests tests/hero_workers_tests.cpp)
+  target_include_directories(gdl_hero_workers_tests PRIVATE runtime)
+  target_link_libraries(gdl_hero_workers_tests PRIVATE Threads::Threads)
+  set_target_properties(gdl_hero_workers_tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON)
+  add_test(NAME hero_vertex_workers COMMAND gdl_hero_workers_tests)
+  set_tests_properties(hero_vertex_workers PROPERTIES TIMEOUT 30)
   # Code characters' HD select columns (runtime/code_char_art.*): PlayerLoad's passport-model test and the pack alias table.
   add_executable(gdl_code_char_art_tests tests/code_char_art_tests.cpp runtime/code_char_art.cpp runtime/hero_roster.cpp)
   target_include_directories(gdl_code_char_art_tests PRIVATE runtime)
@@ -550,6 +602,7 @@ if(GDL_BUILD_TESTS)
   target_link_libraries(gdl_save_profile_tests PRIVATE gdl_save_profile)
   set_target_properties(gdl_save_profile_tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON)
   add_test(NAME save_profile COMMAND gdl_save_profile_tests)
+  add_test(NAME check_passports COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_check_passports.py")
   # select3d: hero files, the hero cache from a synthetic disk, key frames, select-screen columns and timeline.
   add_executable(gdl_select3d_tests tests/select3d_tests.cpp runtime/select3d/hero_rig.cpp
       runtime/scene/scene_capture.cpp runtime/scene/scene_geometry.cpp runtime/scene/scene_gore.cpp runtime/scene/scene_limbs.cpp)
@@ -674,6 +727,11 @@ if(GDL_BUILD_TESTS)
     target_link_libraries(gdl_audio_master_bus_tests PRIVATE SDL3::SDL3-static)
     add_test(NAME audio_master_bus COMMAND gdl_audio_master_bus_tests)
     set_tests_properties(audio_master_bus PROPERTIES TIMEOUT 120)
+    add_executable(gdl_audio_device_tests tests/audio_device_tests.cpp)
+    target_include_directories(gdl_audio_device_tests PRIVATE runtime)
+    target_link_libraries(gdl_audio_device_tests PRIVATE SDL3::SDL3-static)
+    add_test(NAME audio_device_switch COMMAND gdl_audio_device_tests)
+    set_tests_properties(audio_device_switch PROPERTIES TIMEOUT 60)
     # Offline render/measurement of the host audio path (docs/AUDIO_ENHANCEMENTS.md).
     add_executable(gdl_audio_render tools/audio/gdl_audio_render.cpp)
     target_link_libraries(gdl_audio_render PRIVATE gdl_audio_output SDL3::SDL3-static)
@@ -816,7 +874,12 @@ if(GDL_BUILD_TESTS)
   target_compile_definitions(gdl_native_file_service_tests PRIVATE GDL_NATIVE_FILE_SERVICE=1)
   target_include_directories(gdl_native_file_service_tests PRIVATE runtime src/include src)
   target_compile_options(gdl_native_file_service_tests PRIVATE -ffunction-sections)
-  target_link_options(gdl_native_file_service_tests PRIVATE -Wl,--gc-sections)
+  if(APPLE)
+    # Apple's linker has no --gc-sections; -dead_strip is its equivalent.
+    target_link_options(gdl_native_file_service_tests PRIVATE -Wl,-dead_strip)
+  else()
+    target_link_options(gdl_native_file_service_tests PRIVATE -Wl,--gc-sections)
+  endif()
   add_test(NAME native_file_service COMMAND gdl_native_file_service_tests)
   if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_ide.cpp")
     add_executable(gdl_ide_tests tests/test_ide.cpp runtime/ide.cpp runtime/ide_overlay.cpp
@@ -922,6 +985,14 @@ if(GDL_BUILD_TESTS)
   target_include_directories(gdl_scene_gore_tests PRIVATE runtime)
   target_compile_features(gdl_scene_gore_tests PRIVATE cxx_std_20)
   add_test(NAME scene_gore COMMAND gdl_scene_gore_tests)
+  add_executable(gdl_destruction_tests
+    runtime/scene/destruction_tests.cpp
+    runtime/scene/scene_capture.cpp
+    runtime/scene/scene_geometry.cpp
+    runtime/scene/scene_gore.cpp runtime/scene/scene_limbs.cpp)
+  target_include_directories(gdl_destruction_tests PRIVATE runtime)
+  target_compile_features(gdl_destruction_tests PRIVATE cxx_std_20)
+  add_test(NAME destruction COMMAND gdl_destruction_tests)
   add_executable(gdl_scene_interpolation_tests
     tests/scene_interpolation_tests.cpp
     runtime/scene/scene_capture.cpp
@@ -963,6 +1034,33 @@ if(GDL_BUILD_TESTS)
   add_executable(gdl_analog_movement_tests tests/analog_movement_tests.cpp)
   target_link_libraries(gdl_analog_movement_tests PRIVATE gdl_analog_movement gdl_input_adapter)
   add_test(NAME smooth_analog_movement COMMAND gdl_analog_movement_tests)
+  add_executable(gdl_companion_camera_tests tests/companion_camera_tests.cpp runtime/splitscreen.cpp src/game/camera_track.c)
+  target_include_directories(gdl_companion_camera_tests PRIVATE runtime src src/include)
+  add_test(NAME companion_camera COMMAND gdl_companion_camera_tests)
+  add_executable(gdl_companion_sight_tests tests/companion_sight_tests.cpp runtime/splitscreen.cpp)
+  target_include_directories(gdl_companion_sight_tests PRIVATE runtime)
+  add_test(NAME companion_sight COMMAND gdl_companion_sight_tests)
+  add_test(NAME companion_sight_off COMMAND gdl_companion_sight_tests)
+  set_tests_properties(companion_sight_off PROPERTIES ENVIRONMENT "GDL_COMPANION_OFFSCREEN=0")
+  foreach(suite join movement squad archetype credit command direction net_orders brain scout)
+    add_executable(gdl_companion_${suite}_tests tools/companion/${suite}_tests.cpp)
+    target_include_directories(gdl_companion_${suite}_tests PRIVATE runtime)
+    # These standalone drivers use assert even in Release test runs.
+    if(MSVC)
+      target_compile_options(gdl_companion_${suite}_tests PRIVATE /UNDEBUG)
+    else()
+      target_compile_options(gdl_companion_${suite}_tests PRIVATE -UNDEBUG)
+    endif()
+    add_test(NAME companion_${suite} COMMAND gdl_companion_${suite}_tests)
+  endforeach()
+  set_target_properties(gdl_companion_brain_tests PROPERTIES CXX_STANDARD 20)
+  target_link_libraries(gdl_companion_credit_tests PRIVATE gdl_achievements)
+  target_link_libraries(gdl_companion_net_orders_tests PRIVATE gdl_netplay gdl_input_adapter)
+  set_tests_properties(companion_credit PROPERTIES ENVIRONMENT "RL_SESSION=")
+  add_executable(gdl_boss_pace_tests tests/boss_pace_tests.cpp)
+  target_include_directories(gdl_boss_pace_tests PRIVATE runtime)
+  set_target_properties(gdl_boss_pace_tests PROPERTIES CXX_STANDARD 20)
+  add_test(NAME boss_pace COMMAND gdl_boss_pace_tests)
   add_executable(gdl_cheats_tests tests/cheats_tests.cpp)
   target_link_libraries(gdl_cheats_tests PRIVATE gdl_settings)
   set_target_properties(gdl_cheats_tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON)
@@ -1135,10 +1233,11 @@ if(GDL_ENABLE_THINLTO OR GDL_ENABLE_RASTER_THINLTO)
   set(GDL_THINLTO_LINK_TARGETS "")
   if(GDL_ENABLE_THINLTO)
     list(APPEND GDL_THINLTO_IPO_TARGETS
-      gdl_game gdl_runtime gdl_port gdl_runtime_tests gdl_glide_game_fixture)
-    list(APPEND GDL_THINLTO_ARCHIVES gdl_runtime)
+      gdl_game gdl_runtime gdl_port gdl_runtime_tests gdl_glide_game_fixture
+      gdl_scene_source gdl_scene_record gdl_presentation_effects gdl_upscale_stage gdl_post_stage)
+    list(APPEND GDL_THINLTO_ARCHIVES gdl_runtime gdl_presentation_effects)
     list(APPEND GDL_THINLTO_LINK_TARGETS
-      gdl_port gdl_runtime_tests gdl_glide_game_fixture)
+      gdl_port gdl_runtime_tests gdl_glide_game_fixture gdl_presentation_effects_tests)
   endif()
   if(GDL_ENABLE_RASTER_THINLTO)
     # The device model, command FIFO and Glide decoder run on the simulation thread for every MMIO write (about a fifth

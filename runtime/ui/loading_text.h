@@ -10,6 +10,7 @@
 #include "menu_theme.h"
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 
 namespace gdl::loading_text {
 
@@ -21,7 +22,7 @@ inline bool visible(){return g_alpha>0.0f;}
 
 // loading: the launch is still black. lift: pixels to raise the text above other bottom-right notes.
 // With loading false this only finishes a fade-out; it never brings the text up.
-inline void draw(ImVec2 display,float ui_scale,bool loading,float lift=0.0f){
+inline void draw(ImVec2 display,float ui_scale,bool loading,float lift=0.0f,bool preparing=false,unsigned shaders=0){
     if(display.x<=0||display.y<=0)return;
     if(!loading&&g_alpha<=0.0f)return;
     // A stalled frame (the boot loads on this thread's clock) advances the fade by one small step, never a jump.
@@ -32,7 +33,14 @@ inline void draw(ImVec2 display,float ui_scale,bool loading,float lift=0.0f){
     const float s=ui_layout::menu_scale_for(display,ui_scale);
     ImFont *font=menu_theme::title_font();
     if(!font)return;
-    static const char *kText="Loading...";
+    static bool graphics=false;
+    if(loading)graphics=preparing;
+    const char *kText=graphics?"Preparing graphics...":"Loading...";
+    char progress[64];
+    if(graphics&&shaders){
+        std::snprintf(progress,sizeof progress,"Preparing graphics... %u shader%s left",shaders,shaders==1?"":"s");
+        kText=progress;
+    }
     const float px=std::round(25.0f*s),margin=std::max(16.0f,std::round(display.y*0.05f));
     const ImVec2 e=font->CalcTextSizeA(px,FLT_MAX,0,kText);
     const ImVec2 at(std::round(display.x-margin-e.x),std::round(display.y-margin-e.y-lift)+(1.0f-k)*6.0f*s);

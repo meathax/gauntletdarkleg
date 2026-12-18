@@ -1,4 +1,5 @@
 #pragma once
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <functional>
@@ -19,8 +20,11 @@ public:
         { std::lock_guard<std::mutex> lock(mutex_); stopped_=true; }
         changed_.notify_all();
     }
-    bool stopped() const { std::lock_guard<std::mutex> lock(mutex_); return stopped_; }
+    bool stopped() const { return stopped_.load(std::memory_order_acquire); }
     Clock::duration wait(const std::function<void(bool)> &audio_pause) {
+        // The pacing loop polls repeatedly. Take the condition-variable lock
+        // only on a pause request, then recheck under it to cover a rapid resume.
+        if(!paused_.load(std::memory_order_acquire))return Clock::duration::zero();
         std::unique_lock<std::mutex> lock(mutex_);
         if(!paused_||stopped_)return Clock::duration::zero();
         const auto begin=Clock::now();
@@ -33,8 +37,8 @@ public:
         return Clock::now()-begin;
     }
 private:
-    mutable std::mutex mutex_;
+    std::mutex mutex_;
     std::condition_variable changed_;
-    bool paused_=false,stopped_=false;
+    std::atomic<bool> paused_{false},stopped_{false};
 };
 }

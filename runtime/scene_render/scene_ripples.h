@@ -110,7 +110,8 @@ void CSRippleStep(uint3 id : SV_DispatchThreadID) {
         const float dist = sqrt(max(d2, 1e-6)) / rad;
         if (abs(spk.w) > 1e-4) {
             // Ring-shaped splash + central trough so even frame-1 or slow steps emit crisp concentric ripples
-            const float ring = exp(-pow(dist - 0.55, 2.0) * 14.0) - 0.65 * exp(-dist * dist * 10.0);
+            const float ring_d = dist - 0.55;
+            const float ring = exp(-(ring_d * ring_d) * 14.0) -0.65 * exp(-dist * dist * 10.0);
             cur.r = clamp(cur.r + ring * spk.w * clamp(shift_dt.z * 60.0, 0.25, 1.5), -1.5, 1.5);
         }
         if (stk.x > 1e-4) {
@@ -183,10 +184,11 @@ public:
             for (const char* p = kRippleComputeHlsl; *p; ++p) { h ^= static_cast<uint8_t>(*p); h *= 1099511628211ull; }
             char nm[96]; std::snprintf(nm, sizeof nm, "/ripple_cs_%016llx.cso", static_cast<unsigned long long>(h));
             cpath = cache_dir + nm;
-            if (FILE* f = std::fopen(cpath.c_str(), "rb")) {
+            if (FILE* f = gdl::shader_cache_fopen(cpath, "rb")) {
                 std::fseek(f, 0, SEEK_END); const long n = std::ftell(f); std::fseek(f, 0, SEEK_SET);
                 if (n > 0 && SUCCEEDED(D3DCreateBlob(static_cast<SIZE_T>(n), &cs)) &&
-                    std::fread(cs->GetBufferPointer(), 1, static_cast<size_t>(n), f) == static_cast<size_t>(n)) {
+                    std::fread(cs->GetBufferPointer(), 1, static_cast<size_t>(n), f) == static_cast<size_t>(n) &&
+                    gdl::shader_cache_valid_dxbc(cs->GetBufferPointer(), static_cast<size_t>(n))) {
                     std::fclose(f);
                 } else { std::fclose(f); if (cs) { cs->Release(); cs = nullptr; } }
             }

@@ -44,4 +44,8 @@ private:
     std::function<void(UiSound)> sound_;
 };
 
+// UI thread stopped, before the static destructors run: cancels and joins the portrait decoder thread, so it
+// never works against statics that are being destroyed.
+void hall_of_heroes_shutdown();
+
 }  // namespace gdl

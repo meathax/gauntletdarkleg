@@ -40,6 +40,8 @@ struct RestirConfig {
     bool di_temporal = true;
     bool di_visibility = true;       // visibility-aware temporal reuse (2 shadow rays per pixel); forces the spatial pass off
     bool di_split = false;           // the brightest light shaded exactly with its own ray (+1 ray), the reservoir covers the others
+    bool di_checker = false;         // checkerboard: one pixel of each horizontal pair traced per frame, the other reconstructed
+                                     // (CSRestirDiFill); shade-here modes only (no spatial pass)
     bool di_discard = false;         // store occluded final samples as empty (visibility reuse): less noise, but biased dark (measured 0.94)
     uint32_t gi_rays = 1;            // initial bounce candidates of a traced pixel
     uint32_t gi_spatial = 0;
@@ -65,6 +67,7 @@ public:
         b.add([this] { di_spatial_ = compute(kCSRestirDiSpatial, sizeof kCSRestirDiSpatial); });
         b.add([this] { gi_ = compute(kCSRestirGi, sizeof kCSRestirGi); });
         b.add([this] { gi_spatial_ = compute(kCSRestirGiSpatial, sizeof kCSRestirGiSpatial); });
+        b.add([this] { di_fill_ = compute(kCSRestirDiFill, sizeof kCSRestirDiFill); });
         own.run();                  // (nothing when the owner runs them)
         aux_ = committed(buffer(kAuxBytes), D3D12_RESOURCE_STATE_COMMON, "restir light map");
         D3D12_UNORDERED_ACCESS_VIEW_DESC a{};
@@ -79,7 +82,7 @@ public:
         for (ID3D12Resource*& r : di_res_) if (r) { r->Release(); r = nullptr; }
         for (ID3D12Resource*& r : gi_res_) if (r) { r->Release(); r = nullptr; }
         if (aux_) { aux_->Release(); aux_ = nullptr; }
-        for (ID3D12PipelineState** p : {&lights_, &di_, &di_fast_, &di_spatial_, &gi_, &gi_spatial_, &di_rl_, &di_fast_rl_, &di_spatial_rl_, &gi_rl_, &gi_spatial_rl_}) if (*p) { (*p)->Release(); *p = nullptr; }
+        for (ID3D12PipelineState** p : {&lights_, &di_, &di_fast_, &di_spatial_, &gi_, &gi_spatial_, &di_fill_, &di_rl_, &di_fast_rl_, &di_spatial_rl_, &gi_rl_, &gi_spatial_rl_}) if (*p) { (*p)->Release(); *p = nullptr; }
     }
     RtRestir(const RtRestir&) = delete;
     RtRestir& operator=(const RtRestir&) = delete;
@@ -115,6 +118,7 @@ public:
     }
     // per-dispatch profile marks (RtLighting, GDL_SCENE_RT_PROFILE)
     void set_marker(std::function<void(ID3D12GraphicsCommandList*, const char*)> m) { marker_ = std::move(m); }
+    ID3D12Resource* aux_resource() const { return aux_; }
     // root constant pass_pad3 of the trace pass: bit 0 = ReSTIR DI owns the dynamic light, bit 1 = ReSTIR GI owns the bounce
     static uint32_t trace_flags(const RestirConfig& c, bool interleave) { return (c.di ? 1u : 0u) | ((c.gi && interleave) ? 2u : 0u); }
 
@@ -146,7 +150,8 @@ public:
     // buffer and root SRVs are bound; root constants are overwritten. window: the 3D window (target pixels). history: the
     // lighting's history is valid this frame. interleave: the bounce is traced on one pixel per 2x2 block (own denoiser).
     void record(ID3D12GraphicsCommandList* cmd, const RestirConfig& c, const uint32_t window[4], bool history, bool interleave,
-                bool lights_prepared = false, uint32_t shadow_lights = 4, bool skip_final_uav_barrier = false) {
+                bool lights_prepared = false, uint32_t shadow_lights = 4, bool skip_final_uav_barrier = false,
+                ID3D12Resource* raw_dl = nullptr) {
         pic_last_ = last_frame_; pic_di_ = last_di_; pic_gi_ = last_gi_; advanced_ = true;   // what same_picture() restores (every path below advances frame_)
         const bool gi = c.gi && interleave;
         if (!c.di && !gi) { last_frame_ = ~0ull; ++frame_; return; }
@@ -163,9 +168,11 @@ public:
         rc[4] = slot(kGi0 + prv); rc[5] = slot(kGi0 + 2); rc[6] = slot(kGi0 + cur);
         rc[7] = slot(kAux);
         const bool di_spatial = c.di_spatial > 0 && !c.di_visibility;
+        const bool checker = c.di && c.di_checker && !di_spatial && di_fill_ && raw_dl;
         rc[8] = std::min(c.di_initial, 31u) | (std::min(c.di_spatial, 15u) << 5) | (std::min(std::max(c.di_mcap, 1u), 511u) << 9) |
                 ((c.di_temporal && di_hist) ? 1u << 18 : 0u) | (c.di_discard ? 1u << 19 : 0u) | (cur << 20) | (di_spatial ? 0u : 1u << 21) | (std::min(c.di_global, 15u) << 22) |
-                (c.di_visibility ? 1u << 26 : 0u) | ((c.di_split && c.di_visibility) ? 1u << 27 : 0u) | (group_off() ? 1u << 28 : 0u);
+                (c.di_visibility ? 1u << 26 : 0u) | ((c.di_split && c.di_visibility) ? 1u << 27 : 0u) | (group_off() ? 1u << 28 : 0u) |
+                (checker ? 1u << 29 : 0u);
         const bool gi_spatial = c.gi_spatial > 0;
         rc[9] = std::min(std::max(c.gi_rays, 1u), 15u) | (std::min(c.gi_spatial, 15u) << 4) | (std::min(std::max(c.gi_mcap, 1u), 511u) << 8) |
                 ((c.gi_temporal && gi_hist) ? 1u << 17 : 0u) | (gi_spatial ? 0u : 1u << 18) | (bw_ << 19);
@@ -174,22 +181,36 @@ public:
         rc[11] = trace_flags(c, interleave);
         cmd->SetComputeRoot32BitConstants(1, 12, rc, 0);
         const uint32_t gx = (ww + 7) / 8, gy = (wh + 7) / 8;
+        // checkerboard: one thread per horizontal pixel pair (pairs aligned to even x)
+        const uint32_t pairs = (window[2] - (window[0] & ~1u) + 1u) / 2u, cgx = (pairs + 7) / 8;
         if (c.di) {
             if (!lights_prepared) {
                 cmd->SetPipelineState(lights_);
                 cmd->Dispatch(1, 1, 1);
-                uav_barrier(cmd);
+                uav_barrier(cmd, aux_);
                 mark(cmd, "restir_lights");
             }
             const bool fast_di = c.di_visibility && !di_spatial && c.di_initial == 0u && shadow_lights <= 4u;
             cmd->SetPipelineState(fast_di ? (relight_ ? di_fast_rl_ : di_fast_) : (relight_ ? di_rl_ : di_));
-            cmd->Dispatch(gx, gy, 1);
-            if (di_spatial || (!gi && !skip_final_uav_barrier)) uav_barrier(cmd);
+            cmd->Dispatch(checker ? cgx : gx, gy, 1);
+            if (checker) {
+                // the untraced pixels from the traced ones (disjoint pixels of raw_dl; the reservoirs are complete)
+                uav_barrier(cmd, raw_dl);
+                cmd->SetPipelineState(di_fill_);
+                cmd->Dispatch(cgx, gy, 1);
+            }
+            if (di_spatial) {
+                // global: the spatial pass also reads its neighbours' depth / normal (zn), which CSTrace wrote with no barrier
+                // after it when the trace overlaps this pass (rt_lighting.h overlap_restir); only test hooks reach this branch
+                uav_barrier(cmd);
+            } else if (!gi && !skip_final_uav_barrier) {
+                uav_barrier2(cmd, di_res_[cur], raw_dl);
+            }
             mark(cmd, "restir_di");
             if (di_spatial) {
                 cmd->SetPipelineState(relight_ ? di_spatial_rl_ : di_spatial_);
                 cmd->Dispatch(gx, gy, 1);
-                if (!gi) uav_barrier(cmd);
+                if (!gi) uav_barrier2(cmd, di_res_[cur], raw_dl);
                 mark(cmd, "restir_di_spatial");
             }
         }
@@ -198,12 +219,14 @@ public:
             const uint32_t bgx = (bx1 - bx0 + 7) / 8, bgy = (by1 - by0 + 7) / 8;
             cmd->SetPipelineState(relight_ ? gi_rl_ : gi_);
             cmd->Dispatch(bgx, bgy, 1);
-            uav_barrier(cmd);
+            // the spatial pass reads the cache inserts of this pass too: a global barrier before it (env-only path)
+            if (gi_spatial) uav_barrier(cmd);
+            else uav_barrier(cmd, gi_res_[cur]);
             mark(cmd, "restir_gi");
             if (gi_spatial) {
                 cmd->SetPipelineState(relight_ ? gi_spatial_rl_ : gi_spatial_);
                 cmd->Dispatch(bgx, bgy, 1);
-                uav_barrier(cmd);
+                uav_barrier(cmd, gi_res_[cur]);
                 mark(cmd, "restir_gi_spatial");
             }
         }
@@ -263,16 +286,23 @@ private:
     void mark(ID3D12GraphicsCommandList* cmd, const char* label) { if (marker_) marker_(cmd, label); }
     // GDL_SCENE_RESTIR_GROUP=0 (test hook): every exact light traces its own shadow ray (no shared ray for clustered lights)
     static bool group_off() { static const bool off = [] { const char* e = std::getenv("GDL_SCENE_RESTIR_GROUP"); return e && *e == '0'; }(); return off; }
-    static void uav_barrier(ID3D12GraphicsCommandList* cmd) {
-        D3D12_RESOURCE_BARRIER b{}; b.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV; b.UAV.pResource = nullptr;
+    static void uav_barrier(ID3D12GraphicsCommandList* cmd, ID3D12Resource* r = nullptr) {
+        D3D12_RESOURCE_BARRIER b{}; b.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV; b.UAV.pResource = r;
         cmd->ResourceBarrier(1, &b);
+    }
+    static void uav_barrier2(ID3D12GraphicsCommandList* cmd, ID3D12Resource* r0, ID3D12Resource* r1) {
+        if (!r1) { uav_barrier(cmd, r0); return; }
+        D3D12_RESOURCE_BARRIER b[2]{};
+        b[0].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV; b[0].UAV.pResource = r0;
+        b[1].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV; b[1].UAV.pResource = r1;
+        cmd->ResourceBarrier(2, b);
     }
 
     ID3D12Device5* dev_;
     ID3D12DescriptorHeap* heap_;
     uint32_t first_, w_, h_, bw_, bh_, inc_ = 0;
     ID3D12RootSignature* rs_;
-    ID3D12PipelineState *lights_ = nullptr, *di_ = nullptr, *di_fast_ = nullptr, *di_spatial_ = nullptr, *gi_ = nullptr, *gi_spatial_ = nullptr;
+    ID3D12PipelineState *lights_ = nullptr, *di_ = nullptr, *di_fast_ = nullptr, *di_spatial_ = nullptr, *gi_ = nullptr, *gi_spatial_ = nullptr, *di_fill_ = nullptr;
     ID3D12PipelineState *di_rl_ = nullptr, *di_fast_rl_ = nullptr, *di_spatial_rl_ = nullptr, *gi_rl_ = nullptr, *gi_spatial_rl_ = nullptr;   // lighting mood / specular variants
     bool relight_ = false;
     ID3D12Resource* di_res_[3] = {};

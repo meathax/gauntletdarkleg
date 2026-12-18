@@ -2,6 +2,7 @@
 // PresenterPostStage: the post chain as the presenter's PostStage. See post_stage.h.
 #include "post_stage.h"
 
+#include "../perf_hub.h"
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -169,13 +170,14 @@ bool PresenterPostStage::wait_until_loaded(double timeout_seconds) {
     // Only frame() installs; this reports when the preset thread has finished
     // (ready_ set or failed) for the wanted generation, or it is installed.
     return cv_.wait_until(lock, until, [&] {
-        return stop_ || (status_.wanted_preset == status_.active_preset && !status_.loading) ||
+        return stop_ || !status_.loading ||
                (ready_ && ready_gen_ == want_gen_) || (ready_failed_ && ready_gen_ == want_gen_);
     });
 }
 
 // ------------------------------------------------------------- preset thread
 void PresenterPostStage::worker() {
+    gdl::perf::name_thread("post_loader");
     std::unique_lock lock(mutex_);
     uint64_t built_gen = 0, stamp = 0;
     std::string built_path;
@@ -184,16 +186,22 @@ void PresenterPostStage::worker() {
         bool reload = false;
         if (want_gen_ == built_gen) {
             const bool watch = pending_settings_.hot_reload && !built_path.empty();
-            if (watch) cv_.wait_until(lock, next_check, [&] { return stop_ || want_gen_ != built_gen; });
-            else cv_.wait(lock, [&] { return stop_ || want_gen_ != built_gen; });
+            // A live hot-reload toggle does not change the preset path or
+            // generation. Wake on the toggle itself to start or stop polling.
+            const auto changed = [&] {
+                return stop_ || want_gen_ != built_gen || watch != (pending_settings_.hot_reload && !built_path.empty());
+            };
+            if (watch) cv_.wait_until(lock, next_check, changed);
+            else cv_.wait(lock, changed);
             if (stop_) break;
+            if (changed()) continue;
             if (want_gen_ == built_gen) {   // hot-reload tick
                 next_check = Clock::now() + std::chrono::seconds(1);
                 const std::string path = built_path;
                 lock.unlock();
                 const uint64_t now_stamp = PostChain::preset_fingerprint(path);
                 lock.lock();
-                if (now_stamp == stamp || want_gen_ != built_gen) continue;
+                if (now_stamp == stamp || want_gen_ != built_gen || !pending_settings_.hot_reload) continue;
                 reload = true;
             }
         }
@@ -217,10 +225,7 @@ void PresenterPostStage::worker() {
         ready_gen_ = gen;
         ready_failed_ = !ready_;
         ready_error_ = ready_failed_ ? (error.empty() ? "preset failed to load" : error) : std::string();
-        if (reload) {
-            if (ready_failed_) ++status_.preset_failures;
-            else ++status_.hot_reloads;
-        }
+        if (reload && !ready_failed_) ++status_.hot_reloads;
         cv_.notify_all();
     }
 }
@@ -266,10 +271,11 @@ void PresenterPostStage::apply_pending(uint32_t target_height, OutputColorSpace 
         if (ready_ && ready_gen_ == want_gen_) install = std::move(ready_);
         if (ready_failed_ && ready_gen_ == want_gen_) {
             status_.last_error = ready_error_;
-            if (want_path_ != active_path_) ++status_.preset_failures;
+            ++status_.preset_failures;
             ready_failed_ = false;
             // Do not ask again until the settings change (or the files change, with hot reload).
             status_.loading = false;
+            cv_.notify_all();
         }
     }
     if (install) {

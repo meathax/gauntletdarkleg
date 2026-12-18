@@ -4,13 +4,19 @@
 #include <cmath>
 #include <cstdint>
 #include <span>
+#include <memory>
+#include <unordered_map>
 #include <vector>
+
+#include "destruction_sequence.h"
+#include "gore_fx.h"
 
 namespace gdl::scene {
 
 class GuestRam;
 class GroundProbe;
 struct FrameState;
+struct Mesh;
 struct SceneObject;
 
 enum SceneEnhancement : unsigned {
@@ -48,6 +54,7 @@ enum class GoreLevel : uint8_t {
     kMedium,
     kHigh,
     kExtreme,
+    kCarnage,   // docs/NEXTGEN_GORE.md section 9: maximum spectacle, overkill variants, extended aftermath
 };
 
 struct GoreProfile {
@@ -76,6 +83,7 @@ struct GorePool {
 // Motion is closed form (see gore_motion.h): `flight` is the time until the chunk rests
 // (fragments) or first touches the floor (drops).
 struct GoreFragment {
+    bool operator==(const GoreFragment&) const = default; // validate cached geometry
     float origin[3] = {}, velocity[3] = {};
     float floor_y = 0.0f;
     float radius = 0.12f, born = 0.0f, flight = 0.8f;
@@ -120,6 +128,13 @@ inline constexpr uint8_t kGoreMistBurst = 8;
 inline constexpr uint8_t kGoreHitPuff = 9;
 inline constexpr uint8_t kGoreKamikazeBlast = 10;
 inline constexpr float kGoreHitPuffLife = 0.34f;
+// Shared by the volumetric, GPU particle and lightweight mist paths.
+struct GorePlume {
+    float lift = 1.0f, spread = 1.0f, duration = 1.0f, density = 1.0f;
+    float impulse = 0.0f;
+    bool dust = false;
+};
+
 struct GoreBurst {
     float origin[3] = {}, colour[3] = {};
     float dir[3] = {};                 // unit, horizontal; kind 9 and directed death mist (kind 8)
@@ -128,6 +143,7 @@ struct GoreBurst {
     float rise = 0.0f;                 // kind 9: world units it drifts up over its life (smoke, vapour)
     uint8_t kind = 0;
     GoreMaterial material = GoreMaterial::kFlesh;
+    GorePlume plume{};
 };
 
 enum class CombatCue { Shot, Chips, SpellImpact, Ring, WeaponPulse };
@@ -244,6 +260,10 @@ struct GoreState {
     std::vector<GoreDrop> drops;
     std::vector<GoreRibbon> ribbons;
     std::vector<GoreBurst> bursts;
+    // Next-generation destruction (docs/NEXTGEN_GORE.md): staged effect records (gore_fx.h) and the deaths whose
+    // sequences are still running (stable ids, chain groups, attack, intensity) for the renderer and audio.
+    GoreFx fx;
+    std::vector<DeathContext> deaths;
 
     void clear();
     void reserve_default();
@@ -288,6 +308,14 @@ struct DismemberEvent {
     std::array<uint8_t, kMaxPoseParts> splits{};
     float piece[kMaxPoseParts][kLimbMaxPieces][4] = {};
     float wound[kMaxPoseParts][kLimbMaxPieces][4] = {};
+    // ---- next-generation destruction (appended; older readers ignore them) ----
+    uint64_t event_id = 0;          // stable death identity (destruction_sequence.h death_event_id); 0 = legacy
+    uint16_t anatomy = 0;           // destruction_profile.h anatomy:: hint bits of this enemy
+    uint8_t signature = 0;          // DestructionSignature
+    AttackClass attack = AttackClass::kUnknown;
+    float intensity = 0.0f;         // 0..1 visual overkill intensity
+    float separation = 0.0f;        // seconds after the hit the primary separation is scheduled (0.04..0.10)
+    bool boss = false;              // a boss finale: parts are in GoreTracker::boss_pose_objects(), not the capture
 };
 // Enemy types whose models are cut into their real parts on death. Never bosses (types 30 and up).
 bool gore_dismembers(uint32_t enemy_kind);
@@ -311,10 +339,12 @@ struct LimbBleed {
     bool torso = false;
     bool overkill = false;
     bool falls = false;
+    float drag = 0.0f;              // appended: material air drag of the piece (filled by the limb tracker; 0 = none)
 };
 
 // Guest-frame tracker. It observes creature records without changing guest state and retains
 // the remains until the level identity changes or gore is switched off.
+struct BossPoseStore;   // scene_gore.cpp
 class GoreTracker {
 public:
     void set_enabled(bool enabled);
@@ -327,8 +357,23 @@ public:
     // After LimbTracker::apply on the same capture: blood from every piece spawned this capture, added to the
     // retained remains and to out (the capture's copy). Nothing at gore Off; dry materials and frozen kills skip.
     void add_limb_bleed(std::span<const LimbBleed> bleed, GoreState& out, const GuestRam& ram);
+    // After LimbTracker::apply: one landing of a dismembered piece (LimbTracker::impacts(), future game time). Heavy
+    // landings and secondary breakage get a layered destruction cue (destruction_audio.h) when the contact time
+    // passes; light ones keep only the per-piece landing sound. Gore Off: ignored.
+    void add_limb_impact(float time, const float pos[3], float speed, float mass, GoreMaterial material, bool breaks,
+                         uint8_t contact);
     std::span<const DismemberEvent> dismember_events() const { return dismember_; }
+    // Boss finales (docs/NEXTGEN_GORE.md 3.5): fired only at the confirmed terminal disappearance of a boss's main
+    // record, never on phase changes, temporary disappearance or individual parts. Kept apart from
+    // dismember_events() because the parts no longer exist in the capture: they are the boss's final valid pose,
+    // copied into boss_pose_objects() (identities match DismemberEvent::parts). Empty unless kDismemberment.
+    std::span<const DismemberEvent> boss_dismember_events() const { return boss_dismember_; }
+    std::span<const SceneObject> boss_pose_objects() const;
     std::span<const uint32_t> dismembered_nodes() const { return dismembered_nodes_; }
+    // Appends the node address of every creature part recorded by the last observe() (unsorted, may repeat). These
+    // poses are the only ones a later capture's DismemberEvent with use_prev_pose names, so they bound what
+    // LimbTracker must keep of this capture for find_part.
+    void pose_nodes(std::vector<uint32_t>& out) const;
     uint64_t level_epoch() const { return epoch_; }
     bool dismembers() const { return (enhancements_ & kDismemberment) != 0; }
     GoreLevel level() const { return level_; }
@@ -385,8 +430,20 @@ private:
     std::array<Creature, 25> creatures_{};
     // Moving scenery carrying remains (the Sky boat): last world matrix of each carrier node. Remains keep
     // world coordinates and are moved rigidly by each carrier's frame-to-frame motion.
-    struct Carrier { uint32_t node{}; std::array<float, 12> world{}; };
+    struct Carrier {
+        uint32_t node{};
+        uint32_t parent{};
+        uint32_t payload{};
+        uint8_t type{};
+        std::array<float, 12> world{};
+    };
     std::vector<Carrier> carriers_;
+    struct CarrierDelta { uint32_t node = 0; std::array<float, 12> d{}; float pool_turn = 0.0f; };
+    std::vector<uint32_t> scratch_used_;
+    std::vector<uint32_t> scratch_detach_;
+    std::vector<CarrierDelta> scratch_deltas_;
+    std::vector<uint32_t> scratch_hidden_roots_;
+    std::shared_ptr<Mesh> scratch_mesh_;
     void move_carried(const GuestRam& ram);
     void add_carrier(const GuestRam& ram, uint32_t node);
     // Puts the remains spawned since the given counts on the level's real floor (gore_ground.h): arcs land on the
@@ -398,9 +455,28 @@ private:
     GoreLevel level_ = GoreLevel::kOff;
     bool have_level_ = false;
     uint32_t deaths_ = 0, sprays_ = 0;
+    // Next-generation destruction: scheduled stages of every running death, and the life counter of each creature
+    // slot (bumped when a new creature occupies it) that makes the stable death identity.
+    DeathSequencer sequencer_;
+    std::array<uint32_t, 25> life_{};
+    uint32_t fx_ids_ = 0;              // unique ids of decal / stain records in this level epoch
+    struct Footsteps { float last[3]{}; float wet_until = -1.0f; uint8_t fluid = 0, side = 0; bool have = false; };
+    std::array<Footsteps, 4> steps_{};
+    void observe_footprints(const GuestRam& ram, const FrameState& frame);
+    void run_stage(const DeathSequence& seq, DeathStage stage, float now);
+    // Signature accents, wound fluids, environmental records and the secondary rupture / aftershock bursts of a
+    // sequenced death (spawn_death's next-generation tail).
+    void spawn_signature(const GuestRam& ram, const DeathSequence& seq, const std::array<float, 3>& body,
+                         const float pos[3], float height, float scale, float lift, const GoreProfile& p, bool wet,
+                         float conf, float now, float t_sep, uint32_t& random,
+                         std::span<const std::array<float, 3>> surface, const std::array<float, 3>& exit, size_t first_chunk);
+    void run_beat(const DeathSequence& seq, unsigned beat, float now);
+    void retire_fx(float now);
     float sound_time_ = -1.0f;         // game time of the previous capture (landing sound window)
     struct LimbLand { float at = 0.0f; GoreMaterial material = GoreMaterial::kFlesh; bool first = true; float pos[3] = {}; };
     std::vector<LimbLand> limb_lands_;
+    struct LimbHeavy { float at = 0.0f; float pos[3] = {}; float intensity = 0.0f; GoreMaterial material = GoreMaterial::kFlesh; bool breaks = false; uint32_t seed = 1; };
+    std::vector<LimbHeavy> limb_heavy_;
     void observe_landings(const FrameState& frame);
     unsigned enhancements_ = 0;
     uint64_t epoch_ = 0;
@@ -412,14 +488,33 @@ private:
     struct BossTrack {
         uint32_t record = 0, type = 0, node = 0;
         bool seen = false, dead = false;
+        bool confirmed_kill = false;
+        float spray_origin[3] = {};
+        bool main = false;              // the boss itself (its type file says boss), not one of its parts
+        uint32_t life = 0;              // finale identity
         float health = 0.0f, spray_at = -1.0e9f, blow_time = -1.0e9f;
         GoreBlow blow;
     };
+    // A boss main record that died and then disappeared: confirmed as terminal when no boss main record is alive
+    // again within kBossConfirm seconds (a phase change / second form brings one back and cancels it).
+    struct BossFinale {
+        bool pending = false;
+        unsigned slot = 0;
+        uint32_t kind = 0, life = 0;
+        float vanished_at = 0.0f;
+        GoreBlow blow;
+        std::array<uint8_t, 0x368> body{};
+    };
+    BossFinale finale_;
+    uint32_t boss_lives_ = 0;
+    std::vector<DismemberEvent> boss_dismember_;
+    std::shared_ptr<BossPoseStore> boss_store_;   // final valid pose per boss slot (SceneObject copies)
+    void fire_boss_finale(const GuestRam& ram, const FrameState& frame);
     std::array<BossTrack, 8> bosses_{};
     std::array<uint8_t, 0x368> body_buf_{};
     const uint8_t* body_ = nullptr;
     float spray_boost_ = 1.0f;          // size and count factor of a hit spray (1 for creatures, raised for a boss)
-    void observe_bosses(const GuestRam& ram, const FrameState& frame);
+    void observe_bosses(const GuestRam& ram, const FrameState& frame, std::span<const SceneObject> objects);
     uint32_t body_u32(const GuestRam& ram, uint32_t cr, unsigned offset) const;
     float body_f32(const GuestRam& ram, uint32_t cr, unsigned offset) const;
 
@@ -427,7 +522,8 @@ private:
     void spawn_impact(const GuestRam& ram, const FrameState& frame, unsigned slot, bool death, const GoreBlow& blow);
     void spawn_death(const GuestRam& ram, const FrameState& frame, unsigned slot,
                      const DeathPose& pose, const GoreBlow& blow,
-                     DeathStyle style = DeathStyle::kRupture, float energy = 1.0f);
+                     DeathStyle style = DeathStyle::kRupture, float energy = 1.0f,
+                     const DeathSequence* sequence = nullptr);
     void spawn_hit_spray(const GuestRam& ram, const FrameState& frame, unsigned slot,
                          float severity, const float wound[3], const GoreBlow& blow);
 };

@@ -12,6 +12,7 @@
 #define STB_VORBIS_NO_STDIO
 #define STB_VORBIS_NO_PUSHDATA_API
 #include "../third_party/stb_vorbis/stb_vorbis.c"  // implementation: runtime/stb_vorbis_impl.c
+#include "perf_hub.h"
 #include <opus.h>  // libopus 1.4 (third_party/opus): pack version 3
 
 #include <algorithm>
@@ -29,6 +30,17 @@
 #include <mutex>
 #include <thread>
 #include <unordered_map>
+#ifdef _WIN32
+extern "C" {  // kernel32 (windows.h is not part of this unit)
+__declspec(dllimport) void *__stdcall GetCurrentThread(void);
+__declspec(dllimport) int __stdcall SetThreadPriority(void *thread, int priority);
+__declspec(dllimport) int __stdcall SetThreadInformation(void *thread, int information_class, void *information, unsigned long size);
+}
+#elif defined(__linux__)
+#include <sys/resource.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
 
 namespace gdl {
 namespace {
@@ -45,6 +57,7 @@ constexpr float kPi = 3.14159265f;
 // Guest addresses (docs/game_state_map.md, src/audio/game_sound.h, src/audio/dcs_service_send.h).
 constexpr uint32_t kCamIndex = 0x8021CF04u, kCamBase = 0x8022C290u, kCamStride = 0x140u;
 constexpr uint32_t kSplitHeader = 0x8000E000u;   // split-screen camera records (runtime/splitscreen.h)
+constexpr uint32_t kMovieCamera = 0x8021CC4Cu, kBossCamera = 0x80157168u;
 constexpr uint32_t kLevelId = 0x8021CBE8u;  // realm << 8 | level index (docs/game_state_map.md)
 constexpr uint32_t kGsLoading = 0x8021CDD0u, kGsDcsStatus = 0x801540C4u, kDcsState = 0x8020E24Cu;
 
@@ -140,13 +153,18 @@ public:
     static std::shared_ptr<BedStream> create_async(const BedClip &c, size_t start);   // after BedWorker
     bool ready() const { return ready_.load(std::memory_order_acquire); }
     // Builds the decoder (worker thread, or in place for tools and tests).
-    void prepare() { std::lock_guard<std::mutex> g(dec_m_); prepare_locked(); }
+    void prepare() { std::lock_guard<std::mutex> g(dec_m_); prepare_locked(); ready_.store(true, std::memory_order_release); }
+    // Audio thread, while not ready(): where the reader has got to, so the worker catches up to it before publishing.
+    void waiting(uint64_t L) { read_.store(L, std::memory_order_relaxed); }
     // Worker thread: builds the decoder if needed and decodes until kAhead frames in front of the reader.
     void top_up() {
         if (ready() && decoded_.load(std::memory_order_acquire) >= read_.load(std::memory_order_relaxed) + kAhead) return;
         std::lock_guard<std::mutex> g(dec_m_);
         prepare_locked();
         while (decoded_.load(std::memory_order_relaxed) < read_.load(std::memory_order_relaxed) + kAhead) fill();
+        // Published only once the reader's position is covered: a decoder that was built late catches up here, on the
+        // worker, while the mix stays on its silent not-ready path, instead of in frame() on the audio thread.
+        ready_.store(true, std::memory_order_release);
     }
     // Returns the two samples of logical frame L, decoding in place only if the worker has not got there yet.
     const int16_t *frame(uint64_t L) {
@@ -155,11 +173,13 @@ public:
         std::lock_guard<std::mutex> g(dec_m_);
         prepare_locked();
         while (decoded_.load(std::memory_order_relaxed) <= L) fill();
+        ready_.store(true, std::memory_order_release);
         return &ring_[size_t(L % kRing) * 2];
     }
 private:
     void prepare_locked() {
-        if (ready_.load(std::memory_order_relaxed)) return;
+        if (built_) return;
+        built_ = true;
         ring_.assign(kRing * 2, 0);
         if (ix_) {
             int err = 0;
@@ -171,7 +191,6 @@ private:
             v_ = stb_vorbis_open_memory(reinterpret_cast<const unsigned char *>(data_->data()), int(data_->size()), &err, nullptr);
             if (v_ && pos_ && !stb_vorbis_seek(v_, unsigned(pos_))) { stb_vorbis_seek_start(v_); pos_ = 0; }
         }
-        ready_.store(true, std::memory_order_release);
     }
     // Opus: decode from packet (clip frame f + pre-skip) / frame, after an 80 ms pre-roll from a reset decoder
     // (RFC 6716 section 4.4: the decoder converges within it), dropping the samples before f.
@@ -234,6 +253,7 @@ private:
     std::atomic<uint64_t> decoded_{0};   // frames decoded so far (published after the ring writes)
     std::atomic<uint64_t> read_{0};      // the reader's latest logical frame: the worker stays kAhead frames in front of it
     std::atomic<bool> ready_{false};
+    bool built_ = false;                 // decoder and ring exist (under dec_m_); ready_ also means the reader is covered
     std::mutex dec_m_;                   // decoder state: the worker and an in-place decode never run together
     std::vector<int16_t> ring_;
 };
@@ -255,6 +275,7 @@ private:
     BedWorker() { std::thread([this] { run(); }).detach(); }
     void run() {
         std::vector<std::shared_ptr<BedStream>> work;
+        gdl::perf::name_thread("sound_streams");
         std::vector<BedStream *> dead;
         for (;;) {
             {
@@ -568,6 +589,7 @@ struct SoundEngine::Impl {
     double mix_rate = kRate, start_delay = 0;
     uint64_t serial = 0;
     uint32_t rng = 0x9E3779B9u;
+    const SoundEngine::HostLayer *layer_shape = nullptr;  // set by trigger_layer() while its rules start
     float limiter = 1.f;
     std::array<uint64_t, 64> suppress{};
     uint64_t layout_signature = 0;
@@ -760,6 +782,7 @@ struct SoundEngine::Impl {
                 if (std::sscanf(r.name.c_str(), "S%d_K%u_R%f_F%f_V%u_M%u_P%f_W%f_N%d", &e.scope, &e.kind, &e.ref, &e.far_d, &e.voices, &e.mod,
                                 &e.pitch, &e.width, &e.line) != 9 || e.kind == 0 || e.kind >= world_sound::kKindCount || !(e.far_d > e.ref))
                     continue;
+                if (!(e.ref >= .1f) || !(e.far_d <= 400.f)) continue;  // load_map's limits; a pack's rule names are not checked there
                 e.gain = r.gain;
                 for (size_t b = 0; b < beds.size(); ++b) if (beds[b].realm == (kEmitScope | e.line) && !beds[b].clips.empty()) e.bed = int(b);
                 if (e.bed >= 0) emit_rules.push_back(e);
@@ -1068,6 +1091,7 @@ struct SoundEngine::Impl {
                 const float t = float(v.pos - double(i));
                 if (v.stream && !v.stream->ready()) {   // decoder still being built off the audio thread: silent until then
                     l = r = 0.f;
+                    v.stream->waiting(i);
                     v.pos += step;   // time keeps running, so the loop stays aligned with its PCM form
                 } else if (v.stream) {
                     const int16_t *x0 = v.stream->frame(i);
@@ -1114,10 +1138,11 @@ struct SoundEngine::Impl {
         const float atten = v.dramatic_blast
             ? (1.f / (1.f + std::max(0.f, dist - 18.f) / 48.f))
             : (1.f / (1.f + std::max(0.f, dist - 8.f) / 25.f));
-        const bool behind = front < 0.f;
+        // Smooth head shadow across the listener and the left/right plane.
+        const float rear = std::clamp(-front / std::max(flat, 2.f), 0.f, 1.f);
         float cutoff = 20000.f / (1.f + dist / 45.f);  // air absorption
-        if (behind) cutoff = std::min(cutoff, 20000.f - 13000.f * std::min(1.f, -front / std::max(flat, 1e-3f)));  // head shadow
-        const float g = v.gain * atten * (behind ? .88f : 1.f);
+        cutoff = std::min(cutoff, 20000.f - 13000.f * rear);
+        const float g = v.gain * atten * (1.f - .12f * rear);
         gl *= g; gr *= g;
         lp = std::min(1.f, 1.f - std::exp(-2.f * kPi * cutoff / float(mix_rate)));
     }
@@ -1138,8 +1163,11 @@ struct SoundEngine::Impl {
         int pick = r.clips[size_t(rand01() * float(r.clips.size())) % r.clips.size()];
         if (r.clips.size() > 1 && pick == r.last_clip)
             pick = r.clips[(size_t(std::find(r.clips.begin(), r.clips.end(), pick) - r.clips.begin()) + 1) % r.clips.size()];
-        r.last_clip = pick;
-        r.last_time = e.game_time;
+        const HostLayer *shape = layer_shape;
+        if (!shape) {  // a destruction layer leaves the rule's retrigger window and last clip to the game's own sounds
+            r.last_clip = pick;
+            r.last_time = e.game_time;
+        }
         // A stolen voice that is already sounding gets a ~4 ms release ramp (finished and removed by mix()); one still
         // waiting to start, or any steal while mix() is not running (dying voices pile up), is removed at once.
         auto steal = [&](size_t i) {
@@ -1155,6 +1183,8 @@ struct SoundEngine::Impl {
             if (oldest == SIZE_MAX || voices[i].serial < voices[oldest].serial) oldest = i;
             if (voices[i].rule == ri) { ++same; if (oldest_same == SIZE_MAX || voices[i].serial < voices[oldest_same].serial) oldest_same = i; }
         }
+        // A destruction layer never steals: when its rule or the engine is full it is left out instead.
+        if (shape && (same >= kMaxPerRule || live >= kMaxVoices)) { ++st.skipped_retrigger; return; }
         if (same >= kMaxPerRule) {
             steal(oldest_same); ++st.stolen; --live;
         }
@@ -1167,13 +1197,13 @@ struct SoundEngine::Impl {
         Voice v;
         v.clip = &clips[size_t(pick)];
         v.rule = ri;
-        const float pitch = 1.f + r.pitch_var * (2.f * rand01() - 1.f);
+        const float pitch = (1.f + r.pitch_var * (2.f * rand01() - 1.f)) * (shape ? shape->pitch : 1.f);
         v.step = double(kRate) / mix_rate * pitch;
-        v.wait = size_t((start_delay + r.delay) * mix_rate);
+        v.wait = size_t((start_delay + r.delay + (shape ? shape->delay : 0.f)) * mix_rate);
         const float vol = e.has_cue && e.volume > 0 ? std::min(1.f, float(e.volume) / 255.f) : 1.f;
         const bool blast = is_explosion_cue(r.name);
         const float blast_boost = blast ? 1.8836f : 1.f;  // +5.5 dB louder, dramatic punch for barrel & combat explosions
-        v.gain = r.gain * vol * blast_boost * std::pow(10.f, (rand01() - .5f) * 2.f / 20.f);  // +-1 dB
+        v.gain = r.gain * vol * blast_boost * std::pow(10.f, (rand01() - .5f) * 2.f / 20.f) * (shape ? shape->gain : 1.f);  // +-1 dB
         v.dramatic_blast = blast;
         v.spatial = r.spatial;
         v.has_pos = e.has_pos;
@@ -1388,6 +1418,8 @@ struct SoundEngine::Impl {
         float last_enemy_step_t = -10.f;
         float next_idle_voice_t = -1.f;
         float last_death_kind_t[30]{};
+        float last_hit_kind_t[30]{};
+        float last_hit_any_t = -10.f;
         uint32_t last_level = 0xFFFFFFFFu;
         uint32_t level = 0xFFFFFFFFu, realm = 0;  // of the current update (for player steps raised by event())
         surface_hints::WaterSet water;
@@ -1481,6 +1513,8 @@ struct SoundEngine::Impl {
             for (auto &c : world_tap.creatures) { c.valid = false; c.death_fired = false; c.node = 0; }
             for (auto &p : world_tap.players) { p.active = false; p.prev_t = -1.f; }
             for (float &t : world_tap.last_death_kind_t) t = -10.f;
+            for (float &t : world_tap.last_hit_kind_t) t = -10.f;
+            world_tap.last_hit_any_t = -10.f;
             world_tap.next_idle_voice_t = -1.f;
             world_tap.reset_barrels();
             return;
@@ -1490,6 +1524,8 @@ struct SoundEngine::Impl {
             for (auto &c : world_tap.creatures) { c.valid = false; c.death_fired = false; c.node = 0; }
             for (auto &p : world_tap.players) { p.prev_t = -1.f; p.run_ref = 0.f; p.speed = 0.f; p.last_step_t = -10.f; }
             for (float &t : world_tap.last_death_kind_t) t = -10.f;
+            for (float &t : world_tap.last_hit_kind_t) t = -10.f;
+            world_tap.last_hit_any_t = -10.f;
             world_tap.last_enemy_step_t = -10.f;
             world_tap.next_idle_voice_t = -1.f;
             world_tap.reset_barrels();
@@ -1536,6 +1572,7 @@ struct SoundEngine::Impl {
         unsigned idle_n = 0;
 
         const bool has_host_deaths = by_key.count("ENEMY_DEATH/GRUNT") > 0;
+        const bool has_host_hits = by_key.count("ENEMY_HIT/GRUNT") > 0;
         for (uint32_t i = 0; i < 25u; ++i) {
             auto &cs = world_tap.creatures[i];
             if (i >= count) {
@@ -1603,6 +1640,22 @@ struct SoundEngine::Impl {
                 cs.x = pos[0]; cs.y = pos[1]; cs.z = pos[2]; cs.accum = 0.f;
                 cs.valid = true; cs.death_fired = false;
                 continue;
+            }
+            // Guaranteed per-kind chunky/crunchy hit impact on any non-lethal enemy HP drop (rate-capped cleanly).
+            if (has_host_hits && health < cs.health - 0.5f && health > 0.f && kind < 30u) {
+                if (const char *hcue = enemy_death_cue(kind)) {
+                    const bool kind_ok = (gt < world_tap.last_hit_kind_t[kind] || gt - world_tap.last_hit_kind_t[kind] >= 0.055f);
+                    const bool any_ok = (gt < world_tap.last_hit_any_t || gt - world_tap.last_hit_any_t >= 0.025f);
+                    if (kind_ok && any_ok) {
+                        SoundEvent hev;
+                        hev.bank = "ENEMY_HIT"; hev.name = hcue; hev.game_time = gt; hev.has_pos = true;
+                        hev.pos[0] = pos[0]; hev.pos[1] = pos[1]; hev.pos[2] = pos[2];
+                        if (fire("ENEMY_HIT", hcue, hev)) {
+                            world_tap.last_hit_kind_t[kind] = gt;
+                            world_tap.last_hit_any_t = gt;
+                        }
+                    }
+                }
             }
             cs.kind = kind;
             cs.health = health;
@@ -1683,6 +1736,30 @@ struct SoundEngine::Impl {
         const size_t pos = un.find("DIE");
         if (pos != std::string::npos && pos >= 2 && pos + 3 < un.size() &&
             (un[pos + 3] == 'C' || un[pos + 3] == 'F')) return true;
+        return false;
+    }
+
+    // Returns true when `e` is a non-boss enemy arcade hurt cue already handled by guaranteed per-kind host
+    // ENEMY_HIT/* cues in update_world_taps(). The map's replace rule still mutes the low-fi arcade sample.
+    bool host_enemy_hit(const SoundEvent &e) const {
+        if (!by_key.count("ENEMY_HIT/GRUNT")) return false;
+        const std::string ub = upper(e.bank);
+        if (ub == "WAR" || ub == "VAL" || ub == "WIZ" || ub == "ARC" ||
+            ub == "DWF" || ub == "KNI" || ub == "SOR" || ub == "JES") return false;
+        std::string un = upper(e.name);
+        if (un.rfind("S_", 0) == 0) un.erase(0, 2);
+        const bool is_boss_bank = (ub == "DRAGON" || ub == "CHIMERA" || ub == "GENIE" || ub == "SPIDER" ||
+                                   ub == "PBOSS" || ub == "YETI" || ub == "WRAITH" || ub == "LICH" ||
+                                   ub == "SKORNE1" || ub == "SKORNE2" || ub == "GARM");
+        if (is_boss_bank && !(ub == "LICH" && un.rfind("MAG", 0) == 0) &&
+            !(ub == "GARM" && un.rfind("BGRUNT", 0) == 0)) return false;
+        // Monster hurt: <STEM>[digit]HIT[digit]<C|F>...
+        const size_t pos = un.find("HIT");
+        if (pos != std::string::npos && pos >= 2 && pos + 3 < un.size()) {
+            size_t next = pos + 3;
+            if (un[next] >= '0' && un[next] <= '9') ++next;
+            if (next < un.size() && (un[next] == 'C' || un[next] == 'F')) return true;
+        }
         return false;
     }
 
@@ -2100,6 +2177,28 @@ bool decode_vorbis(VorbisJob &j, std::string &why) {
     j.ogg.clear(); j.ogg.shrink_to_fit();
     return true;
 }
+// The sound design load is background work. It starts at the first sound poll, the moment the castle is restored, the
+// presenter builds the scene renderer (FXC/PSO threads) and the simulation starts: decoding the 858 MB of clips on every
+// hardware thread at normal priority (6028 clips in 1430 ms on 32 threads, 2026-12-17) preempted the simulation and
+// presenter threads there. A quarter of the threads (2..8), below normal priority and EcoQoS (the efficiency cores of
+// a hybrid CPU) leave the start alone; the map arrives a few seconds later, and until then the arcade's own sounds play
+// as they always did while it loads (the map's DCS filter only arms in play).
+void lower_this_thread() {
+#ifdef _WIN32
+    SetThreadPriority(GetCurrentThread(), -1 /*THREAD_PRIORITY_BELOW_NORMAL*/);
+    struct { unsigned long version, control_mask, state_mask; } throttling{1u, 0x1u, 0x1u};  // EXECUTION_SPEED on (EcoQoS)
+    SetThreadInformation(GetCurrentThread(), 3 /*ThreadPowerThrottling*/, &throttling, sizeof throttling);
+#elif defined(__linux__)
+    setpriority(PRIO_PROCESS, id_t(syscall(SYS_gettid)), 10);  // per thread on Linux; threads made by it inherit it
+#endif
+}
+unsigned decode_threads(size_t jobs) {
+    const unsigned hw = std::max(1u, std::thread::hardware_concurrency());
+    return std::max(1u, std::min<unsigned>(std::clamp(hw / 4u, 2u, 8u), unsigned(jobs)));
+}
+// Set by sound_engine_shutdown: a load still decoding when the game closes stops at the next clip instead of holding
+// the exit until the whole map is decoded (the exit joins the loader).
+std::atomic<bool> g_load_cancel{false};
 bool decode_vorbis_jobs(std::vector<VorbisJob> &jobs, std::string &why) {
     std::sort(jobs.begin(), jobs.end(), [](const VorbisJob &a, const VorbisJob &b) { return a.ogg.size() > b.ogg.size(); });
     std::atomic<size_t> next{0};
@@ -2107,13 +2206,14 @@ bool decode_vorbis_jobs(std::vector<VorbisJob> &jobs, std::string &why) {
     std::mutex m;
     auto work = [&] {
         for (size_t i; !failed.load(std::memory_order_relaxed) && (i = next.fetch_add(1)) < jobs.size();) {
+            if (g_load_cancel.load(std::memory_order_relaxed)) { std::lock_guard<std::mutex> l(m); if (!failed.exchange(true)) why = "load cancelled (the game is closing)"; break; }
             std::string w;
             if (!decode_vorbis(jobs[i], w)) { std::lock_guard<std::mutex> l(m); if (!failed.exchange(true)) why = w; }
         }
     };
-    const unsigned n = std::max(1u, std::min<unsigned>(std::thread::hardware_concurrency(), unsigned(jobs.size())));
+    const unsigned n = decode_threads(jobs.size());
     std::vector<std::thread> pool;
-    for (unsigned i = 1; i < n; ++i) pool.emplace_back(work);
+    for (unsigned i = 1; i < n; ++i) pool.emplace_back([&] { lower_this_thread(); work(); });
     work();
     for (auto &t : pool) t.join();
     return !failed;
@@ -2305,7 +2405,8 @@ void SoundEngine::event(const SoundEvent &e) {
     // rules still mute the arcade sample (replace) and play only when the map has no host step cues.
     // Likewise, non-boss enemy deaths play guaranteed per-kind host cues (DEATH/*) from update_world_taps().
     // Barrel cues wait for the item scan (hold_barrel_cue), which plays the host break cue or releases them.
-    const bool host_handled = d.player_step(e) || d.host_enemy_death(e) || (it != d.by_key.end() && d.hold_barrel_cue(e));
+    const bool host_handled = d.player_step(e) || d.host_enemy_death(e) || d.host_enemy_hit(e) ||
+                              (it != d.by_key.end() && d.hold_barrel_cue(e));
     if (it != d.by_key.end()) {
         ++d.st.matched;
         if (!host_handled)
@@ -2331,6 +2432,34 @@ bool SoundEngine::trigger(const std::string &bank, const std::string &name, cons
         else if (ub == "IDLE") ++d.st.idle_voice_cues;
         else ++d.st.boss_cues;
     }
+    return known;
+}
+
+bool SoundEngine::trigger_layer(const std::string &bank, const std::string &name, const float pos[3], float game_time,
+                                const HostLayer &shape) {
+    auto &d = *impl_;
+    std::lock_guard<std::mutex> lock(d.m);
+    SoundEvent e;
+    e.bank = bank;
+    e.name = name;
+    e.game_time = game_time;
+    e.has_pos = pos != nullptr;
+    if (pos) std::copy(pos, pos + 3, e.pos);
+    HostLayer s = shape;
+    if (!(std::isfinite(s.pitch) && s.pitch > 0.f)) s.pitch = 1.f;
+    if (!(std::isfinite(s.gain) && s.gain >= 0.f)) s.gain = 1.f;
+    if (!(std::isfinite(s.delay) && s.delay >= 0.f)) s.delay = 0.f;
+    s.pitch = std::clamp(s.pitch, .5f, 2.f);
+    s.gain = std::min(s.gain, 2.f);
+    s.delay = std::min(s.delay, .5f);
+    // The layer's clip, chance and detune come from its seed; the engine's own random stream is left where it was.
+    const uint32_t saved = d.rng;
+    d.rng = (shape.seed ^ 0x9E3779B9u) * 2654435761u | 1u;
+    d.layer_shape = &s;
+    const bool known = d.fire(bank, name, e);
+    d.layer_shape = nullptr;
+    d.rng = saved;
+    if (known) ++d.st.gore_cues;
     return known;
 }
 
@@ -2362,7 +2491,10 @@ void SoundEngine::update(const uint8_t *ram, size_t size) {
     }
     // Split screen: every player's view is a listener (header 0x8000E000 "SPL1", +8 player mask, records 0x140 apart).
     d.nlis = 0;
-    if (r.ok(kSplitHeader, 0x1C) && r.u32(kSplitHeader) == 0x314C5053u && r.u32(0x8021CC18u) - r.u32(kSplitHeader + 0x14) <= 2u) {
+    // A takeover stops split publication before the last header ages out.
+    if (r.ok(kSplitHeader, 0x1C) && r.u32(kSplitHeader) == 0x314C5053u &&
+        r.u32(sound_tap::kGameState) == 0x400Fu && !r.u32(kMovieCamera) && !r.u32(kBossCamera) &&
+        r.u32(0x8021CC18u) - r.u32(kSplitHeader + 0x14) <= 2u) {
         // +0x18: players in play; online, this PC hears from its own players' views only (split_signal.h view_mask)
         const uint32_t mask = r.u32(kSplitHeader + 8) & r.u32(kSplitHeader + 0x18) & gdl::scene_render::split::view_mask();
         for (uint32_t k = 0; k < 4; ++k) {
@@ -2384,13 +2516,20 @@ void SoundEngine::update(const uint8_t *ram, size_t size) {
         if (j > 12.f) { v.pos_addr = 0; continue; }
         std::copy(p, p + 3, v.src);
     }
-    // Suppression set for the loaded banks (bank base changes with every bank load).
-    if (d.any_replace) {
+    // Bank loads may reuse both addresses and DCS indices. Discard the
+    // previous mapping and wait for the cue list to be complete.
+    if (d.any_replace && r.u32(kGsLoading)) {
+        d.layout_signature = 0;
+        d.suppress = {};
+        d.st.suppressed_indices = 0;
+    } else if (d.any_replace) {
         const uint32_t root = r.u32(sound_tap::kSounds);
         const int32_t banks = int32_t(r.u32(root + 4));
         const uint32_t bank_arr = r.u32(root + 0x10), snd_arr = r.u32(root + 0x14);
-        const bool valid = banks > 0 && banks < 256 && r.ok(bank_arr, size_t(banks) * 0x2C);
+        const bool valid = banks > 0 && banks < 256 && r.ok(bank_arr, size_t(banks) * 0x2C) && r.ok(snd_arr, 0x1C);
         uint64_t sig = 1469598103934665603ull ^ root ^ (uint64_t(uint32_t(banks)) << 32);
+        sig = (sig ^ bank_arr) * 1099511628211ull;
+        sig = (sig ^ snd_arr) * 1099511628211ull;
         if (valid)
             for (int32_t b = 0; b < banks; ++b) sig = (sig ^ r.u16(bank_arr + uint32_t(b) * 0x2C + 0x2A)) * 1099511628211ull;
         if (sig != d.layout_signature) {
@@ -2525,6 +2664,7 @@ void SoundEngine::mix(float *stereo, size_t frames, double rate) {
                     b.level = target > b.level ? std::min(target, b.level + ramp) : std::max(target, b.level - ramp);
                     b.pos += step;
                 }
+                b.stream->waiting(uint64_t(b.pos));
                 continue;
             }
             if (b.stream) {  // streamed: pos is the logical frame since entry and only grows
@@ -2573,7 +2713,10 @@ void SoundEngine::mix(float *stereo, size_t frames, double rate) {
         const bool is_ambspot = is_amb && d.rules[size_t(v.rule)].bank == "AMBSPOT";
         // +3.5 dB presence boost on gothic ambience spots; weather thunder stays quiet and unboosted
         const float vamb = is_ambspot ? (amb * 1.50f) : (is_amb ? amb : 1.f);
-        if (!is_amb) combat_energy += v.gain;
+        // The direct spatial gain already includes distance and head shadow.
+        // Distant effects should neither flood the room nor duck nearby ambience.
+        const float audible = v.spatial && v.has_pos ? std::sqrt(tl * tl + tr * tr) : v.gain;
+        if (!is_amb && v.wait < frames) combat_energy += audible * (1.f - float(v.wait) * inv);
         tl *= vamb; tr *= vamb;
         // Subtle 3D Doppler pitch shift for moving fly-by spots (bats, wings, ghosts, sweeping gusts)
         double step_eff = v.step;
@@ -2592,7 +2735,7 @@ void SoundEngine::mix(float *stereo, size_t frames, double rate) {
             const float dx = v.src[0] - L[0], dy = v.src[1] - L[1], dz = v.src[2] - L[2];
             send = .5f + .5f * std::min(1.f, std::sqrt(dx * dx + dy * dy + dz * dz) / 30.f);
         }
-        send *= v.gain * vamb;
+        send *= audible * vamb;
         if (!v.started) { v.gl = tl; v.gr = tr; v.lp = tlp; v.started = true; }
         const float sl = (tl - v.gl) * inv, sr = (tr - v.gr) * inv, slp = (tlp - v.lp) * inv;
         const Clip &c = *v.clip;
@@ -2623,7 +2766,7 @@ void SoundEngine::mix(float *stereo, size_t frames, double rate) {
     {
         const float c_norm = std::min(1.f, combat_energy * 0.45f);
         const float c_rate = c_norm > d.combat_env ? 3.0f : 0.42f;
-        d.combat_env += (c_norm - d.combat_env) * std::min(1.f, block_dt * c_rate);
+        d.combat_env += (c_norm - d.combat_env) * (1.f - std::exp(-block_dt * c_rate));
         const float breath = 1.26f - 0.42f * d.combat_env;
         d.pan_ph += 2.f * kPi * 0.052f * block_dt;
         if (d.pan_ph > 2.f * kPi) d.pan_ph -= 2.f * kPi;
@@ -2752,6 +2895,7 @@ void write_stats(const SoundEngineStats &s) {
 void start_load(HostEngine &h, const std::string &path) {
     h.loading = path;
     h.loader = std::thread([path] {
+        lower_this_thread();  // background work (decode_vorbis_jobs); its pool threads lower themselves
         auto engine = std::make_shared<SoundEngine>();
         std::string error;
         std::vector<std::string> warnings;
@@ -2817,7 +2961,12 @@ void sound_engine_poll(const uint8_t *ram, size_t size) {
     e->update(ram, size);
     std::vector<PendingGoreCue> gore_cues;
     drain_gore_cues(gore_cues);
-    for (const auto &gc : gore_cues) e->trigger("GORE", gc.name, gc.pos, 0, gc.game_time);
+    for (const auto &gc : gore_cues) {
+        if (!gc.layer) { e->trigger("GORE", gc.name, gc.pos, 0, gc.game_time); continue; }
+        const SoundEngine::HostLayer shape{gc.seed, gc.pitch, gc.gain, gc.delay};  // destruction_audio.h
+        if (!e->trigger_layer(gc.bank ? gc.bank : "GORE", gc.name, gc.pos, gc.game_time, shape) && gc.fallback)
+            e->trigger_layer(gc.fallback_bank ? gc.fallback_bank : "GORE", gc.fallback, gc.pos, gc.game_time, shape);
+    }
     const auto s = e->stats();
     dcs_suppression.publish(e->suppression_set());
     dcs_suppression.armed.store(s.armed, std::memory_order_relaxed);
@@ -2840,6 +2989,15 @@ void sound_engine_set_ambience_volume(float percent) {
 }
 
 void sound_engine_set_start_delay(double seconds) { host().delay.store(seconds, std::memory_order_relaxed); }
+
+// A map still being loaded when the program ends uses function-local statics made after host(): they are destroyed before
+// ~HostEngine joins the loader, which then crashed the exit (0xC0000005 when the game was closed within a second of the title).
+void sound_engine_shutdown() {
+    g_load_cancel.store(true, std::memory_order_relaxed);  // a load still decoding stops at its next clip
+    std::thread loader;
+    {auto &h = host(); std::lock_guard<std::mutex> lock(h.m); loader = std::move(h.loader);}
+    if (loader.joinable()) loader.join();
+}
 
 bool sound_engine_active() {
     auto &h = host();

@@ -32,7 +32,10 @@ constexpr char kStateAttribute[]="GDL_STATE"; // "lobby" or "playing"
 constexpr char kMemberNameAttribute[]="GDL_PLAYER";
 constexpr char kMemberSlotAttribute[]="GDL_SLOT";
 // 3: in-session state samples ("GDLH" in the input channel), deterministic online stick vector, arcade screen rules online.
-constexpr char kProtocol[]="3";
+// 4: no AI companions in a party: a pad's companion hero bits are refused (decode_pad), companion orders no longer ride
+//    above the arcade's nine buttons, and byte 7 of the checkpoint's "GDLP" trailer carries the host's AI heroes
+//    still leaving its game.
+constexpr char kProtocol[]="4";
 constexpr std::uint8_t kControlChannel=0,kInputChannel=1;
 constexpr std::size_t kMaxQueuedPackets=1024;
 // Browser ping: a separate P2P socket and channel, so probes from players who are not in the
@@ -378,7 +381,7 @@ struct EosMultiplayer::Impl {
                         self.login_backoff_ms=500;
                         self.next_login_retry_ms=0;
                         self.status="Refreshing Epic Online Services sign-in...";
-                        if(!self.authenticating)self.login();
+                        if(!self.authenticating)self.login(true);
                     }
                 });
         }
@@ -453,8 +456,9 @@ struct EosMultiplayer::Impl {
         }
     }
 
-    void login() {
-        if(!connect||authenticating||logged_in)return;
+    // refresh: sign in again while signed in (auth expiration); logged_in stays set until the answer.
+    void login(bool refresh=false) {
+        if(!connect||authenticating||(logged_in&&!refresh))return;
         authenticating=true;
         failed=false;
         status=local?"Refreshing Epic Online Services sign-in...":
@@ -855,6 +859,9 @@ struct EosMultiplayer::Impl {
             const auto selected=std::uint8_t(channel);
             options.RequestedChannel=&selected;
             for(unsigned count=0;count<256;++count) {
+                // A full queue leaves the rest with EOS for the next tick: a reliable packet taken and then dropped
+                // here would be lost for good (a broken checkpoint stream or a lockstep that never gets its tick).
+                if(packets.size()>=kMaxQueuedPackets){status="P2P packet queue full; catching up";break;}
                 std::array<std::uint8_t,EOS_P2P_MAX_PACKET_SIZE> bytes{};
                 EOS_ProductUserId from=nullptr;
                 EOS_P2P_SocketId source{};
@@ -875,13 +882,7 @@ struct EosMultiplayer::Impl {
                 if(!same_socket(&source,socket)||
                    current_members.find(sender)==current_members.end())
                     continue;
-                if(packets.size()<kMaxQueuedPackets) {
-                    packets.push_back({
-                        sender,{bytes.begin(),bytes.begin()+std::ptrdiff_t(size)},
-                        received==kControlChannel});
-                } else {
-                    status="P2P packet queue limit reached; dropping traffic";
-                }
+                packets.push_back({sender,{bytes.begin(),bytes.begin()+std::ptrdiff_t(size)},received==kControlChannel});
             }
         }
     }
@@ -1171,8 +1172,9 @@ void EosMultiplayer::set_in_game(bool in_game) {
 }
 
 void EosMultiplayer::set_reserved_players(std::uint16_t mask) {
-    if(impl_->reserved_players==(mask&0xFu))return;
-    impl_->reserved_players=std::uint16_t(mask&0xFu);impl_->roster_dirty=true;
+    const std::uint16_t next=std::uint16_t(mask&0xFu);
+    if(impl_->reserved_players==next)return;
+    impl_->reserved_players=next;impl_->roster_dirty=true;
 }
 
 bool EosMultiplayer::remove_member(const std::string& peer) {

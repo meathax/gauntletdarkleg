@@ -8,7 +8,7 @@
 
 [![Get it on RecompLauncher](docs/screenshots/readme/recomplauncher-badge.svg)](https://recomplauncher.com/game/gauntletdarkleg)
 
-An enhanced native PC port of Gauntlet: Dark Legacy arcade version: widescreen co-op, with split-screen and online play, ray tracing, HD textures, an HD HUD and unlocked frame rates.
+An enhanced native PC port of Gauntlet: Dark Legacy arcade version: sculpted 3D hero models for all 64 heroes and alter egos, AI companions, widescreen co-op with split-screen and online play, ray tracing and path tracing, planar water reflections, HD textures, an HD HUD, and unlocked frame rates.
 
 ![Gauntlet: Dark Legacy Arcade Enhanced title screen with Multiplayer, Hall of Heroes and Achievements](docs/screenshots/readme/title-screen-menu.webp)
 
@@ -25,10 +25,13 @@ An enhanced native PC port of Gauntlet: Dark Legacy arcade version: widescreen c
 
 ## Key features
 
+- **Enhanced 3D character models (all 64 heroes & alter egos)** — completely rebuilt high-resolution 3D hero models with sculpted weapons, heraldic textures, articulated strides and casting poses, simulated cloth and hair physics, dynamic scene and combat lighting, player-coloured rim lighting, and true motion vectors. Switch between **Enhanced** and **Arcade** character models anytime in Options.
+- **AI Companions** — recruit up to three AI teammates from the title or pause menus (choose from all 42 heroes) in solo, local co-op, and split-screen play. Direct companions on the fly with **RT** (focus fire / push ahead) and recall them with **LT**. Companions use class-specific combat tactics, 360-degree smooth analog steering, wall-clearance pathfinding, hazard avoidance, boss targeting, and group-minded decision making.
 - **Widescreen and ultrawide support**
-- **Fully uncapped frame rates**
-- **Next-generation path-traced lighting** — ray-traced shadows, DLSS, DLAA, and frame generation. Quality presets from Low to Ultra (path tracing), picked for your PC on first start; Arcade restores the original picture.
-- **Insane gore** — enemies burst apart as actual character models separate their body parts and spurt blood and gore as they bounce on the ground leaving gore trails. Every enemy has its own unique gore and death — e.g., an ice enemy shatters into icy chunks with a white cloud of ice mist instead of blood, a toxic enemy bursts with green blood and chunks, and more.
+- **Fully uncapped frame rates** — arcade 30 Hz game logic paired with smooth interpolated display rates (**Original 30 FPS**, **60–360 FPS**, or **Uncapped**), plus Steam Deck and Steam Machine presets.
+- **Next-generation path-traced lighting** — ray-traced shadows, checkerboard direct RT lighting above 1440p, DLSS, DLAA, FSR, XeSS, and frame generation. Quality presets from Low to Ultra (path tracing), picked for your PC on first start; Arcade restores the original picture.
+- **Planar water reflections & high-quality hazards** — real-time planar scene reflections blended with waves and ray hits, alongside rebuilt water, flowing ice rivers, burning lava lakes, and misty green swamps.
+- **Insane gore** — enemies burst apart as actual character models separate their body parts and spurt blood and gore as they bounce on the ground leaving gore trails, with per-enemy destruction profiles and boss finales (including Carnage mode). Every enemy has its own unique gore and death — e.g., an ice enemy shatters into icy chunks with a white cloud of ice mist instead of blood, a toxic enemy bursts with green blood and chunks, and more.
 - **Split-screen co-op (beta)** — up to four players on one PC (Windows), picked from **Play (Splitscreen Beta)** on the title screen. Every player gets their own camera, so heroes are no longer tied to one shared screen: **players can wander off on their own**, explore different parts of a level and meet up again later. Each pane has its own slim HUD, sound and pause options, players can drop in and out, and defeated players keep their pane until they continue. Two players can play side by side or stacked; three or four share a full-window widescreen grid. Ray tracing, path tracing and the upscalers work in every pane.
 - **Multiplayer** — drop-in, drop-out play for up to four players with public online lobbies, LAN, and direct connection (LAN or port-forwarded). **Every player has their own camera** online too, so the party can split up and explore separately, just like in split screen. A PC with one player gets the full picture with that player's own HUD choice. **Controllers 2–4 can join a running party as local guests** on the same PC, which then splits its screen with the split-screen HUD, and guests drop out from their pause menu. Your saved hero joins the party, the party menus work as in single player, and every PC runs one rule set with an in-session out-of-sync check.
 - **Complete texture & PBR overhaul** — every texture in the game redrawn/upscaled with attention to the game's aesthetic, detailed materials, and PBR.
@@ -36,12 +39,12 @@ An enhanced native PC port of Gauntlet: Dark Legacy arcade version: widescreen c
 - **3D models replacing 2D artwork** — high-quality 3D models replace much of the low-resolution 2D artwork, with all pickups, power-ups, food, keys, and more replaced by real 3D models with special effects.
 - **HD world objects** — barrels, treasure chests, gates, switches, exit portals and monster generators keep their original arcade models with new detailed HD textures (Kandinsky ImageSR 2.0, upscaled from the arcade art).
 - **True living fog** — volumetric fog fills the scene with fantasy ambience, moving, breathing, and interacting with objects.
-- **Total sound overhaul** — hundreds of new sounds fill the game with ambience; actions with no sounds before get high-quality audio, every enemy has their own unique new sounds, and every realm gets its own ambient soundscape.
-- **High-quality water & hazards** — rebuilt water, flowing ice rivers, burning lava lakes, and misty green swamps.
-- **Weather** — rain, snow, and high-quality weather effects added.
+- **Total sound overhaul** — hundreds of new sounds fill the game with ambience, including upgraded enemy hit, death, and gore SFX; actions with no sounds before get high-quality audio, every enemy has their own unique new sounds, and every realm gets its own ambient soundscape.
+- **Weather** — subtle rain, snow, and sheltered realm storm effects tuned for level visibility.
 - **Minimal HUD option** — slim per-player strips with painted gold, health, key, potion, runestone, quest and power-up icons instead of the full HUD plates; the same HUD is used in split screen.
 - **Full controller vibration** — rumble for gameplay events, with per-group toggles.
 - **Per-object motion blur**
+- **Built-in performance overlay (F8)** — live GPU and CPU timing per render pass and thread group, frame-time bars, and bottleneck readout.
 - **Achievements** — full achievement system with RecompLauncher achievement support.
 - **Update check** — the title screen shows when a newer release is out and opens its release page.
 - **Hall of Heroes** — tracks your progress.
@@ -58,6 +61,8 @@ Windows x64 (Windows 10 or 11, Direct3D 12 GPU, Microsoft Visual C++ 2015–2022
 Linux x64 & Steam Deck: download the prebuilt `.tar.gz` or `.AppImage` from the [latest release](https://github.com/meathax/gauntletdarkleg/releases/latest) (or install via RecompLauncher / Quiver Launcher), extract it, and run `./GauntletDL` (or the `.AppImage`). **No compiler (`clang`), extra system packages, or SteamOS read-only filesystem unlock is needed.** Includes the software arcade renderer, full HD sound overhaul, 1080p HD cinematics, and Steam Deck `1280 x 800` support (Windows-only features such as D3D12 ray tracing and HD world/HUD texture packs are not yet on Linux).
 
 Full controller support is built in. Saves live in `%LOCALAPPDATA%\GauntletDL\saves`.
+
+Free play is enabled by default. For independent local cameras on Windows, choose **Split Screen** before creating, loading or continuing a profile. Additional players press **Start** to join. **Escape** or an active player's **Start** pauses by default. Use **F1** or press both sticks together to open Options. **F8** shows what uses the GPU and processor, as bars, and **F10** the stock arcade picture.
 
 **Portable mode:** put an empty `portable.txt` next to `GauntletDL.exe`. Saves and settings then live beside the exe. Don't use it under Program Files.
 

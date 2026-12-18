@@ -1,8 +1,6 @@
 #pragma once
 // Dynamic realm weather (`dynamic_weather`, GDL_SCENE_WEATHER = off | standard | high):
-//   * Per-realm gothic weather profiles with automatic indoor suppression (castle dungeons/barracks/armory/treasury and
-//     town catacombs stay dry; open courtyards, rooftops, villages, forests, sieged battlefields, frozen peaks, volcanic
-//     caverns and desert canyons get rich realm-tailored weather!).
+//   * Realm profiles exclude indoor maps. The shelter map handles partial cover on outdoor maps.
 //   * Feeds:
 //       1) Surface weathering & water shaders (raindrop ripples in puddles/water, glistening downward wall water rivulets,
 //          storm wetness boost, blowing snow/sand drift accent).
@@ -36,6 +34,7 @@ struct Profile {
     float lightning = 0.0f;      // 0..1 storm lightning probability / peak strength
     float snow_drift = 0.0f;     // 0..1 surface frost/snow highlight boost
     float sand_veil = 0.0f;      // 0..1 low desert sand sheet strength
+    float gust = 0.0f;           // travelling wind swell at the playfield
 };
 
 inline int parse_level(int explicit_level, const char* env) {
@@ -46,18 +45,17 @@ inline int parse_level(int explicit_level, const char* env) {
     return 0;
 }
 
-// Authoritative indoor/sheltered level check (matches scene_relight.h & tools/audio/ambience/levels.py).
-// Ensures neither visual weather nor weather audio ever plays inside enclosed dungeons, halls, tombs, caves, or mines.
+// Low byte of the level ID, including A6 at index 1. Weather audio follows the same profiles.
 inline bool is_indoor(int realm, int level_idx) {
     switch (realm) {
     case 1: return level_idx >= 1 && level_idx <= 4; // Castle A6 dungeon, A2 barracks, A3 armory, A4 treasury
-    case 2: return level_idx == 2;                   // Mountain B3 subterranean caverns
-    case 3: return level_idx == 3;                   // Desert C4 sunken tomb
+    case 2: return level_idx >= 2 && level_idx <= 4; // Mountain B3 through B5, including the volcanic cavern
+    case 3: return level_idx == 1 || level_idx >= 3; // Temple of the Magi, tombs and Genie's Sanctum
     case 4: return level_idx == 3;                   // Forest D4 hollow trunk interior
     case 5: return true;                             // Temple E1/E2 crypt & cathedral interior
-    case 7: return level_idx == 3;                   // Town G4 plague catacombs / sewers
+    case 7: return level_idx >= 3;                   // Mausoleum and Lich's Crypt
     case 8: return level_idx == 2;                   // Battlefield H3 dark citadel / war hall
-    case 9: return level_idx == 2 || level_idx == 3; // Ice I3 crystal mine & I4 frozen waterfall cave
+    case 9: return level_idx >= 2;                   // Crystal mine, fissure and Yeti's Cavern
     default: return false;
     }
 }
@@ -78,17 +76,17 @@ inline Profile profile_for(int realm, int level_idx, int weather_level) {
             p.lightning = (roof ? 1.0f : 0.55f) * q;
         }
         break;
-    case 2: // Mountain: Valley/Cliffs (0..1) snowy alpine gusts; Lava caverns (3..5) ember/ash squalls
-        if (level_idx >= 3) {
+    case 2: // Snow in the valley and cliffs, ember squalls at the open summit
+        if (level_idx == 5) {
             p.kind = kEmbers;
-            p.intensity = (level_idx >= 4 ? 0.95f : 0.65f) * q;
+            p.intensity = 0.95f * q;
         } else if (level_idx <= 1) {
             p.kind = kBlizzard;
             p.intensity = 0.62f * q;
             p.snow_drift = 0.45f * q;
         }
         break;
-    case 3: // Desert: outdoor canyons/ruins (0..2, 4) get blowing golden sand sheets; sunken tomb (3) suppressed above
+    case 3: // Desert ruins and open pyramid scaffolds
         p.kind = kSandstorm;
         p.intensity = 0.82f * q;
         p.sand_veil = 0.80f * q;
@@ -105,13 +103,13 @@ inline Profile profile_for(int realm, int level_idx, int weather_level) {
         p.kind = kEmbers;
         p.intensity = 1.0f * q;
         break;
-    case 7: // Town / Forsaken Province: gothic horror rainstorm; catacombs/sewers (3) suppressed above
+    case 7: // The heaviest storm breaks over the Haunted Cemetery
         p.kind = kRain;
-        p.intensity = (level_idx == 4 ? 1.0f : 0.90f) * q;
+        p.intensity = (level_idx == 2 ? 1.0f : 0.90f) * q;
         p.rain_ripples = 1.0f * q;
         p.wall_rivulets = 0.92f * q;
         p.wetness_boost = 0.38f * q;
-        p.lightning = (level_idx == 4 ? 1.0f : 0.80f) * q;
+        p.lightning = (level_idx == 2 ? 1.0f : 0.80f) * q;
         break;
     case 8: // Battlefield: grim night siege rain + war-storm lightning; war hall (2) suppressed above
         p.kind = kRain;
@@ -121,15 +119,30 @@ inline Profile profile_for(int realm, int level_idx, int weather_level) {
         p.wetness_boost = 0.34f * q;
         p.lightning = (level_idx == 3 ? 1.0f : 0.75f) * q;
         break;
-    case 9: // Ice: outdoor frozen docks/camp & Yeti peak get alpine blizzard; mine (2) & waterfall cave (3) suppressed above
+    case 9: // Ice: outdoor frozen docks and camp
         p.kind = kBlizzard;
-        p.intensity = (level_idx == 4 ? 1.0f : 0.85f) * q;
+        p.intensity = 0.85f * q;
         p.snow_drift = 0.90f * q;
         break;
     default:
         break;
     }
     return p;
+}
+
+// Game time keeps the fronts still during a pause. A slow change in cloud
+// cover carries several quicker wind gusts. Stone stays wet through a lull.
+inline void advance_front(Profile& p, int realm, int level, float time, float gust) {
+    if (p.kind == kDry) return;
+    const float phase = 2.17f * realm + 0.83f * level;
+    const float front = 0.5f + 0.32f * std::sin(0.127f * time + phase)
+                             + 0.18f * std::sin(0.273f * time - phase);
+    p.gust = std::clamp(gust, 0.0f, 1.0f);
+    const float drive = 0.66f + 0.34f * front + 0.25f * p.gust;
+    p.intensity = std::min(1.0f, p.intensity * drive);
+    p.rain_ripples = std::min(1.0f, p.rain_ripples * drive);
+    p.sand_veil = std::min(1.0f, p.sand_veil * drive);
+    p.wall_rivulets *= 0.78f + 0.22f * front;
 }
 
 // Live visual weather state published by scene_renderer each frame so sound_engine only plays weather audio
@@ -192,20 +205,24 @@ inline bool read_live(Kind& out_kind, float& out_intensity, float& out_lightning
     return true;
 }
 
-// Deterministic periodic distant gothic lightning flash [0..1] (double-flicker envelope every ~14s)
+// One cloud discharge per cycle. The sky uses the same cycle to place the fork.
+inline constexpr float kLightningPeriod = 14.5f;
 inline float lightning_pulse(float time_s, float strength) {
     if (strength <= 0.01f) return 0.0f;
-    const float period = 14.5f;
-    const float cycle = std::floor(time_s / period);
-    const float ph = time_s - cycle * period;
+    const float cycle = std::floor(time_s / kLightningPeriod);
+    const float ph = time_s - cycle * kLightningPeriod;
     // Slight deterministic offset per cycle so lightning never feels metronomic
     const float jitter = std::fmod(std::sin(cycle * 12.9898f + 4.1414f) * 43758.5453f, 1.0f);
     const float onset = 3.0f + std::fabs(jitter) * 6.0f;
     const float dt = ph - onset;
-    if (dt < 0.0f || dt > 0.65f) return 0.0f;
-    const float f1 = std::exp(-std::pow((dt - 0.05f) / 0.045f, 2.0f));
-    const float f2 = 0.78f * std::exp(-std::pow((dt - 0.22f) / 0.085f, 2.0f));
-    return std::clamp((f1 + f2) * strength, 0.0f, 1.0f);
+    if (dt < 0.0f || dt > 1.25f) return 0.0f;
+    // A dim leader, one bright stroke, then a much longer, diffuse afterglow.
+    const float leader = (dt - 0.085f) / 0.047f;
+    const float stroke = dt - (0.20f + 0.09f * std::fabs(jitter));
+    const float rise = std::min(stroke, 0.0f) / 0.040f;
+    const float decay = std::max(stroke, 0.0f);
+    const float glow = 0.76f * std::exp(-decay * 15.0f) + 0.24f * std::exp(-decay * 4.5f);
+    return strength * std::min(1.0f, 0.21f * std::exp(-leader * leader) + std::exp(-rise * rise) * glow);
 }
 
 } // namespace gdl::scene_render::weather

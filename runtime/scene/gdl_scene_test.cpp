@@ -423,6 +423,7 @@ int main(int argc, char** argv) {
                 meshes, verts, tris, failed, geo_cold_us, geo_warm_us);
 
     FILE* rep = std::fopen((out_dir + "/report.json").c_str(), "wb");
+    if (!rep) { std::fprintf(stderr, "cannot write %s/report.json\n", out_dir.c_str()); return 1; }
     std::fprintf(rep, "{\n\"objects\":%zu,\"triangles\":%zu,\"vertices\":%zu,\"geometry_cold_us\":%.2f,\"geometry_cached_us\":%.2f", fa.objects.size(), tris, verts, geo_cold_us, geo_warm_us);
 
     // identity test: the same RAM captured twice and interpolated at 0.5 must reproduce the frame

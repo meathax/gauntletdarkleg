@@ -349,18 +349,13 @@ private:
             char name[128];
             std::snprintf(name, sizeof name, "/exposure_%s_%d_%016llx.cso", entry, variant, static_cast<unsigned long long>(h));
             cache = cache_ + name;
-            if (FILE* f = gdl::shader_cache_fopen(cache, "rb")) {
-                std::fseek(f, 0, SEEK_END);
-                const long n = std::ftell(f);
-                std::fseek(f, 0, SEEK_SET);
-                ID3DBlob* blob = nullptr;
-                if (n > 0 && SUCCEEDED(D3DCreateBlob(static_cast<SIZE_T>(n), &blob)) &&
-                    std::fread(blob->GetBufferPointer(), 1, static_cast<size_t>(n), f) == static_cast<size_t>(n)) {
-                    std::fclose(f);
-                    return blob;
-                }
-                if (blob) blob->Release();
-                std::fclose(f);
+            // a damaged or foreign file (wrong size, not DXBC, bad checksum) falls through to the compile, which rewrites it
+            std::string bytes;
+            ID3DBlob* blob = nullptr;
+            if (gdl::shader_cache_read(cache, bytes) && gdl::shader_cache_valid_dxbc(bytes) &&
+                SUCCEEDED(D3DCreateBlob(bytes.size(), &blob))) {
+                std::memcpy(blob->GetBufferPointer(), bytes.data(), bytes.size());
+                return blob;
             }
         }
         ID3DBlob *code = nullptr, *error = nullptr;

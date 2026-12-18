@@ -9,6 +9,7 @@
 // Exit to Menu, at a board reset, before the saves are wiped and before a synchronous write, so no save is lost or
 // written out of order. Results (done, failed, superseded) are picked up on the simulation thread with take_results().
 #pragma once
+#include "perf_hub.h"
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
@@ -63,6 +64,7 @@ public:
 private:
     struct Job {std::string key;uint64_t ticket;std::function<void()> work;};
     void run(){
+        gdl::perf::name_thread("save_writer");
         std::unique_lock lock(mutex_);
         for(;;){
             wake_.wait(lock,[&]{return stop_||!queue_.empty();});

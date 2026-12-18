@@ -118,25 +118,27 @@ float4 VSExposure(uint id : SV_VertexID) : SV_Position {
 #define XP_GRID_H 40
 #define XP_STOPS 12.0
 groupshared uint g_hist[XP_BINS];
-[numthreads(XP_GRID_W, 1, 1)]
-void CSExposureMeter(uint tid : SV_GroupIndex) {
-    g_hist[tid] = 0;
+[numthreads(32, 20, 1)]
+void CSExposureMeter(uint3 gtid : SV_GroupThreadID, uint tid : SV_GroupIndex) {
+    if (tid < XP_BINS) g_hist[tid] = 0;
     GroupMemoryBarrierWithGroupSync();
     const float2 origin = xp_window.xy, span = xp_window.zw - xp_window.xy;
-    for (uint row = 0; row < XP_GRID_H; ++row) {
-        const float2 cell = float2(tid, row);
-        float y = 0.0;
-        for (uint k = 0; k < 4; ++k) {
-            const float2 o = float2((k & 1) ? 0.75 : 0.25, (k & 2) ? 0.75 : 0.25);
-            const float2 p = origin + (cell + o) / float2(XP_GRID_W, XP_GRID_H) * span;
-            y += dot(xp_light(xp_colour.SampleLevel(xp_linear, p * xp_size.zw, 0).rgb), float3(0.2126, 0.7152, 0.0722));
+    [unroll] for (uint cy = 0; cy < 2; ++cy) {
+        [unroll] for (uint cx = 0; cx < 2; ++cx) {
+            const float2 cell = float2(gtid.x + cx * 32u, gtid.y + cy * 20u);
+            float y = 0.0;
+            [unroll] for (uint k = 0; k < 4; ++k) {
+                const float2 o = float2((k & 1) ? 0.75 : 0.25, (k & 2) ? 0.75 : 0.25);
+                const float2 p = origin + (cell + o) / float2(XP_GRID_W, XP_GRID_H) * span;
+                y += dot(xp_light(xp_colour.SampleLevel(xp_linear, p * xp_size.zw, 0).rgb), float3(0.2126, 0.7152, 0.0722));
+            }
+            y *= 0.25;
+            const float2 q = (cell + 0.5) / float2(XP_GRID_W, XP_GRID_H) * 2.0 - 1.0;
+            const float weight = max(exp(-1.2 * dot(q, q)), xp_misc.w);
+            const float stops = log2(max(y, 1e-6));
+            const uint bin = stops <= -XP_STOPS ? 0u : (uint)clamp(1.0 + (stops + XP_STOPS) / XP_STOPS * (XP_BINS - 1), 1.0, XP_BINS - 1.0);
+            InterlockedAdd(g_hist[bin], (uint)(weight * 255.0 + 0.5));
         }
-        y *= 0.25;
-        const float2 q = (cell + 0.5) / float2(XP_GRID_W, XP_GRID_H) * 2.0 - 1.0;
-        const float weight = max(exp(-1.2 * dot(q, q)), xp_misc.w);
-        const float stops = log2(max(y, 1e-6));
-        const uint bin = stops <= -XP_STOPS ? 0u : (uint)clamp(1.0 + (stops + XP_STOPS) / XP_STOPS * (XP_BINS - 1), 1.0, XP_BINS - 1.0);
-        InterlockedAdd(g_hist[bin], (uint)(weight * 255.0 + 0.5));
     }
     GroupMemoryBarrierWithGroupSync();
     if (tid != 0) return;

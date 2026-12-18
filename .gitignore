@@ -41,6 +41,8 @@ gdl_settings.ini.as-found-*
 # Optional HD HUD pack (docs/HD_HUD_TEXTURES.md): derived / redrawn HUD art from tools/textures, never committed.
 /hd_hud/
 /hd_movies/
+# Private Blender studies, packed game references and review renders.
+/art-local/
 
 # Repository holds only the build source, README, screenshots and the release package (ready/).
 # Everything below is kept on disk by the maintainer but not tracked.
@@ -70,6 +72,7 @@ gdl_settings.ini.as-found-*
 !/tools/prepare_voodoo_sources.py
 !/tools/gdl_disk.py
 !/tools/build_native.ps1
+!/tools/run_native.ps1
 !/tools/build_clean_head.sh
 !/tools/clean_export.sh
 !/tools/package/
@@ -81,6 +84,7 @@ gdl_settings.ini.as-found-*
 !/tools/textures/
 !/tools/post/
 !/tools/props3d/
+!/tools/hero_studio/
 /docs/screenshots/phase*/
 /docs/screenshots/soak/
 /docs/screenshots/color-grading/

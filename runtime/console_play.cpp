@@ -1,5 +1,7 @@
 // Console-style play: see console_play.h and docs/console_play.md.
 #include "console_play.h"
+#include "code_characters.h"
+#include "passport_index.h"
 #include "recomp.h"
 #include <atomic>
 #include <bit>
@@ -23,8 +25,10 @@ uint8_t gdl_console_hide_notifications=0;
 
 namespace gdl::console {
 namespace {
-std::atomic<unsigned> requested{0};   // any thread -> simulation thread
-std::atomic<bool> busy{false};
+// Low bits are incoming requests. Claim them and publish "in progress" in
+// the same operation so the UI never pauses or quits in between the two.
+constexpr unsigned kRequested=15u,kSaving=16u;
+std::atomic<unsigned> save_state{0};
 std::atomic<uint64_t> completed{0};
 std::atomic<int> refused_player{-1},refused_price{0},refused_gold{0};
 float price_per_health=0.5f;          // simulation thread
@@ -35,9 +39,15 @@ bool returning=false;                 // a commit is running; ra is to be put ba
 uint64_t saved_ra=0;
 uint64_t sext(uint32_t v){return uint64_t(int64_t(int32_t(v)));}
 bool same_pc(uint32_t a,uint32_t b){return (a|0x20000000u)==(b|0x20000000u);} // kseg0 / kseg1
+void claim_requests(){
+    if(save_state.load(std::memory_order_acquire)&kRequested)
+        pending|=save_state.exchange(kSaving,std::memory_order_acq_rel)&kRequested;
+}
 void update_armed(){
     gdl_console_save_armed=uint8_t(pending!=0||returning);
-    busy.store(gdl_console_save_armed!=0||requested.load(std::memory_order_relaxed)!=0,std::memory_order_release);
+    // Finishing this batch must not clear another request made concurrently.
+    if(!gdl_console_save_armed&&(save_state.load(std::memory_order_relaxed)&kSaving))
+        save_state.fetch_and(kRequested,std::memory_order_release);
 }
 }
 
@@ -57,11 +67,23 @@ void Ram::put16(uint32_t a,uint16_t v) const {const size_t o=a&0x1FFFFFFFu;if(da
 float Ram::f32(uint32_t a) const {const uint32_t v=u32(a);float f;std::memcpy(&f,&v,4);return f;}
 
 bool has_passport(const Ram &ram,int player) {
+    if(player<0||player>=4)return false;
     const uint32_t rec=record(player);
     if(!(ram.u32(kMainOptions)&0x01000000u)||(ram.u32(kGameState)&0x8000u))return false;
     bool none=true;
     for(uint32_t i=0;i<3;++i)if(ram.u8(rec+kCode+i)!=ram.u8(kStrNone+i))none=false;
-    return !none&&ram.u32(rec+kBarred)==0;
+    if(none)return false;
+    const uint32_t model=ram.u32(rec+kBarred);
+    if(!model)return true;
+    // The PC select screen sets the arcade secret-model pointer for a cosmetic
+    // choice too. Only allow a real, indexed passport with a different key.
+    namespace C=code_characters;
+    const auto offset=model-(C::kPassportModels+0x10u);
+    if(offset>=C::kCount*C::kModelStride||offset%C::kModelStride||
+       ram.u32(model-12)!=ram.u32(rec+8)||!passport::entry_for(ram,player))return false;
+    for(unsigned i=0;i<3;++i)
+        if(ram.u8(model-8+i)!=ram.u8(rec+kInitials+i)||ram.u8(model-4+i)!=ram.u8(rec+kCode+i))return true;
+    return false;
 }
 bool can_save(const Ram &ram,int player) {
     if(player<0||player>3||!((ram.u32(kInGame)>>player)&1u))return false;
@@ -83,12 +105,9 @@ int health_price(const Ram &ram,float gold_per_health) {
 bool free_play(const Ram &ram){return ram.u8(kCoinReady)!=0&&(ram.u32(kPricing)&1u);}
 
 void request_save(unsigned players) {
-    players&=15u;
-    if(!players)return;
-    requested.fetch_or(players,std::memory_order_acq_rel);
-    busy.store(true,std::memory_order_release);
+    if(players&kRequested)save_state.fetch_or(players&kRequested,std::memory_order_release);
 }
-bool save_busy(){return busy.load(std::memory_order_acquire);}
+bool save_busy(){return save_state.load(std::memory_order_acquire)!=0;}
 uint64_t saves_completed(){return completed.load(std::memory_order_acquire);}
 void set_gold_health(bool on,float gold_per_health) {
     gdl_console_gold_health=uint8_t(on&&gold_per_health>0.0f);
@@ -103,19 +122,20 @@ Refusal take_refusal() {
 }
 
 PartyState party_state() {
-    if(const unsigned more=requested.exchange(0,std::memory_order_acq_rel))pending|=more;
+    claim_requests();
+    update_armed();
     PartyState s;s.pending=uint8_t(pending&0xFu);s.returning=uint8_t(returning);s.saved_ra=saved_ra;
     for(unsigned p=0;p<4;++p)if(half_health[p])s.half_health|=uint8_t(1u<<p);
     return s;
 }
 void set_party_state(const PartyState &s) {
-    requested.store(0,std::memory_order_release);
     pending=s.pending&0xFu;returning=s.returning!=0;saved_ra=s.saved_ra;
+    save_state.store(pending||returning?kSaving:0u,std::memory_order_release);
     for(unsigned p=0;p<4;++p)half_health[p]=((s.half_health>>p)&1u)!=0;
     update_armed();
 }
 void hold(const Ram &ram,bool hold_free_play,bool hold_continue,bool hide_notifications) {
-    if(const unsigned more=requested.exchange(0,std::memory_order_acq_rel))pending|=more;
+    claim_requests();
     // Nobody left who could be committed (out of a level, no passport): the request is done.
     if(pending&&!returning)pending&=savable_players(ram);
     update_armed();

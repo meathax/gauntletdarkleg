@@ -558,7 +558,7 @@ void relight_final(inout float3 c, float a, VsOut i, float3 base, float3 n) {
         const float strength = saturate(1.35 * relight_lc[2].w) * clear * saturate(a);
         c = lerp(c, silver, strength * shade);
     }
-    if (relight1.w > 0.0 && rtclass == 2u) {
+    if (relight1.w > 0.0 && rtclass == 2u && !fitted_hero_surface()) {
         // rim: the edge of an actor catches a little light of its own texture colour, so its outline reads on a dark floor
         const float rim = pow(saturate(1.0 - dot(n, v)), 3.0);
         // Cool upper edge against warm floors, keeping the original rim on the feet.

@@ -1,11 +1,15 @@
 #include "pc_menu.h"
+#include "ui/companion_party.h"
+#include "character_choices.h"
 #include "front_end.h"
 #include "ui/layout.h"
 #include "gamepad_bindings.h"
+#include "rally_input.h"
 #include "menu_theme.h"
 #include "settings_transaction.h"
 #include "ui.h"
 #include "ui/graphics_options.h"
+#include "ui/steam_presets.h"
 #include "ui/option_previews.h"
 #include "ui/performance_estimate.h"
 #include "quality_detect.h"
@@ -17,6 +21,7 @@
 #include <array>
 #include <atomic>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -28,6 +33,7 @@
 #include <optional>
 #include <sstream>
 #include <stdexcept>
+#include <thread>
 #include <unordered_map>
 #include <utility>
 
@@ -61,46 +67,11 @@ constexpr int map_legacy_page(unsigned page){
     return page<page_count?table[page]:TGeneral;
 }
 
-// ---- The Enhancements tab's quality preset: Off, Low, Medium, High, Ultra (path tracing).
-// Ultra = every enhancement at its maximum, path tracing included (the only tier with it, the most taxing option).
-// High = every other enhancement at its maximum with path tracing off and a lighter ray-tracing set.
-// Every tier above Off draws the HD world and HUD textures with the HUD at output resolution.
-constexpr int enhancement_levels=5;
-void apply_enhancement_level(gdl::PcSettings &s,int level){
-    using P=gdl::EnhancementPreset;
-    if(level<0||level>=enhancement_levels)return;
-    gdl::apply_enhancement_preset(s,level==0?P::Off:level==1?P::Low:level==2?P::High:P::PathTraced);
-    s.rt_shadow_lights="4";   // only High / Ultra raise it (below); every other level puts it back
-    if(level>=1){s.hd_world_textures=s.hd_hud_textures="enhanced";if(s.hud_style=="original_pixels")s.hud_style="high_res";}
-    if(level<3)return;
-    // Maximum quality: the strongest choice of every enhancement. Motion blur is a taste filter, not quality; the
-    // special-attack flash / distortion switches and reduced motion are comfort switches whose last choice is the
-    // weaker one (flash off, distortion off, reduced motion on). No tier touches those four; every other table option is
-    // set by visit_enhancement_preset() at every tier (tests/pc_menu_layout_tests.cpp checks the coverage).
-    for(const auto &option:gdl::graphics_options()) {
-        static constexpr const char *kept[]={"motion_blur","special_fx_flash","special_fx_distortion","reduced_motion"};
-        if(std::none_of(std::begin(kept),std::end(kept),[&](const char *k){return std::strcmp(option.key,k)==0;}))
-            s.*option.member=option.choices.back().value;
-    }
-    s.rt_world_geometry="full";s.rt_shadow_lights="16";s.anisotropy=16;
-    s.hero_light="soft";   // strong costs twice soft for about +1 of 255 (docs/NEXTGEN_OPTIONS_lightfix.md)
-    s.material_remaster=true;s.pbr_texture_detail="derived";s.material_maps="high";s.transparent_surfaces="enhanced";
-    s.realm_atmosphere=s.ground_mist=s.battle_marks=s.projectile_feedback="on";
-    if(level==4)return;
-    // High: no path tracing and a more conservative ray-tracing set (still above Medium's high lighting / medium GI).
-    s.path_tracing="off";
-    s.ray_traced_lighting="high";s.ray_traced_gi="high";s.rt_reflections="standard";s.volumetric_lighting="medium";
-    s.bounce_quality="high";s.bounce_depth="2";s.translucent_shadows="low";
-    s.rt_world_geometry="nearby";s.rt_shadow_lights="8";
-}
-int matching_enhancement_level(const gdl::PcSettings &s,bool rt_blocked=false){
-    for(int level=0;level<enhancement_levels;++level){
-        gdl::PcSettings probe=s;apply_enhancement_level(probe,level);
-        if(rt_blocked)gdl::graphics_disable_ray_tracing(probe);
-        if(probe==s)return level;
-    }
-    return -1;
-}
+// ---- The Enhancements tab's quality preset: Off, Low, Medium, High, Ultra (path tracing). The tiers live in
+// runtime/ui/graphics_options.h (apply_menu_enhancement_level), shared with the quality probe and the hardware defaults.
+constexpr int enhancement_levels=gdl::kEnhancementLevels;
+void apply_enhancement_level(gdl::PcSettings &s,int level){gdl::apply_menu_enhancement_level(s,level);}
+int matching_enhancement_level(const gdl::PcSettings &s,bool rt_blocked=false){return gdl::matching_menu_enhancement_level(s,rt_blocked);}
 // ---- Options extras (agent options_extras, 2026-11-26): which options each tab shows, for Revert tab and Restore
 // defaults for this tab (pc_menu_copy_tab). Every keyed row of a tab is covered (tests/pc_menu_layout_tests.cpp checks it),
 // with the companions that row's control sets.
@@ -113,7 +84,7 @@ bool copy_tab_fields(gdl::PcSettings &to,const gdl::PcSettings &from,int tab){
         to.render_cap=from.render_cap;to.gamma=from.gamma;to.hdr=from.hdr;to.hdr_peak=from.hdr_peak;to.hdr_paper_white=from.hdr_paper_white;
         to.ui_scale=from.ui_scale;to.show_performance=from.show_performance;to.pause_unfocused=from.pause_unfocused;to.skip_boot=from.skip_boot;to.fast_loading=from.fast_loading;to.update_check=from.update_check;
         to.console_saves=from.console_saves;to.free_play=from.free_play;to.health_gold_cost=from.health_gold_cost;
-        to.continue_countdown=from.continue_countdown;to.ingame_notifications=from.ingame_notifications;to.boss_pace=from.boss_pace;to.game_rate=from.game_rate;to.health_hint=from.health_hint;to.splitscreen_2p_layout=from.splitscreen_2p_layout;to.splitscreen_hud_size=from.splitscreen_hud_size;
+        to.continue_countdown=from.continue_countdown;to.ingame_notifications=from.ingame_notifications;to.boss_pace=from.boss_pace;to.companion_p1=from.companion_p1;to.companion_p2=from.companion_p2;to.companion_p3=from.companion_p3;to.companion_p4=from.companion_p4;to.health_hint=from.health_hint;to.splitscreen_2p_layout=from.splitscreen_2p_layout;to.splitscreen_hud_size=from.splitscreen_hud_size;
         to.colour_assist=from.colour_assist;to.hud_opacity=from.hud_opacity;to.menu_high_contrast=from.menu_high_contrast;
         return true;
     case 1: // Enhancements: the preset's options, upscaling and frame rate, HUD style, CRT look
@@ -219,7 +190,7 @@ void copy_preview_fields(gdl::PcSettings &to,const gdl::PcSettings &from){
 
 #define GDL_MENU_FIELDS(X) \
     X("smooth_analog",smooth_analog) X("cheat_unlock_characters",cheat_unlock_characters) \
-    X("console_saves",console_saves) X("free_play",free_play) X("health_gold_cost",health_gold_cost) X("continue_countdown",continue_countdown) X("ingame_notifications",ingame_notifications) X("code_characters",code_characters) X("boss_pace",boss_pace) X("game_rate",game_rate) X("health_hint",health_hint) X("splitscreen_2p_layout",splitscreen_2p_layout) X("splitscreen_hud_size",splitscreen_hud_size) \
+    X("console_saves",console_saves) X("free_play",free_play) X("health_gold_cost",health_gold_cost) X("continue_countdown",continue_countdown) X("ingame_notifications",ingame_notifications) X("code_characters",code_characters) X("boss_pace",boss_pace) X("companion_p1",companion_p1) X("companion_p2",companion_p2) X("companion_p3",companion_p3) X("companion_p4",companion_p4) X("health_hint",health_hint) X("splitscreen_2p_layout",splitscreen_2p_layout) X("splitscreen_hud_size",splitscreen_hud_size) \
     X("window_mode",window_mode) X("fullscreen_refresh",fullscreen_refresh) \
     X("ui_scale",ui_scale) X("show_performance",show_performance) X("pause_unfocused",pause_unfocused) X("skip_boot",skip_boot) X("fast_loading",fast_loading) X("update_check",update_check) X("volume",volume) \
     X("audio_boost_db",audio_boost_db) X("audio_music_volume",audio_music_volume) X("menu_music_volume",menu_music_volume) X("audio_ambience_volume",audio_ambience_volume) X("widescreen",widescreen) X("wide_gameplay",wide_gameplay) X("ambient_light",ambient_light) \
@@ -242,8 +213,9 @@ void copy_preview_fields(gdl::PcSettings &to,const gdl::PcSettings &from){
     X("material_model",material_model) X("environment_lighting",environment_lighting) X("sky_quality",sky_quality) \
     X("lighting_mood",lighting_mood) X("auto_exposure",auto_exposure) X("rt_specular",rt_specular) \
     X("baked_light_sources",baked_light_sources) X("hero_light",hero_light) X("living_flames",living_flames) \
+    X("character_lighting",character_lighting) \
     X("surface_weathering",surface_weathering) X("living_fog",living_fog) X("dynamic_weather",dynamic_weather) X("interactive_surfaces",interactive_surfaces) \
-    X("geometry_detail",geometry_detail) X("character_shading",character_shading) X("pickup_models",pickup_models) X("color_grading",color_grading) X("select_3d_models",select_3d_models) /* select3d */ \
+    X("geometry_detail",geometry_detail) X("character_models",character_models) X("hero_physics",hero_physics) X("character_shading",character_shading) X("pickup_models",pickup_models) X("color_grading",color_grading) X("select_3d_models",select_3d_models) /* select3d */ \
     X("hd_world_textures",hd_world_textures) X("hd_hud_textures",hd_hud_textures) X("hd_movies",hd_movies) X("gore",gore) \
     X("colour_assist",colour_assist) X("hud_opacity",hud_opacity) X("menu_high_contrast",menu_high_contrast)
 #define GDL_MENU_PLAYER_FIELDS(X) \
@@ -257,6 +229,7 @@ std::string shown(int v){return std::to_string(v);}
 std::string shown(float v){char text[32];std::snprintf(text,sizeof(text),"%.3g",double(v));return text;}
 
 std::string row_value(const gdl::PcSettings &s,const std::string &key,int player){
+    if(key=="widescreen")return s.widescreen?"widescreen":"4:3";
     if(key=="frame_generation")return s.frame_generation!="off"?s.frame_generation:(s.interpolation?std::string("smooth"):std::string("arcade"));
 #define GDL_VALUE(name,field) if(key==name)return shown(s.field);
     GDL_MENU_FIELDS(GDL_VALUE)
@@ -270,6 +243,7 @@ std::string row_value(const gdl::PcSettings &s,const std::string &key,int player
 
 void row_reset(gdl::PcSettings &s,const std::string &key,int player){
     const gdl::PcSettings d;
+    if(key=="widescreen"){s.widescreen=d.widescreen;s.wide_gameplay=d.wide_gameplay;sync_companions(s,key);return;}
     if(key=="frame_generation"){s.frame_generation=d.frame_generation;s.interpolation=d.interpolation;return;}
 #define GDL_RESET(name,field) if(key==name){s.field=d.field;sync_companions(s,key);return;}
     GDL_MENU_FIELDS(GDL_RESET)
@@ -280,23 +254,6 @@ void row_reset(gdl::PcSettings &s,const std::string &key,int player){
     if(key=="resolution"){s.width=d.width;s.height=d.height;}
 }
 
-const char *row_effect(const std::string &key){
-    static const std::pair<const char*,const char*> effects[]={
-        {"aa_mode","DLSS, FSR and XeSS boost FPS; MSAA and DLAA smooth edges at native resolution. MSAA is not used on levels with water (the upscalers still apply)."},
-        {"interpolation","Renders smooth intermediate 3D frames up to your monitor's refresh rate."},
-        {"frame_generation","Multiplies displayed frame rate; automatically disabled in menus and pause."},
-        {"low_latency","Reduces input latency on NVIDIA GPUs."},
-        {"vsync","Prevents tearing; turn off on G-SYNC / FreeSync monitors for lowest latency."},
-        {"render_cap","Limits presented FPS to save power without changing game logic speed."},
-        {"game_rate","How often the game itself runs in a level: Arcade 30 (recommended), or an experimental real 60."},
-        {"anisotropy","GPU anisotropic filtering costs virtually nothing on modern graphics cards."},
-        {"hdr","Requires an HDR monitor with Windows HDR enabled."},
-        {"window_mode","Borderless switches apps instantly; Exclusive fullscreen can lower latency."},
-    };
-    for(const auto &effect:effects)if(key==effect.first)return effect.second;
-    return "";
-}
-
 void log_row(const char *key,const char *label,bool usable){
     static const char *path=std::getenv("GDL_MENU_ROWS_LOG");
     if(!path||!*path)return;
@@ -305,6 +262,11 @@ void log_row(const char *key,const char *label,bool usable){
     const std::string id=std::string(key?key:"-")+"\t"+label+"\t"+tab+(host_info().gpu_pipeline?"":"\treduced");   // the reduced menu is logged apart
     static std::unordered_map<std::string,int> frame_of;
     const int frame=ImGui::GetCurrentContext()?ImGui::GetFrameCount():0;
+    // A fresh ImGui context starts the frame counter over. A row visible
+    // only on the takeover frame can have the same number in two contexts.
+    static int previous_frame=0;
+    if(frame<previous_frame)frame_of.clear();
+    previous_frame=frame;
     auto &last=frame_of[id];
     if(last==frame&&frame!=0)if(FILE *f=std::fopen(path,"ab")){std::fprintf(f,"!duplicate\t%s\t0\t%s\n",label,tab);std::fclose(f);}
     last=frame;
@@ -345,13 +307,25 @@ struct Rows {
     int player=0;
     std::vector<std::string> keys;
     RowInfo focus,hover;
+    const char* companion_hint=nullptr;
+    bool roster=false;
     bool have_focus=false,have_hover=false;
     float focus_top=0,focus_bottom=-1;
     float next_top=0,next_bottom=-1;
     ImGuiID focus_window=0,next_window=0;
-    bool focus_first=false;
+    ImGuiID last_nav_id=0,seen_nav_id=0;
+    bool focus_first=false,saw_first_row=false,nav_moved_y=false,scroll_override=false;
 };
 Rows &rows(){static Rows value;return value;}
+// Rows with multiple actions can claim initial focus on the first one.
+void focus_first_control(){
+    if(rows().focus_first&&GImGui->LastItemData.ID){
+        auto *window=ImGui::GetCurrentWindow();
+        ImGui::SetFocusID(GImGui->LastItemData.ID,window);
+        if(rows().roster&&!window->ClipRect.Contains(GImGui->LastItemData.Rect))ImGui::SetScrollHereY(0.5f);
+        GImGui->NavCursorVisible=true;rows().focus_first=false;
+    }
+}
 
 const char *current_tab_name(){return tab_names[std::clamp(g_tab,0,int(tab_count)-1)];}
 void nav_log(char kind,const std::string &label){
@@ -416,12 +390,14 @@ void row(const char *label,const char *description,Control control,const char *k
     if(r.focus_bottom>r.focus_top&&r.focus_window==window->ID&&std::fabs(r.focus_top-top)<0.5f)
         gdl::ui_layout::focus_bar(window->DrawList,ImRect(ImVec2(screen_top.x-ui::px(10),screen_top.y),ImVec2(screen_top.x+width+ui::px(4),screen_top.y+(r.focus_bottom-r.focus_top))),ui::scale());
     const float gutter=ui::px(14),pad=ui::px(3);
-    const float label_w=std::floor(width*0.46f)-gutter,control_x=std::floor(width*0.48f),control_w=width-control_x;
+    const float control_x=std::floor(width*(r.roster?0.34f:0.48f)),control_w=width-control_x;
+    const float label_w=std::floor(width*(r.roster?0.32f:0.46f))-gutter;
     ImGui::SetCursorScreenPos(ImVec2(screen_top.x+control_x,screen_top.y+pad));
     ImGui::BeginGroup();
     control(control_w/ui::scale());
     const bool operable=usable&&!(GImGui->LastItemData.ItemFlags&ImGuiItemFlags_Disabled);
-    if(r.focus_first&&operable&&GImGui->LastItemData.ID){ImGui::SetFocusID(GImGui->LastItemData.ID,window);GImGui->NavCursorVisible=true;r.focus_first=false;}
+    const bool is_first_row=operable&&!r.saw_first_row;
+    if(operable){r.saw_first_row=true;focus_first_control();}
     ImGui::EndGroup();
     if(operable)nav_log('D',label);
     const bool control_focused=ImGui::IsItemFocused()||ImGui::IsItemActive();
@@ -471,7 +447,6 @@ void row(const char *label,const char *description,Control control,const char *k
     const float bottom_screen=std::max(control_rect.Max.y,screen_top.y+pad+ui::px(22))+pad;
     ImGui::SetCursorScreenPos(ImVec2(screen_top.x,bottom_screen));
     ImGui::Dummy(ImVec2(width,0));
-    hide.end(screen_top.y,bottom_screen,std::string("row:")+label);
     const float bottom=top+(bottom_screen-screen_top.y);
     ImGuiContext &g=*GImGui;
     bool here=control_focused;
@@ -480,7 +455,27 @@ void row(const char *label,const char *description,Control control,const char *k
         const float mid=(nav.Min.y+nav.Max.y)*0.5f;
         here=mid>=screen_top.y&&mid<screen_top.y+(bottom-top);
     }
-    if(here){r.focus=info;r.have_focus=true;r.next_top=top;r.next_bottom=bottom;r.next_window=window->ID;if(g.NavCursorVisible)nav_log('V',label);}
+    if(!(here&&g.NavCursorVisible))hide.end(screen_top.y,bottom_screen,std::string("row:")+label);
+    if(here){
+        r.focus=info;r.have_focus=true;r.next_top=top;r.next_bottom=bottom;r.next_window=window->ID;
+        if(g.NavCursorVisible){
+            nav_log('V',label);
+            if(!r.scroll_override&&g.NavId){
+                r.seen_nav_id=g.NavId;
+                if(g.NavId!=r.last_nav_id||r.nav_moved_y){
+                    const float vis_top=window->ClipRect.Min.y,vis_bot=window->ClipRect.Max.y;
+                    const float margin=std::min(ui::px(28),std::max(0.0f,(vis_bot-vis_top-(bottom_screen-screen_top.y))*0.5f));
+                    if(is_first_row){
+                        if(window->Scroll.y>0.0f)ImGui::SetScrollY(0.0f);
+                    }else if(screen_top.y<vis_top+margin){
+                        ImGui::SetScrollY(std::max(0.0f,window->Scroll.y-((vis_top+margin)-screen_top.y)));
+                    }else if(bottom_screen>vis_bot-margin){
+                        ImGui::SetScrollY(std::min(window->ScrollMax.y,window->Scroll.y+(bottom_screen-(vis_bot-margin))));
+                    }
+                }
+            }
+        }
+    }
     if(ImGui::IsWindowHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem)&&ImGui::IsMouseHoveringRect(ImVec2(window->Pos.x,screen_top.y),ImVec2(window->Pos.x+window->Size.x,screen_top.y+(bottom-top)),false)){
         r.hover=info;r.have_hover=true;
     }
@@ -515,19 +510,22 @@ void dimmed(bool dim,Control control){
 }
 
 // Rules every PC in a party shares (main.cpp network_inputs): the rows that set them are shown, greyed, with the reason.
-std::string party_fixed(){return gdl::pc_menu_multiplayer()?"online and LAN parties play by one shared set of rules (free play, health at 0.5 gold, no continue countdown, balanced bosses, arcade 30 FPS), so every PC runs the same game":"";}
+// The Frame rate row's names for gdl::kRenderCaps.
+std::string render_cap_name(unsigned cap){return cap==30?"Original (30 FPS)":cap==0?"Uncapped":std::to_string(cap)+" FPS";}
+std::string party_fixed(){return gdl::pc_menu_multiplayer()?"online and LAN games use shared rules":"";}
 template<class Control>
 void setting_row(const char *key,const char *label,const char *description,Control control,const std::string &blocked={}){
+    // Build limitations are permanent. Keep temporary locks (e.g. party
+    // rules) visible with their reason, so players know how to change them.
+    if(!host_info().gpu_pipeline&&!gdl::pc_menu_platform_block(key).empty())return;
     const auto *info=gdl::setting_info(key);
     const bool stored=info&&info->status==gdl::SettingStatus::Stored;
     if(stored&&!std::getenv("GDL_MENU_SHOW_HIDDEN"))return;
     std::string text=description?description:"";
-    const std::string platform=blocked.empty()?gdl::pc_menu_platform_block(key):std::string();
-    const bool off=!blocked.empty()||!platform.empty();
+    const bool off=!blocked.empty();
     if(stored)text=std::string("Not available yet: ")+info->note+".";
-    else if(!blocked.empty())text=std::string("Not available: ")+blocked+".";
-    else if(!platform.empty())text=std::string("Not available: ")+platform+".";
-    else if(std::strcmp(apply_timing_of(key),"restart")==0)text+=std::string(text.empty()?"":" ")+"Takes effect at the next start of the game.";
+    else if(!blocked.empty())text=std::string("Unavailable - ")+blocked+".";
+
     row(label,text.c_str(),[&](float width){dimmed(stored||off,[&]{control(width);});},key,!stored&&!off);
 }
 
@@ -581,7 +579,24 @@ struct PcMenu::Impl {
     SettingsTransaction transaction;
     bool opened=false,request_focus=false;
     bool coop_only=false;   // open_coop: the Local Co-op page alone (split-screen pause menu)
+    unsigned squad_humans=0;
+    RallyBindings squad_bindings;
+    std::array<uint8_t,4> squad_controls{};
+    bool saved_squad=false;
+    CompanionParty companion_party() const {
+        return {squad_humans|(host.companion_humans?host.companion_humans():0u)};
+    }
     int page=0,player=0;
+    // Disclosure is local to the menu. It never changes a preset or a save.
+    bool lighting_details=false,world_details=false,effect_details=false,vibration_details=false;
+    bool details_row(bool &expanded,const char *label,const char *help){
+        row(label,help,[&](float width){
+            // Stable ID keeps controller focus on the button as its text changes.
+            if(ui::button(expanded?"Show less###details":"Show more###details",ui::Kind::Secondary,width))
+                expanded=!expanded;
+        });
+        return expanded;
+    }
     BindingDialog binding_dialog=BindingDialog::None;
     unsigned binding_player=0,binding_action=0;
     bool binding_gamepad=false,open_binding_popup=false;
@@ -602,10 +617,71 @@ struct PcMenu::Impl {
     }
     std::string feedback,error;
     float previous_volume=1.0f;
-    std::array<ImGuiID,tab_count> page_focus{};
+    // Each tab remembers its section. Returning always starts on a visible control,
+    // even when a preset or a different player changed which rows are available.
+    std::array<int,tab_count> groups{};
+    const std::vector<std::string> &sections()const{
+        static const std::vector<std::string> none, general={"Display","Gameplay","Interface","Co-op","System"},
+            graphics={"Quality","Lighting","World","Effects","Camera & HUD"},
+            audio={"Volume & output","Sound & music"}, controls={"Controller","Bindings","Vibration"};
+        if(coop_only)return none;
+        switch(page){
+        case TGeneral:return general;
+        case TEnhancements:return host_info().gpu_pipeline?graphics:none;
+        case TAudio:return audio;
+        case TControls:return controls;
+        default:return none;
+        }
+    }
+    int current_group()const{return sections().empty()?0:groups[page];}
+    void select_legacy(unsigned id){
+        page=map_legacy_page(id);
+        constexpr int section_ids[page_count]={0,0,0,4,0,0,0,4,4,1,2,1,2,3,4,4,0};
+        groups[page]=section_ids[id];
+        focus_content=true;
+    }
+    void step_section(int direction){
+        const int count=int(sections().size());
+        if(!count)return;
+        groups[page]=(current_group()+direction+count)%count;
+        focus_content=true;
+    }
+    void section_bar(ImRect &area,float s){
+        const auto &names=sections();
+        if(names.empty())return;
+        ImGui::PushID(page);
+        ImGui::SetCursorScreenPos(area.Min);
+        const auto dev=prompt_device();
+        const char *pad_hint=dev==gdl::ui_layout::Device::PlayStation?"L1 / R1":dev==gdl::ui_layout::Device::Nintendo?"L / R":"LB / RB";
+        const char *hint=gdl::ui_layout::gamepad_last()?pad_hint:"[   ]";
+        const float hint_width=ui::text_size(hint,ui::Font::Semibold,ui::size::kDetail).x+ui::px(18);
+        const float width=(area.GetWidth()-hint_width)/s;
+        const float cell=(width-6.0f*(names.size()-1))/names.size();
+        const bool compact=std::any_of(names.begin(),names.end(),[&](const auto &name){
+            return ui::text_size(name.c_str(),ui::Font::Semibold,ui::size::kBody).x>ui::px(cell-42);
+        });
+        if(compact){
+            if(ui::dropdown("##section",names,groups[page],width))focus_content=true;
+            gdl::ui_layout::last_item("body","section picker");
+        }else{
+            for(int i=0;i<int(names.size());++i){
+                if(i)ImGui::SameLine(0,ui::px(6));
+                if(ui::button(names[i].c_str(),i==current_group()?ui::Kind::Primary:ui::Kind::Secondary,cell,true,32)){
+                    groups[page]=i;focus_content=true;
+                }
+                gdl::ui_layout::last_item("body","section:"+names[i]);
+            }
+        }
+        const float bottom=ImGui::GetItemRectMax().y;
+        const float hint_y=(area.Min.y+bottom-ui::text_size(hint,ui::Font::Semibold,ui::size::kDetail).y)*0.5f;
+        gdl::ui_layout::text(ImGui::GetWindowDrawList(),"body","section shortcut",
+            ImVec2(area.Max.x-hint_width+ui::px(10),hint_y),hint,ui::Font::Semibold,ui::size::kDetail,ui::palette().secondary);
+        area.Min.y=std::min(area.Max.y-1,bottom+ui::px(4));
+        ImGui::PopID();
+    }
     ImGuiWindow *content_window=nullptr;
-    bool focus_content=false,nav_in_content=false,busy_last=false;
-    int shown_page=-1,open_frames=0;
+    bool focus_content=false,busy_last=false;
+    int shown_page=-1,shown_group=-1,open_frames=0;
     bool open_on_page=false;
     RowInfo last_focus;bool last_focus_valid=false;
     bool gamepad_last=false;
@@ -723,11 +799,24 @@ struct PcMenu::Impl {
     // touched; otherwise Apply (or its failed restore) leaves the session on one of the full settings, so no preview remains.
     SettingsTransaction::Result apply_and_save(){
         const bool blocked=transaction.requires_revert();
+        // Play continues behind the menu. A controller taken over
+        // since editing started keeps its saved choice, even after Fill.
+        if(!blocked&&opened){
+            // In an online or LAN party nothing edits the companions (a preset or a reset either): they wait for offline play.
+            const bool party_game=gdl::pc_menu_multiplayer();
+            const auto party=companion_party();
+            for(unsigned i=0;i<4;++i)if(party_game||!party.available(i)){
+                const auto field=CompanionParty::slots[i];
+                transaction.draft().*field=transaction.saved().*field;
+            }
+        }
         // options extras: once the player saves anything, the first-start quality detection never runs on its own
-        if(!blocked&&transaction.changed()&&transaction.draft().quality_source=="default")transaction.draft().quality_source="player";
+        if(!blocked&&!squad_humans&&transaction.changed()&&transaction.draft().quality_source=="default")transaction.draft().quality_source="player";
         const PcSettings before=transaction.saved();
         const auto result=transaction.apply_and_save();
         if(blocked)return result;
+        if(squad_humans&&result==SettingsTransaction::Result::Saved)saved_squad=close_after=true;
+        if(squad_humans&&result==SettingsTransaction::Result::Unchanged)close_after=true;
         previewed.reset();highlight.reset();
         if(result==SettingsTransaction::Result::Saved||result==SettingsTransaction::Result::Confirm){
             std::string names;
@@ -812,8 +901,8 @@ struct PcMenu::Impl {
         }
         lines.push_back({"estimate","Estimate for these settings","About "+fixed(ms,1)+" ms per frame at "+std::to_string(w)+" x "+std::to_string(h)+" ("+basis+")",p.secondary});
         const double hz=perf_valid&&perf.refresh_hz>0?perf.refresh_hz:draft.window_mode=="fullscreen"&&draft.fullscreen_refresh?double(draft.fullscreen_refresh):0.0;
-        // Frames the scene draws each second: one per refresh with smooth motion, the arcade's 60 without; the frame cap limits both.
-        double need=draft.interpolation?hz:(hz>0?std::min(hz,60.0):60.0);
+        // Frames the scene draws each second: one per refresh with smooth motion, the arcade's 30 without; the frame rate limits both.
+        double need=gdl::smooth_motion(draft)?hz:30.0;
         if(draft.render_cap)need=need>0?std::min(need,double(draft.render_cap)):double(draft.render_cap);
         if(need>0){
             const double budget=1000.0/need;
@@ -946,136 +1035,144 @@ struct PcMenu::Impl {
     void general_page(){
         auto &s=transaction.draft();
         const auto &info=host_info();
-        profile_rows();          // options extras: profiles at the top of General
-        section("Screen");
-        row("Window mode","Windowed, borderless fullscreen (instant app switching) or exclusive fullscreen (lowest display latency).",[&](float width){
-            const std::vector<std::string> names={"Windowed","Borderless fullscreen","Exclusive fullscreen"};
-            int index=s.window_mode=="borderless"?1:s.window_mode=="fullscreen"?2:0;
-            if(ui::dropdown("##mode",names,index,width))s.window_mode=index==1?"borderless":index==2?"fullscreen":"windowed";
-        },"window_mode");
-        if(s.window_mode!="borderless")row("Resolution","Screen resolution. The 3D scene renders at this size; the upscalers in Enhancements trade it for speed.",[&](float width){
-            std::vector<std::array<int,2>> sizes={{1280,720},{1280,800},{1600,900},{1920,1080},{2560,1080},{2560,1440},{3440,1440},{3840,2160},{1024,768},{1280,960},{1600,1200},{1920,1440}};
-            if(host.display_capabilities){try{const auto &caps=display_caps();for(const auto &m:caps.modes)
-                if(std::none_of(sizes.begin(),sizes.end(),[&](const std::array<int,2> &v){return v[0]==m.width&&v[1]==m.height;}))sizes.push_back({m.width,m.height});}catch(const std::exception&){}}
-            std::vector<std::string> names;int index=-1;
-            for(size_t i=0;i<sizes.size();++i){names.push_back(std::to_string(sizes[i][0])+" x "+std::to_string(sizes[i][1]));if(s.width==sizes[i][0]&&s.height==sizes[i][1])index=int(i);}
-            if(index<0){names.push_back(std::to_string(s.width)+" x "+std::to_string(s.height)+" (custom)");index=int(names.size()-1);}
-            if(ui::dropdown("##resolution",names,index,width)&&index<int(sizes.size())){s.width=sizes[size_t(index)][0];s.height=sizes[size_t(index)][1];}
-        },"resolution");
-        else note("Borderless fullscreen uses your desktop resolution.",ui::palette().tertiary);
-        if(s.window_mode=="fullscreen")row("Refresh rate","Exclusive fullscreen refresh rate. Automatic uses the monitor's preferred rate.",[&](float width){
-            static constexpr unsigned rates[]={0,60,75,90,100,120,144,165,180,200,240,360};
-            std::vector<std::string> names={"Automatic","60 Hz","75 Hz","90 Hz","100 Hz","120 Hz","144 Hz","165 Hz","180 Hz","200 Hz","240 Hz","360 Hz"};
-            int index=-1;for(unsigned i=0;i<12;++i)if(s.fullscreen_refresh==rates[i])index=int(i);
-            if(index<0){names.push_back(std::to_string(s.fullscreen_refresh)+" Hz (custom)");index=int(names.size()-1);}
-            if(ui::dropdown("##refresh",names,index,width)&&index>=0&&index<12)s.fullscreen_refresh=rates[index];
-        },"fullscreen_refresh");
-        setting_row("widescreen","Widescreen","Fills the width of your display with the 3D view; the HUD keeps its arcade layout.",[&](float){
-            if(ui::toggle("##widescreen",s.widescreen)){
-                s.widescreen=!s.widescreen;
-                sync_companions(s,"widescreen");
-                if(s.widescreen)need_scene();
+        if(current_group()==0){
+            section("Display mode");
+            row("Window mode","Borderless uses your desktop. Exclusive fullscreen lets you choose a refresh rate.",[&](float width){
+                const std::vector<std::string> names={"Windowed","Borderless fullscreen","Exclusive fullscreen"};
+                int index=s.window_mode=="borderless"?1:s.window_mode=="fullscreen"?2:0;
+                if(ui::dropdown("##mode",names,index,width))s.window_mode=index==1?"borderless":index==2?"fullscreen":"windowed";
+            },"window_mode");
+            if(s.window_mode!="borderless")row("Resolution","Choose the window size or fullscreen resolution.",[&](float width){
+                std::vector<std::array<int,2>> sizes={{1280,720},{1280,800},{1600,900},{1920,1080},{2560,1080},{2560,1440},{3440,1440},{3840,2160},{1024,768},{1280,960},{1600,1200},{1920,1440}};
+                if(host.display_capabilities){try{const auto &caps=display_caps();for(const auto &m:caps.modes)
+                    if(std::none_of(sizes.begin(),sizes.end(),[&](const std::array<int,2> &v){return v[0]==m.width&&v[1]==m.height;}))sizes.push_back({m.width,m.height});}catch(const std::exception&){}}
+                std::vector<std::string> names;int index=-1;
+                for(size_t i=0;i<sizes.size();++i){names.push_back(std::to_string(sizes[i][0])+" x "+std::to_string(sizes[i][1]));if(s.width==sizes[i][0]&&s.height==sizes[i][1])index=int(i);}
+                if(index<0){names.push_back(std::to_string(s.width)+" x "+std::to_string(s.height)+" (custom)");index=int(names.size()-1);}
+                if(ui::dropdown("##resolution",names,index,width)&&index<int(sizes.size())){s.width=sizes[size_t(index)][0];s.height=sizes[size_t(index)][1];}
+            },"resolution");
+            else note("Borderless fullscreen uses your desktop resolution.",ui::palette().tertiary);
+            if(s.window_mode=="fullscreen")row("Refresh rate","Choose a fullscreen refresh rate. Auto uses your monitor's preferred rate.",[&](float width){
+                static constexpr unsigned rates[]={0,60,75,90,100,120,144,165,180,200,240,360};
+                std::vector<std::string> names={"Automatic","60 Hz","75 Hz","90 Hz","100 Hz","120 Hz","144 Hz","165 Hz","180 Hz","200 Hz","240 Hz","360 Hz"};
+                int index=-1;for(unsigned i=0;i<12;++i)if(s.fullscreen_refresh==rates[i])index=int(i);
+                if(index<0){names.push_back(std::to_string(s.fullscreen_refresh)+" Hz (custom)");index=int(names.size()-1);}
+                if(ui::dropdown("##refresh",names,index,width)&&index>=0&&index<12)s.fullscreen_refresh=rates[index];
+            },"fullscreen_refresh");
+            setting_row("widescreen","Aspect ratio","Widescreen fills your display and widens the play area. 4:3 matches the original arcade screen.",[&](float width){
+                int mode=s.widescreen?0:1;
+                if(ui::dropdown("##widescreen",{"Widescreen","4:3"},mode,width)){
+                    s.widescreen=mode==0;
+                    if(s.widescreen)s.wide_gameplay=true;
+                    sync_companions(s,"widescreen");
+                    if(s.widescreen)need_scene();
+                }
+            });
+            setting_row("ambient_light","Side border glow","Fill the borders of 4:3 scenes and menus with a soft glow.",[&](float){
+                if(ui::toggle("##ambient_light",s.ambient_light))s.ambient_light=!s.ambient_light;
+            });
+            setting_row("vsync","VSync","Match screen updates to your display to prevent tearing.",[&](float){if(ui::toggle("##vsync",s.vsync))s.vsync=!s.vsync;});
+            // The game logic always runs at the arcade's 30; above Original, Motion smoothing adds the frames in between.
+            setting_row("render_cap","Frame rate","Original shows the arcade's own 30 FPS. Higher rates add smooth in-between frames.",[&](float width){
+                const auto names=gdl::pc_menu_frame_rate_names();
+                int index=0;const unsigned shown=gdl::nearest_render_cap(s.render_cap);
+                for(size_t i=0;i<std::size(gdl::kRenderCaps);++i)if(gdl::kRenderCaps[i]==shown)index=int(i);
+                if(ui::dropdown("##cap",names,index,width)){
+                    s.render_cap=gdl::kRenderCaps[size_t(index)];
+                    if(!gdl::original_frame_rate(s)&&s.interpolation)need_scene();
+                }
+                if(!gdl::original_frame_rate(s)&&!s.interpolation&&s.frame_generation=="off"&&info.gpu_pipeline){
+                    ui::gap(5);words("Motion smoothing (Graphics) is off: new pictures still come at the arcade's 30 FPS.",ui::palette().tertiary,ui::size::kDetail);
+                }
+            });
+            section(info.gpu_pipeline?"Brightness & HDR":"Brightness");
+            setting_row("gamma","Brightness","Raise this to see dark corridors. 1.00 matches the arcade.",[&](float width){
+                field(width,[&]{ImGui::SliderFloat("##gamma",&s.gamma,.5f,2.5f,"%.2f",ImGuiSliderFlags_AlwaysClamp);});
+            });
+            if(!info.gpu_pipeline)return;
+            // A saved On remains reachable after changing displays.
+            bool sdr_only=false;
+            if(host.display_capabilities){try{const auto &caps=display_caps();sdr_only=caps.hdr_known&&!caps.hdr;}catch(const std::exception&){}}
+            if(!sdr_only||s.hdr)setting_row("hdr","HDR",sdr_only?"This display is using SDR. You can turn off the saved HDR preference.":"High dynamic range output. Needs an HDR display with Windows HDR on.",[&](float){if(ui::toggle("##hdr",s.hdr))s.hdr=!s.hdr;});
+            if(s.hdr&&!sdr_only){
+                setting_row("hdr_peak","HDR peak brightness","Match your display's peak brightness in nits.",[&](float width){
+                    int nits=int(s.hdr_peak);
+                    field(width,[&]{if(ImGui::SliderInt("##peak",&nits,400,10000,"%d nits",ImGuiSliderFlags_AlwaysClamp))s.hdr_peak=unsigned(std::max(nits,int(s.hdr_paper_white)));});
+                });
+                setting_row("hdr_paper_white","HDR menu & HUD brightness","Brightness of menus, text and the HUD in HDR.",[&](float width){
+                    int nits=int(s.hdr_paper_white);
+                    field(width,[&]{if(ImGui::SliderInt("##paper",&nits,80,500,"%d nits",ImGuiSliderFlags_AlwaysClamp)){s.hdr_paper_white=unsigned(nits);s.hdr_peak=std::max(s.hdr_peak,s.hdr_paper_white);}});
+                });
             }
-        });
-        if(s.widescreen)setting_row("wide_gameplay","Widescreen gameplay","The game plays across your whole screen: enemies and generators wake up, and players can walk, anywhere you can see. Off keeps the arcade's 4:3 rules.",[&](float){
-            if(ui::toggle("##wide_gameplay",s.wide_gameplay))s.wide_gameplay=!s.wide_gameplay;
-        });
-        setting_row("ambient_light","Ambient light","Lights the black borders beside the 4:3 picture with a soft glow of its colours.",[&](float){
-            if(ui::toggle("##ambient_light",s.ambient_light))s.ambient_light=!s.ambient_light;
-        });
-        setting_row("vsync","VSync","Prevents tearing. Turn off on G-SYNC or FreeSync monitors for the lowest latency.",[&](float){if(ui::toggle("##vsync",s.vsync))s.vsync=!s.vsync;});
-        setting_row("game_rate","Game frame rate",!host_info().gpu_pipeline?"How often the game itself moves and draws in a level. Arcade is the original 30 pictures a second at the correct game speed on every PC. 60 FPS is experimental: it runs the game itself at a real 60, which doubles the processor work and can play in slow motion on slower PCs. A level that cannot hold full speed at 60 falls back to Arcade automatically. Local play only.":"How often the game itself moves in a level. Arcade is the original 30 steps a second at the correct game speed on every PC; smooth motion still fills the picture in up to your display's rate, so the frame rate stays uncapped. The two 60 choices are experimental: they run the game itself at a real 60, which doubles the processor work and can play in slow motion on slower PCs. A level that cannot hold full speed at 60 falls back to Arcade automatically. Local play only.",[&](float width){
-            std::vector<const char*> values={"arcade","60","uncapped"};
-            std::vector<std::string> names={"Arcade 30 (recommended)","60 FPS (experimental)","Uncapped 60 (experimental)"};
-            // Uncapped is 60 plus smooth motion, which the scene renderer draws: without it the choice is not offered
-            if(!host_info().gpu_pipeline&&s.game_rate!="uncapped"){values.pop_back();names.pop_back();}
-            choice("##game_rate",values,names,s.game_rate,width);
-        },party_fixed());
-        setting_row("render_cap","Frame rate limit","Caps the displayed frame rate to save power and heat. Game speed never changes.",[&](float width){
-            static constexpr unsigned caps[]={0,30,60,90,120,144,165,240,360};
-            std::vector<std::string> names={"Unlimited","30 FPS","60 FPS","90 FPS","120 FPS","144 FPS","165 FPS","240 FPS","360 FPS"};
-            int index=-1;for(unsigned i=0;i<9;++i)if(s.render_cap==caps[i])index=int(i);
-            if(index<0){names.push_back(std::to_string(s.render_cap)+" FPS (custom)");index=9;}
-            if(ui::dropdown("##cap",names,index,width)&&index<9)s.render_cap=caps[index];
-        });
-        setting_row("gamma","Brightness","1.00 is the original arcade brightness; higher brightens dark corridors.",[&](float width){
-            field(width,[&]{ImGui::SliderFloat("##gamma",&s.gamma,.5f,2.5f,"%.2f",ImGuiSliderFlags_AlwaysClamp);});
-        });
-        // Greyed while the display reports no HDR. A saved On stays reachable so it can be switched off (the presenter
-        // shows SDR meanwhile).
-        std::string hdr_block;
-        if(!s.hdr&&host.display_capabilities){try{if(const auto &caps=display_caps();caps.hdr_known&&!caps.hdr)hdr_block="this display does not report HDR (check the monitor and Windows HDR)";}catch(const std::exception&){}}
-        setting_row("hdr","HDR","High dynamic range output. Needs an HDR display with Windows HDR on.",[&](float){if(ui::toggle("##hdr",s.hdr))s.hdr=!s.hdr;},hdr_block);
-        if(s.hdr){
-            setting_row("hdr_peak","HDR peak brightness","Match your display's peak brightness in nits.",[&](float width){
-                int nits=int(s.hdr_peak);
-                field(width,[&]{if(ImGui::SliderInt("##peak",&nits,400,10000,"%d nits",ImGuiSliderFlags_AlwaysClamp))s.hdr_peak=unsigned(std::max(nits,int(s.hdr_paper_white)));});
-            });
-            setting_row("hdr_paper_white","HDR menu & HUD brightness","Brightness of menus, text and the HUD in HDR.",[&](float width){
-                int nits=int(s.hdr_paper_white);
-                field(width,[&]{if(ImGui::SliderInt("##paper",&nits,80,500,"%d nits",ImGuiSliderFlags_AlwaysClamp)){s.hdr_paper_white=unsigned(nits);s.hdr_peak=std::max(s.hdr_peak,s.hdr_paper_white);}});
-            });
+            return;
         }
-
-        section("Interface");
-        row("Menu text size","Size of this menu and the overlays.",[&](float width){
-            int index=s.ui_scale<0.87f?0:s.ui_scale<1.12f?1:s.ui_scale<1.37f?2:3;
-            if(ui::dropdown("##uiscale",{"Small","Normal","Large","Largest"},index,width))s.ui_scale=0.75f+0.25f*float(index);
-        },"ui_scale");
-        row("Show FPS","Shows the frame rate and game speed in the corner.",[&](float){
-            if(ui::toggle("##perf",s.show_performance))s.show_performance=!s.show_performance;
-        },"show_performance");
-        row("Pause when unfocused","Pauses the game and sound when you switch to another window.",[&](float){
-            if(ui::toggle("##focus_pause",s.pause_unfocused))s.pause_unfocused=!s.pause_unfocused;
-        },"pause_unfocused");
-        row("Skip start-up screens","Goes straight to the title and attract mode instead of the arcade self-tests. Takes effect at the next start of the game.",[&](float){
-            if(ui::toggle("##skip_boot",s.skip_boot))s.skip_boot=!s.skip_boot;
-        },"skip_boot");
-        row("Fast loading","Fast-forwards the loading movie between levels (about 4x shorter). Its music is silenced while it runs fast. Gameplay is unchanged.",[&](float){
-            if(ui::toggle("##fast_loading",s.fast_loading))s.fast_loading=!s.fast_loading;
-        },"fast_loading");
+        if(current_group()==1){
+            section("Health & progress");
+            setting_row("console_saves","Save progress automatically","Save every minute, when you pause and when you quit.",[&](float){
+                if(ui::toggle("##console_saves",s.console_saves))s.console_saves=!s.console_saves;
+            },party_fixed());
+            setting_row("free_play","Free play","Start, join and continue without inserting coins.",[&](float){
+                if(ui::toggle("##free_play",s.free_play))s.free_play=!s.free_play;
+            },party_fixed());
+            if(s.free_play)setting_row("health_gold_cost","Health cost in gold","Set gold per health point. Zero makes health free. Short on gold? Continue at half health.",[&](float width){
+                field(width,[&]{ImGui::SliderFloat("##health_gold",&s.health_gold_cost,0.0f,4.0f,s.health_gold_cost>0.0f?"%.2f gold":"Free",ImGuiSliderFlags_AlwaysClamp);});
+            },party_fixed());
+            if(s.free_play)row("Buy health hint","Show the Buy button below your health when you can afford a top-up.",[&](float width){
+                static const std::vector<const char*> values={"smart","always","off"};
+                static const std::vector<std::string> names={"Smart","Always","Off"};
+                choice("##health_hint",values,names,s.health_hint,width);
+            },"health_hint");
+            setting_row("continue_countdown","Continue countdown","Limit how long a fallen hero has to continue.",[&](float){
+                if(ui::toggle("##continue_countdown",s.continue_countdown))s.continue_countdown=!s.continue_countdown;
+            },party_fixed());
+            setting_row("ingame_notifications","On-screen notifications","Show hints and level-up banners. The narrator still speaks when hidden.",[&](float){
+                if(ui::toggle("##ingame_notifications",s.ingame_notifications))s.ingame_notifications=!s.ingame_notifications;
+            },party_fixed());
+            setting_row("boss_pace","Boss pace","Balanced shortens solo fights most. Fast cuts fights to about a third.",[&](float width){
+                static const std::vector<const char*> values={"arcade","balanced","fast"};
+                static const std::vector<std::string> names={"Arcade (original)","Balanced","Fast"};
+                choice("##boss_pace",values,names,s.boss_pace,width);
+            },party_fixed());
+            section("Pause & loading");
+            row("Pause when unfocused","Pauses the game and sound when you switch to another window.",[&](float){
+                if(ui::toggle("##focus_pause",s.pause_unfocused))s.pause_unfocused=!s.pause_unfocused;
+            },"pause_unfocused");
+            row("Skip start-up screens","Skip arcade self-tests and go straight to the title screen on next launch.",[&](float){
+                if(ui::toggle("##skip_boot",s.skip_boot))s.skip_boot=!s.skip_boot;
+            },"skip_boot");
+            row("Fast loading","Go straight into a level: skips the map wait and the level's intro movie and runs loading at full speed. Off keeps the arcade's timing.",[&](float){
+                if(ui::toggle("##fast_loading",s.fast_loading))s.fast_loading=!s.fast_loading;
+            },"fast_loading");
+            return;
+        }
+        if(current_group()==2){
+            section("Menu & overlays");
+            row("Menu text size","Size of this menu and the overlays.",[&](float width){
+                int index=s.ui_scale<0.87f?0:s.ui_scale<1.12f?1:s.ui_scale<1.37f?2:3;
+                if(ui::dropdown("##uiscale",{"Small","Normal","Large","Largest"},index,width))s.ui_scale=0.75f+0.25f*float(index);
+            },"ui_scale");
+            row("Show FPS","Shows the frame rate and game speed in the corner. F8 in the game shows what uses the GPU and processor.",[&](float){
+                if(ui::toggle("##perf",s.show_performance))s.show_performance=!s.show_performance;
+            },"show_performance");
+            accessibility_rows();    // options extras: under Interface
+            return;
+        }
+        if(current_group()==3){
+            companion_rows();
+            if(info.gpu_pipeline){
+                section("Split screen (beta)");
+                split_screen_rows();
+            }
+            return;
+        }
+        profile_rows();
         row("Check for updates","On the title screen, shows a small note when a newer version is released.",[&](float){
             if(ui::toggle("##update_check",s.update_check))s.update_check=!s.update_check;
         },"update_check");
-        accessibility_rows();    // options extras: under Interface
-
-        section("Play style");
-        setting_row("console_saves","Save progress automatically","Your heroes are saved every minute in a level, when you pause and when you close the game, not only at exits and game over.",[&](float){
-            if(ui::toggle("##console_saves",s.console_saves))s.console_saves=!s.console_saves;
-        },party_fixed());
-        setting_row("free_play","Free play","No coins: start, join and continue whenever you like. Off uses the arcade's coin pricing.",[&](float){
-            if(ui::toggle("##free_play",s.free_play))s.free_play=!s.free_play;
-        },party_fixed());
-        if(s.free_play)setting_row("health_gold_cost","Health cost in gold","Gold per health point when you buy health or continue. A top-up needs the full price. A continue you can pay for brings you back at full health; without the gold it is free at half health. 0 makes health free.",[&](float width){
-            field(width,[&]{ImGui::SliderFloat("##health_gold",&s.health_gold_cost,0.0f,4.0f,s.health_gold_cost>0.0f?"%.2f gold":"Free",ImGuiSliderFlags_AlwaysClamp);});
-        },party_fixed());
-        if(s.free_play)row("Buy health hint","Shows the button that buys health and \"Buy\" just under your HEALTH number, whenever you have the gold for a top-up.",[&](float width){
-            static const std::vector<const char*> values={"smart","always","off"};
-            static const std::vector<std::string> names={"Smart","Always","Off"};
-            choice("##health_hint",values,names,s.health_hint,width);
-        },"health_hint");
-        setting_row("continue_countdown","Continue countdown","When on, a fallen hero's continue offer runs out after a few seconds, as in the arcade.",[&](float){
-            if(ui::toggle("##continue_countdown",s.continue_countdown))s.continue_countdown=!s.continue_countdown;
-        },party_fixed());
-        setting_row("ingame_notifications","On-screen notifications","Shows the arcade's central parchment banners in play: turbo attack callouts, hints, tips and level-ups. Off hides the banners; the narrator still speaks them. Local play only.",[&](float){
-            if(ui::toggle("##ingame_notifications",s.ingame_notifications))s.ingame_notifications=!s.ingame_notifications;
-        },party_fixed());
-        setting_row("boss_pace","Boss pace","How fast bosses go down. Arcade is the original: the same long fight for one hero as for four. Balanced halves a solo fight and shortens group fights; Fast cuts them to about a third. Local play only.",[&](float width){
-            static const std::vector<const char*> values={"arcade","balanced","fast"};
-            static const std::vector<std::string> names={"Arcade (original)","Balanced","Fast"};
-            choice("##boss_pace",values,names,s.boss_pace,width);
-        },party_fixed());
-        section("Split screen (beta)");
-        split_screen_rows();
-        // Heroes are named and saved by the game's own New Game / Load Game screens (docs/save_game.md).
-
         section("Game & System");
         const bool operator_ok=info.game_session&&bool(host.host_action)&&!gdl::pc_menu_multiplayer();   // a party never sees operator switches
         if(operator_ok)row("Arcade operator menu","The original cabinet service menu: difficulty, free play and starting lives.",[&](float width){
             if(ui::button("Open operator menu",ui::Kind::Secondary,width,operator_ok))host_action("operator_menu");
-        });
-        if(host.host_action)row("Achievements","Your 36 achievements: progress, unlock dates and points.",[&](float width){
-            if(ui::button("View achievements",ui::Kind::Secondary,width,bool(host.host_action)))host_action("achievements");
         });
         if(host.host_action)row("Set up game files","Runs the ROM and disk setup again.",[&](float width){
             if(ui::button("Run setup again",ui::Kind::Secondary,width,bool(host.host_action)))host_action("reimport");
@@ -1114,6 +1211,7 @@ struct PcMenu::Impl {
     // ======== 2. Enhancements (Unified Tab + Single Top Preset) ========
     void need_scene(){
         auto &s=transaction.draft();
+        if(!host_info().gpu_pipeline)return;   // no scene renderer in this build: the HD movie / HUD rows must not switch it on
         if(!s.scene_source){s.scene_source=true;set_feedback("Native 3D GPU pipeline enabled for this enhancement");}
     }
     void clear_msaa_if_needed(const char *for_what){
@@ -1152,12 +1250,6 @@ struct PcMenu::Impl {
         const auto status=pc_menu_ray_tracing_status();
         return status.available?std::string():status.reason;
     }
-    std::string option_block(const GraphicsOption &option){
-        const auto &s=transaction.draft();
-        if(std::strcmp(option.key,"ray_traced_gi")==0&&s.path_tracing!="off")
-            return "path tracing is active and handles bounce lighting";
-        return {};
-    }
     void option_row(const char *key){
         const GraphicsOption *option=graphics_option(key);
         if(!option)return;
@@ -1193,7 +1285,7 @@ struct PcMenu::Impl {
                 c.*option->member=values[size_t(i)];sync_companions(c,key);fog_companion(c,key,false);
                 if(std::strcmp(key,"parallax_relief")==0&&values[size_t(i)]!=std::string("off")&&c.material_model=="original"){c.material_model="pbr";sync_companions(c,"material_model");}
             });
-        },option_block(*option));
+        });
     }
 
     // The best native-resolution anti-aliasing this PC can run (High preset); empty when none can.
@@ -1201,11 +1293,49 @@ struct PcMenu::Impl {
         for(const char *mode:{"dlaa","fsr_native","xess_native"})if(technique(mode).available)return mode;
         return {};
     }
+    void preset_row(bool gpu){
+        auto &s=transaction.draft();
+        const bool fsr=gpu&&technique("fsr_quality").available;
+        static const std::vector<std::string> full={"Arcade","Off","Low","Medium","High","Ultra (path tracing)","Steam Machine","Steam Deck"};
+        static const std::vector<std::string> native={"Steam Machine","Steam Deck"};
+        const int first_device=gpu?enhancement_levels+1:0;
+        auto apply=[&](PcSettings &c,int i){
+            if(i>=first_device)apply_steam_preset(c,i==first_device?SteamDevice::Machine:SteamDevice::Deck,gpu,fsr);
+            else if(i==0)apply_arcade_original(c);
+            else apply_enhancement_level(c,i-1);
+        };
+        row("Preset",gpu?
+            "Arcade restores the original picture. Ultra uses path tracing. Steam presets also set display mode and FPS.":
+            "Both Steam presets use borderless at the display's refresh. Steam Deck caps at 60 FPS.",[&](float width){
+            int index=-1;
+            std::string unlisted="Custom";   // a tier variant (GPU-tier default, probe result) is named, not "Custom"
+            if(matches_steam_preset(s,SteamDevice::Machine,gpu,fsr))index=first_device;
+            else if(matches_steam_preset(s,SteamDevice::Deck,gpu,fsr))index=first_device+1;
+            else if(gpu&&matches_arcade_original(s))index=0;
+            else if(gpu){
+                const auto tier=gdl::match_menu_enhancement_tier(s);
+                if(tier.variant==gdl::MenuTierVariant::Exact)index=tier.level<0?-1:tier.level+1;
+                else unlisted=gdl::menu_tier_variant_label(tier);
+            }
+            if(ui::dropdown("##enhancement_preset",gpu?full:native,index,width,unlisted.c_str())){
+                rt_for_fog=false;
+                apply(s,index);
+                if(index>1&&index<first_device){
+                    need_scene();
+                    if(index>=4)if(const auto aa=best_native_aa();!aa.empty()&&(s.aa_mode=="off"||s.aa_mode.compare(0,4,"msaa")==0))s.aa_mode=aa;
+                    if(s.ray_traced_lighting!="off"||s.ray_traced_gi!="off"||s.path_tracing!="off"||s.water_quality!="off")
+                        clear_msaa_if_needed("the selected preset");
+                }
+            }
+            note_highlight("##enhancement_preset","preset",apply);
+        });
+    }
     void enhancements_page(){
         auto &s=transaction.draft();
         if(!host_info().gpu_pipeline){
             // No Direct3D 12 pipeline (Linux, macOS): the rows that work with the arcade renderer, and one line for the rest.
             section("Picture");
+            preset_row(false);
             note("This version draws the game with the original arcade renderer. Ray tracing, materials, effects, upscaling, widescreen and the CRT filter need the Direct3D 12 renderer of the Windows version and are not shown here.",ui::palette().tertiary);
             setting_row("anisotropy","Texture filtering","Keeps floor and wall textures sharp at steep angles. Uses a little more processor time.",[&](float width){
                 static constexpr unsigned levels[]={1,2,4,8,16};
@@ -1216,143 +1346,145 @@ struct PcMenu::Impl {
             option_row("hd_hud_textures");
             return;
         }
-        section("Quality preset");
-        quality_rows();          // options extras: Detect best settings
-        row("Preset","Arcade turns everything off: the original arcade game exactly (its own renderer, 4:3, arcade rate, no picture adjustments). Off turns the enhancements off. High turns every enhancement on with lighter ray tracing and no path tracing. Ultra (path tracing) turns every enhancement on at maximum, path tracing included: the most demanding. Changing any option below shows Custom.",[&](float width){
-            // Arcade (shown first, the lowest tier) = the original arcade game; then the enhancement levels 0..4.
-            static const std::vector<std::string> labels={"Arcade","Off","Low","Medium","High","Ultra (path tracing)"};
-            const int matched=matching_enhancement_level(s);
-            int index=gdl::matches_arcade_original(s)?0:matched<0?-1:matched+1;
-            if(ui::dropdown("##enhancement_preset",labels,index,width,"Custom")){
-                rt_for_fog=false;   // the preset chose the lighting tier: fog off must not switch it off later
-                const int level=index-1;
-                if(level<0)gdl::apply_arcade_original(s);
-                else apply_enhancement_level(s,level);
-                if(level>0){
-                    need_scene();
-                    if(level>=3)if(const auto aa=best_native_aa();!aa.empty()&&(s.aa_mode=="off"||s.aa_mode.compare(0,4,"msaa")==0))s.aa_mode=aa;
-                    if(s.ray_traced_lighting!="off"||s.ray_traced_gi!="off"||s.path_tracing!="off"||s.water_quality!="off")
-                        clear_msaa_if_needed("the selected preset");
+        if(current_group()==0){
+            section("Quality preset");
+            preset_row(true);
+            quality_rows();          // options extras: Detect best settings
+            section("Resolution & Frame Rate");
+            setting_row("aa_mode","Anti-aliasing & upscaling","DLSS, FSR and XeSS boost FPS. DLAA smooths edges. MSAA skips levels with water.",[&](float width){
+                const bool selected=technique_choice("##aamode",
+                    {"off","dlaa","fsr_native","xess_native","dlss_quality","dlss_balanced","dlss_performance","dlss_ultra_performance",
+                     "fsr_quality","fsr_balanced","fsr_performance","fsr_ultra_performance",
+                     "xess_ultra_quality","xess_quality","xess_balanced","xess_performance","msaa2","msaa4","msaa8"},
+                    {"Off","NVIDIA DLAA (best)","FSR Native AA","XeSS Native AA","DLSS Quality","DLSS Balanced","DLSS Performance","DLSS Ultra Performance",
+                     "FSR Quality","FSR Balanced","FSR Performance","FSR Ultra Performance",
+                     "XeSS Ultra Quality","XeSS Quality","XeSS Balanced","XeSS Performance","MSAA 2x (no ray tracing)","MSAA 4x (no ray tracing)","MSAA 8x (no ray tracing)"},s.aa_mode,width);
+                if(selected&&s.aa_mode!="off")need_scene();
+                if(selected&&s.aa_mode.compare(0,4,"msaa")==0){
+                    const bool cleared_rt=gdl::graphics_disable_ray_tracing(s);
+                    const bool cleared_extra=s.water_quality!="off"||s.contact_shadows!="off"||s.volumetric_lighting!="off";
+                    if(cleared_rt||cleared_extra){
+                        s.water_quality=s.contact_shadows=s.volumetric_lighting="off";rt_for_fog=false;
+                        set_feedback("Ray tracing, water and contact shadows turned off for MSAA (use DLAA or an upscaler to combine them).");
+                    }
                 }
-            }
-            note_highlight("##enhancement_preset","preset",[&](PcSettings &c,int i){
-                if(i==0){gdl::apply_arcade_original(c);return;}
-                apply_enhancement_level(c,i-1);
             });
-        });
-        performance_readout();
-
-        section("Resolution & Frame Rate");
-        setting_row("aa_mode","Anti-aliasing & upscaling","DLAA and native AA smooth edges at full resolution; DLSS, FSR and XeSS render lower and upscale for more FPS. MSAA is not used on levels with water.",[&](float width){
-            const bool selected=technique_choice("##aamode",
-                {"off","dlaa","fsr_native","xess_native","dlss_quality","dlss_balanced","dlss_performance","dlss_ultra_performance",
-                 "fsr_quality","fsr_balanced","fsr_performance","fsr_ultra_performance",
-                 "xess_ultra_quality","xess_quality","xess_balanced","xess_performance","msaa2","msaa4","msaa8"},
-                {"Off","NVIDIA DLAA (best)","FSR Native AA","XeSS Native AA","DLSS Quality","DLSS Balanced","DLSS Performance","DLSS Ultra Performance",
-                 "FSR Quality","FSR Balanced","FSR Performance","FSR Ultra Performance",
-                 "XeSS Ultra Quality","XeSS Quality","XeSS Balanced","XeSS Performance","MSAA 2x (no ray tracing)","MSAA 4x (no ray tracing)","MSAA 8x (no ray tracing)"},s.aa_mode,width);
-            if(selected&&s.aa_mode!="off")need_scene();
-            if(selected&&s.aa_mode.compare(0,4,"msaa")==0){
-                const bool cleared_rt=gdl::graphics_disable_ray_tracing(s);
-                const bool cleared_extra=s.water_quality!="off"||s.contact_shadows!="off"||s.volumetric_lighting!="off";
-                if(cleared_rt||cleared_extra){
-                    s.water_quality=s.contact_shadows=s.volumetric_lighting="off";rt_for_fog=false;
-                    set_feedback("Ray tracing, water and contact shadows turned off for MSAA (use DLAA or an upscaler to combine them).");
+            // One control for smooth high frame rates: built-in motion interpolation, optionally with vendor frame generation.
+            setting_row("frame_generation","Motion smoothing","Add in-between frames above the arcade's 30 FPS. Game speed is unchanged.",[&](float width){
+                const std::vector<const char*> values={"arcade","smooth","dlss_g","fsr_fg"};
+                const std::vector<std::string> names={"Off (arcade frame rate)","Smooth motion","Smooth motion + DLSS Frame Generation","Smooth motion + FSR Frame Generation"};
+                // Never greyed or refused on what was detected (a wrong detection must not lock the player out): a choice
+                // this PC really cannot run is skipped by the game, and the line below says what was detected.
+                int index=s.frame_generation=="dlss_g"?2:s.frame_generation=="fsr_fg"?3:s.interpolation?1:0;
+                if(ui::dropdown("##framerate",names,index,width)){
+                    s.interpolation=index>0;
+                    s.frame_generation=index>=2?values[size_t(index)]:"off";
+                    if(index>0)need_scene();
+                }
+                if(index>=2)if(const auto status=technique(values[size_t(index)]);!status.available){ui::gap(5);words(names[size_t(index)]+" was not detected on this PC: "+status.reason+". If it cannot run, the game plays without it.",ui::palette().tertiary,ui::size::kDetail);}
+                if(index>0&&gdl::original_frame_rate(s)){ui::gap(5);words("Frame rate (Display) is Original: no frames are added.",ui::palette().tertiary,ui::size::kDetail);}
+            });
+            if(s.low_latency||technique("reflex").available)setting_row("low_latency","NVIDIA Reflex","Lowers input latency on NVIDIA graphics cards.",[&](float){
+                if(ui::toggle("##reflex",s.low_latency))s.low_latency=!s.low_latency;
+            });
+            performance_readout();
+            return;
+        }
+        if(current_group()==1){
+            section("Lighting & Ray Tracing");
+            if(const auto reason=ray_tracing_block();!reason.empty())
+                note("Ray tracing was not detected on this graphics card ("+reason+"). The options stay selectable; they have no effect if the card really cannot trace rays.",ui::palette().tertiary);
+            option_row("ray_traced_lighting");
+            option_row("path_tracing");
+            const bool path=s.path_tracing!="off";
+            if(!path)option_row("ray_traced_gi");
+            const bool traced=path||s.ray_traced_lighting!="off"||s.ray_traced_gi!="off";
+            if(traced)option_row("rt_reflections");
+            section("Atmosphere");
+            option_row("volumetric_lighting");
+            option_row("lighting_mood");
+            option_row("character_lighting");
+            if(details_row(lighting_details,"Advanced lighting","Adjust shadows, light shafts, light sources and indirect lighting.")){
+                option_row("god_rays");
+                option_row("contact_shadows");
+                option_row("environment_lighting");
+                option_row("hero_light");
+                option_row("living_flames");
+                if(traced){
+                    option_row("bounce_quality");
+                    if(path&&s.bounce_quality!="off")option_row("bounce_depth");
+                    option_row("translucent_shadows");
+                    option_row("rt_specular");
+                    option_row("baked_light_sources");
                 }
             }
-        });
-        // One control for smooth high frame rates: built-in motion interpolation, optionally with vendor frame generation.
-        setting_row("frame_generation","Smooth frame rate","Smooth motion draws extra 3D frames up to your refresh rate at true arcade speed; frame generation doubles it again.",[&](float width){
-            const std::vector<const char*> values={"arcade","smooth","dlss_g","fsr_fg"};
-            const std::vector<std::string> names={"Off (arcade frame rate)","Smooth motion","Smooth motion + DLSS Frame Generation","Smooth motion + FSR Frame Generation"};
-            // Never greyed or refused on what was detected (a wrong detection must not lock the player out): a choice
-            // this PC really cannot run is skipped by the game, and the line below says what was detected.
-            int index=s.frame_generation=="dlss_g"?2:s.frame_generation=="fsr_fg"?3:s.interpolation?1:0;
-            if(ui::dropdown("##framerate",names,index,width)){
-                s.interpolation=index>0;
-                s.frame_generation=index>=2?values[size_t(index)]:"off";
-                if(index>0)need_scene();
+            return;
+        }
+        if(current_group()==2){
+            section("World & Textures");
+            option_row("material_model");
+            option_row("geometry_detail");
+            option_row("character_models");
+            option_row("hero_physics");
+            option_row("character_shading");
+            option_row("pickup_models");
+            option_row("hd_world_textures");
+            section("Environment");
+            option_row("water_quality");
+            option_row("sky_quality");
+            option_row("draw_distance");
+            if(!details_row(world_details,"Surface & weather details","Adjust texture filtering, surface relief, weather, fog and trails."))return;
+            option_row("parallax_relief");
+            option_row("surface_weathering");
+            setting_row("anisotropy","Texture filtering","Keeps floor and wall textures sharp at steep angles. Costs almost nothing.",[&](float width){
+                static constexpr unsigned levels[]={1,2,4,8,16};
+                int index=0;for(unsigned i=0;i<5;++i)if(s.anisotropy==levels[i])index=int(i);
+                if(ui::dropdown("##aniso",{"Off","2x","4x","8x","16x"},index,width))s.anisotropy=levels[index];
+                note_highlight("##aniso","anisotropy",[&](PcSettings &c,int i){c.anisotropy=levels[size_t(i)];});
+            });
+            option_row("living_fog");
+            option_row("dynamic_weather");
+            option_row("interactive_surfaces");
+            return;
+        }
+        if(current_group()==3){
+            section("Combat & Effects");
+            option_row("particle_quality");
+            option_row("damage_reactions");
+            option_row("keep_hero_weapon");
+            option_row("special_fx");
+            option_row("reduced_motion");
+            if(s.reduced_motion!="on"){
+                // Hero damage and combat flashes also use this preference
+                // when the separate special attack effects are off.
+                option_row("special_fx_flash");
+                if(s.special_fx!="off")option_row("special_fx_distortion");
             }
-            if(index>=2)if(const auto status=technique(values[size_t(index)]);!status.available){ui::gap(5);words(names[size_t(index)]+" was not detected on this PC: "+status.reason+". If it cannot run, the game plays without it.",ui::palette().tertiary,ui::size::kDetail);}
-        });
-        setting_row("low_latency","NVIDIA Reflex","Lowers input latency on NVIDIA graphics cards.",[&](float){
-            if(ui::toggle("##reflex",s.low_latency))s.low_latency=!s.low_latency;
-        });
-
-        section("Lighting & Ray Tracing");
-        if(const auto reason=ray_tracing_block();!reason.empty())
-            note("Ray tracing was not detected on this graphics card ("+reason+"). The options stay selectable; they have no effect if the card really cannot trace rays.",ui::palette().tertiary);
-        option_row("ray_traced_lighting");
-        option_row("ray_traced_gi");
-        option_row("path_tracing");
-        option_row("rt_reflections");
-        option_row("bounce_quality");        // the bounce / translucent-shadow rows of graphics_options.h (2026-11-30) had no row
-        option_row("bounce_depth");
-        option_row("translucent_shadows");
-        option_row("volumetric_lighting");
-        option_row("god_rays");
-        option_row("contact_shadows");
-        option_row("lighting_mood");
-        option_row("rt_specular");
-        option_row("baked_light_sources");
-        option_row("hero_light");
-        option_row("living_flames");
-        option_row("environment_lighting");
-
-        section("World & Textures");
-        option_row("material_model");
-        option_row("parallax_relief");
-        option_row("surface_weathering");
-        option_row("geometry_detail");
-        option_row("character_shading");
-        option_row("pickup_models");
-        option_row("hd_world_textures");
-        option_row("hd_hud_textures");
-        option_row("hd_movies");   // HD cinematics (movie_playback.h)
-        setting_row("anisotropy","Texture filtering","Keeps floor and wall textures sharp at steep angles. Costs almost nothing.",[&](float width){
-            static constexpr unsigned levels[]={1,2,4,8,16};
-            int index=0;for(unsigned i=0;i<5;++i)if(s.anisotropy==levels[i])index=int(i);
-            if(ui::dropdown("##aniso",{"Off","2x","4x","8x","16x"},index,width))s.anisotropy=levels[index];
-            note_highlight("##aniso","anisotropy",[&](PcSettings &c,int i){c.anisotropy=levels[size_t(i)];});
-        });
-        option_row("water_quality");
-        option_row("sky_quality");
-        option_row("living_fog");
-        option_row("dynamic_weather");
-        option_row("interactive_surfaces");
-        option_row("draw_distance");
-
-        section("Combat & Effects");
-        option_row("particle_quality");
-        option_row("gpu_fx");
-        option_row("damage_reactions");
-        option_row("death_spectacle");
-        option_row("dismemberment");
-        option_row("summoning_effects");
-        option_row("living_slimes");
-        option_row("slime_generators");
-        option_row("keep_hero_weapon");
-        option_row("decals");
-        option_row("special_fx");
-        option_row("special_fx_flash");
-        option_row("special_fx_distortion");
-        option_row("reduced_motion");
-        option_row("gore");
-
+            if(details_row(effect_details,"Extra effects","Adjust smoke, fire, enemy deaths, generators, slimes and impact marks.")){
+                option_row("gpu_fx");
+                option_row("death_spectacle");
+                option_row("summoning_effects");
+                option_row("living_slimes");
+                option_row("slime_generators");
+                option_row("decals");
+            }
+            section("Violence");
+            option_row("gore");
+            option_row("dismemberment");
+            return;
+        }
         section("Camera & Screen Filters");
         option_row("camera_smoothing");         // [player camera]
         option_row("camera_stick");
         option_row("scene_depth_of_field");
-        option_row("title_cinematic_camera");   // [title camera]
-        option_row("motion_blur");
-        setting_row("hud_style","HUD","Sharp draws the HUD and text at screen resolution; Original keeps the arcade's 512x384 pixels.",[&](float width){
+        setting_row("hud_style","HUD","Sharp uses screen resolution for text and icons. Original uses arcade pixels.",[&](float width){
             std::vector<const char*> values={"high_res","original_pixels"};
             std::vector<std::string> names={"Sharp (recommended)","Original arcade pixels"};
             if(s.hud_style=="inline"){values.push_back("inline");names.emplace_back("Inside the 3D picture");}
             choice("##hudstyle",values,names,s.hud_style,width);
             note_highlight("##hudstyle","hud_style",[&](PcSettings &c,int i){c.hud_style=values[size_t(i)];});
         });
-        setting_row("minimal_hud","Minimal HUD","In levels, one slim strip per player along the bottom instead of the arcade's HUD plates. It grows and stays centred as players join and leave. Needs the enhanced renderer.",[&](float){
+        setting_row("minimal_hud","Minimal HUD","Replace large player panels with slim bars along the bottom of the screen.",[&](float){
             if(ui::toggle("##minimal_hud",s.minimal_hud))s.minimal_hud=!s.minimal_hud;
         });
         setting_row("crt_preset","CRT filter","Optional retro CRT tube and scanline look.",[&](float width){
@@ -1365,63 +1497,69 @@ struct PcMenu::Impl {
             if(choice("##crt",looks,names,s.crt_preset,width))sync_companions(s,"crt_preset");
             note_highlight("##crt","crt_preset",[&](PcSettings &c,int i){c.crt_preset=looks[size_t(i)];sync_companions(c,"crt_preset");});
         });
-        preview_images_row();
+        section("HD interface & movies");
+        option_row("hd_hud_textures");
+        option_row("hd_movies");   // HD cinematics (movie_playback.h)
     }
 
     // ======== 3. Audio ========
     void audio_page(){
         auto &s=transaction.draft();
-        section("Sound");
-        row("Master volume","Overall game volume.",[&](float width){
-            float percent=s.volume*100.0f;
-            field(width,[&]{if(ImGui::SliderFloat("##volume",&percent,0.0f,100.0f,"%.0f%%",ImGuiSliderFlags_AlwaysClamp)){s.volume=percent/100.0f;if(s.volume>0)previous_volume=s.volume;}});
-        },"volume");
-        setting_row("audio_boost_db","Loudness boost","Raises the quiet arcade mix with a peak limiter so loud moments never clip.",[&](float width){
-            field(width,[&]{ImGui::SliderFloat("##boost",&s.audio_boost_db,0.0f,24.0f,"+%.0f dB",ImGuiSliderFlags_AlwaysClamp);});
-        });
-        setting_row("audio_music_volume","Music volume","Level of the music alone. Needs Music set to Enhanced, which separates the music from the effects.",[&](float width){
-            field(width,[&]{ImGui::SliderFloat("##musicvol",&s.audio_music_volume,0.0f,100.0f,"%.0f%%",ImGuiSliderFlags_AlwaysClamp);});
-        });
-        setting_row("audio_ambience_volume","Ambience volume","Level of each realm's gothic soundscape under the music - cinema-wide beds, living wind gusts, ravens, bells and distant echoes. Needs HD sound.",[&](float width){
-            field(width,[&]{ImGui::SliderFloat("##ambiencevol",&s.audio_ambience_volume,0.0f,100.0f,"%.0f%%",ImGuiSliderFlags_AlwaysClamp);});
-        });
-        setting_row("audio_device","Output device","Playback device. System default follows the system's choice.",[&](float width){
-            std::vector<std::string> names={"System default"},values={""};
-            if(host.audio_devices){try{for(const auto &n:audio_device_names()){values.push_back(n);names.push_back(n);}}catch(const std::exception&){}}
-            int index=0;for(size_t i=0;i<values.size();++i)if(values[i]==s.audio_device)index=int(i);
-            if(index==0&&!s.audio_device.empty()){values.push_back(s.audio_device);names.push_back(s.audio_device+" (not connected)");index=int(values.size()-1);}
-            if(ui::dropdown("##audiodevice",names,index,width))s.audio_device=values[size_t(index)];
-        });
-
-        section("Audio Mixing");
-        setting_row("audio_spatial","Speaker layout","Headphones places stereo sound naturally in front of you; Surround upmixes on 5.1/7.1 devices.",[&](float width){
-            choice("##spatial",{"stereo","wide","headphones","surround_5_1","surround_7_1"},{"Stereo","Wide stereo","Headphones (3D)","Surround 5.1","Surround 7.1"},s.audio_spatial,width);
-        });
-        setting_row("audio_dynamics","Dynamic range","Full keeps arcade dynamics; TV and Night balance quiet and loud effects.",[&](float width){
-            choice("##dynamics",{"full","tv","night"},{"Full","TV","Night"},s.audio_dynamics,width);
-        });
-        setting_row("audio_sound_design","HD sound","Enhanced: the HD sound pack - deep gothic impacts, creature voices, fire, stone and magic placed around you, and a living ambience for every realm under the music. Original: the arcade sound and music only.",[&](float width){
-            choice("##sounddesign",{"original","enhanced"},{"Original","Enhanced (HD)"},s.audio_sound_design,width);
-        });
-        setting_row("audio_kill_sound","Kill sound","Plays a subtle dark gothic confirmation sound the moment an enemy you kill dies, and a distinct cathedral shatter cue when you destroy an enemy spawner.",[&](float width){
-            choice("##killsound",{"off","on"},{"Off","On"},s.audio_kill_sound,width);
-        });
-        setting_row("audio_music","Music","Enhanced: the music is decoded apart from the effects by a second sound board and brought to the device rate with a wider, fuller sound. Original: the arcade mix. Turning Enhanced on needs a restart of the game.",[&](float width){
+        if(current_group()==0){
+            section("Volume");
+            row("Master volume","Overall game volume.",[&](float width){
+                float percent=s.volume*100.0f;
+                field(width,[&]{if(ImGui::SliderFloat("##volume",&percent,0.0f,100.0f,"%.0f%%",ImGuiSliderFlags_AlwaysClamp)){s.volume=percent/100.0f;if(s.volume>0)previous_volume=s.volume;}});
+            },"volume");
+            setting_row("audio_boost_db","Loudness boost","Boost quiet sounds while limiting loud peaks.",[&](float width){
+                field(width,[&]{ImGui::SliderFloat("##boost",&s.audio_boost_db,0.0f,24.0f,"+%.0f dB",ImGuiSliderFlags_AlwaysClamp);});
+            });
+            if(s.audio_music=="enhanced")setting_row("audio_music_volume","Music volume","Adjust music separately from sound effects.",[&](float width){
+                field(width,[&]{ImGui::SliderFloat("##musicvol",&s.audio_music_volume,0.0f,100.0f,"%.0f%%",ImGuiSliderFlags_AlwaysClamp);});
+            });
+            if(s.audio_sound_design=="enhanced")setting_row("audio_ambience_volume","Ambience volume","Adjust background sounds such as wind, bells and distant echoes.",[&](float width){
+                field(width,[&]{ImGui::SliderFloat("##ambiencevol",&s.audio_ambience_volume,0.0f,100.0f,"%.0f%%",ImGuiSliderFlags_AlwaysClamp);});
+            });
+            if(s.attract_sound=="off")setting_row("menu_music_volume","Menu music volume","Adjust the Castle Stronghold theme in the main menu.",[&](float width){
+                field(width,[&]{ImGui::SliderFloat("##menumusicvol",&s.menu_music_volume,0.0f,100.0f,"%.0f%%",ImGuiSliderFlags_AlwaysClamp);});
+            });
+            section("Output");
+            setting_row("audio_device","Output device","Playback device. System default follows the system's choice.",[&](float width){
+                std::vector<std::string> names={"System default"},values={""};
+                if(host.audio_devices){try{for(const auto &n:audio_device_names()){values.push_back(n);names.push_back(n);}}catch(const std::exception&){}}
+                int index=0;for(size_t i=0;i<values.size();++i)if(values[i]==s.audio_device)index=int(i);
+                if(index==0&&!s.audio_device.empty()){values.push_back(s.audio_device);names.push_back(s.audio_device+" (not connected)");index=int(values.size()-1);}
+                if(ui::dropdown("##audiodevice",names,index,width))s.audio_device=values[size_t(index)];
+            });
+            setting_row("audio_spatial","Speaker layout","Match the mix to your headphones, stereo speakers or surround system.",[&](float width){
+                choice("##spatial",{"stereo","wide","headphones","surround_5_1","surround_7_1"},{"Stereo","Wide stereo","Headphones (3D)","Surround 5.1","Surround 7.1"},s.audio_spatial,width);
+            });
+            setting_row("audio_dynamics","Dynamic range","TV and Night soften loud effects and bring out quiet sounds.",[&](float width){
+                choice("##dynamics",{"full","tv","night"},{"Full","TV","Night"},s.audio_dynamics,width);
+            });
+            return;
+        }
+        section("Music & voices");
+        setting_row("audio_music","Music","Enhanced unlocks separate music volume after a restart.",[&](float width){
             choice("##music",{"original","enhanced"},{"Original","Enhanced"},s.audio_music,width);
         });
-        setting_row("audio_voice","Voices","Enhanced: narrator and character voices are cleaned up and levelled so they cut through the mix. Original: the arcade mix. Turning Enhanced on needs a restart of the game.",[&](float width){
+        setting_row("audio_voice","Voices","Enhanced makes speech clearer and more even after a restart.",[&](float width){
             choice("##voices",{"original","enhanced"},{"Original","Enhanced"},s.audio_voice,width);
         });
-        setting_row("audio_ducking","Music ducking","Lowers the music a little while the narrator speaks.",[&](float width){
+        if(s.audio_music=="enhanced"&&s.audio_voice=="enhanced")setting_row("audio_ducking","Music ducking","Lowers the music a little while the narrator speaks.",[&](float width){
             choice("##ducking",{"off","on"},{"Off","On"},s.audio_ducking,width);
         });
-        setting_row("attract_sound","Title audio","Menu theme: loops the iconic Castle Stronghold theme over the title fly-overs. Arcade attract: plays the arcade's own attract audio instead.",[&](float width){
+        setting_row("attract_sound","Title audio","Choose the menu theme or the original arcade audio for title scenes.",[&](float width){
             choice("##attractsound",{"off","on"},{"Menu theme","Arcade attract"},s.attract_sound,width);
         });
-        setting_row("menu_music_volume","Menu music volume","Level of the main menu soundtrack (Castle Stronghold).",[&](float width){
-            field(width,[&]{ImGui::SliderFloat("##menumusicvol",&s.menu_music_volume,0.0f,100.0f,"%.0f%%",ImGuiSliderFlags_AlwaysClamp);});
+        section("Sound effects");
+        setting_row("audio_sound_design","HD sound","Enhanced adds richer effects and unlocks ambience volume.",[&](float width){
+            choice("##sounddesign",{"original","enhanced"},{"Original","Enhanced (HD)"},s.audio_sound_design,width);
         });
-        setting_row("audio_reverb","Room ambience","Subtle acoustic space, or automatic hall/cavern/outdoor reverb matching each realm.",[&](float width){
+        setting_row("audio_kill_sound","Kill sound","Play distinct cues for defeating enemies and destroying generators.",[&](float width){
+            choice("##killsound",{"off","on"},{"Off","On"},s.audio_kill_sound,width);
+        });
+        setting_row("audio_reverb","Room ambience","Add a subtle echo or match the acoustics to each realm.",[&](float width){
             choice("##reverb",{"off","subtle","realm"},{"Off","Subtle","Match current realm"},s.audio_reverb,width);
         });
     }
@@ -1449,36 +1587,69 @@ struct PcMenu::Impl {
         auto &s=transaction.draft();read_devices();
         player_selector();
         rows().player=player;
-        section("Controller & Feel");
-        row("Controller","Controller assigned to this player. Unplugged saved controllers reconnect to the same slot automatically.",[&](float width){
-            std::vector<std::string> ids={"auto","none"},names={"Automatic (next free)","Keyboard only"};
-            for(size_t i=0;i<devices.size();++i){
-                auto label=devices[i].name.empty()?"Controller":devices[i].name;
-                const auto duplicates=std::count_if(devices.begin(),devices.end(),[&](const MenuGamepad &d){return d.name==devices[i].name;});
-                if(duplicates>1)label+=" #"+std::to_string(i+1);
-                ids.push_back(devices[i].id);names.push_back(label);
-            }
-            auto found=std::find(ids.begin(),ids.end(),s.gamepad_devices[player]);
-            if(found==ids.end()){ids.push_back(s.gamepad_devices[player]);names.emplace_back("Saved controller (unplugged)");found=std::prev(ids.end());}
-            int index=int(found-ids.begin());
-            if(ui::dropdown("##device",names,index,width)){
-                const auto old=s.gamepad_devices[player],chosen=ids[static_cast<size_t>(index)];
-                if(chosen!="auto"&&chosen!="none")for(unsigned p=0;p<4;++p)if(int(p)!=player&&s.gamepad_devices[p]==chosen){s.gamepad_devices[p]=old;set_feedback("Controllers swapped between players");}
-                s.gamepad_devices[player]=chosen;
-            }
-        },"p.device");
-        note(device_line(),ui::palette().secondary);
-        if(host.host_action)row("Controller join screen","Let each player press a button on their pad to claim a slot.",[&](float width){
-            if(ui::button("Open join screen",ui::Kind::Secondary,width,bool(host.host_action)))host_action("players");
-        });
-        setting_row("smooth_analog","Smooth analog movement","360-degree stick steering with walk-to-run speed control. Off uses classic 8-way arcade movement.",[&](float){
-            if(ui::toggle("##smoothanalog",s.smooth_analog))s.smooth_analog=!s.smooth_analog;
-        });
-        row("Stick dead zone","Stick travel ignored near the centre to prevent drift.",[&](float width){
-            float percent=100.0f*s.analog_deadzone[player]/32767.0f;
-            field(width,[&]{if(ImGui::SliderFloat("##threshold",&percent,0.0f,3000000.0f/32767.0f,"%.0f%%",ImGuiSliderFlags_AlwaysClamp))s.analog_deadzone[player]=std::clamp(int(std::lround(percent*32767.0f/100.0f)),0,30000);});
-        },"p.threshold");
-        row("Vibration","Controller rumble for this player. Off disables all vibration on this player's controller.",[&](float){if(ui::toggle("##rumble",s.rumble[player]))s.rumble[player]=!s.rumble[player];},"p.rumble");
+        if(current_group()==0){
+            section("Device & movement");
+            row("Controller","Assign a controller to this player. Saved devices reconnect to the same slot.",[&](float width){
+                std::vector<std::string> ids={"auto","none"},names={"Automatic (next free)","Keyboard only"};
+                for(size_t i=0;i<devices.size();++i){
+                    auto label=devices[i].name.empty()?"Controller":devices[i].name;
+                    const auto duplicates=std::count_if(devices.begin(),devices.end(),[&](const MenuGamepad &d){return d.name==devices[i].name;});
+                    if(duplicates>1)label+=" #"+std::to_string(i+1);
+                    ids.push_back(devices[i].id);names.push_back(label);
+                }
+                auto found=std::find(ids.begin(),ids.end(),s.gamepad_devices[player]);
+                if(found==ids.end()){ids.push_back(s.gamepad_devices[player]);names.emplace_back("Saved controller (unplugged)");found=std::prev(ids.end());}
+                int index=int(found-ids.begin());
+                if(ui::dropdown("##device",names,index,width)){
+                    const auto old=s.gamepad_devices[player],chosen=ids[static_cast<size_t>(index)];
+                    if(chosen!="auto"&&chosen!="none")for(unsigned p=0;p<4;++p)if(int(p)!=player&&s.gamepad_devices[p]==chosen){s.gamepad_devices[p]=old;set_feedback("Controllers swapped between players");}
+                    s.gamepad_devices[player]=chosen;
+                }
+            },"p.device");
+            note(device_line(),ui::palette().secondary);
+            if(host.host_action)row("Controller join screen","Let each player press a button on their pad to claim a slot.",[&](float width){
+                if(ui::button("Open join screen",ui::Kind::Secondary,width,bool(host.host_action)))host_action("players");
+            });
+            setting_row("smooth_analog","Smooth analog movement","Use the stick for full-circle steering and speed control. Off uses eight directions.",[&](float){
+                if(ui::toggle("##smoothanalog",s.smooth_analog))s.smooth_analog=!s.smooth_analog;
+            });
+            if(s.gamepad_devices[player]!="none")row("Stick dead zone","Stick travel ignored near the centre to prevent drift.",[&](float width){
+                float percent=100.0f*s.analog_deadzone[player]/32767.0f;
+                field(width,[&]{if(ImGui::SliderFloat("##threshold",&percent,0.0f,3000000.0f/32767.0f,"%.0f%%",ImGuiSliderFlags_AlwaysClamp))s.analog_deadzone[player]=std::clamp(int(std::lround(percent*32767.0f/100.0f)),0,30000);});
+            },"p.threshold");
+            row("Turbo ready cues","Flash the gauge, chime and rumble at each turbo charge level.",[&](float){if(ui::toggle("##turbocues",s.turbo_cues[player]))s.turbo_cues[player]=!s.turbo_cues[player];},"p.turbo");
+            row("Hold Fight to repeat","Automatically repeats attacks while Fight is held down.",[&](float){if(ui::toggle("##hold",s.hold_to_attack[player]))s.hold_to_attack[player]=!s.hold_to_attack[player];},"p.hold");
+            if(s.hold_to_attack[player])row("Repeat rate","Attacks per second while Fight is held.",[&](float width){
+                int rate=int(s.hold_to_attack_rate[player]);
+                field(width,[&]{if(ImGui::SliderInt("##holdrate",&rate,2,30,"%d / sec",ImGuiSliderFlags_AlwaysClamp))s.hold_to_attack_rate[player]=unsigned(rate);});
+            },"p.hold_rate");
+            section("Menu & Prompts");
+            setting_row("glyph_style","Button prompts","Automatic matches the controller you touched last.",[&](float width){
+                choice("##glyphs",{"auto","xbox","playstation","nintendo"},{"Automatic","Xbox","PlayStation","Nintendo"},s.glyph_style,width);
+            });
+            row("Start button pauses","Use Start to pause and the bottom face button to join. Off keeps arcade Start.",[&](float){
+                if(ui::toggle("##start_pause",s.start_opens_pause))s.start_opens_pause=!s.start_opens_pause;
+            },"start_opens_pause");
+            return;
+        }
+        if(current_group()==1){
+            section("Button Mapping");
+            chip_header();
+            for(unsigned a=0;a<10;++a)binding_row(a);
+            row("Reset buttons","Restores default keyboard and controller bindings for this player.",[&](float width){
+                if(ui::button("Reset to defaults",ui::Kind::Secondary,width)){
+                    const PcSettings defaults;s.keys[player]=defaults.keys[player];s.gamepad_bindings[player]=defaults.gamepad_bindings[player];
+                    set_feedback("Player "+std::to_string(player+1)+" buttons reset; apply to keep");transaction.clear_message();
+                }
+            });
+            return;
+        }
+        section("Vibration");
+        if(s.gamepad_devices[player]=="none"){
+            note("This player uses the keyboard only. Choose a gamepad under Controller to set up vibration.",ui::palette().secondary);
+            return;
+        }
+        row("Vibration","Enable rumble for this player. Strength and event settings apply to everyone.",[&](float){if(ui::toggle("##rumble",s.rumble[player]))s.rumble[player]=!s.rumble[player];},"p.rumble");
         if(s.rumble[player])setting_row("rumble_strength","Vibration strength","Rumble intensity across all players with vibration enabled.",[&](float width){
             float percent=s.rumble_strength*100.0f;
             const bool test=bool(host.host_action);
@@ -1486,40 +1657,16 @@ struct PcMenu::Impl {
             field(half,[&]{if(ImGui::SliderFloat("##rumblestrength",&percent,0.0f,100.0f,"%.0f%%",ImGuiSliderFlags_AlwaysClamp))s.rumble_strength=percent/100.0f;});
             if(test){ImGui::SameLine(0,ui::px(8));if(ui::button("Test",ui::Kind::Ghost,width-half-8.0f))host_action("rumble_test:"+std::to_string(player)+":"+std::to_string(int(std::lround(s.rumble_strength*100.0f))));}
         });
-        if(s.rumble[player]) {
-            setting_row("rumble_hits","Vibrate on hits and deaths","Damage taken (stronger for bigger hits), death, falling and revival. Applies to every player.",[&](float){
+        if(s.rumble[player]&&details_row(vibration_details,"Vibration events","Choose which events trigger vibration for all players.")){
+            setting_row("rumble_hits","Vibrate on hits and deaths","Rumble when hurt, falling, dying or reviving. Applies to all players.",[&](float){
                 if(ui::toggle("##rumblehits",s.rumble_hits))s.rumble_hits=!s.rumble_hits;});
-            setting_row("rumble_combat","Vibrate in combat","A light tick per enemy killed, a thump for generators, magic potion blasts and turbo attacks. Applies to every player.",[&](float){
+            setting_row("rumble_combat","Vibrate in combat","Rumble on kills, generator hits, magic and turbo attacks for all players.",[&](float){
                 if(ui::toggle("##rumblecombat",s.rumble_combat))s.rumble_combat=!s.rumble_combat;});
-            setting_row("rumble_pickups","Vibrate on pickups","Food, magic potions, keys, treasure, power-ups and runes. Applies to every player.",[&](float){
+            setting_row("rumble_pickups","Vibrate on pickups","Enable pickup rumble for all players.",[&](float){
                 if(ui::toggle("##rumblepickups",s.rumble_pickups))s.rumble_pickups=!s.rumble_pickups;});
-            setting_row("rumble_progress","Vibrate on progress","Level complete, boss defeated and character level-ups. Applies to every player.",[&](float){
+            setting_row("rumble_progress","Vibrate on progress","Rumble on level-ups, boss wins and level completion for all players.",[&](float){
                 if(ui::toggle("##rumbleprogress",s.rumble_progress))s.rumble_progress=!s.rumble_progress;});
         }
-        row("Turbo ready cues","Lights the gauge, chimes and rumbles when your turbo charges to the next tier (30, 60, full); the hero glows and the face frame shines at full.",[&](float){if(ui::toggle("##turbocues",s.turbo_cues[player]))s.turbo_cues[player]=!s.turbo_cues[player];},"p.turbo");
-        row("Hold Fight to repeat","Automatically repeats attacks while Fight is held down.",[&](float){if(ui::toggle("##hold",s.hold_to_attack[player]))s.hold_to_attack[player]=!s.hold_to_attack[player];},"p.hold");
-        if(s.hold_to_attack[player])row("Repeat rate","Attacks per second while Fight is held.",[&](float width){
-            int rate=int(s.hold_to_attack_rate[player]);
-            field(width,[&]{if(ImGui::SliderInt("##holdrate",&rate,2,30,"%d / sec",ImGuiSliderFlags_AlwaysClamp))s.hold_to_attack_rate[player]=unsigned(rate);});
-        },"p.hold_rate");
-
-        section("Button Mapping");
-        chip_header();
-        for(unsigned a=0;a<10;++a)binding_row(a);
-        row("Reset buttons","Restores default keyboard and controller bindings for this player.",[&](float width){
-            if(ui::button("Reset to defaults",ui::Kind::Secondary,width)){
-                const PcSettings defaults;s.keys[player]=defaults.keys[player];s.gamepad_bindings[player]=defaults.gamepad_bindings[player];
-                set_feedback("Player "+std::to_string(player+1)+" buttons reset; apply to keep");transaction.clear_message();
-            }
-        });
-
-        section("Menu & Prompts");
-        setting_row("glyph_style","Button prompts","Automatic matches the controller you touched last.",[&](float width){
-            choice("##glyphs",{"auto","xbox","playstation","nintendo"},{"Automatic","Xbox","PlayStation","Nintendo"},s.glyph_style,width);
-        });
-        row("Start button pauses","On: controller Start opens Pause and South/A joins or starts. Off: Start acts only as arcade Start.",[&](float){
-            if(ui::toggle("##start_pause",s.start_opens_pause))s.start_opens_pause=!s.start_opens_pause;
-        },"start_opens_pause");
     }
 
     void chip_header(){
@@ -1536,7 +1683,7 @@ struct PcMenu::Impl {
 
     void binding_row(unsigned a){
         auto &s=transaction.draft();
-        const std::string help=std::string("Select Keyboard or Controller to rebind; assigning an already-used input swaps them automatically.")+
+        const std::string help=std::string("Choose a binding. Used inputs swap actions.")+
             (a==7&&s.start_opens_pause?" With 'Start button pauses' on, A also starts and joins.":"");
         row(actions[a],help.c_str(),[&](float width){
             const float half=std::max(40.0f,(width-8.0f)*0.5f);
@@ -1606,6 +1753,9 @@ struct PcMenu::Impl {
     }
 
     void confirmation_popup(){
+        // A timeout or an Escape handled before drawing cancels the
+        // pending departure as well as the display trial.
+        if(!transaction.requires_revert())leave_on_confirm=false;
         if(transaction.requires_revert()&&!ImGui::IsPopupOpen("Display settings##gdl"))ImGui::OpenPopup("Display settings##gdl");
         const auto screen=ImGui::GetIO().DisplaySize;
         ImGui::SetNextWindowSizeConstraints(ImVec2(std::min(ui::px(440),screen.x-ui::px(24)),0),ImVec2(std::max(120.0f,screen.x-ui::px(24)),std::max(100.0f,screen.y-ui::px(24))));
@@ -1621,7 +1771,10 @@ struct PcMenu::Impl {
                     ui::text("Keep these display settings?",ui::Font::Semibold,ui::size::kLead,ui::palette().text);ui::gap(10);
                     words("Reverting in "+std::to_string(transaction.remaining())+" seconds.",ui::palette().secondary);ui::gap(14);
                     ui::progress_bar(ImGui::GetID("##timer"),float(transaction.remaining())/SettingsTransaction::confirm_seconds,available_width(),5);ui::gap(18);
-                    if(ui::button("Keep and save",ui::Kind::Primary,available_width()))transaction.confirm();
+                    if(ui::button("Keep and save",ui::Kind::Primary,available_width())){
+                        const auto result=transaction.confirm();
+                        if(leave_on_confirm&&result==SettingsTransaction::Result::Saved)close_after=true;
+                    }
                     ImGui::SetItemDefaultFocus();ui::gap(8);
                     if(ui::button("Revert",ui::Kind::Secondary,available_width())||ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight,false))transaction.revert();
                 }
@@ -1637,7 +1790,7 @@ struct PcMenu::Impl {
     // The two split-screen choices: on General (Play style) and on the pause menu's Local Co-op page.
     void split_screen_rows(){
         auto &s=transaction.draft();
-        row("Two-player split screen","How two players share the screen. Auto puts them side by side on 4:3, 16:10 and 16:9 screens and top and bottom on 21:9 and wider.",[&](float width){
+        row("Two-player split screen","Auto stacks views on ultrawide displays and splits them side by side otherwise.",[&](float width){
             static const std::vector<const char*> values={"auto","side","stacked"};
             static const std::vector<std::string> names={"Auto","Side by side","Top and bottom"};
             choice("##splitscreen_2p_layout",values,names,s.splitscreen_2p_layout,width);
@@ -1648,16 +1801,187 @@ struct PcMenu::Impl {
             choice("##splitscreen_hud_size",values,names,s.splitscreen_hud_size,width);
         },"splitscreen_hud_size");
     }
+    // Three rows per page keep the whole picker visible on small displays.
+    struct HeroPage { const char *title; int first,end; };
+    inline static constexpr HeroPage hero_pages[]={
+        {"Heroes",-1,8},{"Alter egos",8,first_secret},
+        {"Secret 1",first_secret,25},{"Secret 2",25,34},{"Secret 3",34,character_count}
+    };
+    int class_seat=-1,hero_page=0;
+
+    // Standard buttons expand to the label plus 40 units. Keep long secret
+    // names inside their column, including both Evil Wizard colours.
+    bool hero_button(const char *name,const char *id,ui::Kind kind,float width){
+        const auto font=ui::Font::Semibold;
+        const auto size=ui::text_size(name,font,ui::size::kBody);
+        if(size.x+ui::px(40)<=ui::px(width))
+            return ui::button((std::string(name)+id).c_str(),kind,width);
+        const bool pressed=ui::button(id,kind,width);
+        const ImRect box(ImGui::GetItemRectMin(),ImGui::GetItemRectMax());
+        const float scale=std::min(1.f,(box.GetWidth()-ui::px(10))/size.x);
+        ui::push_font(font,ui::size::kBody);
+        ImGui::GetWindowDrawList()->AddText(ImGui::GetFont(),ImGui::GetFontSize()*scale,
+            box.GetCenter()-size*(scale*0.5f),ui::palette().text,name);
+        ui::pop_font();
+        return pressed;
+    }
+
+    void companion_picker(CompanionParty party){
+        if(class_seat<0)return;
+        // Centre the grid so the last seat has as much room as the first.
+        const auto screen=ImGui::GetIO().DisplaySize;
+        const float width=std::min(690.f,(screen.x-16)/ui::scale());
+        const float pad=10,gap=6;
+        ImGui::SetNextWindowPos(ImVec2(screen.x*0.5f,screen.y*0.5f),ImGuiCond_Always,ImVec2(0.5f,0.5f));
+        ImGui::SetNextWindowSize(ImVec2(ui::px(width),0));
+        ImGui::PushStyleColor(ImGuiCol_Border,ui::palette().accent);
+        ImGui::PushStyleVar(ImGuiStyleVar_PopupBorderSize,std::max(1.f,ui::px(2)));
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding,ImVec2(ui::px(pad),ui::px(pad)));
+        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing,ImVec2(ui::px(gap),ui::px(gap)));
+        if(ImGui::BeginPopup("##companion-class",ImGuiWindowFlags_NoMove|ImGuiWindowFlags_NoSavedSettings)){
+            if(!party.available(class_seat)){
+                ImGui::CloseCurrentPopup();
+                focus_content=true;
+            }else{
+                auto &value=transaction.draft().*CompanionParty::slots[class_seat];
+                const auto &page=hero_pages[hero_page];
+                const std::string title="Player "+std::to_string(class_seat+1)+"   /   "+page.title;
+                ui::text(title.c_str(),ui::Font::Semibold,ui::size::kLead,ui::palette().accent);
+                const float cell=std::floor((ImGui::GetContentRegionAvail().x-2*ui::px(gap))/3)/ui::scale();
+                for(int i=page.first;i<page.end;++i){
+                    if((i-page.first)%3)ImGui::SameLine();
+                    const char *key=i<0?"auto":character_choices[i].key;
+                    const char *name=i<0?"Auto class":character_choices[i].name;
+                    const bool selected=value==key;
+                    ImGui::PushID(i);
+                    if(hero_button(name,"###pick",selected?ui::Kind::Primary:ui::Kind::Secondary,cell)){
+                        value=key;
+                        ImGui::CloseCurrentPopup();
+                    }
+                    if(selected||(value=="off"&&i<0))ImGui::SetItemDefaultFocus();
+                    ImGui::PopID();
+                }
+                const int pages=int(std::size(hero_pages));
+                const int prev=(hero_page+pages-1)%pages,next=(hero_page+1)%pages;
+                if(ui::button((std::string("< ")+hero_pages[prev].title+"###prev").c_str(),ui::Kind::Ghost,cell))hero_page=prev;
+                ImGui::SameLine();
+                if(ui::button("Back",ui::Kind::Ghost,cell))ImGui::CloseCurrentPopup();
+                ImGui::SameLine();
+                if(ui::button((std::string(hero_pages[next].title)+" >###next").c_str(),ui::Kind::Ghost,cell))hero_page=next;
+            }
+            ImGui::EndPopup();
+        }
+        // A tab switch can follow a selection immediately. Release the footer
+        // here, even if the next frame no longer draws the roster.
+        if(!ImGui::IsPopupOpen("##companion-class"))class_seat=-1;
+        ImGui::PopStyleVar(3);
+        ImGui::PopStyleColor();
+    }
+    void companion_rows(){
+        auto &s=transaction.draft();
+        // AI companions play offline only. In a party the page says so and offers nothing to set.
+        if(gdl::pc_menu_multiplayer()){
+            section("Companions   /   Offline play only");
+            note("AI companions do not join online or LAN games. Your companions are kept and return when you play offline.",ui::palette().secondary);
+            return;
+        }
+        const auto party=companion_party();
+        // A standalone settings editor may explicitly configure P1. Always
+        // leave someone to start the game when filling seats automatically.
+        const CompanionParty quick{party.reserved?party.reserved:1u};
+        const int next=quick.next(s);
+        const unsigned count=party.count(s),capacity=party.capacity();
+        const std::string title=std::string(squad_humans?"Local party":"Companions")+"   /   "+
+            (capacity?std::to_string(count)+" of "+std::to_string(capacity)+" ready":"All seats taken");
+        section(title.c_str());
+        rows().roster=true;
+        if(!capacity)note("All seats belong to players. A seat must open before a companion can join.",ui::palette().secondary);
+        else if(squad_humans&&ImGui::GetIO().DisplaySize.y>=ui::px(480))
+            note("Pick a hero or use Auto. A friend can press Attack or the D-pad on that controller to take over.",ui::palette().secondary);
+        else if(!squad_humans)
+            note("For offline play: single player, couch co-op and split screen. Online and LAN games are players only.",ui::palette().secondary);
+        if(next>=0){
+            const bool multiple=quick.capacity()-quick.count(s)>1;
+            const std::string help="Add a companion to player "+std::to_string(next+1)+
+                (multiple?". Fill adds one to every open seat and keeps your picks.":". Auto class picks a hero for you.");
+            row("Quick setup",help.c_str(),[&](float width){
+                const float w=multiple?(width-8)*0.5f:width;
+                const bool add=ui::button(w<122?"Add###one":"Add one###one",ui::Kind::Primary,w);
+                focus_first_control();
+                bool fill=false;
+                if(multiple){
+                    ImGui::SameLine(0,ui::px(8));
+                    fill=ui::button(w<150?"Fill###fill":"Fill open seats###fill",ui::Kind::Secondary,w);
+                }
+                if(add||fill){
+                    quick.recruit(s,fill);
+                    if(quick.next(s)<0)focus_content=true;
+                }
+            });
+        }
+        int open_seat=-1;
+        for(int n=0;n<4;++n){
+            const std::string label="Player "+std::to_string(n+1);
+            if(!party.available(n)){
+                row(label.c_str(),"Reserved for a human player.",[&](float){words("Human player",ui::palette().accent,ui::size::kBody);},nullptr,false);
+                continue;
+            }
+            const std::string key="companion_p"+std::to_string(n+1);
+            const auto &value=s.*CompanionParty::slots[n];
+            const bool occupied=party.assigned(s,n);
+            const char *help=!occupied?"Pick a hero to add a companion, or use Add for an automatic pick.":
+                value=="auto"?"Auto class picks an unused hero to balance melee and ranged classes.":
+                "Changes take effect the next time this companion chooses a hero.";
+            setting_row(key.c_str(),label.c_str(),help,[&](float width){
+                const float action=std::clamp(width*0.28f,96.f,150.f);
+                const int pick=companion_choice(value);
+                const char *name=pick>=0?character_choices[pick].name:pick==-1?"Auto class":"Pick hero";
+                if(hero_button(name,"###class",ui::Kind::Secondary,width-action-8))open_seat=n;
+                focus_first_control();
+                ImGui::SameLine(0,ui::px(8));
+                if(ui::button(occupied?"Remove###seat":"Add###seat",occupied?ui::Kind::Ghost:ui::Kind::Secondary,action))
+                    party.toggle(s,n);
+                if(ImGui::IsItemHovered()||(ImGui::IsItemFocused()&&GImGui->NavCursorVisible))
+                    rows().companion_hint=occupied?"Remove only this companion when you save.":
+                        "Add a companion here and let the game choose a class.";
+            });
+        }
+        if(open_seat>=0){
+            class_seat=open_seat;
+            const int pick=companion_choice(s.*CompanionParty::slots[class_seat]);
+            hero_page=0;
+            while(pick>=hero_pages[hero_page].end)++hero_page;
+            ImGui::OpenPopup("##companion-class");
+        }
+        companion_picker(party);
+        if(party.count(s)){
+            row("Clear party","Remove all companions when you save. Human players keep their seats.",[&](float width){
+                if(ui::button("Remove all",ui::Kind::Ghost,width)){
+                    party.dismiss(s);focus_content=true;
+                }
+            });
+        }
+        if(squad_humans){
+            const bool changed=transaction.changed();
+            row("Finish",changed?"Save your companions and return.":"Return without changing your party.",[&](float width){
+                if(ui::button(changed?"Save & back###finish":"Back###finish",ui::Kind::Primary,width)){
+                    if(changed)apply_and_save();else close_after=true;
+                }
+            });
+        }
+        rows().roster=false;
+    }
     void coop_page(){
         auto &s=transaction.draft();
         note("Split screen (beta): each player has their own view. Changes show as soon as you apply them.",ui::palette().tertiary);
         section("Views");
         if(host_info().gpu_pipeline)split_screen_rows();   // the split views are drawn by the scene renderer
+        companion_rows();
         section("Shared rules");
-        setting_row("continue_countdown","Continue countdown","When on, a fallen hero's continue offer runs out after a few seconds, as in the arcade.",[&](float){
+        setting_row("continue_countdown","Continue countdown","Limit how long a fallen hero has to continue.",[&](float){
             if(ui::toggle("##continue_countdown",s.continue_countdown))s.continue_countdown=!s.continue_countdown;
         },party_fixed());
-        setting_row("boss_pace","Boss pace","How fast bosses go down. Arcade is the original: the same long fight for one hero as for four. Balanced halves a solo fight and shortens group fights; Fast cuts them to about a third.",[&](float width){
+        setting_row("boss_pace","Boss pace","Balanced shortens solo fights most. Fast cuts fights to about a third.",[&](float width){
             static const std::vector<const char*> values={"arcade","balanced","fast"};
             static const std::vector<std::string> names={"Arcade (original)","Balanced","Fast"};
             choice("##boss_pace",values,names,s.boss_pace,width);
@@ -1665,21 +1989,21 @@ struct PcMenu::Impl {
     }
     void cheats_page(){
         auto &s=transaction.draft();
-        note("Cheats change how the game plays. Only the code characters are on by default.",ui::palette().tertiary);
+        note("Cheats change how the game plays. Every cheat is off by default.",ui::palette().tertiary);
         section("Characters");
         // Peers do not exchange settings: a network session always keeps the original roster rule.
         const std::string blocked=gdl::pc_menu_multiplayer()?"paused during online and LAN play, so every player keeps the same roster":"";
         setting_row("cheat_unlock_characters","Unlock all characters",
-            "Every hidden hero can be chosen, as if each class had reached level 10. On the character select screen keep moving Left or Right past the end of the row: the cursor then walks through the eight hidden heroes too. Turbo also switches the hero under your cursor to its hidden twin and back.",
+            "Move past the last hero to find hidden classes. Press Turbo to switch between twins.",
             [&](float){if(ui::toggle("##unlock_characters",s.cheat_unlock_characters))s.cheat_unlock_characters=!s.cheat_unlock_characters;},blocked);
         // Only a model swap: allowed online and LAN, each player's own choice travels in their synced input.
         setting_row("code_characters","Code characters",
-            "Every player can pick the 26 secret code characters (Ice General, Sumner, Stick Figure and the rest) on the character select screen, each with its own portrait: keep moving Left or Right past the end of the row. They play as their base class and the game HUD shows that class name; only the look and the panel colour change. Off (default): only the arcade's initials and PIN codes. Works online and LAN too: it is your own choice for your hero, other players keep theirs.",
+            "Browse 26 extra looks past the last hero. Class abilities stay the same.",
             [&](float){if(ui::toggle("##code_characters",s.code_characters))s.code_characters=!s.code_characters;});
     }
 
     // ======== Frame: 5-Tab Header, Scrollable Page, Help Strip, Footer ========
-    bool request_back=false,open_leave_popup=false,close_after=false;
+    bool request_back=false,open_leave_popup=false,close_after=false,leave_on_confirm=false;
     float tab_glide=-1;
     void step_page(int direction){
         if(coop_only)return;
@@ -1695,7 +2019,7 @@ struct PcMenu::Impl {
     void header(ImDrawList *list,const ImRect &band,float s){
         const auto &c=ui::palette();
         // Local Co-op alone: one title in the tab's place.
-        static const char *const coop_names[]={"Local Co-op"};
+        const char *const coop_names[]={squad_humans?"Companions":"Local Co-op"};
         const char *const *names=coop_only?coop_names:tab_names;
         const int count=coop_only?1:int(tab_count),current=coop_only?0:page;
         // The tabs in the game's lettering; the open one in gold with a gem under it.
@@ -1768,26 +2092,146 @@ struct PcMenu::Impl {
     // has made them ("Generate preview images" at the end of the Enhancements page). Drawn at whole pixels: shrunk with an
     // area filter to the size that fits, or doubled with nearest sampling on large displays, never stretched.
     struct PreviewPictures {
-        ImTextureData *texture=nullptr;   // off | on, side by side, at the drawn size
+        static constexpr size_t kMaxCache=24;
+        struct CachedPair { std::string key; int w=0,h=0; bool ok=false; std::vector<uint32_t> rgba; };
+        struct DecodeRequest { std::string key; std::filesystem::path off,on; int w=0,h=0; };
+
+        ImTextureData *texture=nullptr;   // off | on, side by side, at the drawn size (2*w x h) in its top-left corner
         std::string loaded;               // option|size|generation the texture holds
         int w=0,h=0;bool ok=false;
         std::filesystem::path folder;std::string version;previews::Manifest manifest;
-        double checked=-10;unsigned generation=0;bool any=false;
+        previews::FolderIndex index;
+        std::string settings_file,build;
+        bool initialized=false;unsigned generation=0;bool any=false;
+
+        std::vector<CachedPair> lru;      // UI thread only (MRU at back)
+        std::mutex worker_mutex;
+        std::condition_variable worker_cv;
+        std::thread worker;
+        bool worker_stop=false,worker_has_req=false;
+        DecodeRequest pending_req;
+        std::string in_flight_key;
+        std::vector<CachedPair> completed;
+
+        ~PreviewPictures(){
+            {
+                std::lock_guard lock(worker_mutex);
+                worker_stop=true;
+            }
+            worker_cv.notify_one();
+            if(worker.joinable())worker.join();
+        }
+        static previews::Image fit_thumb(const previews::Image &im,int w,int h){
+            // A file of another size (damaged or foreign cache entry) is resampled, never indexed as a thumbnail.
+            if(im.w!=previews::kThumbW||im.h!=previews::kThumbH)return previews::downscale(im,w,h);
+            if(h==2*previews::kThumbH){ // nearest 2x
+                previews::Image out;out.w=w;out.h=h;out.rgba.resize(size_t(w)*size_t(h));
+                for(int y=0;y<h;++y)for(int x=0;x<w;++x)out.rgba[size_t(y)*size_t(w)+size_t(x)]=im.rgba[size_t(y/2)*size_t(im.w)+size_t(x/2)];
+                return out;
+            }
+            return h==im.h?im:previews::downscale(im,w,h);
+        }
+        void ensure_worker(){
+            if(worker.joinable())return;
+            worker=std::thread([this]{
+                for(;;){
+                    DecodeRequest req;
+                    {
+                        std::unique_lock lock(worker_mutex);
+                        worker_cv.wait(lock,[this]{return worker_stop||worker_has_req;});
+                        if(worker_stop)return;
+                        req=std::move(pending_req);
+                        worker_has_req=false;
+                        in_flight_key=req.key;
+                    }
+                    CachedPair res;res.key=req.key;res.w=req.w;res.h=req.h;
+                    previews::Image off,on;
+                    if(previews::read_png(req.off,off)&&previews::read_png(req.on,on)){
+                        const previews::Image a=fit_thumb(off,req.w,req.h),b=fit_thumb(on,req.w,req.h);
+                        res.rgba.resize(size_t(2*req.w)*size_t(req.h));
+                        for(int y=0;y<req.h;++y){
+                            std::memcpy(&res.rgba[size_t(y)*size_t(2*req.w)],&a.rgba[size_t(y)*size_t(req.w)],size_t(req.w)*4);
+                            std::memcpy(&res.rgba[size_t(y)*size_t(2*req.w)+size_t(req.w)],&b.rgba[size_t(y)*size_t(req.w)],size_t(req.w)*4);
+                        }
+                        res.ok=true;
+                    }
+                    {
+                        std::lock_guard lock(worker_mutex);
+                        in_flight_key.clear();
+                        completed.push_back(std::move(res));
+                    }
+                }
+            });
+        }
+        void drain_completed(){
+            std::vector<CachedPair> done;
+            {
+                std::lock_guard lock(worker_mutex);
+                if(completed.empty())return;
+                done.swap(completed);
+            }
+            for(auto &item:done){
+                auto it=std::find_if(lru.begin(),lru.end(),[&](const CachedPair &e){return e.key==item.key;});
+                if(it!=lru.end())*it=std::move(item);
+                else{
+                    if(lru.size()>=kMaxCache)lru.erase(lru.begin());
+                    lru.push_back(std::move(item));
+                }
+            }
+        }
+        void request_decode(const std::string &key,const std::filesystem::path &off,const std::filesystem::path &on,int rw,int rh){
+            ensure_worker();
+            {
+                std::lock_guard lock(worker_mutex);
+                if(in_flight_key==key||(worker_has_req&&pending_req.key==key))return;
+                pending_req=DecodeRequest{key,off,on,rw,rh};
+                worker_has_req=true;
+            }
+            worker_cv.notify_one();
+        }
+        // One texture of the largest pair size (2 x 640 by 360) for the whole session; a pair fills its top-left corner and
+        // the draw takes its UVs from the texture's size. Re-Create()ing a live texture on a size change (another UI scale
+        // or help band height) gave it a new presenter id and leaked the old slot (audit c_ui-5, 2026-12-17).
+        void upload_pair(const CachedPair &pair){
+            constexpr int kTexW=4*previews::kThumbW,kTexH=2*previews::kThumbH;
+            const int tw=std::min(2*pair.w,kTexW),th=std::min(pair.h,kTexH);
+            if(tw<=0||th<=0||pair.rgba.size()<size_t(2*pair.w)*size_t(pair.h))return;
+            if(!texture){
+                texture=IM_NEW(ImTextureData)();
+                texture->Create(ImTextureFormat_RGBA32,kTexW,kTexH);
+                ImGui::RegisterUserTexture(texture);
+            }
+            for(int y=0;y<th;++y)std::memcpy(texture->GetPixelsAt(0,y),pair.rgba.data()+size_t(y)*size_t(2*pair.w),size_t(tw)*4);
+            if(texture->Status==ImTextureStatus_OK||texture->Status==ImTextureStatus_WantUpdates){   // a pending update stays an update: WantCreate on a live texture leaks its presenter slot
+                const ImTextureRect r{0,0,uint16_t(tw),uint16_t(th)};
+                texture->Updates.resize(0);
+                texture->Updates.push_back(r);texture->UpdateRect=r;texture->SetStatus(ImTextureStatus_WantUpdates);
+            }else if(texture->Status!=ImTextureStatus_WantCreate)texture->SetStatus(ImTextureStatus_WantCreate);
+            w=pair.w;h=pair.h;ok=true;
+        }
     } pictures;
     void preview_refresh(){
         const auto &info=host_info();
         const unsigned generation=previews::job_generation();
-        if(ImGui::GetTime()-pictures.checked<1.0&&generation==pictures.generation)return;
-        pictures.checked=ImGui::GetTime();pictures.generation=generation;
-        pictures.folder=previews::cache_folder(info.settings_file);
-        pictures.version=previews::cache_version(info.build);
-        previews::load_manifest(pictures.folder,pictures.manifest);
+        if(!pictures.initialized||generation!=pictures.generation||info.settings_file!=pictures.settings_file||info.build!=pictures.build){
+            pictures.initialized=true;
+            pictures.generation=generation;
+            pictures.settings_file=info.settings_file;
+            pictures.build=info.build;
+            pictures.folder=previews::cache_folder(info.settings_file);
+            pictures.version=previews::cache_version(info.build);
+            previews::load_manifest(pictures.folder,pictures.manifest);
+            pictures.index=previews::scan_folder(pictures.folder,pictures.version);
+            pictures.lru.clear();
+            pictures.loaded.clear();
+            pictures.ok=false;
+        }
         const auto state=previews::job_status().state;
         pictures.any=pictures.manifest.version==pictures.version||state==previews::JobState::Running||state==previews::JobState::Cancelling;
     }
     // Whether the Enhancements help strip is drawn tall enough for the pictures.
     bool preview_band(){
-        if(page!=TEnhancements)return false;
+        if(page!=TEnhancements||current_group()==0||ImGui::GetIO().DisplaySize.y<480)return false;
         preview_refresh();
         return pictures.any;
     }
@@ -1797,7 +2241,7 @@ struct PcMenu::Impl {
         note.clear();
         if(key.empty()||!graphics_option(key.c_str())||!preview_band())return 0;
         const bool running=previews::job_status().state==previews::JobState::Running;
-        const auto p=previews::preview_for(key,pictures.folder,pictures.version,pictures.manifest,running);
+        const auto p=previews::preview_for(key,pictures.folder,pictures.version,pictures.manifest,running,&pictures.index);
         note=p.note;
         if(p.status!=previews::OptionPreview::Status::Ready)return 0;
         const auto &c=ui::palette();
@@ -1808,41 +2252,29 @@ struct PcMenu::Impl {
         if(h<36)return 0;
         const int w=h*previews::kThumbW/previews::kThumbH;
         const std::string want=key+"|"+std::to_string(h)+"|"+std::to_string(pictures.generation);
-        if(pictures.loaded!=want){
-            pictures.loaded=want;pictures.ok=false;
-            previews::Image off,on;
-            if(previews::read_png(p.off,off)&&previews::read_png(p.on,on)){
-                const auto fit=[&](const previews::Image &im){
-                    if(h==2*previews::kThumbH){ // nearest 2x
-                        previews::Image out;out.w=w;out.h=h;out.rgba.resize(size_t(w)*size_t(h));
-                        for(int y=0;y<h;++y)for(int x=0;x<w;++x)out.rgba[size_t(y)*size_t(w)+size_t(x)]=im.rgba[size_t(y/2)*size_t(im.w)+size_t(x/2)];
-                        return out;
-                    }
-                    return h==im.h?im:previews::downscale(im,w,h);
-                };
-                const previews::Image a=fit(off),b=fit(on);
-                if(!pictures.texture){
-                    pictures.texture=IM_NEW(ImTextureData)();
-                    pictures.texture->Create(ImTextureFormat_RGBA32,4*previews::kThumbW,2*previews::kThumbH);
-                    ImGui::RegisterUserTexture(pictures.texture);
-                }
-                ImTextureData *t=pictures.texture;
-                for(int y=0;y<h;++y){
-                    std::memcpy(t->GetPixelsAt(0,y),&a.rgba[size_t(y)*size_t(w)],size_t(w)*4);
-                    std::memcpy(t->GetPixelsAt(w,y),&b.rgba[size_t(y)*size_t(w)],size_t(w)*4);
-                }
-                if(t->Status==ImTextureStatus_OK){
-                    const ImTextureRect r{0,0,uint16_t(2*w),uint16_t(h)};
-                    t->Updates.push_back(r);t->UpdateRect=r;t->SetStatus(ImTextureStatus_WantUpdates);
-                }else if(t->Status!=ImTextureStatus_WantCreate)t->SetStatus(ImTextureStatus_WantCreate);
-                pictures.w=w;pictures.h=h;pictures.ok=true;
+        pictures.drain_completed();
+        bool have_image=false;
+        if(pictures.loaded==want){
+            if(!pictures.ok)return 0;
+            have_image=pictures.texture!=nullptr;
+        }else{
+            auto it=std::find_if(pictures.lru.begin(),pictures.lru.end(),[&](const PreviewPictures::CachedPair &e){return e.key==want;});
+            if(it!=pictures.lru.end()){
+                // LRU hit: promote to most-recently-used and upload immediately (0 disk I/O).
+                if(it+1!=pictures.lru.end())std::rotate(it,it+1,pictures.lru.end());
+                const auto &hit=pictures.lru.back();
+                pictures.loaded=want;
+                if(hit.ok){pictures.upload_pair(hit);have_image=true;}
+                else{pictures.ok=false;return 0;}
+            }else{
+                // Cache miss: decode/downscale off the UI thread; hold the framed slot so layout stays steady.
+                pictures.request_decode(want,p.off,p.on,w,h);
             }
         }
-        if(!pictures.ok||!pictures.texture)return 0;
         const float gap=std::round(10*s),rim=std::max(1.0f,std::round(2*s));
         const float total=2*(w+2*rim)+gap;
         const float x0=std::round(band.Max.x-total),y0=std::round(band.Min.y+std::round(12*s));
-        const float tw=float(pictures.texture->Width),th=float(pictures.texture->Height);
+        const float tw=have_image?float(pictures.texture->Width):1.0f,th=have_image?float(pictures.texture->Height):1.0f;
         for(int k=0;k<2;++k){
             const float x=x0+k*(w+2*rim+gap);
             const std::string &name=k?p.on_label:p.off_label;
@@ -1850,41 +2282,47 @@ struct PcMenu::Impl {
             const ImVec2 a(x+rim,std::round(y0+label+std::round(4*s))+rim),b(a.x+w,a.y+h);
             list->AddRect(a-ImVec2(rim*2,rim*2),b+ImVec2(rim*2,rim*2),IM_COL32(0,0,0,220),0,rim*2);
             list->AddRect(a-ImVec2(rim,rim),b+ImVec2(rim,rim),IM_COL32(150,142,160,255),0,rim);
-            list->AddImage(pictures.texture->GetTexRef(),a,b,ImVec2(k*w/tw,0),ImVec2((k+1)*w/tw,h/th));
+            if(have_image)list->AddImage(pictures.texture->GetTexRef(),a,b,ImVec2(k*w/tw,0),ImVec2((k+1)*w/tw,h/th));
+            else list->AddRectFilled(a,b,IM_COL32(14,12,18,220));
             gdl::ui_layout::item("help",std::string("preview_image")+char('0'+k),ImRect(a,b),float(w),float(w));
         }
         return total+std::round(16*s);
     }
-    // The Enhancements page's button: start, stop or resume the background job.
-    void preview_images_row(){
-        const auto &info=host_info();
-        const auto status=previews::job_status();
-        const bool running=status.state==previews::JobState::Running||status.state==previews::JobState::Cancelling;
-        preview_refresh();
-        std::string text="Renders each option off and at its strongest on a few sample levels of your own game, in the background "
-                         "(a few minutes, no window). The pictures stay on this PC beside your settings.";
-        if(running)text=status.message+" ("+std::to_string(status.done)+" of "+std::to_string(status.total)+" pictures). You can keep playing.";
-        else if(status.state==previews::JobState::Failed||status.state==previews::JobState::Cancelled||status.state==previews::JobState::Finished)text=status.message+".";
-        else if(pictures.manifest.version==pictures.version&&pictures.manifest.complete)text="Preview images are ready. Generate again to remake them.";
-        section("Preview images");
-        row("Option preview images",text.c_str(),[&](float width){
-            const char *label=status.state==previews::JobState::Cancelling?"Stopping...":running?"Stop":"Generate preview images";
-            if(ui::button(label,running?ui::Kind::Ghost:ui::Kind::Secondary,width,status.state!=previews::JobState::Cancelling&&!info.executable.empty())){
-                if(running)previews::cancel_job();
-                else{
-                    previews::JobConfig config;
-                    config.executable=info.executable;config.settings_file=info.settings_file;config.build=info.build;
-                    const auto rt=pc_menu_ray_tracing_status();
-                    config.hardware.ray_tracing=rt.available?-1:0;config.hardware.ray_tracing_reason=rt.reason;
-                    if(const char *root=std::getenv("GDL_DATA_ROOT"))config.data_root=root;
-                    config.disk_image=info.disk_image;config.rom_archive=info.rom_archive;
-                    std::string why;
-                    if(previews::start_job(config,&why))set_feedback("Preparing preview images in the background");
-                    else error="Could not start preview images: "+why;
-                    pictures.checked=-10;
-                }
+
+    std::string squad_shortcut(bool send,unsigned humans)const{
+        using Device=ui_layout::Device;
+        const auto device=prompt_device();
+        const auto &keys=send?squad_bindings.send_keys:squad_bindings.keys;
+        const auto &codes=send?RallyBindings::send_codes:RallyBindings::codes;
+        const auto &triggers=send?squad_bindings.send_triggers:squad_bindings.triggers;
+        const char *prefix="P";
+        unsigned pads=0;
+        std::string result;
+        for(unsigned p=0;p<4;++p)if(humans&(1u<<p)){
+            const unsigned c=squad_controls[p];
+            if(c>=4)continue;
+            if(triggers[c]&&transaction.draft().gamepad_devices[c]!="none"&&(device!=Device::Keyboard||!keys[c])){
+                pads|=1u<<p;
+            }else if(keys[c]){
+                if(!result.empty())result+=", ";
+                result+=SDL_GetScancodeName(codes[c]);
+                if(humans!=(1u<<p))result+=std::string(" (")+prefix+std::to_string(p+1)+")";
             }
-        });
+        }
+        if(pads){
+            if(!result.empty())result+=", ";
+            result+=device==Device::PlayStation?(send?"R2":"L2"):device==Device::Nintendo?(send?"ZR":"ZL"):
+                    device==Device::Xbox?(send?"RT":"LT"):(send?"Right trigger":"Left trigger");
+            if(pads!=humans){
+                result+=" (";
+                for(unsigned p=0;p<4;++p)if(pads&(1u<<p)){
+                    if(result.back()!='(')result+=", ";
+                    result+=prefix+std::to_string(p+1);
+                }
+                result+=")";
+            }
+        }
+        return result;
     }
 
     void help_strip(ImDrawList *list,const ImRect &band,float s){
@@ -1902,21 +2340,43 @@ struct PcMenu::Impl {
         std::string detail,cost;
         if(info&&!info->key.empty()&&info->usable){
             const std::string t=info->timing;
-            if(t=="preview")detail=can_preview()?"Previewed live on the paused game":"Applies with Apply";
-            else if(t=="play")detail="Applies with Apply; seen in play";
+            if(t=="preview")detail=can_preview()?"Previewed live on the paused game":"On save";
+            else if(t=="play")detail="Visible in gameplay";
             else if(t=="restart")detail="Applies at next start";
             else if(t=="confirm")detail="Asks to keep or revert";
-            else if(t=="apply")detail="Applies with Apply";
+            else if(t=="apply")detail="On save";
             if(info->cost!=GpuCost::None)cost=std::string("GPU cost: ")+gpu_cost_name(info->cost);
         }
         std::string picture_note;
         const float pictures_w=info&&info->usable?preview_images(list,band,s,info->key,picture_note):0.0f;
         if(!picture_note.empty())cost=picture_note;   // the cost chip is also on the row label
         const float top=band.Min.y+std::round(12*s),right_w=std::round((band.GetWidth()-pictures_w)*0.30f);
-        const float left_w=band.GetWidth()-pictures_w-right_w-std::round(16*s);
-        std::string body=info?(info->text.empty()?info->label:info->text):std::string(gdl::ui_layout::gamepad_last()?"Select an option to see details. LB / RB switches tabs.":"Hover or select an option for details. Click tabs or press Q / E to switch.");
-        if(info&&info->text.size()<90){const char *effect=row_effect(info->key);if(*effect&&body.find(effect)==std::string::npos)body+=std::string(" ")+effect;}
-        const auto lines=two_lines(body,left_w,ui::Font::Regular,ui::size::kDetail+0.5f);
+        float left_w=band.GetWidth()-pictures_w-right_w-std::round(16*s);
+        std::string body=info?(info->text.empty()?info->label:info->text):
+            sections().empty()?"Select an option to see what it does.":
+            gdl::ui_layout::gamepad_last()?"LB and RB switch tabs. LT and RT switch categories.":
+            "Choose a section above or press [ and ]. Q and E switch categories.";
+
+        if(r.companion_hint)body=r.companion_hint;
+        if(class_seat>=0)body="Use the arrows below the heroes to browse alter egos and secret characters.";
+        // Gamepad navigation always has a focused row. Finish can give its two lines to the commands.
+        std::vector<std::string> lines;
+        // Companion orders are offline only: a party's menus never show the LT/RT squad commands.
+        const unsigned humans=squad_humans&&!gdl::pc_menu_multiplayer()?companion_party().reserved&15u:0u;
+        if(humans&&humans!=15u&&(!info||info->label=="Finish")&&!r.companion_hint&&class_seat<0){
+            const auto send=squad_shortcut(true,humans),regroup=squad_shortcut(false,humans);
+            if(status.empty())left_w=band.GetWidth();
+            const auto command=[&](const std::string &binding,const char *action,const char *compact,const char *blocked){
+                if(binding.empty()){lines.emplace_back(blocked);return;}
+                const std::string full=binding+"   "+action;
+                lines.push_back(ui::text_size(full.c_str(),ui::Font::Regular,ui::size::kDetail+0.5f).x<=left_w?
+                    full:binding+"  "+compact);
+            };
+            command(send,"Target an enemy or send allies where you aim.","Target or send ahead.",
+                    "Free the right trigger in Controls to send allies.");
+            command(regroup,"Regroup for help.","Regroup.",
+                    "Free the left trigger in Controls to regroup.");
+        }else lines=two_lines(body,left_w,ui::Font::Regular,ui::size::kDetail+0.5f);
         float y=top;
         for(size_t i=0;i<lines.size();++i){
             const ImVec2 e=gdl::ui_layout::text(list,"help","help"+std::to_string(i),ImVec2(band.Min.x,y),lines[i],ui::Font::Regular,ui::size::kDetail+0.5f,info?c.text:c.tertiary,left_w);
@@ -1932,7 +2392,7 @@ struct PcMenu::Impl {
         };
         // Two lines at most: the status (or else when the option takes effect), then its default when it differs
         // (or else its GPU cost, or else when it takes effect).
-        const bool show_default=info&&!info->key.empty()&&info->usable&&info->non_default&&picture_note.empty();
+        const bool show_default=!squad_humans&&info&&!info->key.empty()&&info->usable&&info->non_default&&picture_note.empty();
         if(!status.empty())right_text("status",status,status_color,ui::Font::Semibold);
         else if(!detail.empty())right_text("detail",detail,c.tertiary,ui::Font::Regular);
         if(show_default)right_text("default","Default: "+info->default_value,c.tertiary,ui::Font::Regular);
@@ -1942,22 +2402,28 @@ struct PcMenu::Impl {
 
     void footer(ImDrawList *list,const ImRect &band,float s){
         const auto d=prompt_device();
-        const bool changed=transaction.changed();
-        enum Act{ASelect,ABack,APage,AApply,ARevert,ADefault,ACompare,ARevertTab};
+        const bool changed=class_seat<0&&transaction.changed();
+        enum Act{ASelect,ABack,APage,ASection,AApply,ARevert,ADefault,ACompare,ARevertTab};
         std::vector<gdl::ui_layout::Prompt> items;std::vector<Act> acts;
         items.push_back({theme::Prompt::Confirm,-1,"Enter",nullptr,"Select"});acts.push_back(ASelect);
-        items.push_back({theme::Prompt::Back,-1,"Esc",nullptr,host.close_label=="Resume game"?"Resume":"Back"});acts.push_back(ABack);
-        if(!coop_only){items.push_back({theme::Prompt::PagePrev,int(theme::Prompt::PageNext),"Q","E","Tab"});acts.push_back(APage);}
+        items.push_back({theme::Prompt::Back,-1,"Esc",nullptr,class_seat<0&&!squad_humans&&host.close_label=="Resume game"?"Resume":"Back"});acts.push_back(ABack);
+        if(class_seat<0&&!coop_only){
+            items.push_back({theme::Prompt::Before,int(theme::Prompt::After),"Q","E","Category"});acts.push_back(APage);
+            if(!sections().empty()){items.push_back({theme::Prompt::PagePrev,int(theme::Prompt::PageNext),"[","]","Tab"});acts.push_back(ASection);}
+        }
         if(changed){
             // options extras: Revert tab (this tab's changes), and Revert all when other tabs have changes too
-            const bool here=tab_changed(page),elsewhere=changes_elsewhere();
-            items.push_back({theme::Prompt::Alternate,-1,"Ctrl+S",nullptr,"Apply & Save"});acts.push_back(AApply);
-            items.push_back({theme::Prompt::Select,-1,"Ctrl+Z",nullptr,here?"Revert tab":"Revert all"});acts.push_back(here?ARevertTab:ARevert);
-            if(here&&elsewhere){items.push_back({theme::Prompt::Start,-1,"Ctrl+Shift+Z",nullptr,"Revert all"});acts.push_back(ARevert);}
+            const bool here=!squad_humans&&tab_changed(page);
+            items.push_back({theme::Prompt::Alternate,-1,"Ctrl+S",nullptr,squad_humans?"Save & back":"Apply & Save"});acts.push_back(AApply);
+            items.push_back({theme::Prompt::Select,-1,"Ctrl+Z",nullptr,squad_humans?"Undo changes":here?"Revert tab":"Revert all"});acts.push_back(here?ARevertTab:ARevert);
+            if(here&&changes_elsewhere()){items.push_back({theme::Prompt::Start,-1,"Ctrl+Shift+Z",nullptr,"Revert all"});acts.push_back(ARevert);}
         }
         // Hold to compare the paused game with the saved settings (Before) and with the changes (After).
-        if(can_preview()&&(page==TEnhancements||previewed)){items.push_back({theme::Prompt::Before,int(theme::Prompt::After),"C","V","Before / After"});acts.push_back(ACompare);}
-        if(last_focus_valid&&last_focus.non_default&&last_focus.usable&&!last_focus.key.empty()){items.push_back({theme::Prompt::Extra,-1,"Del",nullptr,"Default"});acts.push_back(ADefault);}
+        if(can_preview()&&(page==TEnhancements||previewed)&&d==gdl::ui_layout::Device::Keyboard){items.push_back({theme::Prompt::Before,int(theme::Prompt::After),"C","V","Before / After"});acts.push_back(ACompare);}
+        if(class_seat<0&&last_focus_valid&&last_focus.non_default&&last_focus.usable&&!last_focus.key.empty()){
+            items.push_back({theme::Prompt::Extra,-1,"Del",nullptr,last_focus.key.rfind("companion_p",0)==0?"Remove":"Default"});
+            acts.push_back(ADefault);
+        }
         const float ph=std::round(24*s);
         std::vector<ImRect> rects;
         const float used=gdl::ui_layout::prompts(list,ImVec2(band.Min.x,band.Min.y+std::round((band.GetHeight()-ph)*0.5f)),ph,band.GetWidth(),items,d,false,&rects);
@@ -1973,12 +2439,13 @@ struct PcMenu::Impl {
             }
         }
         hairline(list,band.Min.x,band.Max.x,band.Min.y);
-        if(transaction.requires_revert()||binding_dialog!=BindingDialog::None)return;
+        if(class_seat>=0||transaction.requires_revert()||binding_dialog!=BindingDialog::None)return;
         const int clicked=gdl::ui_layout::prompt_clicks(rects);
         if(clicked<0)return;
         switch(acts[size_t(clicked)]){
         case ABack:request_back=true;break;
         case APage:step_page(ImGui::GetIO().MousePos.x>(rects[size_t(clicked)].Min.x+rects[size_t(clicked)].Max.x)*0.5f?1:-1);break;
+        case ASection:step_section(ImGui::GetIO().MousePos.x>(rects[size_t(clicked)].Min.x+rects[size_t(clicked)].Max.x)*0.5f?1:-1);break;
         case AApply:feedback.clear();error.clear();apply_and_save();break;
         case ARevert:revert_all();break;
         case ARevertTab:revert_tab();break;
@@ -1991,7 +2458,7 @@ struct PcMenu::Impl {
     void reset_focused(){
         if(last_focus_valid&&!last_focus.key.empty()&&last_focus.usable&&last_focus.non_default){
             row_reset(transaction.draft(),last_focus.key,last_focus.player);
-            set_feedback(last_focus.label+" reset to default");transaction.clear_message();
+            set_feedback(last_focus.label+(last_focus.key.rfind("companion_p",0)==0?" companion removed":" reset to default"));transaction.clear_message();
         }
     }
     double feedback_time=-10;
@@ -2006,9 +2473,14 @@ struct PcMenu::Impl {
         if(ImGui::BeginPopupModal("Unsaved changes##gdl",nullptr,ImGuiWindowFlags_NoTitleBar|ImGuiWindowFlags_NoSavedSettings|ImGuiWindowFlags_NoMove)){
             ImGuiWindow *w=ImGui::GetCurrentWindow();
             gdl::ui_layout::region("modal",ImRect(w->Pos,w->Pos+w->Size));
-            ui::text("Keep your changes?",ui::Font::Semibold,ui::size::kLead,ui::palette().text);ui::gap(14);
+            ui::text(squad_humans?"Save your companions?":"Keep your changes?",ui::Font::Semibold,ui::size::kLead,ui::palette().text);ui::gap(14);
             const float bw=available_width();
-            if(ui::button("Apply and leave",ui::Kind::Primary,bw)){apply_and_save();ImGui::CloseCurrentPopup();if(!transaction.changed())close_after=true;}
+            if(ui::button(squad_humans?"Save & back":"Apply and leave",ui::Kind::Primary,bw)){
+                const auto result=apply_and_save();
+                ImGui::CloseCurrentPopup();
+                leave_on_confirm=result==SettingsTransaction::Result::Confirm;
+                if(result==SettingsTransaction::Result::Saved||result==SettingsTransaction::Result::Unchanged)close_after=true;
+            }
             ImGui::SetItemDefaultFocus();ui::gap(8);
             if(ui::button("Discard and leave",ui::Kind::Secondary,bw)){ImGui::CloseCurrentPopup();close_after=true;}
             ui::gap(8);
@@ -2048,6 +2520,7 @@ struct PcMenu::Impl {
             if(now==walk_last)++walk_same;else{walk_same=0;walk_last=now;}
             if(walk_same>=4||walk_steps>200){
                 walk_same=0;walk_steps=0;walk_last.clear();
+            if(current_group()+1<int(sections().size())){step_section(1);return;}
                 if((page+1)%tab_count==walk_tab_start){if(!walk_done){walk_done=true;std::cout<<"Nav walk: done"<<std::endl;}return;}
                 SDL_SetJoystickVirtualButton(pad,SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER,true);walk_button=SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER;
                 return;
@@ -2064,8 +2537,8 @@ struct PcMenu::Impl {
            ImGui::IsPopupOpen(nullptr,ImGuiPopupFlags_AnyPopupId|ImGuiPopupFlags_AnyPopupLevel))return;
         const auto &io=ImGui::GetIO();
         const bool keys=!io.WantTextInput&&!io.KeyCtrl&&!io.KeyAlt;
-        if(ImGui::IsKeyDown(ImGuiKey_GamepadL2)||(keys&&ImGui::IsKeyDown(ImGuiKey_C)))peek=Peek::Before;
-        else if(ImGui::IsKeyDown(ImGuiKey_GamepadR2)||(keys&&ImGui::IsKeyDown(ImGuiKey_V)))peek=Peek::After;
+        if(keys&&ImGui::IsKeyDown(ImGuiKey_C))peek=Peek::Before;
+        else if(keys&&ImGui::IsKeyDown(ImGuiKey_V))peek=Peek::After;
         else if(peek_prompt_valid&&ImGui::IsMouseDown(ImGuiMouseButton_Left)&&peek_prompt.Contains(io.MousePos)&&peek_prompt.Contains(io.MouseClickedPos[0]))
             peek=io.MousePos.x<(peek_prompt.Min.x+peek_prompt.Max.x)*0.5f?Peek::Before:Peek::After;
     }
@@ -2103,7 +2576,9 @@ struct PcMenu::Impl {
         theme::ensure_loaded(host_info().disk_image);
         theme::apply();
         if(high_contrast())ui::set_palette(&contrast_palette());   // options extras: high-contrast menu text
-        const float s=gdl::ui_layout::menu_scale_for(display,transaction.draft().ui_scale);
+        const float scale=transaction.draft().ui_scale;
+        const float base=gdl::ui_layout::menu_scale_for(display,scale);
+        const float s=squad_humans?std::max(base,1.35f*gdl::ui_layout::scale_for(display,scale)):base;
         ui::set_dark(true);ui::apply_style(s);ui::begin_frame(ImGui::GetIO().DeltaTime);
         g_tab=page;
         if(draw_gallery(s))return;
@@ -2111,20 +2586,31 @@ struct PcMenu::Impl {
         auto &r=rows();
         r.draft=&transaction.draft();r.saved=&transaction.saved();r.player=player;r.keys.clear();
         r.focus_top=r.next_top;r.focus_window=r.next_window;r.focus_bottom=r.have_focus&&(g.NavCursorVisible||ImGui::GetActiveID()!=0)?r.next_bottom:-1.0f;
-        r.have_focus=r.have_hover=false;r.next_bottom=-1;
-        const int drawn_page=page;
+        r.have_focus=r.have_hover=false;r.next_bottom=-1;r.companion_hint=nullptr;
+        r.saw_first_row=false;r.seen_nav_id=0;
+        r.scroll_override=std::getenv("GDL_MENU_SCROLL")!=nullptr;
+        r.nav_moved_y=ImGui::IsKeyPressed(ImGuiKey_UpArrow)||ImGui::IsKeyPressed(ImGuiKey_DownArrow)||
+            ImGui::IsKeyPressed(ImGuiKey_GamepadDpadUp)||ImGui::IsKeyPressed(ImGuiKey_GamepadDpadDown)||
+            ImGui::IsKeyPressed(ImGuiKey_GamepadLStickUp)||ImGui::IsKeyPressed(ImGuiKey_GamepadLStickDown);
+
         if(!busy_last&&!transaction.requires_revert()&&binding_dialog==BindingDialog::None){
             auto &io=ImGui::GetIO();
-            int direction=int(ImGui::IsKeyPressed(ImGuiKey_GamepadR1,false))-int(ImGui::IsKeyPressed(ImGuiKey_GamepadL1,false));
+            int direction=int(ImGui::IsKeyPressed(ImGuiKey_GamepadR2,false))-int(ImGui::IsKeyPressed(ImGuiKey_GamepadL2,false));
             if(!io.WantTextInput&&!io.KeyCtrl)direction+=int(ImGui::IsKeyPressed(ImGuiKey_E,false))-int(ImGui::IsKeyPressed(ImGuiKey_Q,false));
             if(io.KeyCtrl&&ImGui::IsKeyPressed(ImGuiKey_Tab,false))direction+=io.KeyShift?-1:1;
             if(direction)step_page(direction>0?1:-1);
+            else if(!io.WantTextInput){
+                const bool next=ImGui::IsKeyPressed(ImGuiKey_RightBracket,false)||ImGui::IsKeyPressed(ImGuiKey_GamepadR1,false);
+                const bool prev=ImGui::IsKeyPressed(ImGuiKey_LeftBracket,false)||ImGui::IsKeyPressed(ImGuiKey_GamepadL1,false);
+                const int step=int(next)-int(prev);
+                if(step&&!io.KeyCtrl&&!io.KeyAlt)step_section(step);
+            }
             const bool reset=ImGui::IsKeyPressed(ImGuiKey_GamepadFaceUp,false)||(!io.WantTextInput&&ImGui::IsKeyPressed(ImGuiKey_Delete,false));
             if(reset)reset_focused();
             // options extras: View / Ctrl+Z revert this tab (or all when it has none), Start (Menu) / Ctrl+Shift+Z revert all
             const bool every=ImGui::IsKeyPressed(ImGuiKey_GamepadStart,false)||(io.KeyCtrl&&io.KeyShift&&!io.WantTextInput&&ImGui::IsKeyPressed(ImGuiKey_Z,false));
             const bool revert=!every&&(ImGui::IsKeyPressed(ImGuiKey_GamepadBack,false)||(io.KeyCtrl&&!io.WantTextInput&&ImGui::IsKeyPressed(ImGuiKey_Z,false)));
-            if(every&&transaction.changed())revert_all();
+            if((every||(squad_humans&&revert))&&transaction.changed())revert_all();
             else if(revert&&transaction.changed())revert_smart();
             const bool apply=ImGui::IsKeyPressed(ImGuiKey_GamepadFaceLeft,false)||(io.KeyCtrl&&ImGui::IsKeyPressed(ImGuiKey_S,false));
             if(apply&&transaction.changed()){feedback.clear();error.clear();apply_and_save();}
@@ -2133,11 +2619,12 @@ struct PcMenu::Impl {
         if(request_back){request_back=false;if(!ImGui::IsPopupOpen(nullptr,ImGuiPopupFlags_AnyPopupId|ImGuiPopupFlags_AnyPopupLevel))back();if(!opened)return;}
         load_test_scene();
         read_peek();
-        gdl::ui_layout::begin((std::string("options:")+(coop_only?"Local Co-op":tab_names[page])).c_str(),display);
+        gdl::ui_layout::begin((std::string("options:")+(squad_humans?"Companions":coop_only?"Local Co-op":tab_names[page])).c_str(),display);
         const auto f=gdl::ui_layout::make_frame(display,s,42,46,preview_band()?136.0f:48.0f);
-        const ImRect col_header=gdl::ui_layout::column(f.header,1120,s),col_body=gdl::ui_layout::column(f.body,1120,s);
-        const ImRect col_help=gdl::ui_layout::column(f.help,1120,s),col_footer=gdl::ui_layout::column(f.footer,1120,s);
-        const ImRect col_list(col_body.Min,ImVec2(col_body.Max.x,std::max(col_body.Min.y+1.0f,col_body.Max.y-std::round(14*s))));   // never negative: ImGui reads a negative child size as "the rest"
+        const float column_width=squad_humans?860.f:1120.f;
+        const ImRect col_header=gdl::ui_layout::column(f.header,column_width,s),col_body=gdl::ui_layout::column(f.body,column_width,s);
+        const ImRect col_help=gdl::ui_layout::column(f.help,column_width,s),col_footer=gdl::ui_layout::column(f.footer,column_width,s);
+        ImRect col_list(col_body.Min,ImVec2(col_body.Max.x,std::max(col_body.Min.y+1.0f,col_body.Max.y-std::round(14*s))));   // never negative: ImGui reads a negative child size as "the rest"
         gdl::ui_layout::region("header",col_header);gdl::ui_layout::region("body",col_body);
         gdl::ui_layout::region("help",col_help);gdl::ui_layout::region("footer",col_footer);
         // In a game session the game stays visible so applied changes are seen at once: only a light dim instead of the
@@ -2152,6 +2639,9 @@ struct PcMenu::Impl {
         ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding,ImVec2(0,0));
         ImGui::Begin("PC settings##gdl-root",nullptr,ImGuiWindowFlags_NoDecoration|ImGuiWindowFlags_NoMove|ImGuiWindowFlags_NoSavedSettings|ImGuiWindowFlags_NoScrollWithMouse|ImGuiWindowFlags_NoBackground|ImGuiWindowFlags_NoScrollbar);
         ImGuiWindow *root=ImGui::GetCurrentWindow();
+        // X / Square applies settings. Reserve it for the next input frame
+        // so ImGui's window switcher cannot clear row focus on release.
+        ImGui::SetKeyOwner(ImGuiKey_GamepadFaceLeft,root->ID);
         const float shell_inset=std::round(10*s);
         ImRect area=f.safe;
         if(game_behind){
@@ -2163,6 +2653,14 @@ struct PcMenu::Impl {
         theme::frame(root->DrawList,shell.Min,shell.Max);
         ImGui::BeginDisabled(transaction.requires_revert()||binding_dialog!=BindingDialog::None);
         header(root->DrawList,col_header,s);
+        section_bar(col_list,s);
+        const bool entering=page!=shown_page||current_group()!=shown_group||focus_content;
+        shown_page=page;shown_group=current_group();
+        if(entering){
+            ImGui::SetNextWindowScroll(ImVec2(0,0));
+            r.focus_bottom=-1;
+            r.last_nav_id=0;
+        }
 
         const float inset=std::round(12*s);
         const bool show_scrollbar=display.x>=640.0f;
@@ -2174,20 +2672,17 @@ struct PcMenu::Impl {
         ImGui::PushStyleColor(ImGuiCol_ScrollbarGrab,ui::fade(ui::palette().secondary,0.45f));
         ImGui::PushStyleColor(ImGuiCol_ScrollbarGrabHovered,ui::fade(ui::palette().accent,0.75f));
         ImGui::PushStyleColor(ImGuiCol_ScrollbarGrabActive,ui::palette().accent);
-        ImGui::BeginChild("##page-content",col_list.GetSize(),ImGuiChildFlags_AlwaysUseWindowPadding|ImGuiChildFlags_NavFlattened,
+        ImGui::BeginChild("##page-content",col_list.GetSize(),ImGuiChildFlags_AlwaysUseWindowPadding,
             show_scrollbar?ImGuiWindowFlags_None:ImGuiWindowFlags_NoScrollbar);
         content_window=ImGui::GetCurrentWindow();
-        if(page!=drawn_page||page!=shown_page){ImGui::SetScrollY(0);shown_page=page;}
+        if(entering||(request_focus&&open_frames<=1)){ImGui::SetWindowFocus();focus_content=true;}
         if(static const char *const scroll=std::getenv("GDL_MENU_SCROLL");scroll)ImGui::SetScrollY(ui::px(float(std::atof(scroll))));
-        if(request_focus&&open_frames<=1)focus_content=true;
-        if(focus_content){
-            focus_content=false;
-            if(const ImGuiID remembered=coop_only?0:page_focus[size_t(page)]){ImGui::SetFocusID(remembered,content_window);g.NavCursorVisible=true;}
-            else rows().focus_first=true;
-        }
-        if(auto &draft=transaction.draft();draft.preset!="custom"&&!preset_matches(draft,draft.preset))draft.preset="custom";
+        r.focus_first=focus_content;
+        focus_content=false;
+        if(auto &draft=transaction.draft();!squad_humans&&draft.preset!="custom"&&!preset_matches(draft,draft.preset))draft.preset="custom";
         g_tab=page;
-        if(coop_only)coop_page();
+        if(squad_humans)companion_rows();
+        else if(coop_only)coop_page();
         else switch(page){
             case TEnhancements:enhancements_page();break;
             case TAudio:audio_page();break;
@@ -2200,6 +2695,7 @@ struct PcMenu::Impl {
         const float scroll_y=ImGui::GetScrollY(),scroll_max=ImGui::GetScrollMaxY();
         const ImVec2 page_min=content_window->Pos,page_max=content_window->Pos+content_window->Size;
         ImGui::EndChild();
+        if(r.seen_nav_id)r.last_nav_id=r.seen_nav_id;
         ImGui::PopStyleColor(5);ImGui::PopStyleVar(2);
 
         {
@@ -2216,8 +2712,7 @@ struct PcMenu::Impl {
         footer(root->DrawList,col_footer,s);
         binding_popup();confirmation_popup();leave_dialog();profile_popup();quality_tick();
         if(close_after){close_after=false;close();}
-        nav_in_content=g.NavWindow&&in_window(g.NavWindow,content_window);
-        if(nav_in_content&&g.NavId)page_focus[size_t(page)]=g.NavId;
+
         busy_last=ImGui::IsPopupOpen(nullptr,ImGuiPopupFlags_AnyPopupId|ImGuiPopupFlags_AnyPopupLevel)||ImGui::GetActiveID()!=0||ImGui::GetIO().WantTextInput;
         last_focus=r.focus;last_focus_valid=r.have_focus&&g.NavCursorVisible;
         if(!last_focus_valid&&r.have_hover){last_focus=r.hover;last_focus_valid=true;}
@@ -2233,10 +2728,6 @@ struct PcMenu::Impl {
         if(++open_frames>=2)request_focus=false;
     }
 
-    bool in_window(ImGuiWindow *window,ImGuiWindow *ancestor)const{
-        for(;window;window=window->ParentWindow)if(window==ancestor)return true;
-        return false;
-    }
 
     bool draw_gallery(float s){
         static const std::string which=[]{const char *v=std::getenv("GDL_UI_GALLERY");return std::string(v?v:"");}();
@@ -2275,16 +2766,24 @@ void PcMenu::open(){
     impl->transaction.cancel();impl->transaction.clear_message();impl->feedback.clear();impl->error.clear();impl->opened=true;impl->request_focus=true;
     impl->previewed.reset();impl->highlight.reset();impl->peek=Impl::Peek::None;impl->restart_note.clear();impl->perf_at=-10;
     impl->coop_only=std::getenv("GDL_MENU_COOP")!=nullptr;   // diagnostic: the Local Co-op page alone
+    impl->squad_humans=0;impl->saved_squad=false;impl->class_seat=-1;
     impl->shown_page=-1;impl->open_frames=0;impl->open_on_page=false;impl->busy_last=false;impl->last_focus_valid=false;
-    impl->open_leave_popup=impl->request_back=impl->close_after=false;   // a close from the host must not leave a stale request for the next open
+    impl->open_leave_popup=impl->request_back=impl->close_after=impl->leave_on_confirm=false;   // a close from the host must not leave a stale request for the next open
     menu_theme::ensure_loaded(host_info().disk_image);
     if(const char *prompts=std::getenv("GDL_MENU_PROMPTS")){
         const std::string v=prompts;impl->gamepad_last=v!="keyboard";
         impl->pad_style=v=="playstation"?menu_theme::Pad::PlayStation:v=="nintendo"?menu_theme::Pad::Nintendo:menu_theme::Pad::Xbox;
     }
     if(const char *focus=std::getenv("GDL_MENU_FOCUS");focus&&std::string(focus)=="page")impl->focus_content=impl->open_on_page=true;
-    if(const char *start=std::getenv("GDL_MENU_PAGE")){const int number=std::atoi(start);if(number>=0&&number<page_count)impl->page=map_legacy_page(unsigned(number));}
+    if(const char *start=std::getenv("GDL_MENU_PAGE")){const int number=std::atoi(start);if(number>=0&&number<page_count)impl->select_legacy(unsigned(number));}
     if(const char *tab=std::getenv("GDL_MENU_TAB")){const int number=std::atoi(tab);if(number>=0&&number<tab_count)impl->page=number;}
+    // Offscreen checks can visit every section, including Show more rows.
+    if(const char *section=Impl::test_env("GDL_MENU_SECTION")){
+        const int group=std::atoi(section);
+        if(group>=0&&group<int(impl->sections().size()))impl->groups[impl->page]=group;
+    }
+    if(Impl::test_env("GDL_MENU_EXPAND")||Impl::test_env("GDL_MENU_HELP_KEY"))
+        impl->lighting_details=impl->world_details=impl->effect_details=impl->vibration_details=true;
     impl->focus_content=true;
     // Diagnostics for headless pictures (with GDL_MENU_TEST_SCENE, see Impl): GDL_MENU_TEST_DRAFT_LEVEL=0..3 puts that
     // enhancement preset into the draft (unsaved changes, previewed); GDL_MENU_TEST_RESTART_NOTE=1 changes Skip start-up
@@ -2306,6 +2805,16 @@ void PcMenu::open_coop(){
     open();
     impl->coop_only=true;impl->focus_content=true;impl->page=0;   // the co-op settings belong to General (tab_changed, Revert)
 }
+void PcMenu::open_companions(unsigned human_slots,std::array<uint8_t,4> controls){
+    if(impl->opened)return;
+    open_coop();
+    impl->squad_humans=human_slots;
+    // The squad editor doesn't edit bindings. Resolve them once on entry,
+    // accounting for players who changed slots on the hero select screen.
+    impl->squad_bindings.resolve(impl->transaction.draft());
+    impl->squad_controls=controls;
+}
+bool PcMenu::squad_saved()const{return impl->saved_squad;}
 bool PcMenu::close(){return impl->close();}
 bool PcMenu::is_open()const{return impl->opened;}
 void PcMenu::set_player_devices(const std::array<std::string,4> &ids){
@@ -2345,8 +2854,7 @@ bool PcMenu::apply_and_save_for_test(const PcSettings &draft,std::string &error)
 }
 void PcMenu::select_page(unsigned page){
     if(page>=unsigned(page_count))throw std::out_of_range("unknown settings page");
-    impl->page=map_legacy_page(page);
-    impl->focus_content=true;
+    impl->select_legacy(page);
 }
 void set_ui_gallery_hook(std::function<bool(const std::string&,float)> hook){gallery_hook()=std::move(hook);}
 int pc_menu_enhancement_level(const PcSettings &settings){return matching_enhancement_level(settings);}
@@ -2357,11 +2865,16 @@ PcSettings pc_menu_preview_settings(const PcSettings &saved,const PcSettings &dr
 }
 void PcMenu::set_close_label(const std::string &label){impl->host.close_label=label;}
 void set_pc_menu_host_info(PcMenuHostInfo info){host_info()=std::move(info);}
+std::vector<std::string> pc_menu_frame_rate_names(){
+    std::vector<std::string> names;
+    for(const unsigned cap:kRenderCaps)names.push_back(render_cap_name(cap));
+    return names;
+}
 std::string pc_menu_platform_block(const char *key){
     if(!key||host_info().gpu_pipeline)return {};
     static const char *const works[]={"hd_movies","hd_hud_textures"};   // read without the scene renderer (movies, front-end art)
     static const char *const needs[]={"widescreen","wide_gameplay","ambient_light","hdr","hdr_peak","hdr_paper_white","aa_mode","frame_generation",
-        "low_latency","hud_style","minimal_hud","crt_preset","colour_assist","hud_opacity","splitscreen_2p_layout","splitscreen_hud_size"};
+        "low_latency","hud_style","minimal_hud","crt_preset","colour_assist","hud_opacity","splitscreen_2p_layout","splitscreen_hud_size","title_cinematic_camera","motion_blur"};
     const auto in=[&](const char *const *list,size_t n){for(size_t i=0;i<n;++i)if(std::strcmp(list[i],key)==0)return true;return false;};
     if(in(works,std::size(works)))return {};
     if(in(needs,std::size(needs))||graphics_option(key))return "it needs the Direct3D 12 renderer, which this version of the game does not have";

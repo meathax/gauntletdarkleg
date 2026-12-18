@@ -10,8 +10,12 @@ public:
     using Clock=std::chrono::steady_clock;
     using TimePoint=Clock::time_point;
 
+    Clock::duration delay(TimePoint now,unsigned cap) const noexcept {
+        if(!cap||!scheduled_||cap!=cap_||now>=next_)return Clock::duration::zero();
+        return next_-now;
+    }
     bool due(TimePoint now,unsigned cap) const noexcept {
-        return !cap||!scheduled_||cap!=cap_||now>=next_;
+        return delay(now,cap)==Clock::duration::zero();
     }
     void begin_frame(TimePoint now,unsigned cap) noexcept {
         if(!cap){reset();return;}

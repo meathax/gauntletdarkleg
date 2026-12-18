@@ -3,7 +3,7 @@
 //   gdl_scene_render [--history SNAP0] SNAP [SNAP2] --disk roms/gauntdl.img --out PREFIX
 //        [--size WxH] [--aspect 4:3|16:9|21:9|W:H] [--msaa N] [--aniso N] [--mips]
 //        [--exact] [--snap] [--no-hud] [--no-particles] [--no-fog] [--fog-signed] [--no-gamma] [--no-3d]
-//        [--no-lightmaps] [--no-smoke-replay] [--wide-cull] [--margin F] [--check-cull]
+//        [--no-lightmaps] [--no-smoke-replay] [--wide-cull] [--margin F] [--check-cull] [--no-mirror-world]
 //        [--t LIST] [--switch-half] [--jitter] [--split-2d] [--raw] [--mv] [--mv-step F] [--mv-scale F]
 //        [--mv-check] [--bench N] [--shader-cache DIR] [--warp] [--only-type N]
 //        [--smoke float|replay|ratio] [--smoke-up nearest|bilinear|grain] [--no-depth-bias] [--no-uv-anim]
@@ -41,11 +41,13 @@
 #include "scene_driver.h"
 #include "scene_offscreen.h"
 #include "scene_renderer.h"
+#include "scene_weather.h"
 #include "scene_draw_distance.h"
 #include "player_camera.h"
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <cstdio>
 #include <map>
 #include <cstdlib>
@@ -86,6 +88,7 @@ void print_stats(const char* label, const RenderStats& s) {
         std::printf("%s: fluids drawn: %u lava batches, %u ice batches, %u ocean batches\n", label, s.lava_batches, s.ice_batches, s.ocean_batches);
     if (s.fluid_profile[16] || s.fluid_profile[18] || s.fluid_profile[9] || s.fluid_profile[8] || s.fluid_profile[19] || s.fluid_profile[17])
         std::printf("%s: fluids (pack batches): water %u, lava %u, ice %u, snow %u, fire %u, glass %u\n", label, s.fluid_profile[16], s.fluid_profile[18], s.fluid_profile[9], s.fluid_profile[8], s.fluid_profile[19], s.fluid_profile[17]);
+    if (s.water_runs) std::printf("%s: water mirrors: %u offscreen models submitted\n", label, s.water_hidden_models);
     if (s.relief_draws || s.displaced_draws || s.water_batches)
         std::printf("%s: surfaces: %u batches with relief, %u displaced, %u water batches in %u runs (%u ray traced)\n",
                     label, s.relief_draws, s.displaced_draws, s.water_batches, s.water_runs, s.water_rt_runs);
@@ -190,12 +193,13 @@ int main(int argc, char** argv) {
     if (const char* d = std::getenv("GDL_SCENE_DOF")) opt.depth_of_field = std::atoi(d) != 0;
     if (const char* g = std::getenv("GDL_SCENE_GORE")) {
         const std::string level = g;
-        opt.gore_level = level == "low" ? 1u : level == "medium" ? 2u : level == "high" ? 3u : level == "extreme" ? 4u
-                       : static_cast<unsigned>(std::clamp(std::atoi(g), 0, 4));
+        opt.gore_level = level == "low" ? 1u : level == "medium" ? 2u : level == "high" ? 3u : level == "extreme" ? 4u : level == "carnage" ? 5u
+                       : static_cast<unsigned>(std::clamp(std::atoi(g), 0, 5));
     }
     DeviceBinding binding;
     std::vector<float> ts;
     int draw_distance = 0;                 // --draw-distance arcade|extended|max (scene_draw_distance.h)
+    bool mirror_world = true;              // A/B test the offscreen contribution without changing the displayed cull
     bool wide_cull = false, check_cull = false, want_mv = false, want_raw = false, split = false, mv_check = false, switch_half = false;
     bool foreign = false, async_bench = false, features = false, pair_check = false;
     std::string flush_other;
@@ -259,6 +263,7 @@ int main(int argc, char** argv) {
             cam_pose.yaw = v[3] * 0.0174532925f; cam_pose.pitch = v[4] * 0.0174532925f; cam_pose.roll = v[5] * 0.0174532925f; cam_pose.zoom = v[6];
         }
         else if (a == "--wide-cull") wide_cull = true;
+        else if (a == "--no-mirror-world") mirror_world = false;
         else if (a == "--draw-distance") { draw_distance = draw_distance_parse(next().c_str()); if (draw_distance < 0) return 1; opt.draw_distance = draw_distance; }
         else if (a == "--margin") margin = std::strtof(next().c_str(), nullptr);
         else if (a == "--check-cull") check_cull = true;
@@ -297,8 +302,11 @@ int main(int argc, char** argv) {
         cap.set_gore_level(static_cast<GoreLevel>(opt.gore_level));   // GDL_SCENE_GORE: the capture spawns the remains it draws
         SceneFrame fh, fa, fb;
         bool have_history = false;
+        const char* quality = std::getenv("GDL_SCENE_WATER_QUALITY");
+        const bool water = quality && *quality && std::strcmp(quality, "off") && std::strcmp(quality, "0");
+        const bool keep_hidden = !opt.exact565 && (water || weather::parse_level(opt.dynamic_weather, std::getenv("GDL_SCENE_WEATHER")) > 0);
         auto capture = [&](const std::vector<uint8_t>& ram, SceneFrame& f) {
-            cap.capture(ram.data(), f, wide_cull || check_cull || draw_distance > 0 || free_cam || rig_on);
+            cap.capture(ram.data(), f, keep_hidden || wide_cull || check_cull || draw_distance > 0 || free_cam || rig_on);
             if (free_cam) TitleCamera::transform(f, cam_pose);
             if (rig_on) {
                 PlayerCameraRig rig;
@@ -312,6 +320,8 @@ int main(int argc, char** argv) {
                 if (!rp.identity) { TitleCamera::transform(f, rp.cn, rp.zoom); f.view.xcenter -= rp.shift * 0.5f * 512.0f * std::max(opt.aspect, 4.0f / 3.0f) / (4.0f / 3.0f); }
             }
             const GuestRam s(ram.data());
+            if (keep_hidden) f.retain_water_world(!wide_cull && !check_cull && draw_distance == 0);
+            if (!mirror_world) f.water_world.reset();
             if (check_cull) {
                 // every candidate goes through the port-side test and LOD rule; compare with the game
                 SceneFrame g = f;
@@ -528,7 +538,9 @@ int main(int argc, char** argv) {
                 const std::vector<uint8_t> ram_o = load_snapshot(flush_other);
                 SceneCapture cap_o;
                 SceneFrame fo;
-                cap_o.capture(ram_o.data(), fo, false);
+                cap_o.capture(ram_o.data(), fo, keep_hidden);
+                if (keep_hidden) fo.retain_water_world(true);
+                if (!mirror_world) fo.water_world.reset();
                 renderer.flush_caches();
                 FrameInfo io;
                 renderer.render(GuestRam(ram_o.data()), fo, nullptr, nullptr, targets, &io);

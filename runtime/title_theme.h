@@ -24,8 +24,8 @@ inline constexpr const char *kTitlePlaylist[]={
 inline constexpr size_t kTitlePlaylistSize=sizeof(kTitlePlaylist)/sizeof(kTitlePlaylist[0]);
 
 inline bool title_theme_read(const std::string &disk,std::vector<int16_t> &pcm,size_t track=0) {
-    const FsysDisk image(std::filesystem::u8path(disk));
-    const auto bytes=image.read_file(kTitlePlaylist[track%kTitlePlaylistSize]);
+    const auto image=FsysDisk::open_shared(disk);
+    const auto bytes=image->read_file(kTitlePlaylist[track%kTitlePlaylistSize]);
     if(bytes.size()<4u*kTitleThemeRate)return false;
     pcm.resize(bytes.size()/4*2);
     std::memcpy(pcm.data(),bytes.data(),pcm.size()*2);

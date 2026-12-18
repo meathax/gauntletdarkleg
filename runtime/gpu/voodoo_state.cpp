@@ -12,6 +12,8 @@
 #include <sstream>
 #include <stdexcept>
 #include <string_view>
+// Raw checkpoint bytes (state_archive.h): a vertex is 14 floats, no padding.
+template<> struct gdl::CheckpointRawBytes<gdl::gpu::VoodooState::SetupVertex>:std::true_type {};
 
 namespace gdl::gpu {
 namespace {
@@ -343,6 +345,11 @@ TextureInfo VoodooState::prepare_texture(unsigned index) {
         key=mix(mix(mix(key,t.r[texBaseAddr_1]),t.r[texBaseAddr_2]),t.r[texBaseAddr_3_8]);
     const unsigned bpp=format<8?1:2;
     auto level_bytes=[&](unsigned lod){return ((t.wmask>>lod)+1)*((t.hmask>>lod)+1)*bpp;};
+    if(backend_) {
+        // The backend evicted textures: every cached hash must be shown to it again (has_texture, or a new upload).
+        const uint64_t epoch=backend_->texture_epoch();
+        if(epoch!=backend_texture_epoch_){backend_texture_epoch_=epoch;for(auto& unit:tmu_)unit.cache.clear();}
+    }
     auto& cached=t.cache[key];
     bool valid=cached.info.hash!=0;
     if(valid&&(ncc||paletted)&&cached.palette_epoch!=t.palette_epoch)valid=false;
@@ -619,7 +626,11 @@ void VoodooState::triangle() {
             t.startt=setup_math::subpixel<int64_t>(t.startt,dx,dy,t.dtdx,t.dtdy);
         }
     }
-    for(unsigned i=0;i<2;++i)if(s.tex_present&(1u<<i))s.tex[i]=prepare_texture(i);
+    for(unsigned pass=0;pass<2;++pass) {
+        const uint64_t epoch=backend_->texture_epoch();
+        for(unsigned i=0;i<2;++i)if(s.tex_present&(1u<<i))s.tex[i]=prepare_texture(i);
+        if(backend_->texture_epoch()==epoch)break;   // an upload evicted textures: validate both units again
+    }
     if(!fog_sent_&&backend_){backend_->set_fog_table(fogblend_,fogdelta_);fog_sent_=true;}
 
     // census

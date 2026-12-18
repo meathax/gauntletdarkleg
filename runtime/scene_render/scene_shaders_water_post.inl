@@ -4,8 +4,73 @@ R"HLSL(
 // arcade blend would take them (texture, light, fog), target 1 = wave normal (octahedral), view depth, coverage, target 2 =
 // geometric normal. PSWaterResolve then replaces the picture of those pixels: animated wave normals, refraction of the picture
 // behind (offset by the wave, refused where something stands in front of the water), absorption by the real thickness of the
-// water (depth copy), caustics on the bed, fresnel reflection (screen space, sky fallback, ray traced when ready), sun glints,
+// water (depth copy), caustics on the bed, planar reflections (ray traced where available, screen space and sky fallback), sun glints,
 // foam at shores and objects, and a soft shore edge. tier: 1 standard, 2 enhanced, 3 ultra (relief.x of the draw).
+// A guard band keeps offscreen geometry available when a wave bends the
+// lookup past a screen edge. Match mirror_intersects on the CPU.
+static const float mirror_scale = 1.0 / 1.08;
+
+// Shared by open water and rain on masonry. xy = slope in world xz, z = light caught
+// by the leading rim. An impact gets a new centre each cycle. Its last echo dies
+// before reaching a cell edge so one cell per scale suffices, even near the camera.
+float3 wx_rain_drop(float2 p, float footprint) {
+    float3 result = 0.0;
+    [unroll] for (int layer = 0; layer < 2; ++layer) {
+        const float scale = layer == 0 ? 0.92 : 1.59;
+        const float pixel = footprint * scale;
+        const float resolved = 1.0 - smoothstep(0.025, 0.083, pixel);
+        const float2 axis = layer == 0 ? float2(1.0, 0.0) : float2(0.8, 0.6);
+        const float2 cross_axis = float2(-axis.y, axis.x);
+        const float2 q = float2(dot(p, axis), dot(p, cross_axis)) * scale + layer * 31.7;
+        const uint2 cell = uint2(int2(floor(q)));
+        uint h = cell.x * 0x8DA6B343u ^ cell.y * 0xD8163841u;
+        h = (h ^ (h >> 13)) * 0x5BD1E995u;
+        const float cycle = jit.z * (0.93 + (h & 255u) * 0.0022) + float(h >> 16) / 65536.0;
+        const float phase = frac(cycle);
+        h ^= (uint)(int)floor(cycle) * 0xCB1AB31Fu;
+        h = (h ^ (h >> 15)) * 0x2C1B3C6Du;
+        const float2 d = frac(q) - 0.5 - (float2(h & 1023u, (h >> 10) & 1023u) / 1023.0 - 0.5) * 0.31;
+        const float r = length(d);
+        const float age = saturate(phase * 1.22);
+        const float front = r - (0.025 + 0.302 * age);
+        const float width = 0.033 + pixel * 0.40;
+        const float peak = saturate(1.0 - abs(front) / width);
+        const float trough = saturate(1.0 - abs(front + 0.052) / width);
+        const float echo = saturate(1.0 - abs(front + 0.104) / width);
+        const float amp = resolved * smoothstep(0.0, 0.055, age) * (1.0 - age) *
+                          (1.0 - smoothstep(0.27, 0.34, r)) * (0.60 + float(h >> 22) * 0.0005);
+        const float2 radial = (axis * d.x + cross_axis * d.y) / max(r, 0.025);
+        result.xy += radial * ((peak - 0.72 * trough + 0.38 * echo) * 0.25 * amp);
+        result.z += (peak + 0.32 * echo) * amp;
+    }
+    return result * dyn_wx.x;
+}
+#ifdef GDL_WATER_PASS
+cbuffer MirrorPlane : register(b2) { float mirror_y; };
+VsOut VSWaterMirror(VsIn i, out float above : SV_ClipDistance0) {
+    VsOut o = VS(i);
+    // Keep the real vertex lighting and UVs, but project the image behind the
+    // plane. Clip crossing triangles at the waterline before rasterization.
+    above = world_y.w + dot(world_y.xyz, o.vp.xyz) - mirror_y;
+    // This pass has no motion target. Carry the virtual position and height
+    // in the previous-position interpolator for the reflection distance.
+    o.prv = float4(o.vp.xyz - 2.0 * above * world_y.xyz, above);
+    o.cur = project(o.prv.xyz, viewp, false);
+    o.pos = o.cur;
+    o.pos.xy = (o.pos.xy + jit.xy * o.pos.w) * mirror_scale;
+    return o;
+}
+float4 PSWaterMirror(VsOut i) : SV_Target0 {
+    const float4 c = colour_of(i);
+    if (blend_dst == 5 && c.a < 0.35) discard;
+    // Fade the reflected leg of the ray into the environment before the
+    // finite sky ring ends. At the waterline this distance is always zero.
+    const float path = length(i.prv.xyz) * i.prv.w / max(-dot(i.prv.xyz, world_y.xyz), 0.001);
+    const float coverage = 1.0 - smoothstep(32.0, 110.0, path);
+    return float4(c.rgb * coverage, coverage);
+}
+#endif
+
 float2 oct_wrap_w(float2 v) { return (1.0 - abs(v.yx)) * float2(v.x >= 0.0 ? 1.0 : -1.0, v.y >= 0.0 ? 1.0 : -1.0); }
 float3 oct_decode_w(float2 f) {
     float3 n = float3(f.x, f.y, 1.0 - abs(f.x) - abs(f.y));
@@ -143,22 +208,13 @@ PsOutW PSWater(VsOut i) {
         n = normalize(ng + slope_view * smoothstep(0.35, 0.8, up_facing));
         // Dynamic weather raindrop ripples & 2D interactive wake ripples on real water bodies
         [branch] if (dyn_wx.x > 0.01) {
-            float2 rg = float2(0.0, 0.0);
-            [unroll] for (int rl = 0; rl < 2; ++rl) {
-                const float sc = rl == 0 ? 1.25 : 1.95;
-                const float2 rp = wp * sc + float2(rl * 13.7, rl * 7.1);
-                const float2 cid = floor(rp);
-                const float2 cf = frac(rp) - 0.5;
-                const float rh = frac(sin(dot(cid, float2(127.1, 311.7)) + rl * 19.3) * 43758.5453);
-                const float ph = frac(jit.z * (1.2 + rh * 0.5) + rh * 5.0);
-                const float2 d = cf;
-                const float dist = length(d);
-                const float rr = ph * 0.45;
-                const float de = (dist - rr) * 14.0;
-                const float wv = cos((dist - rr) * 38.0) * (1.0 - ph) * (1.0 - ph) * exp(-(de * de));
-                rg += (dist > 1e-4 ? d / dist : float2(0.0, 0.0)) * (wv * 0.28);
+            [branch] if (wx_exposed(float3(wp.x, world_y.w + delta.y, wp.y))) {
+                const float3 V = normalize(-i.vp.xyz);
+                const float foot = length(i.vp.xyz) * screen.x / (rt.x * viewp.x * max(dot(ng, V), 0.04));
+                const float3 ring = wx_rain_drop(wp, foot) * smoothstep(0.35, 0.8, up_facing);
+                n = normalize(n + world_x.xyz * ring.x + world_z.xyz * ring.y);
+                o.base.rgb += float3(0.10, 0.14, 0.19) * ring.z * (1.0 - fog_share(i));
             }
-            n = normalize(n + (world_x.xyz * rg.x + world_z.xyz * rg.y) * (dyn_wx.x * smoothstep(0.35, 0.8, up_facing)));
         }
         [branch] if (ripple_grid.w > 0.5) {
             const float2 ruv = (wp - ripple_grid.xy) * ripple_grid.z;
@@ -192,20 +248,27 @@ PsOutW PSWater(VsOut i) {
         const float3 slope_view = world_x.xyz * slope.x + world_y.xyz * slope.y + world_z.xyz * slope.z;
         // the surface is level: its normal is the world's up, not the screen derivatives (those break along the diagonal of a triangle pair)
         const float3 ngl = normalize(world_y.xyz);
-        const float3 nn = normalize(ngl + slope_view);
-        const float2 tuv = (flags & F_AFFINE) ? i.uvn : i.uv;
-        // macro colour: 13 taps in two rings, wide enough to average the lattice of caustic lines of the arcade texture away (the texture has
-        // no mip chain without anisotropic filtering, so the blur is taken by hand)
-        uint tw, th;
-        tex0.GetDimensions(tw, th);
-        const float2 btx = 1.0 / max(float2(tw, th), float2(1.0, 1.0));
-        float3 blur = tex0.SampleLevel(s_ww, tuv, 0).rgb;
-        [unroll] for (uint bk = 0; bk < 6; ++bk) {
-            const float ba = float(bk) * 1.0471976;
-            blur += tex0.SampleLevel(s_ww, tuv + float2(cos(ba), sin(ba)) * btx * 4.5, 0).rgb;
-            blur += tex0.SampleLevel(s_ww, tuv + float2(cos(ba + 0.5235988), sin(ba + 0.5235988)) * btx * 10.0, 0).rgb;
+        float3 nn = normalize(ngl + slope_view);
+        [branch] if (dyn_wx.x > 0.01 && foot < 0.091) {
+            [branch] if (wx_exposed(wpp)) {
+                const float2 rg = wx_rain_drop(wpp.xz, foot).xy;
+                nn = normalize(nn + world_x.xyz * rg.x + world_z.xyz * rg.y);
+            }
         }
-        blur *= 1.0 / 13.0;
+        const float2 tuv = (flags & F_AFFINE) ? i.uvn : i.uv;
+        // macro colour: use mip 3 when a mip chain is present, else a 5-tap rotated cross blur to average the caustic lattice away
+        uint tw, th, tlevels;
+        tex0.GetDimensions(0, tw, th, tlevels);
+        float3 blur;
+        if (tlevels > 3u) {
+            blur = tex0.SampleLevel(s_ww, tuv, 3.0).rgb;
+        } else {
+            const float2 btx = 1.0 / max(float2(tw, th), float2(1.0, 1.0));
+            const float2 d0 = float2(6.5, 2.7) * btx, d1 = float2(-2.7, 6.5) * btx;
+            blur = (tex0.SampleLevel(s_ww, tuv, 0).rgb +
+                    tex0.SampleLevel(s_ww, tuv + d0, 0).rgb + tex0.SampleLevel(s_ww, tuv - d0, 0).rgb +
+                    tex0.SampleLevel(s_ww, tuv + d1, 0).rgb + tex0.SampleLevel(s_ww, tuv - d1, 0).rgb) * 0.2;
+        }
         const float3 lit = clamp(p.col.rgb / max(texel, float3(0.02, 0.02, 0.02)), 0.0, 6.0);
         o.base = float4(lerp(blur * lit, p.col.rgb, 0.10), frac(atan2(flow_dir.y, flow_dir.x) / 6.2831853 + 1.0));
         o.surf = float4(oct_encode(nn), i.vp.z, 0.570 + 0.016 * saturate(flow_speed / 6.0));
@@ -306,6 +369,44 @@ float3 water_sky(float3 R, float3 up, float3 to_light) {
     return sky;
 }
 
+// During the resolve t7 holds the mirror instead of the surface ripple map.
+// Alpha is coverage. Bilinear samples along silhouettes already include the
+// transparent border, so composite them as premultiplied colour.
+float4 water_mirror(int2 px, float3 P, float3 ng, float3 n) {
+    if (!(flags & F_WATER) || dot(ng, world_y.xyz) < 0.96) return 0;
+    const float dy = abs(world_y.w + dot(P, world_y.xyz) - relief.z);
+    if (dy > 0.25 + P.z * 0.001) return 0;
+    const float2 bend = (n.xy - ng.xy) * float2(0.026, -0.038);
+    const float2 screen_uv = (float2(px) + 0.5) / rt.xy + bend * float2(rt.y / rt.x, 1.0);
+    const float2 uv = 0.5 + (screen_uv - 0.5) * mirror_scale;
+    return ripple_map.SampleLevel(s_cc, uv, 0);
+}
+
+// The acceleration structure uses simplified character proxies. Preserve
+// the animated silhouette and texture where the mirror has full coverage,
+// letting the traced radiance take over at distance or on a mirror miss.
+float3 reflected_scene(float3 environment, float4 mirror, float4 ray) {
+    const float3 planar = mirror.rgb + environment * (1.0 - mirror.a);
+    return lerp(planar, ray.rgb, saturate(ray.a) * (1.0 - 0.80 * mirror.a));
+}
+
+// Keep the bank and character silhouettes visible even at the steep gameplay
+// angle. Open water retains the sky's low normal-incidence reflectance.
+float water_reflectance(float fresnel, float coverage) {
+    return lerp(fresnel, 1.0, 0.40 * saturate(coverage));
+}
+
+// Share of the screen-space reflection in the final water colour: what the planar mirror and the ray-traced hit leave over
+// (reflected_scene), times the reflectance that mirror coverage boosts. Ultra (tier 3) traces every pixel the mirror and the
+// ray leave over; lower tiers skip pixels whose share is below about 2-5 % (open gameplay water, fresnel ~0.02) and fade in
+// above that, so bilinear mirror fringes and oblique views keep the trace without a hard contour.
+float water_ssr_weight(uint tier, float fresnel, float4 mirror, float4 ray) {
+    if (mirror.a >= 0.99 || ray.a >= 0.99) return 0.0;
+    if (tier >= 3u) return 1.0;
+    const float share = water_reflectance(fresnel, max(mirror.a, ray.a)) * (1.0 - mirror.a) * (1.0 - saturate(ray.a) * (1.0 - 0.80 * mirror.a));
+    return smoothstep(0.02, 0.05, share);
+}
+
 // Thickness of the water at a neighbour pixel, along the view ray; -1 where that pixel is not water.
 float water_thickness_at(int2 q) {
     const float4 w = tex1.Load(int3(clamp(q, int2(0, 0), int2(rt.xy) - 1), 0));
@@ -366,7 +467,7 @@ float4 solid_reflect(int2 px, float4 ws) {
 // ---- ocean water resolve (surface alpha code 0.570 .. 0.586; PSWater ocean branch). The batch was not drawn in the opaque pass, so the picture and the
 // depth copy hold whatever lies under the surface: the shore, a hull, posts (nothing = open water, deep). Colour = what the eye sees through the water
 // (the bed refracted and absorbed, red first, plus the body colour of the water: the authored hue turned to blue-green and varied over large scales)
-// x (1 - fresnel) + the mirror (screen-space ray, the level's sky elsewhere, the ray-traced hit when ready) x fresnel + a GGX sun glitter, then foam
+// x (1 - fresnel) + the reflected scene x fresnel + a GGX sun glitter, then foam
 // (shore, contact with hulls and posts, whitecaps on coinciding crests).
 float3 ocean_sky(float3 R, float3 up, float3 L, float sun, float t) {
     const float mu = saturate(dot(R, up));
@@ -516,7 +617,7 @@ float4 ocean_resolve(int2 px, float4 ws, int2 sp) {
     // shallows: sunlit turquoise where the bed is close
     if (has_bed) refracted += hue * lm * float3(0.55, 1.0, 1.0) * 0.45 * exp(-path * 0.55) * (0.4 + 0.6 * sun) * flat_up;
 
-    // mirror: screen space where the ray finds the picture, the level's sky elsewhere, ray traced when ready
+    // Fill misses from the screen and sky.
     float3 R = reflect(-V, n);
     {
         const float ru = dot(R, up);
@@ -525,14 +626,16 @@ float4 ocean_resolve(int2 px, float4 ws, int2 sp) {
     float3 refl = ocean_sky(R, up, L, sun, time);
     float4 rr = float4(0, 0, 0, 0);
     if (rt_on) rr = mat_rm.Load(int3(px, 0));      // ray-traced reflection: shaded hit, a = 1 hit
-    if (tier >= 2u && (!rt_on || rr.a < 0.99)) {
+    const float4 mirror = water_mirror(px, P, ng, n);
+    const float ssr_w = tier >= 2u ? water_ssr_weight(tier, fres, mirror, rr) : 0.0;
+    [branch] if (ssr_w > 0.0) {
         // the mirror ray follows the broad surface, not every ripple (per-pixel ripple rays hit and miss from frame to frame: flicker)
         float3 Rs = reflect(-V, normalize(lerp(ng, n, 0.30)));
         Rs = normalize(Rs - up * min(dot(Rs, up) - 0.03, 0.0) * 1.5);
         const float4 ssr = water_ssr(P + ng * 0.05, Rs, tier >= 3u ? 28u : 18u, true);
-        refl = lerp(refl, ssr.rgb, ssr.a);
+        refl = lerp(refl, ssr.rgb, ssr.a * ssr_w);
     }
-    if (rt_on) refl = lerp(refl, rr.rgb, saturate(rr.a));
+    refl = reflected_scene(refl, mirror, rr);
     // sun glitter: GGX on the wave normals, the lobe widening where the slopes fall below a pixel
     float3 spec = float3(0.0, 0.0, 0.0);
     {
@@ -550,10 +653,11 @@ float4 ocean_resolve(int2 px, float4 ws, int2 sp) {
         refl = lerp(refl, fogc.rgb, fg);
         spec *= 1.0 - fg;
     }
-    float3 col = lerp(refracted, refl, saturate(fres)) + spec;
+    const float reflectance = water_reflectance(fres, max(mirror.a, rr.a));
+    float3 col = lerp(refracted, refl, reflectance) + spec;
     if (relief.w > 2.5 && relief.w < 7.5) {       // test outputs: 3 reflection, 4 what is seen through the water, 5 fresnel, 6 thickness, 7 sun glitter
         const float dbg = relief.w;
-        return float4(dbg < 3.5 ? refl : dbg < 4.5 ? refracted : dbg < 5.5 ? float3(fres, fres, fres) : dbg < 6.5 ? float3(path, path, path) / 8.0 : spec, 1.0);
+        return float4(dbg < 3.5 ? refl : dbg < 4.5 ? refracted : dbg < 5.5 ? reflectance.xxx : dbg < 6.5 ? float3(path, path, path) / 8.0 : spec, 1.0);
     }
 
     // foam: along shores and where hulls and posts meet the water, whitecaps on the steepest crests
@@ -626,7 +730,7 @@ float4 PSWaterResolve(float4 pos : SV_Position) : SV_Target0 {
     const float plen = length(P);
     const float3 V = -P / max(plen, 1e-4);
     if (dot(n, V) < 0.0) n = -n;
-    if (relief.w > 0.5) {       // test output (GDL_SCENE_FLUID_DEBUG): 1 = the water texture as drawn, 2 = the wave normal in world xz
+    if (relief.w > 0.5 && relief.w < 2.5) {       // 1 = water texture, 2 = wave normal in world xz
         const float2 nw = float2(dot(world_x.xyz, n), dot(world_z.xyz, n));
         return relief.w < 1.5 ? float4(wb.rgb, 1.0) : float4(0.5 + nw.x * 1.5, 0.5 + nw.y * 1.5, 0.5, 1.0);
     }
@@ -682,7 +786,7 @@ float4 PSWaterResolve(float4 pos : SV_Position) : SV_Target0 {
         refracted = lerp(refracted, murk_col, murk_k * 0.55);
     }
 
-    // reflection: screen space where the ray finds the picture, the sky of the level elsewhere, ray traced when ready
+    // Reflection uses the same priority as the ocean pass.
     const float3 R = reflect(-V, n);
     float3 sky = water_sky(R, up, to_light);
     {
@@ -694,18 +798,21 @@ float4 PSWaterResolve(float4 pos : SV_Position) : SV_Target0 {
     float4 rr = float4(0, 0, 0, 0);
     if (rt_on) rr = mat_rm.Load(int3(px, 0));      // ray-traced reflection: shaded hit, a = 1 hit
     float3 refl = sky;
-    if (!rt_on || rr.a < 0.99) {
+    const float4 mirror = water_mirror(px, P, ng, n);
+    const float ssr_w = water_ssr_weight(tier, fres, mirror, rr);
+    [branch] if (ssr_w > 0.0) {
         // the mirror ray follows the broad surface, not every ripple: per-pixel ripple rays hit and miss from frame to frame (flicker)
         const float3 Rs = reflect(-V, normalize(lerp(ng, n, 0.30)));
         const float4 ssr = water_ssr(P + ng * 0.05, Rs, tier >= 3u ? 28u : (tier == 2u ? 20u : 12u), true);
-        refl = lerp(sky, ssr.rgb, ssr.a);
+        refl = lerp(sky, ssr.rgb, ssr.a * ssr_w);
     }
-    if (rt_on) refl = lerp(refl, rr.rgb, saturate(rr.a));
+    refl = reflected_scene(refl, mirror, rr);
+    if (relief.w > 2.5 && relief.w < 3.5) return float4(refl, 1.0);
     // sun glints: a narrow lobe of the light on the waves
     const float glint = pow(saturate(dot(R, to_light)), tier >= 2u ? 420.0 : 260.0) * sun * (tier >= 2u ? 2.6 : 1.8);
     refl += glint * float3(1.0, 0.96, 0.86);
     if ((flags & F_FOG) && (flags & F_FOG_ON)) refl = lerp(refl, fogc.rgb, saturate(fog_factor(1.0 / max(zs, 1e-3))));
-    float3 col = lerp(refracted, refl, saturate(fres * 0.92));
+    float3 col = lerp(refracted, refl, water_reflectance(fres, max(mirror.a, rr.a)) * 0.92);
 
     // foam: along shores and where objects meet the water, broken up by moving noise
     // Shallow is not shore: a wide film of water over flat ground (under 1.1 units thick everywhere) used to turn into one pale foam slab.

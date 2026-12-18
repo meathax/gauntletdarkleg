@@ -47,57 +47,49 @@ inline const std::vector<GraphicsOption> &graphics_options() {
     const OptionNeeds S=OptionNeeds::Scene,R=OptionNeeds::RayTracing;
     static const std::vector<GraphicsOption> options={
         // ---- Upscaling & Filters
-        {"motion_blur","upscaling","Motion blur",
-         "Subtle per-object and camera motion blur on the 3D scene. Never blurs the HUD, text or menus, and stays sharp while paused.",
-         &PcSettings::motion_blur,S,L,
-         {{"off","Off",C::None},{"low","Low",C::Low},{"high","High",C::Low}}},
         {"camera_smoothing","upscaling","Camera smoothing",
-         "The camera eases into and out of its moves instead of stepping with the arcade's. Subtle stays tight on the players; Smooth glides more. Off is the arcade camera.",
+         "Ease camera movement. Subtle follows closely and Smooth glides farther.",
          &PcSettings::camera_smoothing,S,L,
          {{"off","Off",C::None},{"subtle","Subtle",C::None},{"smooth","Smooth",C::None}},"subtle"},
         {"camera_stick","upscaling","Right stick camera",
-         "Right stick forward and back zooms in and out and stays where you leave it; left and right slides the view and returns to the centre. In split screen and online every player moves their own view.",
+         "Move up or down to set zoom. Pan left or right and release to recenter.",
          &PcSettings::camera_stick,S,L,
          {{"off","Off",C::None},{"on","On",C::None}},"on"},
-        {"title_cinematic_camera","upscaling","Cinematic title camera",
-         "Behind the title screen the attract scene slowly drifts, with a warm grade and soft background. Off during play; menus stay still.",
-         &PcSettings::title_cinematic_camera,S,L,
-         {{"off","Off",C::None},{"on","On",C::None}},"on"},   // title screen only: nothing in play (measured < 0.05 ms)
         // ---- Lighting & Ray Tracing
         {"ray_traced_lighting","lighting","Ray-traced lighting",
-         "Hardware-traced direct light, soft shadows, ambient occlusion and reflections. Off keeps the original arcade lighting.",
+         "Trace light for softer shadows and more realistic reflections.",
          &PcSettings::ray_traced_lighting,R,L,
          {{"off","Off",C::None},{"low","Low",C::Medium},{"medium","Medium",C::High},{"high","High",C::High},{"ultra","Ultra",C::High}}},
         {"ray_traced_gi","lighting","Global illumination",
-         "Ray-traced bounced light so rooms and corridors pick up natural colour from surrounding surfaces and effects.",
+         "Bounce light between surfaces to spread colour into shadows.",
          &PcSettings::ray_traced_gi,R,L,
          {{"off","Off",C::None},{"low","Low",C::Medium},{"medium","Medium",C::High},{"high","High",C::High}}},
         {"path_tracing","lighting","Path tracing",
-         "Samples torches, lava, runes and spells as soft area lights with world-space bounce lighting. Overrides global illumination.",
+         "Use soft light from flames and spells. Replaces global illumination.",
          &PcSettings::path_tracing,R,L,
          {{"off","Off",C::None},{"low","Low",C::Medium},{"medium","Medium",C::High},{"high","High",C::High},{"ultra","Ultra (Unleashed)",C::High}}},
         {"rt_reflections","lighting","Ray-traced reflections",
-         "Hardware-traced glossy reflections on wet stone, puddles, marble, ice and metal armour. Needs ray-traced lighting.",
+         "Reflect the scene in water, stone and armour. Needs ray-traced lighting.",
          &PcSettings::rt_reflections,R,L,
          {{"off","Off",C::None},{"standard","Standard",C::Medium},{"high","High",C::High}}},
         {"bounce_quality","lighting","Bounce lighting quality",
-         "Performance of ray-traced bounce light: how many bounce rays are cast and how fast the light cache updates. Off keeps direct light only.",
+         "Higher settings update indirect light more accurately. Conservative keeps a subtle, cheap bounce. Off keeps direct light only.",
          &PcSettings::bounce_quality,R,L,
-         {{"off","Off",C::None},{"low","Low",C::Low},{"medium","Medium",C::Medium},{"high","High",C::High}},"high"},
+         {{"off","Off",C::None},{"conservative","Conservative",C::Low},{"low","Low",C::Low},{"medium","Medium",C::Medium},{"high","High",C::High}},"high"},
         {"bounce_depth","lighting","Bounce depth",
-         "How many indirect bounces the path-traced light carries. More bounces light the scene more fully and cost more rays.",
+         "More bounces spread light farther at a higher GPU cost.",
          &PcSettings::bounce_depth,R,L,
          {{"1","1",C::None},{"2","2",C::Low},{"3","3",C::Medium},{"4","4",C::High}},"2"},   // cost over one bounce (the first choice is the baseline)
         {"translucent_shadows","lighting","Translucent shadows",
-         "Water, glass and smoke cards cast partial shadows with their own transmittance instead of letting all light through.",
+         "Let glass, water and smoke cast partial shadows.",
          &PcSettings::translucent_shadows,R,L,
          {{"off","Off",C::None},{"low","Subtle",C::Low},{"high","Deep",C::Low}}},
         {"volumetric_lighting","lighting","Volumetric fog",
-         "Light shafts, torch halos and lava glow scattering through dungeon haze. Automatically enables ray-traced lighting if needed.",
+         "Light up haze around torches and lava. Enables ray tracing if needed.",
          &PcSettings::volumetric_lighting,R,L,
          {{"off","Off",C::None},{"low","Low",C::Low},{"medium","Medium",C::Low},{"high","High",C::Low}}},
         {"god_rays","lighting","Volumetric god rays",
-         "Volumetric sun and moon light shafts cutting through arches, pillars and mist across outdoor and vaulted stages.",
+         "Show shafts of sunlight and moonlight through arches and mist.",
          &PcSettings::god_rays,S,L,
          {{"off","Off",C::None},{"standard","Standard",C::Low},{"high","High",C::Low}}},
         {"contact_shadows","lighting","Contact shadows",
@@ -105,23 +97,27 @@ inline const std::vector<GraphicsOption> &graphics_options() {
          &PcSettings::contact_shadows,S,L,
          {{"off","Off",C::None},{"low","Low",C::Low},{"high","High",C::Low}}},
         {"lighting_mood","lighting","World lighting & colour",
-         "Arcade keeps the original bright, flat look. Enhanced is a dark fantasy world: deep shadow, rich colour, torches, fire and spells lighting the dark. Best with path tracing.",
+         "Choose bright arcade colours or deeper shadows and richer torchlight.",
          &PcSettings::lighting_mood,S,L,
          {{"arcade","Arcade",C::None},{"enhanced","Enhanced",C::Low}}},
         {"rt_specular","lighting","Ray-traced highlights",
-         "Torches, lava and spells put real highlights on wet stone, metal and polished surfaces. Needs ray-traced lighting.",
+         "Add highlights to metal and wet surfaces. Needs ray-traced lighting.",
          &PcSettings::rt_specular,R,L,
          {{"off","Off",C::None},{"on","On",C::Low}}},
         {"baked_light_sources","lighting","Level light sources",
-         "The light pools painted into each level become real lights that cast shadows and light characters as they pass. Needs ray-traced lighting.",
+         "Make painted lights illuminate characters. Needs ray-traced lighting.",
          &PcSettings::baked_light_sources,R,L,
          {{"off","Off",C::None},{"on","On",C::Low}}},
+        {"character_lighting","lighting","Character lighting",
+         "Keep heroes visible with adaptive rim light, soft mist and a pool of light at their feet.",
+         &PcSettings::character_lighting,S,L,
+         {{"off","Off",C::None},{"on","On",C::None}},"on"},   // CPU work only (no GPU cost)
         {"hero_light","lighting","Hero light",
-         "Each hero carries a soft light tinted by their class, so the way ahead is visible in the darkest places. Needs ray-traced lighting.",
+         "Give each hero a class-coloured glow. Needs ray-traced lighting.",
          &PcSettings::hero_light,R,L,
          {{"off","Off",C::None},{"soft","Soft",C::Low},{"strong","Strong",C::Low}}},
         {"living_flames","lighting","Living flames",
-         "Torches, fires and braziers flicker and their shadows move. Lava, lamps and spells stay steady. Needs ray-traced lighting.",
+         "Make flames and their shadows flicker. Needs ray-traced lighting.",
          &PcSettings::living_flames,R,L,
          {{"off","Off",C::None},{"on","On",C::Low}}},
         {"environment_lighting","lighting","Environment lighting",
@@ -129,32 +125,40 @@ inline const std::vector<GraphicsOption> &graphics_options() {
          &PcSettings::environment_lighting,S,L,
          {{"off","Off",C::None},{"low","Low",C::Low},{"high","High",C::Low}}},
         {"scene_depth_of_field","lighting","Cinematic depth of field",
-         "Soft background focus in menus and cut-scenes only. Never active during gameplay and never affects the HUD.",
+         "Soften backgrounds in menus and cutscenes only.",
          &PcSettings::scene_depth_of_field,S,L,
          {{"off","Off",C::None},{"cinematic","On",C::Low}}},
         // ---- World, Models & Textures
         {"material_model","materials","PBR materials",
-         "Physically based surface response with reconstructed normal/roughness detail, specular highlights, emissive glow and glass refraction.",
+         "Make stone, metal and glass respond differently to light.",
          &PcSettings::material_model,S,L,
          {{"original","Original",C::None},{"pbr","Enhanced PBR",C::Medium}}},
         {"parallax_relief","materials","Surface relief",
-         "Adds depth and self-shadowing to stone, brick, tile and ground textures. High adds close-up surface displacement.",
+         "Give flat stone and brick textures depth and small shadows.",
          &PcSettings::parallax_relief,S,L,
          {{"off","Off",C::None},{"low","Low",C::Low},{"high","High",C::Medium}}},
         {"geometry_detail","materials","Geometry detail",
-         "Smooths curved character and prop silhouettes without altering collision. Ultra adds GPU tessellation and higher displacement.",
+         "Smooth curved models. Ultra adds extra surface detail.",
          &PcSettings::geometry_detail,S,L,
          {{"original","Original",C::None},{"smoothed","Smoothed",C::Low},{"enhanced","Enhanced",C::Medium},{"ultra","Ultra",C::Medium}}},
+        {"character_models","materials","Character models",
+         "Switch playable heroes between the original arcade models and the enhanced 3D models.",
+         &PcSettings::character_models,S,L,
+         {{"arcade","Arcade",C::None},{"enhanced","Enhanced",C::Low}},"enhanced"},
+        {"hero_physics","materials","Cloth & hair physics",
+         "Capes, skirts, hair and beards of the enhanced heroes swing and flow. Off makes them follow the body rigidly.",
+         &PcSettings::hero_physics,S,L,
+         {{"off","Off",C::None},{"on","On",C::None}},"on"},   // CPU work only (no GPU cost)
         {"character_shading","materials","Character shading",
          "Dedicated skin, metal armour, cloth, hair and gem shading on heroes, enemies and bosses.",
          &PcSettings::character_shading,S,L,
          {{"off","Off",C::None},{"enhanced","Enhanced",C::Low},{"ultra","Ultra",C::Low}}},
         {"surface_weathering","materials","Surface weathering",
-         "Ages stone, earth and timber: dirt in the joints, damp wall feet, shallow puddles, moss in the shade; dust and sand in dry realms, frost in the Ice realm.",
+         "Add moss, dust, frost and damp patches to suit each realm.",
          &PcSettings::surface_weathering,S,L,
          {{"off","Off",C::None},{"low","Low",C::Low},{"high","High",C::Low}}},
         {"pickup_models","materials","3D pickups",
-         "Draws keys, food and power-ups as lit 3D models instead of flat arcade sprites. Gameplay and pickup ranges stay identical.",
+         "Show food, keys and power-ups as 3D objects. Pickup range stays the same.",
          &PcSettings::pickup_models,S,L,
          {{"off","Off",C::None},{"on","On",C::Low}}},
         {"hd_world_textures","materials","HD world textures",
@@ -162,7 +166,7 @@ inline const std::vector<GraphicsOption> &graphics_options() {
          &PcSettings::hd_world_textures,S,L,
          {{"original","Original",C::None},{"enhanced","Enhanced",C::Low}}},
         {"hd_movies","materials","HD cinematics",
-         "Plays the cinematics upscaled with SeedVR2 when the optional hd_movies pack is installed. Original shows the arcade frames.",
+         "Use higher-resolution cinematics from the optional HD movie pack.",
          &PcSettings::hd_movies,S,L,
          {{"original","Original",C::None},{"enhanced","Enhanced",C::None}},"enhanced"},
         {"hd_hud_textures","materials","HD HUD textures",
@@ -170,27 +174,27 @@ inline const std::vector<GraphicsOption> &graphics_options() {
          &PcSettings::hd_hud_textures,S,L,
          {{"original","Original",C::None},{"enhanced","Enhanced",C::Low}}},
         {"water_quality","materials","Water quality",
-         "Animated waves, shore reflections, depth absorption, foam edges and caustics on water surfaces, plus flowing rivers, glowing lava crust and glassy ice with reflections.",
+         "Reflect scenery and characters in rippling water. Also adds flowing lava and glossy ice.",
          &PcSettings::water_quality,S,L,
          {{"off","Off",C::None},{"standard","Standard",C::Low},{"enhanced","Enhanced",C::Low},{"ultra","Ultra",C::Medium}}},
         {"living_fog","materials","Living fog",
-         "Drifting fog in the air and on the floor that pools in pits, parts round heroes and glows near torches, lava and spells. Never hides an enemy or a pickup.",
+         "Let mist pool in low areas and part around heroes.",
          &PcSettings::living_fog,S,L,
          {{"off","Off",C::None},{"standard","Standard",C::Low},{"high","High",C::Low}}},
         {"dynamic_weather","materials","Dynamic realm weather",
-         "Per-realm rain, alpine blizzards, drifting embers, desert dust and distant lightning with puddle ripples and wet stone.",
+         "Sweeping storms, lightning, blizzards, drifting ash and sand. High adds denser layers.",
          &PcSettings::dynamic_weather,S,L,
          {{"off","Off",C::None},{"standard","Standard",C::Low},{"high","High",C::Low}}},
         {"interactive_surfaces","materials","Interactive water & trails",
-         "Live water and puddle ripples around heroes, enemies and impacts, plus recessed boot trails in snow, sand and mud.",
+         "Leave ripples in water and footprints in snow, sand and mud.",
          &PcSettings::interactive_surfaces,S,L,
          {{"off","Off",C::None},{"on","On",C::Low}}},
         {"sky_quality","materials","Sky & atmosphere",
-         "Smooth horizon skies, height fog, sun glare, an authored sun or moon per realm, realm mist colouring, ground fog and high clouds. Ultra adds volumetric cloud banks.",
+         "Improve skies and horizon haze. Ultra adds 3D clouds.",
          &PcSettings::sky_quality,S,L,
          {{"off","Off",C::None},{"enhanced","Enhanced",C::Low},{"ultra","Ultra",C::Low}}},
         {"draw_distance","materials","Draw distance",
-         "Extended keeps off-screen scenery loaded during wide camera pans and pushes fog back; Max turns the fog wall into a soft haze.",
+         "Keep distant scenery visible. Max softens the fog at the horizon.",
          &PcSettings::draw_distance,S,L,
          {{"arcade","Arcade",C::None},{"extended","Extended",C::None},{"max","Maximum",C::Low}}},
         // ---- Combat & Particle Effects
@@ -211,19 +215,19 @@ inline const std::vector<GraphicsOption> &graphics_options() {
          &PcSettings::death_spectacle,S,L,
          {{"off","Off",C::None},{"on","On",C::Low}}},
         {"dismemberment","effects","Dismemberment",
-         "Dying enemies (never bosses) break into their real body parts, thrown by the blow and landing on the floor.",
+         "Let defeated enemies break apart. Bosses stay intact.",
          &PcSettings::dismemberment,S,L,
          {{"off","Off",C::None},{"on","On",C::Low}}},
         {"living_slimes","effects","Living slimes",
-         "Floor slimes become wet, glowing goo with a glossy trail and a puddle when they die; acid pools get the same goo.",
+         "Give slimes glossy trails and leave puddles when they die.",
          &PcSettings::living_slimes,S,L,
-         {{"off","Off",C::None},{"on","On",C::Low}},"on"},   // measured about 0.01-0.1 ms at 1080p (scene_slime.inl)
+         {{"off","Off",C::None},{"on","On",C::None}},"on"},   // CPU work only (no GPU cost)   // measured about 0.01-0.1 ms at 1080p (scene_slime.inl)
         {"slime_generators","effects","Slime generators",
-         "Slime generators become bubbling goo bowls and nests that breathe and pulse before a spawn and leave goo when broken.",
+         "Make slime nests pulse before spawning and spill goo when destroyed.",
          &PcSettings::slime_generators,S,L,
-         {{"off","Off",C::None},{"on","On",C::Low}},"on"},
+         {{"off","Off",C::None},{"on","On",C::None}},"on"},   // CPU work only (no GPU cost)
         {"summoning_effects","effects","Summoning effects",
-         "Enemy generators glow and draw in embers as spawns charge, with a burst of light when creatures materialise.",
+         "Make generators glow before enemies appear.",
          &PcSettings::summoning_effects,S,L,
          {{"off","Off",C::None},{"on","On",C::Low}}},
         {"keep_hero_weapon","effects","Hero weapon with power-ups",
@@ -231,11 +235,11 @@ inline const std::vector<GraphicsOption> &graphics_options() {
          &PcSettings::keep_hero_weapon,S,L,
          {{"off","Off",C::None},{"on","On",C::Low}}},
         {"special_fx","effects","Special attack effects",
-         "Light and white-hot glow from turbo attacks, combos, magic and shots, taken from their own art. Originals keep shape and timing.",
+         "Add a glow to spells, shots and turbo attacks.",
          &PcSettings::special_fx,S,L,
          {{"off","Off",C::None},{"standard","Standard",C::Low},{"high","High",C::Low}}},
         {"special_fx_flash","effects","Special effect flashes",
-         "Short screen flash and camera kick of the heaviest special attacks (at most 25 % of the screen).",
+         "Allow storm lightning, hero hit flashes and heavy attack flashes and camera kicks.",
          &PcSettings::special_fx_flash,S,L,
          {{"on","On",C::None},{"off","Off",C::None}}},
         {"special_fx_distortion","effects","Special effect distortion",
@@ -243,7 +247,7 @@ inline const std::vector<GraphicsOption> &graphics_options() {
          &PcSettings::special_fx_distortion,S,L,
          {{"on","On",C::None},{"off","Off",C::None}}},
         {"reduced_motion","effects","Reduced motion",
-         "Turns off the flashes, camera kick and distortion of special attack effects.",
+         "Disable storm flashes and special attack flashes, camera kick and distortion.",
          &PcSettings::reduced_motion,S,L,
          {{"off","Off",C::None},{"on","On",C::None}}},
         {"decals","effects","Impact decals & marks",
@@ -251,9 +255,10 @@ inline const std::vector<GraphicsOption> &graphics_options() {
          &PcSettings::decals,S,L,
          {{"off","Off",C::None},{"low","Low",C::Low},{"high","High",C::Low}}},
         {"gore","effects","Blood & Guts",
-         "Persistent enemy gibs, blood splatter and ichor. Extreme multiplies spray and remains tenfold.",
+         "Control blood and remains. Extreme and Carnage greatly increase the amount.",
          &PcSettings::gore,S,L,
-         {{"off","Off",C::None},{"low","Low",C::Low},{"medium","Medium",C::Low},{"high","High",C::Medium},{"extreme","Extreme",C::High}}},
+         {{"off","Off",C::None},{"low","Low",C::Low},{"medium","Medium",C::Low},{"high","High",C::Medium},{"extreme","Extreme",C::High},
+          {"carnage","Carnage",C::High}}},
     };
     return options;
 }
@@ -272,7 +277,7 @@ inline const OptionChoice &graphics_choice(const GraphicsOption &option,const st
 // apply just as live but show only in motion or at game events (motion blur, hit and death effects, spawns, simulated
 // smoke, new decals and remains, power-up weapons) or outside play (depth of field), so the menu does not claim a preview.
 inline bool graphics_previews_paused(const GraphicsOption &option) {
-    static const char *const in_play[]={"motion_blur","scene_depth_of_field","title_cinematic_camera","camera_smoothing","camera_stick","damage_reactions","death_spectacle","dismemberment","summoning_effects",
+    static const char *const in_play[]={"scene_depth_of_field","camera_smoothing","camera_stick","damage_reactions","death_spectacle","dismemberment","summoning_effects",
         "keep_hero_weapon","gpu_fx","decals","gore","special_fx","special_fx_flash","special_fx_distortion","reduced_motion"};
     if(option.apply!=OptionApply::Live)return false;
     for(const char *key:in_play)if(std::strcmp(option.key,key)==0)return false;
@@ -292,6 +297,91 @@ inline bool graphics_disable_ray_tracing(PcSettings &settings) {
     if(settings.rt_world_geometry!="nearby"){settings.rt_world_geometry="nearby";changed=true;}
     if(settings.rt_shadow_lights!="4"){settings.rt_shadow_lights="4";changed=true;}
     return changed;
+}
+
+// ---- The Enhancements tab's quality tiers: menu levels 0 Off, 1 Low, 2 Medium, 3 High, 4 Ultra (path tracing).
+// Shared by the options menu (runtime/pc_menu.cpp), the first-start quality probe (runtime/quality_detect.cpp) and the
+// hardware defaults (runtime/hardware_profile.h, runtime/ui/steam_presets.h), so that a default is a tier the menu shows
+// by name. The enum columns of apply_enhancement_preset are not all menu tiers (the menu's Medium is the enum High
+// column; enum Medium is no tier): the defaults used them and showed as Custom (audit c_presets-3, 2026-12-17).
+// Ultra = every enhancement at its maximum, path tracing included (the only tier with it, the most taxing option).
+// High = every other enhancement at its maximum with path tracing off and a lighter ray-tracing set.
+// Every tier above Off draws the HD world and HUD textures with the HUD at output resolution.
+constexpr int kEnhancementLevels=5;
+inline void apply_menu_enhancement_level(PcSettings &s,int level){
+    using P=EnhancementPreset;
+    if(level<0||level>=kEnhancementLevels)return;
+    apply_enhancement_preset(s,level==0?P::Off:level==1?P::Low:level==2?P::High:P::PathTraced);
+    s.rt_shadow_lights="4";   // only High / Ultra raise it (below); every other level puts it back
+    if(level>=1){s.hd_world_textures=s.hd_hud_textures="enhanced";if(s.hud_style=="original_pixels")s.hud_style="high_res";}
+    if(level<3)return;
+    // Maximum quality: the strongest choice of every enhancement. Motion blur is a taste filter, not quality; the
+    // special-attack flash / distortion switches and reduced motion are comfort switches whose last choice is the
+    // weaker one (flash off, distortion off, reduced motion on). No tier touches those four; every other table option is
+    // set by visit_enhancement_preset() at every tier (tests/pc_menu_layout_tests.cpp checks the coverage).
+    static constexpr const char *kept[]={"motion_blur","special_fx_flash","special_fx_distortion","reduced_motion"};
+    for(const auto &option:graphics_options()) {
+        bool keep=false;
+        for(const char *k:kept)keep=keep||std::strcmp(option.key,k)==0;
+        if(!keep)s.*option.member=option.choices.back().value;
+    }
+    s.rt_world_geometry="full";s.rt_shadow_lights="16";s.anisotropy=16;
+    s.hero_light="soft";   // strong costs twice soft for about +1 of 255 (docs/NEXTGEN_OPTIONS_lightfix.md)
+    s.material_remaster=true;s.pbr_texture_detail="derived";s.material_maps="high";s.transparent_surfaces="enhanced";
+    s.realm_atmosphere=s.ground_mist=s.battle_marks=s.projectile_feedback="on";
+    if(level==4)return;
+    // High: no path tracing and a more conservative ray-tracing set (still above Medium's high lighting / medium GI).
+    s.path_tracing="off";
+    s.ray_traced_lighting="high";s.ray_traced_gi="high";s.rt_reflections="standard";s.volumetric_lighting="medium";
+    s.bounce_quality="high";s.bounce_depth="2";s.translucent_shadows="low";
+    s.rt_world_geometry="nearby";s.rt_shadow_lights="8";
+}
+// The menu level `s` is exactly (rt_blocked: as that level shows on a PC that cannot trace rays), or -1 (Custom).
+inline int matching_menu_enhancement_level(const PcSettings &s,bool rt_blocked=false){
+    for(int level=0;level<kEnhancementLevels;++level){
+        PcSettings probe=s;apply_menu_enhancement_level(probe,level);
+        if(rt_blocked)graphics_disable_ray_tracing(probe);
+        if(probe==s)return level;
+    }
+    return -1;
+}
+// Light ray tracing on a tier that has ray tracing: the step between Medium (ray-traced lighting high, GI medium,
+// reflections, volumetric light; measured 2026-12-10 at 1080p on the RTX 4090: 6.2 ms of ray tracing against 2.9 ms for
+// all its other enhancements, Low 0.7 ms) and Medium with ray tracing off. Keeps traced key-light shadows, occlusion and
+// a conservative bounce; drops the reflection pass, the volumetric froxels and translucent shadows. The quality probe's
+// own candidate and the High-tier GPU default; no menu tier until tools/perf/benchmark.py has measured it (audit
+// c_presets-8, 2026-12-17).
+inline void apply_light_ray_tracing(PcSettings &s){
+    if(s.ray_traced_lighting=="off"&&s.ray_traced_gi=="off")return;
+    s.ray_traced_lighting="medium";s.ray_traced_gi="low";s.bounce_quality="conservative";
+    s.rt_reflections="off";s.volumetric_lighting="off";s.translucent_shadows="off";
+}
+// How the Enhancements tab names a set of enhancements: a tier exactly, a tier with ray tracing off (the Mid GPU tier's
+// default, the quality probe's "ray tracing off" steps), or Medium with light ray tracing (the High GPU tier's default and
+// a probe step). The defaults and probe results are these variants, and the preset row showed them as "Custom" (review of
+// audit c_presets-3, 2026-12-17). level -1: none of them (Custom).
+enum class MenuTierVariant { Exact, RayTracingOff, LightRayTracing };
+struct MenuTierMatch {
+    int level=-1;
+    MenuTierVariant variant=MenuTierVariant::Exact;
+};
+inline MenuTierMatch match_menu_enhancement_tier(const PcSettings &s){
+    if(const int level=matching_menu_enhancement_level(s);level>=0)return {level,MenuTierVariant::Exact};
+    // Off and Low trace no rays (they matched above if this is them); Ultra without ray tracing is no tier (its point is
+    // path tracing).
+    for(int level=2;level<=3;++level){
+        PcSettings probe=s;apply_menu_enhancement_level(probe,level);graphics_disable_ray_tracing(probe);
+        if(probe==s)return {level,MenuTierVariant::RayTracingOff};
+    }
+    {PcSettings probe=s;apply_menu_enhancement_level(probe,2);apply_light_ray_tracing(probe);
+     if(probe==s)return {2,MenuTierVariant::LightRayTracing};}
+    return {};
+}
+// The preset row's name for a set that is a tier variant ("Medium, ray tracing off"), "" for an exact tier or Custom.
+inline std::string menu_tier_variant_label(const MenuTierMatch &m){
+    static constexpr const char *names[kEnhancementLevels]={"Off","Low","Medium","High","Ultra (path tracing)"};
+    if(m.level<0||m.level>=kEnhancementLevels||m.variant==MenuTierVariant::Exact)return {};
+    return std::string(names[m.level])+(m.variant==MenuTierVariant::RayTracingOff?", ray tracing off":", light ray tracing");
 }
 }
 #endif

@@ -193,10 +193,17 @@ public:
     // Another record with the same texture-memory address, format and size whose texels are
     // inside its own textures.rom (shared effect textures). kNoTexture if none.
     uint32_t alias(const GuestRam& s, const TextureDesc& d);
-    void reset() { alias_index_.clear(); alias_built_ = false; originals_.clear(); frames_.clear(); }
+    void reset() { alias_index_.clear(); alias_built_ = false; originals_.clear(); tried_.clear(); frames_.clear(); }
 private:
     struct Original { uint32_t offset; uint16_t skip; };
-    std::unordered_map<uint32_t, std::vector<Original>> originals_;
+    // Per model index (below 0x700, the model count clamp of frame_id): the disk records of its textures, and
+    // whether index_model has read them (an empty list then marks a model that could not be read). frame_id runs
+    // per textured batch on the render thread, and for an animated texture it checks every model below the
+    // count: a flat table makes those checks a byte read each instead of a hash lookup (s_rcpu-4; every texture
+    // id of the 74 gameplay snapshots, plain and animated: 57-66 ns -> 30 ns per call, same results, 2026-12-17).
+    static constexpr uint32_t kMaxModels = 0x700;
+    std::vector<std::vector<Original>> originals_;
+    std::vector<uint8_t> tried_;
     std::unordered_multimap<uint32_t, uint32_t> frames_;
     void index_model(const GuestRam& s, uint32_t model);
     FileSource* files_;

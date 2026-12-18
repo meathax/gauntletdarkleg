@@ -11,22 +11,13 @@
 #include <cstring>
 #include <system_error>
 #include "../user_data_path.h"
-#ifdef _WIN32
-#define WIN32_LEAN_AND_MEAN
-#define NOMINMAX
-#include <windows.h>
-#endif
+#include "pack_paths.h"
 namespace gdl::movies {
 namespace fs=std::filesystem;
 
 fs::path enhanced_folder(){
     if(auto dir=gdl::env_path("GDL_MOVIE_DIR");!dir.empty())return dir;
-#ifdef _WIN32
-    wchar_t buffer[32768];const DWORD n=GetModuleFileNameW(nullptr,buffer,DWORD(sizeof(buffer)/sizeof(buffer[0])));
-    if(n&&n<sizeof(buffer)/sizeof(buffer[0]))return fs::path(buffer).parent_path()/"hd_movies";
-#endif
-    std::error_code ec;const fs::path self=fs::read_symlink("/proc/self/exe",ec);
-    return (ec?fs::current_path():self.parent_path())/"hd_movies";
+    return gdl::packs::asset_folder(gdl::packs::program_folder(),"hd_movies");
 }
 
 bool load_enhanced(const fs::path &folder,EnhancedSet &out,std::string *why){

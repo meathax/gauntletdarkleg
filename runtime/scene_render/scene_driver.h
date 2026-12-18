@@ -194,7 +194,13 @@ private:
     std::vector<ObjectOrigin> cur_origin_, prev_origin_;
     std::vector<int> prev_index_;
     bool have_prev_ = false, last_reset_ = false;
+    SceneRenderer::LookAhead look_ahead_;  // of cur_ (advance)
     double content_ = -1e300;              // content time of the last displayed frame
+    // Interpolation display servo (GDL_SCENE_DISPLAY_SERVO, default on): the display clock is placed so that the newest
+    // capture is reached when it arrives, whatever the game speed and capture timing; without it a display clock that
+    // runs a few fields behind the captures pins the picture to whole captures (no interpolation at all below full speed).
+    double display_offset_ = 0;
+    bool offset_valid_ = false, arrived_ = false;
     uint64_t last_seq_a_ = 0, last_seq_b_ = 0;
     float last_t_ = -1.0f;
     uint8_t last_kind_ = 0;

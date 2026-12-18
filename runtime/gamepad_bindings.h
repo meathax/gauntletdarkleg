@@ -2,9 +2,28 @@
 #define GDL_GAMEPAD_BINDINGS_H
 
 #include <SDL3/SDL_gamepad.h>
+#include <array>
+#include <set>
 #include <string>
 
 namespace gdl {
+// Run after explicit bindings and connected players have claimed their pads.
+// A reconnect can arrive with a new SDL instance ID, or in reverse seat order.
+template<class Devices,class Preference>
+void fill_auto_pads(const Devices& devices,const std::array<std::string,4>& unplugged,
+                    std::array<SDL_JoystickID,4>& assigned,std::set<SDL_JoystickID>& taken,
+                    Preference preference_of){
+    for(bool restore:{true,false}){
+        for(unsigned p=0;p<4;++p){
+            if(assigned[p] || preference_of(p)!="auto" || (restore&&unplugged[p].empty()))continue;
+            for(const auto& d:devices){
+                if(restore&&(d.session_only||d.key!=unplugged[p]))continue;
+                if(taken.insert(d.id).second){assigned[p]=d.id;break;}
+            }
+        }
+    }
+}
+
 // Stable host-config names. SDL's mapping strings use a different vocabulary
 // (for example "a" and "dpup"), so never serialize them as these action tokens.
 // Guide is reserved for opening the PC menu and is deliberately absent.

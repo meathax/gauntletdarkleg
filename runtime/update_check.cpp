@@ -111,9 +111,10 @@ std::string fetch(){
     WinHttpSetTimeouts(session,5000,5000,5000,5000);
     {std::lock_guard<std::mutex> lock(g_net_mutex);if(g_abort){WinHttpCloseHandle(session);return body;}g_session=session;}
     HINTERNET connect=WinHttpConnect(session,widen(kHost).c_str(),INTERNET_DEFAULT_HTTPS_PORT,0);
-    if(connect){std::lock_guard<std::mutex> lock(g_net_mutex);if(g_session)g_connect=connect;}
+    // Aborted meanwhile (the session is closed and forgotten): nothing else would close a handle made since.
+    if(connect){std::lock_guard<std::mutex> lock(g_net_mutex);if(g_session)g_connect=connect;else{WinHttpCloseHandle(connect);connect=nullptr;}}
     HINTERNET request=connect?WinHttpOpenRequest(connect,L"GET",widen(kPath).c_str(),nullptr,WINHTTP_NO_REFERER,WINHTTP_DEFAULT_ACCEPT_TYPES,WINHTTP_FLAG_SECURE):nullptr;
-    if(request){std::lock_guard<std::mutex> lock(g_net_mutex);if(g_session)g_request=request;}
+    if(request){std::lock_guard<std::mutex> lock(g_net_mutex);if(g_session)g_request=request;else{WinHttpCloseHandle(request);request=nullptr;}}
     DWORD status=0,size=sizeof(status);
     if(request&&WinHttpSendRequest(request,L"Accept: application/vnd.github+json\r\n",DWORD(-1),WINHTTP_NO_REQUEST_DATA,0,0,0)&&
        WinHttpReceiveResponse(request,nullptr)&&

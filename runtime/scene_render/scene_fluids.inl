@@ -43,7 +43,7 @@
         ++fluid_frame_no;
         if (!water_level) { fluid_build_boxes(ram, f, v); return; }
         const double now = st.game_time;
-        if (uv_prev_time >= 0.0 && now < uv_prev_time - 1.0) { fluid_sticky.clear(); fluid_lava_mesh.clear(); lava_bounds_cache.clear(); fluid_uv_basis_cache.clear(); }   // a new scene: forget what was learnt
+        if (uv_prev_time >= 0.0 && now < uv_prev_time - 1.0) { fluid_sticky.clear(); fluid_lava_mesh.clear(); lava_bounds_cache.clear(); fluid_uv_basis_cache.clear(); fluid_level_cache.clear(); }   // a new scene: forget what was learnt
         if (uv_prev_time >= 0.0 && now > uv_prev_time + 1e-4 && now < uv_prev_time + 0.5) {
             // the offsets move in steps per logic tick: a velocity taken between two render frames is 0 on frames without a tick and a multiple on
             // the others, which flipped the flow direction and speed; measure it from one step to the next instead and keep it between steps
@@ -184,7 +184,13 @@
     // (town-g5's ghost gates are WATER quads stood upright, lit green by their light map) became an ocean surface reflecting the town's
     // sky: white-blue panels instead of green glowing gates. Area-weighted mean of |cos tilt| over the mesh's triangles with this texture
     // (either winding); level = within about 37 degrees of horizontal (>= 0.8). World y is the vertical axis (as fluid_build_boxes).
-    static bool fluid_level_surface(const Mesh& mesh, const Mat34& world, uint32_t tid) {
+    struct FluidLevelEntry { float rot[9]; bool level = true; };
+    std::unordered_map<FluidUvKey, FluidLevelEntry, FluidUvKeyHash> fluid_level_cache;
+    bool fluid_level_surface(const Mesh& mesh, const Mat34& world, uint32_t tid) {
+        const FluidUvKey key{&mesh, tid};
+        if (auto it = fluid_level_cache.find(key); it != fluid_level_cache.end() &&
+            std::memcmp(it->second.rot, world.data(), 9 * sizeof(float)) == 0)
+            return it->second.level;
         double up = 0.0, area = 0.0;
         for (const MeshTri& t : mesh.tris) {
             if (t.tex != tid) continue;
@@ -195,7 +201,13 @@
             up += std::fabs(cr[1]);
             area += std::sqrt(cr[0] * cr[0] + cr[1] * cr[1] + cr[2] * cr[2]);
         }
-        return area <= 0.0 || up >= 0.8 * area;   // no triangle found (should not happen): keep the old rule
+        const bool res = area <= 0.0 || up >= 0.8 * area;   // no triangle found (should not happen): keep the old rule
+        if (fluid_level_cache.size() > 4096) fluid_level_cache.clear();
+        FluidLevelEntry entry{};
+        std::memcpy(entry.rot, world.data(), 9 * sizeof(float));
+        entry.level = res;
+        fluid_level_cache[key] = entry;
+        return res;
     }
     // the batch would be named (or remembered) water but stands steep: fluid_classify leaves it to the arcade drawing
     bool fluid_steep_water(const GuestRam& ram, const Mesh* g, const Mat34& world, uint32_t tid, uint32_t tri_tex) {
@@ -280,6 +292,7 @@
     }
     struct FluidCell { float lo[3], hi[3]; };
     std::unordered_map<uint64_t, FluidCell> fluid_cells_scratch, fluid_wcells_scratch;
+    std::vector<FlBox> fluid_boxes_scratch;
     void fluid_build_boxes(const GuestRam& ram, const SceneFrame& f, const ViewState& v) {
         const bool want_boxes = (water_on && water_level >= 2);
         const bool want_water_fog = living_fog_level() > 0;
@@ -339,7 +352,8 @@
             }
         }
         auto merge_boxes = [this](std::unordered_map<uint64_t, Cell>& cmap, FlBox* dst, unsigned cap) -> unsigned {
-            std::vector<FlBox> boxes;
+            auto& boxes = fluid_boxes_scratch;
+            boxes.clear();
             boxes.reserve(cmap.size());
             for (auto& kv : cmap) boxes.push_back(FlBox{{kv.second.lo[0], kv.second.lo[1], kv.second.lo[2]}, {kv.second.hi[0], kv.second.hi[1], kv.second.hi[2]}});
             // The merge below is O(n^3) in the cells over the cap. A static pool gives the same cells (same order) every frame, so the
@@ -443,6 +457,7 @@
         fluid_sticky.clear(); lava_checked.clear(); water_checked.clear();
         fluid_lava_mesh.clear();     // keyed by Mesh*: flush_caches frees the meshes right after (geo.clear()), an address can be reused by another mesh
         fluid_uv_basis_cache.clear();
+        fluid_level_cache.clear();
     }
     bool fluid_named_water(const GuestRam& ram, uint32_t tid) {
         return tex_traits(ram, tid).water();

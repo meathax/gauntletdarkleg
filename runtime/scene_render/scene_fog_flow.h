@@ -468,14 +468,16 @@ public:
     // Feed fresh bloody enemy deaths and kamikaze detonations each frame before update() to detonate volumetric mist clouds & shockwaves.
     void update_blood_mist(double time, float dt, bool cut, float wind_speed, const std::vector<gdl::scene::GoreBurst>& bursts, bool gore_on = true) {
         const bool restart = cut || time < last_ || time - last_ > 0.5;
-        if (restart) { blood_puffs_.clear(); blood_seen_.clear(); }
+        if (restart) clear_for_restart();
+        if (!gore_on) blood_puffs_.clear();
         if (!(dt > 1e-4f) || bursts.empty()) return;
         const Recipe base_r = recipe(FogSourceKind::BloodMist);
         const Recipe blast_r = recipe(FogSourceKind::BigBurst);
         for (const gdl::scene::GoreBurst& b : bursts) {
             const bool is_kami = b.kind == gdl::scene::kGoreKamikazeBlast;
-            if (!is_kami && (!gore_on || b.kind != gdl::scene::kGoreMistBurst)) continue;
-            if (!is_kami &&
+            if (!is_kami && !gore_on) continue;
+            if (!is_kami && !b.plume.dust && b.kind != gdl::scene::kGoreMistBurst) continue;
+            if (!is_kami && !b.plume.dust &&
                 b.material != gdl::scene::GoreMaterial::kFlesh &&
                 b.material != gdl::scene::GoreMaterial::kIchor &&
                 b.material != gdl::scene::GoreMaterial::kAcid &&
@@ -484,7 +486,7 @@ public:
                 b.material != gdl::scene::GoreMaterial::kIce &&
                 b.material != gdl::scene::GoreMaterial::kCharred) continue;
             const double age = time - static_cast<double>(b.born);
-            if (age < -0.05 || age > 0.35) continue;
+            if (age < 0.0 || age > 0.35) continue;
             uint32_t bt = 0;
             std::memcpy(&bt, &b.born, 4);
             const uint32_t hx = static_cast<uint32_t>(std::lround(b.origin[0] * 16.0f)) * 2654435761u;
@@ -495,15 +497,15 @@ public:
 
             if (is_kami) {
                 // Kamikaze barrel-carrier detonation: soft mist cushion push + lingering smoke & crimson mist
-                add_blast(b.origin, 8.5f, 0.45f, time, 1.8f);
+                add_blast(b.origin, 6.0f, 0.35f, time, 1.4f);
                 if (puffs_.size() >= kSlots) puffs_.erase(puffs_.begin());
                 Puff sp;
                 sp.r = blast_r;
-                sp.r.life *= 1.35f;
-                sp.r.amount *= 1.35f;
+                sp.r.life *= 1.10f;
+                sp.r.amount *= 1.05f;
                 sp.kind = FogSourceKind::BigBurst;
                 for (int k = 0; k < 3; ++k) sp.pos[k] = b.origin[k];
-                sp.r0 = std::clamp(b.radius * 1.45f, 3.6f, 5.2f);
+                sp.r0 = std::clamp(b.radius * 0.95f, 2.2f, 3.4f);
                 sp.born = time; sp.travel = fog_wind_travel(time, wind_speed);
                 puffs_.push_back(sp);
                 if (gore_on && (b.material == gdl::scene::GoreMaterial::kFlesh ||
@@ -513,15 +515,15 @@ public:
                     if (blood_puffs_.size() >= kBloodSlots) blood_puffs_.erase(blood_puffs_.begin());
                     Puff mp;
                     mp.r = base_r;
-                    mp.r.life *= 1.40f;
-                    mp.r.amount *= 1.35f;
+                    mp.r.life *= 1.10f;
+                    mp.r.amount *= 0.95f;
                     mp.has_custom_rgb = true;
                     mp.custom_rgb[0] = b.material == gdl::scene::GoreMaterial::kIchor ? 0.18f : b.material == gdl::scene::GoreMaterial::kAcid ? 0.24f : b.material == gdl::scene::GoreMaterial::kEctoplasm ? 0.22f : 0.62f;
                     mp.custom_rgb[1] = b.material == gdl::scene::GoreMaterial::kIchor ? 0.42f : b.material == gdl::scene::GoreMaterial::kAcid ? 0.64f : b.material == gdl::scene::GoreMaterial::kEctoplasm ? 0.56f : 0.03f;
                     mp.custom_rgb[2] = b.material == gdl::scene::GoreMaterial::kEctoplasm ? 0.72f : 0.025f;
                     mp.kind = FogSourceKind::BloodMist;
                     for (int k = 0; k < 3; ++k) mp.pos[k] = b.origin[k];
-                    mp.r0 = std::clamp(b.radius * 1.55f, 3.2f, 4.8f);
+                    mp.r0 = std::clamp(b.radius * 0.95f, 1.8f, 2.9f);
                     mp.born = time; mp.travel = fog_wind_travel(time, wind_speed);
                     blood_puffs_.push_back(mp);
                 }
@@ -529,11 +531,19 @@ public:
             }
 
             const bool aimed = (b.dir[0] * b.dir[0] + b.dir[2] * b.dir[2]) > 0.01f;
-            const float lead = aimed ? std::clamp(b.radius * 0.35f, 0.25f, 1.4f) : 0.0f;
+            // Start near the mesh exit. The directional drift carries it away over time.
+            const float lead = aimed ? std::min(b.radius * 0.09f, 0.35f) : 0.0f;
+            if (b.plume.impulse > 0 && blasts_.size() < 4)
+                add_blast(b.origin, std::clamp(b.radius * 1.65f, 2.0f, 7.0f), b.plume.impulse, b.born, 0.65f);
             const float pos[3] = {b.origin[0] + b.dir[0] * lead, b.origin[1], b.origin[2] + b.dir[2] * lead};
             if (blood_puffs_.size() >= kBloodSlots) blood_puffs_.erase(blood_puffs_.begin());
             Puff p;
             p.r = base_r;
+            p.r.climb *= b.plume.lift;
+            p.r.start *= std::min(1.0f, b.plume.lift);
+            p.r.swell *= b.plume.spread;
+            p.r.life *= b.plume.duration;
+            p.r.amount *= b.plume.density;
             p.has_custom_rgb = true;
             for (int k = 0; k < 3; ++k) p.custom_rgb[k] = std::clamp(b.colour[k], 0.005f, 0.96f);
             if (aimed) {
@@ -544,7 +554,7 @@ public:
             p.kind = FogSourceKind::BloodMist;
             for (int k = 0; k < 3; ++k) p.pos[k] = pos[k];
             p.r0 = std::clamp(b.radius * p.r.size, p.r.rmin, p.r.rmax);
-            p.born = time; p.travel = fog_wind_travel(time, wind_speed);
+            p.born = b.born; p.travel = fog_wind_travel(p.born, wind_speed);
             blood_puffs_.push_back(p);
         }
         if (blood_seen_.size() > 64) {
@@ -555,7 +565,7 @@ public:
     // Feed active Death actors each frame before update() to drop long-lingering volumetric black smoke trail clouds behind them.
     void update_death(double time, float dt, bool cut, float wind_speed, const FogDeathInput* actors, uint32_t count) {
         const bool restart = cut || time < last_ || time - last_ > 0.5;
-        if (restart) { death_puffs_.clear(); death_marks_.clear(); }
+        if (restart) clear_for_restart();
         if (!(dt > 1e-4f) || !actors || count == 0) return;
         const Recipe r = recipe(FogSourceKind::DeathTrail);
         for (uint32_t i = 0; i < count; ++i) {
@@ -600,7 +610,8 @@ public:
                 const std::vector<FogEvent>& a, const std::vector<FogEvent>& b, gdl::rt::FogParams& out) {
         const bool restart = cut || time < last_ || time - last_ > 0.5;
         out.smoke_along = fog_effects() ? 2.5f : 1.0f;
-        if (restart) { puffs_.clear(); tracks_.clear(); dust_.clear(); death_puffs_.clear(); death_marks_.clear(); blood_puffs_.clear(); blood_seen_.clear(); blasts_.clear(); flash_peak_ = 0.0f; heroes_known_ = false; }
+        if (restart) clear_for_restart();
+        restart_cleared_ = false;
         if (time < last_) {   // game time went back (a restart): the cooldown stamps below are times of the old run and would hold everything off
             nuke_time_ = flash_t0_ = -10.0;
             for (HeroState& h : hero_) h.step = h.landed = -10.0;
@@ -826,17 +837,17 @@ private:
     static Recipe recipe(FogSourceKind k) {
         switch (k) {
         case FogSourceKind::BigBurst:                                     // red barrel, generator, fire potion: pyroclastic fireball-into-smoke plume
-            return {5.5f, 0.60f, 2.3f, 5.4f, 1.55f, 1.4f, 4.8f, 1.70f, 0.85f, 0.12f, 0.18f, gdl::rt::kSmokeFireBlast, 0.7f, 0.15f};
+            return {3.6f, 0.42f, 1.55f, 3.5f, 1.32f, 1.1f, 3.4f, 1.10f, 0.85f, 0.12f, 0.10f, gdl::rt::kSmokeFireBlast, 0.7f, 0.15f};
         case FogSourceKind::AcidBurst:                                    // green barrel & acid potion explosion: lingering toxic green cloud
-            return {6.4f, 0.68f, 2.6f, 5.8f, 1.45f, 0.35f, 1.7f, 1.80f, 0.55f, 0.12f, 0.42f, gdl::rt::kSmokeAcidBlast, 1.2f, 0.50f};
+            return {4.2f, 0.46f, 1.75f, 3.8f, 1.25f, 0.30f, 1.2f, 1.15f, 0.55f, 0.12f, 0.25f, gdl::rt::kSmokeAcidBlast, 1.2f, 0.50f};
         case FogSourceKind::BlastRing:                                    // soft expanding ground mist ring after big explosions
-            return {2.10f, 0.75f, 1.8f, 3.6f, 1.35f, 0.40f, 0.25f, 0.70f, 0.15f, 0.12f, 0.0f, gdl::rt::kSmokeBlastRing, 0.8f, 0.1f};
+            return {1.50f, 0.52f, 1.25f, 2.4f, 1.20f, 0.35f, 0.20f, 0.48f, 0.15f, 0.12f, 0.0f, gdl::rt::kSmokeBlastRing, 0.8f, 0.1f};
         case FogSourceKind::AcidRing:                                     // soft expanding emerald mist ring for green barrels
-            return {2.30f, 0.80f, 2.0f, 3.8f, 1.40f, 0.30f, 0.20f, 0.80f, 0.15f, 0.12f, 0.0f, gdl::rt::kSmokeAcidRing, 0.9f, 0.1f};
+            return {1.65f, 0.56f, 1.35f, 2.5f, 1.22f, 0.25f, 0.16f, 0.54f, 0.15f, 0.12f, 0.0f, gdl::rt::kSmokeAcidRing, 0.9f, 0.1f};
         case FogSourceKind::Acid: case FogSourceKind::AcidShot:            // low green poison cloud that lingers a few seconds
             return {5.2f, 0.55f, 1.6f, 3.6f, 1.0f, 0.0f, 0.7f, 1.9f, 0.40f, 0.18f, 0.45f, gdl::rt::kSmokeAcid, 1.4f, k == FogSourceKind::Acid ? 0.6f : 0.25f};
         case FogSourceKind::Cold: case FogSourceKind::ColdShot:            // cold blue-white / arcane blast puff
-            return {3.8f, 0.50f, 1.5f, 3.6f, 1.4f, 1.4f, 2.8f, 1.75f, 0.8f, 0.15f, 0.10f, gdl::rt::kSmokeColdBlast, 0.8f, 0.25f};
+            return {2.6f, 0.36f, 1.1f, 2.4f, 1.25f, 1.1f, 2.1f, 1.15f, 0.8f, 0.15f, 0.08f, gdl::rt::kSmokeColdBlast, 0.8f, 0.25f};
         case FogSourceKind::Splash:                                       // brief spray of mist low over the water
             return {1.8f, 0.40f, 0.9f, 2.0f, 1.0f, 0.2f, 0.5f, 1.2f, 0.5f, 0.15f, 0.0f, gdl::rt::kSmokeMist, 1.5f, 0.2f};
         case FogSourceKind::Trap:                                         // a burst of soot as the trap fires
@@ -853,9 +864,9 @@ private:
         case FogSourceKind::DeathTrail:                                   // Enemy Death character: pitch-black lingering trail cloud
             return {6.2f, 1.0f, 1.45f, 2.85f, 1.45f, 0.60f, 1.65f, 0.575f, 0.55f, 0.16f, 0.38f, gdl::rt::kSmokeDeathTrail, 0.0f, 0.1f};
         case FogSourceKind::BloodMist:                                    // Enemy death: billowing blood mist in enemy's blood colour
-            return {2.6f, 0.78f, 1.25f, 3.50f, 1.65f, 0.55f, 0.85f, 0.72f, 0.50f, 0.06f, 0.22f, gdl::rt::kSmokeBloodMist, 0.35f, 0.1f};
+            return {1.65f, 0.52f, 0.85f, 2.15f, 1.35f, 0.45f, 0.65f, 0.42f, 0.50f, 0.06f, 0.12f, gdl::rt::kSmokeBloodMist, 0.45f, 0.1f};
         default:                                                          // standard explosions and burning impacts (fireballs, small blasts)
-            return {4.5f, 0.50f, 1.6f, 3.8f, 1.5f, 1.4f, 3.6f, 1.85f, 0.8f, 0.14f, 0.12f, gdl::rt::kSmokeFireBlast};
+            return {3.0f, 0.36f, 1.15f, 2.5f, 1.28f, 1.1f, 2.5f, 1.20f, 0.8f, 0.14f, 0.08f, gdl::rt::kSmokeFireBlast};
         }
     }
     static float smooth01(float x) { x = std::clamp(x, 0.0f, 1.0f); return x * x * (3.0f - 2.0f * x); }
@@ -1034,6 +1045,14 @@ private:
     std::vector<Puff> blood_puffs_;
     std::unordered_map<uint64_t, double> blood_seen_;
     std::vector<Blast> blasts_;
+    // A cut/restart empties everything once per frame: update_death() and update_blood_mist() run before update() with
+    // the same restart test, so what they add on that frame must survive update()'s own clear.
+    bool restart_cleared_ = false;
+    void clear_for_restart() {
+        if (restart_cleared_) return;
+        restart_cleared_ = true;
+        puffs_.clear(); tracks_.clear(); dust_.clear(); death_puffs_.clear(); death_marks_.clear(); blood_puffs_.clear(); blood_seen_.clear(); blasts_.clear(); flash_peak_ = 0.0f; heroes_known_ = false;
+    }
     HeroState hero_[4];
     bool heroes_known_ = false;
     double nuke_time_ = -10.0, flash_t0_ = -10.0;

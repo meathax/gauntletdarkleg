@@ -91,6 +91,7 @@ int setup_fixture(const std::string& path,bool warp) {
             state.flush_lfb();
             const std::vector<uint32_t> actual=gpu->read_color(state.back_buffer());
             const uint32_t pitch=gpu->target_width();
+            if(width>pitch||size_t(height)*pitch>actual.size())throw std::runtime_error("PIXELS "+name+": larger than the render target (no SEED_LAYOUT before it?)");
             uint64_t different=0;
             for(uint32_t y=0;y<height;++y)for(uint32_t x=0;x<width;++x) {
                 const uint32_t p=actual[size_t(y)*pitch+x];

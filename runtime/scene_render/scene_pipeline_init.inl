@@ -30,8 +30,12 @@
                 std::fseek(f, 0, SEEK_SET);
                 Com<ID3DBlob> blob;
                 if (n > 0 && SUCCEEDED(D3DCreateBlob(static_cast<SIZE_T>(n), blob.put())) && std::fread(blob->GetBufferPointer(), 1, static_cast<size_t>(n), f) == static_cast<size_t>(n)) {
-                    std::fclose(f);
-                    return blob;
+                    // A DXBC container starts "DXBC" and carries its own length at byte 24. A truncated or foreign file
+                    // would fail pipeline creation on every start: compile again instead (the store below replaces it).
+                    if (gdl::shader_cache_valid_dxbc(blob->GetBufferPointer(), static_cast<size_t>(n))) {
+                        std::fclose(f);
+                        return blob;
+                    }
                 }
                 std::fclose(f);
             }
@@ -59,21 +63,25 @@
     // prepare step (150 s limit). The text is built once on this thread (its builders set flags); the jobs only read it.
     struct CompileJob { Com<ID3DBlob>* out; const char* entry; const char* target; const char* macro; };
     void compile_parallel(std::vector<CompileJob>& jobs) {
-        scene_text_ = scene_shader_text();
+        const bool own_text = scene_text_.empty();
+        if (own_text) scene_text_ = scene_shader_text();
         const unsigned hw = std::max(2u, std::thread::hardware_concurrency());
         const size_t threads = std::min<size_t>(jobs.size(), std::clamp(hw / 2u, 1u, 12u));   // FXC takes a few hundred MB per shader
         std::atomic<size_t> next{0};
         std::vector<std::exception_ptr> errors(jobs.size());
+        if (opt.shaders_remaining) opt.shaders_remaining->store(static_cast<unsigned>(jobs.size()));
         const auto work = [&] {
             for (size_t i; (i = next.fetch_add(1)) < jobs.size();) {
                 try { *jobs[i].out = compile(jobs[i].entry, jobs[i].target, jobs[i].macro); } catch (...) { errors[i] = std::current_exception(); }
+                if (opt.shaders_remaining) opt.shaders_remaining->fetch_sub(1);
             }
         };
+        const int prio = gdl::pso::caller_thread_priority();         // workers at the builder's priority (scene_pso.h)
         std::vector<std::thread> pool;
-        for (size_t t = 1; t < threads; ++t) pool.emplace_back(work);
+        for (size_t t = 1; t < threads; ++t) pool.emplace_back([&work, prio] { gdl::pso::inherit_thread_priority(prio); work(); });
         work();
         for (std::thread& t : pool) t.join();
-        scene_text_.clear();
+        if (own_text) scene_text_.clear();
         for (const auto& e : errors) if (e) std::rethrow_exception(e);
     }
 
@@ -123,16 +131,17 @@
         check(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, ctx[0].alloc.get(), nullptr, __uuidof(ID3D12GraphicsCommandList), reinterpret_cast<void**>(cmd.put())), "CreateCommandList");
         check(cmd->Close(), "Close");
         check(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, __uuidof(ID3D12Fence), reinterpret_cast<void**>(fence.put())), "CreateFence");
-        fence_event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        fence_event.reset(CreateEventW(nullptr, FALSE, FALSE, nullptr));
+        if (!fence_event) throw std::runtime_error("D3D12: failed to create scene fence event");
         // driver pipelines kept on disk between runs (scene_pso.h); the stamp makes every new build start its own file
         gdl::pso::library().open(device.get(), opt.shader_cache_dir, __DATE__ " " __TIME__);
         stage.stage("device");
 
         // descriptor heaps
         D3D12_DESCRIPTOR_HEAP_DESC hd{};
-        hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV; hd.NumDescriptors = kRtvLoCopy + 1;   // 6..8: G-buffer, albedo and material; 9, 10: bloom; 11..13: water; 14: soft-shaft depth copy; 15: arcade destination copy
+        hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV; hd.NumDescriptors = kRtvWaterMirror + 1;
         check(device->CreateDescriptorHeap(&hd, __uuidof(ID3D12DescriptorHeap), reinterpret_cast<void**>(rtv_heap.put())), "rtv heap");
-        hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_DSV; hd.NumDescriptors = 4;   // scene, arcade-grid smoke, 2D layer, read-only scene
+        hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_DSV; hd.NumDescriptors = 5;   // scene, arcade-grid smoke, 2D layer, read-only scene, water mirror
         check(device->CreateDescriptorHeap(&hd, __uuidof(ID3D12DescriptorHeap), reinterpret_cast<void**>(dsv_heap.put())), "dsv heap");
         hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV; hd.NumDescriptors = kSrvCount; hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
         check(device->CreateDescriptorHeap(&hd, __uuidof(ID3D12DescriptorHeap), reinterpret_cast<void**>(srv_heap.put())), "srv heap");
@@ -179,10 +188,15 @@
         spfx_resolve_options();                       // special_fx: level and switches (spfx_core.inl); its L1 soft fade uses the depth copy
         spfx.soft = spfx.level > 0;
         spfx_palettes = spfx.level > 0;
-        if (soft_on || spfx.soft) {
+        if ((soft_on || spfx.soft) && n > 1) {
+            // MSAA: the soft draws read a single-sample copy of the depth (resolve_soft_depth)
             soft_depth = committed(tex_desc(w, h, DXGI_FORMAT_R32_FLOAT, 1, 1, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET), D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, nullptr, "soft shaft depth copy");
             device->CreateRenderTargetView(soft_depth.get(), nullptr, rtv(14));
             device->CreateShaderResourceView(soft_depth.get(), nullptr, srv_cpu(kSrvSoftBlock));
+        } else if (soft_on || spfx.soft) {
+            // 1x: they sample the depth itself in t3 while it is bound read-only (dsv_at(3), resolve_soft_depth), so no copy target,
+            // copy shader or copy PSO is made; the SRV is written next to the depth it views
+            device->CreateShaderResourceView(depth.get(), &sd, srv_cpu(kSrvSoftBlock));
         }
         water_on = water_level > 0 && n == 1 && opt.three_d && !opt.exact565;
         if (water_on) {
@@ -201,9 +215,25 @@
             device->CreateShaderResourceView(water_base.get(), nullptr, srv_cpu(kSrvWaterBase));
             device->CreateShaderResourceView(water_surf.get(), nullptr, srv_cpu(kSrvWaterSurf));
             device->CreateShaderResourceView(water_depth.get(), &sd, srv_cpu(kSrvWaterBlock));
-            device->CreateShaderResourceView(water_base.get(), nullptr, srv_cpu(kSrvWaterBlock + 1));      // ray-traced reflection / refraction: neutral until the ray-traced pass owns them
-            device->CreateShaderResourceView(water_base.get(), nullptr, srv_cpu(kSrvWaterBlock + 2));
+            device->CreateShaderResourceView(water_base.get(), nullptr, srv_cpu(kSrvWaterBlock + 1));      // replaced by the ray-traced reflection when enabled
+            // CSWater always returned zero for refraction. Keep that exact
+            // resolve input without allocating or writing a full-size image.
+            auto no_hit = sd;
+            no_hit.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+            device->CreateShaderResourceView(nullptr, &no_hit, srv_cpu(kSrvWaterBlock + 2));
             device->CreateShaderResourceView(water_geo.get(), nullptr, srv_cpu(kSrvWaterBlock + 3));
+            // Preserve fine model silhouettes at Ultra. Standard and Enhanced
+            // rasterize the mirror at half and three-quarter resolution.
+            mirror_width = (w * (water_level + 1) + 3) / 4;
+            mirror_height = (h * (water_level + 1) + 3) / 4;
+            wc.Format = kColour;
+            mirror_colour = committed(tex_desc(mirror_width, mirror_height, kColour, 1, 1, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET),
+                                      D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, &wc, "water mirror");
+            mirror_depth = committed(tex_desc(mirror_width, mirror_height, kDepth, 1, 1, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL),
+                                     D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_DEPTH_WRITE, &dv, "water mirror depth");
+            device->CreateRenderTargetView(mirror_colour.get(), nullptr, rtv(kRtvWaterMirror));
+            device->CreateDepthStencilView(mirror_depth.get(), nullptr, dsv_at(4));
+            device->CreateShaderResourceView(mirror_colour.get(), nullptr, srv_cpu(kSrvWaterMirror));
         }
 
         // arcade-grid smoke targets: the game width in arcade pixels (512 at 4:3, 683 at 16:9) x 384
@@ -243,10 +273,11 @@
         }
 
         stage.stage("targets");
-        // buffers
+        // buffers, RT targets, query heap and root signature (fast CPU/D3D12 setup before overlapping shader compiles with GPU subsystems)
         vb_static_p = map_buffer(vb_static, kStaticVb, "static vertices");
         ib_static_p = map_buffer(ib_static, kStaticIb, "static indices");
-        if (rt_requested > 0 || rt_gi_requested > 0 || rt_pt_requested > 0) {
+        const bool want_rt = rt_requested > 0 || rt_gi_requested > 0 || rt_pt_requested > 0;
+        if (want_rt) {
             // G-buffer (view normal, shade terms, class) and albedo of the opaque surfaces, read by the lighting
             cv.Format = DXGI_FORMAT_R16G16B16A16_FLOAT; cv.Color[0] = cv.Color[1] = cv.Color[2] = cv.Color[3] = 0.0f;
             gbuf = committed(tex_desc(w, h, DXGI_FORMAT_R16G16B16A16_FLOAT, 1, 1, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET), D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_RENDER_TARGET, &cv, "rt gbuffer");
@@ -259,66 +290,27 @@
             device->CreateShaderResourceView(gbuf.get(), nullptr, srv_cpu(kSrvGbuf));
             device->CreateShaderResourceView(albedo.get(), nullptr, srv_cpu(kSrvAlbedo));
             device->CreateShaderResourceView(material.get(), nullptr, srv_cpu(kSrvMaterial));
-            try {
-                rt = std::make_unique<gdl::rt::RtLighting>(device.get(), srv_heap.get(), kSrvRt, w, h, vb_static.get(), ib_static.get(),
-                                                           rt_pt_requested > 0);
-                rt->warm(true, opt.rt_reflections > 0);
-                rt_level = rt_requested;
-                rt_gi_level = rt_gi_requested;
-                rt_pt_level = rt_pt_requested;
-            } catch (const std::exception& e) {
-                rt_why = e.what();
-                std::fprintf(stderr, "scene renderer: ray-traced lighting not available: %s\n", e.what());
-            }
-        }
-        stage.stage("rt");
-        if (rt) delit_configure();
-        // The volume pass and the living fog made on their first frame (the title's, a level intro's) stalled it: made here.
-        if ((volume_tier() > 0 || contact_tier() > 0 || living_fog_level() > 0) && ensure_volume() && living_fog_level() > 0) {
-            try { rtvol->warm_fog(living_fog_level(), rt != nullptr); } catch (const std::exception&) {}   // the first fog frame reports it
-        }
-        stage.stage("volume");
-        if (water_on && water_level >= 3 && rt) {
-            try {
-                rt_water = std::make_unique<gdl::rt::RtWater>(device.get(), srv_heap.get(), kSrvWaterUav, w, h);
-                device->CreateShaderResourceView(rt_water->reflection(), nullptr, srv_cpu(kSrvWaterBlock + 1));
-                device->CreateShaderResourceView(rt_water->refraction(), nullptr, srv_cpu(kSrvWaterBlock + 2));
-            } catch (const std::exception& e) {
-                std::fprintf(stderr, "scene renderer: ray-traced water not available: %s\n", e.what());
-            }
         }
         for (FrameCtx& c : ctx) {
             c.vb_dyn_p = map_buffer(c.vb_dyn, kDynVb, "dynamic vertices");
             c.cb_draw_p = map_buffer(c.cb_draw, static_cast<uint64_t>(kDrawStride) * kMaxDraws, "draw constants");
-            c.cb_frame_p = map_buffer(c.cb_frame, 4096, "frame constants");
-            c.query_buf = committed(buffer_desc(8 * (2 + kPassMarks)), D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, "query buffer");
+            c.cb_frame_p = map_buffer(c.cb_frame, 65536, "frame constants");
+            c.query_buf = committed(buffer_desc(8 * (kPassPre + 1)), D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, "query buffer");
         }
-        stage.stage("rt_water,bufs");
-        pass_profiler_open();     // GDL_SCENE_GPU_PASSES (scene_perf.inl)
         D3D12_QUERY_HEAP_DESC qh{};
-        qh.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP; qh.Count = 2 + kPassMarks;
+        qh.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP; qh.Count = kPassPre + 1;
         check(device->CreateQueryHeap(&qh, __uuidof(ID3D12QueryHeap), reinterpret_cast<void**>(query_heap.put())), "query heap");
-
-        if (interactive_level > 0 && opt.three_d && !opt.exact565) {
-            try {
-                ripples = std::make_unique<RippleSim>(device.get(), srv_heap.get(), kSrvRipples, kSrvRipples + 1, kSrvRipples + 2, kSrvRipples + 3, opt.shader_cache_dir);
-            } catch (const std::exception& e) {
-                std::fprintf(stderr, "scene renderer: interactive surfaces not available: %s\n", e.what());
-            }
-        }
         color_grading_level = opt.exact565 ? 0 : choice_level(opt.color_grading, std::getenv("GDL_SCENE_COLOR_GRADING"),
                                                               {"off", "subtle", "gothic"});
-        if (opt.three_d && !opt.exact565 && (color_grading_level > 0 || (character_level >= 2 && rt))) {
-            if (!grade_pass.init(device.get(), kColour, opt.msaa, opt.shader_cache_dir))
-                std::fprintf(stderr, "scene renderer: grade/SSSSS pass not available\n");
-        }
-        stage.stage("ripples,grade");
         // root signature: b0 per draw, b1 per frame, t0 / t1 / t2 / t3..t6 / t7 tables, four static samplers
         D3D12_DESCRIPTOR_RANGE ranges[5]{};
         for (int k = 0; k < 4; ++k) { ranges[k].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV; ranges[k].NumDescriptors = 1; ranges[k].BaseShaderRegister = k; }
         ranges[3].NumDescriptors = kMapCount; ranges[3].BaseShaderRegister = 3;        // authored material maps: t3..t6
         ranges[4].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV; ranges[4].NumDescriptors = 1; ranges[4].BaseShaderRegister = 7; // interactive ripple/footprint map: t7
-        D3D12_ROOT_PARAMETER params[7]{};
+        D3D12_ROOT_PARAMETER params[8]{};
+        params[7].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+        params[7].Constants = {2, 0, 1};   // b2: world height of the water mirror
+        params[7].ShaderVisibility = D3D12_SHADER_VISIBILITY_VERTEX;
         params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV; params[0].Descriptor.ShaderRegister = 0;
         params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV; params[1].Descriptor.ShaderRegister = 1;
         for (int k = 0; k < 5; ++k) {
@@ -338,37 +330,47 @@
             s.ComparisonFunc = D3D12_COMPARISON_FUNC_NEVER;
         }
         D3D12_ROOT_SIGNATURE_DESC rd{};
-        rd.NumParameters = 7; rd.pParameters = params; rd.NumStaticSamplers = 4; rd.pStaticSamplers = samplers;
+        rd.NumParameters = 8; rd.pParameters = params; rd.NumStaticSamplers = 4; rd.pStaticSamplers = samplers;
         rd.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
         Com<ID3DBlob> blob, error;
         if (FAILED(D3D12SerializeRootSignature(&rd, D3D_ROOT_SIGNATURE_VERSION_1, blob.put(), error.put())))
             throw std::runtime_error(std::string("root signature: ") + (error ? static_cast<const char*>(error->GetBufferPointer()) : "?"));
         check(device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), __uuidof(ID3D12RootSignature), reinterpret_cast<void**>(root.put())), "CreateRootSignature");
+        stage.stage("bufs,rootsig");
 
-        stage.stage("rootsig");
-        {   // the scene shader variants, slowest first (compile_parallel)
-            std::vector<CompileJob> jobs;
+        // Build scene shader text once on this thread, then overlap FXC compilation with all independent GPU subsystem inits
+        // (rt, volume, rt_water, ripples, grade_pass, fx_init, spfx_init, pfx_init, hero_light_init, sky_init, exposure_init)
+        // so only precreate_pipelines() waits on compile_parallel().
+        std::vector<CompileJob> jobs;
+        {
             static const char* const fk[4] = {nullptr, "GDL_FLUID_LAVA", "GDL_FLUID_ICE", "GDL_FLUID_MISC"};
-            if (rt) jobs.push_back({&ps_rt, "PSRT", "ps_5_0", nullptr});
+            if (want_rt) jobs.push_back({&ps_rt, "PSRT", "ps_5_0", nullptr});
             if (const char* e = std::getenv("GDL_SCENE_EARLY_Z")) solid_on = std::atoi(e) != 0;
             if (const char* e = std::getenv("GDL_SCENE_LIGHTING_MOOD_DEBUG")) if (std::atoi(e) != 0) solid_on = false;    // its measurement view discards pixels
-            if (water_on && rt) for (int k = 1; k < 4; ++k) jobs.push_back({&ps_rt_fluid[k], "PSRT", "ps_5_0", fk[k]});
-            if (slime_level && rt) jobs.push_back({&ps_rt_slime, "PSRT", "ps_5_0", "GDL_SLIME"});   // living slime cards (scene_slime.inl)
+            if (water_on && want_rt) for (int k = 1; k < 4; ++k) jobs.push_back({&ps_rt_fluid[k], "PSRT", "ps_5_0", fk[k]});
+            if (slime_level && want_rt) jobs.push_back({&ps_rt_slime, "PSRT", "ps_5_0", "GDL_SLIME"});   // living slime cards (scene_slime.inl)
             jobs.push_back({&ps, "PS", "ps_5_0", nullptr});
+            // solid_ok rules out the screen, cutout and effect paths. Keep all surface shading.
+            if (solid_on && !opt.exact565) jobs.push_back({&ps_solid, "PS", "ps_5_0", "GDL_SOLID_OPAQUE"});
             if (water_on) for (int k = 1; k < 4; ++k) jobs.push_back({&ps_fluid[k], "PS", "ps_5_0", fk[k]});
             if (slime_level) jobs.push_back({&ps_slime, "PS", "ps_5_0", "GDL_SLIME"});
-            if (rt && solid_on) {
+            if (want_rt && solid_on) {
                 if (relief_level > 0 || weathering_level > 0) jobs.push_back({&ps_rt_solid_pom, "PSRT", "ps_5_0", "GDL_RT_SOLID_POM"});
                 jobs.push_back({&ps_rt_solid_world, "PSRT", "ps_5_0", "GDL_RT_SOLID_WORLD"});
             }
-            if (water_on) { jobs.push_back({&ps_water, "PSWater", "ps_5_0", "GDL_WATER_PASS"}); jobs.push_back({&ps_water_resolve, "PSWaterResolve", "ps_5_0", nullptr}); }
+            if (water_on) {
+                jobs.push_back({&ps_water, "PSWater", "ps_5_0", "GDL_WATER_PASS"});
+                jobs.push_back({&ps_water_resolve, "PSWaterResolve", "ps_5_0", nullptr});
+                jobs.push_back({&vs_mirror, "VSWaterMirror", "vs_5_0", "GDL_WATER_PASS"});
+                jobs.push_back({&ps_mirror, "PSWaterMirror", "ps_5_0", "GDL_WATER_PASS"});
+            }
             if (relief_level > 1) { jobs.push_back({&hs_disp, "HS", "hs_5_0", nullptr}); jobs.push_back({&ds_disp, "DS", "ds_5_0", nullptr}); }
             if (opt.geometry_detail >= 3 && !opt.exact565) { jobs.push_back({&hs_pn, "HSPN", "hs_5_0", "GDL_PN_TESS"}); jobs.push_back({&ds_pn, "DSPN", "ds_5_0", "GDL_PN_TESS"}); }
             if (opt.particle_quality) jobs.push_back({&gs_particle, opt.particle_quality > 1 ? "GSParticleUltra" : "GSParticle", "gs_5_0", nullptr});
             jobs.push_back({&ps_mask, "PSMask", "ps_5_0", nullptr});
             jobs.push_back({&vs, "VS", "vs_5_0", nullptr});
             // the small shaders: compiled with the rest (each compile() on its own rebuilt and hashed the whole shader text)
-            if (soft_on || spfx.soft) jobs.push_back({&ps_soft_depth, opt.msaa > 1 ? "PSSoftDepthMS" : "PSSoftDepth", "ps_5_0", nullptr});
+            if ((soft_on || spfx.soft) && opt.msaa > 1) jobs.push_back({&ps_soft_depth, "PSSoftDepthMS", "ps_5_0", nullptr});   // 1x reads the depth itself
             jobs.push_back({&vs_post, "VSPost", "vs_5_0", nullptr}); jobs.push_back({&ps_accum, "PSAccum", "ps_5_0", nullptr});
             jobs.push_back({&ps_smoke, "PSSmoke", "ps_5_0", nullptr});
             jobs.push_back({&ps_deliver, opt.msaa > 1 ? "PSDeliverMS" : "PSDeliver", "ps_5_0", nullptr});
@@ -380,26 +382,90 @@
                 jobs.push_back({&ps_bloom_down, "PSBloomDown", "ps_5_0", nullptr}); jobs.push_back({&ps_bloom_h, "PSBloomBlurH", "ps_5_0", nullptr});
                 jobs.push_back({&ps_bloom_v, "PSBloomBlurV", "ps_5_0", nullptr}); jobs.push_back({&ps_bloom_add, "PSBloomAdd", "ps_5_0", nullptr});
             }
-            compile_parallel(jobs);
-            if (solid_on) {
-                ps_solid = early_z_blob(ps.get()); ps_rt_solid = early_z_blob(ps_rt.get());
-                if (!ps_solid) std::fprintf(stderr, "scene: early depth test not available (pixel shader container not recognised)%s", "\n");
-                for (int k = 1; k < 4; ++k) { ps_fluid_solid[k] = early_z_blob(ps_fluid[k].get()); ps_rt_fluid_solid[k] = early_z_blob(ps_rt_fluid[k].get()); }
-            }
         }
-        stage.stage("compile");
-        // The effect layers build their own objects (their own shaders and pipelines, their own descriptor slots) and need only the
-        // device and the compiled scene shaders: run together with the scene pipelines. spfx_init takes the GPU effects of fx_init.
-        gdl::pso::parallel_for(5, [&](size_t task) {
+        scene_text_ = scene_shader_text();
+        std::exception_ptr compile_err;
+        const int build_prio = gdl::pso::caller_thread_priority();
+        std::thread compile_thread([&] {
+            gdl::pso::inherit_thread_priority(build_prio);
+            try { compile_parallel(jobs); } catch (...) { compile_err = std::current_exception(); }
+        });
+        struct JoinGuard {
+            std::thread& t;
+            std::string& text;
+            ~JoinGuard() { if (t.joinable()) t.join(); text.clear(); }
+        } compile_guard{compile_thread, scene_text_};
+
+        gdl::pso::parallel_for(6, [&](size_t task) {
             switch (task) {
-                case 0: precreate_pipelines(); break;
-                case 1: fx_init(); spfx_init(); break;
-                case 2: pfx_init(); break;
-                case 3: sky_init(); break;
+                case 0: {
+                    if (want_rt) {
+                        try {
+                            rt = std::make_unique<gdl::rt::RtLighting>(device.get(), srv_heap.get(), kSrvRt, w, h, vb_static.get(), ib_static.get(),
+                                                                       rt_pt_requested > 0);
+                            rt->warm(true, opt.rt_reflections > 0);
+                            rt_level = rt_requested;
+                            rt_gi_level = rt_gi_requested;
+                            rt_pt_level = rt_pt_requested;
+                        } catch (const std::exception& e) {
+                            rt_why = e.what();
+                            std::fprintf(stderr, "scene renderer: ray-traced lighting not available: %s\n", e.what());
+                        }
+                    }
+                    if (rt) delit_configure();
+                    gdl::pso::parallel_for(3, [&](size_t sub) {
+                        if (sub == 0) {
+                            // The volume pass and the living fog made on their first frame (the title's, a level intro's) stalled it: made here.
+                            if ((volume_tier() > 0 || contact_tier() > 0 || living_fog_level() > 0) && ensure_volume() && living_fog_level() > 0) {
+                                try { rtvol->warm_fog(living_fog_level(), rt != nullptr, opt.msaa); } catch (const std::exception&) {}   // the first fog frame reports it
+                            }
+                        } else if (sub == 1) {
+                            if (water_on && water_level >= 3 && rt) {
+                                try {
+                                    rt_water = std::make_unique<gdl::rt::RtWater>(device.get(), srv_heap.get(), kSrvWaterUav, w, h);
+                                    device->CreateShaderResourceView(rt_water->reflection(), nullptr, srv_cpu(kSrvWaterBlock + 1));
+                                } catch (const std::exception& e) {
+                                    std::fprintf(stderr, "scene renderer: ray-traced water not available: %s\n", e.what());
+                                }
+                            }
+                        } else {
+                            if (opt.three_d && !opt.exact565 && (color_grading_level > 0 || (character_level >= 2 && rt))) {
+                                if (!grade_pass.init(device.get(), kColour, opt.msaa, opt.shader_cache_dir))
+                                    std::fprintf(stderr, "scene renderer: grade/SSSSS pass not available\n");
+                            }
+                        }
+                    });
+                    break;
+                }
+                case 1:
+                    if (interactive_level > 0 && opt.three_d && !opt.exact565) {
+                        try {
+                            ripples = std::make_unique<RippleSim>(device.get(), srv_heap.get(), kSrvRipples, kSrvRipples + 1, kSrvRipples + 2, kSrvRipples + 3, opt.shader_cache_dir);
+                        } catch (const std::exception& e) {
+                            std::fprintf(stderr, "scene renderer: interactive surfaces not available: %s\n", e.what());
+                        }
+                    }
+                    break;
+                case 2: fx_init(); break;
+                case 3: pfx_init(); hero_light_init(); break;
+                case 4: sky_init(); break;
                 default: exposure_init(); break;
             }
         });
-        stage.stage("pipelines+fx");   // [exposure] auto exposure, tone curve and its bloom (scene_exposure.inl); nothing exists when off
+        // spfx_init depends on both fx_init() and rt; run it now while compile_thread finishes any remaining shaders.
+        spfx_init();
+        stage.stage("subsystems");
+        compile_thread.join();
+        scene_text_.clear();
+        if (compile_err) std::rethrow_exception(compile_err);
+        if (solid_on) {
+            ps_solid = early_z_blob(ps_solid ? ps_solid.get() : ps.get()); ps_rt_solid = early_z_blob(ps_rt.get());
+            if (!ps_solid) std::fprintf(stderr, "scene: early depth test not available (pixel shader container not recognised)%s", "\n");
+            for (int k = 1; k < 4; ++k) { ps_fluid_solid[k] = early_z_blob(ps_fluid[k].get()); ps_rt_fluid_solid[k] = early_z_blob(ps_rt_fluid[k].get()); }
+        }
+        stage.stage("compile");
+        precreate_pipelines();
+        stage.stage("pipelines");   // [exposure] auto exposure, tone curve and its bloom (scene_exposure.inl); nothing exists when off
         // [exposure] the lighting mood decides how far the eye may open in an unlit room (NEXTGEN_OPTIONS_exposure.md section 4)
         relight_.exposure(exposure_mood, rt_level > 0 || rt_pt_level > 0);   // [lightfix] per-mood limits live in scene_relight.h (also per frame)
     }
@@ -414,8 +480,9 @@
             sj.push_back({&pso_water_surface, kSpWaterSurface}); sj.push_back({&pso_water_surface_nocull, kSpWaterSurfaceNoCull});
             sj.push_back({&pso_water_surface_z, kSpWaterSurfaceZ}); sj.push_back({&pso_water_surface_z_nocull, kSpWaterSurfaceZNoCull});
             sj.push_back({&pso_water_resolve, kSpWaterResolve});
+            sj.push_back({&pso_mirror, kSpMirror}); sj.push_back({&pso_mirror_nocull, kSpMirrorNoCull});
         }
-        if (soft_on || spfx.soft) sj.push_back({&pso_soft_depth, kSpSoftDepth});
+        if ((soft_on || spfx.soft) && opt.msaa > 1) sj.push_back({&pso_soft_depth, kSpSoftDepth});
         sj.push_back({&pso_layer, kSpLayer}); sj.push_back({&pso_layer_add, kSpLayerAdd}); sj.push_back({&pso_down, kSpDown});
         sj.push_back({&pso_down_depth, kSpDownDepth}); sj.push_back({&pso_lo_exact, kSpLoExact}); sj.push_back({&pso_lo_exact_noz, kSpLoExactNoZ});
         sj.push_back({&pso_lo_refresh, kSpLoRefresh}); sj.push_back({&pso_ratio, kSpRatio}); sj.push_back({&pso_smooth, kSpSmooth});
@@ -425,7 +492,7 @@
             sj.push_back({&pso_bloom_v, kSpBloomV}); sj.push_back({&pso_bloom_add, kSpBloomAdd});
         }
         std::vector<PsoVariant> pv;
-        if (opt.precreate_states) pso_enumerate(pv);
+        if (opt.precreate_states) { pso_enumerate(pv); late_pso_add(pv); }
         std::vector<Com<ID3D12PipelineState>> built(pv.size());
         gdl::pso::parallel_for(sj.size() + pv.size(), [&](size_t i) {
             if (i < sj.size()) *sj[i].out = make_special(sj[i].kind);
@@ -461,7 +528,7 @@
                                     PsoVariant v = make(b, dt != 0, zw != 0, cull != 0, rtf != 0);
                                     v.a2c = a2c != 0; v.particle = part != 0;
                                     add(v);
-                                    if (part && zw && !legacy) { v.no_motion = true; add(v); }       // particles never own the motion vector (submit)
+                                    if (zw && !legacy) { v.no_motion = true; add(v); }       // particles (with or without GS) and summoned objects own no motion vector
                                 }
         if (opt.exact565 || legacy) return;            // the arcade-exact path: one blend-less grid, no variants
         // early depth test (solid_ok): depth-tested draws, shaded after the test. Ray-traced frames pick the world / pom shaders too.
@@ -475,51 +542,118 @@
                                 PsoVariant v = make(b, true, zw != 0, cull != 0, rtf != 0);
                                 v.solid_variant = static_cast<uint8_t>(sv);
                                 add(v);
+                                if (zw) { v.no_motion = true; add(v); }
                             }
         // alpha-blended cut-out cards (cutout_overlay) and living slime cards: blend 1/5 with z write, ray-traced frames
         for (int dt = 0; dt < 2; ++dt)
             for (int cull = 0; cull < 2; ++cull) {
-                if (rt) { PsoVariant v = make(0, dt != 0, true, cull != 0, true); v.cutout_overlay = true; add(v); }
+                if (rt) {
+                    PsoVariant v = make(0, dt != 0, true, cull != 0, true); v.cutout_overlay = true; add(v);
+                    v.no_motion = true; add(v);
+                }
                 if (slime_level && ps_slime)
                     for (int rtf = 0; rtf < rt_modes; ++rtf)
                         for (int cut = 0; cut <= rtf; ++cut) {
                             PsoVariant v = make(0, dt != 0, true, cull != 0, rtf != 0);
                             v.slime_draw = true; v.cutout_overlay = cut != 0; add(v);
+                            v.no_motion = true; add(v);
                         }
             }
-        // ordinary geometry drawn without a motion vector (the realm hub's summoned objects, scene_hub_summon.inl)
-        for (int dt = 0; dt < 2; ++dt)
-            for (int cull = 0; cull < 2; ++cull)
-                for (int rtf = 0; rtf < rt_modes; ++rtf) { PsoVariant v = make(0, dt != 0, true, cull != 0, rtf != 0); v.no_motion = true; add(v); }
-        // luminous glow cards (F_GLOW_CARD)
+        // luminous glow cards (F_GLOW_CARD): pso_key() normalizes blend & no_motion for glow_overlay
         for (int dt = 0; dt < 2; ++dt)
             for (int zw = 0; zw < 2; ++zw)
                 for (int cull = 0; cull < 2; ++cull)
-                    for (int rtf = 0; rtf < rt_modes; ++rtf) { PsoVariant v = make(0, dt != 0, zw != 0, cull != 0, rtf != 0); v.glow_overlay = true; add(v); }
-        // fluids (lava, ice, water and goo): own pixel shaders, opaque or alpha-blended, with the early depth test where it applies
+                    for (int a2c = 0; a2c < (opt.msaa > 1 ? 2 : 1); ++a2c)
+                        for (int rtf = 0; rtf < rt_modes; ++rtf) {
+                            PsoVariant v = make(0, dt != 0, zw != 0, cull != 0, rtf != 0);
+                            v.a2c = a2c != 0; v.glow_overlay = true; add(v);
+                        }
+        // fluids (lava, ice, water and goo): own pixel shaders across all 5 blends, with early depth test / a2c / no_motion
         if (water_on)
             for (uint32_t k = 1; k < 4; ++k)
                 for (int rtf = 0; rtf < rt_modes; ++rtf)
-                    for (int b : {0, 4})
+                    for (int b = 0; b < 5; ++b)
                         for (int dt = 0; dt < 2; ++dt)
                             for (int zw = 0; zw < 2; ++zw)
                                 for (int cull = 0; cull < 2; ++cull)
-                                    for (int sv = 0; sv <= (dt && solid_on ? 1 : 0); ++sv) {
-                                        PsoVariant v = make(b, dt != 0, zw != 0, cull != 0, rtf != 0);
-                                        v.fluid_draw = k; v.solid_variant = static_cast<uint8_t>(sv); add(v);
-                                    }
-        // tessellated world draws (displacement patches / PN triangles): depth-writing, drawn with the early-depth shaders too
+                                    for (int sv = 0; sv <= (dt && solid_on ? 1 : 0); ++sv)
+                                        for (int a2c = 0; a2c < ((opt.msaa > 1 && b == 4 && sv == 0) ? 2 : 1); ++a2c) {
+                                            PsoVariant v = make(b, dt != 0, zw != 0, cull != 0, rtf != 0);
+                                            v.a2c = a2c != 0; v.fluid_draw = k; v.solid_variant = static_cast<uint8_t>(sv); add(v);
+                                            if (zw) { v.no_motion = true; add(v); }
+                                        }
+        // tessellated world draws (displacement patches / PN triangles): all 5 blends, early-depth shaders, a2c, no_motion
         for (uint8_t tm = 1; tm <= 2; ++tm) {
             if ((tm == 1 && !(hs_disp && ds_disp)) || (tm == 2 && !(hs_pn && ds_pn))) continue;
-            for (int b : {0, 4})
+            for (int b = 0; b < 5; ++b)
                 for (int dt = 0; dt < 2; ++dt)
                     for (int cull = 0; cull < 2; ++cull)
                         for (int rtf = 0; rtf < rt_modes; ++rtf)
                             for (int sv = 0; sv <= (dt && solid_on ? (rtf ? 3 : 1) : 0); ++sv) {
                                 if ((sv == 2 && !ps_rt_solid_world) || (sv == 3 && !ps_rt_solid_pom)) continue;
-                                PsoVariant v = make(b, dt != 0, true, cull != 0, rtf != 0);
-                                v.tess_mode = tm; v.solid_variant = static_cast<uint8_t>(sv); add(v);
+                                for (int a2c = 0; a2c < ((opt.msaa > 1 && b == 4 && sv == 0) ? 2 : 1); ++a2c) {
+                                    PsoVariant v = make(b, dt != 0, true, cull != 0, rtf != 0);
+                                    v.a2c = a2c != 0; v.tess_mode = tm; v.solid_variant = static_cast<uint8_t>(sv); add(v);
+                                    v.no_motion = true; add(v);
+                                }
                             }
+        }
+    }
+
+    // Variants that missed the pre-created set once (pso() records them in the shader cache folder) are pre-created by every later
+    // renderer: a draw state the enumeration does not foresee then costs one in-frame pipeline creation per installation, not one
+    // per renderer build (option apply, level renderer), each a render-thread wait of milliseconds (library hit) to over 100 ms
+    // (driver compile). Lines of PsoVariant fields; a line this build cannot use (shader missing with these options) is skipped.
+    static constexpr size_t kLatePsoMax = 256;
+    std::unordered_set<uint32_t> late_pso_known;      // keys of the file's lines (render thread after construction)
+    std::string late_pso_file() const { return opt.shader_cache_dir.empty() ? std::string() : opt.shader_cache_dir + "/scene_pso_late_v1.txt"; }
+    bool late_pso_usable(const PsoVariant& v) const {
+        if (opt.exact565 || v.blend_src > 7 || v.blend_dst > 7 || v.fluid_draw > 3 || v.solid_variant > 3 || v.tess_mode > 2) return false;
+        if (v.rt_frame && !(rt && ps_rt)) return false;
+        if (v.particle && !gs_particle) return false;
+        if (v.tess_mode == 1 && !(hs_disp && ds_disp)) return false;
+        if (v.tess_mode == 2 && !(hs_pn && ds_pn)) return false;
+        if (v.fluid_draw && !(v.rt_frame ? ps_rt_fluid[v.fluid_draw] : ps_fluid[v.fluid_draw])) return false;
+        if (v.slime_draw && !(v.rt_frame ? ps_rt_slime : ps_slime)) return false;
+        if (v.solid_variant && !solid_on) return false;
+        if (v.solid_variant == 2 && !ps_rt_solid_world) return false;
+        if (v.solid_variant == 3 && !ps_rt_solid_pom) return false;
+        return true;
+    }
+    void late_pso_add(std::vector<PsoVariant>& out) {
+        const std::string file = late_pso_file();
+        if (file.empty()) return;
+        FILE* f = gdl::shader_cache_fopen(file, "rb");
+        if (!f) return;
+        std::unordered_set<uint32_t> have;
+        for (const PsoVariant& v : out) have.insert(pso_key(v));
+        // up to kLatePsoMax distinct variants: two renderers alive together (scene and select screen) can each append the same
+        // line, so duplicates and unreadable lines do not count; the line budget only bounds a damaged file
+        char line[160];
+        size_t lines = 0;
+        while (late_pso_known.size() < kLatePsoMax && lines < 4 * kLatePsoMax && std::fgets(line, sizeof line, f)) {
+            ++lines;
+            unsigned bs, bd, dt, zw, a2c, cull, part, nomo, rtf, tess, glow, cut, slime, fluid, solid;
+            if (std::sscanf(line, "v1 %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u", &bs, &bd, &dt, &zw, &a2c, &cull, &part, &nomo, &rtf, &tess, &glow, &cut, &slime, &fluid, &solid) != 15) continue;
+            PsoVariant v;
+            v.blend_src = static_cast<uint8_t>(std::min(bs, 255u)); v.blend_dst = static_cast<uint8_t>(std::min(bd, 255u));
+            v.depth_test = dt != 0; v.zwrite = zw != 0; v.a2c = a2c != 0; v.cull = cull != 0; v.particle = part != 0; v.no_motion = nomo != 0;
+            v.rt_frame = rtf != 0; v.tess_mode = static_cast<uint8_t>(std::min(tess, 255u)); v.glow_overlay = glow != 0; v.cutout_overlay = cut != 0;
+            v.slime_draw = slime != 0; v.fluid_draw = fluid; v.solid_variant = static_cast<uint8_t>(std::min(solid, 255u));
+            const uint32_t key = pso_key(v);
+            late_pso_known.insert(key);
+            if (late_pso_usable(v) && have.insert(key).second) out.push_back(v);
+        }
+        std::fclose(f);
+    }
+    void late_pso_note(const PsoVariant& v, uint32_t key) {     // render thread: a variant pso() had to create in a frame
+        if (!opt.precreate_states || !late_pso_usable(v) || !late_pso_known.insert(key).second || late_pso_known.size() > kLatePsoMax) return;
+        const std::string file = late_pso_file();
+        if (file.empty()) return;
+        if (FILE* f = gdl::shader_cache_fopen(file, "ab")) {
+            std::fprintf(f, "v1 %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u\n", v.blend_src, v.blend_dst, v.depth_test, v.zwrite, v.a2c, v.cull, v.particle,
+                         v.no_motion, v.rt_frame, v.tess_mode, v.glow_overlay, v.cutout_overlay, v.slime_draw, v.fluid_draw, v.solid_variant);
+            std::fclose(f);
         }
     }
 
@@ -532,16 +666,19 @@
             {"TEXCOORD", 1, DXGI_FORMAT_R32G32_FLOAT, 0, 20, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
             {"NORMAL", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 28, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
             {"TEXCOORD", 2, DXGI_FORMAT_R32_FLOAT, 0, 40, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
+            {"POSITION", 1, DXGI_FORMAT_R32G32B32_FLOAT, 1, 0, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},   // VsIn::was
         };
         D3D12_GRAPHICS_PIPELINE_STATE_DESC d{};
         d.pRootSignature = root.get();
         const bool water_surface = kind == kSpWaterSurface || kind == kSpWaterSurfaceNoCull || kind == kSpWaterSurfaceZ || kind == kSpWaterSurfaceZNoCull;
-        const bool fullscreen = kind != kSpAccum && kind != kSpLayer && kind != kSpLayerAdd && kind != kSpLoExact && kind != kSpLoExactNoZ && kind != kSpMask && kind != kSpNodeMask && !water_surface;
+        const bool mirror = kind == kSpMirror || kind == kSpMirrorNoCull;
+        const bool fullscreen = kind != kSpAccum && kind != kSpLayer && kind != kSpLayerAdd && kind != kSpLoExact && kind != kSpLoExactNoZ && kind != kSpMask && kind != kSpNodeMask && !water_surface && !mirror;
         ID3DBlob* v = fullscreen ? vs_post.get() : vs.get();
         ID3DBlob* p = (kind == kSpMask || kind == kSpNodeMask) ? ps_mask.get() : kind == kSpDeliver ? ps_deliver.get() : kind == kSpSmoke ? ps_smoke.get() : kind == kSpAccum ? ps_accum.get() :
                       kind == kSpDown ? ps_down.get() : kind == kSpDownDepth ? ps_down_depth.get() : kind == kSpRatio ? ps_ratio.get() :
                       kind == kSpSmooth ? ps_smooth.get() : kind == kSpApply ? ps_apply.get() : ps.get();
         if (water_surface) p = ps_water.get(); else if (kind == kSpWaterResolve) p = ps_water_resolve.get();
+        if (mirror) { v = vs_mirror.get(); p = ps_mirror.get(); }
         if (kind == kSpSoftDepth) p = ps_soft_depth.get();
         if (kind == kSpLoRefresh) p = ps_lo_refresh.get();
         if (kind == kSpBloomDown) p = ps_bloom_down.get(); else if (kind == kSpBloomH) p = ps_bloom_h.get();
@@ -563,8 +700,15 @@
         d.RasterizerState.DepthClipEnable = TRUE;
         d.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
         d.SampleDesc.Count = 1;
-        if (!fullscreen) d.InputLayout = {layout, 5};
-        if (water_surface) {
+        if (!fullscreen) d.InputLayout = {layout, static_cast<UINT>(std::size(layout))};
+        if (mirror) {
+            d.NumRenderTargets = 1; d.RTVFormats[0] = kColour; d.DSVFormat = kDepth;
+            // Mirroring reverses the normal scene's counter-clockwise winding.
+            d.RasterizerState.CullMode = kind == kSpMirror ? D3D12_CULL_MODE_BACK : D3D12_CULL_MODE_NONE;
+            d.DepthStencilState.DepthEnable = TRUE;
+            d.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
+            d.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_GREATER_EQUAL;
+        } else if (water_surface) {
             // water surfaces into their own targets: no blending (the resolve does it), tested against the opaque depth, no depth write
             d.NumRenderTargets = 3;
             d.RTVFormats[0] = DXGI_FORMAT_R16G16B16A16_FLOAT; d.RTVFormats[1] = DXGI_FORMAT_R16G16B16A16_FLOAT; d.RTVFormats[2] = DXGI_FORMAT_R16G16_FLOAT;
@@ -654,12 +798,13 @@
 
     uint32_t pso_key(const PsoVariant& v) const {
         const bool exact = opt.exact565;
-        return (exact ? 0u : (v.blend_src | v.blend_dst << 4)) | (v.depth_test ? 0x100u : 0) | (v.zwrite ? 0x200u : 0) |
-               (v.a2c ? 0x400u : 0) | (v.cull ? 0x800u : 0) | ((v.no_motion && v.zwrite) ? 0x1000u : 0) |
+        const bool glow_override = v.glow_overlay && !exact;
+        return ((exact || glow_override) ? 0u : (v.blend_src | v.blend_dst << 4)) | (v.depth_test ? 0x100u : 0) | (v.zwrite ? 0x200u : 0) |
+               (v.a2c ? 0x400u : 0) | (v.cull ? 0x800u : 0) | ((v.no_motion && v.zwrite && !glow_override) ? 0x1000u : 0) |
                (v.rt_frame ? 0x2000u : 0) | (v.particle ? 0x4000u : 0) | (v.tess_mode == 1u ? 0x20000u : 0u) | (v.tess_mode == 2u ? 0x8000000u : 0u) |
                ((v.glow_overlay && v.rt_frame && v.zwrite) ? 0x40000u : 0u) |
                ((v.cutout_overlay && !v.glow_overlay && v.rt_frame && v.zwrite) ? 0x80000u : 0u) |
-               ((v.glow_overlay && !exact) ? 0x100000u : 0u) | (v.fluid_draw << 21) | (v.slime_draw ? 0x800000u : 0u) | (static_cast<uint32_t>(v.solid_variant) << 25);
+               (glow_override ? 0x100000u : 0u) | (v.fluid_draw << 21) | (v.slime_draw ? 0x800000u : 0u) | (static_cast<uint32_t>(v.solid_variant) << 25);
     }
     PsoVariant pso_current(const DrawState& st, bool a2c, bool cull, bool particle) const {
         PsoVariant v;
@@ -681,6 +826,7 @@
         Com<ID3D12PipelineState> p = pso_build(v);
         ID3D12PipelineState* raw = p.get();
         psos.emplace(key, std::move(p));
+        late_pso_note(v, key);
         last_pso_key = key; last_pso = raw;
         return raw;
     }
@@ -702,6 +848,7 @@
             {"TEXCOORD", 1, DXGI_FORMAT_R32G32_FLOAT, 0, 20, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
             {"NORMAL", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 28, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
             {"TEXCOORD", 2, DXGI_FORMAT_R32_FLOAT, 0, 40, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
+            {"POSITION", 1, DXGI_FORMAT_R32G32B32_FLOAT, 1, 0, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},   // VsIn::was
         };
         static const D3D12_BLEND src_map[8] = {D3D12_BLEND_ZERO, D3D12_BLEND_SRC_ALPHA, D3D12_BLEND_DEST_COLOR, D3D12_BLEND_ONE,
                                                D3D12_BLEND_ONE, D3D12_BLEND_INV_SRC_ALPHA, D3D12_BLEND_INV_DEST_COLOR, D3D12_BLEND_ONE};
@@ -791,7 +938,7 @@
         // a glow card never writes depth: its quad would z-fail the alpha-sorted water drawn behind it (water holes around lanterns)
         d.DepthStencilState.DepthWriteMask = (st.zwrite && !(glow_overlay && !exact)) ? D3D12_DEPTH_WRITE_MASK_ALL : D3D12_DEPTH_WRITE_MASK_ZERO;
         d.DepthStencilState.DepthFunc = st.depth_test ? D3D12_COMPARISON_FUNC_GREATER_EQUAL : D3D12_COMPARISON_FUNC_ALWAYS;   // reverse-Z
-        d.InputLayout = {layout, 5};
+        d.InputLayout = {layout, static_cast<UINT>(std::size(layout))};
         d.PrimitiveTopologyType = ((tess_mode == 1u && hs_disp) || (tess_mode == 2u && hs_pn)) ? D3D12_PRIMITIVE_TOPOLOGY_TYPE_PATCH : D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
         d.NumRenderTargets = 2; d.RTVFormats[0] = kColour; d.RTVFormats[1] = kMotion; d.DSVFormat = kDepth;
         if (rt_frame) {

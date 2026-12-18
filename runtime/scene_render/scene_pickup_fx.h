@@ -56,9 +56,12 @@
 #include <cstdlib>
 #include <cstring>
 #include <future>
+#include <memory_resource>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace gdl::scene_render {
@@ -1836,22 +1839,36 @@ public:
     }
     template <class Ram> void scan(const Ram& ram) {
         node_item_.clear(); items_.clear(); item_roots_.clear();
+        replacements_ = 0;
         const uint32_t base = ram.u32(0x8021CDA8u);
         const int32_t n = static_cast<int32_t>(ram.u32(0x8021CDA0u));
         if (n <= 0 || n > 4096 || !ram.ok(base, static_cast<uint32_t>(n) * 0xD8u)) return;
-        for (int32_t i = 0; i < n; ++i) {
-            const uint32_t it = base + static_cast<uint32_t>(i) * 0xD8u;
-            if (static_cast<int16_t>(ram.u16(it + 0xACu)) == -1) continue;
-            const uint32_t node = ram.u32(it + 4);
-            if (node && ram.ok(node, 0x24u)) item_roots_.insert(node);
-        }
+        // The tables hold static names. Index their independent effects together once,
+        // so a hot meal can still have both steam and sparkle, for example.
+        struct Match { int fx = -1, sparkle = -1, kind = -1; };
+        static const auto by_name = [] {
+            std::unordered_map<std::string_view, Match> index;
+            size_t nfx = 0, nsp = 0;
+            const ModelFx* models = model_fx_table(nfx);
+            const SparkleFx* sparkles = sparkle_fx_table(nsp);
+            for (size_t k = 0; k < nfx; ++k) index[models[k].name].fx = static_cast<int>(k);
+            for (size_t k = 0; k < nsp; ++k) index[sparkles[k].name].sparkle = static_cast<int>(k);
+            for (uint32_t k = 0; k < kPfxFirstModelKind; ++k) index[pickup_fx_style(k).name].kind = static_cast<int>(k);
+            return index;
+        }();
+        size_t nfx = 0;
+        const ModelFx* tab = model_fx_table(nfx);
         std::vector<std::pair<uint32_t, uint32_t>> world_enters, pickup_enters;
         for (int32_t i = 0; i < n; ++i) {
             const uint32_t it = base + static_cast<uint32_t>(i) * 0xD8u;
             if (static_cast<int16_t>(ram.u16(it + 0xACu)) == -1) continue;
             const uint32_t info = ram.u32(it), node = ram.u32(it + 4);
-            if (!node || !ram.ok(node, 0x24u) || !ram.ok(info, 0x38u)) continue;
+            if (!node || !ram.ok(node, 0x24u)) continue;
+            // Even non-effect roots block traversal. All roots are known before enter() below.
+            item_roots_.insert(node);
+            if (!ram.ok(info, 0x38u)) continue;
             const uint32_t cls = ram.u32(info);
+            if (cls != 1 && cls != 2 && cls != 10) continue;
             char name[17] = {};
             for (unsigned k = 0; k < 16; ++k) name[k] = static_cast<char>(ram.u8(info + 0x28u + k));
             static const char* alias = std::getenv("GDL_SCENE_PICKUP_FX_ALIAS");   // test only: 'KEY:QUEST_SWORD' gives the effect of the second name to items of the first
@@ -1859,17 +1876,11 @@ public:
                 const char* colon = std::strchr(alias, ':');
                 if (colon && std::strlen(name) == static_cast<size_t>(colon - alias) && std::strncmp(name, alias, colon - alias) == 0) std::snprintf(name, sizeof name, "%s", colon + 1);
             }
-            int fx = -1;                                     // an effect on the item's model (the chests are class 2 / 10 world items)
-            size_t nfx = 0;
-            const ModelFx* tab = model_fx_table(nfx);
-            for (size_t k = 0; k < nfx; ++k) if (std::strcmp(name, tab[k].name) == 0) { fx = static_cast<int>(k); break; }
-            int sparkle = -1;                                // the glint of keys and food (an extra effect, beside fx)
-            size_t nsp = 0;
-            const SparkleFx* stab = sparkle_fx_table(nsp);
-            for (size_t k = 0; k < nsp; ++k) if (std::strcmp(name, stab[k].name) == 0) { sparkle = static_cast<int>(k); break; }
-            if (cls != 1 && !(fx >= 0 && (cls == 2 || cls == 10) && tab[fx].kind == kPfxGem)) continue;
-            int kind = -1;
-            for (uint32_t k = 0; k < kPfxFirstModelKind; ++k) if (std::strcmp(name, pickup_fx_style(k).name) == 0) { kind = static_cast<int>(k); break; }
+            const auto hit = by_name.find(name);
+            const Match match = hit == by_name.end() ? Match{} : hit->second;
+            const int fx = match.fx, sparkle = match.sparkle;
+            if (cls != 1 && !(fx >= 0 && tab[fx].kind == kPfxGem)) continue;
+            int kind = match.kind;
             bool gleam = false;
             if (kind < 0 && (std::strcmp(name, "KEY") == 0 || std::strcmp(name, "KEYRING") == 0 || std::strncmp(name, "COIN_", 5) == 0)) { kind = static_cast<int>(kPfxTreasure); gleam = true; }
             // (BOSSKEY: no treasure glints, whose brightest star sits on the key's top; its glint variant 4 surrounds the whole key)
@@ -1915,6 +1926,12 @@ public:
         const int k = item_of(o);
         if (k < 0 || is_shadow(o, g)) return;
         Item& it = items_[k];
+        // Reserve one GPU slot before hiding an icon. Keep every draw of
+        // the original item if the frame has no room for its replacement.
+        if (!it.seen && !pickup_fx_style(it.kind).keep) {
+            if (replacements_ >= PickupFxGpu::kMaxInst) return;
+            ++replacements_;
+        }
         it.seen = true;
         it.draws.push_back(object_index);
         for (size_t i = 0; i < g.vertex_count(); ++i) {
@@ -1933,20 +1950,28 @@ public:
     }
     bool hides(const gdl::scene::SceneObject& o, const gdl::scene::Mesh& g) const {
         const int k = item_of(o);
-        return k >= 0 && !pickup_fx_style(items_[k].kind).keep && !is_shadow(o, g);
+        return k >= 0 && items_[k].seen && !pickup_fx_style(items_[k].kind).keep && !is_shadow(o, g);
     }
     bool any() const { return !items_.empty(); }
     const std::vector<Item>& items() const { return items_; }
 
 private:
-    std::unordered_map<uint32_t, uint32_t> node_item_;
-    std::unordered_set<uint32_t> item_roots_;
+    uint32_t replacements_ = 0;
+    // Both tables are rebuilt on the render thread each frame. Recycle their
+    // nodes between scans instead of freeing and allocating hundreds per level.
+    std::pmr::unsynchronized_pool_resource pool_;
+    std::pmr::unordered_map<uint32_t, uint32_t> node_item_{&pool_};
+    std::pmr::unordered_set<uint32_t> item_roots_{&pool_};
     std::vector<Item> items_;
     std::unordered_map<std::string, int> noted_;
     template <class Ram> void enter(const Ram& ram, uint32_t child, uint32_t idx, unsigned depth) {
         for (unsigned k = 0; child && k < 64 && depth < 8 && ram.ok(child, 0x24u); ++k, child = ram.u32(child + 0x20u)) {
             if (item_roots_.count(child)) continue;
-            node_item_[child] = idx;
+            // A corrupt child/sibling cycle can multiply the bounded walks (64^8).
+            // Descend only once per owning item, preserving later items' precedence.
+            auto [it, fresh] = node_item_.try_emplace(child, idx);
+            if (!fresh && it->second == idx) continue;
+            it->second = idx;
             enter(ram, ram.u32(child + 0x1Cu), idx, depth + 1);
         }
     }

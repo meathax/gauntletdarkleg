@@ -37,7 +37,7 @@ inline bool active(const gdl::scene::SceneFrame& f) {
 
 // Player k's camera in the drawn view's camera space: maps k's camera space to the drawn camera space.
 inline gdl::scene::Mat34 relative(const gdl::scene::SceneFrame& f, int k) {
-    return gdl::scene::mat_concat(gdl::scene::mat_rigid_inverse(f.split_cam[f.split_owner]), f.split_cam[k]);
+    return gdl::scene::mat_concat(gdl::scene::mat_rigid_inverse(f.split_cam[std::min<uint32_t>(f.split_owner, 3u)]), f.split_cam[std::clamp(k, 0, 3)]);
 }
 
 struct Pane {

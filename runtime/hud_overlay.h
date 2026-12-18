@@ -14,6 +14,8 @@ namespace gdl::hud_overlay {
 
 // The platform, every presented frame: the SDL presenter is showing the arcade picture (not the stock arcade view).
 inline std::atomic<bool> presenting{false};
+// The platform, on SDL_EVENT_RENDER_DEVICE_RESET: the renderer's textures lost their contents; draw() makes them again.
+inline std::atomic<bool> device_reset{false};
 // Draws the 2D layer of the frame on screen into the arcade picture's rectangle (render pixels); frame_w x frame_h is
 // the arcade picture's size in Voodoo pixels. Null without the game.
 inline void (*draw_hook)(SDL_Renderer* renderer, float x, float y, float w, float h, int frame_w, int frame_h) = nullptr;

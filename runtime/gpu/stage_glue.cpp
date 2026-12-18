@@ -46,6 +46,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -124,7 +125,7 @@ bool post_settings(const Vars* list, gdl::post::StageSettings& s) {
     if (!(s.chain.paper_white_nits > 0)) s.chain.paper_white_nits = 200.0f;
     if (!(s.chain.peak_nits > 0)) s.chain.peak_nits = 1000.0f;
     s.chain.sdr_decode_gamma = var(list, "GDL_HDR_SDR_DECODE", "gamma22") == "srgb" ? 0.0f : 2.2f;
-    s.native_grid = var(list, "GDL_NATIVE_GRID", "0") == "1";   // F9 stock view (runtime/platform.cpp)
+    s.native_grid = var(list, "GDL_NATIVE_GRID", "0") == "1";   // F10 stock view (runtime/platform.cpp)
     return s.look != gdl::post::Look::Off || s.chain.beam.enabled || s.native_grid;
 }
 std::string preset_dir() {
@@ -309,6 +310,36 @@ private:
 GlueProvider* g_glue = nullptr;     // lives until process exit (never destroyed)
 #endif
 std::atomic<bool> g_stages_installed{false};   // install_presenter_stages ran: the shared device exists
+#ifdef GDL_HAVE_UPSCALE
+struct UpscaleEnumerateCache {
+    std::mutex mutex;
+    bool started = false;
+    bool ready = false;
+    std::future<std::vector<gdl::upscale::Availability>> job;
+    std::vector<gdl::upscale::Availability> list;
+    ~UpscaleEnumerateCache() { if (job.valid()) job.wait(); }
+};
+UpscaleEnumerateCache& upscale_enum_cache() { static UpscaleEnumerateCache c; return c; }
+void start_upscale_enumerate_prewarm() {
+    try {
+        gdl::gpu::GpuContext& ctx = gdl::gpu::shared_context();
+        if (!ctx.adapter) return;
+        DXGI_ADAPTER_DESC1 ad{};
+        if (FAILED(ctx.adapter->GetDesc1(&ad))) return;
+        const LUID luid = ctx.adapter_luid;
+        const uint32_t vendor = ad.VendorId;
+        auto& c = upscale_enum_cache();
+        std::lock_guard lock(c.mutex);
+        if (c.started || c.ready) return;
+        c.started = true;
+        c.job = std::async(std::launch::async, [luid, vendor]() {
+            return gdl::upscale::enumerate(luid, vendor);
+        });
+    } catch (const std::exception&) {
+        // Device not ready yet; presentation_technique_status will enumerate on demand.
+    }
+}
+#endif
 // Frame generation wanted at start and why it is off (also without the upscale module).
 const char* framegen_block_reason(const Vars* list) {
 
@@ -402,7 +433,13 @@ void install_device_provider_early() {
     }
 #endif
 }
-void install_presenter_stages() { apply(nullptr); g_stages_installed.store(true); }
+void install_presenter_stages() {
+    apply(nullptr);
+    g_stages_installed.store(true);
+#ifdef GDL_HAVE_UPSCALE
+    start_upscale_enumerate_prewarm();
+#endif
+}
 // What this PC's graphics card can really run, for the options menu (which greys what it cannot): `name` is an aa_mode
 // or frame_generation value, "reflex" or "ray_tracing". 1 yes, 0 no (*reason says why, in plain words), -1 not known
 // (no device yet, Streamline still starting, or a feature this session did not load). Never creates the device. UI thread.
@@ -457,11 +494,20 @@ int presentation_technique_status(const std::string& name, std::string* reason) 
     }
     const bool fsr = name.rfind("fsr_", 0) == 0, xess = name.rfind("xess_", 0) == 0;
     if (fsr || xess) {
-        // File present and signed by its vendor (checked once: the signature check is slow).
-        static std::mutex list_mutex; static bool listed = false; static std::vector<upscale::Availability> list;
-        std::lock_guard lock(list_mutex);
-        if (!listed) { list = upscale::enumerate(ctx->adapter_luid, ad.VendorId); listed = true; }
-        for (const upscale::Availability& a : list)
+        // File present and signed by its vendor (pre-warmed asynchronously at startup; waits here only if still running).
+        auto& c = upscale_enum_cache();
+        std::vector<upscale::Availability> snapshot;
+        {
+            std::lock_guard lock(c.mutex);
+            if (!c.ready) {
+                if (c.job.valid()) c.list = c.job.get();
+                else c.list = upscale::enumerate(ctx->adapter_luid, ad.VendorId);
+                c.started = true;
+                c.ready = true;
+            }
+            snapshot = c.list;
+        }
+        for (const upscale::Availability& a : snapshot)
             if (a.technique == (fsr ? upscale::Technique::Fsr : upscale::Technique::Xess)) return a.available ? 1 : no(a.reason);
         return -1;
     }

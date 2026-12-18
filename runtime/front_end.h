@@ -20,6 +20,7 @@
 #include <array>
 #include <functional>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace gdl {
@@ -31,7 +32,9 @@ enum class FrontEndAction { None, StartGame, Multiplayer, Options, Exit, Resume,
                             QuickJoin,                        // title: the best open public game (docs/multiplayer.md)
                             ChangeHero,                       // lobby: pick another saved hero for the party
                             ContinueSplit,                    // title: Continue in split screen (experimental, runtime/splitscreen.h)
+                            SplitPicker, SplitBack, NewSplit, LoadSplit,
                             CoopOptions,                      // pause, split screen only: the Local Co-op options
+                            Companions,
                             DropOut };                        // pause of a local guest in a party: give up their seat
 
 // What the platform knows about the controllers for couch join (refreshed every pump).
@@ -83,7 +86,7 @@ public:
     // (`current`) and the newer release (`version`); Y on a controller, U on the keyboard or a click opens `url`.
     void set_update_available(bool available,const std::string &version={},const std::string &url={},const std::string &current={}){
         update_available_=available;
-        if(!available)return;
+        if(!available){update_rect_={};update_hot_=false;return;}
         if(update_version_!=version)update_version_=version;
         if(update_url_!=url)update_url_=url;
         if(update_current_!=current)update_current_=current;
@@ -103,6 +106,8 @@ public:
     // The hero a player slot last played (empty: none). Shown on the title; lets "New Hero" appear.
     // The save (docs/save_game.md): Continue is offered left of New Game while the save has a last hero.
     void set_continue(std::string name){continue_=std::move(name);}
+    void set_companion_count(unsigned count,unsigned capacity=3){companion_count_=count;companion_capacity_=capacity;}
+    void focus_play();
     // The controller that chose the last title item (0: keyboard or mouse); it becomes player 1.
     uint32_t chooser_pad() const {return chooser_pad_;}
     // Claims made since the last call (each also raised FrontEndAction::StartGame).
@@ -190,15 +195,16 @@ private:
     double update_opened_at_=-1e9;                // when the page was last opened (feedback, and one page per press)
     float update_lift_=0,presence_top_=0;         // room the card takes from the bottom; top of the online pill
     void open_update_page();
-    bool split_=false;
+    bool split_=false, split_picker_=false;
     // Hit rectangles of the last frame (mouse), screen pixels: x0,y0,x1,y1.
     std::vector<std::array<float,4>> rects_;
     std::vector<std::array<float,4>> confirm_rects_;
-    std::array<bool,2> stick_held_{};
+    std::unordered_map<uint32_t,std::array<bool,2>> stick_held_;
     // Couch join.
     TitleJoin join_;
     JoinContext join_context_;
     std::string continue_;                    // the save's last hero (empty: no Continue)
+    unsigned companion_count_=0,companion_capacity_=3;
     uint32_t chooser_pad_=0;
     uint32_t menu_pad_=0;          // the controller that moved the cursor off Start Game
     bool starting_=false;          // a join began: the title goes to black
@@ -211,7 +217,7 @@ private:
     double hold_since_=0;
     bool boot_gate_=true,boot_lift_pending_=true; // the launch's first title (see set_game_ready)
     bool boot_loading_=true;       // "Loading..." is owed: the launch has not shown its first picture yet (one shot)
-    uint64_t boot_b_=0;double boot_ready_at_=0,boot_b_seen_=0;
+    uint64_t boot_b_=0;double boot_ready_at_=0,boot_installed_at_=0,boot_b_seen_=0;
     bool exiting_=false;           // Exit to Menu: fading to black before the board reset
     double enter_at_=0;            // entrance of the current screen
     FrontEndScreen leaving_=FrontEndScreen::None; // the screen fading out after hide()

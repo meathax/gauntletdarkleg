@@ -182,7 +182,12 @@ public:
         ID3D12CommandList* lists[] = {cmd_};
         queue_->ExecuteCommandLists(1, lists);
         hr(queue_->Signal(fence_, ++value_), "signal");
-        if (fence_->GetCompletedValue() < value_) { fence_->SetEventOnCompletion(value_, event_); WaitForSingleObject(event_, INFINITE); }
+        if (fence_->GetCompletedValue() < value_) {
+            // a null event (CreateEventW failed) makes SetEventOnCompletion itself block until the fence is reached; a failed
+            // call (device removed) would otherwise leave the wait below without anyone to signal it
+            hr(fence_->SetEventOnCompletion(value_, event_), "fence wait");
+            if (event_) WaitForSingleObject(event_, INFINITE);
+        }
         const size_t n = static_cast<size_t>(w_) * h_;
         if (mask & 1) colour.resize(n * 4);
         if (mask & 4) layer.resize(n * 4);

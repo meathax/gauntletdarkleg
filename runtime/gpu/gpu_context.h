@@ -87,6 +87,20 @@ public:
 void set_device_provider(DeviceProvider* provider);
 DeviceProvider& device_provider();
 
+struct HardwareInfo {
+    std::string adapter_name;
+    uint32_t vendor_id=0,device_id=0;
+    uint64_t dedicated_vram_mb=0,shared_sys_mb=0;
+    bool is_uma=false,is_software=false,dxr_supported=false;
+    bool valid=false;
+};
+// Lightweight GPU hardware query (reads cached shared_context() info if already created,
+// otherwise enumerates DXGI + D3D12 feature support without touching the DeviceProvider).
+HardwareInfo query_hardware_info();
+bool query_hardware_info_raw(std::string &adapter_name,uint32_t &vendor_id,uint32_t &device_id,
+                             uint64_t &dedicated_vram_mb,uint64_t &shared_sys_mb,
+                             bool &is_uma,bool &is_software,bool &dxr_supported);
+
 struct GpuContext {
     IDXGIFactory6* factory=nullptr;
     IDXGIAdapter1* adapter=nullptr;
@@ -94,6 +108,9 @@ struct GpuContext {
     ID3D12CommandQueue* queue=nullptr;
     std::string adapter_name;
     LUID adapter_luid{};
+    uint32_t vendor_id=0,device_id=0;
+    uint64_t dedicated_vram_mb=0,shared_sys_mb=0;
+    bool is_uma=false,is_software=false,dxr_supported=false;
 };
 // Created on first use (any thread); lives until the process ends. Throws std::runtime_error.
 GpuContext& shared_context();

@@ -223,6 +223,12 @@ enum : uint8_t { kEmitterNew = 1, kEmitterMoving = 2, kEmitterHasMesh = 4, kEmit
                  kEmitterOneShot = 128 };       // (fxcore3) virtual one-shot (trigger rule with a life, not a level rule): W0 / W1 spawn
                                                 // their whole life's budget as a burst like W2+, not a rate (SpfxEmitter::life)
 
+// Passive drain costs one HP. A hit can land and clear between captures,
+// or be visible in the damage accumulator before the health total changes.
+inline bool hero_took_hit(float health,float previous_health,float damage,float previous_damage){
+    return previous_health-health>1.f || (damage>1.f&&damage>previous_damage);
+}
+
 struct SpfxHero {              // per player (§6.1), read-only copy of the player record
     bool present = false;
     int8_t kind = -1;           // character kind (+0x04): 0..7
@@ -251,7 +257,7 @@ struct SpfxHero {              // per player (§6.1), read-only copy of the play
                                 // reflective armour, 0x10000 invulnerability (0x110000 gold), 0x80000 anti-death
     float health = 0.0f;        // (fxcore2) +0x758
     int32_t gold = 0;           // (fxcore2) +0x7B0
-    float hit_damage = 0.0f;    // (fxcore2) +0xE4 damage of the last hit taken
+    float hit_damage = 0.0f;    // +0x85C EN_PL_HIT_AMOUNT, cleared by PlayerHitReact
     float feet[3] = {};         // (fxcore3) +0x34, world: the position on the ground (centre +0x44 is ~4.4 u above it)
 };
 
@@ -434,6 +440,9 @@ public:
     virtual bool init(const SpfxInitContext& ctx) = 0;
     // Once per frame, CPU, after the emitters are classified, culled and scaled.
     virtual void prepare(const SpfxFrame& frame, const SpfxView& view) { (void)frame; (void)view; }
+    // After prepare, a fitted surface can consume its own aura instead of
+    // compositing the arcade node mask in the after-opaque pass.
+    virtual bool take_hero_rim(uint32_t, float[3]) { return false; }
     virtual void record(const SpfxRecordContext& ctx) = 0;  // called once per stage in stages()
     // The layer's added pixels into the upscaler reactive mask (R8, max blend is the convention); optional.
     virtual void mask(const SpfxRecordContext& ctx) { (void)ctx; }

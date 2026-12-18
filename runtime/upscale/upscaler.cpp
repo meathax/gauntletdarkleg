@@ -6,8 +6,12 @@
 #include <mutex>
 #include <cstdarg>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <d3dcompiler.h>
+#include "../shader_disk_cache.h"
+#include "../scene_render/scene_pso.h"
 #include <softpub.h>
 #include <wincrypt.h>
 #include <wintrust.h>
@@ -46,7 +50,7 @@ std::mutex g_dllFolderMutex;
 
 void setDllFolder(const std::wstring& folder) { std::lock_guard lock(g_dllFolderMutex); g_dllFolder = folder; }
 
-const std::wstring& dllFolder() {
+std::wstring dllFolder() {
     std::lock_guard lock(g_dllFolderMutex);
     if (g_dllFolder.empty()) {
         wchar_t exe[MAX_PATH * 4];
@@ -210,10 +214,40 @@ struct NullUpscaler : Upscaler {
         renderH_ = p.renderH ? p.renderH : p.outH;
         description_ = "no upscaler (bilinear copy)";
         ID3DBlob* code = nullptr; ID3DBlob* err = nullptr;
-        if (FAILED(D3DCompile(kCopyHlsl, strlen(kCopyHlsl), "copy", nullptr, nullptr, "main", "cs_5_0", 0, 0, &code, &err))) {
-            if (error) *error = "copy shader did not compile";
-            release(err);
-            return false;
+        std::string cpath;
+        {
+            std::error_code ec;
+            const wchar_t* root = _wgetenv(L"GDL_DATA_ROOT");
+            if (!root || !*root) root = _wgetenv(L"RECOMPLAUNCHER_DATA");
+            std::filesystem::path dir = (root && *root)
+                ? (std::filesystem::path(root) / "cache" / "upscale")
+                : (std::filesystem::temp_directory_path(ec) / "gdl_upscale_shaders");
+            if (!ec) {
+                std::filesystem::create_directories(dir, ec);
+                if (!ec) {
+                    uint64_t h = 1469598103934665603ull;
+                    const size_t n = strlen(kCopyHlsl);
+                    for (size_t i = 0; i < n; ++i) { h ^= static_cast<uint8_t>(kCopyHlsl[i]); h *= 1099511628211ull; }
+                    char nm[96];
+                    snprintf(nm, sizeof nm, "/null_copy_%016llx.cso", static_cast<unsigned long long>(h));
+                    const auto u8 = dir.u8string();
+                    cpath.assign(reinterpret_cast<const char*>(u8.data()), u8.size());
+                    cpath += nm;
+                    std::string bytes;
+                    if (gdl::shader_cache_read(cpath, bytes) && gdl::shader_cache_valid_dxbc(bytes) &&
+                        SUCCEEDED(D3DCreateBlob(bytes.size(), &code))) {
+                        memcpy(code->GetBufferPointer(), bytes.data(), bytes.size());
+                    }
+                }
+            }
+        }
+        if (!code) {
+            if (FAILED(D3DCompile(kCopyHlsl, strlen(kCopyHlsl), "copy", nullptr, nullptr, "main", "cs_5_0", 0, 0, &code, &err))) {
+                if (error) *error = "copy shader did not compile";
+                release(err);
+                return false;
+            }
+            if (!cpath.empty()) gdl::shader_cache_store(cpath, code->GetBufferPointer(), code->GetBufferSize());
         }
         D3D12_DESCRIPTOR_RANGE r[2]{};
         r[0].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV; r[0].NumDescriptors = 1;
@@ -234,7 +268,7 @@ struct NullUpscaler : Upscaler {
             D3D12_COMPUTE_PIPELINE_STATE_DESC pd{};
             pd.pRootSignature = rs;
             pd.CS = {code->GetBufferPointer(), code->GetBufferSize()};
-            ok = SUCCEEDED(device->CreateComputePipelineState(&pd, __uuidof(ID3D12PipelineState), reinterpret_cast<void**>(&pso)));
+            ok = SUCCEEDED(gdl::pso::create_compute(device, &pd, GDL_PSO_SITE, reinterpret_cast<void**>(&pso)));
         }
         if (ok) {
             D3D12_DESCRIPTOR_HEAP_DESC hd{};

@@ -5,6 +5,7 @@
 #include "imgui_internal.h"
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -180,14 +181,7 @@ constexpr int kAchievementCount = 40;
 void load_from_disk(const std::string &path){
     auto &l=loaded();
     l.attempted=true;
-    auto &emblems = l.images[size_t(Art::AchievementEmblems)];
-    constexpr int width = kEmblemSide, height = kEmblemSide;
-    if (gdl_achievement_emblems_size == width * height * 4) {
-        emblems.w = width;
-        emblems.h = height;
-        emblems.pixels.resize(width * height);
-        std::memcpy(emblems.pixels.data(), gdl_achievement_emblems, gdl_achievement_emblems_size);
-    }
+    // AchievementEmblems (1792 x 1792 = 12.8 MB) gets its own texture after boot (achievement_emblem_texture), never the atlas.
     // The minimal HUD's painted icons: 80 x 104 RGBA cells side by side, embedded so the HUD needs no external art pack.
     constexpr unsigned hud_cell = 80u * 104u * 4u;
     if (gdl_hud_items_size >= hud_cell && gdl_hud_items_size % hud_cell == 0) {
@@ -202,11 +196,11 @@ void load_from_disk(const std::string &path){
     std::error_code ec;
     if(!std::filesystem::is_regular_file(std::filesystem::u8path(path),ec)){l.status="Game art: the disk image was not found; drawn theme";return;}
     try{
-        FsysDisk disk(std::filesystem::u8path(path));
+        auto disk=FsysDisk::open_shared(path);
         Bank stat,shop;
-        stat.objects=disk.read_file("/static/objects.rom");stat.textures=disk.read_file("/static/textures.rom");
-        shop.objects=disk.read_file("/shop/objects.rom");shop.textures=disk.read_file("/shop/textures.rom");
-        const std::vector<uint8_t> fnt=disk.read_file("/fonts/font32.fnt");
+        stat.objects=disk->read_file("/static/objects.rom");stat.textures=disk->read_file("/static/textures.rom");
+        shop.objects=disk->read_file("/shop/objects.rom");shop.textures=disk->read_file("/shop/textures.rom");
+        const std::vector<uint8_t> fnt=disk->read_file("/fonts/font32.fnt");
         struct Want{Art art;const Bank *bank;const char *name;};
         const Want wants[]={{Art::Logo,&stat,"LOGO_B"},{Art::Scroll,&stat,"TEXTSCROLL"},{Art::ScrollRed,&stat,"RED_TEXTSCROLL"},
             {Art::Crest,&shop,"S2_MID"},{Art::Arch,&shop,"SHP_BORDER_TOP"}};
@@ -325,6 +319,7 @@ void register_atlas(ImFontAtlas *atlas){
     }
     if(atlas->TexDesiredFormat!=ImTextureFormat_RGBA32)return;
     for(size_t i=0;i<l.images.size();++i) {
+        if(i==size_t(Art::AchievementEmblems))continue;
         const Rgba &image=l.images[i];
         if(image.pixels.empty())continue;
         // One pixel of repeated edge round each picture keeps filtering inside it.
@@ -344,6 +339,42 @@ void register_atlas(ImFontAtlas *atlas){
     }
     register_logo(atlas);
 }
+
+// The achievement emblem sheet (1792 x 1792, 12.8 MB) has a texture of its own instead of a rectangle in the font atlas.
+// Added to an atlas packed at boot without it, the rectangle made ImGui grow and repack the whole atlas (and the overlay
+// copy and presenter upload all of it again) at the first achievement pop-up, i.e. mid-combat (audit c_ui-4,
+// 2026-12-17). Boot still never copies or uploads it: ensure_loaded() makes it a few seconds after the menu art was
+// first registered (title, character select), and image() at its first use if that has not happened yet.
+struct EmblemTexture {ImTextureData *texture=nullptr;ImGuiContext *context=nullptr;};
+EmblemTexture &emblem_texture(){static EmblemTexture value;return value;}
+ImTextureData *achievement_emblem_texture(){
+    auto &e=emblem_texture();
+    ImGuiContext *context=ImGui::GetCurrentContext();
+    if(!context)return nullptr;
+    if(e.texture&&e.context==context)return e.texture;
+    if(gdl_achievement_emblems_size!=size_t(kEmblemSide)*size_t(kEmblemSide)*4u)return nullptr;
+    // One ImGui context per game process; a texture registered with an earlier context (tests) is not reused. The
+    // context frees it when it shuts down (after its renderer backend, which ImGui::Shutdown asserts), so a context made
+    // after another does not leave the earlier 12.8 MB behind.
+    auto *texture=IM_NEW(ImTextureData)();
+    texture->Create(ImTextureFormat_RGBA32,kEmblemSide,kEmblemSide);
+    std::memcpy(texture->GetPixels(),gdl_achievement_emblems,gdl_achievement_emblems_size);
+    ImGui::RegisterUserTexture(texture);
+    ImGuiContextHook hook;
+    hook.Type=ImGuiContextHookType_Shutdown;
+    hook.UserData=texture;
+    hook.Callback=[](ImGuiContext *ctx,ImGuiContextHook *h){
+        auto *tex=static_cast<ImTextureData*>(h->UserData);
+        if(ctx->UserTextures.find_erase(tex))tex->RefCount--;
+        auto &current=emblem_texture();
+        if(current.texture==tex)current=EmblemTexture{};
+        IM_DELETE(tex);
+    };
+    ImGui::AddContextHook(context,&hook);
+    e.texture=texture;e.context=context;
+    return texture;
+}
+std::chrono::steady_clock::time_point &art_registered_at(){static std::chrono::steady_clock::time_point value{};return value;}
 
 // The logo's own atlas rectangle; redone alone when the HD HUD switch or pack changes.
 void register_logo(ImFontAtlas *atlas){
@@ -374,7 +405,8 @@ void register_logo(ImFontAtlas *atlas){
         // The HD HUD pack (hd_hud/, when enabled) may hold an 8x enhanced logo; otherwise whole-pixel enlargement.
         std::vector<uint8_t> hd;uint32_t scale=0;
         const bool use_hd=textures::replacement(reinterpret_cast<const uint8_t*>(logo.pixels.data()),uint32_t(logo.w),uint32_t(logo.h),hd,true,&scale)&&
-                          scale==uint32_t(kLogoPixelScale);
+                          scale==uint32_t(kLogoPixelScale)&&
+                          hd.size()>=size_t(logo.w)*size_t(kLogoPixelScale)*size_t(logo.h)*size_t(kLogoPixelScale)*4u;
         const int k=kLogoPixelScale,w=logo.w*k+2,h=logo.h*k+2;
         ImFontAtlasRect out;
         const ImFontAtlasRectId id=atlas->AddCustomRect(w,h,&out);
@@ -408,8 +440,8 @@ bool read_bank_pictures(const std::string &disk_image,const std::string &bank,co
     std::error_code ec;
     if(disk_image.empty()||!std::filesystem::is_regular_file(std::filesystem::u8path(disk_image),ec))return false;
     try{
-        FsysDisk disk(std::filesystem::u8path(disk_image));
-        Bank b;b.objects=disk.read_file(bank+"/objects.rom");b.textures=disk.read_file(bank+"/textures.rom");
+        auto disk=FsysDisk::open_shared(disk_image);
+        Bank b;b.objects=disk->read_file(bank+"/objects.rom");b.textures=disk->read_file(bank+"/textures.rom");
         bool any=false;
         for(size_t i=0;i<names.size();++i){Rgba image;if(b.decode(names[i].c_str(),image)){out[i].w=image.w;out[i].h=image.h;out[i].rgba=std::move(image.pixels);any=true;}}
         return any;
@@ -423,6 +455,13 @@ void ensure_loaded(const std::string &disk_image){
     auto &s=atlas_state();
     if(s.atlas!=atlas||s.generation!=ui::fonts_generation())register_atlas(atlas);
     else if(s.texture_revision!=textures::revision.load())register_logo(atlas);
+    // The emblem sheet, once the front end has been up for a few seconds (see achievement_emblem_texture).
+    auto &since=art_registered_at();
+    if(emblem_texture().context!=ImGui::GetCurrentContext()) {
+        const auto now=std::chrono::steady_clock::now();
+        if(since==std::chrono::steady_clock::time_point{})since=now;
+        else if(now-since>=std::chrono::seconds(3))achievement_emblem_texture();
+    }
 }
 bool game_art_loaded(){return loaded().art;}
 std::string art_status(){return loaded().status;}
@@ -430,6 +469,14 @@ std::string art_status(){return loaded().status;}
 Image image(Art art){
     Image result;
     const auto &s=atlas_state();
+    if(art==Art::AchievementEmblems) {
+        if(!ImGui::GetCurrentContext())return result;
+        if(ImTextureData *texture=achievement_emblem_texture()) {
+            result.texture=texture->GetTexRef();result.uv0=ImVec2(0,0);result.uv1=ImVec2(1,1);
+            result.width=result.height=float(kEmblemSide);result.valid=true;
+        }
+        return result;
+    }
     if(!s.atlas||s.atlas!=ImGui::GetIO().Fonts)return result;
     const ImFontAtlasRectId id=s.rects[size_t(art)];
     ImFontAtlasRect r;

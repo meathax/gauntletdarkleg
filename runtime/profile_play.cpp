@@ -1,5 +1,6 @@
 // Named heroes in the running game: see profile_play.h and docs/save_game.md.
 #include "profile_play.h"
+#include "passport_index.h"
 #include "recomp.h"
 #include "save_profile.h"
 #include <algorithm>
@@ -77,6 +78,8 @@ void name_entry(const Ram &ram,int slot){
         write_text(ram,rec+kInitials,s.initials,4);
         ram.put16(rec+kNameLen,3);ram.put16(rec+kNameRpt,30);
         brought[size_t(slot)]=false;
+        last_block[size_t(slot)].clear();
+        injected[size_t(slot)].clear();
     }else ram.put16(rec+kMsgTimer,0);   // the initials do not blink: the result now
 }
 void code_entry(const Ram &ram,int slot){
@@ -93,7 +96,21 @@ void code_entry(const Ram &ram,int slot){
     // The game reloads the player from the slot's block right after this call (PlayerUpdate state 3,
     // PassportPlayerReload): a block written now is what the hero plays with.
     const int status=int16_t(ram.u16(rec+kStatus));
-    if(!s.inject.empty()&&!brought[size_t(slot)]&&(status==2||(s.inject_found&&(status==0||status==1)))) {
+    if(brought[size_t(slot)]||!profile::valid_block(s.inject))return;
+    // PassportCodeEntryUpdate creates a blank passport for both a bad
+    // checksum (1) and a missing entry (2), including during a party.
+    bool restore=status==1||status==2;
+    // A valid party passport can hold progress since joining. Compare only
+    // local saves. A recovered profile may still mark a past import pending
+    // even though the arcade has since saved higher levels or XP.
+    if(!s.online&&status==0){
+        const auto disk=block_of(ram,slot);
+        if(disk!=s.inject){
+            if(s.inject_found)restore=!profile::ahead(disk,s.inject);
+            else restore=!profile::valid_block(disk)||profile::ahead(s.inject,disk);
+        }
+    }
+    if(restore) {
         const uint32_t at=kBlocks+uint32_t(slot)*0x200u;
         for(uint32_t i=0;i<0x200u&&i<s.inject.size();++i)ram.put8(at+i,s.inject[i]);
         injected[size_t(slot)]=s.inject;brought[size_t(slot)]=true;
@@ -164,7 +181,8 @@ std::vector<Capture> poll(const Ram &ram,unsigned owned){
         if(!((owned>>p)&1u))continue;
         const uint32_t rec=record(p),state=ram.u32(rec+0xC8u);
         // Only once the game has this hero's passport in the slot: past the entry, the key in the record.
-        if(state==0u||state==2u||state==3u)continue;
+        if(state==2u||state==3u||(state==0u&&last_block[size_t(p)].empty()))continue;
+        if(same_block(ram,p,last_block[size_t(p)]))continue; // no seat lock or allocation on unchanged polls
         Seat s;
         {
             std::lock_guard lock(seat_mutex);
@@ -173,9 +191,12 @@ std::vector<Capture> poll(const Ram &ram,unsigned owned){
             s.name=live.name;s.initials=live.initials;s.code=live.code;s.online=live.online;
         }
         if(!same_text(ram,rec+kInitials,s.initials)||!same_text(ram,rec+kCode,s.code))continue;
-        if(same_block(ram,p,last_block[size_t(p)]))continue;   // every poll: no copy while nothing changed
         auto block=block_of(ram,p);
         if(!profile::valid_block(block))continue;
+        // A host poll can land part way through PassportPlayerSave. Its magic is
+        // written first and cannot distinguish a mixed block from a finished one.
+        // A block we just supplied has no matching disk checksum until the next save.
+        if(block!=injected[size_t(p)]&&!passport::committed(ram,p,block))continue;
         last_block[size_t(p)]=block;
         bool pending=s.online;
         if(!s.online&&!injected[size_t(p)].empty()) {
@@ -183,7 +204,15 @@ std::vector<Capture> poll(const Ram &ram,unsigned owned){
             if(block==injected[size_t(p)])pending=true;
             else injected[size_t(p)].clear();
         }
-        out.push_back({p,s.name,std::move(block),pending});
+        if(!s.online){
+            // A later entry on the same seat must never reapply the original party snapshot.
+            std::lock_guard lock(seat_mutex);
+            auto &live=seats[size_t(p)];
+            if(live.set&&!live.online&&live.name==s.name&&live.code==s.code){
+                live.inject=block;live.inject_found=pending;
+            }
+        }
+        out.push_back({p,s.name,std::move(block),pending,s.online?std::string{}:s.code});
     }
     return out;
 }
@@ -225,9 +254,20 @@ bool move_player(const Ram &ram,int from,int to){
     rebase(ram,b,a);rebase(ram,a,b);
     ram.put32(a+kRecIndex,f);ram.put32(b+kRecIndex,t);
     ram.put32(b+kRecDataLoaded,0);   // CsJoinersUpdate loads the character data, the statistics and the panel of the new slot
-    swap_bytes(ram,kBlocks+f*0x200u,kBlocks+t*0x200u,0x200u);
-    swap_bytes(ram,kClasses+f*kClassesBytes,kClasses+t*kClassesBytes,kClassesBytes);
-    swap_bytes(ram,kLatch100+f*4u,kLatch100+t*4u,4u);
+    // PassportBlockSave uses the slot's entry number and writes its entire letter
+    // index back. Move them together or the next commit can overwrite another hero.
+    const auto swap_slot=[&](uint32_t base,uint32_t stride){
+        swap_bytes(ram,base+f*stride,base+t*stride,stride);
+    };
+    swap_slot(kBlocks,0x200u);
+    swap_slot(kClasses,kClassesBytes);
+    swap_slot(passport::kRecords,passport::kRecordBytes);
+    swap_slot(passport::kLetter,1);
+    swap_slot(passport::kStamp,4);
+    swap_slot(passport::kUsed,2);
+    swap_slot(passport::kCount,2);
+    swap_slot(passport::kEntry,4);
+    swap_slot(kLatch100,4);
     // This frame's presses were the old slot's: neither slot acts on them.
     for(uint32_t p:{f,t}){ram.put32(kLatched+p*4u,0);ram.put32(kRepeat+p*4u,0);}
     const uint32_t in=ram.u32(kInGameWord);
@@ -250,6 +290,15 @@ bool move_player(const Ram &ram,int from,int to){
 }
 void step(recomp_context *ctx,const Ram &ram,uint32_t pc,uint32_t raw){
     switch(pc&~0x20000000u){
+    // Only the five PassportMissing returns that guard PassportPlayerCommit.
+    // Leave code-character rendering, high scores and other arcade rules alone.
+    case 0x8001E9F0u:case 0x8001EBE4u:case 0x8001FEACu:case 0x800873BCu:case 0x800878F8u:{
+        if(ctx->r2!=0||(raw!=0x10400006u&&raw!=0x10400038u&&raw!=0x50400005u))return;
+        const int p=slot_of_record(uint32_t(ctx->r16));
+        if(p>=0&&ram.u32(record(p)+console::kBarred)&&seated(p)&&console::has_passport(ram,p))
+            ctx->r2=sext32(0xFFFFFFFFu);
+        return;
+    }
     case kNameEntry:name_entry(ram,int(ctx->r4&3u));return;
     case kCodeEntry:code_entry(ram,int(ctx->r4&3u));return;
     case kSoundName:case kSoundCode:

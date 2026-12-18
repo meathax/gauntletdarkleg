@@ -10,12 +10,14 @@
 // A pipeline library is a pure cache: any failure (missing file, other driver, other adapter, damaged blob, E_INVALIDARG,
 // D3D12_ERROR_ADAPTER_NOT_FOUND, D3D12_ERROR_DRIVER_VERSION_MISMATCH) falls back to an empty library or to plain creation.
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <exception>
 #include <functional>
@@ -69,7 +71,7 @@ inline void note(const char* site, uint64_t key, double ms, bool hit) {
     }
 }
 
-// ---- hashing of a pipeline description (stable across runs: no pointers)
+// ---- hashing of a pipeline description (stable across runs: no pointers, no __FILE__:__LINE__)
 struct Hasher {
     uint64_t h = 0x9E3779B97F4A7C15ull;
     void mix(uint64_t v) { h ^= v; h *= 0xff51afd7ed558ccdull; h ^= h >> 32; h *= 0xc4ceb9fe1a85ec53ull; h ^= h >> 29; }
@@ -80,16 +82,73 @@ struct Hasher {
         size_t i = 0;
         for (; i + 8 <= n; i += 8) { uint64_t w; std::memcpy(&w, b + i, 8); mix(w); }
         uint64_t t = 0;
-        std::memcpy(&t, b + i, n - i);
+        if (n > i) std::memcpy(&t, b + i, n - i);
         mix(t);
     }
     void str(const char* s) { bytes(s ? s : "", s ? std::strlen(s) : 0); }
-    void code(const D3D12_SHADER_BYTECODE& c) { bytes(c.pShaderBytecode, c.pShaderBytecode ? c.BytecodeLength : 0); }
+    static uint64_t hash_bytecode(const D3D12_SHADER_BYTECODE& c) {
+        if (!c.pShaderBytecode || c.BytecodeLength == 0) {
+            Hasher empty;
+            empty.bytes("", 0);
+            return empty.h;
+        }
+        // Sharded cache keyed by (ptr, len) + 32-byte head/tail fingerprint (covers DXBC magic + 16-byte digest + tail),
+        // so hundreds of PSOs sharing ~20 shader blobs hash each blob once and reused heap addresses never collide.
+        struct Entry {
+            const void* ptr = nullptr;
+            size_t len = 0;
+            uint8_t fp[32] = {};
+            uint64_t hash = 0;
+        };
+        struct Shard {
+            std::mutex m;
+            std::vector<Entry> entries;
+        };
+        static constexpr size_t kShards = 16;
+        static std::array<Shard, kShards>* const shards = new std::array<Shard, kShards>();
+        uint8_t fp[32] = {};
+        const auto* b = static_cast<const uint8_t*>(c.pShaderBytecode);
+        const size_t head = std::min<size_t>(c.BytecodeLength, 24);
+        std::memcpy(fp, b, head);
+        if (c.BytecodeLength >= 8) std::memcpy(fp + 24, b + c.BytecodeLength - 8, 8);
+        const size_t si = (reinterpret_cast<uintptr_t>(c.pShaderBytecode) >> 6) & (kShards - 1);
+        Shard& sh = (*shards)[si];
+        {
+            std::lock_guard<std::mutex> g(sh.m);
+            for (const Entry& e : sh.entries) {
+                if (e.ptr == c.pShaderBytecode && e.len == c.BytecodeLength && std::memcmp(e.fp, fp, 32) == 0)
+                    return e.hash;
+            }
+        }
+        Hasher x;
+        x.bytes(c.pShaderBytecode, c.BytecodeLength);
+        const uint64_t hval = x.h;
+        {
+            std::lock_guard<std::mutex> g(sh.m);
+            for (Entry& e : sh.entries) {
+                if (e.ptr == c.pShaderBytecode && e.len == c.BytecodeLength) {
+                    std::memcpy(e.fp, fp, 32);
+                    e.hash = hval;
+                    return hval;
+                }
+            }
+            if (sh.entries.size() >= 64) sh.entries.erase(sh.entries.begin());
+            Entry ne;
+            ne.ptr = c.pShaderBytecode;
+            ne.len = c.BytecodeLength;
+            std::memcpy(ne.fp, fp, 32);
+            ne.hash = hval;
+            sh.entries.push_back(ne);
+        }
+        return hval;
+    }
+    void code(const D3D12_SHADER_BYTECODE& c) { mix(hash_bytecode(c)); }
     void flt(float f) { uint32_t v; std::memcpy(&v, &f, 4); mix(v); }
 };
 inline uint64_t hash_desc(const D3D12_GRAPHICS_PIPELINE_STATE_DESC& d, const char* site) {
+    (void)site;   // logging only: never hash __FILE__:__LINE__ or code edits invalidate cached driver PSOs
     Hasher x;
-    x.str(site);
+    x.u(1u);
     x.code(d.VS); x.code(d.PS); x.code(d.DS); x.code(d.HS); x.code(d.GS);
     x.u(d.StreamOutput.NumEntries);
     x.u(d.BlendState.AlphaToCoverageEnable); x.u(d.BlendState.IndependentBlendEnable);
@@ -116,8 +175,9 @@ inline uint64_t hash_desc(const D3D12_GRAPHICS_PIPELINE_STATE_DESC& d, const cha
     return x.h;
 }
 inline uint64_t hash_desc(const D3D12_COMPUTE_PIPELINE_STATE_DESC& d, const char* site) {
+    (void)site;   // logging only: never hash __FILE__:__LINE__
     Hasher x;
-    x.str(site); x.code(d.CS); x.u(d.NodeMask); x.u(d.Flags);
+    x.u(2u); x.code(d.CS); x.u(d.NodeMask); x.u(d.Flags);
     return x.h;
 }
 
@@ -137,17 +197,22 @@ public:
         if (FAILED(dev->QueryInterface(__uuidof(ID3D12Device1), reinterpret_cast<void**>(&dev1))) || !dev1) return;
         dev1_ = dev1;
         file_ = dir + "/pipeline_lib_" + adapter_key(dev) + "_" + hex(Hasher_of(stamp)) + ".bin";
+        seed_from_other_build(dir);
         std::string bytes;
         bool loaded = false;
         if (gdl::shader_cache_read_any(file_, bytes, size_t(1) << 30)) {
-            blobs_.emplace_back(std::move(bytes));
-            const std::string& b = blobs_.back();       // the library reads this memory for as long as it lives (kept in blobs_)
+            blobs_.emplace_back(std::make_unique<std::string>(std::move(bytes)));
+            const std::string& b = *blobs_.back();       // the library reads this memory for as long as it lives (kept in blobs_)
             loaded = SUCCEEDED(dev1_->CreatePipelineLibrary(b.data(), b.size(), __uuidof(ID3D12PipelineLibrary), reinterpret_cast<void**>(&lib_))) && lib_;
             if (!loaded) lib_ = nullptr;
-            // Loads are serialised per library object: more read-only objects over the same blob let the pre-creation threads load
-            // side by side (they only Load; every Store and the serialisation go through the main object, which holds all entries)
-            for (unsigned i = 0; loaded && i < kReaders; ++i)
-                if (FAILED(dev1_->CreatePipelineLibrary(b.data(), b.size(), __uuidof(ID3D12PipelineLibrary), reinterpret_cast<void**>(&rd_[i])))) rd_[i] = nullptr;
+            if (loaded) {
+                // Extra read-only library handles are created lazily per worker thread on first Load, so open() never
+                // pays 11 serial CreatePipelineLibrary calls and worker threads construct their own handles in parallel.
+                auto src = std::make_unique<ReaderSource>(ReaderSource{dev1_, b.data(), b.size(), ++reader_gen_});
+                const ReaderSource* raw = src.get();
+                reader_sources_.push_back(std::move(src));
+                reader_src_.store(raw, std::memory_order_release);
+            }
         }
         if (!loaded) {
             if (FAILED(dev1_->CreatePipelineLibrary(nullptr, 0, __uuidof(ID3D12PipelineLibrary), reinterpret_cast<void**>(&lib_)))) lib_ = nullptr;
@@ -190,6 +255,31 @@ private:
         }
         return k;
     }
+    // A new build's library starts as a copy of the newest library another build left for this adapter, instead of empty
+    // (which made every update compile all pipelines again: about 30 s of start-up and first-scene work). Entries are named
+    // by a hash of the whole pipeline description (shader bytecode and every state) and the driver compares the description
+    // on each load, so pipelines the new build did not change load at once, changed ones miss and are compiled and stored
+    // as before, and a wrong pipeline can never be returned. Copied under a temporary name, then renamed: never half a file.
+    void seed_from_other_build(const std::string& dir) {
+        const std::wstring mine_w = gdl::shader_cache_wide(file_), wdir = gdl::shader_cache_wide(dir);
+        if (mine_w.empty() || wdir.empty() || GetFileAttributesW(mine_w.c_str()) != INVALID_FILE_ATTRIBUTES) return;
+        const std::string mine = file_.substr(dir.size() + 1);
+        const std::string prefix = mine.substr(0, mine.rfind('_') + 1);
+        WIN32_FIND_DATAW fd;
+        HANDLE h = FindFirstFileW((wdir + L"\\" + gdl::shader_cache_wide(prefix) + L"*.bin").c_str(), &fd);
+        if (h == INVALID_HANDLE_VALUE) return;
+        std::wstring best;
+        uint64_t best_t = 0;
+        do {
+            const uint64_t t = (uint64_t(fd.ftLastWriteTime.dwHighDateTime) << 32) | fd.ftLastWriteTime.dwLowDateTime;
+            const uint64_t size = (uint64_t(fd.nFileSizeHigh) << 32) | fd.nFileSizeLow;
+            if (size != 0 && size <= (uint64_t(512) << 20) && t >= best_t) { best_t = t; best = fd.cFileName; }
+        } while (FindNextFileW(h, &fd));
+        FindClose(h);
+        if (best.empty()) return;
+        const std::wstring tmp = mine_w + L".seed" + std::to_wstring(GetCurrentProcessId());
+        if (CopyFileW((wdir + L"\\" + best).c_str(), tmp.c_str(), FALSE) && !MoveFileExW(tmp.c_str(), mine_w.c_str(), 0)) DeleteFileW(tmp.c_str());
+    }
     // other builds' files of this adapter that have not been written for a day: the executables that made them are gone
     void prune_old(const std::string& dir) {
         const std::string mine = file_.substr(dir.size() + 1);
@@ -219,12 +309,25 @@ private:
         static std::atomic<unsigned> next_slot{0};
         thread_local const unsigned slot = next_slot.fetch_add(1, std::memory_order_relaxed);
         const unsigned reader = slot % (kReaders + 1);
-        if (reader > 0 && rd_[reader - 1]) {         // a read-only object over the saved blob: its own lock, so threads load in parallel
-            std::lock_guard<std::mutex> g(rm_[reader - 1]);
-            if (rd_[reader - 1]) {
-                const HRESULT hr = load(rd_[reader - 1], name, out);
-                if (SUCCEEDED(hr) && *out) { hit = true; counters().lib_hits.fetch_add(1, std::memory_order_relaxed); return hr; }
-                *out = nullptr;
+        if (reader > 0) {         // a read-only object over the saved blob: created lazily per thread, its own lock, so threads load in parallel
+            const ReaderSource* src = reader_src_.load(std::memory_order_acquire);
+            if (src) {
+                std::lock_guard<std::mutex> g(rm_[reader - 1]);
+                if (rd_gen_[reader - 1] != src->gen) {
+                    rd_[reader - 1] = nullptr;
+                    rd_tried_[reader - 1] = false;
+                    rd_gen_[reader - 1] = src->gen;
+                }
+                if (!rd_[reader - 1] && !rd_tried_[reader - 1]) {
+                    rd_tried_[reader - 1] = true;
+                    if (FAILED(src->dev1->CreatePipelineLibrary(src->data, src->size, __uuidof(ID3D12PipelineLibrary), reinterpret_cast<void**>(&rd_[reader - 1]))))
+                        rd_[reader - 1] = nullptr;
+                }
+                if (rd_[reader - 1]) {
+                    const HRESULT hr = load(rd_[reader - 1], name, out);
+                    if (SUCCEEDED(hr) && *out) { hit = true; counters().lib_hits.fetch_add(1, std::memory_order_relaxed); return hr; }
+                    *out = nullptr;
+                }
             }
         }
         {
@@ -250,7 +353,13 @@ private:
         return hr;
     }
     void drop_readers() {   // (only called with m_ held, before any pipeline is stored in the new library)
-        for (unsigned i = 0; i < kReaders; ++i) { std::lock_guard<std::mutex> g(rm_[i]); rd_[i] = nullptr; }
+        reader_src_.store(nullptr, std::memory_order_release);
+        for (unsigned i = 0; i < kReaders; ++i) {
+            std::lock_guard<std::mutex> g(rm_[i]);
+            rd_[i] = nullptr;
+            rd_tried_[i] = false;
+            rd_gen_[i] = 0;
+        }
     }
     void reset_locked() {   // a library that cannot serve this driver: start an empty one (the old object and its blob stay alive, pipelines may reference them)
         lib_ = nullptr;
@@ -273,10 +382,21 @@ private:
     ID3D12Device* dev_ = nullptr;
     ID3D12Device1* dev1_ = nullptr;
     ID3D12PipelineLibrary* lib_ = nullptr;
+    struct ReaderSource {
+        ID3D12Device1* dev1 = nullptr;
+        const void* data = nullptr;
+        size_t size = 0;
+        uint64_t gen = 0;
+    };
     static constexpr unsigned kReaders = 11;     // + the main object = the 12 threads parallel_for uses at most
     ID3D12PipelineLibrary* rd_[kReaders] = {};
+    uint64_t rd_gen_[kReaders] = {};
+    bool rd_tried_[kReaders] = {};
     std::mutex rm_[kReaders];
-    std::vector<std::string> blobs_;     // the memory a library was created from (heap buffers: they do not move when the vector grows)
+    uint64_t reader_gen_ = 0;
+    std::atomic<const ReaderSource*> reader_src_{nullptr};
+    std::vector<std::unique_ptr<ReaderSource>> reader_sources_;
+    std::vector<std::unique_ptr<std::string>> blobs_;     // the memory a library was created from (kept alive for the process lifetime)
     std::string file_;
     bool dirty_ = false;
     std::atomic<bool> on_{false};
@@ -307,8 +427,20 @@ inline HRESULT create_compute(ID3D12Device* dev, const D3D12_COMPUTE_PIPELINE_ST
     return hr;
 }
 
+// Windows threads start at normal priority whatever their creator runs at. Pool workers call this with the priority of the thread
+// that started the pool, so a builder that lowered itself (the select-screen renderer, background builds) does not put a dozen
+// normal-priority compile and pipeline threads beside the simulation thread. Capped at normal: a raised caller (the presenter
+// thread runs above normal and builds the D3D12 backend) must not lift a dozen workers to the simulation thread's priority.
+inline int caller_thread_priority() {
+    const int prio = GetThreadPriority(GetCurrentThread());
+    return prio == THREAD_PRIORITY_ERROR_RETURN ? prio : std::min(prio, static_cast<int>(THREAD_PRIORITY_NORMAL));
+}
+inline void inherit_thread_priority(int prio) {
+    if (prio != THREAD_PRIORITY_ERROR_RETURN && prio != GetThreadPriority(GetCurrentThread())) SetThreadPriority(GetCurrentThread(), prio);
+}
+
 // fn(i) for i in [0, n) on a pool of threads (the calling thread works too); the first exception is rethrown after all joined.
-// GDL_SCENE_PSO_SERIAL=1 runs them one after the other on the calling thread (comparison runs).
+// The workers run at the caller's priority. GDL_SCENE_PSO_SERIAL=1 runs them one after the other on the calling thread (comparison runs).
 template <class F>
 void parallel_for(size_t n, F&& fn) {
     if (n == 0) return;
@@ -323,8 +455,9 @@ void parallel_for(size_t n, F&& fn) {
             try { fn(i); } catch (...) { std::lock_guard<std::mutex> g(em); if (!first) first = std::current_exception(); }
         }
     };
+    const int prio = caller_thread_priority();
     std::vector<std::thread> pool;
-    for (size_t t = 1; t < threads; ++t) pool.emplace_back(work);
+    for (size_t t = 1; t < threads; ++t) pool.emplace_back([&work, prio] { inherit_thread_priority(prio); work(); });
     work();
     for (std::thread& t : pool) t.join();
     if (first) std::rethrow_exception(first);

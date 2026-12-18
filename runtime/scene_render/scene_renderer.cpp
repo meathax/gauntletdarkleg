@@ -9,6 +9,7 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#include <optional>
 #include <windows.h>
 #include <intrin.h>
 #include <d3d12.h>
@@ -18,8 +19,10 @@
 #include "scene_renderer.h"
 #include "../scene/particle_texture_lookup.h"
 #include "split_view.h"
+#include "foot_trail.h"
 #include "scene_draw_distance.h"
 #include "rt_world_policy.h"
+#include "scene_water_view.h"
 #include "particle_effects.h"
 #include "scene_material.h"
 #include "shop_typography.h"
@@ -28,9 +31,17 @@
 #include "scene_delit.h"
 #include "scene_relight.h"
 #include "scene_char_classify.h"
+#include "hero_model.h"
+#include "hero_ensemble.h"
+#include "hero_carry.h"
+#include "hero_lanes.h"
+#include "hero_physics_signal.h"
 #include "scene_shaders.h"
 #include "scene_state.h"
 #include "gore_stains.h"
+#include "gore_fx_material.h"   // next-generation gore fluids (gore_fx_draw.inl)
+#include "gore_fx_lights.h"
+#include "scene/limb_anatomy.h"   // material wound-cap textures (scene_assets.inl)
 #include "gpu_fx.h"
 #include "scene_death_fx.h"
 #include "scene_teleport_fx.h"
@@ -48,12 +59,15 @@
 #include "scene_realm_hub_fx.h"
 #include "scene_weathering.h"
 #include "scene_weather.h"
+#include "scene_shelter.h"
+#include "scene_wind.h"
 #include "scene_ripples.h"      // 2D interactive ripple/footprint sim (option interactive_surfaces)
 #include "surface_hints.h"      // water boxes for the sound engine's footsteps (scene_fluids.inl)
 #include "world_sound_hints.h"  // world sound sources for the sound engine's emitters (scene_world_sound.inl)
 #include "scene_grade.h"        // skin-masked Jimenez SSSSS + per-realm SDR cinematic color grading
 #include "scene/gore_motion.h"
 #include "frame_contexts.h"
+#include "../perf_hub.h"     // F8 diagnostic overlay: cost of each pass
 #include "gpu/rt/rt_lighting.h"
 #include "gpu/rt/rt_water.h"
 #include "scene_fluid_hashes.h"
@@ -78,6 +92,7 @@
 #include <mutex>
 #include <deque>
 #include <condition_variable>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -166,7 +181,7 @@ struct DrawCB {
     // special_fx L1 (special_fx/spfx_core.h): x emissive gain (0 = off), y soft-fade length (view units, 0 = shaft default),
     // z hot-texel threshold, w reserved
     float spfx[4];
-    float slime[9][4];                // living slime card (scene_slime.inl slime_batch; rtpad[2] bit 21)
+    float slime[9][4];                // mutually exclusive per-draw data for slime cards or fitted character lighting
 };
 static_assert(sizeof(DrawCB) == 752);
 struct FrameCB {
@@ -195,11 +210,13 @@ struct FrameCB {
     float water_top[2][4];            // top y, four to a row
     float dyn_wx[4];                  // dynamic weather: rain_ripples, wall_rivulets, wetness_boost, lightning_flash
     float dyn_wx2[4];                 // dynamic weather: kind, snow_drift, sand_veil, intensity
+    float storm_wind[4];              // horizontal velocity, gust, weather quality
     float ripple_grid[4];             // 2D interactive ripple/trail grid: origin_x, origin_z, 1 / span, active (0/1)
-    float weather[6][4];              // surface weathering (scene_weathering.h fill_frame); the shader declares it only with GDL_WEATHERING
+    float sight[4][4];                // chest in this pane's view, body height (zero when absent)
+    float weather[6][4];              // surface weathering (scene_weathering.h fill_frame)
 };
-static_assert(sizeof(FrameCB) <= 4096, "FrameCB is copied into a 4096-byte constant buffer (map_buffer(c.cb_frame, 4096))");
-constexpr uint32_t kDrawStride = 768, kMaxDraws = 32768;   // 592 bytes of constants (static_assert above), stride a multiple of 256
+static_assert(sizeof(FrameCB) + 15 * 16 == weather::Shelter::offset, "Match shelter_pad in scene_shaders.h");
+constexpr uint32_t kDrawStride = 768, kMaxDraws = 32768;
 constexpr uint32_t F_TEX0 = 1, F_TEX1 = 2, F_FOG = 4, F_AFFINE = 8, F_CLAMP_S0 = 16, F_CLAMP_T0 = 32, F_CLAMP_S1 = 64,
                    F_CLAMP_T1 = 128, F_A2C = 256, F_SCREEN = 512, F_FOG_ON = 1024, F_EXACT = 2048, F_NOJIT = 4096,
                    F_PARTICLE = 8192, F_HOST_GLOW = 16384, F_GLOW_CARD = 32768, F_TEX0_POINT = 65536, F_WORLD_FAN = 131072, F_DEATH_CUTOUT = 262144,
@@ -214,22 +231,27 @@ constexpr uint32_t kSrvWhite = 0, kSrvDst = 1, kSrvPostCol = 2, kSrvPostMv = 3, 
                    kSrvLoBase = 8, kSrvLoRatio = 9, kSrvLoSmooth = 10, kSrvGbuf = 11, kSrvAlbedo = 12, kSrvMaterial = 13, kSrvBloomA = 14, kSrvBloomB = 15,
                    kSrvMatNone = 16,        // four neutral descriptors (t3..t6): the slot of a draw without material maps
                    kSrvWaterBase = 20, kSrvWaterSurf = 21,    // water pass: surface colour / alpha, wave normal and depth
-                   kSrvWaterBlock = 22,                       // four consecutive (t3..t6): depth copy, ray-traced reflection, refraction, geometric normal
-                   kSrvWaterUav = 26,                         // two UAVs of the ray-traced water pass (reflection, refraction)
+                   kSrvWaterBlock = 22,                       // t3..t6: depth copy, ray-traced reflection, null refraction, geometric normal
+                   kSrvWaterUav = 26,                         // reflection and a null UAV (rt_water.h)
                    kSrvSoftBlock = 28,                        // four consecutive (t3..t6) of the soft light shafts: scene depth copy, neutral maps
                    kSrvFirstTexture = 32, kSrvCount = 16384,
                    kSrvRt = kSrvCount - gdl::rt::RtLighting::kSlots,
                    kSrvVol = kSrvRt - gdl::rt::RtVolume::kSlots, kSrvSky = kSrvVol - 24 /* SkyPass::kSlots */,
                    kSrvSpfx = kSrvSky - 64 /* special_fx layers: 8 blocks of gdl::spfx::kSrvPerLayer */,
                    kSrvRipples = kSrvSpfx - 4 /* 2D interactive ripple/footprint ping-pong SRV/UAVs */,
-                   kSrvTextureEnd = kSrvRipples;   // textures end where the ray-tracing slots begin
+                   kSrvHeroMeter = kSrvRipples - 3,  // two history atlases and the unresolved scene colour
+                   kSrvWaterMirror = kSrvHeroMeter - 1,
+                   kSrvTextureEnd = kSrvWaterMirror;
 static_assert(SkyPass::kSlots == 24, "kSrvSky reserves 24 descriptors: keep it equal to SkyPass::kSlots");
 // special pipeline states (make_special)
 enum { kSpMask = 1000, kSpDeliver = 0, kSpSmoke, kSpAccum, kSpLayer, kSpDown, kSpDownDepth, kSpLoExact, kSpLoExactNoZ, kSpRatio, kSpSmooth, kSpApply,
        kSpBloomDown, kSpBloomH, kSpBloomV, kSpBloomAdd, kSpWaterSurface = 1010, kSpWaterSurfaceNoCull, kSpWaterResolve, kSpSoftDepth,
        kSpLoRefresh = 1020, kSpNodeMask = 1021, kSpWaterSurfaceZ = 1022, kSpWaterSurfaceZNoCull = 1023,
-       kSpLayerAdd = 1024 };   // LayerAdd (turbo cues): additive light into the premultiplied 2D layer, coverage untouched   // Z: ocean water, writes the depth the arcade draw would have written
+       kSpLayerAdd = 1024,   // turbo cues: additive light into the premultiplied 2D layer, coverage untouched
+       kSpMirror, kSpMirrorNoCull };
 constexpr unsigned kRtvLoCopy = 15;      // render target view of the arcade-grid destination copy (lo_copy)
+constexpr unsigned kRtvHeroMeter = kRtvLoCopy + 1;
+constexpr unsigned kRtvWaterMirror = kRtvHeroMeter + 2;
 constexpr uint64_t kStaticVb = 64u << 20, kStaticIb = 32u << 20, kDynVb = 32u << 20;   // dynamic: 32 MiB holds Extreme gore at its raised caps
 constexpr size_t kMorphMaxVertices = 16384;   // keyframe morph: character meshes only (a CPU copy of their vertices is kept)
 constexpr DXGI_FORMAT kColour = DXGI_FORMAT_R8G8B8A8_UNORM, kMotion = DXGI_FORMAT_R16G16_FLOAT, kDepth = DXGI_FORMAT_D32_FLOAT,
@@ -450,6 +472,10 @@ struct Tex {
 inline bool combine_mode_uses_tex1(uint8_t m) { return m <= 7 || m == 9 || m == 10; }
 struct Batch { uint32_t tex; int32_t lightmap; uint32_t first, count; float center[3] = {}; unsigned triangles = 0;
                 uint32_t tex2 = kNoTexture; uint8_t tex2_mode = 0xFF, tex2_param = 0, tex2_env = 0;
+                mutable float effect_extent = -1.0f;   // local radius for this batch, independent of instance scale
+                float mirror_extent[3] = {};          // local half widths about center for static world batches
+                float pom_radius = 0.0f;              // local bounding sphere radius around center (CPU POM distance cull)
+                float pom_max_frob = 0.0f;            // max triangle Frobenius norm of dP_obj/d(glide_uv) (conservative footprint bound)
                 mutable const Tex* lm_ptr = nullptr; };   // two-texture item (MeshTri), else none; lm_ptr caches valid lm_cache entry
 struct GpuMesh {
     uint32_t vbase = 0, vertex_count = 0;
@@ -474,7 +500,7 @@ struct PreparedMaterial {
     MaterialInfo info;
     Com<ID3D12Resource> tex[kMapCount], up[kMapCount];
     std::vector<D3D12_PLACED_SUBRESOURCE_FOOTPRINT> fp[kMapCount];
-    bool installed = false, leased = false;
+    bool installed = false;
     uint64_t bytes = 0;
     std::shared_ptr<std::atomic<uint64_t>> resident;     // renderer's VRAM counter; released with the maps
     std::shared_ptr<std::atomic<uint32_t>> live_count;   // textures with maps alive
@@ -507,6 +533,7 @@ struct PreparedTexture {
 
 struct SceneRenderer::Impl {
     RenderOptions opt;
+    SceneRenderer::LookAhead look_ahead;  // SceneRenderer::set_look_ahead
     float title_finish = 0.0f;            // [title camera] cinematic title grade + background focus weight (title_camera.h)
     // DAC table set with set_dac_tables(): 33 knots per channel (r, g, b) at 8-bit inputs 0, 8, .., 256
     bool dac_set = false;
@@ -521,18 +548,22 @@ struct SceneRenderer::Impl {
         TextureFinish finish = TextureFinish::Painted;
         uint8_t fx_kind = 0;
         uint8_t fog_kind = 0;
-        uint8_t flags = 0;
-        static constexpr uint8_t kLuminous  = 1u << 0;
-        static constexpr uint8_t kGlass     = 1u << 1;
-        static constexpr uint8_t kBeacon    = 1u << 2;
-        static constexpr uint8_t kHitPuff   = 1u << 3;
-        static constexpr uint8_t kWater     = 1u << 4;
-        static constexpr uint8_t kGooSludge = 1u << 5;
+        uint16_t flags = 0;
+        static constexpr uint16_t kLuminous  = 1u << 0;
+        static constexpr uint16_t kGlass     = 1u << 1;
+        static constexpr uint16_t kBeacon    = 1u << 2;
+        static constexpr uint16_t kHitPuff   = 1u << 3;
+        static constexpr uint16_t kWater     = 1u << 4;
+        static constexpr uint16_t kGooSludge = 1u << 5;
+        static constexpr uint16_t kSpawnerExplosion = 1u << 6;
+        static constexpr uint16_t kProjectile = 1u << 7;
+        static constexpr uint16_t kArrow     = 1u << 8;
         bool luminous()   const { return (flags & kLuminous) != 0u; }
         bool glass()      const { return (flags & kGlass) != 0u; }
         bool beacon()     const { return (flags & kBeacon) != 0u; }
         bool hit_puff()   const { return (flags & kHitPuff) != 0u; }
         bool water()      const { return (flags & kWater) != 0u; }
+        bool arrow()      const { return (flags & kArrow) != 0u; }
         uint32_t goo()    const { return (flags & kGooSludge) ? 2u : 0u; }
         std::pair<TextureFinish, bool> finish_pair() const { return {finish, luminous()}; }
     };
@@ -548,12 +579,15 @@ struct SceneRenderer::Impl {
         TexNameTraits t;
         t.finish = texture_finish(name);
         t.fx_kind = fx_texture_kind(name);
+        if (name.starts_with("GEN_DEST_FX")) t.flags |= TexNameTraits::kSpawnerExplosion;
+        if (combat_projectile_texture(name)) t.flags |= TexNameTraits::kProjectile;
         t.fog_kind = static_cast<uint8_t>(fog_source_kind(name));
         if (luminous_texture(name)) t.flags |= TexNameTraits::kLuminous;
         if (name.find("GLASS") != std::string::npos || name.find("WINDOW") != std::string::npos || name.find("PANE") != std::string::npos)
             t.flags |= TexNameTraits::kGlass;
         if (name.starts_with("BEACONBRIGHT")) t.flags |= TexNameTraits::kBeacon;
         if (name.starts_with("EXPLBIG") || name.starts_with("EXPLDSML")) t.flags |= TexNameTraits::kHitPuff;
+        if (name.starts_with("RED_ARROW")) t.flags |= TexNameTraits::kArrow;
         if (!name.empty()) {
             std::string up = name;
             for (char& ch : up) ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
@@ -600,6 +634,7 @@ struct SceneRenderer::Impl {
     struct BrokenWoodBarrel { float pos[3]; float seen; };
     std::vector<BrokenWoodBarrel> broken_wood_barrels;
     float broken_wood_barrels_time = -1.0f;
+    uint64_t broken_wood_barrels_serial = ~0ull;
     void scan_broken_wood_barrels(const GuestRam& ram, float now) {
         if (broken_wood_barrels_time >= 0.0f && (now < broken_wood_barrels_time - 0.05f || now - broken_wood_barrels_time > 5.0f))
             broken_wood_barrels.clear();
@@ -672,7 +707,7 @@ struct SceneRenderer::Impl {
     std::shared_ptr<std::atomic<uint32_t>> map_textures = std::make_shared<std::atomic<uint32_t>>(0);
     std::string pack_status;
     bool neutral_ready = false;
-    std::vector<std::shared_ptr<PreparedMaterial>> material_leases;
+    std::unordered_set<std::shared_ptr<PreparedMaterial>> material_leases;
     const char* dump_textures = std::getenv("GDL_SCENE_DUMP_TEXTURES");   // authoring: write every world texture drawn to this folder
     std::unordered_set<uint64_t> dumped_textures;
     Com<ID3D12Resource> neutral_tex[kMapCount];
@@ -707,6 +742,11 @@ struct SceneRenderer::Impl {
     std::unordered_map<uint64_t, D3D12_RESOURCE_ALLOCATION_INFO> allocation_cache;   // under texture_heap_mutex
     Com<ID3D12Heap> texture_heap;
     uint64_t texture_heap_used = 0;
+    // The next heap / upload slab, made by a preparation worker outside the mutexes (CreateHeap, CreateCommittedResource and Map are
+    // kernel calls that zero memory); the worker that fills the current one switches to it under the mutex. At most one waits.
+    Com<ID3D12Heap> texture_heap_spare;                    // under texture_heap_mutex
+    Com<ID3D12Resource> texture_upload_spare;              // under texture_upload_mutex
+    uint8_t* texture_upload_spare_data = nullptr;
     uint8_t* texture_upload_data = nullptr;
     uint64_t texture_upload_used = 0;
     static constexpr uint64_t texture_upload_capacity = 4 * 1024 * 1024;
@@ -729,7 +769,7 @@ struct SceneRenderer::Impl {
     uint32_t waits_total = 0;
     Com<ID3D12GraphicsCommandList> cmd;
     Com<ID3D12Fence> fence;
-    HANDLE fence_event = nullptr;
+    std::unique_ptr<void, decltype(&CloseHandle)> fence_event{nullptr, &CloseHandle};
     uint64_t fence_value = 0;
     Com<ID3D12RootSignature> root;
     Com<ID3DBlob> vs, gs_particle, ps, vs_post, ps_accum, ps_smoke, ps_deliver, ps_mask;
@@ -745,15 +785,14 @@ struct SceneRenderer::Impl {
         PreviousParticleMatch first{};
         std::vector<PreviousParticleMatch> later;
     };
-    std::unordered_map<uint32_t, const ParticleSystem*> previous_particles;
+    std::vector<std::pair<uint32_t, size_t>> previous_particles;
     // Only one system is queried at a time. Ring indices are uint16_t, so
     // this scratch stays bounded even as emitters appear and disappear.
     std::vector<PreviousParticleSlot> particle_slots;
     uint64_t particle_serial = 0;
     std::vector<uint32_t> popup_order;
     GoreStains gore_stains;
-    std::vector<uint32_t> actor_nodes_sorted;
-    std::unordered_map<uint32_t, uint8_t> actor_lineage_cache;   // per-frame memoized gore body ancestry: 1 = non-body, 2 = body
+    gdl::spfx::SpfxFrameMap actor_lineage_cache;   // per-frame gore ancestry: 1 = non-body, 2 = body
     FxRuntime fxr;                        // GPU smoke / fire and projected decals (gpu_fx.h, scene_gpu_fx.inl)
     DeathFxTracker death_fx;              // Enemy Death (kind 27) tracking for black smoke, streaks & ghost FX
     TeleportFxTracker teleport_fx;        // Hero transporter & level-exit swirling living-fog vortex FX
@@ -797,6 +836,29 @@ struct SceneRenderer::Impl {
     std::unordered_map<const Mesh*, std::pair<uint64_t, bool>> mask_card_cache;   // mask_card(): meshes with a two-texture alpha-mask triangle (signature, result)
     std::unordered_map<const Mesh*, std::pair<uint64_t, bool>> glow_obj_cache;   // glow_obj(): meshes whose luminous cards dominate (signature, result)
     std::unordered_map<const Mesh*, std::pair<uint64_t, bool>> soft_obj_cache;   // soft_obj(): meshes whose soft translucent art dominates (signature, result)
+    // geo.get of each object of the frame being rendered, resolved on first use (the props gather, the ray-traced draw order rules,
+    // the sky test, the draw itself and the mirror extras each asked again: a guest RAM read and a hash lookup per call). Within one
+    // render() the guest RAM does not change, so one object's (model, lod record) gives one mesh; GeometryCache keeps the address
+    // of a replaced mesh alive (retired_), so a pointer stays valid for the frame.
+    std::vector<const Mesh*> frame_mesh;
+    std::vector<uint8_t> frame_mesh_known;
+    const SceneObject* frame_mesh_objects = nullptr;
+    void frame_mesh_begin(const SceneFrame& f) {
+        frame_mesh_objects = f.objects.data();
+        frame_mesh.assign(f.objects.size(), nullptr);
+        frame_mesh_known.assign(f.objects.size(), 0);
+    }
+    const Mesh* object_mesh(const GuestRam& ram, const SceneObject& o) {
+        const uintptr_t at = reinterpret_cast<uintptr_t>(&o), base = reinterpret_cast<uintptr_t>(frame_mesh_objects);
+        if (frame_mesh_objects && at >= base && (at - base) % sizeof(SceneObject) == 0) {
+            const size_t i = (at - base) / sizeof(SceneObject);
+            if (i < frame_mesh.size()) {
+                if (!frame_mesh_known[i]) { frame_mesh[i] = geo.get(ram, o); frame_mesh_known[i] = 1; }
+                return frame_mesh[i];
+            }
+        }
+        return geo.get(ram, o);          // not an object of this frame's list (water world, ray-traced world extras)
+    }
     bool glow_overlay = false;            // a luminous glow card: blends its albedo / material into the G-buffer, keeps the rest (F_GLOW_CARD)
     bool cutout_overlay = false;          // an alpha-blended cut-out card: owns the G-buffer only where opaque (rtpad[2] bit 31)
     Com<ID3D12PipelineState> pso_down, pso_down_depth, pso_lo_exact, pso_lo_exact_noz, pso_ratio, pso_smooth, pso_apply, pso_lo_refresh;
@@ -821,6 +883,7 @@ struct SceneRenderer::Impl {
     Com<ID3D12Resource> vb_static, ib_static;
     uint8_t *vb_static_p = nullptr, *ib_static_p = nullptr;
     uint64_t vb_static_used = 0, ib_static_used = 0, vb_dyn_used = 0;
+    bool static_compact_needed_ = false, static_full_logged_ = false;
     uint32_t draw_count = 0;
     uint32_t refraction_copy_at = ~0u;   // draw_count right after the last water / glass draw that read a fresh copy
     unsigned relief_level = 0;           // RenderOptions::parallax_relief resolved: 0 off, 1 low, 2 high
@@ -839,13 +902,18 @@ struct SceneRenderer::Impl {
     // fade out where they meet the scene. The scene depth is copied (resolved to one sample) into soft_depth once per run of
     // translucent draws that follow a depth-writing draw, and read through the t3 slot of the draw.
     bool soft_on = false, soft_depth_dirty = true;
+    bool soft_depth_ro = false;               // 1x MSAA: depth is in DEPTH_READ|PSR with dsv_at(3) bound
+    const D3D12_CPU_DESCRIPTOR_HANDLE* soft_ro_targets = nullptr;
+    D3D12_CPU_DESCRIPTOR_HANDLE soft_ro_dsv{};
     const bool soft_debug = std::getenv("GDL_SCENE_SOFT_DEBUG") != nullptr;
+    const bool prep_split_log = std::getenv("GDL_SCENE_PREP_SPLIT") != nullptr;
+    const bool char_sync_env = std::getenv("GDL_SCENE_CHAR_SYNC") != nullptr;
     Com<ID3D12Resource> soft_depth;
     Com<ID3DBlob> ps_soft_depth;
     Com<ID3D12PipelineState> pso_soft_depth;
     Com<ID3D12Resource> water_base, water_surf, water_geo, water_depth;
     // PS / PSRT (and their fluid variants) with the depth test and write before shading, for draws that never discard
-    // (solid_ok). Not compiled: early_z_blob() derives each from the compiled shader, so the start-up compile is unchanged.
+    // (solid_ok). The raster PS specializes opaque shading. early_z_blob() adds early depth to the compiled variants.
     Com<ID3DBlob> ps_solid, ps_rt_solid, ps_fluid_solid[4], ps_rt_fluid_solid[4];
     Com<ID3DBlob> ps_rt_solid_world, ps_rt_solid_pom;
     bool solid_draw = false;                // the next submit() is such a draw
@@ -887,15 +955,17 @@ struct SceneRenderer::Impl {
     Com<ID3DBlob> ps_water, ps_water_resolve, ps_fluid[4], ps_rt_fluid[4];      // ps_fluid / ps_rt_fluid: PS / PSRT with the lava, ice, goo and water shading (GDL_FLUID_PS), for fluid draws only
     uint32_t fluid_draw = 0;                  // 1 lava, 2 ice, 3 the rest (water, goo): which fluid pixel shader the next draw uses
     Com<ID3D12PipelineState> pso_water_surface, pso_water_surface_nocull, pso_water_surface_z, pso_water_surface_z_nocull, pso_water_resolve;
-    std::unique_ptr<gdl::rt::RtWater> rt_water;                // ultra with ray-traced lighting: reflection / refraction rays
+    std::unique_ptr<gdl::rt::RtWater> rt_water;                // ultra with ray-traced lighting: reflection rays
     gdl::rt::WaterParams water_frame;                          // per-frame constants of that pass (set in render())
     struct WaterBatch {
+        float plane_y = 0;
         DrawState ds; DrawCB cb; Tex t0, t1; bool has_t0 = false, has_t1 = false, cull = true;
         uint32_t count = 0, first = 0; int32_t vbase = 0;
         int32_t rect[4] = {0, 0, 0, 0};  // screen bounds (target pixels, left top right bottom) of the batch; 0 0 0 0 = unknown, the whole window
         bool zw = false;                 // ocean water: the surface pass writes depth (the arcade draw wrote it; the batch itself is not drawn in the opaque pass)
     };
     std::vector<WaterBatch> water_pending;
+#include "scene_water_mirror.inl"
     std::vector<WaterBatch> ocean_pending;   // opaque named water (lakes, the sea): not drawn in the opaque pass, resolved as ocean at the end of the opaque objects
     std::vector<WaterBatch> ice_pending;     // ice and opaque water: drawn normally, then once more into the water targets for the reflection resolve
     Com<ID3D12QueryHeap> query_heap;
@@ -919,16 +989,76 @@ struct SceneRenderer::Impl {
     std::unordered_map<const Mesh*, GpuMesh> mesh_cache;
     int bound_vb = -1;
     ID3D12PipelineState* bound_pso = nullptr;
+    D3D_PRIMITIVE_TOPOLOGY bound_topology = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
     uint32_t bound_root_srv[7] = {~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u};
     int weather_level = 0;                  // dynamic realm weather (scene_weather.h): 0 off, 1 standard, 2 high
     int interactive_level = 0;              // 2D interactive ripple & footprint grid (scene_ripples.h): 0 off, 1 on
     int color_grading_level = 0;            // per-realm SDR cinematic color grading (scene_grade.h): 0 off, 1 subtle, 2 gothic
     weather::Profile cur_weather{};
+    weather::Shelter shelter;
+    std::vector<std::array<float, 3>> shelter_vertices;
+    uint64_t shelter_serial = ~0ull;
+    float shelter_focus[3] = {};
+    uint32_t shelter_age = 0;
+    void gather_shelter(const GuestRam& ram, const SceneFrame& f, const Mat34& camera) {
+        float focus[3] = {f.camera.target[0], f.camera.target[1], f.camera.target[2]};
+        if (focus[0] == 0 && focus[1] == 0 && focus[2] == 0) {
+            const float ahead[3] = {0, 0, 28};
+            mat_xform(camera, ahead, focus);
+        }
+        const float dfx = focus[0] - shelter_focus[0], dfy = focus[1] - shelter_focus[1], dfz = focus[2] - shelter_focus[2];
+        const bool moved = (dfx * dfx + dfy * dfy + dfz * dfz) > 0.25f;   // > 0.5u camera focus move
+        bool rebuild = (shelter_serial == ~0ull) || moved;
+        if (!rebuild && f.serial != shelter_serial) {
+            shelter_serial = f.serial;
+            if (++shelter_age >= 4u) rebuild = true;
+        }
+        if (rebuild) {
+            shelter_serial = f.serial;
+            shelter_focus[0] = focus[0]; shelter_focus[1] = focus[1]; shelter_focus[2] = focus[2];
+            shelter_age = 0;
+            shelter.begin(focus[0], focus[2]);
+            const float x_lo = shelter.x0, x_hi = shelter.x0 + static_cast<float>(weather::Shelter::side) / weather::Shelter::scale;
+            const float z_lo = shelter.z0, z_hi = shelter.z0 + static_cast<float>(weather::Shelter::side) / weather::Shelter::scale;
+            const float y_floor_cull = focus[1] - 24.0f;
+            auto raster = [&](const SceneObject& o) {
+                if (!o.lodrec || o.billboard || o.billboard_applied || o.limb_piece || o.node >= 0xC0000000u) return;
+                if (o.radius > 0.0f && o.radius < 1e5f) {
+                    const float wx = o.world[9], wy = o.world[10], wz = o.world[11];
+                    const float r = o.radius + 1.0f;
+                    if (wx + r < x_lo || wx - r > x_hi || wz + r < z_lo || wz - r > z_hi || wy + r < y_floor_cull) return;
+                }
+                const Mesh* m = geo.get(ram, o);
+                if (!m || m->tris.empty()) return;
+                // Include alpha-tested canopies, roofs and decks. Ignore actors,
+                // particle cards and the surrounding sky cylinder.
+                if (m->lightmaps.empty() && (((o.obj_id >> 16) != kCharWorldModel &&
+                    (m->shade.empty() || m->shade.front() < 0 || o.deferred || o.transparency)) ||
+                    backdrop_ring(*m, o.model_view, nullptr, nullptr, nullptr))) return;
+                shelter_vertices.resize(m->pos.size() / 3);
+                for (size_t j = 0; j < shelter_vertices.size(); ++j)
+                    mat_xform(o.world, m->pos.data() + 3*j, shelter_vertices[j].data());
+                for (const auto& tri : m->tris) {
+                    if (std::max({tri.i0,tri.i1,tri.i2}) >= shelter_vertices.size()) continue;
+                    shelter.triangle(shelter_vertices[tri.i0].data(), shelter_vertices[tri.i1].data(), shelter_vertices[tri.i2].data());
+                }
+            };
+            for (const auto& o : f.objects) raster(o);
+            const auto& hidden = f.water_world ? f.water_world : f.rt_world;
+            if (hidden) for (const auto& o : *hidden) raster(o);
+        }
+        std::memcpy(fx->cb_frame_p + weather::Shelter::offset, &shelter, sizeof shelter);
+        if (fxr.debug && fxr.frame % 12 == 0) std::fprintf(stderr, "weather: %u at %.2f %.2f %.2f, sky %d, hidden %zu, covered cells %zu\n",
+            static_cast<unsigned>(cur_weather.kind), focus[0], focus[1], focus[2], shelter.exposed(focus[0],focus[1],focus[2]),
+            (f.water_world ? f.water_world : f.rt_world) ? (f.water_world ? f.water_world : f.rt_world)->size() : 0, static_cast<size_t>(std::count_if(shelter.top.begin(), shelter.top.end(),
+                [&](float y) { return y > focus[1] + 0.5f; })));
+    }
     float cur_lightning = 0.0f;
     std::unique_ptr<RippleSim> ripples;
     GradePass grade_pass;
     uint32_t ripple_srv_active = kSrvWhite;
     float ripple_last_time = -1.0f;
+    FootTrail foot_trail[4];
     uint32_t ripple_last_level = ~0u;
     bool debug_log = std::getenv("GDL_SCENE_RENDER_DEBUG") != nullptr;
     // ---- GDL_SCENE_AUDIT=FILE (tools/audit/effects_matrix.py): a text file, rewritten every frame, that lists what the frame drew
@@ -1007,11 +1137,12 @@ struct SceneRenderer::Impl {
     float world_radius = 140.0f;
     std::unordered_map<uint64_t, WorldRes> world_res;
     std::vector<SceneObject> rt_extra_objs;                // extras to build this frame (model-view under the displayed view)
-    std::vector<uint64_t> rt_drawn_keys;      // sorted node keys of the drawn objects (rt_world_prepass): no node allocations per frame
+    gdl::spfx::SpfxFlatSet rt_drawn_keys;                  // drawn identities for the RT world prepass
     uint32_t tex_gen = 1;                                  // bumped when a cached texture is replaced (cached records hold its slot)
     uint32_t world_emitted = 0, world_built = 0, world_cap = 0, world_blas_cap = 0;
     uint32_t world_hyst_kept = 0, world_dropped_cap = 0, world_deferred = 0;      // diagnostics of the admission (rt_world_policy.h)
-    std::vector<uint8_t> rt_world_flags;
+    struct WorldCandidate { const SceneObject* object; WorldRes* entry; uint64_t key; };
+    std::vector<WorldCandidate> rt_world_pending;          // borrowed only during rt_world_prepass
     bool rt_incomplete = false, rt_animated = false;
     uint64_t world_bytes = 0;
     // measurement of popping: the objects in the acceleration structure change from frame to frame by this many (GDL_SCENE_RT_CHURN=1)
@@ -1037,6 +1168,14 @@ struct SceneRenderer::Impl {
 
     Impl(const RenderOptions& o, TextureSource* t, const DeviceBinding& b) : opt(o), tsrc(t), binding(b) {
         if (opt.exact565) opt.msaa = 1;
+        const char* portrait = std::getenv("GDL_SCENE_CHARACTER_LIGHTING");
+        opt.character_lighting = opt.exact565 || !opt.three_d ? 0 :
+            choice_level(opt.character_lighting, portrait && *portrait ? portrait : "on", {"off","on"});
+        const char* hd_heroes = std::getenv("GDL_HD_HEROES");
+        if (const char* physics = std::getenv("GDL_SCENE_HERO_PHYSICS"); physics && *physics)   // cloth & hair physics (live)
+            herophys::g_on.store(herophys::on_of(physics), std::memory_order_relaxed);
+        opt.character_models = opt.exact565 || !opt.three_d ? 0 :
+            choice_level(opt.character_models, hd_heroes && *hd_heroes ? hd_heroes : "enhanced", {"arcade","enhanced"});
         relight_.configure(opt.lighting_mood, opt.rt_specular, opt.exact565);   // lighting mood (scene_relight.h)
         if (const char* km = std::getenv("GDL_SCENE_KEYMORPH"); km && *km && std::atoi(km) == 0) smooth_keys = false;
         if (const char* arrows = std::getenv("GDL_SCENE_ARROWS"); opt.exact565 || (arrows && *arrows && std::atoi(arrows) == 0)) smooth_arrows = false;
@@ -1124,13 +1263,13 @@ struct SceneRenderer::Impl {
             init();
         }
         gdl::pso::library().save();             // the library file, when this start stored anything new
+        pass_profiler_open();                  // open only after successful renderer initialization
     }
     ~Impl() {
         try { gdl::pso::library().save(); } catch (...) {}
         character_close(); prop_close();
         try { wait(); read_gpu_time(); } catch (...) {}
         pass_profiler_close();
-        if (fence_event) CloseHandle(fence_event);
     }
 
     D3D12_CPU_DESCRIPTOR_HANDLE rtv(unsigned i) { auto h = rtv_heap->GetCPUDescriptorHandleForHeapStart(); h.ptr += i * rtv_inc; return h; }
@@ -1172,27 +1311,32 @@ struct SceneRenderer::Impl {
         if (allocation.Alignment && allocation.SizeInBytes && allocation.SizeInBytes <= capacity / 4) {
             Com<ID3D12Heap> owner;
             uint64_t offset = 0;
-            {
-                std::lock_guard lock(texture_heap_mutex);
-                auto aligned = (texture_heap_used + allocation.Alignment - 1) & ~(allocation.Alignment - 1);
-                if (!texture_heap || aligned + allocation.SizeInBytes > capacity) {
-                    D3D12_HEAP_DESC heap_desc{};
-                    heap_desc.SizeInBytes = capacity;
-                    heap_desc.Properties = heap(D3D12_HEAP_TYPE_DEFAULT);
-                    heap_desc.Properties.CreationNodeMask = 1;
-                    heap_desc.Properties.VisibleNodeMask = 1;
-                    heap_desc.Flags = D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES;
-                    Com<ID3D12Heap> next;
-                    if (SUCCEEDED(device->CreateHeap(&heap_desc, __uuidof(ID3D12Heap), reinterpret_cast<void**>(next.put())))) {
-                        texture_heap = std::move(next);
+            for (int attempt = 0; attempt < 3 && !owner; ++attempt) {
+                {
+                    std::lock_guard lock(texture_heap_mutex);
+                    auto aligned = (texture_heap_used + allocation.Alignment - 1) & ~(allocation.Alignment - 1);
+                    if ((!texture_heap || aligned + allocation.SizeInBytes > capacity) && texture_heap_spare) {
+                        texture_heap = std::move(texture_heap_spare);      // the full heap stays alive through its resources
+                        texture_heap_used = 0;
                         aligned = 0;
                     }
+                    if (texture_heap && aligned + allocation.SizeInBytes <= capacity) {
+                        owner = texture_heap;
+                        offset = aligned;
+                        texture_heap_used = aligned + allocation.SizeInBytes;
+                        break;
+                    }
                 }
-                if (texture_heap && aligned + allocation.SizeInBytes <= capacity) {
-                    owner = texture_heap;
-                    offset = aligned;
-                    texture_heap_used = aligned + allocation.SizeInBytes;
-                }
+                D3D12_HEAP_DESC heap_desc{};
+                heap_desc.SizeInBytes = capacity;
+                heap_desc.Properties = heap(D3D12_HEAP_TYPE_DEFAULT);
+                heap_desc.Properties.CreationNodeMask = 1;
+                heap_desc.Properties.VisibleNodeMask = 1;
+                heap_desc.Flags = D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES;
+                Com<ID3D12Heap> next;
+                if (FAILED(device->CreateHeap(&heap_desc, __uuidof(ID3D12Heap), reinterpret_cast<void**>(next.put())))) break;
+                std::lock_guard lock(texture_heap_mutex);
+                if (!texture_heap_spare) texture_heap_spare = std::move(next);  // else another worker left one first: this one is released
             }
             Com<ID3D12Resource> result;
             if (owner && SUCCEEDED(device->CreatePlacedResource(owner.get(), offset, &desc,
@@ -1210,17 +1354,31 @@ struct SceneRenderer::Impl {
         offset = 0;
         if (size > texture_upload_capacity)
             return map_buffer(resource, size, "large texture upload");
-        std::lock_guard lock(texture_upload_mutex);
         constexpr uint64_t alignment = D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT;
-        const uint64_t aligned = (texture_upload_used + alignment - 1) & ~(alignment - 1);
-        if (!texture_upload_slab || aligned + size > texture_upload_capacity) {
-            texture_upload_data = map_buffer(texture_upload_slab, texture_upload_capacity, "texture upload slab");
-            texture_upload_used = 0;
-        } else texture_upload_used = aligned;
-        offset = texture_upload_used;
-        texture_upload_used += size;
-        resource = texture_upload_slab;
-        return texture_upload_data + offset;
+        for (;;) {
+            {
+                std::lock_guard lock(texture_upload_mutex);
+                uint64_t aligned = (texture_upload_used + alignment - 1) & ~(alignment - 1);
+                if ((!texture_upload_slab || aligned + size > texture_upload_capacity) && texture_upload_spare) {
+                    // a full slab is released when the last texture and frame holding it let go (append-only: no range is reused)
+                    texture_upload_slab = std::move(texture_upload_spare);
+                    texture_upload_data = texture_upload_spare_data;
+                    texture_upload_spare_data = nullptr;
+                    aligned = 0;
+                }
+                if (texture_upload_slab && aligned + size <= texture_upload_capacity) {
+                    offset = aligned;
+                    texture_upload_used = aligned + size;
+                    resource = texture_upload_slab;
+                    return texture_upload_data + offset;
+                }
+            }
+            // the slab is full and no spare waits: map a new one without holding the mutex, then offer it
+            Com<ID3D12Resource> next;
+            uint8_t* next_data = map_buffer(next, texture_upload_capacity, "texture upload slab");
+            std::lock_guard lock(texture_upload_mutex);
+            if (!texture_upload_spare) { texture_upload_spare = std::move(next); texture_upload_spare_data = next_data; }
+        }
     }
 
     std::string scene_shader_text() {
@@ -1294,8 +1452,9 @@ struct SceneRenderer::Impl {
 
     void wait_value(uint64_t value) {
         if (fence->GetCompletedValue() < value) {
-            check(fence->SetEventOnCompletion(value, fence_event), "SetEventOnCompletion");
-            WaitForSingleObject(fence_event, INFINITE);
+            check(fence->SetEventOnCompletion(value, fence_event.get()), "SetEventOnCompletion");
+            if (WaitForSingleObject(fence_event.get(), INFINITE) != WAIT_OBJECT_0)
+                throw std::runtime_error("D3D12: failed to wait for scene frame completion");
         }
     }
     // waits for everything submitted so far
@@ -1318,10 +1477,22 @@ struct SceneRenderer::Impl {
         v.StrideInBytes = sizeof(Vertex);
         cmd->IASetVertexBuffers(0, 1, &v);
     }
+    // VsIn::was is read for the fitted heroes only (hero_draw binds theirs): every other draw gets one constant vertex.
+    void bind_still_vertices() {
+        const D3D12_VERTEX_BUFFER_VIEW v{vb_static->GetGPUVirtualAddress(), sizeof(Vertex), 0};
+        cmd->IASetVertexBuffers(1, 1, &v);
+    }
 
     void reset_graphics_bindings() {
         bound_pso = nullptr;
+        bound_topology = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
         for (uint32_t& srv : bound_root_srv) srv = ~0u;
+    }
+
+    void set_primitive_topology(D3D_PRIMITIVE_TOPOLOGY topo) {
+        if (bound_topology == topo) return;
+        bound_topology = topo;
+        cmd->IASetPrimitiveTopology(topo);
     }
 
     void set_graphics_root_signature(ID3D12RootSignature* signature) {
@@ -1385,7 +1556,36 @@ struct SceneRenderer::Impl {
     }
 
     // The scene depth so far, one sample per pixel, into soft_depth (read by the soft light shafts in the t3 slot).
+    // At 1x MSAA, soft draws never write depth, so we transition depth to DEPTH_READ|PSR and bind read-only DSV dsv_at(3)
+    // (with kSrvSoftBlock pointing directly to depth), skipping the full-screen pso_soft_depth pass completely.
+    void exit_soft_depth_ro() {
+        if (!soft_depth_ro) return;
+        const D3D12_RESOURCE_BARRIER b = transition(depth.get(),
+            D3D12_RESOURCE_STATE_DEPTH_READ | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+            D3D12_RESOURCE_STATE_DEPTH_WRITE);
+        cmd->ResourceBarrier(1, &b);
+        cmd->OMSetRenderTargets(n_targets, soft_ro_targets, FALSE, &soft_ro_dsv);
+        soft_depth_ro = false;
+        // depth is writable again, so the t3 SRV (depth itself at 1x) may not be sampled until resolve_soft_depth puts it back
+        // into DEPTH_READ|PSR: the callers gate that on soft_depth_dirty
+        soft_depth_dirty = true;
+    }
     void resolve_soft_depth(const D3D12_CPU_DESCRIPTOR_HANDLE* targets, const D3D12_CPU_DESCRIPTOR_HANDLE& dsv) {
+        if (opt.msaa == 1) {
+            if (!soft_depth_ro) {
+                const D3D12_RESOURCE_BARRIER b = transition(depth.get(),
+                    D3D12_RESOURCE_STATE_DEPTH_WRITE,
+                    D3D12_RESOURCE_STATE_DEPTH_READ | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+                cmd->ResourceBarrier(1, &b);
+                const D3D12_CPU_DESCRIPTOR_HANDLE dsv_ro = dsv_at(3);
+                cmd->OMSetRenderTargets(n_targets, targets, FALSE, &dsv_ro);
+                soft_depth_ro = true;
+                soft_ro_targets = targets;
+                soft_ro_dsv = dsv;
+            }
+            soft_depth_dirty = false;
+            return;
+        }
         const D3D12_RESOURCE_STATES sr = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
         D3D12_RESOURCE_BARRIER to[2] = {transition(depth.get(), D3D12_RESOURCE_STATE_DEPTH_WRITE, sr),
                                         transition(soft_depth.get(), sr, D3D12_RESOURCE_STATE_RENDER_TARGET)};
@@ -1394,7 +1594,7 @@ struct SceneRenderer::Impl {
         cmd->ResourceBarrier(2, to);
         set_graphics_root_descriptor_table(4, kSrvDepth);
         set_pipeline_state(pso_soft_depth.get());
-        cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        set_primitive_topology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         cmd->DrawInstanced(3, 1, 0, 0);
         for (auto& x : to) std::swap(x.Transition.StateBefore, x.Transition.StateAfter);
         cmd->ResourceBarrier(2, to);
@@ -1406,30 +1606,37 @@ struct SceneRenderer::Impl {
     // Resolves the water batches collected since the last non-water draw (one run: consecutive water batches share one copy of
     // the picture behind them and one copy of the depth): surface pass into the water targets, then a full-screen resolve that
     // replaces the colour of the water pixels (docs/scene_render.md "Surface relief and water").
-    void flush_water(const D3D12_CPU_DESCRIPTOR_HANDLE* targets, const D3D12_CPU_DESCRIPTOR_HANDLE& dsv, bool fog_on, bool solid = false, bool ocean = false) {
+    void flush_water(const MirrorView& view, const D3D12_CPU_DESCRIPTOR_HANDLE* targets, const D3D12_CPU_DESCRIPTOR_HANDLE& dsv, bool fog_on, bool solid = false, bool ocean = false) {
         std::vector<WaterBatch>& pending = ocean ? ocean_pending : solid ? ice_pending : water_pending;
         if (pending.empty()) return;
         if (rt_frame && !rt_applied) return;       // ray-traced lighting not applied yet: the water waits for the lit picture and the acceleration structure
-        ++stats.water_runs;
-        copy_destination();                                    // the picture behind the water (single sample)
-        // The depth copy holds what lies under the surfaces. Ocean water writes its surface depth, so a later run of the same frame must not take a new
-        // copy: it would see the planes of the earlier runs as a bed at the surface (contact / shore foam along every join of two lake planes).
-        // The copy of the first ocean run of the frame stays; non-ocean water takes a live copy as before.
-        bool zw_run = false;
-        for (const WaterBatch& w : pending) zw_run = zw_run || w.zw;
-        if (!(zw_run && ocean_bed_ready)) {
-        ocean_bed_ready = zw_run;
-        {
-            D3D12_RESOURCE_BARRIER b[2] = {transition(depth.get(), D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_COPY_SOURCE),
-                                           transition(water_depth.get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST)};
-            cmd->ResourceBarrier(2, b);
-            cmd->CopyResource(water_depth.get(), depth.get());
-            std::swap(b[0].Transition.StateBefore, b[0].Transition.StateAfter);
-            std::swap(b[1].Transition.StateBefore, b[1].Transition.StateAfter);
-            cmd->ResourceBarrier(2, b);
+        exit_soft_depth_ro();
+        set_primitive_topology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        // Keep the sort order, but don't project one pool's image onto a second
+        // pool at a different elevation. Ice still resolves in a single pass.
+        std::span<WaterBatch> rest(pending);
+        bool have_prev_rect = false;
+        D3D12_RECT prev_rect{};
+        bool prev_zw = false;
+        while (!rest.empty()) {
+            size_t n = 1;
+            while (n < rest.size() && (solid || std::fabs(rest[n].plane_y - rest.front().plane_y) <= kMirrorPlaneTolerance)) ++n;
+            D3D12_RECT ran_rect{};
+            bool ran_zw = false;
+            if (resolve_water_run(view, targets, dsv, fog_on, solid, rest.first(n),
+                                  have_prev_rect ? &prev_rect : nullptr, prev_zw, ran_rect, ran_zw)) {
+                have_prev_rect = true;
+                prev_rect = ran_rect;
+                prev_zw = ran_zw;
+            }
+            rest = rest.subspan(n);
         }
-        }
-        // the run works inside the screen bounds of its batches (clears, surface draws, resolve): the rest of the picture is not touched
+        pending.clear();
+    }
+    bool resolve_water_run(const MirrorView& view, const D3D12_CPU_DESCRIPTOR_HANDLE* targets, const D3D12_CPU_DESCRIPTOR_HANDLE& dsv,
+                           bool fog_on, bool solid, std::span<WaterBatch> pending,
+                           const D3D12_RECT* prev_run_rect, bool prev_zw, D3D12_RECT& out_rect, bool& out_zw) {
+        // Compute run_rect first so off-screen runs skip all copies and work completely.
         if (scissor_cur.right <= scissor_cur.left) scissor_cur = D3D12_RECT{0, 0, static_cast<LONG>(opt.width), static_cast<LONG>(opt.height)};
         D3D12_RECT run_rect = scissor_cur;
         {
@@ -1444,8 +1651,90 @@ struct SceneRenderer::Impl {
                 run_rect.right = std::min<LONG>(run_rect.right, u[2]); run_rect.bottom = std::min<LONG>(run_rect.bottom, u[3]);
             }
         }
+        run_rect.left = std::clamp<LONG>(run_rect.left, 0, static_cast<LONG>(opt.width));
+        run_rect.top = std::clamp<LONG>(run_rect.top, 0, static_cast<LONG>(opt.height));
+        run_rect.right = std::clamp<LONG>(run_rect.right, 0, static_cast<LONG>(opt.width));
+        run_rect.bottom = std::clamp<LONG>(run_rect.bottom, 0, static_cast<LONG>(opt.height));
+        if (run_rect.right <= run_rect.left || run_rect.bottom <= run_rect.top) return false;      // nothing of it is on screen
+        ++stats.water_runs;
+        if (pass_on) gpu_mark("pre_water");
+        bool zw_run = false;
+        for (const WaterBatch& w : pending) zw_run = zw_run || w.zw;
+        out_rect = run_rect;
+        out_zw = zw_run;
+        // Tier-1 ocean_resolve does not run water_ssr (only reads dst_copy/water_depth inside run_rect + 2px neighborhood).
+        // Subsequent runs inside the same flush_water only modified colour inside prev_run_rect (and depth only if prev_zw).
+        // All other runs run water_ssr which raymarches across the full screen, so their first copy must cover the full target.
+        const bool tier1_ocean_local = (water_level == 1u && zw_run && !solid);
+        if (tier1_ocean_local) {
+            const uint32_t win[4] = {
+                static_cast<uint32_t>(std::max<LONG>(0, run_rect.left - 4)),
+                static_cast<uint32_t>(std::max<LONG>(0, run_rect.top - 4)),
+                static_cast<uint32_t>(std::min<LONG>(static_cast<LONG>(opt.width), run_rect.right + 4)),
+                static_cast<uint32_t>(std::min<LONG>(static_cast<LONG>(opt.height), run_rect.bottom + 4))
+            };
+            copy_destination(win);
+        } else if (prev_run_rect) {
+            const uint32_t win[4] = {
+                static_cast<uint32_t>(prev_run_rect->left), static_cast<uint32_t>(prev_run_rect->top),
+                static_cast<uint32_t>(prev_run_rect->right), static_cast<uint32_t>(prev_run_rect->bottom)
+            };
+            copy_destination(win);
+        } else {
+            copy_destination();                                    // the picture behind the water (single sample)
+        }
+        // The depth copy holds what lies under the surfaces. Ocean water writes its surface depth, so a later run of the same frame must not take a new
+        // copy where an earlier run drew: it would see the planes of the earlier runs as a bed at the surface (contact / shore foam along every join of two
+        // lake planes). The copies of the frame's ocean runs stay (ocean_bed_rects); a later ocean run copies only the part of its window that no earlier
+        // ocean run copied (outside those windows no ocean surface wrote depth yet, so the live depth there is still the bed). Tier-1 ocean copies its
+        // run window only, the other tiers the whole target. Non-ocean water takes a live copy as before.
+        const D3D12_RECT full_rect{0, 0, static_cast<LONG>(opt.width), static_cast<LONG>(opt.height)};
+        bool need_depth_copy = false;
+        if (zw_run) {
+            const D3D12_RECT depth_win = tier1_ocean_local
+                ? D3D12_RECT{std::max<LONG>(0, run_rect.left - 4), std::max<LONG>(0, run_rect.top - 4),
+                             std::min<LONG>(full_rect.right, run_rect.right + 4), std::min<LONG>(full_rect.bottom, run_rect.bottom + 4)}
+                : full_rect;
+            if (!ocean_bed_ready) ocean_bed_rects.clear();
+            bed_copy_pieces.assign(1, depth_win);
+            for (const D3D12_RECT& done : ocean_bed_rects) {
+                bed_copy_scratch.clear();
+                for (const D3D12_RECT& r : bed_copy_pieces) subtract_rect(r, done, bed_copy_scratch);
+                bed_copy_pieces.swap(bed_copy_scratch);
+            }
+            need_depth_copy = !bed_copy_pieces.empty();
+        } else {
+            need_depth_copy = !prev_run_rect || prev_zw;
+        }
+        if (need_depth_copy) {
+            D3D12_RESOURCE_BARRIER b[2] = {transition(depth.get(), D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                                           transition(water_depth.get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST)};
+            cmd->ResourceBarrier(2, b);
+            if (zw_run) {
+                for (const D3D12_RECT& r : bed_copy_pieces) {
+                    if (r.left == 0 && r.top == 0 && r.right == full_rect.right && r.bottom == full_rect.bottom) {
+                        cmd->CopyResource(water_depth.get(), depth.get());
+                    } else {
+                        D3D12_TEXTURE_COPY_LOCATION dst_loc{}, src_loc{};
+                        dst_loc.pResource = water_depth.get(); dst_loc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+                        src_loc.pResource = depth.get(); src_loc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+                        const D3D12_BOX box{static_cast<UINT>(r.left), static_cast<UINT>(r.top), 0, static_cast<UINT>(r.right), static_cast<UINT>(r.bottom), 1};
+                        cmd->CopyTextureRegion(&dst_loc, box.left, box.top, 0, &src_loc, &box);
+                    }
+                    ocean_bed_rects.push_back(r);
+                }
+                ocean_bed_ready = true;
+            } else {
+                cmd->CopyResource(water_depth.get(), depth.get());
+            }
+            std::swap(b[0].Transition.StateBefore, b[0].Transition.StateAfter);
+            std::swap(b[1].Transition.StateBefore, b[1].Transition.StateAfter);
+            cmd->ResourceBarrier(2, b);
+        }
         const D3D12_RECT saved_scissor = scissor_cur;
-        if (run_rect.right <= run_rect.left || run_rect.bottom <= run_rect.top) { pending.clear(); return; }      // nothing of it is on screen
+        if (pass_on) gpu_mark("water_copy");
+        const bool mirrored = !solid && render_water_mirror(view, pending.front().plane_y, fog_on);
+        if (pass_on && mirrored) gpu_mark("water_mirror");
         const D3D12_CPU_DESCRIPTOR_HANDLE wt[3] = {rtv(11), rtv(12), rtv(13)};
         const float zero[4] = {0, 0, 0, 0};
         // only the surface target needs to start empty: the colour and geometry targets are read where the surface target says there is water (ice and opaque water read neither)
@@ -1466,11 +1755,11 @@ struct SceneRenderer::Impl {
                                        transition(water_geo.get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)};
         cmd->ResourceBarrier(3, b);
         water_rt_ready = false;
+        if (pass_on) gpu_mark("water_surface");
         if (rt_water && rt && rt_traced && rt->instances() > 0 && rt->tlas_address()) {
-            // ray-traced reflection and refraction of the water surface against the frame's acceleration structure (clamped to this run's bounds)
+            // ray-traced reflection against the frame's acceleration structure (clamped to this run's bounds)
             gdl::rt::WaterParams wp = water_frame;
             wp.surface_srv = kSrvWaterSurf;
-            wp.need_refraction = !solid;
             wp.window[0] = std::max(wp.window[0], static_cast<float>(run_rect.left));
             wp.window[1] = std::max(wp.window[1], static_cast<float>(run_rect.top));
             wp.window[2] = std::min(wp.window[2], static_cast<float>(run_rect.right));
@@ -1481,6 +1770,7 @@ struct SceneRenderer::Impl {
                 bound_pso = nullptr;
                 water_rt_ready = true;
                 ++stats.water_rt_runs;
+                if (pass_on) gpu_mark("water_rt");
             }
         }
         const D3D12_CPU_DESCRIPTOR_HANDLE c = rtv(0);
@@ -1491,32 +1781,145 @@ struct SceneRenderer::Impl {
             cb.flags = 0;
             cb.relief[0] = static_cast<float>(water_level);
             cb.relief[1] = water_rt_ready ? 1.0f : 0.0f;
+            cb.relief[2] = mirrored ? mirror_y : 0.0f;
             { static const float dbg = [] { const char* e = std::getenv("GDL_SCENE_FLUID_DEBUG"); return e ? static_cast<float>(std::atoi(e)) : 0.0f; }(); cb.relief[3] = dbg; }   // test output of the resolve
             Tex base_tex, surf_tex;
             base_tex.valid = true; base_tex.srv = kSrvWaterBase; base_tex.mat_srv = kSrvWaterBlock;
             surf_tex.valid = true; surf_tex.srv = kSrvWaterSurf;
             DrawState state;
             state.fog = true;
+            if (mirrored) {
+                cb.flags |= F_WATER;
+                set_graphics_root_descriptor_table(6, kSrvWaterMirror);
+            }
             if (submit(state, cb, &base_tex, &surf_tex, false, fog_on)) {
                 bound_vb = -1;
-                cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                set_primitive_topology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
                 cmd->DrawInstanced(3, 1, 0, 0);
             }
+            if (mirrored) set_graphics_root_descriptor_table(6, ripple_srv_active);
         }
         override_pso = saved_override;
         for (auto& x : b) std::swap(x.Transition.StateBefore, x.Transition.StateAfter);
         cmd->ResourceBarrier(3, b);
         cmd->OMSetRenderTargets(n_targets, targets, FALSE, &dsv);
         cmd->RSSetScissorRects(1, &saved_scissor);
-        pending.clear();
         refraction_copy_at = ~0u;                              // glass after the water must copy the new picture
+        if (pass_on) gpu_mark("water_resolve");
+        return true;
     }
     bool ocean_bed_ready = false;                              // the depth copy of the frame's first ocean run (the bed under the lake planes) is valid
-    bool water_rt_ready = false;                               // the ray-traced water pass provided reflection / refraction this frame
+    std::vector<D3D12_RECT> ocean_bed_rects;                   // windows of water_depth that hold this frame's ocean bed (valid while ocean_bed_ready)
+    std::vector<D3D12_RECT> bed_copy_pieces, bed_copy_scratch; // flush_water scratch: the part of a run's window still to copy
+    // a minus b as up to four disjoint rectangles appended to out (top band, bottom band, then the left and right parts of the middle band)
+    static void subtract_rect(const D3D12_RECT& a, const D3D12_RECT& b, std::vector<D3D12_RECT>& out) {
+        const LONG il = std::max(a.left, b.left), it = std::max(a.top, b.top), ir = std::min(a.right, b.right), ib = std::min(a.bottom, b.bottom);
+        if (il >= ir || it >= ib) { out.push_back(a); return; }
+        if (a.top < it) out.push_back({a.left, a.top, a.right, it});
+        if (ib < a.bottom) out.push_back({a.left, ib, a.right, a.bottom});
+        if (a.left < il) out.push_back({a.left, it, il, ib});
+        if (ir < a.right) out.push_back({ir, it, a.right, ib});
+    }
+    bool water_rt_ready = false;                               // the ray-traced water pass provided reflections this frame
+
+    // Both cameras use the same UV animation, light maps, alpha masks and overrides.
+    // Texture pointers can refer to the holding objects, so fill these in place.
+    struct BatchTextures {
+        Tex frame_hold, mask_hold, authored_hold;
+        const Tex *t0 = nullptr, *t1 = nullptr, *mask_t1 = nullptr;
+        uint32_t tid;
+        bool authored_lightmap;
+    };
+    void batch_textures(const GuestRam& ram, const FrameState& st, const SceneObject& o, const Mesh* g,
+                        const GpuMesh& gm, const Batch& b, bool death_flash, DrawCB& cb, BatchTextures& textures) {
+        auto& [frame_hold, mask_hold, authored_hold, t0, t1, mask_t1, tid, authored_lightmap] = textures;
+        // node texture override (+0x28 / +0x2C): replaces the texture whose index equals the
+        // selector, or every texture when the selector is below -1
+        tid = b.tex;
+        if (o.tex_override && tid != kNoTexture && (o.tex_sel < -1 || (o.tex_sel >= 0 && (tid & 0xFFFF) == static_cast<uint16_t>(o.tex_sel))))
+            tid = o.tex_override;
+        t0 = tid != kNoTexture ? &texture_ref(ram, tid, frame_hold) : nullptr;
+        bool preserve_outline = false;
+        if (tid != b.tex) {
+            const Tex& authored = texture_ref(ram, b.tex, authored_hold);
+            if (death_flash && authored.valid && authored.cutout) {
+                // The weapon/attachment silhouette lives in this texture's alpha.
+                tid = b.tex;
+                t0 = &authored;
+                preserve_outline = true;
+            } else if (!death_flash && authored.valid && authored.cutout && !(t0 && t0->valid && t0->cutout)) {
+                // Hit flash (FlashApplyToNode, every texture of the body and its attachments): a solid flash
+                // texture over a card whose shape is its alpha (spark/glow cards, cut-out attachments) drew
+                // the whole quad as a pale square at every arrow hit. Such a card keeps its own texture; the
+                // body still flashes, and the impact tint (rtpad) still reaches the card.
+                tid = b.tex;
+                t0 = &authored;
+            }
+        }
+        authored_lightmap = b.lightmap >= 0 && static_cast<size_t>(b.lightmap) < g->lightmaps.size();
+        if (opt.lightmaps && authored_lightmap) {
+            if (b.lm_ptr) t1 = b.lm_ptr;
+            else {
+                const Tex& lm_tex = lightmap(ram, g->lightmaps[b.lightmap]);
+                if (lm_tex.valid) b.lm_ptr = &lm_tex;
+                t1 = &lm_tex;
+            }
+        }
+        if (t0 && t0->valid) {
+            const float big = static_cast<float>(std::max(t0->w, t0->h));
+            cb.uvs[0] = big / (256.0f * t0->w); cb.uvs[1] = big / (256.0f * t0->h);
+        }
+        if (t1 && t1->valid) {
+            const float big = static_cast<float>(std::max(t1->w, t1->h));
+            cb.uvs[2] = big / (256.0f * t1->w); cb.uvs[3] = big / (256.0f * t1->h);
+        }
+        // Two-texture items (MBMeshTexChange2 0x800B9EE0 / ...Indexed 0x800BA04C, combine_words): TMU0 textureMode
+        //   modes 9/10  0x85841009  colour TMU0, alpha = TMU0 alpha x TMU1 alpha (smoke, fire, cloud and rainbow cards)
+        //   0/1/3/4     0x8C272009  colour = TMU0 + (TMU1 - TMU0) x detail (tDetail: max = parameter), alpha TMU0 (chrome)
+        //   2/5         0xA426E009  colour = TMU1 + (TMU0 - TMU1) x TMU0 alpha, alpha 1
+        //   6/7         0x80000009  TMU1 passed through (TMU1 0xA4241009: alpha 1)
+        // TMU1 reads the raw coordinates, or (type E, tex2_env) the environment coordinates of the normal. Without this
+        // the cards drew as hard-edged rectangles and chrome as its base texture. The second texture only reaches the
+        // draw (submit); the light-map logic, lighting class and ray-tracing records keep seeing t1 as it was.
+        if (b.tex2 != kNoTexture && !(t1 && t1->valid) && t0 && t0->valid) {
+            const Tex& mask_texture = texture_ref(ram, b.tex2, mask_hold);
+            if (mask_texture.valid) {
+                mask_t1 = &mask_texture;
+                const float big = static_cast<float>(std::max(mask_texture.w, mask_texture.h));
+                cb.uvs[2] = big / (256.0f * mask_texture.w); cb.uvs[3] = big / (256.0f * mask_texture.h);
+                const uint8_t m2 = b.tex2_mode;
+                const uint32_t kind = (m2 == 9 || m2 == 10) ? 0u : (m2 == 2 || m2 == 5) ? 2u : (m2 == 6 || m2 == 7) ? 3u : 1u;
+                cb.flags |= F_ALPHA_MASK1 | (kind << F_COMB_SHIFT) | (static_cast<uint32_t>(b.tex2_param >> 1) << F_COMB_PARAM_SHIFT) |
+                            (b.tex2_env ? F_ENV1 : 0u);
+            }
+        }
+        if (preserve_outline) cb.flags |= F_DEATH_CUTOUT;
+        // Single-texture environment mapping (o.tex_sel == -3: CHROMESILVER / CHROMEGOLD invulnerability, silver/gold keys):
+        // C path calls MBXformVertsLitEnv (core_draw_obj.c:119); mesh path remaps types 2/3 -> 0xF and 0xA -> 0xE (mb_draw_obj.c:201).
+        const bool env_tex0 = o.tex_sel == -3 && o.tex_override && tid == o.tex_override && t0 && t0->valid &&
+                              !(cb.flags & F_ALPHA_MASK1) &&
+                              ((g->path == kPathC && (o.lod_flags & 2u) && !(o.lod_flags & 0x14u)) ||
+                               (g->path == kPathMesh && (g->mesh_type == 2 || g->mesh_type == 3 || g->mesh_type == 0xA || g->mesh_type == 0xE || g->mesh_type == 0xF)));
+        if (env_tex0) cb.flags |= F_ENV1;
+        cb.shademode = (g->path == kPathMesh && o.tex_sel == -3 && (g->mesh_type == 2 || g->mesh_type == 3)) ? 0u : gm.shade;
+        cb.uvx[0] = cb.uvx[1] = 1.0f;
+        if (opt.uv_anim && (o.flags & 0x10000000)) {
+            // node UV animation (MBDrawMeshObject 0x800B55C4): entry = scale u, offset u, scale v, offset v
+            cb.uvx[0] = o.uv_anim[0]; cb.uvx[2] = o.uv_anim[1]; cb.uvx[1] = o.uv_anim[2]; cb.uvx[3] = o.uv_anim[3];
+        } else if (opt.uv_anim && g->path == kPathMesh && t0 && t0->valid && t0->uv_slot >= 0) {
+            // texture scroll (MBWriteTextureState 0x800B97A8): offsets in fractions of 256 Glide units,
+            // reduced on the short side of non-square textures
+            const float* e = st.tex_uv_anim[t0->uv_slot];
+            float ou = e[1] * 256.0f, ov = e[3] * 256.0f;
+            static const float red[8] = {1, 1, 0.5f, 0.5f, 0.25f, 0.25f, 0.125f, 0.125f};
+            if (t0->aspect >= 2) { if (t0->aspect & 1) ov *= red[t0->aspect]; else ou *= red[t0->aspect]; }
+            cb.uvx[0] = e[0]; cb.uvx[1] = e[2]; cb.uvx[2] = ou; cb.uvx[3] = ov;
+        }
+    }
 
     bool submit(const DrawState& st, DrawCB& cb, const Tex* t0, const Tex* t1, bool cull, bool fog_on) {
         if (draw_count >= kMaxDraws) { ++stats.draws_dropped; solid_draw = false; solid_variant = 0; return false; }
-        if (st.zwrite) soft_depth_dirty = true;          // the scene depth changed: the soft-shaft copy is stale
+        if (st.zwrite) { exit_soft_depth_ro(); soft_depth_dirty = true; }          // the scene depth changed: the soft-shaft copy is stale
         cb.fbz = st.fbz; cb.atest = st.atest_ref; cb.blend_src = st.blend_src; cb.blend_dst = st.blend_dst;
         std::memcpy(cb.c0, st.c0, 16); std::memcpy(cb.c1, st.c1, 16);
         const bool a2c = !override_pso && opt.msaa > 1 && st.atest_ref >= 0x80 && st.blend_src == 4 && st.blend_dst == 0;
@@ -1642,6 +2045,7 @@ struct SceneRenderer::Impl {
 #include "scene_hub_summon.inl"
 
 #include "scene_gore_draw.inl"
+#include "gore_fx_draw.inl"
 
     static float random_wobble(uint32_t& value) {
         value ^= value << 13; value ^= value >> 17; value ^= value << 5;
@@ -1723,10 +2127,14 @@ struct SceneRenderer::Impl {
         fx = &ctx[ctx_index];
         if (fx->submitted && fence->GetCompletedValue() < fx->fence) { wait_value(fx->fence); ++waits_total; }
         prof_wait_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - cpu0).count();
+        if (gdl::perf::on()) gdl::perf::hub().cpu("wait_gpu", prof_wait_ms);
         read_gpu_time(*fx);
         // the other contexts, oldest first (the newest last, so last_gpu_ms ends as the latest finished frame); read_gpu_time skips unfinished ones
         for (unsigned j = 1; j < kFrameContexts; ++j) read_gpu_time(ctx[(ctx_index + j) % kFrameContexts]);
+        pass_profiler_begin();
         retire(fx->pending_uploads);
+        if (static_compact_needed_ || vb_static_used >= kStaticVb * 3 / 4 || ib_static_used >= kStaticIb * 3 / 4)
+            compact_static_geometry();
         sky_begin_frame();
         character_begin_frame(ram);
         rt_frame = rt && (rt_level > 0 || rt_gi_level > 0 || rt_pt_level > 0);
@@ -1752,11 +2160,13 @@ struct SceneRenderer::Impl {
         }
         check(fx->alloc->Reset(), "allocator Reset");
         check(cmd->Reset(fx->alloc.get(), nullptr), "list Reset");
+        pass_list_begin();
         reset_graphics_bindings();
         draw_count = 0; vb_dyn_used = 0; bound_vb = -1; refraction_copy_at = ~0u; soft_depth_dirty = true;
         displaced_budget = opt.geometry_detail >= 3 ? 160 : 48;
         pn_budget = opt.geometry_detail >= 3 ? 160 : 0;
         mask_draws.clear();
+        frame_mesh_begin(f);
         const uint32_t textures_before = stats.textures, lm_before = stats.lightmaps, miss_before = stats.textures_missing, meshes_before = stats.meshes;
         stats = RenderStats{};
         blit_cover_ = 0;
@@ -1781,12 +2191,39 @@ struct SceneRenderer::Impl {
         prof_mesh_ms = prof_rt_ms = 0.0; prof_meshes = prof_rt_meshes = 0; prof_marks.clear(); prof_mark0 = adopt_t0;
         install_adopted();
         prof_install_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - adopt_t0).count(); prof_installed = adopting;
-        if (adopting > 200 && std::getenv("GDL_SCENE_PREP_SPLIT"))
+        if (adopting > 200 && prep_split_log)
             std::fprintf(stderr, "SCENE ADOPT: install_adopted %zu textures took %.2f ms\n", adopting, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - adopt_t0).count());
-        const ViewState& v = f.view;
-        const ViewState& pv = prev ? prev->view : f.view;
+        auto impact_view = [&](const SceneFrame& frame) {
+            ViewState view = frame.view;
+            if (opt.exact565 || !opt.three_d || opt.gore_level < 4 || !spfx.level || !spfx.flash ||
+                spfx.reduced_motion || frame.state.game_state != 0x400fu) return view;
+            std::array<float, 2> kick{};
+            for (const DeathContext& death : frame.gore.deaths) {
+                const float lateral = view.view_matrix[0] * death.dir[0] + view.view_matrix[6] * death.dir[1];
+                const auto k = death_kick(death, frame.state.game_time, lateral);
+                if (std::fabs(k[1]) <= std::fabs(kick[1])) continue;
+                float p[3];
+                mat_xform(view.view_matrix, death.center, p);
+                if (p[2] > view.near_z && std::fabs(p[0] * view.xscale) < 256 * p[2] &&
+                    std::fabs(p[1] * view.yscale) < 192 * p[2]) kick = k;
+            }
+            view.xcenter += kick[0];
+            view.ycenter += kick[1];
+            return view;
+        };
+        const ViewState v = impact_view(f);
+        const ViewState pv = prev ? impact_view(*prev) : v;
         const FrameState& st = f.state;
         fluid_frame_begin(ram, f, v, sky_realm_of(ram, f));
+        mirror_draws.clear();
+        mirror_drawn = 0;
+        mirror_last_frame = mirror_ready;
+        mirror_ready = false;
+        mirror_submitted.clear();
+        mirror_visible.clear();
+        if (water_on && f.water_world)
+            for (const auto& o : f.objects) mirror_visible.insert(o.node);
+        const MirrorView mirror_view{ram, f, v};
         world_sound_scan(ram, f);                               // sound sources of the world (scene_world_sound.inl)
         slime_frame_begin(ram, f, v);                           // living slimes (scene_slime.inl)
         const bool fog_on = opt.fog && st.fog_on;
@@ -1814,7 +2251,7 @@ struct SceneRenderer::Impl {
             std::copy_n(rows[0], 4, fc.world_x);
             std::copy_n(rows[1], 4, fc.world_y);
             std::copy_n(rows[2], 4, fc.world_z);
-        } else if ((opt.environment_lighting || water_on || water_level || relight_.on()) && !opt.exact565) {
+        } else if ((weather_level || opt.environment_lighting || water_on || water_level || relight_.on() || opt.character_lighting || st.game_state==0x400fu) && !opt.exact565) {
             // The cool actor rim also needs world up when sky, water and environment lighting are disabled.
             float rows[3][4];
             rows_from(v.cam_matrix, rows);
@@ -1822,24 +2259,49 @@ struct SceneRenderer::Impl {
             std::copy_n(rows[1], 4, fc.world_y);
             std::copy_n(rows[2], 4, fc.world_z);
         }
+        if(!opt.exact565 && st.game_state==0x400fu && f.heroes_valid){
+            for(unsigned p=0;p<4;++p){
+                const auto& h=f.heroes[p];
+                if(!h.present || h.state!=1 || h.transport_fade || !std::isfinite(h.feet[0]+h.feet[1]+h.feet[2]))continue;
+                const float height=h.height>.5f && h.height<8.f?h.height:2.5f;
+                const float chest[3]={h.feet[0],h.feet[1]+.5f*height,h.feet[2]};
+                mat_xform(v.view_matrix,chest,fc.sight[p]);
+                if(fc.sight[p][2]>height)fc.sight[p][3]=height;
+            }
+        }
         gore_stains.begin(f.gore.epoch, opt.gore_level != 0, f.state.game_time);
         const int wx_realm = sky_realm_of(ram, f);
         const int wx_level_idx = static_cast<int>(ram.u32(0x8021CBE8u) & 255u);
         const bool wx_play = relight::lit_as_play(st.game_state);
         cur_weather = wx_play ? weather::profile_for(wx_realm, wx_level_idx, weather_level) : weather::Profile{};
+        if (cur_weather.kind != weather::kDry) {
+            scene_wind_ensure_realm(wx_realm, st.game_time, f.camera.target[0], f.camera.target[2]);
+            const auto& wind = scene_wind();
+            weather::advance_front(cur_weather, wx_realm, wx_level_idx, st.game_time,
+                                   scene_wind_gust_live().load(std::memory_order_relaxed));
+            fc.storm_wind[0] = wind.dir[0] * wind.speed;
+            fc.storm_wind[1] = wind.dir[1] * wind.speed;
+            fc.storm_wind[2] = cur_weather.gust;
+            fc.storm_wind[3] = static_cast<float>(weather_level);
+            gather_shelter(ram, f, v.cam_matrix);
+        } else {
+            std::memset(fx->cb_frame_p + weather::Shelter::offset, 0, 16);
+        }
         character_update_wear(ram, f);
-        static const bool wx_lt_test = std::getenv("GDL_SCENE_WEATHER_LIGHTNING_TEST") != nullptr;
-        cur_lightning = wx_play && weather_level > 0
+        static const char* const wx_test = std::getenv("GDL_SCENE_WEATHER_LIGHTNING_TEST");
+        static const bool wx_lt_test = wx_test && std::atoi(wx_test) > 0;
+        cur_lightning = cur_weather.lightning > 0.0f && spfx.flash && !spfx.reduced_motion
             ? (wx_lt_test ? std::max(cur_weather.lightning, 0.85f) : weather::lightning_pulse(st.game_time, cur_weather.lightning))
             : 0.0f;
         weather::publish_live(cur_weather.kind, cur_weather.intensity, cur_lightning);
         death_fx.update(ram, f, f.state.game_time + fxr.test_dt * static_cast<float>(fxr.frame + 1u), !opt.exact565 && opt.three_d);
         teleport_fx.update(ram, f, f.state.game_time + fxr.test_dt * static_cast<float>(fxr.frame + 1u), !opt.exact565 && opt.three_d);
         trap_fx.update(ram, f, f.state.game_time + fxr.test_dt * static_cast<float>(fxr.frame + 1u), !opt.exact565 && opt.three_d);
+        hero_begin(ram,f,prev!=nullptr);
         fx_begin_frame(ram, f, v);
         gather_summon_targets(f, v, effects);
         ssp_scan(ram, f, v, fc);                                // living slime spawners (scene_slime_spawner.inl)
-        const bool has_hits = (effects & kDamageReactions) &&
+        const bool has_hits = (effects & kDamageReactions) && spfx.flash && !spfx.reduced_motion &&
             std::any_of(f.gore.hits.begin(), f.gore.hits.end(), [&](const SceneHit& hit) {
                 return hit.node && st.game_time >= hit.born && st.game_time - hit.born < kHitFlashLife;
             });
@@ -1858,12 +2320,6 @@ struct SceneRenderer::Impl {
         if (weathering_level && !opt.exact565) {      // surface weathering (scene_weathering.h): realm amounts; the layer needs world "up"
             weathering_state.begin_frame(ram.u32(0x8021CBE8u));
             weathering::fill_frame(fc.weather, weathering_level, weathering::realm_override(sky_realm_of(ram, f)), static_cast<int>(ram.u32(0x8021CBE8u) & 255u));
-            if (cur_weather.wetness_boost > 0.0f) {
-                fc.weather[0][1] = std::min(1.0f, fc.weather[0][1] + cur_weather.wetness_boost);
-                fc.weather[0][2] = std::min(1.0f, fc.weather[0][2] + cur_weather.wetness_boost * 0.72f);
-            }
-            if (cur_weather.snow_drift > 0.0f)
-                fc.weather[1][1] = std::min(1.0f, fc.weather[1][1] + cur_weather.snow_drift * 0.25f);
             float rows[3][4];
             rows_from(v.cam_matrix, rows);
             std::copy_n(rows[0], 4, fc.world_x); std::copy_n(rows[1], 4, fc.world_y); std::copy_n(rows[2], 4, fc.world_z);
@@ -1884,6 +2340,7 @@ struct SceneRenderer::Impl {
                 gdl::rt::Params lights;
                 lights.level = 2;      // budget 8 = relight::kForwardLights
                 gather_dynamic_lights(ram, f, v, lights);
+                gore_fx_lights(f, v, lights, relight::kForwardLights);   // destruction lights (gore_fx_lights.h)
                 relight_.fill_lights(fc.relight_lp, fc.relight_lc, fc.relight2, lights, relight_values.level_emit);   // [art-light] level emitter factor
             }
         }
@@ -1952,8 +2409,10 @@ struct SceneRenderer::Impl {
             const float kx = opt.width / game_w, ky = opt.height / 384.0f;
             const float wx0 = std::max(0.0f, v.clip_xmin), wx1 = std::min(512.0f, v.clip_xmax) + 2.0f * wide_dx;
             const float wy0 = win_y0(v), wy1 = std::min(384.0f, v.clip_ymax);
-            info->window[0] = static_cast<uint32_t>(std::floor(wx0 * kx + 0.5f)); info->window[2] = static_cast<uint32_t>(std::floor(wx1 * kx + 0.5f));
-            info->window[1] = static_cast<uint32_t>(std::floor((384.0f - wy1) * ky + 0.5f)); info->window[3] = static_cast<uint32_t>(std::floor((384.0f - wy0) * ky + 0.5f));
+            // a guest clip window outside the screen (or not finite) must not reach the float -> unsigned cast (undefined)
+            const auto win_px = [](float a, uint32_t limit) { return a >= 0.0f ? static_cast<uint32_t>(std::min(a, static_cast<float>(limit))) : 0u; };
+            info->window[0] = win_px(std::floor(wx0 * kx + 0.5f), opt.width); info->window[2] = win_px(std::floor(wx1 * kx + 0.5f), opt.width);
+            info->window[1] = win_px(std::floor((384.0f - wy1) * ky + 0.5f), opt.height); info->window[3] = win_px(std::floor((384.0f - wy0) * ky + 0.5f), opt.height);
             auto fill = [&](const ViewState& q, float view[12], float proj[16], float pos[3]) {
                 float rows[3][4];
                 rows_from(q.view_matrix, rows);
@@ -1974,17 +2433,19 @@ struct SceneRenderer::Impl {
         std::memcpy(fx->cb_frame_p, &fc, sizeof fc);
 
         // ---- pass setup
-        prof_mark("frame_begin");
+        prof_mark("frame_begin"); pass_cpu("frame_begin");
         ID3D12DescriptorHeap* heaps[] = {srv_heap.get()};
         cmd->SetDescriptorHeaps(1, heaps);
         ripple_srv_active = kSrvWhite;
         if (ripples && wx_play) {
             RippleFrame rf{};
             const uint32_t lvl_id = ram.u32(0x8021CBE8u);
-            const float dt = prev ? std::clamp(st.game_time - prev->state.game_time, 0.0f, 0.05f) : (1.0f / 60.0f);
+            const float dt = std::clamp(st.game_time-ripple_last_time,0.0f,0.05f);
             rf.reset = (lvl_id != ripple_last_level) || (ripple_last_time >= 0.0f && (st.game_time < ripple_last_time - 0.5f || st.game_time - ripple_last_time > 1.5f));
             ripple_last_level = lvl_id; ripple_last_time = st.game_time;
-            rf.dt = dt; rf.time = st.game_time; rf.rain_rate = cur_weather.rain_ripples;
+            // Rain rings are evaluated at the exposed surface. The 2D wake
+            // grid cannot distinguish an open deck from the floor beneath it.
+            rf.dt = dt; rf.time = st.game_time;
             // Focus on live players' centroid (or camera target)
             float fx_sum = 0.0f, fz_sum = 0.0f; unsigned fn = 0;
             auto add_stamp = [&](float x, float z, float rad, float wave, float trail, float wake) {
@@ -1992,24 +2453,13 @@ struct SceneRenderer::Impl {
                 rf.stamps[rf.stamp_count++] = RippleStamp{x, z, rad, wave, trail, wake, 0.0f, 0.0f};
             };
             for (unsigned p = 0; p < 4; ++p) {
-                const uint32_t pl = 0x8021E3F0u + p * 0x964u;
-                if (!ram.ok(pl, 0xCCu) || ram.u32(pl + 0xC8u) != 1) continue;
-                const float px = ram.f32(pl + 0x34u), pz = ram.f32(pl + 0x3Cu);
-                if (!std::isfinite(px) || !std::isfinite(pz)) continue;
-                fx_sum += px; fz_sum += pz; ++fn;
-                add_stamp(px, pz, 1.35f, 0.85f, 0.95f, 0.72f);
-                // On cold/first frame, seed 3 trailing boot steps behind hero's facing so snow/sand/mud tracks & wakes read naturally right away
-                if (rf.reset) {
-                    const float ang = ram.f32(pl + 0x44u);
-                    const float bx = -std::sin(ang), bz = -std::cos(ang);
-                    if (std::isfinite(bx) && std::isfinite(bz)) {
-                        for (int s = 1; s <= 3; ++s) {
-                            const float side = (s & 1) ? 0.28f : -0.28f;
-                            add_stamp(px + bx * (s * 1.15f) - bz * side, pz + bz * (s * 1.15f) + bx * side,
-                                      0.85f, 0.40f / s, 0.85f - 0.14f * s, 0.35f / s);
-                        }
-                    }
+                const auto& h=f.heroes[p];
+                const float px=h.feet[0],pz=h.feet[2];
+                if(!f.heroes_valid || !h.present || h.state!=1 || h.transport_fade || !std::isfinite(px+pz)){
+                    foot_trail[p].valid=false;continue;
                 }
+                fx_sum += px; fz_sum += pz; ++fn;
+                foot_trail[p].advance(px,pz,rf.reset,add_stamp);
             }
             if (fn > 0) { rf.focus_x = fx_sum / fn; rf.focus_z = fz_sum / fn; }
             else { rf.focus_x = f.camera.target[0]; rf.focus_z = f.camera.target[2]; }
@@ -2031,7 +2481,7 @@ struct SceneRenderer::Impl {
                 if (st.game_time - b.born >= 0.0f && st.game_time - b.born < 0.25f)
                     add_stamp(b.origin[0], b.origin[2], 2.2f, 1.1f, 0.9f, 0.95f);
             }
-            ripples->execute(cmd.get(), ctx_index, rf);
+            if(rf.reset || dt>0.f)ripples->execute(cmd.get(), ctx_index, rf);
             ripples->fill_frame(fc.ripple_grid, true);
             ripple_srv_active = ripples->current_srv();
             std::memcpy(fx->cb_frame_p, &fc, sizeof fc);
@@ -2040,7 +2490,6 @@ struct SceneRenderer::Impl {
         cmd->SetGraphicsRootConstantBufferView(1, fx->cb_frame->GetGPUVirtualAddress());
         set_graphics_root_descriptor_table(4, kSrvDst);
         cmd->EndQuery(query_heap.get(), D3D12_QUERY_TYPE_TIMESTAMP, 0);
-        pass_n[ctx_index] = 0;
         const D3D12_CPU_DESCRIPTOR_HANDLE targets[5] = {rtv(0), rtv(1), rtv(6), rtv(7), rtv(8)};
         const D3D12_CPU_DESCRIPTOR_HANDLE dsv = dsv_heap->GetCPUDescriptorHandleForHeapStart();
         cmd->OMSetRenderTargets(n_targets, targets, FALSE, &dsv);
@@ -2062,12 +2511,14 @@ struct SceneRenderer::Impl {
         cmd->ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, 0.0f, 0, 0, nullptr);
         D3D12_VIEWPORT vp{0, 0, static_cast<float>(opt.width), static_cast<float>(opt.height), 0, 1};
         cmd->RSSetViewports(1, &vp);
-        cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        soft_depth_ro = false;
+        set_primitive_topology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         D3D12_INDEX_BUFFER_VIEW ibv{ib_static->GetGPUVirtualAddress(), static_cast<UINT>(kStaticIb), DXGI_FORMAT_R32_UINT};
         cmd->IASetIndexBuffer(&ibv);
+        bind_still_vertices();
         if (sky) {
             // split screen: the cloud history covers the whole target, so a pane does not reuse another camera's
-            if ((pane_slot != 0 || sky_pane_slot != 0) && pane_slot != sky_pane_slot) sky->reset_history();
+            if ((pane_slot != 0 || sky_pane_slot != 0) && pane_slot != sky_pane_slot) sky->reset_pane_history();
             sky_pane_slot = pane_slot;
             sky_prepare(ram, f, prev, v, jx, jy); sky_background(v, vp, targets, dsv);
         }   // sky option: where the level draws nothing
@@ -2093,13 +2544,18 @@ struct SceneRenderer::Impl {
                 spfx.core->set_adaptive(opt.adaptive_quality ? std::clamp((1.0f - adaptive_scale_) / (1.0f - lowest), 0.0f, 1.0f) : 0.0f);
             }
             spfx_scan(ram, f, v, jx, jy);                       // special_fx: emitters of this frame (spfx_core.inl)
-            if (!opt.exact565) scan_broken_wood_barrels(ram, st.game_time);
+            if (!opt.exact565 && broken_wood_barrels_serial != f.serial) {
+                broken_wood_barrels_serial = f.serial;
+                scan_broken_wood_barrels(ram, st.game_time);
+            }
             if (props_on) {
                 props.scan_items(ram, st.game_time);
                 props_time = st.game_time;
                 for (const SceneObject& o : f.objects)              // icon meshes: bounds and carrier per item (scene_props.h)
-                    if (props.has_item(o)) if (const Mesh* g = geo.get(ram, o)) props.gather(o, *g);
-                if (PropLibrary::log_level() >= 2) for (const SceneObject& o : f.objects) if (const Mesh* g = geo.get(ram, o)) props.note(o, *g);
+                    if (props.has_item(o)) if (const Mesh* g = object_mesh(ram, o)) props.gather(o, *g);
+                if (water_on && f.water_world) for (const auto& o : *f.water_world)
+                    if (!mirror_visible.count(o.node) && props.has_item(o)) if (const Mesh* g = geo.get(ram, o)) props.gather(o, *g);
+                if (PropLibrary::log_level() >= 2) for (const SceneObject& o : f.objects) if (const Mesh* g = object_mesh(ram, o)) props.note(o, *g);
                 props.finish();
             }
             const std::vector<uint16_t>* order = &f.draw_order;
@@ -2110,7 +2566,7 @@ struct SceneRenderer::Impl {
                 // cards) carry node transparency 0 and no blend flag, yet are blended effect art: drawn before the composite they
                 // owned the G-buffer and were relit (and given material relief) as a solid brown surface. They go after it.
                 auto mask_card = [&](const SceneObject& o) {
-                    const Mesh* g = geo.get(ram, o);
+                    const Mesh* g = object_mesh(ram, o);
                     if (!g) return false;
                     if (g->tris.empty()) return false;
                     const uint64_t sig = (static_cast<uint64_t>(g->tris.size()) << 32) ^ (static_cast<uint64_t>(g->tris.front().tex) * 0x9E3779B1u) ^ g->tris.back().tex;
@@ -2128,7 +2584,7 @@ struct SceneRenderer::Impl {
                 // a lantern whose solid frame and body dominate keeps its ray-traced lighting, and its glow card is then drawn before the
                 // composite as an alpha-tested G-buffer overlay (F_GLOW_CARD, PSRT). The classification is cached per mesh.
                 auto glow_obj = [&](const SceneObject& o) {
-                    const Mesh* g = geo.get(ram, o);
+                    const Mesh* g = object_mesh(ram, o);
                     if (!g || g->tris.empty()) return false;
                     const uint64_t sig = (static_cast<uint64_t>(g->tris.size()) << 32) ^ (static_cast<uint64_t>(g->tris.front().tex) * 0x9E3779B1u) ^ g->tris.back().tex;
                     const auto hit = glow_obj_cache.find(g);
@@ -2153,7 +2609,7 @@ struct SceneRenderer::Impl {
                 // reaches the depth the aerial pass reads) keep their place.
                 auto soft_obj = [&](const SceneObject& o) {
                     if ((o.flags & 0x80u) || ((o.flags & 0x10000u) && (o.lod_flags & 1u))) return false;   // no depth write (object_state)
-                    const Mesh* g = geo.get(ram, o);
+                    const Mesh* g = object_mesh(ram, o);
                     if (!g || g->tris.empty()) return false;
                     const uint64_t sig = (static_cast<uint64_t>(g->tris.size()) << 32) ^ (static_cast<uint64_t>(g->tris.front().tex) * 0x9E3779B1u) ^ g->tris.back().tex;
                     const auto hit = soft_obj_cache.find(g);
@@ -2195,7 +2651,9 @@ struct SceneRenderer::Impl {
             // alpha-sorted draws (its item's flame / glow cards among them, which then blend over it as they did over the
             // flat bottle). Nothing else changes place; a kept draw (kPropKeep) stays where it was.
             size_t prop_split = f.draw_order.size();
+            bool prop_reordered = false;      // not "prop_split == draw_order.size()": that also holds when every deferred object is a carrier
             if (!rt_frame && props_on && props.any_carrier()) {
+                prop_reordered = true;
                 rt_order.clear(); rt_rest.clear();
                 for (uint16_t oi : f.draw_order) {
                     const SceneObject& o = f.objects[oi];
@@ -2219,7 +2677,7 @@ struct SceneRenderer::Impl {
                              [](const auto& a, const auto& b) { return a.first > b.first; });
             auto next_sprite = sprites.begin();
             auto draw_sprites = [&](float minimum_key) {
-                if (!water_pending.empty() && next_sprite != sprites.end() && next_sprite->first >= minimum_key) flush_water(targets, dsv, fog_on);
+                if (!water_pending.empty() && next_sprite != sprites.end() && next_sprite->first >= minimum_key) flush_water(mirror_view, targets, dsv, fog_on);
                 while (next_sprite != sprites.end() && next_sprite->first >= minimum_key) {
                     const SpriteNode& sprite = *next_sprite++->second;
                     const BlitRecord& b = sprite.blit;
@@ -2297,33 +2755,33 @@ struct SceneRenderer::Impl {
                 if (opt.exact565 || st.game_state != 0x400fu) return;
                 const bool motion_was = no_motion;
                 no_motion = true;
-                draw_gore(f, v, pv, xs, ys, cx, cy, pxs, pys, pcx, pcy, fog_on, out);
+                draw_gore(ram, f, v, pv, xs, ys, cx, cy, pxs, pys, pcx, pcy, fog_on, out);
                 no_motion = motion_was;
             };
             const bool hub_hide_on = opt.three_d && !opt.exact565 && realm_hub::hub_state(f.state.game_state) &&
                                      (realm_hub::env_gate() > 0 || (realm_hub::env_gate() < 0 && (opt.enhancements & kRealmAtmosphere)));
             hub_built_ = hub_sky_early_ = hub_ring_seen_ = false;
             hub_key_fx_.clear();
-            actor_nodes_sorted.clear();
-            for (uint32_t an : f.gore.actor_nodes) if (an) actor_nodes_sorted.push_back(an);
-            std::sort(actor_nodes_sorted.begin(), actor_nodes_sorted.end());
-            actor_nodes_sorted.erase(std::unique(actor_nodes_sorted.begin(), actor_nodes_sorted.end()), actor_nodes_sorted.end());
+            // Seed actor roots in the same reusable table as their descendants. An ancestor
+            // lookup now covers both cases without allocating a map node per draw.
             actor_lineage_cache.clear();
+            if (opt.gore_level)
+                for (uint32_t an : f.gore.actor_nodes) if (an) actor_lineage_cache.emplace(an, 2u);
             for (size_t k = 0; k < order->size(); ++k) {
                 const uint16_t oi = (*order)[k];
                 const bool rt_only = oi >= f.objects.size();      // a world object of the ray-traced scene: records only, never drawn
                 const SceneObject& o_src = rt_only ? rt_extra_objs[oi - f.objects.size()] : f.objects[oi];
-                if (rt_frame && !rt_applied && k == rt_split) { prof_mark("before_rt"); rt_apply(ram, f, prev, vp, v, targets, dsv, jx, jy); prof_mark("rt_apply"); }
-                if (!fx_decals_done && (rt_frame ? k >= rt_split : o_src.deferred)) { fx_decals_done = true; flush_water(targets, dsv, fog_on); flush_water(targets, dsv, fog_on, false, true); fx_decals(f, v, jx, jy, targets, dsv); spfx_stage(gdl::spfx::kStageAfterOpaque, targets, dsv); }
-                if (sky && !sky_done && (rt_frame ? (rt_applied && k >= rt_split) : o_src.deferred)) sky_aerial_apply(v, vp, targets, dsv);
-                if (fx_decals_done && !gore_done && (!sky || sky_done)) gore_pass();
-                if (o_src.deferred && !rt_only && (rt_frame ? k >= rt_split : k >= prop_split || prop_split == f.draw_order.size())) draw_sprites(o_src.sort_key);
+                if (rt_frame && !rt_applied && k == rt_split) { exit_soft_depth_ro(); set_primitive_topology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST); prof_mark("before_rt"); rt_apply(ram, f, prev, vp, v, targets, dsv, jx, jy); prof_mark("rt_apply"); }
+                if (!fx_decals_done && (rt_frame ? k >= rt_split : o_src.deferred)) { fx_decals_done = true; exit_soft_depth_ro(); set_primitive_topology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST); if (pass_on && !rt_frame) gpu_mark("rt_begin"); flush_water(mirror_view, targets, dsv, fog_on); flush_water(mirror_view, targets, dsv, fog_on, false, true); fx_decals(f, v, jx, jy, targets, dsv); spfx_stage(gdl::spfx::kStageAfterOpaque, targets, dsv); if (pass_on) gpu_mark("decals"); }
+                if (sky && !sky_done && (rt_frame ? (rt_applied && k >= rt_split) : o_src.deferred)) { exit_soft_depth_ro(); set_primitive_topology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST); sky_aerial_apply(v, vp, targets, dsv); if (pass_on) gpu_mark("sky_aerial"); }
+                if (fx_decals_done && !gore_done && (!sky || sky_done)) { exit_soft_depth_ro(); set_primitive_topology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST); gore_pass(); }
+                if (o_src.deferred && !rt_only && (rt_frame ? k >= rt_split : k >= prop_split || !prop_reordered)) { set_primitive_topology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST); draw_sprites(o_src.sort_key); }
                 if (!rt_only) ++stats.objects;
                 if (!rt_only && hub_hide_on && realm_hub::hub_hidden_object(o_src.obj_id)) continue;   // GDL_HUB_HIDE diagnostic (the hub's rune wheel draws by default)
-                if (!rt_only && o_src.deferred) if (const Mesh* gs = geo.get(ram, o_src); gs && sky_skips_object(o_src, *gs)) continue;   // the Sky Dominion's arcade cloud bowl seen from a raised camera (scene_sky.inl, GDL_SCENE_SKY_BOWL)
+                if (!rt_only && o_src.deferred) if (const Mesh* gs = object_mesh(ram, o_src); gs && sky_skips_object(o_src, *gs)) continue;   // the Sky Dominion's arcade cloud bowl seen from a raised camera (scene_sky.inl, GDL_SCENE_SKY_BOWL)
                 const uint64_t misses0 = geo.misses;
                 const auto g0 = misses0 ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point();
-                const Mesh* g = geo.get(ram, o_src);
+                const Mesh* g = object_mesh(ram, o_src);
                 if (g && o_src.limb_piece) { g = limb_mesh(*g, o_src.lodrec, o_src.limb_piece, o_src.limb_mat); if (!g) continue; }
                 if (g && !rt_only && pfx_hides(o_src, *g)) continue;   // an effect pickup's arcade effect: drawn by pfx_draw instead
                 // 3D pickup model in place of the item's card (scene_props.h)
@@ -2422,6 +2880,7 @@ struct SceneRenderer::Impl {
                 const auto prof_m0 = prof_new_mesh ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
                 const GpuMesh& gm = gpu_mesh(ram, *g);
                 if (prof_new_mesh) { prof_mesh_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - prof_m0).count(); ++prof_meshes; }
+                if (gm.batches.empty()) continue;
                 // keyframe morph: the creature's body blended towards the neighbouring key of its flipbook (scene_interp.h)
                 const int32_t draw_vbase = rt_only || prop || ooze || prop_fx > 0.0f || o_src.limb_piece ? static_cast<int32_t>(gm.vbase)
                                                                                                           : morph_vertices(ram, o_src, gm);
@@ -2454,7 +2913,9 @@ struct SceneRenderer::Impl {
                     const bool ring = ds.zwrite && g->lightmaps.empty() && (backdrop || backdrop_ring(*g, o.model_view, nullptr, nullptr, &gm));
                     if (ring) hub_ring_seen_ = true;
                     else if (hub_ring_seen_) {
+                        set_primitive_topology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
                         realm_hub_pass(ram, f, v, pv, xs, ys, cx, cy, pxs, pys, pcx, pcy, targets, dsv, 1u << realm_hub::kSkyAlpha);
+                        exit_soft_depth_ro();
                         hub_sky_early_ = true;
                     }
                 }
@@ -2500,6 +2961,14 @@ struct SceneRenderer::Impl {
                         node = depth == 0 ? o.parent : ram.u32(node + 0x18u);
                     }
                 }
+                // Reuse the hit shader on the held model so the fracture reads even
+                // when individual cracks are below pixel size at the gameplay camera.
+                if (o.fracture_glow && o.fracture_element <= 4 && !rt_only && opt.gore_level >= 3 &&
+                    !opt.exact565 && spfx.flash && !spfx.reduced_motion) {
+                    static constexpr uint32_t tint[] = {0, 0x0942FF, 0xFF8C66, 0xFFD940, 0x14FF7A};
+                    impact_rgb = tint[o.fracture_element];
+                    impact_strength = o.fracture_glow;
+                }
                 std::array<SurfaceStain, 8> stains{};
                 // Surface stains go on the level and its props only (2026-12-05). On characters the bead pattern of every
                 // nearby kill stacked up: heroes ended up mottled all over and a crowd of enemies (and their dismembered
@@ -2507,20 +2976,16 @@ struct SceneRenderer::Impl {
                 // Characters show blood through the hit spray, drops and pools instead.
                 if (opt.gore_level && ds.zwrite && !rt_only && !o.limb_piece && o.node < 0xC0000000u) {
                     bool body = false;
-                    if (!actor_nodes_sorted.empty()) {
+                    if (!actor_lineage_cache.empty()) {
                         uint32_t visited[24];
                         unsigned nvis = 0;
                         uint32_t node = o.node;
                         for (unsigned depth = 0; node && depth < 24; ++depth) {
-                            if (const auto cit = actor_lineage_cache.find(node); cit != actor_lineage_cache.end()) {
-                                body = cit->second == 2u;
+                            if (const uint16_t tag = actor_lineage_cache.find(node); tag != gdl::spfx::SpfxFrameMap::kNone) {
+                                body = tag == 2u;
                                 break;
                             }
                             visited[nvis++] = node;
-                            if (std::binary_search(actor_nodes_sorted.begin(), actor_nodes_sorted.end(), node)) {
-                                body = true;
-                                break;
-                            }
                             if (!ram.ok(node, 0x1Cu)) break;
                             node = depth == 0 ? o.parent : ram.u32(node + 0x18u);
                         }
@@ -2528,6 +2993,7 @@ struct SceneRenderer::Impl {
                         for (unsigned vi = 0; vi < nvis; ++vi) actor_lineage_cache.emplace(visited[vi], tag);
                     }
                     if (!body) stains = gore_stains.sample(o, f.gore, st.game_time, false);
+                    else if (const GoreFx* afx = gore_fx_peek(f, v)) stains = gore_stains.sample_actor(o, *afx, st.game_time);   // GoreFxActorStain
                 }
                 DrawCB object_cb{};
                 for (unsigned s = 0; s < stains.size(); ++s) {
@@ -2550,7 +3016,11 @@ struct SceneRenderer::Impl {
                 rows_from(o.model_view, object_cb.mv);
                 rows_from(*pm, object_cb.pmv);
                 object_cb.tint[0] = object_cb.tint[1] = object_cb.tint[2] = 1.0f; object_cb.tint[3] = static_cast<float>(o.bright);
+                bool hero_proxy = false;
+                if (!rt_only) if (auto* actor = hero_instance(o))
+                    hero_proxy = hero_draw(*actor, v, pv, object_cb, ds, fog_on);
                 const bool death_flash = is_enemy_death_flash(ram, o);
+                bool recorded_for_mirror = false;
                 const Mat34 fluid_world = water_level ? mat_concat(v.cam_matrix, o.model_view) : Mat34{};
                 for (const Batch& b : gm.batches) {
                     float ac[3] = {o.model_view[9], o.model_view[10], o.model_view[11]};      // audit: view position of the batch centre
@@ -2563,95 +3033,12 @@ struct SceneRenderer::Impl {
                         if (audit_on()) audit("B %08X %zu %d %s wood_barrel_puff_suppressed\n", o.node, static_cast<size_t>(&b - gm.batches.data()), g->mesh_type, audit_tex_name(ram, b.tex));
                         continue;
                     }
-                    // node texture override (+0x28 / +0x2C): replaces the texture whose index equals the
-                    // selector, or every texture when the selector is below -1
-                    uint32_t tid = b.tex;
-                    if (o.tex_override && tid != kNoTexture && (o.tex_sel < -1 || (o.tex_sel >= 0 && (tid & 0xFFFF) == static_cast<uint16_t>(o.tex_sel))))
-                        tid = o.tex_override;
-                    Tex frame_hold, authored_hold;
-                    const Tex* t0 = tid != kNoTexture ? &texture_ref(ram, tid, frame_hold) : nullptr;
-                    bool preserve_outline = false;
-                    if (tid != b.tex) {
-                        const Tex& authored = texture_ref(ram, b.tex, authored_hold);
-                        if (death_flash && authored.valid && authored.cutout) {
-                            // The weapon/attachment silhouette lives in this texture's alpha.
-                            tid = b.tex;
-                            t0 = &authored;
-                            preserve_outline = true;
-                        } else if (!death_flash && authored.valid && authored.cutout && !(t0 && t0->valid && t0->cutout)) {
-                            // Hit flash (FlashApplyToNode, every texture of the body and its attachments): a solid flash
-                            // texture over a card whose shape is its alpha (spark/glow cards, cut-out attachments) drew
-                            // the whole quad as a pale square at every arrow hit. Such a card keeps its own texture; the
-                            // body still flashes, and the impact tint (rtpad) still reaches the card.
-                            tid = b.tex;
-                            t0 = &authored;
-                        }
-                    }
-                    const TexNameTraits tt = tex_traits(ram, tid);   // single O(1) flat lookup for all texture-name traits of tid
-                    const std::pair<TextureFinish, bool> fin_tid = tt.finish_pair();
-                    const bool authored_lightmap = b.lightmap >= 0 && static_cast<size_t>(b.lightmap) < g->lightmaps.size();
-                    const Tex* t1 = nullptr;
-                    if (opt.lightmaps && authored_lightmap) {
-                        if (b.lm_ptr) t1 = b.lm_ptr;
-                        else {
-                            const Tex& lm_tex = lightmap(ram, g->lightmaps[b.lightmap]);
-                            if (lm_tex.valid) b.lm_ptr = &lm_tex;
-                            t1 = &lm_tex;
-                        }
-                    }
                     DrawCB cb = object_cb;
-                    if (t0 && t0->valid) {
-                        const float big = static_cast<float>(std::max(t0->w, t0->h));
-                        cb.uvs[0] = big / (256.0f * t0->w); cb.uvs[1] = big / (256.0f * t0->h);
-                    }
-                    if (t1 && t1->valid) {
-                        const float big = static_cast<float>(std::max(t1->w, t1->h));
-                        cb.uvs[2] = big / (256.0f * t1->w); cb.uvs[3] = big / (256.0f * t1->h);
-                    }
-                    // Two-texture items (MBMeshTexChange2 0x800B9EE0 / ...Indexed 0x800BA04C, combine_words): TMU0 textureMode
-                    //   modes 9/10  0x85841009  colour TMU0, alpha = TMU0 alpha x TMU1 alpha (smoke, fire, cloud and rainbow cards)
-                    //   0/1/3/4     0x8C272009  colour = TMU0 + (TMU1 - TMU0) x detail (tDetail: max = parameter), alpha TMU0 (chrome)
-                    //   2/5         0xA426E009  colour = TMU1 + (TMU0 - TMU1) x TMU0 alpha, alpha 1
-                    //   6/7         0x80000009  TMU1 passed through (TMU1 0xA4241009: alpha 1)
-                    // TMU1 reads the raw coordinates, or (type E, tex2_env) the environment coordinates of the normal. Without this
-                    // the cards drew as hard-edged rectangles and chrome as its base texture. The second texture only reaches the
-                    // draw (submit); the light-map logic, lighting class and ray-tracing records keep seeing t1 as it was.
-                    Tex mask_hold;
-                    const Tex* mask_t1 = nullptr;
-                    if (b.tex2 != kNoTexture && !(t1 && t1->valid) && t0 && t0->valid) {
-                        const Tex& mask_texture = texture_ref(ram, b.tex2, mask_hold);
-                        if (mask_texture.valid) {
-                            mask_t1 = &mask_texture;
-                            const float big = static_cast<float>(std::max(mask_texture.w, mask_texture.h));
-                            cb.uvs[2] = big / (256.0f * mask_texture.w); cb.uvs[3] = big / (256.0f * mask_texture.h);
-                            const uint8_t m2 = b.tex2_mode;
-                            const uint32_t kind = (m2 == 9 || m2 == 10) ? 0u : (m2 == 2 || m2 == 5) ? 2u : (m2 == 6 || m2 == 7) ? 3u : 1u;
-                            cb.flags |= F_ALPHA_MASK1 | (kind << F_COMB_SHIFT) | (static_cast<uint32_t>(b.tex2_param >> 1) << F_COMB_PARAM_SHIFT) |
-                                        (b.tex2_env ? F_ENV1 : 0u);
-                        }
-                    }
-                    if (preserve_outline) cb.flags |= F_DEATH_CUTOUT;
-                    // Single-texture environment mapping (o.tex_sel == -3: CHROMESILVER / CHROMEGOLD invulnerability, silver/gold keys):
-                    // C path calls MBXformVertsLitEnv (core_draw_obj.c:119); mesh path remaps types 2/3 -> 0xF and 0xA -> 0xE (mb_draw_obj.c:201).
-                    const bool env_tex0 = o.tex_sel == -3 && o.tex_override && tid == o.tex_override && t0 && t0->valid &&
-                                          !(cb.flags & F_ALPHA_MASK1) &&
-                                          ((g->path == kPathC && (o.lod_flags & 2u) && !(o.lod_flags & 0x14u)) ||
-                                           (g->path == kPathMesh && (g->mesh_type == 2 || g->mesh_type == 3 || g->mesh_type == 0xA || g->mesh_type == 0xE || g->mesh_type == 0xF)));
-                    if (env_tex0) cb.flags |= F_ENV1;
-                    cb.shademode = (g->path == kPathMesh && o.tex_sel == -3 && (g->mesh_type == 2 || g->mesh_type == 3)) ? 0u : gm.shade;
-                    cb.uvx[0] = cb.uvx[1] = 1.0f;
-                    if (opt.uv_anim && (o.flags & 0x10000000)) {
-                        // node UV animation (MBDrawMeshObject 0x800B55C4): entry = scale u, offset u, scale v, offset v
-                        cb.uvx[0] = o.uv_anim[0]; cb.uvx[2] = o.uv_anim[1]; cb.uvx[1] = o.uv_anim[2]; cb.uvx[3] = o.uv_anim[3];
-                    } else if (opt.uv_anim && g->path == kPathMesh && t0 && t0->valid && t0->uv_slot >= 0) {
-                        // texture scroll (MBWriteTextureState 0x800B97A8): offsets in fractions of 256 Glide units,
-                        // reduced on the short side of non-square textures
-                        const float* e = st.tex_uv_anim[t0->uv_slot];
-                        float ou = e[1] * 256.0f, ov = e[3] * 256.0f;
-                        static const float red[8] = {1, 1, 0.5f, 0.5f, 0.25f, 0.25f, 0.125f, 0.125f};
-                        if (t0->aspect >= 2) { if (t0->aspect & 1) ov *= red[t0->aspect]; else ou *= red[t0->aspect]; }
-                        cb.uvx[0] = e[0]; cb.uvx[1] = e[2]; cb.uvx[2] = ou; cb.uvx[3] = ov;
-                    }
+                    BatchTextures textures;
+                    batch_textures(ram, st, o, g, gm, b, death_flash, cb, textures);
+                    auto& [frame_hold, mask_hold, authored_hold, t0, t1, mask_t1, tid, authored_lightmap] = textures;
+                    const TexNameTraits tt = tex_traits(ram, tid);
+                    const auto fin_tid = tt.finish_pair();
                     // depth bias (node +0xC): grDepthBiasLevel(bias * 32 / z) with z of the node origin
                     if (opt.depth_bias && o.bias) cb.zbias = o.bias * 32.0f / std::max(o.model_view[11], fc.screen[2]);
                     cb.rtclass = backdrop ? 0u : (t1 && t1->valid) ? 1u : ((gm.shade == 1 || gm.shade == 3) ? 2u : 3u);
@@ -2719,6 +3106,12 @@ struct SceneRenderer::Impl {
                         glow_card = true;
                         if (beacon_card) { cb.uvs[0] = 2.0f / 256.0f; cb.uvs[1] = 1.0f / 256.0f; }
                     }
+                    // Spectral wound caps (ghost / wraith / spirit dismemberment, limb_anatomy.h): the cut face is the creature's
+                    // own glow, so it is self-lit like a glow card instead of shaded as a lit wall (dark caps in a dark room).
+                    if (!opt.exact565 && tid == kLimbCapSpectralTex && material.cls != MaterialClass::kEmissiveEffect) {
+                        material = material_profile_for(SurfaceMaterial{MaterialClass::kEmissiveEffect}, opt.material_model != 0);
+                        material.emission = 1.4f;
+                    }
                     if (water_level && !ds.zwrite && t0 && t0->valid && (fluid_hash::is_water(t0->content_hash) || tt.water()) &&
                         material.cls != MaterialClass::kWater && material.cls != MaterialClass::kEmissiveEffect && material.cls != MaterialClass::kSmoke)
                         material = material_profile_for(SurfaceMaterial{MaterialClass::kWater}, opt.material_model != 0);   // known water texture the colour rule missed (green swamp)
@@ -2777,26 +3170,57 @@ struct SceneRenderer::Impl {
                             depth = relief_level > 1 ? 0.022f : 0.016f;       // derived height: the stone textures only
                         }
                         if (depth > 0.0f) {
-                            cb.relief[0] = relief_level > 1 ? 1.0f : 0.85f;
-                            cb.relief[1] = depth;
-                            cb.relief[2] = relief_level > 1 ? 40.0f : 16.0f;   // deeper boosted rock relief (pack height_scale x1.7) needs finer layers
-                            uint32_t packed = (authored ? 1u : 0u) | ((relief_level > 1 ? 3u : 1u) << 2) | ((relief_level > 1 ? 10u : 4u) << 4);
                             // true displacement: close architecture with an authored height map (the world and its props), not
                             // characters (animated joints would crack): the draw becomes a patch list, and the parallax keeps
-                            // the finer half of the relief
-                            if (relief_level > 1 && authored && ds.zwrite && displaced_budget > 0) {
-                                const float z = o.model_view[2] * b.center[0] + o.model_view[5] * b.center[1] + o.model_view[8] * b.center[2] + o.model_view[11];
-                                const float max_z = opt.geometry_detail >= 3 ? 115.0f : 80.0f;
-                                if (z > 1.0f && z < max_z && b.triangles >= 2 && b.triangles <= 4000) {
+                            // the finer half of the relief. Decided before the POM cull below, because the hull shader
+                            // tessellates by view z and screen edge length, not by texel footprint.
+                            const float disp_z = o.model_view[2] * b.center[0] + o.model_view[5] * b.center[1] + o.model_view[8] * b.center[2] + o.model_view[11];
+                            const float disp_max_z = opt.geometry_detail >= 3 ? 115.0f : 80.0f;
+                            const bool want_disp = relief_level > 1 && authored && ds.zwrite && displaced_budget > 0 &&
+                                                   disp_z > 1.0f && disp_z < disp_max_z && b.triangles >= 2 && b.triangles <= 4000;
+                            // Conservative CPU distance cull for POM: parallax_uv() sets strength = 0 whenever
+                            // footprint >= 1.9 (parallax_uv in scene_shaders.h). Using a 2.1 safety margin and the batch's
+                            // nearest possible view-space Z and worst-case UV Jacobian Frobenius norm keeps the parallax
+                            // output identical while routing distant batches off the POM shader variant. Displaced batches
+                            // are never culled (want_disp): their relief comes from the domain shader at any footprint.
+                            bool pom_culled = false;
+                            if (!want_disp && b.pom_max_frob > 0.0f && draw_vb == 0) {
+                                const float zc = disp_z;
+                                const float mv_z_s = std::sqrt(o.model_view[2] * o.model_view[2] + o.model_view[5] * o.model_view[5] + o.model_view[8] * o.model_view[8]);
+                                const float z_min = zc - b.pom_radius * mv_z_s;
+                                if (z_min > 1.0f) {
+                                    const float c0s = o.model_view[0] * o.model_view[0] + o.model_view[1] * o.model_view[1] + o.model_view[2] * o.model_view[2];
+                                    const float c1s = o.model_view[3] * o.model_view[3] + o.model_view[4] * o.model_view[4] + o.model_view[5] * o.model_view[5];
+                                    const float c2s = o.model_view[6] * o.model_view[6] + o.model_view[7] * o.model_view[7] + o.model_view[8] * o.model_view[8];
+                                    const float mv_max_s = std::sqrt(std::max({c0s, c1s, c2s}));
+                                    const float focal_px = std::max(std::fabs(xs) * (static_cast<float>(opt.width) / game_w),
+                                                                    std::fabs(ys) * (static_cast<float>(opt.height) / 384.0f));
+                                    const float tex_scale_min = std::min(std::fabs(cb.uvs[0] * cb.uvx[0]) * static_cast<float>(t0->w),
+                                                                         std::fabs(cb.uvs[1] * cb.uvx[1]) * static_cast<float>(t0->h));
+                                    if (mv_max_s > 1e-6f && focal_px > 1e-3f && tex_scale_min > 0.0f) {
+                                        const float footprint_lb = tex_scale_min * (z_min / (focal_px * mv_max_s)) / b.pom_max_frob;
+                                        if (footprint_lb >= 2.1f) pom_culled = true;
+                                    }
+                                }
+                            }
+                            if (!pom_culled) {
+                                cb.relief[0] = relief_level > 1 ? 1.0f : 0.85f;
+                                cb.relief[1] = depth;
+                                // march layers (parallax_uv: 0.4x head-on to 1x grazing): deeper boosted rock relief (pack
+                                // height_scale x1.7) needs the fine 16..40 on high; low marches 7..16 with one refinement step,
+                                // the picture and cost it had before the 2026-12-17 shader change
+                                cb.relief[2] = relief_level > 1 ? 40.0f : 16.0f;
+                                uint32_t packed = (authored ? 1u : 0u) | ((relief_level > 1 ? 3u : 1u) << 2) | ((relief_level > 1 ? 10u : 4u) << 4);
+                                if (want_disp) {
                                     const uint32_t max_f = opt.geometry_detail >= 3 ? 14u : 10u;
                                     packed |= 256u | (max_f << 9) | (opt.geometry_detail >= 3 ? 8192u : 0u);
                                     cb.relief[1] = depth * (opt.geometry_detail >= 3 ? 0.58f : 0.55f);
                                     --displaced_budget;
                                     displace_this = true;
                                 }
+                                cb.relief[3] = static_cast<float>(packed);
+                                ++stats.relief_draws;
                             }
-                            cb.relief[3] = static_cast<float>(packed);
-                            ++stats.relief_draws;
                         }
                     }
                     const uint32_t fluid_k = water_level ? fluid_classify(t0, ds, tid, cb, map_rt_emission, tt.fx_kind == kFxLava, tt.water(), tt.goo(),
@@ -2849,13 +3273,14 @@ struct SceneRenderer::Impl {
                     const bool ocean_batch = fluid_k == 3u && water_on && ((cb.rtpad[2] >> 17) & 1u) != 0u;
                     const bool ocean_sorted = ocean_batch && o_src.deferred;
                     const bool water_batch = ocean_sorted || (water_on && !ds.zwrite && material.cls == MaterialClass::kWater && (pack_water || world_water));
-                    if (!water_batch && !water_pending.empty()) flush_water(targets, dsv, fog_on);
+                    if (!water_batch && !water_pending.empty()) flush_water(mirror_view, targets, dsv, fog_on);
                     if (water_batch) {
                         // collected: drawn into the water targets at the end of the run (flush_water)
                         WaterBatch w;
                         w.ds = ds; w.cb = cb;
                         w.cb.flags |= F_WATER;
                         fluid_flow(w.cb, t0, g, fluid_world, b.tex);
+                        w.plane_y = water_plane_y(fluid_world, b);
                         w.zw = ocean_sorted;
                         if (ocean_sorted) { ++stats.ocean_batches; }
                         w.cb.relief[0] = static_cast<float>(water_level);
@@ -2903,7 +3328,7 @@ struct SceneRenderer::Impl {
                                 (tid != kNoTexture && tsrc && tsrc->frame_id(ram, tid) != tid)) rt_animated = true;
                         }
                     }
-                    if (rt_only) continue;       // a world object of the ray-traced scene: records only
+                    if (rt_only || hero_proxy) continue;       // world geometry and hero shadow proxies: records only
                     const bool two_sided = !opt.exact565 && opaque_world_two_sided(
                         *g, ds, authored_lightmap, t0 && t0->valid && t0->opaque);
                     bool pn_this = false;
@@ -2917,7 +3342,7 @@ struct SceneRenderer::Impl {
                     tess_mode = (displace_this && hs_disp && ds_disp) ? 1u : (pn_this ? 2u : 0u);
                     // Soft light shaft: translucent, bright, not water or glass (those kept the arcade blend, 20.1): fades against the scene depth
                     const Tex* submit_t0 = t0;
-                    Tex soft_t0;
+                    std::optional<Tex> soft_t0;      // the soft draws' texture holds, built only for those draws (a Tex is ~250 bytes)
                     if (soft_debug && soft_on && !ds.zwrite && material.cls == MaterialClass::kTransparentSurface && t0 && t0->valid)
                         std::fprintf(stderr, "SOFTDBG node 0x%08X lod 0x%08X type %d shade %u blend %u/%u alpha %.2f avg %.2f %.2f %.2f tris %zu c0 %.2f %.2f %.2f %.2f flags %08X\n", o.flags, o.lod_flags, g->mesh_type, gm.shade,
                                      ds.blend_src, ds.blend_dst, ds.c0[3], t0->avg[0], t0->avg[1], t0->avg[2], gm.batches.size(), ds.c0[0], ds.c0[1], ds.c0[2], ds.c0[3], cb.flags);
@@ -2927,16 +3352,16 @@ struct SceneRenderer::Impl {
                         // mesh type 12 with node flag 0x80000: the light-shaft quads (temple: 0x00081880, pre-lit). Other translucent draws
                         // (blob shadows type 2, decals and sprites type 9, faded world pieces type 7, lava glow type 12 without the flag) keep the arcade blend.
                         if (soft_depth_dirty) resolve_soft_depth(targets, dsv);
-                        soft_t0 = t0->shallow_copy(); soft_t0.mat_srv = kSrvSoftBlock; submit_t0 = &soft_t0;
+                        soft_t0.emplace(t0->shallow_copy()); soft_t0->mat_srv = kSrvSoftBlock; submit_t0 = &*soft_t0;
                         cb.flags |= F_SOFT; cb.matmap[0] = 0.0f;
                         ++stats.soft_draws;
                     }
                     // special_fx L1: emissive lift and soft depth fade of a recognised additive effect draw (spfx_core.inl)
-                    Tex spfx_t0;
+                    std::optional<Tex> spfx_t0;
                     if (spfx.scanned && !rt_only && !(cb.flags & F_SOFT) && submit_t0 &&
                         spfx_batch(o_src.node, static_cast<uint32_t>(&b - gm.batches.data()), 0, ds, cb) && spfx.soft && cb.spfx[1] > 0.0f) {
                         if (soft_depth_dirty) resolve_soft_depth(targets, dsv);
-                        spfx_t0 = submit_t0->shallow_copy(); spfx_t0.mat_srv = kSrvSoftBlock; submit_t0 = &spfx_t0;
+                        spfx_t0.emplace(submit_t0->shallow_copy()); spfx_t0->mat_srv = kSrvSoftBlock; submit_t0 = &*spfx_t0;
                         cb.flags |= F_SOFT; cb.matmap[0] = 0.0f;
                     }
                     char_map_srv = char_srv;
@@ -2976,6 +3401,7 @@ struct SceneRenderer::Impl {
                         if (t1 && t1->valid) { w.t1 = t1->shallow_copy(); w.has_t1 = true; }
                         w.cull = !two_sided;
                         w.zw = true;
+                        w.plane_y = water_plane_y(fluid_world, b);
                         w.count = b.count; w.first = b.first; w.vbase = static_cast<int32_t>(gm.vbase);
                         if (!mesh_screen_rect(gm, &o.model_view[0], xs, ys, cx, cy, v.near_z > 0 ? v.near_z : 1.0f, w.rect)) std::fill(w.rect, w.rect + 4, 0);
                         ocean_pending.push_back(std::move(w));
@@ -3017,15 +3443,25 @@ struct SceneRenderer::Impl {
                               material_class_name(material.cls), o.flags, (ac[0] / std::max(ac[2], 1.0f) * xs + cx) / (game_w), (ac[1] / std::max(ac[2], 1.0f) * ys + cy) / 384.0f,
                               o.radius * xs / std::max(ac[2], 1.0f), ac[2], static_cast<int>(o.bright), static_cast<unsigned long long>(t0 ? t0->pack_key : 0));
                     if (!submitted) { tess_mode = 0; break; }
+                    if (water_on && card_ds.zwrite && !backdrop && !fluid_k && !(cb.flags & (F_SCREEN | F_PARTICLE | F_WATER | F_HOST_GLOW))) {
+                        if (!recorded_for_mirror) { mirror_submitted.insert(o.node); recorded_for_mirror = true; }
+                        remember_mirror_draw(b.count, b.first, draw_vbase, draw_vb, !two_sided);
+                        if (g->mesh_type == 7 && !draw_vb && !(cb.rtpad[0] & (1u << 25)))
+                            mirror_draws.back().bounds = mirror_bounds(b.center, b.mirror_extent, o.model_view);
+                    }
                     const bool draw_patch = tess_mode != 0;
                     tess_mode = 0;
                     if (draw_patch) {
-                        cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_3_CONTROL_POINT_PATCHLIST);
+                        set_primitive_topology(D3D_PRIMITIVE_TOPOLOGY_3_CONTROL_POINT_PATCHLIST);
                         bind_vb(draw_vb);
                         cmd->DrawIndexedInstanced(b.count, 1, b.first, draw_vbase, 0);
-                        cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
                         ++stats.displaced_draws;
+                        // Back to triangle lists at once: the draws that follow (hero_draw, gore, hub, mirror and water passes
+                        // through submit()) bind triangle PSOs and do not set a topology, and a PATCHLIST IA with a PSO
+                        // without hull shader is an invalid pair (dropped draw or device removal).
+                        set_primitive_topology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
                     } else {
+                        set_primitive_topology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
                         bind_vb(draw_vb);
                         cmd->DrawIndexedInstanced(b.count, 1, b.first, draw_vbase, 0);
                     }
@@ -3065,15 +3501,20 @@ struct SceneRenderer::Impl {
                     }
                 }
             }
+            exit_soft_depth_ro();
+            set_primitive_topology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             if (rt_frame && !rt_applied) { prof_mark("before_rt"); rt_apply(ram, f, prev, vp, v, targets, dsv, jx, jy); prof_mark("rt_apply"); }
-            flush_water(targets, dsv, fog_on);
-            flush_water(targets, dsv, fog_on, false, true);
-            flush_water(targets, dsv, fog_on, true);
-            if (!fx_decals_done) { fx_decals_done = true; fx_decals(f, v, jx, jy, targets, dsv); spfx_stage(gdl::spfx::kStageAfterOpaque, targets, dsv); }
-            if (sky && !sky_done) sky_aerial_apply(v, vp, targets, dsv);
+            if (pass_on && !rt_frame && !fx_decals_done) gpu_mark("rt_begin");
+            flush_water(mirror_view, targets, dsv, fog_on);
+            flush_water(mirror_view, targets, dsv, fog_on, false, true);
+            flush_water(mirror_view, targets, dsv, fog_on, true);
+            if (!fx_decals_done) { fx_decals_done = true; fx_decals(f, v, jx, jy, targets, dsv); spfx_stage(gdl::spfx::kStageAfterOpaque, targets, dsv); if (pass_on) gpu_mark("decals"); }
+            if (sky && !sky_done) { sky_aerial_apply(v, vp, targets, dsv); if (pass_on) gpu_mark("sky_aerial"); }
             gore_pass();     // no translucent object this frame: still before the polygon list (trails) and particles
 
+            hero_light_finish(fc, vp, targets, dsv);
             draw_sprites(-1.0f);
+            hero_sparks(v,wide_dx);
 
             gpu_mark("objects");
             // ---- polygon list (world-space fans, view matrix only)
@@ -3092,8 +3533,8 @@ struct SceneRenderer::Impl {
                     vertex = {};
                     mat_xform(v.view_matrix, q.pos, vertex.pos);
                     mat_xform(pv.view_matrix, q.pos, vertex.nrm);
-                    vertex.uv[0] = q.uv[0] * big / (256.0f * t0.w);
-                    vertex.uv[1] = q.uv[1] * big / (256.0f * t0.h);
+                    vertex.uv[0] = q.uv[0] * big / (256.0f * std::max<uint32_t>(t0.w, 1u));
+                    vertex.uv[1] = q.uv[1] * big / (256.0f * std::max<uint32_t>(t0.h, 1u));
                 }
                 for (int k = 1; k + 1 < p.count; ++k) { *vv++ = fan[0]; *vv++ = fan[k]; *vv++ = fan[k + 1]; }
                 if (opt.exact565) copy_destination();
@@ -3119,8 +3560,11 @@ struct SceneRenderer::Impl {
                 previous_particles.clear();
                 if (prev) {
                     previous_particles.reserve(prev->psys.size());
-                    for (const ParticleSystem& q : prev->psys)
-                        previous_particles.try_emplace(q.psys, &q);
+                    // Reuse contiguous storage instead of allocating a hash node per system
+                    // on every frame. Index breaks ties so duplicate keys keep the first slot.
+                    for (size_t j=0;j<prev->psys.size();++j)
+                        previous_particles.emplace_back(prev->psys[j].psys,j);
+                    std::sort(previous_particles.begin(),previous_particles.end());
                 }
                 for (const ParticleSystem& ps : f.psys) {
                     if (ps.evaluator == 255 || ps.particle_count == 0) continue;
@@ -3129,10 +3573,12 @@ struct SceneRenderer::Impl {
                     Tex t0 = texture_ref(ram, tid, ps_hold).shallow_copy();
                     t0.clamp_s = t0.clamp_t = true;                 // preset 0x8C2410C8: clamp S and T
                     const float big = static_cast<float>(std::max(t0.w, t0.h));
-                    const float us = big / (256.0f * t0.w), vs_ = big / (256.0f * t0.h);
+                    const float us = big / (256.0f * std::max<uint32_t>(t0.w, 1u)), vs_ = big / (256.0f * std::max<uint32_t>(t0.h, 1u));
                     const ParticleSystem* previous = nullptr;
-                    const auto previous_it = previous_particles.find(ps.psys);
-                    if (previous_it != previous_particles.end()) previous = previous_it->second;
+                    const auto previous_it = std::lower_bound(previous_particles.begin(),previous_particles.end(),
+                        std::pair<uint32_t,size_t>{ps.psys,0});
+                    if (previous_it != previous_particles.end() && previous_it->first==ps.psys)
+                        previous = &prev->psys[previous_it->second];
                     bool indexed = false;
                     DrawState ds = particle_state(ps.flags, ps.node_flags);
                     if (opt.debug_particles_write_depth) ds.zwrite = true;
@@ -3241,7 +3687,7 @@ struct SceneRenderer::Impl {
                         override_pso = pso_accum.get();
                         const bool ok = submit(ds, cb, &t0, nullptr, false, false);
                         override_pso = nullptr;
-                        if (!ok) break;
+                        if (!ok) { cmd->OMSetRenderTargets(n_targets, targets, FALSE, &dsv); break; }   // not the accumulation target for what follows
                         cmd->DrawInstanced(n, 1, first, 0);
                         smoke_resolve();
                         cmd->OMSetRenderTargets(n_targets, targets, FALSE, &dsv);
@@ -3260,14 +3706,19 @@ struct SceneRenderer::Impl {
 
         gpu_mark("particles");
         if (opt.three_d) fx_particles(f, v, jx, jy, targets, dsv);
+        if (pass_on) gpu_mark("fx_particles");
         if (opt.three_d) pfx_draw(f, v, jx, jy, targets, dsv);
+        if (pass_on) gpu_mark("pickup_fx");
         if (opt.three_d) spfx_stage(gdl::spfx::kStageAfterParticles, targets, dsv);
         gpu_mark("gpu_fx");
         // realm-select hub atmosphere: GDL_SCENE_REALM_HUB_FX=0 off, 1 on; default with the realm-atmosphere enhancement
         if (opt.three_d && !opt.exact565 && realm_hub::hub_state(f.state.game_state) &&
-            (realm_hub::env_gate() > 0 || (realm_hub::env_gate() < 0 && (opt.enhancements & kRealmAtmosphere))))
+            (realm_hub::env_gate() > 0 || (realm_hub::env_gate() < 0 && (opt.enhancements & kRealmAtmosphere)))) {
             realm_hub_pass(ram, f, v, pv, xs, ys, cx, cy, pxs, pys, pcx, pcy, targets, dsv, hub_sky_early_ ? ~(1u << realm_hub::kSkyAlpha) : ~0u);
+            exit_soft_depth_ro();
+        }
         hub_built_ = hub_sky_early_ = hub_ring_seen_ = false;
+        if (pass_on) gpu_mark("realm_hub");
         if (opt.three_d) clear_hud_band(v, clear, dsv);
         if (!rt_frame && opt.three_d) contact_screen_space(ram, f, prev, v, vp, targets, dsv, jx, jy);
         if (!rt_frame && opt.three_d) living_fog_screen_space(ram, f, prev, v, vp, targets, dsv, jx, jy);   // living fog without ray tracing (scene_volume.inl)
@@ -3575,7 +4026,27 @@ struct SceneRenderer::Impl {
                 }
                 stage_status_half = std::min(250.0f, stage_status_half);
             }
+            struct BlitBatch {
+                bool active = false;
+                uint32_t first = 0, count = 0;
+                uint32_t fl = 0, colour = 0, cb_flags = 0;
+                uint8_t alpha = 0;
+                Tex t0;
+            } blit_batch;
+            auto flush_blits = [&]() -> bool {
+                if (!blit_batch.active) return true;
+                blit_batch.active = false;
+                bind_vb(1);
+                DrawCB cb{};
+                cb.flags = blit_batch.cb_flags;
+                cb.tint[0] = cb.tint[1] = cb.tint[2] = 1.0f;
+                if (!submit(blit_state(blit_batch.fl, blit_batch.colour, blit_batch.alpha), cb, &blit_batch.t0, nullptr, false, false))
+                    return false;
+                cmd->DrawInstanced(blit_batch.count, 1, blit_batch.first, 0);
+                return true;
+            };
             auto draw_stage_hud = [&](const Tex& art, float x0, float x1, float top, float height) {
+                flush_blits();
                 x0 = (x0 * st.screen_w / 512.0f + anchor_centre) * layer_x;
                 x1 = (x1 * st.screen_w / 512.0f + anchor_centre) * layer_x;
                 const float ry = st.screen_h / 384.0f;
@@ -3604,7 +4075,57 @@ struct SceneRenderer::Impl {
             // x, top and height are in the 512 x 384 HUD space (top counted from the bottom); returns the drawn width.
             auto draw_hud_text = [&](const Tex& font, const char* text, float x, float top, float height, uint32_t colour,
                                      uint8_t alpha) {
+                flush_blits();
                 const float scale = height / 64.0f;
+                const float ry = st.screen_h / 384.0f, y0 = top * ry, y1 = (top - height) * ry;
+                if (opt.exact565) {
+                    for (const char* c = text; *c; ++c) {
+                        const int ch = static_cast<unsigned char>(*c);
+                        if (ch < ' ' || ch > '~') continue;
+                        const float adv = shop_advance[ch - 32];
+                        if (ch != ' ') {
+                            const float x0 = (x * st.screen_w / 512.0f + anchor_centre) * layer_x;
+                            const float x1 = ((x + adv * scale) * st.screen_w / 512.0f + anchor_centre) * layer_x;
+                            const float u0 = float(ch % 16) / 16.0f, u1 = u0 + adv / 1024.0f;
+                            const float t0 = float(ch / 16) / 8.0f, t1 = t0 + 1.0f / 8.0f;
+                            uint32_t first = 0;
+                            Vertex* vv = dyn(6, first);
+                            if (!vv) return 0.0f;
+                            Vertex q[4];
+                            screen_vertex(q[0], x0, y0, v.wscale, u0, t0, x0, y0, white, 1.0f);
+                            screen_vertex(q[1], x1, y0, v.wscale, u1, t0, x1, y0, white, 1.0f);
+                            screen_vertex(q[2], x0, y1, v.wscale, u0, t1, x0, y1, white, 1.0f);
+                            screen_vertex(q[3], x1, y1, v.wscale, u1, t1, x1, y1, white, 1.0f);
+                            vv[0] = q[0]; vv[1] = q[1]; vv[2] = q[2];
+                            vv[3] = q[1]; vv[4] = q[2]; vv[5] = q[3];
+                            copy_destination();
+                            bind_vb(1);
+                            DrawCB cb{};
+                            cb.flags = F_SCREEN | F_AFFINE | (layer ? F_NOJIT : 0u);
+                            cb.tint[0] = cb.tint[1] = cb.tint[2] = 1.0f;
+                            if (!submit(blit_state(0, colour, alpha), cb, &font, nullptr, false, false)) return 0.0f;
+                            cmd->DrawInstanced(6, 1, first, 0);
+                        }
+                        x += adv * scale;
+                    }
+                    return x;
+                }
+                uint32_t glyphs = 0;
+                for (const char* c = text; *c; ++c) {
+                    const int ch = static_cast<unsigned char>(*c);
+                    if (ch > ' ' && ch <= '~') ++glyphs;
+                }
+                if (glyphs == 0) {
+                    for (const char* c = text; *c; ++c) {
+                        const int ch = static_cast<unsigned char>(*c);
+                        if (ch >= ' ' && ch <= '~') x += shop_advance[ch - 32] * scale;
+                    }
+                    return x;
+                }
+                uint32_t first = 0;
+                Vertex* vv = dyn(glyphs * 6, first);
+                if (!vv) return 0.0f;
+                Vertex* out = vv;
                 for (const char* c = text; *c; ++c) {
                     const int ch = static_cast<unsigned char>(*c);
                     if (ch < ' ' || ch > '~') continue;
@@ -3612,29 +4133,25 @@ struct SceneRenderer::Impl {
                     if (ch != ' ') {
                         const float x0 = (x * st.screen_w / 512.0f + anchor_centre) * layer_x;
                         const float x1 = ((x + adv * scale) * st.screen_w / 512.0f + anchor_centre) * layer_x;
-                        const float ry = st.screen_h / 384.0f, y0 = top * ry, y1 = (top - height) * ry;
                         const float u0 = float(ch % 16) / 16.0f, u1 = u0 + adv / 1024.0f;
                         const float t0 = float(ch / 16) / 8.0f, t1 = t0 + 1.0f / 8.0f;
-                        uint32_t first = 0;
-                        Vertex* vv = dyn(6, first);
-                        if (!vv) return 0.0f;
                         Vertex q[4];
                         screen_vertex(q[0], x0, y0, v.wscale, u0, t0, x0, y0, white, 1.0f);
                         screen_vertex(q[1], x1, y0, v.wscale, u1, t0, x1, y0, white, 1.0f);
                         screen_vertex(q[2], x0, y1, v.wscale, u0, t1, x0, y1, white, 1.0f);
                         screen_vertex(q[3], x1, y1, v.wscale, u1, t1, x1, y1, white, 1.0f);
-                        vv[0] = q[0]; vv[1] = q[1]; vv[2] = q[2];
-                        vv[3] = q[1]; vv[4] = q[2]; vv[5] = q[3];
-                        if (opt.exact565) copy_destination();
-                        bind_vb(1);
-                        DrawCB cb{};
-                        cb.flags = F_SCREEN | F_AFFINE | (layer ? F_NOJIT : 0u);
-                        cb.tint[0] = cb.tint[1] = cb.tint[2] = 1.0f;
-                        if (!submit(blit_state(0, colour, alpha), cb, &font, nullptr, false, false)) return 0.0f;
-                        cmd->DrawInstanced(6, 1, first, 0);
+                        out[0] = q[0]; out[1] = q[1]; out[2] = q[2];
+                        out[3] = q[1]; out[4] = q[2]; out[5] = q[3];
+                        out += 6;
                     }
                     x += adv * scale;
                 }
+                bind_vb(1);
+                DrawCB cb{};
+                cb.flags = F_SCREEN | F_AFFINE | (layer ? F_NOJIT : 0u);
+                cb.tint[0] = cb.tint[1] = cb.tint[2] = 1.0f;
+                if (!submit(blit_state(0, colour, alpha), cb, &font, nullptr, false, false)) return 0.0f;
+                cmd->DrawInstanced(glyphs * 6, 1, first, 0);
                 return x;
             };
             auto hud_text_width = [](const char* text, float height) {
@@ -3672,6 +4189,7 @@ struct SceneRenderer::Impl {
             // HUD when none is up), so a card rising over the plate covers them too.
             bool hud_tail_drawn = false;
             auto draw_hud_tail = [&]() {
+                flush_blits();
                 hud_tail_drawn = true;
                 // Update per-game kill counts (gains made in play since this player joined the game;
                 // excludes lifetime kills loaded from a saved hero's previous games).
@@ -4134,7 +4652,7 @@ struct SceneRenderer::Impl {
                 xl = (xl + anchor_centre) * layer_x; xr = (xr + anchor_centre) * layer_x;
                 const float oow = (b.z != 0.0f ? 1.0f / b.z : 1.0f) * v.wscale;
                 const float big = static_cast<float>(std::max(t0.w, t0.h));
-                const float ku = big / (256.0f * t0.w), kv = big / (256.0f * t0.h);
+                const float ku = big / (256.0f * std::max<uint32_t>(t0.w, 1u)), kv = big / (256.0f * std::max<uint32_t>(t0.h, 1u));
                 const bool point_logo = layer && b.cls == kBlitAttractLogo;
                 if (point_logo) {
                     const float px = (layer_grid ? opt.layer_width : opt.width) / game_w;
@@ -4173,13 +4691,43 @@ struct SceneRenderer::Impl {
                     segment[0] = q[0]; segment[1] = q[1]; segment[2] = q[2];
                     segment[3] = q[1]; segment[4] = q[2]; segment[5] = q[3];
                 }
-                if (opt.exact565) copy_destination();
-                bind_vb(1);
-                DrawCB cb{};
-                cb.flags = F_SCREEN | F_AFFINE | (layer ? F_NOJIT : 0u) | (point_logo ? F_TEX0_POINT : 0u);
-                cb.tint[0] = cb.tint[1] = cb.tint[2] = 1.0f;
-                if (!submit(blit_state(fl, shop ? shop->colour : b.colour, item_icon ? uint8_t(0) : b.alpha), cb, &t0, nullptr, false, false)) break;
-                cmd->DrawInstanced(6 * slices, 1, first, 0);
+                const uint32_t eff_colour = shop ? shop->colour : b.colour;
+                const uint8_t eff_alpha = item_icon ? uint8_t(0) : b.alpha;
+                const uint32_t eff_cb_flags = F_SCREEN | F_AFFINE | (layer ? F_NOJIT : 0u) | (point_logo ? F_TEX0_POINT : 0u);
+                if (opt.exact565) {
+                    if (!flush_blits()) break;
+                    copy_destination();
+                    bind_vb(1);
+                    DrawCB cb{};
+                    cb.flags = eff_cb_flags;
+                    cb.tint[0] = cb.tint[1] = cb.tint[2] = 1.0f;
+                    if (!submit(blit_state(fl, eff_colour, eff_alpha), cb, &t0, nullptr, false, false)) break;
+                    cmd->DrawInstanced(6 * slices, 1, first, 0);
+                } else {
+                    const bool same_batch = blit_batch.active &&
+                        first == blit_batch.first + blit_batch.count &&
+                        blit_batch.fl == fl &&
+                        blit_batch.colour == eff_colour &&
+                        blit_batch.alpha == eff_alpha &&
+                        blit_batch.cb_flags == eff_cb_flags &&
+                        blit_batch.t0.valid == t0.valid &&
+                        (!t0.valid || (blit_batch.t0.srv == t0.srv && blit_batch.t0.clamp_s == t0.clamp_s &&
+                                       blit_batch.t0.clamp_t == t0.clamp_t && blit_batch.t0.hd_art == t0.hd_art &&
+                                       blit_batch.t0.mat_srv == t0.mat_srv));
+                    if (same_batch) {
+                        blit_batch.count += static_cast<uint32_t>(6 * slices);
+                    } else {
+                        if (!flush_blits()) break;
+                        blit_batch.active = true;
+                        blit_batch.first = first;
+                        blit_batch.count = static_cast<uint32_t>(6 * slices);
+                        blit_batch.fl = fl;
+                        blit_batch.colour = eff_colour;
+                        blit_batch.alpha = eff_alpha;
+                        blit_batch.cb_flags = eff_cb_flags;
+                        blit_batch.t0 = t0.shallow_copy();
+                    }
+                }
                 if (point_logo && info) {
                     const float px = (layer_grid ? opt.layer_width : opt.width) / game_w;
                     const float py = (layer_grid ? opt.layer_height : opt.height) / 384.0f;
@@ -4191,6 +4739,7 @@ struct SceneRenderer::Impl {
                 ++stats.blits;
                 if (hud_shimmer) spfx_hud_note(ram, b, w, xl, xr, ybot, ytop, oow, sl * ku, sr * ku, tt * kv, tb * kv);
             }
+            flush_blits();
             if (!hud_tail_drawn) draw_hud_tail();
         }
         {
@@ -4265,11 +4814,13 @@ struct SceneRenderer::Impl {
         }
         cmd->EndQuery(query_heap.get(), D3D12_QUERY_TYPE_TIMESTAMP, 1);
         cmd->ResolveQueryData(query_heap.get(), D3D12_QUERY_TYPE_TIMESTAMP, 0, pass_query_count(), fx->query_buf.get(), 0);
+        pass_list_end();
         fx_resolve_stamps();
         pfx_resolve();
         spfx_resolve();
         sky_end_frame();
         prof_end0 = std::chrono::steady_clock::now();
+        pass_cpu("deliver");
         check(cmd->Close(), "Close");
         ID3D12CommandList* lists[] = {cmd.get()};
         queue->ExecuteCommandLists(1, lists);
@@ -4277,6 +4828,7 @@ struct SceneRenderer::Impl {
         check(queue->Signal(fence.get(), fence_value), "Signal");
         fx->fence = fence_value;
         fx->submitted = true;
+        pass_cpu("submit");
         stats.pipeline_states = static_cast<uint32_t>(psos.size());
         stats.late_pso = gdl::pso::counters().late.load(std::memory_order_relaxed);
         stats.srv_used = next_srv - kSrvFirstTexture; stats.srv_capacity = kSrvTextureEnd - kSrvFirstTexture;
@@ -4320,6 +4872,18 @@ struct SceneRenderer::Impl {
             stats.static_vertex_bytes = vb_static_used; stats.static_index_bytes = ib_static_used;
             stats.rt_churn = rt_frame ? rt_churn : 0;
         }
+        if (pass_on && gdl::perf::on()) {
+            if (rt_frame && rt && rt_traced) {     // the parts of "rt_lighting" (newest finished frame)
+                const gdl::perf::Item parts[] = {{"rt_lighting/bvh", stats.rt_as_ms}, {"rt_lighting/cache", stats.rt_pt_ms}, {"rt_lighting/trace", stats.rt_trace_ms},
+                                                 {"rt_lighting/denoise", stats.rt_denoise_ms}, {"rt_lighting/composite", stats.rt_composite_ms}};
+                gdl::perf::hub().gpu(parts, std::size(parts));
+            }
+            gdl::perf::Counters& pc = gdl::perf::g_counters;
+            const auto put = [](std::atomic<uint32_t>& a, uint32_t value) { a.store(value, std::memory_order_relaxed); };
+            put(pc.objects, stats.objects); put(pc.draws, stats.draws); put(pc.triangles, stats.triangles); put(pc.particles, stats.particles + stats.fx_spawned);
+            put(pc.lights, stats.pt_lights); put(pc.textures, stats.textures); put(pc.rt_instances, rt_frame ? stats.rt_instances : 0);
+            put(pc.width, opt.width); put(pc.height, opt.height);
+        }
         stats.rt_volume_ms = vol_timings.volume_ms; stats.rt_contact_ms = vol_timings.contact_ms; stats.rt_volume_apply_ms = vol_timings.apply_ms;
         if (opt.sync) { wait_value(fence_value); read_gpu_time(*fx); fx_read_stamps(); pfx_read(); spfx_read(); }
         if (opt.sync) exposure_read();   // [exposure] development log of the meter (scene_exposure.inl)
@@ -4345,6 +4909,8 @@ struct SceneRenderer::Impl {
 #include "scene_volume.inl"
 #include "scene_sky.inl"
 #include "scene_character.inl"
+#include "scene_hero.inl"
+#include "scene_hero_lighting.inl"
 #include "scene_delit.inl"
 #include "scene_slime_spawner.inl"
 #include "scene_slime.inl"
@@ -4355,24 +4921,51 @@ struct SceneRenderer::Impl {
 
 #include "scene_rt_smoke.inl"
 
+    void compact_static_geometry() {
+        const uint64_t vb_before = vb_static_used, ib_before = ib_static_used;
+        wait();
+        mesh_cache.clear();
+        vb_static_used = 0;
+        ib_static_used = 0;
+        stats.meshes = 0;
+        static_compact_needed_ = false;
+        if (rt) { rt->forget_all(); rt->collect(); rt_ghosts.clear(); world_res.clear(); world_bytes = 0; }
+        std::fprintf(stderr, "scene renderer: compacted static geometry buffers (vb %.1f/%llu MiB, ib %.1f/%llu MiB)\n",
+                     vb_before / 1048576.0, static_cast<unsigned long long>(kStaticVb >> 20),
+                     ib_before / 1048576.0, static_cast<unsigned long long>(kStaticIb >> 20));
+    }
+
     void flush_caches() {
-        if (std::getenv("GDL_SCENE_PREP_SPLIT") && prep_count)
+        if (prep_split_log && prep_count)
             std::fprintf(stderr, "SCENE PREP SPLIT: %llu textures prepared so far, thread-ms: mips %.1f, storage (heap + placed resource) %.1f, footprints+copy %.1f\n",
                          (unsigned long long)prep_count.load(), prep_ns_mips * 1e-6, prep_ns_storage * 1e-6, prep_ns_copy * 1e-6);
         const auto flush_t0 = std::chrono::steady_clock::now();
         wait();
         spfx_flush();
         adopt_textures.clear();
+        pending_adopt_tex.clear();
+        pending_adopt_lm.clear();
         model_traits_flat.clear();
         model_traits_overflow.clear();
         fog_logged_models.clear();
         broken_wood_barrels.clear();
         broken_wood_barrels_time = -1.0f;
+        broken_wood_barrels_serial = ~0ull;
+        shelter_serial = ~0ull;
         animated_tids.clear();
-        arrow_tids.clear(); arrow_solid_frames.clear();
+        arrow_solid_frames.clear();
         // texture ids are model slot << 16 | index and the slots are reused by the next level: what was learnt from the names
         // (water, goo, lava) must go with the textures, or the next level's sea keeps the previous level's "not water" verdict
         audit_names.clear(); audit_name_retry.clear(); fluid_forget_textures(); ws_forget(); ooze_models.clear();
+        hero_forget();
+        hero_views = {};
+        const uint64_t cur_hud_rev = gdl::textures::hud_revision.load(std::memory_order_relaxed);
+        if (cur_hud_rev != hud_kept_rev) {
+            hud_kept.clear();
+            hud_art_kept.clear();
+            hud_alias_kept.clear();
+            hud_kept_rev = cur_hud_rev;
+        }
         tex_cache.clear(); world_tex_ptrs.clear(); hud_tex_cache.clear(); hud_hd_tex_cache.clear(); hud_alias_cache.clear(); lm_cache.clear(); mesh_cache.clear(); mask_card_cache.clear(); glow_obj_cache.clear(); soft_obj_cache.clear(); limb_meshes.clear(); retire(textures); material_leases.clear(); character_maps.clear();
         hd_movie_res = {}; hd_movie_tex = Tex(); hd_movie_name.clear(); hd_movie_frame = -1;   // its descriptor is reused
         if (rtvol) rtvol->reset_history();
@@ -4384,10 +4977,11 @@ struct SceneRenderer::Impl {
         if (rt) { rt->forget_all(); rt->collect(); rt->reset_history(); rt_ghosts.clear(); world_res.clear(); world_bytes = 0; ++tex_gen; }
         for (FrameCtx& c : ctx) retire(c.pending_uploads);
         geo.clear();
+        gore_fx_bounds_.clear();   // keyed by Mesh*: the meshes were just freed, an address can be reused by another mesh
         light_sources.flush();   // [lights]
-        next_srv = kSrvFirstTexture; vb_static_used = 0; ib_static_used = 0;
+        next_srv = kSrvFirstTexture; vb_static_used = 0; ib_static_used = 0; static_compact_needed_ = false;
         stats.textures = stats.lightmaps = stats.textures_missing = stats.meshes = 0;
-        if (std::getenv("GDL_SCENE_PREP_SPLIT"))
+        if (prep_split_log)
             std::fprintf(stderr, "SCENE FLUSH: flush_caches took %.2f ms\n", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - flush_t0).count());
     }
 };
@@ -4409,7 +5003,7 @@ uint64_t prepared_texture_bytes(const PreparedTexture& t) {
     return t.gpu_bytes + (t.delit ? t.delit->gpu_bytes : 0) + (t.material ? t.material->bytes : 0);
 }
 void SceneRenderer::adopt_texture(uint32_t tid, std::shared_ptr<PreparedTexture> texture, uint32_t texture_mode, int16_t uv_slot, uint8_t aspect) {
-    impl_->character_async = std::getenv("GDL_SCENE_CHAR_SYNC") == nullptr;   // the game: class maps off the frame
+    impl_->character_async = !impl_->char_sync_env;   // the game: class maps off the frame
     if (impl_->character_async) impl_->prop_warm();
     impl_->adopt_textures.push_back(Impl::AdoptTex{false, tid, {0, 0}, std::move(texture), uv_slot, aspect, texture_mode});
 }
@@ -4425,14 +5019,21 @@ void SceneRenderer::forget_model(uint32_t model) {
     r.fog_logged_models.erase(model);
     r.ooze_models.erase(model); r.audit_name_retry.erase(model);
     const auto of_model = [model](uint32_t tid) { return (tid >> 16) == model; };
+    // The worker replaces world textures, but both HUD paths load lazily
+    // by model slot. A new occupant can reuse the previous hero's texture
+    // index for a different portrait or plate. GPU resources remain fenced.
+    for (auto* cache : {&r.hud_tex_cache, &r.hud_hd_tex_cache})
+        for (auto it = cache->begin(); it != cache->end();) it = of_model(it->first) ? cache->erase(it) : std::next(it);
     for (auto it = r.audit_names.begin(); it != r.audit_names.end();) it = of_model(it->first) ? r.audit_names.erase(it) : std::next(it);
-    for (auto it = r.arrow_tids.begin(); it != r.arrow_tids.end();) it = of_model(it->first) ? r.arrow_tids.erase(it) : std::next(it);
     for (auto it = r.arrow_solid_frames.begin(); it != r.arrow_solid_frames.end();) it = of_model(it->first) ? r.arrow_solid_frames.erase(it) : std::next(it);
     for (auto it = r.animated_tids.begin(); it != r.animated_tids.end();) it = of_model(*it) ? r.animated_tids.erase(it) : std::next(it);
+    for (auto it = r.pending_adopt_tex.begin(); it != r.pending_adopt_tex.end();) it = of_model(it->first) ? r.pending_adopt_tex.erase(it) : std::next(it);
+    for (auto it = r.pending_adopt_lm.begin(); it != r.pending_adopt_lm.end();) it = it->first.first == model ? r.pending_adopt_lm.erase(it) : std::next(it);
 }
 void SceneRenderer::set_retire_sink(std::function<void(std::shared_ptr<void>)> sink) { impl_->retire_sink = std::move(sink); }
 uint32_t SceneRenderer::refresh_texture_state(const GuestRam& ram) { return impl_->refresh_texture_state(ram); }
 void SceneRenderer::wait_for_gpu() { impl_->wait(); impl_->read_gpu_time(); }
+void SceneRenderer::set_look_ahead(const LookAhead& ahead) { impl_->look_ahead = ahead; }
 void SceneRenderer::set_title_finish(float weight) { impl_->title_finish = std::clamp(weight, 0.0f, 1.0f); }   // [title camera]
 void SceneRenderer::set_dac_tables(const uint8_t* tables) {
     Impl& m = *impl_;
@@ -4554,6 +5155,8 @@ uint32_t collect_rt_world(const GuestRam* ram, SceneFrame& f, float radius, uint
         std::nth_element(found.begin(), found.begin() + max_objects, found.end(), [](const Candidate& a, const Candidate& b) { return a.d2 < b.d2; });
         found.resize(max_objects);
     }
+    // nearest first: rt_world_prepass builds records and applies the instance cap in list order, so the closest casters come
+    // in first after a level start, cut or teleport (a sort of at most max_objects floats on the preparation thread)
     std::sort(found.begin(), found.end(), [](const Candidate& a, const Candidate& b) { return a.d2 < b.d2; });
     auto list = std::make_shared<std::vector<SceneObject>>();
     list->reserve(found.size());

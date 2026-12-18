@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: BSD-3-Clause
 // Split-screen co-op (experimental, branch `splitscreen`): every player gets the game's own gameplay camera.
 //
-//  * Off (default, GDL_SPLITSCREEN unset or 0): nothing is hooked; byte-identical to the arcade.
+//  * Off (default): the arcade camera frames all local humans together. AI companions are excluded from
+//    follow, zoom and edge tests. Bots and a lone human with bots can leave each other's screen.
+//    Without companions or split screen the camera hooks stay off.
 //  * On, in level play (game state 0x400F, no movie / boss camera, camera 0 in gameplay mode 3) with two or more
 //    players on the camera's tracked list:
 //      - CameraUpdateAll (0x80060DC8) runs once per tracked player. Before each pass that player's camera context
@@ -26,6 +28,13 @@
 //    cameras re-seed from the shared one when split resumes. A player who joins or respawns starts from the
 //    camera resident before their pass and follows them from there.
 //  * CameraInitAll (level start) re-seeds every player's camera from the shared one.
+//  * Companion sight: while an AI hero is in play (split screen or not), a creature or generator within 16 units of it on
+//    the same floor counts as in view, so the fight around a companion off the humans' screen is a real one: creatures
+//    strike and are not given up for new ones, generators run and can be hurt. Only the creature view test of
+//    EnemyFrameUpdate and the two generator tests of EnemyUpdateAll; drawing, placed creatures, pickups, transporters,
+//    aim assist and the count of creatures on screen keep the cameras' answer. No AI hero: no hook, nothing changes.
+//    Local play only: off in a party, which has no AI heroes.
+//    GDL_COMPANION_OFFSCREEN=0 turns it off for local play (comparison runs).
 // Diagnostics: GDL_SPLITSCREEN_SWAP="addr:bytes,..." replaces the swap set; GDL_SPLITSCREEN_PROBE=FILE writes every
 // guest word CameraUpdateAll changes (stack excluded), marked in / out of the swap set.
 #pragma once
@@ -44,6 +53,10 @@ void post(uint8_t* ram, size_t size, recomp_context* ctx, uint32_t pc, uint32_t 
 // off is applied by the game thread at the next CameraUpdateAll (the shared camera stays, the header says no split),
 // then the hooks stop. GDL_SPLITSCREEN=1 switches it on from the start (tests).
 void set_enabled(bool on);
+// Local AI seats, including heroes still leaving. The UI publishes ownership and the simulation
+// samples it at input decode. Online all peers run identical per-seat cameras.
+void set_ai_players(uint32_t mask);
+void latch_ai_players();
 bool enabled();
 // The board restarts (Exit to Menu, the game's own reboot): forget the session, write nothing into the new boot.
 void board_reset(uint8_t* ram, size_t size);
@@ -53,11 +66,11 @@ void board_reset(uint8_t* ram, size_t size);
 // each PC draws only the panes of its own seats. Nothing a PC chooses for itself reaches the hooks then: the
 // activation reach is the widest any pane layout shows (2 x 1.41), and set_enabled() is ignored.
 // Simulation thread, at the party checkpoint (main.cpp capture_party / restore_party):
-//   party_begin()  before the host saves: hooks on, from a clean state if they were off (no pass can be running then)
+//   party_begin()  restore any local companion filter before the host saves, then turn on per-seat cameras
 //   party_save()   every host-side field of the hooks (camera contexts, pass state, counters), appended to the checkpoint
 //   party_load()   the same fields on every PC (the host loads its own); false: malformed
 //   party_end()    the party is over: off at the next camera update, as set_enabled(false)
-void party_begin();
+void party_begin(uint8_t* ram);
 std::vector<uint8_t> party_save();
 bool party_load(const uint8_t* data, size_t size);
 void party_end();

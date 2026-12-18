@@ -36,7 +36,10 @@
     std::vector<uint8_t> sync_seats;std::map<size_t,size_t> sync_seat_chunks; // guest: table so far, offset -> bytes
     std::unordered_map<std::string,uint64_t> sync_first_begin; // host: first Begin sent to each guest
     std::unordered_map<std::string,bool> sync_kicked;
-    std::unordered_map<std::string,uint64_t> sync_sent_done; // host: when the last checkpoint byte was queued for each guest
+    std::unordered_map<std::string,uint64_t> sync_sent_done; // host: when the last checkpoint byte was acknowledged by each guest
+    std::unordered_map<std::string,size_t> sync_unacked; // host: unacknowledged chunks per guest at the last pump (progress)
+    size_t sync_received=0;                              // guest: checkpoint bytes at the last pump (progress)
+    std::unordered_map<std::string,uint64_t> request_sync_ms; // host: when a member's Request last started a sync
     bool sync_abdicate=false; // this PC became the owner without ever running the party's game
     bool send_resume(const std::string& peer,const std::vector<uint8_t>& table) {
         size_t at=0;
@@ -90,21 +93,26 @@
         applied_members=std::move(current);
         applied_roster_key=roster_key();
     }
-    std::string roster_key()const {
+    const std::string& roster_key()const {
+        const auto& roster=roster_entries();
+        if(!cached_key.empty())return cached_key;
         std::vector<std::string> rows;
-        for(const auto& m:roster_entries())rows.push_back(m.id+":"+std::to_string(m.player)+(m.owner?":host":""));
-        std::sort(rows.begin(),rows.end());std::string key;for(const auto& r:rows)key+=r+";";return key;
+        for(const auto& m:roster)rows.push_back(m.id+":"+std::to_string(m.player)+(m.owner?":host":""));
+        std::sort(rows.begin(),rows.end());for(const auto& r:rows)cached_key+=r+";";return cached_key;
     }
     bool sync_send(const std::string& peer,SyncMessage kind,uint64_t offset=0,std::vector<uint8_t> payload={}) {
         return transport_send(peer,encode_sync({kind,sync_epoch,offset,sync_state.size(),sync_hash,std::move(payload)}),true);
     }
     void sync_cancel() {
+        seat_commands.clear();seat_table_owner.clear();seat_table_seen=0;
+        guest_seats.clear();apply_guest_seats();
         syncing=sync_guest_ready=sync_captured=sync_failed=false;
         sync_state.clear();sync_receiver.clear();sync_offsets.clear();sync_ready.clear();sync_resumed.clear();
         sync_headers.clear();sync_accepted.clear();sync_early_inputs.clear();
         sync_roster_key.clear();applied_roster_key.clear();sync_authority.clear();sync_ready_next=0;sync_ready_hash=0;
         applied_members.clear();sync_have_begin=false;sync_failed_at=0;sync_retries=0;
         sync_seats.clear();sync_seat_chunks.clear();sync_first_begin.clear();sync_sent_done.clear();sync_kicked.clear();input_heard.clear();sync_abdicate=false;
+        sync_unacked.clear();sync_received=0;request_sync_ms.clear();
     }
     void sync_begin(uint64_t now) {
         const bool migrating=launched_&&!sync_authority.empty()&&sync_authority!=owner_id();
@@ -113,6 +121,7 @@
         sync_state.clear();sync_receiver.clear();sync_offsets.clear();sync_ready.clear();sync_resumed.clear();
         sync_headers.clear();sync_accepted.clear();sync_early_inputs.clear();
         sync_seats.clear();sync_seat_chunks.clear();sync_first_begin.clear();sync_sent_done.clear();sync_kicked.clear();input_heard.clear();
+        sync_unacked.clear();sync_received=0;
         runtime.stop();runtime_peers.clear();outbound.clear();
         // Monotonic within a host; authority ID scopes it across host migrations.
         sync_epoch=std::max(sync_epoch+1,(now<<16)|(++sync_sequence&65535));
@@ -125,6 +134,9 @@
     void sync_finish() {
         runtime.stop();runtime_peers.clear();outbound.clear();
         if(!initialize_runtime()){sync_failed=true;return;}
+        // The checkpoint's named-hero table does not include controllers
+        // added in play. Late joiners missed their original announcements.
+        if(hosting_unlocked())broadcast_guest_seats();
         for(const auto& packet:sync_early_inputs)runtime.receive(packet.first,packet.second);
         sync_early_inputs.clear();
         const bool first=!launched_;
@@ -140,12 +152,12 @@
     void sync_packet(const std::string& peer,const SyncPacket& packet,uint64_t now) {
         if(transport_room().empty())return;
         const auto owner=owner_id();
-        const auto roster=roster_entries();
+        const auto& roster=roster_entries();
         const bool member=std::any_of(roster.begin(),roster.end(),[&](const RosterEntry& m){return m.id==peer&&!m.local;});
         if(!member)return;
         if(packet.kind==SyncMessage::Seat||packet.kind==SyncMessage::Seats){guest_seat_packet(peer,packet);return;}
         if(packet.kind==SyncMessage::Request) {
-            if(!packet.payload.empty()&&packet.payload.size()<=1024)member_heroes[peer]=packet.payload;
+            receive_member_hero(peer,packet.payload);
             if(hosting_unlocked()&&launched_&&!syncing) {
                 const bool changed=!runtime_peers.count(peer)||roster_key()!=applied_roster_key;
                 // A guest that stopped in the running epoch, or a fresh instance in a seat the
@@ -158,7 +170,11 @@
                 const auto heard=input_heard.find(peer);
                 const bool playing=heard!=input_heard.end()&&heard->second&&now-heard->second<1000;
                 const bool fresh=packet.hash==kRequestFresh&&now>=sync_settled_ms+2000&&!playing;
-                if(changed||stopped||fresh)sync_begin(now);
+                // A resync pauses everybody: the same member gets one at most every kRequestSyncGapMs (it repeats
+                // its Request each second, so an honest one is answered as soon as the gap ends).
+                auto& last=request_sync_ms[peer];
+                const bool held=!changed&&last&&now<last+kRequestSyncGapMs;
+                if((changed||stopped||fresh)&&!held){last=std::max<uint64_t>(1,now);sync_begin(now);}
             }
             // Internet host migration picked a member that never ran the game (it was still dropping in): it has no
             // state to give the players who ask. Step out so the lobby elects one of them instead of freezing all.
@@ -191,7 +207,7 @@
         }
         if(!syncing||packet.epoch!=sync_epoch||owner!=sync_authority||sync_failed)return;
         if(packet.kind==SyncMessage::Accepted&&hosting_unlocked()) {
-            if(!packet.payload.empty()&&packet.payload.size()<=1024)member_heroes[peer]=packet.payload;
+            receive_member_hero(peer,packet.payload);
             sync_accepted[peer]=true;
         }
         else if(packet.kind==SyncMessage::Data&&peer==owner&&!hosting_unlocked()) {
@@ -219,8 +235,17 @@
             if(launched_||syncing){sync_cancel();runtime.stop();launched_=false;notify("Multiplayer party ended",Kind::Warning);}
             return;
         }
-        if(roster_entries().empty())return;
-        const auto key=roster_key(),owner=owner_id();
+        // A transport can temporarily lose its roster during migration. Wait for it
+        // without allowing a stalled checkpoint to hold the game indefinitely.
+        if(roster_entries().empty()){
+            if(syncing&&now>=sync_started&&now-sync_started>kSyncTimeoutMs){
+                notify("Party roster unavailable - reconnect from Multiplayer",Kind::Warning);
+                end_session("Party roster unavailable");
+            }
+            return;
+        }
+        const auto& key=roster_key();
+        const auto owner=owner_id();
         if(launched_&&!syncing&&key!=applied_roster_key&&removal_only())apply_removals();
         const auto self=local_id();
         if(hosting_unlocked()&&!launched_&&!self.empty()&&(sync_abdicate||(syncing&&!sync_authority.empty()&&sync_authority!=self))) {
@@ -240,15 +265,19 @@
             // The authority changed mid-sync: wait for the new owner's Begin. Record the new
             // owner (instead of clearing it) so this runs once and the sync timeout still runs.
             sync_authority=owner;sync_epoch=0;sync_guest_ready=sync_captured=sync_have_begin=false;
+            sync_failed=false;sync_failed_at=0;sync_ready_hash=0;sync_early_inputs.clear();
             sync_receiver.clear();runtime.stop();sync_started=now;send_request(owner,now);
         } else if(syncing&&!sync_have_begin&&!sync_failed&&!hosting_unlocked()&&now>=sync_request_ms+1000) {
             send_request(owner,now); // no Begin yet: the owner may have missed or ignored the first ask
         }
         if(!syncing)return;
+        // A slow link is not a dead one: the timeout counts from the last checkpoint bytes received.
+        if(!hosting_unlocked()&&sync_receiver.size()!=sync_received){sync_received=sync_receiver.size();sync_started=now;}
         if(now-sync_started>kSyncTimeoutMs&&!sync_failed){
             sync_failed=true;error="Party synchronization timed out";notify(error,Kind::Warning);
             if(hosting_unlocked()&&sync_captured) {
-                for(const auto& m:roster_entries())if(!m.local&&!sync_ready.count(m.id))transport_kick(m.id);
+                const auto snapshot=roster_entries();
+                for(const auto& m:snapshot)if(!m.local&&!sync_ready.count(m.id))transport_kick(m.id);
             }
         }
         if(sync_failed) {
@@ -257,13 +286,14 @@
             // the sync twice (a roster change from the kicks above restarts it sooner), then ends.
             status=error;
             if(!sync_failed_at)sync_failed_at=std::max<uint64_t>(1,now);
-            if(now-sync_failed_at<1500)return;
+            if(now<sync_failed_at||now-sync_failed_at<1500)return;
             if(!hosting_unlocked()) {
-                notify("Could not synchronize with the party - left the game",Kind::Warning);
+                notify("Could not synchronize - rejoin from Multiplayer",Kind::Warning);
                 end_session("Party synchronization failed");
             } else if(sync_retries<2) {
                 const auto retries=sync_retries+1;
                 sync_begin(now);sync_retries=retries;
+                notify("Retrying party sync ("+std::to_string(retries)+"/2)",Kind::Warning);
             } else {
                 notify("Party synchronization failed - session ended",Kind::Warning);
                 end_session("Party synchronization failed");
@@ -282,12 +312,15 @@
             return;
         }
         if(!sync_captured)return;
-        // About 4 reliable packets (4.4 KB) per millisecond, at most 64 at once: the same rate
-        // whether the service thread pumps every 2 ms or the UI pumps once per frame.
-        size_t budget=size_t(std::min<uint64_t>(64,(now-std::min(now,sync_budget_ms))*4));
+        // About 16 reliable packets (17.6 KB) per millisecond, at most 128 at once: the same rate whether the service
+        // thread pumps every 2 ms or the UI pumps once per frame. On LAN each guest's congestion window paces it
+        // below that to what its link carries.
+        size_t budget=size_t(std::min<uint64_t>(128,(now-std::min(now,sync_budget_ms))*16));
         if(!sync_budget_ms||budget)sync_budget_ms=now;
         bool all_ready=true;
-        for(const auto& m:roster_entries()) {
+        // A timeout can kick a peer and refresh the live roster mid-loop.
+        const auto recipients=roster_entries();
+        for(const auto& m:recipients) {
             if(m.local)continue;
             all_ready&=sync_ready.count(m.id)!=0;
             if(!sync_accepted.count(m.id)) {
@@ -309,14 +342,18 @@
                 found=sync_offsets.emplace(m.id,0).first;
             }
             auto& offset=found->second;
-            while(budget&&offset<sync_state.size()) {
+            const auto offset_before=offset;
+            while(budget&&offset<sync_state.size()&&transport_bulk_ready(m.id)) {
                 const auto count=std::min<size_t>(1100,sync_state.size()-offset);
                 if(!sync_send(m.id,SyncMessage::Data,offset,{sync_state.begin()+offset,sync_state.begin()+offset+count}))break;
                 offset+=count;--budget;
             }
-            // The whole state is on its way and the guest answered Begin, yet it never reports Ready (its restore
+            // A slow link is not a dead one: while chunks keep leaving and being acknowledged, the sync is alive.
+            const auto unacked=transport_unacknowledged(m.id);
+            if(offset!=offset_before||unacked!=sync_unacked[m.id]){sync_unacked[m.id]=unacked;sync_started=now;}
+            // The whole state has arrived and the guest answered Begin, yet it never reports Ready (its restore
             // hung): remove it rather than hold the party for the rest of the sync timeout.
-            if(offset>=sync_state.size()&&!sync_ready.count(m.id)) {
+            if(offset>=sync_state.size()&&unacked==0&&!sync_ready.count(m.id)) {
                 auto& done=sync_sent_done[m.id];
                 if(!done)done=std::max<uint64_t>(1,now);
                 else if(now-done>=kSyncReadyMs&&!sync_kicked.count(m.id)) {

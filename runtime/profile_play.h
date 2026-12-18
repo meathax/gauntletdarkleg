@@ -8,8 +8,8 @@
 //    game's own entry buffers and the result is taken at once; the game then finds or makes the passport
 //    as for typed letters (src/game/passport_entry.c). The "enter your initials" and "enter your password"
 //    voices and the "passport found" voice are not played; the entry countdown numbers are not drawn.
-//  - A hero block to bring in (a local hero's progress made in an online party, or an online party member's
-//    hero) is written into the slot's passport block (G_PP_BLOCKS) just before the game loads it from there.
+//  - A hero block to bring in (recovery or online progress) is written into the slot's passport block
+//    (G_PP_BLOCKS) just before the game loads it from there.
 //  - The full name instead of the three initials above the hero (PlayerDrawInitials) and on the level-end
 //    board (StatsDrawName). The bottom HUD keeps the initials: the name's first three characters.
 //  - No time limits (`no_timers`): the character select count-down never runs out and is not shown, an
@@ -18,6 +18,7 @@
 // Everything a hook does depends only on guest state and the seat table, so every PC of an online party
 // does the same at the same instruction (the seat table travels with the party's checkpoints).
 #include "console_play.h"
+#include "save_profile.h"
 #include <atomic>
 #include <cstdint>
 #include <string>
@@ -52,7 +53,7 @@ struct Seat {
     bool set=false;
     std::string name,initials,code;
     std::vector<uint8_t> inject;   // a block to bring in (empty: none)
-    bool inject_found=false;       // bring it in over a passport the game found too (a local hero; online only a new one)
+    bool inject_found=false;       // also replace a valid local passport with pending party progress
     bool online=false;             // an online party member: its progress is always "pending" for its own PC
 };
 // Any thread.
@@ -68,14 +69,14 @@ bool apply_table(const std::vector<uint8_t> &table);
 
 // Simulation thread, every host poll: the blocks of the seated slots this PC keeps (`owned` bit mask) whose
 // passport block changed since the last call (the game packed and saved it).
-struct Capture { int slot=-1; std::string name; std::vector<uint8_t> block; bool pending=false; };
+using Capture=profile::Capture;
 std::vector<Capture> poll(const console::Ram &ram,unsigned owned);
 // Simulation thread: forget what was captured and brought in (a board reset, a checkpoint).
 void reset_tracking();
 
 // ---- Player slot on the character select screen (docs/pc_front_end.md, "Player slot": LB / RB).
 // A choosing player (record state 4 while the game is on its select screen, state 0x400A) moves to a free slot
-// (record state 0, not in the game): the game's whole player record, the slot's passport block and class table and
+// (record state 0, not in the game): the whole player record, passport index, active entry, block, class table and
 // the in-game bit change places with the free slot's, and the hero's seat goes with them. The game then loads the
 // character data and the panel of the new slot itself (record +0x960 = 0, as after a continue), and the game's own
 // HudPanelSet / PlayerPanelSetup are run for the slot left behind so its panel is an empty one again. It happens at

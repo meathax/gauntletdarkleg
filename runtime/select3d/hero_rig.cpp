@@ -165,7 +165,7 @@ int HeroRig::find_seq(const char* n) const {
 }
 
 // ---- the private RAM
-HeroStore::HeroStore() : ram_(kGuestRamSize, 0) {}
+HeroStore::HeroStore(int first_model) : ram_(kGuestRamSize, 0), models_(std::clamp(first_model, 0, 256)) {}
 // Offsets inside model / animation files are data: an address outside the private RAM is ignored (read as 0).
 void HeroStore::w32(uint32_t a, uint32_t v) { if (GuestRam(ram_.data()).ok(a)) std::memcpy(p(a), &v, 4); }
 void HeroStore::wf(uint32_t a, float v) { if (GuestRam(ram_.data()).ok(a)) std::memcpy(p(a), &v, 4); }
@@ -421,6 +421,14 @@ void HeroStore::pose(HeroRig& rig, int seq, float frame, const Mat34& placement)
     frame = std::clamp(frame, -1.0e6f, 1.0e6f);
     std::memcpy(p(rig.player_node + 0x3C), placement.data(), 48);
     if (seq < 0 || seq >= int(rig.seqs.size())) seq = rig.idle_seq;
+    // Mirror the live player's AnimState::seq in this private preview RAM.
+    // Walk, run, rest and guard corrections also drive the fitted outfits.
+    for (unsigned slot = 0; slot < 4; ++slot) {
+        const uint32_t record = G_PLAYERS + slot * PLAYER_STRIDE;
+        if (s.u32(record + 0x0C) != rig.player_node) continue;
+        const int16_t clip = int16_t(seq);
+        std::memcpy(p(record + 0x6E), &clip, sizeof(clip));
+    }
     const int frames = seq >= 0 && seq < int(rig.seqs.size()) ? rig.seqs[size_t(seq)].frames : 1;
     uint32_t tables[3] = {s.u32(rig.data_header), s.u32(rig.data_header + 4), s.u32(rig.data_header + 8)};
     const uint32_t key_base = s.u32(rig.data_header + 12);

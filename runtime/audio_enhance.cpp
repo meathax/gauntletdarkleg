@@ -328,18 +328,28 @@ private:
         designed_band = band;
         const double fc = 0.474 * band, beta = 10.0, i0b = bessel_i0(beta);
         table.assign(size_t(kPhases + 1) * kTaps, 0.0f);
-        for (int p = 0; p <= kPhases; ++p) {
+        // Complementary phases have opposite offsets at reversed taps. Share the even
+        // Kaiser window, keeping each signed sinc and the original summation order.
+        double window[kTaps];
+        auto design_phase = [&](int p, bool mirror) {
             double row[kTaps], sum = 0;
             for (int k = 0; k < kTaps; ++k) {
                 const double tau = double(p) / kPhases + kHalf - 1 - k;   // input samples from the output instant
-                const double u = tau / kHalf;
-                const double w = std::abs(u) >= 1 ? 0 : bessel_i0(beta * std::sqrt(1 - u * u)) / i0b;
+                if (!mirror) {
+                    const double u = tau / kHalf;
+                    window[k] = std::abs(u) >= 1 ? 0 : bessel_i0(beta * std::sqrt(1 - u * u)) / i0b;
+                }
+                const double w = window[mirror ? kTaps - 1 - k : k];
                 const double x = 2 * fc * tau;
                 const double s = x == 0 ? 1 : std::sin(kPi * x) / (kPi * x);
                 row[k] = 2 * fc * s * w;
                 sum += row[k];
             }
             for (int k = 0; k < kTaps; ++k) table[size_t(p) * kTaps + k] = float(row[k] / sum);  // unity DC on every phase
+        };
+        for (int p = 0; p <= kPhases / 2; ++p) {
+            design_phase(p, false);
+            if (p != kPhases - p) design_phase(kPhases - p, true);
         }
         delta.assign(size_t(kPhases) * kTaps, 0.0f);
         for (size_t i = 0; i < delta.size(); ++i) delta[i] = table[i + kTaps] - table[i];

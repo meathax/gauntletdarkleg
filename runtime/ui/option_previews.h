@@ -88,12 +88,18 @@ bool load_manifest(const std::filesystem::path &folder,Manifest &manifest);
 int remove_stale(const std::filesystem::path &folder,const std::string &version);
 
 // ---- What the menu shows for an option.
+struct FolderIndex {
+    std::vector<std::string> files; // sorted filenames in `folder` ending with ".<version>.png"
+    bool has(const std::string &filename) const;
+};
+FolderIndex scan_folder(const std::filesystem::path &folder,const std::string &version);
+
 struct OptionPreview {
     enum class Status { None,Ready,Pending,Skipped,NoChange } status=Status::None;
     std::filesystem::path off,on;
     std::string off_label,on_label,note;
 };
-OptionPreview preview_for(const std::string &option,const std::filesystem::path &folder,const std::string &version,const Manifest &manifest,bool job_running);
+OptionPreview preview_for(const std::string &option,const std::filesystem::path &folder,const std::string &version,const Manifest &manifest,bool job_running,const FolderIndex *index=nullptr);
 
 // ---- The background job (one at a time per process).
 struct JobConfig {

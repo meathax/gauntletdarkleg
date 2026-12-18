@@ -3,7 +3,9 @@
 // Native/default mode calls the pinned function directly and never enters here.
 struct gdl_scanline_filter {
     bool valid = false;
-    gdl::graphics::AnisotropicFootprint footprint;
+    unsigned taps;
+    double step_s, step_t, project;
+    s32 lod;
 };
 static rgbaint_t gdl_fetch_anisotropic(rasterizer_texture &texture,
     reg_texture_mode mode, const dither_helper &dither, s32 x,
@@ -47,16 +49,22 @@ static rgbaint_t gdl_fetch_anisotropic(rasterizer_texture &texture,
             sx = dsdx / scale; sy = dsdy / scale;
             tx = dtdx / scale; ty = dtdy / scale;
         }
-        cache.footprint = gdl::graphics::anisotropic_footprint(sx, sy, tx, ty, maximum);
+        const auto footprint = gdl::graphics::anisotropic_footprint(sx, sy, tx, ty, maximum);
         cache.valid = !perspective || (dwdx == 0 && dwdy == 0);
+        cache.taps = footprint.taps;
+        if (cache.taps > 1) {
+            cache.step_s = footprint.axis_s * footprint.major * scale / cache.taps;
+            cache.step_t = footprint.axis_t * footprint.major * scale / cache.taps;
+            cache.lod = fast_log2(footprint.minor, 0);
+            cache.project = 256.0 / scale;
+        }
     }
-    const auto& footprint = cache.footprint;
-    if (footprint.taps <= 1) return original();
-    const double step_s = footprint.axis_s * footprint.major * scale / footprint.taps;
-    const double step_t = footprint.axis_t * footprint.major * scale / footprint.taps;
-    const double midpoint = (footprint.taps - 1) * 0.5;
-    const s32 selected_lod = fast_log2(footprint.minor, 0);
-    const double coordinate_scale = 256.0 / scale;
+    const unsigned taps = cache.taps;
+    if (taps <= 1) return original();
+    const double step_s = cache.step_s, step_t = cache.step_t;
+    const double midpoint = (taps - 1) * 0.5;
+    const s32 selected_lod = cache.lod;
+    const double coordinate_scale = cache.project;
     for (double endpoint : {-midpoint, midpoint}) {
         const double ss = (s + endpoint * step_s) * coordinate_scale;
         const double tt = (t + endpoint * step_t) * coordinate_scale;
@@ -70,7 +78,7 @@ static rgbaint_t gdl_fetch_anisotropic(rasterizer_texture &texture,
     const reg_texture_mode filtered_mode((mode.raw() | 6u) & ~1u);
     unsigned a = 0, r = 0, g = 0, b = 0;
     s32 center_lod = selected_lod;
-    for (unsigned tap = 0; tap < footprint.taps; ++tap) {
+    for (unsigned tap = 0; tap < taps; ++tap) {
         const double distance = double(tap) - midpoint;
         s32 tap_lod = selected_lod;
         const auto color = texture.fetch_texel(filtered_mode, dither, x,
@@ -79,7 +87,10 @@ static rgbaint_t gdl_fetch_anisotropic(rasterizer_texture &texture,
         center_lod = tap_lod;
     }
     lod = center_lod;
-    const unsigned half = footprint.taps / 2;
-    return rgbaint_t(s32((a + half) / footprint.taps), s32((r + half) / footprint.taps),
-                     s32((g + half) / footprint.taps), s32((b + half) / footprint.taps));
+    // Exact division for every channel sum: numerator <= 4088 and
+    // reciprocal error < 1/65536, below the smallest 1/16 step.
+    static constexpr unsigned inv[] = {0, 0, 32768, 21846, 16384, 13108, 10923, 9363,
+        8192, 7282, 6554, 5958, 5462, 5042, 4682, 4370, 4096};
+    const auto average = [taps](unsigned sum) { return s32(((sum + taps / 2) * inv[taps]) >> 16); };
+    return rgbaint_t(average(a), average(r), average(g), average(b));
 }

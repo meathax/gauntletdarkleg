@@ -1,5 +1,6 @@
 #include "gdl_runtime.h"
 #include "analog_movement.h"
+#include "player_contact.h"
 #include "splitscreen.h"
 #include "cheats.h"
 #include "code_characters.h"
@@ -142,6 +143,13 @@ void advance_derived_cpu_registers(recomp_context *ctx,uint64_t delta) {
 // Host C++ throws used for guest control transfers (GDL_CLOCK_STATS=1 prints them at exit). Each one
 // unwinds the native stack of generated code back to gdl_dispatch.
 uint64_t throw_counts[34]={}; // [0..31] guest exception code, [32] gdl_transfer, [33] interpreted modified word
+// Entry words the guest (or a port patch such as the widescreen gameplay variants) rewrote: gdl_dispatch runs them on
+// the interpreter. The first time, the chunk's own hook finds the difference and throws; the address and the live
+// word are then remembered here, and while RAM still holds that word the dispatcher goes to the interpreter
+// directly (benchmark1's crowd fight threw 2.9 million times in 175 s, about 16000 a second, before this).
+struct ModifiedEntry { uint32_t pc, word; };
+ModifiedEntry modified_entries[1024]={};
+uint64_t modified_entry_shortcuts=0;
 #if defined(_WIN32) && defined(__x86_64__)
 // Fast guest exception transfer (2026-11-24, agent perf). A guest exception (almost always an interrupt,
 // about 1,200 per game second) abandons every native frame between gdl_dispatch and the instruction hook.
@@ -156,8 +164,10 @@ uint64_t throw_counts[34]={}; // [0..31] guest exception code, [32] gdl_transfer
 // _setjmp, which the throw does not do; the values live at the jump are carried across and put back.
 #define GDL_FAST_TRANSFER 1
 struct FastTransfer { jmp_buf jump; uintptr_t limit; unsigned mxcsr; unsigned short x87; };
+uint64_t modified_fast_transfers=0;    // rewritten entry words that reached gdl_dispatch by the jump instead of a throw
 FastTransfer *armed_transfer=nullptr;  // innermost gdl_dispatch while it runs generated code, else null
 uint64_t fast_transfer_counts[2]={};   // taken, fell back to the throw
+uint64_t transfer_walk_counts[2]={};   // frame proofs answered from the per-address cache, done with the system unwinder
 const bool fast_transfer_enabled=[]{const char *v=std::getenv("GDL_FAST_TRANSFER");return !(v&&*v=='0');}();
 #endif
 [[noreturn]] __attribute__((noinline)) void guest_exception(recomp_context *ctx,unsigned code,uint32_t pc,uint32_t address,bool refill=false) {
@@ -212,6 +222,30 @@ const bool fast_transfer_enabled=[]{const char *v=std::getenv("GDL_FAST_TRANSFER
     }
     throw gdl::Stop("guest_exception","guest exception "+std::to_string(code)+"; vector "+hex32(vector),pc,address);
 }
+// A chained transfer (jal from translated code) reaches a rewritten entry word in the instruction hook on every
+// call: the widescreen gameplay variant of EnemyIsOnScreen alone is entered about a million times in benchmark1,
+// and the "modified_instruction" throw cost 8% of the simulation thread (2026-12-17 profile). When the frames up
+// to gdl_dispatch are clean, jump there instead with value 2 (same proof and landing as the interrupt transfer);
+// the dispatcher then runs the live word at ctx->pc on the interpreter, exactly what its catch of that stop does.
+// Returns when the jump is not possible (the caller then throws as before). Called from the hook itself, like
+// guest_exception, so that the proof starts at the same depth; not noexcept for the same reason (a call site
+// without a table entry counts as unwind work).
+__attribute__((noinline)) void modified_instruction_transfer(gdl::Machine &m,uint32_t pc,uint32_t loaded) {
+#ifdef GDL_FAST_TRANSFER
+    if(m.ctx.in_delay_slot||m.ctx.pc!=pc||!gdl::guest_interp_eligible(m,pc))return;
+    if(FastTransfer *t=armed_transfer) {
+        if(gdl_transfer_frames_clean(t->limit)) {
+            m.trace_event("modified_instruction",pc,pc,loaded);
+            ++modified_fast_transfers;armed_transfer=nullptr;
+            t->mxcsr=_mm_getcsr();
+            __asm__ volatile("fnstcw %0":"=m"(t->x87));
+            longjmp(t->jump,2);
+        }
+    }
+#else
+    (void)m;(void)pc;(void)loaded;
+#endif
+}
 // Out of line: a std::string temporary in a throw expression gives the instruction hook a cleanup
 // handler, and a handler-bearing frame keeps every interrupt on the slow C++ throw (FastTransfer).
 [[noreturn]] __attribute__((noinline,cold)) void guest_crash_stop(const gdl::Machine &m) {
@@ -235,7 +269,6 @@ bool enabled_irq_pending(const recomp_context *ctx) {
     return (status&SR_IE)&&!(status&(SR_EXL|SR_ERL))&&(pending&status&0xff00);
 }
 // CPU to board clock: a CPU cycle is 2/bus_divisor bus ticks (5: the arcade's 250 MHz CPU on its 100 MHz bus).
-// A larger divisor is the emulated CPU clock multiplier (Machine::set_cpu_clock_multiplier, runtime/game_rate.h).
 inline uint64_t bus_ticks_of(const gdl::Machine &m,uint64_t remainder,uint64_t cycles) {
     const uint64_t d=m.bus_divisor;return d==5?(remainder+cycles*2)/5:(remainder+cycles*2)/d;
 }
@@ -312,7 +345,7 @@ inline void advance_retired_cycles(gdl::Machine &m,recomp_context *ctx,uint64_t 
     // excludes all DMA, IRQ, FIFO, audio and other board event boundaries.
     ctx->cycles+=delta;
     if(ctx->compare_scheduled&&ctx->cycles>=ctx->compare_deadline) {
-        ctx->timer_irq=1;++m.timer_expiries;ctx->compare_scheduled=0;
+        ctx->timer_irq=1;ctx->compare_scheduled=0;
     }
     if(m.bus_clock_deferred&&delta<=m.bus_quiet_cycles) {
         m.bus_quiet_cycles-=delta;m.deferred_bus_cycles+=delta;
@@ -480,10 +513,17 @@ Machine::~Machine() {
         out.write(reinterpret_cast<const char*>(coverage.data()),std::streamsize(coverage.size()));
     }
     if(refusal_stats){
-        std::fprintf(stderr,"HOST THROWS transfer=%llu modified_word=%llu guest exceptions by code:",(unsigned long long)throw_counts[32],(unsigned long long)throw_counts[33]);
+        std::fprintf(stderr,"HOST THROWS transfer=%llu modified_word=%llu (%llu without a throw) guest exceptions by code:",(unsigned long long)throw_counts[32],(unsigned long long)throw_counts[33],(unsigned long long)(modified_entry_shortcuts+
+#ifdef GDL_FAST_TRANSFER
+            modified_fast_transfers
+#else
+            0
+#endif
+            ));
         for(unsigned n=0;n<32;++n)if(throw_counts[n])std::fprintf(stderr," %u=%llu",n,(unsigned long long)throw_counts[n]);
 #ifdef GDL_FAST_TRANSFER
         std::fprintf(stderr,"; fast transfers %llu, thrown after a handler-bearing frame %llu",(unsigned long long)fast_transfer_counts[0],(unsigned long long)fast_transfer_counts[1]);
+        std::fprintf(stderr,"; frame proofs cached %llu, unwound %llu",(unsigned long long)transfer_walk_counts[0],(unsigned long long)transfer_walk_counts[1]);
         for(const auto &b:gdl_transfer_blockers)if(b.count)std::fprintf(stderr," [rva 0x%x depth %u: %llu]",b.rva,b.depth,(unsigned long long)b.count);
 #endif
         std::fprintf(stderr,"%c",10);
@@ -509,20 +549,6 @@ Machine::~Machine() {
 uint64_t Machine::time_cycles() const {
     if(ctx.cycles<time_cycle_base)return ctx.cycles;   // a state from before the last change was loaded
     return time_base+(ctx.cycles-time_cycle_base)*5/bus_divisor;
-}
-void Machine::set_cpu_clock_multiplier(unsigned multiplier) {
-    multiplier=std::clamp(multiplier,1u,4u);
-    const uint64_t divisor=5ull*multiplier;
-    if(divisor==bus_divisor)return;
-    // Publish every retired cycle at the old ratio first, then restart the deferred bus credit at the new one.
-    materialize_cpu_clock();
-    flush_deferred_bus_cycles(*this,&ctx);
-    if(ctx.cycles>=time_cycle_base)time_base+=(ctx.cycles-time_cycle_base)*5/bus_divisor;
-    time_cycle_base=ctx.cycles;
-    ctx.bus_remainder=ctx.bus_remainder*divisor/bus_divisor;   // the same fraction of a bus tick
-    if(ctx.bus_remainder>=divisor)ctx.bus_remainder=divisor-1;
-    bus_divisor=divisor;
-    quiet_hooks_armed=false;bus_quiet_cycles=0;
 }
 
 void Machine::materialize_cpu_clock() {
@@ -561,10 +587,7 @@ void Machine::attach_disk(const std::string &path) {
         if(!m.options.diagnostic_clock&&!m.options.mame_interpreter_costs)
             gdl_fail(&m.ctx,"device CPU wait requires an external scheduler or an explicit clock profile",m.ctx.pc,cycles);
         m.trace_event("device_cpu_wait",m.ctx.pc,0,cycles);
-        // Device waits are board time: a faster emulated CPU spends more of its cycles in them.
-        const uint64_t scaled=uint64_t(cycles)*(m.bus_divisor/5);
-        m.device_wait_cycles+=scaled;
-        gdl_advance_cycles(&m.ctx,scaled);
+        gdl_advance_cycles(&m.ctx,cycles);
     },this);
     gdl_hardware_set_reset_callback([](unsigned line,bool asserted,void *opaque){
         auto &m=*static_cast<Machine*>(opaque);
@@ -977,6 +1000,12 @@ void gdl_overflow(recomp_context *ctx,uint32_t pc) { guest_exception(ctx,12,pc,0
 
 void gdl_dispatch(uint8_t *rdram,recomp_context *ctx,uint32_t target) {
     auto &m=machine(ctx);
+    // Untranslated RAM code (see guest_interp.h): a straight run of units stays in the interpreter until the PC
+    // reaches translated code again. GDL_INTERP_RUN=0 goes back to one unit per dispatch (A/B only; same guest state).
+    static const bool interp_run=[]{const char *v=std::getenv("GDL_INTERP_RUN");return !(v&&*v=='0');}();
+    const auto interpret_from=[](uint8_t *r,recomp_context *c,uint32_t at){
+        if(interp_run)gdl::guest_interpret_run(r,c,at);else gdl::guest_interpret(r,c,at);
+    };
     ctx->pc=target;
 #ifdef GDL_FAST_TRANSFER
     // Disarmed except around the generated-code call below; the outer value comes back however this returns.
@@ -1009,18 +1038,37 @@ void gdl_dispatch(uint8_t *rdram,recomp_context *ctx,uint32_t target) {
             // interpreter, one unit per dispatch, until the PC reaches
             // translated code again. GDL_STOP_ON_UNTRANSLATED=1 restores the
             // stop. See runtime/guest_interp.h.
-            if(gdl::guest_interp_eligible(m,pc)) { gdl::guest_interpret(rdram,ctx,pc); continue; }
+            if(gdl::guest_interp_eligible(m,pc)) { interpret_from(rdram,ctx,pc); continue; }
             throw gdl::Stop("missing_translation","no generated code chunk contains "+hex32(pc),pc,pc);
+        }
+        if(const ModifiedEntry &known=modified_entries[(pc>>2)&1023];known.pc==pc) [[unlikely]] {
+            // Same decision the chunk's hook and the catch below reach: not a delay slot, the live word is still the
+            // rewritten one (the generated word is fixed, so it still differs), and the interpreter takes this address.
+            // guest_interpret() runs the identical per-instruction hook, with the live word, before it executes.
+            uint32_t physical;
+            if(!m.trace&&!(ctx->previous_was_branch&&pc==ctx->previous_pc+4)&&direct_ram_address<4>(m,pc,physical)&&
+               read_ram_word<uint32_t>(m.ram.data()+physical)==known.word&&gdl::guest_interp_eligible(m,pc)) {
+                ++throw_counts[33];++modified_entry_shortcuts;
+                interpret_from(rdram,ctx,pc);continue;
+            }
         }
         uint64_t before=ctx->instructions;
 #ifdef GDL_FAST_TRANSFER
         if(fast_transfer_enabled) {
             jump.limit=reinterpret_cast<uintptr_t>(&jump);
             // Landing here is the catch(GuestTransfer) below: ctx->pc already holds the vector.
-            if(_setjmp(jump.jump,nullptr)) {
+            if(const int landed=_setjmp(jump.jump,nullptr)) {
                 _mm_setcsr(jump.mxcsr);
                 __asm__ volatile("fldcw %0"::"m"(jump.x87));
-                armed_transfer=nullptr;continue;
+                armed_transfer=nullptr;
+                if(landed==2) {
+                    // modified_instruction_transfer: the same steps as the catch of that stop below.
+                    const uint32_t at=ctx->pc;
+                    if(uint32_t physical;direct_ram_address<4>(m,at,physical))
+                        modified_entries[(at>>2)&1023]={at,read_ram_word<uint32_t>(m.ram.data()+physical)};
+                    ++throw_counts[33];interpret_from(rdram,ctx,at);
+                }
+                continue;
             }
             armed_transfer=&jump;
         }
@@ -1036,7 +1084,9 @@ void gdl_dispatch(uint8_t *rdram,recomp_context *ctx,uint32_t target) {
 #ifdef GDL_FAST_TRANSFER
             armed_transfer=nullptr;
 #endif
-            ++throw_counts[33];gdl::guest_interpret(rdram,ctx,s.pc);continue;
+            if(uint32_t physical;direct_ram_address<4>(m,s.pc,physical))
+                modified_entries[(s.pc>>2)&1023]={s.pc,read_ram_word<uint32_t>(m.ram.data()+physical)};
+            ++throw_counts[33];interpret_from(rdram,ctx,s.pc);continue;
         }
 #ifdef GDL_FAST_TRANSFER
         armed_transfer=nullptr;
@@ -1234,7 +1284,7 @@ void fast_forward_count_iterations(gdl::Machine &m,recomp_context *ctx,uint32_t 
     advance_retired_cycles(m,ctx,elapsed);
     ctx->previous_pc=pc+16;ctx->previous_instruction=words[4];ctx->previous_was_branch=0;
     ctx->branch_pc=pc+12;ctx->in_delay_slot=0;
-    ++m.idle_batches;m.idle_iterations+=iterations;m.idle_instructions+=instructions;m.idle_cycles[0]+=elapsed;
+    ++m.idle_batches;m.idle_iterations+=iterations;m.idle_instructions+=instructions;
 }
 
 void fast_forward_idle_iterations(recomp_context *ctx,uint32_t pc,uint32_t raw) {
@@ -1330,7 +1380,7 @@ void fast_forward_idle_iterations(recomp_context *ctx,uint32_t pc,uint32_t raw) 
     ctx->in_delay_slot=0;
     // All skipped instructions, including the final delay slot, have retired.
     // The caller now accepts the original first instruction of the next loop.
-    ++m.idle_batches;m.idle_iterations+=iterations;m.idle_instructions+=elapsed;m.idle_cycles[tick?2:1]+=elapsed;
+    ++m.idle_batches;m.idle_iterations+=iterations;m.idle_instructions+=elapsed;
 }
 
 // Refill only on an ordinary hook after all callbacks and this acceptance.
@@ -1376,9 +1426,7 @@ void rearm_after_bus_access(gdl::Machine &m,recomp_context *ctx) {
     if(m.quiet_hooks_armed||m.deferred_bus_cycles||!m.executing||!m.bus_clock_deferred||
        !m.cp0_clock_deferred||ctx->bus_remainder>=m.bus_divisor)return;
     constexpr uint64_t maximum=65536;
-    // Divisor 10 is the 2x CPU clock of the 60 Hz game rate, where this runs after every device access: the cap is
-    // the same expression as ticks_cap with the divisor a constant (no division instruction).
-    const uint64_t cap=m.bus_divisor==10?(maximum*2+9)/10:ticks_cap(m,maximum);
+    const uint64_t cap=ticks_cap(m,maximum);
     const uint64_t quiet=std::min<uint64_t>(gdl_hardware_quiet_bus_ticks(),cap);
     m.bus_quiet_cycles=std::min<uint64_t>(maximum,cycles_within_ticks(m,quiet,ctx->bus_remainder));
     arm_quiet_instruction_hooks(m,ctx);
@@ -1435,7 +1483,7 @@ void step_predecoded(recomp_context *ctx,uint32_t pc,uint32_t raw,uint32_t metad
             if((uint64_t)physical+4>m.ram.size()) gdl_fail(ctx,"translated PC is outside loaded RAM",pc,physical);
         }
         const uint32_t loaded=read_ram_word<uint32_t>(m.ram.data()+physical);
-        if(loaded!=raw)modified_instruction_stop(m,pc,loaded,raw);
+        if(loaded!=raw){modified_instruction_transfer(m,pc,loaded);modified_instruction_stop(m,pc,loaded,raw);}
     }
     // Successful retirement already refreshed IRQs after all device callbacks.
     // The checks and RAM-only fetch above cannot change a hardware IRQ source.
@@ -1803,10 +1851,9 @@ public:
 
 extern "C" {
 uint8_t gdl_cheat_unlock_characters=0;
-uint8_t gdl_game_rate_60=0;
 uint8_t gdl_code_characters=0;
 }
-static gdl::cheats::TurboLatch g_cheat_turbo; // simulation thread only
+static auto &g_cheat_turbo=gdl::cheats::turbo_latch; // simulation thread only
 static int g_code_name_pending=-1;            // simulation thread: code character whose name the next TextDraw shows
 namespace gdl::console { int code_name_pending(){return g_code_name_pending;} void set_code_name_pending(int k){g_code_name_pending=k;} }
 // A player moved to another slot on the select screen (runtime/profile_play.h move_player): the per-slot host state
@@ -1899,7 +1946,12 @@ static void code_characters_step(gdl::Machine &m,recomp_context *ctx,uint32_t pc
         ctx->r17=uint64_t(int64_t(C::step_choice(st,p,latched,int32_t(uint32_t(ctx->r17)),bases(),twin)));
         return;
     }
-    if(raw==C::kAndiV1Turbo&&C::same_site(pc,C::kTurboTestA)) {
+    if(raw==C::kLwV0Choice||raw==C::kSwV0Character) {
+        const int p=int(uint32_t(ctx->r19));
+        if(C::enabled(gdl_code_characters,p)&&(read32(C::kGameState)&0xF000u)!=0x8000u)
+            C::companion_step(st,p,C::companion_choices[size_t(p)],pc,raw,ctx->r17,ctx->r5,ctx->r2);
+    }
+    else if(raw==C::kAndiV1Turbo&&C::same_site(pc,C::kTurboTestA)) {
         const int p=int(uint32_t(ctx->r19));                    // s3 = player index, s7 = its latched switches
         if(!C::enabled(gdl_code_characters,p))return;
         C::leave_vertical(st,p,read32(uint32_t(ctx->r23)));
@@ -1925,24 +1977,30 @@ static void code_characters_step(gdl::Machine &m,recomp_context *ctx,uint32_t pc
             ctx->r6=uint64_t(int64_t(int32_t(read32(C::kColourNames+model_slot*4u))));
     }
 }
-extern "C" {
-void gdl_cheat_turbo_reset(void){g_cheat_turbo={};}
-void gdl_step(recomp_context *ctx,uint32_t pc,uint32_t raw) {
-    gdl_step_predecoded(ctx,pc,raw,GDL_INSTRUCTION_METADATA(raw));
-}
-void gdl_step_predecoded(recomp_context *ctx,uint32_t pc,uint32_t raw,uint32_t metadata) {
-    auto &m=machine(ctx);
-    if(m.refusal_stats&&m.quiet_state.fast_refusals!=m.refusals_seen) {
-        // A refused block entry runs its hooked companion, whose first hook is
-        // this one: the state is still what the admission test saw.
-        m.refusals_seen=m.quiet_state.fast_refusals;
-        const uint32_t status=uint32_t(ctx->cp0[12]);
-        uint32_t physical;
-        const bool changed=direct_ram_address<4>(m,pc,physical)&&read_ram_word<uint32_t>(m.ram.data()+physical)!=raw;
-        const unsigned reason=!m.quiet_hooks_armed?0u:changed?2u:ctx->previous_was_branch?3u:ctx->llbit?4u:
-            (status&0x18u)?5u:(!ctx->pending_cycles&&(status&7u)==1u&&(uint32_t(ctx->cp0[13])&status&0xff00u))?6u:1u;
-        ++m.refusal_reasons[reason];
-    }
+// A refused translated block calls gdl_step_predecoded for every instruction.
+// Only these instruction addresses can change player state. Use low PC bits
+// so cached and uncached aliases always agree. Collisions are harmless since
+// each hook still checks its exact PC. Include new player hook sites here.
+static constexpr unsigned player_hook_index(uint32_t pc) { return (pc >> 2) & 1023u; }
+static constexpr auto player_hook_sites=[] {
+    namespace C=gdl::code_characters;
+    namespace H=gdl::cheats;
+    namespace P=gdl::profile_play;
+    namespace G=gdl::console;
+    std::array<bool,1024> sites{};
+    for(uint32_t pc:{
+        C::kChoiceClamp,C::kTurboTestA,C::kTurboTestB,C::kCompareChoice,C::kStoreCharacter,
+        C::kPlayerLoadModel,C::kHudBtmbkSprintf,C::kStatsNameCall,C::kStatsNameReturn,C::kDrawStringTextDraw,
+        H::kChoiceClamp,H::kTurboTestA,H::kTurboTestB,H::kSelectLevelReturnA,H::kSelectLevelReturnB,
+        0x8001E9F0u,0x8001EBE4u,0x8001FEACu,0x800873BCu,0x800878F8u, // PassportMissing returns
+        P::kNameEntry,P::kCodeEntry,P::kSoundName,P::kSoundCode,P::kSoundOk,P::kDrawName,P::kStatsName,
+        P::kNameNumber,P::kCodeNumber,P::kJoinNumber,P::kSelectCountdown,P::kSelectPrint,
+        P::kMapPrintA,P::kMapPrintB,P::kMapUpdate,
+        G::kPlayerUpdate,G::kHelpTextTest,G::kHelpPauseStore,G::kBuyHealthReturn,G::kContinueReturn
+    })sites[player_hook_index(pc)]=true;
+    return sites;
+}();
+static void player_instruction_hooks(gdl::Machine &m,recomp_context *ctx,uint32_t pc,uint32_t raw) {
     // Cheats "Code characters on the select screen" (runtime/code_characters.h): the cursor's clamp runs
     // before the cheat's twin wrap, which then sees a choice it leaves alone whenever the host handled the move.
     if(__builtin_expect(gdl_code_characters!=0,0))code_characters_step(m,ctx,pc,raw,true);
@@ -1964,41 +2022,50 @@ void gdl_step_predecoded(recomp_context *ctx,uint32_t pc,uint32_t raw,uint32_t m
     // Console play: save injection at PlayerUpdate's entry, gold-priced health, hidden help scrolls (runtime/console_play.h).
     if(__builtin_expect((gdl_console_save_armed|gdl_console_gold_health|gdl_console_hide_notifications)!=0,0))
         gdl::console::step(ctx,{m.ram.data(),m.ram.size()},pc,raw);
-    // 60 Hz game rate (runtime/game_rate.h): FlashEffectStep (0x800764DC) advances phase by
-    // rate * (float)(g_fieldsThisFrame >> 1). At 60 Hz g_fieldsThisFrame == 1 truncates to 0,
-    // stalling flashes forever (leaving dying enemies stuck looping their death animation).
-    if(__builtin_expect(gdl_game_rate_60!=0,0)&&(pc&~0x20000000u)==0x80076514u&&raw==0x4C230020u) {
-        if(m.ram.size()>=0x21CC9Cu&&read_ram_word<uint32_t>(m.ram.data()+0x21CC98u)==1u)
-            GDL_FPR_S(ctx,3)=0.5f;
+}
+extern "C" {
+void gdl_cheat_turbo_reset(void){g_cheat_turbo={};}
+void gdl_step(recomp_context *ctx,uint32_t pc,uint32_t raw) {
+    gdl_step_predecoded(ctx,pc,raw,GDL_INSTRUCTION_METADATA(raw));
+}
+void gdl_step_predecoded(recomp_context *ctx,uint32_t pc,uint32_t raw,uint32_t metadata) {
+    auto &m=machine(ctx);
+    if(m.refusal_stats&&m.quiet_state.fast_refusals!=m.refusals_seen) {
+        // A refused block entry runs its hooked companion, whose first hook is
+        // this one: the state is still what the admission test saw.
+        m.refusals_seen=m.quiet_state.fast_refusals;
+        const uint32_t status=uint32_t(ctx->cp0[12]);
+        uint32_t physical;
+        const bool changed=direct_ram_address<4>(m,pc,physical)&&read_ram_word<uint32_t>(m.ram.data()+physical)!=raw;
+        const unsigned reason=!m.quiet_hooks_armed?0u:changed?2u:ctx->previous_was_branch?3u:ctx->llbit?4u:
+            (status&0x18u)?5u:(!ctx->pending_cycles&&(status&7u)==1u&&(uint32_t(ctx->cp0[13])&status&0xff00u))?6u:1u;
+        ++m.refusal_reasons[reason];
     }
-    // 60 Hz game rate: PlayerFloorStep (0x8003170C) decides whether a step may leave a floor edge, cross to the
-    // next floor or drop, from the length of this frame's step: its probes look one step (plus the body radius)
-    // ahead. With half-length 60 Hz steps a player could no longer cross gaps and edges the arcade's 30 Hz step
-    // crosses (Docks: from the winged lift to the exit platform), and could settle on floors the arcade never
-    // reaches. The routine is therefore given the 30 Hz step (twice this frame's, exact in binary) at both call
-    // sites and the step it hands back is halved again, so the decision is the arcade's and the speed is unchanged.
-    if(__builtin_expect(gdl_game_rate_60!=0,0)) {
-        const uint32_t p=pc&~0x20000000u;
-        const bool call=(p==0x8003480Cu||p==0x80034FB0u)&&raw==0x0C00C5C3u;
-        if(call||p==0x80034814u||p==0x80034FB8u) {
-            const uint32_t vel=(uint32_t(ctx->r29)+0x30u)&0x7FFFFFu;   // the caller's step vector
-            if(m.ram.size()>=0x800000u&&vel<=0x800000u-12u)
-                for(uint32_t i=0;i<12;i+=4) {
-                    float f; std::memcpy(&f,m.ram.data()+vel+i,4);
-                    f*=call?2.0f:0.5f;
-                    std::memcpy(m.ram.data()+vel+i,&f,4);
-                }
+    if(__builtin_expect(player_hook_sites[player_hook_index(pc)],0))
+        player_instruction_hooks(m,ctx,pc,raw);
+    // PlayerSegmentBlock saves its caller at sp+0x84. Only shrink the combined
+    // radius for PlayerAction's push and block probes, never the effect probe.
+    // Apply the same distance to the segment test and the push-out calculation.
+    const uint32_t contact_pc=pc&~0x20000000u;
+    if((contact_pc==0x800323CCu&&raw==0x27A70030u)||(contact_pc==0x800324C4u&&raw==0x46000841u)) {
+        const uint32_t saved_ra=(uint32_t(ctx->r29)+0x84u)&0x7FFFFFu;
+        if(saved_ra+4u<=m.ram.size()) {
+            const auto caller=read_ram_word<uint32_t>(m.ram.data()+saved_ra)&~0x20000000u;
+            if(caller==0x80034518u||caller==0x80034C70u)
+                GDL_FPR_S(ctx,contact_pc==0x800323CCu?0:1)*=gdl::player_contact_scale;
         }
     }
-    // Split-screen co-op (runtime/splitscreen.h): per-player camera passes, stick heading, leash.
-    if(__builtin_expect(gdl_splitscreen!=0,0))gdl::splitscreen::pre(m.ram.data(),m.ram.size(),ctx,pc,raw);
+    // Shared companion play uses camera hooks without enabling split presentation.
+    if(__builtin_expect((gdl_splitscreen|gdl_companion_camera)!=0,0))gdl::splitscreen::pre(m.ram.data(),m.ram.size(),ctx,pc,raw);
     if(!try_quiet_instruction_hook(m,ctx,pc,raw,metadata))
         step_predecoded<false>(ctx,pc,raw,metadata);
     if(__builtin_expect(gdl_splitscreen!=0,0))gdl::splitscreen::post(m.ram.data(),m.ram.size(),ctx,pc,raw);
     // InputDecodeMoves has completed all four records; preserve its combo and
     // button handling, replacing only live stick heading and strength.
-    if(pc==0x80019a74u && raw==0x8fbf0030u)
+    if(pc==0x80019a74u && raw==0x8fbf0030u) {
+        gdl::splitscreen::latch_ai_players();
         gdl::apply_analog_movement(m.ram.data(),m.ram.size());
+    }
     // PlayerActionAnimate entry: pace walk/run cycles to stick deflection.
     else if(pc==0x8006f820u && raw==0x27bdffa8u)
         gdl::apply_analog_locomotion_anim(m.ram.data(),m.ram.size(),uint32_t(ctx->r4));
@@ -2255,7 +2322,7 @@ void gdl_advance_cycles(recomp_context *c,uint64_t delta) {
         // MAME v0.289 arms a one-shot cycle deadline when Compare is written.
         // Its subsequent Count writes do not move that already armed deadline.
         // Equal Compare/Count therefore expires at the next scheduler handoff.
-        if(c->compare_scheduled&&c->cycles>=c->compare_deadline) {c->timer_irq=1;c->compare_scheduled=0;++m.timer_expiries;}
+        if(c->compare_scheduled&&c->cycles>=c->compare_deadline) {c->timer_irq=1;c->compare_scheduled=0;}
     } else {
         uint64_t distance=(uint32_t)(compare-old); if(!distance) distance=UINT64_C(1)<<32;
         if(ticks>=distance) {c->timer_irq=1;c->compare_scheduled=0;}
@@ -2429,29 +2496,169 @@ bool no_landing_pad(const uint8_t *lsda,uint64_t offset) {
     return false;
 }
 }
-__attribute__((noinline)) bool gdl_transfer_frames_clean(uintptr_t limit) noexcept {
+// What the system unwinder reports for one return address is a fixed property of that address when its function
+// keeps no frame register and has no chained unwind information: the distance from the stack pointer to the
+// caller's (always the same number of pushes and the same allocation at that instruction), and whether an
+// unwind passing through has work to do there. The walk below therefore remembers both per address and
+// repeats the proof with one table probe and one stack read per frame; any address it has not seen, and any
+// frame the rule does not cover, sends the whole walk back to the unwinder, which also fills the table.
+// GDL_TRANSFER_WALK_CHECK=1 runs both walks every time and stops the process if they ever disagree.
+namespace {
+struct WalkEntry { DWORD64 rip; uint32_t delta, rva; uint8_t state; };   // state: 0 empty, 1 clean, 2 has unwind work, 3 not cacheable
+// Power of two. A guest interrupt can arrive under any chain of recompiled functions, so the distinct return
+// addresses run into the thousands, not "a few dozen": the earlier 1,024-slot table (filled to half) was full
+// early in play and 61% of the proofs fell back to the system unwinder (2026-12-17, four-player Ice replay:
+// 136,883 unwound against 87,950 cached). Allocated on first use, so only the simulation thread pays for it.
+constexpr unsigned kWalkBits=15,kWalkSlots=1u<<kWalkBits;
+thread_local WalkEntry *walk_table=nullptr;
+thread_local unsigned walk_used=0;
+inline WalkEntry *walk_find(DWORD64 rip) {
+    if(!walk_table) [[unlikely]] {
+        walk_table=static_cast<WalkEntry*>(std::calloc(kWalkSlots,sizeof(WalkEntry)));
+        if(!walk_table)return nullptr;
+    }
+    for(unsigned i=unsigned((rip*0x9E3779B97F4A7C15ull)>>(64-kWalkBits)),n=0;n<kWalkSlots;++n,i=(i+1)&(kWalkSlots-1)) {
+        WalkEntry &e=walk_table[i];
+        if(e.rip==rip||!e.state)return &e;
+    }
+    return nullptr;
+}
+const std::pair<DWORD64,DWORD64> &dispatch_range() {
     static const auto dispatch=[]{
         DWORD64 base=0;
         const auto *f=RtlLookupFunctionEntry(reinterpret_cast<DWORD64>(&gdl_dispatch),&base,nullptr);
         return f?std::pair<DWORD64,DWORD64>{base+f->BeginAddress,base+f->EndAddress}:std::pair<DWORD64,DWORD64>{0,0};
     }();
-    if(!dispatch.first)return false;
-    CONTEXT c;RtlCaptureContext(&c);
+    return dispatch;
+}
+void note_blocker(uint32_t rva,unsigned depth) {
+    for(auto &b:gdl_transfer_blockers)if(!b.count||(b.rva==rva&&b.depth==depth)){b.rva=rva;b.depth=depth;++b.count;break;}
+}
+// The proof by the system unwinder (the reference). Fills the per-address table as it goes.
+bool frames_clean_unwound(CONTEXT c,uintptr_t limit) noexcept {
+    const auto &dispatch=dispatch_range();
     for(unsigned depth=0;depth<4096;++depth) {
         DWORD64 base=0;
         auto *f=RtlLookupFunctionEntry(c.Rip,&base,nullptr);
         if(!f)return false;
         void *data=nullptr;DWORD64 frame=0;
-        const DWORD64 c_ip_before=c.Rip;
+        const DWORD64 c_ip_before=c.Rip,rsp_before=c.Rsp;
         const auto handler=RtlVirtualUnwind(UNW_FLAG_EHANDLER|UNW_FLAG_UHANDLER,base,c.Rip,f,&c,&data,&frame,nullptr);
-        if(handler&&depth>=2&&!(handler==cxx_personality&&no_landing_pad(static_cast<const uint8_t*>(data),c_ip_before-1-(base+f->BeginAddress)))) {
-            const uint32_t rva=uint32_t(f->BeginAddress);
-            for(auto &b:gdl_transfer_blockers)if(!b.count||(b.rva==rva&&b.depth==depth)){b.rva=rva;b.depth=depth;++b.count;break;}
-            return false;
+        const bool work=handler&&!(handler==cxx_personality&&no_landing_pad(static_cast<const uint8_t*>(data),c_ip_before-1-(base+f->BeginAddress)));
+        if(walk_used<kWalkSlots/2)if(WalkEntry *e=walk_find(c_ip_before);e&&!e->state) {
+            // UNWIND_INFO: byte 0 = version | flags << 3, byte 3 = frame register | frame offset << 4.
+            const auto *info=reinterpret_cast<const uint8_t*>(base+(f->UnwindData&~DWORD(1)));
+            const bool fixed=!(f->UnwindData&1)&&(info[0]&7)<=2&&!((info[0]>>3)&UNW_FLAG_CHAININFO)&&!(info[3]&15)&&
+                             c.Rsp>rsp_before&&c.Rsp-rsp_before<(1u<<30);
+            e->rip=c_ip_before;e->delta=uint32_t(c.Rsp-rsp_before);e->rva=uint32_t(f->BeginAddress);
+            e->state=!fixed?3:work?2:1;++walk_used;
         }
+        if(work&&depth>=2){note_blocker(uint32_t(f->BeginAddress),depth);return false;}
         if(c.Rip>=dispatch.first&&c.Rip<dispatch.second)return c.Rsp<limit;
         if(c.Rsp>=limit||!c.Rip)return false;
     }
     return false;
 }
+// The same proof from the table: 1 clean, 0 not clean, -1 not answerable (an address not seen, or not cacheable).
+int frames_clean_cached(DWORD64 rip,DWORD64 rsp,uintptr_t limit,bool record) noexcept {
+    const auto &dispatch=dispatch_range();
+    for(unsigned depth=0;depth<4096;++depth) {
+        const WalkEntry *e=walk_find(rip);
+        if(!e||e->state==0||e->state==3)return -1;
+        if(e->state==2&&depth>=2){if(record)note_blocker(e->rva,depth);return 0;}
+        rsp+=e->delta;
+        if(rsp>limit)return 0;                                   // the return address would lie beyond the dispatcher
+        rip=*reinterpret_cast<const DWORD64*>(rsp-8);
+        if(rip>=dispatch.first&&rip<dispatch.second)return rsp<limit;
+        if(rsp>=limit||!rip)return 0;
+    }
+    return 0;
+}
+const bool walk_check=[]{const char *v=std::getenv("GDL_TRANSFER_WALK_CHECK");return v&&*v=='1';}();
+}
+__attribute__((noinline)) bool gdl_transfer_frames_clean(uintptr_t limit) noexcept {
+    if(!dispatch_range().first)return false;
+    CONTEXT c;RtlCaptureContext(&c);
+    if(walk_check) [[unlikely]] {
+        const int cached=frames_clean_cached(c.Rip,c.Rsp,limit,false);
+        const bool unwound=frames_clean_unwound(c,limit);
+        if(cached>=0&&bool(cached)!=unwound) {
+            std::fprintf(stderr,"GDL_TRANSFER_WALK_CHECK: cached proof %d, unwinder %d\n",cached,int(unwound));
+            std::abort();
+        }
+        ++transfer_walk_counts[cached>=0?0:1];
+        return unwound;
+    }
+    if(const int cached=frames_clean_cached(c.Rip,c.Rsp,limit,true);cached>=0){++transfer_walk_counts[0];return cached!=0;}
+    ++transfer_walk_counts[1];
+    return frames_clean_unwound(c,limit);
+}
+#endif
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <vector>
+namespace gdl {
+// The simulation thread decides the game speed and never waits, so on a hybrid CPU (Intel 12th gen and later: P- and
+// E-cores) it must run on a performance core. Windows normally places an above-normal, high-QoS thread there, but a
+// hidden or covered window, or a burst of normal-priority render and driver threads, can leave it on an efficiency core
+// for whole scheduler quanta (an E-core runs this code ~40% slower). This (1) opts the thread out of EcoQoS
+// (ThreadPowerThrottling EXECUTION_SPEED off: always high QoS) and (2) selects the CPU sets of the highest efficiency
+// class for it. A selected CPU set is a preference the scheduler honours while those cores exist, not a hard
+// affinity. CPUs with one efficiency class (every non-hybrid CPU) are left alone. GDL_SIM_PCORES=0 turns (2) off.
+// Resolved at run time: the toolchain's _WIN32_WINNT hides these Windows 10 functions, and Windows 7/8 lack them.
+namespace cpu_sets {
+using SetInformation=BOOL(WINAPI*)(HANDLE,int,LPVOID,DWORD);
+using GetInformation=BOOL(WINAPI*)(void*,ULONG,PULONG,HANDLE,ULONG);
+using SelectSets=BOOL(WINAPI*)(HANDLE,const ULONG*,ULONG);
+inline FARPROC kernel32(const char *name){HMODULE k=GetModuleHandleW(L"kernel32.dll");return k?GetProcAddress(k,name):nullptr;}
+inline void set_throttling(HANDLE thread,unsigned long control,unsigned long state) {
+    struct {unsigned long version,control_mask,state_mask;} throttling{1u,control,state};
+    if(auto f=reinterpret_cast<SetInformation>(reinterpret_cast<void*>(kernel32("SetThreadInformation"))))
+        f(thread,3/*ThreadPowerThrottling*/,&throttling,sizeof throttling);
+}
+}
+void prefer_performance_cores_for_current_thread() {
+    cpu_sets::set_throttling(GetCurrentThread(),0x1u,0u);   // THREAD_POWER_THROTTLING_EXECUTION_SPEED off
+    if(const char *v=std::getenv("GDL_SIM_PCORES");v&&*v=='0')return;
+    const auto get=reinterpret_cast<cpu_sets::GetInformation>(reinterpret_cast<void*>(cpu_sets::kernel32("GetSystemCpuSetInformation")));
+    const auto select=reinterpret_cast<cpu_sets::SelectSets>(reinterpret_cast<void*>(cpu_sets::kernel32("SetThreadSelectedCpuSets")));
+    if(!get||!select)return;
+    ULONG length=0;
+    get(nullptr,0,&length,GetCurrentProcess(),0);
+    if(!length)return;
+    std::vector<uint8_t> buffer(length);
+    if(!get(buffer.data(),length,&length,GetCurrentProcess(),0))return;
+    BYTE lowest=0xff,highest=0;
+    auto each=[&](auto &&visit){
+        for(ULONG at=0;at+sizeof(DWORD)*2<=length;) {
+            const auto *e=reinterpret_cast<const SYSTEM_CPU_SET_INFORMATION*>(buffer.data()+at);
+            if(!e->Size)break;
+            if(e->Type==CpuSetInformation)visit(e->CpuSet);
+            at+=e->Size;
+        }
+    };
+    each([&](const auto &s){lowest=std::min(lowest,s.EfficiencyClass);highest=std::max(highest,s.EfficiencyClass);});
+    if(lowest>=highest)return;
+    std::vector<ULONG> ids;
+    each([&](const auto &s){if(s.EfficiencyClass==highest)ids.push_back(s.Id);});
+    if(!ids.empty())select(GetCurrentThread(),ids.data(),ULONG(ids.size()));
+}
+// Undoes the above for a thread that becomes background work (main.cpp enter_background_preparation): the process
+// EcoQoS and default core choice apply to it again.
+void release_performance_cores(unsigned long thread_id) {
+    if(HANDLE thread=OpenThread(THREAD_SET_INFORMATION|THREAD_SET_LIMITED_INFORMATION,FALSE,thread_id)) {
+        cpu_sets::set_throttling(thread,0u,0u);   // the system decides again
+        if(auto select=reinterpret_cast<cpu_sets::SelectSets>(reinterpret_cast<void*>(cpu_sets::kernel32("SetThreadSelectedCpuSets"))))select(thread,nullptr,0);
+        CloseHandle(thread);
+    }
+}
+}
+#else
+namespace gdl { void prefer_performance_cores_for_current_thread() {} void release_performance_cores(unsigned long) {} }
 #endif

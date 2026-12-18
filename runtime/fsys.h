@@ -8,6 +8,7 @@
 #include <fstream>
 #include <functional>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <stdexcept>
@@ -52,8 +53,14 @@ public:
     using RawWrite = std::function<void(uint64_t, const void*, size_t)>;
     explicit FsysDisk(const std::filesystem::path& image, unsigned copy = 0,
                       RawRead raw_read = {}, RawWrite raw_write = {});
+    ~FsysDisk();
     FsysDisk(const FsysDisk&) = delete;
     FsysDisk& operator=(const FsysDisk&) = delete;
+
+    // Process-wide shared read-only cache keyed by canonical path + size/mtime (thread-safe).
+    static std::shared_ptr<const FsysDisk> open_shared(const std::string& path, unsigned copy = 0);
+    static std::shared_ptr<const FsysDisk> open_shared(const char* path, unsigned copy = 0);
+    static std::shared_ptr<const FsysDisk> open_shared(const std::filesystem::path& image, unsigned copy = 0);
 
     const std::vector<FsysEntry>& entries() const noexcept { return entries_; }
     const FsysEntry& find(std::string_view path) const;
@@ -63,6 +70,10 @@ public:
     // Reads stop at EOF. Negative offsets cannot be represented by this API.
     size_t pread(std::string_view path, uint64_t offset, void* output, size_t length) const;
     size_t pwrite(std::string_view path, uint64_t offset, const void* input, size_t length);
+    size_t pread_with(std::string_view path, uint64_t offset, void* output, size_t length,
+                      const RawRead& reader) const;
+    size_t pwrite_with(std::string_view path, uint64_t offset, const void* input, size_t length,
+                       const RawWrite& writer) const;
     std::vector<uint8_t> read_file(std::string_view path, uint64_t offset = 0,
         size_t length = std::numeric_limits<size_t>::max()) const;
 
@@ -80,6 +91,17 @@ public:
     static std::string normalize_path(std::string_view path);
 
 private:
+    struct MappedView {
+        const uint8_t* data = nullptr;
+        void* handle = nullptr;
+        MappedView() = default;
+        ~MappedView();
+        MappedView(const MappedView&) = delete;
+        MappedView& operator=(const MappedView&) = delete;
+        void map(const std::filesystem::path& image, uint64_t expected_size);
+        void unmap() noexcept;
+    };
+    MappedView mapped_;
     mutable std::ifstream file_;
     mutable std::mutex file_mutex_;
     RawRead raw_read_;
@@ -94,6 +116,8 @@ private:
 
     FsysHeader parse_header(uint32_t sector, uint32_t inode) const;
     size_t read_header(const FsysHeader& h, uint64_t offset, void* output, size_t length) const;
+    size_t read_header_with(const FsysHeader& h, uint64_t offset, void* output, size_t length,
+                            const RawRead* reader) const;
     void index_tree(uint32_t inode, const std::string& path,
         std::unordered_set<uint32_t>& ancestors);
 };

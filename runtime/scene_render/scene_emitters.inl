@@ -62,12 +62,13 @@ struct HeroHeldItem {
     HeroHeldKind kind = kHeldNone;
     uint8_t character = 0;   // 0..15 (2=wiz, 6=sor, 7=jes, 10=jac, 14=med, 15=hye)
     uint8_t player_idx = 0;
+    int wizard_palette = -1;
 };
 
 // Collects held light/FX nodes from live player records (0x8021E3F0 + p * 0x964):
 //   +0x630 CFGLOW    -> Wizard / Jackal / secret Wizards left-hand magic orb
 //   +0x638 WEAP_HOLD -> Sorceress / Medusa / Jackal / crystal-staff Wizard wand/staff, Jester / Hyena lit bomb
-static size_t collect_hero_held_items(const GuestRam& ram, HeroHeldItem out[8]) {
+size_t collect_hero_held_items(const GuestRam& ram, HeroHeldItem (&out)[12]) const {
     constexpr uint32_t kPlayerBase = 0x8021E3F0u, kPlayerStride = 0x964u;
     size_t n = 0;
     for (uint32_t p = 0; p < 4u; ++p) {
@@ -77,11 +78,20 @@ static size_t collect_hero_held_items(const GuestRam& ram, HeroHeldItem out[8]) 
         const uint32_t knd = ch & 7u;
         const uint32_t cfglow = ram.u32(rec + 0x630u);
         const uint32_t weap = ram.u32(rec + 0x638u);
-        if (cfglow && n < 8) out[n++] = {cfglow, kHeldMagicOrb, static_cast<uint8_t>(ch & 15u), static_cast<uint8_t>(p)};
-        if (weap && n < 8) {
+        if (cfglow) {
+            // Preserve the original held-node lifetime and all alternate costumes.
+            out[n++] = {cfglow, kHeldMagicOrb, static_cast<uint8_t>(ch & 15u),
+                        static_cast<uint8_t>(p), ch == 2u ? static_cast<int>(p) : -1};
+        }
+        if (weap) {
             if (knd == 7u) out[n++] = {weap, kHeldBombFuse, static_cast<uint8_t>(ch & 15u), static_cast<uint8_t>(p)};
             else if (knd == 6u || knd == 2u) out[n++] = {weap, kHeldMagicStaff, static_cast<uint8_t>(ch & 15u), static_cast<uint8_t>(p)};
         }
+        // The skull and bone wands are part of the fitted left hands.
+        // They remain present when the throwable in the other hand leaves.
+        const auto& h=heroes[p];
+        if(knd==7&&h.ready&&h.focus_time>=0&&h.nodes[13]!=weap)
+            out[n++]={h.nodes[13],kHeldMagicStaff,uint8_t(ch),uint8_t(p)};
     }
     return n;
 }
@@ -113,7 +123,50 @@ static bool hero_held_local_tip(const Mesh& mesh, const HeroHeldItem& item, floa
     return true;
 }
 
+// Use the same fitted position and palette for illumination and particles.
+// Unmodified costumes and non-fitted items keep the original mesh probe.
+bool hero_held_source(const GuestRam& ram,const SceneObject& o,const Mesh& mesh,
+                      HeroHeldItem& item,const ViewState& view,float* pos,float& span,float* rgb){
+    const auto& h=heroes[item.player_idx];
+    if(h.ready){
+        if(item.kind==kHeldBombFuse&&h.asset->fuse&&(h.present&(1ull<<h.asset->held))){
+            auto center=hero_point(h,h.asset->fuse);
+            float p[]={center.x,center.y,center.z};
+            mat_xform(view.view_matrix,p,pos);
+            span=.68f;
+            rgb[0]=1;rgb[1]=.49f;rgb[2]=.095f;
+            return true;
+        }
+        const bool orb=h.spell_node&&h.spell_node==o.node;
+        const bool wand=item.kind==kHeldMagicStaff&&h.focus_time>=0&&
+                        h.nodes[h.asset->focus_bone]==o.node;
+        if(orb||wand){
+            const auto center=orb?hero_magic(h):hero_focus(h);
+            float p[]={center.x,center.y,center.z};
+            mat_xform(view.view_matrix,p,pos);
+            span=orb?.80f:h.cls==2||h.cls==10?.97f:.69f;
+            auto colour=hero_magic_colour(h.cls,h.colour);
+            rgb[0]=colour.x;rgb[1]=colour.y;rgb[2]=colour.z;
+            if(orb&&h.cls==2)item.wizard_palette=int(h.colour);
+            return true;
+        }
+    }
+    float tip[3];
+    if(!hero_held_local_tip(mesh,item,tip,span))return false;
+    mat_xform(o.model_view,tip,pos);
+    hero_held_color(ram,o,gpu_mesh(ram,mesh),item,rgb);
+    return true;
+}
+
 void hero_held_color(const GuestRam& ram, const SceneObject& o, const GpuMesh& gm, const HeroHeldItem& item, float rgb[3]) {
+    if (item.wizard_palette >= 0) {
+        static constexpr float hues[4][3] = {
+            {1.00f, 0.64f, 0.13f}, {0.20f, 0.63f, 1.00f},
+            {1.00f, 0.14f, 0.045f}, {0.09f, 1.00f, 0.44f}
+        };
+        std::copy_n(hues[item.wizard_palette], 3, rgb);
+        return;
+    }
     if (item.kind == kHeldBombFuse) {
         rgb[0] = 1.00f; rgb[1] = 0.54f; rgb[2] = 0.14f;
         return;
@@ -189,7 +242,7 @@ void gather_dynamic_lights(const GuestRam& ram, const SceneFrame& f, const ViewS
                 break;
             }
         }
-        if (slot == limit) {
+        if (slot == p.light_count && slot >= limit) {   // list full (or handed in above the budget): replace, never grow
             slot = static_cast<unsigned>(std::min_element(scores, scores + limit) - scores);
             if (scores[slot] >= score) return;
         } else if (slot == p.light_count) ++p.light_count;
@@ -224,7 +277,7 @@ void gather_dynamic_lights(const GuestRam& ram, const SceneFrame& f, const ViewS
         for (int k = 0; k < 3; ++k) rgb[k] = tint[k] * (tex.valid ? tex.emitter_rgb[k] : 1.f);
         point(position, rgb, energy, range, priority_boost);
     };
-    HeroHeldItem held_items[8];
+    HeroHeldItem held_items[12];
     const size_t held_count = collect_hero_held_items(ram, held_items);
     const float t_now = f.state.game_time;
     for (auto index : f.draw_order) {
@@ -239,17 +292,21 @@ void gather_dynamic_lights(const GuestRam& ram, const SceneFrame& f, const ViewS
         bool hero_held_handled = false;
         for (size_t hi = 0; hi < held_count; ++hi) {
             if (held_items[hi].node != o.node) continue;
-            float tip_local[3], tip_view[3], span = 0.8f;
-            if (!hero_held_local_tip(*mesh, held_items[hi], tip_local, span)) break;
-            mat_xform(o.model_view, tip_local, tip_view);
-            float hrgb[3];
-            hero_held_color(ram, o, gpu_mesh(ram, *mesh), held_items[hi], hrgb);
+            float tip_view[3], span = 0.8f, hrgb[3];
+            if(!hero_held_source(ram,o,*mesh,held_items[hi],v,tip_view,span,hrgb))break;
             const float ph = static_cast<float>(held_items[hi].player_idx) * 2.13f;
             float energy = 1.0f, range = scale * 3.0f;
             if (held_items[hi].kind == kHeldBombFuse) {
                 const float flk = 0.86f + 0.14f * std::sin(t_now * 19.0f + ph) * std::cos(t_now * 11.3f + ph * 0.7f);
                 energy = 1.38f * flk;
                 range = std::clamp(scale * 3.2f, 2.8f, 6.2f);
+            } else if (held_items[hi].wizard_palette >= 0) {
+                const int palette = held_items[hi].wizard_palette;
+                static constexpr float tempo[] = {3.1f, 6.4f, 11.2f, 2.3f};
+                const float beat = std::sin(tempo[palette] * t_now + ph);
+                const float ripple = std::cos(t_now * 17.8f + 0.5f * ph);
+                energy = 1.32f + 0.19f * beat + (palette == 2 ? 0.19f : 0.046f) * ripple;
+                range = std::clamp(scale * (3.15f + 0.15f * beat), 2.8f, 6.1f);
             } else if (held_items[hi].kind == kHeldMagicOrb) {
                 const float pulse = 0.90f + 0.10f * std::sin(t_now * 5.2f + ph);
                 energy = 1.42f * pulse;
@@ -277,8 +334,9 @@ void gather_dynamic_lights(const GuestRam& ram, const SceneFrame& f, const ViewS
             uint32_t tid = batch.tex;
             if (o.tex_override && tid != kNoTexture && (o.tex_sel < -1 ||
                 (o.tex_sel >= 0 && (tid & 0xffff) == static_cast<unsigned>(o.tex_sel)))) tid = o.tex_override;
-            uint8_t fxc = fx_kind_of(ram, tid);
-            if (!additive && !finish_for(ram, tid).second && (fxc & 15u) != kFxFuse) continue;
+            const auto traits = tex_traits(ram, tid);
+            uint8_t fxc = traits.fx_kind;
+            if (!additive && !traits.luminous() && (fxc & 15u) != kFxFuse) continue;
             if ((fxc & 15u) == kFxFuse) {
                 // Thrown / enemy lit bombs: warm orange (or icy/toxic) fuse light without making the dark iron bomb luminous
                 float position[3];
@@ -298,7 +356,7 @@ void gather_dynamic_lights(const GuestRam& ram, const SceneFrame& f, const ViewS
             const bool is_big_expl = is_expl && ((fxc & 32u) != 0);
             float position[3];
             mat_xform(o.model_view, batch.center, position);
-            const bool is_proj = is_expl || (tid != kNoTexture && combat_projectile_texture(audit_tex_name(ram, tid)));
+            const bool is_proj = is_expl || (traits.flags & TexNameTraits::kProjectile);
             const float expl_gain = is_big_expl ? 1.70f : (is_expl ? 1.45f : (is_proj ? 1.22f : 1.0f));
             // Keep opaque carved runes/warp pads glowing warmly without over-exposing heroes standing directly on top
             const float rune_damp = (!additive && !is_expl && fxc == kFxNone) ? 0.62f : 1.0f;

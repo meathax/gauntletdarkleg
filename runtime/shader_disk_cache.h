@@ -4,7 +4,9 @@
 // file closed cleanly, so a crash, a full disk or two processes writing at once can never leave a truncated shader
 // that a later start would load. A failed write removes the temporary file and leaves any older cache file alone.
 #include <atomic>
+#include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <string>
 #include <system_error>
 #include <filesystem>
@@ -66,5 +68,18 @@ inline bool shader_cache_read_any(const std::string& file, std::string& out, siz
 }
 
 inline bool shader_cache_read(const std::string& file, std::string& out) { return shader_cache_read_any(file, out, size_t(16) << 20); }
+
+// A DXBC/DXIL container starts with "DXBC" and stores its total byte length at offset 24.
+inline bool shader_cache_valid_dxbc(const void* data, size_t size) {
+    if (!data || size < 32) return false;
+    const auto* b = static_cast<const uint8_t*>(data);
+    if (std::memcmp(b, "DXBC", 4) != 0) return false;
+    uint32_t stated = 0;
+    std::memcpy(&stated, b + 24, 4);
+    return stated == static_cast<uint32_t>(size);
+}
+inline bool shader_cache_valid_dxbc(const std::string& bytes) {
+    return shader_cache_valid_dxbc(bytes.data(), bytes.size());
+}
 
 }  // namespace gdl

@@ -49,7 +49,9 @@ enum class LanDatagramKind : std::uint8_t {
     Roster=7,
     Leave=8,
     Start=9,
-    Ack=10
+    Ack=10,
+    // Host -> a new joiner: prove you receive at the address you claim (echo this cookie in the JoinRequest).
+    JoinChallenge=11
 };
 
 struct LanDatagram {
@@ -105,6 +107,11 @@ public:
 
     bool send(const std::string& peer,const std::vector<std::uint8_t>& bytes,bool reliable);
     bool broadcast(const std::vector<std::uint8_t>& bytes,bool reliable);
+    // Bulk data (checkpoint chunks): true while the peer's unacknowledged reliable datagrams are below its
+    // congestion window. The window grows with clean acknowledgements and halves when a send has to be repeated.
+    bool bulk_ready(const std::string& peer) const;
+    // Reliable datagrams sent to the peer and not acknowledged yet (0 for an unknown peer).
+    std::size_t unacknowledged(const std::string& peer) const;
     std::vector<LanPacket> take_packets();
 
 private:

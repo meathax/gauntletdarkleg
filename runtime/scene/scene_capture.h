@@ -146,6 +146,7 @@ struct SceneObject {
     uint8_t key_age = 0;
     uint8_t key_period = 0;
     uint8_t limb_mat = 0;          // port-side: GoreMaterial of a severed limb piece (uses existing struct padding)
+    uint8_t fracture_element = 0, fracture_glow = 0;  // held death pose, in existing padding
     uint32_t key_prev_lodrec = 0;
     // Set by SceneInterpolator only: draw the mesh with its vertex positions and normals blended towards the
     // same-topology mesh of morph_lodrec by morph_w (0 = as it is). Renderers that cannot blend ignore it.
@@ -264,7 +265,7 @@ struct SceneHero {
     uint32_t flags_f8 = 0;         // +0x0F8 kind-6 power-up flags: shields, reflective armour, invulnerability, anti-death
     float health = 0;              // +0x758
     int32_t gold = 0;              // +0x7B0
-    float hit_damage = 0;          // +0x0E4 damage of the last hit taken (PA_HIT_DAMAGE)
+    float hit_damage = 0;          // +0x85C pending incoming damage (EN_PL_HIT_AMOUNT), cleared by PlayerHitReact
     float feet[3] = {};            // +0x034 position on the ground (fxcore3; +0x044 is ~4.4 u higher, +0x050 = feet + body height)
     int32_t transport_fade = 0;    // +0x8D8 EN_PL_FADE: transporter fade counter (60..30 depart, 29..0 arrive)
     float transport_dest[3] = {};  // +0x8DC EN_PL_DEST: destination world position of the active transport
@@ -298,6 +299,10 @@ struct SceneFrame {
     // from a capture made with include_culled; shared between the copies of a frame (copying a frame must stay cheap).
     // Never drawn. Null when the capture carries no culled objects.
     std::shared_ptr<const std::vector<SceneObject>> rt_world;
+    // Active nodes outside the arcade view, shared by water reflections and weather
+    // cover. Includes alpha-tested meshes that the ray-tracing world omits.
+    std::shared_ptr<const std::vector<SceneObject>> water_world;
+    void retain_water_world(bool strip_culled);
     GoreState gore;
     int32_t movie_frame = -1;              // frame index substituted into the movie blit, or -1
     // special_fx hero state (read-only, filled by SceneCapture::capture; not part of recorded streams: false there)
@@ -313,6 +318,7 @@ struct SceneFrame {
     uint32_t split_mask = 0, split_owner = 0;
     bool split_mode = false;   // split-screen co-op is on (header +0x10), split or not right now
     std::array<Mat34, 4> split_cam{};
+    std::array<float, 4> split_depth{};   // distance along each pane's own view axis to its follow target
     // The help scroll of this frame (missiles.c HelpMessageShow/Draw): G_HELP_ACTIVE, its blit record (G_HELP_BLITS
     // [G_HELP_BLIT_SLOT]), G_HELP_PLAYER, G_HELP_COLOUR (its glyphs' colour) and whether it is for everyone (the global
     // colour HELP_COLOURS[4] or G_HELP_FORCED). Captured with the frame: split screen moves it into its player's pane.
@@ -370,7 +376,8 @@ public:
 private:
     struct Track { uint32_t node, obj_id, generation, parent; uint64_t last_drawn; float pos[3];
                    uint32_t key_lodrec, key_prev_lodrec; uint64_t key_changed; uint8_t key_period; };
-    static constexpr uint32_t kTrackSize = 16384;   // power of two; the node pool is far smaller
+    static constexpr uint32_t kTrackSize = 16384;     // initial power-of-two capacity; grows if active set exceeds half
+    static constexpr uint32_t kTrackMaxSize = 1u << 20;
     std::vector<Track> track_;
     uint32_t tracked_ = 0;
     uint64_t serial_ = 0;
@@ -384,6 +391,7 @@ private:
     unsigned kept_count_ = 0;
 
     Track* track(uint32_t node);
+    void prune_stale_tracks();
     void find_replaced_weapons(const GuestRam& s);
     bool is_kept_weapon(uint32_t node) const {
         for (unsigned i = 0; i < kept_count_; ++i) if (kept_weapons_[i] == node) return true;

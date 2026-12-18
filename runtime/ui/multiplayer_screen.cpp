@@ -123,8 +123,7 @@ std::filesystem::path prefs_path() {
     std::filesystem::path root;
     // env_path reads the wide environment on Windows: a non-ASCII profile folder survives (getenv is the ANSI form).
     if (auto data = env_path("GDL_DATA_ROOT"); !data.empty()) root = std::move(data);
-    else if (auto app = env_path("LOCALAPPDATA"); !app.empty())
-        root = app / "GauntletDL";
+    else root = user_data_path();   // Windows: %LOCALAPPDATA%\GauntletDL, as before; Linux / macOS: the per-user data folder
     return root.empty() ? root : root / "multiplayer.ini";
 }
 
@@ -445,6 +444,11 @@ void MultiplayerScreen::open_osk(OskTarget target, const std::string &title, con
     osk_target_ = target;
     osk_title_ = title;
     osk_text_ = initial.substr(0, max_len);
+    if (initial.size() > max_len && (static_cast<unsigned char>(initial[max_len]) & 0xC0u) == 0x80u) {
+        // The cut fell inside a UTF-8 character: drop its leading part too.
+        while (!osk_text_.empty() && (static_cast<unsigned char>(osk_text_.back()) & 0xC0u) == 0x80u) osk_text_.pop_back();
+        if (!osk_text_.empty()) osk_text_.pop_back();
+    }
     osk_max_ = max_len;
     osk_key_ = 10; // 'Q' / 'q'
     osk_upper_ = osk_text_.empty();
@@ -466,10 +470,15 @@ void MultiplayerScreen::close_osk(bool accept) {
 }
 
 void MultiplayerScreen::osk_append(const std::string &utf8) {
-    for (unsigned char c : utf8) {
-        if (c < 0x20u || c == 0x7Fu) continue;
-        if (osk_text_.size() >= osk_max_) break;
-        osk_text_.push_back(static_cast<char>(c));
+    // Whole UTF-8 characters only: a multi-byte character that does not fit is left out, never cut in half.
+    for (std::size_t i = 0; i < utf8.size();) {
+        const unsigned char c = static_cast<unsigned char>(utf8[i]);
+        std::size_t n = 1;
+        while (c >= 0xC0u && i + n < utf8.size() && n < 4 && (static_cast<unsigned char>(utf8[i + n]) & 0xC0u) == 0x80u) ++n;
+        if (c < 0x20u || c == 0x7Fu) { ++i; continue; }
+        if (osk_text_.size() + n > osk_max_) break;
+        osk_text_.append(utf8, i, n);
+        i += n;
     }
     ui::request_frames(2);
 }

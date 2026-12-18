@@ -450,7 +450,8 @@ PsOut slime_shade(VsOut i, out float3 base) {
     g_slime_emit = saturate(core * 0.6 * slime6.y);
     if (smokep.w > 0.5 && blend_src == 1) col *= a;                       // pso() blends with source factor ONE here (blend bias path)
     o.col = float4(col, a);
-    const float2 nc = i.cur.xy / i.cur.w, np = i.prv.xy / i.prv.w;
+    // as shade_pixel: a point behind the previous camera (prv.w <= 0) has no previous screen position: zero motion, never inf / NaN
+    const float2 nc = i.cur.xy / i.cur.w, np = i.prv.w > 1e-4 ? i.prv.xy / i.prv.w : nc;
     o.mv = (np - nc) * float2(0.5 * rt.x, -0.5 * rt.y);
     return o;
 }

@@ -71,7 +71,7 @@ struct Ram {
     float f32(uint32_t a) const;
 };
 inline uint32_t record(int player){return kPlayers+uint32_t(player)*kPlayerSize;}
-// PassportMissing (0x80065048) as the game decides it: passports on, not attract, a code, not barred.
+// PassportMissing (0x80065048), allowing an indexed hero wearing a model from the PC select screen.
 bool has_passport(const Ram &ram,int player);
 // Whether "save now" commits this player: in the game, alive in a level (state 1) or offered a
 // continue (state 11), with a passport.

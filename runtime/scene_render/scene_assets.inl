@@ -1,3 +1,7 @@
+    // texture preparation helpers and the derived-texture disk cache (class-scope snippets: struct texprep, TextureDiskCache)
+#include "scene_textures_prep.h"
+#include "scene_textures_cache.h"
+
     // ---- authored material maps
     static std::string executable_folder() {
         char path[MAX_PATH] = {};
@@ -173,8 +177,15 @@
         if (!source) return nullptr;
         std::unique_ptr<MaterialEntry> entry = source->read(hash, map_max_dim);
         if (!entry) return nullptr;
-        if (map_resident->load() + entry->gpu_bytes > map_budget) return nullptr;
         auto out = std::make_shared<PreparedMaterial>();
+        // Workers prepare several textures concurrently. Reserve before any
+        // GPU allocation, and let PreparedMaterial release on all exits.
+        uint64_t used = map_resident->load();
+        do {
+            if (used > map_budget || entry->gpu_bytes > map_budget - used) return nullptr;
+        } while (!map_resident->compare_exchange_weak(used, used + entry->gpu_bytes));
+        out->bytes = entry->gpu_bytes;
+        out->resident = map_resident;
         out->info = entry->info;
         for (uint32_t k = 0; k < kMapCount; ++k) {
             const MaterialMapData& m = entry->maps[k];
@@ -198,10 +209,7 @@
             }
         }
         if (!(out->info.map_mask & 7u)) return nullptr;
-        out->bytes = entry->gpu_bytes;
-        out->resident = map_resident;
         out->live_count = map_textures;
-        map_resident->fetch_add(out->bytes);
         ++*map_textures;
         return out;
     }
@@ -231,6 +239,16 @@
             device->CreateShaderResourceView(neutral_tex[k].get(), nullptr, srv_cpu(kSrvMatNone + k));
             if (k > 0) device->CreateShaderResourceView(neutral_tex[k].get(), nullptr, srv_cpu(kSrvSoftBlock + k));    // t4..t6 of the soft-shaft block (t3 is the depth copy)
         }
+        if (opt.msaa == 1 && depth && (soft_on || spfx.soft)) {
+            // At 1x MSAA, soft draws bind depth directly via read-only DSV (dsv_at(3)) and sample it in t3 (kSrvSoftBlock),
+            // eliminating the full-screen pso_soft_depth pass.
+            D3D12_SHADER_RESOURCE_VIEW_DESC sd{};
+            sd.Format = DXGI_FORMAT_R32_FLOAT;
+            sd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            sd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+            sd.Texture2D.MipLevels = 1;
+            device->CreateShaderResourceView(depth.get(), &sd, srv_cpu(kSrvSoftBlock));
+        }
     }
     // Render thread, command list open: copies the maps once and gives this texture entry four consecutive descriptors.
     void install_material(const std::shared_ptr<PreparedMaterial>& shared, Tex& t) {
@@ -240,7 +258,9 @@
             return;
         }
         PreparedMaterial& pm = *shared;
-        if (!pm.leased) { pm.leased = true; material_leases.push_back(shared); }       // counted as resident until the cache flush
+        // A prepared texture can survive a flush and be adopted again. Hold
+        // its budget reservation for every cache lifetime that uses its maps.
+        material_leases.insert(shared);
         if (!pm.installed) {
             for (uint32_t k = 0; k < kMapCount; ++k) {
                 if (!pm.tex[k]) continue;
@@ -269,6 +289,142 @@
     }
 
     // ---- textures
+    // Preparation cost split beyond prep_ns_mips/storage/copy (GDL_SCENE_PREP_SPLIT, printed by prep_split_report()):
+    // HD pack decode, statistics + palette, the de-lit estimate, and the derived-texture disk cache.
+    std::atomic<uint64_t> prep_ns_decode{0}, prep_ns_stats{0}, prep_ns_delit{0}, prep_hd_count{0}, prep_delit_count{0};
+    uint64_t install_copies = 0, install_copy_ns = 0;     // render thread, GDL_SCENE_PREP_SPLIT only: CopyTextureRegion calls of install()
+    // Derived-texture disk cache (scene_textures_cache.h): what prepare() derives from an HD texture (statistics, palette,
+    // de-lit texels) is kept in <shader cache>/textures between runs. GDL_SCENE_TEXTURE_CACHE_MB sets its disk budget
+    // (default 2048; 0 = off). Only textures of kDiskMinTexels and more use it: below that the file costs about what it saves.
+    static constexpr size_t kDiskMinTexels = 128 * 128;
+    static constexpr uint32_t kDerivedVersion = 1;     // bump when DerivedMeta or the de-lit payload changes meaning
+    std::unique_ptr<TextureDiskCache> tex_disk;
+    std::atomic<TextureDiskCache*> tex_disk_live{nullptr};   // tex_disk once made (readable from any thread)
+    std::once_flag tex_disk_once;
+    struct DerivedMeta {
+        uint32_t w = 0, h = 0;
+        texprep::TexelStats stats;
+        uint8_t has_palette = 0;
+        uint8_t delit = 0;                 // 0 not estimated (not a world texture or no de-lit level), 1 estimator kept the texels, 2 de-lit rgb in the payload
+        gdl::spfx::SpfxPalette palette;
+    };
+    // The renderer build names the cache folder: everything prepare() derives (statistics, extract_palette, delit_texture)
+    // is compiled into this translation unit, so a changed estimator is a new folder and never reads old entries.
+    static std::string texture_cache_stamp() {
+        static const char build[] = __DATE__ " " __TIME__;
+        texprep::Hash128 h = texprep::hash_bytes(build, sizeof(build), TextureDiskCache::kFormat);
+        const uint64_t layout[] = {kDerivedVersion, sizeof(DerivedMeta), sizeof(gdl::spfx::SpfxPalette), sizeof(texprep::TexelStats)};
+        h = texprep::hash_combine(h, layout, sizeof(layout));
+        char text[17];
+        std::snprintf(text, sizeof(text), "%016llx", static_cast<unsigned long long>(h.lo));
+        return text;
+    }
+    TextureDiskCache* texture_disk_cache() {
+        std::call_once(tex_disk_once, [this] {
+            const char* env = std::getenv("GDL_SCENE_TEXTURE_CACHE_MB");
+            const double mb = env && *env ? std::atof(env) : 2048.0;
+            if (opt.shader_cache_dir.empty() || !(mb > 0.0)) return;
+            tex_disk = std::make_unique<TextureDiskCache>(opt.shader_cache_dir + "/textures", texture_cache_stamp(), static_cast<uint64_t>(mb * 1048576.0));
+            if (!tex_disk->ok()) tex_disk.reset();
+            tex_disk_live.store(tex_disk.get());
+        });
+        return tex_disk.get();
+    }
+    // Key of what prepare() derives from these texels: the texels and every option that changes the derived data.
+    texprep::Hash128 derived_key(const uint8_t* rgba, uint32_t w, uint32_t h, uint32_t texture_mode, bool world_texture) const {
+        texprep::Hash128 k = texprep::hash_bytes(rgba, static_cast<size_t>(w) * h * 4, (static_cast<uint64_t>(w) << 32) | h);
+        const bool delit_on = world_texture && delit_level;
+        const float params[8] = {delit_on ? delit_p.k_low : 0.f, delit_on ? delit_p.k_mid : 0.f, delit_on ? delit_p.k_shadow : 0.f,
+                                 delit_on ? delit_p.k_highlight : 0.f, delit_on ? delit_p.knee : 0.f, delit_on ? delit_p.max_brighten : 0.f,
+                                 delit_on ? delit_p.max_darken : 0.f, 0.f};
+        const uint32_t flags[4] = {world_texture ? 1u : 0u, delit_on ? delit_level : 0u, delit_on ? (texture_mode & 0xC0u) : 0u, spfx_palettes ? 1u : 0u};
+        k = texprep::hash_combine(k, params, sizeof(params));
+        return texprep::hash_combine(k, flags, sizeof(flags));
+    }
+    void prep_split_report() {
+        if (!prep_split_log || (!prep_hd_count && !install_copies)) return;
+        TextureDiskCache* disk = tex_disk_live.load();
+        std::fprintf(stderr, "SCENE PREP SPLIT (derived): %llu HD textures, thread-ms: HD decode %.1f, statistics+palette %.1f, de-lit %.1f (%llu estimated); "
+                     "disk cache hits %llu, misses %llu, rejected %llu, written %llu, dropped at exit %llu; install recorded %llu texture copies in %.1f ms\n",
+                     (unsigned long long)prep_hd_count.load(), prep_ns_decode * 1e-6, prep_ns_stats * 1e-6, prep_ns_delit * 1e-6,
+                     (unsigned long long)prep_delit_count.load(), (unsigned long long)(disk ? disk->hits() : 0),
+                     (unsigned long long)(disk ? disk->misses() : 0), (unsigned long long)(disk ? disk->rejected() : 0),
+                     (unsigned long long)(disk ? disk->written() : 0), (unsigned long long)(disk ? disk->dropped() : 0),
+                     (unsigned long long)install_copies, install_copy_ns * 1e-6);
+        if (hudpf.listed)
+            std::fprintf(stderr, "SCENE PREP SPLIT (2D prefetch): %llu listed, %llu ready when asked, %llu waited for, %llu built inline, %llu released unused\n",
+                         (unsigned long long)hudpf.listed, (unsigned long long)hudpf.ready, (unsigned long long)hudpf.waited,
+                         (unsigned long long)hudpf.withdrawn, (unsigned long long)hudpf.released);
+    }
+    // Any thread: the texture resource and its filled upload buffer from a mip chain (levels[0] unused: level zero is rgba).
+    void stage_levels(PreparedTexture& out, const uint8_t* rgba, uint32_t w, uint32_t h, const std::vector<std::vector<uint8_t>>& levels) {
+        auto level_data = [&](size_t level) { return level ? levels[level].data() : rgba; };
+        const unsigned n = static_cast<unsigned>(levels.size());
+        const D3D12_RESOURCE_DESC d = tex_desc(w, h, kColour, 1, n, D3D12_RESOURCE_FLAG_NONE);
+        const auto prep_t1 = std::chrono::steady_clock::now();
+        out.tex = texture_storage(d, &out.gpu_bytes);
+        const auto prep_t2 = std::chrono::steady_clock::now();
+        prep_ns_storage += std::chrono::duration_cast<std::chrono::nanoseconds>(prep_t2 - prep_t1).count();
+        out.fp.resize(n);
+        std::vector<UINT> rows(n);
+        UINT64 total = 0;
+        device->GetCopyableFootprints(&d, 0, n, 0, out.fp.data(), rows.data(), nullptr, &total);
+        uint64_t upload_offset = 0;
+        uint8_t* p = texture_upload(out.up, total, upload_offset);
+        for (unsigned l = 0; l < n; ++l) {
+            const uint32_t rw = out.fp[l].Footprint.Width;
+            for (UINT y = 0; y < rows[l]; ++y)
+                std::memcpy(p + out.fp[l].Offset + static_cast<size_t>(y) * out.fp[l].Footprint.RowPitch, level_data(l) + static_cast<size_t>(y) * rw * 4, static_cast<size_t>(rw) * 4);
+        }
+        prep_ns_copy += std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - prep_t2).count();
+        ++prep_count;
+        for (auto& footprint : out.fp) footprint.Offset += upload_offset;
+    }
+    // Any thread: a texture whose Tex fields nobody reads (the de-lit copy: install() keeps only its descriptor), so no
+    // statistics or palette. Before 2026-12-17 the de-lit copy went through the whole prepare() a second time (1.7 ms of
+    // statistics and palette per HD world texture, measured, then thrown away).
+    std::shared_ptr<PreparedTexture> prepare_plain(const uint8_t* rgba, uint32_t w, uint32_t h, uint32_t texture_mode) {
+        auto out = std::make_shared<PreparedTexture>();
+        std::vector<std::vector<uint8_t>> levels;
+        const auto t0 = std::chrono::steady_clock::now();
+        texprep::build_mips(rgba, w, h, opt.mips, levels);
+        prep_ns_mips += std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
+        stage_levels(*out, rgba, w, h, levels);
+        out->w = w; out->h = h; out->texture_mode = texture_mode;
+        return out;
+    }
+    // Any thread: the de-lit copy of a world texture (scene_delit.h) for the ray-traced frames, from the uploaded picture at
+    // its own size (an HD replacement is 4x the logical size). meta/cached: a disk cache hit (meta->delit says what the
+    // estimator made of these texels); otherwise the estimate runs and meta records it for the cache.
+    // keep_rgb: a miss that goes to the disk cache; rgb receives the de-lit colour (alpha is the base texture's).
+    void delit_attach(PreparedTexture& out, const uint8_t* rgba, uint32_t w, uint32_t h, uint32_t texture_mode, DerivedMeta& meta,
+                      bool cached, bool keep_rgb, std::vector<uint8_t>& rgb) {
+        if (!delit_level) return;
+        std::vector<uint8_t> texels;
+        if (cached) {
+            if (meta.delit != 2) return;
+            // the estimator leaves alpha (and the texels it does not weigh) as they are: alpha comes from the base texels
+            const size_t n = static_cast<size_t>(w) * h;
+            texels.resize(n * 4);
+            for (size_t i = 0; i < n; ++i) {
+                texels[i * 4] = rgb[i * 3]; texels[i * 4 + 1] = rgb[i * 3 + 1]; texels[i * 4 + 2] = rgb[i * 3 + 2];
+                texels[i * 4 + 3] = rgba[i * 4 + 3];
+            }
+        } else {
+            const auto t0 = std::chrono::steady_clock::now();
+            const bool made = delit_texture(rgba, w, h, (texture_mode & 0x40) != 0, (texture_mode & 0x80) != 0, delit_p, texels);
+            prep_ns_delit += std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
+            ++prep_delit_count;
+            meta.delit = made ? 2 : 1;
+            if (!made) return;
+            if (keep_rgb) {
+                const size_t n = static_cast<size_t>(w) * h;
+                rgb.resize(n * 3);
+                for (size_t i = 0; i < n; ++i) { rgb[i * 3] = texels[i * 4]; rgb[i * 3 + 1] = texels[i * 4 + 1]; rgb[i * 3 + 2] = texels[i * 4 + 2]; }
+            }
+        }
+        out.delit = prepare_plain(texels.data(), w, h, texture_mode);
+    }
     // Any thread (device calls only): the texture and its filled upload buffer.
     // hud_alias: HUD pack key to show instead of the texels' own (code_char_art: a code character's select column).
     std::shared_ptr<PreparedTexture> prepare(const uint8_t* rgba, uint32_t w, uint32_t h, uint32_t texture_mode, bool world_texture=false, bool hud_hd=false,
@@ -279,93 +435,69 @@
         uint32_t hd_scale=4;
         const bool hud_pack=hud_hd&&!world_texture;
         std::string hud_id;
+        const auto decode_t0 = std::chrono::steady_clock::now();
         if(hud_pack&&gdl::textures::hud_enabled.load()&&w&&h&&w<=256&&h<=256)hud_id=hud_alias?*hud_alias:gdl::textures::identity(rgba,w,h);
         const bool hd_hud_art=hud_pack?!hud_id.empty()&&gdl::textures::replacement_key(hud_id,w,h,hd_replacement,true,&hd_scale)
                                       :world_texture&&gdl::textures::replacement(rgba,w,h,hd_replacement,false,&hd_scale,character_model);
         if(hd_hud_art){rgba=hd_replacement.data();w*=hd_scale;h*=hd_scale;}
         const auto prep_t0 = std::chrono::steady_clock::now();
+        if (hd_hud_art) { prep_ns_decode += std::chrono::duration_cast<std::chrono::nanoseconds>(prep_t0 - decode_t0).count(); ++prep_hd_count; }
         auto out = std::make_shared<PreparedTexture>();
         out->hd_art = hd_hud_art && hud_hd && !world_texture;
         if (hud_pack && !hud_alias && !hud_id.empty()) out->hud_key = std::strtoull(hud_id.c_str(), nullptr, 16);
         static const bool audit_keys = std::getenv("GDL_SCENE_AUDIT") != nullptr;
         if (audit_keys) out->pack_key = std::strtoull(gdl::textures::identity(original, logical_w, logical_h).c_str(), nullptr, 16);
+        // Level zero stays valid until prepare returns, including when it belongs to hd_replacement.
+        // Only allocate the smaller mips. The upload and class map still take their own copies.
         std::vector<std::vector<uint8_t>> levels;
-        levels.emplace_back(rgba, rgba + static_cast<size_t>(w) * h * 4);
-        uint32_t lw = w, lh = h;
-        while (opt.mips && (lw > 1 || lh > 1)) {
-            const uint32_t nw = std::max(1u, lw / 2), nh = std::max(1u, lh / 2);
-            const std::vector<uint8_t>& src = levels.back();
-            std::vector<uint8_t> dst(static_cast<size_t>(nw) * nh * 4);
-            // 2 x 2 box, rounded; the last row / column repeats on odd sizes (row pointers and offsets hoisted out of the
-            // texel loop: the same sums as the per-channel form)
-            for (uint32_t y = 0; y < nh; ++y) {
-                const uint8_t* r0 = src.data() + static_cast<size_t>(std::min(y * 2, lh - 1)) * lw * 4;
-                const uint8_t* r1 = src.data() + static_cast<size_t>(std::min(y * 2 + 1, lh - 1)) * lw * 4;
-                uint8_t* o = dst.data() + static_cast<size_t>(y) * nw * 4;
-                for (uint32_t x = 0; x < nw; ++x) {
-                    const size_t a = static_cast<size_t>(std::min(x * 2, lw - 1)) * 4, b = static_cast<size_t>(std::min(x * 2 + 1, lw - 1)) * 4;
-                    for (int c = 0; c < 4; ++c)
-                        o[x * 4 + c] = static_cast<uint8_t>((static_cast<unsigned>(r0[a + c]) + r0[b + c] + r1[a + c] + r1[b + c] + 2) / 4);
-                }
-            }
-            levels.push_back(std::move(dst));
-            lw = nw; lh = nh;
-        }
-        const unsigned n = static_cast<unsigned>(levels.size());
-        const D3D12_RESOURCE_DESC d = tex_desc(w, h, kColour, 1, n, D3D12_RESOURCE_FLAG_NONE);
-        const auto prep_t1 = std::chrono::steady_clock::now();
-        out->tex = texture_storage(d, &out->gpu_bytes);
-        const auto prep_t2 = std::chrono::steady_clock::now();
-        prep_ns_mips += std::chrono::duration_cast<std::chrono::nanoseconds>(prep_t1 - prep_t0).count();
-        prep_ns_storage += std::chrono::duration_cast<std::chrono::nanoseconds>(prep_t2 - prep_t1).count();
-        out->fp.resize(n);
-        std::vector<UINT> rows(n);
-        UINT64 total = 0;
-        device->GetCopyableFootprints(&d, 0, n, 0, out->fp.data(), rows.data(), nullptr, &total);
-        uint64_t upload_offset = 0;
-        uint8_t* p = texture_upload(out->up, total, upload_offset);
-        for (unsigned l = 0; l < n; ++l) {
-            const uint32_t rw = out->fp[l].Footprint.Width;
-            for (UINT y = 0; y < rows[l]; ++y)
-                std::memcpy(p + out->fp[l].Offset + static_cast<size_t>(y) * out->fp[l].Footprint.RowPitch, levels[l].data() + static_cast<size_t>(y) * rw * 4, static_cast<size_t>(rw) * 4);
-        }
+        texprep::build_mips(rgba, w, h, opt.mips, levels);
+        auto level_data = [&](size_t level) { return level ? levels[level].data() : rgba; };
+        prep_ns_mips += std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - prep_t0).count();
+        stage_levels(*out, rgba, w, h, levels);
         out->w = logical_w; out->h = logical_h; out->texture_mode = texture_mode;
-        prep_ns_copy += std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - prep_t2).count();
-        ++prep_count;
-        for (auto& footprint : out->fp) footprint.Offset += upload_offset;
-        {
-            // mean colour and cut-out test for the ray-traced lighting (cheap: one pass over the largest level)
-            uint64_t emission[3]{}, emission_weight = 0;
-            uint64_t sum[3] = {0, 0, 0}, holes = 0, translucent = 0, partial = 0;
-            uint8_t max_a = 0;
-            const size_t n_px = static_cast<size_t>(w) * h;
-            for (size_t i = 0; i < n_px; ++i) {
-                const uint8_t* q = rgba + i * 4;
-                sum[0] += q[0]; sum[1] += q[1]; sum[2] += q[2];
-                const unsigned weight = q[3] * std::max({q[0], q[1], q[2]});
-                emission_weight += weight;
-                for (int c = 0; c < 3; ++c) emission[c] += q[c] * weight;
-                holes += q[3] < 128;
-                translucent += q[3] != 255;
-                partial += q[3] >= 8 && q[3] <= 247;
-                if (q[3] > max_a) max_a = q[3];
-            }
-            out->partial_share = n_px ? static_cast<float>(partial) / static_cast<float>(n_px) : 0.0f;
-            out->max_alpha = n_px ? max_a : 255u;
-            if (emission_weight)
-                for (int c = 0; c < 3; ++c) out->emitter_rgb[c] = float(emission[c]) / (255.f * emission_weight);
-            if (n_px) for (int c = 0; c < 3; ++c) out->avg[c] = static_cast<float>(sum[c]) / (255.0f * n_px);
-            out->cutout = holes != 0;
-            out->opaque = n_px != 0 && translucent == 0;
+        // What is derived from the HD texels (statistics, palette, de-lit copy) may come from the disk cache: the key is the
+        // decoded texels themselves, so the cached data equal what this call would compute.
+        const size_t n_px = static_cast<size_t>(w) * h;
+        TextureDiskCache* disk = hd_hud_art && n_px >= kDiskMinTexels ? texture_disk_cache() : nullptr;
+        texprep::Hash128 key;
+        DerivedMeta meta;
+        std::vector<uint8_t> delit_rgb;
+        bool cached = false;
+        if (disk) {
+            key = derived_key(rgba, w, h, texture_mode, world_texture);
+            std::vector<uint8_t> blob;
+            cached = disk->load(key, blob, delit_rgb) && blob.size() == sizeof(DerivedMeta) && (std::memcpy(&meta, blob.data(), sizeof(DerivedMeta)), true) &&
+                     meta.w == w && meta.h == h && meta.has_palette == (spfx_palettes ? 1 : 0) &&
+                     (meta.delit == 2 ? delit_rgb.size() == n_px * 3 : delit_rgb.empty());
+            if (!cached) { meta = DerivedMeta{}; delit_rgb.clear(); }
         }
-        if (spfx_palettes) out->spfx_pal = gdl::spfx::extract_palette(rgba, w, h);   // special_fx (§6.5): once per texture
+        if (!cached) {
+            // mean colour and cut-out test for the ray-traced lighting (one pass over the largest level)
+            const auto t0 = std::chrono::steady_clock::now();
+            meta.w = w; meta.h = h;
+            meta.stats = texprep::texel_stats(rgba, n_px);
+            if (spfx_palettes) { meta.palette = gdl::spfx::extract_palette(rgba, w, h); meta.has_palette = 1; }   // special_fx (§6.5): once per texture
+            prep_ns_stats += std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
+        }
+        out->partial_share = meta.stats.partial_share;
+        out->max_alpha = meta.stats.max_alpha;
+        std::copy_n(meta.stats.emitter_rgb, 3, out->emitter_rgb);
+        std::copy_n(meta.stats.avg, 3, out->avg);
+        out->cutout = meta.stats.cutout;
+        out->opaque = meta.stats.opaque;
+        if (meta.has_palette) out->spfx_pal = meta.palette;
         if (world_texture && (maps_on || dump_textures || water_level)) {
             // authored material maps are keyed by the content hash of the decoded texels; the original texture is untouched
             out->content_hash = material_content_hash(original, logical_w, logical_h);
             if (maps_on && logical_w >= 4 && logical_h >= 4) out->material = prepare_material(out->content_hash);
         }
-        // ray-traced scenes only; from the uploaded picture at its own size (an HD replacement is 4x the logical size)
-        if (world_texture) delit_prepare(*out, rgba, w, h, texture_mode);
+        // ray-traced scenes only
+        if (world_texture) delit_attach(*out, rgba, w, h, texture_mode, meta, cached, disk != nullptr, delit_rgb);
+        if (disk && !cached) {
+            std::vector<uint8_t> blob(sizeof(DerivedMeta));
+            std::memcpy(blob.data(), &meta, sizeof(DerivedMeta));
+            disk->store(key, std::move(blob), meta.delit == 2 ? delit_rgb.data() : nullptr, meta.delit == 2 ? delit_rgb.size() : 0);
+        }
         if (world_texture && character_level && logical_w <= 512 && logical_h <= 512 && logical_w >= 2 && logical_h >= 2) {   // class map input
             if (character_level >= 2 && hd_hud_art) {
                 // Ultra + HD texture: feed crisp HD mip (up to 256x256) so skin/metal/leather/hair boundaries stay sharp
@@ -374,10 +506,11 @@
                 while (lvl + 1 < levels.size() && (cw > 256 || ch > 256)) {
                     ++lvl; cw = std::max(1u, cw / 2); ch = std::max(1u, ch / 2);
                 }
-                const auto& src = levels[lvl];
-                out->chr_texels = std::make_shared<const std::vector<uint8_t>>(src);
+                const uint8_t* src = level_data(lvl);
+                const size_t bytes = static_cast<size_t>(cw) * ch * 4;
+                out->chr_texels = std::make_shared<const std::vector<uint8_t>>(src, src + bytes);
                 out->chr_w = cw; out->chr_h = ch;
-                out->chr_hash = charclass::texel_hash(src.data(), src.size()) ^ (static_cast<uint64_t>(cw) << 40) ^ (static_cast<uint64_t>(ch) << 48);
+                out->chr_hash = charclass::texel_hash(src, bytes) ^ (static_cast<uint64_t>(cw) << 40) ^ (static_cast<uint64_t>(ch) << 48);
             } else {
                 const size_t bytes = static_cast<size_t>(logical_w) * logical_h * 4;
                 out->chr_texels = std::make_shared<const std::vector<uint8_t>>(original, original + bytes);
@@ -396,11 +529,16 @@
             return t;
         }
         if (!pt.installed) {
+            const auto copy_t0 = prep_split_log ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             for (unsigned l = 0; l < pt.fp.size(); ++l) {
                 D3D12_TEXTURE_COPY_LOCATION dst{}, src{};
                 dst.pResource = pt.tex.get(); dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX; dst.SubresourceIndex = l;
                 src.pResource = pt.up.get(); src.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT; src.PlacedFootprint = pt.fp[l];
                 cmd->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+            }
+            if (prep_split_log) {
+                install_copies += pt.fp.size();
+                install_copy_ns += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - copy_t0).count());
             }
             const D3D12_RESOURCE_BARRIER b = transition(pt.tex.get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
             if (defer_install_barriers) install_barriers.push_back(b);     // install_adopted(): one barrier call for the batch
@@ -507,38 +645,77 @@
     // What a worker prepared, waiting for the next render().
     struct AdoptTex { bool lightmap; uint32_t tid; std::pair<uint32_t, uint32_t> key; std::shared_ptr<PreparedTexture> tex; int16_t uv_slot; uint8_t aspect; uint32_t texture_mode; };
     std::vector<AdoptTex> adopt_textures;
+    std::unordered_map<uint32_t, AdoptTex> pending_adopt_tex;
+    std::unordered_map<std::pair<uint32_t, uint32_t>, AdoptTex, LmKeyHash> pending_adopt_lm;
     bool defer_install_barriers = false;
     std::vector<D3D12_RESOURCE_BARRIER> install_barriers;
+    void install_one_adopted(AdoptTex& a) {
+        Tex t;
+        if (a.tex) { t = install(*a.tex, a.texture_mode); t.uv_slot = a.uv_slot; t.aspect = a.aspect; }
+        if (a.lightmap) {
+            auto [it, fresh] = lm_cache.try_emplace(a.key, t);
+            if (!fresh) { ++tex_gen; it->second = t; }
+            if (t.valid) ++stats.lightmaps; else ++stats.textures_missing;
+        } else {
+            auto [it, fresh] = tex_cache.try_emplace(a.tid, t);
+            if (!fresh) { ++tex_gen; it->second = t; }
+            set_world_tex_ptr(a.tid, &it->second);
+            if (t.valid) ++stats.textures; else ++stats.textures_missing;
+        }
+    }
     void install_adopted() {
-        // the copies of all new textures first, then their transitions in one call (nothing draws in between)
+        // Budget non-urgent prewarm uploads per frame to prevent command-list/upload spikes;
+        // any deferred texture needed by the current frame is installed on demand in cached_texture()/lightmap().
+        static constexpr size_t kAdoptBudget = 64u;
+        if (adopt_textures.size() > 200) prep_split_report();      // a level's batch arrived (same rule as SCENE ADOPT)
         defer_install_barriers = true;
+        size_t installed_n = 0;
         for (AdoptTex& a : adopt_textures) {
-            Tex t;
-            if (a.tex) { t = install(*a.tex, a.texture_mode); t.uv_slot = a.uv_slot; t.aspect = a.aspect; }
-            if (a.lightmap) {
-                auto [it, fresh] = lm_cache.try_emplace(a.key, t);
-                if (!fresh) { ++tex_gen; it->second = t; }
-                if (t.valid) ++stats.lightmaps; else ++stats.textures_missing;
+            // Updates to already-cached IDs must be installed immediately so stale entries are never sampled.
+            const bool is_update = a.lightmap ? (lm_cache.find(a.key) != lm_cache.end()) : (tex_cache.find(a.tid) != tex_cache.end());
+            if (is_update || installed_n < kAdoptBudget) {
+                install_one_adopted(a);
+                ++installed_n;
+            } else if (a.lightmap) {
+                pending_adopt_lm[a.key] = std::move(a);
             } else {
-                auto [it, fresh] = tex_cache.try_emplace(a.tid, t);
-                if (!fresh) { ++tex_gen; it->second = t; }
-                set_world_tex_ptr(a.tid, &it->second);
-                if (t.valid) ++stats.textures; else ++stats.textures_missing;
+                pending_adopt_tex[a.tid] = std::move(a);
             }
+        }
+        adopt_textures.clear();
+        while (installed_n < kAdoptBudget && !pending_adopt_tex.empty()) {
+            auto it = pending_adopt_tex.begin();
+            AdoptTex a = std::move(it->second);
+            pending_adopt_tex.erase(it);
+            install_one_adopted(a);
+            ++installed_n;
+        }
+        while (installed_n < kAdoptBudget && !pending_adopt_lm.empty()) {
+            auto it = pending_adopt_lm.begin();
+            AdoptTex a = std::move(it->second);
+            pending_adopt_lm.erase(it);
+            install_one_adopted(a);
+            ++installed_n;
         }
         defer_install_barriers = false;
         if (!install_barriers.empty()) cmd->ResourceBarrier(static_cast<UINT>(install_barriers.size()), install_barriers.data());
         install_barriers.clear();
-        adopt_textures.clear();
     }
     void forget_mesh(const Mesh* m) {
         mesh_cache.erase(m); mask_card_cache.erase(m); soft_obj_cache.erase(m); glow_obj_cache.erase(m);
-        fluid_lava_mesh.erase(m); ws_mesh.erase(m); fog_mesh_sources.erase(m);   // all keyed by Mesh*: a freed address may be reused by another mesh
+        fluid_lava_mesh.erase(m); ws_mesh.erase(m); fog_mesh_sources.erase(m); light_sources.forget_mesh(m);   // all keyed by Mesh*: a freed address may be reused by another mesh
         for (auto it = fluid_uv_basis_cache.begin(); it != fluid_uv_basis_cache.end();) it = it->first.mesh == m ? fluid_uv_basis_cache.erase(it) : std::next(it);
+        for (auto it = fluid_level_cache.begin(); it != fluid_level_cache.end();) it = it->first.mesh == m ? fluid_level_cache.erase(it) : std::next(it);
         spfx.samples.clear();   // special_fx sample indices are keyed by a hash of (Mesh*, texture): drop them so a reused address cannot return another mesh's vertices
-        if (rt) rt->forget_mesh(m);
-        for (auto it = rt_ghosts.begin(); it != rt_ghosts.end();) it = it->second.mesh == m ? rt_ghosts.erase(it) : std::next(it);
-        for (auto it = world_res.begin(); it != world_res.end();) it = it->second.mesh == m ? world_res.erase(it) : std::next(it);
+        if (rt) {
+            rt->forget_mesh(m);
+            for (auto it = rt_ghosts.begin(); it != rt_ghosts.end();) it = it->second.mesh == m ? rt_ghosts.erase(it) : std::next(it);
+            for (auto it = world_res.begin(); it != world_res.end();) {
+                if (it->second.mesh != m) { ++it; continue; }
+                world_bytes -= std::min<uint64_t>(world_bytes, it->second.recs.size() * sizeof(gdl::rt::GeoRecord));
+                it = world_res.erase(it);
+            }
+        }
     }
     void adopt_mesh(uint32_t lodrec, std::unique_ptr<Mesh> mesh) {
         std::unique_ptr<Mesh> old = geo.put(lodrec, std::move(mesh));
@@ -570,19 +747,7 @@
     static constexpr uint32_t kArrowSolidKey = 0x40000000u;   // above every model << 16 | index, below the prop ids
     bool smooth_arrows = true;
     bool smooth_keys = true;    // keyframe morph of creature flipbooks (GDL_SCENE_KEYMORPH=0: the arcade's stepped keys)
-    std::unordered_map<uint32_t, bool> arrow_tids;
-    bool arrow_texture(const GuestRam& ram, uint32_t tid) {
-        auto it = arrow_tids.find(tid);
-        if (it == arrow_tids.end()) {
-            bool arrow = false;
-            if (tsrc) {
-                const auto names = tsrc->texture_names(ram, tid >> 16);
-                if ((tid & 0xFFFF) < names.size()) arrow = names[tid & 0xFFFF].rfind("RED_ARROW", 0) == 0;
-            }
-            it = arrow_tids.emplace(tid, arrow).first;
-        }
-        return it->second;
-    }
+    bool arrow_texture(const GuestRam& ram, uint32_t tid) { return tex_traits(ram, tid).arrow(); }
     // The solid frame of an arrow's flipbook (arrow tid -> frame id, 0 = none found). The flipbook is 15 wipe-on frames
     // (8 x 8, alpha 0..0xDF growing) then 7 identical solid frames (4 x 4, darker soft rim, 0xFF inside) per loop. Filling the
     // wipe-on frames' holes (below) leaves them a flat 0xDF alpha with a different rim, so the arrow still pulsed by about
@@ -611,6 +776,15 @@
         return found;
     }
     Tex texture(const GuestRam& ram, uint32_t tid, bool world_texture=true) {
+        if (limb_cap_extended_tex(tid)) {   // material wound caps (bone, wood, stone, ice, metal, spectral): limb_anatomy.h
+            auto it = tex_cache.find(tid);
+            if (it == tex_cache.end()) {
+                std::array<uint8_t, 32 * 32 * 4> rgba{};
+                if (!limb_cap_texture(tid, 32, rgba.data())) return Tex{};
+                it = tex_cache.emplace(tid, upload(rgba.data(), 32, 32, 0xC0)).first;
+            }
+            return it->second;
+        }
         if (tid == kLimbCapFleshTex || tid == kLimbCapIchorTex) {
             auto it = tex_cache.find(tid);
             if (it == tex_cache.end()) {
@@ -692,7 +866,7 @@
         return t;
     }
     const Tex& texture_ref(const GuestRam& ram, uint32_t tid, Tex& hold, bool world_texture = true) {
-        if (tid == kLimbCapFleshTex || tid == kLimbCapIchorTex) { hold = texture(ram, tid, world_texture); return hold; }
+        if (tid == kLimbCapFleshTex || tid == kLimbCapIchorTex || limb_cap_extended_tex(tid)) { hold = texture(ram, tid, world_texture); return hold; }
         if (is_prop_texture(tid)) return cached_texture(ram, tid, world_texture);
         const uint32_t frame = tsrc ? tsrc->frame_id(ram, tid) : tid;
         if (frame == tid) {
@@ -798,7 +972,298 @@
             }
         });
     }
-    void prop_close() { prop_stop.store(true); if (prop_thread.joinable()) prop_thread.join(); }
+    // ~Impl, first thing: stops the background workers of this file (props, the disk cache writer).
+    void prop_close() {
+        prop_stop.store(true);
+        if (prop_thread.joinable()) prop_thread.join();
+        hud_prefetch_close();
+        // up to 250 ms for entries still queued (a level loaded just before exit); usually the queue is already empty
+        if (TextureDiskCache* disk = tex_disk_live.load()) disk->close(250);
+        prep_split_report();     // after close(): its written / dropped counts include the flush
+    }
+    // Prepared HUD textures kept across flush_caches() unless gdl::textures::hud_revision changes.
+    // Keyed by TextureKey (not model-slot tid) so reused model slots never alias across levels, while
+    // avoiding PNG decode, mip generation, and GPU upload on every level transition.
+    struct HudKeepKey {
+        gdl::scene::TextureKey src;
+        bool hud_hd = false;
+        bool operator==(const HudKeepKey& o) const { return hud_hd == o.hud_hd && src == o.src; }
+    };
+    struct HudKeepKeyHash {
+        size_t operator()(const HudKeepKey& k) const {
+            size_t h = std::hash<std::string>{}(k.src.path) ^ (static_cast<size_t>(k.src.file_offset) * 2654435761ULL);
+            h ^= (static_cast<size_t>(k.src.width) << 16) ^ (static_cast<size_t>(k.src.height) << 32) ^ (static_cast<size_t>(k.src.format) << 1) ^ size_t(k.hud_hd);
+            if (!k.src.character_model.empty()) h ^= std::hash<std::string>{}(k.src.character_model) * 1315423911ULL;
+            for (uint32_t w : k.src.ncc) h = (h * 1099511628211ULL) ^ w;
+            return h;
+        }
+    };
+    uint64_t hud_kept_rev = gdl::textures::hud_revision.load(std::memory_order_relaxed);
+    std::unordered_map<HudKeepKey, std::shared_ptr<PreparedTexture>, HudKeepKeyHash> hud_kept;
+    std::unordered_map<std::string, std::shared_ptr<PreparedTexture>> hud_art_kept;
+
+    // ---- HUD texture prefetch
+    // The 2D layer prepares a HUD texture on the render thread the first time it is drawn: with the HUD pack that is the
+    // decode of a 4x / 8x image plus its mips (measured: 22-26 textures, 250-780 ms frames at character select and 290 ms
+    // at a level start, build/perf_ab scene.csv). Every texture the layer had to build is listed in
+    // <shader cache>/textures/hud_manifest.txt (its TextureKey, or the pack key of stage / status-plate art); the next
+    // renderer prepares the listed ones on a few below-normal threads as soon as the 2D layer first asks for a texture, so
+    // the select screen and the level HUD find them ready. A prefetched texture is the same prepare() of the same texels
+    // the render thread would run (HudKeepKey decides both), so the picture is unchanged. GDL_SCENE_HUD_PREFETCH=0: off.
+    // The manifest follows what is used: a line's leading number counts the renderers since it was last asked for, and the
+    // file is rewritten when the renderer closes, so another character's HUD art drops out after kHudManifestRuns
+    // renderers that did not ask for it. Prefetched textures nobody asked for kHudPrefetchHoldS seconds after the start are
+    // released (with their GPU copy and upload buffer); asked for later, they are built inline as before.
+    static constexpr size_t kHudManifestMax = 768;     // lines kept in the manifest (hud_kept holds up to 1024)
+    static constexpr uint32_t kHudManifestRuns = 8;
+    static constexpr int kHudPrefetchHoldS = 300;
+    struct HudPrefetchItem {
+        HudKeepKey key;                    // a TextureKey entry
+        std::string art;                   // or a pack art entry (stage_hud_art / hud_btmbk_art): pack key, logical size
+        uint32_t art_w = 0, art_h = 0;
+        int state = 0;                     // 0 queued, 1 being prepared, 2 done
+        int worker = -1;                   // index into threads while state is 1
+        bool boosted = false;              // its worker was raised to a waiting render thread's priority
+        std::shared_ptr<PreparedTexture> tex;
+    };
+    struct HudPrefetch {
+        std::mutex m;
+        std::condition_variable done;
+        std::deque<HudPrefetchItem*> queue;
+        std::unordered_map<HudKeepKey, std::unique_ptr<HudPrefetchItem>, HudKeepKeyHash> items;
+        std::unordered_map<std::string, std::unique_ptr<HudPrefetchItem>> art_items;
+        std::vector<std::thread> threads;
+        bool stop = false, started = false, trimmed = false;
+        std::chrono::steady_clock::time_point t0;
+        uint64_t rev = 0;
+        uint64_t listed = 0, ready = 0, waited = 0, withdrawn = 0, released = 0;   // render thread: GDL_SCENE_PREP_SPLIT counts
+        std::string manifest;              // file (UTF-8); empty = no manifest
+        // render thread: manifest lines known (the file's and those added), their age when read, and those asked for now
+        std::unordered_set<std::string> lines;
+        std::unordered_map<std::string, uint32_t> age;
+        std::unordered_set<std::string> used;
+        std::vector<std::string> used_order;
+    } hudpf;
+    // A manifest line is "[age ]entry": the age is optional (lines appended during a run have none, meaning 0).
+    static std::pair<uint32_t, std::string> hud_manifest_split(const std::string& line) {
+        if (line.empty() || line[0] < '0' || line[0] > '9') return {0u, line};
+        const size_t sp = line.find(' ');
+        if (sp == std::string::npos || sp > 3) return {kHudManifestRuns, {}};
+        return {static_cast<uint32_t>(std::strtoul(line.substr(0, sp).c_str(), nullptr, 10)), line.substr(sp + 1)};
+    }
+    static std::string hud_manifest_line(const HudKeepKey& k) {
+        const gdl::scene::TextureKey& s = k.src;
+        auto plain = [](const std::string& t) { return t.find_first_of(" \t\r\n") == std::string::npos; };
+        if (s.path.empty() || !plain(s.path) || !plain(s.character_model)) return {};
+        char head[200];
+        int n = std::snprintf(head, sizeof(head), "T %d %x %u %u %u", k.hud_hd ? 1 : 0, s.file_offset, s.width, s.height, s.format);
+        std::string line(head, static_cast<size_t>(std::max(n, 0)));
+        for (uint32_t w : s.ncc) { n = std::snprintf(head, sizeof(head), " %x", w); line.append(head, static_cast<size_t>(std::max(n, 0))); }
+        return line + " " + s.path + " " + (s.character_model.empty() ? std::string("-") : s.character_model);
+    }
+    static std::string hud_art_line(const std::string& key, uint32_t w, uint32_t h) {
+        if (key.size() != 16 || key.find_first_not_of("0123456789abcdef") != std::string::npos) return {};
+        return "A " + key + " " + std::to_string(w) + " " + std::to_string(h);
+    }
+    // Render thread: a texture the layer asked for (built here or taken from the prefetch) is marked used this run; one not
+    // listed yet is appended at once (at most kHudManifestMax lines), so a run that never closes still lists it.
+    void hud_manifest_add(const std::string& line) {
+        if (line.empty() || hudpf.manifest.empty()) return;
+        if (hudpf.used.insert(line).second) hudpf.used_order.push_back(line);
+        if (hudpf.lines.size() >= kHudManifestMax || !hudpf.lines.insert(line).second) return;
+        if (FILE* f = shader_cache_fopen(hudpf.manifest, "ab")) {
+            std::fputs((line + "\n").c_str(), f);
+            std::fclose(f);
+        }
+    }
+    // Renderer close: rewrites the manifest from the file as it is now (another renderer may have added to it): lines asked
+    // for this run first with age 0, then the others one renderer older (those this renderer did not read are not aged),
+    // without those kHudManifestRuns old.
+    void hud_manifest_rewrite() {
+        if (!hudpf.started || hudpf.manifest.empty()) return;
+        std::string text, out;
+        shader_cache_read_any(hudpf.manifest, text, size_t(1) << 20);
+        size_t kept = 0;
+        for (const std::string& line : hudpf.used_order) {
+            if (kept++ >= kHudManifestMax) break;
+            out += "0 " + line + "\n";
+        }
+        std::unordered_set<std::string> seen(hudpf.used.begin(), hudpf.used.end());
+        for (size_t pos = 0; pos < text.size() && kept < kHudManifestMax;) {
+            size_t end = text.find('\n', pos);
+            if (end == std::string::npos) end = text.size();
+            std::string line = text.substr(pos, end - pos);
+            pos = end + 1;
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            auto [age, entry] = hud_manifest_split(line);
+            if (entry.empty() || !seen.insert(entry).second) continue;
+            // younger in the file than when read: another renderer asked for it since, keep that age
+            if (const auto it = hudpf.age.find(entry); it != hudpf.age.end() && age >= it->second) age = std::max(age, it->second + 1);
+            if (age >= kHudManifestRuns) continue;
+            out += std::to_string(age) + " " + entry + "\n";
+            ++kept;
+        }
+        if (out != text) shader_cache_store(hudpf.manifest, out.data(), out.size());
+    }
+    // Render thread, the first time the 2D layer asks for a texture: reads the manifest and starts the prefetch.
+    void hud_prefetch_start() {
+        if (hudpf.started) {
+            if (!hudpf.trimmed && !hudpf.threads.empty() && std::chrono::steady_clock::now() - hudpf.t0 > std::chrono::seconds(kHudPrefetchHoldS))
+                hud_prefetch_trim();
+            return;
+        }
+        hudpf.started = true;
+        hudpf.t0 = std::chrono::steady_clock::now();
+        static const bool off = [] { const char* v = std::getenv("GDL_SCENE_HUD_PREFETCH"); return v && *v == '0'; }();
+        if (off || opt.shader_cache_dir.empty() || !tsrc) return;
+        hudpf.manifest = opt.shader_cache_dir + "/textures/hud_manifest.txt";
+        hudpf.rev = gdl::textures::hud_revision.load(std::memory_order_relaxed);
+        const bool want_hd = hud_hd_on();
+        std::string text;
+        if (!shader_cache_read_any(hudpf.manifest, text, size_t(1) << 20)) {
+            std::error_code ec;   // the folder for the first append
+            std::filesystem::create_directories(std::filesystem::path(shader_cache_wide(opt.shader_cache_dir + "/textures")), ec);
+            return;
+        }
+        size_t pos = 0;
+        while (pos < text.size() && hudpf.lines.size() < kHudManifestMax) {
+            size_t end = text.find('\n', pos);
+            if (end == std::string::npos) end = text.size();
+            std::string raw = text.substr(pos, end - pos);
+            pos = end + 1;
+            if (!raw.empty() && raw.back() == '\r') raw.pop_back();
+            auto [age, line] = hud_manifest_split(raw);
+            if (line.empty() || age >= kHudManifestRuns || !hudpf.lines.insert(line).second) continue;
+            hudpf.age.emplace(line, age);
+            auto item = std::make_unique<HudPrefetchItem>();
+            if (line[0] == 'A') {
+                char key[17] = {};
+                unsigned w = 0, h = 0;
+                if (std::sscanf(line.c_str(), "A %16s %u %u", key, &w, &h) != 3 || hud_art_line(key, w, h) != line || !want_hd) continue;
+                item->art = key; item->art_w = w; item->art_h = h;
+                if (hud_art_kept.count(item->art) || hudpf.art_items.count(line)) continue;
+                hudpf.queue.push_back(item.get());
+                hudpf.art_items.emplace(line, std::move(item));     // keyed by the whole line: pack key and logical size
+            } else if (line[0] == 'T') {
+                unsigned hd = 0, off_ = 0, w = 0, h = 0, f = 0, ncc[12] = {};
+                char path[512] = {}, model[256] = {};
+                const int got = std::sscanf(line.c_str(), "T %u %x %u %u %u %x %x %x %x %x %x %x %x %x %x %x %x %511s %255s", &hd, &off_, &w, &h, &f,
+                                            &ncc[0], &ncc[1], &ncc[2], &ncc[3], &ncc[4], &ncc[5], &ncc[6], &ncc[7], &ncc[8], &ncc[9], &ncc[10], &ncc[11], path, model);
+                if (got != 19 || (hd != 0) != want_hd || !w || !h || w > 256 || h > 256) continue;
+                HudKeepKey& k = item->key;
+                k.hud_hd = hd != 0;
+                k.src.path = path; k.src.file_offset = off_; k.src.width = static_cast<uint16_t>(w); k.src.height = static_cast<uint16_t>(h);
+                k.src.format = static_cast<uint8_t>(f);
+                std::copy_n(ncc, 12, k.src.ncc);
+                if (std::strcmp(model, "-") != 0) k.src.character_model = model;
+                if (hud_manifest_line(k) != line || hud_kept.count(k) || hudpf.items.count(k)) continue;   // only exact round trips
+                hudpf.queue.push_back(item.get());
+                hudpf.items.emplace(k, std::move(item));
+            }
+        }
+        hudpf.listed = hudpf.queue.size();
+        if (hudpf.queue.empty()) return;
+        const unsigned hw = std::max(1u, std::thread::hardware_concurrency());
+        const unsigned n = std::min<unsigned>(std::clamp(hw / 4, 1u, 4u), static_cast<unsigned>(hudpf.queue.size()));
+        hudpf.threads.reserve(n);
+        for (unsigned i = 0; i < n; ++i) hudpf.threads.emplace_back([this, i] { hud_prefetch_run(static_cast<int>(i)); });
+    }
+    void hud_prefetch_run(int index) {
+#ifdef _WIN32
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+#endif
+        for (;;) {
+            HudPrefetchItem* item = nullptr;
+            {
+                std::lock_guard lock(hudpf.m);
+                if (hudpf.stop || hudpf.queue.empty()) return;
+                item = hudpf.queue.front();
+                hudpf.queue.pop_front();
+                item->state = 1;
+                item->worker = index;
+            }
+            std::shared_ptr<PreparedTexture> tex;
+            try {
+                if (!item->art.empty()) {
+                    // the call of stage_hud_art / hud_btmbk_art
+                    std::vector<uint8_t> rgba;
+                    uint32_t scale = 4;
+                    if (gdl::textures::replacement_key(item->art, item->art_w, item->art_h, rgba, true, &scale))
+                        tex = prepare(rgba.data(), item->art_w * scale, item->art_h * scale, 0, false);
+                } else {
+                    // the call of cached_texture (texture_mode only reaches PreparedTexture::texture_mode, which the 2D layer ignores)
+                    Image img;
+                    if (tsrc->read(item->key.src, img))
+                        tex = prepare(img.rgba.data(), img.width, img.height, 0, false, item->key.hud_hd, nullptr, item->key.src.character_model);
+                }
+            } catch (...) { tex = nullptr; }
+            bool boosted = false;
+            {
+                std::lock_guard lock(hudpf.m);
+                item->tex = std::move(tex);
+                item->state = 2;
+                item->worker = -1;
+                boosted = item->boosted;
+            }
+            hudpf.done.notify_all();
+#ifdef _WIN32
+            if (boosted) SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+#endif
+        }
+    }
+    // Render thread: the prefetched texture of a key, if the prefetch has it. A queued one is withdrawn (the caller builds it
+    // as before); one being prepared is waited for (it is already part done), its worker raised to the render thread's
+    // priority meanwhile: building it inline would have run at that priority, and a below-normal worker on a loaded machine
+    // would hold the presenter up (priority inversion).
+    template <class Map, class Key>
+    std::shared_ptr<PreparedTexture> hud_prefetch_take(Map& items, const Key& key) {
+        if (hudpf.threads.empty()) return nullptr;
+        std::unique_lock lock(hudpf.m);
+        auto it = items.find(key);
+        if (it == items.end()) return nullptr;
+        HudPrefetchItem* item = it->second.get();
+        if (item->state == 0) { hudpf.queue.erase(std::find(hudpf.queue.begin(), hudpf.queue.end(), item)); ++hudpf.withdrawn; }
+        else if (item->state == 2) ++hudpf.ready;
+        else {
+#ifdef _WIN32
+            const int prio = GetThreadPriority(GetCurrentThread());
+            if (prio != THREAD_PRIORITY_ERROR_RETURN && prio > THREAD_PRIORITY_BELOW_NORMAL && item->worker >= 0 &&
+                static_cast<size_t>(item->worker) < hudpf.threads.size()) {
+                SetThreadPriority(static_cast<HANDLE>(hudpf.threads[static_cast<size_t>(item->worker)].native_handle()), prio);
+                item->boosted = true;
+            }
+#endif
+            hudpf.done.wait(lock, [&] { return item->state == 2; });
+            ++hudpf.waited;
+        }
+        std::shared_ptr<PreparedTexture> tex = std::move(item->tex);
+        items.erase(it);
+        if (hudpf.rev != gdl::textures::hud_revision.load(std::memory_order_relaxed)) return nullptr;   // the HUD pack changed since
+        return tex;
+    }
+    // Render thread, kHudPrefetchHoldS after the start: what was prefetched and not asked for (another character's HUD
+    // art, a screen not reached) is released; a texture still being prepared stays for its taker.
+    void hud_prefetch_trim() {
+        std::lock_guard lock(hudpf.m);
+        hudpf.trimmed = true;
+        hudpf.queue.clear();
+        auto drop = [&](auto& map) {
+            for (auto it = map.begin(); it != map.end();) {
+                if (it->second->state == 1) { ++it; continue; }
+                hudpf.released += it->second->tex != nullptr;
+                it = map.erase(it);
+            }
+        };
+        drop(hudpf.items);
+        drop(hudpf.art_items);
+    }
+    void hud_prefetch_close() {
+        { std::lock_guard lock(hudpf.m); hudpf.stop = true; hudpf.queue.clear(); }
+        for (std::thread& t : hudpf.threads) if (t.joinable()) t.join();
+        hudpf.threads.clear();
+        hud_manifest_rewrite();
+    }
+
     const Tex& cached_texture(const GuestRam& ram, uint32_t tid, bool world_texture) {
         if (world_texture) {
             const uint32_t model = tid >> 16, idx = tid & 0xFFFFu;
@@ -813,6 +1278,19 @@
             if (hud_hd && it->second.hud_key)
                 if (const Tex* alias = hud_alias_texture(ram, tid, it->second)) return *alias;
             return it->second;
+        }
+        if (world_texture && !pending_adopt_tex.empty()) {
+            if (auto pit = pending_adopt_tex.find(tid); pit != pending_adopt_tex.end()) {
+                AdoptTex a = std::move(pit->second);
+                pending_adopt_tex.erase(pit);
+                Tex t;
+                if (a.tex) { t = install(*a.tex, a.texture_mode); t.uv_slot = a.uv_slot; t.aspect = a.aspect; }
+                auto [ins, fresh] = tex_cache.try_emplace(tid, t);
+                if (!fresh) { ++tex_gen; ins->second = t; }
+                set_world_tex_ptr(tid, &ins->second);
+                if (t.valid) ++stats.textures; else ++stats.textures_missing;
+                return ins->second;
+            }
         }
         Tex t;
         Image img;
@@ -829,12 +1307,43 @@
             return prop_stored;
         }
         gdl::scene::TextureKey source;
-        if (tid != kNoTexture && tsrc && tsrc->describe(ram, tid, d) && tsrc->resolve(ram, tid, source) && tsrc->read(source, img)) {
-            t = upload(img.rgba.data(), img.width, img.height, d.texture_mode, world_texture, hud_hd, source.character_model);
-            if (dump_textures && world_texture && t.valid) dump_texture(ram, tid, img, t.content_hash);
-            if ((d.flags & 0x20) && d.uv_slot < 20) t.uv_slot = static_cast<int16_t>(d.uv_slot);
-            t.aspect = static_cast<uint8_t>((d.tlod >> 20) & 7);
-            ++stats.textures;
+        if (tid != kNoTexture && tsrc && tsrc->describe(ram, tid, d) && tsrc->resolve(ram, tid, source)) {
+            if (!world_texture) {
+                hud_prefetch_start();
+                const HudKeepKey hkey{source, hud_hd};
+                const auto hit = hud_kept.find(hkey);
+                std::shared_ptr<PreparedTexture> kept = hit != hud_kept.end() ? hit->second : nullptr;
+                if (!kept && (kept = hud_prefetch_take(hudpf.items, hkey))) {
+                    if (hud_kept.size() < 1024u) hud_kept.emplace(hkey, kept);
+                    hud_manifest_add(hud_manifest_line(hkey));      // asked for this run: stays in the manifest
+                }
+                if (kept) {
+                    if (next_srv < kSrvTextureEnd) t = install(*kept, d.texture_mode);
+                    if ((d.flags & 0x20) && d.uv_slot < 20) t.uv_slot = static_cast<int16_t>(d.uv_slot);
+                    t.aspect = static_cast<uint8_t>((d.tlod >> 20) & 7);
+                    ++stats.textures;
+                } else if (tsrc->read(source, img)) {
+                    if (next_srv < kSrvTextureEnd) {
+                        auto prepared = prepare(img.rgba.data(), img.width, img.height, d.texture_mode, false, hud_hd, nullptr, source.character_model);
+                        if (hud_kept.size() < 1024u) hud_kept.emplace(hkey, prepared);
+                        t = install(*prepared, d.texture_mode);
+                        hud_manifest_add(hud_manifest_line(hkey));
+                    }
+                    if ((d.flags & 0x20) && d.uv_slot < 20) t.uv_slot = static_cast<int16_t>(d.uv_slot);
+                    t.aspect = static_cast<uint8_t>((d.tlod >> 20) & 7);
+                    ++stats.textures;
+                } else {
+                    ++stats.textures_missing;
+                }
+            } else if (tsrc->read(source, img)) {
+                t = upload(img.rgba.data(), img.width, img.height, d.texture_mode, world_texture, hud_hd, source.character_model);
+                if (dump_textures && world_texture && t.valid) dump_texture(ram, tid, img, t.content_hash);
+                if ((d.flags & 0x20) && d.uv_slot < 20) t.uv_slot = static_cast<int16_t>(d.uv_slot);
+                t.aspect = static_cast<uint8_t>((d.tlod >> 20) & 7);
+                ++stats.textures;
+            } else {
+                ++stats.textures_missing;
+            }
         } else {
             ++stats.textures_missing;
         }
@@ -845,6 +1354,19 @@
         return stored;
     }
 
+    // Render thread: HUD pack art by pack key (stage titles, status plates): prefetched, or decoded and prepared here.
+    // replacement_key sets the scale (4 or 8) whenever it succeeds.
+    std::shared_ptr<PreparedTexture> hud_art_build(const std::string& key, uint32_t w, uint32_t h) {
+        hud_prefetch_start();
+        const std::string line = hud_art_line(key, w, h);
+        if (auto ready = hud_prefetch_take(hudpf.art_items, line)) { hud_manifest_add(line); return ready; }
+        std::vector<uint8_t> rgba;
+        uint32_t scale = 4;
+        if (!gdl::textures::replacement_key(key, w, h, rgba, true, &scale)) return nullptr;
+        auto prepared = prepare(rgba.data(), w * scale, h * scale, 0, false);
+        hud_manifest_add(line);
+        return prepared;
+    }
     const Tex* stage_hud_art(int image) {
         const uint32_t id = 0xfffe0000u | static_cast<uint32_t>(image);
         const auto existing = hud_hd_tex_cache.find(id);
@@ -852,13 +1374,16 @@
             return existing->second.valid ? &existing->second : nullptr;
         char key[17];
         std::snprintf(key, sizeof(key), "a31e5e1ec70000%02x", static_cast<unsigned>(image));
-        std::vector<uint8_t> rgba;
-        uint32_t scale = 4;
-        const uint32_t width = image >= 44 && image <= 64 ? 64 : image >= 37 && image <= 42 ? 32 : 128;
-        const uint32_t height = image >= 65 && image <= 90 ? 16 : image == 64 ? 8 : image == 43 ? 64 : image == 12 ? 18 : (image == 35 || image == 36) ? 128 : 32;
         Tex art;
-        if (gdl::textures::replacement_key(key, width, height, rgba, true, &scale))
-            art = upload(rgba.data(), width * scale, height * scale, 0, false);
+        if (auto kept = hud_art_kept.find(key); kept != hud_art_kept.end()) {
+            if (kept->second && next_srv < kSrvTextureEnd) art = install(*kept->second, 0);
+        } else {
+            const uint32_t width = image >= 44 && image <= 64 ? 64 : image >= 37 && image <= 42 ? 32 : 128;
+            const uint32_t height = image >= 65 && image <= 90 ? 16 : image == 64 ? 8 : image == 43 ? 64 : image == 12 ? 18 : (image == 35 || image == 36) ? 128 : 32;
+            auto prepared = hud_art_build(key, width, height);
+            hud_art_kept.emplace(key, prepared);
+            if (prepared && next_srv < kSrvTextureEnd) art = install(*prepared, 0);
+        }
         art.hd_art = art.valid;   // pack art (stage titles / status plate): display colours
         auto& stored = hud_hd_tex_cache.emplace(id, art).first->second;
         return stored.valid ? &stored : nullptr;
@@ -869,11 +1394,14 @@
         const auto existing = hud_hd_tex_cache.find(id);
         if (existing != hud_hd_tex_cache.end())
             return existing->second.valid ? &existing->second : nullptr;
-        std::vector<uint8_t> rgba;
-        uint32_t scale = 0;
         Tex art;
-        if (gdl::textures::replacement_key(key, 128, 64, rgba, true, &scale) && scale > 0)
-            art = upload(rgba.data(), 128 * scale, 64 * scale, 0, false);
+        if (auto kept = hud_art_kept.find(key); kept != hud_art_kept.end()) {
+            if (kept->second && next_srv < kSrvTextureEnd) art = install(*kept->second, 0);
+        } else {
+            auto prepared = hud_art_build(key, 128, 64);
+            hud_art_kept.emplace(key, prepared);
+            if (prepared && next_srv < kSrvTextureEnd) art = install(*prepared, 0);
+        }
         art.hd_art = art.valid;
         auto& stored = hud_hd_tex_cache.emplace(id, art).first->second;
         return stored.valid ? &stored : nullptr;
@@ -883,6 +1411,18 @@
         const auto key = std::make_pair(lm.model, lm.offset_word_address);
         auto it = lm_cache.find(key);
         if (it != lm_cache.end()) return it->second;
+        if (!pending_adopt_lm.empty()) {
+            if (auto pit = pending_adopt_lm.find(key); pit != pending_adopt_lm.end()) {
+                AdoptTex a = std::move(pit->second);
+                pending_adopt_lm.erase(pit);
+                Tex t;
+                if (a.tex) t = install(*a.tex, a.texture_mode);
+                auto [ins, fresh] = lm_cache.try_emplace(key, t);
+                if (!fresh) { ++tex_gen; ins->second = t; }
+                if (t.valid) ++stats.lightmaps; else ++stats.textures_missing;
+                return ins->second;
+            }
+        }
         Tex t;
         Image img;
         const auto b0 = std::chrono::steady_clock::now();
@@ -1133,8 +1673,17 @@
         // four-triangle, two-winding outcome even when adaptive eligibility skips a triangle.
         const size_t vertex_budget = subdivide ? nv + g.tris.size() * 6 : nv;
         const size_t index_budget = g.tris.size() * (subdivide ? 96 : 24);
-        if (vb_static_used + vertex_budget * sizeof(Vertex) > kStaticVb || ib_static_used + index_budget > kStaticIb)
-            throw std::runtime_error("scene renderer: static geometry buffers are full");
+        if (vb_static_used + vertex_budget * sizeof(Vertex) > kStaticVb || ib_static_used + index_budget > kStaticIb) {
+            static_compact_needed_ = true;
+            if (!static_full_logged_) {
+                static_full_logged_ = true;
+                std::fprintf(stderr, "scene renderer: static geometry buffers full mid-frame (vb %llu/%llu, ib %llu/%llu); deferring mesh and compacting next frame\n",
+                             static_cast<unsigned long long>(vb_static_used), static_cast<unsigned long long>(kStaticVb),
+                             static_cast<unsigned long long>(ib_static_used), static_cast<unsigned long long>(kStaticIb));
+            }
+            static const GpuMesh kEmptyMesh{};
+            return kEmptyMesh;
+        }
         gm.vbase = static_cast<uint32_t>(vb_static_used / sizeof(Vertex));
         for (int k = 0; k < 3; ++k) { gm.bmin[k] = 1e30f; gm.bmax[k] = -1e30f; }
         for (size_t i = 0; i < nv; ++i) for (int k = 0; k < 3; ++k) { gm.bmin[k] = std::min(gm.bmin[k], g.pos[3 * i + k]); gm.bmax[k] = std::max(gm.bmax[k], g.pos[3 * i + k]); }
@@ -1267,6 +1816,45 @@
             if (!t.cull || !t.sign) append_winding(t.i0, t.i2, t.i1);
         }
         if (open && n) { cur.count = n; gm.batches.push_back(cur); }
+        // One world mesh can span hundreds of light maps. Bound the actual
+        // indexed vertices of each draw once, before releasing the CPU copy.
+        for (Batch& b : gm.batches) {
+            float r2 = 0.0f;
+            double max_frob2 = 0.0;
+            const bool need_mirror = water_on && g.mesh_type == 7;
+            for (uint32_t j = 0; j + 2 < b.count; j += 3) {
+                const Vertex& v0 = vertices[indices[b.first - first + j]];
+                const Vertex& v1 = vertices[indices[b.first - first + j + 1]];
+                const Vertex& v2 = vertices[indices[b.first - first + j + 2]];
+                const Vertex* tv[3] = {&v0, &v1, &v2};
+                for (int c = 0; c < 3; ++c) {
+                    const float dx = tv[c]->pos[0] - b.center[0], dy = tv[c]->pos[1] - b.center[1], dz = tv[c]->pos[2] - b.center[2];
+                    r2 = std::max(r2, dx * dx + dy * dy + dz * dz);
+                    if (need_mirror) {
+                        b.mirror_extent[0] = std::max(b.mirror_extent[0], std::fabs(dx));
+                        b.mirror_extent[1] = std::max(b.mirror_extent[1], std::fabs(dy));
+                        b.mirror_extent[2] = std::max(b.mirror_extent[2], std::fabs(dz));
+                    }
+                }
+                const double e1[3] = {double(v1.pos[0]) - v0.pos[0], double(v1.pos[1]) - v0.pos[1], double(v1.pos[2]) - v0.pos[2]};
+                const double e2[3] = {double(v2.pos[0]) - v0.pos[0], double(v2.pos[1]) - v0.pos[1], double(v2.pos[2]) - v0.pos[2]};
+                const double du1[2] = {double(v1.uv[0]) - v0.uv[0], double(v1.uv[1]) - v0.uv[1]};
+                const double du2[2] = {double(v2.uv[0]) - v0.uv[0], double(v2.uv[1]) - v0.uv[1]};
+                const double det = du1[0] * du2[1] - du1[1] * du2[0];
+                if (std::fabs(det) > 1e-12) {
+                    const double inv = 1.0 / det;
+                    const double pux = (du2[1] * e1[0] - du1[1] * e2[0]) * inv;
+                    const double puy = (du2[1] * e1[1] - du1[1] * e2[1]) * inv;
+                    const double puz = (du2[1] * e1[2] - du1[1] * e2[2]) * inv;
+                    const double pvx = (du1[0] * e2[0] - du2[0] * e1[0]) * inv;
+                    const double pvy = (du1[0] * e2[1] - du2[0] * e1[1]) * inv;
+                    const double pvz = (du1[0] * e2[2] - du2[0] * e1[2]) * inv;
+                    max_frob2 = std::max(max_frob2, pux * pux + puy * puy + puz * puz + pvx * pvx + pvy * pvy + pvz * pvz);
+                }
+            }
+            b.pom_radius = std::sqrt(r2);
+            b.pom_max_frob = static_cast<float>(std::sqrt(max_frob2));
+        }
         if (g.mesh_type != 7 && vertices.size() <= kMorphMaxVertices) {
             uint64_t h = 1469598103934665603ull ^ vertices.size();
             for (uint32_t i : indices) h = (h ^ i) * 1099511628211ull;

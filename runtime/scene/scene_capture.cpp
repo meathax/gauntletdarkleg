@@ -2,6 +2,7 @@
 #include "scene_capture.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 
 namespace gdl::scene {
@@ -101,7 +102,20 @@ void rebuild_draw_order(SceneFrame& f) {
     const size_t first_deferred = f.draw_order.size();
     for (size_t i = 0; i < n; ++i)
         if (f.objects[i].deferred) f.draw_order.push_back(static_cast<uint16_t>(i));
-    // stable, far to near (insertion sort: the list is short and nearly sorted from frame to frame)
+    // Including culled geometry can put over a thousand deferred objects in tree order.
+    // Break depth ties by original index to keep the same stable order without a scratch buffer.
+    // NaNs act as barriers in the original insertion sort, so keep that path for invalid keys.
+    if (n - first_deferred > 96 && n <= 0xFFFF) {
+        const auto first = f.draw_order.begin() + first_deferred;
+        if (std::none_of(first, f.draw_order.end(), [&](uint16_t i) { return std::isnan(f.objects[i].sort_key); })) {
+            std::sort(first, f.draw_order.end(), [&](uint16_t a, uint16_t b) {
+                const float x = f.objects[a].sort_key, y = f.objects[b].sort_key;
+                return x == y ? a < b : x > y;
+            });
+            return;
+        }
+    }
+    // Stable, far to near for short lists.
     for (size_t i = first_deferred + 1; i < f.draw_order.size(); ++i) {
         const uint16_t v = f.draw_order[i];
         const float key = f.objects[v].sort_key;
@@ -181,17 +195,55 @@ BlitRecord read_blit_record(const GuestRam& s, uint32_t b) {
     return r;
 }
 
+void SceneFrame::retain_water_world(bool strip_culled) {
+    if (water_world) return;
+    // Reuse one allocation per capture thread. The last reader may be the
+    // presenter, even after the producer exits, so the deleter owns the slot.
+    using Models = std::vector<SceneObject>;
+    struct Spare {
+        std::atomic<Models*> models{nullptr};
+        ~Spare() { delete models.load(); }
+    };
+    static thread_local const auto spare = std::make_shared<Spare>();
+    Models* recycled = spare->models.exchange(nullptr);
+    auto hidden = std::shared_ptr<Models>(recycled ? recycled : new Models, [slot = spare](Models* p) {
+        if (p->capacity() > 4096) { delete p; return; }  // don't retain unusually large levels
+        p->clear();
+        delete slot->models.exchange(p);
+    });
+    hidden->reserve(objects.size());
+    size_t kept = 0;
+    for (size_t i = 0; i < objects.size(); ++i) {
+        const auto& o = objects[i];
+        if (!(o.vis & 0x10)) {
+            // Capture resolves LOD 0 for hidden nodes. Keep their world poses,
+            // so a later free camera, interpolation or split pane can reproject them.
+            if (o.lodrec) hidden->push_back(o);
+            if (strip_culled) continue;
+        }
+        if (kept != i) objects[kept] = o;
+        ++kept;
+    }
+    water_world = std::move(hidden);
+    if (kept != objects.size()) {
+        objects.resize(kept);
+        rebuild_draw_order(*this);
+    }
+}
+
 void SceneFrame::clear() {
     objects.clear(); draw_order.clear(); alpha_entries.clear(); other_nodes.clear(); sprites.clear();
     polys.clear(); poly_vertices.clear(); psys.clear(); particles.clear(); lights.clear(); blits.clear();
     text_runs.clear();
     rt_world.reset();
+    water_world.reset();
     gore.clear();
     movie_frame = -1;
     stats = CaptureStats{};
     heroes_valid = false;
     items_frozen = 0;
     split_mask = split_owner = 0;
+    split_depth.fill(0.f);
     split_mode = false;
     help_active = help_blit = help_player = help_colour = 0;
     help_global = false;
@@ -216,13 +268,51 @@ SceneCapture::SceneCapture() {
 void SceneCapture::reset() {
     gore_.reset();
     limbs_.clear();
-    std::memset(track_.data(), 0, track_.size() * sizeof(Track));
+    if (track_.size() != kTrackSize) track_.assign(kTrackSize, Track{});
+    else std::memset(track_.data(), 0, track_.size() * sizeof(Track));
     tracked_ = 0;
 }
 
+void SceneCapture::prune_stale_tracks() {
+    size_t active = 0;
+    for (const Track& t : track_)
+        if (t.node != 0 && t.last_drawn != 0 && t.last_drawn + 2 >= serial_) ++active;
+    size_t new_size = track_.size();
+    while (active >= new_size / 2 && new_size < kTrackMaxSize) new_size <<= 1;
+    std::vector<Track> next(new_size);
+    uint32_t kept = 0;
+    const size_t mask = new_size - 1;
+    if (active < new_size / 2) {
+        for (const Track& t : track_) {
+            if (t.node == 0 || t.last_drawn == 0 || t.last_drawn + 2 < serial_) continue;
+            size_t h = ((t.node >> 4) * 2654435761u) & mask;
+            while (next[h].node != 0) h = (h + 1) & mask;
+            next[h] = t;
+            ++kept;
+        }
+    } else {
+        // Only reachable if active nodes exceed kTrackMaxSize / 2: keep only entries drawn in this capture.
+        size_t current = 0;
+        for (const Track& t : track_)
+            if (t.node != 0 && t.last_drawn == serial_) ++current;
+        if (current < new_size / 2) {
+            for (const Track& t : track_) {
+                if (t.node == 0 || t.last_drawn != serial_) continue;
+                size_t h = ((t.node >> 4) * 2654435761u) & mask;
+                while (next[h].node != 0) h = (h + 1) & mask;
+                next[h] = t;
+                ++kept;
+            }
+        }
+    }
+    track_.swap(next);
+    tracked_ = kept;
+}
+
 SceneCapture::Track* SceneCapture::track(uint32_t node) {
-    if (tracked_ > kTrackSize / 2) reset();          // cannot happen with the real node pool; keeps probing bounded
-    uint32_t h = ((node >> 4) * 2654435761u) & (kTrackSize - 1);
+    if (tracked_ >= track_.size() / 2) prune_stale_tracks();
+    const size_t mask = track_.size() - 1;
+    size_t h = ((node >> 4) * 2654435761u) & mask;
     for (;;) {
         Track& t = track_[h];
         if (t.node == node) return &t;
@@ -236,7 +326,7 @@ SceneCapture::Track* SceneCapture::track(uint32_t node) {
             ++tracked_;
             return &t;
         }
-        h = (h + 1) & (kTrackSize - 1);
+        h = (h + 1) & mask;
     }
 }
 
@@ -265,6 +355,10 @@ void SceneCapture::read_state(const GuestRam& s, SceneFrame& f) {
         st.fog_colour = s.u32(ctx + 0x27C);
         st.glide_color0 = s.u32(ctx + 0x290);
         st.glide_color1 = s.u32(ctx + 0x294);
+    } else {
+        // A reusable capture slot can outlive its Glide context.
+        st.glide_fbz_colour_path = st.glide_fog_mode = st.glide_alpha_mode = st.glide_fbz_mode = 0;
+        st.fog_colour = st.glide_color0 = st.glide_color1 = 0;
     }
     s.floats(G_SHADE, st.shade, 8);
     const uint32_t raw_count = s.u32(G_LIGHT_COUNT);
@@ -354,6 +448,18 @@ void SceneCapture::visit(const GuestRam& s, SceneFrame& f, uint32_t node, const 
         const uint32_t flags = s.u32(node + 4);
         ++f.stats.nodes;
         if (!(flags & 2) || (kept_count_ && is_kept_weapon(node))) {
+            const uint32_t child = s.u32(node + 0x1C);
+            // A culled or inactive leaf contributes no transform to this frame. Parents
+            // still need their matrix even when they have no draw of their own.
+            if (!child) {
+                const bool draw_object = ntype == 2 && (include_culled || (s.u8(node + 1) & 0x10));
+                const bool special = ntype == 6 || ntype == 8 || ntype == 9 || ntype == 12;
+                if ((flags & 1) || (!draw_object && !special)) {
+                    if (ntype == 2 && !(flags & 1)) ++f.stats.object_nodes;
+                    node = s.u32(node + 0x20);
+                    continue;
+                }
+            }
             Mat34 local;
             s.floats(node + 0x3C, local.data(), 12);
             float scale[3] = {1, 1, 1};
@@ -424,10 +530,9 @@ void SceneCapture::visit(const GuestRam& s, SceneFrame& f, uint32_t node, const 
                             Track* t = track(node);
                             const bool continuous = t->generation != 0 && t->last_drawn + 1 == serial_;
                             // keyframe flipbook: the next object of the same model under the same parent, drawn without a break
-                            if (!continuous) {
+                            if (!continuous || (t->obj_id >> 16) != (o.obj_id >> 16) || t->parent != o.parent) {
                                 t->key_prev_lodrec = 0; t->key_period = 0; t->key_changed = 0;
-                            } else if (t->obj_id != o.obj_id && (t->obj_id >> 16) == (o.obj_id >> 16) && t->parent == o.parent &&
-                                       t->key_lodrec && o.lodrec && t->key_lodrec != o.lodrec) {
+                            } else if (t->obj_id != o.obj_id && t->key_lodrec && o.lodrec && t->key_lodrec != o.lodrec) {
                                 const uint64_t held = t->key_changed ? serial_ - t->key_changed : 1;
                                 t->key_period = static_cast<uint8_t>(held >= 2 ? 2 : 1);
                                 t->key_prev_lodrec = t->key_lodrec;
@@ -462,7 +567,6 @@ void SceneCapture::visit(const GuestRam& s, SceneFrame& f, uint32_t node, const 
                     f.other_nodes.push_back(n);
                 }
             }
-            const uint32_t child = s.u32(node + 0x1C);
             if (child) {
                 if (depth < kMaxDepth) visit(s, f, child, m, depth + 1, in_alpha || ntype == 10, include_culled, scaled);
                 else ++f.stats.truncated;
@@ -619,6 +723,12 @@ void SceneCapture::read_blit_list(const GuestRam& s, SceneFrame& f, uint32_t nod
     }
 }
 
+// double -> int32 of guest text metrics: guest garbage (NaN / out of range) is undefined in C++ and differs between x86 and
+// arm64; it gives INT32_MIN everywhere, as the x64 conversion did. In-range values convert as before.
+static inline int32_t text_i32(double v) {
+    return (v >= -2147483648.0 && v < 2147483648.0) ? static_cast<int32_t>(v) : INT32_MIN;
+}
+
 void SceneCapture::read_text(const GuestRam& s, SceneFrame& f) {
     // MBFlushText 0x800AE304: queue entries of 0x2C bytes; two passes (flag 0x40 last).
     int32_t n = std::max(s.i32(G_TEXT_COUNT), s.i32(G_TEXT_LAST_COUNT));
@@ -657,19 +767,19 @@ void SceneCapture::read_text(const GuestRam& s, SceneFrame& f) {
                 if (!s.ok(g, 0x28)) { exact_ascii = false; break; }
                 const int16_t gw = s.s16(g + 0xC);
                 if (gw == 0) {
-                    if (ch == 0x20) x = static_cast<int32_t>(static_cast<double>(space) * adv + x);
+                    if (ch == 0x20) x = text_i32(static_cast<double>(space) * adv + x);
                     else exact_ascii = false;
                     continue;
                 }
                 if (ch == ' ') exact_ascii = false;
                 BlitRecord r = read_blit_record(s, g);
                 r.x = x; r.y = y; r.z = z;
-                r.w = static_cast<int32_t>(static_cast<double>(gw) * xscale);
-                r.h = static_cast<int32_t>(static_cast<double>(s.s16(g + 0xE)) * yscale);
+                r.w = text_i32(static_cast<double>(gw) * xscale);
+                r.h = text_i32(static_cast<double>(s.s16(g + 0xE)) * yscale);
                 r.colour = colour; r.alpha = alpha; r.flags = fl;
                 r.cls = kBlitText; r.late = static_cast<uint8_t>(late); r.owner = static_cast<uint16_t>(k);
                 f.blits.push_back(r);
-                x = static_cast<int32_t>(static_cast<double>(gw) * adv + x);
+                x = text_i32(static_cast<double>(gw) * adv + x);
             }
             if (!run.text.empty()) {
                 run.exact_ascii = exact_ascii && nul_terminated;
@@ -726,6 +836,7 @@ void SceneCapture::find_replaced_weapons(const GuestRam& s) {
 void SceneCapture::capture(const uint8_t* ram, SceneFrame& f, bool include_culled) {
     const GuestRam s(ram);
     ++serial_;
+    if (tracked_ > track_.size() / 2) prune_stale_tracks();
     f.clear();
     f.serial = serial_;
     read_state(s, f);
@@ -734,7 +845,6 @@ void SceneCapture::capture(const uint8_t* ram, SceneFrame& f, bool include_culle
     seen_list_.clear();
     visit(s, f, s.u32(G_ROOT_NODE), f.view.view_matrix, 0, false, include_culled);
     read_alpha_lists(s, f);
-    rebuild_draw_order(f);
     read_special(s, f);
     read_heroes(s, f);
     // split screen: the players' cameras runtime/splitscreen.cpp publishes (header "SPL1", owner, player mask)
@@ -742,12 +852,20 @@ void SceneCapture::capture(const uint8_t* ram, SceneFrame& f, bool include_culle
         const uint32_t owner = s.u32(0x8000E004u), mask = s.u32(0x8000E008u) & 0xFu;
         f.split_mode = s.ok(0x8000E010u, 4) && s.u32(0x8000E010u) == 1u;
         const bool fresh = s.ok(0x8000E014u, 4) && s.ok(0x8021CC18u, 4) && s.u32(0x8021CC18u) - s.u32(0x8000E014u) <= 2u;
-        if (fresh && owner < 4 && (mask >> owner & 1u)) {
+        // Movies and boss cameras can skip CameraUpdateAll entirely. The
+        // previous gameplay header still passes the frame-age test then.
+        const bool scripted = s.u32(0x8021CC4Cu) != 0 || s.u32(0x80157168u) != 0;
+        if (fresh && !scripted && owner < 4 && (mask >> owner & 1u)) {
             for (uint32_t k = 0; k < 4; ++k) {
                 if (!(mask >> k & 1u)) continue;
                 const uint32_t rec = 0x8000E040u + 0x140u * k;
                 for (uint32_t i = 0; i < 9; ++i) f.split_cam[k][i] = s.f32(rec + 4 + 4 * i);
                 for (uint32_t i = 0; i < 3; ++i) f.split_cam[k][9 + i] = s.f32(rec + 0x28 + 4 * i);
+                const auto& c = f.split_cam[k];
+                float depth = 0;
+                for (uint32_t i = 0; i < 3; ++i) depth += (s.f32(rec + 0xF8 + 4 * i) - c[9+i]) * c[6+i];
+                if (std::isfinite(depth) && depth > 4.f * (f.view.near_z > 0.f ? f.view.near_z : 1.f))
+                    f.split_depth[k] = depth;
             }
             f.split_mask = mask; f.split_owner = owner;
         }
@@ -765,6 +883,12 @@ void SceneCapture::capture(const uint8_t* ram, SceneFrame& f, bool include_culle
     gore_.observe(s, f.state, f.gore, f.objects);
     limbs_.apply(gore_, f, s);
     gore_.add_limb_bleed(limbs_.bleed(), f.gore, s);
+    for (const LimbImpact& im : limbs_.impacts())   // layered landing / breakage audio of dismembered pieces
+        gore_.add_limb_impact(im.time, im.pos, im.speed, im.mass, im.material, im.breaks, im.contact);
+    // Once, after the limb tracker's last change to f.objects (hidden bodies out, flying pieces in); nothing before
+    // this point reads draw_order. It was sorted here and again in LimbTracker::apply on every capture with
+    // dismembered pieces (c_gore-4, 2026-12-17).
+    rebuild_draw_order(f);
 }
 
 // special_fx: the four player records (read-only; docs/EFFECTS_OVERHAUL_PLAN.md 6.1).
@@ -806,13 +930,13 @@ void SceneCapture::read_heroes(const GuestRam& s, SceneFrame& f) {
         h.flags_f8 = s.u32(a + 0x0F8u);
         h.health = s.f32(a + 0x758u);
         h.gold = s.i32(a + 0x7B0u);
-        h.hit_damage = s.f32(a + 0x0E4u);
+        h.hit_damage = s.f32(a + 0x85Cu);
         s.floats(a + 0x034u, h.feet, 3);
         h.transport_fade = s.i32(a + 0x8D8u);
         s.floats(a + 0x8DCu, h.transport_dest, 3);
         h.exit_timer = static_cast<int16_t>(s.u16(a + 0x1AEu));
         if (!(h.health == h.health)) h.health = 0.0f;
-        if (!(h.hit_damage == h.hit_damage)) h.hit_damage = 0.0f;
+        if (!std::isfinite(h.hit_damage)) h.hit_damage = 0.0f;
         if (!(h.rage == h.rage)) h.rage = 0.0f;
         for (int k = 0; k < 3; ++k) if (!std::isfinite(h.transport_dest[k])) h.transport_dest[k] = 0.0f;
     }

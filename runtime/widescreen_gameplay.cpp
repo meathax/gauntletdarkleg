@@ -85,6 +85,8 @@ constexpr uint32_t kPlacedVar = kRegion + 0x700;   // placed-creature distance, 
 constexpr uint32_t kRight = kParam + 0x90;         // camera right axis (unit, world) x, y, z; +0xC: 1 - 1/view_extent^2
 constexpr uint32_t kCoef = kRight + 0xC;
 constexpr uint32_t kCntPlaced = kParam + 0x1C;
+constexpr uint32_t kLimits = kParam + 0x80;        // play-area limits: 4:3 left, right, widened left, right (apply_limits)
+constexpr int32_t kLimitRange = 1 << 20;           // screen limits are pixel columns: anything beyond is not a limit
 
 // Patched functions: entry, word count, FNV-1a 64 of the original words (from the game image), first words.
 struct Target { uint32_t entry, words; uint64_t fnv; uint32_t w0, w1; uint32_t variant; const char* name; };
@@ -419,6 +421,55 @@ void uninstall(uint8_t* rdram) {
     ++g.uninstalls;
 }
 
+// Guest RAM restored from a state that was saved while widescreen gameplay was installed (F6 debug state, replay
+// resume, a checkpoint of an earlier run or of another window shape) while this module holds no install: the entry
+// words are `j variant`, so build_image() would not find the game's code and refuse for good, and with widescreen
+// gameplay off the saved variants would keep running. Put the 4:3 game back from what the state itself records:
+// entry words, the placed-creature word, every view still holding its recorded wide frustum and the play-area
+// limits. Only at a point where no variant runs (frame event, party hold), as uninstall().
+void revert_restored(uint8_t* rdram) {
+    if (word(rdram, kParam) != kMagic) return;
+    bool patched = false;
+    for (const Target& t : kTargets)
+        if (word(rdram, t.entry) == j(t.variant) && word(rdram, t.entry + 4) == kNop) { word(rdram, t.entry) = t.w0; word(rdram, t.entry + 4) = t.w1; patched = true; }
+    if (word(rdram, kPlacedPc) == j(kPlacedVar)) { word(rdram, kPlacedPc) = kPlacedWord; patched = true; }
+    if (!patched) return;                          // our own earlier uninstall: nothing of an install is live
+    for (uint32_t i = 0; i < 4; ++i) {
+        const uint32_t v = kViews + i * kViewStride, pv = kViewParam + i * 16u;
+        const uint32_t base = word(rdram, pv + 8);
+        float bt; std::memcpy(&bt, &base, 4);
+        if (word(rdram, v + 0x24) == word(rdram, pv) && bt > 0.0f && bt < 100.0f) { word(rdram, v + 0x24) = base; word(rdram, v + 0x34) = word(rdram, pv + 12); }
+        g.view_have[i] = false;
+    }
+    const int32_t l = int32_t(word(rdram, kScreenLeft)), r = int32_t(word(rdram, kScreenRight));
+    const int32_t rbl = int32_t(word(rdram, kLimits)), rbr = int32_t(word(rdram, kLimits + 4));
+    const int32_t rwl = int32_t(word(rdram, kLimits + 8)), rwr = int32_t(word(rdram, kLimits + 12));
+    if (rbr > rbl) {
+        if (l == rwl && r == rwr) { word(rdram, kScreenLeft) = uint32_t(rbl); word(rdram, kScreenRight) = uint32_t(rbr); }
+    } else if (!rbl && !rbr && !rwl && !rwr) {
+        // A state from before the limits were recorded: the 4:3 pair that widens (as apply_limits, with the saved
+        // play_extent) to exactly the restored limits, nearest to the direct inverse. None found: left as it is.
+        const float k = fword(rdram, kPlayK);
+        if (k > 1.0f && k <= 8.0f && r > l && l > -kLimitRange && r < kLimitRange) {
+            const float c = 0.5f * float(l + r), h = 0.5f * float(r - l) / k;
+            const int32_t bl0 = int32_t(std::lround(c - h)), br0 = int32_t(std::lround(c + h));
+            int best = 99; int32_t bl = 0, br = 0;
+            for (int dl = -2; dl <= 2; ++dl)
+                for (int dr = -2; dr <= 2; ++dr) {
+                    const int32_t cl = bl0 + dl, cr = br0 + dr;
+                    const int cost = std::abs(dl) + std::abs(dr);
+                    if (cr <= cl || cost >= best) continue;
+                    const float centre = 0.5f * float(cl + cr), half = 0.5f * float(cr - cl);
+                    if (int32_t(centre - half * k) == l && int32_t(centre + half * k) == r) { best = cost; bl = cl; br = cr; }
+                }
+            if (best != 99) { word(rdram, kScreenLeft) = uint32_t(bl); word(rdram, kScreenRight) = uint32_t(br); }
+        }
+    }
+    g.have_lr = false;
+    g.placed_word = 0;
+    std::fprintf(stderr, "WIDE gameplay: the restored game state carried an install: 4:3 rules put back\n");
+}
+
 bool entries_patched(uint8_t* rdram) {
     for (const Target& t : kTargets)
         if (word(rdram, t.entry) != j(t.variant) || word(rdram, t.entry + 4) != kNop) return false;
@@ -427,13 +478,23 @@ bool entries_patched(uint8_t* rdram) {
 
 void apply_limits(uint8_t* rdram) {
     const int32_t l = int32_t(word(rdram, kScreenLeft)), r = int32_t(word(rdram, kScreenRight));
-    if (!(g.have_lr && l == g.wide_left && r == g.wide_right)) { g.base_left = l; g.base_right = r; g.have_lr = true; }
-    if (g.base_right <= g.base_left) return;
+    if (!(g.have_lr && l == g.wide_left && r == g.wide_right)) {
+        // Limits this module did not write itself. Restored guest RAM (a state saved under another window shape)
+        // holds limits that are already wide: the state's own record names their 4:3 base, so they are not taken
+        // as a new base and widened twice.
+        const int32_t rbl = int32_t(word(rdram, kLimits)), rbr = int32_t(word(rdram, kLimits + 4));
+        if (rbr > rbl && l == int32_t(word(rdram, kLimits + 8)) && r == int32_t(word(rdram, kLimits + 12))) { g.base_left = rbl; g.base_right = rbr; }
+        else { g.base_left = l; g.base_right = r; }
+        g.have_lr = true;
+    }
+    if (g.base_right <= g.base_left || g.base_left < -kLimitRange || g.base_right > kLimitRange) return;
     // As CameraInitAll derives them: centre +/- half width, truncated toward zero.
     const float centre = 0.5f * float(g.base_left + g.base_right), half = 0.5f * float(g.base_right - g.base_left);
     const int32_t wl = int32_t(centre - half * g.vd.play_extent), wr = int32_t(centre + half * g.vd.play_extent);
     if (wl != l || wr != r) { word(rdram, kScreenLeft) = uint32_t(wl); word(rdram, kScreenRight) = uint32_t(wr); ++g.lr_applied; }
     g.wide_left = wl; g.wide_right = wr;
+    word(rdram, kLimits) = uint32_t(g.base_left); word(rdram, kLimits + 4) = uint32_t(g.base_right);   // travels with a saved state
+    word(rdram, kLimits + 8) = uint32_t(wl); word(rdram, kLimits + 12) = uint32_t(wr);
 }
 
 // Where a world point is on screen: 0 behind / beyond the wide view, 1 inside the 4:3 view, 2 in a side band.
@@ -484,6 +545,13 @@ void apply_views(uint8_t* rdram) {
             float t; std::memcpy(&t, &cur, 4);
             if (!(t > 0.0f && t < 100.0f)) { g.view_have[i] = false; word(rdram, pv) = 0xFFFFFFFFu; continue; }
             g.view_base_tan[i] = cur; g.view_base_cos[i] = word(rdram, v + 0x34); g.view_have[i] = true;
+            // Restored guest RAM: a view still holding the wide frustum its own record (same state) names is not a
+            // new base; the record's 4:3 values are.
+            if (word(rdram, pv) == cur) {
+                const uint32_t rb = word(rdram, pv + 8);
+                float rt; std::memcpy(&rt, &rb, 4);
+                if (rt > 0.0f && rt < 100.0f) { g.view_base_tan[i] = rb; g.view_base_cos[i] = word(rdram, pv + 12); }
+            }
         }
         float bt; std::memcpy(&bt, &g.view_base_tan[i], 4);
         const float wt = bt * g.vd.view_extent, wc = 1.0f / std::sqrt(1.0f + wt * wt);
@@ -562,6 +630,7 @@ void on_event(recomp_context*, uint8_t* rdram, uint32_t pc, void*) {
     if (pc != kFramePc) return;
     if (!g.configured) { configure(); std::atexit(report); }
     else if ((g.frames & 15u) == 0) g.requested = requested_now();   // menu Apply, seen within 16 frames
+    if (!g.installed) revert_restored(rdram);      // a restored state's install (no guest word written otherwise)
     if (!g.requested && !g.census) {               // off: nothing is written (and anything installed is taken out)
         if (g.installed) uninstall(rdram);
         return;
@@ -602,7 +671,7 @@ struct Registrar { Registrar() { gdl_set_pc_event_handler(&on_event, nullptr); }
 // checkpoint the host sends and every peer's game carry the arcade 4:3 rules. The picture stays wide.
 void party_hold(uint8_t* rdram, size_t, bool hold) {
     if (hold && !g.party) {
-        if (rdram && g.installed) uninstall(rdram);
+        if (rdram) { if (g.installed) uninstall(rdram); else revert_restored(rdram); }
         g.vd = ViewDescription{};
         std::fprintf(stderr, "WIDE gameplay: held for the online party (arcade 4:3 rules on every PC)\n");
     }

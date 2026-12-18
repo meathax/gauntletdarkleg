@@ -17,7 +17,8 @@
  * for that encoding (third_party/N64Recomp/src/vegas_codegen.h and
  * cgenerator.cpp), with the same memory, CP0, FPU and exception helpers.
  * Between two units the dispatcher retires the pending instruction exactly as
- * it does between two translated chunks.
+ * it does between two translated chunks; guest_interpret_run instead leaves it
+ * to the next unit's hook while the PC stays in untranslated code.
  *
  * GDL_STOP_ON_UNTRANSLATED=1 restores the old missing_translation stop.
  */
@@ -33,6 +34,13 @@ bool guest_interp_eligible(const Machine &m, uint32_t pc);
 /* Execute one unit at ctx->pc == pc (see above). May throw like translated
  * code (guest exceptions, Stop). */
 void guest_interpret(uint8_t *rdram, recomp_context *ctx, uint32_t pc);
+/* guest_interpret from pc, then unit after unit for as long as gdl_dispatch
+ * would only hand the next PC back to the interpreter (no translated chunk, no
+ * pc_hook, aligned eligible RAM, not inside a delay slot). The instruction
+ * left pending between two units is retired by the next unit's own hook, as
+ * between two translated instructions. Same guest state as the dispatcher's
+ * one-unit round trips; returns with ctx->pc at the next PC. */
+void guest_interpret_run(uint8_t *rdram, recomp_context *ctx, uint32_t pc);
 /* Counters for diagnostics and tests. */
 struct GuestInterpStats { uint64_t instructions, units, entries, distinct; };
 GuestInterpStats guest_interp_stats();

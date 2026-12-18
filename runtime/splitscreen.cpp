@@ -16,6 +16,8 @@
 
 extern "C" {
 uint8_t gdl_splitscreen = 0;
+uint8_t gdl_companion_camera = 0;
+uint8_t gdl_companion_sight = 0;
 }
 
 namespace gdl::splitscreen {
@@ -29,6 +31,16 @@ constexpr uint32_t kPlayerAction = 0x80033D14u;                                 
 // The instruction hook runs before the translated instruction it names, so a value written "after" the load itself
 // was overwritten by the load and the leash stayed on (found 2026-12-10: players could not leave each other's screen).
 constexpr uint32_t kEdgeFlagsUse = 0x8005D834u, kEdgeFlagsUseWord = 0x2484E3F0u;
+constexpr uint32_t kEdgeRet = 0x8005E320u;
+// These camera loops read player state directly, bypassing the tracked list. Intercept
+// the loaded register only, leaving the actual hero available to the simulation.
+constexpr uint32_t kTargetState = 0x8001F56Cu, kTargetWord = 0x54480014u; // PlayerCameraTargetIndex
+constexpr uint32_t kFollowState = 0x8005F618u, kFollowWord = 0x54570026u; // CameraGameplayFollow
+constexpr uint32_t kProbeState = 0x8005E698u, kProbeWord = 0x24020001u;   // CameraProbeFit
+// CameraTrackAdd/Remove have already updated the list. These branches decide whether
+// to reset the follow history and recenter, even for a hero excluded from the view.
+constexpr uint32_t kTrackAdded = 0x8005692Cu, kAddedWord = 0x1200000Bu;
+constexpr uint32_t kTrackRemoved = 0x80056A40u, kRemovedWord = 0x10E00003u;
 // Activation (stage 3): what the game asks "is it on screen" must count every player's view.
 constexpr uint32_t kSphereInView = 0x800A48F0u, kSphereRet = 0x800A4934u, kSphereWord = 0x27BDFFD0u;   // MBSphereInView
 constexpr uint32_t kOnScreen = 0x8003D6D4u, kOnScreenOut = 0x8003D744u, kOnScreenWord = 0x27BDFFE8u, kOnScreenOutWord = 0x8FBF0010u;   // EnemyIsOnScreen
@@ -46,6 +58,16 @@ constexpr uint32_t kPostDist = 0x8003F4E4u, kPostDistWord = 0x4600103Cu;   // c.
 constexpr uint32_t kPanEntry = 0x80045AC4u, kPanEntryWord = 0x27BDFFE0u, kPanPos = 0x80045AECu, kPanPosWord = 0x27A50010u;
 constexpr uint32_t kPanRet = 0x80045B38u;
 constexpr uint32_t kCurView = 0x8021D1F4u;   // G_MB_CUR_VIEW: MBView (+0x24 tan_h, +0x28 tan_v, +0x34 cos_h, +0x38 cos_v, +0x5C near_z)
+// Companion sight (splitscreen.h): where EnemyFrameUpdate takes its two view answers (v0, creature in s2) and tests the
+// first for the on-screen count (v1), and where EnemyUpdateAll takes EnemyIsOnScreen's for the on-screen flag of an item
+// and for a generator's run (v0, item in s4). Return sites, so every other caller keeps its answer.
+constexpr uint32_t kFoeNear = 0x800288D0u, kFoeNearWord = 0x4616A800u, kFoeFar = 0x800288E8u, kFoeFarWord = 0x86230000u;
+constexpr uint32_t kFoeCount = 0x800288ECu, kFoeCountWord = 0x10600004u;
+constexpr uint32_t kItemFlag = 0x8003EBBCu, kItemFlagWord = 0x8FA900B8u, kGenRun = 0x8003F1B8u, kGenRunWord = 0x3C098022u;
+constexpr uint32_t kThingPos = 0x2Cu, kPlayerPos = 0x34u, kPlayerState = 0xC8u;   // creature and item position: the feet
+constexpr uint32_t kGeneratorClass = 3;
+constexpr float kCompanionReach = 16.f;    // units across the floor
+constexpr float kCompanionStorey = 4.f;    // units up or down: ramps and steps, not the next floor
 constexpr uint32_t kRetWord = 0x03E00008u, kEntryWord = 0x27BDFFC0u, kActionWord = 0x27BDFE40u, kInitWord = 0x27BDFF50u;
 
 // Guest data (src/game/camera.h, game_main.h).
@@ -95,15 +117,16 @@ bool g_activation = true;   // GDL_SPLITSCREEN_ACTIVATION=0: the drawn view alon
 uint32_t g_sphere_pos = 0, g_sphere_radius = 0, g_onscreen_item = 0, g_pan_pos = 0;
 uint64_t g_sound_moved = 0, g_edge_off = 0, g_seen_own_pane = 0, g_post_moved = 0;
 float g_reach_x = 1.f, g_reach_y = 1.f;   // what each pane shows, in widths / heights of the normal view (split_layout.h)
+std::atomic<uint32_t> g_ai_players{0};     // AI team-mates (set_ai_players): no pass, no pane
+bool g_companion_only = false;            // the creature just tested is in view only through a companion
+bool g_sight_on = true;                   // GDL_COMPANION_OFFSCREEN=0: the cameras alone (A/B checks)
+uint64_t g_sight_tests = 0, g_sight_foes = 0, g_sight_gens = 0;
 std::atomic<bool> g_party{false};         // online party: deterministic (party_begin / party_load), see splitscreen.h
 
 inline uint32_t phys(uint32_t a) { return a & 0x1FFFFFFFu; }
 inline uint32_t rd(const uint8_t* ram, uint32_t a) { uint32_t v; std::memcpy(&v, ram + phys(a), 4); return v; }
 inline void wr(uint8_t* ram, uint32_t a, uint32_t v) { std::memcpy(ram + phys(a), &v, 4); }
 inline uint64_t sext(uint32_t v) { return uint64_t(int64_t(int32_t(v))); }
-// Split and current: a boss fight runs BossCamUpdate instead of CameraUpdateAll (game_main.c), so g_split can be left
-// over from before it; the game-side hooks (edge limit, yaw, activation, sound) then act as unsplit.
-inline bool live(const uint8_t* ram) { return g_split && rd(ram, kFrameCount) - g_frame_seen <= 2u; }
 
 void save(const uint8_t* ram, Ctx& c) {
     c.data.resize(g_bytes);
@@ -136,19 +159,38 @@ bool eligible(const uint8_t* ram) {
     return (rd(ram, kGameState) & 0xFFFFu) == 0x400Fu && rd(ram, kMovieCamera) == 0 && rd(ram, kBossCamera) == 0 &&
            rd(ram, kCameras + kCamMode) == 3;
 }
+// BossCamUpdate and movies can skip CameraUpdateAll. Stop using split yaw,
+// activation and audio immediately, even while the old header is still fresh.
+inline bool live(const uint8_t* ram) {
+    return g_split && rd(ram, kFrameCount) - g_frame_seen <= 2u && eligible(ram);
+}
 void restore_yaw(uint8_t* ram) {
     if (g_yaw_over) { wr(ram, kCamYaw, g_yaw_resident); g_yaw_over = false; }
 }
+uint32_t tracked_players(const uint8_t* ram) {
+    uint32_t mask = 0;
+    for (uint32_t i = 0; i < kTrkMax; ++i) {
+        const int p = tracked_player(ram, kTracked + i * kTrkStride);
+        if (p >= 0) mask |= 1u << p;
+    }
+    return mask;
+}
+bool ignored_by_camera(const uint8_t* ram, uint32_t rec) {
+    const int k = player_of(rec);
+    if (k < 0) return false;
+    if (g_split && g_in_pass && g_npass) return k != g_owner;
+    return (gdl_companion_camera & (1u << k)) && eligible(ram);
+}
 void unhide(uint8_t* ram);
-void hide_others(uint8_t* ram, int k) {
+void hide_players(uint8_t* ram, uint32_t exclude) {
     unhide(ram);   // never hide on top of a hidden list (the saved states would be lost)
     for (uint32_t i = 0; i < kTrkMax; ++i) {
         const uint32_t slot = kTracked + i * kTrkStride;
         const int p = tracked_player(ram, slot);
-        if (p >= 0 && p != k) { g_hid[g_nhid++] = {slot, rd(ram, slot)}; wr(ram, slot, 0); }
+        if (p >= 0 && (exclude & (1u << p))) { g_hid[g_nhid++] = {slot, rd(ram, slot)}; wr(ram, slot, 0); }
     }
     g_count_saved = rd(ram, kTrackedCount);
-    if (g_nhid) wr(ram, kTrackedCount, g_count_saved - uint32_t(g_nhid));
+    if (g_nhid) wr(ram, kTrackedCount, g_count_saved - std::min(g_count_saved, uint32_t(g_nhid)));
 }
 void unhide(uint8_t* ram) {
     for (int i = 0; i < g_nhid; ++i) wr(ram, g_hid[i].slot, g_hid[i].active);
@@ -158,7 +200,7 @@ void unhide(uint8_t* ram) {
 void start_pass(uint8_t* ram) {
     const int k = g_order[g_ipass];
     switch_to(ram, k);
-    if (g_split) hide_others(ram, k);
+    if (g_split || gdl_companion_camera) hide_players(ram, ~(1u << k));
     g_in_pass = true;
     ++g_passes;
 }
@@ -166,7 +208,7 @@ void publish(uint8_t* ram) {
     uint32_t mask = 0;
     for (int k = 0; k < 4; ++k) {
         const uint32_t dst = kOutRecords + uint32_t(k) * kCamStride;
-        if (g_split && k == g_owner) { std::memmove(ram + phys(dst), ram + phys(kCameras), kCamStride); mask |= 1u << k; }
+        if (g_split && k == g_owner && (g_panes >> k & 1u)) { std::memmove(ram + phys(dst), ram + phys(kCameras), kCamStride); mask |= 1u << k; }
         else if (g_split && (g_panes >> k & 1u) && g_ctx[k].valid) { std::memcpy(ram + phys(dst), g_ctx[k].data.data(), kCamStride); mask |= 1u << k; }
     }
     wr(ram, kOut, kOutMagic); wr(ram, kOut + 4, uint32_t(g_owner)); wr(ram, kOut + 8, mask);
@@ -183,7 +225,7 @@ void publish_none(uint8_t* ram) {
 // set_enabled(false) on the game thread: the resident (owner's) camera stays the shared one, nothing is split.
 bool apply_off(uint8_t* ram) {
     if (!g_off_request.exchange(false)) return false;
-    if (rd(ram, kFrameCount) - g_frame_seen > 2u) g_yaw_over = false;   // a boss camera ran since: its yaw stays
+    if (!live(ram)) g_yaw_over = false;   // a scripted camera ran since: its yaw stays
     restore_yaw(ram); unhide(ram);
     g_split = false; g_looping = false; g_npass = 0; g_ipass = 0; g_reseed = true;
     publish_none(ram);
@@ -195,14 +237,25 @@ bool apply_off(uint8_t* ram) {
     return true;
 }
 void begin_frame(uint8_t* ram, recomp_context* ctx) {
+    if (!gdl_splitscreen) {
+        // One ordinary camera pass. Keep the game's shared follow and zoom, and
+        // leave the split header, camera contexts and return address untouched.
+        if (gdl_companion_camera && eligible(ram)) hide_players(ram, gdl_companion_camera);
+        else unhide(ram);
+        return;
+    }
     if (g_restart.exchange(false)) {   // switched on from the menu (set_enabled): start from nothing
-        g_reseed = true; g_split = false; g_looping = false; g_in_pass = false; g_npass = 0; g_ipass = 0; g_nhid = 0;
+        unhide(ram);
+        g_reseed = true; g_split = false; g_looping = false; g_in_pass = false; g_npass = 0; g_ipass = 0;
         g_yaw_over = false; for (Ctx& c : g_ctx) c.valid = false; g_owner = -1; g_frame_seen = rd(ram, kFrameCount);
         g_panes = 0; g_play_mask = 0;
     }
-    if (apply_off(ram)) return;
+    if (apply_off(ram)) {
+        if (gdl_companion_camera && eligible(ram)) hide_players(ram, gdl_companion_camera);
+        return;
+    }
     // frames without the camera update (a boss fight): its camera owns the yaw, a swap from before it is not restored
-    if (rd(ram, kFrameCount) - g_frame_seen > 2u) g_yaw_over = false;
+    if (!live(ram)) g_yaw_over = false;
     restore_yaw(ram);
     ++g_frames;
     if (g_nhid) {   // the last camera pass never reached its return: its hidden players are still hidden
@@ -216,14 +269,14 @@ void begin_frame(uint8_t* ram, recomp_context* ctx) {
         g_frame_seen = fc;
     }
     if (g_reseed) { for (Ctx& c : g_ctx) c.valid = false; g_owner = -1; g_reseed = false; }
-    uint32_t mask = 0;
-    for (uint32_t i = 0; i < kTrkMax; ++i) { const int p = tracked_player(ram, kTracked + i * kTrkStride); if (p >= 0) mask |= 1u << p; }
+    const uint32_t tracked = tracked_players(ram);
+    const uint32_t mask = tracked & ~uint32_t(gdl_companion_camera);
     {   // diagnostic: a player in play (record +0xC8 == 1) the camera does not track
         static uint32_t last_missing = 0;
         uint32_t missing = 0;
-        for (int k = 0; k < 4; ++k) if (rd(ram, kPlayers + uint32_t(k) * kPlayerStride + 0xC8u) == 1u && !(mask >> k & 1u)) missing |= 1u << k;
+        for (int k = 0; k < 4; ++k) if (rd(ram, kPlayers + uint32_t(k) * kPlayerStride + 0xC8u) == 1u && !(tracked >> k & 1u)) missing |= 1u << k;
         if (missing != last_missing && (rd(ram, kGameState) & 0xFFFFu) == 0x400Fu) {
-            std::fprintf(stderr, "SPLITSCREEN frame %llu: playing but untracked 0x%x (tracked 0x%x, count %u):", (unsigned long long)g_frames, missing, mask, rd(ram, kTrackedCount));
+            std::fprintf(stderr, "SPLITSCREEN frame %llu: playing but untracked 0x%x (tracked 0x%x, count %u):", (unsigned long long)g_frames, missing, tracked, rd(ram, kTrackedCount));
             for (uint32_t i = 0; i < kTrkMax; ++i) std::fprintf(stderr, " %u:%08x", rd(ram, kTracked + i * kTrkStride), rd(ram, kTracked + i * kTrkStride + 4));
             std::fprintf(stderr, "\n");
         }
@@ -236,7 +289,7 @@ void begin_frame(uint8_t* ram, recomp_context* ctx) {
     uint32_t hold = 0;
     if (g_split)
         for (int k = 0; k < 4; ++k)
-            if (!(mask >> k & 1u) && (g_panes >> k & 1u) && (g_ctx[k].valid || k == g_owner) &&
+            if (!((mask | gdl_companion_camera) >> k & 1u) && (g_panes >> k & 1u) && (g_ctx[k].valid || k == g_owner) &&
                 rd(ram, kPlayers + uint32_t(k) * kPlayerStride + 0xC8u) != 0u) hold |= 1u << k;
     // (with nobody tracked, everybody on the count-down, the frozen panes stay and no camera pass runs)
     const bool split = eligible(ram) && __builtin_popcount(mask | hold) >= 2;
@@ -286,8 +339,21 @@ void begin_frame(uint8_t* ram, recomp_context* ctx) {
         g_order[g_npass++] = __builtin_ctz(mask);   // one player left in play: their own camera
     }
     if (!g_probe_path.empty()) { g_probe_snap.assign(ram, ram + 0x800000); g_probe_sp = uint32_t(ctx->r29); }
-    if (split && !g_npass) ++g_split_frames;
-    if (!g_npass) { if (split) publish(ram); else publish_none(ram); g_looping = !g_probe_path.empty(); g_in_pass = g_looping; g_ipass = 0; g_real_ra = uint32_t(ctx->r31); return; }
+    if (split && !g_npass) {
+        ++g_split_frames;
+        // All remaining panes are frozen. If their resident owner declined a
+        // continue, install a surviving camera before publishing. SceneCapture
+        // needs the drawn owner to be a member of the published mask.
+        if (g_owner < 0 || !(g_panes & (1u << g_owner)))
+            switch_to(ram, __builtin_ctz(g_panes));
+    }
+    if (!g_npass) {
+        if (split) publish(ram); else publish_none(ram);
+        // All humans down or waiting at an exit. Don't promote the remaining bots to camera targets.
+        if (gdl_companion_camera && eligible(ram)) hide_players(ram, gdl_companion_camera);
+        g_looping = !g_probe_path.empty(); g_in_pass = g_looping; g_ipass = 0; g_real_ra = uint32_t(ctx->r31);
+        return;
+    }
     g_real_ra = uint32_t(ctx->r31);
     g_looping = true; g_ipass = 0;
     start_pass(ram);
@@ -318,7 +384,7 @@ void probe_write() {
     std::fclose(f);
 }
 void end_pass(uint8_t* ram, recomp_context* ctx) {
-    if (!g_looping) return;
+    if (!g_looping) { unhide(ram); return; }
     if (!g_in_pass) { ++g_repeats; return; }   // the `jr ra` ran twice (restarted after an interrupt): already ended
     g_in_pass = false;
     unhide(ram);
@@ -434,14 +500,55 @@ void pan_result(const uint8_t* ram, recomp_context* ctx) {
     ++g_sound_moved;
 }
 
+// An AI hero in play stands close to this creature or item, on its floor.
+bool companion_near(const uint8_t* ram, uint32_t thing) {
+    ++g_sight_tests;
+    if (thing < 0x80000000u || phys(thing) + 0x100u > 0x800000u || (rd(ram, kGameState) & 0xFFFFu) != 0x400Fu) return false;
+    const uint32_t at = thing + kThingPos;
+    for (uint32_t k = 0; k < 4; ++k) {
+        const uint32_t p = kPlayers + k * kPlayerStride;
+        if (!(gdl_companion_sight >> k & 1u) || rd(ram, p + kPlayerState) != 1u) continue;
+        const float dx = rdf(ram, at) - rdf(ram, p + kPlayerPos), dz = rdf(ram, at + 8) - rdf(ram, p + kPlayerPos + 8);
+        if (std::fabs(rdf(ram, at + 4) - rdf(ram, p + kPlayerPos + 4)) <= kCompanionStorey &&
+            dx * dx + dz * dz <= kCompanionReach * kCompanionReach) return true;
+    }
+    return false;
+}
+void companion_sight(const uint8_t* ram, recomp_context* ctx, uint32_t pc, uint32_t raw) {
+    const bool seen = uint32_t(ctx->r2) != 0;
+    switch (pc) {
+    case kFoeNear:
+        if (raw != kFoeNearWord) break;
+        g_companion_only = !seen && companion_near(ram, uint32_t(ctx->r18));
+        if (g_companion_only) { ctx->r2 = 1; ++g_sight_foes; }
+        break;
+    // The wider sphere contains the first one: only a creature no camera sees at all needs the companion's answer again.
+    case kFoeFar: if (raw == kFoeFarWord && !seen && g_companion_only) ctx->r2 = 1; break;
+    case kFoeCount: if (raw == kFoeCountWord && g_companion_only) ctx->r3 = 0; break;   // the count stays what is on screen
+    case kItemFlag: {
+        const uint32_t item = uint32_t(ctx->r20);
+        if (raw != kItemFlagWord || seen || item < 0x80000000u || phys(item) + 0x100u > 0x800000u) break;
+        const uint32_t def = rd(ram, item);
+        if (def < 0x80000000u || phys(def) + 4u > 0x800000u || rd(ram, def) != kGeneratorClass) break;
+        if (companion_near(ram, item)) { ctx->r2 = 1; ++g_sight_gens; }
+        break;
+    }
+    case kGenRun: if (raw == kGenRunWord && !seen && companion_near(ram, uint32_t(ctx->r20))) ctx->r2 = 1; break;
+    default: break;
+    }
+}
+
 void set_player_yaw(uint8_t* ram, uint32_t rec) {
     // not live (a boss camera took over, a shared stretch): that camera owns the yaw now, so a swap left from the frame
     // before is dropped, never written back over it later
     if (!live(ram)) { g_yaw_over = false; return; }
     const int k = player_of(rec);
     if (k < 0) return;
-    if (k == g_owner) { restore_yaw(ram); return; }
-    if (!g_ctx[k].valid || !(g_play_mask >> k & 1u)) return;
+    // A bot has no pane. Never let it inherit the preceding human's swapped yaw.
+    if (k == g_owner || !g_ctx[k].valid || !(g_play_mask >> k & 1u) || (gdl_companion_camera >> k & 1u)) {
+        restore_yaw(ram);
+        return;
+    }
     if (!g_yaw_over) { g_yaw_resident = rd(ram, kCamYaw); g_yaw_over = true; }
     uint32_t y; std::memcpy(&y, g_ctx[k].data.data() + g_yaw_off, 4);
     wr(ram, kCamYaw, y);
@@ -476,12 +583,16 @@ struct Init {
         parse_set(sw && *sw ? sw : kDefaultSwap);
         if (const char* pr = std::getenv("GDL_SPLITSCREEN_PROBE")) g_probe_path = pr;
         if (const char* ac = std::getenv("GDL_SPLITSCREEN_ACTIVATION")) g_activation = *ac != '0';
+        if (const char* cs = std::getenv("GDL_COMPANION_OFFSCREEN")) g_sight_on = *cs != '0';
         const char* on = std::getenv("GDL_SPLITSCREEN");
         if (!on || !*on || *on == '0') return;
         gdl_splitscreen = 1;
         std::fprintf(stderr, "SPLITSCREEN on: %zu ranges, %zu bytes per player context\n", g_set.size(), g_bytes);
     }
     ~Init() {
+        if (g_sight_tests)
+            std::fprintf(stderr, "COMPANION SIGHT: %llu tests, in view only near a companion: creatures %llu, generators %llu\n",
+                         (unsigned long long)g_sight_tests, (unsigned long long)g_sight_foes, (unsigned long long)g_sight_gens);
         if (!g_frames) return;
         probe_write();
         std::fprintf(stderr, "SPLITSCREEN: frames %llu split %llu passes %llu; view tests %llu seen only by another player %llu; spawn distances from another camera %llu; sounds from another camera %llu; repeated hook entries %llu, abandoned passes %llu; edge limits switched off %llu; seen only by the drawn player's wider pane %llu (reach %.2f x %.2f); sound posts from another camera %llu\n",
@@ -493,6 +604,14 @@ struct Init {
 
 } // namespace
 
+void set_ai_players(uint32_t mask) { g_ai_players.store(mask & 0xFu, std::memory_order_relaxed); }
+void latch_ai_players() {
+    // InputDecodeMoves runs on the game thread. The UI can hand a bot to a human
+    // mid-pass, but the return hook must still run to restore the tracking list.
+    if (!g_nhid) gdl_companion_camera = g_party.load() ? 0 : uint8_t(g_ai_players.load(std::memory_order_relaxed));
+    // Never in a party: whatever this PC's menus say, peers must run the same game.
+    gdl_companion_sight = g_sight_on && !g_party.load() ? gdl_companion_camera : uint8_t(0);
+}
 void set_enabled(bool on) {
     if (g_party.load()) return;   // a party's hooks follow the party (party_begin / party_end), never a menu
     gdl::scene_render::split::g_split_wanted.store(on);
@@ -507,6 +626,7 @@ void set_enabled(bool on) {
     std::fprintf(stderr, "SPLITSCREEN on (menu)\n");
 }
 void board_reset(uint8_t* ram, size_t size) {
+    gdl_companion_camera = 0; gdl_companion_sight = 0; g_companion_only = false;
     g_yaw_over = false; g_nhid = 0; g_in_pass = false; g_looping = false; g_npass = 0; g_ipass = 0; g_split = false;
     for (Ctx& c : g_ctx) c.valid = false;
     g_owner = -1; g_reseed = true; g_frame_seen = 0; g_entry_ra = 0; g_panes = 0; g_play_mask = 0;
@@ -543,7 +663,10 @@ void reset_state() {
 }
 } // namespace
 
-void party_begin() {
+void party_begin(uint8_t* ram) {
+    if (gdl_companion_camera) unhide(ram);
+    gdl_companion_camera = 0;
+    gdl_companion_sight = 0; g_companion_only = false;
     g_off_request.store(false); g_on_request.store(false);
     if (!g_party.exchange(true) && !__atomic_load_n(&gdl_splitscreen, __ATOMIC_SEQ_CST)) { g_restart.store(false); reset_state(); }
     else if (g_restart.exchange(false)) reset_state();   // a menu switch-on the game thread never applied
@@ -575,7 +698,15 @@ bool party_load(const uint8_t* data, size_t size) {
         c.valid = v != 0;
         if (c.valid) { c.data.resize(g_bytes); get(c.data.data(), g_bytes); }
     }
-    if (at != size) { reset_state(); return false; }
+    // The checkpoint comes from another PC: every loaded value the hooks index with must be in range
+    // (g_ctx[g_owner], g_order[g_ipass], g_hid[0..g_nhid) and the guest words unhide() writes back).
+    bool sane = at == size && g_owner >= -1 && g_owner < 4 && g_nhid >= 0 && g_nhid <= int(kTrkMax) &&
+                g_npass >= 0 && g_npass <= 4 && g_ipass >= 0 && g_ipass <= 4;
+    for (int o : g_order) if (o < 0 || o > 3) sane = false;
+    for (int i = 0; sane && i < g_nhid; ++i)
+        if (g_hid[i].slot < kTracked || g_hid[i].slot >= kTracked + kTrkMax * kTrkStride || (g_hid[i].slot - kTracked) % kTrkStride) sane = false;
+    if (!sane) { reset_state(); return false; }
+    gdl_companion_camera = 0; gdl_companion_sight = 0; g_companion_only = false;
     g_off_request.store(false); g_on_request.store(false); g_restart.store(false);
     g_party.store(true);
     gdl::scene_render::split::g_split_wanted.store(true);
@@ -592,6 +723,7 @@ bool enabled() { return __atomic_load_n(&gdl_splitscreen, __ATOMIC_ACQUIRE) != 0
 
 void pre(uint8_t* ram, size_t size, recomp_context* ctx, uint32_t pc, uint32_t raw) {
     if (size < 0x800000) return;
+    if (gdl_companion_sight) companion_sight(ram, ctx, pc & ~0x20000000u, raw);
     switch (pc & ~0x20000000u) {
     case kCamUpdateAll:
         if (raw != kEntryWord) break;
@@ -610,6 +742,14 @@ void pre(uint8_t* ram, size_t size, recomp_context* ctx, uint32_t pc, uint32_t r
         break;
     case kCamUpdateRet: if (raw == kRetWord) end_pass(ram, ctx); break;
     case kPlayerAction: if (raw == kActionWord) set_player_yaw(ram, uint32_t(ctx->r4)); break;
+    case kTrackAdded: // s1 holds the node word address, s0 the added flag
+        if (raw == kAddedWord && gdl_companion_camera && ignored_by_camera(ram, uint32_t(ctx->r17) - kPlayerNode))
+            ctx->r16 = 0;
+        break;
+    case kTrackRemoved: // a0 still holds the node word address, a3 the removed flag
+        if (raw == kRemovedWord && gdl_companion_camera && ignored_by_camera(ram, uint32_t(ctx->r4) - kPlayerNode))
+            ctx->r7 = 0;
+        break;
     case kCamInitAll: if (raw == kInitWord) g_reseed = true; break;
     case kSphereInView: if (raw == kSphereWord) { g_sphere_pos = uint32_t(ctx->r4); g_sphere_radius = uint32_t(ctx->r5); } break;
     case kSphereRet:   // v0 = the drawn view's answer (sltiu just before)
@@ -624,8 +764,33 @@ void pre(uint8_t* ram, size_t size, recomp_context* ctx, uint32_t pc, uint32_t r
     case kPanEntry: if (raw == kPanEntryWord) g_pan_pos = 0; break;
     case kPanPos: if (raw == kPanPosWord) g_pan_pos = uint32_t(ctx->r7); break;
     case kPanRet: if (raw == kRetWord) pan_result(ram, ctx); break;
-    case kEdgeFlagsUse:   // v0 = G_GAME_FLAGS (loaded by the instruction before): flag 0x20 = no screen-edge limit
-        if (raw == kEdgeFlagsUseWord && live(ram)) { ctx->r2 = sext(uint32_t(ctx->r2) | 0x20u); ++g_edge_off; }
+    case kEdgeFlagsUse: {   // s3 = zero-based player index saved at 0x8005D800
+        if (raw != kEdgeFlagsUseWord || !eligible(ram)) break;
+        const uint32_t k = uint32_t(ctx->r19);
+        if (k >= 4) break;
+        bool free = live(ram);
+        if (!free && gdl_companion_camera) {
+            unhide(ram);
+            const uint32_t tracked = tracked_players(ram);
+            const uint32_t humans = tracked & ~uint32_t(gdl_companion_camera);
+            free = (gdl_companion_camera & (1u << k)) ||
+                   ((tracked & gdl_companion_camera) && humans == (1u << k));
+            // Several humans share a screen. The stock limit, including its
+            // predictive camera, must see the same group as CameraUpdateAll.
+            if (!free && (tracked & gdl_companion_camera)) hide_players(ram, gdl_companion_camera);
+        }
+        if (free) { ctx->r2 = sext(uint32_t(ctx->r2) | 0x20u); ++g_edge_off; }
+        break;
+    }
+    case kEdgeRet: if (raw == kRetWord && gdl_companion_camera) unhide(ram); break;
+    case kTargetState:
+        if (raw == kTargetWord && ignored_by_camera(ram, uint32_t(ctx->r4))) ctx->r2 = 0;
+        break;
+    case kFollowState:
+        if (raw == kFollowWord && ignored_by_camera(ram, uint32_t(ctx->r16) - 0x44u)) ctx->r2 = 0;
+        break;
+    case kProbeState:
+        if (raw == kProbeWord && ignored_by_camera(ram, uint32_t(ctx->r18) - 0x44u)) ctx->r3 = 0;
         break;
     case kOnScreen: if (raw == kOnScreenWord) g_onscreen_item = uint32_t(ctx->r4); break;
     case kOnScreenOut:   // also reached from the drawn-node answer (the arcade drew the drawn view only)

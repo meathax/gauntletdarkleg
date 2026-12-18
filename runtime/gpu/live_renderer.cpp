@@ -5,6 +5,7 @@
 #include "dump_format.h"
 #include "voodoo_state.h"
 #include "presenter_picture.h"
+#include "../perf_hub.h"
 #include <algorithm>
 #include <atomic>
 #include <cstring>
@@ -141,8 +142,10 @@ private:
     void reserve(uint64_t n) {
         if(write_+n-tail_cache_<=ring_words)return;
         for(;;) {
-            if(failed_.load())fail();
             const uint64_t tail=tail_.load(std::memory_order_acquire);
+            // A terminal tail is published after failed_. Check in that
+            // order so we can never wait for a second change after failure.
+            if(failed_.load())fail();
             tail_cache_=tail;
             if(write_+n-tail<=ring_words)return;
             // The renderer must see what is already complete before it can free space.
@@ -187,11 +190,18 @@ private:
     void wake(){std::atomic_thread_fence(std::memory_order_seq_cst);if(sleeping_.load(std::memory_order_acquire))head_.notify_one();}
 
     // ------------------------------------------------------------ renderer thread
-    bool pop(uint32_t& tag,std::vector<uint32_t>& words,std::span<uint32_t>& record) {
-        const uint64_t tail=tail_.load(std::memory_order_relaxed);
-        for(unsigned spin=0;;++spin) {
+    bool pop(uint32_t& tag,std::vector<uint32_t>& words,std::span<const uint32_t>& record) {
+        // The caller has finished processing the previous span. Only now can
+        // the producer reuse its storage. Return space in batches, always
+        // before waiting for more work (reserve() may be waiting for us).
+        const uint64_t tail=read_;
+        if(tail==visible_||tail-tail_.load(std::memory_order_relaxed)>=publish_words) {
+            tail_.store(tail,std::memory_order_release);
+            tail_.notify_one();
+        }
+        for(unsigned spin=0;tail==visible_;++spin) {
             uint64_t head=head_.load(std::memory_order_acquire);
-            if(head!=tail)break;
+            if(head!=tail){visible_=head;break;}
             if(stop_.load())return false;
             if(spin<200){std::this_thread::yield();continue;}
             sleeping_.store(true,std::memory_order_release);
@@ -203,22 +213,23 @@ private:
         const uint32_t word=ring_[tail&ring_mask];
         const uint64_t count=word>>8;
         const uint64_t at=(tail+1)&ring_mask,first=std::min(count,ring_words-at);
-        // Runs alternate between tiny register writes and bulk texture data.
-        // Copy directly into retained storage without zeroing the growing suffix.
-        if(words.size()<count)words.resize(count);
-        if(count) {
+        // Complete records are immutable until the next pop. Only a payload
+        // straddling the ring boundary needs contiguous scratch storage.
+        if(first==count)record={ring_.data()+at,size_t(count)};
+        else {
+            if(words.size()<count)words.resize(count);
             std::memcpy(words.data(),ring_.data()+at,first*4);
-            if(count>first)std::memcpy(words.data()+first,ring_.data(),(count-first)*4);
+            std::memcpy(words.data()+first,ring_.data(),(count-first)*4);
+            record={words.data(),size_t(count)};
         }
-        record={words.data(),size_t(count)};
         tag=word&255;
-        tail_.store(tail+count+1,std::memory_order_release);
-        tail_.notify_one();
+        read_=tail+count+1;
         return true;
     }
     void run() {
         try {
             std::unique_ptr<GpuBackend> gpu;
+            gdl::perf::name_thread("arcade_renderer");
             VoodooState state(nullptr);
             uint32_t dim_w=0,dim_h=0;
             bool cpu_copy_needed=false;
@@ -240,12 +251,12 @@ private:
             uint64_t swaps=0,swaps_published=0;   // presenter_picture.h: scanouts that carry a newly swapped frame
             started_.store(1);started_.notify_all();
             std::vector<uint32_t> scratch;
-            std::span<uint32_t> w;
+            std::span<const uint32_t> w;
             uint32_t tag=0,width=0,height=0;
             uint8_t clut[128]={};
             bool clut_valid=false;
             while(pop(tag,scratch,w)) {
-                ++records_;
+                records_.store(++consumed_,std::memory_order_relaxed); // only this thread counts records
                 if(tag!=tag_stop&&abandon_.load(std::memory_order_acquire))continue;
                 GpuBackend* active=(tag==tag_stop)?gpu.get():sync_gpu(false);
                 switch(tag) {
@@ -269,7 +280,7 @@ private:
                     width=w[9];height=w[10];
                     if(w[0]) {
                         dim_w=std::max(w[0],width);dim_h=std::max(height,w[8]+1);
-                        if(active)active->set_dimensions(dim_w,dim_h);
+                        if(gpu)gpu->set_dimensions(dim_w,dim_h);   // also while source A is suppressed: an existing backend is not resized again when it resumes
                     }
                     break;
                 case uint32_t(DumpTag::clut):
@@ -306,7 +317,7 @@ private:
                     if(swaps!=swaps_published){swaps_published=swaps;picture::note_a_content();}
                     if(frame.info.cpu_copy) {
                         if(active)active->read_scanout(w[0],w[1],frame.rgba);   // waits for the GPU on this thread only
-                        else frame.rgba.assign(size_t(w[0])*w[1],0xff000000u);
+                        else frame.rgba.assign(size_t(w[0])*scale_*w[1]*scale_,0xff000000u);   // width*scale by height*scale, as read_scanout returns and take_frame promises
                     } else frame.rgba.clear();
                     {
                         std::lock_guard lock(frame_mutex_);
@@ -346,6 +357,7 @@ private:
     // Keep per-record consumer writes off the producer's publication line.
     alignas(64) std::atomic<uint64_t> head_{0};
     alignas(64) std::atomic<uint64_t> tail_{0},records_{0};
+    uint64_t read_=0,visible_=0,consumed_=0; // renderer only
     alignas(64) std::atomic<uint64_t> frames_done_{0},frames_taken_{0};
     std::atomic<bool> failed_{false},stop_{false},sleeping_{false};
     std::atomic<bool> abandon_{false};   // shutting down: queued records are popped, not rendered

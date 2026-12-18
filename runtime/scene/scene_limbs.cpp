@@ -2,11 +2,14 @@
 #include "scene_capture.h"
 #include "scene_geometry.h"
 #include "gore_ground.h"
+#include "destruction_sequence.h"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <limits>
+#include <memory>
 #include <numeric>
 #include <unordered_map>
 
@@ -321,9 +324,9 @@ bool bisect_comp(const PartComp& src, const Mesh& mesh, const WeldedMesh& w, con
     return true;
 }
 
-}  // namespace
-
-void limb_split(const Mesh& mesh, unsigned pieces, std::vector<uint8_t>* assign, float (*centres)[4], float (*wounds)[4]) {
+// The deterministic topological partition (connected parts, tiny-part absorption, waist min-cut, principal-axis
+// min-cuts, agglomerative merging, torso first). limb_split serves it through the anatomy cache (limb_anatomy.inl).
+void limb_partition(const Mesh& mesh, unsigned pieces, std::vector<uint8_t>* assign, float (*centres)[4], float (*wounds)[4]) {
     pieces = std::clamp(pieces, 1u, kLimbMaxPieces);
     const size_t nt = mesh.tris.size(), nv = mesh.pos.size() / 3;
     std::vector<float> tri_ctr(nt * 3, 0.0f);
@@ -572,6 +575,21 @@ void limb_split(const Mesh& mesh, unsigned pieces, std::vector<uint8_t>* assign,
     }
 }
 
+}  // namespace
+
+}  // namespace gdl::scene
+
+#include "limb_anatomy.inl"
+
+namespace gdl::scene {
+
+void limb_split(const Mesh& mesh, unsigned pieces, std::vector<uint8_t>* assign, float (*centres)[4], float (*wounds)[4]) {
+    const std::shared_ptr<const LimbAnalysis> a = limb_analyse(mesh, pieces);
+    if (assign) *assign = a->assign;
+    if (centres) std::memcpy(centres, a->centres, sizeof(a->centres));
+    if (wounds) std::memcpy(wounds, a->wounds, sizeof(a->wounds));
+}
+
 bool limb_strip_bomb(Mesh& mesh) {
     const size_t nt = mesh.tris.size(), nv = mesh.pos.size() / 3;
     if (nt < 28) return false;
@@ -628,6 +646,50 @@ bool limb_strip_bomb(Mesh& mesh) {
     return true;
 }
 
+namespace {
+// Wound-cap cross-sections (docs/NEXTGEN_GORE.md 4.2): concentric rings from the cut seam inward, each offset along
+// the cut normal (protruding bone stub, splinters, facets, a recessed metal lip) with deterministic jitter.
+enum class CapStyle : uint8_t { kPlain, kMeat, kMeatLimb, kInsect, kBone, kWood, kStone, kIce, kMetal, kSpectral };
+struct CapRing { float frac, offset, jitter, spike, uv; bool lip; int16_t shade; };
+struct CapRecipe { const CapRing* rings; unsigned count; float centre_offset, centre_jitter; int16_t centre_shade; };
+
+CapRecipe cap_recipe(CapStyle s) {
+    static const CapRing meat[] = {{0.58f, 0.05f, 0.05f, 0.0f, 0.62f, false, 200}};
+    static const CapRing meat_limb[] = {{0.60f, 0.05f, 0.04f, 0.0f, 0.62f, false, 200},
+                                        {0.24f, 0.06f, 0.00f, 0.0f, 0.18f, false, 225},
+                                        {0.21f, 0.30f, 0.02f, 0.0f, 0.16f, false, 235}};
+    static const CapRing insect[] = {{0.86f, -0.05f, 0.02f, 0.0f, 0.90f, true, 150},
+                                     {0.50f, 0.09f, 0.03f, 0.0f, 0.50f, false, 215}};
+    static const CapRing bone[] = {{0.55f, 0.00f, 0.06f, 0.16f, 0.55f, false, 140}};
+    static const CapRing wood[] = {{0.72f, 0.00f, 0.05f, 0.42f, 0.72f, false, 150},
+                                   {0.35f, 0.08f, 0.06f, 0.0f, 0.35f, false, 160}};
+    static const CapRing stone[] = {{0.62f, 0.00f, 0.14f, 0.0f, 0.62f, false, 125},
+                                    {0.30f, 0.02f, 0.12f, 0.0f, 0.30f, false, 118}};
+    static const CapRing ice[] = {{0.50f, 0.20f, 0.03f, 0.0f, 0.50f, false, 230}};
+    static const CapRing metal[] = {{0.86f, -0.10f, 0.07f, 0.0f, 0.90f, true, 160},
+                                    {0.50f, -0.14f, 0.03f, 0.0f, 0.50f, false, 80}};
+    static const CapRing spectral[] = {{0.60f, 0.16f, 0.05f, 0.0f, 0.60f, false, 255}};
+    switch (s) {
+        case CapStyle::kMeat: return {meat, 1, -0.02f, 0.03f, 212};
+        case CapStyle::kMeatLimb: return {meat_limb, 3, 0.36f, 0.0f, 240};
+        case CapStyle::kInsect: return {insect, 2, 0.13f, 0.02f, 220};
+        case CapStyle::kBone: return {bone, 1, -0.10f, 0.03f, 90};
+        case CapStyle::kWood: return {wood, 2, 0.12f, 0.06f, 165};
+        case CapStyle::kStone: return {stone, 2, 0.00f, 0.12f, 112};
+        case CapStyle::kIce: return {ice, 1, 0.45f, 0.0f, 245};
+        case CapStyle::kMetal: return {metal, 2, -0.16f, 0.0f, 70};
+        case CapStyle::kSpectral: return {spectral, 1, 0.32f, 0.0f, 255};
+        default: return {nullptr, 0, 0.0f, 0.0f, 135};
+    }
+}
+
+float cap_noise(uint32_t pid, uint32_t salt) {
+    uint32_t h = pid * 0x9E3779B1u ^ salt * 0x85EBCA77u;
+    h ^= h >> 15; h *= 0x2C1B3C6Du; h ^= h >> 12;
+    return static_cast<float>(h & 0xFFFFu) / 32767.5f - 1.0f;
+}
+}  // namespace
+
 std::unique_ptr<Mesh> limb_submesh(const Mesh& mesh, uint8_t code, uint8_t limb_mat) {
     if (limb_mat & kLimbNoBomb) {       // a bomber's piece: cut from the body without the bomb, as GoreTracker planned it
         Mesh body = mesh;
@@ -635,9 +697,20 @@ std::unique_ptr<Mesh> limb_submesh(const Mesh& mesh, uint8_t code, uint8_t limb_
         return limb_submesh(body, code, static_cast<uint8_t>(limb_mat & ~kLimbNoBomb));
     }
     const unsigned pieces = code >> 4, index = (code & 15u) - 1u;
-    if (pieces < 2 || pieces > kLimbMaxPieces || index >= pieces) return nullptr;
-    std::vector<uint8_t> assign;
-    limb_split(mesh, pieces, &assign, nullptr, nullptr);
+    // pieces == 1 only for a secondary-breakage half of a whole articulated part (limb_piece_code(1, 0) | kLimbHalf)
+    if (pieces < 1 || pieces > kLimbMaxPieces || index >= pieces) return nullptr;
+    if (pieces == 1 && !(limb_mat & kLimbHalf)) return nullptr;
+    const std::shared_ptr<const LimbAnalysis> an = limb_analyse(mesh, pieces);
+    const std::vector<uint8_t>& assign = an->assign;
+    if (assign.size() != mesh.tris.size()) return nullptr;
+    const bool halved = (limb_mat & kLimbHalf) != 0;
+    if (halved && !an->breakable[index]) return nullptr;
+    const uint8_t half_sel = (limb_mat & kLimbHalfB) ? 1u : 0u;
+    // cell per triangle: the piece index; the other half of a broken piece is cell 10
+    auto cell = [&](size_t t) -> unsigned {
+        const unsigned c = assign[t];
+        return (halved && c == index && an->half[t] != half_sel) ? 10u : c;
+    };
     auto out = std::make_unique<Mesh>();
     out->path = mesh.path; out->mesh_type = mesh.mesh_type; out->complete = mesh.complete; out->notes = mesh.notes;
     out->strips = mesh.strips; out->two_texture_items = mesh.two_texture_items;
@@ -645,7 +718,7 @@ std::unique_ptr<Mesh> limb_submesh(const Mesh& mesh, uint8_t code, uint8_t limb_
     out->pos = mesh.pos; out->uv = mesh.uv; out->uv2 = mesh.uv2; out->nrm = mesh.nrm;
     out->shade = mesh.shade; out->vflags = mesh.vflags; out->lightmaps = mesh.lightmaps;
     for (size_t t = 0; t < mesh.tris.size(); ++t) {
-        if (assign[t] == index) {
+        if (cell(t) == index) {
             MeshTri tri = mesh.tris[t];
             tri.cull = 0;   // double-sided so tumbling severed parts never vanish from behind
             out->tris.push_back(tri);
@@ -654,12 +727,12 @@ std::unique_ptr<Mesh> limb_submesh(const Mesh& mesh, uint8_t code, uint8_t limb_
     if (out->tris.empty()) return nullptr;
 
     // Close every severed cut seam (and closed limb-socket openings facing adjacent pieces) with its own
-    // dedicated planar cross-section cap and radial UVs so raw crimson meat + bone core reads crisply on every stump.
+    // material-specific cross-section cap and radial UVs.
     const size_t nv = out->pos.size() / 3;
     const WeldedMesh w = weld_mesh_positions(mesh);
     if (w.pos.empty()) return out;
 
-    // Track welded edges across the full mesh: piece occupancy and total triangle count
+    // Track welded edges across the full mesh: cell occupancy and total triangle count
     struct EdgeInfo { uint32_t count = 0; uint16_t piece_mask = 0; };
     std::unordered_map<uint64_t, EdgeInfo> all_edges;
     all_edges.reserve(mesh.tris.size() * 2);
@@ -668,8 +741,9 @@ std::unique_ptr<Mesh> limb_submesh(const Mesh& mesh, uint8_t code, uint8_t limb_
         const MeshTri& tr = mesh.tris[t];
         if (tr.i0 >= nv || tr.i1 >= nv || tr.i2 >= nv) continue;
         const uint32_t p[3] = {w.v_pid[tr.i0], w.v_pid[tr.i1], w.v_pid[tr.i2]};
-        const uint16_t bit = static_cast<uint16_t>(1u << assign[t]);
-        if (assign[t] != index) {
+        const unsigned c = cell(t);
+        const uint16_t bit = static_cast<uint16_t>(1u << c);
+        if (c != index) {
             other_pid[p[0]] = other_pid[p[1]] = other_pid[p[2]] = 1;
         }
         for (int e = 0; e < 3; ++e) {
@@ -768,23 +842,41 @@ std::unique_ptr<Mesh> limb_submesh(const Mesh& mesh, uint8_t code, uint8_t limb_
 
     if (cut_edges.size() < 3 || cut_edges.size() > 512) return out;
 
-    // Group cut_edges into separate connected loops (one clean cross-section cap per severed joint!).
+    // Group cut_edges into separate connected loops (one cross-section cap per severed joint).
     std::unordered_map<uint32_t, std::vector<size_t>> cut_vmap;
     for (size_t i = 0; i < cut_edges.size(); ++i) {
         cut_vmap[cut_edges[i].pa].push_back(i);
         cut_vmap[cut_edges[i].pb].push_back(i);
     }
-    const auto m = static_cast<GoreMaterial>(limb_mat);
+    const GoreMaterial m = limb_material(limb_mat);
+    const bool armour = (limb_mat & kLimbArmourCap) != 0;
     const bool flesh_cap = m == GoreMaterial::kFlesh || m == GoreMaterial::kCharred;
     const bool ichor_cap = m == GoreMaterial::kIchor || m == GoreMaterial::kAcid;
-    const uint32_t final_cap_tex = flesh_cap ? kLimbCapFleshTex : ichor_cap ? kLimbCapIchorTex : cap_tex;
+    const bool limb_piece = index != 0 && an->shape[index].elongated();   // an arm / leg / tail: a bone stub shows
+    const CapStyle style = armour ? CapStyle::kMetal :
+                           flesh_cap ? (limb_piece ? CapStyle::kMeatLimb : CapStyle::kMeat) :
+                           ichor_cap ? CapStyle::kInsect :
+                           m == GoreMaterial::kBone ? CapStyle::kBone :
+                           m == GoreMaterial::kWood ? CapStyle::kWood :
+                           m == GoreMaterial::kStone ? CapStyle::kStone :
+                           m == GoreMaterial::kIce ? CapStyle::kIce :
+                           (m == GoreMaterial::kEctoplasm || m == GoreMaterial::kGlow) ? CapStyle::kSpectral : CapStyle::kPlain;
+    const CapRecipe recipe = cap_recipe(style);
+    const bool ext = kLimbExtendedCapTextures;
+    // interior texture of the cross-section; lip rings show the piece's own exterior (shell / armour plate)
+    const uint32_t interior_tex = flesh_cap ? kLimbCapFleshTex : ichor_cap ? kLimbCapIchorTex :
+                                  !ext ? cap_tex :
+                                  style == CapStyle::kBone ? kLimbCapBoneTex : style == CapStyle::kWood ? kLimbCapWoodTex :
+                                  style == CapStyle::kStone ? kLimbCapStoneTex : style == CapStyle::kIce ? kLimbCapIceTex :
+                                  style == CapStyle::kMetal ? kLimbCapMetalTex :
+                                  style == CapStyle::kSpectral ? kLimbCapSpectralTex : cap_tex;
+    const uint32_t lip_tex = cap_tex;
     const bool has_normals = !out->vflags.empty() && (out->vflags[0] & kVertexHasNormal) != 0;
-    const int16_t center_shade = has_normals ? int16_t(-1) :
-                                 (m == GoreMaterial::kCharred ? int16_t(115) :
-                                  (flesh_cap || ichor_cap) ? int16_t(212) : int16_t(135));
-    const int16_t rim_shade = has_normals ? int16_t(-1) :
-                              (m == GoreMaterial::kCharred ? int16_t(92) :
-                               (flesh_cap || ichor_cap) ? int16_t(188) : int16_t(112));
+    const float charred = m == GoreMaterial::kCharred ? 0.55f : 1.0f;
+    auto shade_of = [&](int16_t s) -> int16_t {
+        return has_normals ? int16_t(-1) : static_cast<int16_t>(std::clamp(static_cast<int>(s * charred), 0, 255));
+    };
+    const int16_t rim_shade = shade_of(m == GoreMaterial::kCharred ? 168 : (flesh_cap || ichor_cap) ? 188 : 112);
     const uint8_t cap_vflag = has_normals ? kVertexHasNormal : uint8_t(0);
 
     auto append_cap_vert = [&](const float p[3], float u, float v, const float nrm[3], int16_t sh) -> uint32_t {
@@ -797,8 +889,16 @@ std::unique_ptr<Mesh> limb_submesh(const Mesh& mesh, uint8_t code, uint8_t limb_
         if (!out->vflags.empty()) out->vflags.push_back(cap_vflag);
         return idx;
     };
+    auto add_tri = [&](uint32_t a, uint32_t b, uint32_t c, uint32_t tex) {
+        MeshTri cap{};
+        cap.i0 = a; cap.i1 = b; cap.i2 = c;
+        cap.tex = tex; cap.tex2 = kNoTexture; cap.lightmap = -1;
+        cap.cull = 0; cap.sign = 0;
+        out->tris.push_back(cap);
+    };
 
     std::vector<uint8_t> cvis(cut_edges.size(), 0);
+    uint32_t loop_no = 0;
     for (size_t i = 0; i < cut_edges.size(); ++i) {
         if (cvis[i]) continue;
         std::vector<DirectedEdge> loop;
@@ -813,6 +913,7 @@ std::unique_ptr<Mesh> limb_submesh(const Mesh& mesh, uint8_t code, uint8_t limb_
             }
         }
         if (loop.size() < 3) continue;
+        ++loop_no;
 
         // Loop centroid C
         double lcx = 0, lcy = 0, lcz = 0;
@@ -846,7 +947,7 @@ std::unique_ptr<Mesh> limb_submesh(const Mesh& mesh, uint8_t code, uint8_t limb_
             if (N[0] * outv[0] + N[1] * outv[1] + N[2] * outv[2] < 0.0f) { N[0] = -N[0]; N[1] = -N[1]; N[2] = -N[2]; }
         }
 
-        // Orthonormal basis (U, V) in the cut plane for crisp radial meat+bone UVs
+        // Orthonormal basis (U, V) in the cut plane for radial UVs
         float ref[3] = {std::fabs(N[1]) < 0.9f ? 0.0f : 1.0f, std::fabs(N[1]) < 0.9f ? 1.0f : 0.0f, 0.0f};
         float U[3] = {N[1] * ref[2] - N[2] * ref[1], N[2] * ref[0] - N[0] * ref[2], N[0] * ref[1] - N[1] * ref[0]};
         const float ul = std::max(1e-6f, len3(U));
@@ -862,35 +963,89 @@ std::unique_ptr<Mesh> limb_submesh(const Mesh& mesh, uint8_t code, uint8_t limb_
                 max_r = std::max(max_r, std::hypot(pu, pv));
             }
         }
-        const uint32_t center_idx = append_cap_vert(C, 128.0f, 128.0f, N, center_shade);
-        std::unordered_map<uint32_t, uint32_t> rim_vert;
-        rim_vert.reserve(loop.size() * 2);
-        auto get_rim = [&](uint32_t pid) -> uint32_t {
-            auto it = rim_vert.find(pid);
-            if (it != rim_vert.end()) return it->second;
+        // a cut through a thin plate (wing, blade) gets the plain flat fan: no rings sticking out of a sliver
+        const bool thin = max_r < 0.02f * w.diag;
+        const unsigned rings = thin ? 0u : recipe.count;
+        const float centre_off = thin ? 0.0f : (recipe.centre_offset + recipe.centre_jitter * cap_noise(loop_no, 0xC0u)) * max_r;
+        const float Cc[3] = {C[0] + N[0] * centre_off, C[1] + N[1] * centre_off, C[2] + N[2] * centre_off};
+        const uint32_t center_idx = append_cap_vert(Cc, 128.0f, 128.0f, N, shade_of(thin ? 135 : recipe.centre_shade));
+        // ring vertices per rim welded position: level 0 = the rim itself
+        std::unordered_map<uint32_t, std::array<uint32_t, 4>> ring_vert;
+        ring_vert.reserve(loop.size() * 2);
+        auto get_ring = [&](uint32_t pid) -> const std::array<uint32_t, 4>& {
+            auto it = ring_vert.find(pid);
+            if (it != ring_vert.end()) return it->second;
+            std::array<uint32_t, 4> ids{};
             const auto& vp = w.pos[pid];
-            const float dx = vp[0] - C[0], dy = vp[1] - C[1], dz = vp[2] - C[2];
-            const float pu = std::clamp((dx * U[0] + dy * U[1] + dz * U[2]) / max_r, -1.0f, 1.0f);
-            const float pv = std::clamp((dx * V[0] + dy * V[1] + dz * V[2]) / max_r, -1.0f, 1.0f);
-            const uint32_t idx = append_cap_vert(vp.data(), 128.0f + pu * 116.0f, 128.0f + pv * 116.0f, N, rim_shade);
-            rim_vert.emplace(pid, idx);
-            return idx;
+            const float d[3] = {vp[0] - C[0], vp[1] - C[1], vp[2] - C[2]};
+            const float pu = std::clamp((d[0] * U[0] + d[1] * U[1] + d[2] * U[2]) / max_r, -1.0f, 1.0f);
+            const float pv = std::clamp((d[0] * V[0] + d[1] * V[1] + d[2] * V[2]) / max_r, -1.0f, 1.0f);
+            ids[0] = append_cap_vert(vp.data(), 128.0f + pu * 116.0f, 128.0f + pv * 116.0f, N, rim_shade);
+            for (unsigned r = 0; r < rings; ++r) {
+                const CapRing& ring = recipe.rings[r];
+                const float spike = ring.spike > 0.0f && (cap_noise(pid, 0x51u + r) > 0.0f) ? ring.spike : 0.0f;
+                const float off = (ring.offset + ring.jitter * cap_noise(pid, 0xA0u + r) + spike) * max_r;
+                float p[3], n[3] = {N[0], N[1], N[2]};
+                for (int k = 0; k < 3; ++k) p[k] = C[k] + d[k] * ring.frac + N[k] * off;
+                if (style == CapStyle::kIce) {      // facet normals tilt outward so the crystal catches light
+                    const float dl = std::max(1e-6f, len3(d));
+                    for (int k = 0; k < 3; ++k) n[k] = N[k] + 0.6f * d[k] / dl;
+                    const float nl2 = std::max(1e-6f, len3(n));
+                    for (float& c : n) c /= nl2;
+                }
+                ids[r + 1] = append_cap_vert(p, 128.0f + pu * 116.0f * ring.uv, 128.0f + pv * 116.0f * ring.uv, n,
+                                             shade_of(ring.shade));
+            }
+            return ring_vert.emplace(pid, ids).first->second;
         };
         for (const auto& e : loop) {
-            MeshTri cap{};
-            cap.i0 = get_rim(e.pa); cap.i1 = get_rim(e.pb); cap.i2 = center_idx;
-            cap.tex = final_cap_tex; cap.tex2 = kNoTexture; cap.lightmap = -1;
-            cap.cull = 0; cap.sign = 0;
-            out->tris.push_back(cap);
+            const std::array<uint32_t, 4> a = get_ring(e.pa);
+            const std::array<uint32_t, 4> b = get_ring(e.pb);
+            for (unsigned r = 0; r < rings; ++r) {
+                const uint32_t tex = recipe.rings[r].lip ? lip_tex : interior_tex;
+                add_tri(a[r], b[r], b[r + 1], tex);
+                add_tri(a[r], b[r + 1], a[r + 1], tex);
+            }
+            add_tri(a[rings], b[rings], center_idx, thin ? interior_tex : interior_tex);
         }
     }
     return out;
 }
 
+namespace {
+constexpr size_t kMaxLimbsCarnage = 480;   // Carnage keeps more remains (still bounded)
+constexpr size_t kMaxEventPieces = 96;     // one death (a boss rig) never spawns more pieces than this
+
+bool carnage_level(GoreLevel level) { return static_cast<unsigned>(level) > static_cast<unsigned>(GoreLevel::kExtreme); }
+
+bool torso_role(LimbRole r) { return r == LimbRole::kTorso || r == LimbRole::kUpperTorso || r == LimbRole::kLowerTorso; }
+}  // namespace
+
+// Contact schedule after the first landing: material restitution, bounce durations, slide fractions and the wet skid.
+// The piece's t1, velocity, gravity and rest_y are set. Shared by severed pieces and their secondary-breakage halves.
+static void limb_plan_bounces(float& t1, float& t2, float& t3, float& bounce_vy, float& bounce2_vy, float& slide, float& slide2,
+                       float& skid, const float velocity[3], float gravity, bool falls, GoreMaterial mat,
+                       const LimbMaterialPhysics& mp, float e_scale, float slide_mult, float skid_mult) {
+    const float vy_contact = velocity[1] - gravity * t1;
+    const float e1 = std::clamp(mp.restitution * e_scale, 0.0f, 0.62f);
+    const float e2 = std::clamp(mp.restitution2 * e_scale, 0.0f, 0.5f);
+    slide = std::min(0.75f, mp.friction * slide_mult);
+    slide2 = slide * 0.52f;
+    bounce_vy = std::max(0.0f, -vy_contact * e1);
+    t2 = bounce_vy > 0.35f ? 2.0f * bounce_vy / gravity : 0.0f;
+    bounce2_vy = t2 > 0.0f ? bounce_vy * e2 : 0.0f;
+    t3 = bounce2_vy > 0.28f ? 2.0f * bounce2_vy / gravity : 0.0f;
+    const float hspeed = std::hypot(velocity[0], velocity[2]);
+    const float skid_scale = mat == GoreMaterial::kIce ? 0.075f : mat == GoreMaterial::kFlesh ? 0.048f : 0.032f;
+    skid = falls ? 0.0f : std::clamp(hspeed * skid_scale * skid_mult, 0.04f, mat == GoreMaterial::kIce ? 0.42f : 0.34f);
+}
+
 void LimbTracker::spawn(const DismemberEvent& ev, const SceneObject& part, float birth_time, uint32_t seed,
                         const float* piece, const float* wound, uint8_t code,
-                        const GuestRam& ram, const GroundProbe& ground, GoreLevel gore_level) {
-    if (limbs_.size() >= kMaxLimbs) limbs_.erase(limbs_.begin());
+                        const GuestRam& ram, const GroundProbe& ground, GoreLevel gore_level, const PieceInfo& info) {
+    const bool carnage = carnage_level(gore_level);
+    const size_t cap = carnage ? kMaxLimbsCarnage : kMaxLimbs;
+    while (limbs_.size() >= cap) limbs_.erase(limbs_.begin());
     Limb l;
     l.obj = part;
     l.obj.limb_piece = code;
@@ -915,6 +1070,7 @@ void LimbTracker::spawn(const DismemberEvent& ev, const SceneObject& part, float
     l.obj.billboard = 0;
 
     const GoreProfile& prof = gore_profile(ev.kind);
+    const LimbKindInfo kinfo = limb_kind_info(ev.kind, ev.anatomy);
     if (prof.material != GoreMaterial::kEctoplasm) {
         l.obj.transparency = 0;
         l.obj.flags &= ~0x800u;
@@ -927,19 +1083,32 @@ void LimbTracker::spawn(const DismemberEvent& ev, const SceneObject& part, float
         part.world[10] + (ev.use_prev_pose ? ev.shift[1] : 0.0f),
         part.world[11] + (ev.use_prev_pose ? ev.shift[2] : 0.0f)
     };
-    // origin = the pivot in world space at death (the piece centroid)
-    if (piece) for (int k = 0; k < 3; ++k) l.pivot[k] = piece[k];
+    // origin = the pivot in world space at death: the piece's centre of mass (anatomy cache), else its centroid
+    if (info.has_com) for (int k = 0; k < 3; ++k) l.pivot[k] = info.com[k];
+    else if (piece) for (int k = 0; k < 3; ++k) l.pivot[k] = piece[k];
     for (int k = 0; k < 3; ++k)
         l.origin[k] = base_pos[k] + part.world[k] * l.pivot[0] + part.world[3 + k] * l.pivot[1] + part.world[6 + k] * l.pivot[2];
     for (int k = 0; k < 3; ++k) l.last[k] = base_pos[k];
     l.has_last = true;
     l.born = birth_time;
+    if (ev.separation > 0 && ev.element && ev.element <= 4) {
+        l.obj.fracture_element = static_cast<uint8_t>(ev.element);
+        l.fracture_start = birth_time - std::min(0.085f, ev.separation);
+    }
 
     const float h = ev.height;
     const GoreMaterial mat = ev.element == 3 ? GoreMaterial::kIce :
                              (ev.element == 1 || ev.element == 2) && prof.material == GoreMaterial::kFlesh ? GoreMaterial::kCharred :
                              prof.material;
-    l.obj.limb_mat = static_cast<uint8_t>(static_cast<uint8_t>(mat) | (ev.bomb_stripped ? kLimbNoBomb : 0));
+    l.obj.limb_mat = static_cast<uint8_t>((static_cast<uint8_t>(mat) & 0x0Fu) | (ev.bomb_stripped ? kLimbNoBomb : 0) |
+                                          (kinfo.armoured && ev.element != 3 ? kLimbArmourCap : 0));
+    const LimbMaterialPhysics mp = limb_material_physics(mat);
+    const LimbRole role = info.reliable ? info.role : LimbRole::kUnknown;
+    l.role = info.role;
+    if (ev.separation > 0 && !ev.element && (mat == GoreMaterial::kFlesh || mat == GoreMaterial::kIchor) &&
+        (role == LimbRole::kArm || role == LimbRole::kLeg || role == LimbRole::kTail ||
+         role == LimbRole::kClaw || role == LimbRole::kAppendage))
+        l.twitch = (seed & 1u ? 1.0f : -1.0f) * (role == LimbRole::kTail ? 0.34f : 0.20f);
 
     const float scale = len3(&l.basis[0]);
     const float local_r = piece && std::isfinite(piece[3]) && piece[3] > 0.0f ? piece[3] : part.radius;
@@ -978,7 +1147,7 @@ void LimbTracker::spawn(const DismemberEvent& ev, const SceneObject& part, float
         out[0] = std::cos(a); out[1] = std::sin(a);
     }
 
-    const bool extreme = gore_level == GoreLevel::kExtreme;
+    const bool extreme = gore_level == GoreLevel::kExtreme || carnage;
     const bool explosive = ev.explosive || ev.element == 1 || ev.element == 2 || ev.element == 3;
     const bool overkill = ev.overkill || ev.blow.strength > 1.15f;
     const DeathStyle style = ev.style;
@@ -1000,6 +1169,9 @@ void LimbTracker::spawn(const DismemberEvent& ev, const SceneObject& part, float
     float boost = ((explosive && overkill) ? 1.28f : explosive ? 1.18f : overkill ? 1.14f : 1.00f) *
                   std::clamp(ev.energy, 0.85f, 1.18f);
     if (extreme) boost *= 1.05f;
+    if (carnage) boost *= 1.06f;
+    const float intensity = std::clamp(ev.intensity, 0.0f, 1.0f);   // visual overkill (gore-core), 0 = legacy
+    boost *= 1.0f + 0.15f * intensity;
     float vy_scale = 1.0f, style_spin = 1.0f, skid_mult = 1.0f, slide_mult = 1.0f;
     switch (style) {
         case DeathStyle::kCleave:
@@ -1019,10 +1191,44 @@ void LimbTracker::spawn(const DismemberEvent& ev, const SceneObject& part, float
             break;
     }
 
-    // Weight-aware inertia: heavy torso stays closer to the main blood pool; lighter head/limbs land around it.
-    const bool torso = (piece && (code & 15u) == 1u) || (!code && r > 0.42f * h);
-    const float size_ratio = std::clamp(r / std::max(0.25f * h, 0.25f), 0.35f, 1.65f);
-    const float mass_speed = torso ? 1.0f : std::clamp(1.16f - 0.20f * size_ratio, 0.88f, 1.16f);
+    // Attack response (gore-core's validated class): a crush flattens the blow into a radial burst, a slash or a
+    // projectile drives the pieces along the blow. Elemental classes already act through ev.element.
+    switch (ev.attack) {
+        case AttackClass::kCrush: push *= 0.6f; spread *= 1.2f; vy_scale *= 0.85f; break;
+        case AttackClass::kSlash: push *= 1.15f; style_spin *= 1.1f; break;
+        case AttackClass::kProjectile: push *= 1.1f; break;
+        case AttackClass::kExplosive: spread *= 1.1f; vy_scale *= 1.05f; break;
+        default: break;
+    }
+
+    // Anatomical role response (only when the reading is reliable): skulls pop and roll, legs kick out low,
+    // wings flutter down, tails whip, armour plates and weapons clatter away.
+    float role_g = 1.0f, role_drag = 1.0f, role_spin = 1.0f;
+    switch (role) {
+        case LimbRole::kHead: vy_scale *= 1.12f; role_spin = 1.25f; break;
+        case LimbRole::kLeg: case LimbRole::kFoot: vy_scale *= 0.88f; break;
+        case LimbRole::kArm: case LimbRole::kHand: case LimbRole::kClaw: case LimbRole::kHorn: role_spin = 1.15f; break;
+        case LimbRole::kWing: role_g = 0.75f; role_drag = 2.2f; role_spin = 0.7f; break;
+        case LimbRole::kTail: case LimbRole::kSegment: role_spin = 1.2f; break;
+        case LimbRole::kArmour: case LimbRole::kAccessory: role_spin = 1.2f; push *= 1.1f; break;
+        default: break;
+    }
+
+    // Mass response: the anatomy cache gives each piece a mass (volume x density); heavy pieces stay near the body,
+    // light ones fly farther and spin faster. Without an analysis the old size heuristic applies.
+    const bool torso = role != LimbRole::kUnknown ? torso_role(role)
+                                                  : ((piece && (code & 15u) == 1u) || (!code && r > 0.42f * h));
+    const bool mass_known = info.mass_rel > 0.0f;
+    float mass_speed, spin_mass;
+    if (mass_known) {
+        mass_speed = std::clamp(std::pow(info.mass_rel, -0.25f), 0.60f, 1.42f);
+        spin_mass = std::clamp(std::pow(info.mass_rel, -1.0f / 3.0f), 0.55f, 1.8f);
+        if (kinfo.heavy) mass_speed *= 0.92f;
+    } else {
+        const float size_ratio = std::clamp(r / std::max(0.25f * h, 0.25f), 0.35f, 1.65f);
+        mass_speed = torso ? 1.0f : std::clamp(1.16f - 0.20f * size_ratio, 0.88f, 1.16f);
+        spin_mass = mass_speed;
+    }
     const float piece_jitter = (0.86f + 0.28f * rnd(seed)) * mass_speed;
 
     l.velocity[0] = (out[0] * spread + ev.blow.dir[0] * push) * boost * piece_jitter;
@@ -1030,26 +1236,27 @@ void LimbTracker::spawn(const DismemberEvent& ev, const SceneObject& part, float
     l.velocity[1] = h * (0.85f + 1.50f * rel + 0.38f * std::max(0.0f, up_joint) + 0.62f * rnd(seed)) *
                     boost * vy_scale * (0.90f + 0.20f * rnd(seed));
     if (torso) {
-        const float tk = style == DeathStyle::kCleave ? 0.74f :
-                         style == DeathStyle::kSkid ? 0.78f :
-                         (explosive || overkill) ? 0.70f : 0.56f;
+        float tk = style == DeathStyle::kCleave ? 0.74f :
+                   style == DeathStyle::kSkid ? 0.78f :
+                   (explosive || overkill) ? 0.70f : 0.56f;
+        if (mass_known) tk = 0.5f * (tk + 1.0f);     // its mass already holds it back
         for (float& v : l.velocity) v *= tk;
     }
-    const float max_hspeed = h * ((explosive || overkill) ? 3.1f : 2.5f);
+    const float max_hspeed = h * ((explosive || overkill) ? 3.1f : 2.5f) * (carnage ? 1.12f : 1.0f);
     const float cur_hspeed = std::hypot(l.velocity[0], l.velocity[2]);
     if (cur_hspeed > max_hspeed && cur_hspeed > 1e-4f) {
         const float clamp_k = max_hspeed / cur_hspeed;
         l.velocity[0] *= clamp_k;
         l.velocity[2] *= clamp_k;
     }
-    l.gravity = h * 9.5f;
+    l.gravity = h * 9.5f * mp.gravity * role_g;
 
     float ax[3] = {rnd(seed) - 0.5f, rnd(seed) - 0.5f, rnd(seed) - 0.5f};
     // Tumble naturally end-over-end perpendicular to flight direction (like a severed limb whipped by impact)
     ax[0] += -l.velocity[2] * 0.55f / h; ax[2] += l.velocity[0] * 0.55f / h;
     const float al = len3(ax);
     if (al > 1e-5f) for (int k = 0; k < 3; ++k) l.axis[k] = ax[k] / al;
-    const float spin_boost = ((explosive || overkill) ? 1.42f : 1.14f) * style_spin * mass_speed;
+    const float spin_boost = ((explosive || overkill) ? 1.42f : 1.14f) * style_spin * spin_mass * role_spin;
     l.spin = (6.8f + 11.2f * rnd(seed)) * spin_boost * (rnd(seed) < 0.5f ? -1.0f : 1.0f);
     if (torso) l.spin *= (explosive || overkill || style == DeathStyle::kCleave) ? 0.66f : 0.46f;
     // Keep angular speed below SceneInterpolator's flip_deg threshold at 30 Hz (and mild hitches) so
@@ -1057,6 +1264,18 @@ void LimbTracker::spawn(const DismemberEvent& ev, const SceneObject& part, float
     l.spin = std::clamp(l.spin, -28.0f, 28.0f);
 
     const float lift = std::clamp(r * 0.22f, 0.02f * h, 0.18f * h);
+    // Material / size drag, closed form: the horizontal flight decelerates as v e^(-kt) but is scaled so the piece
+    // still lands exactly where the ground probe planned it (pivot_at).
+    l.drag = mp.drag * role_drag * std::clamp(std::pow(mass_known ? info.mass_rel : 1.0f, -1.0f / 3.0f), 0.6f, 2.2f);
+    {
+        const float t1e = contact(l.origin[1], l.velocity[1], l.gravity, ev.floor_y + lift);
+        const float kt = l.drag * t1e;
+        if (kt > 1e-3f) {
+            const float fk = (1.0f - std::exp(-kt)) / kt;
+            l.velocity[0] *= fk;
+            l.velocity[2] *= fk;
+        }
+    }
     // The real floor under where the piece comes down (the creature's own floor without collision data).
     float floor = ev.floor_y;
     GroundHit hit;
@@ -1065,7 +1284,12 @@ void LimbTracker::spawn(const DismemberEvent& ev, const SceneObject& part, float
     }, hit);
     if (landed == Ground::kHit) {
         floor = hit.y;
-        if (hit.carrier && node_world(ram, hit.carrier, l.carrier_world)) l.carrier = hit.carrier;
+        if (hit.carrier && node_world(ram, hit.carrier, l.carrier_world)) {
+            l.carrier = hit.carrier;
+            l.carrier_type = ram.u8(hit.carrier);
+            l.carrier_payload = ram.u32(hit.carrier + 0x14u);
+            l.carrier_parent = ram.u32(hit.carrier + 0x18u);
+        }
     } else if (landed == Ground::kVoid) {
         floor = l.origin[1] - kGroundFallDepth;
         l.falls = true;
@@ -1073,20 +1297,12 @@ void LimbTracker::spawn(const DismemberEvent& ev, const SceneObject& part, float
     l.rest_y = floor + lift;
     l.t1 = contact(l.origin[1], l.velocity[1], l.gravity, l.rest_y);
     const float vy_contact = l.velocity[1] - l.gravity * l.t1;
-    // Material-tuned multi-bounce and wet skid: bones/ice/wood clatter lively; meat thuds and skids wet!
-    const bool hard_bounce = mat == GoreMaterial::kBone || mat == GoreMaterial::kWood || mat == GoreMaterial::kIce;
-    const bool soft_splat = mat == GoreMaterial::kIchor || mat == GoreMaterial::kAcid || mat == GoreMaterial::kEctoplasm;
-    const float e1 = hard_bounce ? 0.44f : soft_splat ? 0.18f : 0.34f;
-    const float e2 = hard_bounce ? 0.36f : soft_splat ? 0.0f : 0.24f;
-    l.slide = std::min(0.75f, (mat == GoreMaterial::kIce ? 0.75f : hard_bounce ? 0.55f : 0.48f) * slide_mult);
-    l.slide2 = l.slide * 0.52f;
-    l.bounce_vy = std::max(0.0f, -vy_contact * e1);
-    l.t2 = l.bounce_vy > 0.35f ? 2.0f * l.bounce_vy / l.gravity : 0.0f;
-    l.bounce2_vy = l.t2 > 0.0f ? l.bounce_vy * e2 : 0.0f;
-    l.t3 = l.bounce2_vy > 0.28f ? 2.0f * l.bounce2_vy / l.gravity : 0.0f;
-    const float hspeed = std::hypot(l.velocity[0], l.velocity[2]);
-    const float skid_scale = mat == GoreMaterial::kIce ? 0.075f : mat == GoreMaterial::kFlesh ? 0.048f : 0.032f;
-    l.skid = l.falls ? 0.0f : std::clamp(hspeed * skid_scale * skid_mult, 0.04f, mat == GoreMaterial::kIce ? 0.42f : 0.34f);
+    // Material restitution (bone / wood / ice clatter, meat thuds, slime splats); heavy pieces bounce less.
+    float e_scale = mass_known ? std::clamp(std::pow(info.mass_rel, -0.1f), 0.85f, 1.1f) : 1.0f;
+    if (kinfo.heavy) e_scale *= 0.88f;
+    if (kinfo.armoured && (role == LimbRole::kArmour || role == LimbRole::kAccessory || role == LimbRole::kHead)) e_scale *= 1.25f;
+    limb_plan_bounces(l.t1, l.t2, l.t3, l.bounce_vy, l.bounce2_vy, l.slide, l.slide2, l.skid, l.velocity, l.gravity,
+                      l.falls, mat, mp, e_scale, slide_mult, skid_mult);
 
     const float total_travel = l.t1 + l.t2 * l.slide + l.t3 * l.slide2 + 0.5f * l.skid * l.slide2;
     if (landed == Ground::kHit) {
@@ -1100,7 +1316,25 @@ void LimbTracker::spawn(const DismemberEvent& ev, const SceneObject& part, float
             l.skid = 0.0f;
         }
     }
-    const float final_travel = l.t1 + l.t2 * l.slide + l.t3 * l.slide2 + 0.5f * l.skid * l.slide2;
+
+    // Secondary breakage: a brittle piece (stone, ice, wood, bone; any piece at Carnage on a violent kill) that has a
+    // clean half split may shatter into its two halves on its first heavy landing. Deterministic per seed.
+    const unsigned lvl = static_cast<unsigned>(gore_level);
+    bool breaks = false;
+    if (info.analysis && info.index < kLimbMaxPieces && info.analysis->breakable[info.index] && !l.falls &&
+        lvl >= static_cast<unsigned>(GoreLevel::kHigh) && (!torso || carnage) &&
+        -vy_contact > 2.0f * h && (mp.brittle || (carnage && (explosive || overkill)))) {
+        float p = lvl >= static_cast<unsigned>(GoreLevel::kExtreme) ? 0.50f : 0.32f;
+        if (carnage) p = mp.brittle ? 0.80f : 0.30f;
+        if (explosive || overkill) p += 0.15f;
+        if (ev.attack == AttackClass::kCrush) p += 0.15f;
+        p += 0.2f * intensity;
+        breaks = rnd(seed) < p;
+    }
+    if (breaks) {
+        l.break_t = l.t1;
+    }
+    const float final_travel = breaks ? l.t1 : l.t1 + l.t2 * l.slide + l.t3 * l.slide2 + 0.5f * l.skid * l.slide2;
 
     // Populate LimbBleed with exact severed-stump geometry so blood sprays out of the real spinning stump
     // in mid-air AND keeps spilling out of the severed end onto the floor once the body part lands!
@@ -1108,8 +1342,8 @@ void LimbTracker::spawn(const DismemberEvent& ev, const SceneObject& part, float
     b.kind = ev.kind; b.element = ev.element; b.seed = seed ^ 0xB1EEDu;
     b.height = ev.height; b.floor_y = floor;
     b.born = birth_time; b.flight = l.t1;
-    b.bounce_t = l.t2 > 0.0f ? l.t1 + l.t2 : 0.0f;
-    b.settle = l.t1 + l.t2 + l.t3 + l.skid;
+    b.bounce_t = (l.t2 > 0.0f && !breaks) ? l.t1 + l.t2 : 0.0f;
+    b.settle = breaks ? l.t1 : l.t1 + l.t2 + l.t3 + l.skid;
     for (int k = 0; k < 3; ++k) { b.origin[k] = l.origin[k]; b.velocity[k] = l.velocity[k]; b.axis[k] = l.axis[k]; }
     b.spin = l.spin;
     b.gravity = l.gravity;
@@ -1135,7 +1369,7 @@ void LimbTracker::spawn(const DismemberEvent& ev, const SceneObject& part, float
     }
 
     // Exact severed stump world position & outward spill direction once the piece settles on the floor
-    const float rest_angle = l.spin * (l.t1 + 0.50f * l.t2 + 0.25f * l.t3 + 0.06f * l.skid);
+    const float rest_angle = breaks ? l.spin * l.t1 : l.spin * (l.t1 + 0.50f * l.t2 + 0.25f * l.t3 + 0.06f * l.skid);
     float R_rest[9], rot_off[3], rot_dir[3];
     rodrigues_matrix(l.axis, rest_angle, R_rest);
     mul_mat3_vec(R_rest, b.stump_offset, rot_off);
@@ -1152,13 +1386,101 @@ void LimbTracker::spawn(const DismemberEvent& ev, const SceneObject& part, float
 
     bleed_.push_back(b);
     limbs_.push_back(l);
+    note_impacts(l, ev.kind, mat, mass_known ? info.mass_rel : 1.0f, false);
+    if (breaks) shatter(Limb(l), ev, info, seed ^ 0x5EC0DA41u, mat, carnage);
 }
 
-Mat34 LimbTracker::pose(const Limb& l, float now) const {
-    const float t = std::max(0.0f, now - l.born);
-    float p[3], angle;
+// The two halves of a piece that breaks on its first landing: they start from the piece's exact pose at the contact,
+// separate along the break, bounce off with what is left of the impact and skid to rest.
+void LimbTracker::shatter(const Limb& parent, const DismemberEvent& ev, const PieceInfo& info, uint32_t seed,
+                          GoreMaterial mat, bool carnage) {
+    const LimbAnalysis& a = *info.analysis;
+    const unsigned k = info.index;
+    const float h = ev.height;
+    const float tb = parent.t1;
+    float pp[3], angle;
+    pivot_at(parent, tb, pp, angle);
+    const Mat34 m = pose(parent, parent.born + tb);
+    const LimbMaterialPhysics mp = limb_material_physics(mat);
+    const size_t cap = carnage ? kMaxLimbsCarnage : kMaxLimbs;
+    for (unsigned hk = 0; hk < 2; ++hk) {
+        while (limbs_.size() >= cap) limbs_.erase(limbs_.begin());
+        Limb c = parent;
+        c.obj.node = kLimbNodeBase + ((++serial_ & 0x3FFFFFu) << 4);
+        c.obj.limb_mat = static_cast<uint8_t>(parent.obj.limb_mat | kLimbHalf | (hk ? kLimbHalfB : 0));
+        c.child = true;
+        if (!c.obj.limb_piece) c.obj.limb_piece = limb_piece_code(1, 0);   // a whole rig part: its halves need a code
+        c.break_t = 0.0f;
+        c.born = parent.born + tb;
+        for (int i = 0; i < 9; ++i) c.basis[i] = m[i];
+        for (int i = 0; i < 3; ++i) c.pivot[i] = a.half_com[k][hk][i];
+        for (int i = 0; i < 3; ++i)
+            c.origin[i] = m[9 + i] + m[i] * c.pivot[0] + m[3 + i] * c.pivot[1] + m[6 + i] * c.pivot[2];
+        c.origin[1] = std::max(c.origin[1], parent.rest_y);
+        float sep[2] = {c.origin[0] - pp[0], c.origin[2] - pp[2]};
+        float sl = std::hypot(sep[0], sep[1]);
+        if (sl < 1e-4f) {
+            const float hv = std::max(1e-4f, std::hypot(parent.velocity[0], parent.velocity[2]));
+            sep[0] = -parent.velocity[2] / hv; sep[1] = parent.velocity[0] / hv;
+            if (hk) { sep[0] = -sep[0]; sep[1] = -sep[1]; }
+            sl = 1.0f;
+        }
+        sep[0] /= sl; sep[1] /= sl;
+        const float light = std::clamp(std::pow(std::max(0.05f, 2.0f * a.half_mass[k][hk]), -0.3f), 0.8f, 1.4f);
+        const float kick = h * (0.55f + 0.45f * rnd(seed)) * light;
+        const float carry = 0.45f * parent.slide;
+        c.velocity[0] = parent.velocity[0] * carry + sep[0] * kick;
+        c.velocity[2] = parent.velocity[2] * carry + sep[1] * kick;
+        c.velocity[1] = std::max(parent.bounce_vy * 0.9f, 0.55f * h) * (0.8f + 0.4f * rnd(seed));
+        float ax[3] = {rnd(seed) - 0.5f, rnd(seed) - 0.5f, rnd(seed) - 0.5f};
+        ax[0] += -c.velocity[2] * 0.5f / h; ax[2] += c.velocity[0] * 0.5f / h;
+        const float al = len3(ax);
+        if (al > 1e-5f) for (int i = 0; i < 3; ++i) c.axis[i] = ax[i] / al;
+        c.spin = std::clamp(parent.spin * (hk ? -1.0f : 1.0f) * (1.1f + 0.4f * rnd(seed)) * light, -28.0f, 28.0f);
+        c.drag = 0.0f;
+        c.t1 = contact(c.origin[1], c.velocity[1], c.gravity, c.rest_y);
+        limb_plan_bounces(c.t1, c.t2, c.t3, c.bounce_vy, c.bounce2_vy, c.slide, c.slide2, c.skid, c.velocity, c.gravity,
+                          false, mat, mp, 0.9f, 0.8f, 0.8f);
+        std::copy_n(c.origin, 3, c.last);
+        c.has_last = true;
+        limbs_.push_back(c);
+        note_impacts(c, ev.kind, mat, a.half_mass[k][hk] * std::max(info.mass_rel, 0.05f), true);
+    }
+}
+
+void LimbTracker::note_impacts(const Limb& l, uint32_t kind, GoreMaterial mat, float mass_rel, bool fragment) {
+    if (l.falls) return;
+    const float times[3] = {l.t1, l.t2 > 0.0f ? l.t1 + l.t2 : -1.0f, l.t3 > 0.0f ? l.t1 + l.t2 + l.t3 : -1.0f};
+    const float speeds[3] = {std::fabs(l.velocity[1] - l.gravity * l.t1), l.bounce_vy, l.bounce2_vy};
+    for (uint8_t i = 0; i < 3; ++i) {
+        if (times[i] < 0.0f || (l.break_t > 0.0f && i > 0)) continue;
+        LimbImpact im;
+        im.time = l.born + times[i];
+        float angle;
+        pivot_at(l, times[i], im.pos, angle);
+        im.speed = speeds[i];
+        im.mass = mass_rel;
+        im.kind = kind;
+        im.material = mat;
+        im.role = l.role;
+        im.contact = i;
+        im.breaks = i == 0 && l.break_t > 0.0f;
+        im.fragment = fragment;
+        impacts_.push_back(im);
+    }
+}
+
+void LimbTracker::pivot_at(const Limb& l, float t, float p[3], float& angle) const {
+    t = std::max(0.0f, t);
     if (t < l.t1) {
-        for (int k = 0; k < 3; ++k) p[k] = l.origin[k] + l.velocity[k] * t;
+        // horizontal flight with drag: v e^(-kt), normalised to reach the planned landing (velocity * t1) at t1
+        float travel = t;
+        if (l.drag > 1e-4f && l.t1 > 1e-4f) {
+            const float den = 1.0f - std::exp(-l.drag * l.t1);
+            if (den > 1e-6f) travel = l.t1 * (1.0f - std::exp(-l.drag * t)) / den;
+        }
+        p[0] = l.origin[0] + l.velocity[0] * travel;
+        p[2] = l.origin[2] + l.velocity[2] * travel;
         p[1] = l.origin[1] + l.velocity[1] * t - 0.5f * l.gravity * t * t;
         angle = l.spin * t;
     } else if (t < l.t1 + l.t2) {
@@ -1184,6 +1506,18 @@ Mat34 LimbTracker::pose(const Limb& l, float now) const {
         p[1] = l.rest_y;
         angle = l.spin * (l.t1 + 0.50f * l.t2 + 0.25f * l.t3 + 0.12f * skid_k);
     }
+}
+
+Mat34 LimbTracker::pose(const Limb& l, float now) const {
+    float p[3], angle;
+    pivot_at(l, now - l.born, p, angle);
+    if (l.twitch != 0) {
+        const float t = now - l.born - l.t1 - l.t2 - l.t3 - l.skid - 0.07f;
+        if (t > 0 && t < 0.56f) {
+            const float envelope = 1 - t / 0.56f;
+            angle += l.twitch * std::sin(36 * t) * envelope * envelope;
+        }
+    }
     // Rodrigues rotation about the tumble axis, applied to the part's death basis
     float R[9];
     rodrigues_matrix(l.axis, angle, R);
@@ -1198,18 +1532,33 @@ Mat34 LimbTracker::pose(const Limb& l, float now) const {
     return m;
 }
 
+// Seed bits from a scaled game time (as scene_gore.cpp time_bits): a float to integer conversion that does not fit
+// is undefined, so a negative or non-finite clock gives 0. Identical to the plain cast for every value that fit.
+static uint32_t limb_time_bits(float x) {
+    return std::isfinite(x) && std::fabs(x) < 4.0e18f ? static_cast<uint32_t>(static_cast<int64_t>(x)) : 0u;
+}
+
 // Pieces lying on a moving floor (a lift, the Sky boat) ride it: the carrier's motion since the previous capture is
 // applied rigidly to the closed-form flight (start, velocity, death basis, tumble axis and floor height).
 void LimbTracker::carry(const GuestRam& ram) {
     for (Limb& l : limbs_) {
         if (!l.carrier) continue;
         Mat34 now, inv;
-        if (!node_world(ram, l.carrier, now) || !affine_inverse(l.carrier_world, inv)) continue;
+        const bool valid_world = node_world(ram, l.carrier, now);
+        const bool same_identity = valid_world &&
+                                   ram.u8(l.carrier) == l.carrier_type &&
+                                   ram.u32(l.carrier + 0x14u) == l.carrier_payload &&
+                                   ram.u32(l.carrier + 0x18u) == l.carrier_parent;
+        const float jump = valid_world ? (std::fabs(now[9] - l.carrier_world[9]) +
+                                          std::fabs(now[10] - l.carrier_world[10]) +
+                                          std::fabs(now[11] - l.carrier_world[11])) : 0.0f;
+        if (!valid_world || !same_identity || jump > 8.0f || !affine_inverse(l.carrier_world, inv)) {
+            // node unmapped, reused for another object, or teleported: detach instead of dragging
+            l.carrier = 0;
+            continue;
+        }
         const Mat34 d = mat_concat(now, inv);
-        const float jump = std::fabs(now[9] - l.carrier_world[9]) + std::fabs(now[10] - l.carrier_world[10]) +
-                           std::fabs(now[11] - l.carrier_world[11]);
         l.carrier_world = now;
-        if (jump > 8.0f) continue;    // a teleport or a reused node, not carried motion
         float o[3];
         const float rest[3] = {l.origin[0], l.rest_y, l.origin[2]};
         mat_xform(d, rest, o);
@@ -1228,14 +1577,21 @@ void LimbTracker::apply(const GoreTracker& gore, SceneFrame& f, const GuestRam& 
     if (gore.level_epoch() != epoch_ || !gore.dismembers()) { clear(); epoch_ = gore.level_epoch(); }
     if (!gore.dismembers()) return;
     const float now = f.state.game_time;
-    // Anchor birth at the interpolation midpoint (now - 0.5 * dt) so pieces are ALREADY visibly cracking
-    // apart and blood is ALREADY erupting on the exact half-frame the living body vanishes.
+    // Hold the last real pose until the scheduled separation. Legacy pieces leave immediately.
     const float birth_time = now - std::clamp(f.state.dt, 0.0f, 0.05f) * 0.5f;
     bleed_.clear();
+    impacts_.clear();
     carry(ram);
     const GroundProbe ground(ram);
 
-    auto find_part = [&](uint64_t id, bool prefer_prev) -> const SceneObject* {
+    const std::span<const SceneObject> boss_objects = gore.boss_pose_objects();
+    auto find_part = [&](uint64_t id, bool prefer_prev, bool boss) -> const SceneObject* {
+        if (boss) {     // a boss finale: its final valid pose was copied by the gore tracker
+            for (const SceneObject& o : boss_objects)
+                if (((uint64_t(o.generation) << 32) | o.node) == id) return &o;
+            const uint32_t target_node = static_cast<uint32_t>(id & 0xFFFFFFFFu);
+            for (const SceneObject& o : boss_objects) if (o.node == target_node) return &o;
+        }
         if (prefer_prev) {
             for (const SceneObject& o : prev_objects_)
                 if (((uint64_t(o.generation) << 32) | o.node) == id) return &o;
@@ -1258,30 +1614,135 @@ void LimbTracker::apply(const GoreTracker& gore, SceneFrame& f, const GuestRam& 
         }
         return nullptr;
     };
-    for (const DismemberEvent& ev : gore.dismember_events()) {
+    // One death's pieces: anatomy (cached analyses of the meshes the gore tracker just cut), mass, role.
+    struct Pending {
+        const SceneObject* part = nullptr;
+        const float* piece = nullptr;
+        const float* wound = nullptr;
+        uint8_t code = 0;
+        uint32_t seed = 0;
+        PieceInfo info;
+        float mass = 0.0f;
+    };
+    std::vector<Pending> pend;
+    std::vector<LimbPieceIn> ins;
+    std::vector<LimbRole> roles;
+    const std::span<const DismemberEvent> lists[2] = {gore.dismember_events(), gore.boss_dismember_events()};
+    for (const std::span<const DismemberEvent>& list : lists) for (const DismemberEvent& ev : list) {
         uint32_t seed = 0x6D2B79F5u ^ (ev.kind * 0x9E3779B9u) ^ (ev.slot * 0x85EBCA6Bu) ^
-                        static_cast<uint32_t>(now * 1000.0f) ^ serial_;
+                        limb_time_bits(now * 1000.0f) ^ serial_;
         if (!seed) seed = 1;
-        for (unsigned j = 0; j < ev.count; ++j) {
-            const SceneObject* part = find_part(ev.parts[j], ev.use_prev_pose);
+        const float density = limb_material_physics(gore_profile(ev.kind).material).density;
+        pend.clear();
+        ins.clear();
+        for (unsigned j = 0; j < ev.count && j < kMaxPoseParts; ++j) {
+            const SceneObject* part = find_part(ev.parts[j], ev.use_prev_pose, ev.boss);
             if (!part) continue;
             const unsigned pieces = ev.splits[j];
-            if (pieces >= 2) {
-                for (unsigned k = 0; k < pieces; ++k)
-                    spawn(ev, *part, birth_time, seed + j * 0x2545F491u + k * 0x9E3779B9u,
-                          ev.piece[j][k], ev.wound[j][k], limb_piece_code(pieces, k),
-                          ram, ground, gore.level());
-            } else {
-                const float* p0 = (ev.piece[j][0][3] > 0.0f) ? ev.piece[j][0] : nullptr;
-                const float* w0 = (ev.wound[j][0][3] > 0.5f) ? ev.wound[j][0] : nullptr;
-                spawn(ev, *part, birth_time, seed + j * 0x2545F491u, p0, w0, 0, ram, ground, gore.level());
+            const unsigned n = pieces >= 2 ? pieces : 1u;
+            // the analysis the gore tracker produced for this part on this capture (same mesh: same piece centres)
+            std::shared_ptr<const LimbAnalysis> an =
+                part->lodrec ? limb_analysis_lookup(part->lodrec, part->obj_id >> 16, n) : nullptr;
+            if (an) {
+                for (unsigned k = 0; k < n && an; ++k)
+                    for (int a = 0; a < 3; ++a)
+                        if (std::fabs(an->centres[k][a] - ev.piece[j][k][a]) > 1e-3f * (1.0f + std::fabs(ev.piece[j][k][a]))) {
+                            an = nullptr;
+                            break;
+                        }
+            }
+            const float sc = (len3(&part->world[0]) + len3(&part->world[3]) + len3(&part->world[6])) / 3.0f;
+            const float scale = std::isfinite(sc) && sc > 1e-6f ? sc : 1.0f;
+            const float base[3] = {part->world[9] + (ev.use_prev_pose ? ev.shift[0] : 0.0f),
+                                   part->world[10] + (ev.use_prev_pose ? ev.shift[1] : 0.0f),
+                                   part->world[11] + (ev.use_prev_pose ? ev.shift[2] : 0.0f)};
+            for (unsigned k = 0; k < n; ++k) {
+                Pending pd;
+                pd.part = part;
+                if (pieces >= 2) {
+                    pd.piece = ev.piece[j][k];
+                    pd.wound = ev.wound[j][k];
+                    pd.code = limb_piece_code(pieces, k);
+                    pd.seed = seed + j * 0x2545F491u + k * 0x9E3779B9u;
+                } else {
+                    pd.piece = (ev.piece[j][0][3] > 0.0f) ? ev.piece[j][0] : nullptr;
+                    pd.wound = (ev.wound[j][0][3] > 0.5f) ? ev.wound[j][0] : nullptr;
+                    pd.seed = seed + j * 0x2545F491u;
+                }
+                LimbPieceIn in;
+                in.from_split = pieces >= 2;
+                in.split_torso = pieces >= 2 && k == 0;
+                float local[3] = {};
+                if (an && k < an->used && an->shape[k].tris) {
+                    const LimbPieceShape& s = an->shape[k];
+                    pd.info.analysis = an;
+                    pd.info.index = k;
+                    pd.info.has_com = true;
+                    std::copy_n(s.com, 3, pd.info.com);
+                    std::copy_n(s.com, 3, local);
+                    float axw[3];
+                    for (int a = 0; a < 3; ++a)
+                        axw[a] = part->world[a] * s.axis[0] + part->world[3 + a] * s.axis[1] + part->world[6 + a] * s.axis[2];
+                    const float axl = len3(axw);
+                    if (axl > 1e-6f) for (int a = 0; a < 3; ++a) in.axis[a] = axw[a] / axl;
+                    for (int a = 0; a < 3; ++a) in.ext[a] = s.ext[a] * scale;
+                    pd.mass = s.volume * scale * scale * scale * density;
+                } else {
+                    float rr = part->radius;
+                    if (pd.piece) { std::copy_n(pd.piece, 3, local); rr = pd.piece[3]; }
+                    if (!std::isfinite(rr) || rr <= 0.0f) rr = 0.1f * ev.height / scale;
+                    in.ext[0] = rr * scale; in.ext[1] = 0.6f * rr * scale; in.ext[2] = 0.4f * rr * scale;
+                    pd.mass = 0.4f * rr * rr * rr * scale * scale * scale * density;
+                }
+                for (int a = 0; a < 3; ++a)
+                    in.com[a] = base[a] + part->world[a] * local[0] + part->world[3 + a] * local[1] + part->world[6 + a] * local[2];
+                in.mass = pd.mass;
+                pend.push_back(pd);
+                ins.push_back(in);
             }
         }
+        if (pend.empty()) continue;
+        // anatomy of the whole death (single-mesh cut or articulated rig alike) in world space
+        roles.assign(pend.size(), LimbRole::kUnknown);
+        const LimbClassification cls = limb_classify(ev.kind, ins.data(), ins.size(), ev.floor_y, ev.height, ev.center,
+                                                     roles.data(), ev.anatomy);
+        double mean = 0.0;
+        for (const Pending& pd : pend) mean += pd.mass;
+        mean /= static_cast<double>(pend.size());
+        for (size_t i = 0; i < pend.size(); ++i) {
+            pend[i].info.role = roles[i];
+            pend[i].info.reliable = cls.reliable;
+            pend[i].info.mass_rel = (pend.size() >= 2 && mean > 0.0 && pend[i].mass > 0.0f)
+                                        ? static_cast<float>(pend[i].mass / mean) : 0.0f;
+        }
+        // a boss rig cut into very many pieces keeps its heaviest (most recognisable) ones
+        std::vector<size_t> order(pend.size());
+        std::iota(order.begin(), order.end(), size_t(0));
+        if (order.size() > kMaxEventPieces) {
+            std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) { return pend[a].mass > pend[b].mass; });
+            order.resize(kMaxEventPieces);
+            std::sort(order.begin(), order.end());
+        }
+        for (size_t i : order) {
+            // A boss sheds its extremities ahead of the heavy central mass.
+            float delay = ev.separation;
+            if (ev.boss && cls.reliable) {
+                const auto role = roles[i];
+                if (torso_role(role)) delay += 0.38f;
+                else if (role == LimbRole::kHead) delay += 0.22f;
+                else if (role == LimbRole::kWing || role == LimbRole::kLeg)
+                    delay += 0.04f * float(i % 5);
+            }
+            spawn(ev, *pend[i].part, birth_time + delay, pend[i].seed, pend[i].piece, pend[i].wound, pend[i].code,
+                  ram, ground, gore.level(), pend[i].info);
+        }
     }
-    // Only discard pieces that fell off into a void; settled body parts remain resting on the floor.
+    // Discard pieces that fell off into a void and pieces that have broken into their halves; settled body parts
+    // remain resting on the floor.
     limbs_.erase(std::remove_if(limbs_.begin(), limbs_.end(),
                                 [&](const Limb& l) {
-                                    return l.falls && (now - l.born > l.t1 + 0.2f);
+                                    return (l.falls && (now - l.born > l.t1 + 0.2f)) ||
+                                           (l.break_t > 0.0f && now - l.born > l.break_t + 0.1f);
                                 }),
                  limbs_.end());
     const auto hidden = gore.dismembered_nodes();
@@ -1293,19 +1754,41 @@ void LimbTracker::apply(const GoreTracker& gore, SceneFrame& f, const GuestRam& 
     }
     // Cache living guest objects (after hiding dismembered bodies, before adding synthetic limb pieces)
     // so dying enemies immediately break apart from their clean living pose rather than a death animation frame.
+    // The next capture looks in this cache only for parts of the creature poses observe() just recorded
+    // (use_prev_pose events; every other lookup finds its part in that capture's own objects first), so only
+    // objects on those nodes are kept, in capture order: every object such a lookup can match, by identity or
+    // by node, is still there and still first. Copying every object (~650-1750 x 312 B) took most of apply()'s
+    // 32 us per capture on the simulation thread; with the second draw-order sort gone too it is 7 us
+    // (74 gameplay snapshots, gore High, c_gore-7, 2026-12-17).
+    prev_nodes_.clear();
+    gore.pose_nodes(prev_nodes_);
+    std::sort(prev_nodes_.begin(), prev_nodes_.end());
+    prev_nodes_.erase(std::unique(prev_nodes_.begin(), prev_nodes_.end()), prev_nodes_.end());
     prev_objects_.clear();
-    prev_objects_.reserve(f.objects.size());
-    for (const SceneObject& o : f.objects)
-        if (o.node < kLimbNodeBase) prev_objects_.push_back(o);
-    if (limbs_.empty()) {
-        if (!hidden.empty()) rebuild_draw_order(f);
-        return;
-    }
+    if (!prev_nodes_.empty())
+        for (const SceneObject& o : f.objects)
+            if (o.node < kLimbNodeBase && std::binary_search(prev_nodes_.begin(), prev_nodes_.end(), o.node))
+                prev_objects_.push_back(o);
+    if (limbs_.empty()) return;
 
+    DebrisWaves waves;
+    if (gore.level() >= GoreLevel::kHigh) for (const auto& d : f.gore.deaths) waves.consider(d, now);
     for (Limb& l : limbs_) {
         if (f.objects.size() >= 0xFFF0u) break;
+        if (l.child && now < l.born) continue;                          // a half that has not broken off yet
+        if (l.break_t > 0.0f && now - l.born >= l.break_t) continue;     // a piece that has broken into its halves
         SceneObject o = l.obj;
         o.world = pose(l, now);
+        if (o.fracture_element && !l.child && now >= l.fracture_start && now < l.born + 0.08f) {
+            const float ramp = std::min(1.0f, (now - l.fracture_start) / 0.025f);
+            const float fade = std::min(1.0f, (l.born + 0.08f - now) / 0.08f);
+            o.fracture_glow = static_cast<uint8_t>(158.0f * ramp * fade);
+        }
+        if (waves.count && !l.falls && !l.carrier) {
+            const float settled = l.born + l.t1 + l.t2 + l.t3 + l.skid;
+            const float lift = waves.lift(now, o.world[9], l.rest_y, o.world[11], settled);
+            o.world[10] += lift * (torso_role(l.role) ? 0.24f : 0.54f);
+        }
         o.mv_raw = mat_concat(f.view.view_matrix, o.world);
         o.model_view = o.mv_raw;
         o.step = l.has_last ? std::sqrt((o.world[9] - l.last[0]) * (o.world[9] - l.last[0]) +
@@ -1316,7 +1799,6 @@ void LimbTracker::apply(const GoreTracker& gore, SceneFrame& f, const GuestRam& 
         l.has_last = true;
         f.objects.push_back(o);
     }
-    rebuild_draw_order(f);
 }
 
 }  // namespace gdl::scene

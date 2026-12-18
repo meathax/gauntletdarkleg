@@ -1,5 +1,7 @@
 // Select-screen presentation of the secret code characters: see code_char_art.h.
 #include "code_char_art.h"
+#include "character_choices.h"
+#include "cheats.h"
 #include "code_characters.h"
 #include "import/texture_cache.h"
 #include <array>
@@ -119,17 +121,8 @@ std::unordered_map<uint64_t, std::string> aliases(const hero_roster::Guest &g, c
 }
 
 const char *name_of(const std::string &dir) {
-    // portraits_base/code_characters/index.csv (model_dir -> name)
-    static const char *const names[][2] = {
-        {"gei", "Ice General"}, {"snm", "SM Dwarf"}, {"stk", "Stick Figure"}, {"kjh", "Cap Head"}, {"pnk", "Punk"},
-        {"geb", "Battle General"}, {"nin", "Ninja"}, {"stg", "Employee Stig"}, {"wtr", "Waitress"},
-        {"css", "Ex Employee Chris"}, {"riz", "Football Player"}, {"arv", "Man With Mace"}, {"dib", "Manager Mike"},
-        {"sjb", "Karate Steve"}, {"nud", "Bathrobe Valkyrie"}, {"get", "Town General Death"}, {"sch", "Schoolgirl"},
-        {"cel", "Cheerleader"}, {"gec", "Castle General"}, {"gem", "Mountain General"}, {"rat", "Rat"},
-        {"ga2", "Evil Wizard Yellow"}, {"gam", "Evil Wizard Green"}, {"ged", "Desert General"}, {"gep", "Sky General"},
-        {"sum", "Sumner"}};
-    for (const auto &n : names)
-        if (dir == n[0]) return n[1];
+    for (int i = first_secret; i < character_count; ++i)
+        if (dir == character_choices[i].key) return character_choices[i].name;
     return "";
 }
 
@@ -171,6 +164,7 @@ void poll(const hero_roster::Guest &g) {
     static uint64_t loaded_revision = 0;
     std::vector<Art> &table = art_table();
     forget_now(g);
+    cheats::forget_turbo(cheats::turbo_latch,g.u32(0x8021CC44u),g.u32(code_characters::kGameState));
     const uint64_t r = textures::revision.load();
     if (r != loaded_revision) {
         loaded_revision = r;

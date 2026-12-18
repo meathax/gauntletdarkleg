@@ -15,12 +15,14 @@
     std::unordered_map<uint64_t, uint8_t> ws_done;                   // (node, lodrec) whose static clusters are in the registry
     std::vector<gdl::world_sound::Source> ws_reg;                    // static sources of the level
     std::vector<gdl::world_sound::Source> ws_dyn;                    // dynamic sources of the last scan
+    std::vector<gdl::world_sound::Source> ws_dyn_scratch, ws_all_scratch;
     uint32_t ws_level = 0xFFFFFFFFu, ws_frame = 0;
+    uint64_t ws_last_serial = ~0ull;
     uint16_t ws_next_id = 1;
     bool ws_dirty = false;
     std::unordered_map<uint32_t, uint8_t> ws_logged_models;
 
-    void ws_forget() { ws_mesh.clear(); ws_tex.clear(); ws_done.clear(); ws_logged_models.clear(); }
+    void ws_forget() { ws_mesh.clear(); ws_tex.clear(); ws_done.clear(); ws_logged_models.clear(); ws_last_serial = ~0ull; }
 
     uint8_t ws_tex_kind(const GuestRam& ram, uint32_t tid, int8_t mesh_type) {
         using namespace gdl::world_sound;
@@ -208,11 +210,14 @@
         using namespace gdl::world_sound;
         const uint32_t level = ram.u32(0x8021CBE8u);
         if (level != ws_level) {
-            ws_level = level; ws_reg.clear(); ws_dyn.clear(); ws_tracks.clear(); ws_done.clear(); ws_next_id = 1; ws_dirty = true;
+            ws_level = level; ws_reg.clear(); ws_dyn.clear(); ws_tracks.clear(); ws_done.clear(); ws_next_id = 1; ws_dirty = true; ws_last_serial = ~0ull;
         }
+        if (f.serial == ws_last_serial) return;
+        ws_last_serial = f.serial;
         if ((ws_frame++ & 3u) != 0) return;
         const double now = f.state.game_time;
-        std::vector<Source> dyn;
+        auto& dyn = ws_dyn_scratch;
+        dyn.clear();
         for (auto index : f.draw_order) {
             const SceneObject& o = f.objects[index];
             const Mesh* mesh = geo.get(ram, o);
@@ -283,9 +288,12 @@
         for (auto it = ws_tracks.begin(); it != ws_tracks.end();)           // forget objects not seen for 10 s
             it = now - it->second.t > 10.0 || now < it->second.t - 1.0 ? ws_tracks.erase(it) : std::next(it);
         if (!ws_dirty && dyn.empty() && ws_dyn.empty()) return;
-        ws_dyn = std::move(dyn);
+        ws_dyn.assign(dyn.begin(), dyn.end());
         ws_dirty = false;
-        std::vector<Source> all(ws_reg);
+        auto& all = ws_all_scratch;
+        all.clear();
+        all.reserve(ws_reg.size() + ws_dyn.size());
+        all.insert(all.end(), ws_reg.begin(), ws_reg.end());
         all.insert(all.end(), ws_dyn.begin(), ws_dyn.end());
         publish(level, all.data(), unsigned(all.size()));
         static const std::string dump = [] { const char* e = std::getenv("GDL_WORLD_SOUND_DUMP"); return e ? std::string(e) : std::string(); }();

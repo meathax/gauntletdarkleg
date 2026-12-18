@@ -54,7 +54,7 @@ struct Writer {
     fs::path path;std::ofstream out;
     explicit Writer(const fs::path &p):path(p),out(p,std::ios::binary|std::ios::trunc){if(!out)throw std::runtime_error("cannot create "+u8(p));}
     void write(const void *data,size_t n){out.write(static_cast<const char*>(data),std::streamsize(n));if(!out)throw std::runtime_error("cannot write "+u8(path)+" (is the disk full?)");}
-    void close(){out.flush();if(!out)throw std::runtime_error("cannot write "+u8(path)+" (is the disk full?)");out.close();}
+    void close(){out.close();if(!out)throw std::runtime_error("cannot write "+u8(path)+" (is the disk full?)");}
 };
 void write_atomically(const fs::path &target,const std::string &bytes){
     auto tmp=target;tmp+=".tmp";
@@ -182,11 +182,22 @@ std::string decompress_chd(const fs::path &disk,const ChdInfo &info,Writer &w,Pr
     };
     Sha1 sha;uint64_t done=0;
     std::vector<std::thread> pool;
-    for(unsigned i=0;i<workers;++i)pool.emplace_back(worker);
-    std::thread writer([&]{consume(written,[&](Slot &s){w.write(s.data.data(),s.bytes);done+=s.bytes;progress.done=done;
-                                                           if(progress.cancel.load())fail("cancelled");});});
+    // If a worker cannot start, wake the threads already waiting on the
+    // ring and join them before unwinding. A joinable thread would terminate
+    // the application and leave a partial import on disk.
+    pool.reserve(workers+1);
+    try{
+        for(unsigned i=0;i<workers;++i)pool.emplace_back(worker);
+        pool.emplace_back([&]{consume(written,[&](Slot &s){w.write(s.data.data(),s.bytes);done+=s.bytes;progress.done=done;
+                                                       if(progress.cancel.load())fail("cancelled");});});
+    }catch(const std::exception &e){
+        {std::lock_guard l(m);abort=true;}
+        cv.notify_all();
+        for(auto &t:pool)t.join();
+        throw std::runtime_error(std::string("cannot create an import worker: ")+e.what());
+    }
     consume(hashed,[&](Slot &s){sha.update(s.data.data(),s.bytes);});
-    writer.join();for(auto &t:pool)t.join();
+    for(auto &t:pool)t.join();
     if(abort){if(progress.cancel.load())cancelled(progress);throw std::runtime_error(error);}
     if(done!=logical)throw std::runtime_error("the CHD holds "+std::to_string(done)+" of "+std::to_string(logical)+" bytes");
     progress.done=done;
@@ -271,30 +282,42 @@ bool load(const fs::path &folder,GameData &out,std::string *why){
     if(!fs::is_regular_file(d.executable,ec)||fs::file_size(d.executable,ec)!=kExecutableBytes)return fail("the extracted game program is missing: "+u8(d.executable));
     out=d;return true;
 }
-GameData import_game_data(const fs::path &folder,const fs::path &rom_zip,const fs::path &disk,Progress &progress,const Options &options){
+GameData import_game_data(const fs::path &destination,const fs::path &rom_zip,const fs::path &disk,Progress &progress,const Options &options){
     auto stage=[&](Stage s,uint64_t total,const std::string &msg){progress.stage=int(s);progress.done=0;progress.total=total;progress.set_message(msg);};
     try{
         std::error_code ec;
+        // A launcher may use different working directories for prepare and play.
+        const auto folder=fs::absolute(destination);
         fs::create_directories(folder,ec);
         if(!fs::is_directory(folder,ec))throw std::runtime_error("Cannot create the data folder:\n"+u8(folder));
-        // Leftovers of an import that was killed: partial copies are never used, remove them (a retry would truncate them anyway).
-        for(const char *stale:{"gauntdl.img.partial","vmunix.elf.tmp","gauntdl.zip.tmp","game_data.ini.tmp"})fs::remove(folder/stale,ec);
         stage(Stage::CheckingRoms,0,u8(rom_zip.filename()));
+        cancelled(progress);
+        // Never remove or truncate a selected source as a stale temporary.
+        // Check both inputs before cleaning up any files from a previous run.
+        constexpr const char *temporary[]={"gauntdl.img.partial","vmunix.elf.tmp","gauntdl.zip.tmp","game_data.ini.tmp"};
+        for(const char *name:temporary){
+            const auto path=folder/name;
+            if(fs::equivalent(path,rom_zip,ec)||fs::equivalent(path,disk,ec))
+                throw std::runtime_error("A selected file is in the import staging location. Move it before importing:\n"+u8(path));
+        }
         verify_rom_set(rom_zip);
         cancelled(progress);
         stage(Stage::CheckingDisk,0,u8(disk.filename()));
         if(!fs::is_regular_file(disk,ec))throw std::runtime_error("The disk image was not found:\n"+u8(disk)+where);
+        for(const char *name:temporary)fs::remove(folder/name,ec);
         const fs::path image_target=folder/"gauntdl.img";
         fs::path image=disk;std::string source="raw";
         const bool chd=is_chd_file(disk);
         const auto old_manifest=read_ini(folder/"game_data.ini");
-        const bool target_verified=old_manifest.count("disk_image")&&from_u8(old_manifest.at("disk_image"))==image_target&&old_manifest.count("disk_raw_sha1")&&old_manifest.at("disk_raw_sha1")==kRawSha1;
+        const bool target_verified=old_manifest.count("disk_image")&&from_u8(old_manifest.at("disk_image"))==image_target&&
+            old_manifest.count("disk_raw_sha1")&&old_manifest.at("disk_raw_sha1")==kRawSha1&&old_manifest.count("disk_mtime");
         // Moves a finished temporary image over gauntdl.img. When that file is open (the running game
         // reads it during a re-import from Options) and was itself verified, the identical old file stays.
         auto place=[&](const fs::path &partial){
             std::error_code e;fs::rename(partial,image_target,e);
             if(e){
-                if(target_verified&&fs::file_size(image_target,e)==kDiskBytes){fs::remove(partial,e);return;}
+                if(target_verified&&fs::file_size(image_target,e)==kDiskBytes&&
+                   std::to_string(mtime_ticks(image_target))==old_manifest.at("disk_mtime")){fs::remove(partial,e);return;}
                 fs::remove(partial,e);throw std::runtime_error("Cannot replace "+u8(image_target)+". Close other programs that use it and try again.");
             }
         };

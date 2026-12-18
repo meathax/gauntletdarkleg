@@ -15,6 +15,10 @@ struct CommandFifoState {
     uint32_t base=0,end=0,read_index=0;
     uint32_t address_min=0,address_max=0,depth=0,holes=0;
     bool operator==(const CommandFifoState&)const=default;
+    // Field by field with zero bytes for the padding after the flags: the same 32 bytes as the old raw copy.
+    template<class Archive> void state(Archive& ar) {
+        uint8_t pad[2]{};ar(enabled,count_holes,pad[0],pad[1],base,end,read_index,address_min,address_max,depth,holes);
+    }
 };
 
 class CommandFifo {

@@ -45,7 +45,7 @@ void encode_pad(std::vector<std::uint8_t>& out,const PadState& pad) {
     put16(out,std::uint16_t(pad.y));
     put32(out,pad.digital_buttons);
     out.push_back(pad.connected?1:0);
-    out.push_back(pad.flags);   // 0 unless a player turned a per-player choice on (input_state.h kPadKnownFlags)
+    out.push_back(pad.flags);   // 0 unless a player turned a per-player choice on (input_state.h)
     out.push_back(0);
     out.push_back(0);
 }
@@ -56,7 +56,8 @@ bool decode_pad(const std::vector<std::uint8_t>& in,std::size_t& at,PadState& pa
     if(!get32(in,at,buttons)||!get16(in,at,x)||!get16(in,at,y)||!get32(in,at,digital))return false;
     const auto connected=in[at++];
     const auto r1=in[at++],r2=in[at++],r3=in[at++];
-    if(connected>1||(r1&~kPadKnownFlags)||r2||r3)return false;
+    // The upper flag bits are an AI companion's hero pick, and companions never play in a party: no peer may send one.
+    if(connected>1||(r1&kCompanionMask)||r2||r3)return false;
     pad.buttons=buttons;pad.x=std::int16_t(x);pad.y=std::int16_t(y);
     pad.digital_buttons=digital;pad.connected=connected!=0;pad.flags=r1;
     return true;
@@ -99,6 +100,14 @@ InputBuffer::InputBuffer(std::uint16_t active_players):active_players_(active_pl
 }
 void InputBuffer::set_active_players(std::uint16_t mask) {
     if(mask&~0x000fu)throw std::invalid_argument("netplay active-player mask must fit four players");
+    // Delayed inputs belong to the departing controller. A replacement
+    // can occupy the same slot before those ticks reach the simulation.
+    const auto removed=std::uint16_t(active_players_&~mask);
+    if(removed)for(auto& entry:ticks_) {
+        entry.present&=mask;
+        for(unsigned p=0;p<kPlayers;++p)
+            if(removed&(1u<<p))entry.pads[p]={};
+    }
     active_players_=mask;
 }
 InputBuffer::Entry* InputBuffer::find(std::uint64_t tick) {

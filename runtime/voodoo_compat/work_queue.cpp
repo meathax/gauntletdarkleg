@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 #include "work_queue.h"
 #include "../voodoo_setup_math.h"
+#include "../perf_hub.h"
 #include <algorithm>
 #include <array>
 #include <condition_variable>
@@ -188,9 +189,20 @@ private:
                 std::lock_guard notify(state_);
                 complete_.notify_one();
             }
-        } catch (...) { remember_error(); }
+        } catch (...) {
+            remember_error();
+            // Per-thread setup failed before this thread's first claim. Retire the jobs nobody has claimed, unrun,
+            // so run() cannot wait for ever when every participant fails the same way; run() rethrows the error.
+            uint32_t dropped = 0;
+            while (claim(generation, count, index)) ++dropped;
+            if (dropped && pending_.fetch_sub(dropped, std::memory_order_acq_rel) == dropped && id != 0) {
+                std::lock_guard notify(state_);
+                complete_.notify_one();
+            }
+        }
     }
     void worker(unsigned id) noexcept {
+        gdl::perf::name_thread("raster_workers");
         uint64_t seen = 0;
         for (;;) {
             // Flushes arrive in bursts (one per draw/state change): spin briefly for the next one

@@ -60,7 +60,7 @@ void fx_init() {
     if (opt.exact565 || (!opt.gpu_fx && !opt.decals && !fx_chimney() && weather_level <= 0)) return;
     try {
         const auto t0 = std::chrono::steady_clock::now();
-        // gpu_fx=0 runs only the chimney plumes (a few columns of ~60 puffs): a small pool instead of the full effects pool
+        // Chimney plumes alone only need a small pool. Weather can use the full pool independently.
         const unsigned pool = (opt.gpu_fx >= 2 || weather_level >= 2) ? 24576u : (opt.gpu_fx >= 1 || weather_level >= 1) ? 12288u : 2048u;
         fxr.gpu = std::make_unique<GpuFx>(device.get(), opt.msaa, pool, opt.gpu_fx > 0 || fx_chimney() || weather_level > 0, opt.decals > 0, opt.shader_cache_dir);
         fxr.decals.set_capacity(opt.decals >= 2 ? 192 : 64);
@@ -108,6 +108,7 @@ void fx_begin_frame(const GuestRam& ram, const SceneFrame& f, const ViewState& v
     fxr.spawned = 0;
     fxr.ran[ctx_index] = 0;
     fx_gather(ram, f, v);
+    fxr.last_weather = cur_weather.kind;
     if (fxr.debug && (fxr.frame % 12) == 0) {
         std::fprintf(stderr, "fx: t=%.2f groups %zu spawn %u decals %zu lights %u camera target %.1f %.1f %.1f\n", fxr.now, fxr.groups.size(), fxr.spawned, fxr.decals.size(), fxr.light_count,
                      f.camera.target[0], f.camera.target[1], f.camera.target[2]);
@@ -305,7 +306,7 @@ void fx_gather(const GuestRam& ram, const SceneFrame& f, const ViewState& v) {
     if (particles || want_decals) {
         const unsigned source_cap = high ? 80u : 44u;
         unsigned sources = 0;
-        auto effect = [&](uint64_t key, uint8_t cls, const float local_pos[3], float radius, const float tint_in[3], uint64_t replace_key) {
+        auto effect = [&](uint64_t key, uint8_t cls, const float local_pos[3], float radius, const float tint_in[3], uint64_t replace_key, int wizard_palette = -1, bool fitted = false) {
             const uint8_t base = cls & 15u;
             const bool acid = (cls & 16u) != 0;
             const bool big_cls = (cls & 32u) != 0;
@@ -327,6 +328,14 @@ void fx_gather(const GuestRam& ram, const SceneFrame& f, const ViewState& v) {
             auto rate = [&](uint64_t salt, float per_second) { return fxr.book.accumulate(key ^ salt, per_second * scale, dt, fxr.frame); };
             auto emit = [&](FxKind kind, uint32_t n, float spread_r, const float vel[3], float spread_v, const float* rgb, float heat, float size, float life, float opacity, uint32_t salt) {
                 if (!particles || !n || (!full && !(base == kFxSmokeSrc && (cls & 32u)))) return;   // gpu_fx=0: chimney plumes only
+                // The fitted core moves with the grip. Only shed tiny, short
+                // lived particles or a quick turn leaves duplicate light orbs.
+                if(fitted){
+                    const bool spark=kind==kFxEmber||kind==kFxMote;
+                    life=std::min(life,spark?.21f:.105f);
+                    size*=spark?.87f:.56f;
+                    opacity*=spark?.84f:.49f;
+                }
                 // a torch whose flat flame the GPU flame replaces keeps its emission when the frame's budget is spent;
                 // explosions also get a dedicated reserve so they always detonate at full spectacle in busy rooms
                 const bool stands_in = kind == kFxFlame && replace_key && base == kFxTorch && high;
@@ -396,7 +405,7 @@ void fx_gather(const GuestRam& ram, const SceneFrame& f, const ViewState& v) {
                 const bool is_green_acid = acid && big_cls;
                 const bool is_cold_blue = acid && !big_cls;
                 const bool big = big_cls || radius > 4.5f;
-                const float esu = std::clamp(radius * (big ? 0.52f : 0.42f), big ? 0.85f : 0.40f, big ? 2.85f : 1.75f);
+                const float esu = std::clamp(radius * (big ? 0.34f : 0.28f), big ? 0.58f : 0.30f, big ? 1.75f : 1.15f);
                 float blast_rgb[3] = {tint[0], tint[1], tint[2]};
                 float flash_rgb[3] = {1.0f, 0.82f, 0.42f};
                 if (is_green_acid) {
@@ -410,48 +419,48 @@ void fx_gather(const GuestRam& ram, const SceneFrame& f, const ViewState& v) {
                     blast_rgb[0] = 1.00f; blast_rgb[1] = std::clamp(tint[1], 0.38f, 0.62f); blast_rgb[2] = std::min(tint[2], 0.14f);
                 }
                 const float zero[3] = {0, 0, 0};
-                const float up[3] = {0, (big ? 1.85f : 1.25f) * esu, 0};
-                const float smoke_up[3] = {0, (big ? 2.20f : 1.55f) * esu, 0};
-                const float spark_up[3] = {0, (big ? 3.20f : 2.10f) * esu, 0};
+                const float up[3] = {0, (big ? 1.55f : 1.10f) * esu, 0};
+                const float smoke_up[3] = {0, (big ? 1.85f : 1.35f) * esu, 0};
+                const float spark_up[3] = {0, (big ? 2.80f : 1.90f) * esu, 0};
                 if (first) {
                     // 1. Detonation core flash starburst
-                    emit(kFxFlash, big ? 2u : 1u, 0.10f * esu, zero, 0.0f, flash_rgb, big ? 1.30f : 1.10f, (big ? 2.35f : 1.55f) * esu, big ? 0.22f : 0.17f, big ? 0.80f : 0.88f, 11u);
+                    emit(kFxFlash, big ? 2u : 1u, 0.08f * esu, zero, 0.0f, flash_rgb, big ? 1.25f : 1.08f, (big ? 1.95f : 1.35f) * esu, big ? 0.19f : 0.15f, big ? 0.72f : 0.80f, 11u);
                     // 2. Ground-hugging expanding shockwave ring(s) sweeping across the dungeon floor
                     const float floor_pos[3] = {world[0], f.gore.has_floor ? std::min(world[1], f.gore.floor_y + 0.35f) : (world[1] - 0.35f * esu), world[2]};
                     if (particles && full) {
                         const uint32_t sn = big ? 2u : 1u;
-                        fx_group(kFxShock, floor_pos, 0.05f, zero, 0.0f, flash_rgb, big ? 1.20f : 1.05f, (big ? 2.25f : 1.40f) * esu, big ? 0.45f : 0.34f, big ? 0.78f : 0.85f, 1u, seed ^ 12u);
+                        fx_group(kFxShock, floor_pos, 0.05f, zero, 0.0f, flash_rgb, big ? 1.15f : 1.02f, (big ? 1.90f : 1.25f) * esu, big ? 0.38f : 0.30f, big ? 0.68f : 0.76f, 1u, seed ^ 12u);
                         if (sn > 1u)
-                            fx_group(kFxShock, floor_pos, 0.08f, zero, 0.0f, blast_rgb, 1.00f, 3.00f * esu, 0.62f, 0.66f, 1u, seed ^ 13u);
+                            fx_group(kFxShock, floor_pos, 0.08f, zero, 0.0f, blast_rgb, 0.95f, 2.45f * esu, 0.52f, 0.54f, 1u, seed ^ 13u);
                         spent += sn;
                     }
                     // 3. Superheated fireball eruption
-                    emit(kFxFlame, big ? (high ? 34u : 18u) : (high ? 20u : 11u), (big ? 0.80f : 0.55f) * esu, up, (big ? 2.20f : 1.35f) * esu,
-                         blast_rgb, big ? 1.55f : 1.40f, (big ? 1.04f : 0.76f) * esu, big ? 0.74f : 0.55f, big ? 0.82f : 0.88f, 14u);
+                    emit(kFxFlame, big ? (high ? 22u : 12u) : (high ? 13u : 8u), (big ? 0.65f : 0.46f) * esu, up, (big ? 1.80f : 1.15f) * esu,
+                         blast_rgb, big ? 1.50f : 1.35f, (big ? 0.86f : 0.65f) * esu, big ? 0.58f : 0.44f, big ? 0.74f : 0.80f, 14u);
                     // 4. Pyroclastic fire-lit dark smoke column (glows hot inside, rolls into dark soot)
-                    emit(kFxSmoke, big ? (high ? 16u : 8u) : (high ? 9u : 5u), (big ? 0.85f : 0.50f) * esu, smoke_up, (big ? 1.35f : 0.80f) * esu,
-                         blast_rgb, big ? 1.05f : 0.85f, (big ? 1.05f : 0.72f) * esu, big ? 2.50f : 1.95f, big ? 0.42f : 0.34f, 15u);
+                    emit(kFxSmoke, big ? (high ? 10u : 5u) : (high ? 6u : 3u), (big ? 0.68f : 0.42f) * esu, smoke_up, (big ? 1.10f : 0.68f) * esu,
+                         blast_rgb, big ? 0.98f : 0.80f, (big ? 0.82f : 0.58f) * esu, big ? 1.70f : 1.35f, big ? 0.30f : 0.25f, 15u);
                     // 5. High-velocity radial shower of incandescent sparks & bouncing embers
-                    emit(kFxEmber, big ? (high ? 42u : 20u) : (high ? 24u : 12u), (big ? 0.62f : 0.45f) * esu, spark_up, (big ? 4.80f : 3.10f) * esu,
-                         blast_rgb, 1.20f, (big ? 0.078f : 0.060f) * esu, big ? 1.25f : 0.95f, big ? 0.85f : 0.92f, 16u);
+                    emit(kFxEmber, big ? (high ? 28u : 14u) : (high ? 16u : 9u), (big ? 0.52f : 0.38f) * esu, spark_up, (big ? 4.20f : 2.80f) * esu,
+                         blast_rgb, 1.18f, (big ? 0.072f : 0.056f) * esu, big ? 1.05f : 0.82f, big ? 0.82f : 0.88f, 16u);
                     if (is_green_acid && high) {
                         // Extra toxic mist wisps bursting out of green barrels
-                        emit(kFxWisp, 12u, 0.90f * esu, up, 1.75f * esu, blast_rgb, 1.0f, 0.66f * esu, 1.10f, 0.65f, 17u);
+                        emit(kFxWisp, 7u, 0.72f * esu, up, 1.45f * esu, blast_rgb, 0.95f, 0.54f * esu, 0.85f, 0.52f, 17u);
                     }
                 }
                 // Continuous aftermath while the explosion / acid pool remains active
                 if (is_green_acid) {
                     // Bubbling toxic green fumes & popping acid droplets over the shattered green barrel pool
-                    const float fume_up[3] = {0, 0.85f * esu, 0};
-                    emit(kFxSmoke, rate(0x55, high ? 9.0f : 4.5f), 0.90f * esu, fume_up, 0.45f * esu, blast_rgb, 0.35f, 0.70f * esu, 2.1f, 0.28f, 5u);
+                    const float fume_up[3] = {0, 0.72f * esu, 0};
+                    emit(kFxSmoke, rate(0x55, high ? 5.5f : 3.0f), 0.72f * esu, fume_up, 0.38f * esu, blast_rgb, 0.32f, 0.56f * esu, 1.45f, 0.20f, 5u);
                     if (high) {
-                        emit(kFxWisp, rate(0x44, 10.0f), 1.00f * esu, fume_up, 0.55f * esu, blast_rgb, 0.9f, 0.45f * esu, 0.82f, 0.55f, 4u);
-                        emit(kFxEmber, rate(0x66, 9.0f), 0.85f * esu, up, 1.20f * esu, blast_rgb, 0.95f, 0.052f * esu, 0.72f, 0.76f, 6u);
+                        emit(kFxWisp, rate(0x44, 6.0f), 0.80f * esu, fume_up, 0.45f * esu, blast_rgb, 0.85f, 0.38f * esu, 0.68f, 0.45f, 4u);
+                        emit(kFxEmber, rate(0x66, 6.0f), 0.72f * esu, up, 1.05f * esu, blast_rgb, 0.92f, 0.048f * esu, 0.62f, 0.72f, 6u);
                     }
                 } else {
-                    emit(kFxFlame, rate(0x44, big ? (high ? 24.0f : 13.0f) : (high ? 18.0f : 10.0f)), 0.52f * esu, up, 1.05f * esu, blast_rgb, big ? 1.20f : 1.25f, 0.72f * esu, 0.52f, big ? 0.76f : 0.82f, 4u);
-                    emit(kFxSmoke, rate(0x55, big ? (high ? 9.0f : 4.5f) : (high ? 6.0f : 3.5f)), 0.52f * esu, smoke_up, 0.62f * esu, blast_rgb, big ? 0.50f : 0.58f, 0.76f * esu, 2.1f, big ? 0.30f : 0.34f, 5u);
-                    if (high) emit(kFxEmber, rate(0x66, big ? 22.0f : 15.0f), 0.52f * esu, spark_up, 2.6f * esu, blast_rgb, 1.05f, 0.062f * esu, 1.00f, big ? 0.82f : 0.90f, 6u);
+                    emit(kFxFlame, rate(0x44, big ? (high ? 14.0f : 8.0f) : (high ? 11.0f : 6.0f)), 0.44f * esu, up, 0.90f * esu, blast_rgb, big ? 1.15f : 1.20f, 0.60f * esu, 0.42f, big ? 0.68f : 0.74f, 4u);
+                    emit(kFxSmoke, rate(0x55, big ? (high ? 5.5f : 3.0f) : (high ? 4.0f : 2.2f)), 0.44f * esu, smoke_up, 0.52f * esu, blast_rgb, big ? 0.46f : 0.52f, 0.60f * esu, 1.45f, big ? 0.22f : 0.24f, 5u);
+                    if (high) emit(kFxEmber, rate(0x66, big ? 14.0f : 10.0f), 0.44f * esu, spark_up, 2.2f * esu, blast_rgb, 1.02f, 0.056f * esu, 0.85f, big ? 0.78f : 0.85f, 6u);
                 }
                 if (first && want_decals) {
                     if (is_green_acid) {
@@ -542,6 +551,51 @@ void fx_gather(const GuestRam& ram, const SceneFrame& f, const ViewState& v) {
             case kFxHeldMagic: {
                 // Held magic orbs (Wizard/Jackal/Sumner CFGLOW), crystal wands/staves (Sorceress/Medusa/Jackal/Wizard), Ice head glows, Drider whip
                 const float msu = std::clamp(radius * 0.45f, 0.22f, 0.90f);
+                if (wizard_palette >= 0) {
+                    // A small luminous centre stays on CFGLOW. Short-lived
+                    // traces peel off in world space as the wrist moves.
+                    const float s = std::min(msu, .54f);
+                    const float t = fxr.now;
+                    const float phase = 2.13f * wizard_palette;
+                    const float zero[3] = {};
+                    float core[3];
+                    for (int k=0;k<3;++k) core[k] = .57f + .43f*tint[k];
+                    emit(kFxWisp, rate(0xA1, high ? 32.f : 19.f), .054f*s, zero, .15f*s,
+                         tint, 1.1f, .34f*s, .17f, .72f, 21u);
+                    // Split the orbit into two independently timed emitters.
+                    // Both pass through the normal quality and particle budgets.
+                    constexpr float speed[] = {5.7f, -8.4f, 4.2f, 3.3f};
+                    for (unsigned arm=0;arm<2;++arm) {
+                        const float a = t*speed[wizard_palette] + phase + arm*3.14159265f;
+                        const float x = std::cos(a), z = std::sin(a);
+                        const float wave = std::sin(2.f*a + 2.3f*arm);
+                        const float arc = (.31f + .054f*wave)*s;
+                        world[0] += arc*x;
+                        world[1] += arc*.56f*wave;
+                        world[2] += arc*z;
+                        const float drift[3] = {-z*.62f*s, (.43f+.21f*wave)*s, x*.62f*s};
+                        const float rise[3] = {x*.26f*s, (1.47f+.36f*wave)*s, z*.26f*s};
+                        const auto count = rate(0xB0+arm, high ? 28.f : 14.f);
+                        switch (wizard_palette) {
+                        case 0: // gold sparks tracing two inclined rings
+                            emit(kFxEmber,count,.019f*s,drift,.12f*s,core,1.1f,.037f*s,.32f,.96f,23u+arm);
+                            break;
+                        case 1: // short electrical discharges
+                            emit(kFxTeleportArc,count,.064f*s,drift,.61f*s,core,1.06f,.145f*s,.16f,.79f,23u+arm);
+                            break;
+                        case 2: // a licking flame and an ascending ember stream
+                            emit(arm ? kFxEmber : kFxFlame,count,.095f*s,rise,.42f*s,
+                                 arm ? core : tint,1.1f,(arm ? .039f : .29f)*s,arm ? .46f : .26f,.85f,23u+arm);
+                            break;
+                        case 3: // drifting green veils threaded with luminous seeds
+                            emit(arm ? kFxMote : kFxGhostWisp,count,.054f*s,arm ? rise : drift,.23f*s,
+                                 arm ? core : tint,1.f,(arm ? .075f : .215f)*s,.44f,.74f,23u+arm);
+                            break;
+                        }
+                        to_world(local_pos, world);
+                    }
+                    break;
+                }
                 const float up[3] = {0, 0.42f * msu, 0};
                 const float ve[3] = {0, 0.85f * msu, 0};
                 const float icy[3] = {0.42f, 0.88f, 1.00f};
@@ -559,7 +613,7 @@ void fx_gather(const GuestRam& ram, const SceneFrame& f, const ViewState& v) {
             default: break;
             }
         };
-        HeroHeldItem held_items[8];
+        HeroHeldItem held_items[12];
         const size_t held_count = collect_hero_held_items(ram, held_items);
         for (auto index : f.draw_order) {
             if (sources >= source_cap) break;
@@ -572,19 +626,20 @@ void fx_gather(const GuestRam& ram, const SceneFrame& f, const ViewState& v) {
             bool hero_held_handled = false;
             for (size_t hi = 0; hi < held_count; ++hi) {
                 if (held_items[hi].node != o.node) continue;
-                float tip_local[3], local[3], span = 0.8f;
-                if (!hero_held_local_tip(*mesh, held_items[hi], tip_local, span)) break;
-                mat_xform(o.model_view, tip_local, local);
+                if(heroes[held_items[hi].player_idx].ready&&(!opt.particles||spfx.reduced_motion)){
+                    hero_held_handled=true;
+                    break;
+                }
+                float local[3], span = 0.8f, hrgb[3];
+                if(!hero_held_source(ram,o,*mesh,held_items[hi],v,local,span,hrgb))break;
                 if (local[2] >= 1.5f && local[2] <= 140.0f) {
                     const float sx = local[0] / local[2] * v.xscale + v.xcenter;
                     if (sx >= -120.0f && sx <= 640.0f + 2.0f * wide_dx) {
-                        float hrgb[3];
-                        hero_held_color(ram, o, gm, held_items[hi], hrgb);
                         const uint8_t hcls = held_items[hi].kind == kHeldBombFuse ? kFxFuse : kFxHeldMagic;
                         const uint64_t key = (static_cast<uint64_t>(o.node) << 24) ^ (static_cast<uint64_t>(o.generation) << 8) ^ 0x7Eu ^ (static_cast<uint64_t>(hcls) << 56);
                         const float world_scale = std::sqrt(o.model_view[0] * o.model_view[0] + o.model_view[1] * o.model_view[1] + o.model_view[2] * o.model_view[2]);
                         const float r = std::clamp(span * (world_scale > 1e-4f ? world_scale : 1.0f), 0.55f, 1.85f);
-                        effect(key, hcls, local, r, hrgb, 0);
+                        effect(key, hcls, local, r, hrgb, 0, held_items[hi].wizard_palette,heroes[held_items[hi].player_idx].ready);
                         hero_held_handled = true;
                     }
                 }
@@ -607,7 +662,8 @@ void fx_gather(const GuestRam& ram, const SceneFrame& f, const ViewState& v) {
                 uint32_t tid = batch.tex;
                 if (o.tex_override && tid != kNoTexture && (o.tex_sel < -1 ||
                     (o.tex_sel >= 0 && (tid & 0xffff) == static_cast<unsigned>(o.tex_sel)))) tid = o.tex_override;
-                if (tid != kNoTexture && std::string_view(audit_tex_name(ram, tid)).starts_with("GEN_DEST_FX")) {
+                const auto traits = tex_traits(ram, tid);
+                if (traits.flags & TexNameTraits::kSpawnerExplosion) {
                     // Suppress the big flat explosion billboard on enemy spawner destruction
                     fxr.replaced.insert((static_cast<uint64_t>(o.node) << 8) | b);
                     continue;
@@ -629,7 +685,7 @@ void fx_gather(const GuestRam& ram, const SceneFrame& f, const ViewState& v) {
                         continue;
                     }
                 }
-                uint8_t cls = fx_kind_of(ram, tid);
+                uint8_t cls = traits.fx_kind;
                 // Object-level disambiguation on /weapons where multiple objects share one texture:
                 // - 0x51 EXPLOSIONCF (red exploding barrel BAREXP & kamikaze AI 0x12) uses FBALL_EXP -> promote to big explosion
                 // - 0x58 FW_SHLD_ACTIVEX, 0x9E MS_FIRENS_SHIEL, 0x00 AAAFIRE use POT_FIRE_EFX -> player fire shields, NOT explosions
@@ -654,18 +710,22 @@ void fx_gather(const GuestRam& ram, const SceneFrame& f, const ViewState& v) {
                 const uint64_t key = (static_cast<uint64_t>(o.node) << 24) ^ (static_cast<uint64_t>(o.generation) << 8) ^ (b + 1) ^ (static_cast<uint64_t>(cls) << 56);
                 // size of the effect: a flat flame / fire patch is a quad whose extent is not the object's bounding radius (a burning floor
                 // patch of ~10 units had o.radius ~0.4: its GPU flame was a spark and the replaced patch looked gone)
-                float extent = 0.0f;
-                for (const MeshTri& tri : mesh->tris) {
-                    if (tri.tex != batch.tex) continue;
-                    for (uint32_t vi : {tri.i0, tri.i1, tri.i2}) {
-                        if (static_cast<size_t>(vi) * 3 + 2 >= mesh->pos.size()) continue;
-                        const float* q = &mesh->pos[static_cast<size_t>(vi) * 3];
-                        extent = std::max(extent, std::sqrt((q[0] - batch.center[0]) * (q[0] - batch.center[0]) + (q[1] - batch.center[1]) * (q[1] - batch.center[1]) +
-                                                            (q[2] - batch.center[2]) * (q[2] - batch.center[2])));
+                // The source mesh and batch center live as long as the cached GPU mesh.
+                if (batch.effect_extent < 0.0f) {
+                    float extent = 0.0f;
+                    for (const MeshTri& tri : mesh->tris) {
+                        if (tri.tex != batch.tex) continue;
+                        for (uint32_t vi : {tri.i0, tri.i1, tri.i2}) {
+                            if (static_cast<size_t>(vi) * 3 + 2 >= mesh->pos.size()) continue;
+                            const float* q = &mesh->pos[static_cast<size_t>(vi) * 3];
+                            extent = std::max(extent, std::sqrt((q[0] - batch.center[0]) * (q[0] - batch.center[0]) + (q[1] - batch.center[1]) * (q[1] - batch.center[1]) +
+                                                                (q[2] - batch.center[2]) * (q[2] - batch.center[2])));
+                        }
                     }
+                    batch.effect_extent = extent;
                 }
                 const float world_scale = std::sqrt(o.model_view[0] * o.model_view[0] + o.model_view[1] * o.model_view[1] + o.model_view[2] * o.model_view[2]);
-                const float effect_radius = std::max(o.radius, extent * (world_scale > 1e-4f ? world_scale : 1.0f));
+                const float effect_radius = std::max(o.radius, batch.effect_extent * (world_scale > 1e-4f ? world_scale : 1.0f));
                 effect(key, cls, local, effect_radius, t.valid ? t.emitter_rgb : nullptr, (static_cast<uint64_t>(o.node) << 8) | b);
                 if (sources >= source_cap) break;
             }
@@ -773,8 +833,8 @@ void fx_gather(const GuestRam& ram, const SceneFrame& f, const ViewState& v) {
     // ---- explosive deep red blood mist on bloody enemy & boss deaths (uses the billowing GPU smoke system):
     // premultiplied alpha volumetric aerosol bursts radially + along the killing blow and hangs low over the severed body parts.
     if (full && particles && opt.gore_level != 0 && f.state.game_state == 0x400fu && !f.gore.bursts.empty()) {
-        const unsigned blood_cap = budget + blast_reserve + static_cast<unsigned>((high ? 320u : 160u) * scale);
-        const float gl = opt.gore_level >= 4 ? 1.25f : opt.gore_level == 3 ? 1.0f : opt.gore_level == 2 ? 0.75f : 0.55f;
+        const unsigned blood_cap = budget + blast_reserve + static_cast<unsigned>((high ? 160u : 80u) * scale);
+        const float gl = opt.gore_level >= 4 ? 1.15f : opt.gore_level == 3 ? 0.95f : opt.gore_level == 2 ? 0.72f : 0.52f;
         auto b_emit = [&](uint32_t seed, const float pos[3], float rad, const float vel[3], float spread_v,
                           const float rgb[3], float heat, float size, float life, float opacity, uint32_t n) {
             if (!n || spent >= blood_cap) return;
@@ -790,7 +850,7 @@ void fx_gather(const GuestRam& ram, const SceneFrame& f, const ViewState& v) {
                 b.material != GoreMaterial::kWood && b.material != GoreMaterial::kIce &&
                 b.material != GoreMaterial::kCharred) continue;
             const float age = f.state.game_time - b.born;
-            if (age < -0.05f || age > 0.35f) continue;
+            if (age < 0.0f || age > 0.35f) continue;
             uint32_t bt = 0;
             std::memcpy(&bt, &b.born, 4);
             const uint32_t h_pos = fx_hash(static_cast<uint32_t>(std::lround(b.origin[0] * 16.0f)),
@@ -799,8 +859,8 @@ void fx_gather(const GuestRam& ram, const SceneFrame& f, const ViewState& v) {
             const uint64_t key = 0xB100D00000000000ull ^ (static_cast<uint64_t>(bt) << 24) ^ h_pos;
             if (!fxr.book.first_sight(key, fxr.frame)) continue;
 
-            const float r = std::clamp(b.radius * 0.52f, 0.55f, 2.25f);
-            const float count_scale = gl * std::clamp(r, 0.75f, 1.45f) * scale;
+            const float r = std::clamp(b.radius * 0.38f, 0.42f, 1.45f);
+            const float count_scale = gl * std::clamp(r, 0.70f, 1.30f) * scale;
             const bool aimed = (b.dir[0] * b.dir[0] + b.dir[2] * b.dir[2]) > 0.01f;
             const float dx = aimed ? b.dir[0] : 0.0f, dz = aimed ? b.dir[2] : 0.0f;
             // Use the enemy's own blood/fluid or elemental death mist colour (blood, ichor, acid, ectoplasm, sap, ice frost, fire cinder, lightning ozone)
@@ -809,35 +869,34 @@ void fx_gather(const GuestRam& ram, const SceneFrame& f, const ViewState& v) {
                 std::clamp(b.colour[1], 0.005f, 0.96f),
                 std::clamp(b.colour[2], 0.005f, 0.96f),
             };
-            const uint32_t seed = fx_hash(h_pos, bt, fxr.frame);
+            const uint32_t seed = fx_hash(h_pos, bt, static_cast<uint32_t>(b.material));
 
             // 1. Explosive directional core blood-mist burst surging out along the killing blow
-            const float core_vel[3] = {dx * 5.2f * r, 1.55f * r, dz * 5.2f * r};
-            const uint32_t core_n = static_cast<uint32_t>(std::clamp(std::lround((high ? 14.0f : 8.0f) * count_scale), 5l, 22l));
-            b_emit(seed ^ 0x11u, b.origin, 0.52f * r, core_vel, aimed ? 2.6f * r : 4.2f * r, rgb, 0.0f, 0.54f * r, 1.65f, 0.41f, core_n);
+            const float core_vel[3] = {dx * 4.6f * r, 1.35f * r * b.plume.lift, dz * 4.6f * r};
+            const uint32_t core_n = static_cast<uint32_t>(std::clamp(std::lround((high ? 8.0f : 5.0f) * count_scale), 3l, 12l));
+            b_emit(seed ^ 0x11u, b.origin, 0.42f * r, core_vel, aimed ? 2.1f * r : 3.2f * r, rgb, 0.0f, 0.40f * r * b.plume.spread, 1.05f * b.plume.duration, 0.26f * b.plume.density, core_n);
 
             // 2. High-pressure directional arterial blowout plume chasing the flying blood & gibs
             if (aimed) {
-                const float exit_pos[3] = {b.origin[0] + dx * 0.28f * r, b.origin[1] + 0.06f * r, b.origin[2] + dz * 0.28f * r};
-                const float exit_vel[3] = {dx * 10.5f * r, 1.85f * r, dz * 10.5f * r};
-                const uint32_t exit_n = static_cast<uint32_t>(std::clamp(std::lround((high ? 9.0f : 5.0f) * count_scale), 4l, 15l));
-                b_emit(seed ^ 0x22u, exit_pos, 0.36f * r, exit_vel, 2.0f * r, rgb, 0.0f, 0.43f * r, 1.85f, 0.39f, exit_n);
+                const float exit_pos[3] = {b.origin[0] + dx * 0.24f * r, b.origin[1] + 0.05f * r, b.origin[2] + dz * 0.24f * r};
+                const float exit_vel[3] = {dx * 8.8f * r, 1.55f * r * b.plume.lift, dz * 8.8f * r};
+                const uint32_t exit_n = static_cast<uint32_t>(std::clamp(std::lround((high ? 5.0f : 3.0f) * count_scale), 2l, 8l));
+                b_emit(seed ^ 0x22u, exit_pos, 0.30f * r, exit_vel, 1.6f * r, rgb, 0.0f, 0.32f * r * b.plume.spread, 1.15f * b.plume.duration, 0.24f * b.plume.density, exit_n);
             }
 
             // 3. Lingering blood mist wake drifting along the flying limbs & blood pool
-            const float low_pos[3] = {b.origin[0] + dx * 0.45f * r, b.origin[1] - 0.16f * r, b.origin[2] + dz * 0.45f * r};
-            const float low_vel[3] = {dx * 3.8f * r, 0.45f * r, dz * 3.8f * r};
-            const uint32_t low_n = static_cast<uint32_t>(std::clamp(std::lround((high ? 6.0f : 4.0f) * count_scale), 3l, 11l));
-            b_emit(seed ^ 0x33u, low_pos, 0.66f * r, low_vel, aimed ? 1.45f * r : 1.8f * r, rgb, 1.0f, 0.70f * r, 2.65f, 0.29f, low_n);
+            const float low_pos[3] = {b.origin[0] + dx * 0.38f * r, b.origin[1] - 0.14f * r, b.origin[2] + dz * 0.38f * r};
+            const float low_vel[3] = {dx * 3.2f * r, 0.38f * r * b.plume.lift, dz * 3.2f * r};
+            const uint32_t low_n = static_cast<uint32_t>(std::clamp(std::lround((high ? 4.0f : 2.0f) * count_scale), 2l, 6l));
+            b_emit(seed ^ 0x33u, low_pos, 0.52f * r, low_vel, aimed ? 1.20f * r : 1.45f * r, rgb, 1.0f, 0.48f * r * b.plume.spread, 1.55f * b.plume.duration, 0.18f * b.plume.density, low_n);
         }
     }
 
-    // ---- Kamikaze barrel-carrier (AI 0x12) over-the-top detonation:
-    // blinding multi-core flash, triple expanding floor shockwaves, huge superheated fireball eruption,
-    // towering pyroclastic fire-lit smoke column, massive radial ember fountain, deep scorch/crack crater,
-    // and (when gore is on) a thick 360-degree crimson mist aerosol cloud hanging over the blast site!
+    // ---- Kamikaze barrel-carrier (AI 0x12) detonation:
+    // detonation flash, expanding floor shockwaves, fireball eruption, pyroclastic smoke column,
+    // radial ember fountain, scorch/crack crater, and (when gore is on) a crimson mist aerosol cloud.
     if (((full && particles) || want_decals) && f.state.game_state == 0x400fu && !f.gore.bursts.empty()) {
-        const unsigned kami_cap = budget + blast_reserve + static_cast<unsigned>((high ? 420u : 220u) * scale);
+        const unsigned kami_cap = budget + blast_reserve + static_cast<unsigned>((high ? 220u : 120u) * scale);
         auto k_emit = [&](FxKind kind, const float pos[3], float rad, const float vel[3], float spread_v,
                           const float rgb[3], float heat, float size, float life, float opacity, uint32_t n, uint32_t seed) {
             if (!full || !particles || !n || spent >= kami_cap) return;
@@ -859,36 +918,35 @@ void fx_gather(const GuestRam& ram, const SceneFrame& f, const ViewState& v) {
             if (!fxr.book.first_sight(key, fxr.frame)) continue;
 
             const uint32_t seed = fx_hash(h_pos, bt, fxr.frame);
-            const float ksu = std::clamp(b.radius * 0.92f, 2.25f, 3.40f);
+            const float ksu = std::clamp(b.radius * 0.56f, 1.35f, 2.05f);
             const float zero[3] = {0.0f, 0.0f, 0.0f};
             const float core_flash[3] = {1.00f, 0.92f, 0.58f};
             const float fire_rgb[3] = {1.00f, 0.46f, 0.08f};
             const float deep_fire[3] = {1.00f, 0.24f, 0.04f};
             const float floor_pos[3] = {b.origin[0], f.gore.has_floor ? std::min(b.origin[1], f.gore.floor_y + 0.35f) : (b.origin[1] - 0.55f), b.origin[2]};
 
-            // 1. Blinding multi-core detonation flash starburst
-            k_emit(kFxFlash, b.origin, 0.16f * ksu, zero, 0.0f, core_flash, 1.55f, 3.25f * ksu, 0.28f, 0.92f, 3u, seed ^ 0x101u);
+            // 1. Detonation flash starburst
+            k_emit(kFxFlash, b.origin, 0.12f * ksu, zero, 0.0f, core_flash, 1.45f, 2.45f * ksu, 0.22f, 0.82f, 2u, seed ^ 0x101u);
 
-            // 2. Triple concentric ground-hugging shockwave rings sweeping across the arena
-            k_emit(kFxShock, floor_pos, 0.05f, zero, 0.0f, core_flash, 1.35f, 2.40f * ksu, 0.38f, 0.88f, 1u, seed ^ 0x102u);
-            k_emit(kFxShock, floor_pos, 0.08f, zero, 0.0f, fire_rgb,   1.15f, 3.55f * ksu, 0.58f, 0.78f, 1u, seed ^ 0x103u);
-            k_emit(kFxShock, floor_pos, 0.10f, zero, 0.0f, deep_fire,  0.95f, 4.65f * ksu, 0.80f, 0.62f, 1u, seed ^ 0x104u);
+            // 2. Concentric ground-hugging shockwave rings
+            k_emit(kFxShock, floor_pos, 0.05f, zero, 0.0f, core_flash, 1.25f, 2.00f * ksu, 0.32f, 0.76f, 1u, seed ^ 0x102u);
+            k_emit(kFxShock, floor_pos, 0.08f, zero, 0.0f, fire_rgb,   1.05f, 2.95f * ksu, 0.48f, 0.62f, 1u, seed ^ 0x103u);
 
-            // 3. Massive superheated fireball eruption (inner white-gold core + outer churning orange-red blast)
-            const float fire_up[3] = {0.0f, 2.45f * ksu, 0.0f};
-            k_emit(kFxFlame, b.origin, 0.95f * ksu, fire_up, 2.95f * ksu, fire_rgb, 1.75f, 1.25f * ksu, 0.92f, 0.90f, high ? 48u : 26u, seed ^ 0x105u);
-            const float ring_up[3] = {0.0f, 1.35f * ksu, 0.0f};
-            k_emit(kFxFlame, floor_pos, 1.25f * ksu, ring_up, 3.40f * ksu, deep_fire, 1.50f, 1.05f * ksu, 0.72f, 0.82f, high ? 20u : 10u, seed ^ 0x106u);
+            // 3. Superheated fireball eruption (inner core + outer orange-red blast)
+            const float fire_up[3] = {0.0f, 2.05f * ksu, 0.0f};
+            k_emit(kFxFlame, b.origin, 0.78f * ksu, fire_up, 2.35f * ksu, fire_rgb, 1.65f, 1.00f * ksu, 0.68f, 0.80f, high ? 28u : 16u, seed ^ 0x105u);
+            const float ring_up[3] = {0.0f, 1.15f * ksu, 0.0f};
+            k_emit(kFxFlame, floor_pos, 1.00f * ksu, ring_up, 2.75f * ksu, deep_fire, 1.42f, 0.85f * ksu, 0.54f, 0.72f, high ? 12u : 6u, seed ^ 0x106u);
 
-            // 4. Towering pyroclastic fire-lit dark smoke mushroom cloud
-            const float smoke_up[3] = {0.0f, 2.75f * ksu, 0.0f};
-            k_emit(kFxSmoke, b.origin, 1.10f * ksu, smoke_up, 1.85f * ksu, fire_rgb, 1.25f, 1.35f * ksu, 3.25f, 0.50f, high ? 26u : 14u, seed ^ 0x107u);
+            // 4. Pyroclastic fire-lit dark smoke column
+            const float smoke_up[3] = {0.0f, 2.25f * ksu, 0.0f};
+            k_emit(kFxSmoke, b.origin, 0.85f * ksu, smoke_up, 1.45f * ksu, fire_rgb, 1.12f, 1.00f * ksu, 2.10f, 0.34f, high ? 14u : 8u, seed ^ 0x107u);
 
-            // 5. Over-the-top radial fountain of incandescent sparks & bouncing embers
-            const float spark_up[3] = {0.0f, 4.10f * ksu, 0.0f};
-            k_emit(kFxEmber, b.origin, 0.75f * ksu, spark_up, 6.40f * ksu, core_flash, 1.35f, 0.088f * ksu, 1.65f, 0.95f, high ? 64u : 32u, seed ^ 0x108u);
+            // 5. Radial fountain of incandescent sparks & bouncing embers
+            const float spark_up[3] = {0.0f, 3.40f * ksu, 0.0f};
+            k_emit(kFxEmber, b.origin, 0.62f * ksu, spark_up, 5.20f * ksu, core_flash, 1.28f, 0.075f * ksu, 1.25f, 0.88f, high ? 38u : 20u, seed ^ 0x108u);
 
-            // 6. Thick 360-degree crimson mist aerosol & lingering low mist haze over the crater
+            // 6. 360-degree crimson mist aerosol & lingering low mist haze over the crater
             if (opt.gore_level != 0 &&
                 (b.material == GoreMaterial::kFlesh || b.material == GoreMaterial::kIchor ||
                  b.material == GoreMaterial::kAcid || b.material == GoreMaterial::kEctoplasm)) {
@@ -897,23 +955,23 @@ void fx_gather(const GuestRam& ram, const SceneFrame& f, const ViewState& v) {
                     b.material == GoreMaterial::kIchor ? 0.42f : b.material == GoreMaterial::kAcid ? 0.64f : b.material == GoreMaterial::kEctoplasm ? 0.56f : 0.03f,
                     b.material == GoreMaterial::kEctoplasm ? 0.72f : 0.025f,
                 };
-                const float mist_up[3] = {0.0f, 1.75f * ksu, 0.0f};
-                k_emit(kFxBloodMist, b.origin, 0.95f * ksu, mist_up, 5.20f * ksu, mist_rgb, 0.0f, 0.88f * ksu, 2.25f, 0.48f, high ? 24u : 12u, seed ^ 0x109u);
-                const float low_mist[3] = {0.0f, 0.45f * ksu, 0.0f};
-                k_emit(kFxBloodMist, floor_pos, 1.35f * ksu, low_mist, 2.40f * ksu, mist_rgb, 1.0f, 1.15f * ksu, 3.60f, 0.36f, high ? 14u : 8u, seed ^ 0x10Au);
+                const float mist_up[3] = {0.0f, 1.40f * ksu, 0.0f};
+                k_emit(kFxBloodMist, b.origin, 0.72f * ksu, mist_up, 4.00f * ksu, mist_rgb, 0.0f, 0.62f * ksu, 1.35f, 0.30f, high ? 12u : 6u, seed ^ 0x109u);
+                const float low_mist[3] = {0.0f, 0.38f * ksu, 0.0f};
+                k_emit(kFxBloodMist, floor_pos, 0.98f * ksu, low_mist, 1.85f * ksu, mist_rgb, 1.0f, 0.78f * ksu, 2.05f, 0.22f, high ? 8u : 4u, seed ^ 0x10Au);
             }
 
-            // 7. Massive scorch crater + shattered floor cracks + gore splatter ring
+            // 7. Scorch crater + shattered floor cracks + gore splatter ring
             if (want_decals) {
-                DecalDesc sc = fx_decal(DecalKind::kScorch, b.origin, std::clamp(ksu * 1.45f, 2.6f, 4.6f), fxr.now, seed);
+                DecalDesc sc = fx_decal(DecalKind::kScorch, b.origin, std::clamp(ksu * 1.65f, 2.2f, 3.6f), fxr.now, seed);
                 sc.below = 5.5f;
-                sc.glow = 1.35f;
+                sc.glow = 1.25f;
                 fxr.decals.add(sc, fxr.now);
-                DecalDesc cr = fx_decal(DecalKind::kCrack, b.origin, std::clamp(ksu * 1.15f, 2.0f, 3.8f), fxr.now, seed ^ 0xA5u);
+                DecalDesc cr = fx_decal(DecalKind::kCrack, b.origin, std::clamp(ksu * 1.30f, 1.8f, 3.0f), fxr.now, seed ^ 0xA5u);
                 cr.below = 5.5f;
                 fxr.decals.add(cr, fxr.now);
                 if (opt.gore_level != 0 && b.material == GoreMaterial::kFlesh) {
-                    DecalDesc bl = fx_decal(DecalKind::kBlood, b.origin, std::clamp(ksu * 1.30f, 2.2f, 4.0f), fxr.now, seed ^ 0x5Au);
+                    DecalDesc bl = fx_decal(DecalKind::kBlood, b.origin, std::clamp(ksu * 1.45f, 2.0f, 3.2f), fxr.now, seed ^ 0x5Au);
                     bl.below = 5.5f;
                     fxr.decals.add(bl, fxr.now);
                 }
@@ -1341,7 +1399,7 @@ void fx_gather(const GuestRam& ram, const SceneFrame& f, const ViewState& v) {
     }
 
     // ---- living air & dynamic realm weather (scene_weather.h)
-    if ((full || weather_level > 0) && particles && (f.state.game_state == 0x400fu || f.state.game_state == 0x400bu)) {
+    if ((full || weather_level > 0) && fxr.gpu->has_particles() && (f.state.game_state == 0x400fu || f.state.game_state == 0x400bu)) {
         static const float air_scale = [] {
             const char* e = std::getenv("GDL_SCENE_LIVING_AIR");
             return (e && *e) ? std::clamp(static_cast<float>(std::atof(e)), 0.0f, 3.0f) : 1.0f;
@@ -1360,114 +1418,86 @@ void fx_gather(const GuestRam& ram, const SceneFrame& f, const ViewState& v) {
         const float gust = scene_wind_gust(f.state.game_time, focus[0], focus[2]);
         const float wx = w.dir[0] * w.speed * (0.55f + 0.95f * gust);
         const float wz = w.dir[1] * w.speed * (0.55f + 0.95f * gust);
-        if (weather_level > 0 && cur_weather.kind != weather::kDry && cur_weather.intensity > 0.05f) {
-            // Dynamic Realm Weather precipitation curtains (rainstorms, blizzards, sand sheets, ember/ash squalls).
-            // On reset/first frame, pre-seed a steady-state mid-air curtain so weather is immediately visible on entry.
-            const float wi = cur_weather.intensity;
-            const float dt_eff = fxr.dt > 0.0f ? fxr.dt : (fxr.reset_pool ? 0.35f : 0.0f);
-            if (dt_eff > 0.0f) {
-                auto wx_emit = [&](uint64_t salt, FxKind kind, float per_sec, float cx, float cy, float cz, float rad,
-                                   const float vel[3], float spread, const float rgb[3], float heat, float size, float life, float opacity) {
-                    const uint32_t n = fxr.reset_pool
-                        ? std::clamp(static_cast<uint32_t>(per_sec * 0.45f), 24u, 220u)
-                        : std::min(fxr.book.accumulate(0x5745415400000000ull ^ salt, per_sec, dt_eff, fxr.frame), 96u);
-                    if (!n) return;
-                    const float pos[3] = {cx, cy, cz};
-                    fx_group(kind, pos, rad, vel, spread, rgb, heat, size, life, opacity, n, fx_hash(fxr.frame, static_cast<uint32_t>(salt), 0x77A1u));
-                    if (fxr.reset_pool && !fxr.groups.empty()) fxr.groups.back().extra[1] = 1.0f;
-                };
-                if (cur_weather.kind == weather::kRain) {
-                    const float rv[3] = {wx * 1.25f + 0.85f, -15.5f, wz * 1.25f + 0.45f};
-                    const float rc[3] = {0.64f, 0.75f, 0.90f};
-                    const float cy_base = fxr.reset_pool ? (floor_y + 10.0f) : (floor_y + 21.0f);
-                    // Mid/far atmospheric rain sheet: denser, compact teardrops
-                    wx_emit(1, kFxRain, 560.0f * wi, focus[0] - wx * 0.65f, cy_base, focus[2] - wz * 0.65f, 34.0f,
-                            rv, 0.95f, rc, 1.0f, 0.056f, 1.65f, 0.40f * wi);
-                    // Near hero-zone fine crisp drops catching torchlight & moonlight
-                    wx_emit(2, kFxRain, (weather_level >= 2 ? 320.0f : 150.0f) * wi, focus[0] - wx * 0.35f, floor_y + (fxr.reset_pool ? 7.5f : 14.0f), focus[2] - wz * 0.35f, 22.0f,
-                            rv, 0.75f, rc, 1.0f, 0.044f, 1.35f, 0.36f * wi);
-                    // Ground-impact raindrop micro-splashes & delicate spray flecks on wet stone
-                    const float spv[3] = {wx * 0.18f, 1.35f, wz * 0.18f};
-                    const float spc[3] = {0.72f, 0.82f, 0.95f};
-                    wx_emit(8, kFxMote, (weather_level >= 2 ? 125.0f : 60.0f) * wi, focus[0], floor_y + 0.20f, focus[2], 24.0f,
-                            spv, 0.85f, spc, 0.0f, 0.050f, 0.22f, 0.42f * wi);
-                    if (weather_level >= 2) {
-                        // Subtle ground-skimming storm rain mist drifting across wet flagstones
-                        const float mv[3] = {wx * 1.15f + 0.6f, 0.08f, wz * 1.15f + 0.3f};
-                        const float mc[3] = {0.42f, 0.48f, 0.58f};
-                        wx_emit(9, kFxSmoke, 14.0f * wi, focus[0] - wx * 0.8f, floor_y + 1.1f, focus[2] - wz * 0.8f, 28.0f,
-                                mv, 0.7f, mc, 0.0f, 2.2f, 2.8f, 0.065f * wi);
-                    }
-                } else if (cur_weather.kind == weather::kBlizzard) {
-                    const float sv[3] = {wx * 1.9f + 1.8f, -2.2f, wz * 1.9f + 0.7f};
-                    const float sc[3] = {0.86f, 0.93f, 1.00f};
-                    // Swirling foreground snowflakes
-                    wx_emit(3, kFxRain, 240.0f * wi, focus[0] - wx * 1.1f, floor_y + (fxr.reset_pool ? 9.0f : 17.0f), focus[2] - wz * 1.1f, 34.0f,
-                            sv, 1.5f, sc, 0.0f, 0.095f, 3.8f, 0.56f * wi);
-                    // Fine wind-driven alpine spindrift
-                    const float sd[3] = {wx * 2.5f + 2.6f, -1.6f, wz * 2.5f + 1.1f};
-                    wx_emit(10, kFxRain, (weather_level >= 2 ? 200.0f : 100.0f) * wi, focus[0] - wx * 1.3f, floor_y + 7.0f, focus[2] - wz * 1.3f, 30.0f,
-                            sd, 1.3f, sc, 0.0f, 0.055f, 2.9f, 0.42f * wi);
-                } else if (cur_weather.kind == weather::kEmbers) {
-                    const float ev[3] = {wx * 1.1f, 2.5f, wz * 1.1f};
-                    const float ec[3] = {1.00f, 0.44f, 0.10f};
-                    const float ec2[3] = {1.00f, 0.24f, 0.05f};
-                    const float av[3] = {wx * 1.25f, -0.75f, wz * 1.25f};
-                    const float ac[3] = {0.13f, 0.10f, 0.09f};
-                    wx_emit(4, kFxEmber, 125.0f * wi, focus[0], floor_y + 5.0f, focus[2], 30.0f, ev, 1.8f, ec, 1.0f, 0.085f, 2.9f, 0.88f);
-                    if (weather_level >= 2)
-                        wx_emit(11, kFxEmber, 75.0f * wi, focus[0], floor_y + 2.5f, focus[2], 24.0f, ev, 2.1f, ec2, 1.0f, 0.062f, 2.4f, 0.82f);
-                    wx_emit(5, kFxAsh, 135.0f * wi, focus[0], floor_y + 12.0f, focus[2], 36.0f, av, 1.1f, ac, 0.85f, 0.19f, 4.4f, 0.74f);
-                } else if (cur_weather.kind == weather::kSandstorm) {
-                    const float dv[3] = {wx * 2.6f + 3.2f, -0.35f, wz * 2.6f + 0.85f};
-                    const float dc[3] = {0.84f, 0.66f, 0.42f};
-                    wx_emit(6, kFxSmoke, 32.0f * wi, focus[0] - wx * 1.5f, floor_y + 1.8f, focus[2] - wz * 1.5f, 34.0f,
-                            dv, 1.3f, dc, 0.0f, 2.4f, 3.2f, 0.11f * wi);
-                    wx_emit(7, kFxRain, 210.0f * wi, focus[0] - wx * 1.2f, floor_y + 5.0f, focus[2] - wz * 1.2f, 34.0f,
-                            dv, 1.5f, dc, 0.35f, 0.052f, 2.2f, 0.24f * wi);
-                }
+        if (cur_weather.kind != weather::kDry && cur_weather.intensity > 0.05f) {
+            const bool prime = fxr.reset_pool || fxr.last_weather != cur_weather.kind;
+            const bool detailed = weather_level >= 2;
+            const float sweep = w.speed * (0.62f + 1.15f * cur_weather.gust);
+            const float density = cur_weather.intensity * std::clamp(adaptive_scale_, 0.55f, 1.0f);
+            // Start upwind of the action. Independent vertical spread keeps spray and spindrift low.
+            auto wx_emit = [&](uint32_t salt, FxKind kind, float rate, float radius, float height, float half_height,
+                               float wind, float rise, float spread, const float rgb[3], float heat, float size, float life, float opacity) {
+                if (fxr.groups.size() >= GpuFx::kMaxGroups || (!prime && fxr.dt <= 0.0f)) return;
+                rate *= density;
+                const uint32_t n = prime ? static_cast<uint32_t>(rate * life + 0.5f)
+                    : fxr.book.accumulate(0x5745415400000000ull ^ salt, rate, fxr.dt, fxr.frame);
+                if (!n) return;
+                const float vel[3] = {w.dir[0] * sweep * wind, rise, w.dir[1] * sweep * wind};
+                const float lead = std::min(1.35f, 0.42f * life);
+                const float pos[3] = {focus[0] - vel[0] * lead, floor_y + height, focus[2] - vel[2] * lead};
+                fx_group(kind, pos, radius, vel, spread, rgb, heat, size, life, opacity, n, fx_hash(fxr.frame, salt, 0x77A1u));
+                FxGroup& g = fxr.groups.back();
+                g.extra[1] = prime ? 1.0f : 0.0f;
+                g.extra[2] = half_height;
+                g.extra[3] = static_cast<float>(cur_weather.kind);
+            };
+            if (cur_weather.kind == weather::kRain) {
+                // Fine silver rain behind the action and heavier, faster drops crossing torchlight.
+                const float fine[3] = {0.49f, 0.64f, 0.83f}, heavy[3] = {0.68f, 0.79f, 0.96f};
+                const float veil[3] = {0.47f, 0.55f, 0.70f};
+                wx_emit(1, kFxRain, detailed ? 620.f : 440.f, 32.f, 24.f, 4.f, 2.15f, -16.f, 0.95f, fine, 1.f, 0.044f, 1.32f, 0.19f);
+                wx_emit(2, kFxRain, detailed ? 360.f : 210.f, 18.f, 17.f, 3.f, 1.65f, -20.f, 0.80f, heavy, 1.f, 0.056f, 0.89f, 0.23f);
+                wx_emit(8, kFxMote, detailed ? 140.f : 70.f, 18.f, 0.11f, 0.06f, 0.35f, 1.65f, 0.78f, heavy, 0.f, 0.052f, 0.28f, 0.34f);
+                if (detailed)
+                    wx_emit(9, kFxSmoke, 9.f, 26.f, 1.f, 0.52f, 1.7f, 0.11f, 0.28f, veil, 0.f, 1.75f, 2.8f, 0.065f);
+            } else if (cur_weather.kind == weather::kBlizzard) {
+                const float frost[3] = {0.84f, 0.92f, 1.0f}, powder[3] = {0.61f, 0.76f, 0.95f};
+                wx_emit(3, kFxRain, detailed ? 210.f : 145.f, 28.f, 12.f, 6.f, 1.55f, -2.6f, 1.2f, frost, 0.f, 0.084f, 4.2f, 0.34f);
+                wx_emit(10, kFxRain, detailed ? 195.f : 105.f, 24.f, 5.f, 3.5f, 2.6f, -0.8f, 1.1f, powder, 0.f, 0.046f, 2.3f, 0.26f);
+                if (detailed)
+                    wx_emit(12, kFxSmoke, 8.f, 28.f, 1.35f, 0.85f, 2.1f, 0.15f, 0.35f, powder, 0.f, 2.1f, 2.7f, 0.075f);
+            } else if (cur_weather.kind == weather::kEmbers) {
+                const float gold[3] = {1.f, 0.46f, 0.10f}, coal[3] = {1.f, 0.18f, 0.036f};
+                const float ash[3] = {0.19f, 0.15f, 0.16f};
+                wx_emit(4, kFxEmber, 85.f, 25.f, 2.7f, 2.2f, 1.45f, 3.2f, 1.7f, gold, 1.f, 0.064f, 3.0f, 0.52f);
+                if (detailed)
+                    wx_emit(11, kFxEmber, 62.f, 20.f, 1.2f, 1.f, 1.85f, 2.1f, 1.6f, coal, 1.f, 0.045f, 2.5f, 0.48f);
+                wx_emit(5, kFxAsh, 88.f, 30.f, 9.f, 6.f, 1.20f, -1.3f, 0.85f, ash, 0.85f, 0.135f, 4.5f, 0.40f);
+            } else if (cur_weather.kind == weather::kSandstorm) {
+                const float dust[3] = {0.71f, 0.46f, 0.29f}, grit[3] = {0.93f, 0.70f, 0.42f};
+                wx_emit(6, kFxSmoke, detailed ? 18.f : 12.f, 31.f, 2.1f, 1.6f, 2.55f, 0.15f, 0.54f, dust, 0.f, 2.20f, 3.1f, 0.085f);
+                wx_emit(7, kFxRain, detailed ? 220.f : 145.f, 27.f, 4.8f, 4.f, 3.1f, -0.35f, 1.3f, grit, 0.35f, 0.052f, 2.4f, 0.20f);
             }
         }
         if (full && air_scale > 0.001f && fxr.dt > 0.0f) {
             const float qual = (high ? 1.0f : 0.55f) * air_scale * std::clamp(adaptive_scale_, 0.35f, 1.0f);
+            const bool outdoor = cur_weather.kind != weather::kDry;
             auto air_emit = [&](uint64_t salt, FxKind kind, float per_sec, float cx, float cy, float cz, float rad,
                                 const float vel[3], float spread, const float rgb[3], float heat, float size, float life, float opacity) {
+                // Windblown debris shares the weather tag and shelter test. Dust, moths, spores and
+                // torch sparks have local sources and can still appear indoors.
+                const bool debris = kind == kFxAsh || kind == kFxEmber;
+                if ((debris && !outdoor) || fxr.groups.size() >= GpuFx::kMaxGroups) return;
                 const uint32_t n = fxr.book.accumulate(0x4149520000000000ull ^ salt, per_sec * qual, fxr.dt, fxr.frame);
                 if (!n) return;
                 const float pos[3] = {cx, cy, cz};
                 fx_group(kind, pos, rad, vel, spread, rgb, heat, size, life, opacity, std::min(n, 48u), fx_hash(fxr.frame, static_cast<uint32_t>(salt), 0xA17u));
+                if (debris) {
+                    fxr.groups.back().extra[2] = kind == kFxAsh ? 8.0f : 3.0f;
+                    fxr.groups.back().extra[3] = static_cast<float>(cur_weather.kind);
+                }
             };
             const float drift_v[3] = {wx * 0.45f, 0.10f, wz * 0.45f};
             const float fall_v[3]  = {wx * 0.95f, -0.55f, wz * 0.95f};
-            const float rain_v[3]  = {wx * 1.65f, -15.5f, wz * 1.65f};
-            const float snow_v[3]  = {wx * 1.45f, -2.4f,  wz * 1.45f};
             const float rise_v[3]  = {wx * 0.70f, 1.85f,  wz * 0.70f};
-            const bool dyn_wx_active = (weather_level > 0 && cur_weather.kind != weather::kDry && cur_weather.intensity > 0.05f);
-            const bool indoor_lvl = weather::is_indoor(realm, level);
             switch (realm) {
-            case 1: { // Castle & Dungeon: warm cathedral dust motes + storm rain on outdoor ramparts/courtyard only + dark soot
+            case 1: { // Castle & Dungeon: warm cathedral dust motes
                 const float dust[3] = {1.00f, 0.86f, 0.64f};
                 air_emit(1, kFxMote, 46.0f, focus[0], floor_y + 9.0f, focus[2], 42.0f, drift_v, 0.35f, dust, 0.0f, 0.16f, 5.2f, 0.72f);
-                if (!indoor_lvl && (level == 5 || level == 0)) {
-                    if (!dyn_wx_active) {
-                        const bool storm = (level == 5);
-                        const float rain_c[3] = {0.68f, 0.78f, 0.92f};
-                        air_emit(2, kFxRain, storm ? 160.0f : 65.0f, focus[0] - wx * 0.9f, floor_y + 21.0f, focus[2] - wz * 0.9f, 40.0f,
-                                 rain_v, 0.85f, rain_c, 1.0f, storm ? 0.052f : 0.044f, 1.7f, storm ? 0.34f : 0.24f);
-                    }
-                } else {
-                    const float ash[3] = {0.20f, 0.18f, 0.17f};
-                    air_emit(3, kFxAsh, 18.0f, focus[0], floor_y + 16.0f, focus[2], 44.0f, fall_v, 0.45f, ash, 0.0f, 0.15f, 5.5f, 0.52f);
-                }
                 break;
             }
-            case 2: { // Mountain: cliffs spindrift/dust, cave motes, lava cavern volcanic ash & embers
-                if (level >= 4) {
-                    const float ash[3] = {0.14f, 0.12f, 0.12f};
-                    const float emb[3] = {1.00f, 0.44f, 0.10f};
-                    air_emit(1, kFxAsh, 52.0f, focus[0], floor_y + 18.0f, focus[2], 48.0f, fall_v, 0.65f, ash, 0.75f, 0.22f, 5.0f, 0.72f);
-                    air_emit(2, kFxEmber, 36.0f, focus[0], floor_y + 3.0f, focus[2], 46.0f, rise_v, 1.4f, emb, 1.0f, 0.09f, 3.2f, 0.90f);
-                } else if (level == 3) {
+            case 2: { // Mountain: cliff dust and cave motes. Volcanic ash comes from the weather layer.
+                if (level >= 4) break;
+                if (level == 3) {
                     const float mote[3] = {0.72f, 0.82f, 0.92f};
                     air_emit(1, kFxMote, 42.0f, focus[0], floor_y + 10.0f, focus[2], 44.0f, drift_v, 0.35f, mote, 0.0f, 0.16f, 5.5f, 0.68f);
                 } else {
@@ -1478,11 +1508,8 @@ void fx_gather(const GuestRam& ram, const SceneFrame& f, const ViewState& v) {
                 }
                 break;
             }
-            case 3: { // Desert: blowing sand veils (outdoors only) + shimmering sunlit dust motes
-                const float sand[3] = {0.92f, 0.78f, 0.54f};
+            case 3: { // Desert: shimmering sunlit dust motes
                 const float mote[3] = {1.00f, 0.90f, 0.68f};
-                if (!indoor_lvl && !dyn_wx_active)
-                    air_emit(1, kFxRain, 65.0f, focus[0] - wx * 1.5f, floor_y + 14.0f, focus[2] - wz * 1.5f, 52.0f, snow_v, 1.2f, sand, 0.35f, 0.08f, 3.0f, 0.28f);
                 air_emit(2, kFxMote, 36.0f, focus[0], floor_y + 9.0f, focus[2], 46.0f, drift_v, 0.45f, mote, 0.0f, 0.16f, 4.8f, 0.65f);
                 break;
             }
@@ -1496,30 +1523,19 @@ void fx_gather(const GuestRam& ram, const SceneFrame& f, const ViewState& v) {
                 air_emit(3, kFxAsh, swamp ? 16.0f : 30.0f, focus[0], floor_y + 18.0f, focus[2], 48.0f, fall_v, 0.55f, leaf, 0.0f, 0.21f, 5.6f, 0.64f);
                 break;
             }
-            case 5: { // Temple / Cathedral: dense golden sunlit dust motes + incense ash
+            case 5: { // Temple / Cathedral: dense golden sunlit dust motes
                 const float gold[3] = {1.00f, 0.86f, 0.54f};
-                const float ash[3]  = {0.36f, 0.32f, 0.26f};
                 air_emit(1, kFxMote, 62.0f, focus[0], floor_y + 11.0f, focus[2], 44.0f, drift_v, 0.25f, gold, 0.0f, 0.17f, 6.2f, 0.78f);
-                air_emit(2, kFxAsh, 14.0f, focus[0], floor_y + 16.0f, focus[2], 42.0f, fall_v, 0.30f, ash, 0.0f, 0.14f, 5.8f, 0.44f);
                 break;
             }
-            case 6: { // Hell: heavy smoldering volcanic ashfall + surging hellfire embers
-                const float ash[3] = {0.12f, 0.09f, 0.09f};
-                const float emb[3] = {1.00f, 0.36f, 0.08f};
-                air_emit(1, kFxAsh, 64.0f, focus[0], floor_y + 18.0f, focus[2], 48.0f, fall_v, 0.70f, ash, 0.90f, 0.24f, 4.8f, 0.78f);
-                air_emit(2, kFxEmber, 44.0f, focus[0], floor_y + 2.5f, focus[2], 46.0f, rise_v, 1.55f, emb, 1.0f, 0.10f, 3.0f, 0.92f);
-                break;
-            }
-            case 7: { // Town / Sewers / Graveyard: gothic dusk drizzle, blowing dead leaves, grave wisps
-                const bool grave = (level == 4);
+            case 6: break; // Hell: ash and cinders come from the weather layer.
+            case 7: { // Town / Sewers / Graveyard: blowing dead leaves, grave wisps
+                const bool grave = (level == 2);
                 const float mote[3] = {grave ? 0.68f : 0.90f, grave ? 0.82f : 0.84f, grave ? 1.00f : 0.72f};
                 air_emit(1, kFxMote, grave ? 48.0f : 34.0f, focus[0], floor_y + 8.5f, focus[2], 44.0f, drift_v, 0.38f, mote, grave ? 0.75f : 0.0f, 0.16f, 5.4f, 0.72f);
-                if (!indoor_lvl) {
+                if (outdoor) {
                     const float leaf[3] = {0.26f, 0.18f, 0.12f};
-                    const float rain_c[3] = {0.68f, 0.78f, 0.92f};
                     air_emit(2, kFxAsh, grave ? 34.0f : 26.0f, focus[0], floor_y + 17.0f, focus[2], 48.0f, fall_v, 0.65f, leaf, 0.0f, 0.21f, 5.2f, 0.64f);
-                    if (!dyn_wx_active)
-                        air_emit(3, kFxRain, grave ? 75.0f : 50.0f, focus[0] - wx * 0.9f, floor_y + 21.0f, focus[2] - wz * 0.9f, 40.0f, rain_v, 0.8f, rain_c, 1.0f, 0.048f, 1.7f, 0.26f);
                 }
                 break;
             }
@@ -1530,11 +1546,8 @@ void fx_gather(const GuestRam& ram, const SceneFrame& f, const ViewState& v) {
                 air_emit(2, kFxEmber, 32.0f, focus[0], floor_y + 5.0f, focus[2], 48.0f, rise_v, 1.5f, emb, 1.0f, 0.09f, 3.0f, 0.88f);
                 break;
             }
-            case 9: { // Ice: swirling blizzard snow spindrift (outdoors only) + glittering ice-crystal motes
-                const float snow[3] = {0.86f, 0.94f, 1.00f};
+            case 9: { // Ice: glittering ice-crystal motes
                 const float glint[3] = {0.72f, 0.92f, 1.00f};
-                if (!indoor_lvl && !dyn_wx_active)
-                    air_emit(1, kFxRain, 115.0f, focus[0] - wx * 1.6f, floor_y + 20.0f, focus[2] - wz * 1.6f, 50.0f, snow_v, 1.35f, snow, 0.0f, 0.11f, 3.8f, 0.52f);
                 air_emit(2, kFxMote, 42.0f, focus[0], floor_y + 9.0f, focus[2], 44.0f, drift_v, 0.45f, glint, 0.0f, 0.14f, 4.6f, 0.74f);
                 break;
             }
@@ -1545,13 +1558,7 @@ void fx_gather(const GuestRam& ram, const SceneFrame& f, const ViewState& v) {
                 air_emit(2, kFxMote, 22.0f, focus[0], floor_y + 12.0f, focus[2], 46.0f, drift_v, 0.35f, sil, 0.75f, 0.13f, 5.5f, 0.65f);
                 break;
             }
-            case 11: { // Sky: high-altitude wind-whipped mist flecks + occasional engine soot
-                const float mist[3] = {0.88f, 0.93f, 1.00f};
-                const float soot[3] = {0.20f, 0.19f, 0.19f};
-                air_emit(1, kFxRain, 58.0f, focus[0] - wx * 1.6f, floor_y + 15.0f, focus[2] - wz * 1.6f, 54.0f, snow_v, 1.2f, mist, 0.0f, 0.22f, 3.0f, 0.34f);
-                air_emit(2, kFxAsh, 18.0f, focus[0], floor_y + 16.0f, focus[2], 48.0f, fall_v, 0.70f, soot, 0.20f, 0.17f, 4.2f, 0.50f);
-                break;
-            }
+            case 11: break; // Sky realm has no precipitation profile.
             default: { // Tower hub & others: regal cathedral dust motes catching warm torchlight
                 const float dust[3] = {1.00f, 0.88f, 0.68f};
                 air_emit(1, kFxMote, 44.0f, focus[0], floor_y + 10.0f, focus[2], 42.0f, drift_v, 0.30f, dust, 0.0f, 0.16f, 5.6f, 0.74f);
@@ -1626,6 +1633,7 @@ void fx_gather(const GuestRam& ram, const SceneFrame& f, const ViewState& v) {
     lights.level = 3; lights.gi_level = 0;
     const auto t_lights0 = std::chrono::steady_clock::now();
     gather_dynamic_lights(ram, f, v, lights);
+    gore_fx_lights(f, v, lights, 16);   // destruction lights (gore_fx_lights.h)
     if (fxr.debug && (fxr.frame % 12) == 0) {
         const auto t_end = std::chrono::steady_clock::now();
         auto ms = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
@@ -1661,6 +1669,10 @@ FxConstants fx_constants(const SceneFrame& f, const ViewState& v, float jx, floa
     const float ambient = std::clamp(f.state.shade[1] / 255.0f, 0.14f, 0.55f);
     c.amb[0] = c.amb[1] = c.amb[2] = ambient; c.amb[3] = 1.0f;
     std::memcpy(c.lights, fxr.lights, sizeof c.lights);
+    c.storm[0] = static_cast<float>(cur_weather.kind);
+    c.storm[1] = cur_weather.gust;
+    c.storm[2] = cur_lightning;
+    c.storm[3] = cur_weather.intensity;
     return c;
 }
 
@@ -1778,7 +1790,7 @@ void fx_decals(const SceneFrame& f, const ViewState& v, float jx, float jy,
 // Particles: simulation step, then the soft, lit quads over the finished scene (before the 2D layer).
 void fx_particles(const SceneFrame& f, const ViewState& v, float jx, float jy,
                   const D3D12_CPU_DESCRIPTOR_HANDLE* targets, const D3D12_CPU_DESCRIPTOR_HANDLE& dsv) {
-    if (!fx_active() || !(opt.gpu_fx || fx_chimney()) || !fxr.gpu->has_particles()) return;
+    if (!fx_active() || !fxr.gpu->has_particles()) return;
     const bool active = !fxr.groups.empty() || fxr.now < fxr.live_until;
     if (!fxr.groups.empty()) fxr.live_until = fxr.now + 7.5f;
     if (!active && !fxr.reset_pool) return;

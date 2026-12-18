@@ -115,10 +115,11 @@ public:
 
     // ---- render thread
     // Latest published capture, or nullptr when nothing new arrived since the last call. The
-    // pointer stays valid until the next acquire(). To interpolate, the caller keeps its own copy
+    // pointer stays valid until the next successful acquire(). To interpolate, the caller keeps its own copy
     // of the previous frame (SceneFrame assignment reuses capacity, so that copy does not allocate
     // in steady state).
     const Published* acquire();
+    bool pending() const { return (middle_.load(std::memory_order_acquire) & kDirty) != 0; }
 
     // ---- statistics (any thread)
     uint64_t captures() const { return captures_.load(std::memory_order_relaxed); }

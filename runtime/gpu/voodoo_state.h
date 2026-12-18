@@ -75,6 +75,8 @@ public:
     virtual ~Backend()=default;
     virtual void define_texture(uint64_t hash,DecodedTexture&& texture)=0;
     virtual bool has_texture(uint64_t hash)=0;
+    // Changes whenever the backend forgot textures it had (eviction): a hash validated before may be gone.
+    virtual uint64_t texture_epoch() const {return 0;}
     virtual void set_fog_table(const std::array<uint8_t,64>& blend,const std::array<uint8_t,64>& delta)=0;
     virtual void triangle(const DrawState& state,const TriangleSetup& triangle)=0;
     // Rows/columns are framebuffer coordinates (y origin already applied).
@@ -225,5 +227,6 @@ private:
     DrawState lfb_pipe_state_;
     uint32_t lfb_pipe_mode_=0;
     std::unordered_map<uint64_t,bool> seen_textures_;
+    uint64_t backend_texture_epoch_=0;   // Backend::texture_epoch() the Tmu caches were validated against
 };
 }

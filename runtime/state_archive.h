@@ -13,6 +13,12 @@ namespace gdl {
 class StateArchive;
 template<class T,class=void> struct HasCheckpointState:std::false_type {};
 template<class T> struct HasCheckpointState<T,std::void_t<decltype(std::declval<T&>().state(std::declval<StateArchive&>()))>>:std::true_type {};
+// A value copied as raw bytes must have no padding: padding bytes hold whatever the stack or heap held, so two PCs
+// (or a save and its reload) would write different checkpoints for one machine. Structs holding floats cannot be
+// checked by the trait; a type that is verified padding-free some other way specializes CheckpointRawBytes.
+template<class T> struct CheckpointRawBytes:std::bool_constant<std::has_unique_object_representations_v<T>||
+                                                                std::is_arithmetic_v<T>||std::is_enum_v<T>> {};
+template<class T,std::size_t N> struct CheckpointRawBytes<T[N]>:CheckpointRawBytes<T> {};
 // Same-build little-endian state format. Only explicit device-owned fields enter
 // this archive; callbacks, pointers, files, workers and host handles never do.
 class StateArchive {
@@ -47,6 +53,7 @@ public:
         else if constexpr(HasCheckpointState<T>::value)v.state(*this);
         else {
             static_assert(std::is_trivially_copyable_v<T> && !std::is_pointer_v<T>);
+            static_assert(CheckpointRawBytes<T>::value,"checkpoint value has padding bytes: serialize its fields or name the padding");
             bytes(&v,sizeof(v));
         }
     }

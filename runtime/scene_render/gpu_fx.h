@@ -41,7 +41,7 @@ struct FxGroup {                  // HLSL Group, 96 bytes
     float vel_spread[4] = {};
     float col_heat[4] = {};
     float size_life[4] = {};      // size, life, rise, drag
-    float extra[4] = {};          // opacity, turbulence
+    float extra[4] = {};          // opacity, pre-warm, weather layer half-height, weather kind
     uint32_t kcfs[4] = {};        // kind, count, first, seed
 };
 static_assert(sizeof(FxGroup) == 96);
@@ -51,14 +51,15 @@ struct FxDecalGpu {               // HLSL Decal, 112 bytes
 };
 static_assert(sizeof(FxDecalGpu) == 112);
 
-struct FxConstants {              // HLSL FxCB, 704 bytes
+struct FxConstants {              // HLSL FxCB, 720 bytes
     float vrow[3][4] = {};
     float vproj[4] = {}, scr[4] = {}, tgt[4] = {}, tm[4] = {}, simp[4] = {}, misc[4] = {}, upv[4] = {};
     uint32_t cnt[4] = {};
     float amb[4] = {};
     float lights[32][4] = {};
+    float storm[4] = {};          // weather kind, gust, lightning, intensity
 };
-static_assert(sizeof(FxConstants) == 704);
+static_assert(sizeof(FxConstants) == 720);
 
 enum FxKind : uint32_t { kFxSmoke = 0, kFxFlame = 1, kFxEmber = 2, kFxWisp = 3, kFxMote = 4, kFxAsh = 5, kFxRain = 6, kFxMoth = 7, kFxShock = 8, kFxFlash = 9,
                          kFxDarkSmoke = 10, kFxDarkStreak = 11, kFxGhostWisp = 12, kFxBloodMist = 13, kFxTeleportMist = 14, kFxTeleportArc = 15 };
@@ -75,33 +76,34 @@ class GpuFx {
 public:
     static constexpr uint32_t kMaxGroups = 1024, kMaxDecals = 256;
     static constexpr uint32_t kCbStride = 768;
+    static_assert(sizeof(FxConstants) <= kCbStride);
 
     GpuFx(ID3D12Device* device, unsigned msaa, unsigned pool_size, bool want_particles, bool want_decals, std::string cache_dir = {})
         : dev_(device), msaa_(msaa), pool_(pool_size), particles_(want_particles), decals_(want_decals), cache_(std::move(cache_dir)) {
         dev_->AddRef();
-        build_root_signatures();
-        compile_and_create();
-        if (particles_) {
-            D3D12_RESOURCE_DESC d = buffer_desc(static_cast<uint64_t>(pool_) * 64u);
-            d.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
-            pool_res_ = create(d, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON, "fx pool");
+        try {
+            build_root_signatures();
+            compile_and_create();
+            if (particles_) {
+                D3D12_RESOURCE_DESC d = buffer_desc(static_cast<uint64_t>(pool_) * 64u);
+                d.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+                pool_res_ = create(d, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON, "fx pool");
+            }
+            for (Ctx& c : ctx_) {
+                c.cb_p = map(c.cb, kCbStride * 2u, "fx constants");
+                if (particles_) c.groups_p = map(c.groups, sizeof(FxGroup) * kMaxGroups, "fx groups");
+                if (decals_) c.decals_p = map(c.decals, sizeof(FxDecalGpu) * kMaxDecals, "fx decals");
+                c.query_read = create(buffer_desc(64), D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST, "fx timestamps");
+            }
+            D3D12_QUERY_HEAP_DESC qh{};
+            qh.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP; qh.Count = 4;
+            if (FAILED(dev_->CreateQueryHeap(&qh, __uuidof(ID3D12QueryHeap), reinterpret_cast<void**>(&query_)))) query_ = nullptr;
+        } catch (...) {
+            release_all();   // a constructor that throws never runs the destructor: the caller catches and carries on
+            throw;
         }
-        for (Ctx& c : ctx_) {
-            c.cb_p = map(c.cb, kCbStride * 2u, "fx constants");
-            if (particles_) c.groups_p = map(c.groups, sizeof(FxGroup) * kMaxGroups, "fx groups");
-            if (decals_) c.decals_p = map(c.decals, sizeof(FxDecalGpu) * kMaxDecals, "fx decals");
-            c.query_read = create(buffer_desc(64), D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST, "fx timestamps");
-        }
-        D3D12_QUERY_HEAP_DESC qh{};
-        qh.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP; qh.Count = 4;
-        if (FAILED(dev_->CreateQueryHeap(&qh, __uuidof(ID3D12QueryHeap), reinterpret_cast<void**>(&query_)))) query_ = nullptr;
     }
-    ~GpuFx() {
-        for (Ctx& c : ctx_) { rel(c.cb); rel(c.groups); rel(c.decals); rel(c.query_read); }
-        rel(pool_res_); rel(query_);
-        rel(gfx_root_); rel(cs_root_); rel(pso_sim_); rel(pso_clear_); rel(pso_particle_); rel(pso_decal_); rel(pso_mask_);
-        rel(dev_);
-    }
+    ~GpuFx() { release_all(); }
     GpuFx(const GpuFx&) = delete;
     GpuFx& operator=(const GpuFx&) = delete;
 
@@ -251,6 +253,12 @@ private:
         uint8_t *cb_p = nullptr, *groups_p = nullptr, *decals_p = nullptr;
     };
     template <class T> static void rel(T*& p) { if (p) { p->Release(); p = nullptr; } }
+    void release_all() {
+        for (Ctx& c : ctx_) { rel(c.cb); rel(c.groups); rel(c.decals); rel(c.query_read); }
+        rel(pool_res_); rel(query_);
+        rel(gfx_root_); rel(cs_root_); rel(pso_sim_); rel(pso_clear_); rel(pso_particle_); rel(pso_decal_); rel(pso_mask_);
+        rel(dev_);
+    }
     static void check(HRESULT hr, const char* what) {
         if (FAILED(hr)) {
             char text[160];
@@ -333,29 +341,37 @@ private:
         return root;
     }
     void compile_and_create() {
+        // the blobs are released on every path, a throw of a later compile or pipeline included
+        struct Blob {
+            ID3DBlob* b = nullptr;
+            explicit Blob(ID3DBlob* blob) : b(blob) {}
+            ~Blob() { if (b) b->Release(); }
+            Blob(const Blob&) = delete;
+            Blob& operator=(const Blob&) = delete;
+        };
         if (particles_) {
-            ID3DBlob* cs = compile("CSSim", "cs_5_0", msaa_, cache_);
-            ID3DBlob* clear = compile("CSClear", "cs_5_0", msaa_, cache_);
-            D3D12_COMPUTE_PIPELINE_STATE_DESC cd{};
-            cd.pRootSignature = cs_root_;
-            cd.CS = {cs->GetBufferPointer(), cs->GetBufferSize()};
-            check(gdl::pso::create_compute(dev_, &cd, GDL_PSO_SITE, reinterpret_cast<void**>(&pso_sim_)), "fx sim pipeline");
-            cd.CS = {clear->GetBufferPointer(), clear->GetBufferSize()};
-            check(gdl::pso::create_compute(dev_, &cd, GDL_PSO_SITE, reinterpret_cast<void**>(&pso_clear_)), "fx clear pipeline");
-            cs->Release(); clear->Release();
-            ID3DBlob* vs = compile("VSParticle", "vs_5_0", msaa_, cache_);
-            ID3DBlob* ps = compile("PSParticle", "ps_5_0", msaa_, cache_);
-            pso_particle_ = graphics(vs, ps, false);
-            ps->Release();
-            ID3DBlob* mask = compile("PSParticleMask", "ps_5_0", msaa_, cache_);
-            pso_mask_ = graphics(vs, mask, false, true);
-            vs->Release(); mask->Release();
+            {
+                Blob cs(compile("CSSim", "cs_5_0", msaa_, cache_));
+                Blob clear(compile("CSClear", "cs_5_0", msaa_, cache_));
+                D3D12_COMPUTE_PIPELINE_STATE_DESC cd{};
+                cd.pRootSignature = cs_root_;
+                cd.CS = {cs.b->GetBufferPointer(), cs.b->GetBufferSize()};
+                check(gdl::pso::create_compute(dev_, &cd, GDL_PSO_SITE, reinterpret_cast<void**>(&pso_sim_)), "fx sim pipeline");
+                cd.CS = {clear.b->GetBufferPointer(), clear.b->GetBufferSize()};
+                check(gdl::pso::create_compute(dev_, &cd, GDL_PSO_SITE, reinterpret_cast<void**>(&pso_clear_)), "fx clear pipeline");
+            }
+            Blob vs(compile("VSParticle", "vs_5_0", msaa_, cache_));
+            {
+                Blob ps(compile("PSParticle", "ps_5_0", msaa_, cache_));
+                pso_particle_ = graphics(vs.b, ps.b, false);
+            }
+            Blob mask(compile("PSParticleMask", "ps_5_0", msaa_, cache_));
+            pso_mask_ = graphics(vs.b, mask.b, false, true);
         }
         if (decals_) {
-            ID3DBlob* vs = compile("VSDecal", "vs_5_0", msaa_, cache_);
-            ID3DBlob* ps = compile("PSDecal", "ps_5_0", msaa_, cache_);
-            pso_decal_ = graphics(vs, ps, true);
-            vs->Release(); ps->Release();
+            Blob vs(compile("VSDecal", "vs_5_0", msaa_, cache_));
+            Blob ps(compile("PSDecal", "ps_5_0", msaa_, cache_));
+            pso_decal_ = graphics(vs.b, ps.b, true);
         }
     }
     ID3D12PipelineState* graphics(ID3DBlob* vs, ID3DBlob* ps, bool decal, bool mask = false) {
@@ -418,6 +434,7 @@ struct FxRuntime {
     std::unordered_map<uint32_t, std::vector<uint8_t>> kinds;     // texture model -> emitting class per texture index
     uint64_t epoch = 0;
     uint32_t frame = 0, head = 0, spawned = 0, decals_drawn = 0, light_count = 0;
+    uint32_t last_weather = 0;    // pre-warm on entering weather even when the particle clock is continuous
     float last_time = -1.0e9f, dt = 0.0f, now = 0.0f, live_until = -1.0e9f;
     bool reset_pool = true, debug = false, debug_names = false, test_decals = false;
     float test_dt = 0.0f;                                // GDL_SCENE_FX_TEST_DT=s: the effect clock advances s per rendered frame (offline warm-up with gdl_scene_render --warm)

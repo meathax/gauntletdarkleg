@@ -1,12 +1,11 @@
 #pragma once
-// special_fx L2 hero rim (fxcore4): the W0 `hero_rim` of a virtual aura (invulnerability, rage, ...) as a Fresnel-like
-// sheen on the owner's OWN body, so it registers in a still frame. The core's hero rim light (spfx_core.h build_lights) is a
-// point light 0.9 u in front of the body; on a small, mostly camera-facing character it adds almost nothing. Here, after the
-// opaque scene (kStageAfterOpaque, before the arcade's translucent effect draws), each such hero's node mask
-// (SpfxRecordContext::draw_node_mask, its whole mesh) is drawn once, then one quad over the hero lifts its pixels with a
+// special_fx L2 hero rim: select the active aura (invulnerability, rage, ...) for each player.
+// Fitted heroes take the colour and gain directly into fitted_hero_light before the scene draws.
+// Remaining arcade heroes use their node mask after the opaque scene (kStageAfterOpaque).
+// One quad over each of those heroes lifts the silhouette pixels with a
 // screen blend (dst + s x (1 - dst): never darker, never above white):
-//   s = tint x g x mask x visible x (kBody + (1 - kBody) x max(fresnel, silhouette))
-// fresnel = (1 - |N.V|)^3 from the depth-rebuilt normal, silhouette = how much the mask falls off within a few pixels.
+//   s = tint x g x mask x visible x (kBody + (1 - kBody) x silhouette)
+// silhouette = how much the mask falls off within a few pixels.
 // g = the W0 light peak (0.4) x hero_rim x (0.35 + 0.65 intensity) x the budget scale: it stays within W0 (at most 40 % of
 // the way to white at the very rim, kBody of that on the rest of the body). The tint is the aura's colour at most 60 %
 // saturated, like every effect light. Only the hero's visible pixels: where the scene stands in front of the hero (a wall)
@@ -145,6 +144,22 @@ public:
         }
     }
 
+    bool take_hero_rim(uint32_t node, float rgb[3]) override {
+        for (uint32_t i = 0; i < n_; ++i) {
+            if (node_[i] != node) continue;
+            // The recipe already selected the power-up or rage colour and
+            // applied its intensity and budget. Keep other players queued.
+            std::copy_n(inst_[i].b, 3, rgb);
+            for (uint32_t j = i + 1; j < n_; ++j) {
+                inst_[j - 1] = inst_[j];
+                node_[j - 1] = node_[j];
+            }
+            --n_;
+            return true;
+        }
+        return false;
+    }
+
     void record(const SpfxRecordContext& c) override {
         timer_.stamp(c.cmd, c.ctx_index, 0);
         if (n_ && c.draw_node_mask && ensure_mask(c)) {
@@ -162,10 +177,11 @@ public:
                     c.draw_node_mask(c.user, &node_[i], 1, mrtv);
                     transition(c, mask_, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
                     post::restore_view_state(c);
-                    post::bind_common(c, root_, cba, sb);
+                    // SV_InstanceID does not include StartInstanceLocation: point the instance buffer at hero i instead
+                    post::bind_common(c, root_, cba, sb + static_cast<D3D12_GPU_VIRTUAL_ADDRESS>(i) * sizeof(RI));
                     c.cmd->SetGraphicsRootDescriptorTable(2, c.srv_gpu(c.user, c.layer_slot, 0));
                     c.cmd->SetPipelineState(pso_);
-                    c.cmd->DrawInstanced(6, 1, 0, i);
+                    c.cmd->DrawInstanced(6, 1, 0, 0);
                 }
                 post::restore_view_state(c);
             }

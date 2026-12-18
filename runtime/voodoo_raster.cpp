@@ -19,6 +19,9 @@
 #include <functional>
 #include <algorithm>
 
+// Raw checkpoint bytes (state_archive.h): 32-bit float/word unions and all-float vertices have no padding.
+template<> struct gdl::CheckpointRawBytes<voodoo::voodoo_regs::register_data>:std::true_type {};   // union {u32; float;} (private)
+template<> struct gdl::CheckpointRawBytes<voodoo::setup_vertex>:std::bool_constant<sizeof(voodoo::setup_vertex)==14*sizeof(float)> {};
 // Save fields from the pinned MAME device implementation; host renderer state
 // and cached pointers are rebuilt locally after restore.
 namespace voodoo {
@@ -107,7 +110,20 @@ public:
     VoodooRaster::PixelMode mode=VoodooRaster::PixelMode::full;
     voodoo_regs* tmu_regs[2]={nullptr,nullptr};
     u64 tests_only_textured=0,tests_only_untextured=0,setup_out_of_range=0,setup_saturated=0,unclipped_clipped=0;
-    bool force_pixels=false;    // set around register-path triangles
+    bool force_pixels=false;    // register-path triangles and fast fills
+    // No pixel work is queued for count-only triangles. The upstream
+    // polygon pool resets only when there are queued scanlines, so using it
+    // here would retain a polygon per triangle and walk ever longer chains.
+    // Keep the same raster state computation, but reuse one synchronous slot.
+    poly_data count_poly{};
+    // False exactly when alloc_poly hands out count_poly: the triangle's pixels are only counted (span_pixels), so its
+    // texture pointers are never read (prepare_voodoo_sources.py skips the TMU preparation in triangle()).
+    bool texels_needed() const {return mode!=VoodooRaster::PixelMode::none||force_pixels;}
+    poly_data& alloc_poly() {
+        if(texels_needed())return voodoo_renderer::alloc_poly();
+        count_poly.raster.compute(*fbi_regs,tmu_regs[0],tmu_regs[1]);
+        return count_poly;
+    }
     bool suppress_colour=false; // set around HD HUD overlay packets (set_colour_suppressed)
     u64 skipped=0;
     voodoo_regs* fbi_regs=nullptr;
@@ -166,8 +182,13 @@ public:
         return u32(pixels);
     }
     u32 enqueue_triangle(poly_data& poly,vertex_t const* vert) {
-        work_pending=true;
+        // work_pending means "poly_manager::wait() may reset its arrays" (then the TMUs rebuild their texture and
+        // NCC/palette tables). Only a real enqueue can queue work units; the count-only path below never does, and a
+        // wait without units returns before the reset. Setting it there made every wait (several per frame with the
+        // GPU renderer, whose triangles are all count-only) rebuild both TMUs' tables: compute_ncc and texture
+        // recompute were ~3% of the simulation thread (2026-12-17 profile).
         if((mode==VoodooRaster::PixelMode::full&&!suppress_colour)||force_pixels) {
+            work_pending=true;
             const u32 pixels=voodoo_renderer::enqueue_triangle(poly,vert);
             if(count_check) {
                 const u32 walked=span_pixels(vert);
@@ -182,7 +203,7 @@ public:
             return pixels;
         }
         ++skipped;
-        if(mode==VoodooRaster::PixelMode::tests_only||(suppress_colour&&mode==VoodooRaster::PixelMode::full))return enqueue_tests_only(poly,vert);
+        if(mode==VoodooRaster::PixelMode::tests_only||(suppress_colour&&mode==VoodooRaster::PixelMode::full)){work_pending=true;return enqueue_tests_only(poly,vert);}
         const u32 pixels=span_pixels(vert);
         // fbiPixelsIn counts span pixels before clipping and before every test,
         // i.e. exactly this scan-conversion count; the guest reads it each frame.
@@ -355,7 +376,7 @@ struct VoodooRaster::Impl {
     u16* aux_buffer() const{return m_auxoffs!=~0u?reinterpret_cast<u16*>(m_fbram+m_auxoffs):nullptr;}
     u16* ram_end() const{return reinterpret_cast<u16*>(m_fbram+fb.size());}
     void check_region(u32 offset,u32 x,u32 y,u32 width,u32 height) const;
-    bool check_draw(bool fixed_triangle=true) const;
+    bool check_draw(bool fixed_triangle=true,bool fastfill=false) const;
     bool check_vertex_bounds(const setup_vertex*) const;
     bool check_setup(setup_vertex* vertices,u32 vertex_count);
     // An unclipped triangle that would leave the framebuffer is drawn with
@@ -405,7 +426,7 @@ void VoodooRaster::Impl::check_region(u32 offset,u32 x,u32 y,u32 width,u32 heigh
        u64(offset)+2*((u64(y)+height-1)*pitch+x+width)>fb.size())
         unsupported("framebuffer rectangle exceeds the configured memory layout");
 }
-bool VoodooRaster::Impl::check_draw(bool fixed_triangle) const{
+bool VoodooRaster::Impl::check_draw(bool fixed_triangle,bool fastfill) const{
     const auto mode=m_reg.fbz_mode();
     if(mode.draw_buffer()>1)unsupported("reserved drawing buffer selection");
     if(m_reg.clip_right()<m_reg.clip_left()||m_reg.clip_bottom()<m_reg.clip_top())unsupported("inverted clip rectangle");
@@ -416,17 +437,27 @@ bool VoodooRaster::Impl::check_draw(bool fixed_triangle) const{
     }
     u32 dest=m_rgboffs[mode.draw_buffer()==0?m_frontbuf:m_backbuf];
     check_region(dest,m_reg.clip_left(),top,m_reg.clip_right()-m_reg.clip_left(),height);
+    // A fast fill walks y over the clip rows and writes row yorigin-y (the
+    // range above). A clipped triangle compares the flipped row with the clip
+    // rectangle, so it writes rows clip_top..clip_bottom-1: validate those too.
+    const bool triangle_rows=!fastfill&&mode.y_origin()&&mode.enable_clipping()&&height&&m_reg.clip_top()!=top;
+    if(triangle_rows)check_region(dest,m_reg.clip_left(),m_reg.clip_top(),m_reg.clip_right()-m_reg.clip_left(),height);
     const bool auxiliary_used=mode.aux_buffer_mask()||mode.enable_depthbuf()||mode.enable_alpha_planes();
-    if(auxiliary_used)
+    if(auxiliary_used){
         check_region(m_auxoffs,m_reg.clip_left(),top,m_reg.clip_right()-m_reg.clip_left(),height);
+        if(triangle_rows)check_region(m_auxoffs,m_reg.clip_left(),m_reg.clip_top(),m_reg.clip_right()-m_reg.clip_left(),height);
+    }
     // Polygon buckets order work by screen row. Retain serial execution for
     // unclipped primitives or color/depth aliases that can map different rows
     // onto the same bytes. These unusual valid layouts keep their old ordering.
     bool parallel_safe=mode.enable_clipping();
     if(auxiliary_used&&dest!=m_auxoffs&&height&&m_reg.clip_right()>m_reg.clip_left()){
-        const u64 start=2*(u64(top)*m_renderer->rowpixels()+m_reg.clip_left());
-        const u64 end=2*((u64(top)+height-1)*m_renderer->rowpixels()+m_reg.clip_right());
-        if(u64(dest)+start<u64(m_auxoffs)+end&&u64(m_auxoffs)+start<u64(dest)+end)
+        const auto aliases=[&](u32 first){
+            const u64 start=2*(u64(first)*m_renderer->rowpixels()+m_reg.clip_left());
+            const u64 end=2*((u64(first)+height-1)*m_renderer->rowpixels()+m_reg.clip_right());
+            return u64(dest)+start<u64(m_auxoffs)+end&&u64(m_auxoffs)+start<u64(dest)+end;
+        };
+        if(aliases(top)||(triangle_rows&&aliases(m_reg.clip_top())))
             parallel_safe=false;
     }
     raster_work::set_draw_safety(work_queue,parallel_safe);
@@ -639,16 +670,17 @@ u32 VoodooRaster::Impl::write(u16 encoded,u32 value){
     m_renderer->wait("register replay boundary");
     using H=glide::RegisterHandler;
     switch(handler){
+    case H::fastfill:
     case H::triangle:{
-        // Register-path triangles always produce software pixels (see set_pixel_work).
+        // Register triangles and fast fills always need queued polygon storage.
         struct Force{bool& flag;~Force(){flag=false;}} force{m_renderer->force_pixels};
         m_renderer->force_pixels=true;
+        if(handler==H::fastfill){check_draw(false,true);return reg_fastfill_w(chips,index,value);}
         const bool force_clip=check_draw();
         if(force_clip)begin_forced_clip();
         struct Unclip{Impl& impl;~Unclip(){impl.end_forced_clip();}} unclip{*this};
         auto cost=reg_triangle_w(chips,index,value);++draw_count;return cost;
     }
-    case H::fastfill:check_draw(false);return reg_fastfill_w(chips,index,value);
     case H::swapbuffer:if(value&1)unsupported("vblank-synchronized swap requires the clocked device service");swap_pixels(value,0);return 0;
     case H::begin_tri:return begin_triangle();
     case H::draw_tri:{

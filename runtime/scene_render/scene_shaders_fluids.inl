@@ -11,6 +11,7 @@ float fl_noise(float2 p) {
 float3 fl_world(VsOut i) {
     return float3(world_x.w + dot(world_x.xyz, i.vp.xyz), world_y.w + dot(world_y.xyz, i.vp.xyz), world_z.w + dot(world_z.xyz, i.vp.xyz));
 }
+#ifdef GDL_FLUIDS
 uint fluid_tier() { return (rtpad2 >> 14u) & 3u; }      // water_quality: 1 standard, 2 enhanced, 3 ultra
 float3 water_waves(float2 p, float t, uint tier, float2 fdir, float fs, float fphase);      // defined with the water pass below
 float water_caustic(float2 p, float t, uint tier);

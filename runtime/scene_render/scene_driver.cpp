@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 
 namespace gdl::scene_render {
 
@@ -112,6 +113,7 @@ void SceneDriver::submit(const SceneFrame& frame, uint64_t sequence, uint32_t vb
     h.sequence = sequence;
     h.vbl = vbl_count;
     h.time = static_cast<double>(vbl_count) + present_offset_;
+    arrived_ = true;
     if (opt_.rt_world_radius > 0.0f) collect_rt_world(ram, h.frame, opt_.rt_world_radius, opt_.rt_world_max, false, opt_.aspect);
     if (opt_.draw_distance > 0 && ram) {
         select_draw_distance(*ram, h.frame, opt_.wide_cull ? opt_.aspect : 4.0f / 3.0f, opt_.wide_cull ? opt_.cull_margin : 1.0f, opt_.wide_cull && opt_.fill_hud_band,
@@ -137,9 +139,25 @@ void SceneDriver::evaluate_pair() {
     const Held &a = held(1), &b = held(0);
     pair_interp_.options = opt_.interp;
     pair_interp_.options.require_consecutive = true;
+    ++stats_.pairs;
+    // Fast path for live rendering when tracing is off: compute cut reasons directly without building a full
+    // interpolated SceneFrame (which otherwise deep-copies GoreState and interpolates every object on every capture).
+    // The cut bits are the same (interpolate() takes them from cut_reasons()), but object_kind, exclude_reason and
+    // one_sided_in_view are only counted on the full path: GDL_SCENE_PAIR_STATS=1 (or GDL_SCENE_TRACE) selects it for
+    // diagnostics and benchmark reports, at the cost of one interpolation per capture on the presenter thread.
+    static const bool full_pair = std::getenv("GDL_SCENE_TRACE") != nullptr ||
+                                  (std::getenv("GDL_SCENE_PAIR_STATS") && std::atoi(std::getenv("GDL_SCENE_PAIR_STATS")) != 0);
+    if (renderer_ && !full_pair) {
+        cut_ab_ = pair_interp_.cut_reasons(a.frame, b.frame);
+        if (cut_ab_) {
+            ++stats_.pairs_cut;
+            for (int k = 0; k < 10; ++k) if (cut_ab_ & (1u << k)) ++stats_.cut_reason[k];
+            boundaries_.push_back(a.time + 0.5 * (b.time - a.time));
+        }
+        return;
+    }
     const InterpResult r = pair_interp_.interpolate(a.frame, b.frame, 0.5f, scratch_);
     cut_ab_ = r.cut;
-    ++stats_.pairs;
     if (r.cut) {
         ++stats_.pairs_cut;
         for (int k = 0; k < 10; ++k) if (r.cut & (1u << k)) ++stats_.cut_reason[k];
@@ -183,7 +201,16 @@ const SceneFrame* SceneDriver::advance(double display_fields, DisplayedFrame& sh
         const double interval = B.time - A.time;
         double latency = opt_.latency_fields;
         if (latency <= 0.0) latency = std::max(interval, count_ >= 3 ? A.time - held(2).time : 0.0);
-        double tau = display_fields - latency;
+        static const bool servo = [] { const char* s = std::getenv("GDL_SCENE_DISPLAY_SERVO"); return !s || !*s || std::atoi(s) != 0; }();
+        if (servo && arrived_) {
+            // At a capture's arrival the display should stand at that capture (it then shows the one before, t = 0,
+            // and moves on to it over the next interval). Follow the error slowly; jump on a large one.
+            arrived_ = false;
+            const double err = B.time - (display_fields + display_offset_);
+            if (!offset_valid_ || std::fabs(err) > 8.0) { display_offset_ += err; offset_valid_ = true; }
+            else display_offset_ += 0.1 * err;
+        }
+        double tau = (servo ? display_fields + display_offset_ : display_fields) - latency;
         if (tau > B.time) ++stats_.starved;                 // the display ran past the newest capture: it is held
         tau = std::min(std::max(tau, content_), B.time);    // never backwards, never beyond B
         if (tau >= B.time || interval <= 0.0) {
@@ -202,6 +229,7 @@ const SceneFrame* SceneDriver::advance(double display_fields, DisplayedFrame& sh
 
     // ---- the frame
     bool interpolated = false;
+    look_ahead_ = {};
     if (a && !cut) {
         interp_.options = opt_.interp;
         interp_.options.require_consecutive = true;
@@ -210,6 +238,12 @@ const SceneFrame* SceneDriver::advance(double display_fields, DisplayedFrame& sh
         if (!r.cut) cur_.rt_world = b->frame.rt_world;      // the interpolated frame is built without it; the newest capture's world is current
         object_origins(cur_, &interp_.object_info(), a->frame.serial, b->frame.serial, cur_origin_);
         interpolated = !r.cut && tf > 0.0f && tf < 1.0f;
+        if (!r.cut) {
+            const float ga = a->frame.state.game_time, gb = b->frame.state.game_time;
+            look_ahead_.next[0] = &b->frame;
+            look_ahead_.clock = ga + (gb - ga) * tf;
+            if (b != &held(0) && !cut_ab_) look_ahead_.next[1] = &held(0).frame;
+        }
     } else {
         const Held* src = (a && tf < 0.5f) ? a : b;         // a cut shows A until the middle, then B
         cur_ = src->frame;
@@ -279,7 +313,7 @@ bool SceneDriver::present(double display_fields, const GuestRam& ram, const Outp
             int k = camrig::g_shared_player.load(std::memory_order_relaxed) & 3;
             if (split::own_view()) for (int i = 0; i < 4; ++i) if (own >> i & 1u) k = i;   // online: this PC's one seat
             const float game_w = renderer_ ? renderer_->game_width() : 512.0f;
-            const RigPose& rp = player_camera_.pose(k, cur_.view.cam_matrix, camera_focus_depth(cur_),
+            const RigPose& rp = player_camera_.pose_shared(k, cur_.view.cam_matrix, camera_focus_depth(cur_),
                                                     cur_.view.xscale > 0.0f ? 0.5f * game_w / cur_.view.xscale : 0.0f,
                                                     camera_in_gameplay(cur_), smoothing_allowed());
             if (!rp.identity) { TitleCamera::transform(cur_, rp.cn, rp.zoom); cur_.view.xcenter -= rp.shift * 0.5f * game_w; }
@@ -288,6 +322,8 @@ bool SceneDriver::present(double display_fields, const GuestRam& ram, const Outp
     const SceneFrame* prev = previous();
     if (before_render_) before_render_(before_render_user_, shown.sequence_a, shown.sequence_b);
     panes_drawn_ = 0;
+    renderer_->set_look_ahead(look_ahead_);
+    struct Forget { SceneRenderer* r; ~Forget() { r->set_look_ahead({}); } } forget{renderer_};   // submit() reuses the captures
     if (pane_frame_) {
         bool pane_reset = false;
         for (int i = 0; i < 4 && pane_frame_(pane_user_, i, *f, pane_); ++i) {

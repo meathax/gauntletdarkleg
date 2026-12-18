@@ -32,6 +32,7 @@
 // make the same choices; the network checkpoint carries State (runtime/network_machine_state.cpp). The fast blocks
 // holding the hooked instructions are refused only while some player's switch is on (runtime/recomp.h
 // gdl_block_hooked), so with every switch off the generated code runs exactly as before.
+#include "character_choices.h"
 #include <array>
 #include <cstdint>
 #include <cstring>
@@ -60,7 +61,7 @@ constexpr uint32_t kHudBtmbkSprintf = 0x80022578u, kJalSsSprintf = 0x0C046E88u; 
 constexpr uint32_t kColourNames = 0x80152E0Cu;                                         // SS_COLOUR_NAMES[4]
 // Blocks to run hooked while the setting is on: CsJoinersUpdate's choice code, PlayerLoad up to the hooked load,
 // and HudPanelSet's BTMBK_%s block.
-constexpr uint32_t kSelectFirst = 0x80084170u, kSelectEnd = 0x80084280u;
+constexpr uint32_t kSelectFirst = 0x80084170u, kSelectEnd = 0x800842B0u;
 constexpr uint32_t kLoadFirst = 0x8001D6E4u, kLoadEnd = 0x8001D7E4u;
 constexpr uint32_t kHudBtmbkFirst = 0x80022524u, kHudBtmbkEnd = 0x8002257Cu;
 // CS_SWITCHES_LATCHED bits of the cursor (switch & 0xAA in CsJoinersUpdate)
@@ -80,6 +81,28 @@ struct State {
 };
 // Simulation thread only (hooks in runtime.cpp, the poll of runtime/code_char_art.cpp).
 inline State &state() { static State s; return s; }
+
+// Simulation-thread input, by seat. CsJoinersUpdate runs for both the opening screen
+// and mid-level joins. After the Turbo checks the game compares s1 (cursor) and a1
+// (character), loads the stats, then independently recomputes v0 for the record.
+// Supply the same choice at both sites, without changing human unlocks or passports.
+inline std::array<uint8_t,4> companion_choices{};
+constexpr uint32_t kCompareChoice=0x800841DCu, kLwV0Choice=0x8E42F6C8u;
+constexpr uint32_t kStoreCharacter=0x800842ACu, kSwV0Character=0xAE42F6CCu;
+static_assert(first_secret+kCount==character_count);
+inline void companion_step(State &st, int p, uint8_t selection, uint32_t pc, uint32_t raw,
+                           uint64_t &s1, uint64_t &a1, uint64_t &v0) {
+    if(p<0 || p>=4 || !selection || selection>character_count)return;
+    const int index=selection-1;
+    const int character=character_choices[index].character;
+    if(raw==kLwV0Choice && same_site(pc,kCompareChoice)){
+        s1=character&7;
+        a1=character;
+        st.code[size_t(p)]=index>=first_secret?index-first_secret:-1;
+    }else if(raw==kSwV0Character && same_site(pc,kStoreCharacter)){
+        v0=character;
+    }
+}
 // Player p's switch in the mask gdl_code_characters.
 inline bool enabled(uint8_t mask, int p) { return p >= 0 && p < 4 && ((mask >> p) & 1u); }
 // A new mask: players whose switch is off forget their choice.

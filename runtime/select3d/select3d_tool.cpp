@@ -18,6 +18,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <string>
 #include <vector>
 
@@ -41,7 +42,7 @@ struct Cfg {
 
 } // namespace
 
-int main(int argc, char** argv) {
+static int tool_main(int argc, char** argv) {
     Cfg c;
     std::vector<std::string> pos;
     for (int i = 1; i < argc; ++i) {
@@ -163,4 +164,14 @@ int main(int argc, char** argv) {
     std::printf("frames %d, GPU ms per frame: mean %.3f median %.3f min %.3f max %.3f; draws %u triangles %u textures %u\n", gpu_n, gpu_n ? gpu_total / gpu_n : 0.0, gpu_all.empty() ? 0.0 : gpu_all[gpu_all.size() / 2], gpu_all.empty() ? 0.0 : gpu_all.front(), gpu_all.empty() ? 0.0 : gpu_all.back(),
                 renderer.stats().draws, renderer.stats().triangles, renderer.stats().textures);
     return 0;
+}
+
+// A missing or damaged disk image (FsysError) or a renderer start failure reports and exits instead of aborting.
+int main(int argc, char** argv) {
+    try {
+        return tool_main(argc, argv);
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "gdl_select3d_tool: %s\n", e.what());
+        return 1;
+    }
 }

@@ -1,16 +1,21 @@
 // The single save: see save_profile.h and docs/save_game.md.
 #include "save_profile.h"
+#include "save_health.h"
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <charconv>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
+#include <locale>
 #include <mutex>
 #include <random>
 #include <set>
 #include <sstream>
+#include <stdexcept>
+#include <string_view>
 
 namespace gdl::profile {
 namespace {
@@ -20,6 +25,8 @@ std::vector<Hero> rows;
 std::string last_name;
 std::set<std::string> retired;   // "INI CODE" of deleted heroes: their passports stay on the disk, never handed out again
 std::atomic<uint64_t> changes{1};   // read every UI tick without the mutex (a save write may hold it)
+std::atomic<bool> dirty{false};
+bool backup_primary=false;
 
 uint64_t now_seconds(){return uint64_t(std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count());}
 std::string hex(const std::vector<uint8_t> &b){
@@ -35,17 +42,25 @@ std::vector<uint8_t> unhex(const std::string &s){
     return out;
 }
 std::filesystem::path file(){return save_folder.empty()?std::filesystem::path():save_folder/"profile.txt";}
-bool write_locked(){
-    ++changes;
+// A comment keeps version 1 readable by older builds. Cover the complete roster,
+// including retired keys, so truncation at a line boundary is detectable too.
+uint64_t checksum(const std::string &body){
+    uint64_t hash=14695981039346656037ull;
+    for(unsigned char c:body)hash=(hash^c)*1099511628211ull;
+    return hash;
+}
+bool persist_locked(){
     const auto path=file();
-    if(path.empty())return true;
+    if(path.empty()){dirty=false;return true;}
     std::ostringstream out;
-    out<<"gdl-profile 1\n# The save's heroes (docs/save_game.md): name, initials, code, created, last played, pending, passport block.\n";
+    // from_chars reads plain decimal timestamps regardless of the UI locale.
+    out.imbue(std::locale::classic());
     if(!last_name.empty())out<<"last\t"<<last_name<<'\n';
     for(const auto &h:rows)
         out<<"hero\t"<<h.name<<'\t'<<h.initials<<'\t'<<h.code<<'\t'<<h.created<<'\t'<<h.used<<'\t'<<(h.pending?1:0)<<'\t'<<(h.block.empty()?std::string("-"):hex(h.block))<<'\n';
     for(const auto &r:retired)out<<"retired\t"<<r<<'\n';
-    const std::string text=out.str();
+    const auto body=out.str();
+    const std::string text="gdl-profile 1\n# fnv1a64 "+std::to_string(checksum(body))+"\n"+body;
     std::error_code ec;
     std::filesystem::create_directories(path.parent_path(),ec);
     auto tmp=path;tmp+=".tmp";
@@ -55,9 +70,27 @@ bool write_locked(){
     f.close();
     if(!f){std::filesystem::remove(tmp,ec);return false;}
     // A failed replacement must leave both the original and any recovery copy intact.
+    if(backup_primary){
+        auto bak=path;bak+=".bak";
+        auto stage=bak;stage+=".tmp";
+        std::filesystem::copy_file(path,stage,std::filesystem::copy_options::overwrite_existing,ec);
+        if(!ec)std::filesystem::rename(stage,bak,ec);
+        if(ec)std::fprintf(stderr,"Save: could not update profile backup: %s\n",ec.message().c_str());
+    }
     std::filesystem::rename(tmp,path,ec);
     if(ec){std::filesystem::remove(tmp,ec);return false;}
+    backup_primary=true;
+    dirty=false;
+    save_health::failed.fetch_and(~save_health::profile);
     return true;
+}
+bool write_locked(bool retry=false){
+    ++changes;
+    if(persist_locked())return true;
+    if(retry)save_health::failed.fetch_or(save_health::profile);
+    if(retry&&!dirty.exchange(true))
+        std::fprintf(stderr,"Save: profile write failed. Progress is in memory only. Retrying.\n");
+    return false;
 }
 Hero *find_locked(const std::string &name){
     for(auto &h:rows)if(h.name==name)return &h;
@@ -116,7 +149,24 @@ std::string online_code(const std::string &name){
     }
     return "990";
 }
-bool valid_block(const std::vector<uint8_t> &block){return block.size()==kBlockBytes&&be16(block,0)==0x2001;}
+bool valid_block(const std::vector<uint8_t> &block){
+    if(block.size()!=kBlockBytes||be16(block,0)!=0x2001||unsigned(be16(block,2))>=16)return false;
+    // PassportClassesClear initializes even unplayed classes to level 1.
+    for(size_t i=0x40;i<0x180;i+=0x14)
+        if(const int level=be16(block,i);level<1||level>99)return false;
+    return true;
+}
+bool ahead(const std::vector<uint8_t> &candidate,const std::vector<uint8_t> &disk){
+    if(!valid_block(candidate)||!valid_block(disk))return false;
+    bool newer=false;
+    for(size_t i=0x40;i<0x180;i+=0x14){
+        const int level=be16(candidate,i),other=be16(disk,i);
+        const auto xp=be32(candidate,i+4),other_xp=be32(disk,i+4);
+        if(level<other||xp<other_xp)return false;
+        newer|=level>other||xp>other_xp;
+    }
+    return newer;
+}
 Summary summarize(const std::vector<uint8_t> &block){
     Summary s;
     if(!valid_block(block))return s;
@@ -130,30 +180,124 @@ Summary summarize(const std::vector<uint8_t> &block){
     return s;
 }
 
-void open(const std::filesystem::path &folder){
-    std::lock_guard lock(mutex);
-    save_folder=folder;rows.clear();last_name.clear();retired.clear();++changes;
-    const auto path=file();
-    if(path.empty())return;
-    // Older versions could leave only profile.txt.bak after an interrupted save.
-    std::error_code rec_ec;
-    auto bak=path;bak+=".bak";
-    const bool use_bak=!std::filesystem::exists(path,rec_ec)&&std::filesystem::exists(bak,rec_ec);
-    std::ifstream in(use_bak?std::filesystem::path(bak):path,std::ios::binary);std::string line;
+static bool load_locked(const std::filesystem::path &source){
+    rows.clear();last_name.clear();retired.clear();
+    if(!std::filesystem::exists(source))return false;
+    if(!std::filesystem::is_regular_file(source))throw std::runtime_error("Hero profile path is not a regular file.");
+    std::ifstream in(source,std::ios::binary);std::string line;
+    if(!in)throw std::runtime_error("Cannot open the hero profile. Check permissions or close other programs using the save.");
+    in.exceptions(std::ios::badbit);
+    if(!std::getline(in,line))return false;
+    if(!line.empty()&&line.back()=='\r')line.pop_back();
+    constexpr std::string_view header="gdl-profile ";
+    if(!line.starts_with(header)||line.size()==header.size())return false;
+    if(line!="gdl-profile 1")throw std::runtime_error("Unsupported hero profile version. Save files left intact.");
+    const auto timestamp=[](const std::string &s,uint64_t &v){
+        const auto end=s.data()+s.size();
+        const auto result=std::from_chars(s.data(),end,v);
+        return result.ec==std::errc{}&&result.ptr==end&&v!=UINT64_MAX;
+    };
+    constexpr std::string_view checksum_tag="# fnv1a64 ";
+    std::string body,expected;
+    bool saw_hero=false;
     while(std::getline(in,line)){
-        const auto f=split_tabs(line);
-        if(f.size()>=2&&f[0]=="last")last_name=f[1];
-        else if(f.size()>=2&&f[0]=="retired")retired.insert(f[1]);
-        else if(f.size()>=8&&f[0]=="hero") {
-            Hero h;h.name=f[1];h.initials=f[2];h.code=f[3];
-            h.created=std::strtoull(f[4].c_str(),nullptr,10);h.used=std::strtoull(f[5].c_str(),nullptr,10);
-            h.pending=f[6]=="1";
-            if(f[7]!="-")h.block=unhex(f[7]);
-            if(!valid_block(h.block)){h.block.clear();h.pending=false;}
-            if(name_error(h.name).empty()&&h.initials==initials_of(h.name)&&h.code.size()==3&&!find_locked(h.name)&&!key_taken_locked(h.initials,h.code))rows.push_back(std::move(h));
+        if(!line.empty()&&line.back()=='\r')line.pop_back();
+        if(line.starts_with(checksum_tag)){
+            if(!expected.empty()||!body.empty()||line.size()==checksum_tag.size())return false;
+            expected=line.substr(checksum_tag.size());
+            continue;
         }
+        // A file cut inside the checksum tag would otherwise look like a
+        // comment-only legacy save and hide the complete roster in the backup.
+        if(body.empty()&&!line.empty()&&checksum_tag.starts_with(line)&&
+           in.peek()==std::char_traits<char>::eof())return false;
+        body+=line;body+='\n';
+        const auto f=split_tabs(line);
+        if(f.size()==2&&f[0]=="last")last_name=f[1];
+        else if(f.size()==2&&f[0]=="retired")retired.insert(f[1]);
+        else if(f.size()==8&&f[0]=="hero") {
+            saw_hero=true;
+            Hero h;h.name=f[1];h.initials=f[2];h.code=f[3];
+            if(!timestamp(f[4],h.created)||!timestamp(f[5],h.used)||(f[6]!="0"&&f[6]!="1"))return false;
+            h.pending=f[6]=="1";
+            if(f[7]!="-"&&f[7].size()!=2*kBlockBytes)return false;
+            if(f[7]!="-")h.block=unhex(f[7]);
+            if((f[7]!="-"||h.pending)&&!valid_block(h.block))return false;
+            if(!name_error(h.name).empty()||normalize_name(h.name)!=h.name||h.initials!=initials_of(h.name)||
+               h.code.size()!=3||h.code[0]=='9'||h.code.find_first_not_of("0123456789")!=std::string::npos||
+               reserved_code(h.code)||find_locked(h.name)||key_taken_locked(h.initials,h.code)){
+                if(!expected.empty())return false;
+                continue; // legacy files may contain duplicate keys, keep the first
+            }
+            rows.push_back(std::move(h));
+        }else if(!line.empty()&&line[0]!='#'&&line!="\r")return false;
     }
-    if(!last_name.empty()&&!find_locked(last_name))last_name.clear();
+    if(expected.empty()?body.empty():expected!=std::to_string(checksum(body)))return false;
+    if(!in.eof()||in.bad()||(saw_hero&&rows.empty()))return false;
+    // Resolve a missing Continue choice once, before a joining player can
+    // change the most recently played hero or create a new one.
+    if(last_name.empty()&&!rows.empty())
+        last_name=std::max_element(rows.begin(),rows.end(),[](const Hero &a,const Hero &b){return a.used<b.used;})->name;
+    return last_name.empty()||find_locked(last_name);
+}
+static bool open_locked(const std::filesystem::path &folder){
+    save_folder=folder;rows.clear();last_name.clear();retired.clear();backup_primary=false;
+    const auto path=file();
+    if(path.empty())return true;
+    auto bak=path;bak+=".bak";
+    if(load_locked(path)){backup_primary=true;return false;}
+    const bool fresh=!std::filesystem::exists(path)&&!std::filesystem::exists(bak);
+    // Builds before the checksum comment wrote exactly the header line for an
+    // empty roster. With no backup there is nothing to restore and no record
+    // in the file to lose, so accept it rather than refuse to start. Any other
+    // content, or an existing backup, still takes the recovery path below.
+    bool legacy_empty=false;
+    if(!fresh&&!std::filesystem::exists(bak)&&std::filesystem::is_regular_file(path)){
+        std::ifstream in(path,std::ios::binary);
+        char text[32];
+        in.read(text,sizeof text);
+        const std::string_view seen(text,size_t(in.gcount()));
+        legacy_empty=in.eof()&&(seen=="gdl-profile 1\n"||seen=="gdl-profile 1\r\n");
+    }
+    if(legacy_empty){
+        rows.clear();last_name.clear();retired.clear();
+    }else if(!fresh){
+        if(!load_locked(bak))throw std::runtime_error("Cannot read hero profile or backup. Save files left intact. Check saves/autobackup.");
+        if(std::filesystem::exists(path)){
+            // Keep the damaged file for manual recovery. It may hold records newer
+            // than the fallback, and can be the only copy of a newly created hero.
+            auto damaged=path;damaged+=".damaged-"+std::to_string(std::chrono::system_clock::now().time_since_epoch().count());
+            std::filesystem::copy_file(path,damaged);
+        }
+        std::fprintf(stderr,"Save: restoring heroes from profile.txt.bak.\n");
+    }
+    if(!persist_locked())throw std::runtime_error("Cannot initialize hero profile. Check save folder permissions and free space.");
+    return fresh;
+}
+bool open(const std::filesystem::path &folder){
+    std::lock_guard lock(mutex);
+    // Reopening must not discard progress waiting for a successful write.
+    if(dirty.load()&&!persist_locked())
+        throw std::runtime_error("Cannot reopen the hero profile while progress is waiting to be saved.");
+    auto previous_folder=std::move(save_folder);
+    auto previous_rows=std::move(rows);
+    auto previous_last=std::move(last_name);
+    auto previous_retired=std::move(retired);
+    const bool previous_backup=backup_primary;
+    try{
+        const bool fresh=open_locked(folder);
+        ++changes;
+        return fresh;
+    }catch(...){
+        // A parse or recovery failure must never redirect a future write
+        // to the unreadable file, even when the caller catches the error.
+        save_folder=std::move(previous_folder);
+        rows=std::move(previous_rows);
+        last_name=std::move(previous_last);
+        retired=std::move(previous_retired);
+        backup_primary=previous_backup;
+        throw;
+    }
 }
 std::filesystem::path folder(){std::lock_guard lock(mutex);return save_folder;}
 bool has_save(){std::lock_guard lock(mutex);return !rows.empty();}
@@ -171,10 +315,6 @@ std::optional<Hero> find(const std::string &name){
 std::optional<Hero> last(){
     std::lock_guard lock(mutex);
     if(auto *h=find_locked(last_name))return *h;
-    // No (valid) last line: the hero played most recently.
-    const Hero *best=nullptr;
-    for(const auto &h:rows)if(!best||h.used>best->used)best=&h;
-    if(best)return *best;
     return std::nullopt;
 }
 Created create(const std::string &raw){
@@ -228,20 +368,38 @@ void touch(const std::string &name,bool continue_hero){
     if(!h)return;
     // Newest in the list even when two heroes are played within one second (the list sorts by this).
     uint64_t newest=0;for(const auto &o:rows)if(&o!=h)newest=std::max(newest,o.used);
-    h->used=std::max({now_seconds(),h->used,newest+1});
+    const auto used=std::max({now_seconds(),h->used,newest+1});
+    if(h->used==used&&(!continue_hero||last_name==name)&&!dirty.load())return;
+    h->used=used;
     if(continue_hero)last_name=name;
-    write_locked();
+    write_locked(true);
 }
-void note_block(const std::string &name,const std::vector<uint8_t> &block,bool pending){
-    if(!valid_block(block))return;
+bool note_blocks(const std::vector<Capture> &captures){
     std::lock_guard lock(mutex);
-    auto *h=find_locked(name);
-    if(!h||(h->block==block&&h->pending==pending))return;
-    h->block=block;h->pending=pending;write_locked();
+    bool changed=false,accepted=true;
+    for(const auto &c:captures){
+        auto *h=find_locked(c.name);
+        if(!h||!valid_block(c.block)||(!c.local_code.empty()&&h->code!=c.local_code)){accepted=false;continue;}
+        if(h->block==c.block&&h->pending==c.pending)continue;
+        h->block=c.block;h->pending=c.pending;changed=true;
+    }
+    return (changed?write_locked(true):!dirty.load())&&accepted;
+}
+bool flush(){
+    if(!dirty.load())return true;
+    std::lock_guard lock(mutex);
+    return !dirty.load()||persist_locked();
 }
 void wipe(){
     std::lock_guard lock(mutex);
-    rows.clear();last_name.clear();retired.clear();write_locked();
+    auto old_rows=std::move(rows);
+    auto old_last=std::move(last_name);
+    auto old_retired=std::move(retired);
+    rows.clear();last_name.clear();retired.clear();
+    if(!write_locked()){
+        rows=std::move(old_rows);last_name=std::move(old_last);retired=std::move(old_retired);
+        throw std::runtime_error("Could not reset hero profile. Check save folder permissions and free space.");
+    }
 }
 uint64_t generation(){return changes.load(std::memory_order_acquire);}
 namespace {
@@ -263,10 +421,14 @@ std::vector<uint8_t> encode_hero(const Hero &hero){
 std::optional<Hero> decode_hero(const std::vector<uint8_t> &b){
     if(b.size()<4||b[0]!=1||b[1]>kNameMax||b.size()<size_t(2+b[1]+2))return std::nullopt;
     Hero h;h.name.assign(b.begin()+2,b.begin()+2+b[1]);
-    if(!name_error(h.name).empty())return std::nullopt;
+    if(!name_error(h.name).empty()||normalize_name(h.name)!=h.name)return std::nullopt;
     const size_t at=2+b[1],n=size_t(b[at])<<8|b[at+1];
-    if(n>kBlockBytes||b.size()!=at+2+n)return std::nullopt;
-    if(n){h.block.assign(kBlockBytes,0);std::copy(b.begin()+std::ptrdiff_t(at+2),b.end(),h.block.begin());if(!valid_block(h.block))h.block.clear();}
+    if((n!=0&&n!=0x180&&n!=kBlockBytes)||b.size()!=at+2+n)return std::nullopt;
+    if(n){
+        h.block.assign(kBlockBytes,0);
+        std::copy(b.begin()+std::ptrdiff_t(at+2),b.end(),h.block.begin());
+        if(!valid_block(h.block))return std::nullopt;
+    }
     h.initials=initials_of(h.name);
     return h;
 }
@@ -280,14 +442,17 @@ std::vector<uint8_t> encode_seat_table(const std::vector<std::pair<int,std::vect
     return out;
 }
 std::optional<std::vector<std::pair<int,Hero>>> decode_seat_table(const std::vector<uint8_t> &t){
-    if(t.size()<5||t[0]!='G'||t[1]!='S'||t[2]!='T'||t[3]!='1')return std::nullopt;
+    if(t.size()<5||t[0]!='G'||t[1]!='S'||t[2]!='T'||t[3]!='1'||t[4]>4)return std::nullopt;
     std::vector<std::pair<int,Hero>> out;
-    size_t at=5;
+    size_t at=5;unsigned occupied=0;
     for(unsigned i=0;i<t[4];++i){
         if(at+3>t.size())return std::nullopt;
         const int slot=t[at];const size_t n=size_t(t[at+1])<<8|t[at+2];at+=3;
-        if(at+n>t.size()||slot>3)return std::nullopt;
-        if(auto hero=decode_hero(std::vector<uint8_t>(t.begin()+std::ptrdiff_t(at),t.begin()+std::ptrdiff_t(at+n))))out.emplace_back(slot,std::move(*hero));
+        if(at+n>t.size()||slot>3||(occupied&(1u<<slot)))return std::nullopt;
+        occupied|=1u<<slot;
+        auto hero=decode_hero(std::vector<uint8_t>(t.begin()+std::ptrdiff_t(at),t.begin()+std::ptrdiff_t(at+n)));
+        if(!hero)return std::nullopt;
+        out.emplace_back(slot,std::move(*hero));
         at+=n;
     }
     if(at!=t.size())return std::nullopt;

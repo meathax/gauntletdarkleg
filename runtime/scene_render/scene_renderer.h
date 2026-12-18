@@ -9,6 +9,7 @@
 #include "scene_capture.h"
 #include "scene_geometry.h"
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -108,6 +109,9 @@ struct RenderOptions {
     // light-relative rim and specular occlusion on heroes, enemies and bosses. 0 off, 1 enhanced, 2 ultra; -1 = from
     // GDL_SCENE_CHARACTER_SHADING (off|enhanced|ultra|0..2; unset = off). Decided at construction (shader variant).
     int character_shading = -1;
+    // Fitted hero lighting, independent of DXR. -1 reads GDL_SCENE_CHARACTER_LIGHTING.
+    int character_lighting = -1; // 0 off, 1 on (default)
+    int character_models = -1;   // 0 arcade, 1 enhanced (default); -1 = GDL_HD_HEROES
     // Living slime enemies (scene_slime.inl): the sky realm's floor slimes as lit, translucent, animated goo domes that glow on
     // their surroundings. 0 off, 1 on; -1 = from GDL_SCENE_SLIME (off|on|0|1; unset = on). Decided at construction (shader variant).
     int slime_enemies = -1;
@@ -133,6 +137,7 @@ struct RenderOptions {
     bool sync = false;                    // wait for the GPU at the end of render() (the offline tool; gives gpu_ms of this frame)
     bool precreate_states = true;         // create every pipeline state at construction
     std::string shader_cache_dir;         // compiled shader bytecode is cached here when not empty
+    std::atomic<unsigned>* shaders_remaining = nullptr; // optional progress during construction
     bool debug_particles_write_depth = false;   // test only: every particle system writes depth (it must still write no motion vector)
     int debug_only_type = -2;             // debug: draw only objects of this mesh type (-1 = C path)
     // Ray-traced lighting (runtime/gpu/rt, docs/raytracing.md): 0 off, 1 low, 2 medium, 3 high, 4 ultra; -1 = from the
@@ -181,7 +186,7 @@ struct RenderOptions {
     // with virtual-hit-point temporal reprojection and roughness-adaptive bilateral denoising. 0 off, 1 standard, 2 high;
     // -1 = GDL_SCENE_RT_REFLECTIONS (off|standard|high|0..2; unset = off). Inert without ray-traced lighting.
     int rt_reflections = -1;
-    // Bounce lighting of the ray-traced GI and path tracing (docs/raytracing.md): bounce_quality 0 off, 1 low, 2 medium,
+    // Bounce lighting of the ray-traced GI and path tracing (docs/raytracing.md): bounce_quality 0 off, 4 conservative, 1 low, 2 medium,
     // 3 high scales the bounce ray budget and cache update rate; bounce_depth 1..4 is the path-tracing indirect bounce
     // count. -1 = GDL_SCENE_BOUNCE_QUALITY / GDL_SCENE_BOUNCE_DEPTH (unset = high / 2). Inert without a ray-traced scene.
     int bounce_quality = -1;
@@ -336,6 +341,7 @@ struct RenderStats {
     // Surface relief and water: batches drawn with relief constants / with true displacement, water batches resolved this
     // frame (and runs of them), runs that used the ray-traced reflection / refraction pass
     uint32_t relief_draws = 0, displaced_draws = 0, water_batches = 0, water_runs = 0, water_rt_runs = 0;
+    uint32_t water_hidden_models = 0;   // offscreen model submissions across all mirrored planes
     uint32_t lava_batches = 0, ice_batches = 0, ocean_batches = 0;   // fluids (scene_fluids.inl): lava / ice batches
     uint32_t fluid_profile[24] = {};      // batches drawn per authoring profile id of the material pack (16 water, 18 lava, 9 ice, 8 snow, 19 fire, 17 glass)
     uint32_t blob_shadows_hidden = 0;    // the game's blob shadows left out under the ray-traced key-light shadows
@@ -400,6 +406,11 @@ public:
     // [title camera] Weight 0..1 of the cinematic title finish (warm grade, soft background focus; title_camera.h) from the
     // next render() on. 0 (default) leaves the picture as it was.
     void set_title_finish(float weight);
+    // The captures the displayed frame is moving towards, nearest first (null: none, or a cut lies between), and the
+    // game time of the displayed frame between them. The fitted heroes' cloth is solved for them in the background
+    // (scene_hero.inl hero_advance). Holds for every render() until the next call; the frames must outlive those.
+    struct LookAhead { const gdl::scene::SceneFrame* next[2] = {}; float clock = 0.0f; };
+    void set_look_ahead(const LookAhead& ahead);
     const RenderStats& stats() const;
     unsigned sample_count() const;
     // Ray-traced lighting: whether it can run on this renderer (constructed with a level > 0 on a capable device), the

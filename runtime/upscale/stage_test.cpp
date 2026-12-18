@@ -395,6 +395,17 @@ int wmain(int argc, wchar_t** argv) {
         provider.marker(gdl::gpu::FrameMarker::render_submit_start);
         gdl::gpu::GpuImage out = stage.evaluate(time, g_list, img);
         if (out.color == img.color) { logf("frame %d: stage returned the input unchanged", i); ++failures; }
+        if (cfg.technique == up::Technique::None && A.switchAt < 0 && A.resizeAt < 0) {
+            // Frame generation also consumes motion and depth at native resolution.
+            up::FrameData f;
+            gdl::gpu::GpuImage inputs;
+            uint64_t index = 0;
+            const bool expectedReset = i == 0 || i == A.gapAt || img.reset_history;
+            if (!stage.last_frame(f, inputs, index) || index != frameIndex || f.reset != expectedReset) {
+                logf("frame %d: copy lost frame-generation history (expected reset %d)", i, int(expectedReset));
+                ++failures;
+            }
+        }
         // The post stage would sample out.color here; the test reads it back.
         D3D12_RESOURCE_DESC od = out.color->GetDesc();
         D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{};

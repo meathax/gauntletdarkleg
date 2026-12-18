@@ -12,7 +12,7 @@
 
 namespace {
 std::mutex service_mutex;
-std::unique_ptr<gdl::FsysDisk> disk;
+std::shared_ptr<const gdl::FsysDisk> disk;
 gdl::IdeController* owner = nullptr;
 std::string last_error;
 std::mutex async_mutex;
@@ -73,14 +73,19 @@ void file_service_attach(const std::filesystem::path& image, IdeController* cont
     disk.reset(); owner = nullptr; last_error.clear();
     if (!controller) { last_error = "null IDE controller"; return; }
     try {
-        auto next = std::make_unique<FsysDisk>(
-            image, 0,
-            [controller](uint64_t offset, void* output, size_t length) {
-                controller->read_bytes(offset, output, length);
-            },
-            [controller](uint64_t offset, const void* input, size_t length) {
-                controller->write_bytes(offset, input, length);
-            });
+        std::shared_ptr<const gdl::FsysDisk> next;
+        if (controller->overlay_sectors() == 0) {
+            next = FsysDisk::open_shared(image, 0);
+        } else {
+            next = std::make_shared<const FsysDisk>(
+                image, 0,
+                [controller](uint64_t offset, void* output, size_t length) {
+                    controller->read_bytes(offset, output, length);
+                },
+                [controller](uint64_t offset, const void* input, size_t length) {
+                    controller->write_bytes(offset, input, length);
+                });
+        }
         disk = std::move(next); owner = controller;
     } catch (const std::exception& e) {
         last_error = e.what();
@@ -105,7 +110,7 @@ extern "C" int gdl_file_service_ready(void) {
 }
 
 extern "C" int32_t gdl_file_size(const char* directory, const char* name) {
-    return with_service([&](gdl::FsysDisk& fs) {
+    return with_service([&](const gdl::FsysDisk& fs) {
         const auto& entry = fs.find(joined_path(directory, name));
         return static_cast<int32_t>(entry.size);
     });
@@ -131,7 +136,7 @@ extern "C" int32_t gdl_file_exists(const char* directory, const char* name) {
 extern "C" int32_t gdl_file_read(const char* directory, const char* name,
                                   uint32_t offset, int32_t length,
                                   void* destination) {
-    return with_service([&](gdl::FsysDisk& fs) {
+    return with_service([&](const gdl::FsysDisk& fs) {
         const auto path = joined_path(directory, name);
         const auto& entry = fs.find(path);
         if (entry.is_directory) throw gdl::FsysError("file read requested on directory");
@@ -143,7 +148,10 @@ extern "C" int32_t gdl_file_read(const char* directory, const char* name,
             if (length > 0 && static_cast<uint64_t>(length) < count)
                 count = static_cast<size_t>(length);
             if (!destination) throw gdl::FsysError("null file read destination");
-            fs.pread(path, offset, destination, count);
+            fs.pread_with(path, offset, destination, count,
+                          [](uint64_t off, void* out, size_t len) {
+                              owner->read_bytes(off, out, len);
+                          });
         }
 
         return result > std::numeric_limits<int32_t>::max()
@@ -212,8 +220,11 @@ extern "C" int gdl_file_service_pump(void) {
                 if (count > static_cast<uint64_t>(std::numeric_limits<int32_t>::max()))
                     throw gdl::FsysError("asynchronous file read is too large");
                 bytes = static_cast<int32_t>(
-                    disk->pread(path, request.offset, request.destination,
-                                static_cast<size_t>(count)));
+                    disk->pread_with(path, request.offset, request.destination,
+                                     static_cast<size_t>(count),
+                                     [](uint64_t off, void* out, size_t len) {
+                                         owner->read_bytes(off, out, len);
+                                     }));
                 last_error.clear();
             } catch (const std::exception& e) {
                 status = -1;
@@ -228,11 +239,14 @@ extern "C" int gdl_file_service_pump(void) {
 extern "C" int32_t gdl_file_write(const char* directory, const char* name,
                                    uint32_t offset, int32_t length,
                                    const void* source) {
-    return with_service([&](gdl::FsysDisk& fs) {
+    return with_service([&](const gdl::FsysDisk& fs) {
         if (length < 0) throw gdl::FsysError("negative file write length");
         if (length && !source) throw gdl::FsysError("null file write source");
-        fs.pwrite(joined_path(directory, name), offset, source,
-                  static_cast<size_t>(length));
+        fs.pwrite_with(joined_path(directory, name), offset, source,
+                       static_cast<size_t>(length),
+                       [](uint64_t off, const void* in, size_t len) {
+                           owner->write_bytes(off, in, len);
+                       });
         return 0;
     });
 }

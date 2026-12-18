@@ -115,7 +115,7 @@ float3 ssp_shade(VsOut i, float3 c, inout float3 base, float3 nrm) {
             // the spawn bulge: the middle swells and a ring runs out to the rim
             const float dc = length(q);
             const float bulge = spawn * exp(-dc * dc * 5.0);
-            const float ring = spawn * exp(-pow((dc - sa * 0.9) / 0.10, 2.0));
+            const float ring = spawn * exp(-(((dc - sa * 0.9) / 0.10) * ((dc - sa * 0.9) / 0.10)));
             float3 nw = normalize(float3(-gx * 5.0 * (0.6 + 0.4 * health) + q.x * (bulge * 1.6 + ring * 0.8), 1.0,
                                          -gz * 5.0 * (0.6 + 0.4 * health) + q.y * (bulge * 1.6 + ring * 0.8)));
             // bubbles: one per cell, rising, swelling and popping with a tiny spray ring
@@ -181,7 +181,7 @@ float3 ssp_shade(VsOut i, float3 c, inout float3 base, float3 nrm) {
             const float stream = step(0.25, dh) * (1.0 - smoothstep(width * 0.7, width, xoff)) * (1.0 - smoothstep(dlen * 0.85, dlen, hgt)) * outer;
             const float tip = (1.0 - smoothstep(0.0, 0.08, abs(hgt - dlen * 0.9))) * step(0.25, dh) * (1.0 - smoothstep(width * 1.0, width * 1.5, xoff)) * outer;
             const float bead_at = frac(t * (0.07 + 0.05 * dh) + dh) * dlen;
-            const float bead = exp(-pow((hgt - bead_at) / 0.05, 2.0)) * stream;
+            const float bead = exp(-(((hgt - bead_at) / 0.05) * ((hgt - bead_at) / 0.05))) * stream;
             const float drip = saturate(stream + tip * 0.8);
             // the stained outside: wet, darker and green near the rim
             const float stain = (1.0 - smoothstep(0.0, 0.55, hgt)) * (0.55 + 0.45 * ssp_noise(float2(a * 40.0, hgt * 6.0) + seed * 5.0)) * (1.0 - goo) * outer;

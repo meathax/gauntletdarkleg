@@ -473,15 +473,17 @@ std::vector<std::string> TextureSource::read_texture_names(const std::string& pa
 }
 
 void TextureSource::index_model(const GuestRam& s, uint32_t model) {
-    if (!files_ || originals_.count(model)) return;
+    if (!files_ || model >= kMaxModels || (model < tried_.size() && tried_[model])) return;
     const uint32_t base = s.u32(G_MODEL_BASE + 4 * model);
     if (!s.ok(base, 0x68)) return;
+    if (tried_.empty()) { tried_.assign(kMaxModels, 0); originals_.resize(kMaxModels); }
     const uint32_t count = s.u32(base + 0x64);
     const uint64_t start = 0x68 + uint64_t(s.u32(base + 0x60)) * 0x8c;
-    if (count > 65536) { originals_[model]; return; }   // bad count / unreadable file: an empty entry marks the model as tried
+    tried_[model] = 1;                                  // an empty list marks the model as tried: bad count / unreadable file
+    if (count > 65536) return;
     std::vector<uint8_t> records(count * 0x50);
     if (!records.empty() && files_->pread(model_dir(s, model) + "/objects.rom", start,
-            records.data(), records.size()) != records.size()) { originals_[model]; return; }
+            records.data(), records.size()) != records.size()) return;
     auto& originals = originals_[model];
     originals.reserve(count);
     for (uint32_t i = 0; i < count; ++i) {
@@ -500,15 +502,14 @@ uint32_t TextureSource::frame_id(const GuestRam& s, uint32_t tid) {
     const int count = std::clamp(s.i32(G_MODEL_COUNT), 0, 0x700);
     if (model >= static_cast<unsigned>(count)) return tid;
     index_model(s, model);
-    const auto pack = originals_.find(model);
-    if (pack == originals_.end() || index >= pack->second.size()) return tid;
+    if (model >= tried_.size() || !tried_[model] || index >= originals_[model].size()) return tid;
     const uint32_t rec = s.u32(G_MODEL_TEX + 4 * model) + index * 0x50;
     if (!s.ok(rec, 0x50)) return tid;
     const uint32_t offset = s.u32(rec + 8);
-    const Original original = pack->second[index];
+    const Original original = originals_[model][index];
     if (!original.skip && original.offset == offset) return tid;
 
-    for (int m = 0; m < count; ++m) index_model(s, m);
+    for (int m = 0; m < count; ++m) if (!tried_[static_cast<size_t>(m)]) index_model(s, static_cast<uint32_t>(m));
     const auto range = frames_.equal_range(offset);
     for (auto it = range.first; it != range.second; ++it) {
         const uint32_t id = it->second;

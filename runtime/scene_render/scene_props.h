@@ -22,14 +22,19 @@
 #include "../scene/scene_geometry.h"
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <system_error>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -91,59 +96,185 @@ public:
         return load_pack(file, false, why);
     }
 private:
+    struct CachedPack {
+        std::string canonical_path;
+        uint64_t file_size = 0;
+        int64_t mtime = 0;
+        size_t base_index = 0;
+        std::vector<std::shared_ptr<const PropModel>> models;
+    };
+    struct PackCache {
+        std::mutex mutex;
+        std::vector<CachedPack> entries;
+    };
+    static PackCache& pack_cache() {
+        static PackCache cache;
+        return cache;
+    }
+    void append_models(const std::vector<std::shared_ptr<const PropModel>>& batch) {
+        models_.reserve(models_.size() + batch.size());
+        for (const auto& m : batch) {
+            const size_t idx = models_.size();
+            for (const std::string& n : m->names) {
+                by_name_.emplace(n, idx);
+                if (m->flags & kPropPart) parts_by_name_[n].push_back(m.get());
+            }
+            models_.push_back(m);
+        }
+    }
+    static std::filesystem::path path_from_utf8(const std::string& s) {
+#if defined(__cpp_char8_t)
+        return std::filesystem::path(std::u8string(reinterpret_cast<const char8_t*>(s.data()), s.size()));
+#else
+        return std::filesystem::u8path(s);
+#endif
+    }
+    static std::string utf8_from_path(const std::filesystem::path& p) {
+        const auto u8 = p.u8string();
+        return std::string(reinterpret_cast<const char*>(u8.data()), u8.size());
+    }
     bool load_pack(const std::string& file, bool clear_existing, std::string* why) {
         if (clear_existing) { models_.clear(); by_name_.clear(); parts_by_name_.clear(); }
-        std::ifstream in(file, std::ios::binary);
+        const size_t base_index = models_.size();
+        const auto fspath = path_from_utf8(file);
+        std::error_code ec_canon, ec_size, ec_time;
+        const auto canon = std::filesystem::weakly_canonical(fspath, ec_canon);
+        const std::string key_path = utf8_from_path(ec_canon ? fspath.lexically_normal() : canon);
+        const uint64_t fsize = std::filesystem::file_size(fspath, ec_size);
+        const auto ftime = std::filesystem::last_write_time(fspath, ec_time);
+        const bool can_cache = !ec_size && !ec_time;
+        const int64_t mtime = can_cache ? static_cast<int64_t>(ftime.time_since_epoch().count()) : 0;
+
+        if (can_cache) {
+            auto& cache = pack_cache();
+            std::lock_guard<std::mutex> lock(cache.mutex);
+            for (const auto& e : cache.entries) {
+                if (e.base_index == base_index && e.file_size == fsize && e.mtime == mtime &&
+                    e.canonical_path == key_path) {
+                    append_models(e.models);
+                    if (clear_existing || file_.empty()) file_ = file;
+                    return true;
+                }
+            }
+        }
+
+        std::ifstream in(fspath, std::ios::binary);
         if (!in) return fail(why, "cannot open " + file);
         char magic[8]; uint32_t version = 0, count = 0;
         in.read(magic, 8); rd(in, version); rd(in, count);
         if (!in || std::memcmp(magic, "GDLPROP1", 8) != 0 || (version != 1 && version != 2) || count > 256) return fail(why, "not a GDLPROP1 pack");
+
+        struct RawRecord {
+            std::vector<std::string> names;
+            float fit = 1.0f, spin = 0.0f, lift = 0.0f;
+            uint32_t flags = 0;
+            uint32_t nv = 0, ni = 0;
+            std::vector<float> v;
+            std::vector<uint32_t> idx;
+            uint32_t tex_w = 0, tex_h = 0;
+            std::vector<uint8_t> raw_tex;
+        };
+        std::vector<RawRecord> raw(count);
         for (uint32_t p = 0; p < count; ++p) {
-            auto m = std::make_unique<PropModel>();
+            RawRecord& r = raw[p];
             uint32_t names = 0; rd(in, names);
             if (!in || names == 0 || names > 32) return fail(why, "bad prop record");
+            r.names.reserve(names);
             for (uint32_t k = 0; k < names; ++k) {
                 char n[17] = {}; in.read(n, 16);
-                m->names.emplace_back(n);
+                r.names.emplace_back(n);
             }
-            uint32_t nv = 0, ni = 0;
-            rd(in, m->fit); rd(in, m->spin); rd(in, m->lift); rd(in, m->flags); rd(in, nv); rd(in, ni);
-            if (!in || nv == 0 || nv > 200000 || ni == 0 || ni % 3 || ni > 600000) return fail(why, "bad prop mesh");
-            std::vector<float> v(static_cast<size_t>(nv) * 8);
-            std::vector<uint32_t> idx(ni);
-            in.read(reinterpret_cast<char*>(v.data()), static_cast<std::streamsize>(v.size() * 4));
-            in.read(reinterpret_cast<char*>(idx.data()), static_cast<std::streamsize>(idx.size() * 4));
+            rd(in, r.fit); rd(in, r.spin); rd(in, r.lift); rd(in, r.flags); rd(in, r.nv); rd(in, r.ni);
+            if (!in || r.nv == 0 || r.nv > 200000 || r.ni == 0 || r.ni % 3 || r.ni > 600000) return fail(why, "bad prop mesh");
+            r.v.resize(static_cast<size_t>(r.nv) * 8);
+            r.idx.resize(r.ni);
+            in.read(reinterpret_cast<char*>(r.v.data()), static_cast<std::streamsize>(r.v.size() * 4));
+            in.read(reinterpret_cast<char*>(r.idx.data()), static_cast<std::streamsize>(r.idx.size() * 4));
             // every triangle index must name a vertex of this prop: the renderer and the bounds code index pos[] with them
-            if (in && std::any_of(idx.begin(), idx.end(), [nv](uint32_t i) { return i >= nv; })) return fail(why, "bad prop index");
-            rd(in, m->tex_w); rd(in, m->tex_h);
-            if (!in || m->tex_w == 0 || m->tex_h == 0 || m->tex_w > 4096 || m->tex_h > 4096) return fail(why, "bad prop texture");
-            m->albedo.resize(static_cast<size_t>(m->tex_w) * m->tex_h * 4);
+            if (in && std::any_of(r.idx.begin(), r.idx.end(), [nv = r.nv](uint32_t i) { return i >= nv; })) return fail(why, "bad prop index");
+            rd(in, r.tex_w); rd(in, r.tex_h);
+            if (!in || r.tex_w == 0 || r.tex_h == 0 || r.tex_w > 4096 || r.tex_h > 4096) return fail(why, "bad prop texture");
+            const size_t rgba_bytes = static_cast<size_t>(r.tex_w) * r.tex_h * 4;
             if (version == 1) {
-                in.read(reinterpret_cast<char*>(m->albedo.data()), static_cast<std::streamsize>(m->albedo.size()));
+                r.raw_tex.resize(rgba_bytes);
+                in.read(reinterpret_cast<char*>(r.raw_tex.data()), static_cast<std::streamsize>(r.raw_tex.size()));
             } else {
                 uint32_t bytes = 0; rd(in, bytes);
-                if (!in || bytes == 0 || bytes > m->albedo.size() + 4096) return fail(why, "bad prop texture");
-                std::vector<uint8_t> webp(bytes);
-                in.read(reinterpret_cast<char*>(webp.data()), bytes);
-                if (!in) return fail(why, "truncated prop pack");
-#if defined(GDL_TEXTURE_WEBP)
-                int iw = 0, ih = 0;
-                if (!WebPGetInfo(webp.data(), webp.size(), &iw, &ih) || static_cast<uint32_t>(iw) != m->tex_w ||
-                    static_cast<uint32_t>(ih) != m->tex_h ||
-                    !WebPDecodeRGBAInto(webp.data(), webp.size(), m->albedo.data(), m->albedo.size(), static_cast<int>(m->tex_w * 4)))
-                    return fail(why, "bad prop texture WebP");
-#else
-                return fail(why, "prop pack version 2 needs WebP support (GDL_TEXTURE_WEBP)");
-#endif
+                if (!in || bytes == 0 || bytes > rgba_bytes + 4096) return fail(why, "bad prop texture");
+                r.raw_tex.resize(bytes);
+                in.read(reinterpret_cast<char*>(r.raw_tex.data()), bytes);
             }
             if (!in) return fail(why, "truncated prop pack");
-            build_mesh(*m, v, idx, static_cast<uint32_t>(models_.size()));
-            for (const std::string& n : m->names) {
-                by_name_.emplace(n, models_.size());
-                if (m->flags & kPropPart) parts_by_name_[n].push_back(m.get());
-            }
-            models_.push_back(std::move(m));
         }
+
+        std::vector<std::shared_ptr<const PropModel>> decoded(count);
+        std::atomic<uint32_t> next_idx{0};
+        std::atomic<bool> failed{false};
+        std::mutex err_mutex;
+        std::string err_msg;
+        auto set_error = [&](const char* msg) {
+            std::lock_guard<std::mutex> lock(err_mutex);
+            if (err_msg.empty()) err_msg = msg;
+            failed.store(true, std::memory_order_relaxed);
+        };
+        auto worker = [&]() {
+            while (!failed.load(std::memory_order_relaxed)) {
+                const uint32_t p = next_idx.fetch_add(1, std::memory_order_relaxed);
+                if (p >= count) break;
+                RawRecord& r = raw[p];
+                auto m = std::make_shared<PropModel>();
+                m->names = std::move(r.names);
+                m->fit = r.fit; m->spin = r.spin; m->lift = r.lift; m->flags = r.flags;
+                m->tex_w = r.tex_w; m->tex_h = r.tex_h;
+                if (version == 1) {
+                    m->albedo = std::move(r.raw_tex);
+                } else {
+                    m->albedo.resize(static_cast<size_t>(m->tex_w) * m->tex_h * 4);
+#if defined(GDL_TEXTURE_WEBP)
+                    int iw = 0, ih = 0;
+                    if (!WebPGetInfo(r.raw_tex.data(), r.raw_tex.size(), &iw, &ih) || static_cast<uint32_t>(iw) != m->tex_w ||
+                        static_cast<uint32_t>(ih) != m->tex_h ||
+                        !WebPDecodeRGBAInto(r.raw_tex.data(), r.raw_tex.size(), m->albedo.data(), m->albedo.size(), static_cast<int>(m->tex_w * 4))) {
+                        set_error("bad prop texture WebP");
+                        return;
+                    }
+#else
+                    set_error("prop pack version 2 needs WebP support (GDL_TEXTURE_WEBP)");
+                    return;
+#endif
+                    std::vector<uint8_t>().swap(r.raw_tex);
+                }
+                build_mesh(*m, r.v, r.idx, static_cast<uint32_t>(base_index + p));
+                std::vector<float>().swap(r.v);
+                std::vector<uint32_t>().swap(r.idx);
+                decoded[p] = std::move(m);
+            }
+        };
+
+        if (count > 0) {
+            const unsigned hw = std::thread::hardware_concurrency();
+            const unsigned workers = std::min<unsigned>({count, 8u, hw ? hw : 4u});
+            std::vector<std::thread> threads;
+            if (workers > 1) {
+                threads.reserve(workers - 1);
+                for (unsigned t = 1; t < workers; ++t) threads.emplace_back(worker);
+            }
+            worker();
+            for (auto& t : threads) t.join();
+        }
+        if (failed.load(std::memory_order_relaxed)) return fail(why, err_msg);
+
+        if (can_cache) {
+            auto& cache = pack_cache();
+            std::lock_guard<std::mutex> lock(cache.mutex);
+            cache.entries.erase(std::remove_if(cache.entries.begin(), cache.entries.end(), [&](const CachedPack& e) {
+                return e.base_index == base_index && e.canonical_path == key_path;
+            }), cache.entries.end());
+            if (cache.entries.size() >= 8) cache.entries.erase(cache.entries.begin());
+            cache.entries.push_back({key_path, fsize, mtime, base_index, decoded});
+        }
+
+        append_models(decoded);
         if (clear_existing || file_.empty()) file_ = file;
         return true;
     }
@@ -541,7 +672,7 @@ public:
     }
 
 private:
-    std::vector<std::unique_ptr<PropModel>> models_;
+    std::vector<std::shared_ptr<const PropModel>> models_;
     std::unordered_map<std::string, size_t> by_name_;
     std::unordered_map<std::string, std::vector<const PropModel*>> parts_by_name_;      // part records of each item type, in pack order
     std::unordered_map<uint32_t, const std::vector<const PropModel*>*> part_items_;      // item node -> its part records (this frame)
@@ -597,14 +728,20 @@ private:
     template <class Ram> void enter(const Ram& ram, uint32_t child, const PropModel* m, uint32_t item, unsigned depth) {
         for (unsigned k = 0; child && k < 64 && depth < 8 && ram.ok(child, 0x24u); ++k, child = ram.u32(child + 0x20u)) {
             if (item_roots_.count(child)) continue;                                        // never descend into a child item (pickup inside a container)
-            nodes_[child] = {m, item};
+            // Avoid multiplying child/sibling cycles, while allowing pickup ownership
+            // to supersede a container's earlier traversal.
+            auto [it, fresh] = nodes_.try_emplace(child, NodeEntry{m, item});
+            if (!fresh && it->second.item == item && it->second.model == m) continue;
+            it->second = {m, item};
             enter(ram, ram.u32(child + 0x1Cu), m, item, depth + 1);
         }
     }
     template <class Ram> void enter_inv(const Ram& ram, uint32_t child, const char* name, unsigned depth) {
         for (unsigned k = 0; child && k < 64 && depth < 8 && ram.ok(child, 0x24u); ++k, child = ram.u32(child + 0x20u)) {
             if (item_roots_.count(child)) continue;
-            inv_[child] = name;
+            auto [it, fresh] = inv_.try_emplace(child, name);
+            if (!fresh && it->second == name) continue;
+            if (!fresh) it->second = name;
             enter_inv(ram, ram.u32(child + 0x1Cu), name, depth + 1);
         }
     }

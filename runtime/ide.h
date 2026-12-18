@@ -3,11 +3,14 @@
 // ATA taskfile and PCI bus-master engine for the native GDL runtime.
 // The image is opened read-only; completed writes live in a RAM sector overlay.
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <memory>
 #include <string>
 #include <unordered_map>
 
@@ -62,7 +65,10 @@ public:
     void discard_overlay() { overlay_.clear(); ++overlay_generation_; }
     // True when the overlay differs from the file it was last loaded from or
     // saved to (a rewrite of a sector with identical bytes does not count).
-    bool overlay_dirty() const noexcept { return !overlay_saved_valid_ || overlay_generation_ != overlay_saved_generation_; }
+    bool overlay_dirty() const noexcept {
+        return !overlay_saved_valid_ || overlay_generation_ != overlay_saved_generation_ ||
+               (overlay_write_failed_ && overlay_write_failed_->load(std::memory_order_relaxed));
+    }
     // Persistent copy-on-write sectors; original image is never written.
     void save_overlay(const std::filesystem::path& path);
     void load_overlay(const std::filesystem::path& path);
@@ -110,6 +116,10 @@ private:
     uint64_t overlay_generation_ = 0, overlay_saved_generation_ = 0;
     bool overlay_saved_valid_ = false;
     std::filesystem::path overlay_saved_path_;
+    // Only the most recently submitted snapshot can change this controller's dirty
+    // state. Storage shared with the worker can outlive the controller itself.
+    std::shared_ptr<std::atomic<bool>> overlay_write_failed_;
+    std::chrono::steady_clock::time_point overlay_next_verify_{};
     uint64_t sampled_disk_identity();
     uint8_t* ram_ = nullptr;
     size_t ram_size_ = 0;

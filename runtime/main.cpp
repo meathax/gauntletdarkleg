@@ -5,15 +5,20 @@
 #include <cctype>
 #include <deque>
 #include "settings.h"
+#include "perf_hub.h"
+#include "hardware_profile.h"
 #include "cheats.h"
 #include "code_characters.h"
+#include "companions.h"
+#include "companion_exit.h"
+#include "join_queue.h"
 #include "splitscreen.h"
 #include "ui/split_hud.h"
 #include "boss_pace.h"
-#include "game_rate.h"
 #include "console_play.h"
 #include "profile_play.h"
 #include "save_profile.h"
+#include "save_backups.h"
 #include "achievements/achievements.h"
 #include "combat_audio.h"
 #include "fsys.h"
@@ -23,6 +28,7 @@
 #include "sound_events.h"
 #include "sound_engine.h"
 #include "save_writer.h"
+#include "save_health.h"
 #include "video_output.h"
 #include "hardware.h"
 #include "voodoo_device.h"
@@ -44,15 +50,18 @@
 #include "hero_roster.h"
 #include "code_char_art.h"
 #include "ui/hero_overlay.h"
+#include "ui/hall_of_heroes_screen.h"
 #include "select3d/select3d_overlay.h"   // select3d hook
 #include "ui/profile_screen.h"
 #include "input_adapter.h"
 #include "netplay.h"
+#include "network_analog.h"
 #include "multiplayer_service.h"   // gdl::net::report_state_hash (in-session divergence check)
 // Online party hold of widescreen gameplay (see hold_widescreen_gameplay below). Weak: resolved only when
 // runtime/widescreen_gameplay.cpp is in the build and defines it.
 namespace gdl::widescreen { void party_hold(uint8_t *rdram,size_t size,bool hold) __attribute__((weak)); }
 #include "host_pause.h"
+#include "audio_pacing.h"
 #include "gamepad_bindings.h"
 #include "pc_menu.h"
 #ifdef GDL_HAVE_IMPORT
@@ -84,9 +93,19 @@ namespace gdl::gpu { void install_device_provider_early(); }
 namespace gdl::gpu { void install_device_provider_early() __attribute__((weak)); }
 #endif
 #ifdef _MSC_VER
-namespace gdl::gpu { void prewarm_shared_context(); }
+namespace gdl::gpu {
+void prewarm_shared_context();
+bool query_hardware_info_raw(std::string &adapter_name,uint32_t &vendor_id,uint32_t &device_id,
+                             uint64_t &dedicated_vram_mb,uint64_t &shared_sys_mb,
+                             bool &is_uma,bool &is_software,bool &dxr_supported);
+}
 #else
-namespace gdl::gpu { void prewarm_shared_context() __attribute__((weak)); }
+namespace gdl::gpu {
+void prewarm_shared_context() __attribute__((weak));
+bool query_hardware_info_raw(std::string &adapter_name,uint32_t &vendor_id,uint32_t &device_id,
+                             uint64_t &dedicated_vram_mb,uint64_t &shared_sys_mb,
+                             bool &is_uma,bool &is_software,bool &dxr_supported) __attribute__((weak));
+}
 #endif
 #endif
 // Option preview capture child runs (GDL_PREVIEW_JOB, runtime/gpu/scene_preview_capture.h) hold the guest paused on
@@ -193,8 +212,12 @@ public:
 // to real time and does not play its picture or sound, so the arcade's start-up
 // screens pass in a moment. The game itself runs exactly as always.
 static std::atomic<bool> g_fast_boot{false};
-// Fast loading (setting fast_loading, default OFF; GDL_FAST_LOADING=0/1 overrides; GDL_FAST_LOADING_LOG=1 logs each load).
-// An explicit player choice to fast-forward the level-load movie (game state 0x400D, about 4x): the simulation runs unpaced with
+// Fast loading (setting fast_loading, default ON; GDL_FAST_LOADING=0/1 overrides; GDL_FAST_LOADING_LOG=1 logs each load).
+// Between the journey hub and a level the arcade shows the map screen (0x400E: the world load plus a fixed countdown), the
+// level's intro movie (0x400D) and one long first frame (0x400B): about 10.5 s of which the load itself is a fraction.
+// With the option on (1) fast_load_skip() ends the map countdown and the level movie through the game's own end paths, and
+// (2) what is left of those states, and any frame outside a level being played that the game has not finished for six
+// fields (a synchronous load: the picture is frozen), runs ahead of real time: the simulation runs unpaced with
 // the same re-anchoring of the pacing origin as fast boot, ending when the state changes. Never in online play, the stock
 // arcade view (its settings turn it off), the attract demos, castle preparation, or while the game is paused / a menu is open.
 // Audio: the arcade-exact capture is untouched. The host playback of the DCS layer fades out over 30 ms when the run-ahead starts,
@@ -222,10 +245,12 @@ struct FastLoad {
     std::chrono::steady_clock::time_point begin_wall{};uint32_t loads=0;uint64_t total_cycles=0;double total_wall=0;
     uint32_t log_state=~0u;uint64_t log_state_cycles=0;uint64_t why_polls[7]={};   // polls in the load state: 0 run ahead, 1 not allowed
     bool paused_now=false;   // the game was paused (menu, focus) since the last poll: no run-ahead for this poll
+    bool allowed=false;      // the last poll's outside conditions (setting, no party, no demo, no replay)
     // True while this poll runs unpaced. `allowed`: every outside condition holds (setting, no party, no demo ...).
-    bool decide(uint32_t state,bool allowed) {
+    // `level_movie`: the movie of state 0x400D is a level's intro (not a story movie). `stalled`: a frozen loading frame.
+    bool decide(uint32_t state,bool allowed,bool level_movie,bool stalled) {
         unsigned why=0;
-        if(!allowed||paused_now)why=1;else if(state!=kLoadingState)why=2;
+        if(!allowed||paused_now)why=1;else if(!(state==0x400Eu||state==0x400Bu||(state==kLoadingState&&level_movie)||stalled))why=2;
         if(state==kLoadingState)++why_polls[why];
         return why==0;
     }
@@ -326,7 +351,7 @@ static void retire_unseated_heroes(gdl::Machine &machine,std::uint16_t unseated)
 // counters (0x8020E1E8 ready, 0x8020E200 six coin counters, 0x8020E20C their
 // mask, 0x8020E214 pricing word: bit 0 free play, bits 5-8 coins per credit
 // minus one; ioasic_800d1d08 / 800d1c5c in the original program).
-static uint32_t game_status(const gdl::Machine &machine,bool booting) {
+static uint32_t game_status(const gdl::Machine &machine,bool booting,unsigned departing=0) {
     const uint32_t state=guest_word(machine,0x8021CC00u),in_game=guest_word(machine,0x8021CC44u);
     const bool attract=state>=0x8000u&&state<=0x8008u;
     uint32_t status=gdl::Platform::StatusValid;
@@ -337,6 +362,7 @@ static uint32_t game_status(const gdl::Machine &machine,bool booting) {
         // over), to join one, to continue (state 11) and to buy health. The
         // first three need it from a player who is not playing.
         const bool route=state!=0x8009u&&(attract||state==0x4014u||!joined||player==0||player==11);
+        if(joined&&((departing>>p)&1u))continue;   // an AI hero still leaving: its seat's player joins once it is out
         if(route)status|=1u<<p;
         if(joined&&player==1&&(state&0xC000u)==0x4000u)status|=0x10u<<p;
     }
@@ -405,6 +431,29 @@ static void silence_insert_coins_voice(gdl::Machine &machine) {
 // stage cinematic mid-sentence. Hold G_MAP_COUNT at a short tail (12 fields = 0.2 s) while queue 1
 // is still playing so the map stays up and pulses until the announcer finishes, then transitions
 // cleanly into the stage cinematic. Capped at 12 s of map time so a stalled audio queue can never hang.
+// Fast loading, the waits the arcade adds around a level load (see g_fast_loading_pref). Both go through the game's own
+// end paths (src/game/world_runes.c RuneMapScreenUpdate, src/game/movie.c MoviePlayFrame / MovieUpdate):
+// - map screen (0x400E): the countdown G_MAP_COUNT is ended, so the screen closes on the frame the world load finishes;
+// - level intro movie (0x400D, G_RUNE_MOVIE_MODE 1 only: the story movies 0x27 / 0x28 are never touched): its soundtrack
+//   is not started when that is still ahead, and the play time is moved past the last frame and the fade-out, so the next
+//   MovieUpdate reports the end exactly as after the last frame. Looping movies and odd table values are left alone.
+static void fast_load_skip(gdl::Machine &machine) {
+    const auto rd=[&](uint32_t a){return int32_t(guest_word(machine,a));};
+    const uint32_t state=guest_word(machine,0x8021CC00u);
+    if(state==0x400Eu) {
+        if(rd(0x80191F5Cu)>0)machine.write(0x80191F5Cu,4,0);   // G_MAP_COUNT
+        return;
+    }
+    if(state!=0x400Du||rd(0x801923D8u)!=1||rd(0x801923B8u)!=0)return;   // G_RUNE_MOVIE_MODE, G_RUNE_MOVIE_DONE
+    const int32_t movie=rd(0x8021CEA0u);                                // G_MOVIE
+    if(movie<0||movie>=64)return;
+    const uint32_t def=0x8015463Cu+uint32_t(movie)*0x28u;               // G_MOVIES[movie]
+    const int32_t first=rd(def+4),last=rd(def+8),rate=rd(def+0xC),fade_in=rd(def+0x18),fade_out=rd(def+0x1C);
+    if((uint32_t(rd(def+0x10))&0x10000u)||rate<=0||rate>120||last<first||last-first>100000||fade_in<0||fade_in>3600||fade_out<0||fade_out>3600)return;
+    if(rd(0x801923D4u)>=0)machine.write(0x801923D4u,4,0xFFFFFFFFu);     // G_MOVIE_SOUND_DELAY: soundtrack not started yet
+    const int32_t end=fade_in+((last-first)*60)/rate+fade_out+2;
+    if(rd(0x80192500u+8)<end)machine.write(0x80192500u+8,4,uint32_t(end));   // G_MOVIE_PLAY.elapsed
+}
 static void hold_map_for_announcer(gdl::Machine &machine) {
     constexpr uint32_t kGameState = 0x8021CC00u;
     constexpr uint32_t kQueue1Count = 0x801916CCu; // G_GS_QUEUE_COUNTS + 4 (announcer queue 1)
@@ -729,6 +778,8 @@ void apply_audio_boost(const gdl::PcSettings &settings) {
     if(const char *env=std::getenv("GDL_AUDIO_GAIN_DB");env&&*env)return;
     gdl::set_host_output_gain_db(settings.audio_boost_db);
 }
+static std::atomic<bool> g_online_saves_held{false};    // never persist a party's board as this PC's save
+static bool g_saves_before_profile=false;              // game saves from before named heroes
 #ifdef GDL_HAS_SDL
 // Cabinet switches held right now (bit n = gdl::OperatorSwitch n), for the
 // PC menu's live input test only. The game reads Platform::operator_switches(),
@@ -768,14 +819,12 @@ public:
     }
 };
 // Play style of the latest input snapshot (simulation thread: written by poll_guest, read by console_play_poll).
-struct ConsoleStyle {bool free_play=false,continue_countdown=true,saves=false,ingame_notifications=true;float health_gold=0.0f;uint8_t boss_pace=0,game_rate=0;};
+struct ConsoleStyle {bool free_play=false,continue_countdown=true,saves=false,ingame_notifications=true;float health_gold=0.0f;uint8_t boss_pace=0;};
 static ConsoleStyle g_console_style;
 // The save (docs/save_game.md).
 static std::atomic<uint32_t> g_players_joined{0};      // guest 0x8021CC44 & 0xF, published by the simulation thread
 static std::string g_new_game_hero;                      // written before g_new_game_wipe is set: the hero named after the erase (made again once the save is blank)
 static std::atomic<bool> g_new_game_wipe{false};        // New Game over a save: the next board reset starts from blank saves
-static std::atomic<bool> g_online_saves_held{false};    // a party ran on this machine: its state is not this PC's save
-static bool g_saves_before_profile=false;                // the save folder had game saves but no profile.txt: from before named heroes
 // Widescreen gameplay (runtime/widescreen_gameplay.cpp, Windows builds) rewrites the game's 4:3 screen rules from
 // this PC's own window aspect and settings. A party must play one rule set: while held, that module leaves the
 // arcade rules in guest memory (and takes its own writes out before the party's checkpoint is captured). Weak:
@@ -804,20 +853,75 @@ class LiveInput {
         gdl::publish_operator_inputs(held);
         const uint64_t cycles=guest_cycles.load(std::memory_order_relaxed);
         const bool network=platform.multiplayer_active();
-        g_fast_loading_pref.store(settings.fast_loading&&!network,std::memory_order_relaxed);   // F9 stock view: its settings carry fast_loading=false
+        g_fast_loading_pref.store(settings.fast_loading&&!network,std::memory_order_relaxed);   // F10 stock view: its settings carry fast_loading=false
         const unsigned players=4;   // online too: controllers 2..4 can play local guests' seats (docs/multiplayer.md)
+        std::array<int,4> seat_of_pad{0,1,2,3};
+        std::array<uint8_t,4> commands{};
+        unsigned ai_seats=0;
         for(unsigned p=0;p<players;++p) {
             const unsigned c=platform.config_player(p);   // whose settings slot p plays with (a player who changed slot keeps theirs)
+            if(network)seat_of_pad[p]=platform.seat_of_controller(p);
             if(!settings.smooth_analog&&(use_49way||network)&&settings.axis_deadzone[c]>0) {
                 const int64_t x=pads[p].x,y=pads[p].y,zone=settings.axis_deadzone[c];
                 if(x*x+y*y<zone*zone){pads[p].x=0;pads[p].y=0;}
             }
+            commands[p]=gdl::CompanionOrders::sample(pads[p],settings.analog_deadzone[c]);
             if(settings.hold_to_attack[c]&&(pads[p].buttons&gdl::Attack)) {
                 // Game time, not wall time: the repeat keeps its rate when the
                 // game runs slow and stands still while the game is paused.
                 const uint64_t half_period=250000000ull/(2ull*settings.hold_to_attack_rate[c]);
                 if((cycles/half_period)&1u){pads[p].buttons&=~uint32_t(gdl::Attack);pads[p].digital_buttons&=~uint32_t(gdl::Attack);}
             }
+        }
+        if(static const char *solo=std::getenv("GDL_PARTY_TEST_HOST_PLAYERS");!network&&solo&&*solo) {
+            // Headless party test (tools/net/party_test.py --host-companions): the host first plays its own game with
+            // AI companions, so the party starts from a game they have to leave. Game time only.
+            auto &pad=pads[0];
+            pad=gdl::PadState{};pad.connected=true;
+            if((cycles/60000000ull)&1u)pad.buttons|=gdl::Attack;
+            pad.digital_buttons=pad.buttons;
+            // Player 1 is pressed in the way the title's Start Game does it, again every few seconds until it plays.
+            static uint64_t asked=0;
+            const uint32_t now_status=platform.game_status();
+            if((now_status&gdl::Platform::StatusValid)&&!(now_status&gdl::Platform::StatusGameRunning)&&cycles>=asked) {
+                asked=cycles+5ull*250000000ull;
+                joins.begin(0,true,false,0);
+            }
+        }
+        if(network) {
+            // AI team-mates are for offline play: none is driven here, and a join still waiting for one is dropped.
+            joins.update_companions(0u,0u,0u,{});
+            shaped_leaving_=0;
+            platform.set_ai_seats(0);
+            gdl::splitscreen::set_ai_players(0);
+        } else if(companions_&&!external_input) {
+            // AI team-mates (runtime/companions.h): they replace the pads they play before the couch-join filter, so
+            // their in-game presses behave like a player's and their joins go through the same sequence.
+            const std::array<std::string,4> slots={settings.companion_p1,settings.companion_p2,settings.companion_p3,settings.companion_p4};
+            gdl::CompanionActions act;
+            gdl::CompanionOrders orders;
+            orders.by_seat=commands;
+            unsigned reserved=joins.humans();
+            for(unsigned p=0;p<4;++p)
+                if(slots[p]!="off"&&gdl::profile_play::seated(p))reserved|=1u<<p;
+            companions_->update(cycles,slots,pads,act,reserved,orders);
+            ai_seats=act.seats;
+            // When smooth analog is on, let AI companions' continuous 360-degree stick
+            // vectors drive movement (analog_movement ignores stick axes if digital
+            // directional bits remain set). Menu/select states keep x=y=0.
+            if(settings.smooth_analog)
+                for(unsigned p=0;p<4;++p)
+                    if((ai_seats&(1u<<p))&&(pads[p].x||pads[p].y))
+                        pads[p].digital_buttons&=~uint32_t(gdl::Up|gdl::Down|gdl::Left|gdl::Right);
+            const bool running=platform.game_status()&gdl::Platform::StatusGameRunning;
+            joins.update_companions(running?g_players_joined.load(std::memory_order_relaxed):0u,
+                                    act.seats,act.leaving,act.join);
+            shaped_leaving_=act.leaving;
+            offline_companions_.store(uint8_t((act.seats|act.leaving)&15u),std::memory_order_relaxed);
+            // A dismissed hero is still on the tracking list until the game retires it.
+            platform.set_ai_seats(act.seats|act.leaving);
+            if(act.rally||act.victory)platform.companion_cues(act.rally,act.victory,act.directed);
+            gdl::splitscreen::set_ai_players(act.seats|act.leaving);
         }
         if(!network)intercept_joins(pads);
         inject(pads);
@@ -870,8 +974,7 @@ class LiveInput {
             // sends the pads of the seats this PC plays.
             for(unsigned c=0;c<4;++c) {
                 const unsigned cfg=platform.config_player(c);
-                pads[c].flags=(settings.code_characters?gdl::kPadCodeCharacters:0)|
-                              (settings.smooth_analog?gdl::kPadSmoothAnalog:0);
+                pads[c].flags=(settings.code_characters?gdl::kPadCodeCharacters:0)|(settings.smooth_analog?gdl::kPadSmoothAnalog:0);
                 if(settings.smooth_analog&&pads[c].connected&&settings.analog_deadzone[cfg]>0) {
                     // Pre-apply this PC's analog deadzone so every peer computes the exact same smooth
                     // analog vector from pads[p] with deadzone=0.
@@ -891,17 +994,24 @@ class LiveInput {
             }
             // The guest thread advances the network timeline itself with these pads the moment a
             // tick is due or input arrives (poll_guest), instead of once per rendered frame.
-            {std::lock_guard lock(pending_mutex);net_pads_=pads;has_net_pad_=true;}
+            {
+                std::lock_guard lock(pending_mutex);
+                if(shaped_generation_!=network_generation_)return std::nullopt;
+                net_pads_=pads;has_net_pad_=true;
+            }
             const auto tick=absolute_tick-origin;
             const auto authoritative=platform.multiplayer_inputs(tick,pads,&seated);
             if(!authoritative)return std::nullopt;
             shaped_network_tick_=tick;
             shaped_seated_=seated;
+            shaped_pads_=*authoritative;
             return network_inputs(*authoritative);
         }
         auto next=gdl::map_pad_inputs(pads,use_49way);
-        for(unsigned p=0;p<4;++p)
-            next.analog[p]=gdl::analog_movement(pads[p],settings.smooth_analog&&!network,settings.analog_deadzone[platform.config_player(p)]);
+        for(unsigned p=0;p<4;++p) {
+            const int dz=(ai_seats&(1u<<p))?0:settings.analog_deadzone[platform.config_player(p)];
+            next.analog[p]=gdl::analog_movement(pads[p],settings.smooth_analog&&!network,dz);
+        }
         // Same isolation as the player controls: nothing while the PC menu is
         // open or while a control held at its closing is still down.
         if(!network&&!state.settings_open&&!state.gameplay_release_pending)next.system&=uint16_t(~gdl::operator_system_mask(held));
@@ -920,23 +1030,18 @@ class LiveInput {
         next.ingame_notifications=settings.ingame_notifications||network;
         next.health_gold=network?0.0f:settings.health_gold_cost;
         next.boss_pace=network?0u:gdl::boss_pace::mode_of(settings.boss_pace);   // peers keep the arcade table
-        next.game_rate=network?0u:gdl::game_rate::mode_of(settings.game_rate);   // peers keep the arcade cadence
         return next;
     }
     // Start Game and Add Health (docs/pc_front_end.md): the presses a player
     // would make, on that player's own inputs, timed in game time: a coin while
     // the game shows no credit, then START, and for Start Game a check that the
     // player joined (else another coin and START, at most three tries). UI thread.
-    struct Injection {
-        int player=-1;bool start_game=false,force_coin=false;
-        enum Phase {Wait,Decide,CoinDown,CoinGap,StartDown,Verify} phase=Wait;
-        uint64_t until=0;unsigned coins=0,tries=0;
-    } injection;
+    using Injection=gdl::JoinQueue::Injection;
+    gdl::JoinQueue joins;
     // Joining (docs/save_game.md): a player's coin or START reaches the game only for a player in the game or with a hero
-    // (a seat). Anyone else asks for a hero first (join_asks_, taken by the front end), and nobody's coin or START does
+    // (a seat). Anyone else asks for a hero first (queued for the front end), and nobody's coin or START does
     // anything outside a game: the title is P1's menu.
     std::array<bool,4> start_held_{};
-    std::vector<int> join_asks_;
     void intercept_joins(std::array<gdl::PadState,4> &pads) {
         const uint32_t status=platform.game_status(),joined=g_players_joined.load(std::memory_order_relaxed);
         const bool running=(status&gdl::Platform::StatusValid)&&(status&gdl::Platform::StatusGameRunning);
@@ -953,22 +1058,27 @@ class LiveInput {
             // held back so the arcade never starts a game past the hero flow. The title, when shown, blocks all input.
             const uint32_t held_back=running?keys:uint32_t(gdl::Start);
             pad.buttons&=~held_back;pad.digital_buttons&=~held_back;
-            if(edge&&running)join_asks_.push_back(p);
+            if(edge&&running)joins.ask(p);
         }
     }
     // Couch join (docs/pc_front_end.md): players who claimed a slot on the title, in order.
     // Each gets the same coin / START / verify sequence on its own inputs, one after the other.
-    std::deque<int> queued_joins;
     std::vector<int> failed_joins;
     void inject(std::array<gdl::PadState,4> &pads) {
-        auto &j=injection;
-        if(j.player<0&&!queued_joins.empty()){
-            j=Injection{};j.player=queued_joins.front();j.start_game=true;queued_joins.pop_front();
-        }
+        joins.advance();
+        auto &j=joins.active;
         if(j.player<0)return;
         const uint64_t now=guest_cycles.load(std::memory_order_relaxed)/250000u;
         const uint32_t status=platform.game_status();
         const unsigned credits=(status>>gdl::Platform::StatusCreditsShift)&0xFFu;
+        // Bind the entire sequence to the requesting controller. A guest
+        // leaving mid-purchase must never redirect START to another player.
+        const bool network=platform.multiplayer_active();
+        if(!j.routed(network,network?platform.controller_of_seat(unsigned(j.player)):j.player)||
+           (!j.start_game&&!(status&(0x10u<<j.player)))){
+            j={};
+            return;
+        }
         auto finish=[&](const char *how){
             std::ostringstream line;  // one write: the simulation thread logs at the same time
             line<<(j.start_game?"Start Game: ":"Add health: ")<<how<<" (player "<<j.player+1<<", "<<j.coins<<" coin(s) inserted)\n";
@@ -1008,7 +1118,7 @@ class LiveInput {
             break;
         }
         static constexpr uint32_t coin=gdl::Coin,start=gdl::Start;
-        const auto input_player=platform.multiplayer_active()?std::size_t(0):std::size_t(j.player);
+        const auto input_player=std::size_t(j.controller);
         if(j.phase==Injection::CoinDown)pads[input_player].buttons|=coin;
         if(j.phase==Injection::StartDown)pads[input_player].buttons|=start;
     }
@@ -1017,6 +1127,7 @@ class LiveInput {
     std::mutex pending_mutex;
     std::condition_variable pending_ready;
     std::array<gdl::PadState,4> net_pads_{};bool has_net_pad_=false; // this PC's latest shaped pads for the network (pending_mutex)
+    std::array<gdl::PadState,4> shaped_pads_{},pending_pads_{}; // the authoritative pads behind `pending`
     // The multiplayer service wakes the guest thread when input or ticks arrive; the link
     // outlives this object, so a wake racing the destructor finds no owner instead of a dangling one.
     struct WakeLink {std::mutex mutex;LiveInput* owner=nullptr;};
@@ -1025,38 +1136,9 @@ class LiveInput {
     // never of this PC's local settings, or peers would simulate different games. Use the same
     // deterministic home-play defaults as single player (smooth analog per-player via PadState::flags,
     // free play, gold health, no continue countdown, balanced boss pace) across all peers.
-    // Online stick vector (smooth analog). gdl::analog_movement's std::hypot / std::atan2 are not required to round
-    // alike in every C library and on every CPU, and the result is written into guest memory (apply_analog_movement):
-    // two peers could feed the game floats one bit apart and drift out of lockstep. This one is integers only (a
-    // CORDIC), then exact conversions, so every peer gets the same bits. Same meaning as analog_movement with dead
-    // zone 0: angle atan2(-x,y), strength min(radius,1).
-    static gdl::AnalogMovement network_analog(const gdl::PadState &pad) {
-        if(!(pad.flags&gdl::kPadSmoothAnalog)||!pad.connected||(pad.digital_buttons&(gdl::Up|gdl::Down|gdl::Left|gdl::Right)))return {};
-        gdl::AnalogMovement result;result.active=true;
-        const auto unit=[](std::int64_t v){return v*(std::int64_t(1)<<30)/(v<0?32768:32767);};   // Q30, -1..1
-        const std::int64_t ux=unit(pad.x),uy=unit(pad.y);
-        if(!ux&&!uy)return result;
-        const std::uint64_t square=std::uint64_t(ux*ux)+std::uint64_t(uy*uy);   // <= 2^61
-        std::uint64_t root=0;
-        for(std::uint64_t bit=std::uint64_t(1)<<31;bit;bit>>=1){const std::uint64_t t=root|bit;if(t*t<=square)root=t;}
-        // An integer below 2^53 over a power of two is exact in double; the one rounding left is double -> float.
-        result.strength=float(double(std::min<std::uint64_t>(root,std::uint64_t(1)<<30))/1073741824.0);
-        static constexpr std::int64_t kAtan[36]={   // atan(2^-i) * 2^40
-            863554413089ll,509785937287ll,269356888665ll,136729762476ll,68630207382ll,34348560106ll,17178471287ll,8589759836ll,
-            4294945451ll,2147480917ll,1073741483ll,536870869ll,268435451ll,134217727ll,67108864ll,33554432ll,16777216ll,8388608ll,
-            4194304ll,2097152ll,1048576ll,524288ll,262144ll,131072ll,65536ll,32768ll,16384ll,8192ll,4096ll,2048ll,1024ll,512ll,256ll,128ll,64ll,32ll};
-        constexpr std::int64_t kPi=3454217652358ll;    // pi * 2^40
-        std::int64_t cx=uy*16384,cy=-ux*16384,angle=0;  // atan2(cy,cx)
-        if(cx<0){angle=cy<0?-kPi:kPi;cx=-cx;cy=-cy;}
-        for(int i=0;i<36&&cy;++i) {
-            // Signed shifts are arithmetic (C++20): the same on every peer.
-            const std::int64_t sx=cx>>i,sy=cy>>i;
-            if(cy>0){cx+=sy;cy-=sx;angle+=kAtan[i];}
-            else{cx-=sy;cy+=sx;angle-=kAtan[i];}
-        }
-        result.angle=float(double(angle)/1099511627776.0);
-        return result;
-    }
+    // Online stick vector (smooth analog): integers only, the same bits on every peer and in every FPU rounding
+    // mode (network_analog.h).
+    static gdl::AnalogMovement network_analog(const gdl::PadState &pad) {return gdl::net::network_analog(pad);}
     static gdl::GauntdlInputs network_inputs(const std::array<gdl::PadState,4> &pads) {
         auto next=gdl::map_pad_inputs(pads,true);
         for(unsigned p=0;p<4;++p)next.analog[p]=network_analog(pads[p]);
@@ -1064,7 +1146,7 @@ class LiveInput {
         next.code_characters=0;
         for(unsigned p=0;p<4;++p)if(pads[p].flags&gdl::kPadCodeCharacters)next.code_characters|=uint8_t(1u<<p);
         next.free_play=true;next.continue_countdown=false;next.console_saves=false;next.ingame_notifications=false;
-        next.health_gold=0.5f;next.boss_pace=gdl::boss_pace::mode_of("balanced");next.game_rate=0u;
+        next.health_gold=0.5f;next.boss_pace=gdl::boss_pace::mode_of("balanced");
         return next;
     }
     std::atomic<std::uint64_t> network_origin_{std::numeric_limits<std::uint64_t>::max()};
@@ -1133,27 +1215,57 @@ public:
     std::chrono::steady_clock::time_point quit_deadline_{},quit_settled_{},pause_hold_{};
     // UI thread. False while one is still running.
     bool request_start(int player,bool start_game) {
-        if(player<0||player>3||injection.player>=0||!queued_joins.empty()||external_input)return false;   // player indexes the pad and status bit arrays
-        injection=Injection{};injection.player=player;injection.start_game=start_game;
-        return true;
+        if(player<0||player>3||external_input)return false;
+        const bool network=platform.multiplayer_active();
+        return joins.begin(player,start_game,network,network?platform.controller_of_seat(unsigned(player)):player);
     }
     // Couch join: queue a player's start (false: already queued or being pressed in).
     bool queue_start(int player) {
-        if(external_input||player<0||player>3)return false;
-        if(injection.player==player&&injection.start_game)return false;
-        if(std::find(queued_joins.begin(),queued_joins.end(),player)!=queued_joins.end())return false;
-        queued_joins.push_back(player);
-        return true;
+        return !external_input&&joins.enqueue(player,false);
     }
     // Guest thread, after poll_guest: seats empty in the tick just applied (0 offline).
-    std::uint16_t unseated_players() const {return std::uint16_t(~guest_seated_&kAllSeated);}
-    int joining_player() const {return injection.player>=0&&injection.start_game?injection.player:-1;}
-    bool join_busy() const {return injection.player>=0||!queued_joins.empty();}
+    std::uint16_t unseated_players() const {return std::uint16_t((~guest_seated_&kAllSeated)|left_over_);}
+    // Guest thread: before the party's first checkpoint the host's AI heroes leave (companion_exit.h); the ones that
+    // could not travel with it as a mask, the same on every peer.
+    void dismiss_companions(unsigned seats){dismissed_=uint8_t(seats&15u);}
+    // The seats this PC's companions played in its own game, until a party's checkpoint replaces that game.
+    unsigned offline_companions() const {return offline_companions_.load(std::memory_order_relaxed);}
+    void clear_offline_companions(){offline_companions_.store(0,std::memory_order_relaxed);}
+    bool companions_dismissed() const {return dismissed_!=0;}
+    void set_left_over_companions(unsigned seats){left_over_=uint8_t(seats&15u);}
+    unsigned left_over_companions() const {return left_over_;}
+    int joining_player() const {return joins.active.start_game?joins.active.player:-1;}
+    bool join_busy() const {return joins.busy();}
     std::vector<int> take_failed_joins(){auto failed=std::move(failed_joins);failed_joins.clear();return failed;}
-    std::vector<int> take_join_asks(){auto asks=std::move(join_asks_);join_asks_.clear();return asks;}
+    int next_join_ask(){
+        if(platform.multiplayer_active()||!(platform.game_status()&gdl::Platform::StatusGameRunning)){
+            joins.profiles.clear();
+            return -1;
+        }
+        return joins.next_profile(g_players_joined.load(std::memory_order_relaxed));
+    }
     std::atomic<bool> join_screen_open{false};   // a joining player names their hero: the game holds still
-    void cancel_injection(){injection=Injection{};queued_joins.clear();}
+    void cancel_injection(){joins={};}
     void set_input_without_focus(bool enabled){input_without_focus=enabled;}
+    std::unique_ptr<gdl::Companions> companions_;   // UI thread (shape_inputs)
+    // Publish offline dismissals together with the pads that relinquish the seat.
+    std::uint8_t shaped_leaving_=0,pending_leaving_=0,guest_leaving_=0;
+    std::uint16_t companion_leaving() const {return guest_leaving_;}
+    std::uint8_t dismissed_=0,left_over_=0;   // guest thread
+    std::atomic<std::uint8_t> offline_companions_{0};
+    void retire_companions(const gdl::Machine &machine) {
+        guest_leaving_=dismissed_;
+        // Every player's controls released; the cabinet switches and play style stay as they were.
+        const auto idle=gdl::map_pad_inputs({},use_49way);
+        input.pressed=idle.pressed;input.axis_x=idle.axis_x;input.axis_y=idle.axis_y;input.analog=idle.analog;
+        input.companion_choices={};
+        input.system|=uint16_t(0x0001|0x0002|0x0080|0x0100|0x0004|0x0020|0x0200|0x0400);   // coin and START up
+        gdl::finish_abandoned_choices(input.pressed,dismissed_,[&](uint32_t a){return guest_word(machine,a);});
+        gdl::set_analog_movement(input.analog);
+        auto ports=input.sio_ports();
+        if(!gdl_hardware_set_sio_8way_inputs(ports.data(),ports.size()))throw std::runtime_error(gdl_hardware_last_error());
+    }
+    void set_companions(std::unique_ptr<gdl::Companions> c){companions_=std::move(c);}
     bool stopped() const{return pause.stopped();}
     std::chrono::steady_clock::duration wait_until_running() {
         return pause.wait([this](bool paused){platform.set_audio_paused(paused);});
@@ -1168,12 +1280,13 @@ public:
             if(!quit_saving_) {
                 quit_saving_=true;quit_deadline_=now+std::chrono::seconds(4);quit_settled_=clock::time_point{};
                 const auto &s=platform.settings();
-                if(s.console_saves&&!platform.multiplayer_active()&&(platform.game_status()&gdl::Platform::StatusGameRunning)) {
+                if(s.console_saves&&!g_online_saves_held.load()&&!platform.multiplayer_active()&&(platform.game_status()&gdl::Platform::StatusGameRunning)) {
                     gdl::console::request_save(15u);platform.hide();
                     std::cout<<"Play saves: saving the heroes in play before closing"<<std::endl;
                 }
             }
-            if(!gdl::console::save_busy()&&quit_settled_==clock::time_point{})quit_settled_=now+std::chrono::milliseconds(400);
+            if(gdl::console::save_busy())quit_settled_={};
+            else if(quit_settled_==clock::time_point{})quit_settled_=now+std::chrono::milliseconds(400);
             if(now>=quit_deadline_||(quit_settled_!=clock::time_point{}&&now>=quit_settled_)){request_stop();return false;}
             pause.set_paused(false);
             return true;
@@ -1183,7 +1296,7 @@ public:
         if(!platform.multiplayer_active()) {
             std::lock_guard lock(pending_mutex);
             network_origin_.store(std::numeric_limits<std::uint64_t>::max(),std::memory_order_release);
-            has_pending_network_=false;
+            has_pending_network_=has_net_pad_=false;
         }
         auto next=shape_inputs();
         if(next) {
@@ -1196,9 +1309,11 @@ public:
                         pending_network_tick_=shaped_network_tick_;
                         has_pending_network_=true;
                         pending_seated_=shaped_seated_;
+                        pending_pads_=shaped_pads_;
                     }
                 } else {
                     pending=std::move(*next);
+                    pending_leaving_=shaped_leaving_;
                 }
             }
             pending_ready.notify_one();
@@ -1208,7 +1323,7 @@ public:
         const auto now=std::chrono::steady_clock::now();
         if(paused&&!pause_seen_) {
             pause_hold_=now+std::chrono::milliseconds(600);
-            if(platform.settings().console_saves&&!platform.multiplayer_active()&&(platform.game_status()&gdl::Platform::StatusGameRunning))
+            if(platform.settings().console_saves&&!g_online_saves_held.load()&&!platform.multiplayer_active()&&(platform.game_status()&gdl::Platform::StatusGameRunning))
                 gdl::console::request_save(15u);
         }
         pause_seen_=paused;
@@ -1219,7 +1334,7 @@ public:
     void reset_network_clock() {
         std::lock_guard lock(pending_mutex);
         network_origin_.store(std::numeric_limits<uint64_t>::max(),std::memory_order_release);
-        guest_cycles.store(0,std::memory_order_relaxed);has_pending_network_=false;++network_generation_;
+        guest_cycles.store(0,std::memory_order_relaxed);has_pending_network_=has_net_pad_=false;++network_generation_;
         applied_network_valid_=applied_network_fresh_=false;   // guest thread (the checkpoint work runs on it)
     }
     // Guest thread, after poll_guest: the tick this poll applied for the first time, when it is one the party
@@ -1228,9 +1343,17 @@ public:
         if(!applied_network_fresh_||!applied_network_tick_||applied_network_tick_%gdl::net::kStateHashIntervalTicks)return std::nullopt;
         return applied_network_tick_;
     }
-    bool poll_guest(bool boot_skip=false) {
+    bool poll_guest(const gdl::Machine& machine,bool boot_skip=false) {
         if(stopped())return false;
-        if(platform.multiplayer_synchronizing())return true;
+        // Only a completed poll can publish departures or a fresh state hash.
+        applied_network_fresh_=false;
+        guest_seated_=kAllSeated;
+        guest_leaving_=0;
+        if(platform.multiplayer_synchronizing()) {
+            if(dismissed_)retire_companions(machine);
+            return true;
+        }
+        dismissed_=0;
         const auto next_render=platform.requested_render_options();
         // Not while a party runs: the change brings every device up to date at an instruction only this PC picks.
         if(next_render!=render_options&&!(platform.multiplayer_active()||platform.multiplayer_launched()||platform.multiplayer_synchronizing())){
@@ -1241,7 +1364,10 @@ public:
         if(platform.multiplayer_active()) {
             const auto target=absolute_network_tick();
             std::unique_lock lock(pending_mutex);
-            while((!has_pending_network_||pending_network_tick_<target)&&!stopped()&&!platform.multiplayer_synchronizing()) {
+            while((!has_pending_network_||pending_network_tick_<target)&&!stopped()) {
+                // Disconnect clears has_pending_network_. No further tick
+                // will arrive on this timeline to release the guest thread.
+                if(!platform.multiplayer_active()||platform.multiplayer_synchronizing())return true;
                 // Advance the timeline here as soon as the tick can be played (inputs/ticks
                 // arrived: the service wakes this wait), not at the next UI frame.
                 if(has_net_pad_&&network_origin_.load(std::memory_order_acquire)!=std::numeric_limits<std::uint64_t>::max()) {
@@ -1253,28 +1379,41 @@ public:
                     if(has_pending_network_&&pending_network_tick_>=target)break; // the UI thread got it
                     if(authoritative&&platform.multiplayer_active()) {
                         pending=network_inputs(*authoritative);pending_network_tick_=target;
+                        pending_pads_=*authoritative;
                         has_pending_network_=true;pending_seated_=seated;break;
                     }
                 }
                 pending_ready.wait_for(lock,std::chrono::milliseconds(2));
             }
             if(stopped())return false;
+            if(!platform.multiplayer_active()||platform.multiplayer_synchronizing())return true;
             input=pending;
             guest_seated_=pending_seated_;
             // Fresh only when this very tick's authoritative pads were applied (not when the wait ended because a
             // party synchronization began).
             applied_network_fresh_=has_pending_network_&&pending_network_tick_==target&&
                 (!applied_network_valid_||applied_network_tick_!=target);
-            if(applied_network_fresh_){applied_network_tick_=target;applied_network_valid_=true;}
+            if(applied_network_fresh_){
+                applied_network_tick_=target;applied_network_valid_=true;
+            }
+            // Every peer: an AI hero the first checkpoint still held gets nobody's controls until it is out.
+            if(left_over_&=uint8_t(guest_word(machine,0x8021CC44u)&15u)) {
+                auto pads=pending_pads_;
+                for(unsigned p=0;p<4;++p)if((left_over_>>p)&1u)pads[p]={};
+                input=network_inputs(pads);
+            }
         } else {
             std::lock_guard<std::mutex> lock(pending_mutex);
             input=pending;
-            guest_seated_=kAllSeated;
+            guest_leaving_=pending_leaving_;
             applied_network_valid_=applied_network_fresh_=false;
         }
         const bool unlock_characters=input.unlock_characters; // kept through the fast-boot input below
-        const uint8_t code_characters=input.code_characters;
-        g_console_style={input.free_play,input.continue_countdown,input.console_saves,input.ingame_notifications,input.health_gold,input.boss_pace,input.game_rate};
+        uint8_t code_characters=input.code_characters;
+        // Enable the select and model hooks for AI seats even when human code picks are off.
+        gdl::code_characters::companion_choices=input.companion_choices;
+        for(unsigned p=0;p<4;++p)if(input.companion_choices[p])code_characters|=uint8_t(1u<<p);
+        g_console_style={input.free_play,input.continue_countdown,input.console_saves,input.ingame_notifications,input.health_gold,input.boss_pace};
         if(g_fast_boot.load(std::memory_order_relaxed)&&!platform.multiplayer_active()) {
             // Use the arcade's own skip input, never coin/start or guest RAM writes.
             // Read the state on this thread so the button releases before gameplay.
@@ -1282,6 +1421,8 @@ public:
             if(boot_skip)boot_pads[0].buttons=gdl::Attack;
             input=gdl::map_pad_inputs(boot_pads,use_49way); // cached: Platform::apply may replace settings on another thread
         }
+        if(!demo_port)gdl::finish_abandoned_choices(input.pressed,unseated_players()|guest_leaving_,
+            [&](uint32_t a){return guest_word(machine,a);});
         auto ports=input.sio_ports();
         gdl::set_analog_movement(input.analog);
         {   // Turning the cheat off restores the arcade rule at once: only twins the
@@ -1467,7 +1608,7 @@ struct PlaySaves {
     std::string cmos,pic,overlay;
     std::vector<uint8_t> last_cmos,last_pic;   // what the files hold (confirmed written, or read at start)
     std::chrono::steady_clock::time_point next=std::chrono::steady_clock::now()+std::chrono::seconds(30);
-    uint64_t writes=0;bool failure_reported=false;
+    uint64_t writes=0,failures=0;
     bool active()const{return !cmos.empty();}
     // The disk overlay (saved heroes, high scores) is checked every 2 s: a hero the game saved at an
     // exit or a game over reaches the file within 2 s. Unchanged, the check writes nothing and (IdeController::save_overlay)
@@ -1475,25 +1616,31 @@ struct PlaySaves {
     std::chrono::steady_clock::time_point next_overlay=std::chrono::steady_clock::now()+std::chrono::seconds(2);
     // The writes themselves run on the SaveWriter thread (runtime/save_writer.h): this thread copies the bytes. A NVRAM image
     // in flight is kept until the writer reports it, because only then is it "the file's content" for the exit-time check.
-    struct Sub {uint64_t ticket;std::vector<uint8_t> bytes;};
+    struct Sub {uint64_t ticket;std::shared_ptr<const std::vector<uint8_t>> bytes;};
     std::vector<Sub> subs_cmos,subs_pic;
-    void report(const std::string &error){
-        if(!failure_reported)std::cerr<<"Periodic save failed (the game continues; saving is retried at exit): "<<error<<std::endl;
-        failure_reported=true;
+    std::vector<uint8_t> scratch_cmos,scratch_pic;
+    void report(const std::string &error,unsigned part=gdl::save_health::snapshot){
+        gdl::save_health::failed.fetch_or(part);
+        if(!failures++)std::cerr<<"Periodic save failed (saving will be retried): "<<error<<std::endl;
     }
     // Simulation thread: what the writer has finished since the last call.
     void pump(gdl::Machine &machine) {
         for(auto &result:gdl::SaveWriter::get().take_results()) {
             const bool is_cmos=result.key.rfind("cmos:",0)==0,is_pic=result.key.rfind("pic:",0)==0;
-            if(!is_cmos&&!is_pic){if(!result.ok&&!result.superseded)report(result.error);continue;}   // the overlay
+            const unsigned part=is_cmos?gdl::save_health::cmos:is_pic?gdl::save_health::pic:gdl::save_health::overlay;
+            if(!result.superseded){
+                if(result.ok)gdl::save_health::failed.fetch_and(~part);
+                else report(result.error,part);
+            }
+            if(!is_cmos&&!is_pic)continue;
             auto &subs=is_cmos?subs_cmos:subs_pic;
             const auto it=std::find_if(subs.begin(),subs.end(),[&](const Sub &s){return s.ticket==result.ticket;});
             if(it==subs.end())continue;
             if(result.ok) {
-                if(is_cmos){machine.nvram_path=cmos;machine.nvram_file_bytes=it->bytes;last_cmos=it->bytes;}
-                else {machine.pic_nvram_path=pic;machine.pic_nvram_file_bytes=it->bytes;last_pic=it->bytes;}
+                if(is_cmos){machine.nvram_path=cmos;machine.nvram_file_bytes=*it->bytes;last_cmos=*it->bytes;}
+                else {machine.pic_nvram_path=pic;machine.pic_nvram_file_bytes=*it->bytes;last_pic=*it->bytes;}
                 ++writes;
-            }else if(!result.superseded)report(result.error);
+            }
             subs.erase(it);
         }
     }
@@ -1503,10 +1650,6 @@ struct PlaySaves {
         if(!active())return;
         gdl::SaveWriter::get().flush();
         pump(machine);
-    }
-    static bool pending(const std::vector<Sub> &subs,const std::vector<uint8_t> &bytes){
-        for(const auto &s:subs)if(s.bytes==bytes)return true;
-        return false;
     }
     void periodic(gdl::Machine &machine,bool now_all=false) {
         const auto now=std::chrono::steady_clock::now();
@@ -1522,106 +1665,131 @@ struct PlaySaves {
         }
         next=now+std::chrono::seconds(30);next_overlay=now+std::chrono::seconds(2);
         try {
-            std::vector<uint8_t> bytes(32768);
-            if(gdl_hardware_copy_nvram(bytes.data(),bytes.size())&&bytes!=last_cmos&&!pending(subs_cmos,bytes)) {
-                const std::string path=cmos;auto copy=bytes;
-                const uint64_t ticket=gdl::SaveWriter::get().submit("cmos:"+path,[path,copy=std::move(copy)]{gdl::write_file_atomically(path,copy);});
-                subs_cmos.push_back({ticket,std::move(bytes)});
+            if(scratch_cmos.size()!=32768)scratch_cmos.resize(32768);
+            // Only the newest queued snapshot will win, including when the bytes revert to the last disk image.
+            if(!gdl_hardware_copy_nvram(scratch_cmos.data(),scratch_cmos.size()))throw std::runtime_error(gdl_hardware_last_error());
+            const auto &ref_cmos=subs_cmos.empty()?last_cmos:*subs_cmos.back().bytes;
+            if(scratch_cmos!=ref_cmos) {
+                const std::string path=cmos;
+                auto snapshot=std::make_shared<std::vector<uint8_t>>(scratch_cmos);
+                const uint64_t ticket=gdl::SaveWriter::get().submit("cmos:"+path,[path,snapshot]{gdl::write_file_atomically(path,*snapshot);});
+                subs_cmos.push_back({ticket,std::move(snapshot)});
             }
-            bytes.assign(256,0);
-            if(gdl_hardware_copy_pic_nvram(bytes.data(),bytes.size())&&bytes!=last_pic&&!pending(subs_pic,bytes)) {
-                const std::string path=pic;auto copy=bytes;
-                const uint64_t ticket=gdl::SaveWriter::get().submit("pic:"+path,[path,copy=std::move(copy)]{gdl::write_file_atomically(path,copy);});
-                subs_pic.push_back({ticket,std::move(bytes)});
+            if(scratch_pic.size()!=256)scratch_pic.resize(256);
+            if(!gdl_hardware_copy_pic_nvram(scratch_pic.data(),scratch_pic.size()))throw std::runtime_error(gdl_hardware_last_error());
+            const auto &ref_pic=subs_pic.empty()?last_pic:*subs_pic.back().bytes;
+            if(scratch_pic!=ref_pic) {
+                const std::string path=pic;
+                auto snapshot=std::make_shared<std::vector<uint8_t>>(scratch_pic);
+                const uint64_t ticket=gdl::SaveWriter::get().submit("pic:"+path,[path,snapshot]{gdl::write_file_atomically(path,*snapshot);});
+                subs_pic.push_back({ticket,std::move(snapshot)});
             }
             // Cheap: the disk identity is known without hashing the image, and
             // an overlay with no new sector data since its last save is skipped.
             if(!gdl_hardware_save_disk_overlay(overlay.c_str()))throw std::runtime_error(gdl_hardware_last_error());
+            gdl::save_health::failed.fetch_and(~gdl::save_health::snapshot);
         }catch(const std::exception &error) {
             report(error.what());
         }
         if(now_all)flush(machine);
     }
 };
-// Start of a play session: a copy of the three save files in <saves>/autobackup/<date-time>/, newest five kept,
-// so a bad save can be undone by copying a set back (docs/console_play.md).
+// Keep a complete set before each launch or wipe. A failed launch must not
+// rotate out known good sets just because the player tried starting again.
 static void backup_play_saves(const std::filesystem::path &root,bool before_wipe=false) {
-    std::error_code ec;
-    const char *names[]={"disk.gdlovl","timekeeper.bin","pic_nvram.bin","profile.txt"};
-    bool any=false;for(const char *n:names)any=any||std::filesystem::is_regular_file(root/n,ec);
-    if(!any)return;
-    const std::time_t t=std::time(nullptr);std::tm tm{};
-#ifdef _WIN32
-    localtime_s(&tm,&t);
-#else
-    localtime_r(&t,&tm);
-#endif
-    char stamp[32];std::strftime(stamp,sizeof stamp,"%Y%m%d-%H%M%S",&tm);
-    const auto base=root/"autobackup",dir=base/((before_wipe?"wipe-":"")+std::string(stamp));
-    std::filesystem::create_directories(dir,ec);
-    if(ec){std::cerr<<"Save backup skipped: "<<ec.message()<<"\n";return;}
-    for(const char *n:names)if(std::filesystem::is_regular_file(root/n,ec))std::filesystem::copy_file(root/n,dir/n,std::filesystem::copy_options::overwrite_existing,ec);
-    // Wipe backups live in autobackup/wipe-*: ordinary launch backups never rotate them out.
-    std::vector<std::filesystem::path> sets;
-    for(const auto &entry:std::filesystem::directory_iterator(base,ec))
-        if(entry.is_directory(ec)&&(entry.path().filename().string().rfind("wipe-",0)==0)==before_wipe)sets.push_back(entry.path());
-    std::sort(sets.begin(),sets.end());
-    while(sets.size()>5){std::filesystem::remove_all(sets.front(),ec);sets.erase(sets.begin());}
-    std::cout<<"Play saves: backed up to "<<dir.string()<<std::endl;
+    try{
+        const auto dir=gdl::save_backups::copy(root,before_wipe);
+        if(dir.empty())return;
+        std::cout<<"Play saves: backed up to "<<dir.string()<<std::endl;
+        gdl::save_backups::rotate(dir,before_wipe);
+    }catch(const std::exception &e){
+        if(before_wipe)throw;
+        std::cerr<<"Save backup failed: "<<e.what()<<"\n";
+    }
 }
 // ---- The save (docs/save_game.md). Simulation thread.
 // The blocks the game packed for this PC's seated heroes since the last call go into the save.
 static void profile_capture(gdl::Machine &machine,unsigned owned) {
     const gdl::console::Ram ram{machine.ram.data(),machine.ram.size()};
-    for(const auto &c:gdl::profile_play::poll(ram,owned)) {
-        gdl::profile::note_block(c.name,c.block,c.pending);
-        std::cout<<"Save: "<<c.name<<" (player "<<c.slot+1<<") progress kept"<<(c.pending?" for this PC's save, written into the game when the hero next plays here":"")<<std::endl;
+    const auto captures=gdl::profile_play::poll(ram,owned);
+    if(!captures.empty()&&gdl::profile::note_blocks(captures)&&!gdl::profile::folder().empty()){
+        for(const auto &c:captures)
+            std::cout<<"Save: "<<c.name<<" (player "<<c.slot+1<<") progress kept in profile.txt\n";
+    }
+    static std::chrono::steady_clock::time_point retry{};
+    const auto now=std::chrono::steady_clock::now();
+    if(now>=retry){
+        retry=now+std::chrono::seconds(2);
+        gdl::profile::flush();
     }
 }
+#ifdef GDL_HAS_SDL
 // The timekeeper RAM as a new board has it (every byte 0xFF, the clock registers kept).
 static void factory_nvram() {
     std::vector<uint8_t> bytes(32768);
-    if(!gdl_hardware_copy_nvram(bytes.data(),bytes.size()))return;
+    if(!gdl_hardware_copy_nvram(bytes.data(),bytes.size()))throw std::runtime_error(gdl_hardware_last_error());
     std::fill(bytes.begin(),bytes.begin()+0x7FF0,uint8_t(0xFF));
-    if(!gdl_hardware_load_nvram(bytes.data(),bytes.size()))std::cerr<<"Save: the blank CMOS was refused: "<<gdl_hardware_last_error()<<"\n";
+    if(!gdl_hardware_load_nvram(bytes.data(),bytes.size()))throw std::runtime_error(gdl_hardware_last_error());
 }
-static std::vector<uint8_t> read_whole(const std::string &path,size_t size) {
-    std::ifstream in(std::filesystem::u8path(path),std::ios::binary);
-    std::vector<uint8_t> bytes(size);
-    if(!in||!in.read(reinterpret_cast<char*>(bytes.data()),std::streamsize(size)))return {};
-    return bytes;
+// Finish local writes before adopting a party checkpoint, including a first
+// session that hasn't reached the 30 s CMOS/PIC interval yet.
+static void hold_local_saves(gdl::Machine &machine,PlaySaves &saves) {
+    if(g_online_saves_held.load())return;
+    if(saves.active()){
+        saves.flush(machine);
+        const auto failures=saves.failures;
+        saves.periodic(machine,true);
+        if(saves.failures!=failures||saves.last_cmos.size()!=32768||saves.last_pic.size()!=256)
+            throw std::runtime_error("Cannot preserve local saves before joining the party.");
+    }
+    g_online_saves_held.store(true);
 }
-// After a party: the board goes back to this PC's own saves (the party ran on the host's).
+// Run only after the board reset has cancelled party IDE transfers. A failed
+// restore must keep the write guard up, never write the host's state locally.
 static void reload_local_saves(gdl::Machine &machine,PlaySaves &saves) {
-    saves.flush(machine);   // files are read back below: background writes first
-    std::error_code ec;
-    if(std::filesystem::is_regular_file(std::filesystem::u8path(saves.overlay),ec)) {
-        if(!gdl_hardware_load_disk_overlay(saves.overlay.c_str()))std::cerr<<"Save: the disk overlay could not be reloaded: "<<gdl_hardware_last_error()<<"\n";
-    } else gdl_hardware_discard_disk_overlay();
-    if(auto cmos=read_whole(saves.cmos,32768);!cmos.empty()&&gdl_hardware_load_nvram(cmos.data(),cmos.size())){machine.nvram_file_bytes=cmos;saves.last_cmos=std::move(cmos);}
-    else{factory_nvram();saves.last_cmos.clear();}
-    if(auto pic=read_whole(saves.pic,256);!pic.empty()&&gdl_hardware_load_pic_nvram(pic.data(),pic.size())){machine.pic_nvram_file_bytes=pic;saves.last_pic=std::move(pic);}
+    machine.load_disk_overlay(saves.overlay);
+    machine.load_nvram_image(saves.cmos);
+    machine.load_pic_nvram_image(saves.pic);
+    saves.last_cmos=machine.nvram_file_bytes;
+    saves.last_pic=machine.pic_nvram_file_bytes;
     std::cout<<"Save: the party is over; this PC's own saves are back"<<std::endl;
 }
 // New Game over a save: a copy goes to <saves>/autobackup, then the board starts from blank saves and no heroes.
 static void wipe_saves(gdl::Machine &machine,PlaySaves &saves) {
     saves.flush(machine);   // a background write must not recreate a file this erases, nor land after it
-    std::error_code ec;
     const auto root=std::filesystem::u8path(saves.overlay).parent_path();
     if(saves.active()) {
         backup_play_saves(root,true);
-        for(const char *name:{"disk.gdlovl","timekeeper.bin","heroes.txt"})std::filesystem::remove(root/name,ec);
+        // All or nothing: every file is moved aside first, so a file another program holds open stops New Game with the
+        // save exactly as it was, not with some of its files gone (the removal used to throw part-way).
+        std::vector<std::pair<std::filesystem::path,std::filesystem::path>> moved;
+        for(const char *name:{"disk.gdlovl","timekeeper.bin","heroes.txt","heroes.txt.bak"}) {
+            const auto from=root/name;auto aside=from;aside+=".wiping";
+            std::error_code ec;
+            if(!std::filesystem::exists(std::filesystem::symlink_status(from,ec)))continue;
+            std::filesystem::rename(from,aside,ec);
+            if(ec) {
+                const std::string why=ec.message();
+                for(auto it=moved.rbegin();it!=moved.rend();++it){std::error_code back;std::filesystem::rename(it->second,it->first,back);}
+                throw std::runtime_error(std::string("New Game could not erase ")+name+" ("+why+"). The save was left as it was.");
+            }
+            moved.emplace_back(from,aside);
+        }
+        for(const auto &entry:moved){std::error_code ec;std::filesystem::remove(entry.second,ec);}
         gdl::console::heroes_open((root/"heroes.txt").string());
     }
-    gdl_hardware_discard_disk_overlay();
+    if(!gdl_hardware_discard_disk_overlay())throw std::runtime_error(gdl_hardware_last_error());
     factory_nvram();
     machine.nvram_file_bytes.clear();saves.last_cmos.clear();
     gdl::profile::wipe();
-    if(!g_new_game_hero.empty()){gdl::profile::create(g_new_game_hero);g_new_game_hero.clear();}
+    if(!g_new_game_hero.empty()){
+        const auto created=gdl::profile::create(g_new_game_hero);
+        if(!created.ok)throw std::runtime_error(created.error);
+        g_new_game_hero.clear();
+    }
     gdl::profile_play::clear_seats();gdl::profile_play::reset_tracking();
     std::cout<<"Save: New Game - the save was erased (a copy is in "<<(root/"autobackup").string()<<")"<<std::endl;
 }
-#ifdef GDL_HAS_SDL
 // Play style (docs/console_play.md), simulation thread, every host poll of a play session.
 static void console_play_poll(gdl::Machine &machine,PlaySaves &saves,gdl::Platform *platform) {
     const auto &c=g_console_style;
@@ -1655,7 +1823,7 @@ static void console_play_poll(gdl::Machine &machine,PlaySaves &saves,gdl::Platfo
         platform->set_hint_players(health,in_level,cards);
         if(gdl_splitscreen||gdl::scene_render::split::g_minimal_hud.load(std::memory_order_relaxed))gdl::split_hud::publish(machine.ram.data(),machine.ram.size(),gdl::console::free_play(ram));
     }
-    gdl::console::entries_poll(ram,false);
+    if(!g_online_saves_held.load())gdl::console::entries_poll(ram,false);
     for(const auto &note:gdl::console::take_entry_notes())
         std::cout<<"Play style: player "<<note.player+1<<" "<<note.initials<<": "<<(note.known?"continues their saved hero":"starts a new hero, code entered for them")<<std::endl;
     static gdl::console::ContinueCounts seen_continues;
@@ -1669,13 +1837,13 @@ static void console_play_poll(gdl::Machine &machine,PlaySaves &saves,gdl::Platfo
     }
     static std::chrono::steady_clock::time_point next_autosave{};
     static uint64_t completed=0;
-    if(c.saves) {
+    if(c.saves&&!g_online_saves_held.load()) {
         const unsigned savable=gdl::console::savable_players(ram);
         if(!savable)next_autosave=now+std::chrono::seconds(60);   // a minute of play after entering a level
         else if(now>=next_autosave){gdl::console::request_save(savable);next_autosave=now+std::chrono::seconds(60);}
     }
     if(const uint64_t done=gdl::console::saves_completed();done!=completed&&!gdl::console::save_busy()) {
-        std::cout<<"Play saves: the game saved the heroes in play ("<<done-completed<<" commit"<<(done-completed==1?"":"s")<<")"<<std::endl;
+        std::cout<<"Play saves: the game completed "<<done-completed<<" hero commit"<<(done-completed==1?"":"s")<<std::endl;
         completed=done;if(!g_online_saves_held.load())saves.periodic(machine,true);
     }
 }
@@ -1878,10 +2046,12 @@ void __cdecl _cexit(void);
 }
 #else
 #include <unistd.h>
+#include <sys/resource.h>
 #if defined(__linux__)
 #include <sys/prctl.h>
 #endif
 #endif
+namespace gdl { void prefer_performance_cores_for_current_thread(); void release_performance_cores(unsigned long thread_id); }   // runtime.cpp
 namespace {
 class PreciseSleep {
 public:
@@ -1894,6 +2064,11 @@ public:
 #endif
     PreciseSleep(const PreciseSleep&)=delete;
     PreciseSleep& operator=(const PreciseSleep&)=delete;
+    // Keep polling controls between presentations, but don't sleep past
+    // the next UI tick. A plain 1 ms sleep can take a whole Windows tick.
+    void poll_wait(std::chrono::steady_clock::duration remaining){
+        sleep(std::min<std::chrono::steady_clock::duration>(remaining,std::chrono::milliseconds(1)));
+    }
     void sleep(std::chrono::steady_clock::duration length) {
         if(length<=std::chrono::steady_clock::duration::zero())return;
 #ifdef _WIN32
@@ -1912,15 +2087,83 @@ private:
 // A game: the system must not treat the process as background work (EcoQoS moves it to the efficiency
 // cores of a hybrid CPU and lowers its clock when the window is not in front) and must honour its timer
 // resolution request also while the window is hidden or covered.
+// A background start-up preparer that has written the castle checkpoint goes on to the fly-over checkpoints while the
+// player plays (and an attract-demo preparer is never waited for): from then on nobody waits for it, so it runs as
+// background work and never takes CPU time from the game (2026-12-17: it ran at normal priority after the title had
+// waited for it, its simulation thread above normal and EcoQoS explicitly off, beside the player's session).
+// Below-normal class, then background mode (very low I/O priority and low memory priority: its 17-24 MB checkpoint
+// writes and disk-image reads queue behind the game's level loads; background CPU scheduling), then EcoQoS (the
+// efficiency cores of a hybrid CPU). The simulation thread's raise (raise_thread_priority: base 7 in a below-normal
+// process, the same as the player's scene load workers) is taken back. A preparer cut short by the end of the
+// player's session loses nothing it finished: every checkpoint is written whole, and a later preparer only makes the
+// fly-overs that are still missing.
+std::atomic<bool> g_background_preparation{false};
+#ifdef _WIN32
+extern "C" {
+__declspec(dllimport) int __stdcall SetPriorityClass(void *process,unsigned long priority_class);
+__declspec(dllimport) unsigned long __stdcall GetCurrentThreadId(void);
+__declspec(dllimport) void *__stdcall OpenThread(unsigned long access,int inherit,unsigned long thread_id);
+__declspec(dllimport) int __stdcall GetSystemMetrics(int index);
+__declspec(dllimport) void *__stdcall GetDC(void *window);
+__declspec(dllimport) int __stdcall ReleaseDC(void *window,void *dc);
+__declspec(dllimport) int __stdcall GetDeviceCaps(void *dc,int index);
+}
+std::atomic<unsigned long> g_simulation_thread_id{0};
+#endif
+// The primary display's desktop mode before SDL is up, for the first start's smart defaults. They used to get the
+// settings defaults (1920x1080) and a literal 60 Hz, so apply_smart_base_defaults never saw a 1440p, 4K or high
+// refresh desktop and picked every resolution-dependent default (upscaler or native AA) for 1080p 60 Hz while the
+// borderless window then rendered at the real desktop size (2026-12-17 audit c_presets-2). The manifest makes the
+// process per-monitor DPI aware, so these are real pixels. A first start opens on the primary display.
+bool primary_display_mode(int &width,int &height,int &refresh_hz) {
+#ifdef _WIN32
+    const int w=GetSystemMetrics(0/*SM_CXSCREEN*/),h=GetSystemMetrics(1/*SM_CYSCREEN*/);
+    if(w<320||h<240)return false;
+    int hz=0;
+    if(void *dc=GetDC(nullptr)){hz=GetDeviceCaps(dc,116/*VREFRESH*/);ReleaseDC(nullptr,dc);}
+    width=w;height=h;refresh_hz=hz>1?hz:60;   // 0 or 1: the hardware default rate, reported as unknown
+    return true;
+#else
+    // Linux / macOS: the software renderer path, whose defaults do not depend on the display; the window follows it.
+    (void)width;(void)height;(void)refresh_hz;
+    return false;
+#endif
+}
+void enter_background_preparation() {
+    if(g_background_preparation.exchange(true))return;
+#ifdef _WIN32
+    SetPriorityClass(GetCurrentProcess(),0x00004000u/*BELOW_NORMAL_PRIORITY_CLASS*/);
+    SetPriorityClass(GetCurrentProcess(),0x00100000u/*PROCESS_MODE_BACKGROUND_BEGIN*/);
+    struct {unsigned long version,control_mask,state_mask;} throttling{1u,0x1u,0x1u}; // EXECUTION_SPEED on (EcoQoS)
+    SetProcessInformation(GetCurrentProcess(),4/*ProcessPowerThrottling*/,&throttling,sizeof throttling);
+    if(const unsigned long id=g_simulation_thread_id.load()) {
+        if(void *thread=OpenThread(0x0400u/*THREAD_SET_LIMITED_INFORMATION*/,0,id)){SetThreadPriority(thread,0/*THREAD_PRIORITY_NORMAL*/);CloseHandle(thread);}
+        gdl::release_performance_cores(id);
+    }
+#elif defined(__linux__)
+    // Linux applies a nice value per thread: every thread of the process now, and the threads made later inherit it.
+    std::error_code ec;
+    for(const auto &task:std::filesystem::directory_iterator("/proc/self/task",ec))
+        setpriority(PRIO_PROCESS,id_t(std::strtoul(task.path().filename().string().c_str(),nullptr,10)),10);
+#else
+    setpriority(PRIO_PROCESS,0,10);
+#endif
+    std::cout<<"Fast boot: the checkpoint preparation continues as background work"<<std::endl;
+}
 void request_game_scheduling() {
+    if(g_background_preparation.load())return;
 #ifdef _WIN32
     struct {unsigned long version,control_mask,state_mask;} throttling{1u,0x1u|0x4u,0u}; // EXECUTION_SPEED | IGNORE_TIMER_RESOLUTION, both off
     SetProcessInformation(GetCurrentProcess(),4/*ProcessPowerThrottling*/,&throttling,sizeof throttling);
 #endif
 }
 void raise_thread_priority() {
+    if(g_background_preparation.load())return;   // background work: nothing of it above normal
+    gdl::perf::name_thread("simulation");
 #ifdef _WIN32
+    g_simulation_thread_id.store(GetCurrentThreadId());
     SetThreadPriority(GetCurrentThread(),1/*THREAD_PRIORITY_ABOVE_NORMAL*/);
+    gdl::prefer_performance_cores_for_current_thread();   // runtime.cpp: high QoS, P-cores of a hybrid CPU
 #else
     // Linux: the simulation thread decides the frame rate; a desktop's background work must not preempt it
     // (rtkit / setpriority through SDL; refused quietly without permission, as before).
@@ -1974,6 +2217,10 @@ int main(int argc,char **argv) {
     // destructors: returning would stop the deadline thread first and then unload every library with nothing
     // left to end a stuck one.
     arm_exit_deadline(10000,code,"the final clean-up");
+    // Worker threads that read function-local statics must be gone before the static destructors run.
+    gdl::hero_overlay::shutdown();
+    gdl::hall_of_heroes_shutdown();
+    gdl::sound_engine_shutdown();
 #ifdef _WIN32
     _cexit();
     end_process_now(code);
@@ -2000,6 +2247,7 @@ int gdl_main(int argc,char **argv) {
         // background refresh after a session, "background", which leaves the player's session log alone).
         const char *const castle_env=std::getenv("GDL_PREPARE_CASTLE_CACHE");
         const bool castle_background=castle_env&&std::string(castle_env)=="background";
+        const bool prepare_graphics=castle_env&&std::string(castle_env)=="ready";
         // These runs take the player's launch path also with --headless (no window is created at all).
         const bool player_headless=boot_probe||castle_env!=nullptr;
         const auto diagnostic=[&](const std::string &arg){return diagnostic_option(arg)&&!(player_headless&&arg=="--headless");};
@@ -2066,35 +2314,50 @@ int gdl_main(int argc,char **argv) {
             while(std::getline(in,line)){if(!line.empty()&&line.back()=='\r')line.pop_back();if(line=="quality_source=default")return true;}
             return false;
         }();
-#if defined(__linux__)
-        if(settings_file_missing||quality_never_chosen) {
-            auto env_set=[](const char *name){const char *v=std::getenv(name);return v&&*v&&std::string(v)!="0";};
-            bool is_steam_deck=env_set("SteamDeck")||env_set("STEAM_DECK")||env_set("GAMESCOPE_WAYLAND_DISPLAY");
-            if(!is_steam_deck) {
-                std::ifstream osrel("/etc/os-release");std::string line;
-                while(std::getline(osrel,line))if(line=="ID=steamos"||line=="ID=\"steamos\""){is_steam_deck=true;break;}
+        const bool early_headless=[&]{
+            for(int i=1;i<argc;++i){
+                const std::string a=argv[i];
+                if(a=="--headless"||a=="--settings-menu"||a=="--menu-save-test"||a=="--menu-render-test"||a=="--generate-option-previews")return true;
             }
-            if(settings_file_missing) {
-                settings.renderer="software";
-                settings.anisotropy=4;
-                settings.render_workers=0;
-                settings.audio_sound_design="enhanced";
-                settings.hd_movies="enhanced";
-            }
-            if(is_steam_deck) {
-                settings.width=1280;
-                settings.height=800;
-                settings.window_mode="borderless";
-                settings.vsync=true;
-                settings.game_rate="arcade";   // the real 60 rate doubles the emulated CPU work: slow motion on the Deck
-                settings.render_cap=60;
-                settings.scaling_filter="linear";
-                settings.anisotropy=4;
-                settings.render_workers=0;
+            return false;
+        }();
+        if(play&&!early_headless&&(settings_file_missing||quality_never_chosen)) {
+            std::string adapter_name;
+            uint32_t vendor_id=0,device_id=0;
+            uint64_t vram_mb=0,shared_mb=0;
+            bool is_uma=false,is_software=false,dxr_supported=false;
+#ifdef _WIN32
+            constexpr bool gpu_pipeline=true;
+#ifndef _MSC_VER
+            if(gdl::gpu::query_hardware_info_raw)
+                gdl::gpu::query_hardware_info_raw(adapter_name,vendor_id,device_id,vram_mb,shared_mb,is_uma,is_software,dxr_supported);
+#else
+            gdl::gpu::query_hardware_info_raw(adapter_name,vendor_id,device_id,vram_mb,shared_mb,is_uma,is_software,dxr_supported);
+#endif
+#else
+            constexpr bool gpu_pipeline=false;
+#endif
+            const gdl::FormFactor ff=gdl::detect_form_factor(vendor_id,device_id,adapter_name);
+            const gdl::GpuTier tier=gdl::classify_gpu_tier(vendor_id,device_id,adapter_name,vram_mb,is_uma,is_software,dxr_supported);
+            const bool has_dlss=gpu_pipeline&&vendor_id==0x10DEu&&dxr_supported;
+            const bool has_fsr=gpu_pipeline;
+            const bool has_xess=gpu_pipeline&&vendor_id==0x8086u;
+            if(ff==gdl::FormFactor::SteamDeck) {
+                gdl::apply_smart_base_defaults(settings,ff,tier,1280,800,60,gpu_pipeline,false,has_fsr,false);
                 settings.glyph_style="auto";
+                // Skip the 20s first-run attract benchmark on Steam Deck: boot straight into tuned locked-FPS play.
+                settings.quality_source="detected";
+                std::cout<<"Hardware profile: Steam Deck detected ("<<(adapter_name.empty()?"APU":adapter_name)
+                         <<"); tuned preset applied, skipping first-run quality benchmark"<<std::endl;
+            } else if(settings_file_missing) {
+                int display_w=settings.width,display_h=settings.height,display_hz=60;
+                primary_display_mode(display_w,display_h,display_hz);
+                gdl::apply_smart_base_defaults(settings,ff,tier,display_w,display_h,display_hz,gpu_pipeline,has_dlss,has_fsr,has_xess);
+                std::cout<<"Hardware profile: "<<gdl::form_factor_name(ff)<<" / "<<gdl::gpu_tier_name(tier)<<" GPU tier ("
+                         <<(adapter_name.empty()?"default":adapter_name)<<"), display "<<display_w<<"x"<<display_h<<" at "<<display_hz
+                         <<" Hz; smart base defaults applied"<<std::endl;
             }
         }
-#endif
         const gdl::PcSettings file_settings=settings; // what the user's file holds, before command-line overrides
         g_fast_loading_pref.store(settings.fast_loading,std::memory_order_relaxed);
         std::string save_dir,menu_save_test,mod_pack;bool no_saves=false;PlaySaves play_saves;
@@ -2410,7 +2673,7 @@ int gdl_main(int argc,char **argv) {
         const bool explicit_persistence=!disk_overlay.empty()||!nvram_image.empty()||!save_nvram.empty()||!pic_nvram.empty()||!save_pic_nvram.empty();
         if(!save_dir.empty()&&explicit_persistence)throw std::runtime_error("--save-dir replaces --disk-overlay, --nvram-image, --save-nvram, --pic-nvram-image and --save-pic-nvram");
         if(save_dir.empty()&&!no_saves&&!explicit_persistence&&play&&implicit_play&&!settings_menu) {
-            if(const char *folder=std::getenv("GDL_SAVE_DIR"))save_dir=folder;
+            save_dir=gdl::env_path("GDL_SAVE_DIR").string();
             if(save_dir.empty()&&!data_root.empty())save_dir=(data_root/"saves").string();
             if(save_dir.empty())if(auto folder=gdl::user_data_path();!folder.empty())save_dir=(folder/"saves").string();
             if(save_dir.empty()){const auto &anchor=!found_disk.empty()?found_disk:found_zip;if(!anchor.empty())save_dir=(anchor.parent_path().parent_path()/"saves").string();}
@@ -2419,30 +2682,16 @@ int gdl_main(int argc,char **argv) {
             std::error_code ec;std::filesystem::create_directories(save_dir,ec);
             if(ec)throw std::runtime_error("cannot create the save folder "+save_dir+": "+ec.message());
             const auto root=std::filesystem::path(save_dir);
-            if(prepare_castle&&std::filesystem::is_regular_file(root/"reset_on_next_start",ec))return 0;
-            if(std::filesystem::is_regular_file(root/"reset_on_next_start",ec)) {
-                char stamp[32];const std::time_t now=std::time(nullptr);std::tm local{};
-#ifdef _WIN32
-                localtime_s(&local,&now);
-#else
-                localtime_r(&now,&local);
-#endif
-                std::strftime(stamp,sizeof stamp,"backup-%Y%m%d-%H%M%S",&local);
-                const auto backup=root/stamp;std::filesystem::create_directories(backup,ec);
-                for(const char *name:{"timekeeper.bin","pic_nvram.bin","disk.gdlovl","profile.txt","profile.txt.bak","heroes.txt"})
-                    if(std::filesystem::is_regular_file(root/name,ec))std::filesystem::rename(root/name,backup/name,ec);
-                std::filesystem::remove(root/"reset_on_next_start",ec);
-                std::cout<<"Saves reset (Data page): the previous files are in "<<gdl::import::path_text(backup)<<"\n";
+            if(std::filesystem::is_regular_file(root/"reset_on_next_start")) {
+                if(prepare_castle)return 0;
+                const auto backup=gdl::save_backups::reset(root);
+                std::cout<<"Saves reset (Data page): the previous files are in "<<backup.string()<<"\n";
             }
-            if(!prepare_castle)backup_play_saves(root);   // the background castle refresh only reads the saves
             if(!prepare_castle)gdl::console::heroes_open((root/"heroes.txt").string());
             if(!prepare_castle) {
                 // The save's heroes (docs/save_game.md). Game saves without a profile are from before named heroes:
                 // New Game erases them without asking. A profile is written at once, so this is decided only once.
-                std::error_code pe;
-                g_saves_before_profile=!std::filesystem::is_regular_file(root/"profile.txt",pe)&&std::filesystem::is_regular_file(root/"disk.gdlovl",pe);
-                gdl::profile::open(root);
-                if(!std::filesystem::is_regular_file(root/"profile.txt",pe))gdl::profile::wipe();
+                g_saves_before_profile=gdl::profile::open(root)&&std::filesystem::is_regular_file(root/"disk.gdlovl",ec);
             }
             play_saves.cmos=(root/"timekeeper.bin").string();play_saves.pic=(root/"pic_nvram.bin").string();play_saves.overlay=(root/"disk.gdlovl").string();
             disk_overlay=play_saves.overlay;save_nvram=play_saves.cmos;save_pic_nvram=play_saves.pic;
@@ -2511,7 +2760,8 @@ int gdl_main(int argc,char **argv) {
 #ifndef GDL_HAVE_IMPORT
         const bool need_import=false;
 #endif
-        if(prepare_castle&&(!settings.skip_boot||need_import||std::getenv("GDL_NO_FAST_BOOT")))return 0;
+        const bool skip_checkpoint=!settings.skip_boot||std::getenv("GDL_NO_FAST_BOOT");
+        if(prepare_castle&&(need_import||(skip_checkpoint&&!prepare_graphics)))return 0;
         const bool async_boot_prep=
 #ifdef GDL_HAS_SDL
             window&&play&&!settings_menu&&!need_import&&!generate_previews;
@@ -2697,13 +2947,18 @@ int gdl_main(int argc,char **argv) {
         // A headless run is a diagnostic: without an explicit --settings file it
         // must never write the player's settings file (no save callback; the menu
         // then reports that settings cannot be saved in this session).
-        const bool may_save_settings=!(headless&&!settings_given);
+        const bool may_save_settings=!prepare_graphics&&!(headless&&!settings_given);
         if(window)platform=std::make_unique<gdl::Platform>(settings,
             !may_save_settings?gdl::Platform::SaveSettings{}:gdl::Platform::SaveSettings([settings_path,outputs,menu_save](const gdl::PcSettings &next){
                 const auto merged=gdl::merge_menu_changes(menu_save->file,menu_save->session,next);
                 merged.save(settings_path,&outputs);
                 menu_save->file=merged;menu_save->session=next;
-            }),settings_menu,reveal_on_first_frame);
+            }),settings_menu,reveal_on_first_frame||prepare_graphics);
+        // A castle / fly-over checkpoint preparer is never heard and its checkpoints are taken on the title and in the
+        // attract, where the sound design map never arms its DCS filter (sound_engine.cpp: armed only in play), so the
+        // guest state is the same with or without it: it does not decode the player's 858 MB map (1.4 s on every core,
+        // 2026-12-17) beside the player's own start. An attract-demo preparer plays a recorded game and keeps it.
+        if(platform&&prepare_castle)gdl::sound_engine_configure(std::string());
         phase("platform_created");
         BootPrepResult preloaded_boot;
         if(boot_prep.valid()) {
@@ -2718,6 +2973,12 @@ int gdl_main(int argc,char **argv) {
             if(!verified_sound_rom.empty())about.rom_status="found; sound ROM vegassio.bin verified";
             gdl::set_pc_menu_host_info(std::move(about));
             phase("game_files_verified");
+        }
+        // A checkpoint hit can end the hidden run immediately. Finish the
+        // player's shader cache before any of those early returns.
+        if(prepare_graphics&&platform){
+            platform->wait_for_scene_renderer();
+            if(skip_checkpoint)return 0;
         }
         // A party's seat table (docs/save_game.md): every hero of the party at its player slot, on every PC alike.
         if(platform)platform->set_multiplayer_seat_sink([](const std::vector<uint8_t> &table){
@@ -2792,10 +3053,12 @@ int gdl_main(int argc,char **argv) {
             }
             platform->open_settings();
             OperatorSwitches switches; // for the live input test only
+            PreciseSleep ui_sleep;
             while(platform->settings_open()&&platform->pump()) {
                 gdl::publish_operator_inputs(switches.read(*platform,platform->input_diagnostics().focused,true));
-                if(platform->presentation_due())platform->present_idle();
-                else std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                const auto delay=platform->presentation_delay();
+                if(delay==std::chrono::steady_clock::duration::zero())platform->present_idle();
+                else ui_sleep.poll_wait(delay);
             }
             return 0;
         }
@@ -2849,13 +3112,18 @@ int gdl_main(int argc,char **argv) {
         if(!nvram_image.empty()){machine.load_nvram_image(nvram_image);std::cout<<"Imported CMOS image: "<<nvram_image<<"\n";}
         if(!rtc_state.empty()){machine.load_rtc_state(rtc_state);std::cout<<"Imported captured M48T37 counters, SRAM/latches and fractional phase: "<<rtc_state<<"; other board devices remain separately initialized\n";}
         if(!disk_overlay.empty()&&std::filesystem::exists(disk_overlay)) {machine.load_disk_overlay(disk_overlay);std::cout<<"Loaded persistent disk overlay: "<<disk_overlay<<"\n";}
-        if(play_saves.active()){play_saves.last_cmos=machine.nvram_file_bytes;play_saves.last_pic=machine.pic_nvram_file_bytes;}
+        if(play_saves.active()){
+            play_saves.last_cmos=machine.nvram_file_bytes;play_saves.last_pic=machine.pic_nvram_file_bytes;
+            if(!prepare_castle)backup_play_saves(std::filesystem::path(save_dir));
+        }
         if(!uart_state.empty()){machine.load_uart_state(uart_state);std::cout<<"Imported captured idle NS16550 state: "<<uart_state<<"; active UART timer state is not part of this import\n";}
         if(!nile_state.empty()) {machine.load_nile_state(nile_state);std::cout<<"Imported partial Nile registers/timers/IRQs; remaining board state is not a full snapshot\n";}
         if(native_boot&&!skip_initial_native_boot) {gdl::native_boot_devices(machine);std::cout<<"Native boot: serial port and Nile registers, timers and pending watchdog interrupt set from source constants\n";}
         if(!gdl_hardware_set_render_options(settings.render_workers,settings.arcade_anisotropy()))throw std::runtime_error(gdl_hardware_last_error());
         std::unique_ptr<AudioRoute> audio;
-        bool have_audio_sink=!audio_capture.empty();
+        // Headless autoplay still drains DCS buffers without writing a PCM file.
+        const char *autoplay_script=std::getenv("GDL_AUTOPLAY");
+        bool have_audio_sink=!audio_capture.empty()||(!input_replay.empty()&&autoplay_script&&*autoplay_script);
 #ifdef GDL_HAS_SDL
         have_audio_sink=have_audio_sink||bool(platform);
 #endif
@@ -2894,6 +3162,7 @@ int gdl_main(int argc,char **argv) {
 #ifdef GDL_HAS_SDL
         std::unique_ptr<LiveInput> input;
         if(platform)input=std::make_unique<LiveInput>(*platform,settings.joystick_mode=="49way",bool(replay));
+        if(input&&!replay)input->set_companions(gdl::make_companions(machine.ram.data(),machine.ram.size()));   // runtime/companions.h
         // A game the player started takes the foreground. Scripted runs (any
         // diagnostic option, even with --play) must not take it from the user.
         if(platform&&play&&implicit_play&&!platform->waiting_for_first_frame())platform->request_focus();
@@ -2944,6 +3213,14 @@ int gdl_main(int argc,char **argv) {
         bool castle_configured=false; // this launch can use a castle checkpoint (refreshed after the session)
         bool capture_castle=false;
         bool resumed_castle=false;
+        // Stale castle (instant start after the saves changed): the checkpoint this build made for the previous saves is
+        // shown at once as a display-only machine, exactly like an attract demo run (ports idle, no saves, no heroes, a
+        // title start is held), while a background preparer runs the arcade start-up for the current saves. Its
+        // checkpoint then replaces the machine (Stop "stale_castle_ready"); if it fails, the machine as it was before the
+        // stale one (attract_saved) boots normally, unseen. GDL_NO_STALE_BOOT=1 turns it off.
+        std::vector<uint8_t> stale_bytes;bool stale_castle=false;
+        std::chrono::steady_clock::time_point stale_next_check{},stale_deadline{};
+        std::chrono::steady_clock::time_point castle_heartbeat_next{};   // a preparer's progress mark (castle_pending_heartbeat)
         bool prepared_castle=false;
         bool flyover_boot=false; // a player's launch restored a random fly-over checkpoint
         // Fly-over boot checkpoints (2026-11-29): one per attract realm, taken in black at the moment its fly-over would
@@ -2952,7 +3229,7 @@ int gdl_main(int argc,char **argv) {
         // castle checkpoint; flyover-boot.done holds the key of a finished set.
         std::vector<gdl::CastleBootCache> flyover_caches;
         std::filesystem::path flyover_done_file,flyover_last_file;
-        bool prepare_flyovers=false,flyover_started=false,flyover_todo_known=false;
+        bool prepare_flyovers=false,flyover_started=false,flyover_todo_known=false,flyover_incomplete=false;
         int flyover_target=-1;uint64_t flyover_target_start=0;
         gdl::AttractDirector flyover_director;
         const auto flyovers_complete=[&]{
@@ -2999,14 +3276,36 @@ int gdl_main(int argc,char **argv) {
                     }
                     if(bytes.empty())bytes=castle_cache.load();
                 }
+                if(bytes.empty()&&!prepare_castle&&!std::getenv("GDL_NO_STALE_BOOT")&&!std::getenv("GDL_NO_CASTLE_REFRESH")&&!std::getenv("GDL_NO_FAST_BOOT")) {
+                    stale_bytes=castle_cache.load_stale();
+                    if(!stale_bytes.empty()) {
+                        if(!gdl::castle_pending_active(castle_cache.file,castle_cache.key)) {
+                            // Castle only: the saves changed since the last start, so this session is likely to change
+                            // them again, and fly-overs made now beside the player's session (20-35 s of background
+                            // emulation, ~120 MB written, 2026-12-17) would be thrown away by the next start. A start
+                            // whose saves are still the same makes them at the title (below).
+                            unsigned long child=0;
+                            if(gdl::castle_refresh_spawn({},false,0,&child,/*flyovers=*/false)==0&&child)gdl::castle_pending_mark(castle_cache.file,castle_cache.key,child);
+                            else stale_bytes.clear();   // no preparer: this start boots itself
+                        }
+                        if(!stale_bytes.empty())gdl::castle_pending_wait(castle_cache.file,castle_cache.key,1);   // the player waits for it: normal priority
+                        phase("castle_stale");
+                    }
+                }
                 // A background preparer (castle_refresh_spawn) is already booting for these saves: wait for its castle
                 // checkpoint (it goes on to the fly-overs after that) instead of booting a second time beside it.
-                if(bytes.empty()&&!prepare_castle&&gdl::castle_pending_active(castle_cache.file,castle_cache.key)) {
+                if(bytes.empty()&&stale_bytes.empty()&&!prepare_castle&&gdl::castle_pending_active(castle_cache.file,castle_cache.key)) {
                     gdl::castle_pending_wait(castle_cache.file,castle_cache.key,1);   // a waiting player: normal priority
+                    // The window is still hidden here: a preparer that shows no progress for 15 s (no heartbeat and no
+                    // CPU time: hung) is given up at once and this start boots itself, instead of a blank 60 s.
                     const auto until=std::chrono::steady_clock::now()+std::chrono::seconds(60);
                     while(std::chrono::steady_clock::now()<until) {
                         if(castle_cache.stored_key()==castle_cache.key){bytes=castle_cache.load();if(!bytes.empty())break;}
                         if(!gdl::castle_pending_active(castle_cache.file,castle_cache.key)){bytes=castle_cache.load();break;}
+                        if(gdl::castle_pending_quiet_seconds(castle_cache.file)>gdl::kCastlePendingQuietLimit) {
+                            std::cerr<<"Fast boot: the background preparer shows no progress; this start boots itself"<<std::endl;
+                            break;
+                        }
                         std::this_thread::sleep_for(std::chrono::milliseconds(20));
                     }
                     phase("castle_waited");
@@ -3039,6 +3338,7 @@ int gdl_main(int argc,char **argv) {
                     machine.set_rtc(rtc_seed);
                     entry=machine.ctx.pc;
                     resumed_castle=true;flyover_started=prepare_flyovers;
+                    if(prepare_castle&&prepare_flyovers&&castle_background)enter_background_preparation();
                     if(flyover_realm>=0){std::ofstream out(flyover_last_file,std::ios::trunc);out<<flyover_realm<<'\n';}
                     if(!prepare_castle) {
                         platform->set_game_status(game_status(machine,false));
@@ -3073,6 +3373,29 @@ int gdl_main(int argc,char **argv) {
         // background preparer this process may be (GDL_ATTRACT_DEMO_PREPARE=SPEC with --input-replay).
         struct ReadyDemo{gdl::AttractDemoSpec spec;gdl::CastleBootCache cache;};
         std::vector<ReadyDemo> attract_demos;
+        std::future<std::vector<ReadyDemo>> attract_demos_scan;
+        struct AttractScanGuard {
+            std::future<std::vector<ReadyDemo>> &f;
+            ~AttractScanGuard(){if(f.valid())f.wait();}
+        } attract_scan_guard{attract_demos_scan};
+        struct PreparedDemo {
+            uint64_t origin=0;
+            std::vector<uint8_t> state;
+            std::unique_ptr<gdl::InputReplay> replay;
+        };
+        // Only immutable paths and keys cross threads. Machine and input callbacks
+        // remain owned by the emulation thread at an unwound boundary.
+        const auto read_demo=[](const ReadyDemo& d) {
+            PreparedDemo result;
+            const auto blob=d.cache.load();
+            if(blob.size()<16)throw std::runtime_error("its checkpoint is missing");
+            std::memcpy(&result.origin,blob.data(),8);
+            result.state=gdl::net::decompress_checkpoint(blob,8);
+            result.replay=std::make_unique<gdl::InputReplay>(gdl::InputReplay::load(gdl::import::path_text(d.spec.inputs),d.spec.axes));
+            return result;
+        };
+        std::future<PreparedDemo> next_demo;
+        int queued_demo=-1;
         std::unique_ptr<gdl::InputReplay> demo_replay;uint64_t demo_origin=0;
         std::vector<uint8_t> attract_saved;bool attract_demo_active=false;int attract_demo_pending=-1,attract_demo_last=-1;
         uint32_t attract_status_hold=0;
@@ -3115,6 +3438,7 @@ int gdl_main(int argc,char **argv) {
             std::filesystem::create_directories(demo_prepare_dir);
             demo_key(demo_prepare_cache,demo_prepare_spec,demo_prepare_dir);
             demo_prepare=true;demo_prepare_next=demo_prepare_spec.show_from;
+            enter_background_preparation();   // nobody waits for an attract demo checkpoint: background work only
             std::cout<<"Attract demo: preparing "<<demo_prepare_spec.name<<" (window "<<double(demo_prepare_spec.show_from)/250e6<<".."
                      <<double(demo_prepare_spec.show_to)/250e6<<" s)"<<std::endl;
         }
@@ -3135,23 +3459,50 @@ int gdl_main(int argc,char **argv) {
             platform->set_title_music(std::move(theme),gdl::kTitleThemeRate,gdl::kTitleThemeNormal);
         };
         if(platform&&(implicit_play||title_screen)&&native_boot&&!replay&&!prepare_castle&&!save_dir.empty()&&!std::getenv("GDL_NO_ATTRACT_DEMOS")) {
-            try {
-                const auto dir=std::filesystem::path(save_dir)/"attract_demos";
-                std::filesystem::create_directories(dir);
-                std::vector<std::string> missing;
-                for(auto &spec:gdl::attract_demo_specs(gdl::attract_demo_folder(executable_path((argc?argv[0]:nullptr)).parent_path()))) {
-                    ReadyDemo d{spec,{}};demo_key(d.cache,d.spec,dir);
-                    if(d.cache.stored_key()==d.cache.key){attract_demos.push_back(std::move(d));continue;}
-                    std::ifstream failed(dir/(spec.name+".failed"));std::string failed_key;
-                    if(failed>>failed_key&&failed_key==d.cache.key)continue;   // did not reproduce with this program
-                    missing.push_back(gdl::import::path_text(spec.file));
-                }
-                bool started=false;
-                if(!missing.empty()&&!gdl::castle_pending_active(dir/"preparing","attract_demos"))started=spawn_demo_prepare(missing,dir);
-                std::cout<<"Attract demo runs: "<<attract_demos.size()<<" ready";
-                if(!missing.empty())std::cout<<", "<<missing.size()<<(started?" being prepared in the background":" waiting for preparation");
-                std::cout<<std::endl;
-            } catch(const std::exception &e){std::cerr<<"Attract demo runs unavailable: "<<e.what()<<'\n';}
+            const auto dir=std::filesystem::path(save_dir)/"attract_demos";
+            const auto exe_path=executable_path((argc?argv[0]:nullptr));
+            const std::string disk_copy=disk,rom_zip_copy=rom_zip;
+            const bool mame_costs=options.mame_interpreter_costs,dispatch_exc=options.dispatch_guest_exceptions;
+            attract_demos_scan=std::async(std::launch::async,[dir,exe_path,disk_copy,rom_zip_copy,mame_costs,dispatch_exc]{
+                std::vector<ReadyDemo> ready;
+                try {
+                    std::filesystem::create_directories(dir);
+                    std::vector<std::string> missing;
+                    for(auto &spec:gdl::attract_demo_specs(gdl::attract_demo_folder(exe_path.parent_path()))) {
+                        ReadyDemo d{spec,{}};
+                        const auto in=gdl::CastleBootCache::read(d.spec.inputs,64u<<20);
+                        const std::string profile="attract_demo_v1|"+d.spec.name+"|"+std::to_string(d.spec.show_from)+"|"+std::to_string(d.spec.show_to)+"|"+
+                            gdl::sha256_hex(in.data(),in.size())+"|"+std::to_string(int(mame_costs))+std::to_string(int(dispatch_exc));
+                        d.cache.configure(dir,exe_path,disk_copy,rom_zip_copy,profile);
+                        d.cache.file=dir/(d.spec.name+".cache");
+                        if(d.cache.stored_key()==d.cache.key){ready.push_back(std::move(d));continue;}
+                        std::ifstream failed(dir/(spec.name+".failed"));std::string failed_key;
+                        if(failed>>failed_key&&failed_key==d.cache.key)continue;   // did not reproduce with this program
+                        missing.push_back(gdl::import::path_text(spec.file));
+                    }
+                    bool started=false;
+                    if(!missing.empty()&&!gdl::castle_pending_active(dir/"preparing","attract_demos")) {
+                        gdl::AttractDemoSpec first;
+                        if(gdl::attract_demo_spec_read(std::filesystem::u8path(missing[0]),first)) {
+                            std::string rest;for(size_t i=1;i<missing.size();++i){if(!rest.empty())rest+='|';rest+=missing[i];}
+                            const auto settings_file=dir/"prepare_settings.ini";
+                            {std::error_code ec;if(!std::filesystem::exists(settings_file,ec)){std::ofstream(settings_file)<<"# attract demo preparation: default settings\n";}}
+                            const std::vector<std::string> args={"--native-boot","--elf-from-disk","--disk",disk_copy,"--rom-zip",rom_zip_copy,"--mame-interpreter-costs","--dispatch-exceptions","--steps","18446744073709551615",
+                                "--input-replay",gdl::import::path_text(first.inputs),"--window","--width","320","--height","240","--mode","windowed","--volume","0",
+                                "--settings",gdl::import::path_text(settings_file),"--cycle-budget",std::to_string(first.show_to+500000000ull)};
+                            unsigned long child=0;
+                            const int r=gdl::background_spawn(args,{{"GDL_ATTRACT_DEMO_PREPARE",missing[0]},{"GDL_ATTRACT_DEMO_CACHE_DIR",gdl::import::path_text(dir)},
+                                {"GDL_ATTRACT_DEMO_QUEUE",rest}},false,0,&child);
+                            if(r==0&&child)gdl::castle_pending_mark(dir/"preparing","attract_demos",child);
+                            started=(r==0);
+                        }
+                    }
+                    std::cout<<"Attract demo runs: "<<ready.size()<<" ready";
+                    if(!missing.empty())std::cout<<", "<<missing.size()<<(started?" being prepared in the background":" waiting for preparation");
+                    std::cout<<std::endl;
+                } catch(const std::exception &e){std::cerr<<"Attract demo runs unavailable: "<<e.what()<<'\n';}
+                return ready;
+            });
         }
 #endif
         // GDL_REPLAY_RESUME: restored after every host setup step, right before the run (benchmark, docs/benchmark.md).
@@ -3160,7 +3511,7 @@ int gdl_main(int argc,char **argv) {
             const std::vector<uint8_t> blob((std::istreambuf_iterator<char>(in)),std::istreambuf_iterator<char>());
             if(blob.size()<16)throw std::runtime_error("GDL_REPLAY_RESUME: unreadable checkpoint");
             uint64_t origin=0;std::memcpy(&origin,blob.data(),8);
-            const auto raw=gdl::net::decompress_checkpoint(std::vector<uint8_t>(blob.begin()+8,blob.end()));
+            const auto raw=gdl::net::decompress_checkpoint(blob,8);
             machine.options=options;
             machine.load_network_state(raw,/*preserve_on_error=*/false);
             entry=machine.ctx.pc;replay->set_origin(origin);
@@ -3169,6 +3520,58 @@ int gdl_main(int argc,char **argv) {
         }
         // The fly-over preparer stays in the unseen, unpaced fast boot from its restored castle onwards.
         g_fast_boot.store(fast_boot_wanted&&(!resumed_castle||prepare_flyovers));
+#ifdef GDL_HAS_SDL
+        if(!stale_bytes.empty()&&platform&&input&&fast_boot_wanted&&!resumed_castle) {
+            try {
+                machine.options=options;
+                attract_saved=machine.exchange_network_state(stale_bytes);   // throws with the machine as it was
+                if(machine.elf_path.empty()&&elf_from_disk)machine.elf_path=disk+":/CODE/vmunix";
+                machine.set_rtc(rtc_seed);
+                entry=machine.ctx.pc;
+                stale_castle=true;attract_demo_active=true;attract_demo_live.store(true);
+                stale_deadline=std::chrono::steady_clock::now()+std::chrono::seconds(120);
+                input->demo_port=[](unsigned port){return gdl::GauntdlInputs{}.port(port);};
+                input->demo_sio=[](unsigned port){return uint32_t(gdl::GauntdlInputs{}.sio_ports().at(port));};
+                g_fast_boot.store(false);
+                attract_status_hold=game_status(machine,false);platform->set_game_status(attract_status_hold);
+                std::cout<<"Fast boot: showing the previous castle checkpoint at "<<since_start()<<" ms; the start-up for the current saves runs in the background"<<std::endl;
+            } catch(const std::exception &e){std::cerr<<"Fast boot: previous castle checkpoint not shown ("<<e.what()<<"); a normal boot follows"<<std::endl;}
+        }
+        stale_bytes=std::vector<uint8_t>();
+        // The end of the stale castle: the machine for the current saves, from the preparer's checkpoint (`fresh`) or, without
+        // one, the untouched machine of this start, which then runs the arcade start-up itself (unseen, fast boot).
+        const auto stale_castle_finish=[&](bool fresh) {
+            bool ok=false;
+            if(fresh) {
+                const auto bytes=castle_cache.load();
+                if(!bytes.empty())try{machine.options=options;machine.load_network_state(bytes);ok=true;}
+                    catch(const std::exception &e){castle_cache.discard((std::string("restore failed: ")+e.what()).c_str());}
+            }
+            if(ok) {
+                if(machine.elf_path.empty()&&elf_from_disk)machine.elf_path=disk+":/CODE/vmunix";
+                machine.set_rtc(rtc_seed);capture_castle=false;
+                std::cout<<"Fast boot: the game for the current saves is ready at "<<since_start()<<" ms (castle gameplay restored)"<<std::endl;
+            } else {
+                try{machine.load_network_state(attract_saved);}catch(const std::exception &e){std::cerr<<"Fast boot: machine restore failed: "<<e.what()<<'\n';}
+                capture_castle=true;g_fast_boot.store(fast_boot_wanted);
+                std::cout<<"Fast boot: no checkpoint for the current saves arrived; the arcade start-up runs now ("<<since_start()<<" ms)"<<std::endl;
+            }
+            attract_saved.clear();attract_saved.shrink_to_fit();
+            stale_castle=false;attract_demo_active=false;attract_demo_live.store(false);
+            if(input){input->demo_port=nullptr;input->demo_sio=nullptr;}
+            if(platform)platform->set_game_status(game_status(machine,g_fast_boot.load()));
+        };
+        // Waits (a party is being synchronised, the game is closing) for the preparer instead of polling from the game loop.
+        const auto stale_castle_wait=[&] {
+            while(std::chrono::steady_clock::now()<stale_deadline) {
+                if(castle_cache.stored_key()==castle_cache.key)return true;
+                if(!gdl::castle_pending_active(castle_cache.file,castle_cache.key)||
+                   gdl::castle_pending_quiet_seconds(castle_cache.file)>gdl::kCastlePendingQuietLimit)return castle_cache.stored_key()==castle_cache.key;
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            }
+            return false;
+        };
+#endif
         uint64_t test_reset_cycle=0; // GDL_TEST_BOARD_RESET_AT=SECONDS: diagnostic, forces one reset at that game time
         if(const char *at=std::getenv("GDL_TEST_BOARD_RESET_AT"))test_reset_cycle=uint64_t(std::max(0.0,std::atof(at))*250000000.0);
         std::atomic<bool> network_rebased{false};
@@ -3237,14 +3640,9 @@ int gdl_main(int argc,char **argv) {
                     const int index=attract_demo_pending;attract_demo_pending=-1;
                     try {
                         auto &d=attract_demos.at(size_t(index));
-                        const auto blob=d.cache.load();
-                        if(blob.size()<16)throw std::runtime_error("its checkpoint is missing");
-                        uint64_t origin=0;std::memcpy(&origin,blob.data(),8);
-                        const auto raw=gdl::net::decompress_checkpoint(std::vector<uint8_t>(blob.begin()+8,blob.end()));
-                        auto timeline=std::make_unique<gdl::InputReplay>(gdl::InputReplay::load(gdl::import::path_text(d.spec.inputs),d.spec.axes));
-                        auto saved=machine.save_network_state();
-                        machine.load_network_state(raw);
-                        attract_saved=std::move(saved);demo_replay=std::move(timeline);demo_origin=origin;
+                        auto demo=next_demo.valid()?next_demo.get():read_demo(d);
+                        attract_saved=machine.exchange_network_state(demo.state);
+                        demo_replay=std::move(demo.replay);demo_origin=demo.origin;
                         input->demo_port=[&](unsigned port){return demo_replay->sample(machine.ctx.cycles-demo_origin).port(port);};
                         input->demo_sio=[&](unsigned port){return demo_replay->sample(machine.ctx.cycles-demo_origin).sio_ports()[port];};
                         attract_status_hold=platform?platform->game_status():0;
@@ -3264,6 +3662,12 @@ int gdl_main(int argc,char **argv) {
                     attract_saved.clear();attract_demo_active=false;attract_demo_live.store(false);demo_replay.reset();
                     entry=machine.ctx.pc;network_rebased.store(true);continue;
                 }
+#ifdef GDL_HAS_SDL
+                if(r.kind=="stale_castle_ready"||r.kind=="stale_castle_failed") {
+                    if(stale_castle)stale_castle_finish(r.kind=="stale_castle_ready");
+                    entry=machine.ctx.pc;network_rebased.store(true);continue;
+                }
+#endif
                 if(r.kind=="castle_checkpoint") {
                     try {
                         castle_cache.save(machine.save_network_state());
@@ -3272,11 +3676,26 @@ int gdl_main(int argc,char **argv) {
                     } catch(const std::exception& e){std::cerr<<"Castle cache write skipped: "<<e.what()<<'\n';}
                     if(prepare_castle&&!prepare_flyovers){r.kind="user_exit";return r;}
                     if(prepare_flyovers)flyover_started=true;
+                    if(prepare_flyovers&&castle_background)enter_background_preparation();
                     entry=machine.ctx.pc;network_rebased.store(true);continue;
                 }
                 if(r.kind=="flyover_checkpoint") {
                     // A newer preparer (the saves changed again) took over the checkpoints: stop.
                     if(castle_cache.stored_key()!=castle_cache.key){r.kind="user_exit";return r;}
+                    // The saves changed since this preparer started (a session ended and wrote them): every further
+                    // fly-over would be for the earlier saves and thrown away by the next start. The first session after
+                    // --prepare always does this (it creates timekeeper.bin, pic_nvram.bin, disk.gdlovl), and the preparer
+                    // left by --prepare went on for minutes of background emulation for the old key (2026-12-17). Same
+                    // inputs as the key above; three save files hashed once per realm.
+                    try {
+                        auto current=castle_cache;
+                        current.configure(save_dir,executable_path((argc?argv[0]:nullptr)),disk,rom_zip,castle_profile(rtc_seed));
+                        if(current.key!=castle_cache.key) {
+                            std::cout<<"Fast boot: the saves changed; fly-over checkpoints for the earlier saves stop here"<<std::endl;
+                            r.kind="user_exit";return r;
+                        }
+                    } catch(const std::exception&){}   // unreadable now: keep the preparer's own key
+
                     try {
                         flyover_caches.at(size_t(flyover_target)).save(gdl::net::compress_checkpoint(machine.save_network_state()));
                         prepared_castle=true;
@@ -3285,6 +3704,7 @@ int gdl_main(int argc,char **argv) {
                     } catch(const std::exception& e){std::cerr<<"Fly-over checkpoint write skipped: "<<e.what()<<'\n';}
                     if(flyover_target>=0)flyover_director.prepare_mask&=~(1u<<flyover_target);
                     flyover_target=-1;flyover_director.prepared=false;
+                    flyover_target_start=machine.ctx.cycles;   // the time limit is for one realm, not for the whole set
                     entry=machine.ctx.pc;network_rebased.store(true);continue;
                 }
                 if(r.kind=="flyover_done") {
@@ -3293,7 +3713,14 @@ int gdl_main(int argc,char **argv) {
                     std::cout<<"Fast boot: fly-over checkpoints ready"<<std::endl;
                     r.kind="user_exit";return r;
                 }
+                if(r.kind=="flyover_incomplete") {
+                    std::cout<<"Fast boot: fly-over checkpoints incomplete; done marker skipped"<<std::endl;
+                    r.kind="user_exit";return r;
+                }
                 if(r.kind=="network_checkpoint"&&platform) {
+#ifdef GDL_HAS_SDL
+                    if(stale_castle)stale_castle_finish(stale_castle_wait());   // a party needs this PC's real machine
+#endif
                     if(attract_demo_active) {
                         input->demo_port=nullptr;input->demo_sio=nullptr;
                         if(!attract_saved.empty())machine.load_network_state(attract_saved);
@@ -3302,22 +3729,17 @@ int gdl_main(int argc,char **argv) {
                     // Keep host and guest on identical arcade/multiplayer console rules on tick 0 after sync
                     // before the first poll_guest() runs, preventing instant RAM/clock divergence.
                     g_console_style=ConsoleStyle{};
-                    gdl_game_rate_60=0;
                     // The party plays the arcade's 4:3 screen rules on every PC: take this PC's widescreen gameplay
                     // out of guest memory before the checkpoint is captured (host) or replaced (guest).
                     hold_widescreen_gameplay(machine,true);
-                    if(machine.cpu_clock_multiplier()!=1u){
-                        // 60 Hz was this PC's: its one-field minimum goes back to the arcade's two with the clock.
-                        if((guest_word(machine,gdl::game_rate::kGameState)&0xC000u)==0x4000u&&guest_word(machine,gdl::game_rate::kMinFields)==1u)machine.write(gdl::game_rate::kMinFields,4,2u);
-                        gdl::game_rate::retune_clock(machine.ram.data(),machine.ram.size(),machine.cpu_clock_multiplier(),1u);
-                        machine.set_cpu_clock_multiplier(1u);
-                    }
                     // Host-side state the game's hooks act on is the same on every PC from here: this PC's own title
                     // writes are taken back, its own seats (a local hero, with its block to bring in) make way for the
                     // party's seat table, and what cannot be reset travels behind the machine state.
                     hide_attract_extras(machine,false);
                     g_fast_boot.store(false);            // the party's state is past any boot; this PC's boot helper must not write into it
-                    g_online_saves_held.store(true);     // from here the machine holds the party's state, not this PC's saves
+                    const bool already_in_party=g_online_saves_held.load();
+                    hold_local_saves(machine,play_saves);
+                    bool loaded_remote=false;
                     gdl_hardware_set_party_video(1);   // before the state is saved or loaded: one pixel statistics mode for the party
                     gdl::profile_play::cancel_move();
                     std::array<gdl::profile_play::Seat,4> own_seats;
@@ -3342,7 +3764,7 @@ int gdl_main(int argc,char **argv) {
                     const auto capture_party=[&]{
                         // Every player has their own camera online (runtime/splitscreen.h party_*): the split hooks run
                         // on every PC from this checkpoint on, their host-side state travelling behind the machine state.
-                        gdl::splitscreen::party_begin();
+                        gdl::splitscreen::party_begin(machine.ram.data());
                         auto bytes=machine.save_network_state();
                         // The host resumes from exactly what the guests load: loading resets every derived and cached
                         // field a save does not carry, on the host as on them.
@@ -3357,11 +3779,13 @@ int gdl_main(int argc,char **argv) {
                         const auto console=gdl::console::party_state();
                         gdl::console::set_party_state(console);   // also drops save requests still on their way
                         const uint32_t name=uint32_t(int32_t(gdl::console::code_name_pending()));
-                        const uint8_t head[8]={'G','D','L','P',console.pending,console.returning,console.half_health,0};
+                        // Byte 7: AI heroes of the host's own game that could not leave before the party began.
+                        const uint8_t head[8]={'G','D','L','P',console.pending,console.returning,console.half_health,uint8_t(input->left_over_companions())};
                         bytes.insert(bytes.end(),head,head+8);
                         for(unsigned i=0;i<8;++i)bytes.push_back(uint8_t(console.saved_ra>>(8*i)));
                         for(unsigned i=0;i<4;++i)bytes.push_back(uint8_t(name>>(8*i)));
                         input->reset_network_clock();gdl::profile_play::reset_tracking();
+                        input->clear_offline_companions();
                         return bytes;
                     };
                     const auto restore_party=[&](const std::vector<uint8_t>& bytes){
@@ -3379,10 +3803,12 @@ int gdl_main(int argc,char **argv) {
                         if(size_t(split_size)+4>end)throw std::runtime_error("the party's game state is from a different build");
                         end-=4+size_t(split_size);
                         machine.load_network_state(std::vector<uint8_t>(bytes.begin(),bytes.begin()+std::ptrdiff_t(end)));
+                        loaded_remote=true;
                         verify_party(bytes,end);
                         if(!gdl::splitscreen::party_load(bytes.data()+end,split_size))throw std::runtime_error("the party's split screen state is from a different build");
                         gdl::console::set_party_state(console);
                         gdl::console::set_code_name_pending(int(int32_t(name)));
+                        input->set_left_over_companions(t[7]);input->clear_offline_companions();
                         input->reset_network_clock();gdl::profile_play::reset_tracking();
                     };
                     while(platform->multiplayer_synchronizing()&&!input->stopped()) {
@@ -3390,11 +3816,15 @@ int gdl_main(int argc,char **argv) {
                         std::this_thread::sleep_for(std::chrono::milliseconds(5));
                     }
                     // The party ended instead of resuming (a failed or cancelled join): this PC plays its own heroes again.
-                    if(!platform->multiplayer_active()&&!platform->multiplayer_launched())
-                        for(int p=0;p<4;++p)if(own_seats[size_t(p)].set)gdl::profile_play::set_seat(p,own_seats[size_t(p)]);
+                    if(!platform->multiplayer_active()&&!platform->multiplayer_launched()){
+                        if(loaded_remote||already_in_party)restart_requested.store(true);
+                        else{
+                            gdl::profile_play::clear_seats();
+                            for(int p=0;p<4;++p)if(own_seats[size_t(p)].set)gdl::profile_play::set_seat(p,own_seats[size_t(p)]);
+                            g_online_saves_held.store(false);
+                        }
+                    }
                     g_console_style=ConsoleStyle{};
-                    gdl_game_rate_60=0;
-                    machine.set_cpu_clock_multiplier(1u);
                     network_rebased.store(true);
                     entry=machine.ctx.pc;continue;
                 }
@@ -3409,11 +3839,21 @@ int gdl_main(int argc,char **argv) {
                 // line (system_reset), and a jump to the boot EPROM's reset vector
                 // (boot_rom_entry; "EXIT TO GAME" in the operator menu does that).
                 const bool watchdog=r.kind=="system_reset",reset_vector=r.kind=="boot_rom_entry";
-                const bool menu_exit=r.kind=="user_exit"&&restart_requested.exchange(false);
+                const bool menu_exit=r.kind=="user_exit"&&restart_requested.load();
                 if(!(forced_now||watchdog||reset_vector||menu_exit)||!native_boot||elf_file.empty()||board_resets>=1000)return r;
                 ++board_resets;
                 gdl::splitscreen::board_reset(machine.ram.data(),machine.ram.size());   // nothing of a split session reaches the new boot
 #ifdef GDL_HAS_SDL
+                // A reset while a display-only machine is in place (the previous castle checkpoint, an attract demo) must
+                // act on this PC's real machine, as a party checkpoint does above: otherwise New Game would blank and
+                // reboot the display machine, and the end of the stale castle would then put the machine from before the
+                // erase back; Exit to Menu would write the display machine's memories over the saves.
+                if(stale_castle)stale_castle_finish(stale_castle_wait());
+                if(attract_demo_active) {
+                    if(input){input->demo_port=nullptr;input->demo_sio=nullptr;}
+                    if(!attract_saved.empty())machine.load_network_state(attract_saved);
+                    attract_saved.clear();attract_demo_active=false;attract_demo_live.store(false);demo_replay.reset();
+                }
                 // The save (docs/save_game.md): New Game starts from blank saves; leaving a party brings this PC's own back.
                 // The flag drops only once the blank save holds the new hero: the UI thread waits on it before it looks the hero up.
                 // The board is about to boot again: no attract is ready until a host poll of the new boot says so. Without this
@@ -3421,20 +3861,35 @@ int gdl_main(int argc,char **argv) {
                 // up, and leave the player in an attract with the title gone (2026-12-02).
                 if(platform)platform->set_game_status(0);
                 const bool new_game_wipe=menu_exit&&g_new_game_wipe.load();
+                const bool leaving_party=menu_exit&&!new_game_wipe&&g_online_saves_held.load()&&platform&&
+                    !platform->multiplayer_active()&&!platform->multiplayer_launched();
                 if(new_game_wipe){wipe_saves(machine,play_saves);g_online_saves_held.store(false);}
-                else if(menu_exit&&g_online_saves_held.load()&&platform&&!platform->multiplayer_active()&&!platform->multiplayer_launched()) {
-                    if(play_saves.active())reload_local_saves(machine,play_saves);
-                    g_online_saves_held.store(false);
+                else if(leaving_party)gdl::profile_play::clear_seats();
+                else if(play&&!g_online_saves_held.load()){
+                    profile_capture(machine,0xFu);
+                    if(menu_exit){
+                        gdl::profile_play::clear_seats();
+                        if(!gdl::profile::flush())
+                            std::cerr<<"Hero progress is still pending at Exit to Menu. Retrying in the background.\n";
+                        play_saves.periodic(machine,true);
+                    }
                 }
-                else if(play&&!g_online_saves_held.load())profile_capture(machine,0xFu);
                 gdl::profile_play::reset_tracking();
+                gdl::console::set_party_state({}); // no commit may return into the old board
 #endif
                 std::cout<<"Board reset "<<board_resets<<(forced_now?" (forced by GDL_TEST_BOARD_RESET_AT)":watchdog?" (requested by the game through the watchdog)":menu_exit?" (Exit to Menu)":" (the game jumped to the boot EPROM reset vector)")
                          <<" at game time "<<double(machine.ctx.cycles)/250000000.0<<" s; restarting from the boot hand-off\n";
                 gdl::native_boot_board_reset(machine,elf_file);
+#ifdef GDL_HAS_SDL
+                if(leaving_party){
+                    if(play_saves.active())reload_local_saves(machine,play_saves);
+                    g_online_saves_held.store(false);
+                }
+#endif
                 if(fast_boot_wanted)g_fast_boot.store(true);
                 gdl::native_boot_devices(machine);
                 entry=machine.ctx.pc;
+                if(menu_exit)restart_requested.store(false);
 #ifdef GDL_HAS_SDL
                 if(new_game_wipe)g_new_game_wipe.store(false);   // the hero may start now: the status above is the new boot's
 #endif
@@ -3475,7 +3930,7 @@ int gdl_main(int argc,char **argv) {
 #endif
             uint64_t pacing_slips=0; // microseconds of real time given up because the game ran behind
             // Audio reserve: outside play (title, character select, journey hub, map) the pacing keeps the host audio
-            // queue 160 ms deeper than in play. Every screen change slows the simulation for about half a second
+            // queue deeper than in play. Screen changes can slow the simulation for about half a second
             // (measured 130-175 ms lost each, build/seamless): the reserve absorbs it instead of the queue running dry.
             // The pacing steers by the measured queue: it runs the game at most 5% fast to build or rebuild the
             // reserve and at most 5% slow to shed it, which happens on the loading screen, so play starts with the
@@ -3484,7 +3939,9 @@ int gdl_main(int argc,char **argv) {
             const bool lead_off=[]{const char *v=std::getenv("GDL_AUDIO_RESERVE");return v&&*v=='0';}();
             request_game_scheduling();
             auto pacing_sleep=std::make_shared<PreciseSleep>();
+            gdl::CompanionExit companion_exit;
             FastLoad fast_load;   // the state of the fast-loading run-ahead (see g_fast_loading_pref)
+            std::chrono::steady_clock::time_point restart_deadline{};
             machine.host_poll=[&,pacing_sleep,wall_origin=wall_start,cycle_start=uint64_t(cycle_start),fast_boot_armed=false,boot_gate=gdl::AttractBootGate{},fast_boot_start=uint64_t(0),attract_director=[&]{gdl::AttractDirector d;d.trust_next=flyover_boot;return d;}()]() mutable {
                 if(platform->multiplayer_synchronizing()) {
                     // Split screen keeps part of its state in guest memory and takes it out at the game's next camera
@@ -3493,13 +3950,33 @@ int gdl_main(int argc,char **argv) {
                     // A party's own split state travels with its checkpoint (splitscreen::party_save): only a local
                     // split game (before the first party checkpoint) is switched off first.
                     static unsigned split_wait=0;
+                    // AI companions stay out of a party: the host's leave its game before the checkpoint is taken.
+                    unsigned companions_leaving=0;
+                    if(!g_online_saves_held.load()) {   // the party's first checkpoint
+                        unsigned left_over=0;
+                        if(const unsigned seats=input->offline_companions();seats&&!attract_demo_active&&!stale_castle&&
+                           platform->multiplayer_hosting()) {
+                            companions_leaving=companion_exit.step(seats,machine.time_cycles(),
+                                [&](uint32_t a){return guest_word(machine,a);},[&](uint32_t a,uint32_t v){machine.write(a,4,v);});
+                            left_over=companion_exit.left_over();
+                        }
+                        if(!companions_leaving)input->set_left_over_companions(left_over);
+                    }
                     if(__atomic_load_n(&gdl_splitscreen,__ATOMIC_RELAXED)&&!gdl::splitscreen::party()&&split_wait<4000u) {
                         if(!split_wait++){gdl::splitscreen::set_enabled(false);platform->request_split_off();}
+                    } else if(companions_leaving) {
+                        if(!input->companions_dismissed()) {
+                            platform->note_companions_leaving();
+                            std::cout<<"Multiplayer: AI companions leave before the party starts"<<std::endl;
+                        }
+                        input->dismiss_companions(companions_leaving);
                     } else {
                         split_wait=0;
+                        input->dismiss_companions(0);
                         throw gdl::Stop("network_checkpoint","party synchronization",machine.ctx.pc,0);
                     }
-                }
+                } else if(companion_exit.running())   // the start was called off
+                    companion_exit.finish([&](uint32_t a){return guest_word(machine,a);},[&](uint32_t a,uint32_t v){machine.write(a,4,v);});
                 if(network_rebased.exchange(false)) {wall_origin=std::chrono::steady_clock::now();cycle_start=machine.time_cycles();pacing_slips=0;}
                 // Online guest: stay just behind the host's ticks (a long stall is never repaid by the pacing below).
                 if(const auto nudge=platform->multiplayer_take_clock_nudge_us())wall_origin-=std::chrono::microseconds(nudge);
@@ -3507,20 +3984,35 @@ int gdl_main(int argc,char **argv) {
                 fast_load.paused_now=fast_paused_for>std::chrono::steady_clock::duration::zero();
                 wall_origin+=fast_paused_for;
                 if(input->stopped())return false;
-                if(restart_requested.load())return false; // Exit to Menu: board reset (run_with_board_resets)
+                if(restart_requested.load()){
+                    // A slow pause save can still be inside PassportPlayerCommit. Let it return
+                    // before the board reset, with the same upper bound as closing the window.
+                    if(g_new_game_wipe.load()||g_online_saves_held.load()||!gdl::console::save_busy())return false;
+                    const auto now=std::chrono::steady_clock::now();
+                    if(restart_deadline==std::chrono::steady_clock::time_point{})restart_deadline=now+std::chrono::seconds(4);
+                    if(now>=restart_deadline){
+                        std::cerr<<"Save: timed out waiting for hero commit before restart\n";
+                        return false;
+                    }
+                }else restart_deadline={};
                 // Pace modeled 250MHz CPU work independently of render/vsync.
                 // Slow simulation retains its work; it never skips guest cycles.
-                const uint64_t elapsed=machine.time_cycles()-cycle_start;   // board time: the CPU clock multiplier (game_rate.h) does not speed the game up
+                const uint64_t elapsed=machine.time_cycles()-cycle_start;
                 platform->set_simulation_cycles(elapsed);
                 input->guest_cycles.store(elapsed,std::memory_order_relaxed);
                 if(g_fast_boot.load(std::memory_order_relaxed)) {
                     // Run startup unseen and unpaced; reveal only actual gameplay.
                     if(!fast_boot_armed){fast_boot_armed=true;boot_gate={};fast_boot_start=machine.ctx.cycles;}
+                    if(prepare_castle&&castle_configured) {
+                        const auto now=std::chrono::steady_clock::now();
+                        if(now>=castle_heartbeat_next){castle_heartbeat_next=now+std::chrono::seconds(1);gdl::castle_pending_heartbeat(castle_cache.file);}
+                    }
                     const uint32_t state=guest_word(machine,kAttractStateAddress);
-                    if(state==kAttractCredits) {
+                    const auto next_step=state==kAttractCredits?guest_word(machine,0x80201708u):UINT32_MAX;
+                    if(next_step<18&&guest_word(machine,0x8012F7A4u+next_step*8u)==0x8001) {
                         uint32_t steps[18];
                         for(uint32_t i=0;i<18;++i)steps[i]=guest_word(machine,0x8012F7A4u+i*8u);
-                        const auto load_step=gdl::fast_boot_load_step(state,guest_word(machine,0x80201708u),steps,18);
+                        const auto load_step=gdl::fast_boot_load_step(state,next_step,steps,18);
                         if(load_step!=UINT32_MAX)machine.write(0x80201708u,4,load_step);
                     }
                     const bool attract_ready=boot_gate.ready(state,guest_word(machine,0x8021CC00u),guest_word(machine,0x8021CC94u),guest_word(machine,0x8021CCF4u),machine.ctx.cycles);
@@ -3532,15 +4024,41 @@ int gdl_main(int argc,char **argv) {
                         const auto wr=[&](uint32_t a,uint32_t v){machine.write(a,4,v);};
                         if(!flyover_todo_known) {
                             flyover_todo_known=true;flyover_target_start=machine.ctx.cycles;
+                            // Only the realms whose checkpoint for these saves is still missing: a preparer that a
+                            // closed game cut short (background_children_stop) left the ones it finished, and the next
+                            // one used to make them all again in a random order, redoing finished realms, so quick quits
+                            // could keep the set from ever completing (2026-12-17 saves: two preparers cut short after
+                            // two realms each, three realms still for older saves). One 72-byte header read per realm.
                             for(int i=0;i<int(gdl::AttractDirector::kRealmCount);++i)
-                                if(gdl::AttractDirector::demo_realm(i)&&gdl::AttractDirector::realm_open(rd,i))flyover_director.prepare_mask|=1u<<i;
+                                if(gdl::AttractDirector::demo_realm(i)&&gdl::AttractDirector::realm_open(rd,i)&&
+                                   (size_t(i)>=flyover_caches.size()||flyover_caches[size_t(i)].stored_key()!=castle_cache.key))
+                                    flyover_director.prepare_mask|=1u<<i;
                         }
-                        if(!flyover_director.prepare_mask)throw gdl::Stop("flyover_done","fly-over checkpoints ready",machine.ctx.pc,0);
+                        if(!flyover_director.prepare_mask) {
+                            if(flyover_incomplete)throw gdl::Stop("flyover_incomplete","fly-over checkpoints incomplete",machine.ctx.pc,0);
+                            throw gdl::Stop("flyover_done","fly-over checkpoints ready",machine.ctx.pc,0);
+                        }
                         flyover_director.poll(true,false,rd,wr);
                         if(flyover_director.prepared){flyover_target=flyover_director.shown_realm;throw gdl::Stop("flyover_checkpoint","fly-over ready",machine.ctx.pc,0);}
                         if(flyover_director.prepare_failed||machine.ctx.cycles-flyover_target_start>240ull*250000000ull) {
-                            std::cout<<"Fast boot: no fly-over checkpoints for realm mask 0x"<<std::hex<<flyover_director.prepare_mask<<std::dec<<std::endl;
-                            flyover_director.prepare_mask=0;
+                            int stalled=-1;
+                            if(flyover_director.intended_realm>=0&&((flyover_director.prepare_mask>>flyover_director.intended_realm)&1u))
+                                stalled=flyover_director.intended_realm;
+                            else if(flyover_director.shown_realm>=0&&((flyover_director.prepare_mask>>flyover_director.shown_realm)&1u))
+                                stalled=flyover_director.shown_realm;
+                            else {
+                                for(int i=0;i<int(gdl::AttractDirector::kRealmCount);++i)
+                                    if((flyover_director.prepare_mask>>i)&1u){stalled=i;break;}
+                            }
+                            if(stalled>=0)flyover_director.prepare_mask&=~(1u<<stalled);
+                            else flyover_director.prepare_mask=0;
+                            flyover_director.prepare_failed=false;
+                            flyover_director.leave_armed=false;
+                            flyover_director.intended_realm=-1;
+                            flyover_target_start=machine.ctx.cycles;
+                            flyover_incomplete=true;
+                            std::cout<<"Fast boot: fly-over checkpoint stalled for realm "<<stalled<<" (remaining mask 0x"
+                                     <<std::hex<<flyover_director.prepare_mask<<std::dec<<")"<<std::endl;
                         }
                     }
                     else if(attract_ready||machine.ctx.cycles-fast_boot_start>180ull*250000000ull) {
@@ -3568,9 +4086,15 @@ int gdl_main(int argc,char **argv) {
                         act.log_peak=0;act.log_blocks=act.log_loud_blocks=0;
                         fast_load.log_state=gs_now;fast_load.log_state_cycles=elapsed;
                     }
-                    const bool fast_loading_allowed=g_fast_loading_env!=0&&(g_fast_loading_env==1||g_fast_loading_pref.load(std::memory_order_relaxed))&&!attract_demo_active&&!prepare_castle&&
+                    // Input replays (tests, benchmarks) keep the arcade's timing unless GDL_FAST_LOADING=1 asks for it.
+                    const bool fast_loading_allowed=g_fast_loading_env!=0&&(g_fast_loading_env==1||(g_fast_loading_pref.load(std::memory_order_relaxed)&&input_replay.empty()))&&!attract_demo_active&&!prepare_castle&&
                         !platform->multiplayer_active()&&!platform->multiplayer_launched()&&!platform->multiplayer_synchronizing();
-                    const bool fast_loading_run=fast_load.decide(gs_now,fast_loading_allowed);
+                    fast_load.allowed=fast_loading_allowed;
+                    if(fast_loading_allowed&&!fast_load.paused_now&&(gs_now==0x400Eu||gs_now==FastLoad::kLoadingState))fast_load_skip(machine);
+                    // A frame the game has not finished for six fields while no level is being played: a synchronous load.
+                    const int32_t frame_vbl=int32_t(guest_word(machine,0x8021CBF4u));   // G_VBL_AT_LAST_FRAME (-1 after a load)
+                    const bool load_stall=(gs_now&0xC000u)==0x4000u&&gs_now!=0x400Fu&&frame_vbl!=-1&&int32_t(guest_word(machine,0x8021CC94u))-frame_vbl>=6;
+                    const bool fast_loading_run=fast_load.decide(gs_now,fast_loading_allowed,int32_t(guest_word(machine,0x801923D8u))==1,load_stall);
                     if(fast_loading_run) {
                         if(!fast_load.on){fast_load.begin(machine.ctx.cycles);
 #ifdef _WIN32
@@ -3581,19 +4105,16 @@ int gdl_main(int argc,char **argv) {
                         lead_last_elapsed=elapsed;
                     }
                     else {
-                    if(fast_load.on){fast_load.end(machine.ctx.cycles,gs_now!=FastLoad::kLoadingState?"load finished":"sound or movie");wall_origin=std::chrono::steady_clock::now()-std::chrono::nanoseconds(elapsed*4);lead_last_elapsed=elapsed;}
+                    if(fast_load.on){fast_load.end(machine.ctx.cycles,"load finished");wall_origin=std::chrono::steady_clock::now()-std::chrono::nanoseconds(elapsed*4);lead_last_elapsed=elapsed;}
                     {
                         const uint32_t gs=gs_now;
-                        const bool reserve=!lead_off&&gs!=0x400Fu&&gs!=0x400Du&&gs!=0x400Bu&&!platform->multiplayer_active();
-                        platform->set_audio_reserve_ms(reserve?160.0:0.0);
+                        const bool offline=!platform->multiplayer_active();
+                        const bool reserve=!lead_off&&gs!=0x400Fu&&gs!=0x400Du&&gs!=0x400Bu&&offline;
+                        platform->set_audio_reserve_ms(reserve?gdl::menu_reserve_ms:0.0);
                         const uint64_t passed=elapsed>=lead_last_elapsed?std::min<uint64_t>(elapsed-lead_last_elapsed,62500000ull):0ull;lead_last_elapsed=elapsed;   // elapsed restarts after a network rebase: no unsigned wrap
                         const double queue=lead_off?-1.0:platform->audio_queue_ms();
                         if(queue>=0.0) {
-                            // wanted depth: the 110 ms cushion plus the reserve; +/-15 ms is left alone
-                            double error=queue-(110.0+(reserve?160.0:0.0));
-                            if(!reserve&&error<40.0)error=0.0;       // in play only an excess is shed; a deficit is the rate control's
-                            error=error>15.0?error-15.0:error<-15.0?error+15.0:0.0;
-                            const double rate=std::clamp(error/100.0,-1.0,1.0)*0.05;   // + = slow the game, - = run it ahead
+                            const double rate=gdl::audio_pacing_adjustment(queue,reserve,offline);
                             wall_origin+=std::chrono::nanoseconds(int64_t(double(passed)*4.0*rate));
                         }
                     }
@@ -3617,8 +4138,11 @@ int gdl_main(int argc,char **argv) {
                             // most 35 ms of debt (one frame); the audio queue's smooth DRC
                             // absorbs the rest seamlessly.
                             const auto behind=-remaining;const auto allowed=std::chrono::milliseconds(35);
-                            if(behind>allowed){const auto given_up=std::chrono::duration_cast<std::chrono::steady_clock::duration>(behind-allowed);wall_origin+=given_up;
-pacing_slips+=uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(given_up).count());}
+                            if(behind>allowed) {
+                                const auto given_up=std::chrono::duration_cast<std::chrono::steady_clock::duration>(behind-allowed);
+                                wall_origin+=given_up;
+                                pacing_slips+=uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(given_up).count());
+                            }
                             break;
                         }
                         // At most 2 ms per wait, so a pause or stop request is seen promptly.
@@ -3626,6 +4150,7 @@ pacing_slips+=uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(giv
                     }
                     }   // not fast loading
                 }
+                gdl::graphics::scanout_run_ahead.store(fast_load.on||g_fast_boot.load(std::memory_order_relaxed),std::memory_order_relaxed);
                 if(pacing_trace && elapsed>=next_pacing_sample) {
                     const auto seconds=std::chrono::duration<double>(std::chrono::steady_clock::now()-wall_start).count();
                     std::printf("PACING %.6f %llu 0x%04X %llu\n",seconds,
@@ -3653,25 +4178,52 @@ pacing_slips+=uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(giv
                     }
                     if(at>=demo_prepare_spec.show_to)throw gdl::Stop("attract_demo_prepared","attract demo end",machine.ctx.pc,0);
                 }
-                if(attract_demo_active) {
+                if(attract_demo_active&&stale_castle) {
+                    // The preparer's checkpoint for the current saves (checked every 50 ms): the real machine takes over.
+                    const auto now=std::chrono::steady_clock::now();
+                    if(now>=stale_next_check) {
+                        stale_next_check=now+std::chrono::milliseconds(50);
+                        if(castle_cache.stored_key()==castle_cache.key)throw gdl::Stop("stale_castle_ready","start-up for the current saves finished",machine.ctx.pc,0);
+                        if(now>=stale_deadline||!gdl::castle_pending_active(castle_cache.file,castle_cache.key)||
+                           gdl::castle_pending_quiet_seconds(castle_cache.file)>gdl::kCastlePendingQuietLimit)
+                            throw gdl::Stop(castle_cache.stored_key()==castle_cache.key?"stale_castle_ready":"stale_castle_failed","background start-up ended",machine.ctx.pc,0);
+                    }
+                } else if(attract_demo_active) {
                     if(!attract_director_on.load(std::memory_order_relaxed))throw gdl::Stop("attract_demo_leave","the title took over",machine.ctx.pc,0);
                     if(demo_play.poll(gdl::attract_curtain(),machine.ctx.cycles,guest_word(machine,0x8021CC94u),[&](uint32_t a){return guest_word(machine,a);}))
                         throw gdl::Stop("attract_demo_leave","attract demo over",machine.ctx.pc,0);
                 } else if(attract_director_allowed&&!(platform&&(platform->multiplayer_active()||platform->multiplayer_launched()||platform->multiplayer_synchronizing()))) {   // the flag below comes from the UI thread and can be a frame old
-                    attract_director.poll(attract_director_on.load(std::memory_order_relaxed),g_fast_boot.load(std::memory_order_relaxed),
+                    const bool showing=attract_director_on.load(std::memory_order_relaxed);
+                    const bool booting=g_fast_boot.load(std::memory_order_relaxed);
+                    if(attract_demos_scan.valid()&&attract_demos_scan.wait_for(std::chrono::seconds(0))==std::future_status::ready) {
+                        try {attract_demos=attract_demos_scan.get();}
+                        catch(const std::exception &e){std::cerr<<"Attract demo runs unavailable: "<<e.what()<<'\n';}
+                    }
+                    if(showing&&!booting&&queued_demo<0&&!attract_demos.empty()) {
+                        queued_demo=std::uniform_int_distribution<int>(0,int(attract_demos.size())-1)(attract_director.rng);
+                        if(attract_demos.size()>1&&queued_demo==attract_demo_last)
+                            queued_demo=(queued_demo+1)%int(attract_demos.size());
+                        try {next_demo=std::async(std::launch::async,read_demo,attract_demos[queued_demo]);}
+                        catch(const std::system_error&) {} // synchronous fallback on thread exhaustion
+                    }
+                    if(!showing&&queued_demo>=0&&(!next_demo.valid()||
+                       next_demo.wait_for(std::chrono::seconds(0))==std::future_status::ready)) {
+                        next_demo={};queued_demo=-1;
+                    }
+                    attract_director.poll(showing,booting,
                         [&](uint32_t a){return guest_word(machine,a);},[&](uint32_t a,uint32_t v){machine.write(a,4,v);},
                         [&]{
                             // Random demo run, never the one just shown while there is another.
-                            if(attract_demos.empty())return false;
-                            int pick=std::uniform_int_distribution<int>(0,int(attract_demos.size())-1)(attract_director.rng);
-                            if(attract_demos.size()>1&&pick==attract_demo_last)pick=(pick+1)%int(attract_demos.size());
-                            attract_demo_pending=pick;return true;
+                            if(queued_demo<0)return false;
+                            if(next_demo.valid()&&next_demo.wait_for(std::chrono::seconds(0))!=std::future_status::ready)
+                                return false; // continue the normal fly-over rather than stall on I/O
+                            attract_demo_pending=queued_demo;queued_demo=-1;return true;
                         });
                     if(attract_demo_pending>=0)throw gdl::Stop("attract_demo_enter","attract demo run",machine.ctx.pc,0);
                 }
                 {
                     // A demo run is the attract to the front end: its game is nobody's (no saves, heroes or achievements).
-                    const uint32_t status=attract_demo_active?attract_status_hold:game_status(machine,g_fast_boot.load(std::memory_order_relaxed));
+                    const uint32_t status=attract_demo_active?attract_status_hold:game_status(machine,g_fast_boot.load(std::memory_order_relaxed),platform->multiplayer_active()?input->left_over_companions():0u);
                     platform->set_game_status(status);
                     {
                         // Player slot on the select screen (LB / RB, profile_play.h move_player): each record's state, who
@@ -3687,7 +4239,7 @@ pacing_slips+=uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(giv
                     // HD movies (runtime/movie_playback.h): which movie frame the game shows. Read only.
                     platform->set_movie_shown(gdl::read_movie_shown([&](uint32_t a){return guest_word(machine,a);},machine.ctx.cycles));
                     if(!attract_demo_active)hero_roster_poll(machine);   // hero panels / saved-hero cards (read only)
-                    gdl::achievements::tracker().set_player_mask(platform->multiplayer_active()?unsigned(platform->multiplayer_local_players()):0xFu);
+                    gdl::achievements::tracker().set_player_mask(platform->local_human_seats());
                     if(play&&!attract_demo_active)gdl::achievements::tracker().poll([&](uint32_t a){return guest_word(machine,a);});   // read only
                     if(play&&!attract_demo_active)gdl::kill_sound_tracker().poll([&](uint32_t a){return guest_word(machine,a);});      // read only
                     hide_attract_extras(machine,g_hide_attract_extras.load(std::memory_order_relaxed)&&
@@ -3698,7 +4250,7 @@ pacing_slips+=uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(giv
                     if(play&&!attract_demo_active)lock_cabinet_volume(machine);   // play only: tests and replays keep the arcade's CMOS volume
                     if(play&&!attract_demo_active)silence_insert_coins_voice(machine);
                     if(play&&!attract_demo_active)retitle_insert_coins_text(machine);
-                    if(play&&!attract_demo_active&&!prepare_castle&&input_replay.empty()&&!(platform->multiplayer_active()||platform->multiplayer_launched()||platform->multiplayer_synchronizing()))hold_map_for_announcer(machine);
+                    if(play&&!attract_demo_active&&!prepare_castle&&input_replay.empty()&&!fast_load.allowed&&!(platform->multiplayer_active()||platform->multiplayer_launched()||platform->multiplayer_synchronizing()))hold_map_for_announcer(machine);
                     if(play&&!attract_demo_active&&!prepare_castle)console_play_poll(machine,play_saves,platform.get());
                     // split screen is local only and ends with its game: an online party (also opened from the pause menu, which
                     // main never sees) or the attract demo after a game over switches it off
@@ -3710,38 +4262,19 @@ pacing_slips+=uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(giv
                         gdl::splitscreen::set_enabled(false);platform->request_split_off();   // simulation thread: the UI thread applies it
                         std::cout<<"Split screen off: "<<(attract_demo_active?"attract demo":"online party")<<std::endl;
                     }
-                    {static bool game_rate_ours=false;static const bool game_rate_in_replay=std::getenv("GDL_GAME_RATE_IN_REPLAY")!=nullptr;   // diagnostic: the bot (GDL_AUTOPLAY) runs as a replay
-                     static gdl::game_rate::Governor game_rate_governor;
-                     if(platform->multiplayer_active()||platform->multiplayer_launched()||platform->multiplayer_synchronizing())game_rate_ours=false;
-                     // Speed governor: a host too slow for 60 falls back to the arcade rate in that level (runtime/game_rate.h).
-                     {const bool in_level=(guest_word(machine,gdl::game_rate::kGameState)&0xC000u)==0x4000u;
-                      game_rate_governor.screen(guest_word(machine,gdl::game_rate::kGameState),elapsed);
-                      if(game_rate_governor.feed(game_rate_ours&&!g_unpaced&&!demo_prepare&&!g_fast_boot.load(std::memory_order_relaxed)&&!fast_load.on,in_level,elapsed,pacing_slips))
-                          std::cout<<"Game rate: this PC ran the level at "<<int(game_rate_governor.last_speed*100.0+0.5)
-                                   <<"% speed at 60, using the arcade rate (30) "<<(game_rate_governor.latched?"for this session":"for this level")<<std::endl;}
-                       // real 60 pictures a second in a level (runtime/game_rate.h); replays and demos keep 30
-                     gdl::game_rate::apply(machine.ram.data(),machine.ram.size(),(play||game_rate_in_replay)&&!attract_demo_active&&!prepare_castle&&!game_rate_governor.tripped&&(input_replay.empty()?g_console_style.game_rate!=0:game_rate_in_replay&&gdl::game_rate::mode_of(settings.game_rate)!=0),game_rate_ours);
-                     gdl_game_rate_60=uint8_t(game_rate_ours);
-                     {const unsigned from=machine.cpu_clock_multiplier(),to=gdl::game_rate::clock_multiplier(game_rate_ours);
-                      if(from!=to){gdl::game_rate::retune_clock(machine.ram.data(),machine.ram.size(),from,to);machine.set_cpu_clock_multiplier(to);}}
-                     gdl::game_rate::log(machine.ram.data(),machine.ram.size());}
-                    {static const bool on=std::getenv("GDL_GAME_RATE_LOG")!=nullptr;static uint64_t c0=0,w0=0,i0[3]={},r0=0,t0=0;static uint32_t v0=0;
-                     uint32_t vbl=0;if(on&&machine.ram.size()>0x21CC98u)std::memcpy(&vbl,machine.ram.data()+0x21CC94u,4);
-                     if(on&&vbl-v0>=300u){const double c=double(machine.ctx.cycles-c0)/100.0;   // percent of guest time
-                        std::fprintf(stderr,"GAME TIME: count-delay %.1f%% swap-wait %.1f%% field-wait %.1f%% idle-runner %.1f%% device-wait %.1f%%, CPU timer %.0f a second, CPU clock x%u\n",
-                          (machine.idle_cycles[0]-i0[0])/c,(machine.idle_cycles[1]-i0[1])/c,(machine.idle_cycles[2]-i0[2])/c,(machine.idle_runner_instructions-r0)/c,(machine.device_wait_cycles-w0)/c,
-                          double(machine.timer_expiries-t0)*60.0/double(vbl-v0),machine.cpu_clock_multiplier());
-                        c0=machine.ctx.cycles;w0=machine.device_wait_cycles;for(int k=0;k<3;++k)i0[k]=machine.idle_cycles[k];r0=machine.idle_runner_instructions;t0=machine.timer_expiries;v0=vbl;}}
                     if(play)gdl::boss_pace::apply(machine.ram.data(),machine.ram.size(),attract_demo_active||prepare_castle?uint8_t(0):g_console_style.boss_pace);   // demos keep the arcade table
                     if(play&&!prepare_castle) {
                         // Named heroes (docs/save_game.md). A party keeps every rule the same on every PC: the time
                         // limits stay, and only this PC's own seat goes into its save.
-                        const bool online=platform->multiplayer_active()||platform->multiplayer_launched()||platform->multiplayer_synchronizing();
-                        if(online&&!g_online_saves_held.exchange(true))std::cout<<"Save: a party runs on this machine; this PC's save files wait until it is over"<<std::endl;
+                        const bool online=platform->multiplayer_active()||platform->multiplayer_launched();
+                        if(online&&!attract_demo_active&&!g_online_saves_held.load())hold_local_saves(machine,play_saves);
                         gdl_profile_hooks=uint8_t(!attract_demo_active);
                         gdl_profile_no_timers=uint8_t(!attract_demo_active);
                         g_players_joined.store(guest_word(machine,0x8021CC44u)&0xFu,std::memory_order_relaxed);
-                        if(!attract_demo_active)profile_capture(machine,online?(1u<<(platform->multiplayer_local_player()&3u)):0xFu);
+                        // Disconnect can drop the service flags before the local board has been restored.
+                        // Never treat the other party members as local heroes during that gap.
+                        if(!attract_demo_active&&(online||!g_online_saves_held.load()))
+                            profile_capture(machine,online?(1u<<(platform->multiplayer_local_player()&3u)):0xFu);
                     }
                     const uint32_t state=guest_word(machine,0x8021CC00u);
                     if(log_game_state&&state!=last_game_state){last_game_state=state;std::cout<<"Game state 0x"<<std::hex<<state<<std::dec<<" at game time "<<double(machine.ctx.cycles)/250000000.0<<" s"<<std::endl;}
@@ -3754,7 +4287,8 @@ pacing_slips+=uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(giv
                         const bool playing=!attract_demo_active&&((in_game>>p)&1u)&&guest_word(machine,base+0xC8u)==1u&&(state&0xC000u)==0x4000u;
                         if(playing&&std::isfinite(health)&&std::isfinite(last_health[p])&&last_health[p]-health>=2.0f){
                             const float hit=std::min(1.0f,(last_health[p]-health)/40.0f);
-                            platform->rumble(int(p),0.35f+0.65f*hit,0.25f+0.5f*hit,unsigned(120+200*hit));
+                            // Short crisp taps for chip damage, a heavier low motor for big hits.
+                            platform->rumble(int(p),0.18f+0.82f*hit,0.36f+0.39f*hit,unsigned(48+210*hit*hit));
                         }
                         // Food: health rising by a meal (40..160) while alive.
                         if(playing&&std::isfinite(health)&&std::isfinite(last_health[p])&&health-last_health[p]>=40.0f&&health-last_health[p]<=160.0f)
@@ -3830,10 +4364,11 @@ pacing_slips+=uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(giv
                     std::this_thread::sleep_for(test_stall_length);
                     test_stall_next=std::chrono::steady_clock::now()+test_stall_period;
                 }
-                const bool polled=input->poll_guest(g_fast_boot.load(std::memory_order_relaxed)&&
+                const bool polled=input->poll_guest(machine,g_fast_boot.load(std::memory_order_relaxed)&&
                     (guest_word(machine,0x8021CC94u)%12u)<6u&&
                     gdl::skip_attract_intro(guest_word(machine,kAttractStateAddress),guest_word(machine,0x8021D048u)!=0));
-                if(polled&&platform->multiplayer_active())retire_unseated_heroes(machine,input->unseated_players());
+                // companion_leaving: an AI team-mate set to Off, or all of them before a party starts.
+                if(polled)retire_unseated_heroes(machine,std::uint16_t((platform->multiplayer_active()?input->unseated_players():0u)|input->companion_leaving()));
                 if(polled)if(const auto tick=input->state_check_tick();tick&&platform->multiplayer_active()) {
                     // In-session divergence check: every peer is at the same instruction with the same guest state
                     // here (the first host poll of this tick), or the party is no longer playing one game.
@@ -3843,7 +4378,16 @@ pacing_slips+=uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(giv
                         return hash;
                     };
                     const std::uint64_t exec_words[3]={std::uint64_t(machine.ctx.pc),std::uint64_t(machine.ctx.instructions),std::uint64_t(machine.ctx.cycles)};
-                    const std::uint64_t exec_hash=fnv(14695981039346656037ull,exec_words,sizeof exec_words);
+                    std::uint64_t exec_hash=fnv(14695981039346656037ull,exec_words,sizeof exec_words);
+                    {   // CPU registers: a register-only split shows here before it reaches memory. Count and Random
+                        // (cp0 9 and 1) are brought up to date lazily, and FCSR's sticky flags live in the host's
+                        // MXCSR until read: those are left out.
+                        const auto &c=machine.ctx;
+                        exec_hash=fnv(exec_hash,c.regs,sizeof c.regs);exec_hash=fnv(exec_hash,c.fregs,sizeof c.fregs);
+                        const std::uint64_t words[3]={c.hi,c.lo,std::uint64_t(c.fcr31&0x01000F83u)};
+                        exec_hash=fnv(exec_hash,words,sizeof words);exec_hash=fnv(exec_hash,c.fcc,sizeof c.fcc);
+                        for(unsigned r=0;r<32;++r)if(r!=1&&r!=9)exec_hash=fnv(exec_hash,&c.cp0[r],sizeof c.cp0[r]);
+                    }
                     // The game's own state: the game-state words (state, players in the game, ...) and the four
                     // player records (position, health, action, inventory; docs/game_state_map.md).
                     std::uint64_t game_hash=14695981039346656037ull;
@@ -3879,6 +4423,7 @@ pacing_slips+=uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(giv
             // player 1 starts with once the attract is free.
             std::shared_ptr<gdl::ProfileScreen> profile_screen;
             std::string pending_start;
+            bool profile_split=false;
             bool erase_pending=false;   // New Game over a save: the erase waits for the new hero's name
             uint64_t continue_generation=0;
             const auto show_profile=[&](std::shared_ptr<gdl::ProfileScreen> screen){
@@ -3889,7 +4434,7 @@ pacing_slips+=uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(giv
             // back from a party brings that progress into the game here (save_profile.h "pending").
             const auto seat_hero=[](int slot,const gdl::profile::Hero &hero){
                 gdl::profile_play::Seat seat;seat.name=hero.name;seat.initials=hero.initials;seat.code=hero.code;
-                if(hero.pending&&gdl::profile::valid_block(hero.block)){seat.inject=hero.block;seat.inject_found=true;}
+                if(gdl::profile::valid_block(hero.block)){seat.inject=hero.block;seat.inject_found=hero.pending;}
                 gdl::profile_play::set_seat(slot,seat);
                 std::cout<<"Save: player "<<slot+1<<" plays "<<hero.name<<" ("<<hero.initials<<" "<<hero.code<<")"<<(hero.pending?", bringing in progress made in a party":"")<<std::endl;
             };
@@ -3918,6 +4463,7 @@ pacing_slips+=uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(giv
                     if(!director_on)gdl::attract_curtain().fade_to(0.0f,gdl::AttractDirector::kRelease);
                 }
                 if(platform->take_multiplayer_launch()) {
+                    input->cancel_injection();
                     platform->hide_front_end();
                     if(input->request_start(int(platform->multiplayer_local_player()),true))
                         std::cout<<"Multiplayer: starting as player "<<platform->multiplayer_local_player()+1<<std::endl;
@@ -3929,7 +4475,8 @@ pacing_slips+=uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(giv
                     if(platform->front_end_start_black())attract_director_on.store(false);
                 }
                 // Player 1 is already being started: a press that reaches the title meanwhile chooses nothing.
-                if((start_waiting||!pending_start.empty())&&(action==gdl::FrontEndAction::Continue||action==gdl::FrontEndAction::ContinueSplit||action==gdl::FrontEndAction::NewGame||action==gdl::FrontEndAction::LoadGame))
+                if((start_waiting||!pending_start.empty())&&(action==gdl::FrontEndAction::Continue||action==gdl::FrontEndAction::ContinueSplit||action==gdl::FrontEndAction::NewGame||action==gdl::FrontEndAction::LoadGame||
+                    action==gdl::FrontEndAction::NewSplit||action==gdl::FrontEndAction::LoadSplit))
                     action=gdl::FrontEndAction::None;
                 switch(action) {
                 case gdl::FrontEndAction::StartGame:{
@@ -3947,8 +4494,8 @@ pacing_slips+=uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(giv
                     break;
                 }
                 case gdl::FrontEndAction::BuyHealth:{
+                    const int buy_p=platform->front_end_player();
                     platform->hide_front_end();
-                    const int buy_p=platform->multiplayer_active()?int(platform->multiplayer_local_player()):platform->front_end_player();
                     if(input->request_start(buy_p,false))std::cout<<"Front end: Add Health for player "<<buy_p+1<<std::endl;
                     break;
                 }
@@ -3962,15 +4509,19 @@ pacing_slips+=uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(giv
                         std::cout<<"Front end: Continue"<<(split?" (Splitscreen)":"")<<" as "<<hero->name<<std::endl;
                     }
                     break;
+                case gdl::FrontEndAction::NewSplit:
                 case gdl::FrontEndAction::NewGame:{
                     // New Game adds a saved game under the name typed; the other saved games stay (Load Game lists them and
                     // deletes one at a time). Only saves from before named heroes are forgotten, once a name is committed.
                     if(play_saves.active()&&g_saves_before_profile&&!gdl::profile::has_save())erase_pending=true;
-                    gdl::splitscreen::set_enabled(false);platform->set_split_mode(false);   // a new game starts unsplit
-                    show_profile(gdl::ProfileScreen::keyboard(0,gdl::ProfilePurpose::NewGame));
+                    profile_split=action==gdl::FrontEndAction::NewSplit;
+                    show_profile(gdl::ProfileScreen::keyboard(0,gdl::ProfilePurpose::NewGame,{},erase_pending));
                     break;
                 }
-                case gdl::FrontEndAction::LoadGame:gdl::splitscreen::set_enabled(false);platform->set_split_mode(false);show_profile(gdl::ProfileScreen::list(0,gdl::ProfilePurpose::Load));break;
+                case gdl::FrontEndAction::LoadSplit:
+                case gdl::FrontEndAction::LoadGame:
+                    profile_split=action==gdl::FrontEndAction::LoadSplit;
+                    show_profile(gdl::ProfileScreen::list(0,gdl::ProfilePurpose::Load));break;
                 case gdl::FrontEndAction::ChangeHero:show_profile(gdl::ProfileScreen::list(0,gdl::ProfilePurpose::Online));break;
                 case gdl::FrontEndAction::Multiplayer:
                     gdl::splitscreen::set_enabled(false);platform->set_split_mode(false);   // never online
@@ -3980,7 +4531,7 @@ pacing_slips+=uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(giv
                 case gdl::FrontEndAction::ExitToMenu:
                     gdl::splitscreen::set_enabled(false);platform->set_split_mode(false);
                     std::cout<<"Front end: Exit to Menu confirmed; the board restarts"<<std::endl;
-                    gdl::profile_play::clear_seats();pending_start.clear();
+                    pending_start.clear(); // simulation thread clears seats after the final capture
                     input->cancel_injection();start_waiting=false;
                     restart_requested.store(true);game_seen=false;
                     platform->show_title();
@@ -4017,6 +4568,10 @@ pacing_slips+=uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(giv
                         std::cout<<"Front end: New Game - player 1 names a new hero; the save is erased once the name is committed"<<std::endl;
                         show_profile(gdl::ProfileScreen::keyboard(0,gdl::ProfilePurpose::NewGame,{},true));
                     } else if(r.kind==K::Hero) {
+                        if(r.purpose==gdl::ProfilePurpose::Load||r.purpose==gdl::ProfilePurpose::NewGame){
+                            const bool split=profile_split&&!platform->multiplayer_active();
+                            gdl::splitscreen::set_enabled(split);platform->set_split_mode(split);
+                        }
                         std::cout<<"Front end: "<<r.name<<(r.created?" made":" chosen")<<" for player "<<r.player+1<<std::endl;
                         if(r.purpose==gdl::ProfilePurpose::Join) {
                             if(const auto hero=gdl::profile::find(r.name)) {
@@ -4038,8 +4593,8 @@ pacing_slips+=uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(giv
                 }
                 // Players 2-4 (and a player 1 whose hero is not known) press Start in the game: the game holds still while
                 // they choose a hero; then they join with it as on the cabinet.
-                for(const int p:input->take_join_asks()) {
-                    if(profile_screen||platform->screen_active()||platform->settings_open()||platform->front_end_screen()!=gdl::FrontEndScreen::None)continue;
+                if(!profile_screen&&!platform->screen_active()&&!platform->settings_open()&&platform->front_end_screen()==gdl::FrontEndScreen::None)
+                if(const int p=input->next_join_ask();p>=0) {
                     std::vector<std::string> busy;
                     for(int q=0;q<4;++q)if(q!=p)if(auto n=gdl::profile_play::seat_name(q);!n.empty())busy.push_back(n);
                     bool free_hero=false;
@@ -4049,7 +4604,7 @@ pacing_slips+=uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(giv
                     std::cout<<"Front end: player "<<p+1<<" pressed Start; the game waits while they choose a hero"<<std::endl;
                 }
                 // Player 1's hero is chosen: the game starts with it once the title has faded to black (and after an attract demo run gives the ports back).
-                if(!pending_start.empty()&&platform->front_end_start_black()&&!profile_screen&&!attract_demo_live.load()&&!g_new_game_wipe.load()) {
+                if(!pending_start.empty()&&platform->front_end_start_black()&&!profile_screen&&!attract_demo_live.load()&&!g_new_game_wipe.load()&&!restart_requested.load()) {
                     if(const auto hero=gdl::profile::find(pending_start);!hero) {
                         std::cout<<"Front end: hero "<<pending_start<<" is not in the save; nothing started"<<std::endl;
                         pending_start.clear();platform->hold_title_start(false);
@@ -4144,6 +4699,8 @@ pacing_slips+=uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(giv
             std::chrono::steady_clock::time_point probe_stop_at{};
             try{
                 std::string controller_assignment="?";
+                uint64_t controller_revision=0;
+                PreciseSleep ui_sleep;
                 bool pad_assignment_reported=false;auto pad_last_event=std::chrono::steady_clock::now();
                 while(simulation.wait_for(std::chrono::milliseconds(0))!=std::future_status::ready){
                     if(pad_event_next<pad_events.size()) {
@@ -4181,8 +4738,9 @@ pacing_slips+=uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(giv
                     // --ui-capture: the players screen once every slot is taken.
                     if(!ui_capture.empty()&&!players_captured&&platform->players_screen_slots()=="xxxx"){
                         players_captured=true;platform->request_capture((std::filesystem::path(ui_capture)/"ui_players.ppm").string());}
-                    {
-                        // Tell the player which controller drives which player slot.
+                    if(const auto revision=platform->controller_revision();revision!=controller_revision){
+                        // Avoid copying every controller name and serial on every input poll.
+                        controller_revision=revision;
                         std::string assignment;
                         for(const auto &controller:platform->controllers())
                             assignment+="  "+controller.name+" -> "+(controller.assigned_player<0?std::string("not assigned to a player"):"player "+std::to_string(controller.assigned_player+1))+"\n";
@@ -4209,17 +4767,21 @@ pacing_slips+=uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(giv
                     // Headless runs present through the SDL software renderer, which needs pixels; the GPU
                     // renderer's frames carry none (the picture stays on the GPU), so show the idle screen.
                     const bool no_pixels=frame&&(!frame->width||!frame->height||uint64_t(frame->width)*frame->height!=frame->rgba.size());
-                    if(frame&&headless&&no_pixels){if(!booting&&platform->presentation_due()){platform->present_idle();presented=true;}}
-                    else if(frame&&!booting&&!probe_hidden&&platform->presentation_due()){
+                    const auto delay=platform->presentation_delay();
+                    const bool due=delay==std::chrono::steady_clock::duration::zero();
+                    if(frame&&headless&&no_pixels){if(!booting&&due){platform->present_idle();presented=true;}}
+                    else if(frame&&!booting&&!probe_hidden&&due){
                         const bool showing_window=platform->waiting_for_first_frame();
                         platform->present_frame(frame);presented=true;
                         if(showing_window)platform->request_focus();
                         if(!first_picture_reported){first_picture_reported=true;std::cout<<"Timing: first picture "<<since_start()<<" ms after program start\n";}
                     }
-                    else if(!platform->waiting_for_first_frame()&&(!frame||booting)&&(platform->settings_open()||platform->front_end_screen()!=gdl::FrontEndScreen::None)&&platform->presentation_due()){
+                    else if(!platform->waiting_for_first_frame()&&(!frame||booting)&&(platform->settings_open()||platform->front_end_screen()!=gdl::FrontEndScreen::None)&&due){
                         platform->present_idle();presented=true;
                     }
-                    if(!presented)std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                    // During boot there may be no frame at all. Keep the idle
+                    // poll bounded there too, even with an expired deadline.
+                    if(!presented)ui_sleep.poll_wait(due?std::chrono::milliseconds(1):delay);
                 }
                 // The window is closing: a game thread that does not stop cannot be saved from either.
                 arm_exit_deadline(30000,3,"stopping the game");
@@ -4238,6 +4800,10 @@ pacing_slips+=uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(giv
             arm_exit_deadline(10000,prepare_castle?(prepared_castle?0:1):(demo_prepare_ok?0:1),"the preparer's shutdown");
             return prepare_castle?(prepared_castle?0:1):(demo_prepare_ok?0:1);
         }
+        // Closed while the previous castle checkpoint was still shown: nothing of that machine is the player's, and the
+        // save files are already what this start read. They are left as they are.
+        const bool stale_closed=stale_castle;
+        if(stale_closed){std::cout<<"Play saves: closed before the start-up for the current saves finished; the save files are kept as they were"<<std::endl;attract_demo_active=false;attract_saved.clear();}
         // Closed during a demo run: the player's own machine state (saves) comes back first.
         if(attract_demo_active&&!attract_saved.empty()) {
             try{machine.load_network_state(attract_saved);}catch(const std::exception &e){std::cerr<<"Attract state restore failed: "<<e.what()<<'\n';}
@@ -4250,7 +4816,7 @@ pacing_slips+=uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(giv
         if(input)input->report(live_input_audit,outputs);
         if(platform) {
             const auto a=platform->audio_diagnostics();
-            std::cout<<"Host pacing: "<<host_pacing_slips/1000<<" ms of real time given up because the game ran more than 100 ms behind (0 = full speed throughout)\n";
+            std::cout<<"Host pacing: "<<host_pacing_slips/1000<<" ms of real time given up beyond the 35 ms catch-up limit\n";
             std::cout<<"Host audio: device "<<(a.device_opened?"opened":"not opened")<<" at "<<a.device_rate<<" Hz x"<<a.device_channels
                      <<"; game PCM "<<a.source_rate<<" Hz; blocks="<<a.blocks<<" frames="<<a.frames<<" dropped_blocks="<<a.dropped_blocks
                      <<" dry_episodes="<<a.dry_episodes<<" dry_blocks="<<a.dry_blocks<<" silence_ms="<<a.silence_ms<<" cushion_ms="<<a.cushion_ms
@@ -4286,14 +4852,17 @@ pacing_slips+=uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(giv
         // has already closed the window, so take it off the screen meanwhile.
         if(platform&&play_saves.active()){platform->hide();platform->pump();}
 #endif
+        if(play_saves.active()&&!g_online_saves_held.load()&&!stale_closed)profile_capture(machine,0xFu);
+        const bool profile_saved=gdl::profile::flush();
         play_saves.flush(machine);   // background writes of this session are on disk before the final, synchronous ones
         if(play_saves.active())std::cout<<"Play saves: "<<play_saves.writes<<" periodic writes during the session; writing final state\n";
         // A party's machine state is the host's, not this PC's save (docs/save_game.md): it is never written over it.
-        const bool party_state=g_online_saves_held.load();
-        if(party_state)std::cout<<"Play saves: a party ran last; this PC's save files are kept as they were"<<std::endl;
+        const bool party_state=g_online_saves_held.load()||stale_closed;
+        if(party_state&&!stale_closed)std::cout<<"Play saves: a party ran last; this PC's save files are kept as they were"<<std::endl;
         if(!disk_overlay.empty()&&!party_state){machine.save_disk_overlay(disk_overlay);std::cout<<"Saved completed disk-sector writes to overlay: "<<disk_overlay<<"\n";}
         if(!save_nvram.empty()&&!party_state){machine.save_nvram_image(save_nvram);std::cout<<"Saved CMOS image: "<<save_nvram<<"\n";}
         if(!save_pic_nvram.empty()&&!party_state){machine.save_pic_nvram_image(save_pic_nvram);std::cout<<"Saved PIC2 NVRAM: "<<save_pic_nvram<<"\n";}
+        if(!profile_saved)throw std::runtime_error("Could not save hero progress. Check the save folder and free space.");
         // Nothing is left running once the game is closed: no checkpoint preparer is started here (the next start
         // after a played session boots the arcade start-up and stores its own castle checkpoint), and one started
         // earlier in this session is ended.

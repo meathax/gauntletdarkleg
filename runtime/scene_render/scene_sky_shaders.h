@@ -43,6 +43,8 @@ cbuffer SkyCB : register(b0) {
     float4 landp;         // land kind (0 off, 1 dunes, 2 sea, 3 cloud sea, 4 hills, 5 ash plain, 6 peaks), pattern scale (per reference depth), visibility (reference depths), snow on the peaks
     float4 edge2;         // x: surround mode (levels whose own table fog is the art: forest, town and battlefield scenes): far surfaces at the map edge fade into the colour the empty pixels beyond them show, not into a synthetic horizon; y: strength of the cloud sheet under the sky decks (0 = off), z / w: its top / bottom depth below the floor (world units)
     float4 focusw;        // world x, z of the players' centroid, 1 when known, -
+    float4 storm;         // light through broken cloud (rgb), overcast strength
+    float4 strike;        // world azimuth (xz), pulse, seed shared by return strokes
 };
 // A camera-independent scene scale for the sky decks: the measured floor-to-cloud-sea depth is about 4.4 player view depths on every
 // deck (K3 119.6 / 27, K4 138.9 / 32), so D / 4.4 is the reference depth a gameplay camera has, whatever the camera actually frames
@@ -393,7 +395,7 @@ float4 sky_deck_sheet(float3 d, float3 cam) {
     const float3 L = normalize(float3(sun.x, max(sun.y, 0.15), sun.z));
     // pattern cells per world unit: from the players' view depth as in gameplay, capped at 1.25 times the gameplay scale (sky_deck_ref) so
     // raised cameras do not blow the pattern up (gameplay views keep ref below the cap: their pattern is unchanged)
-    const float sc = 1.25 / (focusw.z > 0.5 ? min(ref, 1.25 * sky_deck_ref()) : ref);
+    const float sc = 1.25 / ((focusw.z > 0.5 && land.w > 0.0) ? min(ref, 1.25 * sky_deck_ref()) : ref);
     const float2 wind = float2(1.0, 0.37) * 0.045 * frame.z;     // drift: the slab's direction (sky_cloud_density), in cells
     const float2x2 st = float2x2(0.92, 0.39, -0.26, 0.61);       // stretched along the wind
     const float pa = 384.0 * rtsize.w / max(viewp.y, 1.0);
@@ -659,7 +661,10 @@ float4 sky_hclouds(float3 cam, float3 d, float2 px, int steps) {
             const float h = saturate((p.y - hcl.y) / max(thick, 1e-3));
             const float occ = sky_hcloud_density(p + sun.xyz * thick * 0.45);       // one sample towards the sun
             const float a = 1.0 - exp(-rho * hcl2.x * dt);
-            acc += tr * a * (amb * (0.62 + 0.30 * h) + sun_col.rgb * exp(-occ * 2.6) * phase * 0.90 * lerp(0.35, 1.0, saturate(sun.w)));   // sun.w: how much sunlight the realm lets through
+            // Dense storm cores absorb direct light. The high, optically thin edges keep the realm's sun or moon colour.
+            const float3 ambient = lerp(amb, storm.rgb * (0.32 + 0.45 * h), storm.w);
+            const float beam = exp(-occ * 2.6 - storm.w * (1.9 * rho + 0.60));
+            acc += tr * a * (ambient * (0.62 + 0.30 * h) + sun_col.rgb * beam * phase * 0.90 * lerp(0.35, 1.0, saturate(sun.w)));
             tr *= 1.0 - a;
         }
     }
@@ -838,11 +843,52 @@ void sky_aerial_empty_begin(float4 pos, int2 px, out float3 d, out float a, out 
         if (a <= 0.0 && fill <= 0.0) discard;
 #endif
 }
+// Linear interpolation between displaced knots gives the bolt sharp turns. Evaluate four scales together.
+float storm_channel(float t) {
+    const float4 p = t * float4(4, 11, 29, 73);
+    const float4 i = floor(p), z = float4(1, 3, 7, 13);
+    const float4 knots = lerp(sky_hash3x4(i, strike.wwww, z), sky_hash3x4(i + 1.0, strike.wwww, z), frac(p));
+    return dot(knots - 0.5, float4(0.110, 0.051, 0.024, 0.011));
+}
+float storm_lightning(float3 d, float veil) {
+    const float facing = dot(d.xz, strike.xy);
+    const float x = dot(d.xz, float2(-strike.y, strike.x));
+    const float t = (0.48 - d.y) / 0.46;
+    const float glow = (0.05 + 0.35 * exp2(-12.0 * (x * x + (d.y - 0.26) * (d.y - 0.26))) * saturate(facing)) * (0.5 + veil);
+    if (facing < 0.65 || abs(x) > 0.36 || t <= 0.0 || t >= 1.0) return glow;
+    const float stem = x - storm_channel(t);
+    // Fork from two exact points along the original path, with independent turns and fading tips.
+    const float left = t - 0.29, right = t - 0.54;
+    const float fl = x - storm_channel(0.29) + left * 0.46 - (storm_channel(left + 2.0) - storm_channel(2.0)) * 0.50;
+    const float fr = x - storm_channel(0.54) - right * 0.58 - (storm_channel(right + 4.0) - storm_channel(4.0)) * 0.45;
+    const float px = max(384.0 * rtsize.w / max(viewp.y, 1.0), 0.0007);
+    const float width = 0.00085 + px;
+    const float2 fork = 1.0 - smoothstep(0.0, width, abs(float2(fl, fr)));
+    const float2 tip = saturate(float2(1.0 - left * 2.0, 1.0 - right * 3.0)) * step(0.0, float2(left, right));
+    const float core = 1.0 - smoothstep(0.0, width * 1.45, abs(stem));
+    const float bolts = 1.65 * core + dot(fork, tip) + 0.50 * exp2(-abs(stem) * 92.0);
+    return glow + bolts * (1.0 - veil * 0.80) * smoothstep(0.0, 0.22, t) * smoothstep(0.0, 0.20, 1.0 - t);
+}
+// Fast, ragged scud under the slow high layer. A curved projection bounds the frequency at the horizon.
+// Apply the flash after temporal reconstruction so neither the glow nor the forks leave a history trail.
+float3 storm_sky(float3 d, float3 sky) {
+    const float2 q = d.xz * (1.48 / (d.y + 0.24)) + float2(0.079, 0.034) * frame.z;
+    const float2 warp = float2(sky_vn2(q * 0.63), sky_vn2(q * 0.63 + 4.7)) - 0.5;
+    const float2 p = q + warp * 1.15;
+    const float n = wb_fbm(p, frame.w > 1.5 ? 5 : 3);
+    const float veil = smoothstep(0.32, 0.72, n);
+    const float rim = saturate((n - sky_vn2(p + sun.xz * 0.16)) * 2.6) * (1.0 - veil);
+    const float3 shadow = storm.rgb * (0.42 - 0.28 * veil) + sun_col.rgb * rim * 0.24;
+    const float3 breaks = sky * 0.69 + storm.rgb * 0.20;
+    float3 col = lerp(breaks, shadow, veil * 0.86);
+    if (strike.z > 0.001) col += float3(0.63, 0.76, 1.0) * strike.z * storm_lightning(d, veil);
+    return lerp(sky, col, storm.w * smoothstep(0.0, 0.13, d.y));
+}
 // Empty pixels, second half: v, lc = sky_void(d) when fill > 0.
 float4 sky_aerial_empty_end(float4 pos, float3 d, float a, float fill, float3 v, float lc) {
         float3 c = sky_colour(d, true) + sky_dither(pos.xy) * backdrop.w;
-#ifndef SKY_PANORAMA
         float land_cover = 0.0;
+#ifndef SKY_PANORAMA
         if (fill > 0.0) {
             c = lerp(lerp(sky_horizon(d), c, smoothstep(0.02, 0.30, d.y)), v, lc) + sky_dither(pos.xy) * backdrop.w;
             a = max(a, fill);
@@ -860,7 +906,10 @@ float4 sky_aerial_empty_end(float4 pos, float3 d, float a, float fill, float3 v,
 #ifndef SKY_PANORAMA
         cl = lerp(cl, float4(0, 0, 0, 1), land_cover);   // ridges stand in front of the high cloud layer
 #endif
-        return float4((c * cl.a + cl.rgb) * a, a);
+        float3 sky = c * cl.a + cl.rgb;
+        if (storm.w > 0.0 && d.y > 0.0 && land_cover < 1.0)
+            sky = lerp(sky, storm_sky(d, sky), 1.0 - land_cover);
+        return float4(sky * a, a);
 }
 // The map-edge fade looks for the empty pixels beyond the end of the world. A gap between two of the arcade's polygons (a hairline or
 // a wedge a few pixels wide with surface on both sides; the arcade showed it in its black clear colour) is not that: counted as void,

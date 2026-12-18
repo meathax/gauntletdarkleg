@@ -7,6 +7,7 @@
 #include "input_state.h"
 #include <memory>
 #include <array>
+#include <chrono>
 #include <functional>
 #include <optional>
 #include <vector>
@@ -45,6 +46,8 @@ public:
     ~Platform();
     Platform(const Platform&)=delete;
     bool pump();
+    // Hidden READY preparation only. The game has yet to produce a capture.
+    void wait_for_scene_renderer();
     const std::array<PadState,4> &pads() const;
     // Cabinet switches held now (bit n = OperatorSwitch n: settings.operator_keys[n]
     // on the keyboard while the window has focus, settings.operator_pad[n] on any
@@ -55,11 +58,13 @@ public:
     void present_frame(const std::shared_ptr<const VideoFrame>& frame);
     void present_idle();
     PlatformPresentationDiagnostics presentation_diagnostics() const;
-    bool presentation_due() const;
+    std::chrono::steady_clock::duration presentation_delay() const;
+    bool presentation_due() const {return presentation_delay()==std::chrono::steady_clock::duration::zero();}
     void open_settings();
     bool settings_open() const;
     const PcSettings &settings() const;
     std::vector<ControllerInfo> controllers() const;
+    uint64_t controller_revision() const; // UI thread, changes on hotplug or slot reassignment
     // Read-only snapshot on the UI thread, after pump(); never changes routing.
     PlatformInputDiagnostics input_diagnostics() const;
     // UI-thread operation; audio gain is published to the simulation owner.
@@ -152,7 +157,7 @@ public:
     void set_title_join_progress(int joining); // the player being pressed in now (-1 none)
     void release_title_join(int player);       // that player's join was given up
     // Split-screen co-op on / off (main menu "Continue (Splitscreen)"): the scene renderer stays on (it draws the panes,
-    // always the window's full shape) and F9's stock arcade view is unavailable. Not saved.
+    // always the window's full shape) and F10's stock arcade view is unavailable. Not saved.
     void set_split_mode(bool on);
     // set_split_mode(false) from another thread (the simulation thread): the UI thread applies it at its next frame
     void request_split_off();
@@ -179,6 +184,18 @@ public:
     bool multiplayer_launched() const;
     unsigned multiplayer_local_player() const;
     std::uint16_t multiplayer_local_players() const;   // every seat this PC plays online (its own + local guests)
+    bool multiplayer_hosting() const;
+    // Online, local controller c plays seat_of_controller(c): 0 this PC's own seat, 1..3 its local guests' seats
+    // (-1: no seat yet). Offline the controller is the seat.
+    int seat_of_controller(int controller) const;
+    int controller_of_seat(unsigned seat) const;   // -1 if this PC has no controller for the seat
+    // AI team-mates (runtime/companions.h) play offline only: the seats they hold in this PC's own game, always 0 in a
+    // party. note_companions_leaving: any thread, a party is starting and they leave first (a pop-up says so).
+    void set_ai_seats(std::uint8_t seats);
+    void note_companions_leaving();
+    // UI thread: one bit per responding companion's game seat.
+    void companion_cues(unsigned rally_mask,unsigned victory_mask,bool directed);
+    unsigned local_human_seats() const;
     bool take_multiplayer_launch();
     // active_players (optional): the tick's authoritative seat mask (bit p = player p seated).
     // local_pads: every local controller's pad (0: this PC's own seat, 1..3: its local guests, docs/multiplayer.md).

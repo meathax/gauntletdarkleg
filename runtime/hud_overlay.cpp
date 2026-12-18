@@ -15,6 +15,7 @@
 #include "import/texture_cache.h"
 #include "scene/scene_geometry.h"
 
+#include "perf_hub.h"
 #include <SDL3/SDL.h>
 
 #include <algorithm>
@@ -66,6 +67,7 @@ public:
     }
 private:
     void run() {
+        gdl::perf::name_thread("hud_textures");
         for (;;) {
             std::shared_ptr<Entry> e;
             {
@@ -327,6 +329,10 @@ void draw(SDL_Renderer* renderer, float dx, float dy, float dw, float dh, int fr
     if (c.renderer != renderer) {   // a new renderer: the old one's textures went with it
         c.textures.clear();
         c.renderer = renderer;
+        device_reset.store(false, std::memory_order_relaxed);
+    } else if (device_reset.exchange(false, std::memory_order_relaxed)) {   // same renderer, device reset: recreate
+        for (auto& item : c.textures) if (item.second.texture) SDL_DestroyTexture(item.second.texture);
+        c.textures.clear();
     }
     ++c.tick;
     {

@@ -336,7 +336,9 @@ private:
         // electric: arcs only on strobes (<= 2 per event, <= 2 per second for streams)
         bool strobe = false;
         const bool stream = rate || !burst_phase;
-        if (mix.n && mix.kind[0] == kArc) {
+        bool has_arc = false;   // arcs anywhere in the mix (a recipe may list them after another kind)
+        for (uint32_t k = 0; k < mix.n; ++k) has_arc = has_arc || mix.kind[k] == kArc;
+        if (has_arc) {
             if (!stream && t.pulses < 2 && (t.pulse < 0.0f || time_ - t.pulse >= 0.18f)) { strobe = true; ++t.pulses; t.pulse = time_; }
             else if (stream && (t.pulse < 0.0f || time_ - t.pulse >= 0.5f)) { strobe = true; t.pulse = time_; }
         }

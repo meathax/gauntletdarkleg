@@ -20,7 +20,8 @@
 
 namespace gdl::party_toasts {
 
-enum class Kind { Info, Joined, DroppedIn, Left, LostConnection, Host, Warning, Recovered };
+enum class Kind { Info, Joined, DroppedIn, Left, LostConnection, Host, Warning, Recovered,
+                  SaveFailed, SaveRestored, PadLost, PadRestored };
 
 struct Toast {
     Kind kind = Kind::Info;
@@ -55,6 +56,8 @@ inline const char *headline(Kind kind) {
     case Kind::Host: return "NEW HOST";
     case Kind::Warning: return "MULTIPLAYER";
     case Kind::Recovered: return "CONNECTION RECOVERED";
+    case Kind::SaveFailed: case Kind::SaveRestored: return "SAVE DATA";
+    case Kind::PadLost: case Kind::PadRestored: return "CONTROLLER";
     default: return "MULTIPLAYER";
     }
 }
@@ -75,7 +78,9 @@ inline bool about_player(const Toast &toast) {
 // Headline colour: arrivals green, departures red, everything else gold.
 inline ImU32 headline_color(Kind kind, int alpha) {
     switch (kind) {
+    case Kind::SaveRestored: case Kind::PadRestored:
     case Kind::Joined: case Kind::DroppedIn: case Kind::Recovered: return IM_COL32(132, 220, 120, alpha);
+    case Kind::SaveFailed: case Kind::PadLost:
     case Kind::Left: case Kind::LostConnection: case Kind::Warning: return IM_COL32(240, 104, 84, alpha);
     default: return IM_COL32(244, 190, 78, alpha);
     }

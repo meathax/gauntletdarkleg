@@ -29,6 +29,26 @@
 #endif
         if(env.refresh_hz<=0)if(const SDL_DisplayMode *mode=SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(window)))env.refresh_hz=mode->refresh_rate;
         env.ray_tracing=pc_menu_ray_tracing_status().available;
+        // Cap the probe ceiling by classified GPU tier so Low/Mid GPUs never stall compiling/running High/RT shaders.
+#ifdef _WIN32
+        {
+            std::string hw_name;uint32_t vendor_id=0,device_id=0;uint64_t vram_mb=0,shared_mb=0;
+            bool is_uma=false,is_sw=false,dxr=false;
+#ifndef _MSC_VER
+            const bool have_hw=gdl::gpu::query_hardware_info_raw&&
+                gdl::gpu::query_hardware_info_raw(hw_name,vendor_id,device_id,vram_mb,shared_mb,is_uma,is_sw,dxr);
+#else
+            const bool have_hw=gdl::gpu::query_hardware_info_raw(hw_name,vendor_id,device_id,vram_mb,shared_mb,is_uma,is_sw,dxr);
+#endif
+            if(have_hw){
+                if(env.gpu_name.empty())env.gpu_name=hw_name;
+                const GpuTier tier=classify_gpu_tier(vendor_id,device_id,hw_name,vram_mb,is_uma,is_sw,dxr);
+                if(tier==GpuTier::Low){env.max_level=1;env.allow_rt_probe=false;}
+                else if(tier==GpuTier::Mid){env.max_level=2;env.allow_rt_probe=false;}
+                else{env.max_level=3;env.allow_rt_probe=true;}
+            }
+        }
+#endif
         // what this graphics card can run, not only which vendor files are installed
         for(const char *mode:{"dlaa","fsr_native","xess_native"})if(hardware_technique_status(mode).available){env.native_aa=mode;break;}
         for(const char *mode:{"dlss_quality","fsr_quality","xess_quality"})if(hardware_technique_status(mode).available){env.upscaler=mode;break;}
@@ -48,6 +68,9 @@
     void autodetect_tick(){
         if(!autodetect_requested)return;
         if((menu&&menu->is_open())||screen){stop_autodetect("the options or a host screen were opened");return;}
+        // Belt and braces (toggle_stock_view already stops a run): the result is built on `settings`, which is the
+        // stock picture while the stock arcade view is on, and would be saved as the player's settings.
+        if(stock_view){stop_autodetect("the stock arcade view is on");return;}
         const bool test=quality_test_measurement(0)>=0;
         // GPU times of an unfocused or minimised window are skewed: measure again from the start of the step once it is back
         if(!test&&(!focused||(SDL_GetWindowFlags(window)&SDL_WINDOW_MINIMIZED))){

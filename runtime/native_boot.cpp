@@ -274,10 +274,14 @@ constexpr char where_files_go[]=
     "\n\nPut gauntdl.img and gauntdl.zip in a folder named \"roms\" next to the game "
     "(the project folder, or the folder holding gdl_port.exe), or pass --disk PATH and --rom-zip PATH.";
 std::vector<uint8_t> read_whole_file(const std::string &path,size_t limit){
-    std::ifstream in(std::filesystem::path(std::u8string(path.begin(),path.end())),std::ios::binary);
+    std::ifstream in(std::filesystem::path(std::u8string(path.begin(),path.end())),std::ios::binary|std::ios::ate);
     if(!in)throw std::runtime_error("cannot open "+path);
-    std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(in)),{});
-    if(bytes.size()>limit)throw std::runtime_error(path+" is larger than expected");
+    const std::streamoff size=in.tellg();
+    if(size<0||uint64_t(size)>limit)throw std::runtime_error("invalid file size for "+path);
+    std::vector<uint8_t> bytes(static_cast<size_t>(size));
+    if(!in.seekg(0)|| (size&&!in.read(reinterpret_cast<char*>(bytes.data()),size)) ||
+       in.peek()!=std::char_traits<char>::eof()||in.bad())
+        throw std::runtime_error("incomplete or changing file "+path);
     return bytes;
 }
 // Mirrors the last lines of Machine::load_cpu_state (runtime.cpp), which are
@@ -426,13 +430,13 @@ std::string attach_boot_rom_from_zip(const std::string &rom_zip){
 
 std::vector<uint8_t> read_game_executable_from_disk(const std::string &disk_image){
     try{
-        FsysDisk disk{std::filesystem::path(std::u8string(disk_image.begin(),disk_image.end()))};
-        const auto &entry=disk.find("/CODE/vmunix");
+        auto disk=FsysDisk::open_shared(disk_image);
+        const auto &entry=disk->find("/CODE/vmunix");
         // The boot ROM does not look the name up: the disk's first sector names
         // the executable's file header directly. Make sure both agree.
-        if(disk.header(entry.inode).sector!=disk.executable_header_sectors()[disk.copy()])
+        if(disk->header(entry.inode).sector!=disk->executable_header_sectors()[disk->copy()])
             throw std::runtime_error("/CODE/vmunix is not the executable named by the disk boot sector");
-        return disk.read_file("/CODE/vmunix");
+        return disk->read_file("/CODE/vmunix");
     }catch(const FsysError &error){
         throw std::runtime_error(std::string("cannot read the game executable from the disk image: ")+error.what());
     }

@@ -11,6 +11,20 @@
     struct GuestSeat {unsigned slot=0,controller=0;std::string owner,name;};
     std::vector<GuestSeat> guest_seats;
     static constexpr uint64_t kSeatAdd=1,kSeatDrop=2,kSeatRefused=3;
+    // Reliable LAN packets can arrive out of order. Number commands per
+    // sender and check them per controller, and number the host's snapshots.
+    // Seat messages previously left epoch zero. Accept unnumbered peers.
+    uint64_t seat_serial=0,seat_table_seen=0;
+    std::string seat_table_owner;
+    std::unordered_map<std::string,std::array<uint64_t,kPlayers>> seat_commands;
+    uint64_t next_seat_serial(){
+        // A restarted client learns the new host epoch before asking for a
+        // seat, even when it reconnects with its old peer ID.
+        return seat_serial=std::max(seat_serial+1,sync_epoch);
+    }
+    // AI companions are for offline play. Builds that seated them online asked for a guest seat under this name:
+    // no host grants it.
+    static constexpr const char* kAiSeatName="AI";
     std::uint16_t guest_mask() const {
         std::uint16_t m=0;
         for(const auto& g:guest_seats)m=std::uint16_t(m|(1u<<g.slot));
@@ -22,6 +36,7 @@
         return m;
     }
     std::uint16_t local_guest_mask() const {
+        if(guest_seats.empty())return 0;
         const auto me=local_id();
         std::uint16_t m=0;
         for(const auto& g:guest_seats)if(!me.empty()&&g.owner==me)m=std::uint16_t(m|(1u<<g.slot));
@@ -29,6 +44,7 @@
     }
     int controller_slot(unsigned controller) const {
         if(controller==0)return int(runtime.active()?runtime.local_player():local_player_unlocked());
+        if(guest_seats.empty())return -1;
         const auto me=local_id();
         for(const auto& g:guest_seats)if(g.owner==me&&g.controller==controller)return int(g.slot);
         return -1;
@@ -82,15 +98,21 @@
         } else runtime.set_local_extra(local_guest_mask());
     }
     void broadcast_guest_seats() {
-        const auto table=encode_guest_seats();
+        const auto packet=encode_sync({SyncMessage::Seats,next_seat_serial(),0,0,0,encode_guest_seats()});
         for(const auto& m:roster_entries())
-            if(!m.local)transport_send(m.id,encode_sync({SyncMessage::Seats,0,0,0,0,table}),true);
+            if(!m.local)transport_send(m.id,packet,true);
     }
     // Host: the table without the guests of PCs that left, and without a slot a member now holds (an Internet lobby
     // assigns its members' slots itself; a guest gives way).
     void maintain_guest_seats() {
-        if(!hosting_unlocked()||guest_seats.empty())return;
-        const auto roster=roster_entries();
+        if(!hosting_unlocked()||(guest_seats.empty()&&seat_commands.empty()))return;
+        const auto& roster=roster_entries();
+        for(auto it=seat_commands.begin();it!=seat_commands.end();){
+            if(std::none_of(roster.begin(),roster.end(),[&](const RosterEntry& r){return r.id==it->first;}))
+                it=seat_commands.erase(it);
+            else ++it;
+        }
+        if(guest_seats.empty())return;
         auto seats=guest_seats;
         seats.erase(std::remove_if(seats.begin(),seats.end(),[&](const GuestSeat& g){
             const bool owner_here=std::any_of(roster.begin(),roster.end(),[&](const RosterEntry& r){return r.id==g.owner;});
@@ -105,12 +127,13 @@
     std::string host_add_guest(const std::string& owner,unsigned controller,std::string name) {
         if(controller==0||controller>=kPlayers)return "That controller already plays";
         for(const auto& g:guest_seats)if(g.owner==owner&&g.controller==controller)return {};   // a repeated request
+        if(name==kAiSeatName)return "AI companions are for offline play";
         const std::uint16_t used=std::uint16_t(roster_mask()|guest_mask());
         unsigned slot=kPlayers;
         for(unsigned p=0;p<kPlayers;++p)if(!(used&(1u<<p))){slot=p;break;}
+        auto seats=guest_seats;
         if(slot==kPlayers)return "The party is full (4 players)";
         if(name.empty()||name.size()>40)name=member_name(owner)+" "+std::to_string(controller+1);
-        auto seats=guest_seats;
         seats.push_back({slot,controller,owner,std::move(name)});
         adopt_guest_seats(std::move(seats));
         broadcast_guest_seats();
@@ -127,7 +150,11 @@
     void guest_seat_packet(const std::string& peer,const SyncPacket& packet) {
         if(packet.kind==SyncMessage::Seats) {
             if(hosting_unlocked()||peer!=owner_id())return;   // only the host's table counts
-            if(auto seats=decode_guest_seats(packet.payload))adopt_guest_seats(std::move(*seats));
+            if(peer==seat_table_owner&&packet.epoch&&packet.epoch<=seat_table_seen)return;
+            if(auto seats=decode_guest_seats(packet.payload)){
+                seat_table_owner=peer;seat_table_seen=packet.epoch;
+                adopt_guest_seats(std::move(*seats));
+            }
             return;
         }
         if(packet.hash==kSeatRefused) {
@@ -136,8 +163,15 @@
         }
         if(!hosting_unlocked())return;
         const unsigned controller=unsigned(std::min<uint64_t>(packet.offset,kPlayers));
+        if(!controller||controller>=kPlayers||(packet.hash!=kSeatAdd&&packet.hash!=kSeatDrop))return;
+        if(packet.epoch){
+            auto& last=seat_commands[peer][controller];
+            if(packet.epoch<=last)return;
+            last=packet.epoch;
+        }
         if(packet.hash==kSeatAdd) {
-            const auto refused=host_add_guest(peer,controller,std::string(packet.payload.begin(),packet.payload.end()));
+            const std::string name(packet.payload.begin(),packet.payload.end());
+            const auto refused=host_add_guest(peer,controller,name);
             if(!refused.empty())transport_send(peer,encode_sync({SyncMessage::Seat,0,packet.offset,kPlayers,kSeatRefused,{refused.begin(),refused.end()}}),true);
         } else if(packet.hash==kSeatDrop)host_drop_guest(peer,controller);
     }

@@ -59,7 +59,9 @@ std::string initials_of(const uint8_t *p) {
 struct Hub {
     std::mutex mutex;
     Snapshot snap;
-    std::vector<uint8_t> last_records; // NVRAM record area as last seen
+    // Only the simulation thread reads or changes the raw roster cache.
+    std::vector<uint8_t> last_records;
+    int parsed_count = -2; // -1 scans all records, -2 forces a parse after a short image
     bool have_records = false;
     double next_nvram = 0;
     // thumbnail scheduling
@@ -228,13 +230,23 @@ std::vector<SavedHero> parse_nvram(const uint8_t *nv, size_t size, int count) {
     if (!nv || size < kNvRecords + kNvRecordBytes) return out;
     const size_t fit = std::min<size_t>(kNvCapacity, (size - kNvRecords) / kNvRecordBytes);
     const size_t n = count < 0 ? fit : std::min<size_t>(size_t(count), fit);
+    // Sort compact indices, retaining the original slot order for equal stamps.
+    struct Entry { uint32_t stamp; int record; };
+    std::array<Entry, kNvCapacity> order;
+    for (size_t i = 0; i < n; ++i)
+        order[i] = {be32(nv + kNvRecords + i * kNvRecordBytes + 0x6C), int(i)};
+    std::sort(order.begin(), order.begin() + n, [](Entry a, Entry b) {
+        return a.stamp != b.stamp ? a.stamp > b.stamp : a.record < b.record;
+    });
+    if (count >= 0) out.reserve(n);
     for (size_t i = 0; i < n; ++i) {
         SavedHero h;
-        if (!parse_record(nv + kNvRecords + i * kNvRecordBytes, h)) { if (count < 0) break; continue; }
-        h.record = int(i);
+        const int slot = order[i].record;
+        // Missing counts require scanning past corrupt or empty records.
+        if (!parse_record(nv + kNvRecords + size_t(slot) * kNvRecordBytes, h)) continue;
+        h.record = slot;
         out.push_back(std::move(h));
     }
-    std::stable_sort(out.begin(), out.end(), [](const SavedHero &a, const SavedHero &b) { return a.stamp > b.stamp; });
     return out;
 }
 
@@ -284,22 +296,31 @@ void poll(const Guest &g, const uint8_t *nvram, size_t nvram_size, double now) {
     const uint32_t state = g.u32(kGameState);
     std::vector<SavedHero> heroes;
     bool roster_valid = false;
+    bool refresh_roster = nvram != nullptr;
     std::vector<size_t> changed_records;
     if (nvram && nvram_size >= kNvRecords) {
         const int32_t count = eeprom_word(g, 0x4C);
         roster_valid = count >= 0 && count <= int32_t(kNvCapacity);
-        heroes = parse_nvram(nvram, nvram_size, roster_valid ? count : -1);
-        const std::vector<uint8_t> records(nvram + kNvRecords, nvram + std::min(nvram_size, kNvRecords + kNvCapacity * kNvRecordBytes));
-        std::lock_guard<std::mutex> lock(h.mutex);
-        if (h.have_records && records != h.last_records) {
-            for (size_t i = 0; (i + 1) * kNvRecordBytes <= records.size(); ++i) {   // whole records only: parse_record and memcmp read 0x70 bytes
+        const int parsed_count = roster_valid ? count : -1;
+        const uint8_t *records = nvram + kNvRecords;
+        const size_t bytes = std::min(nvram_size - kNvRecords, kNvCapacity * kNvRecordBytes);
+        const bool changed = !h.have_records || bytes != h.last_records.size() ||
+                             (bytes && std::memcmp(records, h.last_records.data(), bytes) != 0);
+        // The EEPROM count can become valid at boot without a change to NVRAM.
+        refresh_roster = changed || h.parsed_count != parsed_count;
+        if (refresh_roster) heroes = parse_nvram(nvram, nvram_size, parsed_count);
+        if (h.have_records && changed) {
+            for (size_t i = 0; (i + 1) * kNvRecordBytes <= bytes; ++i) {   // whole records only: parse_record and memcmp read 0x70 bytes
                 const size_t o = i * kNvRecordBytes;
                 if (o + kNvRecordBytes > h.last_records.size() ||
                     std::memcmp(&records[o], &h.last_records[o], kNvRecordBytes) != 0) changed_records.push_back(i);
             }
         }
-        h.last_records = records;
+        if (changed) h.last_records.assign(records, records + bytes);
+        h.parsed_count = parsed_count;
         h.have_records = true;
+    } else if (nvram) {
+        h.parsed_count = -2; // Clear the displayed list, retain the last complete image for save detection.
     }
     std::lock_guard<std::mutex> lock(h.mutex);
     // Gameplay pictures for thumbnails: one 12 s into each level, one when someone starts leaving
@@ -359,12 +380,12 @@ void poll(const Guest &g, const uint8_t *nvram, size_t nvram_size, double now) {
     Snapshot &s = h.snap;
     s.select = select;
     s.game_state = state;
-    // Re-parsed at every NVRAM read: the EEPROM image (record count) is only valid once the game has loaded it at boot.
-    if (nvram) { s.heroes = std::move(heroes); s.roster_valid = roster_valid; }
+    if (refresh_roster) { s.heroes = std::move(heroes); s.roster_valid = roster_valid; }
     ++s.generation;
 }
 
 Snapshot snapshot() { Hub &h = hub(); std::lock_guard<std::mutex> lock(h.mutex); return h.snap; }
+uint32_t game_state() { Hub &h = hub(); std::lock_guard<std::mutex> lock(h.mutex); return h.snap.select.game_state; }
 CaptureRequest take_capture_request() {
     Hub &h = hub(); std::lock_guard<std::mutex> lock(h.mutex);
     CaptureRequest r = h.pending; h.pending = CaptureRequest{}; return r;
@@ -503,7 +524,7 @@ bool read_ppm(const std::string &path, Image &im) {
 }
 
 Image trim_black_bars(const Image &src) {
-    if (src.w <= 8 || src.h <= 8) return src;
+    if (src.w <= 8 || src.h <= 8 || src.rgba.size() < size_t(src.w) * size_t(src.h)) return src;
     auto bright = [&](int x0, int y0, int dx, int dy, int n) {
         uint64_t sum = 0;
         for (int i = 0; i < n; ++i) {

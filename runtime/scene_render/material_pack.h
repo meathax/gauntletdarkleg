@@ -23,12 +23,28 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <unordered_map>
 #include <vector>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 namespace gdl::scene_render {
 
@@ -142,26 +158,51 @@ public:
             if (!probe) file += "/materials.gdlmat";
         } else file += "materials.gdlmat";
         std::lock_guard lock(mutex_);
+        mapped_.unmap();
         in_.close();
         in_.clear();
-        in_.open(file, std::ios::binary);
         index_.clear();
-        if (!in_) return fail(why, "cannot open " + file);
+        size_ = 0;
+
         MaterialPackHeader h{};
-        in_.seekg(0, std::ios::end);
-        const uint64_t size = static_cast<uint64_t>(in_.tellg());
-        in_.seekg(0);
-        in_.read(reinterpret_cast<char*>(&h), sizeof h);
-        if (!in_ || std::memcmp(h.magic, "GDLMAT01", 8) != 0 || h.version != kMaterialPackVersion) return fail(why, "not a GDLMAT01 pack");
-        if (h.index_offset < sizeof h || h.index_offset + static_cast<uint64_t>(h.entry_count) * sizeof(MaterialIndexRecord) > size)
-            return fail(why, "index outside the file");
-        std::vector<MaterialIndexRecord> records(h.entry_count);
-        in_.seekg(static_cast<std::streamoff>(h.index_offset));
-        in_.read(reinterpret_cast<char*>(records.data()), static_cast<std::streamsize>(records.size() * sizeof(MaterialIndexRecord)));
-        if (!in_) return fail(why, "index unreadable");
-        for (const auto& r : records) {
-            if (r.offset < sizeof h || r.size < sizeof(MaterialEntryHeader) || r.offset + r.size > h.index_offset) continue;   // skip a damaged record
-            index_.emplace(r.hash, r);
+        uint64_t size = 0;
+        if (mapped_.map(file)) {
+            size = mapped_.size;
+            if (size < sizeof h) return fail(why, "not a GDLMAT01 pack");
+            std::memcpy(&h, mapped_.data, sizeof h);
+            if (std::memcmp(h.magic, "GDLMAT01", 8) != 0 || h.version != kMaterialPackVersion)
+                return fail(why, "not a GDLMAT01 pack");
+            if (h.index_offset < sizeof h || h.index_offset > size ||
+                static_cast<uint64_t>(h.entry_count) * sizeof(MaterialIndexRecord) > size - h.index_offset)
+                return fail(why, "index outside the file");
+            const uint8_t* base = mapped_.data + h.index_offset;
+            index_.reserve(h.entry_count);
+            for (uint32_t i = 0; i < h.entry_count; ++i) {
+                MaterialIndexRecord r{};
+                std::memcpy(&r, base + static_cast<size_t>(i) * sizeof(MaterialIndexRecord), sizeof r);
+                if (r.offset < sizeof h || r.size < sizeof(MaterialEntryHeader) || r.offset > h.index_offset || r.size > h.index_offset - r.offset) continue;   // skip a damaged record
+                index_.emplace(r.hash, r);
+            }
+        } else {
+            in_.open(path_from_utf8(file), std::ios::binary);
+            if (!in_) return fail(why, "cannot open " + file);
+            in_.seekg(0, std::ios::end);
+            size = static_cast<uint64_t>(in_.tellg());
+            in_.seekg(0);
+            in_.read(reinterpret_cast<char*>(&h), sizeof h);
+            if (!in_ || std::memcmp(h.magic, "GDLMAT01", 8) != 0 || h.version != kMaterialPackVersion) return fail(why, "not a GDLMAT01 pack");
+            if (h.index_offset < sizeof h || h.index_offset > size ||
+                static_cast<uint64_t>(h.entry_count) * sizeof(MaterialIndexRecord) > size - h.index_offset)   // no sum: it cannot wrap
+                return fail(why, "index outside the file");
+            std::vector<MaterialIndexRecord> records(h.entry_count);
+            in_.seekg(static_cast<std::streamoff>(h.index_offset));
+            in_.read(reinterpret_cast<char*>(records.data()), static_cast<std::streamsize>(records.size() * sizeof(MaterialIndexRecord)));
+            if (!in_) return fail(why, "index unreadable");
+            index_.reserve(h.entry_count);
+            for (const auto& r : records) {
+                if (r.offset < sizeof h || r.size < sizeof(MaterialEntryHeader) || r.offset > h.index_offset || r.size > h.index_offset - r.offset) continue;   // skip a damaged record
+                index_.emplace(r.hash, r);
+            }
         }
         file_ = file;
         size_ = size;
@@ -188,7 +229,10 @@ public:
         const MaterialIndexRecord rec = it->second;
         auto entry = std::make_unique<MaterialEntry>();
         entry->blob.resize(rec.size);
-        {
+        if (mapped_.data) {
+            if (rec.offset > size_ || rec.size > size_ - rec.offset) return nullptr;
+            std::memcpy(entry->blob.data(), mapped_.data + rec.offset, rec.size);
+        } else {
             std::lock_guard lock(mutex_);
             in_.clear();
             in_.seekg(static_cast<std::streamoff>(rec.offset));
@@ -255,12 +299,84 @@ public:
     }
 
 private:
+    static std::filesystem::path path_from_utf8(const std::string& s) {
+#if defined(__cpp_char8_t)
+        return std::filesystem::path(std::u8string(reinterpret_cast<const char8_t*>(s.data()), s.size()));
+#else
+        return std::filesystem::u8path(s);
+#endif
+    }
+    struct MappedFile {
+        const uint8_t* data = nullptr;
+        void* handle = nullptr;
+        uint64_t size = 0;
+        MappedFile() = default;
+        ~MappedFile() { unmap(); }
+        MappedFile(const MappedFile&) = delete;
+        MappedFile& operator=(const MappedFile&) = delete;
+        bool map(const std::string& file) {
+            unmap();
+            const auto path = path_from_utf8(file);
+#ifdef _WIN32
+            HANDLE hfile = CreateFileW(path.c_str(), GENERIC_READ,
+                                       FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                       nullptr, OPEN_EXISTING,
+                                       FILE_ATTRIBUTE_NORMAL | FILE_FLAG_RANDOM_ACCESS, nullptr);
+            if (hfile == INVALID_HANDLE_VALUE) return false;
+            LARGE_INTEGER li{};
+            HANDLE mapping = nullptr;
+            if (GetFileSizeEx(hfile, &li) && li.QuadPart > 0)
+                mapping = CreateFileMappingW(hfile, nullptr, PAGE_READONLY, 0, 0, nullptr);
+            CloseHandle(hfile);
+            if (!mapping) return false;
+            const void* view = MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0);
+            if (!view) { CloseHandle(mapping); return false; }
+            data = static_cast<const uint8_t*>(view);
+            handle = mapping;
+            size = static_cast<uint64_t>(li.QuadPart);
+            return true;
+#else
+            const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+            if (fd < 0) return false;
+            struct stat info{};
+            void* view = MAP_FAILED;
+            uint64_t len = 0;
+            if (::fstat(fd, &info) == 0 && info.st_size > 0 &&
+                static_cast<uint64_t>(info.st_size) <= static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
+                len = static_cast<uint64_t>(info.st_size);
+                view = ::mmap(nullptr, static_cast<size_t>(len), PROT_READ, MAP_PRIVATE, fd, 0);
+            }
+            ::close(fd);
+            if (view == MAP_FAILED) return false;
+            ::madvise(view, static_cast<size_t>(len), MADV_RANDOM);
+            data = static_cast<const uint8_t*>(view);
+            handle = reinterpret_cast<void*>(static_cast<uintptr_t>(len));
+            size = len;
+            return true;
+#endif
+        }
+        void unmap() noexcept {
+#ifdef _WIN32
+            if (data) UnmapViewOfFile(data);
+            if (handle) CloseHandle(static_cast<HANDLE>(handle));
+#else
+            if (data) ::munmap(const_cast<uint8_t*>(data), static_cast<size_t>(reinterpret_cast<uintptr_t>(handle)));
+#endif
+            data = nullptr;
+            handle = nullptr;
+            size = 0;
+        }
+    };
     bool fail(std::string* why, std::string text) {
         if (why) *why = std::move(text);
+        mapped_.unmap();
+        in_.close();
         index_.clear();
+        size_ = 0;
         return false;
     }
     std::mutex mutex_;
+    MappedFile mapped_;
     std::ifstream in_;
     std::string file_;
     uint64_t size_ = 0;

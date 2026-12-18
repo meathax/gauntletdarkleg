@@ -14,9 +14,13 @@
         rt_extra_objs.clear();
         world_emitted = world_built = 0;
         rt_drawn_keys.clear();
-        rt_drawn_keys.reserve(f.objects.size());
-        for (const SceneObject& o : f.objects) rt_drawn_keys.push_back(world_node_key(o));
-        std::sort(rt_drawn_keys.begin(), rt_drawn_keys.end());
+        // The flat set reserves zero for empty slots. Keep that identity
+        // separate so every possible (node, object id) pair remains distinct.
+        bool drawn_zero = false;
+        for (const SceneObject& o : f.objects) {
+            if (const uint64_t key = world_node_key(o)) rt_drawn_keys.insert(key);
+            else drawn_zero = true;
+        }
         const uint32_t room = gdl::rt::RtLighting::kMaxInstances > f.objects.size() + 600 ?
             gdl::rt::RtLighting::kMaxInstances - static_cast<uint32_t>(f.objects.size()) - 600u : 0u;
         const uint32_t cap = std::min(world_cap, room);
@@ -29,45 +33,52 @@
         float key_ld[3];
         rtw::key_light_view(f.state.light_vec, v.view_matrix, &v.cam_matrix[3], key_ld);       // casters toward the key light matter beyond the view volume
         const rtw::Region strict = rtw::make_region(v, opt.aspect, world_radius, 1.0f, key_ld), relaxed = rtw::make_region(v, opt.aspect, world_radius, rtw::kRelaxed, key_ld);
-        const size_t n_world = f.rt_world->size();
-        rt_world_flags.assign(n_world, 0);
         const uint32_t budget = world_deferred > kWorldColdBacklog ? kWorldColdBudget : kWorldBuildBudget;   // the backlog of the previous frame
         world_hyst_kept = world_dropped_cap = world_deferred = 0;
-        for (int pass = 0; pass < 2; ++pass) {
-            for (size_t k = 0; k < n_world; ++k) {
-                const SceneObject& e = (*f.rt_world)[k];
-                if (pass == 1 && (rt_world_flags[k] & 1)) continue;
-                if (std::binary_search(rt_drawn_keys.begin(), rt_drawn_keys.end(), world_node_key(e))) { rt_world_flags[k] |= 1; continue; }
-                const uint64_t key = world_key(e);
-                WorldRes* w = nullptr;
-                if (const auto it = world_res.find(key); it != world_res.end()) w = &it->second;
-                const bool resident = w && w->used + 1 >= rt_frame_no;      // in the structure last frame (drawn or world-only)
-                if (resident != (pass == 0)) continue;
-                Mat34 mv = mat_concat(v.view_matrix, e.world);
-                if (world_mode == 1) {
-                    if (!rtw::admit(strict, relaxed, resident, &mv[9], e.radius)) continue;
-                    if (resident && !rtw::relevant(strict, &mv[9], e.radius)) ++world_hyst_kept;
-                }
-                if (world_emitted + rt_extra_objs.size() >= cap) { ++world_dropped_cap; continue; }
-                rt_world_flags[k] |= 1;
-                const bool usable = w && w->tex_gen == tex_gen && w->sig == world_sig(e) && rt->has_mesh(w->mesh);
-                const bool fresh = usable && !(w->incomplete && rt_frame_no - w->built > 15) && !(w->animated && rt_frame_no - w->built > 8);
-                if (fresh || (usable && builds >= budget)) {
-                    float rows[3][4];
-                    rows_from(mv, rows);
-                    rt->add_instance(w->mesh, rows, w->recs.data(), static_cast<uint32_t>(w->recs.size()), w->mask, w->cut);
-                    if (rt_churn_on) rt_keys.push_back(e.node);
-                    w->used = rt_frame_no; ++world_emitted;
-                    continue;
-                }
-                if (builds >= budget) { ++world_deferred; continue; }
-                if (const auto sk = world_skip.find(key); sk != world_skip.end() && sk->second > rt_frame_no) continue;
-                world_skip[key] = rt_frame_no + 30;            // cleared when the records are built
-                rt_extra_objs.push_back(e);
-                rt_extra_objs.back().model_view = mv;
-                ++builds;
+        auto emit = [&](const SceneObject& e, uint64_t key, WorldRes* w, bool resident) {
+            float view_pos[3];
+            mat_xform(v.view_matrix, &e.world[9], view_pos);
+            if (world_mode == 1) {
+                if (!rtw::admit(strict, relaxed, resident, view_pos, e.radius)) return;
+                if (resident && !rtw::relevant(strict, view_pos, e.radius)) ++world_hyst_kept;
             }
+            if (world_emitted + rt_extra_objs.size() >= cap) { ++world_dropped_cap; return; }
+            const Mat34 mv = mat_concat(v.view_matrix, e.world);
+            const bool usable = w && w->tex_gen == tex_gen && w->sig == world_sig(e) && rt->has_mesh(w->mesh);
+            const bool fresh = usable && !(w->incomplete && rt_frame_no - w->built > 15) && !(w->animated && rt_frame_no - w->built > 8);
+            if (fresh || (usable && builds >= budget)) {
+                float rows[3][4];
+                rows_from(mv, rows);
+                rt->add_instance(w->mesh, rows, w->recs.data(), static_cast<uint32_t>(w->recs.size()), w->mask, w->cut);
+                if (rt_churn_on) rt_keys.push_back(e.node);
+                w->used = rt_frame_no; ++world_emitted;
+                return;
+            }
+            if (builds >= budget) { ++world_deferred; return; }
+            if (const auto sk = world_skip.find(key); sk != world_skip.end() && sk->second > rt_frame_no) return;
+            world_skip[key] = rt_frame_no + 30;            // cleared when the records are built
+            rt_extra_objs.push_back(e);
+            rt_extra_objs.back().model_view = mv;
+            ++builds;
+        };
+        // Keep pass order without searching the drawn and residency tables twice.
+        // Neither the capture nor the world_res entries are replaced until after this prepass.
+        rt_world_pending.clear();
+        for (const SceneObject& e : *f.rt_world) {
+            const uint64_t node = world_node_key(e);
+            if (node ? rt_drawn_keys.count(node) : drawn_zero) continue;
+            const uint64_t key = world_key(e);
+            const auto it = world_res.find(key);
+            WorldRes* w = it == world_res.end() ? nullptr : &it->second;
+            if (w && w->used + 1 >= rt_frame_no) emit(e, key, w, true);
+            else rt_world_pending.push_back({&e, w, key});
         }
+        for (const auto& candidate : rt_world_pending) {
+            // An earlier duplicate may just have become resident.
+            if (candidate.entry && candidate.entry->used + 1 >= rt_frame_no) continue;
+            emit(*candidate.object, candidate.key, candidate.entry, false);
+        }
+        rt_world_pending.clear();
     }
     // Painted sky backdrop: a mesh that surrounds the camera at a distance (the sky ring of the realm-select hub, object type
     // 12 with 18 panorama panels MOUNT_SKYC01, SKY_SKY02, TOWN_SKY04 ...; the sky domes of outdoor levels such as the castle
@@ -213,9 +224,9 @@
             p.bounce_quality = opt.bounce_quality >= 0 ? opt.bounce_quality : env_bq;
             p.bounce_depth = opt.bounce_depth >= 0 ? opt.bounce_depth : env_bd;
             p.translucent_shadows = opt.translucent_shadows >= 0 ? opt.translucent_shadows : env_ts;
-            const int env_ao = env_i("GDL_SCENE_RT_ENHANCED_AO", -1);
+            static const int env_ao = env_i("GDL_SCENE_RT_ENHANCED_AO", -1);
             p.enhanced_ao_shadows = env_ao >= 0 ? (env_ao != 0) : (rt_level >= gdl::rt::kHigh || rt_pt_level > 0);
-            const int env_rgbt = env_i("GDL_SCENE_RGB_TRANSLUCENT_SHADOWS", -1);
+            static const int env_rgbt = env_i("GDL_SCENE_RGB_TRANSLUCENT_SHADOWS", -1);
             p.rgb_translucent_shadows = p.translucent_shadows > 0 && (env_rgbt >= 0 ? (env_rgbt != 0) : (relight_.mood > 0 || rt_level >= gdl::rt::kHigh || rt_pt_level > 0));
         }
         p.atmosphere = 0.0f;       // the per-pixel scatter of the composite is retired: rt_volume.h does the volume
@@ -254,7 +265,7 @@
             std::nth_element(rt_radii.begin(), rt_radii.begin() + rt_radii.size() / 2, rt_radii.end());
             p.scene_scale = rt_radii[rt_radii.size() / 2];
         }
-        { gdl::rt::RtLighting::HostTimer ht(rt.get(), "host_lights"); gather_dynamic_lights(ram, f, v, p); spfx_rt_lights(p);
+        { gdl::rt::RtLighting::HostTimer ht(rt.get(), "host_lights"); gather_dynamic_lights(ram, f, v, p); spfx_rt_lights(p); gore_fx_lights(f, v, p, std::min<unsigned>(gdl::rt::kMaxLights, 24u));
           // [lights] baked light sources, hero light, living flames: the same list, after the frame's own lights
           if (light_sources.any()) light_sources.apply(ram, f, v, geo, tsrc, p, opt.sync, [&](uint32_t tid, const SceneObject* o) -> int {
               if (finish_for(ram, tid).second) return 1;
@@ -340,10 +351,10 @@
         if (!c.submitted || fence->GetCompletedValue() < c.fence) return;
         uint64_t* ticks = nullptr;
         UINT64 freq = 0;
-        D3D12_RANGE rr{0, pass_log ? 8 * (2 + kPassMarks) : 16};
+        D3D12_RANGE rr{0, pass_n[&c - ctx] ? 8 * (static_cast<SIZE_T>(kPassPre) + 1) : 16};
         if (SUCCEEDED(queue->GetTimestampFrequency(&freq)) && freq && SUCCEEDED(c.query_buf->Map(0, &rr, reinterpret_cast<void**>(&ticks)))) {
             last_gpu_ms = static_cast<double>(ticks[1] - ticks[0]) * 1000.0 / static_cast<double>(freq);
-            if (pass_log && c.fence != c.timing_fence) pass_profiler_frame(c, ticks, static_cast<double>(freq));
+            if (c.fence != c.timing_fence) pass_profiler_frame(c, ticks, static_cast<double>(freq));
             c.query_buf->Unmap(0, nullptr);
             const bool new_adaptive_sample = c.fence != c.timing_fence;
             if (new_adaptive_sample) c.timing_fence = c.fence;

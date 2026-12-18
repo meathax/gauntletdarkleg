@@ -12,11 +12,20 @@
 //   "continues"      how many continue countdowns each player answers with credits (default 1000000)
 //   "join_after"     players 2..4 join one after another, player n+1 no earlier than n*join_after board seconds
 //   "cell"           navigation cell size in world units (default 1.0)
+//   "rally_interval" simulate P1 tapping LT every N gameplay frames for escort tests (default off)
+//   "companions"     bit mask of slots played as AI team-mates beside the others (runtime/companions.h; tuning runs)
+//   "t_NAME"         a companion tactic (Bot::Tactics, e.g. "t_leash": 5); tools/companion/tune.py searches them
+//   "nav"            1 (default) = plan on the level collision triangles (walls, floors, heights); 0 = learn walls by bumping
 //   "idle_exit"      1 = stand still on the exit until everybody is there (default 1)
-//   "goal"           "exit" (default) | "explore" (visit every item before the exit)
+//   "goal"           "exit" (default) | "explore" (visit items) | "finish" (direct portal and boss runs)
+//   "party_trace"    1 = log all four players every six guest frames (tools/companion/campaign.py)
 //   "seed"           seed of the deterministic tie-break generator (default 1)
 //   "hold"           bit mask of players (1 = player 1) who join and then stand still in the level, while the others
 //                    play on alone (split-screen: how far apart the players can get)
+//   "companion_camera"  slot mask the arcade camera ignores, as the live game does for AI seats (default 0)
+//   "pause_every","pause_for"  seconds: the scripted leader walks, then stands still, over and over (default 0)
+//   "stop_at"        seconds into the level: the scripted leader stands still from then on (rejoin checks)
+//   "world_trace"    1 = VIEW / FOE / GEN / PLACED / ITEM lines every six guest frames (reads guest RAM only)
 //
 // GDL_AUTOPLAY_RECORD=PATH writes every pad change the bot makes, at the exact input-read cycle, as a
 // GDL_INPUT_REPLAY_V1 file. Without the assists the bot only presses buttons, so replaying that file
@@ -68,6 +77,14 @@
 //   stand=1           player 1 keeps the stick centred and presses nothing while playing (with stage: the items stay put)
 // Every item is logged with "TASSIST" in the bot log.
 #include "autoplay.h"
+#include "companion_brain.h"
+#include "companion_scout.h"
+#include "companions.h"
+#include "character_choices.h"
+#include "player_contact.h"
+#ifdef GDL_COMPANION_CAMERA
+#include "splitscreen.h"
+#endif
 #include "input_replay.h"
 #include "gdl_runtime.h"
 #include <algorithm>
@@ -78,6 +95,7 @@
 #include <deque>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <map>
 #include <queue>
 #include <set>
@@ -92,8 +110,14 @@ constexpr uint64_t HZ=250000000;
 
 // Guest addresses (docs/game_state_map.md).
 constexpr uint32_t G_FRAME=0x8021CC18,G_STATE=0x8021CC00,G_LEVEL=0x8021CBE8,G_PAUSED=0x8021CBB4;
-constexpr uint32_t G_PLAYERS=0x8021E3F0,PLAYER_STRIDE=0x964;
-constexpr uint32_t P_POS=0x34,P_STATE=0xC8,P_HEALTH=0x758,P_ON_ITEM=0x838;
+constexpr uint32_t G_PLAYERS=0x8021E3F0,PLAYER_STRIDE=0x964,G_JOINED=0x8021CC44;
+// Player transport state (src/game/enemy.h, EN_PL_*).
+constexpr uint32_t P_TRANSPORT_WAIT=0x8D4,P_TRANSPORT_FADE=0x8D8,P_TRANSPORT_DEST=0x8DC;
+constexpr uint32_t P_POS=0x34,P_STATE=0xC8,P_ACTION=0x228,P_HEALTH=0x758,P_PROBE_R=0x7E0,P_ON_ITEM=0x838;
+constexpr uint32_t P_ACTION_CLASS=0x87C,P_SPEED_FACTOR=0x924; // game/player_action.h
+constexpr uint32_t P_KEYS=0x774; // PlayerUseKey, game/item_effects.h
+constexpr uint32_t P_SCREEN_X=0x830,P_SCREEN_Y=0x834,P_VIEW_LIMIT=0x938;
+constexpr uint32_t G_SCREEN_LEFT=0x8021CECC,G_SCREEN_RIGHT=0x8021CF38,G_SCREEN_TOP=0x8021CF14,G_SCREEN_BOTTOM=0x8021CF28;
 constexpr uint32_t G_ITEMS=0x8021CDA8,G_ITEM_COUNT=0x8021CDA0,ITEM_STRIDE=0xD8;
 constexpr uint32_t G_PLACES=0x8022C058,G_PLACE_COUNT=0x8022C064,PLACE_STRIDE=0x3C;
 constexpr uint32_t G_CUR_CAMERA=0x8021CF04,G_CAMERAS=0x8022C290,CAMERA_STRIDE=0x140;
@@ -101,19 +125,42 @@ constexpr uint32_t G_ENEMIES=0x80220BB0,ENEMY_STRIDE=0x368,ENEMY_COUNT=28;
 constexpr uint32_t G_EXIT_MODE=0x8021CC08,G_NEXT_LEVEL=0x801524F4,G_LEVEL_RECORD=0x80154624,G_REALMS=0x801543E0,P_NEXT_LEVEL=0x768;
 constexpr uint32_t G_HUB_PHASE=0x8021D05C,G_HUB_INDEX=0x8021D064,G_HUB_TABLE=0x80155850;
 enum : uint32_t {GS_SELECT=0x400A,GS_START=0x400B,GS_JOURNEY=0x400C,GS_LOAD=0x400D,GS_MAP=0x400E,GS_PLAY=0x400F};
-enum : int {PS_NONE=0,PS_PLAY=1,PS_ON_EXIT=6,PS_LEFT=7,PS_CONTINUE=11};
+enum : int {PS_NONE=0,PS_PLAY=1,PS_CHOOSING=4,PS_ON_EXIT=6,PS_LEFT=7,PS_CONTINUE=11};
 
 // Joystick directions, index 0 = up, clockwise in 45 degree steps.
 constexpr uint32_t DIR_BUTTONS[8]={UP,UP|RIGHT,RIGHT,DOWN|RIGHT,DOWN,DOWN|LEFT,LEFT,UP|LEFT};
 constexpr int DIR_DX[8]={0,1,1,1,0,-1,-1,-1},DIR_DZ[8]={-1,-1,0,1,1,1,0,-1}; // grid: "north" = -z
 
-struct Item {int index,cls,sub;float x,y,z;char name[17];};
+struct Item {int index,cls,sub;float x,y,z,r;char name[17];uint32_t record,definition,node;};
 using Cell=int64_t;
 // A cell is a square of ground on one height layer (levels stack floors above each other).
-inline Cell cell_key(int cx,int cz,int layer){return (int64_t(cx&0xFFFFFF)<<32)|(int64_t(cz&0xFFFFFF)<<8)|int64_t(layer&0xFF);}
-inline int cell_x(Cell c){return int(int32_t(uint32_t(c>>32)<<8)>>8);}
-inline int cell_z(Cell c){return int(int32_t(uint32_t(c>>8)<<8)>>8);}
-inline int cell_l(Cell c){return int(c&0xFF);}
+// x and z: 22 bits each, layer: 20 bits (with the level collision map: the floor height in quarter units).
+inline Cell cell_key(int cx,int cz,int layer){return int64_t((uint64_t(uint32_t(cx)&0x3FFFFFu)<<42)|(uint64_t(uint32_t(cz)&0x3FFFFFu)<<20)|uint64_t(uint32_t(layer)&0xFFFFFu));}
+inline int cell_x(Cell c){return int(c>>42);}
+inline int cell_z(Cell c){return int(int32_t(uint32_t(uint64_t(c)>>20)<<10)>>10);}
+inline int cell_l(Cell c){return int(uint64_t(c)&0xFFFFFu);}
+inline bool same_column(Cell a,Cell b){return (uint64_t(a)>>20)==(uint64_t(b)>>20);}
+
+// Shared by the input tick and the UI's companion controller. Reading the
+// published split yaw avoids a transient PlayerAction camera swap.
+struct GuestView {
+    const uint8_t* ram;
+    size_t bytes;
+    uint32_t r32(uint32_t a) const {a&=0x1FFFFFFF;if(a+4>bytes)return 0;uint32_t v;std::memcpy(&v,ram+a,4);return v;}
+    float rf(uint32_t a) const {uint32_t v=r32(a);float f;std::memcpy(&f,&v,4);return std::isfinite(f)?f:0.0f;}
+    float yaw(int seat) const {
+        uint32_t cam=G_CAMERAS+CAMERA_STRIDE*(r32(G_CUR_CAMERA)%6);
+        // A movie or boss camera takes over immediately, while the last
+        // split header can still look current for another two frames.
+        if(seat>=0&&r32(0x8000E000u)==0x314C5053u&&!r32(0x8021CC4Cu)&&
+           !r32(0x80157168u)&&r32(G_FRAME)-r32(0x8000E014u)<=2u){
+            const uint32_t panes=r32(0x8000E008u);
+            const uint32_t k=(panes>>seat&1u)?uint32_t(seat):r32(0x8000E004u);
+            if(k<4&&(panes>>k&1u))cam=0x8000E040u+0x140u*k;
+        }
+        return rf(cam+0x80);
+    }
+};
 
 class Bot final : public gdl::ReplayBot {
     const uint8_t *ram=nullptr;size_t ram_bytes=0;
@@ -121,13 +168,81 @@ class Bot final : public gdl::ReplayBot {
     std::ofstream log;
     std::ofstream record;   // GDL_AUTOPLAY_RECORD: the bot's pad changes as an input replay (docs/input_replay.md)
     std::string dump_dir;std::vector<double> dump_at;size_t dump_next=0;std::set<uint32_t> dumped_states;
-    uint32_t last_frame=~0u,last_state=~0u,frames=0,state_frames=0;
+    uint32_t last_frame=~0u,last_state=~0u,last_level=~0u,frames=0,state_frames=0;
+    // Decisions and animation events are sampled on every game update. Age
+    // movement and combat deadlines in 30 Hz ticks of *played* level time.
+    // G_LEVEL_FIELDS counts actual 60 Hz fields even when the game changes
+    // rate, or a frame takes longer. It stops while the game is paused.
+    uint32_t samples=0,level_fields=0,field_carry=0,elapsed=1;
+    bool fields_running=false;
     uint64_t cycle=0;
     std::string mode="play",goal="exit";
-    unsigned players=1,hold=0;int realm=-1,char_steps=0,char_down=0;float coin_health=400,cell=1.0f;long continues=1000000;double join_after=0;
+    unsigned players=1,hold=0,pause_every=0,pause_for=0,stop_at=0;bool world_trace=false;int realm=-1,char_steps=0,char_down=0;float coin_health=400,cell=1.0f;long continues=1000000;double join_after=0;
     uint32_t rng=1;
+    // Companion mode (runtime/companions.h): the bot plays beside humans instead of leading.
+    // companion_mask: the slots played as companions (the others are the humans, or in a tuning run the leading bot).
+    uint8_t companion_mask=0;bool self_join=false;   // presses its own coin/START (a scripted tuning run without a host)
+    bool live_companions=false;
+    uint32_t join_wanted=0;std::array<int,4> want_class{-1,-1,-1,-1};
+    bool is_comp(unsigned i) const {return (companion_mask>>i)&1u;}
+    // Dismissed companions still have a player record until the arcade
+    // finishes retirement. They obstruct movement but cannot lead a squad.
+    unsigned departing=0,human_seats=15;
+    unsigned joined_humans() const {return r32(G_JOINED)&human_seats&~(companion_mask|departing);}
+    bool is_human(unsigned i) const {return !is_comp(i)&&((human_seats&~departing)&(1u<<i));}
+    // Companion tactics: every number a tuning run (tools/companion/tune.py) may change; defaults are the tuned ones.
+    struct Tactics {
+        float leash=6.0f;          // catch up when the nearest human is farther than this
+        float guard=11.0f;         // monsters this close to a human are the companion's business
+        float engage=9.5f;         // ... and are chased when they are this close to the companion
+        float melee_reach=2.2f;    // attack range (body surface) of Warrior, Valkyrie, Dwarf, Knight
+        float ranged_reach=6.0f;   // ... of Wizard, Archer, Sorceress, Jester (they shoot from range)
+        float keep_away=2.5f;      // ranged classes step back from a monster closer than this
+        float turbo_crowd=3;       // monsters within 6 before a full gauge (100) is spent
+        float magic_crowd=4;       // monsters within 6 before a potion is used
+        float potion_range=6;      // fetch a potion this close when it holds none
+        float eat_health=350;      // look for food below this health (when no hungrier human is near it)
+        float retreat_health=150;  // fall back to the human below this, with monsters close
+        float item_cost=8;         // route cost of stepping on an item kept for the humans
+        void set(const std::string &k,double v) {
+            float *f=k=="leash"?&leash:k=="guard"?&guard:k=="engage"?&engage:k=="melee_reach"?&melee_reach:k=="ranged_reach"?&ranged_reach:
+                     k=="keep_away"?&keep_away:k=="turbo_crowd"?&turbo_crowd:k=="magic_crowd"?&magic_crowd:k=="eat_health"?&eat_health:
+                     k=="retreat_health"?&retreat_health:k=="item_cost"?&item_cost:k=="potion_range"?&potion_range:nullptr;
+            // Adjacent reserved cells must not form a negative-cost cycle
+            // in the A* parent chain. Ignore invalid penalties from either tuning source.
+            if(f==&item_cost&&!(v>=0&&v<=std::numeric_limits<float>::max()))return;
+            if(f)*f=float(v);
+        }
+    } tactics;
+    // Tuning statistics per companion slot (logged as COMPANION_STATS; tools/companion/tune.py reads them).
+    struct CStats {uint32_t play=0,far=0,deaths=0,turbos=0,magics=0,food=0,blocked_shots=0,low=0,potions=0;int prev_potions=-1;float hp_lost=0,human_hp_lost=0,prev_hp=-1;std::array<float,4> prev_human{-1,-1,-1,-1};};
+    std::array<CStats,4> cstats;
 
     struct Step {uint32_t buttons;int frames;};
+    // History is in world space. A camera turn can change the pad sector
+    // without changing which way the hero is walking.
+    struct Heading {float x=0,z=0;};
+    struct Footwork {
+        Heading last,turn,escape,blocked;
+        float run_x=0,run_z=0;
+        unsigned run_start=0,blocked_until=0,rejoin_until=0;
+        float trail_x=0,trail_z=0;
+        unsigned trail_since=0,detour_until=0,trail_retries=0;
+        unsigned last_step=0,turn_since=0,escape_until=0,aim_until=0;
+        unsigned bearing_since=0;
+        Heading order_offset;
+        bool order_assigned=false,order_rejoin=false;
+        unsigned fighting_until=0,rest_until=0,approach_until=0,press_until=0,aside_until=0,footsteps_until=0;
+        float ride_gap=0;
+        unsigned flanking=0,flank_retry=0,spread_since=0,spread_retry=0,strike_ready=0;
+        float clearance=0;
+        Heading lane_forward;
+        unsigned lane_peers=0;
+        int lane=0;
+        bool closing=false,covering=false,tight=false;
+        Heading vel{},want_vel{};
+        bool has_want=false;
+    };
     struct Player {
         std::deque<Step> queue;          // scripted presses (menus, coins)
         uint32_t held=0;int hold_left=0;
@@ -135,30 +250,427 @@ class Bot final : public gdl::ReplayBot {
         long continues_used=0;int menu_taps=0,cursor_done=0;
         // navigation
         float x=0,y=0,z=0,hp=0;
+        float face_x=0,face_z=0,rage=0;int potions=0;   // facing (+0x28), rage (+0x75C), magic potions (+0x778)
         int target=-2;float tx=0,tz=0;   // item index, -1 = free target, -2 = none
         std::vector<Cell> path;size_t path_at=0;
+        // Diagnostic leader: preserve long detours when a nearby mob or
+        // door temporarily interrupts a complete route to a portal.
+        std::vector<Cell> guide;
+        size_t guide_at=0;
+        unsigned guide_progress=0;
         Cell edge_from=0,edge_to=0;int edge_frames=0;float edge_best=0;
         int replan_in=0,target_frames=0;float target_best=1e9f;int no_progress=0;
+        float stuck_x=0,stuck_z=0,stuck_gap=0;unsigned stuck_since=0;   // where a companion last got anywhere
         int dir=-1;float px=0,pz=0,cmd_x=0,cmd_z=0;int magic_after=0,fight_frames=0,edge_total=0;size_t visited_mark=0;
         std::unordered_map<int,int> avoid;   // item index -> frame until which it is not chosen
         int probe_step=0;float probe_x=0,probe_z=0;
+        int pick=-1;                     // companion: class chosen on the select screen
+        uint32_t focus=0,blocked_focus=0;
+        struct Volley {
+            float life=0,x=0,z=0,enemy_x=0,enemy_z=0;
+            unsigned attacks=0,last=0,retry=0;
+            uint32_t attack_time=0;
+            unsigned events=0,pause_until=0,tracking=0;
+            bool probing=false;
+        };
+        uint32_t shot_zone=0;
+        std::unordered_map<uint32_t,Volley> volleys;
+        unsigned retry_focus=0;
+        int pickup=-1,join_in=0,anchor=-1;
+        float planned_x=0,planned_z=0,goal_y=0;
+        unsigned recoveries=0,shut_at=0;                  // shut_at: last frame this hero marked an edge blocked
+        unsigned transport_attempt=0;
+        // Measure progress independently of the grid. Physics can push a hero
+        // across the same boundary repeatedly, resetting per-edge timers.
+        float regroup_x=0,regroup_z=0;
+        unsigned regroup_since=0;
+        unsigned lane_since=0,lane_retry=0;
+        float lane_x=0,lane_z=0;
+        std::unordered_set<uint64_t> kept_columns;
+        int kept_policy=-1;
+        int disengage_until=0;
+        bool returning=false;
+        uint32_t deck=0,waiting_for=0;
+        float dock_x=0,dock_y=0,dock_z=0;
+        unsigned wait_until=0;
+        unsigned evade_steps=0,volley_until=0;
+        Footwork motion;
+        uint32_t boss_focus=0;
+        unsigned boss_until=0,dodge_until=0,dodge_ready=0;
+        uint32_t dodging=0;
+        Heading dodge_step;
+        int turbo_until=-1;              // companion: frame until which Fight+Turbo is held
+        int16_t stick_x=0,stick_y=0;
+        // Away from the squad on the Brain's decision. Exits, pads, lifts and
+        // the humans' loot are closed ground then, not just expensive.
+        bool roving=false,unreachable=false;
+        bool deferred=false;             // the last search ran out of this tick's share; ask again
+        unsigned deferrals=0,deck_seen=0;
     };
     std::array<Player,4> pl;
+    // ---- decision layer (companion_brain.h, companion_scout.h) ----
+    // Farthest useful distance from the leader: the group is the unit, and a
+    // hero steps out only for threats near it (companion_brain.h, tether).
+    static constexpr float brain_range=10.f;
+    static constexpr unsigned think_every=6,foe_rest=240;
+    struct Mind {
+        gdl::companion::Brain brain;
+        gdl::companion::Intent intent;
+        std::vector<gdl::companion::Place> places;
+        std::unordered_map<uint32_t,unsigned> lost;   // foe -> frame until which no route is assumed
+        unsigned next=0,seen=0,home_until=0;
+        // Progress of the present walk: displacement, and distance to its goal.
+        unsigned moved_at=0,closer_at=0,stand_until=0;
+        float mark_x=0,mark_z=0,closest=1e9f;
+        float walk=0;unsigned walk_at=0;
+        bool homing=false,recalled=false,alarm=false;
+        const char* busy=nullptr;                     // last reason the Brain was set aside (trace)
+    };
+    std::array<Mind,4> minds;
+    gdl::companion::ScoutMap scout_map;
+    gdl::companion::View view;                        // scratch, refilled for every decision
+    std::unordered_set<uint32_t> sighted;
+    std::unordered_map<uint32_t,unsigned> lit;        // foe -> frame it was last on screen
+    unsigned survey_at=0;
+    // Uncached searches are dear: up to 15 ms where many walls overlap. The
+    // Brain's own walks share this many wall tests a tick and carry on in the
+    // next one. Counted, not timed, so every machine decides alike.
+    static constexpr uint64_t search_share=15000;
+    mutable uint64_t wall_tests=0;
+    uint64_t search_end=0;
+    bool search_spent() const {return wall_tests>=search_end;}
+    // All companions' route searches in one tick: wall tests plus each node's
+    // own upkeep (about 120 tests' worth), so no tick pays much over 0.7 ms.
+    static constexpr uint64_t node_cost=120,slice_call=24000,slice_tick=36000;
+    uint64_t slice_spent=0;
+    bool brain_on=[]{const char* v=std::getenv("GDL_COMPANION_BRAIN");return !v||std::strcmp(v,"0")!=0;}();
+    struct Band {float lo,hi;bool leaves=false;};
+    std::unordered_map<uint64_t,Band> closed_ground;  // column -> item heights to stay off; `leaves`: an exit or a transporter
+    struct Shut {float x,y,z,ux,uz,wide,deep;};       // a closed door: centre, direction across, half sizes
+    std::vector<Shut> shut;
+    std::unordered_map<uint64_t,Band> shut_ground;    // the columns they stand in
+    int magic_ready=0;
+    unsigned turbo_ready=0;
+    bool can_team_turbo(unsigned index) const {
+        return frames>=turbo_ready||(pl[index].held&TURBO)!=0;
+    }
+    bool can_cast(const Player& p,unsigned index) const {
+        return p.potions>0&&!getting_up(index)&&int(frames)>p.magic_after&&int(frames)>=magic_ready;
+    }
+    uint32_t cast_magic(Player& p,unsigned index,bool thrown=false){
+        magic_ready=int(frames)+15;
+        p.magic_after=int(frames)+(thrown?300:240);
+        ++cstats[index].magics;
+        if(thrown)return MAGIC|FIGHT; // validate the throw on this tick only
+        tap(p,MAGIC,4,4);
+        return MAGIC;
+    }
+    // Read the same threats once for the entire party before choosing pads.
+    // One escort can cover a retreat. The others stay with their player.
+    struct Support {
+        unsigned counter_until=0,strike_until=0,retreat_until=0,guard=4;
+        uint32_t counter=0;
+        bool helpless=false,powered=false,searching=false,turbo_ready=false;
+        float rage=0;
+    };
+    std::array<Support,4> support{};
+    struct Rally {
+        int caller=-1;
+        unsigned left=0,responders=0;
+        bool directed=false,pending=false;
+        // RT captures the caller's ray once. A moving target can change
+        // position, but turning the caller never redirects an existing order.
+        float x=0,y=0,z=0,ux=0,uz=0;
+        uint32_t id=0,zone=0,kind=0,node=0,level=0;
+        int generator=-1;
+        enum OrderKind : uint8_t { ORD_NONE, ORD_ENEMY, ORD_DOOR, ORD_SWITCH, ORD_BREAKABLE } order_kind=ORD_NONE;
+        int item_index=-1,assignee=-1;
+    } rally;
+    uint8_t victory_cue=0;
+    bool celebrated=false;
+    void end_rally(){
+        rally={};
+        for(unsigned i=0;i<4;++i)if(is_comp(i)&&pl[i].target==-7){
+            auto& p=pl[i];p.returning=false;p.path.clear();p.focus=0;p.target=-2;
+        }
+    }
+    unsigned rally_interval=0;
+    uint32_t turn_and_fire(const Player& p,float tx,float tz){
+        const float dx=tx-p.x,dz=tz-p.z,len=std::hypot(dx,dz);
+        const float facing=std::hypot(p.face_x,p.face_z);
+        // 8-way sectors are 45 deg apart (max error 22.5 deg, cos=0.924).
+        // Using 0.86 (0.80 while already firing) prevents sector-boundary jiggle.
+        const float thresh=(p.held&FIGHT)?0.80f:0.86f;
+        if(len<=0.1f||(facing>0.01f&&dx*p.face_x+dz*p.face_z>=thresh*len*facing))return FIGHT;
+        uint32_t buttons=0;
+        // Only tap a direction when turning. Holding it would walk a ranged
+        // hero away from the caller and potentially over the edge.
+        if(elapsed&&frames/3!=(frames-elapsed)/3){
+            const int dir=stick_for(dx,dz);
+            const auto step=heading(dir);
+            const float x=p.x+step.x,z=p.z+step.z;
+            if(rally.directed?order_step_clear(p,step,1.f):
+               (!p.deck||deck_at(x,p.y,z)==p.deck)&&corridor(p,cell_of(p.x,p.z,p.y),x,z,0,false))
+                buttons|=DIR_BUTTONS[dir];
+        }
+        return buttons;
+    }
+    // Stay at the caller's shoulder (or forward RT point) and cover immediate threats.
+    uint32_t guard_caller(Player& p,float hx,float hy,float hz,float radius=3.f){
+        const Enemy* target=nullptr;
+        float best=100.f;
+        for(const auto& e:enemies){
+            if(e.critter||(!rally.directed&&e.generator>=0)||!can_target(p,e)||resting_target(p,e)||
+               std::fabs(e.y-hy)>2.5f||std::fabs(e.y-p.y)>2.5f)continue;
+            const float er=e.generator>=0?1.f:e.r;
+            const float d=std::hypot(e.x-hx,e.z-hz)-er;
+            const float dc=std::hypot(e.x-p.x,e.z-p.z)-er;
+            const float score=d-(e.victim==p.anchor?2.5f:0.f)+(e.generator>=0?1.f:0.f);
+            if(d>radius||score>=best||dc>tactics.ranged_reach+1.5f||
+               food_in_line(p,e.x,e.z)||(nav.ready&&use_nav&&wall_between(p.x,p.y,p.z,e.x,e.y,e.z)))continue;
+            best=score;target=&e;
+        }
+        if(!target)return 0;
+        p.focus=target->id;
+        return turn_and_fire(p,target->x,target->z);
+    }
+    // Recent ground actually traversed by each human. Cleared at scene and seat changes.
+    struct Trail {
+        struct Point {float x,y,z;bool moving=false;};
+        std::array<Point,128> points{};
+        unsigned head=0,count=0;
+        Point dock{},last_on_deck{},landing{};
+        uint32_t departed=0,adjacent=0;
+        std::array<float,12> departure_pose{};
+        bool have_pose=false;
+        int pad=-1;
+        unsigned pad_frame=0;
+        unsigned last_step=0,edge_until=0;
+        unsigned width_sample=0;
+        float left_room=0,right_room=0;
+        uint32_t deck=0;
+        Point back(unsigned n) const {return points[(head+points.size()-1-n)%points.size()];}
+        void add(Point q){
+            if(count){
+                const auto prev=back(0);
+                const float d=std::hypot(q.x-prev.x,q.z-prev.z)+std::fabs(q.y-prev.y);
+                if(d<0.85f)return;
+                if(d>8.f)count=0;
+            }
+            points[head]=q;head=(head+1)%points.size();
+            if(count<points.size())++count;
+        }
+    };
+    std::array<Trail,4> trails{};
+    std::array<Trail::Point,4> rider_pos{};
+    std::array<bool,4> rider_pending{};
+    bool at_screen_edge(uint32_t player) const {
+        // PlayerAction negates the result after wall contact. In the normal
+        // camera +/-1 means inside, while the boss frustum returns 1 on clamp.
+        const int limit=int(r32(player+P_VIEW_LIMIT));
+        if(r32(0x80157168u))return limit==1||limit==-1;
+        if((limit>=2&&limit<=5)||(limit<=-2&&limit>=-5))return true;
+        if(limit!=1&&limit!=-1)return false; // disabled or separate cameras
+        const float x=rf(player+P_SCREEN_X),y=rf(player+P_SCREEN_Y);
+        const float l=int(r32(G_SCREEN_LEFT)),r=int(r32(G_SCREEN_RIGHT));
+        const float t=int(r32(G_SCREEN_TOP)),b=int(r32(G_SCREEN_BOTTOM));
+        // Start closing a little before the 30/40/20 pixel play-area limits
+        // in camera_edge.c. Ignore uninitialised screen positions.
+        return r>l+100&&b>t+100&&x>=l&&x<=r&&y>=t&&y<=b&&
+               (x-l<48||r-x<48||y-t<58||b-y<38);
+    }
+    void remember_routes(){
+        for(unsigned i=0;i<4;++i){
+            auto& t=trails[i];
+            // Keep the approach while the human waits on a portal. The
+            // rear rank may still need the last turn, stair or landing.
+            if(player_state(i)==PS_ON_EXIT&&is_human(i))continue;
+            if(player_state(i)!=PS_PLAY){rider_pending[i]=false;t={};pl[i].deck=pl[i].waiting_for=0;continue;}
+            const auto a=G_PLAYERS+PLAYER_STRIDE*i+P_POS;
+            Trail::Point q{rf(a),rf(a+4),rf(a+8)};
+            // The guest contact survives fast translation between grid updates.
+            const auto surface=r32(a-P_POS+0x850);
+            const auto deck=ptr(surface)&&(r32(surface+0x10)&4u)&&
+                std::any_of(nav.movers.begin(),nav.movers.end(),[&](const auto& m){return m.active&&m.object==surface;})
+                ?surface:deck_at(q.x,q.y,q.z);
+            // A guest tick can catch a rider in deck-local coordinates.
+            // Accept a conversion only on uninterrupted contact when the
+            // transformed sample agrees with the last world position.
+            const bool pending=rider_pending[i];
+            rider_pending[i]=false;
+            if(deck&&deck==pl[i].deck&&deck==surface&&!r32(a-P_POS+P_TRANSPORT_FADE)){
+                const auto prev=rider_pos[i];
+                auto delta=[&](Trail::Point v){
+                    const float x=v.x-prev.x,y=v.y-prev.y,z=v.z-prev.z;
+                    return x*x+y*y+z*z;
+                };
+                std::array<float,12> m;
+                if(delta(q)>64.f&&mover_matrix(deck,m)){
+                    auto axis=[&](unsigned j){return m[j]*q.x+m[j+3]*q.y+m[j+6]*q.z+m[j+9];};
+                    const Trail::Point world{axis(0),axis(1),axis(2)};
+                    if(delta(world)<9.f){
+                        if(verbose&&log)log<<"RIDER "<<frames<<' '<<i+1<<' '<<q.x<<' '<<q.y<<' '<<q.z<<' '<<world.x<<' '<<world.y<<' '<<world.z<<'\n';
+                        q=world;
+                    }else if(!pending){
+                        // A transform can also be sampled mid-write. Wait
+                        // just one tick before accepting a discontinuity.
+                        if(verbose&&log)log<<"RIDER_WAIT "<<frames<<' '<<i+1<<' '<<q.x<<' '<<q.y<<' '<<q.z<<'\n';
+                        rider_pending[i]=true;q=prev;
+                    }
+                }
+            }
+            q.moving=deck!=0;
+            if(deck)pl[i].deck_seen=frames+1;
+            if(is_human(i)&&t.deck&&!deck){
+                const auto from=rider_pos[i];
+                t.departed=std::hypot(q.x-from.x,q.z-from.z)<1.6f&&std::fabs(q.y-from.y)<1.3f?t.deck:0;
+                t.last_on_deck=from;t.landing=q;
+                t.have_pose=t.departed&&mover_matrix(t.departed,t.departure_pose);
+            }
+            if(deck){
+                t.departed=0;
+                // A lift may have separate moving collision objects for
+                // its rim and centre. Record only an observed crossing.
+                if(deck!=t.deck){
+                    const auto prev=rider_pos[i];
+                    t.adjacent=std::hypot(q.x-prev.x,q.z-prev.z)<1.6f&&
+                        std::fabs(q.y-prev.y)<1.f?t.deck:0;
+                }
+            }
+            rider_pos[i]=q;
+            if(deck!=pl[i].deck){
+                if(log&&verbose)log<<"DECK "<<frames<<' '<<i+1<<' '<<deck<<' '<<q.x<<' '<<q.y<<' '<<q.z<<'\n';
+                pl[i].deck=deck;
+                if(is_comp(i)){pl[i].path.clear();pl[i].queue.clear();pl[i].replan_in=0;pl[i].motion={};}
+            }
+            // A transporter starts its fade before changing the player's
+            // position. Remember the entrance, not the moving destination.
+            if(!transport_slots.empty()){
+                const auto player=a-P_POS,fade=r32(player+P_TRANSPORT_FADE);
+                if(fade&&fade<=60){
+                    if(is_comp(i)){
+                        pl[i].transport_attempt=frames;
+                        pl[i].motion={};
+                        pl[i].path.clear();
+                    }
+                    else if(fade>=30)for(auto slot:transport_slots){
+                        const auto& pad=items[slot];
+                        const auto source=r32(G_ITEMS)+ITEM_STRIDE*pad.index;
+                        if(r32(player+P_ON_ITEM)!=source)continue;
+                        const auto link=r32(source+0xCC);
+                        // Match the live destination of Item::u.transporter.link,
+                        // not the pad underfoot after landing on a two-way link.
+                        if(!ptr(link)||std::hypot(rf(link+0x2C)-rf(player+P_TRANSPORT_DEST),
+                                                 rf(link+0x34)-rf(player+P_TRANSPORT_DEST+8))>3.f)continue;
+                        if(t.pad!=pad.index||frames-t.pad_frame>90){
+                            t.pad=pad.index;t.pad_frame=frames;
+                            if(verbose&&log)log<<"TRANSPORT "<<frames<<' '<<i+1<<' '<<pad.index<<'\n';
+                        }
+                    }
+                }
+            }
+            if(is_comp(i)){t.count=0;continue;}
+            if(at_screen_edge(a-P_POS))t.edge_until=frames+30;
+            if(!deck||!t.count)t.dock=q;
+            t.deck=deck;
+            const auto head=t.head;
+            t.add(q);
+            if(t.head!=head)t.last_step=frames;
+        }
+    }
     std::array<bool,4> drive{};
     // Level map shared by the players: what was walked on and what stopped us.
     // Walls stay known for the level; what was found blocked with an enemy next to the
     // player may have been the enemy and is forgotten after 30 s (value = expiry frame).
     std::unordered_set<Cell> visited;
     std::unordered_map<Cell,uint32_t> blocked_cells;
+    // Coarse exploration memory for the scripted leader only. A few
+    // adjacent cells against one locked door count as the same dead end.
     std::unordered_map<Cell,int> strikes;
+    static Cell sector(Cell c){return cell_key(cell_x(c)>>3,cell_z(c)>>3,cell_l(c)>>4);}
     std::unordered_map<uint64_t,uint32_t> blocked_edges;   // edge -> expiry frame
-    struct Enemy {float x,y,z;int generator;};   // generator: item index, -1 for a monster
+    struct Enemy {float x,y,z;int generator;float r=0.5f;uint32_t id=0;int victim=-1;bool critter=false;uint32_t kind=0,action=0;};   // generator: item index, -1 for a monster; r: body radius
+    // ---- level collision map (docs/game_state_map.md, src/game/collision.h, world.c) ----
+    // The level header 0x8022BFF0 holds the collision objects (+0x00 array of 0x3C-byte records, +0x5C count), their
+    // triangles (+0x04 array of 0x28-byte CollTri, +0x60 count) and the bounds (+0x14 min x,y,z, +0x20 max x,y,z).
+    // An object (CollTraceObject 0x8007697C) has +0x10 flags, +0x28 node, +0x36 s16 triangle count, +0x38 first
+    // triangle; its triangles are in world space unless flag 0x1000 (node matrix at node +0x3C, or with flag 1 only the
+    // node offset +0x60) or 0x1000000 (the node's world matrix) is set. A triangle's corners 2 and 3 are (x, 0, z)/64
+    // in the frame whose up axis is its normal (VecAlignToNormal 0x80078BCC turns them into offsets from corner 1).
+    // World-space floors (normal.y >= 0.64) give each column of the cell grid its walkable heights; everything steeper
+    // is a wall tested against the step between two cells at knee and chest height. Node-placed objects (doors,
+    // gates, lifts) supply a separate, replaceable set of walls and walkable surfaces.
+    struct WallTri {
+        float o[3],e1[3],e2[3],lo[3],hi[3];   // corner, edges, bounding box
+        void bound(){for(int i=0;i<3;++i){lo[i]=std::min({o[i],o[i]+e1[i],o[i]+e2[i]});hi[i]=std::max({o[i],o[i]+e1[i],o[i]+e2[i]});}}
+    };
+    // Steps already checked. A flat table of fixed size: growing or clearing a
+    // map of this size took up to 5 ms in a single tick.
+    struct StepCache {
+        struct Entry {uint64_t key=0;float y=0;uint32_t generation=0;};
+        std::vector<Entry> slots;
+        size_t used=0;
+        uint32_t generation=1;
+        void allocate(){slots.resize(size_t(1)<<18);}     // with the level, not in play
+        void clear(){used=0;if(!++generation){slots.assign(slots.size(),{});generation=1;}}
+        Entry& slot(uint64_t key){
+            const size_t mask=slots.size()-1;
+            size_t i=size_t((key^key>>29)*0xBF58476D1CE4E5B9ull>>32)&mask;
+            while(slots[i].generation==generation&&slots[i].key!=key)i=(i+1)&mask;
+            return slots[i];
+        }
+        const float* find(uint64_t key){
+            if(slots.empty())allocate();
+            const auto& e=slot(key);
+            return e.generation==generation?&e.y:nullptr;
+        }
+        void put(uint64_t key,float y){
+            if(used*4>=slots.size()*3)clear();
+            auto& e=slot(key);
+            if(e.generation!=generation)++used;
+            e={key,y,generation};
+        }
+    };
+    struct Nav {
+        bool ready=false;uint32_t base=0,count=0;int retry=0;
+        int x0=0,z0=0,w=0,h=0;
+        std::vector<std::vector<float>> floors;          // per column, ascending heights
+        std::vector<uint8_t> clearance;                  // per column: 0 wall/drop-adj, 1 margin, 2 open
+        std::vector<WallTri> walls;std::vector<std::vector<int>> bins;int bw=0,bh=0;   // walls by 4x4 column bins
+        StepCache steps;        // (from cell, to column) -> floor height reached, NaN = shut
+        StepCache mover_steps;  // the same next to a mover: forgotten when one moves
+        std::vector<uint8_t> moving;                     // per bin: a mover's floor or wall is in or beside it
+        struct Mover {
+            uint32_t object;
+            std::array<float,12> matrix{};
+            bool active=false;
+        };
+        struct DeckCell {int col;float y;uint32_t object;bool inserted;};
+        std::vector<Mover> movers;
+        std::vector<WallTri> mover_walls;
+        std::vector<DeckCell> decks;
+        bool has_decks=false;
+    } nav;
     std::unordered_map<int,int> generator_frames,generator_avoid;
-    std::vector<Enemy> enemies;
+    struct AimPoint : Enemy {
+        uint32_t key;
+        float reach,weight;
+    };
+    std::vector<AimPoint> boss_aim;
+    std::vector<Enemy> enemies,boss_zones;
     float agree_sum=0;int agree_n=0,enclosed=0;
-    bool verbose=std::getenv("GDL_AUTOPLAY_VERBOSE")!=nullptr;
+    bool verbose=std::getenv("GDL_AUTOPLAY_VERBOSE")!=nullptr,party_trace=false;
     std::set<int> items_visited;
     std::vector<Item> items;
+    std::vector<size_t> food_slots,potion_slots,generator_slots,transport_slots,party_switches,doors;
+    std::vector<size_t> prop_slots,hazard_slots,explosive_slots,switch_slots,breakable_slots;
+    struct LootOffer {
+        uint32_t record=0,definition=0,node=0,seen=0,since=0;
+        int sub=0;
+        unsigned nearby=0,approached=0;
+        float distance[4]={};
+    };
+    std::vector<LootOffer> loot_offers; // indexed by guest slot, shared by all companions
 
     // ---- test assist state (see the header comment) ----
     bool tassist=false;bool ta_bosscam_early=false;std::vector<std::pair<uint32_t,uint32_t>> ta_pokes;std::map<std::string,std::string> ta;double ta_start_at=0;int ta_magic=0;
@@ -248,6 +760,7 @@ class Bot final : public gdl::ReplayBot {
     bool assist=false,in_level=false,dying=false,finished=false,map_logged=false;
     std::vector<uint32_t> targets;size_t target_i=0;int target_tries=0,force_tries=0;
     float play_seconds=15,tour_seconds=15,hp_floor=600,hp_top=900;uint32_t xp_step=0;std::string end_mode="stay";
+    float die_at=0;bool died=false;   // "die_at": seconds into the level at which player 1 falls once (companion runs)
     bool approach_boss=false;int approach_tries=0;
     enum {A_PLAY,A_TOUR,A_EXIT,A_FORCE,A_GONE};int phase=A_PLAY;double level_start=0,phase_start=0;
     unsigned long hp_writes=0,teleports=0;uint32_t cur_level=~0u;
@@ -334,6 +847,7 @@ class Bot final : public gdl::ReplayBot {
             if(st==PS_PLAY) {
                 any_play=true;const float hp=rf(P+P_HEALTH);
                 if(dying){if(hp>3.0f)wf(P+P_HEALTH,1.0f);}
+                else if(j==0&&die_at>0&&!died&&t>=die_at){wf(P+P_HEALTH,1.0f);died=true;log<<now<<" ASSIST player 1 falls (die_at)\n";}
                 else if(hp<hp_floor){wf(P+P_HEALTH,hp_top);++hp_writes;}
             }
             if((st==PS_ON_EXIT||st==PS_LEFT)&&have_target())w32(P+P_NEXT_LEVEL,target());
@@ -411,9 +925,9 @@ class Bot final : public gdl::ReplayBot {
         }
     }
 
-    uint32_t r32(uint32_t a) const {a&=0x1FFFFFFF;if(a+4>ram_bytes)return 0;uint32_t v;std::memcpy(&v,ram+a,4);return v;}
+    uint32_t r32(uint32_t a) const {return GuestView{ram,ram_bytes}.r32(a);}
     int16_t r16(uint32_t a) const {a&=0x1FFFFFFF;if(a+2>ram_bytes)return 0;int16_t v;std::memcpy(&v,ram+a,2);return v;}
-    float rf(uint32_t a) const {uint32_t v=r32(a);float f;std::memcpy(&f,&v,4);return std::isfinite(f)?f:0.0f;}
+    float rf(uint32_t a) const {return GuestView{ram,ram_bytes}.rf(a);}
     static bool ptr(uint32_t p){return p>=0x80000000u&&p<0x80800000u;}
     double seconds() const {return double(cycle)/HZ;}
     double num(const char *key,double fallback) const {auto it=script.find(key);return it==script.end()?fallback:std::strtod(it->second.c_str(),nullptr);}
@@ -428,8 +942,39 @@ class Bot final : public gdl::ReplayBot {
     void coin_and_start(Player &p){if(tassist&&log)log<<seconds()<<" TASSIST coin, coin, start queued (start press 30 frames later)\n"<<std::flush;tap(p,COIN,5,10);tap(p,COIN,5,10);tap(p,START,5,20);}
 
     // ---- level data -------------------------------------------------------
+    // The floor map leads through a closed door. Its half sizes are in the
+    // definition (+0x14 across, +0x18 deep), its heading in the node's matrix.
+    void close_door(const Item& d){
+        if(!ptr(d.node))return;
+        const float ux=rf(d.node+0x3C),uz=rf(d.node+0x44),len=std::hypot(ux,uz);
+        const float wide=std::min(rf(d.definition+0x14),12.f),deep=std::min(rf(d.definition+0x18),3.f);
+        if(!(len>0.5f)||!(wide>0.f)||!(deep>0.f))return;
+        const Shut q{d.x,d.y,d.z,ux/len,uz/len,wide,deep};
+        shut.push_back(q);
+        const int n=int(std::ceil((wide+deep)/cell)),cx=int(std::floor(d.x/cell)),cz=int(std::floor(d.z/cell));
+        for(int dz=-n;dz<=n;++dz)for(int dx=-n;dx<=n;++dx){
+            const float x=(float(cx+dx)+0.5f)*cell-q.x,z=(float(cz+dz)+0.5f)*cell-q.z;
+            if(std::fabs(x*q.ux+z*q.uz)>wide+0.5f*cell||std::fabs(z*q.ux-x*q.uz)>deep+0.5f*cell)continue;
+            auto& band=shut_ground.try_emplace(column_key(cx+dx,cz+dz),Band{d.y,d.y}).first->second;
+            band.lo=std::min(band.lo,d.y);band.hi=std::max(band.hi,d.y);
+        }
+    }
+    bool behind_door(float ax,float y,float az,float bx,float bz) const {
+        for(const auto& q:shut){
+            if(std::fabs(q.y-y)>4.f)continue;
+            const float a=(az-q.z)*q.ux-(ax-q.x)*q.uz,b=(bz-q.z)*q.ux-(bx-q.x)*q.uz;
+            if(a*b>=0.f)continue;                        // both on one side
+            const float t=a/(a-b),x=ax+t*(bx-ax)-q.x,z=az+t*(bz-az)-q.z;
+            if(std::fabs(x*q.ux+z*q.uz)<=q.wide)return true;
+        }
+        return false;
+    }
     void read_items() {
-        items.clear();
+        if(items.empty())loot_offers.clear(); // level entry can reuse the same guest addresses
+        items.clear();transport_slots.clear();food_slots.clear();potion_slots.clear();generator_slots.clear();party_switches.clear();
+        doors.clear();prop_slots.clear();hazard_slots.clear();explosive_slots.clear();switch_slots.clear();breakable_slots.clear();
+        for(auto& hero:pl)hero.kept_policy=-1;
+        closed_ground.clear();shut.clear();shut_ground.clear();
         const uint32_t base=r32(G_ITEMS),places=r32(G_PLACES);const int n=int(r32(G_ITEM_COUNT)),nplace=int(r32(G_PLACE_COUNT));
         if(!ptr(base)||n<=0||n>4096)return;
         for(int i=0;i<n;++i) {
@@ -438,6 +983,7 @@ class Bot final : public gdl::ReplayBot {
             const uint32_t info=r32(it),node=r32(it+4);
             if(!ptr(info))continue;
             Item item{};item.index=i;item.cls=int(r32(info));item.sub=int(r32(info+4));
+            item.record=it;item.definition=info;item.node=node;
             if(ptr(node)) {
                 // World position: the node's translation carried up through its parents
                 // (items riding on a boat or a lift are children of that object).
@@ -453,27 +999,740 @@ class Bot final : public gdl::ReplayBot {
             else if(i<nplace&&ptr(places)){const uint32_t pr=places+PLACE_STRIDE*uint32_t(i)+0x18;item.x=rf(pr);item.y=rf(pr+4);item.z=rf(pr+8);}
             else continue;
             for(int k=0;k<16;++k)item.name[k]=char(ram[((info+0x28+uint32_t(k))&0x1FFFFFFF)%ram_bytes]);
+            item.r=std::clamp(rf(it+0xBC),0.f,4.f);
+            const size_t slot=items.size();
+            if(item.cls==11)transport_slots.push_back(slot);
+            if(item.cls==5){
+                if(r16(it+0xC8)&0x400)party_switches.push_back(slot);
+                if(!(r16(it+0xC8)&0x200))switch_slots.push_back(slot);
+            }
+            const bool closed_door=item.cls==7&&!(r16(it+0xAC)&1)&&!(r16(it+0xB0)&0xff);
+            if(closed_door){doors.push_back(slot);if(companion_mask)close_door(item);}
+            if(closed_door||item.cls==2||item.cls==3||item.cls==10)prop_slots.push_back(slot);
+            if(item.cls==8)hazard_slots.push_back(slot);
+            if((item.cls==10||item.cls==2)&&(item.sub==0x2C||item.sub==0x2D))explosive_slots.push_back(slot);
+            if((item.cls==2&&item.sub>=0x2B&&item.sub<=0x2D)||
+               (item.cls==10&&item.sub!=0x29&&item.sub!=0x28&&item.sub!=0x31&&item.sub!=0x33&&item.sub!=0x34&&item.sub!=0x35))
+                breakable_slots.push_back(slot);
+            if(food(item))food_slots.push_back(slot);
+            if(item.cls==1&&item.sub==4)potion_slots.push_back(slot);
+            if(item.cls==3)generator_slots.push_back(slot);
+            if(companion_mask&&(is_exit(item)||item.cls==11||(item.cls==1&&current_item(item)))){
+                const int cx=int(std::floor(item.x/cell)),cz=int(std::floor(item.z/cell));
+                const float reach=item.cls==1?1.35f:2.f;
+                const int n=int(std::ceil(reach/cell));
+                for(int dz=-n;dz<=n;++dz)for(int dx=-n;dx<=n;++dx){
+                    // To the nearest point of the cell: a hero may stand anywhere in it.
+                    const float nx=std::clamp(item.x,float(cx+dx)*cell,float(cx+dx+1)*cell)-item.x;
+                    const float nz=std::clamp(item.z,float(cz+dz)*cell,float(cz+dz+1)*cell)-item.z;
+                    if(std::hypot(nx,nz)>=reach)continue;
+                    auto& band=closed_ground.try_emplace(column_key(cx+dx,cz+dz),Band{item.y,item.y}).first->second;
+                    band.lo=std::min(band.lo,item.y);band.hi=std::max(band.hi,item.y);band.leaves|=item.cls!=1;
+                }
+            }
             items.push_back(item);
         }
     }
     const Item *find_item(int index) const {for(const auto &i:items)if(i.index==index)return &i;return nullptr;}
-    Cell cell_of(float x,float z,float y) const {return cell_key(int(std::floor(x/cell)),int(std::floor(z/cell)),int(std::floor(y/8.0f))+64);}
+    Cell cell_of(float x,float z,float y) const {
+        const int cx=int(std::floor(x/cell)),cz=int(std::floor(z/cell));
+        return cell_key(cx,cz,(use_nav&&nav.ready)?snap_layer(cx,cz,y):int(std::floor(y/8.0f))+64);
+    }
     static uint64_t edge_key(Cell a,Cell b){if(a>b)std::swap(a,b);return uint64_t(a)*0x9E3779B97F4A7C15ull^uint64_t(b);}
 
-    // A* over the cell grid; unknown cells are assumed free.
+    static void align_from_normal(const float v[3],float out[3],float nx,float ny,float nz,float k) {
+        if(ny>0.999999f){out[0]=v[0];out[1]=v[1];out[2]=v[2];return;}
+        if(ny<-0.999999f){out[0]=v[0];out[1]=-v[1];out[2]=-v[2];return;}   // as the original
+        // VecAlignToNormal 0x80078BCC: the corners are checked to lie in the plane (edge . normal = 0) on real levels.
+        const float nxk=nx*k,nzk=nz*k,x=v[0],y=v[1],z=v[2];
+        out[0]=(-z*nxk)*ny+(-x*nzk+y*nx);
+        out[1]=y*ny+z*(1.0f-ny*ny)*k;
+        out[2]=(-z*ny)*nzk+(x*nxk+y*nz);
+    }
+    static int layer_of(float y){return int(std::lround(y*4.0f))+0x40000;}
+    static float height_of(int layer){return float(layer-0x40000)*0.25f;}
+    int column(int cx,int cz) const {const int x=cx-nav.x0,z=cz-nav.z0;return (x<0||z<0||x>=nav.w||z>=nav.h)?-1:z*nav.w+x;}
+    void add_floor(int col,float y) {
+        auto &f=nav.floors[size_t(col)];
+        for(const float v:f)if(std::fabs(v-y)<0.3f)return;
+        f.insert(std::upper_bound(f.begin(),f.end(),y),y);
+    }
+    // A collision triangle in world space: corner o, edges e1 and e2, normal n. m: the object's 3x4 node matrix
+    // (rows x, y, z, translation; world = local * rotation + translation), null for world-space triangles.
+    void tri_world(uint32_t t,const float *m,float o[3],float e1[3],float e2[3],float n[3]) const {
+        const float k=rf(t+4),ln[3]={rf(t+8),rf(t+12),rf(t+16)},lo[3]={rf(t+20),rf(t+24),rf(t+28)};
+        const float c1[3]={float(r16(t+32))/64.0f,0,float(r16(t+34))/64.0f},c2[3]={float(r16(t+36))/64.0f,0,float(r16(t+38))/64.0f};
+        float l1[3],l2[3];align_from_normal(c1,l1,ln[0],ln[1],ln[2],k);align_from_normal(c2,l2,ln[0],ln[1],ln[2],k);
+        if(!m){for(int i=0;i<3;++i){o[i]=lo[i];e1[i]=l1[i];e2[i]=l2[i];n[i]=ln[i];}return;}
+        for(int j=0;j<3;++j) {
+            o[j]=lo[0]*m[j]+lo[1]*m[3+j]+lo[2]*m[6+j]+m[9+j];
+            e1[j]=l1[0]*m[j]+l1[1]*m[3+j]+l1[2]*m[6+j];
+            e2[j]=l2[0]*m[j]+l2[1]*m[3+j]+l2[2]*m[6+j];
+            n[j]=ln[0]*m[j]+ln[1]*m[3+j]+ln[2]*m[6+j];
+        }
+    }
+    // Mirror MBNodeWorldMatrix for platforms attached to animated parents.
+    bool mover_matrix(uint32_t ob,std::array<float,12>& m) const {
+        const uint32_t flags=r32(ob+0x10),node=r32(ob+0x28);
+        if(!ptr(node)||(flags&0x10000000u))return false;
+        for(unsigned i=0;i<12;++i)m[i]=rf(node+0x3C+4*i);
+        if(flags&0x1000000u){
+            uint32_t parent=r32(node+0x18);
+            for(int depth=0;ptr(parent)&&depth<16;++depth,parent=r32(parent+0x18)){
+                const auto local=m;
+                for(unsigned j=0;j<3;++j){
+                    const auto a=parent+0x3C+4*j;
+                    if(!(r32(parent+4)&4u)){
+                        const float x=rf(a),y=rf(a+12),z=rf(a+24);
+                        for(unsigned r=0;r<12;r+=3)m[r+j]=local[r]*x+local[r+1]*y+local[r+2]*z;
+                    }
+                    m[9+j]+=rf(a+36);
+                }
+            }
+            if(parent)return false;
+        }else if(flags&1u)for(int i=0;i<9;++i)m[i]=(i%4==0)?1.f:0.f;
+        for(float f:m)if(!std::isfinite(f)||std::fabs(f)>100000.f)return false;
+        return true;
+    }
+
+    void deck_triangle(uint32_t ob,const WallTri& w,const float n[3]){
+        const float det=w.e1[0]*w.e2[2]-w.e1[2]*w.e2[0];
+        if(std::fabs(det)<1e-5f||!std::isfinite(det))return;
+        if(w.hi[0]-w.lo[0]>128.f||w.hi[2]-w.lo[2]>128.f)return;
+        if(std::fabs(w.lo[0]/cell)>1e9f||std::fabs(w.hi[0]/cell)>1e9f||std::fabs(w.lo[2]/cell)>1e9f||std::fabs(w.hi[2]/cell)>1e9f)return;   // must fit an int
+        // Only count cells whose centres are supported. Slivers along the
+        // leading edge of an approaching deck aren't safe boarding points.
+        for(int z=int(std::floor(w.lo[2]/cell));z<=int(std::floor(w.hi[2]/cell));++z)
+            for(int x=int(std::floor(w.lo[0]/cell));x<=int(std::floor(w.hi[0]/cell));++x){
+                const int col=column(x,z);if(col<0)continue;
+                const float dx=(x+0.5f)*cell-w.o[0],dz=(z+0.5f)*cell-w.o[2];
+                const float u=(dx*w.e2[2]-dz*w.e2[0])/det,v=(dz*w.e1[0]-dx*w.e1[2])/det;
+                if(u<0||v<0||u+v>1.f)continue;
+                const float y=w.o[1]-(dx*n[0]+dz*n[2])/n[1];
+                if(!std::isfinite(y)||std::fabs(y)>100000.f)continue;
+                const size_t before=nav.floors[col].size();
+                add_floor(col,y);
+                nav.decks.push_back({col,y,ob,nav.floors[col].size()!=before});
+            }
+    }
+    void refresh_movers(){
+        bool changed=false;
+        for(auto& mover:nav.movers){
+            std::array<float,12> m{};
+            const bool active=mover_matrix(mover.object,m);
+            if(active!=mover.active||(active&&m!=mover.matrix))changed=true;
+            mover.active=active;mover.matrix=m;
+        }
+        if(!changed)return;
+        // Withdraw only samples we added, preserving the landing and floors below.
+        for(const auto& d:nav.decks)if(d.inserted){
+            auto& f=nav.floors[d.col];
+            auto i=std::find(f.begin(),f.end(),d.y);
+            if(i!=f.end())f.erase(i);
+        }
+        nav.decks.clear();nav.mover_walls.clear();
+        for(const auto& mover:nav.movers){
+            if(!mover.active)continue;
+            const uint32_t ob=mover.object,first=r32(ob+0x38);
+            const int n=r16(ob+0x36);
+            if(n<=0||first>=nav.count||uint32_t(n)>nav.count-first)continue;
+            for(int i=0;i<n;++i){
+                WallTri w;float normal[3];
+                tri_world(nav.base+0x28u*(first+uint32_t(i)),mover.matrix.data(),w.o,w.e1,w.e2,normal);
+                w.bound();
+                if(!std::isfinite(w.hi[0]+w.hi[1]+w.hi[2]+w.lo[0]+w.lo[1]+w.lo[2]))continue;
+                if((r32(ob+0x10)&4u)&&normal[1]>=0.64f)deck_triangle(ob,w,normal);
+                else nav.mover_walls.push_back(w);
+            }
+        }
+        std::sort(nav.decks.begin(),nav.decks.end(),[](const auto& a,const auto& b){return a.col<b.col;});
+        nav.moving.assign(nav.bins.size(),0);
+        auto mark=[&](int x0,int z0,int x1,int z1){
+            x0=std::clamp((x0-nav.x0-1)/4,0,nav.bw-1);x1=std::clamp((x1-nav.x0+1)/4,0,nav.bw-1);
+            z0=std::clamp((z0-nav.z0-1)/4,0,nav.bh-1);z1=std::clamp((z1-nav.z0+1)/4,0,nav.bh-1);
+            for(int z=z0;z<=z1;++z)for(int x=x0;x<=x1;++x)nav.moving[size_t(z)*size_t(nav.bw)+size_t(x)]=1;
+        };
+        auto index=[this](float v){return int(std::floor(std::clamp(v/cell,-1e8f,1e8f)));};
+        for(const auto& w:nav.mover_walls)mark(index(w.lo[0]),index(w.lo[2]),index(w.hi[0]),index(w.hi[2]));
+        for(const auto& d:nav.decks){const int x=nav.x0+d.col%nav.w,z=nav.z0+d.col/nav.w;mark(x,z,x,z);}
+        nav.mover_steps.clear();nav_fail.clear();++mover_gen;
+        // A distant rotating object shouldn't force a full A* search every update.
+        for(auto& hero:pl)if(!nav.has_decks||hero.returning){
+            if(goal=="finish"&&!is_comp(unsigned(&hero-pl.data()))&&hero.path_at+12<hero.path.size())continue;
+            hero.replan_in=std::min(hero.replan_in,6);
+        }
+    }
+    uint32_t deck_at(float x,float y,float z) const {
+        if(nav.decks.empty())return 0;
+        const int col=column(int(std::floor(x/cell)),int(std::floor(z/cell)));
+        auto it=std::lower_bound(nav.decks.begin(),nav.decks.end(),col,[](const auto& d,int c){return d.col<c;});
+        for(;it!=nav.decks.end()&&it->col==col;++it)if(std::fabs(it->y-y)<0.85f)return it->object;
+        return 0;
+    }
+    void build_nav() {
+        constexpr uint32_t H=0x8022BFF0u;
+        // The two step tables (4 MB each) are kept from level to level and emptied,
+        // not freed and allocated again: no heap churn over a long session.
+        StepCache steps=std::move(nav.steps),mover_steps=std::move(nav.mover_steps);
+        nav=Nav{};nav_fail.clear();
+        steps.clear();mover_steps.clear();nav.steps=std::move(steps);nav.mover_steps=std::move(mover_steps);
+        nav.base=r32(H+4);nav.count=r32(H+0x60);
+        if(!ptr(nav.base)||nav.count==0||nav.count>400000)return;
+        const float minx=rf(H+0x14),minz=rf(H+0x1C),maxx=rf(H+0x20),maxz=rf(H+0x28);
+        if(!(maxx>minx)||!(maxz>minz))return;
+        // Finite but huge bounds: the cell index must fit an int (and the width below must not overflow).
+        if(std::fabs(minx/cell)>1e9f||std::fabs(maxx/cell)>1e9f||std::fabs(minz/cell)>1e9f||std::fabs(maxz/cell)>1e9f)return;
+        nav.x0=int(std::floor(minx/cell))-2;nav.z0=int(std::floor(minz/cell))-2;
+        nav.w=int(std::ceil(maxx/cell))+3-nav.x0;nav.h=int(std::ceil(maxz/cell))+3-nav.z0;
+        if(nav.w<=0||nav.h<=0||int64_t(nav.w)*nav.h>8000000)return;
+        nav.floors.assign(size_t(nav.w)*size_t(nav.h),{});
+        nav.bw=(nav.w+3)/4;nav.bh=(nav.h+3)/4;nav.bins.assign(size_t(nav.bw)*size_t(nav.bh),{});
+        size_t floors=0;
+        const uint32_t objs=r32(H),nobj=r32(H+0x5C);
+        if(!ptr(objs)||nobj>100000)return;
+        std::vector<uint32_t> statics;
+        for(uint32_t j=0;j<nobj;++j) {
+            const uint32_t ob=objs+0x3Cu*j;const int n=r16(ob+0x36);const uint32_t first=r32(ob+0x38),fl=r32(ob+0x10);
+            if(n<=0||int32_t(first)<0||first+uint32_t(n)>nav.count)continue;
+            if(fl&0x1001000u){
+                if(!(fl&0x1000000u)||(fl&4u))nav.movers.push_back({ob});
+                if(fl&4u)nav.has_decks=true;
+                continue;
+            }
+            for(int i=0;i<n;++i)statics.push_back(first+uint32_t(i));
+        }
+        std::sort(statics.begin(),statics.end());statics.erase(std::unique(statics.begin(),statics.end()),statics.end());
+        for(const uint32_t i:statics) {
+            float o[3],e1[3],e2[3],nrm[3];
+            tri_world(nav.base+0x28u*i,nullptr,o,e1,e2,nrm);
+            const float nx=nrm[0],ny=nrm[1],nz=nrm[2];
+            const float xs[3]={o[0],o[0]+e1[0],o[0]+e2[0]},zs[3]={o[2],o[2]+e1[2],o[2]+e2[2]};
+            const float bx0=std::min({xs[0],xs[1],xs[2]}),bx1=std::max({xs[0],xs[1],xs[2]}),bz0=std::min({zs[0],zs[1],zs[2]}),bz1=std::max({zs[0],zs[1],zs[2]});
+            // Checked before the casts: a finite but huge coordinate does not fit an int.
+            if(!std::isfinite(bx0+bx1+bz0+bz1)||std::fabs(bx0/cell)>1e9f||std::fabs(bx1/cell)>1e9f||std::fabs(bz0/cell)>1e9f||std::fabs(bz1/cell)>1e9f)continue;
+            const int cx0=int(std::floor(bx0/cell)),cx1=int(std::floor(bx1/cell)),cz0=int(std::floor(bz0/cell)),cz1=int(std::floor(bz1/cell));
+            if((cx1-cx0)>4000||(cz1-cz0)>4000)continue;
+            if(ny>=0.64f) {
+                // Floor: every column with a sample point inside gets the plane height at its centre.
+                auto side=[](float px,float pz,float ax,float az,float bx,float bz){return (px-bx)*(az-bz)-(ax-bx)*(pz-bz);};
+                for(int cz=cz0;cz<=cz1;++cz)for(int cx=cx0;cx<=cx1;++cx) {
+                    const int col=column(cx,cz);if(col<0)continue;
+                    bool in=false;
+                    for(int s=0;s<5&&!in;++s) {
+                        static constexpr float off[5][2]={{0.5f,0.5f},{0.15f,0.15f},{0.85f,0.15f},{0.15f,0.85f},{0.85f,0.85f}};
+                        const float px=(float(cx)+off[s][0])*cell,pz=(float(cz)+off[s][1])*cell;
+                        const float d1=side(px,pz,xs[0],zs[0],xs[1],zs[1]),d2=side(px,pz,xs[1],zs[1],xs[2],zs[2]),d3=side(px,pz,xs[2],zs[2],xs[0],zs[0]);
+                        in=!((d1<0||d2<0||d3<0)&&(d1>0||d2>0||d3>0));
+                    }
+                    if(!in)continue;
+                    const float px=(float(cx)+0.5f)*cell,pz=(float(cz)+0.5f)*cell;
+                    add_floor(col,o[1]-(nx*(px-o[0])+nz*(pz-o[2]))/ny);++floors;
+                }
+            } else {
+                const int idx=int(nav.walls.size());
+                WallTri w{{o[0],o[1],o[2]},{e1[0],e1[1],e1[2]},{e2[0],e2[1],e2[2]},{},{}};w.bound();
+                nav.walls.push_back(w);
+                for(int bz=(cz0-nav.z0)/4;bz<=(cz1-nav.z0)/4;++bz)for(int bx=(cx0-nav.x0)/4;bx<=(cx1-nav.x0)/4;++bx)
+                    if(bx>=0&&bz>=0&&bx<nav.bw&&bz<nav.bh)nav.bins[size_t(bz)*size_t(nav.bw)+size_t(bx)].push_back(idx);
+            }
+        }
+        nav.ready=floors>0;
+        if(nav.ready){nav.steps.allocate();nav.mover_steps.allocate();}
+        nav.clearance.clear();
+        if(nav.ready&&nav.w>0&&nav.h>0){
+            const size_t total_cols=size_t(nav.w)*size_t(nav.h);
+            nav.clearance.assign(total_cols,2);
+            // Pass 1: mark borders, void-adjacent cells, drop-offs and static wall-adjacent cells as 0.
+            for(int z=0;z<nav.h;++z)for(int x=0;x<nav.w;++x){
+                const size_t col=size_t(z)*size_t(nav.w)+size_t(x);
+                if(x==0||z==0||x==nav.w-1||z==nav.h-1||nav.floors[col].empty()){
+                    nav.clearance[col]=0;
+                    for(int dz=-1;dz<=1;++dz)for(int dx=-1;dx<=1;++dx){
+                        const int nx=x+dx,nz=z+dz;
+                        if(nx>=0&&nz>=0&&nx<nav.w&&nz<nav.h)
+                            nav.clearance[size_t(nz)*size_t(nav.w)+size_t(nx)]=0;
+                    }
+                }
+            }
+            for(int z=1;z<nav.h-1;++z)for(int x=1;x<nav.w-1;++x){
+                const size_t col=size_t(z)*size_t(nav.w)+size_t(x);
+                if(!nav.clearance[col])continue;
+                for(int d=0;d<8;++d){
+                    const size_t nb=size_t(z+DIR_DZ[d])*size_t(nav.w)+size_t(x+DIR_DX[d]);
+                    bool linked=false;
+                    for(float fy:nav.floors[col])for(float ny:nav.floors[nb])
+                        if(ny-fy<=1.3f&&fy-ny<=3.0f){linked=true;break;}
+                    if(!linked){nav.clearance[col]=0;break;}
+                }
+            }
+            for(const auto& w:nav.walls){
+                const int cx0=std::max(0,int(std::floor(w.lo[0]/cell))-nav.x0);
+                const int cx1=std::min(nav.w-1,int(std::floor(w.hi[0]/cell))-nav.x0);
+                const int cz0=std::max(0,int(std::floor(w.lo[2]/cell))-nav.z0);
+                const int cz1=std::min(nav.h-1,int(std::floor(w.hi[2]/cell))-nav.z0);
+                for(int z=cz0;z<=cz1;++z)for(int x=cx0;x<=cx1;++x){
+                    const size_t col=size_t(z)*size_t(nav.w)+size_t(x);
+                    if(!nav.clearance[col])continue;
+                    for(float fy:nav.floors[col])
+                        if(w.hi[1]>fy+0.6f&&w.lo[1]<fy+1.4f){nav.clearance[col]=0;break;}
+                }
+            }
+            // Pass 2: cells 1 step away from a wall/drop get margin 1; open interior stays 2.
+            for(int z=1;z<nav.h-1;++z)for(int x=1;x<nav.w-1;++x){
+                const size_t col=size_t(z)*size_t(nav.w)+size_t(x);
+                if(nav.clearance[col]!=2)continue;
+                for(int d=0;d<8;++d)
+                    if(nav.clearance[size_t(z+DIR_DZ[d])*size_t(nav.w)+size_t(x+DIR_DX[d])]==0){
+                        nav.clearance[col]=1;break;
+                    }
+            }
+        }
+        refresh_movers();
+        if(log)log<<seconds()<<" nav: "<<nav.count<<" triangles, "<<nav.w<<'x'<<nav.h<<" columns, "<<floors<<" floor samples, "<<nav.walls.size()<<" walls"<<(nav.ready?"":" (not used)")<<'\n'<<std::flush;
+    }
+    // Segment a->b against one wall triangle (Moller-Trumbore, both sides).
+    static bool seg_hits(const WallTri &t,const float a[3],const float b[3]) {
+        const float d[3]={b[0]-a[0],b[1]-a[1],b[2]-a[2]};
+        const float pv[3]={d[1]*t.e2[2]-d[2]*t.e2[1],d[2]*t.e2[0]-d[0]*t.e2[2],d[0]*t.e2[1]-d[1]*t.e2[0]};
+        const float det=t.e1[0]*pv[0]+t.e1[1]*pv[1]+t.e1[2]*pv[2];
+        if(std::fabs(det)<1e-9f)return false;
+        const float inv=1.0f/det,tv[3]={a[0]-t.o[0],a[1]-t.o[1],a[2]-t.o[2]};
+        const float u=(tv[0]*pv[0]+tv[1]*pv[1]+tv[2]*pv[2])*inv;if(u<0||u>1)return false;
+        const float q[3]={tv[1]*t.e1[2]-tv[2]*t.e1[1],tv[2]*t.e1[0]-tv[0]*t.e1[2],tv[0]*t.e1[1]-tv[1]*t.e1[0]};
+        const float v=(d[0]*q[0]+d[1]*q[1]+d[2]*q[2])*inv;if(v<0||u+v>1)return false;
+        const float s=(t.e2[0]*q[0]+t.e2[1]*q[1]+t.e2[2]*q[2])*inv;
+        return s>=0&&s<=1;
+    }
+    bool wall_between(float ax,float ay,float az,float bx,float by,float bz,bool walking=false) const {
+        const float dx=bx-ax,dz=bz-az,len=std::hypot(dx,dz);
+        const float px=len>0?-dz/len*0.3f*cell:0,pz=len>0?dx/len*0.3f*cell:0;   // side offsets: the hero is not a point
+        const int c0x=int(std::floor((std::min(ax,bx)-cell)/cell))-nav.x0,c1x=int(std::floor((std::max(ax,bx)+cell)/cell))-nav.x0;
+        const int c0z=int(std::floor((std::min(az,bz)-cell)/cell))-nav.z0,c1z=int(std::floor((std::max(az,bz)+cell)/cell))-nav.z0;
+        // Box of the six test segments; most triangles of the bins fail this test at once.
+        const float lo[3]={std::min(ax,bx)-std::fabs(px),std::min(ay,by)+0.6f,std::min(az,bz)-std::fabs(pz)};
+        const float hi[3]={std::max(ax,bx)+std::fabs(px),std::max(ay,by)+1.4f,std::max(az,bz)+std::fabs(pz)};
+        auto test=[&](const WallTri &t) {
+            for(int i=0;i<3;++i)if(t.hi[i]<lo[i]||t.lo[i]>hi[i])return false;
+            // A walkable stair's vertical face ends at the upper tread.
+            // Test its height only on grounded steps, never on sight rays.
+            if(walking&&std::fabs(by-ay)<=1.3f&&std::fabs(t.hi[1]-std::max(ay,by))<=0.06f)return false;
+            for(const float hgt:{0.6f,1.4f})for(const float side:{-1.0f,0.0f,1.0f}) {
+                const float a[3]={ax+px*side,ay+hgt,az+pz*side},b[3]={bx+px*side,by+hgt,bz+pz*side};
+                if(seg_hits(t,a,b))return true;
+            }
+            return false;
+        };
+        bool movers=c0x<0||c0z<0||c1x>=nav.w||c1z>=nav.h||nav.moving.empty();
+        for(int bzi=std::max(0,c0z/4);bzi<=std::min(nav.bh-1,c1z/4);++bzi)for(int bxi=std::max(0,c0x/4);bxi<=std::min(nav.bw-1,c1x/4);++bxi){
+            const size_t bin=size_t(bzi)*size_t(nav.bw)+size_t(bxi);
+            movers=movers||nav.moving[bin];
+            wall_tests+=nav.bins[bin].size()+4;
+            for(const int i:nav.bins[bin])if(test(nav.walls[size_t(i)]))return true;   // a repeat in two bins costs only the box test
+        }
+        if(!movers)return false;
+        wall_tests+=nav.mover_walls.size();
+        for(const WallTri &t:nav.mover_walls)if(test(t))return true;
+        return false;
+    }
+    // Floor height reached stepping from cell `from` into column (cx, cz); NaN when there is none or a wall is in the way.
+    float nav_step(Cell from,int cx,int cz,bool stairs=false) {
+        const uint64_t key=uint64_t(from)*0x9E3779B97F4A7C15ull^(uint64_t(uint32_t(cx))<<32|uint32_t(cz))
+            ^(stairs?0x517CC1B727220A95ull:0ull);
+        // Only steps beside a mover change when it moves. (A step longer than
+        // one cell could pass one unnoticed.)
+        auto beside=[&](int x,int z){
+            x-=nav.x0;z-=nav.z0;
+            return x<0||z<0||x>=nav.w||z>=nav.h||nav.moving[size_t(z/4)*size_t(nav.bw)+size_t(x/4)]!=0;
+        };
+        auto& steps=!nav.moving.empty()&&(beside(cx,cz)||beside(cell_x(from),cell_z(from))||
+            std::abs(cx-cell_x(from))>1||std::abs(cz-cell_z(from))>1)?nav.mover_steps:nav.steps;
+        if(const float* known=steps.find(key))return *known;
+        wall_tests+=8;
+        const float nan=std::numeric_limits<float>::quiet_NaN();
+        float best=nan;
+        const int col=column(cx,cz);
+        if(col>=0) {
+            const float ya=height_of(cell_l(from));
+            for(const float y:nav.floors[size_t(col)])
+                if(y-ya<=1.3f&&ya-y<=3.0f&&(std::isnan(best)||std::fabs(y-ya)<std::fabs(best-ya)))best=y;
+            auto blocked=[&](float y){
+                return wall_between((cell_x(from)+0.5f)*cell,ya,(cell_z(from)+0.5f)*cell,
+                                    (cx+0.5f)*cell,y,(cz+0.5f)*cell,stairs);
+            };
+            if(std::isfinite(best)&&blocked(best)){
+                best=nan;
+                // Stair meshes may include every buried tread underneath the
+                // next one. Try a supported higher tread when the nearest
+                // (buried) floor would require walking through its riser.
+                if(stairs)for(float y:nav.floors[size_t(col)]){
+                    if(y>ya&&y<=ya+1.3f&&!blocked(y)){best=y;break;} // ascending heights
+                }
+            }
+        }
+        steps.put(key,best);
+        return best;
+    }
+    bool boss_level() const {
+        const auto kind=r32(0x8021D16Cu);
+        return kind>=0x1e&&kind<=0x28;
+    }
+    // The floor of column (cx, cz) a hero at height y stands on (or the nearest one below it).
+    int snap_layer(int cx,int cz,float y) const {
+        const int col=column(cx,cz);
+        if(col>=0){float best=1e9f;for(const float f:nav.floors[size_t(col)])if(f<=y+0.6f&&y-f<1.5f&&std::fabs(f-y)<std::fabs(best-y))best=f;if(best<1e8f)return layer_of(best);}
+        return layer_of(y);
+    }
+    // A* over the cell grid; unknown cells are assumed free (without the collision map).
+    bool use_nav=true;
+    std::unordered_map<uint64_t,uint32_t> nav_fail;   // goal column -> frame until which the map is not asked again
+    static uint64_t column_key(int x,int z){return (uint64_t(uint32_t(x))<<32)|uint32_t(z);}
     bool plan(Player &p,Cell goal) {
+        if(p.kept_policy<0)p.kept_columns.clear();
+        if(use_nav&&nav.ready) {
+            // A goal the map cannot reach (behind a door, on a moving platform) is tried again after 10 s; meanwhile
+            // the free planner walks toward it, so a failed search does not repeat every replan.
+            // A failed approach from another storey does not rule out this one.
+            const uint64_t key=edge_key(cell_of(p.x,p.z,p.y),goal)^uint64_t(careful(p)?1:homeward(p)?2:0);
+            auto it=nav_fail.find(key);
+            if(it==nav_fail.end()||frames>=it->second) {
+                if(plan_nav(p,goal))return true;
+                if(p.deferred)return false;
+                if(nav_fail.size()>4096)nav_fail.clear();
+                nav_fail[key]=frames+(is_comp(unsigned(&p-pl.data()))?30:300);
+            }
+        }
+        // A failed pursuit isn't permission to ignore the collision mesh.
+        // Keep the exploration fallback for following a real player's trail
+        // across incompletely mapped ground, but never for a missing landing.
+        if(is_comp(unsigned(&p-pl.data()))&&(p.deck||p.waiting_for||
+           (use_nav&&nav.ready&&(p.target==-4||careful(p)||p.pickup>=0))))return false;
+        return plan_free(p,goal);
+    }
+    // Both A* planners run serially. Reuse a flat table across searches so
+    // detours don't allocate and free a hash node for every visited cell.
+    // A generation change discards the previous search, including its parents.
+    struct SearchVisits {
+        struct Entry { Cell cell,parent;float cost;uint32_t generation; };
+        std::vector<Entry> slots;
+        size_t used=0;
+        uint32_t generation=0;
+
+        Entry& slot(Cell c) {
+            // Fold in all coordinates: nearby cells often share all 20 layer bits.
+            const uint64_t hash=uint64_t(c)*0x9E3779B97F4A7C15ull;
+            const size_t mask=slots.size()-1;
+            size_t i=size_t(hash>>42)&mask;   // include x, packed into the high 22 bits
+            while(slots[i].generation==generation&&slots[i].cell!=c)i=(i+1)&mask;
+            return slots[i];
+        }
+        void begin(Cell start) {
+            if(++generation==0){
+                slots.clear();
+                generation=1;
+            }
+            if(slots.empty())slots.resize(128);
+            used=1;
+            slot(start)={start,start,0,generation};
+        }
+        const Entry* find(Cell c) {
+            const auto& e=slot(c);
+            return e.generation==generation?&e:nullptr;
+        }
+        bool improve(Cell c,float cost,Cell parent) {
+            auto& e=slot(c);
+            if(e.generation!=generation)++used;
+            else if(cost>=e.cost-0.0001f)return false;
+            e={c,parent,cost,generation};
+            if(used*2>=slots.size()){
+                std::vector<Entry> old(slots.size()*2);
+                slots.swap(old);
+                for(const auto& v:old)if(v.generation==generation)slot(v.cell)=v;
+            }
+            return true;
+        }
+    } search_visits;
+    bool squad_route(const Player& p) const {
+        return !p.deck&&!p.waiting_for&&__builtin_popcount(companion_mask)>1&&
+               (p.target==-3||p.target==-4||p.target==-7||p.target==-9);
+    }
+    // Smooth the staircase of an eight-way route, but keep real bends
+    // around wall edges and teammates. Compare grid centres so a moving
+    // endpoint or an off-centre footstep doesn't create a false bend.
+    bool cuts_bend(const Player& p,size_t end) const {
+        if(p.deck||p.waiting_for||end<=p.path_at+2)return false;
+        if(!squad_route(p)&&(p.target!=-3&&p.target!=-4&&p.target!=-7&&p.target!=-9))return false;
+        const Cell from=p.path[p.path_at],to=p.path[end-1];
+        const float dx=float(cell_x(to)-cell_x(from)),dz=float(cell_z(to)-cell_z(from));
+        const float limit=1.15f*std::hypot(dx,dz);
+        for(size_t i=p.path_at;i+1<end;++i){
+            const Cell c=p.path[i];
+            if(std::fabs((cell_x(c)-cell_x(from))*dz-(cell_z(c)-cell_z(from))*dx)>limit)return true;
+        }
+        return false;
+    }
+    struct RouteNode {float f;Cell c;bool operator<(const RouteNode &o)const{return f>o.f;}};
+    // A companion's route search that ran out of its tick's share, carried on
+    // in the next tick with the same inputs: the same result as one search.
+    // Started afresh when the hero's cell, the goal, its manners (outing, way
+    // home, pickup), the ways (doors, blocked steps, items) or, if it came
+    // near one, a moving platform change.
+    struct RouteResume {
+        bool live=false,mover=false,spread=false,catch_up=false;
+        Cell start=0,goal=0,partial=0,frontier=0;uint64_t ways=0;unsigned flags=0,mover_gen=0;
+        SearchVisits visits;std::vector<RouteNode> open;
+        int expanded=0,budget=0;float remaining=0,frontier_cost=0;
+        std::array<Cell,30> lanes{};size_t count=0;
+        std::array<Trail::Point,4> human_at{};std::array<float,4> human_room{};size_t nhumans=0;
+    };
+    std::array<RouteResume,4> resumes;
+    unsigned mover_gen=0;
+    bool beside_mover(Cell c) const {
+        if(nav.moving.empty())return false;
+        const int x=cell_x(c)-nav.x0,z=cell_z(c)-nav.z0;
+        return x<0||z<0||x>=nav.w||z>=nav.h||nav.moving[size_t(z/4)*size_t(nav.bw)+size_t(x/4)]!=0;
+    }
+    bool plan_nav(Player &p,Cell goal) {
+        std::vector<Cell> old_path;old_path.swap(p.path);
+        const size_t old_at=p.path_at;
+        p.path_at=0;p.unreachable=p.deferred=false;
+        const Cell here=cell_of(p.x,p.z,p.y);
+        Cell start=here;
+        const unsigned seat=unsigned(&p-pl.data());
+        const bool companion=is_comp(seat);
+        // A companion's search can run over several ticks (RouteResume): its
+        // own open set and visits, and the inputs as they were at the start.
+        // Resumed next tick from where it stopped while the hero and the goal
+        // are still within two cells of where it began, so a share at a time
+        // costs nothing but a tick or two. A search still unfinished after
+        // 60 ticks runs to the end (an outing is given up instead, play()).
+        auto& r=resumes[seat];
+        // After 60 ticks it no longer waits for the squad's share, but still takes
+        // at most a slice a tick, so no tick pays for a whole maze (i3). On a
+        // deck too (400000 wall tests, 1.9 ms on i3), but it never waits for the share.
+        const bool sliced=brain_on&&companion;
+        const bool patient=sliced&&!p.deck&&(p.roving||p.deferrals<60);
+        constexpr int slice_nodes=320;
+        const unsigned flags=unsigned(careful(p))|unsigned(homeward(p))<<1|unsigned(p.pickup+1)<<2;
+        auto near=[](Cell a,Cell b){return std::max(std::abs(cell_x(a)-cell_x(b)),std::abs(cell_z(a)-cell_z(b)))<=2&&std::abs(cell_l(a)-cell_l(b))<=5;};
+        // Platforms that never rest (ice-i1) would restart it every tick for
+        // ever: after a few slices it carries on, and the walk checks the steps.
+        const bool resume=sliced&&r.live&&near(r.start,start)&&near(r.goal,goal)&&r.flags==flags&&r.ways==ways()&&
+            (!r.mover||r.mover_gen==mover_gen||p.deferrals>=8);
+        r.live=false;
+        if(resume){start=r.start;goal=r.goal;}
+        const bool pilot=!companion&&this->goal=="finish";
+        // The arena approach is a group trigger, not an exploration goal.
+        // Keep heading for it instead of diverting to an unvisited branch.
+        const bool explore=pilot&&!boss_level();
+        auto arrived=[&](Cell c){return same_column(c,goal)&&(!(companion||pilot)||std::abs(cell_l(c)-cell_l(goal))<=5);};
+        if(arrived(start)){p.path.push_back(start);return true;}
+        using Node=RouteNode;
+        std::vector<Node> local_open;
+        auto& open=companion?r.open:local_open;
+        auto& g=companion?r.visits:search_visits;
+        auto h=[&](Cell c){const float dx=float(std::abs(cell_x(c)-cell_x(goal))),dz=float(std::abs(cell_z(c)-cell_z(goal)));return std::max(dx,dz)+0.41f*std::min(dx,dz);};
+        if(!resume){
+            open.clear();r.mover=false;r.mover_gen=mover_gen;
+            g.begin(start);open.push_back({h(start),start});
+        }
+        int expanded=0;Cell reached=0;bool found=false;
+        // A companion routes around the items it leaves for the humans (the column of each and its four neighbours).
+        auto& reserved=p.kept_columns;
+        // Only exempt the accepted pickup. Other food and potions may still
+        // belong to a human or another companion, even when we need the same kind.
+        const int policy=p.pickup+1;
+        if(companion&&p.kept_policy!=policy){
+            reserved.clear();p.kept_policy=policy;
+            // A transporter pad too: crossing one by chance strands the hero far away.
+            for(const auto &i:items)if(kept_for_humans(i,p)||(brain_on&&i.cls==11)) {
+                const int cx=int(std::floor(i.x/cell)),cz=int(std::floor(i.z/cell));
+                for(const auto &o:{std::pair{0,0},std::pair{1,0},std::pair{-1,0},std::pair{0,1},std::pair{0,-1}})
+                    reserved.insert(column_key(cx+o.first,cz+o.second));
+            }
+        }
+        // A distant dock may be beyond the bounded search. Make progress
+        // along supported ground even before a full boarding route exists.
+        const bool escort=p.returning&&p.target==-3&&!p.waiting_for;
+        bool catch_up=companion&&!p.deck&&(escort||(p.target==-6&&p.waiting_for))&&
+            (h(start)>9.f||std::abs(cell_l(start)-cell_l(goal))>12);
+        if(resume)catch_up=r.catch_up;
+        auto remaining_distance=[&](Cell c){
+            const float height_cost=explore?1.5f:catch_up?0.75f:pilot?0.45f:0.f;
+            return h(c)+height_cost*std::fabs(height_of(cell_l(c))-height_of(cell_l(goal)));
+        };
+        float remaining=remaining_distance(start)-3.f;
+        Cell partial=start,frontier=start;
+        float frontier_cost=1e9f;
+        // The diagnostic leader can afford a longer search when selecting
+        // a destination. Replanning a distant goal every step is expensive.
+        int budget=companion?(frames<p.motion.detour_until?2048:1280):
+            explore?(p.target_frames<2?48000:8500):pilot?4500:12000;
+        // Decisions run in seat order. Give the first walker priority, so
+        // two replans cannot both yield to each other and swap lanes again.
+        // Only reserve the immediate approach, not an entire maze or bridge.
+        // Local steering already picks distinct short-range formation goals.
+        bool spread=companion&&squad_route(p)&&h(start)>7.f;
+        constexpr size_t ahead=10;
+        std::array<Cell,3*ahead> lanes;
+        size_t count=0;
+        if(spread&&!resume)for(unsigned i=0;i<seat;++i){
+            const auto& q=pl[i];
+            if(!is_comp(i)||q.state!=PS_PLAY||!squad_route(q))continue;
+            for(size_t j=q.path_at;j<std::min(q.path.size(),q.path_at+ahead);++j)
+                lanes[count++]=q.path[j];
+        }
+        std::array<Trail::Point,4> human_at{};std::array<float,4> human_room{};size_t nhumans=0;
+        if(p.roving&&!resume)for(unsigned i=0;i<4;++i)if(is_human(i)&&player_state(i)==PS_PLAY){
+            human_room[nhumans]=contact_distance(seat,i)+1.4f;human_at[nhumans++]=rider_pos[i];   // never brush past them
+        }
+        if(resume){
+            expanded=r.expanded;remaining=r.remaining;partial=r.partial;frontier=r.frontier;frontier_cost=r.frontier_cost;
+            budget=r.budget;spread=r.spread;lanes=r.lanes;count=r.count;human_at=r.human_at;human_room=r.human_room;nhumans=r.nhumans;
+        }
+        // A long wait for a share of the search ends in a full one on the way
+        // home (patient). An outing is given up instead (play()).
+        int this_tick=0;const uint64_t tests_at=wall_tests;
+        auto units=[&]{return wall_tests-tests_at+node_cost*uint64_t(this_tick);};
+        while(!open.empty()&&expanded<budget) {
+            if(sliced&&((patient&&search_spent())||this_tick>=slice_nodes||units()>=slice_call||
+                        (this_tick>=4&&slice_spent+units()>=slice_tick))){
+                slice_spent+=units();
+                p.path.swap(old_path);p.path_at=old_at;
+                p.deferred=true;++p.deferrals;
+                r.live=true;r.start=start;r.goal=goal;r.flags=flags;r.ways=ways();
+                r.expanded=expanded;r.remaining=remaining;r.partial=partial;r.frontier=frontier;r.frontier_cost=frontier_cost;
+                r.budget=budget;r.spread=spread;r.catch_up=catch_up;r.lanes=lanes;r.count=count;
+                r.human_at=human_at;r.human_room=human_room;r.nhumans=nhumans;
+                return false;
+            }
+            std::pop_heap(open.begin(),open.end());
+            const Node n=open.back();open.pop_back();
+            if(arrived(n.c)){reached=n.c;found=true;break;}
+            wall_tests+=12;++this_tick;
+            const float gc=g.find(n.c)->cost;
+            if(catch_up||pilot||(companion&&!p.deck)){
+                const auto history=explore?strikes.find(sector(n.c)):strikes.end();
+                const float penalty=history!=strikes.end()?std::min(40.f,history->second*0.25f):0.f;
+                const float score=remaining_distance(n.c)+penalty+(explore&&visited.count(n.c)?8.f:0.f);
+                if(score<remaining){partial=n.c;remaining=score;}
+                if(explore&&history==strikes.end()){
+                    const float merit=score+0.5f*std::fabs(gc-28.f);
+                    if(gc>10.f&&merit<frontier_cost){frontier=n.c;frontier_cost=merit;}
+                }
+            }
+            if(n.f>gc+(pilot?1.35f:1.f)*h(n.c)+0.001f)continue;
+            ++expanded;
+            if(companion&&!r.mover&&beside_mover(n.c))r.mover=true;
+            // Charge once on leaving a cell. Reuse the cardinal probes
+            // for diagonal checks. A narrow doorway always stays usable.
+            float cardinal[4],edge_cost=0.f,lane_cost=0.f;
+            for(int d=0;d<8;d+=2){
+                cardinal[d/2]=nav_step(n.c,cell_x(n.c)+DIR_DX[d],cell_z(n.c)+DIR_DZ[d],companion||pilot);
+                if(spread&&!std::isfinite(cardinal[d/2]))edge_cost=0.65f;
+            }
+            for(size_t j=0;j<count;++j){
+                const Cell q=lanes[j];
+                if(std::abs(cell_l(q)-cell_l(n.c))>5)continue;
+                const int dist=std::max(std::abs(cell_x(q)-cell_x(n.c)),std::abs(cell_z(q)-cell_z(n.c)));
+                if(dist<3)lane_cost=std::max(lane_cost,0.2f*(3-dist));
+            }
+            for(int d=0;d<8;++d) {
+                const int cx=cell_x(n.c)+DIR_DX[d],cz=cell_z(n.c)+DIR_DZ[d];
+                const float y=(d&1)?nav_step(n.c,cx,cz,companion||pilot):cardinal[d/2];
+                if(std::isnan(y))continue;
+                const Cell c=cell_key(cx,cz,layer_of(y));
+                if(blocked_cells.count(c)||blocked_edges.count(edge_key(n.c,c)))continue;
+                // No drop on an outing: there may be no way back up.
+                if((careful(p)&&height_of(cell_l(n.c))-y>1.3f)||((careful(p)||homeward(p))&&closed_to_rovers(p,cx,cz,y)))continue;
+                if(d&1){
+                    auto open_side=[&](int side_dir){
+                        const float floor=cardinal[side_dir/2];
+                        if(!std::isfinite(floor))return false;
+                        if(!companion&&!pilot)return true;
+                        const Cell side=cell_key(cell_x(n.c)+DIR_DX[side_dir],cell_z(n.c)+DIR_DZ[side_dir],layer_of(floor));
+                        return !blocked_cells.count(side)&&!blocked_edges.count(edge_key(n.c,side));
+                    };
+                    if(!open_side(d-1)||!open_side((d+1)&7))continue;
+                }
+                float clear_cost=0.f;
+                if(companion&&!nav.clearance.empty()){
+                    const int ncol=column(cx,cz);
+                    const uint8_t clr=ncol>=0?nav.clearance[size_t(ncol)]:0;
+                    clear_cost=clr==0?0.6f:clr==1?0.2f:0.f;
+                }
+                float ng=gc+((d&1)?1.41f:1.0f)+0.3f*std::fabs(y-height_of(cell_l(n.c)))+std::max(edge_cost,clear_cost)+lane_cost;
+                if(!reserved.empty()&&reserved.count(column_key(cx,cz)))ng+=tactics.item_cost;
+                for(size_t j=0;j<nhumans;++j){
+                    const auto& q=human_at[j];
+                    if(std::fabs(q.y-y)<1.5f&&std::hypot((cx+0.5f)*cell-q.x,(cz+0.5f)*cell-q.z)<human_room[j])ng+=8.f;
+                }
+                if(explore&&visited.count(c))ng+=0.45f;
+                if(!g.improve(c,ng,n.c))continue;
+                open.push_back({ng+(pilot?1.35f:1.f)*h(c),c});std::push_heap(open.begin(),open.end());
+            }
+        }
+        if(sliced)slice_spent+=units();
+        // Prefer real walkable progress over a straight line through a wall
+        // when the full destination exceeds the bounded search.
+        if(!found){
+            p.unreachable=open.empty();p.deferrals=0;
+            // An unopened gate or missing bridge can separate the exit
+            // from all reachable ground. Explore toward a reachable switch,
+            // key or new area instead of repeatedly walking into the gate.
+            if(explore&&(partial==start||open.empty())&&remaining_distance(start)>5.f){
+                float score=1e9f;
+                for(const auto& item:items){
+                    if(items_visited.count(item.index)||(item.cls!=5&&item.cls!=11&&
+                       !(item.cls==1&&item.sub==2)))continue;
+                    const auto av=p.avoid.find(item.index);
+                    if(av!=p.avoid.end()&&int(frames)<av->second)continue;
+                    // Keys and switch nodes float a little above the floor.
+                    // Match the reachable floor rather than the item origin.
+                    const int x=int(std::floor(item.x/cell)),z=int(std::floor(item.z/cell));
+                    const Cell c=cell_key(x,z,snap_layer(x,z,item.y));
+                    const auto* visit=g.find(c);
+                    if(!visit||visit->cost<3.f||visited.count(c))continue;
+                    const float cost=visit->cost+0.5f*remaining_distance(c);
+                    if(cost<score){partial=c;score=cost;}
+                }
+                if(partial==start)partial=frontier;
+            }
+            if(partial==start)return false;
+            reached=partial;
+        }
+        for(Cell c=reached;c!=start;c=g.find(c)->parent)p.path.push_back(c);
+        std::reverse(p.path.begin(),p.path.end());
+        // Begun a step or two back: start from where the hero is now.
+        if(here!=start){
+            for(size_t i=0;i<std::min<size_t>(p.path.size(),4);++i)
+                if(p.path[i]==here){p.path.erase(p.path.begin(),p.path.begin()+std::ptrdiff_t(i)+1);break;}
+            if(p.path.empty())p.path.push_back(here);
+        }
+        if(sliced)p.deferrals=0;
+        if(explore&&found&&p.guide.empty()&&p.path.size()>48&&p.path.back()==goal){
+            const auto* portal=find_item(p.target);
+            if(portal&&is_exit(*portal)){
+                p.guide=p.path;p.guide_at=0;p.guide_progress=frames;
+            }
+        }
+        return true;
+    }
+    bool plan_free(Player &p,Cell goal) {
         p.path.clear();p.path_at=0;
         const Cell start=cell_of(p.x,p.z,p.y);const int layer=cell_l(start);
+        goal=cell_key(cell_x(goal),cell_z(goal),layer);   // planned on the player's own layer
         if(start==goal){p.path.push_back(goal);return true;}
         struct Node {float f;Cell c;bool operator<(const Node &o)const{return f>o.f;}};
-        std::priority_queue<Node> open;std::unordered_map<Cell,float> g;std::unordered_map<Cell,Cell> from;
+        std::priority_queue<Node> open;
+        auto& g=search_visits;
         auto h=[&](Cell c){const float dx=float(std::abs(cell_x(c)-cell_x(goal))),dz=float(std::abs(cell_z(c)-cell_z(goal)));return std::max(dx,dz)+0.41f*std::min(dx,dz);};
-        g[start]=0;open.push({h(start),start});
+        g.begin(start);open.push({h(start),start});
         int expanded=0;
-        while(!open.empty()&&expanded<60000) {
+        const int cap=is_comp(unsigned(&p-pl.data()))?512:60000;
+        while(!open.empty()&&expanded<cap) {
             const Node n=open.top();open.pop();
             if(n.c==goal)break;
-            const float gc=g[n.c];
+            const float gc=g.find(n.c)->cost;
             if(n.f>gc+h(n.c)+0.001f)continue;
             ++expanded;
             for(int d=0;d<8;++d) {
@@ -487,23 +1746,629 @@ class Bot final : public gdl::ReplayBot {
                 // Known ground is cheaper than unknown ground.
                 const float step=((d&1)?1.41f:1.0f)*(visited.count(c)?1.0f:1.6f);
                 const float ng=gc+step;
-                auto it=g.find(c);
-                if(it==g.end()||ng<it->second-0.0001f){g[c]=ng;from[c]=n.c;open.push({ng+h(c),c});}
+                if(!g.improve(c,ng,n.c))continue;
+                open.push({ng+h(c),c});
             }
         }
-        if(!from.count(goal))return false;
-        std::vector<Cell> reverse;for(Cell c=goal;c!=start;c=from[c])reverse.push_back(c);
-        p.path.assign(reverse.rbegin(),reverse.rend());
+        if(!g.find(goal))return false;
+        for(Cell c=goal;c!=start;c=g.find(c)->parent)p.path.push_back(c);
+        std::reverse(p.path.begin(),p.path.end());
         return true;
+    }
+    bool item_column(int cx,int cz,float y,bool leaves=false) const {
+        const auto it=closed_ground.find(column_key(cx,cz));
+        return it!=closed_ground.end()&&(!leaves||it->second.leaves)&&y>it->second.lo-3.f&&y<it->second.hi+3.f;
+    }
+    bool closed_column(int cx,int cz,float y) const {
+        if(item_column(cx,cz,y))return true;
+        const auto door=shut_ground.find(column_key(cx,cz));
+        if(door!=shut_ground.end()&&y>door->second.lo-3.f&&y<door->second.hi+3.f)return true;
+        return deck_at((cx+0.5f)*cell,y,(cz+0.5f)*cell)!=0;
+    }
+    // Walks that stay off such ground and never take a drop that cannot be
+    // climbed again: outings, and the ones a human ordered with RT.
+    static bool careful(const Player& p) {return p.roving||p.target==-7;}
+    // The walk back may drop off a ledge, but still not onto an exit or a pad.
+    bool homeward(const Player& p) const {return p.target==-3&&minds[unsigned(&p-pl.data())].homing;}
+    // A hero shoved onto such ground may still walk off it.
+    bool closed_to_rovers(const Player& p,int cx,int cz,float y) const {
+        if(!p.roving){
+            const bool leaves=homeward(p);               // loot only costs extra on the way home
+            return item_column(cx,cz,y,leaves)&&!item_column(int(std::floor(p.x/cell)),int(std::floor(p.z/cell)),p.y,leaves);
+        }
+        return closed_column(cx,cz,y)&&!closed_column(int(std::floor(p.x/cell)),int(std::floor(p.z/cell)),p.y);
+    }
+    // A hero on a block above the leader's floor may step down to it (a hunt
+    // would otherwise never start from there).
+    bool down_to_leader(const Player& p,float y) const {
+        if(!brain_on||!p.roving||p.anchor<0||p.anchor>3)return false;
+        const float floor=rider_pos[p.anchor].y;
+        return p.y-floor<2.f&&std::fabs(y-floor)<0.5f;
     }
     // Joystick direction that moves the player along world direction (dx,dz).
     int steer_player=-1;   // player being steered (split-screen camera choice)
+    // Setting off on an outing, go round the player instead of shouldering past.
+    bool brushes_human(const Player& p,float dx,float dz) const {
+        const float d2=dx*dx+dz*dz;
+        if(d2<1e-4f)return false;
+        const unsigned self=unsigned(&p-pl.data());
+        for(unsigned j=0;j<4;++j){
+            if(!is_human(j)||player_state(j)!=PS_PLAY||std::fabs(rider_pos[j].y-p.y)>1.5f)continue;
+            const float x=rider_pos[j].x-p.x,z=rider_pos[j].z-p.z;
+            const float along=x*dx+z*dz;
+            if(along<=0.f)continue;                     // moving apart
+            const float t=std::min(1.f,along/d2);
+            if(std::hypot(x-t*dx,z-t*dz)<contact_distance(self,j)+0.3f)return true;
+        }
+        return false;
+    }
+    // Sweep a short steering segment through the same floor and wall map as A*.
+    // Quarter-cell probes bound the cost; test both side cells on diagonal steps.
+    bool corridor(const Player& p,Cell from,float x,float z,Cell goal,bool check_height,bool ordered=false) {
+        const float dx=x-p.x,dz=z-p.z;
+        const float span=std::max(std::fabs(dx),std::fabs(dz))*4.f/cell;
+        if(!(span<=32))return false;
+        const int steps=int(std::ceil(span));
+        const bool mapped=use_nav&&nav.ready;
+        if(p.roving&&brushes_human(p,dx,dz))return false;
+        for(int i=1;i<=steps;++i){
+            const float t=float(i)/steps;
+            const int cx=int(std::floor((p.x+dx*t)/cell)),cz=int(std::floor((p.z+dz*t)/cell));
+            const int ox=cell_x(from),oz=cell_z(from);
+            if(cx==ox&&cz==oz)continue;
+            // A shortcut must not undo the planner's detour around human loot.
+            if(check_height&&p.kept_columns.count(column_key(cx,cz)))return false;
+            auto pass=[&](int a,int b,Cell& result){
+                int layer=cell_l(from);
+                if(mapped){
+                    const float y=nav_step(from,a,b,true);
+                    if(!std::isfinite(y)||((ordered||careful(p))&&height_of(layer)-y>1.3f&&!down_to_leader(p,y)))return false;
+                    layer=layer_of(y);
+                }
+                result=cell_key(a,b,layer);
+                return !blocked_cells.count(result)&&!blocked_edges.count(edge_key(from,result));
+            };
+            if((careful(p)||homeward(p))&&closed_to_rovers(p,cx,cz,height_of(cell_l(from))))return false;
+            Cell next,side;
+            if(cx!=ox&&cz!=oz&&(!pass(cx,oz,side)||!pass(ox,cz,side)))return false;
+            if(!pass(cx,cz,next))return false;
+            from=next;
+        }
+        if(!mapped)return true;
+        if(check_height&&std::abs(cell_l(from)-cell_l(goal))>5)return false;
+        if(!wall_between(p.x,p.y,p.z,x,height_of(cell_l(from)),z,true))return true;
+        // A short stick probe can cross a riser inside a single grid cell.
+        // Require a real landing and the same sweep as a full step.
+        if(!check_height&&steps<=4&&same_column(from,cell_of(p.x,p.z,p.y))){
+            const int col=column(cell_x(from),cell_z(from));
+            if(col>=0)for(float y:nav.floors[size_t(col)])
+                if(y>p.y&&y<=p.y+1.3f&&!wall_between(p.x,p.y,p.z,x,y,z,true))return true;
+        }
+        return false;
+    }
+
+    static Heading heading(int dir,float sn,float cs) {
+        const float scale=(dir&1)?0.70710678f:1.f;
+        return {(DIR_DZ[dir]*sn-DIR_DX[dir]*cs)*scale,(DIR_DZ[dir]*cs+DIR_DX[dir]*sn)*scale};
+    }
+    Heading heading(int dir) const {
+        const float yaw=steering_yaw();
+        return heading(dir,std::sin(yaw),std::cos(yaw));
+    }
+    static float dot(Heading a,Heading b){return a.x*b.x+a.z*b.z;}
+    float body_spacing(unsigned i,unsigned j) const {
+        const float sum=rf(G_PLAYERS+PLAYER_STRIDE*i+P_PROBE_R)+rf(G_PLAYERS+PLAYER_STRIDE*j+P_PROBE_R);
+        return std::clamp(sum,0.f,3.4f);
+    }
+    float contact_distance(unsigned i,unsigned j) const {
+        return body_spacing(i,j)*gdl::player_contact_scale;
+    }
+    static constexpr float formation_range=8.5f,far_gap=10.5f;
+    // A missed step in formation can just be a teammate crossing. When
+    // separated, start the detour sooner so the leader can't pull away.
+    static int stall_limit(float gap){return gap>=far_gap?7:10;}
+    bool getting_up(unsigned index) const {
+        const auto action=r32(G_PLAYERS+PLAYER_STRIDE*index+P_ACTION);
+        return action>=0x6A&&action<=0x6E; // ACT_FALLDOWN through ACT_FLYUP
+    }
+    // Work from the same snapshot for all followers, independently of pad
+    // evaluation order. Ignore heroes on another floor or behind a wall.
+    struct Neighbours {
+        unsigned peers=0;
+        float nearest=100.f;
+    };
+    Neighbours neighbours(const Player& p,unsigned index) const {
+        Neighbours group;
+        for(unsigned i=0;i<4;++i){
+            if(i==index||is_human(i)||player_state(i)!=PS_PLAY)continue;
+            const auto& q=rider_pos[i];
+            if(q.moving||std::fabs(q.y-p.y)>1.5f)continue;
+            const float d=std::hypot(q.x-p.x,q.z-p.z);
+            if(d>11.f||(use_nav&&nav.ready&&wall_between(p.x,p.y,p.z,q.x,q.y,q.z)))continue;
+            group.peers|=1u<<i;
+            group.nearest=std::min(group.nearest,d-body_spacing(index,i));
+        }
+        return group;
+    }
+    // Rank the whole group across the direction of travel. Use the same
+    // snapshot for every seat, including a deterministic tie at a shared spawn.
+    int travel_side(unsigned index,unsigned peers,Heading forward) const {
+        const auto& p=rider_pos[index];
+        int rank=0;
+        for(unsigned j=0;j<4;++j)if(peers&(1u<<j)){
+            const auto& q=rider_pos[j];
+            const float side=(p.z-q.z)*forward.x-(p.x-q.x)*forward.z;
+            rank+=side>0||(side==0&&index>j)?1:-1;
+        }
+        return (rank>0)-(rank<0);
+    }
+    // Sample a strip from the leader, so every follower sees the same
+    // available width even when they are still rounding the previous bend.
+    // Leave shoulder room at the last supported sample. A negative width
+    // moves the inside wing slightly inboard of a player hugging the wall.
+    float shoulder_width(float x,float y,float z,Heading side) const {
+        for(int i=1;i<=7;++i){
+            const float tx=x+i*side.x,tz=z+i*side.z;
+            const int col=column(int(std::floor(tx/cell)),int(std::floor(tz/cell)));
+            if(col<0||std::none_of(nav.floors[col].begin(),nav.floors[col].end(),
+                [y](float h){return std::fabs(h-y)<1.25f;})||
+               wall_between(tx-side.x,y,tz-side.z,tx,y,tz,true))
+                return std::max(-0.25f,i-2.25f);
+        }
+        return 5.75f;
+    }
+    // A clear line parallel to a wall can still leave a shoulder scraping
+    // along it. Prefer open footing, but keep narrow passages traversable.
+    bool against_wall(float x,float y,float z,float radius) const {
+        for(int k=0;k<8;k+=2){
+            const float tx=x+radius*DIR_DX[k],tz=z+radius*DIR_DZ[k];
+            if(wall_between(x,y,z,tx,y,tz,true))return true;
+        }
+        return false;
+    }
+    // Take a few steps into open ground when shoulder to shoulder. Score
+    // the least clearance to ANY neighbour so we never trade one pile-up
+    // for another. Keeping a wider release band lets the party settle.
+    int make_room(Player& p,unsigned index,const Neighbours& group,float hx,float hy,float hz,float radius){
+        auto& m=p.motion;
+        const bool wide=radius>5.f;
+        const float clearance=wide?(m.spread_since?2.4f:1.6f):(m.spread_since?1.35f:0.65f);
+        const float dist=std::hypot(hx-p.x,hz-p.z);
+        const float guard_space=contact_distance(index,unsigned(p.anchor))+0.4f;
+        const float personal=contact_distance(index,unsigned(p.anchor))>0.f&&!rally.left?
+            (brain_on?std::max(2.8f,guard_space+0.8f):std::max(3.4f,guard_space+1.0f)):0.f;
+        const bool too_close_human=personal>0.f&&dist<personal;
+        const float eff_nearest=personal>0.f?std::min(group.nearest,dist-body_spacing(index,unsigned(p.anchor))):group.nearest;
+        const bool pinned=wide&&against_wall(p.x,p.y,p.z,1.15f);
+        if((group.nearest>=clearance&&!too_close_human&&!pinned)||frames<m.spread_retry){
+            m.spread_since=0;
+            return -1;
+        }
+        // Let the others finish arriving before adjusting a safe position.
+        // Actual overlaps still get an immediate separation attempt.
+        if(wide&&!m.spread_since&&eff_nearest>=0.f&&!too_close_human&&frames-m.last_step<6)return -1;
+        if(!m.spread_since||eff_nearest>m.clearance+0.4f){
+            m.clearance=eff_nearest;m.spread_since=frames;
+        }
+        if(frames-m.spread_since>=10){
+            m.spread_since=0;m.spread_retry=frames+35;
+            return -1;
+        }
+        const Cell here=cell_of(p.x,p.z,p.y);
+        const float yaw=steering_yaw(),sn=std::sin(yaw),cs=std::cos(yaw);
+        const float probe=pinned?1.25f:std::clamp((wide?2.7f:1.5f)-eff_nearest,0.5f,1.25f);
+        // A shared spawn point has no separation vector. Send the outer
+        // two heroes to opposite sides, with the third backing off.
+        int side=0;
+        for(unsigned j=0;j<4;++j)if(group.peers&(1u<<j)){
+            const auto& q=rider_pos[j];
+            if(std::hypot(q.x-p.x,q.z-p.z)<0.5f)side+=index>j?1:-1;
+        }
+        const Heading away=dist>0.1f?Heading{(p.x-hx)/dist,(p.z-hz)/dist}:Heading{1,0};
+        const float inner=std::min(dist+0.1f,rally.left?guard_space:
+            wide?std::max(brain_on?2.8f:3.4f,guard_space):std::max(brain_on?2.6f:2.8f,body_spacing(index,unsigned(p.anchor))+0.8f));
+        float best=-1e6f;int pick=-1;
+        for(int n=0;n<8;++n){
+            const int dir=(n+int(index)*3)%8;
+            const auto v=heading(dir,sn,cs);
+            // A neighbour moving away can reverse the best escape from
+            // one tick to the next. Once clear, settle before changing sides.
+            if(wide&&m.last_step&&frames-m.last_step<=6&&dot(v,m.last)<0.25f)continue;
+            const float x=p.x+v.x*probe,z=p.z+v.z*probe;
+            const float gap=std::hypot(hx-x,hz-z);
+            if(gap>radius||gap<inner)continue;
+            float space=personal>0.f?gap-body_spacing(index,unsigned(p.anchor)):100.f;
+            for(unsigned j=0;j<4;++j)if((group.peers&(1u<<j))||
+                (int(j)!=p.anchor&&is_human(j)&&player_state(j)==PS_PLAY&&std::fabs(rider_pos[j].y-p.y)<1.5f)){
+                const auto& q=rider_pos[j];
+                space=std::min(space,std::hypot(x-q.x,z-q.z)-body_spacing(index,j));
+            }
+            const bool cramped=wide&&against_wall(x,p.y,z,1.35f);
+            if(cramped&&!pinned&&eff_nearest>=0.f)continue;
+            if(space<eff_nearest+0.2f*probe&&(!pinned||cramped||space<0.f))continue;
+            float merit=space-0.2f*std::fabs(gap-(brain_on?(wide?4.2f:3.6f):wide?6.8f:5.4f));
+            if(cramped)merit-=pinned?2.5f:1.25f;
+            if(side)merit+=side*(v.x*away.z-v.z*away.x);
+            if(m.last_step&&frames-m.last_step<=5)merit+=0.45f*dot(m.last,v);
+            if(merit<=best||(frames<m.blocked_until&&dot(v,m.blocked)>0.8f)||
+               !corridor(p,here,x,z,cell_of(x,z,p.y),true)||
+               wall_between(x,p.y,z,hx,hy,hz))continue;
+            bool on_pad=false;
+            for(size_t slot:transport_slots){
+                const auto& pad=items[slot];
+                if(std::fabs(pad.y-p.y)<1.5f&&std::hypot(x-pad.x,z-pad.z)<3.5f){on_pad=true;break;}
+            }
+            if(on_pad)continue;
+            best=merit;pick=dir;
+        }
+        if(pick<0){m.spread_since=0;m.spread_retry=frames+(wide&&eff_nearest<0.f?10:24);}
+        return pick;
+    }
+    // Clear a walking player's lane before body contact. A single escort
+    // needs this too, even when there are no other followers to spread out.
+    int yield_to_player(const Player& p,unsigned index,const Trail& route,float fx,float fz,float contact){
+        if(!route.count||frames-route.last_step>8||route.deck||getting_up(index)||getting_up(p.anchor))return -1;
+        const auto& human=rider_pos[p.anchor];
+        const auto prev=route.back(0);
+        float dx=human.x-prev.x,dz=human.z-prev.z;
+        // The newest breadcrumb can be the current position. Use the
+        // previous segment then; the player may be shooting backwards.
+        if(dx*dx+dz*dz<0.04f&&route.count>1){
+            const auto q=route.back(1);
+            if(q.moving)return -1;
+            dx=human.x-q.x;dz=human.z-q.z;
+        }
+        const float travel=std::hypot(dx,dz);
+        if(travel<0.05f||travel>2.f)return -1;
+        if(travel>=0.1f||dx*fx+dz*fz<=0){fx=dx;fz=dz;}
+        const float len=std::hypot(fx,fz);
+        if(!(len>0.01f))return -1;
+        fx/=len;fz/=len;
+        const float ax=p.x-human.x,az=p.z-human.z;
+        const float across=ax*fz-az*fx,clearance=std::max(1.55f,contact+0.35f);
+        const float ahead=ax*fx+az*fz;
+        if(ahead<=0.f||std::fabs(across)>=clearance)return -1;
+        const float yaw=steering_yaw(),sn=std::sin(yaw),cs=std::cos(yaw);
+        int best=-1;float score=-100.f;
+        for(int dir=0;dir<8;++dir){
+            const auto v=heading(dir,sn,cs);
+            const float side=v.x*fz-v.z*fx;
+            // Keep moving out on the same side. On a narrow bridge leave
+            // a little space ahead instead, only if neither side is safe.
+            const bool lateral=std::fabs(side)>=0.8f&&across*side>=-0.15f;
+            const float forward=v.x*fx+v.z*fz;
+            if(!lateral&&(ahead>=clearance+0.55f||forward<0.85f))continue;
+            if(frames<p.motion.blocked_until&&dot(v,p.motion.blocked)>0.8f)continue;
+            const float probe=lateral?(clearance-std::fabs(across))/std::fabs(side)+0.35f:1.f;
+            float merit=lateral?std::fabs(side)+0.04f*((index&1)?side:-side):forward-1.f;
+            if(p.motion.last_step&&frames-p.motion.last_step<=2)merit+=0.18f*dot(v,p.motion.last);
+            if(merit<=score)continue;
+            bool clear=true;
+            auto passes=[&](float x,float z,float radius){
+                const float u=x-p.x,w=z-p.z,t=std::clamp(u*v.x+w*v.z,0.f,probe);
+                return t>0.f&&std::hypot(u-t*v.x,w-t*v.z)<radius;
+            };
+            for(unsigned j=0;j<4;++j)if(j!=index&&player_state(j)==PS_PLAY){
+                const auto& q=rider_pos[j];
+                if(std::fabs(q.y-p.y)>=1.5f)continue;
+                if(passes(q.x,q.z,contact_distance(index,j)+0.2f)){clear=false;break;}
+                // When the leader doubles back, yield toward the wider gap.
+                if(is_comp(j))merit-=0.25f*std::max(0.f,4.f-std::hypot(q.x-p.x-v.x*probe,q.z-p.z-v.z*probe));
+            }
+            if(!clear||merit<=score||!room_to_step(p,v,probe))continue;
+            // The reservation grid may not exist yet on a short escort.
+            for(const auto& item:items)if((item.cls==1||item.cls==11)&&std::fabs(item.y-p.y)<1.5f&&
+                passes(item.x,item.z,item.cls==11?3.5f:1.6f)){clear=false;break;}
+            if(clear){score=merit;best=dir;}
+        }
+        return best;
+    }
+    // Check for a teammate between us and the target, close enough to
+    // obstruct the next step. The obstruction moves with the teammate.
+    bool hero_in_lane(const Player& p,unsigned index,float dx,float dz,float len) const {
+        if(len<1.f)return false;
+        for(unsigned j=0;j<4;++j){
+            if(j==index||player_state(j)!=PS_PLAY||std::fabs(rider_pos[j].y-p.y)>1.5f)continue;
+            const float x=rider_pos[j].x-p.x,z=rider_pos[j].z-p.z;
+            const float along=(x*dx+z*dz)/len;
+            if(along<=0.f||along>=len-0.4f)continue;
+            const float radius=body_spacing(index,j);
+            if(x*x+z*z<(radius+0.9f)*(radius+0.9f)&&std::fabs(x*dz-z*dx)<0.75f*radius*len)return true;
+        }
+        return false;
+    }
+    // The stick has eight directions and no independent aim. When a new
+    // decision calls for an about-face, brake rather than stepping backwards
+    // for one tick. Never coast on a stale input across a wall or ledge.
+    uint32_t commit_step(Player& p,uint32_t buttons) {
+        auto& m=p.motion;
+        const auto move=buttons&(LEFT|RIGHT|UP|DOWN);
+        if(!move){m.turn_since=0;m.run_start=frames;m.vel={};p.stick_x=p.stick_y=0;return buttons;}
+        int dir=0;
+        while(dir<8&&DIR_BUTTONS[dir]!=move)++dir;
+        if(dir==8){m.vel={};p.stick_x=p.stick_y=0;return buttons;}
+        auto desired=heading(dir);
+        bool overrode=false;
+        const bool urgent=p.deck||p.waiting_for||p.target==-8||
+            frames<p.dodge_until||frames<m.escape_until;
+        const unsigned index=unsigned(&p-pl.data());
+        // Opposing diagonals are only 90 degrees apart. Require a sustained
+        // change there too, including during an order (a new tap clears motion).
+        float alignment=dot(desired,m.last);
+        bool pending=false;
+        if(!urgent&&m.last_step&&frames-m.last_step<=5&&alignment<0.25f){
+            if(!m.turn_since||dot(desired,m.turn)<0.55f){
+                m.turn_since=frames;m.turn=desired;
+            }
+            if(frames-m.turn_since<2){
+                // Opposing diagonals share a forward step. Take it during
+                // ordinary squad travel if both shoulders and the floor are
+                // clear. Brake for a true reversal or a blocked corner.
+                if(alignment< -0.25f||buttons!=move||p.focus||p.dir<0||p.target!=-3||
+                   m.tight||!nav.ready||!use_nav||__builtin_popcount(companion_mask)<2)return 0;
+                const int mid=stick_for(desired.x+m.last.x,desired.z+m.last.z);
+                const auto v=heading(mid);
+                if(dot(v,desired)<0.5f||dot(v,m.last)<0.5f||
+                   !order_step_clear(p,v,1.f)||!room_to_step(p,v,1.f)){m.vel={};p.stick_x=p.stick_y=0;return 0;}
+                buttons=DIR_BUTTONS[mid];desired=v;alignment=dot(v,m.last);overrode=true;
+            }
+        }else if(!urgent&&buttons==move&&m.last_step&&frames-m.last_step==elapsed&&
+                 alignment>0.5f&&alignment<0.9f&&(p.focus||frames-m.bearing_since<5)&&!getting_up(index)){
+            // Left diagonal -> straight -> right diagonal bypasses the
+            // reversal check. Confirm any one-sector correction for one tick
+            // during normal walking or aiming so 1-frame diagonal blips never jiggle.
+            if(!m.turn_since||dot(desired,m.turn)<0.9f){
+                m.turn_since=frames;m.turn=desired;
+            }
+            if(frames==m.turn_since){
+                const int keep=stick_for(m.last.x,m.last.z);
+                const auto v=heading(keep);
+                if(dot(v,m.last)>0.93f&&dot(v,desired)>0.5f&&
+                   (frames>=m.blocked_until||dot(v,m.blocked)<=0.8f)&&
+                   order_step_clear(p,v,1.f)&&room_to_step(p,v,1.f)){
+                    buttons=DIR_BUTTONS[keep];desired=v;alignment=dot(v,m.last);pending=true;overrode=true;
+                }
+            }
+        }
+        // A contact with scenery can stop movement even on a walkable
+        // cell. Stop pressing into it and remember that bearing briefly.
+        const bool walking=!urgent&&p.target!=-7&&nav.ready&&use_nav&&
+            r32(G_PLAYERS+PLAYER_STRIDE*index+P_ACTION_CLASS)==0&&!getting_up(index);
+        if(!walking||frames-m.last_step!=elapsed||dot(desired,m.last)<0.5f||
+           (p.x-m.run_x)*desired.x+(p.z-m.run_z)*desired.z>0.4f){
+            m.run_start=frames;m.run_x=p.x;m.run_z=p.z;
+        }
+        if(walking&&frames-m.run_start>=5){
+            m.blocked=desired;m.blocked_until=frames+32;
+            m.flank_retry=frames+20;m.flanking=0;p.replan_in=0;
+        }
+        if(walking&&frames<m.blocked_until&&dot(desired,m.blocked)>0.8f){
+            m.vel={};p.stick_x=p.stick_y=0;
+            return buttons&FIGHT;
+        }
+        if(!m.last_step||frames-m.last_step>3||alignment<0.9f)m.bearing_since=frames;
+        if(!pending)m.turn_since=0;
+        m.last=desired;m.last_step=frames;
+        // Smooth 360-degree continuous analog vector (world-space damped, projected to camera stick).
+        const Heading target=(m.has_want&&!overrode)?m.want_vel:desired;
+        const float vlen=std::hypot(m.vel.x,m.vel.z);
+        const float alpha=(urgent||vlen<0.05f)?1.f:1.f-std::pow(1.f-0.34f,float(std::clamp(elapsed,1u,4u)));
+        m.vel.x+=alpha*(target.x-m.vel.x);
+        m.vel.z+=alpha*(target.z-m.vel.z);
+        const float nlen=std::hypot(m.vel.x,m.vel.z);
+        if(nlen>1.f){m.vel.x/=nlen;m.vel.z/=nlen;}
+        if(nlen>0.1f&&!urgent&&use_nav&&nav.ready){
+            const Cell ch=cell_of(p.x,p.z,p.y);
+            if(!corridor(p,ch,p.x+m.vel.x*0.72f,p.z+m.vel.z*0.72f,ch,false))m.vel=target;
+        }
+        const float cyaw=steering_yaw(),fx=-std::sin(cyaw),fz=-std::cos(cyaw);
+        const float up=m.vel.x*fx+m.vel.z*fz,right=m.vel.x*fz-m.vel.z*fx;
+        p.stick_x=int16_t(std::clamp(std::lround(right*32767.f),-32767l,32767l));
+        p.stick_y=int16_t(std::clamp(std::lround(-up*32767.f),-32767l,32767l));
+        return buttons;
+    }
+    // Commit to a flank briefly. Reproject it if the camera moves and
+    // recheck every step against the current floor and wall map.
+    uint32_t escape_step(Player& p,Cell here,float dx,float dz,unsigned ticks){
+        if(p.returning||p.waiting_for)p.motion.rejoin_until=frames+60;
+        const int dir=steer_walk(p,here,dx,dz,true);
+        ++p.recoveries;
+        p.path.clear();p.dir=-1;p.replan_in=0;p.regroup_since=0;
+        p.edge_frames=p.edge_total=0;
+        if(dir<0)return 0;
+        p.motion.escape=heading(dir);p.motion.escape_until=frames+ticks;
+        return DIR_BUTTONS[dir];
+    }
+    // Following a leader far off with a route, and four seconds without getting
+    // anywhere: caught on scenery the map does not have. Try another way out
+    // (a new direction each time) and plan again from there.
+    void unstick(Player& p,unsigned index){
+        if(p.anchor<0||p.anchor>3){p.stuck_since=0;return;}
+        const auto& h=rider_pos[p.anchor];
+        const float gap=std::hypot(h.x-p.x,h.z-p.z)+2.f*std::fabs(h.y-p.y);
+        // Progress: net movement while the leader walks; closing in once the leader stands
+        // (shuffling to and fro, or round a long loop that never nears, is not).
+        const bool still=frames-trails[p.anchor].last_step>=60;
+        if(!p.stuck_since||gap<p.stuck_gap-2.f||(!still&&std::hypot(p.x-p.stuck_x,p.z-p.stuck_z)>3.f)){
+            p.stuck_x=p.x;p.stuck_z=p.z;p.stuck_gap=gap;p.stuck_since=frames;return;
+        }
+        if(frames-p.stuck_since<120||p.target!=-3||p.deck||p.waiting_for||!p.queue.empty()||
+           !use_nav||!nav.ready||getting_up(index)||gap<8.f||std::hypot(h.x-p.x,h.z-p.z)<8.f)return;
+        p.stuck_since=frames;
+        const Cell here=cell_of(p.x,p.z,p.y);
+        // The step the route keeps asking for is the one that fails.
+        if(p.path_at<p.path.size()&&p.path[p.path_at]!=here)blocked_edges[edge_key(here,p.path[p.path_at])]=frames+300;
+        const float yaw=steering_yaw(),sn=std::sin(yaw),cs=std::cos(yaw);
+        for(unsigned i=0,first=++p.recoveries*3;i<8;++i){
+            const int dir=int((first+i)%8);
+            const auto v=heading(dir,sn,cs);
+            if(!corridor(p,here,p.x+v.x*0.72f,p.z+v.z*0.72f,here,true))continue;
+            if(party_trace&&log)log<<"UNSTICK "<<frames<<' '<<index+1<<' '<<dir<<'\n';
+            p.motion.footsteps_until=frames+300;
+            p.path.clear();p.dir=-1;p.replan_in=0;p.edge_frames=p.edge_total=0;
+            p.queue.push_back({DIR_BUTTONS[dir],15});
+            return;
+        }
+    }
+    // In a narrow notch the edge just marked as blocked can be the only way
+    // out, and the hero would stand there until it expires, push and mark it
+    // again. Forget it and try from another spot.
+    uint32_t leave_notch(Player& p,Cell here){
+        if(!brain_on||!use_nav||!nav.ready||!p.shut_at||frames-p.shut_at>=150)return 0;
+        p.shut_at=0;
+        blocked_edges.clear();blocked_cells.clear();nav_fail.clear();
+        const float yaw=steering_yaw(),sn=std::sin(yaw),cs=std::cos(yaw);
+        for(unsigned i=0,first=++p.recoveries*3;i<8;++i){
+            const int dir=int((first+i)%8);
+            const auto h=heading(dir,sn,cs);
+            if(!corridor(p,here,p.x+h.x*0.72f,p.z+h.z*0.72f,here,true))continue;
+            p.path.clear();p.dir=-1;p.replan_in=0;
+            p.queue.push_back({DIR_BUTTONS[dir],8});
+            return DIR_BUTTONS[dir];
+        }
+        return 0;
+    }
+    int steer_walk(Player& p,Cell here,float dx,float dz,bool escape) {
+        const float d=std::hypot(dx,dz);
+        if(d<0.001f)return -1;
+        const float yaw=steering_yaw(),sn=std::sin(yaw),cs=std::cos(yaw);
+        const float stride=escape?1.2f:std::min(d,0.72f);
+        // Begin separating before contact.
+        // In a staggered formation allow for a rear wing coming alongside.
+        // Elsewhere keep the blind spot behind us so someone approaching a
+        // doorway can't steer the front hero away from it.
+        float avoid_x=0,avoid_z=0,avoid_limit=0.45f;
+        const auto index=unsigned(&p-pl.data());
+        const bool in_formation=!escape&&!p.motion.tight&&!p.deck&&!p.waiting_for&&
+            (p.target==-3||p.target==-4||p.target==-7||p.target==-9)&&p.anchor>=0&&
+            std::hypot(p.x-rider_pos[p.anchor].x,p.z-rider_pos[p.anchor].z)<12.f;
+        const float rear_margin=p.motion.lane_peers?2.5f:1.5f;
+        const float peer_margin=p.motion.lane_peers?2.6f:2.2f;
+        for(unsigned j=0;j<4;++j){
+            if(&p==&pl[j]||player_state(j)!=PS_PLAY)continue;
+            const float x=p.x-rider_pos[j].x,z=p.z-rider_pos[j].z;
+            const float dist2=x*x+z*z;
+            const bool peer=in_formation&&!is_human(j);
+            if(dist2>=36.f||dist2<0.001f||std::fabs(p.y-rider_pos[j].y)>1.5f||
+               x*dx+z*dz>=(peer?rear_margin*d:0.f))continue;
+            const float clearance=std::max(1.5f,contact_distance(index,j)+(peer?peer_margin:1.0f));
+            if(dist2>=clearance*clearance)continue;
+            if(peer){
+                const auto& q=rider_pos[j];
+                if(q.moving||(use_nav&&nav.ready&&wall_between(p.x,p.y,p.z,q.x,q.y,q.z)))continue;
+                avoid_limit=0.72f;
+            }
+            const float distance=std::sqrt(dist2);
+            const float strength=(clearance/distance-1.f)*(peer?1.65f:1.f);
+            avoid_x+=x*strength;avoid_z+=z*strength;
+            // Directly head-on, repulsion alone points straight backwards.
+            // Both heroes pass on the same side relative to their own heading.
+            if(!escape&&int(j)!=p.anchor&&std::fabs(x*dz-z*dx)<0.55f*d){
+                const float pass=std::min(1.f,clearance-distance)/d;
+                avoid_x-=dz*pass;avoid_z+=dx*pass;
+            }
+        }
+        int best=-1;
+        float score=-10.f;
+        for(int dir=0;dir<8;++dir){
+            const auto v=heading(dir,sn,cs);
+            const float vx=v.x,vz=v.z;
+            const float alignment=(vx*dx+vz*dz)/d;
+            if(escape?alignment>0.6f:alignment<0.3f)continue;
+            float merit=escape?-std::fabs(alignment):alignment;
+            if(!escape&&p.motion.last_step&&frames-p.motion.last_step<=4){
+                const float same=dot(v,p.motion.last);
+                // Ride out small changes in the preferred stick sector so heroes walk
+                // steadily without refusing 45-degree turns onto bridges or doorways.
+                merit+=0.23f*same;
+                if(same>0.93f)merit+=frames-p.motion.bearing_since<6?0.34f:0.13f;
+            }
+            if(escape&&((vx*dz-vz*dx>0)==bool(p.recoveries&1)))merit+=0.1f;
+            merit+=std::clamp((vx*avoid_x+vz*avoid_z)*0.4f,-avoid_limit,avoid_limit);
+            if(!escape&&frames<p.motion.blocked_until&&dot(v,p.motion.blocked)>0.8f)continue;
+            if(merit<=score)continue;
+            if(in_formation){
+                for(unsigned j=0;j<4;++j)if(j!=index&&is_comp(j)&&player_state(j)==PS_PLAY){
+                    const auto& q=rider_pos[j];
+                    const float x=q.x-p.x,z=q.z-p.z;
+                    if(std::fabs(q.y-p.y)>1.5f||x*vx+z*vz<=0||x*x+z*z>36.f)continue;
+                    const float separation=std::hypot(x-vx*1.35f,z-vz*1.35f);
+                    merit-=std::max(0.f,4.f-separation)*0.18f;
+                }
+                if(merit<=score)continue;
+            }
+            if(!corridor(p,here,p.x+vx*stride,p.z+vz*stride,here,false))continue;
+            if(in_formation&&use_nav&&nav.ready&&__builtin_popcount(companion_mask)>1&&
+               against_wall(p.x+vx*stride,p.y,p.z+vz*stride,1.f))merit-=0.65f;
+            // Prefer a clear run over a step that just fits. Keep the short
+            // step as an option on tight bends and near the path endpoint.
+            if(!escape&&d>2.5f&&!room_to_step(p,v,1.85f))merit-=0.35f;
+            if(merit<=score)continue;
+            best=dir;score=merit;
+        }
+        // A shove can strand a hero in a corner where every cell-centre
+        // edge is blocked. Probe one short escape from the actual foot
+        // position. Keep the wall sweep and require continuous level ground.
+        if(best<0&&escape&&p.returning&&use_nav&&nav.ready&&!p.deck&&!p.waiting_for){
+            const int preferred=stick_for(dx,dz);
+            for(int offset:{0,1,-1,2,-2,3,-3,4}){
+                const int dir=(preferred+offset+8)%8;
+                const float step=(dir&1)?0.85f:1.2f;
+                const float vx=(DIR_DZ[dir]*sn-DIR_DX[dir]*cs)*step;
+                const float vz=(DIR_DZ[dir]*cs+DIR_DX[dir]*sn)*step;
+                auto supported=[&](float t){
+                    const int col=column(int(std::floor((p.x+t*vx)/cell)),int(std::floor((p.z+t*vz)/cell)));
+                    if(col<0)return false;
+                    for(float y:nav.floors[size_t(col)])if(std::fabs(y-p.y)<0.7f)return true;
+                    return false;
+                };
+                if(supported(0.5f)&&supported(1.f)&&!wall_between(p.x,p.y,p.z,p.x+vx,p.y,p.z+vz))
+                    return dir;
+            }
+        }
+        if(best>=0){
+            if(escape){
+                p.motion.want_vel=heading(best,sn,cs);
+                p.motion.has_want=true;
+            }else{
+                // Blend continuous 360-degree path tangent + social-force spacing + wall repulsion.
+                float rx=dx/d,rz=dz/d;
+                const float alen=std::hypot(avoid_x,avoid_z);
+                if(alen>0.001f){
+                    const float cap=std::min(alen*0.4f,avoid_limit);
+                    rx+=avoid_x/alen*cap;rz+=avoid_z/alen*cap;
+                }
+                if(use_nav&&nav.ready&&!p.deck&&!p.waiting_for){
+                    float wx=0,wz=0;
+                    for(int k=0;k<8;k+=2){
+                        const float ux=float(DIR_DX[k]),uz=float(DIR_DZ[k]);
+                        if(wall_between(p.x,p.y,p.z,p.x+1.25f*ux,p.y,p.z+1.25f*uz,true)){wx-=ux*0.35f;wz-=uz*0.35f;}
+                    }
+                    const float wlen=std::hypot(wx,wz);
+                    if(wlen>0.001f){
+                        const float wcap=std::min(wlen,0.5f);
+                        rx+=wx/wlen*wcap;rz+=wz/wlen*wcap;
+                    }
+                }
+                const float rlen=std::hypot(rx,rz);
+                Heading cont=heading(best,sn,cs);
+                if(rlen>0.05f){
+                    const Heading cand{rx/rlen,rz/rlen};
+                    if((frames>=p.motion.blocked_until||dot(cand,p.motion.blocked)<=0.8f)&&
+                       corridor(p,here,p.x+cand.x*stride,p.z+cand.z*stride,here,false))
+                        cont=cand;
+                }
+                const float speed=(p.path_at+1>=p.path.size()&&!p.focus&&d<1.5f)?std::clamp(d/1.5f,0.35f,1.f):1.f;
+                p.motion.want_vel={cont.x*speed,cont.z*speed};
+                p.motion.has_want=true;
+            }
+        }
+        return best;
+    }
+
+    float steering_yaw() const {return GuestView{ram,ram_bytes}.yaw(steer_player);}
     int stick_for(float dx,float dz) const {
-        uint32_t cam=G_CAMERAS+CAMERA_STRIDE*(r32(G_CUR_CAMERA)%6);
-        // Split-screen runs (runtime/splitscreen.h): each player steers by their own published camera.
-        if(steer_player>=0&&r32(0x8000E000u)==0x314C5053u&&r32(0x8021CC18u)-r32(0x8000E014u)<=2u&&(r32(0x8000E008u)>>steer_player&1u))   // fresh (not a boss fight)
-            cam=0x8000E040u+0x140u*uint32_t(steer_player);
-        const float yaw=rf(cam+0x80);
+        const float yaw=steering_yaw();
         const float fx=-std::sin(yaw),fz=-std::cos(yaw);     // screen "up" on the ground
         const float rx=fz,rz=-fx;                              // screen "right" (the world is left-handed seen from above)
         const float up=dx*fx+dz*fz,right=dx*rx+dz*rz;
@@ -512,8 +2377,17 @@ class Bot final : public gdl::ReplayBot {
         return ((sector%8)+8)%8;
     }
     static bool is_exit(const Item &i){return i.cls==9&&i.sub!=0x32;}
+    // PlayerPostTimer counts only neutral stick polls on a real exit post.
+    int held_exit(unsigned index) const {
+        const uint32_t base=r32(G_ITEMS),held=r32(G_PLAYERS+PLAYER_STRIDE*index+P_ON_ITEM);
+        if(!ptr(base)||!ptr(held)||held<base||(held-base)%ITEM_STRIDE)return -1;
+        const uint32_t slot=(held-base)/ITEM_STRIDE,def=r32(held);
+        if(slot>=r32(G_ITEM_COUNT)||!ptr(def)||r32(def)!=9||r32(def+4)==0x32||!r16(held+0xC4))return -1;
+        return int(slot);
+    }
     static bool solid(const Item &i){return i.cls==2||i.cls==3||i.cls==4||i.cls==10;}
     void choose_target(Player &p) {
+        p.guide.clear();
         // Items lie on walkable ground, so the bot hops from item to item, preferring
         // the ones that lead toward the exit; the exit itself once it is close or
         // nothing else is left ("goal":"explore" visits everything first).
@@ -537,17 +2411,2711 @@ class Bot final : public gdl::ReplayBot {
             if(i.cls==5)score-=6;                // triggers build bridges and open gates
             if(score<best_score){best_score=score;best=&i;}
         }
-        if(exit&&(!best||(!explore&&exit_d<12)))best=exit;
-        if(best){p.target=best->index;p.tx=best->x;p.tz=best->z;}
-        else {p.target=-1;p.tx=p.x+float(int(random()%41)-20);p.tz=p.z+float(int(random()%41)-20);}
+        if(exit&&(goal=="finish"||!best||(!explore&&exit_d<12)))best=exit;
+        // A projected route through a locked gate is useless without a
+        // key. Pick one up on our floor before committing to a long route.
+        if(goal=="finish"&&!doors.empty()&&!boss_level()&&
+           !r32(G_PLAYERS+PLAYER_STRIDE*unsigned(&p-pl.data())+P_KEYS)){
+            float nearest=48.f;
+            for(const auto& i:items){
+                if(i.cls!=1||i.sub!=2||items_visited.count(i.index)||std::fabs(p.y-i.y)>3)continue;
+                const auto av=p.avoid.find(i.index);
+                if(av!=p.avoid.end()&&int(frames)<av->second)continue;
+                const float d=std::hypot(i.x-p.x,i.z-p.z);
+                if(d<nearest&&(!nav.ready||!wall_between(p.x,p.y,p.z,i.x,i.y,i.z,true))){
+                    nearest=d;best=&i;
+                }
+            }
+        }
+        if(best){p.target=best->index;p.tx=best->x;p.tz=best->z;p.goal_y=best->y;}
+        else {p.target=-1;p.tx=p.x+float(int(random()%41)-20);p.tz=p.z+float(int(random()%41)-20);p.goal_y=p.y;}
         p.target_frames=0;p.target_best=1e9f;p.no_progress=0;p.replan_in=0;p.path.clear();
         if(log)log<<seconds()<<" P"<<(&p-pl.data()+1)<<" target "<<p.target<<' '<<(best?best->name:"free")<<" ("<<p.tx<<' '<<p.tz<<") from ("<<p.x<<' '<<p.y<<' '<<p.z<<")\n";
     }
-    uint32_t play(Player &p,unsigned index) {
+    void companion_stats() {
+        for(unsigned i=0;i<4;++i) {
+            if(!is_comp(i)||!drive[i])continue;
+            CStats &c=cstats[i];const Player &p=pl[i];
+            if(p.state==PS_PLAY) {
+                ++c.play;
+                float hd=1e9f;
+                for(unsigned j=0;j<4;++j)if(!is_comp(j)&&player_state(j)==PS_PLAY){
+                    const auto& leader=rider_pos[j];
+                    hd=std::min(hd,std::hypot(leader.x-p.x,leader.z-p.z));
+                }
+                if(hd<1e8f&&hd>8)++c.far;
+                // One sample per guest logic frame, independent of render rate.
+                if(verbose&&log&&hd<1e8f)
+                    log<<"ESCORT "<<frames<<' '<<i+1<<' '<<hd<<' '<<p.x<<' '<<p.y<<' '<<p.z
+                       <<' '<<p.target<<' '<<p.held<<' '<<p.focus<<' '<<p.recoveries<<' '<<p.hp<<'\n';
+                if(c.prev_hp>=0&&p.hp<c.prev_hp-2)c.hp_lost+=c.prev_hp-p.hp;      // hits, not the slow drain
+                if(c.prev_hp>=0&&p.hp>c.prev_hp+50)++c.food;
+                if(p.hp<150)++c.low;
+                if(c.prev_potions>=0&&p.potions>c.prev_potions)c.potions+=uint32_t(p.potions-c.prev_potions);
+                c.prev_potions=p.potions;
+            }
+            if(p.state==PS_CONTINUE&&p.prev_state==PS_CONTINUE&&p.state_frames==1)++c.deaths;
+            c.prev_hp=p.state==PS_PLAY?p.hp:-1;
+            for(unsigned j=0;j<4;++j) {
+                if(is_comp(j))continue;
+                const float h=player_state(j)==PS_PLAY?rf(G_PLAYERS+PLAYER_STRIDE*j+P_HEALTH):-1;
+                if(i==unsigned(__builtin_ctz(companion_mask))&&c.prev_human[j]>=0&&h>=0&&h<c.prev_human[j]-2)c.human_hp_lost+=c.prev_human[j]-h;
+                c.prev_human[j]=h;
+            }
+        }
+        if(log&&frames%900==0)log_companion_stats();
+    }
+    void log_companion_stats() {
+        for(unsigned i=0;i<4;++i)if(is_comp(i)) {
+            const CStats &c=cstats[i];
+            log<<seconds()<<" COMPANION_STATS P"<<i+1<<" play "<<c.play<<" far "<<c.far<<" hp_lost "<<c.hp_lost<<" human_hp_lost "<<c.human_hp_lost
+               <<" deaths "<<c.deaths<<" turbos "<<c.turbos<<" magics "<<c.magics<<" food "<<c.food<<" blocked_shots "<<c.blocked_shots<<" low "<<c.low<<" potions "<<c.potions<<'\n'<<std::flush;
+        }
+    }
+    // ---- companion play (runtime/companions.h) --------------------------------
+    // Returns true with the buttons in `out`, or false with (p.tx, p.tz) set: walk there on the collision map.
+    static bool melee_class(int c){return (c&2)==0;}   // Warrior, Valkyrie, Dwarf, Knight
+    static bool food(const Item &i){return i.cls==1&&i.sub==3;}
+    // Item scans are spaced 15 ticks apart. A pickup or generator can
+    // disappear and its slot be recycled between the scan and a decision.
+    bool current_item(const Item& i) const {
+        const auto it=i.record;
+        return unsigned(i.index)<r32(G_ITEM_COUNT)&&it==r32(G_ITEMS)+ITEM_STRIDE*i.index&&
+               !(r16(it+0xAC)&0x100)&&!(r16(it+0xB5)&0xff)&&
+               r32(it)==i.definition&&r32(it+4)==i.node&&
+               int(r32(i.definition))==i.cls&&int(r32(i.definition+4))==i.sub;
+    }
+    bool kept_for_humans(const Item &i,const Player &p) const {
+        return i.cls==1&&(i.index!=p.pickup||(i.sub!=3&&i.sub!=4));
+    }
+    // Give every nearby human a chance to take a drop. Count only continuous
+    // opportunities, so time spent fighting or elsewhere on the map doesn't count.
+    bool passed_over(const Item &i,const Player &p,float d) {
+        const size_t slot=size_t(i.index);
+        if(slot>=loot_offers.size())loot_offers.resize(slot+1);
+        auto &offer=loot_offers[slot];
+        if(samples-offer.seen>1||offer.record!=i.record||offer.definition!=i.definition||
+           offer.node!=i.node||offer.sub!=i.sub){
+            offer={i.record,i.definition,i.node,frames,frames,i.sub};
+        }
+        offer.seen=samples;
+        unsigned nearby=0;
+        bool claimed=false;
+        for(unsigned j=0;j<4;++j)if(is_human(j)&&player_state(j)==PS_PLAY){
+            const auto& q=rider_pos[j];
+            if(std::fabs(q.y-i.y)>=3.f)continue;
+            const float gap=std::hypot(q.x-i.x,q.z-i.z);
+            const float hp=rf(G_PLAYERS+PLAYER_STRIDE*j+P_HEALTH);
+            if(food(i)&&hp<=p.hp&&gap<d+2.f)claimed=true;
+            if(gap>4.f)continue;
+            nearby|=1u<<j;
+            // Renew the offer as a player moves toward the pickup. Accumulate
+            // small steps while ignoring tiny position jitter.
+            if(gap+0.05f<offer.distance[j]){
+                offer.approached=offer.since=frames;
+                offer.distance[j]=gap;
+            }else if(gap>offer.distance[j])offer.distance[j]=gap;
+            if(gap<1.75f||hp<tactics.retreat_health)claimed=true;
+        }
+        if(nearby!=offer.nearby||claimed)offer.since=frames;
+        offer.nearby=nearby;
+        // An emergency meal can skip the 1.5 s wait unless someone is
+        // actively reaching for it. Keep that claim between their steps.
+        const bool urgent=food(i)&&p.hp<tactics.retreat_health;
+        if(urgent&&offer.approached&&frames-offer.approached<6)return false;
+        return nearby&&!claimed&&(urgent||frames-offer.since>=45);
+    }
+    // Is a food item between the companion and its target (a shot would destroy it)?
+    bool food_in_line(const Player &p,float tx,float tz) const {
+        const float dx=tx-p.x,dz=tz-p.z,l2=dx*dx+dz*dz;
+        if(l2<0.01f)return false;
+        for(size_t slot:food_slots){
+            const auto& i=items[slot];
+            if(std::fabs(i.y-p.y)>3)continue;
+            const float t=((i.x-p.x)*dx+(i.z-p.z)*dz)/l2;
+            if(t<=0||t>=1)continue;
+            if(std::hypot(p.x+dx*t-i.x,p.z+dz*t-i.z)<0.9f&&current_item(i))return true;
+        }
+        return false;
+    }
+    bool active_trap(const Item& i) const {
+        if(!current_item(i))return false;
+        const uint16_t flags=uint16_t(r16(i.record+0xAC));
+        const uint8_t st=uint8_t(r16(i.record+0xB0)&0xFF);
+        return (flags&1u)!=0&&(st==2u||st==4u);
+    }
+    bool explosive_near_player(const Item& i,float radius=5.5f) const {
+        for(unsigned j=0;j<4;++j)if(player_state(j)==PS_PLAY){
+            const auto& q=rider_pos[j];
+            if(std::fabs(q.y-i.y)<=3.f&&std::hypot(q.x-i.x,q.z-i.z)<radius)return true;
+        }
+        return false;
+    }
+    bool prop_in_line(const Player& p,float tx,float tz,int target_gen=-1,bool melee_close=false) const {
+        const float dx=tx-p.x,dz=tz-p.z,l2=dx*dx+dz*dz;
+        if(l2<0.01f)return false;
+        for(size_t slot:prop_slots){
+            const auto& i=items[slot];
+            if(i.index==target_gen||std::fabs(i.y-p.y)>3.f||!current_item(i))continue;
+            if(i.cls==7&&((r16(i.record+0xAC)&1)||(r16(i.record+0xB0)&0xff)))continue; // door opened
+            if(i.cls==3&&r16(i.record+0xB8)<=0)continue; // generator destroyed
+            const bool is_exp=(i.cls==10||i.cls==2)&&(i.sub==0x2C||i.sub==0x2D);
+            if(melee_close&&i.cls!=7&&!is_exp)continue;
+            const float t=((i.x-p.x)*dx+(i.z-p.z)*dz)/l2;
+            if(t<=0.05f||t>=0.95f)continue;
+            const float rad=(i.r>0.1f?i.r:0.7f)+0.25f;
+            const float px=p.x+dx*t-i.x,pz=p.z+dz*t-i.z;
+            if(px*px+pz*pz>=rad*rad)continue;
+            if(is_exp&&!explosive_near_player(i,5.5f))continue;
+            return true;
+        }
+        return false;
+    }
+    bool shot_obstructed(const Player& p,float tx,float tz,int target_gen=-1,bool melee_close=false) const {
+        return food_in_line(p,tx,tz)||prop_in_line(p,tx,tz,target_gen,melee_close);
+    }
+    // CreatureInCone excludes kind 0x1B without the player's special grab.
+    // Critter roots are for the scripted leader. Companions use boss_aim.
+    bool can_target(const Player& p,const Enemy& e) const {
+        if(e.critter)return false;
+        if(e.generator>=0||r32(e.id)!=0x1B)return true;
+        return (r32(G_PLAYERS+PLAYER_STRIDE*unsigned(&p-pl.data())+0xF8)&0x80000u)!=0;
+    }
+    // Focus IDs are guest creature addresses or one-based generator slots.
+    float target_life(uint32_t id,uint32_t zone) const {
+        if(zone&&zone!=id)return rf(zone+0x44)-rf(zone+0x48);
+        if(!ptr(id))return float(r16(r32(G_ITEMS)+(id-1)*ITEM_STRIDE+0xB8));
+        if(!zone&&r32(id)==0x1B&&r32(id+0x9C)==8)return float(r16(id+0x2B0));
+        return rf(id+(id>=0x80236990u?0x23C:0x1E4));
+    }
+    bool resting_target(const Player& p,const Enemy& e,uint32_t zone=0) const {
+        const auto it=p.volleys.find(zone?zone:e.id);
+        if(it==p.volleys.end())return false;
+        const auto& v=it->second;
+        // Either end of the line can clear a corner. Boss animation alone
+        // should not restart a failed volley at the same weak point.
+        return frames<v.retry&&std::hypot(p.x-v.x,p.z-v.z)<2.f&&
+            (zone||e.generator>=0||std::hypot(e.x-v.enemy_x,e.z-v.enemy_z)<2.f)&&
+            target_life(e.id,zone)==v.life;
+    }
+    void record_attack(Player& p,unsigned index){
+        auto& v=p.volleys[p.shot_zone?p.shot_zone:p.focus];
+        const float life=target_life(p.focus,p.shot_zone);
+        if(v.life!=life||frames-v.last>30||v.retry){
+            // If nothing changed, try a short burst instead of repeating
+            // a full attack sequence against the same obstruction.
+            const bool probe=v.retry&&frames>=v.retry&&life==v.life&&std::hypot(p.x-v.x,p.z-v.z)<2.f;
+            v={life,p.x,p.z};
+            v.probing=probe;
+        }
+        // PA_ATTACK_TIME changes on the guest's attack event. Only credit
+        // consecutive ticks on this target, never a previous target's shot.
+        const auto self=G_PLAYERS+PLAYER_STRIDE*index;
+        const auto stamp=r32(self+0x888);
+        if(v.tracking&&samples==v.tracking+1&&stamp&&stamp!=v.attack_time)++v.events;
+        v.attack_time=stamp;v.tracking=samples;
+        if(!p.shot_zone&&!melee_class(int(r32(self+8)&7))){
+            // Allow two releases to land. Fall back to input time if the
+            // animation never fires. A hit resets this wait immediately.
+            if(!v.pause_until&&(v.events>=2||(!v.events&&v.attacks>=20)))v.pause_until=frames+6;
+            if(frames<v.pause_until&&!rally.directed&&!(p.held&(TURBO|MAGIC))){
+                p.held&=~FIGHT;
+                return;
+            }
+        }
+        v.last=frames;
+        const unsigned budget=p.shot_zone?(v.probing?30u:120u):(v.probing?12u:45u);
+        const bool complete=!p.shot_zone&&v.events>=(v.probing?1u:4u);
+        if(!complete)v.attacks+=elapsed;
+        if(complete||v.attacks>=budget){
+            // The last guest event has already happened. Release now
+            // rather than buffering another attack during recovery.
+            if(complete)p.held&=~(FIGHT|TURBO|MAGIC);
+            v.x=p.x;v.z=p.z;
+            if(!p.shot_zone&&ptr(p.focus)){
+                v.enemy_x=rf(p.focus+0x2C);v.enemy_z=rf(p.focus+0x34);
+            }
+            v.retry=frames+150;
+            p.turbo_until=-1;
+        }
+    }
+    // ItemAimAssist excludes hidden and indestructible items. Destroyed
+    // generators may keep their scene node long after their life reaches zero.
+    bool hittable_item(const Item& item) const {
+        const auto it=item.record;
+        const bool indestructible=r16(it+0xB6)<0; // signed armour byte at +0xB7
+        return current_item(item)&&!indestructible&&
+            (item.cls!=3||r16(it+0xB8)>0);
+    }
+    // One swing through a blocker, then leave enough time to walk again.
+    // A route waypoint may be very close even when the leader is far away.
+    bool clear_follow_lane(Player& p,unsigned index,float gap){
+        if(p.deck||p.waiting_for||frames<p.motion.strike_ready||
+           r32(G_PLAYERS+PLAYER_STRIDE*index+P_ACTION_CLASS)!=0)return false;
+        const bool stalled=p.edge_frames>=stall_limit(gap)-2;
+        // Commit to the new direction before attacking. Starting another
+        // swing on the turn can chain the attack we are trying to leave.
+        const auto v=heading(p.dir);
+        if(!stalled&&(gap<far_gap||!(p.held&(UP|DOWN|LEFT|RIGHT))||dot(v,p.motion.last)<0.55f))return false;
+        auto in_lane=[&](float x,float y,float z,float radius){
+            const float dx=x-p.x,dz=z-p.z,along=dx*v.x+dz*v.z;
+            return std::fabs(y-p.y)<2.f&&along>0&&along<=tactics.melee_reach+radius&&
+                std::fabs(dx*v.z-dz*v.x)<radius+0.8f&&
+                (!use_nav||!nav.ready||!wall_between(p.x,p.y,p.z,x,y,z));
+        };
+        bool blocked=false;
+        for(const auto& e:enemies){
+            if(e.generator>=0&&!stalled)break;
+            if(can_target(p,e)&&!resting_target(p,e)&&in_lane(e.x,e.y,e.z,e.r)){blocked=true;break;}
+        }
+        if(stalled&&!blocked)for(const auto& item:items){
+            const bool barrel=item.cls==2&&item.sub>=0x2B&&item.sub<=0x2D;
+            const bool breakable=item.cls==10&&item.sub!=0x29;
+            if((barrel||breakable)&&hittable_item(item)&&in_lane(item.x,item.y,item.z,1.f)){blocked=true;break;}
+        }
+        if(!blocked||food_in_line(p,p.x+6.f*v.x,p.z+6.f*v.z))return false;
+        p.motion.strike_ready=frames+18;
+        return true;
+    }
+    // Critter hit zones move with the animation. Attack a live surface,
+    // including airborne bosses whose root is well outside ordinary mob range.
+    const Enemy* boss_target(const Player& p) const {
+        const Enemy* best=nullptr;
+        float distance=48.f;
+        for(const auto& e:boss_zones){
+            const float d=std::hypot(e.x-p.x,e.z-p.z)-e.r+0.35f*std::fabs(e.y-p.y);
+            if(d>=distance||food_in_line(p,e.x,e.z))continue;
+            if(use_nav&&nav.ready&&wall_between(p.x,p.y,p.z,e.x,e.y,e.z))continue;
+            best=&e;distance=d;
+        }
+        return best;
+    }
+    // Use the guest's live aim surfaces (CritterAimScore). Prefer shots
+    // requiring less turning, and hold a moving point through small changes
+    // in animation. Range and occlusion always override that preference.
+    const AimPoint* companion_boss(const Player& p,float approach=0) const {
+        const AimPoint* best=nullptr;
+        float best_score=1e9f;
+        const float facing=std::hypot(p.face_x,p.face_z);
+        for(const auto& e:boss_aim){
+            if(resting_target(p,e,e.key))continue;
+            const float x=e.x-p.x,z=e.z-p.z,flat=std::hypot(x,z);
+            const float dist=std::hypot(flat,e.y-p.y);
+            if(!(dist<48.f+e.r+approach)||(e.reach>0&&dist>e.reach+approach))continue;
+            const float cos=flat*facing>0.01f?(x*p.face_x+z*p.face_z)/(flat*facing):0.f;
+            float score=(std::max(0.f,dist-e.r)+2.f*(1.f-cos))/e.weight;
+            if(p.boss_focus==e.key&&frames<p.boss_until)score*=0.78f;
+            if(score>=best_score||food_in_line(p,e.x,e.z))continue;
+            if(use_nav&&nav.ready&&wall_between(p.x,p.y,p.z,e.x,e.y,e.z))continue;
+            best=&e;best_score=score;
+        }
+        return best;
+    }
+    struct BossFormation {
+        float dodge_range;
+        unsigned sweep_steps;
+    };
+    // A breath sweep can hit multiple heroes. Use the same animation
+    // frame (+0x74) and first event (+0x58) as CritterMoveEffects.
+    bool dodge_boss(Player& p,unsigned index,const AimPoint& boss,float hx,float hz,
+                    const BossFormation& formation,uint32_t& out){
+        const auto c=boss.id;
+        const int move=r16(c+0x100);
+        const auto type=r32(c),table=r32(type+0x100);
+        if(!nav.ready||!use_nav||!ptr(table)||move<0||move>=r16(type+0xEC))return false;
+        const auto action=table+0x80u*unsigned(move);
+        const int victim=r16(c+0x10C);
+        const auto kind=r32(action);
+        const bool sweep=kind==0x83;
+        const bool starting=frames>=p.dodge_until||p.dodging!=c;
+        const float dx=boss.x-p.x,dz=boss.z-p.z,len=std::hypot(dx,dz);
+        if(len<0.5f)return false;
+        if(starting){
+            const int hit=r16(action+0x58);
+            const float frame=rf(c+0x74);
+            if(frames<p.dodge_ready||victim<0||victim>=4||hit<0||kind<0x80||kind>0x87||
+               (r16(c+0x1A0)&1)||!std::isfinite(frame)||hit-frame>(sweep?16.f:10.f))return false;
+            // CritterMoveEvents uses an inclusive first hit window for these moves.
+            if((kind==0x80||kind==0x81||sweep||kind==0x85)&&frame>=hit&&
+               frame>=r16(action+0x60)+1.f)return false;
+            if(victim!=int(index)){
+                const auto& q=rider_pos[victim];
+                if(!sweep||player_state(victim)!=PS_PLAY||std::fabs(q.y-p.y)>2.f||
+                   (boss.x-q.x)*dx+(boss.z-q.z)*dz<=0.f||
+                   std::fabs((q.x-p.x)*dz-(q.z-p.z)*dx)>len*4.f)return false;
+            }
+        }
+        // Choose a lateral step once. Reproject the world direction as the
+        // camera moves, braking if terrain or another hero closes the lane.
+        const int side=stick_for(-dz,dx);
+        int best=-1;
+        float score=-1e9f;
+        for(int offset:{0,4,-1,1,3,5}){
+            if(!starting&&offset)break;
+            const int dir=starting?(side+offset+8)%8:stick_for(p.dodge_step.x,p.dodge_step.z);
+            const auto v=heading(dir);
+            const float x=p.x+1.4f*v.x,z=p.z+1.4f*v.z;
+            const float gap=std::hypot(x-hx,z-hz);
+            if(gap>formation.dodge_range||gap<1.6f||!room_to_step(p,v,1.4f))continue;
+            float room=2.f;
+            for(unsigned j=0;j<4;++j)if(j!=index&&player_state(j)==PS_PLAY){
+                const auto& q=rider_pos[j];
+                if(std::fabs(q.y-p.y)>1.5f)continue;
+                const float d=std::hypot(x-q.x,z-q.z),old=std::hypot(p.x-q.x,p.z-q.z);
+                if(d<old)room=std::min(room,d-contact_distance(index,j));
+            }
+            if(room<0.f)continue;
+            const float merit=3.f*std::fabs(dx*v.z-dz*v.x)/len+0.4f*room+0.2f*gap;
+            if(merit>score){best=dir;score=merit;}
+        }
+        if(best<0){p.dodge_until=0;return false;}
+        if(starting){
+            p.dodging=c;p.dodge_step=heading(best);
+            p.dodge_until=frames+(sweep?formation.sweep_steps:6);p.dodge_ready=frames+45;
+            if(verbose&&log)log<<"EVADE "<<frames<<' '<<index+1<<' '<<move<<'\n';
+        }
+        p.focus=c;p.path.clear();p.replan_in=0;
+        out=DIR_BUTTONS[best];return true;
+    }
+    // Test the travel line and both shoulders. The short steering probes
+    // by themselves miss the sides of pillars and the end of a stride.
+    // Decision layer on: a step that would close on a human to less than an
+    // arm's length turns aside to the nearest direction that keeps clear, or
+    // the hero stands. Moving off, or passing at a safe distance, is fine.
+    uint32_t keep_off_humans(Player& p,unsigned index,uint32_t buttons){
+        const auto move=buttons&(LEFT|RIGHT|UP|DOWN);
+        if(!move||rally.left||p.deck||p.waiting_for||getting_up(index))return buttons;   // orders keep their own distance
+        int dir=0;
+        while(dir<8&&DIR_BUTTONS[dir]!=move)++dir;
+        if(dir==8)return buttons;
+        const float yaw=steering_yaw(),sn=std::sin(yaw),cs=std::cos(yaw);
+        constexpr float room=1.95f,look=1.2f;
+        auto closest=[&](int d){
+            auto v=heading(d,sn,cs);const float len=std::hypot(v.x,v.z);v.x/=len;v.z/=len;
+            float least=1e9f;
+            for(unsigned j=0;j<4;++j){
+                if(!is_human(j)||player_state(j)!=PS_PLAY)continue;
+                const auto& q=rider_pos[j];
+                const float x=q.x-p.x,z=q.z-p.z,now=std::hypot(x,z);
+                if(std::fabs(q.y-p.y)>1.5f||now>room+look)continue;
+                const float t=std::clamp(x*v.x+z*v.z,0.f,look),after=std::hypot(x-t*v.x,z-t*v.z);
+                if(after<now-0.01f)least=std::min(least,after);
+            }
+            return least;
+        };
+        // Just called home (LT): no step that takes it away from the leader's side.
+        if(frames<minds[index].home_until&&p.anchor>=0&&p.anchor<4){
+            const auto& h=rider_pos[p.anchor];
+            auto v=heading(dir,sn,cs);
+            const float gap=std::hypot(p.x-h.x,p.z-h.z),next=std::hypot(p.x+0.3f*v.x-h.x,p.z+0.3f*v.z-h.z);
+            if(next>5.8f&&next>gap)return buttons&~move;
+        }
+        // Never onto a transporter pad by chance: only to follow a human through it.
+        auto onto_pad=[&](int d){
+            if(p.target==-8)return false;
+            // Far from the leader a pad can be the only way back (a room whose exit is one).
+            if(p.anchor>=0&&p.anchor<4&&std::hypot(rider_pos[p.anchor].x-p.x,rider_pos[p.anchor].z-p.z)>12.f)return false;
+            auto v=heading(d,sn,cs);const float len=std::hypot(v.x,v.z);
+            const float x=p.x+0.8f*v.x/len,z=p.z+0.8f*v.z/len;
+            for(size_t slot:transport_slots){
+                const auto& pad=items[slot];
+                if(std::fabs(pad.y-p.y)>=1.5f)continue;
+                const float then=std::hypot(x-pad.x,z-pad.z);
+                // A pad carries a hero off from about 3 units out (castle-a1).
+                if(then<3.5f&&then<std::hypot(p.x-pad.x,p.z-pad.z))return true;
+            }
+            return false;
+        };
+        if(closest(dir)>=room&&!onto_pad(dir))return buttons;
+        for(int turn:{1,-1,2,-2,3,-3}){
+            const int d=(dir+turn+8)%8;
+            auto v=heading(d,sn,cs);const float len=std::hypot(v.x,v.z);v.x/=len;v.z/=len;
+            if(closest(d)>=room&&!onto_pad(d)&&room_to_step(p,v,0.8f))return (buttons&~move)|DIR_BUTTONS[d];
+        }
+        return buttons&~move;
+    }
+    bool room_to_step(const Player& p,Heading v,float distance){
+        const float x=p.x+distance*v.x,z=p.z+distance*v.z;
+        if(!corridor(p,cell_of(p.x,p.z,p.y),x,z,cell_of(x,z,p.y),true))return false;
+        for(float side:{-0.95f,0.95f}){
+            const float ox=v.z*side,oz=-v.x*side;
+            if(wall_between(p.x+ox,p.y,p.z+oz,x+ox,p.y,z+oz,true))return false;
+        }
+        return true;
+    }
+    // Pick open ground relative to the heroes already there. No moving
+    // destination attached to the leader, so a good position stays good.
+    int take_space(Player& p,unsigned index,const Neighbours& group,float hx,float hz,float radius,
+                   const AimPoint* target=nullptr){
+        auto& m=p.motion;
+        const float gap=std::hypot(p.x-hx,p.z-hz);
+        float nearest=gap;
+        for(unsigned j=0;j<4;++j)if(group.peers&(1u<<j)){
+            const auto& q=rider_pos[j];
+            nearest=std::min(nearest,std::hypot(p.x-q.x,p.z-q.z));
+        }
+        if(nearest>=(m.flanking?8.5f:6.5f)){
+            if(m.flanking)m.flank_retry=frames+50+index*5;
+            m.flanking=0;return -1;
+        }
+        if(frames<m.flank_retry&&(nearest>4.7f||boss_aim.empty()))return -1;
+        if(!m.flanking)m.flanking=frames;
+        int best=-1;
+        float score=-100.f;
+        const bool timed_out=frames-m.flanking>=22;
+        const float probe=std::clamp(8.8f-nearest,1.55f,3.5f);
+        // Break ties differently for heroes starting on the same spot.
+        for(unsigned k=0;!timed_out&&k<8;++k){
+            const int dir=(k+index*3)%8;
+            const auto v=heading(dir);
+            const float x=p.x+probe*v.x,z=p.z+probe*v.z;
+            const float to_leader=std::hypot(x-hx,z-hz);
+            if(to_leader>radius)continue;
+            if(target&&target->reach>0.f&&std::hypot(std::hypot(x-target->x,z-target->z),p.y-target->y)>target->reach)continue;
+            float space=10.f,pressure=0;
+            bool clear=true,packed=false;
+            for(unsigned j=0;j<4;++j)if(j!=index&&player_state(j)==PS_PLAY){
+                const auto& q=rider_pos[j];
+                if(std::fabs(q.y-p.y)>1.8f)continue;
+                const float dx=q.x-p.x,dz=q.z-p.z;
+                const float along=std::clamp(dx*v.x+dz*v.z,0.f,probe);
+                if(along>0&&std::hypot(dx-along*v.x,dz-along*v.z)<4.1f){
+                    // On a stacked boss spawn, the two middle heroes can
+                    // have someone just ahead in all eight directions.
+                    // Allow a near-perpendicular exit from existing contact.
+                    const float d=std::hypot(dx,dz);
+                    if(boss_aim.empty()||d>=contact_distance(index,j)||along>0.35f*d){clear=false;break;}
+                    packed=true;
+                }
+                const float d=std::hypot(q.x-x,q.z-z);
+                pressure+=std::max(0.f,9.f-d);
+                space=std::min(space,d);
+            }
+            if(!clear||space<nearest+0.12f)continue;
+            float merit=space-0.3f*pressure-0.08f*std::fabs(to_leader-8.f);
+            // Two trapped neighbours should peel off on opposite sides.
+            if(packed&&gap>0.1f)merit+=((p.x-hx)*v.z-(p.z-hz)*v.x)*(index&1?0.5f:-0.5f)/gap;
+            if(m.last_step&&frames-m.last_step<=3)merit+=1.75f*dot(v,m.last);
+            if((frames<m.blocked_until&&dot(v,m.blocked)>0.7f)||merit<=score||!room_to_step(p,v,probe))continue;
+            best=dir;score=merit;
+        }
+        if(best<0){
+            // After a full move, give the hero time to shoot. A teammate
+            // entering the inner radius can still force an earlier step.
+            m.flank_retry=frames+(timed_out&&!boss_aim.empty()?70:32);
+            m.flanking=0;
+        }
+        return best;
+    }
+    bool player_under_attack(float hx,float hy,float hz) const {
+        for(const auto& e:enemies){
+            if(e.generator>=0)break;
+            if(!e.critter&&std::fabs(hy-e.y)<2.f&&std::hypot(e.x-hx,e.z-hz)<3.f+e.r)return true;
+        }
+        return false;
+    }
+    bool combo_partner_ahead(const Player& p) const {
+        // PlayerPartnerAhead (enemy_player.c) changes Fight+Turbo into a
+        // partner grab up to five units ahead, including other bots. Allow
+        // for a step between the pad poll and the guest's cone test. While
+        // turning, the facing vector can still describe the previous step.
+        const float len=std::hypot(p.face_x,p.face_z);
+        for(unsigned j=0;j<4;++j)if(&p!=&pl[j]&&player_state(j)==PS_PLAY){
+            const auto& q=rider_pos[j];
+            if(std::fabs(q.y-p.y)>3.5f)continue;
+            const float x=q.x-p.x,z=q.z-p.z,d=std::hypot(x,z);
+            if(d<=5.5f&&(len<0.1f||(p.motion.last_step&&frames-p.motion.last_step<=2)||
+               x*p.face_x+z*p.face_z>=0.56f*d*len))return true;
+        }
+        return false;
+    }
+    uint32_t engage_boss(Player& p,const Enemy& e){
+        p.focus=e.id;p.path.clear();p.dir=-1;p.edge_frames=p.edge_total=0;
+        const float x=e.x-p.x,z=e.z-p.z,d=std::hypot(x,z);
+        const float facing=x*p.face_x+z*p.face_z;
+        // Neutral fire holds formation. Re-aim as the target moves.
+        const unsigned index=unsigned(&p-pl.data());
+        const bool companion=is_comp(index);
+        uint32_t b=(companion||frames%30)?FIGHT:0;
+        const float len=std::hypot(p.face_x,p.face_z);
+        const bool aimed=d<=0.25f||((len>0.01f||!companion)&&facing>=0.975f*d*len);
+        // Let a good aim settle through a few ticks of animation. Reacquire
+        // immediately on a large bearing change; only a clean aim earns Turbo.
+        // An eight-way stick can be up to 22.5 degrees off even at its
+        // closest heading. Don't keep walking forward trying to turn finer.
+        const bool aligned=companion&&len>0.01f&&facing>=0.92387f*d*len;
+        if(aligned)p.motion.aim_until=frames+6;
+        const bool settling=companion&&len>0.01f&&facing>0.87f*d*len&&
+            frames<p.motion.aim_until;
+        if(!aimed&&!settling){
+            if(companion)b=0;
+            const int dir=stick_for(x,z);
+            const auto step=heading(dir);
+            if(!companion||!nav.ready||!use_nav||room_to_step(p,step,1.5f))
+                b|=DIR_BUTTONS[dir];
+        }
+        if(!companion&&d>15.f){
+            // The headless leader closes to effective range between volleys.
+            b|=DIR_BUTTONS[stick_for(x,z)];
+            if(frames%45<20)b&=~FIGHT;
+        }
+        if(aimed&&d<20.f&&(companion?p.rage>=60:(p.rage>=100&&frames%45<12))&&!combo_partner_ahead(p)){
+            if(p.turbo_until<int(frames)){
+                if(companion&&!can_team_turbo(index))return b;
+                p.turbo_until=int(frames+(companion?11:11-frames%45));
+                ++cstats[unsigned(&p-pl.data())].turbos;
+            }
+            b|=FIGHT|TURBO;
+        }
+        return b;
+    }
+    // On steep stairs the grid can pick a floor under the treads. Use
+    // consecutive footsteps as evidence of support, even after the leader
+    // stops. Only join from the same height and keep the lookahead short.
+    bool follow_slope(Player& p,const Trail& route,uint32_t& out) {
+        if(!use_nav||!nav.ready||p.deck||route.deck||p.waiting_for||
+           frames<p.lane_retry||route.count<4)return false;
+        unsigned at=0;
+        const bool retry=frames<p.motion.detour_until;
+        float best=retry?6.f:3.5f;
+        for(unsigned i=0;i<route.count;++i){
+            const auto a=route.back(i);
+            if(a.moving)break;
+            const float dy=std::fabs(a.y-p.y);
+            const float score=std::hypot(a.x-p.x,a.z-p.z)+dy;
+            if(dy>1.25f||score>=best||wall_between(p.x,p.y,p.z,a.x,a.y,a.z,true))continue;
+            best=score;at=i;
+        }
+        if(at<2)return false;
+        const auto start=route.back(at);
+        auto goal=start;
+        for(unsigned i=at;i>0&&at-i<5;--i){
+            const auto q=route.back(i-1);
+            // On a steep riser the guest can resolve the last part of a
+            // climb almost vertically. After a failed step, allow that
+            // recorded rise and aim for the tread beyond it.
+            const float span=std::hypot(q.x-goal.x,q.z-goal.z);
+            const bool riser=frames<p.motion.rejoin_until&&span<0.8f&&q.y>goal.y;
+            if(std::fabs(q.y-goal.y)>(riser?1.9f:1.3f)||span>1.6f||
+               p.kept_columns.count(column_key(int(std::floor(q.x/cell)),int(std::floor(q.z/cell))))||
+               (!(retry&&best<1.25f)&&wall_between(goal.x,goal.y,goal.z,q.x,q.y,q.z,true)))break;
+            goal=q;
+            if(std::hypot(q.x-start.x,q.z-start.z)>=2.2f)break;
+        }
+        if(std::fabs(goal.y-start.y)<0.7f)return false;
+        if(best>2.f)goal=start;
+        return walk_trail(p,goal,out);
+    }
+    // How many of the leader's footsteps are newer than the one nearest to this
+    // hero: those lead on towards the leader, older ones back along an earlier
+    // pass. None when the footsteps from there loop far round (more than 2.5
+    // times the straight distance): the floor graph knows the short way.
+    static float trail_arc(const Trail& t,unsigned to){
+        float arc=0;
+        for(unsigned i=0;i<to&&i+1<t.count;++i){
+            const auto a=t.back(i),b=t.back(i+1);
+            arc+=std::hypot(a.x-b.x,a.z-b.z);
+        }
+        return arc;
+    }
+    unsigned trail_onward(const Player& p,const Trail& t,float gap) const {
+        float best=1e9f;
+        for(unsigned i=0;i<t.count;++i){
+            const auto q=t.back(i);
+            if(std::fabs(q.y-p.y)<=3.f)best=std::min(best,std::hypot(q.x-p.x,q.z-p.z));
+        }
+        if(best>=1e9f)return t.count;
+        // Where the leader passed twice, the newer pass.
+        unsigned at=0;
+        while(at<t.count){
+            const auto q=t.back(at);
+            if(std::fabs(q.y-p.y)<=3.f&&std::hypot(q.x-p.x,q.z-p.z)<=best+1.5f)break;
+            ++at;
+        }
+        // A loop far round a near leader: the floor graph has the short way.
+        // Far behind, the footsteps are the one sure way (lifts, jumps).
+        return gap<12.f&&trail_arc(t,at)>2.5f*gap+6.f?0:at;
+    }
+    // Replay only a short run of footsteps still supported by the current map.
+    // A door or platform may have moved since the leader crossed.
+    bool rejoin_trail(Player& p,const Trail& route,uint32_t& out){
+        if(!use_nav||!nav.ready||p.deck||p.waiting_for||route.deck||
+           route.count<4||frames<p.lane_retry||frames<p.motion.detour_until)return false;
+        if(brain_on&&!trail_onward(p,route,std::hypot(route.back(0).x-p.x,route.back(0).z-p.z)))return false;
+        float best=2.6f;
+        unsigned at=0;
+        for(unsigned i=0;i<route.count;++i){
+            const auto q=route.back(i);
+            if(q.moving)break;
+            const float dy=std::fabs(q.y-p.y);
+            const float cost=std::hypot(q.x-p.x,q.z-p.z)+dy;
+            if(dy>1.f||cost>=best||wall_between(p.x,p.y,p.z,q.x,q.y,q.z,true))continue;
+            best=cost;at=i;
+        }
+        if(at<2)return false;
+        auto goal=route.back(at);
+        for(unsigned i=at;i>0&&at-i<4;--i){
+            const auto q=route.back(i-1);
+            if(std::hypot(q.x-goal.x,q.z-goal.z)>1.65f||std::fabs(q.y-goal.y)>1.3f||
+               std::fabs(q.y-p.y)>1.3f)break;
+            const float x=q.x-p.x,z=q.z-p.z,d=std::hypot(x,z);
+            if(d>3.8f||p.kept_columns.count(column_key(int(std::floor(q.x/cell)),int(std::floor(q.z/cell)))))break;
+            // Do not cut the inside of a bend or skip a recessed tread.
+            if(d>1.f&&std::fabs(x*(goal.z-p.z)-z*(goal.x-p.x))>0.8f*d)break;
+            goal=q;
+        }
+        return rejoin_step(p,goal,out);
+    }
+    // Sweep the intended bearing against the same player snapshot for
+    // every responder. Allow separating from an existing overlap.
+    bool order_body_in_way(const Player& p,Heading v,float distance) const {
+        const unsigned self=unsigned(&p-pl.data());
+        for(unsigned j=0;j<4;++j){
+            if(j==self||player_state(j)!=PS_PLAY)continue;
+            const auto& q=rider_pos[j];
+            if(std::fabs(q.y-p.y)>1.5f)continue;
+            const float dx=q.x-p.x,dz=q.z-p.z;
+            const float along=std::min(distance,dx*v.x+dz*v.z);
+            if(along<=0.001f)continue;
+            // Another responder may be closing in on the very same tick.
+            const float margin=(rally.responders&(1u<<j))?0.35f:0.02f;
+            if(std::hypot(dx-along*v.x,dz-along*v.z)<std::max(1.f,contact_distance(self,j))+margin)return true;
+        }
+        return false;
+    }
+    // Aiming also moves the hero. Check the actual eight-way input even
+    // when the continuous line from the hero to the waypoint was clear.
+    bool order_step_clear(const Player& p,Heading v,float distance){
+        const float x=p.x+v.x*distance,z=p.z+v.z*distance;
+        if(order_body_in_way(p,v,distance)||deck_at(x,p.y,z)!=p.deck||
+           !corridor(p,cell_of(p.x,p.z,p.y),x,z,cell_of(x,z,p.y),true,true))return false;
+        for(const auto& item:items){
+            if(item.cls!=1&&item.cls!=5&&item.cls!=7&&item.cls!=11&&!is_exit(item))continue;
+            const float dx=item.x-p.x,dz=item.z-p.z;
+            const float t=std::clamp(dx*v.x+dz*v.z,0.f,distance);
+            if(std::fabs(item.y-p.y)<1.5f&&std::hypot(dx-v.x*t,dz-v.z*t)<2.f)return false;
+        }
+        return true;
+    }
+    bool rejoin_step(Player& p,Trail::Point goal,uint32_t& out,bool ordered=false){
         const Cell here=cell_of(p.x,p.z,p.y);
+        const float dx=goal.x-p.x,dz=goal.z-p.z,d2=dx*dx+dz*dz;
+        if(!(d2>=1.f)||!corridor(p,here,goal.x,goal.z,cell_of(goal.x,goal.z,goal.y),true,ordered))return false;
+        if(!nav.decks.empty()){
+            const int samples=int(std::ceil(3.f*std::sqrt(d2)/cell));
+            for(int i=1;i<=samples;++i){
+                const float t=float(i)/samples;
+                if(deck_at(p.x+t*dx,p.y+t*(goal.y-p.y),p.z+t*dz))return false;
+            }
+        }
+        // The stick is quantised to eight directions. Check the actual first
+        // step too, particularly along the inside of a bend above a drop.
+        const auto step=heading(stick_for(dx,dz));
+        const float x=p.x+step.x*0.72f,z=p.z+step.z*0.72f;
+        if(ordered){
+            if(!order_step_clear(p,step,0.72f))return false;
+        }else if(!corridor(p,here,x,z,cell_of(x,z,p.y),true)||deck_at(x,p.y,z))return false;
+        for(const auto& item:items){
+            if(item.cls!=5&&item.cls!=7&&item.cls!=11&&!is_exit(item)&&!(ordered&&item.cls==1))continue;
+            const float t=std::clamp(((item.x-p.x)*dx+(item.z-p.z)*dz)/d2,0.f,1.f);
+            if(std::fabs(item.y-(p.y+t*(goal.y-p.y)))<1.5f&&
+               std::hypot(item.x-(p.x+t*dx),item.z-(p.z+t*dz))<2.f)return false;
+        }
+        return walk_trail(p,goal,out);
+    }
+    bool walk_trail(Player& p,Trail::Point goal,uint32_t& out){
+        if(!p.lane_since||std::hypot(p.x-p.lane_x,p.z-p.lane_z)>1.f){
+            p.lane_since=frames;p.lane_x=p.x;p.lane_z=p.z;
+        }else if(frames-p.lane_since>=10){
+            p.lane_retry=frames+15;p.lane_since=0;return false;
+        }
+        p.target=-3;p.tx=goal.x;p.tz=goal.z;p.goal_y=goal.y;
+        p.path.clear();p.replan_in=0;p.returning=true;
+        p.dir=stick_for(goal.x-p.x,goal.z-p.z);out=DIR_BUTTONS[p.dir];
+        return true;
+    }
+    // Resolve the first live intersection once for the whole squad. Keep a
+    // copy for this decision, never a pointer into next frame's enemy lists.
+    Enemy ordered_enemy{};
+    float ordered_reach=0;
+    void resolve_order(){
+        const Enemy* hit=nullptr;
+        float best_score=1e9f;
+        const Enemy* cone_hit=nullptr;
+        float cone_score=1e9f;
+        uint32_t cone_id=0,cone_zone=0;
+        int cone_gen=-1;
+        float cone_reach=0;
+        auto consider=[&](const Enemy& e,uint32_t zone,float reach){
+            if(e.critter)return;
+            if(!rally.pending){
+                if(e.id!=rally.id||zone!=rally.zone||e.generator!=rally.generator)return;
+                hit=&e;ordered_reach=reach;
+                return;
+            }
+            const float x=e.x-rally.x,z=e.z-rally.z,along=x*rally.ux+z*rally.uz;
+            if(along<=0||along>=26.f||(!zone&&std::fabs(e.y-rally.y)>3.f))return;
+            const float lateral=std::fabs(x*rally.uz-z*rally.ux);
+            const bool tight=lateral<=e.r+0.85f+0.12f*along;
+            const bool wide=along<=22.f&&lateral<=e.r+1.6f+0.25f*along;
+            if(!tight&&!wide)return;
+            // A special-grab enemy or a raised boss part outside the
+            // whole squad's reach must not mask a valid target behind it.
+            if((zone&&reach>0.f)||(!zone&&e.generator<0&&r32(e.id)==0x1B)){
+                bool reachable=false;
+                for(unsigned i=0;i<4&&!reachable;++i)if(rally.responders&(1u<<i)){
+                    const auto& q=rider_pos[i];
+                    reachable=zone?std::hypot(e.x-q.x,e.y-q.y,e.z-q.z)<=reach:can_target(pl[i],e);
+                }
+                if(!reachable)return;
+            }
+            if(use_nav&&nav.ready&&wall_between(rally.x,rally.y,rally.z,e.x,e.y,e.z))return;
+            const float prio=(zone||e.generator>=0||e.r>=1.5f)?-3.f:0.f;
+            const float score=along+2.f*lateral+prio;
+            if(tight&&score<best_score){
+                best_score=score;
+                rally.id=e.id;rally.zone=zone;rally.generator=e.generator;
+                hit=&e;ordered_reach=reach;
+            }else if(!hit&&wide&&score<cone_score){
+                cone_score=score;cone_hit=&e;cone_id=e.id;cone_zone=zone;cone_gen=e.generator;cone_reach=reach;
+            }
+        };
+        if(!rally.pending&&!rally.id)return;
+        if(rally.pending||!rally.zone)for(const auto& e:enemies)consider(e,0,0);
+        if(rally.pending||rally.zone)for(const auto& point:boss_aim)consider(point,point.key,point.reach);
+        if(!hit&&rally.pending&&cone_hit){
+            hit=cone_hit;rally.id=cone_id;rally.zone=cone_zone;rally.generator=cone_gen;ordered_reach=cone_reach;
+        }
+        if(hit){
+            rally.order_kind=Rally::ORD_ENEMY;rally.item_index=-1;rally.assignee=-1;
+        }else if(rally.pending){
+            // Context-sensitive RT on non-enemy objects: locked doors (key holder), switches, breakables.
+            float best_ctx=1e9f;
+            auto try_item=[&](const Item& item,Rally::OrderKind kind,int who,float prio){
+                const float x=item.x-rally.x,z=item.z-rally.z,along=x*rally.ux+z*rally.uz;
+                if(along<=0.f||along>22.f||std::fabs(item.y-rally.y)>3.f)return;
+                const float lat=std::fabs(x*rally.uz-z*rally.ux);
+                if(lat>1.8f+0.15f*along)return;
+                if(use_nav&&nav.ready&&wall_between(rally.x,rally.y,rally.z,item.x,item.y,item.z))return;
+                const float score=along+2.f*lat+prio;
+                if(score<best_ctx){
+                    best_ctx=score;rally.order_kind=kind;rally.item_index=item.index;rally.assignee=who;
+                }
+            };
+            for(size_t slot:doors){
+                const auto& d=items[slot];
+                if(!current_item(d)||(r16(d.record+0xAC)&1)||(r16(d.record+0xB0)&0xff))continue;
+                int key_holder=-1;float kd=1e9f;
+                for(unsigned i=0;i<4;++i)if((rally.responders&(1u<<i))&&r32(G_PLAYERS+PLAYER_STRIDE*i+P_KEYS)){
+                    const float dist=std::hypot(rider_pos[i].x-d.x,rider_pos[i].z-d.z);
+                    if(dist<kd){kd=dist;key_holder=int(i);}
+                }
+                if(key_holder>=0)try_item(d,Rally::ORD_DOOR,key_holder,-2.f);
+            }
+            for(size_t slot:switch_slots){
+                const auto& sw=items[slot];
+                if(!current_item(sw))continue;
+                const bool party_sw=(r16(sw.record+0xC8)&0x400)!=0;
+                int who=-1;
+                if(!party_sw){
+                    float sd=1e9f;
+                    for(unsigned i=0;i<4;++i)if(rally.responders&(1u<<i)){
+                        const float dist=std::hypot(rider_pos[i].x-sw.x,rider_pos[i].z-sw.z);
+                        if(dist<sd){sd=dist;who=int(i);}
+                    }
+                }
+                try_item(sw,Rally::ORD_SWITCH,who,-1.f);
+            }
+            for(size_t slot:breakable_slots){
+                const auto& br=items[slot];
+                if(!hittable_item(br))continue;
+                const bool is_exp=(br.sub==0x2C||br.sub==0x2D);
+                if(is_exp&&explosive_near_player(br,5.5f))continue;
+                try_item(br,Rally::ORD_BREAKABLE,-1,0.5f);
+            }
+            return;
+        }else if(rally.item_index>=0){
+            const auto* item=find_item(rally.item_index);
+            const bool done=!item||!current_item(*item)||
+                (rally.order_kind==Rally::ORD_DOOR&&((r16(item->record+0xAC)&1)||(r16(item->record+0xB0)&0xff)))||
+                (rally.order_kind==Rally::ORD_BREAKABLE&&!hittable_item(*item));
+            if(done)end_rally();
+            return;
+        }else{
+            if(rally.id)end_rally();
+            return;
+        }
+        // An item slot or creature record may be reused during the order.
+        const auto* item=hit->generator>=0?find_item(hit->generator):nullptr;
+        if(hit->generator>=0&&(!item||!hittable_item(*item))){end_rally();return;}
+        const auto kind=item?item->definition:r32(hit->id);
+        const auto node=item?item->node:rally.zone?r32(rally.zone):r32(hit->id+4);
+        if(!rally.pending&&(kind!=rally.kind||node!=rally.node)){end_rally();return;}
+        // Grant one fresh attempt when a human explicitly selects a target
+        // that automatic combat was resting. Failed volleys still time out.
+        if(rally.pending)for(unsigned i=0;i<4;++i)if(is_comp(i))
+            pl[i].volleys.erase(rally.zone?rally.zone:hit->id);
+        rally.kind=kind;rally.node=node;ordered_enemy=*hit;
+    }
+    // An empty lane means a short move, never blind fire. Only approach on
+    // known ground. Recheck the actual stick step as doors and lifts change.
+    bool direct_squad(Player& p,float hx,float hy,float hz,float gap,unsigned peers,uint32_t& out){
+        if(p.target==-7)p.target=-2;
+        if(p.deck||p.waiting_for||std::fabs(p.y-hy)>1.5f)return false;
+        auto& motion=p.motion;
+        if(gap>(motion.order_rejoin?20.f:22.f)){motion.order_rejoin=true;return false;}
+        const unsigned self=unsigned(&p-pl.data());
+        const bool melee=melee_class(int(r32(G_PLAYERS+PLAYER_STRIDE*self+0x08)&7));
+        const auto& e=ordered_enemy;
+        if(rally.id){
+            const float distance=std::hypot(e.x-p.x,e.z-p.z,e.y-p.y);
+            const float dc=std::hypot(e.x-p.x,e.z-p.z)-(e.generator>=0?1.f:e.r);
+            const bool visible=!nav.ready||!use_nav||!wall_between(p.x,p.y,p.z,e.x,e.y,e.z);
+            const bool in_range=rally.zone?(!ordered_reach||distance<=ordered_reach)&&distance<48.f+e.r:
+                can_target(p,e)&&std::fabs(e.y-p.y)<=3.f&&(melee?dc<=tactics.melee_reach+1.2f:distance<25.f+e.r);
+            if(in_range&&visible&&!resting_target(p,e,rally.zone)&&!food_in_line(p,e.x,e.z)){
+                p.path.clear();p.dir=-1;p.edge_frames=p.edge_total=0;
+                p.focus=e.id;p.shot_zone=rally.zone;p.target=-7;
+                motion.order_rejoin=false;
+                out=turn_and_fire(p,e.x,e.z);
+                if((out&FIGHT)&&!combo_partner_ahead(p)&&p.rage>=60&&(e.r>=1.5f||e.generator>=0||rally.zone)&&can_team_turbo(self)){
+                    p.turbo_until=int(frames)+30;out|=TURBO;
+                }
+                return true;
+            }
+            // Close in on an ordered enemy/generator using full pathfinding when out of reach or around a corner.
+            if(!rally.zone&&can_target(p,e)&&!resting_target(p,e,0)&&std::hypot(e.x-hx,e.z-hz)<=24.f){
+                p.focus=e.id;p.target=-7;p.tx=e.x;p.tz=e.z;p.goal_y=e.y;
+                motion.order_rejoin=false;
+                return false;
+            }
+        }else if(rally.item_index>=0){
+            if(const auto* item=find_item(rally.item_index);item&&current_item(*item)){
+                if(rally.assignee>=0&&rally.assignee!=int(self)){
+                    p.path.clear();p.dir=-1;p.edge_frames=p.edge_total=0;
+                    out=guard_caller(p,hx,hy,hz,5.5f);
+                    return true;
+                }
+                const float d=std::hypot(item->x-p.x,item->z-p.z);
+                if(rally.order_kind==Rally::ORD_BREAKABLE){
+                    const bool is_exp=(item->sub==0x2C||item->sub==0x2D);
+                    const bool visible=!nav.ready||!use_nav||!wall_between(p.x,p.y,p.z,item->x,item->y,item->z);
+                    if(visible&&(!is_exp||!explosive_near_player(*item,5.5f))&&
+                       d<=(melee?tactics.melee_reach+1.2f:tactics.ranged_reach+3.f)&&!food_in_line(p,item->x,item->z)){
+                        p.path.clear();p.dir=-1;p.edge_frames=p.edge_total=0;
+                        p.target=-7;out=turn_and_fire(p,item->x,item->z);return true;
+                    }
+                    if(is_exp&&melee){p.path.clear();p.dir=-1;p.edge_frames=p.edge_total=0;out=guard_caller(p,hx,hy,hz,5.5f);return true;}
+                }else if(rally.order_kind==Rally::ORD_SWITCH&&d<1.4f&&std::fabs(item->y-p.y)<1.5f){
+                    p.path.clear();p.dir=-1;p.edge_frames=p.edge_total=0;
+                    p.target=-7;out=guard_caller(p,p.x,p.y,p.z,5.5f);return true;
+                }
+                p.target=-7;p.tx=item->x;p.tz=item->z;p.goal_y=item->y;
+                motion.order_rejoin=false;
+                return false;
+            }
+        }
+        if(!nav.ready||!use_nav||std::fabs(p.y-rally.y)>1.5f)return false;
+        // Push 11.5 units ahead along the pointed ray (shortened cleanly before any wall).
+        float push=11.5f;
+        for(float d=11.5f;d>=2.5f;d-=1.f){
+            const float px=rally.x+d*rally.ux,pz=rally.z+d*rally.uz;
+            if(!wall_between(rally.x,rally.y,rally.z,px,rally.y,pz,true)){push=d;break;}
+            push=d-1.f;
+        }
+        push=std::max(2.5f,push);
+        const float x=rally.x+push*rally.ux,z=rally.z+push*rally.uz;
+        // A caller moving across the leash used to alternate the goal
+        // between the order and the caller on consecutive ticks.
+        if(std::hypot(x-hx,z-hz)>(motion.order_rejoin?19.f:21.f)){motion.order_rejoin=true;return false;}
+        motion.order_rejoin=false;
+        // Keep the assignment through crossing paths and camera turns.
+        // Each actual step still has to clear bodies, items and the floor.
+        if(!motion.order_assigned){
+            motion.order_assigned=true;
+            peers&=rally.responders;
+            const float width=__builtin_popcount(peers)>1?2.8f:1.05f;
+            const float offset=width*travel_side(self,peers,{rally.ux,rally.uz});
+            motion.order_offset={-rally.uz*offset,rally.ux*offset};
+        }
+        auto offset=motion.order_offset;
+        if(wall_between(x,rally.y,z,x+offset.x,rally.y,z+offset.z,true))offset={};
+        const float dx=x+offset.x-p.x,dz=z+offset.z-p.z;
+        const float d=std::hypot(dx,dz);
+        p.target=-7;
+        if(d>(dot(offset,offset)>0.f?0.85f:1.35f)&&frames>=p.lane_retry){
+            // Shorten a blocked order to the reachable part of the lane.
+            const float step=std::clamp(d,1.1f,3.5f);
+            const Heading toward{dx/d,dz/d};
+            auto advance=[&](Heading v,float length){
+                return rejoin_step(p,{p.x+v.x*length,p.y,p.z+v.z*length},out,true);
+            };
+            // Shared spawn points have no separation vector. Send the outer
+            // responders to opposite sides until the party has spread out.
+            int split=0;
+            for(unsigned j=0;j<4;++j)if(j!=self&&(rally.responders&(1u<<j))&&player_state(j)==PS_PLAY){
+                const auto& q=rider_pos[j];
+                if(std::fabs(q.y-p.y)<1.5f&&std::hypot(q.x-p.x,q.z-p.z)<std::max(1.2f,contact_distance(self,j)))
+                    split+=self>j?1:-1;
+            }
+            if(split||order_body_in_way(p,toward,step)||order_body_in_way(p,heading(stick_for(dx,dz)),0.72f)){
+                // Pick a short tangent around a teammate. Prefer the last
+                // world bearing through camera turns and stop near a full goal.
+                int best=-1;float score=-1.f;
+                const float yaw=steering_yaw(),sn=std::sin(yaw),cs=std::cos(yaw);
+                for(int dir=0;d>1.65f&&dir<8;++dir){
+                    const auto v=heading(dir,sn,cs);
+                    const float forward=dot(v,toward);
+                    if(forward< -0.4f)continue;
+                    const float side=split?-float(split):((self&1)?0.04f:-0.04f);
+                    float merit=forward+side*(v.x*toward.z-v.z*toward.x);
+                    if(p.motion.last_step&&frames-p.motion.last_step<=4)merit+=0.42f*dot(p.motion.last,v);
+                    if(merit<=score||!order_step_clear(p,v,1.25f))continue;
+                    best=dir;score=merit;
+                }
+                if(best>=0&&advance(heading(best,sn,cs),1.25f)){p.target=-7;return true;}
+            }else if(advance(toward,step)||(step>1.5f&&frames>=p.lane_retry&&advance(toward,1.1f))){
+                p.target=-7;
+                return true;
+            }
+            // Route around items or corners rather than stopping short of the RT point.
+            if(d>2.f){
+                p.target=-7;p.tx=x+offset.x;p.tz=z+offset.z;p.goal_y=rally.y;
+                return false;
+            }
+        }
+        p.path.clear();p.dir=-1;p.edge_frames=p.edge_total=0;
+        out=guard_caller(p,p.x,p.y,p.z,7.f);
+        return true;
+    }
+    void read_support(){
+        for(unsigned j=0;j<4;++j){
+            auto& s=support[j];
+            if(!is_human(j)||player_state(j)!=PS_PLAY){s={};continue;}
+            const auto base=G_PLAYERS+j*PLAYER_STRIDE;
+            const auto act=r32(base+P_ACTION);
+            const bool hurt=getting_up(j)||act==0x60||act==0x66||act==0x67;
+            const bool power=(act>=0x3d&&act<=0x46)||(act>=0x5c&&act<=0x5f);
+            if(power&&!s.powered)s.strike_until=frames+15;
+            s.powered=power;
+            s.rage=rf(base+0x75C);
+            s.turbo_ready=s.rage>=60.f&&!hurt&&r32(base+0x610)==0&&!(r32(base+0xFC)&0x400u);
+            const auto& h=rider_pos[j];
+            const auto& trail=trails[j];
+            // Cover a player who pauses to examine a wall, pickup or door.
+            // Release at the first new step. No per-follower item scans.
+            if(frames-trail.last_step<8||trail.deck||hurt||!boss_aim.empty())s.searching=false;
+            else if(samples%6==0){
+                s.searching=nav.ready&&use_nav&&wall_between(h.x,h.y,h.z,
+                    h.x+2.f*rf(base+0x28),h.y,h.z+2.f*rf(base+0x30));
+                if(!s.searching)for(const auto& item:items){
+                    if(item.cls!=1&&item.cls!=7)continue;
+                    const float dx=h.x-item.x,dz=h.z-item.z;
+                    if(dx*dx+dz*dz<8.f&&std::fabs(h.y-item.y)<1.6f&&current_item(item)){
+                        s.searching=true;break;
+                    }
+                }
+            }
+            const bool moving=trail.count>=3&&frames-trail.last_step<=5&&!trail.deck;
+            if(moving||(hurt&&!s.helpless)){
+                const auto old=moving?trail.back(2):h;
+                const float dx=h.x-old.x,dz=h.z-old.z;
+                float nearest=6.f;
+                uint32_t attacker=0;
+                for(const auto& e:enemies){
+                    if(e.generator>=0||e.critter||std::fabs(e.y-h.y)>2.f)continue;
+                    const float x=h.x-e.x,z=h.z-e.z,d2=x*x+z*z;
+                    if(d2>81.f)continue;
+                    if(moving&&e.victim==int(j)&&dx*x+dz*z>0.f&&
+                       (dx*x+dz*z)*(dx*x+dz*z)>0.4f*(dx*dx+dz*dz)*d2)
+                        s.retreat_until=frames+9;
+                    // No definitive last-hit record survives a knockdown. Only
+                    // counter a nearby threat committed to this player.
+                    if(hurt&&!s.helpless&&e.victim==int(j)&&d2<nearest*nearest){
+                        nearest=std::sqrt(d2);attacker=e.id;
+                    }
+                }
+                if(hurt&&!s.helpless){s.counter=attacker;s.counter_until=frames+36;}
+            }
+            s.helpless=hurt;
+            if(frames>=s.counter_until)s.counter=0;
+            if(hurt||frames>=s.retreat_until){s.guard=4;continue;}
+            float best=0.f;
+            unsigned guard=4;
+            for(unsigned i=0;i<4;++i)if(is_comp(i)&&player_state(i)==PS_PLAY&&!getting_up(i)){
+                const auto& q=rider_pos[i];
+                if(q.moving||std::fabs(q.y-h.y)>1.5f||rf(G_PLAYERS+i*PLAYER_STRIDE+P_HEALTH)<tactics.retreat_health)continue;
+                const float d=std::hypot(q.x-h.x,q.z-h.z);
+                if(d>8.f)continue;
+                const float score=d+(i==s.guard?2.f:0.f);
+                if(score>best){best=score;guard=i;}
+            }
+            s.guard=guard;
+        }
+    }
+    // ---- companion decision layer ---------------------------------------------
+    // companion_brain.h decides where a hero goes, companion_scout.h remembers
+    // the level. Here: what they see, when they are in charge, and the failures.
+    const Enemy* find_enemy(uint32_t id) const {
+        for(const auto& e:enemies)if(e.id==id&&!e.critter)return &e;
+        return nullptr;
+    }
+    // Only what the guest counts as in view is live: elsewhere no creature
+    // strikes and no generator takes damage (EN_CR_SEEN_FAR; item flags on
+    // screen / always active). The flags flicker at the edge of the view.
+    void light_foes(){
+        if(lit.size()>1024)lit.clear();
+        const uint32_t base=r32(G_ITEMS);
+        for(const auto& e:enemies)if(!e.critter&&(e.generator>=0?
+            (r16(base+ITEM_STRIDE*uint32_t(e.generator)+0xAC)&0x4040)!=0:r16(e.id+0x2B8)!=0))lit[e.id]=frames;
+    }
+    bool live(uint32_t id) const {
+        const auto it=lit.find(id);
+        return it!=lit.end()&&frames-it->second<=15;
+    }
+    const Enemy* find_prey(uint32_t id) const {return live(id)?find_enemy(id):nullptr;}
+    // Item origins and flying monsters float above the floor to walk to.
+    float ground_under(float x,float y,float z) const {
+        const int col=column(int(std::floor(x/cell)),int(std::floor(z/cell)));
+        float best=-1e9f;
+        if(col>=0)for(float f:nav.floors[size_t(col)])if(f<=y+0.7f&&y-f<6.f&&f>best)best=f;
+        return best>-1e8f?best:y;
+    }
+    // One scouting step over the floor and wall map (ScoutMap::propose).
+    bool scout_step(const gdl::companion::Vec& a,const gdl::companion::Vec& b,gdl::companion::Vec& landed,float& cost){
+        Cell from=cell_of(a.x,a.z,a.y);
+        const float dx=b.x-a.x,dz=b.z-a.z;
+        const float span=std::max(std::fabs(dx),std::fabs(dz))*2.f/cell;
+        if(!(span<=32.f))return false;
+        const int steps=std::max(1,int(std::ceil(span)));
+        const float ya=height_of(cell_l(from));
+        for(int i=1;i<=steps;++i){
+            const float t=float(i)/steps;
+            const int cx=int(std::floor((a.x+dx*t)/cell)),cz=int(std::floor((a.z+dz*t)/cell));
+            const int ox=cell_x(from),oz=cell_z(from);
+            if(cx==ox&&cz==oz)continue;
+            auto pass=[&](int x,int z,Cell& result){
+                const float y=nav_step(from,x,z,true),above=height_of(cell_l(from));
+                // No drops that cannot be climbed again, and no step onto
+                // closed ground. One already there may walk off it.
+                if(!std::isfinite(y)||above-y>1.3f||
+                   (closed_column(x,z,y)&&!closed_column(cell_x(from),cell_z(from),above)))return false;
+                result=cell_key(x,z,layer_of(y));
+                return !blocked_cells.count(result)&&!blocked_edges.count(edge_key(from,result));
+            };
+            Cell next,side;
+            if(cx!=ox&&cz!=oz&&(!pass(cx,oz,side)||!pass(ox,cz,side)))return false;
+            if(!pass(cx,cz,next))return false;
+            from=next;
+        }
+        landed={(cell_x(from)+0.5f)*cell,height_of(cell_l(from)),(cell_z(from)+0.5f)*cell};
+        const int col=column(cell_x(from),cell_z(from));
+        const bool rim=col>=0&&!nav.clearance.empty()&&!nav.clearance[size_t(col)];
+        cost=std::hypot(dx,dz)+0.3f*std::fabs(landed.y-ya)+(rim?1.f:0.f);
+        return true;
+    }
+    // ---- where a rover can go from the leader ----
+    // Floor reachable from a human without a drop that cannot be climbed again
+    // and without closed ground, up to reach_walk on foot: the ground the
+    // squad fights on. Shared by the squad. A new one grows a share of the
+    // search budget at a time beside the finished one, which answers until it
+    // is replaced: when the human moves on, after a while, or when the ways
+    // change (doors, blocked steps, items taken). A monster is fought
+    // only when it stands on this floor, or, for a ranged hero, when a spot of
+    // it within range has a clear line to it.
+    static constexpr float reach_walk=16.f;
+    static constexpr unsigned reach_rebuild=300;
+    static constexpr uint64_t reach_share=3000;      // per tick, of the search budget
+    struct Verdict {unsigned built=0;Cell at=0;bool ok=false;float x=0,y=0,z=0;};
+    struct ReachMap {
+        Cell origin=0;bool live=false,done=false;
+        unsigned since=0,built=0;uint64_t ways=0;
+        std::unordered_map<Cell,float> cost;         // finished
+        std::unordered_map<uint32_t,Verdict> melee,ranged;
+        bool growing=false,stand_closed=false;      // the next one
+        Cell grow_origin=0;unsigned grow_since=0;uint64_t grow_ways=0;
+        std::unordered_map<Cell,float> grow;
+        std::vector<std::pair<float,Cell>> open;
+    };
+    std::array<ReachMap,4> squad_floor;              // by human seat
+    unsigned reach_built=0;
+    uint64_t ways() const {
+        uint64_t h=uint64_t(blocked_edges.size())*0x9E3779B97F4A7C15ull^uint64_t(blocked_cells.size())*0xC2B2AE3D27D4EB4Full^
+                   uint64_t(closed_ground.size())*0x165667B19E3779F9ull^uint64_t(items.size())<<7;
+        for(const auto& s:shut){uint32_t x,z;std::memcpy(&x,&s.x,4);std::memcpy(&z,&s.z,4);h=(h^x)*0x100000001B3ull^z;}
+        return h;
+    }
+    bool foes_near(unsigned seat) const {
+        const auto& q=rider_pos[seat];
+        const float r=reach_walk+brain_range;
+        for(const auto& e:enemies)
+            if(!e.critter&&std::fabs(e.x-q.x)<r&&std::fabs(e.z-q.z)<r&&std::fabs(e.y-q.y)<12.f)return true;
+        return false;
+    }
+    void grow_reach(unsigned seat){
+        auto& r=squad_floor[seat];
+        const auto& q=rider_pos[seat];
+        const Cell here=cell_of(q.x,q.z,q.y);
+        const uint64_t now_ways=ways();
+        // A map being grown is finished first, unless the ways changed under it:
+        // a human on the move would otherwise never see one done.
+        const bool moved=!r.live||std::max(std::abs(cell_x(here)-cell_x(r.origin)),std::abs(cell_z(here)-cell_z(r.origin)))>2||
+            std::abs(cell_l(here)-cell_l(r.origin))>5;
+        if(r.growing?r.grow_ways!=now_ways:(moved||r.ways!=now_ways||frames-r.since>=reach_rebuild)){
+            r.growing=true;r.grow_origin=here;r.grow_since=frames;r.grow_ways=now_ways;
+            r.stand_closed=closed_column(cell_x(here),cell_z(here),q.y);
+            r.grow.clear();r.open.clear();
+            r.grow[here]=0.f;r.open.push_back({0.f,here});
+        }
+        if(!r.growing)return;
+        const bool stand_closed=r.stand_closed;
+        const uint64_t stop=std::min(search_end,wall_tests+reach_share);
+        auto later=[](const std::pair<float,Cell>& a,const std::pair<float,Cell>& b){return a.first!=b.first?a.first>b.first:a.second>b.second;};
+        while(!r.open.empty()&&wall_tests<stop){
+            std::pop_heap(r.open.begin(),r.open.end(),later);
+            const auto [c,from]=r.open.back();r.open.pop_back();
+            if(c>r.grow[from])continue;
+            wall_tests+=4;
+            const float above=height_of(cell_l(from));
+            bool open_side[4]{};
+            for(int d=0;d<8;++d){
+                const int x=cell_x(from)+DIR_DX[d],z=cell_z(from)+DIR_DZ[d];
+                if((d&1)&&(!open_side[d/2]||!open_side[((d+1)&7)/2]))continue;
+                const float y=nav_step(from,x,z,true);
+                // Both ways: a step down too high to climb back splits the
+                // floor, so every hero on it can walk to every other cell.
+                bool ok=std::isfinite(y)&&std::fabs(above-y)<=1.3f&&(stand_closed||!closed_column(x,z,y));
+                const Cell to=ok?cell_key(x,z,layer_of(y)):0;
+                ok=ok&&!blocked_cells.count(to)&&!blocked_edges.count(edge_key(from,to));
+                if(!(d&1))open_side[d/2]=ok;
+                if(!ok)continue;
+                const float ng=c+((d&1)?1.41f:1.f)*cell+0.3f*std::fabs(y-above);
+                if(ng>reach_walk)continue;
+                auto [it,added]=r.grow.try_emplace(to,ng);
+                if(!added){if(ng>=it->second-0.0001f)continue;it->second=ng;}
+                r.open.push_back({ng,to});std::push_heap(r.open.begin(),r.open.end(),later);
+            }
+        }
+        if(!r.open.empty())return;
+        r.cost.swap(r.grow);r.grow.clear();r.growing=false;
+        r.origin=r.grow_origin;r.since=r.grow_since;r.ways=r.grow_ways;
+        r.live=r.done=true;r.built=++reach_built;r.melee.clear();r.ranged.clear();
+    }
+    // Walking cost from the human to a cell of this floor near (x, y, z), or -1.
+    float reach_cost(const ReachMap& r,float x,float y,float z,int spread=1,Cell* at=nullptr) const {
+        const int cx=int(std::floor(x/cell)),cz=int(std::floor(z/cell));
+        float best=-1.f;
+        for(int dz=-spread;dz<=spread;++dz)for(int dx=-spread;dx<=spread;++dx){
+            const int col=column(cx+dx,cz+dz);
+            if(col<0)continue;
+            for(const float f:nav.floors[size_t(col)]){
+                if(f>y+0.7f||y-f>2.f)continue;
+                const auto it=r.cost.find(cell_key(cx+dx,cz+dz,layer_of(f)));
+                if(it==r.cost.end()||(best>=0&&it->second>=best))continue;
+                // A neighbouring cell only counts on the same side of a shut door.
+                if((dx||dz)&&behind_door((cx+dx+0.5f)*cell,f,(cz+dz+0.5f)*cell,x,z))continue;
+                best=it->second;
+                if(at)*at=it->first;
+            }
+        }
+        return best;
+    }
+    // Can a hero of the squad fight this monster from the squad's floor?
+    // Unknown while the map still grows: no, unless the hero is already in reach.
+    const Verdict& reach_foe(ReachMap& r,const Enemy& e,bool melee){
+        auto& v=(melee?r.melee:r.ranged)[e.id];
+        const Cell at=cell_of(e.x,e.z,e.y);
+        if(v.built==r.built&&v.at==at)return v;
+        v={};
+        if(!r.done)return v;                         // asked again next decision
+        v.built=r.built;v.at=at;
+        const float ground=ground_under(e.x,e.y,e.z);
+        // The floor cell to walk to: the monster's own, or one beside it.
+        Cell stand=0;
+        if(reach_cost(r,e.x,ground,e.z,melee?1:0,&stand)>=0.f){
+            v.ok=true;v.x=e.x;v.y=ground;v.z=e.z;
+            if(cell_x(stand)!=int(std::floor(e.x/cell))||cell_z(stand)!=int(std::floor(e.z/cell))){
+                v.x=(cell_x(stand)+0.5f)*cell;v.z=(cell_z(stand)+0.5f)*cell;v.y=height_of(cell_l(stand));
+            }
+            return v;
+        }
+        if(melee)return v;
+        // A spot within range with a clear line: the nearest few by walk, then by distance.
+        const float range=tactics.ranged_reach+std::clamp(e.r,0.f,1.5f)-0.25f;   // to its body
+        const int n=int(std::ceil(range/cell)),cx=int(std::floor(e.x/cell)),cz=int(std::floor(e.z/cell));
+        struct Spot {float rank,x,y,z;};
+        std::vector<Spot> spots;
+        for(int dz=-n;dz<=n;++dz)for(int dx=-n;dx<=n;++dx){
+            const float x=(cx+dx+0.5f)*cell,z=(cz+dz+0.5f)*cell,d=std::hypot(x-e.x,z-e.z);
+            if(d>range||d<1.5f)continue;
+            const int col=column(cx+dx,cz+dz);
+            if(col<0)continue;
+            for(const float f:nav.floors[size_t(col)]){
+                if(std::fabs(f-ground)>3.f)continue;
+                const auto it=r.cost.find(cell_key(cx+dx,cz+dz,layer_of(f)));
+                if(it!=r.cost.end())spots.push_back({it->second+0.5f*d,x,f,z});
+            }
+        }
+        std::sort(spots.begin(),spots.end(),[](const Spot& a,const Spot& b){return a.rank<b.rank;});
+        for(size_t i=0;i<std::min<size_t>(spots.size(),6);++i){
+            const auto& s=spots[i];
+            if(wall_between(s.x,s.y,s.z,e.x,e.y,e.z))continue;
+            v.ok=true;v.x=s.x;v.y=s.y;v.z=s.z;break;
+        }
+        return v;
+    }
+    // Walking distance on the floor map, or the straight line when a short
+    // search does not connect the two. Negative: no share of the search left.
+    float walking_distance(const Player& p,float x,float y,float z){
+        const float line=std::hypot(x-p.x,z-p.z);
+        const Cell start=cell_of(p.x,p.z,p.y),goal=cell_of(x,z,y);
+        struct Node {float f;Cell c;bool operator<(const Node &o)const{return f>o.f;}};
+        std::priority_queue<Node> open;
+        auto& g=search_visits;
+        auto h=[&](Cell c){const float dx=float(std::abs(cell_x(c)-cell_x(goal))),dz=float(std::abs(cell_z(c)-cell_z(goal)));return std::max(dx,dz)+0.41f*std::min(dx,dz);};
+        g.begin(start);open.push({h(start),start});
+        for(int expanded=0;!open.empty()&&expanded<900;){
+            if(search_spent())return -1.f;
+            const Node n=open.top();open.pop();
+            const float gc=g.find(n.c)->cost;
+            if(same_column(n.c,goal)&&std::abs(cell_l(n.c)-cell_l(goal))<=5)return std::max(line,gc*cell);
+            if(n.f>gc+h(n.c)+0.001f)continue;
+            ++expanded;wall_tests+=12;
+            bool side[4];
+            for(int d=0;d<8;d+=2)side[d/2]=std::isfinite(nav_step(n.c,cell_x(n.c)+DIR_DX[d],cell_z(n.c)+DIR_DZ[d],true));
+            for(int d=0;d<8;++d){
+                if((d&1)?!side[d/2]||!side[((d+1)&7)/2]:!side[d/2])continue;
+                const int cx=cell_x(n.c)+DIR_DX[d],cz=cell_z(n.c)+DIR_DZ[d];
+                const float ny=nav_step(n.c,cx,cz,true);
+                if(std::isnan(ny))continue;
+                const Cell c=cell_key(cx,cz,layer_of(ny));
+                if(blocked_cells.count(c)||blocked_edges.count(edge_key(n.c,c)))continue;
+                const float ng=gc+((d&1)?1.41f:1.f)+0.3f*std::fabs(ny-height_of(cell_l(n.c)));
+                if(g.improve(c,ng,n.c))open.push({ng+h(c),c});
+            }
+        }
+        return line;
+    }
+    // A fight with a boss nearby belongs to the formation code. A critter
+    // elsewhere on the level does not keep the squad at heel.
+    bool boss_near(const Player& p,float hx,float hz) const {
+        if(boss_level())return true;
+        for(const auto& e:boss_aim)
+            if(std::min(std::hypot(e.x-hx,e.z-hz),std::hypot(e.x-p.x,e.z-p.z))<30.f+e.r)return true;
+        return false;
+    }
+    static bool chases(const gdl::companion::Intent& in){
+        return in.target&&(in.goal==gdl::companion::Goal::Hunt||in.goal==gdl::companion::Goal::Rescue);
+    }
+    // After the distance: the place's key, whether the previous target is gone,
+    // and the number of monsters within 4 units.
+    void log_intent(unsigned index,float gap,bool killed=false){
+        if(!party_trace||!log)return;
+        const auto& in=minds[index].intent;
+        log<<"BRAIN "<<frames<<' '<<index+1<<' '<<gdl::companion::goal_name(in.goal)<<' '<<in.target
+           <<' '<<in.place.x<<' '<<in.place.y<<' '<<in.place.z<<' '<<in.score<<' ';
+        for(const char* c=*in.why?in.why:"-";*c;++c)log<<(*c==' '?'_':*c);   // one word per field
+        const auto& q=rider_pos[index];
+        int near=0;
+        for(const auto& e:enemies)near+=e.generator<0&&!e.critter&&std::fabs(e.y-q.y)<3.f&&std::hypot(e.x-q.x,e.z-q.z)<4.f;
+        log<<' '<<gap<<' '<<in.place_key<<' '<<killed<<' '<<near<<'\n';
+    }
+    // Something ahead of the Brain is in charge: start afresh afterwards.
+    void rest_mind(unsigned index,float gap,const char* why){
+        auto& m=minds[index];
+        if(m.busy!=why&&party_trace&&log)log<<"BUSY "<<frames<<' '<<index+1<<' '<<why<<'\n';
+        m.busy=why;
+        pl[index].roving=m.homing=m.alarm=false;m.next=0;m.walk_at=0;
+        if(m.intent.goal==gdl::companion::Goal::Escort&&!m.intent.target)return;
+        m.brain.reset();m.intent={};m.intent.why=why;
+        log_intent(index,gap);
+    }
+    // No route, or no progress on one. Remember it and decide again.
+    void rove_failed(unsigned index,bool no_route=false){
+        auto& m=minds[index];
+        if(chases(m.intent)){
+            if(m.lost.size()>64)m.lost.clear();
+            m.lost[m.intent.target]=frames+foe_rest;
+            // Seen across a wall or a moat: the pack around it is no nearer,
+            // so don't stand here trying them one after the other.
+            const auto* foe=no_route?find_enemy(m.intent.target):nullptr;
+            const auto& p=pl[index];
+            const float far=foe?std::hypot(foe->x-p.x,foe->z-p.z):0.f;
+            if(foe)for(const auto& e:enemies)if(!e.critter&&std::fabs(e.y-foe->y)<1.5f&&
+                std::hypot(e.x-foe->x,e.z-foe->z)<5.f&&std::hypot(e.x-p.x,e.z-p.z)>far-1.f)m.lost[e.id]=frames+foe_rest;
+        }else if(m.intent.place_key){scout_map.failed(frames,m.intent.place_key);}
+        // Stand until the Brain has something else, rather than search again.
+        m.next=0;m.stand_until=frames+20;m.moved_at=m.closer_at=frames;m.closest=1e9f;
+        if(party_trace&&log)log<<"ROVE_FAILED "<<frames<<' '<<index+1<<' '<<m.intent.target<<' '<<m.intent.place_key<<'\n';
+    }
+    // What the squad has seen of the level, shared by every companion.
+    void survey(){
+        if(frames<survey_at)return;
+        survey_at=frames+5;
+        for(unsigned i=0;i<4;++i)if(player_state(i)==PS_PLAY){
+            const auto& q=rider_pos[i];
+            scout_map.observe(frames,{q.x,q.y,q.z},is_human(i));
+            if(!is_human(i))continue;                  // companions report theirs in think()
+            for(const auto& e:enemies)if(!e.critter&&std::fabs(e.y-q.y)<4.f&&std::hypot(e.x-q.x,e.z-q.z)<14.f&&
+                !behind_door(q.x,q.y,q.z,e.x,e.z)&&!wall_between(q.x,q.y,q.z,e.x,e.y,e.z)){
+                scout_map.saw_foe(frames,e.id,{e.x,e.y,e.z},e.generator>=0);sighted.insert(e.id);
+            }
+        }
+        // Asleep is not gone: scouting still leads towards what was seen, and
+        // a creature wakes once a hero is near it.
+        for(auto it=sighted.begin();it!=sighted.end();)
+            if(find_enemy(*it))++it;
+            else {scout_map.foe_gone(*it);it=sighted.erase(it);}
+    }
+    void forget_level(){
+        scout_map.reset();sighted.clear();lit.clear();survey_at=0;
+        for(auto& r:squad_floor)r=ReachMap{};
+        for(unsigned i=0;i<4;++i){minds[i]=Mind{};pl[i].roving=false;}
+    }
+    // The exit, or a key nearby while a locked door needs one.
+    const Item* squad_objective(float hx,float hy,float hz) const {
+        bool keys=doors.empty();
+        for(unsigned i=0;i<4&&!keys;++i)keys=player_state(i)==PS_PLAY&&r32(G_PLAYERS+PLAYER_STRIDE*i+P_KEYS)!=0;
+        const Item* best=nullptr;float bd=1e9f;
+        for(const auto& i:items){
+            const bool key=i.cls==1&&i.sub==2;
+            if(!is_exit(i)&&!(key&&!keys&&current_item(i)))continue;
+            float d=std::hypot(i.x-hx,i.z-hz)+3.f*std::fabs(i.y-hy);
+            if(key){if(d>48.f)continue;d-=1000.f;}      // any near key before the exit
+            if(d<bd){bd=d;best=&i;}
+        }
+        return best;
+    }
+    // The leader's camera (their own pane in split screen) sees about 40 units
+    // up the screen, 20 to either side and 13 down. A hero
+    // waiting beyond that is lost from sight.
+    void keep_in_view(std::vector<gdl::companion::Place>& places,const Trail::Point& leader,unsigned seat) const {
+        const float yaw=GuestView{ram,ram_bytes}.yaw(int(seat)),sn=std::sin(yaw),cs=std::cos(yaw);
+        size_t kept=0;
+        for(auto place:places){
+            const float x=place.at.x-leader.x,z=place.at.z-leader.z;
+            const float up=-x*sn-z*cs,side=std::fabs(x*cs-z*sn);
+            const float beyond=std::max({up-40.f,-13.f-up,side-20.f});
+            if(beyond>3.f)continue;
+            // Against a wall or a ledge the game's own collision can wedge a hero.
+            const int col=column(int(std::floor(place.at.x/cell)),int(std::floor(place.at.z/cell)));
+            if(col>=0&&size_t(col)<nav.clearance.size()&&!nav.clearance[size_t(col)])continue;
+            if(beyond>0.f)place.value*=0.5f;
+            places[kept++]=place;
+        }
+        places.resize(kept);
+    }
+    // Fill the View, ask the Brain and watch the walk it asked for. True
+    // while this hero acts on its own, away from the escort code.
+    bool think(Player& p,unsigned index,const Trail::Point& leader,float leader_hp,bool distress,
+               const Support& team,const Trail& route,Heading travel,const char* busy){
+        using gdl::companion::Goal;
+        using gdl::companion::Vec;
+        auto& m=minds[index];
+        m.seen=samples;m.homing=false;
+        const float gap=std::hypot(leader.x-p.x,leader.z-p.z);
+        if(m.recalled&&gap<7.5f){m.recalled=false;m.home_until=frames+150;}
+        const auto self=G_PLAYERS+PLAYER_STRIDE*index;
+        if(!busy){
+            if(m.recalled||frames<m.home_until)busy="recalled";
+            else if(r32(self+P_TRANSPORT_WAIT)||r32(self+P_TRANSPORT_FADE))busy="transporter";
+            else if(boss_near(p,leader.x,leader.z))busy="boss";
+        }
+        if(busy){
+            rest_mind(index,gap,busy);
+            return false;
+        }
+        if(m.busy&&party_trace&&log)log<<"BUSY "<<frames<<' '<<index+1<<" none\n";
+        m.busy=nullptr;
+        const bool alarm=distress||p.hp<tactics.retreat_health;
+        if(alarm&&!m.alarm)m.next=0;
+        m.alarm=alarm;
+        const auto* prey=chases(m.intent)?find_prey(m.intent.target):nullptr;
+        if(m.intent.target&&!prey)m.next=0;
+        // Stalled, or circling an obstacle without getting closer. Trading
+        // blows on the spot and holding a post are not failures.
+        const bool walking=prey||m.intent.goal==Goal::Scout;
+        const float left=std::hypot((prey?prey->x:m.intent.place.x)-p.x,(prey?prey->z:m.intent.place.z)-p.z);
+        if(std::hypot(p.x-m.mark_x,p.z-m.mark_z)>1.5f){m.mark_x=p.x;m.mark_z=p.z;m.moved_at=frames;}
+        if(left<m.closest-1.f){m.closest=left;m.closer_at=frames;}
+        if(!walking||((p.held&(FIGHT|MAGIC))&&p.path.empty())||getting_up(index)||(!prey&&left<1.6f))
+            m.moved_at=m.closer_at=frames;
+        if(walking&&(frames-m.moved_at>60||frames-m.closer_at>300))rove_failed(index);
+        if(frames>=m.next){
+            m.next=frames+think_every;
+            view.frame=frames;view.seat=index;
+            view.hero_class=int(r32(self+8)&7);view.melee=melee_class(view.hero_class);
+            view.self={p.x,p.y,p.z};view.health=p.hp;
+            view.leader={leader.x,leader.y,leader.z};view.leader_health=leader_hp;view.leader_seat=p.anchor;
+            view.leader_visible=std::fabs(leader.y-p.y)<3.f&&!wall_between(p.x,p.y,p.z,leader.x,leader.y,leader.z);
+            view.leader_helpless=team.helpless;
+            view.leader_attacked=player_under_attack(leader.x,leader.y,leader.z);
+            view.leader_still=frames-route.last_step;
+            view.leader_heading={travel.x,0,travel.z};
+            view.max_range=brain_range;
+            // On the squad's floor the walk is known at once; off it, ask the route map.
+            auto* floor=p.anchor>=0&&p.anchor<4&&squad_floor[p.anchor].live?&squad_floor[p.anchor]:nullptr;
+            const float on_floor=floor?reach_cost(*floor,p.x,p.y,p.z,0):-1.f;
+            if(on_floor>=0.f)m.walk=std::max(gap,on_floor);
+            else if(view.leader_visible||gap<6.f)m.walk=gap;
+            else if(frames>=m.walk_at){
+                const float walk=walking_distance(p,leader.x,leader.y,leader.z);
+                if(walk>=0.f){m.walk=walk;m.walk_at=frames+30;}   // else ask again at the next decision
+            }
+            view.leader_walk=std::max(m.walk,gap);
+            for(unsigned j=0;j<4;++j){
+                auto& mate=view.mates[j];mate={};
+                if(j==index||!is_comp(j)||player_state(j)!=PS_PLAY)continue;
+                const auto& q=rider_pos[j];const auto& in=minds[j].intent;
+                mate.active=true;mate.at={q.x,q.y,q.z};mate.health=rf(G_PLAYERS+PLAYER_STRIDE*j+P_HEALTH);
+                mate.goal=in.goal;mate.target=in.target;mate.place=in.place;
+            }
+            view.foes.clear();
+            for(const auto& e:enemies){
+                if(!can_target(p,e)||std::fabs(e.y-p.y)>12.f)continue;
+                const float d=std::hypot(e.x-p.x,e.z-p.z);
+                const bool awake=live(e.id);
+                if(!awake&&d>=14.f)continue;
+                if(d>14.f&&std::hypot(e.x-leader.x,e.z-leader.z)>brain_range+6.f)continue;
+                gdl::companion::Foe foe;
+                foe.id=e.id;foe.at={e.x,e.y,e.z};foe.radius=e.generator>=0?1.f:e.r;
+                foe.life=std::max(0.f,target_life(e.id,0));foe.spawner=e.generator>=0;foe.victim=e.victim;
+                const bool locked=behind_door(p.x,p.y,p.z,e.x,e.z);
+                foe.visible=d<32.f&&!locked&&!wall_between(p.x,p.y,p.z,e.x,e.y,e.z);
+                const auto it=m.lost.find(e.id);
+                foe.reachable=!locked&&(it==m.lost.end()||frames>=it->second);
+                // Decided before committing: a monster across a moat or a wall is no
+                // prey, however near it looks, unless it can be shot from our floor.
+                if(foe.reachable&&floor){
+                    const float hit=view.melee?tactics.melee_reach+e.r:tactics.ranged_reach;
+                    const bool in_reach=foe.visible&&d<=hit&&std::fabs(e.y-p.y)<2.f;
+                    foe.reachable=in_reach||(on_floor>=0.f&&reach_foe(*floor,e,view.melee).ok);
+                }
+                if(foe.visible&&d<14.f){scout_map.saw_foe(frames,e.id,foe.at,foe.spawner);sighted.insert(e.id);}
+                if(awake)view.foes.push_back(foe);      // only these can be fought
+            }
+            // Cached inside, and one full search a frame for the whole squad.
+            const auto* item=squad_objective(leader.x,leader.y,leader.z);
+            const Vec at=item?Vec{item->x,item->y,item->z}:Vec{};
+            if(!search_spent())scout_map.propose(view,item?&at:nullptr,2.f,
+                [this](const Vec& from,const Vec& to,Vec& landed,float& cost){return scout_step(from,to,landed,cost);},m.places);
+            view.places=m.places;
+            keep_in_view(view.places,leader,unsigned(p.anchor));
+            const auto next=m.brain.decide(view);
+            const auto& old=m.intent;
+            // Called home in the middle of a chase by a leader who is standing
+            // still: the way there is too long. Don't set out again at once.
+            if(next.goal==Goal::Return&&!alarm&&chases(old)&&view.leader_still>30)
+                m.lost[old.target]=frames+600;
+            const bool killed=old.target&&!find_enemy(old.target);
+            const bool changed=next.goal!=old.goal||next.target!=old.target||next.place_key!=old.place_key||
+                ((next.goal==Goal::Scout||next.goal==Goal::Wait)&&
+                 std::hypot(next.place.x-old.place.x,next.place.z-old.place.z)>0.5f);
+            m.intent=next;
+            if(changed){
+                m.stand_until=0;m.moved_at=m.closer_at=frames;m.closest=1e9f;m.mark_x=p.x;m.mark_z=p.z;
+                p.path.clear();p.replan_in=0;
+                log_intent(index,gap,killed);
+            }
+            prey=chases(next)?find_prey(next.target):nullptr;
+        }
+        switch(m.intent.goal){
+        case Goal::Escort:return false;
+        // The trail, stairs and lift code already knows the way home.
+        case Goal::Return:m.homing=true;return false;
+        case Goal::Rescue:
+            // Close to the leader the escort code has the better rescue.
+            if(!prey||gap<9.f){m.homing=gap>=9.f;return false;}
+            break;
+        case Goal::Hunt:if(!prey)return false;break;
+        default:break;
+        }
+        return p.roving=true;
+    }
+    bool companion_decide(Player &p,unsigned index,uint32_t &out) {
+        const Tactics &k=tactics;
+        const uint32_t item_base=r32(G_ITEMS);
+        // Secret choices store their actual class in the player record and
+        // alter egos add eight to it. A picker index is never a class ID.
+        const int archetype=int(r32(G_PLAYERS+PLAYER_STRIDE*index+0x08)&7);
+        const bool melee=melee_class(archetype);
+        // The nearest human, and an exit a human already stands on.
+        int exit_wait=-1,exit_owner=-1;float hx=0,hy=0,hz=0,hd=1e9f,hfx=0,hfz=0;
+        // Formation slots 2.5 to 4 units out: a group, not a crowd (companion_brain.h).
+        // Brain off: the escort distances of before.
+        const float leash=std::min(brain_on?4.2f:5.2f,k.leash);
+        constexpr float limit=7.4f;
+        // A stable assignment bonus prevents two equally close heroes swapping escorts each tick.
+        float best_anchor=1e9f,human_hp=1e9f;int anchor=-1;
+        const uint32_t last_focus=p.focus;
+        p.focus=0;p.pickup=-1;p.shot_zone=0;p.roving=minds[index].homing=false;
+        auto available=[&](const Item& item){
+            if(!current_item(item))return false;
+            const auto it=p.avoid.find(item.index);
+            if(it!=p.avoid.end()&&it->second>int(frames))return false;
+            for(unsigned j=0;j<4;++j)if(j!=index&&is_comp(j)&&pl[j].pickup==item.index)return false;
+            return true;
+        };
+        int edge_leader=-1;
+        for(unsigned j=0;j<4;++j) {
+            const uint32_t Q=G_PLAYERS+PLAYER_STRIDE*j;const int st=int(r32(Q+P_STATE));
+            if(rally.left&&int(j)!=rally.caller)continue;
+            if(!is_human(j))continue;
+            if(st==PS_ON_EXIT){
+                const int post=held_exit(j);
+                if(post>=0){exit_wait=post;exit_owner=int(j);}
+            }
+            if(st!=PS_PLAY&&st!=PS_ON_EXIT)continue;
+            if(st==PS_PLAY&&frames<trails[j].edge_until&&edge_leader<0)edge_leader=int(j);
+            if(edge_leader>=0&&int(j)!=edge_leader)continue;
+            const auto q=pl[j].deck?rider_pos[j]:Trail::Point{rf(Q+P_POS),rf(Q+P_POS+4),rf(Q+P_POS+8)};
+            const float x=q.x,y=q.y,z=q.z,d=std::hypot(x-p.x,z-p.z)+2.0f*std::fabs(y-p.y);
+            const float hp=rf(Q+P_HEALTH);
+            const float rank=d-(p.anchor==int(j)?1.2f:0.f)-(hp<k.retreat_health?2.f:0.f)-
+                             (support[j].helpless&&d<7.f?3.f:0.f);
+            if(rank<best_anchor||int(j)==edge_leader){best_anchor=rank;anchor=int(j);human_hp=hp;hd=d;hx=x;hy=y;hz=z;hfx=rf(Q+0x28);hfz=rf(Q+0x30);}
+        }
+        const Item *post=exit_wait>=0?find_item(exit_wait):nullptr;
+        if(post)anchor=exit_owner;
+        if(p.anchor!=anchor){p.returning=false;p.waiting_for=0;p.motion={};p.dir=-1;p.path.clear();}
+        p.anchor=anchor;
+        if(post){
+            if(held_exit(index)==exit_wait){out=0;return true;}
+            p.returning=p.motion.tight=true;
+            const auto& approach=trails[anchor];
+            if(std::fabs(post->y-p.y)>1.5f&&follow_slope(p,approach,out))return true;
+            if(frames<p.motion.rejoin_until&&rejoin_trail(p,approach,out))return true;
+            p.target=-3;p.tx=post->x;p.tz=post->z;p.goal_y=post->y;return false;
+        }
+        const bool have_human=hd<1e8f;
+        if(!have_human){
+            // Cover the continue countdown without pursuing the boss or
+            // moving away from the last safe position.
+            out=0;
+            bool continuing=false;
+            for(unsigned j=0;j<4;++j)if(is_human(j)&&player_state(j)==PS_CONTINUE)continuing=true;
+            if(continuing&&!rally.left&&!p.deck&&!boss_aim.empty()){
+                if(const auto* boss=companion_boss(p)){
+                    p.focus=boss->id;
+                    p.shot_zone=boss->key;
+                    const float x=boss->x-p.x,z=boss->z-p.z;
+                    if(x*p.face_x+z*p.face_z>0.9f*std::hypot(x,z)*std::hypot(p.face_x,p.face_z))
+                        out=FIGHT;
+                }
+            }
+            // An outing may have left the hero far from anyone. Hold the spot
+            // and strike what comes near until the human is back.
+            if(continuing&&!out&&brain_on&&!rally.left&&!p.deck&&!getting_up(index)){
+                p.path.clear();p.dir=-1;p.edge_frames=p.edge_total=0;
+                out=guard_caller(p,p.x,p.y,p.z,melee?k.melee_reach+1.f:6.f);
+            }
+            return true;
+        }
+        // Boarding takes priority over firing or looting, even when the
+        // player is inside the normal leash on the other side of the lip.
+        auto& route=trails[anchor];
+        auto hold_position=[&]{
+            p.path.clear();p.dir=-1;p.edge_frames=p.edge_total=0;out=0;
+            return true;
+        };
+        const auto self=G_PLAYERS+PLAYER_STRIDE*index;
+        // The boss waits for the farthest hero. Don't let the rear rank
+        // spread out or stop on the lip of the arena while the group enters.
+        const bool entering_arena=boss_level()&&r32(0x8021D15Cu)&&
+            r32(0x80236994u)==0&&boss_aim.empty();
+        if(entering_arena&&!rally.left&&!p.deck&&!route.deck&&route.count>=3&&
+           std::hypot(hx-p.x,hz-p.z)>4.f){
+            if(rejoin_trail(p,route,out))return true;
+            // Probe toward the player directly for a few frames, then let
+            // the regular planner take a detour if the guest stops the step.
+            if(frames>=p.lane_retry&&walk_trail(p,{hx,hy,hz},out))return true;
+        }
+        // One attempt per crossing. Repeatedly walking onto a blocked pad
+        // can cycle the squad back through it as the camera moves.
+        if(route.pad>=0&&frames-route.pad_frame<240&&p.transport_attempt<route.pad_frame&&
+           (!p.deck||p.deck!=route.deck)){
+            if(const auto* pad=find_item(route.pad);pad&&pad->cls==11&&
+               std::fabs(p.y-pad->y)<3.f&&std::hypot(p.x-pad->x,p.z-pad->z)<22.f){
+                p.waiting_for=0;p.target=-8;p.tx=pad->x;p.tz=pad->z;p.goal_y=pad->y;
+                if(std::hypot(p.x-p.tx,p.z-p.tz)<0.65f)return hold_position();
+                return false;
+            }
+        }
+        const bool riding=p.deck&&p.deck==route.deck&&hd<4.5f;
+        if(p.deck)p.waiting_for=0;
+        if(p.deck&&!riding){
+            // A landing can be across a seam between two navigation cells.
+            // Follow the human off at the same place while the platform is
+            // still there. Never chase a distant shore from a departing lift.
+            if(route.departed&&(route.departed==p.deck||route.adjacent==p.deck)&&frames>=p.lane_retry){
+                const auto a=route.last_on_deck,b=route.landing;
+                const float distance=std::hypot(a.x-p.x,a.z-p.z);
+                const auto seam=deck_at(a.x,a.y,a.z);
+                bool docked=seam&&(seam==route.departed||seam==route.adjacent);
+                // At a thin rim there may be no grid centre under the
+                // leader's final footstep. Reuse that crossing only while
+                // the platform remains at its observed position and angle.
+                if(!docked&&route.have_pose){
+                    std::array<float,12> pose;
+                    if(mover_matrix(route.departed,pose)){
+                        docked=true;
+                        for(unsigned j=0;j<12;++j)
+                            if(std::fabs(pose[j]-route.departure_pose[j])>(j<9?0.001f:0.3f))docked=false;
+                    }
+                }
+                if(party_trace&&log&&frames%12==0){
+                    log<<"LANDING "<<frames<<' '<<index+1<<' '<<p.deck<<' '<<route.departed
+                       <<' '<<route.adjacent<<' '<<seam<<' '<<docked<<' '<<distance
+                       <<' '<<a.x<<' '<<a.y<<' '<<a.z<<' '<<wall_between(p.x,p.y,p.z,b.x,b.y,b.z,true);
+                    const auto v=heading(stick_for(a.x-p.x,a.z-p.z));
+                    for(int k=0;k<=4;++k)log<<' '<<deck_at(p.x+v.x*k,p.y,p.z+v.z*k);
+                    log<<'\n';
+                }
+                if(distance<16.f&&std::fabs(a.y-p.y)<1.f&&docked&&
+                   !wall_between(p.x,p.y,p.z,b.x,b.y,b.z,true)){
+                    // A rider on the far side of a wide lift can be too
+                    // far from the seam to find a route onto the next floor.
+                    // Cross the deck first, checking support at each step.
+                    if(distance>=7.f){
+                        const auto v=heading(stick_for(a.x-p.x,a.z-p.z));
+                        auto support=deck_at(p.x+v.x,p.y,p.z+v.z);
+                        // A narrow rim may have guest contact but no grid
+                        // sample. Probe the first cell inside the same lift.
+                        if(!support&&!deck_at(p.x,p.y,p.z)&&r32(self+0x850)==p.deck){
+                            // A passenger can be three cells out on the rim
+                            // of a split lift. Stop at the first mapped surface.
+                            for(int k=2;k<=3&&!support;++k)
+                                support=deck_at(p.x+k*v.x,p.y,p.z+k*v.z);
+                        }
+                        if(support&&(support==route.departed||support==route.adjacent)&&walk_trail(p,a,out)){
+                            p.target=-6;return true;
+                        }
+                    }else{
+                        auto next=b;
+                        // Aim just past the seam to avoid reboarding.
+                        for(unsigned i=0;i<route.count;++i){
+                            const auto q=route.back(i);
+                            if(q.moving)break;
+                            if(std::hypot(q.x-b.x,q.z-b.z)>2.5f||std::fabs(q.y-b.y)>1.f)continue;
+                            if(!wall_between(p.x,p.y,p.z,q.x,q.y,q.z,true)){next=q;break;}
+                        }
+                        if(walk_trail(p,next,out)){p.target=-6;return true;}
+                    }
+                }
+            }
+            // Ride until the actual floor graph connects to the destination.
+            p.target=-6;p.tx=hx;p.tz=hz;p.goal_y=hy;
+            return false;
+        }
+        if(route.deck&&!riding){
+            p.waiting_for=route.deck;p.wait_until=frames+900;
+            p.dock_x=route.dock.x;p.dock_y=route.dock.y;p.dock_z=route.dock.z;
+        }else if(frames>=p.wait_until||hd<4.f||
+                 (p.waiting_for&&route.departed==p.waiting_for&&
+                  std::hypot(route.landing.x-p.dock_x,route.landing.z-p.dock_z)<6.f&&
+                  std::fabs(route.landing.y-p.dock_y)<1.f&&std::fabs(p.y-p.dock_y)>2.f)){
+            // The leader stepped back onto the same landing before this
+            // follower even reached its floor. Resume the stair approach
+            // instead of reserving the dock for the next 30 seconds.
+            p.waiting_for=0;
+        }
+        if(p.waiting_for){
+            p.target=-6;p.tx=p.dock_x;p.tz=p.dock_z;p.goal_y=p.dock_y;
+            // Only try to board when the deck is at the recorded landing.
+            // Prefer a couple of steps inside it over balancing on the edge.
+            float best=1e9f;
+            for(const auto& d:nav.decks){
+                // The leader may already be on the second part of a
+                // connected platform. The first part still serves the dock.
+                const bool entry=d.object==route.adjacent&&
+                    (route.deck==p.waiting_for||route.departed==p.waiting_for);
+                if((d.object!=p.waiting_for&&!entry)||std::fabs(d.y-p.dock_y)>1.2f)continue;
+                const float x=(nav.x0+d.col%nav.w+0.5f)*cell,z=(nav.z0+d.col/nav.w+0.5f)*cell;
+                const float dist=std::hypot(x-p.dock_x,z-p.dock_z);
+                if(dist>3.5f)continue;
+                const float score=std::fabs(dist-2.f)+0.1f*std::hypot(x-p.x,z-p.z);
+                if(score<best){best=score;p.tx=x;p.tz=z;p.goal_y=d.y;}
+            }
+            if(best==1e9f&&std::hypot(p.x-p.tx,p.z-p.tz)<1.2f&&std::fabs(p.y-p.goal_y)<1.f)return hold_position();
+            // The grid can omit the half-step between dock and deck.
+            // Only bridge that seam while the actual platform is aligned.
+            if(best<1e9f&&frames<p.motion.rejoin_until&&frames>=p.lane_retry&&std::fabs(p.y-p.goal_y)<1.2f&&
+               std::hypot(p.x-p.dock_x,p.z-p.dock_z)<2.5f&&
+               !wall_between(p.x,p.y,p.z,p.tx,p.goal_y,p.tz,true)&&
+               walk_trail(p,{p.tx,p.goal_y,p.tz},out)){
+                p.target=-6;return true;
+            }
+            return false;
+        }
+        const auto& team=support[anchor];
+        bool distress=human_hp<k.retreat_health||team.helpless;
+        bool withdrawing=frames<team.retreat_until&&!distress;
+        bool rear_guard=withdrawing&&team.guard==index;
+        bool team_strike=frames<team.strike_until;
+        const uint32_t avenger_target=team.counter;
+        const float gap=std::hypot(hx-p.x,hz-p.z);
+        const float contact=contact_distance(index,unsigned(anchor));
+        // Distance on a shallow slope should not keep a hero pushing into
+        // the leader. Keep the height penalty across railings and storeys.
+        // Only a squad on navigable ground can spread out. Rallying,
+        // boarding and single companions use the close escort distances.
+        const bool independent=!rally.left&&use_nav&&nav.ready&&
+            !p.deck&&!p.waiting_for&&__builtin_popcount(companion_mask)>1;
+        const bool free_roam=independent&&boss_aim.empty();
+        const bool nearby=gap<(free_roam?13.5f:formation_range)&&std::fabs(hy-p.y)<1.5f&&!riding&&
+            (!use_nav||!nav.ready||!wall_between(p.x,p.y,p.z,hx,hy,hz));
+        if(nearby)hd=gap;
+        const auto group=!riding?neighbours(p,index):Neighbours{};
+        const bool spread=group.peers;
+        const float stop=free_roam?(brain_on?4.2f:6.2f):
+            std::max(body_spacing(index,unsigned(anchor))+(spread?1.5f:0.9f),leash-0.2f);
+        // Once the party stops or a local fight starts, hold useful ground.
+        // Return to travelling spacing when the encounter is over.
+        if(free_roam&&nearby&&frames>=p.motion.fighting_until){
+            for(const auto& e:enemies){
+                if(e.generator>=0)break;
+                if(!e.critter&&std::fabs(e.y-p.y)<3.f&&
+                   std::hypot(e.x-p.x,e.z-p.z)<10.f+e.r&&std::hypot(e.x-hx,e.z-hz)<10.f){
+                    p.motion.fighting_until=frames+55;break;
+                }
+            }
+        }
+        bool fighting=free_roam&&frames<p.motion.fighting_until;
+        const bool settled_party=free_roam&&(fighting||frames-route.last_step>=8);
+        // A fight can widen the formation while the human holds ground.
+        // As soon as they leave, use travelling distances again.
+        const auto prev_step=route.count>=3?route.back(std::min(3u,route.count-1)):rider_pos[anchor];
+        const float tx=hx-prev_step.x,tz=hz-prev_step.z,travel=std::hypot(tx,tz);
+        const bool travelling=route.count>=3&&frames-route.last_step<=9&&travel>=1.25f&&!prev_step.moving;
+        const Heading forward=travelling?Heading{tx/travel,tz/travel}:Heading{};
+        const float along=(hx-p.x)*forward.x+(hz-p.z)*forward.z;
+        const float across=(hx-p.x)*forward.z-(hz-p.z)*forward.x;
+        const bool advancing=travelling&&along>0.35f*gap;
+        // Measure progress down the lane. A wing can be abreast of the
+        // player but still outside the usual radial stop distance.
+        int lane=travelling&&spread?travel_side(index,group.peers,forward):0;
+        float offset=lane*(rally.left?2.85f:brain_on?3.4f:6.2f);
+        bool stagger=false;
+        if(free_roam&&travelling&&spread&&gap<14.f&&edge_leader<0){
+            if(route.width_sample!=samples){
+                route.left_room=shoulder_width(hx,hy,hz,{forward.z,-forward.x});
+                route.right_room=shoulder_width(hx,hy,hz,{-forward.z,forward.x});
+                route.width_sample=samples;
+            }
+            const float left=route.left_room,right=route.right_room;
+            // Shift the whole formation into the open space. Put the
+            // middle hero a few paces further back when the wings fold in.
+            if(left+right>=4.5f&&std::min(left,right)<4.5f){
+                auto& m=p.motion;
+                if(m.lane_peers!=group.peers||dot(m.lane_forward,forward)<0.8f){
+                    m.lane_peers=group.peers;m.lane_forward=forward;m.lane=lane;
+                }
+                lane=m.lane;
+                offset=lane<0?-left:lane>0?right:0.5f*(right-left);
+                stagger=true;
+            }
+        }
+        if(!stagger)p.motion.lane_peers=0;
+        const bool wing=free_roam&&nearby&&travelling&&spread&&std::fabs(across)>(brain_on?2.6f:4.2f)&&gap<(brain_on?7.f:8.8f);
+        float resume=std::max(stop+1.2f,leash+1.0f);
+        if(free_roam){
+            resume=brain_on?(wing?6.4f:5.8f):wing?8.8f:7.5f;
+            if(settled_party&&!advancing)resume=brain_on?(fighting?7.5f:6.5f):fighting?9.5f:9.0f;
+        }
+        if(!nearby||!group.peers||frames-route.last_step<6)p.motion.spread_since=0;
+        if(stagger&&nearby&&along>0.f&&!fighting){
+            const float back=brain_on?(lane?2.4f:4.4f):lane?3.4f:6.4f;
+            if(along>back+1.5f||std::fabs(offset-across)>2.2f)p.motion.closing=true;
+            else if(along<=back)p.motion.closing=false;
+            resume=brain_on?6.4f:8.8f;
+        }else if(settled_party&&!advancing&&nearby&&gap<=resume){p.motion.closing=false;p.returning=false;}
+        else if(wing&&along<3.0f)p.motion.closing=false;
+        // The leader walks away: set off now, not once the gap has opened.
+        else if(brain_on&&advancing&&gap>std::max(3.f,stop-1.f)+(fighting?1.4f:0.f))p.motion.closing=true;
+        else if(!nearby||gap>resume||(wing&&along>5.0f))p.motion.closing=true;
+        else if(gap<=stop)p.motion.closing=false;
+        // Try an open lane before taking a shortcut along the player's
+        // breadcrumbs. Otherwise every returning hero uses the very same line.
+        auto travel_lane=[&]{
+            if(!spread||!use_nav||!nav.ready||p.motion.tight||p.deck||p.waiting_for||
+               route.deck||!travelling||gap>14.f||
+               std::fabs(hy-p.y)>1.5f||wall_between(p.x,p.y,p.z,hx,hy,hz))return false;
+            if(along<0.75f)return false;
+            // Stay inside the travel leash. Keep the rear guard back
+            // and look several steps ahead even when closing from a distance.
+            const float back=std::max(along-(stagger?2.4f:5.5f),lane?1.5f:rally.left?0.8f:3.2f);
+            const Cell here=cell_of(p.x,p.z,p.y);
+            for(float scale:{1.f,0.65f}){
+                const float x=hx-back*forward.x-offset*scale*forward.z;
+                const float z=hz-back*forward.z+offset*scale*forward.x;
+                if((x-p.x)*(hx-p.x)+(z-p.z)*(hz-p.z)<0.1f*gap&&along<2.f)continue;
+                if(!corridor(p,here,x,z,cell_of(x,z,hy),true)||wall_between(hx,hy,hz,x,hy,z))continue;
+                p.tx=x;p.tz=z;
+                return true;
+            }
+            return false;
+        };
+        auto follow=[&]{
+            p.target=-3;p.tx=hx;p.tz=hz;p.goal_y=hy;
+            const auto& trail=trails[anchor];
+            if(travel_lane())return;
+            // Look for the newest reachable part of the player's route. The
+            // nearest point can be on the wrong side of a ramp railing or on
+            // an earlier pass through a switchback. Bound the number of sweeps.
+            // Footsteps from the one nearest to us onwards only: never back along
+            // an older pass, and none when they loop far round (the floor graph
+            // knows the short way).
+            unsigned newer=0;
+            if(p.returning&&hd>6.f&&use_nav&&nav.ready)newer=brain_on?trail_onward(p,trail,hd):trail.count;
+            if(newer){
+                const Cell here=cell_of(p.x,p.z,p.y);
+                const bool open=std::fabs(hy-p.y)<1.5f&&!wall_between(p.x,p.y,p.z,hx,hy,hz);
+                unsigned probes=0;
+                for(unsigned i=0;i<newer&&probes<6;++i){
+                    const auto q=trail.back(i);
+                    const float dx=q.x-p.x,dz=q.z-p.z;
+                    if(dx*dx+dz*dz>49.f||std::fabs(q.y-p.y)>3.f)continue;
+                    if(dx*dx+dz*dz<2.25f)break;
+                    // A knockback may land beside an older pass through the
+                    // arena. Use the floor graph rather than running backwards
+                    // to a stale waypoint. Keep switchbacks around walls.
+                    if(open&&dx*(hx-p.x)+dz*(hz-p.z)<=0)continue;
+                    ++probes;
+                    if(!corridor(p,here,q.x,q.z,cell_of(q.x,q.z,q.y),true))continue;
+                    p.tx=q.x;p.tz=q.z;p.goal_y=q.y;
+                    return;
+                }
+            }
+            // On long separations route to a manageable section of the
+            // leader's actual path before attempting the entire maze.
+            if(hd>18.f&&p.returning&&trail.count>12&&nav.ready&&use_nav&&(!brain_on||trail_onward(p,trail,hd))){
+                float best=12.f;
+                unsigned nearest=0;
+                for(unsigned i=0;i<trail.count;++i){
+                    const auto q=trail.back(i);
+                    const float d=std::hypot(q.x-p.x,q.z-p.z)+2.f*std::fabs(q.y-p.y);
+                    if(d<best){nearest=i;best=d;}
+                }
+                if(nearest>12){
+                    const auto q=trail.back(nearest-12);
+                    p.tx=q.x;p.tz=q.z;p.goal_y=q.y;
+                    return;
+                }
+            }
+            // Stuck on the way back: the leader's own footsteps, whatever the floor graph says.
+            const bool footsteps=brain_on&&frames<p.motion.footsteps_until;
+            if(trail.count>=3&&hd>leash&&hd<=(footsteps?80.f:12.f)&&(footsteps||std::fabs(hy-p.y)>1.5f||
+               (use_nav&&nav.ready&&wall_between(p.x,p.y,p.z,hx,hy,hz)))&&(!brain_on||trail_onward(p,trail,hd))){
+                unsigned nearest=0;
+                float best=hd;
+                for(unsigned i=1;i<trail.count;++i){
+                    const auto q=trail.back(i);
+                    const float cost=std::hypot(p.x-q.x,p.z-q.z)+2.f*std::fabs(p.y-q.y);
+                    if(cost<best){nearest=i;best=cost;}
+                }
+                if(nearest>2){
+                    // Prefer newer reachable points around bends and avoid looping
+                    // back to old breadcrumbs when the player doubles back.
+                    unsigned ahead=nearest-2;
+                    const Cell here=cell_of(p.x,p.z,p.y);
+                    for(unsigned i=nearest>6?nearest-6:0;i<ahead;++i){
+                        const auto q=trail.back(i);
+                        if(corridor(p,here,q.x,q.z,cell_of(q.x,q.z,q.y),true)){ahead=i;break;}
+                    }
+                    const auto waypoint=trail.back(ahead);
+                    p.tx=waypoint.x;p.tz=waypoint.z;p.goal_y=waypoint.y;
+                    return;
+                }
+            }
+            // Facing can alternate on every attack. Orient the formation by
+            // several actual footsteps, even when the leader fires backwards.
+            if(spread||!nearby||p.motion.tight||rally.left||!nav.ready||!use_nav||!travelling)return;
+            const float side=((index&1)?1.f:-1.f)*std::max(brain_on?2.6f:3.2f,contact+1.4f);
+            const float back=brain_on?(melee?2.6f:3.2f):melee?3.8f:5.0f;
+            const float x=hx-(back*tx+side*tz)/travel,z=hz+(side*tx-back*tz)/travel;
+            // Fold into single file if the slot would take us backwards,
+            // off the floor, through a teammate's loot or across a wall.
+            if((x-p.x)*(hx-p.x)+(z-p.z)*(hz-p.z)<0.6f*gap)return;
+            if(corridor(p,cell_of(p.x,p.z,p.y),x,z,cell_of(x,z,hy),true)&&
+               !wall_between(hx,hy,hz,x,hy,z)){p.tx=x;p.tz=z;}
+        };
+        // A leader rounding a corner or pulling away takes priority over
+        // holding a firing lane. Finish closing even if the camera pans back.
+        const bool edge=edge_leader>=0;
+        const bool around_bend=!nearby&&gap>4.0f&&gap<12.5f&&use_nav&&nav.ready&&
+            std::fabs(hy-p.y)<1.5f&&wall_between(p.x,p.y,p.z,hx,hy,hz);
+        const bool close=std::fabs(hy-p.y)<1.5f&&gap<=(edge?3.6f:5.8f)&&!around_bend;
+        p.motion.tight=!riding&&!rally.left&&!close&&(edge||p.motion.tight||
+            (boss_aim.empty()&&around_bend&&route.count>=3));
+        // A nearby downed or critically wounded caller gets the same rescue
+        // during a rally as in ordinary play. Only count threats on this floor
+        // that can be reached, and allow at most one cast for the party.
+        if(distress&&nearby&&gap<4.f&&!p.waiting_for&&can_cast(p,index)){
+            unsigned threats=0;
+            for(const auto& e:enemies){
+                if(e.generator>=0||e.critter||std::fabs(e.y-hy)>2.f||
+                   std::hypot(e.x-hx,e.z-hz)>3.f+e.r||std::hypot(e.x-p.x,e.z-p.z)>6.f+e.r||
+                   (nav.ready&&use_nav&&wall_between(p.x,p.y,p.z,e.x,e.y,e.z)))continue;
+                if(++threats==2){
+                    hold_position();out=cast_magic(p,index);
+                    return true;
+                }
+            }
+        }
+        // A cooperative pressure plate needs every active player at once.
+        // The touch mask is cleared each tick, so use the human's position
+        // on the pad rather than depending on the order of guest updates.
+        if(!riding&&ptr(item_base)&&(rally.left||frames-route.last_step>=3)){
+            // If the leader waits at a locked door, a nearby teammate who
+            // already carries a spare key can open it without going looting.
+            if(!rally.left&&r32(self+P_KEYS)&&!r32(G_PLAYERS+PLAYER_STRIDE*anchor+P_KEYS)&&gap<7.f){
+                for(auto slot:doors){
+                    const auto& door=items[slot];
+                    if(std::fabs(door.y-hy)>2.f||std::fabs(door.y-p.y)>2.f||
+                       std::hypot(door.x-hx,door.z-hz)>3.f||
+                       (door.x-hx)*hfx+(door.z-hz)*hfz<=0.f)continue;
+                    p.target=-3;p.tx=door.x;p.tz=door.z;p.goal_y=door.y;p.returning=true;
+                    return false;
+                }
+            }
+            for(auto slot:party_switches){
+                const auto& item=items[slot];
+                if(std::fabs(item.y-hy)>1.5f||std::hypot(item.x-hx,item.z-hz)>1.6f)continue;
+                if(std::fabs(p.y-item.y)<1.5f&&std::hypot(item.x-p.x,item.z-p.z)<1.5f)return hold_position();
+                p.target=-3;p.tx=item.x;p.tz=item.z;p.goal_y=item.y;p.returning=true;
+                return false;
+            }
+        }
+        // Everything above outranks the Brain: exits, lifts, pads, orders, rescue
+        // spells and cooperative switches. So do boss fights (think()).
+        // The rim of a ferry has no floor sample: for a moment after a deck,
+        // assume that the hero or the leader is still on it.
+        auto aboard=[&](const Player& q){return q.deck||(q.deck_seen&&frames-q.deck_seen<60);};
+        const char* busy=!brain_on||!nav.ready||!use_nav?"off":rally.left?"orders":
+            aboard(p)||aboard(pl[anchor])||route.deck?"lift":edge?"screen edge":
+            player_state(anchor)!=PS_PLAY?"exit":nullptr;
+        const bool roving=think(p,index,{hx,hy,hz},human_hp,distress,team,route,forward,busy);
+        if(roving){
+            // From here on the hero's own surroundings count, not the player's,
+            // so every distance to the leader below measures zero.
+            hx=p.x;hy=p.y;hz=p.z;hd=0.f;
+            distress=withdrawing=rear_guard=team_strike=fighting=false;
+            p.returning=p.motion.tight=p.motion.closing=p.motion.covering=false;
+        }
+        // A blocked breadcrumb can alternate with a second waypoint just
+        // outside a gate. Give the floor graph time to route around it
+        // without a short trail probe resetting the path every few ticks.
+        auto& motion=p.motion;
+        const bool leaving_us=brain_on&&!roving&&!riding&&!distress&&!rally.left&&advancing&&gap>stop+1.f&&boss_aim.empty();
+        if(riding||roving||rally.left||gap<=8.f||!nav.ready||!use_nav){
+            motion.trail_since=motion.detour_until=0;
+        }else if(p.returning){
+            // Require larger displacement when far behind so back-and-forth pacing along
+            // a fence or ledge cannot endlessly reset the detour timer.
+            const float progress_span=gap>16.f?6.5f:3.f;
+            if(!motion.trail_since||std::hypot(p.x-motion.trail_x,p.z-motion.trail_z)>progress_span){
+                motion.trail_x=p.x;motion.trail_z=p.z;motion.trail_since=frames;
+                motion.trail_retries=p.recoveries;
+            }
+            const unsigned stalled=frames-motion.trail_since;
+            const bool retry_route=p.recoveries>=motion.trail_retries+2&&boss_aim.empty()&&
+                                   !p.deck&&!p.waiting_for&&!route.deck;
+            if(frames>=motion.detour_until&&(stalled>=90||(retry_route&&stalled>=54))){
+                motion.detour_until=frames+150;motion.trail_since=0;
+                p.path.clear();p.replan_in=0;
+            }
+            if(frames<motion.detour_until){
+                // Prefer a demonstrated climb over a path under the stairs.
+                if(std::fabs(hy-p.y)>3.f&&follow_slope(p,route,out))return true;
+                p.target=-3;p.tx=hx;p.tz=hz;p.goal_y=hy;
+                return false;
+            }
+            // Repeated side steps can bounce between the same two cells at
+            // the foot of a ramp. Briefly try newer reachable footsteps
+            // before committing to a longer route on the floor graph.
+            if(retry_route&&stalled>=36&&frames>=p.lane_retry&&route.count>3){
+                unsigned probes=0;
+                for(unsigned i=0;i<route.count&&probes<6;++i){
+                    const auto q=route.back(i);
+                    if(q.moving)break;
+                    const float d=std::hypot(q.x-p.x,q.z-p.z);
+                    if(d<1.f||d>4.5f||std::fabs(q.y-p.y)>0.8f)continue;
+                    ++probes;
+                    if(rejoin_step(p,q,out)){
+                        motion.escape_until=0;motion.rejoin_until=frames+45;
+                        if(party_trace&&log)log<<"REJOIN "<<frames<<' '<<index+1<<' '<<i<<'\n';
+                        return true;
+                    }
+                    if(frames<p.lane_retry)break;
+                }
+            }
+        }else motion.trail_since=motion.detour_until=0;
+        if(std::fabs(hy-p.y)>1.5f&&follow_slope(p,route,out)){
+            // Queue on the steps instead of pushing a stopped leader into
+            // the side rail or fanning out while still below the landing.
+            if(gap<=contact+0.7f&&std::fabs(hy-p.y)<3.f)return hold_position();
+            return true;
+        }
+        // With the decision layer on, give way in a boss fight too: the human
+        // dodges about the arena and must never run into a team-mate.
+        if(!edge&&nearby&&gap<3.55f&&use_nav&&nav.ready&&!p.deck&&!p.waiting_for&&
+           (boss_aim.empty()||brain_on)&&player_state(anchor)==PS_PLAY){
+            const int dir=yield_to_player(p,index,route,hfx,hfz,contact);
+            if(dir>=0){hold_position();p.returning=motion.closing=false;out=DIR_BUTTONS[dir];return true;}
+        }
+        if(!rally.left&&!roving&&gap>8.f&&(p.motion.tight||frames<p.motion.rejoin_until)&&rejoin_trail(p,route,out))return true;
+        if(p.motion.tight){
+            p.returning=p.motion.closing=true;p.motion.covering=false;
+            follow();return false;
+        }
+        if(edge&&close&&!rally.left&&!riding&&!distress)return hold_position();
+        // Commit to catching up until back in formation. Otherwise a monster
+        // just outside the escort radius can pull us back on every other tick.
+        if(rally.left){
+            // Stop at shoulder contact. Aiming at the centre of the caller
+            // keeps pushing against player collision and triggers sidesteps.
+            p.returning=true;
+            if(rally.directed&&!riding&&!route.deck){
+                out=0;
+                if(direct_squad(p,hx,hy,hz,gap,group.peers,out))return true;
+                if(p.target==-7)return false; // A* pathing to ordered target/object/point
+            }
+            const bool squad=spread&&nav.ready&&use_nav&&!riding;
+            const bool tight_guard=!rally.directed&&(distress||human_hp<k.eat_health||player_under_attack(hx,hy,hz));
+            const float reach_caller=tight_guard?std::max(1.8f,contact+0.25f):
+                std::max(squad?3.8f:nav.ready&&use_nav&&contact>0.f?2.45f:1.15f,contact+0.2f);
+            if(std::fabs(p.y-hy)<1.f&&gap<=reach_caller&&
+               (!nav.ready||!use_nav||!wall_between(p.x,p.y,p.z,hx,hy,hz))){
+                hold_position();p.target=-7;
+                if(squad&&!tight_guard&&group.nearest<0.65f&&!getting_up(index)){
+                    const int dir=make_room(p,index,group,hx,hy,hz,reach_caller);
+                    if(dir>=0){out=DIR_BUTTONS[dir];return true;}
+                }
+                out=guard_caller(p,hx,hy,hz,tight_guard?5.5f:3.f);
+                return true;
+            }
+            follow();p.target=-7;
+            // A stationary caller has no trail heading. Spread the approach
+            // across their shoulders using the captured direction of the call.
+            if(squad&&!rally.directed&&!travelling&&gap<10.f&&gap>reach_caller&&std::fabs(p.y-hy)<1.f){
+                if(!motion.order_assigned){
+                    motion.order_assigned=true;
+                    const Heading approach{(hx-p.x)/gap,(hz-p.z)/gap};
+                    const float offset=(tight_guard?1.4f:2.85f)*travel_side(index,group.peers,approach);
+                    motion.order_offset={-approach.z*offset,approach.x*offset};
+                }
+                const float x=hx+motion.order_offset.x,z=hz+motion.order_offset.z;
+                if(corridor(p,cell_of(p.x,p.z,p.y),x,z,cell_of(x,z,hy),true)&&!wall_between(x,hy,z,hx,hy,hz)){
+                    p.tx=x;p.tz=z;p.goal_y=hy;
+                }
+            }
+            return false;
+        }
+        // While knocked down, line up the first walking step for when the
+        // stick takes effect again. Do not buffer a throw or burn a potion.
+        if(!roving&&gap>=formation_range&&getting_up(index)&&(!independent||boss_aim.empty())){
+            p.motion.escape_until=p.regroup_since=p.lane_since=0;
+            p.turbo_until=-1;
+            p.motion.closing=p.returning=true;
+            follow();return false;
+        }
+        auto fight_boss=[&](const AimPoint& boss){
+            p.shot_zone=boss.key;
+            p.boss_focus=boss.key;p.boss_until=frames+10;
+            out=engage_boss(p,boss);
+            return true;
+        };
+        if(independent&&!riding&&!roving&&!boss_aim.empty()){
+            // A knockback can leave a hero able to hit the boss but too
+            // far away to cover the player. Finish regrouping before the
+            // next volley, and don't immediately flank out again.
+            // Check the latest step too. After a turn the longer trail
+            // can still point away while the player closes the gap.
+            const bool leaving=(advancing&&
+                (hx-route.back(1).x)*(hx-p.x)+(hz-route.back(1).z)*(hz-p.z)>0.f)||
+                (withdrawing&&!rear_guard);
+            if(gap>11.5f||(gap>8.f&&(p.returning||getting_up(index)))||
+               (gap>formation_range&&leaving)){
+                p.motion.flanking=p.dodge_until=0;
+                p.motion.flank_retry=frames+24;
+                p.returning=p.motion.closing=true;
+                follow();return false;
+            }
+            if(std::fabs(hy-p.y)<3.f)p.returning=false;
+        }
+        if(!riding&&!roving&&!boss_aim.empty()&&gap<(independent?13.f:formation_range)&&
+           std::fabs(hy-p.y)<(independent?3.f:1.6f)&&use_nav&&nav.ready){
+            if(independent&&getting_up(index))return hold_position();
+            const auto* boss=companion_boss(p);
+            if(boss&&!getting_up(index)){
+                auto formation=__builtin_popcount(companion_mask)>=3
+                    ? BossFormation{5.9f,12}
+                    : BossFormation{6.35f,10};
+                if(independent)formation.dodge_range=11.5f;
+                if(dodge_boss(p,index,*boss,hx,hz,formation,out))return true;
+            }
+            if(independent&&!player_under_attack(hx,hy,hz)){
+                const int dir=advancing||withdrawing?-1:take_space(p,index,group,hx,hz,10.5f,boss);
+                if(dir>=0){hold_position();out=DIR_BUTTONS[dir];return true;}
+                if(boss)return fight_boss(*boss);
+                if(last_focus)p.motion.rest_until=frames+20;
+                if(frames<p.motion.rest_until&&gap<10.f)return hold_position();
+            }
+        }
+        if(!fighting)p.motion.flanking=0;
+        // When a boss pins the leader, stagger volleys so the squad
+        // keeps closing between shots.
+        if(!riding&&!boss_aim.empty()&&frames-route.last_step>=5&&
+           std::fabs(hy-p.y)<2.5f&&hd>leash+0.4f&&std::hypot(hx-p.x,hz-p.z)<(melee?5.5f:7.f)&&
+           (frames+index*9)%30<(melee?12u:20u)){
+            if(const auto* boss=companion_boss(p);boss&&std::hypot(boss->x-hx,boss->z-hz)<boss->r+6.f){
+                return fight_boss(*boss);
+            }
+        }
+        // Sloped arenas: hold a firing position while the leader is still.
+        const float formation_radius=spread?resume+0.25f:frames<p.boss_until?5.6f:5.2f;
+        const bool firing_line=!riding&&!roving&&!boss_aim.empty()&&
+            frames-route.last_step>=5&&std::fabs(hy-p.y)<1.6f&&gap<formation_radius;
+        if(firing_line)hd=std::hypot(hx-p.x,hz-p.z);
+        if(hd>(free_roam&&nearby?resume:limit)||(int(frames)<p.disengage_until&&hd>leash))p.returning=true;
+        // Use horizontal spacing on slopes while still separating storeys.
+        const float settled=spread?std::max(5.4f,stop):std::max(5.0f,contact+0.8f);
+        if((nearby&&!p.motion.closing)||((hd<=limit||nearby)&&std::fabs(hy-p.y)<1.5f&&gap<=settled))p.returning=false;
+        // Read the leader's recent travel, not their facing (they may be
+        // firing backwards). Leave a fight early if the gap is opening.
+        if(route.count>=3&&frames-route.last_step<=5&&hd>leash&&hd>(spread?resume:settled)){
+            const auto prev=route.back(2);
+            const float dx=hx-prev.x,dz=hz-prev.z;
+            if(dx*dx+dz*dz>1.6f&&dx*(hx-p.x)+dz*(hz-p.z)>hd)p.returning=true;
+        }
+        // The Brain ends a walk back at 7 units on foot. Stopping short of that
+        // would keep the hero in between: neither home nor free to leave again.
+        if(minds[index].homing&&(!nearby||gap>std::min(resume,minds[index].walk>gap+0.1f?5.8f:6.8f)))
+            p.returning=p.motion.closing=true;
+        if(riding){
+            p.returning=false;
+            // Leave a lane for the player at the gangway. Check the actual
+            // selected stick sector before sidestepping on a narrow deck.
+            const float len=std::hypot(hfx,hfz);
+            if(len>0.1f&&hd<3.7f&&((p.x-hx)*hfx+(p.z-hz)*hfz)>0.78f*hd*len){
+                const float sign=((p.x-hx)*hfz-(p.z-hz)*hfx)>0?1.f:-1.f;
+                const int dir=stick_for(sign*hfz,-sign*hfx);
+                const float yaw=steering_yaw(),sn=std::sin(yaw),cs=std::cos(yaw);
+                const float x=p.x+(DIR_DZ[dir]*sn-DIR_DX[dir]*cs)*1.2f;
+                const float z=p.z+(DIR_DZ[dir]*cs+DIR_DX[dir]*sn)*1.2f;
+                if(deck_at(x,p.y,z)==p.deck&&!wall_between(p.x,p.y,p.z,x,p.y,z)){
+                    out=DIR_BUTTONS[dir];return true;
+                }
+            }
+            // A wide deck is walked on: when the human comes close, give way on the deck.
+            // Closing on us across the deck (both carried alike keep their distance).
+            const bool closing_in=hd<p.motion.ride_gap-0.03f;
+            p.motion.ride_gap=hd;
+            if(brain_on&&closing_in&&hd<std::max(2.2f,contact+1.2f)&&!getting_up(index)){
+                const int dir=stick_for(p.x-hx,p.z-hz);
+                const float yaw=steering_yaw(),sn=std::sin(yaw),cs=std::cos(yaw);
+                for(int turn:{0,1,-1,2,-2}){
+                    const int d=(dir+turn+8)%8;
+                    const float x=p.x+(DIR_DZ[d]*sn-DIR_DX[d]*cs)*1.2f,z=p.z+(DIR_DZ[d]*cs+DIR_DX[d]*sn)*1.2f;
+                    if(std::hypot(x-hx,z-hz)<=hd)continue;
+                    const float x2=p.x+(x-p.x)*1.8f,z2=p.z+(z-p.z)*1.8f;   // and not onto the rim
+                    if(deck_at(x,p.y,z)==p.deck&&deck_at(x2,p.y,z2)==p.deck&&!wall_between(p.x,p.y,p.z,x2,p.y,z2)){out=DIR_BUTTONS[d];return true;}
+                }
+            }
+        }
+        if(!p.returning||hd<8.f)p.regroup_since=0;
+        if(!p.returning)p.lane_since=0;
+        // The human presses toward us and gets nowhere: we are the wall. Step
+        // out of the line, to the side we are already on, for a second.
+        if(brain_on&&!roving&&!riding&&hd<3.f&&std::fabs(hy-p.y)<1.5f&&!getting_up(index)&&
+           (frames<p.motion.aside_until||frames-route.last_step>=15)){
+            const uint32_t push=(drive[anchor]?pl[anchor].held:human_stick[anchor])&(UP|DOWN|LEFT|RIGHT);
+            int pd=0;
+            while(pd<8&&DIR_BUTTONS[pd]!=push)++pd;
+            if(pd<8){
+                const auto v=heading(pd);const float vl=std::max(0.01f,std::hypot(v.x,v.z));
+                const float fx=v.x/vl,fz=v.z/vl,ax=p.x-hx,az=p.z-hz;
+                const float ahead=ax*fx+az*fz,across=ax*fz-az*fx;
+                if((ahead>0.2f||hd<0.4f)&&std::fabs(across)<std::max(1.7f,contact+0.4f)){
+                    if(frames>=p.motion.aside_until)p.motion.aside_until=frames+30;
+                    const float side=std::fabs(across)>0.05f?(across>0?1.f:-1.f):(index&1)?1.f:-1.f;
+                    for(const float s2:{side,-side}){
+                        const int d=stick_for(s2*fz,-s2*fx);
+                        if(room_to_step(p,heading(d),0.8f)){out=DIR_BUTTONS[d];return true;}
+                    }
+                }
+            }
+        }
+        if(fighting&&!advancing&&nearby&&!p.returning&&!getting_up(index)&&!player_under_attack(p.x,p.y,p.z)){
+            const int dir=take_space(p,index,group,hx,hz,resume);
+            if(dir>=0){hold_position();out=DIR_BUTTONS[dir];return true;}
+        }
+        // The rear guard can be forced up against a wing while the human
+        // runs back through the party. Also give the human personal space when
+        // stopped, even for a single companion.
+        const bool squeezed=travelling&&!advancing&&group.nearest<0.55f;
+        const bool crowding_human=!roving&&contact>0.f&&!fighting&&nearby&&!p.returning&&!riding&&frames-route.last_step>=10&&
+            gap<std::max(3.2f,contact+1.1f)&&use_nav&&nav.ready;
+        if(((free_roam&&!roving&&!fighting&&nearby&&group.peers&&!p.returning&&(frames-route.last_step>=10||squeezed))||crowding_human)&&
+           !getting_up(index)){
+            const int dir=make_room(p,index,group,hx,hy,hz,resume-0.1f);
+            if(dir>=0){hold_position();out=DIR_BUTTONS[dir];return true;}
+        }
+        // A stopped leader plus a front-line ally can fill a whole corridor.
+        // Let the second rank cover them while they fight. Never anchor here
+        // if the human is leaving, out of sight or calling the party back.
+        const bool second_rank=!riding&&!roving&&gap>stop&&gap<(p.motion.covering?9.2f:8.4f)&&std::fabs(hy-p.y)<1.5f&&
+            frames-route.last_step>=8&&hero_in_lane(p,index,hx-p.x,hz-p.z,gap)&&
+            (!use_nav||!nav.ready||!wall_between(p.x,p.y,p.z,hx,hy,hz));
+        p.motion.covering=second_rank;
+        // One rear guard can cover the departing player in short bursts.
+        // Only shoot from the current position and rejoin before falling behind.
+        if(p.returning&&!second_rank&&rear_guard&&gap<6.f&&nearby&&!riding&&
+           boss_aim.empty()&&(frames%12)<4&&!getting_up(index)){
+            for(const auto& e:enemies){
+                if(e.victim!=anchor||e.generator>=0||!can_target(p,e)||resting_target(p,e)||
+                   std::fabs(e.y-p.y)>2.f)continue;
+                const float x=e.x-p.x,z=e.z-p.z;
+                const float d=std::hypot(x,z);
+                if(d>k.ranged_reach+e.r||x*(hx-p.x)+z*(hz-p.z)>=0||
+                   x*p.face_x+z*p.face_z<0.91f*d*std::hypot(p.face_x,p.face_z)||
+                   food_in_line(p,e.x,e.z)||(nav.ready&&use_nav&&wall_between(p.x,p.y,p.z,e.x,e.y,e.z)))continue;
+                p.focus=e.id;out=FIGHT;return true;
+            }
+        }
+        // Walking home under attack: strike whoever blocks the way, and turn on
+        // a pursuer in short bursts.
+        bool defending=false;
+        if(p.returning&&minds[index].homing&&!getting_up(index))for(const auto& e:enemies){
+            if(e.generator>=0||e.critter||e.victim!=int(index)||std::fabs(e.y-p.y)>2.f||!can_target(p,e)||resting_target(p,e))continue;
+            const float x=e.x-p.x,z=e.z-p.z;
+            if(std::hypot(x,z)<=k.melee_reach+e.r&&(x*(hx-p.x)+z*(hz-p.z)>0.f||(frames+index*9)%30<12)){defending=true;break;}
+        }
+        if(p.returning&&!second_rank&&!defending){
+            // In a narrow lane the grid can mark a cell blocked while
+            // another hero is passing through. Match the leader's actual
+            // line when we are already on a continuous, straight stretch.
+            if(!spread&&hd>6.f&&frames-route.last_step<=8&&route.count>=5&&!p.deck&&!route.deck&&use_nav&&nav.ready&&frames>=p.lane_retry){
+                const auto& trail=route;
+                for(unsigned i=4;i<trail.count;++i){
+                    const auto a=trail.back(i);
+                    const float ax=a.x-p.x,az=a.z-p.z;
+                    if(a.moving||ax*ax+az*az>1.f||std::fabs(a.y-p.y)>1.f)continue;
+                    const auto b=trail.back(i-4);
+                    const float dx=b.x-p.x,dz=b.z-p.z,d=std::hypot(dx,dz);
+                    if(d<3.f||d>5.5f)break;
+                    bool straight=true;
+                    for(unsigned j=1;j<=4;++j){
+                        const auto q=trail.back(i-j);
+                        const float t=j*0.25f;
+                        if(q.moving||std::fabs(q.y-p.y)>1.5f||
+                           std::hypot(q.x-a.x-(b.x-a.x)*t,q.z-a.z-(b.z-a.z)*t)>0.6f||
+                           p.kept_columns.count(column_key(int(std::floor(q.x/cell)),int(std::floor(q.z/cell))))){
+                            straight=false;break;
+                        }
+                    }
+                    const int lane_dir=stick_for(dx,dz);
+                    const auto step=heading(lane_dir);
+                    if(straight&&!wall_between(p.x,p.y,p.z,b.x,b.y,b.z)&&
+                       corridor(p,cell_of(p.x,p.z,p.y),p.x+step.x,p.z+step.z,0,false)){
+                        if(!p.lane_since||std::hypot(p.x-p.lane_x,p.z-p.lane_z)>1.f){
+                            p.lane_since=frames;p.lane_x=p.x;p.lane_z=p.z;
+                        }else if(frames-p.lane_since>=10){
+                            p.lane_retry=frames+30;p.lane_since=0;break;
+                        }
+                        p.target=-3;p.tx=b.x;p.tz=b.z;p.goal_y=b.y;
+                        p.path.clear();p.replan_in=0;
+                        p.dir=lane_dir;out=DIR_BUTTONS[p.dir];
+                        return true;
+                    }
+                    break;
+                }
+            }
+            follow();return false;
+        }
+            // Hazard avoidance: immediately step clear of Death (without anti-Death) or active floor traps.
+            if(!riding&&!getting_up(index)&&use_nav&&nav.ready){
+                for(const auto& e:enemies){
+                    if(e.kind!=0x1B||can_target(p,e)||std::fabs(e.y-p.y)>2.5f)continue;
+                    const float dx=p.x-e.x,dz=p.z-e.z,d=std::hypot(dx,dz);
+                    if(d<4.5f+e.r&&d>0.05f){
+                        const int dir=steer_walk(p,cell_of(p.x,p.z,p.y),dx,dz,false);
+                        if(dir>=0){hold_position();out=DIR_BUTTONS[dir];return true;}
+                    }
+                }
+                for(size_t slot:hazard_slots){
+                    const auto& tr=items[slot];
+                    if(!active_trap(tr)||std::fabs(tr.y-p.y)>2.f)continue;
+                    const float dx=p.x-tr.x,dz=p.z-tr.z,d=std::hypot(dx,dz);
+                    if(d<2.1f&&d>0.05f){
+                        const int dir=steer_walk(p,cell_of(p.x,p.z,p.y),dx,dz,false);
+                        if(dir>=0){hold_position();out=DIR_BUTTONS[dir];return true;}
+                    }
+                }
+            }
+            // Threats: monsters near the human (or on the companion), bosses, generators of the group's area.
+        const Enemy *tgt=nullptr;float tgt_score=1e9f,tgt_d=1e9f;int crowd=0;
+        bool clear=false,ready_shot=false;
+        enum { Warrior, Valkyrie, Wizard, Archer, Dwarf, Knight, Sorceress, Jester };
+        const float reach=melee?k.melee_reach:archetype==Archer?
+            std::max(k.ranged_reach,std::min(k.engage,k.ranged_reach+1.5f)):k.ranged_reach;
+        const bool covering=second_rank||rear_guard||distress||team_strike||(team.searching&&!roving);
+        const bool guarding=archetype==Knight&&hd<=leash&&!roving;
+        // Keep the best clear shot in each direction. This lets a Wizard aim into
+        // a pack and a Dwarf pick a crowded swing without pairing every monster.
+        struct Pack { const Enemy* best; float score,distance; int count; };
+        std::array<Pack,8> packs{};
+        const bool seek_pack=!distress&&(archetype==Wizard||archetype==Dwarf);
+        for(const auto &e:enemies) {
+            if(!can_target(p,e))continue;
+            if(std::fabs(e.y-p.y)>3.f||resting_target(p,e))continue;
+            const float radius=e.generator>=0?1.f:e.r;
+            const float radius_limit=std::max({6.f,k.engage,reach})+radius;
+            // Nothing to gain at a locked door: whatever is behind it is out of reach.
+            if(brain_on&&!shut.empty()&&behind_door(p.x,p.y,p.z,e.x,e.z))continue;
+            const float dx=e.x-p.x,dz=e.z-p.z;
+            if(dx*dx+dz*dz>radius_limit*radius_limit)continue;
+            const float dc=std::hypot(dx,dz)-radius,dh=std::hypot(e.x-hx,e.z-hz);
+            const bool visible=!use_nav||!nav.ready||!wall_between(p.x,p.y,p.z,e.x,e.y,e.z);
+            if(visible&&dc<6&&e.generator<0)++crowd;
+            if(dc>reach&&(riding||dc>k.engage))continue;
+            if(dh>k.guard&&dc>4.f)continue;
+            // Not to be fought from the squad's floor (across a moat, behind a fence,
+            // up on a balcony): no chase, however near it looks.
+            if(brain_on&&(dc>reach||!visible)&&p.anchor>=0&&p.anchor<4&&squad_floor[p.anchor].live&&
+               !reach_foe(squad_floor[p.anchor],e,melee).ok)continue;
+            // Called home (LT): fight from the slot, chase only what goes for the leader.
+            if(brain_on&&(minds[index].recalled||frames<minds[index].home_until)&&dc>reach&&e.victim!=anchor)continue;
+            // A failed route delays pursuit, not a shot from where we stand.
+            if(int(frames)<p.disengage_until&&dc>2.f&&(!visible||dc>reach))continue;
+            // The leader is walking on: keep up. Only the leader's attacker and
+            // one on us in reach are worth a stop.
+            if(leaving_us&&!((e.victim==anchor&&dh<6.f)||(e.victim==int(index)&&dc<=reach)))continue;
+            const bool danger=e.generator<0&&dh<3.f;
+            const bool avenge=avenger_target&&e.id==avenger_target&&e.victim==anchor;
+            float score=free_roam?0.55f*dh+dc:dh+(melee?0.8f:0.4f)*dc;
+            if(danger)score-=distress?9.f:3.f;
+            // EN_CR_PLAYER identifies the intended victim. Prioritize a
+            // committed attacker over a passer-by, especially during rescues.
+            if(e.victim==anchor&&dh<5.f)score-=distress?4.f:1.5f;
+            if(e.generator>=0)score+=distress?5.f:dh<3.5f?5.f:-3.5f;
+            if(avenge)score-=distress?10.f:5.f;
+            if(rear_guard&&e.victim==anchor)score-=3.f;
+            if(!distress&&!avenge){
+                // A class preference never overrides a blocked shot or a rescue.
+                switch(archetype){
+                case Warrior:   // Hold the front against large bodies and anything in reach.
+                    if(e.generator<0)score-=(e.r>=1.25f?2.f:0.f)+(dc<=reach?1.f:0.f);
+                    break;
+                case Valkyrie:  // Intercept an attacker before it reaches the leader.
+                    if(e.victim==anchor&&dh<6.f)score-=3.f;
+                    break;
+                case Wizard:
+                    if(e.generator>=0&&dh>=4.f&&dc<=reach)score-=3.f;
+                    break;
+                case Archer:    // Pick off threats outside the front rank.
+                    if(dc>k.melee_reach&&dc<=reach&&e.generator<0)score-=1.5f;
+                    break;
+                case Dwarf:
+                    if(dc<=reach&&e.generator<0)score-=1.5f;
+                    break;
+                case Knight:    // Guard the immediate area even against an uncommitted monster.
+                    if(e.generator<0)score-=0.8f*std::max(0.f,5.f-dh);
+                    break;
+                case Sorceress:
+                    if(e.generator<0){
+                        const float life=target_life(e.id,0);
+                        if(life>0.f&&life<100.f)score-=3.f*(1.f-life/100.f);
+                    }
+                    break;
+                case Jester:    // Draw off an enemy that is already chasing us.
+                    if(e.victim==int(index))score-=2.f;
+                    break;
+                }
+            }
+            // Share ordinary mobs. Concentrate fire on large targets and emergencies.
+            if(!avenge&&!(distress&&danger)&&(free_roam||!danger)&&e.generator<0&&e.r<1.5f)
+                for(unsigned j=0;j<4;++j)if(j!=index&&is_comp(j)&&pl[j].focus==e.id)score+=8.f;
+            // Finish a clear engagement rather than crossing another
+            // hero's lane to chase a marginally closer target.
+            if(last_focus==e.id)score-=2.f;
+            if(roving&&e.id==minds[index].intent.target)score-=6.f;
+            if(dc<=reach)score-=1.f;
+            // Prefer a usable shot to a high-priority target behind cover
+            // or food. Keep the latter as a fallback for pathing/sidesteps.
+            const bool cover_shot=melee&&dc<=k.ranged_reach&&(covering||(guarding&&dh<=k.ranged_reach));
+            const bool ready=visible&&(dc<=reach||cover_shot||(fighting&&dc<=k.engage))&&!shot_obstructed(p,e.x,e.z,e.generator,melee&&dc<=reach);
+            if(ready_shot&&!ready)continue;
+            if(!visible)score+=12.f;
+            if((!visible||dc>reach)&&e.id==p.blocked_focus&&frames<p.retry_focus)continue;
+            if(seek_pack&&ready&&dc<=reach&&e.generator<0){
+                // Eight world-space sectors, independent of camera and player order.
+                const float x=std::fabs(dx),z=std::fabs(dz);
+                const int sector=x<0.4142f*z?int(dz>0):z<0.4142f*x?2+int(dx>0):4+2*int(dx>0)+int(dz>0);
+                auto &pack=packs[sector];
+                if(++pack.count==1||score<pack.score){pack.best=&e;pack.score=score;pack.distance=dc;}
+            }
+            if(ready!=ready_shot||score<tgt_score){tgt_score=score;tgt=&e;tgt_d=dc;clear=visible;ready_shot=ready;}
+        }
+        if(seek_pack)for(const auto& pack:packs)if(pack.count>=2){
+            const float score=pack.score-1.5f*std::min(2,pack.count-1);
+            if(score<tgt_score){tgt=pack.best;tgt_d=pack.distance;tgt_score=score;}
+        }
+        const bool hungry=p.hp<k.eat_health;
+        // Emergency food can bypass the wait, but never a human's claim.
+        if(!riding&&int(frames)>=p.disengage_until&&hungry&&(crowd==0||p.hp<k.retreat_health)) {
+            const Item *best=nullptr;float bd=10;
+            for(size_t slot:food_slots){
+                const auto& i=items[slot];if(std::fabs(i.y-p.y)>=3)continue;
+                const float d=std::hypot(i.x-p.x,i.z-p.z);
+                if(d>=bd||!available(i)||std::hypot(i.x-hx,i.z-hz)>leash)continue;
+                if(passed_over(i,p,d)){bd=d;best=&i;}
+            }
+            if(best){p.pickup=p.target=best->index;p.tx=best->x;p.tz=best->z;p.goal_y=best->y;return false;}
+        }
+        if(!riding&&!roving&&(firing_line||hd<=leash+0.4f)&&(!tgt||!clear||tgt_d>reach)&&!boss_aim.empty()){
+            if(const auto* boss=companion_boss(p)){
+                return fight_boss(*boss);
+            }
+        }
+        // Only replenish an empty inventory in a lull, after the humans pass.
+        if(!riding&&int(frames)>=p.disengage_until&&!tgt&&p.potions==0&&crowd==0) {
+            const Item *best=nullptr;float bd=k.potion_range;
+            for(size_t slot:potion_slots){
+                const auto& i=items[slot];if(std::fabs(i.y-p.y)>=3)continue;
+                const float d=std::hypot(i.x-p.x,i.z-p.z);
+                if(d<bd&&available(i)&&std::hypot(i.x-hx,i.z-hz)<leash&&passed_over(i,p,d)){bd=d;best=&i;}
+            }
+            if(best){p.pickup=p.target=best->index;p.tx=best->x;p.tz=best->z;p.goal_y=best->y;return false;}
+        }
+        // Low and pressed: back to the human (their side of the fight).
+        if(!riding&&!defending&&p.hp<k.retreat_health&&crowd>0&&hd>std::max(1.5f,contact+0.25f)){p.target=-3;p.tx=hx;p.tz=hz;p.goal_y=hy;return false;}
+        // Abilities. Magic: a potion for a crowd, or thrown (Magic+Fight) at a boss or spawner out of reach.
+        if(tgt)p.focus=tgt->id;
+        if(can_cast(p,index)) {
+            const bool rescue=!roving&&(distress||human_hp<k.eat_health)&&hd<3.f;
+            const int magic_min=std::max(2,int(k.magic_crowd)+(rescue?-2:0));
+            if(crowd>=magic_min){out=cast_magic(p,index);return true;}
+            // Keep the last potion for protection when the player is wounded.
+            if(clear&&(p.potions>1||human_hp>=k.eat_health)&&
+               (tgt->r>=1.5f||tgt->generator>=0)&&
+               (tgt->x-p.x)*p.face_x+(tgt->z-p.z)*p.face_z>
+                   0.9f*std::hypot(tgt->x-p.x,tgt->z-p.z)*std::hypot(p.face_x,p.face_z)&&tgt_d>k.melee_reach&&tgt_d<8&&!food_in_line(p,tgt->x,tgt->z)) {
+                // Never queue Fight beyond the tick that validated the throw.
+                out=cast_magic(p,index,true);return true;
+            }
+        }
+        if(tgt) {
+            const float ex=tgt->x-p.x,ez=tgt->z-p.z,el=std::hypot(ex,ez),fl=std::hypot(p.face_x,p.face_z);
+            // Check the projected landing column, wall clearance and leash before
+            // committing to a lateral step. Fall back to firing when cornered.
+            auto evade=[&](float away,float side){
+                if(el<0.01f)return false;
+                // Validate the actual eight-way stick sector, including camera rotation.
+                const int dir=stick_for(-away*ex-side*ez,-away*ez+side*ex);
+                const auto step=heading(dir);
+                const float x=p.x+step.x*1.5f,z=p.z+step.z*1.5f;
+                if(std::hypot(x-hx,z-hz)>limit)return false;
+                for(unsigned j=0;j<4;++j)if(group.peers&(1u<<j)){
+                    const auto& q=rider_pos[j];
+                    if(std::hypot(x-q.x,z-q.z)<std::min(std::hypot(p.x-q.x,p.z-q.z),contact_distance(index,j)+0.5f))
+                        return false;
+                }
+                if(!corridor(p,cell_of(p.x,p.z,p.y),x,z,cell_of(x,z,p.y),true))return false;
+                p.target=-5;p.tx=x;p.tz=z;p.path.clear();p.replan_in=0;
+                // Break even a successful retreat into bursts. Otherwise a
+                // closely pursuing monster can keep a ranged hero running forever.
+                if((p.evade_steps+=elapsed)>=6u){
+                    p.evade_steps=0;p.volley_until=frames+10u;
+                }
+                out=DIR_BUTTONS[dir];return true;
+            };
+            // Dodge incoming melee/charge lunges (actions 0x0C..0x1B) aimed at us.
+            if(!riding&&!distress&&clear&&tgt->generator<0&&tgt->victim==int(index)&&
+               tgt->action>=0x0Cu&&tgt->action<=0x1Bu&&tgt_d<2.8f&&frames>=p.volley_until&&(!melee||p.hp<k.eat_health)){
+                const float side=((hx-p.x)*ez-(hz-p.z)*ex)>=0.f?-1.f:1.f;
+                if(evade(0.45f,side)||evade(0.45f,-side))return true;
+            }
+            // Ranged classes keep their distance from monsters (not spawners), while staying near the human.
+            if(!riding&&!withdrawing&&!distress&&!team_strike&&clear&&!melee&&tgt->generator<0&&
+               hd<leash+2&&frames>=p.volley_until&&(!fighting||tgt_d<1.5f)) {
+                // Choose a deterministic flanking side away from the human's line of fire.
+                const float cross=(hx-tgt->x)*(p.z-tgt->z)-(hz-tgt->z)*(p.x-tgt->x);
+                const float side=std::fabs(cross)>0.25f?(cross>0.f?1.f:-1.f):(((frames/45+index)&1)?1.f:-1.f);
+                // Archer backs into a diagonal firing lane. Jester circles in
+                // short bursts, then holds for a volley like the other shooters.
+                const float spacing=k.keep_away+(archetype==Archer?1.f:archetype==Jester?0.5f:0.f);
+                if(tgt_d<std::min(reach*0.8f,spacing)){
+                    // At contact distance clear the body before trying to flank.
+                    if(tgt_d>=1.f){
+                        if(archetype==Archer&&evade(1.f,side*0.75f))return true;
+                        if(archetype==Jester&&(evade(0.f,side)||evade(0.f,-side)))return true;
+                    }
+                    if(evade(1.f,0.f)||evade(0.7f,-side*0.7f))return true;
+                }
+            }
+            // Don't all converge on the same monster. If another hero is
+            // already in striking distance, support them from our own lane.
+            const bool support_range=melee&&clear&&el>0.01f&&tgt_d>reach&&tgt_d<=k.ranged_reach;
+            // Stay beside the leader when guarding or covering a withdrawal.
+            bool covered=covering||(guarding&&std::hypot(tgt->x-hx,tgt->z-hz)<=k.ranged_reach);
+            if(support_range&&!covered)
+                for(unsigned j=0;j<4;++j)if(group.peers&(1u<<j)){
+                    const auto& q=rider_pos[j];
+                    // Also cover an ally approaching the target if closing
+                    // another step would squeeze us into the same lane.
+                    const float next=std::hypot(q.x-p.x-ex/el,q.z-p.z-ez/el);
+                    if(std::hypot(q.x-tgt->x,q.z-tgt->z)<=reach+tgt->r+0.6f||
+                       (next<contact_distance(index,j)+0.75f&&next<std::hypot(q.x-p.x,q.z-p.z))){
+                        covered=true;break;
+                    }
+                }
+            // Melee heroes close in to cleave rather than throwing slow shots from 8u away,
+            // unless covering a withdrawal, blocked by an ally, riding, or hitting a nearby spawner.
+            const bool melee_throw=support_range&&(covered||hero_in_lane(p,index,ex,ez,el)||riding||withdrawing||
+                (tgt->generator>=0&&tgt_d<=k.ranged_reach));
+            const bool shoot_from_here=(!melee&&fighting&&clear&&tgt_d<=k.engage)||melee_throw;
+            if(clear&&(tgt_d<=reach||shoot_from_here)) {
+                if(p.evade_steps){p.evade_steps=0;p.volley_until=frames+10;}
+                p.path.clear();p.dir=-1;p.edge_frames=0;p.edge_total=0;p.px=p.x;p.pz=p.z;
+                const float alignment=last_focus==tgt->id&&(p.held&FIGHT)?0.80f:0.86f;
+                const bool facing=el<0.3f||(fl>=0.1f&&(ex*p.face_x+ez*p.face_z)/(el*fl)>alignment);
+                if(!facing){
+                    const int aim=stick_for(ex,ez);
+                    const auto step=heading(aim);
+                    if((riding&&deck_at(p.x+step.x,p.y,p.z+step.z)!=p.deck)||
+                       !corridor(p,cell_of(p.x,p.z,p.y),p.x+step.x*0.6f,p.z+step.z*0.6f,0,false))
+                        return hold_position();
+                    out=DIR_BUTTONS[aim];
+                    return true;
+                }
+                if(shot_obstructed(p,tgt->x,tgt->z,tgt->generator,melee&&tgt_d<=reach)) {   // never shoot food or blocked props: step to the side
+                    ++cstats[index].blocked_shots;
+                    if(riding)return hold_position();
+                    const float side=(index&1)?1.f:-1.f;
+                    if(evade(0.f,side)||evade(0.f,-side))return true;
+                    return hold_position();
+                }
+                // Turbo (Fight+Turbo, src/game/player_action.c command 12): a full gauge on a crowd or a boss, 60 on a
+                // boss or spawner. Deliberately allow safe Team-Turbo combos when the human anchor is ready ahead.
+                const bool ally_ahead=combo_partner_ahead(p);
+                const bool big=tgt->r>=1.5f||tgt->generator>=0;
+                const bool team_combo=ally_ahead&&team.turbo_ready&&!distress&&p.hp>=k.retreat_health&&human_hp>=k.eat_health&&
+                    p.rage>=60.f&&(crowd>=3||big||!boss_aim.empty())&&gap<=4.5f&&std::fabs(hy-p.y)<2.5f&&
+                    r32(self+0x610)==0&&r32(self+0x634)!=0&&!(r32(self+0xFC)&0x400u)&&
+                    fl>=0.1f&&((hx-p.x)*p.face_x+(hz-p.z)*p.face_z)>=0.75f*std::max(0.1f,gap)*fl;
+                if((ally_ahead&&!team_combo)||last_focus!=tgt->id)p.turbo_until=-1;
+                // A vulnerable player surrounded by two close enemies needs
+                // help now, even when a third monster is outside the pack.
+                const bool protect=(distress||team_strike)&&crowd>=2&&
+                    std::hypot(tgt->x-hx,tgt->z-hz)<3.f;
+                const bool turbo=(!ally_ahead||team_combo)&&((p.rage>=100&&(crowd>=std::max(2,int(k.turbo_crowd))||protect))||(p.rage>=60&&(big||team_combo)));
+                if(turbo&&p.turbo_until<int(frames)&&can_team_turbo(index)){
+                    p.turbo_until=int(frames)+30;++cstats[index].turbos;
+                }
+                if(p.turbo_until>=int(frames)){out=FIGHT|TURBO;return true;}
+                out=FIGHT; // The guest repeats attacks while held.
+                return true;
+            }
+            // Allow ranged fire from formation, but do not pursue beyond striking distance.
+            // Frontliners actively step between a pursuing monster and the human.
+            // Holding ground for a fight that never comes in reach: go to it.
+            if(brain_on&&fighting&&tgt_d>reach&&frames-p.motion.last_step>=45&&frames>=p.motion.press_until)p.motion.press_until=frames+60;
+            const bool pressing=brain_on&&frames<p.motion.press_until;
+            if(!riding&&!roving&&!defending&&!second_rank&&(!fighting||pressing)&&!withdrawing&&!team.searching&&!leaving_us&&tgt_d<=k.engage&&std::hypot(tgt->x-hx,tgt->z-hz)<=limit+reach) {
+                p.target=-4;p.tx=tgt->x;p.tz=tgt->z;p.goal_y=tgt->y;
+                if(melee&&tgt->generator<0&&tgt->victim==anchor){
+                    const float ihx=hx-tgt->x,ihz=hz-tgt->z,ihd=std::hypot(ihx,ihz);
+                    if(ihd>0.5f&&ihd<6.f){
+                        const float bias=std::min(1.1f,0.35f*ihd);
+                        p.tx+=ihx/ihd*bias;p.tz+=ihz/ihd*bias;
+                    }
+                }
+                return false;
+            }
+        }
+        if(roving){
+            const auto& in=minds[index].intent;
+            if(frames<minds[index].stand_until)return hold_position();
+            if(const auto* prey=chases(in)?find_enemy(in.target):nullptr){
+                p.focus=prey->id;p.target=-4;p.tx=prey->x;p.tz=prey->z;
+                p.goal_y=ground_under(prey->x,prey->y,prey->z);
+                // Off the squad's floor: shoot from the spot that has a clear line.
+                if(p.anchor>=0&&p.anchor<4&&squad_floor[p.anchor].live){
+                    const auto& v=reach_foe(squad_floor[p.anchor],*prey,melee);
+                    if(v.ok&&(std::fabs(v.x-prey->x)>0.5f||std::fabs(v.z-prey->z)>0.5f)){p.tx=v.x;p.tz=v.z;p.goal_y=v.y;}
+                }
+                return false;
+            }
+            p.focus=0;
+            if(std::hypot(in.place.x-p.x,in.place.z-p.z)>1.2f||std::fabs(in.place.y-p.y)>2.f){
+                p.target=-9;p.tx=in.place.x;p.tz=in.place.z;p.goal_y=in.place.y;
+                return false;
+            }
+            return hold_position();
+        }
+        if(riding||second_rank||(fighting&&nearby&&gap<resume&&!leaving_us))return hold_position();
+        if(p.motion.closing){follow();return false;}
+        // Give unchosen transporters room when the squad is idling.
+        if(!transport_slots.empty()&&!p.deck&&!r32(self+P_TRANSPORT_WAIT))for(auto slot:transport_slots){
+            const auto& pad=items[slot];
+            if(std::fabs(pad.y-p.y)>1.5f)continue;
+            const float dx=p.x-pad.x,dz=p.z-pad.z;
+            if(dx*dx+dz*dz>3.5f*3.5f||dx*(hx-p.x)+dz*(hz-p.z)<0)continue;
+            const int dir=steer_walk(p,cell_of(p.x,p.z,p.y),dx,dz,false);
+            if(dir>=0){hold_position();out=DIR_BUTTONS[dir];return true;}
+        }
+        // A ranged boss can push a hero just outside the last hittable
+        // surface. Close that gap on open ground while the player holds.
+        if(!boss_aim.empty()&&nearby&&frames-route.last_step>=10&&
+           (frames<p.motion.approach_until||frames-p.motion.last_step>=12)&&
+           use_nav&&nav.ready&&!getting_up(index)&&!companion_boss(p)){
+            if(const auto* point=companion_boss(p,5.f)){
+                const float dx=point->x-p.x,dz=point->z-p.z;
+                const Cell here=cell_of(p.x,p.z,p.y);
+                const int dir=steer_walk(p,here,dx,dz,false);
+                if(dir>=0){
+                    const auto v=heading(dir);
+                    const float x=p.x+1.5f*v.x,z=p.z+1.5f*v.z;
+                    if(std::hypot(x-hx,z-hz)<formation_range&&
+                       corridor(p,here,x,z,cell_of(x,z,p.y),true)){
+                        if(frames>=p.motion.approach_until)p.motion.approach_until=frames+8;
+                        hold_position();out=DIR_BUTTONS[dir];return true;
+                    }
+                }
+            }
+        }
+        if(!free_roam&&group.peers&&nearby&&frames-route.last_step>=6&&use_nav&&nav.ready&&
+           !r32(self+P_TRANSPORT_WAIT)&&!r32(self+P_TRANSPORT_FADE)){
+            const int dir=make_room(p,index,group,hx,hy,hz,resume-0.08f);
+            if(dir>=0){hold_position();out=DIR_BUTTONS[dir];return true;}
+        }
+        p.path.clear();p.dir=-1;p.edge_frames=0;p.edge_total=0;p.px=p.x;p.pz=p.z;
+        out=0;return true;
+    }
+    uint32_t play(Player &p,unsigned index) {
+        if(use_nav&&nav.ready) {
+            const int cx=int(std::floor(p.x/cell)),cz=int(std::floor(p.z/cell)),col=column(cx,cz);
+            if(col>=0) {
+                bool known=false;for(const float f:nav.floors[size_t(col)])if(std::fabs(f-p.y)<1.0f)known=true;
+                if(!known&&!p.deck&&!p.waiting_for){add_floor(col,p.y);nav.steps.clear();nav.mover_steps.clear();}
+            }
+        }
+        const Cell here=cell_of(p.x,p.z,p.y);
+        if(!is_comp(index)&&goal=="finish"&&!boss_level()){
+            // A long detour is useful while it reveals new ground. Counting
+            // waypoints on every replan also rewards running the same loop.
+            if(++strikes[sector(here)]==1)p.no_progress=0;
+        }
         visited.insert(here);blocked_cells.erase(here);
+        if(pause_for&&!is_comp(index)&&state_frames%(pause_every+pause_for)>=pause_every)return 0;
         if(hold>>index&1u)return 0;   // "hold": this player stands still (split-screen separation runs)
-        for(const auto &i:items)if(std::hypot(i.x-p.x,i.z-p.z)<(solid(i)?2.5f:1.2f)&&std::fabs(i.y-p.y)<4)items_visited.insert(i.index);
+        if(stop_at&&!is_comp(index)&&frames>=stop_at)return 0;   // "stop_at": the leader stops for good
+        // Only the scripted explorer uses the visited-item set.
+        if(!script.empty())for(const auto& i:items){
+            const float dx=i.x-p.x,dz=i.z-p.z,r=solid(i)?2.5f:1.2f;
+            if(dx*dx+dz*dz<r*r&&std::fabs(i.y-p.y)<4)items_visited.insert(i.index);
+        }
         if(mode=="probe") {
             // Eight directions, 45 frames each, without and with Fight; log the motion.
             const int step=p.probe_step/45,phase=p.probe_step%45;
@@ -564,12 +5132,57 @@ class Bot final : public gdl::ReplayBot {
         // everyone; otherwise the first playing bot leads and the others share its
         // target (or walk to it when they have fallen behind), which keeps the group
         // inside one screen.
+        const Enemy *near=nullptr;float near_d=1e9f;
+        bool winding_up=false;
+        float catchup_gap=0;
+        if(is_comp(index)){
+            const int old=p.target;
+            uint32_t out=0;
+            if(companion_decide(p,index,out)){
+                p.regroup_since=0;
+                p.motion.escape_until=0;
+                return out;
+            }
+            if(p.target==-3&&p.returning&&p.anchor>=0){
+                const auto& leader=rider_pos[p.anchor];
+                catchup_gap=std::hypot(leader.x-p.x,leader.z-p.z);
+                // A power attack can immobilise a hero for longer than
+                // the blocked-edge timeout. Keep aiming without learning a wall.
+                const auto self=G_PLAYERS+PLAYER_STRIDE*index;
+                winding_up=catchup_gap>=formation_range&&(getting_up(index)||
+                    (r32(self+P_ACTION_CLASS)>=2&&rf(self+P_SPEED_FACTOR)<0.3f));
+                if(winding_up)p.motion.escape_until=0;
+            }
+            if(winding_up||p.target!=-3||!p.returning)p.regroup_since=0;
+            else if(!p.regroup_since||std::hypot(p.x-p.regroup_x,p.z-p.regroup_z)>1.6f){
+                p.regroup_since=frames;p.regroup_x=p.x;p.regroup_z=p.z;
+            }else if(frames-p.regroup_since>=18&&p.edge_frames<4){
+                // A sustained push against one edge is already being timed
+                // below. Let it record the blockage so A* can take a detour.
+                // Step off the failed line before trying the moving goal again.
+                // Do not blacklist a passage for other heroes caught in a crowd.
+                return escape_step(p,here,p.tx-p.x,p.tz-p.z,6);
+            }
+            if(frames<p.motion.escape_until){
+                const int dir=stick_for(p.motion.escape.x,p.motion.escape.z);
+                const auto step=heading(dir);
+                if(p.target==old&&corridor(p,here,p.x+step.x*0.72f,p.z+step.z*0.72f,0,false))
+                    return DIR_BUTTONS[dir];
+                p.motion.escape_until=0;
+            }
+            if(old!=p.target||std::hypot(p.planned_x-p.tx,p.planned_z-p.tz)>2.f){
+                p.path.clear();p.replan_in=0;p.edge_total=p.edge_frames=0;
+            }
+        }
+        else {
+        if(held_exit(index)>=0)return 0;
+        if(goal=="finish"&&r32(G_PLAYERS+PLAYER_STRIDE*index+P_ACTION)==0x62)return 0;
         int exit_wait=-1,leader=-1;
         const uint32_t item_base=r32(G_ITEMS);
         for(unsigned j=0;j<4;++j) {
             const uint32_t Q=G_PLAYERS+PLAYER_STRIDE*j;
             if(int(r32(Q+P_STATE))==PS_ON_EXIT&&ptr(r32(Q+P_ON_ITEM))&&ptr(item_base))exit_wait=int((r32(Q+P_ON_ITEM)-item_base)/ITEM_STRIDE);
-            if(leader<0&&drive[j]&&!(hold>>j&1u)&&pl[j].state==PS_PLAY)leader=int(j);
+            if(leader<0&&drive[j]&&!is_comp(j)&&!(hold>>j&1u)&&pl[j].state==PS_PLAY)leader=int(j);
         }
         bool follow=false;
         if(exit_wait>=0&&find_item(exit_wait)) {
@@ -584,26 +5197,36 @@ class Bot final : public gdl::ReplayBot {
             follow=true;
         }
         const Item *t=p.target>=0?find_item(p.target):nullptr;
-        if(follow){if(t){p.tx=t->x;p.tz=t->z;}}
+        if(follow){if(t){p.tx=t->x;p.tz=t->z;p.goal_y=t->y;}}
         else if(p.target<=-2||(p.target>=0&&!t)||(p.target>=0&&t&&!(t->cls==9)&&items_visited.count(p.target))||(t&&!is_exit(*t)&&p.target_frames>1200))choose_target(p);
-        else if(t){p.tx=t->x;p.tz=t->z;}
-        const float dist=std::hypot(p.tx-p.x,p.tz-p.z);
+        else if(t){p.tx=t->x;p.tz=t->z;p.goal_y=t->y;}
+        const float dist=std::hypot(p.tx-p.x,p.tz-p.z)+(goal=="finish"&&!boss_level()?std::fabs(p.goal_y-p.y):0.f);
         if(!follow) {
             if(p.target==-1&&(dist<1.5f||p.target_frames>300))choose_target(p);
             ++p.target_frames;
-            if(visited.size()!=p.visited_mark){p.visited_mark=visited.size();p.no_progress=0;}   // still finding new ground
+            if(goal!="finish"&&visited.size()!=p.visited_mark){p.visited_mark=visited.size();p.no_progress=0;}
             if(dist<p.target_best-0.5f){p.target_best=dist;p.no_progress=0;}
-            else if(++p.no_progress>750) { // 25 s without new ground or getting closer: try something else for a while
+            else if(++p.no_progress>(goal=="finish"&&p.guide.empty()?180:750)) {
                 if(log)log<<seconds()<<" P"<<index+1<<" stuck on target "<<p.target<<" dist "<<dist<<'\n';
-                if(p.target>=0)p.avoid[p.target]=int(frames)+1800;
+                if(p.target>=0)p.avoid[p.target]=int(frames)+(goal=="finish"?240:1800);
                 choose_target(p);
             }
         }
+        if(goal=="finish"&&!follow){
+            if(const auto* boss=boss_target(p))return engage_boss(p,*boss);
+            // Walk into the encounter instead of orbiting a dormant boss.
+            if(boss_level()&&r32(0x8021D15Cu)){
+                const uint32_t c=0x80236990u,type=r32(c);
+                if(ptr(type)&&r32(c+4)==0&&rf(type+0xD4)>0){
+                    p.tx=rf(c+0x30);p.tz=rf(c+0x38);p.goal_y=rf(c+0x34);
+                }
+            }
+        }
         // Enemies: fight the nearest one when it is close, use magic in a crowd.
-        const Enemy *near=nullptr;float near_d=1e9f;int crowd=0;
+        int crowd=0;
         for(const auto &e:enemies) {
             if(std::fabs(e.y-p.y)>6)continue;
-            float ed=std::hypot(e.x-p.x,e.z-p.z);
+            float ed=std::hypot(e.x-p.x,e.z-p.z)-(e.generator>=0?0.0f:std::max(0.0f,e.r-0.5f));
             if(e.generator>=0) {
                 auto av=generator_avoid.find(e.generator);
                 if(av!=generator_avoid.end()&&int(frames)<av->second)continue;
@@ -612,7 +5235,7 @@ class Bot final : public gdl::ReplayBot {
             if(ed<near_d){near_d=ed;near=&e;}
         }
         if(crowd>=4&&int(frames)>p.magic_after){p.magic_after=int(frames)+300;tap(p,MAGIC,4,4);return MAGIC;}
-        if(near&&near_d<3.0f&&p.fight_frames<150) { // stand and fight for five seconds, then push on
+        if(near&&near_d<3.0f&&p.fight_frames<(goal=="finish"?6:150)) {
             ++p.fight_frames;p.dir=-1;p.edge_frames=0;p.edge_total=0;p.px=p.x;p.pz=p.z;
             if(near->generator>=0&&++generator_frames[near->generator]>360) {
                 generator_frames[near->generator]=0;generator_avoid[near->generator]=int(frames)+1800;
@@ -621,43 +5244,168 @@ class Bot final : public gdl::ReplayBot {
             return DIR_BUTTONS[stick_for(near->x-p.x,near->z-p.z)]|((frames%40)?FIGHT:0)|((frames%90)<6?TURBO:0); // Fight held: it repeats by itself
         }
         if(!near||near_d>5.0f)p.fight_frames=0;
-        else if(p.fight_frames>=150&&++p.fight_frames>210)p.fight_frames=0;
+        else if(p.fight_frames>=(goal=="finish"?6:150)&&++p.fight_frames>(goal=="finish"?85:210))p.fight_frames=0;
+        }
         // Path following.
-        const Cell goal_cell=cell_of(p.tx,p.tz,p.y);   // planned on the player's own layer
-        if(p.path.empty()||--p.replan_in<=0||p.path_at>=p.path.size()) {
-            if(!plan(p,goal_cell)) {
+        const bool pilot=!is_comp(index)&&goal=="finish";
+        const Cell goal_cell=cell_of(p.tx,p.tz,(is_comp(index)||pilot)?p.goal_y:p.y);
+        Cell route_goal=goal_cell;
+        if(pilot&&!p.guide.empty()){
+            if(p.target<0||p.guide.back()!=goal_cell||frames-p.guide_progress>360){
+                p.guide.clear();p.replan_in=0;
+            }else{
+                float closest=5.f;
+                const size_t end=std::min(p.guide.size(),p.guide_at+24);
+                for(size_t i=p.guide_at;i<end;++i){
+                    const Cell c=p.guide[i];
+                    const float x=(cell_x(c)+0.5f)*cell,z=(cell_z(c)+0.5f)*cell,y=height_of(cell_l(c));
+                    const float d=std::hypot(x-p.x,z-p.z)+std::fabs(y-p.y);
+                    if(d>=closest||wall_between(p.x,p.y,p.z,x,y,z,true))continue;
+                    closest=d;
+                    if(i>p.guide_at){p.guide_at=i;p.guide_progress=frames;p.no_progress=0;}
+                }
+                route_goal=p.guide[std::min(p.guide_at+24,p.guide.size()-1)];
+            }
+        }
+        if(p.path.empty()||(p.replan_in-=int(elapsed))<=0||p.path_at>=p.path.size()) {
+            const bool planned=plan(p,route_goal);
+            if(!planned&&p.deferred&&!(p.roving&&p.deferrals>=45)){
+                // Walk on along the old route, or stand for a tick or two.
+                p.replan_in=1;
+                if(p.path_at>=p.path.size()){p.path.clear();p.dir=-1;return 0;}
+            }else if(!planned) {
+                p.deferrals=0;
+                if(is_comp(index)){
+                    if(const uint32_t step=leave_notch(p,here))return step;
+                    if(p.pickup>=0)p.avoid[p.pickup]=int(frames)+90;
+                    if(p.roving){
+                        rove_failed(index,true);p.path.clear();p.dir=-1;
+                        return 0;
+                    }
+                    const bool chasing=p.target==-4&&p.focus;
+                    if(chasing){p.blocked_focus=p.focus;p.retry_focus=frames+45;}
+                    p.pickup=-1;p.focus=0;p.path.clear();p.dir=-1;
+                    p.disengage_until=int(frames)+45;
+                    if(!chasing)p.queue.push_back({0,4});
+                    return 0;
+                }
                 if(log)log<<seconds()<<" P"<<index+1<<" no path to target "<<p.target<<" from ("<<p.x<<' '<<p.y<<' '<<p.z<<"); forgetting blocked edges\n";
                 blocked_edges.clear();blocked_cells.clear();strikes.clear();++enclosed;
                 if(p.target>=0)p.avoid[p.target]=int(frames)+900;
                 choose_target(p);
                 return FIGHT;
             }
-            p.replan_in=45;
+            // The search ran dry short of the goal: a ledge, a shut gate or
+            // ground closed to rovers. A foe may still be in reach from there.
+            if(planned&&p.roving&&p.unreachable&&!p.path.empty()){
+                const Cell end=p.path.back();
+                const float short_by=std::hypot((cell_x(end)+0.5f)*cell-p.tx,(cell_z(end)+0.5f)*cell-p.tz);
+                if(short_by>(p.target==-4?tactics.melee_reach+1.f:1.5f)){
+                    rove_failed(index,true);p.path.clear();p.dir=-1;
+                    return 0;
+                }
+            }
+            p.planned_x=p.tx;p.planned_z=p.tz;
+            if(planned)p.replan_in=is_comp(index)?18+int(index)*2:pilot&&!boss_level()?150:45;
         }
-        while(p.path_at<p.path.size()&&p.path[p.path_at]==here)++p.path_at;
+        if(is_comp(index)||pilot){
+            // A fast hero can cross a waypoint between polls. Never turn back to
+            // collect it, and never skip a waypoint on a bridge above our head.
+            const size_t end=std::min(p.path.size(),p.path_at+6);
+            const size_t before=p.path_at;
+            for(size_t i=p.path_at;i<end;++i)if(same_column(p.path[i],here)&&
+                (!nav.ready||std::abs(cell_l(p.path[i])-cell_l(here))<=5))p.path_at=i+1;
+            // A diagonal shortcut can pass alongside every cell centre.
+            // Advance past a missed step only on its floor with a clear
+            // connection, so a switchback across a railing can't be skipped.
+            if(nav.ready&&p.path_at==before&&(pilot||p.returning)){
+                for(size_t i=end;i>before+1;){
+                    const Cell c=p.path[--i];
+                    const float x=(cell_x(c)+0.5f)*cell,z=(cell_z(c)+0.5f)*cell;
+                    if(std::abs(cell_l(c)-cell_l(here))>3||std::hypot(x-p.x,z-p.z)>1.15f*cell)continue;
+                    if(!corridor(p,here,x,z,c,true))continue;
+                    p.path_at=i;break;
+                }
+            }
+        }else while(p.path_at<p.path.size()&&same_column(p.path[p.path_at],here))++p.path_at;
         float ax=p.tx,az=p.tz;Cell next=goal_cell;
         if(p.path_at<p.path.size()) {
             next=p.path[p.path_at];
             ax=(float(cell_x(next))+0.5f)*cell;az=(float(cell_z(next))+0.5f)*cell;
-            if(next==goal_cell){ax=p.tx;az=p.tz;}
+            const auto at_goal=[&](Cell c){
+                return same_column(c,goal_cell)&&(!nav.ready||std::abs(cell_l(c)-cell_l(goal_cell))<=5);
+            };
+            if(at_goal(next)){ax=p.tx;az=p.tz;}
+            if(is_comp(index)||pilot){
+                // Aim ahead along open runs. Keep next as the actual grid edge
+                // for blocked-edge learning rather than blacklisting a distant cell.
+                const size_t last=std::min(p.path.size()-1,p.path_at+(is_comp(index)?5:4));
+                for(size_t i=last;i>p.path_at;--i){
+                    const Cell c=p.path[i];
+                    const bool final=at_goal(c);
+                    const float x=final?p.tx:(cell_x(c)+0.5f)*cell;
+                    const float z=final?p.tz:(cell_z(c)+0.5f)*cell;
+                    if(is_comp(index)&&nav.ready&&use_nav&&cuts_bend(p,i+1))continue;
+                    if(!corridor(p,here,x,z,c,true))continue;
+                    ax=x;az=z;break;
+                }
+            }
+        }
+        // A moving lane can cross a grid boundary every few steps. When
+        // the whole run is safe, skip the zigzag through old cell centres.
+        if(is_comp(index)&&p.target==-3&&p.returning&&!p.deck&&!p.waiting_for&&
+           !p.motion.tight&&use_nav&&nav.ready&&frames>=p.motion.detour_until&&
+           corridor(p,here,p.tx,p.tz,goal_cell,true)&&!cuts_bend(p,p.path.size())){
+            ax=p.tx;az=p.tz;
         }
         const float dx=ax-p.x,dz=az-p.z,d=std::hypot(dx,dz);
+        // Oscillation across a cell boundary keeps resetting the edge timer.
+        // Measure displacement independently of target changes. Clear nearby
+        // breakables while stepping aside, then plan from the new position.
+        if(pilot&&!boss_level()&&state_frames>90){
+            if(!p.regroup_since||std::hypot(p.x-p.regroup_x,p.z-p.regroup_z)>2.f){
+                p.regroup_since=frames;p.regroup_x=p.x;p.regroup_z=p.z;
+            }else if(frames-p.regroup_since>=120){
+                if(next!=here){blocked_edges[edge_key(here,next)]=frames+180;p.shut_at=frames;}
+                p.guide.clear();
+                const uint32_t step=escape_step(p,here,dx,dz,0);
+                p.queue.push_back({step|FIGHT,9});
+                return step|FIGHT;
+            }
+        }
         // Blocked-edge detection: the distance to the next cell must keep shrinking.
-        if(p.edge_from!=here||p.edge_to!=next){p.edge_from=here;p.edge_to=next;p.edge_frames=0;p.edge_total=0;p.edge_best=d;}
+        if(winding_up||p.edge_from!=here||p.edge_to!=next){p.edge_from=here;p.edge_to=next;p.edge_frames=0;p.edge_total=0;p.edge_best=d;}
         else {
-            ++p.edge_total;
+            p.edge_total+=int(elapsed);
             if(d<p.edge_best-0.05f&&p.edge_total<45){p.edge_best=d;p.edge_frames=0;}
-            else if(++p.edge_frames>=10||p.edge_total>=45) {
+            else if((p.edge_frames+=int(elapsed))>=stall_limit(catchup_gap)||p.edge_total>=45) {
                 if(next!=here) {
                     if(log&&verbose)log<<seconds()<<" P"<<index+1<<" blocked at ("<<p.x<<' '<<p.y<<' '<<p.z<<") toward ("<<ax<<' '<<az<<") d "<<d<<" best "<<p.edge_best<<" frames "<<p.edge_frames<<'/'<<p.edge_total<<" stick "<<p.dir<<" enemies "<<enemies.size()<<'\n';
                     bool soft=false;
                     for(const auto &e:enemies)if(std::fabs(e.y-p.y)<6&&std::hypot(e.x-p.x,e.z-p.z)<4.0f)soft=true;
-                    const uint32_t expiry=soft?frames+900:0xFFFFFFFFu;
-                    blocked_edges[edge_key(here,next)]=expiry;
-                    if(!visited.count(next))blocked_cells[next]=expiry;
+                    // Don't teach the shared map that a passing teammate is a wall.
+                    if(!is_comp(index)||!hero_in_lane(p,index,dx,dz,d)){
+                        const uint32_t expiry=is_comp(index)?frames+(soft?30:150):soft?frames+900:0xFFFFFFFFu;
+                        blocked_edges[edge_key(here,next)]=expiry;p.shut_at=frames;
+                        if(!visited.count(next))blocked_cells[next]=expiry;
+                        // A leader's trail can pass through a recently closed
+                        // crossing. Keep the full detour while this edge is
+                        // blocked, even when it first takes us back along that trail.
+                        if(!soft&&p.anchor>=0&&catchup_gap>far_gap&&use_nav&&nav.ready&&!p.deck&&!p.waiting_for&&
+                           boss_aim.empty()&&!rally.left&&!trails[p.anchor].deck){
+                            p.motion.detour_until=expiry;
+                            p.motion.trail_since=0;
+                        }
+                    }
                 }
                 p.edge_frames=0;p.edge_total=0;p.replan_in=0;
                 // A short sidestep so the next attempt starts from a different spot.
+                if(is_comp(index)){
+                    if(p.target==-4&&p.focus){
+                        p.blocked_focus=p.focus;p.retry_focus=frames+45;
+                    }
+                    return escape_step(p,here,dx,dz,4);
+                }
                 const int side=(stick_for(dx,dz)+((random()&1)?2:6))%8;
                 p.queue.push_back({DIR_BUTTONS[side],6});
                 return DIR_BUTTONS[side];
@@ -671,11 +5419,19 @@ class Bot final : public gdl::ReplayBot {
         p.px=p.x;p.pz=p.z;
         if(d>1e-3f){p.cmd_x=dx/d;p.cmd_z=dz/d;}
         if(d<0.05f)return 0;
-        p.dir=stick_for(dx,dz);
+        p.dir=is_comp(index)?steer_walk(p,here,dx,dz,false):stick_for(dx,dz);
+        if(p.dir<0){
+            // A newly closed door invalidates the next step before a stall is visible.
+            if(p.edge_frames==0)p.replan_in=0;
+            return 0;
+        }
         uint32_t buttons=DIR_BUTTONS[p.dir];
-        if(p.edge_frames>8&&((frames/3)&1))buttons|=FIGHT;       // something is in the way: hit it
+        // A stalled path alone isn't evidence of a destructible obstruction.
+        if(is_comp(index)){
+            if((p.target==-3||p.roving)&&!winding_up&&clear_follow_lane(p,index,catchup_gap))buttons|=FIGHT;
+        }else if(p.target!=-7&&p.edge_frames>8&&((frames/3)&1))buttons|=FIGHT;
         if(near&&near_d<7.0f&&((frames/5)&1))buttons|=FIGHT;      // shoot while closing in
-        if((frames+index*7)%300==299)buttons|=TURBO;
+        if((frames+index*7)%300==299&&!is_comp(index))buttons|=TURBO;
         return buttons;
     }
     // Journey hub: turn the ring until the wanted realm is offered, then confirm.
@@ -698,23 +5454,126 @@ class Bot final : public gdl::ReplayBot {
         tap(p,FIGHT,5,40);
         return 0;
     }
+    // ---- companion decisions (runtime/companions.h) -------------------------
+    int player_state(unsigned j) const {return int(r32(G_PLAYERS+PLAYER_STRIDE*j+P_STATE));}
+    bool human_in_game() const {
+        const unsigned humans=joined_humans();
+        for(unsigned j=0;j<4;++j)if(humans&(1u<<j)){const int st=player_state(j);if(st!=PS_NONE&&st!=PS_LEFT)return true;}
+        return false;
+    }
+    int choose_class(unsigned index) const {
+        if(want_class[index]>=0)return want_class[index];
+        bool used[8]={};
+        for(unsigned j=0;j<4;++j) {
+            if(j==index||(departing&(1u<<j)))continue;
+            if(is_comp(j)&&want_class[j]>=0&&player_state(j)!=PS_PLAY)used[want_class[j]&7]=true;
+            else if(is_comp(j)&&pl[j].pick>=0&&player_state(j)==PS_CHOOSING)used[pl[j].pick&7]=true;
+            else if(player_state(j)!=PS_NONE)used[r32(G_PLAYERS+PLAYER_STRIDE*j+0x08)&7]=true;   // record +0x08: class (twins +8)
+        }
+        // Fill the missing front or back line before doubling up on a role.
+        int front=0,back=0;
+        for(int c=0;c<8;++c)if(used[c])++(melee_class(c)?front:back);
+        constexpr std::array<int,8> priority{0,3,1,2,4,6,5,7};
+        for(int c:priority)if(!used[c]&&melee_class(c)==(front<=back))return c;
+        for(int c:priority)if(!used[c])return c;
+        return 0;
+    }
+    uint32_t decide_companion(Player &p,unsigned index,uint32_t gs) {
+        const uint32_t P=G_PLAYERS+PLAYER_STRIDE*index;
+        const bool joined=(r32(G_JOINED)>>index)&1u;
+        switch(p.state) {
+        case PS_NONE:
+            // Join only beside humans, never to start a game of its own; the host presses the join sequence in.
+            if(joined||!(gs==GS_PLAY||gs==GS_SELECT)||!human_in_game()){p.join_in=0;return 0;}
+            if(p.join_in>0){--p.join_in;return 0;}
+            if(p.state_frames>=15+int(index)*5) {
+                p.join_in=149;
+                if(self_join)coin_and_start(p);else join_wanted|=1u<<index;
+                if(log)log<<seconds()<<" P"<<index+1<<" companion asks to join (game "<<std::hex<<gs<<std::dec<<")\n"<<std::flush;
+            }
+            return 0;
+        case PS_PLAY:
+            if(gs!=GS_PLAY) {   // screens between levels: leave them to the humans, nudge on only after 10 s
+                if(gs!=GS_JOURNEY&&state_frames>300&&state_frames%60==30)tap(p,FIGHT);
+                return 0;
+            }
+            return play(p,index);
+        case PS_ON_EXIT:
+            return 0;
+        case PS_LEFT:
+            if(gs!=GS_PLAY&&gs!=GS_JOURNEY&&state_frames>300&&state_frames%60==30)tap(p,FIGHT);
+            return 0;
+        case PS_CONTINUE:
+            if(p.state_frames%150==60) {
+                if(joined||self_join)coin_and_start(p);else join_wanted|=1u<<index;
+            }
+            return 0;
+        case PS_CHOOSING:
+            // The same player state is used on the opening screen and during a level.
+            // Never send a generic confirm, even if the cursor takes time to update.
+            if(p.pick<0)p.pick=choose_class(index);
+            if(p.state_frames%12==0){
+                const int cur=int(r32(P+0x08));
+                if(cur==p.pick)tap(p,FIGHT);
+                else if(!live_companions)tap(p,cur<p.pick?RIGHT:LEFT,4,6); // scripted runs have only buttons
+            }
+            return 0;
+        default:
+            if(gs==GS_JOURNEY)return 0;     // the humans choose the realm
+            if(p.state_frames%45==30)tap(p,FIGHT);
+            return 0;
+        }
+    }
     // ---- per-frame decision ------------------------------------------------
     uint32_t decide(Player &p,unsigned index,uint32_t gs) {
         const uint32_t P=G_PLAYERS+PLAYER_STRIDE*index;
         p.state=int(r32(P+P_STATE));
         if(p.state!=p.prev_state) {
             if(log)log<<seconds()<<" P"<<index+1<<" state "<<p.prev_state<<" -> "<<p.state<<" (game "<<std::hex<<gs<<std::dec<<")\n"<<std::flush;
+            p.evade_steps=p.volley_until=0;p.dodge_ready=p.dodge_until=p.boss_focus=p.boss_until=0;p.focus=0;p.pickup=-1;p.join_in=0;p.anchor=-1;p.lane_since=p.lane_retry=p.regroup_since=p.deck=p.waiting_for=p.blocked_focus=0;p.returning=false;p.turbo_until=-1;
+            p.volleys.clear();
             p.prev_state=p.state;p.state_frames=0;p.queue.clear();p.menu_taps=0;p.cursor_done=0;
-            if(p.state==PS_PLAY){p.target=-2;p.path.clear();}
+            if(p.state==PS_CHOOSING)p.pick=-1;
+            if(p.state==PS_PLAY){p.target=-2;p.path.clear();p.motion={};p.dir=-1;}
         }
         ++p.state_frames;
         p.x=rf(P+P_POS);p.y=rf(P+P_POS+4);p.z=rf(P+P_POS+8);p.hp=rf(P+P_HEALTH);
+        if(companion_mask&&gs==GS_PLAY&&p.state==PS_PLAY&&p.deck){
+            const auto& q=rider_pos[index];p.x=q.x;p.y=q.y;p.z=q.z;
+        }
+        p.face_x=rf(P+0x28);p.face_z=rf(P+0x30);p.rage=rf(P+0x75C);p.potions=int(r32(P+0x778));
+        // Entry, paired actions and the native victory pose own movement,
+        // even when a potion was queued on the preceding tick.
+        if(is_comp(index)&&gs==GS_PLAY&&p.state==PS_PLAY){
+            if(r32(G_PAUSED)){p.queue.clear();return 0;}
+            const auto action=r32(P+P_ACTION);
+            if(action==0x61||action==0x62||(action>=0x6F&&action<=0x7B)||(action>=0x47&&action<=0x49)){
+                p.queue.clear();p.path.clear();p.motion={};p.dir=-1;p.turbo_until=-1;
+                p.regroup_since=p.lane_since=p.edge_frames=p.edge_total=0;
+                if(action==0x61&&!celebrated&&r32(0x801570E8u))victory_cue|=uint8_t(1u<<index);
+                return 0;
+            }
+        }
+        // A queued continue must not buy the party back in after its last
+        // human has given up. Fight advances even a held continue timer.
+        if(live_companions&&p.state==PS_CONTINUE&&gs==GS_PLAY&&!joined_humans()){
+            p.queue.clear();
+            return p.state_frames%12<4?FIGHT:0;
+        }
+        // A coin/START sequence spans 55 frames. Revalidate its reason
+        // before each pending press, including when the game ends mid-join.
+        if(live_companions&&p.state==PS_NONE&&!p.queue.empty()&&
+           ((gs!=GS_PLAY&&gs!=GS_SELECT)||!human_in_game()||(r32(G_JOINED)&(1u<<index)))){
+            p.queue.clear();p.join_in=0;
+            return 0;
+        }
         if(!p.queue.empty()) {
             Step &s=p.queue.front();const uint32_t b=s.buttons;
             if(--s.frames<=0)p.queue.pop_front();
             return b;
         }
         if(mode=="observe")return 0;
+        if(is_comp(index))return decide_companion(p,index,gs);
         if(assist&&(gs==0x4014||gs==0x4016)){if(p.state_frames%40==20)tap(p,(p.menu_taps++%3)?FIGHT:RIGHT);return 0;}   // score entry / final statistics
         const bool attract=gs==0||(gs&0x8000);
         switch(p.state) {
@@ -758,25 +5617,112 @@ class Bot final : public gdl::ReplayBot {
         }
     }
     void frame() {
-        ++frames;
+        ++samples;
         const uint32_t state=r32(G_STATE);
-        if(state!=last_state) {
+        const uint32_t fields=live_companions&&state==GS_PLAY?r32(0x8021CC28u):0;
+        const bool entering=state==GS_PLAY&&(state!=last_state||last_level!=r32(G_LEVEL)||fields<level_fields);
+        elapsed=1;
+        if(entering||state!=GS_PLAY){
+            field_carry=0;fields_running=false;
+            if(rally.left&&(!rally.pending||rally.level!=r32(G_LEVEL)))end_rally();
+        }else if(live_companions){
+            // Until the first counter change, keep the arcade cadence used
+            // by static diagnostics. Never replay missed pad decisions.
+            const unsigned delta=fields-level_fields;
+            if(delta)fields_running=true;
+            if(fields_running&&delta<=120){
+                elapsed=(field_carry+delta)/2;
+                field_carry=(field_carry+delta)%2;
+            }else field_carry=0;
+            if(r32(G_PAUSED))elapsed=0;
+        }
+        level_fields=fields;
+        frames+=elapsed;
+        if(state!=last_state||entering) {
+            // Player state can stay unchanged between the tally, realm
+            // choice and next level. Never carry a menu tap across screens.
+            if(live_companions)for(auto& p:pl)if(p.state==PS_PLAY||p.state==PS_LEFT)p.queue.clear();
             if(log)log<<seconds()<<" game state "<<std::hex<<last_state<<" -> "<<state<<std::dec<<" level "<<std::hex<<r32(G_LEVEL)<<std::dec<<'\n'<<std::flush;
             if(dumped_states.insert(state).second) {std::ostringstream n;n<<"state_"<<std::hex<<state<<".bin";dump(n.str());}
-            if(assist)assist_state_change(last_state,state);
+            if(assist&&state!=last_state)assist_state_change(last_state,state);
             last_state=state;state_frames=0;
-            if(state==GS_PLAY){visited.clear();blocked_cells.clear();blocked_edges.clear();strikes.clear();items_visited.clear();for(auto &p:pl){p.target=-2;p.avoid.clear();p.path.clear();}}
+        }
+        if(entering){
+            celebrated=false;
+            last_level=r32(G_LEVEL);
+            magic_ready=0;turbo_ready=0;support={};trails={};items.clear();nav_fail.clear();visited.clear();
+            blocked_cells.clear();blocked_edges.clear();strikes.clear();items_visited.clear();
+            generator_frames.clear();generator_avoid.clear();
+            for(auto& p:pl){
+                p.motion={};p.focus=0;p.pickup=-1;p.anchor=-1;
+                p.magic_after=0;p.evade_steps=p.volley_until=p.dodge_ready=p.dodge_until=p.dodging=0;
+                p.boss_focus=p.boss_until=p.transport_attempt=p.retry_focus=p.shot_zone=0;
+                p.turbo_until=p.dir=-1;p.edge_frames=p.edge_total=p.replan_in=0;
+                p.lane_since=p.lane_retry=p.regroup_since=p.deck=p.waiting_for=p.blocked_focus=0;
+                p.returning=false;p.disengage_until=0;p.target=-2;p.avoid.clear();p.path.clear();
+                p.volleys.clear();p.guide.clear();
+            }
+            forget_level();
         }
         ++state_frames;
         while(dump_next<dump_at.size()&&seconds()>=dump_at[dump_next]) {
             std::ostringstream n;n<<"t_"<<dump_at[dump_next]<<".bin";dump(n.str());++dump_next;
         }
-        if(state==GS_PLAY&&(frames%15==0||items.empty()))read_items();
+        if(state==GS_PLAY&&(samples%15==0||items.empty()))read_items();
+        // Levels can reuse the same collision buffer and triangle count.
+        // Learned floors, platform nodes and blocked steps belong to one visit.
+        if(state==GS_PLAY&&use_nav&&(entering||r32(0x8022BFF0u+4)!=nav.base||r32(0x8022BFF0u+0x60)!=nav.count||(!nav.ready&&++nav.retry%300==0)))build_nav();
+        else if(state==GS_PLAY&&nav.ready&&samples%(companion_mask?3:30)==0)refresh_movers();
         if(state==GS_PLAY) {
-            enemies.clear();
+            enemies.clear();boss_zones.clear();boss_aim.clear();
             for(uint32_t i=0;i<ENEMY_COUNT;++i) {
                 const uint32_t e=G_ENEMIES+ENEMY_STRIDE*i;
-                if(r32(e)!=0&&r16(e+0x2BA)!=0)enemies.push_back({rf(e+0x2C),rf(e+0x30),rf(e+0x34),-1});
+                const auto type=r32(e),action=r32(e+0x9C);
+                // CreatureInCone only accepts active states 1 and 8. Forget
+                // old volleys before a new creature reuses this pool slot.
+                if(companion_mask&&(!type||(action!=1&&action!=8)||type==0x1C||rf(e+0x1E4)<=0)){
+                    for(auto& p:pl)if(!p.volleys.empty())p.volleys.erase(e);
+                    continue;
+                }
+                if(type&&r16(e+0x2BA)!=0) {
+                    const float r=rf(e+0x21C);   // EN_CR_RADIUS
+                    enemies.push_back({rf(e+0x2C),rf(e+0x30),rf(e+0x34),-1,(r>0.05f&&r<20.0f)?r:0.5f,e,r16(e+0x250),false,type,r32(e+0xB4)});
+                }
+            }
+            if(companion_mask) {
+                // G_CRITTERS (src/game/critter.h). The scripted leader uses main
+                // records. Companions also track the targetable child parts.
+                const int on=int(r32(0x8021D15Cu));
+                for(int i=0;i<std::min(on,64);++i) {
+                    const uint32_t c=0x80236990u+0x288u*uint32_t(i),type=r32(c);
+                    if(!ptr(type)||r32(c+4)<=1||!(rf(c+0x23C)>0))continue;
+                    const bool part=r32(c+0x228)!=0,segmented=(r32(type+0x88)&2u)!=0;
+                    const uint32_t zones=r32(c+0x270);
+                    const size_t before=boss_zones.size();
+                    if(ptr(zones))for(int j=0;j<std::min(32,int(r16(type+0xF4)));++j){
+                        const auto z=zones+0x4Cu*j,def=r32(z);
+                        if(!ptr(def)||!ptr(r32(z+4))||rf(z+0x44)<=rf(z+0x48))continue;
+                        const Enemy point{rf(z+0x30),rf(z+0x34),rf(z+0x38),-1,std::clamp(rf(def+0x20),0.1f,12.f),c};
+                        if(!part)boss_zones.push_back(point);
+                        const float weight=rf(def+0x28);
+                        if(segmented&&weight>0.f)boss_aim.push_back({point,z,rf(def+0x24),weight});
+                    }
+                    if(!segmented){
+                        const Enemy centre{rf(c+0x4C),rf(c+0x50),rf(c+0x54),-1,std::clamp(rf(type+0x90),0.1f,12.f),c};
+                        boss_aim.push_back({centre,c,0.f,1.f});
+                    }
+                    if(part)continue;
+                    if(verbose&&log&&frames%150==0)log<<"BOSS "<<frames<<' '<<i<<' '<<rf(c+0x23C)<<' '<<boss_zones.size()-before<<' '<<rf(c+0x30)<<' '<<rf(c+0x34)<<' '<<rf(c+0x38)<<'\n';
+                    const float r=rf(type+0x90);
+                    enemies.push_back({rf(c+0x30),rf(c+0x34),rf(c+0x38),-1,(r>0.05f&&r<40.0f)?r:1.0f,c,-1,true});
+                    if(before==boss_zones.size()&&!r16(type+0xF4))boss_zones.push_back(enemies.back());
+                }
+                // Generators (class 3 items) are fair game for a companion: it only goes for those next to its humans.
+                for(size_t slot:generator_slots){
+                    const auto& it=items[slot];
+                    if(!hittable_item(it))continue;
+                    enemies.push_back({it.x,it.y,it.z,it.index,1.0f,1u+unsigned(it.index)});
+                }
             }
             // Class 3 items (generators / spawn points) are not attacked on purpose: most are
             // out of sight or out of reach, and standing to shoot at them stalls the run.
@@ -787,12 +5733,113 @@ class Bot final : public gdl::ReplayBot {
             }
             if(state_frames%9000==8999){blocked_edges.clear();blocked_cells.clear();}
         }
+        if(rally_interval&&state==GS_PLAY&&drive[0]&&!is_comp(0)&&state_frames%rally_interval==0){
+            gdl::CompanionOrders orders;orders.by_seat[0]=gdl::CompanionOrders::regroup;
+            issue_orders(orders);
+        }
+        if(rally.left&&(state!=GS_PLAY||!is_human(rally.caller)||player_state(rally.caller)!=PS_PLAY))end_rally();
+        if(companion_mask&&state==GS_PLAY){
+            remember_routes();read_support();
+            if(rally.directed)resolve_order();
+            if(brain_on)light_foes();
+            if(brain_on&&use_nav&&nav.ready)survey();
+            search_end=wall_tests+search_share;slice_spent=0;
+            if(brain_on&&use_nav&&nav.ready){
+                unsigned seats=0;
+                for(unsigned i=0;i<4;++i)if(is_comp(i)&&player_state(i)==PS_PLAY&&pl[i].anchor>=0&&pl[i].anchor<4)seats|=1u<<pl[i].anchor;
+                // Only while monsters are about: the floor answers whether they can be fought.
+                for(unsigned i=0;i<4;++i)if(seats>>i&1u&&is_human(i)&&player_state(i)==PS_PLAY&&foes_near(i))grow_reach(i);
+            }
+        }
         if(assist)assist_frame(state);
+        if(party_trace&&log&&state==GS_PLAY&&frames%6==0){
+            // Snapshot before deciding: the pad and goal explain the move
+            // that produced this position, including a failed step.
+            log<<"SAMPLE "<<frames<<' '<<seconds()<<' '<<int(r32(G_EXIT_MODE));
+            for(unsigned i=0;i<4;++i){
+                const auto a=G_PLAYERS+i*PLAYER_STRIDE;
+                const auto& p=pl[i];
+                log<<' '<<player_state(i)<<' '<<rf(a+P_POS)<<' '<<rf(a+P_POS+4)<<' '<<rf(a+P_POS+8)
+                   <<' '<<p.held<<' '<<p.target<<' '<<p.tx<<' '<<p.tz<<' '<<rf(a+P_HEALTH)
+                   <<' '<<int(r32(a+P_VIEW_LIMIT))<<' '<<p.recoveries<<' '<<p.path.size();
+            }
+            log<<' '<<visited.size()<<' '<<boss_zones.size()<<' '<<boss_aim.size()
+               <<' '<<hp_writes<<' '<<teleports<<'\n';
+            // The game's own tallies (P_KILLS, P_GENERATORS): who really struck what down.
+            if(frames%30==0){
+                log<<"TALLY "<<frames;
+                for(unsigned i=0;i<4;++i)log<<' '<<r32(G_PLAYERS+i*PLAYER_STRIDE+0x1CC)<<' '<<r32(G_PLAYERS+i*PLAYER_STRIDE+0x1D0);
+                log<<'\n';
+            }
+        }
+        if(world_trace&&log&&state==GS_PLAY&&frames%6==0){
+            const uint32_t cam=G_CAMERAS+CAMERA_STRIDE*(r32(G_CUR_CAMERA)%6);
+            log<<"VIEW "<<frames<<' '<<rf(cam+0x80)<<' '<<rf(cam+0x28)<<' '<<rf(cam+0x2C)<<' '<<rf(cam+0x30)
+               <<' '<<rf(cam+0xF8)<<' '<<rf(cam+0xFC)<<' '<<rf(cam+0x100)<<'\n';
+            for(uint32_t i=0;i<ENEMY_COUNT;++i){
+                const uint32_t e=G_ENEMIES+ENEMY_STRIDE*i;
+                if(!r32(e+0x9C))continue;
+                // slot kind state action ai x y z life target distance near far age sight victim-contact
+                log<<"FOE "<<frames<<' '<<i<<' '<<r32(e)<<' '<<r32(e+0x9C)<<' '<<r32(e+0xB4)<<' '<<r16(e+0x2EC)
+                   <<' '<<rf(e+0x2C)<<' '<<rf(e+0x30)<<' '<<rf(e+0x34)<<' '<<rf(e+0x1E4)<<' '<<r16(e+0x250)
+                   <<' '<<rf(e+0x258)<<' '<<r16(e+0x2B6)<<' '<<r16(e+0x2B8)<<' '<<r32(e+0x26C)<<' '<<rf(e+0x2DC)
+                   <<' '<<r16(e+0x2B4)<<'\n';
+            }
+            const uint32_t base=r32(G_ITEMS);
+            if(ptr(base))for(int i=0,n=int(std::min(r32(G_ITEM_COUNT),4096u));i<n;++i){
+                const uint32_t it=base+ITEM_STRIDE*uint32_t(i),def=r32(it);
+                if(r16(it+0xAC)==-1||!ptr(def))continue;
+                const uint32_t cls=r32(def);
+                if(cls==3)log<<"GEN "<<frames<<' '<<i<<' '<<rf(it+0x2C)<<' '<<rf(it+0x30)<<' '<<rf(it+0x34)
+                   <<' '<<(uint16_t(r16(it+0xAC))&0xFFFF)<<' '<<r16(it+0xB8)<<' '<<int(int8_t(r16(it+0xC6)&0xFF))
+                   <<' '<<int(int8_t(r16(it+0xCA)&0xFF))<<' '<<int(int8_t(uint16_t(r16(it+0xCA))>>8))<<' '<<r16(it+0xCC)<<'\n';
+                else if(cls==4&&frames%30==0)log<<"PLACED "<<frames<<' '<<i<<' '<<rf(it+0x2C)<<' '<<rf(it+0x30)<<' '<<rf(it+0x34)
+                   <<' '<<(uint16_t(r16(it+0xAC))&0xFFFF)<<' '<<r16(it+0xC4)<<'\n';
+                else if(cls!=3&&frames%30==0)log<<"ITEM "<<frames<<' '<<i<<' '<<cls<<' '<<rf(it+0x2C)<<' '<<rf(it+0x30)<<' '<<rf(it+0x34)
+                   <<' '<<(uint16_t(r16(it+0xAC))&0xFFFF)<<'\n';
+            }
+        }
         if(tassist)test_assist(state);
         for(unsigned i=0;i<4;++i)if(drive[i]) {
             Player &p=pl[i];
             steer_player=int(i);
+            p.stick_x=p.stick_y=0;
+            p.motion.has_want=false;
+            const auto previous=p.held;
+            if(brain_on&&is_comp(i)&&state==GS_PLAY&&p.state==PS_PLAY)unstick(p,i);
             p.held=decide(p,i,state);
+            if(is_comp(i)&&state==GS_PLAY&&p.state==PS_PLAY){
+                if(brain_on&&use_nav&&nav.ready)p.held=keep_off_humans(p,i,p.held);
+                p.held=commit_step(p,p.held);
+                if(getting_up(i)){p.held&=~(FIGHT|TURBO|MAGIC);p.stick_x=p.stick_y=0;p.motion.vel={};}
+                if((p.held&TURBO)&&!(previous&TURBO))turbo_ready=frames+8;
+                if((p.held&FIGHT)&&p.focus)record_attack(p,i);
+                if(!(p.held&FIGHT))p.turbo_until=-1;
+            }else if(is_comp(i)){
+                p.motion.vel={};
+            }
+        }
+        if(victory_cue)celebrated=true;
+        if(rally.left){
+            rally.pending=false;
+            if(elapsed>=rally.left)end_rally();
+            else rally.left-=elapsed;
+        }
+        // A queued spell skips a decision or two. Longer than that, a lift,
+        // an exit or a screen has taken over.
+        if(brain_on)for(unsigned i=0;i<4;++i)if(is_comp(i)&&(state!=GS_PLAY||pl[i].state!=PS_PLAY||samples-minds[i].seen>10))
+            rest_mind(i,0.f,"interrupted");
+        if(companion_mask&&state==GS_PLAY)companion_stats();
+        // Matched to SAMPLE by frame. Decisions here explain the *next* move.
+        // Include the pilot so a stalled route can be distinguished from a lost escort.
+        if(party_trace&&log&&state==GS_PLAY&&frames%6==0){
+            for(unsigned i=0;i<4;++i)if(drive[i]){
+                const auto &p=pl[i];
+                log<<"DECISION "<<frames<<' '<<i+1<<' '<<p.held<<' '<<p.anchor<<' '<<p.returning
+                   <<' '<<p.focus<<' '<<p.edge_frames<<' '<<p.edge_total<<' '<<p.motion.tight
+                   <<' '<<p.deck<<' '<<p.waiting_for<<' '<<p.guide_at<<' '<<p.guide.size()
+                   <<' '<<p.goal_y<<' '<<p.potions<<' '<<p.rage<<' '<<p.path_at<<' '<<p.hp<<'\n';
+            }
         }
         if(log&&frames%150==0) {
             log<<seconds()<<" t gs "<<std::hex<<state<<std::dec;
@@ -806,6 +5853,127 @@ class Bot final : public gdl::ReplayBot {
         }
     }
 public:
+    struct CompanionTag {};
+    Bot(CompanionTag,const uint8_t *guest_ram,size_t bytes) {
+        ram=guest_ram;ram_bytes=bytes;coin_health=0;live_companions=true;
+        if(const char *p=std::getenv("GDL_COMPANION_LOG");p&&*p){
+            log.open(p);
+            party_trace=log.is_open();
+        }
+    }
+    // Companion driver access (runtime/companions.h).
+    std::array<uint32_t,4> human_stick{};    // live humans' stick directions (pads the bot does not drive)
+    void human_input(unsigned slot,uint32_t buttons){human_stick[slot]=buttons&(UP|DOWN|LEFT|RIGHT);}
+    void set_driven(unsigned slot,bool on,int cls) {
+        // No frames are observed while the whole squad is disabled. The
+        // next recruitment may be on a different visit to the same level.
+        if(on&&!companion_mask){last_state=~0u;last_frame=~0u;}
+        if(on!=drive[slot])trails[slot]={};
+        if(on&&!drive[slot]){pl[slot]=Player{};cstats[slot]=CStats{};minds[slot]=Mind{};}
+        if(!on){pl[slot].held=0;join_wanted&=~(1u<<slot);}
+        if(want_class[slot]!=cls){
+            pl[slot].pick=-1;
+            if(pl[slot].state==PS_CHOOSING){pl[slot].queue.clear();pl[slot].held=0;}
+        }
+        drive[slot]=on;want_class[slot]=cls;
+        companion_mask=uint8_t(on?(companion_mask|(1u<<slot)):(companion_mask&~(1u<<slot)));
+    }
+    unsigned issue_orders(const gdl::CompanionOrders& orders,unsigned leaving=0){
+        using Orders=gdl::CompanionOrders;
+        departing=leaving;
+        if(rally.left&&(!companion_mask||!is_human(rally.caller)))end_rally();
+        const unsigned team=companion_mask;
+        if(!team)return 0;
+        // Latest tap wins. For simultaneous taps prefer a request for help,
+        // then game seat order, independent of controller and host ownership.
+        int caller=-1;
+        for(unsigned i=0;i<4;++i){
+            const auto code=orders.by_seat[i];
+            if(!code||code>=Orders::aim+Orders::sectors||!is_human(i)||player_state(i)!=PS_PLAY)continue;
+            if(caller<0)caller=int(i);
+            if(code==Orders::regroup){caller=int(i);break;}
+        }
+        if(caller<0||r32(G_STATE)!=GS_PLAY||r32(G_PAUSED))return 0;
+        unsigned responders=0;
+        for(unsigned i=0;i<4;++i)if((team&(1u<<i))&&player_state(i)==PS_PLAY)responders|=1u<<i;
+        if(!responders)return 0;
+        end_rally();
+        const auto code=orders.by_seat[caller];
+        rally.caller=caller;rally.directed=code!=Orders::regroup;
+        rally.left=rally.directed?135:90;
+        rally.pending=true;rally.level=r32(G_LEVEL);
+        rally.responders=responders;
+        if(rally.directed){
+            const auto aim=gdl::companion_aim(ram,ram_bytes,caller,code);
+            rally.x=aim.x;rally.y=aim.y;rally.z=aim.z;
+            rally.ux=aim.ux;rally.uz=aim.uz;
+        }
+        for(unsigned i=0;i<4;++i)if(is_comp(i)&&(responders&(1u<<i))){
+            auto& p=pl[i];p.queue.clear();p.path.clear();p.motion={};p.turbo_until=-1;p.disengage_until=0;
+            p.held=p.lane_since=p.lane_retry=0;p.replan_in=0;
+            // Come home and stay a moment, however far away the order ends.
+            minds[i].recalled=!rally.directed;minds[i].home_until=0;
+        }
+        if(log&&verbose)log<<(rally.directed?"DIRECT ":"RALLY ")<<frames<<' '<<caller+1<<'\n';
+        return responders;
+    }
+    bool directed()const{return rally.directed;}
+    uint8_t take_victory(){const auto v=victory_cue;victory_cue=0;return v;}
+    void step(uint64_t now) {
+        cycle=now;
+        const uint32_t f=r32(G_FRAME);
+        if(f==last_frame)return;
+        last_frame=f;
+        frame();
+    }
+    int auto_pick(unsigned slot) const {return pl[slot].state==PS_CHOOSING?pl[slot].pick:-1;}
+    uint32_t held(unsigned slot) const {return pl[slot].held;}
+    int16_t stick_x(unsigned slot) const {return pl[slot].stick_x;}
+    int16_t stick_y(unsigned slot) const {return pl[slot].stick_y;}
+    // tools/companion/nav_probe.cpp: build the collision map from a RAM image and plan one route, without the game.
+    // Returns the number of cells on the route, -1 when there is none, -2 when the map could not be built.
+    int probe_route(float x,float y,float z,float tx,float ty,float tz,std::string *info=nullptr) {
+        build_nav();
+        if(!nav.ready)return -2;
+        Player &p=pl[0];p=Player{};p.x=x;p.y=y;p.z=z;
+        if(std::isnan(tx)) {   // NaN target: the nearest level exit
+            read_items();float best=1e30f;
+            for(const auto &i:items)if(is_exit(i)){const float d=std::hypot(i.x-x,i.z-z);if(d<best){best=d;tx=i.x;ty=i.y;tz=i.z;}}
+            if(std::isnan(tx))return -3;
+            if(info)*info="exit at "+std::to_string(tx)+' '+std::to_string(ty)+' '+std::to_string(tz)+"; ";
+        }
+        const int r=plan_nav(p,cell_of(tx,tz,ty))?int(p.path.size()):-1;
+        if(info) {
+            size_t cols=0;for(const auto &f:nav.floors)if(!f.empty())++cols;
+            std::ostringstream o;o<<*info<<nav.count<<" triangles, "<<nav.w<<'x'<<nav.h<<" columns ("<<cols<<" with floor), "<<nav.walls.size()<<" walls";
+            for(const Cell c:p.path)o<<"\n  "<<cell_x(c)<<' '<<cell_z(c)<<" y "<<height_of(cell_l(c));
+            if(r<0) {   // what is reachable, and the reachable cell nearest the target
+                std::deque<Cell> q{cell_of(x,z,y)};std::unordered_set<Cell> seen{q.front()};Cell best=q.front();float bd=1e30f;
+                while(!q.empty()&&seen.size()<500000){const Cell c=q.front();q.pop_front();
+                    const float d=std::hypot((float(cell_x(c))+0.5f)*cell-tx,(float(cell_z(c))+0.5f)*cell-tz);if(d<bd){bd=d;best=c;}
+                    for(int k=0;k<4;++k){const int cx=cell_x(c)+DIR_DX[k*2],cz=cell_z(c)+DIR_DZ[k*2];const float yy=nav_step(c,cx,cz);
+                        if(std::isnan(yy))continue;const Cell n=cell_key(cx,cz,layer_of(yy));if(seen.insert(n).second)q.push_back(n);}}
+                if(const char *img=std::getenv("GDL_NAV_PPM")) {   // map picture: grey floors by height, red walls, green reachable, blue target
+                    const int S=3;std::vector<uint8_t> px(size_t(nav.w*S)*size_t(nav.h*S)*3,0);
+                    auto put=[&](int cx,int cz,uint8_t r,uint8_t g,uint8_t b){const int x=cx-nav.x0,zz=cz-nav.z0;if(x<0||zz<0||x>=nav.w||zz>=nav.h)return;for(int i=0;i<S;++i)for(int j=0;j<S;++j){uint8_t *q=&px[(size_t(zz*S+i)*size_t(nav.w*S)+size_t(x*S+j))*3];q[0]=r;q[1]=g;q[2]=b;}};
+                    for(int zz=0;zz<nav.h;++zz)for(int x=0;x<nav.w;++x){const auto &f=nav.floors[size_t(zz*nav.w+x)];if(!f.empty()){const uint8_t v=uint8_t(std::clamp(60.0f+(f.back()+20.0f)*3.0f,40.0f,250.0f));put(x+nav.x0,zz+nav.z0,v,v,v);}}
+                    for(const auto &w:nav.walls)for(float a=0;a<=1.0f;a+=0.1f)for(float b=0;a+b<=1.0f;b+=0.1f)put(int(std::floor((w.o[0]+a*w.e1[0]+b*w.e2[0])/cell)),int(std::floor((w.o[2]+a*w.e1[2]+b*w.e2[2])/cell)),200,30,30);
+                    for(const Cell c:seen)put(cell_x(c),cell_z(c),40,200,40);
+                    put(int(std::floor(tx/cell)),int(std::floor(tz/cell)),40,80,255);
+                    std::ofstream f(img,std::ios::binary);f<<"P6 "<<nav.w*S<<' '<<nav.h*S<<" 255\n";f.write(reinterpret_cast<const char*>(px.data()),std::streamsize(px.size()));
+                }
+                o<<"\n  reachable cells "<<seen.size()<<", nearest to the target "<<cell_x(best)<<' '<<cell_z(best)<<" y "<<height_of(cell_l(best))<<" at "<<bd;
+            }
+            *info=o.str();
+        }
+        return r;
+    }
+    uint32_t take_joins(){const uint32_t j=join_wanted;join_wanted=0;return j;}
+    void set_tactic(const std::string &k,double v){tactics.set(k,v);}
+    // PlayerLeave temporarily writes state zero while unloading the model,
+    // then sets state 11. Only PlayerGameOver actually releases the slot.
+    bool out_of_game(unsigned s) const {return !((r32(G_JOINED)>>s)&1u);}
+    bool in_attract() const {const uint32_t gs=r32(G_STATE);return (gs&0x8000u)!=0;}
     explicit Bot(const std::string &path) {
         std::ifstream in(path);
         if(!in)throw std::runtime_error("cannot open GDL_AUTOPLAY script: "+path);
@@ -826,11 +5994,25 @@ public:
         if(const char *p=std::getenv("GDL_AUTOPLAY_DUMP_AT")){std::stringstream s(p);std::string t;while(std::getline(s,t,','))dump_at.push_back(std::strtod(t.c_str(),nullptr));}
         if(script.count("mode"))mode=script["mode"];
         if(script.count("goal"))goal=script["goal"];
-        players=unsigned(std::clamp(num("players",1),0.0,4.0));hold=unsigned(num("hold",0));
+        party_trace=num("party_trace",0)!=0;
+        players=unsigned(std::clamp(num("players",1),0.0,4.0));hold=unsigned(num("hold",0));pause_every=unsigned(30*std::max(0.,num("pause_every",0)));
+        stop_at=unsigned(30*std::max(0.,num("stop_at",0)));
+        pause_for=unsigned(30*std::max(0.,num("pause_for",0)));world_trace=num("world_trace",0)!=0;
         realm=int(num("realm",-1));char_steps=int(num("char_steps",0));char_down=int(num("char_down",0));
         coin_health=float(num("coin_health",400));continues=long(num("continues",1000000));join_after=num("join_after",0);
-        cell=float(std::clamp(num("cell",1.0),0.25,8.0));rng=uint32_t(int64_t(std::clamp(num("seed",1),-4e9,4e9)));
-        for(unsigned p=0;p<4;++p)drive[p]=p<players;
+        cell=float(std::clamp(num("cell",1.0),0.25,8.0));use_nav=num("nav",1)!=0;rng=uint32_t(int64_t(std::clamp(num("seed",1),-4e9,4e9)));
+        rally_interval=unsigned(std::clamp(num("rally_interval",0),0.,1000000.));
+#ifdef GDL_COMPANION_CAMERA
+        gdl::splitscreen::set_ai_players(unsigned(num("companion_camera",0))&0xFu);
+#endif
+        companion_mask=uint8_t(unsigned(num("companions",0))&0xFu);   // tuning runs: these slots play as companions
+        if(script.count("classes")){   // "-1/5/6/7": the class each companion slot picks (-1 any free one)
+            std::stringstream list(script["classes"]);std::string t;
+            for(unsigned s=0;s<4&&std::getline(list,t,'/');++s)want_class[s]=int(std::clamp(std::strtol(t.c_str(),nullptr,10),-1l,7l));
+        }
+        for(unsigned p=0;p<4;++p)drive[p]=p<players||((companion_mask>>p)&1u);
+        for(auto &[key,value]:script)if(key.rfind("t_",0)==0)tactics.set(key.substr(2),std::strtod(value.c_str(),nullptr));
+        if(companion_mask){coin_health=0;self_join=true;}   // no host to press the join in: the companion presses its own coin/START
         assist=num("diagnostic_assist_writes_guest_ram",0)!=0&&mode=="play";
         {
             std::string spec=script.count("test_assist")?script["test_assist"]:std::string();
@@ -873,7 +6055,7 @@ public:
             std::stringstream list(script.count("levels")?script["levels"]:std::string());std::string t;
             while(std::getline(list,t,','))if(!t.empty())targets.push_back(uint32_t(std::strtoul(t.c_str(),nullptr,0)));
             play_seconds=float(num("play_seconds",15));tour_seconds=float(num("tour_seconds",15));
-            hp_floor=float(num("hp_floor",600));hp_top=float(num("hp_top",900));xp_step=uint32_t(num("xp",0));
+            hp_floor=float(num("hp_floor",600));hp_top=float(num("hp_top",900));xp_step=uint32_t(num("xp",0));die_at=float(num("die_at",0));
             if(script.count("end"))end_mode=script["end"];
             approach_boss=num("approach_boss",0)!=0;
             std::fprintf(stderr,"GDL_AUTOPLAY: DIAGNOSTIC ASSIST ENABLED - this run writes guest RAM (health, position, level selection); it is not a gameplay-equivalence run\n");
@@ -908,4 +6090,109 @@ std::unique_ptr<gdl::ReplayBot> make_bot() {
     return std::make_unique<Bot>(path);
 }
 struct Register {Register(){gdl::register_replay_bot_factory(make_bot);}} registration;
+
+class CompanionDriver final : public gdl::Companions {
+    Bot bot;
+    std::array<std::string,4> last_setting;
+    std::array<bool,4> taken{};       // a human took this pad's hero over; until the setting changes
+    std::array<bool,4> played{};      // this slot's AI hero joined or was told to
+    uint8_t leaving_=0;
+public:
+    CompanionDriver(const uint8_t *ram,size_t bytes):bot(Bot::CompanionTag{},ram,bytes) {
+        if(const char *t=std::getenv("GDL_COMPANION_TACTICS");t&&*t) {   // "leash=5,guard=8": tuning results to try
+            std::stringstream list(t);std::string one;
+            while(std::getline(list,one,',')){const size_t eq=one.find('=');if(eq!=std::string::npos)bot.set_tactic(one.substr(0,eq),std::strtod(one.c_str()+eq+1,nullptr));}
+        }
+    }
+    // Offline play only (single player, couch co-op, split screen): slot c is game seat c and pad c.
+    void update(uint64_t cycle,const std::array<std::string,4> &slots,std::array<PadState,4> &pads,gdl::CompanionActions &act,
+                unsigned reserved,const gdl::CompanionOrders &received={}) override {
+        // Returning to attract / title resets per-game human takeovers so companions join cleanly next game.
+        if(bot.in_attract()){taken.fill(false);played.fill(false);leaving_=0;}
+        std::array<int,4> choice_of_seat{-2,-2,-2,-2};
+        std::array<bool,4> driven{};
+        for(unsigned c=0;c<4;++c) {
+            const int cls=gdl::companion_choice(slots[c]);
+            // A couch start or named hero owns this seat even before the guest sees START.
+            if(reserved&(1u<<c)){
+                taken[c]=true;
+                played[c]=false;
+                last_setting[c]=slots[c];
+                leaving_&=uint8_t(~(1u<<c));
+                continue;
+            }
+            if(slots[c]!=last_setting[c]) {
+                // Switched off while its hero is in the game: the hero leaves.
+                if(cls<-1&&played[c]&&!taken[c])leaving_|=uint8_t(1u<<c);
+                last_setting[c]=slots[c];taken[c]=false;
+            }
+            const auto &pad=pads[c];
+            // Stick directions are mixed into buttons after digital_buttons
+            // is sampled. Even a stuck stick must not claim a companion.
+            const bool human=((pad.buttons|pad.digital_buttons)&(START|FIGHT|MAGIC|TURBO))||
+                             (pad.digital_buttons&(UP|DOWN|LEFT|RIGHT));
+            if(cls>=-1&&human&&!taken[c]){
+                taken[c]=true;
+                leaving_&=uint8_t(~(1u<<c));
+                // A Start-only takeover on an active hero claims the seat without buying health.
+                if((pads[c].buttons&~(UP|DOWN|LEFT|RIGHT))==START&&!bot.out_of_game(c)){
+                    pads[c].buttons&=~START;pads[c].digital_buttons&=~START;
+                }
+            }
+            // Enabling a preset mid-game must never commandeer an occupied human slot.
+            if(cls>=-1&&!played[c]&&!(leaving_&(1u<<c))&&!bot.out_of_game(c))taken[c]=true;
+            if(cls<-1||taken[c]){played[c]=false;continue;}
+            driven[c]=played[c]=true;choice_of_seat[c]=cls;
+            leaving_&=uint8_t(~(1u<<c));   // back on before it was out: it stays
+        }
+        uint8_t seats=0;
+        for(unsigned s=0;s<4;++s) {
+            const int choice=choice_of_seat[s];
+            bot.human_input(s,driven[s]?0u:pads[s].buttons);
+            bot.set_driven(s,driven[s],choice<0?choice:gdl::character_choices[choice].character);
+            if(driven[s])seats|=uint8_t(1u<<s);
+            if((leaving_>>s&1u)&&bot.out_of_game(s))leaving_&=uint8_t(~(1u<<s));
+        }
+        act.seats=seats;act.leaving=leaving_;
+        auto orders=received;
+        for(unsigned c=0;c<4;++c){
+            if(!orders.by_seat[c])orders.by_seat[c]=gdl::CompanionOrders::sample(pads[c]);
+            pads[c].call_companions=pads[c].direct_companions=false;
+        }
+        act.rally=uint8_t(bot.issue_orders(orders,leaving_));
+        act.directed=act.rally&&bot.directed();
+        act.victory=0;
+        if(!seats)return;
+        bot.step(cycle);
+        act.victory=bot.take_victory();
+        for(unsigned s=0;s<4;++s)if(driven[s]) {
+            const uint32_t b=bot.held(s);
+            auto &pad=pads[s];
+            const int pick=choice_of_seat[s]<0?bot.auto_pick(s):choice_of_seat[s];
+            pad.flags=uint8_t((pick+1)<<gdl::kCompanionShift);
+            pad.buttons=b;pad.digital_buttons=b;pad.x=bot.stick_x(s);pad.y=bot.stick_y(s);pad.connected=true;
+        }
+        const uint32_t j=bot.take_joins();
+        for(unsigned s=0;s<4;++s)if((j&seats)>>s&1u)act.join.push_back(int(s));
+    }
+};
+}
+
+namespace gdl {
+CompanionOrders::Aim companion_aim(const uint8_t* ram,size_t bytes,unsigned seat,uint8_t code) {
+    if(!ram||seat>=4)return {};
+    const GuestView view{ram,bytes};
+    const auto a=G_PLAYERS+PLAYER_STRIDE*seat;
+    // Explicit stick / D-pad aim takes precedence over the game's last
+    // attack angle. With a neutral stick use native auto-aim.
+    const float angle=code<CompanionOrders::aim?
+        std::atan2(view.rf(a+0x28),view.rf(a+0x30))+view.rf(a+0x890):
+        view.yaw(int(seat))+(code-CompanionOrders::aim)*CompanionOrders::step;
+    return {view.rf(a+P_POS),view.rf(a+P_POS+4),view.rf(a+P_POS+8),
+            std::sin(angle),std::cos(angle),view.r32(G_LEVEL),true};
+}
+std::unique_ptr<Companions> make_companions(const uint8_t *ram,size_t bytes) {
+    if(!ram||!bytes)return nullptr;
+    return std::make_unique<CompanionDriver>(ram,bytes);
+}
 }

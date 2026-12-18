@@ -1,4 +1,4 @@
-    void draw_gore(const SceneFrame& f, const ViewState& v, const ViewState& pv, float xs, float ys,
+    void draw_gore(const GuestRam& ram, const SceneFrame& f, const ViewState& v, const ViewState& pv, float xs, float ys,
                    float cx, float cy, float pxs, float pys, float pcx, float pcy, bool fog_on,
                    const OutputTargets& out) {
         const bool death_spectacle = (opt.enhancements & kDeathSpectacle) != 0;
@@ -9,6 +9,11 @@
                                !(f.gore.generators.empty() && f.gore.summons.empty());
         if (!(death_spectacle || marks || remains || summoning || (opt.enhancements & (kDamageReactions | kProjectileFeedback)))) return;
         static const bool gore_perf = std::getenv("GDL_GORE_PERF") != nullptr;
+        gpu_mark("pre_gore");
+        // next-generation fluids (gore_fx_draw.inl): records from gore-core, or the GDL_GORE_FX_DEMO set
+        const GoreFx* gfx = remains ? gore_fx_begin(f, v) : nullptr;
+        const std::vector<GorePool>& fx_pools = gore_fx_demo_pools_;
+        const float fx_ambient = gfx ? gore_fx_ambient(f) : 1.0f;
         const auto gore_t0 = gore_perf ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         const float near_z = f.view.near_z > 0.0f ? f.view.near_z : 1.0f;
         auto gore_tex_it = tex_cache.find(kGoreTextureId);
@@ -85,13 +90,13 @@
             }
             return t;
         };
-        static const FanTable fan20 = fan_table(20), fan8 = fan_table(8);
+        static const FanTable fan20 = fan_table(20), fan8 = fan_table(8), fan6 = fan_table(6);
 
         // Persistent, irregular pools are one batched alpha-blended draw. Their seed is stable, so
         // the silhouette never crawls while the camera or interpolation phase changes. Pools bleed
         // outwards after they are born; fresh pools catch a view-dependent wet specular glint.
         const uint32_t pool_vertices = static_cast<uint32_t>(
-            (remains ? f.gore.pools.size() * 78u + f.gore.drops.size() * 18u : 0u) +
+            (remains ? (f.gore.pools.size() + (gfx ? fx_pools.size() : 0u)) * 78u + f.gore.drops.size() * 18u : 0u) +
             (marks ? f.gore.marks.size() * 60u : 0u) +
             ((remains || death_spectacle) ? f.gore.fragments.size() * 24u : 0u));
         uint32_t first = 0;
@@ -121,7 +126,19 @@
             float sheen = 0.0f, rim = 1.0f, dry = 1.0f;
             const bool liquid = pool.material == GoreMaterial::kFlesh || pool.material == GoreMaterial::kIchor ||
                                 pool.material == GoreMaterial::kAcid;
-            if (remains_pool && liquid) {
+            // wetness / age record from gore-core (GoreFxStainAge): fluid table colour, its own drying time and wetness
+            const GoreFxStainAge* stain_age = remains_pool && gfx ? gore_fx_stain_age(pool.seed) : nullptr;
+            float spectral_pool = 1.0f;   // spectral residue: a faint translucent film, fading as it ages
+            if (stain_age) {
+                dry = fluid_dryness(time - pool.born, stain_age->dry_time);
+                const float no_light[3] = {0.0f, 0.0f, 0.0f};
+                float fade_alpha = 1.0f;
+                fluid_colour(stain_age->fluid, dry, fx_ambient, no_light, colour, fade_alpha);
+                const float wet = std::clamp(stain_age->wet, 0.0f, 1.0f);
+                sheen = 0.22f * (1.0f - dry) * wet;
+                rim = 0.88f - 0.24f * dry;
+                if (fluid_look(stain_age->fluid).additive) { sheen = 0.0f; spectral_pool = 0.45f * fade_alpha / fluid_look(stain_age->fluid).opacity; }
+            } else if (remains_pool && liquid) {
                 dry = gore_dryness(time - pool.born);
                 // Deep wet oxblood crimson drying to dark coagulated maroon-black
                 if (pool.material == GoreMaterial::kFlesh) {
@@ -154,10 +171,11 @@
                 ring[i][1] = pool.center[1] + ((i % 3 == 0) ? 0.0025f : 0.0f);
                 ring[i][2] = pool.center[2] + sa * x + ca * z * 0.86f;
             }
-            pool_count += emit_fan(pools + pool_count, pool.center, ring, fan20.uv, segments, colour, pool.alpha * life_fade, pool.material,
+            pool_count += emit_fan(pools + pool_count, pool.center, ring, fan20.uv, segments, colour, pool.alpha * life_fade * spectral_pool, pool.material,
                                    sheen, rim, true);
             // View-dependent glossy wet specular glint on fresh liquid pools (fades out as blood dries)
-            if (remains_pool && liquid && dry < 0.85f && pool.radius_x * spread > 0.35f) {
+            if (remains_pool && (liquid || stain_age) && dry < 0.85f && pool.radius_x * spread > 0.35f &&
+                (!stain_age || fluid_gloss(stain_age->fluid, dry) > 0.05f)) {
                 float vx = cam_pos[0] - pool.center[0], vy = cam_pos[1] - pool.center[1], vz = cam_pos[2] - pool.center[2];
                 const float vl = std::sqrt(vx * vx + vy * vy + vz * vz);
                 if (vl > 1e-3f) {
@@ -194,14 +212,64 @@
         };
         if (pools && remains) for (const auto& pool : f.gore.pools) draw_pool(pool, true);
         if (pools && marks) for (const auto& pool : f.gore.marks) draw_pool(pool, false);
+        if (pools && remains && gfx) for (const auto& pool : fx_pools) draw_pool(pool, true);
+        const auto perf_now = [&] { return gore_perf ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{}; };
+        const auto tp_pools = perf_now();
         // Single-pass fragment evaluation (avoids running the multi-hop bounce solver twice for shadows + 3D chunks).
+        // Resting-chunk cache (render thread only; view independent): once a chunk lies still its pose, world corners and face
+        // normals never change again (only its fade, sink and drying colour do), so they are built once per chunk and level of
+        // detail instead of every frame (measured 2026-12-12: corner/normal rebuilds of ~1800 resting chunks were most of
+        // draw_gore's CPU at Carnage). Open-addressed table keyed by the chunk's identity; stale slots are reused.
+        struct RestingChunk {
+            float still_age = 0.0f;
+            GoreFragmentPose pose{};
+            uint8_t lods = 0;           // bit 0: low-detail corners built, bit 1: high-detail
+            float corners[2][12][3];    // world corners without the end-of-life sink
+            float normal[2][20][3];     // unit outward face normals
+        };
+        struct RestingKey { uint64_t key = 0; uint32_t used = 0; GoreFragment source{}; };   // used 0 = never filled
+        constexpr size_t kRestSlots = 4096;   // 2x the largest chunk budget (Carnage 2048)
+        static thread_local std::vector<RestingKey> rest_keys;
+        static thread_local std::vector<RestingChunk> rest_cache;
+        static thread_local uint32_t rest_call = 0;
+        if (++rest_call == 0) { for (RestingKey& e : rest_keys) e = RestingKey{}; rest_call = 1; }
+        const auto chunk_key = [](const GoreFragment& g) {
+            uint32_t b, x, z;
+            std::memcpy(&b, &g.born, 4); std::memcpy(&x, &g.origin[0], 4); std::memcpy(&z, &g.origin[2], 4);
+            return (uint64_t(g.seed ^ x * 0x9E3779B1u) << 32 | (b ^ z * 0x85EBCA77u)) | 1u;
+        };
+        // Linear probing; slots are only ever reused (never emptied), so a lookup ends at the first never-filled slot.
+        const auto find_rest = [&](const GoreFragment& g, uint64_t key, bool insert) -> RestingChunk* {
+            if (rest_keys.empty()) {
+                if (!insert) return nullptr;
+                rest_cache.resize(kRestSlots);
+                rest_keys.resize(kRestSlots);
+            }
+            constexpr size_t mask = kRestSlots - 1;
+            size_t at = static_cast<size_t>((key * 0x9E3779B97F4A7C15ull) >> 40) & mask;
+            for (unsigned probe = 0; probe < 16; ++probe, at = (at + 1) & mask) {
+                RestingKey& e = rest_keys[at];
+                if (e.used && e.key == key && e.source == g) { e.used = rest_call; return &rest_cache[at]; }
+                // a slot not touched for a while belongs to a chunk that is gone
+                if (insert && (e.used == 0 || rest_call - e.used > 240u)) {
+                    e = RestingKey{key, rest_call, g};
+                    rest_cache[at].lods = 0;
+                    return &rest_cache[at];
+                }
+                if (!insert && e.used == 0) break;
+            }
+            return nullptr;
+        };
         struct FragEval {
             uint32_t idx = 0;
             float age = 0.0f;
             float px_r = 0.0f;
+            RestingChunk* rest = nullptr;   // set when the chunk lies still (pose and corners from the cache)
             GoreFragmentPath path{};
             GoreFragmentPose pose{};
         };
+        DebrisWaves waves;
+        if (opt.gore_level >= 3) for (const auto& d : f.gore.deaths) waves.consider(d, time);
         std::vector<FragEval> visible_frags;
         if (remains || death_spectacle) {
             visible_frags.reserve(f.gore.fragments.size());
@@ -209,10 +277,29 @@
                 const GoreFragment& fragment = f.gore.fragments[fi];
                 const float age = time - fragment.born;
                 if (age < 0.0f) continue;
-                const GoreFragmentPath path = gore_fragment_path(fragment);
-                if (fragment.fall && age >= path.contact) continue;
-                const GoreFragmentPose pose = gore_fragment_pose(fragment, path, age);
-                if (pose.shrink >= 0.99f || age >= kGoreChunkLife) continue;
+                if (age >= kGoreChunkLife) continue;
+                const uint64_t key = fragment.fall || fragment.carrier || fragment.element == 4 ||
+                                     fragment.material == GoreMaterial::kEctoplasm ? 0u : chunk_key(fragment);
+                RestingChunk* rest = key ? find_rest(fragment, key, false) : nullptr;
+                if (rest && !(age > rest->still_age)) rest = nullptr;   // time went back (rewind): evaluate normally
+                GoreFragmentPath path{};
+                GoreFragmentPose pose{};
+                if (rest) {
+                    pose = rest->pose;
+                } else {
+                    path = gore_fragment_path(fragment);
+                    if (fragment.fall && age >= path.contact) continue;
+                    pose = gore_fragment_pose(fragment, path, age);
+                    if (pose.shrink >= 0.99f) continue;
+                    // lying still: resting, not dissolving, past the landing wobble (as the "still" test of the chunk pass)
+                    if (key && pose.resting && pose.shrink <= 0.0f && age - path.contact > 0.4f) {
+                        rest = find_rest(fragment, key, true);
+                        if (rest) {
+                            rest->pose = pose;
+                            rest->still_age = std::max(path.total, path.contact + 0.4f);
+                        }
+                    }
+                }
                 float vp[3];
                 mat_xform(v.view_matrix, pose.position.data(), vp);
                 if (vp[2] < near_z) continue;
@@ -221,7 +308,7 @@
                 if (!(sx > -game_w * 0.5f && sx < game_w * 1.5f && sy > -384.0f && sy < 768.0f)) continue;
                 const float px_r = fragment.radius * oow * xs;
                 if (px_r < 0.7f) continue;   // sub-pixel LOD cull
-                visible_frags.push_back({fi, age, px_r, path, pose});
+                visible_frags.push_back({fi, age, px_r, rest, path, pose});
             }
         }
         // Contact shadows: a soft dark disc on the floor under every visible chunk (skipped for tiny <1.5px chunks).
@@ -237,12 +324,15 @@
             const GoreShapeDims dims = gore_shape_dims(fragment.shape);
             const float radius = fragment.radius * std::max(dims.width, dims.length) * 1.25f * (1.0f + 0.25f * above) * (1.0f - fe.pose.shrink);
             static constexpr float black[3] = {0.0f, 0.0f, 0.0f};
-            constexpr unsigned segments = 8;
-            float ring[segments][3];
+            // a soft disc only a few pixels across reads the same as a hexagon (low-detail budget: 18 vertices, not 24)
+            const bool small = fe.px_r * radius < 6.0f * fragment.radius;
+            const FanTable& fan = small ? fan6 : fan8;
+            const unsigned segments = small ? 6u : 8u;
+            float ring[8][3];
             for (unsigned i = 0; i < segments; ++i) {
-                ring[i][0] = centre[0] + fan8.cs[i][0] * radius; ring[i][1] = centre[1]; ring[i][2] = centre[2] + fan8.cs[i][1] * radius;
+                ring[i][0] = centre[0] + fan.cs[i][0] * radius; ring[i][1] = centre[1]; ring[i][2] = centre[2] + fan.cs[i][1] * radius;
             }
-            pool_count += emit_fan(pools + pool_count, centre, ring, fan8.uv, segments, black, 0.55f * strength, GoreMaterial::kGlow,
+            pool_count += emit_fan(pools + pool_count, centre, ring, fan.uv, segments, black, 0.55f * strength, GoreMaterial::kGlow,
                                    0.0f, 1.0f, false);
         }
         if (pools && remains) for (const GoreDrop& drop : f.gore.drops) {
@@ -257,13 +347,16 @@
             const float uz = speed > 1e-3f ? drop.velocity[2] / speed : 0.0f;
             // Faster drops leave longer, narrower splats that lead in their direction of travel.
             const float stretch = 1.0f + std::clamp(speed * 0.16f, 0.0f, 1.85f);
-            const float r = drop.radius * spread * 1.15f;
+            // Fine blood spray settles into pinpoints. Keep heavy directional globs readable.
+            const float footprint = drop.material == GoreMaterial::kFlesh
+                ? 0.72f + std::min(0.36f, drop.radius * 2.0f) : 1.15f;
+            const float r = drop.radius * spread * footprint;
             float drop_col[3] = {drop.colour[0], drop.colour[1], drop.colour[2]};
             const bool liquid_drop = drop.material == GoreMaterial::kFlesh || drop.material == GoreMaterial::kIchor ||
                                      drop.material == GoreMaterial::kAcid;
             float drop_sheen = 0.0f, drop_rim = 1.0f;
             if (liquid_drop) {
-                const float dry = gore_dryness(landed);
+                const float dry = gore_dryness(drop.material == GoreMaterial::kFlesh ? landed * 2.5f : landed);
                 if (drop.material == GoreMaterial::kFlesh) {
                     drop_col[0] *= 0.78f; drop_col[1] *= 0.55f; drop_col[2] *= 0.55f;
                 }
@@ -463,6 +556,7 @@
             {-.18f,.12f,-1.f}, {.22f,-.08f,1.f}, {-1.f,0.f,-.12f},
             {-.10f,1.f,.06f}, {1.f,.15f,.18f}, {.08f,-1.f,-.04f}
         };
+        const auto tp_drops = perf_now();
         uint32_t frag_budget = 0, frags_hi = 0, frags_lo = 0;
         for (const FragEval& fe : visible_frags) {
             const bool hi = fe.px_r >= 4.2f;
@@ -491,43 +585,109 @@
             const unsigned nfaces = hi_lod ? 20u : 8u;
             const auto* base_v = hi_lod ? shard : oct_verts;
             // a resting chunk can still be settling its splat or dissolving: sample the previous pose then too
-            const bool still = pose.resting && pose.shrink <= 0.0f && age - path.contact > 0.4f;
-            const GoreFragmentPose prev = still ? pose : gore_fragment_pose(fragment, path, std::max(0.0f, age - step));
-            float m[9], pm[9];
-            gore_rotation_matrix(pose.rotation, m);
-            if (pose.resting) std::memcpy(pm, m, sizeof m); else gore_rotation_matrix(prev.rotation, pm);
-            const GoreShapeDims dims = gore_shape_dims(fragment.shape);
+            const bool still = fe.rest || (pose.resting && pose.shrink <= 0.0f && age - path.contact > 0.4f);
             float corners[12][3], previous[12][3];
-            uint32_t corner_seed = fragment.seed ? fragment.seed : 1u;
-            for (unsigned i = 0; i < nverts; ++i) {
-                const float jitter = 0.70f + random_wobble(corner_seed) * 0.48f;
-                const float radius = fragment.radius * jitter;
-                float local[3] = {base_v[i][0] * radius * dims.width, base_v[i][1] * radius * dims.height,
-                                  base_v[i][2] * radius * dims.length};
-                if (hi_lod) {
-                    if (fragment.shape == 1) {
-                        const float znorm = shard[i][2] / kPhi;
-                        local[1] += (1.0f - znorm * znorm) * radius * 0.42f;
-                        if (std::fabs(znorm) > 0.7f) { local[0] *= 1.35f; local[1] *= 1.25f; }
-                    } else if (fragment.shape == 3) {
-                        if (i & 1u) local[2] *= 1.25f;
-                    } else if (fragment.shape == 4) {
-                        for (int a = 0; a < 3; ++a) local[a] = shard[i][a] * fragment.radius * (0.85f + 0.18f * (jitter - 0.70f)) *
-                                                                (a == 0 ? dims.width : a == 1 ? dims.height : dims.length);
-                    } else if (fragment.shape == 6) {
-                        if ((i % 3u) == 0u) { local[0] *= 1.18f; local[1] *= 1.14f; }
+            float face_normal[20][3];
+            const unsigned lod = hi_lod ? 1u : 0u;
+            RestingChunk* const rest = fe.rest;
+            if (rest && (rest->lods >> lod & 1u)) {
+                // cached: only the end-of-life sink moves the chunk now
+                for (unsigned i = 0; i < nverts; ++i) {
+                    corners[i][0] = rest->corners[lod][i][0];
+                    corners[i][1] = rest->corners[lod][i][1] - sink;
+                    corners[i][2] = rest->corners[lod][i][2];
+                }
+                std::memcpy(previous, corners, sizeof(float) * 3 * nverts);
+                std::memcpy(face_normal, rest->normal[lod], sizeof(float) * 3 * nfaces);
+                } else {
+                const GoreFragmentPose prev = still ? pose : gore_fragment_pose(fragment, path, std::max(0.0f, age - step));
+                float m[9], pm[9];
+                gore_rotation_matrix(pose.rotation, m);
+                if (pose.resting) std::memcpy(pm, m, sizeof m); else gore_rotation_matrix(prev.rotation, pm);
+                const GoreShapeDims dims = gore_shape_dims(fragment.shape);
+                uint32_t corner_seed = fragment.seed ? fragment.seed : 1u;
+                for (unsigned i = 0; i < nverts; ++i) {
+                    const float jitter = 0.70f + random_wobble(corner_seed) * 0.48f;
+                    const float radius = fragment.radius * jitter;
+                    float local[3] = {base_v[i][0] * radius * dims.width, base_v[i][1] * radius * dims.height,
+                                      base_v[i][2] * radius * dims.length};
+                    if (hi_lod) {
+                        if (fragment.shape == 1) {
+                            const float znorm = shard[i][2] / kPhi;
+                            local[1] += (1.0f - znorm * znorm) * radius * 0.42f;
+                            if (std::fabs(znorm) > 0.7f) { local[0] *= 1.35f; local[1] *= 1.25f; }
+                        } else if (fragment.shape == 3) {
+                            if (i & 1u) local[2] *= 1.25f;
+                        } else if (fragment.shape == 4) {
+                            for (int a = 0; a < 3; ++a) local[a] = shard[i][a] * fragment.radius * (0.85f + 0.18f * (jitter - 0.70f)) *
+                                                                    (a == 0 ? dims.width : a == 1 ? dims.height : dims.length);
+                        } else if (fragment.shape == 6) {
+                            if ((i % 3u) == 0u) { local[0] *= 1.18f; local[1] *= 1.14f; }
+                        }
+                    }
+                    for (int axis = 0; axis < 3; ++axis) {
+                        const float size = 1.0f - pose.shrink, psize = 1.0f - prev.shrink;
+                        const float flat = axis == 1 ? 1.0f - pose.flatten : 1.0f, pflat = axis == 1 ? 1.0f - prev.flatten : 1.0f;
+                        const float lift = axis == 1 ? pose.rise - fragment.radius * dims.height * 0.82f * pose.flatten - sink : 0.0f;
+                        const float plift = axis == 1 ? prev.rise - fragment.radius * dims.height * 0.82f * prev.flatten - sink : 0.0f;
+                        corners[i][axis] = pose.position[axis] + lift + size * flat * (m[axis * 3] * local[0] +
+                                           m[axis * 3 + 1] * local[1] + m[axis * 3 + 2] * local[2]);
+                        previous[i][axis] = prev.position[axis] + plift + psize * pflat * (pm[axis * 3] * local[0] +
+                                            pm[axis * 3 + 1] * local[1] + pm[axis * 3 + 2] * local[2]);
                     }
                 }
-                for (int axis = 0; axis < 3; ++axis) {
-                    const float size = 1.0f - pose.shrink, psize = 1.0f - prev.shrink;
-                    const float flat = axis == 1 ? 1.0f - pose.flatten : 1.0f, pflat = axis == 1 ? 1.0f - prev.flatten : 1.0f;
-                    const float lift = axis == 1 ? pose.rise - fragment.radius * dims.height * 0.82f * pose.flatten - sink : 0.0f;
-                    const float plift = axis == 1 ? prev.rise - fragment.radius * dims.height * 0.82f * prev.flatten - sink : 0.0f;
-                    corners[i][axis] = pose.position[axis] + lift + size * flat * (m[axis * 3] * local[0] +
-                                       m[axis * 3 + 1] * local[1] + m[axis * 3 + 2] * local[2]);
-                    previous[i][axis] = prev.position[axis] + plift + psize * pflat * (pm[axis * 3] * local[0] +
-                                        pm[axis * 3 + 1] * local[1] + pm[axis * 3 + 2] * local[2]);
+                // unit outward face normals (outward: away from the chunk centre)
+                for (unsigned face = 0; face < nfaces; ++face) {
+                    const float* a = corners[indices[face * 3]];
+                    const float* b = corners[indices[face * 3 + 1]];
+                    const float* c = corners[indices[face * 3 + 2]];
+                    const float n[3] = {(b[1]-a[1])*(c[2]-a[2]) - (b[2]-a[2])*(c[1]-a[1]),
+                                        (b[2]-a[2])*(c[0]-a[0]) - (b[0]-a[0])*(c[2]-a[2]),
+                                        (b[0]-a[0])*(c[1]-a[1]) - (b[1]-a[1])*(c[0]-a[0])};
+                    const float out_dir = (a[0]+b[0]+c[0]-3*pose.position[0])*n[0] +
+                                          (a[1]+b[1]+c[1]-3*(pose.position[1]-sink))*n[1] +
+                                          (a[2]+b[2]+c[2]-3*pose.position[2])*n[2];
+                    const float length = std::sqrt(n[0]*n[0] + n[1]*n[1] + n[2]*n[2]);
+                    const float sign = (out_dir < 0.0f ? -1.0f : 1.0f) / std::max(length, 1e-12f);
+                    for (int k = 0; k < 3; ++k) face_normal[face][k] = n[k] * sign;
                 }
+                if (rest) {
+                    for (unsigned i = 0; i < nverts; ++i) {
+                        rest->corners[lod][i][0] = corners[i][0];
+                        rest->corners[lod][i][1] = corners[i][1] + sink;
+                        rest->corners[lod][i][2] = corners[i][2];
+                    }
+                    std::memcpy(rest->normal[lod], face_normal, sizeof(float) * 3 * nfaces);
+                    rest->lods |= static_cast<uint8_t>(1u << lod);
+            }
+            }
+            // Apply the shock after cache lookup. Cached geometry stays at rest.
+            if (waves.count && pose.resting && !fragment.carrier && !fragment.fall) {
+                const auto lift = [&](float t) {
+                    return 0.64f * waves.lift(t, pose.position[0], fragment.floor_y, pose.position[2], fragment.born + fragment.flight);
+                };
+                const float up = lift(time), last_up = lift(time - step);
+                for (unsigned i = 0; i < nverts; ++i) {
+                    corners[i][1] += up;
+                    previous[i][1] += last_up;
+                }
+            }
+            // every corner projected once (a corner is shared by four or five faces): screen position, 1/w and the
+            // previous frame's position, then copied into each face with that face's shade (measured 2026-12-12: the
+            // per-face projection was most of draw_gore's 0.8 ms with ~1800 chunks in the benchmark1 crowd at Carnage)
+            struct CornerScreen { float sx, sy, oow, psx, psy; bool ok; };
+            CornerScreen screen[12];
+            for (unsigned i = 0; i < nverts; ++i) {
+                float now_v[3], old_v[3];
+                mat_xform(v.view_matrix, corners[i], now_v);
+                mat_xform(pv.view_matrix, previous[i], old_v);
+                CornerScreen& cs = screen[i];
+                cs.ok = !(now_v[2] < near_z || old_v[2] < near_z);
+                if (!cs.ok) continue;
+                cs.oow = 1.0f / now_v[2];
+                const float poow = 1.0f / old_v[2];
+                cs.sx = now_v[0] * cs.oow * xs + cx; cs.sy = now_v[1] * cs.oow * ys + cy;
+                cs.psx = old_v[0] * poow * pxs + pcx; cs.psy = old_v[1] * poow * pys + pcy;
             }
             const bool wet = fragment.material == GoreMaterial::kFlesh || fragment.material == GoreMaterial::kIchor ||
                              fragment.material == GoreMaterial::kAcid || fragment.material == GoreMaterial::kEctoplasm ||
@@ -538,25 +698,19 @@
                 const float* a = corners[indices[face * 3]];
                 const float* b = corners[indices[face * 3 + 1]];
                 const float* c = corners[indices[face * 3 + 2]];
-                float n[3] = {(b[1]-a[1])*(c[2]-a[2]) - (b[2]-a[2])*(c[1]-a[1]),
-                              (b[2]-a[2])*(c[0]-a[0]) - (b[0]-a[0])*(c[2]-a[2]),
-                              (b[0]-a[0])*(c[1]-a[1]) - (b[1]-a[1])*(c[0]-a[0])};
-                const float out_dir = (a[0]+b[0]+c[0]-3*pose.position[0])*n[0] +
-                                      (a[1]+b[1]+c[1]-3*pose.position[1])*n[1] +
-                                      (a[2]+b[2]+c[2]-3*pose.position[2])*n[2];
-                const float length = std::sqrt(n[0]*n[0] + n[1]*n[1] + n[2]*n[2]);
-                const float sign = (out_dir < 0.0f ? -1.0f : 1.0f) / std::max(length, 1e-12f);
+                const float* n = face_normal[face];
                 if (fading) {
                     const float to_cam = (3*cam_pos[0]-a[0]-b[0]-c[0])*n[0] + (3*cam_pos[1]-a[1]-b[1]-c[1])*n[1] +
                                          (3*cam_pos[2]-a[2]-b[2]-c[2])*n[2];
-                    if (to_cam * sign <= 0.0f) continue;   // back face
+                    if (to_cam <= 0.0f) continue;   // back face
                 }
-                const float lambert = std::max(0.0f, (n[0]*key_light[0] + n[1]*key_light[1] + n[2]*key_light[2]) * sign);
+                const float lambert = std::max(0.0f, n[0]*key_light[0] + n[1]*key_light[1] + n[2]*key_light[2]);
                 const float variation = 0.88f + static_cast<float>((face * 11u + fragment.seed) % 17u) / 17.0f * 0.20f;
                 const float shade = (0.34f + 0.68f * lambert) * variation;
                 const bool drying = wet && fragment.material != GoreMaterial::kIce && fragment.material != GoreMaterial::kEctoplasm;
                 const float dry = drying ? gore_dryness(age) : 0.0f;
-                const float spec = wet ? (0.22f - 0.17f * dry) * std::pow(lambert, 16.0f) : 0.0f;
+                const float l2 = lambert * lambert, l4 = l2 * l2, l8 = l4 * l4;
+                const float spec = wet ? (0.22f - 0.17f * dry) * (l8 * l8) : 0.0f;   // lambert^16
                 float colour[3];
                 for (int k = 0; k < 3; ++k) colour[k] = std::min(1.0f, fragment.colour[k] * shade * (1.0f - 0.22f * dry) + spec);
                 if (fragment.element == 1 && age < 3.0f) {
@@ -572,11 +726,12 @@
                     }
                 }
                 for (unsigned corner = 0; corner < 3; ++corner) {
-                    const uint8_t index = indices[face * 3 + corner];
-                    if (!project(corners[index], previous[index], fragments[fragment_count], colour, chunk_fade)) {
+                    const CornerScreen& cs = screen[indices[face * 3 + corner]];
+                    if (!cs.ok) {
                         complete = false;
                         break;
                     }
+                    screen_vertex(fragments[fragment_count], cs.sx, cs.sy, cs.oow, 0.0f, 0.0f, cs.psx, cs.psy, colour, chunk_fade);
                     gore_texture_uv(fragment.material, corner == 0 ? 0.5f : (corner == 1 ? 0.f : 1.f),
                                     corner == 0 ? 0.f : 1.f, fragments[fragment_count].uv);
                     ++fragment_count;
@@ -603,10 +758,19 @@
                     cmd->DrawInstanced(fragment_count - opaque_count, 1, fragment_first + opaque_count, 0);
             }
         }
+        // next-generation fluids and environmental blood: after the solid chunks (they occlude stains under them),
+        // before the additive bursts
+        const auto tp_frags = perf_now();
+        gpu_mark("gore_base");
+        if (gfx && (!gfx->empty() || !f.gore.bursts.empty())) draw_gore_fx(ram, f, *gfx, v, pv, xs, ys, cx, cy, pxs, pys, pcx, pcy, fog_on, out, gore_tex);
+        gpu_mark("gore_fx");
         if (gore_perf) {
             static uint32_t perf_n = 0;
             if ((++perf_n % 30u) == 0u && (pool_count || flying_count || fragment_count)) {
                 const auto us = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - gore_t0).count();
+                const auto us_of = [](auto a, auto b) { return static_cast<long long>(std::chrono::duration_cast<std::chrono::microseconds>(b - a).count()); };
+                std::fprintf(stderr, "GORE PERF split: pools %lld drops+shadows %lld frags %lld fx %lld us\n", us_of(gore_t0, tp_pools),
+                             us_of(tp_pools, tp_drops), us_of(tp_drops, tp_frags), us_of(tp_frags, std::chrono::steady_clock::now()));
                 std::fprintf(stderr, "GORE PERF: %lld us | pools %zu | drops %zu | ribbons %zu | frags %u/%u (hi/lo) | verts %u\n",
                              static_cast<long long>(us), f.gore.pools.size(), f.gore.drops.size(), f.gore.ribbons.size(),
                              frags_hi, frags_lo, pool_count + flying_count + fragment_count);

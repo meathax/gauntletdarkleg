@@ -119,10 +119,17 @@ inline Element class_element(int cls) {
 }
 // <CLS>_ prefix of the class art sets, or the /players/<cls>/ directory
 inline int8_t class_from_name(std::string_view n) {
-    static const char* const p[8][3] = {{"WAR", "WARRIOR", "MIN"}, {"VAL", "VALK", "FAL"}, {"WIZ", "WIZARD", "JAC"}, {"ARC", "ARCHER", "TIG"},
-                                        {"DWF", "DWARF", "OGR"}, {"KNI", "KNIGHT", "UNI"}, {"SOR", "SORC", "MED"}, {"JES", "JESTER", "HYE"}};
+    static const char* const p[8][5] = {{"WAR", "WARRIOR", "MIN", nullptr, nullptr},
+                                        {"VAL", "VALK", "VALKYRIE", "FAL", nullptr},
+                                        {"WIZ", "WIZARD", "JAC", nullptr, nullptr},
+                                        {"ARC", "ARCHER", "TIG", nullptr, nullptr},
+                                        {"DWF", "DWARF", "OGR", nullptr, nullptr},
+                                        {"KNI", "KNIGHT", "UNI", nullptr, nullptr},
+                                        {"SOR", "SORC", "SORCERES", "SORCERESS", "MED"},
+                                        {"JES", "JESTER", "HYE", nullptr, nullptr}};
     for (int c = 0; c < 8; ++c)
         for (const char* q : p[c]) {
+            if (!q) continue;
             const size_t l = std::strlen(q);
             if (n.size() > l && n.compare(0, l, q) == 0 && (n[l] == '_' || (l >= 4 && std::isdigit(static_cast<unsigned char>(n[l]))))) return static_cast<int8_t>(c);
         }
@@ -663,7 +670,10 @@ private:
         if (!r.element_owner) r.element = element_from_text(el);
         if (const json::Value* x = v.get("class")) {
             if (x->type == json::Value::kNumber) r.cls = static_cast<int8_t>(std::clamp(x->num, -2.0, 7.0));
-            else if (x->type == json::Value::kString && x->str != "*" && !x->str.empty()) r.cls = class_from_name(upper(x->str) + "_");
+            else if (x->type == json::Value::kString && x->str != "*" && !x->str.empty()) {
+                r.cls = class_from_name(upper(x->str) + "_");
+                if (r.cls < 0) std::fprintf(stderr, "spfx: effect map trigger: unknown class \"%s\" (war val wiz arc dwf kni sor jes or \"*\"), it matches no hero\n", x->str.c_str());
+            }
         }
         if (const json::Value* x = v.get("tier")) {
             if (x->type == json::Value::kNumber) r.tier = static_cast<uint8_t>(std::clamp(x->num, 0.0, 255.0));

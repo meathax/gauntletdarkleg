@@ -5,6 +5,21 @@
 
 #include <algorithm>
 #include <cstring>
+#include <system_error>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 namespace gdl {
 namespace {
@@ -18,12 +33,114 @@ uint32_t u32(const uint8_t* p) {
 }
 }
 
+FsysDisk::MappedView::~MappedView() { unmap(); }
+
+void FsysDisk::MappedView::map(const std::filesystem::path& image, uint64_t expected_size) {
+    unmap();
+    if (!expected_size) return;
+#ifdef _WIN32
+    HANDLE hfile = CreateFileW(image.c_str(), GENERIC_READ,
+                               FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                               nullptr, OPEN_EXISTING,
+                               FILE_ATTRIBUTE_NORMAL | FILE_FLAG_RANDOM_ACCESS, nullptr);
+    if (hfile == INVALID_HANDLE_VALUE) return;
+    LARGE_INTEGER size{};
+    HANDLE mapping = nullptr;
+    if (GetFileSizeEx(hfile, &size) && static_cast<uint64_t>(size.QuadPart) == expected_size)
+        mapping = CreateFileMappingW(hfile, nullptr, PAGE_READONLY, 0, 0, nullptr);
+    CloseHandle(hfile);
+    if (!mapping) return;
+    const void* view = MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0);
+    if (!view) { CloseHandle(mapping); return; }
+    handle = mapping;
+    data = static_cast<const uint8_t*>(view);
+#else
+    const int fd = ::open(image.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return;
+    struct stat info{};
+    void* view = MAP_FAILED;
+    if (::fstat(fd, &info) == 0 && static_cast<uint64_t>(info.st_size) == expected_size &&
+        expected_size <= static_cast<uint64_t>(std::numeric_limits<size_t>::max()))
+        view = ::mmap(nullptr, static_cast<size_t>(expected_size), PROT_READ, MAP_PRIVATE, fd, 0);
+    ::close(fd);
+    if (view == MAP_FAILED) return;
+    ::madvise(view, static_cast<size_t>(expected_size), MADV_RANDOM);
+    data = static_cast<const uint8_t*>(view);
+    handle = reinterpret_cast<void*>(static_cast<uintptr_t>(expected_size));
+#endif
+}
+
+void FsysDisk::MappedView::unmap() noexcept {
+#ifdef _WIN32
+    if (data) UnmapViewOfFile(data);
+    if (handle) CloseHandle(static_cast<HANDLE>(handle));
+#else
+    if (data) ::munmap(const_cast<uint8_t*>(data), static_cast<size_t>(reinterpret_cast<uintptr_t>(handle)));
+#endif
+    data = nullptr;
+    handle = nullptr;
+}
+
+FsysDisk::~FsysDisk() = default;
+
+std::shared_ptr<const FsysDisk> FsysDisk::open_shared(const std::string& path, unsigned copy) {
+#if defined(__cpp_char8_t)
+    return open_shared(std::filesystem::path(std::u8string(reinterpret_cast<const char8_t*>(path.data()), path.size())), copy);
+#else
+    return open_shared(std::filesystem::u8path(path), copy);
+#endif
+}
+
+std::shared_ptr<const FsysDisk> FsysDisk::open_shared(const char* path, unsigned copy) {
+    return open_shared(std::string(path ? path : ""), copy);
+}
+
+std::shared_ptr<const FsysDisk> FsysDisk::open_shared(const std::filesystem::path& image, unsigned copy) {
+    struct CacheEntry {
+        std::string canonical_path;
+        unsigned copy = 0;
+        uint64_t size = 0;
+        int64_t mtime = 0;
+        std::shared_ptr<const FsysDisk> disk;
+    };
+    static std::mutex cache_mutex;
+    static std::vector<CacheEntry> cache;
+
+    std::error_code ec_canon, ec_size, ec_time;
+    const auto canon_path = std::filesystem::weakly_canonical(image, ec_canon);
+    const auto u8_path = (ec_canon ? image.lexically_normal() : canon_path).u8string();
+    const std::string key_path(reinterpret_cast<const char*>(u8_path.data()), u8_path.size());
+    const uint64_t file_size = std::filesystem::file_size(image, ec_size);
+    const auto ftime = std::filesystem::last_write_time(image, ec_time);
+    if (ec_size || ec_time)
+        return std::make_shared<const FsysDisk>(image, copy);
+    const int64_t mtime = static_cast<int64_t>(ftime.time_since_epoch().count());
+
+    std::lock_guard<std::mutex> lock(cache_mutex);
+    for (const auto& entry : cache) {
+        if (entry.copy == copy && entry.size == file_size && entry.mtime == mtime &&
+            entry.canonical_path == key_path)
+            return entry.disk;
+    }
+    auto disk = std::make_shared<const FsysDisk>(image, copy);
+    cache.erase(std::remove_if(cache.begin(), cache.end(), [&](const CacheEntry& e) {
+        return e.copy == copy && e.canonical_path == key_path;
+    }), cache.end());
+    if (cache.size() >= 8) cache.erase(cache.begin());
+    cache.push_back({key_path, copy, file_size, mtime, disk});
+    return disk;
+}
+
 void FsysDisk::read_raw(uint64_t offset, void* output, size_t length) const {
     if (offset > image_size_ || length > image_size_ - offset)
         throw FsysError("disk read outside image");
     if (!length) return;
     if (!output) throw FsysError("null disk read destination");
     if (raw_read_) { raw_read_(offset, output, length); return; }
+    if (mapped_.data) {
+        std::memcpy(output, mapped_.data + offset, length);
+        return;
+    }
     std::lock_guard<std::mutex> lock(file_mutex_);
     file_.clear();
     file_.seekg(static_cast<std::streamoff>(offset));
@@ -79,8 +196,8 @@ unsigned FsysDisk::data_copy(const FsysHeader& h) const noexcept {
     return 0;
 }
 
-size_t FsysDisk::read_header(const FsysHeader& h, uint64_t offset,
-    void* output, size_t length) const {
+size_t FsysDisk::read_header_with(const FsysHeader& h, uint64_t offset,
+    void* output, size_t length, const RawRead* reader) const {
     if (offset >= h.size || !length) return 0;
     size_t remaining = static_cast<size_t>(std::min<uint64_t>(length, uint64_t(h.size) - offset));
     const size_t total = remaining;
@@ -90,11 +207,23 @@ size_t FsysDisk::read_header(const FsysHeader& h, uint64_t offset,
         const uint64_t capacity = uint64_t(e.count) * sector_size;
         if (offset >= capacity) { offset -= capacity; continue; }
         const size_t take = static_cast<size_t>(std::min<uint64_t>(remaining, capacity - offset));
-        read_raw(uint64_t(e.sector) * sector_size + offset, dst, take);
+        const uint64_t pos = uint64_t(e.sector) * sector_size + offset;
+        if (reader && *reader) {
+            if (pos > image_size_ || take > image_size_ - pos)
+                throw FsysError("disk read outside image");
+            (*reader)(pos, dst, take);
+        } else {
+            read_raw(pos, dst, take);
+        }
         dst += take; remaining -= take; offset = 0;
         if (!remaining) return total;
     }
     throw FsysError("incomplete extent chain for inode " + std::to_string(h.inode));
+}
+
+size_t FsysDisk::read_header(const FsysHeader& h, uint64_t offset,
+    void* output, size_t length) const {
+    return read_header_with(h, offset, output, length, nullptr);
 }
 
 FsysDisk::FsysDisk(const std::filesystem::path& image, unsigned copy,
@@ -108,6 +237,10 @@ FsysDisk::FsysDisk(const std::filesystem::path& image, unsigned copy,
     if (end < 0) throw FsysError("could not determine disk size");
     image_size_ = static_cast<uint64_t>(end);
     if (image_size_ % sector_size) throw FsysError("raw disk is not sector aligned");
+    if (!raw_read_) {
+        mapped_.map(image, image_size_);
+        if (mapped_.data) file_.close();
+    }
     std::array<uint8_t, sector_size> b{};
     read_raw(0, b.data(), 4);
     if (std::memcmp(b.data(), "TRAP", 4)) throw FsysError("missing TRAP signature; raw .img required");
@@ -223,11 +356,20 @@ size_t FsysDisk::pread(std::string_view path, uint64_t offset, void* output, siz
     return read_header(header(e.inode), offset, output, length);
 }
 
-size_t FsysDisk::pwrite(std::string_view path, uint64_t offset,
-                        const void* input, size_t length) {
+size_t FsysDisk::pread_with(std::string_view path, uint64_t offset, void* output, size_t length,
+                            const RawRead& reader) const {
+    const auto& e = find(path);
+    if (e.is_directory) throw FsysError("file read requested on directory");
+    if (!reader) throw FsysError("null disk reader");
+    return read_header_with(header(e.inode), offset, output, length, &reader);
+}
+
+size_t FsysDisk::pwrite_with(std::string_view path, uint64_t offset,
+                             const void* input, size_t length,
+                             const RawWrite& writer) const {
     const auto& e = find(path);
     if (e.is_directory) throw FsysError("file write requested on directory");
-    if (!raw_write_) throw FsysError("disk is read-only");
+    if (!writer) throw FsysError("disk is read-only");
     if (offset > e.size || length > uint64_t(e.size) - offset)
         throw FsysError("file write outside allocated file");
     if (!length) return 0;
@@ -242,11 +384,16 @@ size_t FsysDisk::pwrite(std::string_view path, uint64_t offset,
         if (relative >= capacity) { relative -= capacity; continue; }
         const size_t take = static_cast<size_t>(
             std::min<uint64_t>(remaining, capacity - relative));
-        raw_write_(uint64_t(extent.sector) * sector_size + relative, src, take);
+        writer(uint64_t(extent.sector) * sector_size + relative, src, take);
         src += take; remaining -= take; relative = 0;
         if (!remaining) return length;
     }
     throw FsysError("incomplete extent chain for inode " + std::to_string(h.inode));
+}
+
+size_t FsysDisk::pwrite(std::string_view path, uint64_t offset,
+                        const void* input, size_t length) {
+    return pwrite_with(path, offset, input, length, raw_write_);
 }
 
 std::vector<uint8_t> FsysDisk::read_file(std::string_view path, uint64_t offset, size_t length) const {

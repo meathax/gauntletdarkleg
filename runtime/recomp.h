@@ -306,12 +306,13 @@ extern uint8_t gdl_cheat_unlock_characters;
 extern uint8_t gdl_code_characters;
 /* Split-screen co-op (runtime/splitscreen.h); 0 = the original game. */
 extern uint8_t gdl_splitscreen;
+extern uint8_t gdl_companion_camera;  /* local AI slots, latched on the simulation thread */
+extern uint8_t gdl_companion_sight;   /* AI slots whose surroundings count as in view (splitscreen.h); 0 = the original game */
 extern uint8_t gdl_console_save_armed;  /* runtime/console_play.h */
 extern uint8_t gdl_console_gold_health;
 extern uint8_t gdl_console_hide_notifications;
 extern uint8_t gdl_profile_hooks;       /* runtime/profile_play.h */
 extern uint8_t gdl_profile_no_timers;
-extern uint8_t gdl_game_rate_60;        /* runtime/game_rate.h: 1 while 60 Hz level rate is active */
 #ifdef __cplusplus
 }
 #endif
@@ -319,6 +320,8 @@ extern uint8_t gdl_game_rate_60;        /* runtime/game_rate.h: 1 while 60 Hz le
  * 2: with the time limits held. Folded to 0 for every other block. */
 static inline __attribute__((always_inline)) int gdl_profile_block(uint32_t first_pc) {
     switch (first_pc & ~UINT32_C(0x20000000)) {
+    case UINT32_C(0x8001E9F0): case UINT32_C(0x8001EBE4): case UINT32_C(0x8001FEAC):  /* save a PC-selected model */
+    case UINT32_C(0x800873BC): case UINT32_C(0x800878F8):
     case UINT32_C(0x8006594C): case UINT32_C(0x80066048):                              /* initials / password entry */
     case UINT32_C(0x80048B3C): case UINT32_C(0x80048BA8): case UINT32_C(0x80048C80):   /* their voices */
     case UINT32_C(0x800201F0):                                                         /* PlayerDrawInitials */
@@ -433,32 +436,48 @@ _Static_assert(offsetof(recomp_context, previous_was_branch) == offsetof(recomp_
  * (enhancements, cheats, console play, gold rules, named heroes) while the
  * feature is on: such a block only runs hooked. Constant-folded away for
  * every other block. */
+static inline __attribute__((always_inline)) int gdl_camera_block(uint32_t first_pc) {
+    // Shared companions and split screen both filter CameraUpdateAll, PlayerScreenEdgeLimit
+    // and the direct player-state tests in PlayerCameraTargetIndex and CameraGameplayFollow.
+    const uint32_t camera_pc=first_pc&~UINT32_C(0x20000000);
+    if((gdl_splitscreen||gdl_companion_camera)&&
+       (camera_pc-UINT32_C(0x80060DC8)<UINT32_C(0x36C)
+        ||camera_pc-UINT32_C(0x8005D7F8)<=UINT32_C(0x3C)
+        ||camera_pc-UINT32_C(0x8001F568)<=4u || camera_pc-UINT32_C(0x8005F614)<=4u))return 1;
+    // Companion joins and departures, plus the shared edge test and CameraProbeFit.
+    if(gdl_companion_camera&&(camera_pc-UINT32_C(0x8005E2F8)<=UINT32_C(0x28)
+                              ||camera_pc-UINT32_C(0x8005E694)<=4u
+                              ||camera_pc==UINT32_C(0x8005692C)||camera_pc==UINT32_C(0x80056A40)))return 1;
+    // Companion sight: the view answers of EnemyFrameUpdate, and EnemyIsOnScreen's for items and generators in EnemyUpdateAll.
+    if(gdl_companion_sight&&(camera_pc==UINT32_C(0x800288D0)||camera_pc==UINT32_C(0x800288E8)
+                             ||camera_pc==UINT32_C(0x8003EBBC)||camera_pc==UINT32_C(0x8003F1B8)))return 1;
+    return gdl_splitscreen&&(camera_pc==UINT32_C(0x800551C8)
+                     ||camera_pc==UINT32_C(0x80033D14)
+                     ||camera_pc-UINT32_C(0x800A48F0)<=UINT32_C(0x44)
+                     ||camera_pc-UINT32_C(0x8003D6D4)<=UINT32_C(0x70)
+                     ||camera_pc-UINT32_C(0x8003F87C)<=UINT32_C(0x14)
+                     // ambient sound posts: their 40-unit camera distance test at 0x8003F4E4
+                     ||camera_pc-UINT32_C(0x8003F4D8)<=UINT32_C(0xC)
+                     // sound: world-emitter distance (0x80040370) and AudioPan 0x80045AC4..its `jr ra`
+                     ||camera_pc-UINT32_C(0x80040368)<=UINT32_C(0x8)
+                     ||camera_pc-UINT32_C(0x80045AC4)<=UINT32_C(0x74));
+}
 static inline __attribute__((always_inline)) int gdl_block_hooked(uint32_t first_pc) {
+    /* PlayerSegmentBlock radius sums for movement contact (runtime.cpp). */
+    if ((first_pc & ~UINT32_C(0x20000000)) == UINT32_C(0x800323B8) ||
+        (first_pc & ~UINT32_C(0x20000000)) == UINT32_C(0x800324BC)) return 1;
     // Accepted-instruction enhancement hooks: input decode (once per frame)
     // and PlayerActionAnimate entry.
     if(first_pc==UINT32_C(0x80019A74)||first_pc==UINT32_C(0x8006F820))return 1;
-    // Split-screen co-op (runtime/splitscreen.h): CameraUpdateAll up to its `jr ra` delay slot, the entries of
-    // CameraInitAll and PlayerActionUpdate, and PlayerScreenEdgeLimit up to its game-flag test at 0x8005D830.
-    if(gdl_splitscreen&&(((first_pc&~UINT32_C(0x20000000))-UINT32_C(0x80060DC8))<UINT32_C(0x36C)
-                         ||(first_pc&~UINT32_C(0x20000000))==UINT32_C(0x800551C8)
-                         ||(first_pc&~UINT32_C(0x20000000))==UINT32_C(0x80033D14)
-                         ||((first_pc&~UINT32_C(0x20000000))-UINT32_C(0x8005D7F8))<=UINT32_C(0x38)
-                     ||((first_pc&~UINT32_C(0x20000000))-UINT32_C(0x800A48F0))<=UINT32_C(0x44)
-                     ||((first_pc&~UINT32_C(0x20000000))-UINT32_C(0x8003D6D4))<=UINT32_C(0x70)
-                     ||((first_pc&~UINT32_C(0x20000000))-UINT32_C(0x8003F87C))<=UINT32_C(0x14)
-                     // ambient sound posts: their 40-unit camera distance test at 0x8003F4E4
-                     ||((first_pc&~UINT32_C(0x20000000))-UINT32_C(0x8003F4D8))<=UINT32_C(0xC)
-                     // sound: world-emitter distance (0x80040370) and AudioPan 0x80045AC4..its `jr ra`
-                     ||((first_pc&~UINT32_C(0x20000000))-UINT32_C(0x80040368))<=UINT32_C(0x8)
-                     ||((first_pc&~UINT32_C(0x20000000))-UINT32_C(0x80045AC4))<=UINT32_C(0x74)))return 1;
+    if(gdl_camera_block(first_pc))return 1;
     // Cheats tab: the select screen's two PassportClassLevel return sites run their
     // hooked companion only while "Unlock all characters" is on (runtime/cheats.h).
     // Also the Turbo tests at 0x8008418C / 0x8008425C (Turbo toggles the twin): every block starting
     // in 0x80084170..0x8008427F holds one of the four hooked instructions.
     if(gdl_cheat_unlock_characters&&((first_pc&~UINT32_C(0x20000000))-UINT32_C(0x80084170))<UINT32_C(0x110))return 1;
-    // Code characters (runtime/code_characters.h): the same choice range, and PlayerLoad 0x8001D6E4 up to its
+    // Code characters (runtime/code_characters.h): choice through the companion character store, and PlayerLoad 0x8001D6E4 up to its
     // model load `lw a3, 0xD0(s2)` at 0x8001D7E0.
-    if(gdl_code_characters&&(((first_pc&~UINT32_C(0x20000000))-UINT32_C(0x80084170))<UINT32_C(0x110)
+    if(gdl_code_characters&&(((first_pc&~UINT32_C(0x20000000))-UINT32_C(0x80084170))<UINT32_C(0x140)
                              ||((first_pc&~UINT32_C(0x20000000))-UINT32_C(0x8001D6E4))<UINT32_C(0x100)
                              // HudPanelSet 0x80021FE0 case 1/2 BTMBK_%s lookup (code_characters.h kHudBtmbkSprintf)
                              ||((first_pc&~UINT32_C(0x20000000))-UINT32_C(0x80022524))<UINT32_C(0x58)))return 1;
@@ -468,7 +487,7 @@ static inline __attribute__((always_inline)) int gdl_block_hooked(uint32_t first
        ||((first_pc&~UINT32_C(0x20000000))-UINT32_C(0x8004C710))<UINT32_C(0x128))return 1;
     // Console play (runtime/console_play.h): PlayerUpdate's entry while a save is asked for or running,
     // and the two in-game credit return sites while health costs gold.
-    if(first_pc==UINT32_C(0x80020280)&&gdl_console_save_armed)return 1;
+    if((first_pc&~UINT32_C(0x20000000))==UINT32_C(0x80020280)&&gdl_console_save_armed)return 1;
     if((first_pc==UINT32_C(0x8001841C)||first_pc==UINT32_C(0x8002115C))&&gdl_console_gold_health)return 1;
     // On-screen notifications off: HelpMessageDraw's text test 0x8008A98C (block 0x8008A988) and HelpMessageShow's
     // pause store 0x8008B570 (its own block), with a little margin for the blocks around them.
@@ -480,13 +499,6 @@ static inline __attribute__((always_inline)) int gdl_block_hooked(uint32_t first
         if (profile_block == 1 && gdl_profile_hooks) return 1;
         if (profile_block == 2 && gdl_profile_no_timers) return 1;
     }
-    /* 60 Hz game rate (runtime/game_rate.h): FlashEffectStep 0x800764DC shifts g_fieldsThisFrame right by 1,
-     * which truncates to 0 on 1-field frames and stalls enemy death/hit flashes forever. */
-    if ((first_pc & ~UINT32_C(0x20000000)) == UINT32_C(0x800764F8) && gdl_game_rate_60) return 1;
-    /* 60 Hz game rate: the two PlayerFloorStep (0x8003170C) call sites of the player move routine, 0x8003480C and
-     * 0x80034FB0, and their return points. The floor step is given the 30 Hz step (runtime.cpp, same addresses). */
-    if (gdl_game_rate_60 && (((first_pc & ~UINT32_C(0x20000000)) - UINT32_C(0x80034780)) < UINT32_C(0x98)
-                             || ((first_pc & ~UINT32_C(0x20000000)) - UINT32_C(0x80034F94)) < UINT32_C(0x28))) return 1;
     return 0;
 }
 static inline __attribute__((always_inline)) int gdl_block_enter3(recomp_context *ctx, const uint8_t *rdram,

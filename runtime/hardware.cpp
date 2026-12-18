@@ -269,9 +269,11 @@ struct SoakState {
         ++frames;last_frame_ticks=f.bus_ticks;
         uint64_t hash=1469598103934665603ull;
         for(const uint32_t pixel:f.rgba){hash^=pixel;hash*=1099511628211ull;}
-        if(frames>1&&hash==last_hash)++same_count;
+        // A frame without pixels cannot be compared: every such frame would hash alike and log a false STATIC run.
+        if(frames>1&&!f.rgba.empty()&&hash==last_hash)++same_count;
         else{flush_static(f.bus_ticks);same_count=1;same_since_sequence=f.sequence;same_since_ticks=f.bus_ticks;last_hash=hash;}
-        if(frames==1||f.sequence%frame_every==0){
+        // A GPU-resident frame carries no pixels (empty vector): there is nothing to write, and indexing it reads out of bounds.
+        if((frames==1||f.sequence%frame_every==0)&&f.rgba.size()>=size_t(f.width)*f.height){
             char name[96];
             std::snprintf(name,sizeof name,"/frame_%08llu_%07.1f.ppm",(unsigned long long)f.sequence,double(f.bus_ticks)/1e8);
             if(std::FILE* out=std::fopen((directory+name).c_str(),"wb")){
@@ -736,7 +738,11 @@ void rebuild_decode(){
         if(select<5)continue; // Smaller selector values disable this CPU mapping.
         const uint64_t base=window&0xffe00000u,length=1ULL<<(36-select);
         decoded_pci[decoded_pci_count++]={base,length,unsigned(n)};
-        if(!voodoo_fast_valid&&(pci[1][1]&2)){
+        // Window 1 wins where the two CPU mappings overlap (see decode()), so window 0 may feed the
+        // fast path only when window 1, already listed first, does not cover any of it.
+        const bool shadowed=n==0&&decoded_pci_count==2&&
+            base<decoded_pci[0].base+decoded_pci[0].length&&decoded_pci[0].base<base+length;
+        if(!voodoo_fast_valid&&!shadowed&&(pci[1][1]&2)){
             const uint32_t init=regs[(0xf0+n*8)/4];
             if((init&14)==6){
                 const uint32_t bar=pci[1][4]&0xff000000u;

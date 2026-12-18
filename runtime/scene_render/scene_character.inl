@@ -53,14 +53,18 @@
         // Decay existing wear smoothly over time
         if (!first && dt > 0.0f) {
             for (auto& [node, w] : character_wear) {
-                w.wet = std::max(rain_wet, w.wet - dt * 0.08f);
+                w.wet = std::max(0.0f, w.wet - dt * 0.08f);
                 w.blood = std::max(0.0f, w.blood - dt * 0.075f);
-                w.frost = std::max(snow_frost, w.frost - dt * 0.11f);
+                w.frost = std::max(0.0f, w.frost - dt * 0.11f);
                 w.ember = std::max(0.0f, w.ember - dt * 0.13f);
             }
         }
         // Seed live roots with realm weather wetness / blizzard rime immediately (including frame-1 snapshots)
         for (const auto& [root, fl] : character_roots) {
+            if (rain_wet == 0 && snow_frost == 0) break;
+            const auto actor = std::find_if(f.objects.begin(), f.objects.end(),
+                [root](const SceneObject& o) { return o.node == root || o.parent == root; });
+            if (actor == f.objects.end() || !shelter.exposed(actor->world[9], actor->world[10]+0.6f, actor->world[11])) continue;
             CharWear& w = character_wear[root];
             if (rain_wet > w.wet) w.wet = first ? rain_wet : std::min(rain_wet, w.wet + dt * 0.45f);
             if (snow_frost > w.frost) w.frost = first ? snow_frost : std::min(snow_frost, w.frost + dt * 0.30f);
@@ -629,39 +633,37 @@ float3 character_shade(VsOut i, float3 c, float3 base, float3 nrm, CharMat m) {
         add += (saturate(base) * 0.6 + 0.4) * glint * key * m.gem * 0.35;
         add += base * m.gem * 0.10 * (0.5 + 0.5 * sin(dot(i.vp.xyz, float3(3.1, 2.3, 1.7)) + nv * 6.0));
     }
-    // ---- rim light from a real back / side light only (2026-11-27: the old rim was pow(1-n.v, 2.5) with a floor of about 0.22 for
-    // any light direction, so every silhouette edge of the low-poly meshes lit up white and bloom spread it into a halo: heroes and
-    // enemies looked like glowing cut-outs). Now the edge brightens only on surfaces the key light reaches (N.L > 0) and only when
-    // that light comes from behind the character relative to the camera; with the usual overhead light and steep camera there is none.
-    const float rim = omnv4_c;
-    const float backlit = smoothstep(0.05, 0.65, dot(L, -view));
-    const float toward = lam * backlit;
-    const float rim_class = m.metal * 0.42 + m.skin * 0.24 + m.cloth * 0.26 + m.leather * 0.22 + m.hair * 0.32 + m.gem * 0.3;
-    const float3 skyc = lerp(performance.yzw, float3(1.0, 1.0, 1.0), 0.6);
-    float3 rim_colour = lerp(saturate(base * 1.2 + 0.15), skyc, 0.35);     // the light picks up the surface colour, not pure white
-    add += rim_colour * rim * toward * key * rim_class * m.cavity * (ultra ? 0.35 : 0.28);
-    // readability in dark dungeons: a very dim edge only where the character would sink into near-black (heroes more)
-    const float dark = 1.0 - smoothstep(0.03, 0.16, texture_luma(c));
-    const float readable = (rtpad0 & CHAR_HERO) != 0u ? 0.05 : 0.03;
-    add += saturate(base + 0.10) * rim * dark * readable * m.cavity;
+    // Fitted heroes already received the material rim in fitted_hero_light.
+    // Arcade meshes keep the backlight and the near-black readability lift.
+    const bool fitted = fitted_hero_surface();
+    if (!fitted) {
+        const float rim = omnv4_c;
+        const float backlit = smoothstep(0.05, 0.65, dot(L, -view));
+        const float toward = lam * backlit;
+        const float rim_class = m.metal * 0.42 + m.skin * 0.24 + m.cloth * 0.26 + m.leather * 0.22 + m.hair * 0.32 + m.gem * 0.3;
+        const float3 skyc = lerp(performance.yzw, float3(1.0, 1.0, 1.0), 0.6);
+        float3 rim_colour = lerp(saturate(base * 1.2 + 0.15), skyc, 0.35);     // the light picks up the surface colour, not pure white
+        add += rim_colour * rim * toward * key * rim_class * m.cavity * (ultra ? 0.35 : 0.28);
+        // readability in dark dungeons: a very dim edge only where the character would sink into near-black (heroes more)
+        const float dark = 1.0 - smoothstep(0.03, 0.16, texture_luma(c));
+        const float readable = (rtpad0 & CHAR_HERO) != 0u ? 0.105 : 0.03;
+        add += saturate(base + 0.10) * rim * dark * readable * m.cavity;
+    }
     // bound the added light against the art (2026-11-26: was up to 0.55 x (0.35 + 1.5 luma), about 0.7 of full scale of mostly white
     // light on top of the game-lit colour: characters looked chrome-plated and blown out). Now at most about a quarter of the texel's
     // level, and added into the headroom only (a screen blend), so lit colours never clip to white or lose their hue.
     add = min(add, float3(0.30, 0.30, 0.30) * (0.20 + saturate(texture_luma(base))));
-    // ---- hero light (2026-12-12; GDL_SCENE_HERO_LIGHT=0 leaves it out): a gothic two-tone rig on the player heroes only, fixed to
-    // the camera so it reads the same in every room. A cold moonlight kicker from above and behind catches ONE side of the far
-    // silhouette (never the whole outline: that was the glowing cut-out of 2026-11-27), a dim candle-amber key from the near
-    // side models the form, and the side turned away from it sinks a little (chiaroscuro). Strongest in dark places, eased in
-    // daylight; bounded and added into the headroom like the rest, so nothing clips or blooms into a halo.
+    // The arcade portrait rig is separate. Fitted surfaces already have
+    // a near key, a coloured rim and a background-dependent fill.
 #ifndef GDL_NO_HERO_LIGHT
-    if ((rtpad0 & CHAR_HERO) != 0u) {
+    if (!fitted && (rtpad0 & CHAR_HERO) != 0u) {
         const float3 up = normalize(world_y.xyz);
         float3 side = cross(up, view);
         const float side_len = length(side);
         side = side_len > 1e-3 ? side / side_len : float3(1.0, 0.0, 0.0);
         const float gloom = 1.0 - 0.25 * smoothstep(0.35, 0.90, ambient);
-        const float3 K = normalize(up * 0.60 - view * 0.70 + side * 0.40);          // moon: above, behind, to one side
         const float3 W = normalize(view * 0.55 + up * 0.35 - side * 0.75);          // candle: near side, opposite the moon
+        const float3 K = normalize(up * 0.60 - view * 0.70 + side * 0.40);          // moon: above, behind, to one side
         const float kick = smoothstep(-0.25, 0.45, dot(n, K)) * omnv_c * sqrt(omnv_c);
         const float3 moon = lerp(float3(0.50, 0.64, 1.00), performance.yzw, 0.20);  // cold steel blue, a little of the realm's sky
         const float kick_class = m.metal * 1.0 + m.hair * 0.75 + m.cloth * 0.60 + m.leather * 0.55 + m.skin * 0.50 + m.gem * 0.8;
@@ -669,7 +671,8 @@ float3 character_shade(VsOut i, float3 c, float3 base, float3 nrm, CharMat m) {
         const float warm = saturate((dot(n, W) + 0.25) / 1.25);
         hero += base * float3(1.00, 0.62, 0.30) * (warm * warm * 0.46 * gloom);
         hero += float3(1.00, 0.72, 0.42) * (min(char_ggx(n, view, W, max(m.rough, 0.25)), 1.5) * 0.10 * m.metal * m.cavity * gloom);
-        c *= 1.0 - 0.60 * saturate(-dot(n, W)) * (1.0 - omnv2_c) * fogk;            // the far side sinks; the lit rim stays
+        if (shademode < 5u)
+            c *= 1.0 - 0.60 * saturate(-dot(n, W)) * (1.0 - omnv2_c) * fogk;
         add += min(hero, float3(0.66, 0.74, 0.90));
     }
 #endif

@@ -60,7 +60,7 @@ inline SpfxRecipe clamp_recipe(SpfxRecipe r, uint8_t w, Category c) {
     unit(r.count); unit(r.light_intensity); unit(r.light_radius); unit(r.decal_size); unit(r.ribbon_length);
     unit(r.ring); unit(r.haze); unit(r.flash); unit(r.shafts_strength); unit(r.emissive);
     r.cap_boost = std::isfinite(r.cap_boost) ? std::clamp(r.cap_boost, 1.0f, 1.5f) : 1.0f;
-    r.hero_rim = std::isfinite(r.hero_rim) ? std::clamp(r.hero_rim, 0.0f, r.cap_boost) : 1.0f;   // (fxfinal) cap_boost lifts the rim light / sheen cap
+    r.hero_rim = std::isfinite(r.hero_rim) ? std::clamp(r.hero_rim, 0.0f, r.cap_boost) : 0.0f;  // (fxfinal) cap_boost lifts the rim light / sheen cap
     unit(r.hold); unit(r.lift_floor); unit(r.normalize); unit(r.floor); unit(r.volley_share);
     auto px = [](float& x) { x = std::isfinite(x) ? std::clamp(x, 0.0f, 4.0f) : 0.0f; };
     px(r.ribbon_min_px); px(r.min_px);
@@ -166,7 +166,8 @@ private:
         if (!cat.empty() && cat != "*") e.category = static_cast<int8_t>(category_from_text(cat));
         if (const json::Value* x = v.get("class")) {
             if (x->type == json::Value::kNumber) e.cls = static_cast<int8_t>(std::clamp(x->num, -1.0, 7.0));
-            else if (x->type == json::Value::kString && x->str != "*" && !x->str.empty()) { const int8_t c = class_from_name(upper(x->str) + "_"); e.cls = c; }
+            else if (x->type == json::Value::kString && x->str != "*" && !x->str.empty()) { const int8_t c = class_from_name(upper(x->str) + "_"); e.cls = c;
+                if (c < 0) std::fprintf(stderr, "spfx: recipe %s: unknown class \"%s\" (war val wiz arc dwf kni sor jes or \"*\"), matched as shared art\n", origin.c_str(), x->str.c_str()); }
         }
         if (const json::Value* x = v.get("tier")) {
             if (x->type == json::Value::kNumber) e.tier = static_cast<int16_t>(x->num);

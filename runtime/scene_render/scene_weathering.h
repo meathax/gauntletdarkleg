@@ -326,6 +326,7 @@ float3 wx_tex_level(Texture2D t, float2 uv, float lod, bool cs, bool ct) {
 }
 // 1 while a pattern of this wavelength is well resolved, 0 before it reaches two pixels: it is replaced by its mean
 float wx_fade(float footprint, float wavelength) { return 1.0 - smoothstep(0.20, 0.50, footprint / wavelength); }
+float3 wx_rain_drop(float2 p, float footprint);   // scene_shaders_water_post.inl
 
 // Where the pixel sits in the level: x = height above the floor it stands on or rises from (world units; negative = below it),
 // y = distance to the nearest wall along the floor (negative = not known), z = 1 when floor below that height is a low spot
@@ -425,8 +426,16 @@ float3 weathering_apply(VsOut i, float3 c, float3 base, inout float3 nrm, inout 
     const float low = lv.w * lv.z * floor_k * smoothstep(0.12, 0.55, -lv.x);
     const float skirt = max(foot, lv.y >= 0.0 ? floor_k * (1.0 - smoothstep(0.15, 1.20 + 1.00 * n2.y, lv.y)) : 0.0);
     const float enclosed = max(occ, skirt);
-    const float damp_a = weather[0].y, puddle_a = weather[0].z, moss_a = weather[0].w;
-    const float dust_a = weather[1].x, frost_a = weather[1].y, dirt_a = weather[1].z, macro_a = weather[1].w;
+    // Shelter only excludes live weather. The realm's ordinary damp, dirt, puddles
+    // and frost remain even on a covered floor. Test the actual world position,
+    // not the rest position used to keep material patterns fixed to moving pieces.
+    float exposed = 0.0;
+    [branch] if (dyn_wx2.w > 0.0) exposed = wx_surface_exposure(wp);
+    const float4 rain = dyn_wx * exposed;
+    const float snow = dyn_wx2.y * exposed;
+    const float sand = dyn_wx2.z * exposed;
+    const float damp_a = saturate(weather[0].y + rain.z), puddle_a = saturate(weather[0].z + rain.z * 0.72), moss_a = weather[0].w;
+    const float dust_a = weather[1].x, frost_a = saturate(weather[1].y + snow * 0.25), dirt_a = weather[1].z, macro_a = weather[1].w;
     const float ground = kind == 2u ? 1.0 : 0.0, timber = kind == 3u ? 1.0 : 0.0;
     // Every patch field below has mean 0.5 and a deviation of about 0.10, so a threshold is a coverage: 0.66 = 5 percent of the
     // surface, 0.63 = 10, 0.58 = 20, 0.55 = 30. A realm amount moves the threshold; it does not scale the picture.
@@ -447,23 +456,29 @@ float3 weathering_apply(VsOut i, float3 c, float3 base, inout float3 nrm, inout 
     }
 
     // 3. damp: patches on floors and, weaker, on walls; more in enclosed corners and low spots; it creeps along the joints
-    float wet = 0.0;
+    float wet = 0.0, runoff = 0.0;
     [branch] if (damp_a > 0.0) {
         const float wet_field = n1.x * 0.46 + n2.z * 0.38 + n3.z * 0.16 + cav * 0.05 + occ * 0.06 + skirt * 0.20 + low * 0.30;
         const float wet_at = 0.68 - 0.14 * damp_a;
         wet = guard * min(1.0, 0.40 + damp_a) * smoothstep(wet_at - 0.035, wet_at + 0.035, wet_field) * lerp(wallish * (0.30 + 0.70 * foot), 1.0, floor_k);
+        // Rain soaks exposed stone between the deep patches. Fine relief still breaks up the film.
+        wet = max(wet, guard * rain.z * (0.45 + 0.55 * n2.z + 0.30 * cav) * saturate(0.35 + 0.75 * up));
 #if GDL_WEATHERING > 1
         // water runs down walls in streaks under whatever leaks above them; dynamic rain adds live downward rivulets
         const float streak_w = wx_fade(fw, 1.2) * (1.0 - floor_k) * saturate(up + 1.0);
         [branch] if (streak_w > 0.0) {
             const float streak = wx_noise2(float2(P.x * 0.83 + P.z * 0.61, P.y * 0.055) + 31.7).x;
             wet = max(wet, guard * damp_a * smoothstep(0.70, 0.82, streak + (n1.z - 0.5) * 0.3 + enclosed * 0.06) * 0.70 * streak_w);
-            if (dyn_wx.y > 0.01) {
-                // Live rain rivulets trickling steadily down exterior walls
-                const float riv_a = wx_noise2(float2((P.x + P.z) * 1.45, P.y * 0.24 + jit.z * 1.35) + 13.1).x;
-                const float riv_b = wx_noise2(float2((P.x * 0.7 - P.z * 1.1) * 1.9, P.y * 0.38 + jit.z * 2.05) + 47.2).x;
-                const float riv = smoothstep(0.70, 0.86, riv_a * 0.65 + riv_b * 0.35) * dyn_wx.y * streak_w * guard;
-                wet = max(wet, riv * 0.92);
+            if (rain.y > 0.01) {
+                // The channels follow the stone, while bright beads travel down them.
+                const float across = (abs(dot(ng, world_x.xyz)) > abs(dot(ng, world_z.xyz))) ? P.z : P.x;
+                const float channel = across * 3.6 + n2.x * 0.48 + n3.y * 0.22;
+                const float3 stream = wx_noise2(float2(channel, P.y * 0.21) + 13.1);
+                const float3 bead = wx_noise2(float2(channel, P.y * 1.15 + jit.z * 2.15) + 47.2);
+                const float riv = smoothstep(0.63, 0.88, stream.x + 0.12 * cav + 0.08 * streak) *
+                                  rain.y * wx_fade(fw, 0.31) * wallish * guard;
+                runoff = riv * smoothstep(0.44, 0.84, bead.y) * (0.35 + 0.65 * bead.x);
+                wet = max(wet, riv * (0.46 + 0.48 * bead.y));
             }
         }
 #endif
@@ -472,7 +487,7 @@ float3 weathering_apply(VsOut i, float3 c, float3 base, inout float3 nrm, inout 
     float pud = 0.0;
     [branch] if (puddle_a > 0.0 && flat_k > 0.0 && timber < 0.5) {
         const float field = n1.y * 0.50 + n2.x * 0.34 + n3.y * 0.16 + (0.5 - hgt) * 0.16 + enclosed * 0.03 + low * 0.40;
-        const float at = 0.715 - 0.11 * puddle_a + 0.03 * ground;
+        const float at = 0.715 - 0.11 * puddle_a + 0.03 * ground - 0.125 * rain.z;
         const float aa = min(fw * 0.35, 0.08);
         pud = flat_k * guard * smoothstep(at - aa, at + 0.025 + aa, field);
         wet = max(wet, flat_k * guard * smoothstep(at - 0.09, at, field) * 0.90);      // the wet margin round it
@@ -496,12 +511,12 @@ float3 weathering_apply(VsOut i, float3 c, float3 base, inout float3 nrm, inout 
         rough = lerp(rough, 0.92, moss);
     }
     // 6. dust and sand: settles on what faces up, drifts in long streaks with the wind, fills the joints
+    const float2 along = float2(dot(P.xz, float2(0.83, 0.56)), dot(P.xz, float2(-0.56, 0.83)));
     float dust = 0.0;
     [branch] if (dust_a > 0.0) {
         const float f_dust = wx_fade(fw, 1.4);
         float drift = 0.5;
         if (f_dust > 0.0) {
-            const float2 along = float2(dot(P.xz, float2(0.83, 0.56)), dot(P.xz, float2(-0.56, 0.83)));
             drift = lerp(0.5, wx_noise2(float2(along.x * 0.10, along.y * 0.72 + P.y * 0.31) + 9.1).x, f_dust);
         }
         const float dust_field = drift * 0.44 + n1.z * 0.30 + n3.z * 0.14 + n2.y * 0.12 + cav * 0.20 + skirt * 0.12;
@@ -519,6 +534,20 @@ float3 weathering_apply(VsOut i, float3 c, float3 base, inout float3 nrm, inout 
         alb = lerp(alb, weather[3].rgb * (0.60 + 0.55 * wx_luma(alb)), frost * 0.60);
         rough = lerp(rough, 0.62, frost * 0.70);
     }
+#if GDL_WEATHERING > 1
+    // Loose powder skims the surface in gusts. The long bands follow the settled
+    // drifts, splitting around raised stones. Footprints cut through them below.
+    const float powder = max(snow, sand) * guard * floor_k * wx_fade(fw, 0.60);
+    [branch] if (powder > 0.01) {
+        const float2 q = float2(along.x - jit.z * (3.7 + sand * 1.8), along.y + P.y * 0.35);
+        const float3 gust = wx_noise2(q * float2(0.14, 0.46));
+        const float filaments = wx_noise2(q * float2(0.41, 2.55) + gust.yz * 1.35 + n2.yz * 0.54).x;
+        const float veil = powder * smoothstep(0.42, 0.82, 0.47 * gust.x + 0.53 * filaments) * (1.0 - hgt * 0.48);
+        const float3 powder_rgb = snow > 0.0 ? float3(0.66, 0.79, 0.94) : weather[3].rgb;
+        alb = lerp(alb, powder_rgb * (0.52 + 0.58 * wx_luma(alb)), veil * 0.48);
+        rough = lerp(rough, 0.84, veil);
+    }
+#endif
     // ---- 2D interactive surface sim (ripples, wakes, persistent snow/sand/mud footprints) + raindrop puddle rings
     float3 ng_rip = ng;
     float wake_foam = 0.0;
@@ -549,29 +578,11 @@ float3 weathering_apply(VsOut i, float3 c, float3 base, inout float3 nrm, inout 
             }
         }
     }
-    [branch] if (pud > 0.04 && dyn_wx.x > 0.01) {
-        // Animated multi-ring raindrop splashes across puddles (perturbs both raster glint and RT reflections)
-        const float rf_fade = wx_fade(fw, 0.45);
-        [branch] if (rf_fade > 0.02) {
-            float2 rg = float2(0.0, 0.0);
-            [unroll] for (int rl = 0; rl < 2; ++rl) {
-                const float sc = rl == 0 ? 1.55 : 2.35;
-                const float2 rp = P.xz * sc + float2(rl * 11.7, rl * 5.3);
-                const float2 cid = floor(rp);
-                const float2 cf = frac(rp) - 0.5;
-                const float3 rh = wx_mix((uint)(int)cid.x * 0x8DA6B343u ^ (uint)(int)cid.y * 0xD8163841u ^ (uint)(rl * 19349663));
-                const float ph = frac(jit.z * (1.15 + rh.z * 0.55) + rh.x * 7.0);
-                const float2 d = cf - (rh.xy - 0.5) * 0.42;
-                const float dist = length(d);
-                const float ring_r = ph * 0.46;
-                const float de = (dist - ring_r) * 15.0;
-                const float env = (1.0 - ph) * (1.0 - ph) * exp(-(de * de));
-                const float wave = cos((dist - ring_r) * 42.0) * env;
-                rg += (dist > 1e-4 ? d / dist : float2(0.0, 0.0)) * (wave * 0.24);
-            }
-            const float3 gv = world_x.xyz * rg.x + world_z.xyz * rg.y;
-            ng_rip = normalize(ng_rip + gv * (dyn_wx.x * rf_fade * pud));
-        }
+    float rain_rim = 0.0;
+    [branch] if (pud > 0.04 && rain.x > 0.01 && fw < 0.091) {
+        const float3 ring = wx_rain_drop(P.xz, fw) * (pud * exposed);
+        ng_rip = normalize(ng_rip + world_x.xyz * ring.x + world_z.xyz * ring.y);
+        rain_rim = ring.z;
     }
     // ---- the material outputs
     rough = clamp(lerp(rough, 0.07, pud), lerp(min(roughness, 0.26), 0.06, pud), 1.0);
@@ -581,9 +592,17 @@ float3 weathering_apply(VsOut i, float3 c, float3 base, inout float3 nrm, inout 
     const float fog = g_rt_cache.fog_s;
     c += (c - min(c, fogc.rgb * fog)) * (ratio - 1.0);
     if (wake_foam > 0.01) c += float3(0.55, 0.62, 0.70) * (wake_foam * 0.26 * (1.0 - fog));
-    if (dyn_wx.w > 0.01) {
+    [branch] if (rain.x > 0.01) {
+        // A broken blue-grey sky reflection on rough stone, silver at the water line.
+        // The light map lets warm torch pools bleed through the cold storm highlights.
+        const float grazing = 1.0 - saturate(dot(ng_rip, normalize(-vp)));
+        const float sheen = (0.012 + 0.082 * grazing * grazing) * wet * (1.0 - pud) * (0.40 + 0.60 * hgt);
+        const float3 silver = float3(0.48, 0.66, 0.88) * (0.58 + 0.52 * rain.w) + lm_rgb * 0.36;
+        c += silver * (rain.x * sheen + 0.23 * runoff + 0.27 * rain_rim) * (1.0 - fog);
+    }
+    if (rain.w > 0.01) {
         // Distant storm lightning flash glancing off rain-slick stone & puddles
-        const float flash_k = dyn_wx.w * (0.14 + 0.42 * wet + 0.55 * pud) * saturate(up * 0.6 + 0.4) * (1.0 - fog);
+        const float flash_k = rain.w * (0.14 + 0.42 * wet + 0.55 * pud) * saturate(up * 0.6 + 0.4) * (1.0 - fog);
         c += float3(0.68, 0.80, 1.0) * flash_k * 0.28;
     }
 #if GDL_WEATHERING > 1
@@ -593,7 +612,8 @@ float3 weathering_apply(VsOut i, float3 c, float3 base, inout float3 nrm, inout 
         const float wx_omv = 1.0 - wx_nv;
         if (pud > 0.0) {
             // What a puddle mirrors: what is straight above it by fresnel, plus a crisp directional key-light glint.
-            const float fresnel = 0.06 + 0.94 * pow(wx_omv, 5.0);
+            const float3 mirror_n = rain.x > 0.01 ? ng_rip : ng;
+            const float fresnel = 0.06 + 0.94 * pow(1.0 - saturate(dot(mirror_n, wx_v)), 5.0);
             const float3 above = max(lerp(performance.yzw, fogc.rgb, 0.35) * 1.5, lm_rgb * 0.85);
             float3 pud_add = above * fresnel;
             const float3 raw_l = -light.xyz;
@@ -601,7 +621,7 @@ float3 weathering_apply(VsOut i, float3 c, float3 base, inout float3 nrm, inout 
             if (ll > 0.1) {
                 const float3 L = raw_l / ll;
                 const float3 H = normalize(wx_v + L);
-                const float glint = pow(saturate(dot(ng, H)), 180.0) * 0.65 * saturate(light.w) * saturate(lm * 1.6);
+                const float glint = pow(saturate(dot(mirror_n, H)), 180.0) * 0.65 * saturate(light.w) * saturate(lm * 1.6);
                 pud_add += float3(1.0, 0.97, 0.90) * glint;
             }
             c += pud_add * pud * (1.0 - fog);

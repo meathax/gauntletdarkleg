@@ -32,6 +32,7 @@ bool MultiplayerRuntime::begin(SessionRole role,const std::vector<MultiplayerPee
     for(const auto& peer:peers) {
         if(peer.player>=kPlayers||peer.id.empty()||(active&(1u<<peer.player))) {
             if(error)*error="multiplayer roster has an invalid or duplicate player";
+            player_by_peer_.clear();
             return false;
         }
         if(peer.player==local_player)have_local=true;
@@ -116,7 +117,16 @@ bool MultiplayerRuntime::remove_seat(unsigned player) {
 }
 
 void MultiplayerRuntime::set_local_extra(std::uint16_t mask) {
-    if(session_&&!host())session_->set_local_extra(mask);
+    if(!session_||host())return;
+    const auto before=session_->local_players();
+    session_->set_local_extra(mask);
+    // Never retransmit a dropped controller's pads in a later loss-recovery
+    // batch. Its slot might already have been assigned to another guest.
+    const auto removed=std::uint16_t(before&~session_->local_players());
+    if(removed)recent_.erase(std::remove_if(recent_.begin(),recent_.end(),[removed](const auto& bytes){
+        const auto frame=decode_input(bytes);
+        return frame&&(removed&(1u<<frame->player));
+    }),recent_.end());
 }
 
 bool MultiplayerRuntime::host() const noexcept {
@@ -250,26 +260,29 @@ std::vector<std::string> MultiplayerRuntime::waiting_on() const {
 
 std::vector<MultiplayerPacket> MultiplayerRuntime::take_outbound() {
     if(!session_)return {};
-    const auto packets=session_->take_outbound_packets();
+    auto packets=session_->take_outbound_packets();
     std::vector<MultiplayerPacket> result;
+    if(packets.empty())return result;
     result.reserve(packets.size()+1);
     const auto target=host()?std::string():host_peer_;
-    for(const auto& packet:packets) {
+    // A guest PC sends one frame per seat each tick. Keep the same span of ticks.
+    const std::size_t keep=host()?kRedundantFrames:kRedundantFrames*std::size_t(__builtin_popcount(session_->local_players()));
+    for(auto& packet:packets) {
         result.push_back({target,packet.bytes,packet.reliable,host()});
-        recent_.push_back(packet.bytes);
-        // a guest PC sends one frame per seat it plays a tick: the batch keeps the same span of ticks
-        const std::size_t keep=host()?kRedundantFrames:kRedundantFrames*std::size_t(__builtin_popcount(session_->local_players()));
+        recent_.push_back(std::move(packet.bytes));
         while(recent_.size()>keep)recent_.pop_front();
     }
-    if(!packets.empty()) {
-        std::vector<std::uint8_t> batch(std::begin(kBatchMagic),std::end(kBatchMagic));
-        batch.push_back(std::uint8_t(recent_.size()));
-        for(const auto& frame:recent_) {
-            batch.push_back(std::uint8_t(frame.size()));batch.push_back(std::uint8_t(frame.size()>>8));
-            batch.insert(batch.end(),frame.begin(),frame.end());
-        }
-        result.push_back({target,std::move(batch),false,host()});
+    std::size_t size=sizeof(kBatchMagic)+1;
+    for(const auto& frame:recent_)size+=2+frame.size();
+    std::vector<std::uint8_t> batch;
+    batch.reserve(size);
+    batch.insert(batch.end(),std::begin(kBatchMagic),std::end(kBatchMagic));
+    batch.push_back(std::uint8_t(recent_.size()));
+    for(const auto& frame:recent_) {
+        batch.push_back(std::uint8_t(frame.size()));batch.push_back(std::uint8_t(frame.size()>>8));
+        batch.insert(batch.end(),frame.begin(),frame.end());
     }
+    result.push_back({target,std::move(batch),false,host()});
     return result;
 }
 

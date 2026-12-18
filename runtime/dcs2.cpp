@@ -4,6 +4,7 @@
 // docs/dcs_backend.md. The actual ROM/DSP produces its mailbox and PCM output.
 #include "dcs2.h"
 #include "state_archive.h"
+#include "perf_hub.h"
 #include <algorithm>
 #include <chrono>
 #include <condition_variable>
@@ -116,6 +117,7 @@ struct Dcs2::ShadowWorker {
     std::deque<std::shared_ptr<const std::vector<JEntry>>> batches;
     std::deque<PcmBlock> ready_blocks;
     bool stop=false;
+    bool busy=false;   // a batch is being replayed (guarded by mu); idle = !busy && batches.empty()
     bool failed=false;
     std::string fail_msg;
     uint64_t fifo_overflow=0;
@@ -142,6 +144,7 @@ struct Dcs2::ShadowWorker {
         work_cv.notify_one();
     }
     void run(){
+        gdl::perf::name_thread("sound_board");
 #ifdef _WIN32
         // Match simulation priority so stem shadow boards never fall behind during level/menu loads.
         SetThreadPriority(GetCurrentThread(),1/*THREAD_PRIORITY_ABOVE_NORMAL*/);
@@ -154,6 +157,7 @@ struct Dcs2::ShadowWorker {
                 if(batches.empty()&&stop)break;
                 batch=std::move(batches.front());
                 batches.pop_front();
+                busy=true;
             }
             const bool sample=(++sample_counter&63u)==0;
             const auto started=sample?std::chrono::steady_clock::now():std::chrono::steady_clock::time_point{};
@@ -185,8 +189,10 @@ struct Dcs2::ShadowWorker {
                     ready_blocks.push_back(std::move(shadow->shadow_blocks_.front()));
                     shadow->shadow_blocks_.pop_front();
                 }
+                busy=false;
             }
-            if(produced||err)ready_cv.notify_all();
+            (void)produced;
+            ready_cv.notify_all();   // also when nothing was produced: a waiter must see the worker go idle
         }
     }
 };
@@ -309,7 +315,9 @@ bool Dcs2::drain_shadow_blocks(bool wait_for_all){
         for(auto& w:shadow_workers_){
             std::unique_lock<std::mutex> lk(w->mu);
             if(must_wait&&!w->failed&&w->ready_blocks.empty()){
-                w->ready_cv.wait(lk,[&]{return w->failed||!w->ready_blocks.empty()||(w->stop&&w->batches.empty());});
+                // Also ends when the worker has replayed everything it was given and still has no block: no further
+                // batch can arrive while this thread waits, so waiting on would never return.
+                w->ready_cv.wait(lk,[&]{return w->failed||!w->ready_blocks.empty()||(w->batches.empty()&&(w->stop||!w->busy));});
             }
             if(w->failed){
                 std::fprintf(stderr,"%s\n",w->fail_msg.c_str());
@@ -317,6 +325,10 @@ bool Dcs2::drain_shadow_blocks(bool wait_for_all){
             }
             if(w->ready_blocks.empty()){
                 if(w->stop&&w->batches.empty()){lost=true;break;}
+                if(must_wait&&!w->busy&&w->batches.empty()){
+                    std::fprintf(stderr,"DCS stems: a shadow produced no block for %zu queued primary blocks\n",primary_blocks_.size());
+                    lost=true;break;
+                }
                 all_ready=false;break;
             }
             if(w->ready_blocks.front().samples.size()!=expected_samples){

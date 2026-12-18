@@ -27,6 +27,12 @@ if(EXISTS "${GDL_LIBCHDR_DIR}/unity.c")
   # built by tools/hd_movies/build_dav1d.py per platform. Without it the AV1 packs are refused and the arcade frames show.
   if(WIN32)
     set(GDL_DAV1D_LIB "${CMAKE_CURRENT_SOURCE_DIR}/third_party/dav1d/lib/windows-x64/libdav1d.a")
+  elseif(APPLE)
+    # The Linux ELF archive must not be linked into a Mach-O build (undefined dav1d_* symbols at link time).
+    set(GDL_DAV1D_LIB "${CMAKE_CURRENT_SOURCE_DIR}/third_party/dav1d/lib/macos-universal/libdav1d.a")
+  elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$")
+    # The x86-64 archive must not be linked into an arm64 build; without this archive the packs are refused (below).
+    set(GDL_DAV1D_LIB "${CMAKE_CURRENT_SOURCE_DIR}/third_party/dav1d/lib/linux-arm64/libdav1d.a")
   else()
     set(GDL_DAV1D_LIB "${CMAKE_CURRENT_SOURCE_DIR}/third_party/dav1d/lib/linux-x64/libdav1d.a")
   endif()

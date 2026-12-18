@@ -14,6 +14,10 @@ namespace gdl {
 struct CastleBootCache {
     std::filesystem::path file;
     std::string key;
+    // The installation without its saves (program, disk image, ROM set, profile): a checkpoint made by the same
+    // `build` for other saves has the same machine layout and shows the same title, so a start can show it at once
+    // while the start-up for the current saves runs unseen (load_stale, main.cpp "stale castle").
+    std::string build;
 
     void configure(const std::filesystem::path& directory, const std::filesystem::path& exe,
                    const std::filesystem::path& disk, const std::filesystem::path& rom,
@@ -23,6 +27,7 @@ struct CastleBootCache {
         for(const auto& path:{exe,disk,rom}) {
             identity+='|'+std::to_string(fs::file_size(path))+':'+std::to_string(static_cast<int64_t>(fs::last_write_time(path).time_since_epoch().count()));
         }
+        build=sha256_hex(reinterpret_cast<const uint8_t*>(identity.data()),identity.size());
         for(const char* name:{"timekeeper.bin","pic_nvram.bin","disk.gdlovl"}) {
             const auto path=directory/name;
             identity+='|';
@@ -66,7 +71,9 @@ struct CastleBootCache {
     // The verified payload, or empty when there is none for this key. Never throws. A file that is not a whole
     // checkpoint (empty, cut short, wrong length, changed bytes, earlier layout) is reported on stderr and removed,
     // so the next checkpoint writer makes it again; one made for other saves is left for its writer to replace.
-    std::vector<uint8_t> load() const noexcept {
+    std::vector<uint8_t> load() const noexcept {return checked_payload({});}
+private:
+    std::vector<uint8_t> checked_payload(std::string_view preview_digest) const noexcept {
         std::string reason;
         try {
             std::ifstream in(file,std::ios::binary|std::ios::ate);
@@ -78,7 +85,8 @@ struct CastleBootCache {
             in.seekg(0);
             if(size==0)reason="empty file";
             else if(size<header_bytes||!in.read(head,header_bytes)||std::memcmp(head,magic,8))reason="not in the current checkpoint layout";
-            else if(std::string_view(head+8,64)!=key)return {};
+            else if(preview_digest.empty() ? std::string_view(head+8,64)!=key :
+                    (std::string_view(head+8,64)==key||std::string_view(head+88,64)!=preview_digest))return {};
             else {
                 uint64_t length=0;bool hex=true;
                 for(size_t i=0;i<16;++i) {
@@ -97,8 +105,25 @@ struct CastleBootCache {
                 }
             }
         } catch(const std::exception& e){reason=e.what();} catch(...){reason="unreadable";}
-        discard(reason.c_str());
+        if(preview_digest.empty())discard(reason.c_str());
         return {};
+    }
+    static std::string utf8(const std::filesystem::path& path){
+        const auto s=path.u8string();return std::string(s.begin(),s.end());
+    }
+public:
+    // "<cache>.build": the build of the stored checkpoint and its payload digest (64 + 64 characters).
+    // A checkpoint is only taken as this build's when the record names its very payload.
+    std::filesystem::path build_record() const {auto p=file;p+=".build";return p;}
+    // The stored checkpoint when this build made it for OTHER saves (verified like load()), else empty. Never throws
+    // and never removes anything: the file is still its writer's. Display only: its saves are not the player's.
+    std::vector<uint8_t> load_stale() const noexcept {
+        try {
+            if(build.empty())return {};
+            char tag[128];
+            {std::ifstream in(build_record(),std::ios::binary);if(!in.read(tag,sizeof tag)||std::string_view(tag,64)!=build)return {};}
+            return checked_payload(std::string_view(tag+64,64));
+        } catch(...) {return {};}
     }
     // Takes a checkpoint that must not be used again out of the way (removed; renamed aside if it cannot be removed).
     void discard(const char *reason) const noexcept {
@@ -112,7 +137,8 @@ struct CastleBootCache {
     void save(std::vector<uint8_t> bytes) const {
         if(bytes.empty()||bytes.size()>StateArchive::limit)throw std::runtime_error("castle cache payload size out of range");
         char length[17];std::snprintf(length,sizeof length,"%016llx",static_cast<unsigned long long>(bytes.size()));
-        const auto header=std::string(magic,8)+key+length+sha256_hex(bytes.data(),bytes.size());
+        const auto digest=sha256_hex(bytes.data(),bytes.size());
+        const auto header=std::string(magic,8)+key+length+digest;
         bytes.insert(bytes.begin(),header.begin(),header.end());
         // A separate staging directory per writer keeps simultaneous launches independent.
         for(unsigned i=0;i<32;++i) {
@@ -128,12 +154,21 @@ struct CastleBootCache {
             }
             const auto candidate=staging/"checkpoint";
             try {
-                write_file_atomically(candidate.string(),bytes);
+                write_file_atomically(utf8(candidate),bytes);
                 std::filesystem::rename(candidate,file);
             } catch(...) {
                 std::error_code ec;std::filesystem::remove(candidate,ec);std::filesystem::remove(staging,ec);throw;
             }
-            std::filesystem::remove(staging);
+            // Publish the preview tag only after the checkpoint succeeds.
+            // Give each writer its own temporary tag as well as its own payload.
+            if(!build.empty()) {
+                try {
+                    const auto tag=build+digest;
+                    write_file_atomically(utf8(candidate),std::vector<uint8_t>(tag.begin(),tag.end()));
+                    std::filesystem::rename(candidate,build_record());
+                } catch(...) {std::error_code ec;std::filesystem::remove(candidate,ec);}
+            }
+            std::error_code ec;std::filesystem::remove(staging,ec);
             return;
         }
         throw std::runtime_error("castle cache staging unavailable");
@@ -145,6 +180,7 @@ struct CastleBootCache {
 inline std::vector<int> flyover_ready(const std::vector<CastleBootCache>& set,const std::string& key,const std::filesystem::path& done) noexcept {
     std::vector<int> ready;
     try {
+        if(key.empty())return ready;
         bool finished=false;
         {std::ifstream in(done,std::ios::binary);std::string k(64,' ');finished=!key.empty()&&bool(in.read(k.data(),64))&&k==key;}
         for(int i=0;i<int(set.size());++i) {
@@ -154,6 +190,9 @@ inline std::vector<int> flyover_ready(const std::vector<CastleBootCache>& set,co
             c.discard("not part of the finished fly-over set");
             std::filesystem::remove(done,ec);finished=false;
         }
+        // Only unlocked realms are prepared, so gaps are expected. With no
+        // usable member at all, let the preparer recreate the set.
+        if(finished&&ready.empty()&&!set.empty()){std::error_code ec;std::filesystem::remove(done,ec);}
     } catch(...) {}
     return ready;
 }
@@ -166,8 +205,12 @@ inline void flyover_set_reopen(const std::filesystem::path& done) noexcept {std:
 // args: the preparer's arguments without the program (empty: this process's command line); "--headless" is added.
 // wait=false: detached, below-normal priority, returns 0 once started. wait=true: returns its exit code, or -2 when it
 // is still running after timeout_ms (it then finishes on its own). -1: it could not be started.
-int castle_refresh_spawn(const std::vector<std::string>& args,bool wait,unsigned timeout_ms=0,unsigned long *child=nullptr);
-// The same start of this program for another background job: `env` is set for the child only.
+// flyovers=false: the child ends after the castle checkpoint (GDL_NO_FLYOVER_BOOT); a later start whose saves are
+// still the same makes the fly-overs.
+// The child's environment is this process's without the presentation-only variables (castle_refresh.cpp
+// presentation_only), plus the job's own; this process's environment is never changed.
+int castle_refresh_spawn(const std::vector<std::string>& args,bool wait,unsigned timeout_ms=0,unsigned long *child=nullptr,bool flyovers=true);
+// The same start of this program for another background job: `env` is set for the child only ("" removes a variable).
 int background_spawn(const std::vector<std::string>& args,const std::vector<std::pair<std::string,std::string>>& env,
                      bool wait,unsigned timeout_ms=0,unsigned long *child=nullptr);
 // Ends every detached child this process started that is still running: a closed game leaves nothing behind in
@@ -176,6 +219,16 @@ void background_children_stop();
 // pid 0: this process. A parent marks its child at once, so a start right after cannot miss the preparer.
 void castle_pending_mark(const std::filesystem::path& cache,const std::string& key,unsigned long pid=0);
 void castle_pending_clear(const std::filesystem::path& cache);
+// The preparer's sign of progress: it touches its own <cache>.pending (only its own: the process id must be this one)
+// about once a second while it emulates. castle_pending_quiet_seconds: seconds for which the preparer has shown no
+// progress, 1e9 without a file. Progress is a write of the file (the parent's mark at the spawn counts) or CPU time the
+// preparer process used since the previous call (Windows and Linux): its own start-up before it emulates (platform,
+// game files) writes nothing and took over 15 s on a loaded PC (2026-12-17), so the file alone would wrongly mark a
+// working preparer as hung. A waiting start gives up on a preparer that stays quiet (hung, waiting on nothing) instead
+// of waiting out its whole limit with nothing on screen.
+void castle_pending_heartbeat(const std::filesystem::path& cache);
+double castle_pending_quiet_seconds(const std::filesystem::path& cache);
+constexpr double kCastlePendingQuietLimit=15.0;
 // True when a preparer for `key` was running and finished within timeout_ms.
 bool castle_pending_wait(const std::filesystem::path& cache,const std::string& key,unsigned timeout_ms);
 // True while another preparer for `key` is running.

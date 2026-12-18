@@ -57,6 +57,8 @@ const std::vector<Recipe> &recipes() {
         {"material_model","castle",Kind::Still,""},
         {"parallax_relief","castle",Kind::Still,""},
         {"geometry_detail","ice",Kind::Still,"",0.4},
+        {"character_models","ice",Kind::Still,"",0.4},
+        {"hero_physics","ice",Kind::Still,"",0.4},
         {"character_shading","ice",Kind::Still,"",0.4},
         {"pickup_models","castle",Kind::Still,""},
         {"hd_world_textures","castle",Kind::Still,""},
@@ -87,6 +89,7 @@ const std::vector<Recipe> &recipes() {
         {"rt_specular","castle",Kind::Still,""},
         {"baked_light_sources","castle",Kind::Still,""},
         {"hero_light","castle",Kind::Still,"",0.55},
+        {"character_lighting","castle",Kind::Still,"",0.55},
         {"living_flames","",Kind::None,"Seen only in motion: the flames flicker and their shadows move"},
         {"surface_weathering","castle",Kind::Still,""},
         {"living_fog","forest",Kind::Still,""},
@@ -258,7 +261,26 @@ int remove_stale(const std::filesystem::path &folder,const std::string &version)
     return removed;
 }
 
-OptionPreview preview_for(const std::string &option,const std::filesystem::path &folder,const std::string &version,const Manifest &m,bool running) {
+bool FolderIndex::has(const std::string &filename) const {
+    return std::binary_search(files.begin(),files.end(),filename);
+}
+FolderIndex scan_folder(const std::filesystem::path &folder,const std::string &version) {
+    FolderIndex idx;
+    std::error_code ec;
+    if(!std::filesystem::is_directory(folder,ec))return idx;
+    const std::string suffix="."+version+".png";
+    for(const auto &entry:std::filesystem::directory_iterator(folder,ec)) {
+        std::error_code e2;
+        if(!entry.is_regular_file(e2))continue;
+        const std::string name=utf8(entry.path().filename());
+        if(name.size()>suffix.size()&&name.compare(name.size()-suffix.size(),suffix.size(),suffix)==0)
+            idx.files.push_back(name);
+    }
+    std::sort(idx.files.begin(),idx.files.end());
+    return idx;
+}
+
+OptionPreview preview_for(const std::string &option,const std::filesystem::path &folder,const std::string &version,const Manifest &m,bool running,const FolderIndex *index) {
     OptionPreview p;
     const GraphicsOption *o=graphics_option(option.c_str());
     if(!o)return p;
@@ -268,9 +290,12 @@ OptionPreview preview_for(const std::string &option,const std::filesystem::path 
         if(auto it=m.skipped.find(option);it!=m.skipped.end()){p.status=OptionPreview::Status::Skipped;p.note="No preview: "+it->second;return p;}
         if(auto it=m.no_change.find(option);it!=m.no_change.end()){p.status=OptionPreview::Status::NoChange;p.note="No visible change in the sample level";return p;}
     }
-    p.off=folder/thumb_name(option,off_value(*o),version);p.on=folder/thumb_name(option,on_value(*o),version);
-    std::error_code ec;
-    if(std::filesystem::is_regular_file(p.off,ec)&&std::filesystem::is_regular_file(p.on,ec)){p.status=OptionPreview::Status::Ready;return p;}
+    const std::string off_name=thumb_name(option,off_value(*o),version),on_name=thumb_name(option,on_value(*o),version);
+    p.off=folder/off_name;p.on=folder/on_name;
+    bool ready=false;
+    if(index){ready=index->has(off_name)&&index->has(on_name);}
+    else{std::error_code ec;ready=std::filesystem::is_regular_file(p.off,ec)&&std::filesystem::is_regular_file(p.on,ec);}
+    if(ready){p.status=OptionPreview::Status::Ready;return p;}
     if(running){p.status=OptionPreview::Status::Pending;p.note="Preview images are being prepared";}
     return p;
 }
@@ -318,7 +343,11 @@ struct JobShared {
     pid_t process=0;
 #endif
 };
-JobShared &shared(){static JobShared s;return s;}
+JobShared &shared(){
+    // Built before the job state, so destroyed after it: at exit the worker still reads these lists until ~JobShared has joined it.
+    (void)scenes();(void)recipes();(void)graphics_options();
+    static JobShared s;return s;
+}
 void set_status(JobState state,const std::string &message,const std::string &scene_id={}) {
     auto &j=shared();std::lock_guard lock(j.mutex);
     // A stop asked for while the worker moves to the next level stays "Stopping" until the worker ends.

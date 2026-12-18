@@ -92,11 +92,27 @@ cbuffer Frame : register(b1) {
     float4 water_top[2];         // top y, four to a row
     float4 dyn_wx;               // dynamic weather: rain_ripples, wall_rivulets, wetness_boost, lightning_flash
     float4 dyn_wx2;              // dynamic weather: kind, snow_drift, sand_veil, intensity
+    float4 storm_wind;           // world XZ velocity, local gust, quality
     float4 ripple_grid;          // 2D interactive ripple/trail grid: origin_x, origin_z, 1 / span, active (0/1)
-#ifdef GDL_WEATHERING
+    float4 sight[4];
     float4 weather[6];           // surface weathering (scene_weathering.h fill_frame): amounts, tints, baked-light range, floor map
-#endif
-};
+    float4 shelter_pad[15];      // c241..255, keep the shelter map at c256
+)HLSL"
+#include "scene_shelter_shader.inl"
+R"HLSL(
+// Soften the edge of the wet film on the open side only. Filtering the
+// heights themselves would let water through a thin roof or raised deck.
+float wx_surface_exposure(float3 wp) {
+    if (!wx_exposed(wp)) return 0.0;
+    const float2 q = frac((wp.xz - wx_grid.xy) * wx_grid.z) - 0.5;
+    const float2 step_xz = (step(0.0, q) * 2.0 - 1.0) / wx_grid.z;
+    const float2 near_edge = smoothstep(0.0, 0.5, abs(q));
+    const float3 dx = float3(step_xz.x, 0.0, 0.0), dz = float3(0.0, 0.0, step_xz.y);
+    const float nx = wx_exposed(wp + dx) ? 1.0 : 0.0;
+    const float nz = wx_exposed(wp + dz) ? 1.0 : 0.0;
+    const float corner = wx_exposed(wp + dx + dz) ? nx * nz : 0.0;
+    return lerp(lerp(1.0, nx, near_edge.x), lerp(nz, corner, near_edge.x), near_edge.y);
+}
 static const uint F_TEX0 = 1, F_TEX1 = 2, F_FOG = 4, F_AFFINE = 8, F_CLAMP_S0 = 16, F_CLAMP_T0 = 32,
                   F_CLAMP_S1 = 64, F_CLAMP_T1 = 128, F_A2C = 256, F_SCREEN = 512, F_FOG_ON = 1024,
                   F_EXACT = 2048,   // this draw goes through the exact 5-6-5 path (arcade-grid smoke pass)
@@ -132,6 +148,7 @@ struct VsIn {
     float2 uv2 : TEXCOORD1;      // light-map uv; F_SCREEN: previous sx, sy
     float3 nrm : NORMAL;         // F_SCREEN: iterated rgb
     float shade : TEXCOORD2;     // pre-lit shade 0..255 or -1; F_SCREEN: iterated alpha 0..1
+    float3 was : POSITION1;      // fitted heroes: the vertex in the previous picture (scene_hero.inl); else not bound
 };
 struct VsOut {
     float3 local_pos : TEXCOORD7;
@@ -259,7 +276,9 @@ VsOut VS(VsIn i) {
     }
     float4 p = float4(lpos, 1.0);
     float3 v = float3(dot(mv0, p), dot(mv1, p), dot(mv2, p));
-    float3 pv = float3(dot(pmv0, p), dot(pmv1, p), dot(pmv2, p));
+    // A fitted hero's vertices are in world space: body, cloth and hair move by themselves, not with a matrix.
+    const float4 q = (shademode >= 5u && shademode <= 8u) ? float4(i.was, 1.0) : p;
+    float3 pv = float3(dot(pmv0, q), dot(pmv1, q), dot(pmv2, q));
     o.pos = project(v, viewp, screen.w > 0.5);
     o.cur = o.pos;
     o.prv = project(pv, viewp_prev, false);
@@ -302,6 +321,16 @@ VsOut VS(VsIn i) {
         sh = i.shade * shadeg.z / 255.0 + shadeg.w + bright;
     }
     o.col = float4(tint.rgb, saturate(sh / 255.0));
+    // Native skinned heroes carry material tint and a paint mask instead of a second UV.
+    if (shademode >= 5u && shademode <= 8u) {
+        float3 normal = rn * rsqrt(max(1.e-8, dot(rn,rn)));
+        sh_direct = saturate(-dot(normal,light.xyz)) * 152.0;
+        sh = clamp(105.0 + sh_direct + bright, 32.0, 306.0);
+        float cavity=floor(i.shade/32.);
+        o.col = float4(i.uv2, i.shade-32.*cavity, sh / 255.0);
+        float crystal=floor(cavity/16.);
+        o.uv2 = float2(.1*(cavity-16.*crystal),crystal/15.);
+    }
     o.nv = float4(rn, sh_direct / 255.0);
     o.vp = float4(v, (sh - sh_direct) / 255.0);
     o.pos.xy += jit.xy * o.pos.w;     // sub-pixel jitter; cur / prv stay unjittered
@@ -313,24 +342,69 @@ VsOut VS(VsIn i) {
 // vertices moved along the face normal by the authored height map. The border of every patch keeps weight 0, so the original
 // edges, the neighbouring patches and the texture seams stay watertight; the tessellation factor follows the size of the edge
 // on the screen, so far or small triangles stay as they are. Only draws the host marks (relief.w bit 8) take this path.
-struct PatchTess { float edge[3] : SV_TessFactor; float inside : SV_InsideTessFactor; };
+struct PatchTess {
+    float edge[3] : SV_TessFactor;
+    float inside : SV_InsideTessFactor;
+    float3 n : PATCH_N;
+    float tile : PATCH_TILE;
+    float h_lod : PATCH_HLOD;
+};
+bool patch_ndc_culled(float4 c0, float4 c1, float4 c2) {
+    if (c0.w <= 0.0 && c1.w <= 0.0 && c2.w <= 0.0) return true;
+    if (c0.w > 0.0 && c1.w > 0.0 && c2.w > 0.0) {
+        const float lim = 1.15;
+        if ((c0.x < -lim * c0.w && c1.x < -lim * c1.w && c2.x < -lim * c2.w) ||
+            (c0.x >  lim * c0.w && c1.x >  lim * c1.w && c2.x >  lim * c2.w) ||
+            (c0.y < -lim * c0.w && c1.y < -lim * c1.w && c2.y < -lim * c2.w) ||
+            (c0.y >  lim * c0.w && c1.y >  lim * c1.w && c2.y >  lim * c2.w)) return true;
+    }
+    return false;
+}
 float patch_edge_pixels(float4 a, float4 b) {
     const float2 pa = a.xy / max(a.w, 1e-3), pb = b.xy / max(b.w, 1e-3);
     return length((pa - pb) * 0.5 * rt.xy);
 }
 PatchTess HSPatch(InputPatch<VsOut, 3> p) {
-    PatchTess t;
+    PatchTess t = (PatchTess)0;
+    if (patch_ndc_culled(p[0].cur, p[1].cur, p[2].cur)) return t;
     const uint rbits = (uint)(relief.w + 0.5);
     const float max_factor = float((rbits >> 9) & 15u);
     const bool ultra_disp = (rbits & 8192u) != 0u;
     const float near_w = min(p[0].cur.w, min(p[1].cur.w, p[2].cur.w));
+    const float far_cut = ultra_disp ? 135.0 : 120.0;
+    const bool usable = near_w > screen.z * 2.0 && near_w <= far_cut;
+    if (!usable) {
+        t.edge[0] = t.edge[1] = t.edge[2] = t.inside = 1.0;
+        return t;
+    }
     const float e0 = patch_edge_pixels(p[1].cur, p[2].cur), e1 = patch_edge_pixels(p[2].cur, p[0].cur), e2 = patch_edge_pixels(p[0].cur, p[1].cur);
-    const bool usable = near_w > screen.z * 2.0;
     const float px_step = ultra_disp ? 13.5 : 20.0;
-    t.edge[0] = usable ? clamp(e0 / px_step, 1.0, max_factor) : 1.0;
-    t.edge[1] = usable ? clamp(e1 / px_step, 1.0, max_factor) : 1.0;
-    t.edge[2] = usable ? clamp(e2 / px_step, 1.0, max_factor) : 1.0;
+    t.edge[0] = clamp(e0 / px_step, 1.0, max_factor);
+    t.edge[1] = clamp(e1 / px_step, 1.0, max_factor);
+    t.edge[2] = clamp(e2 / px_step, 1.0, max_factor);
     t.inside = (t.edge[0] + t.edge[1] + t.edge[2]) * (1.0 / 3.0);
+    const float3 e1v = p[1].vp.xyz - p[0].vp.xyz, e2v = p[2].vp.xyz - p[0].vp.xyz;
+    float3 n = cross(e1v, e2v);
+    const float area = 0.5 * length(n);
+    const float2 u1 = p[1].uv - p[0].uv, u2 = p[2].uv - p[0].uv;
+    const float uv_area = 0.5 * abs(u1.x * u2.y - u1.y * u2.x);
+    if (area > 1e-8 && uv_area > 1e-10 && relief.x > 0.0) {
+        n /= 2.0 * area;
+        if (dot(n, -p[0].vp.xyz) < 0.0) n = -n;
+        t.n = n;
+        t.tile = sqrt(area / uv_area);                       // length of one texture tile
+        // The height is read at the mip whose texel matches the spacing of the tessellated vertices. Read finer than that
+        // (it used to be a fixed 0.65 / 1.0) every vertex took an unrelated height, and the ring of vertices beside each
+        // pinned patch border alternated up and down: saw teeth and stair steps along every edge and silhouette.
+        uint he_w, he_h; mat_he.GetDimensions(he_w, he_h);
+        const float uv_span = max(length(u1), max(length(u2), length(u2 - u1)));
+        const float seg = max(min(t.inside, min(t.edge[0], min(t.edge[1], t.edge[2]))), 1.0);
+        // he_skip: top levels the pack left off the height map (material_pack.h height_lod_bias). The level numbers
+        // below are those of the full chain, so the same stored level is read whatever the pack left out.
+        const float he_skip = float(((uint)(matmap.x + 0.5)) >> 4);
+        const float vertex_texels = uv_span * float(max(he_w, he_h)) * exp2(he_skip) / seg;
+        t.h_lod = max(max(log2(max(vertex_texels, 1.0)) + 0.5, ultra_disp ? 0.65 : 1.0) - he_skip, 0.0);
+    }
     return t;
 }
 [domain("tri")] [partitioning("fractional_even")] [outputtopology("triangle_cw")] [outputcontrolpoints(3)] [patchconstantfunc("HSPatch")]
@@ -348,37 +422,20 @@ VsOut DS(PatchTess t, float3 b : SV_DomainLocation, const OutputPatch<VsOut, 3> 
     o.prv = p[0].prv * b.x + p[1].prv * b.y + p[2].prv * b.z;
     o.nv = p[0].nv * b.x + p[1].nv * b.y + p[2].nv * b.z;
     o.vp = p[0].vp * b.x + p[1].vp * b.y + p[2].vp * b.z;
-    o.pos = o.cur;
-    float3 e1 = p[1].vp.xyz - p[0].vp.xyz, e2 = p[2].vp.xyz - p[0].vp.xyz;
-    float3 n = cross(e1, e2);
-    const float area = 0.5 * length(n);
-    const float2 u1 = p[1].uv - p[0].uv, u2 = p[2].uv - p[0].uv;
-    const float uv_area = 0.5 * abs(u1.x * u2.y - u1.y * u2.x);
-    if (area > 1e-8 && uv_area > 1e-10 && relief.x > 0.0) {
+    if (t.tile > 0.0) {
         const bool ultra_disp = ((uint)(relief.w + 0.5) & 8192u) != 0u;
-        n /= 2.0 * area;
-        if (dot(n, -o.vp.xyz) < 0.0) n = -n;
-        const float tile = sqrt(area / uv_area);                       // length of one texture tile
         const float border = smoothstep(0.0, ultra_disp ? 0.12 : 0.16, min(b.x, min(b.y, b.z)));
         const float distance_fade = 1.0 - smoothstep(ultra_disp ? 72.0 : 55.0, ultra_disp ? 135.0 : 120.0, o.vp.z);
-        // The height is read at the mip whose texel matches the spacing of the tessellated vertices. Read finer than that
-        // (it used to be a fixed 0.65 / 1.0) every vertex took an unrelated height, and the ring of vertices beside each
-        // pinned patch border alternated up and down: saw teeth and stair steps along every edge and silhouette.
-        uint he_w, he_h; mat_he.GetDimensions(he_w, he_h);
-        const float uv_span = max(length(u1), max(length(u2), length(u2 - u1)));
-        const float seg = max(min(t.inside, min(t.edge[0], min(t.edge[1], t.edge[2]))), 1.0);
-        // he_skip: top levels the pack left off the height map (material_pack.h height_lod_bias). The level numbers
-        // below are those of the full chain, so the same stored level is read whatever the pack left out.
-        const float he_skip = float(((uint)(matmap.x + 0.5)) >> 4);
-        const float vertex_texels = uv_span * float(max(he_w, he_h)) * exp2(he_skip) / seg;
-        const float h_lod = max(max(log2(max(vertex_texels, 1.0)) + 0.5, ultra_disp ? 0.65 : 1.0) - he_skip, 0.0);
-        const float h = mat_he.SampleLevel(s_ww, o.uv, h_lod).r;   // 1 = towards the viewer
-        const float depth = (h - 0.5) * relief.y * (ultra_disp ? 1.12 : 1.0) * tile * relief.x * border * distance_fade;
-        const float3 moved = o.vp.xyz + n * depth;
-        const float4 cur_new = project(moved, viewp, screen.w > 0.5);
-        o.prv += cur_new - o.cur;
-        o.cur = cur_new;
-        o.vp.xyz = moved;
+        const float w_disp = border * distance_fade;
+        if (w_disp > 0.0) {
+            const float h = mat_he.SampleLevel(s_ww, o.uv, t.h_lod).r;   // 1 = towards the viewer
+            const float depth = (h - 0.5) * relief.y * (ultra_disp ? 1.12 : 1.0) * t.tile * relief.x * w_disp;
+            const float3 moved = o.vp.xyz + t.n * depth;
+            const float4 cur_new = project(moved, viewp, screen.w > 0.5);
+            o.prv += cur_new - o.cur;
+            o.cur = cur_new;
+            o.vp.xyz = moved;
+        }
     }
     // Every patch gets the vertex shader's depth bias and sub-pixel jitter, displaced or not: a patch that skipped them (degenerate
     // uv) sat a fraction of a pixel off its jittered neighbours, and the hairline gap showed the horizon fill behind it.
@@ -396,7 +453,34 @@ VsOut DS(PatchTess t, float3 b : SV_DomainLocation, const OutputPatch<VsOut, 3> 
 #ifdef GDL_PN_TESS
 // ---- adaptive GPU Vlachos Curved PN-Triangle tessellation (geometry_detail = 3 / ultra): rounds low-poly hero, monster,
 // boss and prop silhouettes smoothly in view space with quadratic normal interpolation while keeping hard creases watertight.
-struct PnPatchTess { float edge[3] : SV_TessFactor; float inside : SV_InsideTessFactor; };
+struct PnPatchTess {
+    float edge[3] : SV_TessFactor;
+    float inside : SV_InsideTessFactor;
+    float3 b210 : PN_POS0;
+    float3 b120 : PN_POS1;
+    float3 b021 : PN_POS2;
+    float3 b012 : PN_POS3;
+    float3 b102 : PN_POS4;
+    float3 b201 : PN_POS5;
+    float4 b111 : PN_POS6;   // xyz = b111, w = 1 when PN surface is active
+    float3 n0 : PN_NRM0;
+    float3 n1 : PN_NRM1;
+    float3 n2 : PN_NRM2;
+    float3 n01 : PN_NRM3;
+    float3 n12 : PN_NRM4;
+    float3 n20 : PN_NRM5;
+};
+bool pn_ndc_culled(float4 c0, float4 c1, float4 c2) {
+    if (c0.w <= 0.0 && c1.w <= 0.0 && c2.w <= 0.0) return true;
+    if (c0.w > 0.0 && c1.w > 0.0 && c2.w > 0.0) {
+        const float lim = 1.15;
+        if ((c0.x < -lim * c0.w && c1.x < -lim * c1.w && c2.x < -lim * c2.w) ||
+            (c0.x >  lim * c0.w && c1.x >  lim * c1.w && c2.x >  lim * c2.w) ||
+            (c0.y < -lim * c0.w && c1.y < -lim * c1.w && c2.y < -lim * c2.w) ||
+            (c0.y >  lim * c0.w && c1.y >  lim * c1.w && c2.y >  lim * c2.w)) return true;
+    }
+    return false;
+}
 float pn_edge_pixels(float4 a, float4 b) {
     const float2 pa = a.xy / max(a.w, 1e-3), pb = b.xy / max(b.w, 1e-3);
     return length((pa - pb) * 0.5 * rt.xy);
@@ -409,30 +493,6 @@ float3 pn_safe_norm(float3 v) {
     const float l2 = dot(v, v);
     return l2 > 1e-6 ? v * rsqrt(l2) : float3(0.0, 0.0, 1.0);
 }
-PnPatchTess HSPNPatch(InputPatch<VsOut, 3> p) {
-    PnPatchTess t;
-    const float near_w = min(p[0].cur.w, min(p[1].cur.w, p[2].cur.w));
-    const float dfade = 1.0 - smoothstep(42.0, 76.0, near_w);
-    const bool usable = near_w > screen.z * 1.5 && dfade > 0.01 &&
-                        dot(p[0].nv.xyz, p[0].nv.xyz) > 1e-5 &&
-                        dot(p[1].nv.xyz, p[1].nv.xyz) > 1e-5 &&
-                        dot(p[2].nv.xyz, p[2].nv.xyz) > 1e-5;
-    if (!usable) { t.edge[0] = t.edge[1] = t.edge[2] = t.inside = 1.0; return t; }
-    const float3 n0 = pn_safe_norm(p[0].nv.xyz), n1 = pn_safe_norm(p[1].nv.xyz), n2 = pn_safe_norm(p[2].nv.xyz);
-    const float e0 = pn_edge_pixels(p[1].cur, p[2].cur), e1 = pn_edge_pixels(p[2].cur, p[0].cur), e2 = pn_edge_pixels(p[0].cur, p[1].cur);
-    const float w0 = pn_edge_weight(n1, n2), w1 = pn_edge_weight(n2, n0), w2 = pn_edge_weight(n0, n1);
-    const float c0 = sqrt(saturate(1.0 - dot(n1, n2)) * 4.5) * w0;
-    const float c1 = sqrt(saturate(1.0 - dot(n2, n0)) * 4.5) * w1;
-    const float c2 = sqrt(saturate(1.0 - dot(n0, n1)) * 4.5) * w2;
-    t.edge[0] = clamp(1.0 + c0 * (e0 / 11.0) * dfade, 1.0, 5.0);
-    t.edge[1] = clamp(1.0 + c1 * (e1 / 11.0) * dfade, 1.0, 5.0);
-    t.edge[2] = clamp(1.0 + c2 * (e2 / 11.0) * dfade, 1.0, 5.0);
-    t.inside = (t.edge[0] + t.edge[1] + t.edge[2]) * (1.0 / 3.0);
-    return t;
-}
-[domain("tri")] [partitioning("fractional_even")] [outputtopology("triangle_cw")] [outputcontrolpoints(3)] [patchconstantfunc("HSPNPatch")]
-VsOut HSPN(InputPatch<VsOut, 3> p, uint id : SV_OutputControlPointID) { return p[id]; }
-
 float3 pn_ctrl_offset(float3 pa, float3 na, float3 pb, float w_edge, float dfade) {
     const float3 d = pb - pa;
     const float elen = length(d);
@@ -442,6 +502,50 @@ float3 pn_ctrl_offset(float3 pa, float3 na, float3 pb, float w_edge, float dfade
     if (olen > cap && olen > 1e-6) off *= cap / olen;
     return off;
 }
+PnPatchTess HSPNPatch(InputPatch<VsOut, 3> p) {
+    PnPatchTess t = (PnPatchTess)0;
+    if (pn_ndc_culled(p[0].cur, p[1].cur, p[2].cur)) return t;
+    const float near_w = min(p[0].cur.w, min(p[1].cur.w, p[2].cur.w));
+    const float dfade = 1.0 - smoothstep(42.0, 76.0, near_w);
+    const float l0 = dot(p[0].nv.xyz, p[0].nv.xyz), l1 = dot(p[1].nv.xyz, p[1].nv.xyz), l2 = dot(p[2].nv.xyz, p[2].nv.xyz);
+    const bool usable = near_w > screen.z * 1.5 && dfade > 0.01 && l0 > 1e-5 && l1 > 1e-5 && l2 > 1e-5;
+    if (!usable) { t.edge[0] = t.edge[1] = t.edge[2] = t.inside = 1.0; return t; }
+    const float3 p0 = p[0].vp.xyz, p1 = p[1].vp.xyz, p2 = p[2].vp.xyz;
+    const float3 n0 = p[0].nv.xyz * rsqrt(l0), n1 = p[1].nv.xyz * rsqrt(l1), n2 = p[2].nv.xyz * rsqrt(l2);
+    const float e0 = pn_edge_pixels(p[1].cur, p[2].cur), e1 = pn_edge_pixels(p[2].cur, p[0].cur), e2 = pn_edge_pixels(p[0].cur, p[1].cur);
+    const float w12 = pn_edge_weight(n1, n2), w20 = pn_edge_weight(n2, n0), w01 = pn_edge_weight(n0, n1);
+    const float c0 = sqrt(saturate(1.0 - dot(n1, n2)) * 4.5) * w12;
+    const float c1 = sqrt(saturate(1.0 - dot(n2, n0)) * 4.5) * w20;
+    const float c2 = sqrt(saturate(1.0 - dot(n0, n1)) * 4.5) * w01;
+    t.edge[0] = clamp(1.0 + c0 * (e0 / 11.0) * dfade, 1.0, 5.0);
+    t.edge[1] = clamp(1.0 + c1 * (e1 / 11.0) * dfade, 1.0, 5.0);
+    t.edge[2] = clamp(1.0 + c2 * (e2 / 11.0) * dfade, 1.0, 5.0);
+    t.inside = (t.edge[0] + t.edge[1] + t.edge[2]) * (1.0 / 3.0);
+    const float df01 = 1.0 - smoothstep(42.0, 76.0, 0.5 * (p0.z + p1.z));
+    const float df12 = 1.0 - smoothstep(42.0, 76.0, 0.5 * (p1.z + p2.z));
+    const float df20 = 1.0 - smoothstep(42.0, 76.0, 0.5 * (p2.z + p0.z));
+    t.b210 = (2.0 * p0 + p1) * (1.0 / 3.0) + pn_ctrl_offset(p0, n0, p1, w01, df01);
+    t.b120 = (2.0 * p1 + p0) * (1.0 / 3.0) + pn_ctrl_offset(p1, n1, p0, w01, df01);
+    t.b021 = (2.0 * p1 + p2) * (1.0 / 3.0) + pn_ctrl_offset(p1, n1, p2, w12, df12);
+    t.b012 = (2.0 * p2 + p1) * (1.0 / 3.0) + pn_ctrl_offset(p2, n2, p1, w12, df12);
+    t.b102 = (2.0 * p2 + p0) * (1.0 / 3.0) + pn_ctrl_offset(p2, n2, p0, w20, df20);
+    t.b201 = (2.0 * p0 + p2) * (1.0 / 3.0) + pn_ctrl_offset(p0, n0, p2, w20, df20);
+    const float3 E = (t.b210 + t.b120 + t.b021 + t.b012 + t.b102 + t.b201) * (1.0 / 6.0);
+    const float3 V = (p0 + p1 + p2) * (1.0 / 3.0);
+    t.b111 = float4(E + (E - V) * 0.5, 1.0);
+    const float3 d01 = p1 - p0, d12 = p2 - p1, d20 = p0 - p2;
+    const float v01 = 2.0 * dot(d01, n0 + n1) / max(dot(d01, d01), 1e-5);
+    const float v12 = 2.0 * dot(d12, n1 + n2) / max(dot(d12, d12), 1e-5);
+    const float v20 = 2.0 * dot(d20, n2 + n0) / max(dot(d20, d20), 1e-5);
+    t.n0 = n0; t.n1 = n1; t.n2 = n2;
+    t.n01 = pn_safe_norm(n0 + n1 - v01 * d01 * (w01 * df01));
+    t.n12 = pn_safe_norm(n1 + n2 - v12 * d12 * (w12 * df12));
+    t.n20 = pn_safe_norm(n2 + n0 - v20 * d20 * (w20 * df20));
+    return t;
+}
+[domain("tri")] [partitioning("fractional_even")] [outputtopology("triangle_cw")] [outputcontrolpoints(3)] [patchconstantfunc("HSPNPatch")]
+VsOut HSPN(InputPatch<VsOut, 3> p, uint id : SV_OutputControlPointID) { return p[id]; }
+
 [domain("tri")]
 VsOut DSPN(PnPatchTess t, float3 b : SV_DomainLocation, const OutputPatch<VsOut, 3> p) {
     VsOut o;
@@ -454,39 +558,18 @@ VsOut DSPN(PnPatchTess t, float3 b : SV_DomainLocation, const OutputPatch<VsOut,
     o.prv = p[0].prv * b.x + p[1].prv * b.y + p[2].prv * b.z;
     o.nv = p[0].nv * b.x + p[1].nv * b.y + p[2].nv * b.z;
     o.vp = p[0].vp * b.x + p[1].vp * b.y + p[2].vp * b.z;
-    const float l0 = dot(p[0].nv.xyz, p[0].nv.xyz), l1 = dot(p[1].nv.xyz, p[1].nv.xyz), l2 = dot(p[2].nv.xyz, p[2].nv.xyz);
-    const float dfade = 1.0 - smoothstep(42.0, 76.0, o.vp.z);
-    if (l0 > 1e-5 && l1 > 1e-5 && l2 > 1e-5 && dfade > 0.005) {
-        const float3 p0 = p[0].vp.xyz, p1 = p[1].vp.xyz, p2 = p[2].vp.xyz;
-        const float3 n0 = p[0].nv.xyz * rsqrt(l0), n1 = p[1].nv.xyz * rsqrt(l1), n2 = p[2].nv.xyz * rsqrt(l2);
-        const float w01 = pn_edge_weight(n0, n1), w12 = pn_edge_weight(n1, n2), w20 = pn_edge_weight(n2, n0);
-        const float3 b210 = (2.0 * p0 + p1) * (1.0 / 3.0) + pn_ctrl_offset(p0, n0, p1, w01, dfade);
-        const float3 b120 = (2.0 * p1 + p0) * (1.0 / 3.0) + pn_ctrl_offset(p1, n1, p0, w01, dfade);
-        const float3 b021 = (2.0 * p1 + p2) * (1.0 / 3.0) + pn_ctrl_offset(p1, n1, p2, w12, dfade);
-        const float3 b012 = (2.0 * p2 + p1) * (1.0 / 3.0) + pn_ctrl_offset(p2, n2, p1, w12, dfade);
-        const float3 b102 = (2.0 * p2 + p0) * (1.0 / 3.0) + pn_ctrl_offset(p2, n2, p0, w20, dfade);
-        const float3 b201 = (2.0 * p0 + p2) * (1.0 / 3.0) + pn_ctrl_offset(p0, n0, p2, w20, dfade);
-        const float3 E = (b210 + b120 + b021 + b012 + b102 + b201) * (1.0 / 6.0);
-        const float3 V = (p0 + p1 + p2) * (1.0 / 3.0);
-        const float3 b111 = E + (E - V) * 0.5;
+    if (t.b111.w > 0.5) {
         const float u = b.x, v = b.y, w = b.z;
         const float u2 = u * u, v2 = v * v, w2 = w * w;
-        const float3 moved = p0 * (u2 * u) + p1 * (v2 * v) + p2 * (w2 * w) +
-                             3.0 * (b210 * u2 * v + b120 * u * v2 + b021 * v2 * w + b012 * v * w2 + b102 * w2 * u + b201 * w * u2) +
-                             6.0 * b111 * u * v * w;
+        const float3 moved = p[0].vp.xyz * (u2 * u) + p[1].vp.xyz * (v2 * v) + p[2].vp.xyz * (w2 * w) +
+                             3.0 * (t.b210 * u2 * v + t.b120 * u * v2 + t.b021 * v2 * w + t.b012 * v * w2 + t.b102 * w2 * u + t.b201 * w * u2) +
+                             6.0 * t.b111.xyz * u * v * w;
         const float4 cur_new = project(moved, viewp, screen.w > 0.5);
         o.prv += cur_new - o.cur;
         o.cur = cur_new;
         o.vp.xyz = moved;
         // Quadratic PN normal interpolation: smooth specular highlights across curved armor and organic limbs
-        const float3 d01 = p1 - p0, d12 = p2 - p1, d20 = p0 - p2;
-        const float v01 = 2.0 * dot(d01, n0 + n1) / max(dot(d01, d01), 1e-5);
-        const float v12 = 2.0 * dot(d12, n1 + n2) / max(dot(d12, d12), 1e-5);
-        const float v20 = 2.0 * dot(d20, n2 + n0) / max(dot(d20, d20), 1e-5);
-        const float3 n01 = pn_safe_norm(n0 + n1 - v01 * d01 * (w01 * dfade));
-        const float3 n12 = pn_safe_norm(n1 + n2 - v12 * d12 * (w12 * dfade));
-        const float3 n20 = pn_safe_norm(n2 + n0 - v20 * d20 * (w20 * dfade));
-        const float3 qn = n0 * u2 + n1 * v2 + n2 * w2 + 2.0 * (n01 * u * v + n12 * v * w + n20 * w * u);
+        const float3 qn = t.n0 * u2 + t.n1 * v2 + t.n2 * w2 + 2.0 * (t.n01 * u * v + t.n12 * v * w + t.n20 * w * u);
         const float lin_len = length(o.nv.xyz);
         if (lin_len > 1e-5) o.nv.xyz = pn_safe_norm(qn) * lin_len;
     }
@@ -698,6 +781,7 @@ float2 parallax_uv(VsOut i, float2 uv) {
     const bool authored = (rflags & 1u) != 0u;
     const float3 P = i.vp.xyz;
     const float3 dpx = ddx(P), dpy = ddy(P);
+    const float2 ux = ddx(uv), uy = ddy(uv);
     float3 N = cross(dpy, dpx);
     const float nlen = length(N);
     if (nlen < 1e-12) return uv;
@@ -706,7 +790,15 @@ float2 parallax_uv(VsOut i, float2 uv) {
     const float3 V = -P / plen;
     if (dot(N, V) < 0.0) N = -N;
     const float ndv = dot(N, V);
-    const float2 ux = ddx(uv), uy = ddy(uv);
+    if (ndv <= 0.08) return uv;
+    uint tw, th;
+    tex0.GetDimensions(tw, th);
+    const float2 tsize = float2(tw, th);
+    const float footprint = max(length(ux * tsize), length(uy * tsize));
+    const float edge = max(length(dpx), length(dpy)) / plen;
+    const float strength = relief.x * (1.0 - smoothstep(0.7, 1.9, footprint)) * smoothstep(0.08, 0.32, ndv) *
+                           (1.0 - smoothstep(0.08, 0.30, edge));
+    if (strength < 0.02) return uv;
     const float det = ux.x * uy.y - ux.y * uy.x;
     if (abs(det) < 1e-14) return uv;
     float3 pu = (uy.y * dpx - ux.y * dpy) / det;      // view-space length per texture-coordinate unit
@@ -716,14 +808,6 @@ float2 parallax_uv(VsOut i, float2 uv) {
     const float gdet = uu * vv - uvd * uvd;
     if (uu <= 0.0 || vv <= 0.0 || gdet <= 1e-4 * uu * vv) return uv;
     const float tile = sqrt(0.5 * (uu + vv));          // length of one texture tile
-    uint tw, th;
-    tex0.GetDimensions(tw, th);
-    const float2 tsize = float2(tw, th);
-    const float footprint = max(length(ux * tsize), length(uy * tsize));
-    const float edge = max(length(dpx), length(dpy)) / plen;
-    const float strength = relief.x * (1.0 - smoothstep(0.7, 1.9, footprint)) * smoothstep(0.08, 0.32, ndv) *
-                           (1.0 - smoothstep(0.08, 0.30, edge));
-    if (strength < 0.02) return uv;
     const float depth_len = relief.y * tile;
     // eye ray: the uv shift at full depth (offset limited at grazing angles)
     float2 off = -relief_uv_of(V - N * ndv, pu, pv, uu, vv, uvd, gdet) * (depth_len / ndv);
@@ -736,6 +820,7 @@ float2 parallax_uv(VsOut i, float2 uv) {
     // (minus the top levels the pack left off the height map: the same stored level as with the full chain)
     const float h_lod = authored ? max(base_lod + 1.1375 - float(((uint)(matmap.x + 0.5)) >> 4), 0.0) : base_lod;
     const float3 base_mip3 = authored ? float3(0, 0, 0) : tex0.SampleLevel(s_ww, uv + off * 0.5, 3.0).rgb;
+    // layer count from the host (relief.z: 40 on high, 16 on low), denser at grazing angles where the offset is longest
     const float n_steps = max(lerp(relief.z * 0.4, relief.z, saturate(1.0 - ndv)), 3.0);
     const uint n = (uint)ceil(n_steps);
     const float layer = 1.0 / n;
@@ -770,10 +855,10 @@ float2 parallax_uv(VsOut i, float2 uv) {
     g_uv_shift = uv_hit - uv;
     g_relief_cavity = 1.0 - strength * 0.30 * 2.0 * max(0.5 - h_hit, 0.0);
     const uint shadow_steps = (rflags >> 4) & 15u;
-    if (shadow_steps > 0u && h_hit < 0.999) {
+    if (shadow_steps > 0u && h_hit < 0.999 && light.w > 0.01) {
         const float3 L = normalize(-light.xyz);
         const float ndl = dot(N, L);
-        if (ndl > 0.05 && light.w > 0.01) {
+        if (ndl > 0.05) {
             float2 up = relief_uv_of(L - N * ndl, pu, pv, uu, vv, uvd, gdet) * (depth_len * (1.0 - h_hit) / ndl);
             const float ulen = length(up), umax = relief.y * 4.0;
             if (ulen > umax) up *= umax / ulen;
@@ -849,6 +934,9 @@ float4 voodoo_combine(float3 tex_rgb, float tex_a, float4 icol) {
 #endif
 static float3 g_lm_rgb = float3(0, 0, 0);
 static bool g_lm_sampled = false;
+)HLSL"
+#include "scene_shaders_hero.inl"
+R"HLSL(
 float4 colour_base(VsOut i, out float3 base) {
     g_lm_rgb = float3(0, 0, 0); g_lm_sampled = false;
     float2 uv = (flags & F_AFFINE) ? i.uvn : i.uv;
@@ -904,6 +992,56 @@ float4 colour_base(VsOut i, out float3 base) {
             } else { g_lm_rgb = l.rgb; g_lm_sampled = true; tex_rgb *= RELIGHT_LM(l.rgb); }   // lighting mood: baked level remapped
 #endif
         }
+    }
+    if (shademode >= 5u && shademode <= 8u) {
+        // The hero atlas retains the cutouts of crests, shields, hair and tassels.
+        if (shademode == 6u && tex_a < .48) discard;
+        uint surface = (uint)max(0.0, floor((i.col.b+0.5)*0.25));
+        bool ivory = surface == 3u;
+        bool dye = surface == 1u;
+        bool skin = surface == 4u || shademode >= 7u;
+        bool hair = surface == 5u;
+        float3 pigment = float3(i.col.rg,i.col.b-4.0*surface);
+        base = shademode >= 7u ? lerp(float3(.646,.381,.227),tex_rgb,saturate(pigment.r)) : tex_rgb*pigment;
+        if (shademode >= 7u && particle.y > .5)
+            base *= particle.x < 1.5 ? float3(.90,.84,.79) : particle.x < 2.5 ?
+                    float3(.52,.405,.36) : float3(.81,.71,.63);
+        if (ivory) base = base.r*float3(1.25,1.19,1.035);
+        if (dye && particle.x > .5) {
+            float3 team = particle.x < 1.5 ? float3(.13,.46,1.08) : particle.x < 2.5 ?
+                float3(1.10,.77,.07) : float3(.125,.785,.27);
+            base = lerp(base,base.r*team,1.0-smoothstep(.20,.42,base.g/max(base.r,.01)));
+        }
+        if(fitted_hero_surface())return float4(fitted_hero_light(i,base,tex_rgb,surface),c1.a);
+        // Keep the native light and display curve. Evaluate a roughness-dependent
+        // GGX lobe for the fittings, silk, hair, leather, mail and skin separately.
+        float3 N = normalize(i.nv.xyz+1.e-7);
+        float3 V = normalize(-i.vp.xyz+1.e-7);
+        if(dot(N,V)<0.0) N=-N;
+        float3 L = normalize(-light.xyz+float3(-.24,.32,-.42));
+        float3 H = normalize(V+L+1.e-7);
+        float nv=max(.045,saturate(dot(N,V))),nl=saturate(dot(N,L));
+        float nh=saturate(dot(N,H)),vh=saturate(dot(V,H));
+        float cavity=dot(saturate(tex_rgb),float3(.299,.587,.114));
+        float metal=surface==2u?.79:surface==7u?.57:0.0;
+        float rough=skin?.50:hair?.405:surface==6u?.56:surface==7u?.46:surface==2u?.325:.73;
+        rough=clamp(rough+.105*(.55-cavity),.265,.855);
+        float a2=rough*rough*rough*rough, denom=nh*nh*(a2-1.0)+1.0;
+        float D=a2/(3.14159265*denom*denom);
+        float k=(rough+1.0)*(rough+1.0)*.125;
+        float visibility=.25/(lerp(nv,1.0,k)*lerp(nl,1.0,k));
+        float3 albedo=pow(saturate(base),1.46);
+        float3 f0=lerp(float3(.038,.038,.038),albedo,metal);
+        float3 F=f0+(1.0-f0)*pow(1.0-vh,5.0);
+        float3 spec=F*(D*visibility*nl);
+        float rim=pow(1.0-nv,3.0);
+        float3 lit=albedo*(i.col.a*(1.0-.34*metal)+rim*(hair?.31:.11));
+        lit+=min(spec,.85)*.58+f0*(.18+.43*rim);
+        float shade=1.0-smoothstep(.035,.24,dot(lit,float3(.213,.715,.072)));
+        lit+=float3(.065,.082,.105)*rim*shade*(.5+.5*saturate(dot(N,world_y.xyz)));
+        if(skin)lit+=albedo*float3(.13,.048,.027)*saturate(.5-dot(N,L));
+        if(hair)lit+=sqrt(albedo)*.13*pow(nh,13.0);
+        return float4(lit,c1.a);
     }
     float4 comb = voodoo_combine(tex_rgb, tex_a, i.col);
     float3 c = RELIGHT_SHADE(comb.rgb, i);   // lighting mood: vertex shade / ambient remapped
@@ -980,46 +1118,43 @@ float derive_pbr_detail(VsOut i, float3 base, inout float3 n, inout float roughn
         // painted folds even where the immediate neighbours interpolate flat.
         float ridge = 0.0;
         if (footprint < 4.0) {
-            float2 radius = texel * 3.0;
-            float broad = 0.25 * (
-                texture_luma(sample_tex_lod(tex0, uv + radius, detail_lod, clampS0, clampT0).rgb) +
-                texture_luma(sample_tex_lod(tex0, uv - radius, detail_lod, clampS0, clampT0).rgb) +
-                texture_luma(sample_tex_lod(tex0, uv + float2(radius.x,-radius.y), detail_lod, clampS0, clampT0).rgb) +
-                texture_luma(sample_tex_lod(tex0, uv + float2(-radius.x,radius.y), detail_lod, clampS0, clampT0).rgb));
+            float broad = texture_luma(sample_tex_lod(tex0, uv, detail_lod + 2.0, clampS0, clampT0).rgb);
             ridge = clamp((centre - surround) + 0.85 * (centre - broad), -0.23, 0.23);
             ridge *= 1.0 - smoothstep(1.2, 4.0, footprint);
         }
         uint finishKind = (rtpad2 >> 1) & 0xFFu;   // bit 31 is RT_CUTOUT_CARD
-        if (finishKind >= 1u && finishKind <= 5u) {
+        [branch] if (resolve > 0.01 && finishKind >= 1u && finishKind <= 5u) {
             // Material-specific micro-grain following original UVs; band-limited before Nyquist to avoid shimmer.
-            float2 coord = uv / texel;
             float2 axis = finishKind == 3u ? float2(0.09, 0.77) :
                           finishKind == 4u ? float2(0.14, 0.88) :
                           finishKind == 2u ? float2(0.66, 0.19) : float2(0.57, 0.41);
-            float phase = dot(coord, axis);
-            float bandwidth = abs(dot(duv_dx / texel, axis)) + abs(dot(duv_dy / texel, axis));
-            float envelope = 1.0 - smoothstep(0.18, 0.5, bandwidth);
-            float warp = 2.0 * sin(dot(coord, float2(0.37, 0.23)));
-            float grain = sin(6.283185 * phase + warp);
-            float grain2 = cos(6.283185 * (phase * 1.93) - warp * 0.6);
-            if (finishKind == 1u) {
-                // Stone: dual-octave mineral speckle
-                grain = grain * cos(dot(coord, float2(2.4, -3.1))) * 0.65 + grain2 * sin(dot(coord, float2(-1.7, 2.9))) * 0.35;
-            } else if (finishKind == 5u) {
-                // Fabric: orthogonal thread weave
-                grain = 0.5 * (sin(6.283185 * coord.x * 0.85) * cos(6.283185 * coord.y * 0.85) + grain * 0.4);
-            } else if (finishKind == 3u || finishKind == 4u) {
-                // Timber / brushed metal: stretched fibrous / brushed streaks
-                grain = grain * 0.70 + grain2 * 0.30;
-            }
-            float amplitude = finishKind == 4u ? 0.026 : finishKind == 1u ? 0.075 : finishKind == 3u ? 0.058 : 0.050;
-            float env_res = envelope * resolve;
-            detailGain += amplitude * grain * env_res;
-            roughness += grain * env_res * (finishKind == 4u ? 0.055 : 0.048);
-            if (has_frame && env_res > 0.02) {
-                // Subtle tactile normal micro-perturbation aligned with the grain
-                const float micro_s = (finishKind == 1u ? 0.065 : finishKind == 3u ? 0.055 : finishKind == 4u ? 0.032 : 0.040) * env_res;
-                n = normalize(n + (tangent * grain + bitangent * grain2) * micro_s);
+            float bandwidth = abs(dot(dx_t, axis)) + abs(dot(dy_t, axis));
+            [branch] if (bandwidth < 0.5) {
+                float2 coord = uv * tsize;
+                float phase = dot(coord, axis);
+                float envelope = 1.0 - smoothstep(0.18, 0.5, bandwidth);
+                float warp = 2.0 * sin(dot(coord, float2(0.37, 0.23)));
+                float grain = sin(6.283185 * phase + warp);
+                float grain2 = cos(6.283185 * (phase * 1.93) - warp * 0.6);
+                if (finishKind == 1u) {
+                    // Stone: dual-octave mineral speckle
+                    grain = grain * cos(dot(coord, float2(2.4, -3.1))) * 0.65 + grain2 * sin(dot(coord, float2(-1.7, 2.9))) * 0.35;
+                } else if (finishKind == 5u) {
+                    // Fabric: orthogonal thread weave
+                    grain = 0.5 * (sin(6.283185 * coord.x * 0.85) * cos(6.283185 * coord.y * 0.85) + grain * 0.4);
+                } else if (finishKind == 3u || finishKind == 4u) {
+                    // Timber / brushed metal: stretched fibrous / brushed streaks
+                    grain = grain * 0.70 + grain2 * 0.30;
+                }
+                float amplitude = finishKind == 4u ? 0.026 : finishKind == 1u ? 0.075 : finishKind == 3u ? 0.058 : 0.050;
+                float env_res = envelope * resolve;
+                detailGain += amplitude * grain * env_res;
+                roughness += grain * env_res * (finishKind == 4u ? 0.055 : 0.048);
+                if (has_frame && env_res > 0.02) {
+                    // Subtle tactile normal micro-perturbation aligned with the grain
+                    const float micro_s = (finishKind == 1u ? 0.065 : finishKind == 3u ? 0.055 : finishKind == 4u ? 0.032 : 0.040) * env_res;
+                    n = normalize(n + (tangent * grain + bitangent * grain2) * micro_s);
+                }
             }
         }
         detailGain += ridge * lerp(1.15, 0.55, rtmaterial.z);
@@ -1354,7 +1489,7 @@ bool glow_card_owns(VsOut i) {
     return tex0.SampleBias(s_cc, (flags & F_AFFINE) ? i.uvn : i.uv, 0.75).a >= 0.5;
 }
 
-#ifdef GDL_FLUIDS
+// The first three helpers are also used by storm_light with water off.
 )HLSL"
 #include "scene_shaders_fluids.inl"
 R"HLSL(
@@ -1398,6 +1533,53 @@ float4 hub_living_fx(float2 uv_packed, float4 col, float tm, float mode) {
 }
 #endif
 
+// Moving gaps in the cloud deck project onto the level, including when the
+// steep play camera cannot see the sky. Keep actors out of the shadow wash.
+float3 storm_light(float3 c, VsOut i, float3 n, float fog) {
+    const float3 wp = fl_world(i);
+    const float up = saturate(dot(n, world_y.xyz));
+    const float rim = 1.0 - saturate(dot(n, normalize(-i.vp.xyz)));
+    const float strength = dyn_wx2.w * (1.0 - fog);
+    const float3 moon = float3(0.55, 0.73, 1.0);
+    if (rtclass == 1u) {
+        // Constant advection velocity. Modulating velocity by the current
+        // gust here would jump the shadow position on long-running levels.
+        const float2 drift = storm_wind.xy * jit.z;
+        const float2 p = (wp.xz + wp.y * float2(0.29, -0.16) - drift) * 0.063;
+        float cover = fl_noise(p);
+        [branch] if (storm_wind.w > 1.5) {
+            const float2 wisp = float2(p.x + p.y, p.y - p.x) * 1.76 - drift * 0.035;
+            cover = cover * 0.72 + fl_noise(wisp + 17.4) * 0.28;
+        }
+        const float bank = smoothstep(0.21, 0.76, cover);
+        const float peak = max(c.r, max(c.g, c.b));
+        // Leave firelight, spell pools and hot texture details luminous.
+        const float fire = smoothstep(0.12, 0.53, c.r - c.b) * smoothstep(0.42, 0.85, c.r);
+        const float amount = saturate(strength * 0.78) * (1.0 - max(fire, smoothstep(0.62, 1.0, peak)));
+        const float3 shade = dyn_wx2.x < 1.5 ? float3(0.50, 0.63, 0.82) :
+                             dyn_wx2.x < 2.5 ? float3(0.62, 0.75, 0.90) :
+                             dyn_wx2.x < 3.5 ? float3(0.88, 0.62, 0.56) : float3(0.92, 0.74, 0.60);
+        const float3 shaft = dyn_wx2.x < 2.5 ? moon :
+                             dyn_wx2.x < 3.5 ? float3(1.0, 0.29, 0.08) : float3(1.0, 0.68, 0.33);
+        const float occlusion = (0.50 + 0.35 * bank) * (0.88 + 0.12 * storm_wind.z);
+        // The indirect light cools under eaves too. Only direct glints and
+        // precipitation have hard silhouettes at the shelter boundary.
+        const float luma = dot(c, float3(0.22,0.69,0.09));
+        c = lerp(c, luma.xxx, amount * (dyn_wx2.x < 1.5 ? 0.20 : 0.10));
+        c *= lerp(1.0, shade, amount * occlusion);
+        const float opening = (1.0 - bank) * (1.0 - bank);
+        c += shaft * amount * opening * (0.010 + peak * 0.17) * (0.3 + 0.7 * up);
+    }
+    // Cold edge light ties characters and architecture to the discharge.
+    // The wet-surface shader adds the sharper specular glint separately.
+    const float edge = rim * rim * (0.2 + 0.8 * up);
+    [branch] if (dyn_wx.w > 0.0) {
+        const float direct = wx_surface_exposure(wp);
+        c += moon * dyn_wx.w * ((0.042 * up + 0.14 * edge) * direct + 0.17 * c) * (1.0 - fog);
+    }
+    return c;
+}
+
 PsOut shade_pixel(VsOut i, out float3 base) {
     g_rt_cache = (ShadeRtCache)0;
     g_rt_cache.relief_gain = 1.0;
@@ -1410,6 +1592,17 @@ PsOut shade_pixel(VsOut i, out float3 base) {
     PsOut o;
 #ifdef GDL_SLIME
     o.depth = i.pos.z;
+#endif
+#ifndef GDL_SOLID_OPAQUE
+    // Additive hero sprites own neither surface lighting nor motion. A
+    // zero rim must stay zero even with the arcade blend bias switched on.
+    if ((flags & F_HOST_GLOW) && spfx.w < -.5) {
+        base = 0;
+        o.col = float4(hero_spark(i.uv, i.col), 1.);
+        o.mv = 0;
+        g_rt_cache.n_gbuf = float3(0., 0., 1.);   // PSRT still encodes a normal (its G-buffer write is masked for these draws)
+        return o;
+    }
 #endif
 #ifdef GDL_SOLID_OPAQUE
     const float summon_at = 0.0;
@@ -1452,6 +1645,8 @@ PsOut shade_pixel(VsOut i, out float3 base) {
 #endif
     const float fog_s = fog_share(i);
     g_rt_cache.fog_s = fog_s;
+    const float vp_len2 = dot(i.vp.xyz, i.vp.xyz);
+    const float3 view_dir = vp_len2 > 1e-12 ? -i.vp.xyz * rsqrt(vp_len2) : float3(0, 0, -1);
     const float material_class = rtmaterial.x;
     const float3 vp_dx = ddx(i.vp.xyz), vp_dy = ddy(i.vp.xyz);
     float3 ng = cross(vp_dy, vp_dx);
@@ -1526,7 +1721,7 @@ PsOut shade_pixel(VsOut i, out float3 base) {
 #endif
         material_class >= 0.5 && material_class <= 9.5 &&
         material_class != 4.0 && material_class != 6.0) {
-        const float3 view = normalize(-i.vp.xyz);
+        const float3 view = view_dir;
         // The normal must face the viewer (the world's derived normal faced away, so n.v and n.h were zero) and
         // the light vector of the capture is the direction the light travels (MBDrawObject shade mode 3 uses
         // -dot(n, light)); the highlight needs the direction towards the light. Both errors kept the lobe at zero.
@@ -1626,12 +1821,12 @@ PsOut shade_pixel(VsOut i, out float3 base) {
         // fill: albedo lit by the environment, bounded, kept out of fog (attenuated on metals which reflect via specular IBL)
         c += base * environment * (0.05 + 0.05 * visual.w) * (1.0 - metallic * 0.75) * (1.0 - fog_s);
     } else if (scene_surface && visual.w > 0.0 && material_class >= 6.5 && material_class < 8.5) {
-        const float facing = saturate(dot(env_n, normalize(-i.vp.xyz)));
+        const float facing = saturate(dot(env_n, view_dir));
         const float3 environment = lerp(env_ground, env_sky, saturate(env_up * 0.5 + 0.5));
         c += environment * (0.04 + 0.025 * visual.w) * pow(1.0 - facing, 3.0);
     }
     if (scene_surface && visual.z > 0.5 && (material_class >= 7.5 && material_class <= 9.5) && !(flags & F_WATER)) {
-        const float3 view = normalize(-i.vp.xyz);
+        const float3 view = view_dir;
         const float facing = saturate(dot(nrm, view));
         const float fresnel = 0.018 + 0.982 * pow(1.0 - facing, 5.0);
         int2 behind_px = clamp(int2(i.pos.xy) + int2(round(nrm.x * 3.0), round(nrm.y * 3.0)),
@@ -1726,6 +1921,11 @@ PsOut shade_pixel(VsOut i, out float3 base) {
         if (slime_n.x + slime_m.x + slime_m.y > 0.5) c = slime_floor_marks(i, c, base, nrm);
     }
 #endif
+    [branch] if (dyn_wx2.w > 0.0 && scene_surface && (rtclass == 1u || (rtclass != 0u && dyn_wx.w > 0.0)) &&
+                 ((blend_src == 4u && blend_dst == 0u) || (blend_src == 1u && blend_dst == 5u)) &&
+                 !(flags & (F_PARTICLE | F_HOST_GLOW | F_WATER | F_GLOW_CARD)) &&
+                 material_class != 4.0 && material_class != 6.0)
+        c = storm_light(c, i, nrm, fog_s);
     if (scene_surface) c = apply_gore_stains(c, i);                          // never on the 2D layer (HUD, text, menus)
     if (scene_surface && (rtpad1 >> 8u) != 0u) c = summon_light(c, base, nrm, i, summon_at);
 #ifdef GDL_SLIME_SPAWNER
@@ -1736,8 +1936,9 @@ PsOut shade_pixel(VsOut i, out float3 base) {
     if (scene_surface && (rtpad1 & 255u) != 0u) {
         const float3 hit = float3(rtpad0 & 255u, (rtpad0 >> 8u) & 255u, (rtpad0 >> 16u) & 255u) / 255.0;
         const float strength = float(rtpad1 & 255u) / 255.0;
-        const float rim = 1.0 - abs(dot(nrm, normalize(i.vp.xyz)));
-        c = lerp(c, hit, strength * strength * 0.42) + hit * rim * strength * 0.48;
+        const float rim = 1.0 - abs(dot(nrm, view_dir));
+        // Keep the texture visible through the strike and let the edge linger.
+        c = lerp(c, hit, strength * strength * 0.32) + hit * saturate(rim) * strength * (0.62 - 0.14 * strength);
     }
     if (scene_surface && (atmosphere.x + atmosphere.z > 0.5))
         c = apply_realm_air(c, i.vp.xyz);
@@ -1807,6 +2008,17 @@ PsOut shade_pixel(VsOut i, out float3 base) {
         c = (blend_src == 1 ? c * a : c) + bias;
     }
     RELIGHT_FINAL(c, a, i, base, nrm);   // lighting mood: actor rim, unshadowed effect lights
+    [branch] if (scene_surface && rtclass==1u && dot(ng,world_y.xyz)>.55 && rt.z<.5) {
+        float contact=0;
+        [unroll] for(uint j=0;j<4;++j){
+            float4 h=sight[j];
+            float3 delta=(i.vp.xyz-h.xyz)+.5*h.w*world_y.xyz;
+            float y=dot(delta,world_y.xyz);
+            float r2=dot(delta,delta)+6.0*y*y;
+            contact=max(contact,saturate(1.0-r2/max(.001,.085*h.w*h.w))*step(.1,h.w));
+        }
+        c*=1.0-.19*contact*contact;
+    }
     o.col = float4(c, a);
     // motion vector: previous minus current position, in target pixels, x right, y down
     // a point behind the previous camera (prv.w <= 0) has no previous screen position: zero motion, never inf / NaN into the upscaler
@@ -1854,6 +2066,10 @@ PsOutRT PSRT(VsOut i) {
     uint cls = (flags & F_SCREEN) ? 0u : rtclass;
     o.gb = float4(oct_encode(n), cls * 4.0 + min(i.nv.w, 3.99), RELIGHT_AMBIENT(i));   // lighting mood: the ambient the picture was shaded with
     o.al = float4(saturate(base * g_stain_mul + g_stain_add), 1.0 - rc.fog_s);
+    // Rays hit the arcade limbs, which can be outside the fitted skin.
+    // Keep a small share of traced lighting on the portrait-lit surface
+    // without weakening the shadow its proxy casts on other surfaces.
+    if (fitted_hero_surface()) o.al.a *= .25;
     o.material = float4(saturate(rtmaterial.x / 255.0), saturate(rtmaterial.y),
                         saturate(rtmaterial.z), saturate(max(emission, g_summon_emit)));   // summoning glow is its own light
     if (visual.x > 0.5) o.material.g = saturate(roughness);

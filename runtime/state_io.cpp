@@ -78,7 +78,28 @@ void atomic_nvram_write(const fs::path &target,const std::vector<uint8_t> &bytes
         if(replace)fs::rename(temporary,target);
         else {
             // A fresh destination must never overwrite a file created concurrently.
-            if(::link(temporary.c_str(),target.c_str())!=0)throw std::runtime_error("atomic NVRAM creation failed");
+            if(::link(temporary.c_str(),target.c_str())!=0) {
+                if(errno==EEXIST)throw std::runtime_error("atomic NVRAM creation failed");
+                // FAT and exFAT have no hard links. Create the destination exclusively
+                // instead, so an existing file still cannot be overwritten.
+                output=::open(target.c_str(),O_WRONLY|O_CREAT|O_EXCL,0600);
+                if(output<0)throw std::runtime_error("atomic NVRAM creation failed");
+                bool complete=true;
+                for(size_t done=0;complete&&done<bytes.size();) {
+                    auto n=::write(output,bytes.data()+done,bytes.size()-done);
+                    if(n<0&&errno==EINTR)continue;
+                    if(n<=0)complete=false;
+                    else done+=(size_t)n;
+                }
+                if(complete&&::fsync(output)!=0)complete=false;
+                if(::close(output)!=0)complete=false;
+                output=-1;
+                if(!complete) {
+                    // This call created the file, so removing the partial copy loses nothing.
+                    std::error_code failed;fs::remove(target,failed);
+                    throw std::runtime_error("NVRAM creation failed");
+                }
+            }
             std::error_code ec;fs::remove(temporary,ec);
         }
 #endif

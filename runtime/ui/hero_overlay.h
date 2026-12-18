@@ -24,7 +24,7 @@ bool select_wanted();
 // widescreen), so the space beside it is free.
 // `slot_prompts`: per player slot, -1 or the glyph style (0 Xbox, 1 PlayStation, 2 Nintendo) of the controller whose
 // LB / RB moves that choosing player to another free slot (Platform, "Player slot"): "LB < n > RB" under the heading.
-void draw_select(float ui_scale, bool side_bands, const std::array<int, 4> &slot_prompts = {{-1, -1, -1, -1}});
+void draw_select(float ui_scale, bool side_bands, const std::array<int, 4> &slot_prompts = {{-1, -1, -1, -1}}, unsigned ai_mask = 0);
 // The title's hero cards (inside the title's ImGui frame, after FrontEnd::draw). `visibility` is
 // the title's idle fade (0..1).
 void draw_title(float ui_scale, float visibility);
@@ -41,6 +41,9 @@ void close_details();
 void service(Platform &platform);
 // Where thumbnails live: <save folder>/heroes (empty: none are stored).
 std::string heroes_folder();
+// UI thread stopped, before the static destructors run: waits for the picture jobs still running, so none of
+// them works against statics that are being destroyed.
+void shutdown();
 
 }
 }

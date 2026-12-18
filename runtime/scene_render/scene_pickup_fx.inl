@@ -102,12 +102,17 @@ void pfx_draw(const SceneFrame& f, const ViewState& v, float jx, float jy, const
     pfx.scanned = false;                 // hiding applies only to the frame that was scanned
     if (!pfx.on || !ready) return;
     pfx.list.clear();
-    for (const PickupFxItems::Item& it : pfx.items.items()) {
+    // Submit replacements first. Optional glints and model effects may
+    // only consume the slots left over after every hidden icon is covered.
+    for (bool extras : {false, true}) for (const PickupFxItems::Item& it : pfx.items.items()) {
         if (!it.seen || pfx.list.size() >= PickupFxGpu::kMaxInst) continue;
-        if (it.fx >= 0) pfx_push_model_fx(it, f, v);
-        if (it.sparkle >= 0) pfx_push_sparkle(it, f, v);
-        if (it.kind >= kPfxSparkle) continue;
+        if (extras) {
+            if (it.fx >= 0) pfx_push_model_fx(it, f, v);
+            if (it.sparkle >= 0) pfx_push_sparkle(it, f, v);
+        }
+        if (it.kind >= kPfxSparkle || pfx.list.size() >= PickupFxGpu::kMaxInst) continue;
         const PickupFxStyle& s = pickup_fx_style(it.kind);
+        if (s.keep != extras) continue;
         const float h = std::max(it.hi[1] - it.lo[1], 0.2f);
         const float size = std::max({h, it.hi[0] - it.lo[0], it.hi[2] - it.lo[2]});      // flat icon meshes: their width
         PickupFxGpuInst g;

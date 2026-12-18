@@ -20,7 +20,8 @@ inline constexpr std::uint64_t kInitialBufferTicks=kDefaultInputDelayTicks;
 // 0 = the local input enters the very tick it was sampled for (the host, whose input needs
 // no network trip); guests never go below one tick.
 inline constexpr std::uint64_t kMinInputDelayTicks=0;
-inline constexpr std::uint64_t kMaxInputDelayTicks=8;
+// 12 ticks (400 ms) of delay keeps a 350 ms round trip with jitter playable without the host filling inputs.
+inline constexpr std::uint64_t kMaxInputDelayTicks=12;
 
 enum class SessionRole {
     Host,

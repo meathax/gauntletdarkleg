@@ -134,7 +134,8 @@ struct Params {
     int pt_level = 0;
     bool pt_adaptive = false;
     // Bounce lighting controls (docs/raytracing.md): bounce_quality 0..3 scales the bounce ray budget and cache update
-    // rate (0 = no bounce rays, 3 = the tier's own budget); bounce_depth 1..4 is the path-tracing indirect bounce count;
+    // rate (0 = no bounce at all, 3 = the tier's own budget); 4 = conservative: the cheapest bounce, traced every second
+    // frame, one bounce deep, lifting the ambient only (fill_constants); bounce_depth 1..4 is the path-tracing indirect bounce count;
     // translucent_shadows 0..2 makes blended objects partial shadow occluders instead of letting all light through.
     int bounce_quality = 3;
     int bounce_depth = 2;
@@ -219,15 +220,15 @@ public:
             cs(batch, grid_, kCSLightGrid, sizeof kCSLightGrid);
             cs(batch, cache_update_, kCSCacheUpdate, sizeof kCSCacheUpdate);
             cs(batch, cache_clear_, kCSCacheClear, sizeof kCSCacheClear);
-            // world-space radiance cache and the view-space light grid: raw buffers, kept in UNORDERED_ACCESS
-            cache_buf_ = committed(buffer_desc(static_cast<uint64_t>(kCacheCells) * kCacheBytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS),
+            // world-space radiance cache (1 MB compact SoA key array + 16 MB payloads) and the view-space light grid: raw buffers, kept in UNORDERED_ACCESS
+            cache_buf_ = committed(buffer_desc(kCacheKeyBytes + static_cast<uint64_t>(kCacheCells) * kCacheBytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS),
                                    D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON, "rt radiance cache");   // buffers start in COMMON and promote to UAV on first use
             grid_buf_ = committed(buffer_desc(static_cast<uint64_t>(kGridWords) * 4, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS),
                                   D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON, "rt light grid");
             D3D12_UNORDERED_ACCESS_VIEW_DESC u{};
             u.Format = DXGI_FORMAT_R32_TYPELESS; u.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
             u.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
-            u.Buffer.NumElements = kCacheCells * kCacheBytes / 4;
+            u.Buffer.NumElements = static_cast<UINT>((kCacheKeyBytes + static_cast<uint64_t>(kCacheCells) * kCacheBytes) / 4);
             dev_->CreateUnorderedAccessView(cache_buf_.get(), nullptr, &u, cpu(first_ + kCacheSlot));
             u.Buffer.NumElements = kGridWords;
             dev_->CreateUnorderedAccessView(grid_buf_.get(), nullptr, &u, cpu(first_ + kGridSlot));
@@ -248,13 +249,19 @@ public:
             if (target_set(i) == 0) make_target(i);
             else null_target(i);
         }
-        // per frame-context upload buffers: constants, instance descriptions, records; TLAS and scratch
+        // per frame-context buffers: constants (UPLOAD), staging (UPLOAD) + GPU-local DEFAULT heap copies for instances, geo records, lights; TLAS and scratch
         for (Ctx& c : ctx_) {
             c.cb_p = map(c.cb, 4096);
-            c.inst_p = map(c.inst, sizeof(D3D12_RAYTRACING_INSTANCE_DESC) * kMaxInstances);
-            c.geo_p = map(c.geo, sizeof(GeoRecord) * kMaxGeos);
-            c.light_p = map(c.lights, sizeof(PtLight) * kMaxLights);       // always bound (root SRV t4), used by path tracing
+            c.inst_p = map(c.inst_up, sizeof(D3D12_RAYTRACING_INSTANCE_DESC) * kMaxInstances);
+            c.geo_p = map(c.geo_up, sizeof(GeoRecord) * kMaxGeos);
+            c.light_p = map(c.lights_up, sizeof(PtLight) * kMaxLights);       // always bound (root SRV t4), used by path tracing
             std::memset(c.light_p, 0, sizeof(PtLight) * kMaxLights);
+            c.inst = committed(buffer_desc(sizeof(D3D12_RAYTRACING_INSTANCE_DESC) * kMaxInstances), D3D12_HEAP_TYPE_DEFAULT,
+                               D3D12_RESOURCE_STATE_COMMON, "rt instances");
+            c.geo = committed(buffer_desc(sizeof(GeoRecord) * kMaxGeos), D3D12_HEAP_TYPE_DEFAULT,
+                              D3D12_RESOURCE_STATE_COMMON, "rt geo records");
+            c.lights = committed(buffer_desc(sizeof(PtLight) * kMaxLights), D3D12_HEAP_TYPE_DEFAULT,
+                                 D3D12_RESOURCE_STATE_COMMON, "rt lights");
             c.scratch = committed(buffer_desc(kScratch, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS), D3D12_HEAP_TYPE_DEFAULT,
                                   D3D12_RESOURCE_STATE_COMMON, "rt scratch");   // buffers start in COMMON and promote
         }
@@ -350,8 +357,11 @@ public:
         c_->dead.clear();
         for (const PoolRange& r : c_->dead_ranges) pool_free(r);
         c_->dead_ranges.clear();
-        c_->n_inst = 0; c_->n_geo = 0; c_->has_translucent = false; c_->scratch_used = 0; c_->pending_blas.clear();
+        c_->n_inst = 0; c_->n_geo = 0; c_->n_lights = 0; c_->has_translucent = false; c_->scratch_used = 0; c_->pending_blas.clear();
         c_->recorded = false;
+        // The context's last submission has finished: its DEFAULT-heap buffers decayed to COMMON when that ExecuteCommandLists
+        // completed (D3D12 state decay of buffers), whatever state the recording left them in.
+        c_->inst_state = c_->geo_state = c_->lights_state = D3D12_RESOURCE_STATE_COMMON;
         c_->marks.clear(); c_->nq = kCoarse;
     }
     // Is there a bottom-level structure for this mesh (or one queued this frame)? key: the mesh object.
@@ -467,10 +477,22 @@ public:
         check(list->QueryInterface(__uuidof(ID3D12GraphicsCommandList4), reinterpret_cast<void**>(cmd.put())), "ID3D12GraphicsCommandList4");
         c_->recorded = true;
         cmark(cmd.get(), 0);
+        // ---- stage active prefix of instance descriptors & geo records to DEFAULT heap (overlaps with BLAS builds)
+        {
+            D3D12_RESOURCE_BARRIER pre[2]{};
+            UINT npre = 0;
+            to_copy_dest(c_->n_inst > 0, c_->inst.get(), c_->inst_state, pre, npre);
+            to_copy_dest(c_->n_geo > 0, c_->geo.get(), c_->geo_state, pre, npre);
+            if (npre) cmd->ResourceBarrier(npre, pre);
+            if (c_->n_inst > 0)
+                cmd->CopyBufferRegion(c_->inst.get(), 0, c_->inst_up.get(), 0, sizeof(D3D12_RAYTRACING_INSTANCE_DESC) * c_->n_inst);
+            if (c_->n_geo > 0)
+                cmd->CopyBufferRegion(c_->geo.get(), 0, c_->geo_up.get(), 0, sizeof(GeoRecord) * c_->n_geo);
+        }
         // ---- bottom-level structures queued this frame, then the top level
         for (const void* key : c_->pending_blas) {
             auto it = blas_.find(key);
-            if (it == blas_.end()) continue;
+            if (it == blas_.end() || it->second.built) continue;    // (a key queued twice: forgotten and added again this frame)
             Blas& b = it->second;
             D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC d{};
             d.Inputs.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL;
@@ -483,7 +505,28 @@ public:
             b.built = true;
             b.geos.clear(); b.geos.shrink_to_fit();
         }
-        if (!c_->pending_blas.empty()) uav_barrier(cmd.get());      // the top level reads the new bottom levels
+        {
+            D3D12_RESOURCE_BARRIER post[3]{};
+            UINT npost = 0;
+            if (!c_->pending_blas.empty()) {
+                post[npost].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+                post[npost].UAV.pResource = nullptr;                // the top level reads the new bottom levels
+                ++npost;
+            }
+            if (c_->n_inst > 0 && c_->inst_state != D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE) {
+                post[npost].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                post[npost].Transition = {c_->inst.get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, c_->inst_state, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
+                c_->inst_state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+                ++npost;
+            }
+            if (c_->n_geo > 0 && c_->geo_state != kSrv) {
+                post[npost].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                post[npost].Transition = {c_->geo.get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, c_->geo_state, kSrv};
+                c_->geo_state = kSrv;
+                ++npost;
+            }
+            if (npost) cmd->ResourceBarrier(npost, post);
+        }
         pmark(cmd.get(), "blas");
         {
             D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC d{};
@@ -495,7 +538,7 @@ public:
             d.ScratchAccelerationStructureData = c_->scratch->GetGPUVirtualAddress() + (kScratch - tlas_scratch_size_);
             cmd->BuildRaytracingAccelerationStructure(&d, 0, nullptr);
         }
-        uav_barrier(cmd.get());
+        uav_barrier(cmd.get(), c_->tlas.get());
         cmark(cmd.get(), 1, "tlas");
 
         ensure_targets(p);
@@ -504,15 +547,24 @@ public:
         Cb cb{};
         const bool fresh = !(p.history_valid && history_ok_);
         adapt_ = p.pt_adaptive && p.pt_level > 0 && pt_enabled_;
-        pt_pixels_ = static_cast<float>(std::max(1u, p.window[2] - p.window[0])) * static_cast<float>(std::max(1u, p.window[3] - p.window[1]));
+        // extent of the window; 0 (not an unsigned wrap) when it is empty or inverted: gx/gy are then 0 and nothing is dispatched
+        const uint32_t win_w = p.window[2] > p.window[0] ? p.window[2] - p.window[0] : 0u, win_h = p.window[3] > p.window[1] ? p.window[3] - p.window[1] : 0u;
+        pt_pixels_ = static_cast<float>(std::max(1u, win_w)) * static_cast<float>(std::max(1u, win_h));
         pt_tier_ = p.pt_level;
         shadow_lights_ = std::clamp(p.shadow_lights, 1, kMaxShadowLights);
         fill_constants(cb, p, cur, prv);
         std::memcpy(c_->cb_p, &cb, sizeof cb);
+        if (c_->n_lights > 0) {
+            D3D12_RESOURCE_BARRIER b{};
+            UINT nb = 0;
+            to_copy_dest(true, c_->lights.get(), c_->lights_state, &b, nb);
+            if (nb) cmd->ResourceBarrier(1, &b);
+            cmd->CopyBufferRegion(c_->lights.get(), 0, c_->lights_up.get(), 0, sizeof(PtLight) * c_->n_lights);
+        }
         use_relight(p.relight.on || p.relight.specular > 0.0f);
         const bool refl_on = p.rt_reflections > 0;
         if (refl_on) use_refl(relight_);
-        const uint32_t gx = (p.window[2] - p.window[0] + 7) / 8, gy = (p.window[3] - p.window[1] + 7) / 8;
+        const uint32_t gx = (win_w + 7) / 8, gy = (win_h + 7) / 8;
         const uint32_t tx = p.external_denoiser ? (w_ + 7) / 8 : gx, ty = p.external_denoiser ? (h_ + 7) / 8 : gy;
 
         cmd->SetComputeRootSignature(rs_.get());
@@ -521,7 +573,6 @@ public:
         cmd->SetComputeRootShaderResourceView(3, c_->geo->GetGPUVirtualAddress());
         cmd->SetComputeRootShaderResourceView(4, vb_->GetGPUVirtualAddress());
         cmd->SetComputeRootShaderResourceView(5, ib_->GetGPUVirtualAddress());
-        cmd->SetComputeRootShaderResourceView(6, c_->lights->GetGPUVirtualAddress());
         const uint32_t zero4[12] = {};
         cmd->SetComputeRoot32BitConstants(1, 12, zero4, 0);
         const bool restir_on = restir_ && cb.pt0[0] > 0.5f;
@@ -541,29 +592,32 @@ public:
             if (tex_[kHistGi0]) { bb.to(this, prv == 0 ? kHistGi0 : kHistGi1, kSrv); bb.to(this, prv == 0 ? kHistGe0 : kHistGe1, kSrv); }
             if (tex_[kRawRefl]) { bb.to(this, kRawRefl, kUav); bb.to(this, prv == 0 ? kHistRefl0 : kHistRefl1, kSrv); }
             if (tex_[kRawShTint]) bb.to(this, kRawShTint, kUav);
+            if (c_->lights_state == D3D12_RESOURCE_STATE_COPY_DEST) bb.to_res(c_->lights.get(), c_->lights_state, kSrv);
             bb.flush(cmd.get());
         }
+        cmd->SetComputeRootShaderResourceView(6, c_->lights->GetGPUVirtualAddress());   // after its transition
         bool restir_lights_done = false;
         if (cb.pt0[0] > 0.5f) {
-            // path tracing preparation: (a cut or a change of the cache layout empties the cache), then the view-space light grid,
-            // the world-space radiance cache update, and ReSTIR light mapping all overlap before a single UAV barrier (disjoint UAVs)
+            // path tracing preparation: (a cut or a change of the cache layout empties the cache), then the view-space light grid
+            // (scoped UAV barrier on grid_buf_ so CSCacheUpdate can read the grid for in-frustum bounce hits), then cache update + ReSTIR lights.
             if (fresh || pt_clear_) {
                 cmd->SetPipelineState(cache_clear_.get());
                 cmd->Dispatch((cb.pu0[2] + 1 + 63) / 64, 1, 1);
-                uav_barrier(cmd.get());
+                uav_barrier(cmd.get(), cache_buf_.get());
                 pt_clear_ = false;
                 pmark(cmd.get(), "cache_clear");
             }
             cmd->SetPipelineState(grid_.get());
             cmd->Dispatch((kGridCells + 63) / 64, 1, 1);
-            if (prof_) { uav_barrier(cmd.get()); pmark(cmd.get(), "light_grid"); }
+            uav_barrier(cmd.get(), grid_buf_.get());
+            if (prof_) pmark(cmd.get(), "light_grid");
             cmd->SetPipelineState(relight_ ? cache_update_rl_.get() : cache_update_.get());
             cmd->Dispatch((cb.pu1[3] + 63) / 64, 1, 1);
             if (restir_on && rcfg.di && gx && gy) {
                 restir_->prepare_lights(cmd.get(), rcfg, cb.temporal[3] > 0.5f);
                 restir_lights_done = true;
             }
-            uav_barrier(cmd.get());
+            uav_barriers(cmd.get(), cache_buf_.get(), grid_buf_.get(), restir_lights_done ? restir_->aux_resource() : nullptr);
         }
         cmark(cmd.get(), 2, cb.pt0[0] > 0.5f ? "cache_update" : nullptr);
         // ReSTIR (path tracing): the trace pass leaves the dynamic light / the bounce to the reservoir passes (root constant flags);
@@ -579,17 +633,19 @@ public:
             cmd->SetPipelineState(lean_split ? (relight_ ? trace_split_rl_.get() : trace_split_.get())
                                              : (relight_ ? trace_rl_.get() : trace_.get()));      // with no instance every ray misses: unshadowed, unoccluded
             cmd->Dispatch(tx, ty, 1);
+            if (prof_) { uav_barrier(cmd.get()); pmark(cmd.get(), "trace_main"); }      // profile only: trace / bounce / glossy apart
             if (lean_split && !refl_on && cb.quality[2] >= 3.0f && cb.counts[1] > 0.5f) {
                 cmd->SetPipelineState(relight_ ? trace_refl_rl_.get() : trace_refl_.get());
                 cmd->Dispatch(gx, gy, 1);
             }
-            if (split_gi) {
+            if (split_gi && !gi_rest_) {     // conservative bounce rest frame: CSTrace skips its bounce too (tf[11] bit 2)
                 const uint32_t hw = (p.window[2] - (p.window[0] & ~1u) + 1u) / 2u;
                 const uint32_t hh = (p.window[3] - (p.window[1] & ~1u) + 1u) / 2u;
                 const bool gi_pt = cb.pt0[0] > 0.5f;
                 cmd->SetPipelineState(gi_pt ? (relight_ ? trace_gi_pt_rl_.get() : trace_gi_pt_.get())
                                             : (relight_ ? trace_gi_rl_.get() : trace_gi_.get()));
                 cmd->Dispatch((hw + 7u) / 8u, (hh + 7u) / 8u, 1);
+                if (prof_) { uav_barrier(cmd.get()); pmark(cmd.get(), "trace_gi"); }
             }
             if (refl_on) {
                 cmd->SetPipelineState(relight_ ? trace_glossy_rl_.get() : trace_glossy_.get());
@@ -599,16 +655,18 @@ public:
         // When ReSTIR DI is active and lights were prepared before CSTrace, CSTraceSplit, CSTraceRefl, CSTraceGiPt, and
         // CSRestirDi touch disjoint UAVs/pixels so they overlap with no barrier between them.
         const bool overlap_restir = restir_ && rcfg.di && restir_lights_done && gx && gy && !prof_;
-        if (!overlap_restir) {
+        // Ordinary RT writes only the raw textures and current depth/normal.
+        // The UAV -> SRV transitions below already order all those writes.
+        // Keep the global fence for cache, reservoir and guide UAVs, and for
+        // profiling where the timestamp must include completion of the trace.
+        const bool trace_textures_only = cb.pt0[0] <= 0.5f && cb.atmosphere[0] <= 0.0f && !p.external_denoiser;
+        if (!overlap_restir && (prof_ || !trace_textures_only)) {
             uav_barrier(cmd.get());
             pmark(cmd.get(), "trace");
         }
         const bool skip_restir_uav = !prof_ && !p.external_denoiser;
         if (restir_ && gx && gy) restir_->record(cmd.get(), rcfg, p.window, cb.temporal[3] > 0.5f, interleaved, restir_lights_done,
-                                                 static_cast<uint32_t>(shadow_lights_), skip_restir_uav);
-        if (overlap_restir && !rcfg.gi && !(rcfg.di_spatial > 0 && !rcfg.di_visibility)) {
-            // CSRestirDi already issued a trailing UAV barrier when !gi, which covers CSTrace + CSTraceGi + CSRestirDi
-        }
+                                                 static_cast<uint32_t>(shadow_lights_), skip_restir_uav, tex_[kRawDl].get());
         cmark(cmd.get(), 3);
         const int zn_cur = cur == 0 ? kZn0 : kZn1;
         const int hist_sa_cur = cur == 0 ? kHistSa0 : kHistSa1;
@@ -634,7 +692,7 @@ public:
             bb.flush(cmd.get());
         }
         if (gx && gy && !p.external_denoiser) {
-            const uint32_t ax = (p.window[2] - p.window[0] + 15) / 16, ay = (p.window[3] - p.window[1] + 15) / 16;   // 16 x 16 groups of the a-trous tiles
+            const uint32_t ax = (win_w + 15) / 16, ay = (win_h + 15) / 16;   // 16 x 16 groups of the a-trous tiles
             const int hist_refl_cur = cur == 0 ? kHistRefl0 : kHistRefl1;
             const uint32_t tm_rc[12] = {srv_slot(kRawSa), srv_slot(kRawGi), srv_slot(kRawDl), srv_slot(kRawGe), srv_slot(zn_cur),
                                         0, 0, 0, 0, 0, 0, 0};
@@ -651,11 +709,13 @@ public:
             }
             // a-trous: history -> A (1) -> B (2) -> A (4); emitted light always runs 2 passes: kEmitIn -> kFiltDlA -> kFiltDlB
             // Reflection a-trous (steps 1 and 2) touches disjoint resources and shares the same two barrier batches.
-            const bool two = p.level <= kLow;
+            // two passes end in the A targets as well (history -> B (1) -> A (2)); the bounce channel has its own count
+            const bool two = atrous_two(p);
+            const bool gi_two = two || gi_atrous_two_;
             const int sa_src[3] = {hist_sa_cur, two ? kFiltSaB : kFiltSaA, kFiltSaB};
             const int sa_dst[3] = {two ? kFiltSaB : kFiltSaA, two ? kFiltSaA : kFiltSaB, kFiltSaA};
-            const int gi_src[3] = {hist_gi_cur, two ? kFiltGiB : kFiltGiA, kFiltGiB};
-            const int gi_dst[3] = {two ? kFiltGiB : kFiltGiA, two ? kFiltGiA : kFiltGiB, kFiltGiA};
+            const int gi_src[3] = {hist_gi_cur, gi_two ? kFiltGiB : kFiltGiA, kFiltGiB};
+            const int gi_dst[3] = {gi_two ? kFiltGiB : kFiltGiA, gi_two ? kFiltGiA : kFiltGiB, kFiltGiA};
             const int dl_src[3] = {kEmitIn, kFiltDlA, kFiltDlB};
             const int dl_dst[3] = {kFiltDlA, kFiltDlB, kFiltDlA};
             const int rf_src[2] = {hist_refl_cur, kFiltReflA};
@@ -663,15 +723,18 @@ public:
             const uint32_t steps[3] = {1u, 2u, 4u};
             // bit 0: shadow / AO (direct RT on), bit 1: emitted light (steps 1 and 2 only: torch shadows stay crisp;
             // only when there is any: lights or RTGI), bit 2: bounce (RTGI on). Idle channels cost no taps.
-            const uint32_t direct_bit = p.level > 0 ? 1u : 0u, gi_bit = p.gi_level > 0 ? 4u : 0u;
+            // (bounce off: counts[3] = 0, no bounce channel to filter)
+            const uint32_t direct_bit = p.level > 0 ? 1u : 0u, gi_bit = (p.gi_level > 0 && cb.counts[3] > 0.5f) ? 4u : 0u;
             const uint32_t emit_bit = (p.light_count > 0 || p.gi_level > 0) ? 2u : 0u;
-            const int n_passes = two ? 2 : 3;
+            const int n_passes = (two && gi_two) ? 2 : 3;
             for (int k = 0; k < n_passes; ++k) {
-                const uint32_t flags = direct_bit | gi_bit | (k < 2 ? emit_bit : 0u);
+                const uint32_t kgi = (k < (gi_two ? 2 : 3)) ? gi_bit : 0u;
+                const uint32_t kdirect = (k < (two ? 2 : 3)) ? direct_bit : 0u;
+                const uint32_t flags = kdirect | kgi | (k < 2 ? emit_bit : 0u);
                 {
                     BarrierBatch bb;
-                    if (direct_bit) { bb.to(this, sa_src[k], kSrv); bb.to(this, sa_dst[k], kUav); }
-                    if (gi_bit && tex_[kFiltGiA]) { bb.to(this, gi_src[k], kSrv); bb.to(this, gi_dst[k], kUav); }
+                    if (kdirect) { bb.to(this, sa_src[k], kSrv); bb.to(this, sa_dst[k], kUav); }
+                    if (kgi && tex_[kFiltGiA]) { bb.to(this, gi_src[k], kSrv); bb.to(this, gi_dst[k], kUav); }
                     if (k < 2 && emit_bit) { bb.to(this, dl_src[k], kSrv); bb.to(this, dl_dst[k], kUav); }
                     if (k < 2 && refl_on) { bb.to(this, rf_src[k], kSrv); bb.to(this, rf_dst[k], kUav); }
                     bb.flush(cmd.get());
@@ -686,8 +749,8 @@ public:
                 if (k < 2 && refl_on) {
                     const uint32_t rr[12] = {steps[k], srv_slot(rf_src[k]), slot(rf_dst[k]), 0, 0, 0, 0, 0, srv_slot(zn_cur), 0, 0, 0};
                     cmd->SetComputeRoot32BitConstants(1, 12, rr, 0);
-                    cmd->SetPipelineState(atrous_refl_.get());
-                    cmd->Dispatch(gx, gy, 1);
+                    cmd->SetPipelineState(steps[k] == 1 ? atrous_refl1_.get() : atrous_refl_.get());
+                    cmd->Dispatch(ax, ay, 1);
                     if (k == 1) pmark(cmd.get(), "refl_atrous");
                 }
             }
@@ -701,7 +764,7 @@ public:
                 bb.flush(cmd.get());
             }
         }
-        cmark(cmd.get(), 4, (gx && gy && !p.external_denoiser) ? (p.level <= kLow ? nullptr : "atrous4") : nullptr);
+        cmark(cmd.get(), 4, (gx && gy && !p.external_denoiser) ? (atrous_two(p) ? nullptr : "atrous4") : nullptr);   // the third pass runs unless both channels take two
         // ---- composite into the bound colour target
         cmd->SetGraphicsRootSignature(rs_.get());
         cmd->SetGraphicsRootConstantBufferView(0, c_->cb->GetGPUVirtualAddress());
@@ -764,10 +827,34 @@ private:
             x.Transition.StateAfter = st;
             self->tex_state_[i] = st;
         }
+        void to_res(ID3D12Resource* r, D3D12_RESOURCE_STATES& cur_st, D3D12_RESOURCE_STATES st) {
+            if (!r || cur_st == st) return;
+            D3D12_RESOURCE_BARRIER& x = b[n++];
+            x.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            x.Transition.pResource = r;
+            x.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+            x.Transition.StateBefore = cur_st;
+            x.Transition.StateAfter = st;
+            cur_st = st;
+        }
         void flush(ID3D12GraphicsCommandList* cmd) { if (n) { cmd->ResourceBarrier(n, b); n = 0; } }
     };
+    // A staged DEFAULT-heap buffer about to receive this frame's copy: from COMMON (decayed, begin_frame) the copy promotes it
+    // to COPY_DEST implicitly, so a barrier is needed only from another tracked state. The explicit COPY_DEST -> read
+    // transition after the copy stays (a promoted write state is not promoted further).
+    static void to_copy_dest(bool used, ID3D12Resource* r, D3D12_RESOURCE_STATES& st, D3D12_RESOURCE_BARRIER* out, UINT& n) {
+        if (!used || st == D3D12_RESOURCE_STATE_COPY_DEST) return;
+        if (st != D3D12_RESOURCE_STATE_COMMON) {
+            out[n].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            out[n].Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
+            out[n].Transition = {r, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, st, D3D12_RESOURCE_STATE_COPY_DEST};
+            ++n;
+        }
+        st = D3D12_RESOURCE_STATE_COPY_DEST;
+    }
 public:
     static constexpr uint32_t kCacheCells = 1u << 18, kCacheBytes = 64;
+    static constexpr uint64_t kCacheKeyBytes = static_cast<uint64_t>(kCacheCells) * 4;
     static constexpr uint32_t kGridX = 24, kGridY = 14, kGridZ = 16, kGridCells = kGridX * kGridY * kGridZ, kGridStride = 17;
     static constexpr uint32_t kNewMax = 16384, kGridWords = kGridCells * kGridStride + 4 + 2 * kNewMax;     // cells, 2 counters, 2 lists of new cache cells
 private:
@@ -802,9 +889,12 @@ private:
     struct Blas { Ref<ID3D12Resource> res; PoolRange range; std::vector<D3D12_RAYTRACING_GEOMETRY_DESC> geos; uint64_t scratch_offset = 0; uint32_t batch_count = 0; bool built = false; uint64_t bytes = 0;
                   std::vector<uint8_t> cut; };     // per batch: built as a cut-out (non-opaque geometry, alpha-tested)
     struct Ctx {
-        Ref<ID3D12Resource> cb, inst, geo, scratch, tlas, qbuf, lights;
+        Ref<ID3D12Resource> cb, inst_up, geo_up, lights_up, inst, geo, lights, scratch, tlas, qbuf;
         uint8_t *cb_p = nullptr, *inst_p = nullptr, *geo_p = nullptr, *light_p = nullptr;
-        uint32_t n_inst = 0, n_geo = 0;
+        D3D12_RESOURCE_STATES inst_state = D3D12_RESOURCE_STATE_COMMON;
+        D3D12_RESOURCE_STATES geo_state = D3D12_RESOURCE_STATE_COMMON;
+        D3D12_RESOURCE_STATES lights_state = D3D12_RESOURCE_STATE_COMMON;
+        uint32_t n_inst = 0, n_geo = 0, n_lights = 0;
         bool has_translucent = false;
         uint64_t scratch_used = 0;
         std::vector<const void*> pending_blas;
@@ -844,10 +934,15 @@ private:
         }
     }
     // Compact target formats where alpha / extra channels fit in 32 bits: halves VRAM & cache bandwidth across temporal/atrous/composite
-    static DXGI_FORMAT target_format(int i) {
+    // The filtered reflection is shown as it is (a mirror image on water, ice, metal), not multiplied by an albedo like the
+    // other signals: R11G11B10 (6/6/5 mantissa bits) bands and shifts the hue of dark blues and greens, so the High / Ultra
+    // tiers, high reflections and path tracing keep RGBA16F there (refl_full_, ensure_targets); lower tiers keep the compact
+    // format (about 0.05 ms at 4K). The shaders write alpha 1 and mark validity in rgb > 0, which both formats hold.
+    DXGI_FORMAT target_format(int i) const {
         if (i == kRrSpecular || i == kRawShTint) return DXGI_FORMAT_R8G8B8A8_UNORM;
         if (i == kRawSa) return DXGI_FORMAT_R16G16_FLOAT;
         if (i == kHistSa0 || i == kHistSa1 || i == kFiltSaA || i == kFiltSaB || i == kZn0 || i == kZn1) return DXGI_FORMAT_R32_UINT;
+        if (i == kFiltReflA || i == kFiltReflB) return refl_full_ ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_R11G11B10_FLOAT;
         if (i == kRawGe || i == kHistGe0 || i == kHistGe1 || i == kFiltDlB || i == kFiltGiA || i == kFiltGiB) return DXGI_FORMAT_R11G11B10_FLOAT;
         return DXGI_FORMAT_R16G16B16A16_FLOAT;
     }
@@ -879,6 +974,14 @@ private:
     void ensure_targets(const Params& p) {
         const bool need[6] = {true, (pt_enabled_ && p.pt_level > 0) || p.gi_level > 0, p.external_denoiser, p.atmosphere > 0.0f,
                               p.rt_reflections > 0, c_->has_translucent && p.translucent_shadows > 0 && p.rgb_translucent_shadows};
+        // reflection filter precision follows the tier (target_format): a change remakes both targets; the old ones may still be
+        // read by the frame in flight on the other context, so they are released with this context's next reuse
+        const bool refl_full = p.level >= kHigh || p.rt_reflections >= 2 || (pt_enabled_ && p.pt_level > 0);
+        if (refl_full != refl_full_) {
+            refl_full_ = refl_full;
+            for (int i : {kFiltReflA, kFiltReflB})
+                if (tex_[i]) { c_->dead.push_back(std::move(tex_[i])); tex_[i] = {}; null_target(i); }
+        }
         bool made = false;
         for (int i = 0; i < kTexCount; ++i)
             if (!tex_[i] && need[target_set(i)]) { history_ok_ = false; made = true; make_target(i); }   // reset first: a throw part way keeps the rest from reading unmade history
@@ -973,6 +1076,7 @@ private:
         if (!atrous_refl_) {
             cs(b, trace_glossy_, kCSTraceGlossy, sizeof kCSTraceGlossy);
             cs(b, temporal_refl_, kCSTemporalRefl, sizeof kCSTemporalRefl);
+            cs(b, atrous_refl1_, kCSAtrousRefl1, sizeof kCSAtrousRefl1);
             cs(b, atrous_refl_, kCSAtrousRefl, sizeof kCSAtrousRefl);
             b.on_fail([this] { atrous_refl_ = {}; });
         }
@@ -1018,9 +1122,17 @@ private:
     D3D12_CPU_DESCRIPTOR_HANDLE cpu(uint32_t i) const { auto h = heap_->GetCPUDescriptorHandleForHeapStart(); h.ptr += static_cast<SIZE_T>(i) * inc_; return h; }
     uint32_t slot(int t) const { return first_ + static_cast<uint32_t>(t); }
     uint32_t srv_slot(int t) const { return first_ + kSrvBase + static_cast<uint32_t>(t); }
-    static void uav_barrier(ID3D12GraphicsCommandList* cmd) {
-        D3D12_RESOURCE_BARRIER b{}; b.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV; b.UAV.pResource = nullptr;
+    static void uav_barrier(ID3D12GraphicsCommandList* cmd, ID3D12Resource* r = nullptr) {
+        D3D12_RESOURCE_BARRIER b{}; b.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV; b.UAV.pResource = r;
         cmd->ResourceBarrier(1, &b);
+    }
+    static void uav_barriers(ID3D12GraphicsCommandList* cmd, ID3D12Resource* r0, ID3D12Resource* r1 = nullptr, ID3D12Resource* r2 = nullptr) {
+        D3D12_RESOURCE_BARRIER b[3]{};
+        UINT n = 0;
+        if (r0) { b[n].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV; b[n].UAV.pResource = r0; ++n; }
+        if (r1) { b[n].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV; b[n].UAV.pResource = r1; ++n; }
+        if (r2) { b[n].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV; b[n].UAV.pResource = r2; ++n; }
+        if (n) cmd->ResourceBarrier(n, b);
     }
     void read_timings(Ctx& c, ID3D12CommandQueue* queue) {
         if (!c.recorded || !queue) return;
@@ -1126,11 +1238,32 @@ private:
         if (e_rad > 0) c.radius = static_cast<float>(e_rad);
         if (e_dt >= 0) c.di_temporal = e_dt != 0;
         if (e_gt >= 0) c.gi_temporal = e_gt != 0;
+        // Checkerboard DI above 1.1 x 1440p (2026-12-17): one pixel of each horizontal pair traces its lights per frame, the other
+        // is reconstructed from its 4 traced neighbours (rt_restir.hlsl CSRestirDiFill). Keeps the 1440p ray density per screen area
+        // (4K: 1.125 x), like the occlusion / bounce density rule of fill_constants. GDL_SCENE_RESTIR_DI_CHECKER=0/1 forces it.
+        static const int e_chk = restir_env_int("GDL_SCENE_RESTIR_DI_CHECKER");
+        c.di_checker = e_chk >= 0 ? e_chk != 0 : pt_pixels_ > 2560.0f * 1440.0f * 1.1f;
         return c;
     }
     static float pt_gain() {          // GDL_SCENE_PT_GAIN overrides the art gain of the path-traced light (tuning)
         static const float g = [] { const char* v = std::getenv("GDL_SCENE_PT_GAIN"); const float x = v ? static_cast<float>(std::atof(v)) : 0.0f; return x > 0.0f ? x : kPtLightGain; }();
         return g;
+    }
+    // Shadow rays of the brightest (exact) lights, direct tiers: Ultra (the top direct tier, the settings' Maximum column)
+    // traces one deterministic ray per light, as before 8027baa21; Low to High let lights closer than 0.35 of their range
+    // share one stochastic ray and skip dim ones (the ReSTIR fast-DI estimator, rt_shaders.hlsl trace_dynamic_lighting).
+    // High stays clustered for its cost: exact rays at High took the trace pass of hell-f1 from 2.30 to 3.43 ms (player
+    // settings, 2227x1253, RTX 4090 shared, 2026-12-17). Path tracing keeps the clustered estimator measured on 2026-12-08.
+    // GDL_SCENE_RT_EXACT_LIGHTS=1 / 0 forces it on / off on every tier (A/B hook).
+    // A-trous passes of the shadow / AO (and, unless conservative, the bounce) channels: two (steps 1, 2) up to Medium,
+    // three (1, 2, 4) on High / Ultra. GDL_SCENE_RT_ATROUS_TWO=0 / 1 forces three / two passes (A/B hook).
+    static bool atrous_two(const Params& p) {
+        static const int forced = [] { const char* e = std::getenv("GDL_SCENE_RT_ATROUS_TWO"); return e && *e ? (*e == '0' ? 0 : 1) : -1; }();
+        return forced >= 0 ? forced == 1 : p.level <= kMedium;
+    }
+    static bool exact_lights(int lvl, int pt) {
+        static const int forced = [] { const char* e = std::getenv("GDL_SCENE_RT_EXACT_LIGHTS"); return e && *e ? (*e == '0' ? 0 : 1) : -1; }();
+        return forced >= 0 ? forced == 1 : (pt == 0 && lvl >= kUltra);
     }
     static void norm3(float v[3]) { const float l = std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]); if (l > 1e-9f) { v[0] /= l; v[1] /= l; v[2] /= l; } }
     void fill_constants(Cb& cb, const Params& p, int cur, int prv) {
@@ -1187,9 +1320,17 @@ private:
         // Occlusion (2026-12-08): 0.6 of that density, 4K Ultra 1 ray/px (was 2), 3440x1440 Ultra 2. Measured on the MAX
         // benchmark scene and two other realms at 4K: trace pass -0.7..-0.85 ms, picture 53..65 dB against the 2-ray one
         // (two runs of the same build differ by 58..70 dB). GDL_SCENE_PT_GI_DENSITY=0 keeps the full counts.
+        // Below 4K the rule used to stop at 1.1 x 1440p: a 4K frame upscaled from 2227x1253 (DLSS balanced) traced 4 rays/px,
+        // more occlusion rays per frame than native 4K (1). Below 1440p, Low..High now take the same density rule, by at most
+        // one ray (no step down to 2 just under 1440p): High traces 3 rays at 2227x1253 (from 2.53 MP), 4 at 1080p; 1440p and
+        // the sizes up to 1.1 x 1440p keep their count. Ultra keeps the full count up to 1.1 x 1440p (the denser occlusion is
+        // what sets it apart from High there). Player settings, 2227x1253, 2026-12-17: picture 57.8..69 dB against 4 rays.
         static const bool density = [] { const char* e = std::getenv("GDL_SCENE_PT_GI_DENSITY"); return !(e && *e == '0'); }();
-        if (density && pt_pixels_ > 2560.0f * 1440.0f * 1.1f && cb.counts[0] > 1.0f)
-            cb.counts[0] = std::max(1.0f, std::floor(cb.counts[0] * 0.6f * 2560.0f * 1440.0f / pt_pixels_ + 0.5f));
+        const float ao_density = std::floor(cb.counts[0] * 0.6f * 2560.0f * 1440.0f / pt_pixels_ + 0.5f);
+        if (density && cb.counts[0] > 1.0f && pt_pixels_ > 2560.0f * 1440.0f * 1.1f)
+            cb.counts[0] = std::clamp(ao_density, 1.0f, cb.counts[0]);
+        else if (density && cb.counts[0] > 1.0f && lvl < kUltra && pt_pixels_ < 2560.0f * 1440.0f)
+            cb.counts[0] = std::clamp(ao_density, cb.counts[0] - 1.0f, cb.counts[0]);
         if (pt > 0) {
             // path tracing: more bounce rays than the RTGI tiers (2 / 5 / 8 per traced pixel, interleaved; full rate for DLSS-RR 1 / 2 / 3)
             static const float pt_gi[4] = {0, 2, 5, 8}, pt_gi_full[4] = {0, 1, 2, 3};
@@ -1298,10 +1439,26 @@ private:
         cb.pt3[2] = pt_env("GDL_SCENE_PT_CROWD", kLightCrowd);                                                      // all tiers
         // Bounce lighting quality: scale the bounce ray budget of RTGI and path tracing (low = 1 ray, medium = 2,
         // off = none: direct light and shadows only). Depth and translucent shadows travel in pt4.
-        const int bq = std::clamp(p.bounce_quality, 0, 3);
-        if (bq == 0) cb.counts[1] = 0.0f;
-        else if (bq == 1) cb.counts[1] = std::min(cb.counts[1], 1.0f);
+        const int bq = std::clamp(p.bounce_quality, 0, 4);
+        if (bq == 0) {
+            cb.counts[1] = 0.0f;
+            // no bounce term at all on the ray-traced GI tiers: a bounce channel without samples read as "no bounced light"
+            // and pulled the ambient down to the lower bound (gi_ref[1]): off looked darker than RTGI off
+            if (pt == 0) cb.counts[3] = 0.0f;
+        }
+        else if (bq == 1 || bq == 4) cb.counts[1] = std::min(cb.counts[1], 1.0f);
         else if (bq == 2) cb.counts[1] = std::min(cb.counts[1], 2.0f);
+        // Conservative (4), RTGI with the own denoiser: the cheapest bounce that still looks settled. One ray like low, traced
+        // on every second frame only (half the traced pixels and rays of low; the 2x2 phase advances per traced frame, so
+        // every pixel still gets its own sample), one bounce deep (no second-bounce rays on GI high) and denoised by two
+        // a-trous passes (execute). On rest frames CSTemporal keeps the reprojected history (a frame right after a cut always
+        // traces). The composite keeps the bounce's shading and colour but darkens the ambient by 10 % at most
+        // (rt_gi_soft_floor): the other tiers under the enhanced moods took whole rooms 7 to 14 levels below bounce off
+        // (castle-a2, forest-d2, 2026-12-17). Path tracing keeps its cache settings (fill_path_tracing) and the same floor.
+        const bool gi_half_rate = bq == 4 && pt == 0 && interleave && cb.counts[1] > 0.0f && cb.counts[3] > 0.5f;
+        gi_rest_ = gi_half_rate && (frame_ & 1u) != 0u && cb.temporal[3] > 0.5f;
+        gi_atrous_two_ = gi_half_rate;
+        if (gi_half_rate) cb.quality[1] = 1.0f;
         cb.pt4[0] = static_cast<float>(bq);
         cb.pt4[1] = static_cast<float>(std::clamp(p.bounce_depth, 1, 4));
         cb.pt4[2] = c_->has_translucent ? static_cast<float>(std::clamp(p.translucent_shadows, 0, 2)) : 0.0f;
@@ -1322,7 +1479,9 @@ private:
         cb.u8[3] = srv_slot(p.external_denoiser ? kRawRefl : kFiltReflB);
         cb.u9[0] = rgb_trans ? slot(kRawShTint) : 0u;
         cb.u9[1] = ext_flags;
-        cb.u9[2] = rgb_trans ? srv_slot(kRawShTint) : 0u; cb.u9[3] = 0u;
+        cb.u9[2] = rgb_trans ? srv_slot(kRawShTint) : 0u;
+        // tier flags (rt_shaders.hlsl rt_exact_lights / phase_offset / rt_gi_rest / rt_gi_soft_floor)
+        cb.u9[3] = (exact_lights(lvl, pt) ? 1u : 0u) | (gi_half_rate ? 2u : 0u) | (gi_rest_ ? 4u : 0u) | (bq == 4 ? 8u : 0u);
         std::memcpy(cb.viewp_prev, p.viewp_prev, 16);
         std::memcpy(cb.c2p, p.cur_to_prev, 48);
         if (unleashed) {
@@ -1347,14 +1506,15 @@ private:
         static const float cand[4] = {0, 8, 12, 16}, rays[4] = {0, 2, 4, 8};
         static const uint32_t updates[4] = {0, 8192, 24576, 65536}, masks[4] = {0, (1u << 16) - 1, (1u << 17) - 1, (1u << 18) - 1};
         const float budget = pt_budget_;
-        const int bq = std::clamp(p.bounce_quality, 0, 3);
-        const float bq_ray = bq == 0 ? 0.0f : bq == 1 ? 0.25f : bq == 2 ? 0.5f : 1.0f;   // bounce quality: cache rays
-        const float bq_upd = bq == 0 ? 0.35f : bq == 1 ? 0.5f : bq == 2 ? 0.75f : 1.0f;  // and cache update rate
+        const int bq = std::clamp(p.bounce_quality, 0, 4);   // 4 = conservative
+        const float bq_ray = bq == 0 ? 0.0f : bq == 1 || bq == 4 ? 0.25f : bq == 2 ? 0.5f : 1.0f;   // bounce quality: cache rays
+        const float bq_upd = bq == 0 ? 0.35f : bq == 4 ? 0.4f : bq == 1 ? 0.5f : bq == 2 ? 0.75f : 1.0f;  // and cache update rate
         cb.pt0[0] = static_cast<float>(pt); cb.pt0[1] = budget; cb.pt0[2] = pt_cell_; cb.pt0[3] = static_cast<float>(frame_ & 0xFFFFFF);
         cb.pt1[0] = std::max(4.0f, std::round(cand[pt] * budget)); cb.pt1[1] = std::max(1.0f, std::round(rays[pt] * bq_ray));
         cb.pt1[2] = pt_env("GDL_SCENE_PT_GIDAMP", 0.35f);          // game-lit radiance bounce through the cache: small, the light maps already hold the baked bounce
         cb.pt3[1] = 0.62f;                                          // bounce damping of the transported light (albedo per bounce < 1)
         const uint32_t n = std::min<uint32_t>(p.light_count, kMaxLights);
+        c_->n_lights = n;
         cb.pt1[3] = static_cast<float>(n);
         const float zn = std::max(scale * 0.5f, 1.0f), zf = scale * 150.0f;
         cb.pt2[0] = zn; cb.pt2[1] = static_cast<float>(kGridZ) / std::log2(zf / zn);
@@ -1393,7 +1553,7 @@ private:
     Ref<ID3D12PipelineState> trace_, trace_split_, trace_refl_, trace_gi_, trace_gi_pt_, temporal_, atrous_, atrous1_, atrous2_, composite_, composite_fast_, grid_, cache_update_, cache_clear_, composite_char_, composite_char_fast_;
     bool character_composite_ = false;     // character shading is on: composite with PSCompositeChar (the plain PSComposite otherwise)
     Ref<ID3D12PipelineState> trace_rl_, trace_split_rl_, trace_refl_rl_, trace_gi_rl_, trace_gi_pt_rl_, cache_update_rl_, composite_rl_, composite_rl_fast_, composite_char_rl_, composite_char_rl_fast_;   // lighting mood / specular variants (use_relight)
-    Ref<ID3D12PipelineState> trace_glossy_, trace_glossy_rl_, temporal_refl_, atrous_refl_;                    // full-scene glossy reflections (use_refl)
+    Ref<ID3D12PipelineState> trace_glossy_, trace_glossy_rl_, temporal_refl_, atrous_refl1_, atrous_refl_;     // full-scene glossy reflections (use_refl)
     bool relight_ = false;
     Ref<ID3D12Resource> cache_buf_, grid_buf_;
     std::unique_ptr<RtRestir> restir_;      // ReSTIR DI / GI (path tracing only)
@@ -1403,6 +1563,9 @@ private:
     int shadow_lights_ = kDefaultShadowLights;   // Params::shadow_lights of this frame (clamped)
     Ref<ID3D12Resource> tex_[kTexCount];
     D3D12_RESOURCE_STATES tex_state_[kTexCount] = {};
+    bool refl_full_ = false;     // reflection filter targets in RGBA16F (target_format); set per tier by ensure_targets
+    bool gi_rest_ = false;       // conservative bounce: this frame traces no diffuse bounce (fill_constants)
+    bool gi_atrous_two_ = false; // conservative bounce: the bounce channel gets two a-trous passes
     Ref<ID3D12QueryHeap> qheap_;
     Ctx ctx_[kFrameContexts];
     Ctx* c_ = nullptr;

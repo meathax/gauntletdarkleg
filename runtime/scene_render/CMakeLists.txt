@@ -51,6 +51,11 @@ add_executable(gdl_title_camera_tests title_camera_tests.cpp)
 target_include_directories(gdl_title_camera_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/..)
 target_link_libraries(gdl_title_camera_tests PRIVATE gdl_scene -static)
 
+# Reflection-only capture, interpolation and mirrored camera visibility.
+add_executable(gdl_water_mirror_tests water_mirror_tests.cpp)
+target_include_directories(gdl_water_mirror_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../scene)
+target_link_libraries(gdl_water_mirror_tests PRIVATE gdl_scene -static)
+
 # Player camera (player_camera.h): smoothing, right-stick zoom / pan, cull need. Exit code 0 = pass; --trace prints the feel curves.
 add_executable(gdl_player_camera_tests player_camera_tests.cpp)
 target_include_directories(gdl_player_camera_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/..)
@@ -63,6 +68,10 @@ if(TARGET gdl_texture_webp)
     target_link_libraries(gdl_scene_play PRIVATE gdl_texture_webp)
 endif()
 
+# Realm selection, storm envelopes and conservative cover rasterization.
+add_executable(gdl_weather_tests weather_tests.cpp)
+target_link_libraries(gdl_weather_tests PRIVATE -static)
+
 # Host check of the sky option's height fog contract (never touches the playfield, never exceeds the realm cap).
 add_executable(gdl_sky_fog_tests sky_fog_tests.cpp)
 target_include_directories(gdl_sky_fog_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/..)
@@ -73,3 +82,9 @@ target_link_libraries(gdl_sky_fog_tests PRIVATE d3d12 dxgi dxguid d3dcompiler_47
 add_executable(gdl_rt_world_tests rt_world_policy_tests.cpp)
 target_include_directories(gdl_rt_world_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/..)
 target_link_libraries(gdl_rt_world_tests PRIVATE gdl_scene -static)
+
+# Texture preparation helpers and the derived-texture disk cache (scene_textures_prep.h, scene_textures_cache.h). Exit code 0 = pass.
+add_executable(gdl_scene_textures_tests scene_textures_tests.cpp)
+target_include_directories(gdl_scene_textures_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/..)
+target_compile_features(gdl_scene_textures_tests PRIVATE cxx_std_20)
+target_link_libraries(gdl_scene_textures_tests PRIVATE -static)

@@ -66,7 +66,6 @@
         "aspect_ratio": "auto",
         "vsync": "1",
         "render_cap": "0",
-        "game_rate": "uncapped",
         "renderer": "gpu_fast",
         "internal_scale": "0",
         "aa_mode": "off",
@@ -165,18 +164,6 @@
       "defaults": { "widescreen": "1", "aspect_ratio": "auto" }
     },
     {
-      "id": "game-rate",
-      "label": "Frame rate mode",
-      "group": "Display",
-      "help": "Arcade keeps the original 30 FPS timing; 60 FPS and Uncapped smooth gameplay and camera motion.",
-      "choices": [
-        { "label": "Uncapped", "set": { "game_rate": "uncapped" } },
-        { "label": "60 FPS", "set": { "game_rate": "60" } },
-        { "label": "Arcade 30 FPS", "set": { "game_rate": "arcade" } }
-      ],
-      "defaults": { "game_rate": "uncapped" }
-    },
-    {
       "id": "vsync",
       "label": "V-Sync",
       "group": "Display",
@@ -189,11 +176,12 @@
     },
     {
       "id": "frame-cap",
-      "label": "Render cap",
+      "label": "Frame rate",
       "group": "Display",
-      "help": "Limits presentation only; the arcade game's simulation speed does not change.",
+      "help": "Original shows the arcade's own 30 FPS. Higher rates add smooth in-between frames without changing game speed.",
       "choices": [
         { "label": "Uncapped", "set": { "render_cap": "0" } },
+        { "label": "Original (30 FPS)", "set": { "render_cap": "30" } },
         { "label": "60 FPS", "set": { "render_cap": "60" } },
         { "label": "120 FPS", "set": { "render_cap": "120" } },
         { "label": "144 FPS", "set": { "render_cap": "144" } }

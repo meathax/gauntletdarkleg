@@ -467,7 +467,6 @@
     }
     void living_fog_run(gdl::rt::VolumeParams& q, const GuestRam& ram, const SceneFrame& f, const SceneFrame* prev, const ViewState& v,
                         const gdl::rt::VolumeScene* scene, ID3D12Resource* picture, uint32_t samples) {
-        (void)v;
         static const int debug_env = std::getenv("GDL_SCENE_FOG_DEBUG") ? std::atoi(std::getenv("GDL_SCENE_FOG_DEBUG")) : 0;
         gdl::rt::FogParams fp;
         fp.level = living_fog_level();
@@ -601,7 +600,25 @@
         }
         fog_lights.update(q, t, fp.dt, !sim_hist || !prev, fp);
         fog_cut = !sim_hist || !prev;                            // smoke pass
-        const float ref = std::clamp(q.ref_depth > 0.0f ? q.ref_depth : q.scene_scale * 20.0f, 30.0f, 800.0f);
+        // Distant scenery can dominate the median (forest D2 and the sky decks), moving the map centre,
+        // the mist fade and even the lighting grid far behind the fight. Bound it by the party in this view.
+        float ref = q.ref_depth > 0.0f ? q.ref_depth : q.scene_scale * 20.0f;
+        if (!fp.look.sky_lake && f.heroes_valid && f.state.game_state == 0x400fu) {
+            float depth = 0.0f, weight = 0.0f;
+            for (const auto& hero : f.heroes) {
+                if (!hero.present || hero.state != 1) continue;
+                float p[3];
+                mat_xform(v.view_matrix, hero.feet, p);
+                if (!(p[2] > 1.0f && p[2] < 4000.0f) || !std::isfinite(p[0] + p[1])) continue;
+                const float w = std::clamp(2.0f - std::hypot(p[0], p[1]) / p[2] * 2.0f, 0.0f, 1.0f);
+                depth += w * p[2]; weight += w;
+            }
+            if (weight > 0.0f) {
+                const float play = depth / weight;
+                ref += (std::clamp(ref, play * 0.90f, play * 1.35f) - ref) * std::min(weight, 1.0f);
+            }
+        }
+        ref = std::clamp(ref, 30.0f, 800.0f);
         {   // art pass 3: the focus depth the daylight looks grade against (clear floor before it, haze beyond), smoothed over about
             // 1.2 s so median-object-depth jitter never shifts froxel slices, air density, far fade or map cell scale as the camera moves
             const float k = (sim_hist && fog_focus > 0.0f) ? 1.0f - std::exp(-fp.dt / 1.2f) : 1.0f;

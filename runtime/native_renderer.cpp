@@ -22,8 +22,9 @@ struct OwnedBackend {
 
 std::mutex owner_mutex;
 std::shared_ptr<OwnedBackend> owner;
-std::mutex data_pack_mutex;
-gdl::mods::DataPack data_pack;
+// An upload may call back into the data-pack API. Pin its immutable snapshot
+// until the backend has consumed the pixels, without holding a lock across it.
+std::shared_ptr<const gdl::mods::DataPack> data_pack;
 thread_local std::string error;
 thread_local uint64_t frame_sequence = kNoFrame;
 
@@ -113,8 +114,8 @@ int gdl_native_renderer_upload_texture(uint32_t id, uint32_t width, uint32_t hei
         return gdl::render::fail("native renderer texture upload is empty");
     const auto backend = gdl::render::require_backend();
     if (!backend) return 0;
-    std::lock_guard lock(gdl::render::data_pack_mutex);
-    if (const auto* replacement = gdl::render::data_pack.texture(id)) {
+    const auto pack = std::atomic_load(&gdl::render::data_pack);
+    if (const auto* replacement = pack ? pack->texture(id) : nullptr) {
         return backend->backend->upload_texture(
             id, replacement->width, replacement->height, replacement->format,
             replacement->mip_count, replacement->pixels.data(), replacement->pixels.size());
@@ -129,21 +130,20 @@ int gdl_native_renderer_load_data_pack(const char* manifest_or_directory) {
     gdl::mods::DataPack candidate;
     if (!candidate.load(std::filesystem::u8path(manifest_or_directory), problem))
         return gdl::render::fail(problem.c_str());
-    std::lock_guard lock(gdl::render::data_pack_mutex);
-    gdl::render::data_pack = std::move(candidate);
+    std::atomic_store(&gdl::render::data_pack,
+                      std::make_shared<const gdl::mods::DataPack>(std::move(candidate)));
     return 1;
 }
 
 void gdl_native_renderer_clear_data_pack(void) {
-    std::lock_guard lock(gdl::render::data_pack_mutex);
-    gdl::render::data_pack.clear();
+    std::atomic_store(&gdl::render::data_pack, std::shared_ptr<const gdl::mods::DataPack>{});
 }
 
 int gdl_data_pack_read(const char* key, void* destination, size_t destination_bytes,
                        size_t* required_bytes) {
     if (!key || !required_bytes) return gdl::render::fail("data pack read arguments are incomplete");
-    std::lock_guard lock(gdl::render::data_pack_mutex);
-    const auto* replacement = gdl::render::data_pack.data(key);
+    const auto pack = std::atomic_load(&gdl::render::data_pack);
+    const auto* replacement = pack ? pack->data(key) : nullptr;
     if (!replacement) return gdl::render::fail("data pack key was not found");
     *required_bytes = replacement->bytes.size();
     if (!destination || destination_bytes < replacement->bytes.size()) return 1;

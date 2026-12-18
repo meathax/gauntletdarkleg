@@ -23,6 +23,8 @@ std::vector<std::string> split(const std::string& line, char sep) {
     }
     return out;
 }
+// A crop as previews::crop() takes it: fractions of the picture (written so that NaN fails; the cut converts them to pixels).
+bool crop_ok(double x, double y, double w) { return w > 0 && w <= 1 && x >= -1 && x <= 1 && y >= -1 && y <= 1; }
 void progress(const Tasks& t, const std::string& line) {
     if (t.progress_file.empty()) return;
     std::ofstream out(std::filesystem::u8path(t.progress_file), std::ios::binary | std::ios::app);
@@ -82,7 +84,7 @@ bool parse_tasks(const std::string& text, Tasks& out, std::string* error) {
                 for (const auto& flag : split(f[3], ',')) {
                     if (flag == "rt") shot.ray_tracing = true;
                     else if (flag.rfind("crop=", 0) == 0) {
-                        if (std::sscanf(flag.c_str() + 5, "%lf:%lf:%lf", &shot.crop_x, &shot.crop_y, &shot.crop_w) != 3 || shot.crop_w <= 0 || shot.crop_w > 1)
+                        if (std::sscanf(flag.c_str() + 5, "%lf:%lf:%lf", &shot.crop_x, &shot.crop_y, &shot.crop_w) != 3 || !crop_ok(shot.crop_x, shot.crop_y, shot.crop_w))
                             return fail("bad crop " + flag);
                     } else return fail("unknown flag " + flag);
                 }
@@ -95,7 +97,7 @@ bool parse_tasks(const std::string& text, Tasks& out, std::string* error) {
         else if (key == "timeout") out.timeout_seconds = std::strtod(f[1].c_str(), nullptr);
         else if (key == "cancel") out.cancel_file = f[1];
         else if (key == "progress") out.progress_file = f[1];
-        else if (key == "crop") { if (std::sscanf(f[1].c_str(), "%lf %lf %lf", &out.crop_x, &out.crop_y, &out.crop_w) != 3) return fail("crop needs X Y WIDTH"); }
+        else if (key == "crop") { if (std::sscanf(f[1].c_str(), "%lf %lf %lf", &out.crop_x, &out.crop_y, &out.crop_w) != 3) return fail("crop needs X Y WIDTH"); if (!crop_ok(out.crop_x, out.crop_y, out.crop_w)) return fail("bad crop " + f[1]); }
         else return fail("unknown key " + key);
     }
     if (!header) return fail("empty file");

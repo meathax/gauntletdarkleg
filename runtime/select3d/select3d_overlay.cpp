@@ -159,8 +159,11 @@ ImTextureRef band_texture(double now) {
             b.w = w; b.h = h;
         }
         std::memcpy(b.tex->GetPixels(), b.pixels.data(), size_t(w) * h * 4);
-        if (b.tex->Status == ImTextureStatus_OK) {
+        // A second update before the backend took the first must stay an update: asking to create a texture the
+        // backend already has takes a new presenter slot and never frees the old one (as ui/hero_overlay.cpp upload()).
+        if (b.tex->Status == ImTextureStatus_OK || b.tex->Status == ImTextureStatus_WantUpdates) {
             ImTextureRect r{0, 0, uint16_t(w), uint16_t(h)};
+            b.tex->Updates.resize(0);
             b.tex->Updates.push_back(r); b.tex->UpdateRect = r;
             b.tex->SetStatus(ImTextureStatus_WantUpdates);
         } else if (b.tex->Status != ImTextureStatus_WantCreate) b.tex->SetStatus(ImTextureStatus_WantCreate);

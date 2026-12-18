@@ -144,7 +144,7 @@ public:
         const auto expected=identity;ar(identity);
         if(identity!=expected)throw std::runtime_error("checkpoint sound ROM mismatch");
         ar(transfer_,program_,iram_,sram_,dram_,sdrc_,control_,rom_page_,dram_page_,sdrc_seed_,sram_enabled_,latch_,input_,output_,pre_output_,output_control_,progflags_,input_empty_,output_full_,reset_asserted_,polling_value_,polling_count_,cycles_,output_control_cycles_,sequence_,pcm_frames_,bus_phase_,cycle_debt_,timer_enabled_,timer_ignore_,timer_start_cycles_,timer_start_count_,timer_scale_,timer_period_,timers_fired_,audio_ireg_,audio_size_,audio_increment_,sample_period_,audio_floor_,audio_whole_,audio_remainder_,audio_denominator_,audio_fraction_,timers_,timer_check_deadline_,sync_);
-        if(dram_.size()!=dram_words||audio_ireg_>=8||!audio_denominator_||!timer_scale_)throw std::runtime_error("invalid DCS checkpoint");
+        if(dram_.size()!=dram_words||audio_ireg_>=8||!audio_denominator_||!timer_scale_||bus_phase_>=25)throw std::runtime_error("invalid DCS checkpoint");
         Adsp2104::Snapshot cpu{};if(!ar.reading())cpu_.save(cpu);ar(cpu);
         if(ar.reading()){after_restore();cpu_.restore(cpu);remap();invalidate_quiet_prefixes();spec_undo_.clear();ahead_=0;spec_holdoff_=0;error_.clear();}
     }
@@ -152,9 +152,21 @@ private:
     enum class Mapping:uint8_t {Unmapped,Sram,Rom,Dram};
     struct Map {Mapping kind=Mapping::Unmapped;uint16_t offset=0;};
     enum TimerId:unsigned {Sport0,Internal,Audio,Ack1,Ack2,AckStage2,HleWatchdog,Irq1Clear,TimerCount};
-    struct Timer {uint64_t due=UINT64_MAX,sequence=0;uint32_t parameter=0;};
+    // Checkpoints write these field by field with zero bytes where the structs have padding (the same bytes as the
+    // old raw copies, never stale memory; state_archive.h CheckpointRawBytes).
+    struct Timer {
+        uint64_t due=UINT64_MAX,sequence=0;uint32_t parameter=0;
+        template<class Archive> void state(Archive& ar){uint32_t tail=0;ar(due,sequence,parameter,tail);}
+    };
     enum class Deferred:uint8_t {Output,OutputControl,Acknowledge,CoreReset};
-    struct Sync {Deferred kind;uint16_t data;};
+    struct Sync {
+        Deferred kind;uint16_t data;
+        template<class Archive> void state(Archive& ar) {
+            uint8_t k=uint8_t(kind),pad=0;ar(k,pad,data);
+            if(k>uint8_t(Deferred::CoreReset))throw std::runtime_error("invalid DCS checkpoint");
+            kind=Deferred(k);
+        }
+    };
     struct Transfer {
         unsigned dcs_state=0,state=0,type=0,fifo_entries=0;
         uint32_t start=0,stop=0,writes_left=0;

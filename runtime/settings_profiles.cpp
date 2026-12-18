@@ -1,11 +1,9 @@
-#include "move_file_retry.h"
 #include "settings_profiles.h"
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
-#include <sstream>
 #include <stdexcept>
 #include <system_error>
 
@@ -16,37 +14,25 @@ constexpr const char *kPrefix="gdl_profile.";
 constexpr const char *kSuffix=".ini";
 constexpr const char *kHeader="# GDL settings profile: ";
 std::string lower(std::string s){for(auto &c:s)c=char(std::tolower(static_cast<unsigned char>(c)));return s;}
-std::string read_all(const fs::path &p){
+// Menu actions resolve a profile by the slug of its displayed name. Reject
+// renamed copies that would otherwise load or manage a different file.
+std::string profile_name(const fs::path &p){
     std::ifstream in(p,std::ios::binary);
     if(!in)throw std::runtime_error("cannot read "+p.u8string());
-    std::ostringstream text;text<<in.rdbuf();
-    return text.str();
-}
-// The display name from the file's first line, or empty when it is not a profile file.
-std::string header_name(const std::string &text){
-    std::string first=text.substr(0,text.find('\n'));
+    std::string first;
+    std::getline(in,first);
     if(!first.empty()&&first.back()=='\r')first.pop_back();
     const std::string head=kHeader;
-    if(first.compare(0,head.size(),head)!=0)return {};
-    return first.substr(head.size());
-}
-void write_atomic(const fs::path &target,const std::string &contents){
-    const fs::path tmp=target.parent_path()/(target.filename().u8string()+".tmp");
-    {
-        std::ofstream out(tmp,std::ios::binary|std::ios::trunc);
-        out<<contents;out.flush();
-        if(!out){std::error_code ec;fs::remove(tmp,ec);throw std::runtime_error("cannot write "+tmp.u8string());}
-    }
-    std::error_code ec;
-    // Replace in place and never delete the old profile first: a failed second rename would lose it.
+    if(first.compare(0,head.size(),head)!=0||first.size()==head.size())
+        throw std::runtime_error("not a settings profile (no profile name line)");
+    const auto name=ProfileStore::clean_name(first.substr(head.size()));
+    const auto expected=std::string(kPrefix)+ProfileStore::slug(name)+kSuffix;
+    auto file=p.filename().u8string();
 #ifdef _WIN32
-    // A virus scanner or indexer may hold either file for a moment: retry those errors (move_file_retry.h).
-    if(!move_file_retrying(tmp.c_str(),target.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH))
-        ec=std::error_code(int(GetLastError()),std::system_category());
-#else
-    fs::rename(tmp,target,ec);
+    file=lower(file);
 #endif
-    if(ec){std::error_code ignored;fs::remove(tmp,ignored);throw std::runtime_error("cannot replace "+target.u8string()+": "+ec.message());}
+    if(file!=expected)throw std::runtime_error("profile name does not match the filename");
+    return name;
 }
 }
 
@@ -104,13 +90,8 @@ std::vector<SettingsProfile> ProfileStore::list()const{
         SettingsProfile p;p.path=it->path().u8string();
         p.name=file.substr(prefix.size(),file.size()-prefix.size()-suffix.size());
         try{
-            const std::string text=read_all(it->path());
-            const std::string named=header_name(text);
-            if(named.empty())p.error="not a settings profile (no profile name line)";
-            else{
-                p.name=named;
-                PcSettings::load(p.path).validate();
-            }
+            p.name=profile_name(it->path());
+            PcSettings::load(p.path);
         }catch(const std::exception &e){p.error=e.what();}
         out.push_back(std::move(p));
     }
@@ -126,25 +107,18 @@ void ProfileStore::save(const std::string &name,const PcSettings &settings,bool 
     const fs::path target=fs::u8path(path_of(clean));
     std::error_code ec;
     if(!overwrite&&fs::exists(target,ec))throw std::runtime_error("a profile named \""+clean+"\" exists already");
-    const PcSettings stored=stored_part(settings);
-    stored.validate();
-    // The body is exactly what PcSettings::save writes (validated, every key), the name line goes first.
-    const fs::path body=target.parent_path()/(target.filename().u8string()+".body");
-    stored.save(body.u8string());
-    std::string text;
-    try{text=read_all(body);}catch(...){fs::remove(body,ec);throw;}
-    fs::remove(body,ec);
-    write_atomic(target,std::string(kHeader)+clean+"\n"+text);
+    // Stage the complete file privately and flush once. Fixed .body and
+    // .tmp siblings can belong to another running session or the player.
+    stored_part(settings).save_with_header(target.u8string(),nullptr,std::string(kHeader)+clean+"\n");
 }
 PcSettings ProfileStore::load(const std::string &name)const{
     const fs::path target=fs::u8path(path_of(name));
     std::error_code ec;
     if(!fs::exists(target,ec))throw std::runtime_error("no profile named \""+clean_name(name)+"\"");
-    if(header_name(read_all(target)).empty())throw std::runtime_error(target.u8string()+" is not a settings profile");
-    PcSettings s=PcSettings::load(target.u8string());
-    s.validate();
-    s.unknown_keys.clear();
-    return s;
+    profile_name(target);
+    // Selecting an older or imported profile is an explicit choice too.
+    // A missing quality_source must not trigger detection on the next boot.
+    return stored_part(PcSettings::load(target.u8string()));
 }
 void ProfileStore::rename(const std::string &from,const std::string &to)const{
     const std::string clean_from=clean_name(from),clean_to=clean_name(to);

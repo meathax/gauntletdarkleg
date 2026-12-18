@@ -95,7 +95,9 @@ public:
 
 class HeroStore {
 public:
-    HeroStore();
+    // Separate preview stores can share a renderer if their model slots
+    // do not overlap. The normal select screen starts at zero.
+    explicit HeroStore(int first_model = 0);
     // The private guest RAM (8 MiB, guest 0x80000000 at offset 0) the renderer reads.
     const uint8_t* ram() const { return ram_.data(); }
     scene::GuestRam guest() const { return scene::GuestRam(ram_.data()); }

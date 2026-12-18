@@ -49,13 +49,15 @@ const sl::ViewportHandle kViewport{0};
 sl::FrameToken* g_token = nullptr;
 uint32_t g_tokenFrame = 0xFFFFFFFFu;
 uint32_t g_constantsFrame = 0xFFFFFFFFu;
-bool g_rrLoaded = false;          // Streamline was started with DLSS Ray Reconstruction (sl.dlss_d)
+// The flags below are atomic too: the deferred starter thread writes them and the presenter thread reads some
+// (g_slStarted, g_rrLoaded) without first seeing g_initialised.
+std::atomic<bool> g_rrLoaded{false};   // Streamline was started with DLSS Ray Reconstruction (sl.dlss_d)
 // g_initialised: Streamline usable (device set). Atomic: with manual hooking a worker thread sets it while the
 // presenter thread already polls it; everything else below is written before it becomes true.
 std::atomic<bool> g_initialised{false};
-bool g_frameGenLoaded = false, g_reflexOn = false, g_deviceSet = false, g_frameGenOn = false;
-bool g_reflexLoaded = false;      // sl.reflex and sl.pcl loaded (with DLSS-G, or alone for a manual-hooking start)
-bool g_slStarted = false, g_manual = false;   // slInit done; manual hooking (device-first start)
+std::atomic<bool> g_frameGenLoaded{false}, g_reflexOn{false}, g_deviceSet{false}, g_frameGenOn{false};
+std::atomic<bool> g_reflexLoaded{false};   // sl.reflex and sl.pcl loaded (with DLSS-G, or alone for a manual-hooking start)
+std::atomic<bool> g_slStarted{false}, g_manual{false};   // slInit done; manual hooking (device-first start)
 std::atomic<uint32_t> g_generation{0};
 std::atomic<bool> g_startPending{false};
 uint32_t g_maxGenerated = 0;

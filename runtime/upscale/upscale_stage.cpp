@@ -278,16 +278,19 @@ struct PresenterStage::Impl {
     // Motion blur (motion_blur.h). blurSourceTime / blurChangeDisplay: the source clock position last seen and the
     // display time it last changed, to leave a held picture (pause) sharp.
     std::unique_ptr<MotionBlur> blur;
+    // Built by set_config (the settings thread) when a configuration asks for motion blur, handed to the presenter thread
+    // under the mutex at its next evaluate: blurBuilt keeps set_config from building it twice.
+    std::unique_ptr<MotionBlur> blurPending;
+    std::atomic<bool> blurBuilt{false};
     BlurDump dump;
     double blurSourceTime = -1.0, blurChangeDisplay = 0.0;
-    bool blurPrev = false;              // the previous evaluate was a temporal frame (the vectors have a predecessor)
     // HUD-free picture and UI layer of the frame being recorded (set_frame_ui), for the device provider
     gdl::gpu::FrameUiInputs lastUi;
     bool haveUi = false;
 
     ~Impl() {
         waitIdle();
-        up.reset(); copy.reset(); blur.reset();
+        up.reset(); copy.reset(); blur.reset(); blurPending.reset();
         if (output) output->Release();
         if (fence) fence->Release();
         if (fenceEvent) CloseHandle(fenceEvent);
@@ -407,6 +410,9 @@ struct PresenterStage::Impl {
 
 PresenterStage::PresenterStage(ID3D12Device* device, ID3D12CommandQueue* queue, const LUID& luid, uint32_t vendorId) : impl_(std::make_unique<Impl>()) {
     impl_->device = device; impl_->queue = queue; impl_->luid = luid; impl_->vendorId = vendorId;
+    // Motion blur's root signature and three compute pipelines are built by set_config when a configuration first asks for
+    // it, not here: the stage is made on the main thread at boot whenever any upscaler or frame generation is wanted, and
+    // motion blur is off by default (2026-12-17, c_shaders-5: three shader reads or compiles and PSOs at every boot).
 }
 PresenterStage::~PresenterStage() {
     if (impl_ && impl_->st.rayReconstruction)
@@ -414,7 +420,15 @@ PresenterStage::~PresenterStage() {
 }
 
 void PresenterStage::set_config(const StageConfig& config) {
+    // Built on the calling (settings) thread before the presenter needs it, so that switching motion blur on does not
+    // compile on the presenter thread mid-game (evaluate keeps a lazy build as the fallback).
+    std::unique_ptr<MotionBlur> blur;
+    if (config.motionBlur != MotionBlurLevel::Off && impl_->device && !impl_->blurBuilt.exchange(true)) {
+        gdl::pso::BuildScope build_scope;
+        blur = std::make_unique<MotionBlur>(impl_->device);
+    }
     std::lock_guard lock(impl_->mutex);
+    if (blur) impl_->blurPending = std::move(blur);
     impl_->pending = config;
     impl_->configDirty = true;
 }
@@ -428,11 +442,17 @@ RenderRequest PresenterStage::render_request(uint32_t regionW, uint32_t regionH)
     if (!regionW || !regionH) return r;
     m.ensure(regionW, regionH, 0, 0);
     if (m.upIsCopy || !m.up) {
-        // DLAA asked for while Streamline is still starting (deferred start): the copy stands in for about three
-        // seconds. The request is already DLAA's (the region, jittered): a change of jitter makes the scene source
-        // build its renderer again, 0.8 s with the picture held, when DLSS arrived (2026-12-02). The other DLSS
-        // qualities get their render size from the SDK and still change once.
-        if (m.current.technique == Technique::Dlss && m.current.quality == Quality::NativeAA && streamline::startPending()) {
+        // DLSS asked for while Streamline is still starting (deferred start): the copy stands in for about three
+        // seconds. The request is already the one DLSS will make (its render size for this region and quality, jittered):
+        // a change of size or jitter makes the scene source build its renderer again, synchronously on the presenter
+        // thread, 0.8 s with the picture held, when DLSS arrived (2026-12-02, DLAA). Until 2026-12-17 only DLAA was sized
+        // ahead; Balanced at 3840x2160 built 683x384 (internal scale 1) and then 2227x1253 (s_boot-4).
+        // recommendedRenderSize matches the SDK's answer at the common output sizes; should the SDK differ by a pixel,
+        // render_request returns its size once DLSS is up and the renderer is built once more, as before.
+        if (m.current.technique == Technique::Dlss && streamline::startPending()) {
+            uint32_t rw = regionW, rh = regionH;
+            recommendedRenderSize(Technique::Dlss, m.current.quality, regionW, regionH, rw, rh);
+            r.width = rw; r.height = rh;
             r.jitter = true;
             r.jitter_phases = static_cast<uint32_t>(jitterPhaseCount(r.width, regionW));
             r.mip_bias = recommendedMipBias(r.width, regionW);
@@ -465,7 +485,6 @@ GpuImage PresenterStage::evaluate(const FrameTime& time, ID3D12GraphicsCommandLi
     // Source A (no depth / motion): shown as it is, and the next temporal frame starts a new history.
     if (!in.color || !in.depth || !in.motion) {
         m.history = false;
-        m.blurPrev = false;
         std::lock_guard lock(m.mutex);
         ++m.st.passThrough;
         return in;
@@ -474,11 +493,6 @@ GpuImage PresenterStage::evaluate(const FrameTime& time, ID3D12GraphicsCommandLi
     m.regionFor(in, outW, outH);
     m.ensureOutput(outW, outH);
     if (!m.output) { std::lock_guard lock(m.mutex); ++m.st.failures; return in; }
-
-    // History: dropped on cuts, gaps (frames without temporal inputs in between, source clock jumps),
-    // size and technique changes.
-    bool reset = m.needReset || in.reset_history || !m.history || time.frame_index != m.lastFrameIndex + 1 ||
-                 in.source_time + 1e-6 < m.lastSourceTime || in.source_time - m.lastSourceTime > kMaxSourceStep;
 
     const bool temporal = in.temporal_inputs_valid;
     Upscaler* u = nullptr;
@@ -504,6 +518,12 @@ GpuImage PresenterStage::evaluate(const FrameTime& time, ID3D12GraphicsCommandLi
         u = m.copy.get();
     }
     if (!u) { std::lock_guard lock(m.mutex); ++m.st.failures; return in; }
+
+    // ensure() may just have rebuilt the SDK. The copy path also supplies
+    // temporal inputs to the frame generator, even at native resolution.
+    bool reset = m.needReset || in.reset_history || !m.history || time.frame_index != m.lastFrameIndex + 1 ||
+                 in.width != m.lastInputs.width || in.height != m.lastInputs.height ||
+                 in.source_time + 1e-6 < m.lastSourceTime || in.source_time - m.lastSourceTime > kMaxSourceStep;
 
     FrameData f;
     f.frameIndex = static_cast<uint32_t>(time.frame_index);
@@ -566,7 +586,7 @@ GpuImage PresenterStage::evaluate(const FrameTime& time, ID3D12GraphicsCommandLi
         else if (m.copy->outputWidth() != outW || m.copy->outputHeight() != outH) { m.waitIdle(); m.copy->resize(in.width, in.height, outW, outH); }
         ok = m.copy && m.copy->evaluate(cmd, r, f);
         usedCopy = true;
-        reset = true;
+        f.reset = reset = true;
         std::lock_guard lock(m.mutex);
         ++m.st.failures;
     }
@@ -583,16 +603,13 @@ GpuImage PresenterStage::evaluate(const FrameTime& time, ID3D12GraphicsCommandLi
         // 120 ms: above the 50 ms period of the slowest logic rate (20.1 Hz) without interpolation, so that one capture
         // shown for several refreshes is never taken for a pause
         held = time.display_time - m.blurChangeDisplay > 0.12;
-        // The blur has no history of its own, but its vectors describe the step from the previous displayed picture:
-        // not when that was another kind of frame, was not this logic frame's neighbour, or the clock jumped (the same
-        // events that drop an upscaler's history; the copy upscaler, which has none, reports reset on every frame).
-        blurReset = in.reset_history || !m.blurPrev || time.frame_index != m.lastFrameIndex + 1 ||
-                    in.source_time + 1e-6 < m.lastSourceTime || in.source_time - m.lastSourceTime > kMaxSourceStep;
+        blurReset = reset;
         if (held || blurReset) blurWanted = false;
     }
     D3D12_RESOURCE_STATES outputCurState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
     if (blurWanted) {
-        if (!m.blur) m.blur = std::make_unique<MotionBlur>(m.device);
+        if (!m.blur) { std::lock_guard lock(m.mutex); m.blur = std::move(m.blurPending); }
+        if (!m.blur) { m.blurBuilt.store(true); m.blur = std::make_unique<MotionBlur>(m.device); }
         if (m.blur->ready()) {
             barrier(cmd, m.output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, kRead);
             outputCurState = kRead;
@@ -637,10 +654,11 @@ GpuImage PresenterStage::evaluate(const FrameTime& time, ID3D12GraphicsCommandLi
         if (nb) cmd->ResourceBarrier(nb, b);
     }
 
-    m.blurPrev = ok && temporal;
-    const bool temporalRan = ok && temporal && !usedCopy;
-    m.history = temporalRan;
-    m.needReset = !temporalRan;
+    // A permanent copy still provides depth and motion. Resetting every
+    // copy frame would prevent FSR FG from interpolating any of them.
+    // A one-frame substitute for a vendor dispatch must restart that SDK.
+    m.history = ok && temporal;
+    m.needReset = !m.history || (usedCopy && !m.upIsCopy);
     m.lastFrameIndex = time.frame_index;
     m.lastSourceTime = in.source_time;
     m.lastDisplayTime = time.display_time;
@@ -653,7 +671,7 @@ GpuImage PresenterStage::evaluate(const FrameTime& time, ID3D12GraphicsCommandLi
         m.st.quality = m.current.quality;
         m.st.renderW = in.width; m.st.renderH = in.height; m.st.outW = outW; m.st.outH = outH;
         m.st.description = usedCopy && m.copy ? m.copy->description() : (m.up ? m.up->description() : std::string());
-        if (temporal) {
+        if (m.history) {
             m.haveLast = true;
             m.lastFrame = f;
             m.lastInputs = in;

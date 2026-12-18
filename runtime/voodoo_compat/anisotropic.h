@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Optional host texture filtering. Native mode never calls this computation.
+// Host texture filtering. Only enhanced modes evaluate the footprint.
 #pragma once
 #include <algorithm>
 #include <cmath>
@@ -8,6 +8,24 @@
 #endif
 
 namespace gdl::graphics {
+#if defined(__SSE2__)
+// Keep the four filtered channels in registers across the sampler call.
+// Match the x86 rgbutil rounding: discard one bit after the horizontal
+// interpolation, then divide the vertical weighted sum by 32768.
+inline __m128i bilinear_channels(unsigned tl, unsigned tr, unsigned bl, unsigned br,
+                                 unsigned u, unsigned v) noexcept {
+    const auto weights = [](unsigned f) { return _mm_set1_epi32(int((f << 16) | (256u - f))); };
+    const auto wx = weights(u);
+    const auto row = [wx](unsigned a, unsigned b) {
+        const auto pairs = _mm_unpacklo_epi8(_mm_cvtsi32_si128(int(a)), _mm_cvtsi32_si128(int(b)));
+        return _mm_madd_epi16(_mm_unpacklo_epi8(pairs, _mm_setzero_si128()), wx);
+    };
+    const auto top = _mm_srli_epi32(row(tl, tr), 1);
+    const auto bottom = _mm_slli_epi32(row(bl, br), 15);
+    const auto both = _mm_or_si128(top, _mm_and_si128(bottom, _mm_set1_epi32(-65536)));
+    return _mm_srli_epi32(_mm_madd_epi16(both, weights(v)), 15);
+}
+#endif
 struct AnisotropicFootprint {
     double axis_s = 0, axis_t = 0;
     double major = 0, minor = 1;

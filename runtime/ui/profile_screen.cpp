@@ -337,7 +337,7 @@ bool ProfileScreen::process_event(const SDL_Event &event) {
         const float x = event.motion.x, y = event.motion.y;
         if (modal) { for (size_t i = 0; i < button_rects_.size(); ++i) if (inside(button_rects_[i], x, y)) confirm_ = int(i); }
         else if (mode_ == Mode::Keyboard) { for (size_t i = 0; i < key_rects_.size(); ++i) if (inside(key_rects_[i], x, y)) key_ = int(i); }
-        else for (size_t i = 0; i < row_rects_.size(); ++i) if (inside(row_rects_[i], x, y)) row_ = int(i);
+        else for (size_t i = 0; i < row_rects_.size() && i < rows_.size(); ++i) if (inside(row_rects_[i], x, y)) row_ = int(i);   // last frame's boxes: a hero may have been deleted since
         return true;
     }
     case SDL_EVENT_MOUSE_BUTTON_DOWN: {
@@ -347,7 +347,7 @@ bool ProfileScreen::process_event(const SDL_Event &event) {
         const float x = event.button.x, y = event.button.y;
         if (modal) { for (size_t i = 0; i < button_rects_.size(); ++i) if (inside(button_rects_[i], x, y)) { confirm_ = int(i); yes_no(i == 0); break; } }
         else if (mode_ == Mode::Keyboard) { for (size_t i = 0; i < key_rects_.size(); ++i) if (inside(key_rects_[i], x, y)) { press_key(int(i)); break; } }
-        else for (size_t i = 0; i < row_rects_.size(); ++i) if (inside(row_rects_[i], x, y)) { row_ = int(i); choose_row(); break; }
+        else for (size_t i = 0; i < row_rects_.size() && i < rows_.size(); ++i) if (inside(row_rects_[i], x, y)) { row_ = int(i); choose_row(); break; }
         return true;
     }
     case SDL_EVENT_MOUSE_WHEEL: if (mode_ == Mode::List && !modal) move_row(event.wheel.y > 0 ? -1 : 1); return true;

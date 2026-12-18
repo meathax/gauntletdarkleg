@@ -54,9 +54,9 @@ bool is_input(const SDL_Event &event){
 }
 // Transition lengths in seconds (short on purpose: nothing waits on them).
 constexpr double kEnter=0.22,kLeave=0.16,kStartBlack=0.26,kLift=0.45,kExitBlack=0.28,kStaleReady=4.0;
-// Launch: black until the presenter shows the scene source (the wide picture) steadily, at most kBootWait after the
-// arcade is ready (no scene source: the 4:3 scanout), then a slow fade in.
-constexpr double kBootSettle=0.35,kBootWait=3.0,kBootLift=1.0;
+// Count only real scene presents. The renderer also produces black holds
+// between installation and the first prepared capture.
+constexpr double kBootSettle=0.35,kBootLift=1.0,kCaptureWait=10.0;
 // Start Game lift: at most this long in black waiting for the new screen's picture.
 constexpr double kAwaitPicture=2.5;
 // Quick Join's sparkle when it lights up: this long, and never again within the cooldown.
@@ -165,15 +165,27 @@ void FrontEnd::set_game_ready(bool ready){
     // Black until the arcade shows its attract (start-up, Exit to Menu), then lift it.
     if(hold_black_&&ready_&&(seen_not_ready_||now-hold_since_>kStaleReady*slowmo())){
         if(boot_gate_){
-            // The arcade scanout (4:3) is on screen first; the scene source's wide picture takes over a moment later.
             namespace pic=gpu::picture;
-            const uint64_t b=pic::shown_b.load(std::memory_order_acquire);
-            if(boot_ready_at_<=0){boot_ready_at_=now;boot_b_=b;}
-            if(b!=boot_b_&&boot_b_seen_<=0)boot_b_seen_=now;
-            const bool wide=boot_b_seen_>0&&now-boot_b_seen_>=kBootSettle&&b>=boot_b_+3;
-            if(!wide&&now-boot_ready_at_<kBootWait)return;
+            const auto scene=pic::scene_startup.load();
+            if(boot_ready_at_<=0){boot_ready_at_=now;boot_b_=pic::shown_b.load(std::memory_order_acquire);}
+            if(scene==pic::SceneStartup::Preparing){
+                boot_installed_at_=boot_b_seen_=0;
+                return;
+            }
+            if(scene==pic::SceneStartup::Installed){
+                if(boot_installed_at_<=0)boot_installed_at_=now;
+                const uint64_t b=pic::shown_b.load(std::memory_order_acquire);
+                if(b!=boot_b_&&boot_b_seen_<=0)boot_b_seen_=now;
+                if(boot_b_seen_<=0||now-boot_b_seen_<kBootSettle||b<boot_b_+3){
+                    // No captures after installation: keep Options accessible
+                    // over the presenter's hold. Never time out a shader build.
+                    if(now-boot_installed_at_<kCaptureWait)return;
+                    std::fprintf(stderr,"Front end: no steady scene picture after %.0f s, releasing menu\n",kCaptureWait);
+                }
+            }
             boot_gate_=false;
-            std::printf("Front end: launch picture ready after %.0f ms (%s); fading in\n",(now-boot_ready_at_)*1000.0,wide?"wide scene":"no scene source");std::fflush(stdout);
+            std::printf("Front end: launch picture ready after %.0f ms (%s); fading in\n",(now-boot_ready_at_)*1000.0,
+                        scene==pic::SceneStartup::Installed?"scene renderer":scene==pic::SceneStartup::Failed?"renderer failed":"arcade");std::fflush(stdout);
         }
         const double lift=(boot_lift_pending_?kBootLift:kLift)*slowmo();boot_lift_pending_=false;
         hold_black_=false;
@@ -186,10 +198,11 @@ void FrontEnd::touch(){last_input_=now_seconds();boot_asleep_=false;}
 void FrontEnd::show_title(){
     const double now=now_seconds();
     const bool from_black=exiting_||curtain_.value(now)>0.5f||!ready_;
-    screen_=FrontEndScreen::Title;confirm_=false;cursor_=0;highlight_=0;player_=0;in_play_=false;
+    screen_=FrontEndScreen::Title;split_picker_=false;confirm_=false;cursor_=0;highlight_=0;player_=0;in_play_=false;
     status_.clear();pending_=FrontEndAction::None;
     visible_=1;last_input_=last_draw_=now;
     rects_.clear();confirm_rects_.clear(); // hit boxes of another screen's items
+    stick_held_.clear();update_rect_={};update_hot_=false;
     join_.reset();menu_pad_=0;starting_=false;leaving_=FrontEndScreen::None;await_picture_=false;
     enter_at_=now;
     if(from_black){
@@ -205,6 +218,7 @@ void FrontEnd::show_pause(int player,bool in_play){
     status_.clear();pending_=FrontEndAction::None;
     visible_=1;last_input_=last_draw_=now;
     rects_.clear();confirm_rects_.clear();
+    stick_held_.clear();update_rect_={};update_hot_=false;
     leaving_=FrontEndScreen::None;exiting_=false;starting_=false;enter_at_=now;
     curtain_.set(0.0f);hold_black_=false;await_picture_=false;
 }
@@ -221,7 +235,7 @@ void FrontEnd::hide(){
     }else leaving_=FrontEndScreen::None;
     hold_black_=false;screen_=FrontEndScreen::None;confirm_=false;starting_=false;
 }
-void FrontEnd::replay_enter(){enter_at_=now_seconds();}
+void FrontEnd::replay_enter(){stick_held_.clear();enter_at_=now_seconds();}
 void FrontEnd::skip_launch_gate(){boot_loading_=false;boot_gate_=false;boot_asleep_=false;boot_lift_pending_=false;hold_black_=false;curtain_.set(0.0f);ready_=true;visible_=1;enter_at_=last_input_=now_seconds();}
 bool FrontEnd::launch_revealed() const {
     return screen_==FrontEndScreen::Title&&ready_&&!hold_black_&&!boot_gate_&&curtain_.value(now_seconds())<0.98f;
@@ -288,14 +302,23 @@ std::vector<FrontEnd::Item> FrontEnd::items() const {
     std::vector<Item> list;
     const FrontEndScreen which=active()?screen_:leaving_;
     if(which==FrontEndScreen::Title){
+        if(split_picker_){
+            if(!continue_.empty())list.push_back({FrontEndAction::ContinueSplit,"Play Split Screen",continue_});
+            list.push_back({FrontEndAction::NewSplit,"New Profile","Split Screen"});
+            list.push_back({FrontEndAction::LoadSplit,"Load Profile","Split Screen"});
+            list.push_back({FrontEndAction::SplitBack,"Back",""});
+            return list;
+        }
         // The single save (docs/save_game.md): Play (Continue: the last hero played) left of New Profile.
         if(!continue_.empty())list.push_back({FrontEndAction::Continue,"Play",continue_});
         // Split screen (experimental): Play with one camera and one pane per local player (runtime/splitscreen.h).
         // Its views are drawn by the scene renderer: not offered where the build has none (Linux, macOS), where it would
         // run the per-player cameras behind one shared picture.
-        if(!continue_.empty()&&pc_menu_host_info().gpu_pipeline)list.push_back({FrontEndAction::ContinueSplit,"Play (Splitscreen Beta)",continue_});
         list.push_back({FrontEndAction::NewGame,"New Profile",""});
         list.push_back({FrontEndAction::LoadGame,"Load Profile",""});
+        if(pc_menu_host_info().gpu_pipeline)list.push_back({FrontEndAction::SplitPicker,"Split Screen","Beta"});
+        list.push_back({FrontEndAction::Companions,"Companions",!companion_capacity_?"Full":companion_count_?
+            std::to_string(companion_count_)+" of "+std::to_string(companion_capacity_)+" ready":"Add heroes"});
         list.push_back({FrontEndAction::Multiplayer,"Multiplayer",""});
         list.push_back({FrontEndAction::QuickJoin,"Quick Join","",quick_join_ready()});
         list.push_back({FrontEndAction::HallOfHeroes,"Hall of Heroes",""});
@@ -304,6 +327,9 @@ std::vector<FrontEnd::Item> FrontEnd::items() const {
         list.push_back({FrontEndAction::Exit,"Exit",""});
     }else if(which==FrontEndScreen::Pause){
         list.push_back({FrontEndAction::Resume,"Resume",""});
+        // AI companions play offline only: a party's pause menu has no row, shortcut or prompt for them.
+        if(!party_)list.push_back({FrontEndAction::Companions,"Companions",
+            companion_capacity_?"("+std::to_string(companion_count_)+"/"+std::to_string(companion_capacity_)+")":"(Full)"});
         list.push_back({FrontEndAction::Achievements,"Achievements",""});
         list.push_back({FrontEndAction::Options,"Options",""});
         if(split_&&!party_)list.push_back({FrontEndAction::CoopOptions,"Local Co-op",""});
@@ -315,6 +341,11 @@ std::vector<FrontEnd::Item> FrontEnd::items() const {
         }
     }
     return list;
+}
+void FrontEnd::focus_play(){
+    if(screen_==FrontEndScreen::Title||screen_==FrontEndScreen::Pause){
+        cursor_=0;highlight_=0;status_.clear();
+    }
 }
 int FrontEnd::start_item() const {
     if(screen_!=FrontEndScreen::Title)return -1;
@@ -335,8 +366,10 @@ void FrontEnd::move(int direction){
         if(next!=confirm_cursor_)play(UiSound::Move);
         confirm_cursor_=next;return;
     }
-    const int count=int(items().size());
+    const auto entries=items();
+    const int count=int(entries.size());
     if(!count)return;
+    if(cursor_>=0&&cursor_<count&&entries[size_t(cursor_)].action==FrontEndAction::QuickJoin)status_.clear();
     cursor_=(cursor_+direction+count)%count;
     moved_at_=ImGui::GetCurrentContext()?ImGui::GetTime():0.0;
     play(UiSound::Move);
@@ -405,6 +438,11 @@ void FrontEnd::release_join(int player){
     }
 }
 void FrontEnd::choose(FrontEndAction action,uint32_t pad,bool from_pad){
+    if(action==FrontEndAction::SplitBack){back();return;}
+    if(action==FrontEndAction::SplitPicker){
+        split_picker_=true;cursor_=0;highlight_=0;rects_.clear();status_.clear();
+        moved_at_=ImGui::GetCurrentContext()?ImGui::GetTime():0.0;play(UiSound::Select);return;
+    }
     if(confirm_){
         confirm_=false;
         if(confirm_cursor_==0){
@@ -427,7 +465,8 @@ void FrontEnd::choose(FrontEndAction action,uint32_t pad,bool from_pad){
         if(from_pad)join_pad(pad);else join_keyboard(0);
         return;
     }
-    if(action==FrontEndAction::Continue||action==FrontEndAction::ContinueSplit||action==FrontEndAction::NewGame||action==FrontEndAction::LoadGame)
+    if(action==FrontEndAction::Continue||action==FrontEndAction::ContinueSplit||action==FrontEndAction::NewGame||action==FrontEndAction::LoadGame||
+       action==FrontEndAction::NewSplit||action==FrontEndAction::LoadSplit)
         chooser_pad_=from_pad?pad:0;
     if(action==FrontEndAction::Resume)play(UiSound::Back);
     else if(action!=FrontEndAction::None)play(UiSound::Select);
@@ -435,6 +474,12 @@ void FrontEnd::choose(FrontEndAction action,uint32_t pad,bool from_pad){
 }
 void FrontEnd::back(){
     if(confirm_){confirm_=false;play(UiSound::Back);return;}
+    if(screen_==FrontEndScreen::Title&&split_picker_){
+        split_picker_=false;rects_.clear();status_.clear();
+        const auto entries=items();
+        for(size_t i=0;i<entries.size();++i)if(entries[i].action==FrontEndAction::SplitPicker)cursor_=int(i);
+        highlight_=float(cursor_);moved_at_=ImGui::GetCurrentContext()?ImGui::GetTime():0.0;play(UiSound::Back);return;
+    }
     if(screen_==FrontEndScreen::Pause){pending_=FrontEndAction::Resume;play(UiSound::Back);return;}
     // Title: Back moves to Exit (it never quits by itself).
     const auto list=items();
@@ -453,6 +498,9 @@ void FrontEnd::open_update_page(){
 
 bool FrontEnd::process_event(const SDL_Event &event){
     if(!active())return false;
+    // Do not activate invisible title choices while the first scene loads.
+    if(screen_==FrontEndScreen::Title&&boot_gate_&&hold_black_&&
+       gpu::picture::scene_startup.load()!=gpu::picture::SceneStartup::Inactive)return is_input(event);
     // Fading to black for Exit to Menu: the choice is made, nothing else is taken.
     if(exiting_)return is_input(event);
     if(is_activity(event)){
@@ -463,6 +511,9 @@ bool FrontEnd::process_event(const SDL_Event &event){
     const bool title=screen_==FrontEndScreen::Title;
     const bool joining=title&&!confirm_&&join_context_.enabled;
     const auto list=items();
+    const bool squad=!confirm_&&std::any_of(list.begin(),list.end(),[](const Item& item){
+        return item.action==FrontEndAction::Companions;
+    });
     auto confirm_current=[&](uint32_t pad,bool from_pad){
         if(confirm_){choose(FrontEndAction::None);return;}
         if(cursor_>=0&&cursor_<int(list.size()))choose(list[size_t(cursor_)].action,pad,from_pad);
@@ -482,6 +533,7 @@ bool FrontEnd::process_event(const SDL_Event &event){
         else if(key==SDL_SCANCODE_DOWN||key==SDL_SCANCODE_S||((confirm_||title)&&(key==SDL_SCANCODE_RIGHT||key==SDL_SCANCODE_D)))move(1);
         else if(!event.key.repeat&&(key==SDL_SCANCODE_RETURN||key==SDL_SCANCODE_KP_ENTER||key==SDL_SCANCODE_SPACE))confirm_current(0,false);
         else if(!event.key.repeat&&(key==SDL_SCANCODE_ESCAPE||key==SDL_SCANCODE_BACKSPACE))back();
+        else if(!event.key.repeat&&squad&&key==SDL_SCANCODE_C)choose(FrontEndAction::Companions);
         else if(!event.key.repeat&&event.key.key==SDLK_U)open_update_page(); // the key labelled U on any layout
         return true;
     }
@@ -503,6 +555,7 @@ bool FrontEnd::process_event(const SDL_Event &event){
         case SDL_GAMEPAD_BUTTON_DPAD_RIGHT:if(confirm_||title){move(1);menu_pad_=event.gbutton.which;}break;
         case SDL_GAMEPAD_BUTTON_SOUTH:confirm_current(event.gbutton.which,true);break;
         case SDL_GAMEPAD_BUTTON_EAST:back();break;
+        case SDL_GAMEPAD_BUTTON_WEST:if(squad)choose(FrontEndAction::Companions);break;
         case SDL_GAMEPAD_BUTTON_NORTH:open_update_page();break;
         case SDL_GAMEPAD_BUTTON_START:
             // Title: Start chooses, like the arcade's start button. Pause: Start resumes.
@@ -514,11 +567,16 @@ bool FrontEnd::process_event(const SDL_Event &event){
         return true;
     }
     case SDL_EVENT_GAMEPAD_BUTTON_UP:return true;
+    case SDL_EVENT_GAMEPAD_REMOVED:
+        stick_held_.erase(event.gdevice.which);
+        return false;
     case SDL_EVENT_GAMEPAD_AXIS_MOTION:{
         if(starting_)return true;
         const bool vertical=event.gaxis.axis==SDL_GAMEPAD_AXIS_LEFTY,horizontal=event.gaxis.axis==SDL_GAMEPAD_AXIS_LEFTX;
         if(!vertical&&!horizontal)return true;
-        auto &held=stick_held_[vertical?1:0];
+        // Each controller must return to neutral independently. A second
+        // player's stick must neither lock nor rearm the first player's.
+        auto &held=stick_held_[event.gaxis.which][vertical?1:0];
         const int value=event.gaxis.value;
         if(std::abs(value)<8000){held=false;return true;}
         if(held||std::abs(value)<16000)return true;
@@ -533,7 +591,10 @@ bool FrontEnd::process_event(const SDL_Event &event){
         const auto &rects=confirm_?confirm_rects_:rects_;
         for(size_t i=0;i<rects.size();++i)if(inside(rects[i],event.motion.x,event.motion.y)){
             if(confirm_){if(confirm_cursor_!=int(i))play(UiSound::Move);confirm_cursor_=int(i);}
-            else if(cursor_!=int(i)){cursor_=int(i);moved_at_=ImGui::GetTime();play(UiSound::Move);}
+            else if(i<list.size()&&cursor_!=int(i)){
+                if(cursor_>=0&&cursor_<int(list.size())&&list[size_t(cursor_)].action==FrontEndAction::QuickJoin)status_.clear();
+                cursor_=int(i);moved_at_=ImGui::GetTime();play(UiSound::Move);
+            }
         }
         return true;
     }
@@ -627,8 +688,9 @@ void FrontEnd::draw_screen(FrontEndScreen which,float ui_scale,float fade,float 
         }
         // ---- The choices: one column, the game's lettering, gold under the cursor.
         const float list_top=y;
-        const float base_h=std::round(52*s),avail_h=std::max(1.0f,f.footer.Min.y-list_top-std::round(12*s));
-        const float item_h=entries.empty()?base_h:std::min(base_h,std::floor(avail_h/float(entries.size())));
+        const float status_h=std::round(32*s);
+        const float base_h=std::round(52*s),avail_h=std::max(1.0f,f.footer.Min.y-list_top-std::round(12*s)-status_h);
+        const float item_h=entries.empty()?base_h:std::clamp(std::floor(avail_h/float(entries.size())),1.0f,std::max(1.0f,base_h));
         const float item_px=std::max(1.0f,std::round(33.0f*s*std::min(1.0f,item_h/std::max(1.0f,base_h)))),text_x=left+std::round(40*s);
         const float hero_px=ui::size::kLead;
         // The focus band is as wide as the longest choice plus room for the gem, the same on every row.
@@ -640,10 +702,10 @@ void FrontEnd::draw_screen(FrontEndScreen which,float ui_scale,float fade,float 
         }
         const float band_w=std::min(col_w,text_x-left+widest+std::round(56*s));
         if(interactive){
-            highlight_+=(float(cursor_)-highlight_)*std::min(1.0f,ImGui::GetIO().DeltaTime*16.0f);
+            highlight_+=(float(cursor_)-highlight_)*(1.0f-std::exp(-20.0f*ImGui::GetIO().DeltaTime));
             if(std::fabs(highlight_-float(cursor_))<0.01f)highlight_=float(cursor_);
         }
-        const float list_h=float(entries.size())*item_h,status_h=status_.empty()?0.0f:std::round(30*s);
+        const float list_h=float(entries.size())*item_h;
         L::region("body",ImRect(ImVec2(left-std::round(8*s),f.safe.Min.y),ImVec2(left+col_w+std::round(8*s),list_top+list_h+status_h)));
         {
             const float hy=list_top+highlight_*item_h;
@@ -658,7 +720,7 @@ void FrontEnd::draw_screen(FrontEndScreen which,float ui_scale,float fade,float 
         }
         for(size_t i=0;i<entries.size();++i){
             const float iy=list_top+float(i)*item_h;
-            const float k=ease_out(std::clamp((age-0.12f-0.055f*float(i))/0.42f,0.0f,1.0f));
+            const float k=ease_out((age-0.08f-0.025f*float(i))/0.32f);
             const float dx=std::round((1.0f-k)*-36.0f*s);
             rects.push_back({left,iy+slide,left+band_w,iy+item_h+slide});
 
@@ -715,7 +777,9 @@ void FrontEnd::draw_screen(FrontEndScreen which,float ui_scale,float fade,float 
         // ---- Prompts: bottom left, under the column.
         L::Device d=L::current_device();
         L::forced_device(d);
-        const std::vector<L::Prompt> prompts{{theme::Prompt::Confirm,-1,"Enter",nullptr,"Select"},{theme::Prompt::Back,-1,"Esc",nullptr,"Exit"}};
+        std::vector<L::Prompt> prompts{{theme::Prompt::Confirm,-1,"Enter",nullptr,"Select"},
+            {theme::Prompt::Back,-1,"Esc",nullptr,split_picker_?"Back":"Exit"}};
+        if(!split_picker_)prompts.push_back({theme::Prompt::Alternate,-1,"C",nullptr,"Companions"});
         const float ph=std::round(22*s);
         const ImRect foot(ImVec2(left,f.footer.Min.y),ImVec2(left+col_w,f.footer.Max.y));
         L::region("footer",foot);
@@ -793,7 +857,7 @@ void FrontEnd::draw_screen(FrontEndScreen which,float ui_scale,float fade,float 
     const float item_h=std::round(46*s),item_w=std::min(body.GetWidth(),std::round(360*s));
     const float x0=cx-item_w*0.5f,x1=cx+item_w*0.5f;
     if(interactive){
-        highlight_+=(float(cursor_)-highlight_)*std::min(1.0f,ImGui::GetIO().DeltaTime*16.0f);
+        highlight_+=(float(cursor_)-highlight_)*(1.0f-std::exp(-20.0f*ImGui::GetIO().DeltaTime));
         if(std::fabs(highlight_-float(cursor_))<0.01f)highlight_=float(cursor_);
     }
     const float list_top=y;
@@ -859,6 +923,7 @@ void FrontEnd::draw_screen(FrontEndScreen which,float ui_scale,float fade,float 
         {theme::Prompt::Back,-1,"Esc",nullptr,title?"Exit":confirm?"Cancel":"Resume"}
     };
     if(title&&confirm)prompts.back().label="Cancel";
+    if(!confirm&&(title||!party_))prompts.push_back({theme::Prompt::Alternate,-1,"C",nullptr,"Companions"});
     const float ph=std::round(24*s);
     const float used=L::prompts(nullptr,ImVec2(),ph,foot.GetWidth(),prompts,d);
     if(!prompts.empty())L::prompts(list,ImVec2(std::round(cx-used*0.5f),foot.Min.y+std::round((foot.GetHeight()-ph)*0.5f)),ph,foot.GetWidth(),prompts,d);
@@ -1043,7 +1108,8 @@ void FrontEnd::draw(float ui_scale){
         }
         // Clear of the title's own bottom-right notes (online pill in the footer, update pill in the corner).
         const float lift=title&&active()?(update_alpha_>0.0f&&update_lift_>0.0f?update_lift_:presence_alpha_>0.0f?std::round(display.y*0.12f):0.0f):0.0f;
-        loading_text::draw(display,ui_scale,boot_loading_,lift);
+        const bool preparing=title&&boot_gate_&&gpu::picture::scene_startup.load()==gpu::picture::SceneStartup::Preparing;
+        loading_text::draw(display,ui_scale,boot_loading_,lift,preparing,gpu::picture::shaders_remaining.load());
     }
     L::end();
 }

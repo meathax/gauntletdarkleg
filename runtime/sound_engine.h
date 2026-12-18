@@ -62,6 +62,11 @@ public:
     // `pos` (or following the float[3] at guest address `pos_addr` while it moves plausibly). Returns whether a rule
     // exists for the key. update() calls it from the boss move tap (docs/audio/BOSS_AUDIO.md, "Silent moves").
     bool trigger(const std::string &bank, const std::string &name, const float pos[3], uint32_t pos_addr, float game_time);
+    // Destruction layer (destruction_audio.h): like trigger(), but the clip pick, chance and detune come from `seed`, the
+    // pitch / gain / start delay are scaled, and the layer never steals a voice or claims the rule's retrigger window, so
+    // the game's own sounds always play as before. Returns whether the key has rules.
+    struct HostLayer { uint32_t seed = 0; float pitch = 1.f, gain = 1.f, delay = 0.f; };
+    bool trigger_layer(const std::string &bank, const std::string &name, const float pos[3], float game_time, const HostLayer &shape);
     void update(const uint8_t *ram, size_t size);         // listener, moving sources, suppression set, arming
     void mix(float *stereo, size_t frames, double rate);  // adds to interleaved L,R
     void set_listener(const float pos[3], float yaw);     // tests; update() overwrites it from the camera
@@ -81,6 +86,7 @@ void sound_engine_poll(const uint8_t *ram, size_t size);  // simulation thread, 
 void sound_engine_mix(float *stereo, size_t frames, double rate);  // the engine's output stream
 void sound_engine_set_start_delay(double seconds);
 void sound_engine_set_ambience_volume(float percent);    // 0..100: beds and ambience spots, gain (p/100)^2
+void sound_engine_shutdown();                              // before the program's static destructors: waits for a map still loading
 bool sound_engine_active();                                // a map is loaded
 SoundEngineStats host_sound_engine_stats();
 

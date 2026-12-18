@@ -48,7 +48,12 @@ inline thread_local unsigned active_anisotropy = 1;
 inline thread_local bool active_parallel = false;
 inline void record_scanline(uint32_t &counter) noexcept {
     if (active_parallel)
+#if defined(__cpp_lib_atomic_ref)
         std::atomic_ref<uint32_t>(counter).fetch_add(1, std::memory_order_relaxed);
+#else
+        // Standard libraries without std::atomic_ref (older Apple libc++): the same relaxed atomic add.
+        __atomic_fetch_add(&counter, uint32_t(1), __ATOMIC_RELAXED);
+#endif
     else
         ++counter;
 }

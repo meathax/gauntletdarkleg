@@ -3,6 +3,7 @@
 
 #include <cstddef>
 #include <cstring>
+#include <exception>
 #include <type_traits>
 
 #ifdef _WIN32
@@ -42,7 +43,8 @@ template <class T> bool get_vec(std::FILE* f, std::vector<T>& v, uint64_t& left)
     if (left < 4 || !get(f, &n, 4)) return false;
     left -= 4;
     if (static_cast<uint64_t>(n) * sizeof(T) > left) return false;
-    v.resize(n);
+    // `left` comes from the record header of the file: a damaged one lets any count through, so a failed allocation is a bad file
+    try { v.resize(n); } catch (const std::exception&) { return false; }
     left -= static_cast<uint64_t>(n) * sizeof(T);
     return get(f, v.data(), static_cast<size_t>(n) * sizeof(T));
 }
@@ -56,9 +58,10 @@ bool get_objects_legacy(std::FILE* f, std::vector<SceneObject>& v, uint64_t& lef
     left -= 4;
     if (static_cast<uint64_t>(n) * kLegacyObjectSize > left) return false;
     left -= static_cast<uint64_t>(n) * kLegacyObjectSize;
-    std::vector<uint8_t> raw(static_cast<size_t>(n) * kLegacyObjectSize);
+    std::vector<uint8_t> raw;
+    try { raw.resize(static_cast<size_t>(n) * kLegacyObjectSize); } catch (const std::exception&) { return false; }   // damaged header (get_vec)
     if (!get(f, raw.data(), raw.size())) return false;
-    v.assign(n, SceneObject{});
+    try { v.assign(n, SceneObject{}); } catch (const std::exception&) { return false; }
     // old layout: ... has_scale | depth, alpha_list | radius ...; new: ... has_scale, limb_piece, key_age .. morph_w | depth, alpha_list | radius ...
     const size_t head = offsetof(SceneObject, limb_piece), pair = offsetof(SceneObject, depth), tail = offsetof(SceneObject, radius);
     for (uint32_t i = 0; i < n; ++i) {
@@ -157,6 +160,20 @@ bool SceneStreamReader::read_frame(StreamFrameMeta& meta, SceneFrame& fr) {
     if (!get(f_, &meta, sizeof meta) || !get(f_, &fr.state, sizeof fr.state) || !get(f_, &fr.view, sizeof fr.view) ||
         !get(f_, &fr.camera, sizeof fr.camera) || !get(f_, &fr.stats, sizeof fr.stats)) return false;
     left -= fixed;
+    // What the stream does not hold is as in a new frame: a reused frame must not keep the previous one's derived state
+    // (the ray-traced world of another screen, text runs, gore, split and help state).
+    fr.text_runs.clear();
+    fr.rt_world.reset();
+    fr.water_world.reset();
+    fr.gore.clear();
+    fr.heroes_valid = false;
+    fr.items_frozen = 0;
+    fr.split_mask = fr.split_owner = 0;
+    fr.split_depth.fill(0.f);
+    fr.split_mode = false;
+    fr.help_active = fr.help_blit = fr.help_player = fr.help_colour = 0;
+    fr.help_global = false;
+    fr.blit_place.clear();
     fr.serial = meta.serial;
     fr.movie_frame = meta.movie_frame;
     const bool read_ok = (legacy_objects_ ? get_objects_legacy(f_, fr.objects, left) : get_vec(f_, fr.objects, left)) && get_vec(f_, fr.draw_order, left) && get_vec(f_, fr.alpha_entries, left) &&

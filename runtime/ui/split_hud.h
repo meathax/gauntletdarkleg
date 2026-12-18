@@ -92,7 +92,7 @@ inline uint64_t g_prev_now = 0, g_on_since = 0, g_off_since = 0;
 inline float g_vis = 0.0f;
 inline std::atomic<uint64_t> g_out_until{0};      // steady_ms(): the fade out still wants frames until then
 constexpr uint64_t kFadeIn = 260, kFadeOut = 220, kIdleAfter = 4000, kIdleFade = 700;
-constexpr float kIdleAlpha = 0.4f;
+constexpr float kIdleAlpha = 0.78f;
 inline ImU32 mix(ImU32 a, ImU32 b, float k) {
     k = std::clamp(k, 0.0f, 1.0f);
     ImU32 out = 0;
@@ -207,7 +207,8 @@ inline void publish(const uint8_t* ram, size_t size, bool free_play) {
     Snapshot s;
     const uint32_t state = rd32(ram, size, 0x8021CC00u) & 0xFFFFu;
     const bool header = rd32(ram, size, 0x8000E000u) == 0x314C5053u;
-    const bool fresh = rd32(ram, size, 0x8021CC18u) - rd32(ram, size, 0x8000E014u) <= 2u;   // not a boss fight's stale header
+    const bool fresh = rd32(ram, size, 0x8021CC18u) - rd32(ram, size, 0x8000E014u) <= 2u &&
+                       !rd32(ram, size, 0x8021CC4Cu) && !rd32(ram, size, 0x80157168u);   // shared movie or boss camera
     // online: this PC's own seats only (split_signal.h view_mask)
     if (header && fresh && state == 0x400Fu) s.mask = rd32(ram, size, 0x8000E008u) & gdl::scene_render::split::view_mask();
     s.split = __builtin_popcount(s.mask) >= 2;
@@ -380,7 +381,7 @@ inline unsigned draw(ImDrawList* list, ImVec2 pos, ImVec2 size, uint64_t now, st
     // One size for every layout (picture height, not pane height): labels never below ~14 px, readable from a couch.
     const float u = std::max(0.92f, ph / 1080.0f) * scene_render::split::g_hud_scale.load(std::memory_order_relaxed);
     const float pad = 10.0f * u, gap = 18.0f * u, label_px = 15.0f * u, value_px = 28.0f * u, name_px = 28.0f * u, number_px = 25.0f * u;
-    const ImU32 underlay = IM_COL32(9, 8, 12, 172), white = IM_COL32(242, 238, 228, 255), dim = IM_COL32(196, 188, 170, 255);
+    const ImU32 underlay = IM_COL32(9, 8, 12, 215), white = IM_COL32(242, 238, 228, 255), dim = IM_COL32(214, 206, 188, 255);
     const auto text_w = [](ImFont* f, float px, const char* t) { return f->CalcTextSizeA(px, FLT_MAX, 0.0f, t).x; };
     const auto shadowed = [&](ImFont* f, float px, ImVec2 at, ImU32 c, const char* t) {
         list->AddText(f, px, ImVec2(at.x + 1.5f * u, at.y + 1.5f * u), IM_COL32(0, 0, 0, (c >> IM_COL32_A_SHIFT) & 0xFF), t);
@@ -394,30 +395,23 @@ inline unsigned draw(ImDrawList* list, ImVec2 pos, ImVec2 size, uint64_t now, st
         return 1.0f - (1.0f - detail::kIdleAlpha) * std::min(1.0f, float(quiet - detail::kIdleAfter) / float(detail::kIdleFade));
     };
 
-    // One player's strip with its left edge at x0 in the rectangle (top..bottom), at most maxw wide; measure only
-    // (draw = false) returns the width it would take.
-    // fit < 1 shrinks the whole strip (text, spacing) so a full strip still fits a narrow pane or a crowded row.
-    const float u_full = u, pad_full = pad, gap_full = gap, label_full = label_px, value_full = value_px, name_full = name_px, number_full = number_px;
-    const auto strip = [&](int p, float x0, float top, float bottom, float maxw, bool draw, float fit, float show) -> float {
-        (void)top;
-        const float u = u_full * fit, pad = pad_full * fit, gap = gap_full * fit, label_px = label_full * fit, value_px = value_full * fit,
-                    name_px = name_full * fit, number_px = number_full * fit;
-        const auto shadowed = [&](ImFont* f, float px, ImVec2 at, ImU32 c, const char* t) {
-            list->AddText(f, px, ImVec2(at.x + 1.5f * u, at.y + 1.5f * u), IM_COL32(0, 0, 0, (c >> IM_COL32_A_SHIFT) & 0xFF), t);
-            list->AddText(f, px, at, c, t);
-        };
-        const Player& pl = view[size_t(p)];
-        const ImU32 hero = detail::kHero[p];
-        const float strip_h = value_px + label_px * 0.2f + pad * 1.4f;
-        const float slide = (1.0f - vis * show) * strip_h * 0.5f;   // rises into place as it fades in, sinks as it goes
-        const float y1 = bottom - pad + slide, y0 = y1 - strip_h;
-        const detail::Track& tr = detail::g_track[size_t(p)];
-        // items: (label, value, colour, pulse 0..1 of a value that just changed)
-        struct Item { const char* label; std::string value; ImU32 colour; float pulse = 0.0f; int icon = 0; };   // icon (detail::icon): no word label
-        Item items[6]; int ni = 0;
+    // Measure, possibly shrink, then draw. Only the sizes change between these passes.
+    // Keep formatted values and pulse colours local to this frame.
+    struct Item { const char* label; std::string value; ImU32 colour; float pulse = 0.0f; int icon = 0; };
+    struct StripContent {
+        Item items[6];
+        int count = 0;
         char status[96] = {};
-        const char* cls = hero_roster::class_info(pl.cls).name;
-        char lvl[16]; std::snprintf(lvl, sizeof lvl, "Lv %d", std::max(1, pl.level));
+        const char* name;
+        char level[16];
+    } content[4];
+    for (int i = 0; i < n; ++i) {
+        const int p = order[i];
+        const Player& pl = view[size_t(p)];
+        const detail::Track& tr = detail::g_track[size_t(p)];
+        auto& [items, ni, status, cls, lvl] = content[p];
+        cls = hero_roster::class_info(pl.cls).name;
+        std::snprintf(lvl, sizeof lvl, "Lv %d", std::max(1, pl.level));
         if (pl.state == 1) {
             const bool low = pl.health < 200;
             const float beat = low ? 0.82f + 0.18f * std::sin(float(now % 100000) * 0.008f) : 1.0f;   // the rim beats; the figure stays readable
@@ -425,7 +419,7 @@ inline unsigned draw(ImDrawList* list, ImVec2 pos, ImVec2 size, uint64_t now, st
             const ImU32 hc = low ? detail::alpha(IM_COL32(255, 122, 100, 255), beat) : white;
             items[ni++] = {"HEALTH", detail::thousands(pl.health), detail::mix(hc, tr.delta > 0 ? IM_COL32(120, 235, 110, 255) : IM_COL32(255, 70, 56, 255), hp), hp * 0.6f, detail::IconHeart};
             const float gp = pulse(tr.t_gold, 400);
-            items[ni++] = {"GOLD", detail::thousands(int(tr.gold_shown + 0.5f)), detail::mix(IM_COL32(255, 214, 90, 255), IM_COL32(255, 250, 215, 255), gp), gp, detail::IconGold};
+            items[ni++] = {"GOLD", detail::thousands(int(std::clamp(tr.gold_shown + 0.5f, -2147483520.0f, 2147483520.0f))), detail::mix(IM_COL32(255, 214, 90, 255), IM_COL32(255, 250, 215, 255), gp), gp, detail::IconGold};
             if (pl.keys > 0) { const float k = pulse(tr.t_keys, 450); items[ni++] = {"KEYS", std::to_string(pl.keys), detail::mix(white, IM_COL32(255, 226, 120, 255), k), k, 1}; }
             if (pl.potions > 0) { const float k = pulse(tr.t_potions, 450); items[ni++] = {"POTIONS", std::to_string(pl.potions), detail::mix(IM_COL32(150, 196, 255, 255), IM_COL32(255, 255, 255, 255), k), k, 2}; }
             if (pl.runes > 0) { const float k = pulse(tr.t_runes, 600); items[ni++] = {"RUNES", std::to_string(pl.runes), detail::mix(IM_COL32(200, 170, 255, 255), IM_COL32(255, 255, 255, 255), k), k, 3}; }
@@ -449,6 +443,27 @@ inline unsigned draw(ImDrawList* list, ImVec2 pos, ImVec2 size, uint64_t now, st
             default: std::snprintf(status, sizeof status, "Press Start to join"); break;   // 0: out of the game (game over)
             }
         }
+    }
+
+    // One player's strip with its left edge at x0 in the rectangle (top..bottom), at most maxw wide; measure only
+    // (draw = false) returns the width it would take.
+    // fit < 1 shrinks the whole strip (text, spacing) so a full strip still fits a narrow pane or a crowded row.
+    const float u_full = u, pad_full = pad, gap_full = gap, label_full = label_px, value_full = value_px, name_full = name_px, number_full = number_px;
+    const auto strip = [&](int p, float x0, float top, float bottom, float maxw, bool draw, float fit, float show) -> float {
+        (void)top;
+        const float u = u_full * fit, pad = pad_full * fit, gap = gap_full * fit, label_px = label_full * fit, value_px = value_full * fit,
+                    name_px = name_full * fit, number_px = number_full * fit;
+        const auto shadowed = [&](ImFont* f, float px, ImVec2 at, ImU32 c, const char* t) {
+            list->AddText(f, px, ImVec2(at.x + 1.5f * u, at.y + 1.5f * u), IM_COL32(0, 0, 0, (c >> IM_COL32_A_SHIFT) & 0xFF), t);
+            list->AddText(f, px, at, c, t);
+        };
+        const Player& pl = view[size_t(p)];
+        const ImU32 hero = detail::kHero[p];
+        const float strip_h = value_px + label_px * 0.2f + pad * 1.4f;
+        const float slide = (1.0f - vis * show) * strip_h * 0.5f;   // rises into place as it fades in, sinks as it goes
+        const float y1 = bottom - pad + slide, y0 = y1 - strip_h;
+        const detail::Track& tr = detail::g_track[size_t(p)];
+        const auto& [items, ni, status, cls, lvl] = content[p];
         // measure
         const float name_w = text_w(name_font, name_px, cls), lvl_w = text_w(value_font, label_px * 1.2f, lvl);   // Alegreya: Cinzel's 1 reads as I
         const bool it = pl.state == 1 && pl.it;

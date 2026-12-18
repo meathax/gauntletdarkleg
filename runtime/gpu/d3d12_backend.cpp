@@ -16,7 +16,10 @@
 #include "gpu_context.h"
 #include "voodoo_shader.h"
 #include "../user_data_path.h"
+#include "../shader_disk_cache.h"
+#include "../scene_render/scene_pso.h"
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdlib>
 #include <chrono>
@@ -24,6 +27,7 @@
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <mutex>
 #include <sstream>
 #include <stdexcept>
 #include <unordered_map>
@@ -224,7 +228,34 @@ public:
         ++target_recreations_;
     }
 
-    bool has_texture(uint64_t hash) override {return textures_.count(hash)!=0;}
+    bool has_texture(uint64_t hash) override {
+        const auto found=textures_.find(hash);
+        if(found==textures_.end())return false;
+        found->second.last_use=++texture_use_clock_;
+        return true;
+    }
+    uint64_t texture_epoch() const override {return texture_epoch_;}
+
+    // The descriptor heap is full and no evicted texture waits for reuse: forget the least recently used
+    // textures. The GPU is idle first (everything recorded is submitted and finished), so no recorded or
+    // executing draw references an evicted slot; the slot and its resource stay as they are until a later
+    // define_texture takes them. texture_epoch_ tells VoodooState that hashes it validated may be gone.
+    void evict_textures() {
+        constexpr size_t eviction_batch=2048;
+        sync();
+        std::vector<std::pair<uint64_t,uint64_t>> order;   // last use, hash
+        order.reserve(textures_.size());
+        for(const auto& item:textures_)if(item.second.slot)order.emplace_back(item.second.last_use,item.first);   // slot 0: the blank texture of absent units
+        const size_t count=std::min(order.size(),eviction_batch);
+        std::partial_sort(order.begin(),order.begin()+std::ptrdiff_t(count),order.end());
+        for(size_t i=0;i<count;++i) {
+            const auto found=textures_.find(order[i].second);
+            free_textures_[found->second.shape].push_back(found->second.slot);
+            textures_.erase(found);
+        }
+        free_texture_count_+=count;texture_evictions_+=count;
+        if(count)++texture_epoch_;
+    }
 
     // Texture memory. A committed resource per game texture cost about 0.33 ms each in the display driver (its own
     // kernel allocation): a level's first frame defines 600-900 of them, 230-270 ms during which the game's first
@@ -272,7 +303,6 @@ public:
     }
     void define_texture(uint64_t hash,DecodedTexture&& t) override {
         if(textures_.count(hash))return;
-        if(texture_resources_.size()>=max_textures-5)throw std::runtime_error("D3D12: texture descriptor heap exhausted");
         // Only the levels the sampler can reach are stored; the shader subtracts first_lod.
         const uint32_t first=std::min(t.first_lod,8u),last=std::min(std::max(t.last_lod,first),8u);
         D3D12_RESOURCE_DESC d{};
@@ -282,17 +312,46 @@ public:
         while((std::max<uint64_t>(d.Width,d.Height)>>chain)!=0)++chain;
         const UINT levels=std::min<UINT>(last-first+1,chain);
         d.MipLevels=UINT16(levels);d.Format=color_format;d.SampleDesc.Count=1;
-        Com<ID3D12Resource> texture;
-        create_texture_resource(d,texture);
         std::vector<D3D12_PLACED_SUBRESOURCE_FOOTPRINT> footprints(levels);
         UINT64 total=0;
         device_->GetCopyableFootprints(&d,0,levels,0,footprints.data(),nullptr,nullptr,&total);
+        if(total>staging_bytes)throw std::runtime_error("D3D12: texture upload larger than the staging buffer");
+        // Where the texture lives. A new slot while the descriptor heap has room. After that the slot and
+        // resource of an evicted texture: one of the same shape is overwritten in place (same descriptor);
+        // failing that, any evicted slot gets a new resource and a new view. An evicted slot is referenced by
+        // no recorded or executing draw (evict_textures), and this upload runs before the draws of its flush.
+        const uint64_t shape=(uint64_t(d.Width)<<24)^(uint64_t(d.Height)<<8)^d.MipLevels;
+        const bool heap_full=texture_resources_.size()>=max_textures-5;
+        auto pool=free_textures_.find(shape);
+        if(heap_full&&!free_texture_count_){evict_textures();pool=free_textures_.find(shape);}
+        Com<ID3D12Resource> texture;
+        uint32_t slot=0;
+        bool overwrite=false,new_view=true;
+        if(pool!=free_textures_.end()&&!pool->second.empty()) {
+            slot=pool->second.back();pool->second.pop_back();--free_texture_count_;
+            texture=texture_resources_[slot];
+            overwrite=true;new_view=false;
+        } else if(!heap_full) {
+            create_texture_resource(d,texture);
+            slot=uint32_t(texture_resources_.size());
+            texture_resources_.push_back(texture);
+        } else {
+            auto other=free_textures_.begin();
+            while(other!=free_textures_.end()&&other->second.empty())++other;
+            if(other==free_textures_.end())throw std::runtime_error("D3D12: texture descriptor heap exhausted");
+            create_texture_resource(d,texture);
+            slot=other->second.back();other->second.pop_back();--free_texture_count_;
+            texture_resources_[slot]=texture;   // releases the evicted texture: the GPU finished with it at eviction
+        }
         // The upload rides in this context's staging buffer and its own command
         // list, executed before the draws of the same flush. No GPU wait.
         staging_used_=(staging_used_+511)&~uint64_t(511);
-        if(total>staging_bytes)throw std::runtime_error("D3D12: texture upload larger than the staging buffer");
         if(staging_used_+total>staging_bytes){flush();staging_used_=0;}
         Context& c=contexts_[current_];
+        if(overwrite) {
+            const auto to_copy=transition(texture.get(),D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_COPY_DEST);
+            upload_list_->ResourceBarrier(1,&to_copy);
+        }
         for(UINT level=0;level<levels;++level) {
             const uint32_t w=std::max(1u,t.width>>(first+level)),h=std::max(1u,t.height>>(first+level));
             const auto& src=t.level[first+level];
@@ -309,12 +368,14 @@ public:
         const auto barrier=transition(texture.get(),D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
         upload_list_->ResourceBarrier(1,&barrier);
         staging_used_+=total;uploads_pending_=true;
-        const uint32_t slot=uint32_t(texture_resources_.size());
-        D3D12_CPU_DESCRIPTOR_HANDLE handle=srv_heap_->GetCPUDescriptorHandleForHeapStart();
-        handle.ptr+=size_t(slot)*srv_size_;
-        device_->CreateShaderResourceView(texture.get(),nullptr,handle);
-        texture_resources_.push_back(texture);
-        textures_[hash]={slot,first};
+        if(new_view) {
+            D3D12_CPU_DESCRIPTOR_HANDLE handle=srv_heap_->GetCPUDescriptorHandleForHeapStart();
+            handle.ptr+=size_t(slot)*srv_size_;
+            device_->CreateShaderResourceView(texture.get(),nullptr,handle);
+        }
+        TextureEntry entry;
+        entry.slot=slot;entry.first_lod=first;entry.shape=shape;entry.last_use=++texture_use_clock_;
+        textures_[hash]=entry;
         texture_bytes_+=total;
     }
 
@@ -342,7 +403,8 @@ public:
                     if(!missing_texture_logged_){missing_texture_logged_=true;std::fprintf(stderr,"D3D12: triangle skipped, texture %016llx was never defined\n",(unsigned long long)s.tex[unit].hash);}
                     ++skipped_masked_;return;
                 }
-                const auto& entry=found->second;
+                auto& entry=found->second;
+                entry.last_use=++texture_use_clock_;
                 op.srv[unit]=entry.slot;
                 (unit?op.constants.miplevel1:op.constants.miplevel0)=entry.first_lod;
             }
@@ -581,8 +643,6 @@ private:
         if(FAILED(hr))throw std::runtime_error(std::string("root signature: ")+(error?static_cast<const char*>(error->GetBufferPointer()):"?"));
         check(device_->CreateRootSignature(0,blob->GetBufferPointer(),blob->GetBufferSize(),__uuidof(ID3D12RootSignature),
             reinterpret_cast<void**>(root_.put())),"CreateRootSignature");
-        vs_=compile(voodoo_shader_source,sizeof voodoo_shader_source-1,"vs_main","vs_5_0");
-        ps_=compile(voodoo_shader_source,sizeof voodoo_shader_source-1,"ps_main","ps_5_0");
         // scanout pass: constants + one texture, full-screen triangle
         D3D12_ROOT_PARAMETER scanout_params[2]{};
         scanout_params[0].ParameterType=D3D12_ROOT_PARAMETER_TYPE_CBV;scanout_params[0].ShaderVisibility=D3D12_SHADER_VISIBILITY_PIXEL;
@@ -592,15 +652,44 @@ private:
         check(D3D12SerializeRootSignature(&scanout_desc,D3D_ROOT_SIGNATURE_VERSION_1,scanout_blob.put(),scanout_error.put()),"scanout root signature");
         check(device_->CreateRootSignature(0,scanout_blob->GetBufferPointer(),scanout_blob->GetBufferSize(),__uuidof(ID3D12RootSignature),
             reinterpret_cast<void**>(scanout_root_.put())),"CreateRootSignature");
-        const auto scanout_vs=compile(scanout_shader_source,sizeof scanout_shader_source-1,"vs_scanout","vs_5_0");
-        const auto scanout_ps=compile(scanout_shader_source,sizeof scanout_shader_source-1,"ps_scanout","ps_5_0");
+        Com<ID3DBlob> scanout_vs,scanout_ps;
+        // Compile all 4 Voodoo + scanout shaders in parallel.
+        gdl::pso::parallel_for(4,[&](size_t i){
+            switch(i){
+            case 0: vs_=compile(voodoo_shader_source,sizeof voodoo_shader_source-1,"vs_main","vs_5_0"); break;
+            case 1: ps_=compile(voodoo_shader_source,sizeof voodoo_shader_source-1,"ps_main","ps_5_0"); break;
+            case 2: scanout_vs=compile(scanout_shader_source,sizeof scanout_shader_source-1,"vs_scanout","vs_5_0"); break;
+            default: scanout_ps=compile(scanout_shader_source,sizeof scanout_shader_source-1,"ps_scanout","ps_5_0"); break;
+            }
+        });
+        gdl::pso::BuildScope build_scope;
         D3D12_GRAPHICS_PIPELINE_STATE_DESC sd{};
         sd.pRootSignature=scanout_root_.get();
         sd.VS={scanout_vs->GetBufferPointer(),scanout_vs->GetBufferSize()};sd.PS={scanout_ps->GetBufferPointer(),scanout_ps->GetBufferSize()};
         sd.SampleMask=~0u;sd.RasterizerState.FillMode=D3D12_FILL_MODE_SOLID;sd.RasterizerState.CullMode=D3D12_CULL_MODE_NONE;
         sd.PrimitiveTopologyType=D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;sd.NumRenderTargets=1;sd.RTVFormats[0]=color_format;sd.SampleDesc.Count=1;
         sd.BlendState.RenderTarget[0].RenderTargetWriteMask=D3D12_COLOR_WRITE_ENABLE_ALL;
-        check(device_->CreateGraphicsPipelineState(&sd,__uuidof(ID3D12PipelineState),reinterpret_cast<void**>(scanout_pso_.put())),"scanout pipeline");
+        check(gdl::pso::create_graphics(device_.get(),&sd,GDL_PSO_SITE,reinterpret_cast<void**>(scanout_pso_.put())),"scanout pipeline");
+        prewarm_pipelines();
+    }
+    // Prewarm common Voodoo PSO combinations in parallel so F10 stock view / non-scene mode has zero lazy PSO hitches.
+    void prewarm_pipelines() {
+        std::vector<uint32_t> keys;
+        keys.push_back(1u<<31);   // raw LFB pass
+        const uint32_t blends_non_exact[3]={0,1,3};
+        const uint32_t blend_count=exact_?1u:3u;
+        for(uint32_t bi=0;bi<blend_count;++bi) {
+            const uint32_t blend=blends_non_exact[bi];
+            for(uint32_t func=0;func<8;++func) {
+                // color write on (depth write off/on) + depth-only (color write off, depth write on)
+                keys.push_back(blend|(func<<2)|(0u<<5)|(1u<<6));
+                keys.push_back(blend|(func<<2)|(1u<<5)|(1u<<6));
+                if(blend==0) keys.push_back(blend|(func<<2)|(1u<<5)|(0u<<6));
+            }
+        }
+        std::vector<Com<ID3D12PipelineState>> built(keys.size());
+        gdl::pso::parallel_for(keys.size(),[&](size_t i){ built[i]=build_pipeline(keys[i]); });
+        for(size_t i=0;i<keys.size();++i) pipelines_.emplace(keys[i],std::move(built[i]));
     }
     // Shader bytecode is cached on disk, keyed by a hash of the source, entry
     // point, target and debug view, so D3DCompile runs once per shader version
@@ -625,13 +714,13 @@ private:
             else cache_file=std::filesystem::temp_directory_path(ec)/name;
             if(!cache_file.parent_path().empty())std::filesystem::create_directories(cache_file.parent_path(),ec);
             if(!ec) {
-                std::ifstream in(cache_file,std::ios::binary|std::ios::ate);
-                const std::streamoff size=in?std::streamoff(in.tellg()):0;
-                if(size>0&&SUCCEEDED(D3DCreateBlob(SIZE_T(size),code.put()))) {
-                    in.seekg(0);
-                    in.read(static_cast<char*>(code->GetBufferPointer()),size);
-                    if(in){++shader_cache_hits_;return code;}
-                    code.reset();
+                const auto u8=cache_file.u8string();
+                const std::string cpath(reinterpret_cast<const char*>(u8.data()),u8.size());
+                std::string bytes;
+                if(gdl::shader_cache_read(cpath,bytes)&&gdl::shader_cache_valid_dxbc(bytes)&&SUCCEEDED(D3DCreateBlob(bytes.size(),code.put()))) {
+                    std::memcpy(code->GetBufferPointer(),bytes.data(),bytes.size());
+                    shader_cache_hits_.fetch_add(1,std::memory_order_relaxed);
+                    return code;
                 }
             }
         }
@@ -642,21 +731,14 @@ private:
             D3DCOMPILE_OPTIMIZATION_LEVEL3|D3DCOMPILE_ENABLE_STRICTNESS,0,code.put(),error.put());
         if(FAILED(hr))throw std::runtime_error(std::string("shader ")+entry+": "+(error?static_cast<const char*>(error->GetBufferPointer()):"compile failed"));
         if(use_cache&&!cache_file.empty()) {
-            // Write to a private name and rename, so a concurrent process never reads a partial file.
-            std::error_code ec;
-            auto temporary=cache_file;temporary+="."+std::to_string(GetCurrentProcessId());
-            bool written=false;
-            {
-                std::ofstream out(temporary,std::ios::binary);
-                out.write(static_cast<const char*>(code->GetBufferPointer()),std::streamsize(code->GetBufferSize()));
-                out.close();
-                written=!out.fail();
-            }
-            // A short write (disk full) must not become the cache entry: the next start would load a truncated blob.
-            if(written)std::filesystem::rename(temporary,cache_file,ec);
-            if(!written||ec)std::filesystem::remove(temporary,ec);
+            const auto u8=cache_file.u8string();
+            const std::string cpath(reinterpret_cast<const char*>(u8.data()),u8.size());
+            gdl::shader_cache_store(cpath,code->GetBufferPointer(),code->GetBufferSize());
         }
-        shader_compile_ms_+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-started).count();
+        {
+            std::lock_guard<std::mutex> lk(compile_stats_mutex_);
+            shader_compile_ms_+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-started).count();
+        }
         return code;
     }
 
@@ -673,9 +755,7 @@ private:
         const bool depth_write=(fbzmode>>10)&1,color_write=(fbzmode>>9)&1;
         return blend|(func<<2)|(uint32_t(depth_write)<<5)|(uint32_t(color_write)<<6);
     }
-    ID3D12PipelineState* pipeline(uint32_t key) {
-        auto found=pipelines_.find(key);
-        if(found!=pipelines_.end())return found->second.get();
+    Com<ID3D12PipelineState> build_pipeline(uint32_t key) const {
         static const D3D12_INPUT_ELEMENT_DESC layout[]={
             {"POSITION",0,DXGI_FORMAT_R32G32_FLOAT,0,0,D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA,0},
             {"TRIANGLE",0,DXGI_FORMAT_R32_UINT,0,8,D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA,0}};
@@ -707,8 +787,14 @@ private:
             d.DepthStencilState.DepthFunc=D3D12_COMPARISON_FUNC(func+1);   // Voodoo 0..7 = never..always
         }
         Com<ID3D12PipelineState> pso;
-        check(device_->CreateGraphicsPipelineState(&d,__uuidof(ID3D12PipelineState),reinterpret_cast<void**>(pso.put())),"CreateGraphicsPipelineState");
-        return (pipelines_[key]=pso).get();
+        check(gdl::pso::create_graphics(device_.get(),&d,GDL_PSO_SITE,reinterpret_cast<void**>(pso.put())),"CreateGraphicsPipelineState");
+        return pso;
+    }
+    ID3D12PipelineState* pipeline(uint32_t key) {
+        auto found=pipelines_.find(key);
+        if(found!=pipelines_.end())return found->second.get();
+        Com<ID3D12PipelineState> pso=build_pipeline(key);
+        return (pipelines_[key]=std::move(pso)).get();
     }
 
     bool same_state(const DrawState& s) const {
@@ -912,7 +998,9 @@ private:
     Com<ID3D12GraphicsCommandList> upload_list_;
     Context contexts_[context_count];
     unsigned current_=0;
-    uint64_t staging_used_=0,gpu_waits_=0,latches_=0,shader_cache_hits_=0;
+    uint64_t staging_used_=0,gpu_waits_=0,latches_=0;
+    std::atomic<uint64_t> shader_cache_hits_{0};
+    std::mutex compile_stats_mutex_;
     double shader_compile_ms_=0;
     bool uploads_pending_=false,missing_texture_logged_=false;
     Com<ID3D12RootSignature> scanout_root_;
@@ -937,8 +1025,11 @@ private:
     DrawState last_state_;
     bool last_state_valid_=false;
     uint32_t fog_[64]={};
-    struct TextureEntry { uint32_t slot=0,first_lod=0; };
+    struct TextureEntry { uint32_t slot=0,first_lod=0; uint64_t shape=0,last_use=0; };
     std::unordered_map<uint64_t,TextureEntry> textures_;
+    std::unordered_map<uint64_t,std::vector<uint32_t>> free_textures_;   // by shape: slots of evicted textures, resource kept
+    size_t free_texture_count_=0;
+    uint64_t texture_use_clock_=0,texture_epoch_=0,texture_evictions_=0;
     // Heaps before the resources placed in them: members are destroyed in reverse order.
     struct TextureAllocation { D3D12_RESOURCE_ALLOCATION_INFO info{}; bool small=false; };
     std::unordered_map<uint64_t,TextureAllocation> texture_allocations_;   // by shape (width, height, levels)

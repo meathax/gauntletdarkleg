@@ -117,6 +117,7 @@ struct Snapshot {
 // Simulation thread, at host polls. `nvram` may be null (not re-read this time).
 void poll(const Guest &guest, const uint8_t *nvram, size_t nvram_size, double now_seconds);
 Snapshot snapshot();
+uint32_t game_state(); // Same published state without copying the roster and select panels.
 // Thumbnail requests: when a hero's record is written the hub asks for one picture.
 // UI thread: take the pending request (empty when none) and later deliver it.
 struct CaptureRequest { bool valid = false; uint64_t id = 0; bool for_save = false; std::vector<std::string> keys; int player_colour = 0; };

@@ -148,6 +148,8 @@ struct FogLook {
     float cloud_cover = 0.50f;    // noise threshold of the wisps (lower = more of the sky covered)
     float cloud_size = 40.0f;     // units per noise tile (size of the banks)
     float cloud_far = 1.4f;       // the lower sheet shows where the surface lies beyond this x the focus depth (the island, a lower deck stay clear)
+    bool sky_lake = false;        // K1/K2 can frame a distant island while the hero is airborne
+    bool sky_decks = false;       // K3/K4 have a painted cloud sea far below the playable decks
     float glow_nort = 0.85f;      // the lights' glow limits without a ray-traced scene
     float plume = 1.0f;           // thin wisps rising from fires, crypts and lava, leaning with the shared wind (0 = none)
     float swamp = 1.0f;           // stagnant water (FogSourceKind::Swamp) tints the ground mist round it
@@ -306,6 +308,8 @@ inline FogLook fog_look(int realm, int level = -1) {
         l.air = 1.80f; open_air(0.54f, 0.48f);
         break;
     case 11: // Sky Citadels: sunlit cloud seas below & silver-gold wind wisps across the decks
+        l.sky_lake = level == 0 || level == 1;
+        l.sky_decks = level == 2 || level == 3;
         set(0.46f, 1.75f, 0.32f, 0.48f, 0.98f, 0.98f, 1.02f, 2.8f, 0.4f);
         shd(0.74f, 0.86f, 1.20f, 0.005f);
         hue2(1.10f, 0.98f, 0.86f, 0.38f);
@@ -513,9 +517,10 @@ public:
     // motion and material in a shader-resource state). Leaves the graphics root signature as ours.
     // At creation: the living fog's pipelines and maps, which its first frame (a level's intro) would otherwise create
     // (0.03-0.23 s of that frame, measured 2026-12-09).
-    void warm_fog(int level, bool rt) { FogParams fp; fp.level = level; fp.samples = 1; ensure_fog(fp, rt); }
+    void warm_fog(int level, bool rt, uint32_t samples = 1) { FogParams fp; fp.level = level; fp.samples = samples > 1 ? samples : 1u; ensure_fog(fp, rt); }
     void execute(ID3D12GraphicsCommandList* list, const VolumeParams& p, const VolumeScene& scene, ID3D12CommandQueue* queue) {
         if (p.volume <= 0 && p.contact <= 0) return;
+        if (win_empty(p.window)) return;               // no pixel to shade (the shaders divide by the window's size)
         read_timings(queue);
         const uint32_t ring = static_cast<uint32_t>(frame_ % kRing);
         Cb cb{};
@@ -525,7 +530,7 @@ public:
             // per screen area (4K: 2.25 rays per 1440p pixel) for a signal its temporal pass and 3x3 apply filter blur over the same
             // screen area. The shader reads contact.x > 1.5 as "2 rays". GDL_SCENE_CONTACT_DENSITY=0 keeps the full count.
             static const bool density = [] { const char* e = std::getenv("GDL_SCENE_CONTACT_DENSITY"); return !(e && *e == '0'); }();
-            const float px = static_cast<float>(std::max(1u, p.window[2] - p.window[0])) * static_cast<float>(std::max(1u, p.window[3] - p.window[1]));
+            const float px = static_cast<float>(std::max(1u, win_span(p.window[0], p.window[2]))) * static_cast<float>(std::max(1u, win_span(p.window[1], p.window[3])));
             if (density && cb.contact[0] > 1.5f && px > 2560.0f * 1440.0f * 1.1f) cb.contact[0] = 1.25f;
         }
         std::memcpy(cb_p_[ring], &cb, sizeof cb);
@@ -554,7 +559,7 @@ public:
             list->Dispatch((g.x + 7) / 8, (g.y + 7) / 8, 1);
         }
         list->EndQuery(qheap_.get(), D3D12_QUERY_TYPE_TIMESTAMP, 1);
-        const uint32_t gx = (p.window[2] - p.window[0] + 7) / 8, gy = (p.window[3] - p.window[1] + 7) / 8;
+        const uint32_t gx = (win_span(p.window[0], p.window[2]) + 7) / 8, gy = (win_span(p.window[1], p.window[3]) + 7) / 8;
         if (p.contact > 0 && gx && gy) {
             bb.move(contact_[0].get(), contact_st_[0], kUav);
             bb.flush(list);
@@ -626,6 +631,7 @@ public:
     // when its objects cannot be created (the caller switches the option off).
     void execute_fog(ID3D12GraphicsCommandList* list, const VolumeParams& p, const FogParams& fp, const VolumeScene* scene, ID3D12CommandQueue* queue) {
         if (p.volume <= 0 || fp.level <= 0 || !fp.colour) return;
+        if (win_empty(p.window)) return;               // no pixel to fog (the shaders divide by the window's size)
         ensure_fog(fp, scene != nullptr);
         read_fog_timings(queue);
         const uint32_t ring = static_cast<uint32_t>(fog_frame_ % kRing);
@@ -689,22 +695,24 @@ public:
         c.wind[2] = std::clamp(fp.mood_light, 0.0f, 1.0f);    // the key light in the fog follows the lighting mood
         c.tint[3] = 1.0f - std::clamp(look.air_max, 0.0f, 0.3f);   // the air never takes more than 14 percent (art pass 2: per realm, sky 22)
         c.cap[0] = 0.07f; c.cap[1] = 0.55f;      // art pass: air ambient 0.10 -> 0.07 (no flat lift), mist ambient 0.30 -> 0.55 (lit banks read)
-        c.cap[2] = fp.level >= 2 ? 6.0f : 4.0f; c.cap[3] = fp.level >= 2 ? 3.0f : 2.0f;
+        c.cap[2] = fp.level >= 2 ? 4.0f : 3.0f; c.cap[3] = fp.level >= 2 ? 3.0f : 2.0f;
         c.noise[2] = look.glow_air; c.noise[3] = look.glow_ground;
         if (!scene) { c.noise[2] *= look.glow_nort; c.noise[3] *= look.glow_nort; }   // art pass 3: without ray tracing the world does not show the lights the fog glows with
         const double s_air = 1.0 / 64.0, s_top = 1.0 / 44.0, s_wisp = 1.0 / 18.0;
         c.scale[0] = static_cast<float>(s_air); c.scale[1] = static_cast<float>(s_top); c.scale[2] = static_cast<float>(s_wisp);
         c.scale[3] = std::clamp(look.graze, 0.0f, 1.0f);
-        const auto wrap = [](double x) { return static_cast<float>(x - std::floor(x)); };
+        // Only wrap after every octave has travelled a whole number of tiles. Fractional
+        // frequencies otherwise jump when the base phase crosses zero, even with a wrap sampler.
+        const auto wrap = [](double x, double period = 1.0) { return static_cast<float>(x - period * std::floor(x / period)); };
         const double wx = fp.wind[0], wz = fp.wind[1];
         const double gnd_scale = 0.14 / std::max(1.0, static_cast<double>(look.wind_speed) * 0.55);
         const double tr = fp.wind_travel * gnd_scale, tr_air = fp.wind_travel * 0.18;
         c.off_air[0] = wrap(wx * tr_air * 1.3 * s_air); c.off_air[1] = 0.0f; c.off_air[2] = wrap(wz * tr_air * 1.3 * s_air);  // slow upper-air drift
-        c.off_gnd[0] = wrap(wx * tr * s_top); c.off_gnd[1] = wrap(wz * tr * s_top);
+        c.off_gnd[0] = wrap(wx * tr * s_top, 20); c.off_gnd[1] = wrap(wz * tr * s_top, 20); // rotated banks and 0.6x hue drift
         c.off_gnd[2] = wrap(tr * 1.15 * 0.62 * s_wisp); c.off_gnd[3] = wrap(tr * 0.08 * s_wisp);          // slow, tranquil mist cloud drift
         c.noise[0] = 0.55f - 0.24f * std::clamp(look.cover, 0.0f, 1.0f); c.noise[1] = 0.18f;
         c.wind[0] = fp.wind[0]; c.wind[1] = fp.wind[1];
-        c.off_ev[0] = wrap(fp.time * 0.0045); c.off_ev[1] = wrap(fp.time * 0.0020); c.off_ev[2] = wrap(fp.time * 0.0040);
+        c.off_ev[0] = wrap(fp.time * 0.0045); c.off_ev[1] = wrap(fp.time * 0.0035); c.off_ev[2] = wrap(fp.time * 0.0060, 50); // 1.94x wisps
         c.dbg[0] = static_cast<float>(fp.debug);
         c.dbg[1] = static_cast<float>(fp.ablate);
         c.dbg[2] = std::max(fp.smoke_along, 1.0f);   // fog sources pass: most a plume seen along its axis thickens
@@ -712,7 +720,7 @@ public:
         const uint32_t na = std::min<uint32_t>(fp.actor_count, 16), nb = std::min<uint32_t>(fp.blast_count, 8), ns = std::min<uint32_t>(fp.source_count, 16);
         c.counts[0] = static_cast<float>(na); c.counts[1] = static_cast<float>(nb); c.counts[2] = static_cast<float>(ns);
         c.counts[3] = std::max(look.pool_raise, 0.0f);                       // art pass 2
-        const float ww = static_cast<float>(std::max(1u, p.window[2] - p.window[0])), wh = static_cast<float>(std::max(1u, p.window[3] - p.window[1]));
+        const float ww = static_cast<float>(std::max(1u, win_span(p.window[0], p.window[2]))), wh = static_cast<float>(std::max(1u, win_span(p.window[1], p.window[3])));
         const uint32_t sgx = 32, sgy = static_cast<uint32_t>(std::clamp(std::lround(32.0f * wh / ww), 8l, 32l));
         c.scene[0] = static_cast<float>(sgx); c.scene[1] = static_cast<float>(sgy); c.scene[2] = 1.0f / sgx; c.scene[3] = 1.0f / sgy;
         const uint32_t fcur = fog_flow_cur_, fprev = fcur ^ 1u;
@@ -730,6 +738,11 @@ public:
         c.glow[3] = std::max(look.glow_rel, 0.0f);
         c.body[0] = std::clamp(look.rise, 0.2f, 1.5f); c.body[1] = std::clamp(look.even, 0.0f, 1.0f);    // mist pass
         c.body[2] = std::clamp(look.shelter, 0.0f, 1.5f); c.body[3] = std::clamp(look.stir, 0.0f, 3.0f);
+        c.range[0] = std::max(cb.screen[0] * cb.rtsize[2] / std::max(std::abs(cb.viewp[0]), 1.0f),
+                              cb.screen[1] * cb.rtsize[3] / std::max(std::abs(cb.viewp[1]), 1.0f));
+        c.range[1] = hist ? fog_near_ : cb.vol[2];
+        c.range[2] = cb.vol[1] / std::log2((hist ? fog_far_ : far_z) / c.range[1]);
+        c.range[3] = look.sky_decks && p.has_floor ? 1.0f : 0.0f;
         c.day[0] = std::max(look.day_pale, 0.0f); c.day[1] = std::clamp(look.day_near, 0.0f, 1.0f);    // art pass 3
         c.day[2] = std::clamp(look.haze, 0.0f, 0.9f); c.day[3] = std::clamp(look.air_floor, 0.0f, 1.0f);
         c.cap[0] = std::max(look.air_cap, 0.0f);
@@ -739,7 +752,7 @@ public:
         c.cloud2[2] = 1.0f / std::max(look.cloud_size, 1.0f); c.cloud2[3] = look.cloud_above > 0.0f ? std::clamp(look.cloud_upper, 0.0f, 1.0f) : 0.0f;
         {   // the sheets drift along the wind in their own frame (stretched 0.55 along it): the lower at 1.6 x the wind, the upper 2.2 x
             const double cs = 0.55 / std::max(static_cast<double>(look.cloud_size), 1.0);
-            c.off_air[3] = wrap(tr * 1.6 * cs); c.off_ev[3] = wrap(tr * 2.2 * cs);
+            c.off_air[3] = wrap(tr * 1.6 * cs, 10); c.off_ev[3] = wrap(tr * 2.2 * cs, 10); // 2.7x cloud detail
         }
         c.cloud3[0] = std::max(look.cloud_far, 0.0f);
         {   // fog layer pass: the swamp mist's hue
@@ -764,7 +777,7 @@ public:
             for (int i = 0; i < 3; ++i) { c.flash[0][i] = fp.flash[i]; c.flash[1][i] = fp.flash_rgb[i]; }
             c.flash[0][3] = std::max(fp.flash[3], 1.0f); c.flash[1][3] = std::clamp(fp.flash_rgb[3], 0.0f, 2.0f);
         }
-        c.cloud3[1] = wrap(fp.time * 0.55 * 0.6 / 7.0); c.cloud3[2] = std::max(look.plume, 0.0f);   // smoke pass: plumes rise gently at 0.55 units / s
+        c.cloud3[1] = wrap(fp.time * 0.55 * 0.6 / 7.0, 100); c.cloud3[2] = std::max(look.plume, 0.0f);   // smoke rises at 0.55 units / s, 2.11x detail
         for (uint32_t i = 0; i < na; ++i) {
             const FogActor& a = fp.actors[i];
             const float v[8] = {a.pos[0], a.pos[1], a.pos[2], a.radius, a.vel[0], a.vel[1], a.vel[2], a.strength};
@@ -881,7 +894,7 @@ public:
         list->Dispatch(((w_ + 1) / 2 + 7) / 8, ((h_ + 1) / 2 + 7) / 8, 1);
         if (maps_hist) {
             list->SetPipelineState(fog_splat_[ms].get());
-            list->Dispatch((p.window[2] - p.window[0] + 31u) / 32u, (p.window[3] - p.window[1] + 31u) / 32u, 1);
+            list->Dispatch((win_span(p.window[0], p.window[2]) + 31u) / 32u, (win_span(p.window[1], p.window[3]) + 31u) / 32u, 1);
         }
         {
             D3D12_RESOURCE_BARRIER b[5]{};
@@ -902,7 +915,7 @@ public:
             list->SetPipelineState(fog_map_.get());
             map_pass(0, 0, kFogScratchA, kFogScratchA);
             list->SetPipelineState(fog_splat_[ms].get());
-            list->Dispatch((p.window[2] - p.window[0] + 7u) / 8u, (p.window[3] - p.window[1] + 7u) / 8u, 1);
+            list->Dispatch((win_span(p.window[0], p.window[2]) + 7u) / 8u, (win_span(p.window[1], p.window[3]) + 7u) / 8u, 1);
             ID3D12Resource* rs[2] = {fog_acc_.get(), fog_scratch_[1].get()};
             uav_barriers(list, rs, 2);
         }
@@ -982,6 +995,7 @@ public:
         fog_org_[0] = org[0]; fog_org_[1] = org[1];
         fog_ok_ = true;
         fog_grid_ = g;
+        fog_near_ = cb.vol[2]; fog_far_ = far_z;
         std::memcpy(fog_window_, p.window, sizeof fog_window_);
         ++fog_frame_;
     }
@@ -1098,6 +1112,9 @@ private:
         qbuf_[ring]->Unmap(0, &wr);
     }
 
+    // extent of a window axis; 0 (not an unsigned wrap) for an empty or inverted window
+    static uint32_t win_span(uint32_t lo, uint32_t hi) { return hi > lo ? hi - lo : 0u; }
+    static bool win_empty(const uint32_t w[4]) { return w[2] <= w[0] || w[3] <= w[1]; }
     static void norm3(float v[3]) { const float l = std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]); if (l > 1e-9f) { v[0] /= l; v[1] /= l; v[2] /= l; } }
 
     Grid fill_constants(Cb& cb, const VolumeParams& p, uint32_t ring) {
@@ -1147,7 +1164,7 @@ private:
         static const uint32_t gx_of[4] = {0, 80, 128, 192}, gz_of[4] = {0, 24, 40, 64}, rays_of[4] = {0, 1, 2, 3};
         Grid g;
         if (lv > 0) {
-            const float ww = static_cast<float>(std::max(1u, p.window[2] - p.window[0])), wh = static_cast<float>(std::max(1u, p.window[3] - p.window[1]));
+            const float ww = static_cast<float>(std::max(1u, win_span(p.window[0], p.window[2]))), wh = static_cast<float>(std::max(1u, win_span(p.window[1], p.window[3])));
             g.x = gx_of[lv];
             g.y = static_cast<uint32_t>(std::clamp(std::lround(g.x * wh / ww), 8l, static_cast<long>(kMaxGridY)));
             g.z = gz_of[lv];
@@ -1268,6 +1285,7 @@ private:
         float water_top[2][4];
         float water_n[4];
         float body[4];                                    // mist pass: lf_body
+        float range[4];                                   // lf_range: pixel size, previous slice mapping, sky decks
     };
     static void transition(ID3D12GraphicsCommandList* cmd, ID3D12Resource* r, D3D12_RESOURCE_STATES from, D3D12_RESOURCE_STATES to) {
         D3D12_RESOURCE_BARRIER b{};
@@ -1390,6 +1408,7 @@ private:
     uint32_t fog_n_ = 128, fog_flow_cur_ = 0;
     int fog_cell_level_ = 0, fog_org_[2] = {0, 0};
     float fog_base_y_ = 0.0f;
+    float fog_near_ = 0.0f, fog_far_ = 0.0f;
     uint64_t fog_frame_ = 0;
     Grid fog_grid_;
     uint32_t fog_window_[4] = {};

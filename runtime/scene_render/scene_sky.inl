@@ -34,7 +34,8 @@
 
     // The scene shader text for the sky option: with it off the text is returned as it is (the arcade shader is untouched);
     // with it on, a Catmull-Rom backdrop sampler (scene_sky_shaders.h) is spliced in and the two texture fetches of
-    // colour_base() call it. A missing anchor (the shader changed) leaves the text as it is and disables the upscaling.
+    // colour_base() call it: the far painted ring's low-res light maps are magnified as much as its colour texture, so both
+    // get the upscaling. A missing anchor (the shader changed) leaves the text as it is and disables the upscaling.
     std::string sky_backdrop_source(std::string source) {
         sky_backdrop_on = false;
         const int level = sky_level_wanted();
@@ -43,10 +44,11 @@
         static const char* const f0 = "t = sample_tex(tex0, uv, gx, gy, (flags & F_CLAMP_S0) != 0, (flags & F_CLAMP_T0) != 0);";
         static const char* const f1 = "float4 l = sample_tex(tex1, i.uv2, ddx(i.uv2), ddy(i.uv2), (flags & F_CLAMP_S1) != 0, (flags & F_CLAMP_T1) != 0);";
         const size_t a = source.find(anchor), p0 = source.find(f0), p1 = source.find(f1);
-        if (a == std::string::npos || p0 == std::string::npos || p1 == std::string::npos) {
+        if (a == std::string::npos || p0 == std::string::npos || p1 == std::string::npos || p1 < p0) {
             std::fprintf(stderr, "scene renderer: sky backdrop upscaling not available (scene shader anchors moved)\n");
             return source;
         }
+        // the later anchor first, so p0 stays valid
         source.replace(p1, std::strlen(f1), "float4 l = sample_tex_far(tex1, i.uv2, ddx(i.uv2), ddy(i.uv2), (flags & F_CLAMP_S1) != 0, (flags & F_CLAMP_T1) != 0, i);");
         source.replace(p0, std::strlen(f0), "t = sample_tex_far(tex0, uv, gx, gy, (flags & F_CLAMP_S0) != 0, (flags & F_CLAMP_T0) != 0, i);");
         source.insert(a, kSkyBackdropHlsl);
@@ -166,6 +168,9 @@
         for (int k = 0; k < 3; ++k) s.light_view[k] = f.state.light_vec[k];
         s.realm = q.realm;
         s.level = static_cast<int>(ram.u32(0x8021CBE8u) & 255u);
+        s.weather_kind = cur_weather.kind;
+        s.weather_strength = cur_weather.intensity;
+        s.lightning = cur_lightning;
         s.game_fog = opt.fog && f.state.fog_on;
         s.void_known = sky_table_valid && sky_table[16][3] > 0.5f; s.void_y = sky_table[17][3];
         s.distance_max = draw_mode >= kDrawMax;   // draw distance max: the aerial perspective is the distance fade

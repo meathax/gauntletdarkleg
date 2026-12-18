@@ -1,10 +1,15 @@
 // Background castle checkpoint refresh (runtime/castle_boot_cache.h).
 #include "castle_boot_cache.h"
+#include <algorithm>
 #include <chrono>
+#include <cstdint>
 #include <cstdlib>
+#include <cwchar>
+#include <string_view>
 #include <fstream>
 #include <iterator>
 #include <mutex>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
@@ -22,6 +27,12 @@
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#ifdef __APPLE__
+#include <cstdint>
+#include <crt_externs.h>
+#include <libproc.h>
+#include <mach-o/dyld.h>
+#endif
 extern char **environ;
 #endif
 
@@ -41,6 +52,53 @@ void castle_pending_mark(const std::filesystem::path& cache,const std::string& k
     std::ofstream out(pending_path(cache),std::ios::binary|std::ios::trunc);
     out<<key<<'\n'<<(pid?pid:current_pid())<<'\n';
 }
+void castle_pending_heartbeat(const std::filesystem::path& cache) {
+    const auto p=pending_path(cache);
+    std::ifstream in(p,std::ios::binary);std::string key;unsigned long pid=0;in>>key>>pid;in.close();
+    std::error_code ec;
+    if(pid==current_pid())std::filesystem::last_write_time(p,std::filesystem::file_time_type::clock::now(),ec);
+}
+namespace {
+// CPU time a process has used so far in seconds, or -1 when it cannot be read.
+double process_cpu_seconds(unsigned long pid) {
+#ifdef _WIN32
+    HANDLE process=OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,FALSE,DWORD(pid));
+    if(!process)return -1;
+    FILETIME created,ended,kernel,user;double seconds=-1;
+    const auto ticks=[](const FILETIME& t){return double((uint64_t(t.dwHighDateTime)<<32)|t.dwLowDateTime);};
+    if(GetProcessTimes(process,&created,&ended,&kernel,&user))seconds=(ticks(kernel)+ticks(user))*1e-7;
+    CloseHandle(process);
+    return seconds;
+#elif defined(__linux__)
+    std::ifstream in("/proc/"+std::to_string(pid)+"/stat");
+    const std::string stat((std::istreambuf_iterator<char>(in)),std::istreambuf_iterator<char>());
+    const auto close=stat.rfind(')');   // the program name can hold spaces and parentheses
+    if(close==std::string::npos||close+2>stat.size())return -1;
+    std::istringstream fields(stat.substr(close+2));std::string field;unsigned long long user=0,kernel=0;
+    for(int i=3;i<=15&&(fields>>field);++i){if(i==14)user=std::strtoull(field.c_str(),nullptr,10);if(i==15)kernel=std::strtoull(field.c_str(),nullptr,10);}
+    const long hz=sysconf(_SC_CLK_TCK);
+    return hz>0?double(user+kernel)/double(hz):-1;
+#else
+    (void)pid;return -1;
+#endif
+}
+}
+double castle_pending_quiet_seconds(const std::filesystem::path& cache) {
+    const auto p=pending_path(cache);
+    std::error_code ec;
+    const auto written=std::filesystem::last_write_time(p,ec);
+    if(ec)return 1e9;
+    const double file_quiet=std::chrono::duration<double>(std::filesystem::file_time_type::clock::now()-written).count();
+    std::ifstream in(p,std::ios::binary);std::string key;unsigned long pid=0;in>>key>>pid;in.close();
+    const double cpu=pid&&pid!=current_pid()?process_cpu_seconds(pid):-1;
+    if(cpu<0)return file_quiet;
+    // The preparer's CPU time as last seen; a change (or a different preparer) is progress.
+    static std::mutex m;static unsigned long seen_pid=0;static double seen_cpu=-1;static std::chrono::steady_clock::time_point seen_at;
+    std::lock_guard<std::mutex> lock(m);
+    const auto now=std::chrono::steady_clock::now();
+    if(pid!=seen_pid||cpu!=seen_cpu){seen_pid=pid;seen_cpu=cpu;seen_at=now;}
+    return std::min(file_quiet,std::chrono::duration<double>(now-seen_at).count());
+}
 void castle_pending_clear(const std::filesystem::path& cache) {
     const auto p=pending_path(cache);
     std::ifstream in(p,std::ios::binary);std::string key;unsigned long pid=0;in>>key>>pid;in.close();
@@ -49,6 +107,29 @@ void castle_pending_clear(const std::filesystem::path& cache) {
 }
 
 namespace {
+#ifndef _WIN32
+// File name of a process's program, empty when it cannot be read (ended or zombie process, another user's, or a
+// system without the query).
+std::string program_name(pid_t pid) {
+    std::string path;
+#if defined(__APPLE__)
+    char buf[PROC_PIDPATHINFO_MAXSIZE];
+    const int n=proc_pidpath(int(pid),buf,sizeof buf);
+    if(n>0)path.assign(buf,size_t(n));
+#elif defined(__linux__)
+    std::error_code ec;
+    const auto exe=std::filesystem::read_symlink("/proc/"+std::to_string(static_cast<long long>(pid))+"/exe",ec);
+    if(!ec)path=exe.string();
+    // The link of a program replaced on disk while it runs (an update) carries this suffix.
+    const std::string gone=" (deleted)";
+    if(path.size()>gone.size()&&path.compare(path.size()-gone.size(),gone.size(),gone)==0)path.resize(path.size()-gone.size());
+#else
+    (void)pid;
+#endif
+    const auto slash=path.find_last_of('/');
+    return slash==std::string::npos?path:path.substr(slash+1);
+}
+#endif
 // 0: no preparer for this key, 1: it finished within the timeout, 2: it is still running.
 int pending_state(const std::filesystem::path& cache,const std::string& key,unsigned timeout_ms) {
     const auto p=pending_path(cache);
@@ -71,8 +152,19 @@ int pending_state(const std::filesystem::path& cache,const std::string& key,unsi
     CloseHandle(process);
     return state;
 #else
+    // Only a preparer started from this same program: a stale file whose process id now belongs to something else
+    // is never waited for. The file name is compared, not the whole path (an AppImage mounts at a new path on each
+    // start); a name that cannot be read (a zombie child, reaped below) is not grounds to refuse.
+    {
+        const std::string mine=program_name(getpid()),theirs=program_name(pid_t(pid));
+        if(!mine.empty()&&!theirs.empty()&&mine!=theirs)return 0;
+    }
     const auto end=std::chrono::steady_clock::now()+std::chrono::milliseconds(timeout_ms);
     while(kill(pid_t(pid),0)==0) {
+        // A preparer this process started and that has ended stays a zombie until reaped, and kill() still
+        // succeeds on a zombie: reap it here (no effect on a process that is not our child).
+        int status=0;
+        if(waitpid(pid_t(pid),&status,WNOHANG)==pid_t(pid))return 1;
         std::error_code ec;
         if(!std::filesystem::exists(p,ec))return 1;
         if(std::chrono::steady_clock::now()>=end)return 2;
@@ -104,7 +196,9 @@ bool castle_pending_active(const std::filesystem::path& cache,const std::string&
 }
 
 namespace {
-int spawn_self(const std::vector<std::string>& args,bool wait,unsigned timeout_ms,unsigned long *child);
+// What a child gets on top of this process's environment: name, value ("" removes the variable).
+using EnvChanges=std::vector<std::pair<std::string,std::string>>;
+int spawn_self(const std::vector<std::string>& args,const EnvChanges& env,bool wait,unsigned timeout_ms,unsigned long *child);
 // The detached children this process started (wait=false), for background_children_stop().
 std::mutex g_children_mutex;
 #ifdef _WIN32
@@ -112,6 +206,77 @@ std::vector<HANDLE> g_children;
 #else
 std::vector<pid_t> g_children;
 #endif
+
+// Variables that only configure the presented picture. A child started here never presents one (it runs --headless),
+// but a player's process has already put its renderer settings into its own environment (main.cpp
+// bridge_renderer_settings, GDL_STREAMLINE_ALWAYS) before it starts one, and the child inherited all of them
+// (2026-12-17 audit c_boot-2/s_boot-2): upscaler, Streamline, frame generation, Reflex, HDR, CRT and the scene
+// renderer's picture options are dropped. None of them reaches guest state: the Voodoo renderer (GDL_RENDER*), the
+// widescreen gameplay rules (GDL_WIDE_*, GDL_SCENE_ASPECT) and everything else stay as the parent has them, so a
+// child's checkpoint is the one the parent's own start-up would make (a launcher --prepare child, started without
+// any of these, always made them so).
+// GDL_SCENE_SOURCE stays: with it the scene source takes the picture over from the Voodoo GPU backend (source A,
+// live_renderer.cpp b_suppresses_a), which a headless child then never creates. Measured 2026-12-17 (castle-only
+// child, gpu renderer): kept, peak working set 300-304 MB and 14.6-16.7 s CPU; dropped, 736-741 MB and 16.6-20.1 s.
+bool presentation_only(std::string_view name) {
+    const auto upper=[](char c){return c>='a'&&c<='z'?char(c-'a'+'A'):c;};
+    const auto starts=[&](std::string_view prefix) {
+        if(name.size()<prefix.size())return false;
+        for(size_t i=0;i<prefix.size();++i)if(upper(name[i])!=prefix[i])return false;
+        return true;
+    };
+    const auto is=[&](std::string_view whole){return name.size()==whole.size()&&starts(whole);};
+    if(starts("GDL_SCENE_"))return !is("GDL_SCENE_ASPECT")&&!is("GDL_SCENE_SOURCE");
+    for(const std::string_view prefix:{"GDL_UPSCALER","GDL_DLSS_","GDL_STREAMLINE","GDL_FRAMEGEN","GDL_REFLEX","GDL_HDR","GDL_CRT"})
+        if(starts(prefix))return true;
+    return false;
+}
+bool same_name(std::string_view a,std::string_view b) {
+    if(a.size()!=b.size())return false;
+#ifdef _WIN32
+    // Windows environment names ignore case.
+    for(size_t i=0;i<a.size();++i){const char x=a[i]>='a'&&a[i]<='z'?char(a[i]-32):a[i],y=b[i]>='a'&&b[i]<='z'?char(b[i]-32):b[i];if(x!=y)return false;}
+    return true;
+#else
+    return a==b;
+#endif
+}
+// The child's whole environment, built here and handed to the process creation. This process's own environment is
+// never changed for a child: it used to be set and restored around the spawn with _putenv_s, which raced every other
+// thread (the attract-demo scan spawns from a worker; an option preview child started meanwhile inherited the job
+// variables, GDL_NO_MESSAGE_BOX silenced this process's error boxes, and a getenv pointer held elsewhere was freed).
+std::vector<std::string> child_environment(const EnvChanges& changes) {
+    std::vector<std::string> entries;
+    const auto keep=[&](std::string entry) {
+        // A Windows drive-directory entry ("=C:=C:\dir") starts with '=': its name runs to the second '='.
+        const size_t eq=entry.find('=',1);
+        const std::string_view name(entry.data(),eq==std::string::npos?entry.size():eq);
+        if(name.empty()||presentation_only(name))return;
+        for(const auto& [k,v]:changes)if(same_name(name,k))return;
+        entries.push_back(std::move(entry));
+    };
+#ifdef _WIN32
+    if(wchar_t* block=GetEnvironmentStringsW()) {
+        for(const wchar_t* p=block;*p;p+=wcslen(p)+1) {
+            const std::wstring wide(p);
+            const int n=WideCharToMultiByte(CP_UTF8,0,wide.data(),int(wide.size()),nullptr,0,nullptr,nullptr);
+            std::string entry(size_t(n>0?n:0),'\0');
+            if(n>0)WideCharToMultiByte(CP_UTF8,0,wide.data(),int(wide.size()),entry.data(),n,nullptr,nullptr);
+            keep(std::move(entry));
+        }
+        FreeEnvironmentStringsW(block);
+    }
+#else
+    for(char** p=environ;p&&*p;++p)keep(*p);
+#endif
+    for(const auto& [k,v]:changes)if(!v.empty())entries.push_back(k+'='+v);
+#ifdef _WIN32
+    // CreateProcessW wants the block sorted by name, case-insensitively.
+    const auto key=[](const std::string& e){const size_t eq=e.find('=',1);std::string n=e.substr(0,eq);for(char& c:n)if(c>='a'&&c<='z')c=char(c-32);return n;};
+    std::stable_sort(entries.begin(),entries.end(),[&](const std::string& a,const std::string& b){return key(a)<key(b);});
+#endif
+    return entries;
+}
 }
 void background_children_stop() {
     std::lock_guard<std::mutex> lock(g_children_mutex);
@@ -122,52 +287,25 @@ void background_children_stop() {
 #endif
     g_children.clear();
 }
-int castle_refresh_spawn(const std::vector<std::string>& args,bool wait,unsigned timeout_ms,unsigned long *child) {
+int castle_refresh_spawn(const std::vector<std::string>& args,bool wait,unsigned timeout_ms,unsigned long *child,bool flyovers) {
     // This program, without a window: it boots unseen to the castle, writes the checkpoint for the current
     // saves, and exits without writing saves. args empty: this process's own command line.
-    // Only the child gets the two switches: this process (a running player) must keep its own environment,
-    // otherwise GDL_NO_MESSAGE_BOX would stay set here and silence its later error boxes.
-    static const char *const names[2]={"GDL_PREPARE_CASTLE_CACHE","GDL_NO_MESSAGE_BOX"};
-    static const char *const values[2]={"background","1"};
-    std::pair<bool,std::string> saved[2];
-    for(int i=0;i<2;++i){const char* old=std::getenv(names[i]);saved[i]={old!=nullptr,old?old:""};}
-    const auto set_env=[](const char* name,const char* value,bool present)->bool {
-#ifdef _WIN32
-        return _putenv_s(name,present?value:"")==0;
-#else
-        return (present?setenv(name,value,1):unsetenv(name))==0;
-#endif
-    };
-    int r=-1;
-    if(set_env(names[0],values[0],true)&&set_env(names[1],values[1],true))r=spawn_self(args,wait,timeout_ms,child);
-    for(int i=0;i<2;++i)set_env(names[i],saved[i].second.c_str(),saved[i].first);
-    return r;
+    // Only the child gets the switches (child_environment). The sound design map is the player's: a castle or
+    // fly-over checkpoint is taken on the title and in the attract, where the map never arms its DCS filter
+    // (sound_engine.cpp: armed only in play), so the child does not load its 858 MB (main.cpp turns it off there).
+    EnvChanges env={{"GDL_PREPARE_CASTLE_CACHE","background"},{"GDL_NO_MESSAGE_BOX","1"},{"GDL_SOUND_MAP",""}};
+    if(!flyovers)env.push_back({"GDL_NO_FLYOVER_BOOT","1"});
+    return spawn_self(args,env,wait,timeout_ms,child);
 }
 int background_spawn(const std::vector<std::string>& args,const std::vector<std::pair<std::string,std::string>>& env,
                      bool wait,unsigned timeout_ms,unsigned long *child) {
     // The child gets `env` (and never the castle preparer's switch); this process keeps its own environment.
-    std::vector<std::pair<std::string,std::string>> all=env;all.push_back({"GDL_PREPARE_CASTLE_CACHE",""});all.push_back({"GDL_NO_MESSAGE_BOX","1"});
-    std::vector<std::pair<std::string,std::pair<bool,std::string>>> saved;
-    for(const auto& [k,v]:all) {
-        const char* old=std::getenv(k.c_str());saved.push_back({k,{old!=nullptr,old?old:""}});
-#ifdef _WIN32
-        _putenv_s(k.c_str(),v.c_str());
-#else
-        if(v.empty())unsetenv(k.c_str());else setenv(k.c_str(),v.c_str(),1);
-#endif
-    }
-    const int r=spawn_self(args,wait,timeout_ms,child);
-    for(const auto& [k,old]:saved) {
-#ifdef _WIN32
-        _putenv_s(k.c_str(),old.first?old.second.c_str():"");
-#else
-        if(old.first)setenv(k.c_str(),old.second.c_str(),1);else unsetenv(k.c_str());
-#endif
-    }
-    return r;
+    EnvChanges all=env;all.push_back({"GDL_PREPARE_CASTLE_CACHE",""});all.push_back({"GDL_NO_MESSAGE_BOX","1"});
+    return spawn_self(args,all,wait,timeout_ms,child);
 }
 namespace {
-int spawn_self(const std::vector<std::string>& args,bool wait,unsigned timeout_ms,unsigned long *child) {
+int spawn_self(const std::vector<std::string>& args,const EnvChanges& env,bool wait,unsigned timeout_ms,unsigned long *child) {
+    const std::vector<std::string> environment=child_environment(env);
 #ifdef _WIN32
     wchar_t program[32768];const DWORD m=GetModuleFileNameW(nullptr,program,DWORD(std::size(program)));
     if(!m||m>=std::size(program))return -1;
@@ -178,12 +316,22 @@ int spawn_self(const std::vector<std::string>& args,bool wait,unsigned timeout_m
         for(const auto& a:args)append_quoted(command,std::filesystem::u8path(a).wstring());
     }
     append_quoted(command,L"--headless");
+    std::wstring block;
+    for(const auto& e:environment) {
+        const int n=MultiByteToWideChar(CP_UTF8,0,e.data(),int(e.size()),nullptr,0);
+        if(n<=0)continue;
+        const size_t at=block.size();block.resize(at+size_t(n));
+        MultiByteToWideChar(CP_UTF8,0,e.data(),int(e.size()),block.data()+at,n);
+        block+=L'\0';
+    }
+    if(block.empty())block+=L'\0';   // an empty block is still two terminating zeros
+    block+=L'\0';
     STARTUPINFOW startup{};startup.cb=sizeof startup;
     PROCESS_INFORMATION info{};
     const DWORD flags=CREATE_NO_WINDOW|CREATE_UNICODE_ENVIRONMENT|(wait?0:BELOW_NORMAL_PRIORITY_CLASS);
     // Leave the launcher's job when allowed, so closing the launcher does not cut a background refresh short.
-    BOOL ok=!wait&&CreateProcessW(program,command.data(),nullptr,nullptr,FALSE,flags|CREATE_BREAKAWAY_FROM_JOB,nullptr,nullptr,&startup,&info);
-    if(!ok)ok=CreateProcessW(program,command.data(),nullptr,nullptr,FALSE,flags,nullptr,nullptr,&startup,&info);
+    BOOL ok=!wait&&CreateProcessW(program,command.data(),nullptr,nullptr,FALSE,flags|CREATE_BREAKAWAY_FROM_JOB,block.data(),nullptr,&startup,&info);
+    if(!ok)ok=CreateProcessW(program,command.data(),nullptr,nullptr,FALSE,flags,block.data(),nullptr,&startup,&info);
     if(!ok)return -1;
     if(child)*child=info.dwProcessId;
     int result=0;
@@ -197,22 +345,50 @@ int spawn_self(const std::vector<std::string>& args,bool wait,unsigned timeout_m
     else{std::lock_guard<std::mutex> lock(g_children_mutex);g_children.push_back(info.hProcess);}
     return result;
 #else
-    std::error_code ec;const auto self=std::filesystem::read_symlink("/proc/self/exe",ec);
-    if(ec)return -1;
+    std::string path;
     std::vector<std::string> all;
+#ifdef __APPLE__
+    // macOS has no /proc: the program path and the original arguments come from dyld and the C runtime.
+    {
+        std::string buf(4096,'\0');
+        uint32_t size=uint32_t(buf.size());
+        if(_NSGetExecutablePath(buf.data(),&size)!=0) {       // too small: size now holds what is needed
+            buf.assign(size_t(size)+1,'\0');
+            size=uint32_t(buf.size());
+            if(_NSGetExecutablePath(buf.data(),&size)!=0)return -1;
+        }
+        path=buf.c_str();
+    }
+    if(path.empty())return -1;
+    if(args.empty()) {
+        char ***const argvp=_NSGetArgv();
+        int *const argcp=_NSGetArgc();
+        if(argvp&&*argvp&&argcp)for(int i=0;i<*argcp&&(*argvp)[i];++i)all.emplace_back((*argvp)[i]);
+        if(all.empty())return -1;
+    }
+#else
+    {
+        std::error_code ec;const auto self=std::filesystem::read_symlink("/proc/self/exe",ec);
+        if(ec)return -1;
+        path=self.string();
+    }
     if(args.empty()) {
         std::ifstream cmd("/proc/self/cmdline",std::ios::binary);std::string arg;
         while(std::getline(cmd,arg,'\0'))all.push_back(arg);
         if(all.empty())return -1;
-    } else {all.push_back(self.string());all.insert(all.end(),args.begin(),args.end());}
+    }
+#endif
+    if(!args.empty()){all.push_back(path);all.insert(all.end(),args.begin(),args.end());}
     all.push_back("--headless");
     std::vector<char*> argv;for(auto& a:all)argv.push_back(a.data());argv.push_back(nullptr);
     posix_spawnattr_t attr;posix_spawnattr_init(&attr);
 #ifdef POSIX_SPAWN_SETSID
     if(!wait)posix_spawnattr_setflags(&attr,POSIX_SPAWN_SETSID);
 #endif
-    pid_t pid=0;const std::string path=self.string();
-    const int r=posix_spawn(&pid,path.c_str(),nullptr,&attr,argv.data(),environ);
+    std::vector<std::string> env_strings=environment;
+    std::vector<char*> envp;for(auto& e:env_strings)envp.push_back(e.data());envp.push_back(nullptr);
+    pid_t pid=0;
+    const int r=posix_spawn(&pid,path.c_str(),nullptr,&attr,argv.data(),envp.data());
     posix_spawnattr_destroy(&attr);
     if(r!=0)return -1;
     if(child)*child=static_cast<unsigned long>(pid);

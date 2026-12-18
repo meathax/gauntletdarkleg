@@ -17,7 +17,7 @@ struct PcSettings {
     std::string aspect_mode="original";
     std::string joystick_mode="8way"; // GDL's reference DIP default; 49way uses calibrated axes.
     bool vsync=true;
-    unsigned render_cap=0; // Zero means uncapped presentation; never changes game clock.
+    unsigned render_cap=0; // Displayed frame rate (kRenderCaps): 0 uncapped, 30 the arcade's own (Original); never changes the game clock.
     // Optional host graphics. Original rendering is retained by the defaults.
     bool integer_scaling=false;
     std::string scaling_filter="linear";
@@ -37,7 +37,7 @@ struct PcSettings {
     float gamma=1.0f,sharpness=0.0f,scanline_strength=0.0f;
     bool show_performance=false,pause_unfocused=false;
     bool skip_boot=true; // skip intro pages unseen; fade into the first actual attract gameplay
-    bool fast_loading=false; // player choice: the level-loading movie between levels is fast-forwarded (main.cpp host_poll), its sound muted meanwhile; never changes gameplay
+    bool fast_loading=true; // between levels: the map hold and the intro movie are skipped and the rest of the load runs ahead of real time (main.cpp host_poll), sound muted meanwhile; never changes gameplay
     // Controller Start opens the pause menu; A gives the arcade START only while the
     // player is not in play (docs/pc_front_end.md). Off: Start is the arcade START.
     bool start_opens_pause=true;
@@ -151,7 +151,7 @@ struct PcSettings {
     // Bounce lighting of the ray-traced global illumination and path tracing: quality trades the bounce ray budget and
     // cache update rate against GPU cost, depth is the number of indirect bounces carried by the path-tracing cache
     // (docs/raytracing.md). Inert without ray-traced GI, path tracing or a ray-traced scene.
-    std::string bounce_quality="high";     // off|low|medium|high
+    std::string bounce_quality="high";     // off|conservative|low|medium|high
     std::string bounce_depth="2";          // 1|2|3|4
     // Translucent objects (water, glass, fading and smoke cards) join the ray-traced shadows as partial occluders
     // instead of being ignored. Inert without ray-traced lighting.
@@ -199,12 +199,17 @@ struct PcSettings {
     std::string auto_exposure="off";       // off|on (docs/NEXTGEN_OPTIONS_exposure.md)
     std::string baked_light_sources="off"; // off|on (docs/NEXTGEN_OPTIONS_lights.md; needs ray-traced lighting)
     std::string hero_light="off";          // off|soft|strong
+    std::string character_lighting="on"; // off|on
     std::string living_flames="off";       // off|on
     std::string surface_weathering="off";  // off|low|high (docs/NEXTGEN_OPTIONS_weathering.md)
     std::string living_fog="off";          // off|standard|high (docs/NEXTGEN_OPTIONS_fog.md; with or without ray tracing)
     std::string dynamic_weather="off";     // off|standard|high: per-realm rain, blizzard, ash/embers, sandstorm, storm lightning
     std::string interactive_surfaces="off";// off|on: 2D sliding-grid water/puddle ripples & recessed snow/sand/mud boot trails
     std::string geometry_detail="original"; // original|smoothed|enhanced|ultra (GPU PN-triangle tessellation + high-budget displacement)
+    // Fitted 3D hero character models (arcade = original arcade meshes; enhanced = fitted hero packs in heroes/).
+    std::string character_models="enhanced"; // arcade|enhanced
+    // Simulated capes, skirts, hair and beards on the enhanced heroes (off: they follow the body rigidly).
+    std::string hero_physics="on";          // on|off
     // Per-texel skin / metal / cloth / hair / leather / gem shading of heroes, enemies and bosses (docs/NEXTGEN_OPTIONS_characters.md).
     std::string character_shading="off";   // off|enhanced|ultra
     // Keys, food and power-ups drawn as textured 3D models with PBR maps instead of the arcade's flat cards (docs/NEXTGEN_OPTIONS_props.md).
@@ -238,7 +243,7 @@ struct PcSettings {
                (projectile_feedback == "on" ? 128u : 0u) | (keep_hero_weapon == "on" ? 256u : 0u) |
                (summoning_effects == "on" ? 512u : 0u) | (dismemberment == "on" ? 1024u : 0u);
     }
-    std::string gore="off";           // off|low|medium|high|extreme persistent per-enemy death remains
+    std::string gore="off";           // off|low|medium|high|extreme|carnage persistent per-enemy death remains
 
     // Actions 0..8 are the arcade inputs (input_state.h PadButton order); 9 is Buy health (host action, never a game input).
     std::array<std::array<std::string,10>,4> keys{{
@@ -274,9 +279,11 @@ struct PcSettings {
     // Off by default since 2026-12-12: one Left on the select screen put a player on the Ice General, whose arcade look
     // (purple body, cloud-textured hammer, another slot's panel colour) was reported as a broken Dwarf.
     bool code_characters=false;
+    // AI team-mates (runtime/companions.h): per player slot "off", "auto" (a class nobody else plays) or a key from character_choices.h.
+    // A slot set to AI joins a running game beside the human players, follows them and fights; a human pressing
+    // anything on that slot's controller takes the hero over.
+    std::string companion_p1="off",companion_p2="off",companion_p3="off",companion_p4="off";
     std::string health_hint="smart";  // smart|always|off: the Buy health pill over a player's HUD plate (ui/health_hint.h)
-    std::string game_rate="arcade"; // arcade|60|uncapped: game logic and drawing rate in a level (runtime/game_rate.h). Arcade is the default
-                                    // (2026-12-12): correct speed on every PC, and interpolation still fills up to the display rate; 60 / uncapped are experimental
     std::string splitscreen_hud_size="normal";  // small|normal|large: split screen, each player's HUD strip (ui/split_hud.h)
     std::string splitscreen_2p_layout="auto";  // auto|side|stacked: split screen, how two players share the screen (scene_render/split_layout.h)
     std::string boss_pace="balanced"; // arcade|balanced|fast: boss damage table by players in play (runtime/boss_pace.h)
@@ -316,6 +323,9 @@ struct PcSettings {
     // Write and flush a complete temporary file before replacing the target.
     // Any validation, write, flush or replacement failure retains the old file.
     void save(const std::string &path,const OutputPathGuard *guard=nullptr) const;
+private:
+    friend class ProfileStore;
+    void save_with_header(const std::string &path,const OutputPathGuard *guard,const std::string &header) const;
 };
 // What "Apply & save" may write to the user's file. `session` is what the
 // program was running with before the menu change (the file plus any
@@ -324,6 +334,23 @@ struct PcSettings {
 // `next` only where the user changed it in the menu (next differs from
 // session); every other setting keeps the file's value, so an override that
 // was only meant for one run never becomes the saved preference.
+// Displayed frame rate choices (settings render_cap, Display "Frame rate"), in menu order: 30 is Original, the arcade's
+// own 30 pictures a second with no in-between frames; 0 is Uncapped. The game logic always runs at the arcade's 30.
+inline constexpr unsigned kRenderCaps[]={30,60,90,120,144,165,180,240,360,0};
+// The choice nearest a saved cap (an older build allowed any 1..1000); 0 stays Uncapped, a tie takes the higher rate.
+inline unsigned nearest_render_cap(unsigned cap) {
+    if(!cap)return 0;
+    unsigned best=30;
+    for(const unsigned c:kRenderCaps)if(c){
+        const unsigned d=c>cap?c-cap:cap-c,bd=best>cap?best-cap:cap-best;
+        if(d<bd||(d==bd&&c>best))best=c;
+    }
+    return best;
+}
+// Original (30): the arcade's own picture rate, so interpolation and frame generation add nothing whatever their settings.
+inline bool original_frame_rate(const PcSettings &s){return s.render_cap==30;}
+inline bool smooth_motion(const PcSettings &s){return s.interpolation&&!original_frame_rate(s);}
+inline const std::string &frame_generation_in_use(const PcSettings &s){static const std::string off="off";return original_frame_rate(s)?off:s.frame_generation;}
 PcSettings merge_menu_changes(const PcSettings &file,const PcSettings &session,const PcSettings &next);
 
 // ---- Presets (GOAL.md 5.1). A preset sets individual options; nothing else.
@@ -340,8 +367,8 @@ bool preset_matches(const PcSettings &settings,const std::string &id);
 enum class EnhancementPreset { Custom=-1, Off=0, Low, Medium, High, Maximum, Ultra, PathTraced };
 void apply_enhancement_preset(PcSettings &settings,EnhancementPreset preset);
 EnhancementPreset matching_enhancement_preset(const PcSettings &settings);
-// The "Arcade" preset (and F9 stock view): every enhancement and picture option off, the arcade's own renderer, 4:3,
-// arcade game rate: the original arcade game. Window, vsync, audio, controls and start-up-only options are kept.
+// The "Arcade" preset (and F10 stock view): every enhancement and picture option off, the arcade's own renderer, 4:3,
+// no interpolation: the original arcade game. Window, vsync, audio, controls and start-up-only options are kept.
 void apply_arcade_original(PcSettings &settings);
 bool matches_arcade_original(const PcSettings &settings);
 

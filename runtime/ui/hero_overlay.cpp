@@ -107,10 +107,21 @@ void upload(ImTextureData *t, int x, int y, const R::Image &im) {
     const int w = std::min(im.w, t->Width - x), h = std::min(im.h, t->Height - y);
     for (int yy = 0; yy < h; ++yy)
         std::memcpy(t->GetPixelsAt(x, y + yy), &im.rgba[size_t(yy) * size_t(im.w)], size_t(w) * 4);
-    if (t->Status == ImTextureStatus_OK) {
+    if (w <= 0 || h <= 0) return;
+    // A second upload before the backend took the first (64 faces, 15 thumbnails in one frame) must stay an update:
+    // asking to create a texture the backend already has takes a new presenter slot and never frees the old one.
+    if (t->Status == ImTextureStatus_OK || t->Status == ImTextureStatus_WantUpdates) {
         ImTextureRect r{uint16_t(x), uint16_t(y), uint16_t(w), uint16_t(h)};
+        if (t->Status == ImTextureStatus_OK) {
+            t->Updates.resize(0);
+            t->UpdateRect = r;
+        } else {
+            const ImTextureRect o = t->UpdateRect;
+            const int x0 = std::min(int(o.x), x), y0 = std::min(int(o.y), y);
+            const int x1 = std::max(int(o.x) + int(o.w), x + w), y1 = std::max(int(o.y) + int(o.h), y + h);
+            t->UpdateRect = ImTextureRect{uint16_t(x0), uint16_t(y0), uint16_t(x1 - x0), uint16_t(y1 - y0)};
+        }
         t->Updates.push_back(r);
-        t->UpdateRect = r;
         t->SetStatus(ImTextureStatus_WantUpdates);
     } else if (t->Status != ImTextureStatus_WantCreate) t->SetStatus(ImTextureStatus_WantCreate);
 }
@@ -145,7 +156,7 @@ void ensure_textures() {
                     // otherwise (or when the pack lacks it) two Scale2x steps of the arcade pixels.
                     std::vector<uint8_t> hd;
                     uint32_t scale = 4;
-                    if (gdl::textures::replacement(reinterpret_cast<const uint8_t *>(im.rgba.data()), uint32_t(im.w), uint32_t(im.h), hd, true, &scale)) {
+                    if (gdl::textures::replacement(reinterpret_cast<const uint8_t *>(im.rgba.data()), uint32_t(im.w), uint32_t(im.h), hd, true, &scale) && scale > 0) {
                         R::Image up{im.w * int(scale), im.h * int(scale), {}};
                         up.rgba.resize(size_t(up.w) * size_t(up.h));
                         std::memcpy(up.rgba.data(), hd.data(), std::min(hd.size(), up.rgba.size() * sizeof(up.rgba[0])));
@@ -237,6 +248,18 @@ void card(ImDrawList *l, ImVec2 a, ImVec2 b, float s, ImU32 accent, float alpha,
 }
 
 // ---- Thumbnails, sidecars and captures (UI thread).
+struct ThumbLoadItem {
+    size_t slot = 0;
+    std::string key;
+    bool unchanged = false;
+    bool ok = false;
+    std::filesystem::file_time_type mtime{};
+    R::Image image;
+    bool has_gold = false;
+    int gold = 0;
+    bool has_colour = false;
+    int colour = 0;
+};
 struct Service {
     bool active = false;
     uint64_t capture_id = 0;
@@ -253,6 +276,9 @@ struct Service {
     uint64_t roster_generation = ~0ull;
     std::vector<std::string> roster_keys;
     std::map<std::string, std::filesystem::file_time_type> loaded_time;
+    std::future<std::vector<ThumbLoadItem>> thumbs_job;
+    bool thumbs_pending = false;
+    std::vector<std::string> thumbs_pending_keys;
     // diagnostics
     std::string diag_dir;
     double select_since = -1, title_since = -1;
@@ -299,45 +325,89 @@ void write_sidecar(const std::string &key, int gold, int player) {
     if (ec) std::filesystem::remove(tmp, ec);
 #endif
 }
-void read_sidecar(const std::string &key) {
-    auto &s = svc();
-    const std::string folder = heroes_folder();
-    if (folder.empty()) return;
-    std::ifstream f(std::filesystem::u8path(folder) / (key + ".txt"));
-    std::string line;
-    while (std::getline(f, line)) {
-        if (line.rfind("gold=", 0) == 0) s.gold[key] = std::atoi(line.c_str() + 5);
-        else if (line.rfind("player=", 0) == 0) s.colour[key] = std::clamp(std::atoi(line.c_str() + 7), 0, 3);
-    }
-}
-// (Re)load the thumbnails of the roster's first heroes into the sheet.
-void refresh_thumbs(const std::vector<R::SavedHero> &heroes) {
+void start_thumbs_job(const std::vector<std::string> &keys) {
     auto &sh = sheets();
     auto &s = svc();
     if (!sh.thumbs) return;
+    if (s.thumbs_job.valid()) {
+        s.thumbs_pending = true;
+        s.thumbs_pending_keys = keys;
+        return;
+    }
     const std::string folder = heroes_folder();
-    for (size_t i = 0; i < sh.slot_key.size(); ++i) {
-        const std::string key = i < heroes.size() ? heroes[i].key() : std::string();
-        bool ok = false;
-        if (!key.empty() && !folder.empty()) {
-            const auto path = std::filesystem::u8path(folder) / (key + ".png");
-            std::error_code ec;
-            const auto when = std::filesystem::last_write_time(path, ec);
-            if (!ec) {
-                if (sh.slot_key[i] == key && sh.slot_ok[i] && s.loaded_time[key] == when) continue;
-                R::Image im;
-                if (R::read_png(path.u8string(), im)) {
-                    if (im.w != kThumbW || im.h != kThumbH) im = R::downscale(im, kThumbW, kThumbH);
-                    upload(sh.thumbs, int(i % kThumbCols) * kThumbW, int(i / kThumbCols) * kThumbH, im);
-                    s.loaded_time[key] = when;
-                    ok = true;
+    const auto prev_slot_key = sh.slot_key;
+    const auto prev_slot_ok = sh.slot_ok;
+    const auto prev_loaded_time = s.loaded_time;
+    const size_t slot_count = sh.slot_key.size();
+    s.thumbs_job = std::async(std::launch::async, [folder, keys, prev_slot_key, prev_slot_ok, prev_loaded_time, slot_count] {
+        std::vector<ThumbLoadItem> out;
+        out.reserve(slot_count);
+        for (size_t i = 0; i < slot_count; ++i) {
+            ThumbLoadItem item;
+            item.slot = i;
+            item.key = i < keys.size() ? keys[i] : std::string();
+            if (!item.key.empty() && !folder.empty()) {
+                const auto path = std::filesystem::u8path(folder) / (item.key + ".png");
+                std::error_code ec;
+                const auto when = std::filesystem::last_write_time(path, ec);
+                if (!ec) {
+                    auto it = prev_loaded_time.find(item.key);
+                    if (prev_slot_key[i] == item.key && prev_slot_ok[i] && it != prev_loaded_time.end() && it->second == when) {
+                        item.unchanged = true;
+                        item.ok = true;
+                    } else {
+                        R::Image im;
+                        if (R::read_png(path.u8string(), im)) {
+                            if (im.w != kThumbW || im.h != kThumbH) im = R::downscale(im, kThumbW, kThumbH);
+                            item.image = std::move(im);
+                            item.mtime = when;
+                            item.ok = true;
+                        }
+                    }
+                }
+                if (!item.unchanged) {
+                    std::ifstream f(std::filesystem::u8path(folder) / (item.key + ".txt"));
+                    std::string line;
+                    while (std::getline(f, line)) {
+                        if (line.rfind("gold=", 0) == 0) { item.has_gold = true; item.gold = std::atoi(line.c_str() + 5); }
+                        else if (line.rfind("player=", 0) == 0) { item.has_colour = true; item.colour = std::clamp(std::atoi(line.c_str() + 7), 0, 3); }
+                    }
                 }
             }
+            out.push_back(std::move(item));
         }
-        sh.slot_key[i] = key;
-        sh.slot_ok[i] = ok;
-        if (!key.empty()) read_sidecar(key);
+        return out;
+    });
+}
+void poll_thumbs() {
+    auto &sh = sheets();
+    auto &s = svc();
+    if (!s.thumbs_job.valid() || s.thumbs_job.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return;
+    auto items = s.thumbs_job.get();
+    for (const auto &item : items) {
+        if (!item.unchanged) {
+            if (item.ok && sh.thumbs && !item.image.rgba.empty()) {
+                upload(sh.thumbs, int(item.slot % kThumbCols) * kThumbW, int(item.slot / kThumbCols) * kThumbH, item.image);
+                s.loaded_time[item.key] = item.mtime;
+            }
+            sh.slot_key[item.slot] = item.key;
+            sh.slot_ok[item.slot] = item.ok;
+            if (item.has_gold) s.gold[item.key] = item.gold;
+            if (item.has_colour) s.colour[item.key] = item.colour;
+        }
     }
+    if (s.thumbs_pending) {
+        auto next = std::move(s.thumbs_pending_keys);
+        s.thumbs_pending = false;
+        start_thumbs_job(next);
+    }
+}
+// (Re)load the thumbnails of the roster's first heroes into the sheet asynchronously.
+void refresh_thumbs(const std::vector<R::SavedHero> &heroes) {
+    std::vector<std::string> keys;
+    keys.reserve(heroes.size());
+    for (const auto &h : heroes) keys.push_back(h.key());
+    start_thumbs_job(keys);
 }
 
 // ---- Title browsing state.
@@ -445,7 +515,7 @@ static void slot_prompt(ImDrawList *l, int p, int style, float pic_x, float pic_
 }
 
 
-void draw_select(float ui_scale, bool side_bands, const std::array<int, 4> &slot_prompts) {
+void draw_select(float ui_scale, bool side_bands, const std::array<int, 4> &slot_prompts, unsigned ai_mask) {
     const auto &sn = snap();
     if (!sn.select.active) return;
     const ImVec2 display = ImGui::GetIO().DisplaySize;
@@ -465,16 +535,17 @@ void draw_select(float ui_scale, bool side_bands, const std::array<int, 4> &slot
     ui::apply_style(s);
     for (int p = 0; p < 4; ++p) {
         const R::SelectPlayer &pl = sn.select.players[size_t(p)];
-        if (slot_prompts[size_t(p)] >= 0 && pl.shown && !pl.chosen) slot_prompt(l, p, slot_prompts[size_t(p)], pic_x, pic_y, u);
+        if (!(ai_mask & (1u << p)) && slot_prompts[size_t(p)] >= 0 && pl.shown && !pl.chosen) slot_prompt(l, p, slot_prompts[size_t(p)], pic_x, pic_y, u);
     }
-    if (band >= 150.0f * s) return;
+    if (band >= 150.0f * s && !ai_mask) return;
     for (int p = 0; p < 4; ++p) {
         const R::SelectPlayer &pl = sn.select.players[size_t(p)];
-        if (!pl.shown) continue;
+        const bool ai = (ai_mask & (1u << p)) && unsigned(pl.character) < 16;
+        if (!pl.shown || (!ai && band >= 150.0f * s)) continue;
         const R::ClassInfo &info = R::class_info(pl.character);
         // a code character (runtime/code_char_art.h): its name, a line on its base class and its own select icon
         const code_char_art::Shown code = code_char_art::shown(p);
-        const std::string hero_name = code.name.empty() ? std::string(info.name) : code.name;
+        const std::string hero_name = (ai ? "AI  " : "") + (code.name.empty() ? std::string(info.name) : code.name);
         const std::string hero_desc = code.name.empty() ? std::string(info.description)
                                                         : "Secret code character. Fights as the " + std::string(info.name) + ".";
         const ImU32 accent = rgb(R::player_colour(p));
@@ -489,7 +560,7 @@ void draw_select(float ui_scale, bool side_bands, const std::array<int, 4> &slot
         const float small_px = std::max(7.0f, std::round(6.4f * u));
         name_px = std::max(9.0f, std::floor(name_px * std::min(1.0f, (w - 2 * pad) / std::max(1.0f, measure(tf, name_px, hero_name).x))));
         const auto desc = wrap(rf, small_px, hero_desc, w - 2 * pad, u < 0.8f ? 1 : 2);
-        const float ready_h = pl.chosen ? small_px * 1.3f : 0.0f;
+        const float ready_h = (pl.chosen || ai) ? small_px * 1.3f : 0.0f;
         const float y0 = pic_y + 254 * u, y1 = std::round(y0 + pad * 2 + name_px * 1.05f + float(desc.size()) * small_px * 1.15f + ready_h);
         const ImVec2 a(cx0, y0), b(cx1, y1);
         select_plaque(l, a, b, u * 0.55f, accent, pl.chosen);
@@ -500,9 +571,10 @@ void draw_select(float ui_scale, bool side_bands, const std::array<int, 4> &slot
             text(l, rf, small_px, ImVec2(std::round((a.x + b.x - measure(rf, small_px, line).x) * 0.5f), yy), kIvory, line, fade);
             yy += small_px * 1.15f;
         }
-        if (pl.chosen) {
-            const std::string ready = "Ready";
-            text(l, sf, small_px, ImVec2(std::round((a.x + b.x - measure(sf, small_px, ready).x) * 0.5f), yy), kGold, ready);
+        if (pl.chosen || ai) {
+            const std::string ready = pl.chosen ? "Ready" : "Choosing";
+            const float role_px = small_px * std::min(1.0f, (w - 2 * pad) / std::max(1.f, measure(sf, small_px, ready).x));
+            text(l, sf, role_px, ImVec2(std::round((a.x + b.x - measure(sf, role_px, ready).x) * 0.5f), yy), kGold, ready);
         }
     }
 }
@@ -680,6 +752,7 @@ void draw_title(float ui_scale, float visibility) {
     auto &t = title();
     auto &sv = svc();
     ensure_textures();
+    poll_thumbs();
     if (s.generation && sv.roster_generation != s.generation) {
         // cheap check: roster keys changed?
         std::vector<std::string> keys;
@@ -902,6 +975,14 @@ void service(Platform &platform) {
             } else if (s.details_done && tt.details && t - s.title_since > 7.0) tt.details = false;
         } else s.title_since = -1;
     }
+}
+
+void shutdown() {
+    auto &sh = sheets();
+    if (sh.faces_job.valid()) sh.faces_job.wait();
+    auto &s = svc();
+    if (s.thumbs_job.valid()) s.thumbs_job.wait();
+    if (s.job.valid()) s.job.wait();
 }
 
 }  // namespace gdl::hero_overlay

@@ -25,14 +25,8 @@
 #include <utility>
 #include <vector>
 #include "../user_data_path.h"
+#include "pack_paths.h"
 #ifdef _WIN32
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#include <windows.h>
 #include <wincodec.h>
 #endif
 #if defined(GDL_TEXTURE_WEBP)
@@ -41,15 +35,21 @@
 namespace gdl::textures {
 inline std::atomic<bool> enabled{[] { const char* p=std::getenv("GDL_HD_TEXTURES"); return !(p&&std::string(p)=="0"); }()};
 inline std::atomic<bool> hud_enabled{[] { const char* p=std::getenv("GDL_HD_HUD"); return !(p&&std::string(p)=="0"); }()};
-inline std::atomic<uint64_t> revision{1},hits{0},misses{0},hud_hits{0};
+inline std::atomic<uint64_t> revision{1},world_revision{1},hud_revision{1},hits{0},misses{0},hud_hits{0};
 inline std::mutex path_mutex;
 inline std::filesystem::path root;       // set_folder() or GDL_TEXTURE_DIR; empty = <program folder>/hd_textures
-inline std::filesystem::path program_folder() {
-#ifdef _WIN32
-    wchar_t buffer[32768];const DWORD n=GetModuleFileNameW(nullptr,buffer,DWORD(sizeof(buffer)/sizeof(buffer[0])));
-    if(n&&n<sizeof(buffer)/sizeof(buffer[0]))return std::filesystem::path(buffer).parent_path();
+using gdl::packs::program_folder;
+inline std::filesystem::path texture_folder(const char* name) {
+    const auto folder=gdl::packs::asset_folder(program_folder(),name);
+#ifndef _WIN32
+    // Preserve loose developer packs supplied in the working directory.
+    std::error_code ec;
+    if(!std::filesystem::is_directory(folder,ec)){
+        const auto loose=std::filesystem::current_path(ec)/name;
+        if(!ec&&std::filesystem::is_directory(loose,ec))return loose;
+    }
 #endif
-    return std::filesystem::current_path();
+    return folder;
 }
 // The pack folder holding index.txt, or empty.
 inline std::filesystem::path pack_path(bool hud=false) {
@@ -58,7 +58,7 @@ inline std::filesystem::path pack_path(bool hud=false) {
     if(folder.empty()){
         // Wide environment on Windows (non-ASCII folders survive); not the deprecated u8path.
         folder=gdl::env_path(hud?"GDL_HUD_TEXTURE_DIR":"GDL_TEXTURE_DIR");
-        if(folder.empty())folder=program_folder()/(hud?"hd_hud":"hd_textures");
+        if(folder.empty())folder=texture_folder(hud?"hd_hud":"hd_textures");
     }
     std::error_code ec;
     if(std::filesystem::is_regular_file(folder/"index.txt",ec))return folder;
@@ -68,9 +68,9 @@ inline std::filesystem::path pack_path(bool hud=false) {
     return std::filesystem::is_regular_file(p/"index.txt",ec)?p:std::filesystem::path();
 }
 inline bool available() { return !pack_path().empty(); }
-inline void set_folder(const std::filesystem::path& folder) { std::lock_guard lock(path_mutex); root=folder; ++revision; }
-inline void select(bool value) { if(enabled.exchange(value)!=value)++revision; }
-inline void select_hud(bool value) { if(hud_enabled.exchange(value)!=value)++revision; }
+inline void set_folder(const std::filesystem::path& folder) { std::lock_guard lock(path_mutex); root=folder; ++world_revision; ++revision; }
+inline void select(bool value) { if(enabled.exchange(value)!=value){++world_revision;++revision;} }
+inline void select_hud(bool value) { if(hud_enabled.exchange(value)!=value){++hud_revision;++revision;} }
 inline std::string identity(const uint8_t* rgba,uint32_t w,uint32_t h) {
     uint64_t hash=14695981039346656037ull;
     auto add=[&](uint8_t c){hash=(hash^c)*1099511628211ull;};
@@ -109,7 +109,7 @@ inline std::shared_ptr<const Index> index(bool hud=false) {
     static auto& mutex=*new std::mutex;
     static auto* const current=new std::shared_ptr<const Index>[2];
     std::lock_guard lock(mutex);
-    const uint64_t rev=revision.load();
+    const uint64_t rev=(hud ? hud_revision : world_revision).load();
     auto& entry=current[hud ? 1 : 0];
     if(!entry || entry->revision!=rev) entry=read_index(pack_path(hud),rev);
     return entry;
@@ -120,10 +120,10 @@ inline std::shared_ptr<const Index> character_index(const std::string& model) {
     static auto& mutex=*new std::mutex;
     static auto& entries=*new std::unordered_map<std::string,std::shared_ptr<const Index>>;
     std::lock_guard lock(mutex);
-    const uint64_t rev=revision.load();
+    const uint64_t rev=world_revision.load();
     auto& entry=entries[model];
     if(!entry || entry->revision!=rev) {
-        const auto base=program_folder()/"character_textures";
+        const auto base=texture_folder("character_textures");
         entry=read_index(base/model,rev);
         if(entry->files.empty() && model=="players/sor/yel00")
             entry=read_index(base/"yellow-sorceress",rev);
@@ -137,10 +137,10 @@ inline std::shared_ptr<const Index> monster_index() {
     static auto& mutex=*new std::mutex;
     static auto& current=*new std::shared_ptr<const Index>;
     std::lock_guard lock(mutex);
-    const uint64_t rev=revision.load();
+    const uint64_t rev=world_revision.load();
     if(!current || current->revision!=rev) {
         auto next=std::make_shared<Index>();
-        next->revision=rev;next->pack=program_folder()/"character_textures"/"monsters";
+        next->revision=rev;next->pack=texture_folder("character_textures")/"monsters";
         std::error_code ec;std::vector<std::filesystem::path> packs;
         for(std::filesystem::directory_iterator it(next->pack,ec),end;!ec&&it!=end;it.increment(ec))
             if(it->is_directory(ec))packs.push_back(it->path());

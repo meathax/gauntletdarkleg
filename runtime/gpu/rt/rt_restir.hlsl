@@ -115,6 +115,28 @@ bool di_cfg_shade_here() { return ((rs_di_cfg >> 21) & 1u) != 0u; }
 uint di_cfg_global() { return (rs_di_cfg >> 22) & 15u; }
 bool di_cfg_visibility() { return ((rs_di_cfg >> 26) & 1u) != 0u; }
 bool di_cfg_split() { return ((rs_di_cfg >> 27) & 1u) != 0u; }
+// bit 29: checkerboard (2026-12-17, above 1.1 x 1440p, shade-here modes only): each horizontal pixel pair of a row traces one pixel
+// per frame (alternating with the row and the frame); its reservoir is stored for both pixels and CSRestirDiFill reconstructs
+// the other pixel's light from its 4 traced neighbours (depth / normal weighted). Keeps the 1440p sample density per screen area
+// at 4K, as the occlusion and bounce rays do (rt_lighting.h fill_constants).
+bool di_cfg_checker() { return ((rs_di_cfg >> 29) & 1u) != 0u; }
+// the traced pixel of the pair holding thread id (checkerboard) and its partner (x < 0: none); false when the pair lies outside the window
+bool di_checker_pixel(uint2 id, out int2 px, out int2 partner) {
+    const int y = (int)id.y + (int)window.y;
+    const int bx = (int)((uint)window.x & ~1u) + (int)id.x * 2;
+    const int par = (y + (int)screen.w) & 1;
+    px = int2(bx + par, y);
+    partner = int2(bx + (par ^ 1), y);
+    const bool in_p = px.x >= (int)window.x && px.x < (int)window.z;
+    const bool in_q = partner.x >= (int)window.x && partner.x < (int)window.z;
+    if (!in_p) { px = partner; partner = int2(-1, -1); return in_q && y < (int)window.w; }    // edge pair: the inside pixel traces
+    if (!in_q) partner = int2(-1, -1);
+    return y < (int)window.w;
+}
+void di_store(RWTexture2D<uint2> dst, int2 px, int2 partner, uint2 v) {
+    dst[px] = v;
+    if (partner.x >= 0) dst[partner] = v;      // the untraced pixel of the pair takes the reservoir (next frame's temporal reuse)
+}
 #ifndef DI_GROUP_MAX
 #define DI_GROUP_MAX 4u
 #endif
@@ -226,8 +248,9 @@ void CSRestirLights(uint3 id : SV_DispatchThreadID) {
 [RootSignature(RS)]
 [numthreads(8, 8, 1)]
 void CSRestirDi(uint3 id : SV_DispatchThreadID) {
-    const int2 px = int2(id.xy) + int2(window.xy);
-    if (px.x >= (int)window.z || px.y >= (int)window.w) return;
+    int2 px = int2(id.xy) + int2(window.xy), partner = int2(-1, -1);
+    if (di_cfg_checker()) { if (!di_checker_pixel(id.xy, px, partner)) return; }
+    else if (px.x >= (int)window.z || px.y >= (int)window.w) return;
 #ifdef RESTIR_DI_FAST4
     const bool shade_here = true;
     RWTexture2D<uint2> dst = ResourceDescriptorHeap[rs_di_cur];
@@ -239,7 +262,7 @@ void CSRestirDi(uint3 id : SV_DispatchThreadID) {
     if (!s.valid) {
         RWTexture2D<float4> raw_dl = ResourceDescriptorHeap[u5.x];
         raw_dl[px] = 0.0;
-        dst[px] = uint2(0, 0);
+        di_store(dst, px, partner, uint2(0, 0));
         return;
     }
     // ---- canonical: RIS over the candidates of the pixel's light-grid cell
@@ -266,7 +289,7 @@ void CSRestirDi(uint3 id : SV_DispatchThreadID) {
         {
             di_write_full(px, cache_l, 0.0, 1.0);
         }
-        dst[px] = uint2(0, 0);
+        di_store(dst, px, partner, uint2(0, 0));
         return;
     }
 #ifdef RESTIR_DI_FAST4
@@ -310,13 +333,15 @@ void CSRestirDi(uint3 id : SV_DispatchThreadID) {
     const float3 cache_l = di_cache_light(s, px, seed);
     if (direct_fit && contributing == 0u) {
         di_write_full(px, cache_l, 0.0, 1.0);
-        dst[px] = uint2(0, 0);
+        di_store(dst, px, partner, uint2(0, 0));
         return;
     }
     const LightView lv = light_view(s);
     if (!direct_fit) {
+        uint4 cached_ids = 0;
         for (uint k = 0; k < n; ++k) {
-            const uint li = grid.Load((base + 1u + k) * 4u);
+            if ((k & 3u) == 0u) cached_ids = grid.Load4((base + 1u + k) * 4u);
+            const uint li = (k & 3u) == 0u ? cached_ids.x : (k & 3u) == 1u ? cached_ids.y : (k & 3u) == 2u ? cached_ids.z : cached_ids.w;
             if (k_glob > 0u)
                 mask |= select(uint4(0u, 1u, 2u, 3u) == ((li >> 5) & 3u).xxxx, uint4(1u, 1u, 1u, 1u) << (li & 31u), uint4(0u, 0u, 0u, 0u));
             float3 v;
@@ -338,7 +363,7 @@ void CSRestirDi(uint3 id : SV_DispatchThreadID) {
         }
         if (contributing == 0u && k_glob == 0u) {
             di_write_full(px, cache_l, 0.0, 1.0);
-            dst[px] = uint2(0, 0);
+            di_store(dst, px, partner, uint2(0, 0));
             return;
         }
     }
@@ -376,8 +401,10 @@ void CSRestirDi(uint3 id : SV_DispatchThreadID) {
     DlTop top = dl_top_init();
     const float inv_dens = 1.0 / max(dens_a + dens_b, 1e-20);
     const bool direct_fit = exact && k_glob == 0u && kx > 0u && n <= kx;
+    uint4 cached_ids = 0;
     for (uint k = 0; k < n; ++k) {
-        const uint li = grid.Load((base + 1u + k) * 4u);
+        if ((k & 3u) == 0u) cached_ids = grid.Load4((base + 1u + k) * 4u);
+        const uint li = (k & 3u) == 0u ? cached_ids.x : (k & 3u) == 1u ? cached_ids.y : (k & 3u) == 2u ? cached_ids.z : cached_ids.w;
         if (k_glob > 0u)
             mask |= select(uint4(0u, 1u, 2u, 3u) == ((li >> 5) & 3u).xxxx, uint4(1u, 1u, 1u, 1u) << (li & 31u), uint4(0u, 0u, 0u, 0u));
         if (exact) {
@@ -429,7 +456,7 @@ void CSRestirDi(uint3 id : SV_DispatchThreadID) {
         } else {
             di_write_full(px, cache_l, 0.0, 1.0);
         }
-        dst[px] = uint2(0, 0);
+        di_store(dst, px, partner, uint2(0, 0));
         return;
     }
     uint nx = 0u;
@@ -633,7 +660,38 @@ void CSRestirDi(uint3 id : SV_DispatchThreadID) {
         di_write_full(px, cache_l, dl, crowd);
     }
 #endif
-    dst[px] = di_pack(r);
+    di_store(dst, px, partner, di_pack(r));
+}
+
+// ---------------------------------------------------------------- DI checkerboard: the untraced pixel of each pair
+// (same pair grid as CSRestirDi). Its 4 neighbours all traced this frame (the parity alternates with the row); their emitted light
+// is averaged with depth / normal weights (a joint bilateral reconstruction, as the interleaved bounce gather of CSTemporal).
+// Reads and writes disjoint pixel sets of raw_dl. A neighbour on another surface keeps a tiny weight, so a pixel no neighbour
+// matches takes its nearest match instead of nothing.
+[RootSignature(RS)]
+[numthreads(8, 8, 1)]
+void CSRestirDiFill(uint3 id : SV_DispatchThreadID) {
+    int2 px, m;
+    if (!di_checker_pixel(id.xy, px, m) || m.x < 0) return;
+    RWTexture2D<float4> raw_dl = ResourceDescriptorHeap[u5.x];
+    const Surface s = surface_gi(m, false);
+    if (!s.valid) { raw_dl[m] = 0.0; return; }
+    const float inv_z = 1.0 / max(s.p.z, 1e-3);
+    const int2 nb[4] = {int2(-1, 0), int2(1, 0), int2(0, -1), int2(0, 1)};
+    float3 sum = 0.0;
+    float sw = 0.0;
+    [unroll] for (int k = 0; k < 4; ++k) {
+        const int2 q = m + nb[k];
+        if (any(q < int2(window.xy)) || any(q >= int2(window.zw))) continue;
+        const Surface t = surface_gi(q, false);
+        if (!t.valid) continue;
+        const float dz = abs(t.p.z - s.p.z) * inv_z;
+        float wn = saturate(dot(t.n, s.n));
+        wn *= wn; wn *= wn; wn *= wn;                                  // ^8
+        const float w = max(exp2(-dz * 60.0) * wn, 1e-6);
+        sum += fin3(raw_dl[q].rgb) * w; sw += w;
+    }
+    raw_dl[m] = float4(sw > 0.0 ? sum / sw : 0.0, 1.0);
 }
 
 // ---------------------------------------------------------------- DI: spatial reuse + shading

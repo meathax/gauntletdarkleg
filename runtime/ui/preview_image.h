@@ -156,11 +156,15 @@ inline bool write_png(const std::filesystem::path &path,const Image &im) {
 
 // Reads PNGs written by write_png (8-bit RGBA, stored deflate, filter 0). Anything else is refused.
 inline bool read_png(const std::filesystem::path &path,Image &out) {
-    std::ifstream f(path,std::ios::binary);
+    std::ifstream f(path,std::ios::binary|std::ios::ate);
     if(!f)return false;
-    std::vector<unsigned char> d((std::istreambuf_iterator<char>(f)),std::istreambuf_iterator<char>());
-    if(d.size()<33||std::memcmp(d.data()+1,"PNG",3)!=0)return false;
-    size_t pos=8;int w=0,h=0;std::vector<unsigned char> z;
+    const std::streampos end=f.tellg();
+    if(end<33||end>std::streampos(64*1024*1024))return false;
+    std::vector<unsigned char> d(static_cast<size_t>(end));
+    f.seekg(0,std::ios::beg);
+    if(!f.read(reinterpret_cast<char*>(d.data()),static_cast<std::streamsize>(d.size())))return false;
+    if(std::memcmp(d.data()+1,"PNG",3)!=0)return false;
+    size_t pos=8;int w=0,h=0;std::vector<unsigned char> z;z.reserve(d.size());
     while(pos+12<=d.size()){
         const uint32_t n=detail::rd32(&d[pos]);
         if(pos+12+n>d.size())return false;
@@ -175,7 +179,9 @@ inline bool read_png(const std::filesystem::path &path,Image &out) {
         pos+=12+n;
     }
     if(!w||z.size()<2)return false;
-    std::vector<unsigned char> raw;size_t p=2;
+    const size_t stride=size_t(w)*4+1;
+    std::vector<unsigned char> raw;raw.reserve(stride*size_t(h));
+    size_t p=2;
     for(;;){
         if(p+5>z.size())return false;
         const bool last=z[p]&1;if((z[p]>>1)&3)return false; // stored blocks only
@@ -184,7 +190,6 @@ inline bool read_png(const std::filesystem::path &path,Image &out) {
         raw.insert(raw.end(),z.begin()+std::ptrdiff_t(p),z.begin()+std::ptrdiff_t(p+n));p+=n;
         if(last)break;
     }
-    const size_t stride=size_t(w)*4+1;
     if(raw.size()<stride*size_t(h))return false;
     for(int y=0;y<h;++y)if(raw[size_t(y)*stride]!=0)return false;   // checked first: `out` is never left half filled
     out.w=w;out.h=h;out.rgba.resize(size_t(w)*size_t(h));

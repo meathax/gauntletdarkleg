@@ -125,7 +125,10 @@ bool DataPack::load(const fs::path& manifest_or_directory, std::string& error) {
         std::ifstream input(manifest);
         if (!input) throw invalid("manifest cannot be opened");
         std::string line;
-        if (!std::getline(input, line) || line != "GDL_DATA_PACK_1")
+        const bool have_header = bool(std::getline(input, line));
+        // The entry lines below accept CRLF; the header must too (a pack written on Windows, read on Linux/macOS).
+        if (have_header && !line.empty() && line.back() == '\r') line.pop_back();
+        if (!have_header || line != "GDL_DATA_PACK_1")
             throw invalid("has an unknown or missing format header");
 
         DataPack candidate;

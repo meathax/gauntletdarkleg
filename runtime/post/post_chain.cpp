@@ -13,6 +13,8 @@
 #include "librashader_ld.h"
 
 #include "post_chain.h"
+#include "../shader_disk_cache.h"
+#include "../scene_render/scene_pso.h"
 
 #include <algorithm>
 #include <cmath>
@@ -94,6 +96,7 @@ bool post_cache_load(const fs::path& file, Com<ID3DBlob>& out) {
     if (!in.read(bytes.data(), n)) return false;
     uint64_t stored = 0; std::memcpy(&stored, bytes.data() + n - 8, 8);
     if (fnv1a(bytes.data(), size_t(n - 8)) != stored) return false;
+    if (!gdl::shader_cache_valid_dxbc(bytes.data(), size_t(n - 8))) return false;
     if (FAILED(D3DCreateBlob(static_cast<SIZE_T>(n - 8), out.put()))) return false;
     std::memcpy(out->GetBufferPointer(), bytes.data(), size_t(n - 8));
     return true;
@@ -462,6 +465,12 @@ struct PostChain::Impl {
         check(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(fence.put())), "CreateFence");
         fence_event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
         if (!fence_event) throw std::runtime_error("post chain: CreateEventW failed");
+        // Prewarm all output formats x beam simulator states at boot so HDR / beam toggles have zero lazy PSO stutter.
+        gdl::pso::BuildScope build_scope;
+        for (DXGI_FORMAT fmt : {DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT}) {
+            pso_for(fmt, false);
+            pso_for(fmt, true);
+        }
     }
 
     ID3D12PipelineState* pso_for(DXGI_FORMAT fmt, bool beam) {
@@ -482,7 +491,7 @@ struct PostChain::Impl {
         d.RTVFormats[0] = fmt;
         d.SampleDesc.Count = 1;
         Com<ID3D12PipelineState> pso;
-        check(device->CreateGraphicsPipelineState(&d, IID_PPV_ARGS(pso.put())), "CreateGraphicsPipelineState");
+        check(gdl::pso::create_graphics(device, &d, GDL_PSO_SITE, reinterpret_cast<void**>(pso.put())), "CreateGraphicsPipelineState");
         ID3D12PipelineState* raw = pso.get();
         psos.emplace(key, std::move(pso));
         return raw;

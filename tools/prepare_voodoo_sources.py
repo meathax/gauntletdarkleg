@@ -189,6 +189,17 @@ def main():
     if render.count(old)!=2:raise ValueError('Pinned scanline counter pattern changed')
     render=render.replace(old,new)
     changes.append({'old':old,'new':new,'count':2,'purpose':'Race-free diagnostic counter only when rasterizer logging is enabled.'})
+    old='result.bilinear_filter_rgbaint(texel0, texel1, texel2, texel3, sfrac, tfrac);'
+    new='''#if defined(__SSE2__)
+        const auto lanes = gdl::graphics::bilinear_channels(texel0, texel1, texel2, texel3, sfrac, tfrac);
+        result.set(_mm_extract_epi16(lanes, 6), _mm_extract_epi16(lanes, 4),
+                   _mm_extract_epi16(lanes, 2), _mm_cvtsi128_si32(lanes));
+#else
+        '''+old+'''
+#endif'''
+    if render.count(old)!=1:raise ValueError('Pinned bilinear sample changed')
+    render=render.replace(old,new)
+    changes.append({'old':old,'new':new,'count':1,'purpose':'Inline x86 bilinear filtering with the pinned rounding order.'})
     # Optional filtering belongs to this generated host copy; vendored source
     # and the default exact sampler are unchanged.
     old='inline rgbaint_t ATTR_FORCE_INLINE rasterizer_texture::combine_texture('

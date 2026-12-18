@@ -4,6 +4,7 @@
 #include "import/movie_frames.h"
 #include "imgui.h"
 #include "imgui_internal.h"
+#include "perf_hub.h"
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -65,6 +66,7 @@ MovieOverlay::~MovieOverlay(){
                            (unsigned long long)hd_served_,(unsigned long long)hd_behind_,hd_max_behind_,(unsigned long long)hd_sync_,(unsigned long long)hd_refused_);
     if(texture_&&!registered_)texture_.reset();
     else (void)texture_.release(); // still registered with a destroyed context: leave it (process exit)
+    for(auto &old:retired_)(void)old.release(); // same: shutdown_imgui() was not called, they are still registered
 }
 void MovieOverlay::load_pack(const std::filesystem::path &folder){
     movies::EnhancedSet set;std::string why;
@@ -76,7 +78,12 @@ void MovieOverlay::load_pack(const std::filesystem::path &folder){
     cv_.notify_all();
     if(std::getenv("GDL_MOVIE_LOG"))std::cout<<"HD movies: "<<(ok?std::to_string(frames_.size())+" movies in "+folder_.u8string():why)<<std::endl;
 }
-bool MovieOverlay::stale() const {return shown_.cycles-last_change_>std::max(kStaleCycles,2*change_interval_);}
+bool MovieOverlay::stale() const {
+    // The first report has no measured interval. Short polls during a fade can also
+    // underestimate it. Allow a full update at the movie's own rate in either case.
+    const uint64_t nominal=shown_.rate?std::min<uint64_t>(250000000ull/shown_.rate,kMaxInterval):0;
+    return shown_.cycles-last_change_>std::max(kStaleCycles,2*std::max(nominal,change_interval_));
+}
 bool MovieOverlay::available() const {std::lock_guard l(mutex_);return !frames_.empty();}
 void MovieOverlay::set_enabled(bool enhanced){std::lock_guard l(mutex_);enabled_=enhanced;cv_.notify_all();}
 std::string bands_text(const MovieShown &s){
@@ -95,8 +102,9 @@ void MovieOverlay::submit(const MovieShown &s){
     // GDL_MOVIE_LOG (launch switch, read once instead of per submitted frame): set = log, "2..." = also probes.
     static const int movie_log=[]{const char *v=std::getenv("GDL_MOVIE_LOG");return !v?0:v[0]=='2'?2:1;}();
     std::lock_guard l(mutex_);
-    if(s.valid&&(!shown_.valid||s.name!=shown_.name||s.elapsed!=last_elapsed_||s.frame!=shown_.frame||s.fade!=shown_.fade)){
-        change_interval_=shown_.valid&&s.name==shown_.name?std::min(s.cycles-last_change_,kMaxInterval):0;
+    const bool continuing=shown_.valid&&s.name==shown_.name&&s.cycles>=shown_.cycles;
+    if(s.valid&&(!continuing||s.elapsed!=last_elapsed_||s.frame!=shown_.frame||s.fade!=shown_.fade)){
+        change_interval_=continuing?std::min(s.cycles-last_change_,kMaxInterval):0;
         last_change_=s.cycles;last_elapsed_=s.elapsed;
     }
     if(s.valid&&s.name!=last_name_){
@@ -115,6 +123,16 @@ void MovieOverlay::submit(const MovieShown &s){
 void MovieOverlay::request(const std::string &name,int32_t frame){
     if(name!=request_name_||frame!=request_frame_){request_name_=name;request_frame_=frame;cv_.notify_all();}
 }
+const MovieOverlay::Decoded *MovieOverlay::decoded(const std::string &name,int32_t frame) const {
+    const Decoded *best=nullptr;
+    for(const auto &d:ready_)if(d.name==name&&d.frame<=frame&&(!best||d.frame>best->frame))best=&d;
+    // The worker counts a preloaded frame as ready and skips it in the ring.
+    if(!best&&frame>=0){
+        const auto fi=first_.find(name);
+        if(fi!=first_.end())best=&fi->second;
+    }
+    return best;
+}
 bool MovieOverlay::hd_frame(const char *name,int32_t frame,movies::HdFrame &out){
     std::unique_lock l(mutex_);
     if(!enabled_)return false;
@@ -122,9 +140,7 @@ bool MovieOverlay::hd_frame(const char *name,int32_t frame,movies::HdFrame &out)
     if(f==frames_.end()||frame<0||unsigned(frame)>=f->second)return false;
     request(name,frame);
     // The frame asked for, else the newest earlier one of this movie (the decoder can fall a frame behind).
-    const Decoded *best=nullptr;
-    for(const auto &d:ready_)if(d.name==name&&d.frame<=frame&&(!best||d.frame>best->frame))best=&d;
-    if(!best){const auto fi=first_.find(name);if(fi!=first_.end()&&fi->second.frame<=frame)best=&fi->second;}
+    const Decoded *best=decoded(f->first,frame);
     if(!best){
         // Nothing of this movie decoded yet (its first frame): decode this one here, once, rather than show the arcade frame.
         const std::filesystem::path folder=folder_,pack=folder/(std::string(name)+".gdlmv");
@@ -148,11 +164,10 @@ bool MovieOverlay::hd_frame(const char *name,int32_t frame,movies::HdFrame &out)
 bool MovieOverlay::active(){
     std::lock_guard l(mutex_);MovieShown s;
     if(!want(s))return false;
-    if(tex_name_==s.name)return true;
-    for(const auto &d:ready_)if(d.name==s.name)return true;
-    return false;
+    return (tex_name_==s.name&&tex_frame_<=s.frame)||decoded(s.name,s.frame);
 }
 void MovieOverlay::worker(){
+    gdl::perf::name_thread("movies");
     // The requested frame, then the next ones ahead of it (prefetch), so a playing movie never waits.
     // The playing movie keeps its reader (an AV1 decoder decodes in order; reopening it means a new start at a key frame);
     // the first frames of the other movies use their own.
@@ -217,20 +232,26 @@ void MovieOverlay::worker(){
     }
 }
 void MovieOverlay::draw(bool integer_scaling){
+    for(auto it=retired_.begin();it!=retired_.end();){
+        if((*it)->Status==ImTextureStatus_Destroyed){ImGui::UnregisterUserTexture(it->get());it=retired_.erase(it);}
+        else ++it;
+    }
     MovieShown s;
     std::unique_lock l(mutex_);
     if(!want(s)){showing_.clear();return;}
     // The frame the game shows, else the newest earlier one ready (the decoder can fall a frame behind on a
     // busy PC; it then catches up by skipping, never by showing the original frame in between).
-    auto found=ready_.end();
-    for(auto it=ready_.begin();it!=ready_.end();++it)
-        if(it->name==s.name&&it->frame<=s.frame&&(found==ready_.end()||it->frame>found->frame))found=it;
-    if(found!=ready_.end()&&tex_name_==s.name&&found->frame<=tex_frame_&&tex_frame_<=s.frame)found=ready_.end();
-    if(found!=ready_.end()&&(tex_name_!=s.name||tex_frame_!=found->frame)){
+    const Decoded *found=decoded(s.name,s.frame);
+    const bool usable=tex_name_==s.name&&tex_frame_<=s.frame;
+    if(found&&(!usable||found->frame>tex_frame_)){
         const int w=found->width,h=found->height;
         if(!texture_||texture_->Width!=w||texture_->Height!=h){
+            if(texture_&&registered_&&texture_->TexID!=ImTextureID_Invalid){
+                // The backend holds a copy: it only sees the destroy request while the texture is still registered
+                // (ImGui turns WantDestroyNextFrame into WantDestroy at the next frame). Reaped at the top of draw().
+                texture_->WantDestroyNextFrame=true;retired_.push_back(std::move(texture_));registered_=false;
+            }
             if(texture_&&registered_){ImGui::UnregisterUserTexture(texture_.get());registered_=false;}
-            if(texture_&&texture_->TexID!=ImTextureID_Invalid){texture_->WantDestroyNextFrame=true;(void)texture_.release();} // the backend frees it
             texture_=std::make_unique<ImTextureData>();
             texture_->Create(ImTextureFormat_RGBA32,w,h);
             ImGui::RegisterUserTexture(texture_.get());registered_=true;
@@ -244,7 +265,7 @@ void MovieOverlay::draw(bool integer_scaling){
         tex_name_=s.name;tex_frame_=found->frame;
     }
     l.unlock();
-    if(!texture_||tex_name_!=s.name){l.lock();showing_.clear();return;}
+    if(!texture_||tex_name_!=s.name||tex_frame_>s.frame){l.lock();showing_.clear();return;}
     // The picture's 4:3 rectangle in display pixels (integer multiples of 512 x 384 when integer scaling is on).
     const ImGuiViewport *vp=ImGui::GetMainViewport();
     const ImVec2 scale=ImGui::GetIO().DisplayFramebufferScale;
@@ -291,6 +312,8 @@ void MovieOverlay::draw(bool integer_scaling){
 }
 void MovieOverlay::shutdown_imgui(){
     if(texture_&&registered_){ImGui::UnregisterUserTexture(texture_.get());registered_=false;}
+    for(auto &old:retired_)ImGui::UnregisterUserTexture(old.get());
+    retired_.clear();
 }
 std::string MovieOverlay::showing() const {std::lock_guard l(mutex_);return showing_;}
 std::string MovieOverlay::capture_due(){

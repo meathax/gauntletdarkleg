@@ -17,6 +17,8 @@
 #include "scene_fsys_adapter.h"
 #include "scene_renderer.h"
 #include "fsys.h"
+#include "../shader_disk_cache.h"
+#include "../scene_render/scene_pso.h"
 
 #include <algorithm>
 #include <chrono>
@@ -150,6 +152,20 @@ private:
         status_ = Status{}; publish_status(status_);
     }
 
+    static std::string canonical_scene_cache_dir() {
+        std::error_code ec;
+        const wchar_t* root = _wgetenv(L"GDL_DATA_ROOT");
+        if (!root || !*root) root = _wgetenv(L"RECOMPLAUNCHER_DATA");
+        const auto cache = (root && *root)
+            ? (std::filesystem::path(root) / "cache" / "scene")
+            : (std::filesystem::temp_directory_path(ec) / "gdl_scene_shaders");
+        if (ec) return {};
+        std::filesystem::create_directories(cache, ec);
+        if (ec) return {};
+        const auto u8 = cache.u8string();
+        return std::string(reinterpret_cast<const char*>(u8.data()), u8.size());
+    }
+
     void ensure_pipeline() {
         if (pso_) return;
         gpu::GpuContext& context = gpu::shared_context();
@@ -172,11 +188,32 @@ private:
         ok(D3D12SerializeRootSignature(&rd, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &err), "root signature");
         ok(device_->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), __uuidof(ID3D12RootSignature), reinterpret_cast<void**>(&root_)), "root");
         release(blob); release(err);
-        ID3DBlob *vs = nullptr, *ps = nullptr;
-        ok(D3DCompile(kShader, sizeof kShader - 1, "select3d", nullptr, nullptr, "vs", "vs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &vs, &err), "vs");
-        release(err);
-        ok(D3DCompile(kShader, sizeof kShader - 1, "select3d", nullptr, nullptr, "ps", "ps_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &ps, &err), "ps");
-        release(err);
+        const std::string cache_dir = canonical_scene_cache_dir();
+        auto compile_cached = [&](const char* entry, const char* target) -> ID3DBlob* {
+            ID3DBlob* code = nullptr;
+            std::string cpath;
+            if (!cache_dir.empty()) {
+                uint64_t h = 1469598103934665603ull;
+                auto mix = [&](const char* s, size_t n) { for (size_t i = 0; i < n; ++i) { h ^= static_cast<uint8_t>(s[i]); h *= 1099511628211ull; } };
+                mix(kShader, sizeof kShader - 1); mix(entry, std::strlen(entry) + 1); mix(target, std::strlen(target) + 1);
+                char nm[96];
+                std::snprintf(nm, sizeof nm, "/select3d_%s_%016llx.cso", entry, static_cast<unsigned long long>(h));
+                cpath = cache_dir + nm;
+                std::string bytes;
+                if (gdl::shader_cache_read(cpath, bytes) && gdl::shader_cache_valid_dxbc(bytes) &&
+                    SUCCEEDED(D3DCreateBlob(bytes.size(), &code))) {
+                    std::memcpy(code->GetBufferPointer(), bytes.data(), bytes.size());
+                    return code;
+                }
+            }
+            ID3DBlob* cerr = nullptr;
+            ok(D3DCompile(kShader, sizeof kShader - 1, "select3d", nullptr, nullptr, entry, target, D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code, &cerr), entry);
+            release(cerr);
+            if (!cpath.empty()) gdl::shader_cache_store(cpath, code->GetBufferPointer(), code->GetBufferSize());
+            return code;
+        };
+        ID3DBlob* vs = compile_cached("vs", "vs_5_0");
+        ID3DBlob* ps = compile_cached("ps", "ps_5_0");
         D3D12_GRAPHICS_PIPELINE_STATE_DESC pd{};
         pd.pRootSignature = root_;
         pd.VS = {vs->GetBufferPointer(), vs->GetBufferSize()}; pd.PS = {ps->GetBufferPointer(), ps->GetBufferSize()};
@@ -185,7 +222,10 @@ private:
         pd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID; pd.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
         pd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
         pd.NumRenderTargets = 1; pd.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM; pd.SampleDesc.Count = 1;
-        ok(device_->CreateGraphicsPipelineState(&pd, __uuidof(ID3D12PipelineState), reinterpret_cast<void**>(&pso_)), "pso");
+        {
+            gdl::pso::BuildScope build_scope;
+            ok(gdl::pso::create_graphics(device_, &pd, GDL_PSO_SITE, reinterpret_cast<void**>(&pso_)), "pso");
+        }
         release(vs); release(ps);
         for (auto*& a : alloc_) ok(device_->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, __uuidof(ID3D12CommandAllocator), reinterpret_cast<void**>(&a)), "allocator");
         ok(device_->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc_[0], nullptr, __uuidof(ID3D12GraphicsCommandList), reinterpret_cast<void**>(&list_)), "list");
@@ -258,10 +298,8 @@ private:
         // no ray tracing, path tracing or screen effects: three small figures on a painted backdrop
         ro.rt_level = 0; ro.rt_gi_level = 0; ro.path_tracing = 0; ro.rt_volumetrics = 0; ro.contact_shadows = 0;
         ro.material_maps = 0; ro.parallax_relief = 0; ro.water_quality = 0; ro.sky_quality = 0; ro.draw_distance = 0;
-        ro.precreate_states = false; ro.gamma = true;
-        std::error_code ec;
-        const auto cache = std::filesystem::temp_directory_path(ec) / "gdl_scene_shaders";
-        if (!ec) { std::filesystem::create_directories(cache, ec); if (!ec) ro.shader_cache_dir = cache.string(); }
+        ro.precreate_states = true; ro.gamma = true;
+        ro.shader_cache_dir = canonical_scene_cache_dir();
         scene_render::DeviceBinding binding;
         binding.device = device_; binding.queue = queue_;
         scene::TextureSource* textures = textures_.get();

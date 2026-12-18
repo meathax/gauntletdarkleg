@@ -23,6 +23,7 @@ GauntdlInputs map_pad_inputs(const std::array<PadState,4>& pads,bool use_49way) 
     static constexpr uint16_t start[]={0x0004,0x0020,0x0200,0x0400};
     for(unsigned p=0;p<4;p++) {
         const auto &pad=pads[p];
+        input.companion_choices[p]=pad.flags>>kCompanionShift;
         const uint32_t digital=neutral_opposites(pad.digital_buttons|(!pad.connected?pad.buttons:0));
         input.pressed[p]=uint8_t(neutral_opposites(use_49way?digital:pad.buttons)&0x7f);
         if(pad.buttons&Coin)input.system&=uint16_t(~coin[p]);

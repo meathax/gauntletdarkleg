@@ -28,13 +28,17 @@ uint64_t sx32(uint32_t value) {
 uint64_t dispatch(uint32_t target,uint32_t a0=0,uint32_t a1=0,uint32_t a2=0,uint32_t a3=0) {
     return gdl_native_guest_dispatch(target,a0,a1,a2,a3);
 }
+// The guest routine these replace (0x800111E4: ori t0,zero,0xFF07; Status=(Status&~t0)|(a0&t0)) swaps the whole
+// interrupt mask together with IE, EXL and ERL. Called with 0x7F00 it therefore clears IE: that, not the mask
+// bits (which it sets), is what keeps interrupts out. Swapping only 0x7F00 left IE on and opened IM0-IM6.
+constexpr uint32_t status_swap_bits=0xff07u;
 struct StatusGuard {
-    uint64_t old;
+    uint32_t old;
     explicit StatusGuard():old(gdl_native_guest_cp0_read32(12)) {
-        gdl_native_guest_cp0_write32(12,(uint32_t)((old&~0x7f00ull)|0x7f00u));
+        gdl_native_guest_cp0_write32(12,(old&~status_swap_bits)|0x7f00u);
     }
     void restore() {
-        gdl_native_guest_cp0_write32(12,(uint32_t)((gdl_native_guest_cp0_read32(12)&~0x7f00ull)|(old&0x7f00u)));
+        gdl_native_guest_cp0_write32(12,(gdl_native_guest_cp0_read32(12)&~status_swap_bits)|(old&status_swap_bits));
     }
 };
 
@@ -69,7 +73,7 @@ int gdl_native_services_enabled(void) { return native_services.load(); }
 
 uint64_t gdl_native_interrupt_mask_swap(uint64_t value) {
     const uint32_t old=gdl_native_guest_cp0_read32(12);
-    gdl_native_guest_cp0_write32(12,(old&~0x7f00u)|(uint32_t(value)&0x7f00u));
+    gdl_native_guest_cp0_write32(12,(old&~status_swap_bits)|(uint32_t(value)&status_swap_bits));
     return sx32(old);
 }
 int gdl_native_bus_read(uint32_t address,unsigned width,uint64_t *value) {

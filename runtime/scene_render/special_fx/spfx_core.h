@@ -834,17 +834,22 @@ private:
         uint64_t key[kMaxEmitters];
         float born[kMaxEmitters];
         uint16_t order[kMaxEmitters];
+        // born in steps of 1e-4 s: "born together" has to be an exact equality for std::sort (a tolerance test is not a
+        // strict weak ordering: a ~ b, b ~ c, a < c can form a cycle through the radius tie-break)
+        int64_t born_q[kMaxEmitters];
         for (uint32_t i = 0; i < live; ++i) {
             SpfxEmitter& e = f_.emitters[i];
             e.move_size = 1; e.move_rank = 0; e.move_share = 1.0f;
             key[i] = light_group(e); born[i] = f_.game_time - e.age; order[i] = static_cast<uint16_t>(i);
+            const double bq = std::isfinite(born[i]) ? std::floor(static_cast<double>(born[i]) * 1e4 + 0.5) : 0.0;
+            born_q[i] = static_cast<int64_t>(std::clamp(bq, -9.0e15, 9.0e15));
             mid_[i] = static_cast<uint16_t>(i);
         }
         // one sort gives the moves and the ranks inside them: same key, then older (earlier born) first, then the larger piece,
         // then the earlier index (stable for a steady set)
         std::sort(order, order + live, [&](uint16_t a, uint16_t b) {
             if (key[a] != key[b]) return key[a] < key[b];
-            if (std::fabs(born[a] - born[b]) > 1e-4f) return born[a] < born[b];
+            if (born_q[a] != born_q[b]) return born_q[a] < born_q[b];
             const float ra = f_.emitters[a].radius, rb = f_.emitters[b].radius;
             if (ra != rb) return ra > rb;
             return a < b;
@@ -1181,7 +1186,7 @@ private:
                     case kTrigFlagActive: fire = r.flag.on(word_of(h, r.flag.word)); break;
                     case kTrigPowerActive: for (int k = 0; k < 10 && !fire; ++k) fire = h.power_kinds[k] == r.power_kind; break;
                     case kTrigCounterRise: fire = r.counter == kCounterGold ? h.gold > hp.gold : h.potions > hp.potions; break;
-                    case kTrigHitTaken: fire = h.health < hp.health - 1e-3f || (h.hit_damage > 0.0f && h.hit_damage != hp.hit_damage); break;
+                    case kTrigHitTaken: fire = hero_took_hit(h.health,hp.health,h.hit_damage,hp.hit_damage); break;
                     case kTrigItemCollected:
                         // power-up art seen last frame, gone now, within 2 u of this hero's feet
                         for (const Pickup& q : pickups_) {

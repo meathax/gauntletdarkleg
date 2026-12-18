@@ -3,12 +3,17 @@
 // Clocked Voodoo2 boundary for the original Vegas program. Device operations
 // derive from MAME 0.289 (Aaron Giles); host presentation never advances time.
 #pragma once
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <memory>
 #include <vector>
 
 namespace gdl::graphics {
+// Set by the host while the simulation runs ahead of real time (fast boot, fast loading: main.cpp host_poll). The GPU
+// renderer is then asked for one scanout image in four: at that speed nobody can follow every image, and the simulation
+// otherwise waits for the renderer's frame queue (two thirds of a fast-forwarded level load). No effect on the machine.
+inline std::atomic<bool> scanout_run_ahead{false};
 class VoodooRaster;
 class VoodooDevice {
 public:

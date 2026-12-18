@@ -75,32 +75,37 @@ void publish_new_file(const fs::path &source,const fs::path &target) {
 #endif
 }
 }
+struct FrameStore::BufferPool {
+    std::mutex mu;
+    // A frame held by the presenter at publication time may retire on any
+    // thread. Never allocate from the shared_ptr deleter.
+    std::array<std::vector<uint32_t>,4> buffers;
+    size_t count=0;
+    void recycle(std::vector<uint32_t> &&buf) {
+        if(!buf.capacity())return;
+        std::lock_guard<std::mutex> lk(mu);
+        if(count<buffers.size())buffers[count++].swap(buf);
+    }
+    void take(std::vector<uint32_t> &out) {
+        std::lock_guard<std::mutex> lk(mu);
+        if(!count)return;
+        size_t best=count-1;
+        for(size_t i=0;i+1<count;++i)
+            if(buffers[i].capacity()>buffers[best].capacity())best=i;
+        if(buffers[best].capacity()<=out.capacity())return;
+        out.swap(buffers[best]);
+        if(!buffers[best].capacity())buffers[best].swap(buffers[--count]);
+    }
+};
 void FrameStore::publish(const uint32_t *pixels,uint32_t width,uint32_t height,
     uint64_t sequence,uint64_t ticks,uint64_t period) {
-    // pixels == nullptr: a GPU-resident frame (shown by the presenter without a CPU copy).
     auto frame=make_frame(width,height,sequence,ticks,period);
     if(pixels) {
-        frame->rgba.swap(spare_);   // reuse a retired frame's storage when there is one
+        pool_->take(frame->rgba);
         frame->rgba.assign(pixels,pixels+uint64_t(width)*height);
     }
     replace(std::move(frame));
 }
-struct FrameStore::BufferPool {
-    std::mutex mu;
-    std::vector<std::vector<uint32_t>> buffers;
-    void recycle(std::vector<uint32_t> &&buf) {
-        if(!buf.capacity())return;
-        std::lock_guard<std::mutex> lk(mu);
-        if(buffers.size()<4)buffers.push_back(std::move(buf));
-    }
-    bool take(std::vector<uint32_t> &out) {
-        std::lock_guard<std::mutex> lk(mu);
-        if(buffers.empty())return false;
-        out.swap(buffers.back());
-        buffers.pop_back();
-        return true;
-    }
-};
 FrameStore::FrameStore():pool_(std::make_shared<BufferPool>()) {}
 FrameStore::~FrameStore()=default;
 
@@ -114,8 +119,7 @@ void FrameStore::publish_swap(std::vector<uint32_t> &rgba,uint32_t width,uint32_
         frame->rgba.resize(count);   // no-op for an exact frame; never reallocates
     }
     replace(std::move(frame));
-    if(spare_.capacity()>rgba.capacity())rgba.swap(spare_);
-    if(!rgba.capacity()&&pool_)pool_->take(rgba);
+    pool_->take(rgba);
     // Keep rgba.size() intact so read_scanout's resize(count) is a no-op instead of zero-filling the whole frame.
 }
 std::shared_ptr<VideoFrame> FrameStore::make_frame(uint32_t width,uint32_t height,uint64_t sequence,uint64_t ticks,uint64_t period) const {
@@ -132,14 +136,8 @@ std::shared_ptr<VideoFrame> FrameStore::make_frame(uint32_t width,uint32_t heigh
     return frame;
 }
 void FrameStore::replace(std::shared_ptr<VideoFrame> frame) {
-    std::shared_ptr<const VideoFrame> old=std::atomic_exchange_explicit(&latest_,std::shared_ptr<const VideoFrame>(std::move(frame)),std::memory_order_acq_rel);
-    // After the exchange no consumer can obtain the old frame from latest_. If this is the last
-    // reference, its pixel storage is reused (the object was created non-const by make_frame).
-    // The acquire fence orders after any consumer's release of its reference.
-    if(old&&old.use_count()==1&&!old->rgba.empty()&&old->rgba.capacity()>spare_.capacity()) {
-        std::atomic_thread_fence(std::memory_order_acquire);
-        spare_.swap(const_cast<VideoFrame&>(*old).rgba);
-    }
+    // Only the final owner recycles the buffer, including late presenter releases.
+    std::atomic_store_explicit(&latest_,std::shared_ptr<const VideoFrame>(std::move(frame)),std::memory_order_release);
 }
 std::shared_ptr<const VideoFrame> FrameStore::latest() const {
     return std::atomic_load_explicit(&latest_,std::memory_order_acquire);
@@ -163,6 +161,12 @@ void FrameGallery::observe(const std::shared_ptr<const VideoFrame> &frame) {
     if(seen_!=UINT64_MAX)++seen_;
     if(++phase_==every_frames)phase_=0;
     if(seen_!=1&&phase_!=0)return;
+    // A GPU-only handoff has timing but no CPU pixels. Never write a PPM
+    // whose header claims more (or fewer) pixels than the retained image.
+    if(!frame->width||!frame->height||frame->rgba.size()!=uint64_t(frame->width)*frame->height) {
+        if(skipped_!=UINT64_MAX)++skipped_;
+        return;
+    }
     if(byte_limit_==max_bytes&&uint64_t(frame->rgba.size())*sizeof(uint32_t)>large_frame_bytes)byte_limit_=large_frame_max_bytes;
     const uint64_t available=byte_limit_-retained_bytes_;
     if(count_==max_frames||available<sizeof(VideoFrame)||

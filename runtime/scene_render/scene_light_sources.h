@@ -495,6 +495,9 @@ public:
         stats_ = BuildStats{};
         epoch_ = 0; builds_ = 0;
     }
+    // a mesh the geometry cache freed without a flush (the renderer's forget_mesh): runs_ is keyed by its address, which
+    // another mesh may get next
+    void forget_mesh(const gdl::scene::Mesh* mesh) { runs_.erase(mesh); }
 
     // The hook: called once per ray-traced frame after the light list of the frame is complete. `luminous(tid, object)` is the
     // renderer's own verdict on a texture: 1 = a luminous name (finish_for(...).second), 2 = a lamp glow without one
@@ -782,6 +785,10 @@ private:
             const float s = static_cast<float>(std::max(img.width, img.height)) / 256.0f;
             const float a[2] = {mesh.uv2[2 * t.i0] * s, mesh.uv2[2 * t.i0 + 1] * s}, b[2] = {mesh.uv2[2 * t.i1] * s, mesh.uv2[2 * t.i1 + 1] * s},
                         c[2] = {mesh.uv2[2 * t.i2] * s, mesh.uv2[2 * t.i2 + 1] * s};
+            // corrupt guest UVs (NaN/inf/huge) would make the float->int casts below undefined
+            bool uv_ok = true;
+            for (const float* q : {a, b, c}) uv_ok = uv_ok && std::abs(q[0]) <= 1e9f && std::abs(q[1]) <= 1e9f;
+            if (!uv_ok) continue;
             const float den = (b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1]);
             auto texel = [&](int x, int y) {
                 return &img.rgba[(static_cast<size_t>(std::clamp(y, 0, img.height - 1)) * img.width + static_cast<size_t>(std::clamp(x, 0, img.width - 1))) * 4];

@@ -72,7 +72,7 @@ cbuffer RtFrame : register(b0) {
                          // z unused, w = least composite factor of the light-mapped world (lightfix; shadows / occlusion keep the mood's floor)
     // Next-gen SDR RT extensions (full-scene glossy reflections, unleashed PT, floor RTAO, char self-shadow, RGB translucent shadows)
     uint4 u8;            // glossy reflections: raw_refl (UAV), hist_refl_prev (SRV), hist_refl_cur (UAV), filt_refl (SRV)
-    uint4 u9;            // x = raw_sh_tint (UAV), y = rt_ext_flags, z = raw_sh_tint (SRV), w = unused
+    uint4 u9;            // x = raw_sh_tint (UAV), y = rt_ext_flags, z = raw_sh_tint (SRV), w = tier flags (rt_exact_lights ..)
     float4 viewp_prev;   // previous frame projection (for virtual hit-point reflection reprojection)
     float4 c2p0, c2p1, c2p2;   // current view -> previous view (3x4 rows)
 };
@@ -116,10 +116,21 @@ float rnd(inout uint s) { s = hash(s); return (s & 0xFFFFFF) / 16777216.0; }
 // interleaved gradient noise, scrambled per frame by the golden ratio: low-discrepancy across a pixel neighbourhood
 float ign(float2 p, float frame) { p += frame * 5.588238; return frac(52.9829189 * frac(dot(p, float2(0.06711056, 0.00583715)))); }
 
-// the pixel of each 2x2 block that traces the bounce this frame: every pixel once in four frames, diagonal first
+// Tier flags in u9.w (rt_lighting.h fill_constants):
+//   bit 0: exact lights: every one of the brightest lights traces its own shadow ray (no shared ray for clustered lights, no
+//          dim-light shortcuts; the Ultra direct tier keeps the reference picture)
+//   bit 1: conservative bounce: the bounce is traced on every second frame only, so the 2x2 phase advances once per traced frame
+//   bit 2: this is a conservative bounce rest frame: no new diffuse bounce sample anywhere (CSTemporal keeps the history)
+//   bit 3: conservative bounce floor: the bounce darkens the ambient by at most 10 % per channel (the arcade mood's own lower
+//          bound) and brightens it as much as the other tiers do
+bool rt_exact_lights() { return (u9.w & 1u) != 0u; }
+bool rt_gi_rest() { return (u9.w & 4u) != 0u; }
+bool rt_gi_soft_floor() { return (u9.w & 8u) != 0u; }
+// the pixel of each 2x2 block that traces the bounce this frame: every pixel once in four (traced) frames, diagonal first
 uint2 phase_offset() {
     static const uint2 kPhase[4] = {uint2(0, 0), uint2(1, 1), uint2(1, 0), uint2(0, 1)};
-    return kPhase[(uint)screen.w & 3u];
+    const uint f = (uint)screen.w;
+    return kPhase[((u9.w & 2u) != 0u ? f >> 1 : f) & 3u];
 }
 
 float2 oct_wrap(float2 v) { return (1.0 - abs(v.yx)) * select(v.xy >= 0.0, 1.0, -1.0); }
@@ -440,7 +451,9 @@ void dl_scan_add(inout DlScan c, uint light, float3 value) {
 // Register-only top-4 light tracker (the default kDefaultShadowLights = 4): avoids dynamically-indexed
 // local-memory arrays in the common path while keeping exact top-k ordering and eviction semantics.
 struct DlTop4 { float4 w; uint4 idx; };
+struct DlTop4Val { float4 vr, vg, vb; };
 DlTop4 dl_top4_init() { DlTop4 t; t.w = -1.0; t.idx = 0u; return t; }
+DlTop4Val dl_top4_val_init() { DlTop4Val v; v.vr = 0.0; v.vg = 0.0; v.vb = 0.0; return v; }
 bool dl_top4_insert_evict(inout DlTop4 t, uint k, uint light, float w, out uint ev_light, out float ev_w) {
     float cw = w; uint ci = light;
     if (k >= 1u && cw > t.w.x) { float tw = t.w.x; uint ti = t.idx.x; t.w.x = cw; t.idx.x = ci; cw = tw; ci = ti; }
@@ -448,6 +461,16 @@ bool dl_top4_insert_evict(inout DlTop4 t, uint k, uint light, float w, out uint 
     if (k >= 3u && cw > t.w.z) { float tw = t.w.z; uint ti = t.idx.z; t.w.z = cw; t.idx.z = ci; cw = tw; ci = ti; }
     if (k >= 4u && cw > t.w.w) { float tw = t.w.w; uint ti = t.idx.w; t.w.w = cw; t.idx.w = ci; cw = tw; ci = ti; }
     ev_light = ci; ev_w = cw;
+    return cw > 0.0;
+}
+bool dl_top4_insert_evict_val(inout DlTop4 t, inout DlTop4Val tv, uint k, uint light, float w, float3 val,
+                              out uint ev_light, out float ev_w, out float3 ev_val) {
+    float cw = w; uint ci = light; float3 cv = val;
+    if (k >= 1u && cw > t.w.x) { float tw = t.w.x; uint ti = t.idx.x; float3 v0 = float3(tv.vr.x, tv.vg.x, tv.vb.x); t.w.x = cw; t.idx.x = ci; tv.vr.x = cv.r; tv.vg.x = cv.g; tv.vb.x = cv.b; cw = tw; ci = ti; cv = v0; }
+    if (k >= 2u && cw > t.w.y) { float tw = t.w.y; uint ti = t.idx.y; float3 v0 = float3(tv.vr.y, tv.vg.y, tv.vb.y); t.w.y = cw; t.idx.y = ci; tv.vr.y = cv.r; tv.vg.y = cv.g; tv.vb.y = cv.b; cw = tw; ci = ti; cv = v0; }
+    if (k >= 3u && cw > t.w.z) { float tw = t.w.z; uint ti = t.idx.z; float3 v0 = float3(tv.vr.z, tv.vg.z, tv.vb.z); t.w.z = cw; t.idx.z = ci; tv.vr.z = cv.r; tv.vg.z = cv.g; tv.vb.z = cv.b; cw = tw; ci = ti; cv = v0; }
+    if (k >= 4u && cw > t.w.w) { float tw = t.w.w; uint ti = t.idx.w; float3 v0 = float3(tv.vr.w, tv.vg.w, tv.vb.w); t.w.w = cw; t.idx.w = ci; tv.vr.w = cv.r; tv.vg.w = cv.g; tv.vb.w = cv.b; cw = tw; ci = ti; cv = v0; }
+    ev_light = ci; ev_w = cw; ev_val = cv;
     return cw > 0.0;
 }
 uint dl_top4_idx(DlTop4 t, uint j) { return j == 0u ? t.idx.x : j == 1u ? t.idx.y : j == 2u ? t.idx.z : t.idx.w; }
@@ -752,10 +775,11 @@ float3 shade_hit(GeoRecord g, uint primitive, float2 b, float3x4 transform, floa
 }
 
 // ================================================================ path tracing: light sampling and the world radiance cache
-// Cache cell (64 bytes in a raw buffer): 0 key (0 = empty), 4 frame last touched, 8 sample count, 12 packed octahedral world
-// normal, 16 world position of the surface point (xyz), 32 irradiance of the lights (rgb, multi-bounce, units of the
-// dynamic-light signal), 48 radiance of the game-lit surfaces (rgb, the multi-bounce part of the bounce).
+// Compact 1 MB SoA key array at offset 0 (keys[slot] at slot * 4, 0 = empty; 8 linear probes fit in 1 cache line),
+// followed by 64-byte payloads at PT_KEY_BYTES + slot * PT_CELL: 0 key, 4 frame last touched, 8 sample count,
+// 12 packed octahedral world normal, 16 world position (xyz), 32 irradiance of the lights (rgb), 48 radiance of game-lit surfaces (rgb).
 static const uint PT_CELL = 64;
+static const uint PT_KEY_BYTES = (1u << 18) * 4u;
 bool pt_on() { return pt0.x > 0.5; }
 float3 cam_world() { return float3(c2w0.w, c2w1.w, c2w2.w); }
 float3 view_to_world(float3 p) { return float3(dot(c2w0.xyz, p) + c2w0.w, dot(c2w1.xyz, p) + c2w1.w, dot(c2w2.xyz, p) + c2w2.w); }
@@ -790,32 +814,40 @@ uint pt_new_counter(uint parity) { return pu1.x * pu1.y * pu1.z * 17u + parity; 
 uint pt_new_list(uint parity) { return pu1.x * pu1.y * pu1.z * 17u + 4u + parity * PT_NEW_MAX; }
 void pt_enqueue(uint slot) {
     RWByteAddressBuffer grid = ResourceDescriptorHeap[pu0.y];
+    const uint ctr_off = pt_new_counter((uint)pt0.w & 1u) * 4u;
+    if (grid.Load(ctr_off) >= PT_NEW_MAX) return;
     uint idx;
-    grid.InterlockedAdd(pt_new_counter((uint)pt0.w & 1u) * 4u, 1u, idx);
+    grid.InterlockedAdd(ctr_off, 1u, idx);
     if (idx < PT_NEW_MAX) grid.Store((pt_new_list((uint)pt0.w & 1u) + idx) * 4u, slot);
 }
-// slot of the cell of a point (8-slot probe); insert: claim an empty or long-stale slot and record the surface point
+// slot of the cell of a point (8-slot probe over compact 1 MB SoA key array); insert: claim an empty or long-stale slot
 uint pt_find_key(RWByteAddressBuffer cache, uint key, uint slot0, float3 wp, float3 wn, bool insert) {
+    if (!insert) {
+        [unroll] for (uint k = 0; k < 8; ++k) {
+            const uint slot = (slot0 + k) & pu0.z;
+            const uint cur = cache.Load(slot * 4u);
+            if (cur == key) return slot;
+            if (cur == 0u) return ~0u;
+        }
+        return ~0u;
+    }
     const uint frame = (uint)pt0.w;
     [unroll] for (uint k = 0; k < 8; ++k) {
         const uint slot = (slot0 + k) & pu0.z;
-        const uint base = slot * PT_CELL;
-        if (!insert) {
-            const uint cur = cache.Load(base);
-            if (cur == key) return slot;
-            if (cur == 0) return ~0u;
-            continue;
+        const uint cur = cache.Load(slot * 4u);
+        const uint pbase = PT_KEY_BYTES + slot * PT_CELL;
+        if (cur == key) {
+            if (frame - cache.Load(pbase + 4u) >= 8u) cache.Store(pbase + 4u, frame);
+            return slot;
         }
-        const uint2 hdr = cache.Load2(base);
-        const uint cur = hdr.x;
-        if (cur == key) { if (frame - hdr.y >= 8u) cache.Store(base + 4, frame); return slot; }
-        if (cur == 0 || frame - hdr.y > 90u) {
+        if (cur == 0u || frame - cache.Load(pbase + 4u) > 90u) {
             uint old;
-            cache.InterlockedCompareExchange(base, cur, key, old);
+            cache.InterlockedCompareExchange(slot * 4u, cur, key, old);
             if (old == cur) {
-                cache.Store(base + 4, frame); cache.Store(base + 8, 0u);
-                cache.Store(base + 12, pack_oct(wn)); cache.Store3(base + 16, asuint(wp));
-                cache.Store3(base + 32, uint3(0, 0, 0)); cache.Store3(base + 48, uint3(0, 0, 0));
+                cache.Store4(pbase, uint4(key, frame, 0u, pack_oct(wn)));
+                cache.Store3(pbase + 16u, asuint(wp));
+                cache.Store3(pbase + 32u, uint3(0, 0, 0));
+                cache.Store3(pbase + 48u, uint3(0, 0, 0));
                 pt_enqueue(slot);
                 return slot;
             }
@@ -830,21 +862,21 @@ uint pt_find(RWByteAddressBuffer cache, float3 wp, float3 wn, bool insert, out f
     return pt_find_key(cache, key, slot0, wp, wn, insert);
 }
 bool pt_read(RWByteAddressBuffer cache, uint slot, out float3 e_light, out float3 l_gi) {
-    const uint base = slot * PT_CELL;
-    if (cache.Load(base + 8) == 0u) { e_light = 0.0; l_gi = 0.0; return false; }
-    e_light = asfloat(cache.Load3(base + 32)); l_gi = asfloat(cache.Load3(base + 48));
+    const uint base = PT_KEY_BYTES + slot * PT_CELL;
+    if (cache.Load(base + 8u) == 0u) { e_light = 0.0; l_gi = 0.0; return false; }
+    e_light = asfloat(cache.Load3(base + 32u)); l_gi = asfloat(cache.Load3(base + 48u));
     return true;
 }
 bool pt_read_light(RWByteAddressBuffer cache, uint slot, out float3 e_light) {
-    const uint base = slot * PT_CELL;
-    if (cache.Load(base + 8) == 0u) { e_light = 0.0; return false; }
-    e_light = asfloat(cache.Load3(base + 32));
+    const uint base = PT_KEY_BYTES + slot * PT_CELL;
+    if (cache.Load(base + 8u) == 0u) { e_light = 0.0; return false; }
+    e_light = asfloat(cache.Load3(base + 32u));
     return true;
 }
 bool pt_read_gi(RWByteAddressBuffer cache, uint slot, out float3 l_gi) {
-    const uint base = slot * PT_CELL;
-    if (cache.Load(base + 8) == 0u) { l_gi = 0.0; return false; }
-    l_gi = asfloat(cache.Load3(base + 48));
+    const uint base = PT_KEY_BYTES + slot * PT_CELL;
+    if (cache.Load(base + 8u) == 0u) { l_gi = 0.0; return false; }
+    l_gi = asfloat(cache.Load3(base + 48u));
     return true;
 }
 // cache radiance at a surface point of a ray hit: the cell of the point (inserted when new, so that it gets filled)
@@ -861,7 +893,7 @@ bool pt_hit_gi(float3 view_p, float3 view_n, out float3 l_gi) {
     float cell;
     const uint slot = pt_find(cache, view_to_world(view_p), view_to_world_dir(view_n), false, cell);
     if (slot == ~0u) { l_gi = 0.0; return false; }
-    l_gi = asfloat(cache.Load3(slot * PT_CELL + 48));
+    l_gi = asfloat(cache.Load3(PT_KEY_BYTES + slot * PT_CELL + 48u));
     return true;
 }
 // cache light irradiance at a visible surface point: one random neighbour in the tangent plane (the denoiser integrates
@@ -893,7 +925,7 @@ bool pt_query_light(float3 view_p, float3 view_n, bool can_insert, inout uint se
     if (!self_looked) self_slot = pt_find_key(cache, self_key, slot0, wp, wn, false);
     if (self_slot != ~0u) {
         // Newly claimed cells zero base+32, so loading e_light directly avoids an extra count load on the fallback path.
-        e_light = asfloat(cache.Load3(self_slot * PT_CELL + 32));
+        e_light = asfloat(cache.Load3(PT_KEY_BYTES + self_slot * PT_CELL + 32u));
         return true;
     }
     e_light = 0.0;
@@ -941,42 +973,83 @@ float pt_shadow_l(float3 origin, PtLight l, float2 u) {
 float pt_shadow_u(float3 origin, uint light, float2 u) {
     return pt_shadow_l(origin, pt_lights[light], u);
 }
-// irradiance of the lights at a view-space point (Lambert, no albedo): a weighted reservoir over every light, one soft shadow
-// ray for the selected one. Used where no light grid cell exists: ray hit points of the cache update and of reflections.
-float3 pt_light_at(float3 p, float3 n, inout uint seed) {
-    const uint count = (uint)pt1.w;
-    float wsum = 0.0, selp = 0.0, crowd = 0.0;
-    uint sel = ~0u;
-    float3 selv = 0.0;
-    const float scene_range = max(up_dir.w, 1.0) * 12.0;
-    for (uint i = 0; i < count; ++i) {
-        PtLight l = pt_lights[i];
-        if (l.color_intensity.w <= 0.0) continue;
-        float3 delta = l.pos_range.xyz - p;
-        float nd = dot(n, delta);
-        if (nd <= 0.0) continue;
-        float range = l.pos_range.w > 0.0 ? l.pos_range.w : scene_range;
-        float d2 = dot(delta, delta);
-        if (d2 <= 1e-6 || d2 >= range * range) continue;
-        float inv_dist = rsqrt(d2);
-        float dist = d2 * inv_dist;
-        float nl = nd * inv_dist;
-        float f = saturate(1.0 - dist / range);
-        float3 v = l.color_intensity.rgb * (l.color_intensity.w * f * f * nl);
-        float pdf = max(lum(v), 1e-5);
-        wsum += pdf; crowd += 1.0;
-        if (rnd(seed) < pdf / wsum) { sel = i; selv = v; selp = pdf; }
-    }
-    if (sel == ~0u) return 0.0;
-    return selv * (wsum / selp) * pt_shadow(p, sel, seed) * pt_crowd(crowd);
-}
-
 // light grid cell (view-space froxel) of a pixel
 uint pt_grid_cell(int2 px, float z) {
     float2 f = (float2(px) + 0.5 - window.xy) / max(window.zw - window.xy, 1.0);
     uint cx = min((uint)(saturate(f.x) * pu1.x), pu1.x - 1u), cy = min((uint)(saturate(f.y) * pu1.y), pu1.y - 1u);
     uint cz = (uint)clamp(log2(max(z, pt2.x) / pt2.x) * pt2.y, 0.0, (float)(pu1.z - 1u));
     return (cz * pu1.y + cy) * pu1.x + cx;
+}
+// irradiance of the lights at a view-space point (Lambert, no albedo): a weighted reservoir over the lights, one soft shadow
+// ray for the selected one. Uses the view-space light grid for in-frustum hits, falling back to the full light list off-screen.
+float3 pt_light_at(float3 p, float3 n, inout uint seed) {
+    const uint count = (uint)pt1.w;
+    if (count == 0u) return 0.0;
+    float wsum = 0.0, selp = 0.0, crowd = 0.0;
+    uint sel = ~0u;
+    float3 selv = 0.0;
+    const float scene_range = max(up_dir.w, 1.0) * 12.0;
+    const float grid_zfar = pt4.w > 0.0 ? pt4.w : (pt2.x * exp2((float)pu1.z / pt2.y));
+    bool use_grid = false;
+    uint gbase = 0u, gcount = 0u;
+    if (p.z > 0.01 && p.z <= grid_zfar) {
+        const float inv_z = 1.0 / p.z;
+        const float gx = p.x * inv_z * viewp.x + viewp.z;
+        const float gy = p.y * inv_z * viewp.y + viewp.w;
+        const float2 pix = float2(gx * rtsize.x / screen.x, (screen.y - gy) * rtsize.y / screen.y) + jit.xy;
+        if (all(pix >= window.xy) && all(pix < window.zw)) {
+            use_grid = true;
+            gbase = pt_grid_cell(int2(floor(pix)), p.z) * 17u;
+        }
+    }
+    if (use_grid) {
+        RWByteAddressBuffer grid = ResourceDescriptorHeap[pu0.y];
+        const uint n_total = grid.Load(gbase * 4u);
+        if (n_total == 0u) return 0.0;
+        gcount = min(n_total, 16u);
+        uint4 cached_ids = 0;
+        for (uint k = 0; k < gcount; ++k) {
+            if ((k & 3u) == 0u) cached_ids = grid.Load4((gbase + 1u + k) * 4u);
+            const uint i = (k & 3u) == 0u ? cached_ids.x : (k & 3u) == 1u ? cached_ids.y : (k & 3u) == 2u ? cached_ids.z : cached_ids.w;
+            PtLight l = pt_lights[i];
+            if (l.color_intensity.w <= 0.0) continue;
+            float3 delta = l.pos_range.xyz - p;
+            float nd = dot(n, delta);
+            if (nd <= 0.0) continue;
+            float range = l.pos_range.w > 0.0 ? l.pos_range.w : scene_range;
+            float d2 = dot(delta, delta);
+            if (d2 <= 1e-6 || d2 >= range * range) continue;
+            float inv_dist = rsqrt(d2);
+            float dist = d2 * inv_dist;
+            float nl = nd * inv_dist;
+            float f = saturate(1.0 - dist / range);
+            float3 v = l.color_intensity.rgb * (l.color_intensity.w * f * f * nl);
+            float pdf = max(lum(v), 1e-5);
+            wsum += pdf; crowd += 1.0;
+            if (rnd(seed) < pdf / wsum) { sel = i; selv = v; selp = pdf; }
+        }
+    } else {
+        for (uint i = 0; i < count; ++i) {
+            PtLight l = pt_lights[i];
+            if (l.color_intensity.w <= 0.0) continue;
+            float3 delta = l.pos_range.xyz - p;
+            float nd = dot(n, delta);
+            if (nd <= 0.0) continue;
+            float range = l.pos_range.w > 0.0 ? l.pos_range.w : scene_range;
+            float d2 = dot(delta, delta);
+            if (d2 <= 1e-6 || d2 >= range * range) continue;
+            float inv_dist = rsqrt(d2);
+            float dist = d2 * inv_dist;
+            float nl = nd * inv_dist;
+            float f = saturate(1.0 - dist / range);
+            float3 v = l.color_intensity.rgb * (l.color_intensity.w * f * f * nl);
+            float pdf = max(lum(v), 1e-5);
+            wsum += pdf; crowd += 1.0;
+            if (rnd(seed) < pdf / wsum) { sel = i; selv = v; selp = pdf; }
+        }
+    }
+    if (sel == ~0u) return 0.0;
+    return selv * (wsum / selp) * pt_shadow(p, sel, seed) * pt_crowd(crowd);
 }
 // dynamic lights of the pixel as irradiance (demodulated): the most important lights of the pixel's grid cell are
 // evaluated exactly, the sum over them is estimated with one pick (two rays on High: the brightest light exactly plus one pick
@@ -990,15 +1063,20 @@ float3 trace_dynamic_lighting_pt(Surface s, float3 ray_origin, int2 px, inout ui
     const LightView lv = light_view(s);
     const uint kx = dl_exact_count();
     const bool fast4 = kx <= 4u;
-    // Single-pass selection: the kx brightest lights stay in DlTop4 (registers) or DlTop (>4); every evicted light
-    // streams directly into a weighted reservoir for the remaining lights.
+    // Single-pass selection: the kx brightest lights stay in DlTop4+DlTop4Val (registers, avoiding a second light_term)
+    // or DlTop (>4); every evicted light streams directly into a weighted reservoir for the remaining lights.
     DlScan c = dl_scan_init();
     DlTop4 top4 = dl_top4_init();
+    DlTop4Val top4v = dl_top4_val_init();
     DlTop top = dl_top_init();
     float w_rest = 0.0, wsel = 0.0;
     uint sel = 0u;
+    float3 sel_v = 0.0;
+    bool have_sel_v = false;
+    uint4 cached_ids = 0;
     for (uint k = 0; k < n; ++k) {
-        const uint i = grid.Load((base + 1u + k) * 4u);
+        if ((k & 3u) == 0u) cached_ids = grid.Load4((base + 1u + k) * 4u);
+        const uint i = (k & 3u) == 0u ? cached_ids.x : (k & 3u) == 1u ? cached_ids.y : (k & 3u) == 2u ? cached_ids.z : cached_ids.w;
         PtLight l = pt_lights[i];
         LightTerm t;
         if (light_term(s, lv, l.pos_range, l.color_intensity, t)) {
@@ -1006,15 +1084,21 @@ float3 trace_dynamic_lighting_pt(Surface s, float3 ray_origin, int2 px, inout ui
             dl_scan_add(c, i, t.value);
             if (kx > 0u) {
                 uint ei; float ew;
-                const bool evicted = fast4 ? dl_top4_insert_evict(top4, kx, i, w, ei, ew)
-                                           : dl_top_insert_evict(top, kx, i, w, ei, ew);
-                if (evicted) {
-                    w_rest += ew;
-                    if (rnd(seed) * w_rest < ew) { sel = ei; wsel = ew; }
+                if (fast4) {
+                    float3 ev;
+                    if (dl_top4_insert_evict_val(top4, top4v, kx, i, w, t.value, ei, ew, ev)) {
+                        w_rest += ew;
+                        if (rnd(seed) * w_rest < ew) { sel = ei; wsel = ew; sel_v = ev; have_sel_v = true; }
+                    }
+                } else {
+                    if (dl_top_insert_evict(top, kx, i, w, ei, ew)) {
+                        w_rest += ew;
+                        if (rnd(seed) * w_rest < ew) { sel = ei; wsel = ew; have_sel_v = (ei == i); if (have_sel_v) sel_v = t.value; }
+                    }
                 }
             } else {
                 w_rest += w;
-                if (rnd(seed) * w_rest < w) { sel = i; wsel = w; }
+                if (rnd(seed) * w_rest < w) { sel = i; wsel = w; sel_v = t.value; have_sel_v = true; }
             }
         }
     }
@@ -1027,19 +1111,67 @@ float3 trace_dynamic_lighting_pt(Surface s, float3 ray_origin, int2 px, inout ui
     LightTerm t;
     const uint nx = min(kx, c.n);
     if (c.n > nx && w_rest > 0.0) {
-        PtLight ls = pt_lights[sel];
-        if (light_term(s, lv, ls.pos_range, ls.color_intensity, t)) {
-            if (nx == 0u && dbgv == 10u) return t.value * (w_rest / wsel);
-            direct = t.value * (w_rest / wsel) * pt_shadow_u(ray_origin, sel, r2_frac(px, 4u));
+        if (!have_sel_v) {
+            PtLight ls = pt_lights[sel];
+            if (light_term(s, lv, ls.pos_range, ls.color_intensity, t)) { sel_v = t.value; have_sel_v = true; }
+        }
+        if (have_sel_v) {
+            if (nx == 0u && dbgv == 10u) return sel_v * (w_rest / wsel);
+            direct = sel_v * (w_rest / wsel) * pt_shadow_u(ray_origin, sel, r2_frac(px, 4u));
             shown = sel;
         }
     }
-    // the brightest lights, each with its own soft shadow ray (loop, not unrolled 16x RayQuery!)
-    [loop] for (uint j = 0; j < nx; ++j) {
-        const uint li = fast4 ? dl_top4_idx(top4, j) : top.idx[j];
-        PtLight lt = pt_lights[li];
-        if (light_term(s, lv, lt.pos_range, lt.color_intensity, t))
-            direct += t.value * pt_shadow_u(ray_origin, li, r2_frac(px, 3u + 8u * j));
+    const bool exact = rt_exact_lights();
+    if (fast4) {
+        // Clustered top-4 exact lights (from CSRestirDiFast): lights closer than 0.35 of their range share one shadow ray;
+        // uses register-cached top4v (no second light_term) and skips dim lights below 3e-4 or 0.4% of accumulated direct.
+        // rt_exact_lights: one shadow ray per light, no skips (as trace_dynamic_lighting).
+        float4 lw = exact ? top4.w : select(top4.w > 3e-4, top4.w, 0.0);
+        float4 qx = 0.0, qy = 0.0, qz = 0.0, qr = 1.0;
+        [unroll] for (uint j0 = 0; j0 < 4u; ++j0) {
+            if (j0 >= nx) { lw[j0] = 0.0; continue; }
+            if (lw[j0] > 0.0) {
+                const float4 pr0 = pt_lights[dl_top4_idx(top4, j0)].pos_range;
+                qx[j0] = pr0.x; qy[j0] = pr0.y; qz[j0] = pr0.z;
+                qr[j0] = pr0.w > 0.0 ? pr0.w : lv.scene_range;
+            }
+        }
+        uint4 grp = uint4(0u, 1u, 2u, 3u);
+        uint4 gsize = uint4(1u, 1u, 1u, 1u);
+        [unroll] for (uint jg = 1; jg < 4u; ++jg) {
+            [unroll] for (uint ig = 0; ig < jg; ++ig) {
+                const float3 dq = float3(qx[jg] - qx[ig], qy[jg] - qy[ig], qz[jg] - qz[ig]);
+                const float rm = 0.35 * min(qr[jg], qr[ig]);
+                if (!exact && grp[jg] == jg && grp[ig] == ig && gsize[ig] < 4u && lw[jg] > 0.0 && lw[ig] > 0.0 && dot(dq, dq) < rm * rm) {
+                    grp[jg] = ig; gsize[ig] += 1u;
+                }
+            }
+        }
+        const float u_pick = frac((float)(hash(px.x * 1973u + px.y * 9277u + 0x68E31DA4u) >> 8) * (1.0 / 16777216.0) +
+                                  (float)((uint)screen.w & 0xFFFFu) * 0.5497004779);
+        [loop] for (uint j = 0; j < nx; ++j) {
+            if (lw[j] <= 0.0 || grp[j] != j) continue;
+            const float4 mw = select(grp == j.xxxx, lw, 0.0);
+            const float wsum = mw.x + mw.y + mw.z + mw.w;
+            const float4 gmask = select(grp == j.xxxx, 1.0, 0.0);
+            const float3 gsum = float3(dot(top4v.vr, gmask), dot(top4v.vg, gmask), dot(top4v.vb, gmask));
+            if (!exact && j > 0u && wsum < lum(direct) * 0.004) { direct += gsum * 0.5; continue; }
+            const float target = frac(u_pick + 0.754878 * (float)j) * wsum;
+            const uint pick = exact ? j : target < mw.x ? 0u : target < mw.x + mw.y ? 1u : target < mw.x + mw.y + mw.z ? 2u : (mw.w > 0.0 ? 3u : (mw.z > 0.0 ? 2u : (mw.y > 0.0 ? 1u : 0u)));
+            direct += gsum * pt_shadow_l(ray_origin, pt_lights[dl_top4_idx(top4, pick)], r2_frac(px, 3u + 8u * j));
+        }
+    } else {
+        // the brightest lights, each with its own soft shadow ray (loop, not unrolled 16x RayQuery!)
+        [loop] for (uint j = 0; j < nx; ++j) {
+            const uint li = top.idx[j];
+            PtLight lt = pt_lights[li];
+            if (light_term(s, lv, lt.pos_range, lt.color_intensity, t)) {
+                const float ltl = lum(t.value);
+                if (!exact && ltl <= 3e-4) continue;
+                if (!exact && j > 0u && ltl < lum(direct) * 0.004) { direct += t.value * 0.5; continue; }
+                direct += t.value * pt_shadow_l(ray_origin, lt, r2_frac(px, 3u + 8u * j));
+            }
+        }
     }
     if (nx > 0u) shown = fast4 ? top4.idx.x : top.idx[0];
     if (dbgv == 10u) return float3(0, 0, 0);
@@ -1127,12 +1259,15 @@ float3 trace_dynamic_lighting(Surface s, float3 ray_origin, int2 px, inout uint 
     const uint light_count = min((uint)quality.x, kMaxCands);
     const uint kx = dl_exact_count();
     const bool fast4 = kx <= 4u;
-    // Single-pass eviction-stream selection (see trace_dynamic_lighting_pt)
+    // Single-pass eviction-stream selection with register-cached top4 values (see trace_dynamic_lighting_pt)
     DlScan c = dl_scan_init();
     DlTop4 top4 = dl_top4_init();
+    DlTop4Val top4v = dl_top4_val_init();
     DlTop top = dl_top_init();
     float w_rest = 0.0, wsel = 0.0;
     uint sel = 0u;
+    float3 sel_v = 0.0;
+    bool have_sel_v = false;
     for (uint i = 0; i < light_count; ++i) {
         const float4 pr = light_data[i * 3];
         const float4 dk = light_data[i * 3 + 1];
@@ -1144,15 +1279,21 @@ float3 trace_dynamic_lighting(Surface s, float3 ray_origin, int2 px, inout uint 
             dl_scan_add(c, i, t.value);
             if (kx > 0u) {
                 uint ei; float ew;
-                const bool evicted = fast4 ? dl_top4_insert_evict(top4, kx, i, w, ei, ew)
-                                           : dl_top_insert_evict(top, kx, i, w, ei, ew);
-                if (evicted) {
-                    w_rest += ew;
-                    if (rnd(seed) * w_rest < ew) { sel = ei; wsel = ew; }
+                if (fast4) {
+                    float3 ev;
+                    if (dl_top4_insert_evict_val(top4, top4v, kx, i, w, t.value, ei, ew, ev)) {
+                        w_rest += ew;
+                        if (rnd(seed) * w_rest < ew) { sel = ei; wsel = ew; sel_v = ev; have_sel_v = true; }
+                    }
+                } else {
+                    if (dl_top_insert_evict(top, kx, i, w, ei, ew)) {
+                        w_rest += ew;
+                        if (rnd(seed) * w_rest < ew) { sel = ei; wsel = ew; have_sel_v = (ei == i); if (have_sel_v) sel_v = t.value; }
+                    }
                 }
             } else {
                 w_rest += w;
-                if (rnd(seed) * w_rest < w) { sel = i; wsel = w; }
+                if (rnd(seed) * w_rest < w) { sel = i; wsel = w; sel_v = t.value; have_sel_v = true; }
             }
         }
     }
@@ -1163,16 +1304,71 @@ float3 trace_dynamic_lighting(Surface s, float3 ray_origin, int2 px, inout uint 
     LightTerm t;
     const uint nx = min(kx, c.n);
     if (c.n > nx && w_rest > 0.0) {
-        if (light_term(s, lv, light_data[sel * 3], light_data[sel * 3 + 2], t)) {
+        if (have_sel_v) {
+            const float3 delta = light_data[sel * 3].xyz - s.p;
+            const float d2 = max(dot(delta, delta), 1e-8);
+            const float inv_d = rsqrt(d2);
+            direct = sel_v * (w_rest / wsel) * trace_visibility(ray_origin, delta * inv_d, shadow_reach(sel, d2 * inv_d), 0xFF);
+            shown = sel;
+        } else if (light_term(s, lv, light_data[sel * 3], light_data[sel * 3 + 2], t)) {
             direct = t.value * (w_rest / wsel) * trace_visibility(ray_origin, t.dir, shadow_reach(sel, t.distance), 0xFF);
             shown = sel;
         }
     }
-    // the brightest lights, each with its own shadow ray (loop, not unrolled 16x RayQuery!)
-    [loop] for (uint j = 0; j < nx; ++j) {
-        const uint li = fast4 ? dl_top4_idx(top4, j) : top.idx[j];
-        if (light_term(s, lv, light_data[li * 3], light_data[li * 3 + 2], t))
-            direct += t.value * trace_visibility(ray_origin, t.dir, shadow_reach(li, t.distance), 0xFF);
+    const bool exact = rt_exact_lights();
+    if (fast4) {
+        // Clustered top-4 exact lights with register-cached LightTerm values and dim-light early-outs. With rt_exact_lights
+        // (High / Ultra) every light keeps its own deterministic shadow ray: no cluster sharing, no dropped or half-visible lights.
+        float4 lw = exact ? top4.w : select(top4.w > 3e-4, top4.w, 0.0);
+        float4 qx = 0.0, qy = 0.0, qz = 0.0, qr = 1.0;
+        [unroll] for (uint j0 = 0; j0 < 4u; ++j0) {
+            if (j0 >= nx) { lw[j0] = 0.0; continue; }
+            if (lw[j0] > 0.0) {
+                const float4 pr0 = light_data[dl_top4_idx(top4, j0) * 3];
+                qx[j0] = pr0.x; qy[j0] = pr0.y; qz[j0] = pr0.z;
+                qr[j0] = pr0.w > 0.0 ? pr0.w : lv.scene_range;
+            }
+        }
+        uint4 grp = uint4(0u, 1u, 2u, 3u);
+        uint4 gsize = uint4(1u, 1u, 1u, 1u);
+        [unroll] for (uint jg = 1; jg < 4u; ++jg) {
+            [unroll] for (uint ig = 0; ig < jg; ++ig) {
+                const float3 dq = float3(qx[jg] - qx[ig], qy[jg] - qy[ig], qz[jg] - qz[ig]);
+                const float rm = 0.35 * min(qr[jg], qr[ig]);
+                if (!exact && grp[jg] == jg && grp[ig] == ig && gsize[ig] < 4u && lw[jg] > 0.0 && lw[ig] > 0.0 && dot(dq, dq) < rm * rm) {
+                    grp[jg] = ig; gsize[ig] += 1u;
+                }
+            }
+        }
+        const float u_pick = frac((float)(hash(px.x * 1973u + px.y * 9277u + 0x68E31DA4u) >> 8) * (1.0 / 16777216.0) +
+                                  (float)((uint)screen.w & 0xFFFFu) * 0.5497004779);
+        [loop] for (uint j = 0; j < nx; ++j) {
+            if (lw[j] <= 0.0 || grp[j] != j) continue;
+            const float4 mw = select(grp == j.xxxx, lw, 0.0);
+            const float wsum = mw.x + mw.y + mw.z + mw.w;
+            const float4 gmask = select(grp == j.xxxx, 1.0, 0.0);
+            const float3 gsum = float3(dot(top4v.vr, gmask), dot(top4v.vg, gmask), dot(top4v.vb, gmask));
+            if (!exact && j > 0u && wsum < lum(direct) * 0.004) { direct += gsum * 0.5; continue; }
+            const float target = frac(u_pick + 0.754878 * (float)j) * wsum;
+            // a group of one (always with exact) picks its own light
+            const uint pick = exact ? j : target < mw.x ? 0u : target < mw.x + mw.y ? 1u : target < mw.x + mw.y + mw.z ? 2u : (mw.w > 0.0 ? 3u : (mw.z > 0.0 ? 2u : (mw.y > 0.0 ? 1u : 0u)));
+            const uint li = dl_top4_idx(top4, pick);
+            const float3 delta = light_data[li * 3].xyz - s.p;
+            const float d2 = max(dot(delta, delta), 1e-8);
+            const float inv_d = rsqrt(d2);
+            direct += gsum * trace_visibility(ray_origin, delta * inv_d, shadow_reach(li, d2 * inv_d), 0xFF);
+        }
+    } else {
+        // the brightest lights, each with its own shadow ray (loop, not unrolled 16x RayQuery!)
+        [loop] for (uint j = 0; j < nx; ++j) {
+            const uint li = top.idx[j];
+            if (light_term(s, lv, light_data[li * 3], light_data[li * 3 + 2], t)) {
+                const float ltl = lum(t.value);
+                if (!exact && ltl <= 3e-4) continue;
+                if (!exact && j > 0u && ltl < lum(direct) * 0.004) { direct += t.value * 0.5; continue; }
+                direct += t.value * trace_visibility(ray_origin, t.dir, shadow_reach(li, t.distance), 0xFF);
+            }
+        }
     }
     if (nx > 0u) shown = fast4 ? top4.idx.x : top.idx[0];
     if (atmosphere.x > 0.0) current_reservoir[px] = float4(shown + 1u, c.wsum, c.n, c.wtop);     // read only by the per-pixel scatter
@@ -1287,11 +1483,6 @@ void CSTrace(uint3 id : SV_DispatchThreadID) {
             if (vis > 0.0) vis = trace_visibility_hard(so, d, up_dir.w * 3.0, 0x01u);
             if (vis > 0.0 && rt_rgb_trans() && pt4.z > 0.5) {
                 vis *= trace_trans_rgb_only(so, d, reach, sh_tint);
-                if (vis > 0.0) {
-                    float3 w_tint = 1.0;
-                    vis *= trace_trans_rgb_only(so, d, up_dir.w * 3.0, w_tint);
-                    sh_tint *= w_tint;
-                }
             }
             if (enh_ao_sh) {
                 const float ndl_s = smoothstep(-0.08, 0.22, dot(s.n, light_dir.xyz));
@@ -1522,6 +1713,7 @@ void CSTraceGi(uint3 id : SV_DispatchThreadID) {
 // history unchanged. Emitted light: the dynamic-light sample of the pixel plus the reconstructed emissive-surface light;
 // the history is clipped to the mean +- 2.5 sigma of the 3x3 neighbourhood of the new dynamic samples, so a moving
 // torch or spell does not leave a trail.
+groupshared uint tm_any;
 groupshared float2 tm_sa[100];      // 10x10 raw_sa.xy tile for 3x3 clamp
 groupshared float3 tm_dl[100];      // 10x10 raw_dl.rgb tile for 3x3 variance clip
 groupshared float3 tm_gi[49];       // 7x7 phase-pixel raw_gi.rgb tile for interleaved bounce gather
@@ -1535,11 +1727,20 @@ void CSTemporal(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
     const int2 grp_origin = win_min + int2(gid.xy) * 8;
     const int2 px = grp_origin + int2(gtid.xy);
     const bool inside = px.x < win_max.x && px.y < win_max.y;
+    Texture2D<uint> zn = ResourceDescriptorHeap[pass_src_gi];
+    const uint tid = gtid.y * 8u + gtid.x;
+    // Early-out before loading any 10x10 / 7x7 LDS tiles when the entire 8x8 group has no valid surface (sky/HUD).
+    float4 cur_zn = 0.0;
+    if (inside) cur_zn = unpack_zn(zn.Load(int3(px, 0)));
+    if (tid == 0u) tm_any = 0u;
+    GroupMemoryBarrierWithGroupSync();
+    if (WaveActiveAnyTrue(inside && cur_zn.w >= 0.5) && WaveIsFirstLane()) tm_any = 1u;
+    GroupMemoryBarrierWithGroupSync();
+    if (tm_any == 0u) return;
     Texture2D<float4> raw_sa = ResourceDescriptorHeap[pass_step];
     Texture2D<float4> raw_gi = ResourceDescriptorHeap[pass_src];
     Texture2D<uint> h_sa = ResourceDescriptorHeap[u0.z];
     Texture2D<float4> h_gi = ResourceDescriptorHeap[u0.w];
-    Texture2D<uint> zn = ResourceDescriptorHeap[pass_src_gi];
     Texture2D<uint> zn_prev = ResourceDescriptorHeap[u1.w];
     Texture2D<float2> mvt = ResourceDescriptorHeap[srv0.w];
     RWTexture2D<uint> o_sa = ResourceDescriptorHeap[u1.x];
@@ -1552,8 +1753,10 @@ void CSTemporal(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
     RWTexture2D<float4> o_ge = ResourceDescriptorHeap[u7.y];
     RWTexture2D<float4> o_em = ResourceDescriptorHeap[u7.z];
     const bool gi_on = counts.w > 0.5, dl_on = quality.x > 0.5;
-    const bool gather_gi = emit.w > 0.5 && gi_on;
-    const uint tid = gtid.y * 8u + gtid.x;
+    // conservative bounce rest frame: no pixel has a new diffuse bounce sample (the raw target still holds an older frame's),
+    // so the bounce keeps its reprojected history; reflective pixels still trace theirs every frame
+    const bool gi_rest = rt_gi_rest();
+    const bool gather_gi = emit.w > 0.5 && gi_on && !gi_rest;
     for (uint e = tid; e < 100u; e += 64u) {
         const int2 q = clamp(grp_origin + int2(int(e % 10u) - 1, int(e / 10u) - 1), win_min, win_max - 1);
         tm_sa[e] = raw_sa.Load(int3(q, 0)).xy;
@@ -1581,13 +1784,7 @@ void CSTemporal(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
         tm_zn[tid] = z_val;
     }
     GroupMemoryBarrierWithGroupSync();
-    if (!inside) return;
-    float4 cur_zn = unpack_zn(zn.Load(int3(px, 0)));
-    // No surface: nothing is accumulated. The history of such a pixel is never read again (the history taps of a later
-    // frame are rejected by the previous frame's zn, which says "no surface", and the a-trous tiles skip z < 0), so the
-    // five history writes and the raw read of the old path were pure bandwidth. The composite returns before reading the
-    // filtered targets for these pixels as well.
-    if (cur_zn.w < 0.5) return;
+    if (!inside || cur_zn.w < 0.5) return;
     const uint c_idx = (gtid.y + 1u) * 10u + (gtid.x + 1u);
     float2 sa = tm_sa[c_idx];
     float3 n = oct_decode(cur_zn.yz);
@@ -1595,7 +1792,7 @@ void CSTemporal(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
     // idle channels (RTGI off, non-phase non-reflective pixels in interleaved mode) skip their reads
     const bool is_refl = cur_zn.w > 1.5;
     const bool is_phase = all((px & 1) == ph);
-    const bool read_own_gi = gi_on && (is_refl || !gather_gi || is_phase);
+    const bool read_own_gi = gi_on && (is_refl || (!gi_rest && (!gather_gi || is_phase)));
     float4 own = read_own_gi ? raw_gi.Load(int3(px, 0)) : float4(0, 0, 0, 0);
     bool has_gi = own.w > 0.5;
     float3 gi = fin3(own.rgb), ge = (read_own_gi && has_gi && !is_refl && own.w < 1.5) ? fin3(raw_ge.Load(int3(px, 0)).rgb) : float3(0, 0, 0);
@@ -1742,10 +1939,10 @@ void CSTemporal(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
 //   at_a: half-precision z | sa.x, sa.y | g.r, g.g | g.b (and d.r | d.g when !AT_NO_DL)
 //   at_b: d.b (only when !AT_NO_DL; step 4 drops at_b -> 16 B/texel = 16 KB LDS -> 2x occupancy)
 groupshared uint at_n[AT_T * AT_T];
+groupshared uint at_tile_flags;           // tile-uniform variation bits: 1 = shadow < 1, 2 = ao < 1, 4 = dl != 0
 #if AT_NO_DL
 groupshared uint3 at_a[AT_T * AT_T];     // z, shadow | ao, bounce r | bounce g, b
 #else
-groupshared uint at_tile_flags;           // tile-uniform variation bits: 1 = shadow < 1, 2 = ao < 1, 4 = dl != 0
 groupshared uint4 at_a[AT_T * AT_T];     // z, shadow | ao, bounce r | bounce g, b | emitted r, g
 groupshared uint at_b[AT_T * AT_T];      // emitted b
 #endif
@@ -1781,16 +1978,12 @@ void CSAtrous(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
     const int2 px = int2(window.xy) + int2(gid.xy) * AT_G + int2(gtid.xy);
     const bool inside = px.x < (int)window.z && px.y < (int)window.w;
     // Centre first. When the whole output tile has no surface the apron and the 20 taps are skipped.
-    // at_n[0] doubles as the tile vote before the apron load overwrites it; WaveActiveAnyTrue avoids 256-way LDS contention.
+    // The unused top-left corner holds the tile vote. No apron store can race a late vote reader.
     float4 z0 = 0.0;
     if (inside) z0 = unpack_zn(zn.Load(int3(px, 0)));
-#if AT_NO_DL
-    if (gtid.x == 0 && gtid.y == 0) at_n[0] = 0u;
-#else
     if (gtid.x == 0 && gtid.y == 0) { at_n[0] = 0u; at_tile_flags = 0u; }
-#endif
     GroupMemoryBarrierWithGroupSync();
-    if (WaveActiveAnyTrue(inside && z0.w >= 0.5) && WaveIsFirstLane()) at_n[0] = 1u;
+    if (WaveActiveAnyTrue(inside && z0.w >= 0.5) && WaveIsFirstLane()) InterlockedOr(at_n[0], 1u);
     GroupMemoryBarrierWithGroupSync();
     if (at_n[0] == 0u) return;
     // Interior 16x16 loaded directly by each thread (reuses z0 and keeps c/cg/cd/n0 in registers: zero redundant post-barrier reads)
@@ -1799,19 +1992,15 @@ void CSAtrous(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
     float3 n0 = float3(0, 0, 1);
     uint pn_c = 0u;
     float z_c = -1.0;
-#if !AT_NO_DL
     uint tflags = 0u;
-#endif
     if (inside && z0.w >= 0.5) {
         n0 = oct_decode(z0.yz);
         z_c = z0.x;
         if (filter_direct) {
             const uint raw_sa = src.Load(int3(px, 0));
             c = unpack_sa(raw_sa);
-#if !AT_NO_DL
             if ((raw_sa & 2047u) < 2047u) tflags |= 1u;
             if (((raw_sa >> 11) & 2047u) < 2047u) tflags |= 2u;
-#endif
         }
         if (filter_gi) {
             cg = src_gi.Load(int3(px, 0));
@@ -1837,7 +2026,8 @@ void CSAtrous(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
     at_a[centre] = uint4(pack_h2(z_c, c.x), pack_h2(c.y, cg.x), pack_h2(cg.y, cg.z), pack_h2(cd.x, cd.y));
     if (filter_dl) at_b[centre] = f32tof16(cd.z);
 #endif
-    // Border apron only (tw*tw - 256 pixels = 144 / 320 / 768 instead of 400 / 576 / 1024): top, bottom, left+right strips
+    // No tap reaches two steps on both axes. Skip the four step x step corners
+    // before loading any textures (140 / 304 / 704 apron texels for steps 1 / 2 / 4).
     const int2 origin = int2(window.xy) + int2(gid.xy) * AT_G - apron;
     const uint top_n = (uint)(apron * tw);
     const uint side_w = (uint)(2 * apron);
@@ -1855,6 +2045,7 @@ void CSAtrous(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
             bx = sx < (uint)apron ? sx : sx + AT_G;
             by = (uint)apron + b3 / side_w;
         }
+        if ((bx < AT_STEP || bx >= AT_T - AT_STEP) && (by < AT_STEP || by >= AT_T - AT_STEP)) continue;
         const uint e = by * (uint)tw + bx;
         const int2 q = origin + int2(bx, by);
         uint pn = 0u;
@@ -1871,10 +2062,8 @@ void CSAtrous(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
                 if (filter_direct) {
                     const uint raw_sa = src.Load(int3(q, 0));
                     sa = unpack_sa(raw_sa).xy;
-#if !AT_NO_DL
                     if ((raw_sa & 2047u) < 2047u) tflags |= 1u;
                     if (((raw_sa >> 11) & 2047u) < 2047u) tflags |= 2u;
-#endif
                 }
                 bool gv = false;
                 if (filter_gi) {
@@ -1902,40 +2091,38 @@ void CSAtrous(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
         if (filter_dl) at_b[e] = f32tof16(d.z);
 #endif
     }
-#if !AT_NO_DL
     const uint wf = WaveActiveBitOr(tflags);
     if (wf != 0u && WaveIsFirstLane()) InterlockedOr(at_tile_flags, wf);
-#endif
     GroupMemoryBarrierWithGroupSync();
     if (!inside || z0.w < 0.5) return;      // no surface (or outside the window): the target keeps its contents
-#if AT_NO_DL
-    const bool do_sh = filter_direct;
-    const bool do_ao = filter_direct;
-    const bool do_dl = false;
-#else
     const uint tf = at_tile_flags;
     const bool do_sh = filter_direct && ((tf & 1u) != 0u);
     const bool do_ao = filter_direct && ((tf & 2u) != 0u);
+#if AT_NO_DL
+    const bool do_dl = false;
+#else
     const bool do_dl = filter_dl && ((tf & 4u) != 0u);
 #endif
-    static const float k[3] = {3.0 / 8.0, 1.0 / 4.0, 1.0 / 16.0};
+    static const float16_t k[3] = {float16_t(3.0 / 8.0), float16_t(1.0 / 4.0), float16_t(1.0 / 16.0)};
     // Centre tap (0, 0): wz = 1, wn = 1, value edge-stops = 1 (weight = k[0]*k[0] = 9/64)
-    const float w0 = k[0] * k[0];
-    float sum_shadow = do_sh ? c.x * w0 : 0.0;
-    float sum_ao = do_ao ? c.y * w0 : 0.0;
-    float shadow_wsum = do_sh ? w0 : 0.0;
-    float ao_wsum = do_ao ? w0 : 0.0;
-    float3 sum_gi = (filter_gi && gi_valid_c) ? cg.rgb * w0 : 0.0;
-    float wsum_gi = (filter_gi && gi_valid_c) ? w0 : 0.0;
+    const float16_t w0 = k[0] * k[0];
+    const float16_t cx_h = float16_t(c.x), cy_h = float16_t(c.y);
+    float16_t sum_shadow = do_sh ? cx_h * w0 : float16_t(0.0);
+    float16_t sum_ao = do_ao ? cy_h * w0 : float16_t(0.0);
+    float16_t shadow_wsum = do_sh ? w0 : float16_t(0.0);
+    float16_t ao_wsum = do_ao ? w0 : float16_t(0.0);
+    float16_t3 sum_gi = (filter_gi && gi_valid_c) ? float16_t3(cg.rgb) * w0 : float16_t3(0.0, 0.0, 0.0);
+    float16_t wsum_gi = (filter_gi && gi_valid_c) ? w0 : float16_t(0.0);
 #if !AT_NO_DL
-    float3 sum_dl = do_dl ? cd.rgb * w0 : 0.0;
-    float wsum_dl = do_dl ? w0 : 0.0;
+    float16_t3 sum_dl = do_dl ? float16_t3(cd.rgb) * w0 : float16_t3(0.0, 0.0, 0.0);
+    float16_t wsum_dl = do_dl ? w0 : float16_t(0.0);
 #endif
     if (do_sh || do_ao || filter_gi || do_dl) {
         static const float kNegLog2E = -1.44269504;
-        const float shadow_history = max(c.z, 1.0) * (0.5 * kNegLog2E);
-        const float ao_history = max(c.w, 1.0) * (0.5 * kNegLog2E);
-        const float zs = kNegLog2E / (z0.x * 0.02 * step + 1e-3);
+        const float16_t shadow_history = float16_t(max(c.z, 1.0) * (0.5 * kNegLog2E));
+        const float16_t ao_history = float16_t(max(c.w, 1.0) * (0.5 * kNegLog2E));
+        const float zs = kNegLog2E / (z0.x * 0.02 * step + 1e-3);      // depth kept in FP32
+        const float16_t3 n0_h = float16_t3(n0);
 #if !AT_NO_DL
         const float l0 = lum(cd.rgb);
         const float dl_sharp = (0.25 * kNegLog2E) / (0.35 * l0 + 0.04) * sqrt(max(cd.w, 1.0));
@@ -1947,8 +2134,8 @@ void CSAtrous(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
                 const int e = centre + (y * tw + x) * step;
                 const uint pn = at_n[e];
                 if (pn == 0u) continue;                                // no surface, or outside the window (skips at_a load)
-                float wn = dot(unpack_at_n(pn), n0);
-                if (wn <= 0.72) continue;                              // 0.72^32 = 2.7e-5: skips at_a load + all exp2() on normal edges
+                float16_t wn = dot(float16_t3(unpack_at_n(pn)), n0_h);
+                if (wn <= float16_t(0.72)) continue;                   // 0.72^32 = 2.7e-5: skips at_a load + all exp2() on normal edges
                 wn *= wn; wn *= wn; wn *= wn; wn *= wn; wn *= wn;     // ^32
 #if AT_NO_DL
                 const uint3 pa = at_a[e];
@@ -1956,42 +2143,42 @@ void CSAtrous(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
                 const uint4 pa = at_a[e];
 #endif
                 const float zq = f16tof32(pa.x);
-                float wz = exp2(abs(zq - z0.x) * zs);
-                float wg = k[abs(x)] * k[abs(y)] * wz * wn;
-                if (wg < 1e-4) continue;                               // skips exp2() + unpacks on depth edges
+                const float16_t wz = exp2(float16_t(max(abs(zq - z0.x) * zs, -20.0)));
+                const float16_t wg = k[abs(x)] * k[abs(y)] * wz * wn;
+                if (wg < float16_t(1e-4)) continue;                    // skips exp2() + unpacks on depth edges
                 if (do_sh) {
-                    const float vx = f16tof32(pa.x >> 16);
-                    const float shadow_w = wg * exp2(abs(vx - c.x) * shadow_history);
+                    const float16_t vx = float16_t(f16tof32(pa.x >> 16));
+                    const float16_t shadow_w = wg * exp2(max(abs(vx - cx_h) * shadow_history, float16_t(-20.0)));
                     sum_shadow += vx * shadow_w; shadow_wsum += shadow_w;
                 }
                 if (do_ao) {
-                    const float vy = f16tof32(pa.y);
-                    const float ao_w = wg * exp2(abs(vy - c.y) * ao_history);
+                    const float16_t vy = float16_t(f16tof32(pa.y));
+                    const float16_t ao_w = wg * exp2(max(abs(vy - cy_h) * ao_history, float16_t(-20.0)));
                     sum_ao += vy * ao_w; ao_wsum += ao_w;
                 }
                 // bounce: low frequency, geometry edges only
                 if (filter_gi && (pn & 0x80000000u) != 0u) {
-                    float3 g_rgb = float3(f16tof32(pa.y >> 16), unpack_h2(pa.z));
+                    const float16_t3 g_rgb = float16_t3(f16tof32(pa.y >> 16), f16tof32(pa.z), f16tof32(pa.z >> 16));
                     sum_gi += g_rgb * wg; wsum_gi += wg;
                 }
 #if !AT_NO_DL
                 if (do_dl) {
-                    float3 ev = float3(unpack_h2(pa.w), f16tof32(at_b[e]));
-                    float wl = wg * exp2(abs(lum(ev) - l0) * dl_sharp);
-                    sum_dl += ev * wl; wsum_dl += wl;
+                    const float3 ev = float3(unpack_h2(pa.w), f16tof32(at_b[e]));
+                    const float16_t wl = wg * exp2(float16_t(max(abs(lum(ev) - l0) * dl_sharp, -20.0)));
+                    sum_dl += float16_t3(ev) * wl; wsum_dl += wl;
                 }
 #endif
             }
     }
-    if (filter_direct) dst[px] = pack_sa(do_sh ? (sum_shadow / max(shadow_wsum, 1e-5)) : 1.0,
-                                         do_ao ? (sum_ao / max(ao_wsum, 1e-5)) : 1.0, c.z, c.w);
+    if (filter_direct) dst[px] = pack_sa(do_sh ? (float(sum_shadow) / max(float(shadow_wsum), 1e-5)) : 1.0,
+                                         do_ao ? (float(sum_ao) / max(float(ao_wsum), 1e-5)) : 1.0, c.z, c.w);
     if (filter_gi) {
         // kFiltGiA/B use R11G11B10_FLOAT: 0.0 encodes "no bounce sample yet", valid samples clamp >= 1e-4 (below PSComposite's 1e-3 lum floor).
-        const float3 og = wsum_gi > 1e-5 ? max(sum_gi / wsum_gi, 1e-4) : (gi_valid_c ? max(cg.rgb, 1e-4) : float3(0.0, 0.0, 0.0));
+        const float3 og = float(wsum_gi) > 1e-5 ? max(float3(sum_gi) / float(wsum_gi), 1e-4) : (gi_valid_c ? max(cg.rgb, 1e-4) : float3(0.0, 0.0, 0.0));
         dst_gi[px] = float4(og, 1.0);
     }
 #if !AT_NO_DL
-    if (filter_dl) dst_dl[px] = do_dl ? (wsum_dl > 1e-5 ? float4(sum_dl / wsum_dl, cd.w) : cd) : float4(0.0, 0.0, 0.0, cd.w);
+    if (filter_dl) dst_dl[px] = do_dl ? (float(wsum_dl) > 1e-5 ? float4(float3(sum_dl) / float(wsum_dl), cd.w) : cd) : float4(0.0, 0.0, 0.0, cd.w);
 #endif
 }
 
@@ -2027,7 +2214,6 @@ float3 rl_specular(Surface s, int2 px, float3 e) {
     const float rough = clamp(rl3.y > 0.0 ? rl3.y : s.roughness, 0.08, 1.0);
     const float3 f0 = lerp((0.04).xxx, s.albedo, s.metallic);
     const float3 f_grazing = max((1.0 - rough).xxx, f0) - f0;
-    const float inv_4ndotv_pi = PI / (4.0 * ndotv);
     const float scene_range = max(up_dir.w, 1.0) * 12.0;
     float3 spec = 0.0, unshadowed = 0.0;
     uint4 cached_ids = 0;
@@ -2066,7 +2252,11 @@ float3 rl_specular(Surface s, int2 px, float3 e) {
         const float3 fr = f0 + f_grazing * pow5_1m(vdoth);
         const float3 ms_comp = 1.0 + f0 * (0.45 * wide * wide * s.metallic);
         const float d = ggx_distribution(ndoth, wide);       // the widened distribution is normalised itself: the energy is kept
-        spec += incoming * fr * ms_comp * min(d * smith_schlick(ndotv, ndotl, wide) * (inv_4ndotv_pi / ndotl), rl2.z);
+        const float k_r = max(wide + 1.0, 0.02);
+        const float kk = k_r * k_r * 0.125;
+        const float one_m_k = 1.0 - kk;
+        const float g_vis = (PI * 0.25) / (max(ndotv * one_m_k + kk, 1e-5) * max(ndotl * one_m_k + kk, 1e-5));
+        spec += incoming * fr * ms_comp * min(d * g_vis, rl2.z);
     }
     return spec * saturate(lum(e) / max(lum(unshadowed), 1e-4));
 }
@@ -2107,6 +2297,9 @@ CompOut PSComposite(float4 pos : SV_Position) {
     float3 tint = clamp(lerp((1.0).xxx, raw_tint, tint_saturation), unleashed ? 0.42 : 0.6, unleashed ? 2.15 : 1.5);
     float level = clamp(sqrt(gl / max(gi_ref.x, 1e-3)), unleashed ? min(gi_ref.y, 0.52) : gi_ref.y, unleashed ? 1.45 : gi_ref.z);
     float3 bounce = counts.w > 0.5 ? lerp(float3(1, 1, 1), tint * level, unleashed ? min(strength.z * 1.18, 0.96) : strength.z) : float3(1, 1, 1);
+    // conservative bounce: under the enhanced moods the bounce's lower bound (0.56) took the ambient of whole rooms down by
+    // 7 to 14 of 255 levels against bounce off; conservative keeps its shading and colour but darkens by 10 % at most
+    if (rt_gi_soft_floor()) bounce = max(bounce, 0.9);
     float3 f;
     if (s.cls == 2) {
         // lit: shade = direct + ambient, clamped at 255 as the game does. The direct part is shadowed; the ambient part
@@ -2167,7 +2360,7 @@ CompOut PSComposite(float4 pos : SV_Position) {
         if (eligible && u8.w != 0u) {
             Texture2D<float4> frefl = ResourceDescriptorHeap[u8.w];
             const float4 rf = frefl.Load(int3(px, 0));
-            if (rf.a > 0.0) {
+            if (rf.a > 0.0 && (rf.r + rf.g + rf.b) > 0.0) {
                 const float3 v = normalize(-s.p);
                 const float ndotv = saturate(dot(s.n, v));
                 const float rough = clamp(s.roughness, 0.04, 1.0);
@@ -2412,12 +2605,14 @@ void CSLightGrid(uint3 id : SV_DispatchThreadID) {
         if (n < 16u) pos = n++;
         else if (sc > score[15]) pos = 15u;
         else continue;
-        score[pos] = sc; index[pos] = i;
-        while (pos > 0u && score[pos] > score[pos - 1u]) {
-            float ts = score[pos]; score[pos] = score[pos - 1u]; score[pos - 1u] = ts;
-            uint ti = index[pos]; index[pos] = index[pos - 1u]; index[pos - 1u] = ti;
+        // Keep the candidate in registers and shift each displaced light once.
+        // Strict comparison preserves the original order of equal scores.
+        while (pos > 0u && sc > score[pos - 1u]) {
+            score[pos] = score[pos - 1u];
+            index[pos] = index[pos - 1u];
             --pos;
         }
+        score[pos] = sc; index[pos] = i;
     }
     if (id.x == 0) grid.Store(pt_new_counter((uint)pt0.w & 1u) * 4u, 0u);    // the list the trace pass appends to this frame
     const uint base = id.x * 17u;
@@ -2431,8 +2626,8 @@ void CSLightGrid(uint3 id : SV_DispatchThreadID) {
 void CSCacheClear(uint3 id : SV_DispatchThreadID) {
     if (id.x > pu0.z) return;
     RWByteAddressBuffer cache = ResourceDescriptorHeap[pu0.x];
-    cache.Store(id.x * PT_CELL, 0u);
-    cache.Store(id.x * PT_CELL + 8, 0u);
+    cache.Store(id.x * 4u, 0u);
+    cache.Store(PT_KEY_BYTES + id.x * PT_CELL + 8u, 0u);
 }
 
 // Radiance cache update: a window of pu1.w consecutive slots (sweeping the table over the frames) is visited; cells touched in
@@ -2452,11 +2647,12 @@ void CSCacheUpdate(uint3 id : SV_DispatchThreadID) {
     const uint read_parity = ((uint)pt0.w + 1u) & 1u;
     const uint n_new = min(min(grid.Load(pt_new_counter(read_parity) * 4u), PT_NEW_MAX), pu1.w / 2u);
     const uint slot = id.x < n_new ? (grid.Load((pt_new_list(read_parity) + id.x) * 4u) & pu0.z) : ((id.x + frame * pu1.w) & pu0.z);
-    const uint base = slot * PT_CELL;
+    if (cache.Load(slot * 4u) == 0u) return;
+    const uint base = PT_KEY_BYTES + slot * PT_CELL;
     const uint4 hdr = cache.Load4(base);
-    if (hdr.x == 0u || frame - hdr.y > 30u) return;
+    if (frame - hdr.y > 30u) return;
     const uint count = hdr.z;
-    const float3 wp = asfloat(cache.Load3(base + 16));
+    const float3 wp = asfloat(cache.Load3(base + 16u));
     const float3 wn = unpack_oct(hdr.w);
     uint seed = hash(slot * 747796405u + frame * 2891336453u + 17u);
     const float3 vn = normalize(world_to_view_dir(wn));
@@ -2470,82 +2666,60 @@ void CSCacheUpdate(uint3 id : SV_DispatchThreadID) {
     float3 vt, vb; basis(vn, vt, vb);
     float3 acc_l = 0.0, acc_g = 0.0;
     for (uint k = 0; k < nrays; ++k) {
-        float3 d = cosine_dir_basis(vt, vb, vn, (k + rnd(seed)) * inv_nrays, rnd(seed));
-        RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> q;
-        RayDesc r; r.Origin = o; r.Direction = d; r.TMin = 0.0; r.TMax = reach;
-        q.TraceRayInline(scene, RAY_FLAG_NONE, RT_MASK_NO_TRANSLUCENT, r);
-        while (q.Proceed()) {
-            if (q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE &&
-                alpha_pass(q.CandidateInstanceID(), q.CandidateGeometryIndex(), q.CandidatePrimitiveIndex(), q.CandidateTriangleBarycentrics()))
-                q.CommitNonOpaqueTriangleHit();
-        }
-        if (q.CommittedStatus() != COMMITTED_TRIANGLE_HIT) { acc_g += sky.rgb; continue; }
-        GeoRecord g = geos[q.CommittedInstanceID() + q.CommittedGeometryIndex()];
-        const float t = q.CommittedRayT();
-        const float3 hit_p = o + d * t;
-        float3 albedo, hit_n, emitted;
-        float3 radiance = shade_hit(g, q.CommittedPrimitiveIndex(), q.CommittedTriangleBarycentrics(), q.CommittedObjectToWorld3x4(),
-                                    d, hit_p, false, true, albedo, hit_n, emitted);
-        const float3 hp = hit_p + hit_n * max(up_dir.w * 0.02, 0.01);
-        const float3 direct = pt_light_at(hp, hit_n, seed);
-        if (extra == 0u) {
-            float3 hit_e, hit_g;
-            if (!pt_hit(hp, hit_n, true, hit_e, hit_g)) { hit_e = 0.0; hit_g = 0.0; }
-            acc_g += radiance + albedo * hit_g * pt1.z;
-            acc_l += albedo * (direct + hit_e) * pt3.y + emitted * (PI * saturate(1.0 - t * inv_reach));
-        } else {
-            // Full multi-bounce (path tracing, docs/raytracing.md): follow the surface BSDF for up to (pt4.y - 1) more
-            // bounces. Only the path's final vertex queries the cache (skipping all intermediate hash probes and inserts).
-            acc_g += radiance;
-            acc_l += albedo * direct * pt3.y + emitted * (PI * saturate(1.0 - t * inv_reach));
-            float3 o2 = hp, n2 = hit_n, a_c = albedo;
-            float3 thr_l = 1.0, thr_g = 1.0;
-            bool tail = true;
-            GeoRecord gc = g;
-            for (uint b = 0; b < extra; ++b) {
-                const float rough = saturate(gc.material.y);
-                const float metal = saturate(gc.material.z);
-                const float spec_p = saturate(metal + (1.0 - rough) * 0.5);
-                const bool spec = rnd(seed) < spec_p;
-                const float3 d2 = spec ? ggx_dir(n2, rough, rnd(seed), rnd(seed)) : cosine_dir(n2, rnd(seed), rnd(seed));
-                const float3 w = spec ? lerp(a_c, float3(1.0, 1.0, 1.0), metal) : a_c;   // BSDF weight of this vertex
-                thr_l *= w * pt3.y; thr_g *= w * pt1.z;
-                RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> q2;
-                RayDesc r2; r2.Origin = o2; r2.Direction = d2; r2.TMin = 0.0; r2.TMax = reach;
-                q2.TraceRayInline(scene, RAY_FLAG_NONE, RT_MASK_NO_TRANSLUCENT, r2);
-                while (q2.Proceed()) {
-                    if (q2.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE &&
-                        alpha_pass(q2.CandidateInstanceID(), q2.CandidateGeometryIndex(), q2.CandidatePrimitiveIndex(), q2.CandidateTriangleBarycentrics()))
-                        q2.CommitNonOpaqueTriangleHit();
-                }
-                if (q2.CommittedStatus() != COMMITTED_TRIANGLE_HIT) { acc_g += thr_g * sky.rgb; tail = false; break; }
-                GeoRecord g2 = geos[q2.CommittedInstanceID() + q2.CommittedGeometryIndex()];
-                const float t2 = q2.CommittedRayT();
-                const float3 h2 = o2 + d2 * t2;
-                float3 a2, nrm2, em2;
-                const float3 rad2 = shade_hit(g2, q2.CommittedPrimitiveIndex(), q2.CommittedTriangleBarycentrics(), q2.CommittedObjectToWorld3x4(),
-                                              d2, h2, false, true, a2, nrm2, em2);
-                const float3 p2 = h2 + nrm2 * max(up_dir.w * 0.02, 0.01);
-                const float3 dir2 = pt_light_at(p2, nrm2, seed);
-                acc_g += thr_g * rad2;
-                acc_l += thr_l * (a2 * dir2 * pt3.y + em2 * (PI * saturate(1.0 - t2 * inv_reach)));
-                a_c = a2;
-                gc = g2; n2 = nrm2; o2 = p2;
-                if (lum(thr_l * a_c) < 0.02) break;
+        // Unified multi-bounce loop (single RayQuery state machine cuts VGPRs vs separate primary/extra queries):
+        // b == 0 traces the cosine hemisphere ray; b > 0 follows the surface BSDF for up to extra bounces.
+        float3 ro = o;
+        float3 rd = cosine_dir_basis(vt, vb, vn, (k + rnd(seed)) * inv_nrays, rnd(seed));
+        float3 rn = vn, a_c = 1.0;
+        float3 thr_l = 1.0, thr_g = 1.0;
+        bool tail = false;
+        [loop] for (uint b = 0; b <= extra; ++b) {
+            RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> q;
+            RayDesc r; r.Origin = ro; r.Direction = rd; r.TMin = 0.0; r.TMax = reach;
+            q.TraceRayInline(scene, RAY_FLAG_NONE, RT_MASK_NO_TRANSLUCENT, r);
+            while (q.Proceed()) {
+                if (q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE &&
+                    alpha_pass(q.CandidateInstanceID(), q.CandidateGeometryIndex(), q.CandidatePrimitiveIndex(), q.CandidateTriangleBarycentrics()))
+                    q.CommitNonOpaqueTriangleHit();
             }
-            // the path's end: the cached light arriving there (the rest of the bounces)
-            if (tail) {
-                float3 e_c, g_c;
-                if (pt_hit(o2, n2, true, e_c, g_c)) {
-                    acc_l += thr_l * a_c * e_c * pt3.y;
-                    acc_g += thr_g * a_c * g_c * pt1.z;
-                }
+            if (q.CommittedStatus() != COMMITTED_TRIANGLE_HIT) {
+                acc_g += thr_g * sky.rgb;
+                tail = false;
+                break;
+            }
+            GeoRecord g = geos[q.CommittedInstanceID() + q.CommittedGeometryIndex()];
+            const float t = q.CommittedRayT();
+            const float3 hit_p = ro + rd * t;
+            float3 albedo, hit_n, emitted;
+            const float3 radiance = shade_hit(g, q.CommittedPrimitiveIndex(), q.CommittedTriangleBarycentrics(), q.CommittedObjectToWorld3x4(),
+                                              rd, hit_p, false, true, albedo, hit_n, emitted);
+            const float3 hp = hit_p + hit_n * max(up_dir.w * 0.02, 0.01);
+            const float3 direct = pt_light_at(hp, hit_n, seed);
+            acc_g += thr_g * radiance;
+            acc_l += thr_l * (albedo * direct * pt3.y + emitted * (PI * saturate(1.0 - t * inv_reach)));
+            ro = hp; rn = hit_n; a_c = albedo;
+            tail = true;
+            if (b == extra || (b > 0u && lum(thr_l * a_c) < 0.02)) break;
+            const float rough = saturate(g.material.y);
+            const float metal = saturate(g.material.z);
+            const float spec_p = saturate(metal + (1.0 - rough) * 0.5);
+            const bool spec = rnd(seed) < spec_p;
+            rd = spec ? ggx_dir(rn, rough, rnd(seed), rnd(seed)) : cosine_dir(rn, rnd(seed), rnd(seed));
+            const float3 w = spec ? lerp(a_c, float3(1.0, 1.0, 1.0), metal) : a_c;   // BSDF weight of this vertex
+            thr_l *= w * pt3.y; thr_g *= w * pt1.z;
+        }
+        // Only the path's final vertex queries the cache (skipping intermediate hash probes and inserts).
+        if (tail) {
+            float3 e_c, g_c;
+            if (pt_hit(ro, rn, true, e_c, g_c)) {
+                acc_l += thr_l * a_c * e_c * pt3.y;
+                acc_g += thr_g * a_c * g_c * pt1.z;
             }
         }
     }
     // a non-finite sample or stored value would stay in the cell for ever (the cache is only cleared on a cut): dropped to 0
     acc_l = fin3(acc_l * inv_nrays); acc_g = fin3(acc_g * inv_nrays);
-    const float3 old_l = fin3(asfloat(cache.Load3(base + 32))), old_g = fin3(asfloat(cache.Load3(base + 48)));
+    const float3 old_l = fin3(asfloat(cache.Load3(base + 32u))), old_g = fin3(asfloat(cache.Load3(base + 48u)));
     float3 new_l = acc_l, new_g = acc_g;
     if (count > 0u) {
         // firefly guard: a single ray may not lift the mean by more than a bounded factor
@@ -2556,9 +2730,9 @@ void CSCacheUpdate(uint3 id : SV_DispatchThreadID) {
         new_l = lerp(old_l, acc_l, max(1.0 / (count + 1.0), 1.0 / pt2.w));        // lights move: short history
         new_g = lerp(old_g, acc_g, max(1.0 / (count + 1.0), 1.0 / (pt2.w * 2.0)));
     }
-    cache.Store3(base + 32, asuint(new_l));
-    cache.Store3(base + 48, asuint(new_g));
-    cache.Store(base + 8, min(count + 1u, 1023u));
+    cache.Store3(base + 32u, asuint(new_l));
+    cache.Store3(base + 48u, asuint(new_g));
+    cache.Store(base + 8u, min(count + 1u, 1023u));
 }
 
 // ================================================================ Full-scene ray-traced glossy reflections (SDR next-gen)
@@ -2710,8 +2884,8 @@ void CSTemporalRefl(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint 
         if (inside) cur_r[px] = float4(0, 0, 0, 0);
         return;
     }
-    // Load 10x10 tile (8x8 interior + 1px clamped border) once into LDS instead of 9-17 global fetches per pixel
-    tr_refl_raw[(gtid.y + 1) * 10 + (gtid.x + 1)] = inside ? fin4(raw_r.Load(int3(px, 0))) : float4(0, 0, 0, -1.0);
+    // Load 10x10 tile (8x8 interior + 1px clamped border) once into LDS; reuse already-loaded own for interior
+    tr_refl_raw[(gtid.y + 1) * 10 + (gtid.x + 1)] = own;
     tr_refl_zn[(gtid.y + 1) * 10 + (gtid.x + 1)] = zraw;
     if (gi < 36u) {
         uint bx, by;
@@ -2763,7 +2937,7 @@ void CSTemporalRefl(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint 
     const float2 surf_prev = float2(px) + mvt.Load(int3(px, 0)) - jit.xy + jit.zw;
     float2 prevp = surf_prev;
     if (rough < 0.30 && own.a > 0.1) {
-        const float3 p_cur = view_pos(px, zc.x);
+        const float3 p_cur = pos_at(float2(px) + 0.5, zc.x);    // zc.x is the linear view depth (view_pos takes the reverse-Z depth)
         const float3 virt_p = p_cur + normalize(p_cur) * min(own.a, zc.x * 2.5);
         const float3 vp_prev = float3(dot(c2p0.xyz, virt_p) + c2p0.w, dot(c2p1.xyz, virt_p) + c2p1.w, dot(c2p2.xyz, virt_p) + c2p2.w);
         if (vp_prev.z > screen.z) {
@@ -2803,129 +2977,146 @@ void CSTemporalRefl(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint 
     }
 }
 
-groupshared uint ar_any;
-groupshared uint2 ar_rgbr[256];    // up to 16x16 (step <= 2: 8 + 4*2 = 16): packed half4(r, g, b, rough), ~0u when invalid
-groupshared uint ar_zn[256];
+#define AR_G 16
+#ifndef AR_STEP
+#define AR_STEP 2
+#endif
+#define AR_T (AR_G + 4 * AR_STEP)
+// 16x16 reflection a-trous (step 1 or 2): decoded 10-10-10 normals in ar_n (ar_n[0] unused corner = tile vote),
+// packed half4(r, g, b, rough) in ar_d, FP32 depth in ar_z. Output targets kFiltReflA/B use R11G11B10_FLOAT
+// (0.0 = invalid, valid pixels clamped >= 1e-4).
+groupshared uint ar_n[AR_T * AR_T];
+groupshared uint2 ar_d[AR_T * AR_T];
+groupshared float ar_z[AR_T * AR_T];
 
 [RootSignature(RS)]
-[numthreads(8, 8, 1)]
+[numthreads(AR_G, AR_G, 1)]
 void CSAtrousRefl(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_GroupIndex) {
     const int2 win_min = int2(window.xy), win_max = int2(window.zw);
-    const int2 base_px = win_min + int2(gid.xy) * 8;
+    const int2 base_px = win_min + int2(gid.xy) * AR_G;
     const int2 px = base_px + int2(gtid.xy);
     const bool inside = px.x < win_max.x && px.y < win_max.y;
     Texture2D<float4> src = ResourceDescriptorHeap[pass_src];
     RWTexture2D<float4> dst = ResourceDescriptorHeap[pass_dst];
     Texture2D<uint> zn = ResourceDescriptorHeap[pass_pad0];
     Texture2D<float4> mat = ResourceDescriptorHeap[u4.w];
-    const int step = max((int)pass_step, 1);
+    const int step = AR_STEP;
+    const int apron = 2 * step, tw = AR_T;
     float4 c = 0.0;
-    uint zraw = 0u;
     float4 z0 = 0.0;
+    float3 n0 = float3(0, 0, 1);
     float r0 = 1.0;
+    bool c_valid = false;
     if (inside) {
         c = src.Load(int3(px, 0));
-        if (c.a > 0.0) {
-            zraw = zn.Load(int3(px, 0));
-            z0 = unpack_zn(zraw);
-            if (z0.w >= 0.5) r0 = mat.Load(int3(px, 0)).g;
+#if AR_STEP == 1
+        const bool has_c = c.a > 0.0;
+#else
+        const bool has_c = (c.r + c.g + c.b) > 0.0;
+#endif
+        if (has_c) {
+            z0 = unpack_zn(zn.Load(int3(px, 0)));
+            if (z0.w >= 0.5) {
+                n0 = oct_decode(z0.yz);
+                r0 = mat.Load(int3(px, 0)).g;
+                c_valid = true;
+            }
         }
     }
-    const bool need_filter = inside && c.a > 0.0 && z0.w >= 0.5 && !(step > 1 && r0 < 0.11);
-    if (gi == 0u) ar_any = 0u;
+    const bool need_filter = c_valid && !(AR_STEP > 1 && r0 < 0.11);
+    if (gi == 0u) ar_n[0] = 0u;
     GroupMemoryBarrierWithGroupSync();
-    if (WaveActiveAnyTrue(need_filter) && WaveIsFirstLane()) ar_any = 1u;
+    if (WaveActiveAnyTrue(need_filter) && WaveIsFirstLane()) InterlockedOr(ar_n[0], 1u);
     GroupMemoryBarrierWithGroupSync();
-    if (ar_any == 0u) {
-        if (inside) dst[px] = c;
+    if (ar_n[0] == 0u) {
+        if (inside) dst[px] = c_valid ? float4(max(c.rgb, 1e-4), 1.0) : float4(0.0, 0.0, 0.0, 0.0);
         return;
     }
-    if (step <= 2) {
-        const int apron = 2 * step;
-        const int tw = 8 + 2 * apron;
-        const uint total = uint(tw * tw);
-        const int2 origin = base_px - apron;
-        for (uint e = gi; e < total; e += 64u) {
-            const int tx = int(e % uint(tw)), ty = int(e / uint(tw));
-            const int2 q = origin + int2(tx, ty);
-            uint2 pr = uint2(0u, 0x7C000000u);   // rough = NaN/Inf sentinel -> invalid
-            uint pz = 0u;
-            if (all(q >= win_min) && all(q < win_max)) {
-                const float4 rq = src.Load(int3(q, 0));
-                if (rq.a > 0.0) {
-                    const uint zq_raw = zn.Load(int3(q, 0));
-                    if ((zq_raw & 0x80000000u) != 0u || unpack_zn(zq_raw).w >= 0.5) {
-                        const float rq_r = mat.Load(int3(q, 0)).g;
-                        pr = uint2(pack_h2(rq.r, rq.g), pack_h2(rq.b, rq_r));
-                        pz = zq_raw;
-                    }
+    // Store interior 16x16 directly from registers (zero redundant interior loads)
+    const int centre = (int(gtid.y) + apron) * tw + int(gtid.x) + apron;
+    ar_n[centre] = c_valid ? pack_at_n(n0, false) : 0u;
+    ar_d[centre] = c_valid ? uint2(pack_h2(c.r, c.g), pack_h2(c.b, r0)) : uint2(0u, 0u);
+    ar_z[centre] = c_valid ? z0.x : -1.0;
+    // Load apron border skipping the 4 dead step x step corners
+    const int2 origin = base_px - apron;
+    const uint top_n = (uint)(apron * tw);
+    const uint side_w = (uint)(2 * apron);
+    const uint border_n = (uint)(tw * tw - AR_G * AR_G);
+    for (uint b = gi; b < border_n; b += AR_G * AR_G) {
+        uint bx, by;
+        if (b < top_n) {
+            bx = b % (uint)tw; by = b / (uint)tw;
+        } else if (b < 2u * top_n) {
+            const uint b2 = b - top_n;
+            bx = b2 % (uint)tw; by = (uint)(apron + AR_G) + b2 / (uint)tw;
+        } else {
+            const uint b3 = b - 2u * top_n;
+            const uint sx = b3 % side_w;
+            bx = sx < (uint)apron ? sx : sx + AR_G;
+            by = (uint)apron + b3 / side_w;
+        }
+        if ((bx < AR_STEP || bx >= AR_T - AR_STEP) && (by < AR_STEP || by >= AR_T - AR_STEP)) continue;
+        const uint e = by * (uint)tw + bx;
+        const int2 q = origin + int2(bx, by);
+        uint pn = 0u;
+        uint2 pd = uint2(0u, 0u);
+        float pz = -1.0;
+        if (all(q >= win_min) && all(q < win_max)) {
+            const float4 rq = src.Load(int3(q, 0));
+#if AR_STEP == 1
+            const bool rq_ok = rq.a > 0.0;
+#else
+            const bool rq_ok = (rq.r + rq.g + rq.b) > 0.0;
+#endif
+            if (rq_ok) {
+                const float4 zq = unpack_zn(zn.Load(int3(q, 0)));
+                if (zq.w >= 0.5) {
+                    const float rq_r = mat.Load(int3(q, 0)).g;
+                    pn = pack_at_n(oct_decode(zq.yz), false);
+                    pd = uint2(pack_h2(rq.r, rq.g), pack_h2(rq.b, rq_r));
+                    pz = zq.x;
                 }
             }
-            ar_rgbr[e] = pr;
-            ar_zn[e] = pz;
         }
-        GroupMemoryBarrierWithGroupSync();
-        if (!inside) return;
-        if (!need_filter) { dst[px] = c; return; }
-        const float3 n0 = oct_decode(z0.yz);
-        const float l0 = lum(c.rgb);
-        const float inv_z = 1.0 / max(z0.x * 0.02 * step + 1e-3, 1e-4);
-        const float l_phi = lerp(0.18, 0.55, saturate(r0 * 1.8)) * (l0 + 0.06);
-        static const float kw[3] = {3.0 / 8.0, 1.0 / 4.0, 1.0 / 16.0};
-        float3 sum = c.rgb * (kw[0] * kw[0]);
-        float wsum = kw[0] * kw[0];
-        const int centre = (int(gtid.y) + apron) * tw + int(gtid.x) + apron;
-        [unroll] for (int dy = -2; dy <= 2; ++dy)
-            [unroll] for (int dx = -2; dx <= 2; ++dx) {
-                if ((dx == 0 && dy == 0) || (abs(dx) == 2 && abs(dy) == 2)) continue;
-                const int e = centre + (dy * tw + dx) * step;
-                const uint pz = ar_zn[e];
-                if (pz == 0u) continue;
-                const float4 zq = unpack_zn(pz);
-                if (zq.w < 0.5) continue;
-                const float wn = dot(oct_decode(zq.yz), n0);
-                if (wn <= 0.80) continue;
-                const uint2 pr = ar_rgbr[e];
-                const float2 rg = unpack_h2(pr.x), br = unpack_h2(pr.y);
-                const float3 rq_rgb = float3(rg, br.x);
-                const float wr = exp2(-abs(br.y - r0) * 14.0);
-                const float wz = exp2(-abs(zq.x - z0.x) * inv_z * 1.44269504);
-                const float wl = exp2(-abs(lum(rq_rgb) - l0) / max(l_phi, 1e-3) * 1.44269504);
-                float wnn = wn * wn; wnn *= wnn; wnn *= wnn; wnn *= wnn; wnn *= wnn;
-                const float w = kw[abs(dx)] * kw[abs(dy)] * wz * wnn * wr * wl;
-                sum += rq_rgb * w;
-                wsum += w;
-            }
-        dst[px] = float4(sum / max(wsum, 1e-5), c.a);
+        ar_n[e] = pn;
+        ar_d[e] = pd;
+        ar_z[e] = pz;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (!inside) return;
+    if (!need_filter) {
+        dst[px] = c_valid ? float4(max(c.rgb, 1e-4), 1.0) : float4(0.0, 0.0, 0.0, 0.0);
         return;
     }
-    if (!need_filter) { dst[px] = c; return; }
-    const float3 n0 = oct_decode(z0.yz);
+    static const float kNegLog2E = -1.44269504;
     const float l0 = lum(c.rgb);
-    const float inv_z = 1.0 / max(z0.x * 0.02 * step + 1e-3, 1e-4);
+    const float inv_z_e = kNegLog2E / max(z0.x * 0.02 * step + 1e-3, 1e-4);
     const float l_phi = lerp(0.18, 0.55, saturate(r0 * 1.8)) * (l0 + 0.06);
-    static const float kw[3] = {3.0 / 8.0, 1.0 / 4.0, 1.0 / 16.0};
-    float3 sum = c.rgb * (kw[0] * kw[0]);
-    float wsum = kw[0] * kw[0];
+    const float inv_l_e = kNegLog2E / max(l_phi, 1e-3);
+    static const float16_t kw[3] = {float16_t(3.0 / 8.0), float16_t(1.0 / 4.0), float16_t(1.0 / 16.0)};
+    const float16_t w0 = kw[0] * kw[0];
+    const float16_t3 n0_h = float16_t3(n0);
+    float16_t3 sum = float16_t3(c.rgb) * w0;
+    float16_t wsum = w0;
     [unroll] for (int dy = -2; dy <= 2; ++dy)
         [unroll] for (int dx = -2; dx <= 2; ++dx) {
             if ((dx == 0 && dy == 0) || (abs(dx) == 2 && abs(dy) == 2)) continue;
-            const int2 q = px + int2(dx, dy) * step;
-            if (any(q < win_min) || any(q >= win_max)) continue;
-            const float4 rq = src.Load(int3(q, 0));
-            if (rq.a <= 0.0) continue;
-            const float4 zq = unpack_zn(zn.Load(int3(q, 0)));
-            if (zq.w < 0.5) continue;
-            const float wn = dot(oct_decode(zq.yz), n0);
-            if (wn <= 0.80) continue;
-            const float rq_rough = mat.Load(int3(q, 0)).g;
-            const float wr = exp2(-abs(rq_rough - r0) * 14.0);
-            const float wz = exp2(-abs(zq.x - z0.x) * inv_z * 1.44269504);
-            const float wl = exp2(-abs(lum(rq.rgb) - l0) / max(l_phi, 1e-3) * 1.44269504);
-            float wnn = wn * wn; wnn *= wnn; wnn *= wnn; wnn *= wnn; wnn *= wnn;
-            const float w = kw[abs(dx)] * kw[abs(dy)] * wz * wnn * wr * wl;
-            sum += rq.rgb * w;
+            const int e = centre + (dy * tw + dx) * step;
+            const uint pn = ar_n[e];
+            if (pn == 0u) continue;
+            float16_t wn = dot(float16_t3(unpack_at_n(pn)), n0_h);
+            if (wn <= float16_t(0.80)) continue;
+            const uint2 pd = ar_d[e];
+            const float2 rg = unpack_h2(pd.x), br = unpack_h2(pd.y);
+            const float3 rq_rgb = float3(rg, br.x);
+            const float zq = ar_z[e];
+            // Combine all 3 edge-stopping exponentials (roughness, FP32 depth, luminance) into a single exp2()
+            const float exp_arg = abs(br.y - r0) * (-14.0) + abs(zq - z0.x) * inv_z_e + abs(lum(rq_rgb) - l0) * inv_l_e;
+            const float16_t w_exp = exp2(float16_t(max(exp_arg, -20.0)));
+            wn *= wn; wn *= wn; wn *= wn; wn *= wn; wn *= wn;     // ^32
+            const float16_t w = kw[abs(dx)] * kw[abs(dy)] * wn * w_exp;
+            sum += float16_t3(rq_rgb) * w;
             wsum += w;
         }
-    dst[px] = float4(sum / max(wsum, 1e-5), c.a);
+    dst[px] = float4(max(float3(sum) / max(float(wsum), 1e-5), 1e-4), 1.0);
 }

@@ -50,9 +50,11 @@ std::string online_code(const std::string &name);
 struct Summary { bool valid=false; int best_class=-1,best_level=0,gold=0; };
 Summary summarize(const std::vector<uint8_t> &block);
 bool valid_block(const std::vector<uint8_t> &block);
+bool ahead(const std::vector<uint8_t> &candidate,const std::vector<uint8_t> &disk);
 
 // ---- The save. Any thread (one mutex). Every change is written at once (atomic replace).
-void open(const std::filesystem::path &folder);   // empty: nothing kept on disk (tests, replays)
+// Returns true for a newly initialized folder. Refuse to overwrite an unreadable save.
+bool open(const std::filesystem::path &folder);   // empty: nothing kept on disk (tests, replays)
 std::filesystem::path folder();
 bool has_save();                    // at least one hero
 std::vector<Hero> heroes();         // last played first
@@ -63,7 +65,15 @@ Created create(const std::string &name);   // the first hero of a save becomes t
 bool remove(const std::string &name);
 void touch(const std::string &name,bool continue_hero=true);   // played now; `continue_hero`: Continue plays it next (player 1)
 // The game's block of a hero (a commit was seen); `pending`: not yet on this PC's disk.
-void note_block(const std::string &name,const std::vector<uint8_t> &block,bool pending);
+struct Capture {
+    int slot=-1;
+    std::string name;
+    std::vector<uint8_t> block;
+    bool pending=false;
+    std::string local_code{}; // reject stale captures after a delete/recreate (online uses a different key)
+};
+bool note_blocks(const std::vector<Capture> &captures);
+bool flush();                       // retry failed writes even without a new capture
 void wipe();                        // New Game: no heroes
 uint64_t generation();              // changes with every change (UI refresh)
 

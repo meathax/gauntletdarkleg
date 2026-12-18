@@ -178,7 +178,7 @@ void SceneLive::on_level_change() {
 }
 
 const SceneLive::Published* SceneLive::acquire() {
-    if (!(middle_.load(std::memory_order_acquire) & kDirty)) return nullptr;
+    if (!pending()) return nullptr;
     read_ = middle_.exchange(read_, std::memory_order_acq_rel) & 3;
     Published& p = slots_[read_];
     p.dropped_before = static_cast<uint32_t>(p.sequence - last_seen_ - 1);

@@ -1,6 +1,7 @@
 // Hall of Heroes screen: see hall_of_heroes_screen.h.
 #include "hall_of_heroes_screen.h"
 #include "code_char_art.h"
+#include "character_choices.h"
 #include "hero_roster.h"
 #include "import/texture_cache.h"
 #include "achievements/achievements.h"
@@ -70,32 +71,17 @@ const char *focus_name(int focus) {
 }
 
 const std::vector<RosterEntry> &full_roster() {
-    static const std::vector<RosterEntry> list = [] {
+    // Immortal: the portrait decoder thread may still read it while the static destructors run at exit.
+    static const std::vector<RosterEntry> &list = *new const std::vector<RosterEntry>([] {
         std::vector<RosterEntry> out;
-        out.reserve(42);
-        // 8 Base Heroes (0..7)
-        for (int c = 0; c < 8; ++c)
-            out.push_back({int(out.size()), Category::Base, c, "", R::class_info(c).name, ""});
-        // 8 Alter Egos (8..15)
-        for (int c = 8; c < 16; ++c)
-            out.push_back({int(out.size()), Category::AlterEgo, c, "", R::class_info(c).name, ""});
-        // 26 Secret Code Characters (G_PASSPORT_MODELS order; portraits_base/code_characters/index.csv)
-        struct CodeDef { const char *dir; int base_class; const char *code; };
-        static constexpr CodeDef kCodes[26] = {
-            {"gei", 4, "ICE \xC2\xB7 600"}, {"snm", 4, "NUD \xC2\xB7 069"}, {"stk", 7, "STX \xC2\xB7 222"}, {"kjh", 7, "KJH \xC2\xB7 105"},
-            {"pnk", 7, "PNK \xC2\xB7 666"}, {"geb", 5, "BAT \xC2\xB7 900"}, {"nin", 5, "TAK \xC2\xB7 118"}, {"stg", 5, "STG \xC2\xB7 333"},
-            {"wtr", 5, "KAO \xC2\xB7 292"}, {"css", 5, "CSS \xC2\xB7 222"}, {"riz", 5, "RIZ \xC2\xB7 721"}, {"arv", 5, "ARV \xC2\xB7 984"},
-            {"dib", 5, "DIB \xC2\xB7 626"}, {"sjb", 5, "SJB \xC2\xB7 742"}, {"nud", 1, "NAK \xC2\xB7 069"}, {"get", 1, "TWN \xC2\xB7 300"},
-            {"sch", 1, "AYA \xC2\xB7 555"}, {"cel", 1, "CEL \xC2\xB7 721"}, {"gec", 0, "CAS \xC2\xB7 400"}, {"gem", 0, "MTN \xC2\xB7 200"},
-            {"rat", 0, "RAT \xC2\xB7 333"}, {"ga2", 2, "GAM \xC2\xB7 666"}, {"gam", 2, "GAM \xC2\xB7 666"}, {"ged", 2, "DES \xC2\xB7 700"},
-            {"gep", 2, "SKY \xC2\xB7 100"}, {"sum", 2, "SUM \xC2\xB7 224"},
-        };
-        for (const auto &cd : kCodes) {
-            const char *n = code_char_art::name_of(cd.dir);
-            out.push_back({int(out.size()), Category::Secret, cd.base_class, cd.dir, (n && *n) ? n : cd.dir, cd.code});
+        out.reserve(character_count);
+        for(int i=0;i<character_count;++i){
+            const auto &hero=character_choices[i];
+            const auto category=i<8?Category::Base:i<first_secret?Category::AlterEgo:Category::Secret;
+            out.push_back({i,category,hero.character,i<first_secret?"":hero.key,hero.name,hero.passport});
         }
         return out;
-    }();
+    }());
     return list;
 }
 
@@ -286,6 +272,17 @@ struct DecodedPortrait {
     bool fallback_base = false;
 };
 
+// The fixed sizes below (42 slots, 16 class records, the 14 x 3 atlas) follow the shared roster table.
+static_assert(character_count == 42 && first_secret == 16 && kAtlasCols * kAtlasRows >= 42,
+              "Hall of Heroes: slot arrays and atlas are sized for 42 heroes, 16 of them classes");
+static_assert([] {
+    for (int i = 0; i < character_count; ++i) {
+        const int c = character_choices[i].character;
+        if (i < first_secret ? c != i : (c < 0 || c >= 16)) return false;
+    }
+    return true;
+}(), "Hall of Heroes: class ids must be 0..15, and the first 16 heroes their own class");
+
 struct PortraitCache {
     std::array<PortraitSlot, 42> slots{};
     ImTextureData *thumbs = nullptr;   // kAtlasCols x kAtlasRows cells of kCellW x kCellH
@@ -412,8 +409,8 @@ void start_portrait_worker(uint64_t revision, const std::string &disk_image) {
                     const auto &bp = bank_pics[bi];
                     std::vector<uint8_t> hd_c, hd_b;
                     uint32_t sc = 4, sb = 4;
-                    const bool got_hc = textures::replacement(reinterpret_cast<const uint8_t *>(cp.rgba.data()), uint32_t(cp.w), uint32_t(cp.h), hd_c, true, &sc);
-                    const bool got_hb = !bp.rgba.empty() && textures::replacement(reinterpret_cast<const uint8_t *>(bp.rgba.data()), uint32_t(bp.w), uint32_t(bp.h), hd_b, true, &sb);
+                    const bool got_hc = textures::replacement(reinterpret_cast<const uint8_t *>(cp.rgba.data()), uint32_t(cp.w), uint32_t(cp.h), hd_c, true, &sc) && sc > 0;
+                    const bool got_hb = !bp.rgba.empty() && textures::replacement(reinterpret_cast<const uint8_t *>(bp.rgba.data()), uint32_t(bp.w), uint32_t(bp.h), hd_b, true, &sb) && sb > 0;
                     const uint32_t *c_ptr = got_hc ? reinterpret_cast<const uint32_t *>(hd_c.data()) : cp.rgba.data();
                     const int cw = got_hc ? int(uint32_t(cp.w) * sc) : cp.w;
                     const int ch = got_hc ? int(uint32_t(cp.h) * sc) : cp.h;
@@ -596,6 +593,12 @@ const std::vector<profile::Hero> &cached_heroes() {
 }
 
 }  // namespace
+
+void hall_of_heroes_shutdown() {
+    auto &c = portrait_cache();
+    c.active_revision.store(0, std::memory_order_release);
+    if (c.worker.joinable()) c.worker.join();
+}
 
 HallOfHeroesScreen::HallOfHeroesScreen() {
     // Default to the active Continue hero save if present.

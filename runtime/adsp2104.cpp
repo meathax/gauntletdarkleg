@@ -1644,6 +1644,19 @@ void Adsp2104::save(Snapshot& snapshot)const{
 void Adsp2104::restore(const Snapshot& snapshot){
  auto* first=reinterpret_cast<unsigned char*>(&m_chip_type);
  const auto* last=reinterpret_cast<const unsigned char*>(&m_read0_ptr);
+ // A snapshot can come from a checkpoint file or a network peer. The stack pointers index fixed arrays and ASTAT
+ // indexes the condition table, so reject values no running core holds (each pointer is 0..depth inclusive, ASTAT
+ // and every saved ASTAT fit in 8 bits) before anything is overwritten.
+ const auto field=[&](const void* member,void* out,size_t bytes){
+  std::memcpy(out,snapshot.core+(static_cast<const unsigned char*>(member)-first),bytes);};
+ int32_t pc_sp,cntr_sp,stat_sp,loop_sp;uint32_t astat;uint16_t stat_stack[STAT_STACK_DEPTH][3];
+ field(&m_pc_sp,&pc_sp,sizeof(pc_sp));field(&m_cntr_sp,&cntr_sp,sizeof(cntr_sp));
+ field(&m_stat_sp,&stat_sp,sizeof(stat_sp));field(&m_loop_sp,&loop_sp,sizeof(loop_sp));
+ field(&m_astat,&astat,sizeof(astat));field(&m_stat_stack,&stat_stack,sizeof(stat_stack));
+ bool valid=pc_sp>=0&&pc_sp<=PC_STACK_DEPTH&&cntr_sp>=0&&cntr_sp<=CNTR_STACK_DEPTH&&
+  stat_sp>=0&&stat_sp<=STAT_STACK_DEPTH&&loop_sp>=0&&loop_sp<=LOOP_STACK_DEPTH&&astat<=0xff;
+ for(const auto& entry:stat_stack)valid=valid&&entry[2]<=0xff;
+ if(!valid)throw std::runtime_error("invalid ADSP snapshot");
  std::memcpy(first,snapshot.core,size_t(last-first));
  std::memcpy(&m_alt,snapshot.alt,sizeof(m_alt));
  instructions_=snapshot.instructions;

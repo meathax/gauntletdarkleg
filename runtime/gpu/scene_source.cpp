@@ -49,6 +49,7 @@
 #include "presenter_stages.h"
 #include "presenter.h"
 #include "presenter_picture.h"
+#include "../perf_hub.h"
 #include "scene_resolution.h"
 #include "scene_source.h"
 #include "scene_preview_capture.h"
@@ -60,8 +61,10 @@
 #include "../scene/scene_fsys_adapter.h"
 #include "../scene_render/scene_driver.h"
 #include "../scene_render/scene_renderer.h"
+#include "../scene_render/scene_weather.h"
 #include "../scene_render/scene_draw_distance.h"
 #include "../scene_render/camera_rig_signal.h"
+#include "../scene_render/hero_physics_signal.h"
 #include "../scene_render/player_camera.h"
 #include "../scene_render/split_view.h"
 #include "../scene_render/split_signal.h"
@@ -78,7 +81,6 @@
 #include <filesystem>
 #include <memory>
 #include <mutex>
-#include <set>
 #include <array>
 #include <string>
 #include <thread>
@@ -107,6 +109,7 @@ void remove_presenter_stages() __attribute__((weak));
 
 namespace {
 using gdl::gpu::GpuImage;
+namespace picture = gdl::gpu::picture;
 using gdl::scene::GuestRam;
 using gdl::scene::SceneLive;
 using gdl::scene::kNoTexture;
@@ -230,7 +233,7 @@ constexpr const char* kRecreateOptions[] = {
     "GDL_SCENE_BAKED_LIGHTS", "GDL_SCENE_HERO_LIGHT", "GDL_SCENE_LIVING_FLAMES",   // light sources (scene_light_sources.h)
     "GDL_SCENE_WEATHERING",   // surface weathering (scene_weathering.h): shader text exists only when on
     "GDL_SCENE_LIVING_FOG",   // living fog (scene_fog_flow.h, rt_fog.hlsl): its passes exist only when on
-    "GDL_SCENE_CHARACTER_SHADING", "GDL_SCENE_DELIT",
+    "GDL_HD_HEROES", "GDL_SCENE_CHARACTER_SHADING", "GDL_SCENE_CHARACTER_LIGHTING", "GDL_SCENE_DELIT",
     "GDL_SCENE_BOUNCE_QUALITY", "GDL_SCENE_BOUNCE_DEPTH", "GDL_SCENE_TRANSLUCENT_SHADOWS",   // bounce / shadow
     "GDL_SCENE_RT_REFLECTIONS", "GDL_SCENE_GOD_RAYS", "GDL_SCENE_WEATHER", "GDL_SCENE_INTERACTIVE_SURFACES", "GDL_SCENE_COLOR_GRADING",
     "GDL_SCENE_PROPS",    // 3D pickups: the pack is loaded when the renderer is created (load_props)
@@ -247,6 +250,8 @@ std::string recreate_option_default(const std::string& name) {
     if (name == "GDL_SCENE_DELIT") return "auto";       // de-lit albedo (scene_delit.h): unset = auto
     if (name == "GDL_SCENE_DRAW_DISTANCE") return "arcade";
     if (name == "GDL_SCENE_LIGHTING_MOOD") return "arcade";   // lighting mood (scene_relight.h): unset = arcade
+    if (name == "GDL_HD_HEROES") return "1";
+    if (name == "GDL_SCENE_CHARACTER_LIGHTING") return "on";
     if (name == "GDL_SCENE_PROPS") return "0";          // 3D pickups: unset = off
     if (name == "GDL_SCENE_ARROWS") return "1";         // smooth floor arrows: unset = on
     if (name == "GDL_SCENE_SLIME" || name == "GDL_SCENE_SLIME_SPAWNERS") return "1";   // slime shading: unset = on
@@ -276,6 +281,7 @@ float scene_aspect(const std::string& value) {
 gdl::scene::GoreLevel env_gore_level() {
     const char* raw = scene_getenv("GDL_SCENE_GORE");
     const std::string value = raw ? raw : "";
+    if (value == "carnage" || value == "5") return gdl::scene::GoreLevel::kCarnage;
     if (value == "extreme" || value == "4") return gdl::scene::GoreLevel::kExtreme;
     if (value == "low") return gdl::scene::GoreLevel::kLow;
     if (value == "medium" || value == "1") return gdl::scene::GoreLevel::kMedium;
@@ -333,8 +339,10 @@ struct DiskHandle {
 #endif
 
 class LiveSceneSource final : public gdl::gpu::ImageSource {
+    static inline std::atomic<bool> g_source_destroyed{false};
 public:
     LiveSceneSource() {
+        g_source_destroyed.store(false, std::memory_order_release);
         live_.set_ram_snapshot(SceneLive::RamSnapshot::kEvery);
         // Incremental RAM snapshots (only the pages written since a buffer's last snapshot; same bytes).
         // GDL_SCENE_RAM_FULL=1 copies all 8 MiB each time as before; GDL_SCENE_RAM_VERIFY=1 compares every snapshot.
@@ -350,6 +358,7 @@ public:
         lm_cache_ = env_number("GDL_SCENE_LIGHTMAP_CACHE", 1) != 0;
         live_.set_sink(&LiveSceneSource::capture_sink, this);
         gdl_set_pc_event_handler(&LiveSceneSource::guest_event, this);
+        picture::scene_startup.store(picture::SceneStartup::Preparing);
         gdl::gpu::set_scene_source(this);
         update_a_suppression();
         ram_pool_.resize(ram_buffers);
@@ -366,9 +375,14 @@ public:
         interpolate_ = env_number("GDL_SCENE_INTERPOLATE", 1) != 0;
         latency_fields_ = static_cast<float>(env_number("GDL_SCENE_LATENCY", 0));
         // GDL_SCENE_LATENCY_BUDGET_MS: extra display latency in ms against late captures; negative = automatic (the
-        // measured lateness of captures, slew-limited). Default 0 (none): a paired A/B at cap 144 (2 runs each,
-        // 2026-11-18) showed no measurable change in holds (on 86/48, off 22/120) or frame times, so it stays off.
+        // measured lateness of captures, slew-limited). A paired A/B at cap 144 (2 runs each, 2026-11-18) showed no
+        // measurable change in holds (on 86/48, off 22/120): the display clock then lagged any game below full speed by
+        // more than a capture interval, which hid everything else. Unset (default since 2026-12-17): the latency servo
+        // (LatencyServo), measured against the rate-fitted clock; GDL_SCENE_PACING_SERVO=0 turns it off (no extra latency).
+        { const char* b = scene_getenv("GDL_SCENE_LATENCY_BUDGET_MS"); budget_env_set_ = b && *b; }
         budget_override_ms_ = env_number("GDL_SCENE_LATENCY_BUDGET_MS", 0);
+        servo_on_ = env_number("GDL_SCENE_PACING_SERVO", 1) != 0;
+        rate_clock_ = env_number("GDL_SCENE_RATE_CLOCK", 1) != 0;
         prepare_ = env_number("GDL_SCENE_PREPARE", 1) != 0;
         cull_margin_ = static_cast<float>(env_number("GDL_SCENE_CULL_MARGIN", 1.15));
         dac_ = env_number("GDL_SCENE_DAC", 1) != 0;
@@ -405,6 +419,9 @@ public:
     // Reads guest state only. GDL_SCENE_LOAD_FRAMES=0: as before.
     static constexpr uint32_t kLoadDrawReturnPc = 0x800136B8u;
     static void guest_event(recomp_context* ctx, uint8_t* rdram, uint32_t pc, void* user) {
+        // The handler cannot be unregistered singly and stays registered after the destructor: a guest thread still running
+        // then must not touch the destroyed object.
+        if (g_source_destroyed.load(std::memory_order_acquire)) return;
         LiveSceneSource* self = static_cast<LiveSceneSource*>(user);
         if (pc == SceneLive::kCapturePc) self->captured_since_present_ = true;
         else if (pc == kLoadDrawReturnPc) {
@@ -434,16 +451,47 @@ public:
     void capture_published() { if (capture_signal_) SetEvent(capture_signal_); }
     void wait_for_capture() {
         // an event set while the thread was busy leaves it signalled: the wait then returns at once and acquire() decides
-        if (capture_signal_ && !prewarm_.active) WaitForSingleObject(capture_signal_, 50);      // the timeout only bounds the stop check
-        else short_wait(std::chrono::microseconds(300));
+        if (capture_signal_) {
+            if (!prewarm_.active) WaitForSingleObject(capture_signal_, 50);      // the timeout only bounds the stop check
+            else WaitForSingleObject(capture_signal_, g_pacing_pressure.load(std::memory_order_relaxed) ? 3 : 2);
+        } else short_wait(std::chrono::microseconds(300));
     }
     // Swaps (0x800FB548 and system-text presents) counted when each capture was made, by sequence number.
     static void capture_sink(const SceneLive::Published& p, const uint8_t* rdram, void* user) {
         LiveSceneSource* self = static_cast<LiveSceneSource*>(user);
-        {   // code characters' select art (textures::hud_alias): what this very frame shows, kept with the capture
-            auto aliases = gdl::textures::capture_hud_aliases(rdram, gdl::scene::kGuestRamSize);
-            std::lock_guard lock(self->alias_mutex_);
-            self->aliases_at_[p.sequence & 255] = std::move(aliases);
+        {   // code characters' select art (textures::hud_alias): what this very frame shows, kept with the capture.
+            // Gate on character select (0x400A), active select-column states (4/5), or player/revision changes so
+            // steady gameplay captures skip map allocation and alias_mutex_ locking when no aliases are active.
+            const uint32_t gs = p.frame.state.game_state;
+            const uint64_t hud_rev = gdl::textures::hud_revision.load(std::memory_order_relaxed);
+            bool need_query = !self->last_alias_valid_ || (gs & 0xFFFFu) == 0x400Au ||
+                              gs != self->last_alias_state_ || hud_rev != self->last_alias_hud_rev_;
+            uint32_t players[8] = {};
+            if (rdram) {
+                constexpr uint32_t kPlayers = 0x8021E3F0u - 0x80000000u, kStride = 0x964u;
+                for (uint32_t s = 0; s < 4; ++s) {
+                    const uint32_t base = kPlayers + s * kStride;
+                    uint32_t st = 0, mp = 0;
+                    std::memcpy(&st, rdram + base + 0xC8u, 4);
+                    std::memcpy(&mp, rdram + base + 0xD0u, 4);
+                    players[s * 2] = st; players[s * 2 + 1] = mp;
+                    if (st == 4 || st == 5 || st != self->last_alias_players_[s * 2] || mp != self->last_alias_players_[s * 2 + 1])
+                        need_query = true;
+                }
+            }
+            if (need_query) {
+                self->last_capture_aliases_ = gdl::textures::capture_hud_aliases(rdram, gdl::scene::kGuestRamSize);
+                self->last_alias_state_ = gs;
+                self->last_alias_hud_rev_ = hud_rev;
+                std::memcpy(self->last_alias_players_, players, sizeof players);
+                self->last_alias_valid_ = true;
+            }
+            const size_t slot = p.sequence & 255;
+            if (self->last_capture_aliases_ || self->alias_slot_set_[slot]) {
+                std::lock_guard lock(self->alias_mutex_);
+                self->aliases_at_[slot] = self->last_capture_aliases_;
+                self->alias_slot_set_[slot] = self->last_capture_aliases_ ? 1 : 0;
+            }
         }
         self->swaps_at_[p.sequence & 255].store(self->live_.presents() + self->live_.source_a_presents(), std::memory_order_relaxed);
         // The pages this capture's snapshot found written (page_log_query, a moment ago on this thread), filed under its
@@ -526,6 +574,12 @@ public:
     std::atomic<uint64_t> swaps_at_[256] = {};
     std::mutex alias_mutex_;                                             // aliases_at_: guest thread writes, worker reads
     std::shared_ptr<const gdl::textures::HudAliases> aliases_at_[256];   // by capture sequence, like swaps_at_
+    uint32_t last_alias_state_ = ~0u;                                    // guest thread only
+    uint64_t last_alias_hud_rev_ = 0;
+    uint32_t last_alias_players_[8] = {};
+    bool last_alias_valid_ = false;
+    std::shared_ptr<const gdl::textures::HudAliases> last_capture_aliases_;
+    uint8_t alias_slot_set_[256] = {};
     // Presenter thread: the aliases of the captures submitted to the driver, by sequence. The driver displays its newest
     // capture, a blend of the two newest or (latency) of the two before, so the table must follow the displayed pair,
     // not the newest submission: a global "newest two" table left the oldest held capture without its aliases and its
@@ -564,7 +618,7 @@ public:
     std::atomic<bool> scene_pending_{false};
 public:
     void update_a_suppression() const {
-        const bool pairs = scene_getenv("GDL_SCENE_PAIRS") != nullptr;
+        static const bool pairs = scene_getenv("GDL_SCENE_PAIRS") != nullptr;
         gdl::gpu::picture::b_suppresses_a.store(
             enabled_.load(std::memory_order_relaxed) && !failed_ && !g_force_a.load(std::memory_order_relaxed) &&
             !pairs && scanout_fallback_ == 0,
@@ -675,12 +729,17 @@ public:
         return wide_.load(std::memory_order_relaxed) ? current_aspect_.load(std::memory_order_relaxed) : 4.0f / 3.0f;
     }
     ~LiveSceneSource() override {
+        g_source_destroyed.store(true, std::memory_order_release);     // guest_event: no further use of this object
         gdl::gpu::picture::b_suppresses_a.store(false, std::memory_order_release);
         gdl::gpu::set_scene_source(nullptr);
         stop_.store(true);
         capture_published();      // wakes the preparation thread (the event itself stays open: the guest thread may still signal it)
         if (build_) { if (build_->thread.joinable()) build_->thread.join(); build_.reset(); g_rebuilding.store(false); }
+        picture::scene_startup.store(picture::SceneStartup::Inactive);
         if (worker_.joinable()) worker_.join();
+        { std::lock_guard lock(tb_mutex_); tb_stop_ = true; }
+        tb_cv_.notify_all();
+        for (std::thread& t : tb_threads_) if (t.joinable()) t.join();
         retire_cv_.notify_all();
         if (retirer_.joinable()) retirer_.join();
         if (scene_getenv("GDL_PRESENT_LOG")) report();
@@ -707,7 +766,8 @@ public:
                 drop.clear();
             };
             drain_garbage();
-            queue_.clear(); last_item_.reset();
+            queue_.clear(); last_item_.reset(); w_prewarm_item_.reset();
+            if (content_adapter_) { content_adapter_->Release(); content_adapter_ = nullptr; }
             driver_.reset(); renderer_.reset(); release_targets();
             drain_garbage();
         } catch (...) {}
@@ -715,9 +775,16 @@ public:
     void request_recreate() { rt_pending_.store(true); }
 
     bool image_for(const gdl::gpu::FrameTime& time, ID3D12GraphicsCommandList* cmd, GpuImage& image) override {
-        if (!enabled_.load(std::memory_order_acquire) || failed_) return false;
+        if (failed_) return false;
+        if (!enabled_.load(std::memory_order_acquire)) {
+            picture::scene_startup.store(picture::SceneStartup::Inactive);
+            return false;
+        }
+        if (picture::scene_startup.load() == picture::SceneStartup::Inactive)
+            picture::scene_startup.store(renderer_ ? picture::SceneStartup::Installed : picture::SceneStartup::Preparing);
         if (worker_failed_.load(std::memory_order_acquire)) {   // the preparation thread stopped on an error
             failed_ = true;
+            picture::scene_startup.store(picture::SceneStartup::Failed);
             gdl::gpu::picture::b_suppresses_a.store(false, std::memory_order_release);
             return false;
         }
@@ -760,6 +827,7 @@ public:
         } catch (const std::exception& e) {
             std::fprintf(stderr, "scene source stopped (%s); showing the Voodoo-level picture\n", e.what());
             failed_ = true;
+            picture::scene_startup.store(picture::SceneStartup::Failed);
             gdl::gpu::picture::b_suppresses_a.store(false, std::memory_order_release);
             return false;
         }
@@ -785,6 +853,7 @@ private:
         uint32_t capture_cost_ns = 0;
         int ram = -1;
         bool flush = false;
+        uint64_t readopt = 0;                  // the re-preparation for a renderer waiting to be installed (finish_readopt)
         std::vector<uint32_t> forget_models;   // model slots whose model was replaced in place (no flush): the renderer forgets what it learnt of them
         std::shared_ptr<const gdl::textures::HudAliases> hud_aliases;   // code characters' select art at this capture
         double prep_ms = 0;
@@ -810,21 +879,34 @@ private:
 
     // ------------------------------------------------------------ preparation thread
     void work() {
+        gdl::perf::name_thread("scene_prepare");
+        // kEvery supplies RAM on every capture. The triple buffer keeps the
+        // last acquired slot exclusively ours across unsuccessful polls.
+        const SceneLive::Published* snapshot = nullptr;
         while (!stop_.load()) {
             const SceneLive::Published* p = live_.acquire();
+            if (p) snapshot = p->has_ram ? p : nullptr;
+            tb_loading_.store(prewarm_full_builders(w_last_state_), std::memory_order_relaxed);
+            // A new renderer waits to be installed (poll_build): everything is prepared again for it, here, while the current
+            // one keeps drawing; from now on textures are made with the new one (worker_renderer).
+            const uint64_t readopt = readopt_request_.load(std::memory_order_acquire);
+            const bool readopt_now = readopt != w_readopt_done_;
+            if (readopt_now) { std::lock_guard lock(renderer_mutex_); readopt_renderer_ = pending_renderer_; }
+            if (readopt_now && !p) { readopt_from_snapshot(snapshot, readopt); w_readopt_done_ = readopt; continue; }
             if (!p) {
                 bool worked = false;
+                tb_merge();
                 // While a level loads (0x400D) nothing is shown that waits for this work and the guest is not interactive, so the
                 // pre-warming goes on even when the simulation is late (a faster load makes it late all the time) and at normal priority.
                 const bool loading = (w_last_state_ & 0xFFFFu) == 0x400Du;
                 const bool pressure = g_pacing_pressure.load(std::memory_order_relaxed);
-                if (prewarm_.active && (!pressure || loading)) {
+                if (snapshot && prewarm_.active && (!pressure || loading)) {
                     // background work: never in the way of the simulation or the presenter on a busy machine
                     const bool lower = prewarm_low_ && !loading;
                     if (lower) SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
                     const auto s0 = Clock::now(); const double cpu0 = trace_path_ ? thread_cpu_ms() : 0.0;
-                    worked = prewarm_step(prewarm_budget_ms(pressure));
-                    content_enforce();
+                    worked = prewarm_step(snapshot->ram, prewarm_budget_ms(pressure));
+                    if (!live_.pending()) content_enforce(); // otherwise enforced by prepare below
                     if (lower) SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
                     const double ms = std::chrono::duration<double, std::milli>(Clock::now() - s0).count();
                     if (ms > prewarm_step_max_ms_) prewarm_step_max_ms_ = ms;
@@ -842,7 +924,9 @@ private:
             while (!stop_.load()) {
                 { std::lock_guard lock(queue_mutex_); if (!ram_free_.empty()) { slot = ram_free_.back(); ram_free_.pop_back(); } }
                 if (slot >= 0) break;
-                short_wait(std::chrono::microseconds(300));     // the presenter is stalled: captures are replaced meanwhile
+                // the presenter is stalled: captures are replaced meanwhile. Source switched off (nobody takes the queue):
+                // a slow poll instead of 3,300 wake-ups a second for as long as it stays off
+                short_wait(std::chrono::microseconds(enabled_.load(std::memory_order_relaxed) ? 300 : 5000));
             }
             if (slot < 0) break;
             if (trace_path_) {
@@ -858,7 +942,7 @@ private:
             // the frame of an item the presenter has finished with: its vectors keep their capacity, so the copy below does not
             // allocate and page-fault a fresh set per capture (0.19 ms against 0.01 ms for 1,000 objects, measured)
             { std::lock_guard lock(queue_mutex_); if (!spare_frames_.empty()) { item->frame = std::move(spare_frames_.back()); spare_frames_.pop_back(); } }
-            item->texture_revision=gdl::textures::revision.load();
+            item->texture_revision=gdl::textures::world_revision.load();
             if(w_texture_revision_!=item->texture_revision){w_texture_revision_=item->texture_revision;content_clear();item->flush=true;}
             item->frame = p->frame;
             if (item->frame.gore.combat_sounds)
@@ -892,28 +976,33 @@ private:
                 const uint32_t level_id = gr.u32(0x8021CBE8u), realm_id = gr.u32(0x8021CE90u);
                 const auto in_level = [](uint32_t state) { state &= 0xFFFFu; return state == 0x400Bu || state == 0x400Fu; };
                 static const bool keep_level = env_number("GDL_SCENE_LEVEL_KEEP", 1) != 0;
-                const bool same_level = keep_level && w_have_last_ && in_level(st.game_state) && in_level(w_last_state_) &&
-                                        level_id == w_last_level_ && realm_id == w_last_realm_;
-                w_last_level_ = level_id; w_last_realm_ = realm_id;
                 const bool state_changed = w_have_last_ && st.game_state != w_last_state_;
+                const bool entering_load = (st.game_state & 0xFFFFu) == 0x400Du && (w_last_state_ & 0xFFFFu) != 0x400Du;
+                const bool level_changed_in_play = w_have_last_ && in_level(st.game_state) && in_level(w_last_state_) &&
+                                                   (level_id != w_last_level_ || realm_id != w_last_realm_);
+                w_last_level_ = level_id; w_last_realm_ = realm_id;
                 if (state_changed) {
-                    if (same_level) ++level_keeps_; else { item->flush = true; ++level_state_flushes_; }
-                    if (trace_path_)
-                        std::fprintf(stderr, "SCENE LEVEL %s: capture vbl %u state 0x%04X -> 0x%04X, level 0x%X realm 0x%X (GDL_SCENE_LEVEL_KEEP=%d)\n", same_level ? "KEEP (no flush)" : "FLUSH",
-                                     item->vbl_count, w_last_state_ & 0xFFFFu, st.game_state & 0xFFFFu, level_id, realm_id, int(keep_level));
+                    if (!keep_level || entering_load || level_changed_in_play) { item->flush = true; ++level_state_flushes_; }
+                    else ++level_keeps_;
                 }
-                if ((!state_changed || same_level) && w_have_last_ && (st.model_count != w_last_models_ || sig != w_last_model_sig_)) {
-                    if (models_changed(gr, st.model_count, item->forget_models)) { item->flush = true; item->forget_models.clear(); }
-                    else if (!item->forget_models.empty()) forget_slots(item->forget_models);
+                if (!item->flush && w_have_last_ && (st.model_count != w_last_models_ || sig != w_last_model_sig_)) {
+                    // a level load (0x400D, and its hand-over to the intro) began with a flush: the slots it fills are forgotten
+                    const bool loading = (st.game_state & 0xFFFFu) == 0x400Du || (w_last_state_ & 0xFFFFu) == 0x400Du;
+                    if (models_changed(gr, st.model_count, item->forget_models, loading)) {
+                        item->flush = true; item->forget_models.clear();
+                        if (state_changed) { --level_keeps_; ++level_state_flushes_; }
+                    } else if (!item->forget_models.empty()) forget_slots(item->forget_models);
                 }
+                if (state_changed && trace_path_)
+                    std::fprintf(stderr, "SCENE LEVEL %s: capture vbl %u state 0x%04X -> 0x%04X, level 0x%X realm 0x%X (GDL_SCENE_LEVEL_KEEP=%d, forgot %zu slots)\n",
+                                 item->flush ? "FLUSH" : "KEEP (no flush)",
+                                 item->vbl_count, w_last_state_ & 0xFFFFu, st.game_state & 0xFFFFu, level_id, realm_id, int(keep_level), item->forget_models.size());
                 if (item->flush || !w_have_last_) remember_models(gr, st.model_count, true);
                 w_last_state_ = st.game_state; w_last_models_ = st.model_count; w_last_model_sig_ = sig; w_have_last_ = true;
-                if (item->flush || forget_.exchange(false) || !w_started_) {
-                    if (const uint32_t v = content_variant_.load(); v != w_content_variant_) { content_clear(); w_content_variant_ = v; }
-                    w_epoch_.fetch_add(1, std::memory_order_relaxed);   // what the content cache held for the previous screen may now be evicted
-                    w_meshes_.clear(); w_textures_.clear(); w_lightmaps_.clear(); w_tex_pending_.clear(); w_lm_pending_.clear(); if (w_tsrc_) { w_tsrc_->reset(); w_prewarm_tsrc_->reset(); }
-                    prewarm_ = Prewarm{}; prewarm_.active = prewarm_enabled_ && prepare_; w_started_ = true;
-                }
+                if (readopt_now) { item->readopt = readopt; w_readopt_done_ = readopt; }      // this capture is the re-preparation
+                const bool forget = forget_.exchange(false);
+                if (item->flush || forget || !w_started_ || item->readopt)
+                    reset_prepared(item->readopt ? readopt_variant_.load() : content_variant_.load());
                 // Models added to empty slots while a screen loads do not flush (models_changed): pre-warming that had finished
                 // starts again for them (the models it already did are skipped), so that a level loading over several captures is
                 // ready when its first frame is drawn.
@@ -923,29 +1012,7 @@ private:
                     prewarm_.tids.clear(); prewarm_.lightmaps.clear();
                 }
                 prewarm_.armed_signature = pw_sig;
-                if (prewarm_.active) w_ram_ = ram;      // the snapshot the pre-warming reads
-                // ray-traced world geometry: the culled objects near the camera, before the wide cull drops them
-                if (const float rr = rt_world_radius_.load(std::memory_order_relaxed); rr > 0.0f)
-                    gdl::scene_render::collect_rt_world(&gr, item->frame, rr, rt_world_max_.load(std::memory_order_relaxed),
-                                                        !wide_.load(std::memory_order_relaxed) && draw_distance_.load(std::memory_order_relaxed) == 0,
-                                                        current_aspect_.load());
-                // the cull that SceneDriver::submit would do, here, so that the prepared set is the drawn set
-                // [player camera] a pulled-back or panned view shows more than the game's: the cull widens with it
-                const float rig_need = std::max(1.0f, gdl::scene_render::camrig::g_cull_need.load(std::memory_order_relaxed));
-                if (gdl::scene_render::split::active(item->frame))   // the game's split header (runtime/splitscreen.h)
-                    gdl::scene_render::select_wide(gr, item->frame, current_aspect_.load(), nullptr,
-                                                   cull_margin_.load(std::memory_order_relaxed) * rig_need, current_fill_band_.load());
-                else if (const int dd = draw_distance_.load(std::memory_order_relaxed); dd > 0) {
-                    const bool wide = wide_.load(std::memory_order_relaxed);
-                    gdl::scene_render::select_draw_distance(gr, item->frame, wide ? current_aspect_.load() : 4.0f / 3.0f,
-                                                            (wide ? cull_margin_.load(std::memory_order_relaxed) : 1.0f) * rig_need,
-                                                            wide && current_fill_band_.load(), dd);
-                } else if (wide_.load(std::memory_order_relaxed))
-                    gdl::scene_render::select_wide(gr, item->frame, current_aspect_.load(), nullptr,
-                                                   cull_margin_.load(std::memory_order_relaxed) * rig_need,
-                                                   current_fill_band_.load());
-                else if (rig_need > 1.0f)
-                    gdl::scene_render::select_wide(gr, item->frame, 4.0f / 3.0f, nullptr, rig_need, false);
+                cull_for_prepare(*item, gr);
                 // a level / screen change: its capture is not ready for a while (light maps, textures): the presenter
                 // shows the arcade scanout meanwhile (frame(), flush_prepare_since_ns_) instead of the old scene
                 if (item->flush) {
@@ -982,6 +1049,69 @@ private:
                 return;
             }
         }
+    }
+    // What SceneDriver::submit would draw of a capture (the same culls, here, so that the prepared set is the drawn set).
+    void cull_for_prepare(Item& item_ref, const GuestRam& gr) {
+        Item* item = &item_ref;
+        // Keep offscreen roofs and reflection candidates before either cull compacts the tree.
+        const float rig_need = std::max(1.0f, gdl::scene_render::camrig::g_cull_need.load(std::memory_order_relaxed));
+        const bool view_cull = wide_.load() || draw_distance_.load() > 0 || rig_need > 1.0f ||
+                               gdl::scene_render::split::active(item->frame);
+        const float rr = rt_world_radius_.load(std::memory_order_relaxed);
+        if (retain_hidden_world_.load()) item->frame.retain_water_world(!view_cull && rr <= 0.0f);
+        // ray-traced world geometry: the culled objects near the camera, before the wide cull drops them
+        if (rr > 0.0f)
+            gdl::scene_render::collect_rt_world(&gr, item->frame, rr, rt_world_max_.load(std::memory_order_relaxed),
+                                                !view_cull,
+                                                current_aspect_.load());
+        // the cull that SceneDriver::submit would do, here, so that the prepared set is the drawn set
+        // [player camera] a pulled-back or panned view shows more than the game's: the cull widens with it
+        if (gdl::scene_render::split::active(item->frame))   // the game's split header (runtime/splitscreen.h)
+            gdl::scene_render::select_wide(gr, item->frame, current_aspect_.load(), nullptr,
+                                           cull_margin_.load(std::memory_order_relaxed) * rig_need, current_fill_band_.load());
+        else if (const int dd = draw_distance_.load(std::memory_order_relaxed); dd > 0) {
+            const bool wide = wide_.load(std::memory_order_relaxed);
+            gdl::scene_render::select_draw_distance(gr, item->frame, wide ? current_aspect_.load() : 4.0f / 3.0f,
+                                                    (wide ? cull_margin_.load(std::memory_order_relaxed) : 1.0f) * rig_need,
+                                                    wide && current_fill_band_.load(), dd);
+        } else if (wide_.load(std::memory_order_relaxed))
+            gdl::scene_render::select_wide(gr, item->frame, current_aspect_.load(), nullptr,
+                                           cull_margin_.load(std::memory_order_relaxed) * rig_need,
+                                           current_fill_band_.load());
+        else if (rig_need > 1.0f)
+            gdl::scene_render::select_wide(gr, item->frame, 4.0f / 3.0f, nullptr, rig_need, false);
+    }
+    // Everything this thread remembers having sent to the renderer is forgotten: the next prepare sends it all again (from
+    // the content caches). variant: the texture variant of the renderer that will adopt it (another one clears the cache).
+    void reset_prepared(uint32_t variant) {
+        if (variant != w_content_variant_) { content_clear(); w_content_variant_ = variant; }
+        w_epoch_.fetch_add(1, std::memory_order_relaxed);   // what the content cache held for the previous screen may now be evicted
+        w_meshes_.clear(); w_textures_.clear(); w_lightmaps_.clear(); w_tex_pending_.clear(); w_lm_pending_.clear(); if (w_tsrc_) { w_tsrc_->reset(); w_prewarm_tsrc_->reset(); }
+        prewarm_ = Prewarm{}; prewarm_.active = prewarm_enabled_ && prepare_; w_started_ = true;
+    }
+    // A renderer rebuilt for changed options (the game paused in the menu: no capture comes): the newest capture this thread
+    // has (its RAM is still ours, see work()) is prepared again from the content caches into an adopt-only item. The presenter
+    // installs the new renderer when it takes the item (finish_readopt), so the new renderer's first frame has everything
+    // adopted. Before (2026-12-17, s_transitions-3) it drew the held frame with nothing adopted, and every texture and mesh
+    // was read, decoded and built one at a time on the presenter thread (seconds of frozen menu with HD textures).
+    void readopt_from_snapshot(const SceneLive::Published* snap, uint64_t id) {
+        auto item = std::make_unique<Item>();
+        item->readopt = id;
+        try {
+            item->texture_revision = gdl::textures::world_revision.load();
+            if (w_texture_revision_ != item->texture_revision) { w_texture_revision_ = item->texture_revision; content_clear(); }
+            reset_prepared(readopt_variant_.load());
+            if (snap && prepare_ && snap->ram.size() >= gdl::scene::kGuestRamSize) {
+                const GuestRam gr(snap->ram.data());
+                item->frame = snap->frame;
+                cull_for_prepare(*item, gr);
+                try { prepare(*item, gr); } catch (const std::exception&) {}
+                content_enforce();
+                item->frame = gdl::scene::SceneFrame{};     // adopt-only: the presenter draws its own last capture
+            }
+        } catch (const std::exception&) {}
+        std::lock_guard lock(queue_mutex_);
+        queue_.push_back(std::move(item));
     }
     std::atomic<bool> worker_failed_{false};
     // optional = pre-warming: a texture that cannot be read now is left for the capture that needs it
@@ -1023,15 +1153,15 @@ private:
         seen.reserve(list.size());
         for (size_t i = 0; i < list.size(); ++i) {
             auto [it, inserted] = seen.emplace(list[i].key, unique_keys.size());
-            if (inserted) unique_keys.push_back(list[i].key);
+            if (inserted) { unique_keys.push_back(list[i].key); tb_withdraw(list[i].key); }
             key_idx[i] = it->second;
         }
         std::vector<std::shared_ptr<gdl::scene_render::PreparedTexture>> built(unique_keys.size());
         std::atomic<int64_t> read_ns{0}, create_ns{0};
         std::atomic<uint64_t> built_count{0};
         {
-            std::lock_guard lock(renderer_mutex_);
-            if (!renderer_) { for (const auto& p : list) w_textures_.erase(p.out.tid); return; }
+            std::shared_ptr<gdl::scene_render::SceneRenderer> renderer = worker_renderer();
+            if (!renderer) { for (const auto& p : list) w_textures_.erase(p.out.tid); return; }
             std::atomic<size_t> next{0};
             auto run = [&] {
                 for (size_t i; (i = next.fetch_add(1)) < unique_keys.size();) {
@@ -1042,14 +1172,16 @@ private:
                         const auto r1 = Clock::now();
                         read_ns.fetch_add(std::chrono::duration_cast<std::chrono::nanoseconds>(r1 - r0).count(), std::memory_order_relaxed);
                         if (!read_ok) continue;
-                        built[i] = renderer_->prepare_texture(img.rgba.data(), img.width, img.height, 0, true, unique_keys[i].character_model);
+                        built[i] = renderer->prepare_texture(img.rgba.data(), img.width, img.height, 0, true, unique_keys[i].character_model);
                         create_ns.fetch_add(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - r1).count(), std::memory_order_relaxed);
                         built_count.fetch_add(1, std::memory_order_relaxed);
                     } catch (const std::exception&) {}
                 }
             };
             const unsigned threads = unique_keys.size() >= 4 ? std::min<unsigned>(lm_threads_, static_cast<unsigned>(unique_keys.size())) : 1u;
-            load_workers_.run(threads, run, init_load_worker);
+            // run() throws std::exception only while it creates helper threads, before any of them has the task (the
+            // task itself catches them): the batch is then done on this thread instead of being lost with its ids marked
+            try { load_workers_.run(threads, run, init_load_worker); } catch (const std::exception&) { run(); }
         }
         w_read_ms_ += double(read_ns.load(std::memory_order_relaxed)) * 1e-6;
         w_create_ms_ += double(create_ns.load(std::memory_order_relaxed)) * 1e-6;
@@ -1063,7 +1195,14 @@ private:
             item.textures.push_back(std::move(list[i].out));
         }
     }
-    bool have_renderer() { std::lock_guard lock(renderer_mutex_); return renderer_ != nullptr; }
+    bool have_renderer() { return worker_renderer() != nullptr; }
+    // The renderer the preparation side makes textures with: the one drawing, or the one waiting to be installed once the
+    // preparation thread has started preparing for it (readopt_renderer_; dropped when installed or abandoned).
+    std::shared_ptr<gdl::scene_render::SceneRenderer> worker_renderer() {
+        std::lock_guard lock(renderer_mutex_);
+        if (readopt_renderer_ && (readopt_renderer_ == renderer_ || readopt_renderer_ != pending_renderer_)) readopt_renderer_.reset();
+        return readopt_renderer_ ? readopt_renderer_ : renderer_;
+    }
     // The GPU texture with these texels: from the content cache, or read from the disk image, decoded and
     // created now. The cache is keyed by where the texels are, not by texture id, so it stays valid when the
     // game rewrites a texture record (docs/scene_render.md 14.1: a texture is resolved from the RAM of the
@@ -1079,9 +1218,9 @@ private:
         if (!read_ok) return nullptr;
         std::shared_ptr<gdl::scene_render::PreparedTexture> tex;
         {
-            std::lock_guard lock(renderer_mutex_);
-            if (!renderer_) return nullptr;
-            tex = renderer_->prepare_texture(img.rgba.data(), img.width, img.height, 0, true, key.character_model);
+            const std::shared_ptr<gdl::scene_render::SceneRenderer> renderer = worker_renderer();
+            if (!renderer) return nullptr;
+            tex = renderer->prepare_texture(img.rgba.data(), img.width, img.height, 0, true, key.character_model);
         }
         w_create_ms_ += std::chrono::duration<double, std::milli>(Clock::now() - r1).count();
         ++w_built_;
@@ -1098,54 +1237,108 @@ private:
     // A light map: the cached or newly built texture, null when its texels cannot be read.
     // pre: where the first call (build = false, a miss) leaves the work it did (file offset, model path, cache key), for the
     // second call that builds; a call with pre->valid set does not compute them again.
-    struct LmKey { bool valid = false; uint32_t off = 0; std::string path, key; };
-    std::shared_ptr<gdl::scene_render::PreparedTexture> lightmap_texture(const GuestRam& ram, const gdl::scene::LightMapDesc& lm, LmKey* pre = nullptr,
+    struct LmCacheKey {
+        char path[50] = {};
+        uint32_t off = 0;
+        uint32_t texture_mode = 0;
+        uint32_t tlod = 0;
+        uint16_t width = 0, height = 0;
+        uint8_t format = 0;
+        uint8_t path_len = 0;
+        bool operator==(const LmCacheKey& o) const {
+            return off == o.off && texture_mode == o.texture_mode && tlod == o.tlod &&
+                   width == o.width && height == o.height && format == o.format &&
+                   path_len == o.path_len && std::memcmp(path, o.path, path_len) == 0;
+        }
+    };
+    struct LmCacheKeyHash {
+        size_t operator()(const LmCacheKey& k) const {
+            uint64_t h = 14695981039346656037ull;
+            for (uint8_t i = 0; i < k.path_len; ++i) { h ^= static_cast<uint8_t>(k.path[i]); h *= 1099511628211ull; }
+            h ^= uint64_t(k.off) * 0x9E3779B97F4A7C15ull;
+            h ^= (uint64_t(k.texture_mode) << 32) | k.tlod;
+            h *= 0x9E3779B97F4A7C15ull;
+            h ^= (uint64_t(k.width) << 24) | (uint64_t(k.height) << 8) | k.format;
+            return static_cast<size_t>(h ^ (h >> 33));
+        }
+    };
+    static void fill_model_dir(const GuestRam& s, uint32_t model, char out[50], uint8_t& len) {
+        const uint32_t a = 0x80244F40u + model * 0x30u;
+        len = 0;
+        if (!s.ok(a, 0x30u)) return;
+        char raw[48];
+        unsigned n = 0;
+        for (; n < 48; ++n) {
+            const char c = static_cast<char>(s.u8(a + n));
+            if (!c) break;
+            raw[n] = c;
+        }
+        unsigned b = 0, e = n;
+        while (b < e && raw[b] == '/') ++b;
+        while (e > b && raw[e - 1] == '/') --e;
+        out[0] = '/';
+        const unsigned copy = e - b;
+        if (copy) std::memcpy(out + 1, raw + b, copy);
+        len = static_cast<uint8_t>(1 + copy);
+    }
+    struct LmKey { bool valid = false; LmCacheKey key; };
+    std::shared_ptr<gdl::scene_render::PreparedTexture> lightmap_texture(gdl::scene_render::SceneRenderer& renderer, const GuestRam& ram,
+                                                                         const gdl::scene::LightMapDesc& lm, LmKey* pre = nullptr,
                                                                          bool build = true) {
         LmKey local;
         LmKey& k = pre ? *pre : local;
         if (!k.valid) {
-            if (!w_tsrc_->lightmap_file_offset(ram, lm, k.off)) return nullptr;
-            k.path = w_tsrc_->model_dir(ram, lm.model);
-            k.key = k.path;
-            char tail[96]; std::snprintf(tail, sizeof tail, "|%u|%u|%u|%u|%u|%u", k.off, unsigned(lm.width), unsigned(lm.height), unsigned(lm.format), lm.texture_mode, lm.tlod);
-            k.key += tail;
+            uint32_t off = 0;
+            if (!w_tsrc_->lightmap_file_offset(ram, lm, off)) return nullptr;
+            k.key = LmCacheKey{};
+            fill_model_dir(ram, lm.model, k.key.path, k.key.path_len);
+            k.key.off = off;
+            k.key.texture_mode = lm.texture_mode;
+            k.key.tlod = lm.tlod;
+            k.key.width = static_cast<uint16_t>(lm.width);
+            k.key.height = static_cast<uint16_t>(lm.height);
+            k.key.format = static_cast<uint8_t>(lm.format);
             k.valid = true;
         }
-        const uint32_t off = k.off;
-        const std::string& model_path = k.path;
         if (lm_cache_) {
             std::lock_guard lock(lm_cache_mutex_);
             const auto it = w_lm_content_.find(k.key);
             if (it != w_lm_content_.end()) { ++lm_hits_; return content_touch(it->second); }
         }
         if (!build) return nullptr;
-        std::string key = std::move(k.key);
+        const std::string model_path(k.key.path, k.key.path_len);
         gdl::scene::Image img;
         const auto lm_t0 = Clock::now();
-        if (!w_tsrc_->read_lightmap(model_path, lm, off, img)) return nullptr;
+        if (!w_tsrc_->read_lightmap(model_path, lm, k.key.off, img)) return nullptr;
         const auto lm_t1 = Clock::now();
-        auto tex = renderer_->prepare_texture(img.rgba.data(), img.width, img.height, lm.texture_mode, false);     // original lightmaps
+        auto tex = renderer.prepare_texture(img.rgba.data(), img.width, img.height, lm.texture_mode, false);     // original lightmaps
         lm_read_ns_ += std::chrono::duration_cast<std::chrono::nanoseconds>(lm_t1 - lm_t0).count();
         lm_prepare_ns_ += std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - lm_t1).count();
         std::lock_guard lock(lm_cache_mutex_);
         ++lm_built_;
         if (!lm_cache_) return tex;
-        content_insert(w_lm_content_, std::move(key), tex);
+        content_insert(w_lm_content_, k.key, tex);
         return tex;
+    }
+    // Membership only. Keep the full model slot in the high word for forget_slots().
+    // The pending list still determines build order.
+    static uint64_t lightmap_id(const gdl::scene::LightMapDesc& lm) {
+        return (uint64_t(lm.model) << 32) | lm.offset_word_address;
     }
     // optional = pre-warming. Captures collect their light maps (w_lm_pending_) and build_lightmaps() makes them.
     void need_lightmap(Item& item, const GuestRam& ram, const gdl::scene::LightMapDesc& lm, bool optional = false) {
-        if (!w_lightmaps_.insert({lm.model, lm.offset_word_address}).second) return;
+        if (!w_lightmaps_.insert(lightmap_id(lm)).second) return;
         if (!optional) { w_lm_pending_.push_back(lm); return; }
         PreparedTex out; out.lightmap = true; out.model = lm.model; out.offset_word = lm.offset_word_address;
         const auto l0 = Clock::now();
         {
-            std::lock_guard lock(renderer_mutex_);
-            if (!renderer_) { w_lightmaps_.erase({lm.model, lm.offset_word_address}); return; }
-            out.tex = lightmap_texture(ram, lm);
+            const std::shared_ptr<gdl::scene_render::SceneRenderer> renderer = worker_renderer();
+            if (!renderer) { w_lightmaps_.erase(lightmap_id(lm)); return; }
+            // a throw must not leave the id marked: the capture that needs this light map would then never build it
+            try { out.tex = lightmap_texture(*renderer, ram, lm); } catch (...) { w_lightmaps_.erase(lightmap_id(lm)); throw; }
         }
         w_lightmap_ms_ += std::chrono::duration<double, std::milli>(Clock::now() - l0).count(); ++w_lightmaps_built_;
-        if (!out.tex) { w_lightmaps_.erase({lm.model, lm.offset_word_address}); return; }
+        if (!out.tex) { w_lightmaps_.erase(lightmap_id(lm)); return; }
         item.textures.push_back(std::move(out));
     }
     void build_lightmaps(Item& item, const GuestRam& ram) {
@@ -1153,26 +1346,26 @@ private:
         const auto l0 = Clock::now();
         std::vector<gdl::scene::LightMapDesc> list; list.swap(w_lm_pending_);
         std::vector<std::shared_ptr<gdl::scene_render::PreparedTexture>> tex(list.size());
-        std::lock_guard lock(renderer_mutex_);
-        if (!renderer_) { for (const auto& lm : list) w_lightmaps_.erase({lm.model, lm.offset_word_address}); return; }
+        const std::shared_ptr<gdl::scene_render::SceneRenderer> renderer = worker_renderer();
+        if (!renderer) { for (const auto& lm : list) w_lightmaps_.erase(lightmap_id(lm)); return; }
         // Cached light maps first, on this thread: a level whose light maps were pre-warmed is nearly all hits, and 16 threads
         // contending for the cache mutex took 7 us per hit against about 2 us uncontended (and 15 threads were started for
         // nothing). Only the misses go to the pool.
         std::vector<size_t> miss; miss.reserve(list.size());
         std::vector<LmKey> keys(list.size());      // the misses keep what the first look computed
         for (size_t i = 0; i < list.size(); ++i) {
-            try { tex[i] = lightmap_texture(ram, list[i], &keys[i], false); } catch (const std::exception&) {}
+            try { tex[i] = lightmap_texture(*renderer, ram, list[i], &keys[i], false); } catch (const std::exception&) {}
             if (!tex[i]) miss.push_back(i);
         }
         std::atomic<size_t> next{0};
         auto run = [&] {
             for (size_t k; (k = next.fetch_add(1)) < miss.size();) {
                 const size_t i = miss[k];
-                try { tex[i] = lightmap_texture(ram, list[i], &keys[i]); } catch (const std::exception&) {}
+                try { tex[i] = lightmap_texture(*renderer, ram, list[i], &keys[i]); } catch (const std::exception&) {}
             }
         };
         const unsigned threads = miss.size() >= 16 && lm_cache_ ? lm_threads_ : 1;
-        load_workers_.run(threads, run, init_load_worker);
+        try { load_workers_.run(threads, run, init_load_worker); } catch (const std::exception&) { run(); }   // as in build_textures()
         for (size_t i = 0; i < list.size(); ++i) {
             PreparedTex out; out.lightmap = true; out.model = list[i].model; out.offset_word = list[i].offset_word_address; out.tex = std::move(tex[i]);
             item.textures.push_back(std::move(out));      // null: not available (the renderer does not try again)
@@ -1201,11 +1394,23 @@ private:
         w_mesh_ms_ += std::chrono::duration<double, std::milli>(Clock::now() - m0).count(); ++w_meshes_built_;
         if (decoded) {
             if (prewarm_check_) refs.hash = mesh_hash(*mesh);
-            std::unordered_set<uint32_t> seen; std::set<int32_t> seen_lm;
+            // Most meshes use only a few textures. Check the output vector directly until it
+            // grows large enough to justify a hash table. Light-map indices are already dense.
+            constexpr size_t hash_threshold = 16;
+            std::unordered_set<uint32_t> seen;
+            std::vector<uint8_t> seen_lm(mesh->lightmaps.size());
             for (const gdl::scene::MeshTri& t : mesh->tris) {
-                if (t.tex != kNoTexture && seen.insert(t.tex).second) refs.tids.push_back(t.tex);
-                if (t.lightmap >= 0 && static_cast<size_t>(t.lightmap) < mesh->lightmaps.size() && seen_lm.insert(t.lightmap).second)
-                    refs.lightmaps.push_back(mesh->lightmaps[static_cast<size_t>(t.lightmap)]);
+                if (t.tex != kNoTexture) {
+                    if (refs.tids.size() < hash_threshold) {
+                        if (std::find(refs.tids.begin(), refs.tids.end(), t.tex) == refs.tids.end()) refs.tids.push_back(t.tex);
+                        if (refs.tids.size() == hash_threshold) seen.insert(refs.tids.begin(), refs.tids.end());
+                    } else if (seen.insert(t.tex).second) refs.tids.push_back(t.tex);
+                }
+                const size_t lm = static_cast<size_t>(t.lightmap);
+                if (lm < seen_lm.size() && !seen_lm[lm]) {
+                    seen_lm[lm] = 1;
+                    refs.lightmaps.push_back(mesh->lightmaps[lm]);
+                }
             }
         } else if (optional) return nullptr;
         else mesh.reset();
@@ -1214,7 +1419,11 @@ private:
     }
     // Pre-warming: after a level change the textures, meshes and light maps of every loaded model are
     // prepared in the gaps between captures (about 1.5 ms at a time), so that a room entered later needs
-    // nothing built. Layout: model base +0x60 objects, +0x64 textures, object records of 0x8C bytes from
+    // nothing built. Textures are only queued here: the builder threads make them (texture_builder(), below), because one
+    // HD texture is a 12-37 ms piece of work that a capture arriving meanwhile had to wait for (2026-12-17, s_mem-3: 'SCENE
+    // PREWARM slow step' 25-37 ms in play), and the texture stage, done one texture at a time before any mesh or light map,
+    // never reached the light maps during a fast level load (s_transitions-1). Meshes and light maps (sub-millisecond each)
+    // stay on this thread. Layout: model base +0x60 objects, +0x64 textures, object records of 0x8C bytes from
     // +0x68, LOD records of 0x20 bytes from +0xC of an object record. Returns false when there is nothing to do.
     // Time one step may take: 1.5 ms in the interactive screens (a capture waits for it), more where the picture is not
     // interactive: a level loading (0x400D), the map (0x400E), the intro (0x400B), character select (0x400A). The step is
@@ -1222,27 +1431,30 @@ private:
     double prewarm_budget_ms(bool pressure) const {
         switch (w_last_state_ & 0xFFFFu) {
             case 0x400Du: return pressure ? 4.0 : 12.0;
-            case 0x400Eu: case 0x400Bu: case 0x400Au: return pressure ? 1.5 : 5.0;
+            case 0x400Bu: return pressure ? 1.5 : 5.0;
+            case 0x400Au: case 0x400Eu: case 0x4012u: return pressure ? 1.0 : 2.0;
             default: return 1.5;
         }
     }
     // The key of a model slot's identity for Prewarm::done: 0 = unknown (never skipped).
     static uint64_t model_key(uint64_t name, uint32_t base) { return base ? (name * 0x9E3779B97F4A7C15ull ^ base) | 1u : 0u; }
-    bool prewarm_step(double budget_ms = 1.5) {
-        if (w_ram_.size() < gdl::scene::kGuestRamSize || !w_tsrc_) return false;
+    bool prewarm_step(const std::vector<uint8_t>& snapshot, double budget_ms) {
+        if (live_.pending() || snapshot.size() < gdl::scene::kGuestRamSize || !w_tsrc_) return false;
         { std::lock_guard lock(queue_mutex_); if (queue_.size() > 48) return false; }
-        const GuestRam ram(w_ram_.data());
+        tb_merge();
+        const GuestRam ram(snapshot.data());
         const uint32_t models = std::min<uint32_t>(w_last_models_, 0x700);
-        auto item = std::make_unique<Item>();
+        if (!w_prewarm_item_) w_prewarm_item_ = std::make_unique<Item>();
+        Item& item = *w_prewarm_item_;
         const auto t0 = Clock::now();
         Prewarm& s = prewarm_;
         try {
-            while (s.active && std::chrono::duration<double, std::milli>(Clock::now() - t0).count() < budget_ms) {
+            while (s.active && !live_.pending() && std::chrono::duration<double, std::milli>(Clock::now() - t0).count() < budget_ms) {
                 // one texture or light map at a time: a mesh can refer to a hundred of them, and a capture
                 // must never wait longer than one piece of work (a capture not taken within a logic frame is lost)
-                if (!s.tids.empty()) { gdl::scene::TextureKey key; if (w_prewarm_tsrc_->resolve(ram, s.tids.back(), key)) content(key); s.tids.pop_back(); continue; }
+                if (!s.tids.empty()) { gdl::scene::TextureKey key; if (w_prewarm_tsrc_->resolve(ram, s.tids.back(), key)) prewarm_texture(key); s.tids.pop_back(); continue; }
                 if (!s.lightmaps.empty()) {
-                    if (w_textures_.size() + w_lightmaps_.size() < prewarm_limit) need_lightmap(*item, ram, s.lightmaps.back(), true);
+                    if (w_textures_.size() + w_lightmaps_.size() < prewarm_limit) need_lightmap(item, ram, s.lightmaps.back(), true);
                     s.lightmaps.pop_back(); continue;
                 }
                 if (s.model >= models) { if (s.stage == 0) { s.stage = 1; s.model = s.index = s.lod = 0; continue; } s.active = false; break; }
@@ -1260,24 +1472,25 @@ private:
                 if (s.stage == 0) {
                     // textures: only into the content cache (no id is bound here; that happens from the RAM of the capture that uses it)
                     gdl::scene::TextureKey key;
-                    if (w_prewarm_tsrc_->resolve(ram, (s.model << 16) | s.index, key)) content(key);
+                    if (w_prewarm_tsrc_->resolve(ram, (s.model << 16) | s.index, key)) prewarm_texture(key);
                     ++s.index; ++prewarmed_; continue;
                 }
                 const uint32_t od = base + 0x68 + s.index * 0x8Cu;
                 const int32_t lods = ram.ok(od, 0x8C) ? ram.i32(od + 8) : 0;
                 if (lods <= 0 || lods > 4 || s.lod >= static_cast<uint32_t>(lods)) { ++s.index; s.lod = 0; continue; }
-                if (const MeshRefs* refs = need_mesh(*item, ram, s.model, od + 0xC + s.lod * 0x20u, true)) {
+                if (const MeshRefs* refs = need_mesh(item, ram, s.model, od + 0xC + s.lod * 0x20u, true)) {
                     for (uint32_t tid : refs->tids) if (!w_textures_.count(tid)) s.tids.push_back(tid);   // normally all cached by stage 0
-                    for (const gdl::scene::LightMapDesc& lm : refs->lightmaps) if (!w_lightmaps_.count({lm.model, lm.offset_word_address})) s.lightmaps.push_back(lm);
+                    for (const gdl::scene::LightMapDesc& lm : refs->lightmaps) if (!w_lightmaps_.count(lightmap_id(lm))) s.lightmaps.push_back(lm);
                 }
                 ++s.lod; ++prewarmed_;
             }
         } catch (const std::exception&) { s.active = false; }
-        if (!item->textures.empty() || !item->meshes.empty()) { std::lock_guard lock(queue_mutex_); queue_.push_back(std::move(item)); }
+        if (!item.textures.empty() || !item.meshes.empty()) { std::lock_guard lock(queue_mutex_); queue_.push_back(std::move(w_prewarm_item_)); }
         return true;
     }
     void prepare(Item& item, const GuestRam& ram) {
         if (!w_tsrc_) return;
+        tb_merge();       // textures the builder threads finished: hits below
         for (const gdl::scene::SceneObject& o : item.frame.objects) {
             if (!o.lodrec || !(o.vis & 0x10)) continue;
             const MeshRefs* refs = need_mesh(item, ram, o.obj_id >> 16, o.lodrec);
@@ -1319,15 +1532,21 @@ private:
     void take(std::unique_ptr<Item> item) {
         if (item->ram < 0) { if (renderer_) adopt(*item); return; }     // pre-warmed pieces, no capture
         if (item->dropped_before) captures_dropped_ += item->dropped_before;
-        // Field clock: fields = offset + host seconds * rate, the offset following the captures slowly.
-        const double sample = double(item->vbl_count) - double(item->capture_time_ns) * 1e-9 * field_hz;
-        if (!have_clock_ || std::fabs(sample - clock_offset_) > 30.0) { clock_offset_ = sample; have_clock_ = true; }
-        else clock_offset_ += 0.05 * (sample - clock_offset_);
+        // Field clock: guest fields against host seconds, rate and offset fitted to the captures (FieldClock, scene_source.h).
+        // GDL_SCENE_RATE_CLOCK=0: the earlier clock (fixed real-time rate, offset averaged; A/B only).
+        if (item->vbl_count != last_clock_vbl_ || !clock_.valid()) {
+            if (clock_.valid() && item->vbl_count > last_clock_vbl_) capture_interval_ = std::clamp(double(item->vbl_count - last_clock_vbl_), 1.0, 6.0);
+            clock_.add(double(item->capture_time_ns) * 1e-9, double(item->vbl_count));
+            last_clock_vbl_ = item->vbl_count;
+            const double sample = double(item->vbl_count) - double(item->capture_time_ns) * 1e-9 * field_hz;
+            if (!have_ema_clock_ || std::fabs(sample - ema_offset_) > 30.0) { ema_offset_ = sample; have_ema_clock_ = true; }
+            else ema_offset_ += 0.05 * (sample - ema_offset_);
+        }
         const uint8_t* ram = ram_pool_[static_cast<size_t>(item->ram)].size() >= gdl::scene::kGuestRamSize ? ram_pool_[static_cast<size_t>(item->ram)].data() : nullptr;
         if (renderer_ && ram) {
             if (item->flush) { renderer_->flush_caches(); textures_->reset(); driver_->reset(); ++flushes_; row_.flush = 1; flushed_since_shown_ = true; }
             if (!item->flush && !item->forget_models.empty()) { for (uint32_t m : item->forget_models) renderer_->forget_model(m); textures_->reset(); }
-            if(item->texture_revision==gdl::textures::revision.load())adopt(*item);
+            if(item->texture_revision==gdl::textures::world_revision.load())adopt(*item);
             renderer_->refresh_texture_state(GuestRam(ram));
             {   // Code characters' select art: kept by capture; installed per displayed frame (aliases_for_display).
                 AliasSlot& slot = submitted_aliases_[item->sequence % kAliasSlots];
@@ -1335,6 +1554,7 @@ private:
             }
             const GuestRam gr(ram);
             driver_->submit(item->frame, item->sequence, item->vbl_count, item->gaps_before, &gr, item->prev_present_vbl);
+            pending_submit_ = false;      // the newest capture is in the (new) driver: no re-submit of the one before
         }
         a_published_at_capture_ = item->a_published;
         system_swaps_at_capture_ = item->system_swaps;
@@ -1352,7 +1572,7 @@ private:
         // Lateness of this capture's availability against the display clock: preparation time plus the capture's
         // own arrival jitter (the clock is a smoothed fit of capture times).
         const double ready_s = double(item->capture_time_ns) * 1e-9 + item->ready_lag_ms * 1e-3;
-        const double late_ms = (ready_s - (double(item->vbl_count) - clock_offset_) / field_hz) * 1e3;
+        const double late_ms = (ready_s - (rate_clock_ ? clock_.time_of(double(item->vbl_count)) : (double(item->vbl_count) - ema_offset_) / field_hz)) * 1e3;
         if (late_ms > 0 && late_ms < 40.0)
             budget_target_ms_ = std::max(late_ms + 0.5, budget_target_ms_ * 0.995);
         else budget_target_ms_ *= 0.995;
@@ -1373,9 +1593,16 @@ private:
     }
     uint64_t texture_revision_=0;
     bool frame(const gdl::gpu::FrameTime& time, ID3D12GraphicsCommandList* cmd, GpuImage& image) {
-        const auto tr=gdl::textures::revision.load();if(texture_revision_!=tr){texture_revision_=tr;want_recreate();}
+        const auto tr=gdl::textures::world_revision.load();if(texture_revision_!=tr){texture_revision_=tr;want_recreate();}
         if (!configured_) configure();
         if (rt_pending_.exchange(false)) want_recreate();   // new renderer with the new options (built in the background)
+        // GDL_SCENE_TEST_REBUILD_EVERY=S (diagnostic, headless replays): an option-change rebuild every S host seconds once a
+        // renderer is drawing, to measure what a rebuild costs the presenter (install frame, presenter-thread builds).
+        if (test_rebuild_every_s_ > 0 && renderer_ && !build_ && last_item_) {
+            const double now_s = std::chrono::duration<double>(Clock::now() - created_).count();
+            if (test_rebuild_next_s_ <= 0) test_rebuild_next_s_ = now_s + test_rebuild_every_s_;
+            else if (now_s >= test_rebuild_next_s_) { test_rebuild_next_s_ = now_s + test_rebuild_every_s_; want_recreate(); }
+        }
         if (scene_pending_.exchange(false)) {
             std::string r[6];
             { std::lock_guard lock(scene_mutex_); for (int k = 0; k < 6; ++k) r[k] = scene_request_[k]; }
@@ -1407,7 +1634,10 @@ private:
             { std::lock_guard lock(hud_mutex_); for (int k = 0; k < 3; ++k) r[k] = hud_request_[k]; }
             const HudStyle before = hud_style_;
             set_hud(r[0], r[1], r[2]);
-            if (hud_style_ != before) width_ = 0;      // new targets (layer size) at the next create()
+            if (hud_style_ != before) {
+                width_ = 0;      // new targets (layer size) at the next create()
+                if (!renderer_ && build_) want_recreate();
+            }
         }
         const double seconds = std::chrono::duration<double>(Clock::now() - created_).count();
         const bool in_window = seconds >= stats_from_ && seconds < stats_to_;
@@ -1454,7 +1684,28 @@ private:
             req.width = native.width;
             req.height = native.height;
         }
-        if (!renderer_ || req.width != width_ || req.height != height_ || req.jitter != jitter_ || w != region_w_ || h != region_h_ ||
+        // The very first shader build can take minutes on a cold cache.
+        // Keep presenting the boot overlay while the worker runs. A resize or
+        // a superseded build must not signal readiness between attempts.
+        // Keep the preparation workers stopped until the renderer is installed.
+        if (!renderer_ && async_rebuild_) {
+            if (build_) {
+                if (!build_->done.load(std::memory_order_acquire)) return false;
+                // A resize during compilation must never join a running worker
+                // or install targets for an obsolete resolution.
+                if (build_->plan.w != req.width || build_->plan.h != req.height ||
+                    w != region_w_ || h != region_h_ || req.jitter != jitter_ ||
+                    (req.jitter && req.jitter_phases != jitter_phases_))
+                    abandon_build();
+                else
+                    poll_build(aspect);
+            }
+            region_w_ = w; region_h_ = h; jitter_ = req.jitter; jitter_phases_ = req.jitter ? req.jitter_phases : 0;
+            if (!renderer_) {
+                start_build(req.width, req.height, aspect);
+                return false;
+            }
+        } else if (!renderer_ || req.width != width_ || req.height != height_ || req.jitter != jitter_ || w != region_w_ || h != region_h_ ||
             (req.jitter && req.jitter_phases != jitter_phases_)) {
             // A new picture size (window, render resolution, upscaler): the upscaler and presenter expect the new size from this
             // frame on, so the renderer is made here and now. A background build for the old size is dropped.
@@ -1475,14 +1726,25 @@ private:
         }
         if (!worker_.joinable()) worker_ = std::thread([this] { work(); });
         if (!retirer_.joinable()) retirer_ = std::thread([this] { retire(); });        // Captures the preparation thread has finished, in order.
+        // Drain all live captures (and any prewarm items preceding them) immediately, but cap trailing
+        // pure-prewarm items per frame so prewarm bursts never cause a single-frame upload spike.
+        constexpr unsigned kMaxPrewarmPerFrame = 3;
+        unsigned prewarm_adopted = 0;
         for (;;) {
             std::unique_ptr<Item> item;
             {
                 std::lock_guard lock(queue_mutex_);
                 row_.queue = static_cast<uint32_t>(queue_.size());
                 if (queue_.empty()) break;
+                if (queue_.front()->ram < 0 && prewarm_adopted >= kMaxPrewarmPerFrame) {
+                    const bool live_behind = std::any_of(queue_.begin(), queue_.end(),
+                                                         [](const std::unique_ptr<Item>& q) { return q->ram >= 0; });
+                    if (!live_behind) break;
+                }
                 item = std::move(queue_.front()); queue_.pop_front();
             }
+            if (item->ram < 0) ++prewarm_adopted;
+            if (item->readopt && build_ && build_->readopt_id == item->readopt) finish_readopt(true);
             take(std::move(item));
         }
         if (!last_item_ || !ram_) { row_.result = 1; count_fallback(in_window); return false; }
@@ -1550,8 +1812,12 @@ private:
                 }
             }
         }
-        const double budget_fields = (budget_override_ms_ >= 0 ? budget_override_ms_ : budget_ms_) * 1e-3 * field_hz;
-        const double display_fields = clock_offset_ + time.display_time * field_hz - budget_fields;
+        // Extra latency: the servo (LatencyServo, scene_source.h) by default; GDL_SCENE_LATENCY_BUDGET_MS set selects the
+        // earlier budget instead (a fixed value in ms, or negative: the measured lateness of the captures' preparation).
+        const double budget_fields = budget_env_set_ ? (budget_override_ms_ >= 0 ? budget_override_ms_ : budget_ms_) * 1e-3 * clock_.rate()
+                                                     : servo_.extra;
+        const double display_fields = (rate_clock_ ? clock_.fields_at(time.display_time) : ema_offset_ + time.display_time * field_hz) - budget_fields;
+        const uint64_t starved_before = driver_->stats().starved;
         gdl::scene_render::DisplayedFrame shown;
         {   // [title camera] setting and host state for this displayed frame
             int setting = g_title_camera_setting.load(std::memory_order_relaxed);
@@ -1590,6 +1856,18 @@ private:
             }
             if (reusable) reused_frame_ = shown;
             publish_camera_cull();   // [player camera]
+            if (interpolate_ && !budget_env_set_ && servo_on_) {
+                // the latency the driver keeps: GDL_SCENE_LATENCY, else one capture interval (the larger of the last two)
+                const double latency = latency_fields_ > 0 ? double(latency_fields_) : capture_interval_;
+                // held past the newest capture by less than two capture intervals: a capture was late. More is a pause, a
+                // menu or a stall (no capture is coming), which extra latency would not help.
+                const double overshoot = shown.latency_fields - latency;
+                if (driver_->stats().starved != starved_before) {
+                    if (overshoot < 2.0 * capture_interval_) servo_.starved(overshoot, capture_interval_, time.display_time);
+                }
+                else if (shown.kind == gdl::scene_render::DisplayedFrame::kInterpolated && shown.sequence_b == last_item_->sequence)
+                    servo_.headroom((1.0 - double(shown.t)) * capture_interval_, capture_interval_, time.display_time);
+            }
         }
         if (log_blits_) {
             const auto& rs = renderer_->stats();
@@ -1774,7 +2052,7 @@ private:
         }
     }
     void update_include_culled() {
-        live_.set_include_culled(wide_ || rt_world_radius_.load() > 0.0f || draw_distance_.load() > 0 || split_culled_ ||
+        live_.set_include_culled(wide_ || retain_hidden_world_.load() || rt_world_radius_.load() > 0.0f || draw_distance_.load() > 0 || split_culled_ ||
                                  gdl::scene_render::camrig::g_cull_need.load(std::memory_order_relaxed) > 1.0f);
     }
     float camera_need_ = 1.0f;
@@ -1897,7 +2175,7 @@ private:
             // half of what the pane shows of its render, as a tangent
             const float half = shown.view.xscale > 0.0f && width_ ? 0.5f * renderer_->game_width() * (float(pane.w) / float(width_)) / (shown.view.xscale * pane.zoom) : 0.0f;
             const gdl::scene_render::RigPose& rp = previous ? rig.previous(pane.player)
-                : rig.pose(pane.player, shown.split_cam[pane.player], gdl::scene_render::camera_focus_depth(shown), half, true, driver_->smoothing_allowed());
+                : rig.pose(pane.player, shown.split_cam[pane.player], shown.split_depth[pane.player], half, true, driver_->smoothing_allowed());
             if (!rp.identity) { rel = gdl::scene::mat_concat(rel, rp.cn); zoom *= rp.zoom; shift = rp.shift * 0.5f * renderer_->game_width() * float(pane.w) / float(std::max<uint32_t>(width_, 1)); }
         }
         gdl::scene_render::TitleCamera::transform(out, rel, zoom);
@@ -1973,6 +2251,9 @@ private:
     struct PendingBuild {
         RendererPlan plan;
         std::unique_ptr<gdl::scene_render::SceneRenderer> renderer;
+        std::shared_ptr<gdl::scene_render::SceneRenderer> pending;      // built, waiting for its re-preparation (readopt_id)
+        uint64_t readopt_id = 0;
+        std::chrono::steady_clock::time_point readopt_since;
         std::exception_ptr error;
         std::atomic<bool> done{false};
         uint64_t generation = 0;
@@ -1980,6 +2261,17 @@ private:
         std::thread thread;
     };
     std::unique_ptr<PendingBuild> build_;
+    // Install after re-preparation (readopt_from_snapshot / finish_readopt). GDL_SCENE_READOPT=0: install at once, as before.
+    const bool readopt_enabled_ = env_number("GDL_SCENE_READOPT", 1) != 0;
+    const double readopt_timeout_ms_ = env_number("GDL_SCENE_READOPT_TIMEOUT_MS", 1500);
+    uint64_t readopt_seq_ = 0;
+    std::atomic<uint64_t> readopt_request_{0};             // presenter -> preparation thread: the newest request
+    std::atomic<uint32_t> readopt_variant_{0};             // the texture variant of the renderer it is for
+    uint64_t w_readopt_done_ = 0;                          // preparation thread
+    std::shared_ptr<gdl::scene_render::SceneRenderer> pending_renderer_, readopt_renderer_;   // under renderer_mutex_
+    uint64_t readopts_ = 0, readopt_timeouts_ = 0;
+    const double test_rebuild_every_s_ = env_number("GDL_SCENE_TEST_REBUILD_EVERY", 0);
+    double test_rebuild_next_s_ = 0;
     bool recreate_wanted_ = false;
     uint64_t recreate_generation_ = 0;
     const bool async_rebuild_ = env_number("GDL_SCENE_ASYNC_REBUILD", 1) != 0;   // 0: the old in-frame rebuild (diagnostic)
@@ -1991,7 +2283,7 @@ private:
         return binding;
     }
     // An unused renderer goes to the retire thread (its destructor waits for its own GPU work), not the presenter.
-    void discard_renderer(std::unique_ptr<gdl::scene_render::SceneRenderer> r) {
+    void discard_renderer(std::shared_ptr<gdl::scene_render::SceneRenderer> r) {
         if (!r) return;
         if (retirer_.joinable()) {
             { std::lock_guard sink_lock(queue_mutex_); garbage_.push_back(std::shared_ptr<void>(std::move(r))); }
@@ -2022,11 +2314,33 @@ private:
         if (!build_) return;
         if (build_->thread.joinable()) build_->thread.join();
         discard_renderer(std::move(build_->renderer));
+        if (build_->pending) {     // its re-preparation may be in the queue: what it holds is re-sent to the next renderer
+            { std::lock_guard lock(renderer_mutex_); pending_renderer_.reset(); }
+            discard_renderer(std::move(build_->pending));
+            forget_.store(true);
+        }
         build_.reset();
         g_rebuilding.store(false);
     }
+    // Presenter thread: installs the renderer whose re-preparation arrived (prepared) or took too long (not prepared: it
+    // starts empty, as every renderer did before).
+    void finish_readopt(bool prepared) {
+        std::unique_ptr<PendingBuild> b = std::move(build_);
+        g_rebuilding.store(false);
+        ++readopts_; if (!prepared) ++readopt_timeouts_;
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - b->readopt_since).count();
+        if (scene_getenv("GDL_PRESENT_LOG") || ms > 250.0)
+            std::fprintf(stderr, "SCENE SOURCE: new renderer installed after %s in %.0f ms\n", prepared ? "re-preparing the scene for it" : "waiting for its re-preparation (timed out)", ms);
+        install_renderer(b->plan, std::move(b->pending), true, prepared);
+    }
     void poll_build(float aspect) {
         if (!build_ || !build_->done.load(std::memory_order_acquire)) return;
+        if (build_->readopt_id) {      // built; waiting for the preparation thread (finish_readopt from the queue in frame())
+            if (std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - build_->readopt_since).count() > readopt_timeout_ms_ ||
+                worker_failed_.load(std::memory_order_acquire))
+                finish_readopt(false);
+            return;
+        }
         build_->thread.join();
         std::unique_ptr<PendingBuild> b = std::move(build_);
         g_rebuilding.store(false);
@@ -2048,6 +2362,20 @@ private:
         }
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - b->started).count();
         if (scene_getenv("GDL_PRESENT_LOG") || ms > 250.0) std::fprintf(stderr, "SCENE SOURCE: new renderer built in the background in %.0f ms\n", ms);
+        // A picture is up and the preparation thread runs: it prepares the scene again for the new renderer first, while
+        // this one keeps drawing (s_transitions-3); the swap happens when that item is taken.
+        if (readopt_enabled_ && renderer_ && last_item_ && prepare_ && worker_.joinable() && !worker_failed_.load(std::memory_order_acquire)) {
+            b->pending = std::shared_ptr<gdl::scene_render::SceneRenderer>(std::move(b->renderer));
+            b->readopt_id = ++readopt_seq_;
+            b->readopt_since = std::chrono::steady_clock::now();
+            readopt_variant_.store(b->pending->texture_variant());
+            { std::lock_guard lock(renderer_mutex_); pending_renderer_ = b->pending; }
+            readopt_request_.store(b->readopt_id, std::memory_order_release);
+            capture_published();      // wakes the preparation thread
+            build_ = std::move(b);
+            g_rebuilding.store(true);
+            return;
+        }
         install_renderer(b->plan, std::move(b->renderer), true);
     }
     void create(uint32_t w, uint32_t h, float aspect) {
@@ -2092,8 +2420,9 @@ private:
         }
         update_rt_world();                    // the environment may have changed with the options that recreate the renderer
         gdl::scene_render::RenderOptions& ro = plan.ro;
+        if (!renderer_) ro.shaders_remaining = &picture::shaders_remaining;
         ro.rt_world = rt_world_mode_; ro.rt_world_radius = rt_world_view_radius_;
-        ro.bounce_quality = static_cast<int>(std::clamp(env_number("GDL_SCENE_BOUNCE_QUALITY", 3), 0.0, 3.0));
+        ro.bounce_quality = static_cast<int>(std::clamp(env_number("GDL_SCENE_BOUNCE_QUALITY", 3), 0.0, 4.0));   // 4 = conservative
         ro.bounce_depth = static_cast<int>(std::clamp(env_number("GDL_SCENE_BOUNCE_DEPTH", 2), 1.0, 4.0));
         ro.translucent_shadows = static_cast<int>(std::clamp(env_number("GDL_SCENE_TRANSLUCENT_SHADOWS", 0), 0.0, 2.0));
         ro.width = w; ro.height = h; ro.aspect = aspect; ro.msaa = jitter_ ? 1 : msaa_;   // MSAA and a temporal upscaler do not go together
@@ -2149,7 +2478,10 @@ private:
         return plan;
     }
     // Swaps a built renderer in (presenter thread, between frames): the old one and its targets go, the new targets are made.
-    void install_renderer(const RendererPlan& plan, std::unique_ptr<gdl::scene_render::SceneRenderer> next, bool keep_current_on_failure = false) {
+    // readopted: the preparation thread has already prepared the scene for this renderer (finish_readopt); otherwise it is told
+    // to forget what it sent and prepare everything again with the next capture.
+    void install_renderer(const RendererPlan& plan, std::shared_ptr<gdl::scene_render::SceneRenderer> next, bool keep_current_on_failure = false,
+                          bool readopted = false) {
         gdl::gpu::GpuContext& context = gdl::gpu::shared_context();
         const uint32_t w = plan.w, h = plan.h; const float aspect = plan.aspect;
         const gdl::scene_render::RenderOptions& ro = plan.ro;
@@ -2202,19 +2534,29 @@ private:
         } catch (const std::exception& e) {
             if (!renderer_ || !keep_current_on_failure) throw;     // a background swap keeps the picture; a resize / first creation has no renderer to fall back on
             std::fprintf(stderr, "SCENE SOURCE: the render targets of the new renderer could not be created (%s); keeping the current one\n", e.what());
+            { std::lock_guard lock(renderer_mutex_); pending_renderer_.reset(); }
             discard_renderer(std::move(next));
+            if (readopted) forget_.store(true);       // what was prepared for the new renderer goes to this one again
             return;
         }
         if (renderer_) renderer_->wait_for_gpu();
         gdl::gpu::wait_for_queue_idle(context);
-        std::lock_guard lock(renderer_mutex_);      // the preparation thread creates textures through the renderer
-        driver_.reset(); renderer_.reset(); release_targets();
-        layer_width_ = plan.layer_width; layer_height_ = plan.layer_height; layer_aspect_ = plan.layer_aspect;
-        renderer_ = std::move(next);
+        std::shared_ptr<gdl::scene_render::SceneRenderer> installed(std::move(next));
+        installed->set_retire_sink([this](std::shared_ptr<void> p) { { std::lock_guard sink_lock(queue_mutex_); garbage_.push_back(std::move(p)); } retire_cv_.notify_one(); });
+        std::shared_ptr<gdl::scene_render::SceneRenderer> old_renderer;
+        {
+            std::lock_guard lock(renderer_mutex_);      // brief swap only; workers hold their own shared_ptr snapshot
+            driver_.reset();
+            old_renderer = std::move(renderer_);
+            release_targets();
+            layer_width_ = plan.layer_width; layer_height_ = plan.layer_height; layer_aspect_ = plan.layer_aspect;
+            renderer_ = std::move(installed);
+            pending_renderer_.reset();
+        }
+        discard_renderer(std::move(old_renderer));
         if (msaa_ > 1 || renderer_->sample_count() > 1)
             std::fprintf(stderr, "SCENE SOURCE: MSAA %ux active (%ux requested)\n", renderer_->sample_count(), msaa_);
         dac_version_ = 0;                     // the new renderer has no DAC table yet
-        renderer_->set_retire_sink([this](std::shared_ptr<void> p) { { std::lock_guard sink_lock(queue_mutex_); garbage_.push_back(std::move(p)); } retire_cv_.notify_one(); });
         gdl::scene_render::DriverOptions dopt;
         dopt.interpolate = interpolate_;
         dopt.use_present_time = true;
@@ -2240,22 +2582,30 @@ private:
         // Include the bottom rows beside the centered HUD in the wide cull.
         current_fill_band_.store(ro.fill_hud_band);
         content_variant_.store(renderer_->texture_variant());
-        forget_.store(true);                  // the new renderer has empty caches: prepare everything again
+        if (!readopted) forget_.store(true);  // the new renderer has empty caches: prepare everything again
         pending_submit_ = last_item_ != nullptr;
         ++creations_;
         g_creations.fetch_add(1, std::memory_order_relaxed);
+        picture::scene_startup.store(picture::SceneStartup::Installed);
     }
     void report() const {
         const double span = last_ > first_ ? last_ - first_ : 0;
         std::fprintf(stderr, "SCENE PREWARM: longest step %.1f ms, steps over 20 ms %llu, below-normal priority %d; retired GPU objects %llu, longest release %.1f ms\n",
                      prewarm_step_max_ms_, (unsigned long long)prewarm_slow_steps_, int(prewarm_low_), (unsigned long long)retire_objects_.load(), retire_max_ms_.load());
+        std::fprintf(stderr, "SCENE RENDERER SWAPS: %llu creations, %llu installed after re-preparation (%llu timed out); %s\n",
+                     (unsigned long long)creations_, (unsigned long long)readopts_, (unsigned long long)readopt_timeouts_,
+                     readopt_enabled_ ? "re-preparation on" : "GDL_SCENE_READOPT=0");
+        std::fprintf(stderr, "SCENE PREWARM BUILDERS: %zu threads, textures built %llu (%.0f ms of thread time), taken back by captures %llu, dropped after a content clear %llu\n",
+                     tb_threads_.size(), (unsigned long long)tb_built_.load(), double(tb_build_ns_.load()) * 1e-6, (unsigned long long)tb_withdrawn_.load(), (unsigned long long)tb_dropped_.load());
         std::fprintf(stderr, "SCENE RAM SNAPSHOTS: %llu snapshots, %llu pages copied (%.1f%% of full copies), verify mismatching bytes %llu\n",
                      (unsigned long long)live_.snapshots(), (unsigned long long)live_.pages_copied(),
                      live_.snapshots() ? 100.0 * double(live_.pages_copied()) / (double(live_.snapshots()) * 2048.0) : 0.0, (unsigned long long)live_.snapshot_mismatches());
         std::fprintf(stderr, "SCENE RAM PREPARATION COPIES: %llu copies, %llu pages copied (%.1f%% of full copies), verify mismatching bytes %llu; preparation thread CPU %.0f ms (with GDL_SCENE_TRACE)\n",
                      (unsigned long long)pool_copies_.load(), (unsigned long long)pool_pages_copied_.load(),
                      pool_copies_.load() ? 100.0 * double(pool_pages_copied_.load()) / (double(pool_copies_.load()) * 2048.0) : 0.0, (unsigned long long)pool_mismatches_.load(), prep_cpu_ms_.load());
-        std::fprintf(stderr, "SCENE LATENCY BUDGET: applied %.2f ms (target %.2f ms, override %.1f ms)\n", budget_ms_, budget_target_ms_, budget_override_ms_);
+        std::fprintf(stderr, "SCENE LATENCY BUDGET: applied %.2f ms (target %.2f ms, override %.1f ms, %s); servo %d extra %.2f fields; clock rate %.3f fields/s (%.1f%% of real time), %llu runs\n",
+                     budget_ms_, budget_target_ms_, budget_override_ms_, budget_env_set_ ? "set" : "unset (servo)", int(servo_on_), servo_.extra,
+                     clock_.rate(), 100.0 * clock_.rate() / field_hz, (unsigned long long)clock_.runs());
         if (renderer_) {
             std::fprintf(stderr, "SCENE RT: direct level %d, GI level %d, available %d, status \"%s\"; latest instances %u, BLAS %u, offscreen casters %u, trace %.3f ms\n",
                          renderer_->rt_level(), renderer_->rt_gi_level(), int(renderer_->rt_available()),
@@ -2306,6 +2656,7 @@ private:
     std::condition_variable retire_cv_;
     std::atomic<double> retire_max_ms_{0.0}; std::atomic<uint64_t> retire_objects_{0};     // retirer thread writes, report() reads
     void retire() {
+        gdl::perf::name_thread("scene_release");
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
         while (!stop_.load()) {
             std::vector<std::shared_ptr<void>> drop;
@@ -2341,7 +2692,7 @@ private:
     std::vector<gdl::scene::SceneFrame> spare_frames_;      // under queue_mutex_: frames to reuse for the next captures
     std::unordered_map<uint32_t, MeshRefs> w_meshes_;
     std::unordered_set<uint32_t> w_textures_;
-    std::set<std::pair<uint32_t, uint32_t>> w_lightmaps_;
+    std::unordered_set<uint64_t> w_lightmaps_;
     // w_tsrc_ resolves for captures (its alias index is built when a capture first needs it, as the renderer
     // did); the pre-warming has its own, built from the snapshot it reads
     std::unique_ptr<gdl::scene::TextureSource> w_tsrc_, w_prewarm_tsrc_;
@@ -2363,7 +2714,6 @@ private:
         return double((uint64_t(k.dwHighDateTime) << 32 | k.dwLowDateTime) + (uint64_t(u.dwHighDateTime) << 32 | u.dwLowDateTime)) * 1e-4;
     }
     double w_idle_step_ms_ = 0, w_idle_steps_ms_ = 0; uint64_t w_idle_steps_ = 0; bool w_idle_step_low_ = false;     // preparation thread: pre-warm work between two captures
-    std::vector<uint8_t> w_ram_;
     struct KeyHash {
         size_t operator()(const gdl::scene::TextureKey& k) const {
             size_t h = std::hash<std::string>()(k.path) ^ (size_t(k.file_offset) * 0x9E3779B97F4A7C15ull) ^ (size_t(k.width) << 20) ^ (size_t(k.height) << 8) ^ k.format;
@@ -2405,6 +2755,9 @@ private:
         content_bytes_.fetch_add(it->second.bytes, std::memory_order_relaxed);
     }
     void content_clear() {
+        ++w_content_generation_;          // builder results made for the cleared contents are dropped (tb_merge)
+        for (auto& [key, job] : w_tb_inflight_) { int queued = 0; job->state.compare_exchange_strong(queued, 2); }
+        w_tb_inflight_.clear();
         uint64_t bytes = 0;
         for (const auto& e : w_content_) bytes += e.second.bytes;
         content_bytes_.fetch_sub(bytes, std::memory_order_relaxed);
@@ -2419,12 +2772,15 @@ private:
         const char* how = "adapter not available: default";
         if (content_budget_env_mb_ > 0) { budget = static_cast<uint64_t>(content_budget_env_mb_ * double(MB)); how = "GDL_SCENE_TEX_CACHE_MB"; }
         else {
-            gdl::gpu::GpuContext& context = gdl::gpu::shared_context();
-            IDXGIAdapter3* adapter = nullptr;
-            if (context.adapter && SUCCEEDED(context.adapter->QueryInterface(__uuidof(IDXGIAdapter3), reinterpret_cast<void**>(&adapter)))) {
+            if (!content_adapter_queried_) {
+                content_adapter_queried_ = true;
+                gdl::gpu::GpuContext& context = gdl::gpu::shared_context();
+                if (context.adapter)
+                    context.adapter->QueryInterface(__uuidof(IDXGIAdapter3), reinterpret_cast<void**>(&content_adapter_));
+            }
+            if (content_adapter_) {
                 DXGI_QUERY_VIDEO_MEMORY_INFO info{};
-                if (SUCCEEDED(adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &info)) && info.Budget) { adapter_budget = info.Budget; usage = info.CurrentUsage; }
-                adapter->Release();
+                if (SUCCEEDED(content_adapter_->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &info)) && info.Budget) { adapter_budget = info.Budget; usage = info.CurrentUsage; }
             }
             if (adapter_budget) {
                 const uint64_t floor = std::min<uint64_t>(512 * MB, adapter_budget / 4);
@@ -2457,13 +2813,12 @@ private:
             count = w_content_.size() + w_lm_content_.size();
             if (bytes <= content_budget_ && count < content_limit) return;
             const uint64_t target = content_budget_ / 8 * 7; const size_t target_count = content_limit / 8 * 7;
-            struct Cand { uint64_t used; const gdl::scene::TextureKey* texture; const std::string* lightmap; };
-            std::vector<Cand> cands;
-            for (const auto& e : w_content_) if (e.second.epoch != epoch) cands.push_back({e.second.used, &e.first, nullptr});
-            for (const auto& e : w_lm_content_) if (e.second.epoch != epoch) cands.push_back({e.second.used, nullptr, &e.first});
-            std::sort(cands.begin(), cands.end(), [](const Cand& a, const Cand& b) { return a.used < b.used; });
+            w_evict_cands_.clear();
+            for (const auto& e : w_content_) if (e.second.epoch != epoch) w_evict_cands_.push_back({e.second.used, &e.first, nullptr});
+            for (const auto& e : w_lm_content_) if (e.second.epoch != epoch) w_evict_cands_.push_back({e.second.used, nullptr, &e.first});
+            std::sort(w_evict_cands_.begin(), w_evict_cands_.end(), [](const EvictCand& a, const EvictCand& b) { return a.used < b.used; });
             const bool by_count = count >= content_limit;
-            for (const Cand& c : cands) {
+            for (const EvictCand& c : w_evict_cands_) {
                 if (left <= target && (!by_count || count <= target_count)) break;
                 Cached* e = nullptr;
                 if (c.texture) { const auto it = w_content_.find(*c.texture); e = &it->second; freed += e->bytes; left -= e->bytes; dropped.push_back(std::move(e->tex)); w_content_.erase(it); }
@@ -2484,10 +2839,121 @@ private:
         { std::lock_guard sink_lock(queue_mutex_); garbage_.push_back(std::shared_ptr<void>(std::move(bag))); }
         retire_cv_.notify_one();
     }
+    struct EvictCand { uint64_t used; const gdl::scene::TextureKey* texture; const LmCacheKey* lightmap; };
+    std::vector<EvictCand> w_evict_cands_;
+    IDXGIAdapter3* content_adapter_ = nullptr;
+    bool content_adapter_queried_ = false;
+    std::unique_ptr<Item> w_prewarm_item_;
+    // ---- pre-warm texture builder threads (2026-12-17). The preparation thread queues the textures pre-warming wants
+    // (prewarm_texture) and merges what was built into the content cache between its own pieces of work (tb_merge), so it
+    // stays the only writer of w_content_. Below-normal priority; one builder in interactive screens (the CPU the serial
+    // pre-warming used before, now off the capture path), all of them while a level loads or the map shows
+    // (prewarm_full_builders); none while the simulation is late (g_pacing_pressure) outside those screens. A capture that
+    // needs a texture still queued takes it back and builds it in its own batch (tb_withdraw); one a builder is making
+    // already is built by both (rare; the first result stays). Results for contents cleared meanwhile are dropped.
+    struct TexJob {
+        gdl::scene::TextureKey key;
+        uint64_t generation = 0;
+        std::atomic<int> state{0};          // 0 queued, 1 taken by a builder, 2 withdrawn
+        std::shared_ptr<gdl::scene_render::PreparedTexture> tex;
+        double read_ms = 0, create_ms = 0;
+    };
+    static bool prewarm_full_builders(uint32_t state) { state &= 0xFFFFu; return state == 0x400Du || state == 0x400Eu; }
+    static constexpr unsigned kPlayBuilders = 1;
+    const unsigned tb_count_ = std::clamp(std::thread::hardware_concurrency() / 4, 2u, 6u);
+    std::mutex tb_mutex_;
+    std::condition_variable tb_cv_;
+    std::deque<std::shared_ptr<TexJob>> tb_queue_;        // under tb_mutex_
+    std::vector<std::shared_ptr<TexJob>> tb_done_;        // under tb_mutex_
+    unsigned tb_active_ = 0;                               // under tb_mutex_
+    bool tb_stop_ = false, tb_failed_ = false;             // under tb_mutex_ / preparation thread
+    std::vector<std::thread> tb_threads_;                  // started by the preparation thread, joined by the destructor
+    std::atomic<bool> tb_loading_{false};
+    std::unordered_map<gdl::scene::TextureKey, std::shared_ptr<TexJob>, KeyHash> w_tb_inflight_;   // preparation thread
+    uint64_t w_content_generation_ = 0;                    // preparation thread: content_clear() count
+    std::atomic<uint64_t> tb_built_{0}, tb_withdrawn_{0}, tb_dropped_{0};
+    std::atomic<int64_t> tb_build_ns_{0};
+    void texture_builder() {
+        gdl::perf::name_thread("texture_builders");
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+        std::unique_lock lock(tb_mutex_);
+        const auto runnable = [&] {
+            if (tb_stop_) return true;
+            if (tb_queue_.empty()) return false;
+            const bool full = tb_loading_.load(std::memory_order_relaxed);
+            if (!full && g_pacing_pressure.load(std::memory_order_relaxed)) return false;     // the simulation is late: wait
+            return tb_active_ < (full ? tb_count_ : kPlayBuilders);
+        };
+        for (;;) {
+            tb_cv_.wait_for(lock, std::chrono::milliseconds(50), runnable);     // the pressure flag clears without a notify
+            if (tb_stop_) return;
+            if (!runnable()) continue;
+            std::shared_ptr<TexJob> job = std::move(tb_queue_.front()); tb_queue_.pop_front();
+            int queued = 0;
+            if (!job->state.compare_exchange_strong(queued, 1)) continue;      // withdrawn: a capture builds it
+            ++tb_active_;
+            lock.unlock();
+            try {
+                const std::shared_ptr<gdl::scene_render::SceneRenderer> renderer = worker_renderer();
+                gdl::scene::Image img;
+                const auto r0 = Clock::now();
+                if (renderer && w_tsrc_->read(job->key, img)) {      // TextureSource::read is stateless (disk reads only)
+                    const auto r1 = Clock::now();
+                    job->tex = renderer->prepare_texture(img.rgba.data(), img.width, img.height, 0, true, job->key.character_model);
+                    job->read_ms = std::chrono::duration<double, std::milli>(r1 - r0).count();
+                    job->create_ms = std::chrono::duration<double, std::milli>(Clock::now() - r1).count();
+                    tb_build_ns_.fetch_add(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - r0).count(), std::memory_order_relaxed);
+                }
+            } catch (const std::exception&) {}
+            lock.lock();
+            --tb_active_;
+            tb_done_.push_back(std::move(job));
+            tb_cv_.notify_one();       // a builder held back by the active limit may go on
+        }
+    }
+    // Preparation thread: starts the builder threads once; false when they cannot run (the texture is then built inline).
+    bool tb_start() {
+        if (!tb_threads_.empty()) return true;
+        if (tb_failed_) return false;
+        try { for (unsigned k = 0; k < tb_count_; ++k) tb_threads_.emplace_back([this] { texture_builder(); }); }
+        catch (const std::exception&) { tb_failed_ = tb_threads_.empty(); }
+        return !tb_threads_.empty();
+    }
+    // Pre-warming of one texture: a content-cache hit, already queued, or queued now.
+    void prewarm_texture(const gdl::scene::TextureKey& key) {
+        if (const auto it = w_content_.find(key); it != w_content_.end()) { ++content_hits_; content_touch(it->second); return; }
+        if (w_tb_inflight_.count(key)) return;
+        if (!tb_start()) { content(key); return; }
+        auto job = std::make_shared<TexJob>();
+        job->key = key; job->generation = w_content_generation_;
+        w_tb_inflight_.emplace(key, job);
+        { std::lock_guard lock(tb_mutex_); tb_queue_.push_back(std::move(job)); }
+        tb_cv_.notify_one();
+    }
+    // A capture needs this texture now: a job still queued is withdrawn (the capture's batch builds it).
+    void tb_withdraw(const gdl::scene::TextureKey& key) {
+        const auto it = w_tb_inflight_.find(key);
+        if (it == w_tb_inflight_.end()) return;
+        int queued = 0;
+        if (it->second->state.compare_exchange_strong(queued, 2)) { w_tb_inflight_.erase(it); ++tb_withdrawn_; }
+    }
+    // Preparation thread: the finished builds into the content cache.
+    void tb_merge() {
+        std::vector<std::shared_ptr<TexJob>> done;
+        { std::lock_guard lock(tb_mutex_); if (tb_done_.empty()) return; done.swap(tb_done_); }
+        for (std::shared_ptr<TexJob>& j : done) {
+            const auto it = w_tb_inflight_.find(j->key);
+            if (it != w_tb_inflight_.end() && it->second == j) w_tb_inflight_.erase(it);
+            if (!j->tex) continue;
+            ++tb_built_; ++content_built_;
+            if (j->generation != w_content_generation_) { ++tb_dropped_; continue; }
+            content_insert(w_content_, j->key, j->tex);      // one a capture built meanwhile stays (content_insert)
+        }
+    }
     std::unordered_map<gdl::scene::TextureKey, Cached, KeyHash> w_content_;
     uint64_t w_texture_revision_=0;
     std::mutex lm_cache_mutex_;
-    std::unordered_map<std::string, Cached> w_lm_content_;     // light maps by content
+    std::unordered_map<LmCacheKey, Cached, LmCacheKeyHash> w_lm_content_;     // light maps by content
     std::vector<gdl::scene::LightMapDesc> w_lm_pending_;
     std::atomic<uint64_t> lm_hits_{0}, lm_built_{0}, lm_read_ns_{0}, lm_prepare_ns_{0};   // thread time of light-map reads / texture preparation
     static void init_load_worker() { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL); }
@@ -2536,9 +3002,14 @@ private:
     // emptied slot keeps what was remembered (nothing draws it, and the same model coming back finds its pieces).
     // Returns true when everything must be flushed instead: a slot other than a hero's ("players/...": the hero, its
     // effects and the hero-select figure, loaded in place over each other whenever a player is defeated, continues or
-    // joins) changed, or too much has been dropped slot by slot already (the renderer frees descriptors and static
-    // vertices only in a flush).
-    bool models_changed(const GuestRam& s, uint32_t count, std::vector<uint32_t>& slots) {
+    // joins) changed outside a level load, or too much has been dropped slot by slot already (the renderer frees
+    // descriptors and static vertices only in a flush). 8027baa21 had dropped the non-hero rule, so the attract fly-overs
+    // (worlds loaded in the 0x8xxx states, never 0x400D) and the hub after character select replaced whole worlds slot by
+    // slot: the renderer's texture-id state (water, lava, world sound kinds) stayed with the next world's ids and the
+    // replaced textures' descriptors were never reclaimed (2026-12-17, c_source-1 / s_transitions-9). In a level load the
+    // load's own flush came first, so its slots are forgotten, not flushed again (the hitch at the first frame of play the
+    // commit removed stays removed).
+    bool models_changed(const GuestRam& s, uint32_t count, std::vector<uint32_t>& slots, bool loading) {
         bool all = model_flush_always_;
         for (uint32_t m = 0; m < w_model_ids_.size(); ++m) {
             std::string text;
@@ -2550,8 +3021,8 @@ private:
                 std::fprintf(stderr, "SCENE MODELS: slot %u %s: now '%s' base %08X, was base %08X (name %s)\n", m,
                              !id.base ? "emptied" : !was.base ? "new" : "replaced", text.c_str(), id.base, was.base, id.name == was.name ? "same" : "other");
             if (!stale) continue;
+            if (!loading && (!id.hero || !was.hero)) all = true;
             slots.push_back(m);
-            if (!id.hero || !was.hero || id.base != was.base) all = true;
         }
         if (w_forgotten_textures_ > 4000 || w_forgotten_meshes_ > 3000) all = all || !slots.empty();
         if (model_log_ && (all || !slots.empty())) std::fprintf(stderr, "SCENE MODELS: %s\n", all ? "flush" : "those slots dropped, caches kept");
@@ -2564,11 +3035,21 @@ private:
         const auto in = [&](uint32_t m) { return std::find(slots.begin(), slots.end(), m) != slots.end(); };
         for (auto it = w_meshes_.begin(); it != w_meshes_.end();) if (in(it->second.model)) { it = w_meshes_.erase(it); ++w_forgotten_meshes_; } else ++it;
         for (auto it = w_textures_.begin(); it != w_textures_.end();) if (in(*it >> 16)) { it = w_textures_.erase(it); ++w_forgotten_textures_; } else ++it;
-        for (auto it = w_lightmaps_.begin(); it != w_lightmaps_.end();) if (in(it->first)) it = w_lightmaps_.erase(it); else ++it;
+        // light maps hold descriptors too (a level has 1,800-3,700): counted with the textures for the flush guard
+        for (auto it = w_lightmaps_.begin(); it != w_lightmaps_.end();) if (in(static_cast<uint32_t>(*it >> 32))) { it = w_lightmaps_.erase(it); ++w_forgotten_textures_; } else ++it;
         w_tex_pending_.erase(std::remove_if(w_tex_pending_.begin(), w_tex_pending_.end(), [&](const PendingTex& t) { return in(t.out.lightmap ? t.out.model : t.out.tid >> 16); }), w_tex_pending_.end());
         w_lm_pending_.erase(std::remove_if(w_lm_pending_.begin(), w_lm_pending_.end(), [&](const gdl::scene::LightMapDesc& d) { return in(d.model); }), w_lm_pending_.end());
         if (w_tsrc_) { w_tsrc_->reset(); w_prewarm_tsrc_->reset(); }
-        prewarm_ = Prewarm{}; prewarm_.active = prewarm_enabled_ && prepare_;
+        // Only clear prewarm_.done for the forgotten slots so already-warmed models are not rescanned.
+        for (uint32_t m : slots) {
+            if (m < prewarm_.done[0].size()) prewarm_.done[0][m] = 0;
+            if (m < prewarm_.done[1].size()) prewarm_.done[1][m] = 0;
+        }
+        prewarm_.tids.erase(std::remove_if(prewarm_.tids.begin(), prewarm_.tids.end(), [&](uint32_t tid) { return in(tid >> 16); }), prewarm_.tids.end());
+        prewarm_.lightmaps.erase(std::remove_if(prewarm_.lightmaps.begin(), prewarm_.lightmaps.end(), [&](const gdl::scene::LightMapDesc& d) { return in(d.model); }), prewarm_.lightmaps.end());
+        prewarm_.stage = prewarm_.model = prewarm_.index = prewarm_.lod = 0;
+        prewarm_.key = 0;
+        prewarm_.active = prewarm_enabled_ && prepare_;
     }
     bool w_have_last_ = false;
     // presenter thread
@@ -2582,7 +3063,7 @@ private:
     std::unique_ptr<gdl::scene::FsysFileSource> files_;
     std::unique_ptr<LockedFiles> locked_files_;
     std::unique_ptr<gdl::scene::TextureSource> textures_;
-    std::unique_ptr<gdl::scene_render::SceneRenderer> renderer_;
+    std::shared_ptr<gdl::scene_render::SceneRenderer> renderer_;
     std::unique_ptr<gdl::scene_render::SceneDriver> driver_;
     bool split_culled_ = false;   // split screen on (gdl_splitscreen, switched at run time): culled objects are captured too
     int split_count_ = 0; bool split_last_ = false, shared_hud_ = false, split_layout_changed_ = false; uint64_t split_layout_sig_ = 0;
@@ -2605,6 +3086,7 @@ private:
     // capture also records the culled objects (include_culled) and the preparation thread collects those within this radius
     // (0 = off) into the frame's rt_world; their meshes and textures are prepared like the drawn ones.
     std::atomic<float> rt_world_radius_{0.0f};
+    std::atomic<bool> retain_hidden_world_{false};
     std::atomic<uint32_t> rt_world_max_{1536};
     int rt_world_mode_ = 1;
     float rt_world_view_radius_ = 140.0f;
@@ -2618,6 +3100,9 @@ private:
         // path tracing alone also builds a ray-traced scene (the renderer creates it for any of the three), and needs
         // the world geometry as much as the other two
         const bool rt = on(scene_getenv("GDL_SCENE_RT")) || on(scene_getenv("GDL_SCENE_RT_GI")) || on(scene_getenv("GDL_SCENE_PT"));
+        const bool weather_cover = env_number("GDL_SCENE_EXACT565", 0) == 0 &&
+            gdl::scene_render::weather::parse_level(-1, scene_getenv("GDL_SCENE_WEATHER")) > 0;
+        retain_hidden_world_.store(weather_cover || on(scene_getenv("GDL_SCENE_WATER_QUALITY")));
         rt_world_mode_ = gdl::scene_render::rt_world_parse(scene_getenv("GDL_SCENE_RT_WORLD"));
         if (rt_world_mode_ < 0) rt_world_mode_ = 1;
         rt_world_view_radius_ = 140.0f;
@@ -2634,8 +3119,13 @@ private:
     double flush_fallback_ms_ = env_number("GDL_SCENE_FLUSH_FALLBACK_MS", 24.0);   // 0 = off (the old behaviour: hold the old scene)
     uint64_t flush_fallbacks_ = 0;
     std::optional<gdl::scene_render::DisplayedFrame> reused_frame_;
-    bool interpolate_ = true, failed_ = false, sampled_ = false, pending_submit_ = false, have_clock_ = false;
-    double clock_offset_ = 0;
+    bool interpolate_ = true, failed_ = false, sampled_ = false, pending_submit_ = false;
+    gdl::gpu::FieldClock clock_{field_hz};        // guest fields against host time (take(), frame())
+    uint32_t last_clock_vbl_ = 0;
+    double capture_interval_ = 2.0;               // fields between the last two captures (the driver's latency)
+    gdl::gpu::LatencyServo servo_;                // extra latency against held frames (frame())
+    bool servo_on_ = true, budget_env_set_ = false, rate_clock_ = true, have_ema_clock_ = false;
+    double ema_offset_ = 0;                       // GDL_SCENE_RATE_CLOCK=0 only
     double budget_ms_ = 0, budget_target_ms_ = 0, budget_override_ms_ = -1;   // latency budget (see take())
     uint64_t a_published_at_capture_ = 0, system_swaps_at_capture_ = 0, swaps_at_capture_ = 0;
     Clock::time_point created_ = Clock::now();
@@ -2946,6 +3436,11 @@ void scene_source_apply(const std::vector<std::pair<std::string, std::string>>& 
         }
         break;
     }
+    for (const auto& v : variables)       // cloth & hair physics: read live by the renderer at every hero animation
+        if (v.first == "GDL_SCENE_HERO_PHYSICS") {
+            scene_putenv("GDL_SCENE_HERO_PHYSICS", v.second);
+            gdl::scene_render::herophys::g_on.store(gdl::scene_render::herophys::on_of(v.second.c_str()), std::memory_order_relaxed);
+        }
     for (const auto& v : variables)       // widescreen gameplay: read live by runtime/widescreen_gameplay.cpp
         if (v.first == "GDL_WIDE_ACTIVATION") scene_putenv("GDL_WIDE_ACTIVATION", v.second);
     for (const auto& v : variables) {

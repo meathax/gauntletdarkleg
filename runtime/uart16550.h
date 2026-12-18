@@ -40,7 +40,13 @@ public:
         const uint32_t expected_clock=clock_hz_;const uint64_t expected_bus_hz=bus_hz_,expected_bus_tick=bus_tick_;
         ar(m_regs,m_int_pending,irq_level_,clock_hz_,bus_hz_,bus_tick_,m_txd,m_rxd,m_dcd,m_dsr,m_ri,m_cts,m_rintlvl,m_rhead,m_rtail,m_rnum,m_thead,m_ttail,m_rfifo,m_efifo,m_tfifo,rx_timer_,tx_timer_,timeout_timer_,m_rcv_rate,m_tra_rate,m_start_bit_hack_for_external_clocks,m_df_start_bit_count,m_df_word_length,m_df_parity,m_df_stop_bit_count,m_df_min_rx_stop_bit_count,m_rcv_register_data,m_rcv_flags,m_rcv_bit_count_received,m_rcv_bit_count,m_rcv_byte_received,m_rcv_framing_error,m_rcv_parity_error,m_tra_register_data,m_tra_flags,m_tra_bit_count_transmitted,m_tra_bit_count,m_rcv_line,m_tra_clock_state,m_rcv_clock_state,active_tx_byte_);
         if(m_rhead<0||m_rhead>=16||m_rtail<0||m_rtail>=16||m_thead<0||m_thead>=16||m_ttail<0||m_ttail>=16||m_rnum<0||m_rnum>16||
-           clock_hz_!=expected_clock||bus_hz_!=expected_bus_hz||bus_tick_!=expected_bus_tick) // fixed board clocks; bus_tick_ is a divisor
+           clock_hz_!=expected_clock||bus_hz_!=expected_bus_hz||bus_tick_!=expected_bus_tick|| // fixed board clocks; bus_tick_ is a divisor
+           // advance_attoseconds() re-arms a fired serial timer with its period: a zero (or sub-bus-tick) period never
+           // lets elapsed time drain. A running UART's half-bit period is at least 8 UART clocks (divisor 1); a one-shot
+           // timer's period is "never" (UINT64_MAX). clock_hz_ equals the constructor's nonzero value at this point.
+           rx_timer_.period.value<(1000000000000000000ull/clock_hz_)*8||tx_timer_.period.value<(1000000000000000000ull/clock_hz_)*8||
+           // Shift counts in the serial frame code: word length <=8, receive frame <=16 bits, transmit position inside its frame.
+           m_df_word_length>8||m_rcv_bit_count>16||m_tra_bit_count>16||m_tra_bit_count_transmitted>m_tra_bit_count)
             throw std::runtime_error("invalid UART checkpoint");
     }
 private:
@@ -73,6 +79,9 @@ private:
     struct Registers {
         u8 thr=0,rbr=0,ier=0;u16 dl=0;
         u8 iir=0,fcr=0,lcr=0,mcr=0,lsr=0,msr=0,scr=0;
+        // Field by field with zero bytes where the struct has padding: the same 14 bytes as the old raw copy, but
+        // never stale memory (state_archive.h CheckpointRawBytes).
+        template<class Archive> void state(Archive& ar){u8 pad=0,tail=0;ar(thr,rbr,ier,pad,dl,iir,fcr,lcr,mcr,lsr,msr,scr,tail);}
     } m_regs;
     u8 m_int_pending=0;
     bool irq_level_=false;
