@@ -10,14 +10,25 @@
         static constexpr unsigned joint[]={17,25,1,26,33,30,30,29,17,25,26,26,31,30,29,31};
         return cls==3&&colour==3?20:joint[cls];
     }
+    // What a loading thread makes of one pack for this renderer.
+    struct HeroStage {
+        std::shared_ptr<const hero::Pack> pack;
+        std::array<std::shared_ptr<PreparedTexture>,3> maps;
+        Com<ID3D12Resource> model;          // upload buffer: CarryFixed of every vertex, then the sorted indices
+        std::array<unsigned,4> body_sizes{};
+    };
     struct HeroAsset {
-        std::unique_ptr<hero::Model> warrior;
-        std::unique_ptr<hero::ensemble::Model> outfit;
+        std::shared_ptr<const hero::Pack> pack;
+        const hero::Model* warrior=nullptr;             // of pack
+        const hero::ensemble::Model* outfit=nullptr;
         bool tried=false,installed=false;
+        uint64_t used=0;                                // hero_flushes when a hero last wore it
+        std::future<HeroStage> loading;
         unsigned held=0;
         std::array<unsigned,4> body_sizes{};
+        std::array<std::shared_ptr<PreparedTexture>,3> prepared;    // kept over level changes
+        Com<ID3D12Resource> model;
         std::array<Tex,3> maps;
-        std::vector<uint8_t> cavity;
         float glow=0;
         unsigned focus_bone=0;
         std::array<unsigned,2> focus{};
@@ -68,7 +79,8 @@
             unsigned colour=~0u;
             hero::ensemble::Rig shown{},delta[2]{};
         } carry;
-        bool item_returned=false;           // the next solve takes the held item where it is, without smoothing
+        uint64_t asked=0;                   // the joints the last solve was asked with (present of its capture)
+        bool ease=false;                    // the arcade model stands in: the first solve may run in the background
         float clock=0;                      // game time of the picture, between two captures too
         hero::ensemble::Rig pose{};
         HeroAsset* asset=nullptr;
@@ -124,96 +136,127 @@
     uint8_t* hero_constants_p=nullptr;
     bool hero_history=false;                // hero_begin
     uint64_t hero_picture=1;                // displayed pictures; the panes of a split screen share one
+    uint64_t hero_flushes=1;                // hero_forget calls, for HeroAsset::used
     uint64_t hero_serial=kFrameContexts;    // rendered frames; a buffer used kFrameContexts of them ago is idle (render() waited)
     hero::SolveLanes hero_lanes;            // last: joined before the solver state and buffers its jobs use go away
     static bool hero_trace(){return std::getenv("GDL_HERO_TRACE")!=nullptr;}
     void hero_reset(HeroInstance& h){
-        hero_lanes.wait(h.solve);hero_lanes.release(h.solve);
-        h.older=h.newer=-1;h.item_returned=false;
+        hero_drop_solves(h);
+        h.asked=0;
         h.root=0;h.ready=false;h.present=0;h.focus_time=h.hit_time=h.cast_time=-1;h.last_action=-1;
         h.skin.motion.time=-1;h.fabric.reset();h.carry={};
-        auto& g=hero_gpu[&h-heroes.data()];
-        for(auto& u:g.uploads)u.busy=false;
-        g.picture=0;
+        hero_gpu[&h-heroes.data()].picture=0;
+    }
+    // Forget every solve of h, the one in flight too.
+    void hero_drop_solves(HeroInstance& h){
+        hero_lanes.cancel(h.solve);
+        h.older=h.newer=-1;
+        for(auto& u:hero_gpu[&h-heroes.data()].uploads)u.busy=false;
     }
     void hero_forget(){
-        for(auto& h:heroes)hero_reset(h);
+        for(auto& h:heroes){hero_reset(h);h.ease=false;}
         // flush_caches has waited for all contexts before retiring these.
         for(auto& g:hero_gpu)g=HeroGpu{};
+        ++hero_flushes;
         for(auto& a:wardrobe){
             a.installed=false;
             for(auto& t:a.maps)t=Tex{};
+            // The picture and vertices of a model stay in memory for the next level. Two levels without its hero: let go.
+            if(a.tried&&a.used+2<=hero_flushes&&
+               (!a.loading.valid()||a.loading.wait_for(std::chrono::seconds(0))!=std::future_status::timeout))a=HeroAsset{};
         }
     }
-    HeroAsset* hero_load(unsigned cls,unsigned colour){
-        auto& a=wardrobe[cls*4+colour];
-        if(!a.tried){
-            a.tried=true;
-            a.held=hero_attachment(cls,colour);
-            auto file=std::string(hero_colours[colour])+".gdh";
-            if(cls==0&&colour==2)file="Warrior.gdh";
-            std::filesystem::path folder=gdl::textures::program_folder();
-            std::filesystem::path heroes_dir=gdl::packs::asset_folder(folder,"heroes");
-            std::filesystem::path path=heroes_dir/hero_names[cls]/file;
-            std::error_code ec;
-            if(auto root=gdl::env_path("GDL_HERO_DIR");!root.empty()){
-                path=root/hero_names[cls]/file;
-                if(cls==0&&!std::filesystem::is_regular_file(path,ec))path=root/file;
-            }else if(!std::filesystem::is_regular_file(path,ec)){
-                auto legacy=heroes_dir/file;
-                // READY sits under the checkout, while the candidate and
-                // offline scene tools sit one level deeper under build/.
-                auto project=folder.parent_path();
-                if(project.filename()=="build")project=project.parent_path();
-                path=(cls==0&&std::filesystem::is_regular_file(legacy,ec))?legacy:
-                     project/"art-local"/"characters"/hero_names[cls]/file;
-            }
-            if(cls==0){
-                auto pack=std::make_unique<hero::Model>();
-                if(pack->load(path))a.warrior=std::move(pack);
-            }else{
-                auto pack=std::make_unique<hero::ensemble::Model>();
-                if(pack->load(path,cls,colour))a.outfit=std::move(pack);
-            }
-            if(!a.outfit&&!a.warrior&&hero_trace())std::fprintf(stderr,"Hero pack unavailable: %s\n",path.string().c_str());
+    // The body joint nearest to the held item at rest.
+    static unsigned hero_grip(const HeroAsset& a){
+        const auto pivot=[&](unsigned j){return a.warrior?a.warrior->pivot[j]:a.outfit->bind_pivot[j];};
+        unsigned best=a.held;
+        float nearest=1.e12f;
+        for(unsigned j=0;j<hero::ensemble::joints;++j)if(a.body_mask()>>j&1){
+            const auto d=pivot(j)-pivot(a.held);
+            if(hero::dot(d,d)<nearest){nearest=hero::dot(d,d);best=j;}
         }
-        if(cls==0&&!a.warrior&&colour!=2)return hero_load(0,2);
-        return a.warrior||a.outfit?&a:nullptr;
+        return best;
     }
-    // Bake soft contact shade once from the fitted mesh. Probe the outward
-    // hemisphere at two distances in bind space. This follows the skin and
-    // avoids screen-space noise around eyebrows, seams and the rolled collar.
-    template<class Points>
-    std::vector<uint8_t> hero_cavities(const Points& points){
-        using namespace hero;
-        constexpr int side=128;
-        std::vector<uint8_t> occupied(side*side*side);
-        auto grid=[](Vec p){return p*16.f+Vec{64,10,64};};
-        auto index=[](Vec p){
-            int x=int(p.x),y=int(p.y),z=int(p.z);
-            return (unsigned(x)<side&&unsigned(y)<side&&unsigned(z)<side)?(z*side+y)*side+x:-1;
-        };
-        for(auto& v:points){
-            int k=index(grid(v.p));
-            if(k>=0)occupied[k]=1;
+    // Where the pack of a class and colour is.
+    static std::filesystem::path hero_path(unsigned cls,unsigned colour){
+        auto file=std::string(hero_colours[colour])+".gdh";
+        if(cls==0&&colour==2)file="Warrior.gdh";
+        std::filesystem::path folder=gdl::textures::program_folder();
+        std::filesystem::path heroes_dir=gdl::packs::asset_folder(folder,"heroes");
+        std::filesystem::path path=heroes_dir/hero_names[cls]/file;
+        std::error_code ec;
+        if(auto root=gdl::env_path("GDL_HERO_DIR");!root.empty()){
+            path=root/hero_names[cls]/file;
+            if(cls==0&&!std::filesystem::is_regular_file(path,ec))path=root/file;
+        }else if(!std::filesystem::is_regular_file(path,ec)){
+            auto legacy=heroes_dir/file;
+            // READY sits under the checkout, while the candidate and
+            // offline scene tools sit one level deeper under build/.
+            auto project=folder.parent_path();
+            if(project.filename()=="build")project=project.parent_path();
+            path=(cls==0&&std::filesystem::is_regular_file(legacy,ec))?legacy:
+                 project/"art-local"/"characters"/hero_names[cls]/file;
         }
-        std::vector<uint8_t> out(points.size());
-        hero::for_vertices(&hero_workers,points.size(),[&](size_t i){
-            auto& v=points[i];
-            Vec p=grid(v.p),n=unit(v.n);
-            Vec s=unit(cross(n,std::abs(n.y)<.9f?Vec{0,1,0}:Vec{1,0,0}));
-            Vec t=cross(n,s);
-            int sum=0;
-            for(Vec dir:{n*1.7f,n*1.35f+s,n*1.35f-s,n*1.35f+t,n*1.35f-t}){
-                int a=index(p+dir),b=index(p+dir*1.82f);
-                sum+=a>=0&&occupied[a]?2:b>=0&&occupied[b]?1:0;
-            }
-            out[i]=uint8_t(sum);
-        });
+        return path;
+    }
+    // Any thread: read and bake the pack, prepare its textures and fill the upload buffer of its vertices and indices.
+    HeroStage hero_stage(const std::filesystem::path& path,unsigned cls,unsigned colour){
+        HeroStage out;
+        out.pack=hero::PackStore::shared().get(path,cls,colour,hero_attachment(cls,colour));
+        if(!out.pack)return out;
+        const auto& a=*out.pack;
+        for(unsigned i=0;i<(a.warrior?3u:1u);++i){
+            const auto& src=a.warrior?a.warrior->textures[i]:a.outfit->atlas;
+            out.maps[i]=prepare(src.rgba.data(),src.w,src.h,0);
+        }
+        out.model=hero_model_upload(a,colour,out.body_sizes);
         return out;
     }
+    // The asset of a class and colour, its loading started. Render thread (and the constructor).
+    HeroAsset& hero_fetch(unsigned cls,unsigned colour){
+        auto& a=wardrobe[cls*4+colour];
+        a.used=hero_flushes;
+        if(a.tried)return a;
+        a.tried=true;
+        auto load=[this,path=hero_path(cls,colour),cls,colour]{return hero_stage(path,cls,colour);};
+        try{a.loading=std::async(std::launch::async,[load]{gdl::perf::name_thread("hero_animation");return load();});}
+        catch(const std::system_error&){a.loading=std::async(std::launch::deferred,load);}
+        return a;
+    }
+    // Null without a usable pack, and while it loads (`loading`) unless `wait`.
+    HeroAsset* hero_load(unsigned cls,unsigned colour,bool wait,bool& loading){
+        auto& a=hero_fetch(cls,colour);
+        if(a.loading.valid()){
+            if(!wait&&a.loading.wait_for(std::chrono::seconds(0))==std::future_status::timeout){loading=true;return nullptr;}
+            try{
+                HeroStage stage=a.loading.get();
+                if(stage.pack){
+                    const auto& p=*stage.pack;
+                    a.warrior=p.warrior.get();a.outfit=p.outfit.get();
+                    a.held=p.held;a.glow=p.glow;a.focus_bone=p.focus_bone;a.focus=p.focus;a.has_focus=p.has_focus;
+                    a.book=p.book;a.fuse=p.fuse;
+                    a.body_sizes=stage.body_sizes;a.prepared=std::move(stage.maps);a.model=std::move(stage.model);
+                    a.pack=std::move(stage.pack);
+                }else if(hero_trace())std::fprintf(stderr,"Hero pack unavailable: %s\n",hero_path(cls,colour).string().c_str());
+            }catch(const std::exception& e){
+                std::fprintf(stderr,"scene renderer: hero model %s %s could not be loaded (%s)\n",hero_names[cls],hero_colours[colour],e.what());
+            }
+        }
+        if(cls==0&&!a.warrior&&colour!=2)return hero_load(0,2,wait,loading);
+        return a.warrior||a.outfit?&a:nullptr;
+    }
+    // A renderer made for changed options: the heroes of the last one are ready with it. Its construction is off the
+    // render thread and nothing of theirs is read from disk again.
+    void hero_warm(){
+        if(hero_async_mode()!=1||!tsrc||opt.exact565||!opt.three_d||!opt.character_models)return;
+        for(auto key:hero::PackStore::shared().recent())hero_fetch(key.cls,key.colour);
+        for(auto& a:wardrobe)if(a.loading.valid())a.loading.wait();
+    }
+    void hero_close(){                      // before the members a loading thread uses go away
+        for(auto& a:wardrobe)if(a.loading.valid())a.loading.wait();
+    }
     static bool hero_held_vertex(const HeroAsset& a,unsigned i){
-        return (a.warrior?a.warrior->points[i].bone[0]:a.outfit->vertices[i].bone)==a.held;
+        return a.pack->held_vertex(i);
     }
     void hero_replace(Com<ID3D12Resource>& r,uint64_t bytes,D3D12_RESOURCE_FLAGS flags,const char* what){
         if(r)fx->pending_uploads.push_back(std::move(r));   // earlier frames may still read it
@@ -221,25 +264,11 @@
         d.Flags=flags;
         r=committed(d,D3D12_HEAP_TYPE_DEFAULT,D3D12_RESOURCE_STATE_COMMON,nullptr,what);
     }
-    // Everything of a model that does not change with its pose, uploaded once.
-    void hero_model_buffers(HeroInstance& h,HeroGpu& g){
-        HeroAsset& a=*h.asset;
-        if(g.owner==&a&&g.colour==h.colour)return;
-        g.moved=false;
-        const auto& indices=a.warrior?a.warrior->indices:a.outfit->indices;
-        const size_t count=a.warrior?a.warrior->points.size():a.outfit->vertices.size();
-        if(count>g.capacity){
-            hero_replace(g.fixed,count*sizeof(hero::CarryFixed),D3D12_RESOURCE_FLAG_NONE,"hero model");
-            for(auto& r:g.solved)hero_replace(r,count*sizeof(hero::CarrySolved),D3D12_RESOURCE_FLAG_NONE,"hero solve");
-            for(auto& r:g.vertices)hero_replace(r,count*sizeof(Vertex),D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,"hero vertices");
-            g.capacity=count;
-        }
-        if(indices.size()>g.index_capacity){
-            hero_replace(g.indices,indices.size()*sizeof(uint32_t),D3D12_RESOURCE_FLAG_NONE,"hero indices");
-            g.index_capacity=indices.size();
-        }
+    // Any thread: an upload buffer with everything of a model that does not change with its pose.
+    Com<ID3D12Resource> hero_model_upload(const hero::Pack& a,unsigned colour,std::array<unsigned,4>& body_sizes){
+        const size_t count=a.size();
         std::vector<hero::CarryFixed> fixed(count);
-        hero::for_vertices(&hero_workers,count,[&](size_t i){
+        for(size_t i=0;i<count;++i){
             auto& v=fixed[i];
             v={};
             float w[4]{1,0,0,0};
@@ -248,7 +277,7 @@
                 std::copy_n(pt.bone,4,v.bone);
                 std::copy_n(pt.weight,4,w);
                 v.uv[0]=pt.u;v.uv[1]=pt.v;v.uv2[0]=pt.tint.x;v.uv2[1]=pt.tint.y;
-                const bool ivory=h.colour==0&&(pt.flags&1280u)==1280u;
+                const bool ivory=colour==0&&(pt.flags&1280u)==1280u;
                 v.shade=pt.tint.z+((pt.flags&255)==4?20.f:ivory?12.f:(pt.flags&256u)?4.0f:(pt.flags&512u)?8.0f:0.0f);
             }else{
                 const auto& pt=a.outfit->vertices[i];
@@ -265,23 +294,23 @@
             // Five low bits carry the original surface and tint. Unpack in
             // the vertex shader before interpolating the ambient term.
             if(!a.cavity.empty())v.shade+=32.f*a.cavity[i];
-        });
+        }
         if(a.outfit)for(unsigned i:a.outfit->spell)fixed[i].flags|=hero::HeroCarryGpu::kSpellQuad;
         // Store the optional triangles last in each material pass. Their visibility
         // then changes the draw length without rebuilding any buffers or poses.
+        const auto& indices=a.indices();
         std::vector<uint32_t> sorted(indices.size());
-        auto held=[&](unsigned vertex){return hero_held_vertex(a,vertex);};
         unsigned begin=0;
         for(unsigned pass=0;pass<(a.warrior?4u:1u);++pass){
             unsigned end=begin+(a.warrior?a.warrior->sizes[pass]:unsigned(indices.size()));
             unsigned front=begin,back=end;
             for(unsigned j=begin;j<end;j+=3){
-                const bool item=held(indices[j])&&held(indices[j+1])&&held(indices[j+2]);
+                const bool item=a.held_vertex(indices[j])&&a.held_vertex(indices[j+1])&&a.held_vertex(indices[j+2]);
                 unsigned dst=item?(back-=3):front;
                 if(!item)front+=3;
                 std::copy_n(indices.data()+j,3,sorted.data()+dst);
             }
-            a.body_sizes[pass]=front-begin;
+            body_sizes[pass]=front-begin;
             begin=end;
         }
         const size_t fixed_bytes=count*sizeof(hero::CarryFixed),index_bytes=sorted.size()*sizeof(uint32_t);
@@ -289,112 +318,57 @@
         uint8_t* data=map_buffer(upload,fixed_bytes+index_bytes,"hero model upload");
         std::memcpy(data,fixed.data(),fixed_bytes);
         std::memcpy(data+fixed_bytes,sorted.data(),index_bytes);
+        return upload;
+    }
+    void hero_model_buffers(HeroInstance& h,HeroGpu& g){
+        HeroAsset& a=*h.asset;
+        if(g.owner==&a&&g.colour==h.colour)return;
+        g.moved=false;
+        const size_t count=a.pack->size(),index_count=a.pack->indices().size();
+        if(count>g.capacity){
+            hero_replace(g.fixed,count*sizeof(hero::CarryFixed),D3D12_RESOURCE_FLAG_NONE,"hero model");
+            for(auto& r:g.solved)hero_replace(r,count*sizeof(hero::CarrySolved),D3D12_RESOURCE_FLAG_NONE,"hero solve");
+            for(auto& r:g.vertices)hero_replace(r,count*sizeof(Vertex),D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,"hero vertices");
+            g.capacity=count;
+        }
+        if(index_count>g.index_capacity){
+            hero_replace(g.indices,index_count*sizeof(uint32_t),D3D12_RESOURCE_FLAG_NONE,"hero indices");
+            g.index_capacity=index_count;
+        }
+        // The asset keeps its buffer: the next level copies from it again. Only a yellow Warrior in the red pack (no pack
+        // of his own) marks his vertices differently.
+        Com<ID3D12Resource> own;
+        if(a.warrior&&h.colour==0&& &a!=&wardrobe[0]){
+            std::array<unsigned,4> sizes{};
+            own=hero_model_upload(*a.pack,h.colour,sizes);
+        }
+        ID3D12Resource* upload=own?own.get():a.model.get();
+        const size_t fixed_bytes=count*sizeof(hero::CarryFixed),index_bytes=index_count*sizeof(uint32_t);
         // Buffers decay to COMMON between submissions and are promoted by their first use, so only the changes within
         // this command list need a barrier.
-        cmd->CopyBufferRegion(g.fixed.get(),0,upload.get(),0,fixed_bytes);
-        cmd->CopyBufferRegion(g.indices.get(),0,upload.get(),fixed_bytes,index_bytes);
+        cmd->CopyBufferRegion(g.fixed.get(),0,upload,0,fixed_bytes);
+        cmd->CopyBufferRegion(g.indices.get(),0,upload,fixed_bytes,index_bytes);
         const D3D12_RESOURCE_BARRIER ready[]={
             transition(g.fixed.get(),D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
             transition(g.indices.get(),D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_INDEX_BUFFER)};
         cmd->ResourceBarrier(2,ready);
-        fx->pending_uploads.push_back(std::move(upload));
+        if(own)fx->pending_uploads.push_back(std::move(own));
         g.owner=&a;g.colour=h.colour;
     }
+    void hero_carry_init(){                 // with the renderer's other pipelines (scene_pipeline_init.inl)
+        if(tsrc&&!opt.exact565&&opt.three_d&&opt.character_models)
+            hero_carry_gpu=std::make_unique<hero::HeroCarryGpu>(device.get(),opt.shader_cache_dir);
+    }
     bool hero_install(HeroAsset& a){
-        if(!hero_carry_gpu)hero_carry_gpu=std::make_unique<hero::HeroCarryGpu>(device.get(),opt.shader_cache_dir);
-        if(!hero_carry_gpu->ok())return false;
+        if(!hero_carry_gpu||!hero_carry_gpu->ok())return false;
         if(a.installed)return true;
         unsigned maps=a.warrior?3u:1u;
         if(next_srv+maps>kSrvTextureEnd)return false;
         for(unsigned i=0;i<maps;++i){
             if(a.maps[i].valid)continue; // Kept from an attempt that failed on a later map.
-            auto& src=a.warrior?a.warrior->textures[i]:a.outfit->atlas;
-            a.maps[i]=upload(src.rgba.data(),src.w,src.h,0);
+            a.maps[i]=install(*a.prepared[i],0);
             if(!a.maps[i].valid)return false;
         }
-        // hero_forget retires GPU resources, but the fitted model, its light
-        // mask and attachment points stay together for the asset's lifetime.
-        if(!a.cavity.empty()){a.installed=true;return true;}
-        a.cavity=a.warrior?hero_cavities(a.warrior->points):hero_cavities(a.outfit->vertices);
-        // Bake a local light mask into the spare high bits once. The optional
-        // item is culled with its glow and follows the actual hand transform.
-        unsigned slot=unsigned(&a-wardrobe.data()),cls=slot/4;
-        a.focus_bone=(cls==7||cls==15)?13:a.held;
-        a.has_focus=false;
-        // The Jester and Hyena carry a wand on the left hand. The item
-        // in the throwing hand can disappear independently of the wand.
-        if(cls==2||cls==6||cls==7||cls==10||cls==14||cls==15){
-            using namespace hero;
-            unsigned bone=a.focus_bone;
-            Vec origin=a.outfit->bind_pivot[bone];
-            Vec center=origin;
-            float radius=.14f,elongation=0;
-            switch(cls){
-            case 2:
-                center={1.065f,5.34f,.56f};
-                if(!a.outfit->spell.empty()){
-                    auto& shaft=a.outfit->contacts.front();
-                    center=origin+unit(shaft.b-shaft.a)*1.875f;
-                }
-                radius=.34f;elongation=.52f;a.glow=4.f+slot%4;break;
-            case 6:  center={.96f,5.09f,.61f};radius=.21f;elongation=.44f;a.glow=2;break;
-            case 7:  center=origin+Vec{0,.036f,-.011f}+unit({0,1,.391f})*1.918f;
-                     radius=.19f;elongation=.36f;a.glow=2;break;
-            case 10: center={1.056f,5.302f,.513f};radius=.47f;a.glow=1;break;
-            case 14: center={.912f,4.916f,.598f};radius=.29f;elongation=.62f;a.glow=2;break;
-            case 15: center={-.9f,3.48f,1.98f};radius=.18f;a.glow=3;break;
-            }
-            Vec axis=unit(center-origin);
-            if(cls==14)center+=axis*.27f;
-            // Sample opposite faces of the crystal from the final skinned
-            // buffer. This includes grip corrections made after bone posing.
-            float nearest=radius*radius*4;
-            float gutter=1.e6f;
-            for(size_t i=0;i<a.cavity.size();i++){
-                auto& pt=a.outfit->vertices[i];
-                if((cls==7||cls==15)&&pt.bone==a.held&&
-                   (!a.fuse||pt.p.y>a.outfit->vertices[a.fuse].p.y))a.fuse=unsigned(i);
-                if(cls==10&&pt.bone==17){
-                    Vec offset=pt.p-(a.outfit->bind_pivot[17]+Vec{-.085f,.291f,.125f});
-                    if(dot(offset,offset)<gutter){gutter=dot(offset,offset);a.book=unsigned(i);}
-                }
-                if(pt.bone!=bone)continue;
-                Vec d=pt.p-center;
-                if(dot(d,d)<nearest){
-                    nearest=dot(d,d);
-                    a.has_focus=true;
-                    a.focus[0]=unsigned(i);
-                }
-                d-=axis*(dot(axis,d)*elongation);
-                float fade=std::clamp(1.f-length(d)/radius,0.f,1.f);
-                bool jewel=cls<8?pt.metal==1:pt.metal==3;
-                float energy=jewel?std::min(1.f,fade*1.85f):fade*fade*.55f;
-                a.cavity[i]|=uint8_t(std::lround(energy*15.f)<<4);
-            }
-            if(a.has_focus){
-                Vec opposite=center*2-a.outfit->vertices[a.focus[0]].p;
-                float best=1.e6f;
-                for(unsigned i=0;i<a.outfit->vertices.size();++i){
-                    auto& pt=a.outfit->vertices[i];
-                    if(pt.bone!=bone)continue;
-                    Vec d=pt.p-opposite;
-                    if(dot(d,d)<best){best=dot(d,d);a.focus[1]=i;}
-                }
-            }
-        }else{
-            // An edge glint belongs on the outer silhouette of the item.
-            // Choose it only once, including the short green Archer rig.
-            auto origin=a.warrior?a.warrior->pivot[a.held]:a.outfit->bind_pivot[a.held];
-            float reach=.04f;
-            for(unsigned i=0;i<a.cavity.size();++i)if(hero_held_vertex(a,i)){
-                auto d=(a.warrior?a.warrior->points[i].p:a.outfit->vertices[i].p)-origin;
-                if(dot(d,d)>reach){reach=dot(d,d);a.focus={i,i};a.has_focus=true;}
-            }
-        }
-        // Values 0..10 in the low nibble are ordinary cavity samples.
-        // The remaining five values identify the heart and four orbits.
-        if(a.outfit)for(unsigned i:a.outfit->spell)
-            a.cavity[i]=uint8_t(11+a.outfit->vertices[i].guide[0]);
         a.installed=true;
         return true;
     }
@@ -406,25 +380,27 @@
         HeroTimer timer(hero_cost_now);
         hero_light_begin(f);
         for(auto& h:heroes)h.ready=h.drawn=false;
+        const bool wait=hero_async_mode()!=1;   // repeatable pictures: a pack is there in the first one
         if(!tsrc||opt.exact565||!opt.three_d||!opt.character_models)return;
         for(unsigned slot=0;slot<4;++slot){
             auto& h=heroes[slot];
             uint32_t address=kCharPlayerBase+slot*kCharPlayerSize;
             const uint32_t playing=ram.u32(address+0xc8),root=ram.u32(address+12),cls=ram.u32(address+8);
-            if(!root||cls>=std::size(hero_codes)||(playing!=1&&playing!=6&&playing!=10)){hero_reset(h);continue;}
+            if(!root||cls>=std::size(hero_codes)||(playing!=1&&playing!=6&&playing!=10)){hero_reset(h);h.ease=false;continue;}
             uint32_t gen=0,model=~0u;
             uint64_t mask=0;
             HeroAsset* asset=nullptr;
+            bool loading=false;
             // The frame's displayed bones win. Complete a rig that crosses the
             // camera edge from its captured world poses, including hidden hands.
-            const auto hidden=water_on&&f.water_world?f.water_world.get():nullptr;
+            const auto hidden=f.water_world.get();
             const size_t count=f.objects.size()+(hidden?hidden->size():0);
             for(size_t i=0;i<count;++i){
                 const bool offscreen=i>=f.objects.size();
                 const auto& o=offscreen?(*hidden)[i-f.objects.size()]:f.objects[i];
                 if(offscreen&&mirror_visible.count(o.node))continue;
                 const uint32_t part=o.obj_id&65535u;
-                if(part>=h.nodes.size()||!o.lodrec||o.limb_piece)continue;
+                if(part>=h.nodes.size()||!o.lodrec||o.limb_piece||(offscreen&&(mask&(1ull<<part))))continue;
                 if(model!=~0u&&model!=(o.obj_id>>16))continue;
                 uint32_t parent=o.parent;
                 for(unsigned depth=0;parent&&parent!=root&&depth<24&&ram.ok(parent,0x1c);++depth)
@@ -440,7 +416,7 @@
                     unsigned col=0;
                     while(col<4&&dir.compare(13,3,hero_colours[col]))++col;
                     if(col==4)continue;
-                    asset=hero_load(cls,col);
+                    asset=hero_load(cls,col,wait,loading);
                     if(!asset)break;
                     h.colour=col;
                     model=o.obj_id>>16;
@@ -453,6 +429,9 @@
                 for(float x:h.pose[part])if(!std::isfinite(x))asset=nullptr;
                 if(!asset)break;
             }
+            // No part of this hero is on screen yet. Players wear the colour of their place: have the pack ready.
+            if(model==~0u&&!wait)hero_fetch(cls,slot);
+            if(loading)h.ease=true;
             if(!asset||!asset->body_mask()||(mask&asset->body_mask())!=asset->body_mask()||
                !std::isfinite(f.state.game_time)||!hero_install(*asset)){
                 if(asset&&hero_trace())std::fprintf(stderr,"HD hero incomplete %s mask=%llx expected=%llx\n",
@@ -460,10 +439,9 @@
                 hero_reset(h);continue;
             }
             if(h.root!=root||h.model!=model||h.generation!=gen||h.asset!=asset)hero_reset(h);
-            // A returning item must appear at today's grip, never interpolate
-            // from the last position it occupied before being hidden.
-            if(asset->outfit&&((mask&~h.present)&(1ull<<asset->held)))
-                h.item_returned=true;
+            // The solver still reads the joint of an item that has not been seen since the reset: no joint of an earlier
+            // hero and no zero matrix, but the body joint nearest to its grip.
+            if(!h.root&&!(mask&(1ull<<asset->held)))h.pose[asset->held]=h.pose[hero_grip(*asset)];
             h.present=mask;
             h.asset=asset;h.cls=cls;h.root=root;h.model=model;h.generation=gen;
             // The pose follows the displayed frame. Raw RAM is the newer
@@ -615,7 +593,7 @@
         uint64_t present=h.present;
         if(next){
             uint64_t mask=0;
-            const auto hidden=water_on&&next->water_world?next->water_world.get():nullptr;
+            const auto hidden=next->water_world.get();
             auto take=[&](const SceneObject& o){
                 const uint32_t part=o.obj_id&65535u;
                 if(part>=h.nodes.size()||(o.obj_id>>16)!=h.model||o.node!=h.nodes[part]||!o.lodrec||o.limb_piece||
@@ -634,7 +612,9 @@
         }
         q.gust=hero_gust(a,q.pose,q.time);q.sequence=h.sequence;
         q.rigid=!herophys::g_on.load(std::memory_order_relaxed);
-        q.item_returned=h.item_returned;h.item_returned=false;
+        // A returning item must appear at today's grip, never interpolate from the last position it occupied before being
+        // hidden. Compare with the last solve: the picture reaches a capture after its solve was asked for.
+        q.item_returned=((present&~h.asked)&(1ull<<a.held))!=0;h.asked=present;
         q.spell=h.spell_node!=0;q.item=(present&(1ull<<a.focus_bone))!=0;
         // At most one buffer waits for its copy and one is being filled, and a copied one is idle kFrameContexts frames
         // later, so one is always free.
@@ -734,11 +714,25 @@
             if(!h.ready)continue;
             auto& c=h.carry;
             h.clock=mode&&ahead.next[0]?ahead.clock:h.time;
+            // Nothing was drawn for a while but the game went on (the stock arcade view, F10): the solves from before belong
+            // to another moment.
+            if(mode&&h.solved()&&c.now>=0&&(h.clock<c.now-.25f||h.clock>c.now+.25f)){
+                hero_drop_solves(h);
+                c.now=-1;
+                hero_gpu[i].picture=0;
+            }
             // Panes and a paused game show the same picture again.
             same[i]=h.solved()&&h.clock==c.now&&c.spell==(h.spell_node!=0)&&c.colour==h.colour&&h.pose==c.shown;
             if(same[i])continue;
             step[i]=c.now>=0&&h.clock>c.now?h.clock-c.now:0;
             if(step[i]>0)c.step=step[i];
+            // The arcade model was shown while the pack loaded: it stays for the few pictures the first solve takes.
+            if(!h.solved()&&h.ease&&mode==1&&!h.solve.finished()){
+                if(h.solve.idle()&&hero_ask(h,nullptr,nullptr))hero_lanes.post(h.solve);
+                h.ready=false;
+                continue;
+            }
+            h.ease=false;
             if(h.solve.finished()){
                 upload[i]=hero_publish(h);
                 if(h.older>=0){

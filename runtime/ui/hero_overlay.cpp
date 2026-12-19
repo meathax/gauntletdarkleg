@@ -425,6 +425,8 @@ struct Title {
     double opened_at = 0;
 };
 Title &title() { static Title t; return t; }
+// The title's hero cards have been drawn in this session. Nothing else shows the pictures and gold values service() stores.
+bool g_cards_drawn = false;
 bool inside(const std::array<float, 4> &r, float x, float y) { return x >= r[0] && x < r[2] && y >= r[1] && y < r[3]; }
 
 std::string play_time(int seconds) {
@@ -745,6 +747,7 @@ void details_view(ImDrawList *l, ImVec2 display, float s, const R::SavedHero &h,
 namespace { struct SlotArea { bool on = false, sides = false; float top = 0, bottom = 0; } g_slots; }
 void set_title_slot_area(bool on, bool sides, float top, float bottom) { g_slots = {on, sides, top, bottom}; }
 void draw_title(float ui_scale, float visibility) {
+    g_cards_drawn = true;
     if (visibility <= 0.01f) return;
     const ImVec2 display = ImGui::GetIO().DisplaySize;
     if (display.x <= 0 || display.y <= 0) return;
@@ -877,7 +880,7 @@ void service(Platform &platform) {
     // Sidecars: values of the saved block (gold) the NVRAM copy does not keep.
     for (const auto &note : R::take_save_notes()) {
         std::cout << "Hero roster: " << note.key << " saved by the game" << (note.player >= 0 ? " (player " + std::to_string(note.player + 1) + ")" : std::string()) << std::endl;
-        if (note.gold >= 0 || note.player >= 0) {
+        if (g_cards_drawn && (note.gold >= 0 || note.player >= 0)) {
             write_sidecar(note.key, note.gold, note.player);
             if (note.gold >= 0) s.gold[note.key] = note.gold;
             if (note.player >= 0) s.colour[note.key] = note.player;
@@ -920,7 +923,9 @@ void service(Platform &platform) {
     // New request from the hub.
     if (s.capture_path.empty() && !s.job.valid()) {
         R::CaptureRequest req = R::take_capture_request();
-        if (req.valid && !folder.empty()) {
+        // A capture stops the presenter for a GPU readback and a full-size file write, during play (12 s into every level,
+        // at its exit and at each save): taken only for cards somebody sees.
+        if (g_cards_drawn && req.valid && !folder.empty()) {
             if (req.for_save && s.latest.w > 0 && t - s.latest_at < 15 * 60.0) {
                 for (const auto &key : req.keys)
                     if (R::write_png((std::filesystem::u8path(folder) / (key + ".png")).u8string(), s.latest))

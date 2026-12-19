@@ -171,7 +171,9 @@ float3 di_cache_light(Surface s, int2 px, inout uint seed) {
     const uint dbgv = (uint)gi_ref.w;
     if (dbgv == 6u || dbgv == 12u || dbgv == 13u) return 0.0;
     float3 cache_light;
-    const bool phase_px = all(uint2(px & 1) == phase_offset());
+    // one pixel of each 2x2 block may open a cache cell. With the checkerboard the traced pixel's column follows its row, so the row
+    // alone names it (phase_offset() falls on an untraced pixel every other frame): all four pixels take their turn in four frames.
+    const bool phase_px = di_cfg_checker() ? ((uint)px.y & 1u) == (((uint)screen.w >> 1) & 1u) : all(uint2(px & 1) == phase_offset());
     return pt_query_light(s.p, s.n, phase_px, seed, cache_light) ? cache_light * pt2.z : 0.0;
 }
 void di_write_full(int2 px, float3 cache_light, float3 dl, float crowd) {

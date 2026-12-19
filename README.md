@@ -39,7 +39,7 @@ An enhanced native PC port of Gauntlet: Dark Legacy arcade version: sculpted 3D 
 - **3D models replacing 2D artwork** — high-quality 3D models replace much of the low-resolution 2D artwork, with all pickups, power-ups, food, keys, and more replaced by real 3D models with special effects.
 - **HD world objects** — barrels, treasure chests, gates, switches, exit portals and monster generators keep their original arcade models with new detailed HD textures (Kandinsky ImageSR 2.0, upscaled from the arcade art).
 - **True living fog** — volumetric fog fills the scene with fantasy ambience, moving, breathing, and interacting with objects.
-- **Total sound overhaul** — hundreds of new sounds fill the game with ambience, including upgraded enemy hit, death, and gore SFX; actions with no sounds before get high-quality audio, every enemy has their own unique new sounds, and every realm gets its own ambient soundscape.
+- **Total sound overhaul** — hundreds of new sounds fill the game with ambience, including crunchy, chunky arcade sounds for enemy hits, kills, and gibs; actions with no sounds before get high-quality audio, every enemy has their own unique new sounds, and every realm gets its own ambient soundscape.
 - **Weather** — subtle rain, snow, and sheltered realm storm effects tuned for level visibility.
 - **Minimal HUD option** — slim per-player strips with painted gold, health, key, potion, runestone, quest and power-up icons instead of the full HUD plates; the same HUD is used in split screen.
 - **Full controller vibration** — rumble for gameplay events, with per-group toggles.
@@ -60,7 +60,7 @@ Windows x64 (Windows 10 or 11, Direct3D 12 GPU, Microsoft Visual C++ 2015–2022
 
 Linux x64 & Steam Deck: download the prebuilt `.tar.gz` or `.AppImage` from the [latest release](https://github.com/meathax/gauntletdarkleg/releases/latest) (or install via RecompLauncher / Quiver Launcher), extract it, and run `./GauntletDL` (or the `.AppImage`). **No compiler (`clang`), extra system packages, or SteamOS read-only filesystem unlock is needed.** Includes the software arcade renderer, full HD sound overhaul, 1080p HD cinematics, and Steam Deck `1280 x 800` support (Windows-only features such as D3D12 ray tracing and HD world/HUD texture packs are not yet on Linux).
 
-Full controller support is built in. Saves live in `%LOCALAPPDATA%\GauntletDL\saves`.
+Full controller support is built in. Saves live in `%LOCALAPPDATA%\GauntletDL\saves` on Windows and `~/.local/share/GauntletDL/saves` on Linux.
 
 Free play is enabled by default. For independent local cameras on Windows, choose **Split Screen** before creating, loading or continuing a profile. Additional players press **Start** to join. **Escape** or an active player's **Start** pauses by default. Use **F1** or press both sticks together to open Options. **F8** shows what uses the GPU and processor, as bars, and **F10** the stock arcade picture.
 

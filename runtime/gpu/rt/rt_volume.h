@@ -524,7 +524,9 @@ public:
         read_timings(queue);
         const uint32_t ring = static_cast<uint32_t>(frame_ % kRing);
         Cb cb{};
+        contact_begin(p.contact > 0);
         const Grid g = fill_constants(cb, p, ring);
+        if (pane_ != 0) cb.screen[3] = static_cast<float>(contact_pic_ & 0xFFFF);   // one step of the sample sequence per picture, not per pane
         {
             // Contact occlusion rays (High: 2 per pixel) were tuned at 2560x1440. Above that one ray per pixel keeps that ray density
             // per screen area (4K: 2.25 rays per 1440p pixel) for a signal its temporal pass and 3x3 apply filter blur over the same
@@ -534,7 +536,7 @@ public:
             if (density && cb.contact[0] > 1.5f && px > 2560.0f * 1440.0f * 1.1f) cb.contact[0] = 1.25f;
         }
         std::memcpy(cb_p_[ring], &cb, sizeof cb);
-        const uint32_t cur = static_cast<uint32_t>(frame_ & 1), prv = cur ^ 1;
+        const uint32_t cur = static_cast<uint32_t>(frame_ & 1), prv = cur ^ 1, ccur = contact_cur_, cprv = ccur ^ 1;
         const D3D12_RESOURCE_STATES kUav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
         const D3D12_RESOURCE_STATES kSr = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
         BarrierBatch bb;
@@ -566,8 +568,8 @@ public:
             list->SetPipelineState(contact_raw_.get());
             list->Dispatch(gx, gy, 1);
             bb.move(contact_[0].get(), contact_st_[0], kSr);
-            bb.move(contact_[1 + prv].get(), contact_st_[1 + prv], kSr);
-            bb.move(contact_[1 + cur].get(), contact_st_[1 + cur], kUav);
+            bb.move(contact_[1 + cprv].get(), contact_st_[1 + cprv], kSr);
+            bb.move(contact_[1 + ccur].get(), contact_st_[1 + ccur], kUav);
             bb.flush(list);
             list->SetPipelineState(contact_temporal_.get());
             list->Dispatch(gx, gy, 1);
@@ -577,7 +579,7 @@ public:
             bb.move(vol_[2].get(), vol_st_[2], kSr);
             bb.move(coldepth_.get(), coldepth_st_, kSr);
         }
-        if (p.contact > 0) bb.move(contact_[1 + cur].get(), contact_st_[1 + cur], kSr);
+        if (p.contact > 0) bb.move(contact_[1 + ccur].get(), contact_st_[1 + ccur], kSr);
         bb.flush(list);
         list->SetGraphicsRootSignature(rs_.get());
         list->SetGraphicsRootConstantBufferView(0, cb_[ring]->GetGPUVirtualAddress());
@@ -592,7 +594,10 @@ public:
         list->ResolveQueryData(qheap_.get(), D3D12_QUERY_TYPE_TIMESTAMP, 0, 4, qbuf_[ring].get(), 0);
         recorded_[ring] = true;
         vol_ok_ = p.volume > 0;
-        contact_ok_ = p.contact > 0;
+        if (p.contact > 0) {
+            contact_mask_[ccur] |= 1u << pane_;
+            std::memcpy(contact_win_[ccur][pane_], p.window, sizeof contact_win_[ccur][pane_]);
+        } else contact_mask_[0] = contact_mask_[1] = 0;
         last_grid_ = g;
         last_window_[0] = p.window[0]; last_window_[1] = p.window[1]; last_window_[2] = p.window[2]; last_window_[3] = p.window[3];
         ++frame_;
@@ -602,6 +607,7 @@ public:
     // state; render target 0 = colour with viewport and scissor; heap set). Leaves the graphics root signature as ours.
     void execute_screen_space(ID3D12GraphicsCommandList* list, const VolumeParams& p, ID3D12CommandQueue* queue) {
         if (p.contact <= 0) return;
+        contact_mask_[0] = contact_mask_[1] = 0;       // no ray-traced term this frame: its history ends
         read_timings(queue);
         const uint32_t ring = static_cast<uint32_t>(frame_ % kRing);
         Cb cb{};
@@ -1001,13 +1007,34 @@ public:
     }
 
     // No history for the next frame (cut, level change, size change)
-    void reset_history() { vol_ok_ = contact_ok_ = false; fog_ok_ = false; }
+    void reset_history() { vol_ok_ = false; contact_mask_[0] = contact_mask_[1] = 0; fog_ok_ = false; }
+    // The view the next calls draw: 0 the whole picture, 1..4 a split-screen pane. The froxel volume and the fog keep one history
+    // for the target, so it restarts when the view changes. The contact term is per pixel and each pane has its own rectangle:
+    // it keeps one history per view (contact_mask_ / contact_win_), as RtLighting does for its targets.
+    void set_view(unsigned pane) {
+        pane = std::min(pane, kViews - 1u);
+        if (pane != pane_) { vol_ok_ = false; fog_ok_ = false; }
+        pane_ = pane;
+    }
     const VolumeTimings& timings() const { return timings_; }
     const VolumeTimings& fog_timings() const { return fog_timings_; }     // living fog: volume_ms = every compute pass, apply_ms = the apply pass
 
 private:
     static constexpr int kRing = 4;
     static constexpr uint32_t kQueries = 4;
+    static constexpr unsigned kViews = 5;
+    // The contact history textures change roles once per picture: when this view is already in the current one (or the whole target
+    // is taken, by either side), a new picture begins.
+    void contact_begin(bool on) {
+        if (!on) return;
+        if (pane_ == 0 || (contact_mask_[contact_cur_] & (1u | 1u << pane_)) != 0) {
+            contact_cur_ ^= 1; contact_mask_[contact_cur_] = 0; ++contact_pic_;
+        }
+    }
+    bool contact_history(const uint32_t window[4]) const {
+        const uint32_t prv = contact_cur_ ^ 1;
+        return (contact_mask_[prv] >> pane_ & 1u) != 0 && std::memcmp(contact_win_[prv][pane_], window, sizeof contact_win_[prv][pane_]) == 0;
+    }
     struct Grid { uint32_t x = 0, y = 0, z = 0; };
     struct Cb {
         float viewp[4], viewp_prev[4], screen[4], rtsize[4], window[4], jit[4], light_dir[4], up_dir[4], key[4], fogc[4], vol[4], grid[4],
@@ -1192,7 +1219,7 @@ private:
         cb.bank[0] = p.has_floor ? look.bank * 0.5f : 0.0f; cb.bank[1] = look.bank_height * std::max(s, ref * 0.04f); cb.bank[2] = p.floor_y; cb.bank[3] = p.time;
         const bool dims_same = last_grid_.x == g.x && last_grid_.y == g.y && last_grid_.z == g.z &&
                                std::memcmp(last_window_, p.window, sizeof last_window_) == 0;
-        const unsigned hist = p.history_valid ? ((lv > 0 && vol_ok_ && dims_same ? 1u : 0u) | (p.contact > 0 && contact_ok_ ? 2u : 0u)) : 0u;
+        const unsigned hist = p.history_valid ? ((lv > 0 && vol_ok_ && dims_same ? 1u : 0u) | (p.contact > 0 && contact_history(p.window) ? 2u : 0u)) : 0u;
         cb.misc[0] = static_cast<float>(std::min<uint32_t>(p.light_count, 24)); cb.misc[1] = static_cast<float>(hist);
         cb.misc[2] = static_cast<float>(rays_of[lv]); cb.misc[3] = static_cast<float>(p.debug);
         // contact: shadow length, occlusion length (scene radii), overall strength; per-receiver strengths
@@ -1205,7 +1232,7 @@ private:
         const uint32_t cur = static_cast<uint32_t>(frame_ & 1), prv = cur ^ 1;
         cb.srv0[0] = p.srv_depth; cb.srv0[1] = p.srv_gbuf; cb.srv0[2] = p.srv_albedo; cb.srv0[3] = p.srv_motion;
         cb.u0[0] = first_ + prv; cb.u0[1] = first_ + cur; cb.u0[2] = first_ + 2; cb.u0[3] = first_ + 3;
-        cb.u1[0] = first_ + 4; cb.u1[1] = first_ + 5 + prv; cb.u1[2] = first_ + 5 + cur; cb.u1[3] = p.srv_material;
+        cb.u1[0] = first_ + 4; cb.u1[1] = first_ + 5 + (contact_cur_ ^ 1); cb.u1[2] = first_ + 5 + contact_cur_; cb.u1[3] = p.srv_material;
         for (int k = 0; k < 64; ++k) cb.fogt[k >> 2][k & 3] = static_cast<float>(p.fog_table[k]);
         std::memset(cb.light_data, 0, sizeof cb.light_data);
         for (uint32_t i = 0; i < std::min<uint32_t>(p.light_count, 24); ++i) {
@@ -1259,7 +1286,10 @@ private:
     bool recorded_[kRing] = {};
     Ref<ID3D12QueryHeap> qheap_;
     uint64_t frame_ = 0;
-    bool vol_ok_ = false, contact_ok_ = false;
+    bool vol_ok_ = false;
+    unsigned pane_ = 0;                                  // set_view
+    uint32_t contact_cur_ = 0, contact_mask_[2] = {}, contact_win_[2][kViews][4] = {};   // contact_[1 + i]: the views it holds and their windows
+    uint64_t contact_pic_ = 0;
     Grid last_grid_;
     uint32_t last_window_[4] = {};
     VolumeTimings timings_;

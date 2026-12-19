@@ -121,6 +121,7 @@ public:
     // ---- any thread (normally the main thread). None of these waits for the GPU.
     virtual void resize(uint32_t width,uint32_t height)=0;     // new client size in pixels
     virtual void display_changed()=0;                          // moved to another display / mode switch
+    virtual void set_minimised(bool minimised)=0;              // nothing is visible: sources are drained, not drawn at full rate
     virtual void set_options(const PresentOptions&)=0;
     // Source A in software mode: the frame's pixels (R,G,B,A bytes). Copied.
     virtual void submit_cpu_image(const uint32_t* rgba,uint32_t width,uint32_t height,uint64_t sequence)=0;

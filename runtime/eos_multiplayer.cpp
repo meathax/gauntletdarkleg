@@ -1203,6 +1203,15 @@ unsigned EosMultiplayer::local_player() const {
     return found==impl_->roster.end()?0:found->player;
 }
 
+bool EosMultiplayer::bulk_ready() const {
+    constexpr std::uint64_t kBulkQueueBytes=2u<<20;
+    if(!impl_->p2p)return true;
+    const EOS_P2P_GetPacketQueueInfoOptions options{EOS_P2P_GETPACKETQUEUEINFO_API_LATEST};
+    EOS_P2P_PacketQueueInfo info{};
+    return !success(EOS_P2P_GetPacketQueueInfo(impl_->p2p,&options,&info))||
+        info.OutgoingPacketQueueCurrentSizeBytes<kBulkQueueBytes;
+}
+
 bool EosMultiplayer::send(const std::string& peer,
                           const std::vector<std::uint8_t>& bytes,bool reliable) {
     auto& self=*impl_;

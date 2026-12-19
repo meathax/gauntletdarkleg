@@ -490,6 +490,7 @@ static void retitle_insert_coins_text(gdl::Machine &machine) {
         const size_t at=size_t(data+off)&0x1FFFFFFFu;
         if(at+32>machine.ram.size())return;
         char *text=reinterpret_cast<char*>(machine.ram.data()+at);
+        if(text[0]!='i'&&text[0]!='I')continue;   // rewritten already (every poll after the first), or another line
         std::string have;for(int n=0;n<31&&text[n];++n)have+=text[n];
         std::string lower=have;for(char &c:lower)c=char(std::tolower(static_cast<unsigned char>(c)));
         if(lower!="insert coins to buy health")continue;
@@ -1278,10 +1279,13 @@ public:
             using clock=std::chrono::steady_clock;
             const auto now=clock::now();
             if(!quit_saving_) {
+                // Neither seen nor heard from here on: the hidden game used to play on with sound while it saved (up to 4 s),
+                // and its music and ambience until the program had ended.
+                platform.leave();
                 quit_saving_=true;quit_deadline_=now+std::chrono::seconds(4);quit_settled_=clock::time_point{};
                 const auto &s=platform.settings();
                 if(s.console_saves&&!g_online_saves_held.load()&&!platform.multiplayer_active()&&(platform.game_status()&gdl::Platform::StatusGameRunning)) {
-                    gdl::console::request_save(15u);platform.hide();
+                    gdl::console::request_save(15u);
                     std::cout<<"Play saves: saving the heroes in play before closing"<<std::endl;
                 }
             }
@@ -1407,6 +1411,8 @@ public:
             input=pending;
             guest_leaving_=pending_leaving_;
             applied_network_valid_=applied_network_fresh_=false;
+            // The party is over: its AI heroes' seats are ordinary again (a seat left here had Attack pressed for it).
+            if(left_over_&&!platform.multiplayer_launched()&&!platform.multiplayer_synchronizing())left_over_=0;
         }
         const bool unlock_characters=input.unlock_characters; // kept through the fast-boot input below
         uint8_t code_characters=input.code_characters;
@@ -1481,25 +1487,34 @@ protected:
         if(traits_type::eq_int_type(value,traits_type::eof()))return traits_type::not_eof(value);
         std::lock_guard lock(mutex_);
         const char byte=traits_type::to_char_type(value);
-        const auto console=console_->sputc(byte);
-        file_.put(byte);
-        if(byte=='\n')file_.flush();
-        return console==traits_type::eof()||!file_?traits_type::eof():traits_type::not_eof(value);
+        line_+=byte;
+        if(byte!='\n'&&line_.size()<kLongest)return traits_type::not_eof(value);
+        return emit()?traits_type::not_eof(value):traits_type::eof();
     }
     std::streamsize xsputn(const char *text,std::streamsize count) override {
         std::lock_guard lock(mutex_);
-        const auto written=console_->sputn(text,count);
-        file_.write(text,count);
-        for(std::streamsize i=0;i<count;++i)if(text[i]=='\n'){file_.flush();break;}
-        return !file_?written:count;
+        line_.append(text,size_t(count));
+        if(std::memchr(text,'\n',size_t(count))||line_.size()>=kLongest)emit();
+        return count;
     }
     int sync() override {
         std::lock_guard lock(mutex_);
-        const int console=console_->pubsync();
-        file_.flush();
-        return console==0&&file_?0:-1;
+        const bool written=line_.empty()?bool(file_):emit();
+        console_->pubsync();
+        return written?0:-1;
     }
 private:
+    static constexpr size_t kLongest=8192;
+    // A whole line goes out in one console write and one file write, not one per "<<": much of this text is printed by
+    // the game thread. The file write stays on the calling thread: once it returns the line is in the system's hands and
+    // survives any crash of this process, and the two streams (one mutex, cerr tied to cout) keep their order.
+    bool emit() {
+        console_->sputn(line_.data(),std::streamsize(line_.size()));   // a console that is gone must not end the log
+        file_.write(line_.data(),std::streamsize(line_.size()));file_.flush();
+        line_.clear();
+        return bool(file_);
+    }
+    std::string line_;
     std::streambuf *console_;
     std::ofstream &file_;
     std::mutex &mutex_;
@@ -1524,6 +1539,7 @@ public:
         std::cout.rdbuf(cout_.get());std::cerr.rdbuf(cerr_.get());
     }
     ~SessionLog() {
+        std::cout.flush();std::cerr.flush();   // a last line without an end
         if(cout_)std::cout.rdbuf(out_);
         if(cerr_)std::cerr.rdbuf(err_);
     }
@@ -1714,13 +1730,13 @@ static void profile_capture(gdl::Machine &machine,unsigned owned) {
     const auto captures=gdl::profile_play::poll(ram,owned);
     if(!captures.empty()&&gdl::profile::note_blocks(captures)&&!gdl::profile::folder().empty()){
         for(const auto &c:captures)
-            std::cout<<"Save: "<<c.name<<" (player "<<c.slot+1<<") progress kept in profile.txt\n";
+            std::cout<<"Save: "<<c.name<<" (player "<<c.slot+1<<") progress kept for profile.txt\n";
     }
     static std::chrono::steady_clock::time_point retry{};
     const auto now=std::chrono::steady_clock::now();
     if(now>=retry){
         retry=now+std::chrono::seconds(2);
-        gdl::profile::flush();
+        gdl::profile::retry();   // written in the background; Exit to Menu and the exit flush
     }
 }
 #ifdef GDL_HAS_SDL
@@ -1759,6 +1775,8 @@ static void wipe_saves(gdl::Machine &machine,PlaySaves &saves) {
     saves.flush(machine);   // a background write must not recreate a file this erases, nor land after it
     const auto root=std::filesystem::u8path(saves.overlay).parent_path();
     if(saves.active()) {
+        // The copy must hold the newest progress, also what the background writer still has.
+        if(!gdl::profile::flush())throw std::runtime_error("New Game could not back up the heroes: their progress could not be saved. The save was left as it was.");
         backup_play_saves(root,true);
         // All or nothing: every file is moved aside first, so a file another program holds open stops New Game with the
         // save exactly as it was, not with some of its files gone (the removal used to throw part-way).
@@ -1791,7 +1809,8 @@ static void wipe_saves(gdl::Machine &machine,PlaySaves &saves) {
     std::cout<<"Save: New Game - the save was erased (a copy is in "<<(root/"autobackup").string()<<")"<<std::endl;
 }
 // Play style (docs/console_play.md), simulation thread, every host poll of a play session.
-static void console_play_poll(gdl::Machine &machine,PlaySaves &saves,gdl::Platform *platform) {
+// movie: this poll's read_movie_shown.
+static void console_play_poll(gdl::Machine &machine,PlaySaves &saves,gdl::Platform *platform,const gdl::MovieShown &movie) {
     const auto &c=g_console_style;
     const gdl::console::Ram ram{machine.ram.data(),machine.ram.size()};
     const auto now=std::chrono::steady_clock::now();
@@ -1805,7 +1824,6 @@ static void console_play_poll(gdl::Machine &machine,PlaySaves &saves,gdl::Platfo
         // Only in play (0x400F, 0x400B), and never while a movie is on the screen (a cinematic inside a level keeps the
         // play state and the players' records: the Buy hint would sit over it, e.g. in split screen where no plate hides it).
         const uint32_t game_state=ram.u32(gdl::console::kGameState)&0xFFFFu;
-        const gdl::MovieShown movie=gdl::read_movie_shown([&](uint32_t a){return guest_word(machine,a);},machine.ctx.cycles);
         const bool level=(game_state==0x400Fu||game_state==0x400Bu)&&!(movie.valid&&movie.fade<255);
         for(int p=0;p<4;++p) {
             {const float hp=ram.f32(gdl::console::record(p)+gdl::console::kHealth);   // a float in the record; guest RAM may hold NaN/inf: float->int would be undefined
@@ -2250,7 +2268,10 @@ int gdl_main(int argc,char **argv) {
         const bool prepare_graphics=castle_env&&std::string(castle_env)=="ready";
         // These runs take the player's launch path also with --headless (no window is created at all).
         const bool player_headless=boot_probe||castle_env!=nullptr;
-        const auto diagnostic=[&](const std::string &arg){return diagnostic_option(arg)&&!(player_headless&&arg=="--headless");};
+        // GDL_BOOT_PROBE also keeps a launch with a scripted pad a player's (a session that plays, exits to the menu and
+        // closes: which checkpoint does the next start find?).
+        const auto diagnostic=[&](const std::string &arg){return diagnostic_option(arg)&&!(player_headless&&arg=="--headless")&&
+            !(boot_probe&&(arg=="--virtual-pads"||arg=="--virtual-pad-script"||arg=="--input-without-focus"));};
         // Play mode: explicit --play, or no diagnostic option at all.
         bool play=true,settings_given=false;
         for(int i=1;i<argc;i++){const std::string arg=argv[i];if(arg=="--play"){play=true;break;}if(diagnostic(arg))play=false;}
@@ -2852,7 +2873,28 @@ int gdl_main(int argc,char **argv) {
             std::filesystem::path flyover_done_file,flyover_last_file;
             bool castle_configured=false;
             int flyover_realm=-1;
+            std::vector<uint8_t> stale_bytes;bool stale_looked_up=false;   // start_stale_castle ran in the worker
             std::exception_ptr error;
+        };
+        // No checkpoint for the current saves: the one this build made for the previous saves (shown meanwhile), with the
+        // background preparer for the current ones running. Empty: this start boots itself. The player waits for that
+        // preparer (Start is held), so it starts as soon as the miss is known, beside this process's own start-up.
+        const auto start_stale_castle=[](gdl::CastleBootCache &cache) {
+            std::vector<uint8_t> bytes;
+            if(std::getenv("GDL_NO_STALE_BOOT")||std::getenv("GDL_NO_CASTLE_REFRESH")||std::getenv("GDL_NO_FAST_BOOT"))return bytes;
+            bytes=cache.load_stale();
+            if(bytes.empty())return bytes;
+            if(!gdl::castle_pending_active(cache.file,cache.key)) {
+                // Castle only: the saves changed since the last start, so this session is likely to change
+                // them again, and fly-overs made now beside the player's session (20-35 s of background
+                // emulation, ~120 MB written, 2026-12-17) would be thrown away by the next start. A start
+                // whose saves are still the same makes them at the title (below).
+                unsigned long child=0;
+                if(gdl::castle_refresh_spawn({},false,0,&child,/*flyovers=*/false)==0&&child)gdl::castle_pending_mark(cache.file,cache.key,child);
+                else bytes.clear();   // no preparer: this start boots itself
+            }
+            if(!bytes.empty())gdl::castle_pending_wait(cache.file,cache.key,1);   // the player waits for it: normal priority
+            return bytes;
         };
         std::future<BootPrepResult> boot_prep;
         struct BootPrepGuard {
@@ -2864,7 +2906,7 @@ int gdl_main(int argc,char **argv) {
                 !rtc_given&&rtc_state.empty()&&pic_serial.empty()&&!override_entry&&elf_from_disk&&!prepare_castle;
             const auto exe_path=executable_path(argc?argv[0]:nullptr);
             const auto profile=preload_castle?castle_profile(rtc_seed):std::string();
-            boot_prep=std::async(std::launch::async,[elf_from_disk,disk,rom_zip,preload_castle,save_dir,exe_path,profile]{
+            boot_prep=std::async(std::launch::async,[elf_from_disk,disk,rom_zip,preload_castle,save_dir,exe_path,profile,start_stale_castle]{
                 BootPrepResult r;
                 try {
                     if(elf_from_disk)r.elf_file=gdl::verify_and_read_game_executable(disk);
@@ -2899,6 +2941,7 @@ int gdl_main(int argc,char **argv) {
                             }
                         }
                         if(r.checkpoint_bytes.empty())r.checkpoint_bytes=r.castle_cache.load();
+                        if(r.checkpoint_bytes.empty()){r.stale_looked_up=true;r.stale_bytes=start_stale_castle(r.castle_cache);}
                     } catch(const std::exception &e){std::cerr<<"Castle cache unavailable: "<<e.what()<<'\n';r.castle_configured=false;r.checkpoint_bytes.clear();}
                 }
                 return r;
@@ -3222,6 +3265,7 @@ int gdl_main(int argc,char **argv) {
         std::chrono::steady_clock::time_point stale_next_check{},stale_deadline{};
         std::chrono::steady_clock::time_point castle_heartbeat_next{};   // a preparer's progress mark (castle_pending_heartbeat)
         bool prepared_castle=false;
+        std::future<void> castle_write;   // a played session's checkpoint on its way to the disk
         bool flyover_boot=false; // a player's launch restored a random fly-over checkpoint
         // Fly-over boot checkpoints (2026-11-29): one per attract realm, taken in black at the moment its fly-over would
         // fade in, for the same key as the castle checkpoint. A launch restores a random one (never the last one shown),
@@ -3237,6 +3281,14 @@ int gdl_main(int argc,char **argv) {
             return !castle_cache.key.empty()&&bool(in.read(k.data(),64))&&k==castle_cache.key;
         };
 #ifdef GDL_HAS_SDL
+        // A start that takes longer than this without a picture of the game shows its window anyway (black, the title's
+        // "Loading..." on it): a first start without a checkpoint ran the arcade's boot for 14 s with nothing on screen.
+        constexpr auto kHiddenStart=std::chrono::milliseconds(700);
+        const auto show_waiting_window=[&] {
+            auto black=std::make_shared<gdl::VideoFrame>();
+            black->width=512;black->height=384;black->rgba.assign(512u*384u,0xFF000000u);
+            platform->present_frame(black);platform->request_focus();
+        };
         if(reveal_on_first_frame&&play_saves.active()&&!explicit_persistence&&mod_pack.empty()&&
            !rtc_given&&rtc_state.empty()&&pic_serial.empty()&&!override_entry&&elf_from_disk) {
             try {
@@ -3276,30 +3328,27 @@ int gdl_main(int argc,char **argv) {
                     }
                     if(bytes.empty())bytes=castle_cache.load();
                 }
-                if(bytes.empty()&&!prepare_castle&&!std::getenv("GDL_NO_STALE_BOOT")&&!std::getenv("GDL_NO_CASTLE_REFRESH")&&!std::getenv("GDL_NO_FAST_BOOT")) {
-                    stale_bytes=castle_cache.load_stale();
-                    if(!stale_bytes.empty()) {
-                        if(!gdl::castle_pending_active(castle_cache.file,castle_cache.key)) {
-                            // Castle only: the saves changed since the last start, so this session is likely to change
-                            // them again, and fly-overs made now beside the player's session (20-35 s of background
-                            // emulation, ~120 MB written, 2026-12-17) would be thrown away by the next start. A start
-                            // whose saves are still the same makes them at the title (below).
-                            unsigned long child=0;
-                            if(gdl::castle_refresh_spawn({},false,0,&child,/*flyovers=*/false)==0&&child)gdl::castle_pending_mark(castle_cache.file,castle_cache.key,child);
-                            else stale_bytes.clear();   // no preparer: this start boots itself
-                        }
-                        if(!stale_bytes.empty())gdl::castle_pending_wait(castle_cache.file,castle_cache.key,1);   // the player waits for it: normal priority
-                        phase("castle_stale");
-                    }
+                if(bytes.empty()&&!prepare_castle) {
+                    stale_bytes=preloaded_boot.stale_looked_up?std::move(preloaded_boot.stale_bytes):start_stale_castle(castle_cache);
+                    if(!stale_bytes.empty())phase("castle_stale");
                 }
                 // A background preparer (castle_refresh_spawn) is already booting for these saves: wait for its castle
                 // checkpoint (it goes on to the fly-overs after that) instead of booting a second time beside it.
                 if(bytes.empty()&&stale_bytes.empty()&&!prepare_castle&&gdl::castle_pending_active(castle_cache.file,castle_cache.key)) {
                     gdl::castle_pending_wait(castle_cache.file,castle_cache.key,1);   // a waiting player: normal priority
-                    // The window is still hidden here: a preparer that shows no progress for 15 s (no heartbeat and no
-                    // CPU time: hung) is given up at once and this start boots itself, instead of a blank 60 s.
-                    const auto until=std::chrono::steady_clock::now()+std::chrono::seconds(60);
+                    // A preparer that shows no progress for 15 s (no heartbeat and no CPU time: hung) is given up at once
+                    // and this start boots itself, instead of a wait of 60 s.
+                    const auto wait_began=std::chrono::steady_clock::now(),until=wait_began+std::chrono::seconds(60);
+                    bool waiting_shown=false;
                     while(std::chrono::steady_clock::now()<until) {
+                        // A wait the player would notice: the window comes up, black with the title's "Loading...".
+                        if(!waiting_shown&&std::chrono::steady_clock::now()-wait_began>kHiddenStart&&(headless||!boot_probe)) {
+                            waiting_shown=true;platform->show_title();show_waiting_window();phase("castle_wait_shown");
+                        }
+                        if(waiting_shown) {
+                            if(!platform->pump())return 0;   // closed while waiting: nothing of this start is to be saved yet
+                            platform->present_idle();
+                        }
                         if(castle_cache.stored_key()==castle_cache.key){bytes=castle_cache.load();if(!bytes.empty())break;}
                         if(!gdl::castle_pending_active(castle_cache.file,castle_cache.key)){bytes=castle_cache.load();break;}
                         if(gdl::castle_pending_quiet_seconds(castle_cache.file)>gdl::kCastlePendingQuietLimit) {
@@ -3668,6 +3717,35 @@ int gdl_main(int argc,char **argv) {
                     entry=machine.ctx.pc;network_rebased.store(true);continue;
                 }
 #endif
+#ifdef GDL_HAS_SDL
+                if(r.kind=="castle_checkpoint"&&!prepare_castle) {
+                    // This process booted the arcade itself: a start without a checkpoint, or the new boot after Exit to Menu.
+                    // The saves may be newer than at the start, so the key is made again from the files, after the machine's
+                    // memories were written to them: the checkpoint is stored for exactly the saves it contains. The next
+                    // start makes its own key from the files it finds, so anything saved after this moment only means a miss.
+                    const auto began=std::chrono::steady_clock::now();
+                    try {
+                        if(castle_write.valid())castle_write.get();
+                        const bool party=g_online_saves_held.load()||platform->multiplayer_active()||platform->multiplayer_launched();
+                        const auto failures=play_saves.failures;
+                        if(!party)play_saves.periodic(machine,true);
+                        if(!party&&play_saves.failures==failures&&play_saves.last_cmos.size()==32768&&play_saves.last_pic.size()==256) {
+                            castle_cache.configure(save_dir,executable_path((argc?argv[0]:nullptr)),disk,rom_zip,castle_profile(rtc_seed));
+                            for(auto &c:flyover_caches)c.key=castle_cache.key;
+                            if(castle_cache.stored_key()!=castle_cache.key) {
+                                auto state=std::make_shared<std::vector<uint8_t>>(machine.save_network_state());
+                                // Hashing and writing take a few hundred ms: not on the game's thread.
+                                castle_write=std::async(std::launch::async,[cache=castle_cache,state]{
+                                    try{cache.save(std::move(*state));std::cout<<"Fast boot: saved castle checkpoint"<<std::endl;}
+                                    catch(const std::exception &e){std::cerr<<"Castle cache write skipped: "<<e.what()<<'\n';}
+                                });
+                            }
+                        }
+                    } catch(const std::exception& e){std::cerr<<"Castle cache write skipped: "<<e.what()<<'\n';}
+                    if(boot_probe)std::cout<<"Timing: castle checkpoint took "<<std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now()-began).count()<<" ms of the game thread\n";
+                    entry=machine.ctx.pc;network_rebased.store(true);continue;
+                }
+#endif
                 if(r.kind=="castle_checkpoint") {
                     try {
                         castle_cache.save(machine.save_network_state());
@@ -3887,6 +3965,15 @@ int gdl_main(int argc,char **argv) {
                 }
 #endif
                 if(fast_boot_wanted)g_fast_boot.store(true);
+#ifdef GDL_HAS_SDL
+                // The machine that boots now has the saves of the session so far: its first attract gameplay is the checkpoint
+                // the next start needs (castle_checkpoint above). After New Game a hero is created at once, so it would be
+                // out of date immediately; after a party the saves have only just been put back.
+                // Its game clock goes on from this session's, and the next session's from there: past 6 hours it is left to the
+                // background preparer, whose machine starts at zero.
+                if(castle_configured&&play_saves.active()&&!prepare_castle&&!new_game_wipe&&!leaving_party&&
+                   machine.ctx.cycles<6ull*3600*250000000)capture_castle=true;
+#endif
                 gdl::native_boot_devices(machine);
                 entry=machine.ctx.pc;
                 if(menu_exit)restart_requested.store(false);
@@ -3943,13 +4030,15 @@ int gdl_main(int argc,char **argv) {
             FastLoad fast_load;   // the state of the fast-loading run-ahead (see g_fast_loading_pref)
             std::chrono::steady_clock::time_point restart_deadline{};
             machine.host_poll=[&,pacing_sleep,wall_origin=wall_start,cycle_start=uint64_t(cycle_start),fast_boot_armed=false,boot_gate=gdl::AttractBootGate{},fast_boot_start=uint64_t(0),attract_director=[&]{gdl::AttractDirector d;d.trust_next=flyover_boot;return d;}()]() mutable {
-                if(platform->multiplayer_synchronizing()) {
+                static unsigned split_wait=0;   // polls this party start has waited for split screen to end
+                const bool party_syncing=platform->multiplayer_synchronizing();
+                if(!party_syncing)split_wait=0;   // also after a start that was called off: the next one starts over
+                if(party_syncing) {
                     // Split screen keeps part of its state in guest memory and takes it out at the game's next camera
                     // update: let the game reach it first (about a second at most), or this PC alone would rewrite
                     // the party's state afterwards.
                     // A party's own split state travels with its checkpoint (splitscreen::party_save): only a local
                     // split game (before the first party checkpoint) is switched off first.
-                    static unsigned split_wait=0;
                     // AI companions stay out of a party: the host's leave its game before the checkpoint is taken.
                     unsigned companions_leaving=0;
                     if(!g_online_saves_held.load()) {   // the party's first checkpoint
@@ -4237,7 +4326,8 @@ int gdl_main(int argc,char **argv) {
                         platform->set_select_players(packed);
                     }
                     // HD movies (runtime/movie_playback.h): which movie frame the game shows. Read only.
-                    platform->set_movie_shown(gdl::read_movie_shown([&](uint32_t a){return guest_word(machine,a);},machine.ctx.cycles));
+                    const gdl::MovieShown movie=gdl::read_movie_shown([&](uint32_t a){return guest_word(machine,a);},machine.ctx.cycles);
+                    platform->set_movie_shown(movie);
                     if(!attract_demo_active)hero_roster_poll(machine);   // hero panels / saved-hero cards (read only)
                     gdl::achievements::tracker().set_player_mask(platform->local_human_seats());
                     if(play&&!attract_demo_active)gdl::achievements::tracker().poll([&](uint32_t a){return guest_word(machine,a);});   // read only
@@ -4251,7 +4341,7 @@ int gdl_main(int argc,char **argv) {
                     if(play&&!attract_demo_active)silence_insert_coins_voice(machine);
                     if(play&&!attract_demo_active)retitle_insert_coins_text(machine);
                     if(play&&!attract_demo_active&&!prepare_castle&&input_replay.empty()&&!fast_load.allowed&&!(platform->multiplayer_active()||platform->multiplayer_launched()||platform->multiplayer_synchronizing()))hold_map_for_announcer(machine);
-                    if(play&&!attract_demo_active&&!prepare_castle)console_play_poll(machine,play_saves,platform.get());
+                    if(play&&!attract_demo_active&&!prepare_castle)console_play_poll(machine,play_saves,platform.get(),movie);
                     // split screen is local only and ends with its game: an online party (also opened from the pause menu, which
                     // main never sees) or the attract demo after a game over switches it off
                     if(gdl::splitscreen::party()&&!(platform->multiplayer_active()||platform->multiplayer_launched()||platform->multiplayer_synchronizing())){
@@ -4763,7 +4853,7 @@ int gdl_main(int argc,char **argv) {
                     if(probe_stop_at!=std::chrono::steady_clock::time_point{}&&std::chrono::steady_clock::now()>=probe_stop_at){
                         probe_stop_at={};std::cout<<"Timing: probe hold ended "<<since_start()<<" ms after program start\n";input->request_stop();
                     }
-                    const bool probe_hidden=boot_probe&&probe_hold>0;
+                    const bool probe_hidden=boot_probe&&probe_hold>0&&virtual_pad_script.empty();   // a scripted session needs its menus
                     // Headless runs present through the SDL software renderer, which needs pixels; the GPU
                     // renderer's frames carry none (the picture stays on the GPU), so show the idle screen.
                     const bool no_pixels=frame&&(!frame->width||!frame->height||uint64_t(frame->width)*frame->height!=frame->rgba.size());
@@ -4775,6 +4865,11 @@ int gdl_main(int argc,char **argv) {
                         platform->present_frame(frame);presented=true;
                         if(showing_window)platform->request_focus();
                         if(!first_picture_reported){first_picture_reported=true;std::cout<<"Timing: first picture "<<since_start()<<" ms after program start\n";}
+                    }
+                    else if(platform->waiting_for_first_frame()&&front_end&&(!frame||booting)&&!probe_hidden&&!(boot_probe&&!headless)&&
+                            std::chrono::steady_clock::now()-wall_start>kHiddenStart) {
+                        show_waiting_window();presented=true;
+                        if(boot_probe)std::cout<<"Timing: loading screen "<<since_start()<<" ms after program start\n";
                     }
                     else if(!platform->waiting_for_first_frame()&&(!frame||booting)&&(platform->settings_open()||platform->front_end_screen()!=gdl::FrontEndScreen::None)&&due){
                         platform->present_idle();presented=true;
@@ -4855,6 +4950,7 @@ int gdl_main(int argc,char **argv) {
         if(play_saves.active()&&!g_online_saves_held.load()&&!stale_closed)profile_capture(machine,0xFu);
         const bool profile_saved=gdl::profile::flush();
         play_saves.flush(machine);   // background writes of this session are on disk before the final, synchronous ones
+        if(castle_write.valid())castle_write.wait();
         if(play_saves.active())std::cout<<"Play saves: "<<play_saves.writes<<" periodic writes during the session; writing final state\n";
         // A party's machine state is the host's, not this PC's save (docs/save_game.md): it is never written over it.
         const bool party_state=g_online_saves_held.load()||stale_closed;

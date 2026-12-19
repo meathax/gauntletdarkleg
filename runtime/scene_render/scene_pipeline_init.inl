@@ -447,7 +447,7 @@
                     }
                     break;
                 case 2: fx_init(); break;
-                case 3: pfx_init(); hero_light_init(); break;
+                case 3: pfx_init(); hero_light_init(); hero_carry_init(); break;
                 case 4: sky_init(); break;
                 default: exposure_init(); break;
             }

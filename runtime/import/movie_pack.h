@@ -49,6 +49,8 @@ public:
     PackReader &operator=(const PackReader&)=delete;
     bool open(const std::filesystem::path &path,std::string *why=nullptr);
     bool av1() const {return header_.version==2;}
+    // Before the first decode: a reader for one frame only (no frame threading: one decoder thread instead of up to 12).
+    void single_frame() {single_=true;}
     bool is_open() const {return open_;}
     unsigned frames() const {return header_.frames;}
     unsigned width() const {return header_.width;}
@@ -62,6 +64,7 @@ public:
 private:
     std::ifstream file_;PackHeader header_{};std::vector<uint64_t> offsets_;bool open_=false;
     std::vector<uint8_t> scratch_;
+    bool single_=false;
     // AV1 (version 2)
     std::vector<uint32_t> frame_flags_;
     void *dav1d_=nullptr;     // Dav1dContext

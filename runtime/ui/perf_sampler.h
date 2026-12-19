@@ -71,14 +71,18 @@ struct System {
 class Sampler {
 public:
     void start() {
-        if (thread_.joinable()) return;
+        stop();     // one that halt() left to end by itself
         stop_ = false;
         thread_ = std::thread([this] { perf::name_thread("perf_sampler"); run(); });
     }
-    void stop() {
-        if (!thread_.joinable()) return;
+    // Asks the thread to end without waiting: it may be inside a driver or system counter call for tens of ms.
+    void halt() {
         { std::lock_guard lock(mutex_); stop_ = true; }
         wake_.notify_all();
+    }
+    void stop() {
+        if (!thread_.joinable()) return;
+        halt();
         thread_.join();
         result_ = {};
     }

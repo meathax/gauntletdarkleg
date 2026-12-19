@@ -178,6 +178,15 @@ void poll(const hero_roster::Guest &g) {
     // The aliases themselves travel with each captured frame (capture_aliases), never from this poll: the picture
     // is drawn later than the game runs.
     textures::hud_alias_provider.store(&capture_aliases, std::memory_order_release);
+    // Nobody choosing, and the empty table is already out: nothing to publish (this runs thousands of times a second).
+    static bool published_empty = false;
+    bool choosing = false;
+    for (uint32_t slot = 0; slot < 4; ++slot) {
+        const uint32_t state = g.u32(kPlayers + slot * kPlayerStride + 0xC8u);
+        choosing |= state == 4 || state == 5;
+    }
+    if (!choosing && published_empty) return;
+    published_empty = !choosing;
     std::array<Shown, 4> next{};
     for (int slot = 0; slot < 4; ++slot) {
         const uint32_t state = g.u32(kPlayers + uint32_t(slot) * kPlayerStride + 0xC8u);

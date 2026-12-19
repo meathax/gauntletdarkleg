@@ -973,7 +973,7 @@ private:
     // creates the targets this frame needs; new history targets start without history
     void ensure_targets(const Params& p) {
         const bool need[6] = {true, (pt_enabled_ && p.pt_level > 0) || p.gi_level > 0, p.external_denoiser, p.atmosphere > 0.0f,
-                              p.rt_reflections > 0, c_->has_translucent && p.translucent_shadows > 0 && p.rgb_translucent_shadows};
+                              p.rt_reflections > 0, p.translucent_shadows > 0 && p.rgb_translucent_shadows};   // (with the option, not with the first translucent caster: no allocation in play)
         // reflection filter precision follows the tier (target_format): a change remakes both targets; the old ones may still be
         // read by the frame in flight on the other context, so they are released with this context's next reuse
         const bool refl_full = p.level >= kHigh || p.rt_reflections >= 2 || (pt_enabled_ && p.pt_level > 0);
@@ -982,10 +982,13 @@ private:
             for (int i : {kFiltReflA, kFiltReflB})
                 if (tex_[i]) { c_->dead.push_back(std::move(tex_[i])); tex_[i] = {}; null_target(i); }
         }
-        bool made = false;
-        for (int i = 0; i < kTexCount; ++i)
-            if (!tex_[i] && need[target_set(i)]) { history_ok_ = false; made = true; make_target(i); }   // reset first: a throw part way keeps the rest from reading unmade history
-        if (made) history_ok_ = false;
+        for (int i = 0; i < kTexCount; ++i) {
+            const int set = target_set(i);
+            if (tex_[i] || !need[set]) continue;
+            // the shadow tint and the guides are written and read within a frame: they carry no history to restart
+            if (set != 2 && set != 5) history_ok_ = false;   // reset first: a throw part way keeps the rest from reading unmade history
+            make_target(i);
+        }
     }
     static uint64_t align(uint64_t v, uint64_t a) { return (v + a - 1) / a * a; }
     D3D12_GPU_VIRTUAL_ADDRESS blas_va(const Blas& b) const {

@@ -161,8 +161,10 @@ inline std::shared_ptr<const Index> monster_index() {
 // Returns false when the file is missing, not WebP, or not w*4 x h*4 (or 8x when allow8).
 inline bool decode_webp(const std::filesystem::path& file,uint32_t w,uint32_t h,bool allow8,std::vector<uint8_t>& result,uint32_t& factor) {
 #if defined(GDL_TEXTURE_WEBP)
-    std::ifstream in(file,std::ios::binary);if(!in)return false;
-    const std::vector<uint8_t> data((std::istreambuf_iterator<char>(in)),std::istreambuf_iterator<char>());
+    std::ifstream in(file,std::ios::binary|std::ios::ate);if(!in)return false;
+    const auto size=in.tellg();if(size<=0||size>(std::streamoff(256)<<20))return false;
+    std::vector<uint8_t> data(static_cast<size_t>(size));
+    if(!in.seekg(0).read(reinterpret_cast<char*>(data.data()),std::streamsize(data.size())))return false;
     int iw=0,ih=0;
     if(data.empty()||!WebPGetInfo(data.data(),data.size(),&iw,&ih)||iw<=0||ih<=0)return false;
     const uint32_t rw=uint32_t(iw),rh=uint32_t(ih);

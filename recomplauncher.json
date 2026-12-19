@@ -178,13 +178,18 @@
       "id": "frame-cap",
       "label": "Frame rate",
       "group": "Display",
-      "help": "Original shows the arcade's own 30 FPS. Higher rates add smooth in-between frames without changing game speed.",
+      "help": "Original shows the arcade's own 30 FPS. With the Direct3D renderer, higher rates add smooth in-between frames. Game speed never changes.",
       "choices": [
         { "label": "Uncapped", "set": { "render_cap": "0" } },
         { "label": "Original (30 FPS)", "set": { "render_cap": "30" } },
         { "label": "60 FPS", "set": { "render_cap": "60" } },
+        { "label": "90 FPS", "set": { "render_cap": "90" } },
         { "label": "120 FPS", "set": { "render_cap": "120" } },
-        { "label": "144 FPS", "set": { "render_cap": "144" } }
+        { "label": "144 FPS", "set": { "render_cap": "144" } },
+        { "label": "165 FPS", "set": { "render_cap": "165" } },
+        { "label": "180 FPS", "set": { "render_cap": "180" } },
+        { "label": "240 FPS", "set": { "render_cap": "240" } },
+        { "label": "360 FPS", "set": { "render_cap": "360" } }
       ],
       "defaults": { "render_cap": "0" }
     },

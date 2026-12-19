@@ -8,6 +8,7 @@
 #include "strip_compare.h"
 #include <d3dcompiler.h>
 #include "../perf_hub.h"
+#include "../presentation_clock.h"
 #include "../shader_disk_cache.h"
 #include "../scene_render/scene_pso.h"
 #include <cstdlib>
@@ -384,6 +385,7 @@ public:
         {std::lock_guard lock(mutex_);pending_width_=width;pending_height_=height;resize_pending_=true;}
         SetEvent(wake_);
     }
+    void set_minimised(bool minimised) override {if(minimised_.exchange(minimised)!=minimised)SetEvent(wake_);}
     void display_changed() override {{std::lock_guard lock(mutex_);display_pending_=true;resize_pending_=true;}SetEvent(wake_);}
     // A change of output format (SDR / HDR10 / scRGB) or sync/HDR metadata is applied on the
     // presenter thread by the resize path; pure picture/HUD slider tweaks only redraw. The frame-generation swap chain
@@ -650,6 +652,18 @@ private:
         std::lock_guard lock(mutex_);
         requested_output_=options_.format;hdr_paper_white_=options_.hdr_paper_white;hdr_peak_=options_.hdr_peak;hdr_srgb_=options_.hdr_srgb_decode;
     }
+    bool wants_waitable() const {
+        static const bool vblank=[]{const char* p=std::getenv("GDL_PRESENT_PACING");return p&&std::string(p)=="vblank";}();
+        DeviceProvider& provider=device_provider();
+        return provider.swap_chain_kind()!=SwapChainKind::fsr_frame_generation&&!provider.frame_generation_requested()&&!vblank;
+    }
+    // The current swap chain no longer fits: another provider kind, or one made while DLSS-G was on (no waitable
+    // object) after it was turned off, which would leave the session on the slow vertical-blank pacing.
+    bool swap_chain_outdated() const {
+        if(offscreen_||!swap_chain_)return false;
+        return device_provider().swap_chain_kind()!=kind_||
+               (!(swap_flags_&DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT)&&wants_waitable());
+    }
     void create_swap_chain(uint32_t want_w=0,uint32_t want_h=0) {
         DeviceProvider& provider=device_provider();
         read_output_options();
@@ -671,8 +685,7 @@ private:
             // round 4). Not on the FSR frame-generation swap chain and not while DLSS-G is loaded (Streamline: no
             // waitable object with frame generation; the generator paces). It is what paces the every-refresh
             // path: see run(). GDL_PRESENT_PACING=vblank restores the WaitForVBlank loop for comparison.
-            const char* pacing=std::getenv("GDL_PRESENT_PACING");
-            const bool waitable=kind_!=SwapChainKind::fsr_frame_generation&&!provider.frame_generation_requested()&&!(pacing&&std::string(pacing)=="vblank");
+            const bool waitable=wants_waitable();
             swap_flags_=(tearing_?DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING:0u)|(waitable?DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT:0u);   // no ALLOW_MODE_SWITCH: exclusive keeps the desktop mode
             d.Flags=swap_flags_;
             ok(provider.create_swap_chain(context_->factory,queue_,hwnd_,d,kind_,swap_chain_.put()),"swap chain creation");
@@ -892,7 +905,7 @@ private:
         std::string note;
         const OutputFormat output=choose_output(requested_output_,note);
         DeviceProvider& provider=device_provider();
-        const bool kind_change=!offscreen_&&provider.swap_chain_kind()!=kind_;
+        const bool kind_change=swap_chain_outdated();
         const bool format_change=output!=output_;
         const bool size_change=w&&h&&(w!=width_||h!=height_);
         if(size_change||format_change||kind_change||(want_exclusive_&&!exclusive_&&display)) {
@@ -1007,19 +1020,22 @@ private:
                     options_changed=options_dirty_;options_dirty_=false;
                 }
                 // An options change that switched FSR frame generation (its proxy swap chain) on or off: a new swap chain.
-                if(!resize&&!offscreen_&&options_changed)resize=device_provider().swap_chain_kind()!=kind_;
+                if(!resize&&!offscreen_&&options_changed)resize=swap_chain_outdated();
                 // Streamline came up in the background (deferred start): the next swap chain is its proxy.
                 if(!resize&&!offscreen_) {
                     const uint32_t generation=device_provider().state_generation();
-                    if(generation!=provider_generation_){provider_generation_=generation;resize=device_provider().swap_chain_kind()!=kind_;}
+                    if(generation!=provider_generation_){provider_generation_=generation;resize=swap_chain_outdated();}
                 }
                 if(resize){apply_resize();redraw=true;}
                 // Variable refresh without a frame cap (2026-11-18, perf_pacing): keep the frame rate just
                 // inside the panel's range (the Reflex limiter formula, hz - hz^2/3600: 144 Hz -> 138,
                 // 240 Hz -> 224) so that frames never arrive faster than the display can follow (tearing,
                 // uneven frame times at the top of the range). GDL_VRR_AUTO_CAP=0 turns it off.
-                if(options.sync==SyncMode::vrr&&!options.frame_cap&&!offscreen_&&refresh_hz_>30&&vrr_auto_cap_)
-                    options.frame_cap=unsigned(std::floor(refresh_hz_-refresh_hz_*refresh_hz_/3600.0));
+                // A cap chosen at or above the panel's rate needs it as much as no cap at all.
+                if(options.sync==SyncMode::vrr&&!offscreen_&&refresh_hz_>30&&vrr_auto_cap_) {
+                    const unsigned top=unsigned(std::floor(refresh_hz_-refresh_hz_*refresh_hz_/3600.0));
+                    options.frame_cap=options.frame_cap?std::min(options.frame_cap,top):top;
+                }
                 const bool vsync=options.sync==SyncMode::vsync;
                 // One displayed frame per refresh with vsync: wait for the vertical
                 // blank first, then take the newest image, so at most one frame is
@@ -1031,15 +1047,23 @@ private:
                     WaitForSingleObject(wake_,100);
                     continue;
                 }
+                // Minimised: nothing is seen. The sources keep being drained a few times a second, so that nothing
+                // piles up and the first frame after the restore is current; resize() on the restore wakes the loop.
+                if(minimised_.load(std::memory_order_relaxed)&&!offscreen_&&!capture) {
+                    WaitForSingleObject(wake_,100);
+                    if(minimised_.load(std::memory_order_relaxed)&&Clock::now()-last_present<std::chrono::milliseconds(95))continue;
+                }
                 DeviceProvider& provider=device_provider();
                 frame_generation_=provider.frame_generation_active();
+                overlap_now_=false;
+                vsync_interval_=vsync&&!frame_generation_?vsync_refreshes_per_frame(refresh_hz_,options.frame_cap):1;
                 if(frame_generation_) {
                     // A frame generator doubles the rate (docs/upscalers.md 13): the port renders at half the
                     // display rate at evenly spaced display times and adds no vsync wait of its own. DLSS-G
                     // limits the rendered rate itself (Reflex frame limit from display_rate); otherwise the
                     // frames are spaced by two refreshes here.
                     if(!provider.generator_paces())sleeper_.until(last_present+std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(2.0/refresh_hz_)));
-                } else if(!vsync&&latency_waitable_&&(exclusive_||(every_refresh&&free_waitable_))) {
+                } else if(!vsync&&latency_waitable_&&(exclusive_||(every_refresh&&(free_waitable_||latency_recovered())))) {
                     // Vsync off (immediate, VRR), exclusive or borderless: one frame queued, then render the next as
                     // soon as it is taken (independent flip / tearing: right away; composed: at the compositor's
                     // refresh, where a faster frame would be discarded unseen anyway). Without this wait the borderless
@@ -1051,7 +1075,7 @@ private:
                     // submitted (benchmark 2026-12-05): recording the scene (~15 ms CPU at MAX) then overlaps the GPU
                     // work of the frame before, and the queue stays one frame deep. GDL_PRESENT_WAIT_EARLY=1: wait here.
                     if(wait_early_)latency_wait();else latency_wait_pending_=true;
-                    if(options.frame_cap)wait_frame_cap(options.frame_cap);
+                    if(options.frame_cap)wait_free_cap(options.frame_cap,last_present);
                 } else if(vsync&&every_refresh&&latency_waitable_) {
                     // Every refresh gets a frame: wait until the swap chain has shown the frame queued
                     // before (one frame deep), then build the next one. The frame is then always
@@ -1060,11 +1084,14 @@ private:
                     // waits for the blank before it starts a frame makes every refresh one render
                     // time longer than the panel needs (measured: 12 to 17 ms periods for seconds
                     // after any stall, docs/gpu_live.md round 3).
-                    WaitForSingleObject(latency_waitable_,100);
+                    // Heavy scenes: recording and GPU work one after the other can miss a refresh that each alone
+                    // would make. The wait then moves to just before the submit, as without vsync (choose_overlap).
+                    overlap_now_=choose_overlap(vsync_interval_/refresh_hz_);
+                    if(!overlap_now_)WaitForSingleObject(latency_waitable_,100);
                 } else if(vsync) {
                     if(!vblank_output_||FAILED(vblank_output_->WaitForVBlank()))sleeper_.until(last_present+std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(1.0/refresh_hz_)));
                 } else if(options.frame_cap) {
-                    wait_frame_cap(options.frame_cap);
+                    wait_free_cap(options.frame_cap,last_present);
                 }
                 // Measured at the vertical blank (not at the return of Present, which
                 // is not aligned to the display), so intervals are whole refreshes.
@@ -1121,12 +1148,44 @@ private:
         sleeper_.until(cap_next_);
         cap_next_+=period;
     }
+    // Vsync off with a cap. 30 is the arcade's own picture rate (Original, no in-between frames): the game makes
+    // 30.19 pictures a second, so a 30.00 Hz timer skipped one every five seconds and let the delay creep over a
+    // whole picture. Each picture is presented when it arrives instead; anything else that must be shown
+    // (menu, overlay, resize, the arcade picture while the scene source has none) ends the wait too.
+    void wait_free_cap(unsigned cap,Clock::time_point last_present) {
+        ImageSource* const source=scene_source.load();
+        if(cap!=30||!source||!source->announces_images()) {wait_frame_cap(cap);return;}
+        cap_next_={};
+        const auto soonest=last_present+std::chrono::milliseconds(16),latest=last_present+std::chrono::milliseconds(45);
+        sleeper_.until(soonest);
+        for(;;) {
+            if(source->image_waiting()||(!last_from_b_&&source_exchange().waiting()))return;
+            {
+                std::lock_guard lock(mutex_);
+                if(stop_||resize_pending_||redraw_||overlay_pending_||options_dirty_||(!capture_path_.empty()&&!capture_done_))return;
+            }
+            const auto now=Clock::now();
+            if(now>=latest)return;
+            sleeper_.until(now+std::chrono::milliseconds(1));
+        }
+    }
+    // The wait for the swap chain was given up after three timeouts in a row (a window that is hidden, a long stall).
+    // Asked once a second without waiting, so that the queue is one frame deep again as soon as presents retire.
+    bool latency_recovered() {
+        const auto now=Clock::now();
+        if(now<waitable_probe_)return false;
+        waitable_probe_=now+std::chrono::seconds(1);
+        if(WaitForSingleObject(latency_waitable_,0)!=WAIT_OBJECT_0)return false;
+        latency_taken_=true;   // by the frame about to be made
+        free_waitable_=true;waitable_timeouts_=0;
+        return true;
+    }
     void account_interval(double ms,bool vsync,unsigned cap) {
         static const double edges[PresentStatistics::buckets-1]={2,4,6,8.5,12.5,17.5,25,35,50};
         unsigned bucket=0;while(bucket<PresentStatistics::buckets-1&&ms>=edges[bucket])++bucket;
         // Expected spacing: the refresh with vsync; otherwise the source's own
         // cadence (one scanout, 16.56 ms) or the cap when that is slower.
-        double expected=std::max(vsync?1000.0/refresh_hz_:0.0,16.56);
+        double expected=std::max(vsync?1000.0*vsync_interval_/refresh_hz_:0.0,16.56);
         if(cap)expected=std::max(expected,1000.0/cap);
         std::lock_guard lock(mutex_);
         ++stats_.histogram[bucket];
@@ -1209,6 +1268,7 @@ private:
                 const int64_t row=timing_rows_[k];
                 const uint64_t* t=ticks+size_t(k)*timing_points;
                 auto ms=[&](unsigned a,unsigned b){return t[b]>=t[a]&&timing_frequency_?double(t[b]-t[a])*1000.0/double(timing_frequency_):-1.0;};
+                if(const double g=ms(0,3)*0.001;g>0)gpu_smooth_=gpu_smooth_>0?gpu_smooth_*0.9+g*0.1:g;
                 if(size_t(row)<trace_.size()&&t[3]>t[0]&&timing_frequency_) {
                     TraceRow& tr=trace_[size_t(row)];
                     tr.list_gpu_ms=ms(0,3);tr.source_gpu_ms=ms(0,1);tr.upscale_gpu_ms=ms(1,2);tr.post_gpu_ms=ms(2,3);
@@ -1735,11 +1795,11 @@ private:
         FrameTime time;
         time.frame_index=frame_index_;time.display_hz=refresh_hz_;time.vsync_locked=vsync&&!frame_generation_;
         time.display_interval=frame_generation_?2.0/refresh_hz_:
-            vsync?1.0/refresh_hz_:(options.frame_cap?1.0/options.frame_cap:(free_interval_>0?free_interval_:1.0/60.386));
-        time.display_time=std::chrono::duration<double>(Clock::now().time_since_epoch()).count()+time.display_interval;
+            vsync?vsync_interval_/refresh_hz_:(options.frame_cap?1.0/options.frame_cap:(free_interval_>0?free_interval_:1.0/60.386));
+        time.display_time=std::chrono::duration<double>(Clock::now().time_since_epoch()).count()+time.display_interval*(overlap_now_?2.0:1.0);
         const unsigned slot_index=unsigned(frame_index_%frame_slots);
         Slot& slot=begin_slot();
-        const bool timed=measuring_&&ensure_timing();
+        const bool timed=(measuring_||(vsync&&latency_waitable_))&&ensure_timing();   // vsync: choose_overlap needs the GPU time
         if(timed)list_->EndQuery(timing_heap_.get(),D3D12_QUERY_TYPE_TIMESTAMP,UINT(timing_points*(frame_index_%frame_slots)));
         uint64_t upload_used=0;uint8_t* upload_map=nullptr;
         {
@@ -1937,6 +1997,7 @@ private:
             list_->ResourceBarrier(1,&to_present);
         }
         if(source_b)source_b->end_frame(list_.get(),from_b);
+        last_from_b_=from_b;
         if(upload_map)slot.upload->Unmap(0,nullptr);
         cpu_present_ms_=measuring_?(seconds_now()-cpu_stage_start)*1000.0:-1;
         if(measuring_&&perf::on()) {
@@ -1959,6 +2020,11 @@ private:
             ui.cmd=list_.get();
             stage->set_frame_ui(ui);
         }
+        if(vsync) {
+            const double cpu=seconds_now()-wake_time_;
+            cpu_smooth_=cpu_smooth_>0?cpu_smooth_*0.9+cpu*0.1:cpu;
+            if(overlap_now_)WaitForSingleObject(latency_waitable_,100);
+        }
         if(latency_wait_pending_){latency_wait_pending_=false;latency_wait();}
         provider.before_execute(list_.get());
         ok(list_->Close(),"list Close");
@@ -1971,7 +2037,7 @@ private:
         // exclusive fullscreen tears with plain Present(0); the tearing flag is for windows only
         const bool tear=!vsync&&tearing_&&!exclusive_;
         // DLSS-G presents its frames itself and wants the application's sync interval 0 (the frame limit is Reflex's)
-        const UINT interval=(frame_generation_&&kind_==SwapChainKind::streamline)?0u:(vsync?1u:0u);
+        const UINT interval=(frame_generation_&&kind_==SwapChainKind::streamline)?0u:(vsync?vsync_interval_:0u);
         const double submit_time=measuring_?seconds_now():0;
         // GDL_PRESENT_BENCH=N (measurement, vsync off only): every frame is rendered and executed, only
         // every Nth is presented. Where something outside the program holds Present to the refresh rate
@@ -2195,7 +2261,31 @@ private:
     double wake_time_=0,slot_wait_ms_=0,free_interval_=0;
     bool latency_wait_pending_=false;
     const bool wait_early_=[]{const char* v=std::getenv("GDL_PRESENT_WAIT_EARLY");return v&&*v=='1';}();
+    std::atomic<bool> minimised_{false};
+    unsigned vsync_interval_=1;          // refreshes each frame stays with vsync (frame cap below the display rate)
+    bool last_from_b_=false;             // the last frame showed the scene source's picture
+    Clock::time_point waitable_probe_{};
+    bool latency_taken_=false;
+    // Vsync: whether recording a frame overlaps the GPU work of the one before. One after the other has the lower
+    // latency and is kept while a frame fits; overlapping is chosen only where it saves a whole refresh per frame, and
+    // both changes need a second of steady evidence. GDL_PRESENT_VSYNC_OVERLAP: 0 never, 1 always.
+    bool overlap_=false,overlap_now_=false;
+    int overlap_votes_=0;
+    double cpu_smooth_=0,gpu_smooth_=0;      // seconds
+    const int overlap_env_=[]{const char* v=std::getenv("GDL_PRESENT_VSYNC_OVERLAP");return v&&*v?(*v=='0'?0:1):-1;}();
+    bool choose_overlap(double interval) {
+        if(overlap_env_>=0)return overlap_env_!=0;
+        if(gpu_smooth_<=0||interval<=0)return false;
+        auto refreshes=[&](double seconds){return std::max(1.0,std::ceil(seconds/interval));};
+        const double serial=cpu_smooth_+gpu_smooth_,parallel=std::max(cpu_smooth_,gpu_smooth_);
+        const bool want=overlap_?refreshes(serial*1.12)>refreshes(parallel)     // leave only with room to spare
+                                :refreshes(serial)>refreshes(parallel*1.08);
+        if(want==overlap_)overlap_votes_=0;
+        else if(++overlap_votes_*interval>=1.0){overlap_=want;overlap_votes_=0;}
+        return overlap_;
+    }
     void latency_wait() {
+        if(latency_taken_){latency_taken_=false;return;}
         const DWORD w=WaitForSingleObject(latency_waitable_,exclusive_?100:40);
         if(w==WAIT_TIMEOUT&&!exclusive_){if(++waitable_timeouts_>=3)free_waitable_=false;++waitable_timeouts_total_;}
         else waitable_timeouts_=0;

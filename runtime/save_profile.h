@@ -52,7 +52,9 @@ Summary summarize(const std::vector<uint8_t> &block);
 bool valid_block(const std::vector<uint8_t> &block);
 bool ahead(const std::vector<uint8_t> &candidate,const std::vector<uint8_t> &disk);
 
-// ---- The save. Any thread (one mutex). Every change is written at once (atomic replace).
+// ---- The save. Any thread (one mutex). Heroes made or deleted, New Game and flush() are on the disk when the call
+// returns. Progress during play (touch, note_blocks) is kept in memory at once and written by a background thread,
+// newest state last; until that write has succeeded saved() is false and retry() / flush() still own it.
 // Returns true for a newly initialized folder. Refuse to overwrite an unreadable save.
 bool open(const std::filesystem::path &folder);   // empty: nothing kept on disk (tests, replays)
 std::filesystem::path folder();
@@ -72,8 +74,10 @@ struct Capture {
     bool pending=false;
     std::string local_code{}; // reject stale captures after a delete/recreate (online uses a different key)
 };
-bool note_blocks(const std::vector<Capture> &captures);
-bool flush();                       // retry failed writes even without a new capture
+bool note_blocks(const std::vector<Capture> &captures);   // false: a capture was refused (unknown hero, damaged block)
+bool flush();                       // everything on the disk before this returns; false: it could not be written
+bool saved();                       // nothing waits to be written
+void retry();                       // queue a failed background write again (never waits for the disk)
 void wipe();                        // New Game: no heroes
 uint64_t generation();              // changes with every change (UI refresh)
 

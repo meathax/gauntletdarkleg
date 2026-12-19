@@ -36,9 +36,14 @@
     std::vector<uint8_t> sync_seats;std::map<size_t,size_t> sync_seat_chunks; // guest: table so far, offset -> bytes
     std::unordered_map<std::string,uint64_t> sync_first_begin; // host: first Begin sent to each guest
     std::unordered_map<std::string,bool> sync_kicked;
-    std::unordered_map<std::string,uint64_t> sync_sent_done; // host: when the last checkpoint byte was acknowledged by each guest
+    std::unordered_map<std::string,uint64_t> sync_sent_done; // host: when each guest reported the last checkpoint byte
     std::unordered_map<std::string,size_t> sync_unacked; // host: unacknowledged chunks per guest at the last pump (progress)
     size_t sync_received=0;                              // guest: checkpoint bytes at the last pump (progress)
+    // The guest tells the host how much has really arrived (a further Accepted with offset = bytes so far). The
+    // Internet transport only says what was queued: its send queue can hold a checkpoint that takes minutes to leave.
+    uint64_t sync_total=0,sync_report_next=0;size_t sync_reported=0;  // guest
+    std::unordered_map<std::string,uint64_t> sync_arrived;            // host: bytes each guest reported
+    static constexpr uint64_t kSyncReportMs=500;
     std::unordered_map<std::string,uint64_t> request_sync_ms; // host: when a member's Request last started a sync
     bool sync_abdicate=false; // this PC became the owner without ever running the party's game
     bool send_resume(const std::string& peer,const std::vector<uint8_t>& table) {
@@ -112,7 +117,7 @@
         sync_roster_key.clear();applied_roster_key.clear();sync_authority.clear();sync_ready_next=0;sync_ready_hash=0;
         applied_members.clear();sync_have_begin=false;sync_failed_at=0;sync_retries=0;
         sync_seats.clear();sync_seat_chunks.clear();sync_first_begin.clear();sync_sent_done.clear();sync_kicked.clear();input_heard.clear();sync_abdicate=false;
-        sync_unacked.clear();sync_received=0;request_sync_ms.clear();
+        sync_unacked.clear();sync_received=0;request_sync_ms.clear();sync_arrived.clear();sync_total=sync_report_next=0;sync_reported=0;
     }
     void sync_begin(uint64_t now) {
         const bool migrating=launched_&&!sync_authority.empty()&&sync_authority!=owner_id();
@@ -121,7 +126,7 @@
         sync_state.clear();sync_receiver.clear();sync_offsets.clear();sync_ready.clear();sync_resumed.clear();
         sync_headers.clear();sync_accepted.clear();sync_early_inputs.clear();
         sync_seats.clear();sync_seat_chunks.clear();sync_first_begin.clear();sync_sent_done.clear();sync_kicked.clear();input_heard.clear();
-        sync_unacked.clear();sync_received=0;
+        sync_unacked.clear();sync_received=0;sync_arrived.clear();sync_total=sync_report_next=0;sync_reported=0;
         runtime.stop();runtime_peers.clear();outbound.clear();
         // Monotonic within a host; authority ID scopes it across host migrations.
         sync_epoch=std::max(sync_epoch+1,(now<<16)|(++sync_sequence&65535));
@@ -201,12 +206,17 @@
                 return;
             }
             sync_begin(now);sync_epoch=packet.epoch;sync_authority=peer;
-            try {sync_receiver.begin(packet.total,packet.hash);sync_have_begin=true;transport_send(peer,encode_sync({SyncMessage::Accepted,sync_epoch,0,0,0,local_hero}),true);}
+            try {sync_receiver.begin(packet.total,packet.hash);sync_total=packet.total;sync_have_begin=true;transport_send(peer,encode_sync({SyncMessage::Accepted,sync_epoch,0,0,0,local_hero}),true);}
             catch(const std::exception& ex){sync_failed=true;error=ex.what();}
             return;
         }
         if(!syncing||packet.epoch!=sync_epoch||owner!=sync_authority||sync_failed)return;
         if(packet.kind==SyncMessage::Accepted&&hosting_unlocked()) {
+            if(packet.offset) {   // how much of the checkpoint has arrived: only real, new progress keeps the sync alive
+                auto& arrived=sync_arrived[peer];
+                if(sync_captured&&packet.total==sync_state.size()&&packet.offset>arrived){arrived=packet.offset;sync_started=now;}
+                return;
+            }
             receive_member_hero(peer,packet.payload);
             sync_accepted[peer]=true;
         }
@@ -304,6 +314,10 @@
             // Repeat Ready until Resume arrives, at most four times a second (Begin and
             // Request are paced the same way); every UI pump used to queue a reliable packet
             // and rehash the whole checkpoint.
+            if(sync_have_begin&&sync_receiver.size()>sync_reported&&now>=sync_report_next) {
+                const auto have=sync_receiver.size();sync_report_next=now+kSyncReportMs;
+                if(transport_send(owner,encode_sync({SyncMessage::Accepted,sync_epoch,have,sync_total,0}),true))sync_reported=have;
+            }
             if(sync_guest_ready&&now>=sync_ready_next) {
                 sync_ready_next=now+250;
                 if(!sync_ready_hash)sync_ready_hash=checkpoint_hash(sync_receiver.bytes());
@@ -351,9 +365,9 @@
             // A slow link is not a dead one: while chunks keep leaving and being acknowledged, the sync is alive.
             const auto unacked=transport_unacknowledged(m.id);
             if(offset!=offset_before||unacked!=sync_unacked[m.id]){sync_unacked[m.id]=unacked;sync_started=now;}
-            // The whole state has arrived and the guest answered Begin, yet it never reports Ready (its restore
+            // The whole state has arrived (the guest said so: queued or sent is not arrived) and the guest answered Begin, yet it never reports Ready (its restore
             // hung): remove it rather than hold the party for the rest of the sync timeout.
-            if(offset>=sync_state.size()&&unacked==0&&!sync_ready.count(m.id)) {
+            if(offset>=sync_state.size()&&sync_arrived[m.id]>=sync_state.size()&&!sync_ready.count(m.id)) {
                 auto& done=sync_sent_done[m.id];
                 if(!done)done=std::max<uint64_t>(1,now);
                 else if(now-done>=kSyncReadyMs&&!sync_kicked.count(m.id)) {

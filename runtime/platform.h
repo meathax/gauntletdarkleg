@@ -103,6 +103,7 @@ public:
     void request_focus();
     // Removes the window from the screen while the process finishes (saving).
     void hide();
+    void leave();   // the player closed the game: no window and no sound from now on, while it saves and shuts down
     bool waiting_for_first_frame() const;
     // Diagnostic only: accept controller input although the window is not
     // focused, so an automated check neither needs nor takes the foreground.

@@ -147,6 +147,7 @@ bool PackReader::decode_av1(unsigned index,uint8_t *rgba,size_t stride){
         // frames to catch up after a load) is caught up quickly; pictures still come out in order, one per frame.
         Dav1dSettings st;dav1d_default_settings(&st);
         st.n_threads=int(std::clamp(std::thread::hardware_concurrency()/2u,2u,12u));st.max_frame_delay=4;
+        if(single_){st.n_threads=1;st.max_frame_delay=1;}
         Dav1dContext *c=nullptr;if(dav1d_open(&c,&st)<0)return false;dav1d_=c;
         pending_=new Dav1dData{};
     }

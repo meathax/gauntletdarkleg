@@ -54,6 +54,17 @@ public:
         }
         done_.wait(lock,[&]{return job.finished();});
     }
+    // Returns with the job idle and its result dropped: a job no thread has picked up yet never runs.
+    void cancel(Job& job){
+        if(job.idle())return;
+        {
+            std::unique_lock lock(mutex_);
+            const auto at=std::find(queue_.begin(),queue_.end(),&job);
+            if(at!=queue_.end())queue_.erase(at);
+            else done_.wait(lock,[&]{return job.finished();});
+        }
+        release(job);
+    }
     // The result was taken (or is not wanted): the job can be posted again.
     void release(Job& job){job.state.store(Job::kIdle,std::memory_order_release);}
 private:

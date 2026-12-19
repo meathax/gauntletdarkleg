@@ -13,8 +13,22 @@
 #include <cstring>
 #include <iostream>
 #include <sstream>
+#ifdef _WIN32
+extern "C" {
+__declspec(dllimport) void *__stdcall GetCurrentThread(void);
+__declspec(dllimport) int __stdcall SetThreadPriority(void *thread,int priority);
+}
+#endif
 namespace gdl {
 namespace {
+// The idle first-frame decodes (worker): below normal, so they give way to the start-up work they run beside.
+void background_priority(bool on) {
+#ifdef _WIN32
+    SetThreadPriority(GetCurrentThread(),on?-1/*THREAD_PRIORITY_BELOW_NORMAL*/:0/*THREAD_PRIORITY_NORMAL*/);
+#else
+    (void)on;   // a raised nice value cannot be lowered again there
+#endif
+}
 // A report older than this (game time) no longer counts: MoviePlayFrame advances `elapsed` every logic
 // frame (2 or 3 fields), so a movie that stopped playing is dropped within about 5 fields.
 constexpr uint64_t kStaleCycles=5ull*250000000ull/57ull;
@@ -101,6 +115,8 @@ bool MovieOverlay::want(MovieShown &out,bool decode) const {
 void MovieOverlay::submit(const MovieShown &s){
     // GDL_MOVIE_LOG (launch switch, read once instead of per submitted frame): set = log, "2..." = also probes.
     static const int movie_log=[]{const char *v=std::getenv("GDL_MOVIE_LOG");return !v?0:v[0]=='2'?2:1;}();
+    // No movie before and none now: nothing to update (this is called at every host poll of the game thread).
+    if(!s.valid&&!shown_valid_.load(std::memory_order_relaxed)&&movie_log!=2)return;
     std::lock_guard l(mutex_);
     const bool continuing=shown_.valid&&s.name==shown_.name&&s.cycles>=shown_.cycles;
     if(s.valid&&(!continuing||s.elapsed!=last_elapsed_||s.frame!=shown_.frame||s.fade!=shown_.fade)){
@@ -116,7 +132,7 @@ void MovieOverlay::submit(const MovieShown &s){
         last_reject_=s.reject;last_raw_blit_=s.raw[1];
         std::cout<<"Movie probe: reject "<<s.reject<<" model "<<s.raw[0]<<" blit 0x"<<std::hex<<s.raw[1]<<std::dec<<" frame "<<int32_t(s.raw[2])<<" movie "<<int32_t(s.raw[3])<<" at "<<double(s.cycles)/250000000.0<<" s"<<std::endl;
     }
-    shown_=s;
+    shown_=s;shown_valid_.store(s.valid,std::memory_order_relaxed);
     MovieShown w;
     if(want(w,true))request(w.name,w.frame);
 }
@@ -172,6 +188,7 @@ void MovieOverlay::worker(){
     // The playing movie keeps its reader (an AV1 decoder decodes in order; reopening it means a new start at a key frame);
     // the first frames of the other movies use their own.
     std::unique_ptr<movies::PackReader> play_reader,first_reader;std::string play_name,first_name;std::filesystem::path play_folder,first_folder;
+    bool lowered=false;   // this thread runs below normal priority (a first-frame job)
     std::unique_lock l(mutex_);
     for(;;){
         std::string name;int32_t frame=-1;bool first_job=false;
@@ -193,6 +210,7 @@ void MovieOverlay::worker(){
         if(frames_.empty()){l.unlock();play_reader.reset();first_reader.reset();play_name.clear();first_name.clear();l.lock();continue;}
         const std::filesystem::path folder=folder_;
         l.unlock();
+        if(first_job!=lowered){background_priority(first_job);lowered=first_job;}
         Decoded d;d.name=name;d.frame=frame;
         bool ok=true;std::string why;const auto t_decode=std::chrono::steady_clock::now();
         try{
@@ -200,6 +218,7 @@ void MovieOverlay::worker(){
             auto &reader_folder=first_job?first_folder:play_folder; // a reader of the previous pack folder must not serve the new pack
             if(!reader||reader_name!=name||reader_folder!=folder){
                 reader=std::make_unique<movies::PackReader>();reader_name=name;reader_folder=folder;
+                if(first_job)reader->single_frame();
                 ok=reader->open(folder/(name+".gdlmv"),&why);
             }
             if(ok){

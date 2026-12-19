@@ -91,6 +91,9 @@ public:
         tap_.store(fn, std::memory_order_release);
     }
     void set_paused(bool paused) { paused_.store(paused, std::memory_order_release); }
+    // The player closed the game: everything (arcade sound, HD music and loops, menu sounds) fades out within 60 ms and
+    // stays silent until close(), while the hidden game still saves and shuts down. Any thread.
+    void silence_for_exit() { silenced_.store(true, std::memory_order_release); }
     // Drops every stream and closes the device (before the streams are destroyed at exit).
     void close() {
         std::lock_guard<std::mutex> og(open_m_);
@@ -100,6 +103,8 @@ public:
         std::lock_guard<std::mutex> lk(m_);
         src_.clear();
         paused_.store(false);
+        silenced_.store(false);
+        exit_gain_ = 1.0f;
         mix_ = SDL_AudioSpec{};
         native_ = SDL_AudioSpec{};
         cfg_channels_ = cfg_freq_ = 0;
@@ -181,6 +186,13 @@ private:
             for (size_t i = 0; i < n; ++i) buffer[i] += tmp[i];
         }
         b.limiter_.process(buffer, frames);
+        if (b.silenced_.load(std::memory_order_acquire)) {
+            const float step = spec->freq > 0 ? 1.0f / (0.06f * float(spec->freq)) : 1.0f;
+            for (size_t f = 0; f < frames; ++f) {
+                b.exit_gain_ = std::max(0.0f, b.exit_gain_ - step);
+                for (int c = 0; c < channels; ++c) buffer[f * size_t(channels) + size_t(c)] *= b.exit_gain_;
+            }
+        }
         if (const Tap tap = b.tap_.load(std::memory_order_acquire)) tap(b.tap_user_, buffer, frames, channels, spec->freq);
     }
 
@@ -192,7 +204,8 @@ private:
     int cfg_channels_ = 0, cfg_freq_ = 0;   // what the limiter is configured for (audio thread, under m_)
     std::vector<Source> src_;
     std::vector<float> scratch_;
-    std::atomic<bool> paused_{false};
+    std::atomic<bool> paused_{false}, silenced_{false};
+    float exit_gain_ = 1.0f;   // under m_
     std::atomic<Tap> tap_{nullptr};
     void *tap_user_ = nullptr;
     MasterLimiter limiter_;

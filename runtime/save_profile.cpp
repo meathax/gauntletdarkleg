@@ -1,6 +1,7 @@
 // The single save: see save_profile.h and docs/save_game.md.
 #include "save_profile.h"
 #include "save_health.h"
+#include "save_writer.h"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -16,17 +17,40 @@
 #include <sstream>
 #include <stdexcept>
 #include <string_view>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include "move_file_retry.h"
+#include <io.h>
+#else
+#include <unistd.h>
+#endif
 
 namespace gdl::profile {
 namespace {
-std::mutex mutex;
+std::mutex mutex;                // the save in memory; never held by the background writer
 std::filesystem::path save_folder;
 std::vector<Hero> rows;
 std::string last_name;
 std::set<std::string> retired;   // "INI CODE" of deleted heroes: their passports stay on the disk, never handed out again
 std::atomic<uint64_t> changes{1};   // read every UI tick without the mutex (a save write may hold it)
-std::atomic<bool> dirty{false};
-bool backup_primary=false;
+// Which state is on the disk. Every change takes the next `version`; `written` is set only once that version's file has
+// replaced profile.txt, so "unsaved" lasts until the write has succeeded, whichever thread made it.
+std::atomic<uint64_t> version{0},written{0};
+bool unsaved(){return written.load(std::memory_order_acquire)!=version.load(std::memory_order_acquire);}
+// One file operation at a time. Lock order: mutex, then disk_mutex. A queued older state finds written >= its own
+// version and does nothing, so a background write can never land on top of a newer synchronous one.
+std::mutex disk_mutex;
+bool backup_primary=false;       // profile.txt is a good file worth keeping as profile.txt.bak (disk_mutex)
+bool failure_told=false;         // disk_mutex
+// Its own writer: the results of SaveWriter::get() belong to the arcade's save files (main.cpp, PlaySaves::pump).
+// Function static, so it is destroyed (after finishing its queue) before the state above.
+SaveWriter &writer(){static SaveWriter w;return w;}
 
 uint64_t now_seconds(){return uint64_t(std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count());}
 std::string hex(const std::vector<uint8_t> &b){
@@ -49,9 +73,7 @@ uint64_t checksum(const std::string &body){
     for(unsigned char c:body)hash=(hash^c)*1099511628211ull;
     return hash;
 }
-bool persist_locked(){
-    const auto path=file();
-    if(path.empty()){dirty=false;return true;}
+std::string contents_locked(){
     std::ostringstream out;
     // from_chars reads plain decimal timestamps regardless of the UI locale.
     out.imbue(std::locale::classic());
@@ -60,37 +82,93 @@ bool persist_locked(){
         out<<"hero\t"<<h.name<<'\t'<<h.initials<<'\t'<<h.code<<'\t'<<h.created<<'\t'<<h.used<<'\t'<<(h.pending?1:0)<<'\t'<<(h.block.empty()?std::string("-"):hex(h.block))<<'\n';
     for(const auto &r:retired)out<<"retired\t"<<r<<'\n';
     const auto body=out.str();
-    const std::string text="gdl-profile 1\n# fnv1a64 "+std::to_string(checksum(body))+"\n"+body;
+    return "gdl-profile 1\n# fnv1a64 "+std::to_string(checksum(body))+"\n"+body;
+}
+bool replace_file(const std::filesystem::path &from,const std::filesystem::path &to,std::error_code &ec){
+    ec.clear();
+#ifdef _WIN32
+    // A virus scanner or the indexer may hold a file just written for a moment.
+    if(!move_file_retrying(from.c_str(),to.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH))
+        ec=std::error_code(int(GetLastError()),std::system_category());
+#else
+    std::filesystem::rename(from,to,ec);
+#endif
+    return !ec;
+}
+// On the disk, not only in the system's cache: a power cut after the replacement must not leave an empty file.
+bool write_through(const std::filesystem::path &path,const std::string &text){
+#ifdef _WIN32
+    std::FILE *f=_wfopen(path.c_str(),L"wb");
+#else
+    std::FILE *f=std::fopen(path.c_str(),"wb");
+#endif
+    if(!f)return false;
+    bool ok=std::fwrite(text.data(),1,text.size(),f)==text.size()&&std::fflush(f)==0;
+#ifdef _WIN32
+    ok=ok&&_commit(_fileno(f))==0;
+#else
+    ok=ok&&fsync(fileno(f))==0;
+#endif
+    return std::fclose(f)==0&&ok;
+}
+bool replace_profile(const std::filesystem::path &path,const std::string &text){   // disk_mutex held
     std::error_code ec;
     std::filesystem::create_directories(path.parent_path(),ec);
     auto tmp=path;tmp+=".tmp";
-    std::ofstream f(tmp,std::ios::binary|std::ios::trunc);
-    if(!f)return false;
-    f.write(text.data(),std::streamsize(text.size()));
-    f.close();
-    if(!f){std::filesystem::remove(tmp,ec);return false;}
+    if(!write_through(tmp,text)){if(std::filesystem::is_regular_file(tmp,ec))std::filesystem::remove(tmp,ec);return false;}
     // A failed replacement must leave both the original and any recovery copy intact.
     if(backup_primary){
         auto bak=path;bak+=".bak";
         auto stage=bak;stage+=".tmp";
         std::filesystem::copy_file(path,stage,std::filesystem::copy_options::overwrite_existing,ec);
-        if(!ec)std::filesystem::rename(stage,bak,ec);
+        if(!ec)replace_file(stage,bak,ec);
         if(ec)std::fprintf(stderr,"Save: could not update profile backup: %s\n",ec.message().c_str());
     }
-    std::filesystem::rename(tmp,path,ec);
-    if(ec){std::filesystem::remove(tmp,ec);return false;}
+    if(!replace_file(tmp,path,ec)){std::filesystem::remove(tmp,ec);return false;}
     backup_primary=true;
-    dirty=false;
-    save_health::failed.fetch_and(~save_health::profile);
     return true;
 }
-bool write_locked(bool retry=false){
-    ++changes;
-    if(persist_locked())return true;
-    if(retry)save_health::failed.fetch_or(save_health::profile);
-    if(retry&&!dirty.exchange(true))
-        std::fprintf(stderr,"Save: profile write failed. Progress is in memory only. Retrying.\n");
+// Any thread. True when `state` (or a newer one) is on the disk. `progress`: a failure leaves play progress in memory
+// only, which the player is told (set under the same lock as the success that clears it).
+bool write_file(const std::filesystem::path &path,const std::string &text,uint64_t state,bool progress){
+    std::lock_guard disk(disk_mutex);
+    if(written.load(std::memory_order_acquire)>=state)return true;
+    if(replace_profile(path,text)){
+        failure_told=false;
+        save_health::failed.fetch_and(~save_health::profile);
+        written.store(state,std::memory_order_release);
+        return true;
+    }
+    if(progress){
+        save_health::failed.fetch_or(save_health::profile);
+        if(!failure_told)std::fprintf(stderr,"Save: profile write failed. Progress is in memory only. Retrying.\n");
+        failure_told=true;
+    }
     return false;
+}
+// On this thread: the file holds the present state when this returns true.
+bool persist_locked(bool progress=false){
+    const auto path=file();
+    if(path.empty()){written.store(version.load());return true;}
+    return write_file(path,contents_locked(),version.load(),progress);
+}
+// A change that is only kept if it can be saved (create, delete, New Game): the caller takes it back on false, and the
+// state before it is the current one again.
+bool commit_locked(){
+    const auto before=version.load();
+    ++changes;++version;
+    if(persist_locked())return true;
+    version=before;
+    return false;
+}
+// Progress during play: kept in memory at once, written by the background thread. The newest queued state wins.
+void queue_locked(){
+    const auto path=file();
+    if(path.empty()){written.store(version.load());return;}
+    writer().take_results();   // not used: write_file records what happened
+    writer().submit("profile",[path,text=contents_locked(),state=version.load()]{
+        write_file(path,text,state,true);
+    });
 }
 Hero *find_locked(const std::string &name){
     for(auto &h:rows)if(h.name==name)return &h;
@@ -271,19 +349,22 @@ static bool open_locked(const std::filesystem::path &folder){
         }
         std::fprintf(stderr,"Save: restoring heroes from profile.txt.bak.\n");
     }
+    ++version;   // what is in memory now is in no file yet
     if(!persist_locked())throw std::runtime_error("Cannot initialize hero profile. Check save folder permissions and free space.");
     return fresh;
 }
 bool open(const std::filesystem::path &folder){
     std::lock_guard lock(mutex);
     // Reopening must not discard progress waiting for a successful write.
-    if(dirty.load()&&!persist_locked())
+    if(unsaved()&&!persist_locked())
         throw std::runtime_error("Cannot reopen the hero profile while progress is waiting to be saved.");
     auto previous_folder=std::move(save_folder);
     auto previous_rows=std::move(rows);
     auto previous_last=std::move(last_name);
     auto previous_retired=std::move(retired);
+    // Everything up to `version` is written: queued background writes are void, none can touch the new folder.
     const bool previous_backup=backup_primary;
+    const auto previous_version=version.load();
     try{
         const bool fresh=open_locked(folder);
         ++changes;
@@ -296,6 +377,7 @@ bool open(const std::filesystem::path &folder){
         last_name=std::move(previous_last);
         retired=std::move(previous_retired);
         backup_primary=previous_backup;
+        version=previous_version;
         throw;
     }
 }
@@ -338,7 +420,7 @@ Created create(const std::string &raw){
     if(h.code.empty()){r.error="No passport is left for names starting "+name.substr(0,3)+".";return r;}
     const auto previous_last=last_name;
     rows.push_back(h);if(last_name.empty())last_name=name;
-    if(!write_locked()){
+    if(!commit_locked()){
         rows.pop_back();last_name=previous_last;
         r.error="Could not save hero. Check the save folder and free space.";return r;
     }
@@ -358,7 +440,7 @@ bool remove(const std::string &raw){
         last_name.clear();uint64_t best=0;
         for(const auto &h:rows)if(h.used>=best){best=h.used;last_name=h.name;}
     }
-    if(write_locked())return true;
+    if(commit_locked())return true;
     rows.insert(next,removed);retired.erase(key);last_name=previous_last;
     return false;
 }
@@ -369,10 +451,11 @@ void touch(const std::string &name,bool continue_hero){
     // Newest in the list even when two heroes are played within one second (the list sorts by this).
     uint64_t newest=0;for(const auto &o:rows)if(&o!=h)newest=std::max(newest,o.used);
     const auto used=std::max({now_seconds(),h->used,newest+1});
-    if(h->used==used&&(!continue_hero||last_name==name)&&!dirty.load())return;
+    if(h->used==used&&(!continue_hero||last_name==name)&&!unsaved())return;
     h->used=used;
     if(continue_hero)last_name=name;
-    write_locked(true);
+    ++changes;++version;
+    queue_locked();
 }
 bool note_blocks(const std::vector<Capture> &captures){
     std::lock_guard lock(mutex);
@@ -383,12 +466,19 @@ bool note_blocks(const std::vector<Capture> &captures){
         if(h->block==c.block&&h->pending==c.pending)continue;
         h->block=c.block;h->pending=c.pending;changed=true;
     }
-    return (changed?write_locked(true):!dirty.load())&&accepted;
+    if(changed){++changes;++version;queue_locked();}
+    return accepted;
 }
 bool flush(){
-    if(!dirty.load())return true;
+    if(!unsaved())return true;
     std::lock_guard lock(mutex);
-    return !dirty.load()||persist_locked();
+    return !unsaved()||persist_locked(true);
+}
+bool saved(){return !unsaved();}
+void retry(){
+    if(!unsaved()||!writer().idle())return;
+    std::lock_guard lock(mutex);
+    if(unsaved())queue_locked();
 }
 void wipe(){
     std::lock_guard lock(mutex);
@@ -396,7 +486,7 @@ void wipe(){
     auto old_last=std::move(last_name);
     auto old_retired=std::move(retired);
     rows.clear();last_name.clear();retired.clear();
-    if(!write_locked()){
+    if(!commit_locked()){
         rows=std::move(old_rows);last_name=std::move(old_last);retired=std::move(old_retired);
         throw std::runtime_error("Could not reset hero profile. Check save folder permissions and free space.");
     }

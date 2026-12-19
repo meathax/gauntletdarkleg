@@ -46,9 +46,7 @@ double rendered_pixel_share(const std::string &aa){
 }
 double quality_target_fps(const PcSettings &s,double refresh_hz){
     const double hz=refresh_hz>1?refresh_hz:60.0;
-    double fps=s.interpolation?std::min(hz,kMaxTargetHz):std::min(hz,60.0);
-    if(s.render_cap)fps=std::min(fps,double(s.render_cap));
-    return std::max(fps,1.0);
+    return std::max(std::min(drawn_frame_rate(s,hz),kMaxTargetHz),1.0);
 }
 bool quality_fits(double gpu_ms,double target_fps){
     return gpu_ms>0&&std::isfinite(gpu_ms)&&gpu_ms<=1000.0/target_fps*kQualityHeadroom;

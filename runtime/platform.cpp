@@ -2731,6 +2731,9 @@ bool Platform::pump() {
             if(event.type==SDL_EVENT_RENDER_DEVICE_RESET){ImGui_ImplSDLRenderer3_DestroyDeviceObjects();hud_overlay::device_reset.store(true,std::memory_order_relaxed);}
         }
         if(impl->presenter&&event.window.windowID==SDL_GetWindowID(impl->window)) {
+            if(event.type==SDL_EVENT_WINDOW_MINIMIZED)impl->presenter->set_minimised(true);
+            if(event.type==SDL_EVENT_WINDOW_RESTORED||event.type==SDL_EVENT_WINDOW_MAXIMIZED||event.type==SDL_EVENT_WINDOW_SHOWN||
+               event.type==SDL_EVENT_WINDOW_EXPOSED||event.type==SDL_EVENT_WINDOW_FOCUS_GAINED)impl->presenter->set_minimised(false);
             if(event.type==SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED||event.type==SDL_EVENT_WINDOW_RESIZED||event.type==SDL_EVENT_WINDOW_ENTER_FULLSCREEN||
                event.type==SDL_EVENT_WINDOW_LEAVE_FULLSCREEN||event.type==SDL_EVENT_WINDOW_RESTORED||event.type==SDL_EVENT_WINDOW_MAXIMIZED) {
                 uint32_t w=0,h=0;impl->window_pixels(w,h);
@@ -3379,6 +3382,10 @@ void Platform::set_input_without_focus(bool enabled) {
     SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS,enabled||!impl->focus_known?"1":"0");
 }
 void Platform::hide(){SDL_HideWindow(impl->window);}
+void Platform::leave(){
+    gdl::MasterBus::get().silence_for_exit();
+    hide();
+}
 void Platform::request_focus() {
     // Windows refuses a plain raise from a process that does not own the
     // foreground (for example when a launcher script started the game); the
@@ -3561,7 +3568,10 @@ uint32_t Platform::attach_virtual_gamepad(const std::string &style) {
     }
     return id;
 }
-void Platform::open_host_screen(const std::string &action){impl->host_action(action);}
+void Platform::open_host_screen(const std::string &action){
+    if(action=="close"){SDL_Event e{};e.type=SDL_EVENT_QUIT;SDL_PushEvent(&e);return;}   // scripted tests: the player closes the window
+    impl->host_action(action);
+}
 std::string Platform::players_screen_slots()const{
     if(auto *ps=dynamic_cast<PlayersScreen*>(impl->screen.get())){std::string s;for(auto &x:ps->slots())s+=(x.empty()?"-":"x");return s;}
     return {};

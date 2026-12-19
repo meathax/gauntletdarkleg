@@ -131,7 +131,27 @@ void words(const std::string &text,ImU32 color,float size=ui::size::kBody){
 }
 
 // ---- Synced companion settings for consolidated enhancement controls.
+// The tiers do not all pair a row with the same companions (Low keeps the plain PBR textures, Medium has mist under its
+// plain sky). When the row's value completes a tier, that tier's companions are the right ones, so that putting a row
+// back also puts the preset back.
+bool companions_of_a_tier(gdl::PcSettings &s,const std::string &key){
+    for(int level=0;level<enhancement_levels;++level){
+        gdl::PcSettings tier=s,probe=s;apply_enhancement_level(tier,level);
+        if(key=="material_model"){
+            if(tier.material_model!=s.material_model)continue;
+            probe.material_remaster=tier.material_remaster;probe.pbr_texture_detail=tier.pbr_texture_detail;
+            probe.material_maps=tier.material_maps;probe.transparent_surfaces=tier.transparent_surfaces;
+        }else if(key=="sky_quality"){
+            if(tier.sky_quality!=s.sky_quality)continue;
+            probe.realm_atmosphere=tier.realm_atmosphere;probe.ground_mist=tier.ground_mist;
+        }else return false;
+        if(gdl::match_menu_enhancement_tier(probe).level!=level)continue;
+        s=probe;return true;
+    }
+    return false;
+}
 void sync_companions(gdl::PcSettings &s,const std::string &key){
+    if(companions_of_a_tier(s,key))return;
     if(key=="material_model"){
         const bool pbr=s.material_model=="pbr";
         s.material_remaster=pbr;
@@ -901,9 +921,8 @@ struct PcMenu::Impl {
         }
         lines.push_back({"estimate","Estimate for these settings","About "+fixed(ms,1)+" ms per frame at "+std::to_string(w)+" x "+std::to_string(h)+" ("+basis+")",p.secondary});
         const double hz=perf_valid&&perf.refresh_hz>0?perf.refresh_hz:draft.window_mode=="fullscreen"&&draft.fullscreen_refresh?double(draft.fullscreen_refresh):0.0;
-        // Frames the scene draws each second: one per refresh with smooth motion, the arcade's 30 without; the frame rate limits both.
-        double need=gdl::smooth_motion(draft)?hz:30.0;
-        if(draft.render_cap)need=need>0?std::min(need,double(draft.render_cap)):double(draft.render_cap);
+        // Frames the scene draws each second: the display's (VSync keeps each one for whole refreshes) or the chosen rate.
+        const double need=gdl::drawn_frame_rate(draft,hz);
         if(need>0){
             const double budget=1000.0/need;
             const std::string rate=hz>0&&need==hz?fixed(hz,0)+" Hz":fixed(need,0)+" FPS";
@@ -1073,7 +1092,8 @@ struct PcMenu::Impl {
             });
             setting_row("vsync","VSync","Match screen updates to your display to prevent tearing.",[&](float){if(ui::toggle("##vsync",s.vsync))s.vsync=!s.vsync;});
             // The game logic always runs at the arcade's 30; above Original, Motion smoothing adds the frames in between.
-            setting_row("render_cap","Frame rate","Original shows the arcade's own 30 FPS. Higher rates add smooth in-between frames.",[&](float width){
+            setting_row("render_cap","Frame rate",info.gpu_pipeline?"Original shows the arcade's own 30 FPS. Higher rates add smooth in-between frames. VSync uses the nearest rate your display can show evenly."
+                                                      :"How often the picture is shown. The game always makes the arcade's own 30 pictures a second.",[&](float width){
                 const auto names=gdl::pc_menu_frame_rate_names();
                 int index=0;const unsigned shown=gdl::nearest_render_cap(s.render_cap);
                 for(size_t i=0;i<std::size(gdl::kRenderCaps);++i)if(gdl::kRenderCaps[i]==shown)index=int(i);
@@ -2834,6 +2854,7 @@ void PcMenu::tick(){if(impl->opened)impl->transaction.tick();}
 void PcMenu::draw(){impl->draw();}
 // ---- Options extras (agent options_extras, 2026-11-26)
 void pc_menu_apply_enhancement_level(PcSettings &s,int level){apply_enhancement_level(s,level);}
+void pc_menu_sync_companions(PcSettings &s,const std::string &key){sync_companions(s,key);}
 bool pc_menu_copy_tab(PcSettings &to,const PcSettings &from,int tab){return copy_tab_fields(to,from,tab);}
 bool pc_menu_tab_differs(const PcSettings &a,const PcSettings &b,int tab){
     PcSettings probe=a;

@@ -49,8 +49,22 @@ std::filesystem::path pending_path(const std::filesystem::path& cache) {auto p=c
 }
 
 void castle_pending_mark(const std::filesystem::path& cache,const std::string& key,unsigned long pid) {
-    std::ofstream out(pending_path(cache),std::ios::binary|std::ios::trunc);
-    out<<key<<'\n'<<(pid?pid:current_pid())<<'\n';
+    const auto p=pending_path(cache);
+    const std::string text=key+'\n'+std::to_string(pid?pid:current_pid())+'\n';
+    const auto write=[&](const std::filesystem::path& to){std::ofstream out(to,std::ios::binary|std::ios::trunc);out<<text;out.close();return bool(out);};
+    // Whole or not at all: the preparer marks the file again while the game that started it polls it every 50 ms, and a
+    // moment with an empty file read as "no preparer", which made the game boot a second time itself.
+    auto staged=p;staged+="."+std::to_string(current_pid());
+    if(write(staged)) {
+        std::error_code ec;
+        for(int attempt=0;attempt<50;++attempt) {   // on Windows the rename waits for a reader to close the file
+            std::filesystem::rename(staged,p,ec);
+            if(!ec)return;
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        std::filesystem::remove(staged,ec);
+    }
+    write(p);
 }
 void castle_pending_heartbeat(const std::filesystem::path& cache) {
     const auto p=pending_path(cache);
@@ -133,9 +147,17 @@ std::string program_name(pid_t pid) {
 // 0: no preparer for this key, 1: it finished within the timeout, 2: it is still running.
 int pending_state(const std::filesystem::path& cache,const std::string& key,unsigned timeout_ms) {
     const auto p=pending_path(cache);
-    std::ifstream in(p,std::ios::binary);std::string stored;unsigned long pid=0;
-    if(!(in>>stored>>pid)||stored!=key||!pid||pid==current_pid())return 0;
-    in.close();
+    std::string stored;unsigned long pid=0;
+    for(int attempt=0;;++attempt) {
+        stored.clear();pid=0;
+        {std::ifstream in(p,std::ios::binary);if(in>>stored>>pid)break;}
+        // A file that cannot be read whole is being written or replaced: look again before saying "none". In the middle of
+        // a replacement it can even be missing for an instant, or refuse the question (then `ec` is set).
+        std::error_code ec;const bool there=std::filesystem::exists(p,ec);
+        if(attempt>=(there||ec?9:1))return 0;
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    if(stored!=key||!pid||pid==current_pid())return 0;
 #ifdef _WIN32
     HANDLE process=OpenProcess(SYNCHRONIZE|PROCESS_QUERY_LIMITED_INFORMATION|PROCESS_SET_INFORMATION,FALSE,DWORD(pid));
     if(!process)process=OpenProcess(SYNCHRONIZE|PROCESS_QUERY_LIMITED_INFORMATION,FALSE,DWORD(pid));

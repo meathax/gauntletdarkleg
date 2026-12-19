@@ -1387,6 +1387,7 @@ class Bot final : public gdl::ReplayBot {
     std::unordered_map<uint64_t,uint32_t> nav_fail;   // goal column -> frame until which the map is not asked again
     static uint64_t column_key(int x,int z){return (uint64_t(uint32_t(x))<<32)|uint32_t(z);}
     bool plan(Player &p,Cell goal) {
+        p.deferred=false;   // only a search cut short now counts, not one left over from another goal
         if(p.kept_policy<0)p.kept_columns.clear();
         if(use_nav&&nav.ready) {
             // A goal the map cannot reach (behind a door, on a moving platform) is tried again after 10 s; meanwhile
@@ -1478,7 +1479,7 @@ class Bot final : public gdl::ReplayBot {
     // near one, a moving platform change.
     struct RouteResume {
         bool live=false,mover=false,spread=false,catch_up=false;
-        Cell start=0,goal=0,partial=0,frontier=0;uint64_t ways=0;unsigned flags=0,mover_gen=0;
+        Cell start=0,goal=0,partial=0,frontier=0;int target=0;uint32_t focus=0;uint64_t ways=0;unsigned flags=0,mover_gen=0;
         SearchVisits visits;std::vector<RouteNode> open;
         int expanded=0,budget=0;float remaining=0,frontier_cost=0;
         std::array<Cell,30> lanes{};size_t count=0;
@@ -1513,11 +1514,24 @@ class Bot final : public gdl::ReplayBot {
         const bool patient=sliced&&!p.deck&&(p.roving||p.deferrals<60);
         constexpr int slice_nodes=320;
         const unsigned flags=unsigned(careful(p))|unsigned(homeward(p))<<1|unsigned(p.pickup+1)<<2;
-        auto near=[](Cell a,Cell b){return std::max(std::abs(cell_x(a)-cell_x(b)),std::abs(cell_z(a)-cell_z(b)))<=2&&std::abs(cell_l(a)-cell_l(b))<=5;};
+        // Behind a leader on the run the goal leaves those two cells before a
+        // long search can end, and it would begin again for ever. After a few
+        // slices it may finish for where he was; the next one starts from there.
+        const bool late=p.deferrals>=8&&r.target==p.target&&r.focus==p.focus,overdue=late&&p.deferrals>=30;
+        const int goal_slack=overdue?48:12;   // any way towards him beats standing there
+        auto near=[&](Cell a,Cell b,int late_cells){return std::max(std::abs(cell_x(a)-cell_x(b)),std::abs(cell_z(a)-cell_z(b)))<=(late?late_cells:2)&&std::abs(cell_l(a)-cell_l(b))<=5;};
+        // Doors, blocked steps and items that keep changing (sky-k2) did the same:
+        // for a hundred seconds no search ended. After a second it goes on with
+        // what it knew; a step found shut on the way is marked and replanned.
         // Platforms that never rest (ice-i1) would restart it every tick for
         // ever: after a few slices it carries on, and the walk checks the steps.
-        const bool resume=sliced&&r.live&&near(r.start,start)&&near(r.goal,goal)&&r.flags==flags&&r.ways==ways()&&
+        const bool resume=sliced&&r.live&&near(r.start,start,6)&&near(r.goal,goal,goal_slack)&&r.flags==flags&&(r.ways==ways()||overdue)&&
             (!r.mover||r.mover_gen==mover_gen||p.deferrals>=8);
+        if(sliced&&r.live&&!resume&&party_trace&&log)   // why: 1 hero moved, 2 goal moved, 4 manners, 8 ways, 16 platform
+            log<<"ROUTE_RESTART "<<frames<<' '<<seat+1<<' '<<r.expanded<<' '<<p.deferrals<<' '
+               <<(unsigned(!near(r.start,start,6))|unsigned(!near(r.goal,goal,goal_slack))<<1|unsigned(r.flags!=flags)<<2|
+                  unsigned(r.ways!=ways()&&!overdue)<<3|unsigned(r.mover&&r.mover_gen!=mover_gen&&p.deferrals<8)<<4)<<'\n';
+        const unsigned waited=p.deferrals;
         r.live=false;
         if(resume){start=r.start;goal=r.goal;}
         const bool pilot=!companion&&this->goal=="finish";
@@ -1599,7 +1613,7 @@ class Bot final : public gdl::ReplayBot {
                 slice_spent+=units();
                 p.path.swap(old_path);p.path_at=old_at;
                 p.deferred=true;++p.deferrals;
-                r.live=true;r.start=start;r.goal=goal;r.flags=flags;r.ways=ways();
+                r.live=true;r.start=start;r.goal=goal;r.target=p.target;r.focus=p.focus;r.flags=flags;r.ways=ways();
                 r.expanded=expanded;r.remaining=remaining;r.partial=partial;r.frontier=frontier;r.frontier_cost=frontier_cost;
                 r.budget=budget;r.spread=spread;r.catch_up=catch_up;r.lanes=lanes;r.count=count;
                 r.human_at=human_at;r.human_room=human_room;r.nhumans=nhumans;
@@ -1672,6 +1686,7 @@ class Bot final : public gdl::ReplayBot {
             }
         }
         if(sliced)slice_spent+=units();
+        if(sliced&&waited&&party_trace&&log)log<<"ROUTE_DONE "<<frames<<' '<<seat+1<<' '<<expanded<<' '<<waited<<' '<<resume<<' '<<found<<'\n';
         // Prefer real walkable progress over a straight line through a wall
         // when the full destination exceeds the bounded search.
         if(!found){
@@ -1703,7 +1718,23 @@ class Bot final : public gdl::ReplayBot {
         for(Cell c=reached;c!=start;c=g.find(c)->parent)p.path.push_back(c);
         std::reverse(p.path.begin(),p.path.end());
         // Begun a step or two back: start from where the hero is now.
-        if(here!=start){
+        if(std::max(std::abs(cell_x(here)-cell_x(start)),std::abs(cell_z(here)-cell_z(start)))>2){
+            // Farther on: join the route where it passes the hero, never walk back to its start.
+            size_t join=p.path.size();
+            for(size_t i=0;i<std::min<size_t>(p.path.size(),24);++i){
+                const int dx=cell_x(p.path[i])-cell_x(here),dz=cell_z(p.path[i])-cell_z(here);
+                if(std::max(std::abs(dx),std::abs(dz))>1||std::abs(cell_l(p.path[i])-cell_l(here))>5)continue;
+                if(p.path[i]==here)join=i+1;
+                else if(std::isfinite(nav_step(here,cell_x(p.path[i]),cell_z(p.path[i]),true)))join=i;
+            }
+            if(join==p.path.size()&&(p.path.empty()||p.path.back()!=here)){   // it doesn't: search again from here
+                p.path.swap(old_path);p.path_at=old_at;p.unreachable=false;
+                p.deferred=true;p.deferrals=waited+1;
+                return false;
+            }
+            p.path.erase(p.path.begin(),p.path.begin()+std::ptrdiff_t(join));
+            if(p.path.empty())p.path.push_back(here);
+        }else if(here!=start){
             for(size_t i=0;i<std::min<size_t>(p.path.size(),4);++i)
                 if(p.path[i]==here){p.path.erase(p.path.begin(),p.path.begin()+std::ptrdiff_t(i)+1);break;}
             if(p.path.empty())p.path.push_back(here);
@@ -3730,6 +3761,21 @@ class Bot final : public gdl::ReplayBot {
         m.brain.reset();m.intent={};m.intent.why=why;
         log_intent(index,gap);
     }
+    // A pool slot's creature is gone; the one that takes its place is not "unreachable" because of it.
+    void forget_foe(uint32_t id){
+        for(auto& m:minds){
+            if(!m.lost.empty())m.lost.erase(id);
+            m.brain.forget(id);
+        }
+    }
+    // Companions decide on different ticks (guest frames and the seat only), so the sight tests of a whole
+    // squad never land on one. A decision brought forward (an alarm, a dead target) falls back into step
+    // within 3 to 8 frames.
+    static unsigned next_think(unsigned now,unsigned index){
+        constexpr unsigned phase[4]={1,2,4,0};
+        const unsigned wait=think_every-(now+think_every-phase[index&3])%think_every;
+        return now+(wait<think_every/2?wait+think_every:wait);
+    }
     // No route, or no progress on one. Remember it and decide again.
     void rove_failed(unsigned index,bool no_route=false){
         auto& m=minds[index];
@@ -3842,7 +3888,7 @@ class Bot final : public gdl::ReplayBot {
             m.moved_at=m.closer_at=frames;
         if(walking&&(frames-m.moved_at>60||frames-m.closer_at>300))rove_failed(index);
         if(frames>=m.next){
-            m.next=frames+think_every;
+            m.next=next_think(frames,index);
             view.frame=frames;view.seat=index;
             view.hero_class=int(r32(self+8)&7);view.melee=melee_class(view.hero_class);
             view.self={p.x,p.y,p.z};view.health=p.hp;
@@ -5682,6 +5728,8 @@ class Bot final : public gdl::ReplayBot {
                 // old volleys before a new creature reuses this pool slot.
                 if(companion_mask&&(!type||(action!=1&&action!=8)||type==0x1C||rf(e+0x1E4)<=0)){
                     for(auto& p:pl)if(!p.volleys.empty())p.volleys.erase(e);
+                    // Dead or gone, not merely stunned: what comes next in this slot starts with a clean record.
+                    if(!type||!action||rf(e+0x1E4)<=0)forget_foe(e);
                     continue;
                 }
                 if(type&&r16(e+0x2BA)!=0) {

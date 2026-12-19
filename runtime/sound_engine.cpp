@@ -2192,6 +2192,18 @@ void lower_this_thread() {
     setpriority(PRIO_PROCESS, id_t(syscall(SYS_gettid)), 10);  // per thread on Linux; threads made by it inherit it
 #endif
 }
+// The exit waits for a lowered thread: at its low priority on a busy PC it did not even reach its next cancel check within
+// the 10 s the exit allows (2026-12-19), and the process had to be ended by force.
+void raise_thread(std::thread &t) {
+#ifdef _WIN32
+    void *const handle = reinterpret_cast<void *>(t.native_handle());
+    SetThreadPriority(handle, 0 /*THREAD_PRIORITY_NORMAL*/);
+    struct { unsigned long version, control_mask, state_mask; } throttling{1u, 0x1u, 0x0u};
+    SetThreadInformation(handle, 3 /*ThreadPowerThrottling*/, &throttling, sizeof throttling);
+#else
+    (void)t;   // a raised nice value needs a privilege to lower again
+#endif
+}
 unsigned decode_threads(size_t jobs) {
     const unsigned hw = std::max(1u, std::thread::hardware_concurrency());
     return std::max(1u, std::min<unsigned>(std::clamp(hw / 4u, 2u, 8u), unsigned(jobs)));
@@ -2208,14 +2220,17 @@ bool decode_vorbis_jobs(std::vector<VorbisJob> &jobs, std::string &why) {
         for (size_t i; !failed.load(std::memory_order_relaxed) && (i = next.fetch_add(1)) < jobs.size();) {
             if (g_load_cancel.load(std::memory_order_relaxed)) { std::lock_guard<std::mutex> l(m); if (!failed.exchange(true)) why = "load cancelled (the game is closing)"; break; }
             std::string w;
-            if (!decode_vorbis(jobs[i], w)) { std::lock_guard<std::mutex> l(m); if (!failed.exchange(true)) why = w; }
+            bool ok = false;
+            try { ok = decode_vorbis(jobs[i], w); } catch (const std::exception &e) { w = std::string("cannot decode a clip: ") + e.what(); }
+            if (!ok) { std::lock_guard<std::mutex> l(m); if (!failed.exchange(true)) why = w; }
         }
     };
     const unsigned n = decode_threads(jobs.size());
     std::vector<std::thread> pool;
-    for (unsigned i = 1; i < n; ++i) pool.emplace_back([&] { lower_this_thread(); work(); });
+    // Without a further thread (none left on this PC) the ones there are do the work.
+    try { for (unsigned i = 1; i < n; ++i) pool.emplace_back([&] { lower_this_thread(); work(); }); } catch (const std::exception &) {}
     work();
-    for (auto &t : pool) t.join();
+    for (auto &t : pool) { if (g_load_cancel.load(std::memory_order_relaxed)) raise_thread(t); t.join(); }
     return !failed;
 }
 struct Writer {
@@ -2258,6 +2273,7 @@ struct Reader {
         }
         const uint32_t bytes = get<uint32_t>();
         if (!ok || bytes > (1u << 28) || bytes > left() || channels == 0 || n % channels) { ok = false; return; }
+        if (g_load_cancel.load(std::memory_order_relaxed)) { ok = false; return; }   // the game is closing: not the rest of the file first
         VorbisJob j{&v, channels, std::string(bytes, char(0)), version == 3};
         if (!in.read(j.ogg.data(), bytes)) { ok = false; return; }
         jobs->push_back(std::move(j));
@@ -2379,6 +2395,7 @@ bool SoundEngine::load_pack(const std::string &path, std::string &error) {
     }
     for (const auto &b : beds) for (int id : b.clips) if (id < 0 || uint32_t(id) >= nbed_clips) r.ok = false;
     char end[4] = {};
+    if (!r.ok && g_load_cancel.load(std::memory_order_relaxed)) { error = "load cancelled (the game is closing): " + path; return false; }
     if (!r.ok || !in.read(end, 4) || std::memcmp(end, "END1", 4) != 0) { error = "corrupt or truncated sound pack: " + path; return false; }
     for (const auto &c : clips) if (c.pcm.empty() || c.pcm.size() % c.channels) { error = "corrupt sound pack clip: " + path; return false; }
     if (std::string why; !decode_vorbis_jobs(jobs, why)) { error = why + ": " + path; return false; }
@@ -2900,7 +2917,12 @@ void start_load(HostEngine &h, const std::string &path) {
         std::string error;
         std::vector<std::string> warnings;
         const auto t0 = std::chrono::steady_clock::now();
-        const bool ok = engine->load_map(path, error, &warnings);
+        // Nothing may leave this thread as an exception (it would end the game): a pack that claims more memory than
+        // there is, or too little memory for the 858 MB of clips, is a map that does not load.
+        bool ok = false;
+        try { ok = engine->load_map(path, error, &warnings); }
+        catch (const std::exception &e) { error = std::string("cannot load ") + path + ": " + e.what(); }
+        if (!ok) engine.reset();
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         for (const auto &w : warnings) std::fprintf(stderr, "sound map: %s\n", w.c_str());
         if (ok) {
@@ -2996,7 +3018,7 @@ void sound_engine_shutdown() {
     g_load_cancel.store(true, std::memory_order_relaxed);  // a load still decoding stops at its next clip
     std::thread loader;
     {auto &h = host(); std::lock_guard<std::mutex> lock(h.m); loader = std::move(h.loader);}
-    if (loader.joinable()) loader.join();
+    if (loader.joinable()) { raise_thread(loader); loader.join(); }
 }
 
 bool sound_engine_active() {

@@ -28,7 +28,6 @@
     unsigned exposure_slot = 0, pane_slot = 0;   // pane_slot: set_pane_window
     unsigned exposure_key = 0;                   // exposure history: 0 whole picture, 1 + player of the pane
     unsigned sky_pane_slot = 0, fog_pane_slot = 0;
-    unsigned rt_pane_slot = 0;                   // pane_slot of the last RT frame (its history is that view's)
     void exposure_use_slot(unsigned s) {
         if (s == exposure_slot) return;
         ExposureHistory& a = exposure_hist[exposure_slot];
@@ -143,7 +142,7 @@
         }
 
         // ---- passes
-        copy_destination_for_read();                     // single-sample copy of the 3D picture so far (resolve with MSAA)
+        copy_destination_for_read(glow ? -1 : 2);        // single-sample copy of the 3D picture so far (resolve with MSAA); the glow reads the whole target
         exposure->meter(cmd.get(), ctx_index, k, srv_gpu(kSrvDst), new_tables ? exposure_table : nullptr);
         exposure->bind(cmd.get(), ctx_index, srv_gpu(kSrvDst), srv_gpu(kSrvWhite));
         if (glow) {

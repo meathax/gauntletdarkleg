@@ -141,6 +141,12 @@
         const float wy0 = win_y0(v), wy1 = std::min(384.0f, v.clip_ymax);
         s.window[0] = std::floor(wx0 * kx + 0.5f); s.window[2] = std::min(static_cast<float>(opt.width), std::floor(wx1 * kx + 0.5f));
         s.window[1] = std::floor((384.0f - wy1) * ky + 0.5f); s.window[3] = std::min(static_cast<float>(opt.height), std::floor((384.0f - wy0) * ky + 0.5f));
+        if (pane_on) {   // split screen: beyond the pane nothing is drawn, and the passes would take it for open sky
+            uint32_t w[4];
+            for (int k = 0; k < 4; ++k) w[k] = static_cast<uint32_t>(std::max(0.0f, s.window[k]));
+            pane_window(w);
+            for (int k = 0; k < 4; ++k) s.window[k] = static_cast<float>(w[k]);
+        }
         // scale of the scene: view depth of the players (the playfield the camera frames); without players (no active player in the
         // snapshot) the median object depth: conservative, only clearly far art is treated as far (mount-b2: median 26, a near view)
         float focus = 0.0f;
@@ -210,7 +216,7 @@
         if (sky_done) return;
         sky_done = true;
         if (!sky_ready) return;
-        copy_destination_for_read();
+        copy_destination_for_read(1);                    // every read is clamped to the window (sky_prepare)
         const bool use_dsv = sky->uses_depth_test();
         const D3D12_RESOURCE_STATES read_st = (use_dsv ? D3D12_RESOURCE_STATE_DEPTH_READ : D3D12_RESOURCE_STATE_COMMON) |
                                               D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;

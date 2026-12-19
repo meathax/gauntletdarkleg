@@ -67,6 +67,9 @@ public:
     unsigned local_player() const;
 
     bool send(const std::string& peer,const std::vector<std::uint8_t>& bytes,bool reliable);
+    // Bulk data (checkpoint chunks): true while the SDK's send queue has room to spare. It holds 5 MiB and
+    // refuses everything, control messages too, once full; a checkpoint is about 19 MB.
+    bool bulk_ready() const;
     bool broadcast(const std::vector<std::uint8_t>& bytes,bool reliable);
     std::vector<EosPacket> take_packets();
 

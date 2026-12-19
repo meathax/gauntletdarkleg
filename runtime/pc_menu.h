@@ -113,6 +113,8 @@ PcSettings pc_menu_preview_settings(const PcSettings &saved,const PcSettings &dr
 // ---- Options extras (agent options_extras, 2026-11-26).
 // The Enhancements preset levels 0 Off .. 3 High (High: every enhancement at its maximum), and the level `s` matches (-1 Custom).
 void pc_menu_apply_enhancement_level(PcSettings &s,int level); // pc_menu_enhancement_level is declared above
+// What choosing a value in row `key` also sets (for tests).
+void pc_menu_sync_companions(PcSettings &s,const std::string &key);
 // Revert tab / Restore defaults for this tab: copies the options shown on tab `tab` (0 General, 1 Enhancements, 2 Audio,
 // 3 Controls, including their companion keys) from `from` into `to` and nothing else. False for a tab without options.
 bool pc_menu_copy_tab(PcSettings &to,const PcSettings &from,int tab);

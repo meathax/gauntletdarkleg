@@ -13,6 +13,14 @@
 #endif
 #include <windows.h>
 #include <winhttp.h>
+#else
+#include <cerrno>
+#include <csignal>
+#include <fcntl.h>
+#include <spawn.h>
+#include <sys/wait.h>
+#include <unistd.h>
+extern char **environ;
 #endif
 
 #ifndef GDL_RELEASE_VERSION
@@ -135,16 +143,59 @@ std::string fetch(){
     return body;
 }
 #else
+// Linux and macOS ship curl; when it is missing nothing is shown. The child is started directly (no shell), so that
+// ~UpdateChecker can end it at once instead of waiting for the time limit of a dead network.
+std::mutex g_net_mutex;
+pid_t g_child=-1;      // the running curl, not reaped yet (so the id cannot belong to another process)
+bool g_abort=false;
+void abort_fetch(){
+    std::lock_guard<std::mutex> lock(g_net_mutex);
+    g_abort=true;
+    if(g_child>0)kill(g_child,SIGKILL);
+}
+
 std::string fetch(){
-    // Linux and macOS ship curl; when it is missing the command fails and nothing is shown.
     std::string body;
-    const std::string command=std::string("curl -fsSL -m 8 -A ")+kAgent+" -H 'Accept: application/vnd.github+json' 'https://"+kHost+kPath+"' 2>/dev/null";
-    FILE *pipe=popen(command.c_str(),"r");
-    if(!pipe)return body;
-    char buffer[4096];
-    size_t n;
-    while((n=fread(buffer,1,sizeof(buffer),pipe))>0&&body.size()<(4u<<20))body.append(buffer,n);
-    if(pclose(pipe)!=0)body.clear();
+    int ends[2];
+    if(pipe(ends)!=0)return body;
+    fcntl(ends[0],F_SETFD,FD_CLOEXEC);fcntl(ends[1],F_SETFD,FD_CLOEXEC);
+    posix_spawn_file_actions_t actions;
+    posix_spawn_file_actions_init(&actions);
+    posix_spawn_file_actions_addopen(&actions,0,"/dev/null",O_RDONLY,0);
+    posix_spawn_file_actions_adddup2(&actions,ends[1],1);
+    posix_spawn_file_actions_addopen(&actions,2,"/dev/null",O_WRONLY,0);
+    std::string url=std::string("https://")+kHost+kPath;
+    std::string words[]={"curl","-fsSL","--connect-timeout","5","-m","8","-A",kAgent,"-H","Accept: application/vnd.github+json",url};
+    std::vector<char*> argv;
+    for(auto &w:words)argv.push_back(w.data());
+    argv.push_back(nullptr);
+    pid_t child=-1;
+    {
+        std::lock_guard<std::mutex> lock(g_net_mutex);
+        if(!g_abort&&posix_spawnp(&child,"curl",&actions,nullptr,argv.data(),environ)==0)g_child=child;
+        else child=-1;
+    }
+    posix_spawn_file_actions_destroy(&actions);
+    close(ends[1]);
+    if(child>0){
+        char buffer[4096];
+        while(body.size()<(4u<<20)){
+            const ssize_t n=read(ends[0],buffer,sizeof(buffer));
+            if(n<0&&errno==EINTR)continue;
+            if(n<=0)break;
+            body.append(buffer,size_t(n));
+        }
+    }
+    close(ends[0]);
+    if(child>0){
+        siginfo_t info{};
+        while(waitid(P_PID,id_t(child),&info,WEXITED|WNOWAIT)!=0&&errno==EINTR){}
+        std::lock_guard<std::mutex> lock(g_net_mutex);   // reaped and forgotten together: abort_fetch never signals a reused id
+        int status=0;
+        while(waitpid(child,&status,0)<0&&errno==EINTR){}
+        g_child=-1;
+        if(!WIFEXITED(status)||WEXITSTATUS(status)!=0)body.clear();
+    }
     return body;
 }
 #endif
@@ -226,9 +277,7 @@ bool release_has_platform_asset(const std::string &json,const std::string &token
 }
 
 UpdateChecker::~UpdateChecker(){
-#ifdef _WIN32
     if(worker_.joinable())abort_fetch();   // quitting must not wait for a dead network
-#endif
     if(worker_.joinable())worker_.join();
 }
 

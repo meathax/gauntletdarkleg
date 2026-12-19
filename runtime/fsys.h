@@ -80,6 +80,8 @@ public:
     // Raw disk reads for a future IDE adapter; the original image is always read-only.
     void read_raw(uint64_t offset, void* output, size_t length) const;
     uint64_t image_size() const noexcept { return image_size_; }
+    // Reads come from a mapping of the image: concurrent readers never wait for each other.
+    bool mapped() const noexcept { return mapped_.data != nullptr; }
     uint64_t image_bytes() const noexcept { return image_size_; }
     size_t record_count() const noexcept { return records_.size(); }
     size_t file_count() const noexcept;

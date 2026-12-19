@@ -276,7 +276,7 @@ void Overlay::toggle() {
     impl_->lines.clear(); impl_->window = {}; impl_->system = {};
     impl_->gpu_total = impl_->gpu_share = 0; impl_->scale = 1; impl_->taken = perf::now_seconds();
     perf::hub().enable(on_);
-    if (on_) impl_->sampler.start(); else impl_->sampler.stop();
+    if (on_) impl_->sampler.start(); else impl_->sampler.halt();
 }
 void Overlay::draw(const Session& session) {
     if (!on_) return;

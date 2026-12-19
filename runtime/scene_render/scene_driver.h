@@ -139,6 +139,12 @@ public:
 
     const DriverStats& stats() const { return stats_; }
     DriverOptions& options() { return opt_; }
+    // Interpolation and latency changed while running (frame rate setting): the display servo finds its place again at
+    // the next capture; captures, the renderer and its histories stay.
+    void set_timing(bool interpolate, float latency_fields) {
+        opt_.interpolate = interpolate; opt_.latency_fields = latency_fields;
+        offset_valid_ = false; cur_valid_ = false;
+    }
     uint32_t captures_held() const { return count_; }
     // [title camera] Cinematic title camera (title_camera.h): enable / target set by the caller; applied to each displayed
     // frame in present() with the display time in seconds (display_fields / field rate).

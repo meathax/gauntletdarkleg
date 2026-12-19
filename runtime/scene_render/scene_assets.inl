@@ -965,10 +965,18 @@
     void prop_warm() {            // render thread, once, when the game's first textures are adopted
         if (prop_thread.joinable()) return;
         prop_thread = std::thread([this] {
+            gdl::perf::name_thread("texture_builders");
+#ifdef _WIN32
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);     // it runs beside the title's start
+#endif
             for (size_t i = 0; !prop_stop.load(); ++i) {
                 const PropModel* m = props.model(i);
                 if (!m) break;
-                if (!m->albedo.empty() && m->tex_w && m->tex_h) prop_prepared(kPropTextureBase | static_cast<uint32_t>(i), *m, true);
+                if (m->albedo.empty() || !m->tex_w || !m->tex_h) continue;
+                // One that fails here (memory, a lost device) is left to the frame that needs it, which reports its errors;
+                // out of this thread the exception would end the process.
+                try { prop_prepared(kPropTextureBase | static_cast<uint32_t>(i), *m, true); }
+                catch (const std::exception& e) { std::fprintf(stderr, "SCENE PROPS: texture %zu not prepared ahead (%s)\n", i, e.what()); }
             }
         });
     }

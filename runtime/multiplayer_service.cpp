@@ -140,7 +140,27 @@ bool placeholder_name(const std::string& id,const std::string& name) {
 struct MultiplayerService::Impl {
     enum class Transport {None,Lan,Eos};
 
-    mutable std::mutex mutex;
+    // The service mutex. Its unlock first publishes the flags the game thread asks for many times per host poll
+    // (active, synchronizing, launched), so those getters need no lock: the network thread holds it through a whole
+    // pump. Every change to these flags happens under this mutex, so a getter returns what one that locked just before
+    // the current holder would have. One word, so the flags of one locked section always appear together.
+    static constexpr std::uint32_t kActive=1,kSyncing=2,kLaunched=4;
+    std::atomic<std::uint32_t> published{0};
+    class PublishingMutex {
+    public:
+        explicit PublishingMutex(Impl& owner):owner_(owner){}
+        void lock(){mutex_.lock();}
+        bool try_lock(){return mutex_.try_lock();}
+        void unlock(){owner_.publish_flags();mutex_.unlock();}
+    private:
+        Impl& owner_;
+        std::mutex mutex_;
+    };
+    mutable PublishingMutex mutex{*this};
+    void publish_flags() noexcept {
+        const std::uint32_t now=(runtime.active()?kActive:0u)|(syncing?kSyncing:0u)|(launched_?kLaunched:0u);
+        if(published.load(std::memory_order_relaxed)!=now)published.store(now);
+    }
     std::string build_id,player_name=default_player_name(),status="Choose LAN or Internet multiplayer";
     std::string error;
     Transport transport=Transport::None;
@@ -361,6 +381,9 @@ struct MultiplayerService::Impl {
     }
     // Checkpoint chunks: may another one go to this peer now (LAN: its congestion window; EOS paces itself)?
     bool transport_bulk_ready(const std::string& peer) const {
+#ifdef GDL_HAS_EOS
+        if(transport==Transport::Eos&&eos)return eos->bulk_ready();
+#endif
         return transport!=Transport::Lan||lan.bulk_ready(peer);
     }
     std::size_t transport_unacknowledged(const std::string& peer) const {
@@ -1402,8 +1425,7 @@ bool MultiplayerService::hosting() const {
 }
 
 bool MultiplayerService::synchronizing() const {
-    std::lock_guard lock(impl_->mutex);
-    return impl_->syncing;
+    return (impl_->published.load()&Impl::kSyncing)!=0;   // published at every unlock of the service mutex
 }
 void MultiplayerService::checkpoint_work(const std::function<std::vector<uint8_t>()>& capture,
                                          const std::function<void(const std::vector<uint8_t>&)>& restore) {
@@ -1456,13 +1478,11 @@ void MultiplayerService::checkpoint_work(const std::function<std::vector<uint8_t
     }
 }
 bool MultiplayerService::active() const {
-    std::lock_guard lock(impl_->mutex);
-    return impl_->runtime.active();
+    return (impl_->published.load()&Impl::kActive)!=0;
 }
 
 bool MultiplayerService::launched() const {
-    std::lock_guard lock(impl_->mutex);
-    return impl_->launched_;
+    return (impl_->published.load()&Impl::kLaunched)!=0;
 }
 
 unsigned MultiplayerService::local_player() const {

@@ -350,7 +350,7 @@ bool ProfileScreen::process_event(const SDL_Event &event) {
         else for (size_t i = 0; i < row_rects_.size() && i < rows_.size(); ++i) if (inside(row_rects_[i], x, y)) { row_ = int(i); choose_row(); break; }
         return true;
     }
-    case SDL_EVENT_MOUSE_WHEEL: if (mode_ == Mode::List && !modal) move_row(event.wheel.y > 0 ? -1 : 1); return true;
+    case SDL_EVENT_MOUSE_WHEEL: if (mode_ == Mode::List && !modal && event.wheel.y != 0) move_row(event.wheel.y > 0 ? -1 : 1); return true;
     case SDL_EVENT_KEY_UP: case SDL_EVENT_TEXT_INPUT: case SDL_EVENT_TEXT_EDITING:
     case SDL_EVENT_GAMEPAD_BUTTON_UP: case SDL_EVENT_MOUSE_BUTTON_UP: return true;
     default: return false;

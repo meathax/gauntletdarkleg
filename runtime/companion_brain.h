@@ -139,6 +139,8 @@ public:
     BrainTuning tune;
 
     void reset() {const BrainTuning keep=tune;*this=Brain{};tune=keep;}
+    // A foe's id is its pool slot: the next creature there is another one.
+    void forget(std::uint32_t id) {for(auto& e:shunned)if(e.id==id)e={};}
 
     Intent decide(const View& v) {
         if(started&&v.frame<last_frame)reset();          // a save state was loaded

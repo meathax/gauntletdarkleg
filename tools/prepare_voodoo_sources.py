@@ -108,6 +108,13 @@ def main():
                     new=f'setup_math::subpixel({tmu}.{field}(), dx, dy, {tmu}.{gx}(), {tmu}.{gy}())'
                     if value.count(old)!=1:raise ValueError('Pinned TMU subpixel expression changed')
                     value=value.replace(old,new);setup_changes.append({'function':name,'old':old,'new':new,'count':1})
+            # A count-only triangle never reads its textures (RasterRenderer::texels_needed): do not build their tables.
+            # The TMU stays dirty, so the next triangle or texture download that does read them prepares it then.
+            for unit in (0,1):
+                old=f'poly.tex{unit} = &m_tmu[{unit}].prepare_texture(*m_renderer.get());'
+                new=f'poly.tex{unit} = m_renderer->texels_needed() ? &m_tmu[{unit}].prepare_texture(*m_renderer.get()) : nullptr;'
+                if value.count(old)!=1:raise ValueError('Pinned triangle texture preparation changed')
+                value=value.replace(old,new);setup_changes.append({'function':name,'old':old,'new':new,'count':1,'purpose':'No texture tables for count-only triangles.'})
         note='owner-name adaptation only'
         if name in ('voodoo_2_device::setup_and_draw_triangle','voodoo_1_device::triangle'):
             note='owner-name and defined setup-math adaptation; see voodoo_portability.json'

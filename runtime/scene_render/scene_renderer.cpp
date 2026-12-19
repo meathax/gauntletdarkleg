@@ -35,6 +35,7 @@
 #include "hero_ensemble.h"
 #include "hero_carry.h"
 #include "hero_lanes.h"
+#include "hero_store.h"
 #include "hero_physics_signal.h"
 #include "scene_shaders.h"
 #include "scene_state.h"
@@ -1262,12 +1263,13 @@ struct SceneRenderer::Impl {
             gdl::pso::BuildScope building;      // pipelines made past this scope are "late" (scene_pso.h)
             init();
         }
+        hero_warm();
         gdl::pso::library().save();             // the library file, when this start stored anything new
         pass_profiler_open();                  // open only after successful renderer initialization
     }
     ~Impl() {
         try { gdl::pso::library().save(); } catch (...) {}
-        character_close(); prop_close();
+        character_close(); prop_close(); hero_close();
         try { wait(); read_gpu_time(); } catch (...) {}
         pass_profiler_close();
     }
@@ -1540,8 +1542,20 @@ struct SceneRenderer::Impl {
         cmd->ResourceBarrier(2, b);
         ++stats.copies;
     }
-    void copy_destination_for_read() {
+    // margin >= 0: the caller draws only inside the shown window and reads the copy at most this many pixels from the pixel drawn.
+    // A split-screen pane then copies its own rectangle, not the whole target once per pane.
+    void copy_destination_for_read(int margin = -1) {
         if (opt.msaa == 1) {
+            if (pane_on && margin >= 0) {
+                uint32_t w[4] = {0, 0, opt.width, opt.height};
+                pane_window(w);
+                const uint32_t m = static_cast<uint32_t>(margin);
+                if (w[0] < w[2] && w[1] < w[3]) {
+                    const uint32_t r[4] = {w[0] > m ? w[0] - m : 0u, w[1] > m ? w[1] - m : 0u, std::min(opt.width, w[2] + m), std::min(opt.height, w[3] + m)};
+                    copy_destination(r);
+                    return;
+                }
+            }
             copy_destination();
             return;
         }
@@ -2152,11 +2166,10 @@ struct SceneRenderer::Impl {
             // Split screen: the panes are different cameras rendered one after another into the same history, so a
             // pane (and the first whole picture after panes) starts from its own samples instead of another view's.
             // Split screen: each pane traces only its own rectangle (pane_window) and the later panes of a picture keep
-            // the history buffers of the first, so every pane carries its own history. The volumes keep one history for
-            // the whole target: it restarts whenever the pane changes.
+            // the history buffers of the first, so every pane carries its own history. So does the contact term; the volumes
+            // keep one history for the whole target: it restarts whenever the pane changes (RtVolume::set_view).
             if (pane_slot > 1) rt->same_picture();
-            if (rtvol && (pane_slot != 0 || rt_pane_slot != 0) && pane_slot != rt_pane_slot) rtvol->reset_history();
-            rt_pane_slot = pane_slot;
+            if (rtvol) rtvol->set_view(pane_slot);
         }
         check(fx->alloc->Reset(), "allocator Reset");
         check(cmd->Reset(fx->alloc.get(), nullptr), "list Reset");
@@ -3301,7 +3314,7 @@ struct SceneRenderer::Impl {
                     // glass batches (a water plane is many batches): they refract what lies behind the water, not
                     // each other, and a full-target copy per batch cost more than the shading at 4K.
                     const bool refraction = opt.transparent_surfaces && (material_id == 8u || material_id == 9u);
-                    if (refraction && draw_count != refraction_copy_at) copy_destination_for_read();
+                    if (refraction && draw_count != refraction_copy_at) copy_destination_for_read(4);   // the shader bends by at most 3 pixels
                     if (rt_inst || rt_shadow_obj) {
                         gdl::rt::GeoRecord r;
                         r.vbase = gm.vbase; r.ibase = b.first;
@@ -3738,7 +3751,8 @@ struct SceneRenderer::Impl {
             const bool sssss_on = character_level >= 2 && rt_frame && opt.msaa == 1 && material.get() != nullptr;
             const float gstr = color_grading_level >= 2 ? 1.0f : (color_grading_level == 1 ? 0.50f : 0.0f);
             if (sssss_on || gstr > 0.001f) {
-                copy_destination_for_read();
+                // the widest read is the skin scattering's outer ring: 3.0 x 1.15 pixels at 720 lines (scene_grade.h)
+                copy_destination_for_read(static_cast<int>(std::ceil(3.45f * static_cast<float>(opt.height) / 720.0f)) + 2);
                 D3D12_RESOURCE_BARRIER gb[2];
                 if (sssss_on) {
                     gb[0] = transition(material.get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
@@ -3755,7 +3769,9 @@ struct SceneRenderer::Impl {
                 gcb.shd[0] = gp.shadow[0]; gcb.shd[1] = gp.shadow[1]; gcb.shd[2] = gp.shadow[2]; gcb.shd[3] = gp.contrast;
                 gcb.hlt[0] = gp.highlight[0]; gcb.hlt[1] = gp.highlight[1]; gcb.hlt[2] = gp.highlight[2]; gcb.hlt[3] = gp.saturation;
                 gcb.ext[0] = gp.depth; gcb.ext[1] = gp.black; gcb.ext[2] = gp.vibrance; gcb.ext[3] = 0.0f;
-                const D3D12_RECT gsc{0, 0, static_cast<LONG>(opt.width), static_cast<LONG>(opt.height)};
+                uint32_t gw[4] = {0, 0, opt.width, opt.height};
+                pane_window(gw);                                // split screen: only the pane's rectangle is shown (and copied)
+                const D3D12_RECT gsc{static_cast<LONG>(gw[0]), static_cast<LONG>(gw[1]), static_cast<LONG>(gw[2]), static_cast<LONG>(gw[3])};
                 grade_pass.draw(cmd.get(), targets[0], srv_gpu(kSrvDst),
                                 srv_gpu(sssss_on ? kSrvMaterial : kSrvWhite),
                                 srv_gpu(sssss_on ? kSrvDepth : kSrvWhite), vp, gsc, gcb);

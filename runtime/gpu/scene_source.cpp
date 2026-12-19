@@ -57,6 +57,7 @@
 #include <iterator>
 #include "../combat_audio.h"
 #include "../recomp.h"
+#include "../voodoo_device.h"     // scanout_run_ahead
 #include "../scene/scene_live.h"
 #include "../scene/scene_fsys_adapter.h"
 #include "../scene_render/scene_driver.h"
@@ -832,6 +833,12 @@ public:
             return false;
         }
     }
+    // A capture is prepared and not shown yet (pre-warm items do not count).
+    bool announces_images() override { return true; }
+    bool image_waiting() override {
+        std::lock_guard lock(queue_mutex_);
+        return std::any_of(queue_.begin(), queue_.end(), [](const std::unique_ptr<Item>& q) { return q->ram >= 0; });
+    }
     void end_frame(ID3D12GraphicsCommandList* cmd, bool) override {
         if (!sampled_) return;
         transition(cmd, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
@@ -886,7 +893,11 @@ private:
         while (!stop_.load()) {
             const SceneLive::Published* p = live_.acquire();
             if (p) snapshot = p->has_ram ? p : nullptr;
-            tb_loading_.store(prewarm_full_builders(w_last_state_), std::memory_order_relaxed);
+            // With fast loading the loading state lasts a moment only and the level's first frame (0x400B) runs ahead of real
+            // time behind a held picture: still a load, all builders go on.
+            tb_loading_.store(prewarm_full_builders(w_last_state_) ||
+                              ((w_last_state_ & 0xFFFFu) == 0x400Bu && gdl::graphics::scanout_run_ahead.load(std::memory_order_relaxed)),
+                              std::memory_order_relaxed);
             // A new renderer waits to be installed (poll_build): everything is prepared again for it, here, while the current
             // one keeps drawing; from now on textures are made with the new one (worker_renderer).
             const uint64_t readopt = readopt_request_.load(std::memory_order_acquire);
@@ -1606,7 +1617,7 @@ private:
         if (scene_pending_.exchange(false)) {
             std::string r[6];
             { std::lock_guard lock(scene_mutex_); for (int k = 0; k < 6; ++k) r[k] = scene_request_[k]; }
-            bool recreate = false;
+            bool recreate = false, retime = false;
             if (!r[0].empty() && r[0] != internal_resolution_) { internal_resolution_ = r[0]; recreate = true; }
             if (!r[1].empty()) {
                 const float next = scene_aspect(r[1]);
@@ -1618,15 +1629,22 @@ private:
             }
             if (!r[3].empty()) {
                 const bool next = r[3] != "0" && r[3] != "off" && r[3] != "false";
-                if (next != interpolate_) { interpolate_ = next; recreate = true; }
+                if (next != interpolate_) { interpolate_ = next; retime = true; }
             }
             if (!r[4].empty()) {
                 const float next = std::strtof(r[4].c_str(), nullptr);
-                if (next != latency_fields_) { latency_fields_ = next; recreate = true; }
+                if (next != latency_fields_) { latency_fields_ = next; retime = true; }
             }
             if (!r[5].empty()) cull_margin_ = std::strtof(r[5].c_str(), nullptr);
             wide_ = aspect_ == 0.0f || aspect_ > 4.0f / 3.0f + 0.01f || split_culled_;
             update_rt_world();
+            // Only the timing of the pictures changes: the running driver takes it over, the renderer (and its ray-tracing,
+            // temporal and cloth history) stays. A renderer still being built reads the members when it is installed.
+            if (retime && driver_) {
+                driver_->set_timing(interpolate_, latency_fields_);
+                servo_ = {};
+                reused_frame_.reset();
+            }
             if (recreate) want_recreate();   // a new size is caught by the size test below (rebuilt at once)
         }
         if (hud_pending_.exchange(false)) {
@@ -2394,9 +2412,12 @@ private:
             if (path.empty()) { std::lock_guard disk_lock(g_disk_mutex); path = g_disk_path; }
             if (path.empty()) path = "roms/gauntdl.img";
             disk_path_ = path;
+            // The index and the mapping of the image that start-up already made (2,888 inode headers read once, not again here).
+            // Only an image that cannot be mapped gets its own reader, so the builder threads never share one stream.
+            disk_ = gdl::FsysDisk::open_shared(std::filesystem::path(path));
             gdl::FsysDisk::RawRead positional;
 #ifdef _WIN32
-            if (env_number("GDL_SCENE_DISK_POSITIONAL", 1) != 0 && disk_file_.open(std::filesystem::path(path))) {
+            if (!disk_->mapped() && env_number("GDL_SCENE_DISK_POSITIONAL", 1) != 0 && disk_file_.open(std::filesystem::path(path))) {
                 const HANDLE file = disk_file_.handle;
                 positional = [file](uint64_t offset, void* out, size_t length) {
                     auto* dst = static_cast<uint8_t*>(out);
@@ -2411,7 +2432,7 @@ private:
                 };
             }
 #endif
-            disk_ = std::make_unique<gdl::FsysDisk>(path, 0u, std::move(positional));
+            if (positional) disk_ = std::make_shared<const gdl::FsysDisk>(path, 0u, std::move(positional));
             files_ = std::make_unique<gdl::scene::FsysFileSource>(*disk_);
             locked_files_ = std::make_unique<LockedFiles>(*files_);
             textures_ = std::make_unique<gdl::scene::TextureSource>(locked_files_.get());
@@ -3059,7 +3080,7 @@ private:
 #ifdef _WIN32
     DiskHandle disk_file_;        // declared before disk_: closed after it (disk_ reads through this handle)
 #endif
-    std::unique_ptr<gdl::FsysDisk> disk_;
+    std::shared_ptr<const gdl::FsysDisk> disk_;
     std::unique_ptr<gdl::scene::FsysFileSource> files_;
     std::unique_ptr<LockedFiles> locked_files_;
     std::unique_ptr<gdl::scene::TextureSource> textures_;
@@ -3102,7 +3123,9 @@ private:
         const bool rt = on(scene_getenv("GDL_SCENE_RT")) || on(scene_getenv("GDL_SCENE_RT_GI")) || on(scene_getenv("GDL_SCENE_PT"));
         const bool weather_cover = env_number("GDL_SCENE_EXACT565", 0) == 0 &&
             gdl::scene_render::weather::parse_level(-1, scene_getenv("GDL_SCENE_WEATHER")) > 0;
-        retain_hidden_world_.store(weather_cover || on(scene_getenv("GDL_SCENE_WATER_QUALITY")));
+        const char* heroes = scene_getenv("GDL_HD_HEROES");      // an enhanced hero needs its whole rig at the screen edge too
+        retain_hidden_world_.store(weather_cover || on(scene_getenv("GDL_SCENE_WATER_QUALITY")) ||
+                                   (env_number("GDL_SCENE_EXACT565", 0) == 0 && (!heroes || !*heroes || (std::strcmp(heroes, "arcade") != 0 && on(heroes)))));
         rt_world_mode_ = gdl::scene_render::rt_world_parse(scene_getenv("GDL_SCENE_RT_WORLD"));
         if (rt_world_mode_ < 0) rt_world_mode_ = 1;
         rt_world_view_radius_ = 140.0f;

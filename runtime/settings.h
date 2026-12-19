@@ -1,5 +1,6 @@
 #ifndef GDL_SETTINGS_H
 #define GDL_SETTINGS_H
+#include "presentation_clock.h"
 #include <array>
 #include <string>
 #include <cstdint>
@@ -351,6 +352,13 @@ inline unsigned nearest_render_cap(unsigned cap) {
 inline bool original_frame_rate(const PcSettings &s){return s.render_cap==30;}
 inline bool smooth_motion(const PcSettings &s){return s.interpolation&&!original_frame_rate(s);}
 inline const std::string &frame_generation_in_use(const PcSettings &s){static const std::string off="off";return original_frame_rate(s)?off:s.frame_generation;}
+// Most pictures a second `s` lets the 3D scene draw on a display of `hz` (0: rate not known).
+inline double drawn_frame_rate(const PcSettings &s,double hz) {
+    if(!smooth_motion(s))return 30.0;   // the arcade's own pictures only
+    if(!(hz>1))return double(s.render_cap);
+    if(s.vsync)return hz/vsync_refreshes_per_frame(hz,s.render_cap);
+    return s.render_cap&&s.render_cap<hz?double(s.render_cap):hz;
+}
 PcSettings merge_menu_changes(const PcSettings &file,const PcSettings &session,const PcSettings &next);
 
 // ---- Presets (GOAL.md 5.1). A preset sets individual options; nothing else.

@@ -910,11 +910,10 @@ void apply_arcade_original(PcSettings &s) {
     const PcSettings mine=s;
     apply_enhancement_preset(s,EnhancementPreset::Off);
     apply_preset(s,"arcade_original");
-    // start-up only / non-visual options keep the player's values (window, vsync, audio and controls are never touched)
+    // start-up only / non-visual options keep the player's values (window, vsync, frame rate, audio and controls are never touched)
     s.renderer=mine.renderer;s.pixel_stats=mine.pixel_stats;s.depth_buffer=mine.depth_buffer;s.render_workers=mine.render_workers;
     s.preset=mine.preset;s.quality_source=mine.quality_source;
     s.scene_source=false;s.internal_scale=1u;s.interpolation=false;s.frame_generation="off";
-    s.render_cap=0u;
     s.aa_mode="off";s.anti_aliasing="off";s.texture_filter="original";s.anisotropy=1u;s.dither="original";
     s.aspect_mode="original";s.aspect_ratio="4:3";s.widescreen=false;s.integer_scaling=false;s.ambient_light=false;
     s.hud_style="original_pixels";s.hd_world_textures="original";s.hd_hud_textures="original";s.hd_movies="original";

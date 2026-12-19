@@ -129,6 +129,10 @@ public:
     // After the last use of the image in this frame's command list (shown: the
     // image returned by image_for was used). The source restores resource states here.
     virtual void end_frame(ID3D12GraphicsCommandList* cmd,bool shown) {(void)cmd;(void)shown;}
+    // A source that can tell whether a new game picture is ready (announces_images) lets the presenter show each one
+    // when it arrives (frame rate Original with vsync off) instead of on a timer. Presenter thread.
+    virtual bool announces_images() {return false;}
+    virtual bool image_waiting() {return true;}
 };
 // What a frame generator (DLSS-G, FSR frame generation) needs to leave the 2D layer out of the generated frames
 // (docs/upscalers.md 13.1): the picture without the HUD, and the HUD alone. Both are back-buffer sized, stay
