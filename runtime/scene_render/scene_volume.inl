@@ -443,7 +443,7 @@
         }
         list.finish(focus, strength, fp);
         fog_smoke.update_death(fp.time, fp.dt, fog_cut, fp.look.wind_speed, death_in, death_n);
-        fog_smoke.update_blood_mist(fp.time, fp.dt, fog_cut, fp.look.wind_speed, f.gore.bursts, opt.gore_level != 0);
+        fog_smoke.update_blood_mist(fp.time, fp.dt, fog_cut, fp.look.wind_speed, f.gore.bursts, opt.gore_level);
         // smoke pass: puffs of smoke from the explosions drawn this frame and the fire-coloured flares of the lights
         fog_smoke.update(fp.time, fp.dt, fog_cut, fp.wind, fp.look.wind_speed, fp.look.plume, list.bursts(), fog_lights.flares(), fp);
     }

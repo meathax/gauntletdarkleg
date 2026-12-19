@@ -78,9 +78,10 @@ inline void drain_gore_cues(std::vector<PendingGoreCue> &out) {
 
 inline const char *gore_landing_cue_name(unsigned material, bool first) {
     // order of gdl::scene::GoreMaterial: flesh, ichor, bone, wood, stone, ice, ectoplasm, acid, charred, glow
+    // Zero squishy/flesh/slime landing cues; keep only crisp dry materials.
     switch (material) {
-        case 0: return first ? "GIB_FLESH_LAND" : nullptr;
-        case 1: case 7: return first ? "GIB_SLIME_SPLAT" : nullptr;
+        case 0: return nullptr;
+        case 1: case 7: return nullptr;
         case 2: return nullptr; // bone landing clatter removed
         case 3: return "GIB_WOOD_CLACK";
         case 4: case 8: return first ? "GIB_STONE_CRUMBLE" : nullptr;

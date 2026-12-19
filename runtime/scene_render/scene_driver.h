@@ -152,6 +152,14 @@ public:
     // [player camera] Smoothing and right-stick zoom / pan (player_camera.h): stepped once per displayed frame in present();
     // the unsplit picture is posed there, split panes by the pane source (pose of each pane's player).
     PlayerCameraRig& player_camera() { return player_camera_; }
+    uint32_t camera_seed_gen(int k) const { return cam_seed_gen_[k & 3]; }
+    void restore_camera_zoom(const float zoom[4], const uint32_t seed_gen[4]) {
+        for (int k = 0; k < 4; ++k) {
+            player_camera_.set_zoom(k, zoom[k]);
+            cam_pub_zoom_[k] = player_camera_.target_zoom(k);
+            cam_seed_gen_[k] = seed_gen[k];
+        }
+    }
     bool smoothing_allowed() const { return opt_.interpolate && !opt_.snap_to_captures; }
     // Called by present() after advance() and before rendering, with the captures the displayed frame is built from
     // (sequence_a 0 = B alone). The caller installs state that belongs to those captures (scene_source: the code
@@ -196,6 +204,9 @@ private:
     HitReactor hit_reactor_;           // victim hit-stop and squash on the displayed frame (hit_reaction.h)
     TitleCamera title_camera_;         // [title camera] presentation-only title drift (title_camera.h)
     PlayerCameraRig player_camera_;    // [player camera] presentation-only smoothing, zoom and pan (player_camera.h)
+    uint32_t cam_seed_gen_[4] = {};
+    float cam_pub_zoom_[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+    bool cam_stick_prev_ = true;
     gdl::scene::SceneFrame cur_, prev_, scratch_;
     std::vector<ObjectOrigin> cur_origin_, prev_origin_;
     std::vector<int> prev_index_;

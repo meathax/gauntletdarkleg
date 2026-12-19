@@ -185,6 +185,26 @@ uint8_t shape_for_enemy(uint32_t kind, GoreMaterial material) {
     }
 }
 
+constexpr float kBloodSprayScale = 0.60f;   // 40% reduction in enemy blood/fluid spray across all levels
+
+unsigned scale_spray(unsigned n, unsigned min_val = 1u) {
+    if (!n) return 0u;
+    return std::max(min_val, (n * 3u + 2u) / 5u);
+}
+
+unsigned spray_amount_for(unsigned base, GoreLevel level) {
+    switch (level) {
+        // 60% of amount_for at every level (0.75x / 1.2x / 2.1x / 4.5x / 6x); keeps solid fragments untouched.
+        case GoreLevel::kLow: return (base * 3u + 2u) / 4u;
+        case GoreLevel::kMedium: return (base * 6u + 2u) / 5u;
+        case GoreLevel::kHigh: return (base * 21u + 5u) / 10u;
+        case GoreLevel::kExtreme: return (base * 9u + 1u) / 2u;
+        case GoreLevel::kCarnage: return base * 6u;
+        case GoreLevel::kOff: return 0;
+    }
+    return 0;
+}
+
 unsigned amount_for(unsigned base, GoreLevel level) {
     switch (level) {
         // 1.25x / 2x / 3.5x / 7.5x the profile base (Extreme is +50% over the former 5x; the lower levels rise
@@ -428,7 +448,7 @@ void GoreTracker::add_limb_bleed(std::span<const LimbBleed> bleed, GoreState& ou
         // 1. High-pressure arterial blood burst erupting directly out of this piece's severed stump at split time!
         float s0_pos[3], s0_vel[3], s0_dir[3];
         stump_at(0.0f, s0_pos, s0_vel, s0_dir);
-        const unsigned sever_base = std::clamp(amount_for(b.overkill ? 4u : 3u, level_) / 2u + 3u, 3u, 14u);
+        const unsigned sever_base = scale_spray(std::clamp(amount_for(b.overkill ? 4u : 3u, level_) / 2u + 3u, 3u, 14u), 2u);
         const unsigned sever_count = cauterised ? std::max(2u, sever_base / 2u) : sever_base;
         for (unsigned i = 0; i < sever_count; ++i) {
             const float a = random_unit(random) * 2.0f * kPi;
@@ -517,14 +537,14 @@ void GoreTracker::add_limb_bleed(std::span<const LimbBleed> bleed, GoreState& ou
                 state_.ribbons.push_back(r);
             };
             push_stump_ribbon(0.0f, 0.46f, 1.0f);
-            if (b.flight > 0.15f && (b.torso || b.radius > 0.12f * scale))
+            if (b.flight > 0.15f && level_ >= GoreLevel::kHigh && (b.torso || b.radius > 0.14f * scale))
                 push_stump_ribbon(b.flight * 0.24f, 0.38f, 0.85f);
-            if (b.flight > 0.24f && level_ >= GoreLevel::kHigh && (b.torso || b.radius > 0.16f * scale))
+            if (b.flight > 0.24f && level_ >= GoreLevel::kExtreme && b.torso && b.overkill)
                 push_stump_ribbon(b.flight * 0.54f, 0.30f, 0.70f);
         }
 
         // 3. Continuous spiraling arterial spray spluttering out of the tumbling limb's severed stump through mid-air!
-        unsigned trail = std::clamp(amount_for(b.overkill ? 7u : 6u, level_), 5u, 24u);
+        unsigned trail = scale_spray(std::clamp(amount_for(b.overkill ? 7u : 6u, level_), 5u, 24u), 3u);
         if (cauterised) trail = std::max(2u, (trail + 1u) / 2u);
         for (unsigned i = 0; i < trail && b.flight > 0.0f; ++i) {
             const float u = (i + 0.3f + 0.55f * random_unit(random)) / static_cast<float>(trail);
@@ -547,7 +567,7 @@ void GoreTracker::add_limb_bleed(std::span<const LimbBleed> bleed, GoreState& ou
         if (b.falls) continue;
 
         // 4. Directional splash where the severed body part slams into the floor
-        const unsigned splash = std::clamp(amount_for(b.overkill ? 7u : 5u, level_) / 2u + 3u, 3u, 18u);
+        const unsigned splash = scale_spray(std::clamp(amount_for(b.overkill ? 7u : 5u, level_) / 2u + 3u, 3u, 18u), 2u);
         float land_v[3];
         float dummy[3];
         at(b.flight, dummy, land_v);
@@ -588,7 +608,7 @@ void GoreTracker::add_limb_bleed(std::span<const LimbBleed> bleed, GoreState& ou
         }
         // Secondary splatter on the limb's bounce impact
         if (b.bounce_t > 0.0f && !cauterised) {
-            const unsigned bsplash = std::max(3u, splash / 3u);
+            const unsigned bsplash = std::max(2u, splash / 3u);
             const float bx = (b.land[0] + b.rest[0]) * 0.5f, bz = (b.land[2] + b.rest[2]) * 0.5f;
             for (unsigned i = 0; i < bsplash; ++i) {
                 const float a = random_unit(random) * 2.0f * kPi;
@@ -636,7 +656,7 @@ void GoreTracker::add_limb_bleed(std::span<const LimbBleed> bleed, GoreState& ou
         const float spill_ang = std::atan2(b.rest_stump_dir[2], b.rest_stump_dir[0]);
         if (!cauterised) {
             const unsigned spill_pulses = b.torso ? 6u : 4u;
-            const unsigned per_pulse = std::clamp(amount_for(b.torso ? 2u : 1u, level_) / 2u + 2u, 2u, 6u);
+            const unsigned per_pulse = scale_spray(std::clamp(amount_for(b.torso ? 2u : 1u, level_) / 2u + 2u, 2u, 6u), 1u);
             for (unsigned pulse = 0; pulse < spill_pulses; ++pulse) {
                 const float strength = std::max(0.28f, 1.0f - 0.14f * static_cast<float>(pulse));
                 const float delay = 0.03f + 0.19f * static_cast<float>(pulse) + random_unit(random) * 0.05f;
@@ -657,7 +677,7 @@ void GoreTracker::add_limb_bleed(std::span<const LimbBleed> bleed, GoreState& ou
             }
             // Short low arterial spurt ribbons out of the severed stump as body parts hit rest
             if (level_ >= GoreLevel::kMedium && (b.torso || b.radius > 0.14f * scale)) {
-                const unsigned spurt_n = (b.torso && level_ >= GoreLevel::kHigh) ? 2u : 1u;
+                const unsigned spurt_n = (b.torso && b.overkill && level_ >= GoreLevel::kExtreme) ? 2u : 1u;
                 for (unsigned sp_i = 0; sp_i < spurt_n; ++sp_i) {
                     const float decay = sp_i == 0u ? 1.0f : 0.72f;
                     GoreRibbon spurt;
@@ -2052,7 +2072,6 @@ void GoreTracker::spawn_impact(const GuestRam& ram, const FrameState& frame, uns
             const float body = std::clamp(height * 0.16f, 0.12f, 1.2f);
             p.origin[0] += dir[0] * body;
             p.origin[2] += dir[1] * body;
-            if (liquid && !death) gdl::push_gore_cue("BLOOD_SPRAY_HIT", p.origin, frame.game_time);
             p.radius = std::clamp(height * (0.30f + 0.25f * severity), 0.25f, 2.6f);
             if (death) {
                 p.radius = std::clamp(height * (0.75f + 0.20f * std::min(blow.strength, 2.0f)), 0.6f, 6.0f);
@@ -2404,7 +2423,7 @@ void GoreTracker::spawn_death(const GuestRam& ram, const FrameState& frame, unsi
         drop.material = p.material;
         state_.drops.push_back(drop);
     };
-    const unsigned drops = liquid ? (amount_for(p.drops, detail) * 4u + 1u) / 3u : 0u;
+    const unsigned drops = liquid ? (spray_amount_for(p.drops, detail) * 4u + 1u) / 3u : 0u;
     // Half the liquid bursts out at once; the rest spurts in weakening arterial geyser pulses.
     const unsigned burst_drops = cauterised ? drops : (drops + 1u) / 2u;
     for (unsigned i = 0; i < burst_drops; ++i) {
@@ -2602,7 +2621,7 @@ void GoreTracker::spawn_death(const GuestRam& ram, const FrameState& frame, unsi
         state_.fragments.push_back(fragment);
         const float landing_floor = fragment.floor_y - kFragmentLift;
         if (next && drip && chunk_mat != GoreMaterial::kBone && fragment.radius > 0.09f * scale &&
-            trails < (level_ >= GoreLevel::kExtreme ? 8u : 4u)) {
+            trails < (level_ >= GoreLevel::kExtreme ? 5u : 2u)) {
             // a trailing ribbon of the body's fluid following the fragment's arc to its landing
             GoreFxTrail tr;
             std::copy_n(fragment.origin, 3, tr.origin); std::copy_n(fragment.velocity, 3, tr.velocity);
@@ -2614,9 +2633,9 @@ void GoreTracker::spawn_death(const GuestRam& ram, const FrameState& frame, unsi
         }
 
         if (drip && chunk_mat != GoreMaterial::kBone && allow(GorePriority::kSecondaryFragments)) {
-            // Small pieces leave just one bead in a dense cloud.
-            const float phases[3] = {0.22f, 0.52f, 0.78f};
-            const unsigned trail_n = fragment.radius > 0.085f * scale ? 3u : dense_blood ? 1u : 2u;
+            // Small pieces leave fewer beads in a dense cloud.
+            const float phases[2] = {0.28f, 0.72f};
+            const unsigned trail_n = fragment.radius > 0.085f * scale ? 2u : (dense_blood ? ((i & 1u) == 0u ? 1u : 0u) : 1u);
             for (unsigned k = 0; k < trail_n; ++k) {
                 const float t = path.contact * phases[k];
                 const auto at = gore_fragment_pose(fragment, path, t).position;
@@ -2639,18 +2658,18 @@ void GoreTracker::spawn_death(const GuestRam& ram, const FrameState& frame, unsi
         const GoreMaterial m = chunk_mat;
         const bool slime = m == GoreMaterial::kIchor || m == GoreMaterial::kAcid;
         if (fragment.fall) continue;   // gone over the edge: no landing marks
-        if (next && drip && chunk_mat != GoreMaterial::kBone && fragment.radius > 0.08f * scale && fx_splashes < 10u) {
+        if (next && drip && chunk_mat != GoreMaterial::kBone && fragment.radius > 0.08f * scale && fx_splashes < 6u) {
             GoreFxSplash sp;   // impact-generated secondary splash where a wet chunk lands
             sp.position[0] = land[0]; sp.position[1] = landing_floor + 0.02f; sp.position[2] = land[2];
             sp.radius = std::clamp(fragment.radius * 2.6f, 0.15f, 1.6f);
             sp.born = fragment.born + path.contact; sp.life = 0.45f;
-            sp.droplets = static_cast<uint8_t>(6u + (random_next(random) & 3u));
+            sp.droplets = static_cast<uint8_t>(4u + (random_next(random) & 1u));
             sp.seed = fragment.seed ^ 0x2545F491u; sp.fluid = fluid;
             if (GoreFx::add(state_.fx.splashes, sp, GoreFx::kMaxSplashes)) ++fx_splashes;
         }
-        if (drip && chunk_mat != GoreMaterial::kBone && fragment.radius > (dense_blood ? 0.075f : 0.045f) * scale && splats < 28u) {
+        if (drip && chunk_mat != GoreMaterial::kBone && fragment.radius > (dense_blood ? 0.075f : 0.045f) * scale && splats < 17u) {
             // Wet chunks splash satellite blood droplets where it slams into the floor.
-            const unsigned impact_drops = overkill ? 4u : (fragment.radius > 0.09f * scale ? 3u : 2u);
+            const unsigned impact_drops = overkill ? 2u : (fragment.radius > 0.09f * scale ? 2u : 1u);
             for (unsigned d = 0; d < impact_drops; ++d) {
                 const float da = random_unit(random) * 2.0f * kPi;
                 const float dsp = (0.7f + random_unit(random) * 1.6f) * scale;
@@ -2719,7 +2738,7 @@ void GoreTracker::spawn_death(const GuestRam& ram, const FrameState& frame, unsi
 
     if (drip) {
         // High-pressure whipping arterial blood ribbons arcing out of the ruptured body!
-        const unsigned ribbon_count = (boss_kill ? 9u : (explosive || overkill) ? 6u : (level_ >= GoreLevel::kHigh ? 5u : 3u)) + extra_ribbons;
+        const unsigned ribbon_count = scale_spray((boss_kill ? 9u : (explosive || overkill) ? 6u : (level_ >= GoreLevel::kHigh ? 5u : 3u)) + extra_ribbons, 1u);
         for (unsigned i = 0; i < ribbon_count; ++i) {
             const float a = conf > 0.0f
                 ? heading + (random_unit(random) - 0.5f) * (i < 2u ? 0.9f : 2.8f)
@@ -2892,7 +2911,7 @@ void GoreTracker::spawn_hit_spray(const GuestRam& ram, const FrameState& frame, 
     const float weight = std::clamp(0.35f + severity, 0.35f, 1.35f);
     if (liquid) {
         const unsigned base = std::clamp(static_cast<unsigned>(p.drops * 0.42f * weight + 0.5f), 4u, 20u);
-        const unsigned count = std::max(3u, static_cast<unsigned>(static_cast<float>(amount_for(base, level_) / 2u) * (1.0f + 0.35f * (spray_boost_ - 1.0f))));
+        const unsigned count = std::max(2u, static_cast<unsigned>(static_cast<float>(spray_amount_for(base, level_) / 2u) * (1.0f + 0.35f * (spray_boost_ - 1.0f))));
         for (unsigned i = 0; i < count; ++i) {
             // Tight high-velocity arterial exit-wound jet mixed with wider spray
             const bool jet = i < count / 2u;
@@ -3578,14 +3597,14 @@ void GoreTracker::spawn_signature(const GuestRam& ram, const DeathSequence& seq,
         const float speed = (4.5f + 2.0f * push) * std::sqrt(scale);
         sh.velocity[0] = bx * speed; sh.velocity[1] = 1.2f * lift; sh.velocity[2] = bz * speed;
         sh.spread = c.attack == AttackClass::kProjectile ? 0.30f : 0.62f;
-        sh.width = scale * (0.6f + 0.3f * push);
+        sh.width = scale * (0.6f + 0.3f * push) * 0.78f;
         sh.floor_y = floor_y; sh.born = now + stagger; sh.life = 0.30f + 0.10f * c.intensity;
         sh.seed = random_next(random); sh.fluid = fluid;
         GoreFx::add(fx.sheets, sh, GoreFx::kMaxSheets);
     }
     // ---- 40-100 ms: large ballistic droplets and the wound's arterial pulses
     if (wet) {
-        const unsigned big = (big_level ? 6u : level_ >= GoreLevel::kHigh ? 4u : 2u) + (c.overkill ? 2u : 0u);
+        const unsigned big = scale_spray((big_level ? 6u : level_ >= GoreLevel::kHigh ? 4u : 2u) + (c.overkill ? 2u : 0u), 1u);
         for (unsigned k = 0; k < big; ++k) {
             GoreFxDroplet d;
             const Point& source = surface.empty() || (conf > 0 && k % 2 == 0) ? exit
@@ -3615,7 +3634,7 @@ void GoreTracker::spawn_signature(const GuestRam& ram, const DeathSequence& seq,
                     radial *= 1.12f; vertical *= 0.65f;
                     break;
                 case S::kSegmented: case S::kTailShed:
-                    a = (conf > 0 ? axis : phase) + 1.9f * (float(k) / (big - 1) - 0.5f) + jitter * 0.2f;
+                    a = (conf > 0 ? axis : phase) + 1.9f * (float(k) / float(std::max(1u, big - 1u)) - 0.5f) + jitter * 0.2f;
                     break;
                 default: break;
             }
@@ -3673,7 +3692,7 @@ void GoreTracker::spawn_signature(const GuestRam& ram, const DeathSequence& seq,
             pu.speed = (3.5f + 1.5f * c.intensity) * std::sqrt(scale);
             pu.width = std::clamp(0.08f * scale, 0.05f, 0.3f);
             pu.period = std::clamp(0.21f * std::sqrt(dp.mass), 0.14f, 0.30f);
-            pu.pulses = c.overkill ? 5 : 4;
+            pu.pulses = c.overkill ? 3 : 2;
             pu.seed = random_next(random); pu.fluid = fluid;
             GoreFx::add(fx.pulses, pu, GoreFx::kMaxPulses);
         }
@@ -3683,7 +3702,7 @@ void GoreTracker::spawn_signature(const GuestRam& ram, const DeathSequence& seq,
             mi.velocity[0] = bx * 1.2f; mi.velocity[2] = bz * 1.2f;
             mi.radius = scale * 0.9f; mi.rise = 0.25f;
             mi.born = now + 0.10f + stagger; mi.life = 0.9f;
-            mi.density = 0.35f + 0.2f * c.intensity;
+            mi.density = (0.35f + 0.2f * c.intensity) * kBloodSprayScale;
             const auto plume = death_plume(dp, p.material, c);
             mi.radius *= plume.spread; mi.rise *= plume.lift;
             mi.density *= plume.density; mi.life *= plume.duration;
@@ -3824,7 +3843,7 @@ void GoreTracker::spawn_signature(const GuestRam& ram, const DeathSequence& seq,
         puff(GoreMaterial::kEctoplasm, acol, body.data(), rupture_t, 1.5f, height * 2.5f, scale * 0.55f);
     }
     if ((ac & accent::kGeyser) && wet) {
-        const unsigned n = big_level ? 16u : 10u;
+        const unsigned n = big_level ? 10u : 6u;
         for (unsigned k = 0; k < n; ++k) {
             const float v[3] = {(random_unit(random) - 0.5f) * 2.4f, (7.0f + random_unit(random) * 3.0f) * lift,
                                 (random_unit(random) - 0.5f) * 2.4f};
@@ -3860,7 +3879,7 @@ void GoreTracker::spawn_signature(const GuestRam& ram, const DeathSequence& seq,
             at[0] += std::cos(a) * r; at[2] += std::sin(a) * r;
         }
         if (wet) {
-            const unsigned n = std::clamp(static_cast<unsigned>(static_cast<float>(p.drops) * 0.6f * s), 4u, c.boss ? 32u : 18u);
+            const unsigned n = std::clamp(static_cast<unsigned>(static_cast<float>(p.drops) * 0.6f * kBloodSprayScale * s), 2u, c.boss ? 19u : 11u);
             for (unsigned i = 0; i < n; ++i) {
                 const float a = random_unit(random) * 2.0f * kPi, out = (1.0f + random_unit(random) * 3.0f) * scale * s;
                 const float v[3] = {std::cos(a) * out, (2.5f + random_unit(random) * 4.5f) * lift * s, std::sin(a) * out};

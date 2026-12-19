@@ -169,7 +169,8 @@ struct PcSettings {
     std::string scene_depth_of_field="off"; // off|cinematic
     std::string title_cinematic_camera="on"; // on|off: slow host-side camera drift, warm grade and soft background behind the title (scene renderer)
     std::string camera_smoothing="subtle";   // off|subtle|smooth: the displayed camera eases after the game's own (scene_render/player_camera.h)
-    std::string camera_stick="on";           // on|off: right stick zooms (kept) and slides the view sideways (returns)
+    std::string camera_stick="on";           // on|off: right stick dollies in/out (constant FOV, kept) and slides sideways (returns)
+    float camera_fov=100.0f;                 // 70..130 percent: displayed field of view (100 = centre / default game FOV)
     std::string particle_quality="original"; // original|enhanced|ultra
     // GPU smoke and fire simulation, and projected persistent decals (RenderOptions::gpu_fx / decals).
     std::string gpu_fx="off";             // off|standard|high

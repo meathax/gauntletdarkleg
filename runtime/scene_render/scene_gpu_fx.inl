@@ -834,7 +834,7 @@ void fx_gather(const GuestRam& ram, const SceneFrame& f, const ViewState& v) {
     // premultiplied alpha volumetric aerosol bursts radially + along the killing blow and hangs low over the severed body parts.
     if (full && particles && opt.gore_level != 0 && f.state.game_state == 0x400fu && !f.gore.bursts.empty()) {
         const unsigned blood_cap = budget + blast_reserve + static_cast<unsigned>((high ? 160u : 80u) * scale);
-        const float gl = opt.gore_level >= 4 ? 1.15f : opt.gore_level == 3 ? 0.95f : opt.gore_level == 2 ? 0.72f : 0.52f;
+        const float gl = opt.gore_level >= 4 ? 0.69f : opt.gore_level == 3 ? 0.57f : opt.gore_level == 2 ? 0.43f : 0.31f;
         auto b_emit = [&](uint32_t seed, const float pos[3], float rad, const float vel[3], float spread_v,
                           const float rgb[3], float heat, float size, float life, float opacity, uint32_t n) {
             if (!n || spent >= blood_cap) return;
@@ -873,21 +873,21 @@ void fx_gather(const GuestRam& ram, const SceneFrame& f, const ViewState& v) {
 
             // 1. Explosive directional core blood-mist burst surging out along the killing blow
             const float core_vel[3] = {dx * 4.6f * r, 1.35f * r * b.plume.lift, dz * 4.6f * r};
-            const uint32_t core_n = static_cast<uint32_t>(std::clamp(std::lround((high ? 8.0f : 5.0f) * count_scale), 3l, 12l));
+            const uint32_t core_n = static_cast<uint32_t>(std::clamp(std::lround((high ? 8.0f : 5.0f) * count_scale), 2l, 8l));
             b_emit(seed ^ 0x11u, b.origin, 0.42f * r, core_vel, aimed ? 2.1f * r : 3.2f * r, rgb, 0.0f, 0.40f * r * b.plume.spread, 1.05f * b.plume.duration, 0.26f * b.plume.density, core_n);
 
             // 2. High-pressure directional arterial blowout plume chasing the flying blood & gibs
             if (aimed) {
                 const float exit_pos[3] = {b.origin[0] + dx * 0.24f * r, b.origin[1] + 0.05f * r, b.origin[2] + dz * 0.24f * r};
                 const float exit_vel[3] = {dx * 8.8f * r, 1.55f * r * b.plume.lift, dz * 8.8f * r};
-                const uint32_t exit_n = static_cast<uint32_t>(std::clamp(std::lround((high ? 5.0f : 3.0f) * count_scale), 2l, 8l));
+                const uint32_t exit_n = static_cast<uint32_t>(std::clamp(std::lround((high ? 5.0f : 3.0f) * count_scale), 1l, 5l));
                 b_emit(seed ^ 0x22u, exit_pos, 0.30f * r, exit_vel, 1.6f * r, rgb, 0.0f, 0.32f * r * b.plume.spread, 1.15f * b.plume.duration, 0.24f * b.plume.density, exit_n);
             }
 
             // 3. Lingering blood mist wake drifting along the flying limbs & blood pool
             const float low_pos[3] = {b.origin[0] + dx * 0.38f * r, b.origin[1] - 0.14f * r, b.origin[2] + dz * 0.38f * r};
             const float low_vel[3] = {dx * 3.2f * r, 0.38f * r * b.plume.lift, dz * 3.2f * r};
-            const uint32_t low_n = static_cast<uint32_t>(std::clamp(std::lround((high ? 4.0f : 2.0f) * count_scale), 2l, 6l));
+            const uint32_t low_n = static_cast<uint32_t>(std::clamp(std::lround((high ? 4.0f : 2.0f) * count_scale), 1l, 4l));
             b_emit(seed ^ 0x33u, low_pos, 0.52f * r, low_vel, aimed ? 1.20f * r : 1.45f * r, rgb, 1.0f, 0.48f * r * b.plume.spread, 1.55f * b.plume.duration, 0.18f * b.plume.density, low_n);
         }
     }

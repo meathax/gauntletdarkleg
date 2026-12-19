@@ -1345,6 +1345,30 @@ struct SoundEngine::Impl {
             default: return "PLR_LIGHT_";                         // archer, jester: shoe step + leather
         }
     }
+    static const char *player_weapon_impact_cue(int32_t ch) {
+        // Maps all 16 Gauntlet Dark Legacy hero IDs (character_choices.h) to their weapon impact thud class.
+        switch (ch) {
+            case 0: case 8: return "AXE";              // Warrior, Minotaur
+            case 1: case 5: case 9: case 13: return "SWORD";  // Valkyrie, Knight, Falconess, Unicorn
+            case 4: case 12: return "HAMMER";          // Dwarf, Ogre
+            case 3: return "BOW";                      // Archer
+            case 2: case 6: case 10: case 14: return "MAGIC"; // Wizard, Sorceress, Jackal, Medusa
+            case 11: return "CLAWS";                   // Tigress
+            case 7: case 15: return "BOMB";            // Jester, Hyena
+            default: return "AXE";
+        }
+    }
+    const char *nearest_player_weapon(const float pos[3]) const {
+        int best = -1;
+        float best_d2 = 1e9f;
+        for (int p = 0; p < 4; ++p) {
+            if (!world_tap.players[p].active) continue;
+            const float dx = pos[0] - world_tap.players[p].pos[0], dz = pos[2] - world_tap.players[p].pos[2];
+            const float d2 = dx * dx + dz * dz;
+            if (d2 < best_d2) { best_d2 = d2; best = p; }
+        }
+        return player_weapon_impact_cue(best >= 0 ? world_tap.players[best].char_id : 0);
+    }
     struct EnemyLoco {
         const char *step_prefix;  // nullptr -> use flat_cue (hover/wing)
         const char *flat_cue;     // ENEMY_HOVER / ENEMY_WING
@@ -1573,6 +1597,17 @@ struct SoundEngine::Impl {
 
         const bool has_host_deaths = by_key.count("ENEMY_DEATH/GRUNT") > 0;
         const bool has_host_hits = by_key.count("ENEMY_HIT/GRUNT") > 0;
+        const bool has_weapon_impacts = by_key.count("WEAPON_IMPACT/AXE") > 0;
+        auto fire_weapon_impact = [&](const float at[3], bool lethal) {
+            if (!has_weapon_impacts) return;
+            const float min_gap = lethal ? 0.032f : 0.042f;
+            if (gt >= world_tap.last_hit_any_t && gt - world_tap.last_hit_any_t < min_gap) return;
+            const char *wcue = nearest_player_weapon(at);
+            SoundEvent wev;
+            wev.bank = "WEAPON_IMPACT"; wev.name = wcue; wev.game_time = gt; wev.has_pos = true;
+            wev.pos[0] = at[0]; wev.pos[1] = at[1]; wev.pos[2] = at[2];
+            if (fire("WEAPON_IMPACT", wcue, wev)) world_tap.last_hit_any_t = gt;
+        };
         for (uint32_t i = 0; i < 25u; ++i) {
             auto &cs = world_tap.creatures[i];
             if (i >= count) {
@@ -1582,6 +1617,7 @@ struct SoundEngine::Impl {
                             SoundEvent dev;
                             dev.bank = "ENEMY_DEATH"; dev.name = dcue; dev.game_time = gt; dev.has_pos = true;
                             dev.pos[0] = cs.x; dev.pos[1] = cs.y; dev.pos[2] = cs.z;
+                            fire_weapon_impact(dev.pos, true);
                             if (fire("ENEMY_DEATH", dcue, dev)) world_tap.last_death_kind_t[cs.kind] = gt;
                         }
                     }
@@ -1612,6 +1648,7 @@ struct SoundEngine::Impl {
                         } else {
                             dev.pos[0] = cs.x; dev.pos[1] = cs.y; dev.pos[2] = cs.z;
                         }
+                        fire_weapon_impact(dev.pos, true);
                         if (fire("ENEMY_DEATH", dcue, dev)) world_tap.last_death_kind_t[dkind] = gt;
                     }
                 }
@@ -1641,18 +1678,17 @@ struct SoundEngine::Impl {
                 cs.valid = true; cs.death_fired = false;
                 continue;
             }
-            // Guaranteed per-kind chunky/crunchy hit impact on any non-lethal enemy HP drop (rate-capped cleanly).
-            if (has_host_hits && health < cs.health - 0.5f && health > 0.f && kind < 30u) {
-                if (const char *hcue = enemy_death_cue(kind)) {
-                    const bool kind_ok = (gt < world_tap.last_hit_kind_t[kind] || gt - world_tap.last_hit_kind_t[kind] >= 0.055f);
-                    const bool any_ok = (gt < world_tap.last_hit_any_t || gt - world_tap.last_hit_any_t >= 0.025f);
-                    if (kind_ok && any_ok) {
-                        SoundEvent hev;
-                        hev.bank = "ENEMY_HIT"; hev.name = hcue; hev.game_time = gt; hev.has_pos = true;
-                        hev.pos[0] = pos[0]; hev.pos[1] = pos[1]; hev.pos[2] = pos[2];
-                        if (fire("ENEMY_HIT", hcue, hev)) {
-                            world_tap.last_hit_kind_t[kind] = gt;
-                            world_tap.last_hit_any_t = gt;
+            // Guaranteed per-weapon big impact thud + dry enemy pain cry on any non-lethal enemy HP drop.
+            if ((has_host_hits || has_weapon_impacts) && health < cs.health - 0.5f && health > 0.f && kind < 30u) {
+                fire_weapon_impact(pos, false);
+                if (has_host_hits) {
+                    if (const char *hcue = enemy_death_cue(kind)) {
+                        const bool kind_ok = (gt < world_tap.last_hit_kind_t[kind] || gt - world_tap.last_hit_kind_t[kind] >= 0.055f);
+                        if (kind_ok) {
+                            SoundEvent hev;
+                            hev.bank = "ENEMY_HIT"; hev.name = hcue; hev.game_time = gt; hev.has_pos = true;
+                            hev.pos[0] = pos[0]; hev.pos[1] = pos[1]; hev.pos[2] = pos[2];
+                            if (fire("ENEMY_HIT", hcue, hev)) world_tap.last_hit_kind_t[kind] = gt;
                         }
                     }
                 }

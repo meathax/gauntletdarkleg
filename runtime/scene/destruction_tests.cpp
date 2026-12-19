@@ -103,7 +103,27 @@ int main() {
         check(c.fragments >= e.fragments && c.drops >= e.drops && c.pools >= e.pools && c.ribbons >= e.ribbons &&
               c.death_pools > e.death_pools && c.overkill_threshold < e.overkill_threshold && c.linger && c.aftershocks,
               "Carnage budget is a superset of Extreme");
+        check(c.fragments == 2048 && c.drops == 5376 && c.ribbons == 288,
+              "40% spray reduction keeps fragment budget intact while scaling drop/ribbon budgets");
         check(static_cast<int>(GoreLevel::kCarnage) == 5, "kCarnage keeps the existing level numbers");
+    }
+    // ---- spray scaling across all levels (40% reduced, monotonic, fragments preserved)
+    {
+        auto sample_kill = [](GoreLevel lvl) {
+            World w; auto tracker = std::make_unique<GoreTracker>(); tracker->set_level(lvl);
+            GoreState out; w.count(1);
+            kill(w, *tracker, out, 0, 4, 6.0f);
+            return std::pair<size_t, size_t>{out.drops.size(), out.fragments.size()};
+        };
+        const auto low = sample_kill(GoreLevel::kLow);
+        const auto med = sample_kill(GoreLevel::kMedium);
+        const auto high = sample_kill(GoreLevel::kHigh);
+        const auto ext = sample_kill(GoreLevel::kExtreme);
+        const auto carn = sample_kill(GoreLevel::kCarnage);
+        check(low.first > 0 && low.first < med.first && med.first < high.first && high.first < ext.first && ext.first < carn.first,
+              "blood spray rises monotonically from Low to Carnage");
+        check(low.second > 0 && low.second < med.second && med.second < high.second && high.second < ext.second && ext.second < carn.second,
+              "solid enemy fragments stay intact and scale monotonically");
     }
     gdl::hd_gore_audio_active.store(true);
     // ---- one confirmed death -> one sequence; retirement, a repeated capture and slot reuse

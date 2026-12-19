@@ -325,7 +325,7 @@ enum class GorePriority : uint8_t {
 };
 
 struct GoreBudget {
-    uint16_t fragments = 512, drops = 2048, pools = 448, marks = 96, ribbons = 160, bursts = 128, impacts = 40,
+    uint16_t fragments = 512, drops = 1229, pools = 448, marks = 96, ribbons = 96, bursts = 128, impacts = 40,
              splashes = 160;
     uint8_t death_pools = 1;      // pools per death before boss / overkill extras
     float overkill_threshold = 2.0f; // intensity at which the overkill variant is chosen (> 1 = never)
@@ -350,17 +350,17 @@ inline GoreBudget gore_budget(GoreLevel level) {
             b.death_pools = 3; b.signature = true; b.accents = true; b.chain = true; b.boss_finale = true;
             break;
         case GoreLevel::kHigh:
-            b.fragments = 768; b.drops = 3584; b.pools = 768; b.ribbons = 256;
+            b.fragments = 768; b.drops = 2150; b.pools = 768; b.ribbons = 154;
             b.death_pools = 5; b.signature = b.accents = b.aftershocks = b.chain = b.boss_finale = true;
             b.overkill_threshold = 0.85f;
             break;
         case GoreLevel::kExtreme:
-            b.fragments = 1536; b.drops = 7168; b.pools = 1536; b.ribbons = 384;
+            b.fragments = 1536; b.drops = 4301; b.pools = 1536; b.ribbons = 230;
             b.death_pools = 7; b.signature = b.accents = b.aftershocks = b.chain = b.linger = b.boss_finale = true;
             b.overkill_threshold = 0.65f;
             break;
         case GoreLevel::kCarnage:
-            b.fragments = 2048; b.drops = 8960; b.pools = 1920; b.marks = 128; b.ribbons = 480; b.bursts = 176;
+            b.fragments = 2048; b.drops = 5376; b.pools = 1920; b.marks = 128; b.ribbons = 288; b.bursts = 176;
             b.impacts = 48; b.splashes = 192;
             b.death_pools = 9; b.signature = b.accents = b.aftershocks = b.chain = b.linger = b.boss_finale = true;
             b.overkill_threshold = 0.30f;

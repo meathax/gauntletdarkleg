@@ -811,7 +811,7 @@
             }
             // breakup: droplets running ahead of the front in the second half of the sheet's life
             if (t > 0.35f) {
-                const unsigned nd = rich ? 8u : 4u;
+                const unsigned nd = rich ? 5u : 2u;
                 for (unsigned k = 0; k < nd; ++k) {
                     const float s = random_wobble(seed) * 2.0f - 1.0f;
                     const float tt = a * (1.02f + 0.18f * random_wobble(seed));
@@ -851,8 +851,8 @@
             if (dr.splash && la < 0.3f && rich) {   // crown
                 float rgb[3], alpha;
                 fluid_rgb(dr.fluid, 0.0f, l, rgb, alpha);
-                for (unsigned k = 0; k < 5; ++k) {
-                    const float ang = k * 1.2566f + hash01(dr.seed + k) * 0.9f, hs = 1.2f + 1.4f * hash01(dr.seed * 3u + k), vs = 2.2f + 1.6f * hash01(dr.seed * 7u + k);
+                for (unsigned k = 0; k < 3; ++k) {
+                    const float ang = k * 2.0944f + hash01(dr.seed + k) * 0.9f, hs = 1.2f + 1.4f * hash01(dr.seed * 3u + k), vs = 2.2f + 1.6f * hash01(dr.seed * 7u + k);
                     const float tt = la, pt = std::max(0.0f, la - 0.03f);
                     const float p[3] = {l[0] + std::cos(ang) * hs * tt, l[1] + vs * tt - 10.0f * tt * tt, l[2] + std::sin(ang) * hs * tt};
                     const float b[3] = {l[0] + std::cos(ang) * hs * pt, l[1] + vs * pt - 10.0f * pt * pt, l[2] + std::sin(ang) * hs * pt};

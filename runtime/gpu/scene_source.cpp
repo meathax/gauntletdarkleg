@@ -2565,8 +2565,18 @@ private:
         std::shared_ptr<gdl::scene_render::SceneRenderer> installed(std::move(next));
         installed->set_retire_sink([this](std::shared_ptr<void> p) { { std::lock_guard sink_lock(queue_mutex_); garbage_.push_back(std::move(p)); } retire_cv_.notify_one(); });
         std::shared_ptr<gdl::scene_render::SceneRenderer> old_renderer;
+        float saved_zoom[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+        uint32_t saved_seed[4] = {};
+        bool have_saved_zoom = false;
         {
             std::lock_guard lock(renderer_mutex_);      // brief swap only; workers hold their own shared_ptr snapshot
+            if (driver_) {
+                for (int k = 0; k < 4; ++k) {
+                    saved_zoom[k] = driver_->player_camera().target_zoom(k);
+                    saved_seed[k] = driver_->camera_seed_gen(k);
+                }
+                have_saved_zoom = true;
+            }
             driver_.reset();
             old_renderer = std::move(renderer_);
             release_targets();
@@ -2584,6 +2594,7 @@ private:
         dopt.latency_fields = latency_fields_;
         dopt.aspect = aspect;                 // the wide cull itself runs on the preparation thread
         driver_ = std::make_unique<gdl::scene_render::SceneDriver>(renderer_.get(), dopt);
+        if (have_saved_zoom) driver_->restore_camera_zoom(saved_zoom, saved_seed);
         driver_->set_before_render(&LiveSceneSource::aliases_for_display, this);
         driver_->set_panes(&LiveSceneSource::split_pane_frame, &LiveSceneSource::split_pane_rendered, this);
         colour_ = nt.r[0]; motion_ = nt.r[1]; depth_ = nt.r[2]; layer_ = nt.r[3]; mask_ = nt.r[4];

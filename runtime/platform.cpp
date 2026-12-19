@@ -712,6 +712,7 @@ struct Platform::Impl {
         gdl::scene_render::split::g_minimal_hud.store(settings.minimal_hud,std::memory_order_relaxed);
         gdl::scene_render::camrig::g_smoothing.store(settings.camera_smoothing=="off"?0:settings.camera_smoothing=="smooth"?2:1,std::memory_order_relaxed);   // [player camera]
         gdl::scene_render::camrig::g_stick_enabled.store(settings.camera_stick!="off",std::memory_order_relaxed);
+        gdl::scene_render::camrig::g_fov.store(std::clamp(settings.camera_fov/100.0f,0.70f,1.30f),std::memory_order_relaxed);
         // The Buy health pill over each player's HUD plate (ui/health_hint.h).
         if(!(menu&&menu->is_open())&&!front.active()&&!screen) {
             // split screen: each player's HUD strip in their pane (ui/split_hud.h); the arcade's plates are not drawn then.
@@ -1458,11 +1459,11 @@ struct Platform::Impl {
     struct StageState {
         std::vector<std::pair<std::string,std::string>> env;
         int split_layout=0,camera_smoothing=1;
-        float split_hud_scale=1.0f,hud_opacity=1.0f;
+        float split_hud_scale=1.0f,hud_opacity=1.0f,camera_fov=1.0f;
         bool minimal_hud=false,camera_stick=true;
         bool operator==(const StageState &o)const{
-            return std::tie(env,split_layout,camera_smoothing,split_hud_scale,hud_opacity,minimal_hud,camera_stick)==
-                   std::tie(o.env,o.split_layout,o.camera_smoothing,o.split_hud_scale,o.hud_opacity,o.minimal_hud,o.camera_stick);
+            return std::tie(env,split_layout,camera_smoothing,split_hud_scale,hud_opacity,camera_fov,minimal_hud,camera_stick)==
+                   std::tie(o.env,o.split_layout,o.camera_smoothing,o.split_hud_scale,o.hud_opacity,o.camera_fov,o.minimal_hud,o.camera_stick);
         }
         bool operator!=(const StageState &o)const{return !(*this==o);}
     };
@@ -1474,6 +1475,7 @@ struct Platform::Impl {
         gdl::scene_render::split::g_minimal_hud.store(state.minimal_hud,std::memory_order_relaxed);
         gdl::scene_render::camrig::g_smoothing.store(state.camera_smoothing,std::memory_order_relaxed);   // [player camera]
         gdl::scene_render::camrig::g_stick_enabled.store(state.camera_stick,std::memory_order_relaxed);
+        gdl::scene_render::camrig::g_fov.store(state.camera_fov,std::memory_order_relaxed);
         gdl::scene_render::split::g_hud_opacity.store(state.hud_opacity,std::memory_order_relaxed);   // the strips of ui/split_hud.h
         if(gpu::apply_presentation_settings)gpu::apply_presentation_settings(state.env);
         if(gpu::scene_source_apply)gpu::scene_source_apply(state.env);
@@ -1494,6 +1496,7 @@ struct Platform::Impl {
         state.minimal_hud=s.minimal_hud;
         state.camera_smoothing=s.camera_smoothing=="off"?0:s.camera_smoothing=="smooth"?2:1;
         state.camera_stick=s.camera_stick!="off";
+        state.camera_fov=std::clamp(s.camera_fov/100.0f,0.70f,1.30f);
         state.hud_opacity=std::clamp(float(s.hud_opacity)/100.0f,0.4f,1.0f);
         v.emplace_back("GDL_HUD_SCALE",s.hud_scale);
         v.emplace_back("GDL_HUD_FILTER",s.hud_filter);

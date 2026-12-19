@@ -49,14 +49,16 @@ int main(int argc, char** argv) {
         RigPose before;
         for (int i=0; i<90; ++i) before=shared(3,i);
         auto after=shared(0,90);
-        CHECK(std::fabs(after.zoom-before.zoom)<.001f, "shared handoff changed zoom immediately");
+        CHECK(std::fabs(after.dolly_zoom-before.dolly_zoom)<.001f, "shared handoff changed zoom immediately");
+        CHECK(after.zoom==1.f && before.zoom==1.f, "right-stick zoom altered FOV");
         CHECK(std::fabs(after.cn[9]-before.cn[9])<.001f && before.cn[9]<-.1f, "shared handoff dropped follow lag");
         for (int i=91; i<=210; ++i) {
             const auto r=shared(0,i);
-            CHECK(r.zoom<=after.zoom && r.zoom>=1.f, "shared handoff overshoot");
+            CHECK(r.dolly_zoom<=after.dolly_zoom && r.dolly_zoom>=1.f, "shared handoff overshoot");
+            CHECK(r.zoom==1.f, "handoff altered FOV");
             after=r;
         }
-        CHECK(after.zoom==1.f && std::fabs(s.rig.zoom(3)-1.45f)<1e-5f, "handoff lost a player's zoom");
+        CHECK(after.dolly_zoom==1.f && std::fabs(s.rig.zoom(3)-1.45f)<1e-5f, "handoff lost a player's zoom");
         CHECK(shared(3,211,true).cn[9]==0.f,"carried lag across a camera cut");
     }
     {   // A shared stretch after split play starts with that player's own view.
@@ -67,7 +69,7 @@ int main(int argc, char** argv) {
         s.rig.begin_frame(kDt,s.sx,s.sy,false);
         for(int k : {1,3}) s.rig.pose(k,still,24,kHalf,true);
         s.rig.begin_frame(2*kDt,s.sx,s.sy,false);
-        CHECK(std::fabs(s.rig.pose_shared(3,still,24,kHalf,true,true).zoom-.85f)<1e-5f,"borrowed another pane's zoom");
+        CHECK(std::fabs(s.rig.pose_shared(3,still,24,kHalf,true,true).dolly_zoom-.85f)<1e-5f,"borrowed another pane's zoom");
     }
     // A turn about a stationary hero should keep the hero centred, including
     // a direction reversal and a stop. Measure in fractions of the full width.
@@ -162,19 +164,20 @@ int main(int argc, char** argv) {
         CHECK(s.rig.cull_need() == 1.0f, "rest needs cull %.3f", s.rig.cull_need());
         CHECK(!s.rig.moving(), "rest is moving");
     }
-    {   // ---- zoom: forward zooms in monotonically, stays when released, limits hold, no overshoot
+    {   // ---- zoom: forward dollies in monotonically while preserving default FOV, stays when released, limits hold, no overshoot
         Sim s; s.rig.set_smoothing(0);
         for (int i = 0; i < 120; ++i) s.step(still);              // ease in
         s.sy[0] = -1.0f;
         float last = 1.0f, t_full = 0, zv = 0, zjerk = 0;
         for (int i = 0; i < 480; ++i) {
             const RigPose r = s.step(still);
-            { const float v = (std::log2(r.zoom) - std::log2(last)) / kDt; if (i > 0) zjerk = std::max(zjerk, std::fabs(v - zv) / kDt); zv = v; }
-            CHECK(r.zoom >= last - 1e-5f, "zoom in not monotonic at %d", i);
-            CHECK(r.zoom <= s.rig.tuning.zoom_in + 1e-4f, "zoom beyond limit %.4f", r.zoom);
-            if (!t_full && r.zoom > 0.99f * s.rig.tuning.zoom_in) t_full = (i + 1) * kDt;
-            if (trace && i % 12 == 0) std::printf("zoom-in %.3f %.4f\n", (i + 1) * kDt, r.zoom);
-            last = r.zoom;
+            { const float v = (std::log2(r.dolly_zoom) - std::log2(last)) / kDt; if (i > 0) zjerk = std::max(zjerk, std::fabs(v - zv) / kDt); zv = v; }
+            CHECK(r.zoom == 1.0f, "right-stick zoom-in altered FOV: %.4f", r.zoom);
+            CHECK(r.dolly_zoom >= last - 1e-5f, "zoom in not monotonic at %d", i);
+            CHECK(r.dolly_zoom <= s.rig.tuning.zoom_in + 1e-4f, "zoom beyond limit %.4f", r.dolly_zoom);
+            if (!t_full && r.dolly_zoom > 0.99f * s.rig.tuning.zoom_in) t_full = (i + 1) * kDt;
+            if (trace && i % 12 == 0) std::printf("zoom-in %.3f %.4f\n", (i + 1) * kDt, r.dolly_zoom);
+            last = r.dolly_zoom;
         }
         if (trace) std::printf("zoom 1x -> max in %.2f s\n", t_full);
         if (trace) std::printf("zoom peak acceleration %.1f octaves/s^2 (an uneased stick: %.0f)\n", zjerk, s.rig.tuning.zoom_rate / kDt);
@@ -182,18 +185,24 @@ int main(int argc, char** argv) {
         CHECK(t_full > 0.7f && t_full < 1.8f, "zoom travel time %.2f", t_full);
         s.sy[0] = 0.0f;
         RigPose r; for (int i = 0; i < 600; ++i) r = s.step(still);
-        CHECK(std::fabs(r.zoom - s.rig.tuning.zoom_in) < 1e-3f, "zoom did not stay: %.4f", r.zoom);
+        CHECK(std::fabs(r.dolly_zoom - s.rig.tuning.zoom_in) < 1e-3f, "zoom did not stay: %.4f", r.dolly_zoom);
+        CHECK(r.zoom == 1.0f && r.cn[11] > 0.35f * kDepth, "zoom-in did not dolly physically with constant FOV: z=%.3f cn11=%.2f", r.zoom, r.cn[11]);
         CHECK(!s.rig.moving(), "held zoom still moving");
         s.sy[0] = 1.0f;
-        for (int i = 0; i < 900; ++i) { r = s.step(still); CHECK(r.zoom >= s.rig.tuning.zoom_out - 1e-4f, "zoom below limit %.4f", r.zoom); }
-        CHECK(std::fabs(r.zoom - s.rig.tuning.zoom_out) < 1e-3f, "zoom out limit not reached: %.4f", r.zoom);
+        for (int i = 0; i < 900; ++i) {
+            r = s.step(still);
+            CHECK(r.zoom == 1.0f, "right-stick zoom-out altered FOV: %.4f", r.zoom);
+            CHECK(r.dolly_zoom >= s.rig.tuning.zoom_out - 1e-4f, "zoom below limit %.4f", r.dolly_zoom);
+        }
+        CHECK(std::fabs(r.dolly_zoom - s.rig.tuning.zoom_out) < 1e-3f, "zoom out limit not reached: %.4f", r.dolly_zoom);
+        CHECK(r.cn[11] < -1.4f * kDepth, "zoom-out did not dolly back physically: cn11=%.2f", r.cn[11]);
         CHECK(s.rig.cull_need() >= 1.0f / s.rig.tuning.zoom_out - 1e-3f, "cull need %.3f too small for zoom out", s.rig.cull_need());
         // a short tap near 1x settles on exactly 1x
         Sim d; d.rig.set_smoothing(0);
         for (int i = 0; i < 120; ++i) d.step(still);
         d.sy[0] = -0.5f; for (int i = 0; i < 8; ++i) d.step(still);
         d.sy[0] = 0.0f; for (int i = 0; i < 600; ++i) r = d.step(still);
-        CHECK(r.identity, "detent did not settle on 1x: %.5f", r.zoom);
+        CHECK(r.identity, "detent did not settle on 1x: %.5f", r.dolly_zoom);
     }
     {   // ---- pan: follows the stick, returns to the centre without overshoot, stays within its share of the picture
         Sim s; s.rig.set_smoothing(0);
@@ -272,7 +281,7 @@ int main(int argc, char** argv) {
         CHECK(r.identity, "rig not off outside gameplay: zoom %.3f", r.zoom);
         s.sy[0] = 1.0f; for (int i = 0; i < 240; ++i) s.step(still, false);
         s.sy[0] = 0.0f; for (int i = 0; i < 240; ++i) r = s.step(still);
-        CHECK(std::fabs(r.zoom - s.rig.tuning.zoom_in) < 1e-3f, "zoom not kept across a movie: %.3f", r.zoom);
+        CHECK(std::fabs(r.dolly_zoom - s.rig.tuning.zoom_in) < 1e-3f, "zoom not kept across a movie: %.3f", r.dolly_zoom);
     }
     {   // ---- players are independent
         Sim s; s.rig.set_smoothing(0);
@@ -280,6 +289,33 @@ int main(int argc, char** argv) {
         s.sy[2] = -1.0f;
         for (int i = 0; i < 240; ++i) { s.step(still); s.rig.pose(2, still, kDepth, kHalf, true); }
         CHECK(s.rig.zoom(0) == 1.0f && s.rig.zoom(2) > 1.3f, "players not independent: %.3f %.3f", s.rig.zoom(0), s.rig.zoom(2));
+    }
+    {   // ---- wider zoom-out limit (0.4x) and seeded zoom (saved per hero)
+        Sim s; s.rig.set_smoothing(0);
+        CHECK(s.rig.tuning.zoom_out <= 0.40f + 1e-4f, "zoom_out limit not extended: %.3f", s.rig.tuning.zoom_out);
+        s.rig.set_zoom(0, 0.45f);
+        CHECK(std::fabs(s.rig.target_zoom(0) - 0.45f) < 1e-4f, "seeded target_zoom wrong: %.4f", s.rig.target_zoom(0));
+        RigPose r; for (int i = 0; i < 120; ++i) r = s.step(still);
+        CHECK(std::fabs(r.dolly_zoom - 0.45f) < 1e-3f && r.zoom == 1.0f, "seeded zoom not applied as constant-FOV dolly: dolly=%.4f fov=%.4f", r.dolly_zoom, r.zoom);
+        s.rig.set_zoom(1, 0.05f);   // clamped to zoom_out
+        CHECK(std::fabs(s.rig.target_zoom(1) - s.rig.tuning.zoom_out) < 1e-4f, "low seed not clamped: %.4f", s.rig.target_zoom(1));
+        s.rig.set_zoom(2, std::nanf(""));   // invalid -> 1.0
+        CHECK(std::fabs(s.rig.target_zoom(2) - 1.0f) < 1e-4f, "nan seed not reset: %.4f", s.rig.target_zoom(2));
+    }
+    {   // ---- in-game FOV slider: 1.0 = game default, 1.3 = wider FOV, 0.7 = narrower FOV, independent of right-stick zoom
+        Sim s; s.rig.set_smoothing(0);
+        s.rig.set_fov_scale(1.30f);
+        RigPose r; for (int i = 0; i < 120; ++i) r = s.step(still);
+        CHECK(std::fabs(r.zoom - (1.0f / 1.30f)) < 1e-4f, "wide FOV zoom wrong: %.4f", r.zoom);
+        CHECK(s.rig.cull_need() >= 1.30f - 1e-3f, "cull need did not widen for FOV slider: %.3f", s.rig.cull_need());
+        s.sy[0] = -1.0f; for (int i = 0; i < 120; ++i) r = s.step(still);
+        CHECK(std::fabs(r.zoom - (1.0f / 1.30f)) < 1e-4f && r.cn[11] > 1.0f, "right-stick zoom disturbed FOV slider: z=%.4f cn11=%.2f", r.zoom, r.cn[11]);
+        s.sy[0] = 0.0f; s.rig.set_fov_scale(0.70f);
+        r = s.step(still);
+        CHECK(std::fabs(r.zoom - (1.0f / 0.70f)) < 1e-4f, "narrow FOV zoom wrong: %.4f", r.zoom);
+        s.rig.set_fov_scale(1.0f);
+        r = s.step(still);
+        CHECK(std::fabs(r.zoom - 1.0f) < 1e-4f, "default FOV not restored to 1.0: %.4f", r.zoom);
     }
     std::printf(failures ? "%d FAILED\n" : "player camera tests passed\n", failures);
     return failures ? 1 : 0;

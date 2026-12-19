@@ -6,15 +6,17 @@
 //    starts, stops and the 30 Hz steps of the arcade camera ease instead of snapping. The distance along the view axis
 //    (the game pulling back when players spread out) follows more slowly than the pan. Turns pivot about the
 //    game's focus point. The lag is softly limited to a small share of the picture, and a camera cut snaps.
-//  * Right stick: forward / back zooms in / out (focal length; the level stays where the stick left it), left / right
-//    slides the view sideways and returns to the centre when the stick is released. The slide is a lens shift (the
-//    projection centre moves, as for a split pane), not a camera move: the camera can never enter a wall beside it, the
-//    perspective and the screen directions of the controls stay the game's.
+//  * Right stick: forward / back dollies the camera closer / further along the view axis while keeping the game's
+//    default FOV unchanged (the level stays where the stick left it); left / right slides the view sideways and returns
+//    to the centre when the stick is released. The slide is a lens shift (the projection centre moves, as for a split
+//    pane), not a camera move: the camera can never enter a wall beside it, the perspective and the screen directions of
+//    the controls stay the game's.
+//  * Field of view (setting camera_fov): scales the displayed FOV independently (default 1.0 = game's own FOV).
 //
 // Presentation only, as the title camera (title_camera.h): the pose is applied to the displayed frame with
-// TitleCamera::transform; the guest, its input, its culling and what every other PC of an online party sees are never
-// touched. One state per player: split screen and online give every player their own; the standard game's one shared
-// camera is moved by one player (camera_rig_signal.h g_shared_player).
+// TitleCamera::transform; the guest, its input, its enemy spawning, its culling and what every other PC of an online
+// party sees are never touched. One state per player: split screen and online give every player their own; the standard
+// game's one shared camera is moved by one player (camera_rig_signal.h g_shared_player).
 //
 // A zoomed-out or panned view shows more than the game culled for: cull_need() is the factor the port-side cull has to
 // widen the view by (scene_source.cpp). Header only; deterministic given the times and sticks passed in
@@ -31,7 +33,7 @@ struct CameraRigTuning {
     // ---- stick
     float deadzone = 0.20f, outer = 0.94f;      // radial dead zone and full deflection
     float cross = 0.40f;                         // the weaker axis gives way by this share of the stronger (no zoom while panning)
-    float zoom_in = 1.60f, zoom_out = 0.80f;     // focal multiplier limits
+    float zoom_in = 1.60f, zoom_out = 0.40f;     // focal multiplier limits
     float stick_ease_s = 0.075f;                 // the stick itself is eased (no jerk when it is pushed or let go; a short glide out)
     float zoom_rate = 0.90f;                     // octaves per second at full deflection
     float zoom_soft = 0.16f;                     // octaves before a limit over which the rate fades (the zoom lands on its limits)
@@ -53,7 +55,8 @@ struct CameraRigTuning {
 
 struct RigPose {
     gdl::scene::Mat34 cn{{1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0}};   // rig camera -> game camera (TitleCamera::transform)
-    float zoom = 1.0f;
+    float zoom = 1.0f;        // focal multiplier from the FOV slider only (1.0 = default game FOV; right-stick zoom dollies cn instead)
+    float dolly_zoom = 1.0f;  // current right-stick dolly zoom factor (1.0 = default distance, >1 closer, <1 further)
     float shift = 0.0f;       // lens shift to the right, as a share of half the visible width (the caller moves xcenter left by it)
     bool identity = true;
 };
@@ -64,6 +67,10 @@ public:
 
     void set_smoothing(int level) { smoothing_ = std::clamp(level, 0, 2); }
     void set_stick_enabled(bool on) { stick_enabled_ = on; }
+    void set_fov_scale(float scale) {
+        fov_scale_ = (std::isfinite(scale) && scale > 0.0f) ? std::clamp(scale, 0.70f, 1.30f) : 1.0f;
+    }
+    float fov_scale() const { return fov_scale_; }
 
     // Once per displayed frame, before any pose(): host time in seconds (monotonic), the players' right sticks (raw,
     // x right, y down). cut: the driver reset its history (a level change, a gap).
@@ -225,13 +232,25 @@ public:
             r.cn[11] += radius*(1.f-r.cn[8]);
             need_ = std::max(need_, 1.0f + 4.0f * tuning.lag_limit[level]);
         } else p.have = false;
-        // ---- stick: zoom about the view axis, slide along the camera's right axis
-        r.zoom = std::exp2(w * p.zs);
+        // ---- stick: physical dolly along the view axis (constant FOV), slide along the camera's right axis
+        const float dolly_scale = std::exp2(w * p.zs);
+        r.dolly_zoom = dolly_scale;
+        if (std::fabs(dolly_scale - 1.0f) > 1e-6f) {
+            const float ref_depth = (depth > 0.0f && std::isfinite(depth)) ? depth : 100.0f;
+            const float dolly_step = ref_depth * (1.0f - 1.0f / dolly_scale);
+            r.cn[9]  += r.cn[6] * dolly_step;
+            r.cn[10] += r.cn[7] * dolly_step;
+            r.cn[11] += r.cn[8] * dolly_step;
+        }
+        // ---- FOV slider: independent focal multiplier (1.0 = exact game default FOV)
+        const float fov_mult = 1.0f + w * (fov_scale_ - 1.0f);
+        r.zoom = 1.0f / std::max(0.5f, fov_mult);
         r.shift = w * p.ps * tuning.pan_max;
         {   // what the cull must keep: the widest this view can get before the next captures arrive
             const float pan = std::max(std::fabs(p.ps), std::fabs(p.pt)) * tuning.pan_max * w;
-            const float zoom = std::min(1.0f, std::exp2(w * std::min(p.zs, p.zt) - 0.06f * (p.zt < p.zs ? 1.0f : 0.0f)));
-            if (pan > 0.0f || zoom < 1.0f) need_ = std::max(need_, (1.0f + pan) / zoom);
+            const float dolly_min = std::min(1.0f, std::exp2(w * std::min(p.zs, p.zt) - 0.06f * (p.zt < p.zs ? 1.0f : 0.0f)));
+            const float fov_need = std::max(1.0f, fov_mult);
+            if (pan > 0.0f || dolly_min < 1.0f || fov_need > 1.0f) need_ = std::max(need_, ((1.0f + pan) * fov_need) / dolly_min);
         }
         static const Mat34 kIdentity{{1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0}};
         float diff = std::max(std::fabs(r.zoom - 1.0f), std::fabs(r.shift)), change = std::max(std::fabs(r.zoom - p.prev.zoom), std::fabs(r.shift - p.prev.shift));
@@ -250,7 +269,16 @@ public:
     // Factor by which the port-side cull has to widen the view for this frame's poses (1: the game's own cull is enough).
     float cull_need() const { return need_; }
     float zoom(int k) const { return std::exp2(pl_[k & 3].zs); }      // diagnostics
+    float target_zoom(int k) const { return std::exp2(pl_[k & 3].zt); }
     float pan(int k) const { return pl_[k & 3].ps; }
+    // Seed player k's chosen zoom (e.g. from the hero's save file) without touching gameplay ease or pan.
+    void set_zoom(int k, float zoom) {
+        Player& p = pl_[k & 3];
+        const float z = (std::isfinite(zoom) && zoom > 0.0f) ? zoom : 1.0f;
+        const float lo = std::log2(tuning.zoom_out), hi = std::log2(tuning.zoom_in);
+        p.zt = p.zs = std::clamp(std::log2(z), lo, hi);
+        p.zv = 0.0f;
+    }
     // Tests and tools: put player k's stick state where a held stick would have left it.
     void force(int k, float zoom, float pan) { Player& p = pl_[k & 3]; p.zt = p.zs = std::log2(zoom); p.zv = 0; p.pt = p.ps = pan; p.pv = 0; p.w = 1.0f; p.gameplay = true; }
     void reset() { *this = PlayerCameraRig(); }
@@ -318,6 +346,7 @@ private:
     Player pl_[4];
     int shared_ = -1, last_shared_ = -1;
     int smoothing_ = 1;
+    float fov_scale_ = 1.0f;
     bool stick_enabled_ = true, have_time_ = false, snap_ = true, moved_ = false;
     double last_now_ = 0;
     float dt_ = 0, need_ = 1.0f;

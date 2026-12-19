@@ -18,6 +18,7 @@
 #include "console_play.h"
 #include "profile_play.h"
 #include "save_profile.h"
+#include "scene_render/camera_rig_signal.h"
 #include "save_backups.h"
 #include "achievements/achievements.h"
 #include "combat_audio.h"
@@ -1724,8 +1725,45 @@ static void backup_play_saves(const std::filesystem::path &root,bool before_wipe
     }
 }
 // ---- The save (docs/save_game.md). Simulation thread.
+// Remember each owned hero's right-stick camera zoom (player_camera.h) in profile.txt.
+static void capture_camera_zoom(unsigned owned,bool immediate=false) {
+    static std::mutex zoom_mutex;
+    static std::array<std::string,4> tracked_name;
+    static std::array<uint32_t,4> seen_gen{};
+    static std::array<float,4> pending_zoom{1.0f,1.0f,1.0f,1.0f};
+    static std::array<bool,4> dirty{};
+    static std::array<std::chrono::steady_clock::time_point,4> changed_at{};
+    const auto now=std::chrono::steady_clock::now();
+    std::vector<std::pair<std::string,float>> to_save;
+    {
+        std::lock_guard lock(zoom_mutex);
+        for(int p=0;p<4;++p){
+            const std::string name=gdl::profile_play::seat_name(p);
+            const uint32_t gen=gdl::scene_render::camrig::g_zoom_gen[p].load(std::memory_order_acquire);
+            if(name!=tracked_name[size_t(p)]){
+                tracked_name[size_t(p)]=name;
+                seen_gen[size_t(p)]=gen;
+                dirty[size_t(p)]=false;
+                continue;
+            }
+            if(name.empty()||!((owned>>p)&1u))continue;
+            if(gen!=seen_gen[size_t(p)]){
+                seen_gen[size_t(p)]=gen;
+                pending_zoom[size_t(p)]=gdl::scene_render::camrig::g_zoom[p].load(std::memory_order_relaxed);
+                dirty[size_t(p)]=true;
+                changed_at[size_t(p)]=now;
+            }
+            if(dirty[size_t(p)]&&(immediate||now-changed_at[size_t(p)]>=std::chrono::milliseconds(500))){
+                to_save.emplace_back(name,pending_zoom[size_t(p)]);
+                dirty[size_t(p)]=false;
+            }
+        }
+    }
+    for(const auto &[name,z]:to_save)gdl::profile::set_camera_zoom(name,z);
+}
 // The blocks the game packed for this PC's seated heroes since the last call go into the save.
-static void profile_capture(gdl::Machine &machine,unsigned owned) {
+static void profile_capture(gdl::Machine &machine,unsigned owned,bool immediate=false) {
+    capture_camera_zoom(owned,immediate);
     const gdl::console::Ram ram{machine.ram.data(),machine.ram.size()};
     const auto captures=gdl::profile_play::poll(ram,owned);
     if(!captures.empty()&&gdl::profile::note_blocks(captures)&&!gdl::profile::folder().empty()){
@@ -3942,9 +3980,9 @@ int gdl_main(int argc,char **argv) {
                 const bool leaving_party=menu_exit&&!new_game_wipe&&g_online_saves_held.load()&&platform&&
                     !platform->multiplayer_active()&&!platform->multiplayer_launched();
                 if(new_game_wipe){wipe_saves(machine,play_saves);g_online_saves_held.store(false);}
-                else if(leaving_party)gdl::profile_play::clear_seats();
+                else if(leaving_party){capture_camera_zoom(1u<<(platform->multiplayer_local_player()&3u),true);gdl::profile_play::clear_seats();}
                 else if(play&&!g_online_saves_held.load()){
-                    profile_capture(machine,0xFu);
+                    profile_capture(machine,0xFu,menu_exit);
                     if(menu_exit){
                         gdl::profile_play::clear_seats();
                         if(!gdl::profile::flush())
@@ -4634,7 +4672,7 @@ int gdl_main(int argc,char **argv) {
                 else if(status&gdl::Platform::StatusGameRunning)game_seen=true;
                 else if(game_seen&&front_end&&!platform->multiplayer_launched()&&(status&gdl::Platform::StatusAttractReady)&&platform->front_end_screen()==gdl::FrontEndScreen::None&&!platform->settings_open()) {
                     game_seen=false;std::cout<<"Front end: the game ended; back to the title"<<std::endl;platform->show_title();
-                    if(!platform->multiplayer_active())gdl::profile_play::clear_seats();
+                    if(!platform->multiplayer_active()){capture_camera_zoom(0xFu,true);gdl::profile_play::clear_seats();}
                 }
                 // A party's game over: the session lives on, so the party gets its lobby (roster, Back to game, Leave)
                 // where single player gets the title.
@@ -4947,7 +4985,10 @@ int gdl_main(int argc,char **argv) {
         // has already closed the window, so take it off the screen meanwhile.
         if(platform&&play_saves.active()){platform->hide();platform->pump();}
 #endif
-        if(play_saves.active()&&!g_online_saves_held.load()&&!stale_closed)profile_capture(machine,0xFu);
+        if(play_saves.active()&&!g_online_saves_held.load()&&!stale_closed)profile_capture(machine,0xFu,true);
+#ifdef GDL_HAS_SDL
+        else if(platform&&g_online_saves_held.load()&&!stale_closed)capture_camera_zoom(1u<<(platform->multiplayer_local_player()&3u),true);
+#endif
         const bool profile_saved=gdl::profile::flush();
         play_saves.flush(machine);   // background writes of this session are on disk before the final, synchronous ones
         if(castle_write.valid())castle_write.wait();

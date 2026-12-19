@@ -466,11 +466,13 @@ public:
     static constexpr uint32_t kDeathSlots = 5;
     static constexpr uint32_t kBloodSlots = 4;
     // Feed fresh bloody enemy deaths and kamikaze detonations each frame before update() to detonate volumetric mist clouds & shockwaves.
-    void update_blood_mist(double time, float dt, bool cut, float wind_speed, const std::vector<gdl::scene::GoreBurst>& bursts, bool gore_on = true) {
+    void update_blood_mist(double time, float dt, bool cut, float wind_speed, const std::vector<gdl::scene::GoreBurst>& bursts, unsigned gore_level = 5u) {
+        const bool gore_on = gore_level != 0u;
         const bool restart = cut || time < last_ || time - last_ > 0.5;
         if (restart) clear_for_restart();
         if (!gore_on) blood_puffs_.clear();
         if (!(dt > 1e-4f) || bursts.empty()) return;
+        const float mist_scale = gore_level >= 5u ? 0.60f : gore_level == 4u ? 0.55f : gore_level == 3u ? 0.50f : gore_level == 2u ? 0.42f : 0.35f;
         const Recipe base_r = recipe(FogSourceKind::BloodMist);
         const Recipe blast_r = recipe(FogSourceKind::BigBurst);
         for (const gdl::scene::GoreBurst& b : bursts) {
@@ -543,7 +545,7 @@ public:
             p.r.start *= std::min(1.0f, b.plume.lift);
             p.r.swell *= b.plume.spread;
             p.r.life *= b.plume.duration;
-            p.r.amount *= b.plume.density;
+            p.r.amount *= b.plume.density * (b.plume.dust ? 1.0f : mist_scale);
             p.has_custom_rgb = true;
             for (int k = 0; k < 3; ++k) p.custom_rgb[k] = std::clamp(b.colour[k], 0.005f, 0.96f);
             if (aimed) {

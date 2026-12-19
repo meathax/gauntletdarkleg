@@ -227,7 +227,7 @@ void copy_preview_fields(gdl::PcSettings &to,const gdl::PcSettings &from){
     X("motion_blur",motion_blur) X("gpu_fx",gpu_fx) X("decals",decals) X("path_tracing",path_tracing) X("rt_reflections",rt_reflections) X("bounce_quality",bounce_quality) X("bounce_depth",bounce_depth) X("translucent_shadows",translucent_shadows) X("god_rays",god_rays) \
     X("special_fx",special_fx) X("special_fx_flash",special_fx_flash) X("special_fx_distortion",special_fx_distortion) X("reduced_motion",reduced_motion) \
     X("contact_shadows",contact_shadows) X("parallax_relief",parallax_relief) X("water_quality",water_quality) \
-    X("volumetric_lighting",volumetric_lighting) X("scene_depth_of_field",scene_depth_of_field) X("title_cinematic_camera",title_cinematic_camera) X("camera_smoothing",camera_smoothing) X("camera_stick",camera_stick) \
+    X("volumetric_lighting",volumetric_lighting) X("scene_depth_of_field",scene_depth_of_field) X("title_cinematic_camera",title_cinematic_camera) X("camera_smoothing",camera_smoothing) X("camera_stick",camera_stick) X("camera_fov",camera_fov) \
     X("keep_hero_weapon",keep_hero_weapon) X("summoning_effects",summoning_effects) X("living_slimes",living_slimes) X("slime_generators",slime_generators) X("dismemberment",dismemberment) X("damage_reactions",damage_reactions) \
     X("death_spectacle",death_spectacle) X("particle_quality",particle_quality) \
     X("material_model",material_model) X("environment_lighting",environment_lighting) X("sky_quality",sky_quality) \
@@ -1496,6 +1496,15 @@ struct PcMenu::Impl {
         section("Camera & Screen Filters");
         option_row("camera_smoothing");         // [player camera]
         option_row("camera_stick");
+        setting_row("camera_fov","Field of view","Widen or narrow the camera's field of view. Centre (100%) is the game's default.",[&](float width){
+            field(width,[&]{
+                const bool is_def=std::fabs(s.camera_fov-100.0f)<0.5f;
+                if(ImGui::SliderFloat("##camera_fov",&s.camera_fov,70.0f,130.0f,is_def?"100%% (Default)":"%.0f%%",ImGuiSliderFlags_AlwaysClamp)) {
+                    if(std::fabs(s.camera_fov-100.0f)<0.75f)s.camera_fov=100.0f;
+                    else s.camera_fov=std::round(s.camera_fov);
+                }
+            });
+        });
         option_row("scene_depth_of_field");
         setting_row("hud_style","HUD","Sharp uses screen resolution for text and icons. Original uses arcade pixels.",[&](float width){
             std::vector<const char*> values={"high_res","original_pixels"};

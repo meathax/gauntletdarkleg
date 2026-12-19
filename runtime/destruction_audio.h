@@ -104,8 +104,8 @@ inline Recipe recipe(DestructionStage stage, Family f) {
     switch (stage) {
     case DestructionStage::kImpact:
         switch (f) {
-        case kFlesh: return {GDL_L(kG, "BLOOD_SPRAY_HIT", 1, 1.f, 0, 0, kAny, .45f), GDL_L(kG, "GIB_FLESH_LAND", -4, .92f, .02f, .4f, kAny, .5f), kNone};
-        case kSlime: return {GDL_L(kG, "GIB_SLIME_SPLAT", 1, 1.f, 0, 0, kAny, .5f), GDL_L(kG, "BLOOD_SPRAY_HIT", -5, .85f, .02f, .5f, kAny, .45f), kNone};
+        case kFlesh: return {kNone, kNone, kNone};  // weapon impact thud + death cry handle flesh; zero squishy gore
+        case kSlime: return {kNone, kNone, kNone};
         case kBone:  return {GDL_L(kG, "GIB_BONE_SNAP", 1, 1.05f, 0, 0, kAny, .45f), GDL_L(kG, "GIB_STONE_CRUMBLE", -8, 1.35f, .015f, .5f, kAny, .5f), kNone};
         case kWood:  return {GDL_L(kG, "GIB_WOOD_CLACK", 1, 1.f, 0, 0, kAny, .45f), GDL_L(kC, "S_WEAPONHITWOOD", -5, 1.f, .01f, .45f, kAny, .6f), kNone};
         case kStone: return {GDL_L(kG, "GIB_STONE_CRUMBLE", 1, 1.f, 0, 0, kAny, .6f), GDL_L(kC, "S_WEAPONHITSTON", -5, .95f, 0, .45f, kAny, .6f), kNone};
@@ -114,8 +114,8 @@ inline Recipe recipe(DestructionStage stage, Family f) {
         }
     case DestructionStage::kSeparation:
         switch (f) {
-        case kFlesh: return {GDL_L(kG, "BLOOD_SPRAY_HIT", 0, .9f, 0, 0, kAny, .45f), GDL_L(kG, "GIB_FLESH_LAND", -4, .85f, .035f, .35f, kAny, .5f), kNone};
-        case kSlime: return {GDL_L(kG, "GIB_SLIME_SPLAT", 0, .9f, 0, 0, kAny, .5f), kNone, kNone};
+        case kFlesh: return {kNone, kNone, kNone};
+        case kSlime: return {kNone, kNone, kNone};
         case kBone:  return {GDL_L(kG, "GIB_BONE_SNAP", 0, 1.1f, 0, 0, kAny, .45f), kNone, kNone};
         case kWood:  return {GDL_L(kG, "GIB_WOOD_CLACK", 0, .92f, 0, 0, kAny, .45f), kNone, kNone};
         case kStone: return {GDL_L(kG, "GIB_STONE_CRUMBLE", 0, .9f, 0, 0, kAny, .6f), kNone, kNone};
@@ -124,16 +124,16 @@ inline Recipe recipe(DestructionStage stage, Family f) {
         }
     case DestructionStage::kSplash:
         switch (f) {
-        case kFlesh: return {GDL_L(kG, "BLOOD_BURST", 0, 1.f, 0, .4f, kAny, .75f), GDL_L(kG, "BLOOD_SPRAY_HIT", 0, .95f, 0, 0, .4f, .45f), kNone};
-        case kSlime: return {GDL_L(kG, "GIB_SLIME_SPLAT", 1, .88f, 0, 0, kAny, .5f), GDL_L(kG, "BLOOD_SPRAY_HIT", -5, .8f, .025f, .45f, kAny, .45f), kNone};
+        case kFlesh: return {kNone, kNone, kNone};
+        case kSlime: return {kNone, kNone, kNone};
         case kIce:   return {GDL_L(kG, "GIB_ICE_SHATTER", -2, 1.15f, 0, 0, kAny, .6f), kNone, kNone};
         case kSpirit:return {GDL_L(kG, "GIB_ECTO_WISP", -2, 1.1f, 0, 0, kAny, .8f), kNone, kNone};
         default:     return {GDL_L(kG, "GIB_STONE_CRUMBLE", -6, 1.15f, 0, 0, kAny, .5f), kNone, kNone};       // dry dust
         }
     case DestructionStage::kBoneFracture:
-        return {GDL_L(kG, "GIB_BONE_SNAP", 2, 1.05f, 0, 0, kAny, .45f),
+        return {GDL_L(kG, "GIB_BONE_SNAP", 1, 1.05f, 0, 0, kAny, .45f),
                 GDL_L(kG, "GIB_STONE_CRUMBLE", -8, 1.4f, .012f, .5f, kAny, .5f),
-                f == kFlesh ? GDL_L(kG, "BLOOD_SPRAY_HIT", -5, .85f, .018f, .55f, kAny, .45f) : kNone};
+                kNone};
     case DestructionStage::kArmourHit:
         return {GDL_L(kG, "GIB_ARMOUR_CRUNCH", 1, 1.f, 0, 0, kAny, .7f), GDL_L(kC, "S_WEAPONHITMETA", -4, 1.05f, .015f, .5f, kAny, .6f), kNone};
     case DestructionStage::kStoneBreak:
@@ -146,8 +146,9 @@ inline Recipe recipe(DestructionStage stage, Family f) {
         return {GDL_L(kG, "GIB_ECTO_WISP", 0, 1.f, 0, 0, kAny, .8f), GDL_L("CASTLE", "S_FFIELDZAPA", -9, 1.1f, 0, .55f, kAny, 1.f), kNone};
     case DestructionStage::kHeavyLanding:
     default: {
+        if (f == kFlesh || f == kSlime) return {kNone, kNone, kNone};
         static constexpr Layer land[kFamilies] = {
-            GDL_L(kG, "GIB_FLESH_LAND", 0, .8f, 0, 0, kAny, .5f),   GDL_L(kG, "GIB_SLIME_SPLAT", 0, .8f, 0, 0, kAny, .5f),
+            kNone, kNone,
             GDL_L(kG, "GIB_WOOD_CLACK", -2, 1.1f, 0, 0, kAny, .4f), GDL_L(kG, "GIB_WOOD_CLACK", 0, .8f, 0, 0, kAny, .4f),
             GDL_L(kG, "GIB_STONE_CRUMBLE", 0, .75f, 0, 0, kAny, .6f), GDL_L(kG, "GIB_ICE_SHATTER", 0, .9f, 0, 0, kAny, .7f),
             GDL_L(kG, "GIB_ECTO_WISP", -3, .8f, 0, 0, kAny, .8f)};

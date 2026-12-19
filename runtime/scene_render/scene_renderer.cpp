@@ -432,6 +432,14 @@ int choice_level(int explicit_level, const char* text, std::initializer_list<con
 // Characters, cloth, skin, foliage, metal, gems and runes never do.
 bool relief_profile(uint32_t id) { return id == 1 || id == 2 || id == 3 || id == 4 || id == 5 || id == 7 || id == 18 || id == 23; }
 
+// Ground that the light-mapped world paints next to stone and soil: grass and snow. Low relief there, so that a path and the
+// grass beside it do not part into a raised and a flat half. Never on cards, plants or characters.
+bool relief_ground_profile(uint32_t id) { return id == 6 || id == 8; }
+// View distance at which the displacement has faded out: relief_disp_range() in scene_shaders.h, [0] high, [1] ultra geometry.
+constexpr float kReliefDispFar[2] = {80.0f, 100.0f};
+// parallax_uv() gives no relief while its whole depth is below this many pixels (the lower end of the smoothstep there).
+constexpr float kReliefMinPixels = 0.45f;
+
 struct Tex {
     uint32_t srv = kSrvWhite; uint32_t w = 1, h = 1; bool clamp_s = false, clamp_t = false, valid = false;
     bool cutout = false;             // some texels have alpha below one half (ray-traced shadows test them)
@@ -2176,7 +2184,7 @@ struct SceneRenderer::Impl {
         pass_list_begin();
         reset_graphics_bindings();
         draw_count = 0; vb_dyn_used = 0; bound_vb = -1; refraction_copy_at = ~0u; soft_depth_dirty = true;
-        displaced_budget = opt.geometry_detail >= 3 ? 160 : 48;
+        displaced_budget = opt.geometry_detail >= 3 ? 384 : 160;   // above what any level needs: running out would show as a jump
         pn_budget = opt.geometry_detail >= 3 ? 160 : 0;
         mask_draws.clear();
         frame_mesh_begin(f);
@@ -3176,7 +3184,8 @@ struct SceneRenderer::Impl {
                         material.cls != MaterialClass::kWater && material.cls != MaterialClass::kGlass) {
                         float depth = 0.0f;
                         bool authored = false;
-                        if (cb.matmap[0] > 0.5f && (static_cast<uint32_t>(cb.matmap[0]) & 4u) && cb.matmap[3] >= 0.008f && relief_profile(t0->mat.profile)) {
+                        if (cb.matmap[0] > 0.5f && (static_cast<uint32_t>(cb.matmap[0]) & 4u) && cb.matmap[3] >= 0.008f &&
+                            (relief_profile(t0->mat.profile) || (cb.rtclass == 1u && relief_ground_profile(t0->mat.profile)))) {
                             authored = true;
                             depth = cb.matmap[3] * (relief_level > 1 ? 0.62f : 0.45f);
                         } else if (cb.rtclass == 1u && fin_tid.first == TextureFinish::Stone) {
@@ -3185,34 +3194,32 @@ struct SceneRenderer::Impl {
                         if (depth > 0.0f) {
                             // true displacement: close architecture with an authored height map (the world and its props), not
                             // characters (animated joints would crack): the draw becomes a patch list, and the parallax keeps
-                            // the finer half of the relief. Decided before the POM cull below, because the hull shader
+                            // the finer half of the relief (relief_disp_weight in the shaders splits it). Decided before the POM cull below, because the hull shader
                             // tessellates by view z and screen edge length, not by texel footprint.
                             const float disp_z = o.model_view[2] * b.center[0] + o.model_view[5] * b.center[1] + o.model_view[8] * b.center[2] + o.model_view[11];
-                            const float disp_max_z = opt.geometry_detail >= 3 ? 115.0f : 80.0f;
+                            // Nearest and farthest point of the batch, not its centre: a floor whose centre is behind the
+                            // camera (right stick zoomed in) or beyond the fade keeps exactly the relief the shaders give it.
+                            const float mv_z_s = std::sqrt(o.model_view[2] * o.model_view[2] + o.model_view[5] * o.model_view[5] + o.model_view[8] * o.model_view[8]);
+                            const float reach = b.pom_radius * mv_z_s;
+                            const float z_min = disp_z - reach, z_max = disp_z + reach;
                             const bool want_disp = relief_level > 1 && authored && ds.zwrite && displaced_budget > 0 &&
-                                                   disp_z > 1.0f && disp_z < disp_max_z && b.triangles >= 2 && b.triangles <= 4000;
-                            // Conservative CPU distance cull for POM: parallax_uv() sets strength = 0 whenever
-                            // footprint >= 1.9 (parallax_uv in scene_shaders.h). Using a 2.1 safety margin and the batch's
-                            // nearest possible view-space Z and worst-case UV Jacobian Frobenius norm keeps the parallax
-                            // output identical while routing distant batches off the POM shader variant. Displaced batches
-                            // are never culled (want_disp): their relief comes from the domain shader at any footprint.
+                                                   z_max > 1.0f && z_min < kReliefDispFar[opt.geometry_detail >= 3 ? 1 : 0] && b.triangles >= 2 && b.triangles <= 4000;
+                            // Conservative CPU distance cull for POM: parallax_uv() sets strength = 0 while the whole depth
+                            // is below kReliefMinPixels. The batch's nearest possible view-space Z and the worst-case UV
+                            // Jacobian Frobenius norm (an upper bound of the tile length) keep the parallax output identical
+                            // while routing distant batches off the POM shader variant.
                             bool pom_culled = false;
                             if (!want_disp && b.pom_max_frob > 0.0f && draw_vb == 0) {
-                                const float zc = disp_z;
-                                const float mv_z_s = std::sqrt(o.model_view[2] * o.model_view[2] + o.model_view[5] * o.model_view[5] + o.model_view[8] * o.model_view[8]);
-                                const float z_min = zc - b.pom_radius * mv_z_s;
                                 if (z_min > 1.0f) {
                                     const float c0s = o.model_view[0] * o.model_view[0] + o.model_view[1] * o.model_view[1] + o.model_view[2] * o.model_view[2];
                                     const float c1s = o.model_view[3] * o.model_view[3] + o.model_view[4] * o.model_view[4] + o.model_view[5] * o.model_view[5];
                                     const float c2s = o.model_view[6] * o.model_view[6] + o.model_view[7] * o.model_view[7] + o.model_view[8] * o.model_view[8];
                                     const float mv_max_s = std::sqrt(std::max({c0s, c1s, c2s}));
-                                    const float focal_px = std::max(std::fabs(xs) * (static_cast<float>(opt.width) / game_w),
-                                                                    std::fabs(ys) * (static_cast<float>(opt.height) / 384.0f));
-                                    const float tex_scale_min = std::min(std::fabs(cb.uvs[0] * cb.uvx[0]) * static_cast<float>(t0->w),
-                                                                         std::fabs(cb.uvs[1] * cb.uvx[1]) * static_cast<float>(t0->h));
-                                    if (mv_max_s > 1e-6f && focal_px > 1e-3f && tex_scale_min > 0.0f) {
-                                        const float footprint_lb = tex_scale_min * (z_min / (focal_px * mv_max_s)) / b.pom_max_frob;
-                                        if (footprint_lb >= 2.1f) pom_culled = true;
+                                    const float focal_px = std::fabs(xs) * (static_cast<float>(opt.width) / game_w);
+                                    const float uv_scale_min = std::min(std::fabs(cb.uvs[0] * cb.uvx[0]), std::fabs(cb.uvs[1] * cb.uvx[1]));
+                                    if (uv_scale_min > 0.0f) {
+                                        const float tile_ub = b.pom_max_frob * mv_max_s / uv_scale_min;
+                                        if (depth * tile_ub * focal_px / z_min < kReliefMinPixels) pom_culled = true;
                                     }
                                 }
                             }
@@ -3227,7 +3234,6 @@ struct SceneRenderer::Impl {
                                 if (want_disp) {
                                     const uint32_t max_f = opt.geometry_detail >= 3 ? 14u : 10u;
                                     packed |= 256u | (max_f << 9) | (opt.geometry_detail >= 3 ? 8192u : 0u);
-                                    cb.relief[1] = depth * (opt.geometry_detail >= 3 ? 0.58f : 0.55f);
                                     --displaced_budget;
                                     displace_this = true;
                                 }

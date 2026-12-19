@@ -337,6 +337,19 @@ VsOut VS(VsIn i) {
     return o;
 }
 
+// ---- surface relief, shared by the displacement and the parallax. Both are measured on the screen, so the relief follows the
+// right-stick dolly zoom, the field of view and the resolution, and the two trade places without a visible step.
+float relief_focal_px() { return abs(viewp.x) * rt.x / screen.x; }       // pixels per unit of (length / distance)
+// Displacement fades out over this view distance; scene_renderer.cpp picks the batches with the same far end (kReliefDispFar).
+float2 relief_disp_range(bool ultra_disp) { return ultra_disp ? float2(50.0, 100.0) : float2(40.0, 80.0); }
+float relief_disp_weight(float z, bool ultra_disp) {
+    const float2 r = relief_disp_range(ultra_disp);
+    return 1.0 - smoothstep(r.x, r.y, z);
+}
+// Depth of the relief as a fraction of the tile. The authored depth is a share of the tile, and tiles are from one to dozens of
+// units long: a soft limit in world units keeps the gravel of a huge tile from standing as high as a hero's knee.
+float relief_depth(float tile) { return relief.y / (1.0 + relief.y * tile * 1.5); }      // never more than 2/3 unit (a hero is about 2.5)
+
 #ifdef GDL_DISPLACE
 // ---- true displacement of close architecture (parallax_relief = high): hardware tessellation of the drawn triangle, the
 // vertices moved along the face normal by the authored height map. The border of every patch keeps weight 0, so the original
@@ -360,9 +373,14 @@ bool patch_ndc_culled(float4 c0, float4 c1, float4 c2) {
     }
     return false;
 }
-float patch_edge_pixels(float4 a, float4 b) {
-    const float2 pa = a.xy / max(a.w, 1e-3), pb = b.xy / max(b.w, 1e-3);
-    return length((pa - pb) * 0.5 * rt.xy);
+// pixels of an edge of this length seen head-on at its closest point to the eye: no jump while the camera dollies, turns or lets
+// the edge pass behind the near plane. Symmetric in a and b, so both patches of a shared edge get the same factor.
+float disp_edge_pixels(float3 a, float3 b) {
+    const float3 ab = a - b;
+    const float len = length(ab);
+    const float ends = min(length(a), length(b));
+    const float dist = (dot(a, ab) > 0.0 && dot(b, ab) < 0.0) ? length(cross(a, b)) / max(len, 1e-6) : ends;
+    return len * relief_focal_px() / max(dist, screen.z);
 }
 PatchTess HSPatch(InputPatch<VsOut, 3> p) {
     PatchTess t = (PatchTess)0;
@@ -371,13 +389,12 @@ PatchTess HSPatch(InputPatch<VsOut, 3> p) {
     const float max_factor = float((rbits >> 9) & 15u);
     const bool ultra_disp = (rbits & 8192u) != 0u;
     const float near_w = min(p[0].cur.w, min(p[1].cur.w, p[2].cur.w));
-    const float far_cut = ultra_disp ? 135.0 : 120.0;
-    const bool usable = near_w > screen.z * 2.0 && near_w <= far_cut;
+    const bool usable = near_w < relief_disp_range(ultra_disp).y;     // a patch that reaches behind the camera keeps its relief
     if (!usable) {
         t.edge[0] = t.edge[1] = t.edge[2] = t.inside = 1.0;
         return t;
     }
-    const float e0 = patch_edge_pixels(p[1].cur, p[2].cur), e1 = patch_edge_pixels(p[2].cur, p[0].cur), e2 = patch_edge_pixels(p[0].cur, p[1].cur);
+    const float e0 = disp_edge_pixels(p[1].vp.xyz, p[2].vp.xyz), e1 = disp_edge_pixels(p[2].vp.xyz, p[0].vp.xyz), e2 = disp_edge_pixels(p[0].vp.xyz, p[1].vp.xyz);
     const float px_step = ultra_disp ? 13.5 : 20.0;
     t.edge[0] = clamp(e0 / px_step, 1.0, max_factor);
     t.edge[1] = clamp(e1 / px_step, 1.0, max_factor);
@@ -425,11 +442,10 @@ VsOut DS(PatchTess t, float3 b : SV_DomainLocation, const OutputPatch<VsOut, 3> 
     if (t.tile > 0.0) {
         const bool ultra_disp = ((uint)(relief.w + 0.5) & 8192u) != 0u;
         const float border = smoothstep(0.0, ultra_disp ? 0.12 : 0.16, min(b.x, min(b.y, b.z)));
-        const float distance_fade = 1.0 - smoothstep(ultra_disp ? 72.0 : 55.0, ultra_disp ? 135.0 : 120.0, o.vp.z);
-        const float w_disp = border * distance_fade;
+        const float w_disp = border * relief_disp_weight(o.vp.z, ultra_disp);
         if (w_disp > 0.0) {
             const float h = mat_he.SampleLevel(s_ww, o.uv, t.h_lod).r;   // 1 = towards the viewer
-            const float depth = (h - 0.5) * relief.y * (ultra_disp ? 1.12 : 1.0) * t.tile * relief.x * w_disp;
+            const float depth = (h - 0.5) * relief_depth(t.tile) * (ultra_disp ? 0.65 : 0.55) * t.tile * relief.x * w_disp;
             const float3 moved = o.vp.xyz + t.n * depth;
             const float4 cur_new = project(moved, viewp, screen.w > 0.5);
             o.prv += cur_new - o.cur;
@@ -755,7 +771,8 @@ struct PsOut { float4 col : SV_Target0; float2 mv : SV_Target1; };
 // The eye ray is marched through a height field in tangent space (authored height map of the material pack, or a band-pass
 // of the texel luminance where the pack has none and the surface is stone), refined at the contact point, and the texture
 // lookups (colour, normal, roughness, emissive) move to the hit. The light map is not moved: it belongs to the macro surface.
-// The relief fades with the texel density (a joint smaller than a pixel is not relief) and with the grazing angle, and the
+// The relief fades when its whole depth gets smaller than a pixel on the screen (never by texel density: HD textures would lose
+// it at the stock camera distance) and with the grazing angle, and the
 // draws it is not made for (screen, exact, particles, clamped decals, cut-outs) never get relief constants from the host.
 #if defined(GDL_PARALLAX) && !defined(GDL_NO_PARALLAX)
 static float2 g_uv_shift = float2(0, 0);       // displacement of the texture coordinate (0 without relief)
@@ -794,11 +811,9 @@ float2 parallax_uv(VsOut i, float2 uv) {
     uint tw, th;
     tex0.GetDimensions(tw, th);
     const float2 tsize = float2(tw, th);
-    const float footprint = max(length(ux * tsize), length(uy * tsize));
+    const float foot_x = length(ux * tsize), foot_y = length(uy * tsize), foot_max = max(foot_x, foot_y);
+    const float footprint = max(sqrt(foot_x * foot_y), foot_max * 0.35);      // an oblique floor is not blurred by its long axis alone
     const float edge = max(length(dpx), length(dpy)) / plen;
-    const float strength = relief.x * (1.0 - smoothstep(0.7, 1.9, footprint)) * smoothstep(0.08, 0.32, ndv) *
-                           (1.0 - smoothstep(0.08, 0.30, edge));
-    if (strength < 0.02) return uv;
     const float det = ux.x * uy.y - ux.y * uy.x;
     if (abs(det) < 1e-14) return uv;
     float3 pu = (uy.y * dpx - ux.y * dpy) / det;      // view-space length per texture-coordinate unit
@@ -808,20 +823,38 @@ float2 parallax_uv(VsOut i, float2 uv) {
     const float gdet = uu * vv - uvd * uvd;
     if (uu <= 0.0 || vv <= 0.0 || gdet <= 1e-4 * uu * vv) return uv;
     const float tile = sqrt(0.5 * (uu + vv));          // length of one texture tile
-    const float depth_len = relief.y * tile;
+    const float depth_full = relief_depth(tile);
+    const float relief_px = depth_full * tile * relief_focal_px() / plen;      // the whole depth, in pixels
+    const float strength = relief.x * smoothstep(0.45, 1.6, relief_px) * smoothstep(0.08, 0.32, ndv) *
+                           (1.0 - smoothstep(0.08, 0.30, edge));
+    if (strength < 0.02) return uv;
+    // a displaced draw carries part of the depth in its geometry; the parallax takes it back as the displacement fades
+    const float depth_frac = depth_full * ((rflags & 256u) ? lerp(1.0, 0.58, relief_disp_weight(P.z, (rflags & 8192u) != 0u)) : 1.0);
+    const float depth_len = depth_frac * tile;
     // eye ray: the uv shift at full depth (offset limited at grazing angles)
     float2 off = -relief_uv_of(V - N * ndv, pu, pv, uu, vv, uvd, gdet) * (depth_len / ndv);
-    const float olen = length(off), omax = relief.y * 3.0;
+    const float olen = length(off), omax = depth_frac * 3.0;
     if (olen > omax) off *= omax / olen;
     off *= strength;
-    if (length(off * tsize) < 0.25) return uv;
-    const float base_lod = max(0.0, log2(max(footprint, 1e-4)));
-    // authored height uses a 2.2x wider footprint (log2(2.2) = 1.1375) so fine grain is not relief
-    // (minus the top levels the pack left off the height map: the same stored level as with the full chain)
-    const float h_lod = authored ? max(base_lod + 1.1375 - float(((uint)(matmap.x + 0.5)) >> 4), 0.0) : base_lod;
-    const float3 base_mip3 = authored ? float3(0, 0, 0) : tex0.SampleLevel(s_ww, uv + off * 0.5, 3.0).rgb;
-    // layer count from the host (relief.z: 40 on high, 16 on low), denser at grazing angles where the offset is longest
-    const float n_steps = max(lerp(relief.z * 0.4, relief.z, saturate(1.0 - ndv)), 3.0);
+    const float tmax = max(tsize.x, tsize.y);
+    float h_lod;
+    float3 base_mip3 = float3(0, 0, 0);
+    if (authored) {
+        // authored height uses a 2.5x wider footprint (log2 = 1.3) and nothing finer than 1/128 of the tile, so fine grain is not relief (a ray through
+        // grain tears carvings and edges apart; the normal map shows the grain). Counted in the texels of
+        // the stored height map: the HD colour texture is usually several times larger.
+        uint he_w, he_h; mat_he.GetDimensions(he_w, he_h);
+        h_lod = max(log2(max(footprint * float(max(he_w, he_h)) / tmax, 1e-4)) + 1.3, log2(float(max(he_w, he_h))) - 7.0);
+        h_lod = max(h_lod, 0.0);
+    } else {
+        // derived height: features between 1/128 and 1/8 of the tile, whatever the resolution of the texture
+        h_lod = max(log2(max(footprint, 1e-4)), log2(tmax) - 7.0);
+        h_lod = max(h_lod, 0.0);
+        base_mip3 = tex0.SampleLevel(s_ww, uv + off * 0.5, max(max(log2(tmax) - 3.0, 3.0), h_lod + 1.0)).rgb;
+    }
+    // layer count from the host (relief.z: 40 on high, 16 on low), denser at grazing angles where the offset is longest, and
+    // never more than the pixels the ray can cross: a pulled-back camera has relief everywhere and must not pay for it
+    const float n_steps = max(min(lerp(relief.z * 0.4, relief.z, saturate(1.0 - ndv)), 4.0 + 2.0 * relief_px), 3.0);
     const uint n = (uint)ceil(n_steps);
     const float layer = 1.0 / n;
     float d = 0.0, prev_d = 0.0;
@@ -854,13 +887,13 @@ float2 parallax_uv(VsOut i, float2 uv) {
     const float2 uv_hit = uv + off * d_hit;
     g_uv_shift = uv_hit - uv;
     g_relief_cavity = 1.0 - strength * 0.30 * 2.0 * max(0.5 - h_hit, 0.0);
-    const uint shadow_steps = (rflags >> 4) & 15u;
+    const uint shadow_steps = min((rflags >> 4) & 15u, 3u + (uint)relief_px);
     if (shadow_steps > 0u && h_hit < 0.999 && light.w > 0.01) {
         const float3 L = normalize(-light.xyz);
         const float ndl = dot(N, L);
         if (ndl > 0.05) {
             float2 up = relief_uv_of(L - N * ndl, pu, pv, uu, vv, uvd, gdet) * (depth_len * (1.0 - h_hit) / ndl);
-            const float ulen = length(up), umax = relief.y * 4.0;
+            const float ulen = length(up), umax = depth_frac * 4.0;
             if (ulen > umax) up *= umax / ulen;
             float occlusion = 0.0;
             [loop] for (uint s = 1; s <= shadow_steps; ++s) {
