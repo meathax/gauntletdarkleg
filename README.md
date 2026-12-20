@@ -10,7 +10,7 @@
 
 Play the arcade version of **Gauntlet: Dark Legacy** natively on Windows, Linux, Steam Deck and macOS. Recruit AI companions, team up with friends, or explore the realms solo. On Windows, switch between the overhead camera and a first-person view through your hero’s eyes.
 
-**[Download v2.3](https://github.com/meathax/gauntletdarkleg/releases/tag/v2.3)** · [What’s new](#whats-new-in-v23) · [Installation and saves](#play)
+**[Download v2.4](https://github.com/meathax/gauntletdarkleg/releases/tag/v2.4)** · [What’s new](#whats-new-in-v24) · [Installation and saves](#play)
 
 ![Gauntlet: Dark Legacy Arcade Enhanced title screen with Multiplayer, Hall of Heroes and Achievements](docs/screenshots/readme/title-screen-menu.webp)
 
@@ -25,21 +25,23 @@ Play the arcade version of **Gauntlet: Dark Legacy** natively on Windows, Linux,
 > [!IMPORTANT]
 > Bring your own **Gauntlet Dark Legacy DL 2.52 arcade data**: the hard disk (`gauntdl.chd`, or a raw `gauntdl.img` dump) and the matching MAME ROM set `gauntdl.zip`. No original game data is included with this release — no disk image, ROMs, game art or audio — so you must provide your own legally obtained copy. First-run setup builds everything that needs it from your files.
 
-## What's new in v2.3
+## What's new in v2.4
+
+This update restores **Y** for buying health. Use the **left stick** to move. The D-pad still navigates menus.
 
 ### First person on Windows
 
-With the scene renderer active, press **Y** on your controller during play to switch views. Look around with the **right stick** and watch your hero’s own animated arms and equipment as you fight. Press **Y** again to return to the overhead camera.
+With the scene renderer active, press **D-pad Up** on your controller during play to switch views. Look around with the **right stick** and watch your hero’s own animated arms and equipment as you fight. Press **D-pad Up** again to return to the overhead camera.
 
 Play solo, in split screen or online. **Each player with their own camera can choose independently**, including local guests in an online party. One player can aim from first person while another keeps an overhead view of the fight. For multiple players on one PC, choose split screen to give everyone their own camera.
 
 | First-person action | Xbox controller |
 | --- | --- |
 | Move / look around | Left stick / right stick |
-| Switch view | **Y** |
+| Switch view | **D-pad Up** |
 | Attack / Turbo / Magic | **RT** / **LT** / **B** |
 | Send companions / recall them (offline) | **A** / **X** |
-| Buy health | **LB** when unbound |
+| Buy health | **Y** by default |
 
 Open **Options** with **F1** or by pressing both sticks together. Under **First person**, adjust right-stick sensitivity, dead zone and field of view (70°–115° at 16:9). Your overhead view keeps its own field of view.
 

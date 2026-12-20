@@ -1657,8 +1657,8 @@ struct PcMenu::Impl {
             },"p.hold_rate");
 #ifdef _WIN32
             section("First person");
-            note("Solo, split or online   Y  Toggle your view     RT  Attack     LT  Turbo     B  Magic",ui::palette().secondary);
-            note("A  Send companions     X  Recall     LB  Buy health if unbound",ui::palette().secondary);
+            note("Solo, split or online   D-pad Up  Toggle view     RT  Attack     LT  Turbo     B  Magic",ui::palette().secondary);
+            note("A  Send companions     X  Recall     Y  Buy health (default)",ui::palette().secondary);
             setting_row("look_sensitivity","Right stick sensitivity","Adjust turning speed. Small movements still give precise aim.",[&](float width){
                 field(width,[&]{ImGui::SliderFloat("##look_speed",&s.look_sensitivity,25,250,"%.0f%%",ImGuiSliderFlags_AlwaysClamp);});
             });
@@ -1943,7 +1943,7 @@ struct PcMenu::Impl {
         rows().roster=true;
         if(!capacity)note("All seats belong to players. A seat must open before a companion can join.",ui::palette().secondary);
         else if(squad_humans&&ImGui::GetIO().DisplaySize.y>=ui::px(480))
-            note("Pick a hero or use Auto. A friend can press Attack or the D-pad on that controller to take over.",ui::palette().secondary);
+            note("Pick a hero or use Auto. A friend can press Attack on that controller to take over.",ui::palette().secondary);
         else if(!squad_humans)
             note("For offline play: single player, couch co-op and split screen. Online and LAN games are players only.",ui::palette().secondary);
         if(next>=0){

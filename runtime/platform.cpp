@@ -526,8 +526,6 @@ struct Platform::Impl {
     std::string hint_binding(int p,health_hint::Device device) {
         const size_t c=cfg_route[size_t(p)];
         const bool pad=device==health_hint::Device::Xbox||device==health_hint::Device::PlayStation||device==health_hint::Device::Nintendo;
-        if(pad && view_reserved[p] && settings.gamepad_bindings[c][9]=="north")
-            return shoulder_free(p,0)?"left_shoulder":"";
         return pad?settings.gamepad_bindings[c][9]:settings.keys[c][9];
     }
     health_hint::Device hint_device(int p) {
@@ -1988,17 +1986,17 @@ struct Platform::Impl {
             const unsigned c=cfg_route[p];   // whose controls: a player who changed slot keeps their own
             const bool route=seated&&remap&&(status&Platform::StatusValid)&&((status>>guest_player)&1u);
             const bool south=pad&&SDL_GetGamepadButton(pad,SDL_GAMEPAD_BUTTON_SOUTH);
-            const bool north=pad&&SDL_GetGamepadButton(pad,SDL_GAMEPAD_BUTTON_NORTH);
+            const bool view_button=pad&&SDL_GetGamepadButton(pad,SDL_GAMEPAD_BUTTON_DPAD_UP);
             const bool west=pad&&SDL_GetGamepadButton(pad,SDL_GAMEPAD_BUTTON_WEST);
             const int lt=pad?SDL_GetGamepadAxis(pad,SDL_GAMEPAD_AXIS_LEFT_TRIGGER):0;
             const int rt=pad?SDL_GetGamepadAxis(pad,SDL_GAMEPAD_AXIS_RIGHT_TRIGGER):0;
             const unsigned bit=seated ? 1u<<guest_player : 0u;
             const bool can_view=eligible&&pad&&(seats&bit&fp::available.load());
-            // Keep Y consumed through release even if another player joins mid-press.
-            view_reserved[p]=can_view||(north&&view_reserved[p]);
-            if(can_view&&view_live&&north&&!view_held[p])view_mask^=bit;
+            // Keep D-pad Up consumed through release even if another player joins mid-press.
+            view_reserved[p]=can_view||(view_button&&view_reserved[p]);
+            if(can_view&&view_live&&view_button&&!view_held[p])view_mask^=bit;
             if(!pad)view_mask&=~bit;
-            view_held[p]=north;
+            view_held[p]=view_button;
             const bool first=can_view&&(view_mask&bit);
             if(party_view && first && (fp::active.load()&bit))
                 s.eye_heading=fp::encode_heading(fp::views[guest_player].yaw.load());
@@ -2023,8 +2021,7 @@ struct Platform::Impl {
                        button==SDL_GAMEPAD_BUTTON_EAST||settings.gamepad_bindings[c][a]=="left_trigger"||
                        settings.gamepad_bindings[c][a]=="right_trigger")return false;
                 }
-                if(view_reserved[p]&&button==SDL_GAMEPAD_BUTTON_NORTH)
-                    return a==9&&shoulder_free(p,0)&&SDL_GetGamepadButton(pad,SDL_GAMEPAD_BUTTON_LEFT_SHOULDER);
+                if(view_reserved[p]&&button==SDL_GAMEPAD_BUTTON_DPAD_UP)return false;
                 if(button==SDL_GAMEPAD_BUTTON_SOUTH)return south&&(a==9||!south_latch[p]);
                 if(button==SDL_GAMEPAD_BUTTON_START&&remap&&a!=9)return false;
                 if(button==SDL_GAMEPAD_BUTTON_INVALID||button==SDL_GAMEPAD_BUTTON_LEFT_STICK||button==SDL_GAMEPAD_BUTTON_RIGHT_STICK)

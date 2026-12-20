@@ -739,6 +739,10 @@ PcSettings PcSettings::load(const std::string &path) {
     // Each inside its own range but crossed (a hand-edited file): the peak follows paper white, as in the menu, instead of
     // refusing the whole file.
     if(s.hdr_peak<s.hdr_paper_white&&s.hdr_paper_white<=500)s.hdr_peak=s.hdr_paper_white;
+    // Retire the old movement defaults without disturbing custom layouts.
+    for(auto &pad:s.gamepad_bindings)
+        if(pad[0]=="dpad_up"&&pad[1]=="dpad_down"&&pad[2]=="dpad_left"&&pad[3]=="dpad_right")
+            for(unsigned i=0;i<4;++i)pad[i].clear();
     s.validate();return s;
 }
 

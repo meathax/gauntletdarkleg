@@ -257,10 +257,10 @@ struct PcSettings {
     // Stable GDL tokens mapped explicitly to SDL enums by the host. Empty means
     // unbound; left_trigger/right_trigger are digital trigger actions.
     std::array<std::array<std::string,10>,4> gamepad_bindings{{
-        {{"dpad_up","dpad_down","dpad_left","dpad_right","south","east","west","start","back","north"}},
-        {{"dpad_up","dpad_down","dpad_left","dpad_right","south","east","west","start","back","north"}},
-        {{"dpad_up","dpad_down","dpad_left","dpad_right","south","east","west","start","back","north"}},
-        {{"dpad_up","dpad_down","dpad_left","dpad_right","south","east","west","start","back","north"}}
+        {{"","","","","south","east","west","start","back","north"}},
+        {{"","","","","south","east","west","start","back","north"}},
+        {{"","","","","south","east","west","start","back","north"}},
+        {{"","","","","south","east","west","start","back","north"}}
     }};
     // auto assigns an available pad, none disables the pad, and any other value
     // is an opaque host device identity. One explicit identity owns one player.
