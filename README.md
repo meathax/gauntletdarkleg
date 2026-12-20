@@ -8,7 +8,9 @@
 
 [![Get it on RecompLauncher](docs/screenshots/readme/recomplauncher-badge.svg)](https://recomplauncher.com/game/gauntletdarkleg)
 
-An enhanced native PC port of Gauntlet: Dark Legacy arcade version: sculpted 3D hero models for all 64 heroes and alter egos, AI companions, widescreen co-op with split-screen and online play, ray tracing and path tracing, planar water reflections, HD textures, an HD HUD, and unlocked frame rates.
+Play the arcade version of **Gauntlet: Dark Legacy** natively on Windows, Linux, Steam Deck and macOS. Recruit AI companions, team up with friends, or explore the realms solo. On Windows, switch between the overhead camera and a first-person view through your hero’s eyes.
+
+**[Download v2.3](https://github.com/meathax/gauntletdarkleg/releases/tag/v2.3)** · [What’s new](#whats-new-in-v23) · [Installation and saves](#play)
 
 ![Gauntlet: Dark Legacy Arcade Enhanced title screen with Multiplayer, Hall of Heroes and Achievements](docs/screenshots/readme/title-screen-menu.webp)
 
@@ -23,10 +25,44 @@ An enhanced native PC port of Gauntlet: Dark Legacy arcade version: sculpted 3D 
 > [!IMPORTANT]
 > Bring your own **Gauntlet Dark Legacy DL 2.52 arcade data**: the hard disk (`gauntdl.chd`, or a raw `gauntdl.img` dump) and the matching MAME ROM set `gauntdl.zip`. No original game data is included with this release — no disk image, ROMs, game art or audio — so you must provide your own legally obtained copy. First-run setup builds everything that needs it from your files.
 
+## What's new in v2.3
+
+### First person on Windows
+
+With the scene renderer active, press **Y** on your controller during play to switch views. Look around with the **right stick** and watch your hero’s own animated arms and equipment as you fight. Press **Y** again to return to the overhead camera.
+
+Play solo, in split screen or online. **Each player with their own camera can choose independently**, including local guests in an online party. One player can aim from first person while another keeps an overhead view of the fight. For multiple players on one PC, choose split screen to give everyone their own camera.
+
+| First-person action | Xbox controller |
+| --- | --- |
+| Move / look around | Left stick / right stick |
+| Switch view | **Y** |
+| Attack / Turbo / Magic | **RT** / **LT** / **B** |
+| Send companions / recall them (offline) | **A** / **X** |
+| Buy health | **LB** when unbound |
+
+Open **Options** with **F1** or by pressing both sticks together. Under **First person**, adjust right-stick sensitivity, dead zone and field of view (70°–115° at 16:9). Your overhead view keeps its own field of view.
+
+### AI companions that give you room
+
+Recruit up to three teammates from the title or pause menu for offline solo or local co-op. In the overhead view, use **RT** to send them ahead or focus fire and **LT** to call them back. In first person, those orders move to **A** and **X**.
+
+- **Moving together.** Companions ease off when they catch a teammate, give way in doorways and spread out again in open space. When a shortcut clips a corner, they try a closer step along the route you took.
+- **Covering you.** If you’re knocked down, a companion can switch to the enemy attacking you. When another teammate already has that enemy covered, companions can split up to handle a second attacker. They still gang up on giants and lone threats.
+- **Finding a way back.** A stuck companion checks for space to step out and tries another route. Even small steps toward you count as progress. If you double back and meet up during the recall wind-up, the teleport cancels before the fade.
+- **Rejoining the fight.** A stranded companion looks for a clear spot behind your shoulder, even if you’re firing backward as you run. They turn toward you on arrival and guard you briefly. The Windows scene renderer adds a softer glow and a smaller arrival pulse.
+
+### Combat, heroes and sound
+
+- Slide past enemies more smoothly in crowded fights. Heavy combat also produces fewer audio clicks and less clipping.
+- On Windows, each of the 16 hero classes gets distinct magic sigils and refreshed effects for Turbo attacks, team combos, rage and power-ups.
+- Enhanced heroes keep their models during play, with revised weapon grips, armor, hair and stances. The Dwarf’s beard now follows his moving armor. Level fly-ins ease into your chosen camera framing.
+- The Windows launcher waits for temporary file locks and repairs interrupted extractions. A new **universal macOS app** runs on Apple Silicon and Intel Macs.
+
 ## Key features
 
 - **Enhanced 3D character models (all 64 heroes & alter egos)** — completely rebuilt high-resolution 3D hero models with sculpted weapons, heraldic textures, articulated strides and casting poses, simulated cloth and hair physics, dynamic scene and combat lighting, player-coloured rim lighting, and true motion vectors. Switch between **Enhanced** and **Arcade** character models anytime in Options.
-- **AI Companions** — recruit up to three AI teammates from the title or pause menus (choose from all 42 heroes) in solo, local co-op, and split-screen play. Direct companions on the fly with **RT** (focus fire / push ahead) and recall them with **LT**. Companions use class-specific combat tactics, 360-degree smooth analog steering, wall-clearance pathfinding, hazard avoidance, boss targeting, and group-minded decision making.
+- **[AI companions](#ai-companions-that-give-you-room)** — choose from 42 heroes with class-specific tactics, smooth analog steering, hazard avoidance and boss targeting.
 - **Widescreen and ultrawide support**
 - **Fully uncapped frame rates** — arcade 30 Hz game logic paired with smooth interpolated display rates (**Original 30 FPS**, **60–360 FPS**, or **Uncapped**), plus Steam Deck and Steam Machine presets.
 - **Next-generation path-traced lighting** — ray-traced shadows, checkerboard direct RT lighting above 1440p, DLSS, DLAA, FSR, XeSS, and frame generation. Quality presets from Low to Ultra (path tracing), picked for your PC on first start; Arcade restores the original picture.
@@ -56,11 +92,17 @@ Get it from **[RecompLauncher](https://recomplauncher.com/game/gauntletdarkleg)*
 
 Launcher catalogs and release pages can take time to sync, so check that you have the latest version — if a new release does not appear yet, refresh the launcher or check back shortly.
 
-Windows x64 (Windows 10 or 11, Direct3D 12 GPU, Microsoft Visual C++ 2015–2022 x64 runtime): extract the release ZIP, then use Easy Setup in RecompLauncher or run `GauntletDL.exe`, select your `gauntdl.chd` or `gauntdl.img` and the matching `gauntdl.zip`, and choose **Accept & install**.
+| Platform | How to start | Default standalone saves |
+| --- | --- | --- |
+| Windows x64 | Extract the ZIP to a writable folder and run `GauntletDL.exe`. Leave at least 5 GB free for the offline restore, plus space for your arcade data. | `%LOCALAPPDATA%\GauntletDL\saves` |
+| Linux x64 / Steam Deck | Extract the tarball and run `./GauntletDL`, or mark the AppImage executable and run it directly. | `~/.local/share/GauntletDL/saves` |
+| macOS · Apple Silicon and Intel | Extract the universal ZIP and open `GauntletDL.app`. The app is ad hoc signed and has not been notarized by Apple. | `~/Library/Application Support/GauntletDL/saves` |
 
-Linux x64 & Steam Deck: download the prebuilt `.tar.gz` or `.AppImage` from the [latest release](https://github.com/meathax/gauntletdarkleg/releases/latest) (or install via RecompLauncher / Quiver Launcher), extract it, and run `./GauntletDL` (or the `.AppImage`). **No compiler (`clang`), extra system packages, or SteamOS read-only filesystem unlock is needed.** Includes the software arcade renderer, full HD sound overhaul, 1080p HD cinematics, and Steam Deck `1280 x 800` support (Windows-only features such as D3D12 ray tracing and HD world/HUD texture packs are not yet on Linux).
+Use Easy Setup in RecompLauncher, or select your `gauntdl.chd` or `gauntdl.img` and matching `gauntdl.zip` on first launch and choose **Accept & install**. For online play, everyone in the party should use the same game version.
 
-Full controller support is built in. Saves live in `%LOCALAPPDATA%\GauntletDL\saves` on Windows and `~/.local/share/GauntletDL/saves` on Linux.
+Full controller support is built in. Windows requires Windows 10 or 11, a Direct3D 12 GPU and the Microsoft Visual C++ 2015–2022 x64 runtime. First person, D3D12 lighting and HD world and HUD textures require Windows.
+
+Linux and macOS use the software arcade renderer with HD sound and 1080p cinematics. Steam Deck supports `1280 × 800`. The prebuilt Linux packages need no compiler, extra system packages or SteamOS filesystem unlock.
 
 Free play is enabled by default. For independent local cameras on Windows, choose **Split Screen** before creating, loading or continuing a profile. Additional players press **Start** to join. **Escape** or an active player's **Start** pauses by default. Use **F1** or press both sticks together to open Options. **F8** shows what uses the GPU and processor, as bars, and **F10** the stock arcade picture.
 
