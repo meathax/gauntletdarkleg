@@ -1163,7 +1163,7 @@ struct PcMenu::Impl {
             row("Skip start-up screens","Skip arcade self-tests and go straight to the title screen on next launch.",[&](float){
                 if(ui::toggle("##skip_boot",s.skip_boot))s.skip_boot=!s.skip_boot;
             },"skip_boot");
-            row("Fast loading","Go straight into a level: skips the map wait and the level's intro movie and runs loading at full speed. Off keeps the arcade's timing.",[&](float){
+            row("Fast loading","Shows the route map and lets the announcer finish, then skips the level intro movie and speeds up loading. Off keeps arcade timing.",[&](float){
                 if(ui::toggle("##fast_loading",s.fast_loading))s.fast_loading=!s.fast_loading;
             },"fast_loading");
             return;

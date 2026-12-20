@@ -38,7 +38,7 @@ struct PcSettings {
     float gamma=1.0f,sharpness=0.0f,scanline_strength=0.0f;
     bool show_performance=false,pause_unfocused=false;
     bool skip_boot=true; // skip intro pages unseen; fade into the first actual attract gameplay
-    bool fast_loading=true; // between levels: the map hold and the intro movie are skipped and the rest of the load runs ahead of real time (main.cpp host_poll), sound muted meanwhile; never changes gameplay
+    bool fast_loading=true; // between levels: keep the map at normal speed, skip the intro movie and accelerate loading (main.cpp host_poll), sound muted meanwhile; never changes gameplay
     // Controller Start opens the pause menu; A gives the arcade START only while the
     // player is not in play (docs/pc_front_end.md). Off: Start is the arcade START.
     bool start_opens_pause=true;

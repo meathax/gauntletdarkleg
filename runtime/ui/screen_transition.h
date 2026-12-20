@@ -67,7 +67,7 @@ struct ScreenTransition {
         last_state = state;
         if (from != state && major(from)) {
             // 400B is a single, often frozen level picture. It belongs to
-            // 400F, even when fast loading skips the map or the load helper.
+            // 400F, even when fast loading skips the level movie.
             target_state = state == kStart ? kPlay : state;
             start_at = now;
             start_shown_b = gpu::picture::shown_b.load(std::memory_order_acquire);

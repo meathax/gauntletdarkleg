@@ -218,8 +218,8 @@ static std::atomic<bool> g_fast_boot{false};
 // Fast loading (setting fast_loading, default ON; GDL_FAST_LOADING=0/1 overrides; GDL_FAST_LOADING_LOG=1 logs each load).
 // Between the journey hub and a level the arcade shows the map screen (0x400E: the world load plus a fixed countdown), the
 // level's intro movie (0x400D) and one long first frame (0x400B): about 10.5 s of which the load itself is a fraction.
-// With the option on (1) fast_load_skip() ends the map countdown and the level movie through the game's own end paths, and
-// (2) what is left of those states, and any frame outside a level being played that the game has not finished for six
+// Keep the map paced for reading and narration. Fast loading skips the level movie through its own end path and
+// runs ahead during that movie, the first frame and any non-gameplay, non-map frame unfinished for six
 // fields (a synchronous load: the picture is frozen), runs ahead of real time: the simulation runs unpaced with
 // the same re-anchoring of the pacing origin as fast boot, ending when the state changes. Never in online play, the stock
 // arcade view (its settings turn it off), the attract demos, castle preparation, or while the game is paused / a menu is open.
@@ -253,7 +253,7 @@ struct FastLoad {
     // `level_movie`: the movie of state 0x400D is a level's intro (not a story movie). `stalled`: a frozen loading frame.
     bool decide(uint32_t state,bool allowed,bool level_movie,bool stalled) {
         unsigned why=0;
-        if(!allowed||paused_now)why=1;else if(!(state==0x400Eu||state==0x400Bu||(state==kLoadingState&&level_movie)||stalled))why=2;
+        if(!allowed||paused_now)why=1;else if(!(state==0x400Bu||(state==kLoadingState&&level_movie)||(stalled&&state!=0x400Eu)))why=2;
         if(state==kLoadingState)++why_polls[why];
         return why==0;
     }
@@ -427,26 +427,13 @@ static void silence_insert_coins_voice(gdl::Machine &machine) {
     uint32_t value=0;std::memcpy(&value,machine.ram.data()+offset,4);
     if(value==0x100F8u){value=0;std::memcpy(machine.ram.data()+offset,&value,4);}
 }
-// Level-entry map screen (game state 0x400E, MapScreenLoad / RuneMapScreenUpdate):
-// MapScreenLoad queues the narrator's two-part level introduction on announcer queue 1
-// (G_GS_QUEUE_COUNTS[1] at 0x801916CC), while G_MAP_COUNT (0x80191F5C) only lasts 120 fields (2 s).
-// On a fast PC, LoadGauntWorld finishes well before the narrator finishes speaking, cutting into the
-// stage cinematic mid-sentence. Hold G_MAP_COUNT at a short tail (12 fields = 0.2 s) while queue 1
-// is still playing so the map stays up and pulses until the announcer finishes, then transitions
-// cleanly into the stage cinematic. Capped at 12 s of map time so a stalled audio queue can never hang.
-// Fast loading, the waits the arcade adds around a level load (see g_fast_loading_pref). Both go through the game's own
-// end paths (src/game/world_runes.c RuneMapScreenUpdate, src/game/movie.c MoviePlayFrame / MovieUpdate):
-// - map screen (0x400E): the countdown G_MAP_COUNT is ended, so the screen closes on the frame the world load finishes;
+// Skip through the normal movie end path (src/game/movie.c MoviePlayFrame / MovieUpdate).
 // - level intro movie (0x400D, G_RUNE_MOVIE_MODE 1 only: the story movies 0x27 / 0x28 are never touched): its soundtrack
 //   is not started when that is still ahead, and the play time is moved past the last frame and the fade-out, so the next
 //   MovieUpdate reports the end exactly as after the last frame. Looping movies and odd table values are left alone.
 static void fast_load_skip(gdl::Machine &machine) {
     const auto rd=[&](uint32_t a){return int32_t(guest_word(machine,a));};
     const uint32_t state=guest_word(machine,0x8021CC00u);
-    if(state==0x400Eu) {
-        if(rd(0x80191F5Cu)>0)machine.write(0x80191F5Cu,4,0);   // G_MAP_COUNT
-        return;
-    }
     if(state!=0x400Du||rd(0x801923D8u)!=1||rd(0x801923B8u)!=0)return;   // G_RUNE_MOVIE_MODE, G_RUNE_MOVIE_DONE
     const int32_t movie=rd(0x8021CEA0u);                                // G_MOVIE
     if(movie<0||movie>=64)return;
@@ -457,7 +444,9 @@ static void fast_load_skip(gdl::Machine &machine) {
     const int32_t end=fade_in+((last-first)*60)/rate+fade_out+2;
     if(rd(0x80192500u+8)<end)machine.write(0x80192500u+8,4,uint32_t(end));   // G_MOVIE_PLAY.elapsed
 }
-static void hold_map_for_announcer(gdl::Machine &machine) {
+// RuneMapScreenUpdate counts down in fields while animating the route and loading the world.
+// Allow for the incoming dissolve when fast loading goes straight from the map into play.
+static void hold_map_for_announcer(gdl::Machine &machine, bool fast_loading) {
     constexpr uint32_t kGameState = 0x8021CC00u;
     constexpr uint32_t kQueue1Count = 0x801916CCu; // G_GS_QUEUE_COUNTS + 4 (announcer queue 1)
     constexpr uint32_t kMapCount = 0x80191F5Cu;    // G_MAP_COUNT (fields left on the map screen)
@@ -467,13 +456,17 @@ static void hold_map_for_announcer(gdl::Machine &machine) {
     if (guest_word(machine, kGameState) != 0x400Eu) return;
     const int32_t q1 = int32_t(guest_word(machine, kQueue1Count));
     const int32_t elapsed = int32_t(guest_word(machine, kMapTime));
-    if (q1 <= 0 || q1 > 16 || elapsed < 0 || elapsed >= kMaxMapFields) return;
+    if (elapsed < 0 || elapsed >= kMaxMapFields) return;
+    constexpr int32_t kFastMapFields = 3 * 60;
+    const int32_t tail = q1 > 0 && q1 <= 16 ? kTailFields : 0;
+    const int32_t minimum = fast_loading ? std::max(tail, kFastMapFields - elapsed) : tail;
+    if (!minimum) return;
     const size_t off = kMapCount & 0x1FFFFFFFu;
     if (off + 4 > machine.ram.size()) return;
     int32_t left = 0;
     std::memcpy(&left, machine.ram.data() + off, 4);
-    if (left < kTailFields) {
-        left = kTailFields;
+    if (left < minimum) {
+        left = minimum;
         std::memcpy(machine.ram.data() + off, &left, 4);
     }
 }
@@ -4276,7 +4269,7 @@ int gdl_main(int argc,char **argv) {
                     const bool fast_loading_allowed=g_fast_loading_env!=0&&(g_fast_loading_env==1||(g_fast_loading_pref.load(std::memory_order_relaxed)&&input_replay.empty()))&&!attract_demo_active&&!prepare_castle&&
                         !platform->multiplayer_active()&&!platform->multiplayer_launched()&&!platform->multiplayer_synchronizing();
                     fast_load.allowed=fast_loading_allowed;
-                    if(fast_loading_allowed&&!fast_load.paused_now&&(gs_now==0x400Eu||gs_now==FastLoad::kLoadingState))fast_load_skip(machine);
+                    if(fast_loading_allowed&&!fast_load.paused_now&&gs_now==FastLoad::kLoadingState)fast_load_skip(machine);
                     // A frame the game has not finished for six fields while no level is being played: a synchronous load.
                     const int32_t frame_vbl=int32_t(guest_word(machine,0x8021CBF4u));   // G_VBL_AT_LAST_FRAME (-1 after a load)
                     const bool load_stall=(gs_now&0xC000u)==0x4000u&&gs_now!=0x400Fu&&frame_vbl!=-1&&int32_t(guest_word(machine,0x8021CC94u))-frame_vbl>=6;
@@ -4438,7 +4431,7 @@ int gdl_main(int argc,char **argv) {
                     if(play&&!attract_demo_active)lock_cabinet_volume(machine);   // play only: tests and replays keep the arcade's CMOS volume
                     if(play&&!attract_demo_active)silence_insert_coins_voice(machine);
                     if(play&&!attract_demo_active)retitle_insert_coins_text(machine);
-                    if(play&&!attract_demo_active&&!prepare_castle&&input_replay.empty()&&!fast_load.allowed&&!(platform->multiplayer_active()||platform->multiplayer_launched()||platform->multiplayer_synchronizing()))hold_map_for_announcer(machine);
+                    if(play&&!attract_demo_active&&!prepare_castle&&input_replay.empty()&&!(platform->multiplayer_active()||platform->multiplayer_launched()||platform->multiplayer_synchronizing()))hold_map_for_announcer(machine,fast_load.allowed);
                     if(play&&!attract_demo_active&&!prepare_castle)console_play_poll(machine,play_saves,platform.get(),movie);
                     // split screen is local only and ends with its game: an online party (also opened from the pause menu, which
                     // main never sees) or the attract demo after a game over switches it off
