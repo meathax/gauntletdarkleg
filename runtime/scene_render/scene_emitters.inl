@@ -460,11 +460,21 @@ void gather_dynamic_lights(const GuestRam& ram, const SceneFrame& f, const ViewS
         const bool is_exit = (ts.kind == TeleportKind::LevelExit);
         const float pulse = 0.88f + 0.12f * std::sin(f.state.game_time * 14.0f + static_cast<float>(ts.hero_slot) * 1.7f);
         const float burst_boost = (ts.transit || (ts.onset && ts.kind == TeleportKind::Departure)) ? 1.85f : 1.0f;
-        const float rgb[3] = {
+        static constexpr float kRecallLight[4][3] = {
+            {1.00f, 0.91f, 0.68f}, // P1 Gold-white
+            {0.68f, 0.86f, 1.00f}, // P2 Sapphire-white
+            {1.00f, 0.68f, 0.64f}, // P3 Crimson-white
+            {0.68f, 0.98f, 0.76f}, // P4 Emerald-white
+        };
+        float rgb[3] = {
             is_exit ? 0.82f : 0.86f,
             is_exit ? 0.62f : 0.94f,
             is_exit ? 1.00f : 1.00f
         };
+        if (ts.companion_recall && !is_exit) {
+            const float* rc = kRecallLight[(ts.hero_slot >= 0 && ts.hero_slot < 4) ? ts.hero_slot : 1];
+            rgb[0] = rc[0]; rgb[1] = rc[1]; rgb[2] = rc[2];
+        }
         const float lpos[3] = {ts.pos[0], ts.pos[1] + ts.height * 0.48f, ts.pos[2]};
         const float energy = (is_exit ? 4.6f : 4.5f) * ts.intensity * pulse * burst_boost;
         const float range = std::clamp(ts.radius * (is_exit ? 5.2f : 4.8f), scale * 3.0f, scale * 11.0f);
@@ -481,5 +491,151 @@ void gather_dynamic_lights(const GuestRam& ram, const SceneFrame& f, const ViewS
         const float energy = (te.phase == TrapPhase::Damaging ? 3.2f : 1.0f) * te.intensity * flk;
         const float range = std::clamp(te.radius * (te.phase == TrapPhase::Damaging ? 3.8f : 2.2f), scale * 2.5f, scale * 8.5f);
         world(lpos, rgb, energy, range, 2.2f);
+    }
+    // Enhanced Magic Potion attack lights (illuminates dungeon, heroes, RT shadows & volumetric froxel clouds!)
+    for (const MagicSite& ms : magic_fx.sites()) {
+        const uint8_t el = static_cast<uint8_t>(ms.element) & 3u;
+        const MagicElementStyle& es = kMagicElementStyle[el];
+        const float flk = (ms.element == MagicElement::Electric)
+            ? (0.78f + 0.36f * std::fabs(std::sin(f.state.game_time * 38.0f + static_cast<float>(ms.key & 0xFFu))))
+            : (0.90f + 0.14f * std::sin(f.state.game_time * 14.0f + static_cast<float>(ms.key & 0xFFu)));
+        const float lpos[3] = {
+            ms.pos[0],
+            (ms.mode == MagicMode::Shot ? ms.pos[1] : std::max(ms.pos[1], ms.feet[1] + 3.2f)),
+            ms.pos[2]
+        };
+        float energy = 4.0f, range = scale * 6.0f, prio = 4.0f;
+        if (ms.mode == MagicMode::Blast) {
+            energy = (ms.element == MagicElement::Light ? 5.2f : 4.8f) * ms.intensity * flk;
+            range = std::clamp(ms.area_radius * 1.45f, scale * 6.0f, scale * 16.0f);
+            prio = 5.5f;
+        } else if (ms.mode == MagicMode::Shield) {
+            energy = 3.6f * ms.intensity * flk;
+            range = std::clamp(ms.radius * 3.2f, scale * 4.5f, scale * 10.5f);
+            prio = 4.4f;
+        } else if (ms.mode == MagicMode::Shot) {
+            energy = 4.2f * ms.intensity * flk;
+            range = std::clamp(scale * 5.2f, 12.0f, 24.0f);
+            prio = 4.0f;
+        } else if (ms.mode == MagicMode::Cast) {
+            energy = 3.8f * ms.intensity;
+            range = std::clamp(scale * 4.5f, 10.0f, 20.0f);
+            prio = 3.8f;
+        } else {
+            energy = 2.8f * ms.intensity;
+            range = std::clamp(scale * 3.8f, 9.0f, 18.0f);
+            prio = 3.2f;
+        }
+        world(lpos, es.light_rgb, energy, range, prio);
+    }
+    // Enhanced Turbo, Team Combo, Rage Aura & Power-Up dynamic/RT lights (all 16 characters, balanced dark-gothic contrast!)
+    for (const TurboSite& ts : turbo_fx.sites()) {
+        const TurboCharStyle& cs = turbo_char_style(ts.char_kind);
+        float rgb[3] = {cs.primary_rgb[0], cs.primary_rgb[1], cs.primary_rgb[2]};
+        if (ts.kind == TurboKind::BreathFire || ts.kind == TurboKind::FireShield || ts.kind == TurboKind::Phoenix) {
+            rgb[0] = 1.00f; rgb[1] = 0.44f; rgb[2] = 0.10f;
+        } else if (ts.kind == TurboKind::BreathElec || ts.kind == TurboKind::GauntletElec || ts.kind == TurboKind::LightShield) {
+            rgb[0] = 0.36f; rgb[1] = 0.78f; rgb[2] = 1.00f;
+        } else if (ts.kind == TurboKind::BreathAcid || ts.kind == TurboKind::GauntletAcid) {
+            rgb[0] = 0.34f; rgb[1] = 1.00f; rgb[2] = 0.22f;
+        } else if (ts.kind == TurboKind::HammerChop) {
+            rgb[0] = 1.00f; rgb[1] = 0.52f; rgb[2] = 0.12f;
+        } else if (ts.kind == TurboKind::SuperShot) {
+            rgb[0] = 0.78f; rgb[1] = 1.00f; rgb[2] = 0.44f;
+        } else if (ts.kind == TurboKind::InvulnGold || ts.kind == TurboKind::AntiDeathRevive) {
+            rgb[0] = 1.00f; rgb[1] = 0.88f; rgb[2] = 0.42f;
+        } else if (ts.kind == TurboKind::Invuln || ts.kind == TurboKind::ReflectArmor) {
+            rgb[0] = 0.78f; rgb[1] = 0.90f; rgb[2] = 1.00f;
+        } else if (cs.is_twin) {
+            for (int k = 0; k < 3; ++k) rgb[k] = 0.65f * cs.primary_rgb[k] + 0.35f * cs.twin_rgb[k];
+        }
+        const float phase_seed = static_cast<float>(ts.key & 0xFFu) * 0.37f;
+        const float flk = (ts.kind == TurboKind::BreathElec || ts.kind == TurboKind::LightShield || ts.kind == TurboKind::GauntletElec)
+            ? (0.80f + 0.32f * std::fabs(std::sin(f.state.game_time * 34.0f + phase_seed)))
+            : (0.92f + 0.12f * std::sin(f.state.game_time * 13.0f + phase_seed));
+        const float fwd_x = std::sin(ts.heading), fwd_z = std::cos(ts.heading);
+        float lpos[3] = {ts.pos[0], std::max(ts.pos[1], ts.feet[1] + 2.8f), ts.pos[2]};
+        float energy = 0.0f, range = scale * 4.0f, prio = 2.0f;
+        switch (ts.kind) {
+        case TurboKind::RageAura:
+            energy = (ts.tier >= 3u ? 2.15f : ts.tier == 2u ? 1.35f : 0.78f) * (ts.onset ? 1.55f : 1.0f) * ts.intensity;
+            range = scale * (ts.tier >= 3u ? 3.8f : ts.tier == 2u ? 3.0f : 2.3f);
+            prio = ts.tier >= 3u ? 2.4f : 1.6f;
+            break;
+        case TurboKind::TurboA:
+            lpos[0] += fwd_x * 2.2f; lpos[2] += fwd_z * 2.2f;
+            energy = 3.1f * ts.intensity * flk;
+            range = std::clamp(ts.radius * 2.4f, scale * 4.2f, scale * 9.0f);
+            prio = 3.6f;
+            break;
+        case TurboKind::TurboB:
+            lpos[0] += fwd_x * 2.5f; lpos[2] += fwd_z * 2.5f;
+            energy = 4.2f * ts.intensity * flk;
+            range = std::clamp(ts.radius * 2.1f, scale * 5.5f, scale * 12.0f);
+            prio = 4.6f;
+            break;
+        case TurboKind::TurboC:
+        case TurboKind::ComboFinisher:
+            energy = 5.2f * ts.intensity * flk;
+            range = std::clamp(ts.radius * 1.9f, scale * 7.2f, scale * 15.5f);
+            prio = 5.4f;
+            break;
+        case TurboKind::ComboSetup:
+        case TurboKind::ComboActive:
+            energy = 3.6f * ts.intensity * flk;
+            range = std::clamp(ts.radius * 2.2f, scale * 5.0f, scale * 11.0f);
+            prio = 4.2f;
+            break;
+        case TurboKind::BreathFire:
+        case TurboKind::BreathElec:
+        case TurboKind::BreathAcid:
+            lpos[0] += fwd_x * 5.2f; lpos[2] += fwd_z * 5.2f;
+            energy = 4.5f * ts.intensity * flk;
+            range = std::clamp(scale * 7.5f, 14.0f, 30.0f);
+            prio = 4.8f;
+            break;
+        case TurboKind::HammerChop:
+            lpos[0] += fwd_x * 2.8f; lpos[2] += fwd_z * 2.8f;
+            energy = 4.8f * ts.intensity * flk;
+            range = std::clamp(scale * 7.2f, 14.0f, 28.0f);
+            prio = 4.8f;
+            break;
+        case TurboKind::SuperShot:
+        case TurboKind::GauntletElec:
+        case TurboKind::GauntletAcid:
+            lpos[0] += fwd_x * 3.0f; lpos[2] += fwd_z * 3.0f;
+            energy = 3.8f * ts.intensity * flk;
+            range = std::clamp(scale * 5.5f, 12.0f, 24.0f);
+            prio = 4.0f;
+            break;
+        case TurboKind::FireShield:
+        case TurboKind::LightShield:
+            energy = (ts.onset ? 4.4f : 2.65f) * ts.intensity * flk;
+            range = std::clamp(scale * 4.8f, 10.0f, 20.0f);
+            prio = ts.onset ? 4.4f : 3.2f;
+            break;
+        case TurboKind::AntiDeathRevive:
+            energy = 5.4f * ts.intensity;
+            range = std::clamp(scale * 8.5f, 16.0f, 34.0f);
+            prio = 5.5f;
+            break;
+        case TurboKind::InvulnGold:
+        case TurboKind::Invuln:
+        case TurboKind::ReflectArmor:
+            energy = (ts.kind == TurboKind::InvulnGold ? 2.1f : 1.45f) * ts.intensity;
+            range = scale * 3.4f;
+            prio = 2.4f;
+            break;
+        case TurboKind::TransformBurst:
+        case TurboKind::Phoenix:
+        case TurboKind::SpeedBoost:
+            energy = (ts.kind == TurboKind::TransformBurst ? 3.2f : 1.55f) * ts.intensity;
+            range = scale * 3.6f;
+            prio = 2.5f;
+            break;
+        default:
+            break;
+        }
+        if (energy > 0.05f) world(lpos, rgb, energy, range, prio);
     }
 }

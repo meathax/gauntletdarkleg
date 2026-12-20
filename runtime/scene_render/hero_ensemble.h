@@ -45,7 +45,7 @@ struct Model {
     };
     std::array<Foot,2> feet{};
     unsigned alterPelvis=joints;
-    // Drag, fibre coupling and damping for the fitted alter-ego materials.
+    // Drag, fibre coupling and damping for the fitted materials.
     struct Drape {float cloth,locks,coupling,damping;};
     Drape fabricResponse{1,1,1,0};
     struct Rest {
@@ -690,6 +690,13 @@ struct Model {
         air.clear();
         if(cls>0&&cls<16)bind_air();
         static constexpr Drape fabrics[]={
+            {.91f,1.06f,1.24f,-.003f},// Valkyrie, layered skirt and long waves
+            {.88f,.83f,1.21f,-.005f}, // Wizard, floor-length robe and beard
+            {1.04f,1.10f,1.16f,0},    // Archer, short tunic and flowing locks
+            {.81f,.74f,1.29f,-.008f}, // Dwarf, heavy mantle and bundled beard
+            {.90f,.85f,1.13f,-.006f}, // Knight, lined cape
+            {1.09f,.99f,1.18f,-.002f},// Sorceress, silk and pinned curls
+            {1.07f,.92f,1.11f,-.004f},// Jester, motley with weighted bells
             {.84f,.73f,1.30f,-.007f}, // Minotaur, heavy hide and a dense ruff
             {1.12f,.86f,1.17f,-.002f},// Falconess, silk and layered feathers
             {1.16f,.84f,1.08f,.001f}, // Jackal, linen and short fur
@@ -699,7 +706,7 @@ struct Model {
             {1.09f,.78f,1.05f,.001f}, // Medusa, the crown has a separate solve
             {1.08f,1.04f,.92f,.002f}  // Hyena, motley and soft hat
         };
-        fabricResponse=cls>=8&&cls<16?fabrics[cls-8]:Drape{1,1,1,0};
+        fabricResponse=cls>0&&cls<=std::size(fabrics)?fabrics[cls-1]:Drape{1,1,1,0};
         // Cloth at the pelvis must follow the stride before solving inertia.
         // These are the two thigh segments emitted by Sculpt.contacts. The
         // long blue robe rig has no ankle joints, hence no calf segments.
@@ -1177,14 +1184,14 @@ struct Model {
             // Half span, lead, centre offset and toe splay, then the
             // relaxed pelvic turn, height adjustment and knee lead.
             static constexpr Rest poses[]={
-                {.634f,-.109f,.135f,.182f,-.174f,.076f,.158f},// Minotaur
-                {.389f,-.074f,.238f,.128f,-.18f,0,.158f},     // Falconess
-                {.393f,.119f,.185f,.151f,.028f,0,.142f},      // Jackal
-                {.362f,-.086f,.146f,.157f,-.19f,0,.142f},     // Tigress
-                {.534f,-.095f,.067f,.215f,-.111f,.221f,.118f},// Ogre
-                {.448f,-.129f,.156f,.147f,-.144f,0,.154f},    // Unicorn
-                {.326f,.096f,.125f,.132f,-.072f,0,.133f},     // Medusa
-                {.402f,-.127f,.153f,.147f,-.19f,.093f,.182f}  // Hyena
+                {.602f,-.096f,.125f,.168f,-.174f,.076f,.124f},// Minotaur
+                {.372f,-.064f,.218f,.116f,-.18f,0,.104f},     // Falconess
+                {.381f,.098f,.178f,.128f,.028f,0,.110f},      // Jackal
+                {.359f,-.067f,.129f,.121f,-.19f,0,.103f},     // Tigress
+                {.523f,-.081f,.063f,.186f,-.111f,.221f,.103f},// Ogre
+                {.421f,-.104f,.145f,.126f,-.144f,0,.109f},    // Unicorn
+                {.338f,.082f,.120f,.114f,-.072f,0,.092f},     // Medusa
+                {.395f,-.106f,.133f,.131f,-.19f,.093f,.134f}  // Hyena
             };
             if(alterPelvis<joints)rest=poses[cls-8];
             // Recognise the eight fitted gores, four piped seams and two
@@ -2337,6 +2344,7 @@ struct State {
                 t[9]+=shift.x;t[10]+=shift.y;t[11]+=shift.z;
             }
         }
+        if(m.jester||!m.bells.empty())settle_motley(m);
     }
 
     // Correct each collision at the bell's centre before the final surface
@@ -2803,13 +2811,11 @@ struct State {
                 float sign=i?1.f:-1.f;
                 Vec lateral=across*(sign*(m.dwarf?.085f:.045f));
                 Vec upper=sagittal(b-a),lower=sagittal(c-b);
-                if(!m.valkyrie){
-                    // Soften fully extended keys without changing the thigh
-                    // angle or letting a knee pop backwards on heel strike.
-                    float bend=std::atan2(dot(cross(upper,lower),across),dot(upper,lower));
-                    float extra=.5f*(.14f-bend+std::hypot(.14f-bend,.05f));
-                    lower=lower*std::cos(extra)+cross(across,lower)*std::sin(extra);
-                }
+                // Soften fully extended keys without changing the thigh
+                // angle or letting a knee pop backwards on heel strike.
+                float bend=std::atan2(dot(cross(upper,lower),across),dot(upper,lower));
+                float extra=.5f*(.14f-bend+std::hypot(.14f-bend,.05f));
+                lower=lower*std::cos(extra)+cross(across,lower)*std::sin(extra);
                 aim(thigh,rotate(thigh,l.knee-l.hip),upper+lateral);
                 seat(thigh,l.hip,l.root,oldHip);
                 aim(shin,rotate(shin,l.ankle-l.knee),lower-lateral);
@@ -3061,6 +3067,78 @@ struct State {
 
     #include "hero_alter_stance.inl"
 
+    // Ease the idle knee toward the hip-to-ankle line. Keep the actual
+    // support points fixed, including an offset heel or an armoured sole.
+    void settle_knees(const Model& m,const Gait::Contact& ground){
+        const auto& g=m.gait;
+        if(g.keys.empty()||m.armStride!=4||m.right_leg+1>=m.contacts.size())return;
+        const float rest=ground.ready;
+        if(rest<=0||g.role==1)return; // Valkyrie has a fitted neutral stance.
+        static constexpr float flex[]={0,0,.077f,.114f,.152f,.121f,.107f,.139f};
+        Vec forward=cross(ground.across,{0,1,0});
+        for(int i=0;i<2;++i){
+            unsigned k=i?m.right_leg:m.left_leg;
+            auto& upper=m.contacts[k];
+            auto& lower=m.contacts[k+1];
+            if(upper.bone!=g.bones[3+i]||lower.bone!=g.bones[5+i])continue;
+            Vec hip=mix(upper.a,upper.b,-.12f/.76f);
+            Vec knee=mix(lower.a,lower.b,-.12f/.76f);
+            Vec ankle=mix(lower.a,lower.b,.88f/.76f);
+            auto& thigh=smoothed[upper.bone];
+            auto& shin=smoothed[lower.bone];
+            Vec a=transform(thigh,hip),b=transform(shin,knee),c=transform(shin,ankle);
+            if(a.y-c.y<.7f*scale)continue;
+            Vec line=mix(a,c,std::clamp((a.y-b.y)/(a.y-c.y),0.f,1.f));
+            Vec goal=line+forward*(flex[g.role]*scale);
+            Vec at=b+limit(goal-b,.118f*scale)*(.74f*rest);
+            // Only change the length along the bone. A uniform scale
+            // would also narrow the greave and the visible knee seam.
+            auto join=[](Matrix& pose,Vec p,Vec q,Vec start,Vec end){
+                JointMotion::aim(pose,p,q,start,end);
+                Vec axis=q-p;
+                Vec delta=(end-start-rotate(pose,axis))*(1/std::max(dot(axis,axis),1.e-6f));
+                for(int j=0;j<9;j+=3){
+                    Vec d=delta*(j==0?axis.x:j==3?axis.y:axis.z);
+                    pose[j]+=d.x;pose[j+1]+=d.y;pose[j+2]+=d.z;
+                }
+                JointMotion::place(pose,p,start);
+            };
+            join(thigh,hip,knee,a,at);
+            join(shin,knee,ankle,at,c);
+        }
+    }
+
+    // Both jesters carry the wand on the left wrist. In the walk cycle
+    // the original arms lock at shoulder height. Lower the elbows and
+    // carry each forearm with its elbow without rolling the wand.
+    float motleyRest=0;
+    void update_motley(const Model& m,int sequence,float dt,bool cut){
+        bool walk=sequence==5||sequence==6;
+        float target=walk?1.f:(!m.jester&&sequence==0?.72f:0.f);
+        // Preserve the Jester's authored first key on a hard cut. A
+        // continuous stride keeps its elbow weight across the two halves.
+        if(cut)motleyRest=m.jester?0.f:target;
+        else motleyRest+=(target-motleyRest)*(1-std::exp(-22.f*dt));
+    }
+    void settle_motley(const Model& m){
+        if(motleyRest<.001f)return;
+        for(unsigned i=0;i<2;++i){
+            auto& upper=m.contacts[i*4];
+            auto& lower=m.contacts[i*4+1];
+            auto& arm=smoothed[upper.bone];
+            Vec shoulder=transform(arm,mix(upper.a,upper.b,-.12f/.76f));
+            Vec elbow=mix(lower.a,lower.b,-.12f/.76f);
+            Vec before=transform(arm,elbow);
+            Vec axis=cross(unit(before-shoulder),Vec{0,-1,0});
+            JointMotion::turn(arm,shoulder,axis*((i?.55f:.39f)*motleyRest));
+            Vec shift=transform(arm,elbow)-before;
+            for(unsigned k:{lower.bone,m.hands[i],i?m.item:unsigned(joints)})if(k<joints){
+                auto& joint=smoothed[k];
+                joint[9]+=shift.x;joint[10]+=shift.y;joint[11]+=shift.z;
+            }
+        }
+    }
+
     void articulate_base(const Model& m,const Gait::Contact& ground,float dt,bool cut){
         const auto& g=m.gait;
         if(g.keys.empty()||(m.torso==joints&&!m.dwarf&&!m.knight))return;
@@ -3229,6 +3307,7 @@ struct State {
             standing=cut?target:standing+std::clamp(target-standing,-dt*6.f,dt*5.f);
             if(std::isfinite(baseY))relax_stance(m,baseY,cut);
         }
+        if(m.jester||!m.bells.empty())update_motley(m,sequence,dt,resetFollow);
         if(m.torso<joints)seat_arms(m,ground);
         if((m.jackal||m.tigress)&&m.alterPelvis<joints){
             float target=((sequence>=5&&sequence<=8)||sequence==10)?1.f:0.f;
@@ -3248,7 +3327,10 @@ struct State {
             fit_free_arm(m,ground,resetFollow,dt);
             articulate_base(m,ground,dt,resetFollow);
         }
-        if(m.dwarf)fit_dwarf_arms(m);
+        if(m.dwarf){
+            seat_dwarf_head();
+            fit_dwarf_arms(m);
+        }
         if(m.knight)fit_knight_arms(m,cut,dt);
         Matrix leftFoot{},rightFoot{};
         if(m.jester){
@@ -3265,6 +3347,7 @@ struct State {
         }
         groundShift=0;
         float stepWeight=fit_steps(m,ground,filtered);
+        settle_knees(m,ground);
         if(m.jester&&std::isfinite(baseY))
             follow.fit_legs(m,smoothed,dt,resetFollow||stepWeight>0,baseY,size,26);
         if(!m.dwarf&&!m.knight)articulate_base(m,ground,dt,resetFollow);
@@ -3316,6 +3399,16 @@ struct State {
                 for(unsigned bone:{c.bone,c.bone+1,c.bone-2})
                     if(bone<unsigned(joints)&&(m.mask&(1ull<<bone)))Gait::turn(smoothed[bone],pivot,turn,amount);
             }
+        }
+        if(!m.gait.keys.empty()&&!m.valkyrie&&!m.silk&&!m.dwarf){
+            const auto& b=m.gait.bones;
+            auto& head=smoothed[b[1]];
+            auto& chest=smoothed[b[2]];
+            Vec pivot=m.bind_pivot[b[1]];
+            Vec front=unit(rotate(chest,{0,0,1}));
+            float reach=dot(transform(head,pivot)-transform(chest,pivot),front);
+            float trim=.46f*std::clamp(reach-.025f*size,0.f,.118f*size);
+            JointMotion::place(head,pivot,transform(head,pivot)-front*trim);
         }
         if(!m.spell.empty())cup_spell(m,dt,cut,ground.ready);
         if(!m.valkyrieJaw.empty())seat_valkyrie(m);

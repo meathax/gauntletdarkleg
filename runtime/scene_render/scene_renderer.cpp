@@ -19,6 +19,7 @@
 #include "scene_renderer.h"
 #include "../scene/particle_texture_lookup.h"
 #include "split_view.h"
+#include "first_person_camera.h"
 #include "foot_trail.h"
 #include "scene_draw_distance.h"
 #include "rt_world_policy.h"
@@ -47,6 +48,8 @@
 #include "scene_death_fx.h"
 #include "scene_teleport_fx.h"
 #include "scene_trap_fx.h"
+#include "scene_magic_fx.h"
+#include "scene_turbo_fx.h"
 #include "scene_pickup_fx.h"
 #include "scene_slime_spawner.h"
 #include "scene_slime_spawner_shaders.h"
@@ -79,6 +82,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cctype>
 #include <fstream>
 #include <iterator>
@@ -238,11 +242,12 @@ constexpr uint32_t kSrvWhite = 0, kSrvDst = 1, kSrvPostCol = 2, kSrvPostMv = 3, 
                    kSrvFirstTexture = 32, kSrvCount = 16384,
                    kSrvRt = kSrvCount - gdl::rt::RtLighting::kSlots,
                    kSrvVol = kSrvRt - gdl::rt::RtVolume::kSlots, kSrvSky = kSrvVol - 24 /* SkyPass::kSlots */,
-                   kSrvSpfx = kSrvSky - 64 /* special_fx layers: 8 blocks of gdl::spfx::kSrvPerLayer */,
+                   kSrvSpfx = kSrvSky - 72 /* special_fx layers: 9 blocks of gdl::spfx::kSrvPerLayer */,
                    kSrvRipples = kSrvSpfx - 4 /* 2D interactive ripple/footprint ping-pong SRV/UAVs */,
                    kSrvHeroMeter = kSrvRipples - 3,  // two history atlases and the unresolved scene colour
                    kSrvWaterMirror = kSrvHeroMeter - 1,
-                   kSrvTextureEnd = kSrvWaterMirror;
+                   kSrvHeroEnd = kSrvWaterMirror,
+                   kSrvTextureEnd = kSrvHeroEnd - 64;         // the last ones are for the fitted heroes (scene_hero.inl)
 static_assert(SkyPass::kSlots == 24, "kSrvSky reserves 24 descriptors: keep it equal to SkyPass::kSlots");
 // special pipeline states (make_special)
 enum { kSpMask = 1000, kSpDeliver = 0, kSpSmoke, kSpAccum, kSpLayer, kSpDown, kSpDownDepth, kSpLoExact, kSpLoExactNoZ, kSpRatio, kSpSmooth, kSpApply,
@@ -806,6 +811,8 @@ struct SceneRenderer::Impl {
     DeathFxTracker death_fx;              // Enemy Death (kind 27) tracking for black smoke, streaks & ghost FX
     TeleportFxTracker teleport_fx;        // Hero transporter & level-exit swirling living-fog vortex FX
     TrapFxTracker trap_fx;                // Floor/wall danger emitters (fire, toxic, frost, electric) timed to real damage
+    MagicFxTracker magic_fx;              // Enhanced Magic Potion attacks (4 elements x Blast/Shot/Shield/Cast x 16 heroes)
+    TurboFxTracker turbo_fx;              // Enhanced Turbo, Team Combo, Rage Aura & Power-Up attacks (all 16 heroes)
     PickupFxRuntime pfx;                  // effect pickups (scene_pickup_fx.h / .inl; part of pickup_models)
     // special_fx (special_fx/, docs/EFFECTS_OVERHAUL_PLAN.md): core, raster light pass, layers; spfx_core.inl
     struct SpfxRuntime {
@@ -2318,7 +2325,9 @@ struct SceneRenderer::Impl {
         death_fx.update(ram, f, f.state.game_time + fxr.test_dt * static_cast<float>(fxr.frame + 1u), !opt.exact565 && opt.three_d);
         teleport_fx.update(ram, f, f.state.game_time + fxr.test_dt * static_cast<float>(fxr.frame + 1u), !opt.exact565 && opt.three_d);
         trap_fx.update(ram, f, f.state.game_time + fxr.test_dt * static_cast<float>(fxr.frame + 1u), !opt.exact565 && opt.three_d);
-        hero_begin(ram,f,prev!=nullptr);
+        magic_fx.update(ram, f, f.state.game_time + fxr.test_dt * static_cast<float>(fxr.frame + 1u), !opt.exact565 && opt.three_d);
+        turbo_fx.update(ram, f, f.state.game_time + fxr.test_dt * static_cast<float>(fxr.frame + 1u), !opt.exact565 && opt.three_d);
+        hero_begin(ram,f,prev);
         fx_begin_frame(ram, f, v);
         gather_summon_targets(f, v, effects);
         ssp_scan(ram, f, v, fc);                                // living slime spawners (scene_slime_spawner.inl)
@@ -3038,8 +3047,10 @@ struct SceneRenderer::Impl {
                 rows_from(*pm, object_cb.pmv);
                 object_cb.tint[0] = object_cb.tint[1] = object_cb.tint[2] = 1.0f; object_cb.tint[3] = static_cast<float>(o.bright);
                 bool hero_proxy = false;
-                if (!rt_only) if (auto* actor = hero_instance(o))
-                    hero_proxy = hero_draw(*actor, v, pv, object_cb, ds, fog_on);
+                if (!rt_only) {
+                    if (auto* actor = hero_instance(o)) hero_proxy = hero_draw(*actor, v, pv, object_cb, ds, fog_on);
+                    else hero_proxy = hero_pending(o);
+                }
                 const bool death_flash = is_enemy_death_flash(ram, o);
                 bool recorded_for_mirror = false;
                 const Mat34 fluid_world = water_level ? mat_concat(v.cam_matrix, o.model_view) : Mat34{};
@@ -4996,6 +5007,8 @@ struct SceneRenderer::Impl {
         living_fog_forget();            // living fog: source classes learnt from this level's texture names (scene_volume.inl)
         teleport_fx.clear();
         trap_fx.clear();
+        magic_fx.clear();
+        turbo_fx.clear();
         if (rt) { rt->forget_all(); rt->collect(); rt->reset_history(); rt_ghosts.clear(); world_res.clear(); world_bytes = 0; ++tex_gen; }
         for (FrameCtx& c : ctx) retire(c.pending_uploads);
         geo.clear();
@@ -5236,14 +5249,27 @@ uint32_t select_wide(const GuestRam& s, SceneFrame& f, float aspect, uint32_t* r
     };
     // Split screen (split_view.h, split_layout.h): every player's camera, the frustum widened to what the panes show
     // (stacked halves: twice the normal width; side by side: 1.41 times the normal height).
-    gdl::scene::Mat34 views[4];
-    int n_views = 1;
+    gdl::scene::Mat34 views[8];
+    int n_views = 1, overhead = 1;
     float split_x = 1.0f, split_y = 1.0f;
     if (split::active(f)) {
         int pl[4];
         const int n = split::players(f, pl);
         n_views = 0;
         for (int k = 0; k < n; ++k) views[n_views++] = gdl::scene::mat_rigid_inverse(split::relative(f, pl[k]));
+        overhead = n_views;
+        // Retain the union while a controller switches modes. Each eye
+        // can face completely away from every overhead camera.
+        const unsigned selected = fp::requested.load() | fp::active.load();
+        if (selected && f.heroes_valid && camera_in_gameplay(f)) {
+            for (int i = 0; i < n; ++i) {
+                const int k = pl[i];
+                if ((selected & (1u << k)) && f.heroes[k].present) {
+                    const auto eye = FirstPersonCamera::capture_view(f, k, f.split_cam[k]);
+                    views[n_views++] = mat_concat(eye, f.view.cam_matrix);
+                }
+            }
+        }
         split::reach(n, split::side_by_side(n, aspect), split_x, split_y);
     }
     const Plane left = plane(split_x * bound(horizontal, v.xcenter + extra - std::max(0.0f, v.clip_xmin), v.xscale));
@@ -5253,6 +5279,9 @@ uint32_t select_wide(const GuestRam& s, SceneFrame& f, float aspect, uint32_t* r
     const Plane bottom = plane(split_y * bound(v.tan_v, v.ycenter - bottom_y, v.yscale));
     const Plane top = plane(split_y * bound(v.tan_v, std::min(384.0f, v.clip_ymax) - v.ycenter, v.yscale));
     const float near_z = v.near_z;
+    const float eye_tan = n_views > overhead ? std::tan(fp::fov.load()*.00872664626f) / (384.f*8.f/9.f) : 0.f;
+    const Plane eye_x = plane(.5f * game_w * split_x * eye_tan);
+    const Plane eye_y = plane(192.f * split_y * eye_tan);
     uint32_t kept = 0, removed = 0;
     size_t w = 0;
     for (size_t i = 0; i < f.objects.size(); ++i) {
@@ -5295,8 +5324,14 @@ uint32_t select_wide(const GuestRam& s, SceneFrame& f, float aspect, uint32_t* r
                         x = q[0]; y = q[1]; z = q[2];
                     }
                     d2 = x * x + y * y + z * z;
+                    // Keep hands and nearby surfaces through rapid turns.
+                    if (view >= overhead && d2 < (32.f+r)*(32.f+r)) { keep = true; break; }
                     // MBObjectCull 0x800A4794: beyond the draw distance of the object record (+0) it is culled
                     if (!(maxd <= 0.0f || d2 < maxd * maxd)) { if (view == 0) ++g_wide_distance_rejects; continue; }
+                    if (view >= overhead) {
+                        keep = z+r > .035f && eye_x.contains(-std::fabs(x),z,r) && eye_y.contains(-std::fabs(y),z,r);
+                        continue;
+                    }
                     // MBFrustumCullSphere 0x800A47F0
                     keep = z + r > near_z && left.contains(x, z, r) && right.contains(-x, z, r) &&
                            bottom.contains(y, z, r) && top.contains(-y, z, r);

@@ -492,39 +492,57 @@ struct HeadShadow {
 };
 
 struct Limiter {   // look-ahead peak limiter, linked over all channels (flat ring monotonic queue: zero heap ops per sample)
-    unsigned channels = 2, look = 48; float ceiling = 0.8912509f, rel = 0, env = 1;
-    double inv_look = 1.0 / 48.0;
+    unsigned channels = 2, look = 48, ones = 48; float ceiling = 0.8912509f;
+    double rel = 0.0, env = 1.0, inv_look = 1.0 / 48.0, box_sum = 48.0;
     std::vector<float> delay; size_t dw = 0, delay_frames = 47;
     std::vector<std::pair<size_t, float>> minq; size_t qhead = 0, qtail = 0, qmask = 0, t = 0;
-    std::vector<float> box; size_t bw = 0; double box_sum = 0;
+    std::vector<float> box; size_t bw = 0;
     void setup(unsigned ch, double fs) {
         channels = ch; look = std::max(2u, unsigned(fs * 0.001));
         inv_look = 1.0 / double(look);
-        rel = float(1 - std::exp(-1 / (0.150 * fs)));
+        rel = 1.0 - std::exp(-1.0 / (0.150 * std::max(fs, 8000.0)));
         delay_frames = look - 1;
         delay.assign(delay_frames * ch, 0.0f); dw = 0;   // look-1 frames: see run()
         size_t qcap = 4; while (qcap <= size_t(look) + 2) qcap <<= 1;
         minq.assign(qcap, {0, 1.0f}); qhead = qtail = 0; qmask = qcap - 1; t = 0;
-        box.assign(look, 1.0f); bw = 0; box_sum = look; env = 1;
+        box.assign(look, 1.0f); bw = 0; ones = look; box_sum = double(look); env = 1.0;
     }
     // frame: channels samples in/out (in place). Returns true when the gain is below 1.
     bool run(float *frame) {
         float peak = 0;
-        for (unsigned c = 0; c < channels; ++c) peak = std::max(peak, std::abs(frame[c]));
+        for (unsigned c = 0; c < channels; ++c) {
+            if (!std::isfinite(frame[c])) frame[c] = 0.0f;
+            peak = std::max(peak, std::abs(frame[c]));
+        }
         const float need = peak > ceiling ? ceiling / peak : 1.0f;
         while (qtail != qhead && minq[(qtail - 1) & qmask].second >= need) --qtail;
         minq[qtail & qmask] = {t, need}; ++qtail;
         while (qhead != qtail && minq[qhead & qmask].first + look <= t) ++qhead;
         const float held = minq[qhead & qmask].second;
-        box_sum += held - box[bw]; box[bw] = held; if (++bw == look) bw = 0;
-        const float smooth = std::min(1.0f, float(box_sum * inv_look));
-        env = std::min(smooth, env + (1 - env) * rel);
+        if (held >= 1.0f) {
+            if (ones < look) ++ones;
+        } else {
+            ones = 0;
+        }
+        box_sum += double(held) - double(box[bw]); box[bw] = held; if (++bw == look) bw = 0;
+        if (ones >= look) box_sum = double(look);
+        const float smooth = ones >= look ? 1.0f : std::min(1.0f, float(box_sum * inv_look));
+        env = std::min(double(smooth), env + (1.0 - env) * rel);
+        if (smooth >= 1.0f && env > 0.9999) env = 1.0;
         // Delay the audio by look-1 frames.
+        const float g = float(env);
         float *slot = &delay[dw * channels];
-        for (unsigned c = 0; c < channels; ++c) { const float out = slot[c]; slot[c] = frame[c]; frame[c] = out * env; }
+        for (unsigned c = 0; c < channels; ++c) {
+            const float out = slot[c];
+            slot[c] = frame[c];
+            float y = out * g;
+            if (y > ceiling) y = ceiling;
+            else if (y < -ceiling) y = -ceiling;
+            frame[c] = y;
+        }
         if (++dw == delay_frames) dw = 0;
         ++t;
-        return env < 1.0f;
+        return env < 1.0;
     }
 };
 }  // namespace

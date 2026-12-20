@@ -1830,7 +1830,7 @@ private:
             base_width_=image.base_width;base_height_=image.base_height;
         }
         // front_end.cpp Start Game lift: what this present shows
-        if(from_b&&!image.held)picture::note_shown_b();
+        if(from_b&&!image.held)picture::note_shown_b(image.game_state,image.sequence,image.player_view);
         probe_image_=!have?0:(from_b&&!image.held)?2:1;
         provider.marker(FrameMarker::simulation_end);
         provider.marker(FrameMarker::render_submit_start);

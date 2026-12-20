@@ -341,6 +341,47 @@ struct SpfxFrame {
     };
     uint32_t death_ghost_count = 0;
     std::array<DeathGhost, 4> death_ghosts{};
+    // Enhanced Magic Potion attack sites (scene_magic_fx.h) for SpfxMagicLayer (3D rings, novas, class crests & full-colour craters).
+    struct MagicFxSite {
+        uint64_t key = 0;
+        uint8_t element = 0;     // 0 Fire, 1 Electric, 2 Light, 3 Acid
+        uint8_t mode = 0;        // 0 Blast, 1 Shot, 2 Shield, 3 Cast, 4 Orbit
+        int8_t hero_slot = -1;
+        int8_t char_kind = -1;   // 0..15 (8 base classes + 8 alter-ego twins)
+        bool onset = false;
+        float pos[3] = {};
+        float feet[3] = {};
+        float vel[3] = {};
+        float heading = 0.0f;
+        float radius = 6.0f;
+        float area_radius = 20.0f;
+        float age = 0.0f;
+        float phase = 0.0f;
+        float intensity = 1.0f;
+    };
+    uint32_t magic_site_count = 0;
+    std::array<MagicFxSite, 16> magic_sites{};
+    // Enhanced Turbo, Team Combo, Rage Aura & Power-Up attack sites (scene_turbo_fx.h) for SpfxTurboLayer.
+    struct TurboFxSite {
+        uint64_t key = 0;
+        uint8_t kind = 0;         // static_cast<uint8_t>(TurboKind)
+        uint8_t tier = 0;         // 0..3
+        int8_t hero_slot = -1;
+        int8_t char_kind = -1;    // 0..15 (8 base classes + 8 alter-ego twins)
+        int8_t partner_slot = -1;
+        bool onset = false;
+        float pos[3] = {};
+        float feet[3] = {};
+        float partner_pos[3] = {};
+        float vel[3] = {};
+        float heading = 0.0f;
+        float radius = 4.0f;
+        float age = 0.0f;
+        float phase = 0.0f;
+        float intensity = 1.0f;
+    };
+    uint32_t turbo_site_count = 0;
+    std::array<TurboFxSite, 24> turbo_sites{};
 };
 
 // ------------------------------------------------------------------------------------------------ layers
@@ -353,6 +394,8 @@ enum SpfxLayerId : uint32_t {
     kLayerDecals = 1u << 5,      // L6
     kLayerEcho = 1u << 6,        // L7
     kLayerScreen = 1u << 7,      // L8
+    kLayerMagic = 1u << 8,       // Bespoke Magic Potion 3D VFX, class crests & elemental crater decals
+    kLayerTurbo = 1u << 9,       // Bespoke Turbo, Team Combo, Rage Aura & Power-Up 3D VFX & class craters
 };
 // Points in the frame where layers record. A layer asks for the ones it needs in stages().
 enum SpfxStage : uint32_t {

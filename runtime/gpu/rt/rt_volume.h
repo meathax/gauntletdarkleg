@@ -377,11 +377,19 @@ enum FogSmokeStyle : uint32_t { kSmokeSoot = 0, kSmokeCard, kSmokeBlack, kSmokeG
                                 kSmokeSnow, kSmokeSwirl, kSmokeRing,
                                 kSmokeFireBlast, kSmokeAcidBlast, kSmokeColdBlast, kSmokeBlastRing, kSmokeAcidRing,
                                 kSmokeDeath, kSmokeDeathTrail, kSmokeBloodMist,
-                                kSmokeStyles };   // fog events pass + enhanced explosions + Death black smoke + blood mist
+                                kSmokeMagicFire, kSmokeMagicFireRing, kSmokeMagicElec, kSmokeMagicElecRing,
+                                kSmokeMagicLight, kSmokeMagicLightRing, kSmokeMagicAcid, kSmokeMagicAcidRing,
+                                kSmokeMagicShield,
+                                kSmokeTurboFlame, kSmokeTurboFrost, kSmokeTurboArcane, kSmokeTurboVenom,
+                                kSmokeTurboComic, kSmokeTurboRing, kSmokeTurboAura,
+                                kSmokeStyles };   // fog events pass + enhanced explosions + Death black smoke + blood mist + magic potion & turbo clouds
 static_assert(kSmokeSnow == 12u && kSmokeDust == 7u, "FogLook::footstep holds these values");
+static_assert(kSmokeTurboFlame == 32u && kSmokeTurboAura == 38u, "rt_fog.hlsl matches these FogSmokeStyle ids");
 // fog events pass: styles drawn as a hollow ring round their axis (the shader reads a negative squash): the swirl turns slowly
 inline bool fog_smoke_ring(uint32_t style) {
-    return style == kSmokeSwirl || style == kSmokeRing || style == kSmokeBlastRing || style == kSmokeAcidRing || style == kSmokeDeath;
+    return style == kSmokeSwirl || style == kSmokeRing || style == kSmokeBlastRing || style == kSmokeAcidRing || style == kSmokeDeath ||
+           style == kSmokeMagicFireRing || style == kSmokeMagicElecRing || style == kSmokeMagicLightRing || style == kSmokeMagicAcidRing ||
+           style == kSmokeMagicShield || style == kSmokeTurboRing || style == kSmokeTurboAura;
 }
 // tint rgb x the light, brightness floor (in the picture's units: a poison cloud still shows in the dark); cap (most of the picture
 // it may take), vertical squash (2 = half as tall: a low cloud), how far it loses the light's colour, brightness
@@ -419,6 +427,24 @@ inline void fog_smoke_style(uint32_t style, bool puff, const FogLook& look, floa
     case kSmokeDeathTrail: set(0.72f, 0.78f, 1.20f, 0.0f, 0.28f,  1.25f, 0.76f, 0.050f); break; // lingering pitch-black smoke clouds trailing behind enemy Death
     // Enemy death volumetric blood mist (default crimson; overridden per enemy via FogSource::custom_rgb)
     case kSmokeBloodMist:  set(1.65f, 0.07f, 0.06f, 0.032f, 0.18f, 1.25f, 0.16f, 0.24f); break;
+    // Magic potion volumetric clouds, expanding shockwave tori, and Turbo+Magic swirling shield collars (st.w >= 0.080 triggers magic shader accents)
+    case kSmokeMagicFire:      set(1.48f, 0.62f, 0.20f, 0.092f, 0.46f,  0.88f, 0.30f, 0.78f); break; // towering pyroclastic firestorm cloud
+    case kSmokeMagicFireRing:  set(1.42f, 0.68f, 0.22f, 0.088f, 0.38f, -2.05f, 0.26f, 1.18f); break; // sweeping incandescent inferno shockwave torus
+    case kSmokeMagicElec:      set(0.36f, 0.82f, 1.52f, 0.095f, 0.44f,  0.92f, 0.24f, 1.15f); break; // roiling thundercloud with crackling lightning veins
+    case kSmokeMagicElecRing:  set(0.34f, 0.86f, 1.56f, 0.092f, 0.38f, -2.15f, 0.22f, 1.32f); break; // high-voltage ionized plasma shockwave torus
+    case kSmokeMagicLight:     set(1.24f, 1.06f, 0.44f, 0.096f, 0.44f,  0.86f, 0.18f, 1.48f); break; // luminous celestial golden-ivory nebula cloud
+    case kSmokeMagicLightRing: set(1.26f, 1.08f, 0.42f, 0.094f, 0.38f, -2.25f, 0.16f, 1.55f); break; // divine cathedral sunburst halo shockwave torus
+    case kSmokeMagicAcid:      set(0.42f, 1.32f, 0.20f, 0.090f, 0.48f,  1.50f, 0.10f, 1.12f); break; // virulent low-hugging toxic emerald plague cloud
+    case kSmokeMagicAcidRing:  set(0.44f, 1.30f, 0.22f, 0.088f, 0.40f, -2.20f, 0.12f, 1.22f); break; // sweeping corrosive chartreuse miasma torus
+    case kSmokeMagicShield:    set(1.00f, 1.00f, 1.00f, 0.108f, 0.34f, -1.25f, 0.20f, 1.75f); break; // swirling hollow elemental vortex collar (hue via custom_rgb)
+    // Turbo / Team Combo / Breath / Power-Up volumetric froxel clouds, ground shockwave tori, and hero aura collars (hue tuned via custom_rgb)
+    case kSmokeTurboFlame:     set(1.48f, 0.58f, 0.18f, 0.088f, 0.34f,  0.94f, 0.28f, 0.84f); break; // forged volcanic pyroclastic billows with incandescent magma veins (Warrior/Minotaur/Dwarf/Ogre/Fire Breath)
+    case kSmokeTurboFrost:     set(0.62f, 0.96f, 1.48f, 0.086f, 0.30f,  1.08f, 0.24f, 1.28f); break; // crisp cathedral frost & steel blizzard mist ribbons (Valkyrie/Falconess/Knight/Unicorn)
+    case kSmokeTurboArcane:    set(1.12f, 0.86f, 1.32f, 0.088f, 0.32f,  0.88f, 0.20f, 1.30f); break; // luminous gilded-violet & sylvan twilight ether mist (Wizard/Jackal/Archer/Tigress/Combos)
+    case kSmokeTurboVenom:     set(0.46f, 1.34f, 0.26f, 0.086f, 0.36f,  1.50f, 0.12f, 1.10f); break; // deep alchemical cauldron-emerald bubbling toxic miasma (Sorceress/Medusa/Acid Breath)
+    case kSmokeTurboComic:     set(1.28f, 0.56f, 1.38f, 0.094f, 0.28f,  1.04f, 0.10f, 1.48f); break; // crisp stylized dark-carnival cel-puffed cloud billows (Jester/Hyena — playful jewel-toned, never murky soot)
+    case kSmokeTurboRing:      set(1.16f, 0.94f, 0.72f, 0.086f, 0.34f, -2.25f, 0.22f, 1.24f); break; // wide ground-hugging expanding volumetric shockwave torus (Turbo B/C, Hammer Chop, Finishers)
+    case kSmokeTurboAura:      set(1.00f, 1.00f, 1.00f, 0.090f, 0.26f, -1.28f, 0.20f, 1.50f); break; // compact fast-orbiting hollow collar around hero (Rage 100, Fire/Lightning Shields, Combo Setup)
     default: break;
     }
     for (int i = 0; i < 4; ++i) { sty[i] = t[i]; stk[i] = k[i]; }
@@ -813,10 +839,13 @@ public:
                 const float ax[3] = {(puff || upright) ? 0.0f : c.wind[0] * h * 0.8f, h, (puff || upright) ? 0.0f : c.wind[1] * h * 0.8f};
                 const float y0 = puff ? s.pos[1] + s.radius * 0.45f : s.pos[1];
                 const float wide = std::max(puff || upright ? s.radius : s.radius * 0.77f, 0.032f);          // the shader holds w * w at 1e-3 at least
-                const float r = 0.5f * std::sqrt(ax[0] * ax[0] + ax[1] * ax[1] + ax[2] * ax[2]) + 2.4495f * wide;
+                fog_smoke_style(s.style, puff, look, c.smoke_sty[i], c.smoke_stk[i]);
+                c.smoke_id[i >> 2][i & 3] = s.style;
+                // Account for vertical stretch (|squash| < 1) so the bounding sphere strictly encloses x2 <= 6 with zero dome clipping
+                const float inv_sq = std::fabs(c.smoke_stk[i][1]) > 0.01f ? std::max(1.0f, 1.0f / std::fabs(c.smoke_stk[i][1])) : 1.0f;
+                const float r = 0.5f * std::sqrt(ax[0] * ax[0] + ax[1] * ax[1] + ax[2] * ax[2]) + 2.4495f * wide * inv_sq;
                 o[0] = s.pos[0] + 0.5f * ax[0]; o[1] = y0 + 0.5f * ax[1]; o[2] = s.pos[2] + 0.5f * ax[2];
                 o[3] = r * r * 1.04f + 0.05f;
-                fog_smoke_style(s.style, puff, look, c.smoke_sty[i], c.smoke_stk[i]);
                 if (s.has_custom_rgb) {
                     const float cr = std::max(s.custom_rgb[0], 0.005f);
                     const float cg = std::max(s.custom_rgb[1], 0.005f);
@@ -825,9 +854,12 @@ public:
                     c.smoke_sty[i][0] = std::min(cr / l, 4.5f);
                     c.smoke_sty[i][1] = std::min(cg / l, 4.5f);
                     c.smoke_sty[i][2] = std::min(cbl / l, 4.5f);
-                    const float bright = std::clamp(1.45f * l, 0.18f, 0.75f);
-                    c.smoke_stk[i][3] = bright;
-                    c.smoke_sty[i][3] = 0.13f * bright;
+                    // Preserve authored glow brightness & floor for Magic and Turbo styles; only blood/legacy custom clouds re-derive brightness
+                    if (s.style < kSmokeMagicFire) {
+                        const float bright = std::clamp(1.45f * l, 0.18f, 0.75f);
+                        c.smoke_stk[i][3] = bright;
+                        c.smoke_sty[i][3] = 0.13f * bright;
+                    }
                 }
                 visit = i + 1;
             }
@@ -1316,7 +1348,9 @@ private:
         float water_n[4];
         float body[4];                                    // mist pass: lf_body
         float range[4];                                   // lf_range: pixel size, previous slice mapping, sky decks
+        uint32_t smoke_id[4][4];                          // lf_sid: FogSmokeStyle id per source (0..15)
     };
+    static_assert(offsetof(CbFog, smoke_id) == offsetof(CbFog, range) + 16, "CbFog layout must match FogFrame");
     static void transition(ID3D12GraphicsCommandList* cmd, ID3D12Resource* r, D3D12_RESOURCE_STATES from, D3D12_RESOURCE_STATES to) {
         D3D12_RESOURCE_BARRIER b{};
         b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;

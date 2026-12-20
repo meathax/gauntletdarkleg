@@ -44,6 +44,7 @@
 #include "scene_weather.h"
 #include "scene_draw_distance.h"
 #include "player_camera.h"
+#include "first_person_camera.h"
 
 #include <algorithm>
 #include <cmath>
@@ -205,6 +206,7 @@ int main(int argc, char** argv) {
     std::string flush_other;
     bool free_cam = false;                 // --cam RIGHT,UP,FORWARD[,YAW,PITCH,ROLL,ZOOM]: free camera for edge/horizon review (title_camera.h pose)
     TitlePose cam_pose;
+    int fp_slot = -1, pose_frames = 9;
     bool rig_on = false; float rig_zoom = 1.0f, rig_pan = 0.0f;   // --rig ZOOM,PAN: the player camera (player_camera.h) with the stick held there
     float mv_step = 0.25f, mv_scale = 1.0f / 32.0f, margin = 1.0f;
     int bench = 0;
@@ -255,6 +257,13 @@ int main(int argc, char** argv) {
         else if (a == "--only-type") opt.debug_only_type = std::atoi(next().c_str());
         else if (a == "--warp") binding.warp = true;
         else if (a == "--rig") { const std::string t = next(); if (std::sscanf(t.c_str(), "%f,%f", &rig_zoom, &rig_pan) < 1) { std::fprintf(stderr, "bad --rig\n"); return 1; } rig_on = true; }
+        else if (a == "--first-person") {
+            const std::string t=next();
+            if(std::sscanf(t.c_str(),"%d,%d",&fp_slot,&pose_frames)<1 || fp_slot<0 || fp_slot>3 || pose_frames<0 || pose_frames>60){
+                std::fprintf(stderr,"expected --first-person SLOT[,FRAMES] with slot 0-3 and 0-60 frames\n");
+                return 1;
+            }
+        }
         else if (a == "--cam") {
             float v[7] = {0, 0, 0, 0, 0, 0, 1};
             const std::string t = next();
@@ -282,7 +291,7 @@ int main(int argc, char** argv) {
         else snaps.push_back(a);
     }
     if (snaps.empty() || snaps.size() > 2 || out.empty() || disk_path.empty()) {
-        std::fprintf(stderr, "usage: gdl_scene_render [--history SNAP0] SNAP [SNAP2] --disk IMG --out PREFIX [options]\n");
+        std::fprintf(stderr, "usage: gdl_scene_render [--history SNAP0] SNAP [SNAP2] --disk IMG --out PREFIX [--first-person SLOT[,FRAMES]] [options]\n");
         return 1;
     }
     if (opt.aniso > 1) opt.mips = true;
@@ -306,7 +315,7 @@ int main(int argc, char** argv) {
         const bool water = quality && *quality && std::strcmp(quality, "off") && std::strcmp(quality, "0");
         const bool keep_hidden = !opt.exact565 && (water || weather::parse_level(opt.dynamic_weather, std::getenv("GDL_SCENE_WEATHER")) > 0);
         auto capture = [&](const std::vector<uint8_t>& ram, SceneFrame& f) {
-            cap.capture(ram.data(), f, keep_hidden || wide_cull || check_cull || draw_distance > 0 || free_cam || rig_on);
+            cap.capture(ram.data(), f, keep_hidden || wide_cull || check_cull || draw_distance > 0 || free_cam || rig_on || fp_slot>=0);
             if (free_cam) TitleCamera::transform(f, cam_pose);
             if (rig_on) {
                 PlayerCameraRig rig;
@@ -350,6 +359,16 @@ int main(int argc, char** argv) {
                 const uint32_t kept = select_wide(s, f, wide_cull ? opt.aspect : 4.0f / 3.0f, &removed, wide_cull ? margin : 1.0f);
                 if (wide_cull) std::printf("wide cull (aspect %.4f, margin %.2f): %u objects the game culled are kept, %u stay culled (%u of them by draw distance)\n",
                                            opt.aspect, margin, kept, removed, g_wide_distance_rejects);
+            }
+            if(fp_slot>=0){
+                FirstPersonCamera camera;
+                const SceneFrame original=f;
+                // Settle the camera on a held snapshot at 60 Hz. The hero
+                // always uses the animation frame captured by the game.
+                for(int i=0;i<=pose_frames;++i){
+                    if(i)f=original;
+                    if(!camera.apply(s,f,fp_slot,i/60.,0,0,384.f*opt.aspect))throw std::runtime_error("missing first-person player");
+                }
             }
         };
         if (!history.empty()) { const std::vector<uint8_t> h = load_snapshot(history); capture(h, fh); have_history = true; }

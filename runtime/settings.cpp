@@ -287,6 +287,9 @@ constexpr FloatField float_fields[]={
     {"health_gold_cost",&PcSettings::health_gold_cost,0.0f,4.0f},
     {"rumble_strength",&PcSettings::rumble_strength,0.0f,1.0f},
     {"camera_fov",&PcSettings::camera_fov,70.0f,130.0f},
+    {"first_person_fov",&PcSettings::first_person_fov,70.f,115.f},
+    {"look_sensitivity",&PcSettings::look_sensitivity,25.f,250.f},
+    {"look_deadzone",&PcSettings::look_deadzone,0.f,40.f},
 };
 constexpr const char *operator_names[gdl::OperatorSwitchCount]={"test","service","tilt"};
 unsigned nonnegative(const std::string &value) {
@@ -1106,6 +1109,9 @@ const std::vector<SettingInfo> &setting_catalog() {
         {"pN_gamepad_device","Controls","Player N controller","auto, none, a controller identity","auto",S::Live,"N is 1-4"},
         {"smooth_analog","Controls","Smooth analog movement","0, 1","1",S::Live,"Continuous stick direction and speed for local play; off restores arcade movement."},
         {"pN_analog_deadzone","Controls","Stick dead zone / 8-way threshold","0-30000","12000",S::Live,"Radial dead zone for smooth analog movement; digital threshold otherwise."},
+        {"first_person_fov","Controls","First-person field of view","70-115 degrees","105",S::Live,"Horizontal field of view at 16:9. Other displays preserve vertical framing."},
+        {"look_sensitivity","Controls","Right stick sensitivity","25-250 percent","100",S::Live,"Turn speed in first person."},
+        {"look_deadzone","Controls","Right stick dead zone","0-40 percent","12",S::Live,"Ignore drift near the centre of the aiming stick."},
         {"pN_axis_deadzone","Controls","49-way stick dead zone","0-30000","0",S::Live,"",true},
         {"pN_hold_to_attack","Controls","Hold Fight to repeat","0, 1","0",S::Live,""},
         {"pN_turbo_cues","Controls","Turbo ready cues","0, 1","1",S::Live,"GDL_SCENE_TURBO_CUES (hex mask of players). When rage reaches a turbo tier (30, 60, full): the gauge lights with tier notches, a rising chime, a rumble tick (a double thump at full), the hero glows and a ring pulses out; at full the gauge and the face frame glow in the player's colour."},

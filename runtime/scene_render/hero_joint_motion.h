@@ -35,7 +35,9 @@ struct JointRotation {
         float trace=0;
         for(int i=0;i<3;i++){axis+=cross(now[i],prev[i]);trace+=dot(now[i],prev[i]);}
         float cosine=std::clamp((trace-1)*.5f,-1.f,1.f);
-        if(cosine>.999999f)return {};
+        // The trace rounds to 3 before a slow idle turn is finished. The
+        // cross products still resolve those small angles, even at 144 Hz.
+        if(cosine>.999f)return axis*.5f;
         if(cosine<-.9999f){
             Vec longest{};
             for(int i=0;i<3;++i){
@@ -73,10 +75,14 @@ struct JointRotation {
         // Keep breathing and small idle gestures damped. Catch up faster
         // during deliberate reaches, without changing the angular stops.
         float response=arm?42.f:31.f;
-        if(joint==Joint::Reach||joint==Joint::Grip||joint==Joint::HyenaWrist){
-            float speed=gap/std::max(1.e-6f,dt);
+        if(head||joint==Joint::Reach||joint==Joint::Grip||joint==Joint::HyenaWrist){
+            // The gap includes last frame's lag. Estimate how much of it
+            // the joint would actually cover this frame. Dividing the
+            // entire gap by dt makes a slow gesture look fast at high Hz.
+            float rest=arm?32.f:head?23.f:24.f;
+            float speed=gap*(-std::expm1(-rest*dt))/std::max(1.e-6f,dt);
             float u=std::clamp((speed-1.6f)/6.4f,0.f,1.f);
-            response+=(arm?24.f:31.f)*u*u*(3.f-2.f*u);
+            response=rest+((arm?66.f:head?39.f:62.f)-rest)*u*u*(3.f-2.f*u);
         }
         float lag=std::min(head?.394f:.295f,gap*std::exp(-response*dt));
         // Low-rate throw and casting keys can still snap the wrist by

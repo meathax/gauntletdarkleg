@@ -79,7 +79,7 @@ inline DrawDistanceStats& draw_distance_stats() { static thread_local DrawDistan
 // LOD distances scaled, and the LOD of the objects the game drew upgraded by the same rule. Objects the game culled and the
 // port does not keep are removed. Returns the number of culled objects kept.
 inline uint32_t select_draw_distance(const gdl::scene::GuestRam& s, gdl::scene::SceneFrame& f, float aspect, float margin, bool full_height,
-                                     int mode) {
+                                     int mode, const gdl::scene::Mat34* eye = nullptr) {
     using namespace gdl::scene;
     DrawDistanceStats& st = draw_distance_stats();
     st = DrawDistanceStats{};
@@ -129,7 +129,10 @@ inline uint32_t select_draw_distance(const gdl::scene::GuestRam& s, gdl::scene::
         SceneObject o = f.objects[i];
         const uint32_t od = o.objdef;
         const bool plausible = s.ok(od, 0x8C);
-        const float x = o.model_view[9], y = o.model_view[10], z = o.model_view[11];
+        float pos[3];
+        if (eye) mat_xform(*eye, o.world.data()+9, pos);
+        const float* centre = eye ? pos : o.model_view.data()+9;
+        const float x = centre[0], y = centre[1], z = centre[2];
         const float d2 = x * x + y * y + z * z;
         if (plausible) {
             if (s.f32(od) > 0.0f) ++st.with_distance;
@@ -151,8 +154,11 @@ inline uint32_t select_draw_distance(const gdl::scene::GuestRam& s, gdl::scene::
             const bool arcade_in = maxd <= 0.0f || d2 < maxd * maxd;
             const bool in_range = arcade_in || p.distance_scale <= 0.0f || d2 < maxd * maxd * dist_mul2;
             if (!in_range) ++st.rejected_distance;
-            if (in_range && z + r > near_z && left.contains(x, z, r) && right.contains(-x, z, r) && bottom.contains(y, z, r) &&
-                top.contains(-y, z, r)) {
+            // Retain nearby geometry in every direction during fast turns,
+            // including the player's own hands behind the original near plane.
+            if ((eye && d2 < (32.f+r)*(32.f+r)) ||
+                (in_range && z + r > near_z && left.contains(x, z, r) && right.contains(-x, z, r) && bottom.contains(y, z, r) &&
+                top.contains(-y, z, r))) {
                 const int lod = pick_lod(od, d2);
                 if (lod >= 0) {
                     // the LOD the arcade rule gives, to count upgrades

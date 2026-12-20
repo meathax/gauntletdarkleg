@@ -39,7 +39,11 @@ void hero_sparks(const ViewState& v,float wide_dx){
     for(const auto& h:heroes){
         if(!h.ready||!h.drawn)continue;
         const auto& a=*h.asset;
-        const float scale=h.shown().scale;
+        const float scale=h.shown().scale*(h.arm_mask?std::hypot(h.arm_view[0],h.arm_view[3],h.arm_view[6]):1.f);
+        auto anchor_at=[&](Vec p){
+            if(!h.arm_mask)return p;
+            return transform(v.cam_matrix,transform(h.arm_view,p));
+        };
         if(!(scale>0))continue;
         const float phase=1.618f*h.colour+.773f*h.cls;
         const float t=quiet?phase:h.time+phase;
@@ -96,15 +100,16 @@ void hero_sparks(const ViewState& v,float wide_dx){
                 add(p,size*width,colour,fade*fade*(.47f+twinkle),j%3==0||frost?Star:Fleck,theta*.47f);
             }
         };
-        if(h.spell_node)cast(hero_magic(h),true);
+        if(h.spell_node)cast(anchor_at(hero_magic(h)),true);
         if(a.fuse&&(h.present&(1ull<<a.held))){
-            const Vec p=hero_point(h,a.fuse),cinder{1,.36f,.054f};
+            const Vec p=anchor_at(hero_point(h,a.fuse)),cinder{1,.36f,.054f};
             add(p,.185f*scale,cinder,.46f,Mist);
             if(opt.particles&&!quiet)
                 add(p,.092f*scale,cinder,.68f+.22f*std::sin(t*11.f),Star,t*1.7f);
         }
         if(h.focus_time<0)continue;
-        if(a.glow>0){cast(hero_focus(h),false);continue;}
+        const Vec focus=anchor_at(hero_focus(h));
+        if(a.glow>0){cast(focus,false);continue;}
         if(!opt.particles||quiet)continue;
         // Non-casters get brief material highlights, never a persistent orb.
         // Distinguish hide and heavy iron from polished and enchanted edges.
@@ -119,10 +124,10 @@ void hero_sparks(const ViewState& v,float wide_dx){
         const float glint=std::max(0.f,std::cos(t*(1.88f+.09f*h.cls)));
         const float power=.66f*std::pow(glint,12.f)+speed;
         const float width=h.cls==3||h.cls==11?.175f:.24f;
-        add(hero_focus(h),width*scale,tint,power,Star,t*.46f);
+        add(focus,width*scale,tint,power,Star,t*.46f);
         if(speed>.08f)for(int j=1;j<=3;++j){
             float f=j*.28f;
-            add(hero_focus(h)-h.drift*(scale*f),scale*width*(1-f),tint,
+            add(focus-h.drift*(scale*f),scale*width*(1-f),tint,
                 (speed-.08f)*(1-f),Fleck,phase);
         }
     }

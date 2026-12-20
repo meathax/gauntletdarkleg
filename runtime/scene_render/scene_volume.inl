@@ -281,12 +281,29 @@
                 w[r] = q.view_to_world[r * 4] * l.position_range[0] + q.view_to_world[r * 4 + 1] * l.position_range[1] +
                        q.view_to_world[r * 4 + 2] * l.position_range[2] + q.view_to_world[r * 4 + 3];
             // Check heroes first (before fog_art_points) so carried weapon/hand glows and class-tinted hero_light never paint
-            // a neon green/blue/yellow circle onto the mist around the player's boots
+            // a neon green/blue/yellow circle onto the mist around the player's boots (unless a magic potion is erupting there!)
             if (f.heroes_valid) {
-                for (int p = 0; p < 4; ++p) {
-                    if (!f.heroes[p].present) continue;
-                    const float dx = w[0] - f.heroes[p].feet[0], dy = w[1] - f.heroes[p].feet[1], dz = w[2] - f.heroes[p].feet[2];
-                    if (dx * dx + dz * dz <= 12.25f && dy >= -2.5f && dy <= 9.5f) { l.direction_kind[0] = 0.05f; break; }
+                bool near_magic = false;
+                for (const MagicSite& ms : magic_fx.sites()) {
+                    const float mdx = w[0] - ms.pos[0], mdz = w[2] - ms.pos[2];
+                    if (mdx * mdx + mdz * mdz <= 28.0f * 28.0f) { near_magic = true; break; }
+                }
+                if (!near_magic) {
+                    for (const TurboSite& ts : turbo_fx.sites()) {
+                        if (ts.kind == TurboKind::RageAura && ts.tier < 3u) continue;
+                        if (ts.kind == TurboKind::ReflectArmor || ts.kind == TurboKind::SpeedBoost || ts.kind == TurboKind::Phoenix) continue;
+                        const float tdx = w[0] - ts.pos[0], tdz = w[2] - ts.pos[2];
+                        if (tdx * tdx + tdz * tdz <= 24.0f * 24.0f) { near_magic = true; break; }
+                    }
+                }
+                if (!near_magic) {
+                    for (int p = 0; p < 4; ++p) {
+                        if (!f.heroes[p].present) continue;
+                        const float dx = w[0] - f.heroes[p].feet[0], dy = w[1] - f.heroes[p].feet[1], dz = w[2] - f.heroes[p].feet[2];
+                        if (dx * dx + dz * dz <= 12.25f && dy >= -2.5f && dy <= 9.5f) { l.direction_kind[0] = 0.05f; break; }
+                    }
+                } else {
+                    l.direction_kind[0] = 0.85f;
                 }
             }
             if (l.direction_kind[0] > 0.0f) continue;
@@ -441,7 +458,76 @@
                 di.dying_onset = d.dying_onset;
             }
         }
+        // Magic potion attacks: swirling elemental volumetric shield collars, explosive froxel clouds, shockwave tori & flashes
+        FogMagicInput magic_in[12];
+        uint32_t magic_n = 0;
+        static constexpr uint32_t kMagicTint[4] = {gdl::rt::kTintFire, gdl::rt::kTintWarp, gdl::rt::kTintFire, gdl::rt::kTintSwamp};
+        for (const MagicSite& ms : magic_fx.sites()) {
+            const uint8_t el = static_cast<uint8_t>(ms.element) & 3u;
+            const MagicElementStyle& es = kMagicElementStyle[el];
+            const MagicCharStyle& cs = magic_char_style(ms.char_kind);
+            if (ms.mode == MagicMode::Shield) {
+                list.add_magic_shield(ms.feet, std::max(ms.radius, 3.8f), es.primary_rgb, kMagicTint[el], ms.intensity);
+            } else if (ms.mode == MagicMode::Blast && ms.age < 1.2f) {
+                // Element-tinted ground mist around the magic impact
+                if (ms.element == MagicElement::Acid) list.add(FogSourceKind::Swamp, ms.feet, std::clamp(ms.area_radius * 0.45f, 5.0f, 10.0f));
+            }
+            if (magic_n < 12u && ms.mode != MagicMode::Orbit) {
+                FogMagicInput& mi = magic_in[magic_n++];
+                mi.key = ms.key;
+                mi.element = el;
+                mi.mode = static_cast<uint8_t>(ms.mode);
+                mi.onset = ms.onset;
+                for (int k = 0; k < 3; ++k) { mi.pos[k] = ms.pos[k]; mi.feet[k] = ms.feet[k]; }
+                mi.radius = ms.radius;
+                mi.area_radius = ms.area_radius;
+                mi.age = ms.age;
+                mi.intensity = ms.intensity;
+                mi.lift = cs.blast_lift;
+            }
+        }
+        // Turbo, Team Combo, Rage Aura & Power-Up attacks: class-elemental Froxel plumes, shockwave rings, breath cones & aura collars
+        FogTurboInput turbo_in[16];
+        uint32_t turbo_n = 0;
+        for (const TurboSite& ts : turbo_fx.sites()) {
+            const TurboCharStyle& cs = turbo_char_style(ts.char_kind);
+            if (ts.kind == TurboKind::FireShield || ts.kind == TurboKind::LightShield ||
+                (ts.kind == TurboKind::RageAura && ts.tier >= 3u) || ts.kind == TurboKind::ComboSetup) {
+                const float aura_rgb[3] = {
+                    ts.kind == TurboKind::FireShield ? 1.00f : (ts.kind == TurboKind::LightShield ? 0.34f : cs.primary_rgb[0]),
+                    ts.kind == TurboKind::FireShield ? 0.42f : (ts.kind == TurboKind::LightShield ? 0.78f : cs.primary_rgb[1]),
+                    ts.kind == TurboKind::FireShield ? 0.08f : (ts.kind == TurboKind::LightShield ? 1.00f : cs.primary_rgb[2]),
+                };
+                const uint32_t tint = ts.kind == TurboKind::FireShield ? gdl::rt::kTintFire
+                                    : ts.kind == TurboKind::LightShield ? gdl::rt::kTintWarp
+                                    : (cs.base_class == 6 ? gdl::rt::kTintSwamp : (cs.base_class == 1 || cs.base_class == 5 ? gdl::rt::kTintWarp : gdl::rt::kTintFire));
+                list.add_turbo_aura(ts.feet, std::max(ts.radius, 3.4f), aura_rgb, tint, ts.intensity * (ts.kind == TurboKind::RageAura ? 0.65f : 0.90f));
+            }
+            if (turbo_n < 16u) {
+                FogTurboInput& ti = turbo_in[turbo_n++];
+                ti.key = ts.key;
+                ti.kind = static_cast<uint8_t>(ts.kind);
+                ti.tier = ts.tier;
+                ti.char_kind = ts.char_kind;
+                ti.is_cartoon = cs.is_cartoon;
+                ti.onset = ts.onset;
+                for (int k = 0; k < 3; ++k) {
+                    ti.pos[k] = ts.pos[k];
+                    ti.feet[k] = ts.feet[k];
+                    ti.vel[k] = ts.vel[k];
+                    ti.primary_rgb[k] = cs.primary_rgb[k];
+                    ti.smoke_rgb[k] = cs.smoke_rgb[k];
+                }
+                ti.heading = ts.heading;
+                ti.radius = ts.radius;
+                ti.age = ts.age;
+                ti.intensity = ts.intensity;
+                ti.lift = cs.plume_lift;
+            }
+        }
         list.finish(focus, strength, fp);
+        fog_smoke.update_magic(fp.time, fp.dt, fog_cut, fp.look.wind_speed, magic_in, magic_n);
+        fog_smoke.update_turbo(fp.time, fp.dt, fog_cut, fp.look.wind_speed, turbo_in, turbo_n);
         fog_smoke.update_death(fp.time, fp.dt, fog_cut, fp.look.wind_speed, death_in, death_n);
         fog_smoke.update_blood_mist(fp.time, fp.dt, fog_cut, fp.look.wind_speed, f.gore.bursts, opt.gore_level);
         // smoke pass: puffs of smoke from the explosions drawn this frame and the fire-coloured flares of the lights
@@ -534,7 +620,7 @@
                 p = comma ? comma + 1 : eq + std::strlen(eq);
             }
         }
-        const float t = f.state.game_time;
+        const float t = f.state.game_time + fxr.test_dt * static_cast<float>(fxr.frame);
         // split screen: this pane's own fog memory (smoke, lights, focus, camera) comes back; the froxel history covers the whole
         // target and is another camera's, so it starts afresh (sim_hist: the continuity of this pane's own simulation)
         const bool pane_changed = (pane_slot != 0 || fog_pane_slot != 0) && pane_slot != fog_pane_slot;
@@ -556,7 +642,8 @@
             fog_eye_known = true;
         }
         fp.time = t;
-        fp.dt = prev ? std::clamp(t - prev->state.game_time, 0.0f, 0.1f) : 0.0f;
+        fp.dt = (prev && t > prev->state.game_time + 1e-6f && fxr.test_dt <= 0.0f) ? std::clamp(t - prev->state.game_time, 0.0f, 0.1f)
+              : (fxr.test_dt > 0.0f ? fxr.test_dt : 0.0f);
         SceneWind& wind = scene_wind();                          // the shared wind: this realm's
         wind.dir[0] = std::cos(fp.look.wind_angle); wind.dir[1] = std::sin(fp.look.wind_angle); wind.speed = fp.look.wind_speed;
         scene_wind_gust_live().store(scene_wind_gust(t, q.view_to_world[3], q.view_to_world[11]), std::memory_order_relaxed);

@@ -176,7 +176,8 @@ void FrontEnd::set_game_ready(bool ready){
                 if(boot_installed_at_<=0)boot_installed_at_=now;
                 const uint64_t b=pic::shown_b.load(std::memory_order_acquire);
                 if(b!=boot_b_&&boot_b_seen_<=0)boot_b_seen_=now;
-                if(boot_b_seen_<=0||now-boot_b_seen_<kBootSettle||b<boot_b_+3){
+                if(boot_b_seen_<=0||now-boot_b_seen_<kBootSettle||b<boot_b_+3||
+                   pic::shown_scene.load(std::memory_order_acquire).captures<3){
                     // No captures after installation: keep Options accessible
                     // over the presenter's hold. Never time out a shader build.
                     if(now-boot_installed_at_<kCaptureWait)return;
@@ -256,12 +257,14 @@ bool FrontEnd::picture_ready(double now) const {
     const double waited=now-await_since_;
     if(waited>=kAwaitPicture*slowmo())return true;
     const int64_t t=pic::now_ns(),since_ns=t-int64_t(waited*1e9);
-    // The scene source draws (a capture taken up to a second before the request or since): it has shown a capture of
+    // A load can leave the last capture over a second old. While the scene
+    // source owns presentation, wait for it even across that silence. Require
     // an in-game screen (not an attract screen such as the high-score table) other than the one Start Game was chosen
-    // on, two presents of it since the request.
-    if(pic::taken_ns.load(std::memory_order_relaxed)>since_ns-1000000000){
-        const uint32_t shown=pic::shown_state.load(std::memory_order_relaxed);
-        return (shown&0xC000u)==0x4000u&&shown!=start_picture_state_&&pic::shown_b.load(std::memory_order_acquire)>=await_takes_+2;
+    // on. Repeated presents of the same capture or of the outgoing attract do not count.
+    if(pic::b_suppresses_a.load(std::memory_order_acquire)||pic::taken_ns.load(std::memory_order_relaxed)>since_ns-1000000000){
+        const auto shown=pic::shown_scene.load(std::memory_order_acquire);
+        return (shown.state&0xC000u)==0x4000u&&shown.state!=start_picture_state_&&shown.captures>=2&&
+               pic::shown_b.load(std::memory_order_acquire)>=await_takes_+2;
     }
     // The arcade scanout only (source A): the game stops drawing while it loads the new screen (attract frames still
     // arrive for up to a quarter second after the request, measured): the first new frame after that pause.

@@ -185,6 +185,86 @@ public:
             d.c[2] = (finisher ? 1.0f - e.age / (kBudget[kW4].distortion_frames / 60.0f) : 1.0f) * std::max(0.3f, e.scale) * (0.5f + 0.5f * e.intensity) * rk;
             ++haze;
         }
+        // ---- magic potion blasts: crisp refractive shockwave ring + rising elemental heat/plasma shimmer haze
+        for (uint32_t m = 0; m < f.magic_site_count && n_ < kMaxInst; ++m) {
+            const auto& ms = f.magic_sites[m];
+            if (ms.mode != 0u) continue;
+            const float wp[3] = {ms.pos[0], std::max(ms.pos[1], ms.feet[1] + 2.0f), ms.pos[2]};
+            float vc[3], px, py;
+            post::to_view(v, wp, vc);
+            if (!spfx_project(v, vc, px, py)) continue;
+            const float ppw = post::px_per_world(v, vc[2]);
+            if (ms.age < 0.45f) {
+                const float rw = std::clamp(ms.area_radius * 0.65f, 8.0f, 18.0f);
+                const float rpx = std::min(rw * ppw, 0.58f * H);
+                if (rpx >= 8.0f) {
+                    DI& d = inst_[n_++];
+                    d = DI{};
+                    d.a[0] = px; d.a[1] = py; d.a[2] = rpx; d.a[3] = 0.0f;
+                    d.b[0] = std::clamp(ms.age / 0.45f, 0.0f, 1.0f);
+                    d.b[1] = std::min(rpx * 0.068f, 0.028f * H);
+                    d.b[2] = vc[2]; d.b[3] = rw;
+                    d.c[2] = 1.0f;
+                }
+            }
+            if (n_ < kMaxInst && ms.age < 1.05f) {
+                const float rw = std::clamp(ms.area_radius * 0.36f, 5.0f, 11.0f);
+                const float rpx = std::min(rw * ppw, 0.42f * H);
+                if (rpx >= 8.0f) {
+                    DI& d = inst_[n_++];
+                    d = DI{};
+                    d.a[0] = px; d.a[1] = py - 0.22f * rpx; d.a[2] = rpx; d.a[3] = 1.0f;
+                    d.b[1] = 0.0048f * H;
+                    d.b[2] = vc[2]; d.b[3] = rw;
+                    d.c[1] = static_cast<float>(ms.key & 1023u) * 0.43f;
+                    d.c[2] = (1.0f - ms.age / 1.05f) * 0.92f;
+                }
+            }
+        }
+        // ---- turbo B/C, combo finishers, hammer chop, breaths & revive: crisp refractive shockwaves & heat shimmer
+        for (uint32_t t = 0; t < f.turbo_site_count && n_ < kMaxInst; ++t) {
+            const auto& ts = f.turbo_sites[t];
+            const bool is_major = (ts.kind == 3u || ts.kind == 6u || ts.kind == 10u || ts.kind == 19u);
+            const bool is_med = (ts.kind == 2u || ts.kind == 11u || ts.kind == 12u || ts.kind == 13u);
+            const bool is_breath = (ts.kind == 7u || ts.kind == 8u || ts.kind == 9u);
+            if (!is_major && !is_med && !is_breath) continue;
+            const float fwd_x = std::sin(ts.heading), fwd_z = std::cos(ts.heading);
+            const float push = is_breath ? 4.5f : (ts.kind == 10u ? 2.5f : 0.0f);
+            const float wp[3] = {ts.pos[0] + fwd_x * push, std::max(ts.pos[1], ts.feet[1] + 2.0f), ts.pos[2] + fwd_z * push};
+            float vc[3], px, py;
+            post::to_view(v, wp, vc);
+            if (!spfx_project(v, vc, px, py)) continue;
+            const float ppw = post::px_per_world(v, vc[2]);
+            if (!is_breath) {
+                const float rlife = is_major ? 0.42f : 0.28f;
+                if (ts.age < rlife) {
+                    const float rw = std::clamp(ts.radius * (is_major ? 1.10f : 0.80f), 6.0f, 16.0f);
+                    const float rpx = std::min(rw * ppw, (is_major ? 0.48f : 0.34f) * H);
+                    if (rpx >= 8.0f) {
+                        DI& d = inst_[n_++];
+                        d = DI{};
+                        d.a[0] = px; d.a[1] = py; d.a[2] = rpx; d.a[3] = 0.0f;
+                        d.b[0] = std::clamp(ts.age / rlife, 0.0f, 1.0f);
+                        d.b[1] = std::min(rpx * (is_major ? 0.062f : 0.044f), (is_major ? 0.024f : 0.016f) * H);
+                        d.b[2] = vc[2]; d.b[3] = rw;
+                        d.c[2] = is_major ? 0.95f : 0.72f;
+                    }
+                }
+            }
+            if (n_ < kMaxInst && (is_major || is_breath) && ts.age < 0.95f) {
+                const float rw = std::clamp(ts.radius * 0.55f, 4.5f, 9.5f);
+                const float rpx = std::min(rw * ppw, 0.34f * H);
+                if (rpx >= 8.0f) {
+                    DI& d = inst_[n_++];
+                    d = DI{};
+                    d.a[0] = px; d.a[1] = py - 0.18f * rpx; d.a[2] = rpx; d.a[3] = 1.0f;
+                    d.b[1] = (is_breath ? 0.0052f : 0.0042f) * H;
+                    d.b[2] = vc[2]; d.b[3] = rw;
+                    d.c[1] = static_cast<float>(ts.key & 1023u) * 0.51f;
+                    d.c[2] = (is_breath ? 0.85f : (1.0f - ts.age / 0.95f) * 0.82f);
+                }
+            }
+        }
         // ---- invisibility: the character's silhouette shimmers
         const std::array<SpfxHero, 4>& heroes = hold_.get(f);
         for (int p = 0; p < 4 && n_ < kMaxInst; ++p) {

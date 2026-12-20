@@ -97,6 +97,8 @@ inline std::atomic<unsigned> pending_combat_sounds{};
 struct CombatVoices {
     std::array<float, kCombatVoices> remaining{};
     std::array<float, kCombatVoices> low{};      // one-pole low-pass state (thuds, slaps)
+    std::array<float, kCombatVoices> last_l{}, last_r{};
+    float declick_l = 0.f, declick_r = 0.f;      // smooth residual decay when an active voice retriggers
     uint32_t noise = 5489u;
     uint32_t kill_step = 0u;                     // subtle pitch variation across consecutive kills
     float kill_pitch = 1.0f;
@@ -111,66 +113,82 @@ struct CombatVoices {
             kill_pitch = kSteps[(kill_step++) & 3u];
         }
         for (unsigned i = 0; i < kCombatVoices; ++i)
-            if (events & (1u << i)) { remaining[i] = durations[i]; low[i] = 0.f; }
-        const float step = 1.f / static_cast<float>(rate);
+            if (events & (1u << i)) {
+                if (remaining[i] > 0.f) {
+                    declick_l += last_l[i];
+                    declick_r += last_r[i];
+                }
+                remaining[i] = durations[i];
+                low[i] = 0.f;
+                last_l[i] = last_r[i] = 0.f;
+            }
+        const float step = 1.f / static_cast<float>(std::max(rate, 8000.0));
+        const float declick_decay = std::exp(-step / 0.0025f);
         constexpr float tau = 6.2831853f;
         for (size_t n = 0; n < stereo.size(); n += 2) {
-            if (std::all_of(remaining.begin(), remaining.end(), [](float r) { return r <= 0; })) break;
+            const bool has_declick = std::fabs(declick_l) > 1e-6f || std::fabs(declick_r) > 1e-6f;
+            if (!has_declick && std::all_of(remaining.begin(), remaining.end(), [](float r) { return r <= 0; })) {
+                declick_l = declick_r = 0.f;
+                break;
+            }
             noise = noise * 1664525u + 1013904223u;
             const float hiss = float(noise >> 8) / 8388608.f - 1.f;
-            float sample_l = 0.f, sample_r = 0.f;
+            declick_l *= declick_decay;
+            declick_r *= declick_decay;
+            float sample_l = declick_l, sample_r = declick_r;
             for (unsigned i = 0; i < kCombatVoices; ++i) {
-                if (remaining[i] <= 0) continue;
+                if (remaining[i] <= 0) { last_l[i] = last_r[i] = 0.f; continue; }
                 const float t = durations[i] - remaining[i];
                 const float env = remaining[i] / durations[i];
-                float sample = 0.f;
+                const float atk = std::min(1.f, t / 0.0015f);  // 1.5 ms attack ramp: no onset step / white-noise click
+                float vl = 0.f, vr = 0.f;
                 switch (i) {
                 case 0: case 1: case 2: {        // bow snap, surface tick, creature thud
                     const float hz = i == 0 ? 740.f : i == 1 ? 2450.f : 105.f;
-                    sample += env * env * (.007f * std::sin(tau * hz * t) + (i == 2 ? .001f : .004f) * hiss);
+                    vl = vr = atk * env * env * (.007f * std::sin(tau * hz * t) + (i == 2 ? .001f : .004f) * hiss);
                     break;
                 }
                 case 3:                          // bone: a hard, dry click with a ringing partial
-                    sample += env * env * env * (.006f * std::sin(tau * 1900.f * t) + .004f * std::sin(tau * 3150.f * t) + .003f * hiss);
+                    vl = vr = atk * env * env * env * (.006f * std::sin(tau * 1900.f * t) + .004f * std::sin(tau * 3150.f * t) + .003f * hiss);
                     break;
                 case 4:                          // wood: a hollow knock
-                    sample += env * env * (.007f * std::sin(tau * 420.f * t) + .003f * std::sin(tau * 930.f * t) + .0012f * hiss);
+                    vl = vr = atk * env * env * (.007f * std::sin(tau * 420.f * t) + .003f * std::sin(tau * 930.f * t) + .0012f * hiss);
                     break;
                 case 5:                          // stone: a low thud with crumbling grit
                     low[i] += .08f * (hiss - low[i]);
-                    sample += env * env * (.009f * std::sin(tau * 92.f * t) + .010f * low[i]);
+                    vl = vr = atk * env * env * (.009f * std::sin(tau * 92.f * t) + .010f * low[i]);
                     break;
                 case 6:                          // meat: a wet, chunky slap with low thump
                     low[i] += .24f * (hiss - low[i]);
-                    sample += env * env * (.016f * low[i] + .0075f * env * std::sin(tau * (175.f - 650.f * t) * t) + .003f * env * env * hiss);
+                    vl = vr = atk * env * env * (.016f * low[i] + .0075f * env * std::sin(tau * (175.f - 650.f * t) * t) + .003f * env * env * hiss);
                     break;
                 case 7: {                        // slime: a juicy squelch, pitch falling
                     low[i] += .32f * (hiss - low[i]);
                     const float hz = 460.f - 2800.f * t;
-                    sample += env * env * (.007f * std::sin(tau * std::max(hz, 115.f) * t) + .009f * low[i]);
+                    vl = vr = atk * env * env * (.007f * std::sin(tau * std::max(hz, 115.f) * t) + .009f * low[i]);
                     break;
                 }
                 case 8:                          // ice: glassy tinkle
-                    sample += env * std::sqrt(env) * (.0032f * std::sin(tau * 3400.f * t) + .0025f * std::sin(tau * 4730.f * t) * env +
-                                                      .0018f * std::sin(tau * 6120.f * t) * env * env + .0018f * hiss * env * env);
+                    vl = vr = atk * env * std::sqrt(env) * (.0032f * std::sin(tau * 3400.f * t) + .0025f * std::sin(tau * 4730.f * t) * env +
+                                                            .0018f * std::sin(tau * 6120.f * t) * env * env + .0018f * hiss * env * env);
                     break;
                 case 9: {                        // gore burst: visceral wet rupture + sub-thump + bone crunch transient
                     low[i] += .20f * (hiss - low[i]);
                     const float thump = std::sin(tau * std::max(55.f, 190.f - 950.f * t) * t);
                     const float crunch = t < 0.035f ? (1.f - t / 0.035f) * (.008f * hiss + .006f * std::sin(tau * 1350.f * t)) : 0.f;
-                    sample += env * env * (.014f * low[i] + .011f * env * thump) + crunch;
+                    vl = vr = atk * (env * env * (.014f * low[i] + .011f * env * thump) + crunch);
                     break;
                 }
                 case 10: {                       // KillConfirm: crisp, subtle, catchy dark-gothic kill confirmation
                     const float p = kill_pitch;
                     // 1) Ultra-tight steel/bone hit-confirm click (0..18 ms)
                     const float click_env = t < 0.018f ? (1.f - t / 0.018f) : 0.f;
-                    const float click = click_env * click_env * (
+                    const float click = atk * click_env * click_env * (
                         0.052f * std::sin(tau * 2680.f * p * t) +
                         0.034f * std::sin(tau * 4120.f * p * t) +
                         0.018f * hiss);
                     // 2) Subtle chesty sub-thump (0..45 ms)
-                    const float thump_env = std::exp(-t * 58.f);
+                    const float thump_env = atk * std::exp(-t * 58.f);
                     const float thump = thump_env * 0.044f * std::sin(tau * (128.f - 62.f * std::min(t / 0.045f, 1.f)) * t);
                     // 3) Dark gothic obsidian minor-fifth chime (D5 + A5 + faint F6 harmonic shimmer, gentle stereo width)
                     const float attack = std::min(1.f, t / 0.005f);
@@ -183,42 +201,44 @@ struct CombatVoices {
                                    + shim_env * 0.016f * std::sin(tau * f3 * t);
                     const float br = bell_env * (0.046f * std::sin(tau * (f1 * 0.998f) * t) + 0.030f * std::sin(tau * f2 * t))
                                    + shim_env * 0.016f * std::sin(tau * (f3 * 1.004f) * t);
-                    sample_l += click + thump + bl;
-                    sample_r += click + thump + br;
-                    remaining[i] -= step;
-                    continue;
+                    vl = click + thump + bl;
+                    vr = click + thump + br;
+                    break;
                 }
                 case 11: {                       // SpawnerKill: distinct dark gothic cathedral seal-shatter & resonant bell chord
                     low[i] += .16f * (hiss - low[i]);
                     // 1) Heavy obsidian shatter + deep sub-bass drop (0..110 ms)
-                    const float drop_env = std::exp(-t * 24.f);
+                    const float drop_env = atk * std::exp(-t * 24.f);
                     const float sub_hz = 148.f - 104.f * std::min(t / 0.11f, 1.f);
                     const float drop = drop_env * (0.095f * std::sin(tau * sub_hz * t) + 0.038f * low[i]);
                     const float crack_env = t < 0.042f ? (1.f - t / 0.042f) : 0.f;
-                    const float crack = crack_env * crack_env * (
+                    const float crack = atk * crack_env * crack_env * (
                         0.055f * std::sin(tau * 1820.f * t) +
                         0.036f * std::sin(tau * 3240.f * t) +
                         0.026f * hiss);
                     // 2) Resonant dark gothic minor cathedral toll (D4 + A4 + F5 + shimmering E6 overtone)
-                    const float atk = std::min(1.f, t / 0.012f);
-                    const float ch_env = atk * std::exp(-t * 5.6f);
-                    const float hi_env = atk * std::exp(-t * 9.5f);
+                    const float bell_atk = std::min(1.f, t / 0.012f);
+                    const float ch_env = bell_atk * std::exp(-t * 5.6f);
+                    const float hi_env = bell_atk * std::exp(-t * 9.5f);
                     const float tl = ch_env * (0.068f * std::sin(tau * 293.66f * t) + 0.050f * std::sin(tau * 441.2f * t) + 0.034f * std::sin(tau * 698.46f * t))
                                    + hi_env * (0.022f * std::sin(tau * 1174.66f * t) + 0.014f * std::sin(tau * 1318.51f * t));
                     const float tr = ch_env * (0.068f * std::sin(tau * 294.40f * t) + 0.050f * std::sin(tau * 440.0f * t) + 0.034f * std::sin(tau * 700.20f * t))
                                    + hi_env * (0.022f * std::sin(tau * 1178.00f * t) + 0.014f * std::sin(tau * 1315.20f * t));
-                    sample_l += drop + crack + tl;
-                    sample_r += drop + crack + tr;
-                    remaining[i] -= step;
-                    continue;
+                    vl = drop + crack + tl;
+                    vr = drop + crack + tr;
+                    break;
                 }
                 }
-                sample_l += sample;
-                sample_r += sample;
+                last_l[i] = vl;
+                last_r[i] = vr;
+                sample_l += vl;
+                sample_r += vr;
                 remaining[i] -= step;
             }
-            stereo[n]     = std::clamp(stereo[n]     + sample_l, -1.f, 1.f);
-            stereo[n + 1] = std::clamp(stereo[n + 1] + sample_r, -1.f, 1.f);
+            // Keep full float headroom: downstream look-ahead limiters (AudioEnhancer / host_pcm_to_stereo / MasterBus)
+            // prevent clipping cleanly without hard-clamping here.
+            stereo[n]     += sample_l;
+            stereo[n + 1] += sample_r;
         }
     }
 };

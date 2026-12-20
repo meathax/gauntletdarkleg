@@ -139,6 +139,7 @@ struct SceneObject {
     uint8_t uv_anim_slot = 0;      // node +0x2E, used when flag 0x10000000 is set
     uint8_t has_scale = 0;         // node flag 0x8
     uint8_t limb_piece = 0;        // port-side: 0 = whole mesh; a dismembered piece (scene_limbs.h limb_piece_code)
+    bool first_person_arm = false; // display only: visible in the local player's view
     // Keyframe meshes (port-side). GDL creatures animate as flipbooks: the node switches to the next object of its
     // model (one whole-body mesh per key) every one or two logic frames. key_prev_lodrec is the LOD record drawn before
     // the last switch, key_age the captures since that switch, key_period the captures the previous key was held
@@ -272,6 +273,15 @@ struct SceneHero {
     int16_t exit_timer = 0;        // +0x1AE exit_timer: level-exit portal countdown (50..0)
 };
 
+// One joint of a player's body, whether or not the game draws it now. The game hides single joints (the arm under a
+// power-up shield) and culls others at the edge of the view; the fitted hero models still need where they are.
+struct HeroPart {
+    uint32_t node = 0, obj_id = 0;
+    uint8_t slot = 0;              // player
+    uint8_t hidden = 0;            // the game switched it off (node flag 1, or 2 on it or above it); not set by the view cull
+    Mat34 world{};
+};
+
 struct CaptureStats {
     uint32_t nodes = 0, object_nodes = 0, hidden_subtrees = 0, truncated = 0, generation_bumps = 0;
 };
@@ -308,6 +318,9 @@ struct SceneFrame {
     // special_fx hero state (read-only, filled by SceneCapture::capture; not part of recorded streams: false there)
     std::array<SceneHero, 4> heroes{};
     bool heroes_valid = false;
+    int first_person_slot = -1;  // display only, show this hero's arms and equipment
+    Mat34 first_person_view{}; // one shared world-to-view transform for the original pose
+    std::vector<HeroPart> hero_rig;        // every joint of every player's body; like `heroes` not part of recorded streams
     // G_ITEMS_FROZEN 0x8021CC6C: non-zero (the player state, 1) while a playing player holds the STOP TIME power-up (power
     // kind 9, flag 8 -> +0xFC bit 8; GameMiscPerFrame 0x800148E8). Creatures only animate, spawns are refused with the
     // reason "STOP TIME", class-8 items reset. 0 also when the capture has no hero state (streams).
@@ -403,6 +416,7 @@ private:
     void read_alpha_lists(const GuestRam& s, SceneFrame& f);
     void read_special(const GuestRam& s, SceneFrame& f);
     void read_heroes(const GuestRam& s, SceneFrame& f);
+    static void read_hero_rigs(const GuestRam& s, SceneFrame& f);
     void read_psys(const GuestRam& s, SceneFrame& f, const OtherNode& n);
     void read_poly_list(const GuestRam& s, SceneFrame& f, const OtherNode& n);
     void read_blit_list(const GuestRam& s, SceneFrame& f, uint32_t node, uint16_t owner);

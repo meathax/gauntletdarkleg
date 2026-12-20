@@ -2,7 +2,9 @@
 #include "sound_engine.h"
 
 #include "audio_decode.h"
+#include "audio_master_limiter.h"
 #include "combat_audio.h"
+#include "companion_teleport.h"
 #include "dcs_command_filter.h"
 #include "scene_render/scene_weather.h"
 #include "scene_render/scene_wind.h"
@@ -553,7 +555,7 @@ struct SoundEngine::Impl {
     std::vector<EmitBox> emit_boxes;
     std::vector<EmitVoice> evoices;
     std::unique_ptr<world_sound::Set> wset = std::make_unique<world_sound::Set>();
-    uint32_t wset_serial = 0xFFFFFFFFu;
+    std::atomic<uint32_t> wset_serial{0xFFFFFFFFu};
     double emit_select_wait = 0;
     unsigned emit_kind_scope_level = 0xFFFFFFFFu;
     std::array<int, world_sound::kKindCount> emit_scope{};   // per kind: the scope whose loops play (-1 none)
@@ -590,7 +592,46 @@ struct SoundEngine::Impl {
     uint64_t serial = 0;
     uint32_t rng = 0x9E3779B9u;
     const SoundEngine::HostLayer *layer_shape = nullptr;  // set by trigger_layer() while its rules start
-    float limiter = 1.f;
+    // Transparent stereo-linked RMS soft-knee bus leveler: unity (1.0) on single cues and ambience, smoothly rides down
+    // dense multi-voice combat loudness before the look-ahead brickwall limiter with negligible waveform ripple.
+    // A 2-stage linear mean-square detector (35 ms RMS + 25 ms attack / 250 ms release) prevents zero-crossing ripple.
+    struct BusComp {
+        static constexpr float kThrDb = -10.0f, kKneeDb = 8.0f, kRatio = 3.0f;
+        static constexpr float kKneeLowLin = 0.19952623f;  // -14 dBFS RMS: below this, gain is bit-exact 1.0
+        float rms_a = 0.f, att = 0.f, rel = 0.f;
+        double ms = 0.0, env = 0.0;
+        void configure(double fs) {
+            const double rate = std::max(fs, 8000.0);
+            rms_a = float(1.0 - std::exp(-1.0 / (0.035 * rate)));
+            att = float(1.0 - std::exp(-1.0 / (0.025 * rate)));
+            rel = float(1.0 - std::exp(-1.0 / (0.250 * rate)));
+            ms = 0.0; env = 0.0;
+        }
+        void reset() { ms = 0.0; env = 0.0; }
+        float gain(float l, float r) {
+            const double p = 0.5 * (double(l) * double(l) + double(r) * double(r));
+            ms += double(rms_a) * (p - ms);
+            if (ms < 1e-24) ms = 0.0;
+            const double rms = std::sqrt(ms);
+            env += double(rms > env ? att : rel) * (rms - env);
+            if (env <= double(kKneeLowLin)) return 1.f;
+            const float db = 6.020599913279624f * std::log2f(float(env));
+            const float over = db - kThrDb;
+            float red = 0.f;
+            if (2.f * over >= kKneeDb) red = over * (1.f / kRatio - 1.f);
+            else {
+                const float t = over + kKneeDb * 0.5f;
+                red = (1.f / kRatio - 1.f) * t * t / (2.f * kKneeDb);
+            }
+            return std::exp2f(red * 0.16609640474436812f);
+        }
+    } bus_comp;
+    // Look-ahead, true-peak-aware, channel-linked brickwall limiter (-1 dBFS): replaces the old zero-lookahead
+    // instant-attack limiter that flat-top clipped rising waveform edges and punched cross-channel clicks during heavy action.
+    MasterLimiter bus_limiter;
+    double bus_lim_rate = 0.0;
+    size_t limiter_tail = 0;
+    float send_gain = 1.f;
     std::array<uint64_t, 64> suppress{};
     uint64_t layout_signature = 0;
     bool any_replace = false, armed = false;
@@ -741,10 +782,14 @@ struct SoundEngine::Impl {
         by_key.clear();
         for (size_t i = 0; i < rules.size(); ++i) by_key[rules[i].key].push_back(int(i));
         voices.clear();
-        voices.reserve(kMaxVoices);  // start() never holds more: no reallocation inside mix()
+        voices.reserve(kMaxVoices + 64);  // room for fading stolen voices without reallocating inside mix()
         bed_clips = std::move(new_bed_clips);
         beds = std::move(new_beds);
         master = new_master;
+        bus_comp.reset();
+        bus_limiter.reset();
+        limiter_tail = 0;
+        send_gain = 1.f;
         any_replace = std::any_of(rules.begin(), rules.end(), [](const Rule &x) { return x.replace; });
         layout_signature = 0;
         st = {};
@@ -774,7 +819,7 @@ struct SoundEngine::Impl {
         }
         // World emitters: parameters from the rule names, loop pools from the beds of scope kEmitScope | line.
         emit_rules.clear(); emit_shots.clear(); emit_boxes.clear(); evoices.clear();
-        wset_serial = 0xFFFFFFFFu; emit_kind_scope_level = 0xFFFFFFFFu;
+        wset_serial.store(0xFFFFFFFFu, std::memory_order_relaxed); emit_kind_scope_level = 0xFFFFFFFFu;
         for (size_t i = 0; i < rules.size(); ++i) {
             Rule &r = rules[i];
             if (r.bank == "EMIT") {
@@ -1168,19 +1213,33 @@ struct SoundEngine::Impl {
             r.last_clip = pick;
             r.last_time = e.game_time;
         }
-        // A stolen voice that is already sounding gets a ~4 ms release ramp (finished and removed by mix()); one still
-        // waiting to start, or any steal while mix() is not running (dying voices pile up), is removed at once.
+        // A stolen voice that is already sounding gets a smooth ~6 ms raised-cosine release ramp (finished and removed by
+        // mix()); one still waiting to start is removed at once. If fading voices ever reach the cap during an extreme burst,
+        // drop the already-fading voice closest to zero instead of hard-cutting a loud live voice.
         auto steal = [&](size_t i) {
             Voice &sv = voices[i];
-            if (sv.wait || sv.fade_total || voices.size() >= kMaxVoices + 16) { voices.erase(voices.begin() + std::ptrdiff_t(i)); return; }
-            sv.fade_total = sv.fade_left = std::max<size_t>(1, size_t(0.004 * mix_rate));
+            if (sv.wait || sv.fade_total) { voices.erase(voices.begin() + std::ptrdiff_t(i)); return; }
+            if (voices.size() >= kMaxVoices + 64) {
+                size_t quietest_fade = SIZE_MAX;
+                for (size_t k = 0; k < voices.size(); ++k)
+                    if (voices[k].fade_total && (quietest_fade == SIZE_MAX || voices[k].fade_left < voices[quietest_fade].fade_left))
+                        quietest_fade = k;
+                if (quietest_fade != SIZE_MAX) {
+                    voices.erase(voices.begin() + std::ptrdiff_t(quietest_fade));
+                    if (quietest_fade < i) --i;
+                } else {
+                    voices.erase(voices.begin() + std::ptrdiff_t(i));
+                    return;
+                }
+            }
+            Voice &target = voices[i];
+            target.fade_total = target.fade_left = std::max<size_t>(1, size_t(0.006 * mix_rate));
         };
         unsigned same = 0, live = 0;
-        size_t oldest_same = SIZE_MAX, oldest = SIZE_MAX;
+        size_t oldest_same = SIZE_MAX;
         for (size_t i = 0; i < voices.size(); ++i) {
             if (voices[i].fade_total) continue;  // already being released
             ++live;
-            if (oldest == SIZE_MAX || voices[i].serial < voices[oldest].serial) oldest = i;
             if (voices[i].rule == ri) { ++same; if (oldest_same == SIZE_MAX || voices[i].serial < voices[oldest_same].serial) oldest_same = i; }
         }
         // A destruction layer never steals: when its rule or the engine is full it is left out instead.
@@ -1189,10 +1248,19 @@ struct SoundEngine::Impl {
             steal(oldest_same); ++st.stolen; --live;
         }
         if (live >= kMaxVoices) {
-            oldest = SIZE_MAX;
-            for (size_t i = 0; i < voices.size(); ++i)
-                if (!voices[i].fade_total && (oldest == SIZE_MAX || voices[i].serial < voices[oldest].serial)) oldest = i;
-            if (oldest != SIZE_MAX) { steal(oldest); ++st.stolen; }
+            // Prefer stealing the quietest live voice (oldest on ties) so distant footsteps/ambience yield to close combat.
+            size_t victim = SIZE_MAX;
+            float victim_lvl = 1e30f;
+            for (size_t i = 0; i < voices.size(); ++i) {
+                if (voices[i].fade_total) continue;
+                const float lvl = voices[i].started ? std::max(voices[i].gl, voices[i].gr) : voices[i].gain;
+                if (victim == SIZE_MAX || lvl < victim_lvl - 1e-4f ||
+                    (std::fabs(lvl - victim_lvl) <= 1e-4f && voices[i].serial < voices[victim].serial)) {
+                    victim = i;
+                    victim_lvl = lvl;
+                }
+            }
+            if (victim != SIZE_MAX) { steal(victim); ++st.stolen; }
         }
         Voice v;
         v.clip = &clips[size_t(pick)];
@@ -1528,7 +1596,8 @@ struct SoundEngine::Impl {
         return level_default_mat(world_tap.level, world_tap.realm);
     }
 
-    void update_world_taps(const GuestRam &r, bool in_play, uint32_t realm, uint32_t level_id) {
+    void update_world_taps(const GuestRam &r, bool in_play, uint32_t realm, uint32_t level_id,
+                           const surface_hints::WaterSet *water_snapshot) {
         constexpr uint32_t kPlayers = 0x8021E3F0u, kPlayerStride = 0x964u, kPDataChar = 0x8015B8C0u;
         constexpr uint32_t kCreatures = 0x80220BB0u, kCreatureStride = 0x368u, kCreatureCount = 0x8021CD28u;
         world_tap.level = level_id;
@@ -1554,9 +1623,9 @@ struct SoundEngine::Impl {
             world_tap.next_idle_voice_t = -1.f;
             world_tap.reset_barrels();
         }
-        {   // the renderer's water surfaces (only re-copied when it published a new set)
-            const surface_hints::WaterSet w = surface_hints::read_water();
-            if (w.serial != world_tap.water_serial) { world_tap.water = w; world_tap.water_serial = w.serial; }
+        if (water_snapshot && water_snapshot->serial != world_tap.water_serial) {
+            world_tap.water = *water_snapshot;
+            world_tap.water_serial = water_snapshot->serial;
         }
         const float gt = r.f32(sound_tap::kGameTime);
         if (!std::isfinite(gt) || gt < 0.f) return;
@@ -2530,6 +2599,14 @@ void SoundEngine::set_start_delay(double seconds) {
 
 void SoundEngine::update(const uint8_t *ram, size_t size) {
     auto &d = *impl_;
+    // Snapshot renderer-published hints outside d.m so the real-time audio thread never waits on nested renderer locks.
+    const surface_hints::WaterSet water_snap = surface_hints::read_water();
+    const uint32_t ws_ser = world_sound::serial();
+    std::unique_ptr<world_sound::Set> ws_snap;
+    if (ws_ser != d.wset_serial.load(std::memory_order_relaxed)) {
+        ws_snap = std::make_unique<world_sound::Set>();
+        world_sound::read(*ws_snap);
+    }
     std::lock_guard<std::mutex> lock(d.m);
     const GuestRam r{ram, size};
     // Listener: the active camera's look-at target, facing screen-up (docs/game_state_map.md section 5).
@@ -2624,10 +2701,12 @@ void SoundEngine::update(const uint8_t *ram, size_t size) {
               int32_t(r.u32(kGsDcsStatus)) >= 0 && r.u32(kDcsState) != 4;
     d.st.armed = d.armed;
     d.boss_tap(r);
-    d.update_world_taps(r, in_play, realm, level_id);
-    // World emitters: the renderer's latest sound sources (copied only when it published a new set).
-    if (!d.emit_rules.empty() || !d.emit_shots.empty())
-        if (const uint32_t ser = world_sound::serial(); ser != d.wset_serial) { world_sound::read(*d.wset); d.wset_serial = ser; }
+    d.update_world_taps(r, in_play, realm, level_id, &water_snap);
+    // World emitters: commit the snapshot taken outside d.m.
+    if (ws_snap && (!d.emit_rules.empty() || !d.emit_shots.empty())) {
+        d.wset = std::move(ws_snap);
+        d.wset_serial.store(ws_ser, std::memory_order_relaxed);
+    }
 }
 
 void SoundEngine::mix(float *stereo, size_t frames, double rate) {
@@ -2637,10 +2716,18 @@ void SoundEngine::mix(float *stereo, size_t frames, double rate) {
         for (auto &v : d.voices) v.step *= d.mix_rate / rate;
         d.mix_rate = rate;
     }
+    if (d.bus_lim_rate != d.mix_rate) {
+        d.bus_lim_rate = d.mix_rate;
+        d.bus_comp.configure(d.mix_rate);
+        d.bus_limiter.configure(2u, d.mix_rate, 0.89125f, 1.5, 100.0);
+    }
     const bool beds_audible = std::any_of(d.beds.begin(), d.beds.end(), [](const Bed &b) { return b.level > 0.f; });
     if (!d.voices.empty() || !d.evoices.empty()) d.verb_tail = size_t(4.0 * d.mix_rate);  // let the reverb ring out after the last voice
-    if ((d.voices.empty() && d.evoices.empty() && !beds_audible && d.ambience_realm < 0 && d.air_level <= 1e-5f && !d.verb_tail) || !frames) return;
+    const bool has_signal = !d.voices.empty() || !d.evoices.empty() || beds_audible || d.ambience_realm >= 0 || d.air_level > 1e-5f || d.verb_tail > 0;
+    if (has_signal) d.limiter_tail = size_t(d.bus_limiter.latency_frames()) + 16;
+    if ((!has_signal && !d.limiter_tail) || !frames) return;
     d.verb_tail -= std::min(d.verb_tail, frames);
+    if (!has_signal) d.limiter_tail -= std::min(d.limiter_tail, frames);
     d.bus.assign(frames * 2, 0.f);
     d.amb_bus.assign(frames * 2, 0.f);
     const float block_dt = float(double(frames) / d.mix_rate);
@@ -2802,10 +2889,11 @@ void SoundEngine::mix(float *stereo, size_t frames, double rate) {
             v.gl += sl; v.gr += sr; v.lp += slp;
             v.lp_state[0] += v.lp * (l - v.lp_state[0]);
             v.lp_state[1] += v.lp * (r - v.lp_state[1]);
-            float rg = 1.f;  // release ramp of a stolen voice
+            float rg = 1.f;  // smoothstep release ramp of a stolen voice (no derivative corner / click)
             if (v.fade_total) {
                 if (!v.fade_left) { v.pos = double(n); break; }
-                rg = float(v.fade_left--) / float(v.fade_total);
+                const float u = float(v.fade_left--) / float(v.fade_total);
+                rg = u * u * (3.f - 2.f * u);
             }
             d.bus[2 * f] += v.lp_state[0] * v.gl * rg;
             d.bus[2 * f + 1] += v.lp_state[1] * v.gr * rg;
@@ -2852,6 +2940,15 @@ void SoundEngine::mix(float *stereo, size_t frames, double rate) {
             if (vs != -1 && v.scope == vs) { lv[0] = v.rt60; lv[1] = v.damp; lv[2] = v.wet; p = lv; break; }
         const float glide = float(1.0 - std::exp(-double(frames) / (1.5 * d.mix_rate)));  // ~1.5 s
         d.fdn.set(p[0], p[1], p[2], d.mix_rate, glide);
+        // Adaptive reverb-send headroom: single voices keep full gothic room tail, while dense 10-64 voice combat
+        // smoothly scales the FDN send down so overlapping hits/explosions do not build up into reverberant wash.
+        const float send_target = 1.f / std::sqrt(1.f + 0.35f * std::max(0.f, combat_energy - 1.5f));
+        const float send_step = (send_target - d.send_gain) * inv;
+        for (size_t f = 0; f < frames; ++f) {
+            d.send_gain += send_step;
+            d.send[f] *= d.send_gain;
+        }
+        d.send_gain = send_target;
         // Exact skip: an all-zero network fed only zeros outputs +0 for every frame (see Fdn::all_zero).
         bool silent = true;
         for (size_t f = 0; f < frames; ++f) if (d.send[f] != 0.f) { silent = false; break; }
@@ -2869,17 +2966,20 @@ void SoundEngine::mix(float *stereo, size_t frames, double rate) {
     d.voices.erase(std::remove_if(d.voices.begin(), d.voices.end(),
                                   [](const Voice &v) { return !v.wait && v.pos >= double(v.clip->frames()); }),
                    d.voices.end());
-    // Bus peak limiter (-1 dBFS, instant attack, 150 ms release) so stacked voices never clip.
-    const float ceiling = .89125f, release = float(1.0 - std::exp(-1.0 / (d.mix_rate * .15)));
+    // Master gain, NaN/inf sanitization, smooth soft-knee bus leveler, and look-ahead true-peak brickwall limiter
+    // (-1 dBFS) so heavy multi-voice combat never flat-top clips, clicks, or generates limiting static.
     for (size_t f = 0; f < frames; ++f) {
         float l = d.bus[2 * f] * d.master, r = d.bus[2 * f + 1] * d.master;
-        if (!std::isfinite(l)) l = 0.f;  // a NaN/inf from any stage must never reach the device (the comparison limiter below ignores NaN)
+        if (!std::isfinite(l)) l = 0.f;
         if (!std::isfinite(r)) r = 0.f;
-        const float peak = std::max(std::fabs(l), std::fabs(r));
-        d.limiter += (1.f - d.limiter) * release;
-        if (peak * d.limiter > ceiling) d.limiter = ceiling / peak;
-        stereo[2 * f] += l * d.limiter;
-        stereo[2 * f + 1] += r * d.limiter;
+        const float cg = d.bus_comp.gain(l, r);
+        d.bus[2 * f] = l * cg;
+        d.bus[2 * f + 1] = r * cg;
+    }
+    d.bus_limiter.process(d.bus.data(), frames);
+    for (size_t f = 0; f < frames; ++f) {
+        stereo[2 * f] += d.bus[2 * f];
+        stereo[2 * f + 1] += d.bus[2 * f + 1];
     }
 }
 
@@ -3013,6 +3113,8 @@ void sound_engine_poll(const uint8_t *ram, size_t size) {
     if (!e) {
         std::vector<PendingGoreCue> discard;
         drain_gore_cues(discard);
+        std::vector<companion_teleport::AudioCue> discard_tp;
+        companion_teleport::drain_audio_cues(discard_tp);
         return;
     }
     e->set_start_delay(h.delay.load(std::memory_order_relaxed));
@@ -3024,6 +3126,17 @@ void sound_engine_poll(const uint8_t *ram, size_t size) {
         const SoundEngine::HostLayer shape{gc.seed, gc.pitch, gc.gain, gc.delay};  // destruction_audio.h
         if (!e->trigger_layer(gc.bank ? gc.bank : "GORE", gc.name, gc.pos, gc.game_time, shape) && gc.fallback)
             e->trigger_layer(gc.fallback_bank ? gc.fallback_bank : "GORE", gc.fallback, gc.pos, gc.game_time, shape);
+    }
+    std::vector<companion_teleport::AudioCue> tp_cues;
+    companion_teleport::drain_audio_cues(tp_cues);
+    for (const auto &tc : tp_cues) {
+        if (!tc.arrival) {
+            const SoundEngine::HostLayer shape{tc.seed, 1.06f, 0.85f, 0.0f};
+            e->trigger_layer("COMMON", "S_TUNNEL", tc.pos, tc.game_time, shape);
+        } else {
+            const SoundEngine::HostLayer shape{tc.seed, 1.08f, 0.65f, 0.0f};
+            e->trigger_layer("COMMON", "S_SHIELD2", tc.pos, tc.game_time, shape);
+        }
     }
     const auto s = e->stats();
     dcs_suppression.publish(e->suppression_set());

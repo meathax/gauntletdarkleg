@@ -74,6 +74,7 @@
             DrawCB base{};
             base.tint[0] = base.tint[1] = base.tint[2] = 1;
             base.tint[3] = float(o.bright);
+            if (hero_pending(o)) return;
             if (auto* h = hero_instance(o)) {
                 const unsigned bit = 1u << (h - heroes.data());
                 if (h->drawn || (reflected_heroes & bit)) return;

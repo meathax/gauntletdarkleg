@@ -14,6 +14,7 @@
 // Gameplay cameras ignore AI heroes. Humans share the usual screen limits with one another,
 // or have independent views in split screen. Bots can walk off screen in either mode.
 #include "companion_orders.h"
+#include "companion_teleport.h"
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -29,6 +30,7 @@ struct CompanionActions {
     std::uint8_t seats=0;             // game slots an AI plays now
     std::uint8_t rally=0,victory=0;   // one-shot acknowledgements, by game slot
     bool directed=false;              // RT sent the squad ahead, LT called them back
+    std::vector<companion_teleport::Request> teleports; // rare stuck-companion rescue warps (offline only)
 };
 class Companions {
 public:

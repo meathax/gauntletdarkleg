@@ -23,6 +23,7 @@
 // (tests: player_camera_tests.cpp).
 
 #include "scene_capture.h"
+#include "scene_interp.h"
 
 #include <algorithm>
 #include <cmath>
@@ -51,6 +52,7 @@ struct CameraRigTuning {
     // ---- cuts
     float cut_turn_deg = 9.0f, cut_step = 0.30f;     // per displayed frame: turn, or step as a share of the distance
     float cut_gap_s = 0.25f;
+    float landing_s = 0.55f; // settle camera 2 into the live follow view
 };
 
 struct RigPose {
@@ -74,15 +76,30 @@ public:
 
     // Once per displayed frame, before any pose(): host time in seconds (monotonic), the players' right sticks (raw,
     // x right, y down). cut: the driver reset its history (a level change, a gap).
-    void begin_frame(double now, const float sx[4], const float sy[4], bool cut) {
+    void begin_frame(double now, const float sx[4], const float sy[4], bool cut, bool in_level = true) {
+        // Keep each hero's chosen distance across loads, but no pan, follow
+        // velocity or half-finished zoom from the previous level. A direct
+        // spawn (no fly-in) starts at full weight in every pane.
+        if (in_level != in_level_) {
+            for (auto& p : pl_) {
+                const float chosen = p.zt;
+                p = Player{};
+                p.zs = p.zt = chosen;
+                p.opening = in_level;
+            }
+            shared_ = -1;
+            in_level_ = in_level;
+        }
         const double gap = have_time_ ? now - last_now_ : 1e9;
+        const bool continuous = gap >= 0 && gap <= tuning.cut_gap_s;
         dt_ = static_cast<float>(std::clamp(gap, 0.0, 0.1));
-        snap_ = cut || gap > tuning.cut_gap_s || gap < 0.0;
+        snap_ = cut || !continuous;
         last_now_ = now; have_time_ = true;
         moved_ = false; need_ = 1.0f;
         last_shared_ = shared_; shared_ = -1;
         for (int k = 0; k < 4; ++k) {
             Player& p = pl_[k];
+            if (!continuous || !p.posed) p.landing = 0;
             p.prev = p.cur; p.cur = RigPose(); p.posed = false;
             float x = 0.0f, y = 0.0f;
             if (stick_enabled_ && p.gameplay) shape(sx[k], sy[k], x, y);
@@ -123,7 +140,8 @@ public:
     // When a human joins or leaves, the same shared camera can pass to another
     // controller. Carry its motion across and ease towards the new player's zoom.
     // A previous split frame has no shared owner, so panes retain their own rigs.
-    const RigPose& pose_shared(int k, const gdl::scene::Mat34& cam, float depth, float half_width, bool gameplay, bool smooth_ok) {
+    const RigPose& pose_shared(int k, const gdl::scene::Mat34& cam, float depth, float half_width, bool gameplay, bool smooth_ok,
+                               float landing_depth = 0) {
         k = std::clamp(k, 0, 3);
         if (gameplay && !snap_ && last_shared_ >= 0 && last_shared_ != k && !pl_[k].posed) {
             Player& next = pl_[k];
@@ -134,19 +152,23 @@ public:
             next.busy = true;
         }
         if (gameplay) shared_ = k;
-        return pose(k, cam, depth, half_width, gameplay, smooth_ok);
+        return pose(k, cam, depth, half_width, gameplay, smooth_ok, landing_depth);
     }
 
     // The rig pose of player k for this displayed frame. game_cam: that player's game camera (camera -> world);
     // depth: distance from the camera to what it looks at (<= 0: unknown, no lag limit); half_width: tangent
     // of half the visible width; gameplay: level play with the gameplay camera (the rig fades out otherwise);
     // smooth_ok: the picture is interpolated (smoothing a camera that steps with the captures would judder).
-    const RigPose& pose(int k, const gdl::scene::Mat34& game_cam, float depth, float half_width, bool gameplay, bool smooth_ok = true) {
+    const RigPose& pose(int k, const gdl::scene::Mat34& game_cam, float depth, float half_width, bool gameplay, bool smooth_ok = true,
+                        float landing_depth = 0) {
         using namespace gdl::scene;
         Player& p = pl_[std::clamp(k, 0, 3)];
         if (p.posed) return p.cur;
         p.posed = true; p.gameplay = gameplay;
-        p.w = gameplay ? std::min(1.0f, p.w + dt_ / tuning.ease_in_s) : std::max(0.0f, p.w - dt_ / tuning.ease_out_s);
+        const bool arriving = landing_depth > 0 && std::isfinite(landing_depth) && depth > 0 && std::isfinite(depth);
+        if (arriving || (gameplay && p.opening)) p.w = 1;
+        else p.w = gameplay ? std::min(1.0f, p.w + dt_ / tuning.ease_in_s) : std::max(0.0f, p.w - dt_ / tuning.ease_out_s);
+        p.opening = false;
         const float w = p.w * p.w * (3.0f - 2.0f * p.w);
         float norm = 0; for (int i = 0; i < 9; ++i) norm += game_cam[i] * game_cam[i];
         const bool valid = std::fabs(norm - 3.0f) < 0.05f;
@@ -233,7 +255,20 @@ public:
             need_ = std::max(need_, 1.0f + 4.0f * tuning.lag_limit[level]);
         } else p.have = false;
         // ---- stick: physical dolly along the view axis (constant FOV), slide along the camera's right axis
-        const float dolly_scale = std::exp2(w * p.zs);
+        float dolly_scale = std::exp2(w * p.zs);
+        if (arriving) {
+            // CameraTitleHold drives camera 2 to camera 0's eye and target.
+            // Join the wide shot (unit slope) to the chosen distance (zero
+            // slope) with a cubic Hermite curve. Even at 0.4x the final
+            // distance stays inside the approach, so there is no second pullback.
+            const float end = landing_depth / dolly_scale;
+            const float span = std::max(landing_depth, 2.f * (end - landing_depth));
+            const float t = std::clamp((depth - landing_depth) / span, 0.f, 1.f);
+            const float distance = end + (landing_depth + span - end)*t*t*(3 - 2*t) + span*t*t*(t - 1);
+            if (depth >= landing_depth + span) dolly_scale = 1;
+            // Hold the endpoint if the title camera overshoots its target.
+            else dolly_scale = depth / distance;
+        }
         r.dolly_zoom = dolly_scale;
         if (std::fabs(dolly_scale - 1.0f) > 1e-6f) {
             const float ref_depth = (depth > 0.0f && std::isfinite(depth)) ? depth : 100.0f;
@@ -246,6 +281,33 @@ public:
         const float fov_mult = 1.0f + w * (fov_scale_ - 1.0f);
         r.zoom = 1.0f / std::max(0.5f, fov_mult);
         r.shift = w * p.ps * tuning.pan_max;
+        // The camera index change resets renderer history even when the two
+        // shots are neighbours. Keep the actual displayed eye (including the
+        // saved dolly) and orientation across this one expected cut.
+        if (arriving && valid) {
+            p.eye = mat_concat(game_cam, r.cn);
+            p.landing = tuning.landing_s;
+        } else if (p.landing > 0) {
+            const float left = p.landing;
+            p.landing = 0;
+            if (gameplay && valid && depth > 0 && std::isfinite(depth) &&
+                (!snap_ || left == tuning.landing_s) && left > dt_) {
+                const Mat34 from = mat_concat(mat_rigid_inverse(game_cam), p.eye);
+                float step = 0;
+                for (int i = 9; i < 12; ++i) step += (from[i]-r.cn[i])*(from[i]-r.cn[i]);
+                const float limit = tuning.cut_step * depth / dolly_scale;
+                if (step <= limit*limit && mat_rotation_angle_deg(from, r.cn) <= tuning.cut_turn_deg*2) {
+                    p.landing = left - dt_;
+                    // Consume a fraction of the remaining smoothstep each
+                    // frame so early follow corrections also ease into view.
+                    auto remaining = [](float t) { return t*t*(3.f-2.f*t); };
+                    const float mix = 1.f - remaining(p.landing/tuning.landing_s)/remaining(left/tuning.landing_s);
+                    r.cn = mat_interpolate(from, r.cn, mix);
+                    p.eye = mat_concat(game_cam, r.cn);
+                    need_ = std::max(need_, 1.5f / dolly_scale * std::max(1.f, fov_mult));
+                }
+            }
+        }
         {   // what the cull must keep: the widest this view can get before the next captures arrive
             const float pan = std::max(std::fabs(p.ps), std::fabs(p.pt)) * tuning.pan_max * w;
             const float dolly_min = std::min(1.0f, std::exp2(w * std::min(p.zs, p.zt) - 0.06f * (p.zt < p.zs ? 1.0f : 0.0f)));
@@ -337,17 +399,19 @@ private:
         float pt = 0, ps = 0, pv = 0;      // pan -1..1: wanted, shown, speed
         float fx = 0, fy = 0;              // the eased stick
         float w = 0;                       // gameplay ease 0..1 (linear)
-        bool gameplay = false, posed = false, busy = false, have = false;
+        bool gameplay = false, posed = false, busy = false, have = false, opening = false;
         float lag[3] = {}, vel[3] = {}, rot[9] = {};
         float dolly = 0, dolly_v = 0, depth = 0;
         gdl::scene::Mat34 last{};
+        gdl::scene::Mat34 eye{};
+        float landing = 0;
         RigPose cur, prev;
     };
     Player pl_[4];
     int shared_ = -1, last_shared_ = -1;
     int smoothing_ = 1;
     float fov_scale_ = 1.0f;
-    bool stick_enabled_ = true, have_time_ = false, snap_ = true, moved_ = false;
+    bool stick_enabled_ = true, have_time_ = false, snap_ = true, moved_ = false, in_level_ = false;
     double last_now_ = 0;
     float dt_ = 0, need_ = 1.0f;
 };
@@ -358,6 +422,11 @@ inline float camera_focus_depth(const gdl::scene::SceneFrame& f) {
     float d = 0; for (int i = 0; i < 3; ++i) d += (f.camera.target[i] - c[9 + i]) * c[6 + i];
     const float nz = f.view.near_z > 0.0f ? f.view.near_z : 1.0f;
     return d > 4.0f * nz && std::isfinite(d) ? d : 0.0f;
+}
+// CameraTitleHold runs on camera 2 before switching to the follow camera.
+inline bool camera_flying_in(const gdl::scene::SceneFrame& f) {
+    const auto state = f.state.game_state & 0xFFFFu;
+    return (state == 0x400Bu || state == 0x400Fu) && f.camera.index == 2 && f.camera.mode == 2;
 }
 // Level play seen through the game's gameplay camera (runtime/splitscreen.h: state 0x400F, camera 0 in mode 3).
 inline bool camera_in_gameplay(const gdl::scene::SceneFrame& f) {

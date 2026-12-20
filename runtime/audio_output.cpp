@@ -36,7 +36,12 @@ float initial_gain_db() {
     return kDefaultHostOutputGainDb;
 }
 std::atomic<float> host_gain_db{initial_gain_db()};
-struct HostLevelState { float envelope=1.0f; HostOutputLevelStats stats; } host_level;
+struct HostLevelState {
+    double envelope=1.0;
+    size_t hold_left=0;
+    std::vector<float> cap;
+    HostOutputLevelStats stats;
+} host_level;
 std::mutex host_level_mutex;
 // GDL_HOST_AUDIO_TAP=FILE: diagnostic copy of exactly what is handed to the
 // host stream (after gain/limiter, before SDL volume and resampling). Records:
@@ -82,17 +87,56 @@ std::vector<float> host_pcm_to_stereo(const int16_t *samples,size_t frames,doubl
     host_mix_input(out,frames,rate);
     auto &st=host_level.stats;
     if(db<=0.0f){for(float v:out)st.peak_out=std::max(st.peak_out,std::abs(v));tap(out,frames,rate);return out;}
+    if(!frames){tap(out,frames,rate);return out;}
     const float gain=std::pow(10.0f,db/20.0f),ceiling=0.8912509f; // -1 dBFS
-    const float release=float(1.0-std::exp(-1.0/(std::max(rate,8000.0)*0.2)));
-    float env=host_level.envelope;
+    const double r_hz=std::max(rate,8000.0);
+    const size_t look=size_t(std::clamp(std::lround(r_hz*0.0015),8L,128L));   // 1.5 ms intra-block look-ahead attack
+    const size_t hold=size_t(std::clamp(std::lround(r_hz*0.0020),8L,192L));   // 2.0 ms peak hold across half-cycles
+    const double release=1.0-std::exp(-1.0/(r_hz*0.2));
+    auto &cap=host_level.cap;
+    cap.resize(frames);
+    bool any_over=false;
     for(size_t i=0;i<frames;i++) {
-        const float l=out[2*i]*gain,r=out[2*i+1]*gain,peak=std::max(std::abs(l),std::abs(r));
-        env+=(1.0f-env)*release;                       // recover toward unity
-        if(peak*env>ceiling){env=ceiling/peak;++st.limited_frames;} // instant attack: never above the ceiling
-        out[2*i]=l*env;out[2*i+1]=r*env;
-        st.peak_out=std::max(st.peak_out,peak*env);
+        float l=out[2*i]*gain,r=out[2*i+1]*gain;
+        if(!std::isfinite(l))l=0.0f;
+        if(!std::isfinite(r))r=0.0f;
+        out[2*i]=l;out[2*i+1]=r;
+        const float peak=std::max(std::abs(l),std::abs(r));
+        if(peak>ceiling){cap[i]=ceiling/peak;any_over=true;}
+        else cap[i]=1.0f;
+    }
+    double env=host_level.envelope;
+    size_t hold_left=host_level.hold_left;
+    if(!any_over&&env>=1.0) {
+        hold_left=0;
+        for(size_t i=0;i<frames;i++)st.peak_out=std::max({st.peak_out,std::abs(out[2*i]),std::abs(out[2*i+1])});
+        host_level.hold_left=0;
+        tap(out,frames,rate);
+        return out;
+    }
+    if(any_over) {
+        // Backward linear-slope envelope: smoothly glides gain down over 1.5 ms ahead of each peak (zero flat-top
+        // clipping, zero latency, and guaranteed env <= ceiling/peak at every frame).
+        const float max_drop=1.0f/float(look);
+        for(size_t i=frames-1;i-->0;)cap[i]=std::min(cap[i],cap[i+1]+max_drop);
+    }
+    for(size_t i=0;i<frames;i++) {
+        const float l=out[2*i],r=out[2*i+1],peak=std::max(std::abs(l),std::abs(r));
+        if(cap[i]<1.0f)hold_left=hold;
+        if(hold_left>0)--hold_left;
+        else env+=(1.0-env)*release;
+        if(double(cap[i])<env)env=double(cap[i]);
+        if(cap[i]>=1.0f&&hold_left==0&&env>0.9999)env=1.0;
+        if(env<1.0)++st.limited_frames;
+        const float g=float(env);
+        float ol=l*g,or_=r*g;
+        if(ol>ceiling)ol=ceiling; else if(ol<-ceiling)ol=-ceiling;
+        if(or_>ceiling)or_=ceiling; else if(or_<-ceiling)or_=-ceiling;
+        out[2*i]=ol;out[2*i+1]=or_;
+        st.peak_out=std::max({st.peak_out,std::abs(ol),std::abs(or_)});
     }
     host_level.envelope=env;
+    host_level.hold_left=hold_left;
     tap(out,frames,rate);
     return out;
 }

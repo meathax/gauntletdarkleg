@@ -3,6 +3,7 @@
 // Build: the gdl_player_camera_tests target of runtime/scene_render/CMakeLists.txt. Exit code 0 = pass.
 // --trace: prints the response curves (time, value) used to tune the feel.
 #include "player_camera.h"
+#include "first_person_camera.h"
 #include "scene_interp.h"
 #include "foot_trail.h"
 
@@ -39,6 +40,283 @@ struct Sim {
 int main(int argc, char** argv) {
     const bool trace = argc > 1 && !std::strcmp(argv[1], "--trace");
     const Mat34 still = cam_at(0, 0, 0);
+    {
+        using namespace gdl::fp;
+        CHECK(eligible(1,1,false)==1 && eligible(4,4,true)==4,"single human can change view");
+        CHECK(!eligible(1,3,false) && !eligible(1,1,true,0),"shared join or unseated guest must cancel");
+        CHECK(eligible(10,15,true)==10 && eligible(15,15,true,6)==6,"local human panes only");
+        CHECK(!eligible(3,3,false) && eligible(4,4,false)==4,"shared camera ownership");
+        for(unsigned mask=0;mask<16;++mask)for(int k=0;k<4;++k){
+            const unsigned rec=0x8021E3F0u+0x964u*k;
+            CHECK(steering_player(rec,mask)==((mask>>k&1)?k:-1),"steering crossed seats");
+            CHECK(steering_player(rec+4,mask)==-1,"steered a non-player record");
+        }
+        Look rest;
+        rest.update(.08f,-.08f,.12f,1.f,.05f);
+        CHECK(rest.heading==0 && rest.pitch==.09f,"radial drift");
+        float angle=0;
+        for(int hz : {30,60,120,144}) {
+            Look a;
+            for(int i=0;i<hz;++i)a.update(.55f,0,.12f,1,1.f/hz);
+            if(hz==30)angle=a.heading;
+            CHECK(angle>0 && std::fabs(a.heading-angle)<1e-4f,"turn depends on presentation rate");
+            for(int i=0;i<hz;++i)a.update(0,1,.12f,1,1.f/hz);
+            CHECK(a.heading-angle<.025f && a.pitch<=1.36f,"release or pitch stop");
+        }
+        float direction=3.14159265f,face=0.f;
+        steer(0,1.f,direction,face);
+        CHECK(std::fabs(direction-face)<.0001f,"forward should follow look");
+        direction=-1.57079633f;
+        steer(0,1.f,direction,face);
+        CHECK(std::fabs(std::cos(direction-face))<1e-4f,"strafe must not turn the weapon");
+        steer(-.9f,.5f,direction,face,false);
+        CHECK(direction==face,"stationary attacks step in the wrong direction");
+        auto camera=FirstPersonCamera::camera(1,.3f,3,4,5);
+        auto identity=mat_concat(mat_rigid_inverse(camera),camera);
+        for(int i=0;i<12;++i) CHECK(std::fabs(identity[i]-still[i])<1e-5f,"eye transform not rigid");
+        std::vector<uint8_t> bytes(kGuestRamSize);
+        const GuestRam ram(bytes.data());
+        SceneFrame source;
+        source.view.xscale=source.view.yscale=400;
+        source.view.cam_matrix=source.view.view_matrix=still;
+        source.heroes_valid=true;
+        auto& hero=source.heroes[0];
+        hero.present=hero.state=1;
+        hero.health=100;
+        hero.node=0x80280000;
+        hero.feet[1]=17;
+        // A held object on the actual hand and elbow, plus a torso that
+        // should remain available to skinning but outside the draw order.
+        auto word=[&](uint32_t addr,uint32_t value){
+            std::memcpy(bytes.data()+(addr&0x7fffff),&value,4);
+        };
+        const uint32_t elbow=hero.node+0x100,wrist=elbow+0x100,weapon=wrist+0x100,tip=weapon+0x100;
+        const uint32_t shoulder=tip+0x100,left=shoulder+0x100,forearm=left+0x100,upper=forearm+0x100;
+        word(0x8021e3f0+0x638,weapon);
+        word(shoulder+0x18,hero.node);
+        word(elbow+0x18,shoulder);
+        word(wrist+0x18,elbow);
+        word(tip+0x18,wrist);
+        word(left+0x18,forearm);
+        word(forearm+0x18,upper);
+        word(upper+0x18,hero.node);
+        for(uint32_t node:{hero.node,elbow,wrist,weapon,shoulder,left,forearm,upper}){
+            auto& obj=source.objects.emplace_back();
+            obj.node=node;
+            obj.world=obj.mv_raw=obj.model_view=cam_at(node>=left?-.6f:.6f,20.0f,node>=left?.4f:.1f);
+            auto& part=source.hero_rig.emplace_back();
+            part.node=node;part.world=obj.world;
+        }
+        for(int i=0;i<16;++i){
+            hero.character=i;hero.kind=i&7;
+            constexpr unsigned left_wrist[]={9,17,19,10,8,8,15,13,8,16,17,17,8,12,13,13};
+            source.hero_rig[5].obj_id=left_wrist[i];
+            word(weapon+0x18,hero.kind==7?tip:wrist);
+            FirstPersonCamera rig;
+            auto f=source;
+            CHECK(rig.apply(ram,f,0,0,0,0,683),"missing eye for character %d",i);
+            CHECK(f.first_person_slot==0 && f.view.cam_matrix[10]>20 && f.view.cam_matrix[10]<23,"eye height %d",i);
+            CHECK(std::fabs(f.view.xscale-261.91f)<.1f,"105 degree first-person lens");
+            const bool near_bomb=hero.kind==7;
+            CHECK(f.draw_order.size()==(near_bomb?6u:7u) && !f.objects[0].first_person_arm,"original arm chain %d",i);
+            if(near_bomb)CHECK(std::find(f.draw_order.begin(),f.draw_order.end(),3)==f.draw_order.end(),
+                               "close arcade bomb covers the lens");
+            for(unsigned k=1;k<f.objects.size();++k){
+                CHECK(f.objects[k].first_person_arm,"missing limb or weapon %d",i);
+                CHECK(f.objects[k].world==source.objects[k].world,"first person moved a joint");
+                CHECK(f.objects[k].model_view==mat_concat(f.first_person_view,source.objects[k].world),
+                      "arm and equipment must use the same lens");
+            }
+            for(float angle:{70.f,115.f}){
+                fov.store(angle);
+                auto other=source;
+                FirstPersonCamera test;
+                CHECK(test.apply(ram,other,0,0,0,0,683),"FOV pose");
+                for(int j=0;j<12;++j){
+                    const float a=j%3==2?1.f:f.view.xscale,b=j%3==2?1.f:other.view.xscale;
+                    CHECK(std::abs(a*f.first_person_view[j]-b*other.first_person_view[j])<.001f,"fitted arm FOV drift");
+                    for(unsigned k=1;k<f.objects.size();++k)
+                        CHECK(std::abs(a*f.objects[k].model_view[j]-b*other.objects[k].model_view[j])<.001f,"arcade arm FOV drift");
+                }
+            }
+            fov.store(115);
+            f=source;
+            CHECK(rig.apply(ram,f,0,.016,0,0,683)&&f.view.xscale<220,"first-person FOV setting");
+            fov.store(105);
+        }
+        // Exercise non-contiguous seats, full-width lower panes and all
+        // quadrants. Each player sees their own arms and everyone else's body.
+        hero.kind=hero.character=0;
+        source.hero_rig[5].obj_id=9;
+        word(weapon+0x18,wrist);
+        for(int k=0;k<4;++k){
+            source.split_cam[k]=orbit(.4f*k);
+            if(!k)continue;
+            const unsigned offset=0x1000*k;
+            auto& h=source.heroes[k];
+            h=hero;h.node+=offset;h.feet[0]=k*10.f;
+            word(0x8021e3f0+0x964*k+0x638,weapon+offset);
+            for(unsigned i=0;i<8;++i){
+                auto obj=source.objects[i];
+                const auto parent=ram.u32(obj.node+0x18);
+                obj.node+=offset;
+                if(parent)word(obj.node+0x18,parent+offset);
+                source.objects.push_back(obj);
+                auto part=source.hero_rig[i];
+                part.node+=offset;part.slot=k;
+                source.hero_rig.push_back(part);
+            }
+        }
+        for(unsigned mask:{10u,7u,15u})for(int mode:{split::kLayoutSide,split::kLayoutStacked}){
+            split::g_layout_mode.store(mode);
+            source.split_mask=mask;
+            source.split_owner=__builtin_ctz(mask);
+            split::Pane panes[4];
+            const int n=split::layout(source,1920,1080,683,panes);
+            CHECK(n==__builtin_popcount(mask),"missing split pane");
+            FirstPersonCamera cameras[4];
+            for(int i=0;i<n;++i){
+                const auto& pane=panes[i];
+                const int k=pane.player;
+                auto& eye=cameras[k];
+                CHECK(eye.update(source,k,0,0,0,source.split_cam[k]),"missing split eye");
+                const auto before=eye;
+                eye.update(source,k,.05,i%2?1:-1,0,source.split_cam[k]);
+                auto f=source;
+                eye.project_pane(ram,f,pane,1920,1080,683,false);
+                CHECK(f.first_person_slot==k && std::fabs(f.view.cam_matrix[9]-10*k)<.001f,"wrong hero position");
+                CHECK(std::fabs(f.view.xscale-261.914f*pane.zoom)<.01f,"wrong split lens");
+                CHECK(std::fabs((f.view.xcenter-256.f)/683+.5f-(pane.x+.5f*pane.w)/1920)<1e-5f &&
+                      std::fabs(1-f.view.ycenter/384-(pane.y+.5f*pane.h)/1080)<1e-5f,"off-centre projection");
+                CHECK(views[k].cx.load()==(pane.x+.5f*pane.w)/1920 && views[k].cy.load()==(pane.y+.5f*pane.h)/1080,
+                      "reticle in wrong pane");
+                for(int j=0;j<4;++j){
+                    CHECK(f.objects[8*j+1].first_person_arm==(j==k),"arm mask leaked between players");
+                    CHECK((std::find(f.draw_order.begin(),f.draw_order.end(),8*j)!=f.draw_order.end())==(j!=k),
+                          "local torso or missing teammate");
+                }
+                auto prev=source;
+                before.project_pane(ram,prev,pane,1920,1080,683,true);
+                CHECK(std::fabs(prev.view.cam_matrix[6]-source.split_cam[k][6]*std::cos(.09f))<1e-5f &&
+                      mat_rotation_angle_deg(prev.view.cam_matrix,f.view.cam_matrix)>1,"wrong pane history");
+                views[k].yaw.store(eye.yaw());views[k].pitch.store(eye.pitch());
+                active.store(mask);
+                const auto capture=mat_rigid_inverse(FirstPersonCamera::capture_view(source,k,source.split_cam[k]));
+                CHECK(mat_rotation_angle_deg(capture,f.view.cam_matrix)<.1f,"cull heading disagrees with eye");
+                CHECK(source.first_person_slot==-1 && !source.objects[8*k+1].first_person_arm,"mutated shared frame");
+            }
+        }
+        // An online guest gets a full-screen pane even when someone else
+        // owns the drawn camera. A second local seat splits this PC only.
+        split::Pane online[4];
+        split::g_view_mask.store(8);
+        CHECK(split::layout(source,1920,1080,683,online)==1 && online[0].player==3 &&
+              online[0].zoom==1 && online[0].w==1920,"online guest full view");
+        split::g_view_mask.store(10);
+        CHECK(split::layout(source,1920,1080,683,online)==2 && online[0].player==1 &&
+              online[1].player==3,"remote seats leaked into local panes");
+        split::g_view_mask.store(1);
+        CHECK(!split::active(source),"online owner should use the shared render path");
+        split::g_view_mask.store(0);
+        active.store(0);
+        split::g_layout_mode.store(split::kLayoutAuto);
+    }
+    {
+        Sim s;
+        s.rig.set_zoom(0, .4f);
+        s.rig.set_fov_scale(1.3f);
+        CHECK(s.step(still,false,true).identity, "saved view displaced an opening scripted camera");
+    }
+    {
+        SceneFrame f;
+        f.state.game_state = 0x400B;
+        f.camera.index = 2;
+        f.camera.mode = 2;
+        CHECK(camera_flying_in(f), "first frame missed the approach");
+        f.state.game_state = 0x400F;
+        CHECK(camera_flying_in(f), "level title lost the approach");
+        f.camera.index = 0;
+        CHECK(!camera_flying_in(f), "follow camera still flying in");
+        Sim s;
+        s.rig.set_zoom(0, .5f);
+        s.rig.set_zoom(1, 1.5f);
+        for (int i=0;i<2;++i) {
+            s.rig.begin_frame(1+i*kDt, s.sx, s.sy, true);
+            for (int k=0;k<2;++k) {
+                const float depth = k ? 30.f : 24.f;
+                const auto r = s.rig.pose(k, still, depth, kHalf, i==1, true, i ? 0.f : depth);
+                CHECK(std::fabs(depth-r.cn[11]-(k ? 20.f : 48.f))<1e-4f, "split handoff changed pane %d", k);
+            }
+        }
+    }
+    // Camera 2 crosses the courtyard to camera 0. The last frame of the
+    // descent, the first follow frame and the resting view should agree.
+    for (int hz : {30, 60, 144}) for (float zoom : {0.4f, 0.75f, 1.f, 1.6f}) {
+        Sim s;
+        s.rig.set_zoom(0, zoom);
+        s.rig.set_zoom(2, 0.6f);
+        s.rig.set_fov_scale(1.3f);
+        s.rig.begin_frame(0, s.sx, s.sy, true, false);
+        CHECK(s.rig.pose(0, still, 24, kHalf, false).identity, "zoom leaked into map");
+        float last = 1e5f;
+        s.sy[0] = -1; // held over the load, ignored throughout the title shot
+        for (int i = 0; i <= hz; ++i) {
+            const float depth = 24.f + 97.f * (1.f - float(i)/hz);
+            s.rig.begin_frame(1 + double(i)/hz, s.sx, s.sy, i==0);
+            const auto r = s.rig.pose_shared(0, cam_at(0,0,-depth), depth, kHalf, false, true, 24);
+            const float distance = depth - r.cn[11];
+            CHECK(distance <= last + 1e-4f && distance >= 24.f/zoom - 1e-4f, "fly-in reversed at %d Hz, %.2fx",hz,zoom);
+            CHECK(std::fabs(r.zoom - 1.f/1.3f) < 1e-5f, "fly-in FOV changed");
+            if (!i) CHECK(r.cn[11]==0, "wide establishing shot displaced");
+            last = distance;
+        }
+        s.rig.begin_frame(2.0 + .5/hz, s.sx, s.sy, false);
+        const auto dip = s.rig.pose_shared(0, cam_at(0,0,-23.5f), 23.5f, kHalf, false, true, 24);
+        CHECK(std::fabs(23.5f-dip.cn[11]-last)<1e-4f, "title overshoot displaced the landing");
+        s.sy[0] = 0;
+        for (int i=0; i<hz; ++i) {
+            s.rig.begin_frame(2 + double(i+1)/hz, s.sx, s.sy, !i);
+            const auto r = s.rig.pose_shared(0, cam_at(0,0,-24), 24, kHalf, true, true);
+            CHECK(std::fabs(24-r.cn[11]-last)<1e-4f && std::fabs(r.zoom-1.f/1.3f)<1e-5f, "second camera move after landing");
+        }
+        s.rig.force(0, zoom, .6f);
+        s.rig.begin_frame(3, s.sx, s.sy, true, false);
+        CHECK(s.rig.pose(0, still, 24, kHalf, false).identity, "old pan or zoom leaked into next menu");
+        s.rig.begin_frame(3.01, s.sx, s.sy, true);
+        auto a = s.rig.pose(0, still, 24, kHalf, true);
+        auto b = s.rig.pose(2, still, 24, kHalf, true);
+        CHECK(a.shift==0 && std::fabs(a.dolly_zoom-zoom)<1e-5f && std::fabs(b.dolly_zoom-.6f)<1e-5f,
+              "direct split spawn lost framing");
+    }
+    // The title and follow eyes can differ even at identical focus depth.
+    // Include a second correction just after the camera-index cut.
+    for (int hz : {30, 60, 144}) for (float zoom : {.4f, 1.f, 1.6f}) {
+        Sim s;
+        s.rig.set_zoom(0, zoom);
+        s.rig.set_smoothing(0);
+        s.rig.begin_frame(0, s.sx, s.sy, true);
+        auto eye = mat_concat(orbit(0), s.rig.pose_shared(0, orbit(0), kDepth, kHalf, false, true, kDepth).cn);
+        for (int i = 1; i <= hz; ++i) {
+            s.rig.begin_frame(double(i)/hz, s.sx, s.sy, i==1);
+            auto target = orbit(i <= hz/10 ? .09f : .08f);
+            target[10] = 8;
+            auto r = s.rig.pose_shared(0, target, kDepth, kHalf, true, true);
+            auto next = mat_concat(target, r.cn);
+            CHECK(std::fabs(next[10]-eye[10]) < 24.f/hz, "landing height jump at %d Hz", hz);
+            CHECK(std::fabs(next[6]-eye[6]) < .30f/hz, "landing turn jump at %d Hz", hz);
+            CHECK(std::fabs(next[9]-eye[9]) < 90.f/(hz*zoom), "landing eye jump at %d Hz", hz);
+            if (i >= .56f*hz) CHECK(next[10]==8 && std::fabs(next[6]-target[6])<1e-6f, "landing failed to settle");
+            eye = next;
+        }
+    }
+    for (bool gap : {false,true}) {
+        Sim s;
+        s.rig.begin_frame(0, s.sx, s.sy, true);
+        s.rig.pose(0, still, kDepth, kHalf, false, true, kDepth);
+        s.rig.begin_frame(gap ? 1 : kDt, s.sx, s.sy, true);
+        CHECK(s.rig.pose(0, cam_at(gap ? 3 : 500,0,0), kDepth, kHalf, true).identity,
+              "landing blended across a gap or teleport");
+    }
     {   // Shared P4 is moving with a chosen zoom when a human takes over P1.
         Sim s;
         s.rig.force(3, 1.45f, 0);

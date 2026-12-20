@@ -70,6 +70,7 @@ cbuffer FogFrame : register(b1) {
     float4 lf_wn;        // x = active water box count (0..8)
     float4 lf_body;      // mist pass: the mist body: its scale height (x the ground layer's height H), share of the mist left in the lanes between its banks, extra mist sheltered against walls, how far stirred mist is kicked up
     float4 lf_range;     // world units per pixel at z=1, previous near depth and slices per log2 depth, K3/K4 deck backdrop
+    uint4 lf_sid[4];     // FogSmokeStyle id per source (0..15), packed 4 per uint4 (rt_volume.h)
 };
 cbuffer FogPass : register(b2) { uint4 pc; }      // CSFogMap: operation, radius, source (UAV), destination (UAV)
 
@@ -1212,6 +1213,15 @@ float4 VSFogApply(uint vid : SV_VertexID) : SV_Position { return float4(vid == 1
 // each axis: the smoke's optical depth is the gaussian profile at the closest approach times its width, torn into wisps by a
 // noise that rises with the smoke. Smoke behind the surface is not seen (the ray ends at the surface).
 // returns opacity (a) and colour (rgb) of the smoke on this pixel; amb = the light it scatters (the picture round it)
+// Turbo / Combo / Breath / Power-Up FogSmokeStyle ids (must match gdl::rt::FogSmokeStyle in rt_volume.h)
+static const uint kSmokeTurboFlame  = 32u;
+static const uint kSmokeTurboFrost  = 33u;
+static const uint kSmokeTurboArcane = 34u;
+static const uint kSmokeTurboVenom  = 35u;
+static const uint kSmokeTurboComic  = 36u;
+static const uint kSmokeTurboRing   = 37u;
+static const uint kSmokeTurboAura   = 38u;
+
 float4 fog_smoke(float3 cw, float3 sw, float3 amb) {
     // (the host counts the sources that smoke, lf_cloud3.w, and gives each a sphere that holds all of its smoke, lf_smoke: a
     // pixel whose view line passes outside it cannot reach x2 <= 6 below, so the source is skipped for it at once)
@@ -1252,36 +1262,134 @@ float4 fog_smoke(float3 cw, float3 sw, float3 amb) {
         const float3 dd = pr - pa;
         const float4 sk = lf_stk[s];
         const float4 st = lf_sty[s];
-        const bool dark_death = st.w == 0.0 && sk.w < 0.12;
+        const uint sid = lf_sid[s >> 2][s & 3];
+        const bool is_turbo_flame  = sid == kSmokeTurboFlame;
+        const bool is_turbo_frost  = sid == kSmokeTurboFrost;
+        const bool is_turbo_arcane = sid == kSmokeTurboArcane;
+        const bool is_turbo_venom  = sid == kSmokeTurboVenom;
+        const bool is_turbo_comic  = sid == kSmokeTurboComic;
+        const bool is_turbo_ring   = sid == kSmokeTurboRing;
+        const bool is_turbo_aura   = sid == kSmokeTurboAura;
+        const bool turbo_style     = sid >= kSmokeTurboFlame && sid <= kSmokeTurboAura;
+        const bool dark_death = !turbo_style && st.w == 0.0 && sk.w < 0.12;
+        const bool magic_cloud = !turbo_style && puff && st.w >= 0.080;
+        const bool magic_shield = !turbo_style && !puff && sk.y < 0.0 && st.w >= 0.104;
         // fog events pass: a negative squash marks a hollow ring (a warp pad's swirl, a hero's landing ring): as wide over its height
         // as at its foot, clear in the middle (what it rings stays readable) and turning slowly about its axis
         const bool ring = sk.y < 0.0;
-        const float w = puff ? a.w : a.w * (ring ? 0.75 + 0.25 * t : 0.22 + 0.55 * t);
+        const float w = puff ? a.w
+                             : a.w * (ring ? (is_turbo_aura ? (0.80 + 0.18 * t) : magic_shield ? (0.85 + 0.18 * t) : (0.75 + 0.25 * t))
+                                           : (0.22 + 0.55 * t));
         const float x2 = (dot(dd.xz, dd.xz) + dd.y * dd.y * sk.y * sk.y) / max(w * w, 1e-3);   // (fog sources pass: low clouds squashed)
         if (x2 > 6.0) continue;
         // occlude smoke & puffs that sit behind a closer wall, pillar or object so they never bleed onto the front of geometry
         const float behind = dot(pa - cw, rdn) - rl;
         const float depth_occ = 1.0 - smoothstep(0.35, max(1.6, w * 0.65), behind);
         if (depth_occ <= 1e-3) continue;
-        const float prof = dark_death
-            ? (puff ? smoothstep(5.8, 1.8, x2) : smoothstep(0.0, 0.32, t) * pow(1.0 - t, 1.55) * smoothstep(5.8, 1.6, x2) * (ring ? 0.12 + 1.45 * x2 : 1.0))
-            : ((puff ? 1.0 : smoothstep(0.0, 0.14, t) * (1.0 - t) * (1.0 - t)) * (ring ? 0.15 + 2.2 * x2 : 1.0));
+        // All turbo/magic profiles multiply by smoothstep(5.6, 1.4, x2) so clouds/rings/collars vanish seamlessly before x2 > 6.0
+        const float outer_fade = smoothstep(5.6, 1.4, x2);
+        float prof;
+        if (turbo_style) {
+            if (is_turbo_aura) {
+                const float h_env = puff ? 1.0 : smoothstep(0.0, 0.14, t) * pow(1.0 - t, 1.20);
+                prof = h_env * outer_fade * (0.03 + 2.25 * x2) * exp(-abs(x2 - 1.26) * 0.68);
+            } else if (is_turbo_ring) {
+                const float h_env = puff ? 1.0 : smoothstep(0.0, 0.12, t) * (1.0 - t);
+                prof = h_env * outer_fade * (0.05 + 2.05 * x2) * exp(-abs(x2 - 1.42) * 0.52);
+            } else {
+                const float h_env = puff ? 1.0 : smoothstep(0.0, 0.14, t) * (1.0 - t) * (1.0 - t);
+                prof = h_env * outer_fade;
+            }
+        } else {
+            prof = dark_death
+                ? (puff ? smoothstep(5.8, 1.8, x2) : smoothstep(0.0, 0.32, t) * pow(1.0 - t, 1.55) * smoothstep(5.8, 1.6, x2) * (ring ? 0.12 + 1.45 * x2 : 1.0))
+                : magic_shield
+                    ? (smoothstep(0.0, 0.16, t) * pow(1.0 - t, 1.25) * smoothstep(5.6, 1.8, x2) * (0.04 + 2.1 * x2) * exp(-abs(x2 - 1.30) * 0.58))
+                    : magic_cloud
+                        ? (outer_fade * (ring ? (0.08 + 1.85 * x2) * exp(-abs(x2 - 1.35) * 0.45) : 1.0))
+                        : ((puff ? 1.0 : smoothstep(0.0, 0.14, t) * (1.0 - t) * (1.0 - t)) * (ring ? 0.15 + 2.2 * x2 : 1.0));
+        }
         if (prof <= 0.0) continue;
         float2 dq = dd.xz;
-        if (ring) {   // (8 turns per wrap of lf_off_ev.x: seamless)
+        if (ring) {   // integer multiples of 2*PI per wrap of lf_off_ev.x: seamless
             float sn, cs;
-            sincos((dark_death ? 150.796 : 50.265) * lf_off_ev.x + (dark_death ? 2.4 : 1.3) * t, sn, cs);
+            const float spin_k = is_turbo_aura ? 314.159265 : is_turbo_ring ? 75.398224
+                               : dark_death ? 150.796 : (magic_shield ? 125.664 : (magic_cloud ? 75.398 : 50.265));
+            const float twist_k = is_turbo_aura ? 3.1 : is_turbo_ring ? 1.4
+                                : dark_death ? 2.4 : (magic_shield ? 2.6 : 1.3);
+            sincos(spin_k * lf_off_ev.x + twist_k * t, sn, cs);
             dq = float2(cs * dd.x - sn * dd.z, sn * dd.x + cs * dd.z);
         }
         const float3 qp = float3(pa.x / 7.0, pa.y * (0.6 / 7.0) - lf_cloud3.y, pa.z / 7.0) + float3(dq.x, dd.y * 0.6, dq.y) / 7.0;
-        // soft two-octave billows for rising wisps and puffs (calmly anchored, never whipped through walls)
-        const float4 n0 = nz.SampleLevel(s_wrap, qp + float3(0.31, 0.0, 0.57), 0);
-        const float3 q_warp = float3(n0.g - 0.5, -lf_cloud3.y * 0.5, n0.a - 0.5) * 0.22;
-        const float wn2 = nz.SampleLevel(s_wrap, qp * 2.0 + q_warp, 0).a;
-        const float wn = 0.68 * n0.b + 0.32 * wn2;
-        const float wisp = dark_death
-            ? (puff ? 0.34 + 1.65 * saturate((wn - 0.25) * 2.9) : 0.24 + 1.95 * saturate((wn - 0.28) * 3.1))
-            : (puff ? 0.42 + 1.25 * saturate((wn - 0.28) * 2.4) : 0.18 + 1.55 * saturate((wn - 0.36) * 2.7));
+        // Two-octave 3D noise billows (bespoke coordinate stretch, curl warp & sculpture per turbo style; still strictly 2 taps)
+        float3 qp_s = qp;
+        float warp_k = (magic_cloud || magic_shield) ? 0.32 : 0.22;
+        float freq2 = 2.0;
+        if (turbo_style) {
+            if (is_turbo_flame) {
+                qp_s = qp * float3(1.05, 0.85, 1.05) + float3(0.0, -lf_cloud3.y * 0.90, 0.0);
+                warp_k = 0.38; freq2 = 2.15;
+            } else if (is_turbo_frost) {
+                qp_s = qp * float3(1.35, 1.55, 0.78) + float3(lf_cloud3.y * 0.80, 0.0, -lf_cloud3.y * 0.50);
+                warp_k = 0.24; freq2 = 2.65;
+            } else if (is_turbo_arcane) {
+                qp_s = qp * float3(0.92, 0.62, 0.92) + float3(0.0, -lf_cloud3.y * 1.25, 0.0);
+                warp_k = 0.34; freq2 = 2.35;
+            } else if (is_turbo_venom) {
+                qp_s = qp * float3(1.18, 1.45, 1.18) + float3(0.0, -lf_cloud3.y * 0.35, 0.0);
+                warp_k = 0.30; freq2 = 2.05;
+            } else if (is_turbo_comic) {
+                qp_s = qp * float3(0.88, 0.95, 0.88) + float3(0.0, -lf_cloud3.y * 0.55, 0.0);
+                warp_k = 0.18; freq2 = 1.75;
+            } else if (is_turbo_ring) {
+                qp_s = qp * float3(1.25, 1.65, 1.25);
+                warp_k = 0.34; freq2 = 2.25;
+            } else { // is_turbo_aura
+                qp_s = qp * float3(1.15, 0.80, 1.15) + float3(0.0, -lf_cloud3.y * 1.40, 0.0);
+                warp_k = 0.30; freq2 = 2.30;
+            }
+        }
+        const float4 n0 = nz.SampleLevel(s_wrap, qp_s + float3(0.31, 0.0, 0.57), 0);
+        const float3 q_warp = float3(n0.g - 0.5, -lf_cloud3.y * (is_turbo_flame ? 0.70 : 0.50), n0.a - 0.5) * warp_k;
+        const float4 n1 = nz.SampleLevel(s_wrap, qp_s * freq2 + q_warp, 0);
+        const float wn2 = n1.a;
+        float wn = 0.68 * n0.b + 0.32 * wn2;
+        float wisp;
+        if (turbo_style) {
+            if (is_turbo_flame) {
+                wn = 0.56 * n0.r + 0.24 * n0.b + 0.20 * n1.a;
+                wisp = 0.34 + 1.68 * saturate((wn - 0.22) * 2.85);
+            } else if (is_turbo_frost) {
+                const float facet = 1.0 - abs(n0.b * 2.0 - 1.0);
+                wn = 0.48 * n0.b + 0.32 * n1.a + 0.20 * facet;
+                wisp = 0.28 + 1.60 * saturate((wn - 0.25) * 2.90);
+            } else if (is_turbo_arcane) {
+                const float filament = pow(1.0 - abs(n0.g * 2.0 - 1.0), 2.0);
+                wn = 0.50 * n0.r + 0.30 * filament + 0.20 * n1.a;
+                wisp = 0.30 + 1.64 * saturate((wn - 0.22) * 2.75);
+            } else if (is_turbo_venom) {
+                const float bubbles = smoothstep(0.28, 0.82, n0.b);
+                wn = 0.60 * bubbles + 0.24 * n0.r + 0.16 * n1.b;
+                wisp = 0.38 + 1.64 * saturate((wn - 0.20) * 2.70);
+            } else if (is_turbo_comic) {
+                const float puff_n = 0.64 * n0.b + 0.36 * n1.b;
+                wn = puff_n;
+                wisp = 0.36 + 1.56 * smoothstep(0.26, 0.56, puff_n);
+            } else if (is_turbo_ring) {
+                wn = 0.56 * n0.b + 0.24 * n0.r + 0.20 * n1.a;
+                wisp = 0.36 + 1.62 * saturate((wn - 0.22) * 2.85);
+            } else { // is_turbo_aura
+                const float ribbon = pow(1.0 - abs(n0.g * 2.0 - 1.0), 1.8);
+                wn = 0.52 * n0.b + 0.28 * ribbon + 0.20 * n1.a;
+                wisp = 0.32 + 1.58 * saturate((wn - 0.24) * 2.85);
+            }
+        } else {
+            wisp = dark_death
+                ? (puff ? 0.34 + 1.65 * saturate((wn - 0.25) * 2.9) : 0.24 + 1.95 * saturate((wn - 0.28) * 3.1))
+                : (magic_cloud || magic_shield)
+                    ? (0.36 + 1.55 * saturate((wn - 0.24) * 2.75))
+                    : (puff ? 0.42 + 1.25 * saturate((wn - 0.28) * 2.4) : 0.18 + 1.55 * saturate((wn - 0.36) * 2.7));
+        }
         // optical depth: density x the chord through the profile (sqrt(pi) w), at most a thin veil (fire 0.28, puffs 0.15: they drift over the fight)
         // fog sources pass: seen along its axis (the gameplay camera looks down a rising column) the chord through it is longer
         // than its width: 1 / sin of the angle between the view ray and the axis, at most 2.5 (a plume, not a puff)
@@ -1298,8 +1406,96 @@ float4 fog_smoke(float3 cw, float3 sw, float3 amb) {
             const float rim_ghost = (1.0 - exp(-x2 * 1.15)) * saturate((wn2 - 0.46) * 2.6);
             col_s += float3(0.42, 0.48, 0.82) * (rim_ghost * (0.025 + 0.055 * la));
         }
-        // pyroclastic explosion clouds & shockwave rings: hot internal core glow peeking through the billowing folds, fading as the blast cools
-        if (puff && st.w >= 0.055) {
+        // Turbo / Combo / Breath / Power-Up bespoke volumetric shading (balanced dark-gothic contrast + sculpted billows)
+        if (turbo_style) {
+            const float heat_life = saturate(abs(b.z) * 0.56);
+            const float edge_soft = smoothstep(5.4, 1.2, x2);
+            const float rim_crest = (1.0 - exp(-x2 * 1.08)) * saturate((wn - 0.34) * 2.6) * edge_soft;
+            const float fold = lerp(0.76, 1.14, saturate(0.5 + (n0.r - n1.b) * 1.35));
+            if (is_turbo_flame) {
+                // Churning forged volcanic pyroclastic billows with incandescent molten-vein hot cores
+                col_s *= lerp(0.70, 1.12, n0.r);
+                const float core = exp(-x2 * 0.88) * edge_soft;
+                const float molten_vein = pow(1.0 - abs(n1.a * 2.0 - 1.0), 3.4) * edge_soft;
+                const float cracks = saturate((wn - 0.26) * 2.5);
+                const float3 hot = lerp(st.rgb, float3(1.38, 1.00, 0.34), saturate(0.32 + 0.55 * molten_vein));
+                col_s += hot * (st.w * 3.1 * heat_life * (core * (0.42 + 1.05 * cracks) + molten_vein * 1.05));
+                col_s += st.rgb * (st.w * 1.15 * heat_life * rim_crest);
+            } else if (is_turbo_frost) {
+                // Brisk faceted cathedral-frost ice-crystal wind ribbons with sparkling cold highlights
+                col_s *= fold;
+                const float core = exp(-x2 * 0.92) * edge_soft;
+                const float ribbon = pow(1.0 - abs(n0.g * 2.0 - 1.0), 2.6) * edge_soft;
+                const float glint = pow(saturate(n1.a * 1.16 - 0.14), 5.0) * edge_soft;
+                col_s += lerp(st.rgb, float3(0.92, 1.14, 1.34), 0.42) * (st.w * 2.8 * heat_life * (core * (0.38 + 0.72 * ribbon) + glint * 2.0));
+                col_s += st.rgb * (st.w * 1.08 * heat_life * rim_crest);
+            } else if (is_turbo_arcane) {
+                // Silky upward-curling luminous gilded/twilight filaments with stardust shimmer
+                col_s *= fold;
+                const float core = exp(-x2 * 0.86) * edge_soft;
+                const float silk = pow(1.0 - abs(n1.g * 2.0 - 1.0), 2.8) * edge_soft;
+                const float stardust = pow(saturate(n1.a * n0.b * 1.65), 4.2) * edge_soft;
+                col_s += lerp(st.rgb, float3(1.20, 1.14, 1.24), 0.30) * (st.w * 2.85 * heat_life * (core * (0.42 + 0.88 * wn) + silk * 0.80 + stardust * 2.2));
+                col_s += st.rgb * (st.w * 1.12 * heat_life * rim_crest);
+            } else if (is_turbo_venom) {
+                // Heavy rolling low-clinging alchemical toxic bubbles with glowing lime veins
+                col_s *= lerp(0.74, 1.10, smoothstep(0.28, 0.82, n0.b));
+                const float core = exp(-x2 * 0.90) * edge_soft;
+                const float veins = pow(1.0 - abs(n1.b * 2.0 - 1.0), 3.0) * edge_soft;
+                col_s += lerp(st.rgb, float3(0.64, 1.36, 0.22), 0.48) * (st.w * 2.95 * heat_life * (core * 0.48 + veins * 1.25 + rim_crest * 0.44));
+            } else if (is_turbo_comic) {
+                // Crisp dark-carnival stylized cel-puffed cartoon billows: bright playful tint, NEVER gritty black soot
+                col_s = max(col_s, st.rgb * (st.w * 1.65));
+                const float core = exp(-x2 * 0.86) * edge_soft;
+                const float cel_hi = smoothstep(0.46, 0.68, wn) * edge_soft;
+                col_s *= lerp(0.88, 1.12, cel_hi);
+                col_s += lerp(st.rgb, float3(1.22, 1.20, 1.14), 0.40) * (st.w * 2.35 * heat_life * (core * 0.50 + cel_hi * 0.88 + rim_crest * 0.50));
+            } else if (is_turbo_ring) {
+                // Dramatic ground-skimming toroidal shockwave dust/energy ring
+                col_s *= fold;
+                const float ring_crest = exp(-abs(x2 - 1.42) * 0.95) * edge_soft;
+                const float streak = saturate((n1.a - 0.34) * 2.8) * edge_soft;
+                col_s += lerp(st.rgb, float3(1.24, 1.20, 1.14), 0.26) * (st.w * 2.85 * heat_life * ring_crest * (0.48 + 1.05 * streak));
+                col_s += st.rgb * (st.w * 1.05 * heat_life * rim_crest);
+            } else { // is_turbo_aura
+                // Fast-orbiting hollow collar clinging cleanly around the hero without obscuring their silhouette
+                const float collar_band = exp(-abs(x2 - 1.26) * 1.18) * edge_soft * (0.42 + 1.32 * saturate((wn - 0.28) * 2.5));
+                const float spark = pow(saturate(n1.a * 1.15 - 0.12), 4.0) * collar_band;
+                const float env = puff ? heat_life : (1.0 - 0.42 * t);
+                col_s += lerp(st.rgb, float3(1.20, 1.20, 1.20), 0.22) * (st.w * 2.50 * env * (collar_band + spark * 1.25));
+            }
+        } else if (magic_cloud) {
+            const float heat_life = saturate(abs(b.z) * 0.52);
+            const float edge_soft = smoothstep(5.4, 1.2, x2);
+            const float core = (ring ? saturate(x2 * 0.55) * exp(-abs(x2 - 1.35) * 0.85) : exp(-x2 * 0.95)) * edge_soft;
+            const float rim_crest = (1.0 - exp(-x2 * 1.05)) * saturate((wn - 0.36) * 2.5) * edge_soft;
+            const bool is_elec = st.b > st.r * 1.45 && st.b > st.g * 1.15;
+            const bool is_acid = st.g > st.r * 1.30 && st.g > st.b * 1.30;
+            const bool is_light = st.r > 0.92 && st.g > 0.85 && st.b < 0.72;
+            if (is_elec) {
+                // High-voltage thunderhead: sharp flickering cyan-white lightning filaments coursing through the storm cloud
+                const float arc_ridge = pow(1.0 - abs(wn2 * 2.0 - 1.0), 5.0);
+                const float pulse = 0.55 + 0.45 * sin(lf_off_ev.x * 188.495 + pa.x * 0.7 + pa.z * 0.5);
+                col_s += float3(0.65, 0.90, 1.35) * (st.w * 3.4 * heat_life * (core * 0.48 + arc_ridge * 1.75 * pulse * edge_soft));
+                col_s += st.rgb * (st.w * 1.35 * heat_life * rim_crest);
+            } else if (is_light) {
+                // Celestial solar nebula: radiant white-gold core + shimmering backlit cathedral corona wisps
+                col_s += float3(1.22, 1.04, 0.56) * (st.w * 3.2 * heat_life * (core * (0.55 + 0.85 * wn) + rim_crest * 0.70));
+            } else if (is_acid) {
+                // Virulent alchemical miasma: bioluminescent chartreuse veins bubbling inside toxic emerald smoke
+                const float veins = saturate((wn2 - 0.42) * 3.0) * edge_soft;
+                col_s += float3(0.68, 1.35, 0.24) * (st.w * 3.1 * heat_life * (core * 0.55 + veins * 1.25 + rim_crest * 0.48));
+            } else {
+                // Pyroclastic firestorm: incandescent white-gold magma fissures peeking through rolling volcanic soot
+                const float cracks = saturate((wn - 0.28) * 2.6);
+                col_s += lerp(st.rgb, float3(1.38, 1.02, 0.40), cracks * 0.58) * (st.w * 3.2 * heat_life * core * (0.45 + 1.25 * cracks));
+                col_s += float3(1.18, 0.42, 0.12) * (st.w * 1.2 * heat_life * rim_crest);
+            }
+        } else if (magic_shield) {
+            // Swirling Turbo+Magic elemental shield collar: luminous swirling energy crest along the hollow vortex rim
+            const float rim_band = exp(-abs(x2 - 1.30) * 1.05) * smoothstep(5.4, 1.6, x2) * (0.45 + 1.35 * saturate((wn - 0.30) * 2.4));
+            col_s += lerp(st.rgb, float3(1.20, 1.20, 1.20), 0.22) * (st.w * 2.6 * rim_band * (1.0 - 0.45 * t));
+        } else if (puff && st.w >= 0.055) {
             const float heat_life = saturate(abs(b.z) * 0.52);
             const float core = ring ? saturate(x2 * 0.55) * exp(-abs(x2 - 1.2) * 0.9) : exp(-x2 * 1.15);
             const float cracks = saturate((wn - 0.28) * 2.2);

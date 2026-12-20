@@ -49,6 +49,8 @@ struct GpuImage {
     float aspect=4.0f/3.0f;           // shape the picture is meant to be shown at
     bool fresh=false;                 // not shown before
     bool held=false;                  // source B only: the last picture again while the source has nothing new (no scanout fallback)
+    uint32_t game_state=0;
+    bool player_view=false;
     uint64_t sequence=0;              // source frame number (scanout number for source A)
     // Position of this image on the source's own clock, in emulated scanouts
     // (16.56 ms of game time each): integer part advances once per scanout.

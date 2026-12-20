@@ -17,7 +17,8 @@ bool valid_player_mask(std::uint16_t active_players) {
 
 bool same_pad(const PadState& left,const PadState& right) {
     return left.buttons==right.buttons&&left.x==right.x&&left.y==right.y&&
-        left.digital_buttons==right.digital_buttons&&left.connected==right.connected&&left.flags==right.flags;
+        left.digital_buttons==right.digital_buttons&&left.connected==right.connected&&left.flags==right.flags&&
+        left.eye_heading==right.eye_heading;
 }
 
 bool same_tick(const InputPacket& left,const InputPacket& right) {

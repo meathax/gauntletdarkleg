@@ -111,6 +111,7 @@ void remove_presenter_stages() __attribute__((weak));
 namespace {
 using gdl::gpu::GpuImage;
 namespace picture = gdl::gpu::picture;
+namespace fp = gdl::fp;
 using gdl::scene::GuestRam;
 using gdl::scene::SceneLive;
 using gdl::scene::kNoTexture;
@@ -1066,7 +1067,12 @@ private:
         Item* item = &item_ref;
         // Keep offscreen roofs and reflection candidates before either cull compacts the tree.
         const float rig_need = std::max(1.0f, gdl::scene_render::camrig::g_cull_need.load(std::memory_order_relaxed));
-        const bool view_cull = wide_.load() || draw_distance_.load() > 0 || rig_need > 1.0f ||
+        const unsigned selected=fp::requested.load()&15u;
+        const int player=selected ? __builtin_ctz(selected) : 0;
+        const bool first=selected && !(selected&(selected-1)) && !gdl::scene_render::split::active(item->frame) &&
+            !fp::split_required.load() && item->frame.heroes_valid && item->frame.heroes[player].present &&
+            gdl::scene_render::camera_in_gameplay(item->frame);
+        const bool view_cull = first || wide_.load() || draw_distance_.load() > 0 || rig_need > 1.0f ||
                                gdl::scene_render::split::active(item->frame);
         const float rr = rt_world_radius_.load(std::memory_order_relaxed);
         if (retain_hidden_world_.load()) item->frame.retain_water_world(!view_cull && rr <= 0.0f);
@@ -1077,7 +1083,11 @@ private:
                                                 current_aspect_.load());
         // the cull that SceneDriver::submit would do, here, so that the prepared set is the drawn set
         // [player camera] a pulled-back or panned view shows more than the game's: the cull widens with it
-        if (gdl::scene_render::split::active(item->frame))   // the game's split header (runtime/splitscreen.h)
+        if(first){
+            const auto eye=gdl::scene_render::FirstPersonCamera::capture_view(item->frame,player,item->frame.view.cam_matrix);
+            gdl::scene_render::select_draw_distance(gr,item->frame,current_aspect_.load(),3.1f,true,
+                                                    draw_distance_.load(),&eye);
+        } else if (gdl::scene_render::split::active(item->frame))   // the game's split header (runtime/splitscreen.h)
             gdl::scene_render::select_wide(gr, item->frame, current_aspect_.load(), nullptr,
                                            cull_margin_.load(std::memory_order_relaxed) * rig_need, current_fill_band_.load());
         else if (const int dd = draw_distance_.load(std::memory_order_relaxed); dd > 0) {
@@ -1915,6 +1925,13 @@ private:
         }
         image.format = DXGI_FORMAT_R8G8B8A8_UNORM; image.aspect = render_aspect_;
         image.fresh = !shown.repeat; image.sequence = shown.sequence_b; image.source_time = shown.content_fields;
+        image.game_state = shown.game_state;
+        image.player_view = shown.player_view;
+        // CameraTitleHold counts down to 1, including when a player skips it.
+        // Do not expose the stationary wide split view above the map.
+        picture::split_intro_held.store(split_count_ > 1 && shown.game_state == 0x400Fu && !shown.player_view &&
+            gdl::scene_render::camera_flying_in(last_item_->frame) && GuestRam(ram_).i32(0x8021CED0u) > 1,
+            std::memory_order_release);
         image.depth = depth_; image.motion = motion_; image.jitter[0] = shown.info.jitter_x; image.jitter[1] = shown.info.jitter_y;
         // temporal inputs for an upscale stage (docs/upscalers.md 16.3)
         // a split picture is valid too: every pane has its own motion vectors and depth in its rectangle, one jitter
@@ -2048,6 +2065,7 @@ private:
     // ---- [player camera] (scene_render/player_camera.h)
     // A stick is held or a spring is still settling: another refresh of the same capture is not the same picture.
     bool player_camera_busy() const {
+        if(fp::requested.load()!=0 || fp::active.load()!=0)return true;
         if (driver_->player_camera().moving()) return true;
         if (!gdl::scene_render::camrig::g_stick_enabled.load(std::memory_order_relaxed)) return false;
         for (int k = 0; k < 4; ++k) {
@@ -2060,6 +2078,7 @@ private:
     // it has been lower for a while, in steps, so that the captured set does not change with every small move.
     void publish_camera_cull() {
         float need = driver_->player_camera().cull_need();
+        if(fp::requested.load()!=0)need=std::max(need,1.1f);
         need = need > 1.001f ? std::ceil(need * 10.0f) * 0.1f : 1.0f;
         const auto now = Clock::now();
         if (need >= camera_need_) { camera_need_ = need; camera_need_since_ = now; }
@@ -2180,20 +2199,32 @@ private:
             out.view.clip_xmin = shown.view.clip_xmin; out.view.clip_xmax = shown.view.clip_xmax;
             out.view.clip_ymin = shown.view.clip_ymin; out.view.clip_ymax = shown.view.clip_ymax;
         }
-        gdl::scene::rebuild_draw_order(out);
+        // First-person projection already removed the local torso from draw_order.
+        if(out.first_person_slot<0)gdl::scene::rebuild_draw_order(out);
         return true;
     }
     // `out` (a copy of `shown`) seen by the pane's player: their camera, the pane's zoom and projection centre.
     // previous: `shown` is the previous displayed frame (motion vectors): the player's rig pose of that frame.
     void pose_pane(gdl::scene::SceneFrame& out, const gdl::scene::SceneFrame& shown, const gdl::scene_render::split::Pane& pane, bool previous = false) const {
+        const auto& eye=driver_->first_person(pane.player,previous);
+        if(eye.owner()==pane.player){
+            eye.project_pane(GuestRam(ram_),out,pane,width_,height_,renderer_->game_width(),previous);
+            return;
+        }
         gdl::scene::Mat34 rel = gdl::scene_render::split::relative(shown, pane.player);
         float zoom = pane.zoom, shift = 0.0f;
         {   // [player camera] this player's own smoothing, zoom and pan on their own game camera
             gdl::scene_render::PlayerCameraRig& rig = driver_->player_camera();
             // half of what the pane shows of its render, as a tangent
             const float half = shown.view.xscale > 0.0f && width_ ? 0.5f * renderer_->game_width() * (float(pane.w) / float(width_)) / (shown.view.xscale * pane.zoom) : 0.0f;
+            // Split cameras can be published while camera 2 still draws the
+            // approach. Each pane lands at its own saved distance.
+            const bool fly_in = gdl::scene_render::camera_flying_in(shown);
+            const float follow_depth = shown.split_depth[pane.player];
             const gdl::scene_render::RigPose& rp = previous ? rig.previous(pane.player)
-                : rig.pose(pane.player, shown.split_cam[pane.player], shown.split_depth[pane.player], half, true, driver_->smoothing_allowed());
+                : rig.pose(pane.player, shown.split_cam[pane.player],
+                           fly_in ? gdl::scene_render::camera_focus_depth(shown) : follow_depth,
+                           half, !fly_in, driver_->smoothing_allowed(), fly_in ? follow_depth : 0.f);
             if (!rp.identity) { rel = gdl::scene::mat_concat(rel, rp.cn); zoom *= rp.zoom; shift = rp.shift * 0.5f * renderer_->game_width() * float(pane.w) / float(std::max<uint32_t>(width_, 1)); }
         }
         gdl::scene_render::TitleCamera::transform(out, rel, zoom);

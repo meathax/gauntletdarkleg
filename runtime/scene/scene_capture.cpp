@@ -241,6 +241,8 @@ void SceneFrame::clear() {
     movie_frame = -1;
     stats = CaptureStats{};
     heroes_valid = false;
+    first_person_slot = -1;
+    hero_rig.clear();
     items_frozen = 0;
     split_mask = split_owner = 0;
     split_depth.fill(0.f);
@@ -847,6 +849,7 @@ void SceneCapture::capture(const uint8_t* ram, SceneFrame& f, bool include_culle
     read_alpha_lists(s, f);
     read_special(s, f);
     read_heroes(s, f);
+    read_hero_rigs(s, f);
     // split screen: the players' cameras runtime/splitscreen.cpp publishes (header "SPL1", owner, player mask)
     if (s.ok(0x8000E000u, 0x10) && s.u32(0x8000E000u) == 0x314C5053u) {
         const uint32_t owner = s.u32(0x8000E004u), mask = s.u32(0x8000E008u) & 0xFu;
@@ -942,6 +945,49 @@ void SceneCapture::read_heroes(const GuestRam& s, SceneFrame& f) {
     }
     f.heroes_valid = true;
     f.items_frozen = s.ok(0x8021CC6Cu) ? s.i32(0x8021CC6Cu) : 0;
+}
+
+// The joints of the players' bodies from the node tree itself, hidden and culled ones too. Parent chain and local matrices
+// as in visit(), but in world space.
+void SceneCapture::read_hero_rigs(const GuestRam& s, SceneFrame& f) {
+    constexpr unsigned kDepth = 24, kNodes = 512;
+    const auto place = [&](uint32_t node, const Mat34& parent) {
+        Mat34 local;
+        s.floats(node + 0x3C, local.data(), 12);
+        if (!(s.u32(node + 4) & 8)) return mat_concat(parent, local);
+        float scale[3];
+        s.floats(node + 0x30, scale, 3);
+        return mat_concat_scaled(parent, local, scale);
+    };
+    for (const SceneHero& h : f.heroes) {
+        if (!h.present || !s.ok(h.node, 0x6C)) continue;
+        const uint8_t slot = static_cast<uint8_t>(&h - f.heroes.data());
+        uint32_t above[kDepth];
+        unsigned n = 0;
+        for (uint32_t node = h.node; node && n < kDepth && s.ok(node, 0x6C); node = s.u32(node + 0x18)) above[n++] = node;
+        Mat34 world{1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0};
+        bool off = false;
+        while (n-- > 1) {
+            world = place(above[n], world);
+            off = off || (s.u32(above[n] + 4) & 2);
+        }
+        struct Level { uint32_t node; Mat34 parent; bool off; };
+        Level stack[kDepth + 1];
+        unsigned top = 0, budget = kNodes;
+        stack[top++] = {h.node, world, off};
+        while (top && budget--) {
+            Level& at = stack[top - 1];
+            const uint32_t node = at.node;
+            if (!node || !s.ok(node, 0x6C)) { --top; continue; }
+            const uint32_t flags = s.u32(node + 4), child = s.u32(node + 0x1C);
+            const Mat34 m = place(node, at.parent);
+            const bool gone = at.off || (flags & 2);
+            at.node = node == h.node ? 0 : s.u32(node + 0x20);      // the siblings of the body itself are other things
+            if (s.u8(node) == 2)
+                f.hero_rig.push_back({node, s.u32(node + 0x10), slot, static_cast<uint8_t>(gone || (flags & 1)), m});
+            if (child && top <= kDepth) stack[top++] = {child, m, gone};
+        }
+    }
 }
 
 } // namespace gdl::scene

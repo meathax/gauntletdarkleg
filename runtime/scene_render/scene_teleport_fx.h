@@ -6,6 +6,7 @@
 // GPU FX (helical living-fog vortex tendrils, arcane energy ribbons, rune shockwaves, starburst flash & motes),
 // and dynamic arcane portal lighting (scene_emitters.inl).
 
+#include "companion_teleport.h"
 #include "scene/scene_capture.h"
 
 #include <algorithm>
@@ -33,6 +34,7 @@ struct TeleportSite {
     TeleportKind kind = TeleportKind::Departure;
     bool onset = false;          // true on the first frame this phase begins
     bool transit = false;        // true on the exact frame of teleport snap (depart vanish / arrive appear)
+    bool companion_recall = false; // true for an AI companion stuck-failsafe warp (seat-tinted arcane vortex)
     float pos[3] = {};           // world floor/feet position of the vortex
     float height = 5.4f;         // hero world height
     float radius = 2.0f;         // vortex base radius
@@ -46,6 +48,8 @@ public:
     //   1 = simulate active Departure swirl on player 0
     //   2 = simulate active Arrival materialization burst on player 0
     //   3 = simulate LevelExit ascending portal vortex on player 0
+    //   4 = simulate AI companion failsafe PreCharge gathering beacon (seat 1 sapphire) beside player 0
+    //   5 = simulate AI companion failsafe Arrival materialization burst (seat 1 sapphire) on player 0
     static int force_mode() {
         static const int m = [] {
             const char* e = std::getenv("GDL_SCENE_TELEPORT_FX_FORCE");
@@ -98,6 +102,7 @@ public:
             s.kind = lg.kind;
             s.onset = (lg.frames == 0);
             s.transit = (lg.frames == 0 && lg.kind == TeleportKind::DepartAfterglow);
+            s.companion_recall = lg.companion_recall;
             for (int k = 0; k < 3; ++k) s.pos[k] = lg.pos[k];
             s.height = lg.height;
             s.radius = lg.radius;
@@ -111,6 +116,11 @@ public:
         }
 
         const int fmode = force_mode();
+        const uint32_t cur_level = ram.ok(0x8021CBE8u, 4u) ? ram.u32(0x8021CBE8u) : 0u;
+        const auto recall = (f.state.game_state == 0x400Fu)
+            ? gdl::companion_teleport::read_visual()
+            : gdl::companion_teleport::VisualSnapshot{};
+        const bool recall_level_ok = (recall.level_id != 0u && recall.level_id == cur_level);
         for (int p = 0; p < 4; ++p) {
             const gdl::scene::SceneHero& h = f.heroes[p];
             HeroTrack& tr = hero_state_[p];
@@ -122,6 +132,10 @@ public:
             const float height = std::clamp(h.height > 1.0f ? h.height : 5.4f, 3.6f, 8.2f);
             int32_t fade = h.transport_fade;
             int16_t exit_t = h.exit_timer;
+            gdl::companion_teleport::VisualSlot vs{};
+            if (recall_level_ok) vs = recall.slots[static_cast<size_t>(p)];
+            bool is_recall = (vs.stage != gdl::companion_teleport::VisualStage::Idle);
+            int8_t visual_slot = static_cast<int8_t>(p);
 
             // Offline diagnostic synthetic trigger on hero 0
             if (fmode > 0 && p == 0) {
@@ -134,84 +148,159 @@ public:
                 } else if (fmode == 3) {
                     exit_t = 28; // mid level-exit vortex
                     if (frame_ == 1) tr.prev_exit = 0;
+                } else if (fmode == 4) {
+                    vs.stage = gdl::companion_teleport::VisualStage::PreCharge;
+                    vs.seq = 1u;
+                    vs.phase = 0.65f;
+                    vs.from[0] = h.feet[0] - 24.0f; vs.from[1] = h.feet[1]; vs.from[2] = h.feet[2];
+                    vs.dest[0] = h.feet[0] + 3.2f;  vs.dest[1] = h.feet[1]; vs.dest[2] = h.feet[2] + 1.0f;
+                    is_recall = true;
+                    visual_slot = 1; // sapphire companion preview
+                } else if (fmode == 5) {
+                    fade = 26; // freshly materialized companion recall burst
+                    if (frame_ == 1) tr.prev_fade = 32;
+                    vs.stage = gdl::companion_teleport::VisualStage::Arrive;
+                    vs.seq = 1u;
+                    vs.phase = 0.14f;
+                    is_recall = true;
+                    visual_slot = 1;
                 }
             }
 
-            // 1. In-level Transporter (EN_PL_FADE: 60..30 depart, 29..0 arrive)
+            // 0. AI Companion failsafe PreCharge (before EN_PL_FADE begins): gather portal circle & beam at landing spot
+            if (vs.stage == gdl::companion_teleport::VisualStage::PreCharge && fade <= 0) {
+                hero_active_[p] = true;
+                // Ease in from a small glimmer and meet the guest fade's
+                // first frame at the same radius, phase and brightness.
+                const float t = std::clamp(vs.phase, 0.0f, 1.0f);
+                const float gather = t * t * (3.0f - 2.0f * t);
+                const bool pre_onset = (tr.prev_recall_stage != gdl::companion_teleport::VisualStage::PreCharge) ||
+                                       (tr.prev_recall_seq != vs.seq);
+                if (std::isfinite(vs.dest[0] + vs.dest[1] + vs.dest[2])) {
+                    TeleportSite pre;
+                    pre.key = 0x54454C00u + static_cast<uint64_t>(p) * 16u + 2u;
+                    pre.hero_slot = visual_slot;
+                    pre.kind = TeleportKind::PreCharge;
+                    pre.onset = pre_onset;
+                    pre.transit = false;
+                    pre.companion_recall = true;
+                    for (int k = 0; k < 3; ++k) pre.pos[k] = vs.dest[k];
+                    pre.height = height;
+                    pre.radius = 1.1f + 0.8f * gather;
+                    pre.phase = 0.55f * gather;
+                    pre.intensity = 0.12f + 0.60f * gather;
+                    sites_.push_back(pre);
+                }
+                if (std::isfinite(vs.from[0] + vs.from[1] + vs.from[2])) {
+                    TeleportSite dep;
+                    dep.key = 0x54454C00u + static_cast<uint64_t>(p) * 16u + 1u;
+                    dep.hero_slot = visual_slot;
+                    dep.kind = TeleportKind::Departure;
+                    dep.onset = pre_onset;
+                    dep.transit = false;
+                    dep.companion_recall = true;
+                    for (int k = 0; k < 3; ++k) dep.pos[k] = vs.from[k];
+                    dep.height = height;
+                    dep.radius = 1.55f + 0.60f * gather;
+                    dep.phase = 0.35f * gather;
+                    dep.intensity = 0.12f + 0.46f * gather;
+                    sites_.push_back(dep);
+                }
+            }
+
+            // 1. In-level Transporter & Companion Failsafe Warp (EN_PL_FADE: 60..30 depart, 29..0 arrive)
             if (fade > 0 && fade <= 64) {
                 hero_active_[p] = true;
                 if (fade >= 30) {
                     const float p_out = std::clamp((60.0f - static_cast<float>(fade)) / 30.0f, 0.0f, 1.0f);
                     TeleportSite s;
                     s.key = 0x54454C00u + static_cast<uint64_t>(p) * 16u + 1u;
-                    s.hero_slot = static_cast<int8_t>(p);
+                    s.hero_slot = visual_slot;
                     s.kind = TeleportKind::Departure;
-                    s.onset = (tr.prev_fade <= 0);
+                    s.onset = (tr.prev_fade <= 0 && !is_recall);
                     s.transit = false;
+                    s.companion_recall = is_recall;
                     for (int k = 0; k < 3; ++k) s.pos[k] = h.feet[k];
                     s.height = height;
                     s.radius = 2.15f;
-                    s.phase = p_out;
+                    s.phase = is_recall ? (0.35f + 0.65f * p_out) : p_out;
                     s.intensity = 0.58f + 0.48f * p_out;
                     sites_.push_back(s);
 
                     // Remember departure pad for lingering afterglow when player vanishes
                     for (int k = 0; k < 3; ++k) tr.depart_pos[k] = h.feet[k];
                     tr.have_depart = true;
+                    tr.depart_recall = is_recall;
+                    tr.depart_slot = visual_slot;
 
-                    // Pre-charge the destination pad as departure nears completion
-                    if (fade <= 46) {
-                        const float dx = h.transport_dest[0] - h.feet[0];
-                        const float dy = h.transport_dest[1] - h.feet[1];
-                        const float dz = h.transport_dest[2] - h.feet[2];
+                    // Pre-charge the destination spot as departure nears completion (full depart window for companion recall)
+                    if (is_recall || fade <= 46) {
+                        const float* dest = (is_recall && std::isfinite(vs.dest[0] + vs.dest[1] + vs.dest[2]) &&
+                                             (vs.dest[0] != 0.0f || vs.dest[1] != 0.0f || vs.dest[2] != 0.0f))
+                                            ? vs.dest : h.transport_dest;
+                        const float dx = dest[0] - h.feet[0];
+                        const float dy = dest[1] - h.feet[1];
+                        const float dz = dest[2] - h.feet[2];
                         const float d2 = dx * dx + dy * dy + dz * dz;
                         if (d2 > 16.0f && d2 < 250000.0f) {
-                            const float p_pre = std::clamp((46.0f - static_cast<float>(fade)) / 16.0f, 0.0f, 1.0f);
+                            const float p_pre = is_recall
+                                ? (0.55f + 0.45f * p_out)
+                                : std::clamp((46.0f - static_cast<float>(fade)) / 16.0f, 0.0f, 1.0f);
                             TeleportSite pre;
                             pre.key = 0x54454C00u + static_cast<uint64_t>(p) * 16u + 2u;
-                            pre.hero_slot = static_cast<int8_t>(p);
+                            pre.hero_slot = visual_slot;
                             pre.kind = TeleportKind::PreCharge;
-                            pre.onset = (tr.prev_fade > 46 || tr.prev_fade <= 0);
+                            pre.onset = !is_recall && (tr.prev_fade > 46 || tr.prev_fade <= 0);
                             pre.transit = false;
-                            for (int k = 0; k < 3; ++k) pre.pos[k] = h.transport_dest[k];
+                            pre.companion_recall = is_recall;
+                            for (int k = 0; k < 3; ++k) pre.pos[k] = dest[k];
                             pre.height = height;
-                            pre.radius = 2.0f;
+                            pre.radius = is_recall ? 1.90f : 2.0f;
                             pre.phase = p_pre;
-                            pre.intensity = 0.18f + 0.52f * p_pre;
+                            pre.intensity = is_recall ? (0.72f + 0.28f * p_out) : (0.18f + 0.52f * p_pre);
                             sites_.push_back(pre);
                         }
                     }
                 } else {
                     const float p_in = std::clamp((30.0f - static_cast<float>(fade)) / 30.0f, 0.0f, 1.0f);
                     const bool just_arrived = (tr.prev_fade >= 30) || (tr.prev_fade <= 0);
+                    const bool arrive_recall = is_recall || tr.depart_recall;
+                    const int8_t arrive_slot = arrive_recall ? (is_recall ? visual_slot : tr.depart_slot) : visual_slot;
 
-                    // Spawn lingering implosion vortex at the departure pad
+                    // Spawn lingering implosion vortex at the departure spot
                     if (just_arrived && tr.have_depart) {
                         const float dx = tr.depart_pos[0] - h.feet[0];
                         const float dz = tr.depart_pos[2] - h.feet[2];
                         if (dx * dx + dz * dz > 9.0f) {
-                            push_linger(TeleportKind::DepartAfterglow, static_cast<int8_t>(p), tr.depart_pos, height, 2.25f, 1.15f, 0.92f);
+                            push_linger(TeleportKind::DepartAfterglow, arrive_slot, tr.depart_pos, height, 2.25f, 1.15f, 0.92f, arrive_recall);
                         }
                         tr.have_depart = false;
                     }
+                    tr.arrive_recall = arrive_recall;
+                    tr.arrive_slot = arrive_slot;
 
                     TeleportSite s;
                     s.key = 0x54454C00u + static_cast<uint64_t>(p) * 16u + 3u;
-                    s.hero_slot = static_cast<int8_t>(p);
+                    s.hero_slot = arrive_slot;
                     s.kind = TeleportKind::Arrival;
                     s.onset = just_arrived;
                     s.transit = just_arrived;
+                    s.companion_recall = arrive_recall;
                     for (int k = 0; k < 3; ++k) s.pos[k] = h.feet[k];
                     s.height = height;
-                    s.radius = 2.35f;
+                    s.radius = arrive_recall ? 1.90f : 2.35f;
                     s.phase = p_in;
-                    s.intensity = 1.12f - 0.42f * p_in;
+                    s.intensity = (arrive_recall ? 1.00f : 1.12f) - 0.42f * p_in;
                     sites_.push_back(s);
                 }
             } else if (tr.prev_fade > 0 && tr.prev_fade < 30) {
                 // Hero just finished materializing: smoothly unwind the vortex over ~0.95 s
-                push_linger(TeleportKind::ArriveAfterglow, static_cast<int8_t>(p), h.feet, height, 2.20f, 0.95f, 0.72f);
+                push_linger(TeleportKind::ArriveAfterglow, tr.arrive_recall ? tr.arrive_slot : visual_slot,
+                            h.feet, height, tr.arrive_recall ? 1.90f : 2.20f, tr.arrive_recall ? 0.65f : 0.95f,
+                            tr.arrive_recall ? 0.58f : 0.72f, tr.arrive_recall);
                 tr.have_depart = false;
+                tr.depart_recall = false;
+                tr.arrive_recall = false;
             }
 
             // 2. Level-Exit Portal (exit_timer: 50..0)
@@ -234,6 +323,8 @@ public:
 
             tr.prev_fade = fade;
             tr.prev_exit = exit_t;
+            tr.prev_recall_stage = vs.stage;
+            tr.prev_recall_seq = vs.seq;
         }
 
         // 3. Idle transporter pads in the level (G_ITEMS class 11: transporters) emitting swirling white mist
@@ -294,12 +385,19 @@ private:
         int32_t prev_fade = 0;
         int16_t prev_exit = 0;
         bool have_depart = false;
+        bool depart_recall = false;
+        bool arrive_recall = false;
+        int8_t depart_slot = 0;
+        int8_t arrive_slot = 0;
+        gdl::companion_teleport::VisualStage prev_recall_stage = gdl::companion_teleport::VisualStage::Idle;
+        uint32_t prev_recall_seq = 0;
         float depart_pos[3] = {};
     };
     struct Linger {
         uint64_t key = 0;
         int8_t hero_slot = -1;
         TeleportKind kind = TeleportKind::DepartAfterglow;
+        bool companion_recall = false;
         float pos[3] = {};
         float height = 5.4f;
         float radius = 2.2f;
@@ -309,12 +407,13 @@ private:
         uint32_t frames = 0;
     };
 
-    void push_linger(TeleportKind kind, int8_t slot, const float pos[3], float height, float radius, float life, float intensity) {
+    void push_linger(TeleportKind kind, int8_t slot, const float pos[3], float height, float radius, float life, float intensity, bool companion_recall = false) {
         if (linger_.size() >= 8u) linger_.erase(linger_.begin());
         Linger lg;
         lg.key = 0x54454D00u + (++linger_seq_) * 31u;
         lg.hero_slot = slot;
         lg.kind = kind;
+        lg.companion_recall = companion_recall;
         for (int k = 0; k < 3; ++k) lg.pos[k] = pos[k];
         lg.height = height;
         lg.radius = radius;

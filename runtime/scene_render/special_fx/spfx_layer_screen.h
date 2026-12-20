@@ -259,13 +259,85 @@ private:
         }
         std::sort(cand, cand + nc, [](const Cand& a, const Cand& b) { return a.score > b.score; });
         float placed[kMaxShafts][3];
-        const fxa::ElementTone& tone = fxa::element_tone(Element::kLight);
+        // Bespoke magic potion area blasts get dramatic element-tinted god-ray starbursts across ALL 4 potion elements!
+        static constexpr float kMagicShaftRgb[4][3] = {
+            {1.00f, 0.66f, 0.28f}, // Fire: blazing solar amber-gold shafts
+            {0.58f, 0.88f, 1.00f}, // Electric: crackling cyan-white plasma shafts
+            {1.00f, 0.94f, 0.56f}, // Light: radiant cathedral sunburst gold shafts
+            {0.56f, 1.00f, 0.42f}, // Acid: luminous toxic emerald-chartreuse shafts
+        };
+        for (uint32_t m = 0; m < f.magic_site_count && n_shafts_ < kMaxShafts; ++m) {
+            const auto& ms = f.magic_sites[m];
+            if (ms.mode != 0u || ms.age > 0.72f) continue; // Area blasts: 0.72 s dramatic sunburst
+            const float env = ms.age < 0.08f ? std::min(1.0f, (ms.age + 0.02f) / 0.08f)
+                                             : std::pow(std::clamp(1.0f - (ms.age - 0.08f) / 0.64f, 0.0f, 1.0f), 1.35f);
+            if (env <= 0.02f) continue;
+            const float wp[3] = {ms.pos[0], std::max(ms.pos[1], ms.feet[1] + 2.2f), ms.pos[2]};
+            float vp[3], px, py;
+            post::to_view(v, wp, vp);
+            if (!spfx_project(v, vp, px, py)) continue;
+            const float rpx = std::min(std::clamp(ms.area_radius * 0.85f, 12.0f, 26.0f) * post::px_per_world(v, vp[2]), 0.44f * H);
+            if (rpx < 12.0f) continue;
+            std::memcpy(placed[n_shafts_], wp, 12);
+            SI& s = shaft_[n_shafts_++];
+            s = SI{};
+            s.a[0] = px; s.a[1] = py; s.a[2] = rpx;
+            const float seed = static_cast<float>(ms.key % 977u);
+            s.a[3] = seed * 0.37f + ms.age * (ms.element == 1u ? 1.4f : 0.65f);
+            const uint8_t el = ms.element & 3u;
+            for (int q = 0; q < 3; ++q) s.b[q] = kMagicShaftRgb[el][q];
+            s.b[3] = (el == 2u ? 0.72f : el == 1u ? 0.64f : el == 0u ? 0.62f : 0.56f) * env * (f.quality ? 1.08f : 1.0f);
+            s.c[0] = vp[2]; s.c[1] = std::max(ms.radius * 0.65f, 3.0f * u); s.c[2] = seed;
+            s.c[3] = (el == 2u ? 16.0f : el == 1u ? 18.0f : 14.0f);
+        }
+        // Turbo B/C, Combo Finishers, Hammer Chop & Anti-Death Revive: dark-gothic radial god-ray starbursts
+        static constexpr float kTurboClassShaft[8][3] = {
+            {1.00f, 0.56f, 0.16f}, // 0 Warrior: forged magma gold-orange
+            {0.62f, 0.90f, 1.00f}, // 1 Valkyrie: cathedral glacial cyan-silver
+            {1.00f, 0.84f, 0.34f}, // 2 Wizard: gilded arcane gold
+            {0.44f, 1.00f, 0.54f}, // 3 Archer: sylvan emerald-gold
+            {1.00f, 0.62f, 0.18f}, // 4 Dwarf: molten tectonic amber
+            {0.76f, 0.88f, 1.00f}, // 5 Knight: cold templar steel-blue
+            {0.48f, 1.00f, 0.44f}, // 6 Sorceress: alchemical venom emerald
+            {1.00f, 0.72f, 0.94f}, // 7 Jester: carnival arcane magenta-gold
+        };
+        for (uint32_t t = 0; t < f.turbo_site_count && n_shafts_ < kMaxShafts; ++t) {
+            const auto& ts = f.turbo_sites[t];
+            // Fire shafts on TurboB (2), TurboC (3), ComboFinisher (6), HammerChop (10), AntiDeathRevive (19)
+            const bool is_major = (ts.kind == 3u || ts.kind == 6u || ts.kind == 19u);
+            const bool is_med = (ts.kind == 2u || ts.kind == 10u);
+            if (!is_major && !is_med) continue;
+            const float max_age = is_major ? 0.68f : 0.46f;
+            if (ts.age > max_age) continue;
+            const float env = ts.age < 0.07f ? std::min(1.0f, (ts.age + 0.02f) / 0.07f)
+                                             : std::pow(std::clamp(1.0f - (ts.age - 0.07f) / (max_age - 0.07f), 0.0f, 1.0f), 1.35f);
+            if (env <= 0.02f) continue;
+            const float wp[3] = {ts.pos[0], std::max(ts.pos[1], ts.feet[1] + 2.2f), ts.pos[2]};
+            float vp[3], px, py;
+            post::to_view(v, wp, vp);
+            if (!spfx_project(v, vp, px, py)) continue;
+            const float rpx = std::min(std::clamp(ts.radius * (is_major ? 1.35f : 0.95f), 9.0f, 22.0f) * post::px_per_world(v, vp[2]), (is_major ? 0.38f : 0.26f) * H);
+            if (rpx < 10.0f) continue;
+            std::memcpy(placed[n_shafts_], wp, 12);
+            SI& s = shaft_[n_shafts_++];
+            s = SI{};
+            s.a[0] = px; s.a[1] = py; s.a[2] = rpx;
+            const float seed = static_cast<float>(ts.key % 977u);
+            s.a[3] = seed * 0.41f + ts.age * (ts.kind == 19u ? 0.45f : 0.85f);
+            const int cls = (ts.char_kind >= 0) ? (ts.char_kind & 7) : 0;
+            if (ts.kind == 19u) { s.b[0] = 1.00f; s.b[1] = 0.93f; s.b[2] = 0.54f; }
+            else if (ts.kind == 10u) { s.b[0] = 1.00f; s.b[1] = 0.62f; s.b[2] = 0.18f; }
+            else { for (int q = 0; q < 3; ++q) s.b[q] = kTurboClassShaft[cls][q]; }
+            s.b[3] = (is_major ? 0.58f : 0.38f) * env * std::min(ts.intensity, 1.25f) * (f.quality ? 1.06f : 1.0f);
+            s.c[0] = vp[2]; s.c[1] = std::max(ts.radius * 0.55f, 2.6f * u); s.c[2] = seed;
+            s.c[3] = (cls == 1 || cls == 5 || ts.kind == 19u) ? 16.0f : 12.0f;
+        }
         for (uint32_t c = 0; c < nc && n_shafts_ < kMaxShafts; ++c) {
             const SpfxEmitter& e = f.emitters[cand[c].i];
             bool close_by = false;
             for (uint32_t j = 0; j < n_shafts_; ++j) {
                 float d2 = 0; for (int q = 0; q < 3; ++q) { const float d = placed[j][q] - e.centre[q]; d2 += d * d; }
-                if (d2 < (1.5f * u) * (1.5f * u)) close_by = true;
+                if (d2 < (2.5f * u) * (2.5f * u)) close_by = true;
             }
             if (close_by) continue;
             float px, py;
@@ -279,11 +351,12 @@ private:
             s.a[0] = px; s.a[1] = py; s.a[2] = rpx;
             const float seed = static_cast<float>(e.id % 977u);
             s.a[3] = seed * 0.37f + e.age * 0.5f;                                   // slow turn
+            const fxa::ElementTone& tone = fxa::element_tone(e.element == Element::kNone ? Element::kLight : e.element);
             float rim[3]; std::memcpy(rim, e.palette.rim, 12);
             const float mx = std::max({rim[0], rim[1], rim[2], 1e-3f});
             for (int q = 0; q < 3; ++q) {
-                const float gold = 0.5f * rim[q] / mx + 0.5f * tone.rgb[q];
-                s.b[q] = gold + (1.0f - gold) * 0.35f;                               // gold-white
+                const float col = 0.5f * rim[q] / mx + 0.5f * tone.rgb[q];
+                s.b[q] = col + (1.0f - col) * 0.35f;
             }
             s.b[3] = 0.8f * cand[c].env * std::max(0.6f, e.scale) * cand[c].k * (w >= kW4 ? 1.15f : 1.0f);
             s.c[0] = e.view_centre[2]; s.c[1] = std::max(e.radius, u); s.c[2] = seed; s.c[3] = 14.0f;

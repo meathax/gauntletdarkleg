@@ -19,6 +19,7 @@
 #include "hit_reaction.h"
 #include "title_camera.h"
 #include "player_camera.h"
+#include "first_person_camera.h"
 
 #include <cstdint>
 #include <unordered_map>
@@ -72,6 +73,8 @@ struct DisplayedFrame {
     bool gap = false;              // first frame after presented frames without a capture
     bool reset_history = false;    // tell a temporal upscaler / frame generation to drop its history; no motion vectors
     bool repeat = false;           // same content as the previously displayed frame (same pair and t)
+    uint32_t game_state = 0;       // state of the picture drawn, which can lag the newest capture
+    bool player_view = false;      // the gameplay camera has taken over from the level intro
     float t = 1.0f;                // position between A and B (1 for a single capture)
     uint64_t sequence_a = 0, sequence_b = 0;   // capture sequence numbers of the pair (a = 0: single capture b)
     uint32_t cut_reasons = 0;      // gdl::scene::CutReason bits of the pair
@@ -152,6 +155,9 @@ public:
     // [player camera] Smoothing and right-stick zoom / pan (player_camera.h): stepped once per displayed frame in present();
     // the unsplit picture is posed there, split panes by the pane source (pose of each pane's player).
     PlayerCameraRig& player_camera() { return player_camera_; }
+    const FirstPersonCamera& first_person(int k,bool previous) const {
+        return previous ? previous_eye_[k] : first_person_[k];
+    }
     uint32_t camera_seed_gen(int k) const { return cam_seed_gen_[k & 3]; }
     void restore_camera_zoom(const float zoom[4], const uint32_t seed_gen[4]) {
         for (int k = 0; k < 4; ++k) {
@@ -204,6 +210,7 @@ private:
     HitReactor hit_reactor_;           // victim hit-stop and squash on the displayed frame (hit_reaction.h)
     TitleCamera title_camera_;         // [title camera] presentation-only title drift (title_camera.h)
     PlayerCameraRig player_camera_;    // [player camera] presentation-only smoothing, zoom and pan (player_camera.h)
+    FirstPersonCamera first_person_[4], previous_eye_[4];
     uint32_t cam_seed_gen_[4] = {};
     float cam_pub_zoom_[4] = {1.0f, 1.0f, 1.0f, 1.0f};
     bool cam_stick_prev_ = true;

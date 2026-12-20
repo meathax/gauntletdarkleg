@@ -13,8 +13,10 @@
 #include "companion_exit.h"
 #include "join_queue.h"
 #include "splitscreen.h"
+#include "first_person.h"
 #include "ui/split_hud.h"
 #include "boss_pace.h"
+#include "enemy_contact.h"
 #include "console_play.h"
 #include "profile_play.h"
 #include "save_profile.h"
@@ -894,6 +896,7 @@ class LiveInput {
             // AI team-mates are for offline play: none is driven here, and a join still waiting for one is dropped.
             joins.update_companions(0u,0u,0u,{});
             shaped_leaving_=0;
+            shaped_teleports_.clear();
             platform.set_ai_seats(0);
             gdl::splitscreen::set_ai_players(0);
         } else if(companions_&&!external_input) {
@@ -919,6 +922,7 @@ class LiveInput {
             joins.update_companions(running?g_players_joined.load(std::memory_order_relaxed):0u,
                                     act.seats,act.leaving,act.join);
             shaped_leaving_=act.leaving;
+            shaped_teleports_=std::move(act.teleports);
             offline_companions_.store(uint8_t((act.seats|act.leaving)&15u),std::memory_order_relaxed);
             // A dismissed hero is still on the tracking list until the game retires it.
             platform.set_ai_seats(act.seats|act.leaving);
@@ -952,6 +956,7 @@ class LiveInput {
                 // GDL_PARTY_TEST_GUESTS=N: controllers 2..N+1 mash too (local guests, docs/multiplayer.md).
                 static std::mt19937 rng{std::random_device{}()};
                 static const unsigned guests=[]{const char *g=std::getenv("GDL_PARTY_TEST_GUESTS");return g?std::min(3u,unsigned(std::atoi(g))):0u;}();
+                static const bool aim=std::getenv("GDL_PARTY_TEST_AIM")!=nullptr;
                 static std::array<gdl::PadState,4> held{};static auto next=std::chrono::steady_clock::time_point{};
                 if(const auto now=std::chrono::steady_clock::now();now>=next) {
                     next=now+std::chrono::milliseconds(200);
@@ -959,6 +964,7 @@ class LiveInput {
                         const uint32_t r=rng();
                         auto &h=held[c];
                         h=gdl::PadState{};h.connected=true;
+                        if(aim && (r&0x30000u))h.eye_heading=uint16_t(1+r%65535u);
                         if(r&1u)h.buttons|=gdl::Attack;
                         if((r&0x0Eu)==0x0Eu)h.buttons|=gdl::Start;
                         if((r&0x30u)==0x30u)h.buttons|=gdl::Magic;
@@ -1252,6 +1258,13 @@ public:
     std::unique_ptr<gdl::Companions> companions_;   // UI thread (shape_inputs)
     // Publish offline dismissals together with the pads that relinquish the seat.
     std::uint8_t shaped_leaving_=0,pending_leaving_=0,guest_leaving_=0;
+    std::vector<gdl::companion_teleport::Request> shaped_teleports_,pending_teleports_;
+    std::vector<gdl::companion_teleport::Request> take_teleports() {
+        std::lock_guard<std::mutex> lock(pending_mutex);
+        auto out=std::move(pending_teleports_);
+        pending_teleports_.clear();
+        return out;
+    }
     std::uint16_t companion_leaving() const {return guest_leaving_;}
     std::uint8_t dismissed_=0,left_over_=0;   // guest thread
     std::atomic<std::uint8_t> offline_companions_{0};
@@ -1319,6 +1332,10 @@ public:
                 } else {
                     pending=std::move(*next);
                     pending_leaving_=shaped_leaving_;
+                    if(!shaped_teleports_.empty()) {
+                        pending_teleports_.insert(pending_teleports_.end(),shaped_teleports_.begin(),shaped_teleports_.end());
+                        shaped_teleports_.clear();
+                    }
                 }
             }
             pending_ready.notify_one();
@@ -1340,6 +1357,7 @@ public:
         std::lock_guard lock(pending_mutex);
         network_origin_.store(std::numeric_limits<uint64_t>::max(),std::memory_order_release);
         guest_cycles.store(0,std::memory_order_relaxed);has_pending_network_=has_net_pad_=false;++network_generation_;
+        gdl::fp::party_aim={};
         applied_network_valid_=applied_network_fresh_=false;   // guest thread (the checkpoint work runs on it)
     }
     // Guest thread, after poll_guest: the tick this poll applied for the first time, when it is one the party
@@ -1407,7 +1425,9 @@ public:
                 for(unsigned p=0;p<4;++p)if((left_over_>>p)&1u)pads[p]={};
                 input=network_inputs(pads);
             }
+            gdl::fp::party_aim.apply(pending_pads_,guest_seated_ & ~left_over_);
         } else {
+            gdl::fp::party_aim={};
             std::lock_guard<std::mutex> lock(pending_mutex);
             input=pending;
             guest_leaving_=pending_leaving_;
@@ -1906,7 +1926,7 @@ static void console_play_poll(gdl::Machine &machine,PlaySaves &saves,gdl::Platfo
 #endif
 #ifdef GDL_HAS_SDL
 // "--virtual-pad-script FILE": lines "GUEST_MS button NAME 0|1" or
-// "GUEST_MS axis leftx|lefty VALUE", applied to an SDL virtual gamepad in this
+// "GUEST_MS axis leftx|lefty|rightx|righty|left_trigger|right_trigger VALUE", applied to an SDL virtual gamepad in this
 // process once the game has run GUEST_MS milliseconds. NAME uses the settings
 // vocabulary (south, back, start, dpad_up, ...). Diagnostic only.
 // A time written "+N" means N wall-clock milliseconds after the previous event
@@ -1930,7 +1950,16 @@ std::vector<VirtualPadEvent> load_virtual_pad_script(const std::string &path) {
         else if(kind=="detach"){event.plug=-1;}
         else if(kind=="button"){event.axis=false;event.index=name=="guide"?int(SDL_GAMEPAD_BUTTON_GUIDE):gdl::gamepad_binding_button(name);event.value=value!=0;
             if(event.index<0)throw std::runtime_error("unknown virtual pad button: "+name);}
-        else if(kind=="axis"&&(name=="leftx"||name=="lefty")&&value>=-32768&&value<=32767){event.axis=true;event.index=name=="leftx"?SDL_GAMEPAD_AXIS_LEFTX:SDL_GAMEPAD_AXIS_LEFTY;event.value=(int)value;}
+        else if(kind=="axis"&&value>=-32768&&value<=32767){
+            event.axis=true;event.value=int(value);
+            if(name=="leftx")event.index=SDL_GAMEPAD_AXIS_LEFTX;
+            else if(name=="lefty")event.index=SDL_GAMEPAD_AXIS_LEFTY;
+            else if(name=="rightx")event.index=SDL_GAMEPAD_AXIS_RIGHTX;
+            else if(name=="righty")event.index=SDL_GAMEPAD_AXIS_RIGHTY;
+            else if(name=="left_trigger")event.index=SDL_GAMEPAD_AXIS_LEFT_TRIGGER;
+            else if(name=="right_trigger")event.index=SDL_GAMEPAD_AXIS_RIGHT_TRIGGER;
+            else throw std::runtime_error("unknown virtual pad axis: "+name);
+        }
         else throw std::runtime_error("bad virtual pad script line: "+line);
         if(!event.wall_relative&&!events.empty()&&!events.back().wall_relative&&event.guest_ms<events.back().guest_ms)throw std::runtime_error("virtual pad script times must not decrease");
         events.push_back(event);
@@ -3959,6 +3988,7 @@ int gdl_main(int argc,char **argv) {
                 if(!(forced_now||watchdog||reset_vector||menu_exit)||!native_boot||elf_file.empty()||board_resets>=1000)return r;
                 ++board_resets;
                 gdl::splitscreen::board_reset(machine.ram.data(),machine.ram.size());   // nothing of a split session reaches the new boot
+                gdl::companion_teleport::clear_shared();
 #ifdef GDL_HAS_SDL
                 // A reset while a display-only machine is in place (the previous castle checkpoint, an attract demo) must
                 // act on this PC's real machine, as a party checkpoint does above: otherwise New Game would blank and
@@ -3996,6 +4026,7 @@ int gdl_main(int argc,char **argv) {
                 std::cout<<"Board reset "<<board_resets<<(forced_now?" (forced by GDL_TEST_BOARD_RESET_AT)":watchdog?" (requested by the game through the watchdog)":menu_exit?" (Exit to Menu)":" (the game jumped to the boot EPROM reset vector)")
                          <<" at game time "<<double(machine.ctx.cycles)/250000000.0<<" s; restarting from the boot hand-off\n";
                 gdl::native_boot_board_reset(machine,elf_file);
+                gdl_enemy_contact_reset();
 #ifdef GDL_HAS_SDL
                 if(leaving_party){
                     if(play_saves.active())reload_local_saves(machine,play_saves);
@@ -4020,6 +4051,20 @@ int gdl_main(int argc,char **argv) {
 #endif
             }
         };
+        // Forgiving enemy collision hitboxes and tangential sliding (runtime/enemy_contact.h):
+        // on in live play (local and online), off during deterministic replays, attract demos,
+        // demo preparation and castle boot-cache preparation. GDL_ENEMY_CONTACT=0/1 overrides.
+        const int enemy_contact_override=[]{
+            const char *v=std::getenv("GDL_ENEMY_CONTACT");
+            if(!v||!*v)return -1;
+            return v[0]=='0'?0:1;
+        }();
+        auto update_enemy_contact=[&](bool demo_active){
+            gdl_enemy_contact=enemy_contact_override>=0
+                ?uint8_t(enemy_contact_override!=0)
+                :uint8_t(play&&!demo_active&&!demo_prepare&&!prepare_castle&&input_replay.empty());
+        };
+        update_enemy_contact(false);
 #ifdef GDL_HAS_SDL
         if(platform){
             input->poll_host();
@@ -4065,6 +4110,7 @@ int gdl_main(int argc,char **argv) {
             request_game_scheduling();
             auto pacing_sleep=std::make_shared<PreciseSleep>();
             gdl::CompanionExit companion_exit;
+            gdl::companion_teleport::Executor companion_teleport;
             FastLoad fast_load;   // the state of the fast-loading run-ahead (see g_fast_loading_pref)
             std::chrono::steady_clock::time_point restart_deadline{};
             machine.host_poll=[&,pacing_sleep,wall_origin=wall_start,cycle_start=uint64_t(cycle_start),fast_boot_armed=false,boot_gate=gdl::AttractBootGate{},fast_boot_start=uint64_t(0),attract_director=[&]{gdl::AttractDirector d;d.trust_next=flyover_boot;return d;}()]() mutable {
@@ -4104,6 +4150,19 @@ int gdl_main(int argc,char **argv) {
                     }
                 } else if(companion_exit.running())   // the start was called off
                     companion_exit.finish([&](uint32_t a){return guest_word(machine,a);},[&](uint32_t a,uint32_t v){machine.write(a,4,v);});
+                {
+                    const bool offline_play=!party_syncing&&!attract_demo_active&&!prepare_castle&&!g_fast_boot.load(std::memory_order_relaxed)&&
+                        !(platform&&(platform->multiplayer_active()||platform->multiplayer_launched()));
+                    auto rd=[&](uint32_t a){return guest_word(machine,a);};
+                    auto wr=[&](uint32_t a,uint32_t v){machine.write(a,4,v);};
+                    auto reqs=input->take_teleports();
+                    if(!offline_play) {
+                        if(companion_teleport.any_active()||gdl::companion_teleport::active_mask())companion_teleport.reset(rd,wr);
+                    } else {
+                        for(const auto &req:reqs)companion_teleport.enqueue(req,machine.time_cycles());
+                        companion_teleport.step(machine.time_cycles(),input->offline_companions(),true,rd,wr);
+                    }
+                }
                 if(network_rebased.exchange(false)) {wall_origin=std::chrono::steady_clock::now();cycle_start=machine.time_cycles();pacing_slips=0;}
                 // Online guest: stay just behind the host's ticks (a long stall is never repaid by the pacing below).
                 if(const auto nudge=platform->multiplayer_take_clock_nudge_us())wall_origin-=std::chrono::microseconds(nudge);
@@ -4285,6 +4344,7 @@ int gdl_main(int argc,char **argv) {
                         static_cast<unsigned long long>(pacing_slips));
                     next_pacing_sample=elapsed+250000000ull;
                 }
+                update_enemy_contact(attract_demo_active);
                 if(!prepare_castle&&!attract_demo_active&&!g_online_saves_held.load())play_saves.periodic(machine);
                 // GDL_LOG_STREAMS=1: each music stream path the game hands its sound driver (G_GS_PATH_BUF), with game time.
                 if(log_streams) {

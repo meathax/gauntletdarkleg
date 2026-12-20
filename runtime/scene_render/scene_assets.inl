@@ -521,11 +521,11 @@
         return out;
     }
     // Render thread, command list open: the copy, the state change and the descriptor.
-    Tex install(PreparedTexture& pt, uint32_t texture_mode) {
+    Tex install(PreparedTexture& pt, uint32_t texture_mode, uint32_t end = kSrvTextureEnd) {
         Tex t;
-        if (next_srv >= kSrvTextureEnd || !pt.tex) {
+        if (next_srv >= end || !pt.tex) {
             static bool warned = false;      // the descriptor range for textures is full: later textures draw as missing (once per run)
-            if (next_srv >= kSrvTextureEnd && !warned) { warned = true; std::fprintf(stderr, "scene renderer: texture descriptors exhausted (%u); further textures are not installed until the next cache flush\n", static_cast<unsigned>(kSrvTextureEnd - kSrvFirstTexture)); }
+            if (next_srv >= end && !warned) { warned = true; std::fprintf(stderr, "scene renderer: texture descriptors exhausted (%u); further textures are not installed until the next cache flush\n", static_cast<unsigned>(kSrvTextureEnd - kSrvFirstTexture)); }
             return t;
         }
         if (!pt.installed) {

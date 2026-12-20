@@ -243,11 +243,34 @@ InterpResult SceneInterpolator::interpolate(const SceneFrame& a, const SceneFram
     // lighting and fog disturbance with it instead of sweeping across the map.
     for (size_t p = 0; p < out.heroes.size(); ++p)
         if (a.heroes[p].present && b.heroes[p].present && a.heroes[p].node == b.heroes[p].node &&
-            dist3(a.heroes[p].feet, b.heroes[p].feet) <= opt.teleport_min)
+            dist3(a.heroes[p].feet, b.heroes[p].feet) <= opt.teleport_min) {
+            // Keep the first-person lens in step with the interpolated rig
+            // even when the hero turns across the -pi / pi boundary.
+            const float heading = a.heroes[p].heading;
+            out.heroes[p].heading = heading + t * std::remainder(b.heroes[p].heading - heading, 6.2831853f);
             for (int k = 0; k < 3; ++k) {
                 out.heroes[p].centre[k] = lerp(a.heroes[p].centre[k], b.heroes[p].centre[k], t);
                 out.heroes[p].feet[k] = lerp(a.heroes[p].feet[k], b.heroes[p].feet[k], t);
             }
+        }
+
+    // The joints of the bodies move with the same blend as their draws below; a teleport switches at the midpoint.
+    out.hero_rig = first_half ? a.hero_rig : b.hero_rig;
+    for (size_t i = 0, at = 0; i < out.hero_rig.size(); ++i) {
+        auto& part = out.hero_rig[i];
+        const auto& other = first_half ? b.hero_rig : a.hero_rig;
+        if (other.empty()) break;
+        // both lists are in tree order, so the match is nearly always the next one
+        size_t k = 0;
+        while (k < other.size() && other[at].node != part.node) { at = (at + 1) % other.size(); ++k; }
+        if (k == other.size()) continue;
+        const auto& o = other[at];
+        at = (at + 1) % other.size();
+        if (o.obj_id != part.obj_id || dist3(&o.world[9], &part.world[9]) > opt.teleport_min) continue;
+        const Rotation ra(first_half ? part.world : o.world), rb(first_half ? o.world : part.world);
+        if (quat_angle_deg(ra.quat, rb.quat) > opt.flip_deg) continue;
+        part.world = blend_transform(first_half ? part.world : o.world, first_half ? o.world : part.world, ra, rb, t);
+    }
 
     // ---- frame state: slow-changing values linear, everything else from B
     out.state = b.state;

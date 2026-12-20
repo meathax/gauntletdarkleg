@@ -360,7 +360,7 @@ struct Skin {
         Vec pivot={.181f,4.60f,.306f};
         Vec joint=transform(pose[1],pivot),at=transform(head,pivot);
         float scale=std::max(.001f,length(rotate(pose[1],{0,1,0})));
-        Vec shift=limit(at-joint,.085f*scale)-(at-joint);
+        Vec shift=limit(at-joint,.061f*scale)-(at-joint);
         Vec collar=transform(pose[1],{.181f,4.425f,.259f});
         float lift=0;
         for(auto i:m.face_skin){
@@ -467,7 +467,7 @@ struct Skin {
             if(w>0){
                 float sign=i?1.f:-1.f;
                 Vec face=cross(across,up);
-                Vec desired=planted+(across*(.615f*sign)-face*(sign*.122f))*size;
+                Vec desired=planted+(across*(.544f*sign)-face*(sign*.106f))*size;
                 desired.y=floor+.437f*size;
                 a[i]=mix(a[i],desired,w);
                 Vec sole=unit(rotate(boot,up)),axis=cross(sole,up);
@@ -487,7 +487,7 @@ struct Skin {
             if(low[i]>-.35f&&low[i]<.225f&&(low[i]<.039f||(walk&&low[i]<=low[1-i])))lift=-low[i];
             Vec end=a[i]+up*(lift*size);
             Vec root=transform(thigh,hip),bend=transform(thigh,knee);
-            Vec relaxed=mix(root,end,.56f)+cross(across,up)*(.197f*size)+across*((i?.078f:-.078f)*size);
+            Vec relaxed=mix(root,end,.56f)+cross(across,up)*(.134f*size)+across*((i?.039f:-.039f)*size);
             relaxed.y=bend.y+.05f*size;
             bend=mix(bend,relaxed,w)+up*(lift*.48f*size);
             JointMotion::aim(thigh,hip,knee,root,bend);

@@ -79,6 +79,10 @@ void SceneDriver::reset() {
     boundaries_.clear();
     have_prev_ = cur_valid_ = false;
     hit_reactor_.reset();
+    for(auto& eye:first_person_)eye.reset();
+    for(auto& eye:previous_eye_)eye.reset();
+    fp::active.store(0);
+    fp::available.store(0);
     content_ = -1e300;
     last_seq_a_ = last_seq_b_ = 0;
     last_t_ = -1.0f;
@@ -261,6 +265,8 @@ const SceneFrame* SceneDriver::advance(double display_fields, DisplayedFrame& sh
     shown.content_fields = content;
     shown.latency_fields = display_fields - content;
     shown.objects = static_cast<uint32_t>(cur_.objects.size());
+    shown.game_state = cur_.state.game_state;
+    shown.player_view = camera_in_gameplay(cur_) && !title_camera_.moving();
 
     // ---- history: a gap or a cut passed since the previous displayed frame resets it
     bool reset = !have_prev_;
@@ -314,11 +320,49 @@ bool SceneDriver::present(double display_fields, const GuestRam& ram, const Outp
             sx[k] = camrig::g_stick_x[k].load(std::memory_order_relaxed);
             sy[k] = camrig::g_stick_y[k].load(std::memory_order_relaxed);
         }
+        const bool panes=split::active(cur_);
+        const bool shared=!panes&&!title_camera_.moving();
+        const unsigned selected=fp::requested.load();
+        const unsigned visible=panes ? cur_.split_mask & split::view_mask() :
+            (fp::split_required.load() || (selected & (selected-1)) ? 0u : split::view_mask());
+        unsigned available=0, first=0, last=0;
+        for(int k=0;k<4;++k){
+            const unsigned bit=1u<<k;
+            auto& eye=first_person_[k];
+            previous_eye_[k]=eye;
+            if(eye.owner()==k)last|=bit;
+            const auto& h=cur_.heroes[k];
+            if(shown.player_view && cur_.heroes_valid && (visible&bit) &&
+               h.present && h.node && h.state==1 && h.health>0)available|=bit;
+            if((selected&available&bit) && eye.update(cur_,k,display_fields/60.3864734,sx[k],sy[k],
+                                                    panes ? cur_.split_cam[k] : cur_.view.cam_matrix)){
+                first|=bit;
+                sx[k]=sy[k]=0;
+                auto& v=fp::views[k];
+                v.yaw.store(eye.yaw());
+                v.pitch.store(eye.pitch());
+                if(shared){
+                    v.cx.store(.5f);v.cy.store(.5f);v.height.store(1);
+                    eye.project(ram,cur_,renderer_->game_width());
+                }
+                shown.repeat=false;
+            } else eye.reset();
+        }
+        fp::available.store(available);
+        fp::active.store(first);
+        if(last!=first){
+            last_reset_=shown.reset_history=true;
+            shown.repeat=false;
+        }
         const bool stick_on = camrig::g_stick_enabled.load(std::memory_order_relaxed);
         player_camera_.set_smoothing(camrig::g_smoothing.load(std::memory_order_relaxed));
         player_camera_.set_stick_enabled(stick_on);
         player_camera_.set_fov_scale(camrig::g_fov.load(std::memory_order_relaxed));
-        player_camera_.begin_frame(display_fields / 60.3864734, sx, sy, shown.reset_history);
+        const auto state = shown.game_state & 0xFFFFu;
+        // Camera 2 can already be visible in 400B. Preserve its last pose
+        // when the state and the camera index switch on the same frame.
+        const bool flying_in = camera_flying_in(cur_);
+        player_camera_.begin_frame(display_fields / 60.3864734, sx, sy, shown.reset_history, state == 0x400Fu || flying_in);
         for (int k = 0; k < 4; ++k) {
             if (stick_on && cam_stick_prev_) {
                 const float z = player_camera_.target_zoom(k);
@@ -332,14 +376,17 @@ bool SceneDriver::present(double display_fields, const GuestRam& ram, const Outp
             }
         }
         cam_stick_prev_ = stick_on;
-        if (!split::active(cur_) && !title_camera_.moving()) {
+        if (shared && !first) {
             const uint32_t own = split::g_view_mask.load(std::memory_order_relaxed) & 0xFu;
             int k = camrig::g_shared_player.load(std::memory_order_relaxed) & 3;
             if (split::own_view()) for (int i = 0; i < 4; ++i) if (own >> i & 1u) k = i;   // online: this PC's one seat
             const float game_w = renderer_ ? renderer_->game_width() : 512.0f;
+            // camera_init.c / CameraTitleHold: camera 2 approaches the live
+            // follow camera. Read its actual distance for this level and party.
+            const float landing = flying_in ? ram.f32(0x8022C290u + 0x94u) : 0.f;
             const RigPose& rp = player_camera_.pose_shared(k, cur_.view.cam_matrix, camera_focus_depth(cur_),
                                                     cur_.view.xscale > 0.0f ? 0.5f * game_w / cur_.view.xscale : 0.0f,
-                                                    camera_in_gameplay(cur_), smoothing_allowed());
+                                                    shown.player_view, smoothing_allowed(), landing);
             if (!rp.identity) { TitleCamera::transform(cur_, rp.cn, rp.zoom); cur_.view.xcenter -= rp.shift * 0.5f * game_w; }
         }
     }

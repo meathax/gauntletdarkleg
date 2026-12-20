@@ -18,10 +18,28 @@ inline std::atomic<unsigned> shaders_remaining{0};
 inline std::atomic<uint32_t> state{0},field{0};
 inline std::atomic<uint64_t> takes{0};
 inline std::atomic<int64_t> taken_ns{0};
-// Presents that showed source B, and the state of the newest capture taken when the latest of them was drawn.
-inline std::atomic<uint32_t> shown_state{0};
+// A cut can still show the previous scene after note_take has received the next one.
+// Publish the rendered state and the number of distinct captures in this shot together.
+struct ShownScene {
+    uint32_t state=0;
+    uint16_t captures=0;
+    bool player_view=false;
+};
+inline std::atomic<ShownScene> shown_scene{};
+// While the title camera waits above a level, split panes can see the backs
+// of foreground walls. The scene source clears this when the descent starts.
+inline std::atomic<bool> split_intro_held{false};
 inline std::atomic<uint64_t> shown_b{0};
-inline void note_shown_b(){shown_state.store(state.load(std::memory_order_relaxed),std::memory_order_relaxed);shown_b.fetch_add(1,std::memory_order_release);}
+inline void note_shown_b(uint32_t game_state,uint64_t sequence,bool player_view=false){
+    static thread_local uint64_t previous_sequence=0;
+    auto shot=shown_scene.load(std::memory_order_relaxed);
+    if(!shot.captures||shot.state!=game_state||shot.player_view!=player_view)
+        shot={game_state,1,player_view};
+    else if(sequence!=previous_sequence&&shot.captures<UINT16_MAX)++shot.captures;
+    previous_sequence=sequence;
+    shown_scene.store(shot,std::memory_order_release);
+    shown_b.fetch_add(1,std::memory_order_release);
+}
 // The arcade scanout path (source A, live_renderer.cpp): scanouts published since the guest swapped a new frame
 // (every other scanout repeats the frame before: source A publishes at every refresh) and when the newest was.
 inline std::atomic<uint64_t> a_generation{0};

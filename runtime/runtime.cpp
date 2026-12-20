@@ -1,6 +1,8 @@
 #include "gdl_runtime.h"
 #include "analog_movement.h"
+#include "first_person.h"
 #include "player_contact.h"
+#include "enemy_contact.h"
 #include "splitscreen.h"
 #include "cheats.h"
 #include "code_characters.h"
@@ -1852,8 +1854,10 @@ public:
 extern "C" {
 uint8_t gdl_cheat_unlock_characters=0;
 uint8_t gdl_code_characters=0;
+uint8_t gdl_enemy_contact=0;
 }
 static auto &g_cheat_turbo=gdl::cheats::turbo_latch; // simulation thread only
+static gdl::enemy_contact::State g_enemy_contact_state; // simulation thread only
 static int g_code_name_pending=-1;            // simulation thread: code character whose name the next TextDraw shows
 namespace gdl::console { int code_name_pending(){return g_code_name_pending;} void set_code_name_pending(int k){g_code_name_pending=k;} }
 // A player moved to another slot on the select screen (runtime/profile_play.h move_player): the per-slot host state
@@ -1987,6 +1991,7 @@ static constexpr auto player_hook_sites=[] {
     namespace H=gdl::cheats;
     namespace P=gdl::profile_play;
     namespace G=gdl::console;
+    namespace E=gdl::enemy_contact;
     std::array<bool,1024> sites{};
     for(uint32_t pc:{
         C::kChoiceClamp,C::kTurboTestA,C::kTurboTestB,C::kCompareChoice,C::kStoreCharacter,
@@ -1996,7 +2001,9 @@ static constexpr auto player_hook_sites=[] {
         P::kNameEntry,P::kCodeEntry,P::kSoundName,P::kSoundCode,P::kSoundOk,P::kDrawName,P::kStatsName,
         P::kNameNumber,P::kCodeNumber,P::kJoinNumber,P::kSelectCountdown,P::kSelectPrint,
         P::kMapPrintA,P::kMapPrintB,P::kMapUpdate,
-        G::kPlayerUpdate,G::kHelpTextTest,G::kHelpPauseStore,G::kBuyHealthReturn,G::kContinueReturn
+        G::kPlayerUpdate,G::kHelpTextTest,G::kHelpPauseStore,G::kBuyHealthReturn,G::kContinueReturn,
+        E::kCreatureRadiusMulPc,E::kCreatureInsideCmpPc,E::kCreatureStopBranchPc,
+        E::kCreatureAfterStopPc,E::kCritterStopZeroPc,E::kCritterAfterStopPc
     })sites[player_hook_index(pc)]=true;
     return sites;
 }();
@@ -2022,9 +2029,13 @@ static void player_instruction_hooks(gdl::Machine &m,recomp_context *ctx,uint32_
     // Console play: save injection at PlayerUpdate's entry, gold-priced health, hidden help scrolls (runtime/console_play.h).
     if(__builtin_expect((gdl_console_save_armed|gdl_console_gold_health|gdl_console_hide_notifications)!=0,0))
         gdl::console::step(ctx,{m.ram.data(),m.ram.size()},pc,raw);
+    // Forgiving enemy/critter movement contact and tangential sliding (runtime/enemy_contact.h).
+    if(__builtin_expect(gdl_enemy_contact!=0,0))
+        gdl::enemy_contact::step(g_enemy_contact_state,ctx,m.ram.data(),m.ram.size(),pc,raw);
 }
 extern "C" {
 void gdl_cheat_turbo_reset(void){g_cheat_turbo={};}
+void gdl_enemy_contact_reset(void){g_enemy_contact_state.reset();}
 void gdl_step(recomp_context *ctx,uint32_t pc,uint32_t raw) {
     gdl_step_predecoded(ctx,pc,raw,GDL_INSTRUCTION_METADATA(raw));
 }
@@ -2047,6 +2058,39 @@ void gdl_step_predecoded(recomp_context *ctx,uint32_t pc,uint32_t raw,uint32_t m
     // radius for PlayerAction's push and block probes, never the effect probe.
     // Apply the same distance to the segment test and the push-out calculation.
     const uint32_t contact_pc=pc&~0x20000000u;
+    // PlayerActionUpdate, after move_dir has been copied from heading and
+    // before either vector is consumed. Never steer the companion records.
+    if(contact_pc==0x800340D4u&&raw==0x8E42087Cu) {
+        // Never read a local render camera to steer an online guest.
+        const bool party=gdl::splitscreen::party();
+        const unsigned mask=party ? gdl::fp::party_aim.mask :
+            gdl::fp::active.load(std::memory_order_acquire)&gdl::fp::requested.load();
+        const int p=gdl::fp::steering_player(uint32_t(ctx->r18),mask);
+        if(p>=0&&
+           m.ram.size()>=0x22c358&&read_ram_word<uint32_t>(m.ram.data()+0x21cc00)==0x400fu&&
+           read_ram_word<uint32_t>(m.ram.data()+0x21cf04)==0&&read_ram_word<uint32_t>(m.ram.data()+0x22c34c)==3&&
+           read_ram_word<uint32_t>(m.ram.data()+0x21ce70)!=2&&
+           !(read_ram_word<uint16_t>(m.ram.data()+0x21e3f0+0x964*p+0x8fe)&0x730u)) {
+            const auto action=read_ram_word<uint32_t>(m.ram.data()+0x21e3f0+0x964*p+0x228);
+            float camera, strength;
+            std::memcpy(&camera,m.ram.data()+0x22c310,sizeof camera);
+            std::memcpy(&strength,m.ram.data()+0x21d738+0x1c*p,sizeof strength);
+            // Preserve throws and carries. A stationary attack that steps
+            // forward must use the aim, not a camera offset on the old goal.
+            if(action!=0x70 && action!=0x76){
+                const float heading=party ? gdl::fp::party_aim.yaw[p] : gdl::fp::views[p].yaw.load();
+                gdl::fp::steer(camera,heading,GDL_FPR_S(ctx,20),GDL_FPR_S(ctx,23),strength>0);
+                if(party){
+                    static const bool trace=std::getenv("GDL_PARTY_TEST_AIM")!=nullptr;
+                    static unsigned seen=0;
+                    if(trace && !(seen&(1u<<p))){
+                        seen|=1u<<p;
+                        std::fprintf(stderr,"Party test: first-person steering P%d\n",p+1);
+                    }
+                }
+            }
+        }
+    }
     if((contact_pc==0x800323CCu&&raw==0x27A70030u)||(contact_pc==0x800324C4u&&raw==0x46000841u)) {
         const uint32_t saved_ra=(uint32_t(ctx->r29)+0x84u)&0x7FFFFFu;
         if(saved_ra+4u<=m.ram.size()) {

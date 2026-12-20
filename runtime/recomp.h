@@ -313,6 +313,7 @@ extern uint8_t gdl_console_gold_health;
 extern uint8_t gdl_console_hide_notifications;
 extern uint8_t gdl_profile_hooks;       /* runtime/profile_play.h */
 extern uint8_t gdl_profile_no_timers;
+extern uint8_t gdl_enemy_contact;       /* runtime/enemy_contact.h */
 #ifdef __cplusplus
 }
 #endif
@@ -462,13 +463,25 @@ static inline __attribute__((always_inline)) int gdl_camera_block(uint32_t first
                      ||camera_pc-UINT32_C(0x80040368)<=UINT32_C(0x8)
                      ||camera_pc-UINT32_C(0x80045AC4)<=UINT32_C(0x74));
 }
+static inline __attribute__((always_inline)) int gdl_enemy_contact_block(uint32_t first_pc) {
+    switch (first_pc & ~UINT32_C(0x20000000)) {
+    case UINT32_C(0x800320D0): case UINT32_C(0x80032124): /* CreatureSegmentBlock radius + inside test */
+    case UINT32_C(0x80034E2C): case UINT32_C(0x80034F18): /* pa_hit_creatures stop -> tangential slide */
+    case UINT32_C(0x80034F50): case UINT32_C(0x80034F60): /* pa_collide critter stop -> core/slide */
+        return 1;
+    default: return 0;
+    }
+}
 static inline __attribute__((always_inline)) int gdl_block_hooked(uint32_t first_pc) {
     /* PlayerSegmentBlock radius sums for movement contact (runtime.cpp). */
     if ((first_pc & ~UINT32_C(0x20000000)) == UINT32_C(0x800323B8) ||
         (first_pc & ~UINT32_C(0x20000000)) == UINT32_C(0x800324BC)) return 1;
+    /* Forgiving enemy/critter movement hitboxes and tangential sliding (runtime/enemy_contact.h). */
+    if (gdl_enemy_contact_block(first_pc) && gdl_enemy_contact) return 1;
     // Accepted-instruction enhancement hooks: input decode (once per frame)
     // and PlayerActionAnimate entry.
-    if(first_pc==UINT32_C(0x80019A74)||first_pc==UINT32_C(0x8006F820))return 1;
+    if(first_pc==UINT32_C(0x80019A74)||first_pc==UINT32_C(0x8006F820)||
+       (first_pc&~UINT32_C(0x20000000))==UINT32_C(0x800340D4))return 1;
     if(gdl_camera_block(first_pc))return 1;
     // Cheats tab: the select screen's two PassportClassLevel return sites run their
     // hooked companion only while "Unlock all characters" is on (runtime/cheats.h).

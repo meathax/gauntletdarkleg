@@ -126,6 +126,21 @@ void fit_dwarf_crouch(const Model& m){
     Gait::turn(smoothed[33],pivot,axis,pitch);
 }
 
+// The captured pivot is behind the fitted skull. Seat the ear line on
+// the collar in chest space before fitting the hammer and beard. Retain
+// the original nod, side turn and some reach in a lunge.
+void seat_dwarf_head(){
+    const auto& torso=smoothed[31];
+    auto& head=smoothed[7];
+    Vec forward=unit(rotate(torso,{.578f,0,.816f}));
+    Vec socket=transform(torso,{.032f,2.676f,.100f});
+    Vec skull=transform(head,{.192f,3.198f,.497f});
+    float lead=dot(skull-socket,forward)/scale;
+    float tuck=std::clamp((lead-.059f)*.86f,0.f,.205f);
+    Vec delta=rotate(torso,{0,.046f,0})-forward*(scale*tuck);
+    head[9]+=delta.x;head[10]+=delta.y;head[11]+=delta.z;
+}
+
 // Turn the whole fitted chain around its shoulder when the original
 // swing crosses the broader cheeks. This preserves elbow flexion and
 // keeps the fist, cuff and any rigid attachment in the same frame.

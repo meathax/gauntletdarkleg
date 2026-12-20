@@ -380,6 +380,49 @@ void spfx_scan(const GuestRam& ram, const SceneFrame& f, const ViewState& v, flo
             g.band = std::max(1.6f, d.height * 0.36f);
             g.strength = d.intensity;
         }
+        // Enhanced Magic Potion attack sites for SpfxMagicLayer
+        wf.magic_site_count = 0;
+        for (const MagicSite& ms : magic_fx.sites()) {
+            if (wf.magic_site_count >= wf.magic_sites.size()) break;
+            auto& dst = wf.magic_sites[wf.magic_site_count++];
+            dst.key = ms.key;
+            dst.element = static_cast<uint8_t>(ms.element);
+            dst.mode = static_cast<uint8_t>(ms.mode);
+            dst.hero_slot = ms.hero_slot;
+            dst.char_kind = ms.char_kind;
+            dst.onset = ms.onset;
+            for (int k = 0; k < 3; ++k) { dst.pos[k] = ms.pos[k]; dst.feet[k] = ms.feet[k]; dst.vel[k] = ms.vel[k]; }
+            dst.heading = ms.heading;
+            dst.radius = ms.radius;
+            dst.area_radius = ms.area_radius;
+            dst.age = ms.age;
+            dst.phase = ms.phase;
+            dst.intensity = ms.intensity;
+        }
+        // Enhanced Turbo, Team Combo, Rage Aura & Power-Up attack sites for SpfxTurboLayer
+        wf.turbo_site_count = 0;
+        for (const TurboSite& ts : turbo_fx.sites()) {
+            if (wf.turbo_site_count >= wf.turbo_sites.size()) break;
+            auto& dst = wf.turbo_sites[wf.turbo_site_count++];
+            dst.key = ts.key;
+            dst.kind = static_cast<uint8_t>(ts.kind);
+            dst.tier = ts.tier;
+            dst.hero_slot = ts.hero_slot;
+            dst.char_kind = ts.char_kind;
+            dst.partner_slot = ts.partner_slot;
+            dst.onset = ts.onset;
+            for (int k = 0; k < 3; ++k) {
+                dst.pos[k] = ts.pos[k];
+                dst.feet[k] = ts.feet[k];
+                dst.partner_pos[k] = ts.partner_pos[k];
+                dst.vel[k] = ts.vel[k];
+            }
+            dst.heading = ts.heading;
+            dst.radius = ts.radius;
+            dst.age = ts.age;
+            dst.phase = ts.phase;
+            dst.intensity = ts.intensity;
+        }
     }
     for (auto& layer : spfx.layers) layer->prepare(sf, sv);
     // Consume before the opaque/deferred split so a translucent fitted hero
@@ -451,10 +494,10 @@ static D3D12_GPU_DESCRIPTOR_HANDLE spfx_cb_copy(void* u) {
     return self->srv_gpu_const(kSrvDst);
 }
 static D3D12_CPU_DESCRIPTOR_HANDLE spfx_cb_srv_cpu(void* u, uint32_t slot, uint32_t index) {
-    return static_cast<Impl*>(u)->srv_cpu(kSrvSpfx + std::min(slot, 7u) * gdl::spfx::kSrvPerLayer + std::min(index, gdl::spfx::kSrvPerLayer - 1));
+    return static_cast<Impl*>(u)->srv_cpu(kSrvSpfx + std::min(slot, 8u) * gdl::spfx::kSrvPerLayer + std::min(index, gdl::spfx::kSrvPerLayer - 1));
 }
 static D3D12_GPU_DESCRIPTOR_HANDLE spfx_cb_srv_gpu(void* u, uint32_t slot, uint32_t index) {
-    return static_cast<Impl*>(u)->srv_gpu_const(kSrvSpfx + std::min(slot, 7u) * gdl::spfx::kSrvPerLayer + std::min(index, gdl::spfx::kSrvPerLayer - 1));
+    return static_cast<Impl*>(u)->srv_gpu_const(kSrvSpfx + std::min(slot, 8u) * gdl::spfx::kSrvPerLayer + std::min(index, gdl::spfx::kSrvPerLayer - 1));
 }
 static void spfx_cb_node_mask(void* u, const uint32_t* nodes, uint32_t count, D3D12_CPU_DESCRIPTOR_HANDLE rtv) {
     static_cast<Impl*>(u)->spfx_node_mask(nodes, count, rtv);

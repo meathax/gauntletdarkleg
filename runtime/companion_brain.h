@@ -469,9 +469,20 @@ private:
                 if(!f.reachable||held(shunned,f.id))continue;
             }
             float cost=d+0.3f*far(f.at,self)+(f.spawner?6.f:0.f);
-            if(victim<0?is_leader(v,f.victim):f.victim==victim)cost-=4.f;
+            const bool attacker=victim<0?is_leader(v,f.victim):f.victim==victim;
+            if(attacker)cost-=4.f;
             else if(human(v,f.victim))cost-=1.5f;
-            if(out.goal==Goal::Rescue&&out.target==f.id)cost-=now-target_since<k.target_commit?50.f:3.f;
+            // Cover a second attacker when a healthy ally is already in
+            // striking range. Giants and lone threats still get joint fire.
+            if(!f.spawner&&f.radius<k.big_radius)for(unsigned i=0;i<4;++i){
+                if(!mate_on[i]||v.mates[i].target!=f.id||v.mates[i].health<k.low_health||
+                   far(mate_at[i],f.at)>k.melee_reach+f.radius)continue;
+                cost+=2.5f;break;
+            }
+            // Don't spend the first second of a rescue locked onto a
+            // generator or bystander when the real attacker arrives.
+            if(out.goal==Goal::Rescue&&out.target==f.id)
+                cost-=attacker?(now-target_since<k.target_commit?50.f:3.f):0.75f;
             if(cost<best){best=cost;target=f.id;}
         }
         next=make(Goal::Rescue,why,at,target?20.f-best:0.f,target);

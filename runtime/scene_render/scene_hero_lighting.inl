@@ -4,7 +4,7 @@
     static constexpr unsigned hero_tile=32, hero_rows=hero_tile+1;
     struct HeroView {
         struct Sample {
-            uint32_t root=0,generation=0;
+            uint32_t root=0,first=0;
             float chest[3]{},feet[3]{},height=0,weight=1;
             float colour[3]{},power=0;
         };
@@ -73,10 +73,10 @@
         auto& s=hero_views[exposure_key].samples[slot];
         const auto* feet=player.feet;
         if(!std::isfinite(feet[0]+feet[1]+feet[2]))return;
-        const bool cut=s.root!=h.root||s.generation!=h.generation||
+        const bool cut=s.root!=h.root||s.first!=h.first||
             std::abs(feet[0]-s.feet[0])+std::abs(feet[2]-s.feet[2])>12.f;
         if(cut)s.weight=1;
-        s.root=h.root;s.generation=h.generation;
+        s.root=h.root;s.first=h.first;
         std::copy_n(feet,3,s.feet);
         s.height=player.height>.5f&&player.height<10.f?player.height:2.5f;
         const bool animate=(opt.enhancements&kDamageReactions)&&spfx.flash&&!spfx.reduced_motion;

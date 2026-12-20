@@ -15,7 +15,7 @@ struct AlterMotion {
     void load(const std::filesystem::path& path,unsigned cls){
         keys.clear();next.clear();
         if(cls<8||cls>=16)return;
-        static constexpr float neckRange[]={.164f,.106f,.153f,.114f,.174f,.171f,.126f,.154f};
+        static constexpr float neckRange[]={.131f,.092f,.125f,.095f,.155f,.133f,.112f,.122f};
         freedom=neckRange[cls-8];
         neck=cls==11||cls==15?18:cls==14?19:40;
         std::ifstream file(path.parent_path()/"yel.motion",std::ios::binary);
@@ -196,7 +196,11 @@ struct AlterFollow : JointRotation {
         Vec center=transform(rig[m.alterPelvis],m.bind_pivot[m.alterPelvis]);
         Vec origin=transform(rig[head],m.bind_pivot[head]);
         Vec offset=origin-transform(rig[m.torso],m.bind_pivot[head]);
-        Vec seat=limit(offset,m.motion.freedom*size)-offset;
+        // Constrain forward translation in the chest frame, independently
+        // of the muzzle length or the angle of a deliberate head turn.
+        Vec forward=unit(rotate(rig[m.torso],{0,0,1}));
+        float reach=std::max(0.f,dot(offset,forward));
+        Vec seat=limit(offset-forward*(.42f*reach),m.motion.freedom*size)-offset;
         for(unsigned k=0;k<rig.size();k++){
             if(!(m.mask&(1ull<<k)))continue;
             if(k==head||k==m.motion.neck){

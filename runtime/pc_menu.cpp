@@ -88,6 +88,7 @@ bool copy_tab_fields(gdl::PcSettings &to,const gdl::PcSettings &from,int tab){
         to.colour_assist=from.colour_assist;to.hud_opacity=from.hud_opacity;to.menu_high_contrast=from.menu_high_contrast;
         return true;
     case 1: // Enhancements: the preset's options, upscaling and frame rate, HUD style, CRT look
+        to.camera_fov=from.camera_fov;
         for(const auto &option:gdl::graphics_options())to.*option.member=from.*option.member;
         {const std::string assist=to.colour_assist;const unsigned opacity=to.hud_opacity;
          copy_preview_fields(to,from);to.colour_assist=assist;to.hud_opacity=opacity;}
@@ -103,6 +104,7 @@ bool copy_tab_fields(gdl::PcSettings &to,const gdl::PcSettings &from,int tab){
         to.audio_music=from.audio_music;to.audio_voice=from.audio_voice;to.audio_ducking=from.audio_ducking;to.attract_sound=from.attract_sound;
         return true;
     case 3: // Controls: every player, bindings, cabinet switches, prompts
+        to.first_person_fov=from.first_person_fov;to.look_sensitivity=from.look_sensitivity;to.look_deadzone=from.look_deadzone;
         to.gamepad_devices=from.gamepad_devices;to.analog_deadzone=from.analog_deadzone;to.smooth_analog=from.smooth_analog;
         to.rumble=from.rumble;to.rumble_strength=from.rumble_strength;
         to.rumble_hits=from.rumble_hits;to.rumble_combat=from.rumble_combat;to.rumble_pickups=from.rumble_pickups;to.rumble_progress=from.rumble_progress;
@@ -209,6 +211,7 @@ void copy_preview_fields(gdl::PcSettings &to,const gdl::PcSettings &from){
 }
 
 #define GDL_MENU_FIELDS(X) \
+    X("first_person_fov",first_person_fov) X("look_sensitivity",look_sensitivity) X("look_deadzone",look_deadzone) \
     X("smooth_analog",smooth_analog) X("cheat_unlock_characters",cheat_unlock_characters) \
     X("console_saves",console_saves) X("free_play",free_play) X("health_gold_cost",health_gold_cost) X("continue_countdown",continue_countdown) X("ingame_notifications",ingame_notifications) X("code_characters",code_characters) X("boss_pace",boss_pace) X("companion_p1",companion_p1) X("companion_p2",companion_p2) X("companion_p3",companion_p3) X("companion_p4",companion_p4) X("health_hint",health_hint) X("splitscreen_2p_layout",splitscreen_2p_layout) X("splitscreen_hud_size",splitscreen_hud_size) \
     X("window_mode",window_mode) X("fullscreen_refresh",fullscreen_refresh) \
@@ -1652,6 +1655,20 @@ struct PcMenu::Impl {
                 int rate=int(s.hold_to_attack_rate[player]);
                 field(width,[&]{if(ImGui::SliderInt("##holdrate",&rate,2,30,"%d / sec",ImGuiSliderFlags_AlwaysClamp))s.hold_to_attack_rate[player]=unsigned(rate);});
             },"p.hold_rate");
+#ifdef _WIN32
+            section("First person");
+            note("Solo, split or online   Y  Toggle your view     RT  Attack     LT  Turbo     B  Magic",ui::palette().secondary);
+            note("A  Send companions     X  Recall     LB  Buy health if unbound",ui::palette().secondary);
+            setting_row("look_sensitivity","Right stick sensitivity","Adjust turning speed. Small movements still give precise aim.",[&](float width){
+                field(width,[&]{ImGui::SliderFloat("##look_speed",&s.look_sensitivity,25,250,"%.0f%%",ImGuiSliderFlags_AlwaysClamp);});
+            });
+            setting_row("look_deadzone","Right stick dead zone","Raise this if the first-person camera drifts when you let go.",[&](float width){
+                field(width,[&]{ImGui::SliderFloat("##look_zone",&s.look_deadzone,0,40,"%.0f%%",ImGuiSliderFlags_AlwaysClamp);});
+            });
+            setting_row("first_person_fov","First-person field of view","Horizontal angle at 16:9. Your overhead view keeps its own field of view.",[&](float width){
+                field(width,[&]{ImGui::SliderFloat("##fp_fov",&s.first_person_fov,70,115,"%.0f deg",ImGuiSliderFlags_AlwaysClamp);});
+            });
+#endif
             section("Menu & Prompts");
             setting_row("glyph_style","Button prompts","Automatic matches the controller you touched last.",[&](float width){
                 choice("##glyphs",{"auto","xbox","playstation","nintendo"},{"Automatic","Xbox","PlayStation","Nintendo"},s.glyph_style,width);

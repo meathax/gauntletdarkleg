@@ -37,8 +37,10 @@ enum class FogSourceKind : uint8_t { None = 0, Fire, Lava, Water, Grave, Vent, B
     // made by FogSmoke itself (a hero landing: a ring of dust; running feet in sand, mud and snow)
     Nuke, Lightning, MagicFlash, Death, Warp, Spawn, Dust, Ice,
     BigBurst, AcidBurst, BlastRing, AcidRing,
-    DeathShroud, DeathTrail, BloodMist };
-static_assert(static_cast<unsigned>(FogSourceKind::BloodMist) < 64u, "FogSmoke counts kinds in arrays of 64");
+    DeathShroud, DeathTrail, BloodMist,
+    MagicShield, MagicFire, MagicFireRing, MagicElec, MagicElecRing, MagicLight, MagicLightRing, MagicAcid, MagicAcidRing,
+    TurboFlame, TurboFrost, TurboArcane, TurboVenom, TurboComic, TurboRing, TurboAura };
+static_assert(static_cast<unsigned>(FogSourceKind::TurboAura) < 64u, "FogSmoke counts kinds in arrays of 64");
 
 // fog sources pass: GDL_SCENE_FOG_SOURCES=hex switches its effects (default 7f; 0 = the smoke pass's sources only, for A/B):
 // 1 smoke cards, 2 flame traps and fire walls, 4 acid and poison, 8 blue fire, 16 water splashes, 32 generators' smoke,
@@ -113,7 +115,7 @@ inline FogSourceKind fog_source_kind(std::string_view raw) {
         // bolts; DTH_BLOOD, DTH_PLASMA, DTH_ARMOR death effects; transporter pads TRANSBASE / PUR_TRAN no longer emit warp mist)
         const unsigned ev = fog_events();
         if ((ev & 1u) && b == "POT_LIGHT_EFX") return FogSourceKind::Nuke;
-        if ((ev & 2u) && (b == "POT_LIGHT" || b == "LIGHT_AMULET" || b == "DTH_LIGHT" || b == "LIGHTNING_BOSS" || b == "CHAR_LIGHTNING_BOSS")) return FogSourceKind::Lightning;
+        if ((ev & 2u) && (b == "POT_ARC" || b == "POT_LIGHT" || b == "LIGHT_AMULET" || b == "DTH_LIGHT" || b == "LIGHTNING_BOSS" || b == "CHAR_LIGHTNING_BOSS")) return FogSourceKind::Lightning;
         if ((ev & 2u) && b == "MAGIC_FX_LIGHT") return FogSourceKind::MagicFlash;
         if ((ev & 4u) && (b == "DTH_BLOOD" || b == "DTH_PLASMA" || b == "DTH_ARMOR" || b == "DTH_YMAGIC")) return FogSourceKind::Death;
         // Note: EXPLBIG_ / EXPLDSML_ are HITDIEFFACE / HITCOLFFACE (normal barrel/crate/skeleton hit & death puffs), NOT explosions!
@@ -173,6 +175,8 @@ public:
         case FogSourceKind::Warp:  ground = 0.4f; plume = 1.0f; plume_h = std::clamp(radius * 2.0f, 3.5f, 5.0f); style = gdl::rt::kSmokeSwirl; radius *= 2.2f; break;
         // Enemy Death character: swirling pitch-black volumetric vortex around his cloak + chilling dark ground mist
         case FogSourceKind::DeathShroud: ground = 0.14f; plume = 0.41f; plume_h = std::clamp(radius * 2.8f, 4.8f, 7.4f); style = gdl::rt::kSmokeDeath; radius *= 1.25f; break;
+        case FogSourceKind::MagicShield: ground = 0.35f; air = 0.45f; plume = 1.45f; plume_h = std::clamp(radius * 1.15f, 4.2f, 7.2f); style = gdl::rt::kSmokeMagicShield; radius *= 1.12f; break;
+        case FogSourceKind::TurboAura:   ground = 0.26f; air = 0.34f; plume = 1.40f; plume_h = std::clamp(radius * 1.12f, 3.8f, 6.0f); style = gdl::rt::kSmokeTurboAura;   radius *= 1.04f; break;
         default: return;
         }
         for (Entry& e : entries_) {
@@ -198,6 +202,40 @@ public:
                  : gdl::rt::kTintNone;
         entries_.push_back(e);
     }
+    // Turbo+Magic elemental swirling volumetric shield collar around a caster (hollow vortex in the potion's colour)
+    void add_magic_shield(const float pos[3], float radius, const float rgb[3], uint32_t tint, float intensity = 1.0f) {
+        if (entries_.size() >= 256 || !(radius > 0.0f) || !(intensity > 0.02f)) return;
+        Entry e;
+        e.kind = FogSourceKind::MagicShield;
+        e.s.pos[0] = pos[0]; e.s.pos[1] = pos[1] - 0.25f; e.s.pos[2] = pos[2];
+        e.s.radius = std::clamp(radius * 0.92f, 2.2f, 6.2f);
+        e.s.ground = 0.32f * intensity;
+        e.s.air = 0.42f * intensity;
+        e.s.plume = 1.55f * intensity;
+        e.s.plume_height = std::clamp(radius * 1.05f, 4.0f, 7.0f);
+        e.s.style = gdl::rt::kSmokeMagicShield;
+        e.s.tint = tint;
+        e.s.has_custom_rgb = true;
+        for (int k = 0; k < 3; ++k) e.s.custom_rgb[k] = std::max(rgb[k], 0.04f);
+        entries_.push_back(e);
+    }
+    // Compact swirling hollow volumetric collar around a hero (Rage 100 aura, Fire/Lightning Shields, Team Combo Setup)
+    void add_turbo_aura(const float pos[3], float radius, const float rgb[3], uint32_t tint, float intensity = 1.0f) {
+        if (entries_.size() >= 256 || !(radius > 0.0f) || !(intensity > 0.02f)) return;
+        Entry e;
+        e.kind = FogSourceKind::TurboAura;
+        e.s.pos[0] = pos[0]; e.s.pos[1] = pos[1] - 0.20f; e.s.pos[2] = pos[2];
+        e.s.radius = std::clamp(radius * 0.88f, 2.2f, 5.2f);
+        e.s.ground = 0.26f * intensity;
+        e.s.air = 0.34f * intensity;
+        e.s.plume = 1.40f * intensity;
+        e.s.plume_height = std::clamp(radius * 1.10f, 3.8f, 6.0f);
+        e.s.style = gdl::rt::kSmokeTurboAura;
+        e.s.tint = tint;
+        e.s.has_custom_rgb = true;
+        for (int k = 0; k < 3; ++k) e.s.custom_rgb[k] = std::max(rgb[k], 0.04f);
+        entries_.push_back(e);
+    }
     // smoke pass (transparent-effects audit, dream-j1): a character, an enemy or a pickup that stands still clears the ground
     // layer round it (a negative ground amount: the flow field rests thinner there), so mist pooled in a booth or a corner never
     // veils it; moving ones part it with their wake (fog_gather_actors)
@@ -218,6 +256,8 @@ public:
             out.sources[nc++] = s;
         }
         const auto d2 = [&](const Entry& e) {
+            if (e.kind == FogSourceKind::MagicShield) return -2.0f;   // Active Turbo+Magic shield vortex keeps top priority
+            if (e.kind == FogSourceKind::TurboAura) return -1.5f;     // Active Rage 100 / Shield / Combo Setup collar keeps high priority
             if (e.kind == FogSourceKind::DeathShroud) return -1.0f;   // Death's swirling black shroud always keeps priority
             const float dx = e.s.pos[0] - focus[0], dz = e.s.pos[2] - focus[2];
             return dx * dx + dz * dz;
@@ -453,6 +493,45 @@ struct FogDeathInput {
     bool dying_onset = false;
 };
 
+struct FogMagicInput {
+    uint64_t key = 0;
+    uint8_t element = 0;      // 0 Fire, 1 Electric, 2 Light, 3 Acid
+    uint8_t mode = 0;         // 0 Blast, 1 Shot, 2 Shield, 3 Cast
+    bool onset = false;
+    float pos[3] = {};
+    float feet[3] = {};
+    float radius = 6.0f;
+    float area_radius = 22.0f;
+    float age = 0.0f;
+    float intensity = 1.0f;
+    float lift = 1.0f;
+};
+
+// Active Turbo, Team Combo, Rage Aura, Elemental Breath, Hammer Chop, and Power-Up Shield input for FogSmoke::update_turbo().
+// kind mirrors TurboKind (scene_turbo_fx.h):
+//   0=RageAura, 1=TurboA, 2=TurboB, 3=TurboC, 4=ComboSetup, 5=ComboActive, 6=ComboFinisher,
+//   7=BreathFire, 8=BreathElec, 9=BreathAcid, 10=HammerChop, 11=SuperShot, 12=GauntletElec,
+//   13=GauntletAcid, 14=FireShield, 15=LightShield, 16=ReflectArmor, 17=Invuln, 18=InvulnGold,
+//   19=AntiDeathRevive, 20=Phoenix, 21=SpeedBoost, 22=TransformBurst
+struct FogTurboInput {
+    uint64_t key = 0;
+    uint8_t kind = 0;
+    uint8_t tier = 0;
+    int8_t char_kind = -1;       // 0..15 (optional; if < 0, inferred from kind / is_cartoon / primary_rgb)
+    bool is_cartoon = false;
+    bool onset = false;
+    float pos[3] = {};
+    float feet[3] = {};
+    float vel[3] = {};
+    float heading = 0.0f;
+    float radius = 4.0f;
+    float primary_rgb[3] = {1.0f, 0.55f, 0.20f};
+    float smoke_rgb[3] = {1.0f, 0.55f, 0.20f};
+    float age = 0.0f;
+    float intensity = 1.0f;
+    float lift = 1.0f;
+};
+
 // Smoke pass (agent smoke, 2026-12-03): puffs of smoke left by explosions and burning impacts. Each starts over the blast as it
 // goes off, swells, rises and drifts with the shared wind (the same travel as the fog's noise), and fades over a few seconds; it
 // is handed to the fog as a source with a negative plume amount (a puff in rt_fog.hlsl, no ground amount), in the last slots of the list.
@@ -465,6 +544,468 @@ public:
     static constexpr uint32_t kSlots = 6;
     static constexpr uint32_t kDeathSlots = 5;
     static constexpr uint32_t kBloodSlots = 4;
+    static constexpr uint32_t kMagicSlots = 6;
+    static constexpr uint32_t kTurboSlots = 6;
+    static constexpr uint32_t kTurboAuraSlots = 4;
+    // Feed active Turbo attacks, Team Combos, Rage Auras, Elemental Breaths, Hammer Chops, and Power-Up Shields to emit
+    // class-elemental Froxel clouds, expanding ground-hugging shockwave tori, radial ground-mist blasts, atmospheric flashes,
+    // and orbiting hollow hero aura collars (zero per-frame heap allocations).
+    void update_turbo(double time, float dt, bool cut, float wind_speed, const FogTurboInput* sites, uint32_t count) {
+        const bool restart = cut || time < last_ || time - last_ > 0.5;
+        if (restart) clear_for_restart();
+        turbo_aura_count_ = 0u;
+        turbo_aura_time_ = time;
+        if (!sites || count == 0u) return;
+        const bool allow_step = (dt > 1e-4f) || restart;
+        static constexpr uint8_t kTkRageAura        = 0u;
+        static constexpr uint8_t kTkTurboA          = 1u;
+        static constexpr uint8_t kTkTurboB          = 2u;
+        static constexpr uint8_t kTkTurboC          = 3u;
+        static constexpr uint8_t kTkComboSetup      = 4u;
+        static constexpr uint8_t kTkComboActive     = 5u;
+        static constexpr uint8_t kTkComboFinisher   = 6u;
+        static constexpr uint8_t kTkBreathFire      = 7u;
+        static constexpr uint8_t kTkBreathElec      = 8u;
+        static constexpr uint8_t kTkBreathAcid      = 9u;
+        static constexpr uint8_t kTkHammerChop      = 10u;
+        static constexpr uint8_t kTkSuperShot       = 11u;
+        static constexpr uint8_t kTkGauntletElec    = 12u;
+        static constexpr uint8_t kTkGauntletAcid    = 13u;
+        static constexpr uint8_t kTkFireShield      = 14u;
+        static constexpr uint8_t kTkLightShield     = 15u;
+        static constexpr uint8_t kTkReflectArmor    = 16u;
+        static constexpr uint8_t kTkInvuln          = 17u;
+        static constexpr uint8_t kTkInvulnGold      = 18u;
+        static constexpr uint8_t kTkAntiDeathRevive = 19u;
+        static constexpr uint8_t kTkPhoenix         = 20u;
+        static constexpr uint8_t kTkSpeedBoost      = 21u;
+        static constexpr uint8_t kTkTransformBurst  = 22u;
+        const auto valid_rgb = [](const float c[3]) { return (c[0] + c[1] + c[2]) > 0.01f; };
+        const auto mix_rgb = [](const float a[3], const float b[3], float t, float out[3]) {
+            for (int k = 0; k < 3; ++k) out[k] = std::max(a[k] + (b[k] - a[k]) * t, 0.04f);
+        };
+        const auto cloud_kind_of = [](const FogTurboInput& s) -> FogSourceKind {
+            if (s.kind == kTkBreathFire || s.kind == kTkHammerChop || s.kind == kTkFireShield || s.kind == kTkPhoenix) return FogSourceKind::TurboFlame;
+            if (s.kind == kTkBreathElec || s.kind == kTkGauntletElec || s.kind == kTkLightShield) return FogSourceKind::TurboFrost;
+            if (s.kind == kTkBreathAcid || s.kind == kTkGauntletAcid) return FogSourceKind::TurboVenom;
+            if (s.kind == kTkAntiDeathRevive) return FogSourceKind::TurboArcane;
+            if (s.is_cartoon) return FogSourceKind::TurboComic;
+            if (s.char_kind >= 0 && s.char_kind < 16) {
+                switch (s.char_kind & 7) {
+                case 0: case 4: return FogSourceKind::TurboFlame;   // Warrior/Minotaur, Dwarf/Ogre
+                case 1: case 5: return FogSourceKind::TurboFrost;   // Valkyrie/Falconess, Knight/Unicorn
+                case 2: case 3: return FogSourceKind::TurboArcane;  // Wizard/Jackal, Archer/Tigress
+                case 6:         return FogSourceKind::TurboVenom;   // Sorceress/Medusa
+                case 7:         return FogSourceKind::TurboComic;   // Jester/Hyena
+                }
+            }
+            const float r = s.primary_rgb[0], g = s.primary_rgb[1], b = s.primary_rgb[2];
+            if (g > r * 1.25f && g > b * 1.25f) return FogSourceKind::TurboVenom;
+            if (b > r * 1.20f && g > r * 0.85f) return FogSourceKind::TurboFrost;
+            if (r > b * 1.35f && r >= g * 0.95f) return FogSourceKind::TurboFlame;
+            return FogSourceKind::TurboArcane;
+        };
+        const auto tint_of = [](FogSourceKind ck) -> uint32_t {
+            switch (ck) {
+            case FogSourceKind::TurboFlame:  return gdl::rt::kTintFire;
+            case FogSourceKind::TurboFrost:  return gdl::rt::kTintCold;
+            case FogSourceKind::TurboArcane: return gdl::rt::kTintWarp;
+            case FogSourceKind::TurboVenom:  return gdl::rt::kTintSwamp;
+            case FogSourceKind::TurboComic:  return gdl::rt::kTintWarp;
+            default:                         return gdl::rt::kTintNone;
+            }
+        };
+        const auto find_mark = [&](uint64_t key) -> TurboMark& {
+            uint32_t oldest = 0u;
+            double oldest_t = 1e30;
+            for (uint32_t i = 0u; i < kMaxTurboMarks; ++i) {
+                if (turbo_marks_[i].used && turbo_marks_[i].key == key) return turbo_marks_[i];
+                if (!turbo_marks_[i].used) { oldest = i; oldest_t = -1e30; }
+                else if (turbo_marks_[i].last_drop < oldest_t) { oldest_t = turbo_marks_[i].last_drop; oldest = i; }
+            }
+            TurboMark& m = turbo_marks_[oldest];
+            m = TurboMark{};
+            m.used = true;
+            m.key = key;
+            return m;
+        };
+        const auto push_turbo = [&](FogSourceKind k, const float at[3], float r0, float life_mul, float amt_mul, float climb_mul,
+                                    double born_t, const float rgb[3], float push_vx = 0.0f, float push_vz = 0.0f) {
+            if (turbo_puff_count_ >= kTurboSlots) {
+                for (uint32_t j = 1u; j < kTurboSlots; ++j) turbo_puffs_[j - 1u] = turbo_puffs_[j];
+                turbo_puff_count_ = kTurboSlots - 1u;
+            }
+            Puff p;
+            p.r = recipe(k);
+            p.r.life *= life_mul;
+            p.r.amount *= amt_mul;
+            p.r.climb *= climb_mul;
+            p.kind = k;
+            for (int c = 0; c < 3; ++c) p.pos[c] = at[c];
+            p.r0 = std::clamp(r0, p.r.rmin, p.r.rmax);
+            p.born = born_t;
+            p.travel = fog_wind_travel(born_t, wind_speed);
+            p.has_custom_rgb = true;
+            for (int c = 0; c < 3; ++c) p.custom_rgb[c] = std::max(rgb[c], 0.04f);
+            p.push_vel[0] = push_vx;
+            p.push_vel[1] = push_vz;
+            turbo_puffs_[turbo_puff_count_++] = p;
+        };
+        const auto push_aura = [&](const float feet[3], float radius, float height, float inten, const float rgb[3], uint32_t tint, uint8_t prio) {
+            if (!(inten > 0.04f)) return;
+            LiveAura la;
+            for (int c = 0; c < 3; ++c) { la.pos[c] = feet[c]; la.rgb[c] = std::max(rgb[c], 0.04f); }
+            la.radius = std::clamp(radius, 2.2f, 5.2f);
+            la.height = std::clamp(height, 3.6f, 6.0f);
+            la.intensity = std::clamp(inten, 0.10f, 1.35f);
+            la.tint = tint;
+            la.priority = prio;
+            if (turbo_aura_count_ < kTurboAuraSlots) {
+                turbo_auras_[turbo_aura_count_++] = la;
+                return;
+            }
+            uint32_t weak = 0u;
+            for (uint32_t j = 1u; j < kTurboAuraSlots; ++j)
+                if (turbo_auras_[j].priority < turbo_auras_[weak].priority) weak = j;
+            if (turbo_auras_[weak].priority < la.priority) turbo_auras_[weak] = la;
+        };
+        for (uint32_t i = 0u; i < count; ++i) {
+            const FogTurboInput& s = sites[i];
+            const float inten = std::clamp(s.intensity, 0.15f, 1.50f);
+            const float lift = std::clamp(s.lift > 0.01f ? s.lift : 1.0f, 0.55f, 1.65f);
+            const bool has_feet = (s.feet[0] * s.feet[0] + s.feet[1] * s.feet[1] + s.feet[2] * s.feet[2]) > 1e-6f;
+            const float* ft = has_feet ? s.feet : s.pos;
+            const float fx = std::sin(s.heading), fz = std::cos(s.heading);   // GDL heading = atan2(x, z)
+            const FogSourceKind ck = cloud_kind_of(s);
+            const uint32_t tint = tint_of(ck);
+            float prim[3] = {1.00f, 0.55f, 0.20f};
+            if (valid_rgb(s.primary_rgb)) for (int c = 0; c < 3; ++c) prim[c] = std::max(s.primary_rgb[c], 0.04f);
+            float smk[3] = {prim[0], prim[1], prim[2]};
+            if (valid_rgb(s.smoke_rgb)) for (int c = 0; c < 3; ++c) smk[c] = std::max(s.smoke_rgb[c], 0.04f);
+            float cloud_rgb[3];
+            mix_rgb(smk, prim, s.is_cartoon ? 0.80f : 0.44f, cloud_rgb);
+            TurboMark& mk = find_mark(s.key != 0u ? s.key : (static_cast<uint64_t>(s.kind) << 32) ^ static_cast<uint64_t>(i + 1u));
+            const bool onset_ok = s.onset && (!mk.seen || (time - mk.last_onset) >= 0.12);
+            const bool first = !mk.seen || onset_ok;
+            const float init_age = std::max(std::min(std::max(s.age, 0.0f), 1.2f), (dt < 1e-4f) ? 0.16f : 0.0f);
+            const double born_t = first ? std::max(0.0, time - static_cast<double>(init_age)) : time;
+            const float up[3] = {ft[0], ft[1] + 2.8f, ft[2]};
+
+            if (s.kind == kTkTurboA) {
+                // Turbo A: snappy forward burst puff along hero heading + light ground dust/energy puff
+                if (first) {
+                    const float fwd_pt[3] = {ft[0] + fx * 2.2f, ft[1] + 0.35f, ft[2] + fz * 2.2f};
+                    const float gnd_pt[3] = {ft[0] + fx * 0.85f, ft[1], ft[2] + fz * 0.85f};
+                    const float spd = std::sqrt(s.vel[0] * s.vel[0] + s.vel[2] * s.vel[2]);
+                    const float push = (spd > 4.0f) ? 4.2f : 2.5f;
+                    push_turbo(ck, fwd_pt, std::clamp(s.radius * 0.56f, 1.45f, 2.8f), 0.58f, 0.94f * inten, 0.62f * lift,
+                               born_t, cloud_rgb, fx * push, fz * push);
+                    float dust_rgb[3];
+                    mix_rgb(smk, prim, 0.28f, dust_rgb);
+                    push_turbo(s.is_cartoon ? FogSourceKind::TurboComic : ck, gnd_pt, std::clamp(s.radius * 0.44f, 1.30f, 2.2f),
+                               0.44f, 0.58f * inten, 0.24f, born_t, dust_rgb, fx * 1.1f, fz * 1.1f);
+                    const float fup[3] = {fwd_pt[0], ft[1] + 2.4f, fwd_pt[2]};
+                    start_flash(fup, 18.0f, 0.38f * inten, born_t, prim[0], prim[1], prim[2]);
+                    mk.seen = true; mk.last_onset = time; mk.last_drop = time;
+                    for (int c = 0; c < 3; ++c) mk.pos[c] = ft[c];
+                }
+            } else if (s.kind == kTkTurboB) {
+                // Turbo B: strong volumetric plume + expanding ground-hugging shockwave ring + subtle atmospheric tint pulse
+                if (first) {
+                    const float fwd_pt[3] = {ft[0] + fx * 1.6f, ft[1] + 0.2f, ft[2] + fz * 1.6f};
+                    push_turbo(ck, fwd_pt, std::clamp(s.radius * 0.62f, 2.2f, 4.2f), 0.86f, 1.12f * inten, 0.95f * lift,
+                               born_t, cloud_rgb, fx * 1.8f, fz * 1.8f);
+                    push_turbo(FogSourceKind::TurboRing, ft, std::clamp(s.radius * 0.72f, 2.5f, 4.8f), 0.88f, 1.06f * inten, 1.0f,
+                               born_t, prim);
+                    add_blast(ft, std::clamp(s.radius * 1.9f, 7.5f, 13.5f), 0.36f * inten, born_t, 1.5f);
+                    start_flash(up, std::clamp(s.radius * 3.8f, 22.0f, 34.0f), 0.58f * inten, born_t, prim[0], prim[1], prim[2]);
+                    mk.seen = true; mk.last_onset = time; mk.last_drop = time;
+                    for (int c = 0; c < 3; ++c) mk.pos[c] = ft[c];
+                }
+            } else if (s.kind == kTkTurboC || s.kind == kTkComboFinisher || s.kind == kTkHammerChop) {
+                // Turbo C / Combo Finisher / Hammer Chop: multi-layered elemental Froxel cloud + wide TurboRing + mist blast + room flash
+                if (first) {
+                    const bool is_hammer = (s.kind == kTkHammerChop);
+                    const float imp[3] = {ft[0] + (is_hammer ? fx * 2.6f : 0.0f), ft[1], ft[2] + (is_hammer ? fz * 2.6f : 0.0f)};
+                    const float crown[3] = {imp[0] + fx * 1.1f, imp[1] + 1.35f, imp[2] + fz * 1.1f};
+                    const float imp_up[3] = {imp[0], imp[1] + 3.2f, imp[2]};
+                    static constexpr float kHammerRgb[3] = {1.00f, 0.46f, 0.12f};
+                    const float* ring_rgb = is_hammer ? kHammerRgb : prim;
+                    float crown_rgb[3];
+                    mix_rgb(is_hammer ? kHammerRgb : cloud_rgb, ring_rgb, 0.52f, crown_rgb);
+                    push_turbo(ck, imp, std::clamp(s.radius * 0.54f, 2.8f, 5.2f), 1.04f, (s.is_cartoon ? 0.62f : 0.76f) * inten, 0.88f * lift,
+                               born_t, is_hammer ? kHammerRgb : cloud_rgb, fx * 0.9f, fz * 0.9f);
+                    push_turbo(ck, crown, std::clamp(s.radius * 0.42f, 2.2f, 4.0f), 0.90f, (s.is_cartoon ? 0.52f : 0.62f) * inten, 1.35f * lift,
+                               born_t, crown_rgb, fx * 1.4f, fz * 1.4f);
+                    push_turbo(FogSourceKind::TurboRing, imp, std::clamp(s.radius * 0.72f, 3.6f, 6.4f), 1.08f, 1.02f * inten, 1.0f,
+                               born_t, ring_rgb);
+                    add_blast(imp, std::clamp(s.radius * 2.1f, 12.0f, 22.0f), 0.58f * inten, born_t, 2.3f);
+                    start_flash(imp_up, std::clamp(s.radius * 4.5f, 32.0f, 52.0f), 0.92f * inten, born_t,
+                                ring_rgb[0], ring_rgb[1], ring_rgb[2]);
+                    mk.seen = true; mk.last_onset = time; mk.last_drop = time;
+                    for (int c = 0; c < 3; ++c) mk.pos[c] = imp[c];
+                }
+            } else if (s.kind == kTkBreathFire || s.kind == kTkBreathElec || s.kind == kTkBreathAcid) {
+                // Elemental Breaths: 2-3 staggered volumetric puffs marching forward along heading (+3u, +7u, +11u)
+                static constexpr float kBreathCol[3][3] = {
+                    {1.00f, 0.48f, 0.12f}, // BreathFire
+                    {0.36f, 0.84f, 1.00f}, // BreathElec
+                    {0.36f, 1.00f, 0.22f}, // BreathAcid
+                };
+                static constexpr float kBreathDist[3] = {2.2f, 5.2f, 8.6f};
+                static constexpr float kBreathRad[3]  = {1.45f, 2.10f, 2.75f};
+                static constexpr float kBreathPush[3] = {5.2f, 4.4f, 3.4f};
+                const float* bcol = kBreathCol[s.kind - kTkBreathFire];
+                const auto emit_breath_puff = [&](uint32_t idx, double bt) {
+                    const uint32_t k = idx % 3u;
+                    const float d = kBreathDist[k];
+                    const float pt[3] = {ft[0] + fx * d, ft[1] + 0.55f + 0.20f * static_cast<float>(k), ft[2] + fz * d};
+                    push_turbo(ck, pt, kBreathRad[k], 0.55f + 0.12f * static_cast<float>(k),
+                               (1.06f + 0.04f * static_cast<float>(k)) * inten, 0.48f * lift,
+                               bt, bcol, fx * kBreathPush[k], fz * kBreathPush[k]);
+                };
+                if (first) {
+                    emit_breath_puff(0u, born_t);
+                    const bool show_stream = (init_age >= 0.08f) || (dt < 1e-4f);
+                    if (show_stream) {
+                        emit_breath_puff(1u, std::min(time, born_t + 0.04));
+                        emit_breath_puff(2u, std::min(time, born_t + 0.08));
+                    }
+                    const float mid[3] = {ft[0] + fx * 5.0f, ft[1] + 2.2f, ft[2] + fz * 5.0f};
+                    add_blast(mid, 9.0f, 0.34f * inten, born_t, 1.3f);
+                    start_flash(mid, 26.0f, 0.72f * inten, born_t, bcol[0], bcol[1], bcol[2]);
+                    mk.seen = true; mk.last_onset = time; mk.last_drop = time;
+                    mk.step = show_stream ? 3u : 1u;
+                    for (int c = 0; c < 3; ++c) mk.pos[c] = ft[c];
+                } else if (allow_step && (time - mk.last_drop) >= 0.11) {
+                    emit_breath_puff(mk.step++, time);
+                    mk.last_drop = time;
+                    for (int c = 0; c < 3; ++c) mk.pos[c] = ft[c];
+                }
+            } else if (s.kind == kTkRageAura) {
+                // Rage 100 Aura: crisp swirling hollow collar orbiting hero + threshold-crossing pulse ring on onset
+                if (s.tier >= 3u) {
+                    push_aura(ft, std::clamp(s.radius * 0.86f, 2.4f, 4.4f), std::clamp(s.radius * 1.12f, 3.8f, 5.6f),
+                              0.94f * inten, prim, tint, 2u);
+                }
+                if (onset_ok) {
+                    const float tr = std::clamp(s.radius * (0.52f + 0.14f * static_cast<float>(s.tier)), 2.0f, 4.2f);
+                    push_turbo(FogSourceKind::TurboRing, ft, tr, 0.65f, (0.58f + 0.16f * static_cast<float>(s.tier)) * inten, 1.0f,
+                               born_t, prim);
+                    start_flash(up, 20.0f, (0.34f + 0.12f * static_cast<float>(s.tier)) * inten, born_t, prim[0], prim[1], prim[2]);
+                    mk.seen = true; mk.last_onset = time; mk.last_drop = time;
+                }
+            } else if (s.kind == kTkFireShield || s.kind == kTkLightShield) {
+                // Fire Shield / Lightning Shield: swirling hollow elemental collar + burst on activation / hit flare
+                static constexpr float kFireShRgb[3]  = {1.00f, 0.44f, 0.12f};
+                static constexpr float kLightShRgb[3] = {0.34f, 0.82f, 1.00f};
+                const bool fire_sh = (s.kind == kTkFireShield);
+                const float* sh_rgb = fire_sh ? kFireShRgb : kLightShRgb;
+                push_aura(ft, std::clamp(s.radius * 0.90f, 2.6f, 4.8f), std::clamp(s.radius * 1.14f, 4.0f, 5.8f),
+                          0.98f * inten, sh_rgb, fire_sh ? gdl::rt::kTintFire : gdl::rt::kTintWarp, 2u);
+                if (first) {
+                    push_turbo(FogSourceKind::TurboRing, ft, std::clamp(s.radius * 0.72f, 2.5f, 4.5f), 0.72f, 0.96f * inten, 1.0f,
+                               born_t, sh_rgb);
+                    push_turbo(fire_sh ? FogSourceKind::TurboFlame : FogSourceKind::TurboFrost, ft, 2.0f, 0.55f, 0.82f * inten, 0.70f,
+                               born_t, sh_rgb);
+                    start_flash(up, 24.0f, 0.68f * inten, born_t, sh_rgb[0], sh_rgb[1], sh_rgb[2]);
+                    mk.seen = true; mk.last_onset = time; mk.last_drop = time;
+                    for (int c = 0; c < 3; ++c) mk.pos[c] = ft[c];
+                }
+            } else if (s.kind == kTkComboSetup) {
+                // Team Combo Setup: crisp swirling hollow collar orbiting hero + harmonic onset pulse ring
+                push_aura(ft, std::clamp(s.radius * 0.88f, 2.6f, 4.6f), 4.6f, 0.90f * inten, prim, tint, 2u);
+                if (first) {
+                    push_turbo(FogSourceKind::TurboRing, ft, std::clamp(s.radius * 0.68f, 2.4f, 4.0f), 0.72f, 0.84f * inten, 1.0f,
+                               born_t, prim);
+                    start_flash(up, 22.0f, 0.48f * inten, born_t, prim[0], prim[1], prim[2]);
+                    mk.seen = true; mk.last_onset = time; mk.last_drop = time;
+                    for (int c = 0; c < 3; ++c) mk.pos[c] = ft[c];
+                }
+            } else if (s.kind == kTkComboActive) {
+                // Active Team Combo: orbiting collar + moving elemental cloud wake along partner motion
+                push_aura(ft, std::clamp(s.radius * 0.86f, 2.5f, 4.5f), 4.5f, 0.84f * inten, prim, tint, 1u);
+                bool drop = first;
+                if (!drop && allow_step) {
+                    const float dx = ft[0] - mk.pos[0], dz = ft[2] - mk.pos[2];
+                    if (dx * dx + dz * dz >= 2.4f * 2.4f || (time - mk.last_drop) >= 0.36) drop = true;
+                }
+                if (drop) {
+                    push_turbo(ck, ft, std::clamp(s.radius * 0.45f, 1.6f, 2.9f), 0.58f, 0.86f * inten, 0.72f * lift,
+                               first ? born_t : time, cloud_rgb);
+                    mk.seen = true; if (first) mk.last_onset = time; mk.last_drop = time;
+                    for (int c = 0; c < 3; ++c) mk.pos[c] = ft[c];
+                }
+            } else if (s.kind == kTkReflectArmor || s.kind == kTkInvuln || s.kind == kTkInvulnGold) {
+                // Reflective Armor & Silver/Gold Invulnerability: tasteful lower-priority swirling collar
+                static constexpr float kReflRgb[3] = {0.62f, 0.88f, 1.00f};
+                static constexpr float kSilvRgb[3] = {0.86f, 0.92f, 1.00f};
+                static constexpr float kGoldRgb[3] = {1.00f, 0.88f, 0.36f};
+                const float* col = (s.kind == kTkInvulnGold) ? kGoldRgb : (s.kind == kTkInvuln) ? kSilvRgb : kReflRgb;
+                const uint32_t atint = (s.kind == kTkInvulnGold) ? gdl::rt::kTintFire : gdl::rt::kTintCold;
+                push_aura(ft, std::clamp(s.radius * 0.86f, 2.4f, 4.2f), 4.4f,
+                          (s.kind == kTkInvulnGold ? 0.72f : 0.58f) * inten, col, atint, 0u);
+            } else if (s.kind == kTkSuperShot || s.kind == kTkGauntletElec || s.kind == kTkGauntletAcid) {
+                // Super Shot & Boss Gauntlets: directional muzzle cloud + compact ring + flash
+                if (first) {
+                    const float mpt[3] = {ft[0] + fx * 2.4f, ft[1] + 0.6f, ft[2] + fz * 2.4f};
+                    static constexpr float kElecRgb[3] = {0.36f, 0.84f, 1.00f};
+                    static constexpr float kAcidRgb[3] = {0.36f, 1.00f, 0.22f};
+                    const float* mcol = (s.kind == kTkGauntletElec) ? kElecRgb : (s.kind == kTkGauntletAcid) ? kAcidRgb : prim;
+                    push_turbo(ck, mpt, std::clamp(s.radius * 0.54f, 1.7f, 3.2f), 0.65f, 1.00f * inten, 0.65f * lift,
+                               born_t, mcol, fx * 4.5f, fz * 4.5f);
+                    push_turbo(FogSourceKind::TurboRing, ft, std::clamp(s.radius * 0.58f, 2.0f, 3.6f), 0.68f, 0.85f * inten, 1.0f,
+                               born_t, mcol);
+                    start_flash(mpt, 24.0f, 0.64f * inten, born_t, mcol[0], mcol[1], mcol[2]);
+                    mk.seen = true; mk.last_onset = time; mk.last_drop = time;
+                    for (int c = 0; c < 3; ++c) mk.pos[c] = ft[c];
+                }
+            } else if (s.kind == kTkAntiDeathRevive) {
+                // Anti-Death Revive: dramatic golden celestial pillar + wide golden ring + mist blast + room flash
+                if (first) {
+                    static constexpr float kRevRgb[3] = {1.00f, 0.90f, 0.44f};
+                    push_turbo(FogSourceKind::TurboArcane, ft, 4.2f, 1.15f, 1.30f * inten, 1.45f, born_t, kRevRgb);
+                    push_turbo(FogSourceKind::TurboRing, ft, 4.8f, 1.08f, 1.24f * inten, 1.0f, born_t, kRevRgb);
+                    add_blast(ft, 16.0f, 0.55f * inten, born_t, 2.2f);
+                    start_flash(up, 46.0f, 0.98f * inten, born_t, kRevRgb[0], kRevRgb[1], kRevRgb[2]);
+                    mk.seen = true; mk.last_onset = time; mk.last_drop = time;
+                    for (int c = 0; c < 3; ++c) mk.pos[c] = ft[c];
+                }
+            } else if (s.kind == kTkTransformBurst) {
+                // Growth / Shrink / Pojo transform pop
+                if (first) {
+                    push_turbo(s.is_cartoon ? FogSourceKind::TurboComic : FogSourceKind::TurboArcane, ft, 2.8f,
+                               0.75f, 1.02f * inten, 0.95f * lift, born_t, prim);
+                    push_turbo(FogSourceKind::TurboRing, ft, 3.2f, 0.72f, 0.92f * inten, 1.0f, born_t, prim);
+                    start_flash(up, 24.0f, 0.62f * inten, born_t, prim[0], prim[1], prim[2]);
+                    mk.seen = true; mk.last_onset = time; mk.last_drop = time;
+                    for (int c = 0; c < 3; ++c) mk.pos[c] = ft[c];
+                }
+            } else if (s.kind == kTkPhoenix || s.kind == kTkSpeedBoost) {
+                // Light trailing wisp (only when turbo puff slots have free headroom so combat attacks always win)
+                if (turbo_puff_count_ + 1u < kTurboSlots) {
+                    bool drop = first;
+                    if (!drop && allow_step) {
+                        const float dx = ft[0] - mk.pos[0], dz = ft[2] - mk.pos[2];
+                        if (dx * dx + dz * dz >= 2.8f * 2.8f || (time - mk.last_drop) >= 0.36) drop = true;
+                    }
+                    if (drop) {
+                        push_turbo(ck, ft, 1.45f, 0.42f, 0.52f * inten, 0.45f * lift, first ? born_t : time, cloud_rgb);
+                        mk.seen = true; if (first) mk.last_onset = time; mk.last_drop = time;
+                        for (int c = 0; c < 3; ++c) mk.pos[c] = ft[c];
+                    }
+                }
+            }
+        }
+    }
+    void update_turbo(const FogTurboInput* sites, uint32_t count, float dt) {
+        const double t = last_ >= 0.0 ? last_ + static_cast<double>(std::max(dt, 0.0f)) : 0.0;
+        update_turbo(t, dt, false, 1.0f, sites, count);
+    }
+    // Feed active player Magic Potion attacks (Blast, Shot, Shield, Cast) to detonate volumetric elemental froxel clouds,
+    // sweeping ground shockwave tori, radial ground-mist blasts, and vivid elemental room flashes.
+    void update_magic(double time, float dt, bool cut, float wind_speed, const FogMagicInput* sites, uint32_t count) {
+        const bool restart = cut || time < last_ || time - last_ > 0.5;
+        if (restart) clear_for_restart();
+        if (!sites || count == 0) return;
+        const bool allow_step = (dt > 1e-4f) || restart;
+        static constexpr float kFlashRgb[4][3] = {
+            {1.00f, 0.54f, 0.16f}, // Fire
+            {0.46f, 0.84f, 1.00f}, // Electric
+            {1.00f, 0.92f, 0.54f}, // Light
+            {0.38f, 1.00f, 0.24f}, // Acid
+        };
+        static constexpr FogSourceKind kCloudKind[4] = {
+            FogSourceKind::MagicFire, FogSourceKind::MagicElec, FogSourceKind::MagicLight, FogSourceKind::MagicAcid
+        };
+        static constexpr FogSourceKind kRingKind[4] = {
+            FogSourceKind::MagicFireRing, FogSourceKind::MagicElecRing, FogSourceKind::MagicLightRing, FogSourceKind::MagicAcidRing
+        };
+        auto push_magic = [&](FogSourceKind k, const float at[3], float r0, float life_mul, float amt_mul, float climb_mul, double born_t) {
+            if (magic_puffs_.size() >= kMagicSlots) magic_puffs_.erase(magic_puffs_.begin());
+            Puff p;
+            p.r = recipe(k);
+            p.r.life *= life_mul;
+            p.r.amount *= amt_mul;
+            p.r.climb *= climb_mul;
+            p.kind = k;
+            for (int c = 0; c < 3; ++c) p.pos[c] = at[c];
+            p.r0 = std::clamp(r0, p.r.rmin, p.r.rmax);
+            p.born = born_t;
+            p.travel = fog_wind_travel(born_t, wind_speed);
+            magic_puffs_.push_back(p);
+        };
+        for (uint32_t i = 0; i < count; ++i) {
+            const FogMagicInput& m = sites[i];
+            const uint8_t el = m.element & 3u;
+            MagicMark& mk = magic_marks_[m.key];
+            const bool first = !mk.seen || m.onset;
+            const float up[3] = {m.feet[0], m.feet[1] + 3.2f, m.feet[2]};
+            const float init_age = std::max(std::min(m.age, 1.2f), (dt < 1e-4f) ? 0.16f : 0.0f);
+            const double born_t = first ? std::max(0.0, time - static_cast<double>(init_age)) : time;
+            if (m.mode == 0u) { // Magic Area Blast
+                if (first) {
+                    const float cloud_r = std::clamp(m.area_radius * 0.22f, 3.6f, 5.8f);
+                    const float ring_r  = std::clamp(m.area_radius * 0.26f, 4.0f, 6.2f);
+                    push_magic(kCloudKind[el], m.feet, cloud_r, 1.0f, 1.18f, m.lift, born_t);
+                    push_magic(kRingKind[el], m.feet, ring_r, 1.0f, 1.15f, 1.0f, born_t);
+                    add_blast(m.feet, std::clamp(m.area_radius * 0.85f, 12.0f, 22.0f), 0.56f, born_t, 2.4f);
+                    start_flash(up, std::clamp(m.area_radius * 1.9f, 32.0f, 52.0f),
+                                el == 2u ? 1.02f : el == 1u ? 0.96f : 0.88f, born_t,
+                                kFlashRgb[el][0], kFlashRgb[el][1], kFlashRgb[el][2]);
+                    mk.seen = true;
+                    mk.second_flash = false;
+                    mk.last_drop = time;
+                    for (int k = 0; k < 3; ++k) mk.pos[k] = m.feet[k];
+                } else if (allow_step && el == 1u && !mk.second_flash && m.age >= 0.16f && m.age < 0.45f) {
+                    // Electric storm crackle secondary flash
+                    mk.second_flash = true;
+                    start_flash(up, 38.0f, 0.72f, time, 0.62f, 0.88f, 1.00f);
+                }
+            } else if (m.mode == 1u) { // Thrown Magic Shot — volumetric smoke wake trail
+                bool drop = first;
+                if (!drop && allow_step) {
+                    const float dx = m.pos[0] - mk.pos[0], dz = m.pos[2] - mk.pos[2];
+                    if (dx * dx + dz * dz >= 1.8f * 1.8f || (time - mk.last_drop) >= 0.13) drop = true;
+                }
+                if (drop) {
+                    push_magic(kCloudKind[el], m.pos, 2.0f, 0.48f, 0.82f, 0.45f, time);
+                    if (first) start_flash(m.pos, 20.0f, 0.58f, born_t, kFlashRgb[el][0], kFlashRgb[el][1], kFlashRgb[el][2]);
+                    mk.seen = true;
+                    mk.last_drop = time;
+                    for (int k = 0; k < 3; ++k) mk.pos[k] = m.pos[k];
+                }
+            } else if (m.mode == 2u) { // Turbo+Magic Shield Ring — onset shockwave torus + moving wake
+                if (first) {
+                    push_magic(kRingKind[el], m.feet, std::clamp(m.radius * 0.72f, 2.8f, 4.8f), 0.85f, 1.05f, 1.0f, born_t);
+                    add_blast(m.feet, std::clamp(m.radius * 1.8f, 7.0f, 13.0f), 0.40f, born_t, 1.5f);
+                    start_flash(up, 28.0f, 0.76f, born_t, kFlashRgb[el][0], kFlashRgb[el][1], kFlashRgb[el][2]);
+                    mk.seen = true;
+                    mk.last_drop = time;
+                    for (int k = 0; k < 3; ++k) mk.pos[k] = m.feet[k];
+                } else if (allow_step) {
+                    const float dx = m.feet[0] - mk.pos[0], dz = m.feet[2] - mk.pos[2];
+                    if (dx * dx + dz * dz >= 2.6f * 2.6f || (time - mk.last_drop) >= 0.52) {
+                        push_magic(kCloudKind[el], m.feet, 2.2f, 0.45f, 0.65f, 0.55f, time);
+                        mk.last_drop = time;
+                        for (int k = 0; k < 3; ++k) mk.pos[k] = m.feet[k];
+                    }
+                }
+            } else if (m.mode == 3u) { // Cast Flash / Wind-up
+                if (first) {
+                    push_magic(kCloudKind[el], m.feet, 2.5f, 0.42f, 0.72f, 0.65f, born_t);
+                    start_flash(up, 24.0f, 0.66f, born_t, kFlashRgb[el][0], kFlashRgb[el][1], kFlashRgb[el][2]);
+                    mk.seen = true;
+                    mk.last_drop = time;
+                    for (int k = 0; k < 3; ++k) mk.pos[k] = m.feet[k];
+                }
+            }
+        }
+        if (magic_marks_.size() > 32) {
+            for (auto it = magic_marks_.begin(); it != magic_marks_.end();)
+                it = (time - it->second.last_drop > 6.0) ? magic_marks_.erase(it) : std::next(it);
+        }
+    }
     // Feed fresh bloody enemy deaths and kamikaze detonations each frame before update() to detonate volumetric mist clouds & shockwaves.
     void update_blood_mist(double time, float dt, bool cut, float wind_speed, const std::vector<gdl::scene::GoreBurst>& bursts, unsigned gore_level = 5u) {
         const bool gore_on = gore_level != 0u;
@@ -722,6 +1263,18 @@ public:
             if ((time - blood_puffs_[i].born) >= blood_puffs_[i].r.life) { blood_puffs_.erase(blood_puffs_.begin() + i); continue; }
             ++i;
         }
+        for (size_t i = 0; i < magic_puffs_.size();) {
+            if ((time - magic_puffs_[i].born) >= magic_puffs_[i].r.life) { magic_puffs_.erase(magic_puffs_.begin() + i); continue; }
+            ++i;
+        }
+        for (uint32_t i = 0u; i < turbo_puff_count_;) {
+            if ((time - turbo_puffs_[i].born) >= turbo_puffs_[i].r.life) {
+                for (uint32_t j = i + 1u; j < turbo_puff_count_; ++j) turbo_puffs_[j - 1u] = turbo_puffs_[j];
+                --turbo_puff_count_;
+                continue;
+            }
+            ++i;
+        }
         events_out(time, out);
         covered_.clear();
         if (!(amount > 0.0f)) return;
@@ -758,14 +1311,22 @@ public:
                 }
             }
         }
-        // the youngest kSlots puffs (they are the thickest), in place of the farthest sources when the list is full (never clear zones)
-        uint32_t clear_slots = 0;
-        while (clear_slots < out.source_count && out.sources[clear_slots].ground < 0.0f) ++clear_slots;
+        // the youngest puffs (they are the thickest), in place of the farthest sources when the list is full (never clear zones or active collars)
+        uint32_t kept_slots = 0;
+        while (kept_slots < out.source_count &&
+               (out.sources[kept_slots].ground < 0.0f ||
+                out.sources[kept_slots].style == gdl::rt::kSmokeMagicShield ||
+                out.sources[kept_slots].style == gdl::rt::kSmokeTurboAura ||
+                out.sources[kept_slots].style == gdl::rt::kSmokeDeath)) ++kept_slots;
+        const bool auras_fresh = turbo_aura_count_ > 0u && std::fabs(time - turbo_aura_time_) <= 0.25;
+        const uint32_t nmagic = std::min<uint32_t>(kMagicSlots, static_cast<uint32_t>(magic_puffs_.size()));
+        const uint32_t nturbo = std::min<uint32_t>(kTurboSlots, turbo_puff_count_);
+        const uint32_t naura  = auras_fresh ? std::min<uint32_t>(kTurboAuraSlots, turbo_aura_count_) : 0u;
         const uint32_t ndeath = std::min<uint32_t>(kDeathSlots, static_cast<uint32_t>(death_puffs_.size()));
         const uint32_t nblood = std::min<uint32_t>(kBloodSlots, static_cast<uint32_t>(blood_puffs_.size()));
         const uint32_t n = std::min<uint32_t>(kSlots, static_cast<uint32_t>(puffs_.size()));
         const uint32_t nd = std::min<uint32_t>(kDustSlots, static_cast<uint32_t>(dust_.size()));   // fog events pass: footstep dust, its own slots
-        const uint32_t total_puffs = std::min<uint32_t>(std::min<uint32_t>(10u, 16u - clear_slots), n + nd + ndeath + nblood);
+        const uint32_t total_puffs = std::min<uint32_t>(std::min<uint32_t>(12u, 16u - kept_slots), nmagic + nturbo + naura + n + nd + ndeath + nblood);
         out.source_count = std::min<uint32_t>(out.source_count, 16u - total_puffs);
         // fog sources pass: the smoke cards the fog draws this frame (scene_gpu_fx.inl hides those cards and their particles)
         for (uint32_t i = 0; i < out.source_count; ++i) {
@@ -778,7 +1339,7 @@ public:
         const auto draw = [&](const Puff& p) {
             if (out.source_count >= 16u) return;
             const Recipe& r = p.r;
-            const float t = static_cast<float>(time - p.born), a01 = t / r.life;
+            const float t = std::max(0.0f, static_cast<float>(time - p.born)), a01 = std::clamp(t / r.life, 0.0f, 1.0f);
             const float drift = static_cast<float>(fog_wind_travel(time, wind_speed) - p.travel) * r.drift;
             gdl::rt::FogSource s;
             s.radius = p.r0 * (1.0f + r.swell * a01);
@@ -798,6 +1359,33 @@ public:
             if (p.has_custom_rgb) for (int k = 0; k < 3; ++k) s.custom_rgb[k] = p.custom_rgb[k];
             out.sources[out.source_count++] = s;
         };
+        for (size_t i = magic_puffs_.size(); i-- > 0 && out.source_count < 16u;) draw(magic_puffs_[i]);
+        for (uint32_t i = turbo_puff_count_; i-- > 0u && out.source_count < 16u;) draw(turbo_puffs_[i]);
+        if (auras_fresh) {
+            for (uint32_t i = 0u; i < turbo_aura_count_ && out.source_count < 16u; ++i) {
+                const LiveAura& la = turbo_auras_[i];
+                bool dup = false;
+                for (uint32_t k = 0u; k < out.source_count; ++k) {
+                    if (out.sources[k].style == gdl::rt::kSmokeTurboAura || out.sources[k].style == gdl::rt::kSmokeMagicShield) {
+                        const float dx = out.sources[k].pos[0] - la.pos[0], dz = out.sources[k].pos[2] - la.pos[2];
+                        if (dx * dx + dz * dz < 2.25f) { dup = true; break; }
+                    }
+                }
+                if (dup) continue;
+                gdl::rt::FogSource s;
+                s.pos[0] = la.pos[0]; s.pos[1] = la.pos[1] - 0.20f; s.pos[2] = la.pos[2];
+                s.radius = la.radius;
+                s.ground = 0.26f * la.intensity;
+                s.air = 0.34f * la.intensity;
+                s.plume = 1.40f * la.intensity * amount;   // positive: upright hollow collar (rt_fog.hlsl)
+                s.plume_height = la.height;
+                s.style = gdl::rt::kSmokeTurboAura;
+                s.tint = la.tint;
+                s.has_custom_rgb = true;
+                for (int c = 0; c < 3; ++c) s.custom_rgb[c] = la.rgb[c];
+                out.sources[out.source_count++] = s;
+            }
+        }
         for (size_t i = death_puffs_.size(); i-- > 0 && out.source_count < 16u;) draw(death_puffs_[i]);
         for (size_t i = blood_puffs_.size(); i-- > 0 && out.source_count < 16u;) draw(blood_puffs_[i]);
         for (size_t i = puffs_.size(); i-- > 0 && used < n && out.source_count < 16u; ++used) draw(puffs_[i]);
@@ -867,6 +1455,38 @@ private:
             return {6.2f, 1.0f, 1.45f, 2.85f, 1.45f, 0.60f, 1.65f, 0.575f, 0.55f, 0.16f, 0.38f, gdl::rt::kSmokeDeathTrail, 0.0f, 0.1f};
         case FogSourceKind::BloodMist:                                    // Enemy death: billowing blood mist in enemy's blood colour
             return {1.65f, 0.52f, 0.85f, 2.15f, 1.35f, 0.45f, 0.65f, 0.42f, 0.50f, 0.06f, 0.12f, gdl::rt::kSmokeBloodMist, 0.45f, 0.1f};
+        // Magic potion attacks: dramatic volumetric elemental froxel clouds & wide expanding ground shockwave tori
+        case FogSourceKind::MagicFire:
+            return {4.2f, 1.0f, 1.8f, 6.2f, 1.48f, 1.2f, 4.6f, 1.45f, 0.75f, 0.08f, 0.18f, gdl::rt::kSmokeMagicFire, 0.0f, 0.1f};
+        case FogSourceKind::MagicFireRing:
+            return {2.05f, 1.0f, 2.2f, 6.6f, 1.60f, 0.45f, 0.45f, 1.15f, 0.15f, 0.06f, 0.06f, gdl::rt::kSmokeMagicFireRing, 0.0f, 0.1f};
+        case FogSourceKind::MagicElec:
+            return {3.8f, 1.0f, 1.8f, 6.0f, 1.42f, 1.4f, 4.2f, 1.42f, 0.70f, 0.06f, 0.16f, gdl::rt::kSmokeMagicElec, 0.0f, 0.1f};
+        case FogSourceKind::MagicElecRing:
+            return {1.90f, 1.0f, 2.2f, 6.4f, 1.65f, 0.50f, 0.40f, 1.18f, 0.15f, 0.05f, 0.05f, gdl::rt::kSmokeMagicElecRing, 0.0f, 0.1f};
+        case FogSourceKind::MagicLight:
+            return {4.4f, 1.0f, 1.9f, 6.4f, 1.50f, 1.6f, 5.2f, 1.40f, 0.55f, 0.08f, 0.22f, gdl::rt::kSmokeMagicLight, 0.0f, 0.1f};
+        case FogSourceKind::MagicLightRing:
+            return {2.15f, 1.0f, 2.2f, 6.8f, 1.62f, 0.55f, 0.60f, 1.20f, 0.12f, 0.06f, 0.08f, gdl::rt::kSmokeMagicLightRing, 0.0f, 0.1f};
+        case FogSourceKind::MagicAcid:
+            return {5.4f, 1.0f, 2.0f, 6.5f, 1.38f, 0.35f, 1.6f, 1.55f, 0.48f, 0.10f, 0.34f, gdl::rt::kSmokeMagicAcid, 0.0f, 0.1f};
+        case FogSourceKind::MagicAcidRing:
+            return {2.30f, 1.0f, 2.3f, 6.6f, 1.55f, 0.32f, 0.25f, 1.22f, 0.14f, 0.08f, 0.10f, gdl::rt::kSmokeMagicAcidRing, 0.0f, 0.1f};
+        // Turbo / Team Combo / Breath / Power-Up volumetric froxel clouds, ground shockwave tori & orbiting collars
+        case FogSourceKind::TurboFlame:
+            return {3.4f, 1.0f, 1.3f, 6.0f, 1.46f, 1.05f, 3.9f, 1.42f, 0.70f, 0.07f, 0.16f, gdl::rt::kSmokeTurboFlame, 0.0f, 0.1f};
+        case FogSourceKind::TurboFrost:
+            return {3.2f, 1.0f, 1.3f, 5.8f, 1.42f, 0.95f, 3.2f, 1.35f, 0.85f, 0.06f, 0.14f, gdl::rt::kSmokeTurboFrost, 0.0f, 0.1f};
+        case FogSourceKind::TurboArcane:
+            return {3.8f, 1.0f, 1.3f, 6.0f, 1.48f, 1.25f, 4.5f, 1.38f, 0.58f, 0.07f, 0.20f, gdl::rt::kSmokeTurboArcane, 0.0f, 0.1f};
+        case FogSourceKind::TurboVenom:
+            return {4.6f, 1.0f, 1.4f, 6.2f, 1.38f, 0.35f, 1.5f, 1.48f, 0.48f, 0.09f, 0.30f, gdl::rt::kSmokeTurboVenom, 0.0f, 0.1f};
+        case FogSourceKind::TurboComic:
+            return {3.0f, 1.0f, 1.3f, 5.6f, 1.44f, 0.90f, 3.1f, 1.36f, 0.65f, 0.05f, 0.18f, gdl::rt::kSmokeTurboComic, 0.0f, 0.1f};
+        case FogSourceKind::TurboRing:
+            return {1.85f, 1.0f, 1.8f, 6.6f, 1.62f, 0.42f, 0.36f, 1.18f, 0.14f, 0.05f, 0.06f, gdl::rt::kSmokeTurboRing, 0.0f, 0.1f};
+        case FogSourceKind::TurboAura:
+            return {1.20f, 1.0f, 1.6f, 5.2f, 0.35f, 0.40f, 0.45f, 1.15f, 0.05f, 0.08f, 0.25f, gdl::rt::kSmokeTurboAura, 0.0f, 0.1f};
         default:                                                          // standard explosions and burning impacts (fireballs, small blasts)
             return {3.0f, 0.36f, 1.15f, 2.5f, 1.28f, 1.1f, 2.5f, 1.20f, 0.8f, 0.14f, 0.08f, gdl::rt::kSmokeFireBlast};
         }
@@ -1041,11 +1661,23 @@ private:
     struct Blast { gdl::rt::FogBlast b; double born = 0.0; float life = 1.0f; };
     struct HeroState { bool present = false; float feet[3] = {}; float centre_y = 0.0f; float fall = 0.0f, speed = 0.0f, side = 1.0f; double step = -10.0, landed = -10.0; };
     struct DeathMark { bool seen = false; float pos[3] = {}; double last_drop = -10.0; };
+    struct MagicMark { bool seen = false; bool second_flash = false; float pos[3] = {}; double last_drop = -10.0; };
+    struct TurboMark { bool used = false, seen = false; uint64_t key = 0u; uint32_t step = 0u; float pos[3] = {}; double last_drop = -10.0, last_onset = -10.0; };
+    struct LiveAura { float pos[3] = {}; float radius = 3.2f, height = 4.6f, intensity = 1.0f; float rgb[3] = {1.0f, 1.0f, 1.0f}; uint32_t tint = gdl::rt::kTintNone; uint8_t priority = 0u; };
+    static constexpr uint32_t kMaxTurboMarks = 32u;
     std::vector<Puff> dust_;
     std::vector<Puff> death_puffs_;
     std::unordered_map<uint64_t, DeathMark> death_marks_;
     std::vector<Puff> blood_puffs_;
     std::unordered_map<uint64_t, double> blood_seen_;
+    std::vector<Puff> magic_puffs_;
+    std::unordered_map<uint64_t, MagicMark> magic_marks_;
+    std::array<Puff, kTurboSlots> turbo_puffs_{};
+    uint32_t turbo_puff_count_ = 0u;
+    std::array<LiveAura, kTurboAuraSlots> turbo_auras_{};
+    uint32_t turbo_aura_count_ = 0u;
+    double turbo_aura_time_ = -10.0;
+    std::array<TurboMark, kMaxTurboMarks> turbo_marks_{};
     std::vector<Blast> blasts_;
     // A cut/restart empties everything once per frame: update_death() and update_blood_mist() run before update() with
     // the same restart test, so what they add on that frame must survive update()'s own clear.
@@ -1053,7 +1685,7 @@ private:
     void clear_for_restart() {
         if (restart_cleared_) return;
         restart_cleared_ = true;
-        puffs_.clear(); tracks_.clear(); dust_.clear(); death_puffs_.clear(); death_marks_.clear(); blood_puffs_.clear(); blood_seen_.clear(); blasts_.clear(); flash_peak_ = 0.0f; heroes_known_ = false;
+        puffs_.clear(); tracks_.clear(); dust_.clear(); death_puffs_.clear(); death_marks_.clear(); blood_puffs_.clear(); blood_seen_.clear(); magic_puffs_.clear(); magic_marks_.clear(); turbo_puff_count_ = 0u; turbo_aura_count_ = 0u; for (TurboMark& tm : turbo_marks_) tm = TurboMark{}; blasts_.clear(); flash_peak_ = 0.0f; heroes_known_ = false;
     }
     HeroState hero_[4];
     bool heroes_known_ = false;

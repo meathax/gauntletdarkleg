@@ -23,6 +23,7 @@
 #include "ui/split_hud.h"
 #include "ui/perf_overlay.h"
 #include "scene_render/camera_rig_signal.h"
+#include "first_person.h"
 #include "ui/achievement_toasts.h"
 #include "ui_sounds.h"
 #include "audio_master_bus.h"
@@ -48,6 +49,7 @@
 #include "lan_multiplayer.h"
 #include "gpu/presenter.h"
 #include "gpu/presenter_picture.h"
+#include "ui/screen_transition.h"
 #include "hero_roster.h"
 #ifdef _WIN32
 #include "game_icon.h"
@@ -252,143 +254,7 @@ struct Platform::Impl {
     // effects. Window size and mode, vsync, audio and controls stay as they are. Nothing is saved: the settings
     // file and the menu keep the player's settings, and opening the menu returns to them first.
     bool stock_view=false;
-    // Seamless transition across major screen and level switches after the main menu
-    // (Character Select 0x400A -> Journey Select 0x400C -> Rune/Level Map 0x400D/0x400E -> Level 0x400F / Shop 0x4012):
-    // masks disk loads and first-frame scene preparation, then lifts as soon as the presenter has actually shown
-    // the new screen (disabled in stock arcade view). With the D3D12 presenter the old screen's last picture is
-    // held (presenter_picture.h "Picture hold"), drifts slowly towards the viewer while the game loads, and
-    // cross-fades into the new screen: no black, no frozen frame, no cut. Without it: a dip through black.
-    struct ScreenTransition {
-        enum Phase { Idle, FadeOut, Hold, FadeIn };
-        Phase phase = Idle;
-        uint32_t last_state = 0;
-        uint32_t target_state = 0;
-        double start_at = 0, t0 = 0, hold_since = 0, last_tick = 0;
-        double fade_elapsed = 0;       // hitch-clamped clock so FadeOut/FadeIn never jump after a load spike
-        uint64_t start_shown_b = 0;
-        int smooth_frames = 0;         // consecutive smooth frames in Hold once the new scene is ready
-        float alpha = 0.0f;
-        float fade_from = 0.0f;
-        uint64_t hold_id = 0;          // the held picture of this transition (0: dip through black)
-        double began = 0;              // when the picture was held (drift clock)
-        static constexpr double kFadeOut = 0.16;
-        static constexpr double kFadeIn  = 0.28;
-        static constexpr double kPlayFadeOut = 0.22;  // smooth dip to black entering gameplay (shop / stage select -> map)
-        static constexpr double kPlayFadeIn  = 0.56;  // gentle ease-in reveal once the map is loaded and frame-paced
-        static constexpr double kCrossFade = 0.45;
-        bool held() const { return hold_id && gdl::gpu::picture::hold_valid(hold_id); }
-        bool into_gameplay() const { return target_state == 0x400Fu; }
-        // The held picture's slow push towards the viewer: 0 at the hold, eases to 1 over ~3 s and keeps creeping.
-        float drift(double now) const {
-            const double t = std::max(0.0, now - began);
-            return float(1.0 - std::exp(-t / 1.6));
-        }
-        static constexpr double kMaxHold = 3.20;
-        static float smooth(double x) {
-            const float t = float(std::clamp(x, 0.0, 1.0));
-            return t * t * t * (t * (t * 6.0f - 15.0f) + 10.0f);  // quintic smootherstep for silky ease-in/out
-        }
-        static bool is_major_screen(uint32_t s) {
-            return s == 0x400Au || s == 0x400Cu || s == 0x400Du || s == 0x400Eu || s == 0x400Fu || s == 0x4012u;
-        }
-        static bool should_transition(uint32_t from, uint32_t to) {
-            if (from == to || !is_major_screen(from) || !is_major_screen(to)) return false;
-            // Character Select -> Journey Select, and all major screen/map/level/shop switches thereafter.
-            if (from == 0x400Au) return to == 0x400Cu || to == 0x400Du || to == 0x400Eu || to == 0x400Fu;
-            return to != 0x400Au;
-        }
-        bool active() const { return phase != Idle && alpha > 0.002f; }
-        float update(double now, uint32_t guest_state, bool enabled) {
-            if (!enabled) {
-                last_state = guest_state;
-                last_tick = now;
-                phase = Idle;
-                alpha = 0.0f;
-                fade_elapsed = 0.0;
-                smooth_frames = 0;
-                hold_id = 0;
-                return 0.0f;
-            }
-            const double raw_dt = (last_tick > 0.0 && now >= last_tick) ? (now - last_tick) : 0.016;
-            last_tick = now;
-            // Clamp per-tick fade step so a single loading hitch cannot snap the curtain open or shut in one frame.
-            const double step_dt = std::min(raw_dt, 0.033);
-
-            if (should_transition(last_state, guest_state)) {
-                target_state = guest_state;
-                start_shown_b = gdl::gpu::picture::shown_b.load(std::memory_order_acquire);
-                smooth_frames = 0;
-                const bool use_black_dip = (guest_state == 0x400Fu);
-                if (phase == Idle || phase == FadeIn) {
-                    fade_from = alpha;
-                    phase = FadeOut;
-                    start_at = t0 = hold_since = now;
-                    fade_elapsed = 0.0;
-                    if (use_black_dip) {
-                        // Entering gameplay (from shop, stage select, realm map, etc.): clean fade to black,
-                        // hold until the map is fully loaded and settled, then ease smoothly into gameplay.
-                        hold_id = 0;
-                    } else if (!(hold_id && alpha > 0.002f)) {
-                        // Menu-to-menu transitions keep the held-picture cross-fade.
-                        hold_id = gdl::gpu::picture::request_hold();
-                        began = now;
-                    }
-                } else {
-                    // Already fading out or holding: extend hold seamlessly for the chained screen.
-                    if (use_black_dip) hold_id = 0;
-                    start_at = hold_since = now;
-                }
-            }
-            last_state = guest_state;
-            if (phase == FadeOut && hold_id) {
-                // Held picture: it is the picture already on screen, so it covers at once (nothing to fade to).
-                if (held()) { phase = Hold; hold_since = now; alpha = 1.0f; smooth_frames = 0; }
-                else if (now - t0 > 0.25) { hold_id = 0; fade_elapsed = 0.0; }  // no copy arrived: dip through black instead
-                else alpha = fade_from;
-            }
-            if (phase == FadeOut && !hold_id) {
-                fade_elapsed += step_dt;
-                const double dur = into_gameplay() ? kPlayFadeOut : kFadeOut;
-                const double u = fade_elapsed / dur;
-                alpha = fade_from + (1.0f - fade_from) * smooth(u);
-                if (u >= 1.0) { phase = Hold; hold_since = now; alpha = 1.0f; smooth_frames = 0; }
-            }
-            if (phase == Hold) {
-                alpha = 1.0f;
-                namespace pic = gdl::gpu::picture;
-                const int64_t t_ns = pic::now_ns();
-                const int64_t start_ns = t_ns - int64_t((now - start_at) * 1e9);
-                const uint64_t needed_frames = into_gameplay() ? 5u : 1u;
-                bool ready = false;
-                if (guest_state != target_state) {
-                    ready = true;
-                } else if (pic::taken_ns.load(std::memory_order_relaxed) > start_ns - 1000000000) {
-                    ready = pic::shown_state.load(std::memory_order_relaxed) == target_state &&
-                            pic::shown_b.load(std::memory_order_acquire) >= start_shown_b + needed_frames;
-                } else if (pic::a_content_ns.load(std::memory_order_relaxed) > start_ns - 1000000000) {
-                    ready = pic::a_resume_ns.load(std::memory_order_relaxed) > start_ns;
-                } else {
-                    ready = (now - hold_since) >= 0.30;
-                }
-                if (into_gameplay()) {
-                    // Wait for both a brief settle beat AND 2 consecutive non-stuttering frames so first-frame
-                    // texture/mesh/pipeline uploads finish invisibly behind the black curtain.
-                    if (ready && raw_dt < 0.050) ++smooth_frames;
-                    else if (!ready) smooth_frames = 0;
-                    ready = ready && smooth_frames >= 2 && (now - hold_since) >= 0.24;
-                }
-                if (ready || (now - start_at) >= kMaxHold) { phase = FadeIn; t0 = now; fade_elapsed = 0.0; }
-            }
-            if (phase == FadeIn) {
-                fade_elapsed += step_dt;
-                const double dur = hold_id ? kCrossFade : (into_gameplay() ? kPlayFadeIn : kFadeIn);
-                const double u = fade_elapsed / dur;
-                alpha = 1.0f - smooth(u);
-                if (u >= 1.0) { phase = Idle; alpha = 0.0f; hold_id = 0; fade_elapsed = 0.0; }
-            }
-            return alpha;
-        }
-    } journey_transition;
+    ScreenTransition journey_transition;
     PcSettings stock_mine;
     static inline bool native_grid_view=false;   // read by apply_presentation_stages
     // Split-screen co-op (runtime/splitscreen.h, Platform::set_split_mode): the panes are drawn by the scene renderer, so
@@ -438,6 +304,8 @@ struct Platform::Impl {
     // A (South) held since it gave the arcade START: its normal action stays
     // off until it is released, so a join press never becomes a Fight press.
     std::array<bool,4> south_latch{};
+    std::array<bool,4> view_held{}, view_reserved{}, fp_mapped{};
+    unsigned view_mask=0;
     // ---- Player slot on the character select (docs/pc_front_end.md "Player slot"; profile_play.h move_player).
     // LB / RB of a choosing player's controller moves that player to the next free slot (P1..P4: the colour, the
     // HUD corner). The game's record moves at the select screen's next frame; the controller then follows it, and
@@ -658,6 +526,8 @@ struct Platform::Impl {
     std::string hint_binding(int p,health_hint::Device device) {
         const size_t c=cfg_route[size_t(p)];
         const bool pad=device==health_hint::Device::Xbox||device==health_hint::Device::PlayStation||device==health_hint::Device::Nintendo;
+        if(pad && view_reserved[p] && settings.gamepad_bindings[c][9]=="north")
+            return shoulder_free(p,0)?"left_shoulder":"";
         return pad?settings.gamepad_bindings[c][9]:settings.keys[c][9];
     }
     health_hint::Device hint_device(int p) {
@@ -1277,6 +1147,7 @@ struct Platform::Impl {
     double audio_window_frames=0,audio_window_s=0,audio_production=1.0;
     int audio_slow_windows=0,audio_fast_windows=0;bool audio_follow=false;
     std::vector<float> audio_ramp_buf,audio_silence_buf;
+    float audio_last_frame[8]={};bool audio_has_last=false;
     // Scratch buffers for DCS stem conversion on the simulation thread.
     std::vector<float> dcs_music_buf,dcs_voice_buf;
     // Cached playback device list (guarded by audio_device_mutex, refreshed on SDL_EVENT_AUDIO_DEVICE_ADDED/REMOVED).
@@ -1772,7 +1643,7 @@ struct Platform::Impl {
         gdl::gpu::picture::hold_supported.store(true,std::memory_order_relaxed);   // this is the presenter's overlay path
         journey_transition.update(now_s,guest_state,jt_enabled);
         const uint64_t hud_now=SDL_GetTicks();
-        const bool wanted=(menu&&menu->is_open())||front.active()||front.transition_active()||journey_transition.active()||loading_text::visible()||settings.show_performance||diagnostics.on()||(!focused&&!input_without_focus)||screen||!multiplayer_toasts.empty()||!achievement_queue.empty()||
+        const bool wanted=view_mask||(menu&&menu->is_open())||front.active()||front.transition_active()||journey_transition.active()||loading_text::visible()||settings.show_performance||diagnostics.on()||(!focused&&!input_without_focus)||screen||!multiplayer_toasts.empty()||!achievement_queue.empty()||
                           health_hint::wanted(hud_now)||companion_cue.active(hud_now)||split_hud::wanted()||hero_overlay::select_wanted()||quality_plaque_active()||movies->active();
         if(!wanted) {
             if(overlay_shown){presenter->set_overlay(nullptr);overlay_shown=false;last_overlay_valid=false;}
@@ -2054,9 +1925,16 @@ struct Platform::Impl {
             const auto &axis=event.gaxis;
             if(axis.axis!=SDL_GAMEPAD_AXIS_LEFT_TRIGGER&&axis.axis!=SDL_GAMEPAD_AXIS_RIGHT_TRIGGER)return;
             const int p=player_of(axis.which);
-            if(p<0)return;
+            if(p<0||fp_mapped[p])return;
             auto &order=axis.axis==SDL_GAMEPAD_AXIS_LEFT_TRIGGER?rally[p].regroup:rally[p].send;
             order.note_trigger(axis.value,online_seat(p));
+        }else if(event.type==SDL_EVENT_GAMEPAD_BUTTON_DOWN||event.type==SDL_EVENT_GAMEPAD_BUTTON_UP) {
+            const int p=player_of(event.gbutton.which);
+            if(p<0||!fp_mapped[p]||(!focused&&!input_without_focus))return;
+            const auto b=event.gbutton.button;
+            if(b!=SDL_GAMEPAD_BUTTON_SOUTH&&b!=SDL_GAMEPAD_BUTTON_WEST)return;
+            auto &order=b==SDL_GAMEPAD_BUTTON_WEST?rally[p].regroup:rally[p].send;
+            order.note_trigger(event.type==SDL_EVENT_GAMEPAD_BUTTON_DOWN?32767:0,online_seat(p));
         }else if((event.type==SDL_EVENT_KEY_DOWN||event.type==SDL_EVENT_KEY_UP)&&!event.key.repeat&&focused) {
             const auto key=event.key.scancode;
             if(key==SDL_SCANCODE_UNKNOWN)return;
@@ -2088,8 +1966,19 @@ struct Platform::Impl {
         const bool host_controls=(focused||input_without_focus)&&!release_latch&&!settings_only&&
             !(menu&&menu->is_open())&&!front.active()&&!screen;
         // Companion orders (LT/RT, R/T): offline play only, a party has no companions to call.
-        const bool rally_live=host_controls&&!party_view&&(status&Platform::StatusValid)&&!movies->active()&&
+        const bool view_live=host_controls&&(status&Platform::StatusValid)&&!movies->active()&&
             !front.transition_active()&&!journey_transition.active()&&!loading_text::visible();
+        const bool rally_live=view_live&&!party_view;
+        const unsigned joined=(select_players.load(std::memory_order_relaxed)>>16)&15u;
+        const unsigned local=party_view ? gdl::scene_render::split::g_view_mask.load() : 15u;
+        const unsigned seats=fp::eligible(humans,joined&~unsigned(ai_seats.load(std::memory_order_relaxed)),own_cameras,local);
+        const bool eligible=(settings.scene_source||split_mode.load())&&!stock_view&&presenter&&
+            (status&Platform::StatusGameRunning)&&hero_roster::game_state()==0x400Fu;
+        view_mask &= eligible ? seats : 0u;
+        fp::paused.store(!host_controls||movies->active(),std::memory_order_relaxed);
+        fp::sensitivity.store(settings.look_sensitivity*.01f,std::memory_order_relaxed);
+        fp::deadzone.store(settings.look_deadzone*.01f,std::memory_order_relaxed);
+        fp::fov.store(settings.first_person_fov,std::memory_order_relaxed);
         for(unsigned p=0;p<4;++p) {
             auto &s=raw_input[p];s={};
             auto *d=device(assigned[p]);SDL_Gamepad *pad=d?d->pad:nullptr;s.connected=pad!=nullptr;
@@ -2099,6 +1988,26 @@ struct Platform::Impl {
             const unsigned c=cfg_route[p];   // whose controls: a player who changed slot keeps their own
             const bool route=seated&&remap&&(status&Platform::StatusValid)&&((status>>guest_player)&1u);
             const bool south=pad&&SDL_GetGamepadButton(pad,SDL_GAMEPAD_BUTTON_SOUTH);
+            const bool north=pad&&SDL_GetGamepadButton(pad,SDL_GAMEPAD_BUTTON_NORTH);
+            const bool west=pad&&SDL_GetGamepadButton(pad,SDL_GAMEPAD_BUTTON_WEST);
+            const int lt=pad?SDL_GetGamepadAxis(pad,SDL_GAMEPAD_AXIS_LEFT_TRIGGER):0;
+            const int rt=pad?SDL_GetGamepadAxis(pad,SDL_GAMEPAD_AXIS_RIGHT_TRIGGER):0;
+            const unsigned bit=seated ? 1u<<guest_player : 0u;
+            const bool can_view=eligible&&pad&&(seats&bit&fp::available.load());
+            // Keep Y consumed through release even if another player joins mid-press.
+            view_reserved[p]=can_view||(north&&view_reserved[p]);
+            if(can_view&&view_live&&north&&!view_held[p])view_mask^=bit;
+            if(!pad)view_mask&=~bit;
+            view_held[p]=north;
+            const bool first=can_view&&(view_mask&bit);
+            if(party_view && first && (fp::active.load()&bit))
+                s.eye_heading=fp::encode_heading(fp::views[guest_player].yaw.load());
+            if(first!=fp_mapped[p]){
+                fp_mapped[p]=first;
+                rally[p].regroup.trigger_edge=rally[p].send.trigger_edge=-1;
+                rally[p].regroup.trigger_down=first?west:lt>10000;
+                rally[p].send.trigger_down=first?south:rt>10000;
+            }
             if(!south)south_latch[p]=false;else if(route)south_latch[p]=true;
             // Resolve ordinary button names on Apply. Triggers and stick clicks still use
             // the shared thresholds and menu chord timing in gameplay_binding.
@@ -2106,6 +2015,16 @@ struct Platform::Impl {
                 const auto [key,button]=keys[c][a];
                 if(key!=SDL_SCANCODE_UNKNOWN&&int(key)<keycount&&keyboard[key])return true;
                 if(!pad)return false;
+                if(first){
+                    if(a==4)return rt>9500;
+                    if(a==5)return SDL_GetGamepadButton(pad,SDL_GAMEPAD_BUTTON_EAST);
+                    if(a==6)return lt>9500;
+                    if(button==SDL_GAMEPAD_BUTTON_SOUTH||button==SDL_GAMEPAD_BUTTON_WEST||
+                       button==SDL_GAMEPAD_BUTTON_EAST||settings.gamepad_bindings[c][a]=="left_trigger"||
+                       settings.gamepad_bindings[c][a]=="right_trigger")return false;
+                }
+                if(view_reserved[p]&&button==SDL_GAMEPAD_BUTTON_NORTH)
+                    return a==9&&shoulder_free(p,0)&&SDL_GetGamepadButton(pad,SDL_GAMEPAD_BUTTON_LEFT_SHOULDER);
                 if(button==SDL_GAMEPAD_BUTTON_SOUTH)return south&&(a==9||!south_latch[p]);
                 if(button==SDL_GAMEPAD_BUTTON_START&&remap&&a!=9)return false;
                 if(button==SDL_GAMEPAD_BUTTON_INVALID||button==SDL_GAMEPAD_BUTTON_LEFT_STICK||button==SDL_GAMEPAD_BUTTON_RIGHT_STICK)
@@ -2131,12 +2050,10 @@ struct Platform::Impl {
             const auto key_down=[&](SDL_Scancode key){
                 return key!=SDL_SCANCODE_UNKNOWN&&int(key)<keycount&&keyboard[key];
             };
-            const int lt=pad?SDL_GetGamepadAxis(pad,SDL_GAMEPAD_AXIS_LEFT_TRIGGER):0;
-            const int rt=pad?SDL_GetGamepadAxis(pad,SDL_GAMEPAD_AXIS_RIGHT_TRIGGER):0;
             const int caller=rally_live&&seated&&(humans&(1u<<guest_player))?seat:-1;
             rally[p].sample(s,caller,
-                {key_down(RallyBindings::codes[c]),focused&&rally_bindings.keys[c],lt,pad&&rally_bindings.triggers[c]},
-                {key_down(RallyBindings::send_codes[c]),focused&&rally_bindings.send_keys[c],rt,pad&&rally_bindings.send_triggers[c]});
+                {key_down(RallyBindings::codes[c]),focused&&rally_bindings.keys[c],first?(west?32767:0):lt,first||(pad&&rally_bindings.triggers[c])},
+                {key_down(RallyBindings::send_codes[c]),focused&&rally_bindings.send_keys[c],first?(south?32767:0):rt,first?!route&&!south_latch[p]:pad&&rally_bindings.send_triggers[c]});
             s.digital_buttons=s.buttons;
             // select3d: the right stick turns this player's 3D hero on the select screen (host-only, never the game's input)
             const float right_x=pad&&host_controls?float(SDL_GetGamepadAxis(pad,SDL_GAMEPAD_AXIS_RIGHTX))/32767.0f:0.0f;
@@ -2158,6 +2075,8 @@ struct Platform::Impl {
                 if(s.y>deadzone)s.buttons|=Down;
             }
         }
+        fp::split_required.store(own_cameras && (seats & (seats-1)));
+        fp::requested.store(view_mask);
         gdl::scene_render::camrig::g_shared_player.store(cam_shared,std::memory_order_relaxed);
         for(int k=0;k<4;++k){gdl::scene_render::camrig::g_stick_x[k].store(cam_x[k],std::memory_order_relaxed);gdl::scene_render::camrig::g_stick_y[k].store(cam_y[k],std::memory_order_relaxed);}
         if(slot_move.from>=0)for(int p:{slot_move.from,slot_move.to}) {
@@ -2255,6 +2174,8 @@ struct Platform::Impl {
         const bool party=m&&(m->active()||m->launched()||m->synchronizing());
         gdl::scene_render::split::g_view_mask.store(party?m->local_player_mask()&0xFu:0u,std::memory_order_relaxed);
         if(party==party_view)return;
+        view_mask=0;
+        fp::requested.store(0);
         party_view=party;
         if(party) {
             split_off_request.store(false);
@@ -2271,9 +2192,7 @@ struct Platform::Impl {
         const bool movie=movies->active();
         const uint32_t guest_state=hero_roster::game_state();
         gdl::gpu::picture::hold_supported.store(!sdl_renderer&&presenter!=nullptr,std::memory_order_relaxed);
-        // Presenter mode: presenter_tick (the only caller with sdl_renderer false) has just advanced the transition for
-        // this tick. A second update here had a near-zero time step, so it always counted as a smooth frame and the
-        // "2 consecutive smooth frames" gate into gameplay was met within one tick.
+        // Advance once per UI tick. The presenter path has already done this in presenter_tick.
         const float jt_alpha=!sdl_renderer?journey_transition.alpha:journey_transition.update(
             std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(),
             guest_state,
@@ -2314,7 +2233,7 @@ struct Platform::Impl {
             front.draw(settings.ui_scale);
             if(diagnostics.on())diagnostics.draw(diagnostic_session());
             ImGui::Render();drawn=true;
-        }else if(jt_alpha>0.002f||loading_text::visible()||settings.show_performance||diagnostics.on()||(!focused&&!input_without_focus)||!multiplayer_toasts.empty()||!achievement_queue.empty()||
+        }else if(view_mask||jt_alpha>0.002f||loading_text::visible()||settings.show_performance||diagnostics.on()||(!focused&&!input_without_focus)||!multiplayer_toasts.empty()||!achievement_queue.empty()||
                  health_hint::wanted(hud_now)||companion_cue.active(hud_now)||split_hud::wanted()||hero_overlay::select_wanted()||quality_plaque_active()){
             const auto now=std::chrono::steady_clock::now();
             const double dt=std::chrono::duration<double>(now-metrics_time).count();
@@ -2326,6 +2245,18 @@ struct Platform::Impl {
                 metrics_presentations=presentation_stats.presentations;metrics_source=source_sequence;metrics_cycles=cycles;metrics_time=now;
             }
             new_frame(sdl_renderer);
+            if(const unsigned aiming=view_mask&fp::active.load(); aiming&&!movie&&settings.hud_opacity){
+                const ImVec2 size=ImGui::GetIO().DisplaySize;
+                auto* draw=ImGui::GetForegroundDrawList();
+                const int alpha=int(2.4f*settings.hud_opacity);
+                for(int k=0;k<4;++k)if(aiming&(1u<<k)){
+                    const auto& v=fp::views[k];
+                    const ImVec2 centre(std::round(size.x*v.cx.load()),std::round(size.y*v.cy.load()));
+                    const float r=std::max(1.5f,size.y*v.height.load()/420.f);
+                    draw->AddCircleFilled(centre,r+1.f,IM_COL32(20,14,8,alpha));
+                    draw->AddCircleFilled(centre,r,IM_COL32(255,237,182,alpha));
+                }
+            }
             if(companion_cue.active(hud_now)) {
                 const auto *vp=ImGui::GetMainViewport();
                 companion_cue.draw(ImGui::GetForegroundDrawList(),vp->WorkPos,vp->WorkSize,settings.hud_opacity,hud_now);
@@ -3146,7 +3077,7 @@ void Platform::feed_audio(const float *stereo,size_t frames,unsigned source_rate
             }
             impl->next_audio_open_attempt=now+std::chrono::seconds(1);++impl->audio_stats.dropped_blocks;return;
         }
-        impl->source_rate=source_rate;impl->source_channels=channels;impl->applied_gain=-1.0f;impl->applied_ratio=-1.0f;impl->audio_trim=1.0f;
+        impl->source_rate=source_rate;impl->source_channels=channels;impl->applied_gain=-1.0f;impl->applied_ratio=-1.0f;impl->audio_trim=1.0f;impl->audio_has_last=false;
         impl->audio_stats.device_opened=true;
         SDL_AudioSpec device{};
         if(bus.native_spec(device)){impl->audio_stats.device_rate=device.freq;impl->audio_stats.device_channels=device.channels;impl->device_format=device.format;impl->dev_channels.store(device.channels);impl->dev_format.store(int(device.format));impl->dev_rate.store(device.freq);}
@@ -3157,7 +3088,7 @@ void Platform::feed_audio(const float *stereo,size_t frames,unsigned source_rate
         }
         impl->next_audio_open_attempt={};
     }else if(source_rate!=impl->source_rate||channels!=impl->source_channels) {
-        check(SDL_SetAudioStreamFormat(impl->audio,&spec,nullptr),"audio source rate");impl->source_rate=source_rate;impl->source_channels=channels;
+        check(SDL_SetAudioStreamFormat(impl->audio,&spec,nullptr),"audio source rate");impl->source_rate=source_rate;impl->source_channels=channels;impl->audio_has_last=false;
     }
     const float gain=impl->game_gain();
     if(gain!=impl->applied_gain){check(SDL_SetAudioStreamGain(impl->audio,gain),"audio volume");impl->applied_gain=gain;}
@@ -3166,7 +3097,7 @@ void Platform::feed_audio(const float *stereo,size_t frames,unsigned source_rate
     if(uint64_t(queued)+frames*bpf>uint64_t(source_rate)*bpf*10) {
         // The device stopped draining (unplugged, suspended, stalled driver). Host playback only: drop the backlog and
         // carry on (the feeder used to die here for good); the arcade-exact capture does not pass through this stream.
-        check(SDL_ClearAudioStream(impl->audio),"audio overflow resync");++impl->audio_stats.resyncs;queued=0;
+        check(SDL_ClearAudioStream(impl->audio),"audio overflow resync");++impl->audio_stats.resyncs;queued=0;impl->audio_has_last=false;
         if(!impl->audio_overflow_warned){impl->audio_overflow_warned=true;std::cerr<<"Host audio queue exceeded ten seconds; backlog dropped, playback continues.\n";}
     }
     auto &stats=impl->audio_stats;
@@ -3198,7 +3129,7 @@ void Platform::feed_audio(const float *stereo,size_t frames,unsigned source_rate
     }
     const uint64_t backlog_bytes=uint64_t(source_rate)*bpf*3/4+uint64_t(double(source_rate)*reserve/1000.0)*bpf;
     const bool backlog=uint64_t(queued)>backlog_bytes;
-    if(backlog){check(SDL_ClearAudioStream(impl->audio),"audio resync");++stats.resyncs;}
+    if(backlog){check(SDL_ClearAudioStream(impl->audio),"audio resync");++stats.resyncs;impl->audio_has_last=false;}
     // The DCS program runs in lockstep with board time: below 100% game speed its PCM arrives slower than real time and
     // the +/-0.4% rate control cannot hold the queue. The stream then ran dry on nearly every block (80% speed: 4,643
     // underrun blocks in a 30 s window, audit s_pacing-4, 2026-12-17), a crackle on every device period. The missing
@@ -3273,8 +3204,22 @@ void Platform::feed_audio(const float *stereo,size_t frames,unsigned source_rate
         const double pad_ms=impl->audio_legacy?60.0:((!stats.blocks||backlog||gain<0.005f)?impl->cushion_ms:slow?slow_pad:40.0);
         const size_t cushion_frames=size_t(double(source_rate)*pad_ms/1000.0);
         const size_t need_samples=cushion_frames*channels;
-        if(impl->audio_silence_buf.size()<need_samples)impl->audio_silence_buf.assign(need_samples,0.0f); // whole float frames
-        check(SDL_PutAudioStreamData(impl->audio,impl->audio_silence_buf.data(),int(need_samples*4)),"audio cushion");
+        if(need_samples>0) {
+            impl->audio_silence_buf.assign(need_samples,0.0f); // whole float frames
+            // If live audio is still in the stream (slow-mode cushion inserted before queue hits zero),
+            // decay smoothly from the previous frame over 4 ms so entering the silence cushion never clicks.
+            if(!backlog&&queued>0&&impl->audio_has_last) {
+                const size_t fade_frames=std::min<size_t>(cushion_frames,std::max<size_t>(1,size_t(source_rate)*4/1000));
+                const unsigned cap_ch=std::min<unsigned>(channels,8u);
+                for(size_t f=0;f<fade_frames;++f) {
+                    const float u=float(f+1)/float(fade_frames+1);
+                    const float k=0.5f+0.5f*std::cos(3.14159265358979323846f*u);
+                    for(unsigned c=0;c<cap_ch;++c)impl->audio_silence_buf[f*channels+c]=impl->audio_last_frame[c]*k;
+                }
+                impl->audio_has_last=false;
+            }
+            check(SDL_PutAudioStreamData(impl->audio,impl->audio_silence_buf.data(),int(need_samples*4)),"audio cushion");
+        }
         stats.silence_ms+=pad_ms;
     }
     // Apply a 12 ms raised-cosine fade-in after a dry underrun or backlog resync so resuming audio never clicks.
@@ -3291,6 +3236,15 @@ void Platform::feed_audio(const float *stereo,size_t frames,unsigned source_rate
         submit_ptr=impl->audio_ramp_buf.data();
     }
     check(SDL_PutAudioStreamData(impl->audio,submit_ptr,int(frames*bpf)),"audio queue");
+    if(frames>0) {
+        const unsigned cap_ch=std::min<unsigned>(channels,8u);
+        const size_t last_base=(frames-1)*channels;
+        for(unsigned c=0;c<cap_ch;++c) {
+            const float v=submit_ptr[last_base+c];
+            impl->audio_last_frame[c]=std::isfinite(v)?v:0.0f;
+        }
+        impl->audio_has_last=true;
+    }
     stats.cushion_ms=impl->cushion_ms;
     if(stats.blocks) {
         if(queue_ms<2.0){++stats.dry_blocks;if(!impl->was_dry)++stats.dry_episodes;}

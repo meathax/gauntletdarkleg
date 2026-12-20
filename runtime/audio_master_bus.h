@@ -16,6 +16,7 @@
 #include <SDL3/SDL.h>
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -70,7 +71,7 @@ public:
         std::lock_guard<std::mutex> lk(m_);
         for (auto &s : src_) if (s.stream == stream) { s.pausable = pausable; s.active = active; return; }
         if (mix_.freq > 0) SDL_SetAudioStreamFormat(stream, nullptr, &mix_);
-        src_.push_back({stream, pausable, active});
+        src_.push_back(Source{stream, pausable, active});
     }
     // Waits for a running mix block to finish, so the stream may be destroyed afterwards.
     void remove(SDL_AudioStream *stream) {
@@ -151,7 +152,12 @@ private:
         dev_.store(d);
         return d;
     }
-    struct Source { SDL_AudioStream *stream; bool pausable, active; };
+    struct Source {
+        SDL_AudioStream *stream = nullptr;
+        bool pausable = false, active = true;
+        bool had_signal = false, was_dry = false;
+        float last[16] = {};
+    };
 
     static void SDLCALL postmix(void *userdata, const SDL_AudioSpec *spec, float *buffer, int buflen) {
         auto &b = *static_cast<MasterBus *>(userdata);
@@ -166,22 +172,60 @@ private:
             b.mix_ = *spec;
             b.mix_.format = SDL_AUDIO_F32;
             b.limiter_.configure(unsigned(channels), double(spec->freq));
-            for (auto &s : b.src_) SDL_SetAudioStreamFormat(s.stream, nullptr, &b.mix_);
+            for (auto &s : b.src_) {
+                SDL_SetAudioStreamFormat(s.stream, nullptr, &b.mix_);
+                s.had_signal = false;
+                s.was_dry = false;
+                std::fill_n(s.last, 16, 0.0f);
+            }
         }
         if (b.scratch_.size() < samples) b.scratch_.resize(samples);
         const bool paused = b.paused_.load(std::memory_order_acquire);
         float *tmp = b.scratch_.data();
+        const int cap_ch = std::min(channels, 16);
+        const size_t fade_len = std::max<size_t>(1, size_t(spec->freq > 0 ? spec->freq / 500 : 96));   // 2 ms raised-cosine
+        auto emit_tail = [&](Source &s) {
+            if (!s.had_signal) return;
+            const size_t nfade = std::min(frames, fade_len);
+            for (size_t f = 0; f < nfade; ++f) {
+                const float u = float(f + 1) / float(nfade + 1);
+                const float k = 0.5f + 0.5f * std::cos(3.14159265358979323846f * u);
+                for (int c = 0; c < cap_ch; ++c) buffer[f * size_t(channels) + size_t(c)] += s.last[c] * k;
+            }
+            s.had_signal = false;
+            s.was_dry = true;
+            std::fill_n(s.last, cap_ch, 0.0f);
+        };
         for (auto &s : b.src_) {
-            if (!s.active || (s.pausable && paused)) continue;
+            if (!s.active || (s.pausable && paused)) { emit_tail(s); continue; }
             const int got = SDL_GetAudioStreamData(s.stream, tmp, int(samples * sizeof(float)));
-            if (got <= 0) continue;
-            const size_t n = size_t(got) / sizeof(float);
-            if (n < samples) {   // the stream ran dry inside this block: end its signal with a short fade instead of a step (click)
-                const size_t got_frames = n / size_t(channels), fade = std::min<size_t>(got_frames, size_t(spec->freq / 500));   // 2 ms
-                for (size_t f = 0; f < fade; ++f) {
-                    const float k = 1.0f - float(f + 1) / float(fade + 1);
-                    for (int c = 0; c < channels; ++c) tmp[(got_frames - fade + f) * size_t(channels) + size_t(c)] *= k;
+            const size_t got_frames = got > 0 ? size_t(got) / (sizeof(float) * size_t(channels)) : 0;
+            if (!got_frames) { emit_tail(s); continue; }
+            const size_t n = got_frames * size_t(channels);
+            for (size_t i = 0; i < n; ++i) if (!std::isfinite(tmp[i])) tmp[i] = 0.0f;
+            if (s.was_dry) {   // smooth resume after underrun, pause, or deactivation
+                const size_t nfade = std::min(got_frames, fade_len);
+                for (size_t f = 0; f < nfade; ++f) {
+                    const float u = float(f) / float(nfade);
+                    const float k = 0.5f - 0.5f * std::cos(3.14159265358979323846f * u);
+                    for (int c = 0; c < channels; ++c) tmp[f * size_t(channels) + size_t(c)] *= k;
                 }
+                s.was_dry = false;
+            }
+            if (got_frames < frames) {   // the stream ran dry inside this block: end with a 2 ms raised-cosine fade instead of a step
+                const size_t nfade = std::min(got_frames, fade_len);
+                for (size_t f = 0; f < nfade; ++f) {
+                    const float u = float(f + 1) / float(nfade + 1);
+                    const float k = 0.5f + 0.5f * std::cos(3.14159265358979323846f * u);
+                    for (int c = 0; c < channels; ++c) tmp[(got_frames - nfade + f) * size_t(channels) + size_t(c)] *= k;
+                }
+                s.had_signal = false;
+                s.was_dry = true;
+                std::fill_n(s.last, cap_ch, 0.0f);
+            } else {
+                const size_t last_base = (got_frames - 1) * size_t(channels);
+                for (int c = 0; c < cap_ch; ++c) s.last[c] = tmp[last_base + size_t(c)];
+                s.had_signal = true;
             }
             for (size_t i = 0; i < n; ++i) buffer[i] += tmp[i];
         }

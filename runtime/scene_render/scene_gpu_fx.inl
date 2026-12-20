@@ -1120,6 +1120,13 @@ void fx_gather(const GuestRam& ram, const SceneFrame& f, const ViewState& v) {
         const float arcane_flash[3]  = {0.94f, 0.97f, 1.00f};
         const float exit_amethyst[3] = {0.74f, 0.42f, 1.00f};
         const float exit_gold[3]     = {1.00f, 0.84f, 0.50f};
+        // Hero-seat arcane recall accents (lifted toward luminous starlight so they stay crisp in dark realms)
+        const float recall_seat[4][3] = {
+            {1.00f, 0.88f, 0.54f}, // P1 Gold
+            {0.56f, 0.80f, 1.00f}, // P2 Sapphire
+            {1.00f, 0.54f, 0.48f}, // P3 Crimson
+            {0.54f, 0.96f, 0.66f}, // P4 Emerald
+        };
 
         for (const TeleportSite& ts : teleport_fx.sites()) {
             const bool is_idle = (ts.kind == TeleportKind::IdlePad);
@@ -1167,10 +1174,14 @@ void fx_gather(const GuestRam& ram, const SceneFrame& f, const ViewState& v) {
                 continue;
             }
 
+            const bool is_recall = ts.companion_recall;
+            const float* seat_col = recall_seat[(ts.hero_slot >= 0 && ts.hero_slot < 4) ? ts.hero_slot : 1];
             const float* mist_col = is_exit ? exit_amethyst : white_mist;
-            const float* arc_col  = is_exit ? exit_gold : pearl_mist;
-            const float* ring_col = is_exit ? exit_amethyst : white_mist;
-            const float spin_rate = is_exit ? 5.6f : (ts.kind == TeleportKind::Departure ? (4.8f + 3.6f * ts.phase) : 5.4f);
+            const float* arc_col  = is_exit ? exit_gold : is_recall ? seat_col : pearl_mist;
+            const float* ring_col = is_exit ? exit_amethyst : is_recall ? seat_col : white_mist;
+            const float spin_rate = is_exit ? 5.6f
+                                  : is_recall && is_pre ? (4.4f + 4.8f * ts.phase)
+                                  : (ts.kind == TeleportKind::Departure ? (4.8f + 3.6f * ts.phase) : 5.4f);
             const float orbit = fxr.now * spin_rate + static_cast<float>(ts.key & 0xFFu) * 0.73f;
 
             // 1. Activation & Transit dramatic bursts: BIG FAST WHITE FOG/MIST CLOUD EXPLOSION right on the hero!
@@ -1178,48 +1189,48 @@ void fx_gather(const GuestRam& ram, const SceneFrame& f, const ViewState& v) {
             if (ts.transit || activate_burst) {
                 const float zero_v[3] = {0.0f, 0.0f, 0.0f};
                 const float up_flash[3] = {0.0f, 0.55f, 0.0f};
-                // Ground-hugging fast expanding white shockwave ring(s)
-                tp_emit(ts.key, 0xA01u, kFxShock, floor_pos, 0.06f, zero_v, 0.0f, ring_col, 1.45f,
-                        ts.radius * 1.75f, 0.48f, 0.94f, 1u);
+                // Ground-hugging fast expanding shockwave ring(s)
+                tp_emit(ts.key, 0xA01u, kFxShock, floor_pos, 0.06f, zero_v, 0.0f, is_recall ? white_mist : ring_col, 1.45f,
+                        ts.radius * (is_recall ? 1.90f : 1.75f), 0.48f, 0.94f, 1u);
                 if (ts.kind == TeleportKind::Arrival || activate_burst) {
-                    tp_emit(ts.key, 0xA02u, kFxShock, floor_pos, 0.06f, zero_v, 0.0f, pearl_mist, 1.25f,
-                            ts.radius * 1.25f, 0.65f, 0.80f, 1u);
+                    tp_emit(ts.key, 0xA02u, kFxShock, floor_pos, 0.06f, zero_v, 0.0f, is_recall ? seat_col : pearl_mist, 1.32f,
+                            ts.radius * (is_recall ? 1.40f : 1.25f), 0.65f, 0.86f, 1u);
                 }
                 // Bright crisp white core flash at torso height
                 tp_emit(ts.key, 0xA03u, kFxFlash, body_pos, 0.30f, up_flash, 0.0f, arcane_flash, 1.55f,
-                        ts.radius * 1.75f, 0.30f, 0.92f, 1u);
-                // Big fast billowing pure-white fog/mist cloud explosion bursting outward around the hero
-                const float fast_up[3] = {0.0f, 2.20f, 0.0f};
+                        ts.radius * (is_recall ? 1.95f : 1.75f), 0.32f, 0.94f, 1u);
+                // Big fast billowing luminous mist cloud explosion bursting outward around the hero
+                const float fast_up[3] = {0.0f, is_recall ? 2.55f : 2.20f, 0.0f};
                 const float low_up[3]  = {0.0f, 0.90f, 0.0f};
                 tp_emit(ts.key, 0xA04u, kFxTeleportMist, body_pos, ts.radius * 0.65f, fast_up, 8.4f, white_mist,
                         1.05f, 1.45f, 1.05f, 0.74f, high ? 36u : 18u);
-                tp_emit(ts.key, 0xA07u, kFxTeleportMist, floor_pos, ts.radius * 0.55f, low_up, 9.6f, pearl_mist,
-                        0.85f, 1.30f, 0.95f, 0.64f, high ? 20u : 10u);
-                tp_emit(ts.key, 0xA05u, kFxEmber, body_pos, ts.radius * 0.55f, fast_up, 9.2f, white_mist,
-                        1.0f, 0.15f, 0.62f, 0.95f, high ? 20u : 10u);
-            } else if (ts.onset && !is_pre) {
+                tp_emit(ts.key, 0xA07u, kFxTeleportMist, floor_pos, ts.radius * 0.55f, low_up, 9.6f, is_recall ? seat_col : pearl_mist,
+                        0.90f, 1.30f, 0.95f, 0.66f, high ? 20u : 10u);
+                tp_emit(ts.key, 0xA05u, kFxEmber, body_pos, ts.radius * 0.55f, fast_up, 9.2f, is_recall ? seat_col : white_mist,
+                        1.15f, 0.16f, 0.72f, 0.96f, high ? (is_recall ? 28u : 20u) : (is_recall ? 14u : 10u));
+            } else if (ts.onset && (!is_pre || is_recall)) {
                 const float zero_v[3] = {0.0f, 0.0f, 0.0f};
-                tp_emit(ts.key, 0xA06u, kFxShock, floor_pos, 0.06f, zero_v, 0.0f, ring_col, 1.15f,
-                        ts.radius * (is_exit ? 1.65f : 1.35f), 0.60f, 0.80f, 1u);
+                tp_emit(ts.key, 0xA06u, kFxShock, floor_pos, 0.06f, zero_v, 0.0f, ring_col, is_pre ? 1.25f : 1.15f,
+                        ts.radius * (is_exit ? 1.65f : is_pre ? 1.45f : 1.35f), 0.62f, 0.84f, 1u);
             }
 
-            // Periodic pulsing rune ring during Level Exit ascent
-            if (is_exit) {
-                const uint32_t pulse_n = tp_rate(0xA08u, 2.2f);
+            // Periodic pulsing rune ring during Level Exit ascent or Companion Recall pre-charge beacon
+            if (is_exit || (is_recall && is_pre)) {
+                const uint32_t pulse_n = tp_rate(0xA08u, is_exit ? 2.2f : 2.6f);
                 if (pulse_n) {
                     const float zero_v[3] = {0.0f, 0.0f, 0.0f};
-                    tp_emit(ts.key, 0xA08u, kFxShock, floor_pos, 0.06f, zero_v, 0.0f, exit_gold, 1.15f,
-                            ts.radius * 1.40f, 0.62f, 0.72f, 1u);
+                    tp_emit(ts.key, 0xA08u, kFxShock, floor_pos, 0.06f, zero_v, 0.0f, is_exit ? exit_gold : seat_col, 1.20f,
+                            ts.radius * (is_pre ? (1.35f - 0.35f * ts.phase) : 1.40f), 0.55f, 0.76f, 1u);
                 }
             }
 
             // 2. Counter-rotating swirling living-fog vortex tendrils wrapping around the hero
-            const int arms = is_pre ? 2 : 3;
-            const float base_r = is_pre ? (ts.radius * (1.25f - 0.45f * ts.phase))
+            const int arms = (is_pre && !is_recall) ? 2 : 3;
+            const float base_r = is_pre ? (ts.radius * (is_recall ? (1.32f - 0.68f * ts.phase) : (1.25f - 0.45f * ts.phase)))
                                : ts.kind == TeleportKind::Departure ? (ts.radius * (1.15f - 0.42f * ts.phase))
                                : ts.kind == TeleportKind::Arrival ? (ts.radius * (0.72f + 0.58f * ts.phase))
                                : (ts.radius * (0.95f + 0.35f * ts.phase));
-            const float mist_rate = is_pre ? (high ? 9.0f : 5.0f)
+            const float mist_rate = is_pre ? (is_recall ? (high ? 14.0f : 8.0f) : (high ? 9.0f : 5.0f))
                                   : is_exit ? (high ? 18.0f : 10.0f)
                                   : (high ? 16.0f : 9.0f);
             for (int arm = 0; arm < arms; ++arm) {
@@ -1232,50 +1243,53 @@ void fx_gather(const GuestRam& ram, const SceneFrame& f, const ViewState& v) {
                     ts.pos[1] + h * y_frac,
                     ts.pos[2] + oz * base_r
                 };
-                const float radial_v = is_bloom ? 1.85f : -0.95f;
-                const float swirl_sp = is_pre ? 3.2f : 5.4f;
+                const float radial_v = is_bloom ? 1.85f : (is_recall && is_pre ? -1.45f : -0.95f);
+                const float swirl_sp = is_pre ? (is_recall ? 4.8f : 3.2f) : 5.4f;
                 const float mvel[3] = {
                     tx * swirl_sp + ox * radial_v,
-                    is_exit ? 2.10f : (is_bloom ? 0.85f : 1.45f),
+                    is_exit ? 2.10f : (is_bloom ? 0.85f : (is_recall && is_pre ? 1.95f : 1.45f)),
                     tz * swirl_sp + oz * radial_v
                 };
                 const uint32_t mn = tp_rate(0xA10u + static_cast<uint64_t>(arm), mist_rate);
                 tp_emit(ts.key, 0xA10u + static_cast<uint64_t>(arm), kFxTeleportMist, mpos, 0.55f, mvel, 1.05f,
-                        (arm & 1) ? arc_col : mist_col, is_bloom ? 1.0f : 0.0f,
+                        (arm & 1) ? arc_col : mist_col, is_bloom ? 1.0f : (is_recall ? 0.45f : 0.0f),
                         0.74f + 0.16f * static_cast<float>(arm), is_bloom ? 1.45f : 1.15f,
-                        (is_pre ? 0.34f : 0.52f) * std::min(inten, 1.0f), mn);
+                        (is_pre && !is_recall ? 0.34f : 0.52f) * std::min(inten, 1.0f), mn);
             }
 
             // 3. Whirling helical arcane energy ribbons corkscrewing up around the silhouette
-            if (!is_pre && inten > 0.20f) {
-                const float arc_rate = is_exit ? (high ? 26.0f : 14.0f) : (high ? 22.0f : 11.0f);
-                for (int side = 0; side < 2; ++side) {
-                    const float ang = -orbit * 1.35f + static_cast<float>(side) * 3.1415926f;
+            if ((!is_pre || is_recall) && inten > 0.20f) {
+                const float arc_rate = is_exit ? (high ? 26.0f : 14.0f)
+                                     : is_recall && is_pre ? (high ? 20.0f : 10.0f)
+                                     : (high ? (is_recall ? 28.0f : 22.0f) : (is_recall ? 14.0f : 11.0f));
+                const int strands = (is_recall && high && !is_pre) ? 3 : 2;
+                for (int side = 0; side < strands; ++side) {
+                    const float ang = -orbit * 1.35f + static_cast<float>(side) * (6.283185f / static_cast<float>(strands));
                     const float ox = std::cos(ang), oz = std::sin(ang);
                     const float tx = -oz, tz = ox;
                     const float r_arc = base_r * 0.82f;
                     const float apos[3] = {
                         ts.pos[0] + ox * r_arc,
-                        ts.pos[1] + h * (0.16f + 0.28f * static_cast<float>(side)),
+                        ts.pos[1] + h * (0.12f + 0.26f * static_cast<float>(side)),
                         ts.pos[2] + oz * r_arc
                     };
                     const float avel[3] = {
-                        tx * 8.2f - ox * 1.1f,
-                        is_exit ? 4.2f : 3.1f,
-                        tz * 8.2f - oz * 1.1f
+                        tx * 8.2f - ox * (is_pre ? 1.6f : 1.1f),
+                        is_exit ? 4.2f : (is_recall ? 3.8f : 3.1f),
+                        tz * 8.2f - oz * (is_pre ? 1.6f : 1.1f)
                     };
                     const uint32_t an = tp_rate(0xA20u + static_cast<uint64_t>(side), arc_rate);
                     tp_emit(ts.key, 0xA20u + static_cast<uint64_t>(side), kFxTeleportArc, apos, 0.38f, avel, 1.6f,
-                            side == 0 ? arc_col : mist_col, 1.15f * inten, 0.22f, 0.62f, 0.88f, an);
+                            (side == 0 || (is_recall && side == 2)) ? arc_col : mist_col, 1.20f * inten, 0.24f, 0.64f, 0.90f, an);
                 }
             }
 
             // 4. Rising starlight / arcane motes drifting upward out of the vortex
-            const uint32_t mote_n = tp_rate(0xA30u, is_pre ? 8.0f : (high ? 22.0f : 11.0f));
+            const uint32_t mote_n = tp_rate(0xA30u, is_pre ? (is_recall ? (high ? 18.0f : 10.0f) : 8.0f) : (high ? 24.0f : 12.0f));
             if (mote_n) {
-                const float mvel[3] = {0.0f, is_exit ? 3.2f : 2.2f, 0.0f};
-                tp_emit(ts.key, 0xA30u, kFxMote, body_pos, ts.radius * 0.95f, mvel, 1.85f,
-                        is_exit ? exit_gold : arcane_flash, 1.0f, 0.14f, 1.15f, 0.85f * std::min(inten, 1.0f), mote_n);
+                const float mvel[3] = {0.0f, is_exit ? 3.2f : (is_recall ? 2.9f : 2.2f), 0.0f};
+                tp_emit(ts.key, 0xA30u, kFxMote, body_pos, ts.radius * (is_pre && is_recall ? 0.62f : 0.95f), mvel, 1.85f,
+                        is_exit ? exit_gold : is_recall ? seat_col : arcane_flash, 1.05f, 0.15f, 1.18f, 0.88f * std::min(inten, 1.0f), mote_n);
             }
         }
     }
@@ -1394,6 +1408,486 @@ void fx_gather(const GuestRam& ram, const SceneFrame& f, const ViewState& v) {
                     const float warn_v[3] = {dx * 1.8f, dy * 1.8f + 0.6f, dz * 1.8f};
                     tr_emit(te.key, 0xE44u, kFxEmber, base_pos, 0.28f * r_sc, warn_v, 2.2f, elec_hi, 1.0f, 0.055f * r_sc, 0.48f, 0.82f, tr_rate(0xE44u, high ? 10.0f : 5.0f));
                 }
+            }
+        }
+    }
+
+    // ---- Enhanced Magic Potion Attacks: 4 elements x Blast/Shot/Shield/Cast x all 16 character flourishes (scene_magic_fx.h)
+    if (full && particles && magic_fx.any()) {
+        const uint32_t mg_cap = high ? 560u : 280u;
+        uint32_t mg_spent = 0;
+        auto mg_emit = [&](uint64_t key, uint64_t salt, FxKind kind, const float pos[3], float rad, const float vel[3],
+                           float spread_v, const float rgb[3], float heat, float size, float life, float opacity, uint32_t n) {
+            if (!n || mg_spent >= mg_cap) return;
+            n = std::min(n, mg_cap - mg_spent);
+            if (!n) return;
+            mg_spent += n;
+            fx_group(kind, pos, rad, vel, spread_v, rgb, heat, size, life, opacity, n,
+                     fx_hash(static_cast<uint32_t>(key), static_cast<uint32_t>(salt), fxr.frame));
+        };
+        const float zero_v[3] = {0.0f, 0.0f, 0.0f};
+        for (const MagicSite& ms : magic_fx.sites()) {
+            const uint8_t el = static_cast<uint8_t>(ms.element) & 3u;
+            const MagicElementStyle& es = kMagicElementStyle[el];
+            const MagicCharStyle& cs = magic_char_style(ms.char_kind);
+            const float inten = ms.intensity;
+            const float floor_pos[3] = {ms.feet[0], ms.feet[1] + 0.30f, ms.feet[2]};
+            const float body_pos[3]  = {ms.pos[0], std::max(ms.pos[1], ms.feet[1] + 2.2f), ms.pos[2]};
+            auto mg_rate = [&](uint64_t salt, float per_sec) {
+                return fxr.book.accumulate(ms.key ^ salt, per_sec * std::max(inten, 0.25f) * scale, fxr.dt, fxr.frame);
+            };
+            const float orbit = fxr.now * 5.8f + static_cast<float>(ms.key & 0xFFu) * 0.61f;
+
+            // Blend character accent + element for signature character flourishes
+            float char_col[3], twin_col[3];
+            for (int k = 0; k < 3; ++k) {
+                char_col[k] = 0.55f * cs.accent_rgb[k] + 0.45f * es.primary_rgb[k];
+                twin_col[k] = 0.60f * cs.twin_rgb[k] + 0.40f * es.core_rgb[k];
+            }
+
+            // ---- A. MAGIC AREA BLAST (Magic button / Thrown potion impact)
+            if (ms.mode == MagicMode::Blast) {
+                const float r_sc = std::clamp(ms.area_radius / 22.0f, 0.70f, 1.45f);
+                if (ms.onset) {
+                    // Instant detonation core flash + double expanding ground shockwave rings
+                    mg_emit(ms.key, 0x701u, kFxFlash, body_pos, 0.35f, zero_v, 0.0f, es.core_rgb, 1.80f, 5.2f * r_sc, 0.36f, 0.98f, 1u);
+                    mg_emit(ms.key, 0x702u, kFxShock, floor_pos, 0.08f, zero_v, 0.0f, es.primary_rgb, 1.65f, 8.8f * r_sc, 0.58f, 0.96f, 1u);
+                    mg_emit(ms.key, 0x703u, kFxShock, floor_pos, 0.08f, zero_v, 0.0f, char_col, 1.45f, 6.2f * r_sc, 0.78f, 0.88f, 1u);
+
+                    if (ms.element == MagicElement::Fire) {
+                        const float up_v[3] = {0.0f, 5.6f * cs.blast_lift, 0.0f};
+                        const float low_v[3] = {0.0f, 1.6f, 0.0f};
+                        mg_emit(ms.key, 0x710u, kFxFlame, body_pos, 1.4f * r_sc, up_v, 11.5f, es.primary_rgb, 1.65f, 1.55f * r_sc, 0.95f, 0.96f, high ? 56u : 28u);
+                        mg_emit(ms.key, 0x711u, kFxEmber, body_pos, 1.2f * r_sc, up_v, 15.5f, es.core_rgb, 1.55f, 0.14f, 1.35f, 0.98f, high ? 72u : 36u);
+                        mg_emit(ms.key, 0x712u, kFxSmoke, body_pos, 1.8f * r_sc, up_v, 7.2f, es.rim_rgb, 0.95f, 1.85f * r_sc, 2.20f, 0.62f, high ? 32u : 16u);
+                        mg_emit(ms.key, 0x713u, kFxAsh,   floor_pos, 2.4f * r_sc, low_v, 9.5f, es.rim_rgb, 0.65f, 0.16f, 2.10f, 0.88f, high ? 34u : 18u);
+                    } else if (ms.element == MagicElement::Electric) {
+                        const float up_v[3] = {0.0f, 4.4f * cs.blast_lift, 0.0f};
+                        mg_emit(ms.key, 0x720u, kFxTeleportArc, body_pos, 1.5f * r_sc, up_v, 16.0f, es.core_rgb, 1.85f, 0.34f * r_sc, 0.68f, 0.98f, high ? 58u : 30u);
+                        mg_emit(ms.key, 0x721u, kFxEmber, body_pos, 1.2f * r_sc, up_v, 18.5f, es.primary_rgb, 1.70f, 0.13f, 1.05f, 0.98f, high ? 78u : 38u);
+                        mg_emit(ms.key, 0x722u, kFxTeleportMist, body_pos, 1.8f * r_sc, up_v, 8.8f, es.rim_rgb, 1.15f, 1.65f * r_sc, 1.45f, 0.56f, high ? 34u : 18u);
+                    } else if (ms.element == MagicElement::Light) {
+                        const float pillar_v[3] = {0.0f, 7.2f * cs.blast_lift, 0.0f};
+                        mg_emit(ms.key, 0x730u, kFxMote, body_pos, 2.6f * r_sc, pillar_v, 11.5f, es.core_rgb, 1.35f, 0.28f, 1.75f, 0.98f, high ? 104u : 52u);
+                        mg_emit(ms.key, 0x731u, kFxEmber, body_pos, 1.6f * r_sc, pillar_v, 15.0f, es.primary_rgb, 1.15f, 0.16f, 1.25f, 0.96f, high ? 58u : 30u);
+                        mg_emit(ms.key, 0x732u, kFxTeleportMist, floor_pos, 2.8f * r_sc, pillar_v, 7.8f, es.primary_rgb, 1.05f, 1.95f * r_sc, 1.65f, 0.64f, high ? 42u : 22u);
+                    } else { // Acid
+                        const float boil_v[3] = {0.0f, 3.2f * cs.blast_lift, 0.0f};
+                        const float spray_v[3] = {0.0f, 5.2f, 0.0f};
+                        mg_emit(ms.key, 0x740u, kFxTeleportMist, floor_pos, 2.4f * r_sc, boil_v, 10.5f, es.primary_rgb, 0.92f, 1.95f * r_sc, 2.15f, 0.74f, high ? 54u : 28u);
+                        mg_emit(ms.key, 0x741u, kFxSmoke, floor_pos, 2.2f * r_sc, boil_v, 8.2f, es.rim_rgb, 0.65f, 1.85f * r_sc, 2.45f, 0.58f, high ? 32u : 16u);
+                        mg_emit(ms.key, 0x742u, kFxEmber, body_pos, 1.5f * r_sc, spray_v, 14.0f, es.primary_rgb, 0.98f, 0.16f, 1.25f, 0.96f, high ? 68u : 34u);
+                        mg_emit(ms.key, 0x743u, kFxMote,  floor_pos, 2.8f * r_sc, boil_v, 6.8f, es.core_rgb, 1.00f, 0.24f, 1.95f, 0.94f, high ? 48u : 24u);
+                    }
+
+                    // ---- PER-CHARACTER SIGNATURE FLOURISH ON BLAST ONSET (all 16 characters!)
+                    const int cls = (ms.char_kind >= 0) ? (ms.char_kind & 7) : 2;
+                    const float rx = std::cos(ms.heading), rz = -std::sin(ms.heading);
+                    const float fx = std::sin(ms.heading), fz = std::cos(ms.heading);
+                    if (cls == 0) {
+                        // Warrior / Minotaur: fierce twin-arc volcanic war-rage spark wave
+                        for (int s = -1; s <= 1; s += 2) {
+                            const float p[3] = {body_pos[0] + rx * (2.0f * s), body_pos[1], body_pos[2] + rz * (2.0f * s)};
+                            const float v[3] = {rx * (9.5f * s) + fx * 3.0f, 4.2f, rz * (9.5f * s) + fz * 3.0f};
+                            mg_emit(ms.key, 0x780u + static_cast<uint64_t>(s + 1), kFxEmber, p, 0.7f, v, 5.5f, cs.is_twin ? twin_col : char_col, 1.65f, 0.17f, 1.05f, 0.98f, high ? 22u : 11u);
+                        }
+                    } else if (cls == 1) {
+                        // Valkyrie / Falconess: majestic dual outstretched angelic/falcon wing plumes!
+                        for (int s = -1; s <= 1; s += 2) {
+                            for (int w = 0; w < 3; ++w) {
+                                const float span = 1.6f + 1.4f * static_cast<float>(w);
+                                const float p[3] = {body_pos[0] + rx * (span * s), body_pos[1] + 0.7f * static_cast<float>(w), body_pos[2] + rz * (span * s)};
+                                const float v[3] = {rx * (4.8f * s), 5.8f + 1.2f * static_cast<float>(w), rz * (4.8f * s)};
+                                mg_emit(ms.key, 0x784u + static_cast<uint64_t>((s + 1) * 4 + w), kFxMote, p, 0.45f, v, 2.2f, (w & 1) ? twin_col : char_col, 1.55f, 0.22f, 1.35f, 0.96f, high ? 10u : 5u);
+                            }
+                        }
+                    } else if (cls == 2) {
+                        // Wizard / Jackal: ascending triple-helix eldritch arcane spell-ribbons + astral starfield
+                        for (int a = 0; a < 3; ++a) {
+                            const float ang = ms.heading + static_cast<float>(a) * 2.094395f;
+                            const float ox = std::cos(ang), oz = std::sin(ang);
+                            const float p[3] = {body_pos[0] + ox * 2.4f, body_pos[1], body_pos[2] + oz * 2.4f};
+                            const float v[3] = {-oz * 9.0f + ox * 3.0f, 6.2f, ox * 9.0f + oz * 3.0f};
+                            mg_emit(ms.key, 0x790u + static_cast<uint64_t>(a), kFxTeleportArc, p, 0.55f, v, 3.0f, (a & 1) ? twin_col : char_col, 1.65f, 0.30f, 0.92f, 0.96f, high ? 14u : 7u);
+                        }
+                    } else if (cls == 3) {
+                        // Archer / Tigress: whirling 4-spoke sylvan gale / claw vortex spirals
+                        for (int a = 0; a < 4; ++a) {
+                            const float ang = ms.heading + static_cast<float>(a) * 1.570796f;
+                            const float ox = std::cos(ang), oz = std::sin(ang);
+                            const float p[3] = {body_pos[0] + ox * 2.2f, body_pos[1] - 0.3f, body_pos[2] + oz * 2.2f};
+                            const float v[3] = {-oz * 12.0f + ox * 5.5f, 3.2f, ox * 12.0f + oz * 5.5f};
+                            mg_emit(ms.key, 0x796u + static_cast<uint64_t>(a), cs.is_twin ? kFxTeleportArc : kFxMote, p, 0.45f, v, 2.8f, (a & 1) ? twin_col : char_col, 1.55f, 0.22f, 1.05f, 0.96f, high ? 12u : 6u);
+                        }
+                    } else if (cls == 4) {
+                        // Dwarf / Ogre: heavy tectonic forge-shatter shockwave + molten magma anvil sparks
+                        mg_emit(ms.key, 0x79Bu, kFxShock, floor_pos, 0.08f, zero_v, 0.0f, cs.accent_rgb, 1.60f, (cs.is_twin ? 10.5f : 8.5f) * r_sc, 0.72f, 0.92f, 1u);
+                        const float slam_v[3] = {0.0f, 3.6f, 0.0f};
+                        mg_emit(ms.key, 0x79Cu, kFxEmber, floor_pos, 2.6f * r_sc, slam_v, 14.0f, cs.accent_rgb, 1.75f, 0.20f, 1.25f, 0.98f, high ? 40u : 20u);
+                    } else if (cls == 5) {
+                        // Knight / Unicorn: 4-way chivalric Templar starburst lance rays (prismatic for Unicorn!)
+                        for (int a = 0; a < 4; ++a) {
+                            const float ang = ms.heading + static_cast<float>(a) * 1.570796f;
+                            const float ox = std::cos(ang), oz = std::sin(ang);
+                            const float p[3] = {body_pos[0] + ox * 1.5f, body_pos[1] + 0.4f, body_pos[2] + oz * 1.5f};
+                            const float v[3] = {ox * 13.5f, 3.8f, oz * 13.5f};
+                            mg_emit(ms.key, 0x7A0u + static_cast<uint64_t>(a), kFxEmber, p, 0.35f, v, 2.4f, (a & 1) ? twin_col : char_col, 1.70f, 0.16f, 0.98f, 0.98f, high ? 12u : 6u);
+                        }
+                    } else if (cls == 6) {
+                        // Sorceress / Medusa: coiling twin-serpent double-helix mystic mist & glowing orb spirals rising up!
+                        for (int s = 0; s < 2; ++s) {
+                            const float ang = ms.heading + static_cast<float>(s) * 3.141593f;
+                            const float ox = std::cos(ang), oz = std::sin(ang);
+                            const float p[3] = {body_pos[0] + ox * 2.4f, floor_pos[1] + 0.6f, body_pos[2] + oz * 2.4f};
+                            const float v[3] = {-oz * 9.0f, 4.8f, ox * 9.0f};
+                            mg_emit(ms.key, 0x7A6u + static_cast<uint64_t>(s), kFxMote, p, 0.55f, v, 3.2f, s == 0 ? char_col : twin_col, 1.05f, 0.26f, 1.25f, 0.96f, high ? 20u : 10u);
+                            mg_emit(ms.key, 0x7A8u + static_cast<uint64_t>(s), kFxTeleportMist, p, 0.60f, v, 2.8f, s == 0 ? char_col : twin_col, 0.85f, 1.15f, 1.35f, 0.56f, high ? 12u : 6u);
+                        }
+                    } else {
+                        // Jester / Hyena: wild carnival multi-colour firework explosion!
+                        static constexpr float kCarnival[4][3] = {
+                            {1.00f, 0.24f, 0.78f}, {1.00f, 0.90f, 0.18f}, {0.24f, 0.95f, 1.00f}, {0.58f, 1.00f, 0.24f}
+                        };
+                        const float pop_v[3] = {0.0f, 6.2f, 0.0f};
+                        for (int c = 0; c < 4; ++c) {
+                            mg_emit(ms.key, 0x7AAu + static_cast<uint64_t>(c), (c & 1) ? kFxMote : kFxEmber,
+                                    body_pos, 1.4f, pop_v, 14.5f, kCarnival[c], 1.65f, 0.18f, 1.15f, 0.98f, high ? 12u : 6u);
+                        }
+                    }
+                }
+
+                // Sustained elemental crackling / boiling / ascending glow during active blast envelope
+                if (ms.age < 1.25f) {
+                    const float up_v[3] = {0.0f, ms.element == MagicElement::Light ? 5.2f : 3.2f, 0.0f};
+                    const float disc_r = std::clamp(ms.area_radius * (0.18f + 0.32f * ms.phase), 2.5f, 9.5f);
+                    if (ms.element == MagicElement::Fire) {
+                        mg_emit(ms.key, 0x750u, kFxFlame, floor_pos, disc_r, up_v, 4.2f, es.primary_rgb, 1.40f, 1.15f, 0.72f, 0.85f, mg_rate(0x750u, high ? 34.0f : 18.0f));
+                        mg_emit(ms.key, 0x751u, kFxEmber, floor_pos, disc_r, up_v, 6.8f, es.core_rgb, 1.45f, 0.11f, 1.05f, 0.92f, mg_rate(0x751u, high ? 38.0f : 20.0f));
+                    } else if (ms.element == MagicElement::Electric) {
+                        mg_emit(ms.key, 0x752u, kFxTeleportArc, body_pos, disc_r * 0.85f, up_v, 9.0f, es.core_rgb, 1.65f, 0.28f, 0.42f, 0.94f, mg_rate(0x752u, high ? 36.0f : 18.0f));
+                        mg_emit(ms.key, 0x753u, kFxEmber, floor_pos, disc_r, up_v, 8.2f, es.primary_rgb, 1.55f, 0.10f, 0.72f, 0.94f, mg_rate(0x753u, high ? 40.0f : 20.0f));
+                    } else if (ms.element == MagicElement::Light) {
+                        mg_emit(ms.key, 0x754u, kFxMote, floor_pos, disc_r, up_v, 4.0f, es.core_rgb, 1.55f, 0.20f, 1.35f, 0.94f, mg_rate(0x754u, high ? 48.0f : 24.0f));
+                        mg_emit(ms.key, 0x755u, kFxTeleportMist, floor_pos, disc_r * 0.75f, up_v, 3.2f, es.primary_rgb, 1.20f, 1.25f, 1.05f, 0.48f, mg_rate(0x755u, high ? 16.0f : 8.0f));
+                    } else {
+                        const float low_v[3] = {0.0f, 1.8f, 0.0f};
+                        mg_emit(ms.key, 0x756u, kFxTeleportMist, floor_pos, disc_r, low_v, 3.8f, es.primary_rgb, 1.05f, 1.35f, 1.35f, 0.58f, mg_rate(0x756u, high ? 28.0f : 14.0f));
+                        mg_emit(ms.key, 0x757u, kFxEmber, floor_pos, disc_r, up_v, 5.5f, es.core_rgb, 1.35f, 0.12f, 0.95f, 0.90f, mg_rate(0x757u, high ? 32.0f : 16.0f));
+                    }
+                }
+            } else if (ms.mode == MagicMode::Shot) {
+                // ---- B. THROWN MAGIC SHOT: streaking elemental comet trail + helical ribbons!
+                const float trail_v[3] = {-ms.vel[0] * 0.18f, 1.2f, -ms.vel[2] * 0.18f};
+                const FxKind core_k = (ms.element == MagicElement::Fire) ? kFxFlame
+                                    : (ms.element == MagicElement::Electric) ? kFxTeleportArc
+                                    : (ms.element == MagicElement::Light) ? kFxMote : kFxTeleportMist;
+                mg_emit(ms.key, 0x760u, core_k, ms.pos, 0.65f, trail_v, 3.4f, es.primary_rgb, 1.55f,
+                        ms.element == MagicElement::Electric ? 0.28f : (ms.element == MagicElement::Light ? 0.20f : 0.95f),
+                        0.68f, 0.90f, mg_rate(0x760u, high ? 46.0f : 24.0f));
+                mg_emit(ms.key, 0x761u, kFxEmber, ms.pos, 0.55f, trail_v, 5.8f, es.core_rgb, 1.50f, 0.11f, 0.72f, 0.96f, mg_rate(0x761u, high ? 42.0f : 22.0f));
+                mg_emit(ms.key, 0x762u, kFxTeleportArc, ms.pos, 0.45f, trail_v, 4.2f, char_col, 1.35f, 0.22f, 0.42f, 0.88f, mg_rate(0x762u, high ? 22.0f : 12.0f));
+            } else if (ms.mode == MagicMode::Shield) {
+                // ---- C. TURBO + MAGIC SHIELD RING: swirling 3-arm elemental storm vortex orbiting the hero!
+                if (ms.onset) {
+                    mg_emit(ms.key, 0x770u, kFxShock, floor_pos, 0.08f, zero_v, 0.0f, es.primary_rgb, 1.55f, 5.6f, 0.52f, 0.94f, 1u);
+                    mg_emit(ms.key, 0x771u, kFxFlash, body_pos, 0.30f, zero_v, 0.0f, es.core_rgb, 1.50f, 3.6f, 0.28f, 0.90f, 1u);
+                }
+                const float r_ring = std::clamp(ms.radius * 0.78f, 3.4f, 6.2f);
+                const int arms = high ? 3 : 2;
+                for (int arm = 0; arm < arms; ++arm) {
+                    const float ang = orbit + static_cast<float>(arm) * (6.283185f / static_cast<float>(arms));
+                    const float ox = std::cos(ang), oz = std::sin(ang);
+                    const float tx = -oz, tz = ox;
+                    const float apos[3] = {ms.feet[0] + ox * r_ring, ms.feet[1] + 0.55f + 0.65f * static_cast<float>(arm), ms.feet[2] + oz * r_ring};
+                    const float avel[3] = {tx * 8.4f, 1.65f, tz * 8.4f};
+                    const FxKind pk = (ms.element == MagicElement::Fire) ? kFxFlame
+                                    : (ms.element == MagicElement::Electric) ? kFxTeleportArc
+                                    : (ms.element == MagicElement::Light) ? kFxMote : kFxTeleportMist;
+                    mg_emit(ms.key, 0x772u + static_cast<uint64_t>(arm), pk, apos, 0.45f, avel, 2.2f,
+                            (arm == 2) ? char_col : es.primary_rgb, 1.45f,
+                            ms.element == MagicElement::Electric ? 0.26f : (ms.element == MagicElement::Light ? 0.19f : 0.82f),
+                            0.62f, 0.88f, mg_rate(0x772u + static_cast<uint64_t>(arm), high ? 20.0f : 11.0f));
+                }
+                const float up_m[3] = {0.0f, 2.4f, 0.0f};
+                mg_emit(ms.key, 0x778u, kFxEmber, floor_pos, r_ring, up_m, 3.8f, es.core_rgb, 1.40f, 0.10f, 0.78f, 0.90f, mg_rate(0x778u, high ? 24.0f : 12.0f));
+            } else if (ms.mode == MagicMode::Cast) {
+                // ---- D. CAST FLASH / WIND-UP: converging arcane swirl around the casting hero!
+                if (ms.onset) {
+                    mg_emit(ms.key, 0x7B0u, kFxShock, floor_pos, 0.06f, zero_v, 0.0f, char_col, 1.45f, 4.2f, 0.42f, 0.90f, 1u);
+                    const float up_c[3] = {0.0f, 4.6f, 0.0f};
+                    mg_emit(ms.key, 0x7B1u, kFxMote, floor_pos, 2.4f, up_c, 4.5f, char_col, 1.50f, 0.16f, 0.85f, 0.94f, high ? 24u : 12u);
+                }
+            } else if (ms.mode == MagicMode::Orbit) {
+                // ---- E. LIGHT BLAST ORBITING ORBS (MP_LIGHTREVOLVE)
+                const float up_o[3] = {0.0f, 2.2f, 0.0f};
+                mg_emit(ms.key, 0x7B8u, kFxMote, ms.pos, 0.85f, up_o, 2.6f, es.core_rgb, 1.55f, 0.18f, 0.95f, 0.94f, mg_rate(0x7B8u, high ? 28.0f : 14.0f));
+            }
+        }
+    }
+
+    // ---- Enhanced Turbo, Team Combo, Rage Aura & Power-Up Attacks: all 16 characters x 23 special kinds (scene_turbo_fx.h)
+    if (full && particles && turbo_fx.any()) {
+        const uint32_t tb_cap = high ? 520u : 260u;
+        uint32_t tb_spent = 0;
+        auto tb_emit = [&](uint64_t key, uint64_t salt, FxKind kind, const float pos[3], float rad, const float vel[3],
+                           float spread_v, const float rgb[3], float heat, float size, float life, float opacity, uint32_t n) {
+            if (!n || tb_spent >= tb_cap) return;
+            n = std::min(n, tb_cap - tb_spent);
+            if (!n) return;
+            tb_spent += n;
+            fx_group(kind, pos, rad, vel, spread_v, rgb, heat, size, life, opacity, n,
+                     fx_hash(static_cast<uint32_t>(key), static_cast<uint32_t>(salt), fxr.frame));
+        };
+        const float zero_v[3] = {0.0f, 0.0f, 0.0f};
+        static constexpr float kCarnivalPal[4][3] = {
+            {1.00f, 0.84f, 0.22f}, // antique gold
+            {0.96f, 0.24f, 0.72f}, // carnival magenta
+            {0.24f, 0.92f, 1.00f}, // arcane cyan
+            {0.58f, 1.00f, 0.34f}, // jester chartreuse
+        };
+        for (const TurboSite& ts : turbo_fx.sites()) {
+            const TurboCharStyle& cs = turbo_char_style(ts.char_kind);
+            const int cls = cs.base_class & 7;
+            const float inten = std::clamp(ts.intensity, 0.05f, 1.5f);
+            const float floor_pos[3] = {ts.feet[0], ts.feet[1] + 0.28f, ts.feet[2]};
+            const float body_pos[3]  = {ts.pos[0], std::max(ts.pos[1], ts.feet[1] + 2.2f), ts.pos[2]};
+            const float fx = std::sin(ts.heading), fz = std::cos(ts.heading);
+            const float rx = std::cos(ts.heading), rz = -std::sin(ts.heading);
+            const float front_pos[3] = {body_pos[0] + fx * 2.4f, body_pos[1], body_pos[2] + fz * 2.4f};
+            const float orbit = fxr.now * (4.6f + std::fabs(cs.spin_rate) * 1.4f) + static_cast<float>(ts.key & 0xFFu) * 0.53f;
+            auto tb_rate = [&](uint64_t salt, float per_sec) {
+                return fxr.book.accumulate(ts.key ^ salt, per_sec * std::max(inten, 0.20f) * scale, fxr.dt, fxr.frame);
+            };
+            const float* c_prim = cs.primary_rgb;
+            const float* c_acc  = cs.is_twin ? cs.twin_rgb : cs.accent_rgb;
+
+            // ---- 1. TURBO A / B / C & COMBO FINISHER (class-signature dark-gothic bursts + sustained arcs!)
+            if (ts.kind == TurboKind::TurboA || ts.kind == TurboKind::TurboB ||
+                ts.kind == TurboKind::TurboC || ts.kind == TurboKind::ComboFinisher) {
+                const bool is_a = (ts.kind == TurboKind::TurboA);
+                const bool is_c = (ts.kind == TurboKind::TurboC || ts.kind == TurboKind::ComboFinisher);
+                const float tier_sc = is_c ? 1.35f : (is_a ? 0.68f : 1.00f);
+                const uint32_t mul = is_c ? (high ? 3u : 2u) : (is_a ? 1u : (high ? 2u : 1u));
+
+                if (ts.onset) {
+                    tb_emit(ts.key, 0x901u, kFxFlash, is_a ? front_pos : body_pos, 0.25f, zero_v, 0.0f,
+                            cs.core_rgb, is_c ? 1.55f : 1.35f, (is_c ? 4.4f : is_a ? 2.2f : 3.2f) * cs.scale, is_c ? 0.32f : 0.22f, 0.92f, 1u);
+                    tb_emit(ts.key, 0x902u, kFxShock, floor_pos, 0.08f, zero_v, 0.0f,
+                            c_prim, 1.40f, (is_c ? 8.2f : is_a ? 3.8f : 5.8f) * cs.scale, is_c ? 0.56f : 0.36f, 0.92f, 1u);
+                    if (is_c || cs.is_twin) {
+                        tb_emit(ts.key, 0x903u, kFxShock, floor_pos, 0.08f, zero_v, 0.0f,
+                                c_acc, 1.30f, (is_c ? 6.4f : 4.2f) * cs.scale, is_c ? 0.74f : 0.48f, 0.82f, 1u);
+                    }
+
+                    // Class-tailored dark-gothic onset spectacle (all 8 classes + 8 twin variants!)
+                    if (cls == 0) {
+                        // Warrior / Minotaur: forged molten axe cleave flames, sparks & volcanic ash
+                        const float v_arc[3] = {fx * 8.5f, 4.4f * cs.plume_lift, fz * 8.5f};
+                        tb_emit(ts.key, 0x910u, kFxFlame, front_pos, 1.3f * tier_sc, v_arc, 9.5f * tier_sc, c_prim, 1.55f, 1.35f * tier_sc, 0.85f, 0.94f, 14u * mul);
+                        tb_emit(ts.key, 0x911u, kFxEmber, front_pos, 1.1f * tier_sc, v_arc, 14.5f * tier_sc, cs.core_rgb, 1.55f, 0.14f, 1.25f, 0.98f, 20u * mul);
+                        if (!is_a) tb_emit(ts.key, 0x912u, kFxAsh, floor_pos, 2.2f * tier_sc, zero_v, 8.5f, c_acc, 0.72f, 0.16f, 1.85f, 0.86f, 12u * mul);
+                    } else if (cls == 1) {
+                        // Valkyrie / Falconess: glacial frost shards + sweeping dual-wing ascending feather motes
+                        for (int s = -1; s <= 1; s += 2) {
+                            const float wp[3] = {body_pos[0] + rx * (2.2f * s) + fx * 1.0f, body_pos[1] + 0.5f, body_pos[2] + rz * (2.2f * s) + fz * 1.0f};
+                            const float wv[3] = {rx * (6.2f * s) + fx * 4.0f, 5.4f * cs.plume_lift, rz * (6.2f * s) + fz * 4.0f};
+                            tb_emit(ts.key, 0x914u + static_cast<uint64_t>(s + 1), kFxMote, wp, 0.65f * tier_sc, wv, 4.2f, (s > 0) ? c_acc : c_prim, 1.30f, 0.24f, 1.30f, 0.96f, 10u * mul);
+                        }
+                        const float ice_v[3] = {fx * 6.5f, 3.8f, fz * 6.5f};
+                        tb_emit(ts.key, 0x917u, kFxTeleportMist, front_pos, 1.6f * tier_sc, ice_v, 7.2f, c_prim, 1.05f, 1.45f * tier_sc, 1.35f, 0.58f, 10u * mul);
+                        tb_emit(ts.key, 0x918u, kFxEmber, front_pos, 1.2f * tier_sc, ice_v, 13.0f, cs.core_rgb, 1.35f, 0.13f, 1.05f, 0.96f, 14u * mul);
+                    } else if (cls == 2) {
+                        // Wizard / Jackal: rising triple-helix gilded arcane arcs & mystic gold-violet stardust
+                        for (int a = 0; a < 3; ++a) {
+                            const float ang = ts.heading + static_cast<float>(a) * 2.094395f;
+                            const float ox = std::cos(ang), oz = std::sin(ang);
+                            const float hp[3] = {body_pos[0] + ox * (1.8f * tier_sc), body_pos[1], body_pos[2] + oz * (1.8f * tier_sc)};
+                            const float hv[3] = {-oz * 8.5f + ox * 3.0f, 5.8f * cs.plume_lift, ox * 8.5f + oz * 3.0f};
+                            tb_emit(ts.key, 0x91Au + static_cast<uint64_t>(a), kFxTeleportArc, hp, 0.55f, hv, 3.5f, (a & 1) ? c_acc : c_prim, 1.40f, 0.28f * tier_sc, 0.85f, 0.95f, 7u * mul);
+                        }
+                        const float up_m[3] = {0.0f, 5.2f, 0.0f};
+                        tb_emit(ts.key, 0x91Eu, kFxMote, body_pos, 2.0f * tier_sc, up_m, 9.5f, cs.core_rgb, 1.25f, 0.22f, 1.45f, 0.96f, 16u * mul);
+                    } else if (cls == 3) {
+                        // Archer / Tigress: whirling 4-spoke sylvan emerald-gold wind vortex / claw streaks
+                        for (int a = 0; a < 4; ++a) {
+                            const float ang = ts.heading + static_cast<float>(a) * 1.570796f;
+                            const float ox = std::cos(ang), oz = std::sin(ang);
+                            const float vp[3] = {body_pos[0] + ox * (1.8f * tier_sc), body_pos[1] - 0.2f, body_pos[2] + oz * (1.8f * tier_sc)};
+                            const float vv[3] = {-oz * 11.0f + ox * 5.0f, 3.4f * cs.plume_lift, ox * 11.0f + oz * 5.0f};
+                            tb_emit(ts.key, 0x920u + static_cast<uint64_t>(a), cs.is_twin ? kFxTeleportArc : kFxMote, vp, 0.45f, vv, 2.8f, (a & 1) ? c_acc : c_prim, 1.30f, 0.22f, 1.05f, 0.96f, 6u * mul);
+                        }
+                        const float g_v[3] = {fx * 5.0f, 2.8f, fz * 5.0f};
+                        tb_emit(ts.key, 0x925u, kFxTeleportMist, floor_pos, 2.0f * tier_sc, g_v, 7.5f, c_prim, 0.95f, 1.35f * tier_sc, 1.35f, 0.56f, 10u * mul);
+                    } else if (cls == 4) {
+                        // Dwarf / Ogre: seismic tectonic lava-crack quake, heavy molten sparks & volcanic dust
+                        const float q_v[3] = {fx * 4.5f, 4.8f * cs.plume_lift, fz * 4.5f};
+                        tb_emit(ts.key, 0x928u, kFxEmber, floor_pos, 2.2f * tier_sc, q_v, 14.5f * tier_sc, c_prim, 1.65f, 0.20f, 1.35f, 0.98f, 22u * mul);
+                        tb_emit(ts.key, 0x929u, kFxFlame, floor_pos, 1.8f * tier_sc, q_v, 8.5f, c_acc, 1.45f, 1.25f * tier_sc, 0.90f, 0.92f, 12u * mul);
+                        tb_emit(ts.key, 0x92Au, kFxSmoke, floor_pos, 2.4f * tier_sc, q_v, 7.2f, cs.smoke_rgb, 0.65f, 1.75f * tier_sc, 1.95f, 0.62f, 10u * mul);
+                    } else if (cls == 5) {
+                        // Knight / Unicorn: razor-sharp metallic chrome spark showers & 4-way Templar lance rays
+                        for (int a = 0; a < 4; ++a) {
+                            const float ang = ts.heading + static_cast<float>(a) * 1.570796f;
+                            const float ox = std::cos(ang), oz = std::sin(ang);
+                            const float lp[3] = {body_pos[0] + ox * 1.4f, body_pos[1] + 0.3f, body_pos[2] + oz * 1.4f};
+                            const float lv[3] = {ox * (13.0f * tier_sc), 3.6f, oz * (13.0f * tier_sc)};
+                            tb_emit(ts.key, 0x930u + static_cast<uint64_t>(a), kFxEmber, lp, 0.35f, lv, 2.8f, (a & 1) ? c_acc : cs.core_rgb, 1.50f, 0.16f, 0.95f, 0.98f, 8u * mul);
+                        }
+                        const float sp_v[3] = {fx * 7.5f, 4.0f, fz * 7.5f};
+                        tb_emit(ts.key, 0x935u, kFxTeleportArc, front_pos, 1.4f * tier_sc, sp_v, 12.0f, c_prim, 1.45f, 0.26f * tier_sc, 0.62f, 0.96f, 10u * mul);
+                    } else if (cls == 6) {
+                        // Sorceress / Medusa: coiling twin-serpent toxic emerald-amethyst mist & venom spores
+                        for (int s = 0; s < 2; ++s) {
+                            const float ang = ts.heading + static_cast<float>(s) * 3.141593f;
+                            const float ox = std::cos(ang), oz = std::sin(ang);
+                            const float sp[3] = {body_pos[0] + ox * (2.1f * tier_sc), floor_pos[1] + 0.6f, body_pos[2] + oz * (2.1f * tier_sc)};
+                            const float sv[3] = {-oz * 8.8f, 4.4f * cs.plume_lift, ox * 8.8f};
+                            tb_emit(ts.key, 0x938u + static_cast<uint64_t>(s), kFxMote, sp, 0.55f, sv, 3.2f, s == 0 ? c_prim : c_acc, 1.05f, 0.25f, 1.25f, 0.96f, 11u * mul);
+                            tb_emit(ts.key, 0x93Au + static_cast<uint64_t>(s), kFxTeleportMist, sp, 0.75f * tier_sc, sv, 3.6f, s == 0 ? c_prim : c_acc, 0.88f, 1.35f * tier_sc, 1.55f, 0.66f, 9u * mul);
+                        }
+                        const float v_up[3] = {0.0f, 4.2f, 0.0f};
+                        tb_emit(ts.key, 0x93Cu, kFxEmber, body_pos, 1.5f * tier_sc, v_up, 12.0f, cs.core_rgb, 1.02f, 0.14f, 1.15f, 0.96f, 14u * mul);
+                    } else {
+                        // Jester / Hyena: stylised dark-carnival 4-colour comic fireworks & cel puffs (ZERO gritty fire!)
+                        const float pop_v[3] = {0.0f, 5.8f * cs.plume_lift, 0.0f};
+                        for (int c = 0; c < 4; ++c) {
+                            tb_emit(ts.key, 0x940u + static_cast<uint64_t>(c), (c & 1) ? kFxMote : kFxEmber,
+                                    body_pos, 1.2f * tier_sc, pop_v, 14.0f * tier_sc, kCarnivalPal[c], 1.35f, (c & 1) ? 0.24f : 0.16f, 1.15f, 0.98f, 7u * mul);
+                        }
+                        tb_emit(ts.key, 0x945u, kFxTeleportMist, body_pos, 1.5f * tier_sc, pop_v, 7.5f, cs.primary_rgb, 1.05f, 1.25f * tier_sc, 1.15f, 0.54f, 8u * mul);
+                    }
+                }
+
+                // Sustained trail / crackling aura during active Turbo B/C & Finisher window
+                if (!is_a && ts.age < (is_c ? 1.05f : 0.62f)) {
+                    const float disc_r = std::clamp(ts.radius * (0.28f + 0.35f * ts.phase), 1.8f, 7.2f);
+                    const float up_s[3] = {fx * 2.5f, 3.4f * cs.plume_lift, fz * 2.5f};
+                    const FxKind sust_k = (cls == 0 || cls == 4) ? kFxFlame
+                                        : (cls == 2 || cls == 5) ? kFxTeleportArc
+                                        : (cls == 6) ? kFxTeleportMist : kFxMote;
+                    const float sust_sz = (sust_k == kFxFlame || sust_k == kFxTeleportMist) ? 1.05f : (sust_k == kFxTeleportArc ? 0.24f : 0.20f);
+                    tb_emit(ts.key, 0x950u, sust_k, floor_pos, disc_r, up_s, 5.2f, c_prim, 1.25f, sust_sz, 0.78f, 0.88f,
+                            tb_rate(0x950u, is_c ? (high ? 34.0f : 18.0f) : (high ? 22.0f : 12.0f)));
+                    tb_emit(ts.key, 0x951u, kFxEmber, floor_pos, disc_r, up_s, 7.0f, c_acc, 1.30f, 0.11f, 0.88f, 0.92f,
+                            tb_rate(0x951u, is_c ? (high ? 30.0f : 16.0f) : (high ? 18.0f : 10.0f)));
+                }
+            } else if (ts.kind == TurboKind::RageAura) {
+                // ---- 2. RAGE AURA (30 / 60 / 100 + threshold crossing burst!)
+                if (ts.onset) {
+                    tb_emit(ts.key, 0x960u, kFxShock, floor_pos, 0.06f, zero_v, 0.0f, c_prim, 1.35f, 3.2f + 1.2f * static_cast<float>(ts.tier), 0.42f, 0.90f, 1u);
+                    const float burst_v[3] = {0.0f, 4.8f, 0.0f};
+                    tb_emit(ts.key, 0x961u, kFxMote, floor_pos, 1.6f, burst_v, 4.8f, c_acc, 1.35f, 0.18f, 0.85f, 0.94f, high ? 18u : 10u);
+                }
+                const float r_aura = 1.45f + 0.40f * static_cast<float>(ts.tier);
+                const float ox = std::cos(orbit), oz = std::sin(orbit);
+                const float ap[3] = {ts.feet[0] + ox * r_aura, ts.feet[1] + 0.45f, ts.feet[2] + oz * r_aura};
+                const float av[3] = {-oz * 3.8f, 2.2f + 0.8f * static_cast<float>(ts.tier), ox * 3.8f};
+                const float rate_r = (ts.tier >= 3u ? 22.0f : ts.tier == 2u ? 12.0f : 6.0f) * (high ? 1.35f : 0.80f);
+                const FxKind rk = (cls == 0 || cls == 4) ? kFxEmber : (cls == 2 || cls == 5) ? kFxTeleportArc : kFxMote;
+                tb_emit(ts.key, 0x962u, rk, ap, 0.42f, av, 1.6f, (ts.tier >= 3u && cs.is_twin) ? c_acc : c_prim,
+                        1.30f, rk == kFxTeleportArc ? 0.18f : (rk == kFxMote ? 0.15f : 0.11f), 0.72f, 0.88f, tb_rate(0x962u, rate_r));
+            } else if (ts.kind == TurboKind::ComboSetup || ts.kind == TurboKind::ComboActive) {
+                // ---- 3. TEAM COMBOS: glowing tether stream between initiator & partner + carry wake!
+                if (ts.onset) {
+                    tb_emit(ts.key, 0x970u, kFxShock, floor_pos, 0.08f, zero_v, 0.0f, c_prim, 1.45f, 5.2f, 0.48f, 0.92f, 1u);
+                }
+                const float dx = ts.partner_pos[0] - body_pos[0], dy = ts.partner_pos[1] - body_pos[1], dz = ts.partner_pos[2] - body_pos[2];
+                const float d2 = dx * dx + dy * dy + dz * dz;
+                if (ts.partner_slot >= 0 && d2 > 0.25f && d2 < 2500.0f) {
+                    const float t_frac = std::fmod(fxr.now * 2.4f + static_cast<float>(ts.key & 31u) * 0.13f, 1.0f);
+                    const float tp[3] = {body_pos[0] + dx * t_frac, body_pos[1] + dy * t_frac + 0.5f, body_pos[2] + dz * t_frac};
+                    const float tv[3] = {dx * 0.9f, 2.2f, dz * 0.9f};
+                    tb_emit(ts.key, 0x971u, kFxMote, tp, 0.45f, tv, 2.6f, c_prim, 1.40f, 0.22f, 0.55f, 0.96f, tb_rate(0x971u, high ? 28.0f : 16.0f));
+                    tb_emit(ts.key, 0x972u, kFxTeleportArc, tp, 0.35f, tv, 3.2f, c_acc, 1.45f, 0.24f, 0.38f, 0.92f, tb_rate(0x972u, high ? 18.0f : 10.0f));
+                }
+                const float wv[3] = {-ts.vel[0] * 0.20f, 2.8f, -ts.vel[2] * 0.20f};
+                tb_emit(ts.key, 0x973u, (cls == 0 || cls == 4) ? kFxFlame : (cls == 6 ? kFxTeleportMist : kFxMote),
+                        body_pos, 1.1f, wv, 4.5f, c_prim, 1.35f, (cls == 0 || cls == 4 || cls == 6) ? 0.95f : 0.22f, 0.72f, 0.90f,
+                        tb_rate(0x973u, high ? 28.0f : 16.0f));
+            } else if (ts.kind == TurboKind::BreathFire || ts.kind == TurboKind::BreathElec || ts.kind == TurboKind::BreathAcid) {
+                // ---- 4. ELEMENTAL BREATHS: roaring forward-streaming 3D particle cone along heading!
+                const float mouth[3] = {body_pos[0] + fx * 1.4f, body_pos[1] + 0.4f, body_pos[2] + fz * 1.4f};
+                const float jet_v[3] = {fx * 18.5f, 0.8f, fz * 18.5f};
+                if (ts.kind == TurboKind::BreathFire) {
+                    const float rgb_f[3] = {1.00f, 0.44f, 0.08f}, rgb_c[3] = {1.00f, 0.90f, 0.55f};
+                    tb_emit(ts.key, 0x980u, kFxFlame, mouth, 0.75f, jet_v, 4.6f, rgb_f, 1.60f, 1.35f, 0.68f, 0.95f, tb_rate(0x980u, high ? 56.0f : 30.0f));
+                    tb_emit(ts.key, 0x981u, kFxEmber, mouth, 0.65f, jet_v, 7.2f, rgb_c, 1.55f, 0.13f, 0.78f, 0.98f, tb_rate(0x981u, high ? 48.0f : 26.0f));
+                } else if (ts.kind == TurboKind::BreathElec) {
+                    const float rgb_e[3] = {0.36f, 0.84f, 1.00f}, rgb_c[3] = {0.88f, 0.98f, 1.00f};
+                    tb_emit(ts.key, 0x982u, kFxTeleportArc, mouth, 0.75f, jet_v, 6.4f, rgb_c, 1.70f, 0.34f, 0.44f, 0.98f, tb_rate(0x982u, high ? 52.0f : 28.0f));
+                    tb_emit(ts.key, 0x983u, kFxEmber, mouth, 0.65f, jet_v, 9.0f, rgb_e, 1.60f, 0.12f, 0.62f, 0.98f, tb_rate(0x983u, high ? 48.0f : 26.0f));
+                } else {
+                    const float rgb_a[3] = {0.34f, 1.00f, 0.20f}, rgb_c[3] = {0.84f, 1.00f, 0.52f};
+                    tb_emit(ts.key, 0x984u, kFxTeleportMist, mouth, 0.85f, jet_v, 4.8f, rgb_a, 1.02f, 1.45f, 0.92f, 0.78f, tb_rate(0x984u, high ? 46.0f : 24.0f));
+                    tb_emit(ts.key, 0x985u, kFxMote, mouth, 0.70f, jet_v, 6.2f, rgb_c, 1.08f, 0.20f, 0.82f, 0.96f, tb_rate(0x985u, high ? 40.0f : 22.0f));
+                }
+            } else if (ts.kind == TurboKind::HammerChop) {
+                // ---- 5. HAMMER CHOP: earth-shattering volcanic quake & flying forged rock sparks!
+                const float impact[3] = {ts.feet[0] + fx * 2.8f, ts.feet[1] + 0.35f, ts.feet[2] + fz * 2.8f};
+                const float rgb_h[3] = {1.00f, 0.54f, 0.12f}, rgb_c[3] = {1.00f, 0.92f, 0.62f};
+                if (ts.onset) {
+                    tb_emit(ts.key, 0x990u, kFxShock, impact, 0.08f, zero_v, 0.0f, rgb_h, 1.60f, 7.6f, 0.55f, 0.96f, 1u);
+                    tb_emit(ts.key, 0x991u, kFxFlash, impact, 0.30f, zero_v, 0.0f, rgb_c, 1.60f, 3.8f, 0.28f, 0.94f, 1u);
+                    const float up_h[3] = {fx * 3.5f, 6.2f, fz * 3.5f};
+                    tb_emit(ts.key, 0x992u, kFxEmber, impact, 1.6f, up_h, 15.5f, rgb_h, 1.65f, 0.20f, 1.35f, 0.98f, high ? 56u : 28u);
+                    tb_emit(ts.key, 0x993u, kFxSmoke, impact, 2.0f, up_h, 8.2f, cs.smoke_rgb, 0.72f, 1.75f, 1.85f, 0.68f, high ? 28u : 14u);
+                }
+            } else if (ts.kind == TurboKind::SuperShot || ts.kind == TurboKind::GauntletElec || ts.kind == TurboKind::GauntletAcid) {
+                // ---- 6. SUPER SHOT & BOSS GAUNTLETS: sonic launch cone + elemental bolt surge!
+                const float rgb_s[3] = {
+                    ts.kind == TurboKind::GauntletElec ? 0.42f : (ts.kind == TurboKind::GauntletAcid ? 0.36f : 0.76f),
+                    ts.kind == TurboKind::GauntletElec ? 0.86f : 1.00f,
+                    ts.kind == TurboKind::GauntletElec ? 1.00f : (ts.kind == TurboKind::GauntletAcid ? 0.22f : 0.42f)
+                };
+                const float sv[3] = {fx * 16.0f, 1.2f, fz * 16.0f};
+                if (ts.onset) {
+                    tb_emit(ts.key, 0x9A0u, kFxFlash, front_pos, 0.25f, zero_v, 0.0f, rgb_s, 1.55f, 2.8f, 0.22f, 0.94f, 1u);
+                    tb_emit(ts.key, 0x9A1u, ts.kind == TurboKind::GauntletAcid ? kFxTeleportMist : kFxTeleportArc,
+                            front_pos, 0.55f, sv, 5.0f, rgb_s, 1.50f, ts.kind == TurboKind::GauntletAcid ? 0.95f : 0.28f, 0.52f, 0.96f, high ? 24u : 12u);
+                }
+                tb_emit(ts.key, 0x9A2u, kFxEmber, front_pos, 0.50f, sv, 5.5f, rgb_s, 1.45f, 0.13f, 0.58f, 0.94f, tb_rate(0x9A2u, high ? 28.0f : 14.0f));
+            } else if (ts.kind == TurboKind::FireShield || ts.kind == TurboKind::LightShield) {
+                // ---- 7. FIRE SHIELD & LIGHTNING SHIELD: orbiting elemental vortex + impact burst on hit absorb!
+                const bool fire = (ts.kind == TurboKind::FireShield);
+                const float rgb_sh[3] = {fire ? 1.00f : 0.36f, fire ? 0.44f : 0.82f, fire ? 0.08f : 1.00f};
+                if (ts.onset) {
+                    tb_emit(ts.key, 0x9B0u, kFxShock, floor_pos, 0.08f, zero_v, 0.0f, rgb_sh, 1.55f, 5.4f, 0.46f, 0.94f, 1u);
+                    tb_emit(ts.key, 0x9B1u, kFxEmber, body_pos, 1.2f, zero_v, 13.5f, rgb_sh, 1.60f, 0.14f, 0.95f, 0.98f, high ? 32u : 16u);
+                }
+                const float r_s = 2.6f;
+                for (int arm = 0; arm < 2; ++arm) {
+                    const float ang = orbit + static_cast<float>(arm) * 3.141593f;
+                    const float ox = std::cos(ang), oz = std::sin(ang);
+                    const float sp[3] = {ts.feet[0] + ox * r_s, ts.feet[1] + 1.0f + 0.7f * static_cast<float>(arm), ts.feet[2] + oz * r_s};
+                    const float sv[3] = {-oz * 7.2f, 1.5f, ox * 7.2f};
+                    tb_emit(ts.key, 0x9B2u + static_cast<uint64_t>(arm), fire ? kFxFlame : kFxTeleportArc, sp, 0.35f, sv, 2.0f,
+                            rgb_sh, 1.45f, fire ? 0.72f : 0.24f, 0.52f, 0.88f, tb_rate(0x9B2u + static_cast<uint64_t>(arm), high ? 16.0f : 9.0f));
+                }
+            } else if (ts.kind == TurboKind::AntiDeathRevive) {
+                // ---- 8. ANTI-DEATH REVIVE: majestic ascending cathedral golden resurrection pillar!
+                const float rgb_g[3] = {1.00f, 0.92f, 0.46f}, rgb_w[3] = {1.00f, 0.98f, 0.86f};
+                const float up_r[3] = {0.0f, 7.6f, 0.0f};
+                if (ts.onset) {
+                    tb_emit(ts.key, 0x9C0u, kFxShock, floor_pos, 0.08f, zero_v, 0.0f, rgb_g, 1.60f, 8.4f, 0.64f, 0.96f, 1u);
+                    tb_emit(ts.key, 0x9C1u, kFxFlash, body_pos, 0.35f, zero_v, 0.0f, rgb_w, 1.70f, 4.8f, 0.38f, 0.96f, 1u);
+                    tb_emit(ts.key, 0x9C2u, kFxMote, floor_pos, 2.4f, up_r, 8.5f, rgb_w, 1.45f, 0.28f, 1.75f, 0.98f, high ? 64u : 32u);
+                }
+                tb_emit(ts.key, 0x9C3u, kFxMote, floor_pos, 2.0f, up_r, 4.5f, rgb_g, 1.40f, 0.22f, 1.35f, 0.94f, tb_rate(0x9C3u, high ? 36.0f : 18.0f));
+            } else {
+                // ---- 9. INVULNERABILITY, REFLECT ARMOR, PHOENIX, SPEED, TRANSFORM BURST
+                const float rgb_p[3] = {
+                    (ts.kind == TurboKind::InvulnGold || ts.kind == TurboKind::Phoenix) ? 1.00f : (ts.kind == TurboKind::TransformBurst ? c_prim[0] : 0.82f),
+                    (ts.kind == TurboKind::InvulnGold) ? 0.88f : (ts.kind == TurboKind::Phoenix ? 0.48f : (ts.kind == TurboKind::TransformBurst ? c_prim[1] : 0.92f)),
+                    (ts.kind == TurboKind::InvulnGold) ? 0.36f : (ts.kind == TurboKind::Phoenix ? 0.12f : (ts.kind == TurboKind::TransformBurst ? c_prim[2] : 1.00f))
+                };
+                if (ts.onset && ts.kind == TurboKind::TransformBurst) {
+                    const float up_t[3] = {0.0f, 4.2f, 0.0f};
+                    tb_emit(ts.key, 0x9D0u, kFxShock, floor_pos, 0.08f, zero_v, 0.0f, rgb_p, 1.35f, 4.6f, 0.46f, 0.90f, 1u);
+                    tb_emit(ts.key, 0x9D1u, kFxMote, body_pos, 1.6f, up_t, 7.2f, rgb_p, 1.35f, 0.22f, 1.05f, 0.96f, high ? 32u : 16u);
+                }
+                const float up_a[3] = {-ts.vel[0] * 0.22f, 2.0f, -ts.vel[2] * 0.22f};
+                tb_emit(ts.key, 0x9D2u, (ts.kind == TurboKind::Phoenix) ? kFxEmber : kFxMote,
+                        body_pos, 1.4f, up_a, 2.8f, rgb_p, 1.35f, 0.16f, 0.72f, 0.88f, tb_rate(0x9D2u, high ? 14.0f : 8.0f));
             }
         }
     }

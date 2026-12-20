@@ -17,6 +17,8 @@ struct PadState {
     // Local one-shot edges for AI companions (offline play only; never sent to a party).
     bool call_companions=false;
     bool direct_companions=false;
+    // Netplay bytes 14-15. Zero keeps normal arcade steering.
+    std::uint16_t eye_heading=0;
 };
 // PadState::flags: per-player choices that travel with the input so every peer simulates them deterministically.
 // kPadCodeCharacters: this player may walk to the secret code characters on the select screen (runtime/code_characters.h).
