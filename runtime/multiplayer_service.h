@@ -58,7 +58,7 @@ struct MultiplayerServiceSnapshot {
 
 // The game rules a party plays by (what network_inputs feeds the game, the netcode's deterministic choices): part
 // of every build ID, so builds with different rules never share a room even when their sources match otherwise.
-inline constexpr unsigned kNetworkRulesVersion=6; // per-seat first-person heading in the authoritative pad
+inline constexpr unsigned kNetworkRulesVersion=7; // first-person attack facing and directional turbo
 // The ID rooms and lobbies compare (an exact match is required to join). Deterministic: the rules version, the
 // source (GDL_NET_SOURCE_ID: commit and a hash of the generated game code, set by the build from a clean
 // checkout) and the OS and CPU (cross-platform lockstep is not verified yet). A build without a source ID keeps

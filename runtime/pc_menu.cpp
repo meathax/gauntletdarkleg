@@ -1,6 +1,7 @@
 #include "pc_menu.h"
 #include "ui/companion_party.h"
 #include "character_choices.h"
+#include "bestiary/enemy_roster.h"
 #include "front_end.h"
 #include "ui/layout.h"
 #include "gamepad_bindings.h"
@@ -105,6 +106,7 @@ bool copy_tab_fields(gdl::PcSettings &to,const gdl::PcSettings &from,int tab){
         return true;
     case 3: // Controls: every player, bindings, cabinet switches, prompts
         to.first_person_fov=from.first_person_fov;to.look_sensitivity=from.look_sensitivity;to.look_deadzone=from.look_deadzone;
+        to.look_vertical_sensitivity=from.look_vertical_sensitivity;
         to.gamepad_devices=from.gamepad_devices;to.analog_deadzone=from.analog_deadzone;to.smooth_analog=from.smooth_analog;
         to.rumble=from.rumble;to.rumble_strength=from.rumble_strength;
         to.rumble_hits=from.rumble_hits;to.rumble_combat=from.rumble_combat;to.rumble_pickups=from.rumble_pickups;to.rumble_progress=from.rumble_progress;
@@ -212,6 +214,7 @@ void copy_preview_fields(gdl::PcSettings &to,const gdl::PcSettings &from){
 
 #define GDL_MENU_FIELDS(X) \
     X("first_person_fov",first_person_fov) X("look_sensitivity",look_sensitivity) X("look_deadzone",look_deadzone) \
+    X("look_vertical_sensitivity",look_vertical_sensitivity) \
     X("smooth_analog",smooth_analog) X("cheat_unlock_characters",cheat_unlock_characters) \
     X("console_saves",console_saves) X("free_play",free_play) X("health_gold_cost",health_gold_cost) X("continue_countdown",continue_countdown) X("ingame_notifications",ingame_notifications) X("code_characters",code_characters) X("boss_pace",boss_pace) X("companion_p1",companion_p1) X("companion_p2",companion_p2) X("companion_p3",companion_p3) X("companion_p4",companion_p4) X("health_hint",health_hint) X("splitscreen_2p_layout",splitscreen_2p_layout) X("splitscreen_hud_size",splitscreen_hud_size) \
     X("window_mode",window_mode) X("fullscreen_refresh",fullscreen_refresh) \
@@ -1661,10 +1664,15 @@ struct PcMenu::Impl {
                 note("Clear the D-pad Up cabinet binding to enable first person on all controllers.",ui::palette().secondary);
             else if(std::find(pad.begin(),pad.end(),"dpad_up")!=pad.end())
                 note("Clear this player's D-pad Up binding to enable first person.",ui::palette().secondary);
-            else note("Solo, split or online   D-pad Up  Toggle view     RT  Attack     LT  Turbo     B  Magic",ui::palette().secondary);
-            note("A  Send companions     X  Recall     Y  Buy health (default)",ui::palette().secondary);
-            setting_row("look_sensitivity","Right stick sensitivity","Adjust turning speed. Small movements still give precise aim.",[&](float width){
+            else if(s.first_person_layout(player)){
+                note("D-pad Up  Toggle view     RT  Attack     LT  Turbo     B  Magic",ui::palette().secondary);
+                note("A  Send companions     X  Recall",ui::palette().secondary);
+            } else note("D-pad Up  Toggle view     Your controller bindings apply in both views.",ui::palette().secondary);
+            setting_row("look_sensitivity","Horizontal sensitivity","Adjust first-person turning speed.",[&](float width){
                 field(width,[&]{ImGui::SliderFloat("##look_speed",&s.look_sensitivity,25,250,"%.0f%%",ImGuiSliderFlags_AlwaysClamp);});
+            });
+            setting_row("look_vertical_sensitivity","Vertical sensitivity","Adjust how fast you look up and down.",[&](float width){
+                field(width,[&]{ImGui::SliderFloat("##look_vertical",&s.look_vertical_sensitivity,25,250,"%.0f%%",ImGuiSliderFlags_AlwaysClamp);});
             });
             setting_row("look_deadzone","Right stick dead zone","Raise this if the first-person camera drifts when you let go.",[&](float width){
                 field(width,[&]{ImGui::SliderFloat("##look_zone",&s.look_deadzone,0,40,"%.0f%%",ImGuiSliderFlags_AlwaysClamp);});
@@ -1857,7 +1865,7 @@ struct PcMenu::Impl {
         {"Heroes",-1,8},{"Alter egos",8,first_secret},
         {"Secret 1",first_secret,25},{"Secret 2",25,34},{"Secret 3",34,character_count}
     };
-    int class_seat=-1,hero_page=0;
+    int class_seat=-1,hero_page=0,return_seat=-1;
 
     // Standard buttons expand to the label plus 40 units. Keep long secret
     // names inside their column, including both Evil Wizard colours.
@@ -1874,6 +1882,30 @@ struct PcMenu::Impl {
             box.GetCenter()-size*(scale*0.5f),ui::palette().text,name);
         ui::pop_font();
         return pressed;
+    }
+
+    bool book_button(const std::string& caption,float width_units=0) {
+        const bool row=width_units>0;
+        const float w=row?ui::px(width_units):ImGui::GetContentRegionAvail().x,h=ui::px(row?36:48);
+        const bool clicked=ImGui::Button(row?"###class":"###bestiary",{w,h});
+        const bool hot=ImGui::IsItemHovered()||ImGui::IsItemFocused();
+        const ImRect box(ImGui::GetItemRectMin(),ImGui::GetItemRectMax());
+        auto* list=ImGui::GetWindowDrawList();
+        const ImU32 gold=hot?IM_COL32(255,229,158,255):IM_COL32(231,184,103,255);
+        list->AddRectFilled(box.Min,box.Max,hot?IM_COL32(118,30,39,255):IM_COL32(61,15,26,255),ui::px(3));
+        list->AddRect(box.Min,box.Max,gold,ui::px(3),ui::px(hot?2:1));
+        auto* face=theme::gothic_font();
+        const float fs=ui::px(row?24:30);
+        const float width=face->CalcTextSizeA(fs,FLT_MAX,0,caption.c_str()).x;
+        const float icon_space=row?0.f:h+ui::px(8);
+        const float fit=std::clamp((w-icon_space-ui::px(20))/width,.1f,1.f);
+        const auto start=box.GetCenter()-ImVec2((icon_space+width*fit)*.5f,0);
+        if(!row) {
+            const auto a=start-ImVec2(0,h*.5f);
+            theme::companion_art(list,a,a+ImVec2(h,h),true);
+        }
+        list->AddText(face,fs*fit,start+ImVec2(icon_space,-fs*fit*.5f),gold,caption.c_str());
+        return clicked;
     }
 
     void companion_picker(CompanionParty party){
@@ -1894,9 +1926,31 @@ struct PcMenu::Impl {
                 focus_content=true;
             }else{
                 auto &value=transaction.draft().*CompanionParty::slots[class_seat];
+                const int pages=int(std::size(hero_pages));
+                const bool left=ImGui::IsKeyPressed(ImGuiKey_LeftBracket,false)||ImGui::IsKeyPressed(ImGuiKey_GamepadL1,false);
+                const bool right=ImGui::IsKeyPressed(ImGuiKey_RightBracket,false)||ImGui::IsKeyPressed(ImGuiKey_GamepadR1,false);
+                hero_page=(hero_page+pages+int(right)-int(left))%pages;
                 const auto &page=hero_pages[hero_page];
-                const std::string title="Player "+std::to_string(class_seat+1)+"   /   "+page.title;
-                ui::text(title.c_str(),ui::Font::Semibold,ui::size::kLead,ui::palette().accent);
+                const std::string title="Companion "+std::to_string(class_seat+1)+"   /   "+page.title;
+                const auto at=ImGui::GetCursorScreenPos();
+                auto* face=theme::gothic_font();
+                const float fs=ui::px(28),w=ImGui::GetContentRegionAvail().x;
+                const float fit=std::min(1.f,w/face->CalcTextSizeA(fs,FLT_MAX,0,title.c_str()).x);
+                ImGui::GetWindowDrawList()->AddText(face,fs*fit,at,ui::palette().accent,title.c_str());
+                ImGui::Dummy({w,fs});
+                if(host.companion_bestiary && pc_menu_host_info().gpu_pipeline) {
+                    const int selected=bestiary::lookup(value);
+                    const std::string caption=selected>=0?std::string("The Bestiary   /   ")+bestiary::roster[selected].name:"The Bestiary";
+                    if(book_button(caption)) {
+                        ImGui::CloseCurrentPopup();
+                        return_seat=class_seat;
+                        host.companion_bestiary(class_seat,selected,[this,seat=class_seat](int id){
+                            if(!companion_party().available(seat))return;
+                            transaction.draft().*CompanionParty::slots[seat]=bestiary::form(id)?bestiary::roster[id].key:"auto";
+                        });
+                    }
+                    if(selected>=0)ImGui::SetItemDefaultFocus();
+                }
                 const float cell=std::floor((ImGui::GetContentRegionAvail().x-2*ui::px(gap))/3)/ui::scale();
                 for(int i=page.first;i<page.end;++i){
                     if((i-page.first)%3)ImGui::SameLine();
@@ -1904,6 +1958,7 @@ struct PcMenu::Impl {
                     const char *name=i<0?"Auto class":character_choices[i].name;
                     const bool selected=value==key;
                     ImGui::PushID(i);
+                    if((left||right)&&i==page.first)ImGui::SetKeyboardFocusHere();
                     if(hero_button(name,"###pick",selected?ui::Kind::Primary:ui::Kind::Secondary,cell)){
                         value=key;
                         ImGui::CloseCurrentPopup();
@@ -1911,7 +1966,6 @@ struct PcMenu::Impl {
                     if(selected||(value=="off"&&i<0))ImGui::SetItemDefaultFocus();
                     ImGui::PopID();
                 }
-                const int pages=int(std::size(hero_pages));
                 const int prev=(hero_page+pages-1)%pages,next=(hero_page+1)%pages;
                 if(ui::button((std::string("< ")+hero_pages[prev].title+"###prev").c_str(),ui::Kind::Ghost,cell))hero_page=prev;
                 ImGui::SameLine();
@@ -1947,7 +2001,7 @@ struct PcMenu::Impl {
         rows().roster=true;
         if(!capacity)note("All seats belong to players. A seat must open before a companion can join.",ui::palette().secondary);
         else if(squad_humans&&ImGui::GetIO().DisplaySize.y>=ui::px(480))
-            note("Pick a hero or use Auto. A friend can press Attack on that controller to take over.",ui::palette().secondary);
+            note("Choose a companion for each open seat. Press Attack on its controller to take over.",ui::palette().secondary);
         else if(!squad_humans)
             note("For offline play: single player, couch co-op and split screen. Online and LAN games are players only.",ui::palette().secondary);
         if(next>=0){
@@ -1979,14 +2033,20 @@ struct PcMenu::Impl {
             const std::string key="companion_p"+std::to_string(n+1);
             const auto &value=s.*CompanionParty::slots[n];
             const bool occupied=party.assigned(s,n);
-            const char *help=!occupied?"Pick a hero to add a companion, or use Add for an automatic pick.":
+            const char *help=bestiary::lookup(value)>=0?"Open the roster to change this companion. Save to bring them into battle.":
+                !occupied?"Choose a companion or use Add for an automatic pick.":
                 value=="auto"?"Auto class picks an unused hero to balance melee and ranged classes.":
                 "Changes take effect the next time this companion chooses a hero.";
             setting_row(key.c_str(),label.c_str(),help,[&](float width){
                 const float action=std::clamp(width*0.28f,96.f,150.f);
                 const int pick=companion_choice(value);
-                const char *name=pick>=0?character_choices[pick].name:pick==-1?"Auto class":"Pick hero";
-                if(hero_button(name,"###class",ui::Kind::Secondary,width-action-8))open_seat=n;
+                const auto* form=bestiary::form(bestiary::lookup(value));
+                const char *name=form?form->name:pick>=0?character_choices[pick].name:pick==-1?"Auto class":"Choose";
+                if(form?book_button(name,width-action-8):hero_button(name,"###class",ui::Kind::Secondary,width-action-8))open_seat=n;
+                if(return_seat==n){
+                    ImGui::FocusWindow(ImGui::GetCurrentWindow());
+                    rows().focus_first=true;
+                }
                 focus_first_control();
                 ImGui::SameLine(0,ui::px(8));
                 if(ui::button(occupied?"Remove###seat":"Add###seat",occupied?ui::Kind::Ghost:ui::Kind::Secondary,action))
@@ -1996,6 +2056,7 @@ struct PcMenu::Impl {
                         "Add a companion here and let the game choose a class.";
             });
         }
+        return_seat=-1;
         if(open_seat>=0){
             class_seat=open_seat;
             const int pick=companion_choice(s.*CompanionParty::slots[class_seat]);
@@ -2076,7 +2137,7 @@ struct PcMenu::Impl {
         const float tab_h=std::round(36*s),y=band.Max.y-tab_h-std::round(5*s);
         const float room=band.GetWidth();
         ImFont *lettering=theme::title_font();
-        std::array<float,tab_count> widths{};float total=0,tab_size=std::round(21*s),pad=std::round(22*s);
+        std::array<float,tab_count> widths{};float total=0,tab_size=std::round((squad_humans?29:21)*s),pad=std::round(22*s);
         auto tab_width=[&](int t){return lettering->CalcTextSizeA(tab_size,FLT_MAX,0,names[t]).x;};
         for(int attempt=0;attempt<8;++attempt){
             float text=0;for(int t=0;t<count;++t)text+=tab_width(t);
@@ -2408,7 +2469,7 @@ struct PcMenu::Impl {
             "Choose a section above or press [ and ]. Q and E switch categories.";
 
         if(r.companion_hint)body=r.companion_hint;
-        if(class_seat>=0)body="Use the arrows below the heroes to browse alter egos and secret characters.";
+        if(class_seat>=0)body="Browse heroes, alter egos and secrets with the page buttons.";
         // Gamepad navigation always has a focused row. Finish can give its two lines to the commands.
         std::vector<std::string> lines;
         // Companion orders are offline only: a party's menus never show the LT/RT squad commands.
@@ -2457,6 +2518,9 @@ struct PcMenu::Impl {
         std::vector<gdl::ui_layout::Prompt> items;std::vector<Act> acts;
         items.push_back({theme::Prompt::Confirm,-1,"Enter",nullptr,"Select"});acts.push_back(ASelect);
         items.push_back({theme::Prompt::Back,-1,"Esc",nullptr,class_seat<0&&!squad_humans&&host.close_label=="Resume game"?"Resume":"Back"});acts.push_back(ABack);
+        if(class_seat>=0){
+            items.push_back({theme::Prompt::PagePrev,int(theme::Prompt::PageNext),"[","]","Roster"});acts.push_back(ASection);
+        }
         if(class_seat<0&&!coop_only){
             items.push_back({theme::Prompt::Before,int(theme::Prompt::After),"Q","E","Category"});acts.push_back(APage);
             if(!sections().empty()){items.push_back({theme::Prompt::PagePrev,int(theme::Prompt::PageNext),"[","]","Tab"});acts.push_back(ASection);}
@@ -2671,7 +2735,7 @@ struct PcMenu::Impl {
         read_peek();
         gdl::ui_layout::begin((std::string("options:")+(squad_humans?"Companions":coop_only?"Local Co-op":tab_names[page])).c_str(),display);
         const auto f=gdl::ui_layout::make_frame(display,s,42,46,preview_band()?136.0f:48.0f);
-        const float column_width=squad_humans?860.f:1120.f;
+        const float column_width=squad_humans?706.f:1120.f;
         const ImRect col_header=gdl::ui_layout::column(f.header,column_width,s),col_body=gdl::ui_layout::column(f.body,column_width,s);
         const ImRect col_help=gdl::ui_layout::column(f.help,column_width,s),col_footer=gdl::ui_layout::column(f.footer,column_width,s);
         ImRect col_list(col_body.Min,ImVec2(col_body.Max.x,std::max(col_body.Min.y+1.0f,col_body.Max.y-std::round(14*s))));   // never negative: ImGui reads a negative child size as "the rest"
@@ -2683,7 +2747,11 @@ struct PcMenu::Impl {
         // brightest realms; high contrast keeps it nearly solid.
         const bool game_behind=scene_behind();
         draw_test_scene(ImGui::GetBackgroundDrawList(),display);
-        if(peek==Peek::None)gdl::ui_layout::backdrop(ImGui::GetBackgroundDrawList(),display,game_behind?(high_contrast()?150:40):255);
+        if(squad_humans || coop_only){
+            auto* bg=ImGui::GetBackgroundDrawList();
+            theme::companion_art(bg,{0,0},display);
+            theme::atmosphere(bg,display,ImGui::GetTime());
+        } else if(peek==Peek::None)gdl::ui_layout::backdrop(ImGui::GetBackgroundDrawList(),display,game_behind?(high_contrast()?150:40):255);
         ImGui::SetNextWindowPos(ImVec2(0,0));ImGui::SetNextWindowSize(display);
         if(request_focus&&open_frames==0)ImGui::SetNextWindowFocus();
         ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding,ImVec2(0,0));
@@ -2694,12 +2762,13 @@ struct PcMenu::Impl {
         ImGui::SetKeyOwner(ImGuiKey_GamepadFaceLeft,root->ID);
         const float shell_inset=std::round(10*s);
         ImRect area=f.safe;
-        if(game_behind){
+        if(game_behind||squad_humans){
             const float side=std::round(24*s);
             area=ImRect(ImVec2(std::max(f.safe.Min.x,col_body.Min.x-side),f.safe.Min.y),ImVec2(std::min(f.safe.Max.x,col_body.Max.x+side),f.safe.Max.y));
         }
         const ImRect shell(area.Min-ImVec2(shell_inset,shell_inset),area.Max+ImVec2(shell_inset,shell_inset));
-        theme::stone_panel(root->DrawList,shell.Min,shell.Max,6*s,true,game_behind?(high_contrast()?0.9f:0.45f):1.0f);
+        if((squad_humans||coop_only)&&!high_contrast())theme::companion_panel(root->DrawList,shell.Min,shell.Max,s);
+        else theme::stone_panel(root->DrawList,shell.Min,shell.Max,6*s,true,game_behind?(high_contrast()?0.9f:0.45f):1.0f);
         theme::frame(root->DrawList,shell.Min,shell.Max);
         ImGui::BeginDisabled(transaction.requires_revert()||binding_dialog!=BindingDialog::None);
         header(root->DrawList,col_header,s);

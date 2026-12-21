@@ -438,6 +438,7 @@
         for(unsigned slot=0;slot<4;++slot){
             auto& h=heroes[slot];
             h.arm_mask=0;
+            if(bestiary_bodies[slot])continue;
             uint32_t address=kCharPlayerBase+slot*kCharPlayerSize;
             const uint32_t playing=ram.u32(address+0xc8),root=ram.u32(address+12),cls=ram.u32(address+8);
             // Any player with a body: the dying and the dead too. On the character select screen only chosen heroes matter,

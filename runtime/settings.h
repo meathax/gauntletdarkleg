@@ -171,7 +171,7 @@ struct PcSettings {
     std::string camera_smoothing="subtle";   // off|subtle|smooth: the displayed camera eases after the game's own (scene_render/player_camera.h)
     std::string camera_stick="on";           // on|off: right stick dollies in/out (constant FOV, kept) and slides sideways (returns)
     float camera_fov=100.0f;                 // 70..130 percent: displayed field of view (100 = centre / default game FOV)
-    float first_person_fov=105.f, look_sensitivity=100.f, look_deadzone=12.f;
+    float first_person_fov=105.f, look_sensitivity=100.f, look_vertical_sensitivity=100.f, look_deadzone=12.f;
     std::string particle_quality="original"; // original|enhanced|ultra
     // GPU smoke and fire simulation, and projected persistent decals (RenderOptions::gpu_fx / decals).
     std::string gpu_fx="off";             // off|standard|high
@@ -316,6 +316,7 @@ struct PcSettings {
     std::vector<std::pair<std::string,std::string>> unknown_keys;
 
     void validate() const;
+    bool first_person_layout(unsigned player) const;
     bool operator==(const PcSettings &other) const;
     bool operator!=(const PcSettings &other) const {return !(*this==other);}
     static PcSettings load(const std::string &path);

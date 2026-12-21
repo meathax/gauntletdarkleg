@@ -6,6 +6,8 @@
 #include "splitscreen.h"
 #include "cheats.h"
 #include "code_characters.h"
+#include "bestiary/enemy_forms.h"
+#include "bestiary/abilities.h"
 #include "console_play.h"
 #include "profile_play.h"
 #include "host_fp_environment.h"
@@ -1854,6 +1856,7 @@ public:
 extern "C" {
 uint8_t gdl_cheat_unlock_characters=0;
 uint8_t gdl_code_characters=0;
+uint8_t gdl_bestiary_active=0;
 uint8_t gdl_enemy_contact=0;
 }
 static auto &g_cheat_turbo=gdl::cheats::turbo_latch; // simulation thread only
@@ -2002,12 +2005,73 @@ static constexpr auto player_hook_sites=[] {
         P::kNameNumber,P::kCodeNumber,P::kJoinNumber,P::kSelectCountdown,P::kSelectPrint,
         P::kMapPrintA,P::kMapPrintB,P::kMapUpdate,
         G::kPlayerUpdate,G::kHelpTextTest,G::kHelpPauseStore,G::kBuyHealthReturn,G::kContinueReturn,
+        0x8001E5D8u,0x800640F4u,0x80064194u,0x800642FCu,0x8006447Cu,0x800645C8u,0x800646C4u,
+        0x800668C8u,0x8008C1A4u,0x8008D538u,0x80027220u,0x8008C2C0u,0x8008C738u,0x8008C754u,
         E::kCreatureRadiusMulPc,E::kCreatureInsideCmpPc,E::kCreatureStopBranchPc,
         E::kCreatureAfterStopPc,E::kCritterStopZeroPc,E::kCritterAfterStopPc
     })sites[player_hook_index(pc)]=true;
     return sites;
 }();
 static void player_instruction_hooks(gdl::Machine &m,recomp_context *ctx,uint32_t pc,uint32_t raw) {
+    if(__builtin_expect(gdl_bestiary_active!=0,0)) {
+        namespace C=gdl::console;
+        auto& party=gdl::bestiary::party;
+        const C::Ram ram{m.ram.data(),m.ram.size()};
+        const auto address=pc&~0x20000000u;
+        if(address==C::kPlayerUpdate && raw==C::kPlayerUpdateFirst) {
+            auto call=party.update(ram,ctx->r31);
+            static const bool trace=std::getenv("GDL_BESTIARY_TRACE")!=nullptr;
+            if(trace) {
+                static std::array<unsigned,4> previous{};
+                for(unsigned i=0;i<4;++i) {
+                    if(!party.current(i,true) && !party.current(i) && !(call.target && (call.a0==i || call.a0==C::record(i))))continue;
+                    const unsigned p=C::record(i);
+                    const unsigned action=ram.u32(p+0x228);
+                    if(previous[i]==action && !call.target)continue;
+                    previous[i]=action;
+                    std::fprintf(stderr,"Bestiary P%u call=%08x hero=%u kind=%u action=%02x rage=%.1f hp=%.1f xyz=%.1f,%.1f,%.1f\n",
+                        i+1,call.target,ram.u32(p+8),ram.u32(p+4),action,ram.f32(p+0x75c),
+                        ram.f32(p+0x758),ram.f32(p+0x34),ram.f32(p+0x38),ram.f32(p+0x3c));
+                }
+            }
+            if(call.target) {
+                ctx->r4=uint64_t(int64_t(int32_t(call.a0)));
+                ctx->r5=uint64_t(int64_t(int32_t(call.a1)));
+                ctx->r31=uint64_t(int64_t(int32_t(pc)));
+                gdl_transfer(ctx,call.target);
+            }
+            gdl::bestiary::abilities.tick(ram);
+        } else if(address==0x8008C1A4u && raw==0x27BDFF08u) {
+            gdl::bestiary::abilities.shot(ram,uint32_t(ctx->r4),uint32_t(ctx->r29));
+            gdl::bestiary::weapons.projectile(ram,uint32_t(ctx->r4),uint32_t(ctx->r29),ctx->r7);
+        } else if((address==0x8008C2C0u && raw==0x8ec200fcu) ||
+                  (address==0x8008C738u && raw==0xafbe0014u)) {
+            gdl::bestiary::weapons.missile(ram,uint32_t(ctx->r22),uint32_t(ctx->r29),
+                ctx->r30,ctx->r21,address==0x8008C738u);
+        } else if(address==0x8008C754u && raw==0x8FAB00A4u) {
+            gdl::bestiary::weapons.launched(ram,uint32_t(ctx->r2));
+        } else if(address==0x8008D538u && raw==0x27BDFFD8u && (ctx->r6==1 || ctx->r6==8)) {
+            gdl::bestiary::abilities.hit(ram,uint32_t(ctx->r4),uint32_t(ctx->r5));
+        } else if(address==0x80027220u && raw==0x27BDFF88u) {
+            gdl::bestiary::abilities.damage(ram,uint32_t(ctx->r4),uint32_t(ctx->r6),ctx->r5);
+        } else if(address==0x8001E5D8u && raw==0x27BDFFE0u) {
+            party.unload(unsigned(ctx->r4),ram);
+        } else if(raw==0x00021880u) {
+            // Passport class store, load, play count and twin copy. At each
+            // site v0 holds the player number and the class load just ran.
+            if(address==0x800640F4u)party.passport(unsigned(ctx->r2),ctx->r6);
+            if(address==0x80064194u || address==0x800642FCu || address==0x800645C8u)
+                party.passport(unsigned(ctx->r2),ctx->r4);
+        } else if(address==0x8006447Cu && raw==0x00023080u) {
+            party.passport(unsigned(ctx->r2),ctx->r3); // PassportItemsAdd
+        } else if(address==0x800646C4u && raw==0x0C018CB0u) {
+            for(unsigned i=0;i<4;++i)if(uint32_t(ctx->r19)==C::record(i))
+                party.passport(i,ctx->r5,true); // PassportPlayerSave, BE16 kind
+        } else if(address==0x800668C8u && raw==0x8E6507BCu) {
+            for(unsigned i=0;i<4;++i)if(uint32_t(ctx->r19)==C::record(i))
+                party.passport(i,ctx->r2,true); // PassportNvStore, high-score and hero cards
+        }
+    }
     // Cheats "Code characters on the select screen" (runtime/code_characters.h): the cursor's clamp runs
     // before the cheat's twin wrap, which then sees a choice it leaves alone whenever the host handled the move.
     if(__builtin_expect(gdl_code_characters!=0,0))code_characters_step(m,ctx,pc,raw,true);
@@ -2058,28 +2122,61 @@ void gdl_step_predecoded(recomp_context *ctx,uint32_t pc,uint32_t raw,uint32_t m
     // radius for PlayerAction's push and block probes, never the effect probe.
     // Apply the same distance to the segment test and the push-out calculation.
     const uint32_t contact_pc=pc&~0x20000000u;
-    // PlayerActionUpdate, after move_dir has been copied from heading and
-    // before either vector is consumed. Never steer the companion records.
-    if(contact_pc==0x800340D4u&&raw==0x8E42087Cu) {
+    // player_input_action uses s0 for the player, PlayerActionUpdate uses s2.
+    const bool turbo_angle=contact_pc==0x800312F0u&&raw==0x3C014049u;
+    const bool aim_result=contact_pc==0x800352E0u&&raw==0xC7AC0080u;
+    if(turbo_angle||aim_result||(contact_pc==0x800340D4u&&raw==0x8E42087Cu)) {
         // Never read a local render camera to steer an online guest.
         const bool party=gdl::splitscreen::party();
         const unsigned mask=party ? gdl::fp::party_aim.mask :
             gdl::fp::active.load(std::memory_order_acquire)&gdl::fp::requested.load();
-        const int p=gdl::fp::steering_player(uint32_t(ctx->r18),mask);
+        const int p=gdl::fp::steering_player(uint32_t(turbo_angle?ctx->r16:ctx->r18),mask);
         if(p>=0&&
            m.ram.size()>=0x22c358&&read_ram_word<uint32_t>(m.ram.data()+0x21cc00)==0x400fu&&
            read_ram_word<uint32_t>(m.ram.data()+0x21cf04)==0&&read_ram_word<uint32_t>(m.ram.data()+0x22c34c)==3&&
            read_ram_word<uint32_t>(m.ram.data()+0x21ce70)!=2&&
            !(read_ram_word<uint16_t>(m.ram.data()+0x21e3f0+0x964*p+0x8fe)&0x730u)) {
             const auto action=read_ram_word<uint32_t>(m.ram.data()+0x21e3f0+0x964*p+0x228);
-            float camera, strength;
-            std::memcpy(&camera,m.ram.data()+0x22c310,sizeof camera);
-            std::memcpy(&strength,m.ram.data()+0x21d738+0x1c*p,sizeof strength);
-            // Preserve throws and carries. A stationary attack that steps
-            // forward must use the aim, not a camera offset on the old goal.
-            if(action!=0x70 && action!=0x76){
+            const bool steerable=action!=0x70 && action!=0x76; // preserve throws and carries
+            if(aim_result){
+                // PlayerTargetFront returned distance in f0 and direction at
+                // sp+80. Keep boss, item and creature assistance intact.
+                const auto sp=uint32_t(ctx->r29)&0x1fffffffu;
+                if(steerable && sp+0x130<=m.ram.size()){
+                    auto *frame=m.ram.data()+sp;
+                    const bool assisted=read_ram_word<int32_t>(frame+0x128)>=0||
+                        read_ram_word<uint32_t>(frame+0x12c)||read_ram_word<int32_t>(m.ram.data()+0x21d16c)>=0;
+                    if(!assisted){
+                        gdl::fp::views[p].target(nullptr);
+                        // The empty cone falls back to last tick's body yaw.
+                        // Use this tick's forward vector, retaining the slope.
+                        std::memcpy(frame+0x80,frame+0x70,4);
+                        std::memcpy(frame+0x88,frame+0x78,4);
+                    } else {
+                        std::array<float,3> from,dir;
+                        std::memcpy(from.data(),frame+0x50,12);
+                        std::memcpy(dir.data(),frame+0x80,12);
+                        const float distance=GDL_FPR_S(ctx,0);
+                        for(int i=0;i<3;++i)from[i]+=distance*dir[i];
+                        gdl::fp::views[p].target(distance>0?&from:nullptr);
+                    }
+                } else gdl::fp::views[p].target(nullptr);
+            } else if(steerable && turbo_angle){
+                // Replace only the relative angle in f1 after sub.s. The
+                // guest still chooses the move, including its rage variant.
+                float stick;
+                std::memcpy(&stick,m.ram.data()+0x21d734+0x1c*p,sizeof stick);
+                GDL_FPR_S(ctx,1)=gdl::fp::turbo_angle(stick);
+            } else if(steerable){
+                // Stationary attacks that step forward follow the aim.
+                float camera, strength;
+                std::memcpy(&camera,m.ram.data()+0x22c310,sizeof camera);
+                std::memcpy(&strength,m.ram.data()+0x21d738+0x1c*p,sizeof strength);
                 const float heading=party ? gdl::fp::party_aim.yaw[p] : gdl::fp::views[p].yaw.load();
                 gdl::fp::steer(camera,heading,GDL_FPR_S(ctx,20),GDL_FPR_S(ctx,23),strength>0);
+                // PlayerActionUpdate saved the previous body's facing in f27.
+                // Target angles, attack events and the turn limiter all use it.
+                GDL_FPR_S(ctx,27)=GDL_FPR_S(ctx,23);
                 if(party){
                     static const bool trace=std::getenv("GDL_PARTY_TEST_AIM")!=nullptr;
                     static unsigned seen=0;
@@ -2089,7 +2186,7 @@ void gdl_step_predecoded(recomp_context *ctx,uint32_t pc,uint32_t raw,uint32_t m
                     }
                 }
             }
-        }
+        } else if(p>=0 && aim_result)gdl::fp::views[p].target(nullptr);
     }
     if((contact_pc==0x800323CCu&&raw==0x27A70030u)||(contact_pc==0x800324C4u&&raw==0x46000841u)) {
         const uint32_t saved_ra=(uint32_t(ctx->r29)+0x84u)&0x7FFFFFu;
@@ -2109,10 +2206,14 @@ void gdl_step_predecoded(recomp_context *ctx,uint32_t pc,uint32_t raw,uint32_t m
     if(pc==0x80019a74u && raw==0x8fbf0030u) {
         gdl::splitscreen::latch_ai_players();
         gdl::apply_analog_movement(m.ram.data(),m.ram.size());
+        if(gdl_bestiary_active)gdl::bestiary::party.pace({m.ram.data(),m.ram.size()});
     }
     // PlayerActionAnimate entry: pace walk/run cycles to stick deflection.
-    else if(pc==0x8006f820u && raw==0x27bdffa8u)
+    else if(pc==0x8006f820u && raw==0x27bdffa8u) {
+        if(gdl_bestiary_active)
+            gdl::bestiary::weapons.animate({m.ram.data(),m.ram.size()},uint32_t(ctx->r4));
         gdl::apply_analog_locomotion_anim(m.ram.data(),m.ram.size(),uint32_t(ctx->r4));
+    }
 }
 void gdl_step_idle_loop(recomp_context *ctx,uint32_t pc,uint32_t raw,uint32_t metadata) {
     step_predecoded<true>(ctx,pc,raw,metadata);

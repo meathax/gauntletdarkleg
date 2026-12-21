@@ -5,6 +5,7 @@
 #include "import/movie_pack.h"
 #include "movie_playback.h"
 #include "ui/hero_overlay.h"
+#include "ui/bestiary_screen.h"
 #include "select3d/select3d_overlay.h"   // select3d hook
 #include "ui/import_screen.h"
 #include "ui/multiplayer_screen.h"
@@ -24,6 +25,7 @@
 #include "ui/perf_overlay.h"
 #include "scene_render/camera_rig_signal.h"
 #include "first_person.h"
+#include "ui/first_person_reticle.h"
 #include "ui/achievement_toasts.h"
 #include "ui_sounds.h"
 #include "audio_master_bus.h"
@@ -173,6 +175,7 @@ struct Platform::Impl {
     SDL_Renderer *renderer=nullptr;
     SDL_Texture *texture=nullptr;
     ImGuiContext *imgui=nullptr;
+    ImTextureData *aim_texture=nullptr;
     bool imgui_sdl=false,imgui_renderer=false;
     std::unique_ptr<PcMenu> menu;
     PcMenuCallbacks menu_callbacks;
@@ -899,6 +902,7 @@ struct Platform::Impl {
     std::array<SDL_Scancode,OperatorSwitchCount> operator_codes{};
     uint64_t overlay_texture_id=1;
     bool overlay_shown=false;
+    unsigned last_reticles=0;
     std::chrono::steady_clock::time_point ui_tick_time{},created=std::chrono::steady_clock::now();
     uint64_t ui_tick_source=~0ull;   // source_sequence of the game picture the last UI tick drew over (presenter_tick)
     struct Capture{std::string path;double seconds;};
@@ -1185,6 +1189,7 @@ struct Platform::Impl {
         if(imgui) {
             ImGui::SetCurrentContext(imgui);
             if(imgui_renderer)ImGui_ImplSDLRenderer3_Shutdown();
+            if(aim_texture){ImGui::UnregisterUserTexture(aim_texture);IM_DELETE(aim_texture);}
             if(movies)movies->shutdown_imgui();
             if(imgui_sdl)ImGui_ImplSDL3_Shutdown();
             ImGui::DestroyContext(imgui);
@@ -1601,6 +1606,13 @@ struct Platform::Impl {
         last_overlay_commands.assign(frame->commands.begin(),frame->commands.end());
         return frame;
     }
+    unsigned visible_reticles() {
+        const bool gameplay=presenter&&!stock_view&&settings.hud_opacity&&
+            hero_roster::game_state()==0x400Fu&&!fp::paused.load()&&!movies->active()&&
+            !(menu&&menu->is_open())&&!screen&&!front.active()&&!front.transition_active()&&
+            !journey_transition.active()&&!loading_text::visible()&&(focused||input_without_focus);
+        return fp::reticle_mask(view_mask,fp::active.load(),fp::available.load(),gameplay);
+    }
     // Presenter mode: the menu and overlays tick here, from pump(), whether or
     // not the game produces frames (paused, loading, settings-only window).
     void presenter_tick() {
@@ -1621,9 +1633,11 @@ struct Platform::Impl {
         gdl::gpu::picture::hold_supported.store(true,std::memory_order_relaxed);   // this is the presenter's overlay path
         journey_transition.update(now_s,guest_state,jt_enabled);
         const uint64_t hud_now=SDL_GetTicks();
-        const bool wanted=view_mask||(menu&&menu->is_open())||front.active()||front.transition_active()||journey_transition.active()||loading_text::visible()||settings.show_performance||diagnostics.on()||(!focused&&!input_without_focus)||screen||!multiplayer_toasts.empty()||!achievement_queue.empty()||
+        const unsigned reticles=visible_reticles();
+        const bool wanted=reticles||(menu&&menu->is_open())||front.active()||front.transition_active()||journey_transition.active()||loading_text::visible()||settings.show_performance||diagnostics.on()||(!focused&&!input_without_focus)||screen||!multiplayer_toasts.empty()||!achievement_queue.empty()||
                           health_hint::wanted(hud_now)||companion_cue.active(hud_now)||split_hud::wanted()||hero_overlay::select_wanted()||quality_plaque_active()||movies->active();
         if(!wanted) {
+            last_reticles=0;
             if(overlay_shown){presenter->set_overlay(nullptr);overlay_shown=false;last_overlay_valid=false;}
             return;
         }
@@ -1640,7 +1654,9 @@ struct Platform::Impl {
         };
         const auto min_interval=std::chrono::microseconds(animated()?8333:16600);
         const bool new_picture=source_sequence!=ui_tick_source;
-        if(overlay_shown&&!new_picture&&now-ui_tick_time<min_interval)return;
+        // A pane can change view without a new simulation frame. Replace
+        // the cached HUD immediately, even if other overlays remain visible.
+        if(overlay_shown&&reticles==last_reticles&&!new_picture&&now-ui_tick_time<min_interval)return;
         ui_tick_time=now;ui_tick_source=source_sequence;
         const perf::CpuZone zone("ui");
         presentation_stats.presentations=presenter->statistics().presents;
@@ -1652,6 +1668,9 @@ struct Platform::Impl {
             auto frame=snapshot_overlay(hud_only,overlay_shown);
             if(frame)presenter->set_overlay(std::move(frame));
             overlay_shown=true;
+        } else if(overlay_shown){
+            presenter->set_overlay(nullptr);
+            overlay_shown=last_overlay_valid=false;
         }
     }
     void apply_window(const PcSettings &next) {
@@ -1836,13 +1855,7 @@ struct Platform::Impl {
         }),nav_releases.end());
         return nav_releases.empty();
     }
-    void open_menu(bool coop=false,unsigned squad_humans=0) {
-        ImGui::SetCurrentContext(imgui);
-        if(stock_view)toggle_stock_view();   // the menu shows and saves the player's own settings
-        auto &io=ImGui::GetIO();io.ClearEventsQueue();io.ClearInputKeys();io.ClearInputMouse();
-        ImGui::ClearActiveID();io.AddFocusEvent(focused);
-        float mouse_x=0,mouse_y=0;SDL_GetMouseState(&mouse_x,&mouse_y);io.AddMousePosEvent(mouse_x,mouse_y);
-        ImGui_ImplSDL3_SetGamepadMode(ImGui_ImplSDL3_GamepadMode_AutoAll);backend_gamepads_blocked=false;
+    void latch_menu_controls() {
         nav_releases.clear();keyboard_releases.clear();
         // Ignore the controls already held when opening, until each is released.
         // Unused right sticks and unrelated devices never block game resumption.
@@ -1860,6 +1873,15 @@ struct Platform::Impl {
         int count=0;const bool *keyboard=SDL_GetKeyboardState(&count);
         for(int k=0;k<count;++k)if(keyboard[k])keyboard_releases.push_back(static_cast<SDL_Scancode>(k));
         nav_release_latch=!nav_releases.empty();
+    }
+    void open_menu(bool coop=false,unsigned squad_humans=0) {
+        ImGui::SetCurrentContext(imgui);
+        if(stock_view)toggle_stock_view();   // the menu shows and saves the player's own settings
+        auto &io=ImGui::GetIO();io.ClearEventsQueue();io.ClearInputKeys();io.ClearInputMouse();
+        ImGui::ClearActiveID();io.AddFocusEvent(focused);
+        float mouse_x=0,mouse_y=0;SDL_GetMouseState(&mouse_x,&mouse_y);io.AddMousePosEvent(mouse_x,mouse_y);
+        ImGui_ImplSDL3_SetGamepadMode(ImGui_ImplSDL3_GamepadMode_AutoAll);backend_gamepads_blocked=false;
+        latch_menu_controls();
         menu->set_close_label(front.active()?"Back":settings_only?"Close":"Resume game");
         if(squad_humans)menu->open_companions(squad_humans,cfg_route);
         else if(coop)menu->open_coop();else menu->open();
@@ -1950,11 +1972,16 @@ struct Platform::Impl {
         const unsigned joined=(select_players.load(std::memory_order_relaxed)>>16)&15u;
         const unsigned local=party_view ? gdl::scene_render::split::g_view_mask.load() : 15u;
         const unsigned seats=fp::eligible(humans,joined&~unsigned(ai_seats.load(std::memory_order_relaxed)),own_cameras,local);
-        const bool eligible=(settings.scene_source||split_mode.load())&&!stock_view&&presenter&&
-            (status&Platform::StatusGameRunning)&&hero_roster::game_state()==0x400Fu;
-        view_mask &= eligible ? seats : 0u;
+        const bool session=(settings.scene_source||split_mode.load())&&!stock_view&&presenter&&
+            (status&Platform::StatusGameRunning);
+        const bool eligible=session&&hero_roster::game_state()==0x400Fu;
+        // Keep the choice across scripted cameras and temporary inactive
+        // states. The scene driver only activates an actual gameplay view.
+        const unsigned joined_humans=joined&~unsigned(ai_seats.load(std::memory_order_relaxed));
+        view_mask &= session ? fp::eligible(humans|joined_humans,joined_humans,own_cameras,local) : 0u;
         fp::paused.store(!host_controls||movies->active(),std::memory_order_relaxed);
         fp::sensitivity.store(settings.look_sensitivity*.01f,std::memory_order_relaxed);
+        fp::vertical_sensitivity.store(settings.look_vertical_sensitivity*.01f,std::memory_order_relaxed);
         fp::deadzone.store(settings.look_deadzone*.01f,std::memory_order_relaxed);
         fp::fov.store(settings.first_person_fov,std::memory_order_relaxed);
         for(unsigned p=0;p<4;++p) {
@@ -1977,8 +2004,9 @@ struct Platform::Impl {
             if(can_view&&view_live&&view_button&&!view_held[p])view_mask^=bit;
             if(!pad||!rally_bindings.view_shortcut[c])view_mask&=~bit;
             view_held[p]=view_button;
-            const bool first=can_view&&(view_mask&bit);
-            if(party_view && first && (fp::active.load()&bit))
+            const bool viewing=can_view&&(view_mask&bit);
+            const bool first=viewing&&rally_bindings.first_layout[c];
+            if(party_view && viewing && (fp::active.load()&bit))
                 s.eye_heading=fp::encode_heading(fp::views[guest_player].yaw.load());
             if(first!=fp_mapped[p]){
                 fp_mapped[p]=first;
@@ -2163,6 +2191,8 @@ struct Platform::Impl {
     }
     bool draw_ui(bool sdl_renderer) {
         sync_party_view();
+        const unsigned aiming=sdl_renderer?0u:visible_reticles();
+        last_reticles=aiming;
         if(split_off_request.exchange(false)&&split_mode.exchange(false)&&presenter)apply_presentation_stages(settings);
         ImGui::SetCurrentContext(imgui);
         bool drawn=false;
@@ -2189,6 +2219,9 @@ struct Platform::Impl {
             screen->draw(settings.ui_scale);if(diagnostics.on())diagnostics.draw(diagnostic_session());
             ImGui::Render();drawn=true;
             if(screen->done()){
+                // The backend polls held buttons even after the screen
+                // consumed Back or Recruit. Don't activate the row below.
+                if(menu && menu->is_open())latch_menu_controls();
                 screen.reset();release_latch=true;auto &io=ImGui::GetIO();io.ClearEventsQueue();io.ClearInputKeys();
             }
         }else if(menu&&menu->is_open()) {
@@ -2210,7 +2243,7 @@ struct Platform::Impl {
             front.draw(settings.ui_scale);
             if(diagnostics.on())diagnostics.draw(diagnostic_session());
             ImGui::Render();drawn=true;
-        }else if(view_mask||jt_alpha>0.002f||loading_text::visible()||settings.show_performance||diagnostics.on()||(!focused&&!input_without_focus)||!multiplayer_toasts.empty()||!achievement_queue.empty()||
+        }else if(aiming||jt_alpha>0.002f||loading_text::visible()||settings.show_performance||diagnostics.on()||(!focused&&!input_without_focus)||!multiplayer_toasts.empty()||!achievement_queue.empty()||
                  health_hint::wanted(hud_now)||companion_cue.active(hud_now)||split_hud::wanted()||hero_overlay::select_wanted()||quality_plaque_active()){
             const auto now=std::chrono::steady_clock::now();
             const double dt=std::chrono::duration<double>(now-metrics_time).count();
@@ -2222,16 +2255,27 @@ struct Platform::Impl {
                 metrics_presentations=presentation_stats.presentations;metrics_source=source_sequence;metrics_cycles=cycles;metrics_time=now;
             }
             new_frame(sdl_renderer);
-            if(const unsigned aiming=view_mask&fp::active.load(); aiming&&!movie&&settings.hud_opacity){
+            if(aiming){
                 const ImVec2 size=ImGui::GetIO().DisplaySize;
                 auto* draw=ImGui::GetForegroundDrawList();
-                const int alpha=int(2.4f*settings.hud_opacity);
+                const int alpha=int(2.55f*settings.hud_opacity+.5f);
+                if(!aim_texture){
+                    aim_texture=IM_NEW(ImTextureData)();
+                    aim_texture->Create(ImTextureFormat_RGBA32,64,64);
+                    std::memcpy(aim_texture->Pixels,fp::reticle,sizeof fp::reticle);
+                    ImGui::RegisterUserTexture(aim_texture);
+                }
                 for(int k=0;k<4;++k)if(aiming&(1u<<k)){
                     const auto& v=fp::views[k];
-                    const ImVec2 centre(std::round(size.x*v.cx.load()),std::round(size.y*v.cy.load()));
-                    const float r=std::max(1.5f,size.y*v.height.load()/420.f);
-                    draw->AddCircleFilled(centre,r+1.f,IM_COL32(20,14,8,alpha));
-                    draw->AddCircleFilled(centre,r,IM_COL32(255,237,182,alpha));
+                    const float offset=v.aim_offset.load(),height=size.y*v.height.load();
+                    const float r=std::round(std::clamp(height*.019f,11.f,36.f));
+                    const float dx=v.aim_x.load();
+                    if(std::abs(offset)*size.y+r>height*.5f||std::abs(dx)*size.x+r>size.x*v.width.load()*.5f)continue;
+                    const float x=std::round(size.x*(v.cx.load()+dx)),y=std::round(size.y*(v.cy.load()+offset));
+                    // snapshot_overlay uploads new textures before resolving draw commands.
+                    draw->AddImage(aim_texture->GetTexRef(),{x-r,y-r},{x+r,y+r},{0,0},{1,1},IM_COL32(255,255,255,alpha));
+                    draw->AddCircleFilled({x,y},2.f,IM_COL32(34,11,4,alpha));
+                    draw->AddCircleFilled({x,y},1.f,IM_COL32(255,241,182,alpha));
                 }
             }
             if(companion_cue.active(hud_now)) {
@@ -2511,6 +2555,12 @@ Platform::Platform(const PcSettings &settings,SaveSettings save,bool settings_on
     };
     callbacks.technique_status=[](const std::string &name){return hardware_technique_status(name);};
     callbacks.host_action=[this](const std::string &action){impl->host_action(action);};
+    callbacks.companion_bestiary=[this](unsigned seat,int id,std::function<void(int)> choose){
+        if(seat>=4 || impl->screen || multiplayer_active() || multiplayer_launched() || multiplayer_synchronizing())return;
+        impl->screen=std::make_shared<BestiaryScreen>(seat,id,std::move(choose),
+            [this](UiSound s){impl->ui_sounds.play(s,impl->settings.volume);});
+        impl->release_latch=true;
+    };
     // Options menu performance readout: game sessions only (the live preview was removed 2026-11-29).
     if(!settings_only) {
         callbacks.performance=[this]{return impl->menu_performance();};
@@ -3476,6 +3526,7 @@ void Platform::show_screen(std::shared_ptr<HostScreen> screen){
     impl->screen=std::move(screen);impl->release_latch=true;
 }
 bool Platform::screen_active()const{return bool(impl->screen);}
+bool Platform::bestiary_open()const{return dynamic_cast<BestiaryScreen*>(impl->screen.get())!=nullptr;}
 void Platform::set_data_folder(const std::string &folder){
     impl->data_folder=folder;
 }

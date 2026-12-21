@@ -1,0 +1,49 @@
+#pragma once
+#include "enemy_forms.h"
+#include "../scene/scene_fsys_adapter.h"
+#include <future>
+#include <chrono>
+#include <cstdio>
+
+namespace gdl::bestiary {
+// UI thread. Only one disk decoder in flight. New choices invalidate stale
+// results. An unavailable disk or tree leaves the native AI hero playable.
+class CompanionForms {
+    std::array<int,4> prepared_{{-1,-1,-1,-1}};
+    std::future<Body> job_;
+    int loading_=-1;
+public:
+    void refresh(const std::array<std::string,4>& slots,unsigned seats,const std::filesystem::path& path) {
+        std::array<int,4> wanted{};
+        for(unsigned i=0;i<4;++i) {
+            wanted[i]=(seats&(1u<<i))?lookup(slots[i]):-1;
+            if(wanted[i]<0 && prepared_[i]>=0) {
+                party.prepare(i,{});
+                prepared_[i]=-1;
+            }
+        }
+        if(job_.valid()) {
+            if(job_.wait_for(std::chrono::seconds(0))!=std::future_status::ready)return;
+            auto body=job_.get();
+            for(unsigned i=0;i<4;++i)if(wanted[i]==loading_) {
+                prepared_[i]=loading_;
+                party.prepare(i,body);
+            }
+        }
+        for(unsigned i=0;i<4;++i)if(wanted[i]>=0 && prepared_[i]!=wanted[i]) {
+            loading_=wanted[i];
+            job_=std::async(std::launch::async,[path,id=loading_]()->Body{
+                std::string reason;
+                try {
+                    FsysDisk disk(path);
+                    scene::FsysFileSource files(disk);
+                    if(auto model=load_playable(files,id,reason))return model;
+                } catch(const std::exception& e){reason=e.what();}
+                std::fprintf(stderr,"Companion %s unavailable, keeping hero (%s)\n",roster[id].name,reason.c_str());
+                return {};
+            });
+            break;
+        }
+    }
+};
+}

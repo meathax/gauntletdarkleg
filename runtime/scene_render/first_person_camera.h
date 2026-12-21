@@ -36,7 +36,8 @@ class FirstPersonCamera {
     };
     int owner_=-1;
     double last_=0;
-    float height_=0, stride_=0, run_=0;
+    float height_=0, stride_=0, run_=0, last_x_=0, last_z_=0;
+    int suspended_=-1;
     fp::Look look_;
     Matrix eye_{};
     float focal_=0;
@@ -112,6 +113,12 @@ public:
     float yaw() const { return look_.heading; }
     float pitch() const { return look_.pitch; }
     void reset(){*this=FirstPersonCamera{};}
+    void suspend(){
+        if(owner_<0)return;
+        suspended_=owner_;
+        owner_=-1;
+        look_.vx=look_.vy=run_=0;
+    }
     static Matrix camera(float yaw,float pitch,float x,float y,float z){
         const float c=std::cos(yaw),s=std::sin(yaw),a=std::cos(pitch),b=std::sin(pitch);
         return {{-c,0,s, -s*b,a,-c*b, -s*a,-b,-c*a, x,y,z}};
@@ -135,19 +142,36 @@ public:
         const Profile& prof=poses[cls];
         const bool enter=owner_!=slot;
         if(enter){
-            reset();owner_=slot;
-            look_.heading=std::atan2(-initial[6],-initial[8]);
+            if(suspended_!=slot){
+                reset();
+                look_.heading=std::atan2(-initial[6],-initial[8]);
+            }
+            suspended_=-1;
+            owner_=slot;
         }
-        const float dt=enter||fp::paused.load()?0.f:float(std::clamp(now-last_,0.,.05));
+        // Look integrates the full elapsed interval analytically. A long
+        // discontinuity (sleep / debugger) has no usable input history.
+        const bool cut=enter||fp::paused.load()||now-last_>1.0||now<last_;
+        const float dt=cut?0.f:float(now-last_);
         last_=now;
-        look_.update(x,y,fp::deadzone.load(),fp::sensitivity.load(),dt);
-        const bool running=h.action>=9&&h.action<=14;
-        run_+=(float(running)-run_)*-std::expm1(-dt*12);
-        stride_+=dt*10.8f*run_;
+        if(cut)look_.vx=look_.vy=0;
+        look_.update(x,y,fp::deadzone.load(),fp::sensitivity.load(),dt,fp::vertical_sensitivity.load());
+        // Drive footfalls by ground travel. A blocked run settles to rest,
+        // and teleporting or resuming cannot inject a burst of steps.
+        const float travel=std::hypot(h.feet[0]-last_x_,h.feet[2]-last_z_);
+        last_x_=h.feet[0];last_z_=h.feet[2];
+        const bool moving=dt>0 && h.action>=9 && h.action<=14 && travel<60.f*dt+1.f;
+        const float amount=moving?std::min(1.f,travel/(dt*13.f)):0.f;
+        if(cut)run_=0;
+        run_+=(amount-run_)*-std::expm1(-dt*(amount>run_?9.f:14.f));
+        if(moving)stride_=std::fmod(stride_+travel*3.14159265f/prof.eye,6.2831853f);
+        const float sway=.035f*run_*std::sin(stride_);
+        const float lift=.055f*run_*std::sin(2*stride_);
         const float target=h.feet[1]+prof.eye;
-        if(enter||std::fabs(target-height_)>1.5f)height_=target;
+        if(cut||std::fabs(target-height_)>1.5f)height_=target;
         else height_+=(target-height_)*-std::expm1(-dt*22);
-        eye_=camera(look_.heading,look_.pitch,h.feet[0],height_+run_*.027f*std::sin(2*stride_),h.feet[2]);
+        eye_=camera(look_.heading,look_.pitch,h.feet[0]-sway*std::cos(look_.heading),
+                    height_+lift,h.feet[2]+sway*std::sin(look_.heading));
         focal_=(384.f*8.f/9.f)/std::tan(fp::fov.load()*.00872664626f);
         profile_=cls;
         return true;
@@ -171,15 +195,39 @@ public:
         rebuild_draw_order(f);
         arms(ram,f,slot,poses[profile_],std::min(width,682.6667f*zoom));
     }
+    // The guest aims along the horizontal plane. Project its direction
+    // through the actual lens, including the pane's zoom.
+    float aim_offset(const Frame& f) const {
+        return -std::tan(look_.pitch)*f.view.yscale/384.f;
+    }
+    void publish_aim(const Frame& f,float game_width) const {
+        auto& v=fp::views[owner_];
+        float dx=0,dy=aim_offset(f);
+        std::lock_guard guard(v.lock);
+        if(v.targeted && game_width>0){
+            const float x=v.point[0]-eye_[9],y=v.point[1]-eye_[10],z=v.point[2]-eye_[11];
+            const auto axis=[&](int i){return x*eye_[i]+y*eye_[i+1]+z*eye_[i+2];};
+            const float depth=axis(6);
+            // PlayerAimDir discards targets outside its 30 degree cone.
+            const float ahead=-x*std::sin(yaw())-z*std::cos(yaw());
+            if(depth>f.view.near_z && ahead>=.8660254f*std::hypot(x,z)){
+                dx=axis(0)*f.view.xscale/(depth*game_width);
+                dy=-axis(3)*f.view.yscale/(depth*384.f);
+            }
+        }
+        v.aim_x.store(dx);
+        v.aim_offset.store(dy);
+    }
     void project_pane(const gdl::scene::GuestRam& ram, Frame& f,const split::Pane& pane,
                       unsigned w,unsigned h,float game_width,bool previous) const {
         const float cx=(pane.x+.5f*pane.w)/w, cy=(pane.y+.5f*pane.h)/h;
         if(!previous){
             auto& v=fp::views[pane.player];
-            v.cx.store(cx);v.cy.store(cy);v.height.store(float(pane.h)/h);
+            v.cx.store(cx);v.cy.store(cy);v.height.store(float(pane.h)/h);v.width.store(float(pane.w)/w);
         }
         f.view.clip_xmin=0;f.view.clip_xmax=512;f.view.clip_ymax=384;
         project(ram,f,game_width*pane.w/w,pane.zoom,256.f+(cx-.5f)*game_width,384.f*(1.f-cy));
+        if(!previous)publish_aim(f,game_width);
     }
     bool apply(const gdl::scene::GuestRam& ram, Frame& f,int slot,double now,float x,float y,float width) {
         if(!update(f,slot,now,x,y,f.view.cam_matrix))return false;

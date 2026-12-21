@@ -227,6 +227,7 @@ public:
     // Diagnostic hot-plug: unplug a virtual pad attached above (the system sees a controller removal).
     void detach_virtual_gamepad(uint32_t id);
     bool screen_active() const;
+    bool bestiary_open() const;
     // The SDL window (SDL_Window*), for file dialogs.
     void *native_window() const;
     // Presses the cabinet's operator test switch for `ms` milliseconds once the menus are closed

@@ -104,6 +104,8 @@ public:
     // Loads (or returns the cached) hero of a class in a player colour at a level. Player slot p (0..3) gets the
     // player record that marks it as a hero. Null on failure (error()).
     HeroRig* hero(FileSource& files, int cls, int colour, int level);
+    // Build an exact monster tree in this store's private RAM. No guest enemy slots.
+    bool monster(FileSource& files, HeroRig& rig, const std::string& dir, const std::string& tree);
     // The player record p points at this rig (only one rig per slot is a "hero" for the character shading).
     void bind_player(int p, const HeroRig* rig);
     // Poses the rig: sequence seq at a fractional frame (wrapped / clamped by the caller), placed by `placement`
@@ -136,7 +138,7 @@ private:
     uint32_t load_anim(FileSource& files, const std::string& path);
     int find_object(int model, const std::string& name) const;   // object index or -1 (15 characters, as MBObjectNameCompare)
     uint32_t new_node(uint32_t parent, int object_id, int model);
-    bool build(FileSource& files, HeroRig& rig);
+    bool build(FileSource& files, HeroRig& rig, const HeroFiles& hf, bool exact);
 };
 
 // Scene state of the select stage (light, shade globals and gamma of a lit gameplay frame; fog off).

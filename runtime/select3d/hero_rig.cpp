@@ -180,7 +180,7 @@ uint32_t HeroStore::alloc(uint32_t bytes, uint32_t align) {
 int HeroStore::load_model(FileSource& files, const std::string& dir) {
     const std::string path = "/" + dir + "/objects.rom";
     const int64_t size = files.file_size(path);
-    if (size < 0x68 || files.file_size("/" + dir + "/textures.rom") < 0) { error_ = "missing " + path; return -1; }
+    if (size < 0x68 || size > kHeapEnd - kHeapBase || files.file_size("/" + dir + "/textures.rom") < 0) { error_ = "missing or invalid " + path; return -1; }
     if (models_ >= 256) { error_ = "model table full"; return -1; }
     const uint32_t base = alloc(uint32_t(size));
     if (!base) { error_ = "out of hero memory"; return -1; }
@@ -210,7 +210,7 @@ uint32_t HeroStore::load_anim(FileSource& files, const std::string& path) {
     for (const auto& a : anims_) if (a.path == path) return a.addr;
     const std::string full = "/" + path;
     const int64_t size = files.file_size(full);
-    if (size < 0x34) { error_ = "missing " + full; return 0; }
+    if (size < 0x34 || size > kHeapEnd - kHeapBase) { error_ = "missing or invalid " + full; return 0; }
     const uint32_t file = alloc(uint32_t(size));
     if (!file) { error_ = "out of hero memory"; return 0; }
     if (files.pread(full, 0, p(file), size_t(size)) != size_t(size)) { error_ = "short read " + full; return 0; }
@@ -285,8 +285,15 @@ uint32_t HeroStore::new_node(uint32_t parent, int object_id, int model) {
     return n;
 }
 
-bool HeroStore::build(FileSource& files, HeroRig& rig) {
-    const HeroFiles hf = hero_files(rig.cls, rig.colour, rig.level);
+bool HeroStore::monster(FileSource& files, HeroRig& rig, const std::string& dir, const std::string& tree) {
+    rig = HeroRig{};
+    const std::string path = "monsters/" + dir;
+    rig.ok = build(files, rig, {path, path + "/anim.rom", tree, tree, {}, {}}, true);
+    error_ = rig.error;
+    return rig.ok;
+}
+
+bool HeroStore::build(FileSource& files, HeroRig& rig, const HeroFiles& hf, bool exact) {
     rig.model = load_model(files, hf.model_dir);
     if (rig.model < 0) { rig.error = error_; return false; }
     const uint32_t file = load_anim(files, hf.anim_path);
@@ -302,9 +309,10 @@ bool HeroStore::build(FileSource& files, HeroRig& rig) {
             char nm[0x21] = {}; std::memcpy(nm, s.ptr(e), 0x20);
             if (want == nm) set = file + s.u32(e + 0x20);
         }
-        if (set) break;
+        if (set || exact) break;
     }
     if (!set) {
+        if (exact) { rig.error = "missing animation tree " + hf.tree; return false; }
         const uint32_t e0 = s.u32(file + 4);
         if (!s.ok(e0, 0x24)) { rig.error = "bad animation tree"; return false; }
         set = file + s.u32(e0 + 0x20);
@@ -368,8 +376,8 @@ bool HeroStore::build(FileSource& files, HeroRig& rig) {
             rig.cfglow_node = nd.mbnode;
         }
     // the weapon under the right wrist (flags 0x810)
-    const int wrist = find_object(rig.model, hf.prefix + hf.wrist);
-    const int weapon = find_object(rig.model, hf.weapon);
+    const int wrist = exact ? -1 : find_object(rig.model, hf.prefix + hf.wrist);
+    const int weapon = exact ? -1 : find_object(rig.model, hf.weapon);
     if (wrist >= 0 && weapon >= 0)
         for (auto& nd : rig.nodes)
             if (nd.has_object && int(s.u32(nd.mbnode + 0x10) & 0xFFFFu) == wrist) {
@@ -397,7 +405,7 @@ HeroRig* HeroStore::hero(FileSource& files, int cls, int colour, int level) {
     for (auto& r : rigs_) if (r->cls == cls && r->colour == colour && r->level / 10 == tens) return r->ok ? r.get() : nullptr;
     auto rig = std::make_unique<HeroRig>();
     rig->cls = cls; rig->colour = colour; rig->level = tens * 10;
-    rig->ok = build(files, *rig);
+    rig->ok = build(files, *rig, hero_files(cls, colour, rig->level), false);
     if (!rig->ok) error_ = rig->error;
     rigs_.push_back(std::move(rig));
     return rigs_.back()->ok ? rigs_.back().get() : nullptr;

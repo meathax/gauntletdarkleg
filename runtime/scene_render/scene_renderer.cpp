@@ -38,6 +38,8 @@
 #include "hero_lanes.h"
 #include "hero_store.h"
 #include "hero_physics_signal.h"
+#include "../bestiary/enemy_forms.h"
+#include "../bestiary/weapon.h"
 #include "scene_shaders.h"
 #include "scene_state.h"
 #include "gore_stains.h"
@@ -2325,6 +2327,7 @@ struct SceneRenderer::Impl {
         trap_fx.update(ram, f, f.state.game_time + fxr.test_dt * static_cast<float>(fxr.frame + 1u), !opt.exact565 && opt.three_d);
         magic_fx.update(ram, f, f.state.game_time + fxr.test_dt * static_cast<float>(fxr.frame + 1u), !opt.exact565 && opt.three_d);
         turbo_fx.update(ram, f, f.state.game_time + fxr.test_dt * static_cast<float>(fxr.frame + 1u), !opt.exact565 && opt.three_d);
+        bestiary_begin(ram,f);
         hero_begin(ram,f,prev);
         fx_begin_frame(ram, f, v);
         gather_summon_targets(f, v, effects);
@@ -3045,7 +3048,7 @@ struct SceneRenderer::Impl {
                 rows_from(*pm, object_cb.pmv);
                 object_cb.tint[0] = object_cb.tint[1] = object_cb.tint[2] = 1.0f; object_cb.tint[3] = static_cast<float>(o.bright);
                 bool hero_proxy = false;
-                if (!rt_only) {
+                if (!rt_only && !(hero_proxy=bestiary_draw(ram,f,prev,o,v,pv,object_cb,ds,fog_on))) {
                     if (auto* actor = hero_instance(o)) hero_proxy = hero_draw(*actor, v, pv, object_cb, ds, fog_on);
                     else hero_proxy = hero_pending(o);
                 }
@@ -4321,6 +4324,24 @@ struct SceneRenderer::Impl {
                         stage_timer_drawn = draw_stage_hud(*stage_plate, 206, 306, 106, 43);
                 }
                 const bool item_icon = oi >= first_icon && oi < first_popup;
+                if(st.game_state==0x400fu && b.cls==kBlitHud && b.address && b.y==-0x152) {
+                    bool replaced=false;
+                    for(unsigned seat=0;seat<4;++seat) {
+                        const auto& body=bestiary_bodies[seat];
+                        if(!body || b.address!=ram.u32(0x8021E008u+seat*0x1c))continue;
+                        const auto& plate=body->nameplate;
+                        if(plate.rgba.empty())break;
+                        auto& texture=bestiary_textures[0x80000000u|unsigned(body->id)];
+                        if(!texture.valid)texture=upload(plate.rgba.data(),plate.width,plate.height,0);
+                        if(!texture.valid)break;
+                        const float x=ram.u16(0x80152ED0u+seat*2)-8.f+55.f;
+                        const float top=gameplay_type?57.f:45.f;
+                        replaced=draw_stage_hud(texture,x-34,x+34,top,14);
+                        if(replaced)hud_panel_seen[seat]=true;
+                        break;
+                    }
+                    if(replaced)continue;
+                }
                 TextureDesc d;
                 if (!tsrc || !tsrc->describe(ram, b.tex, d)) { if (stats.blits_no_desc++ < 8) stats.blit_skip_tex[stats.blits_no_desc - 1] = b.tex; continue; }
                 Tex blit_hold;
@@ -4938,6 +4959,7 @@ struct SceneRenderer::Impl {
 #include "scene_character.inl"
 #include "scene_hero.inl"
 #include "scene_hero_lighting.inl"
+#include "scene_bestiary.inl"
 #include "scene_delit.inl"
 #include "scene_slime_spawner.inl"
 #include "scene_slime.inl"
@@ -4985,6 +5007,7 @@ struct SceneRenderer::Impl {
         // (water, goo, lava) must go with the textures, or the next level's sea keeps the previous level's "not water" verdict
         audit_names.clear(); audit_name_retry.clear(); fluid_forget_textures(); ws_forget(); ooze_models.clear();
         hero_forget();
+        bestiary_textures.clear();
         hero_views = {};
         const uint64_t cur_hud_rev = gdl::textures::hud_revision.load(std::memory_order_relaxed);
         if (cur_hud_rev != hud_kept_rev) {

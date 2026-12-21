@@ -42,6 +42,11 @@ int main(int argc, char** argv) {
     const Mat34 still = cam_at(0, 0, 0);
     {
         using namespace gdl::fp;
+        CHECK(!reticle_mask(1,0,1,true),"reticle appeared before the camera");
+        CHECK(reticle_mask(1,1,1,true)==1,"missing first-person reticle");
+        CHECK(!reticle_mask(0,1,1,true),"reticle lingered on exit");
+        CHECK(!reticle_mask(1,1,1,false),"reticle leaked into an interruption");
+        CHECK(reticle_mask(10,10,8,true)==8 && reticle_mask(10,2,10,true)==2,"reticle crossed panes");
         CHECK(eligible(1,1,false)==1 && eligible(4,4,true)==4,"single human can change view");
         CHECK(!eligible(1,3,false) && !eligible(1,1,true,0),"shared join or unseated guest must cancel");
         CHECK(eligible(10,15,true)==10 && eligible(15,15,true,6)==6,"local human panes only");
@@ -66,6 +71,15 @@ int main(int argc, char** argv) {
         float direction=3.14159265f,face=0.f;
         steer(0,1.f,direction,face);
         CHECK(std::fabs(direction-face)<.0001f,"forward should follow look");
+        constexpr float pi=3.14159265f;
+        for(float stick : {pi,-pi,pi*.8f,-pi*.8f,pi*.5f,-pi*.5f,0.f}) {
+            for(float overhead : {-2.7f,0.f,1.6f}) {
+                direction=std::remainder(stick+overhead,2*pi);
+                steer(overhead,-1.2f,direction,face);
+                CHECK(std::fabs(std::remainder(direction-face-turbo_angle(stick),2*pi))<1e-5f,
+                      "turbo disagrees with movement at stick %f camera %f",stick,overhead);
+            }
+        }
         direction=-1.57079633f;
         steer(0,1.f,direction,face);
         CHECK(std::fabs(std::cos(direction-face))<1e-4f,"strafe must not turn the weapon");
@@ -84,7 +98,46 @@ int main(int argc, char** argv) {
         hero.present=hero.state=1;
         hero.health=100;
         hero.node=0x80280000;
+        hero.character=hero.kind=0;
         hero.feet[1]=17;
+        {
+            Look a,b;
+            a.update(.5f,.5f,.12f,1,.15f);
+            b.update(.5f,.5f,.12f,2,.15f,.5f);
+            CHECK(std::abs(b.heading-2*a.heading)<1e-5f &&
+                  std::abs((b.pitch-.09f)*2-(a.pitch-.09f))<1e-5f,"independent sensitivity");
+            FirstPersonCamera slow,fast;
+            for(int i=0;i<=10;++i)slow.update(source,0,i/10.,.5f,.1f,still);
+            for(int i=0;i<=120;++i)fast.update(source,0,i/120.,.5f,.1f,still);
+            CHECK(std::abs(slow.yaw()-fast.yaw())<1e-4f,"turn slowed at 10 fps");
+            const float yaw=slow.yaw(),pitch=slow.pitch();
+            slow.suspend();
+            CHECK(slow.owner()==-1,"suspended eye still displayed");
+            slow.update(source,0,10,1,1,orbit(1.2f));
+            CHECK(slow.yaw()==yaw&&slow.pitch()==pitch,"lost orientation on resume");
+            CHECK(std::abs(slow.aim_offset(source)+std::tan(pitch)*400.f/384)<1e-5f,"attack horizon");
+            const std::array<float,3> point{-20*std::sin(yaw)*std::cos(pitch),
+                17+4.95f-20*std::sin(pitch),-20*std::cos(yaw)*std::cos(pitch)};
+            views[0].target(&point);
+            slow.publish_aim(source,683);
+            CHECK(std::abs(views[0].aim_x.load())<1e-5f&&std::abs(views[0].aim_offset.load())<1e-5f,
+                  "assisted target on optical axis should project to centre");
+            views[0].target(nullptr);
+            slow.publish_aim(source,683);
+            CHECK(views[0].aim_offset.load()==slow.aim_offset(source),"lost target should restore horizon");
+            auto moving=source;
+            moving.heroes[0].action=9;
+            moving.heroes[0].feet[0]=1;
+            auto f=moving;
+            slow.apply(ram,f,0,10.1,0,0,683);
+            const float base=17+4.95f;
+            CHECK(std::abs(f.view.cam_matrix[10]-base)>.001f,"missing footfall");
+            for(int i=2;i<=15;++i){
+                f=moving;
+                slow.apply(ram,f,0,10+i*.1,0,0,683);
+            }
+            CHECK(std::abs(f.view.cam_matrix[10]-base)<.001f,"bob continues against wall");
+        }
         // A held object on the actual hand and elbow, plus a torso that
         // should remain available to skinning but outside the draw order.
         auto word=[&](uint32_t addr,uint32_t value){

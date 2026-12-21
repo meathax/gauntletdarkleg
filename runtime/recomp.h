@@ -304,6 +304,7 @@ void gdl_site_register(uint32_t pc, const uint64_t *counter);
 extern uint8_t gdl_cheat_unlock_characters;
 /* Cheats "Code characters on the select screen" (runtime/code_characters.h); 0 = the original game. */
 extern uint8_t gdl_code_characters;
+extern uint8_t gdl_bestiary_active;
 /* Split-screen co-op (runtime/splitscreen.h); 0 = the original game. */
 extern uint8_t gdl_splitscreen;
 extern uint8_t gdl_companion_camera;  /* local AI slots, latched on the simulation thread */
@@ -481,6 +482,8 @@ static inline __attribute__((always_inline)) int gdl_block_hooked(uint32_t first
     // Accepted-instruction enhancement hooks: input decode (once per frame)
     // and PlayerActionAnimate entry.
     if(first_pc==UINT32_C(0x80019A74)||first_pc==UINT32_C(0x8006F820)||
+       (first_pc&~UINT32_C(0x20000000))==UINT32_C(0x800312DC) || // directional turbo
+       (first_pc&~UINT32_C(0x20000000))==UINT32_C(0x800352E0) || // PlayerTargetFront result
        (first_pc&~UINT32_C(0x20000000))==UINT32_C(0x800340D4))return 1;
     if(gdl_camera_block(first_pc))return 1;
     // Cheats tab: the select screen's two PassportClassLevel return sites run their
@@ -501,6 +504,15 @@ static inline __attribute__((always_inline)) int gdl_block_hooked(uint32_t first
     // Console play (runtime/console_play.h): PlayerUpdate's entry while a save is asked for or running,
     // and the two in-game credit return sites while health costs gold.
     if((first_pc&~UINT32_C(0x20000000))==UINT32_C(0x80020280)&&gdl_console_save_armed)return 1;
+    // Offline Bestiary. PlayerUpdate, PlayerUnload and the passport class reads.
+    if(gdl_bestiary_active) {
+        const uint32_t pc=first_pc&~UINT32_C(0x20000000);
+        if(pc==UINT32_C(0x80020280)||pc==UINT32_C(0x8001E5D8)||
+           pc==UINT32_C(0x8008C1A4)||pc==UINT32_C(0x8008D538)||pc==UINT32_C(0x80027220)||
+           pc==UINT32_C(0x8008C2C0)||pc==UINT32_C(0x8008C754)||(pc-UINT32_C(0x8008C720))<=UINT32_C(0x18)||
+           (pc-UINT32_C(0x800640EC))<=UINT32_C(0x5D8) ||
+           (pc-UINT32_C(0x8006684C))<=UINT32_C(0x7C))return 1;
+    }
     if((first_pc==UINT32_C(0x8001841C)||first_pc==UINT32_C(0x8002115C))&&gdl_console_gold_health)return 1;
     // On-screen notifications off: HelpMessageDraw's text test 0x8008A98C (block 0x8008A988) and HelpMessageShow's
     // pause store 0x8008B570 (its own block), with a little margin for the blocks around them.

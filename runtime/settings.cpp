@@ -1,6 +1,7 @@
 #include "move_file_retry.h"
 #include "settings.h"
 #include "character_choices.h"
+#include "bestiary/enemy_roster.h"
 #include "protected_outputs.h"
 #include <algorithm>
 #include <cctype>
@@ -132,6 +133,7 @@ const std::vector<const char*> &companion_values() {
     static const auto values=[]{
         std::vector<const char*> v{"off","auto"};
         for(const auto &hero:gdl::character_choices)v.push_back(hero.key);
+        for(const auto &enemy:gdl::bestiary::roster)v.push_back(enemy.key);
         return v;
     }();
     return values;
@@ -289,6 +291,7 @@ constexpr FloatField float_fields[]={
     {"camera_fov",&PcSettings::camera_fov,70.0f,130.0f},
     {"first_person_fov",&PcSettings::first_person_fov,70.f,115.f},
     {"look_sensitivity",&PcSettings::look_sensitivity,25.f,250.f},
+    {"look_vertical_sensitivity",&PcSettings::look_vertical_sensitivity,25.f,250.f},
     {"look_deadzone",&PcSettings::look_deadzone,0.f,40.f},
 };
 constexpr const char *operator_names[gdl::OperatorSwitchCount]={"test","service","tilt"};
@@ -546,6 +549,18 @@ bool assign_setting(PcSettings &s,const std::string &key,const std::string &valu
 }
 
 namespace gdl {
+// The trigger layout is a shortcut for the stock combat bindings. Keep
+// custom actions (including unbound actions) and cabinet switches intact.
+bool PcSettings::first_person_layout(unsigned player) const {
+    const auto& pad=gamepad_bindings.at(player);
+    if(pad[4]!="south"||pad[5]!="east"||pad[6]!="west")return false;
+    const auto reserved=[](const std::string& b){
+        return b=="south"||b=="west"||b=="east"||b=="right_trigger"||b=="left_trigger";
+    };
+    for(unsigned i=0;i<pad.size();++i)if((i<4||i>6)&&reserved(pad[i]))return false;
+    return std::none_of(operator_pad.begin(),operator_pad.end(),reserved);
+}
+
 void PcSettings::validate() const {
     if(width<320||height<240||width>16384||height>16384)throw std::runtime_error("resolution outside supported bounds (320x240 to 16384x16384)");
     if(window_mode!="windowed"&&window_mode!="borderless"&&window_mode!="fullscreen")throw std::runtime_error("window mode must be windowed, borderless, or fullscreen");
@@ -670,7 +685,7 @@ PcSettings PcSettings::load(const std::string &path) {
     std::string line;unsigned line_number=0;bool widescreen_seen=false,aspect_ratio_seen=false;
     bool projectile_feedback_seen=false,keep_hero_weapon_seen=false,summoning_effects_seen=false;
     bool pickup_models_seen=false,special_fx_tiered_seen=false,code_characters_reviewed=false,fast_loading_reviewed=false;
-    bool pad_movement_reviewed=false;
+    bool pad_movement_reviewed=false,vertical_seen=false;
     while(std::getline(in,line)) {
         ++line_number;
         if(line_number==1&&line.compare(0,3,"\xef\xbb\xbf")==0)line.erase(0,3);
@@ -681,6 +696,7 @@ PcSettings PcSettings::load(const std::string &path) {
             if(key.empty())throw std::runtime_error("settings line has no key");
             if(key=="companion_order")continue; // Ignore retired orders while keeping saved heroes.
             if(key=="widescreen")widescreen_seen=true;
+            if(key=="look_vertical_sensitivity")vertical_seen=true;
             if(key=="aspect_ratio")aspect_ratio_seen=true;
             if(key=="projectile_feedback")projectile_feedback_seen=true;
             if(key=="keep_hero_weapon")keep_hero_weapon_seen=true;
@@ -745,6 +761,7 @@ PcSettings PcSettings::load(const std::string &path) {
     if(!pad_movement_reviewed)for(auto &pad:s.gamepad_bindings)
         if(pad[0]=="dpad_up"&&pad[1]=="dpad_down"&&pad[2]=="dpad_left"&&pad[3]=="dpad_right")
             for(unsigned i=0;i<4;++i)pad[i].clear();
+    if(!vertical_seen)s.look_vertical_sensitivity=s.look_sensitivity;
     s.validate();return s;
 }
 
@@ -1116,7 +1133,8 @@ const std::vector<SettingInfo> &setting_catalog() {
         {"smooth_analog","Controls","Smooth analog movement","0, 1","1",S::Live,"Continuous stick direction and speed for local play; off restores arcade movement."},
         {"pN_analog_deadzone","Controls","Stick dead zone / 8-way threshold","0-30000","12000",S::Live,"Radial dead zone for smooth analog movement; digital threshold otherwise."},
         {"first_person_fov","Controls","First-person field of view","70-115 degrees","105",S::Live,"Horizontal field of view at 16:9. Other displays preserve vertical framing."},
-        {"look_sensitivity","Controls","Right stick sensitivity","25-250 percent","100",S::Live,"Turn speed in first person."},
+        {"look_sensitivity","Controls","Horizontal sensitivity","25-250 percent","100",S::Live,"Turn speed in first person."},
+        {"look_vertical_sensitivity","Controls","Vertical sensitivity","25-250 percent","100",S::Live,"Look up and down speed in first person."},
         {"look_deadzone","Controls","Right stick dead zone","0-40 percent","12",S::Live,"Ignore drift near the centre of the aiming stick."},
         {"pN_axis_deadzone","Controls","49-way stick dead zone","0-30000","0",S::Live,"",true},
         {"pN_hold_to_attack","Controls","Hold Fight to repeat","0, 1","0",S::Live,""},

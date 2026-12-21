@@ -10,6 +10,7 @@
 // Threads: publish() on the simulation thread (guest RAM, every host poll); wanted() / draw() on the UI thread.
 // Header-only.
 #include "hero_roster.h"
+#include "bestiary/enemy_roster.h"
 #include "imgui.h"
 #include "menu_theme.h"
 #include "scene_render/split_layout.h"
@@ -411,6 +412,7 @@ inline unsigned draw(ImDrawList* list, ImVec2 pos, ImVec2 size, uint64_t now, st
         const detail::Track& tr = detail::g_track[size_t(p)];
         auto& [items, ni, status, cls, lvl] = content[p];
         cls = hero_roster::class_info(pl.cls).name;
+        if(const auto* form=bestiary::active_form(p))cls=form->name;
         std::snprintf(lvl, sizeof lvl, "Lv %d", std::max(1, pl.level));
         if (pl.state == 1) {
             const bool low = pl.health < 200;

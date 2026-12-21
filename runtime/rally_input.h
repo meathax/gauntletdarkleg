@@ -15,6 +15,7 @@ struct RallyBindings {
     std::array<bool,4> keys{{true,true,false,false}};
     std::array<bool,4> send_keys{{true,true,false,false}};
     std::array<bool,4> triggers{},send_triggers{},view_shortcut{};
+    std::array<bool,4> first_layout{};
 
     void resolve(const PcSettings &settings) {
         *this=RallyBindings{};
@@ -39,6 +40,7 @@ struct RallyBindings {
         resolve_button("left_trigger",triggers);
         resolve_button("right_trigger",send_triggers);
         resolve_button("dpad_up",view_shortcut);
+        for(unsigned c=0;c<4;++c)first_layout[c]=settings.first_person_layout(c);
     }
 };
 

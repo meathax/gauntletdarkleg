@@ -148,6 +148,7 @@ struct PcMenuCallbacks {
     // Human seats this PC must keep free on every companion editing page.
     // Local player indices offline, local controller indices in a party.
     std::function<unsigned()> companion_humans;
+    std::function<void(unsigned,int,std::function<void(int)>)> companion_bestiary;
 };
 
 class PcMenu {

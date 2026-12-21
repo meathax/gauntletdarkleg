@@ -414,6 +414,8 @@ if(GDL_ENABLE_SDL)
       "gdl_font_gothic=${CMAKE_CURRENT_SOURCE_DIR}/third_party/fonts/grenze_gotisch/GrenzeGotisch-Bold.ttf"
       "gdl_font_title=${CMAKE_CURRENT_SOURCE_DIR}/third_party/fonts/new_rocker/NewRocker-Regular.ttf"
       "gdl_achievement_emblems=${CMAKE_CURRENT_SOURCE_DIR}/assets/achievement_emblems/menu.rgba"
+      "gdl_companion_book=${CMAKE_CURRENT_SOURCE_DIR}/assets/companions/book.rgba"
+      "gdl_companion_chapel=${CMAKE_CURRENT_SOURCE_DIR}/assets/companions/chapel.rgba"
       "gdl_hud_items=${CMAKE_CURRENT_SOURCE_DIR}/assets/hud/minimal_items.rgba")
     set(GDL_MENU_EMBED_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tools/embed_files.py")
     set(GDL_MENU_EMBED_MISSING "")
@@ -461,6 +463,17 @@ if(GDL_ENABLE_SDL)
     # Hero panels on the select screen and the title's saved-hero cards (display only; docs/pc_front_end.md).
     target_sources(gdl_platform PRIVATE runtime/hero_roster.cpp runtime/code_char_art.cpp runtime/ui/hero_overlay.cpp)
     target_sources(gdl_platform PRIVATE runtime/select3d/select3d_overlay.cpp)   # select3d: 3D heroes on the select screen
+    add_library(gdl_bestiary STATIC runtime/bestiary/enemy_model.cpp runtime/bestiary/preview.cpp
+        runtime/select3d/hero_rig.cpp runtime/scene/scene_capture.cpp runtime/scene/scene_geometry.cpp
+        runtime/scene/scene_gore.cpp runtime/scene/scene_limbs.cpp)
+    target_compile_features(gdl_bestiary PRIVATE cxx_std_20)
+    target_include_directories(gdl_bestiary PRIVATE runtime runtime/scene)
+    target_link_libraries(gdl_platform PUBLIC gdl_bestiary)
+    target_sources(gdl_platform PRIVATE runtime/ui/bestiary_screen.cpp runtime/ui/bestiary_plate.cpp)
+    # These sources use the scene geometry types (std::span). The other
+    # UI sources still rely on the C++17 filesystem::path::u8string API.
+    set_property(SOURCE runtime/platform.cpp runtime/ui/bestiary_screen.cpp runtime/ui/bestiary_plate.cpp APPEND
+        PROPERTY COMPILE_OPTIONS "$<IF:$<CXX_COMPILER_ID:MSVC>,/std:c++20,-std=c++20>")
     target_link_libraries(gdl_platform PUBLIC gdl_select3d_core)
     target_include_directories(gdl_platform PUBLIC runtime)
     target_link_libraries(gdl_platform PUBLIC SDL3::SDL3-static gdl_settings gdl_achievements gdl_audio_output gdl_pc_menu gdl_input_adapter gdl_presentation_effects gdl_multiplayer_service)
@@ -614,6 +627,16 @@ if(GDL_BUILD_TESTS)
   set_target_properties(gdl_select3d_tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON)
   target_link_libraries(gdl_select3d_tests PRIVATE gdl_select3d_core)
   add_test(NAME select3d COMMAND gdl_select3d_tests)
+  add_executable(gdl_bestiary_tests tests/bestiary_tests.cpp runtime/bestiary/enemy_model.cpp runtime/bestiary/preview.cpp
+      runtime/fsys.cpp runtime/select3d/hero_rig.cpp runtime/scene/scene_capture.cpp
+      runtime/scene/scene_geometry.cpp runtime/scene/scene_gore.cpp runtime/scene/scene_limbs.cpp)
+  target_compile_features(gdl_bestiary_tests PRIVATE cxx_std_20)
+  target_sources(gdl_bestiary_tests PRIVATE runtime/console_play.cpp)
+  target_link_libraries(gdl_bestiary_tests PRIVATE gdl_select3d_core)
+  add_test(NAME bestiary COMMAND gdl_bestiary_tests)
+  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/roms/gauntdl.img")
+    add_test(NAME bestiary_models COMMAND gdl_bestiary_tests "${CMAKE_CURRENT_SOURCE_DIR}/roms/gauntdl.img")
+  endif()
   if(WIN32 AND TARGET gdl_voodoo_device)
     # select3d through the offscreen Direct3D 12 presenter: the OverlayTextureSource hook and, given the disk image, the
     # hero renderer itself (gdl_select3d_presenter_tests roms/gauntdl.img). Skips without a Direct3D 12 device.
@@ -1060,6 +1083,8 @@ if(GDL_BUILD_TESTS)
   endforeach()
   set_target_properties(gdl_companion_brain_tests gdl_companion_teleport_tests PROPERTIES CXX_STANDARD 20)
   add_test(NAME companion_formation_analog COMMAND gdl_companion_formation_tests --analog)
+  add_test(NAME companion_monster_formation COMMAND gdl_companion_formation_tests --monsters)
+  add_test(NAME companion_monster_formation_analog COMMAND gdl_companion_formation_tests --analog --monsters)
   target_link_libraries(gdl_companion_credit_tests PRIVATE gdl_achievements)
   target_link_libraries(gdl_companion_net_orders_tests PRIVATE gdl_netplay gdl_input_adapter)
   set_tests_properties(companion_credit PROPERTIES ENVIRONMENT "RL_SESSION=")

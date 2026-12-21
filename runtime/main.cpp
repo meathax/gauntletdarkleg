@@ -9,6 +9,8 @@
 #include "hardware_profile.h"
 #include "cheats.h"
 #include "code_characters.h"
+#include "bestiary/enemy_forms.h"
+#include "bestiary/journal.h"
 #include "companions.h"
 #include "companion_exit.h"
 #include "join_queue.h"
@@ -49,6 +51,7 @@
 #endif
 #ifdef GDL_HAS_SDL
 #include "platform.h"
+#include "bestiary/companion_forms.h"
 #include "hero_roster.h"
 #include "code_char_art.h"
 #include "ui/hero_overlay.h"
@@ -887,6 +890,7 @@ class LiveInput {
         if(network) {
             // AI team-mates are for offline play: none is driven here, and a join still waiting for one is dropped.
             joins.update_companions(0u,0u,0u,{});
+            companion_forms_.refresh({},0,{});
             shaped_leaving_=0;
             shaped_teleports_.clear();
             platform.set_ai_seats(0);
@@ -903,6 +907,8 @@ class LiveInput {
                 if(slots[p]!="off"&&gdl::profile_play::seated(p))reserved|=1u<<p;
             companions_->update(cycles,slots,pads,act,reserved,orders);
             ai_seats=act.seats;
+            if(gdl::pc_menu_host_info().gpu_pipeline)
+                companion_forms_.refresh(slots,ai_seats,gdl::pc_menu_host_info().disk_image);
             // When smooth analog is on, let AI companions' continuous 360-degree stick
             // vectors drive movement (analog_movement ignores stick axes if digital
             // directional bits remain set). Menu/select states keep x=y=0.
@@ -1248,6 +1254,7 @@ public:
     void cancel_injection(){joins={};}
     void set_input_without_focus(bool enabled){input_without_focus=enabled;}
     std::unique_ptr<gdl::Companions> companions_;   // UI thread (shape_inputs)
+    gdl::bestiary::CompanionForms companion_forms_;
     // Publish offline dismissals together with the pads that relinquish the seat.
     std::uint8_t shaped_leaving_=0,pending_leaving_=0,guest_leaving_=0;
     std::vector<gdl::companion_teleport::Request> shaped_teleports_,pending_teleports_;
@@ -1332,7 +1339,7 @@ public:
             }
             pending_ready.notify_one();
         }
-        bool paused=preview_capture_pause()||(!platform.multiplayer_launched()&&!platform.multiplayer_synchronizing()&&(platform.settings_open()||platform.front_end_screen()==gdl::FrontEndScreen::Pause||join_screen_open.load(std::memory_order_relaxed)||(platform.settings().pause_unfocused&&!platform.waiting_for_first_frame()&&!platform.input_diagnostics().focused)));
+        bool paused=preview_capture_pause()||platform.bestiary_open()||(!platform.multiplayer_launched()&&!platform.multiplayer_synchronizing()&&(platform.settings_open()||platform.front_end_screen()==gdl::FrontEndScreen::Pause||join_screen_open.load(std::memory_order_relaxed)||(platform.settings().pause_unfocused&&!platform.waiting_for_first_frame()&&!platform.input_diagnostics().focused)));
         // Pausing saves first (setting console_saves): the game runs on for the commit, at most 0.6 s.
         const auto now=std::chrono::steady_clock::now();
         if(paused&&!pause_seen_) {
@@ -1431,7 +1438,10 @@ public:
         uint8_t code_characters=input.code_characters;
         // Enable the select and model hooks for AI seats even when human code picks are off.
         gdl::code_characters::companion_choices=input.companion_choices;
-        for(unsigned p=0;p<4;++p)if(input.companion_choices[p])code_characters|=uint8_t(1u<<p);
+        gdl::bestiary::party.poll(gdl::scene::GuestRam(machine.ram.data()),
+            platform.multiplayer_active()||platform.multiplayer_launched()||platform.multiplayer_synchronizing(),offline_companions());
+        gdl_bestiary_active=gdl::bestiary::party.any();
+        for(unsigned p=0;p<4;++p)if(gdl::code_characters::companion_choices[p])code_characters|=uint8_t(1u<<p);
         g_console_style={input.free_play,input.continue_countdown,input.console_saves,input.ingame_notifications,input.health_gold,input.boss_pace};
         if(g_fast_boot.load(std::memory_order_relaxed)&&!platform.multiplayer_active()) {
             // Use the arcade's own skip input, never coin/start or guest RAM writes.
@@ -1635,6 +1645,29 @@ std::filesystem::path locate(const std::vector<std::filesystem::path> &roots,con
 // image is never written. Called on the simulation thread at host-poll boundaries.
 struct PlaySaves {
     std::string cmos,pic,overlay;
+    std::string journal_path;
+    void open_journal(const std::filesystem::path& root) {
+        const auto file=root/"bestiary.txt";
+        std::error_code ec;
+        if(std::filesystem::exists(file,ec)) {
+            std::ifstream input(file,std::ios::binary);
+            if(!gdl::bestiary::journal.load(input)) {
+                std::cerr<<"Bestiary records unreadable, leaving the file untouched\n";
+                return;
+            }
+        }
+        if(!ec) {
+            const auto path=file.u8string();
+            journal_path.assign(path.begin(),path.end());
+        }
+    }
+    void save_journal() {
+        if(journal_path.empty() || !gdl::bestiary::journal.take_changes())return;
+        gdl::SaveWriter::get().submit("bestiary:"+journal_path,
+            [path=journal_path,text=gdl::bestiary::journal.snapshot()]{
+                gdl::write_file_atomically(path,std::vector<uint8_t>(text.begin(),text.end()));
+            });
+    }
     std::vector<uint8_t> last_cmos,last_pic;   // what the files hold (confirmed written, or read at start)
     std::chrono::steady_clock::time_point next=std::chrono::steady_clock::now()+std::chrono::seconds(30);
     uint64_t writes=0,failures=0;
@@ -1655,6 +1688,13 @@ struct PlaySaves {
     // Simulation thread: what the writer has finished since the last call.
     void pump(gdl::Machine &machine) {
         for(auto &result:gdl::SaveWriter::get().take_results()) {
+            if(result.key.rfind("bestiary:",0)==0) {
+                if(!result.superseded&&!result.ok) {
+                    gdl::bestiary::journal.retry();
+                    std::cerr<<"Bestiary record save failed: "<<result.error<<"\n";
+                }
+                continue;
+            }
             const bool is_cmos=result.key.rfind("cmos:",0)==0,is_pic=result.key.rfind("pic:",0)==0;
             const unsigned part=is_cmos?gdl::save_health::cmos:is_pic?gdl::save_health::pic:gdl::save_health::overlay;
             if(!result.superseded){
@@ -1677,6 +1717,7 @@ struct PlaySaves {
     // written synchronously, at Exit to Menu and at exit. Simulation thread.
     void flush(gdl::Machine &machine) {
         if(!active())return;
+        save_journal();
         gdl::SaveWriter::get().flush();
         pump(machine);
     }
@@ -1684,6 +1725,7 @@ struct PlaySaves {
         const auto now=std::chrono::steady_clock::now();
         if(!active())return;
         pump(machine);
+        if(now_all || now>=next_overlay)save_journal();
         gdl::AsyncSaveScope background;   // the overlay's bytes are copied here, written by the SaveWriter thread
         if(!now_all&&now<next) {
             if(now<next_overlay)return;
@@ -2737,6 +2779,7 @@ int gdl_main(int argc,char **argv) {
                 g_saves_before_profile=gdl::profile::open(root)&&std::filesystem::is_regular_file(root/"disk.gdlovl",ec);
             }
             play_saves.cmos=(root/"timekeeper.bin").string();play_saves.pic=(root/"pic_nvram.bin").string();play_saves.overlay=(root/"disk.gdlovl").string();
+            if(play&&!prepare_castle&&input_replay.empty()&&!std::getenv("GDL_AUTOPLAY"))play_saves.open_journal(root);
             disk_overlay=play_saves.overlay;save_nvram=play_saves.cmos;save_pic_nvram=play_saves.pic;
             if(std::filesystem::is_regular_file(play_saves.cmos,ec))nvram_image=play_saves.cmos;
             if(std::filesystem::is_regular_file(play_saves.pic,ec))pic_nvram=play_saves.pic;
@@ -3982,6 +4025,7 @@ int gdl_main(int argc,char **argv) {
                          <<" at game time "<<double(machine.ctx.cycles)/250000000.0<<" s; restarting from the boot hand-off\n";
                 gdl::native_boot_board_reset(machine,elf_file);
                 gdl_enemy_contact_reset();
+                gdl::bestiary::party.reset();
 #ifdef GDL_HAS_SDL
                 if(leaving_party){
                     if(play_saves.active())reload_local_saves(machine,play_saves);

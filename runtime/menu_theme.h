@@ -29,6 +29,8 @@ enum class Art {
     Count
 };
 
+void companion_panel(ImDrawList* list, ImVec2 a, ImVec2 b, float scale);
+void companion_art(ImDrawList* list, ImVec2 a, ImVec2 b, bool book=false);
 void draw_achievement_emblem(ImDrawList *list, int id, int tier, bool unlocked, ImVec2 a, ImVec2 b, ImU32 tint);
 
 struct Image {
@@ -95,7 +97,7 @@ bool read_bank_pictures(const std::string &disk_image, const std::string &bank, 
 
 // ---- Button prompts.
 // Before / After: the trigger buttons (LT / RT) the options menu's preview compare is held on.
-enum class Prompt { Confirm, Back, PagePrev, PageNext, Alternate, Extra, Menu, Start, Select, Before, After };
+enum class Prompt { Confirm, Back, PagePrev, PageNext, Alternate, Extra, Menu, Start, Select, Before, After, LeftStick, RightStick };
 enum class Pad { Xbox, PlayStation, Nintendo, Generic };
 // Width of the glyph drawn for a prompt on a controller. Draws when list != null.
 float pad_glyph(ImDrawList *list, ImVec2 at, float height, Prompt prompt, Pad pad);

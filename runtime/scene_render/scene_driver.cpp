@@ -79,7 +79,10 @@ void SceneDriver::reset() {
     boundaries_.clear();
     have_prev_ = cur_valid_ = false;
     hit_reactor_.reset();
-    for(auto& eye:first_person_)eye.reset();
+    for(int k=0;k<4;++k){
+        if(fp::requested.load()&(1u<<k))first_person_[k].suspend();
+        else first_person_[k].reset();
+    }
     for(auto& eye:previous_eye_)eye.reset();
     fp::active.store(0);
     fp::available.store(0);
@@ -338,9 +341,15 @@ bool SceneDriver::present(double display_fields, const GuestRam& ram, const Outp
                 if(shared){
                     v.cx.store(.5f);v.cy.store(.5f);v.height.store(1);
                     eye.project(ram,cur_,renderer_->game_width());
+                    v.width.store(1);
+                    eye.publish_aim(cur_,renderer_->game_width());
                 }
                 shown.repeat=false;
-            } else eye.reset();
+            } else {
+                if(eye.owner()==k)fp::views[k].target(nullptr);
+                if(selected&bit)eye.suspend();
+                else eye.reset();
+            }
         }
         fp::available.store(available);
         fp::active.store(first);

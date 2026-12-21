@@ -62,6 +62,8 @@ Loaded &loaded(){static Loaded value;return value;}
 extern "C" { extern const unsigned char gdl_font_gothic[]; extern const unsigned gdl_font_gothic_size; }
 extern "C" { extern const unsigned char gdl_font_title[]; extern const unsigned gdl_font_title_size; }
 extern "C" { extern const unsigned char gdl_achievement_emblems[]; extern const unsigned gdl_achievement_emblems_size; }
+extern "C" { extern const unsigned char gdl_companion_book[],gdl_companion_chapel[];
+             extern const unsigned gdl_companion_book_size,gdl_companion_chapel_size; }
 extern "C" { extern const unsigned char gdl_hud_items[]; extern const unsigned gdl_hud_items_size; }
 // The game's own 32-pixel bitmap lettering (FONT32) blurs when scaled to menu sizes on large screens; the menus use
 // New Rocker, a vector face in the same spirit (also the HD HUD's lettering). GDL_MENU_GAME_LETTERING=1 brings FONT32 back.
@@ -347,32 +349,34 @@ void register_atlas(ImFontAtlas *atlas){
 // first registered (title, character select), and image() at its first use if that has not happened yet.
 struct EmblemTexture {ImTextureData *texture=nullptr;ImGuiContext *context=nullptr;};
 EmblemTexture &emblem_texture(){static EmblemTexture value;return value;}
-ImTextureData *achievement_emblem_texture(){
-    auto &e=emblem_texture();
+ImTextureData *menu_texture(EmblemTexture &e,const unsigned char *pixels,unsigned bytes,int w,int h){
     ImGuiContext *context=ImGui::GetCurrentContext();
     if(!context)return nullptr;
     if(e.texture&&e.context==context)return e.texture;
-    if(gdl_achievement_emblems_size!=size_t(kEmblemSide)*size_t(kEmblemSide)*4u)return nullptr;
+    if(bytes!=size_t(w)*size_t(h)*4u)return nullptr;
     // One ImGui context per game process; a texture registered with an earlier context (tests) is not reused. The
     // context frees it when it shuts down (after its renderer backend, which ImGui::Shutdown asserts), so a context made
     // after another does not leave the earlier 12.8 MB behind.
     auto *texture=IM_NEW(ImTextureData)();
-    texture->Create(ImTextureFormat_RGBA32,kEmblemSide,kEmblemSide);
-    std::memcpy(texture->GetPixels(),gdl_achievement_emblems,gdl_achievement_emblems_size);
+    texture->Create(ImTextureFormat_RGBA32,w,h);
+    std::memcpy(texture->GetPixels(),pixels,bytes);
     ImGui::RegisterUserTexture(texture);
     ImGuiContextHook hook;
     hook.Type=ImGuiContextHookType_Shutdown;
-    hook.UserData=texture;
+    hook.UserData=&e;
     hook.Callback=[](ImGuiContext *ctx,ImGuiContextHook *h){
-        auto *tex=static_cast<ImTextureData*>(h->UserData);
+        auto &current=*static_cast<EmblemTexture*>(h->UserData);
+        auto *tex=current.texture;
         if(ctx->UserTextures.find_erase(tex))tex->RefCount--;
-        auto &current=emblem_texture();
-        if(current.texture==tex)current=EmblemTexture{};
+        current=EmblemTexture{};
         IM_DELETE(tex);
     };
     ImGui::AddContextHook(context,&hook);
     e.texture=texture;e.context=context;
     return texture;
+}
+ImTextureData *achievement_emblem_texture(){
+    return menu_texture(emblem_texture(),gdl_achievement_emblems,gdl_achievement_emblems_size,kEmblemSide,kEmblemSide);
 }
 std::chrono::steady_clock::time_point &art_registered_at(){static std::chrono::steady_clock::time_point value{};return value;}
 
@@ -530,6 +534,23 @@ ImFont *title_font(){
 const ui::Palette &palette(){return kPalette;}
 void apply(){
     ui::set_palette(&kPalette);ui::set_rounding(0.16f);ui::set_bevel(true);
+}
+
+void companion_panel(ImDrawList* list,ImVec2 a,ImVec2 b,float u) {
+    const auto wine=IM_COL32(47,10,22,210),ink=IM_COL32(8,7,15,206);
+    list->AddRectFilledMultiColor(a,b,wine,wine,ink,ink);
+    list->AddRect(a,b,IM_COL32(173,124,65,205),3*u,std::max(1.f,u));
+    list->AddRect(a+ImVec2(4*u,4*u),b-ImVec2(4*u,4*u),IM_COL32(182,127,73,85),2*u);
+}
+void companion_art(ImDrawList* list,ImVec2 a,ImVec2 b,bool book) {
+    static EmblemTexture icon,chapel;
+    auto* tex=book?menu_texture(icon,gdl_companion_book,gdl_companion_book_size,96,96):
+                   menu_texture(chapel,gdl_companion_chapel,gdl_companion_chapel_size,1280,720);
+    if(!tex || b.x<=a.x || b.y<=a.y)return;
+    const float aspect=book?1.f:16.f/9.f;
+    const float ratio=(b.x-a.x)/(b.y-a.y)/aspect;
+    const float x=.5f*std::min(1.f,ratio),y=.5f*std::min(1.f,1.f/ratio);
+    list->AddImage(tex->GetTexRef(),a,b,{.5f-x,.5f-y},{.5f+x,.5f+y});
 }
 
 void draw_achievement_emblem(ImDrawList *list, int id, int tier, bool unlocked, ImVec2 a, ImVec2 b, ImU32 tint) {
@@ -750,8 +771,9 @@ float pad_glyph(ImDrawList *list,ImVec2 at,float height,Prompt prompt,Pad pad){
     const float r=height*0.5f;
     const ImVec2 c=at+ImVec2(r,r);
     if(prompt==Prompt::PagePrev||prompt==Prompt::PageNext||prompt==Prompt::Menu||prompt==Prompt::Start||prompt==Prompt::Select||
-       prompt==Prompt::Before||prompt==Prompt::After){
+       prompt==Prompt::Before||prompt==Prompt::After||prompt==Prompt::LeftStick||prompt==Prompt::RightStick){
         const char *label=prompt==Prompt::Menu?"L3+R3":
+            prompt==Prompt::LeftStick?"L3":prompt==Prompt::RightStick?"R3":
             prompt==Prompt::Before?(pad==Pad::PlayStation?"L2":pad==Pad::Nintendo?"ZL":"LT"):
             prompt==Prompt::After?(pad==Pad::PlayStation?"R2":pad==Pad::Nintendo?"ZR":"RT"):
             prompt==Prompt::Start?(pad==Pad::PlayStation?"OPTIONS":pad==Pad::Nintendo?"+":"START"):
