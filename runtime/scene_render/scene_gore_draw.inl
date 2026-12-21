@@ -267,6 +267,7 @@
             RestingChunk* rest = nullptr;   // set when the chunk lies still (pose and corners from the cache)
             GoreFragmentPath path{};
             GoreFragmentPose pose{};
+            bool organ_hi = false;
         };
         DebrisWaves waves;
         if (opt.gore_level >= 3) for (const auto& d : f.gore.deaths) waves.consider(d, time);
@@ -278,7 +279,7 @@
                 const float age = time - fragment.born;
                 if (age < 0.0f) continue;
                 if (age >= kGoreChunkLife) continue;
-                const uint64_t key = fragment.fall || fragment.carrier || fragment.element == 4 ||
+                const uint64_t key = fragment.bowel || fragment.fall || fragment.carrier || fragment.element == 4 ||
                                      fragment.material == GoreMaterial::kEctoplasm ? 0u : chunk_key(fragment);
                 RestingChunk* rest = key ? find_rest(fragment, key, false) : nullptr;
                 if (rest && !(age > rest->still_age)) rest = nullptr;   // time went back (rewind): evaluate normally
@@ -307,14 +308,14 @@
                 const float sx = vp[0] * oow * xs + cx, sy = vp[1] * oow * ys + cy;
                 if (!(sx > -game_w * 0.5f && sx < game_w * 1.5f && sy > -384.0f && sy < 768.0f)) continue;
                 const float px_r = fragment.radius * oow * xs;
-                if (px_r < 0.7f) continue;   // sub-pixel LOD cull
+                if (px_r < (fragment.organ == Organ::None ? .7f : .22f)) continue;
                 visible_frags.push_back({fi, age, px_r, rest, path, pose});
             }
         }
         // Contact shadows: a soft dark disc on the floor under every visible chunk (skipped for tiny <1.5px chunks).
         if (pools && !visible_frags.empty()) for (const FragEval& fe : visible_frags) {
             const GoreFragment& fragment = f.gore.fragments[fe.idx];
-            if (fragment.fall || fe.px_r < 1.5f) continue;
+            if (fragment.fall || fragment.bowel || fe.px_r < 1.5f) continue;
             const float rest_y = fragment.floor_y + gore_rest_lift(fragment);
             const float above = std::max(0.0f, fe.pose.position[1] - rest_y);
             const float strength = std::clamp(1.0f - above / 2.5f, 0.0f, 1.0f) * (1.0f - fe.pose.shrink) *
@@ -349,7 +350,7 @@
             const float stretch = 1.0f + std::clamp(speed * 0.16f, 0.0f, 1.85f);
             // Fine blood spray settles into pinpoints. Keep heavy directional globs readable.
             const float footprint = drop.material == GoreMaterial::kFlesh
-                ? 0.72f + std::min(0.36f, drop.radius * 2.0f) : 1.15f;
+                ? .56f + .35f * ((drop.seed >> 8) & 255) / 255.f + std::min(.3f, drop.radius * 1.6f) : 1.15f;
             const float r = drop.radius * spread * footprint;
             float drop_col[3] = {drop.colour[0], drop.colour[1], drop.colour[2]};
             const bool liquid_drop = drop.material == GoreMaterial::kFlesh || drop.material == GoreMaterial::kIchor ||
@@ -394,7 +395,11 @@
 
         // Flying blood / slime teardrops + continuous whipping 3D arterial blood ribbons.
         uint32_t flying_first = 0;
-        const uint32_t flying_budget = static_cast<uint32_t>(f.gore.drops.size() * 6u + f.gore.ribbons.size() * 48u);
+        unsigned mist_left = 0;
+        for (const auto& drop : f.gore.drops)
+            if (drop.material == GoreMaterial::kFlesh && time >= drop.born && time < drop.born + drop.flight)
+                mist_left = std::min(1024u, mist_left + 3);
+        const uint32_t flying_budget = static_cast<uint32_t>((f.gore.drops.size() + mist_left) * 6u + f.gore.ribbons.size() * 48u);
         Vertex* flying = (remains || death_spectacle) && flying_budget ? dyn(flying_budget, flying_first) : nullptr;
         uint32_t flying_count = 0;
         const float step = std::max(f.state.dt, 1.0f / 120.0f);
@@ -443,7 +448,7 @@
                 const float tl = std::hypot(tx, ty);
                 if (tl > 1e-3f) { tx /= tl; ty /= tl; } else { tx = 1.0f; ty = 0.0f; }
                 const float taper = std::sin(u * pi) * (0.35f + 0.65f * u);
-                const float hw = std::max(0.45f, rib.width * taper * soow[i] * xs);
+                const float hw = std::max(0.24f, rib.width * taper * soow[i] * xs);
                 const float nx = -ty * hw, ny = tx * hw;
                 lx[i] = sx[i] + nx; ly[i] = sy[i] + ny;
                 rx[i] = sx[i] - nx; ry[i] = sy[i] - ny;
@@ -452,16 +457,20 @@
                 al[i] = (0.18f + 0.78f * std::sin(u * pi)) * fade;
             }
             const bool flesh_rib = rib.material == GoreMaterial::kFlesh;
-            const float head_col[3] = {
+            float head_col[3] = {
                 std::min(1.0f, rib.colour[0] * (flesh_rib ? 0.96f : 1.08f)),
                 std::min(1.0f, rib.colour[1] * (flesh_rib ? 0.42f : 0.90f)),
                 std::min(1.0f, rib.colour[2] * (flesh_rib ? 0.42f : 0.90f))
             };
-            const float body_col[3] = {
+            float body_col[3] = {
                 rib.colour[0] * (flesh_rib ? 0.72f : 0.85f),
                 rib.colour[1] * (flesh_rib ? 0.32f : 0.65f),
                 rib.colour[2] * (flesh_rib ? 0.32f : 0.65f)
             };
+            if (flesh_rib) {
+                head_col[1] = .26f; head_col[2] = .23f;
+                body_col[1] = .17f; body_col[2] = .14f;
+            }
             for (unsigned i = 0; i + 1 < N; ++i) {
                 const float* col0 = i >= N - 3 ? head_col : body_col;
                 const float* col1 = i + 1 >= N - 3 ? head_col : body_col;
@@ -474,12 +483,12 @@
                 screen_vertex(q[3], rx[i],   ry[i],   soow[i],   0, 0, prx[i],   pry[i],   col0, al[i]);
                 screen_vertex(q[4], rx[i+1], ry[i+1], soow[i+1], 0, 0, prx[i+1], pry[i+1], col1, al[i+1]);
                 screen_vertex(q[5], lx[i+1], ly[i+1], soow[i+1], 0, 0, plx[i+1], ply[i+1], col1, al[i+1]);
-                gore_pool_uv(rib.material, 0.25f, 0.2f + 0.6f * u0, q[0].uv);
-                gore_pool_uv(rib.material, 0.75f, 0.2f + 0.6f * u0, q[1].uv);
-                gore_pool_uv(rib.material, 0.25f, 0.2f + 0.6f * u1, q[2].uv);
-                gore_pool_uv(rib.material, 0.75f, 0.2f + 0.6f * u0, q[3].uv);
-                gore_pool_uv(rib.material, 0.75f, 0.2f + 0.6f * u1, q[4].uv);
-                gore_pool_uv(rib.material, 0.25f, 0.2f + 0.6f * u1, q[5].uv);
+                for (unsigned j=0;j<6;++j) {
+                    const float side = j==1 || j==3 || j==4 ? 1.f : 0.f;
+                    const float along = j==2 || j>=4 ? u1 : u0;
+                    if (flesh_rib) blood::uv(blood::jet, side, along, q[j].uv);
+                    else gore_pool_uv(rib.material, .05f+.9f*side, .1f+.8f*along, q[j].uv);
+                }
                 flying_count += 6;
             }
         }
@@ -498,12 +507,48 @@
             const float sx = now[0] * oow * xs + cx, sy = now[1] * oow * ys + cy;
             const float psx = old[0] * poow * pxs + pcx, psy = old[1] * poow * pys + pcy;
             const float tx = back[0] / back[2] * xs + cx, ty = back[1] / back[2] * ys + cy;
-            const float r = std::max(0.45f, drop.radius * oow * xs);
-            const float pr = drop.radius * poow * pxs / std::max(r, 1e-3f);
+            const bool blood_drop = drop.material == GoreMaterial::kFlesh;
+            const float size = drop.radius * (blood_drop ? .22f+.37f*((drop.seed>>8)&255)/255.f : 1.f);
+            const float r = std::max(.22f, size * oow * xs);
+            const float pr = std::max(.22f, size * poow * pxs) / r;
             float dx = sx - tx, dy = sy - ty;
             float len = std::hypot(dx, dy);
             if (len < 1e-3f) { dx = 0.0f; dy = -1.0f; len = 0.0f; } else { dx /= len; dy /= len; }
-            len = std::clamp(len, r * 1.15f, r * 8.5f);
+            len = blood_drop ? std::clamp(len*.84f, r*1.6f, r*6.f) : std::clamp(len, r*1.15f, r*8.5f);
+            if (blood_drop) {
+                // The rounded head stays on the simulated path. Stretch only the wake.
+                constexpr float corners[6][2] = {{0,0},{1,0},{0,1},{1,0},{1,1},{0,1}};
+                const float tint[3] = {drop.colour[0],.23f,.20f};
+                auto bead = [&](float width, float trail, float lateral, float lag, float opacity) {
+                    const float half_width = width*(.64f+.55f*std::sqrt(width/trail));
+                    for (auto& uv : corners) {
+                        const float along = (uv[1] ? -trail : width) - lag;
+                        const float side = (uv[0]*2-1)*half_width + lateral;
+                        const float ox = dx*along-dy*side, oy = dy*along+dx*side;
+                        auto& dst = flying[flying_count++];
+                        screen_vertex(dst,sx+ox,sy+oy,oow,0,0,psx+ox*pr,psy+oy*pr,tint,opacity*(uv[1] ? .64f : .99f));
+                        blood::uv(blood::bead,uv[0],uv[1],dst.uv);
+                    }
+                };
+                bead(r,len,0,0,1);
+                // Drag separates fine spray from the core. Stable seed offsets follow the flight,
+                // fading before contact so only the parent drop leaves a persistent splat.
+                if (r>.55f && mist_left) {
+                    uint32_t seed = drop.seed | 1u;
+                    float spread = r*std::min(1.f,age*10);
+                    float fade = .87f*std::clamp((drop.flight-age)*12,0.f,1.f);
+                    unsigned n = std::min(mist_left, 1u + (drop.seed%3u));
+                    mist_left -= n;
+                    for (unsigned j=0;j<n;++j) {
+                        float size_fine = std::clamp(r*(.10f+.18f*random_wobble(seed)),.16f,.64f);
+                        float lateral = (random_wobble(seed)-.5f)*spread*9;
+                        float lag = spread*(1+random_wobble(seed)*6);
+                        bead(size_fine, std::min(size_fine*5,len*.6f), lateral, lag, fade);
+                    }
+                }
+                ++stats.gore_drops;
+                continue;
+            }
             const float nx = -dy * r * 0.85f, ny = dx * r * 0.85f;
             const float offsets[6][2] = {
                 {dx * r * 0.92f, dy * r * 0.92f}, {nx, ny}, {-nx, -ny},
@@ -524,7 +569,7 @@
         }
         if (flying_count) {
             bind_vb(1);
-            DrawState ds = particle_state(0, 0x800000u);
+            DrawState ds = particle_state(0, 0); // liquid absorbs light, even over a bright floor
             ds.zwrite = false;
             DrawCB cb{};
             cb.flags = F_SCREEN | F_AFFINE | F_PARTICLE;
@@ -558,11 +603,27 @@
         };
         const auto tp_drops = perf_now();
         uint32_t frag_budget = 0, frags_hi = 0, frags_lo = 0;
+        // Reserve the low LOD first. Spend remaining geometry on recent, close kills.
         for (const FragEval& fe : visible_frags) {
+            const auto& g = f.gore.fragments[fe.idx];
+            if (g.organ != Organ::None) {
+                frag_budget += static_cast<uint32_t>(3 * viscera::Geometry::triangles(g, false));
+                continue;
+            }
             const bool hi = fe.px_r >= 4.2f;
             frag_budget += hi ? static_cast<uint32_t>(std::size(shard_indices)) : static_cast<uint32_t>(std::size(oct_indices));
             if (hi) ++frags_hi; else ++frags_lo;
         }
+        for (auto it = visible_frags.rbegin(); it != visible_frags.rend(); ++it) {
+            const auto& g = f.gore.fragments[it->idx];
+            if (g.organ == Organ::None || it->px_r < 3.f) continue;
+            const auto extra = 3 * (viscera::Geometry::triangles(g,true) - viscera::Geometry::triangles(g,false));
+            if (frag_budget + extra <= 240000u) {
+                frag_budget += static_cast<uint32_t>(extra);
+                it->organ_hi = true;
+            }
+        }
+        viscera::Geometry anatomy_mesh;
         uint32_t fragment_first = 0;
         Vertex* fragments = frag_budget ? dyn(frag_budget, fragment_first) : nullptr;
         uint32_t fragment_count = 0, opaque_count = 0;
@@ -580,6 +641,53 @@
             const bool fading = chunk_fade < 1.0f;
             if (fading != (pass == 1)) continue;
             const float sink = fragment.fall ? 0.0f : (1.0f - chunk_fade) * fragment.radius * 0.6f;
+            if (fragment.organ != Organ::None) {
+                const auto prev = fe.rest ? pose : gore_fragment_pose(fragment,path,std::max(0.f,age-step));
+                float m[9], pm[9];
+                gore_rotation_matrix(pose.rotation,m);
+                gore_rotation_matrix(prev.rotation,pm);
+                anatomy_mesh.build(fragment,fe.organ_hi,age,step,sink,pose,prev,m,pm);
+                const auto& w = anatomy_mesh.now;
+                const float dry = gore_dryness(age);
+                const float scorch = fragment.element == 1 || fragment.element == 2 ? .45f : 1.f;
+                for (const auto& face : anatomy_mesh.faces) {
+                    auto normal = viscera::cross(viscera::sub(w[face.b],w[face.a]),viscera::sub(w[face.c],w[face.a]));
+                    // The Blender-to-world Y/Z swap reverses winding, except on mirrored anatomy.
+                    if (!fragment.bowel && fragment.cm > 0) for (float& x : normal) x = -x;
+                    const auto eye = viscera::sub({cam_pos[0],cam_pos[1],cam_pos[2]},w[face.a]);
+                    if (viscera::dot(eye,normal) <= 0.f) continue;
+                    normal = viscera::unit(normal);
+                    const viscera::V light{key_light[0],key_light[1],key_light[2]};
+                    auto half = viscera::unit(eye);
+                    for (int k=0;k<3;++k) half[k] += light[k];
+                    const float lambert = std::max(0.f,viscera::dot(normal,light));
+                    float glint = std::max(0.f,viscera::dot(normal,viscera::unit(half)));
+                    for (int i=0;i<5;++i) glint *= glint;
+                    const unsigned rgb = fragment.material == GoreMaterial::kIce ? 0xa6d5fau : viscera::tissue_rgb[face.material];
+                    float colour[3];
+                    for (int k=0;k<3;++k) {
+                        float channel = ((rgb >> (16-8*k)) & 255u) / 255.f;
+                        if (fragment.material == GoreMaterial::kIchor && face.material != 6)
+                            channel *= k == 1 ? 1.5f : .53f;
+                        colour[k] = std::min(1.f,scorch*(channel*channel*(.46f+.87f*lambert)*(1-.28f*dry)
+                                                + glint*(.42f-.37f*dry)));
+                    }
+                    uint32_t start = fragment_count;
+                    for (auto i : {face.a,face.b,face.c}) {
+                        Vertex& dst = fragments[fragment_count];
+                        if (!project(w[i].data(),anatomy_mesh.old[i].data(),dst,colour,chunk_fade)) {
+                            fragment_count = start;
+                            break;
+                        }
+                        dst.uv[0] = (1.5f+125*anatomy_mesh.uv[i][0])/kGoreAtlasWidth;
+                        dst.uv[1] = (97.5f+125*anatomy_mesh.uv[i][1])/kGoreAtlasHeight;
+                        ++fragment_count;
+                    }
+                }
+                if (!pass) opaque_count = fragment_count;
+                ++stats.gore_fragments;
+                continue;
+            }
             const unsigned nverts = hi_lod ? 12u : 6u;
             const uint8_t* indices = hi_lod ? shard_indices : oct_indices;
             const unsigned nfaces = hi_lod ? 20u : 8u;

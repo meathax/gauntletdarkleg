@@ -3,7 +3,6 @@
 #include "passport_index.h"
 #include "recomp.h"
 #include "save_profile.h"
-#include "scene_render/camera_rig_signal.h"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -126,8 +125,6 @@ void set_seat(int slot,const Seat &seat){
         seats[size_t(slot)]=seat;seats[size_t(slot)].set=true;
         profile::set_shown_name(slot,seat.name);
     }
-    const auto h=profile::find(seat.name);
-    gdl::scene_render::camrig::seed_zoom(slot,h?h->camera_zoom:1.0f);
 }
 void clear_seat(int slot){
     if(slot<0||slot>3)return;
@@ -136,14 +133,12 @@ void clear_seat(int slot){
         seats[size_t(slot)]=Seat{};
         profile::set_shown_name(slot,{});
     }
-    gdl::scene_render::camrig::seed_zoom(slot,1.0f);
 }
 void clear_seats(){
     {
         std::lock_guard lock(seat_mutex);seats.fill(Seat{});
         for(int p=0;p<4;++p)profile::set_shown_name(p,{});
     }
-    for(int p=0;p<4;++p)gdl::scene_render::camrig::seed_zoom(p,1.0f);
 }
 Seat seat(int slot){Seat s;get(slot,s);return s;}
 // The per-frame hooks and the input thread ask only for the flag or the name: no copy of the block to bring in.
@@ -180,18 +175,12 @@ bool apply_table(const std::vector<uint8_t> &t){
             for(int r=0;r<100&&profile::reserved_code(s.code);++r)next_code();   // bounded: never spin on a full table
         }
     }
-    std::array<std::string,4> names{};
     {
         std::lock_guard lock(seat_mutex);
         seats=std::move(next);
         for(int p=0;p<4;++p){
-            names[size_t(p)]=seats[size_t(p)].set?seats[size_t(p)].name:std::string();
             profile::set_shown_name(p,seats[size_t(p)].name);
         }
-    }
-    for(int p=0;p<4;++p){
-        const auto h=names[size_t(p)].empty()?std::nullopt:profile::find(names[size_t(p)]);
-        gdl::scene_render::camrig::seed_zoom(p,h?h->camera_zoom:1.0f);
     }
     return true;
 }
@@ -293,20 +282,13 @@ bool move_player(const Ram &ram,int from,int to){
     for(uint32_t p:{f,t}){ram.put32(kLatched+p*4u,0);ram.put32(kRepeat+p*4u,0);}
     const uint32_t in=ram.u32(kInGameWord);
     ram.put32(kInGameWord,(in&~(1u<<f))|(1u<<t));
-    std::string moved_names[2];
     {
         std::lock_guard lock(seat_mutex);
         std::swap(seats[size_t(from)],seats[size_t(to)]);
         for(int i=0;i<2;++i){
             const int p=i==0?from:to;
-            moved_names[i]=seats[size_t(p)].set?seats[size_t(p)].name:std::string();
-            profile::set_shown_name(p,moved_names[i]);
+            profile::set_shown_name(p,seats[size_t(p)].set?seats[size_t(p)].name:std::string());
         }
-    }
-    for(int i=0;i<2;++i){
-        const int p=i==0?from:to;
-        const auto h=moved_names[i].empty()?std::nullopt:profile::find(moved_names[i]);
-        gdl::scene_render::camrig::seed_zoom(p,h?h->camera_zoom:1.0f);
     }
     std::swap(last_block[size_t(from)],last_block[size_t(to)]);
     std::swap(injected[size_t(from)],injected[size_t(to)]);

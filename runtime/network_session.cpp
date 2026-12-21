@@ -81,9 +81,19 @@ bool NetworkSession::submit_local(std::uint64_t input_tick,const std::array<PadS
     error.clear();
     // Delay just shrank: this tick (and possibly a few more) already holds a local input.
     if(target<=last_local_target_)return true;
+    // A jump outside the retained window cannot be filled without losing an
+    // unconsumed tick. Reject it before queuing any part of the gap.
+    const auto next=role_==SessionRole::Host?next_host_tick_:next_take_tick_;
+    if(target==std::numeric_limits<std::uint64_t>::max()||
+       (target>=next&&target-next>=InputBuffer::kRetainedTicks)) {
+        error="local input is too far ahead of the session";
+        return false;
+    }
     // Delay grew (or first input after the neutral pre-fill): repeat this pad into the gap
     // so the host never waits for a tick nobody will send.
-    for(auto tick=last_local_target_+1;tick<=target;++tick) {
+    // A client catching up from authoritative ticks may already have consumed
+    // some or all of the gap. Never retransmit those samples as fresh input.
+    for(auto tick=std::max(next,last_local_target_+1);tick<=target;++tick) {
         for(unsigned player=0;player<kPlayers;++player) {
             if(!(local_players()&(1u<<player)))continue;
             // the host seats its own guests itself; a guest PC's extra seats count once the host's ticks carry them
@@ -143,12 +153,15 @@ bool NetworkSession::receive_host_tick(const std::vector<std::uint8_t>& bytes,st
         error="host cannot receive authoritative ticks";
         return false;
     }
-    const auto decoded=decode_tick(bytes);
+    auto decoded=decode_tick(bytes);
     if(!decoded) {
         error="malformed authoritative tick packet";
         return false;
     }
     if(decoded->tick<next_take_tick_){error.clear();return true;} // a redundant copy of a consumed tick
+    // Compare retransmissions in the same form we keep for simulation.
+    for(unsigned player=0;player<kPlayers;++player)
+        if(!(decoded->active_players&(1u<<player)))decoded->pads[player]={};
     auto it=std::lower_bound(authoritative_.begin(),authoritative_.end(),decoded->tick,
         [](const InputPacket& packet,std::uint64_t tick){return packet.tick<tick;});
     if(it!=authoritative_.end()&&it->tick==decoded->tick) {
@@ -160,11 +173,8 @@ bool NetworkSession::receive_host_tick(const std::vector<std::uint8_t>& bytes,st
         error="authoritative tick queue is full";
         return false;
     }
-    InputPacket packet=*decoded;
-    for(unsigned player=0;player<kPlayers;++player)
-        if(!(packet.active_players&(1u<<player)))packet.pads[player]={};
-    if(it==authoritative_.end())active_players_=packet.active_players; // copies may arrive out of order
-    authoritative_.insert(it,packet);
+    if(it==authoritative_.end())active_players_=decoded->active_players; // copies may arrive out of order
+    authoritative_.insert(it,*decoded);
     error.clear();
     return true;
 }

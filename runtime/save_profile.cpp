@@ -75,12 +75,6 @@ uint64_t checksum(const std::string &body){
     for(unsigned char c:body)hash=(hash^c)*1099511628211ull;
     return hash;
 }
-constexpr float kMinCameraZoom=0.25f,kMaxCameraZoom=4.0f;
-float sanitize_zoom(float z){
-    if(!std::isfinite(z)||!(z>0.0f))return 1.0f;
-    z=std::clamp(z,kMinCameraZoom,kMaxCameraZoom);
-    return std::fabs(z-1.0f)<5e-4f?1.0f:z;
-}
 std::string contents_locked(){
     std::ostringstream out;
     // from_chars reads plain decimal timestamps regardless of the UI locale.
@@ -88,8 +82,6 @@ std::string contents_locked(){
     if(!last_name.empty())out<<"last\t"<<last_name<<'\n';
     for(const auto &h:rows){
         out<<"hero\t"<<h.name<<'\t'<<h.initials<<'\t'<<h.code<<'\t'<<h.created<<'\t'<<h.used<<'\t'<<(h.pending?1:0)<<'\t'<<(h.block.empty()?std::string("-"):hex(h.block))<<'\n';
-        if(std::fabs(h.camera_zoom-1.0f)>=5e-4f)
-            out<<"# camera\t"<<h.name<<'\t'<<std::fixed<<std::setprecision(4)<<h.camera_zoom<<'\n';
     }
     for(const auto &r:retired)out<<"retired\t"<<r<<'\n';
     const auto body=out.str();
@@ -319,13 +311,7 @@ static bool load_locked(const std::filesystem::path &source){
                 continue; // legacy files may contain duplicate keys, keep the first
             }
             rows.push_back(std::move(h));
-        }else if(f.size()==3&&f[0]=="# camera"){
-            auto *h=find_locked(f[1]);
-            float z=1.0f;
-            std::istringstream zs(f[2]);
-            zs.imbue(std::locale::classic());
-            if(!h||!(zs>>z)||!(zs>>std::ws).eof()||!std::isfinite(z)||z<kMinCameraZoom||z>kMaxCameraZoom)return false;
-            h->camera_zoom=sanitize_zoom(z);
+        // Legacy # camera comments remain covered by the checksum but no longer affect play.
         }else if(!line.empty()&&line[0]!='#'&&line!="\r")return false;
     }
     if(expected.empty()?body.empty():expected!=std::to_string(checksum(body)))return false;
@@ -472,16 +458,6 @@ void touch(const std::string &name,bool continue_hero){
     if(h->used==used&&(!continue_hero||last_name==name)&&!unsaved())return;
     h->used=used;
     if(continue_hero)last_name=name;
-    ++changes;++version;
-    queue_locked();
-}
-void set_camera_zoom(const std::string &name,float zoom){
-    const float z=sanitize_zoom(zoom);
-    std::lock_guard lock(mutex);
-    auto *h=find_locked(normalize_name(name));
-    if(!h)return;
-    if(std::fabs(h->camera_zoom-z)<5e-4f&&!unsaved())return;
-    h->camera_zoom=z;
     ++changes;++version;
     queue_locked();
 }

@@ -238,9 +238,6 @@ public:
     // without a controller, with rumble off for that player or for that event group, or a pad without motors.
     // Requests arriving before the next pump() merge (the stronger motor values and the longer time win).
     void rumble(int player,float low,float high,unsigned ms,RumbleKind kind=RumbleHit);
-    // A player's turbo charged to tier 1..3 (rage 30, 60, full): the rising chime and a rumble tick (a double thump at
-    // full), any thread, played by pump(); no-op with turbo ready cues off for that player (rumble also needs rumble on).
-    void turbo_cue(int player,int tier);
 private:
     void audio_feeder_main();
     void push_audio_record(const uint32_t *header,size_t header_words,const uint32_t *payload,size_t payload_words);

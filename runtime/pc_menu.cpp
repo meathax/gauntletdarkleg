@@ -108,7 +108,7 @@ bool copy_tab_fields(gdl::PcSettings &to,const gdl::PcSettings &from,int tab){
         to.gamepad_devices=from.gamepad_devices;to.analog_deadzone=from.analog_deadzone;to.smooth_analog=from.smooth_analog;
         to.rumble=from.rumble;to.rumble_strength=from.rumble_strength;
         to.rumble_hits=from.rumble_hits;to.rumble_combat=from.rumble_combat;to.rumble_pickups=from.rumble_pickups;to.rumble_progress=from.rumble_progress;
-        to.hold_to_attack=from.hold_to_attack;to.turbo_cues=from.turbo_cues;
+        to.hold_to_attack=from.hold_to_attack;
         to.hold_to_attack_rate=from.hold_to_attack_rate;to.keys=from.keys;to.gamepad_bindings=from.gamepad_bindings;
         to.operator_keys=from.operator_keys;to.operator_pad=from.operator_pad;to.axis_deadzone=from.axis_deadzone;
         to.stick_sensitivity=from.stick_sensitivity;to.joystick_mode=from.joystick_mode;
@@ -242,7 +242,7 @@ void copy_preview_fields(gdl::PcSettings &to,const gdl::PcSettings &from){
     X("hd_world_textures",hd_world_textures) X("hd_hud_textures",hd_hud_textures) X("hd_movies",hd_movies) X("gore",gore) \
     X("colour_assist",colour_assist) X("hud_opacity",hud_opacity) X("menu_high_contrast",menu_high_contrast)
 #define GDL_MENU_PLAYER_FIELDS(X) \
-    X("p.device",gamepad_devices) X("p.threshold",analog_deadzone) X("p.hold",hold_to_attack) X("p.turbo",turbo_cues) X("p.hold_rate",hold_to_attack_rate) \
+    X("p.device",gamepad_devices) X("p.threshold",analog_deadzone) X("p.hold",hold_to_attack) X("p.hold_rate",hold_to_attack_rate) \
     X("p.rumble",rumble)
 
 std::string shown(const std::string &v){return v.empty()?std::string("(empty)"):v;}
@@ -1649,7 +1649,6 @@ struct PcMenu::Impl {
                 float percent=100.0f*s.analog_deadzone[player]/32767.0f;
                 field(width,[&]{if(ImGui::SliderFloat("##threshold",&percent,0.0f,3000000.0f/32767.0f,"%.0f%%",ImGuiSliderFlags_AlwaysClamp))s.analog_deadzone[player]=std::clamp(int(std::lround(percent*32767.0f/100.0f)),0,30000);});
             },"p.threshold");
-            row("Turbo ready cues","Flash the gauge, chime and rumble at each turbo charge level.",[&](float){if(ui::toggle("##turbocues",s.turbo_cues[player]))s.turbo_cues[player]=!s.turbo_cues[player];},"p.turbo");
             row("Hold Fight to repeat","Automatically repeats attacks while Fight is held down.",[&](float){if(ui::toggle("##hold",s.hold_to_attack[player]))s.hold_to_attack[player]=!s.hold_to_attack[player];},"p.hold");
             if(s.hold_to_attack[player])row("Repeat rate","Attacks per second while Fight is held.",[&](float width){
                 int rate=int(s.hold_to_attack_rate[player]);
@@ -1657,7 +1656,12 @@ struct PcMenu::Impl {
             },"p.hold_rate");
 #ifdef _WIN32
             section("First person");
-            note("Solo, split or online   D-pad Up  Toggle view     RT  Attack     LT  Turbo     B  Magic",ui::palette().secondary);
+            const auto &pad=s.gamepad_bindings[player];
+            if(std::find(s.operator_pad.begin(),s.operator_pad.end(),"dpad_up")!=s.operator_pad.end())
+                note("Clear the D-pad Up cabinet binding to enable first person on all controllers.",ui::palette().secondary);
+            else if(std::find(pad.begin(),pad.end(),"dpad_up")!=pad.end())
+                note("Clear this player's D-pad Up binding to enable first person.",ui::palette().secondary);
+            else note("Solo, split or online   D-pad Up  Toggle view     RT  Attack     LT  Turbo     B  Magic",ui::palette().secondary);
             note("A  Send companions     X  Recall     Y  Buy health (default)",ui::palette().secondary);
             setting_row("look_sensitivity","Right stick sensitivity","Adjust turning speed. Small movements still give precise aim.",[&](float width){
                 field(width,[&]{ImGui::SliderFloat("##look_speed",&s.look_sensitivity,25,250,"%.0f%%",ImGuiSliderFlags_AlwaysClamp);});

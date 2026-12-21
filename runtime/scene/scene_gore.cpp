@@ -6,6 +6,7 @@
 #include "scene_geometry.h"
 #include "gore_motion.h"
 #include "gore_ground.h"
+#include "viscera.h"
 
 #include <algorithm>
 #include <cmath>
@@ -185,24 +186,11 @@ uint8_t shape_for_enemy(uint32_t kind, GoreMaterial material) {
     }
 }
 
-constexpr float kBloodSprayScale = 0.60f;   // 40% reduction in enemy blood/fluid spray across all levels
+constexpr float kBloodSprayScale = 0.50f;
 
 unsigned scale_spray(unsigned n, unsigned min_val = 1u) {
     if (!n) return 0u;
-    return std::max(min_val, (n * 3u + 2u) / 5u);
-}
-
-unsigned spray_amount_for(unsigned base, GoreLevel level) {
-    switch (level) {
-        // 60% of amount_for at every level (0.75x / 1.2x / 2.1x / 4.5x / 6x); keeps solid fragments untouched.
-        case GoreLevel::kLow: return (base * 3u + 2u) / 4u;
-        case GoreLevel::kMedium: return (base * 6u + 2u) / 5u;
-        case GoreLevel::kHigh: return (base * 21u + 5u) / 10u;
-        case GoreLevel::kExtreme: return (base * 9u + 1u) / 2u;
-        case GoreLevel::kCarnage: return base * 6u;
-        case GoreLevel::kOff: return 0;
-    }
-    return 0;
+    return std::max(min_val, static_cast<unsigned>(n * kBloodSprayScale + 0.5f));
 }
 
 unsigned amount_for(unsigned base, GoreLevel level) {
@@ -251,18 +239,13 @@ GoreProfile profile(const char* name, GoreMaterial material, std::array<float, 3
 } // namespace
 
 // Final valid pose of each tracked boss (copies of its drawn objects, refreshed every capture while it lives),
-// its creature-layout body at the kill, and the objects of a finale fired in this capture.
+// its creature-layout body at the kill.
 struct BossPoseStore {
     std::array<std::vector<SceneObject>, 8> pose;
     std::array<std::array<uint8_t, 0x368>, 8> body{};
     std::vector<SceneObject> final_pose;   // the pose of the pending finale
-    std::vector<SceneObject> fired;        // boss_pose_objects(): the parts of this capture's boss_dismember_events
 };
 
-std::span<const SceneObject> GoreTracker::boss_pose_objects() const {
-    if (!boss_store_) return {};
-    return boss_store_->fired;
-}
 
 void GoreTracker::pose_nodes(std::vector<uint32_t>& out) const {
     for (const Creature& c : creatures_)
@@ -353,7 +336,7 @@ void GoreTracker::add_limb_bleed(std::span<const LimbBleed> bleed, GoreState& ou
         const bool cauterised = p.material == GoreMaterial::kCharred;
         uint32_t random = b.seed ? b.seed : 1u;
         const float scale = std::min(clamp_scale(b.height) * p.scale, 5.0f);
-        const float lift = std::min(std::sqrt(scale), 1.38f);
+        const float lift = kGoreLaunchLift * std::min(std::sqrt(scale), 1.38f);
         auto rest_pool = [&](const float at_pos[3], float angle, float stretch, float alpha, float size, float grow, float delay) {
             if (b.falls) return;
             GorePool pool;
@@ -726,8 +709,8 @@ void GoreTracker::add_limb_bleed(std::span<const LimbBleed> bleed, GoreState& ou
 }
 
 bool gore_dismembers(uint32_t enemy_kind) {
-    // Every non-boss creature type 0..29 (including Golem, Death, Gargoyle, Statue). Bosses (30..40) never break apart.
-    return enemy_kind < 30;
+    // Garm's second form uses a creature slot on the Battle H4 boss map.
+    return enemy_kind < 30 && enemy_kind != 24;
 }
 
 const GoreProfile& gore_profile(uint32_t enemy_kind) {
@@ -804,11 +787,9 @@ void GoreTracker::clear_level() {
     fx_ids_ = 0;
     steps_ = {};
     finale_ = BossFinale{};
-    boss_dismember_.clear();
     if (boss_store_) {
         for (auto& p : boss_store_->pose) p.clear();
         boss_store_->final_pose.clear();
-        boss_store_->fired.clear();
     }
     have_level_ = false;
 }
@@ -851,8 +832,6 @@ void GoreTracker::observe(const GuestRam& ram, const FrameState& frame, GoreStat
                           std::span<const SceneObject> objects) {
     dismember_.clear();
     dismembered_nodes_.clear();
-    boss_dismember_.clear();
-    if (boss_store_) boss_store_->fired.clear();
     const uint32_t game_state = ram.u32(G_GAME_STATE);
     if ((level_ == GoreLevel::kOff && !enhancements_) || game_state != 0x400Fu) {
         if ((level_ == GoreLevel::kOff && !enhancements_) || (game_state & 0x4000u) == 0) clear_level();
@@ -915,7 +894,7 @@ void GoreTracker::observe(const GuestRam& ram, const FrameState& frame, GoreStat
     }
     // before the creature loop below updates creatures_: a spawn is matched to a creature that is new this frame
     if (enhancements_ & kSummoningEffects) observe_generators(ram, frame, count);
-    if ((level_ != GoreLevel::kOff || (enhancements_ & kDismemberment)) && count && !objects.empty()) {
+    if (dismembers() && count && !objects.empty()) {
         // The creature node can be an invisible parent of several independent draw meshes.
         std::array<std::pair<uint32_t, unsigned>, 25> roots;
         std::array<std::pair<uint32_t, unsigned>, 50> aux_nodes;
@@ -1037,10 +1016,10 @@ void GoreTracker::observe(const GuestRam& ram, const FrameState& frame, GoreStat
                                      : began_death && !previous.death_seen);
         // Also catch enemies first seen already entering state 10 (e.g. one-shot on spawn frame, or scrolled into
         // view mid-death) so no qualifying enemy can ever play its death animation instead of breaking apart!
-        const bool newly_dying_unseen = current && state == 10 && !previous.dismembered && !previous.death_seen &&
-                                        gore_dismembers(kind) && (enhancements_ & kDismemberment);
+        const bool newly_dying_unseen = current && state == 10 && poses[i].count && !previous.dismembered && !previous.death_seen &&
+                                        gore_dismembers(kind) && dismembers();
         const bool late_dismember = current && state == 10 && !previous.dismembered &&
-                                    gore_dismembers(kind) && (enhancements_ & kDismemberment) &&
+                                    gore_dismembers(kind) && dismembers() &&
                                     (poses[i].count >= 1 || previous.pose.count >= 1);
         const bool trigger_death = (previous.seen && !previous.death_seen && (killed || vanished_in_death)) ||
                                    newly_dying_unseen;
@@ -1148,22 +1127,16 @@ void GoreTracker::observe(const GuestRam& ram, const FrameState& frame, GoreStat
         }
         const bool dismember_vanished = vanished_in_death &&
             (previous.health <= 0.0f || frame.game_time - previous.blow_time < 0.50f);
-        const bool want_dismember = (enhancements_ & kDismemberment) && !previous.dismembered &&
+        const bool want_dismember = dismembers() && !previous.dismembered &&
             ((previous.seen && !previous.death_seen && (killed || dismember_vanished)) ||
              newly_dying_unseen || late_dismember);
-        if ((trigger_death || want_dismember) && (level_ != GoreLevel::kOff || (enhancements_ & kDismemberment))) {
+        if ((trigger_death || want_dismember) && dismembers()) {
             for (unsigned j = 0; j < previous.pose.count; ++j)
                 state_.departing_parts.push_back(previous.pose.parts[j].identity);
             if (previous.shadow_identity) state_.departing_parts.push_back(previous.shadow_identity);
             if (previous.extra_identity) state_.departing_parts.push_back(previous.extra_identity);
         }
-        if (trigger_death && level_ != GoreLevel::kOff) {
-            // a death already sequenced under this identity (seen again on a later capture) spawns nothing twice
-            if (!duplicate)
-                spawn_death(ram, frame, i, poses[i].count ? poses[i] : previous.pose,
-                            frame.game_time - previous.blow_time < 0.5f ? previous.blow : GoreBlow{},
-                            death_style, death_energy, sequence);
-        } else if (trigger_death && !(killed && (enhancements_ & kDeathSpectacle))) {
+        if (trigger_death && level_ == GoreLevel::kOff && !(killed && (enhancements_ & kDeathSpectacle))) {
             // Even when gore is Off, emit the kamikaze barrel-carrier detonation event (AI 0x12, negated to -0x12 by EnemyUnlink)
             // (a kill with the death spectacle on gets it from spawn_death below: never two detonations for one death)
             auto rec_word = [&](unsigned offset) {
@@ -1190,6 +1163,7 @@ void GoreTracker::observe(const GuestRam& ram, const FrameState& frame, GoreStat
                 state_.bursts.push_back(kb);
             }
         }
+        const DismemberEvent* split = nullptr;
         if (want_dismember) {
             // Prefer the enemy's clean living pose right before death (previous.pose) so its body splits directly
             // from its combat stance with zero death-animation pose or white death flash; fall back to poses[i].
@@ -1275,8 +1249,7 @@ void GoreTracker::observe(const GuestRam& ram, const FrameState& frame, GoreStat
                     ev.event_id = have_ctx ? next_ctx.id : 0u;
                     ev.separation = have_ctx && gore_budget(level_).signature ? dp.separation + next_ctx.wave_delay : 0.0f;
                 }
-                const bool articulated_rig = real_parts >= 4; // Golem (14-18 parts), Garm2 (13 parts): already individual real limbs!
-                unsigned split_parts = 0;
+                const bool articulated_rig = real_parts >= 4;
                 if (!scratch_mesh_) scratch_mesh_ = std::make_shared<Mesh>();
                 Mesh& mesh = *scratch_mesh_;
                 for (unsigned j = 0; j < dpose.count; ++j) {
@@ -1322,7 +1295,7 @@ void GoreTracker::observe(const GuestRam& ram, const FrameState& frame, GoreStat
                         }
                         limb_split(mesh, pieces >= 2 ? pieces : 1u, nullptr, ev.piece[slot], ev.wound[slot]);
                         std::copy_n(ev.piece[slot][0], 3, local);
-                        if (pieces >= 2) { ev.splits[slot] = static_cast<uint8_t>(pieces); ++split_parts; }
+                        if (pieces >= 2) ev.splits[slot] = static_cast<uint8_t>(pieces);
                     }
                     for (unsigned a = 0; a < 3; ++a)
                         ev.center[a] += part.world[9 + a] + (use_prev ? ev.shift[a] : 0.0f) +
@@ -1332,6 +1305,7 @@ void GoreTracker::observe(const GuestRam& ram, const FrameState& frame, GoreStat
                 if (ev.count) for (unsigned a = 0; a < 3; ++a) ev.center[a] /= static_cast<float>(ev.count);
                 if (ev.count >= 1) {
                     dismember_.push_back(ev);
+                    split = &dismember_.back();
                     state_.combat_sounds |= GoreBurstSplat;
                     // a sequenced death sounds through its staged destruction cues instead (no double burst)
                     if (!sequence && !duplicate) gdl::push_gore_cue("BLOOD_BURST", ev.center, frame.game_time);
@@ -1339,11 +1313,21 @@ void GoreTracker::observe(const GuestRam& ram, const FrameState& frame, GoreStat
                 }
             }
         }
+        if (trigger_death && level_ != GoreLevel::kOff && !duplicate) {
+            // The limbs use the last living pose shifted to the interpolated death instant.
+            DeathPose launch = (split && split->use_prev_pose) || !poses[i].count ? previous.pose : poses[i];
+            if (split && split->use_prev_pose)
+                for (unsigned j = 0; j < launch.count; ++j)
+                    for (unsigned a = 0; a < 3; ++a) launch.parts[j].world[9+a] += split->shift[a];
+            spawn_death(ram, frame, i, launch,
+                        frame.game_time - previous.blow_time < 0.5f ? previous.blow : GoreBlow{},
+                        death_style, death_energy, sequence, split);
+        }
         // NEVER show the enemy's death animation when dismemberment is enabled and a dismemberment event was emitted:
         // hide the entire creature node subtree (and shadow/extra nodes) immediately as soon as it dismembers, for
         // every frame until EnemyDelete clears the slot. If no real 3D mesh parts were available to throw (e.g. a pure
         // 2D billboard slime or empty pose), leave the original visible rather than hiding it with zero pieces.
-        const bool hide_dying_body = current && (enhancements_ & kDismemberment) && gore_dismembers(kind) &&
+        const bool hide_dying_body = current && dismembers() && gore_dismembers(kind) &&
                                      previous.dismembered;
         if (hide_dying_body) {
             if (node) hidden_roots.push_back(node);
@@ -2123,7 +2107,7 @@ static GorePlume death_plume(const DestructionProfile& dp, GoreMaterial material
 
 void GoreTracker::spawn_death(const GuestRam& ram, const FrameState& frame, unsigned slot,
                              const DeathPose& pose, const GoreBlow& blow,
-                             DeathStyle style, float energy, const DeathSequence* sequence) {
+                             DeathStyle style, float energy, const DeathSequence* sequence, const DismemberEvent* split) {
     const uint32_t cr = G_CREATURES + slot * kCreatureSize;
     // Retirement can erase the guest record before capture. Keep the last living identity.
     const bool retired = ram.u32(cr + 0x9Cu) == 0 || slot >= ram.u32(G_CREATURE_COUNT);
@@ -2208,12 +2192,48 @@ void GoreTracker::spawn_death(const GuestRam& ram, const FrameState& frame, unsi
     Point center{};
     uint32_t sample_rng = random;
     unsigned fractures = 0;
+    const bool insect = kind == 0 || kind == 9 || kind == 12;
+    const bool anatomy = level_ != GoreLevel::kOff && !boss_kill && gore_dismembers(kind) &&
+        ((base.material == GoreMaterial::kFlesh && kind != 22) || insect);
+    std::vector<LimbPieceIn> organs_pose;
+    float facing = 0;
+    size_t body_triangles = 0;
     Mesh mesh;
     for (unsigned i = 0; i < pose.count; ++i) {
         const PosePart& part = pose.parts[i];
         if (part.billboard_card) continue;
         if (ram.u32(G_MODEL_BASE + 4 * part.model) != part.model_base ||
             !decode_lod(ram, part.model, part.lodrec, mesh) || mesh.tris.empty()) continue;
+        if (anatomy) {
+            body_triangles += mesh.tris.size();
+            if (organs_pose.empty()) facing = std::atan2(part.world[6], part.world[8]);
+            unsigned pieces = 1;
+            if (split) {
+                for (unsigned j = 0; j < split->count; ++j)
+                    if (split->parts[j] == part.identity) pieces = std::max(1u, unsigned(split->splits[j]));
+                if (split->bomb_stripped) limb_strip_bomb(mesh);
+            } else if (pose.count <= 2) {
+                pieces = limb_piece_count(mesh.tris.size(), explosive, false, false);
+            }
+            const auto analysis = limb_analyse(mesh, std::max(1u, pieces));
+            const float sc = std::hypot(part.world[0], part.world[1], part.world[2]);
+            for (unsigned j = 0; j < analysis->used; ++j) {
+                const auto& s = analysis->shape[j];
+                LimbPieceIn in;
+                mat_xform(part.world, s.com, in.com);
+                mat_rotate(part.world, s.axis, in.axis);
+                if (!(sc > 1e-6f && std::isfinite(sc)) ||
+                    !std::isfinite(in.com[0] + in.com[1] + in.com[2])) continue;
+                for (int k = 0; k < 3; ++k) {
+                    in.axis[k] /= sc;
+                    in.ext[k] = sc * s.ext[k];
+                }
+                in.mass = s.volume * sc * sc * sc;
+                in.from_split = pieces > 1;
+                in.split_torso = in.from_split && j == 0;
+                organs_pose.push_back(in);
+            }
+        }
         const size_t samples = std::min<size_t>(4, mesh.tris.size());
         for (size_t j = 0; j < samples && surface_count < surface.size(); ++j) {
             const size_t first = j * mesh.tris.size() / samples;
@@ -2295,7 +2315,7 @@ void GoreTracker::spawn_death(const GuestRam& ram, const FrameState& frame, unsi
     // Very tall bosses already scale with their height; keep their remains inside the arena.
     const float scale = std::min(clamp_scale(height) * p.scale, 5.0f);
     // Bigger bodies throw remains wider, but not up into the overhead camera.
-    const float lift = std::min(std::sqrt(scale), 1.35f);
+    const float lift = kGoreLaunchLift * std::min(std::sqrt(scale), 1.35f);
     // Anchor at the interpolation midpoint (game_time - 0.5 * dt) so blood erupts on the exact half-frame the
     // living body splits apart instead of waiting until the next logic capture (zero shift when dt == 0).
     const float now = frame.game_time - std::clamp(frame.dt, 0.0f, 0.05f) * 0.5f;
@@ -2346,6 +2366,8 @@ void GoreTracker::spawn_death(const GuestRam& ram, const FrameState& frame, unsi
         style_up *= resp.up * (sig ? dp.up * (1.0f - 0.55f * dp.low) : 1.0f);
         if (sig && (dp.accents & accent::kRibbons)) extra_ribbons += 2u;
     }
+    // Bound stacked style and energy bonuses while retaining the full outward impulse.
+    style_up = std::min(style_up, 1.20f / death_e);
     const float t_sep = now + (sig ? dp.separation + stagger : 0.0f);   // primary separation, 40-100 ms after the hit
     const GoreFluid fluid = fluid_of(p.material, kind);
     GorePool pool;
@@ -2423,7 +2445,7 @@ void GoreTracker::spawn_death(const GuestRam& ram, const FrameState& frame, unsi
         drop.material = p.material;
         state_.drops.push_back(drop);
     };
-    const unsigned drops = liquid ? (spray_amount_for(p.drops, detail) * 4u + 1u) / 3u : 0u;
+    const unsigned drops = liquid ? (scale_spray(amount_for(p.drops, detail)) * 4u + 1u) / 3u : 0u;
     // Half the liquid bursts out at once; the rest spurts in weakening arterial geyser pulses.
     const unsigned burst_drops = cauterised ? drops : (drops + 1u) / 2u;
     for (unsigned i = 0; i < burst_drops; ++i) {
@@ -2499,8 +2521,8 @@ void GoreTracker::spawn_death(const GuestRam& ram, const FrameState& frame, unsi
 
     // When the enemy's real model dismembers into body parts, keep procedural chunks balanced with a few extra
     // meat/viscera gibs around the body centre alongside the severed limbs.
-    const bool dismembering = dismembers() && gore_dismembers(kind) && !boss_kill;
-    const unsigned base_fragments = amount_for(p.fragments, detail);
+    const bool dismembering = split && !boss_kill;
+    const unsigned base_fragments = (amount_for(p.fragments, detail) * 85u + 50u) / 100u;
     // A full Carnage multiplier on an already doubled ice profile can hide
     // every recognisable body part. Keep the large pieces and cap the filler.
     const unsigned ice_cap = !sig ? base_fragments + 4u : boss_kill ? 168u :
@@ -2612,6 +2634,8 @@ void GoreTracker::spawn_death(const GuestRam& ram, const FrameState& frame, unsi
                 if (rl > 1.0e-3f) { fragment.velocity[0] += -rz / rl * outward * 0.6f; fragment.velocity[2] += rx / rl * outward * 0.6f; }
             }
         }
+        // Light fragments can gain extra speed from mass scaling. Limit the rise to half a body height.
+        fragment.velocity[1] = std::min(fragment.velocity[1], std::sqrt(fragment.gravity * height));
         fragment.seed = random_next(random);
         fragment.shape = chunk_shape;
         fragment.material = chunk_mat;
@@ -2733,6 +2757,82 @@ void GoreTracker::spawn_death(const GuestRam& ram, const FrameState& frame, unsi
             puff.material = m;
             state_.bursts.push_back(puff);
             ++dust;
+        }
+    }
+
+    if (anatomy && state_.fragments.size() > first_chunk) {
+        VisceraPose body(kind, pos, height, facing, organs_pose, split ? split->center : center.data(),
+                         split ? split->anatomy : 0);
+        const size_t count = state_.fragments.size() - first_chunk;
+        unsigned index = 0;
+        // Inherit the same blast, spin and attack response without perturbing the particle RNG.
+        auto emit = [&](Organ organ, Point at, float radius, float mirror = 1.f) {
+            const bool replace = insect || is_ice;
+            GoreFragment g = state_.fragments[first_chunk + (replace ? (index+1)%count : index%count)];
+            g.bowel.reset();
+            g.organ = organ;
+            const float unit = organ == Organ::Brain || organ == Organ::Eye ? body.head_cm : body.cm;
+            g.cm = unit * mirror;
+            g.radius = radius * unit;
+            g.material = p.material;
+            g.shape = 6;
+            g.born = split ? now + split->separation : t_sep;
+            g.seed ^= 0x9e3779b9u * (index + 1);
+            // Diverge from the filler on the same path while retaining the attack direction.
+            const float angle = (random_unit(g.seed)-.5f)*.85f;
+            const float speed = .78f+.36f*random_unit(g.seed);
+            const float vx = g.velocity[0], vz = g.velocity[2];
+            g.velocity[0] = speed*(vx*std::cos(angle)-vz*std::sin(angle));
+            g.velocity[2] = speed*(vx*std::sin(angle)+vz*std::cos(angle));
+            g.velocity[1] *= .8f+.2f*random_unit(g.seed);
+            g.fall = false;
+            g.carrier = 0;
+            g.floor_y = pos[1] + kFragmentLift;
+            // Sparse rigs and retired poses can leave an estimated landmark in open air.
+            if (surface_count) {
+                float best = 0;
+                Point nearest = at;
+                for (unsigned j = 0; j < surface_count; ++j) {
+                    const auto& q = surface[j];
+                    float d = std::hypot(q[0]-at[0], q[1]-at[1], q[2]-at[2]);
+                    if (!j || d < best) { best = d; nearest = q; }
+                }
+                if (body_triangles < 4 || best > height * .27f) at = nearest;
+            }
+            std::copy_n(at.data(), 3, g.origin);
+            g.origin[1] = std::max(g.origin[1], g.floor_y + gore_rest_lift(g));
+            g.rotation[0] = body.horizontal ? 1.57f : 0;
+            g.rotation[1] = body.yaw;
+            g.rotation[2] = 0;
+            g.bounce = organ == Organ::Eye ? .49f : organ == Organ::Bowel ? .06f : .24f;
+            if (organ == Organ::Ribcage) for (float& v : g.velocity) v *= .72f;
+            if (ground_) ground_fragment(*ground_, g);
+            g.flight = gore_fragment_path(g).total;
+            if (organ == Organ::Bowel) g.bowel = solve_bowel(g, ground_);
+            // Keep shell and frozen shatter budgets intact.
+            if (replace && index + 1 < count) state_.fragments[first_chunk + index + 1] = g;
+            else state_.fragments.push_back(g);
+            ++index;
+        };
+        auto relative = [&](Point at, float x, float y, float z) {
+            return body.horizontal ? body.offset(at,x,-z,y) : body.offset(at,x,y,z);
+        };
+        emit(Organ::Bowel, body.abdomen, 6);
+        emit(Organ::Stomach, relative(body.abdomen, 4, 8, 1), 8);
+        emit(Organ::Heart, relative(body.chest, 2, 0, 4), 5);
+        if (!insect) emit(Organ::Brain, body.head, 7); // the brain mesh includes vertebrae
+        if (kind != 12) for (float s : {-1.f, 1.f})
+            emit(Organ::Eye, body.eye(s), 1.35f);
+        if (!insect) {
+            emit(Organ::Liver, relative(body.abdomen,-4,12,0), 9);
+            emit(Organ::Bladder, relative(body.abdomen,0,-10,2), 5);
+            emit(Organ::Ribcage, body.chest, 14);
+            for (int i = 0; i < 2; ++i) {
+                float s = i ? 1.f : -1.f;
+                emit(Organ::Kidney, relative(body.abdomen,s*6,5,-5), 4, -s);
+                emit(Organ::Lung, relative(body.chest,s*7,1,-1), 9, -s);
+                if (kind != 6) emit(Organ::Marrow, body.legs[i], 10);
+            }
         }
     }
 
@@ -2896,7 +2996,7 @@ void GoreTracker::spawn_hit_spray(const GuestRam& ram, const FrameState& frame, 
     const float height = std::isfinite(raw_height) ? std::clamp(raw_height, 0.4f, 10.0f) : 2.0f;
     const float scale = std::min(clamp_scale(height) * p.scale, 5.0f);
     // Bigger bodies throw remains wider, but not up into the overhead camera.
-    const float lift = std::min(std::sqrt(scale), 1.35f);
+    const float lift = kGoreLaunchLift * std::min(std::sqrt(scale), 1.35f);
     const float floor = body_f32(ram, cr, 0x30u);
     if (!std::isfinite(floor)) return;
     uint32_t random = 0x7F4A7C15u ^ (slot * 0x9E3779B9u) ^
@@ -2911,7 +3011,7 @@ void GoreTracker::spawn_hit_spray(const GuestRam& ram, const FrameState& frame, 
     const float weight = std::clamp(0.35f + severity, 0.35f, 1.35f);
     if (liquid) {
         const unsigned base = std::clamp(static_cast<unsigned>(p.drops * 0.42f * weight + 0.5f), 4u, 20u);
-        const unsigned count = std::max(2u, static_cast<unsigned>(static_cast<float>(spray_amount_for(base, level_) / 2u) * (1.0f + 0.35f * (spray_boost_ - 1.0f))));
+        const unsigned count = std::max(2u, static_cast<unsigned>(static_cast<float>(scale_spray(amount_for(base, level_)) / 2u) * (1.0f + 0.35f * (spray_boost_ - 1.0f))));
         for (unsigned i = 0; i < count; ++i) {
             // Tight high-velocity arterial exit-wound jet mixed with wider spray
             const bool jet = i < count / 2u;
@@ -3288,40 +3388,6 @@ void GoreTracker::fire_boss_finale(const GuestRam& ram, const FrameState& frame)
                           std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count());
     const DeathStyle style = ctx.style;
     spawn_death(ram, frame, slot, pose, finale_.blow, style, ctx.energy, seq);
-    if (dismembers() && pose.count) {
-        // The boss's real geometry breaks apart from its final valid pose (consumed through boss_dismember_events()).
-        DismemberEvent ev;
-        ev.kind = kind; ev.slot = slot; ev.blow = finale_.blow;
-        ev.height = ctx.height; ev.floor_y = ctx.floor_y;
-        ev.explosive = true; ev.overkill = true; ev.style = style; ev.energy = 1.25f;
-        ev.event_id = ctx.id; ev.anatomy = dp.anatomy; ev.signature = static_cast<uint8_t>(dp.signature);
-        ev.attack = ctx.attack; ev.intensity = 1.0f; ev.separation = dp.separation; ev.boss = true;
-        unsigned real = 0;
-        for (unsigned j = 0; j < pose.count; ++j) real += pose.parts[j].billboard_card ? 0u : 1u;
-        Mesh mesh;
-        for (unsigned j = 0; j < pose.count; ++j) {
-            const PosePart& part = pose.parts[j];
-            if (part.billboard_card) continue;
-            const unsigned k = ev.count++;
-            ev.parts[k] = part.identity;
-            float local[3] = {};
-            if (ram.u32(G_MODEL_BASE + 4 * part.model) == part.model_base &&
-                decode_lod(ram, part.model, part.lodrec, mesh) && !mesh.tris.empty()) {
-                unsigned pieces = real >= 4 ? (mesh.tris.size() >= 72 ? 2u : 0u)
-                    : std::min(4u, limb_piece_count(mesh.tris.size(), true, level_ >= GoreLevel::kExtreme, level_ == GoreLevel::kCarnage));
-                limb_split(mesh, pieces >= 2 ? pieces : 1u, nullptr, ev.piece[k], ev.wound[k]);
-                std::copy_n(ev.piece[k][0], 3, local);
-                if (pieces >= 2) ev.splits[k] = static_cast<uint8_t>(pieces);
-            }
-            for (unsigned a = 0; a < 3; ++a)
-                ev.center[a] += part.world[9 + a] + part.world[a] * local[0] + part.world[3 + a] * local[1] + part.world[6 + a] * local[2];
-        }
-        if (ev.count) {
-            for (float& c : ev.center) c /= static_cast<float>(ev.count);
-            boss_dismember_.push_back(ev);
-            store.fired = store.final_pose;
-        }
-    }
     body_ = nullptr;
 }
 
@@ -3556,6 +3622,7 @@ void GoreTracker::spawn_signature(const GuestRam& ram, const DeathSequence& seq,
         d.material = p.material;
         state_.drops.push_back(d);
     };
+    const float size_lift = std::min(std::sqrt(scale), 1.35f);
     auto chunk = [&](GoreMaterial m, const float colour[3], float radius, float speed, float up, float gravity, float born,
                      uint8_t element, uint8_t shape, const float* origin = nullptr) {
         GoreFragment f;
@@ -3650,7 +3717,7 @@ void GoreTracker::spawn_signature(const GuestRam& ram, const DeathSequence& seq,
                 d.born = now + stagger + delay;
                 d.origin[0] = exit[0] + bx * delay + d.velocity[0] * 0.07f;
                 d.origin[2] = exit[2] + bz * delay + d.velocity[2] * 0.07f;
-                d.origin[1] = exit[1] + 0.25f * lift;
+                d.origin[1] = exit[1] + 0.25f * size_lift;
                 d.velocity[0] *= 0.16f; d.velocity[2] *= 0.16f;
                 d.velocity[1] = -0.65f; d.radius *= 0.68f;
             }
@@ -3704,7 +3771,7 @@ void GoreTracker::spawn_signature(const GuestRam& ram, const DeathSequence& seq,
             mi.born = now + 0.10f + stagger; mi.life = 0.9f;
             mi.density = (0.35f + 0.2f * c.intensity) * kBloodSprayScale;
             const auto plume = death_plume(dp, p.material, c);
-            mi.radius *= plume.spread; mi.rise *= plume.lift;
+            mi.radius *= plume.spread; mi.rise *= plume.lift * kGoreLaunchLift;
             mi.density *= plume.density; mi.life *= plume.duration;
             mi.seed = random_next(random); mi.fluid = fluid;
             GoreFx::add(fx.mists, mi, GoreFx::kMaxMists);
@@ -3866,9 +3933,9 @@ void GoreTracker::spawn_signature(const GuestRam& ram, const DeathSequence& seq,
                 GoreFxSheet jet;
                 const float angle = std::atan2(bz, bx) + ((k & 1) ? -1.0f : 1.0f) * (0.8f + 0.22f * k);
                 std::copy_n(at, 3, jet.origin);
-                jet.velocity[0] = std::cos(angle) * 4.0f * lift * s;
+                jet.velocity[0] = std::cos(angle) * 4.0f * size_lift * s;
                 jet.velocity[1] = 3.5f * lift * s;
-                jet.velocity[2] = std::sin(angle) * 4.0f * lift * s;
+                jet.velocity[2] = std::sin(angle) * 4.0f * size_lift * s;
                 jet.width = 0.48f * scale * s; jet.spread = 0.42f;
                 jet.born = t; jet.life = 0.38f; jet.floor_y = floor_y;
                 jet.fluid = fluid; jet.seed = stage_seed(c, 0xA0u + k);

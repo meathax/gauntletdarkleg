@@ -798,39 +798,8 @@ public:
                         break;
                     }
 
-                    case TurboKind::RageAura: {
-                        // Crisp glowing floor aura ring (cell 13 monochrome, exact character/twin tint) scaling 30/60/100
-                        const uint8_t tier = std::clamp<uint8_t>(s.tier, 1u, 3u);
-                        const float pulse = 0.88f + 0.14f * std::sin(anim_t * (5.2f + 1.8f * static_cast<float>(tier)));
-                        const float base_r = (tier == 3u ? 4.3f : tier == 2u ? 3.65f : 3.05f) * st.scale;
-                        const float base_op = (tier == 3u ? 0.82f : tier == 2u ? 0.64f : 0.46f) * inten * pulse;
-                        push_ground(ground_lo, 13u, base_r, s.heading + anim_t * st.spin_rate * (0.75f + 0.25f * static_cast<float>(tier)),
-                                    prim_hdr, base_op, true, anim_t);
-                        // Tier 2+: counter-rotating accent/twin harmonic halo; Tier 3: subtle crystalline crown ring
-                        if (tier >= 2u || st.is_twin) {
-                            const float tw_op = (tier == 3u ? 0.60f : tier == 2u ? 0.42f : 0.30f) * inten * pulse;
-                            push_ground(ground_mid, 13u, base_r * (st.is_twin ? 1.24f : 0.82f),
-                                        s.heading - anim_t * st.spin_rate * 1.25f + 0.785f,
-                                        st.is_twin ? twin_hdr : acc_hdr, tw_op, true, anim_t + 1.4f);
-                        }
-                        if (tier >= 3u) {
-                            const float hi_pos[3] = {s.feet[0], s.feet[1] + 0.95f, s.feet[2]};
-                            push_ground(hi_pos, 15u, base_r * 0.92f, anim_t * st.spin_rate * 1.6f,
-                                        core_hdr, 0.34f * inten * pulse, true, anim_t + 2.3f);
-                        }
-                        // Punchy expanding pulse ring on 30/60/100 threshold crossing (onset)
-                        if (s.onset) trigger_pulse(s.key, 0.52f, (age > 0.0f && age < 0.52f) ? age : 0.0f);
-                        float p_age = -1.0f;
-                        if (find_pulse_age(s.key, p_age)) {
-                            const float pt = std::clamp(p_age / 0.52f, 0.0f, 1.0f);
-                            const float pe = 1.0f - (1.0f - pt) * (1.0f - pt);
-                            const float pr = (base_r * 0.85f) + (4.2f + 1.8f * static_cast<float>(tier)) * pe;
-                            const float pop = (1.0f - pt) * (1.0f - pt) * 0.88f;
-                            push_ground(ground_mid, 13u, pr, s.heading + p_age * 3.0f, core_hdr, pop, true, anim_t);
-                            push_ground(ground_mid, st.ring_cell, pr * 1.06f, -p_age * 2.2f, paint_hdr, pop * 0.65f, false, anim_t);
-                        }
+                    case TurboKind::RageAura:
                         break;
-                    }
 
                     case TurboKind::ComboSetup: {
                         // Dual-spiral harmonic floor seal (cell 14) uniting initiator & partner + midpoint pulse ring

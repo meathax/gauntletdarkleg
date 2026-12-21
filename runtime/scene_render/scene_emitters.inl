@@ -558,9 +558,6 @@ void gather_dynamic_lights(const GuestRam& ram, const SceneFrame& f, const ViewS
         float energy = 0.0f, range = scale * 4.0f, prio = 2.0f;
         switch (ts.kind) {
         case TurboKind::RageAura:
-            energy = (ts.tier >= 3u ? 2.15f : ts.tier == 2u ? 1.35f : 0.78f) * (ts.onset ? 1.55f : 1.0f) * ts.intensity;
-            range = scale * (ts.tier >= 3u ? 3.8f : ts.tier == 2u ? 3.0f : 2.3f);
-            prio = ts.tier >= 3u ? 2.4f : 1.6f;
             break;
         case TurboKind::TurboA:
             lpos[0] += fwd_x * 2.2f; lpos[2] += fwd_z * 2.2f;

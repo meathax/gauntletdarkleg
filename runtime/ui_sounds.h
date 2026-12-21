@@ -13,8 +13,7 @@
 
 namespace gdl {
 
-// Turbo1..3: a player's turbo charged to tier 1 (rage 30), 2 (60), 3 (full), rising and heavier each tier.
-enum class UiSound { Move, Select, Back, Join1, Join2, Join3, Join4, Turbo1, Turbo2, Turbo3, Count };
+enum class UiSound { Move, Select, Back, Join1, Join2, Join3, Join4, Count };
 
 // The samples of one sound: 48 kHz interleaved stereo float, peak below 0.2.
 std::vector<float> synthesise_ui_sound(UiSound sound);

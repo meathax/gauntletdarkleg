@@ -290,7 +290,7 @@
                 }
                 if (!near_magic) {
                     for (const TurboSite& ts : turbo_fx.sites()) {
-                        if (ts.kind == TurboKind::RageAura && ts.tier < 3u) continue;
+                        if (ts.kind == TurboKind::RageAura) continue;
                         if (ts.kind == TurboKind::ReflectArmor || ts.kind == TurboKind::SpeedBoost || ts.kind == TurboKind::Phoenix) continue;
                         const float tdx = w[0] - ts.pos[0], tdz = w[2] - ts.pos[2];
                         if (tdx * tdx + tdz * tdz <= 24.0f * 24.0f) { near_magic = true; break; }
@@ -492,7 +492,7 @@
         for (const TurboSite& ts : turbo_fx.sites()) {
             const TurboCharStyle& cs = turbo_char_style(ts.char_kind);
             if (ts.kind == TurboKind::FireShield || ts.kind == TurboKind::LightShield ||
-                (ts.kind == TurboKind::RageAura && ts.tier >= 3u) || ts.kind == TurboKind::ComboSetup) {
+                ts.kind == TurboKind::ComboSetup) {
                 const float aura_rgb[3] = {
                     ts.kind == TurboKind::FireShield ? 1.00f : (ts.kind == TurboKind::LightShield ? 0.34f : cs.primary_rgb[0]),
                     ts.kind == TurboKind::FireShield ? 0.42f : (ts.kind == TurboKind::LightShield ? 0.78f : cs.primary_rgb[1]),
@@ -501,7 +501,7 @@
                 const uint32_t tint = ts.kind == TurboKind::FireShield ? gdl::rt::kTintFire
                                     : ts.kind == TurboKind::LightShield ? gdl::rt::kTintWarp
                                     : (cs.base_class == 6 ? gdl::rt::kTintSwamp : (cs.base_class == 1 || cs.base_class == 5 ? gdl::rt::kTintWarp : gdl::rt::kTintFire));
-                list.add_turbo_aura(ts.feet, std::max(ts.radius, 3.4f), aura_rgb, tint, ts.intensity * (ts.kind == TurboKind::RageAura ? 0.65f : 0.90f));
+                list.add_turbo_aura(ts.feet, std::max(ts.radius, 3.4f), aura_rgb, tint, ts.intensity * 0.90f);
             }
             if (turbo_n < 16u) {
                 FogTurboInput& ti = turbo_in[turbo_n++];

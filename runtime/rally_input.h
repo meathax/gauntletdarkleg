@@ -14,7 +14,7 @@ struct RallyBindings {
     static constexpr std::array<SDL_Scancode,4> send_codes{{SDL_SCANCODE_T,SDL_SCANCODE_KP_6,SDL_SCANCODE_UNKNOWN,SDL_SCANCODE_UNKNOWN}};
     std::array<bool,4> keys{{true,true,false,false}};
     std::array<bool,4> send_keys{{true,true,false,false}};
-    std::array<bool,4> triggers{},send_triggers{};
+    std::array<bool,4> triggers{},send_triggers{},view_shortcut{};
 
     void resolve(const PcSettings &settings) {
         *this=RallyBindings{};
@@ -29,15 +29,16 @@ struct RallyBindings {
         };
         for(const auto &profile:settings.keys)reserve(profile);
         reserve(settings.operator_keys);
-        const auto resolve_trigger=[&](const char *name,auto &available){
+        const auto resolve_button=[&](const char *name,auto &available){
             if(std::find(settings.operator_pad.begin(),settings.operator_pad.end(),name)!=settings.operator_pad.end())return;
             for(unsigned c=0;c<4;++c){
                 const auto &bindings=settings.gamepad_bindings[c];
                 available[c]=std::find(bindings.begin(),bindings.end(),name)==bindings.end();
             }
         };
-        resolve_trigger("left_trigger",triggers);
-        resolve_trigger("right_trigger",send_triggers);
+        resolve_button("left_trigger",triggers);
+        resolve_button("right_trigger",send_triggers);
+        resolve_button("dpad_up",view_shortcut);
     }
 };
 

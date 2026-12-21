@@ -1014,7 +1014,7 @@ std::unique_ptr<Mesh> limb_submesh(const Mesh& mesh, uint8_t code, uint8_t limb_
 
 namespace {
 constexpr size_t kMaxLimbsCarnage = 480;   // Carnage keeps more remains (still bounded)
-constexpr size_t kMaxEventPieces = 96;     // one death (a boss rig) never spawns more pieces than this
+constexpr size_t kMaxEventPieces = 96;     // limit per articulated body
 
 bool carnage_level(GoreLevel level) { return static_cast<unsigned>(level) > static_cast<unsigned>(GoreLevel::kExtreme); }
 
@@ -1234,7 +1234,7 @@ void LimbTracker::spawn(const DismemberEvent& ev, const SceneObject& part, float
     l.velocity[0] = (out[0] * spread + ev.blow.dir[0] * push) * boost * piece_jitter;
     l.velocity[2] = (out[1] * spread + ev.blow.dir[1] * push) * boost * piece_jitter;
     l.velocity[1] = h * (0.85f + 1.50f * rel + 0.38f * std::max(0.0f, up_joint) + 0.62f * rnd(seed)) *
-                    boost * vy_scale * (0.90f + 0.20f * rnd(seed));
+                    boost * kGoreLaunchLift * vy_scale * (0.90f + 0.20f * rnd(seed));
     if (torso) {
         float tk = style == DeathStyle::kCleave ? 0.74f :
                    style == DeathStyle::kSkid ? 0.78f :
@@ -1584,14 +1584,7 @@ void LimbTracker::apply(const GoreTracker& gore, SceneFrame& f, const GuestRam& 
     carry(ram);
     const GroundProbe ground(ram);
 
-    const std::span<const SceneObject> boss_objects = gore.boss_pose_objects();
-    auto find_part = [&](uint64_t id, bool prefer_prev, bool boss) -> const SceneObject* {
-        if (boss) {     // a boss finale: its final valid pose was copied by the gore tracker
-            for (const SceneObject& o : boss_objects)
-                if (((uint64_t(o.generation) << 32) | o.node) == id) return &o;
-            const uint32_t target_node = static_cast<uint32_t>(id & 0xFFFFFFFFu);
-            for (const SceneObject& o : boss_objects) if (o.node == target_node) return &o;
-        }
+    auto find_part = [&](uint64_t id, bool prefer_prev) -> const SceneObject* {
         if (prefer_prev) {
             for (const SceneObject& o : prev_objects_)
                 if (((uint64_t(o.generation) << 32) | o.node) == id) return &o;
@@ -1627,8 +1620,7 @@ void LimbTracker::apply(const GoreTracker& gore, SceneFrame& f, const GuestRam& 
     std::vector<Pending> pend;
     std::vector<LimbPieceIn> ins;
     std::vector<LimbRole> roles;
-    const std::span<const DismemberEvent> lists[2] = {gore.dismember_events(), gore.boss_dismember_events()};
-    for (const std::span<const DismemberEvent>& list : lists) for (const DismemberEvent& ev : list) {
+    for (const DismemberEvent& ev : gore.dismember_events()) {
         uint32_t seed = 0x6D2B79F5u ^ (ev.kind * 0x9E3779B9u) ^ (ev.slot * 0x85EBCA6Bu) ^
                         limb_time_bits(now * 1000.0f) ^ serial_;
         if (!seed) seed = 1;
@@ -1636,7 +1628,7 @@ void LimbTracker::apply(const GoreTracker& gore, SceneFrame& f, const GuestRam& 
         pend.clear();
         ins.clear();
         for (unsigned j = 0; j < ev.count && j < kMaxPoseParts; ++j) {
-            const SceneObject* part = find_part(ev.parts[j], ev.use_prev_pose, ev.boss);
+            const SceneObject* part = find_part(ev.parts[j], ev.use_prev_pose);
             if (!part) continue;
             const unsigned pieces = ev.splits[j];
             const unsigned n = pieces >= 2 ? pieces : 1u;
@@ -1715,7 +1707,7 @@ void LimbTracker::apply(const GoreTracker& gore, SceneFrame& f, const GuestRam& 
             pend[i].info.mass_rel = (pend.size() >= 2 && mean > 0.0 && pend[i].mass > 0.0f)
                                         ? static_cast<float>(pend[i].mass / mean) : 0.0f;
         }
-        // a boss rig cut into very many pieces keeps its heaviest (most recognisable) ones
+        // Large rigs keep their heaviest, most recognisable pieces.
         std::vector<size_t> order(pend.size());
         std::iota(order.begin(), order.end(), size_t(0));
         if (order.size() > kMaxEventPieces) {
@@ -1724,16 +1716,7 @@ void LimbTracker::apply(const GoreTracker& gore, SceneFrame& f, const GuestRam& 
             std::sort(order.begin(), order.end());
         }
         for (size_t i : order) {
-            // A boss sheds its extremities ahead of the heavy central mass.
-            float delay = ev.separation;
-            if (ev.boss && cls.reliable) {
-                const auto role = roles[i];
-                if (torso_role(role)) delay += 0.38f;
-                else if (role == LimbRole::kHead) delay += 0.22f;
-                else if (role == LimbRole::kWing || role == LimbRole::kLeg)
-                    delay += 0.04f * float(i % 5);
-            }
-            spawn(ev, *pend[i].part, birth_time + delay, pend[i].seed, pend[i].piece, pend[i].wound, pend[i].code,
+            spawn(ev, *pend[i].part, birth_time + ev.separation, pend[i].seed, pend[i].piece, pend[i].wound, pend[i].code,
                   ram, ground, gore.level(), pend[i].info);
         }
     }

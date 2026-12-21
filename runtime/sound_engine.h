@@ -28,6 +28,7 @@ namespace gdl {
 struct SoundEngineStats {
     uint64_t events = 0, matched = 0, started = 0, skipped_retrigger = 0, skipped_chance = 0, stolen = 0;
     uint64_t boss_cues = 0;       // host-side boss cues raised by the move tap (silent ROAR/TAUNT moves)
+    uint64_t death_cues = 0;      // enemy deaths, independent of the number of accompanying layers
     uint64_t gore_cues = 0;       // host-side 3D HD gore/gib cues from Blood & Guts
     uint64_t footstep_cues = 0;   // host-side material-aware player gear & enemy footstep cues
     uint64_t idle_voice_cues = 0; // host-side random/ambient enemy vocalizations

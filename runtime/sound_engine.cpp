@@ -84,6 +84,7 @@ struct Clip {
 };
 
 struct Rule {
+    bool death_voice = false;
     std::string key, bank, name;
     bool replace = false, spatial = true;
     float gain = 1.f, pitch_var = 0.f, chance = 1.f, max_seconds = 3.f, delay = 0.f;
@@ -780,7 +781,12 @@ struct SoundEngine::Impl {
         clips = std::move(new_clips);
         rules = std::move(new_rules);
         by_key.clear();
-        for (size_t i = 0; i < rules.size(); ++i) by_key[rules[i].key].push_back(int(i));
+        for (size_t i = 0; i < rules.size(); ++i) {
+            auto &layers = by_key[rules[i].key];
+            // combat/pools.py puts the vocal first. Keep impacts and debris on ordinary limits.
+            rules[i].death_voice = rules[i].bank == "ENEMY_DEATH" && layers.empty();
+            layers.push_back(int(i));
+        }
         voices.clear();
         voices.reserve(kMaxVoices + 64);  // room for fading stolen voices without reallocating inside mix()
         bed_clips = std::move(new_bed_clips);
@@ -1180,7 +1186,8 @@ struct SoundEngine::Impl {
         x *= .85f * std::min(1.f, flat / 4.f);
         gl = std::sqrt(.5f * (1.f - x));
         gr = std::sqrt(.5f * (1.f + x));
-        const float atten = v.dramatic_blast
+        const float atten = rules[v.rule].death_voice ? std::max(.65f, 1.f / (1.f + std::max(0.f, dist - 18.f) / 48.f))
+            : v.dramatic_blast
             ? (1.f / (1.f + std::max(0.f, dist - 18.f) / 48.f))
             : (1.f / (1.f + std::max(0.f, dist - 8.f) / 25.f));
         // Smooth head shadow across the listener and the left/right plane.
@@ -1203,7 +1210,7 @@ struct SoundEngine::Impl {
     void start(int ri, const SoundEvent &e) {
         Rule &r = rules[size_t(ri)];
         if (r.clips.empty()) return;
-        if (std::fabs(e.game_time - r.last_time) < .03f) { ++st.skipped_retrigger; return; }
+        if (!r.death_voice && std::fabs(e.game_time - r.last_time) < .03f) { ++st.skipped_retrigger; return; }
         if (r.chance < 1.f && rand01() >= r.chance) { ++st.skipped_chance; return; }
         int pick = r.clips[size_t(rand01() * float(r.clips.size())) % r.clips.size()];
         if (r.clips.size() > 1 && pick == r.last_clip)
@@ -1244,7 +1251,7 @@ struct SoundEngine::Impl {
         }
         // A destruction layer never steals: when its rule or the engine is full it is left out instead.
         if (shape && (same >= kMaxPerRule || live >= kMaxVoices)) { ++st.skipped_retrigger; return; }
-        if (same >= kMaxPerRule) {
+        if (!r.death_voice && same >= kMaxPerRule) {
             steal(oldest_same); ++st.stolen; --live;
         }
         if (live >= kMaxVoices) {
@@ -1253,12 +1260,19 @@ struct SoundEngine::Impl {
             float victim_lvl = 1e30f;
             for (size_t i = 0; i < voices.size(); ++i) {
                 if (voices[i].fade_total) continue;
+                if (rules[voices[i].rule].death_voice) continue;
                 const float lvl = voices[i].started ? std::max(voices[i].gl, voices[i].gr) : voices[i].gain;
                 if (victim == SIZE_MAX || lvl < victim_lvl - 1e-4f ||
                     (std::fabs(lvl - victim_lvl) <= 1e-4f && voices[i].serial < voices[victim].serial)) {
                     victim = i;
                     victim_lvl = lvl;
                 }
+            }
+            if (victim == SIZE_MAX) {
+                if (!r.death_voice) return;
+                for (size_t i = 0; i < voices.size(); ++i)
+                    if (!voices[i].fade_total && (victim == SIZE_MAX || voices[i].serial < voices[victim].serial))
+                        victim = i;
             }
             if (victim != SIZE_MAX) { steal(victim); ++st.stolen; }
         }
@@ -1273,12 +1287,14 @@ struct SoundEngine::Impl {
         const float blast_boost = blast ? 1.8836f : 1.f;  // +5.5 dB louder, dramatic punch for barrel & combat explosions
         v.gain = r.gain * vol * blast_boost * std::pow(10.f, (rand01() - .5f) * 2.f / 20.f) * (shape ? shape->gain : 1.f);  // +-1 dB
         v.dramatic_blast = blast;
+        if (r.death_voice) v.gain *= 2.f;  // +6 dB over the accompanying impact, before the bus limiter
         v.spatial = r.spatial;
         v.has_pos = e.has_pos;
         if (e.has_pos) std::copy(e.pos, e.pos + 3, v.src);
         v.pos_addr = e.pos_addr;
         v.serial = ++serial;
         voices.push_back(v);
+        if (r.death_voice) ++st.death_cues;
         ++st.started;
     }
 
@@ -1295,6 +1311,9 @@ struct SoundEngine::Impl {
     // host voices, and only while a boss level is in play (G_BOSS_FIGHT names the first critter record).
     struct BossTap {
         bool primed = false;
+        uint32_t type[4]{};
+        float hp[4]{};
+        unsigned deaths = 0;
         int16_t move[4] = {-2, -2, -2, -2};
         float used[4] = {0, 0, 0, 0};
     } tap;
@@ -1319,10 +1338,20 @@ struct SoundEngine::Impl {
         const uint32_t level = r.u32(sound_tap::kLevel);
         const bool boss = r.u32(sound_tap::kGameState) == 0x400Fu && r.u32(kGsLoading) == 0 && level >= 0x1Eu && level <= 0x28u &&
                           r.u32(kBossFight) == kBossRec && r.u32(kBossRec) != 0;
+        tap.deaths = 0;
         if (!boss) { tap.primed = false; return; }
         const bool prime = !tap.primed;  // first sight of a fight (or of the map): learn the moves, raise nothing
         for (int i = 0; i < (level == 0x1F ? 4 : 1); ++i) {
             const uint32_t rec = kBossRec + uint32_t(i) * kRecStride, type = r.u32(rec);
+            // Boss bodies and Chimera heads use critter records, outside the normal creature array.
+            const float hp = r.f32(rec + 0x23Cu);
+            if (!prime && type && type == tap.type[i] && tap.hp[i] > 0.f && hp <= 0.f) {
+                const float pos[] = {r.f32(rec + 0x30), r.f32(rec + 0x34), r.f32(rec + 0x38)};
+                fire_death(level, pos, r.f32(sound_tap::kGameTime));
+                ++tap.deaths;
+            }
+            tap.type[i] = type;
+            tap.hp[i] = hp;
             const int16_t move = type ? r.s16(rec + 0x100) : int16_t(-1);
             const uint32_t used_tab = r.u32(rec + 0x1AC);
             const float used = move >= 0 && used_tab ? r.f32(used_tab + 4u * uint32_t(move)) : 0.f;
@@ -1480,7 +1509,21 @@ struct SoundEngine::Impl {
             "ICE_GRUNT", "ICE_DEMON", "DOG", "SKELETON", "GHOST", "ACID", "HAND", "IMP",
             "BRUTE", "STATUE", "GOLEM", "DEATH", "IT", "GARGOYLE"
         };
-        return kind < 30u ? kNames[kind] : nullptr;
+        static constexpr const char *bossVoices[] = {
+            "GARGOYLE", "WOLF", "GHOST", "SPIDER", "PLAGUE", "TROLL",
+            "GHOST", "SKELETON", "DEMON", "DEMON", "BRUTE"
+        };
+        return kind < 30u ? kNames[kind] : kind <= 40u ? bossVoices[kind - 30u] : "GRUNT";
+    }
+
+    void fire_death(uint32_t kind, const float *at, float gt) {
+        SoundEvent ev;
+        ev.bank = "ENEMY_DEATH"; ev.name = enemy_death_cue(kind); ev.game_time = gt;
+        if (at && std::isfinite(at[0]) && std::isfinite(at[1]) && std::isfinite(at[2])) {
+            ev.has_pos = true;
+            std::copy_n(at, 3, ev.pos);
+        }
+        if (!fire(ev.bank, ev.name, ev)) fire(ev.bank, "GRUNT", ev);
     }
 
     struct CreatureStepState {
@@ -1509,7 +1552,8 @@ struct SoundEngine::Impl {
         PlayerCache players[4]{};
         float last_enemy_step_t = -10.f;
         float next_idle_voice_t = -1.f;
-        float last_death_kind_t[30]{};
+        uint32_t kills[4]{};
+        bool tracking_kills[4]{};
         float last_hit_kind_t[30]{};
         float last_hit_any_t = -10.f;
         uint32_t last_level = 0xFFFFFFFFu;
@@ -1605,7 +1649,7 @@ struct SoundEngine::Impl {
         if (!in_play) {
             for (auto &c : world_tap.creatures) { c.valid = false; c.death_fired = false; c.node = 0; }
             for (auto &p : world_tap.players) { p.active = false; p.prev_t = -1.f; }
-            for (float &t : world_tap.last_death_kind_t) t = -10.f;
+            for (bool &active : world_tap.tracking_kills) active = false;
             for (float &t : world_tap.last_hit_kind_t) t = -10.f;
             world_tap.last_hit_any_t = -10.f;
             world_tap.next_idle_voice_t = -1.f;
@@ -1616,7 +1660,7 @@ struct SoundEngine::Impl {
             world_tap.last_level = level_id;
             for (auto &c : world_tap.creatures) { c.valid = false; c.death_fired = false; c.node = 0; }
             for (auto &p : world_tap.players) { p.prev_t = -1.f; p.run_ref = 0.f; p.speed = 0.f; p.last_step_t = -10.f; }
-            for (float &t : world_tap.last_death_kind_t) t = -10.f;
+            for (bool &active : world_tap.tracking_kills) active = false;
             for (float &t : world_tap.last_hit_kind_t) t = -10.f;
             world_tap.last_hit_any_t = -10.f;
             world_tap.last_enemy_step_t = -10.f;
@@ -1634,8 +1678,15 @@ struct SoundEngine::Impl {
         update_barrel_breaks(r, gt);
 
         // 1. Cache active players: position, hero class, heading and ground speed (run vs walk for their steps).
+        unsigned credited = 0;
         for (int p = 0; p < 4; ++p) {
             const uint32_t pl = kPlayers + uint32_t(p) * kPlayerStride;
+            const bool playing = r.u32(pl + 0xC8u) == 1;
+            const uint32_t kills = r.u32(pl + 0x1CCu);
+            const uint32_t delta = kills - world_tap.kills[p];
+            if (playing && world_tap.tracking_kills[p] && delta <= 25u) credited += delta;
+            world_tap.tracking_kills[p] = playing;
+            world_tap.kills[p] = kills;
             const uint32_t node = r.u32(pl + 0x0Cu);
             auto &pc = world_tap.players[p];
             pc.active = node != 0;
@@ -1677,57 +1728,33 @@ struct SoundEngine::Impl {
             wev.pos[0] = at[0]; wev.pos[1] = at[1]; wev.pos[2] = at[2];
             if (fire("WEAPON_IMPACT", wcue, wev)) world_tap.last_hit_any_t = gt;
         };
+        CreatureStepState retired[25];
+        unsigned retired_n = 0, observed = tap.deaths;
         for (uint32_t i = 0; i < 25u; ++i) {
             auto &cs = world_tap.creatures[i];
-            if (i >= count) {
-                if (has_host_deaths && cs.valid && !cs.death_fired && cs.health <= 0.f) {
-                    if (const char *dcue = enemy_death_cue(cs.kind)) {
-                        if (gt < world_tap.last_death_kind_t[cs.kind] || gt - world_tap.last_death_kind_t[cs.kind] >= 0.045f) {
-                            SoundEvent dev;
-                            dev.bank = "ENEMY_DEATH"; dev.name = dcue; dev.game_time = gt; dev.has_pos = true;
-                            dev.pos[0] = cs.x; dev.pos[1] = cs.y; dev.pos[2] = cs.z;
-                            fire_weapon_impact(dev.pos, true);
-                            if (fire("ENEMY_DEATH", dcue, dev)) world_tap.last_death_kind_t[cs.kind] = gt;
-                        }
-                    }
-                    cs.death_fired = true;
-                }
-                cs.valid = false;
-                continue;
-            }
             const uint32_t cr = kCreatures + i * kCreatureStride;
-            const uint32_t state = r.u32(cr + 0x9Cu);
+            const uint32_t state = i < count ? r.u32(cr + 0x9Cu) : 0;
             const uint32_t node = r.u32(cr + 0x04u);
             const float health = r.f32(cr + 0x1E4u);
             const uint32_t kind = r.u32(cr);
             const float pos[3] = {r.f32(cr + 0x2Cu), r.f32(cr + 0x30u), r.f32(cr + 0x34u)};
             const bool pos_ok = std::isfinite(pos[0]) && std::isfinite(pos[1]) && std::isfinite(pos[2]);
 
-            const bool entering_dying = (state == 10 && (!cs.death_fired || cs.node != node));
-            const bool killed_same = (cs.valid && !cs.death_fired && node != 0 && node == cs.node && !(health > 0.f));
-            const bool retired_dead = (cs.valid && !cs.death_fired && (state == 0 || node == 0) && cs.health <= 0.f);
-            if (has_host_deaths && (entering_dying || killed_same || retired_dead)) {
-                const uint32_t dkind = (entering_dying || killed_same) ? kind : cs.kind;
-                if (const char *dcue = enemy_death_cue(dkind)) {
-                    if (gt < world_tap.last_death_kind_t[dkind] || gt - world_tap.last_death_kind_t[dkind] >= 0.045f) {
-                        SoundEvent dev;
-                        dev.bank = "ENEMY_DEATH"; dev.name = dcue; dev.game_time = gt; dev.has_pos = true;
-                        if ((entering_dying || killed_same) && pos_ok) {
-                            dev.pos[0] = pos[0]; dev.pos[1] = pos[1]; dev.pos[2] = pos[2];
-                        } else {
-                            dev.pos[0] = cs.x; dev.pos[1] = cs.y; dev.pos[2] = cs.z;
-                        }
-                        fire_weapon_impact(dev.pos, true);
-                        if (fire("ENEMY_DEATH", dcue, dev)) world_tap.last_death_kind_t[dkind] = gt;
-                    }
-                }
+            const bool same = node == cs.node && kind == cs.kind;
+            if (cs.valid && (state == 0 || !node || !same)) retired[retired_n++] = cs;
+            if (has_host_deaths && state != 0 && (!cs.death_fired || !same) &&
+                (state == 10 || (cs.valid && same && node && health <= 0.f))) {
+                if (pos_ok) fire_weapon_impact(pos, true);
+                fire_death(kind, pos, gt);
+                ++observed;
                 cs.death_fired = true;
                 cs.node = node;
+                cs.kind = kind;
                 cs.valid = false;
                 continue;
             }
             if (state == 0 || state == 10 || node == 0 || !(health > 0.f)) {
-                if (state == 0 || node == 0) cs.death_fired = false;
+                if (state == 0 || (state != 10 && node == 0)) cs.death_fired = false;
                 cs.valid = false;
                 continue;
             }
@@ -1741,7 +1768,7 @@ struct SoundEngine::Impl {
                 idle_cands[idle_n++] = {cr, kind, {pos[0], pos[1], pos[2]}};
             }
 
-            if (!cs.valid || cs.node != node) {
+            if (!cs.valid || !same) {
                 cs.node = node; cs.kind = kind; cs.health = health;
                 cs.x = pos[0]; cs.y = pos[1]; cs.z = pos[2]; cs.accum = 0.f;
                 cs.valid = true; cs.death_fired = false;
@@ -1795,6 +1822,21 @@ struct SoundEngine::Impl {
                             ++st.footstep_cues;
                         }
                     }
+                }
+            }
+        }
+
+        // EnemyDelete clears HP even on a despawn. Only recover missing kills backed by
+        // player credit, after counting all visible deaths regardless of slot order.
+        if (has_host_deaths && credited <= 25u) {
+            for (unsigned i = 0; i + observed < credited; ++i) {
+                if (i < retired_n) {
+                    const auto &c = retired[i];
+                    const float at[] = {c.x, c.y, c.z};
+                    fire_weapon_impact(at, true);
+                    fire_death(c.kind, at, gt);
+                } else {
+                    fire_death(4, nullptr, gt);  // spawned and killed entirely between polls
                 }
             }
         }
@@ -3034,14 +3076,14 @@ void write_stats(const SoundEngineStats &s) {
     std::fprintf(file,
                  "polls %u rules %u clips %u clip_mb %.1f events %llu matched %llu started %llu retrigger_skips %llu "
                  "chance_skips %llu stolen %llu voices %u armed %d suppressed_indices %u dcs_plays %llu "
-                 "dcs_suppressed %llu dcs_unsynced %llu beds %u ambience_realm %d ambience_level 0x%X boss_cues %llu emitter_rules %u emitters %u emitter_shots %llu\n",
+                 "dcs_suppressed %llu dcs_unsynced %llu beds %u ambience_realm %d ambience_level 0x%X boss_cues %llu death_cues %llu emitter_rules %u emitters %u emitter_shots %llu\n",
                  polls, s.rules, s.clips, double(s.clip_bytes) / 1048576.0, (unsigned long long)s.events,
                  (unsigned long long)s.matched, (unsigned long long)s.started, (unsigned long long)s.skipped_retrigger,
                  (unsigned long long)s.skipped_chance, (unsigned long long)s.stolen, s.voices, int(s.armed),
                  s.suppressed_indices, (unsigned long long)dcs_suppression.plays.load(),
                  (unsigned long long)dcs_suppression.suppressed.load(), (unsigned long long)dcs_suppression.unsynced.load(),
                  s.beds, s.ambience_realm, unsigned(s.ambience_level), (unsigned long long)s.boss_cues,
-                 s.emitter_rules, s.emitters, (unsigned long long)s.emitter_shots);
+                 (unsigned long long)s.death_cues, s.emitter_rules, s.emitters, (unsigned long long)s.emitter_shots);
     std::fflush(file);
 }
 

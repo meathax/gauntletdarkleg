@@ -10,7 +10,7 @@
 
 Play the arcade version of **Gauntlet: Dark Legacy** natively on Windows, Linux, Steam Deck and macOS. Recruit AI companions, team up with friends, or explore the realms solo. On Windows, switch between the overhead camera and a first-person view through your hero’s eyes.
 
-**[Download v2.5](https://github.com/meathax/gauntletdarkleg/releases/tag/v2.5)** · [What’s new](#whats-new-in-v25) · [Installation and saves](#play)
+**[Download v2.6](https://github.com/meathax/gauntletdarkleg/releases/tag/v2.6)** · [What’s new](#whats-new-in-v26) · [Installation and saves](#play)
 
 ![Gauntlet: Dark Legacy Arcade Enhanced title screen with Multiplayer, Hall of Heroes and Achievements](docs/screenshots/readme/title-screen-menu.webp)
 
@@ -25,13 +25,15 @@ Play the arcade version of **Gauntlet: Dark Legacy** natively on Windows, Linux,
 > [!IMPORTANT]
 > Bring your own **Gauntlet Dark Legacy DL 2.52 arcade data**: the hard disk (`gauntdl.chd`, or a raw `gauntdl.img` dump) and the matching MAME ROM set `gauntdl.zip`. No original game data is included with this release — no disk image, ROMs, game art or audio — so you must provide your own legally obtained copy. First-run setup builds everything that needs it from your files.
 
-## What's new in v2.5
+## What's new in v2.6
 
-**Fast loading** now keeps the route map at normal speed and lets the announcer finish speaking before skipping the level intro movie and speeding up the rest of the load.
+- **Gore & combat effects (Windows).** Overhauled **Blood & Guts** with enemy splitting, pose-scaled anatomical gore, tighter blood/limb arcs, refined blood spray and stains, and boss exclusions. Removed turbo-ready player auras, rage pulse effects, and their HUD/chime/rumble cues.
+- **HD audio.** Enemy kills now play protected, louder HD death cries and recover previously missed kill cues.
+- **Camera, controls & netplay.** Each round starts at arcade camera height (keeping manual camera adjustments during play), custom D-pad bindings are preserved, and netplay bounds input gaps cleanly.
 
-### Controller defaults
+### Fast loading & controller defaults
 
-**Y** buys health by default. Use the **left stick** to move. The D-pad still navigates menus.
+**Fast loading** keeps the route map at normal speed and lets the announcer finish speaking before skipping the level intro movie and speeding up the rest of the load. **Y** buys health by default, the **left stick** moves, and the **D-pad** navigates menus.
 
 ### First person on Windows
 

@@ -132,12 +132,15 @@ bool InputBuffer::submit(const PlayerInputFrame& frame,std::string& error) {
         it=ticks_.insert(it,Entry{frame.tick});
     }
     if(it->present&(1u<<frame.player)) {
-        error.clear();return it->pads[frame.player].buttons==frame.pad.buttons&&
+        const bool same=it->pads[frame.player].buttons==frame.pad.buttons&&
             it->pads[frame.player].x==frame.pad.x&&it->pads[frame.player].y==frame.pad.y&&
             it->pads[frame.player].digital_buttons==frame.pad.digital_buttons&&
             it->pads[frame.player].connected==frame.pad.connected&&
             it->pads[frame.player].flags==frame.pad.flags&&
             it->pads[frame.player].eye_heading==frame.pad.eye_heading;
+        if(same)error.clear();
+        else error="conflicting input for player "+std::to_string(frame.player+1)+" at tick "+std::to_string(frame.tick);
+        return same;
     }
     it->pads[frame.player]=frame.pad;
     it->present|=std::uint16_t(1u<<frame.player);

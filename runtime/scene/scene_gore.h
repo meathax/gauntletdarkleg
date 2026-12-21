@@ -13,6 +13,9 @@
 
 namespace gdl::scene {
 
+// At fixed gravity, 70% upward speed gives 49% of the rise above the wound.
+inline constexpr float kGoreLaunchLift = 0.70f;
+
 class GuestRam;
 class GroundProbe;
 struct FrameState;
@@ -31,7 +34,7 @@ inline constexpr unsigned kProjectileFeedback = 128u;
 inline constexpr unsigned kKeepHeroWeapon = 256u;
 // Enemy generators telegraph their next spawn (glow, embers, converging ring) and spawned creatures materialise.
 inline constexpr unsigned kSummoningEffects = 512u;
-// Dying enemies (never bosses) break into their real model parts (scene_limbs.h).
+// Standalone body splitting when Blood & Guts is off (scene_limbs.h).
 inline constexpr unsigned kDismemberment = 1024u;
 inline constexpr unsigned kSceneEnhancementMask = 1983u;   // every bit except the retired 64u
 
@@ -82,6 +85,14 @@ struct GorePool {
 
 // Motion is closed form (see gore_motion.h): `flight` is the time until the chunk rests
 // (fragments) or first touches the floor (drops).
+// Order matches the Blender export in art_sources/viscera/sculpt.py.
+enum class Organ : uint8_t { None, Heart, Kidney, Liver, Brain, Eye, Lung, Stomach, Bladder, Ribcage, Marrow, Bowel };
+struct BowelTrack {
+    static constexpr unsigned nodes = 73, hz = 60;
+    using Frame = std::array<std::array<float, 3>, nodes>;
+    std::vector<Frame> frames; // relative to launch, shared by interpolated scene copies
+};
+
 struct GoreFragment {
     bool operator==(const GoreFragment&) const = default; // validate cached geometry
     float origin[3] = {}, velocity[3] = {};
@@ -96,6 +107,9 @@ struct GoreFragment {
     GoreMaterial material = GoreMaterial::kFlesh;
     uint32_t carrier = 0;
     bool fall = false;                 // no floor under its landing point (gore_ground.h): it drops out of the world
+    Organ organ = Organ::None;
+    float cm = 0;                      // signed for mirrored organs
+    std::shared_ptr<const BowelTrack> bowel;
 };
 
 struct GoreDrop {
@@ -315,7 +329,6 @@ struct DismemberEvent {
     AttackClass attack = AttackClass::kUnknown;
     float intensity = 0.0f;         // 0..1 visual overkill intensity
     float separation = 0.0f;        // seconds after the hit the primary separation is scheduled (0.04..0.10)
-    bool boss = false;              // a boss finale: parts are in GoreTracker::boss_pose_objects(), not the capture
 };
 // Enemy types whose models are cut into their real parts on death. Never bosses (types 30 and up).
 bool gore_dismembers(uint32_t enemy_kind);
@@ -363,19 +376,13 @@ public:
     void add_limb_impact(float time, const float pos[3], float speed, float mass, GoreMaterial material, bool breaks,
                          uint8_t contact);
     std::span<const DismemberEvent> dismember_events() const { return dismember_; }
-    // Boss finales (docs/NEXTGEN_GORE.md 3.5): fired only at the confirmed terminal disappearance of a boss's main
-    // record, never on phase changes, temporary disappearance or individual parts. Kept apart from
-    // dismember_events() because the parts no longer exist in the capture: they are the boss's final valid pose,
-    // copied into boss_pose_objects() (identities match DismemberEvent::parts). Empty unless kDismemberment.
-    std::span<const DismemberEvent> boss_dismember_events() const { return boss_dismember_; }
-    std::span<const SceneObject> boss_pose_objects() const;
     std::span<const uint32_t> dismembered_nodes() const { return dismembered_nodes_; }
     // Appends the node address of every creature part recorded by the last observe() (unsorted, may repeat). These
     // poses are the only ones a later capture's DismemberEvent with use_prev_pose names, so they bound what
     // LimbTracker must keep of this capture for find_part.
     void pose_nodes(std::vector<uint32_t>& out) const;
     uint64_t level_epoch() const { return epoch_; }
-    bool dismembers() const { return (enhancements_ & kDismemberment) != 0; }
+    bool dismembers() const { return level_ != GoreLevel::kOff || (enhancements_ & kDismemberment) != 0; }
     GoreLevel level() const { return level_; }
 
 private:
@@ -507,7 +514,6 @@ private:
     };
     BossFinale finale_;
     uint32_t boss_lives_ = 0;
-    std::vector<DismemberEvent> boss_dismember_;
     std::shared_ptr<BossPoseStore> boss_store_;   // final valid pose per boss slot (SceneObject copies)
     void fire_boss_finale(const GuestRam& ram, const FrameState& frame);
     std::array<BossTrack, 8> bosses_{};
@@ -523,7 +529,7 @@ private:
     void spawn_death(const GuestRam& ram, const FrameState& frame, unsigned slot,
                      const DeathPose& pose, const GoreBlow& blow,
                      DeathStyle style = DeathStyle::kRupture, float energy = 1.0f,
-                     const DeathSequence* sequence = nullptr);
+                     const DeathSequence* sequence = nullptr, const DismemberEvent* split = nullptr);
     void spawn_hit_spray(const GuestRam& ram, const FrameState& frame, unsigned slot,
                          float severity, const float wound[3], const GoreBlow& blow);
 };

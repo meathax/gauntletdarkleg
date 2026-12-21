@@ -483,7 +483,7 @@
             sj.push_back({&pso_mirror, kSpMirror}); sj.push_back({&pso_mirror_nocull, kSpMirrorNoCull});
         }
         if ((soft_on || spfx.soft) && opt.msaa > 1) sj.push_back({&pso_soft_depth, kSpSoftDepth});
-        sj.push_back({&pso_layer, kSpLayer}); sj.push_back({&pso_layer_add, kSpLayerAdd}); sj.push_back({&pso_down, kSpDown});
+        sj.push_back({&pso_layer, kSpLayer}); sj.push_back({&pso_down, kSpDown});
         sj.push_back({&pso_down_depth, kSpDownDepth}); sj.push_back({&pso_lo_exact, kSpLoExact}); sj.push_back({&pso_lo_exact_noz, kSpLoExactNoZ});
         sj.push_back({&pso_lo_refresh, kSpLoRefresh}); sj.push_back({&pso_ratio, kSpRatio}); sj.push_back({&pso_smooth, kSpSmooth});
         sj.push_back({&pso_apply, kSpApply});
@@ -672,7 +672,7 @@
         d.pRootSignature = root.get();
         const bool water_surface = kind == kSpWaterSurface || kind == kSpWaterSurfaceNoCull || kind == kSpWaterSurfaceZ || kind == kSpWaterSurfaceZNoCull;
         const bool mirror = kind == kSpMirror || kind == kSpMirrorNoCull;
-        const bool fullscreen = kind != kSpAccum && kind != kSpLayer && kind != kSpLayerAdd && kind != kSpLoExact && kind != kSpLoExactNoZ && kind != kSpMask && kind != kSpNodeMask && !water_surface && !mirror;
+        const bool fullscreen = kind != kSpAccum && kind != kSpLayer && kind != kSpLoExact && kind != kSpLoExactNoZ && kind != kSpMask && kind != kSpNodeMask && !water_surface && !mirror;
         ID3DBlob* v = fullscreen ? vs_post.get() : vs.get();
         ID3DBlob* p = (kind == kSpMask || kind == kSpNodeMask) ? ps_mask.get() : kind == kSpDeliver ? ps_deliver.get() : kind == kSpSmoke ? ps_smoke.get() : kind == kSpAccum ? ps_accum.get() :
                       kind == kSpDown ? ps_down.get() : kind == kSpDownDepth ? ps_down_depth.get() : kind == kSpRatio ? ps_ratio.get() :
@@ -784,12 +784,6 @@
             d.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_GREATER_EQUAL;
             b.BlendEnable = TRUE; b.SrcBlend = D3D12_BLEND_SRC_ALPHA; b.DestBlend = D3D12_BLEND_INV_SRC_ALPHA;
             b.SrcBlendAlpha = D3D12_BLEND_ONE; b.DestBlendAlpha = D3D12_BLEND_INV_SRC_ALPHA;
-            if (kind == kSpLayerAdd) {
-                // turbo cues: light added over the HUD in the layer (premultiplied: colour x alpha added, coverage kept, so the
-                // composite adds it over the picture as well); no depth test (drawn last, over its own gauge and portrait)
-                b.DestBlend = D3D12_BLEND_ONE; b.SrcBlendAlpha = D3D12_BLEND_ZERO; b.DestBlendAlpha = D3D12_BLEND_ONE;
-                d.DepthStencilState.DepthEnable = FALSE; d.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
-            }
         }
         Com<ID3D12PipelineState> out;
         check(gdl::pso::create_graphics(device.get(), &d, GDL_PSO_SITE, reinterpret_cast<void**>(out.put())), "special pipeline");

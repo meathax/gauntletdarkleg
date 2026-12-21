@@ -296,7 +296,6 @@ struct PcSettings {
     std::array<std::string,OperatorSwitchCount> operator_pad{{"","",""}};
     // Hold Fight to repeat it `rate` times per second of game time.
     std::array<bool,4> hold_to_attack{{false,false,false,false}};
-    std::array<bool,4> turbo_cues{{true,true,true,true}};   // turbo ready cues: HUD glow, chime and rumble when rage reaches a turbo tier
     std::array<unsigned,4> hold_to_attack_rate{{10,10,10,10}};
     // 49-way mode only: stick travel below this reads as centred (0 = original calibration).
     std::array<int,4> axis_deadzone{{0,0,0,0}};

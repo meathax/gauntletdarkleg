@@ -439,15 +439,6 @@ public:
                                 /*force_new=*/true, /*flare_onset=*/true, /*oneshot_life=*/1.10f, /*follow_hero=*/false);
                 }
 
-                // ---- B. Rage Aura (always active at rage >= 29.5 while not mid-TurboC; onset pulses on 30/60/100 crossings)
-                const uint8_t rage_tier = (h.rage >= 99.5f) ? 3u : (h.rage >= 59.5f) ? 2u : (h.rage >= 29.5f) ? 1u : 0u;
-                if (rage_tier > 0u && act != 0x46) {
-                    const bool crossed_up = hh.valid && (rage_tier > hh.prev_rage_tier);
-                    const float aura_rad = (rage_tier == 3u) ? 5.2f : (rage_tier == 2u) ? 4.4f : 3.7f;
-                    touch_track(TurboKind::RageAura, rage_tier, slot, ckind, -1, h.node, centre, feet, ppos, hh.vel,
-                                heading, aura_rad, now, /*force_new=*/false, /*flare_onset=*/crossed_up, 0.0f, true);
-                }
-
                 // ---- C. Active Power-Ups (flags_f8, weapon_flags, power_kind)
                 if (h.flags_f8 & 0x200000u) {
                     const bool activated = hh.valid && !(hh.prev_flags_f8 & 0x200000u);
@@ -510,7 +501,6 @@ public:
                 // Update per-hero history
                 hh.prev_action = act;
                 hh.prev_rage = h.rage;
-                hh.prev_rage_tier = rage_tier;
                 hh.prev_flags_f8 = h.flags_f8;
                 hh.prev_weapon_flags = h.weapon_flags;
                 hh.prev_health = h.health;
@@ -611,7 +601,6 @@ private:
         bool valid = false;
         int32_t prev_action = 0;
         float prev_rage = 0.0f;
-        uint8_t prev_rage_tier = 0;
         uint32_t prev_flags_f8 = 0;
         uint32_t prev_weapon_flags = 0;
         float prev_health = 0.0f;

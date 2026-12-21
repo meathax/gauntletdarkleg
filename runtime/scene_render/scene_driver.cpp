@@ -311,12 +311,6 @@ bool SceneDriver::present(double display_fields, const GuestRam& ram, const Outp
     if (f == &cur_) {
         float sx[4], sy[4];
         for (int k = 0; k < 4; ++k) {
-            const uint32_t sg = camrig::g_seed_gen[k].load(std::memory_order_acquire);
-            if (sg != cam_seed_gen_[k]) {
-                cam_seed_gen_[k] = sg;
-                player_camera_.set_zoom(k, camrig::g_seed_zoom[k].load(std::memory_order_relaxed));
-                cam_pub_zoom_[k] = player_camera_.target_zoom(k);
-            }
             sx[k] = camrig::g_stick_x[k].load(std::memory_order_relaxed);
             sy[k] = camrig::g_stick_y[k].load(std::memory_order_relaxed);
         }
@@ -362,20 +356,7 @@ bool SceneDriver::present(double display_fields, const GuestRam& ram, const Outp
         // Camera 2 can already be visible in 400B. Preserve its last pose
         // when the state and the camera index switch on the same frame.
         const bool flying_in = camera_flying_in(cur_);
-        player_camera_.begin_frame(display_fields / 60.3864734, sx, sy, shown.reset_history, state == 0x400Fu || flying_in);
-        for (int k = 0; k < 4; ++k) {
-            if (stick_on && cam_stick_prev_) {
-                const float z = player_camera_.target_zoom(k);
-                if (std::fabs(z - cam_pub_zoom_[k]) >= 1e-4f) {
-                    cam_pub_zoom_[k] = z;
-                    camrig::g_zoom[k].store(z, std::memory_order_relaxed);
-                    camrig::g_zoom_gen[k].fetch_add(1, std::memory_order_release);
-                }
-            } else if (!stick_on) {
-                cam_pub_zoom_[k] = 1.0f;
-            }
-        }
-        cam_stick_prev_ = stick_on;
+        player_camera_.begin_frame(display_fields / 60.3864734, sx, sy, shown.reset_history, state == 0x400Fu || state == 0x400Bu);
         if (shared && !first) {
             const uint32_t own = split::g_view_mask.load(std::memory_order_relaxed) & 0xFu;
             int k = camrig::g_shared_player.load(std::memory_order_relaxed) & 3;

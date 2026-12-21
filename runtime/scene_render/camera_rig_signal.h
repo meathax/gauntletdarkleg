@@ -17,15 +17,4 @@ inline std::atomic<float> g_fov{1.0f};           // settings camera_fov / 100.0f
 // The port-side cull keeps what a view widened by this factor sees (1 = the game's own view): a pulled-back or panned
 // camera shows more than the game culled for. Written by the presenter, read by the preparation thread.
 inline std::atomic<float> g_cull_need{1.0f};
-// Per-hero zoom persistence: the host seeds slot k when a hero is seated, moved or cleared; the presenter publishes
-// slot k's chosen zoom whenever the right stick changes it.
-inline std::atomic<float> g_seed_zoom[4] = {1.0f, 1.0f, 1.0f, 1.0f};
-inline std::atomic<uint32_t> g_seed_gen[4] = {0, 0, 0, 0};
-inline std::atomic<float> g_zoom[4] = {1.0f, 1.0f, 1.0f, 1.0f};
-inline std::atomic<uint32_t> g_zoom_gen[4] = {0, 0, 0, 0};
-inline void seed_zoom(int slot, float zoom) {
-    if (slot < 0 || slot > 3) return;
-    g_seed_zoom[slot].store(zoom, std::memory_order_relaxed);
-    g_seed_gen[slot].fetch_add(1, std::memory_order_release);
-}
 }

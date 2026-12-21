@@ -369,6 +369,8 @@ struct Platform::Impl {
                 ++controller_revision;
                 std::swap(south_latch[a],south_latch[b]);std::swap(shoulder_held[a],shoulder_held[b]);
                 std::swap(buy_held[a],buy_held[b]);
+                std::swap(view_held[a],view_held[b]);std::swap(view_reserved[a],view_reserved[b]);
+                std::swap(fp_mapped[a],fp_mapped[b]);
                 std::swap(rally[a],rally[b]);
                 ui_sounds.play(UiSound(int(UiSound::Join1)+r.to),settings.volume);
                 const Device *d=device(assigned[b]);
@@ -662,28 +664,6 @@ struct Platform::Impl {
     uint64_t operator_pulse_until=0; // SDL ticks: the operator test switch is held until then
     std::array<std::atomic<uint32_t>,4> rumble_requests{}; // low<<24 | high<<16 | ms; 0 none
     std::atomic<uint32_t> rumble_kinds{0xFu};               // Platform::RumbleKind groups switched on (from settings, each pump)
-    std::array<std::atomic<int>,4> turbo_requests{}; // turbo tier 1..3 reached; 0 none
-    std::array<uint64_t,4> turbo_second_thump{};   // SDL ticks of the full-tier cue's second thump; 0 none
-    void play_turbo_cues() {
-        const uint64_t now=SDL_GetTicks();
-        const bool online=multiplayer&&multiplayer->active();
-        for(unsigned p=0;p<4;++p) {
-            const int ctl=controller_of_seat(p);   // online: this PC's controller for seat p (-1: another PC's seat)
-            if(turbo_second_thump[p]&&now>=turbo_second_thump[p]){
-                turbo_second_thump[p]=0;
-                if(ctl>=0)rumble_requests[p].store((230u<<24)|(140u<<16)|140u,std::memory_order_release);
-            }
-            const int tier=turbo_requests[p].exchange(0,std::memory_order_acq_rel);
-            if(ctl<0)continue;
-            const unsigned cfg_slot=online?cfg_route[unsigned(ctl)]:cfg_route[p];
-            if(tier<1||tier>3||!settings.turbo_cues[cfg_slot])continue;
-            ui_sounds.play(UiSound(int(UiSound::Turbo1)+tier-1),settings.volume);
-            // a tick per tier (stronger each), at full a first thump now and a heavier one 170 ms later
-            static constexpr uint32_t tick[3]={(40u<<24)|(115u<<16)|60u,(80u<<24)|(160u<<16)|75u,(170u<<24)|(110u<<16)|90u};
-            rumble_requests[p].store(tick[tier-1],std::memory_order_release);
-            if(tier==3)turbo_second_thump[p]=now+170;
-        }
-    }
     void play_rumble() {
         const bool online=multiplayer&&multiplayer->active();
         rumble_kinds.store((settings.rumble_hits?uint32_t(Platform::RumbleHit):0u)|(settings.rumble_combat?uint32_t(Platform::RumbleCombat):0u)|
@@ -1991,11 +1971,11 @@ struct Platform::Impl {
             const int lt=pad?SDL_GetGamepadAxis(pad,SDL_GAMEPAD_AXIS_LEFT_TRIGGER):0;
             const int rt=pad?SDL_GetGamepadAxis(pad,SDL_GAMEPAD_AXIS_RIGHT_TRIGGER):0;
             const unsigned bit=seated ? 1u<<guest_player : 0u;
-            const bool can_view=eligible&&pad&&(seats&bit&fp::available.load());
+            const bool can_view=eligible&&pad&&rally_bindings.view_shortcut[c]&&(seats&bit&fp::available.load());
             // Keep D-pad Up consumed through release even if another player joins mid-press.
             view_reserved[p]=can_view||(view_button&&view_reserved[p]);
             if(can_view&&view_live&&view_button&&!view_held[p])view_mask^=bit;
-            if(!pad)view_mask&=~bit;
+            if(!pad||!rally_bindings.view_shortcut[c])view_mask&=~bit;
             view_held[p]=view_button;
             const bool first=can_view&&(view_mask&bit);
             if(party_view && first && (fp::active.load()&bit))
@@ -2840,7 +2820,6 @@ bool Platform::pump() {
     }
     impl->update_multiplayer_toasts();
     impl->update_achievement_toasts();
-    impl->play_turbo_cues();
     impl->play_rumble();
     impl->read_inputs();
     impl->update_cursor();
@@ -3541,10 +3520,6 @@ void Platform::rumble(int player,float low,float high,unsigned ms,RumbleKind kin
     do {   // merge with a request not yet played: the stronger of each motor, the longer time
         packed=(std::max(l,old>>24)<<24)|(std::max(h,(old>>16)&255u)<<16)|std::max(t,old&0xFFFFu);
     } while(!slot.compare_exchange_weak(old,packed?packed:1u,std::memory_order_acq_rel,std::memory_order_relaxed));
-}
-void Platform::turbo_cue(int player,int tier){
-    if(player<0||player>3||tier<1||tier>3)return;
-    impl->turbo_requests[size_t(player)].store(tier,std::memory_order_release);
 }
 void Platform::set_virtual_axis(uint32_t id,int axis,int16_t value) {
     for(auto &v:impl->virtual_pads)if(v.first==id){check(SDL_SetJoystickVirtualAxis(v.second,axis,value),"virtual axis");return;}

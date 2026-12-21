@@ -228,7 +228,7 @@ bool pillarbox_off() { static const bool off = env_number("GDL_SCENE_PILLARBOX",
 constexpr const char* kRecreateOptions[] = {
     "GDL_SCENE_RT_WORLD", "GDL_SCENE_RT_VOLUMETRICS", "GDL_SCENE_PT", "GDL_SCENE_CONTACT_SHADOWS", "GDL_SCENE_RT_SHADOW_LIGHTS", "GDL_SCENE_MATERIAL_MAPS",
     "GDL_SCENE_PARALLAX_RELIEF", "GDL_SCENE_WATER_QUALITY", "GDL_SCENE_GPU_FX", "GDL_SCENE_DECALS", "GDL_SCENE_DRAW_DISTANCE",
-    "GDL_SCENE_SPECIAL_FX", "GDL_SCENE_TURBO_CUES", "GDL_SCENE_SPFX_FLASH", "GDL_SCENE_SPFX_DISTORTION", "GDL_SCENE_REDUCED_MOTION",   // special_fx (renderer constructor)
+    "GDL_SCENE_SPECIAL_FX", "GDL_SCENE_SPFX_FLASH", "GDL_SCENE_SPFX_DISTORTION", "GDL_SCENE_REDUCED_MOTION",   // special_fx (renderer constructor)
     "GDL_SCENE_SKY",
     "GDL_SCENE_AUTO_EXPOSURE",   // auto exposure and tone curve (scene_exposure.h): its passes exist only when on
     "GDL_SCENE_LIGHTING_MOOD", "GDL_SCENE_RT_SPECULAR",   // lighting mood and traced specular (scene_relight.h)
@@ -853,6 +853,7 @@ private:
         std::shared_ptr<gdl::scene_render::PreparedTexture> tex; int16_t uv_slot = -1; uint8_t aspect = 0;
     };
     struct Item {
+        uint64_t camera_round = 0;
         uint64_t texture_revision=0;
         gdl::scene::SceneFrame frame;
         uint64_t sequence = 0, a_published = 0, system_swaps = 0, swaps_at_capture = 0;
@@ -992,6 +993,10 @@ private:
                 const bool entering_load = (st.game_state & 0xFFFFu) == 0x400Du && (w_last_state_ & 0xFFFFu) != 0x400Du;
                 const bool level_changed_in_play = w_have_last_ && in_level(st.game_state) && in_level(w_last_state_) &&
                                                    (level_id != w_last_level_ || realm_id != w_last_realm_);
+                // Carry the boundary on every capture. Fast loading can skip all
+                // displayed map frames, even when replaying the same level.
+                if (in_level(st.game_state) && (!in_level(w_last_state_) || level_changed_in_play)) ++w_camera_round_;
+                item->camera_round = w_camera_round_;
                 w_last_level_ = level_id; w_last_realm_ = realm_id;
                 if (state_changed) {
                     if (!keep_level || entering_load || level_changed_in_play) { item->flush = true; ++level_state_flushes_; }
@@ -1565,6 +1570,10 @@ private:
         }
         const uint8_t* ram = ram_pool_[static_cast<size_t>(item->ram)].size() >= gdl::scene::kGuestRamSize ? ram_pool_[static_cast<size_t>(item->ram)].data() : nullptr;
         if (renderer_ && ram) {
+            if (item->camera_round != camera_round_) {
+                driver_->player_camera().reset();
+                camera_round_ = item->camera_round;
+            }
             if (item->flush) { renderer_->flush_caches(); textures_->reset(); driver_->reset(); ++flushes_; row_.flush = 1; flushed_since_shown_ = true; }
             if (!item->flush && !item->forget_models.empty()) { for (uint32_t m : item->forget_models) renderer_->forget_model(m); textures_->reset(); }
             if(item->texture_revision==gdl::textures::world_revision.load())adopt(*item);
@@ -2596,18 +2605,10 @@ private:
         std::shared_ptr<gdl::scene_render::SceneRenderer> installed(std::move(next));
         installed->set_retire_sink([this](std::shared_ptr<void> p) { { std::lock_guard sink_lock(queue_mutex_); garbage_.push_back(std::move(p)); } retire_cv_.notify_one(); });
         std::shared_ptr<gdl::scene_render::SceneRenderer> old_renderer;
-        float saved_zoom[4] = {1.0f, 1.0f, 1.0f, 1.0f};
-        uint32_t saved_seed[4] = {};
-        bool have_saved_zoom = false;
+        std::optional<gdl::scene_render::PlayerCameraRig> saved_camera;
         {
             std::lock_guard lock(renderer_mutex_);      // brief swap only; workers hold their own shared_ptr snapshot
-            if (driver_) {
-                for (int k = 0; k < 4; ++k) {
-                    saved_zoom[k] = driver_->player_camera().target_zoom(k);
-                    saved_seed[k] = driver_->camera_seed_gen(k);
-                }
-                have_saved_zoom = true;
-            }
+            if (driver_) saved_camera = driver_->player_camera();
             driver_.reset();
             old_renderer = std::move(renderer_);
             release_targets();
@@ -2625,7 +2626,7 @@ private:
         dopt.latency_fields = latency_fields_;
         dopt.aspect = aspect;                 // the wide cull itself runs on the preparation thread
         driver_ = std::make_unique<gdl::scene_render::SceneDriver>(renderer_.get(), dopt);
-        if (have_saved_zoom) driver_->restore_camera_zoom(saved_zoom, saved_seed);
+        if (saved_camera) driver_->player_camera() = *saved_camera;
         driver_->set_before_render(&LiveSceneSource::aliases_for_display, this);
         driver_->set_panes(&LiveSceneSource::split_pane_frame, &LiveSceneSource::split_pane_rendered, this);
         colour_ = nt.r[0]; motion_ = nt.r[1]; depth_ = nt.r[2]; layer_ = nt.r[3]; mask_ = nt.r[4];
@@ -3030,6 +3031,7 @@ private:
     double w_read_ms_ = 0, w_create_ms_ = 0, w_mesh_ms_ = 0, w_lightmap_ms_ = 0;     // preparation thread: time spent, for the slow-capture log
     uint64_t w_built_ = 0, w_meshes_built_ = 0, w_lightmaps_built_ = 0;
     uint32_t w_last_state_ = 0, w_last_models_ = 0, w_last_level_ = 0, w_last_realm_ = 0;
+    uint64_t w_camera_round_ = 0, camera_round_ = 0; // preparation thread and presenter respectively
     uint64_t w_last_model_sig_ = 0;
     // The model every slot held when it was last seen loaded since the last flush (name hash, base; 0, 0: never).
     struct ModelId { uint64_t name = 0; uint32_t base = 0; bool hero = false; bool operator==(const ModelId& o) const { return name == o.name && base == o.base; } };

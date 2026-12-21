@@ -782,19 +782,6 @@ public:
                     mk.last_drop = time;
                     for (int c = 0; c < 3; ++c) mk.pos[c] = ft[c];
                 }
-            } else if (s.kind == kTkRageAura) {
-                // Rage 100 Aura: crisp swirling hollow collar orbiting hero + threshold-crossing pulse ring on onset
-                if (s.tier >= 3u) {
-                    push_aura(ft, std::clamp(s.radius * 0.86f, 2.4f, 4.4f), std::clamp(s.radius * 1.12f, 3.8f, 5.6f),
-                              0.94f * inten, prim, tint, 2u);
-                }
-                if (onset_ok) {
-                    const float tr = std::clamp(s.radius * (0.52f + 0.14f * static_cast<float>(s.tier)), 2.0f, 4.2f);
-                    push_turbo(FogSourceKind::TurboRing, ft, tr, 0.65f, (0.58f + 0.16f * static_cast<float>(s.tier)) * inten, 1.0f,
-                               born_t, prim);
-                    start_flash(up, 20.0f, (0.34f + 0.12f * static_cast<float>(s.tier)) * inten, born_t, prim[0], prim[1], prim[2]);
-                    mk.seen = true; mk.last_onset = time; mk.last_drop = time;
-                }
             } else if (s.kind == kTkFireShield || s.kind == kTkLightShield) {
                 // Fire Shield / Lightning Shield: swirling hollow elemental collar + burst on activation / hit flare
                 static constexpr float kFireShRgb[3]  = {1.00f, 0.44f, 0.12f};

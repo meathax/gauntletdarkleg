@@ -77,12 +77,11 @@ public:
     // Once per displayed frame, before any pose(): host time in seconds (monotonic), the players' right sticks (raw,
     // x right, y down). cut: the driver reset its history (a level change, a gap).
     void begin_frame(double now, const float sx[4], const float sy[4], bool cut, bool in_level = true) {
-        // Keep each hero's chosen distance across loads, but no pan, follow
-        // velocity or half-finished zoom from the previous level. A direct
-        // spawn (no fly-in) starts at full weight in every pane.
+        // Drop the dolly, pan and spring velocities when leaving a round.
+        // Camera cuts and scripted shots within it keep the chosen distance.
         if (in_level != in_level_) {
             for (auto& p : pl_) {
-                const float chosen = p.zt;
+                const float chosen = in_level ? p.zt : 0.f;
                 p = Player{};
                 p.zs = p.zt = chosen;
                 p.opening = in_level;
@@ -333,7 +332,7 @@ public:
     float zoom(int k) const { return std::exp2(pl_[k & 3].zs); }      // diagnostics
     float target_zoom(int k) const { return std::exp2(pl_[k & 3].zt); }
     float pan(int k) const { return pl_[k & 3].ps; }
-    // Seed player k's chosen zoom (e.g. from the hero's save file) without touching gameplay ease or pan.
+    // Set player k's distance for this round without touching gameplay ease or pan.
     void set_zoom(int k, float zoom) {
         Player& p = pl_[k & 3];
         const float z = (std::isfinite(zoom) && zoom > 0.0f) ? zoom : 1.0f;

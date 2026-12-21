@@ -285,8 +285,13 @@ int main(int argc, char** argv) {
         s.rig.begin_frame(3.01, s.sx, s.sy, true);
         auto a = s.rig.pose(0, still, 24, kHalf, true);
         auto b = s.rig.pose(2, still, 24, kHalf, true);
-        CHECK(a.shift==0 && std::fabs(a.dolly_zoom-zoom)<1e-5f && std::fabs(b.dolly_zoom-.6f)<1e-5f,
-              "direct split spawn lost framing");
+        CHECK(a.shift==0 && a.dolly_zoom==1.f && b.dolly_zoom==1.f &&
+              s.rig.target_zoom(0)==1.f && s.rig.target_zoom(2)==1.f,
+              "direct split spawn inherited the previous round's zoom");
+        for(int i=1;i<=hz;++i) {
+            s.rig.begin_frame(3.01+double(i)/hz,s.sx,s.sy,false);
+            CHECK(s.rig.pose(0,still,24,kHalf,true).dolly_zoom==1.f,"zoom drift after round reset");
+        }
     }
     // The title and follow eyes can differ even at identical focus depth.
     // Include a second correction just after the camera-index cut.
@@ -568,7 +573,7 @@ int main(int argc, char** argv) {
         for (int i = 0; i < 240; ++i) { s.step(still); s.rig.pose(2, still, kDepth, kHalf, true); }
         CHECK(s.rig.zoom(0) == 1.0f && s.rig.zoom(2) > 1.3f, "players not independent: %.3f %.3f", s.rig.zoom(0), s.rig.zoom(2));
     }
-    {   // ---- wider zoom-out limit (0.4x) and seeded zoom (saved per hero)
+    {   // ---- wider zoom-out limit (0.4x) and seeded zoom within the round
         Sim s; s.rig.set_smoothing(0);
         CHECK(s.rig.tuning.zoom_out <= 0.40f + 1e-4f, "zoom_out limit not extended: %.3f", s.rig.tuning.zoom_out);
         s.rig.set_zoom(0, 0.45f);

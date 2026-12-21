@@ -70,6 +70,8 @@
 #include "world_sound_hints.h"  // world sound sources for the sound engine's emitters (scene_world_sound.inl)
 #include "scene_grade.h"        // skin-masked Jimenez SSSSS + per-realm SDR cinematic color grading
 #include "scene/gore_motion.h"
+#include "viscera_mesh.h"
+#include "blood_atlas.h"
 #include "frame_contexts.h"
 #include "../perf_hub.h"     // F8 diagnostic overlay: cost of each pass
 #include "gpu/rt/rt_lighting.h"
@@ -253,8 +255,7 @@ static_assert(SkyPass::kSlots == 24, "kSrvSky reserves 24 descriptors: keep it e
 enum { kSpMask = 1000, kSpDeliver = 0, kSpSmoke, kSpAccum, kSpLayer, kSpDown, kSpDownDepth, kSpLoExact, kSpLoExactNoZ, kSpRatio, kSpSmooth, kSpApply,
        kSpBloomDown, kSpBloomH, kSpBloomV, kSpBloomAdd, kSpWaterSurface = 1010, kSpWaterSurfaceNoCull, kSpWaterResolve, kSpSoftDepth,
        kSpLoRefresh = 1020, kSpNodeMask = 1021, kSpWaterSurfaceZ = 1022, kSpWaterSurfaceZNoCull = 1023,
-       kSpLayerAdd = 1024,   // turbo cues: additive light into the premultiplied 2D layer, coverage untouched
-       kSpMirror, kSpMirrorNoCull };
+       kSpMirror = 1025, kSpMirrorNoCull };
 constexpr unsigned kRtvLoCopy = 15;      // render target view of the arcade-grid destination copy (lo_copy)
 constexpr unsigned kRtvHeroMeter = kRtvLoCopy + 1;
 constexpr unsigned kRtvWaterMirror = kRtvHeroMeter + 2;
@@ -263,7 +264,7 @@ constexpr size_t kMorphMaxVertices = 16384;   // keyframe morph: character meshe
 constexpr DXGI_FORMAT kColour = DXGI_FORMAT_R8G8B8A8_UNORM, kMotion = DXGI_FORMAT_R16G16_FLOAT, kDepth = DXGI_FORMAT_D32_FLOAT,
                       kAccum = DXGI_FORMAT_R16G16B16A16_FLOAT;
 constexpr uint32_t kGoreTextureId = 0xFFFFFFFDu;
-constexpr unsigned kGoreTile = 32, kGoreAtlasWidth = 128, kGoreAtlasHeight = 96;
+constexpr unsigned kGoreTile = 32, kGoreAtlasWidth = blood::width, kGoreAtlasHeight = blood::height;
 constexpr unsigned kGoreDustTile = 10;   // soft-edged smooth dust patch for dry floor remains (bone, wood, stone, ice)
 constexpr unsigned kGoreLiquidTile = 11; // organic-edged wet liquid splat/pool tile (blood, ichor, acid, ectoplasm, charred)
 
@@ -281,9 +282,9 @@ unsigned gore_pool_tile(GoreMaterial material) {
     }
 }
 
-const std::array<uint8_t, kGoreAtlasWidth * kGoreAtlasHeight * 4>& gore_texture_atlas() {
+const std::vector<uint8_t>& gore_texture_atlas() {
     static const auto pixels = [] {
-        std::array<uint8_t, kGoreAtlasWidth * kGoreAtlasHeight * 4> out{};
+        std::vector<uint8_t> out(kGoreAtlasWidth * kGoreAtlasHeight * 4);
         for (unsigned material = 0; material <= gore_material_index(GoreMaterial::kGlow); ++material) {
             const unsigned ox = (material & 3u) * kGoreTile;
             const unsigned oy = (material >> 2) * kGoreTile;
@@ -385,6 +386,12 @@ const std::array<uint8_t, kGoreAtlasWidth * kGoreAtlasHeight * 4>& gore_texture_
             out[offset] = out[offset + 1] = out[offset + 2] = static_cast<uint8_t>(std::clamp(shade, 0.4f, 1.0f) * 255.0f);
             out[offset + 3] = static_cast<uint8_t>(std::clamp(alpha, 0.0f, 1.0f) * 255.0f);
         }
+        for (size_t i = 0; i < std::size(viscera::tissue_map); ++i) {
+            const size_t offset = ((96u + i / 128u) * kGoreAtlasWidth + i % 128u) * 4;
+            out[offset] = out[offset+1] = out[offset+2] = viscera::tissue_map[i];
+            out[offset+3] = 255;
+        }
+        blood::paint(out.data());
         return out;
     }();
     return pixels;
@@ -416,6 +423,7 @@ void gore_texture_uv(GoreMaterial material, float u, float v, float out[2]) {
 }
 
 void gore_pool_uv(GoreMaterial material, float u, float v, float out[2]) {
+    if (material == GoreMaterial::kFlesh) return blood::uv(blood::stain, u, v, out);
     gore_tile_uv(gore_pool_tile(material), u, v, out);
 }
 
@@ -788,7 +796,7 @@ struct SceneRenderer::Impl {
     Com<ID3D12RootSignature> root;
     Com<ID3DBlob> vs, gs_particle, ps, vs_post, ps_accum, ps_smoke, ps_deliver, ps_mask;
     Com<ID3DBlob> ps_down, ps_down_depth, ps_ratio, ps_smooth, ps_apply, ps_lo_refresh;
-    Com<ID3D12PipelineState> pso_deliver, pso_accum, pso_smoke, pso_layer, pso_layer_add, pso_mask;
+    Com<ID3D12PipelineState> pso_deliver, pso_accum, pso_smoke, pso_layer, pso_mask;
     Com<ID3D12PipelineState> pso_node_mask;   // special_fx: objects of node subtrees into an R8 mask (SpfxRecordContext::draw_node_mask)
     // particle draws of the frame, replayed into the particle mask of the caller after the delivery
     struct MaskDraw { uint32_t first, n; DrawState ds; DrawCB cb; Tex t0; };
@@ -839,12 +847,6 @@ struct SceneRenderer::Impl {
         std::vector<uint8_t> pos_skip;     // this frame: pos_plain[k] && pos_key[k] == key of draw_order[k] (spfx_scan pre-pass)
         const SceneFrame* cur = nullptr;          // the frame being rendered (draw_node_mask), valid inside render()
         const GuestRam* ram = nullptr;   // objects (id, LOD record, texture override) without effect art: skipped by spfx_scan
-        // (fxcore3) post-HUD turbo-gauge shimmer: TRBO_* texture flags per model, and the gauge rectangles of this frame
-        struct HudRect { uint32_t tex = 0; float x0 = 0, x1 = 0, y0 = 0, y1 = 0, oow = 1, s0 = 0, s1 = 0, t0 = 0, t1 = 0; int32_t bx = 0, by = 0; float bcx = 0; uint16_t owner = 0; uint8_t kind = 0; };   // kind 1 gauge, 2 face
-        // turbo ready cues (spfx_hud_shimmer): per player the rage tier last seen (-1 none), the last tier crossed upwards and when, the gauge's full length
-        struct TurboCue { int tier = -1, cross_tier = 0; float cross_time = -10.0f, full_w = 0.0f; } turbo[4];
-        std::unordered_map<uint32_t, std::pair<std::string, std::vector<uint8_t>>> hud_kinds;
-        std::vector<HudRect> hud;
         ~SpfxRuntime() { for (auto& l : layers) if (l) l->shutdown(); }
     } spfx;
     bool spfx_palettes = false;           // prepare(): extract the special_fx palette of every texture
@@ -912,7 +914,6 @@ struct SceneRenderer::Impl {
     Com<ID3DBlob> hs_pn, ds_pn;
     // ---- water (class 8): the batches are collected and drawn into their own surface targets, then resolved over the picture
     unsigned water_level = 0;            // RenderOptions::water_quality resolved: 0 off, 1 standard, 2 enhanced, 3 ultra
-    unsigned turbo_cues = 0xFu;          // turbo ready cues on the HUD: mask of players (GDL_SCENE_TURBO_CUES, settings pN_turbo_cues; 0 off)
     bool water_on = false;               // water_level > 0 and the frame is single-sample
     // Soft light shafts (transparent_surfaces + GDL_SCENE_SOFT_SHAFTS != 0): translucent bright draws that are not water or glass
     // fade out where they meet the scene. The scene depth is copied (resolved to one sample) into soft_depth once per run of
@@ -1254,9 +1255,6 @@ struct SceneRenderer::Impl {
             }
         }
         if (opt.exact565) opt.god_rays = 0;
-        turbo_cues = 0xFu;   // turbo ready cues: a hex mask of players, unset = all
-        if (const char* value = std::getenv("GDL_SCENE_TURBO_CUES"); value && *value) turbo_cues = static_cast<unsigned>(std::strtoul(value, nullptr, 16)) & 0xFu;
-        if (opt.exact565) turbo_cues = 0;
         if (opt.rt_shadow_lights < 0) {
             opt.rt_shadow_lights = gdl::rt::kDefaultShadowLights;
             if (const char* value = std::getenv("GDL_SCENE_RT_SHADOW_LIGHTS"); value && *value) opt.rt_shadow_lights = std::atoi(value);
@@ -3841,8 +3839,6 @@ struct SceneRenderer::Impl {
         }
         if (opt.hud && !f.blits.empty()) {
             if (!layer_grid) set_scissor(false, v);
-            const bool hud_shimmer = turbo_cues != 0;   // turbo ready cues over the gauges and faces after the HUD (spfx_core.inl), also in the 2D layer
-            spfx.hud.clear();
             // Panel item icons (the 16 x 16 key / potion / gem-key slots, HUD y 44..60 under the health bar) go last and
             // opaque: in play they were seen faded under the panel art (user 2026-11-28), and nothing in the HUD belongs
             // over them.
@@ -4287,7 +4283,6 @@ struct SceneRenderer::Impl {
                         }
                     }
                 }
-                if (hud_shimmer) spfx_hud_shimmer(ram, f, layer);
             };
             for (size_t oi = 0; oi < blit_order.size(); ++oi) {
                 const BlitRecord& b = f.blits[blit_order[oi]];
@@ -4770,7 +4765,6 @@ struct SceneRenderer::Impl {
                     info->logo_rect[3] = (384.0f - ybot) * py;
                 }
                 ++stats.blits;
-                if (hud_shimmer) spfx_hud_note(ram, b, w, xl, xr, ybot, ytop, oow, sl * ku, sr * ku, tt * kv, tb * kv);
             }
             flush_blits();
             if (!hud_tail_drawn) draw_hud_tail();

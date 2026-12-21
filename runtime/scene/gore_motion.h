@@ -204,7 +204,11 @@ inline GoreFragmentPose gore_fragment_pose(const GoreFragment& f, const GoreFrag
     for (unsigned a = 0; a < 3; ++a) settled[a] = f.rotation[a] + f.spin[a] * final_spin_time;
     const float tilt_x = (static_cast<float>(f.seed & 63u) / 63.0f - 0.5f) * 0.30f;
     const float tilt_z = (static_cast<float>((f.seed >> 6) & 63u) / 63.0f - 0.5f) * 0.30f;
-    const float rest_x = std::round(settled[0] / kGorePi) * kGorePi + tilt_x;
+    // Blender anatomy is authored upright. Roll the long axis onto the floor
+    // along the shortest arc, especially for the spinal column and broken femurs.
+    const bool sideways = f.organ != Organ::None && f.organ != Organ::Bowel && f.organ != Organ::Liver;
+    const float bias = sideways ? .5f * kGorePi : 0.f;
+    const float rest_x = std::round((settled[0] - bias) / kGorePi) * kGorePi + bias + tilt_x;
     const float rest_z = std::round(settled[2] / kGorePi) * kGorePi + tilt_z;
     out.rotation = {free[0] + (rest_x - free[0]) * s, free[1], free[2] + (rest_z - free[2]) * s};
     return out;

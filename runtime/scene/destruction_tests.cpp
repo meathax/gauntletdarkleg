@@ -345,6 +345,9 @@ int main() {
             };
             sample(500, true); sample(0, true); sample(0, false);
             for (int k = 0; k < 70 && out.deaths.empty(); ++k) w.step(t, out);
+            bool intact = t.dismember_events().empty();
+            for (const auto& piece : out.fragments) intact &= piece.organ == Organ::None;
+            check(intact, "boss death and finale leave no anatomy or severed limbs");
             bool moving = false;
             const auto& profile = destruction_profile(kind);
             if (boss_deaths(out) == 1) {

@@ -1771,21 +1771,6 @@ void fx_gather(const GuestRam& ram, const SceneFrame& f, const ViewState& v) {
                     tb_emit(ts.key, 0x951u, kFxEmber, floor_pos, disc_r, up_s, 7.0f, c_acc, 1.30f, 0.11f, 0.88f, 0.92f,
                             tb_rate(0x951u, is_c ? (high ? 30.0f : 16.0f) : (high ? 18.0f : 10.0f)));
                 }
-            } else if (ts.kind == TurboKind::RageAura) {
-                // ---- 2. RAGE AURA (30 / 60 / 100 + threshold crossing burst!)
-                if (ts.onset) {
-                    tb_emit(ts.key, 0x960u, kFxShock, floor_pos, 0.06f, zero_v, 0.0f, c_prim, 1.35f, 3.2f + 1.2f * static_cast<float>(ts.tier), 0.42f, 0.90f, 1u);
-                    const float burst_v[3] = {0.0f, 4.8f, 0.0f};
-                    tb_emit(ts.key, 0x961u, kFxMote, floor_pos, 1.6f, burst_v, 4.8f, c_acc, 1.35f, 0.18f, 0.85f, 0.94f, high ? 18u : 10u);
-                }
-                const float r_aura = 1.45f + 0.40f * static_cast<float>(ts.tier);
-                const float ox = std::cos(orbit), oz = std::sin(orbit);
-                const float ap[3] = {ts.feet[0] + ox * r_aura, ts.feet[1] + 0.45f, ts.feet[2] + oz * r_aura};
-                const float av[3] = {-oz * 3.8f, 2.2f + 0.8f * static_cast<float>(ts.tier), ox * 3.8f};
-                const float rate_r = (ts.tier >= 3u ? 22.0f : ts.tier == 2u ? 12.0f : 6.0f) * (high ? 1.35f : 0.80f);
-                const FxKind rk = (cls == 0 || cls == 4) ? kFxEmber : (cls == 2 || cls == 5) ? kFxTeleportArc : kFxMote;
-                tb_emit(ts.key, 0x962u, rk, ap, 0.42f, av, 1.6f, (ts.tier >= 3u && cs.is_twin) ? c_acc : c_prim,
-                        1.30f, rk == kFxTeleportArc ? 0.18f : (rk == kFxMote ? 0.15f : 0.11f), 0.72f, 0.88f, tb_rate(0x962u, rate_r));
             } else if (ts.kind == TurboKind::ComboSetup || ts.kind == TurboKind::ComboActive) {
                 // ---- 3. TEAM COMBOS: glowing tether stream between initiator & partner + carry wake!
                 if (ts.onset) {

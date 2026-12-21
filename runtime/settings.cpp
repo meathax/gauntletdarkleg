@@ -530,7 +530,7 @@ bool assign_setting(PcSettings &s,const std::string &key,const std::string &valu
             else if(key==prefix+"analog_deadzone"){s.analog_deadzone[p]=integer(value);found=true;}
             else if(key==prefix+"axis_deadzone"){s.axis_deadzone[p]=integer(value);found=true;}
             else if(key==prefix+"hold_to_attack"){s.hold_to_attack[p]=boolean(value);found=true;}
-            else if(key==prefix+"turbo_cues"){s.turbo_cues[p]=boolean(value);found=true;}
+            else if(key==prefix+"turbo_cues"){found=true;}   // removed setting: older settings files still load
             else if(key==prefix+"hold_to_attack_rate"){s.hold_to_attack_rate[p]=nonnegative(value);found=true;}
             else if(key==prefix+"stick_sensitivity"){s.stick_sensitivity[p]=real(value);found=true;}
             else if(key==prefix+"rumble"){s.rumble[p]=boolean(value);found=true;}
@@ -631,7 +631,7 @@ bool PcSettings::operator==(const PcSettings &other) const {
            gamma==other.gamma&&sharpness==other.sharpness&&scanline_strength==other.scanline_strength&&
            show_performance==other.show_performance&&pause_unfocused==other.pause_unfocused&&skip_boot==other.skip_boot&&
            gamepad_bindings==other.gamepad_bindings&&gamepad_devices==other.gamepad_devices&&analog_deadzone==other.analog_deadzone&&
-           operator_keys==other.operator_keys&&operator_pad==other.operator_pad&&hold_to_attack==other.hold_to_attack&&turbo_cues==other.turbo_cues&&
+           operator_keys==other.operator_keys&&operator_pad==other.operator_pad&&hold_to_attack==other.hold_to_attack&&
            hold_to_attack_rate==other.hold_to_attack_rate&&axis_deadzone==other.axis_deadzone&&unknown_keys==other.unknown_keys&&
            stick_sensitivity==other.stick_sensitivity&&rumble==other.rumble&&
            crt_params==other.crt_params;
@@ -646,7 +646,7 @@ PcSettings merge_menu_changes(const PcSettings &file,const PcSettings &session,c
     GDL_MERGE(scanline_strength);GDL_MERGE(show_performance);GDL_MERGE(pause_unfocused);GDL_MERGE(skip_boot);GDL_MERGE(volume);GDL_MERGE(ui_scale);
     for(unsigned player=0;player<4;++player) {
         GDL_MERGE(gamepad_devices[player]);GDL_MERGE(analog_deadzone[player]);
-        GDL_MERGE(hold_to_attack[player]);GDL_MERGE(turbo_cues[player]);GDL_MERGE(hold_to_attack_rate[player]);GDL_MERGE(axis_deadzone[player]);
+        GDL_MERGE(hold_to_attack[player]);GDL_MERGE(hold_to_attack_rate[player]);GDL_MERGE(axis_deadzone[player]);
         GDL_MERGE(stick_sensitivity[player]);GDL_MERGE(rumble[player]);
         for(unsigned action=0;action<10;++action){GDL_MERGE(keys[player][action]);GDL_MERGE(gamepad_bindings[player][action]);}
     }
@@ -670,6 +670,7 @@ PcSettings PcSettings::load(const std::string &path) {
     std::string line;unsigned line_number=0;bool widescreen_seen=false,aspect_ratio_seen=false;
     bool projectile_feedback_seen=false,keep_hero_weapon_seen=false,summoning_effects_seen=false;
     bool pickup_models_seen=false,special_fx_tiered_seen=false,code_characters_reviewed=false,fast_loading_reviewed=false;
+    bool pad_movement_reviewed=false;
     while(std::getline(in,line)) {
         ++line_number;
         if(line_number==1&&line.compare(0,3,"\xef\xbb\xbf")==0)line.erase(0,3);
@@ -689,6 +690,7 @@ PcSettings PcSettings::load(const std::string &path) {
             if(key=="game_rate_reviewed")continue;   // the removed game update rate's one-time reset
             if(key=="code_characters_reviewed"){code_characters_reviewed=true;continue;}
             if(key=="fast_loading_reviewed"){fast_loading_reviewed=true;continue;}
+            if(key=="pad_movement_reviewed"){pad_movement_reviewed=true;continue;}
             if(!assign_setting(s,key,value)) {
                 // A key of another build. Keep the line; the last one wins,
                 // as for known keys.
@@ -739,8 +741,8 @@ PcSettings PcSettings::load(const std::string &path) {
     // Each inside its own range but crossed (a hand-edited file): the peak follows paper white, as in the menu, instead of
     // refusing the whole file.
     if(s.hdr_peak<s.hdr_paper_white&&s.hdr_paper_white<=500)s.hdr_peak=s.hdr_paper_white;
-    // Retire the old movement defaults without disturbing custom layouts.
-    for(auto &pad:s.gamepad_bindings)
+    // Only migrate old files. A player can explicitly rebind all four directions.
+    if(!pad_movement_reviewed)for(auto &pad:s.gamepad_bindings)
         if(pad[0]=="dpad_up"&&pad[1]=="dpad_down"&&pad[2]=="dpad_left"&&pad[3]=="dpad_right")
             for(unsigned i=0;i<4;++i)pad[i].clear();
     s.validate();return s;
@@ -767,7 +769,7 @@ void PcSettings::save_with_header(const std::string &path,const OutputPathGuard 
        <<"\nanti_aliasing="<<anti_aliasing<<"\nanisotropy="<<anisotropy<<"\nrender_workers="<<render_workers
        <<"\nfullscreen_refresh="<<fullscreen_refresh<<"\ngamma="<<gamma<<"\nsharpness="<<sharpness
        <<"\nscanline_strength="<<scanline_strength<<"\nshow_performance="<<show_performance
-       <<"\npause_unfocused="<<pause_unfocused<<"\nskip_boot="<<skip_boot<<"\ncode_characters_reviewed=1\nfast_loading_reviewed=1\n";
+       <<"\npause_unfocused="<<pause_unfocused<<"\nskip_boot="<<skip_boot<<"\ncode_characters_reviewed=1\nfast_loading_reviewed=1\npad_movement_reviewed=1\n";
     serialized<<"# Enhancement options. docs/pc_settings_menu.md lists which of them the port acts on today.\n";
     for(const auto &field:string_fields())serialized<<field.key<<"="<<this->*field.member<<"\n";
     for(const auto &field:unsigned_fields)serialized<<field.key<<"="<<this->*field.member<<"\n";
@@ -780,7 +782,7 @@ void PcSettings::save_with_header(const std::string &path,const OutputPathGuard 
     for(unsigned p=0;p<4;p++) {
         serialized<<"p"<<p+1<<"_gamepad_device="<<gamepad_devices[p]<<"\np"<<p+1<<"_analog_deadzone="<<analog_deadzone[p]<<"\n";
         serialized<<"p"<<p+1<<"_axis_deadzone="<<axis_deadzone[p]<<"\np"<<p+1<<"_hold_to_attack="<<hold_to_attack[p]
-                  <<"\np"<<p+1<<"_hold_to_attack_rate="<<hold_to_attack_rate[p]<<"\np"<<p+1<<"_turbo_cues="<<turbo_cues[p]<<"\n";
+                  <<"\np"<<p+1<<"_hold_to_attack_rate="<<hold_to_attack_rate[p]<<"\n";
         serialized<<"p"<<p+1<<"_stick_sensitivity="<<stick_sensitivity[p]<<"\np"<<p+1<<"_rumble="<<rumble[p]<<"\n";
         for(unsigned a=0;a<10;a++) {
             serialized<<"p"<<p+1<<"_"<<actions[a]<<"="<<keys[p][a]<<"\n";
@@ -983,7 +985,7 @@ const std::vector<SettingInfo> &setting_catalog() {
         {"show_performance","Display","Performance overlay","0, 1","0",S::Live,""},
         {"pause_unfocused","Display","Pause when unfocused","0, 1","0",S::Live,""},
         {"update_check","Display","Check for updates","0, 1","1",S::Live,"once per run on the title screen; shows a small 'Update available' note only when a newer release is published, silent otherwise"},
-        {"fast_loading","Display","Fast loading","0, 1","1",S::Live,"on (default): between levels the map screen ends as soon as the level is loaded, the level's intro movie is skipped and what is left of the load (and any frozen loading frame outside a level being played) runs ahead of real time; the game's sound is faded out over 30 ms while it runs ahead and back in after; off: the arcade's own timing with the map narration and the intro movies; applies at once; never online, in the stock arcade view (F10), in attract demos, in input replays or while paused; story movies and gameplay are never touched"},
+        {"fast_loading","Display","Fast loading","0, 1","1",S::Live,"On by default. Keeps the route map up for at least three seconds and lets the announcer finish, then skips the level intro and speeds up remaining loading. Sound fades out and back in over 30 ms at each transition. Off keeps arcade timing and level intros. Changes take effect immediately. Disabled online, in stock arcade view (F10), in attract demos, during input replays and while paused. Story movies and gameplay keep their original timing."},
         {"skip_boot","Display","Skip start-up screens","0, 1","1",S::Live,"applies at the next start or board reset; skip intro pages through arcade inputs, then fade into the first attract gameplay"},
         {"renderer","Advanced","Renderer","software, gpu_exact, gpu_fast","gpu_fast",S::Bridged,"GDL_RENDERER and GDL_RENDER_EXACT; read once, so a change applies at the next start",true},
         {"internal_scale","Advanced","Internal resolution","1-8 (multiples of 512x384), 0 (match output)","0",S::Bridged,"GDL_RENDER_SCALE for gpu_fast; gpu_exact and software always render 1x",true},
@@ -1024,14 +1026,14 @@ const std::vector<SettingInfo> &setting_catalog() {
         {"keep_hero_weapon","Effects","Hero weapon with power-ups","off, on","off",S::Live,"While a weapon power-up (super shot, hammer, boss gauntlet) is active the arcade hides the hero's own weapon. On keeps it drawn beside the power-up weapon. Rendering only; gameplay never changes. Needs the native scene renderer."},
         {"summoning_effects","Effects","Summoning effects","off, on","off",S::Live,"Enemy generators glow, pulse and draw in embers as their next spawn charges, and creatures materialise in a burst of light with a ground shockwave. Rendering only; gameplay never changes. Needs the native scene renderer."},
         {"death_spectacle","Effects","Spectacular deaths","off, on","off",S::Live,"Elemental death bursts with flying enemy-specific debris."},
-        {"dismemberment","Effects","Dismemberment","off, on","off",S::Live,"Dying enemies break into their real body parts (head, limbs, weapon), which are thrown by the killing blow and land on the floor. Never bosses. Rendering only; gameplay never changes. Needs the native scene renderer."},
+        {"dismemberment","Effects","Dismemberment","off, on","off",S::Live,"Break enemies into their real body parts even when Blood & Guts is off. Requires the native scene renderer."},
         {"realm_atmosphere","Surfaces","Realm atmosphere","off, on","off",S::Live,"Give the air and mist a distinct palette based on the realm and its original lighting.",true},
         {"battle_marks","Effects","Persistent battle marks","off, on","off",S::Live,"Keep impact stains, ash and residue on the floor through the level.",true},
         {"floor_arrows","Effects","Floor guide arrows","smooth, original","smooth",S::Live,"GDL_SCENE_ARROWS. The red arrows on the floor that point the way. Original plays the arcade's wipe-on animation, in which sections of each arrow blink out and fill back in; Smooth keeps the arrow whole. Needs the native scene renderer.",true},
         {"living_slimes","Effects","Living slimes","off, on","on",S::Live,"GDL_SCENE_SLIME. The small floor slimes become wet, translucent, glowing goo with a lobed outline, a wet glint and rim that read at the play camera, a contact shadow and green glow on the floor, a glossy trail that dries in a few seconds, and a puddle that soaks into the floor when one dies. Green-barrel acid pools get the same goo surface. Rendering only. Needs the native scene renderer. Changing it recreates the scene renderer on Apply."},
         {"slime_generators","Effects","Slime generators","off, on","on",S::Live,"GDL_SCENE_SLIME_SPAWNERS. The generators of the slimes become bubbling goo bowls, wet shells and goo-soaked nests that breathe, pulse before a spawn and stain the floor; a broken one leaves a goo puddle. Rendering only. Needs the native scene renderer. Changing it recreates the scene renderer on Apply."},
         {"ground_mist","Surfaces","Layered ground mist","off, on","off",S::Live,"Animated world-space fog gathers near the floor in two layers.",true},
-        {"gore","Effects","Blood & Guts","off, low, medium, high, extreme, carnage","off",S::Live,"GDL_SCENE_GORE. Off disables host-side remains. Low, Medium, High and Extreme increase material-specific chunks and spray; Carnage adds overkill variants and extended aftermath on top of Extreme. Dismemberment stays a separate option. Surface splatter persists within bounded budgets; body stains fade over 30 seconds and gameplay state is never modified."},
+        {"gore","Effects","Blood & Guts","off, low, medium, high, extreme, carnage","off",S::Live,"GDL_SCENE_GORE. Every active level includes dismemberment and anatomy-specific remains. Higher levels increase chunks and spray. Carnage adds overkill variants and extended aftermath. Body stains fade over 30 seconds. Gameplay is unchanged."},
         {"material_model","Surfaces","Material model","original, pbr","original",S::Live,"GDL_SCENE_MATERIALS. Original preserves the captured arcade material response; PBR uses physically based diffuse and specular response without changing geometry."},
         {"material_remaster","Surfaces","Material remaster","0, 1","0",S::Live,"Reconstructs textured surfaces and effect highlights on the native scene renderer (GDL_SCENE_MATERIALS / GDL_SCENE_PBR_TEXTURES, re-read on Apply).",true},
         {"pbr_texture_detail","Surfaces","PBR texture detail","original, derived","original",S::Live,"GDL_SCENE_PBR_TEXTURES. Derived locally reconstructs bounded normal, roughness and emissive detail from captured texels; it adds GPU texture samples and is intended for the PBR material model.",true},
@@ -1118,7 +1120,6 @@ const std::vector<SettingInfo> &setting_catalog() {
         {"look_deadzone","Controls","Right stick dead zone","0-40 percent","12",S::Live,"Ignore drift near the centre of the aiming stick."},
         {"pN_axis_deadzone","Controls","49-way stick dead zone","0-30000","0",S::Live,"",true},
         {"pN_hold_to_attack","Controls","Hold Fight to repeat","0, 1","0",S::Live,""},
-        {"pN_turbo_cues","Controls","Turbo ready cues","0, 1","1",S::Live,"GDL_SCENE_TURBO_CUES (hex mask of players). When rage reaches a turbo tier (30, 60, full): the gauge lights with tier notches, a rising chime, a rumble tick (a double thump at full), the hero glows and a ring pulses out; at full the gauge and the face frame glow in the player's colour."},
         {"pN_stick_sensitivity","Controls","Stick sensitivity","0.25-3","1",S::Live,"multiplies the left stick's travel before the 8-way threshold and the 49-way reading",true},
         {"pN_rumble","Controls","Vibration","0, 1","1",S::Live,"that player's controller vibrates at game events (the groups below); 0 switches all vibration off for that player"},
         {"rumble_strength","Controls","Vibration strength","0-1","0.7",S::Live,""},
@@ -1247,11 +1248,6 @@ std::vector<std::pair<std::string,std::string>> scene_option_environment(const P
     add("GDL_SCENE_LIVING_FOG",settings.living_fog,settings.living_fog!="off");
     add("GDL_SCENE_WEATHER",settings.dynamic_weather,settings.dynamic_weather!="off");
     add("GDL_SCENE_INTERACTIVE_SURFACES",settings.interactive_surfaces,settings.interactive_surfaces!="off");
-    {   // turbo ready cues on the HUD (spfx_hud_shimmer): a hex mask of the players who keep them
-        unsigned mask=0;for(int p=0;p<4;++p)if(settings.turbo_cues[p])mask|=1u<<p;
-        static const char hex[]="0123456789ABCDEF";
-        add("GDL_SCENE_TURBO_CUES",std::string(1,hex[mask]),mask!=0xFu);
-    }   // scene_fog_flow.h, rt_fog.hlsl
     add("GDL_SCENE_GEOMETRY",settings.geometry_detail=="ultra"?"3":settings.geometry_detail=="enhanced"?"2":settings.geometry_detail=="smoothed"?"1":"0",settings.geometry_detail!="original");
     add("GDL_HD_HEROES",settings.character_models=="enhanced"?"1":"0",settings.character_models!="enhanced");
     add("GDL_SCENE_HERO_PHYSICS",settings.hero_physics=="off"?"0":"1",settings.hero_physics=="off");   // cloth & hair physics (hero_physics_signal.h)

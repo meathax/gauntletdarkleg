@@ -29,7 +29,6 @@ struct Hero {
     uint64_t created=0,used=0;   // Unix seconds
     bool pending=false;          // `block` is newer than the passport on this PC's disk
     std::vector<uint8_t> block;  // the game's passport block (empty: none seen yet)
-    float camera_zoom=1.0f;      // right-stick camera zoom remembered for this hero (1.0 = default)
 };
 
 // ---- Names.
@@ -67,7 +66,7 @@ struct Created { bool ok=false; std::string error; Hero hero; };
 Created create(const std::string &name);   // the first hero of a save becomes the Continue hero; later ones once touched
 bool remove(const std::string &name);
 void touch(const std::string &name,bool continue_hero=true);   // played now; `continue_hero`: Continue plays it next (player 1)
-void set_camera_zoom(const std::string &name,float zoom);      // remember this hero's right-stick camera zoom across sessions
+
 // The game's block of a hero (a commit was seen); `pending`: not yet on this PC's disk.
 struct Capture {
     int slot=-1;
