@@ -17,6 +17,8 @@
 #include <d3dcompiler.h>
 
 #include "scene_renderer.h"
+#include "../scene/scene_interp.h"
+#include "../scene/mesh_round.h"
 #include "../scene/particle_texture_lookup.h"
 #include "split_view.h"
 #include "first_person_camera.h"
@@ -67,6 +69,7 @@
 #include "scene_weather.h"
 #include "scene_shelter.h"
 #include "scene_wind.h"
+#include "gpu/d3d_debug.h"      // D3D12 debug layer (GDL_SCENE_D3D_DEBUG)
 #include "scene_ripples.h"      // 2D interactive ripple/footprint sim (option interactive_surfaces)
 #include "surface_hints.h"      // water boxes for the sound engine's footsteps (scene_fluids.inl)
 #include "world_sound_hints.h"  // world sound sources for the sound engine's emitters (scene_world_sound.inl)
@@ -74,6 +77,8 @@
 #include "scene/gore_motion.h"
 #include "viscera_mesh.h"
 #include "blood_atlas.h"
+#include "gore_gpu.h"            // modelled gore and liquid (gore_gpu.inl)
+#include "gore_caps.h"           // modelled stumps of severed pieces
 #include "frame_contexts.h"
 #include "../perf_hub.h"     // F8 diagnostic overlay: cost of each pass
 #include "gpu/rt/rt_lighting.h"
@@ -82,6 +87,7 @@
 #include "gpu/rt/rt_guides.h"
 #include "gpu/rt/rt_volume.h"
 #include "scene_light_sources.h"   // [lights] baked light sources, hero light, living flames
+#include "scene_prop_light.h"      // place light: props take the baked light of the place where they stand (lighting mood)
 #include "scene_fog_flow.h"      // living fog (GDL_SCENE_LIVING_FOG): wake, blasts and sources for rt_volume.h
 
 #include <algorithm>
@@ -191,8 +197,9 @@ struct DrawCB {
     // z hot-texel threshold, w reserved
     float spfx[4];
     float slime[9][4];                // mutually exclusive per-draw data for slime cards or fitted character lighting
+    PropPlace place;                  // place light of a prop (scene_prop_light.h); all zero = none
 };
-static_assert(sizeof(DrawCB) == 752);
+static_assert(sizeof(DrawCB) == 768);
 struct FrameCB {
     float fogc[4], viewp[4], viewp_prev[4], screen[4], rt[4], light[4], shadeg[4];
     float fogt[64], gam[100], jit[4], smokep[4], lo[4], finish[4];
@@ -225,6 +232,7 @@ struct FrameCB {
     float weather[6][4];              // surface weathering (scene_weathering.h fill_frame)
 };
 static_assert(sizeof(FrameCB) + 15 * 16 == weather::Shelter::offset, "Match shelter_pad in scene_shaders.h");
+static_assert(offsetof(FrameCB, relight0) == 197 * 16, "Match cbuffer Frame in gore_gpu_shaders.h");
 constexpr uint32_t kDrawStride = 768, kMaxDraws = 32768;
 constexpr uint32_t F_TEX0 = 1, F_TEX1 = 2, F_FOG = 4, F_AFFINE = 8, F_CLAMP_S0 = 16, F_CLAMP_T0 = 32, F_CLAMP_S1 = 64,
                    F_CLAMP_T1 = 128, F_A2C = 256, F_SCREEN = 512, F_FOG_ON = 1024, F_EXACT = 2048, F_NOJIT = 4096,
@@ -236,6 +244,7 @@ constexpr uint32_t F_TEX0 = 1, F_TEX1 = 2, F_FOG = 4, F_AFFINE = 8, F_CLAMP_S0 =
                    F_COMB_PARAM_SHIFT = 25;   // bits 25..31: the item's parameter / 2 (detail factor)
 constexpr uint32_t kBombFuseCutoutBit = 0x10000000u; // rtpad[2] bit 28: lit bomb sprite with GPU fuse fire (clips old 2D sparks & halo)
 constexpr uint32_t kBeaconCardBit = 0x20000000u; // rtpad[2] bit 29: procedural gothic post beacon (BEACONBRIGHT)
+constexpr uint32_t kRainCardBit = 0x00800000u, kRainRingBit = 0x01000000u; // rtpad[2] bits 23, 24: the rain painted into the level art (RAIN, DRIPA..C)
 constexpr uint32_t kSrvWhite = 0, kSrvDst = 1, kSrvPostCol = 2, kSrvPostMv = 3, kSrvDepth = 4, kSrvAccum = 5, kSrvLoColour = 6, kSrvLoCopy = 7,
                    kSrvLoBase = 8, kSrvLoRatio = 9, kSrvLoSmooth = 10, kSrvGbuf = 11, kSrvAlbedo = 12, kSrvMaterial = 13, kSrvBloomA = 14, kSrvBloomB = 15,
                    kSrvMatNone = 16,        // four neutral descriptors (t3..t6): the slot of a draw without material maps
@@ -250,7 +259,9 @@ constexpr uint32_t kSrvWhite = 0, kSrvDst = 1, kSrvPostCol = 2, kSrvPostMv = 3, 
                    kSrvRipples = kSrvSpfx - 4 /* 2D interactive ripple/footprint ping-pong SRV/UAVs */,
                    kSrvHeroMeter = kSrvRipples - 3,  // two history atlases and the unresolved scene colour
                    kSrvWaterMirror = kSrvHeroMeter - 1,
-                   kSrvHeroEnd = kSrvWaterMirror,
+                   kSrvGore = kSrvWaterMirror - GoreGpu::kSlots,
+                   kSrvBlast = kSrvGore - 4 /* explosion films: ExplosionFx::kSlots */,
+                   kSrvHeroEnd = kSrvBlast,
                    kSrvTextureEnd = kSrvHeroEnd - 64;         // the last ones are for the fitted heroes (scene_hero.inl)
 static_assert(SkyPass::kSlots == 24, "kSrvSky reserves 24 descriptors: keep it equal to SkyPass::kSlots");
 // special pipeline states (make_special)
@@ -261,7 +272,7 @@ enum { kSpMask = 1000, kSpDeliver = 0, kSpSmoke, kSpAccum, kSpLayer, kSpDown, kS
 constexpr unsigned kRtvLoCopy = 15;      // render target view of the arcade-grid destination copy (lo_copy)
 constexpr unsigned kRtvHeroMeter = kRtvLoCopy + 1;
 constexpr unsigned kRtvWaterMirror = kRtvHeroMeter + 2;
-constexpr uint64_t kStaticVb = 64u << 20, kStaticIb = 32u << 20, kDynVb = 32u << 20;   // dynamic: 32 MiB holds Extreme gore at its raised caps
+constexpr uint64_t kStaticVb = 128u << 20, kStaticIb = 32u << 20, kDynVb = 32u << 20;   // dynamic: 32 MiB holds Extreme gore at its raised caps
 constexpr size_t kMorphMaxVertices = 16384;   // keyframe morph: character meshes only (a CPU copy of their vertices is kept)
 constexpr DXGI_FORMAT kColour = DXGI_FORMAT_R8G8B8A8_UNORM, kMotion = DXGI_FORMAT_R16G16_FLOAT, kDepth = DXGI_FORMAT_D32_FLOAT,
                       kAccum = DXGI_FORMAT_R16G16B16A16_FLOAT;
@@ -498,6 +509,7 @@ struct Batch { uint32_t tex; int32_t lightmap; uint32_t first, count; float cent
                 uint32_t tex2 = kNoTexture; uint8_t tex2_mode = 0xFF, tex2_param = 0, tex2_env = 0;
                 mutable float effect_extent = -1.0f;   // local radius for this batch, independent of instance scale
                 float mirror_extent[3] = {};          // local half widths about center for static world batches
+                bool bent = false;                    // holds curved patches (scene_round.inl): fine enough, not displaced any more
                 float pom_radius = 0.0f;              // local bounding sphere radius around center (CPU POM distance cull)
                 float pom_max_frob = 0.0f;            // max triangle Frobenius norm of dP_obj/d(glide_uv) (conservative footprint bound)
                 mutable const Tex* lm_ptr = nullptr; };   // two-texture item (MeshTri), else none; lm_ptr caches valid lm_cache entry
@@ -511,6 +523,8 @@ struct GpuMesh {
     // buffer, so two keys of one flipbook with the same topology can be blended into the dynamic buffer
     std::vector<Vertex> cpu;
     uint64_t topology = 0;
+    bool round = false;                                  // drawn round (scene_round.inl): normals and curves are in the vertices
+    std::shared_ptr<const std::vector<MeshTri>> tris;    // creatures drawn round: the triangles of cpu; null: those of the source Mesh
 };
 
 void rows_from(const Mat34& m, float out[3][4]) {
@@ -582,6 +596,7 @@ struct SceneRenderer::Impl {
         static constexpr uint16_t kSpawnerExplosion = 1u << 6;
         static constexpr uint16_t kProjectile = 1u << 7;
         static constexpr uint16_t kArrow     = 1u << 8;
+        static constexpr uint16_t kRainCard  = 1u << 9, kRainRing = 1u << 10;
         bool luminous()   const { return (flags & kLuminous) != 0u; }
         bool glass()      const { return (flags & kGlass) != 0u; }
         bool beacon()     const { return (flags & kBeacon) != 0u; }
@@ -612,6 +627,8 @@ struct SceneRenderer::Impl {
         if (name.starts_with("BEACONBRIGHT")) t.flags |= TexNameTraits::kBeacon;
         if (name.starts_with("EXPLBIG") || name.starts_with("EXPLDSML")) t.flags |= TexNameTraits::kHitPuff;
         if (name.starts_with("RED_ARROW")) t.flags |= TexNameTraits::kArrow;
+        if (name == "RAIN") t.flags |= TexNameTraits::kRainCard;
+        if (name == "DRIPA" || name == "DRIPB" || name == "DRIPC") t.flags |= TexNameTraits::kRainRing;
         if (!name.empty()) {
             std::string up = name;
             for (char& ch : up) ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
@@ -754,6 +771,7 @@ struct SceneRenderer::Impl {
     double prof_install_ms = 0, prof_mesh_ms = 0, prof_rt_ms = 0, prof_wait_ms = 0; size_t prof_installed = 0; uint32_t prof_meshes = 0, prof_rt_meshes = 0;
     std::chrono::steady_clock::time_point prof_end0{}, prof_mark0{}; std::string prof_marks;
     LightSources light_sources;           // [lights] scene_light_sources.h (idle unless one of its three options is on)
+    PropLight prop_light;                 // place light of the props (scene_prop_light.h; part of the lighting mood)
 
     Com<ID3D12Device> device;
     Com<ID3D12CommandQueue> queue;
@@ -855,6 +873,7 @@ struct SceneRenderer::Impl {
     bool no_motion = false;               // the draws being submitted own no motion vector (particles)
     std::unordered_map<const Mesh*, std::pair<uint64_t, bool>> mask_card_cache;   // mask_card(): meshes with a two-texture alpha-mask triangle (signature, result)
     std::unordered_map<const Mesh*, std::pair<uint64_t, bool>> glow_obj_cache;   // glow_obj(): meshes whose luminous cards dominate (signature, result)
+    std::unordered_map<const Mesh*, std::pair<uint64_t, bool>> solid_obj_cache;  // solid_obj(): solid things below an alpha node, drawn with the lit scene
     std::unordered_map<const Mesh*, std::pair<uint64_t, bool>> soft_obj_cache;   // soft_obj(): meshes whose soft translucent art dominates (signature, result)
     // geo.get of each object of the frame being rendered, resolved on first use (the props gather, the ray-traced draw order rules,
     // the sky test, the draw itself and the mirror extras each asked again: a guest RAM read and a hash lookup per call). Within one
@@ -1006,6 +1025,7 @@ struct SceneRenderer::Impl {
     struct LmKeyHash { size_t operator()(const std::pair<uint32_t, uint32_t>& k) const { return std::hash<uint64_t>()((static_cast<uint64_t>(k.first) << 32) | k.second); } };
     std::unordered_map<std::pair<uint32_t, uint32_t>, Tex, LmKeyHash> lm_cache;   // looked up per batch
     std::unordered_map<const Mesh*, GpuMesh> mesh_cache;
+    std::unordered_map<uint64_t, uint32_t> shared_indices;     // GpuMesh::topology -> first index: the keys of a flipbook have one index list
     int bound_vb = -1;
     ID3D12PipelineState* bound_pso = nullptr;
     D3D_PRIMITIVE_TOPOLOGY bound_topology = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
@@ -1014,12 +1034,15 @@ struct SceneRenderer::Impl {
     int interactive_level = 0;              // 2D interactive ripple & footprint grid (scene_ripples.h): 0 off, 1 on
     int color_grading_level = 0;            // per-realm SDR cinematic color grading (scene_grade.h): 0 off, 1 subtle, 2 gothic
     weather::Profile cur_weather{};
-    weather::Shelter shelter;
+    struct ShelterMap { weather::Shelter map; uint64_t serial = ~0ull; float focus[3] = {}; uint32_t age = 0; };
+    std::array<ShelterMap, 5> shelter_maps;      // by pane_slot: every split-screen pane has the map around its own player
     std::vector<std::array<float, 3>> shelter_vertices;
-    uint64_t shelter_serial = ~0ull;
-    float shelter_focus[3] = {};
-    uint32_t shelter_age = 0;
     void gather_shelter(const GuestRam& ram, const SceneFrame& f, const Mat34& camera) {
+        ShelterMap& here = shelter_maps[pane_slot];
+        weather::Shelter& shelter = here.map;
+        uint64_t& shelter_serial = here.serial;
+        float (&shelter_focus)[3] = here.focus;
+        uint32_t& shelter_age = here.age;
         float focus[3] = {f.camera.target[0], f.camera.target[1], f.camera.target[2]};
         if (focus[0] == 0 && focus[1] == 0 && focus[2] == 0) {
             const float ahead[3] = {0, 0, 28};
@@ -1125,7 +1148,19 @@ struct SceneRenderer::Impl {
     bool rt_applied = false, rt_prev_frame = false, rt_has_ssr_surface = false;
     bool rt_ext = false, rt_traced = false;   // this frame: DLSS Ray Reconstruction denoises (rt_guides.h); the trace ran
     float rt_prev_jit[2] = {0, 0};
-    unsigned n_targets = 2;               // render targets of the main pass (5 with RT guides/material)
+    // Split screen: every pane of a picture follows the picture before it, not the pane drawn just before (rt_picture_begin)
+    bool rt_last_frame = false, rt_pane_kept = false;    // the previous picture was ray traced; this pane was in it, in the same rectangle
+    float rt_last_jit[2] = {0, 0};
+    struct { uint64_t picture = 0; bool on = false; float win[4] = {}; } rt_panes[4];
+    uint64_t rt_picture = 1;
+    void rt_picture_begin() {
+        if (pane_slot <= 1) { ++rt_picture; rt_last_frame = rt_prev_frame; rt_last_jit[0] = rt_prev_jit[0]; rt_last_jit[1] = rt_prev_jit[1]; }
+        auto& p = rt_panes[pane_slot ? (pane_slot - 1) & 3u : 0u];
+        rt_pane_kept = p.picture + 1 == rt_picture && p.on == pane_on && (!pane_on || std::equal(pane_win, pane_win + 4, p.win));
+        p.picture = rt_picture; p.on = pane_on;
+        std::copy(pane_win, pane_win + 4, p.win);
+    }
+    unsigned n_targets = 2;              // render targets of the main pass (5 with RT guides/material)
     Com<ID3D12Resource> gbuf, albedo, material;
     Com<ID3DBlob> ps_rt;
     std::vector<gdl::rt::GeoRecord> rt_recs;
@@ -1197,6 +1232,7 @@ struct SceneRenderer::Impl {
             choice_level(opt.character_models, hd_heroes && *hd_heroes ? hd_heroes : "enhanced", {"arcade","enhanced"});
         relight_.configure(opt.lighting_mood, opt.rt_specular, opt.exact565);   // lighting mood (scene_relight.h)
         if (const char* km = std::getenv("GDL_SCENE_KEYMORPH"); km && *km && std::atoi(km) == 0) smooth_keys = false;
+        if (const char* rs = std::getenv("GDL_SCENE_ROUND"); rs && *rs && std::atoi(rs) == 0) round_enabled = false;
         if (const char* arrows = std::getenv("GDL_SCENE_ARROWS"); opt.exact565 || (arrows && *arrows && std::atoi(arrows) == 0)) smooth_arrows = false;
         relief_level = opt.exact565 ? 0u : static_cast<unsigned>(choice_level(opt.parallax_relief, std::getenv("GDL_SCENE_PARALLAX_RELIEF"),
                                                                              {"off", "low", "high"}));
@@ -1272,6 +1308,8 @@ struct SceneRenderer::Impl {
         world_blas_cap = world_mode == 2 ? 6000u : 1600u;   // bottom-level structures in all (drawn meshes included)
         light_sources.configure(opt.exact565 ? 0 : opt.baked_light_sources, opt.exact565 ? 0 : opt.hero_light, opt.exact565 ? 0 : opt.living_flames);   // [lights]
         light_sources_set_mood(relight_.mood);   // [lights] hero-light strength follows the lighting mood
+        prop_light.configure(relight_.on());     // off with the arcade mood and in the exact mode
+        relight_.props = prop_light.on();
         game_w = 512.0f * opt.aspect / (4.0f / 3.0f);
         wide_dx = (game_w - 512.0f) * 0.5f;
         {
@@ -1482,6 +1520,7 @@ struct SceneRenderer::Impl {
         wait_value(fence_value);
     }
 
+#include "scene_round.inl"
 #include "scene_assets.inl"
 
     // ---- frame
@@ -2002,18 +2041,22 @@ struct SceneRenderer::Impl {
         const Mesh* other = geo.get(ram, o.obj_id >> 16, o.morph_lodrec);
         if (!other) return own;
         const GpuMesh& om = gpu_mesh(ram, *other);
+        return blend_keys(gm,om,o.morph_w);
+    }
+    int32_t blend_keys(const GpuMesh& gm,const GpuMesh& om,float weight) {
+        const int32_t own=static_cast<int32_t>(gm.vbase);
         if (om.topology != gm.topology || om.cpu.size() != gm.cpu.size()) { ++stats.morph_mismatch; return own; }
         uint32_t first = 0;
         Vertex* d = dyn(static_cast<uint32_t>(gm.cpu.size()), first);
         if (!d) return own;
-        const float w = std::min(o.morph_w, 1.0f), w0 = 1.0f - w;
-        for (size_t i = 0; i < gm.cpu.size(); ++i) {
-            const Vertex& a = gm.cpu[i];
-            const Vertex& b = om.cpu[i];
-            d[i] = a;
-            for (int k = 0; k < 3; ++k) { d[i].pos[k] = a.pos[k] * w0 + b.pos[k] * w; d[i].nrm[k] = a.nrm[k] * w0 + b.nrm[k] * w; }
-            d[i].shade = a.shade * w0 + b.shade * w;
-        }
+        // All eleven floats of a vertex at once (texture coordinates are equal in both keys, so they stay as they are): a plain
+        // loop the compiler turns into vector code. Round creatures have several times the vertices of the arcade's.
+        static_assert(sizeof(Vertex) == 11 * sizeof(float));
+        const float w = std::min(weight, 1.0f);
+        const float* __restrict a = reinterpret_cast<const float*>(gm.cpu.data());
+        const float* __restrict b = reinterpret_cast<const float*>(om.cpu.data());
+        float* __restrict out = reinterpret_cast<float*>(d);
+        for (size_t i = 0, n = gm.cpu.size() * 11; i < n; ++i) out[i] = a[i] + (b[i] - a[i]) * w;
         ++stats.morphs;
         return static_cast<int32_t>(first);
     }
@@ -2075,6 +2118,8 @@ struct SceneRenderer::Impl {
 
 #include "scene_gore_draw.inl"
 #include "gore_fx_draw.inl"
+#include "gore_gpu.inl"
+#include "gore_wounds.inl"
 
     static float random_wobble(uint32_t& value) {
         value ^= value << 13; value ^= value >> 17; value ^= value << 5;
@@ -2164,11 +2209,14 @@ struct SceneRenderer::Impl {
         retire(fx->pending_uploads);
         if (static_compact_needed_ || vb_static_used >= kStaticVb * 3 / 4 || ib_static_used >= kStaticIb * 3 / 4)
             compact_static_geometry();
+        round_begin_frame();
+        if (round_on()) for (const SceneObject& o : f.objects) if (round_translucent(o)) round_see(o, geo.get(ram, o));
         sky_begin_frame();
         character_begin_frame(ram);
         rt_frame = rt && (rt_level > 0 || rt_gi_level > 0 || rt_pt_level > 0);
         n_targets = rt_frame ? 5 : 2;
         rt_applied = false; rt_traced = false; rt_has_ssr_surface = false;
+        rt_picture_begin();
         if (rt_frame) {
             ++rt_frame_no;
             world_emitted = world_built = 0;
@@ -2183,7 +2231,7 @@ struct SceneRenderer::Impl {
             // Split screen: each pane traces only its own rectangle (pane_window) and the later panes of a picture keep
             // the history buffers of the first, so every pane carries its own history. So does the contact term; the volumes
             // keep one history for the whole target: it restarts whenever the pane changes (RtVolume::set_view).
-            if (pane_slot > 1) rt->same_picture();
+            if (pane_slot > 1) rt->same_picture(pane_slot - 1);
             if (rtvol) rtvol->set_view(pane_slot);
         }
         check(fx->alloc->Reset(), "allocator Reset");
@@ -2329,6 +2377,7 @@ struct SceneRenderer::Impl {
         turbo_fx.update(ram, f, f.state.game_time + fxr.test_dt * static_cast<float>(fxr.frame + 1u), !opt.exact565 && opt.three_d);
         bestiary_begin(ram,f);
         hero_begin(ram,f,prev);
+        gore_gpu_begin(f);                                      // the effects ask whether the modelled gore draws
         fx_begin_frame(ram, f, v);
         gather_summon_targets(f, v, effects);
         ssp_scan(ram, f, v, fc);                                // living slime spawners (scene_slime_spawner.inl)
@@ -2367,6 +2416,10 @@ struct SceneRenderer::Impl {
             if (relight_.on()) relight_.exposure(exposure_mood, rt_frame, &relight_values);           // [lightfix] exposure limits per mood and frame kind ([art-light] and level)
             relight_.frame_objects(f.objects);
             relight_.fill_frame(fc.relight0, fc.relight1, fc.relight2, fc.fogc, relight_values, play, fc.relight_lc);   // [art-light2] + world hue / relief shares
+            if (prop_light.on()) {       // the props take the light of their place: from the light maps read so far
+                if (play && opt.three_d) light_sources.read_level(ram, f, v, geo, tsrc, opt.sync);
+                prop_light.begin_frame(ram, f, light_sources, play && opt.three_d, relight_values, ram.u32(0x8021CBE8u), opt.sync && !light_sources.paced());
+            }
             if (relight_.on() && play && relight_.forward_lights && !rt_frame) {
                 gdl::rt::Params lights;
                 lights.level = 2;      // budget 8 = relight::kForwardLights
@@ -2483,6 +2536,11 @@ struct SceneRenderer::Impl {
                 if (rf.stamp_count >= 32u) return;
                 rf.stamps[rf.stamp_count++] = RippleStamp{x, z, rad, wave, trail, wake, 0.0f, 0.0f};
             };
+            auto add_footstep = [&](float x, float z, float rad, float wave, float trail, float wake) {
+                if (rf.stamp_count >= 32u) return;
+                add_stamp(x, z, rad, wave, trail, wake);
+                rf.stamps[rf.stamp_count - 1u].once = true;      // one impulse, whatever the display rate
+            };
             for (unsigned p = 0; p < 4; ++p) {
                 const auto& h=f.heroes[p];
                 const float px=h.feet[0],pz=h.feet[2];
@@ -2490,7 +2548,7 @@ struct SceneRenderer::Impl {
                     foot_trail[p].valid=false;continue;
                 }
                 fx_sum += px; fz_sum += pz; ++fn;
-                foot_trail[p].advance(px,pz,rf.reset,add_stamp);
+                foot_trail[p].advance(px,pz,rf.reset,add_footstep);
             }
             if (fn > 0) { rf.focus_x = fx_sum / fn; rf.focus_z = fz_sum / fn; }
             else { rf.focus_x = f.camera.target[0]; rf.focus_z = f.camera.target[2]; }
@@ -2661,9 +2719,32 @@ struct SceneRenderer::Impl {
                     soft_obj_cache[g] = {sig, r};
                     return r;
                 };
+                // Place light (scene_prop_light.h): the game sorts everything below an "alpha" node behind the opaque scene, solid things
+                // with it (mount-b3: a barrel and four pieces of junk). After the composite they got no traced light, no shadow and no
+                // haze: unlit cut-outs in front of a lit room. What writes depth and is not translucent art is a surface.
+                auto solid_obj = [&](const SceneObject& o) {
+                    if (!relight_.props || (o.flags & 0x80u) || ((o.flags & 0x10000u) && (o.lod_flags & 1u))) return false;
+                    const Mesh* g = object_mesh(ram, o);
+                    if (!g || g->tris.empty()) return false;
+                    const uint64_t sig = (static_cast<uint64_t>(g->tris.size()) << 32) ^ (static_cast<uint64_t>(g->tris.front().tex) * 0x9E3779B1u) ^ g->tris.back().tex;
+                    const auto hit = solid_obj_cache.find(g);
+                    if (hit != solid_obj_cache.end() && hit->second.first == sig) return hit->second.second;
+                    bool solid = false;
+                    for (const MeshTri& t : g->tris) {
+                        if (t.tex == kNoTexture) continue;
+                        Tex tx_hold;
+                        const Tex& tx = texture_ref(ram, t.tex, tx_hold);
+                        if (!tx.valid) return false;      // a texture still loading: decided again next frame
+                        solid = tx.partial_share < 0.35f;       // (the edge of a cut-out is)
+                        if (!solid) break;
+                    }
+                    if (solid_obj_cache.size() > 8192) solid_obj_cache.clear();
+                    solid_obj_cache[g] = {sig, solid};
+                    return solid;
+                };
                 for (uint16_t oi : f.draw_order) {
                     const SceneObject& o = f.objects[oi];
-                    if (!o.deferred || (o.transparency == 0 && !(o.flags & 0x40800000u) && !o.in_alpha_subtree && !mask_card(o) && !glow_obj(o) && !soft_obj(o)) ||
+                    if (!o.deferred || (o.transparency == 0 && !(o.flags & 0x40800000u) && (!o.in_alpha_subtree || (solid_obj(o) && !prop_light.warns(ram, o))) && !mask_card(o) && !glow_obj(o) && !soft_obj(o)) ||
                         (props_on && props.carries(o.node))) rt_order.push_back(oi);   // the draw a 3D pickup model replaces: opaque (scene_props.h)
                     else rt_rest.push_back(oi);
                     if (props_on && props.keeps(o.node)) rt_rest.push_back(oi);   // kPropKeep: the replaced draw itself, at its own place
@@ -2786,8 +2867,21 @@ struct SceneRenderer::Impl {
                 if (opt.exact565 || st.game_state != 0x400fu) return;
                 const bool motion_was = no_motion;
                 no_motion = true;
+                gore_step = prev ? std::clamp(st.game_time - prev->state.game_time, 0.0f, 0.1f) : 0.0f;
                 draw_gore(ram, f, v, pv, xs, ys, cx, cy, pxs, pys, pcx, pcy, fog_on, out);
                 no_motion = motion_was;
+            };
+            // Modelled gore and liquid (gore_gpu.inl) are part of the opaque scene: before its ray-traced light and before the decals.
+            bool gore_solid_done = false;
+            auto gore_solid_pass = [&] {
+                if (gore_solid_done) return;
+                gore_solid_done = true;
+                if (!gore_gpu_on) return;
+                if (pass_on) gpu_mark("rt_begin");              // the level and the bodies until here
+                exit_soft_depth_ro();
+                fx_soot(f, v, jx, jy, targets, dsv);            // scorch marks lie under the blood
+                gore_gpu_draw(ram, f, prev, v, pv, xs, ys, cx, cy, fog_on, targets, dsv);
+                if (pass_on) gpu_mark("gore_solid");
             };
             const bool hub_hide_on = opt.three_d && !opt.exact565 && realm_hub::hub_state(f.state.game_state) &&
                                      (realm_hub::env_gate() > 0 || (realm_hub::env_gate() < 0 && (opt.enhancements & kRealmAtmosphere)));
@@ -2802,8 +2896,8 @@ struct SceneRenderer::Impl {
                 const uint16_t oi = (*order)[k];
                 const bool rt_only = oi >= f.objects.size();      // a world object of the ray-traced scene: records only, never drawn
                 const SceneObject& o_src = rt_only ? rt_extra_objs[oi - f.objects.size()] : f.objects[oi];
-                if (rt_frame && !rt_applied && k == rt_split) { exit_soft_depth_ro(); set_primitive_topology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST); prof_mark("before_rt"); rt_apply(ram, f, prev, vp, v, targets, dsv, jx, jy); prof_mark("rt_apply"); }
-                if (!fx_decals_done && (rt_frame ? k >= rt_split : o_src.deferred)) { fx_decals_done = true; exit_soft_depth_ro(); set_primitive_topology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST); if (pass_on && !rt_frame) gpu_mark("rt_begin"); flush_water(mirror_view, targets, dsv, fog_on); flush_water(mirror_view, targets, dsv, fog_on, false, true); fx_decals(f, v, jx, jy, targets, dsv); spfx_stage(gdl::spfx::kStageAfterOpaque, targets, dsv); if (pass_on) gpu_mark("decals"); }
+                if (rt_frame && !rt_applied && k == rt_split) { gore_solid_pass(); exit_soft_depth_ro(); set_primitive_topology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST); prof_mark("before_rt"); rt_apply(ram, f, prev, vp, v, targets, dsv, jx, jy); prof_mark("rt_apply"); }
+                if (!fx_decals_done && (rt_frame ? k >= rt_split : o_src.deferred)) { fx_decals_done = true; gore_solid_pass(); exit_soft_depth_ro(); set_primitive_topology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST); if (pass_on && !rt_frame) gpu_mark("rt_begin"); flush_water(mirror_view, targets, dsv, fog_on); flush_water(mirror_view, targets, dsv, fog_on, false, true); fx_decals(f, v, jx, jy, targets, dsv); spfx_stage(gdl::spfx::kStageAfterOpaque, targets, dsv); if (pass_on) gpu_mark("decals"); }
                 if (sky && !sky_done && (rt_frame ? (rt_applied && k >= rt_split) : o_src.deferred)) { exit_soft_depth_ro(); set_primitive_topology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST); sky_aerial_apply(v, vp, targets, dsv); if (pass_on) gpu_mark("sky_aerial"); }
                 if (fx_decals_done && !gore_done && (!sky || sky_done)) { exit_soft_depth_ro(); set_primitive_topology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST); gore_pass(); }
                 if (o_src.deferred && !rt_only && (rt_frame ? k >= rt_split : k >= prop_split || !prop_reordered)) { set_primitive_topology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST); draw_sprites(o_src.sort_key); }
@@ -2815,6 +2909,7 @@ struct SceneRenderer::Impl {
                 const Mesh* g = object_mesh(ram, o_src);
                 if (g && o_src.limb_piece) { g = limb_mesh(*g, o_src.lodrec, o_src.limb_piece, o_src.limb_mat); if (!g) continue; }
                 if (g && !rt_only && pfx_hides(o_src, *g)) continue;   // an effect pickup's arcade effect: drawn by pfx_draw instead
+                if (g && !rt_only && gore_hides_card(ram, o_src, *g)) continue;   // the arcade's blood card: a simulated splash stands for it (gore_gpu.inl)
                 // 3D pickup model in place of the item's card (scene_props.h)
                 bool prop_hide = false;
                 const PropLibrary::Icon* prop_icon = nullptr;
@@ -2909,6 +3004,7 @@ struct SceneRenderer::Impl {
                 if (rt_only && !rt->has_mesh(g) && rt->blas_count() >= world_blas_cap) continue;
                 const bool prof_new_mesh = prof_on && !mesh_cache.count(g);
                 const auto prof_m0 = prof_new_mesh ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+                round_see(o, g);
                 const GpuMesh& gm = gpu_mesh(ram, *g);
                 if (prof_new_mesh) { prof_mesh_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - prof_m0).count(); ++prof_meshes; }
                 if (gm.batches.empty()) continue;
@@ -2967,6 +3063,8 @@ struct SceneRenderer::Impl {
                     tmp = mat_concat(pv.view_matrix, o.world);
                     pm = &tmp;
                 }
+                if (gore_gpu_on && o_src.limb_piece && !rt_only) gore_want_cap(ram, o_src, *g, o.model_view, *pm);
+                if (gore_gpu_on && opt.gore_level && ds.zwrite && !o_src.limb_piece && !rt_only && !(summon && summon->form) && gore_gpu->has_wounds()) gore_want_body(ram, f, o, *g, gm, o.model_view, *pm);
                 if (opt.exact565) copy_destination();
                 if (!rt_only) bind_vb(draw_vb);
                 if (debug_log) std::fprintf(stderr, "obj %08X type %d flags %08X lodflags %08X tris %zu batches %zu fbz %08X c0 %.2f %.2f %.2f %.2f c1 %.2f %.2f %.2f %.2f blend %u/%u atest %u z %d/%d shade %u mvT %.1f %.1f %.1f\n",
@@ -3023,7 +3121,7 @@ struct SceneRenderer::Impl {
                         const uint8_t tag = body ? 2u : 1u;
                         for (unsigned vi = 0; vi < nvis; ++vi) actor_lineage_cache.emplace(visited[vi], tag);
                     }
-                    if (!body) stains = gore_stains.sample(o, f.gore, st.game_time, false);
+                    if (!body) { if (!gore_gpu_on) stains = gore_stains.sample(o, f.gore, st.game_time, false); }   // else real splashes (gore_gpu.inl)
                     else if (const GoreFx* afx = gore_fx_peek(f, v)) stains = gore_stains.sample_actor(o, *afx, st.game_time);   // GoreFxActorStain
                 }
                 DrawCB object_cb{};
@@ -3053,6 +3151,11 @@ struct SceneRenderer::Impl {
                     else hero_proxy = hero_pending(o);
                 }
                 const bool death_flash = is_enemy_death_flash(ram, o);
+                PropLight::Lit place;       // the baked light of the place where this prop stands (scene_prop_light.h)
+                if (prop_light.active() && ds.zwrite && !backdrop && !hero_proxy && !ooze && !death_flash && !(prop_fx > 0.0f) && !(summon && summon->form) &&
+                    !o_src.limb_piece && g->lightmaps.empty() && (relight_.big_radius <= 0.0f || o.radius <= relight_.big_radius) &&
+                    ((ds.blend_src == 4 && ds.blend_dst == 0) || (ds.blend_src == 1 && ds.blend_dst == 5)))
+                    place = prop_light.at(ram, light_sources, o, *g, gm.bmin, gm.bmax, gm.shade, PropLight::constant_level(ds), prop != nullptr, !rt_frame || k < rt_split);
                 bool recorded_for_mirror = false;
                 const Mat34 fluid_world = water_level ? mat_concat(v.cam_matrix, o.model_view) : Mat34{};
                 for (const Batch& b : gm.batches) {
@@ -3215,7 +3318,7 @@ struct SceneRenderer::Impl {
                             const float reach = b.pom_radius * mv_z_s;
                             const float z_min = disp_z - reach, z_max = disp_z + reach;
                             const bool want_disp = relief_level > 1 && authored && ds.zwrite && displaced_budget > 0 &&
-                                                   z_max > 1.0f && z_min < kReliefDispFar[opt.geometry_detail >= 3 ? 1 : 0] && b.triangles >= 2 && b.triangles <= 4000;
+                                                   z_max > 1.0f && z_min < kReliefDispFar[opt.geometry_detail >= 3 ? 1 : 0] && b.triangles >= 2 && b.triangles <= 4000 && !b.bent;
                             // Conservative CPU distance cull for POM: parallax_uv() sets strength = 0 while the whole depth
                             // is below kReliefMinPixels. The batch's nearest possible view-space Z and the worst-case UV
                             // Jacobian Frobenius norm (an upper bound of the tile length) keep the parallax output identical
@@ -3289,6 +3392,11 @@ struct SceneRenderer::Impl {
                     if (relight_.shader_on() && relight::keeps_level(cb.rtclass, material_id, material.emission, tt.fx_kind == kFxLava || tt.water() ||
                             fin_tid.first == TextureFinish::Liquid || fin_tid.first == TextureFinish::Vapour, o.radius, relight_.big_radius))
                         cb.rtpad[2] |= relight::kKeepBit;
+                    // place light: every solid part that is not its own light
+                    else if (place.on && cb.rtclass >= 2u && !(t0 && PropLight::see_through(t0->partial_share, t0->mat_srv ? t0->mat.profile : 0u)) && !(place.floats && t0 && t0->partial_share > 0.15f) && !glow_card && !fin_tid.second && tt.fx_kind == 0 && material.emission <= 0.0f && map_rt_emission <= 0.0f && !fluid_k &&
+                             material.cls != MaterialClass::kEmissiveEffect && material.cls != MaterialClass::kSmoke && material.cls != MaterialClass::kWater && material.cls != MaterialClass::kGlass)
+                        cb.place = prop_light.thin(place, t0 ? t0->partial_share : 0.0f);
+                    else if (cb.rtclass == 1u && prop_light.active()) cb.place.share = PropLight::kWorldStraw;
                     if (t0 && t0->mat_srv && t0->mat.profile < 24) ++stats.fluid_profile[t0->mat.profile];
                     if (!fluid_log_path.empty()) fluid_log(ram, tid, t0, t1, ds, g->mesh_type, material.cls, st, b.count / 3);
                     // water proper: the material pack calls the texture water, or (no pack entry) it is a light-mapped world surface; the
@@ -3340,7 +3448,7 @@ struct SceneRenderer::Impl {
                         r.uvs[0] = cb.uvs[0]; r.uvs[1] = cb.uvs[1]; r.lms[0] = cb.uvs[2]; r.lms[1] = cb.uvs[3];
                         std::memcpy(r.uvx, cb.uvx, 16);
                         r.c0[0] = static_cast<float>(o.bright); r.c0[1] = ds.atest_ref >= 0x80 ? 0.5f : 0.25f;
-                        r.c0[2] = static_cast<float>(gm.shade); r.c0[3] = static_cast<float>(cb.rtclass);
+                        r.c0[2] = static_cast<float>(gm.shade); r.c0[3] = static_cast<float>(cb.rtclass) + cb.place.fraction();   // + place light (shade_hit)
                         if (t0 && t0->valid) { r.tint[0] = t0->avg[0]; r.tint[1] = t0->avg[1]; r.tint[2] = t0->avg[2]; }
                         r.tint[3] = (t0 && t0->valid && t0->cutout) ? 1.0f : 0.0f;
                         r.material[0] = static_cast<float>(material.cls);
@@ -3364,7 +3472,7 @@ struct SceneRenderer::Impl {
                         *g, ds, authored_lightmap, t0 && t0->valid && t0->opaque);
                     bool pn_this = false;
                     if (!displace_this && opt.geometry_detail >= 3 && !opt.exact565 && hs_pn && ds_pn && pn_budget > 0 &&
-                        !prop && !backdrop && ds.zwrite && !water_batch && !ocean_batch && g->mesh_type != 7 && g->mesh_type != 9 &&
+                        !prop && !backdrop && ds.zwrite && !water_batch && !ocean_batch && !gm.round && g->mesh_type != 7 && g->mesh_type != 9 &&
                         !(cb.flags & (F_SCREEN | F_PARTICLE | F_EXACT | F_HOST_GLOW | F_WATER | F_SOFT | F_GLOW_CARD)) &&
                         b.triangles >= 4 && b.triangles <= 4000) {
                         const float z = o.model_view[2] * b.center[0] + o.model_view[5] * b.center[1] + o.model_view[8] * b.center[2] + o.model_view[11];
@@ -3396,6 +3504,7 @@ struct SceneRenderer::Impl {
                         cb.flags |= F_SOFT; cb.matmap[0] = 0.0f;
                     }
                     char_map_srv = char_srv;
+                    if (weather_level) cb.rtpad[2] |= (tt.flags & TexNameTraits::kRainCard) ? kRainCardBit : (tt.flags & TexNameTraits::kRainRing) ? kRainRingBit : 0u;
                     bool soft_glow_no_zwrite = false;
                     if (glow_card) {
                         cb.flags |= F_GLOW_CARD; glow_overlay = true;
@@ -3469,10 +3578,11 @@ struct SceneRenderer::Impl {
                     glow_overlay = false; cutout_overlay = false;
                     char_map_srv = 0;
                     if (audit_on())
-                        audit("B %08X %zu %d %s %s tex%d blend %u/%u z%d atest %u cls %s fl %08X x %.4f y %.4f r %.1f zv %.1f bright %d key %016llx\n", o.node, static_cast<size_t>(&b - gm.batches.data()), g->mesh_type,
+                        audit("B %08X %zu %d %s %s tex%d blend %u/%u z%d atest %u cls %s fl %08X x %.4f y %.4f r %.1f zv %.1f bright %d key %016llx rtc %u place %.3f late %d soft %.2f prof %u\n", o.node, static_cast<size_t>(&b - gm.batches.data()), g->mesh_type,
                               audit_tex_name(ram, tid), submitted ? "drawn" : "submit_fail", (t0 && t0->valid) ? 1 : 0, ds.blend_src, ds.blend_dst, ds.zwrite ? 1 : 0, ds.atest_ref,
                               material_class_name(material.cls), o.flags, (ac[0] / std::max(ac[2], 1.0f) * xs + cx) / (game_w), (ac[1] / std::max(ac[2], 1.0f) * ys + cy) / 384.0f,
-                              o.radius * xs / std::max(ac[2], 1.0f), ac[2], static_cast<int>(o.bright), static_cast<unsigned long long>(t0 ? t0->pack_key : 0));
+                              o.radius * xs / std::max(ac[2], 1.0f), ac[2], static_cast<int>(o.bright), static_cast<unsigned long long>(t0 ? t0->pack_key : 0),
+                              cb.rtclass, cb.place.mul ? cb.place.fraction() * 4.0f : (cb.rtpad[2] & relight::kKeepBit) ? -1.0f : 0.0f, rt_frame && k >= rt_split ? 1 : 0, t0 ? t0->partial_share : 0.0f, t0 && t0->mat_srv ? t0->mat.profile : 0u);
                     if (!submitted) { tess_mode = 0; break; }
                     if (water_on && card_ds.zwrite && !backdrop && !fluid_k && !(cb.flags & (F_SCREEN | F_PARTICLE | F_WATER | F_HOST_GLOW))) {
                         if (!recorded_for_mirror) { mirror_submitted.insert(o.node); recorded_for_mirror = true; }
@@ -3534,12 +3644,12 @@ struct SceneRenderer::Impl {
             }
             exit_soft_depth_ro();
             set_primitive_topology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-            if (rt_frame && !rt_applied) { prof_mark("before_rt"); rt_apply(ram, f, prev, vp, v, targets, dsv, jx, jy); prof_mark("rt_apply"); }
+            if (rt_frame && !rt_applied) { gore_solid_pass(); prof_mark("before_rt"); rt_apply(ram, f, prev, vp, v, targets, dsv, jx, jy); prof_mark("rt_apply"); }
             if (pass_on && !rt_frame && !fx_decals_done) gpu_mark("rt_begin");
             flush_water(mirror_view, targets, dsv, fog_on);
             flush_water(mirror_view, targets, dsv, fog_on, false, true);
             flush_water(mirror_view, targets, dsv, fog_on, true);
-            if (!fx_decals_done) { fx_decals_done = true; fx_decals(f, v, jx, jy, targets, dsv); spfx_stage(gdl::spfx::kStageAfterOpaque, targets, dsv); if (pass_on) gpu_mark("decals"); }
+            if (!fx_decals_done) { fx_decals_done = true; gore_solid_pass(); fx_decals(f, v, jx, jy, targets, dsv); spfx_stage(gdl::spfx::kStageAfterOpaque, targets, dsv); if (pass_on) gpu_mark("decals"); }
             if (sky && !sky_done) { sky_aerial_apply(v, vp, targets, dsv); if (pass_on) gpu_mark("sky_aerial"); }
             gore_pass();     // no translucent object this frame: still before the polygon list (trails) and particles
 
@@ -4324,10 +4434,10 @@ struct SceneRenderer::Impl {
                         stage_timer_drawn = draw_stage_hud(*stage_plate, 206, 306, 106, 43);
                 }
                 const bool item_icon = oi >= first_icon && oi < first_popup;
-                if(st.game_state==0x400fu && b.cls==kBlitHud && b.address && b.y==-0x152) {
+                if(b.cls==kBlitHud && b.address && b.y==-0x152) {
                     bool replaced=false;
                     for(unsigned seat=0;seat<4;++seat) {
-                        const auto& body=bestiary_bodies[seat];
+                        const auto& body=bestiary_panels[seat];
                         if(!body || b.address!=ram.u32(0x8021E008u+seat*0x1c))continue;
                         const auto& plate=body->nameplate;
                         if(plate.rgba.empty())break;
@@ -4973,7 +5083,7 @@ struct SceneRenderer::Impl {
     void compact_static_geometry() {
         const uint64_t vb_before = vb_static_used, ib_before = ib_static_used;
         wait();
-        mesh_cache.clear();
+        mesh_cache.clear(); shared_indices.clear();
         vb_static_used = 0;
         ib_static_used = 0;
         stats.meshes = 0;
@@ -5000,7 +5110,7 @@ struct SceneRenderer::Impl {
         broken_wood_barrels.clear();
         broken_wood_barrels_time = -1.0f;
         broken_wood_barrels_serial = ~0ull;
-        shelter_serial = ~0ull;
+        for (ShelterMap& m : shelter_maps) m.serial = ~0ull;
         animated_tids.clear();
         arrow_solid_frames.clear();
         // texture ids are model slot << 16 | index and the slots are reused by the next level: what was learnt from the names
@@ -5029,9 +5139,11 @@ struct SceneRenderer::Impl {
         if (rt) { rt->forget_all(); rt->collect(); rt->reset_history(); rt_ghosts.clear(); world_res.clear(); world_bytes = 0; ++tex_gen; }
         for (FrameCtx& c : ctx) retire(c.pending_uploads);
         geo.clear();
+        round_forget();
         gore_fx_bounds_.clear();   // keyed by Mesh*: the meshes were just freed, an address can be reused by another mesh
         light_sources.flush();   // [lights]
-        next_srv = kSrvFirstTexture; vb_static_used = 0; ib_static_used = 0; static_compact_needed_ = false;
+        prop_light.flush(); solid_obj_cache.clear();
+        next_srv = kSrvFirstTexture; vb_static_used = 0; ib_static_used = 0; static_compact_needed_ = false; shared_indices.clear();
         stats.textures = stats.lightmaps = stats.textures_missing = stats.meshes = 0;
         if (prep_split_log)
             std::fprintf(stderr, "SCENE FLUSH: flush_caches took %.2f ms\n", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - flush_t0).count());

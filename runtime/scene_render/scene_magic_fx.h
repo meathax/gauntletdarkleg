@@ -352,7 +352,7 @@ public:
                 elem = static_cast<MagicElement>(elem_ovr);
             }
             const int8_t char_kind = (owner >= 0 && f.heroes_valid && f.heroes[owner].present)
-                                   ? f.heroes[owner].kind
+                                   ? resolve_char_kind(f.heroes[owner])
                                    : (owner >= 0 ? hero_hist_[owner].kind : -1);
 
             if (oc.mode == MagicMode::Shot && owner >= 0) {
@@ -411,7 +411,7 @@ public:
                 r.elem = static_cast<MagicElement>(el);
                 r.mode = MagicMode::Cast;
                 r.hero_slot = static_cast<int8_t>(p);
-                r.char_kind = h.kind;
+                r.char_kind = resolve_char_kind(h);
                 r.sum_pos[0] = h.centre[0]; r.sum_pos[1] = h.centre[1]; r.sum_pos[2] = h.centre[2];
                 r.feet_y = std::isfinite(h.feet[1]) ? h.feet[1] : (h.centre[1] - 3.6f);
                 r.has_feet = true;
@@ -458,6 +458,7 @@ public:
                     tr->feet[2] = f.heroes[tr->hero_slot].feet[2];
                 }
             }
+            tr->node = r.node;
             tr->last_active = now;
             tr->seen_frame = frame_;
             tr->onset = fresh;
@@ -576,7 +577,7 @@ private:
             const auto& h = f.heroes[p];
             HeroHist& hh = hero_hist_[p];
             if (!h.present) { hh.valid = false; continue; }
-            hh.kind = h.kind;
+            hh.kind = resolve_char_kind(h);
             // Potion count dropped -> record the exact potion colour that was just consumed!
             if (hh.valid && h.potions < hh.prev_potions && hh.prev_potions > 0 && hh.prev_potions <= 4) {
                 const uint32_t spent = hh.prev_kinds[hh.prev_potions - 1];
@@ -647,6 +648,11 @@ private:
         return it->second.classes[idx];
     }
 
+    // The character's own flourish: 0..15 with the alter-ego twins (kind alone is only the base class 0..7).
+    static int8_t resolve_char_kind(const gdl::scene::SceneHero& h) {
+        return h.character >= 0 && h.character < 16 ? h.character : h.kind;
+    }
+
     Track* find_or_create_track(MagicMode mode, MagicElement elem, int8_t hero_slot, int8_t char_kind,
                                 uint32_t node, float px, float py, float pz, float fy, float now) {
         const float max_d = (mode == MagicMode::Shot) ? 14.0f : (mode == MagicMode::Blast) ? 16.0f : 10.0f;
@@ -655,6 +661,8 @@ private:
         for (Track& t : tracks_) {
             if (t.mode != mode || t.elem != elem) continue;
             if (t.hero_slot >= 0 && hero_slot >= 0 && t.hero_slot != hero_slot) continue;
+            // a new object after the old one ended (only its afterglow lingers) is a new spell with its own burst
+            if (t.node != node && now - t.last_active > 0.12f) continue;
             const float dx = t.pos[0] - px, dz = t.pos[2] - pz;
             const float d2 = dx * dx + dz * dz;
             if (d2 < best_d2) { best_d2 = d2; best = &t; }

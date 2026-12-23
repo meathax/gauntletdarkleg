@@ -15,6 +15,10 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+#else
+#include <cerrno>
+#include <fcntl.h>
+#include <unistd.h>
 #endif
 namespace gdl {
 namespace {
@@ -43,6 +47,23 @@ void exact_read(std::istream& in,uint8_t* p,size_t n){
 void exact_write(std::ostream& out,const uint8_t* p,size_t n){
     if(!out.write(reinterpret_cast<const char*>(p),static_cast<std::streamsize>(n)))
         throw std::runtime_error("failed to write IDE save overlay");
+}
+// The bytes must be on the disk before the rename is: after a power cut the save would otherwise be the new name with
+// zeros in it, which no later start accepts (as the NVRAM, settings and profile files do).
+void flush_to_disk(const std::filesystem::path& file){
+#ifdef _WIN32
+    HANDLE handle=CreateFileW(file.c_str(),GENERIC_WRITE,FILE_SHARE_READ,nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
+    if(handle==INVALID_HANDLE_VALUE)throw std::system_error(int(GetLastError()),std::system_category(),"open IDE save for flush");
+    const bool flushed=FlushFileBuffers(handle)!=0;const DWORD error=flushed?ERROR_SUCCESS:GetLastError();
+    CloseHandle(handle);
+    if(!flushed)throw std::system_error(int(error),std::system_category(),"flush IDE save");
+#else
+    const int handle=::open(file.c_str(),O_RDONLY|O_CLOEXEC);
+    if(handle<0)throw std::system_error(errno,std::generic_category(),"open IDE save for flush");
+    const bool flushed=::fsync(handle)==0;const int error=errno;
+    ::close(handle);
+    if(!flushed)throw std::system_error(error,std::generic_category(),"flush IDE save");
+#endif
 }
 void atomic_replace(const std::filesystem::path& from,const std::filesystem::path& to){
 #ifdef _WIN32
@@ -193,6 +214,7 @@ void write_overlay_file(const std::filesystem::path& path,const std::array<uint8
         out.flush();if(!out)throw std::runtime_error("cannot flush IDE save overlay");
         out.close();if(!out)throw std::runtime_error("cannot close IDE save overlay");
     }
+    flush_to_disk(temporary.file);
     atomic_replace(temporary.file,path);
 }
 }

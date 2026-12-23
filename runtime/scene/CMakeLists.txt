@@ -9,6 +9,8 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 add_library(gdl_scene STATIC
     scene_capture.cpp
     scene_geometry.cpp
+    hero_perform.cpp
+    mesh_round.cpp
     scene_gore.cpp
     scene_limbs.cpp
     scene_interp.cpp

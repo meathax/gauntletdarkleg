@@ -308,7 +308,7 @@ extern uint8_t gdl_bestiary_active;
 /* Split-screen co-op (runtime/splitscreen.h); 0 = the original game. */
 extern uint8_t gdl_splitscreen;
 extern uint8_t gdl_companion_camera;  /* local AI slots, latched on the simulation thread */
-extern uint8_t gdl_companion_sight;   /* AI slots whose surroundings count as in view (splitscreen.h); 0 = the original game */
+extern uint8_t gdl_companion_sight;   /* AI slots (low four bits) and first-person players (high four) whose surroundings count as in view (splitscreen.h); 0 = the original game */
 extern uint8_t gdl_console_save_armed;  /* runtime/console_play.h */
 extern uint8_t gdl_console_gold_health;
 extern uint8_t gdl_console_hide_notifications;
@@ -332,7 +332,7 @@ static inline __attribute__((always_inline)) int gdl_profile_block(uint32_t firs
     case UINT32_C(0x80020F00): case UINT32_C(0x80020F0C):
         return 1;
     case UINT32_C(0x800838F0): case UINT32_C(0x80083C2C):                              /* select count-down */
-    case UINT32_C(0x80021044):                                                         /* in-game join's seconds */
+    case UINT32_C(0x80021030): case UINT32_C(0x80021044):                              /* in-game join's seconds */
     case UINT32_C(0x800853A4): case UINT32_C(0x8008573C): case UINT32_C(0x80085A54):   /* realm map */
         return 2;
     default:
@@ -441,18 +441,22 @@ _Static_assert(offsetof(recomp_context, previous_was_branch) == offsetof(recomp_
 static inline __attribute__((always_inline)) int gdl_camera_block(uint32_t first_pc) {
     // Shared companions and split screen both filter CameraUpdateAll, PlayerScreenEdgeLimit
     // and the direct player-state tests in PlayerCameraTargetIndex and CameraGameplayFollow.
+    // A leader that falls into a hooked leader has its instructions in its own block too: list both.
     const uint32_t camera_pc=first_pc&~UINT32_C(0x20000000);
     if((gdl_splitscreen||gdl_companion_camera)&&
        (camera_pc-UINT32_C(0x80060DC8)<UINT32_C(0x36C)
         ||camera_pc-UINT32_C(0x8005D7F8)<=UINT32_C(0x3C)
-        ||camera_pc-UINT32_C(0x8001F568)<=4u || camera_pc-UINT32_C(0x8005F614)<=4u))return 1;
+        ||camera_pc==UINT32_C(0x8001F550) || camera_pc-UINT32_C(0x8001F568)<=4u
+        ||camera_pc==UINT32_C(0x8005F5F4) || camera_pc-UINT32_C(0x8005F614)<=4u))return 1;
     // Companion joins and departures, plus the shared edge test and CameraProbeFit.
-    if(gdl_companion_camera&&(camera_pc-UINT32_C(0x8005E2F8)<=UINT32_C(0x28)
-                              ||camera_pc-UINT32_C(0x8005E694)<=4u
+    if(gdl_companion_camera&&(camera_pc-UINT32_C(0x8005E2F4)<=UINT32_C(0x2C)
+                              ||camera_pc==UINT32_C(0x8005E688)||camera_pc-UINT32_C(0x8005E694)<=4u
                               ||camera_pc==UINT32_C(0x8005692C)||camera_pc==UINT32_C(0x80056A40)))return 1;
     // Companion sight: the view answers of EnemyFrameUpdate, and EnemyIsOnScreen's for items and generators in EnemyUpdateAll.
     if(gdl_companion_sight&&(camera_pc==UINT32_C(0x800288D0)||camera_pc==UINT32_C(0x800288E8)
                              ||camera_pc==UINT32_C(0x8003EBBC)||camera_pc==UINT32_C(0x8003F1B8)))return 1;
+    // A first-person player hears AudioPan from the eye, with or without split screen.
+    if((gdl_companion_sight>>4)&&camera_pc-UINT32_C(0x80045AC4)<=UINT32_C(0x74))return 1;
     return gdl_splitscreen&&(camera_pc==UINT32_C(0x800551C8)
                      ||camera_pc==UINT32_C(0x80033D14)
                      ||camera_pc-UINT32_C(0x800A48F0)<=UINT32_C(0x44)
@@ -484,6 +488,7 @@ static inline __attribute__((always_inline)) int gdl_block_hooked(uint32_t first
     if(first_pc==UINT32_C(0x80019A74)||first_pc==UINT32_C(0x8006F820)||
        (first_pc&~UINT32_C(0x20000000))==UINT32_C(0x800312DC) || // directional turbo
        (first_pc&~UINT32_C(0x20000000))==UINT32_C(0x800352E0) || // PlayerTargetFront result
+       (first_pc&~UINT32_C(0x20000000))==UINT32_C(0x800340CC) || // standing attacks fall into the next block
        (first_pc&~UINT32_C(0x20000000))==UINT32_C(0x800340D4))return 1;
     if(gdl_camera_block(first_pc))return 1;
     // Cheats tab: the select screen's two PassportClassLevel return sites run their
@@ -509,7 +514,8 @@ static inline __attribute__((always_inline)) int gdl_block_hooked(uint32_t first
         const uint32_t pc=first_pc&~UINT32_C(0x20000000);
         if(pc==UINT32_C(0x80020280)||pc==UINT32_C(0x8001E5D8)||
            pc==UINT32_C(0x8008C1A4)||pc==UINT32_C(0x8008D538)||pc==UINT32_C(0x80027220)||
-           pc==UINT32_C(0x8008C2C0)||pc==UINT32_C(0x8008C754)||(pc-UINT32_C(0x8008C720))<=UINT32_C(0x18)||
+           pc==UINT32_C(0x8008C2B4)||pc==UINT32_C(0x8008C2C0)||pc==UINT32_C(0x8008C754)||
+           (pc-UINT32_C(0x8008C71C))<=UINT32_C(0x1C)||
            (pc-UINT32_C(0x800640EC))<=UINT32_C(0x5D8) ||
            (pc-UINT32_C(0x8006684C))<=UINT32_C(0x7C))return 1;
     }

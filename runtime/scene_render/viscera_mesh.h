@@ -58,7 +58,7 @@ struct Geometry {
         }
     }
     void sweep(const GoreFragment &g, float t, unsigned rings, float sink, float shrink, std::vector<V> &dst) {
-        const auto &frames = g.bowel->frames;
+        const auto frames = g.bowel->frames();
         float at = std::clamp(t * BowelTrack::hz, 0.f, float(frames.size() - 1));
         size_t lo = size_t(at), hi = std::min(lo + 1, frames.size() - 1);
         BowelTrack::Frame line;

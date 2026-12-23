@@ -1,11 +1,13 @@
 #include "select3d_scene.h"
+#include "hero_perform.h"
 
 #include <algorithm>
 #include <cmath>
 
 namespace gdl::select3d {
 
-void build_stage_frame(HeroStore& store, FileSource& files, const Request::Column columns[4], float game_w, scene::SceneFrame& f, int shown[4]) {
+void build_stage_frame(HeroStore& store, FileSource& files, const Request::Column columns[4], float game_w, scene::SceneFrame& f, int shown[4],
+                       scene::HeroPerformer* performer) {
     const Stage st = make_stage(5.6f);
     stage_state(f.state);
     // key light from the upper left and in front (view space: x right, y up, z into the picture)
@@ -47,6 +49,13 @@ void build_stage_frame(HeroStore& store, FileSource& files, const Request::Colum
         const scene::Mat34 place{cy, 0, -sy, 0, s, 0, sy, 0, cy,
                                  column_world_x(st, p), feet_world_y(st) - rig->bounds_min[1] * s + c.pose.lift, 0.0f};
         store.pose(*rig, seq, float(frame), place);
+        if (performer) {
+            scene::HeroClock clock;
+            clock.seq = seq; clock.frame = float(frame); clock.frames = float(std::max(1, int(sq.frames)));
+            clock.tick = sq.fps > 0 ? float(1.0 / sq.fps) : 1 / 30.f;
+            clock.now = float(c.pose.clock); clock.start = clock.now - clock.frame * clock.tick; clock.blend_end = clock.start;
+            store.perform(*performer, unsigned(p), *rig, clock);
+        }
         const size_t first = f.objects.size();
         store.collect(*rig, v.view_matrix, v.cam_matrix, f.objects);
         // the flourish also brightens the hero with the game's own node brightness (+0xE, as hit flashes do)

@@ -136,9 +136,13 @@ inline float fx_unit(uint32_t h) { return static_cast<float>(h >> 8) * (1.0f / 1
 
 class FxSpawnBook {
 public:
+    // Split screen renders one picture as several panes. `first_frame` is the frame of the picture's first pane: a
+    // continuous source emits once per picture, in the first pane that shows it. Not called: every frame is a picture.
+    void begin_picture(uint32_t first_frame) { picture_ = first_frame; }
     // Continuous source: whole particles to emit this frame for `rate` per second, carrying the fraction.
     uint32_t accumulate(uint64_t key, float rate, float dt, uint32_t frame) {
         Slot& s = slots_[key];
+        if (picture_ && s.frame != frame && s.frame >= picture_) return 0;   // an earlier pane served it
         s.frame = frame;
         s.fraction += std::max(0.0f, rate) * std::max(0.0f, dt);
         const uint32_t whole = static_cast<uint32_t>(std::min(s.fraction, 64.0f));
@@ -180,7 +184,14 @@ private:
     std::unordered_map<uint64_t, Slot> slots_;
     std::unordered_map<uint64_t, Age> ages_;
     std::unordered_map<uint64_t, uint32_t> seen_;
+    uint32_t picture_ = 0;
 };
+
+// Share of an area emitter (weather, living air: a disc of radius r around the pane's focus) a later split-screen pane
+// adds, by the distance to the nearest pane that emitted already. Heroes standing together share one storm.
+inline float fx_pane_share(float distance, float r) {
+    return std::isfinite(distance) ? std::clamp(distance / std::max(r, 1.0f), 0.0f, 1.0f) : 1.0f;
+}
 
 // Wet footprints. An actor that stood in liquid carries `wet` with it; every `stride` of ground travelled
 // leaves one print and uses up part of the wetness, so a puddle gives a handful of prints, not a trail

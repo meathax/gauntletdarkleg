@@ -45,6 +45,7 @@
 #include "scene_draw_distance.h"
 #include "player_camera.h"
 #include "first_person_camera.h"
+#include "gpu/d3d_debug.h"
 
 #include <algorithm>
 #include <cmath>
@@ -386,6 +387,7 @@ int main(int argc, char** argv) {
                 if (factory) factory->Release();
             }
         } fd;
+        gdl::gpu::d3d_debug::enable();      // before any device exists: switching the layer on later removes the device
         if (foreign) {
             hr(CreateDXGIFactory2(0, __uuidof(IDXGIFactory6), reinterpret_cast<void**>(&fd.factory)), "factory");
             if (binding.warp) hr(fd.factory->EnumWarpAdapter(__uuidof(IDXGIAdapter1), reinterpret_cast<void**>(&fd.adapter)), "warp adapter");
@@ -393,36 +395,14 @@ int main(int argc, char** argv) {
             hr(D3D12CreateDevice(fd.adapter, D3D_FEATURE_LEVEL_11_0, __uuidof(ID3D12Device), reinterpret_cast<void**>(&fd.device)), "device");
             D3D12_COMMAND_QUEUE_DESC qd{};
             hr(fd.device->CreateCommandQueue(&qd, __uuidof(ID3D12CommandQueue), reinterpret_cast<void**>(&fd.queue)), "queue");
+            gdl::gpu::d3d_debug::watch(fd.device);
             binding.device = fd.device; binding.queue = fd.queue;
             std::printf("foreign device %p and queue %p created by the tool\n", static_cast<void*>(fd.device), static_cast<void*>(fd.queue));
-        }
-        if (std::getenv("GDL_SCENE_D3D_DEBUG")) {
-            // D3D12 debug layer (needs the Graphics Tools feature): the messages are listed when the frame is done
-            ID3D12Debug* dbg = nullptr;
-            if (SUCCEEDED(D3D12GetDebugInterface(__uuidof(ID3D12Debug), reinterpret_cast<void**>(&dbg)))) { dbg->EnableDebugLayer(); dbg->Release(); }
-            else std::fprintf(stderr, "D3D12 debug layer not available\n");
         }
         SceneRenderer renderer(opt, &textures, binding);
         struct DebugDump {
             SceneRenderer& r;
-            ~DebugDump() {
-                if (!std::getenv("GDL_SCENE_D3D_DEBUG")) return;
-                ID3D12InfoQueue* iq = nullptr;
-                if (FAILED(r.device()->QueryInterface(__uuidof(ID3D12InfoQueue), reinterpret_cast<void**>(&iq)))) return;
-                const UINT64 n = iq->GetNumStoredMessages();
-                UINT64 errors = 0;
-                for (UINT64 k = 0; k < n; ++k) {
-                    SIZE_T len = 0;
-                    iq->GetMessage(k, nullptr, &len);
-                    std::vector<char> buf(len);
-                    auto* m = reinterpret_cast<D3D12_MESSAGE*>(buf.data());
-                    if (FAILED(iq->GetMessage(k, m, &len))) continue;
-                    if (m->Severity <= D3D12_MESSAGE_SEVERITY_ERROR) ++errors;
-                    if (k < 25 || m->Severity <= D3D12_MESSAGE_SEVERITY_ERROR) std::printf("  D3D12 [%d] %s\n", static_cast<int>(m->Severity), m->pDescription);
-                }
-                std::printf("D3D12 debug layer: %llu messages, %llu errors\n", static_cast<unsigned long long>(n), static_cast<unsigned long long>(errors));
-                iq->Release();
-            }
+            ~DebugDump() { gdl::gpu::d3d_debug::report(r.device(), stdout); }
         } debug_dump{renderer};
         if (foreign && (renderer.device() != fd.device || renderer.queue() != fd.queue)) { std::fprintf(stderr, "renderer did not adopt the foreign device\n"); return 1; }
         Offscreen off(renderer.device(), renderer.queue(), opt.width, opt.height);

@@ -77,6 +77,8 @@ public:
     bool last_ui(gdl::gpu::FrameUiInputs& ui) const;
     // Counts a frame handed to a generator with (true) or without the HUD-free inputs (StageStatus::hudFreeFrames / Missing).
     void note_hud_free(bool have);
+    // Presenter thread: everything submitted to the queue has executed (before a frame generation context is replaced).
+    void wait_gpu_idle();
 
 private:
     struct Impl;

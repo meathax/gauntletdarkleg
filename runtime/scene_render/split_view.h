@@ -10,6 +10,7 @@
 // split_layout.h's, shared with the split HUD.
 #pragma once
 #include "scene_capture.h"
+#include "scene_interp.h"
 #include "split_layout.h"
 #include "split_signal.h"
 
@@ -38,6 +39,20 @@ inline bool active(const gdl::scene::SceneFrame& f) {
 // Player k's camera in the drawn view's camera space: maps k's camera space to the drawn camera space.
 inline gdl::scene::Mat34 relative(const gdl::scene::SceneFrame& f, int k) {
     return gdl::scene::mat_concat(gdl::scene::mat_rigid_inverse(f.split_cam[std::min<uint32_t>(f.split_owner, 3u)]), f.split_cam[std::clamp(k, 0, 3)]);
+}
+
+// Player k's own camera cut between two displayed frames (a transporter, a respawn).
+inline bool pane_jumped(const gdl::scene::SceneFrame& a, const gdl::scene::SceneFrame& b, int k, float distance, float degrees) {
+    if (!(a.split_mask & b.split_mask & (1u << k))) return false;
+    const auto &ca = a.split_cam[k], &cb = b.split_cam[k];
+    return std::hypot(cb[9] - ca[9], cb[10] - ca[10], cb[11] - ca[11]) > distance || gdl::scene::mat_rotation_angle_deg(ca, cb) > degrees;
+}
+
+// The point player k's own camera follows: CameraState::target is the drawn camera's, one player's only. false: not known.
+inline bool follow_target(const gdl::scene::SceneFrame& f, int k, float out[3]) {
+    if (k < 0 || k > 3 || !(f.split_mask >> k & 1u) || !(f.split_depth[k] > 0.0f)) return false;
+    for (int i = 0; i < 3; ++i) out[i] = f.split_cam[k][9 + i] + f.split_cam[k][6 + i] * f.split_depth[k];
+    return true;
 }
 
 struct Pane {

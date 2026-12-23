@@ -59,9 +59,33 @@ struct MeshTri {
     uint8_t tex2_mode = 0xFF;
     uint8_t tex2_param = 0;          // the item's parameter byte (detail factor of modes 0/1/3/4)
     uint8_t tex2_env = 0;            // type E: TMU1 takes environment coordinates from the vertex normal (env_coords)
+    uint8_t bent = 0;                // a piece of a curved patch that stands for an arcade triangle (mesh_round.h)
 };
 
-enum : uint8_t { kVertexHasNormal = 1, kVertexHasUv2 = 2 };
+enum : uint8_t { kVertexHasNormal = 1, kVertexHasUv2 = 2,
+                 kVertexInsideFlesh = 4 };   // severed pieces: the back of the triangle is the inside of a body, not of a sheet (cloth, plate, card)
+
+// An open end of a severed piece, recorded by limb_submesh (scene_limbs.h) so that the renderer can close it with a modelled
+// stump (scene_render/gore_caps.h). Object space of the piece.
+enum class CutKind : uint8_t {
+    kSeam,                           // the cut went through the body mesh here
+    kJoint,                          // where a limb sat in another piece (separate shells in the arcade models), both sides
+    kOpening,                        // any other hole of a body shell
+};
+enum class CutSite : uint8_t { kSmall, kArm, kLeg, kNeck, kWaist, kShoulder, kTail };
+struct CutLoop {
+    std::vector<float> ring;         // corners in order, xyz each, counter-clockwise seen from outside
+    std::vector<float> skin;         // per edge i -> i + 1, 7 floats: the way along the skin away from the opening (unit), the
+                                     // skin's outward normal (unit), how far that triangle of skin reaches
+    float centre[3] = {};
+    float normal[3] = {0, 1, 0};     // unit, out of the piece
+    float axis[3] = {0, 1, 0};       // unit, the way a bone sticks out of it
+    float radius = 0;                // mean distance of the outline from the centre, seen along the normal
+    float min_radius = 0;            // smallest one
+    float room[2] = {};              // free depth behind the cut: in the middle, half way to the outline
+    CutKind kind = CutKind::kSeam;
+    CutSite site = CutSite::kSmall;
+};
 
 struct Mesh {
     uint8_t path = kPathC;           // kPathC or kPathMesh
@@ -77,10 +101,12 @@ struct Mesh {
     std::vector<float> uv2;          // 2 per vertex, light-map coordinates (type 7)
     std::vector<float> nrm;          // 3 per vertex
     std::vector<int16_t> shade;      // pre-lit shade 0..255, or -1
+    std::vector<uint32_t> gain;      // what the light map is multiplied with (mesh_round.h pack_gain); empty = 1
     std::vector<uint8_t> vflags;     // kVertexHasNormal | kVertexHasUv2
     // index buffer: independent triangles in draw order
     std::vector<MeshTri> tris;
     std::vector<LightMapDesc> lightmaps;
+    std::vector<CutLoop> cut_loops;  // severed pieces only (limb_submesh)
     size_t vertex_count() const { return shade.size(); }
 };
 

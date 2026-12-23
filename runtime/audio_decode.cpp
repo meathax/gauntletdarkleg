@@ -1,5 +1,7 @@
-// Audio file decoding for the host sound engine: WAV, FLAC, MP3 (miniaudio) and Ogg Vorbis (stb_vorbis), all from
-// third_party/miniaudio at the pinned revision in third_party/dependency_downloads.json.
+// Audio file decoding for the host sound engine: WAV, FLAC, MP3 (third_party/miniaudio, pinned in
+// third_party/dependency_downloads.json) and Ogg Vorbis (third_party/stb_vorbis, compiled in stb_vorbis_impl.c).
+// Not miniaudio's own copy of stb_vorbis: that is 1.22, which frees wild pointers on a damaged file, and with both
+// copies in the library the linker took it for the HD sound packs too.
 #include "audio_decode.h"
 
 #if defined(__clang__)
@@ -7,7 +9,7 @@
 #pragma clang diagnostic ignored "-Weverything"
 #endif
 #define STB_VORBIS_HEADER_ONLY
-#include "../third_party/miniaudio/stb_vorbis.c"
+#include "../third_party/stb_vorbis/stb_vorbis.c"
 #define MINIAUDIO_IMPLEMENTATION
 #define MA_NO_DEVICE_IO
 #define MA_NO_THREADING
@@ -17,8 +19,6 @@
 #define MA_NO_GENERATION
 #define MA_NO_ENCODING
 #include "../third_party/miniaudio/miniaudio.h"
-#undef STB_VORBIS_HEADER_ONLY
-#include "../third_party/miniaudio/stb_vorbis.c"
 #if defined(__clang__)
 #pragma clang diagnostic pop
 #endif

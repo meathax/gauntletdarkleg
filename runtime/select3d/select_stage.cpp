@@ -77,6 +77,7 @@ ColumnPose column_update(ColumnAnim& a, int cls, bool chosen, double now, float 
     a.chosen = chosen;
     out.cls = a.shown_class;
     out.anim_time = now - a.class_start;
+    out.clock = now;
     // the hero faces the camera; the player's right stick turns it (frame-rate independent, clamped step)
     const double dt = a.last < 0 ? 0.0 : std::clamp(now - a.last, 0.0, 0.1);
     a.last = now;

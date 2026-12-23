@@ -51,17 +51,19 @@ struct FxDecalGpu {               // HLSL Decal, 112 bytes
 };
 static_assert(sizeof(FxDecalGpu) == 112);
 
-struct FxConstants {              // HLSL FxCB, 720 bytes
+struct FxConstants {              // HLSL FxCB, 800 bytes
     float vrow[3][4] = {};
     float vproj[4] = {}, scr[4] = {}, tgt[4] = {}, tm[4] = {}, simp[4] = {}, misc[4] = {}, upv[4] = {};
     uint32_t cnt[4] = {};
     float amb[4] = {};
     float lights[32][4] = {};
     float storm[4] = {};          // weather kind, gust, lightning, intensity
+    float cloud[4][4] = {};       // clouds of explosions: view position, half size (0 = none)
+    float part[4] = {};           // 0 = the whole pool, 1 = what stands behind a cloud, 2 = the rest; -, -, -
 };
-static_assert(sizeof(FxConstants) == 720);
+static_assert(sizeof(FxConstants) == 800);
 
-enum FxKind : uint32_t { kFxSmoke = 0, kFxFlame = 1, kFxEmber = 2, kFxWisp = 3, kFxMote = 4, kFxAsh = 5, kFxRain = 6, kFxMoth = 7, kFxShock = 8, kFxFlash = 9,
+enum FxKind : uint32_t { kFxSmoke = 0, kFxFlame = 1, kFxEmber = 2, kFxWisp = 3, kFxMote = 4, kFxAsh = 5, kFxRain = 6, kFxShock = 8, kFxFlash = 9,
                          kFxDarkSmoke = 10, kFxDarkStreak = 11, kFxGhostWisp = 12, kFxBloodMist = 13, kFxTeleportMist = 14, kFxTeleportArc = 15 };
 // Texture-name classes of effect surfaces (low 4 bits; bit 4: acid/cold variant; bit 5: big explosion / chimney plume).
 enum FxClass : uint8_t { kFxNone = 0, kFxTorch = 1, kFxLava = 2, kFxSmokeSrc = 3, kFxExplosion = 4, kFxMagic = 5, kFxBlood = 6,
@@ -75,7 +77,7 @@ struct FxViews {                  // descriptors of the renderer's shader-visibl
 class GpuFx {
 public:
     static constexpr uint32_t kMaxGroups = 1024, kMaxDecals = 256;
-    static constexpr uint32_t kCbStride = 768;
+    static constexpr uint32_t kCbStride = 1024;      // blocks: the pool (or its part behind a cloud), decals, the rest of the pool
     static_assert(sizeof(FxConstants) <= kCbStride);
 
     GpuFx(ID3D12Device* device, unsigned msaa, unsigned pool_size, bool want_particles, bool want_decals, std::string cache_dir = {})
@@ -90,7 +92,7 @@ public:
                 pool_res_ = create(d, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON, "fx pool");
             }
             for (Ctx& c : ctx_) {
-                c.cb_p = map(c.cb, kCbStride * 2u, "fx constants");
+                c.cb_p = map(c.cb, kCbStride * 3u, "fx constants");
                 if (particles_) c.groups_p = map(c.groups, sizeof(FxGroup) * kMaxGroups, "fx groups");
                 if (decals_) c.decals_p = map(c.decals, sizeof(FxDecalGpu) * kMaxDecals, "fx decals");
                 c.query_read = create(buffer_desc(64), D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST, "fx timestamps");
@@ -118,7 +120,10 @@ public:
         Ctx& c = ctx_[ctx];
         const size_t ng = std::min<size_t>(groups.size(), kMaxGroups);      // the upload buffer holds kMaxGroups (callers already stop there)
         cb.cnt[0] = pool_; cb.cnt[1] = static_cast<uint32_t>(ng); cb.cnt[2] = new_total; cb.cnt[3] = head;
+        c.split = cb.cloud[0][3] > 0.0f;
+        cb.part[0] = c.split ? 1.0f : 0.0f;
         std::memcpy(c.cb_p, &cb, sizeof cb);
+        if (c.split) { cb.part[0] = 2.0f; std::memcpy(c.cb_p + 2u * kCbStride, &cb, sizeof cb); }
         if (ng) std::memcpy(c.groups_p, groups.data(), ng * sizeof(FxGroup));
         const bool step = reset || cb.tm[3] > 0.0f || new_total > 0;
         if (!step) return;
@@ -141,10 +146,12 @@ public:
     }
 
     // Graphics: the render target (colour, no depth) is bound by the caller; scene depth is in a readable state.
-    void draw_particles(ID3D12GraphicsCommandList* cmd, unsigned ctx, const FxViews& v) {
-        if (!particles_) return;
+    // When the constants of simulate() name clouds of explosions, the first call draws what stands behind them and the second
+    // (`front`, after the clouds) the rest; without clouds the first call draws all and the second nothing.
+    void draw_particles(ID3D12GraphicsCommandList* cmd, unsigned ctx, const FxViews& v, bool front = false) {
         Ctx& c = ctx_[ctx];
-        bind_graphics(cmd, c, v, 0);
+        if (!particles_ || (front && !c.split)) return;
+        bind_graphics(cmd, c, v, front ? 2u * kCbStride : 0u);
         cmd->SetPipelineState(pso_particle_);
         cmd->SetGraphicsRootShaderResourceView(2, pool_res_->GetGPUVirtualAddress());
         cmd->SetGraphicsRootShaderResourceView(3, c.decals ? c.decals->GetGPUVirtualAddress() : pool_res_->GetGPUVirtualAddress());
@@ -156,29 +163,31 @@ public:
     void draw_particle_mask(ID3D12GraphicsCommandList* cmd, unsigned ctx, const FxViews& v) {
         if (!particles_ || !pso_mask_) return;
         Ctx& c = ctx_[ctx];
-        bind_graphics(cmd, c, v, 0);
-        cmd->SetPipelineState(pso_mask_);
-        cmd->SetGraphicsRootShaderResourceView(2, pool_res_->GetGPUVirtualAddress());
-        cmd->SetGraphicsRootShaderResourceView(3, pool_res_->GetGPUVirtualAddress());
-        cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-        cmd->DrawInstanced(6, pool_, 0, 0);
+        for (uint32_t k = 0; k < (c.split ? 2u : 1u); ++k) {
+            bind_graphics(cmd, c, v, k * 2u * kCbStride);
+            cmd->SetPipelineState(pso_mask_);
+            cmd->SetGraphicsRootShaderResourceView(2, pool_res_->GetGPUVirtualAddress());
+            cmd->SetGraphicsRootShaderResourceView(3, pool_res_->GetGPUVirtualAddress());
+            cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            cmd->DrawInstanced(6, pool_, 0, 0);
+        }
     }
 
-    void draw_decals(ID3D12GraphicsCommandList* cmd, unsigned ctx, FxConstants cb, const std::vector<FxDecalGpu>& list, const FxViews& v) {
-        if (!decals_ || list.empty()) return;
+    // `first`: how many decals earlier calls of this picture have already put into the buffer.
+    void draw_decals(ID3D12GraphicsCommandList* cmd, unsigned ctx, FxConstants cb, const std::vector<FxDecalGpu>& list, const FxViews& v, uint32_t first = 0) {
+        if (!decals_ || list.empty() || first >= kMaxDecals) return;
         Ctx& c = ctx_[ctx];
-        const uint32_t n = static_cast<uint32_t>(std::min<size_t>(list.size(), kMaxDecals));
-        if (list.size() > kMaxDecals && !warned_decals_) {     // the caller limits the list to 128, so this should never happen
+        const uint32_t n = static_cast<uint32_t>(std::min<size_t>(list.size(), kMaxDecals - first));
+        if (list.size() > n && !warned_decals_) {     // the caller limits the list to 128, so this should never happen
             warned_decals_ = true;
             std::fprintf(stderr, "gpu fx: decal list of %zu exceeds the upload buffer (%u); the farthest are not drawn\n", list.size(), kMaxDecals);
         }
-        std::memcpy(c.decals_p, list.data(), n * sizeof(FxDecalGpu));
-        cb.misc[1] = static_cast<float>(n);
+        std::memcpy(c.decals_p + first * sizeof(FxDecalGpu), list.data(), n * sizeof(FxDecalGpu));
         std::memcpy(c.cb_p + kCbStride, &cb, sizeof cb);
         bind_graphics(cmd, c, v, kCbStride);
         cmd->SetPipelineState(pso_decal_);
-        cmd->SetGraphicsRootShaderResourceView(2, c.decals->GetGPUVirtualAddress());
-        cmd->SetGraphicsRootShaderResourceView(3, c.decals->GetGPUVirtualAddress());
+        cmd->SetGraphicsRootShaderResourceView(2, c.decals->GetGPUVirtualAddress() + first * sizeof(FxDecalGpu));
+        cmd->SetGraphicsRootShaderResourceView(3, c.decals->GetGPUVirtualAddress() + first * sizeof(FxDecalGpu));
         cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         cmd->DrawInstanced(36, n, 0, 0);
     }
@@ -204,16 +213,16 @@ public:
         ctx_[ctx].query_read->Unmap(0, &none);
         // slots that were not written keep stale values; the caller clears them with clear_stamps
     }
-    // Shader compilation entry used by tests and the renderer.
     // Shader compilation (tests and the renderer). With a cache folder the bytecode is kept as fx_<entry>_<samples>_<hash>.cso,
-    // keyed by the source text like the renderer's own shader cache.
-    static ID3DBlob* compile(const char* entry, const char* target, unsigned samples, const std::string& cache_dir = {}) {
+    // keyed by the source text like the renderer's own shader cache. `more`: text behind kFxShader (explosion_shaders.h).
+    static ID3DBlob* compile(const char* entry, const char* target, unsigned samples, const std::string& cache_dir = {}, const char* more = "") {
         char count[8];
         std::snprintf(count, sizeof count, "%u", samples);
         std::string cache;
         if (!cache_dir.empty()) {
             uint64_t h = 1469598103934665603ull;
             for (const char* p = kFxShader; *p; ++p) { h ^= static_cast<uint8_t>(*p); h *= 1099511628211ull; }
+            for (const char* p = more; *p; ++p) { h ^= static_cast<uint8_t>(*p); h *= 1099511628211ull; }
             char name[128];
             std::snprintf(name, sizeof name, "/fx_%s_%u_%016llx.cso", entry, samples, static_cast<unsigned long long>(h));
             cache = cache_dir + name;
@@ -223,7 +232,8 @@ public:
                 std::fseek(f, 0, SEEK_SET);
                 ID3DBlob* blob = nullptr;
                 if (n > 0 && SUCCEEDED(D3DCreateBlob(static_cast<SIZE_T>(n), &blob)) &&
-                    std::fread(blob->GetBufferPointer(), 1, static_cast<size_t>(n), f) == static_cast<size_t>(n)) {
+                    std::fread(blob->GetBufferPointer(), 1, static_cast<size_t>(n), f) == static_cast<size_t>(n) &&
+                    gdl::shader_cache_valid_dxbc(blob->GetBufferPointer(), static_cast<size_t>(n))) {      // (a damaged file is compiled again)
                     std::fclose(f);
                     return blob;
                 }
@@ -233,7 +243,8 @@ public:
         }
         D3D_SHADER_MACRO macros[] = {{"FX_SAMPLES", count}, {nullptr, nullptr}};
         ID3DBlob *code = nullptr, *error = nullptr;
-        const HRESULT hr = D3DCompile(kFxShader, std::strlen(kFxShader), "gpu_fx", macros, nullptr, entry, target,
+        const std::string source = std::string(kFxShader) + more;
+        const HRESULT hr = D3DCompile(source.data(), source.size(), "gpu_fx", macros, nullptr, entry, target,
                                       D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code, &error);
         if (FAILED(hr)) {
             std::string message = std::string("fx shader ") + entry + ": " +
@@ -251,6 +262,7 @@ private:
     struct Ctx {
         ID3D12Resource *cb = nullptr, *groups = nullptr, *decals = nullptr, *query_read = nullptr;
         uint8_t *cb_p = nullptr, *groups_p = nullptr, *decals_p = nullptr;
+        bool split = false;           // this picture draws the pool in two parts
     };
     template <class T> static void rel(T*& p) { if (p) { p->Release(); p = nullptr; } }
     void release_all() {
@@ -434,8 +446,18 @@ struct FxRuntime {
     std::unordered_map<uint32_t, std::vector<uint8_t>> kinds;     // texture model -> emitting class per texture index
     uint64_t epoch = 0;
     uint32_t frame = 0, head = 0, spawned = 0, decals_drawn = 0, light_count = 0;
+    uint32_t soot_frame = 0, soot_count = 0;      // the view whose soot is already down (fx_soot), and how many marks that were
     uint32_t last_weather = 0;    // pre-warm on entering weather even when the particle clock is continuous
     float last_time = -1.0e9f, dt = 0.0f, now = 0.0f, live_until = -1.0e9f;
+    // Split screen: `dt` moves the particles once per picture (0 in the later panes); `spawn_dt` is the picture's step in
+    // every pane, so a source only a later pane shows still emits (FxSpawnBook keeps one emission per picture).
+    float spawn_dt = 0.0f;
+    bool prime_picture = false;                          // this picture restarted the pool: weather fills in every pane
+    uint32_t prime_weather = 0;                          // weather kind of the picture before
+    float pane_focus[4][2] = {};                         // weather / living air: focus of the panes that emitted in this picture
+    unsigned pane_focus_count = 0;
+    float pane_distance = 0.0f;                          // this pane's focus to the nearest of them (diagnostic)
+    uint32_t pictures = 0;                               // whole pictures; `frame` counts the panes
     bool reset_pool = true, debug = false, debug_names = false, test_decals = false;
     float test_dt = 0.0f;                                // GDL_SCENE_FX_TEST_DT=s: the effect clock advances s per rendered frame (offline warm-up with gdl_scene_render --warm)
     unsigned test_reps = 1;                              // GDL_SCENE_FX_TEST=N repeats the synthetic decal set N times (decal stress)
@@ -443,8 +465,10 @@ struct FxRuntime {
     std::unordered_set<uint32_t> named;                  // debug: texture ids already listed
     std::unordered_set<uint64_t> replaced;               // (node << 8 | batch) of flat torch flames the GPU flames stand in for
     std::unordered_map<uint64_t, std::pair<float, uint32_t>> torch_age;   // replace key -> (effect time first emitting, frame last seen): the flat flame is dropped only once the GPU flame has grown
-    uint32_t ran[kFrameContexts] = {};                            // per frame context: bit 0 particles, bit 1 decals drawn
+    uint32_t ran[kFrameContexts] = {};                            // per frame context: bit 0 particles or explosions, bit 1 decals, bit 2 the pool drawn
     float lights[32][4] = {};
 };
 
 } // namespace gdl::scene_render
+
+#include "explosion_fx.h"      // the filmed explosions: they use the classes above

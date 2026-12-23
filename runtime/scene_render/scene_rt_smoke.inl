@@ -174,6 +174,16 @@
         for (auto it = rt_ghosts.begin(); it != rt_ghosts.end();) {
             RtGhost& gh = it->second;
             if (rt_frame_no - gh.last_seen > ghost_life) { it = rt_ghosts.erase(it); continue; }
+            if (gh.last_seen != rt_frame_no) {
+                // The game leaves out what lies outside its view. What should be in view and was not drawn is gone (a broken barrel, a
+                // dead creature, a taken key): its shadow goes with it.
+                float c[3];
+                mat_xform(v.view_matrix, gh.world.data() + 9, c);
+                if (c[2] > 1.0f) {
+                    const float sx = c[0] / c[2] * v.xscale + v.xcenter, sy = c[1] / c[2] * v.yscale + v.ycenter;
+                    if (sx > 60.0f && sx < 452.0f && sy > 45.0f && sy < 339.0f) { it = rt_ghosts.erase(it); continue; }
+                }
+            }
             bool in_range = true;
             if (world_mode == 1) {
                 const float dx = gh.world[9] - v.cam_matrix[9], dy = gh.world[10] - v.cam_matrix[10], dz = gh.world[11] - v.cam_matrix[11];
@@ -251,7 +261,7 @@
             std::memcpy(p.cur_to_prev, id, sizeof id);
         }
         p.screen[0] = game_w; p.screen[1] = 384.0f; p.screen[2] = v.near_z > 0 ? v.near_z : 1.0f;
-        p.jitter[0] = jx; p.jitter[1] = jy; p.prev_jitter[0] = rt_prev_jit[0]; p.prev_jitter[1] = rt_prev_jit[1];
+        p.jitter[0] = jx; p.jitter[1] = jy; p.prev_jitter[0] = rt_last_jit[0]; p.prev_jitter[1] = rt_last_jit[1];
         for (int k = 0; k < 3; ++k) p.light_vec[k] = st.light_vec[k];
         p.light_intensity = st.light_intensity;
         for (int k = 0; k < 4; ++k) p.shade[k] = st.shade[k];
@@ -276,7 +286,7 @@
               const DrawState ds = object_state(*o, *m, o->model_view[11], f.state.shade);
               const bool additive = (ds.blend_src == 1 && ds.blend_dst == 4) || (ds.blend_src == 4 && ds.blend_dst == 1);
               return light_sources_lamp_glow(additive, o->radius, texture(ram, tid).emitter_rgb) ? 2 : 0; }); }
-        p.history_valid = prev != nullptr && rt_prev_frame;
+        p.history_valid = prev != nullptr && rt_last_frame && rt_pane_kept;
         p.srv_depth = kSrvDepth; p.srv_gbuf = kSrvGbuf; p.srv_albedo = kSrvAlbedo;
         p.srv_motion = kSrvPostMv; p.srv_colour = kSrvDst; p.srv_material = kSrvMaterial;
         stats.pt_lights = rt_pt_level > 0 ? p.light_count : 0;

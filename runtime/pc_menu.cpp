@@ -89,6 +89,10 @@ bool copy_tab_fields(gdl::PcSettings &to,const gdl::PcSettings &from,int tab){
         to.colour_assist=from.colour_assist;to.hud_opacity=from.hud_opacity;to.menu_high_contrast=from.menu_high_contrast;
         return true;
     case 1: // Enhancements: the preset's options, upscaling and frame rate, HUD style, CRT look
+        // The Arcade preset is this tab's, but it also sets options of General and Audio, and the 3D scene's resolution
+        // (internal_scale, on no tab): leaving it here takes all of them back, not a 512x384 scene in 4:3 without interpolation.
+        if(from.scene_source)leave_arcade_original(to,from);
+        to.internal_scale=from.internal_scale;to.interpolation_latency=from.interpolation_latency;
         to.camera_fov=from.camera_fov;
         for(const auto &option:gdl::graphics_options())to.*option.member=from.*option.member;
         {const std::string assist=to.colour_assist;const unsigned opacity=to.hud_opacity;
@@ -966,8 +970,12 @@ struct PcMenu::Impl {
         };
         auto &draft=transaction.draft();
         if(operator_binding()){if(binding_gamepad)assign(draft.operator_pad);else assign(draft.operator_keys);}
-        else if(binding_gamepad)assign(draft.gamepad_bindings[binding_player]);
-        else assign(draft.keys[binding_player]);
+        else{
+            const std::string said=pc_menu_bind(draft,binding_player,binding_action,binding_gamepad,value);
+            binding_dialog=BindingDialog::None;set_feedback(said);
+            transaction.clear_message();error.clear();
+            return;
+        }
         binding_dialog=BindingDialog::None;
         set_feedback(swapped?"Binding updated; the previous action was swapped":"Binding updated");
         transaction.clear_message();error.clear();
@@ -1028,8 +1036,9 @@ struct PcMenu::Impl {
             binding_dialog=BindingDialog::None;set_feedback("Controller disconnected; binding unchanged");return false;
         }
         if(event.type==SDL_EVENT_KEY_DOWN){
-            if(!binding_gamepad&&!event.key.repeat&&event.key.scancode==SDL_SCANCODE_F1){
-                set_feedback("F1 and Escape are reserved for the settings menu; press another key");   // validate() would reject the draft at Apply
+            if(const char *held=SDL_GetScancodeName(event.key.scancode);!binding_gamepad&&!event.key.repeat&&held&&pc_menu_reserved_key(held)){
+                set_feedback(std::string(held)+(event.key.scancode==SDL_SCANCODE_F1?" is reserved for the settings menu; press another key":   // validate() would reject the draft at Apply
+                    event.key.scancode==SDL_SCANCODE_F8?" shows the diagnostic overlay in the game; press another key":" switches the arcade view in the game; press another key"));
             }else if(!binding_gamepad&&!event.key.repeat&&event.key.scancode!=SDL_SCANCODE_UNKNOWN){
                 const char *name=SDL_GetScancodeName(event.key.scancode);
                 if(name&&*name)set_binding(name);
@@ -1220,7 +1229,7 @@ struct PcMenu::Impl {
         });
         row("Reset all settings","Restores every option and control to its default. Apply to save.",[&](float width){
             if(ui::button("Reset all settings",ui::Kind::Secondary,width)){
-                auto &d=transaction.draft();const PcSettings defaults;const auto unknown=d.unknown_keys;d=defaults;d.unknown_keys=unknown;
+                auto &d=transaction.draft();const PcSettings defaults;const auto unknown=d.unknown_keys;d=defaults;d.unknown_keys=unknown;rt_for_fog=false;
                 set_feedback("All settings restored to defaults; apply to save");transaction.clear_message();
             }
         });
@@ -1326,6 +1335,7 @@ struct PcMenu::Impl {
         static const std::vector<std::string> native={"Steam Machine","Steam Deck"};
         const int first_device=gpu?enhancement_levels+1:0;
         auto apply=[&](PcSettings &c,int i){
+            if(gpu&&i!=0)leave_arcade_original(c,transaction.saved());
             if(i>=first_device)apply_steam_preset(c,i==first_device?SteamDevice::Machine:SteamDevice::Deck,gpu,fsr);
             else if(i==0)apply_arcade_original(c);
             else apply_enhancement_level(c,i-1);
@@ -1661,7 +1671,7 @@ struct PcMenu::Impl {
             section("First person");
             const auto &pad=s.gamepad_bindings[player];
             if(std::find(s.operator_pad.begin(),s.operator_pad.end(),"dpad_up")!=s.operator_pad.end())
-                note("Clear the D-pad Up cabinet binding to enable first person on all controllers.",ui::palette().secondary);
+                note("D-pad Up is a cabinet switch in this settings file, so first person is off. Reset entire tab, below, clears it.",ui::palette().secondary);
             else if(std::find(pad.begin(),pad.end(),"dpad_up")!=pad.end())
                 note("Clear this player's D-pad Up binding to enable first person.",ui::palette().secondary);
             else if(s.first_person_layout(player)){
@@ -1894,17 +1904,22 @@ struct PcMenu::Impl {
         const ImU32 gold=hot?IM_COL32(255,229,158,255):IM_COL32(231,184,103,255);
         list->AddRectFilled(box.Min,box.Max,hot?IM_COL32(118,30,39,255):IM_COL32(61,15,26,255),ui::px(3));
         list->AddRect(box.Min,box.Max,gold,ui::px(3),ui::px(hot?2:1));
-        auto* face=theme::gothic_font();
-        const float fs=ui::px(row?24:30);
+        auto* face=ui::font(ui::Font::Regular);
+        const float fs=ui::px(row?21:25);
         const float width=face->CalcTextSizeA(fs,FLT_MAX,0,caption.c_str()).x;
-        const float icon_space=row?0.f:h+ui::px(8);
+        // Equal whole-pixel insets keep the book clear of the focus rim
+        // and its texture aligned to the pixel grid at fractional UI scales.
+        const float inset=ui::px(7);
+        const float icon=box.GetHeight()-2*inset;
+        const float icon_space=row?0.f:icon+ui::px(9);
         const float fit=std::clamp((w-icon_space-ui::px(20))/width,.1f,1.f);
-        const auto start=box.GetCenter()-ImVec2((icon_space+width*fit)*.5f,0);
+        const float left=std::round(box.GetCenter().x-(icon_space+width*fit)*.5f);
         if(!row) {
-            const auto a=start-ImVec2(0,h*.5f);
-            theme::companion_art(list,a,a+ImVec2(h,h),true);
+            const ImVec2 a(left,box.Min.y+inset);
+            theme::companion_art(list,a,a+ImVec2(icon,icon),true);
         }
-        list->AddText(face,fs*fit,start+ImVec2(icon_space,-fs*fit*.5f),gold,caption.c_str());
+        const float top=std::round(box.GetCenter().y-fs*fit*.5f);
+        list->AddText(face,fs*fit,ImVec2(left+icon_space,top),gold,caption.c_str());
         return clicked;
     }
 
@@ -1933,8 +1948,8 @@ struct PcMenu::Impl {
                 const auto &page=hero_pages[hero_page];
                 const std::string title="Companion "+std::to_string(class_seat+1)+"   /   "+page.title;
                 const auto at=ImGui::GetCursorScreenPos();
-                auto* face=theme::gothic_font();
-                const float fs=ui::px(28),w=ImGui::GetContentRegionAvail().x;
+                auto* face=ui::font(ui::Font::Regular);
+                const float fs=ui::px(24),w=ImGui::GetContentRegionAvail().x;
                 const float fit=std::min(1.f,w/face->CalcTextSizeA(fs,FLT_MAX,0,title.c_str()).x);
                 ImGui::GetWindowDrawList()->AddText(face,fs*fit,at,ui::palette().accent,title.c_str());
                 ImGui::Dummy({w,fs});
@@ -2568,7 +2583,7 @@ struct PcMenu::Impl {
         }
     }
 
-    void revert_all(){transaction.cancel();transaction.clear_message();set_feedback("Changes reverted");error.clear();}
+    void revert_all(){transaction.cancel();transaction.clear_message();rt_for_fog=false;set_feedback("Changes reverted");error.clear();}
     void reset_focused(){
         if(last_focus_valid&&!last_focus.key.empty()&&last_focus.usable&&last_focus.non_default){
             row_reset(transaction.draft(),last_focus.key,last_focus.player);
@@ -2955,6 +2970,26 @@ void PcMenu::draw(){impl->draw();}
 void pc_menu_apply_enhancement_level(PcSettings &s,int level){apply_enhancement_level(s,level);}
 void pc_menu_sync_companions(PcSettings &s,const std::string &key){sync_companions(s,key);}
 bool pc_menu_copy_tab(PcSettings &to,const PcSettings &from,int tab){return copy_tab_fields(to,from,tab);}
+bool pc_menu_reserved_key(const std::string &name){return name=="F1"||name=="Escape"||name=="F8"||name=="F10";}
+std::string pc_menu_bind(PcSettings &s,unsigned player,unsigned action,bool gamepad,const std::string &value){
+    auto &profiles=gamepad?s.gamepad_bindings:s.keys;
+    auto &own=profiles.at(player);
+    const std::string previous=own.at(action);
+    std::string said="Binding updated";
+    if(!value.empty()){
+        for(unsigned a=0;a<own.size();++a)if(a!=action&&own[a]==value){own[a]=previous;said="Binding updated; the previous action was swapped";}
+        auto &cabinet=gamepad?s.operator_pad:s.operator_keys;
+        for(unsigned n=0;n<cabinet.size();++n)if(cabinet[n]==value){
+            cabinet[n].clear();
+            std::string label=operator_switch_bindings[n].label;label[0]=char(std::tolower(static_cast<unsigned char>(label[0])));
+            said="Binding updated; the cabinet's "+label+" no longer uses it";
+        }
+        if(!gamepad)for(unsigned p=0;p<profiles.size();++p)for(unsigned a=0;a<profiles[p].size();++a)   // each player has their own controller
+            if(p!=player&&profiles[p][a]==value)said="Binding updated; player "+std::to_string(p+1)+" also uses this key ("+actions[a]+")";
+    }
+    own[action]=value;
+    return said;
+}
 bool pc_menu_tab_differs(const PcSettings &a,const PcSettings &b,int tab){
     PcSettings probe=a;
     return copy_tab_fields(probe,b,tab)&&probe!=a;

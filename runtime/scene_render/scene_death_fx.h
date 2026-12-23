@@ -263,8 +263,8 @@ public:
                 } else {
                     for (int k = 0; k < 3; ++k) { a.prev_feet[k] = a.feet[k]; tr.vel[k] = 0.0f; }
                 }
-            } else {
-                for (int k = 0; k < 3; ++k) { a.prev_feet[k] = a.feet[k]; tr.vel[k] = 0.0f; }
+            } else {   // first sight; or no time passed (pause, later split-screen pane): the speed stays
+                for (int k = 0; k < 3; ++k) a.prev_feet[k] = a.feet[k];
             }
             a.dying_onset = a.dying && !tr.dying;
             tr.dying = a.dying;

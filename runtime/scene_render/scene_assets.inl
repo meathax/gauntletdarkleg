@@ -703,7 +703,7 @@
     }
     void forget_mesh(const Mesh* m) {
         mesh_cache.erase(m); mask_card_cache.erase(m); soft_obj_cache.erase(m); glow_obj_cache.erase(m);
-        fluid_lava_mesh.erase(m); ws_mesh.erase(m); fog_mesh_sources.erase(m); light_sources.forget_mesh(m);   // all keyed by Mesh*: a freed address may be reused by another mesh
+        fluid_lava_mesh.erase(m); ws_mesh.erase(m); fog_mesh_sources.erase(m); gore_fx_bounds_.erase(m); light_sources.forget_mesh(m);   // all keyed by Mesh*: a freed address may be reused by another mesh
         for (auto it = fluid_uv_basis_cache.begin(); it != fluid_uv_basis_cache.end();) it = it->first.mesh == m ? fluid_uv_basis_cache.erase(it) : std::next(it);
         for (auto it = fluid_level_cache.begin(); it != fluid_level_cache.end();) it = it->first.mesh == m ? fluid_level_cache.erase(it) : std::next(it);
         spfx.samples.clear();   // special_fx sample indices are keyed by a hash of (Mesh*, texture): drop them so a reused address cannot return another mesh's vertices
@@ -718,8 +718,10 @@
         }
     }
     void adopt_mesh(uint32_t lodrec, std::unique_ptr<Mesh> mesh) {
+        const Mesh* const now = mesh.get();
         std::unique_ptr<Mesh> old = geo.put(lodrec, std::move(mesh));
         if (old) {
+            round_moved(old.get(), now);
             forget_mesh(old.get());
             for (auto it = limb_meshes.begin(); it != limb_meshes.end();) {
                 if (it->second.base != old.get()) { ++it; continue; }
@@ -729,14 +731,20 @@
         }    // its vertices stay in the static buffer until the next flush
     }
     // Dismemberment (scene_limbs.h): a flying piece of an enemy draws the triangles of its piece of the body mesh.
-    struct LimbMesh { const Mesh* base = nullptr; size_t base_tris = 0; std::unique_ptr<Mesh> mesh; };
+    // Its stumps (gore_caps.h) are built once per piece shape and level of detail and kept in the ring of the gore pass.
+    struct GoreCap { CapMesh mesh; uint64_t at = 0; uint32_t vertex_bytes = 0, total = 0; uint8_t lod = 255; bool none = false; float skin[3] = {-1.0f, 0.0f, 0.0f}; };
+    struct LimbMesh { const Mesh* base = nullptr; size_t base_tris = 0; std::unique_ptr<Mesh> mesh; GoreCap cap; };
     std::unordered_map<uint64_t, LimbMesh> limb_meshes;
+    LimbMesh* limb_last = nullptr;                  // of the last limb_mesh call
     const Mesh* limb_mesh(const Mesh& base, uint32_t lodrec, uint8_t code, uint8_t limb_mat) {
-        LimbMesh& e = limb_meshes[(static_cast<uint64_t>(lodrec) << 16) | (static_cast<uint64_t>(limb_mat) << 8) | code];
+        const bool modelled = gore_gpu_on && gore_gpu->has_stumps();
+        LimbMesh& e = limb_meshes[(static_cast<uint64_t>(lodrec) << 17) | (static_cast<uint64_t>(modelled) << 16) | (static_cast<uint64_t>(limb_mat) << 8) | code];
+        limb_last = &e;
         if (e.base != &base || e.base_tris != base.tris.size()) {
             if (e.mesh) forget_mesh(e.mesh.get());
             e.base = &base; e.base_tris = base.tris.size();
-            e.mesh = gdl::scene::limb_submesh(base, code, limb_mat);
+            e.mesh = gdl::scene::limb_submesh(base, code, limb_mat, modelled);
+            e.cap = {};
         }
         return e.mesh.get();
     }
@@ -1652,31 +1660,36 @@
     const GpuMesh& gpu_mesh(const GuestRam& ram, const Mesh& source) {
         auto it = mesh_cache.find(&source);
         if (it != mesh_cache.end()) return it->second;
-        if (!opt.exact565 && is_open_swamp_bridge(source)) {
+        if (const Filled f = filled_mesh(ram, source); f != Filled::kNo) {
             Mesh complete = source;
-            complete_swamp_bridge(complete);
+            if (f == Filled::kSwampBridge) complete_swamp_bridge(complete);
+            else if (f == Filled::kBackdropRing) even_backdrop_ring(complete);
+            else complete_lava_crossing(complete);
             return upload_mesh(complete, &source);
         }
-        if (!opt.exact565 && is_backdrop_ring(source)) {
-            Mesh even = source;
-            even_backdrop_ring(even);
-            return upload_mesh(even, &source);
-        }
-        if (!opt.exact565 && source.complete && source.mesh_type == 7 && !source.tris.empty() &&
-            ((source.tris.front().tex & 0xffff) == 32 || (source.tris.front().tex & 0xffff) == 156) &&
-            tsrc && tsrc->model_dir(ram, source.model) == "/levels/levelF1") {
-            Mesh complete = source;
-            complete_lava_crossing(complete);
-            return upload_mesh(complete, &source);
-        }
+        if (const Mesh* round = round_mesh(ram, source)) return upload_mesh(*round, &source, true);
         return upload_mesh(source, &source);
     }
 
-    const GpuMesh& upload_mesh(const Mesh& g, const Mesh* cache_key) {
+    // Meshes that are completed on their way to the GPU.
+    enum class Filled : uint8_t { kNo, kSwampBridge, kBackdropRing, kLavaCrossing };
+    Filled filled_mesh(const GuestRam& ram, const Mesh& source) const {
+        if (opt.exact565) return Filled::kNo;
+        if (is_open_swamp_bridge(source)) return Filled::kSwampBridge;
+        if (is_backdrop_ring(source)) return Filled::kBackdropRing;
+        if (source.complete && source.mesh_type == 7 && !source.tris.empty() && ((source.tris.front().tex & 0xffff) == 32 || (source.tris.front().tex & 0xffff) == 156) &&
+            tsrc && tsrc->model_dir(ram, source.model) == "/levels/levelF1") return Filled::kLavaCrossing;
+        return Filled::kNo;
+    }
+
+    // round: g is the round version (scene_round.inl) of the mesh cache_key.
+    const GpuMesh& upload_mesh(const Mesh& g, const Mesh* cache_key, bool round = false) {
         GpuMesh gm;
         const size_t nv = g.vertex_count();
         gm.shade = shade_mode(g);
-        const bool subdivide = opt.geometry_detail != 0 && !opt.snap;
+        gm.round = round;
+        if (round) gm.tris = round_tris_;
+        const bool subdivide = opt.geometry_detail != 0 && !opt.snap && !round;
         // Two windings are possible when culling is disabled. Reserve the complete
         // four-triangle, two-winding outcome even when adaptive eligibility skips a triangle.
         const size_t vertex_budget = subdivide ? nv + g.tris.size() * 6 : nv;
@@ -1695,14 +1708,15 @@
         gm.vbase = static_cast<uint32_t>(vb_static_used / sizeof(Vertex));
         for (int k = 0; k < 3; ++k) { gm.bmin[k] = 1e30f; gm.bmax[k] = -1e30f; }
         for (size_t i = 0; i < nv; ++i) for (int k = 0; k < 3; ++k) { gm.bmin[k] = std::min(gm.bmin[k], g.pos[3 * i + k]); gm.bmax[k] = std::max(gm.bmax[k], g.pos[3 * i + k]); }
-        gm.bounds_of_source = nv > 0 && g.pos.size() >= nv * 3 && &g == cache_key;
+        if (round) for (size_t i = 0; i + 2 < cache_key->pos.size(); i += 3) for (int k = 0; k < 3; ++k) { gm.bmin[k] = std::min(gm.bmin[k], cache_key->pos[i + k]); gm.bmax[k] = std::max(gm.bmax[k], cache_key->pos[i + k]); }
+        gm.bounds_of_source = nv > 0 && g.pos.size() >= nv * 3 && (&g == cache_key || round);       // round: a little wider than the source's, which its users allow for
         std::vector<Vertex> vertices(nv);
         for (size_t i = 0; i < nv; ++i) {
             std::memcpy(vertices[i].pos, &g.pos[3 * i], 12);
             std::memcpy(vertices[i].uv, &g.uv[2 * i], 8);
             std::memcpy(vertices[i].uv2, &g.uv2[2 * i], 8);
             std::memcpy(vertices[i].nrm, &g.nrm[3 * i], 12);
-            vertices[i].shade = static_cast<float>(g.shade[i]);
+            vertices[i].shade = static_cast<float>(g.gain.empty() ? static_cast<int32_t>(g.shade[i]) : static_cast<int32_t>(g.gain[i]));       // light-mapped: VsOut::lmg
         }
         std::vector<uint32_t> indices;
         indices.reserve(g.tris.size() * (subdivide ? 24 : 6));
@@ -1748,6 +1762,7 @@
                 n = 0; open = true;
             }
             ++cur.triangles;
+            cur.bent |= t.bent != 0;
             for (int axis = 0; axis < 3; ++axis) {
                 const float center = (g.pos[3*t.i0+axis] + g.pos[3*t.i1+axis] + g.pos[3*t.i2+axis]) / 3.f;
                 cur.center[axis] += (center - cur.center[axis]) / cur.triangles;
@@ -1869,6 +1884,13 @@
             for (const Batch& b : gm.batches) h = (h ^ (static_cast<uint64_t>(b.first - first) << 32 | b.count)) * 1099511628211ull;
             gm.topology = h;
             gm.cpu = vertices;
+            if (round) {
+                const auto [it, fresh] = shared_indices.try_emplace(h, first);
+                if (!fresh) {
+                    for (Batch& b : gm.batches) b.first = b.first - first + it->second;
+                    indices.clear();
+                }
+            }
         }
         std::memcpy(vb_static_p + vb_static_used, vertices.data(), vertices.size() * sizeof(Vertex));
         std::memcpy(ib_static_p + ib_static_used, indices.data(), indices.size() * sizeof(uint32_t));

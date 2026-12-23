@@ -266,6 +266,7 @@ private:
 
 struct Tracker::State {
     std::string file, version;
+    bool unreadable = false;   // the file exists but could not be read: never overwritten before it has been
     bool loaded = false, tracking = true, dirty = false;
     std::string paused_reason;
     std::chrono::steady_clock::time_point last_save{};
@@ -288,9 +289,10 @@ struct Tracker::State {
 
     // per session (not persisted)
     std::atomic<unsigned> player_mask{0xFu};
+    std::atomic<bool> character_cheat{false};
     uint32_t last_frame = ~0u, last_state = 0, level = ~0u;
     struct Player {
-        bool tracked = false, turbo_full = false;
+        bool tracked = false, turbo_full = false, cheat_twin = false;
         uint32_t kills = 0, generators = 0, treasure = 0, keys = 0, potions = 0, runes = 0, magic_held = 0;
         float health = NAN, rage = NAN, secs[10] = {}, seen_at = NAN;
         float magic_blast_until = -1.0f;
@@ -356,8 +358,13 @@ struct Tracker::State {
     }
 
     // ---- persistence: simple key=value lines ----
-    void load_file() {
+    // False: the file is there but cannot be read now (another program, such as a backup or cloud client, holds it).
+    bool load_file() {
         std::ifstream in(std::filesystem::u8path(file));
+        if (!in) {
+            std::error_code ec;
+            return file.empty() || !std::filesystem::exists(std::filesystem::u8path(file), ec);
+        }
         std::string line;
         auto u64 = [](const std::string &v) { return uint64_t(std::strtoull(v.c_str(), nullptr, 0)); };
         while (std::getline(in, line)) {
@@ -391,6 +398,38 @@ struct Tracker::State {
                 }
             }
         }
+        return true;
+    }
+    // The file could not be read at start: read it now and add this session's totals to it. Writing without that would
+    // replace everything the player has earned with this session alone.
+    bool read_late() {
+        const auto counts = {&State::kills, &State::generators, &State::treasure, &State::keys, &State::potions, &State::crates, &State::powerups};
+        const auto sets = {&State::classes, &State::kinds, &State::bosses, &State::secrets, &State::realms_seen};
+        const auto bests = {&State::best_runes, &State::best_level};
+        std::vector<uint64_t> count;
+        std::vector<uint32_t> set, best;
+        for (auto m : counts) { count.push_back(this->*m); this->*m = 0; }
+        for (auto m : sets) { set.push_back(this->*m); this->*m = 0; }
+        for (auto m : bests) { best.push_back(this->*m); this->*m = 0; }
+        auto done = std::move(completed);
+        auto won = std::move(unlocked);
+        auto records = std::move(heroes);
+        completed.clear(); unlocked.clear(); heroes.clear();
+        const bool ok = load_file();
+        size_t i = 0;
+        for (auto m : counts) this->*m += count[i++];
+        i = 0;
+        for (auto m : sets) this->*m |= set[i++];
+        i = 0;
+        for (auto m : bests) this->*m = std::max(this->*m, best[i++]);
+        for (const auto &[realm, bits] : done) completed[realm] |= bits;
+        for (const auto &[key, when] : won) unlocked.emplace(key, when);   // the earlier date stays
+        for (const auto &[key, h] : records) {
+            HeroRecord &to = heroes[key];
+            to.kills += h.kills; to.generators += h.generators; to.treasure += h.treasure; to.potions += h.potions;
+            to.levels += h.levels; to.seconds += h.seconds;
+        }
+        return ok;
     }
     std::string file_image() const {
         std::ostringstream o;
@@ -410,6 +449,11 @@ struct Tracker::State {
     // marks the totals changed again: the next try is 10 s later, as before.
     void save_file() {
         if (file.empty()) return;
+        if (unreadable) {
+            if (!read_late()) { last_save = std::chrono::steady_clock::now(); return; }   // tried again in 10 s
+            unreadable = false;
+            for (const auto &[key, when] : unlocked) io.unlocked(key);
+        }
         io.save(file_image());
         dirty = false;
         last_save = std::chrono::steady_clock::now();
@@ -430,7 +474,14 @@ void Tracker::load(const std::string &file, const std::string &version) {
     std::lock_guard lock(mutex_);
     s_->file = file;
     s_->version = version;
-    s_->load_file();
+    for (int i = 0; !s_->load_file(); ++i) {
+        if (i == 5) {
+            s_->unreadable = true;
+            std::cerr << "Achievements: " << file << " cannot be read now; it is read again before anything is saved" << std::endl;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
     s_->loaded = true;
     for (const auto &[key, when] : s_->unlocked) s_->io.unlocked(key);
     s_->io.configure(file, version);   // with RL_SESSION: connects and resends every unlock on the I/O thread
@@ -439,6 +490,7 @@ void Tracker::load(const std::string &file, const std::string &version) {
 }
 
 void Tracker::set_player_mask(unsigned mask) { s_->player_mask.store(mask & 0xFu, std::memory_order_relaxed); }
+void Tracker::set_character_cheat(bool on) { s_->character_cheat.store(on, std::memory_order_relaxed); }
 void Tracker::set_tracking(bool on, const std::string &reason) {
     std::lock_guard lock(mutex_);
     s_->tracking = on;
@@ -571,7 +623,9 @@ void Tracker::poll(const ReadWord &read) {
         if (pstate == 1) {
             const uint32_t cls = read(base + P_CLASS);
             if (cls < 16 && !(s.classes & (1u << cls))) { s.classes |= 1u << cls; s.dirty = true; }
-            if (playing && cls >= 8 && cls < 16) s.unlock_id(37, frame);
+            if (cls < 8 || cls >= 16) pl.cheat_twin = false;
+            else if (s.character_cheat.load(std::memory_order_relaxed)) pl.cheat_twin = true;   // also after the cheat is switched off again
+            else if (playing && !pl.cheat_twin) s.unlock_id(37, frame);
             const uint32_t lvl = read(base + P_LEVEL);
             if (lvl >= 1 && lvl <= 99 && lvl > s.best_level) { s.best_level = lvl; s.dirty = true; }
         }
@@ -715,6 +769,16 @@ HeroRecord Tracker::hero_record(const std::string &name, int class_id) const {
     std::lock_guard lock(mutex_);
     const auto it = s_->heroes.find(State::hero_key(name, uint32_t(class_id)));
     return it == s_->heroes.end() ? HeroRecord{} : it->second;
+}
+
+void Tracker::forget_hero(const std::string &name) {
+    if (name.empty()) return;
+    std::lock_guard lock(mutex_);
+    const std::string from = name + "#";
+    for (auto it = s_->heroes.lower_bound(from); it != s_->heroes.end() && it->first.compare(0, from.size(), from) == 0;) {
+        it = s_->heroes.erase(it);
+        s_->dirty = true;
+    }
 }
 
 std::vector<const Definition *> Tracker::take_new_unlocks() {

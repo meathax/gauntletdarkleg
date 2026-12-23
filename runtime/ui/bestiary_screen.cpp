@@ -136,14 +136,18 @@ bool BestiaryScreen::process_event(const SDL_Event& e) {
         case SDL_GAMEPAD_BUTTON_BACK:k=SDL_SCANCODE_H;break;
         default:return true;
         }
-    } else if(e.type==SDL_EVENT_KEY_DOWN){k=e.key.scancode;}
+    } else if(e.type==SDL_EVENT_KEY_DOWN){
+        k=e.key.scancode;
+        // The key that opened this screen may still be held. Its repeat
+        // must not recruit the first form or close the screen again.
+        if(e.key.repeat && (k==SDL_SCANCODE_RETURN || k==SDL_SCANCODE_KP_ENTER || k==SDL_SCANCODE_ESCAPE ||
+                            k==SDL_SCANCODE_H || k==SDL_SCANCODE_F))return true;
+    }
     else if(e.type==SDL_EVENT_MOUSE_WHEEL){zoom_=std::clamp(zoom_+e.wheel.y*.1f,.7f,2.4f);return true;}
     else return false;
     switch(k) {
     case SDL_SCANCODE_F:
-        if(e.type!=SDL_EVENT_KEY_DOWN || !e.key.repeat) {
-            journal.toggle(index_);sound_(UiSound::Select);
-        }
+        journal.toggle(index_);sound_(UiSound::Select);
         break;
     case SDL_SCANCODE_N:
         for(int i=1;i<=count;++i)if(journal.pinned((index_+i)%count)) {
@@ -295,16 +299,16 @@ void BestiaryScreen::draw(float ui_scale) {
     label(1008,220,17,"ATTACK",gold,262);
     label(1008,244,24,weapon(f).name,ivory,266);
     label(1008,278,18,"FIGHTING STYLE",gold,262);
-    label(1008,304,24,f.specialist()?(f.shot==Arrow?"Ranged":"Area blast"):"Close combat",ivory,266);
+    label(1008,304,24,f.specialist()?(f.shot==Arrow?"Ranged":"Area blast"):f.casts()?"Claws and fire":"Close combat",ivory,266);
     label(1008,338,18,"HERO TURBO",gold,262);
     label(1008,364,24,f.turbo_name(),ivory,266);
     label(1008,400,18,"TURBO BONUS",gold,262);
     label(1008,430,24,f.special(),ivory,266);
     label(1008,466,18,f.effect(),ivory,275);
     if(prompt(1008,530,255,{P::Confirm,-1,"Enter",nullptr,body_?"Recruit":error_.empty()?"Loading":"Unavailable"},bool(body_)))confirm();
-    if(prompt(1008,593,255,{P::Select,-1,"H",nullptr,"Auto class"})){apply_(-1);done_=true;}
+    if(prompt(1008,593,255,{P::Select,-1,"H",nullptr,"Auto class"}))command(SDL_SCANCODE_H);
     theme::rule(l,pt(42,0).x,pt(1158,0).x,pt(0,661).y,gold);
-    if(prompt(137,686,170,{P::Back,-1,"Esc",nullptr,"Back"}))done_=true;
+    if(prompt(137,686,170,{P::Back,-1,"Esc",nullptr,"Back"}))command(SDL_SCANCODE_ESCAPE);
     if(prompt(336,686,210,{P::Alternate,-1,"X",nullptr,"Attack"}))demo(Motion::Weapon);
     if(prompt(553,686,210,{P::Extra,-1,"Y",nullptr,motion_==Motion::Move?"Idle":"Walk"}))command(SDL_SCANCODE_Y);
     if(prompt(781,686,228,{P::RightStick,-1,"Q","E","Rotate"}))yaw_+=.35f;

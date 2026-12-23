@@ -15,6 +15,7 @@
 #endif
 #include "shader_disk_cache.h"
 #include "scene_pso.h"
+#include "foot_trail.h"
 #include "frame_contexts.h"
 #include <windows.h>
 #include <d3d12.h>
@@ -37,6 +38,7 @@ struct RippleStamp {
     float trail_amp = 0.0f;         // recessed trail / footprint imprint depth
     float wake_amp = 0.0f;          // foam / wetness ring
     float vx = 0.0f, vz = 0.0f;     // optional velocity direction
+    bool once = false;              // a single impulse (a footstep): kept until the next step takes it, never repeated
 };
 
 struct RippleFrame {
@@ -234,7 +236,7 @@ public:
         for (unsigned i = 0; i < kFrameContexts; ++i) {
             D3D12_HEAP_PROPERTIES uhp{}; uhp.Type = D3D12_HEAP_TYPE_UPLOAD;
             D3D12_RESOURCE_DESC bd{};
-            bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER; bd.Width = 2048; bd.Height = 1; bd.DepthOrArraySize = 1;
+            bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER; bd.Width = kCbStride * RippleSteps::kMax; bd.Height = 1; bd.DepthOrArraySize = 1;
             bd.MipLevels = 1; bd.SampleDesc.Count = 1; bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
             hr = dev_->CreateCommittedResource(&uhp, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_GENERIC_READ,
                                                nullptr, __uuidof(ID3D12Resource), reinterpret_cast<void**>(&cb_[i]));
@@ -249,7 +251,8 @@ public:
     RippleSim(const RippleSim&) = delete;
     RippleSim& operator=(const RippleSim&) = delete;
 
-    // Steps the 256x256 sliding grid and leaves current_srv() in PIXEL_SHADER_RESOURCE | NON_PIXEL_SHADER_RESOURCE.
+    // Advances the 256x256 sliding grid by the game time of this frame in fixed steps (none on some frames above 60 Hz, two at
+    // 30 Hz) and leaves current_srv() in PIXEL_SHADER_RESOURCE | NON_PIXEL_SHADER_RESOURCE.
     void execute(ID3D12GraphicsCommandList* cmd, unsigned ctx, const RippleFrame& f) {
         const int cx = static_cast<int>(std::floor((f.focus_x - kWorldSpan * 0.5f) / kCellSize));
         const int cz = static_cast<int>(std::floor((f.focus_z - kWorldSpan * 0.5f) / kCellSize));
@@ -262,55 +265,13 @@ public:
                 clear = true; sx = sz = 0;
             }
         }
+        if (clear) once_count_ = 0;
+        for (uint32_t i = 0; i < std::min<uint32_t>(f.stamp_count, 32u); ++i)
+            if (f.stamps[i].once && once_count_ < 32u) once_[once_count_++] = f.stamps[i];
+        const unsigned steps = steps_.advance(f.dt, clear);
+        if (steps == 0) return;       // the picture keeps the map and the window of the last step
         org_x_ = cx; org_z_ = cz; init_ = true;
-
-        const unsigned src = cur_;
-        const unsigned dst = cur_ ^ 1u;
-        struct Cb {
-            float grid[4], shift_dt[4], params[4];
-            float stamp_p[32][4], stamp_t[32][4];
-        } cb{};
-        static_assert(sizeof(Cb) <= 2048);
-        cb.grid[0] = static_cast<float>(org_x_) * kCellSize;
-        cb.grid[1] = static_cast<float>(org_z_) * kCellSize;
-        cb.grid[2] = kCellSize;
-        cb.grid[3] = 1.0f / static_cast<float>(kSize);
-        cb.shift_dt[0] = static_cast<float>(sx);
-        cb.shift_dt[1] = static_cast<float>(sz);
-        cb.shift_dt[2] = std::clamp(f.dt > 0.0f ? f.dt : (1.0f / 60.0f), 1.0f / 240.0f, 0.05f);
-        cb.shift_dt[3] = static_cast<float>(++step_seq_);
-        cb.params[0] = f.rain_rate;
-        cb.params[1] = clear ? 0.0f : 0.94f;       // wave damping (0 clears history cleanly on reset/cut)
-        cb.params[2] = 0.045f;                     // ~22s persistent footprint / drag trail decay
-        const uint32_t nst = std::min<uint32_t>(f.stamp_count, 32u);
-        cb.params[3] = static_cast<float>(nst);
-        for (uint32_t i = 0; i < nst; ++i) {
-            cb.stamp_p[i][0] = f.stamps[i].x; cb.stamp_p[i][1] = f.stamps[i].z;
-            cb.stamp_p[i][2] = f.stamps[i].radius; cb.stamp_p[i][3] = f.stamps[i].wave_amp;
-            cb.stamp_t[i][0] = f.stamps[i].trail_amp; cb.stamp_t[i][1] = f.stamps[i].wake_amp;
-            cb.stamp_t[i][2] = f.stamps[i].vx; cb.stamp_t[i][3] = f.stamps[i].vz;
-        }
-        std::memcpy(cb_p_[ctx & (kFrameContexts - 1u)], &cb, sizeof cb);
-
-        const D3D12_RESOURCE_STATES sr = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-        D3D12_RESOURCE_BARRIER b{};
-        b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-        b.Transition.pResource = tex_[dst];
-        b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-        b.Transition.StateBefore = sr;
-        b.Transition.StateAfter = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-        cmd->ResourceBarrier(1, &b);
-
-        cmd->SetComputeRootSignature(rs_);
-        cmd->SetPipelineState(pso_);
-        cmd->SetComputeRootConstantBufferView(0, cb_[ctx & (kFrameContexts - 1u)]->GetGPUVirtualAddress());
-        cmd->SetComputeRootDescriptorTable(1, gpu(srv_[src]));
-        cmd->SetComputeRootDescriptorTable(2, gpu(uav_[dst]));
-        cmd->Dispatch(kSize / 8u, kSize / 8u, 1u);
-
-        std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
-        cmd->ResourceBarrier(1, &b);
-        cur_ = dst;
+        for (unsigned s = 0; s < steps; ++s) step(cmd, ctx, s, f, s == 0 && clear, s == 0 ? sx : 0, s == 0 ? sz : 0);
     }
 
     uint32_t current_srv() const { return srv_[cur_]; }
@@ -323,6 +284,64 @@ public:
     }
 
 private:
+    static constexpr uint32_t kCbStride = 2048;      // one constant block per step of a frame
+
+    void step(ID3D12GraphicsCommandList* cmd, unsigned ctx, unsigned index, const RippleFrame& f, bool clear, int sx, int sz) {
+        const unsigned src = cur_;
+        const unsigned dst = cur_ ^ 1u;
+        struct Cb {
+            float grid[4], shift_dt[4], params[4];
+            float stamp_p[32][4], stamp_t[32][4];
+        } cb{};
+        static_assert(sizeof(Cb) <= kCbStride);
+        cb.grid[0] = static_cast<float>(org_x_) * kCellSize;
+        cb.grid[1] = static_cast<float>(org_z_) * kCellSize;
+        cb.grid[2] = kCellSize;
+        cb.grid[3] = 1.0f / static_cast<float>(kSize);
+        cb.shift_dt[0] = static_cast<float>(sx);
+        cb.shift_dt[1] = static_cast<float>(sz);
+        cb.shift_dt[2] = RippleSteps::kStep;
+        cb.shift_dt[3] = static_cast<float>(++step_seq_);
+        cb.params[0] = f.rain_rate;
+        cb.params[1] = clear ? 0.0f : 0.94f;       // wave damping (0 clears history cleanly on reset/cut)
+        cb.params[2] = 0.045f;                     // ~22s persistent footprint / drag trail decay
+        uint32_t nst = 0;
+        const auto add = [&](const RippleStamp& s) {
+            if (nst >= 32u) return;
+            cb.stamp_p[nst][0] = s.x; cb.stamp_p[nst][1] = s.z;
+            cb.stamp_p[nst][2] = s.radius; cb.stamp_p[nst][3] = s.wave_amp;
+            cb.stamp_t[nst][0] = s.trail_amp; cb.stamp_t[nst][1] = s.wake_amp;
+            cb.stamp_t[nst][2] = s.vx; cb.stamp_t[nst][3] = s.vz;
+            ++nst;
+        };
+        for (uint32_t i = 0; i < once_count_; ++i) add(once_[i]);
+        once_count_ = 0;
+        for (uint32_t i = 0; i < std::min<uint32_t>(f.stamp_count, 32u); ++i) if (!f.stamps[i].once) add(f.stamps[i]);
+        cb.params[3] = static_cast<float>(nst);
+        const uint32_t cb_at = index * kCbStride;
+        std::memcpy(cb_p_[ctx & (kFrameContexts - 1u)] + cb_at, &cb, sizeof cb);
+
+        const D3D12_RESOURCE_STATES sr = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+        D3D12_RESOURCE_BARRIER b{};
+        b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        b.Transition.pResource = tex_[dst];
+        b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        b.Transition.StateBefore = sr;
+        b.Transition.StateAfter = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        cmd->ResourceBarrier(1, &b);
+
+        cmd->SetComputeRootSignature(rs_);
+        cmd->SetPipelineState(pso_);
+        cmd->SetComputeRootConstantBufferView(0, cb_[ctx & (kFrameContexts - 1u)]->GetGPUVirtualAddress() + cb_at);
+        cmd->SetComputeRootDescriptorTable(1, gpu(srv_[src]));
+        cmd->SetComputeRootDescriptorTable(2, gpu(uav_[dst]));
+        cmd->Dispatch(kSize / 8u, kSize / 8u, 1u);
+
+        std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+        cmd->ResourceBarrier(1, &b);
+        cur_ = dst;
+    }
+
     void release_all() {
         for (auto*& c : cb_) if (c) { c->Release(); c = nullptr; }
         for (int i = 0; i < 2; ++i) {
@@ -348,6 +367,9 @@ private:
     uint8_t* cb_p_[kFrameContexts] = {};
     unsigned cur_ = 0;
     uint32_t step_seq_ = 0;
+    RippleSteps steps_;
+    RippleStamp once_[32] = {};                 // footsteps waiting for the next step
+    uint32_t once_count_ = 0;
     int org_x_ = 0, org_z_ = 0;
     bool init_ = false;
 };

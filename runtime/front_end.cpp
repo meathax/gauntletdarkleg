@@ -345,6 +345,17 @@ std::vector<FrontEnd::Item> FrontEnd::items() const {
     }
     return list;
 }
+void FrontEnd::set_continue(std::string name){
+    // Play comes and goes at the top of the title's list (the first hero made, the last one deleted): the cursor stays on
+    // its item instead of slipping to the neighbour. On the top item it stays at the top.
+    const bool shifts=active()&&screen_==FrontEndScreen::Title&&continue_.empty()!=name.empty();
+    const auto before=shifts?items():std::vector<Item>{};
+    continue_=std::move(name);
+    if(!shifts||cursor_<=0||cursor_>=int(before.size()))return;
+    const auto chosen=before[size_t(cursor_)].action;
+    const auto after=items();
+    for(size_t i=0;i<after.size();++i)if(after[i].action==chosen){cursor_=int(i);highlight_=float(i);break;}
+}
 void FrontEnd::focus_play(){
     if(screen_==FrontEndScreen::Title||screen_==FrontEndScreen::Pause){
         cursor_=0;highlight_=0;status_.clear();

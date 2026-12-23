@@ -49,6 +49,7 @@ cbuffer Draw : register(b0) {
     float4 summon_up;            // summoning: world up in view space, w = noise frequency
     float4 spfx;                 // special_fx L1 (special_fx/spfx_core.h): emissive gain (0 = off), soft-fade length, hot threshold; w = 1: 2D-layer HD HUD art (no DAC table)
     float4 slime0, slime1, slime2, slime3, slime4, slime5, slime6, slime7, slime8;   // living slime card (scene_slime_shaders.h; rtpad2 bit 21)
+    uint place_mul; float place_foot; float place_inv; float place_share;            // place light of a prop (scene_prop_light.h; 0 = none)
 };
 cbuffer Frame : register(b1) {
     float4 fogc;                 // fog colour rgb, a = 1: signed fog (can darken)
@@ -161,6 +162,7 @@ struct VsOut {
     float4 prv : TEXCOORD4;      // clip position of the previous displayed frame
     float4 nv : TEXCOORD5;       // ray-traced lighting: view-space normal (as rotated, unnormalised), direct shade term / 255
     float4 vp : TEXCOORD6;       // ray-traced lighting: view position, ambient shade term / 255
+    float3 lmg : COLOR1;         // what the light map is multiplied with: evens out the light baked plate by plate (scene/mesh_round.h)
 };
 
 static float g_stain_mul = 1.0;
@@ -229,6 +231,8 @@ float4 project(float3 v, float4 vp, bool snap) {
 
 VsOut VS(VsIn i) {
     VsOut o;
+    o.lmg = 1.0;
+    if (shademode == 0u && i.shade >= 0.0) { const uint g = (uint)i.shade; o.lmg = exp2((float3(g & 255u, (g >> 8u) & 255u, g >> 16u) - 128.0) / 64.0); }
     o.local_pos = i.pos;
     if (flags & F_WORLD_FAN) {
         // Keep homogeneous positions so the rasterizer clips each triangle at the near plane.
@@ -439,6 +443,7 @@ VsOut DS(PatchTess t, float3 b : SV_DomainLocation, const OutputPatch<VsOut, 3> 
     o.prv = p[0].prv * b.x + p[1].prv * b.y + p[2].prv * b.z;
     o.nv = p[0].nv * b.x + p[1].nv * b.y + p[2].nv * b.z;
     o.vp = p[0].vp * b.x + p[1].vp * b.y + p[2].vp * b.z;
+    o.lmg = p[0].lmg * b.x + p[1].lmg * b.y + p[2].lmg * b.z;
     if (t.tile > 0.0) {
         const bool ultra_disp = ((uint)(relief.w + 0.5) & 8192u) != 0u;
         const float border = smoothstep(0.0, ultra_disp ? 0.12 : 0.16, min(b.x, min(b.y, b.z)));
@@ -574,6 +579,7 @@ VsOut DSPN(PnPatchTess t, float3 b : SV_DomainLocation, const OutputPatch<VsOut,
     o.prv = p[0].prv * b.x + p[1].prv * b.y + p[2].prv * b.z;
     o.nv = p[0].nv * b.x + p[1].nv * b.y + p[2].nv * b.z;
     o.vp = p[0].vp * b.x + p[1].vp * b.y + p[2].vp * b.z;
+    o.lmg = p[0].lmg * b.x + p[1].lmg * b.y + p[2].lmg * b.z;
     if (t.b111.w > 0.5) {
         const float u = b.x, v = b.y, w = b.z;
         const float u2 = u * u, v2 = v * v, w2 = w * w;
@@ -961,15 +967,44 @@ float4 voodoo_combine(float3 tex_rgb, float tex_a, float4 icol) {
 // ---- lighting mood (scene_relight.h, GDL_SCENE_LIGHTING_MOOD): its code is inserted above this line when the option is on; off = identity
 #ifndef GDL_RELIGHT
 #define RELIGHT_LM(l) (l)
-#define RELIGHT_SHADE(c, i) (c)
+#define RELIGHT_SHADE(c, i, base) (c)
 #define RELIGHT_AMBIENT(i) (i.vp.w)
 #define RELIGHT_FINAL(c, a, i, base, n)
+#define RELIGHT_OPEN_AIR (rtclass == 1u ? 1.0 : 0.0)
 #endif
 static float3 g_lm_rgb = float3(0, 0, 0);
 static bool g_lm_sampled = false;
 )HLSL"
 #include "scene_shaders_hero.inl"
 R"HLSL(
+// The rain painted into the level art (temple E1's porch, forest D4's shaft: standing cards with one blunt dash per tile; DRIPA..C: ring cards on
+// the floor). With the weather option on (rtpad2 bits 23 and 24) the same cards with the same scroll show thin streaks that taper at both ends, and
+// the rings are half the size, faint and broken.
+static const uint RT_RAIN_CARD = 0x800000u, RT_RAIN_RING = 0x1000000u;
+float4 rain_card(float2 uv, float2 gx, float2 gy, float z) {
+    const float2 cells = float2(9.0, 3.0);
+    const float2 p = frac(uv) * cells;
+    const uint col = (uint)p.x;
+    const float y = p.y + frac(col * 0.618034 + 0.17);                    // every column at a height of its own
+    const uint row = (uint)y >= 3u ? 0u : (uint)y;                         // the tile repeats without a seam
+    uint h = (col * 0x8DA6B343u) ^ (row * 0xD8163841u); h = (h ^ (h >> 13)) * 0x5BD1E995u; h ^= h >> 15;
+    const float4 r = float4(h & 255u, (h >> 8) & 255u, (h >> 16) & 255u, h >> 24) / 255.0;
+    const float along = frac(y) / (0.30 + 0.42 * r.y);
+    const float foot = max(length(float2(gx.x, gy.x)), 1e-6);              // width of a pixel in the tile
+    const float half_width = max(0.0032, 0.62 * foot);                     // a drop never gets thinner than a pixel, only fainter
+    const float across = (frac(p.x) - 0.5 - (r.x - 0.5) * 0.7) / (cells.x * half_width);
+    const float streak = exp(-across * across * 2.0) * smoothstep(0.0, 0.65, along) * (1.0 - smoothstep(0.80, 1.0, along));
+    const float share = clamp(0.0032 / half_width, 0.45, 1.0) * (r.z < 0.35 ? 0.0 : 0.35 + 0.65 * r.w);
+    return float4(0.60, 0.70, 0.84, 0.34 * streak * share * smoothstep(2.5, 9.0, z));
+}
+float4 rain_ring(float2 uv, float2 gx, float2 gy) {
+    const float2 q = (frac(uv) - 0.5) * 2.1;
+    if (max(abs(q.x), abs(q.y)) > 0.5) return 0.0;
+    float4 t = tex0.SampleGrad(s_cc, q + 0.5, gx * 2.1, gy * 2.1);
+    const float turn = atan2(q.y, q.x + 1e-5);
+    t.a *= 0.30 * smoothstep(-0.35, 0.75, sin(turn * 2.0 + 0.9) + 0.6 * sin(turn * 5.0 + 2.1));
+    return t;
+}
 float4 colour_base(VsOut i, out float3 base) {
     g_lm_rgb = float3(0, 0, 0); g_lm_sampled = false;
     float2 uv = (flags & F_AFFINE) ? i.uvn : i.uv;
@@ -997,6 +1032,8 @@ float4 colour_base(VsOut i, out float3 base) {
             t = sample_tex(tex0, uv, gx, gy, (flags & F_CLAMP_S0) != 0, (flags & F_CLAMP_T0) != 0);
         }
 #ifndef GDL_SOLID_OPAQUE
+        if ((rtpad2 & RT_RAIN_CARD) != 0u) t = rain_card(uv, gx, gy, i.vp.z);
+        else if ((rtpad2 & RT_RAIN_RING) != 0u) t = rain_ring(uv, gx, gy);
         if ((flags & F_DEATH_CUTOUT) && t.a < 0.5) discard;
         // Lit bomb sprite with GPU fuse fire (rtpad2 bit 28): clip the old 2D spark top half (uv.y < 0.43) and
         // semi-transparent border halo (t.a < 0.78), keeping the iron bomb body cleanly opaque for depth + G-buffer.
@@ -1010,6 +1047,7 @@ float4 colour_base(VsOut i, out float3 base) {
         if (flags & F_TEX1) {
             // TMU1 = light map passed through; TMU0 = base x other (textureMode 0x8C224009)
             float4 l = sample_tex(tex1, i.uv2, ddx(i.uv2), ddy(i.uv2), (flags & F_CLAMP_S1) != 0, (flags & F_CLAMP_T1) != 0);
+            if (!(flags & F_ALPHA_MASK1)) l.rgb = min(l.rgb * i.lmg, 1.0);
 #ifdef GDL_SOLID_OPAQUE
             g_lm_rgb = l.rgb; g_lm_sampled = true; tex_rgb *= RELIGHT_LM(l.rgb);   // lighting mood: baked level remapped
 #else
@@ -1077,7 +1115,7 @@ float4 colour_base(VsOut i, out float3 base) {
         return float4(lit,c1.a);
     }
     float4 comb = voodoo_combine(tex_rgb, tex_a, i.col);
-    float3 c = RELIGHT_SHADE(comb.rgb, i);   // lighting mood: vertex shade / ambient remapped
+    float3 c = RELIGHT_SHADE(comb.rgb, i, base);   // lighting mood: vertex shade / ambient remapped
     float a = comb.a;
 #ifndef GDL_SOLID_OPAQUE
     // ---- alpha test: GREATER than the reference
@@ -1574,7 +1612,8 @@ float3 storm_light(float3 c, VsOut i, float3 n, float fog) {
     const float rim = 1.0 - saturate(dot(n, normalize(-i.vp.xyz)));
     const float strength = dyn_wx2.w * (1.0 - fog);
     const float3 moon = float3(0.55, 0.73, 1.0);
-    if (rtclass == 1u) {
+    const float open_air = RELIGHT_OPEN_AIR;      // the light-mapped world, and under the lighting mood the props standing in it
+    if (open_air > 0.0) {
         // Constant advection velocity. Modulating velocity by the current
         // gust here would jump the shadow position on long-running levels.
         const float2 drift = storm_wind.xy * jit.z;
@@ -1588,7 +1627,7 @@ float3 storm_light(float3 c, VsOut i, float3 n, float fog) {
         const float peak = max(c.r, max(c.g, c.b));
         // Leave firelight, spell pools and hot texture details luminous.
         const float fire = smoothstep(0.12, 0.53, c.r - c.b) * smoothstep(0.42, 0.85, c.r);
-        const float amount = saturate(strength * 0.78) * (1.0 - max(fire, smoothstep(0.62, 1.0, peak)));
+        const float amount = saturate(strength * 0.78) * open_air * (1.0 - max(fire, smoothstep(0.62, 1.0, peak)));
         const float3 shade = dyn_wx2.x < 1.5 ? float3(0.50, 0.63, 0.82) :
                              dyn_wx2.x < 2.5 ? float3(0.62, 0.75, 0.90) :
                              dyn_wx2.x < 3.5 ? float3(0.88, 0.62, 0.56) : float3(0.92, 0.74, 0.60);
@@ -1954,7 +1993,7 @@ PsOut shade_pixel(VsOut i, out float3 base) {
         if (slime_n.x + slime_m.x + slime_m.y > 0.5) c = slime_floor_marks(i, c, base, nrm);
     }
 #endif
-    [branch] if (dyn_wx2.w > 0.0 && scene_surface && (rtclass == 1u || (rtclass != 0u && dyn_wx.w > 0.0)) &&
+    [branch] if (dyn_wx2.w > 0.0 && scene_surface && (RELIGHT_OPEN_AIR > 0.0 || (rtclass != 0u && dyn_wx.w > 0.0)) &&
                  ((blend_src == 4u && blend_dst == 0u) || (blend_src == 1u && blend_dst == 5u)) &&
                  !(flags & (F_PARTICLE | F_HOST_GLOW | F_WATER | F_GLOW_CARD)) &&
                  material_class != 4.0 && material_class != 6.0)
@@ -1979,8 +2018,15 @@ PsOut shade_pixel(VsOut i, out float3 base) {
     if ((flags & F_PARTICLE) && finish.w > 0.5) {
         float coverage = smoothstep(0.0, 1.0, saturate(a));
         // Keep the game's blend alpha, including faint trails and multiply effects.
-        if (blend_src == 2 && blend_dst == 0)
-            c = lerp(float3(1.0, 1.0, 1.0), c, lerp(0.82, 0.93, particle.y));
+        if (blend_src == 2 && blend_dst == 0) {
+            // smoke that darkens what lies behind it: the arcade's card is a square with round corners, and on the sea behind the ship of
+            // sky-k2 it read as one. Torn lobes with a soft rim, another shape for every puff (uv2.x = its ring slot)
+            const float2 q = (i.uv - 0.5) * 2.0;
+            const float3 at = float3(q * 1.35, i.uv2.x * 3.71 + particle.z * 41.0 + jit.z * 0.20);
+            const float torn = summon_noise(at) * 0.62 + summon_noise(at * 2.3 + 17.0) * 0.38;
+            const float body = smoothstep(0.02, 0.62, 1.04 - length(q) - (torn - 0.5) * 1.25);
+            c = lerp(float3(1.0, 1.0, 1.0), c, lerp(0.82, 0.93, particle.y) * body * 0.80);
+        }
         else if (finish.w > 1.5 && blend_src == 4 && blend_dst == 1)
             c = saturate(c * (1.0 + (0.08 + particle.y * 0.08) * coverage));
     }

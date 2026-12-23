@@ -53,6 +53,9 @@ bool quality_fits(double gpu_ms,double target_fps){
 }
 PcSettings quality_candidate_settings(const PcSettings &base,int level,const std::string &aa_mode,const QualityEnvironment &env){
     PcSettings s=base;
+    // Measured and suggested on the picture it will be played with: from Arcade (30 pictures a second, 4:3) every budget
+    // was that of 30 FPS and the suggestion kept 30.
+    if(level>0)leave_arcade_original(s,PcSettings{});
     pc_menu_apply_enhancement_level(s,level);
     if(level>0)s.scene_source=true;
     if(!env.ray_tracing)graphics_disable_ray_tracing(s);

@@ -20,6 +20,7 @@
 #include <condition_variable>
 #include <cstdio>
 #include <cstring>
+#include <cwchar>
 #include <deque>
 #include <mutex>
 #include <stdexcept>
@@ -657,12 +658,14 @@ private:
         DeviceProvider& provider=device_provider();
         return provider.swap_chain_kind()!=SwapChainKind::fsr_frame_generation&&!provider.frame_generation_requested()&&!vblank;
     }
-    // The current swap chain no longer fits: another provider kind, or one made while DLSS-G was on (no waitable
-    // object) after it was turned off, which would leave the session on the slow vertical-blank pacing.
+    // The current swap chain no longer fits: another provider kind, or DLSS-G switched since it was made. Off: the chain
+    // has no waitable object, which would leave the session on the slow vertical-blank pacing. On again: the chain has one,
+    // which Streamline forbids, and the provider arms DLSS-G only for a new swap chain (frame generation stayed off, with
+    // Reflex holding the game at half the display rate, until the window was resized).
     bool swap_chain_outdated() const {
         if(offscreen_||!swap_chain_)return false;
         return device_provider().swap_chain_kind()!=kind_||
-               (!(swap_flags_&DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT)&&wants_waitable());
+               bool(swap_flags_&DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT)!=wants_waitable();
     }
     void create_swap_chain(uint32_t want_w=0,uint32_t want_h=0) {
         DeviceProvider& provider=device_provider();
@@ -951,7 +954,9 @@ private:
     // the adapter output whose monitor holds the window.
     Ref<IDXGIOutput> find_output() {
         Ref<IDXGIOutput> output;
-        if(swap_chain_&&SUCCEEDED(swap_chain_->GetContainingOutput(output.put())))return output;
+        // FSR's frame generation swap chain (1.1.3) answers S_OK without an output: the window's monitor is looked up then, or
+        // the display counted as unknown (60 Hz, so half the frame rate on a 120 Hz screen, and no HDR).
+        if(swap_chain_&&SUCCEEDED(swap_chain_->GetContainingOutput(output.put()))&&output)return output;
         output.reset();
         if(!hwnd_)return output;
         const HMONITOR monitor=MonitorFromWindow(hwnd_,MONITOR_DEFAULTTONEAREST);
@@ -964,6 +969,30 @@ private:
             }
         }
         return Ref<IDXGIOutput>();
+    }
+    // The display's true refresh rate: a display mode has whole Hz only (59 for 59.94, 143 for 143.86), and frames paced
+    // by those (frame generation: two refreshes a frame) fall one refresh behind the display about once a second.
+    static double exact_refresh(const WCHAR* device,double whole) {
+        std::vector<DISPLAYCONFIG_PATH_INFO> paths;std::vector<DISPLAYCONFIG_MODE_INFO> modes;
+        for(int attempt=0;attempt<3;++attempt) {
+            UINT32 path_count=0,mode_count=0;
+            if(GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS,&path_count,&mode_count)!=ERROR_SUCCESS)return whole;
+            paths.resize(path_count);modes.resize(mode_count);
+            const LONG result=QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS,&path_count,paths.data(),&mode_count,modes.data(),nullptr);
+            if(result==ERROR_INSUFFICIENT_BUFFER)continue;   // the displays changed in between
+            if(result!=ERROR_SUCCESS)return whole;
+            for(UINT32 i=0;i<path_count;++i) {
+                DISPLAYCONFIG_SOURCE_DEVICE_NAME name{};
+                name.header.type=DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;name.header.size=sizeof name;
+                name.header.adapterId=paths[i].sourceInfo.adapterId;name.header.id=paths[i].sourceInfo.id;
+                if(DisplayConfigGetDeviceInfo(&name.header)!=ERROR_SUCCESS||std::wcscmp(name.viewGdiDeviceName,device)!=0)continue;
+                const DISPLAYCONFIG_RATIONAL& rate=paths[i].targetInfo.refreshRate;
+                const double hz=rate.Denominator?double(rate.Numerator)/double(rate.Denominator):0.0;
+                if(std::fabs(hz-whole)<=1.0)return hz;       // else interlaced, or another display of a mirrored pair
+            }
+            return whole;
+        }
+        return whole;
     }
     void query_display() {
         DisplayInfo info;
@@ -990,7 +1019,7 @@ private:
                     // panel that can do HDR still reports its real peak luminance.
                     info.hdr_supported=info.hdr_active||d.MaxLuminance>400.0f;
                     DEVMODEW mode{};mode.dmSize=sizeof mode;
-                    if(EnumDisplaySettingsW(d.DeviceName,ENUM_CURRENT_SETTINGS,&mode))info.refresh_hz=double(mode.dmDisplayFrequency);
+                    if(EnumDisplaySettingsW(d.DeviceName,ENUM_CURRENT_SETTINGS,&mode))info.refresh_hz=mode.dmDisplayFrequency>1?exact_refresh(d.DeviceName,double(mode.dmDisplayFrequency)):0.0;
                 }
             }
             if(swap_chain_)vblank_output_=output;
@@ -1425,6 +1454,7 @@ private:
         a.uv_rect[0]=content.x;a.uv_rect[1]=content.y;a.uv_rect[2]=content.x+content.w;a.uv_rect[3]=content.y+content.h;
         a.sizes[0]=float(ambient_w);a.sizes[1]=float(ambient_h);a.sizes[2]=float(target.width);a.sizes[3]=float(target.height);
         a.effect[0]=ambient_strength;a.effect[1]=picture.effect[1];std::copy_n(picture.adjust,4,a.adjust);
+        std::copy_n(picture.assist,12,a.assist);   // the colour-blind assist too: the light has the shown picture's colours
         set_hdr_constants(a);
         std::memcpy(constants_map_+(size_t(slot_index)*constants_per_slot+4)*constant_stride,&a,sizeof a);
         const D3D12_VIEWPORT tv{0,0,float(target.width),float(target.height),0,1};
@@ -1822,8 +1852,24 @@ private:
             b.inputs_readable=kind_==SwapChainKind::fsr_frame_generation;
             if(source_b->image_for(time,list_.get(),b)){image=b;have=from_b=true;base_width_=b.base_width;base_height_=b.base_height;}
         }
-        if(!have){picture::b_suppresses_a.store(false,std::memory_order_relaxed);have=source_a(slot,upload_used,upload_map,image);}
-        else {
+        if(!have) {
+            picture::b_suppresses_a.store(false,std::memory_order_relaxed);
+            have=source_a(slot,upload_used,upload_map,image);
+            if(!have&&last_from_b_) {
+                // Source A rested while B was shown (F10 to the stock view, the scene renderer switched off): the screen
+                // keeps the last picture until A has drawn a whole frame (live_renderer.cpp, about 0.1 s), not black. A
+                // paused game draws none.
+                const auto give_up=Clock::now()+std::chrono::milliseconds(500);
+                while(!source_exchange().waiting()&&!cpu_ready()&&Clock::now()<give_up)WaitForSingleObject(wake_,10);
+                have=source_a(slot,upload_used,upload_map,image);
+            }
+        } else if(picture::b_suppresses_a.load(std::memory_order_relaxed)) {
+            // Source A rests: what it published last is not kept for the switch back to it. (Without the GPU Voodoo
+            // renderer the software frame stays: the next one is a scanout away.)
+            source_exchange().discard();
+            if(cpu_texture_&&source_exchange().published.load(std::memory_order_relaxed)){slot.garbage.push_back(cpu_texture_);cpu_texture_={};cpu_texture_width_=cpu_texture_height_=0;}
+            base_width_=image.base_width;base_height_=image.base_height;
+        } else {
             // Source A keeps running under source B: its images are taken and
             // not shown, so the queue stays short for the moment B has nothing.
             GpuImage unused;source_a(slot,upload_used,upload_map,unused);

@@ -323,7 +323,7 @@ void gather_dynamic_lights(const GuestRam& ram, const SceneFrame& f, const ViewS
         }
         if (hero_held_handled) continue;
         // Green-barrel poison explosion (item BARPOI, object 0xA2 of /weapons): vivid emerald glow lighting walls & living fog!
-        if ((o.obj_id & 0xFFFFu) == kOozeObject && mesh->mesh_type == 9 && ooze_model(ram, *mesh)) {
+        if (!blast_on && (o.obj_id & 0xFFFFu) == kOozeObject && mesh->mesh_type == 9 && ooze_model(ram, *mesh)) {
             constexpr float green_blast[3] = {0.26f, 1.00f, 0.18f};
             const float pos[3] = {o.model_view[9], o.model_view[10] + 1.2f, o.model_view[11]};
             point(pos, green_blast, 1.95f * (boss ? 1.3f : 1.0f), std::clamp(o.radius * 2.9f, scale * 3.2f, scale * 8.5f));
@@ -335,7 +335,7 @@ void gather_dynamic_lights(const GuestRam& ram, const SceneFrame& f, const ViewS
             if (o.tex_override && tid != kNoTexture && (o.tex_sel < -1 ||
                 (o.tex_sel >= 0 && (tid & 0xffff) == static_cast<unsigned>(o.tex_sel)))) tid = o.tex_override;
             const auto traits = tex_traits(ram, tid);
-            uint8_t fxc = traits.fx_kind;
+            uint8_t fxc = fx_batch_kind(ram, tid, batch.tex);
             if (!additive && !traits.luminous() && (fxc & 15u) != kFxFuse) continue;
             if ((fxc & 15u) == kFxFuse) {
                 // Thrown / enemy lit bombs: warm orange (or icy/toxic) fuse light without making the dark iron bomb luminous
@@ -353,6 +353,7 @@ void gather_dynamic_lights(const GuestRam& ram, const SceneFrame& f, const ViewS
                 else if (obj_idx == 0x9Cu) fxc = kFxMagic | 16;
             }
             const bool is_expl = (fxc & 15u) == kFxExplosion;
+            if (is_expl && blast_on) continue;                    // lit by the blast that stands for it (below)
             const bool is_big_expl = is_expl && ((fxc & 32u) != 0);
             float position[3];
             mat_xform(o.model_view, batch.center, position);
@@ -407,9 +408,15 @@ void gather_dynamic_lights(const GuestRam& ram, const SceneFrame& f, const ViewS
                  scale * 1.5f + std::min(size, scale * 4.f));
     }
     if (f.state.game_state != 0x400fu) return;
+    if (blast_on) for (const Blast& b : blasts.items()) {
+        const BlastLight l = blast_light(b, fxr.now, blast_calm());
+        const float at[3] = {b.pos[0], blast_base(b) + l.height, b.pos[2]};
+        if (l.energy > 0.0f) world(at, l.rgb, l.energy * (boss ? 1.3f : 1.0f), std::clamp(l.range, scale * 2.8f, scale * 11.0f), 3.0f);
+    }
     auto flash = [&](const GoreBurst& burst) {
         const float age = f.state.game_time - burst.born;
         if (burst.kind == kGoreKamikazeBlast) {
+            if (blast_on) return;
             const float life = 0.62f;
             if (age < 0.0f || age >= life) return;
             const float t = age / life;
@@ -440,7 +447,7 @@ void gather_dynamic_lights(const GuestRam& ram, const SceneFrame& f, const ViewS
         }
     }
     if (opt.enhancements & kProjectileFeedback) for (const auto& cue : f.gore.combat) {
-        if (cue.cue == CombatCue::Chips || (cue.cue == CombatCue::Shot && !cue.luminous)) continue;
+        if (cue.cue == CombatCue::Chips || (cue.cue == CombatCue::Shot && !cue.luminous) || (cue.cue == CombatCue::Ring && blast_covers(cue.position))) continue;
         float power = 1.f;
         if (cue.cue != CombatCue::Shot) {
             const float life = cue.cue == CombatCue::Ring ? .36f : cue.cue == CombatCue::WeaponPulse ? .32f : .16f;

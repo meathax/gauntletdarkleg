@@ -6,6 +6,7 @@
 #include "combat_audio.h"
 #include "companion_teleport.h"
 #include "dcs_command_filter.h"
+#include "first_person.h"
 #include "scene_render/scene_weather.h"
 #include "scene_render/scene_wind.h"
 #include "surface_hints.h"
@@ -578,6 +579,9 @@ struct SoundEngine::Impl {
             if (d2 < best) { best = d2; L = lis[i]; Y = lis[i][3]; }
         }
     }
+    // Whose surroundings the next ambient one-shot belongs to. In split screen the drawn camera is whichever player's
+    // pass came last, who may be far away, or in an online party not even at this PC: take one of the players heard here.
+    const float *surroundings() { return nlis > 1 ? lis[unsigned(rand01() * float(nlis)) % unsigned(nlis)] : nlis ? lis[0] : listener; }
     // The distance from source s to the nearest listener, q its nearest point to that listener.
     float nearest_listener(const world_sound::Source &s, float q[3], const float *&L, float &Y) const {
         L = listener; Y = yaw;
@@ -636,6 +640,7 @@ struct SoundEngine::Impl {
     std::array<uint64_t, 64> suppress{};
     uint64_t layout_signature = 0;
     bool any_replace = false, armed = false;
+    bool guest_seen = false;   // update() has run (tools raise events without a guest: every rule plays)
     SoundEngineStats st;
     std::vector<float> bus, amb_bus, send;
     // Gothic ambience DSP & procedural living-air wind layer (coupled to scene_wind_gust_live()).
@@ -893,18 +898,19 @@ struct SoundEngine::Impl {
             if (s.wait > 0) continue;
             s.wait = (s.min_s + double(rand01()) * (s.max_s - s.min_s)) * 0.78;
             SoundEvent e{};
+            const float *L = surroundings();
             const float a = rand01() * 2.f * kPi, dist = s.near_d + rand01() * (s.far_d - s.near_d);
             e.has_pos = true;
-            e.pos[0] = listener[0] + std::cos(a) * dist;
-            e.pos[1] = listener[1] + (rand01() - .5f) * 4.f;
-            e.pos[2] = listener[2] + std::sin(a) * dist;
+            e.pos[0] = L[0] + std::cos(a) * dist;
+            e.pos[1] = L[1] + (rand01() - .5f) * 4.f;
+            e.pos[2] = L[2] + std::sin(a) * dist;
             e.game_time = float(spot_clock);
             float vel[3] = {0, 0, 0};
             if (s.move > 0) {  // fly-by: from FAR on one side, passing NEAR beside the listener, out the other side
                 const float side = rand01() < .5f ? -1.f : 1.f;
-                e.pos[0] = listener[0] + std::cos(a) * s.far_d;
-                e.pos[2] = listener[2] + std::sin(a) * s.far_d;
-                const float px = listener[0] - std::sin(a) * side * s.near_d, pz = listener[2] + std::cos(a) * side * s.near_d;
+                e.pos[0] = L[0] + std::cos(a) * s.far_d;
+                e.pos[2] = L[2] + std::sin(a) * s.far_d;
+                const float px = L[0] - std::sin(a) * side * s.near_d, pz = L[2] + std::cos(a) * side * s.near_d;
                 const float dx = px - e.pos[0], dz = pz - e.pos[2], len = std::max(1e-3f, std::sqrt(dx * dx + dz * dz));
                 vel[0] = dx / len * s.move; vel[2] = dz / len * s.move;
             }
@@ -1434,9 +1440,10 @@ struct SoundEngine::Impl {
             default: return realm_default_mat(level_id < 0x10000u ? level_id >> 8 : realm);
         }
     }
-    // Player gear weight from G_PDATA_CHAR: 0=War, 1=Val, 2=Wiz, 3=Arc, 4=Dwf, 5=Kni, 6=Sor, 7=Jes.
+    // Player gear weight from G_PDATA_CHAR: 0=War, 1=Val, 2=Wiz, 3=Arc, 4=Dwf, 5=Kni, 6=Sor, 7=Jes; 8-15 are the second
+    // hero of the same class (Minotaur, Falconess, Jackal, Tigress, Ogre, Unicorn, Medusa, Hyena).
     static const char *player_gear_prefix(int32_t ch) {
-        switch (ch) {
+        switch (ch >= 8 && ch < 16 ? ch - 8 : ch) {
             case 0: case 1: case 4: case 5: return "PLR_HEAVY_";  // armour: boot step + armour movement
             case 2: case 6: return "PLR_SOFT_";                   // robes: soft step + cloth
             default: return "PLR_LIGHT_";                         // archer, jester: shoe step + leather
@@ -1554,6 +1561,8 @@ struct SoundEngine::Impl {
         float next_idle_voice_t = -1.f;
         uint32_t kills[4]{};
         bool tracking_kills[4]{};
+        unsigned uncredited = 0;   // deaths voiced at the last poll whose kill credit had not come yet
+        float last_gt = -1.f;      // game time of the last poll
         float last_hit_kind_t[30]{};
         float last_hit_any_t = -10.f;
         uint32_t last_level = 0xFFFFFFFFu;
@@ -1650,6 +1659,7 @@ struct SoundEngine::Impl {
             for (auto &c : world_tap.creatures) { c.valid = false; c.death_fired = false; c.node = 0; }
             for (auto &p : world_tap.players) { p.active = false; p.prev_t = -1.f; }
             for (bool &active : world_tap.tracking_kills) active = false;
+            world_tap.uncredited = 0;
             for (float &t : world_tap.last_hit_kind_t) t = -10.f;
             world_tap.last_hit_any_t = -10.f;
             world_tap.next_idle_voice_t = -1.f;
@@ -1661,6 +1671,7 @@ struct SoundEngine::Impl {
             for (auto &c : world_tap.creatures) { c.valid = false; c.death_fired = false; c.node = 0; }
             for (auto &p : world_tap.players) { p.prev_t = -1.f; p.run_ref = 0.f; p.speed = 0.f; p.last_step_t = -10.f; }
             for (bool &active : world_tap.tracking_kills) active = false;
+            world_tap.uncredited = 0;
             for (float &t : world_tap.last_hit_kind_t) t = -10.f;
             world_tap.last_hit_any_t = -10.f;
             world_tap.last_enemy_step_t = -10.f;
@@ -1673,6 +1684,21 @@ struct SoundEngine::Impl {
         }
         const float gt = r.f32(sound_tap::kGameTime);
         if (!std::isfinite(gt) || gt < 0.f) return;
+        // The clock went back or leapt (it is read every few milliseconds): another machine state was put in place
+        // (attract demo, party state). Its kills, creatures and barrels are not changes that happened now.
+        if (world_tap.last_gt >= 0.f && (gt < world_tap.last_gt || gt > world_tap.last_gt + 1.f)) {
+            for (uint32_t i = 0; i < 25u; ++i) {
+                auto &c = world_tap.creatures[i];
+                const uint32_t cr = kCreatures + i * kCreatureStride;
+                c.valid = false;
+                c.death_fired = r.u32(cr + 0x9Cu) == 10u;   // already dying there
+                c.node = r.u32(cr + 0x04u); c.kind = r.u32(cr);
+            }
+            for (bool &active : world_tap.tracking_kills) active = false;
+            world_tap.uncredited = 0;
+            world_tap.reset_barrels();
+        }
+        world_tap.last_gt = gt;
 
         // 4. Barrel breaks (wood, explosive, poison): guaranteed host cues BREAK/BARREL_* (tools/audio/combat/pools.py).
         update_barrel_breaks(r, gt);
@@ -1827,7 +1853,12 @@ struct SoundEngine::Impl {
         }
 
         // EnemyDelete clears HP even on a despawn. Only recover missing kills backed by
-        // player credit, after counting all visible deaths regardless of slot order.
+        // player credit, after counting all visible deaths regardless of slot order. The game stores the health first and
+        // credits the kill at the end of the same hit: a poll in between has voiced the death already, so its credit,
+        // which arrives with the next poll, is not another kill.
+        const unsigned late = std::min(credited, world_tap.uncredited);
+        credited -= late;
+        world_tap.uncredited = observed > credited ? observed - credited : 0u;
         if (has_host_deaths && credited <= 25u) {
             for (unsigned i = 0; i + observed < credited; ++i) {
                 if (i < retired_n) {
@@ -2565,6 +2596,14 @@ void SoundEngine::event(const SoundEvent &e) {
     ++d.st.events;
     if (e.bank.empty() || e.name.empty()) return;
     const auto it = d.by_key.find(upper(e.bank) + "/" + upper(e.name));
+    // A replacement plays only where the arcade sample was muted for it. Outside play (the tally, the hub, attract) the
+    // filter is not armed and the board plays its own sample, so the host cue on top would double the sound. `armed` is
+    // still the state in which this sound was sent: the log is drained before update().
+    if (d.guest_seen && !d.armed && it != d.by_key.end() &&
+        std::any_of(it->second.begin(), it->second.end(), [&](int ri) { return d.rules[size_t(ri)].replace; })) {
+        ++d.st.matched;
+        return;
+    }
     // A player footstep plays the material-aware host cue (STEP/PLR_*) instead of the map's arcade-step rules; those
     // rules still mute the arcade sample (replace) and play only when the map has no host step cues.
     // Likewise, non-boss enemy deaths play guaranteed per-kind host cues (DEATH/*) from update_world_taps().
@@ -2661,6 +2700,14 @@ void SoundEngine::update(const uint8_t *ram, size_t size) {
             d.listener[0] = tx; d.listener[1] = ty; d.listener[2] = tz; d.yaw = yaw;
         }
     }
+    // First person (first_person.h): the views shown now, each heard from its hero along the view's own heading.
+    const unsigned eyes = fp::active.load(std::memory_order_acquire) & fp::requested.load(std::memory_order_relaxed) & 15u;
+    const auto from_eye = [&r](uint32_t k, float *at, float &yaw) {
+        const uint32_t pl = 0x8021E3F0u + 0x964u * k;   // player record: +0x34 position, +0xC8 state (1 = in play)
+        const float x = r.f32(pl + 0x34), y = r.f32(pl + 0x38), z = r.f32(pl + 0x3C), w = fp::views[k].yaw.load(std::memory_order_relaxed);
+        if (r.u32(pl + 0xC8) != 1u || !std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z) || !std::isfinite(w)) return;
+        at[0] = x; at[1] = y; at[2] = z; yaw = w;
+    };
     // Split screen: every player's view is a listener (header 0x8000E000 "SPL1", +8 player mask, records 0x140 apart).
     d.nlis = 0;
     // A takeover stops split publication before the last header ages out.
@@ -2677,8 +2724,13 @@ void SoundEngine::update(const uint8_t *ram, size_t size) {
                 std::fabs(z) > 1e5f) continue;
             float *l = d.lis[d.nlis++];
             l[0] = x; l[1] = y; l[2] = z; l[3] = w;
+            if (eyes >> k & 1u) from_eye(k, l, l[3]);
         }
     }
+    // First person without split panes: the guest still moves its hidden overhead camera, the player hears from the hero.
+    if (!d.nlis && eyes && !(eyes & (eyes - 1u)) && r.u32(sound_tap::kGameState) == 0x400Fu)
+        for (uint32_t k = 0; k < 4; ++k)
+            if (eyes >> k & 1u) from_eye(k, d.listener, d.yaw);
     // Moving sources follow their entity; a jump means the slot was reused, so the voice keeps its last position.
     for (auto &v : d.voices) {
         if (!v.pos_addr || !r.ok(v.pos_addr, 12)) continue;
@@ -2738,8 +2790,11 @@ void SoundEngine::update(const uint8_t *ram, size_t size) {
     d.ambience_level = d.ambience_realm >= 0 && level_id < 0x10000u ? int(level_id) : -1;
     d.st.ambience_realm = d.ambience_realm;
     d.st.ambience_level = d.ambience_level;
-    // Arm only in play, with no bank load, the board ready and not in monitor (download) mode.
-    d.armed = d.any_replace && r.u32(sound_tap::kGameState) == 0x400Fu && r.u32(kGsLoading) == 0 &&
+    // Arm only in play, with no bank load, the board ready and not in monitor (download) mode. State 0x400B is the level's
+    // first moment, before 0x400F: its lifts already run and start their sounds.
+    const uint32_t state = r.u32(sound_tap::kGameState);
+    d.guest_seen = true;
+    d.armed = d.any_replace && (state == 0x400Fu || state == 0x400Bu) && r.u32(kGsLoading) == 0 &&
               int32_t(r.u32(kGsDcsStatus)) >= 0 && r.u32(kDcsState) != 4;
     d.st.armed = d.armed;
     d.boss_tap(r);
@@ -2799,11 +2854,12 @@ void SoundEngine::mix(float *stereo, size_t frames, double rate) {
                 if (d.wx_thunder_delay <= 0.f) {
                     d.wx_thunder_delay = -1.f;
                     SoundEvent te{};
+                    const float *L = d.surroundings();
                     const float a = d.rand01() * 2.f * kPi, dist = 90.f + d.rand01() * 60.f;
                     te.has_pos = true;
-                    te.pos[0] = d.listener[0] + std::cos(a) * dist;
-                    te.pos[1] = d.listener[1] + 18.f;
-                    te.pos[2] = d.listener[2] + std::sin(a) * dist;
+                    te.pos[0] = L[0] + std::cos(a) * dist;
+                    te.pos[1] = L[1] + 18.f;
+                    te.pos[2] = L[2] + std::sin(a) * dist;
                     te.game_time = float(d.spot_clock);
                     d.fire("WEATHER", "THUNDER", te);
                 }

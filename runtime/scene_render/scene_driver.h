@@ -21,6 +21,7 @@
 #include "player_camera.h"
 #include "first_person_camera.h"
 
+#include <array>
 #include <cstdint>
 #include <unordered_map>
 #include <vector>
@@ -155,6 +156,19 @@ public:
     // [player camera] Smoothing and right-stick zoom / pan (player_camera.h): stepped once per displayed frame in present();
     // the unsplit picture is posed there, split panes by the pane source (pose of each pane's player).
     PlayerCameraRig& player_camera() { return player_camera_; }
+    // A level began: every view starts as the level's own camera looks.
+    void start_round() {
+        player_camera_.reset();
+        for (FirstPersonCamera& eye : first_person_) eye.reset();
+    }
+    // What players chose to look at, for the driver of a replacement renderer.
+    struct Cameras { PlayerCameraRig rig; std::array<FirstPersonCamera, 4> eyes; };
+    Cameras cameras() const {
+        Cameras c{player_camera_, first_person_};
+        for (FirstPersonCamera& eye : c.eyes) eye.suspend();
+        return c;
+    }
+    void set_cameras(const Cameras& c) { player_camera_ = c.rig; first_person_ = c.eyes; }
     const FirstPersonCamera& first_person(int k,bool previous) const {
         return previous ? previous_eye_[k] : first_person_[k];
     }
@@ -202,7 +216,7 @@ private:
     HitReactor hit_reactor_;           // victim hit-stop and squash on the displayed frame (hit_reaction.h)
     TitleCamera title_camera_;         // [title camera] presentation-only title drift (title_camera.h)
     PlayerCameraRig player_camera_;    // [player camera] presentation-only smoothing, zoom and pan (player_camera.h)
-    FirstPersonCamera first_person_[4], previous_eye_[4];
+    std::array<FirstPersonCamera, 4> first_person_, previous_eye_;
     gdl::scene::SceneFrame cur_, prev_, scratch_;
     std::vector<ObjectOrigin> cur_origin_, prev_origin_;
     std::vector<int> prev_index_;

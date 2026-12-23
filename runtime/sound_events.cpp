@@ -68,23 +68,38 @@ size_t SoundEventTap::drain(const uint8_t *ram, size_t size, std::vector<SoundEv
     const Ram r{ram, size};
     const uint32_t write = r.u32(kLogPos);
     if (write >= kLogEntries) { synced_ = false; return 0; }
-    if (!synced_) { synced_ = true; read_pos_ = write; return 0; }
+    const auto entry_before = [&](uint32_t pos, uint32_t (&words)[3]) {
+        for (uint32_t k = 0; k < 3; ++k) words[k] = r.u32(kLog + (pos + kLogEntries - 1u) % kLogEntries * 12u + 4u * k);
+    };
+    if (synced_) {
+        uint32_t now[3];
+        entry_before(read_pos_, now);
+        // A play holds one of the 32 cue slots, so one poll never sees more than that many: a longer stretch is a
+        // write position that went back over a ring not cleared yet (a restarted board).
+        if (std::memcmp(now, last_, sizeof last_) != 0 || (write + kLogEntries - read_pos_) % kLogEntries > 2u * kCueCount)
+            synced_ = false;
+    }
+    if (!synced_) { synced_ = true; read_pos_ = write; entry_before(write, last_); return 0; }
     size_t added = 0;
     const uint32_t state = r.u32(kGameState), realm = r.u32(kRealm);
     const int32_t level = r.i32(kLevel);
     while (read_pos_ != write) {
         const uint32_t entry = kLog + read_pos_ * 12u;
         SoundEvent e;
+        read_pos_ = (read_pos_ + 1u) % kLogEntries;
         e.dcs_index = r.i32(entry);
         e.id = r.i32(entry + 4u);
+        // AudioLoadBank logs every bank load in the same ring as (-255, bank number). Read as a play, that is sound
+        // number <bank> of bank 0: a potion, a chest or a dying hero at every level load. A play's index is at least 1.
+        if (e.dcs_index <= 0) continue;
         e.game_time = r.f32(entry + 8u);
         e.game_state = state; e.realm = realm; e.level = level;
         resolve_names(r, e);
         resolve_cue(r, e);
         out.push_back(std::move(e));
         ++added;
-        read_pos_ = (read_pos_ + 1u) % kLogEntries;
     }
+    entry_before(read_pos_, last_);
     return added;
 }
 
@@ -152,7 +167,7 @@ bool sound_events_active() {
 void sound_events_poll(const uint8_t *ram, size_t size) {
     auto &g = global();
     std::lock_guard<std::mutex> lock(g.m);
-    if (!open_log(g) && !g.sink) return;
+    if (!open_log(g) && !g.sink) { g.tap.reset(); return; }  // nobody listens: what is logged now is not news later
     g.scratch.clear();
     if (g.tap.drain(ram, size, g.scratch) == 0) return;
     for (const auto &e : g.scratch) {

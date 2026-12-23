@@ -54,6 +54,7 @@ struct Row {
     const char* key = nullptr;
     double gpu_sum = 0, gpu_peak = 0, cpu_sum = 0, cpu_peak = 0;   // of the window; peak: most expensive single frame
     double gpu_mean = 0, gpu_last = 0;                             // running mean and last frame (hitch attribution)
+    double cpu_frame = 0;                                          // of the frame being made
 };
 struct Hitch {
     double at = 0, ms = 0, part_ms = 0;
@@ -92,12 +93,17 @@ public:
         std::lock_guard lock(mutex_);
         Row& r = row(key);
         r.cpu_sum += ms;
-        r.cpu_peak = std::max(r.cpu_peak, ms);
-        if (ms > cpu_top_.ms && !std::strchr(key, '/')) cpu_top_ = {key, ms};
+        r.cpu_frame += ms;
     }
     // A frame was handed to the display (presenter thread).
     void present(double now) {
         std::lock_guard lock(mutex_);
+        Item top{};
+        for (Row& r : rows_) {
+            r.cpu_peak = std::max(r.cpu_peak, r.cpu_frame);
+            if (r.cpu_frame > top.ms && !std::strchr(r.key, '/')) top = {r.key, r.cpu_frame};
+            r.cpu_frame = 0;
+        }
         ++presents_;
         if (last_present_ > 0) {
             const double ms = (now - last_present_) * 1000.0;
@@ -106,7 +112,7 @@ public:
             if (typical_ > 0 && ms > 25.0 && ms > 2.2 * typical_) {
                 ++hitches_;
                 hitch_ = {now, ms, 0, nullptr, false};
-                if (cpu_top_.key && cpu_top_.ms > 0.4 * ms && std::strcmp(cpu_top_.key, "wait_gpu") != 0) { hitch_.key = cpu_top_.key; hitch_.part_ms = cpu_top_.ms; }
+                if (top.key && top.ms > 0.4 * ms && std::strcmp(top.key, "wait_gpu") != 0) { hitch_.key = top.key; hitch_.part_ms = top.ms; }
                 else {
                     const Row* worst = nullptr; double excess = 0.25 * ms;
                     for (const Row& r : rows_) if (!std::strchr(r.key, '/') && r.gpu_last - r.gpu_mean > excess) { excess = r.gpu_last - r.gpu_mean; worst = &r; }
@@ -118,7 +124,6 @@ public:
             else typical_ *= 1.02;          // a lasting slow-down becomes the normal pace after a while
         }
         last_present_ = now;
-        cpu_top_ = {};
     }
     // The costs since the last call; starts the next window.
     Window take() {
@@ -141,7 +146,7 @@ public:
         {
             std::lock_guard lock(mutex_);
             rows_.clear(); presents_ = 0; longest_ = 0; last_present_ = 0; typical_ = 0; history_next_ = 0; hitches_ = 0;
-            hitch_ = {}; cpu_top_ = {}; window_start_ = now_seconds();
+            hitch_ = {}; window_start_ = now_seconds();
         }
         g_enabled.store(value, std::memory_order_relaxed);
     }
@@ -161,7 +166,6 @@ private:
     size_t history_next_ = 0;
     uint32_t presents_ = 0, hitches_ = 0;
     double window_start_ = 0, last_present_ = 0, typical_ = 0, longest_ = 0;
-    Item cpu_top_{};
     Hitch hitch_;
 };
 inline Hub& hub() { static Hub h; return h; }

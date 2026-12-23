@@ -675,6 +675,8 @@ struct Platform::Impl {
             const uint32_t r=rumble_requests[p].exchange(0,std::memory_order_acq_rel);
             const int ctl=controller_of_seat(p);
             if(ctl<0)continue;
+            // An AI team-mate's hits and pickups are nobody's: the seat's pad (idle, or a friend's before they join) is still.
+            if(ai_seats.load(std::memory_order_relaxed)&(1u<<p))continue;
             const unsigned cfg_slot=online?cfg_route[unsigned(ctl)]:cfg_route[p];
             if(!r||!settings.rumble[cfg_slot])continue;
             auto *d=device(assigned[online?unsigned(ctl):p]);
@@ -993,7 +995,7 @@ struct Platform::Impl {
                     self.theme.swap(self.theme_next);
                     self.theme_cap.store(self.theme_next_cap,std::memory_order_relaxed);
                     total_now=self.theme.size()/2;
-                    self.theme_next_ready.store(false,std::memory_order_relaxed);
+                    self.theme_next_ready.store(false,std::memory_order_release);
                     self.theme_swapped.store(true,std::memory_order_release);
                 }
             }
@@ -1074,7 +1076,7 @@ struct Platform::Impl {
         if(!theme_running){gdl::MasterBus::get().set_active(theme_audio,true);theme_running=true;}
     }
     SDL_AudioDeviceID engine_device=SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK;
-    float engine_applied_gain=-1.0f;
+    float engine_applied_gain=-1.0f;   // SDL audio thread only while the stream is on the bus
     std::vector<float> engine_buffer;
     static void SDLCALL engine_pull(void *opaque,SDL_AudioStream *stream,int additional,int) {
         auto &self=*static_cast<Impl*>(opaque);
@@ -1082,10 +1084,18 @@ struct Platform::Impl {
         if(!frames)return;
         self.engine_buffer.assign(frames*2,0.0f);
         gdl::sound_engine_mix(self.engine_buffer.data(),frames,double(gdl::SoundEngine::kRate));
+        // The game's volume is taken here, not with the arcade blocks: during the unseen start-up after Exit to Menu no
+        // block arrives, and the level's ambience used to run out over the title at the volume of the last one.
+        const float gain=self.game_gain(),from=self.engine_applied_gain<0.0f?gain:self.engine_applied_gain,step=(gain-from)/float(frames);
+        for(size_t f=0;f<frames;++f) {
+            const float g=from+step*float(f+1);
+            self.engine_buffer[2*f]*=g;self.engine_buffer[2*f+1]*=g;
+        }
+        self.engine_applied_gain=gain;
         SDL_PutAudioStreamData(stream,self.engine_buffer.data(),int(frames*2*sizeof(float)));
     }
-    // Simulation thread, after each DCS block: open the engine stream once a map is loaded, mirror the game
-    // stream's device, volume and pause, and delay new voices by the DCS queue so layers land with the original.
+    // Audio feeder thread, after each DCS block: open the engine stream once a map is loaded, mirror the game
+    // stream's device and pause, and delay new voices by the DCS queue so layers land with the original.
     // The HD sound pack shipped next to the game (hd_sound/sound_design.gdlsnd), else the source tree's pack or map
     // when running a build from build/<name>/. Empty when none exists (HD sound then stays off).
     static std::string sound_design_map() {
@@ -1113,12 +1123,10 @@ struct Platform::Impl {
             if(!bus.mix_spec(dst))return;
             engine_audio=SDL_CreateAudioStream(&spec,&dst);
             if(!engine_audio)return;
-            SDL_SetAudioStreamGetCallback(engine_audio,&Impl::engine_pull,this);
             engine_applied_gain=-1.0f;
+            SDL_SetAudioStreamGetCallback(engine_audio,&Impl::engine_pull,this);
             bus.add(engine_audio,true);   // paused with the game (the bus skips it while audio_paused)
         }
-        const float gain=game_gain();
-        if(gain!=engine_applied_gain){SDL_SetAudioStreamGain(engine_audio,gain);engine_applied_gain=gain;}
     }
     PlatformAudioDiagnostics audio_stats;
     // Smooth dynamic rate control & cushion state (audio feeder thread only).
@@ -1162,9 +1170,22 @@ struct Platform::Impl {
     // the simulation never waits on the stream lock the platform audio thread holds while it resamples.
     // audio_feed_mutex serialises the feeder with pause/diagnostics/teardown (rare), not with the simulation hot path.
     std::unique_ptr<gdl::SpscWordRing> audio_ring;std::thread audio_feeder;
+    bool audio_ring_full=false;   // simulation thread only
     std::atomic<bool> audio_feeder_stop{false},audio_failed{false};
     std::mutex audio_feed_mutex,audio_error_mutex;std::string audio_error;
     std::atomic<int> dev_rate{0},dev_channels{0},dev_format{int(SDL_AUDIO_UNKNOWN)};
+    unsigned seen_format_serial=0;   // audio feeder thread only
+    // The device's format for the enhancement chain (surround channels, resampling, dither): at the open, and again when the
+    // system default output became another device (MasterBus::format_serial), which SDL follows without a new open.
+    void take_device_format() {
+        auto &bus=gdl::MasterBus::get();
+        seen_format_serial=bus.format_serial();
+        SDL_AudioSpec device{},now{};
+        if(!bus.native_spec(device))return;
+        if(SDL_GetAudioDeviceFormat(bus.device(),&now,nullptr))device.format=now.format;
+        audio_stats.device_rate=device.freq;audio_stats.device_channels=device.channels;device_format=device.format;
+        dev_channels.store(device.channels);dev_format.store(int(device.format));dev_rate.store(device.freq);
+    }
     void stop_audio_feeder() {
         if(audio_feeder.joinable()){audio_feeder_stop.store(true,std::memory_order_release);audio_feeder.join();}
         gdl::MasterBus::get().close();   // streams are destroyed after this: the audio thread no longer pulls them
@@ -1284,6 +1305,19 @@ struct Platform::Impl {
             SDL_CloseGamepad(it->pad);devices.erase(it);break;
         }
         assign_devices();
+    }
+    // At the start only: a key name in the settings file that SDL does not know (a typing mistake; the menu writes names it
+    // read from SDL), or a key kept for the menu, is left unbound instead of refusing to start the game.
+    static void repair_keys(PcSettings &s) {
+        for(unsigned p=0;p<4;++p)for(auto &name:s.keys[p]) {
+            if(name.empty())continue;
+            const SDL_Scancode key=SDL_GetScancodeFromName(name.c_str());
+            // F8 and F10 as well (pc_menu_reserved_key): bound by an older version's file, each press also switched the picture.
+            if(key!=SDL_SCANCODE_UNKNOWN&&!pc_menu_reserved_key(SDL_GetScancodeName(key)))continue;
+            std::cout<<"Settings: player "<<p+1<<"'s key \""<<name<<"\" "<<(key==SDL_SCANCODE_UNKNOWN?"is not a key name":"is kept for the program")
+                     <<"; that action has no key until it is set in the options"<<std::endl;
+            name.clear();
+        }
     }
     auto compile_keys(const PcSettings &next) {
         decltype(keys) compiled{};
@@ -1972,13 +2006,15 @@ struct Platform::Impl {
         const unsigned joined=(select_players.load(std::memory_order_relaxed)>>16)&15u;
         const unsigned local=party_view ? gdl::scene_render::split::g_view_mask.load() : 15u;
         const unsigned seats=fp::eligible(humans,joined&~unsigned(ai_seats.load(std::memory_order_relaxed)),own_cameras,local);
-        const bool session=(settings.scene_source||split_mode.load())&&!stock_view&&presenter&&
+        // F10's stock settings have no scene renderer. The player's own decide whether the choice stays.
+        const bool playing=((stock_view?stock_mine:settings).scene_source||split_mode.load())&&presenter&&
             (status&Platform::StatusGameRunning);
+        const bool session=playing&&!stock_view;
         const bool eligible=session&&hero_roster::game_state()==0x400Fu;
         // Keep the choice across scripted cameras and temporary inactive
         // states. The scene driver only activates an actual gameplay view.
         const unsigned joined_humans=joined&~unsigned(ai_seats.load(std::memory_order_relaxed));
-        view_mask &= session ? fp::eligible(humans|joined_humans,joined_humans,own_cameras,local) : 0u;
+        view_mask &= playing ? fp::eligible(humans|joined_humans,joined_humans,own_cameras,local) : 0u;
         fp::paused.store(!host_controls||movies->active(),std::memory_order_relaxed);
         fp::sensitivity.store(settings.look_sensitivity*.01f,std::memory_order_relaxed);
         fp::vertical_sensitivity.store(settings.look_vertical_sensitivity*.01f,std::memory_order_relaxed);
@@ -2081,7 +2117,7 @@ struct Platform::Impl {
             }
         }
         fp::split_required.store(own_cameras && (seats & (seats-1)));
-        fp::requested.store(view_mask);
+        fp::requested.store(session?view_mask:0u);
         gdl::scene_render::camrig::g_shared_player.store(cam_shared,std::memory_order_relaxed);
         for(int k=0;k<4;++k){gdl::scene_render::camrig::g_stick_x[k].store(cam_x[k],std::memory_order_relaxed);gdl::scene_render::camrig::g_stick_y[k].store(cam_y[k],std::memory_order_relaxed);}
         if(slot_move.from>=0)for(int p:{slot_move.from,slot_move.to}) {
@@ -2102,7 +2138,11 @@ struct Platform::Impl {
             for(const auto &d:devices)if(gameplay_binding(&d,token))operator_held|=1u<<n;
         }
         if(operator_pulse_until&&!(menu&&menu->is_open())&&!front.active()&&!screen) {
-            if(SDL_GetTicks()<operator_pulse_until)operator_held|=1u<<OperatorTest;else operator_pulse_until=0;
+            // Behind the title the game may still be booting (about 12 s): it reads no switches then, so the press starts after it.
+            const uint32_t status=game_status.load(std::memory_order_relaxed);
+            if(!(status&Platform::StatusValid)||(status&Platform::StatusBooting))operator_pulse_until=SDL_GetTicks()+1500;
+            else if(SDL_GetTicks()<operator_pulse_until)operator_held|=1u<<OperatorTest;
+            else operator_pulse_until=0;
         }
         input=raw_input;
         if((!focused&&!input_without_focus)||release_latch||(menu&&menu->is_open())||front.active()||screen)for(auto &s:input){const bool connected=s.connected;s={};s.connected=connected;}
@@ -2266,12 +2306,10 @@ struct Platform::Impl {
                     ImGui::RegisterUserTexture(aim_texture);
                 }
                 for(int k=0;k<4;++k)if(aiming&(1u<<k)){
-                    const auto& v=fp::views[k];
-                    const float offset=v.aim_offset.load(),height=size.y*v.height.load();
+                    const auto [x,y,width,height]=fp::spot(fp::views[k],size.x,size.y,
+                        gdl::scene_render::split::g_picture_aspect.load(std::memory_order_relaxed));
                     const float r=std::round(std::clamp(height*.019f,11.f,36.f));
-                    const float dx=v.aim_x.load();
-                    if(std::abs(offset)*size.y+r>height*.5f||std::abs(dx)*size.x+r>size.x*v.width.load()*.5f)continue;
-                    const float x=std::round(size.x*(v.cx.load()+dx)),y=std::round(size.y*(v.cy.load()+offset));
+                    if(2*r>height || 2*r>width)continue;
                     // snapshot_overlay uploads new textures before resolving draw commands.
                     draw->AddImage(aim_texture->GetTexRef(),{x-r,y-r},{x+r,y+r},{0,0},{1,1},IM_COL32(255,255,255,alpha));
                     draw->AddCircleFilled({x,y},2.f,IM_COL32(34,11,4,alpha));
@@ -2406,7 +2444,7 @@ static void probe_mark(const char *name){
 }
 Platform::Platform(const PcSettings &settings,SaveSettings save,bool settings_only,bool wait_for_frame):impl(std::make_unique<Impl>()) {
     probe_mark("begin");
-    settings.validate();impl->settings=settings;impl->active_joystick_mode=settings.joystick_mode;impl->desired_gain.store(settings.volume);
+    settings.validate();impl->settings=settings;Impl::repair_keys(impl->settings);impl->active_joystick_mode=settings.joystick_mode;impl->desired_gain.store(settings.volume);
     gdl::sound_engine_configure(settings.audio_sound_design=="enhanced"?Impl::sound_design_map():std::string());
     gdl::kill_sound_enabled.store(settings.audio_kill_sound=="on",std::memory_order_relaxed);
     impl->desired_render_options.store((settings.render_workers<<8)|settings.arcade_anisotropy());
@@ -2419,7 +2457,7 @@ Platform::Platform(const PcSettings &settings,SaveSettings save,bool settings_on
     // subsystem enumeration (WGI/DirectInput/HIDAPI/WASAPI) below.
     check(SDL_Init(SDL_INIT_VIDEO),"SDL video initialization");
     probe_mark("sdl_video");
-    impl->keys=impl->compile_keys(settings);
+    impl->keys=impl->compile_keys(impl->settings);
     impl->rally_bindings.resolve(settings);
     impl->wait_for_frame=wait_for_frame;
     impl->window=SDL_CreateWindow("Gauntlet Dark Legacy \xE2\x80\x94 native PC port",settings.width,settings.height,SDL_WINDOW_RESIZABLE|SDL_WINDOW_HIGH_PIXEL_DENSITY|(wait_for_frame?SDL_WINDOW_HIDDEN:0));
@@ -2579,7 +2617,9 @@ Platform::Platform(const PcSettings &settings,SaveSettings save,bool settings_on
     set_prompt_style(settings.glyph_style);
     impl->desired_audio_device=settings.audio_device;
     impl->menu_callbacks=callbacks;
-    impl->menu=std::make_unique<PcMenu>(settings,std::move(callbacks));
+    // impl->settings, with the bad key names of a hand-edited file taken out (repair_keys): the menu's draft kept them,
+    // and every Apply of any page was then refused ("Unknown keyboard binding").
+    impl->menu=std::make_unique<PcMenu>(impl->settings,std::move(callbacks));
     probe_mark("menu");
     impl->render();
     probe_mark("render");
@@ -3009,8 +3049,11 @@ void Platform::push_audio_record(const uint32_t *header,size_t header_words,cons
         impl->audio_ring=std::make_unique<gdl::SpscWordRing>(size_t(1)<<21); // 8 MiB: over ten seconds of 48 kHz stereo
         impl->audio_feeder=std::thread([this]{audio_feeder_main();});
     }
-    if(!impl->audio_ring->push(header,header_words,payload,payload_words))
-        throw std::runtime_error("host audio queue exceeded ten seconds; real-time scheduling is required");
+    // A full ring means the feeder has been stuck in the audio driver for over ten seconds (a device that hangs while it is
+    // unplugged or reopened). The game goes on without sound and the blocks play again once the driver answers.
+    const bool stored=impl->audio_ring->push(header,header_words,payload,payload_words);
+    if(!stored&&!impl->audio_ring_full)std::cerr<<"Host audio driver does not answer; sound is dropped until it does.\n";
+    impl->audio_ring_full=!stored;
 }
 void Platform::audio_feeder_main() {
     gdl::perf::name_thread("audio");
@@ -3105,8 +3148,7 @@ void Platform::feed_audio(const float *stereo,size_t frames,unsigned source_rate
         }
         impl->source_rate=source_rate;impl->source_channels=channels;impl->applied_gain=-1.0f;impl->applied_ratio=-1.0f;impl->audio_trim=1.0f;impl->audio_has_last=false;
         impl->audio_stats.device_opened=true;
-        SDL_AudioSpec device{};
-        if(bus.native_spec(device)){impl->audio_stats.device_rate=device.freq;impl->audio_stats.device_channels=device.channels;impl->device_format=device.format;impl->dev_channels.store(device.channels);impl->dev_format.store(int(device.format));impl->dev_rate.store(device.freq);}
+        impl->take_device_format();
         bus.set_paused(impl->audio_paused.load());
         if(impl->audio_unavailable_warned) {
             std::cerr<<"Host audio playback recovered; playing current DSP output without an outage backlog.\n";
@@ -3116,6 +3158,7 @@ void Platform::feed_audio(const float *stereo,size_t frames,unsigned source_rate
     }else if(source_rate!=impl->source_rate||channels!=impl->source_channels) {
         check(SDL_SetAudioStreamFormat(impl->audio,&spec,nullptr),"audio source rate");impl->source_rate=source_rate;impl->source_channels=channels;impl->audio_has_last=false;
     }
+    if(impl->seen_format_serial!=gdl::MasterBus::get().format_serial())impl->take_device_format();
     const float gain=impl->game_gain();
     if(gain!=impl->applied_gain){check(SDL_SetAudioStreamGain(impl->audio,gain),"audio volume");impl->applied_gain=gain;}
     int queued=SDL_GetAudioStreamQueued(impl->audio);

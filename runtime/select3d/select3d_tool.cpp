@@ -6,6 +6,7 @@
 //        --skin DIR: a secret code character's model (e.g. sum, nin) replaces the base class model
 //        (the same timeline the game uses: front-facing heroes, cursor swaps, the chosen flourish), and prints the GPU time.
 #include "hero_rig.h"
+#include "hero_perform.h"
 #include "select_stage.h"
 #include "select3d_scene.h"
 #include "scene_fsys_adapter.h"
@@ -38,6 +39,7 @@ struct Cfg {
     struct Switch { int p; double t; int c; };
     std::vector<Switch> switches;
     int shading = 2;
+    std::string perform;             // folder of the new performances; empty: the arcade's animation
 };
 
 } // namespace
@@ -59,6 +61,7 @@ static int tool_main(int argc, char** argv) {
         else if (a == "--chosen") { int p = 0; double t = 0; std::sscanf(next().c_str(), "%d@%lf", &p, &t); c.chosen_player = p - 1; c.chosen_at = t; }
         else if (a == "--switch") { Cfg::Switch s{}; std::sscanf(next().c_str(), "%d@%lf=%d", &s.p, &s.t, &s.c); s.p -= 1; c.switches.push_back(s); }
         else if (a == "--skin") set_skin_override(next());
+        else if (a == "--perform") c.perform = next();
         else if (a == "--shading") { const std::string s = next(); c.shading = s == "off" ? 0 : s == "enhanced" ? 1 : 2; }
         else pos.push_back(a);
     }
@@ -113,6 +116,8 @@ static int tool_main(int argc, char** argv) {
     std::printf("internal %ux%u (game width %.1f) for a band of %ux%u\n", iw, ih, game_w, bw, bh);
 
     ColumnAnim anims[4];
+    scene::HeroPerformer performer;
+    if (!c.perform.empty()) performer.open(c.perform);
     double gpu_total = 0; int gpu_n = 0; std::vector<double> gpu_all;
     for (int fr = 0; fr < c.frames; ++fr) {
         const double now = c.t0 + fr / c.fps;
@@ -126,7 +131,7 @@ static int tool_main(int argc, char** argv) {
         }
         scene::SceneFrame f;
         int shown[4];
-        build_stage_frame(store, files, cols, game_w, f, shown);
+        build_stage_frame(store, files, cols, game_w, f, shown, c.perform.empty() ? nullptr : &performer);
         for (int p = 0; p < 4; ++p) if (cols[p].cls >= 0 && shown[p] < 0) { std::fprintf(stderr, "hero %d failed: %s\n", cols[p].cls, store.error().c_str()); return 1; }
         scene_render::FrameInfo info;
         renderer.render(store.guest(), f, nullptr, nullptr, off.targets(false), &info);

@@ -78,7 +78,7 @@ struct BrainTuning {
     float claimed=0.8f;          // a mate already has this ordinary monster
     float claimed_big=0.2f;      // ... or this spawner, giant or emergency: help is welcome
     float claim_nearer=4;        // we are this much nearer than the mate: take it over
-    float big_radius=1.5f;
+    float big_radius=2.5f;       // golems and the like: ordinary monsters measure 1.5 to 2
     float pack_range=5;
     float ranged_reach=6;
     float melee_reach=2.5f;
@@ -146,6 +146,8 @@ public:
         if(started&&v.frame<last_frame)reset();          // a save state was loaded
         const unsigned gap=started?v.frame-last_frame:0;
         if(gap>90)samples=0;                             // a cutscene: old steps mean nothing
+        // Another human leads now. The way from the last one is nobody's travel.
+        if(v.leader_seat!=followed){followed=v.leader_seat;samples=0;leaving=false;}
         const unsigned dt=std::min(gap,10u);
         started=true;last_frame=now=v.frame;
         read(v);
@@ -175,6 +177,7 @@ private:
     struct Sample {Vec at;unsigned frame=0;};
     std::array<Sample,5> trail;
     unsigned samples=0;
+    int followed=-1;             // seat of the human the samples belong to
     bool leaving=false,coming=false,leader_moving=false;
     float march_x=0,march_z=0;   // unit direction of a leader on the march, else zero
     // Latches.
@@ -222,7 +225,7 @@ private:
         straight=far(self,leader);
         walk=std::clamp(std::max(num(v.leader_walk),straight),0.f,1e6f);
         // Knights keep closer, Archers and Jesters roam the whole range.
-        static constexpr float roam[8]={0.95f,0.9f,0.95f,1.f,0.95f,0.8f,0.95f,1.f};
+        static constexpr float roam[8]={0.95f,0.9f,0.95f,1.f,0.95f,0.9f,0.95f,1.f};
         limit=std::min(std::max(k.support,std::clamp(num(v.max_range),0.f,1e5f)*roam[hero]),k.tether);
         leader_still=v.leader_still;
         daring=std::clamp((health-k.low_health)/(k.healthy-k.low_health),0.f,1.f);
@@ -559,7 +562,7 @@ private:
                 score-=k.tough*std::min(1.f,life/k.tough_life)*(f.spawner?0.5f:1.f);
             }
             switch(hero) {
-            case 0: if(radius>=1.25f)score+=0.35f;break;           // Warrior: the biggest one
+            case 0: if(radius>=k.big_radius)score+=0.35f;break;    // Warrior: the biggest one
             case 1: if(after_leader)score+=0.4f;break;              // Valkyrie: the leader's attackers
             case 2: score+=0.1f*std::min(friends,3.f);break;       // Wizard: packs
             case 3: if(!f.spawner&&d>k.melee_reach&&f.visible)score+=0.2f;break;   // Archer: clear shots

@@ -2,6 +2,8 @@
 // Shared Direct3D 12 context and source-A exchange (gpu_context.h).
 // Compiled as part of d3d12_backend.cpp until the root CMakeLists lists it.
 #include "gpu_context.h"
+#include "d3d_debug.h"
+#include "../scene_render/pso_samplers.h"
 #include <cstdio>
 #include <cstring>
 #include <stdexcept>
@@ -45,7 +47,7 @@ GpuContext make_context(bool warp,bool through_provider) {
     if(through_provider)source_exchange();   // constructed before the shared context, so destroyed after it
     DeviceProvider plain;
     DeviceProvider& provider=through_provider?device_provider():plain;
-    if(through_provider)provider.startup();
+    if(through_provider){provider.startup();d3d_debug::enable();}
     GpuContext c;
     // A failure below throws: release what was created so far (the raw pointers have no owner).
     struct Cleanup {
@@ -72,6 +74,8 @@ GpuContext make_context(bool warp,bool through_provider) {
     c.is_software=(desc.Flags&DXGI_ADAPTER_FLAG_SOFTWARE)!=0;
     hr=provider.create_device(c.adapter,D3D_FEATURE_LEVEL_11_0,__uuidof(ID3D12Device),reinterpret_cast<void**>(&c.device));
     if(FAILED(hr))context_fail("D3D12CreateDevice",hr);
+    if(through_provider)d3d_debug::watch(c.device);
+    if(through_provider)gdl::pso::prime_static_samplers(c.device);   // before anything else makes a root signature (Streamline's background start too)
     populate_device_features(c.device,c.is_uma,c.dxr_supported);
     D3D12_COMMAND_QUEUE_DESC queue{};queue.Type=D3D12_COMMAND_LIST_TYPE_DIRECT;
     hr=c.device->CreateCommandQueue(&queue,__uuidof(ID3D12CommandQueue),reinterpret_cast<void**>(&c.queue));
@@ -94,6 +98,7 @@ struct SharedContext {
     SharedContext(){cache_shared_hw_info(context);}
     ~SharedContext() {
         wait_for_queue_idle(context);
+        d3d_debug::report(context.device,stderr);
         source_exchange().clear();
         device_provider().shutdown();
         if(context.queue)context.queue->Release();
@@ -252,6 +257,7 @@ SourceImage* SourceExchange::acquire(bool* fresh) {
     }
     return current_<0?nullptr:&slots_[current_];
 }
+void SourceExchange::discard(){std::lock_guard lock(mutex_);queued_=0;current_=-1;}
 void SourceExchange::clear() {
     std::lock_guard lock(mutex_);
     for(auto& slot:slots_){if(slot.texture)slot.texture->Release();slot=SourceImage{};}

@@ -323,6 +323,7 @@ bool SceneDriver::present(double display_fields, const GuestRam& ram, const Outp
         const unsigned visible=panes ? cur_.split_mask & split::view_mask() :
             (fp::split_required.load() || (selected & (selected-1)) ? 0u : split::view_mask());
         unsigned available=0, first=0, last=0;
+        bool jumped=false;
         for(int k=0;k<4;++k){
             const unsigned bit=1u<<k;
             auto& eye=first_person_[k];
@@ -334,6 +335,7 @@ bool SceneDriver::present(double display_fields, const GuestRam& ram, const Outp
             if((selected&available&bit) && eye.update(cur_,k,display_fields/60.3864734,sx[k],sy[k],
                                                     panes ? cur_.split_cam[k] : cur_.view.cam_matrix)){
                 first|=bit;
+                jumped|=eye.jumped(previous_eye_[k],opt_.interp.teleport_min);
                 sx[k]=sy[k]=0;
                 auto& v=fp::views[k];
                 v.yaw.store(eye.yaw());
@@ -342,18 +344,19 @@ bool SceneDriver::present(double display_fields, const GuestRam& ram, const Outp
                     v.cx.store(.5f);v.cy.store(.5f);v.height.store(1);
                     eye.project(ram,cur_,renderer_->game_width());
                     v.width.store(1);
-                    eye.publish_aim(cur_,renderer_->game_width());
                 }
                 shown.repeat=false;
             } else {
-                if(eye.owner()==k)fp::views[k].target(nullptr);
                 if(selected&bit)eye.suspend();
                 else eye.reset();
+                // advance() only finds cuts of the drawn camera.
+                if(panes&&have_prev_&&(visible&bit))
+                    jumped|=split::pane_jumped(prev_,cur_,k,opt_.interp.camera_jump_min,opt_.interp.camera_turn_deg);
             }
         }
         fp::available.store(available);
         fp::active.store(first);
-        if(last!=first){
+        if(last!=first||jumped){
             last_reset_=shown.reset_history=true;
             shown.repeat=false;
         }

@@ -24,12 +24,14 @@ cbuffer FxCB : register(b0) {
     float4 tgt;                   // target width, height, 1 / width, 1 / height
     float4 tm;                    // projection jitter (ndc) xy, game time, dt
     float4 simp;                  // wind xyz, turbulence gain
-    float4 misc;                  // x: G-buffer valid, y: decal count, z: largest particle radius (fraction of the target height), w: quality 1 / 2
+    float4 misc;                  // x: G-buffer valid, y: -, z: largest particle radius (fraction of the target height), w: quality 1 / 2
     float4 upv;                   // world up in view space xyz, floor height (-1e9 = unknown)
     uint4 cnt;                    // pool size, group count, new particles, ring head
     float4 amb;                   // ambient rgb, key light gain
     float4 lights[32];            // 16 x { view position, range }, { colour, intensity }
     float4 storm;                 // weather kind, gust, lightning, intensity
+    float4 cloud[4];              // clouds of explosions: view position, half size (0 = none)
+    float4 part;                  // x: 0 = the whole pool, 1 = what stands behind a cloud, 2 = the rest
 };
 cbuffer Frame : register(b1) {
     float4 fogc;
@@ -89,8 +91,8 @@ float3 curl3(float3 p, float t) {
 
 // ---------------------------------------------------------------- simulation
 // kinds: 0 smoke (heat > 0 = pyroclastic fire-lit blast smoke), 1 flame (heat > 1.05 = explosion fireball),
-//        2 ember/spark streak, 3 spell wisp, 4 air mote/spore, 5 gothic ash/leaf, 6 rain/snow/sand,
-//        7 torch moth/firefly, 8 horizontal ground shockwave ring, 9 explosive core flash burst,
+//        2 ember/spark streak, 3 spell wisp, 4 arcane mote (weather: the splash of a rain drop), 5 gothic ash/leaf, 6 rain/snow/sand,
+//        8 horizontal ground shockwave ring, 9 explosive core flash burst,
 //        10 Death deep pitch-black billowing smoke (heat > 0.5 = lingering trail),
 //        11 Death whipping black shadow streak, 12 Death haunting ghost / spectral wisp,
 //        13 Explosive deep red arterial blood mist (heat > 0.5 = lingering low crimson haze),
@@ -195,6 +197,7 @@ void CSSim(uint3 id : SV_DispatchThreadID) {
     if (kind == 0u) {
         rise = (0.65 + 1.05 * (1.0 - t)) * sc; drag = 0.78; tg = 0.50 + 0.95 * t; wind_mul = 0.8;
         if (p.d.x > 0.001) p.d.x *= exp(-dt * 1.45);  // pyroclastic blast smoke cools from glowing core to dark soot
+        if (p.d.x < -0.5) { rise = 1.5 * (1.0 - 0.7 * t) * sc; drag = 0.55; tg = 0.45 + 2.3 * t; wind_mul = 1.5; }   // a chimney's plume: leans and tears as it ages
     }
     else if (kind == 1u) { rise = (p.d.x > 1.05 ? 3.4 : 2.9) * sc; drag = p.d.x > 1.05 ? 1.55 : 1.9; tg = 1.15; p.d.x *= exp(-dt * 1.05); }
     else if (kind == 2u) { rise = -3.4; drag = 0.42; tg = 1.35; wind_mul = 0.50; }
@@ -273,13 +276,6 @@ void CSSim(uint3 id : SV_DispatchThreadID) {
         float sp_h = max(length(vel.xz), 0.40);
         extra_acc = (perp / sp_h) * (10.5 + 4.5 * sin(tm.z * 7.0 + seed * 31.0))
                   + float3(0.0, 0.95 * cos(tm.z * 8.0 + seed * 19.0), 0.0);
-    } else {
-        // kind == 7u: erratic fluttering torch moth / firefly hovering in tight eddies
-        rise = 0.04; drag = 2.8; tg = 0.85; wind_mul = 0.16;
-        extra_acc = float3(
-            sin(tm.z * 11.3 + seed * 47.0) * cos(tm.z * 5.7 + seed * 13.0),
-            sin(tm.z * 8.9 + seed * 31.0) * 0.65,
-            cos(tm.z * 10.7 + seed * 61.0) * sin(tm.z * 4.3 + seed * 23.0)) * 4.2;
     }
     if (weather) {
         // A travelling front sweeps neighbouring particles together. Small-scale curl still
@@ -291,7 +287,7 @@ void CSSim(uint3 id : SV_DispatchThreadID) {
         } else if (kind == 2u) {
             rise = 1.25 + wave; drag = 0.72; tg = 1.6; wind_mul *= 1.8;
         } else if (kind == 4u) {
-            rise = -12.0; drag = 0.30; tg = 0.12;
+            rise = 0.0; tg = 0.0; wind_mul = 0.0;       // the splash of a drop stays where it fell
         } else if (kind == 6u && p.d.x < 0.2) {
             extra_acc.y += wave * (0.70 + storm.y);
         }
@@ -427,19 +423,30 @@ PVs VSParticle(uint vid : SV_VertexID, uint iid : SV_InstanceID) {
     float3 v = to_view(p.a.xyz);
     float near_fade = saturate((v.z - scr.z * 2.5) / (scr.z * 5.0));
     if (v.z < scr.z * 2.5) return o;
+    [branch] if (part.x > 0.5) {
+        // round the clouds of explosions: behind or inside one is drawn before it, everything else after it
+        bool behind = false;
+        [unroll] for (uint k = 0; k < 4u; ++k) {
+            const float4 c = cloud[k];
+            const float2 off = v.xy * (c.z / v.z) - c.xy;
+            const float reach = c.w + 2.0 * p.c.w;
+            if (c.w > 0.0 && c.z > 0.0 && v.z > c.z - 0.35 * c.w && dot(off, off) < reach * reach) behind = true;
+        }
+        if (behind != (part.x < 1.5)) return o;
+    }
     [branch] if (weather) {
         if (!wx_exposed(p.a.xyz)) return o;
     }
     float size = p.c.w;
     float stretch = 1.0;
-    if (kind == 0u) size *= weather ? (0.85 + 0.62 * sqrt(t)) : (1.0 + 2.05 * sqrt(t));
+    if (kind == 0u) size *= weather ? (0.85 + 0.62 * sqrt(t)) : p.d.x < -0.5 ? (0.80 + 2.9 * t) : (1.0 + 2.05 * sqrt(t));
     else if (kind == 1u) {
         if (p.d.x > 1.05) size *= (0.65 + 0.95 * smoothstep(0.0, 0.28, t)) * (1.0 - 0.42 * t * t);
         else              size *= (1.0 - 0.55 * t) * (0.85 + 0.32 * smoothstep(0.0, 0.14, t));
     }
     else if (kind == 2u) size *= (1.0 - 0.62 * t);
     else if (kind == 3u) size *= 0.55 + 0.9 * sin(3.14159 * saturate(t * 0.9 + 0.05));
-    else if (kind == 4u) size *= 0.85 + 0.25 * sin(tm.z * 2.4 + p.d.z * 27.0);
+    else if (kind == 4u) size *= weather ? 0.30 + 0.95 * sqrt(t) : 0.85 + 0.25 * sin(tm.z * 2.4 + p.d.z * 27.0);
     else if (kind == 8u) size *= 0.24 + 2.25 * pow(t, 0.58);
     else if (kind == 9u) size *= 0.55 + 1.55 * sqrt(t);
     else if (kind == 10u) size *= (p.d.x > 0.5) ? (0.78 + 1.95 * pow(t, 0.52)) : (0.65 + 1.55 * pow(t, 0.58));
@@ -457,6 +464,7 @@ PVs VSParticle(uint vid : SV_VertexID, uint iid : SV_InstanceID) {
         near_fade *= smoothstep(2.0, 9.0, v.z);
     }
     if (px > cap) { cover = cap / px; size *= cover; cover = cover * cover; }
+    if (weather && kind == 4u && px < 1.5) { size *= 1.5 / max(px, 0.05); cover = px * px / 2.25; }
     float2 corner = quad_pos[vid];
     float2 dir2 = float2(0, 1);
     float3 vv = dir_to_view(p.b.xyz);
@@ -472,6 +480,12 @@ PVs VSParticle(uint vid : SV_VertexID, uint iid : SV_InstanceID) {
         dir2 = sp > 1e-3 ? vv.xy / sp : float2(0, -1);
         stretch = 1.0 + min(sp * 0.72, 5.5);
         width_scale = 0.68;
+    } else if (kind == 4u && !weather) {
+        // a spark of magic is a fine thread along its path, never a round dot hanging in the air
+        float sp = length(vv.xy);
+        dir2 = normalize(vv.xy + dir_to_view(float3(0.0, 0.35, 0.0)).xy + float2(0.0, 1e-3));
+        stretch = 1.7 + min(sp * 0.60, 3.2);
+        width_scale = 0.24;
     } else if (kind == 6u) {
         if (weather) vv.xy -= v.xy * (vv.z / v.z);
         float sp = length(vv.xy);
@@ -494,6 +508,10 @@ PVs VSParticle(uint vid : SV_VertexID, uint iid : SV_InstanceID) {
             // Soft swirling snowflakes (subtle wind elongation only in strong gusts)
             stretch = 1.0 + min(sp * 0.08, 0.65);
             width_scale = 0.92;
+            if (weather) {                       // falling snow is seen in motion: soft flecks along their path, not round dots that hang in the air
+                stretch = 1.25 + min(sp * 0.24, 1.9);
+                width_scale = clamp(1.1 / max(px, 0.01), 0.50, 1.2);
+            }
         }
     } else if (kind == 11u) {
         float sp = length(vv.xy);
@@ -530,14 +548,16 @@ PVs VSParticle(uint vid : SV_VertexID, uint iid : SV_InstanceID) {
         if (!wx_exposed(p.a.xyz - trail) || !wx_exposed(p.a.xyz + trail)) return o;
     }
     float3 vp;
-    if (kind == 8u) {
-        // horizontal world-space shockwave ring sweeping across the dungeon floor
+    const bool level_card = kind == 8u || (weather && kind == 4u);
+    if (level_card) {
+        // horizontal world-space shockwave ring sweeping across the dungeon floor; the splash of a rain drop
         float3 wpos = p.a.xyz + float3(corner.x * size, 0.0, corner.y * size);
         vp = to_view(wpos);
         if (vp.z < scr.z * 0.6) vp.z = scr.z * 0.6;
+        o.world = wpos;
     } else {
         float2 off = corner * size;
-        if ((weather && kind == 0u) || kind == 2u || kind == 6u || kind == 11u || kind == 12u || kind == 13u || kind == 14u || kind == 15u) {
+        if ((weather && kind == 0u) || kind == 2u || kind == 4u || kind == 6u || kind == 11u || kind == 12u || kind == 13u || kind == 14u || kind == 15u) {
             float2 nrm = float2(-dir2.y, dir2.x);
             off = dir2 * corner.y * size * stretch + nrm * corner.x * size * width_scale;
         }
@@ -548,7 +568,7 @@ PVs VSParticle(uint vid : SV_VertexID, uint iid : SV_InstanceID) {
     o.uv = corner;
     o.a = float4(t, p.d.y, p.d.z, p.d.w * cover * near_fade);
     o.b = float4(p.c.xyz, p.d.x);
-    o.vp = float4(kind == 8u ? vp : v, size);
+    o.vp = float4(level_card ? vp : v, size);
     o.c = float4(dir2, stretch, (kind == 0u || kind == 10u || kind == 13u || kind == 14u) ? key_visibility(v, size) : 1.0);   // w: lit fraction of the key light (smoke only)
     return o;
 }
@@ -606,6 +626,11 @@ float4 particle_color(PVs i) {
         float dens = saturate(n1 * 0.50 + n2 * 0.70 - r * 0.95 + 0.30);
         float body = smoothstep(0.06, 0.62, dens) * (1.0 - smoothstep(0.62, 1.0, r));
         float life_fade = smoothstep(0.0, 0.08, t) * pow(1.0 - t, 1.25);
+        if (i.b.w < -0.5) {       // a chimney's plume: torn lobes instead of a full disc, the more the older the puff
+            float torn = fbm(w * 2.6 + float2(seed * 31.0, seed * 7.0 - t * 1.1) + (n1 - 0.5) * 1.6);
+            float edge = lerp(0.24, 0.46, t) + 0.28 * r2;
+            body = smoothstep(edge - 0.10, edge + 0.20, torn) * (1.0 - smoothstep(0.45, 0.98, r + (n - 0.5) * 0.55));
+        }
         alpha = body * life_fade * op * soft;
         float3 nrm = normalize(float3(q.x + (n - 0.5) * 0.5, q.y + (fbm(w * 2.3 + 5.0) - 0.5) * 0.5, -sqrt(1.0 - r2)));
         // smoke is never a light source: cap its lighting so a nearby flame / lamp cannot blow a puff out to a white cloud
@@ -663,11 +688,23 @@ float4 particle_color(PVs i) {
         float3 core = lerp(i.b.rgb, float3(1, 1, 1), exp(-r2 * 9.0) * 0.55);
         col = core * orb * 1.05 * life_fade * op * soft * (1.0 - fog);
         alpha = saturate(orb * 0.08 * life_fade * op);
+    } else if (weather && kind == 4u) {
+        // The splash of a rain drop: a small broken ring that opens on the ground and is gone in a fifth of a second, lit as the ground is.
+        // Only where a surface lies at its height: on stairs, slopes and over a drop there is none.
+        float r = sqrt(r2);
+        float crown = 0.30 + 0.70 * smoothstep(0.35, 0.70, vnoise(normalize(q + 1e-4) * 2.6 + seed * 41.0));
+        float ring = exp(-(r - 0.70) * (r - 0.70) * 46.0) * crown + exp(-r2 * 26.0) * (1.0 - smoothstep(0.0, 0.35, t));
+        float contact = 1.0 - smoothstep(0.10, 0.35, abs(zs - i.vp.z));
+        float mask = ring * contact * (1.0 - t) * (1.0 - t) * op;
+        float3 L = min(lighting(i.vp.xyz, upv.xyz, 0.6, 1.0), 1.0);
+        col = i.b.rgb * (0.06 + 0.60 * L) * mask * (1.0 - fog * 0.85);
+        alpha = 0.35 * mask;
     } else if (kind == 4u) {
-        // cathedral dust mote / bioluminescent spore / ice glint: subtle in shadow, sparkles in torch & moonbeams
-        float bokeh = exp(-r2 * 4.2) + 0.65 * exp(-r2 * 18.0);
-        float twinkle = 0.60 + 0.40 * sin(tm.z * (3.0 + seed * 4.5) + seed * 71.0);
-        float life_fade = smoothstep(0.0, 0.18, t) * (1.0 - smoothstep(0.75, 1.0, t));
+        // arcane mote of magic, teleports and turbo attacks
+        float taper = saturate(1.0 - q.y * q.y);
+        float bokeh = exp(-q.x * q.x * 4.5 / max(taper, 0.08)) * taper * taper * 0.85;
+        float twinkle = 0.80 + 0.20 * sin(tm.z * (3.0 + seed * 4.5) + seed * 71.0);
+        float life_fade = smoothstep(0.0, 0.12, t) * (1.0 - smoothstep(0.30, 0.80, t));
         float3 L = lighting(i.vp.xyz, float3(0, 0, -1), 1.0, 1.0);
         float lum = max(L.r, max(L.g, L.b));
         float3 glow = (i.b.w > 0.5)
@@ -680,12 +717,13 @@ float4 particle_color(PVs i) {
         float spin = seed * 6.2831 + tm.z * (1.4 + seed * 2.2) * (seed > 0.5 ? 1.0 : -1.0);
         float2 fq = rot2(q, spin);
         float tilt = 0.30 + 0.70 * abs(cos(tm.z * (2.1 + seed * 2.5) + seed * 37.0));
-        float2 sq = float2(fq.x / max(tilt, 0.25), fq.y * 1.15);
+        float2 sq = float2(fq.x * (weather ? 2.2 : 1.0) / max(tilt, 0.25), fq.y * 1.15);        // (falling ash: slivers, never round specks)
         float shape = 1.0 - dot(sq, sq) + (vnoise(fq * 3.5 + seed * 17.0) - 0.5) * 0.45;
         float body = smoothstep(0.08, 0.38, shape);
         float life_fade = smoothstep(0.0, 0.12, t) * (1.0 - smoothstep(0.78, 1.0, t));
         alpha = body * life_fade * op * soft;
         float3 L = lighting(i.vp.xyz, float3(0, 0, -1), 0.7, 1.0);
+        if (weather) L *= 0.42 / max(max(L.r, max(L.g, L.b)), 0.42);                              // burnt paper: it darkens what lies behind more than it shines
         col = i.b.rgb * (0.14 + L * 0.95) * alpha;
         if (i.b.w > 0.1) {
             float rim = smoothstep(0.10, 0.42, shape) * (1.0 - smoothstep(0.35, 0.78, shape));
@@ -724,6 +762,7 @@ float4 particle_color(PVs i) {
             float shimmer = 0.78 + 0.22 * sin(tm.z * (4.5 + seed * 3.5) + seed * 67.0);
             float flake = (exp(-r2 * 4.8) * 0.78 + exp(-r2 * 14.0) * 0.35) * (0.76 + 0.24 * vnoise(w * 3.2 + seed * 11.0));
             if (weather) {
+                flake = exp(-r2 * 3.6) * 0.66 * (0.76 + 0.24 * vnoise(w * 3.2 + seed * 11.0));      // (no bright core)
                 // A few tumbling ice facets catch the light. Fade out fine detail on tiny flakes.
                 float2 facet = rot2(w, t * (3.0 + 5.0 * seed));
                 float edge = min(abs(facet.x), abs(abs(facet.x) * 0.5 - abs(facet.y) * 0.866));
@@ -882,27 +921,6 @@ float4 particle_color(PVs i) {
         float3 hot = lerp(i.b.rgb, float3(0.92, 0.97, 1.00), 0.75);
         col = (i.b.rgb * aura * 0.85 + hot * core * 1.45) * mask * max(i.b.w, 0.65);
         alpha = 0;
-    } else {
-        // kind == 7u: fluttering torch moth (dark silhouette + warm rim) or pulsing swamp firefly (heat > 0.5)
-        float flap = 0.25 + 0.75 * abs(sin(tm.z * (28.0 + seed * 14.0) + seed * 83.0));
-        float2 mq = rot2(q, (seed - 0.5) * 0.8 + 0.25 * sin(tm.z * 6.0 + seed * 19.0));
-        float wx = (abs(mq.x) - 0.36 * flap) / max(0.24 * flap, 0.08);
-        float wy = (mq.y + 0.05) / 0.48;
-        float wing = exp(-(wx * wx + wy * wy));
-        float body = exp(-(mq.x * mq.x * 28.0 + mq.y * mq.y * 5.0));
-        float sil = saturate(wing * 0.85 + body);
-        float life_fade = smoothstep(0.0, 0.14, t) * (1.0 - smoothstep(0.80, 1.0, t));
-        float3 L = lighting(i.vp.xyz, float3(0, 0, -1), 0.8, 1.0);
-        if (i.b.w > 0.5) {
-            float ps = 0.5 + 0.5 * sin(tm.z * (2.6 + seed * 2.2) + seed * 41.0);
-            float pulse = 0.35 + 0.65 * ps * ps;
-            float glow = exp(-r2 * 5.5) * pulse;
-            col = i.b.rgb * (glow * 1.45 + sil * 0.35 * L) * life_fade * op * soft * (1.0 - fog);
-            alpha = saturate(sil * 0.28 * life_fade * op * soft);
-        } else {
-            alpha = saturate(sil * 0.72 * life_fade * op * soft);
-            col = i.b.rgb * (0.20 + L * 1.40) * alpha;
-        }
     }
     return float4(col, alpha);
 }
@@ -921,7 +939,8 @@ struct Decal {
     float4 az;     // unit axis z xyz, half extent z
     float4 col;    // tint rgb, opacity
     float4 prm;    // seed, age (0..1), glow, wet
-    float4 ext;    // fade-in, flip, distance from the box centre up to the ground point the decal was laid at, spare
+    float4 ext;    // fade-in, flip, distance from the box centre up to the ground point the decal was laid at,
+                   // scorch: 0 = all of it, 1 = the soot, 2 = the embers, 3 = the soot as albedo; blood: how much soot it lies on
 };
 StructuredBuffer<Decal> decals : register(t1);
 
@@ -1072,29 +1091,38 @@ DPs PSDecal(DVs i
     float3 glowc = float3(0, 0, 0);
     float3 tint = d.col.rgb;
     float spec_k = 0.0;
-    if (kind < 0.5) {                                       // scorch: fractured Voronoi blast crater cooling thermally from molten magma to soot
-        float ang = atan2(uv.y, uv.x);
-        float n1 = fbm(uv * 2.6 + seed * 31.0);
-        float rays = vnoise(float2(ang * 2.2 + seed * 11.0, seed * 5.0));
-        float dd = L * (0.82 + 0.5 * (n1 - 0.5)) * (0.78 + 0.55 * rays);
-        float blast = 1.0 - smoothstep(0.42, 0.95, dd);
-        float core = 1.0 - smoothstep(0.0, 0.65, dd);
-        float soot = fbm(uv * 7.0 + seed);
-        float2 vc = voronoi(uv * 4.4 + seed * 13.7);
-        float crack_w = (1.0 - smoothstep(0.0, 0.11, vc.y - vc.x)) * (1.0 - smoothstep(0.15, 0.85, dd));
-        cov = saturate(blast * (0.50 + 0.65 * core) * (0.55 + 0.9 * soot));
-        cov = max(cov, 0.28 * (1.0 - smoothstep(0.55, 1.0, dd)) * (0.5 + soot));
-        cov = saturate(cov + crack_w * 0.45);
-        // Thermal cooling curve over decal age: incandescent white-orange magma -> fiery orange-crimson -> smoldering charcoal embers
-        float temp = saturate(1.0 - age * 1.15);
-        float pulse = 0.72 + 0.28 * sin(tm.z * 6.5 + h21(floor(uv * 9.0)) * 31.0 + seed * 17.0);
-        float speck = smoothstep(0.56, 0.84, fbm(uv * 11.0 + seed * 3.0 + tm.z * 0.24));
-        float molten_vein = saturate(crack_w * (0.65 + 0.65 * core) + speck * (1.0 - smoothstep(0.50, 0.92, dd)) * 0.65);
-        float3 col_hot = float3(1.0, 0.72, 0.24);
-        float3 col_mid = float3(1.0, 0.26, 0.04);
-        float3 col_cool = float3(0.55, 0.06, 0.01);
-        float3 heat_col = temp > 0.5 ? lerp(col_mid, col_hot, (temp - 0.5) * 2.0) : lerp(col_cool, col_mid, temp * 2.0);
-        glowc = heat_col * molten_vein * glow_k * (0.35 + 1.85 * temp * temp) * pulse;
+    float3 veil = float3(0, 0, 0);                          // what lies on the ground and has a colour of its own, lit
+    if (kind < 0.5) {                                       // scorch: soot thrown out in soft broken rays, pale ash where it burnt longest
+        const float s1 = seed * 31.0, s2 = seed * 17.0 + 3.0, sec = age * 8.0;
+        // nothing about it is round
+        const float2 sp = uv + 0.20 * (float2(fbm(uv * 1.9 + s1), fbm(uv * 1.9 + s2 + 5.0)) - 0.5);
+        const float sl = length(sp);
+        const float2 dir = sp / max(sl, 1e-4);
+        const float grain = fbm(uv * 6.5 + s2), fine = vnoise(uv * 31.0 + s1);
+        // soot flies farther in some directions; the rays run outwards, wander a little and break off
+        const float tongue = vnoise(dir * (2.0 + 1.2 * frac(seed * 5.7)) + s1);
+        const float streak = 0.6 * vnoise(dir * (7.0 + 4.0 * frac(seed * 9.1)) + float2(s2 + 0.35 * sl, s2)) + 0.4 * vnoise(dir * 21.0 + float2(s1, s1 + 0.5 * sl));
+        const float rel = sl / (0.50 + 0.62 * tongue);
+        const float body = 1.0 - smoothstep(0.05, 1.0, rel);
+        cov = body * lerp(1.0, smoothstep(0.26, 0.64, streak + 0.25 * (grain - 0.5)), smoothstep(0.22, 0.70, rel)) * (0.85 + 0.65 * grain);
+        // fine soot that settled all round, broken up by the grain of the floor
+        cov = max(cov, 0.46 * (1.0 - smoothstep(0.10, 0.95, sl / (0.62 + 0.4 * tongue))) * smoothstep(0.30, 0.70, grain + 0.35 * (fine - 0.5)));
+        const float ash = smoothstep(0.46, 0.72, fbm(uv * 4.2 + s1 + 9.0) + 0.10 * (fine - 0.5)) * smoothstep(0.02, 0.16, sl) * (1.0 - smoothstep(0.24, 0.50, sl));
+        cov *= 1.0 - 0.62 * ash;
+        // spots of soot farther out
+        const float2 sc = uv * 15.0 + seed * 9.0, si = floor(sc);
+        const float sh = h21(si + 3.0);
+        const float2 so = sc - si - 0.5 - (float2(h21(si + 7.0), h21(si + 19.0)) - 0.5) * 0.6;
+        cov = max(cov, 0.55 * (1.0 - smoothstep(0.05, 0.10 + 0.16 * frac(sh * 7.0), length(so))) * step(0.80, sh) * smoothstep(0.25, 0.45, sl) * (1.0 - smoothstep(0.55, 0.95, sl)));
+        cov = saturate(cov);
+        veil = float3(0.50, 0.46, 0.42) * (0.22 * ash * (0.7 + 0.6 * fine) + 0.035 * body);
+        // embers: specks of coal that go out within the first second
+        const float2 ec = uv * 13.0 + seed * 5.0, ei = floor(ec);
+        const float eh = h21(ei), es = h21(ei + 41.0);
+        const float2 eo = ec - ei - 0.5 - (float2(h21(ei + 7.0), h21(ei + 19.0)) - 0.5) * 0.6;
+        const float heat = saturate(1.0 - sec / (0.40 + 0.65 * es * es));
+        const float speck = (1.0 - smoothstep(0.03, 0.10 + 0.10 * es, length(eo))) * step(0.80 + 0.17 * smoothstep(0.15, 0.75, L), eh);
+        glowc = lerp(float3(0.60, 0.05, 0.005), float3(1.0, 0.42, 0.07), heat) * speck * heat * glow_k * (0.75 + 0.25 * sin(tm.z * (5.0 + 6.0 * es) + eh * 40.0));
     } else if (kind < 1.5) {                                // blood: pooled centre with satellite droplets
         float n1 = fbm(uv * 3.1 + seed * 23.0);
         float pool = 1.0 - smoothstep(0.30, 0.62, L * (0.9 + 0.7 * (n1 - 0.5)));
@@ -1103,6 +1131,7 @@ DPs PSDecal(DVs i
         float streak = (1.0 - smoothstep(0.0, 0.35, abs(uv.x - (n1 - 0.5) * 0.9))) * smoothstep(0.1, 0.5, uv.y) * (1.0 - smoothstep(0.55, 1.0, L)) * 0.7;
         cov = saturate(max(pool, drop * (1.0 - smoothstep(0.55, 1.0, L))) + streak * 0.0);
         spec_k = 1.0;
+        veil = tint * (0.25 * cov * d.ext.w);               // on soot a stain alone would be black: there it shows its own colour
     } else if (kind < 2.5) {                                // acid / ichor crater: etched Voronoi pits + bubbling emerald meniscus
         float n1 = fbm(uv * 3.4 + seed * 17.0);
         float body = 1.0 - smoothstep(0.35, 0.95, L * (0.85 + 0.7 * (n1 - 0.5)));
@@ -1149,19 +1178,31 @@ DPs PSDecal(DVs i
         float fade = 1.0 - smoothstep(0.92, 1.05, L);
         glowc = tint * glowv * pulse * glow_k * fade;
         cov = 0.0;
-    } else if (kind < 6.5) {                                // frost fracture: crystalline Voronoi facets catching bright ice glints before sublimating
-        float2 vc = voronoi(uv * 4.2 + seed * 9.0);
-        float crk = 1.0 - smoothstep(0.0, 0.065, vc.y - vc.x);
-        float mask = 1.0 - smoothstep(0.22, 0.98, L * (1.0 + 0.48 * (vnoise(uv * 2.4 + seed) - 0.5)));
-        float subl = saturate(1.0 - age * 0.85);
-        float cell_h = h21(floor(uv * 4.2 + seed * 9.0));
-        float3 lv_f = -normalize(light.xyz + 1e-6);
-        float3 hv_f = normalize(lv_f + normalize(-vpos));
-        float3 fn = normalize(n + float3(cos(cell_h * 6.2831), sin(cell_h * 6.2831), 0.0) * 0.28);
-        float glint = pow(saturate(dot(fn, hv_f)), 72.0) * mask * subl * 1.15;
-        cov = saturate(mask * 0.22 * subl);
-        spec_k = 1.0;
-        glowc = (tint * (crk * mask * 0.78 + (1.0 - smoothstep(0.0, 0.55, L)) * 0.16 * mask) * subl + float3(0.75, 0.94, 1.0) * glint) * glow_k;
+    } else if (kind < 6.5) {                                // frost: rime that grew outwards in feathers and melts away. It lies on the floor and is lit like it, it does not glow
+        const float s1 = seed * 23.0;
+        const float2 fp = uv + 0.16 * (float2(vnoise(uv * 3.3 + s1), vnoise(uv * 3.3 + s1 + 7.0)) - 0.5);
+        const float fl = length(fp);
+        // ribs that run outwards, side branches at an angle to them, as on a window
+        const float a = atan2(fp.y, fp.x) * (13.0 / 6.2831853) + 13.0, ai = floor(a), side = a - ai - 0.5;
+        const float ah = h21(float2(fmod(ai, 13.0), floor(seed * 97.0)));
+        const float across = abs(side) * fl * (6.2831853 / 13.0);
+        const float grain = vnoise(uv * 34.0 + s1), patchy = fbm(uv * 5.0 + s1);
+        const float twig = 1.0 - smoothstep(0.20, 0.70, abs(frac((fl - 0.8 * across) * (13.0 + 7.0 * ah) + ah * 5.0) - 0.5) * 2.0 + 0.7 * (grain - 0.5));
+        const float rib = 1.0 - smoothstep(0.006, 0.028, across + 0.010 * (grain - 0.5));
+        const float rime = max(max(rib, 0.72 * twig), smoothstep(0.42, 0.66, patchy + 0.25 * (grain - 0.5)) * 0.62);
+        const float body = 1.0 - smoothstep(0.45, 1.0, fl / (0.46 + 0.50 * ah + 0.20 * (patchy - 0.5)));
+        // it thins from the edge inwards while it melts
+        const float melt = saturate(1.0 - age * 0.85);
+        cov = saturate(rime * smoothstep(0.0, 0.35, body * (0.35 + 0.65 * melt) - 0.65 * (1.0 - melt) * patchy)) * 0.62;
+        // (rime is white: it brightens a dark floor and hardly shows on ice, it darkens neither)
+        veil = float3(0.37, 0.42, 0.48) * cov;
+        tint = float3(0.93, 0.95, 0.97);
+        // a few crystals catch the light
+        const float2 gc = uv * 30.0 + seed * 7.0, gi = floor(gc);
+        const float gh = h21(gi), gt = h21(gi + 31.0) * 6.2831853;
+        const float3 fn = normalize(n + float3(cos(gt), sin(gt), 0.0) * 0.45);
+        const float star = 1.0 - smoothstep(0.05, 0.24, length(gc - gi - 0.5));
+        glowc = float3(0.80, 0.92, 1.0) * (0.45 * pow(saturate(dot(fn, normalize(-normalize(light.xyz + 1e-6) + normalize(-vpos)))), 40.0) * star * step(0.62, gh) * cov);
     } else {                                                // wet patch
         float n1 = fbm(uv * 2.8 + seed * 5.0);
         cov = (1.0 - smoothstep(0.30, 0.92, L * (0.85 + 0.6 * (n1 - 0.5)))) * 0.9;
@@ -1170,13 +1211,17 @@ DPs PSDecal(DVs i
     if (kind < 3.5 || kind > 5.5 && kind < 7.5) {
         // keep every pattern inside its box: no visible rectangle where the volume ends
         float edge = 1.0 - smoothstep(0.78, 0.99, L);
-        cov *= edge; glowc *= edge;
+        cov *= edge; glowc *= edge; veil *= edge;
     } else if (kind < 4.5) {
         float edge = 1.0 - smoothstep(0.80, 0.99, max(abs(uv.x), abs(uv.y)));
         cov *= edge;
     }
     float fade_in = saturate(d.ext.x);
     float alpha = d.col.a * surface_fade * vert * fade_in;
+    if (kind < 0.5) {
+        if (abs(d.ext.w - 2.0) < 0.5) { cov = 0.0; veil = float3(0, 0, 0); }    // the soot is down already, under the blood
+        else if (d.ext.w > 0.5) glowc = float3(0, 0, 0);                        // the embers come after the light of the scene
+    }
     float c = saturate(cov) * alpha;
     float3 m = lerp(float3(1, 1, 1), tint, c);
     // wet look: a tight highlight from the key light, stronger on smoother surfaces
@@ -1184,7 +1229,9 @@ DPs PSDecal(DVs i
     float3 lv = -normalize(light.xyz + 1e-6);
     float3 hv = normalize(lv + v);
     float spec = pow(saturate(dot(n, hv)), lerp(70.0, 160.0, 1.0 - rough)) * spec_k * wet * c * shadeg.x * light.w * (1.0 / 255.0);
-    float3 glow = glowc * alpha + float3(spec, spec, spec) * 0.9;
+    // a level wet patch must not mirror the light over all of itself: that is a white disc on the floor
+    float3 glow = glowc * alpha + min(spec, 0.10);
+    [branch] if (veil.x > 0.001) glow += veil * alpha * (d.ext.w > 2.5 ? float3(1, 1, 1) : min(lighting(vpos, ng, 0.35, 1.0), 1.2));
     o.glow = float4(glow, 0);
     o.mult = float4(m, 1);
     return o;

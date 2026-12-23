@@ -227,7 +227,7 @@ struct HemContact {
     void sample(Vec p){
         Vec d=(p-center)*(1.f/scale);
         float row=dot(d,up)/step;
-        if(row< -2.f || row>levels+1.f)return;
+        if(!(row>=-2.f && row<=levels+1.f))return;      // a non-finite point is outside too
         int i=int(std::floor(row));
         // The projection onto each direction is the same for every row.
         F4 along[groups];
@@ -269,7 +269,9 @@ struct HemContact {
     }
     void separate(Vec& p,Vec direction,float thickness,float max_move=.78f) const {
         Vec d=(p-center)*(1.f/scale);
-        float row=std::clamp(dot(d,up)/step,0.f,float(levels-1));
+        float row=dot(d,up)/step;
+        if(!std::isfinite(row))return;                  // int(NaN) is not a slice
+        row=std::clamp(row,0.f,float(levels-1));
         int i=std::min(int(row),levels-2);
         float t=row-i;
         // Any separating direction leaves the point alone, so the order of the tests is free.

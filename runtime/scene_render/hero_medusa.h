@@ -133,7 +133,8 @@ struct MedusaFit {
         struct Slice { float extent[2][5]{}; };
         Slice slices[bands]{};
         float lift[2]{};
-        auto band=[](float h){return std::clamp((.12f-h)*10.f,0.f,float(bands-2));};
+        // this order gives band 0 for a non-finite height (clamp would keep it, and int(NaN) is no band)
+        auto band=[](float h){return std::min(float(bands-2),std::max(0.f,(.12f-h)*10.f));};
         for(unsigned i:body){
             Vec p=relative(pos[i]);
             auto& a=m.vertices[i];

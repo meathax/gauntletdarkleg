@@ -98,6 +98,7 @@ void ImportScreen::start(){
     if(worker_.joinable())worker_.join();
     progress_.cancel=false;progress_.finished=false;progress_.set_error("");progress_.stage=int(import::Stage::CheckingRoms);
     running_=true;step_=Step::Installing;
+    max_rank_=-1;   // a second try: the step that fails now is marked, not the furthest one an earlier try reached
     std::cout<<"Import: started (ROM set "<<zip_<<", disk "<<disk_<<")"<<std::endl;
     worker_=std::thread([this,zip=zip_,disk=disk_,copy=copy_raw_]{
         try{

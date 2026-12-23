@@ -544,7 +544,7 @@ void companion_panel(ImDrawList* list,ImVec2 a,ImVec2 b,float u) {
 }
 void companion_art(ImDrawList* list,ImVec2 a,ImVec2 b,bool book) {
     static EmblemTexture icon,chapel;
-    auto* tex=book?menu_texture(icon,gdl_companion_book,gdl_companion_book_size,96,96):
+    auto* tex=book?menu_texture(icon,gdl_companion_book,gdl_companion_book_size,256,256):
                    menu_texture(chapel,gdl_companion_chapel,gdl_companion_chapel_size,1280,720);
     if(!tex || b.x<=a.x || b.y<=a.y)return;
     const float aspect=book?1.f:16.f/9.f;

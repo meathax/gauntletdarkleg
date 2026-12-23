@@ -434,6 +434,7 @@ void PresenterStage::set_config(const StageConfig& config) {
 }
 StageConfig PresenterStage::config() const { std::lock_guard lock(impl_->mutex); return impl_->pending; }
 StageStatus PresenterStage::status() const { std::lock_guard lock(impl_->mutex); return impl_->st; }
+void PresenterStage::wait_gpu_idle() { impl_->waitIdle(); }
 
 RenderRequest PresenterStage::render_request(uint32_t regionW, uint32_t regionH) {
     Impl& m = *impl_;
@@ -742,6 +743,8 @@ struct PresenterDeviceProvider::Impl {
     streamline::FrameGenerationParams dlssgParams;
     uint32_t frameIndex = 0;
     uint32_t width = 0, height = 0;
+    ID3D12Device* device = nullptr;                    // of the current swap chain
+    uint32_t fsrMaxW = 0, fsrMaxH = 0;                 // largest render size the FSR frame generation context takes
     DXGI_FORMAT format = DXGI_FORMAT_R8G8B8A8_UNORM;
     uint32_t picX = 0, picY = 0, picW = 0, picH = 0;   // this frame's picture rectangle in the back buffer
 
@@ -751,6 +754,17 @@ struct PresenterDeviceProvider::Impl {
             StageStatus st = s->status();
             if (st.renderW && st.renderH) { rw = st.renderW; rh = st.renderH; }
         }
+    }
+    // FSR keeps the motion and depth of a frame in textures of maxRenderSize: the part of a larger render that does not
+    // fit is dropped without an error, and generated frames ghost everywhere outside that corner. So the context always
+    // takes a render as large as the output (the last frame's size is not the next one's: the window grew, or a higher
+    // quality mode was picked), and before_execute makes a larger one for a supersampled render.
+    void makeFsrContext(uint32_t renderW, uint32_t renderH) {
+        fsrMaxW = std::max(width, renderW); fsrMaxH = std::max(height, renderH);
+        std::string error;
+        fsrContextAttempted = true;
+        fsrContext = fsrfg::createContext(device, width, height, fsrMaxW, fsrMaxH, format, &error);
+        if (!fsrContext) detail::logMsg(2, "FSR frame generation context: %s", error.c_str());
     }
 };
 
@@ -848,14 +862,11 @@ HRESULT PresenterDeviceProvider::create_swap_chain(IDXGIFactory2* factory, ID3D1
 
 void PresenterDeviceProvider::swap_chain_created(ID3D12Device* device, uint32_t width, uint32_t height, DXGI_FORMAT format) {
     Impl& m = *impl_;
-    m.width = width; m.height = height; m.format = format;
+    m.width = width; m.height = height; m.format = format; m.device = device;
     uint32_t rw, rh;
     m.renderSize(rw, rh);
     if (m.kind == gdl::gpu::SwapChainKind::fsr_frame_generation) {
-        std::string error;
-        m.fsrContextAttempted = true;
-        m.fsrContext = fsrfg::createContext(device, width, height, rw, rh, format, &error);
-        if (!m.fsrContext) detail::logMsg(2, "FSR frame generation context: %s", error.c_str());
+        m.makeFsrContext(rw, rh);
     } else {
         // DLSS-G is switched on with the first frame that has temporal inputs (before_execute).
         m.dlssgWanted = frame_generation() == FrameGeneration::Dlss && m.slActive;
@@ -941,6 +952,10 @@ void PresenterDeviceProvider::before_execute(ID3D12GraphicsCommandList* cmd) {
         // FSR frame generation reads depth and motion in a shader-resource state (ffx-api has no depth
         // state): only frames whose source hands them over that way are generated from.
         const bool readable = (in.depth_state & ~kRead) == 0 && (in.motion_state & ~kRead) == 0;
+        if (enabled && readable && (in.width > m.fsrMaxW || in.height > m.fsrMaxH)) {
+            s->wait_gpu_idle();             // frames in flight still use the old context
+            m.makeFsrContext(in.width, in.height);
+        }
         fsrfg::Inputs t;
         t.depth = in.depth; t.motion = in.motion; t.state = kRead;
         t.hudless = haveHud ? hud.hudless : nullptr;      // the back buffer contains the 2D layer; FSR finds it by difference

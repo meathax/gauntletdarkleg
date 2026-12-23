@@ -332,6 +332,9 @@ void GoreTracker::add_limb_bleed(std::span<const LimbBleed> bleed, GoreState& ou
         } else if (!dry && (b.element == 1 || b.element == 2)) {
             p.material = GoreMaterial::kCharred;   // scorched: its own blood, cooked dark
             for (int k = 0; k < 3; ++k) p.fluid[k] = base.fluid[k] * (b.element == 1 ? 0.45f : 0.40f);
+        } else if (!dry && b.element == 4) {
+            p.material = GoreMaterial::kAcid;      // dissolving: the same acid as the burst (observe), no second colour
+            p.fluid = {0.23f, 0.48f, 0.025f};
         }
         const bool cauterised = p.material == GoreMaterial::kCharred;
         uint32_t random = b.seed ? b.seed : 1u;
@@ -960,12 +963,16 @@ void GoreTracker::observe(const GuestRam& ram, const FrameState& frame, GoreStat
                      fragments_before = state_.fragments.size(), drops_before = state_.drops.size();
         const bool began_death = current && previous.state != 10 && state == 10 &&
                                  previous.node == node && previous.kind == kind;
-        const bool vanished_in_death = !current && previous.state != 0 && previous.state != 10;
+        // A slot that empties without a kill is not a death: the arcade recycles the farthest living enemy for a new one
+        // (EnemySlotFind) and clears them all while the boss camera holds (EnemyThinkStep). Only a creature that was dead
+        // already, or that took a blow just before, died between two captures.
+        const bool vanished_in_death = !current && previous.state != 0 && previous.state != 10 &&
+                                       (previous.health <= 0.0f || frame.game_time - previous.blow_time < 0.50f);
         const float health = ram.f32(cr + 0x1E4u);
         const bool same = previous.seen && current && node != 0 && previous.node == node && previous.kind == kind &&
                           !(previous.state == 10 && state != 10);
         const bool damaged = same && previous.state != 10 && std::isfinite(health) && health < previous.health;
-        if (!same) { previous.hit = {}; previous.blow = {}; previous.blow_time = -1.0e9f; previous.dismembered = false; }
+        if (!same && !vanished_in_death) { previous.hit = {}; previous.blow = {}; previous.blow_time = -1.0e9f; previous.dismembered = false; }
         if (current && !same) ++life_[i];   // a new creature in this slot: a new death identity
         if (damaged || began_death) {
             // Where the blow came from, once per hit; a death detected on a later frame reuses the lethal blow.
@@ -1125,10 +1132,8 @@ void GoreTracker::observe(const GuestRam& ram, const FrameState& frame, GoreStat
             next_ctx = c;
             have_ctx = true;
         }
-        const bool dismember_vanished = vanished_in_death &&
-            (previous.health <= 0.0f || frame.game_time - previous.blow_time < 0.50f);
         const bool want_dismember = dismembers() && !previous.dismembered &&
-            ((previous.seen && !previous.death_seen && (killed || dismember_vanished)) ||
+            ((previous.seen && !previous.death_seen && (killed || vanished_in_death)) ||
              newly_dying_unseen || late_dismember);
         if ((trigger_death || want_dismember) && dismembers()) {
             for (unsigned j = 0; j < previous.pose.count; ++j)
@@ -1378,6 +1383,9 @@ void GoreTracker::observe(const GuestRam& ram, const FrameState& frame, GoreStat
     }
     observe_bosses(ram, frame, objects);
     ground_new(ram, pools_start, marks_start, fragments_start, drops_start);
+    for (GoreFragment& f : state_.fragments)   // a little ahead of the clock: no picture is newer than its capture
+        if (f.bowel && !f.bowel->solver.settled)
+            advance_bowel(*f.bowel, f, ground_, 6u + static_cast<unsigned>(std::max(0.0f, frame.game_time - f.born) * BowelTrack::hz));
     if (level_ != GoreLevel::kOff) {
         if (level_ >= GoreLevel::kHigh) observe_footprints(ram, frame);
         sequencer_.advance(frame.game_time,
@@ -2069,6 +2077,10 @@ void GoreTracker::spawn_impact(const GuestRam& ram, const FrameState& frame, uns
         hit.node = ram.u32(cr + 4u);
         hit.born = frame.game_time;
         std::copy_n(impact.colour, 3, hit.colour);
+        hit.element = static_cast<uint8_t>(element);
+        hit.material = profile.material;
+        hit.source = blow.source;
+        hit.kind = static_cast<uint8_t>(std::min<uint32_t>(ram.u32(cr), 255u));
         hit.dir[0] = dir[0]; hit.dir[1] = dir[1];
         hit.pivot[0] = impact.origin[0]; hit.pivot[1] = floor_y; hit.pivot[2] = impact.origin[2];
         hit.height = height;
@@ -2402,6 +2414,10 @@ void GoreTracker::spawn_death(const GuestRam& ram, const FrameState& frame, unsi
         pool.radius_x *= 1.5f; pool.radius_z *= 1.5f;
         pool.alpha = 0.86f; pool.grow = 2.6f;
     }
+    if (liquid) {
+        pool.spray = std::clamp(scale * (overkill ? 5.0f : 4.0f), 2.8f, boss_kill ? 11.0f : 7.0f) * (element == 4 || element == 1 || element == 2 ? 0.70f : 1.0f);      // (what melts or burns throws less)
+        pool.fan = kPi * (1.0f - 0.62f * conf);
+    }
     const unsigned pool_count = (next && !allow(GorePriority::kStains) ? 1u : bud.death_pools) +
                                 (boss_kill ? 3u : overkill ? 1u : 0u);
     const uint16_t merge_group = next ? sequence->ctx.pool_group : 0u;
@@ -2416,6 +2432,7 @@ void GoreTracker::spawn_death(const GuestRam& ram, const FrameState& frame, unsi
             extra.radius_z *= 0.35f + random_unit(random) * 0.25f;
             extra.born = pool.born + 0.15f + random_unit(random) * 0.45f;
             extra.grow = pool.grow * 0.55f;
+            extra.spray = 0.0f;
         }
         extra.seed += i;
         state_.pools.push_back(extra);
@@ -2750,7 +2767,7 @@ void GoreTracker::spawn_death(const GuestRam& ram, const FrameState& frame, unsi
             const float h = std::hypot(fragment.velocity[0], fragment.velocity[2]);
             if (h > 1e-3f) { puff.dir[0] = fragment.velocity[0] / h; puff.dir[2] = fragment.velocity[2] / h; }
             puff.radius = std::clamp(fragment.radius * 4.0f, 0.35f, 2.0f);
-            puff.born = now + path.contact;
+            puff.born = fragment.born + path.contact;
             puff.life = 0.50f;
             for (unsigned c = 0; c < 3; ++c)
                 puff.colour[c] = m == GoreMaterial::kIce ? 0.78f + 0.08f * c : p.debris[c] * 0.6f + 0.42f * 0.4f;
@@ -2808,7 +2825,7 @@ void GoreTracker::spawn_death(const GuestRam& ram, const FrameState& frame, unsi
             if (organ == Organ::Ribcage) for (float& v : g.velocity) v *= .72f;
             if (ground_) ground_fragment(*ground_, g);
             g.flight = gore_fragment_path(g).total;
-            if (organ == Organ::Bowel) g.bowel = solve_bowel(g, ground_);
+            if (organ == Organ::Bowel) g.bowel = launch_bowel(g);   // solved as time passes: advance_bowel
             // Keep shell and frozen shatter budgets intact.
             if (replace && index + 1 < count) state_.fragments[first_chunk + index + 1] = g;
             else state_.fragments.push_back(g);
@@ -3035,7 +3052,7 @@ void GoreTracker::spawn_hit_spray(const GuestRam& ram, const FrameState& frame, 
         }
         // Heavy non-lethal blows knock off small flesh/viscera bits and stain nearby heroes & walls!
         if (severity > 0.30f && level_ >= GoreLevel::kMedium) {
-            const unsigned bits = std::clamp(static_cast<unsigned>(1u + severity * 2.5f), 1u, level_ == GoreLevel::kExtreme ? 4u : 2u);
+            const unsigned bits = std::clamp(static_cast<unsigned>(1u + severity * 2.5f), 1u, level_ >= GoreLevel::kExtreme ? 4u : 2u);
             for (unsigned i = 0; i < bits; ++i) {
                 const float a = heading + (random_unit(random) - 0.5f) * 1.2f;
                 const float outward = (1.6f + random_unit(random) * 2.8f) * scale;
@@ -4033,7 +4050,7 @@ void GoreTracker::retire_fx(float now) {
     GoreFx& fx = state_.fx;
     if (fx.empty()) return;
     std::erase_if(fx.fractures, [&](const GoreFxFracture& r) { return now - r.born > r.life + 0.05f; });
-    std::erase_if(fx.sheets, [&](const GoreFxSheet& r) { return now - r.born > r.life + 0.05f; });
+    std::erase_if(fx.sheets, [&](const GoreFxSheet& r) { return now - r.born > std::max(r.life + 0.05f, 0.95f); });     // the longest splash plays that long
     std::erase_if(fx.droplets, [&](const GoreFxDroplet& r) { return now - r.born > r.flight + 0.6f; });
     std::erase_if(fx.mists, [&](const GoreFxMist& r) { return now - r.born > r.life + 0.05f; });
     std::erase_if(fx.pulses, [&](const GoreFxPulse& r) { return now - r.born > r.settle + r.period * r.pulses + 0.6f; });

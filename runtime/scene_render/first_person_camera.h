@@ -119,6 +119,11 @@ public:
         owner_=-1;
         look_.vx=look_.vy=run_=0;
     }
+    // The same player's eye is suddenly elsewhere (a transporter, a respawn).
+    bool jumped(const FirstPersonCamera& before,float distance) const {
+        return owner_>=0&&owner_==before.owner_&&
+            std::hypot(eye_[9]-before.eye_[9],eye_[10]-before.eye_[10],eye_[11]-before.eye_[11])>distance;
+    }
     static Matrix camera(float yaw,float pitch,float x,float y,float z){
         const float c=std::cos(yaw),s=std::sin(yaw),a=std::cos(pitch),b=std::sin(pitch);
         return {{-c,0,s, -s*b,a,-c*b, -s*a,-b,-c*a, x,y,z}};
@@ -195,29 +200,6 @@ public:
         rebuild_draw_order(f);
         arms(ram,f,slot,poses[profile_],std::min(width,682.6667f*zoom));
     }
-    // The guest aims along the horizontal plane. Project its direction
-    // through the actual lens, including the pane's zoom.
-    float aim_offset(const Frame& f) const {
-        return -std::tan(look_.pitch)*f.view.yscale/384.f;
-    }
-    void publish_aim(const Frame& f,float game_width) const {
-        auto& v=fp::views[owner_];
-        float dx=0,dy=aim_offset(f);
-        std::lock_guard guard(v.lock);
-        if(v.targeted && game_width>0){
-            const float x=v.point[0]-eye_[9],y=v.point[1]-eye_[10],z=v.point[2]-eye_[11];
-            const auto axis=[&](int i){return x*eye_[i]+y*eye_[i+1]+z*eye_[i+2];};
-            const float depth=axis(6);
-            // PlayerAimDir discards targets outside its 30 degree cone.
-            const float ahead=-x*std::sin(yaw())-z*std::cos(yaw());
-            if(depth>f.view.near_z && ahead>=.8660254f*std::hypot(x,z)){
-                dx=axis(0)*f.view.xscale/(depth*game_width);
-                dy=-axis(3)*f.view.yscale/(depth*384.f);
-            }
-        }
-        v.aim_x.store(dx);
-        v.aim_offset.store(dy);
-    }
     void project_pane(const gdl::scene::GuestRam& ram, Frame& f,const split::Pane& pane,
                       unsigned w,unsigned h,float game_width,bool previous) const {
         const float cx=(pane.x+.5f*pane.w)/w, cy=(pane.y+.5f*pane.h)/h;
@@ -227,7 +209,6 @@ public:
         }
         f.view.clip_xmin=0;f.view.clip_xmax=512;f.view.clip_ymax=384;
         project(ram,f,game_width*pane.w/w,pane.zoom,256.f+(cx-.5f)*game_width,384.f*(1.f-cy));
-        if(!previous)publish_aim(f,game_width);
     }
     bool apply(const gdl::scene::GuestRam& ram, Frame& f,int slot,double now,float x,float y,float width) {
         if(!update(f,slot,now,x,y,f.view.cam_matrix))return false;

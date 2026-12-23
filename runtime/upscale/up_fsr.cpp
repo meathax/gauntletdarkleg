@@ -185,7 +185,7 @@ bool createContext(ID3D12Device* device, uint32_t outW, uint32_t outH, uint32_t 
     ffxQueryGetProviderVersion pv{};
     pv.header.type = FFX_API_QUERY_DESC_TYPE_GET_PROVIDER_VERSION;
     g_ffx.Query(&g_fgCtx, &pv.header);
-    logMsg(0, "FSR frame generation context created: provider %s", pv.versionName ? pv.versionName : "?");
+    logMsg(0, "FSR frame generation context created: provider %s, output %ux%u, render up to %ux%u", pv.versionName ? pv.versionName : "?", outW, outH, renderW, renderH);
     g_fgFrame = 0;
     return true;
 }

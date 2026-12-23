@@ -116,6 +116,10 @@ struct GoreFragmentPose {
     float flatten = 0.0f;  // 0..1 vertical squash of the drawn chunk (wet splat on landing)
     float shrink = 0.0f;   // 0..1: ectoplasm dissolves once down (1 = gone)
     float rise = 0.0f;     // world units the dissolving chunk drifts up
+    // For modelled parts (scene_render/gore_gpu.inl), which roll onto one of their own faces instead of the pose above:
+    std::array<float, 3> tumble{};    // orientation from the spin alone
+    std::array<float, 3> settled{};   // ... at the end of all motion
+    float settle = 0.0f;              // 0 in flight .. 1 lying still
 };
 
 // Wet chunks flatten as they land (slime most, with a small wobble); ectoplasm dissolves upwards.
@@ -191,6 +195,7 @@ inline GoreFragmentPose gore_fragment_pose(const GoreFragment& f, const GoreFrag
     // Spin slows on each contact, then the shard rolls onto its flattest face.
     float free[3];
     for (unsigned a = 0; a < 3; ++a) free[a] = f.rotation[a] + f.spin[a] * spin_time;
+    out.tumble = {free[0], free[1], free[2]};
     if (t <= path.contact) {
         out.rotation = {free[0], free[1], free[2]};
         return out;
@@ -202,6 +207,8 @@ inline GoreFragmentPose gore_fragment_pose(const GoreFragment& f, const GoreFrag
     float settled[3];
     const float final_spin_time = gore_settled_spin_time(path);
     for (unsigned a = 0; a < 3; ++a) settled[a] = f.rotation[a] + f.spin[a] * final_spin_time;
+    out.settled = {settled[0], settled[1], settled[2]};
+    out.settle = s;
     const float tilt_x = (static_cast<float>(f.seed & 63u) / 63.0f - 0.5f) * 0.30f;
     const float tilt_z = (static_cast<float>((f.seed >> 6) & 63u) / 63.0f - 0.5f) * 0.30f;
     // Blender anatomy is authored upright. Roll the long axis onto the floor

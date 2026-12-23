@@ -13,10 +13,12 @@ class CompanionForms {
     std::future<Body> job_;
     int loading_=-1;
 public:
-    void refresh(const std::array<std::string,4>& slots,unsigned seats,const std::filesystem::path& path) {
+    // A dismissed companion takes a few seconds to fall. It keeps its form
+    // until the game retires the seat.
+    void refresh(const std::array<std::string,4>& slots,unsigned seats,const std::filesystem::path& path,unsigned leaving=0) {
         std::array<int,4> wanted{};
         for(unsigned i=0;i<4;++i) {
-            wanted[i]=(seats&(1u<<i))?lookup(slots[i]):-1;
+            wanted[i]=(leaving&(1u<<i))?prepared_[i]:(seats&(1u<<i))?lookup(slots[i]):-1;
             if(wanted[i]<0 && prepared_[i]>=0) {
                 party.prepare(i,{});
                 prepared_[i]=-1;

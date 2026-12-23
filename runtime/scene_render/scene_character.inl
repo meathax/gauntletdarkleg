@@ -38,16 +38,19 @@
     struct CharWear { float wet = 0.0f, blood = 0.0f, frost = 0.0f, ember = 0.0f; };
     std::unordered_map<uint32_t, CharWear> character_wear;            // root node -> dynamic wetness, combat blood, frost & ember wear
     float character_wear_time = -1.0f;
+    float character_wear_step = 0.0f;                                 // game time of the picture
     uint32_t character_wear_level = ~0u;
+    std::array<float, 25> character_hit_seen{};                       // per creature slot: birth time of the last hit applied
 
     void character_update_wear(const GuestRam& ram, const SceneFrame& f) {
         if (!character_level) return;
         const uint32_t cur_lvl = ram.ok(0x8021CBE8u) ? ram.u32(0x8021CBE8u) : 0u;
-        if (cur_lvl != character_wear_level) { character_wear.clear(); character_wear_level = cur_lvl; character_wear_time = -1.0f; }
+        if (cur_lvl != character_wear_level) { character_wear.clear(); character_hit_seen.fill(-1.0f); character_wear_level = cur_lvl; character_wear_time = -1.0f; }
         const float now = f.state.game_time;
         const bool first = character_wear_time < 0.0f || now < character_wear_time;
         const float dt = first ? 0.0f : std::clamp(now - character_wear_time, 0.0f, 0.25f);
         character_wear_time = now;
+        if (pane_slot <= 1) character_wear_step = dt;                 // split screen: no time passes between the panes of a picture
         const float rain_wet = std::clamp(cur_weather.rain_ripples * 0.85f + cur_weather.wetness_boost * 0.65f, 0.0f, 0.90f);
         const float snow_frost = cur_weather.kind == weather::Kind::kBlizzard ? std::clamp(cur_weather.snow_drift * 0.35f, 0.0f, 0.32f) : 0.0f;
         // Decay existing wear smoothly over time
@@ -59,29 +62,37 @@
                 w.ember = std::max(0.0f, w.ember - dt * 0.13f);
             }
         }
+        // A node the game freed may come back as another actor, which starts clean
+        std::erase_if(character_wear, [this](const auto& kv) {
+            const auto it = std::lower_bound(character_roots.begin(), character_roots.end(), std::make_pair(kv.first, 0u));
+            return it == character_roots.end() || it->first != kv.first;
+        });
         // Seed live roots with realm weather wetness / blizzard rime immediately (including frame-1 snapshots)
         for (const auto& [root, fl] : character_roots) {
             if (rain_wet == 0 && snow_frost == 0) break;
             const auto actor = std::find_if(f.objects.begin(), f.objects.end(),
                 [root](const SceneObject& o) { return o.node == root || o.parent == root; });
-            if (actor == f.objects.end() || !shelter.exposed(actor->world[9], actor->world[10]+0.6f, actor->world[11])) continue;
+            if (actor == f.objects.end() || !shelter_maps[pane_slot].map.exposed(actor->world[9], actor->world[10]+0.6f, actor->world[11])) continue;
             CharWear& w = character_wear[root];
-            if (rain_wet > w.wet) w.wet = first ? rain_wet : std::min(rain_wet, w.wet + dt * 0.45f);
-            if (snow_frost > w.frost) w.frost = first ? snow_frost : std::min(snow_frost, w.frost + dt * 0.30f);
+            if (rain_wet > w.wet) w.wet = first ? rain_wet : std::min(rain_wet, w.wet + character_wear_step * 0.45f);
+            if (snow_frost > w.frost) w.frost = first ? snow_frost : std::min(snow_frost, w.frost + character_wear_step * 0.30f);
         }
         // Combat hits & elemental impacts coat struck actors with restrained battle splatter, frost rime, or ember char
-        for (const SceneHit& hit : f.gore.hits) {
+        for (size_t slot = 0; slot < f.gore.hits.size(); ++slot) {
+            const SceneHit& hit = f.gore.hits[slot];
             const float age = now - hit.born;
-            if (age < 0.0f || age > 0.5f) continue;
+            if (!hit.node || age < 0.0f || age > 0.5f || character_hit_seen[slot] == hit.born) continue;
+            character_hit_seen[slot] = hit.born;                      // once per hit, not once per picture of its half second
+            const HitWear wear = hit_wear(hit, opt.gore_level != 0);
+            if (wear == HitWear::kNone) continue;
             uint32_t node = hit.node;
             for (unsigned depth = 0; node && depth < 12; ++depth) {
                 const auto it = std::lower_bound(character_roots.begin(), character_roots.end(), std::make_pair(node, 0u));
                 if (it != character_roots.end() && it->first == node) {
                     CharWear& w = character_wear[node];
-                    const float r = hit.colour[0], g = hit.colour[1], b = hit.colour[2];
-                    if (b > r * 1.25f && b > 0.45f) w.frost = std::min(1.0f, w.frost + 0.55f);
-                    else if (r > 0.65f && g > 0.25f && b < 0.30f) w.ember = std::min(1.0f, w.ember + 0.55f);
-                    else w.blood = std::min(1.0f, w.blood + 0.45f);
+                    if (wear == HitWear::kFrost) w.frost = std::min(1.0f, w.frost + 0.55f);
+                    else if (wear == HitWear::kEmber) w.ember = std::min(1.0f, w.ember + 0.55f);
+                    else if (!(gore_gpu_on && gore_gpu->has_wounds())) w.blood = std::min(1.0f, w.blood + 0.45f);      // else a real wound that bleeds (gore_wounds.inl)
                     break;
                 }
                 if (!ram.ok(node, 0x1Cu)) break;

@@ -324,11 +324,13 @@
                       const OutputTargets& out, const Tex& gore_tex) {
         constexpr float pi = 3.14159265358979323846f;
         const float now = f.state.game_time;
-        const float step = std::max(f.state.dt, 1.0f / 120.0f);
+        const float step = gore_step;
         const float near_z = f.view.near_z > 0.0f ? f.view.near_z : 1.0f;
         const unsigned level = opt.gore_level;
         const bool rich = level >= 3;
         gore_fx_stain_.clear(); gore_fx_air_.clear(); gore_fx_add_.clear();
+        static const GoreFx nothing;
+        const GoreFx& liquid = gore_gpu_on ? nothing : fx;      // stains and flying liquid: gore_gpu.inl has drawn them
         const float ambient = gore_fx_ambient(f);
         static constexpr float key_light[3] = {0.3328f, 0.8875f, 0.3189f};
         const float cam[3] = {v.cam_matrix[9], v.cam_matrix[10], v.cam_matrix[11]};
@@ -484,8 +486,9 @@
         };
 
         // ================= environmental blood (stain list) =================
-        // pool merging: pools of one merge group whose rims touch are bridged into one stain
-        {
+        // pool merging: pools of one merge group whose rims touch are bridged into one stain (the liquid of gore_gpu.inl runs
+        // together by itself)
+        if (!gore_gpu_on) {
             struct Member { uint16_t group; uint32_t idx; };
             Member members[256]; unsigned nm = 0;
             const auto& pools = gore_fx_demo_pools_.empty() ? f.gore.pools : gore_fx_demo_pools_;
@@ -523,7 +526,7 @@
         // wall / vertical-surface decals and directional floor splatter
         unsigned resolves = 0;
         gore_fx_run_drips_.clear();
-        for (const GoreFxDecal& d : fx.decals) {
+        for (const GoreFxDecal& d : liquid.decals) {
             const float age = now - d.born;
             if (age < 0.0f || age > kGoreFxStainLife + kGoreFxStainFade || !d.id) continue;
             GoreFxHit hit;
@@ -640,7 +643,7 @@
             stain_accents(d.fluid, c, r, dry, d.seed);
         }
         // sliding / impact smears
-        for (const GoreFxSmear& sm : fx.smears) {
+        for (const GoreFxSmear& sm : liquid.smears) {
             const float age = now - sm.born;
             if (age < 0.0f || age > kGoreFxStainLife + kGoreFxStainFade) continue;
             const float pg = sm.grow > 0.0f ? std::clamp(age / sm.grow, 0.0f, 1.0f) : 1.0f;
@@ -673,7 +676,7 @@
             glint(mid, up, t3, len * 0.5f, fluid_gloss(sm.fluid, dry), rgb, fade);
         }
         // footprints
-        for (const GoreFxFootprint& fp : fx.footprints) {
+        for (const GoreFxFootprint& fp : liquid.footprints) {
             const float age = now - fp.born;
             if (age < 0.0f || age > fp.life) continue;
             if (screen_r(fp.position, fp.size) < 1.5f) continue;
@@ -697,7 +700,7 @@
             ellipse(-fp.size * 0.30f, fp.size * 0.15f, fp.size * 0.15f, alpha * fade * 0.85f);
         }
         // drips: a bead swelling at the anchor, drops falling, a puddle that grows under it
-        for (int drip_src = 0; drip_src < 2; ++drip_src)
+        for (int drip_src = 0; drip_src < (gore_gpu_on ? 0 : 2); ++drip_src)
         for (const GoreFxDrip& dp : drip_src ? std::span<const GoreFxDrip>(gore_fx_run_drips_) : std::span<const GoreFxDrip>(fx.drips)) {
             const float age = now - dp.born;
             if (age < 0.0f || age > dp.life + kGoreFxStainLife + kGoreFxStainFade || dp.period <= 0.0f) continue;
@@ -762,7 +765,7 @@
             ribbon(gore_fx_add_, points, points, widths, alpha, 4, rgb, rgb, kGlowTile);
         }
         // directional sheets: a fan of fluid opening along the blow, its front breaking into droplets
-        for (const GoreFxSheet& sh : fx.sheets) {
+        for (const GoreFxSheet& sh : liquid.sheets) {
             const float a = now - sh.born;
             if (a <= 0.0f || a >= sh.life) continue;
             const float speed = std::sqrt(sh.velocity[0] * sh.velocity[0] + sh.velocity[1] * sh.velocity[1] + sh.velocity[2] * sh.velocity[2]);
@@ -823,7 +826,7 @@
             }
         }
         // large ballistic droplets with a landing crown and a splat
-        for (const GoreFxDroplet& dr : fx.droplets) {
+        for (const GoreFxDroplet& dr : liquid.droplets) {
             const float a = now - dr.born;
             if (a < 0.0f) continue;
             auto at = [&](float t, float p[3]) {
@@ -878,7 +881,7 @@
             fan(list_for(dr.fluid, gore_fx_stain_), c, ring, 8, rgb, alpha * stain_fade(la), alpha * stain_fade(la) * 0.85f, kGoreLiquidTile);
         }
         // arterial pulses following the moving wound
-        for (const GoreFxPulse& pu : fx.pulses) {
+        for (const GoreFxPulse& pu : liquid.pulses) {
             const float age = now - pu.born;
             if (age < 0.0f || pu.period <= 0.0f || age > pu.period * pu.pulses + 0.8f) continue;
             auto wound_at = [&](float t, float p[3]) {
@@ -924,7 +927,7 @@
             }
         }
         // ribbons trailing moving fragments
-        for (const GoreFxTrail& tr : fx.trails) {
+        for (const GoreFxTrail& tr : liquid.trails) {
             const float age = now - tr.born;
             if (age <= 0.0f || age > tr.flight + tr.length) continue;
             auto at = [&](float t, float p[3]) {
@@ -950,7 +953,7 @@
             ribbon(list_for(tr.fluid, gore_fx_air_), pts, prv, wid, al, N, rgb, body, kGlowTile);
         }
         // impact-generated secondary splashes: crown of droplets + an expanding wet ring that stays as a splat
-        for (const GoreFxSplash& sp : fx.splashes) {
+        for (const GoreFxSplash& sp : liquid.splashes) {
             const float a = now - sp.born;
             if (a < 0.0f || a > kGoreFxStainLife + kGoreFxStainFade) continue;
             if (screen_r(sp.position, sp.radius * 3.0f) < 1.0f) continue;
@@ -1008,8 +1011,8 @@
         {
             unsigned drawn = 0;
             const unsigned max_mist = rich ? 24u : 10u;
-            for (size_t m = fx.mists.size(); m-- > 0 && drawn < max_mist;) {
-                const GoreFxMist& mi = fx.mists[m];
+            for (size_t m = liquid.mists.size(); m-- > 0 && drawn < max_mist;) {
+                const GoreFxMist& mi = liquid.mists[m];
                 const float a = now - mi.born;
                 if (a < 0.0f || a >= mi.life) continue;
                 const float t = a / mi.life, ease = 1.0f - (1.0f - t) * (1.0f - t);
@@ -1067,7 +1070,8 @@
             for (size_t bi = f.gore.bursts.size(); bi-- > 0 && drawn < (rich ? 16u : 8u);) {
                 const GoreBurst& b = f.gore.bursts[bi];
                 const bool ring = b.kind == 0, mist = b.kind == kGoreMistBurst && b.life > 0.0f, puff = b.kind == kGoreHitPuff && b.life >= 0.5f;
-                if (!ring && !mist && !puff) continue;
+                if ((!ring && !mist && !puff) || (gore_gpu_on && gore_sprays(b))) continue;      // a real spray instead: gore_gpu.inl
+                if (ring && (gore_gpu_on || blast_covers(b.origin))) continue;      // a flat coloured disc: the filmed explosions and the real sprays do not need it
                 const float life = ring ? 0.5f : b.life;
                 const float a = now - b.born;
                 if (a < 0.0f || a >= life) continue;

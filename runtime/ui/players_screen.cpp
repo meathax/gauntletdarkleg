@@ -88,7 +88,9 @@ void PlayersScreen::draw(float ui_scale){
     const float card_w=std::floor((body.GetWidth()-gap*float(cols-1))/float(cols));
     const float card_h=std::min(std::round(200*s),std::floor((body.GetHeight()-std::round(24*s)-gap*float(rows_n-1))/float(rows_n)));
     const float top=body.Min.y+std::round(16*s);
-    static const ImU32 colours[4]={IM_COL32(200,60,50,255),IM_COL32(70,110,210,255),IM_COL32(220,190,60,255),IM_COL32(70,170,90,255)};
+    // The cabinet's player colours, in seat order: yellow, blue, red, green (hero_roster::player_colour). Red and yellow
+    // were the wrong way round here, so player 1 joined on a red card and played in yellow.
+    static const ImU32 colours[4]={IM_COL32(220,190,60,255),IM_COL32(70,110,210,255),IM_COL32(200,60,50,255),IM_COL32(70,170,90,255)};
     for(int p=0;p<4;++p){
         const int col=p%cols,row=p/cols;
         const ImVec2 a(std::round(body.Min.x+col*(card_w+gap)),std::round(top+row*(card_h+gap))),b(a.x+card_w,a.y+card_h);

@@ -781,9 +781,10 @@ private:
                 std::fseek(f, 0, SEEK_END);
                 const long n = std::ftell(f);
                 std::fseek(f, 0, SEEK_SET);
-                ID3DBlob* blob = nullptr;
+                ID3DBlob* blob = nullptr;      // a damaged file (power loss, full disk) is compiled again and replaced: it used to switch the sky off at every start
                 if (n > 0 && SUCCEEDED(D3DCreateBlob(static_cast<SIZE_T>(n), &blob)) &&
-                    std::fread(blob->GetBufferPointer(), 1, static_cast<size_t>(n), f) == static_cast<size_t>(n)) {
+                    std::fread(blob->GetBufferPointer(), 1, static_cast<size_t>(n), f) == static_cast<size_t>(n) &&
+                    gdl::shader_cache_valid_dxbc(blob->GetBufferPointer(), static_cast<size_t>(n))) {
                     std::fclose(f);
                     return blob;
                 }

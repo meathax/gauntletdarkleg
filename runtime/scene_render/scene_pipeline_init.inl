@@ -91,6 +91,7 @@
             binding.device->AddRef(); *device.put() = binding.device;
             binding.queue->AddRef(); *queue.put() = binding.queue;
         } else {
+            gdl::gpu::d3d_debug::enable();
             Com<IDXGIFactory6> factory;
             check(CreateDXGIFactory2(0, __uuidof(IDXGIFactory6), reinterpret_cast<void**>(factory.put())), "CreateDXGIFactory2");
             Com<IDXGIAdapter1> adapter;
@@ -99,6 +100,7 @@
             check(D3D12CreateDevice(adapter.get(), D3D_FEATURE_LEVEL_11_0, __uuidof(ID3D12Device), reinterpret_cast<void**>(device.put())), "D3D12CreateDevice");
             D3D12_COMMAND_QUEUE_DESC qd{};
             check(device->CreateCommandQueue(&qd, __uuidof(ID3D12CommandQueue), reinterpret_cast<void**>(queue.put())), "CreateCommandQueue");
+            gdl::gpu::d3d_debug::watch(device.get());
         }
         if (rt_requested > 0 || rt_gi_requested > 0 || rt_pt_requested > 0) {
             // the lighting needs single-sample targets: anti-aliasing comes from DLAA / DLSS / FSR / XeSS with it on
@@ -447,7 +449,7 @@
                     }
                     break;
                 case 2: fx_init(); break;
-                case 3: pfx_init(); hero_light_init(); hero_carry_init(); break;
+                case 3: pfx_init(); hero_light_init(); hero_carry_init(); gore_gpu_start(); break;
                 case 4: sky_init(); break;
                 default: exposure_init(); break;
             }

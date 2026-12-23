@@ -148,21 +148,24 @@
         }
         return false;
     }
-    // Wind exposure: near-horizontal floor round the heroes (this frame's drawn world, 2-unit cells over 48 x 48 units); the
-    // nearest open edge in 16 directions out to 14 units becomes a dynamic windedge source, speed = exposure 0..1.
-    bool ws_wind_edge(const GuestRam& ram, const SceneFrame& f, gdl::world_sound::Source& out) {
-        float c[3] = {}; int n = 0;
-        if (!f.heroes_valid) return false;
-        for (int p = 0; p < 4; ++p) if (f.heroes[p].present && std::isfinite(f.heroes[p].feet[0] + f.heroes[p].feet[1] + f.heroes[p].feet[2])) { for (int k = 0; k < 3; ++k) c[k] += f.heroes[p].feet[k]; ++n; }
-        if (!n) return false;
-        for (float& v : c) v /= float(n);
+    // Wind exposure: near-horizontal floor round each group of heroes (this frame's drawn world, 2-unit cells over 48 x 48
+    // units); the nearest open edge in 16 directions out to 14 units becomes a dynamic windedge source, speed = exposure
+    // 0..1. Returns the number of sources (the sound engine plays the one nearest to each player who listens).
+    unsigned ws_wind_edges(const GuestRam& ram, const SceneFrame& f, gdl::world_sound::Source (&out)[4]) {
+        float at[4][3], place[4][3]; unsigned n = 0;
+        if (!f.heroes_valid) return 0;
+        for (int p = 0; p < 4; ++p) if (f.heroes[p].present && std::isfinite(f.heroes[p].feet[0] + f.heroes[p].feet[1] + f.heroes[p].feet[2])) { for (int k = 0; k < 3; ++k) at[n][k] = f.heroes[p].feet[k]; ++n; }
+        const unsigned places = gdl::world_sound::group_places(at, n, 8.0f, place);
+        if (!places) return 0;
         constexpr int G = 24; constexpr float S = 2.0f;
-        std::array<uint8_t, G * G> grid{};
-        const float x0 = c[0] - G * S * 0.5f, z0 = c[2] - G * S * 0.5f;
+        std::array<std::array<uint8_t, G * G>, 4> grids{};
         for (auto index : f.draw_order) {
             const SceneObject& o = f.objects[index];
             if (o.in_alpha_subtree || o.mesh_type == 9) continue;
-            if (std::fabs(o.world[9] - c[0]) > o.radius + 30.0f || std::fabs(o.world[11] - c[2]) > o.radius + 30.0f) continue;
+            unsigned near_places = 0;
+            for (unsigned g = 0; g < places; ++g)
+                if (!(std::fabs(o.world[9] - place[g][0]) > o.radius + 30.0f || std::fabs(o.world[11] - place[g][2]) > o.radius + 30.0f)) near_places |= 1u << g;
+            if (!near_places) continue;
             const Mesh* mesh = geo.get(ram, o);
             if (!mesh) continue;
             const WsMesh& wm = ws_mesh_of(ram, *mesh, o.mesh_type);
@@ -170,21 +173,35 @@
                 float q[3][3];
                 for (int v = 0; v < 3; ++v) mat_xform(o.world, &tr[size_t(v) * 3], q[v]);
                 const float ty = (q[0][1] + q[1][1] + q[2][1]) / 3;
-                if (ty < c[1] - 6.0f || ty > c[1] + 2.5f) continue;
-                const float mnx = std::min({q[0][0], q[1][0], q[2][0]}), mxx = std::max({q[0][0], q[1][0], q[2][0]});
-                const float mnz = std::min({q[0][2], q[1][2], q[2][2]}), mxz = std::max({q[0][2], q[1][2], q[2][2]});
-                const int i0 = std::max(0, int(std::floor((mnx - x0) / S))), i1 = std::min(G - 1, int(std::floor((mxx - x0) / S)));
-                const int j0 = std::max(0, int(std::floor((mnz - z0) / S))), j1 = std::min(G - 1, int(std::floor((mxz - z0) / S)));
-                for (int j = j0; j <= j1; ++j)
-                    for (int i = i0; i <= i1; ++i) {
-                        const float px = x0 + (float(i) + 0.5f) * S, pz = z0 + (float(j) + 0.5f) * S;
-                        const float d0 = (q[1][0] - q[0][0]) * (pz - q[0][2]) - (q[1][2] - q[0][2]) * (px - q[0][0]);
-                        const float d1 = (q[2][0] - q[1][0]) * (pz - q[1][2]) - (q[2][2] - q[1][2]) * (px - q[1][0]);
-                        const float d2 = (q[0][0] - q[2][0]) * (pz - q[2][2]) - (q[0][2] - q[2][2]) * (px - q[2][0]);
-                        if ((d0 >= 0 && d1 >= 0 && d2 >= 0) || (d0 <= 0 && d1 <= 0 && d2 <= 0)) grid[size_t(j * G + i)] = 1;
-                    }
+                for (unsigned g = 0; g < places; ++g) {
+                    if (!(near_places >> g & 1u)) continue;
+                    const float* c = place[g];
+                    if (ty < c[1] - 6.0f || ty > c[1] + 2.5f) continue;
+                    auto& grid = grids[g];
+                    const float x0 = c[0] - G * S * 0.5f, z0 = c[2] - G * S * 0.5f;
+                    const float mnx = std::min({q[0][0], q[1][0], q[2][0]}), mxx = std::max({q[0][0], q[1][0], q[2][0]});
+                    const float mnz = std::min({q[0][2], q[1][2], q[2][2]}), mxz = std::max({q[0][2], q[1][2], q[2][2]});
+                    const int i0 = std::max(0, int(std::floor((mnx - x0) / S))), i1 = std::min(G - 1, int(std::floor((mxx - x0) / S)));
+                    const int j0 = std::max(0, int(std::floor((mnz - z0) / S))), j1 = std::min(G - 1, int(std::floor((mxz - z0) / S)));
+                    for (int j = j0; j <= j1; ++j)
+                        for (int i = i0; i <= i1; ++i) {
+                            const float px = x0 + (float(i) + 0.5f) * S, pz = z0 + (float(j) + 0.5f) * S;
+                            const float d0 = (q[1][0] - q[0][0]) * (pz - q[0][2]) - (q[1][2] - q[0][2]) * (px - q[0][0]);
+                            const float d1 = (q[2][0] - q[1][0]) * (pz - q[1][2]) - (q[2][2] - q[1][2]) * (px - q[1][0]);
+                            const float d2 = (q[0][0] - q[2][0]) * (pz - q[2][2]) - (q[0][2] - q[2][2]) * (px - q[2][0]);
+                            if ((d0 >= 0 && d1 >= 0 && d2 >= 0) || (d0 <= 0 && d1 <= 0 && d2 <= 0)) grid[size_t(j * G + i)] = 1;
+                        }
+                }
             }
         }
+        unsigned found = 0;
+        for (unsigned g = 0; g < places; ++g) if (ws_open_edge(grids[g], place[g], uint16_t(0xFFFFu - g), out[found])) ++found;
+        return found;
+    }
+    // The nearest cell without floor round c in a 24 x 24 grid of 2-unit cells centred on c.
+    static bool ws_open_edge(const std::array<uint8_t, 24 * 24>& grid, const float c[3], uint16_t id, gdl::world_sound::Source& out) {
+        constexpr int G = 24; constexpr float S = 2.0f;
+        const float x0 = c[0] - G * S * 0.5f, z0 = c[2] - G * S * 0.5f;
         float best = 1e9f, bx = 0, bz = 0;
         for (int d = 0; d < 16; ++d) {
             const float a = float(d) * 0.3926991f, dx = std::cos(a), dz = std::sin(a);
@@ -198,7 +215,7 @@
         out = {};
         out.kind = gdl::world_sound::kWindEdge;
         out.flags = gdl::world_sound::kDynamic;
-        out.id = 0xFFFF;
+        out.id = id;
         const float p[3] = {c[0] + bx * best, c[1], c[2] + bz * best};
         for (int k = 0; k < 3; ++k) { out.lo[k] = p[k]; out.hi[k] = p[k]; }
         out.lo[1] = c[1] - 8.0f;                                       // the drop below the edge
@@ -283,8 +300,8 @@
         }
         for (auto& s : ws_reg)                                           // a pool wider than 60 units is open water
             if (s.kind == kPool && (s.hi[0] - s.lo[0] > 60.0f || s.hi[2] - s.lo[2] > 60.0f)) { s.kind = kSea; ws_dirty = true; }
-        Source edge;
-        if (ws_wind_edge(ram, f, edge)) dyn.push_back(edge);
+        Source edges[4];
+        dyn.insert(dyn.end(), edges, edges + ws_wind_edges(ram, f, edges));
         for (auto it = ws_tracks.begin(); it != ws_tracks.end();)           // forget objects not seen for 10 s
             it = now - it->second.t > 10.0 || now < it->second.t - 1.0 ? ws_tracks.erase(it) : std::next(it);
         if (!ws_dirty && dyn.empty() && ws_dyn.empty()) return;

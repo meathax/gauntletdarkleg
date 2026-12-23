@@ -473,6 +473,7 @@ struct FogParams {
     float flash_rgb[4] = {1.0f, 1.0f, 1.0f, 0.0f};
     ID3D12Resource* colour = nullptr;   // the lit picture so far (render-target state, DXGI_FORMAT_R8G8B8A8_UNORM)
     uint32_t samples = 1;               // its sample count, which is the depth buffer's too
+    uint32_t srv_spilt = 0;             // material picture when liquid lies about (gore_gpu.inl): the ground mist thins over it; 0 = none
     float water_box[8][4] = {};         // lo.x, lo.z, hi.x, hi.z (world) of level water surfaces (for ground-mist continuity)
     float water_top[2][4] = {};         // water surface world y, four per row
     uint32_t water_count = 0;
@@ -480,7 +481,7 @@ struct FogParams {
 
 class RtVolume {
 public:
-    static constexpr uint32_t kSlots = 32;                  // descriptors used in the renderer's heap (0..6 volume/contact UAVs, 8..23 living fog, 24..30 volume/contact SRVs, 31 fog bright SRV)
+    static constexpr uint32_t kSlots = 34;                  // descriptors used in the renderer's heap (0..6 volume/contact UAVs, 7..23 living fog, 24..30 volume/contact SRVs, 31..33 living fog)
     static constexpr uint32_t kMaxGridX = 200, kMaxGridY = 120, kMaxSlices = 64;
     static constexpr uint32_t kVolSrvOff = 24;              // SRV slot = UAV slot + kVolSrvOff for vol_[0..2], coldepth_, contact_[0..2]
 
@@ -730,7 +731,7 @@ public:
         c.cap[2] = fp.level >= 2 ? 4.0f : 3.0f; c.cap[3] = fp.level >= 2 ? 3.0f : 2.0f;
         c.noise[2] = look.glow_air; c.noise[3] = look.glow_ground;
         if (!scene) { c.noise[2] *= look.glow_nort; c.noise[3] *= look.glow_nort; }   // art pass 3: without ray tracing the world does not show the lights the fog glows with
-        const double s_air = 1.0 / 64.0, s_top = 1.0 / 44.0, s_wisp = 1.0 / 18.0;
+        const double s_air = 1.0 / 64.0, s_top = 1.0 / 84.0, s_wisp = 1.0 / 23.0;       // (tiles per unit; the mist's tile is four of its cells wide)
         c.scale[0] = static_cast<float>(s_air); c.scale[1] = static_cast<float>(s_top); c.scale[2] = static_cast<float>(s_wisp);
         c.scale[3] = std::clamp(look.graze, 0.0f, 1.0f);
         // Only wrap after every octave has travelled a whole number of tiles. Fractional
@@ -740,8 +741,9 @@ public:
         const double gnd_scale = 0.14 / std::max(1.0, static_cast<double>(look.wind_speed) * 0.55);
         const double tr = fp.wind_travel * gnd_scale, tr_air = fp.wind_travel * 0.18;
         c.off_air[0] = wrap(wx * tr_air * 1.3 * s_air); c.off_air[1] = 0.0f; c.off_air[2] = wrap(wz * tr_air * 1.3 * s_air);  // slow upper-air drift
-        c.off_gnd[0] = wrap(wx * tr * s_top, 20); c.off_gnd[1] = wrap(wz * tr * s_top, 20); // rotated banks and 0.6x hue drift
-        c.off_gnd[2] = wrap(tr * 1.15 * 0.62 * s_wisp); c.off_gnd[3] = wrap(tr * 0.08 * s_wisp);          // slow, tranquil mist cloud drift
+        // the mist's frame lies along the wind; its finer octaves use whole-number matrices, so one tile of drift is a whole turn for all
+        c.off_gnd[0] = wrap(tr * 0.55 * s_top); c.off_gnd[1] = wrap(tr * 0.10 * s_top);
+        c.off_gnd[2] = wrap(tr * 1.9 * 0.40 * s_wisp); c.off_gnd[3] = wrap(tr * 0.15 * s_wisp);          // wisps slide over their banks
         c.noise[0] = 0.55f - 0.24f * std::clamp(look.cover, 0.0f, 1.0f); c.noise[1] = 0.18f;
         c.wind[0] = fp.wind[0]; c.wind[1] = fp.wind[1];
         c.off_ev[0] = wrap(fp.time * 0.0045); c.off_ev[1] = wrap(fp.time * 0.0035); c.off_ev[2] = wrap(fp.time * 0.0060, 50); // 1.94x wisps
@@ -867,6 +869,8 @@ public:
         }
         const uint32_t nw = std::min<uint32_t>(fp.water_count, 8u);
         c.water_n[0] = static_cast<float>(nw);
+        c.water_n[1] = static_cast<float>(fp.srv_spilt);
+        c.water_n[2] = static_cast<float>(first_ + kFogMistSrv); c.water_n[3] = static_cast<float>(first_ + kFogWispSrv);
         for (uint32_t i = 0; i < nw; ++i) std::memcpy(c.water_box[i], fp.water_box[i], 16);
         std::memcpy(c.water_top, fp.water_top, sizeof c.water_top);
         std::memcpy(cbf1_p_[ring], &c, sizeof c);
@@ -909,7 +913,7 @@ public:
             } else if (op == 1) {
                 ID3D12Resource* rs[3] = {fog_scratch_[0].get(), fog_scratch_[1].get(), fog_cand_.get()};
                 uav_barriers(list, rs, 3);
-            } else if (op <= 5) {
+            } else if (op != 6) {
                 ID3D12Resource* rs[2] = {fog_scratch_[0].get(), fog_scratch_[1].get()};
                 uav_barriers(list, rs, 2);
             }
@@ -919,7 +923,11 @@ public:
         if (!fog_noise_ready_) {
             list->SetPipelineState(fog_noise_init_.get());
             list->Dispatch(16, 16, 16);
+            pc[0] = 1; pc[3] = first_ + kFogWispUav;
+            list->SetComputeRoot32BitConstants(2, 4, pc, 0);
+            list->Dispatch(32, 8, 32);
             transition(list, fog_noise_.get(), kUav, kSr);
+            transition(list, fog_wisp_.get(), kUav, kSr);
             fog_noise_ready_ = true;
         }
         // the lit picture, averaged: the ambient light of the fog (overlapped with CSFogSplat when history is valid)
@@ -971,6 +979,10 @@ public:
             b[1].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV; b[1].UAV.pResource = fog_scratch_[1].get();
             list->ResourceBarrier(2, b);
         }
+        // the floor the ground mist lies on: the lowest ground within two cells, then the share of the mist it holds
+        map_pass(7, 2, kFogScratchA, kFogScratchA); map_pass(8, 2, kFogScratchA, kFogScratchB);
+        map_pass(9, 5, kFogScratchB, kFogScratchA);
+        transition(list, fog_scratch_[0].get(), kUav, kSr);
         bb.move(vol_[vprv].get(), vol_st_[vprv], kSr);
         bb.move(vol_[vcur].get(), vol_st_[vcur], kUav);
         bb.flush(list);
@@ -1022,12 +1034,13 @@ public:
         fog_recorded_[ring] = true;
         // back to the states the next frame starts from; the flow textures change roles
         {
-            D3D12_RESOURCE_BARRIER b[4]{};
+            D3D12_RESOURCE_BARRIER b[5]{};
             b[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION; b[0].Transition = {fog_level_.get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, kSr, kUav};
             b[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION; b[1].Transition = {fog_scene_.get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, kSr, kUav};
             b[2].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION; b[2].Transition = {fog_bright_.get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, kSr, kUav};
             b[3].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION; b[3].Transition = {fog_flow_[fprev].get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, kSr, kUav};
-            list->ResourceBarrier(4, b);
+            b[4].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION; b[4].Transition = {fog_scratch_[0].get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, kSr, kUav};
+            list->ResourceBarrier(5, b);
         }
         fog_flow_cur_ = fprev;
         fog_org_[0] = org[0]; fog_org_[1] = org[1];
@@ -1329,7 +1342,8 @@ private:
     // ---------------------------------------------------------------- living fog (execute_fog)
     // descriptor slots after first_ (UAV / SRV pairs where a pass samples the texture)
     enum : uint32_t { kFogAcc = 8, kFogCand, kFogScratchA, kFogScratchB, kFogLevelUav, kFogLevelSrv, kFogFlowUav, kFogFlowSrv, kFogFlow1Uav, kFogFlow1Srv,
-                      kFogNoiseUav, kFogNoiseSrv, kFogSceneUav, kFogSceneSrv, kFogColourSrv, kFogBrightUav, kFogBrightSrv = 31 };   // 8..23, 31 (24..30: vol/contact SRVs)
+                      kFogNoiseUav, kFogNoiseSrv, kFogSceneUav, kFogSceneSrv, kFogColourSrv, kFogBrightUav, kFogBrightSrv = 31,      // 8..23, 31 (24..30: vol/contact SRVs)
+                      kFogMistSrv = 7, kFogWispUav = 32, kFogWispSrv = 33 };   // the floor the ground mist lies on (scratch A once the maps are done), the mist's wisps
     static constexpr uint32_t kFogQueries = 8;       // start, end of the compute passes, end of the apply pass; GDL_SCENE_FOG_TIMING: picture grids, maps and flow, inject
     struct CbFog {                  // FogFrame of rt_fog.hlsl
         float lf[4], map[4], org[4], floor[4], ground[4], air[4], amb[4], tint[4], cap[4], scale[4], off_air[4], off_gnd[4], off_ev[4], noise[4], mist[4], wind[4], dbg[4], counts[4], scene[4], art[4], mist2[4], glow[4];
@@ -1392,6 +1406,7 @@ private:
             fog_scratch_[1] = fog_tex2d(fog_n_, fog_n_, DXGI_FORMAT_R32G32B32A32_FLOAT, kFogScratchB);
             fog_level_ = fog_tex2d(fog_n_, fog_n_, DXGI_FORMAT_R32G32B32A32_FLOAT, kFogLevelUav);
             dev_->CreateShaderResourceView(fog_level_.get(), nullptr, cpu(first_ + kFogLevelSrv));
+            dev_->CreateShaderResourceView(fog_scratch_[0].get(), nullptr, cpu(first_ + kFogMistSrv));
             fog_flow_[0] = fog_tex2d(fog_n_, fog_n_, DXGI_FORMAT_R16G16B16A16_FLOAT, kFogFlowUav);
             fog_flow_[1] = fog_tex2d(fog_n_, fog_n_, DXGI_FORMAT_R16G16B16A16_FLOAT, kFogFlow1Uav, sr);       // "previous" of the first frame (not read: no history)
             dev_->CreateShaderResourceView(fog_flow_[0].get(), nullptr, cpu(first_ + kFogFlowSrv));
@@ -1409,6 +1424,12 @@ private:
                 u.Format = d.Format; u.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE3D; u.Texture3D.WSize = 64;
                 dev_->CreateUnorderedAccessView(fog_noise_.get(), nullptr, &u, cpu(first_ + kFogNoiseUav));
                 dev_->CreateShaderResourceView(fog_noise_.get(), nullptr, cpu(first_ + kFogNoiseSrv));
+                d = tex3d_desc(128, 32, 128);
+                d.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+                fog_wisp_ = committed(d, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "living fog wisps");
+                u.Texture3D.WSize = 128;
+                dev_->CreateUnorderedAccessView(fog_wisp_.get(), nullptr, &u, cpu(first_ + kFogWispUav));
+                dev_->CreateShaderResourceView(fog_wisp_.get(), nullptr, cpu(first_ + kFogWispSrv));
                 fog_noise_ready_ = false;
             }
             for (int i = 0; i < kRing; ++i) {
@@ -1479,7 +1500,7 @@ private:
     ID3D12Resource* fog_colour_ = nullptr;
     Ref<ID3D12RootSignature> rs_fog_, rs_fog_rt_;
     Ref<ID3D12PipelineState> fog_noise_init_, fog_map_, fog_flow_pso_, fog_inject_rt_, fog_scene_pso_[2], fog_bright_pso_[2], fog_splat_[2], fog_inject_ss_[2], fog_integrate_[2], fog_apply_[2];
-    Ref<ID3D12Resource> fog_acc_, fog_cand_, fog_scratch_[2], fog_level_, fog_flow_[2], fog_scene_, fog_noise_, fog_bright_;
+    Ref<ID3D12Resource> fog_acc_, fog_cand_, fog_scratch_[2], fog_level_, fog_flow_[2], fog_scene_, fog_noise_, fog_bright_, fog_wisp_;
     Ref<ID3D12Resource> cbf0_[kRing], cbf1_[kRing], fog_qbuf_[kRing];
     uint8_t* cbf0_p_[kRing] = {};
     uint8_t* cbf1_p_[kRing] = {};

@@ -2,7 +2,7 @@
 // The fitted hero packs of this process, read and baked once. A pack is 30 to 40 MB to read and check, so the renderers
 // share it: a renderer rebuilt for changed options, or a player who comes back, does not read it again. Everything here may
 // run on any thread; a finished pack never changes.
-#include "hero_carry.h"
+#include "hero_dress.h"
 
 #include <algorithm>
 #include <array>

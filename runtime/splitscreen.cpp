@@ -2,6 +2,7 @@
 // Split-screen co-op: one game camera per player. Design and limits: splitscreen.h.
 #include "splitscreen.h"
 #include "recomp.h"
+#include "first_person.h"
 #include "scene_render/split_signal.h"
 #include "scene_render/split_layout.h"
 
@@ -68,6 +69,8 @@ constexpr uint32_t kThingPos = 0x2Cu, kPlayerPos = 0x34u, kPlayerState = 0xC8u; 
 constexpr uint32_t kGeneratorClass = 3;
 constexpr float kCompanionReach = 16.f;    // units across the floor
 constexpr float kCompanionStorey = 4.f;    // units up or down: ramps and steps, not the next floor
+constexpr float kEyeReach = 28.f;          // units ahead of a first-person eye: what the overhead camera shows ahead of a hero
+constexpr float kEyeStorey = 8.f;          // units up or down from it
 constexpr uint32_t kRetWord = 0x03E00008u, kEntryWord = 0x27BDFFC0u, kActionWord = 0x27BDFE40u, kInitWord = 0x27BDFF50u;
 
 // Guest data (src/game/camera.h, game_main.h).
@@ -121,6 +124,8 @@ std::atomic<uint32_t> g_ai_players{0};     // AI team-mates (set_ai_players): no
 bool g_companion_only = false;            // the creature just tested is in view only through a companion
 bool g_sight_on = true;                   // GDL_COMPANION_OFFSCREEN=0: the cameras alone (A/B checks)
 uint64_t g_sight_tests = 0, g_sight_foes = 0, g_sight_gens = 0;
+unsigned g_eyes = 0;                      // first-person players and where they look, from the last input decode
+float g_eye_yaw[4] = {};
 std::atomic<bool> g_party{false};         // online party: deterministic (party_begin / party_load), see splitscreen.h
 
 inline uint32_t phys(uint32_t a) { return a & 0x1FFFFFFFu; }
@@ -471,21 +476,36 @@ void emitter_distance(const uint8_t* ram, recomp_context* ctx) {
 
 // Pan: when another player's camera target is nearer the sound than the drawn one's, pan it as that player's camera
 // sees it (lateral offset over depth, scaled by the view's horizontal half-tangent: the screen x AudioPan uses).
+// A first-person player hears it from their eye: the overhead camera can face the other way.
 void pan_result(const uint8_t* ram, recomp_context* ctx) {
     const uint32_t a = g_pan_pos;
     g_pan_pos = 0;
-    if (!live(ram) || g_looping || a < 0x80000000u || phys(a) + 12 > 0x800000u) return;
+    const bool split = live(ram);
+    if ((!split && !g_eyes) || g_looping || a < 0x80000000u || phys(a) + 12 > 0x800000u) return;
     const float px = rdf(ram, a), py = rdf(ram, a + 4), pz = rdf(ram, a + 8);
     if (!std::isfinite(px) || !std::isfinite(py) || !std::isfinite(pz)) return;
-    const float tx = rdf(ram, kCameras + 0xF8) - px, ty = rdf(ram, kCameras + 0xFC) - py, tz = rdf(ram, kCameras + 0x100) - pz;
-    float d = std::sqrt(tx * tx + ty * ty + tz * tz);
-    if (!std::isfinite(d)) d = 1e30f;
-    const int k = nearest_other(px, py, pz, d);
+    int k = -1;
+    if (split) {
+        const float tx = rdf(ram, kCameras + 0xF8) - px, ty = rdf(ram, kCameras + 0xFC) - py, tz = rdf(ram, kCameras + 0x100) - pz;
+        float d = std::sqrt(tx * tx + ty * ty + tz * tz);
+        if (!std::isfinite(d)) d = 1e30f;
+        k = nearest_other(px, py, pz, d);
+    }
+    const int listener = k >= 0 ? k : split ? g_owner : (g_eyes & (g_eyes - 1)) ? -1 : __builtin_ctz(g_eyes);
+    if (listener >= 0 && (g_eyes >> listener & 1u) && (rd(ram, kGameState) & 0xFFFFu) == 0x400Fu) {
+        const uint32_t p = kPlayers + uint32_t(listener) * kPlayerStride;
+        ctx->r2 = uint64_t(gdl::fp::pan(px - rdf(ram, p + kPlayerPos), pz - rdf(ram, p + kPlayerPos + 8), g_eye_yaw[listener]));
+        ++g_sound_moved;
+        return;
+    }
     if (k < 0) return;
     const uint8_t* rec = g_ctx[k].data.data();
     float c[3], yaw; std::memcpy(c, rec + 0x28, sizeof c); std::memcpy(&yaw, rec + 0x80, 4);
     const float dx = px - c[0], dz = pz - c[2];
-    const float right = dx * -std::cos(yaw) + dz * std::sin(yaw), front = dx * -std::sin(yaw) - dz * std::cos(yaw);
+    if (!std::isfinite(yaw)) return;
+    // The result is guest state on every PC of a party: no C library sine, which may round differently on another PC.
+    const auto [sine, cosine] = gdl::fp::heading_vector(std::remainder(yaw, 6.2831853f));
+    const float right = dz * sine - dx * cosine, front = -dx * sine - dz * cosine;
     float tan_h = 1.f;
     const uint32_t view = rd(ram, kCurView);
     if (view >= 0x80000000u && phys(view) + 0x28 <= 0x800000u) {
@@ -498,6 +518,23 @@ void pan_result(const uint8_t* ram, recomp_context* ctx) {
     if (!std::isfinite(s)) return;
     ctx->r2 = uint64_t(std::clamp(int(std::lround(127.5f * (1.f + s))), 0, 255));
     ++g_sound_moved;
+}
+
+// A first-person player in play can see this creature or item, or it stands close to them.
+bool eye_sees(const uint8_t* ram, uint32_t thing) {
+    if (!g_eyes || thing < 0x80000000u || phys(thing) + 0x100u > 0x800000u || (rd(ram, kGameState) & 0xFFFFu) != 0x400Fu) return false;
+    const uint32_t at = thing + kThingPos;
+    for (uint32_t k = 0; k < 4; ++k) {
+        const uint32_t p = kPlayers + k * kPlayerStride;
+        if (!(g_eyes >> k & 1u) || rd(ram, p + kPlayerState) != 1u) continue;
+        const float dx = rdf(ram, at) - rdf(ram, p + kPlayerPos), dz = rdf(ram, at + 8) - rdf(ram, p + kPlayerPos + 8);
+        if (!(std::fabs(rdf(ram, at + 4) - rdf(ram, p + kPlayerPos + 4)) <= kEyeStorey)) continue;
+        const float d = std::sqrt(dx * dx + dz * dz);
+        if (d <= kCompanionReach) return true;
+        const auto [s, c] = gdl::fp::heading_vector(g_eye_yaw[k]);
+        if (d <= kEyeReach && -dx * s - dz * c >= .5f * d) return true;   // 60 degrees to a side
+    }
+    return false;
 }
 
 // An AI hero in play stands close to this creature or item, on its floor.
@@ -514,12 +551,13 @@ bool companion_near(const uint8_t* ram, uint32_t thing) {
     }
     return false;
 }
+bool in_sight(const uint8_t* ram, uint32_t thing) { return companion_near(ram, thing) || eye_sees(ram, thing); }
 void companion_sight(const uint8_t* ram, recomp_context* ctx, uint32_t pc, uint32_t raw) {
     const bool seen = uint32_t(ctx->r2) != 0;
     switch (pc) {
     case kFoeNear:
         if (raw != kFoeNearWord) break;
-        g_companion_only = !seen && companion_near(ram, uint32_t(ctx->r18));
+        g_companion_only = !seen && in_sight(ram, uint32_t(ctx->r18));
         if (g_companion_only) { ctx->r2 = 1; ++g_sight_foes; }
         break;
     // The wider sphere contains the first one: only a creature no camera sees at all needs the companion's answer again.
@@ -530,10 +568,10 @@ void companion_sight(const uint8_t* ram, recomp_context* ctx, uint32_t pc, uint3
         if (raw != kItemFlagWord || seen || item < 0x80000000u || phys(item) + 0x100u > 0x800000u) break;
         const uint32_t def = rd(ram, item);
         if (def < 0x80000000u || phys(def) + 4u > 0x800000u || rd(ram, def) != kGeneratorClass) break;
-        if (companion_near(ram, item)) { ctx->r2 = 1; ++g_sight_gens; }
+        if (in_sight(ram, item)) { ctx->r2 = 1; ++g_sight_gens; }
         break;
     }
-    case kGenRun: if (raw == kGenRunWord && !seen && companion_near(ram, uint32_t(ctx->r20))) ctx->r2 = 1; break;
+    case kGenRun: if (raw == kGenRunWord && !seen && in_sight(ram, uint32_t(ctx->r20))) ctx->r2 = 1; break;
     default: break;
     }
 }
@@ -591,7 +629,7 @@ struct Init {
     }
     ~Init() {
         if (g_sight_tests)
-            std::fprintf(stderr, "COMPANION SIGHT: %llu tests, in view only near a companion: creatures %llu, generators %llu\n",
+            std::fprintf(stderr, "COMPANION SIGHT: %llu tests, in view only near a companion or to a first-person player: creatures %llu, generators %llu\n",
                          (unsigned long long)g_sight_tests, (unsigned long long)g_sight_foes, (unsigned long long)g_sight_gens);
         if (!g_frames) return;
         probe_write();
@@ -611,6 +649,11 @@ void latch_ai_players() {
     if (!g_nhid) gdl_companion_camera = g_party.load() ? 0 : uint8_t(g_ai_players.load(std::memory_order_relaxed));
     // Never in a party: whatever this PC's menus say, peers must run the same game.
     gdl_companion_sight = g_sight_on && !g_party.load() ? gdl_companion_camera : uint8_t(0);
+    // First person: this PC's displayed views, or in a party the headings that came with this tick's inputs.
+    const bool party = g_party.load();
+    g_eyes = (party ? gdl::fp::party_aim.mask : gdl::fp::active.load(std::memory_order_acquire) & gdl::fp::requested.load()) & 0xFu;
+    for (int k = 0; k < 4; ++k) if (g_eyes >> k & 1u) g_eye_yaw[k] = party ? gdl::fp::party_aim.yaw[k] : gdl::fp::views[k].yaw.load();
+    gdl_companion_sight |= uint8_t(g_eyes << 4);
 }
 void set_enabled(bool on) {
     if (g_party.load()) return;   // a party's hooks follow the party (party_begin / party_end), never a menu
@@ -626,7 +669,7 @@ void set_enabled(bool on) {
     std::fprintf(stderr, "SPLITSCREEN on (menu)\n");
 }
 void board_reset(uint8_t* ram, size_t size) {
-    gdl_companion_camera = 0; gdl_companion_sight = 0; g_companion_only = false;
+    gdl_companion_camera = 0; gdl_companion_sight = 0; g_companion_only = false; g_eyes = 0;
     g_yaw_over = false; g_nhid = 0; g_in_pass = false; g_looping = false; g_npass = 0; g_ipass = 0; g_split = false;
     for (Ctx& c : g_ctx) c.valid = false;
     g_owner = -1; g_reseed = true; g_frame_seen = 0; g_entry_ra = 0; g_panes = 0; g_play_mask = 0;
@@ -666,7 +709,7 @@ void reset_state() {
 void party_begin(uint8_t* ram) {
     if (gdl_companion_camera) unhide(ram);
     gdl_companion_camera = 0;
-    gdl_companion_sight = 0; g_companion_only = false;
+    gdl_companion_sight = 0; g_companion_only = false; g_eyes = 0;
     g_off_request.store(false); g_on_request.store(false);
     if (!g_party.exchange(true) && !__atomic_load_n(&gdl_splitscreen, __ATOMIC_SEQ_CST)) { g_restart.store(false); reset_state(); }
     else if (g_restart.exchange(false)) reset_state();   // a menu switch-on the game thread never applied
@@ -706,7 +749,7 @@ bool party_load(const uint8_t* data, size_t size) {
     for (int i = 0; sane && i < g_nhid; ++i)
         if (g_hid[i].slot < kTracked || g_hid[i].slot >= kTracked + kTrkMax * kTrkStride || (g_hid[i].slot - kTracked) % kTrkStride) sane = false;
     if (!sane) { reset_state(); return false; }
-    gdl_companion_camera = 0; gdl_companion_sight = 0; g_companion_only = false;
+    gdl_companion_camera = 0; gdl_companion_sight = 0; g_companion_only = false; g_eyes = 0;
     g_off_request.store(false); g_on_request.store(false); g_restart.store(false);
     g_party.store(true);
     gdl::scene_render::split::g_split_wanted.store(true);
@@ -720,6 +763,18 @@ void party_end() {
 bool party() { return g_party.load(); }
 
 bool enabled() { return __atomic_load_n(&gdl_splitscreen, __ATOMIC_ACQUIRE) != 0 && !g_off_request.load(); }
+
+void eye(uint8_t* ram, size_t size, recomp_context* ctx, uint32_t pc, uint32_t raw) {
+    if (size < 0x800000) return;
+    pc &= ~0x20000000u;
+    companion_sight(ram, ctx, pc, raw);
+    switch (pc) {
+    case kPanEntry: if (raw == kPanEntryWord) g_pan_pos = 0; break;
+    case kPanPos: if (raw == kPanPosWord) g_pan_pos = uint32_t(ctx->r7); break;
+    case kPanRet: if (raw == kRetWord) pan_result(ram, ctx); break;
+    default: break;
+    }
+}
 
 void pre(uint8_t* ram, size_t size, recomp_context* ctx, uint32_t pc, uint32_t raw) {
     if (size < 0x800000) return;

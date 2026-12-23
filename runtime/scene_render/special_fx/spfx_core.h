@@ -184,6 +184,7 @@ public:
         }
         last_time_ = view.game_time;
         f_.game_time = view.game_time; f_.dt = dt;
+        if (!view.later_pane) { f_.spawn_dt = dt; f_.picture = frame_no; }
         float height = 0.0f; int heights = 0;
         for (int p = 0; p < 4; ++p) {
             f_.heroes[p] = heroes[p];

@@ -56,10 +56,15 @@ inline constexpr uint8_t kLimbHalf = 0x20;
 inline constexpr uint8_t kLimbHalfB = 0x40;
 inline constexpr uint8_t kLimbNoBomb = 0x80;
 inline GoreMaterial limb_material(uint8_t limb_mat) { return static_cast<GoreMaterial>(limb_mat & 0x0Fu); }
-// The triangles of one piece (code from limb_piece_code), all vertices kept + per-loop material-specific wound caps
-// (flesh with a bone stub on limbs, insect shell lip around ichor, splintered wood, rough stone, ice facets, metal lip,
-// spectral bulge). With kLimbHalf: only that half of the piece (limb_anatomy.h LimbAnalysis::half), its new seam capped.
-std::unique_ptr<Mesh> limb_submesh(const Mesh& mesh, uint8_t code, uint8_t limb_mat = 0);
+// The triangles of one piece (code from limb_piece_code), all vertices kept, closed at every open end of its solid shells
+// (Mesh::cut_loops): per-loop material-specific wound caps (flesh with a bone stub on limbs, insect shell lip around ichor,
+// splintered wood, rough stone, ice facets, metal lip, spectral bulge), and holes that face nothing (a shoe sole, a sleeve)
+// with the piece's own texture. Thin plates, blades and cloth stay open.
+// With kLimbHalf: only that half of the piece (limb_anatomy.h LimbAnalysis::half), its new seam capped.
+// code 0: a part of an articulated rig that is thrown whole.
+// modelled: the renderer closes cut_loops with the modelled stumps (scene_render/gore_caps.h): the flat caps are only a
+// plain dish slightly behind them.
+std::unique_ptr<Mesh> limb_submesh(const Mesh& mesh, uint8_t code, uint8_t limb_mat = 0, bool modelled = false);
 // A bomber (creature AI 0x12) carries its bomb as one connected part of its single body mesh: a 12-sided drum, 24 wall
 // triangles of one texture and 4..12 cap triangles of a second one, neither texture used anywhere else in the mesh (the
 // red barrel of the grunt, skeleton, troll, lizard man; the kegs of the others). The bomb bursts when the bomber dies

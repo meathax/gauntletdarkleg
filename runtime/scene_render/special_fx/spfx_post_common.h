@@ -134,7 +134,8 @@ inline ID3DBlob* compile(const char* src, const char* tag, const char* entry, co
             const long n = std::ftell(f);
             std::fseek(f, 0, SEEK_SET);
             ID3DBlob* blob = nullptr;
-            if (n > 0 && SUCCEEDED(D3DCreateBlob(static_cast<SIZE_T>(n), &blob)) && std::fread(blob->GetBufferPointer(), 1, static_cast<size_t>(n), f) == static_cast<size_t>(n)) { std::fclose(f); return blob; }
+            if (n > 0 && SUCCEEDED(D3DCreateBlob(static_cast<SIZE_T>(n), &blob)) && std::fread(blob->GetBufferPointer(), 1, static_cast<size_t>(n), f) == static_cast<size_t>(n) &&
+                gdl::shader_cache_valid_dxbc(blob->GetBufferPointer(), static_cast<size_t>(n))) { std::fclose(f); return blob; }      // (a damaged file is compiled again)
             if (blob) blob->Release();
             std::fclose(f);
         }

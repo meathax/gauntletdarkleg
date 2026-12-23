@@ -3,6 +3,7 @@
 #include "move_file_retry.h"
 #include "hero_roster.h"
 #include "code_char_art.h"
+#include "bestiary/enemy_roster.h"
 #include "menu_theme.h"
 #include "pc_menu.h"
 #include "platform.h"
@@ -547,8 +548,11 @@ void draw_select(float ui_scale, bool side_bands, const std::array<int, 4> &slot
         const R::ClassInfo &info = R::class_info(pl.character);
         // a code character (runtime/code_char_art.h): its name, a line on its base class and its own select icon
         const code_char_art::Shown code = code_char_art::shown(p);
-        const std::string hero_name = (ai ? "AI  " : "") + (code.name.empty() ? std::string(info.name) : code.name);
-        const std::string hero_desc = code.name.empty() ? std::string(info.description)
+        // a companion in a Bestiary body: the name it will have in the level, and whose Turbo it brings
+        const bestiary::Form *form = ai ? bestiary::named_form(unsigned(p)) : nullptr;
+        const std::string hero_name = (ai ? "AI  " : "") + (form ? std::string(form->name) : code.name.empty() ? std::string(info.name) : code.name);
+        const std::string hero_desc = form ? "Bestiary form with the Turbo of the " + std::string(form->turbo_name()) + "."
+                                    : code.name.empty() ? std::string(info.description)
                                                         : "Secret code character. Fights as the " + std::string(info.name) + ".";
         const ImU32 accent = rgb(R::player_colour(p));
         const float fade = pl.chosen ? 0.72f : 1.0f;
@@ -560,7 +564,7 @@ void draw_select(float ui_scale, bool side_bands, const std::array<int, 4> &slot
         ImFont *tf = theme::title_font(), *rf = regular(), *sf = semibold();
         float name_px = std::round(std::min(10.5f * u, (w - 2 * pad) / 4.6f));
         const float small_px = std::max(7.0f, std::round(6.4f * u));
-        name_px = std::max(9.0f, std::floor(name_px * std::min(1.0f, (w - 2 * pad) / std::max(1.0f, measure(tf, name_px, hero_name).x))));
+        name_px = std::max(form ? 6.0f : 9.0f, std::floor(name_px * std::min(1.0f, (w - 2 * pad) / std::max(1.0f, measure(tf, name_px, hero_name).x))));   // form names run to 18 letters
         const auto desc = wrap(rf, small_px, hero_desc, w - 2 * pad, u < 0.8f ? 1 : 2);
         const float ready_h = (pl.chosen || ai) ? small_px * 1.3f : 0.0f;
         const float y0 = pic_y + 254 * u, y1 = std::round(y0 + pad * 2 + name_px * 1.05f + float(desc.size()) * small_px * 1.15f + ready_h);

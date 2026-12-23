@@ -427,6 +427,14 @@ public:
                     // Verify the snap succeeded (probe_players or a critter can cancel mv on the snap frame).
                     const float dx = self_pos[0] - d[0], dz = self_pos[2] - d[2], dy = std::fabs(self_pos[1] - d[1]);
                     const bool missed = !std::isfinite(dx + dz + dy) || dx * dx + dz * dz > 16.0f || dy > 4.5f;
+                    // This can run in the middle of the snap frame: the counter drops first, and the offset to the
+                    // landing is added to the position later in the same player update. Placing the hero in between
+                    // moves them twice, as far beyond the leader as they were behind. Judge it in a later frame.
+                    if (missed && !s.settling) { s.settling = true; s.settle_time = gt; }
+                    if (missed && gt == s.settle_time && cycle < s.stage_start_cycle + kPhaseTimeout) {
+                        need_help9_suppress = true;
+                        continue;
+                    }
                     if (missed) {
                         // Respect a player who stepped onto the landing during
                         // the snap. Never force the two bodies into each other.
@@ -508,6 +516,8 @@ private:
         int32_t last_fade = 0;
         bool pre_sound_sent = false;
         bool arrive_sound_sent = false;
+        bool settling = false;
+        float settle_time = 0.0f;
     };
 
     std::array<Slot, 4> slots_{};

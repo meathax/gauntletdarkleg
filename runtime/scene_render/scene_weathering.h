@@ -352,7 +352,10 @@ float3 weathering_apply(VsOut i, float3 c, float3 base, inout float3 nrm, inout 
     const float3 ng = g_rt_cache.ng;
     const float up = dot(world_y.xyz, ng);                      // 1 floor, 0 wall, -1 ceiling
     const float floor_k = smoothstep(0.78, 0.94, up);
-    const float flat_k = smoothstep(0.980, 0.996, up);          // level enough to hold water
+    // level enough to hold water, and not the back of something round (a log, a boulder: scene/mesh_round.h gives those normals)
+    float bend = 0.0;
+    [flatten] if (dot(i.nv.xyz, i.nv.xyz) > 0.01) { const float3 nb = normalize(i.nv.xyz); bend = max(length(ddx(nb)), length(ddy(nb))) / max(fw, 1e-5); }     // 1 / radius
+    const float flat_k = smoothstep(0.980, 0.996, up) * (1.0 - smoothstep(0.02, 0.09, bend));
     const float4 lv = wx_level_info(P);
 
     // ---- what the texture says: a crevice is a texel darker than its surroundings (the same band-pass the derived relief uses)

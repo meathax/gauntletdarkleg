@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <span>
@@ -81,16 +82,28 @@ struct GorePool {
     uint32_t seed = 0;
     GoreMaterial material = GoreMaterial::kFlesh;
     uint32_t carrier = 0;              // guest node the remains ride on (the creature's parent), 0 = static world
+    float spray = 0.0f;                // how far the killing blow threw blood over the floor (world units, 0 = none) ...
+    float fan = 3.1415927f;            // ... and the half angle round `angle` it went to
 };
 
 // Motion is closed form (see gore_motion.h): `flight` is the time until the chunk rests
 // (fragments) or first touches the floor (drops).
 // Order matches the Blender export in art_sources/viscera/sculpt.py.
 enum class Organ : uint8_t { None, Heart, Kidney, Liver, Brain, Eye, Lung, Stomach, Bladder, Ribcage, Marrow, Bowel };
+// The path of one intestine. The tracker solves it a few steps per capture as its time comes (viscera.h advance_bowel; all
+// 210 steps at the death took 1 to 3 ms per kill on the game thread, 60 ms for a room cleared at once). The renderer reads
+// the finished frames meanwhile, so `count` is raised only after a frame is written and frames never move.
 struct BowelTrack {
-    static constexpr unsigned nodes = 73, hz = 60;
+    static constexpr unsigned nodes = 73, hz = 60, capacity = 211;
     using Frame = std::array<std::array<float, 3>, nodes>;
-    std::vector<Frame> frames; // relative to launch, shared by interpolated scene copies
+    std::span<const Frame> frames() const { return {data.get(), count.load(std::memory_order_acquire)}; }   // relative to launch
+    std::unique_ptr<Frame[]> data{new Frame[capacity]};
+    std::atomic<unsigned> count{0};
+    struct Solver {   // capture thread only
+        Frame p, last;
+        std::array<float, nodes> length, floors, probe_x, probe_z;
+        bool settled = false;
+    } solver;
 };
 
 struct GoreFragment {
@@ -109,7 +122,7 @@ struct GoreFragment {
     bool fall = false;                 // no floor under its landing point (gore_ground.h): it drops out of the world
     Organ organ = Organ::None;
     float cm = 0;                      // signed for mirrored organs
-    std::shared_ptr<const BowelTrack> bowel;
+    std::shared_ptr<BowelTrack> bowel; // shared by the interpolated scene copies; only the tracker advances it
 };
 
 struct GoreDrop {
@@ -204,7 +217,21 @@ struct SceneHit {
     float pivot[3] = {};               // creature position on its floor (feet stay planted)
     float height = 2.0f;
     float strength = 0.0f;             // 0..1 share of health removed by the hit
+    uint8_t element = 0;               // 0 a plain blow, 1 fire, 2 lightning, 3 ice, 4 acid
+    GoreMaterial material = GoreMaterial::kFlesh;   // of the struck body
+    BlowSource source = BlowSource::kNone;
+    uint8_t kind = 0;                  // of the struck creature (gore_profile)
 };
+// What a hit leaves on the struck body for a while (character shading). Blood needs Blood & Guts and a body with red blood.
+enum class HitWear : uint8_t { kNone, kBlood, kFrost, kEmber };
+inline HitWear hit_wear(const SceneHit& hit, bool gore) {
+    switch (hit.element) {
+        case 0: return gore && hit.material == GoreMaterial::kFlesh ? HitWear::kBlood : HitWear::kNone;
+        case 1: return HitWear::kEmber;
+        case 3: return HitWear::kFrost;
+        default: return HitWear::kNone;
+    }
+}
 
 // ---- summoning (kSummoningEffects). Read from the class-3 generator items (Item.u at +C4) and the creature
 // table; the guest is never written, so spawn timing stays exactly the arcade's.

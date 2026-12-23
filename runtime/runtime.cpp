@@ -8,6 +8,7 @@
 #include "code_characters.h"
 #include "bestiary/enemy_forms.h"
 #include "bestiary/abilities.h"
+#include "bestiary/scripted_forms.h"
 #include "console_play.h"
 #include "profile_play.h"
 #include "host_fp_environment.h"
@@ -174,7 +175,27 @@ uint64_t fast_transfer_counts[2]={};   // taken, fell back to the throw
 uint64_t transfer_walk_counts[2]={};   // frame proofs answered from the per-address cache, done with the system unwinder
 const bool fast_transfer_enabled=[]{const char *v=std::getenv("GDL_FAST_TRANSFER");return !(v&&*v=='0');}();
 #endif
+// The game measures from the point where a move hit a creature (CreatureSegmentBlock, 0x80032004), but a creature that
+// already stands over the spot has no such point: it reads what older calls left on the stack. A hero who comes back
+// beside another hero passes such a buffer. As a rule those bits are a number and change nothing, since only "somebody
+// stands there" counts. When they are no number the FPU stops the game, and the watchdog restarts the board in the
+// middle of a level. Only then: take the spot itself as the point and measure again.
+__attribute__((noinline,cold)) bool measure_from_spot(recomp_context *ctx,uint32_t pc) {
+    constexpr uint32_t measure=0x8003217cu,end=0x800321a8u,returns=0x800321b0u; // ApproxLength2D is 0x800c7e90
+    auto &ram=machine(ctx).ram;
+    const uint32_t at=pc&~0x20000000u,caller=uint32_t(ctx->r31)&~0x20000000u;
+    const uint32_t point=uint32_t(ctx->r18)&0x1fffffffu,spot=uint32_t(ctx->r17)&0x1fffffffu;
+    if(!(ctx->fcr31&0x10000u)||ram.size()<0x800000u||point>ram.size()-12||spot>ram.size()-12)return false;
+    if(!(at>=measure&&at<end)&&!(at>=0x800c7e90u&&at<0x800c8044u&&caller==returns))return false;
+    if(read_ram_word<uint32_t>(ram.data()+(measure&0x7fffffu))!=0xc64c0000u)return false;
+    for(uint32_t i=0;i<12;i+=4) // a spot that is no number itself would fault again and again
+        if((read_ram_word<uint32_t>(ram.data()+spot+i)&0x7f800000u)==0x7f800000u)return false;
+    std::memmove(ram.data()+point,ram.data()+spot,12);
+    ctx->fcr31&=~(0x3fu<<12);gdl::host_fp::clear();
+    return true;
+}
 [[noreturn]] __attribute__((noinline)) void guest_exception(recomp_context *ctx,unsigned code,uint32_t pc,uint32_t address,bool refill=false) {
+    if(code==15&&measure_from_spot(ctx,pc))gdl_transfer(ctx,0x8003217cu+ctx->pc_bias);
     ++throw_counts[code&31];
     machine(ctx).materialize_cpu_clock();
     if(code&&machine(ctx).stop_on_guest_fault) {
@@ -2008,10 +2029,39 @@ static constexpr auto player_hook_sites=[] {
         0x8001E5D8u,0x800640F4u,0x80064194u,0x800642FCu,0x8006447Cu,0x800645C8u,0x800646C4u,
         0x800668C8u,0x8008C1A4u,0x8008D538u,0x80027220u,0x8008C2C0u,0x8008C738u,0x8008C754u,
         E::kCreatureRadiusMulPc,E::kCreatureInsideCmpPc,E::kCreatureStopBranchPc,
-        E::kCreatureAfterStopPc,E::kCritterStopZeroPc,E::kCritterAfterStopPc
+        E::kCreatureAfterStopPc,E::kCritterStopZeroPc,E::kCritterAfterStopPc,
+        0x800312F0u,0x800352E0u,0x800340D4u,0x800323CCu,0x800324C4u // gdl_step_predecoded's own (hook_restarts)
     })sites[player_hook_index(pc)]=true;
     return sites;
 }();
+// An interrupt taken at a hooked instruction restarts that instruction after the handler, and its hook with it: a
+// purchase would be paid twice, a scaled radius scaled twice. Retire the previous instruction here, as step_predecoded
+// is about to (same clocks, same device events), and leave the hooks to the restart when it will take an interrupt.
+static bool hook_restarts(gdl::Machine &m,recomp_context *ctx,uint32_t pc) {
+    if(m.quiet_hooks_armed&&ctx->pending_cycles-1<m.bus_quiet_cycles)return false; // proved: no interrupt here
+    m.quiet_hooks_armed=false;
+    finish_previous_instruction(ctx);
+    update_irqs(ctx);
+    return enabled_irq_pending(ctx)&&!(ctx->previous_was_branch&&pc==ctx->previous_pc+4);
+}
+// Tuning runs (runtime/bestiary/scripted_forms.h): put on the forms the script asked for.
+static void scripted_forms_poll(gdl::Machine &m) {
+    namespace B=gdl::bestiary;
+    static std::array<int,4> worn{{-1,-1,-1,-1}};
+    for(unsigned i=0;i<4;++i) {
+        const int id=B::scripted.want[i];
+        if(id==worn[i])continue;
+        worn[i]=id;
+        B::Body body;
+        if(id>=0) {
+            if(B::scripted.load)body=B::scripted.load(id);
+            else {auto plain=std::make_shared<B::Model>();plain->id=id;body=std::move(plain);}
+        }
+        B::party.prepare(i,std::move(body));
+    }
+    B::party.poll(gdl::scene::GuestRam(m.ram.data()),false,B::scripted.seats);
+    gdl_bestiary_active=B::party.any()||B::lab.on();
+}
 static void player_instruction_hooks(gdl::Machine &m,recomp_context *ctx,uint32_t pc,uint32_t raw) {
     if(__builtin_expect(gdl_bestiary_active!=0,0)) {
         namespace C=gdl::console;
@@ -2020,7 +2070,7 @@ static void player_instruction_hooks(gdl::Machine &m,recomp_context *ctx,uint32_
         const auto address=pc&~0x20000000u;
         if(address==C::kPlayerUpdate && raw==C::kPlayerUpdateFirst) {
             auto call=party.update(ram,ctx->r31);
-            static const bool trace=std::getenv("GDL_BESTIARY_TRACE")!=nullptr;
+            const bool trace=gdl::bestiary::trace();
             if(trace) {
                 static std::array<unsigned,4> previous{};
                 for(unsigned i=0;i<4;++i) {
@@ -2029,8 +2079,8 @@ static void player_instruction_hooks(gdl::Machine &m,recomp_context *ctx,uint32_
                     const unsigned action=ram.u32(p+0x228);
                     if(previous[i]==action && !call.target)continue;
                     previous[i]=action;
-                    std::fprintf(stderr,"Bestiary P%u call=%08x hero=%u kind=%u action=%02x rage=%.1f hp=%.1f xyz=%.1f,%.1f,%.1f\n",
-                        i+1,call.target,ram.u32(p+8),ram.u32(p+4),action,ram.f32(p+0x75c),
+                    std::fprintf(stderr,"Bestiary P%u call=%08x hero=%u kind=%u action=%02x t=%.3f rage=%.1f hp=%.1f xyz=%.1f,%.1f,%.1f\n",
+                        i+1,call.target,ram.u32(p+8),ram.u32(p+4),action,ram.f32(0x8021cf58),ram.f32(p+0x75c),
                         ram.f32(p+0x758),ram.f32(p+0x34),ram.f32(p+0x38),ram.f32(p+0x3c));
                 }
             }
@@ -2041,19 +2091,23 @@ static void player_instruction_hooks(gdl::Machine &m,recomp_context *ctx,uint32_
                 gdl_transfer(ctx,call.target);
             }
             gdl::bestiary::abilities.tick(ram);
+            gdl::bestiary::lab.clock(double(ctx->cycles)/250000000.);
+            gdl::bestiary::lab.frame(ram);
         } else if(address==0x8008C1A4u && raw==0x27BDFF08u) {
             gdl::bestiary::abilities.shot(ram,uint32_t(ctx->r4),uint32_t(ctx->r29));
             gdl::bestiary::weapons.projectile(ram,uint32_t(ctx->r4),uint32_t(ctx->r29),ctx->r7);
+            gdl::bestiary::lab.shot(ram,uint32_t(ctx->r4),uint32_t(ctx->r29));
         } else if((address==0x8008C2C0u && raw==0x8ec200fcu) ||
                   (address==0x8008C738u && raw==0xafbe0014u)) {
             gdl::bestiary::weapons.missile(ram,uint32_t(ctx->r22),uint32_t(ctx->r29),
-                ctx->r30,ctx->r21,address==0x8008C738u);
+                ctx->r30,address==0x8008C738u);
         } else if(address==0x8008C754u && raw==0x8FAB00A4u) {
             gdl::bestiary::weapons.launched(ram,uint32_t(ctx->r2));
         } else if(address==0x8008D538u && raw==0x27BDFFD8u && (ctx->r6==1 || ctx->r6==8)) {
             gdl::bestiary::abilities.hit(ram,uint32_t(ctx->r4),uint32_t(ctx->r5));
         } else if(address==0x80027220u && raw==0x27BDFF88u) {
             gdl::bestiary::abilities.damage(ram,uint32_t(ctx->r4),uint32_t(ctx->r6),ctx->r5);
+            gdl::bestiary::lab.damage(ram,uint32_t(ctx->r4),uint32_t(ctx->r6),uint32_t(ctx->r5),uint32_t(ctx->r31));
         } else if(address==0x8001E5D8u && raw==0x27BDFFE0u) {
             party.unload(unsigned(ctx->r4),ram);
         } else if(raw==0x00021880u) {
@@ -2116,8 +2170,10 @@ void gdl_step_predecoded(recomp_context *ctx,uint32_t pc,uint32_t raw,uint32_t m
             (status&0x18u)?5u:(!ctx->pending_cycles&&(status&7u)==1u&&(uint32_t(ctx->cp0[13])&status&0xff00u))?6u:1u;
         ++m.refusal_reasons[reason];
     }
-    if(__builtin_expect(player_hook_sites[player_hook_index(pc)],0))
+    if(__builtin_expect(player_hook_sites[player_hook_index(pc)],0)) {
+        if(hook_restarts(m,ctx,pc)) {step_predecoded<false>(ctx,pc,raw,metadata);return;} // takes the interrupt
         player_instruction_hooks(m,ctx,pc,raw);
+    }
     // PlayerSegmentBlock saves its caller at sp+0x84. Only shrink the combined
     // radius for PlayerAction's push and block probes, never the effect probe.
     // Apply the same distance to the segment test and the push-out calculation.
@@ -2135,7 +2191,7 @@ void gdl_step_predecoded(recomp_context *ctx,uint32_t pc,uint32_t raw,uint32_t m
            m.ram.size()>=0x22c358&&read_ram_word<uint32_t>(m.ram.data()+0x21cc00)==0x400fu&&
            read_ram_word<uint32_t>(m.ram.data()+0x21cf04)==0&&read_ram_word<uint32_t>(m.ram.data()+0x22c34c)==3&&
            read_ram_word<uint32_t>(m.ram.data()+0x21ce70)!=2&&
-           !(read_ram_word<uint16_t>(m.ram.data()+0x21e3f0+0x964*p+0x8fe)&0x730u)) {
+           !(read_ram_word<uint16_t>(m.ram.data()+0x21e3f0+0x964*p+0x8fe)&gdl::fp::held_flags)) {
             const auto action=read_ram_word<uint32_t>(m.ram.data()+0x21e3f0+0x964*p+0x228);
             const bool steerable=action!=0x70 && action!=0x76; // preserve throws and carries
             if(aim_result){
@@ -2147,20 +2203,12 @@ void gdl_step_predecoded(recomp_context *ctx,uint32_t pc,uint32_t raw,uint32_t m
                     const bool assisted=read_ram_word<int32_t>(frame+0x128)>=0||
                         read_ram_word<uint32_t>(frame+0x12c)||read_ram_word<int32_t>(m.ram.data()+0x21d16c)>=0;
                     if(!assisted){
-                        gdl::fp::views[p].target(nullptr);
                         // The empty cone falls back to last tick's body yaw.
                         // Use this tick's forward vector, retaining the slope.
                         std::memcpy(frame+0x80,frame+0x70,4);
                         std::memcpy(frame+0x88,frame+0x78,4);
-                    } else {
-                        std::array<float,3> from,dir;
-                        std::memcpy(from.data(),frame+0x50,12);
-                        std::memcpy(dir.data(),frame+0x80,12);
-                        const float distance=GDL_FPR_S(ctx,0);
-                        for(int i=0;i<3;++i)from[i]+=distance*dir[i];
-                        gdl::fp::views[p].target(distance>0?&from:nullptr);
                     }
-                } else gdl::fp::views[p].target(nullptr);
+                }
             } else if(steerable && turbo_angle){
                 // Replace only the relative angle in f1 after sub.s. The
                 // guest still chooses the move, including its rage variant.
@@ -2186,7 +2234,7 @@ void gdl_step_predecoded(recomp_context *ctx,uint32_t pc,uint32_t raw,uint32_t m
                     }
                 }
             }
-        } else if(p>=0 && aim_result)gdl::fp::views[p].target(nullptr);
+        }
     }
     if((contact_pc==0x800323CCu&&raw==0x27A70030u)||(contact_pc==0x800324C4u&&raw==0x46000841u)) {
         const uint32_t saved_ra=(uint32_t(ctx->r29)+0x84u)&0x7FFFFFu;
@@ -2198,6 +2246,7 @@ void gdl_step_predecoded(recomp_context *ctx,uint32_t pc,uint32_t raw,uint32_t m
     }
     // Shared companion play uses camera hooks without enabling split presentation.
     if(__builtin_expect((gdl_splitscreen|gdl_companion_camera)!=0,0))gdl::splitscreen::pre(m.ram.data(),m.ram.size(),ctx,pc,raw);
+    else if(__builtin_expect(gdl_companion_sight!=0,0))gdl::splitscreen::eye(m.ram.data(),m.ram.size(),ctx,pc,raw);
     if(!try_quiet_instruction_hook(m,ctx,pc,raw,metadata))
         step_predecoded<false>(ctx,pc,raw,metadata);
     if(__builtin_expect(gdl_splitscreen!=0,0))gdl::splitscreen::post(m.ram.data(),m.ram.size(),ctx,pc,raw);
@@ -2206,6 +2255,7 @@ void gdl_step_predecoded(recomp_context *ctx,uint32_t pc,uint32_t raw,uint32_t m
     if(pc==0x80019a74u && raw==0x8fbf0030u) {
         gdl::splitscreen::latch_ai_players();
         gdl::apply_analog_movement(m.ram.data(),m.ram.size());
+        if(__builtin_expect(gdl::bestiary::scripted.on.load(std::memory_order_relaxed),0))scripted_forms_poll(m);
         if(gdl_bestiary_active)gdl::bestiary::party.pace({m.ram.data(),m.ram.size()});
     }
     // PlayerActionAnimate entry: pace walk/run cycles to stick deflection.

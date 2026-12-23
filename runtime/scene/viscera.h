@@ -93,9 +93,9 @@ struct VisceraPose {
     }
 };
 
-// Fixed-step position-based dynamics, solved once per death so rewind and interpolation
+// Fixed-step position-based dynamics. Every step is solved once, so rewind and interpolation
 // sample the same contacts. Individual links keep their own floor, friction and inertia.
-inline std::shared_ptr<BowelTrack> solve_bowel(const GoreFragment &f, const GroundProbe *ground) {
+inline std::shared_ptr<BowelTrack> launch_bowel(const GoreFragment &f) {
     auto track = std::make_shared<BowelTrack>();
     constexpr int n = BowelTrack::nodes;
     constexpr float dt = 1.f / BowelTrack::hz;
@@ -104,10 +104,9 @@ inline std::shared_ptr<BowelTrack> solve_bowel(const GoreFragment &f, const Grou
 #include "bowel_rest.inl"
     };
     static_assert(std::size(rest) == n);
-    float length[n]{};
+    auto &[p, last, length, floors, probe_x, probe_z, settled] = track->solver;
+    length[0] = 0;
     const float sn = std::sin(f.rotation[1]), cs = std::cos(f.rotation[1]);
-    BowelTrack::Frame p{}, last{};
-    float floors[n], probe_x[n], probe_z[n];
     for (int i = 0; i < n; ++i) {
         float x = rest[i][0] * .01f * cm, y = rest[i][2] * .01f * cm, z = rest[i][1] * .01f * cm;
         if (f.rotation[0] > 1) {
@@ -125,9 +124,20 @@ inline std::shared_ptr<BowelTrack> solve_bowel(const GoreFragment &f, const Grou
         floors[i] = f.floor_y - f.origin[1] + radius;
         probe_x[i] = probe_z[i] = 1e8f;
     }
-    track->frames.reserve(91);
-    track->frames.push_back(p);
-    for (int step = 0; step < 210; ++step) {
+    track->data[0] = p;
+    track->count.store(1, std::memory_order_release);
+    return track;
+}
+
+// Solves until `wanted` frames exist or the line has come to rest. `f` is the fragment as it is now: on a moving
+// platform its origin has moved with the floor the links are tested against.
+inline void advance_bowel(BowelTrack &track, const GoreFragment &f, const GroundProbe *ground, unsigned wanted) {
+    constexpr int n = BowelTrack::nodes;
+    constexpr float dt = 1.f / BowelTrack::hz;
+    const float cm = std::abs(f.cm), radius = 1.55f * cm;
+    auto &[p, last, length, floors, probe_x, probe_z, settled] = track.solver;
+    wanted = std::min(wanted, BowelTrack::capacity);
+    for (unsigned done = track.count.load(std::memory_order_relaxed); done < wanted && !settled; ++done) {
         for (int i = 0; i < n; ++i) {
             auto old = p[i];
             bool contact = old[1] <= floors[i] + .0001f;
@@ -181,10 +191,9 @@ inline std::shared_ptr<BowelTrack> solve_bowel(const GoreFragment &f, const Grou
         for (int i = 0; i < n; ++i)
             for (int k = 0; k < 3; ++k)
                 motion = std::max(motion, std::abs(p[i][k] - last[i][k]));
-        track->frames.push_back(p);
-        if (motion < .025f * cm)
-            break;
+        track.data[done] = p;
+        track.count.store(done + 1, std::memory_order_release);
+        settled = motion < .025f * cm || done + 1 == BowelTrack::capacity;
     }
-    return track;
 }
 } // namespace gdl::scene

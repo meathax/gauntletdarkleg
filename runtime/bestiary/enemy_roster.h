@@ -1,6 +1,7 @@
 #pragma once
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <string_view>
 #include "../character_choices.h"
@@ -26,7 +27,7 @@ inline constexpr Species species[] = {
     {"tro","Trolls","Earthshaker","Stagger nearby foes in a wide ring.",0xa7bf5a,1.15f},
     {"ske","Skeletons","Bone Storm","Stagger close foes and deal extra damage.",0xe3dec1,1.02f},
     {"kni","Knights","Shield Charge","Drive through a line of attackers.",0xa7b5d1,1.10f},
-    {"zom","Zombies","Feeding Frenzy","Recover health from a close strike.",0x8cb4a8,1.00f},
+    {"zom","Zombies","Feeding Frenzy","Each bite gives health back for a while.",0x8cb4a8,1.00f},
     {"mum","Mummies","Binding Curse","Bind nearby foes in place.",0xdab37c,1.06f},
     {"sor","Sorcerers","Arcane Barrage","Unleash a fan of arcane bolts.",0xb789ef,1.03f},
     {"liz","Lizardmen","Pouncing Strike","Close the distance with a sudden thrust.",0x86c55f,1.00f},
@@ -47,7 +48,10 @@ struct Form {
     // Keep the native attack selector in charge of tier and partner priority.
     constexpr int turbo_hero() const { return int(shot); }
     const char* turbo_name() const { return character_choices[turbo_hero()].name; }
-    bool specialist() const { return key[3]=='A' || key[3]=='B'; }
+    constexpr bool specialist() const { return key[3]=='A' || key[3]=='B'; }
+    // In the levels the top rank of these two throws fire at whoever stands
+    // out of its reach (AI words 0x1C to 0x1E, EnemyAttackResolve).
+    constexpr bool casts() const { return key[3]=='3' && (family==Sorcerer || family==Plague); }
     const char* effect() const {
         return specialist() ? (shot==Arrow?"Loose five arrows in a fan.":"Throw three bombs in a fan.") : type().effect;
     }
@@ -112,8 +116,8 @@ inline constexpr Form roster[] = {
     {"PLA3","Plague Guard",Plague,Wand,Heavy},
     {"PLAA","Plague Marksman",Plague,Arrow,Ranged},
     {"PLAB","Plague Bomber",Plague,Bomb,Ranged},
-    {"IMP1","Imp",Imp,Bomb,Ranged},
-    {"IMP2","Fire Imp",Imp,Bomb,Ranged},
+    {"IMP1","Imp",Imp,Bomb,Melee},
+    {"IMP2","Fire Imp",Imp,Bomb,Melee},
     {"IMP3","Hell Imp",Imp,Bomb,Magic},
     {"IMPA","Imp Archer",Imp,Arrow,Ranged},
     {"IMPB","Imp Bomber",Imp,Bomb,Ranged},
@@ -125,6 +129,19 @@ inline constexpr const Form* form(int i) { return unsigned(i)<std::size(roster) 
 inline std::array<std::atomic<unsigned>,4> active_forms{};
 inline const Form* active_form(unsigned seat) {
     return seat<4 ? form(int(active_forms[seat].load(std::memory_order_relaxed))-1) : nullptr;
+}
+// The form a companion wears, or will put on as the level starts. For its
+// name on the select screen, nothing else. Only the 3D scene can draw a form:
+// under the arcade's own renderer (F10, or by choice) the seats are heroes.
+inline std::array<std::atomic<unsigned>,4> named_forms{};
+inline int64_t clock_ms() {
+    using namespace std::chrono;
+    return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
+}
+inline std::atomic<int64_t> scene_drawn{-1000000}; // its last picture
+inline const Form* named_form(unsigned seat) {
+    if(seat>=4 || clock_ms()-scene_drawn.load(std::memory_order_relaxed)>2000)return nullptr;
+    return form(int(named_forms[seat].load(std::memory_order_relaxed))-1);
 }
 inline constexpr int lookup(std::string_view key) {
     for (int i=0; i<count; ++i) if (key==roster[i].key) return i;

@@ -144,6 +144,8 @@ struct SceneObject {
     // model (one whole-body mesh per key) every one or two logic frames. key_prev_lodrec is the LOD record drawn before
     // the last switch, key_age the captures since that switch, key_period the captures the previous key was held
     // (1..2; 0 = no switch seen while the node was drawn continuously). SceneInterpolator turns them into a morph.
+    // Severed pieces (node >= 0xC0000000, key_prev_lodrec 0) have no key frames: there key_period is the enemy type + 1 and
+    // key_age the age of the piece in 1/8 s, at most 255.
     uint8_t key_age = 0;
     uint8_t key_period = 0;
     uint8_t limb_mat = 0;          // port-side: GoreMaterial of a severed limb piece (uses existing struct padding)
@@ -271,6 +273,7 @@ struct SceneHero {
     int32_t transport_fade = 0;    // +0x8D8 EN_PL_FADE: transporter fade counter (60..30 depart, 29..0 arrive)
     float transport_dest[3] = {};  // +0x8DC EN_PL_DEST: destination world position of the active transport
     int16_t exit_timer = 0;        // +0x1AE exit_timer: level-exit portal countdown (50..0)
+    uint8_t performed = 0;         // the body shows a motion of the port (BodyMotion), not the arcade's clip
 };
 
 // One joint of a player's body, whether or not the game draws it now. The game hides single joints (the arm under a
@@ -364,6 +367,15 @@ void particle_evaluate(const ParticleSystem& ps, Particle& p);
 #include "scene_limbs.h"
 namespace gdl::scene {
 
+// Another motion for bodies in place of the one the arcade's animation wrote (hero_perform.h). Display only.
+class BodyMotion {
+public:
+    virtual ~BodyMotion() = default;
+    virtual void step(const GuestRam& ram) = 0;                 // once per capture, before the tree is read
+    virtual const Mat34* local_of(uint32_t node) const = 0;     // the node's local matrix; null: as in RAM
+    virtual unsigned active() const = 0;                        // players it moves, one bit each
+};
+
 class SceneCapture {
 public:
     SceneCapture();
@@ -385,6 +397,8 @@ public:
     // pairs across the gap and SceneInterpolator reports kCutNotConsecutive.
     void mark_gap() { ++serial_; }
     uint64_t serial() const { return serial_; }
+    // Kept by the caller, stepped by capture(). Null (default): the arcade's animation.
+    void set_motion(BodyMotion* motion) { motion_ = motion; }
 
 private:
     struct Track { uint32_t node, obj_id, generation, parent; uint64_t last_drawn; float pos[3];
@@ -402,6 +416,7 @@ private:
     bool keep_weapons_ = false;
     uint32_t kept_weapons_[4] = {};    // weapon nodes of this capture that are walked although the game hid them (set_keep_replaced_weapons)
     unsigned kept_count_ = 0;
+    BodyMotion* motion_ = nullptr;
 
     Track* track(uint32_t node);
     void prune_stale_tracks();
@@ -416,7 +431,12 @@ private:
     void read_alpha_lists(const GuestRam& s, SceneFrame& f);
     void read_special(const GuestRam& s, SceneFrame& f);
     void read_heroes(const GuestRam& s, SceneFrame& f);
-    static void read_hero_rigs(const GuestRam& s, SceneFrame& f);
+    void read_hero_rigs(const GuestRam& s, SceneFrame& f);
+    // A node's local matrix as shown.
+    void local_of(const GuestRam& s, uint32_t node, Mat34& local) const {
+        if (const Mat34* m = motion_ ? motion_->local_of(node) : nullptr) local = *m;
+        else s.floats(node + 0x3C, local.data(), 12);
+    }
     void read_psys(const GuestRam& s, SceneFrame& f, const OtherNode& n);
     void read_poly_list(const GuestRam& s, SceneFrame& f, const OtherNode& n);
     void read_blit_list(const GuestRam& s, SceneFrame& f, uint32_t node, uint16_t owner);

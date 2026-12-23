@@ -16,7 +16,7 @@ constexpr Label kParts[] = {
     {"rt_volume", "Volumetric fog"}, {"decals", "Decals, surface effects"}, {"sky_aerial", "Atmosphere"},
     {"pre_water", "Before water"}, {"water_copy", "Water: copy"}, {"mirror_replay", "Water: mirrored scene"},
     {"water_mirror", "Water: mirror"}, {"water_surface", "Water: surface"}, {"water_rt", "Water: ray tracing"}, {"water_resolve", "Water: resolve"},
-    {"pre_gore", "Before gore"}, {"gore_base", "Gore"}, {"gore_fx", "Gore fluids"},
+    {"pre_gore", "Before gore"}, {"gore_base", "Gore"}, {"gore_fx", "Gore fluids"}, {"gore_solid", "Gore: flesh, blood"},
     {"objects", "See-through objects"}, {"polys", "Weapon trails"}, {"particles", "Particles"},
     {"smoke_begin", "Smoke: setup"}, {"smoke_draw", "Smoke"}, {"smoke_end", "Smoke: resolve"},
     {"fx_particles", "GPU particles"}, {"pickup_fx", "Pickup effects"}, {"gpu_fx", "Special effects"}, {"realm_hub", "Realm hub effects"},

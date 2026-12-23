@@ -118,6 +118,7 @@ public:
         float dt = f.dt;
         if (!(dt > 0.0f) && test_dt() > 0.0f) dt = test_dt();
         time_ += dt;
+        const float spawn_dt = f.spawn_dt > 0.0f ? f.spawn_dt : dt;   // later split-screen panes: dt is 0, emission is not
         unit_ = f.unit;
         view_h_ = static_cast<float>(std::max(1u, v.height));
         ppw_k_ = v.vproj[1] * view_h_ / std::max(v.game_h, 1.0f);   // (fxcore4) target pixels per world unit x view z
@@ -128,8 +129,8 @@ public:
             else { live += it->n; ++it; }
         }
         const float room = static_cast<float>(cap_ > live ? cap_ - live : 0u);
-        if (dt > 0.0f && room > 0.0f) {
-            for (uint32_t i = 0; i < f.emitter_count && groups_.size() + 8 <= kMaxGroups; ++i) emit(f, f.emitters[i], dt);
+        if (spawn_dt > 0.0f && room > 0.0f) {
+            for (uint32_t i = 0; i < f.emitter_count && groups_.size() + 8 <= kMaxGroups; ++i) emit(f, f.emitters[i], spawn_dt);
             // the pool cap: never more new particles than the room left (lower weights lose first, as in the core scaler)
             if (static_cast<float>(new_total_) > room) {
                 const float k = room / static_cast<float>(new_total_);
@@ -266,6 +267,7 @@ private:
         uint8_t pulses = 0;          // strobes of the burst so far (<= 2)
         bool ring = false;
         float armed = 0.0f, born = 0.0f;
+        uint64_t picture = ~0ull;    // SpfxFrame::picture of the last emission
         uint64_t seen = 0;
     };
     struct Batch { float t; uint32_t n; float life; };
@@ -284,6 +286,8 @@ private:
         Track& t = ti->second;
         if (fresh) t.born = time_;
         t.seen = frames_;
+        if (t.picture == f.picture) return;                  // an earlier pane of this picture emitted for it
+        t.picture = f.picture;
         if (reburst_ > 0.0f && time_ - t.armed >= reburst_) { t.spent = 0.0f; t.ring = false; t.pulses = 0; t.armed = time_; t.born = time_; }   // GDL_SPFX_TEST_REBURST (stress)
         // the weight budget is the ceiling; the effect's screen footprint decides how much of it is used (a screen-sized W3
         // blast fills, a small W3 prop stays small): 35 % at a point, 100 % from a radius of 22 % of the target height

@@ -35,6 +35,9 @@
 //    aim assist and the count of creatures on screen keep the cameras' answer. No AI hero: no hook, nothing changes.
 //    Local play only: off in a party, which has no AI heroes.
 //    GDL_COMPANION_OFFSCREEN=0 turns it off for local play (comparison runs).
+//  * First person (first_person.h): the overhead camera sees about 28 units ahead of a hero but only 8 to 11 behind, and an
+//    eye can look that way too. The same three tests count what a first-person player can see: anything within 16 units,
+//    and up to 28 units ahead of the eye. AudioPan turns with the eye. Online the eyes come with the party's inputs.
 // Diagnostics: GDL_SPLITSCREEN_SWAP="addr:bytes,..." replaces the swap set; GDL_SPLITSCREEN_PROBE=FILE writes every
 // guest word CameraUpdateAll changes (stack excluded), marked in / out of the swap set.
 #pragma once
@@ -47,6 +50,8 @@ struct recomp_context;
 namespace gdl::splitscreen {
 // Before the instruction at pc runs (hooked blocks only, see gdl_block_hooked in recomp.h).
 void pre(uint8_t* ram, size_t size, recomp_context* ctx, uint32_t pc, uint32_t raw);
+// The same call for one first-person player without split screen or companions: only sight and sound follow the eye.
+void eye(uint8_t* ram, size_t size, recomp_context* ctx, uint32_t pc, uint32_t raw);
 // After it ran.
 void post(uint8_t* ram, size_t size, recomp_context* ctx, uint32_t pc, uint32_t raw);
 // Run-time switch (main menu "Continue (Splitscreen)"; not saved). On takes effect at once (every camera re-seeds);

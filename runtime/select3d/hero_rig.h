@@ -25,6 +25,8 @@
 #include <string>
 #include <vector>
 
+namespace gdl::scene { class HeroPerformer; struct HeroClock; }
+
 namespace gdl::select3d {
 
 using gdl::scene::Mat34;
@@ -111,6 +113,10 @@ public:
     // Poses the rig: sequence seq at a fractional frame (wrapped / clamped by the caller), placed by `placement`
     // (the player node's local matrix).
     void pose(HeroRig& rig, int seq, float frame, const Mat34& placement);
+    // Shows a new performance in place of the arcade pose just written (runtime/scene/hero_perform.h): `clock` is the state of
+    // the clip pose() was called with, `slot` keeps the memory of one hero between calls. False: the arcade pose stays.
+    // In hero_rig_perform.cpp, for the programs that use it.
+    bool perform(scene::HeroPerformer& performer, unsigned slot, HeroRig& rig, const scene::HeroClock& clock);
     // The object draws of a posed rig as the scene capture would record them (view = world-to-camera matrix,
     // cam = camera-to-world), appended to out (draw order is rebuilt by the caller).
     void collect(const HeroRig& rig, const Mat34& view, const Mat34& cam, std::vector<scene::SceneObject>& out) const;

@@ -280,6 +280,9 @@
             for (int r = 0; r < 3; ++r)
                 w[r] = q.view_to_world[r * 4] * l.position_range[0] + q.view_to_world[r * 4 + 1] * l.position_range[1] +
                        q.view_to_world[r * 4 + 2] * l.position_range[2] + q.view_to_world[r * 4 + 3];
+            // a filmed explosion lights the haze only a little: the fog keeps its light longer than the blast burns, and an orange veil
+            // stayed on the floor after it
+            if (blast_covers(w)) { l.direction_kind[0] = 0.10f; continue; }
             // Check heroes first (before fog_art_points) so carried weapon/hand glows and class-tinted hero_light never paint
             // a neon green/blue/yellow circle onto the mist around the player's boots (unless a magic potion is erupting there!)
             if (f.heroes_valid) {
@@ -326,6 +329,8 @@
             }
         }
     }
+    std::vector<GoreBurst> fog_bursts;          // scratch
+    std::vector<FogEvent> fog_flares;
     void living_fog_sources(const GuestRam& ram, const SceneFrame& f, const float focus[3], float strength, gdl::rt::FogParams& fp) {
         FogSourceList list;
         fog_cards.clear();
@@ -341,17 +346,22 @@
                 const float pos[3] = {o.world[9], o.world[10], o.world[11]};
                 if (fog_clears.size() < 128) fog_clears.push_back({pos[0], pos[1], pos[2], std::clamp(o.radius * 1.3f, 1.2f, 3.5f)});
             }
-            if (o.tex_override)                                  // an animated card (a flame flipbook)
-                if (const uint8_t kind = fog_name_kind(ram, o.tex_override)) {
-                    const float pos[3] = {o.world[9], o.world[10], o.world[11]};
+            // the filmed explosions (explosion_draw.inl) bring their own smoke: no puffs of fog for them
+            auto filmed = [&](FogSourceKind k, const float p[3]) {
+                return blast_on && (k == FogSourceKind::Burst || k == FogSourceKind::BigBurst || k == FogSourceKind::AcidBurst || (k == FogSourceKind::Fire && blast_covers(p, 2.0f)));
+            };
+            if (o.tex_override) {                                // an animated card (a flame flipbook)
+                const float pos[3] = {o.world[9], o.world[10], o.world[11]};
+                if (const uint8_t kind = fog_name_kind(ram, o.tex_override); kind && !filmed(static_cast<FogSourceKind>(kind), pos)) {
                     list.add(static_cast<FogSourceKind>(kind), pos, std::clamp(o.radius * 0.7f, 1.5f, 9.0f));
                     living_fog_card(static_cast<FogSourceKind>(kind), pos, o.radius);
                 }
+            }
             // Green-barrel poison explosion (item BARPOI, object 0xA2 of /weapons): massive toxic living-fog burst + lingering green swamp mist!
             if ((o.obj_id & 0xFFFFu) == kOozeObject && mesh->mesh_type == 9 && ooze_model(ram, *mesh)) {
                 const float pos[3] = {o.world[9], o.world[10], o.world[11]};
                 const float rad = std::clamp(o.radius, 5.5f, 12.0f);
-                list.add(FogSourceKind::AcidBurst, pos, rad);
+                if (!blast_on) list.add(FogSourceKind::AcidBurst, pos, rad);
                 list.add(FogSourceKind::Swamp, pos, rad * 1.15f);
             }
             auto it = fog_mesh_sources.find(mesh);
@@ -391,6 +401,7 @@
                     else if ((obj_idx == 0x58u || obj_idx == 0x9Eu || obj_idx == 0x00u) && kind == FogSourceKind::BigBurst) kind = FogSourceKind::Fire;
                     else if (obj_idx == 0x9Cu && kind == FogSourceKind::AcidBurst) kind = FogSourceKind::Acid;
                 }
+                if (filmed(kind, pos)) continue;
                 const bool swamp = kind == FogSourceKind::Swamp;
                 list.add(kind, pos, swamp ? 8.0f : std::clamp(o.radius * 0.7f, 1.5f, 9.0f));
                 if (!swamp) living_fog_card(kind, pos, std::min(o.radius, 6.0f));
@@ -529,9 +540,18 @@
         fog_smoke.update_magic(fp.time, fp.dt, fog_cut, fp.look.wind_speed, magic_in, magic_n);
         fog_smoke.update_turbo(fp.time, fp.dt, fog_cut, fp.look.wind_speed, turbo_in, turbo_n);
         fog_smoke.update_death(fp.time, fp.dt, fog_cut, fp.look.wind_speed, death_in, death_n);
-        fog_smoke.update_blood_mist(fp.time, fp.dt, fog_cut, fp.look.wind_speed, f.gore.bursts, opt.gore_level);
+        // a kamikaze's explosion has its smoke in its film: only the blood stays in the air
+        const std::vector<GoreBurst>* bursts = &f.gore.bursts;
+        if (blast_on && std::any_of(bursts->begin(), bursts->end(), [](const GoreBurst& b) { return b.kind == kGoreKamikazeBlast; })) {
+            fog_bursts = f.gore.bursts;
+            for (GoreBurst& b : fog_bursts) if (b.kind == kGoreKamikazeBlast) b.kind = kGoreMistBurst;
+            bursts = &fog_bursts;
+        }
+        fog_smoke.update_blood_mist(fp.time, fp.dt, fog_cut, fp.look.wind_speed, *bursts, opt.gore_level, gore_gpu_on ? 0.40f : 1.0f);   // less where the spray itself is drawn
         // smoke pass: puffs of smoke from the explosions drawn this frame and the fire-coloured flares of the lights
-        fog_smoke.update(fp.time, fp.dt, fog_cut, fp.wind, fp.look.wind_speed, fp.look.plume, list.bursts(), fog_lights.flares(), fp);
+        fog_flares = fog_lights.flares();
+        std::erase_if(fog_flares, [&](const FogEvent& e) { return blast_covers(e.pos, 2.0f); });      // the light of a filmed explosion
+        fog_smoke.update(fp.time, fp.dt, fog_cut, fp.wind, fp.look.wind_speed, fp.look.plume, list.bursts(), fog_flares, fp);
     }
     // front-end look over the realm's own (attract fly-over behind the title): the camera flies high over a whole level, so the
     // ground layer is taller and lies everywhere (no heroes' floor to keep clear), the air carries a little more of the key
@@ -733,6 +753,7 @@
         }
         fp.colour = picture; fp.samples = samples;
         try {
+            fp.srv_spilt = gore_gpu_on && opt.gore_level ? q.srv_material : 0u;
             rtvol->execute_fog(cmd.get(), q, fp, scene, queue.get());
         } catch (const std::exception& e) {
             std::fprintf(stderr, "scene renderer: living fog not available: %s\n", e.what());
@@ -819,6 +840,8 @@
         const float wy0 = win_y0(v), wy1 = std::min(384.0f, v.clip_ymax);
         q.window[0] = static_cast<uint32_t>(std::floor(wx0 * kx + 0.5f)); q.window[2] = std::min(opt.width, static_cast<uint32_t>(std::floor(wx1 * kx + 0.5f)));
         q.window[1] = static_cast<uint32_t>(std::floor((384.0f - wy1) * ky + 0.5f)); q.window[3] = std::min(opt.height, static_cast<uint32_t>(std::floor((384.0f - wy0) * ky + 0.5f)));
+        pane_window(q.window);   // split screen: only this pane's rectangle (the neighbour's depth is another camera's)
+        if (q.window[2] <= q.window[0] + 8 || q.window[3] <= q.window[1] + 8) return;
         q.viewp[0] = v.xscale; q.viewp[1] = v.yscale; q.viewp[2] = v.xcenter + wide_dx; q.viewp[3] = v.ycenter;
         q.screen[0] = game_w; q.screen[1] = 384.0f; q.screen[2] = v.near_z > 0 ? v.near_z : 1.0f;
         q.jitter[0] = jx; q.jitter[1] = jy;

@@ -1,5 +1,6 @@
 // The save screens: see profile_screen.h and docs/save_game.md.
 #include "profile_screen.h"
+#include "../achievements/achievements.h"
 #include "hero_roster.h"
 #include "layout.h"
 #include "menu_theme.h"
@@ -149,6 +150,7 @@ void ProfileScreen::submit() {
     }
     const auto made = profile::create(name);
     if (!made.ok) { error_ = made.error; play(UiSound::Back); return; }
+    achievements::tracker().forget_hero(made.hero.name);
     play(UiSound::Select);
     finish(ProfileResult::Kind::Hero, made.hero.name, true);
 }

@@ -13,6 +13,7 @@
     void revert_tab(){
         if(!pc_menu_copy_tab(transaction.draft(),transaction.saved(),page))return;
         transaction.clear_message();error.clear();
+        if(page==1)rt_for_fog=false;
         set_feedback(std::string(tab_names[page])+" changes reverted");
     }
     // Ctrl+Z / View: the current tab when it has changes, otherwise everything.
@@ -21,6 +22,7 @@
         PcSettings defaults;defaults.unknown_keys=transaction.draft().unknown_keys;
         if(!pc_menu_copy_tab(transaction.draft(),defaults,page))return;
         transaction.clear_message();error.clear();
+        if(page==1)rt_for_fog=false;
         set_feedback(std::string(tab_names[page])+" options set to their defaults; Apply to save, Revert tab to undo");
     }
     // The last rows of every tab that has options.
@@ -107,7 +109,7 @@
         try{
             PcSettings next=profile_store().load(name);
             next.unknown_keys=transaction.draft().unknown_keys;
-            transaction.draft()=next;profile_target=name;
+            transaction.draft()=next;profile_target=name;rt_for_fog=false;
             feedback.clear();error.clear();
             const auto result=apply_and_save();
             if(result!=SettingsTransaction::Result::Failed)set_feedback(result==SettingsTransaction::Result::Confirm?"Profile "+name+": keep the display settings?":"Switched to profile "+name);
@@ -277,6 +279,8 @@
                 const QualityResult r=quality_run->result();
                 quality_run.reset();
                 auto &d=transaction.draft();
+                if(r.settings.scene_source)leave_arcade_original(d,transaction.saved());
+                rt_for_fog=false;
                 copy_preview_fields(d,r.settings);d.aa_mode=r.aa_mode;d.scene_source=r.settings.scene_source;
                 d.interpolation=r.settings.interpolation;
                 quality_note=r.title+" "+r.detail+". Apply to keep it; Revert tab undoes it.";

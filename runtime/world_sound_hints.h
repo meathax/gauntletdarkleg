@@ -135,6 +135,26 @@ struct Set {
     Source src[kMaxSources]{};
 };
 
+// The places the wind edge is looked for: heroes who stand together (within `join` units of the first of them) share the
+// middle of their group, anyone further away has a place of their own. Returns the number of places (n <= 4).
+// The middle of everybody is no such place: with a companion off hunting, or two players in split screen, nobody is there.
+inline unsigned group_places(const float (*at)[3], unsigned n, float join, float (*place)[3]) {
+    unsigned first[4] = {}, members[4] = {}, groups = 0;
+    for (unsigned i = 0; i < n && i < 4; ++i) {
+        unsigned g = 0;
+        for (; g < groups; ++g) {
+            const float *a = at[first[g]];
+            const float x = at[i][0] - a[0], y = at[i][1] - a[1], z = at[i][2] - a[2];
+            if (x * x + y * y + z * z <= join * join) break;
+        }
+        if (g == groups) { first[g] = i; members[g] = 0; for (int k = 0; k < 3; ++k) place[g][k] = 0; ++groups; }
+        for (int k = 0; k < 3; ++k) place[g][k] += at[i][k];
+        ++members[g];
+    }
+    for (unsigned g = 0; g < groups; ++g) for (int k = 0; k < 3; ++k) place[g][k] /= float(members[g]);
+    return groups;
+}
+
 inline std::mutex g_mutex;
 inline Set g_set;
 

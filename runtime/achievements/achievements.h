@@ -64,6 +64,8 @@ public:
     void set_tracking(bool on, const std::string &reason = {});
     // Local human seats for personal credit. Party-wide challenges observe every hero.
     void set_player_mask(unsigned mask);
+    // The "Unlock all characters" cheat is on: an Alter Ego hero chosen with it was not unlocked (docs/cheats.md).
+    void set_character_cheat(bool on);
     // UI thread.
     Snapshot snapshot() const;
     std::vector<const Definition *> take_new_unlocks();
@@ -71,6 +73,9 @@ public:
     // Profile name shown for a player slot 0..3 (profile::shown_name); empty: no per-hero records for that slot.
     void set_name_source(std::function<std::string(int)> source);
     HeroRecord hero_record(const std::string &name, int class_id) const;
+    // A new hero was made with this name: the battle records of an erased or deleted hero of the same name are not theirs.
+    // (Not called on delete: a hero restored from a backup finds its record again.)
+    void forget_hero(const std::string &name);
 
 private:
     struct State;

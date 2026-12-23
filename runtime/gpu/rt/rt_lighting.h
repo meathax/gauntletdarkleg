@@ -153,6 +153,7 @@ struct Params {
     // specular == 0 nothing below is read and the frame runs the unchanged shaders and constants (lighting_mood = arcade).
     struct Relight {
         bool on = false;                  // moody / dark on a gameplay frame
+        bool props = false;               // pre-lit props stand in the light of their place (scene_render/scene_prop_light.h)
         float curve[3] = {1, 1, 0};       // baked-light curve s, p, floor (the bounce sees the compressed light maps and vertex shade)
         float unshaded = 1.0f;            // level of surfaces without baked light
         float pre_scale = 1.0f;           // vertex-shaded (pre-lit) surfaces: scale after the curve
@@ -192,7 +193,7 @@ struct Timings { double as_ms = 0, trace_ms = 0, denoise_ms = 0, composite_ms = 
 
 class RtLighting {
 public:
-    static constexpr uint32_t kSlots = 80;           // descriptors used in the renderer's heap (31 UAV + 2 PT + 8 ReSTIR + 31 SRV, 8 spare)
+    static constexpr uint32_t kSlots = 80;           // descriptors used in the renderer's heap (31 UAV + 2 PT + 10 ReSTIR + 31 SRV, 6 spare)
     static constexpr uint32_t kMaxInstances = 8192, kMaxGeos = 65536;
     static constexpr uint64_t kScratch = 32ull << 20;
 
@@ -345,6 +346,7 @@ public:
             const std::vector<const void*> unbuilt = c_->pending_blas;
             for (const void* key : unbuilt) forget_mesh(key);
         }
+        if (restir_) restir_->first_pane();
         if (prof_ && !prof_.host_frame.empty()) {
             if (++prof_.host_seen > 30) {
                 for (const auto& kv : prof_.host_frame) { auto& v = prof_.host[kv.first]; v.resize(prof_.host_frames, 0.0f); v.push_back(static_cast<float>(kv.second)); }
@@ -542,6 +544,7 @@ public:
         cmark(cmd.get(), 1, "tlas");
 
         ensure_targets(p);
+        pic_history_ok_ = history_ok_;        // what same_picture() restores
         // ---- constants
         const int cur = static_cast<int>(frame_ & 1), prv = cur ^ 1;
         Cb cb{};
@@ -757,7 +760,7 @@ public:
             {
                 // Transition final filtered targets to SRV for PSComposite
                 BarrierBatch bb;
-                bb.to(this, kFiltSaA, kSrv);
+                bb.to(this, p.level > 0 ? kFiltSaA : hist_sa_cur, kSrv);
                 if (tex_[kFiltGiA]) bb.to(this, kFiltGiA, kSrv);
                 bb.to(this, kFiltDlB, kSrv);
                 if (refl_on && tex_[kFiltReflB]) bb.to(this, kFiltReflB, kSrv);
@@ -787,10 +790,12 @@ public:
         ++frame_;
     }
     // Next frame has no usable history (cut, level change, first frame after a size change).
-    void reset_history() { history_ok_ = false; }
+    void reset_history() { history_ok_ = pic_history_ok_ = false; }
     // Split screen: the next frame is another pane of the picture just traced (its own window of the same targets): it
-    // reads and writes the same history buffers as the pane before it, so every pane keeps its own history.
-    void same_picture() { if (frame_) --frame_; if (restir_) restir_->same_picture(); }
+    // reads and writes the same history buffers as the pane before it, so every pane keeps its own history. A reset before the
+    // picture holds for all of its panes (the first pane's trace has set history_ok_ again).
+    // pane: 1..3, the first pane is 0 (begin_frame).
+    void same_picture(uint32_t pane) { if (frame_) --frame_; history_ok_ = pic_history_ok_; if (restir_) restir_->same_picture(pane); }
     bool history_ok() const { return history_ok_; }
     void mark_history() { history_ok_ = true; }
     const Timings& timings() const { return timings_; }
@@ -1404,7 +1409,9 @@ private:
         cb.u0[0] = slot(kRawSa); cb.u0[1] = slot(kRawGi); cb.u0[2] = srv_slot(prv == 0 ? kHistSa0 : kHistSa1); cb.u0[3] = srv_slot(prv == 0 ? kHistGi0 : kHistGi1);
         cb.u1[0] = slot(cur == 0 ? kHistSa0 : kHistSa1); cb.u1[1] = slot(cur == 0 ? kHistGi0 : kHistGi1);
         cb.u1[2] = slot(cur == 0 ? kZn0 : kZn1); cb.u1[3] = srv_slot(prv == 0 ? kZn0 : kZn1);
-        cb.u2[0] = srv_slot(p.external_denoiser ? kRawSa : kFiltSaA); cb.u2[1] = srv_slot(p.external_denoiser ? kRawGi : kFiltGiA);
+        // shadow / AO: the filtered target exists only with a direct tier (see direct_bit in execute); GI or path tracing alone
+        // reads this frame's accumulated one (vis = ao = 1). The filter's target is never written then: all zero = black shadow
+        cb.u2[0] = srv_slot(p.external_denoiser ? kRawSa : p.level > 0 ? kFiltSaA : cur == 0 ? kHistSa0 : kHistSa1); cb.u2[1] = srv_slot(p.external_denoiser ? kRawGi : kFiltGiA);
         cb.u3[0] = slot(kRrNormals); cb.u3[1] = slot(kRrSpecular); cb.u3[2] = p.external_denoiser ? 1u : 0u;
         cb.u4[0] = slot(cur == 0 ? kReservoir0 : kReservoir1);
         cb.u4[1] = slot(prv == 0 ? kReservoir0 : kReservoir1);
@@ -1468,7 +1475,7 @@ private:
         // pt4[3] holds grid_zfar written by fill_path_tracing (0 when PT off)
         // lighting mood / specular of the traced lights (read by the Rl shader variants only)
         const Params::Relight& rl = p.relight;
-        cb.rl0[0] = rl.curve[0]; cb.rl0[1] = rl.curve[1]; cb.rl0[2] = rl.curve[2]; cb.rl0[3] = rl.on ? 1.0f : 0.0f;
+        cb.rl0[0] = rl.curve[0]; cb.rl0[1] = rl.curve[1]; cb.rl0[2] = rl.curve[2]; cb.rl0[3] = rl.on ? rl.props ? 2.0f : 1.0f : 0.0f;
         cb.rl1[0] = rl.unshaded; cb.rl1[1] = rl.actor_ambient; cb.rl1[2] = rl.shadow_far; cb.rl1[3] = rl.self_floor;
         cb.rl3[0] = rl.pre_scale; cb.rl3[1] = rl.specular_roughness; cb.rl3[2] = rl.on ? rl.emit_toe : 0.0f; cb.rl3[3] = rl.world_floor;
         cb.rl2[0] = rl.bounce_world; cb.rl2[1] = rl.specular; cb.rl2[2] = rl.specular_bound; cb.rl2[3] = rl.specular_size;
@@ -1584,7 +1591,7 @@ private:
     uint64_t frame_ = 0;
     uint32_t blas_built_ = 0;
     uint64_t blas_bytes_ = 0;
-    bool history_ok_ = false;
+    bool history_ok_ = false, pic_history_ok_ = false;     // the second: at the start of the picture's first pane
     Timings timings_;
     Profile prof_ = [] { Profile p; p.on = profiling(); return p; }();
 };

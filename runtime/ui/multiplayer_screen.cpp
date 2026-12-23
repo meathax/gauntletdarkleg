@@ -8,6 +8,7 @@
 
 #include "layout.h"
 #include "menu_theme.h"
+#include "party_toasts.h"
 #include "pc_menu.h"
 #include "user_data_path.h"
 #include "ui.h"
@@ -104,19 +105,15 @@ const std::vector<OskKey> &osk_keys() {
     return k;
 }
 
-// The arcade's four heroes: red Warrior, blue Valkyrie, yellow Wizard, green Archer.
+// The game's player colours: 1 yellow, 2 blue, 3 red, 4 green (party_toasts.h has the same four). A seat has no hero
+// class: every player chooses one in the game.
 ImU32 slot_color(unsigned player, float alpha = 1.0f) {
     static const ImVec4 colors[kSlots] = {
-        {0.86f, 0.24f, 0.20f, 1}, {0.27f, 0.50f, 0.92f, 1},
-        {0.95f, 0.78f, 0.25f, 1}, {0.32f, 0.76f, 0.36f, 1}};
+        {0.95f, 0.78f, 0.25f, 1}, {0.27f, 0.50f, 0.92f, 1},
+        {0.86f, 0.24f, 0.20f, 1}, {0.32f, 0.76f, 0.36f, 1}};
     ImVec4 c = colors[player % kSlots];
     c.w = alpha;
     return ImGui::GetColorU32(c);
-}
-
-const char *slot_hero(unsigned player) {
-    static const char *names[kSlots] = {"Warrior", "Valkyrie", "Wizard", "Archer"};
-    return names[player % kSlots];
 }
 
 std::filesystem::path prefs_path() {
@@ -795,6 +792,9 @@ void MultiplayerScreen::draw(float ui_scale) {
         lobby_focused_ = false;
         browser_focused_ = false;
         if (osk_open_) close_osk(false);
+        // A dialog that was up belongs to the other view: "Host" or "Join by address" when a join went through,
+        // "Close the lobby?" when the lobby ended by itself.
+        if (!dialog_fresh_) dialog_ = Dialog::None;
     }
 
     if (ImGui::GetIO().MouseDelta.x != 0 || ImGui::GetIO().MouseDelta.y != 0) show_focus_ = false;
@@ -1330,9 +1330,9 @@ void MultiplayerScreen::draw_lobby(float scale) {
             const std::string shown = ui::fit_end(name, ui::Font::Semibold, npx, name_w);
             ImVec2 ne = ui::text_size(shown.c_str(), ui::Font::Semibold, npx);
             L::text(list, "body", "cardtitle:name-" + m->id, ImVec2(narrow ? name_x : r.GetCenter().x - ne.x * 0.5f, name_y), shown, ui::Font::Semibold, npx, c.text, name_w);
-            const char *hero = slot_hero(s);
-            const float hw = text_width(hero, ui::Font::Regular, ui::size::kDetail);
-            text_at(list, ImVec2(narrow ? name_x : r.GetCenter().x - hw * 0.5f, name_y + ne.y + ui::px(2)), hero, ui::Font::Regular, ui::size::kDetail, c.tertiary);
+            const char *colour = party_toasts::slot_color_name(int(s));
+            const float hw = text_width(colour, ui::Font::Regular, ui::size::kDetail);
+            text_at(list, ImVec2(narrow ? name_x : r.GetCenter().x - hw * 0.5f, name_y + ne.y + ui::px(2)), colour, ui::Font::Regular, ui::size::kDetail, c.tertiary);
             std::vector<std::pair<std::string, ImU32>> badges;
             if (m->owner) badges.push_back({"Host", c.accent});
             if (m->local) badges.push_back({"You", slot_color(s)});

@@ -59,6 +59,8 @@
 #include "../recomp.h"
 #include "../voodoo_device.h"     // scanout_run_ahead
 #include "../scene/scene_live.h"
+#include "../scene/hero_perform.h"
+#include "../scene/hero_perform_folder.h"
 #include "../scene/scene_fsys_adapter.h"
 #include "../scene_render/scene_driver.h"
 #include "../scene_render/scene_renderer.h"
@@ -155,6 +157,9 @@ std::string g_disk_path;                // set_scene_disk_path
 // Whether the graphics card can trace rays (gdl::rt::device_supported), found once when the first renderer is created and
 // read by the host through scene_source_ray_tracing(): -1 unknown, 0 not supported (g_rt_reason says why), 1 supported.
 std::atomic<int> g_rt_support{-1};
+// Captures of the game that ran before the last board reset have a sequence number below g_first_capture and are not shown
+// any more (scene_source_board_reset). Both are written on the simulation thread.
+std::atomic<uint64_t> g_next_capture{0}, g_first_capture{0};
 std::atomic<uint64_t> g_creations{0};      // renderer creations so far (the GDL_SCENE_APPLY_SCRIPT diagnostic counts them)
 std::atomic<bool> g_rebuilding{false};    // a new renderer is being built in the background (scene_source_rebuilding)
 std::atomic<double> g_recent_gpu_ms{0.0};  // scene_source_frame_stats: running mean of the renderer's GPU ms per drawn frame
@@ -359,6 +364,7 @@ public:
         hold_ = env_number("GDL_SCENE_LOAD_HOLD", 1) != 0;
         lm_cache_ = env_number("GDL_SCENE_LIGHTMAP_CACHE", 1) != 0;
         live_.set_sink(&LiveSceneSource::capture_sink, this);
+        live_.set_motion(&hero_motion_);
         gdl_set_pc_event_handler(&LiveSceneSource::guest_event, this);
         picture::scene_startup.store(picture::SceneStartup::Preparing);
         gdl::gpu::set_scene_source(this);
@@ -398,6 +404,7 @@ public:
         prewarm_low_ = env_number("GDL_SCENE_PREWARM_LOW", 1) != 0;
         live_.set_enhancements(static_cast<unsigned>(env_number("GDL_SCENE_ENHANCEMENTS", 0)) & gdl::scene::kSceneEnhancementMask);
         live_.set_gore_level(env_gore_level());
+        update_motion();
         const char* internal = scene_getenv("GDL_SCENE_INTERNAL");
         const char* scale = scene_getenv("GDL_RENDER_SCALE");
         internal_resolution_ = internal && *internal ? internal : scale && *scale ? scale : "match";
@@ -496,6 +503,7 @@ public:
             }
         }
         self->swaps_at_[p.sequence & 255].store(self->live_.presents() + self->live_.source_a_presents(), std::memory_order_relaxed);
+        g_next_capture.store(p.sequence + 1, std::memory_order_relaxed);
         // The pages this capture's snapshot found written (page_log_query, a moment ago on this thread), filed under its
         // sequence number before the capture is published: the preparation thread finds them when it acquires it.
         if (PageLog& log = self->page_log_; log.pending_valid) {
@@ -623,7 +631,7 @@ public:
         static const bool pairs = scene_getenv("GDL_SCENE_PAIRS") != nullptr;
         gdl::gpu::picture::b_suppresses_a.store(
             enabled_.load(std::memory_order_relaxed) && !failed_ && !g_force_a.load(std::memory_order_relaxed) &&
-            !pairs && scanout_fallback_ == 0,
+            !pairs && scanout_fallback_ == 0 && !returning_.load(std::memory_order_relaxed),
             std::memory_order_release);
     }
     void request_enabled(bool enabled) {
@@ -702,6 +710,7 @@ public:
         if (!geometry.empty()) scene_putenv("GDL_SCENE_GEOMETRY", geometry.c_str());
         if (!adaptive.empty()) scene_putenv("GDL_SCENE_ADAPTIVE", adaptive.c_str());
         for (const auto& option : recreate_options) scene_putenv(option.first.c_str(), option.second);
+        update_motion();
         if (!enhancements.empty()) {
             scene_putenv("GDL_SCENE_ENHANCEMENTS", enhancements.c_str());
             live_.set_enhancements(static_cast<unsigned>(env_number("GDL_SCENE_ENHANCEMENTS", 0)) & gdl::scene::kSceneEnhancementMask);
@@ -713,6 +722,18 @@ public:
         rt_pending_.store(true);
     }
 private:
+    // The heroes' own performances (scene/hero_perform.h). A player in first person keeps the arcade's: that view shows its arms.
+    struct HeroMotion final : gdl::scene::HeroPerformer {
+        void step(const GuestRam& ram) override {
+            set_arcade(static_cast<unsigned>(fp::active.load(std::memory_order_relaxed)));
+            HeroPerformer::step(ram);
+        }
+    };
+    HeroMotion hero_motion_;
+    void update_motion() {
+        hero_motion_.open(gdl::scene::performances_wanted(scene_getenv("GDL_HD_HEROES"), scene_getenv("GDL_HERO_MOTION"))
+                         ? gdl::scene::performance_folder() : std::filesystem::path{});
+    }
     void set_hud(const std::string& style, const std::string& scale, const std::string& filter) {
         hud_style_ = style == "original" || style == "original_pixels" ? HudStyle::original
                    : style == "inline" ? HudStyle::in_picture : HudStyle::highres;
@@ -773,6 +794,10 @@ public:
             driver_.reset(); renderer_.reset(); release_targets();
             drain_garbage();
         } catch (...) {}
+        // This object goes only when the process ends (the static in start_scene_source), and main() ends it directly after the
+        // static destructors: the system takes the cached textures back at once. Releasing thousands of them one by one kept
+        // the process running for 4 to 10 s after its window was gone, and past 10 s the exit deadline ended it.
+        try { (void)new auto(std::move(w_content_)); (void)new auto(std::move(w_lm_content_)); } catch (...) {}
     }
     void request_recreate() { rt_pending_.store(true); }
 
@@ -780,6 +805,7 @@ public:
         if (failed_) return false;
         if (!enabled_.load(std::memory_order_acquire)) {
             picture::scene_startup.store(picture::SceneStartup::Inactive);
+            returning_.store(true, std::memory_order_relaxed);
             return false;
         }
         if (picture::scene_startup.load() == picture::SceneStartup::Inactive)
@@ -807,7 +833,10 @@ public:
             // being prepared, a system-text swap, scanouts without a capture, the driver empty), the presenter keeps the last
             // scene-renderer picture (HD, widescreen, HD HUD) instead of the 4:3 low-resolution source A; before the first
             // picture it shows black. GDL_SCENE_SCANOUT_FALLBACK=1 restores the old hand-over.
-            if (!shown && !failed_ && scanout_fallback_ == 0) shown = hold(cmd, image);
+            // Not after the player switched this source off and on (F10): its last picture is then as old as the switch, so the
+            // arcade picture they are looking at stays until the first new one.
+            if (shown && returning_.exchange(false, std::memory_order_relaxed)) update_a_suppression();
+            if (!shown && !failed_ && scanout_fallback_ == 0 && !returning_.load(std::memory_order_relaxed)) shown = hold(cmd, image);
             g_last_result.store(shown ? (row_.hold ? 5u : 0u) : row_.result, std::memory_order_relaxed);
             if (!trace_path_) return shown;
             row_.ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
@@ -1571,7 +1600,7 @@ private:
         const uint8_t* ram = ram_pool_[static_cast<size_t>(item->ram)].size() >= gdl::scene::kGuestRamSize ? ram_pool_[static_cast<size_t>(item->ram)].data() : nullptr;
         if (renderer_ && ram) {
             if (item->camera_round != camera_round_) {
-                driver_->player_camera().reset();
+                driver_->start_round();
                 camera_round_ = item->camera_round;
             }
             if (item->flush) { renderer_->flush_caches(); textures_->reset(); driver_->reset(); ++flushes_; row_.flush = 1; flushed_since_shown_ = true; }
@@ -1784,7 +1813,7 @@ private:
             if (item->readopt && build_ && build_->readopt_id == item->readopt) finish_readopt(true);
             take(std::move(item));
         }
-        if (!last_item_ || !ram_) { row_.result = 1; count_fallback(in_window); return false; }
+        if (!last_item_ || !ram_ || before_reset()) { row_.result = 1; count_fallback(in_window); return false; }
         // A level / screen change whose capture is still being prepared (more than about a frame and a half): the old scene is
         // stale, the game already draws the new one, so the arcade scanout is shown until the capture is ready, then the scene
         // cuts in (as the arcade itself cuts). Short preparations (a few ms, most flushes) keep showing the old picture.
@@ -1825,6 +1854,13 @@ private:
             }
             row_.hold = 1;
             if (in_window) ++held_;
+        }
+        // Switched on again (F10): the preparation thread first hands over the captures it had when nobody took them. They
+        // count as new above (the scanouts are counted from their preparation), but the game has swapped many frames since.
+        if (returning_.load(std::memory_order_relaxed) && live_.presents() + live_.source_a_presents() - swaps_at_capture_ >= 8) {
+            row_.result = 3;
+            count_fallback(in_window);
+            return false;
         }
         const bool new_scene = pending_submit_;
         if (pending_submit_) {
@@ -2003,6 +2039,7 @@ private:
     // the last presented picture (fallback paths draw nothing), so it is handed over exactly as the reuse path does.
     bool hold(ID3D12GraphicsCommandList* cmd, GpuImage& image) {
         if (!renderer_ || !colour_ || sampled_) return false;
+        if (before_reset()) held_image_.reset();    // the board restarts: black, as before the first picture
         const uint32_t tw = image.target_width, th = image.target_height;
         gdl::gpu::UpscaleStage* const up = image.upscale;
         const bool readable = image.inputs_readable;
@@ -2030,6 +2067,7 @@ private:
         ++scanout_holds_;
         return true;
     }
+    bool before_reset() const { return last_item_ && last_item_->sequence < g_first_capture.load(std::memory_order_acquire); }
     std::optional<GpuImage> held_image_;
     const double scanout_fallback_ = env_number("GDL_SCENE_SCANOUT_FALLBACK", 0);
     uint64_t scanout_holds_ = 0;
@@ -2215,6 +2253,8 @@ private:
     // `out` (a copy of `shown`) seen by the pane's player: their camera, the pane's zoom and projection centre.
     // previous: `shown` is the previous displayed frame (motion vectors): the player's rig pose of that frame.
     void pose_pane(gdl::scene::SceneFrame& out, const gdl::scene::SceneFrame& shown, const gdl::scene_render::split::Pane& pane, bool previous = false) const {
+        // weather, the shelter map and the reach of trap, transporter and death effects centre on this player
+        if (uint32_t(pane.player) != shown.split_owner) gdl::scene_render::split::follow_target(shown, pane.player, out.camera.target);
         const auto& eye=driver_->first_person(pane.player,previous);
         if(eye.owner()==pane.player){
             eye.project_pane(GuestRam(ram_),out,pane,width_,height_,renderer_->game_width(),previous);
@@ -2605,10 +2645,10 @@ private:
         std::shared_ptr<gdl::scene_render::SceneRenderer> installed(std::move(next));
         installed->set_retire_sink([this](std::shared_ptr<void> p) { { std::lock_guard sink_lock(queue_mutex_); garbage_.push_back(std::move(p)); } retire_cv_.notify_one(); });
         std::shared_ptr<gdl::scene_render::SceneRenderer> old_renderer;
-        std::optional<gdl::scene_render::PlayerCameraRig> saved_camera;
+        std::optional<gdl::scene_render::SceneDriver::Cameras> saved_cameras;
         {
             std::lock_guard lock(renderer_mutex_);      // brief swap only; workers hold their own shared_ptr snapshot
-            if (driver_) saved_camera = driver_->player_camera();
+            if (driver_) saved_cameras = driver_->cameras();
             driver_.reset();
             old_renderer = std::move(renderer_);
             release_targets();
@@ -2626,7 +2666,7 @@ private:
         dopt.latency_fields = latency_fields_;
         dopt.aspect = aspect;                 // the wide cull itself runs on the preparation thread
         driver_ = std::make_unique<gdl::scene_render::SceneDriver>(renderer_.get(), dopt);
-        if (saved_camera) driver_->player_camera() = *saved_camera;
+        if (saved_cameras) driver_->set_cameras(*saved_cameras);
         driver_->set_before_render(&LiveSceneSource::aliases_for_display, this);
         driver_->set_panes(&LiveSceneSource::split_pane_frame, &LiveSceneSource::split_pane_rendered, this);
         colour_ = nt.r[0]; motion_ = nt.r[1]; depth_ = nt.r[2]; layer_ = nt.r[3]; mask_ = nt.r[4];
@@ -2746,6 +2786,7 @@ private:
     std::atomic<uint32_t> content_variant_{0};
     uint32_t w_content_variant_ = 0;
     std::atomic<bool> enabled_{true};
+    std::atomic<bool> returning_{false};     // switched off since the last picture shown (F10, menu Apply)
     std::atomic<float> current_aspect_{4.0f / 3.0f};
     std::atomic<bool> created_aspect_{false};
     std::atomic<bool> current_fill_band_{false};
@@ -3488,6 +3529,7 @@ bool scene_source_frame_stats(double* gpu_ms, uint64_t* vram_used, uint64_t* vra
     return true;
 }
 
+void scene_source_board_reset() { g_first_capture.store(g_next_capture.load(std::memory_order_relaxed), std::memory_order_release); }
 void scene_source_set_title_camera(bool shown) { g_title_camera_shown.store(shown, std::memory_order_relaxed); }   // [title camera]
 
 void scene_source_apply(const std::vector<std::pair<std::string, std::string>>& variables) {

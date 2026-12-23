@@ -37,6 +37,7 @@ struct KindDef {
 };
 
 // rect first / count from atlas.json cell order
+// ("mote" and "pollen" are fine streaks along their path like the sparks: their round sprites, 51 and 66, hung in the air as glowing dots)
 inline constexpr KindDef kKinds[kKindCount] = {
     //                gravity drag  rise flutter   s0    s1   strch spin     rect cnt flags                         tint   fin  fout  bright lit     size  life  speed spread  opacity
     {"ember",       {{0.4f, 1.2f, 1.4f, 0.5f},  {1.0f, 0.35f, 0.5f, 0.0f}, {35, 4, KF_ADD | KF_VEL, 0},              {0.05f, 0.55f, 1.35f, 0.0f}}, 0.05f, 0.75f, 1.6f, 0.6f, 1.0f},
@@ -45,12 +46,12 @@ inline constexpr KindDef kKinds[kKindCount] = {
     {"smoke",       {{0.0f, 1.6f, 0.7f, 0.0f},  {0.8f, 1.9f, 0.0f, 0.3f},  {16, 4, KF_LIT, 2},                       {0.12f, 0.35f, 1.0f, 0.0f}}, 0.22f, 0.85f, 0.6f, 0.3f, 0.32f},
     {"ice_shard",   {{5.0f, 0.8f, 0.0f, 0.0f},  {1.0f, 0.8f, 0.0f, 6.0f},  {45, 4, KF_LIT, 1},                       {0.0f, 0.6f, 1.2f, 0.45f}}, 0.08f, 0.6f, 3.2f, 1.0f, 0.95f},
     {"feather",     {{0.9f, 2.6f, 0.0f, 2.0f},  {1.0f, 0.9f, 0.0f, 2.0f},  {49, 2, KF_LIT, 1},                       {0.08f, 0.6f, 1.0f, 0.25f}}, 0.11f, 1.4f, 1.6f, 0.5f, 0.95f},
-    {"mote",        {{0.0f, 1.5f, 0.9f, 0.3f},  {1.0f, 0.6f, 0.0f, 0.0f},  {51, 1, KF_ADD, 0},                       {0.15f, 0.5f, 1.4f, 0.0f}}, 0.06f, 1.0f, 0.9f, 0.4f, 1.0f},
+    {"mote",        {{0.0f, 1.5f, 0.9f, 0.3f},  {1.0f, 0.6f, 6.0f, 0.0f},  {39, 2, KF_ADD | KF_VEL, 0},              {0.10f, 0.3f, 1.1f, 0.0f}}, 0.05f, 1.0f, 0.9f, 0.4f, 1.0f},
     {"twinkle",     {{0.0f, 3.0f, 0.3f, 0.0f},  {1.0f, 0.4f, 0.0f, 1.5f},  {52, 1, KF_ADD | KF_POP, 0},              {0.0f, 0.4f, 1.6f, 0.0f}}, 0.09f, 0.45f, 1.2f, 0.4f, 1.0f},
     {"glyph",       {{0.0f, 2.0f, 0.6f, 0.2f},  {0.9f, 1.1f, 0.0f, 1.0f},  {53, 8, KF_ADD, 0},                       {0.15f, 0.55f, 1.2f, 0.0f}}, 0.10f, 0.9f, 0.8f, 0.3f, 1.0f},
     {"leaf",        {{1.0f, 2.6f, 0.0f, 2.4f},  {1.0f, 1.0f, 0.0f, 3.0f},  {61, 3, KF_LIT | KF_INTRINSIC, 1},        {0.06f, 0.6f, 1.0f, 0.15f}}, 0.10f, 1.4f, 1.8f, 0.5f, 0.95f},
     {"petal",       {{0.8f, 2.6f, 0.0f, 2.2f},  {1.0f, 1.0f, 0.0f, 2.5f},  {64, 2, KF_LIT, 1},                       {0.06f, 0.6f, 1.0f, 0.2f}}, 0.08f, 1.3f, 1.6f, 0.5f, 0.95f},
-    {"pollen",      {{0.0f, 2.0f, 0.35f, 0.8f}, {1.0f, 0.7f, 0.0f, 0.0f},  {66, 2, KF_ADD, 0},                       {0.15f, 0.5f, 1.1f, 0.0f}}, 0.05f, 1.2f, 0.7f, 0.4f, 1.0f},
+    {"pollen",      {{0.0f, 2.0f, 0.35f, 0.8f}, {1.0f, 0.7f, 6.0f, 0.0f},  {39, 2, KF_ADD | KF_VEL, 0},              {0.10f, 0.3f, 0.9f, 0.0f}}, 0.045f, 1.2f, 0.7f, 0.4f, 1.0f},
     {"rock_chip",   {{9.0f, 0.5f, 0.0f, 0.0f},  {1.0f, 0.9f, 0.0f, 8.0f},  {68, 4, KF_LIT, 2},                       {0.0f, 0.7f, 1.0f, 0.0f}}, 0.07f, 0.6f, 3.6f, 1.0f, 1.0f},
     {"lava_drip",   {{7.0f, 0.4f, 0.0f, 0.0f},  {1.0f, 0.7f, 0.6f, 0.0f},  {72, 2, KF_ADD | KF_VEL, 0},              {0.0f, 0.55f, 1.5f, 0.0f}}, 0.07f, 0.6f, 2.4f, 0.8f, 1.0f},
     {"metal_glint", {{0.0f, 4.0f, 0.0f, 0.0f},  {0.4f, 1.0f, 0.0f, 3.0f},  {74, 2, KF_ADD | KF_POP, 0},              {0.0f, 0.3f, 1.8f, 0.0f}}, 0.10f, 0.25f, 0.5f, 0.3f, 1.0f},

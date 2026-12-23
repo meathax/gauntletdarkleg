@@ -41,14 +41,18 @@ inline constexpr uint32_t kGameState = 0x8021CC00u, kRealm = 0x8021CE90u, kLevel
 
 class SoundEventTap {
 public:
-    // Reads new log entries from `ram` (guest physical RAM, little-endian) and appends them to `out`.
-    // The first call only synchronises to the current write position. Returns the number appended.
+    // Reads new log entries from `ram` (guest physical RAM, little-endian) and appends the sounds played to `out`.
+    // The first call only synchronises to the current write position, and so does the first call after the machine's
+    // state was replaced (attract demo, castle checkpoint, party state, board reset): the ring then no longer holds the
+    // entry read last, and what lies between the two positions is another session's history, not new sounds.
+    // Returns the number appended.
     size_t drain(const uint8_t *ram, size_t size, std::vector<SoundEvent> &out);
     void reset() { synced_ = false; }
 
 private:
     bool synced_ = false;
     uint32_t read_pos_ = 0;
+    uint32_t last_[3] = {};   // the ring entry before read_pos_, as it was read
 };
 
 // Optional JSONL event log (GDL_SOUND_EVENT_LOG=path) and in-process subscriber. Both are off by default;

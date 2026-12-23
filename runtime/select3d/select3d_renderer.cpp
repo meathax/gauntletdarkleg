@@ -12,6 +12,8 @@
 #include "select3d_bridge.h"
 #include "hero_rig.h"
 #include "select3d_scene.h"
+#include "../scene/hero_perform.h"
+#include "../scene/hero_perform_folder.h"
 #include "gpu/gpu_context.h"
 #include "gpu/presenter_stages.h"
 #include "scene_fsys_adapter.h"
@@ -112,6 +114,8 @@ private:
     std::unique_ptr<scene::FsysFileSource> files_;
     std::unique_ptr<scene::TextureSource> textures_;
     std::unique_ptr<HeroStore> store_;
+    scene::HeroPerformer performer_;              // the heroes' own performances
+    std::filesystem::path performer_folder_;
     std::unique_ptr<scene_render::SceneRenderer> renderer_;
     std::future<std::unique_ptr<scene_render::SceneRenderer>> job_;
     RenderSettings job_settings_{};
@@ -338,6 +342,7 @@ private:
             files_ = std::make_unique<scene::FsysFileSource>(*disk_);
             textures_ = std::make_unique<scene::TextureSource>(files_.get());
             store_ = std::make_unique<HeroStore>();
+            performer_folder_ = scene::performance_folder();
             renderer_.reset();
         }
         ensure_pipeline();
@@ -348,7 +353,8 @@ private:
         // ---- the stage: one camera, a hero per column (select3d_scene.cpp, shared with the off-screen tool)
         scene::SceneFrame f;
         Status out = status_;
-        build_stage_frame(*store_, *files_, rq.columns, renderer_->game_width(), f, out.shown_class);
+        performer_.open(scene::performances_wanted(std::getenv("GDL_HD_HEROES"), std::getenv("GDL_HERO_MOTION")) ? performer_folder_ : std::filesystem::path{});
+        build_stage_frame(*store_, *files_, rq.columns, renderer_->game_width(), f, out.shown_class, &performer_);
         out.error = store_->error();
 
         // ---- record: the scene renderer submits its own list; then the reduction to display size

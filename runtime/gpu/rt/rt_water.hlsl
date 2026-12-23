@@ -69,7 +69,7 @@ bool alpha_pass(uint inst_id, uint geo, uint prim, float2 b) {
     GeoRecord g = geos[inst_id + geo];
     if (g.tex == 0) return true;
     uint3 k = tri_indices(g, prim);
-    Texture2D t = ResourceDescriptorHeap[g.tex];
+    Texture2D t = ResourceDescriptorHeap[NonUniformResourceIndex(g.tex)];
     return t.SampleLevel(s_wrap, bary_uv(g, k, b), 0).a > g.c0.y;
 }
 
@@ -96,11 +96,11 @@ bool closest_hit(float3 o, float3 d, float tmax, out float3 radiance) {
         const float4 u1 = asfloat(vbuf.Load4(k.y * 44 + 12));
         const float4 u2 = asfloat(vbuf.Load4(k.z * 44 + 12));
         const float4 uv_all = u0 * b.x + u1 * b.y + u2 * b.z;
-        Texture2D t = ResourceDescriptorHeap[g.tex];
+        Texture2D t = ResourceDescriptorHeap[NonUniformResourceIndex(g.tex)];
         albedo = t.SampleLevel(s_wrap, (uv_all.xy * g.uvx.xy + g.uvx.zw) * g.uvs, 2).rgb;
         uv2 = uv_all.zw * g.lms;
     } else if (g.tex != 0) {
-        Texture2D t = ResourceDescriptorHeap[g.tex];
+        Texture2D t = ResourceDescriptorHeap[NonUniformResourceIndex(g.tex)];
         albedo = t.SampleLevel(s_wrap, bary_uv(g, k, b2), 2).rgb;
     } else if (g.lm != 0) {
         uv2 = (vtx_uv2(k.x) * b.x + vtx_uv2(k.y) * b.y + vtx_uv2(k.z) * b.z) * g.lms;
@@ -112,7 +112,7 @@ bool closest_hit(float3 o, float3 d, float tmax, out float3 radiance) {
     float3 light_term;
     uint mode = (uint)g.c0.z;
     if (g.lm != 0) {
-        Texture2D l = ResourceDescriptorHeap[g.lm];
+        Texture2D l = ResourceDescriptorHeap[NonUniformResourceIndex(g.lm)];
         light_term = l.SampleLevel(s_clamp, uv2, 0).rgb;
         if (idx0.y != 0) {
             float y = max(max(light_term.r, light_term.g), light_term.b);

@@ -52,6 +52,7 @@
 #ifdef GDL_HAS_SDL
 #include "platform.h"
 #include "bestiary/companion_forms.h"
+#include "bestiary/scripted_forms.h"
 #include "hero_roster.h"
 #include "code_char_art.h"
 #include "ui/hero_overlay.h"
@@ -287,6 +288,11 @@ static uint32_t guest_half(const gdl::Machine &machine,uint32_t address) {
     if(offset+2<=machine.ram.size())std::memcpy(&value,machine.ram.data()+offset,2);
     return value;
 }
+// The arcade's start-up (GameInit, src/game/game_main.c) has listed the realms' data files: WorldDataOpen 0x8004E868
+// allocated their buffer (G_WORLD_DATA_BUF, 0 from a board reset on). START held before that makes GameInit's own
+// AttractStart(0x8000) go to the high scores, which loads the next demo's world at once: the game stops with
+// "No world data: test" until the watchdog reboots the board, 13 s later.
+static bool board_started(const gdl::Machine &machine) {return guest_word(machine,0x80191E0Cu)!=0;}
 // The PC title menu draws the logo itself: while it shows, the attract's own LOGO_B blit (AttractLogoShow
 // 0x80080B70, G_ATR_LOGO 0x80155638, hidden byte +4 as the game's own HUD toggles use) is hidden and the
 // "FREE"/"PLAY" strings CreditsDraw 0x80018530 prints read empty. Both come back the moment the menu is gone
@@ -358,7 +364,8 @@ static void retire_unseated_heroes(gdl::Machine &machine,std::uint16_t unseated)
 // minus one; ioasic_800d1d08 / 800d1c5c in the original program).
 static uint32_t game_status(const gdl::Machine &machine,bool booting,unsigned departing=0) {
     const uint32_t state=guest_word(machine,0x8021CC00u),in_game=guest_word(machine,0x8021CC44u);
-    const bool attract=state>=0x8000u&&state<=0x8008u;
+    // GameInit already runs in state 0x8002, before there is an attract: START must wait for the end of the start-up.
+    const bool attract=state>=0x8000u&&state<=0x8008u&&board_started(machine);
     uint32_t status=gdl::Platform::StatusValid;
     for(unsigned p=0;p<4;++p) {
         const uint32_t player=guest_word(machine,0x8021E3F0u+p*0x964u+0xC8u);
@@ -372,6 +379,7 @@ static uint32_t game_status(const gdl::Machine &machine,bool booting,unsigned de
         if(joined&&player==1&&(state&0xC000u)==0x4000u)status|=0x10u<<p;
     }
     if(attract&&!booting)status|=gdl::Platform::StatusAttractReady;
+    if(booting)status|=gdl::Platform::StatusBooting;
     if(in_game&&(state&0xC000u)==0x4000u)status|=gdl::Platform::StatusGameRunning;
     if(guest_word(machine,0x8020E1E8u)&0xFFu) {
         const uint32_t pricing=guest_word(machine,0x8020E214u),mask=guest_word(machine,0x8020E20Cu);
@@ -908,7 +916,7 @@ class LiveInput {
             companions_->update(cycles,slots,pads,act,reserved,orders);
             ai_seats=act.seats;
             if(gdl::pc_menu_host_info().gpu_pipeline)
-                companion_forms_.refresh(slots,ai_seats,gdl::pc_menu_host_info().disk_image);
+                companion_forms_.refresh(slots,ai_seats,gdl::pc_menu_host_info().disk_image,act.leaving);
             // When smooth analog is on, let AI companions' continuous 360-degree stick
             // vectors drive movement (analog_movement ignores stick axes if digital
             // directional bits remain set). Menu/select states keep x=y=0.
@@ -1419,11 +1427,15 @@ public:
                 applied_network_tick_=target;applied_network_valid_=true;
             }
             // Every peer: an AI hero the first checkpoint still held gets nobody's controls until it is out.
+            auto pads=pending_pads_;
             if(left_over_&=uint8_t(guest_word(machine,0x8021CC44u)&15u)) {
-                auto pads=pending_pads_;
                 for(unsigned p=0;p<4;++p)if((left_over_>>p)&1u)pads[p]={};
                 input=network_inputs(pads);
             }
+            input.code_characters=gdl::code_characters::network_mask(gdl::code_characters::state(),pads);
+            // Nobody's buttons reach a board that is still starting (board_started): a player pressing START while the
+            // party loads crashed and rebooted the game on every PC. Every peer reads the same memory at this tick.
+            if(!board_started(machine))input=network_inputs({});
             gdl::fp::party_aim.apply(pending_pads_,guest_seated_ & ~left_over_);
         } else {
             gdl::fp::party_aim={};
@@ -1560,10 +1572,12 @@ public:
         cout_=std::make_unique<TeeBuffer>(out_,file_,mutex_);
         cerr_=std::make_unique<TeeBuffer>(err_,file_,mutex_);
         std::cout.rdbuf(cout_.get());std::cerr.rdbuf(cerr_.get());
+        std::cout<<std::nounitbuf;   // main() asked for a flush after every "<<": the tee sends each line at its end, once
     }
     ~SessionLog() {
         std::cout.flush();std::cerr.flush();   // a last line without an end
         if(cout_)std::cout.rdbuf(out_);
+        std::cout<<std::unitbuf;
         if(cerr_)std::cerr.rdbuf(err_);
     }
 private:
@@ -1858,6 +1872,9 @@ static void wipe_saves(gdl::Machine &machine,PlaySaves &saves) {
     if(!g_new_game_hero.empty()){
         const auto created=gdl::profile::create(g_new_game_hero);
         if(!created.ok)throw std::runtime_error(created.error);
+#if defined(GDL_HAS_SDL)
+        gdl::achievements::tracker().forget_hero(created.hero.name);
+#endif
         g_new_game_hero.clear();
     }
     gdl::profile_play::clear_seats();gdl::profile_play::reset_tracking();
@@ -2388,7 +2405,21 @@ int gdl_main(int argc,char **argv) {
         // changing its command line (which would leave play mode).
         if(!settings_given)if(const char *override_path=std::getenv("GDL_SETTINGS_FILE"))if(*override_path)settings_path=override_path;
         const bool settings_file_missing=!std::filesystem::exists(std::filesystem::u8path(settings_path));
-        gdl::PcSettings settings=gdl::PcSettings::load(settings_path);
+        gdl::PcSettings settings;
+        try{settings=gdl::PcSettings::load(settings_path);}
+        catch(const std::exception &refused) {
+            // The player's own file: one bad value (a hand edit, another build's file, a file damaged by a power cut) must not
+            // stop the game from starting. The good lines are used, the original is kept beside it, and the next save in
+            // the options writes a clean file. Tools given a settings file still refuse it.
+            if(!play)throw;
+            std::vector<std::string> skipped;
+            settings=gdl::PcSettings::load_repaired(settings_path,skipped);   // throws when the file cannot be read at all
+            const auto file=std::filesystem::u8path(settings_path);auto kept=file;kept+=".rejected";
+            std::error_code ec;std::filesystem::copy_file(file,kept,std::filesystem::copy_options::overwrite_existing,ec);
+            std::cout<<"Settings: "<<refused.what()<<". "<<skipped.size()<<" line(s) left out, the other settings are used"
+                     <<(ec?std::string():"; the original file is kept as "+settings_path+".rejected")<<std::endl;
+            for(size_t n=0;n<skipped.size()&&n<20;++n)std::cout<<"Settings: skipped "<<skipped[n]<<std::endl;
+        }
         phase("settings_loaded");
         // Options extras: the first-start quality detection runs only when no enhancement choice was ever saved: no settings
         // file yet, or one that says quality_source=default (a file written before that key existed is the player's choice).
@@ -3271,6 +3302,17 @@ int gdl_main(int argc,char **argv) {
         std::unique_ptr<LiveInput> input;
         if(platform)input=std::make_unique<LiveInput>(*platform,settings.joystick_mode=="49way",bool(replay));
         if(input&&!replay)input->set_companions(gdl::make_companions(machine.ram.data(),machine.ram.size()));   // runtime/companions.h
+        // Pictures of a scripted run show the real bodies (runtime/bestiary/scripted_forms.h).
+        if(platform&&replay)gdl::bestiary::scripted.load=[](int id)->gdl::bestiary::Body{
+            std::string reason;
+            try {
+                gdl::FsysDisk disk(gdl::pc_menu_host_info().disk_image);
+                gdl::scene::FsysFileSource files(disk);
+                if(auto model=gdl::bestiary::load_playable(files,id,reason))return model;
+            } catch(const std::exception& e){reason=e.what();}
+            std::cerr<<"Scripted form "<<gdl::bestiary::roster[id].key<<" unavailable: "<<reason<<"\n";
+            return {};
+        };
         // A game the player started takes the foreground. Scripted runs (any
         // diagnostic option, even with --play) must not take it from the user.
         if(platform&&play&&implicit_play&&!platform->waiting_for_first_frame())platform->request_focus();
@@ -3677,7 +3719,7 @@ int gdl_main(int argc,char **argv) {
         };
         // Waits (a party is being synchronised, the game is closing) for the preparer instead of polling from the game loop.
         const auto stale_castle_wait=[&] {
-            while(std::chrono::steady_clock::now()<stale_deadline) {
+            while(std::chrono::steady_clock::now()<stale_deadline&&!input->stopped()) {
                 if(castle_cache.stored_key()==castle_cache.key)return true;
                 if(!gdl::castle_pending_active(castle_cache.file,castle_cache.key)||
                    gdl::castle_pending_quiet_seconds(castle_cache.file)>gdl::kCastlePendingQuietLimit)return castle_cache.stored_key()==castle_cache.key;
@@ -3789,6 +3831,9 @@ int gdl_main(int argc,char **argv) {
                     // memories were written to them: the checkpoint is stored for exactly the saves it contains. The next
                     // start makes its own key from the files it finds, so anything saved after this moment only means a miss.
                     const auto began=std::chrono::steady_clock::now();
+                    // The title's own writes are taken back first, as for a party: this process alone knows how to undo them, and
+                    // the next start, which restores this state, never showed the game's FREE PLAY and logo again.
+                    hide_attract_extras(machine,false);
                     try {
                         if(castle_write.valid())castle_write.get();
                         const bool party=g_online_saves_held.load()||platform->multiplayer_active()||platform->multiplayer_launched();
@@ -3872,6 +3917,10 @@ int gdl_main(int argc,char **argv) {
                     // Keep host and guest on identical arcade/multiplayer console rules on tick 0 after sync
                     // before the first poll_guest() runs, preventing instant RAM/clock divergence.
                     g_console_style=ConsoleStyle{};
+                    // The select screen's hooks too: this PC's own cheat and code character switches stay out until the
+                    // first tick's pads set the party's (no pad of the neutral first ticks carries one).
+                    gdl_cheat_turbo_reset();gdl_cheat_unlock_characters=0;
+                    gdl_code_characters=0;gdl::code_characters::companion_choices={};
                     // The party plays the arcade's 4:3 screen rules on every PC: take this PC's widescreen gameplay
                     // out of guest memory before the checkpoint is captured (host) or replaced (guest).
                     hold_widescreen_gameplay(machine,true);
@@ -3881,7 +3930,10 @@ int gdl_main(int argc,char **argv) {
                     hide_attract_extras(machine,false);
                     g_fast_boot.store(false);            // the party's state is past any boot; this PC's boot helper must not write into it
                     const bool already_in_party=g_online_saves_held.load();
-                    hold_local_saves(machine,play_saves);
+                    // Saves that cannot be written now are tried again when the state is captured or loaded: a failure there
+                    // ends this PC's part in the party (checkpoint_work reports it), not the game.
+                    try{hold_local_saves(machine,play_saves);}
+                    catch(const std::exception& e){std::cerr<<"Multiplayer: "<<e.what()<<'\n';}
                     bool loaded_remote=false;
                     gdl_hardware_set_party_video(1);   // before the state is saved or loaded: one pixel statistics mode for the party
                     gdl::profile_play::cancel_move();
@@ -3905,6 +3957,7 @@ int gdl_main(int argc,char **argv) {
                                  <<(at==n&&again.size()==size?"identical":"first difference at byte "+std::to_string(at))<<std::endl;
                     };
                     const auto capture_party=[&]{
+                        hold_local_saves(machine,play_saves);
                         // Every player has their own camera online (runtime/splitscreen.h party_*): the split hooks run
                         // on every PC from this checkpoint on, their host-side state travelling behind the machine state.
                         gdl::splitscreen::party_begin(machine.ram.data());
@@ -3927,6 +3980,7 @@ int gdl_main(int argc,char **argv) {
                         bytes.insert(bytes.end(),head,head+8);
                         for(unsigned i=0;i<8;++i)bytes.push_back(uint8_t(console.saved_ra>>(8*i)));
                         for(unsigned i=0;i<4;++i)bytes.push_back(uint8_t(name>>(8*i)));
+                        gdl_enemy_contact_reset();   // a slide between its two hooks is not in the state: dropped on every PC
                         input->reset_network_clock();gdl::profile_play::reset_tracking();
                         input->clear_offline_companions();
                         return bytes;
@@ -3945,12 +3999,14 @@ int gdl_main(int argc,char **argv) {
                         uint32_t split_size=0;for(unsigned i=0;i<4;++i)split_size|=uint32_t(bytes[end-4+i])<<(8*i);
                         if(size_t(split_size)+4>end)throw std::runtime_error("the party's game state is from a different build");
                         end-=4+size_t(split_size);
+                        hold_local_saves(machine,play_saves);
                         machine.load_network_state(std::vector<uint8_t>(bytes.begin(),bytes.begin()+std::ptrdiff_t(end)));
                         loaded_remote=true;
                         verify_party(bytes,end);
                         if(!gdl::splitscreen::party_load(bytes.data()+end,split_size))throw std::runtime_error("the party's split screen state is from a different build");
                         gdl::console::set_party_state(console);
                         gdl::console::set_code_name_pending(int(int32_t(name)));
+                        gdl_enemy_contact_reset();
                         input->set_left_over_companions(t[7]);input->clear_offline_companions();
                         input->reset_network_clock();gdl::profile_play::reset_tracking();
                     };
@@ -3986,6 +4042,9 @@ int gdl_main(int argc,char **argv) {
                 if(!(forced_now||watchdog||reset_vector||menu_exit)||!native_boot||elf_file.empty()||board_resets>=1000)return r;
                 ++board_resets;
                 gdl::splitscreen::board_reset(machine.ram.data(),machine.ram.size());   // nothing of a split session reaches the new boot
+#ifdef _WIN32
+                gdl::gpu::scene_source_board_reset();   // nor does the picture of the level that ran
+#endif
                 gdl::companion_teleport::clear_shared();
 #ifdef GDL_HAS_SDL
                 // A reset while a display-only machine is in place (the previous castle checkpoint, an attract demo) must
@@ -4114,6 +4173,9 @@ int gdl_main(int argc,char **argv) {
             std::chrono::steady_clock::time_point restart_deadline{};
             machine.host_poll=[&,pacing_sleep,wall_origin=wall_start,cycle_start=uint64_t(cycle_start),fast_boot_armed=false,boot_gate=gdl::AttractBootGate{},fast_boot_start=uint64_t(0),attract_director=[&]{gdl::AttractDirector d;d.trust_next=flyover_boot;return d;}()]() mutable {
                 static unsigned split_wait=0;   // polls this party start has waited for split screen to end
+                // A party that began during a fast boot ended it elsewhere: the next one starts its own gate and time limit
+                // (with the old ones it gave up at once, and the arcade's start-up screens ran in full view).
+                if(!g_fast_boot.load(std::memory_order_relaxed))fast_boot_armed=false;
                 const bool party_syncing=platform->multiplayer_synchronizing();
                 if(!party_syncing)split_wait=0;   // also after a start that was called off: the next one starts over
                 if(party_syncing) {
@@ -4427,6 +4489,7 @@ int gdl_main(int argc,char **argv) {
                     platform->set_movie_shown(movie);
                     if(!attract_demo_active)hero_roster_poll(machine);   // hero panels / saved-hero cards (read only)
                     gdl::achievements::tracker().set_player_mask(platform->local_human_seats());
+                    gdl::achievements::tracker().set_character_cheat(gdl_cheat_unlock_characters!=0);
                     if(play&&!attract_demo_active)gdl::achievements::tracker().poll([&](uint32_t a){return guest_word(machine,a);});   // read only
                     if(play&&!attract_demo_active)gdl::kill_sound_tracker().poll([&](uint32_t a){return guest_word(machine,a);});      // read only
                     hide_attract_extras(machine,g_hide_attract_extras.load(std::memory_order_relaxed)&&
@@ -4460,8 +4523,12 @@ int gdl_main(int argc,char **argv) {
                         g_players_joined.store(guest_word(machine,0x8021CC44u)&0xFu,std::memory_order_relaxed);
                         // Disconnect can drop the service flags before the local board has been restored.
                         // Never treat the other party members as local heroes during that gap.
-                        if(!attract_demo_active&&(online||!g_online_saves_held.load()))
-                            profile_capture(machine,online?(1u<<(platform->multiplayer_local_player()&3u)):0xFu);
+                        // The network thread can end the party between two of these calls, and then the seat reads as player 1
+                        // (the host's): the seat counts only while the party is still up after it was read.
+                        const unsigned own=1u<<(platform->multiplayer_local_player()&3u);
+                        const bool still_online=platform->multiplayer_active()||platform->multiplayer_launched();
+                        if(!attract_demo_active&&(online?still_online:!g_online_saves_held.load()))
+                            profile_capture(machine,online?own:0xFu);
                     }
                     const uint32_t state=guest_word(machine,0x8021CC00u);
                     if(log_game_state&&state!=last_game_state){last_game_state=state;std::cout<<"Game state 0x"<<std::hex<<state<<std::dec<<" at game time "<<double(machine.ctx.cycles)/250000000.0<<" s"<<std::endl;}
@@ -4975,7 +5042,7 @@ int gdl_main(int argc,char **argv) {
                 // Saving and reporting; other stops may show an error box, which waits for the player.
                 if(result.kind=="user_exit")arm_exit_deadline(180000,3,"saving the game");
                 else g_exit_deadline_ms.store(std::numeric_limits<long long>::max());
-            }catch(...){input->request_stop();if(simulation.valid())simulation.wait();throw;}
+            }catch(...){input->request_stop();arm_exit_deadline(30000,3,"stopping the game");if(simulation.valid())simulation.wait();throw;}
         }else
 #endif
         result=run_with_board_resets();
@@ -5091,6 +5158,9 @@ int gdl_main(int argc,char **argv) {
     }catch(const std::exception&e){
         std::cerr<<"ERROR: "<<e.what()<<"\n";
         gdl::background_children_stop();
+        // The box waits for the player: a deadline armed while the game was stopping or saving would end the process
+        // (and the message) under it. main() arms the next one.
+        g_exit_deadline_ms.store(std::numeric_limits<long long>::max());
 #ifdef GDL_HAS_SDL
         if(error_box&&!std::getenv("GDL_NO_MESSAGE_BOX")&&!std::getenv("RECOMPLAUNCHER"))gdl::Platform::show_error("Gauntlet Dark Legacy",e.what());
 #endif

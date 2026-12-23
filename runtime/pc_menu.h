@@ -118,6 +118,12 @@ void pc_menu_sync_companions(PcSettings &s,const std::string &key);
 // Revert tab / Restore defaults for this tab: copies the options shown on tab `tab` (0 General, 1 Enhancements, 2 Audio,
 // 3 Controls, including their companion keys) from `from` into `to` and nothing else. False for a tab without options.
 bool pc_menu_copy_tab(PcSettings &to,const PcSettings &from,int tab);
+// Binds player `player`'s action to a keyboard key (SDL name) or controller token, empty to clear it, and returns what the
+// menu says about it. The same input on another action of that player is swapped; on a cabinet switch (operator test F2,
+// service credit 9, which every press would also pull) the switch gives it up; on another player it stays and is reported.
+std::string pc_menu_bind(PcSettings &s,unsigned player,unsigned action,bool gamepad,const std::string &value);
+// Keys the program itself uses in the game: F1 and Escape (menu), F8 (diagnostics), F10 (stock arcade view).
+bool pc_menu_reserved_key(const std::string &scancode_name);
 // True when the options of tab `tab` differ between `a` and `b`.
 bool pc_menu_tab_differs(const PcSettings &a,const PcSettings &b,int tab);
 struct PcMenuCallbacks {

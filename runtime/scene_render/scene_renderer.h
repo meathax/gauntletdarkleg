@@ -326,7 +326,7 @@ struct RenderStats {
     uint32_t rt_world_hyst = 0, rt_world_capdrop = 0, rt_world_deferred = 0;   // kept by hysteresis / cut by the instance cap / records deferred by the build budget (this frame)
     uint64_t rt_world_bytes = 0, rt_blas_bytes = 0;
     uint32_t rt_churn = 0;     // GDL_SCENE_RT_CHURN=1: objects that entered or left the acceleration structure since the previous frame
-    uint64_t static_vertex_bytes = 0, static_index_bytes = 0;     // used of the static geometry buffers (64 MiB / 32 MiB)
+    uint64_t static_vertex_bytes = 0, static_index_bytes = 0;     // used of the static geometry buffers (128 MiB / 32 MiB)
     double rt_as_ms = 0, rt_trace_ms = 0, rt_denoise_ms = 0, rt_composite_ms = 0;
     double rt_volume_ms = 0, rt_contact_ms = 0, rt_volume_apply_ms = 0;   // froxel fog, contact rays + filter, apply pass
     // Path tracing: tier in use (0 = off), GPU ms of the light grid + radiance cache update, sample budget (0.35..1), lights of the frame

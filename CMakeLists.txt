@@ -315,22 +315,23 @@ if(GDL_BUILD_GAME)
   # HD HUD textures over the arcade (Voodoo) picture in the SDL presenter (Linux): runtime/hud_overlay.h.
   target_sources(gdl_port PRIVATE runtime/hud_overlay.cpp)
   # Live scene capture and recorder (GDL_SCENE_RECORD=<file>). Linked as objects: scene_record.cpp registers itself from a static object.
-  add_library(gdl_scene_record OBJECT runtime/scene/scene_capture.cpp runtime/scene/scene_geometry.cpp runtime/scene/scene_gore.cpp runtime/scene/scene_limbs.cpp runtime/scene/scene_live.cpp runtime/scene/scene_stream.cpp runtime/scene/scene_record.cpp)
+  add_library(gdl_scene_record OBJECT runtime/scene/scene_capture.cpp runtime/scene/scene_geometry.cpp runtime/scene/scene_gore.cpp runtime/scene/scene_limbs.cpp runtime/scene/scene_live.cpp runtime/scene/scene_stream.cpp runtime/scene/scene_record.cpp runtime/scene/ram_tape.cpp)
   set_target_properties(gdl_scene_record PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON)
   if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
     target_compile_options(gdl_scene_record PRIVATE -fno-math-errno)
   endif()
   target_sources(gdl_port PRIVATE $<TARGET_OBJECTS:gdl_scene_record>)
   if(WIN32) # source B live (GDL_SCENE_SOURCE=1), docs/gpu_live.md
-      add_library(gdl_scene_source OBJECT runtime/gpu/scene_source.cpp runtime/gpu/scene_preview_capture.cpp runtime/scene_render/scene_driver.cpp runtime/scene_render/scene_renderer.cpp runtime/scene_render/scene_material.cpp runtime/scene_render/scene_state.cpp runtime/scene/scene_interp.cpp)
+      add_library(gdl_scene_source OBJECT runtime/gpu/scene_source.cpp runtime/gpu/scene_preview_capture.cpp runtime/scene_render/scene_driver.cpp runtime/scene_render/scene_renderer.cpp runtime/scene_render/scene_material.cpp runtime/scene_render/scene_state.cpp runtime/scene/scene_interp.cpp runtime/scene/mesh_round.cpp)
     target_include_directories(gdl_scene_source PRIVATE runtime runtime/gpu runtime/scene runtime/scene_render)
+    target_sources(gdl_scene_source PRIVATE runtime/scene/hero_perform.cpp)   # the heroes' own performances
     set_target_properties(gdl_scene_source PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON)
     if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
       target_compile_options(gdl_scene_source PRIVATE -fno-math-errno)
     endif()
     target_sources(gdl_port PRIVATE $<TARGET_OBJECTS:gdl_scene_source>)
     # select3d: the hero renderer registers itself with the presenter from a static object (linked as objects)
-    add_library(gdl_select3d_renderer OBJECT runtime/select3d/select3d_renderer.cpp runtime/select3d/hero_rig.cpp runtime/select3d/select3d_scene.cpp)
+    add_library(gdl_select3d_renderer OBJECT runtime/select3d/select3d_renderer.cpp runtime/select3d/hero_rig.cpp runtime/select3d/hero_rig_perform.cpp runtime/select3d/select3d_scene.cpp)
     target_include_directories(gdl_select3d_renderer PRIVATE runtime runtime/gpu runtime/scene runtime/scene_render runtime/select3d)
     set_target_properties(gdl_select3d_renderer PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON)
     target_sources(gdl_port PRIVATE $<TARGET_OBJECTS:gdl_select3d_renderer>)
@@ -641,9 +642,10 @@ if(GDL_BUILD_TESTS)
     # select3d through the offscreen Direct3D 12 presenter: the OverlayTextureSource hook and, given the disk image, the
     # hero renderer itself (gdl_select3d_presenter_tests roms/gauntdl.img). Skips without a Direct3D 12 device.
     add_executable(gdl_select3d_presenter_tests tests/select3d_presenter_tests.cpp runtime/select3d/select3d_renderer.cpp
-        runtime/select3d/hero_rig.cpp runtime/select3d/select3d_scene.cpp runtime/scene_render/scene_renderer.cpp
+        runtime/select3d/hero_rig.cpp runtime/select3d/hero_rig_perform.cpp runtime/scene/hero_perform.cpp runtime/select3d/select3d_scene.cpp runtime/scene_render/scene_renderer.cpp
         runtime/scene_render/scene_material.cpp runtime/scene_render/scene_state.cpp runtime/scene/scene_capture.cpp
-        runtime/scene/scene_geometry.cpp runtime/scene/scene_gore.cpp runtime/scene/scene_limbs.cpp runtime/fsys.cpp)
+        runtime/scene/scene_geometry.cpp runtime/scene/mesh_round.cpp runtime/scene/scene_interp.cpp runtime/scene/scene_gore.cpp runtime/scene/scene_limbs.cpp
+        runtime/fsys.cpp)
     target_include_directories(gdl_select3d_presenter_tests PRIVATE runtime runtime/gpu runtime/scene runtime/scene_render runtime/select3d)
     set_target_properties(gdl_select3d_presenter_tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON)
     target_link_libraries(gdl_select3d_presenter_tests PRIVATE gdl_voodoo_device gdl_select3d_core d3d12 dxgi dxguid d3dcompiler_47)
@@ -651,6 +653,13 @@ if(GDL_BUILD_TESTS)
       target_link_libraries(gdl_select3d_presenter_tests PRIVATE gdl_texture_webp)
     endif()
     add_test(NAME select3d_presenter COMMAND gdl_select3d_presenter_tests)
+    # The presenter's swap chain (made again when frame generation is switched, display found behind a proxy chain) on a
+    # hidden window, and colour assist in the ambient light. Skips without a Direct3D 12 device.
+    add_executable(gdl_presenter_tests tests/presenter_tests.cpp)
+    target_include_directories(gdl_presenter_tests PRIVATE runtime runtime/gpu)
+    set_target_properties(gdl_presenter_tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON)
+    target_link_libraries(gdl_presenter_tests PRIVATE gdl_voodoo_device d3d12 dxgi dxguid d3dcompiler_47 user32)
+    add_test(NAME presenter COMMAND gdl_presenter_tests)
   endif()
   if(TARGET gdl_texture_webp)
     # HD texture packs naming .webp images (texture_cache.h): exact lossless round trip, 8x HUD lettering, size gate.
@@ -1021,6 +1030,10 @@ if(GDL_BUILD_TESTS)
   target_include_directories(gdl_destruction_tests PRIVATE runtime)
   target_compile_features(gdl_destruction_tests PRIVATE cxx_std_20)
   add_test(NAME destruction COMMAND gdl_destruction_tests)
+  add_executable(gdl_mesh_round_tests runtime/scene/mesh_round_tests.cpp runtime/scene/mesh_round.cpp)
+  target_include_directories(gdl_mesh_round_tests PRIVATE runtime/scene)
+  target_compile_features(gdl_mesh_round_tests PRIVATE cxx_std_20)
+  add_test(NAME mesh_round COMMAND gdl_mesh_round_tests)
   add_executable(gdl_scene_interpolation_tests
     tests/scene_interpolation_tests.cpp
     runtime/scene/scene_capture.cpp
@@ -1043,7 +1056,9 @@ if(GDL_BUILD_TESTS)
     target_include_directories(gdl_particle_shader_tests PRIVATE runtime runtime/scene runtime/scene_render)
     target_link_libraries(gdl_particle_shader_tests PRIVATE d3dcompiler_47)
     add_test(NAME scene_particle_shader COMMAND gdl_particle_shader_tests)
-    add_executable(gdl_scene_fx_tests tests/scene_fx_tests.cpp)
+    # the debris of the filmed explosions lies on the level's real floor (scene/gore_ground.h)
+    add_executable(gdl_scene_fx_tests tests/scene_fx_tests.cpp runtime/scene/scene_capture.cpp runtime/scene/scene_geometry.cpp
+        runtime/scene/scene_gore.cpp runtime/scene/scene_limbs.cpp)
     target_include_directories(gdl_scene_fx_tests PRIVATE runtime runtime/scene runtime/scene_render)
     target_compile_features(gdl_scene_fx_tests PRIVATE cxx_std_20)
     target_link_libraries(gdl_scene_fx_tests PRIVATE d3d12 dxgi dxguid d3dcompiler_47)
@@ -1096,6 +1111,11 @@ if(GDL_BUILD_TESTS)
   target_include_directories(gdl_enemy_contact_tests PRIVATE runtime)
   set_target_properties(gdl_enemy_contact_tests PROPERTIES CXX_STANDARD 20)
   add_test(NAME enemy_contact COMMAND gdl_enemy_contact_tests)
+  # Every hooked guest instruction against the fast blocks of this translation.
+  add_executable(gdl_hook_coverage_tests tests/hook_coverage_tests.cpp)
+  target_include_directories(gdl_hook_coverage_tests PRIVATE runtime)
+  set_target_properties(gdl_hook_coverage_tests PROPERTIES CXX_STANDARD 20)
+  add_test(NAME hook_coverage COMMAND gdl_hook_coverage_tests "${GDL_GENERATED_DIR}")
   add_executable(gdl_cheats_tests tests/cheats_tests.cpp)
   target_link_libraries(gdl_cheats_tests PRIVATE gdl_settings)
   set_target_properties(gdl_cheats_tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON)

@@ -374,12 +374,13 @@ float3 water_sky(float3 R, float3 up, float3 to_light) {
 // transparent border, so composite them as premultiplied colour.
 float4 water_mirror(int2 px, float3 P, float3 ng, float3 n) {
     if (!(flags & F_WATER) || dot(ng, world_y.xyz) < 0.96) return 0;
-    const float dy = abs(world_y.w + dot(P, world_y.xyz) - relief.z);
-    if (dy > 0.25 + P.z * 0.001) return 0;
+    // (a soft limit: K1's two water levels lie 0.3 apart, and at a hard cut the rounding of the depth switched the mirror on and off row by row)
+    const float dy = abs(world_y.w + dot(P, world_y.xyz) - relief.z) - P.z * 0.001;
+    if (dy > 0.60) return 0;
     const float2 bend = (n.xy - ng.xy) * float2(0.026, -0.038);
     const float2 screen_uv = (float2(px) + 0.5) / rt.xy + bend * float2(rt.y / rt.x, 1.0);
     const float2 uv = 0.5 + (screen_uv - 0.5) * mirror_scale;
-    return ripple_map.SampleLevel(s_cc, uv, 0);
+    return ripple_map.SampleLevel(s_cc, uv, 0) * (1.0 - smoothstep(0.25, 0.60, dy));
 }
 
 // The acceleration structure uses simplified character proxies. Preserve
@@ -655,6 +656,17 @@ float4 ocean_resolve(int2 px, float4 ws, int2 sp) {
     }
     const float reflectance = water_reflectance(fres, max(mirror.a, rr.a));
     float3 col = lerp(refracted, refl, reflectance) + spec;
+    // the far end of a lake (ocean_z.w = where the painted mountains stand): seen edge-on it mirrors only their foot. The waves and the hue of
+    // the water fade into that colour, so the shore line is a change of texture, not a hard teal rim
+    if (ocean_z.w > 0.0) {
+        const float far_k = smoothstep(0.58, 0.98, length(wxz) / ocean_z.w);
+        const float3 grey = dot(performance.yzw, float3(0.30, 0.45, 0.25));
+        const float swell = clamp((dot(n, L) - dot(ng, L)) * 1.6, -0.22, 0.30) + 0.24 * (0.6 * m1 + 0.4 * lane - 0.5);
+        // (it keeps some of the sea's own hue until the last stretch before the shore)
+        const float3 tone = lerp(lerp(performance.yzw, grey, 0.35), hue * grey * 1.25, 0.50 * (1.0 - far_k * far_k));
+        const float3 foot = tone * 0.80 * (1.0 + swell * (1.0 - 0.55 * far_k));
+        col = lerp(col, foot, far_k * (0.55 + 0.45 * far_k));
+    }
     if (relief.w > 2.5 && relief.w < 7.5) {       // test outputs: 3 reflection, 4 what is seen through the water, 5 fresnel, 6 thickness, 7 sun glitter
         const float dbg = relief.w;
         return float4(dbg < 3.5 ? refl : dbg < 4.5 ? refracted : dbg < 5.5 ? reflectance.xxx : dbg < 6.5 ? float3(path, path, path) / 8.0 : spec, 1.0);
@@ -945,7 +957,13 @@ float PSDownDepthMS(float4 pos : SV_Position) : SV_Depth {
 }
 float4 PSRatio(float4 pos : SV_Position) : SV_Target0 {
     float3 e = post_col.Load(int3(pos.xy, 0)).rgb, b = post_mv.Load(int3(pos.xy, 0)).rgb;
-    return float4(saturate(e / max(b, 1.0 / 255.0)), 1.0);
+    float3 r = saturate(e / max(b, 1.0 / 255.0));
+    // a channel with only a few codes left cannot tell its ratio (the red of a teal sea: smoke over it turned violet); it takes the grey one
+    if (finish.w > 0.5) {
+        const float3 grey = float3(0.2126, 0.7152, 0.0722);
+        r = lerp(saturate(dot(e, grey) / max(dot(b, grey), 1.0 / 255.0)).xxx, r, smoothstep(0.06, 0.22, b));
+    }
+    return float4(r, 1.0);
 }
 float4 PSSmooth(float4 pos : SV_Position) : SV_Target0 {
     // 5 x 5 taps with half weight at the ends: every phase of the 4 x 4 dither cell gets the same weight

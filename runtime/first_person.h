@@ -6,7 +6,6 @@
 #include <atomic>
 #include <cmath>
 #include <cstdint>
-#include <mutex>
 
 namespace gdl::fp {
 // The UI owns selection. Only a displayed, controllable view can steer the
@@ -14,17 +13,7 @@ namespace gdl::fp {
 // Masks use guest player numbers, independent of controller or pane order.
 inline std::atomic<unsigned> requested{0}, active{0}, available{0};
 struct View {
-    std::atomic<float> yaw{0}, pitch{0}, cx{.5f}, cy{.5f}, height{1}, aim_offset{0};
-    std::atomic<float> aim_x{0}, width{1};
-    // The guest publishes a world point. Only the display reads it.
-    std::mutex lock;
-    std::array<float,3> point{};
-    bool targeted=false;
-    void target(const std::array<float,3>* pos){
-        std::lock_guard guard(lock);
-        targeted=pos!=nullptr;
-        if(pos)point=*pos;
-    }
+    std::atomic<float> yaw{0}, pitch{0}, cx{.5f}, cy{.5f}, height{1}, width{1};
 };
 inline View views[4];
 inline std::atomic<float> sensitivity{1}, vertical_sensitivity{1}, deadzone{.12f}, fov{105};
@@ -32,6 +21,15 @@ inline std::atomic<bool> paused{false}, split_required{false};
 
 inline unsigned reticle_mask(unsigned selected,unsigned displayed,unsigned available_seats,bool gameplay) {
     return gameplay ? selected & displayed & available_seats & 15u : 0u;
+}
+
+// Where a view's centre lands in a window. Views are fractions of the picture,
+// and a window narrower than the picture has bars above and below it.
+struct Spot { float x, y, width, height; };
+inline Spot spot(const View& v,float window_w,float window_h,float picture_aspect) {
+    if(!(picture_aspect>.5f))picture_aspect=window_w/std::max(window_h,1.f);
+    const float w=std::min(window_w,window_h*picture_aspect),h=std::min(window_h,window_w/picture_aspect);
+    return {(window_w-w)*.5f+w*v.cx.load(),(window_h-h)*.5f+h*v.cy.load(),w*v.width.load(),h*v.height.load()};
 }
 
 inline unsigned eligible(unsigned humans,unsigned joined,bool split,unsigned local_mask=15u) {
@@ -93,6 +91,29 @@ struct Look {
 // are stick + yaw and pi + yaw, so even a fast turn cancels out.
 inline float turbo_angle(float stick) {
     return std::remainder(stick-3.14159265f,6.2831853f);
+}
+
+// Player animation flags (+0x8FE) that keep the arcade's own steering: held by
+// or attached to a partner. Turbo's guard, strafe and charge (0x700) steer by
+// the eye like a walk. The arcade would move them by the overhead camera.
+constexpr uint16_t held_flags=0x30;
+
+// Sine and cosine of a heading in -pi..pi from plain arithmetic. Party peers
+// need the same bits, and a C library may pick another routine per CPU.
+struct HeadingVector { float s,c; };
+inline HeadingVector heading_vector(float yaw) {
+    const double x=yaw*.5,q=x*x;
+    const double s=x*(1+q*(-1./6+q*(1./120+q*(-1./5040+q*(1./362880-q/39916800)))));
+    const double c=1+q*(-1./2+q*(1./24+q*(-1./720+q*(1./40320+q*(-1./3628800+q/479001600)))));
+    return {float(2*s*c),float(c*c-s*s)};
+}
+
+// AudioPan's value (0 left, 255 right) for a sound at dx, dz from the hero.
+// Sounds on the hero stay centred, and one straight behind has no side.
+inline int pan(float dx,float dz,float yaw) {
+    const auto [s,c]=heading_vector(yaw);
+    const float side=(dz*s-dx*c)/std::max(std::sqrt(dx*dx+dz*dz),3.f);
+    return std::isfinite(side)?std::clamp(int(127.5f*(1.f+side)+.5f),0,255):127;
 }
 
 // PlayerActionUpdate has just separated the direction of motion ($f20)

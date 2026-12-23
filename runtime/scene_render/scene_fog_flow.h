@@ -994,13 +994,13 @@ public:
         }
     }
     // Feed fresh bloody enemy deaths and kamikaze detonations each frame before update() to detonate volumetric mist clouds & shockwaves.
-    void update_blood_mist(double time, float dt, bool cut, float wind_speed, const std::vector<gdl::scene::GoreBurst>& bursts, unsigned gore_level = 5u) {
+    void update_blood_mist(double time, float dt, bool cut, float wind_speed, const std::vector<gdl::scene::GoreBurst>& bursts, unsigned gore_level = 5u, float share = 1.0f) {
         const bool gore_on = gore_level != 0u;
         const bool restart = cut || time < last_ || time - last_ > 0.5;
         if (restart) clear_for_restart();
         if (!gore_on) blood_puffs_.clear();
         if (!(dt > 1e-4f) || bursts.empty()) return;
-        const float mist_scale = gore_level >= 5u ? 0.60f : gore_level == 4u ? 0.55f : gore_level == 3u ? 0.50f : gore_level == 2u ? 0.42f : 0.35f;
+        const float mist_scale = share * (gore_level >= 5u ? 0.60f : gore_level == 4u ? 0.55f : gore_level == 3u ? 0.50f : gore_level == 2u ? 0.42f : 0.35f);
         const Recipe base_r = recipe(FogSourceKind::BloodMist);
         const Recipe blast_r = recipe(FogSourceKind::BigBurst);
         for (const gdl::scene::GoreBurst& b : bursts) {
@@ -1631,10 +1631,11 @@ private:
             gdl::rt::FogBlast b = blasts_[i].b;
             b.age = age;
             const auto score = [](const gdl::rt::FogBlast& x) { return x.strength * (1.0f - x.age) * x.radius; };
-            if (out.blast_count < 8) out.blasts[out.blast_count++] = b;
+            constexpr uint32_t kRead = 4;           // CSFogFlow reads the first four (rt_fog.hlsl): one put behind them was lost, however strong
+            if (out.blast_count < kRead) out.blasts[out.blast_count++] = b;
             else {
                 uint32_t weak = 0;
-                for (uint32_t k = 1; k < 8; ++k) if (score(out.blasts[k]) < score(out.blasts[weak])) weak = k;
+                for (uint32_t k = 1; k < kRead; ++k) if (score(out.blasts[k]) < score(out.blasts[weak])) weak = k;
                 if (score(out.blasts[weak]) < score(b)) out.blasts[weak] = b;
             }
             ++i;

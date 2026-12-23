@@ -233,12 +233,21 @@ private:
             VoodooState state(nullptr);
             uint32_t dim_w=0,dim_h=0;
             bool cpu_copy_needed=false;
+            uint64_t swaps=0,swaps_published=0;   // presenter_picture.h: scanouts that carry a newly swapped frame
+            // After a rest (source A suppressed) the colour buffers still hold the frames from before it, and the one being
+            // drawn misses what came earlier: nothing is published until the second swap, when a whole new frame is on
+            // display, and then from the next scanout on (the one that sees the swap can have been latched before it).
+            // A screen that does not swap is published after 15 scanouts (a quarter of a second) as it is.
+            bool rested=false,catching_up=false,whole_next=false;
+            uint64_t swaps_at_resume=0;unsigned scanouts_since_resume=0;
             auto sync_gpu=[&](bool force)->GpuBackend* {
                 const bool suppress=!force&&!cpu_copy_needed&&picture::b_suppresses_a.load(std::memory_order_relaxed);
                 if(suppress) {
                     state.set_backend(nullptr);
+                    rested=true;
                     return nullptr;
                 }
+                if(rested){rested=false;catching_up=true;whole_next=false;swaps_at_resume=swaps;scanouts_since_resume=0;}
                 if(!gpu) {
                     gpu=create_d3d12_backend(scale_,false,exact_);
                     if(dim_w&&dim_h)gpu->set_dimensions(dim_w,dim_h);
@@ -248,7 +257,6 @@ private:
             };
             // When scene_source does not suppress Source A, keep eager startup semantics identical to before.
             sync_gpu(false);
-            uint64_t swaps=0,swaps_published=0;   // presenter_picture.h: scanouts that carry a newly swapped frame
             started_.store(1);started_.notify_all();
             std::vector<uint32_t> scratch;
             std::span<const uint32_t> w;
@@ -311,8 +319,12 @@ private:
                         std::lock_guard lock(frame_mutex_);
                         if(!spare_.empty()){frame.rgba=std::move(spare_.back());spare_.pop_back();}
                     }
+                    if(active&&catching_up) {
+                        if(whole_next||++scanouts_since_resume>=15)catching_up=false;
+                        else whole_next=swaps-swaps_at_resume>=2;
+                    }
                     // Window path: hand the image to the presenter on the GPU (no wait).
-                    if(active&&source_exchange().consumer_attached.load(std::memory_order_relaxed))
+                    if(active&&!catching_up&&source_exchange().consumer_attached.load(std::memory_order_relaxed))
                         active->publish_scanout(w[0],w[1],frame.info.sequence,frame.info.bus_ticks,frame.info.refresh_attoseconds);
                     if(swaps!=swaps_published){swaps_published=swaps;picture::note_a_content();}
                     if(frame.info.cpu_copy) {

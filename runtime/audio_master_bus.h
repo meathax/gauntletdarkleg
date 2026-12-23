@@ -66,6 +66,10 @@ public:
         out = native_;
         return true;
     }
+    // Moves on each time the device starts to play in another format. SDL carries a default output over to the new system
+    // default (headphones plugged in, a receiver switched on) without a word to us but the format of the next block, so
+    // whoever keeps a copy of native_spec() takes it again when this has changed. Any thread.
+    unsigned format_serial() const { return format_serial_.load(std::memory_order_acquire); }
     void add(SDL_AudioStream *stream, bool pausable, bool active = true) {
         if (!stream) return;
         std::lock_guard<std::mutex> lk(m_);
@@ -171,6 +175,9 @@ private:
             b.cfg_freq_ = spec->freq;
             b.mix_ = *spec;
             b.mix_.format = SDL_AUDIO_F32;
+            b.native_.channels = channels;
+            b.native_.freq = spec->freq;
+            b.format_serial_.fetch_add(1, std::memory_order_release);
             b.limiter_.configure(unsigned(channels), double(spec->freq));
             for (auto &s : b.src_) {
                 SDL_SetAudioStreamFormat(s.stream, nullptr, &b.mix_);
@@ -249,6 +256,7 @@ private:
     std::vector<Source> src_;
     std::vector<float> scratch_;
     std::atomic<bool> paused_{false}, silenced_{false};
+    std::atomic<unsigned> format_serial_{0};
     float exit_gain_ = 1.0f;   // under m_
     std::atomic<Tap> tap_{nullptr};
     void *tap_user_ = nullptr;

@@ -463,7 +463,7 @@ void SceneCapture::visit(const GuestRam& s, SceneFrame& f, uint32_t node, const 
                 }
             }
             Mat34 local;
-            s.floats(node + 0x3C, local.data(), 12);
+            local_of(s, node, local);
             float scale[3] = {1, 1, 1};
             Mat34 m;
             if (flags & 8) {
@@ -845,6 +845,7 @@ void SceneCapture::capture(const uint8_t* ram, SceneFrame& f, bool include_culle
     find_replaced_weapons(s);
     for (uint32_t w : seen_list_) seen_[w] = 0;
     seen_list_.clear();
+    if (motion_) motion_->step(s);
     visit(s, f, s.u32(G_ROOT_NODE), f.view.view_matrix, 0, false, include_culled);
     read_alpha_lists(s, f);
     read_special(s, f);
@@ -942,6 +943,7 @@ void SceneCapture::read_heroes(const GuestRam& s, SceneFrame& f) {
         if (!std::isfinite(h.hit_damage)) h.hit_damage = 0.0f;
         if (!(h.rage == h.rage)) h.rage = 0.0f;
         for (int k = 0; k < 3; ++k) if (!std::isfinite(h.transport_dest[k])) h.transport_dest[k] = 0.0f;
+        h.performed = motion_ && (motion_->active() >> p & 1u) ? 1 : 0;
     }
     f.heroes_valid = true;
     f.items_frozen = s.ok(0x8021CC6Cu) ? s.i32(0x8021CC6Cu) : 0;
@@ -953,7 +955,7 @@ void SceneCapture::read_hero_rigs(const GuestRam& s, SceneFrame& f) {
     constexpr unsigned kDepth = 24, kNodes = 512;
     const auto place = [&](uint32_t node, const Mat34& parent) {
         Mat34 local;
-        s.floats(node + 0x3C, local.data(), 12);
+        local_of(s, node, local);
         if (!(s.u32(node + 4) & 8)) return mat_concat(parent, local);
         float scale[3];
         s.floats(node + 0x30, scale, 3);

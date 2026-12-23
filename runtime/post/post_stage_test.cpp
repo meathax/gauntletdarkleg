@@ -11,6 +11,7 @@
 //                   [--beam] [--crt-source native|highres|asis] [--shot FRAME --shot-out PNG --crop X,Y,W,H]
 //                   [--switch-at FRAME --switch-look LOOK]
 //   post_stage_test --runtime-dir DIR --hdr-check
+//   post_stage_test --runtime-dir DIR --preset-dir DIR --held-check
 //
 // Prints one RESULT line per run: GPU time per frame (timestamp queries
 // around PostStage::frame), CPU time of frame(), stage status.
@@ -248,6 +249,7 @@ struct Target {
         D3D12_DESCRIPTOR_HEAP_DESC hd{}; hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV; hd.NumDescriptors = 1;
         check(h.device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(heap.put())), "rtv heap");
         rt.resource = res.get(); rt.rtv = heap->GetCPUDescriptorHandleForHeapStart(); rt.format = fmt; rt.width = w; rt.height = hgt;
+        rt.color_space = fmt == DXGI_FORMAT_R10G10B10A2_UNORM ? DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 : fmt == DXGI_FORMAT_R16G16B16A16_FLOAT ? DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709 : DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
         h.device->CreateRenderTargetView(res.get(), nullptr, rt.rtv);
     }
 };
@@ -278,7 +280,7 @@ struct Options {
     uint32_t ow = 3840, oh = 2160;
     double display_hz = 120.0, source_hz = 60.386;
     uint32_t frames = 600, switch_at = 0, drop_every = 0;
-    bool beam = false, hdr_check = false, no_pad = false, realtime = false;
+    bool beam = false, hdr_check = false, held_check = false, no_pad = false, realtime = false;
     CrtSource crt_source = CrtSource::Native;
     int64_t shot = -1;
     std::string shot_out;
@@ -547,6 +549,60 @@ int hdr_check(const Options& o) {
     return failures ? 1 : 0;
 }
 
+// A picture held by a paused game (no new image) while the target changes: a CRT look must be made again for the new size
+// and colour space, exactly as if the picture had arrived on that target, not stretched from the one made for the old one.
+int held_check(const Options& o) {
+    Host host(4);
+    Image pic; pic.w = 512; pic.h = 384; pic.rgba.resize(size_t(512) * 384 * 4);
+    for (uint32_t y = 0; y < 384; ++y)
+        for (uint32_t x = 0; x < 512; ++x) {
+            uint8_t* p = &pic.rgba[(size_t(y) * 512 + x) * 4];
+            const bool on = ((x / 32) ^ (y / 32)) & 1;
+            p[0] = on ? 230 : uint8_t(x / 2); p[1] = on ? 180 : 60; p[2] = on ? 90 : uint8_t(y / 2); p[3] = 255;
+        }
+    Com<ID3D12Resource> tex = host.upload(pic, 512, 384);
+    int failures = 0;
+    struct Size { uint32_t w, h; DXGI_FORMAT fmt; };
+    struct Case { const char* name; Look look; const char* custom; Size from, to; };
+    const DXGI_FORMAT sdr = DXGI_FORMAT_R8G8B8A8_UNORM, scrgb = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    const std::string hdr_preset = o.preset_dir + "/../third_party/slang-shaders/hdr/crt-sony-megatron-default-hdr.slangp";
+    const Case cases[] = {
+        {"larger window", Look::ConsumerTV, "", {960, 720, sdr}, {1440, 1080, sdr}},
+        {"smaller window", Look::ConsumerTV, "", {1440, 1080, sdr}, {960, 720, sdr}},
+        {"SDR to HDR, HDR-aware preset", Look::Custom, hdr_preset.c_str(), {960, 720, sdr}, {960, 720, scrgb}},
+    };
+    for (const Case& c : cases) {
+        std::vector<uint8_t> shot[2];
+        for (int held = 0; held < 2; ++held) {
+            const Size sizes[2] = {held ? c.from : c.to, c.to};
+            PresenterPostStage::Init init;
+            init.runtime_dir = o.runtime_dir; init.preset_dir = o.preset_dir;
+            init.settings.look = c.look; init.settings.custom_preset = c.custom;
+            PresenterPostStage stage(host.device.get(), host.queue.get(), init);
+            gpu::GpuImage img;
+            img.color = tex.get(); img.width = img.texture_width = 512; img.height = img.texture_height = 384;
+            img.aspect = 4.0f / 3.0f; img.base_width = 512; img.base_height = 384; img.fresh = true; img.sequence = 1;
+            gpu::FrameTime time; time.display_hz = 60; time.display_interval = 1.0 / 60;
+            for (int part = 0; part < 2; ++part) {
+                Target target(host, sizes[part].w, sizes[part].h, sizes[part].fmt);
+                const auto show = [&](bool fresh) { auto* cmd = host.begin(0); stage.frame(time, cmd, fresh ? &img : nullptr, img, target.rt); host.submit(0); host.idle(); };
+                show(part == 0);
+                for (int k = 0; k < 6000 && (stage.status().loading || stage.status().active_preset != stage.status().wanted_preset); ++k) { std::this_thread::sleep_for(std::chrono::milliseconds(10)); show(false); }
+                if (stage.status().active_preset.empty()) { std::printf("  FAIL %s: no preset (%s)\n", c.name, stage.status().last_error.c_str()); ++failures; }
+                show(false);
+                uint32_t bpp = 0;
+                if (part) shot[held] = host.readback(target.res.get(), bpp);
+            }
+        }
+        size_t different = 0; int worst = 0;
+        for (size_t i = 0; i < shot[0].size() && i < shot[1].size(); ++i) { const int d = std::abs(int(shot[0][i]) - int(shot[1][i])); different += d > 2; worst = std::max(worst, d); }
+        std::printf("held picture, %s: %zu of %zu bytes differ from a fresh one (largest %d)\n", c.name, different, shot[0].size(), worst);
+        if (shot[0].empty() || shot[0].size() != shot[1].size() || different) ++failures;
+    }
+    std::printf("held check: %s (%d failures)\n", failures ? "FAIL" : "PASS", failures);
+    return failures ? 1 : 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -576,13 +632,14 @@ int main(int argc, char** argv) {
         else if (a == "--paper-white") o.paper = float(atof(need(i)));
         else if (a == "--peak") o.peak = float(atof(need(i)));
         else if (a == "--hdr-check") o.hdr_check = true;
+        else if (a == "--held-check") o.held_check = true;
         else if (a == "--no-pad") o.no_pad = true;
         else if (a == "--drop-every") o.drop_every = uint32_t(atoi(need(i)));
         else if (a == "--realtime") o.realtime = true;
         else usage();
     }
     try {
-        return o.hdr_check ? hdr_check(o) : run(o);
+        return o.held_check ? held_check(o) : o.hdr_check ? hdr_check(o) : run(o);
     } catch (const std::exception& e) {
         std::fprintf(stderr, "error: %s\n", e.what());
         return 1;

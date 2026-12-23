@@ -4,6 +4,7 @@
 // distorted; samples are also clamped to the 3D window):
 //   ring        W2..W4 births: a refraction shockwave that expands over the budget's frame count (4 / 6 / 10 frames),
 //               W2 small, W3 ring, W4 ring + haze; at most kCaps.rings at once (strongest, youngest first)
+//   pressure    explosions: a thin fast front that bends the picture by a few pixels for a tenth of a second
 //   haze        fire breath and the first 10 frames of a W4 finisher: rising heat shimmer over the source
 //   silhouette  invisibility (player +0xFC & 4, PlayerPowersUpdate): a refraction shimmer masked to the character by the
 //               scene depth, so the player stays placeable
@@ -59,6 +60,12 @@ float4 PSDistort(Vs i) : SV_Target {
         off = dir * (d.b.y * fade * x * g * 1.7);
         edge = g * fade;
         occ = smoothstep(d.b.z - 1.5 * d.b.w, d.b.z - 0.5 * d.b.w, zs);      // an occluder in front hides it
+    } else if (kind > 2.5) {
+        // pressure wave of an explosion: compressed air in front, thinned air right behind it
+        const float r = length(rel), w = max(R * 0.035, 2.5), x = (r - R * d.b.x) / w;
+        off = rel / max(r, 1e-3) * (d.b.y * d.c.z * (exp(-x * x) - 0.45 * exp(-(x + 2.2) * (x + 2.2) * 0.5)));
+        edge = 0.0;
+        occ = smoothstep(d.b.z - 1.5 * d.b.w, d.b.z - 0.5 * d.b.w, zs);
     } else if (kind < 1.5) {
         // haze: rising shimmer, stronger above the source
         const float2 n = rel / R;
@@ -184,6 +191,23 @@ public:
             d.c[1] = static_cast<float>(e.id & 1023u) * 0.37f;
             d.c[2] = (finisher ? 1.0f - e.age / (kBudget[kW4].distortion_frames / 60.0f) : 1.0f) * std::max(0.3f, e.scale) * (0.5f + 0.5f * e.intensity) * rk;
             ++haze;
+        }
+        // ---- explosions: the pressure wave runs out to 2.6 fireball radii in 0.13 s and is hardly more than a shiver
+        for (uint32_t m = 0; m < f.blast_count && n_ < kMaxInst; ++m) {
+            const auto& bs = f.blasts[m];
+            const float t = bs.age / 0.13f;
+            float vc[3], px, py;
+            post::to_view(v, bs.pos, vc);
+            if (t >= 1.0f || !spfx_project(v, vc, px, py)) continue;
+            const float rpx = bs.radius * 2.6f * post::px_per_world(v, vc[2]);
+            if (rpx < 12.0f) continue;
+            DI& d = inst_[n_++];
+            d = DI{};
+            d.a[0] = px; d.a[1] = py; d.a[2] = std::min(rpx, 1.2f * H); d.a[3] = 3.0f;
+            d.b[0] = 0.18f + 0.82f * t * (1.6f - 0.6f * t);
+            d.b[1] = std::min(rpx * 0.03f, 0.006f * H);
+            d.b[2] = vc[2]; d.b[3] = bs.radius * 1.5f;
+            d.c[2] = (1.0f - t) * (1.0f - t);
         }
         // ---- magic potion blasts: crisp refractive shockwave ring + rising elemental heat/plasma shimmer haze
         for (uint32_t m = 0; m < f.magic_site_count && n_ < kMaxInst; ++m) {

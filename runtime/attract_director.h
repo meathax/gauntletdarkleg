@@ -103,6 +103,10 @@ struct AttractDirector {
     bool demo_turn=true;
     void poll(bool enabled,bool fast_boot,const Read &read,const Write &write,const std::function<bool()> &start_demo={}) {
         auto &curtain=attract_curtain();
+        // The attract was left for a game or a board reset: the fly-over picked last never comes. Kept, the first one of
+        // the next attract counted as that pick: it was shown, and every realm between the two was taken off the list
+        // as "no demo level" (with a wrap-around: all but one).
+        if(!prepare_mask&&read(kGameState)<0x8000u&&(intended_realm>=0||trust_next)){intended_realm=-1;trust_next=false;}
         if(!enabled) {
             if(started){started=false;leave_armed=false;in_demo=false;phase=Phase::Covered;curtain.fade_to(0.0f,kRelease);}
             return;

@@ -52,7 +52,7 @@ struct RestirConfig {
 
 class RtRestir {
 public:
-    static constexpr uint32_t kSlots = 8;            // DI x3, GI x3, light map, (spare)
+    static constexpr uint32_t kSlots = 10;           // DI x3, GI x3, light map x4 (one per split-screen pane)
 
     RtRestir(ID3D12Device5* dev, ID3D12DescriptorHeap* heap, uint32_t first_slot, uint32_t w, uint32_t h, ID3D12RootSignature* rs,
              gdl::pso::Batch* batch = nullptr)      // batch: the owner's start-up batch; the pipelines exist once it has run
@@ -69,12 +69,15 @@ public:
         b.add([this] { gi_spatial_ = compute(kCSRestirGiSpatial, sizeof kCSRestirGiSpatial); });
         b.add([this] { di_fill_ = compute(kCSRestirDiFill, sizeof kCSRestirDiFill); });
         own.run();                  // (nothing when the owner runs them)
-        aux_ = committed(buffer(kAuxBytes), D3D12_RESOURCE_STATE_COMMON, "restir light map");
+        aux_ = committed(buffer(uint64_t{kAuxBytes} * kPanes), D3D12_RESOURCE_STATE_COMMON, "restir light map");
         D3D12_UNORDERED_ACCESS_VIEW_DESC a{};
         a.Format = DXGI_FORMAT_R32_TYPELESS; a.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
         a.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW; a.Buffer.NumElements = kAuxBytes / 4;
-        dev_->CreateUnorderedAccessView(aux_, nullptr, &a, cpu(first_ + kAux));
-        bytes_ += kAuxBytes;
+        for (uint32_t k = 0; k < kPanes; ++k) {
+            a.Buffer.FirstElement = uint64_t{k} * (kAuxBytes / 4);
+            dev_->CreateUnorderedAccessView(aux_, nullptr, &a, cpu(first_ + kAux + k));
+        }
+        bytes_ += uint64_t{kAuxBytes} * kPanes;
         } catch (...) { release_all(); throw; }
     }
     ~RtRestir() { release_all(); }
@@ -125,7 +128,11 @@ public:
     // Split screen (RtLighting::same_picture): the next record() is another pane of the picture just recorded, in its own window of
     // the same reservoir targets. Steps the reservoir parity back so every pane of a picture uses the same ping-pong parity and its
     // own previous-picture reservoirs, exactly as the lighting history does. A no-op unless the last pane recorded.
-    void same_picture() {
+    // Every pane has its own light map: the panes gather and order their lights by their own cameras, and the reservoirs of a
+    // pane name lights by their index in its own list.
+    void first_pane() { pane_ = 0; }
+    void same_picture(uint32_t pane) {
+        pane_ = std::min(pane, kPanes - 1);
         if (!advanced_) return;
         advanced_ = false;
         --frame_; last_frame_ = pic_last_; last_di_ = pic_di_; last_gi_ = pic_gi_;
@@ -135,11 +142,11 @@ public:
     // instead of draining the GPU between CSTrace and CSRestirDi. Caller issues the UAV barrier before CSRestirDi.
     void prepare_lights(ID3D12GraphicsCommandList* cmd, const RestirConfig& c, bool history) {
         if (!c.di) return;
-        const bool cont = last_frame_ == frame_ - 1 && history;
+        const bool cont = last_frame_ == frame_ - 1 && pane_frame_[pane_] == frame_ - 1 && history;
         const bool di_hist = cont && last_di_ == c.di;
         const uint32_t cur = static_cast<uint32_t>(frame_ & 1);
         uint32_t rc[12] = {};
-        rc[7] = slot(kAux);
+        rc[7] = slot(kAux + pane_);
         rc[8] = ((c.di_temporal && di_hist) ? 1u << 18 : 0u) | (cur << 20);
         cmd->SetComputeRoot32BitConstants(1, 12, rc, 0);
         cmd->SetPipelineState(lights_);
@@ -158,7 +165,7 @@ public:
         if (c.di) ensure_di();
         if (gi) ensure_gi();
         // temporal reuse needs this module's reservoirs of the previous frame for the same parts
-        const bool cont = last_frame_ == frame_ - 1 && history;
+        const bool cont = last_frame_ == frame_ - 1 && pane_frame_[pane_] == frame_ - 1 && history;
         const bool di_hist = cont && last_di_ == c.di, gi_hist = cont && last_gi_ == gi;
         const uint32_t cur = static_cast<uint32_t>(frame_ & 1), prv = cur ^ 1;
         const uint32_t ww = window[2] > window[0] ? window[2] - window[0] : 0, wh = window[3] > window[1] ? window[3] - window[1] : 0;
@@ -166,7 +173,7 @@ public:
         uint32_t rc[12] = {};
         rc[1] = slot(kDi0 + prv); rc[2] = slot(kDi0 + 2); rc[3] = slot(kDi0 + cur);
         rc[4] = slot(kGi0 + prv); rc[5] = slot(kGi0 + 2); rc[6] = slot(kGi0 + cur);
-        rc[7] = slot(kAux);
+        rc[7] = slot(kAux + pane_);
         const bool di_spatial = c.di_spatial > 0 && !c.di_visibility;
         const bool checker = c.di && c.di_checker && !di_spatial && di_fill_ && raw_dl;
         rc[8] = std::min(c.di_initial, 31u) | (std::min(c.di_spatial, 15u) << 5) | (std::min(std::max(c.di_mcap, 1u), 511u) << 9) |
@@ -231,12 +238,13 @@ public:
             }
         }
         last_di_ = c.di; last_gi_ = gi;
-        last_frame_ = frame_;
+        last_frame_ = pane_frame_[pane_] = frame_;
         ++frame_;
     }
 
 private:
-    enum : uint32_t { kDi0 = 0, kGi0 = 3, kAux = 6 };
+    enum : uint32_t { kDi0 = 0, kGi0 = 3, kAux = 6, kPanes = 4 };
+    static_assert(kAux + kPanes <= kSlots);
     static constexpr uint32_t kAuxBytes = 8208 + 2 * 128 * 4 + 128 * 16;   // lights (2 parities), counts, maps, prev-frame view-space lights
 
     static void check(HRESULT hr, const char* what) {
@@ -308,6 +316,8 @@ private:
     ID3D12Resource* di_res_[3] = {};
     ID3D12Resource* gi_res_[3] = {};
     ID3D12Resource* aux_ = nullptr;
+    uint32_t pane_ = 0;              // split screen: the pane being recorded
+    uint64_t pane_frame_[kPanes] = {};   // the frame each pane was last recorded in
     uint64_t bytes_ = 0, frame_ = 1, last_frame_ = ~0ull;
     bool last_di_ = false, last_gi_ = false;
     uint64_t pic_last_ = ~0ull;                       // last_frame_ / last_di_ / last_gi_ before the latest record() (split screen)

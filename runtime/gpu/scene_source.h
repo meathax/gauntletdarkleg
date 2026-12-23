@@ -127,4 +127,8 @@ bool scene_source_rebuilding();
 // scene behind it drifts while this is true and the setting GDL_SCENE_TITLE_CAMERA is on; false eases it back (0.5 s).
 // Call every frame from the UI thread; any thread.
 void scene_source_set_title_camera(bool shown);
+// The board restarts (watchdog, the operator menu's EXIT TO GAME, Exit to Menu). While it boots the game draws nothing this
+// source captures but programs the output tables, which turned the last level picture into a flat grey one for seconds. That
+// picture is dropped: black until the new boot draws, as at the first start. Simulation thread, before the new boot runs.
+void scene_source_board_reset();
 }

@@ -469,6 +469,28 @@ float4 relight_lm_tex(Texture2D t, float2 uv, float2 gx, float2 gy, bool cs, boo
     return g0.y * (g0.x * sample_tex(t, p0, gx, gy, cs, ct) + g1.x * sample_tex(t, float2(p1.x, p0.y), gx, gy, cs, ct)) +
            g1.y * (g0.x * sample_tex(t, float2(p0.x, p1.y), gx, gy, cs, ct) + g1.x * sample_tex(t, p1, gx, gy, cs, ct));
 }
+// Place light (scene_prop_light.h): a prop takes the baked light of the place where it stands. place_mul: that light against the
+// light the draw carries, rgb, 3 x 10 bits, 256 = 1 (0 = not a prop); place_foot: world height it stands on; place_inv: 1 / height
+// of the darker zone above it; place_share: how far it takes the treatment of the world round it (shape, cold key, cloud shadow).
+// Bit 30 of place_mul: painted. Barrels, chests, keys, food, potions, gates and switches are known by their colour (the green
+// barrel is poison): the place changes how light they are and nothing else.
+bool relight_painted() { return (place_mul >> 30u) != 0u; }
+float relight_up(VsOut i) {                         // the surface against world up, -1 .. 1 (seen side)
+    float3 g = cross(ddy(i.vp.xyz), ddx(i.vp.xyz));
+    const float lg = dot(g, g), ln = dot(i.nv.xyz, i.nv.xyz);
+    g = ln > 0.01 ? i.nv.xyz * rsqrt(ln) : lg > 1e-20 ? g * rsqrt(lg) : world_y.xyz;
+    return dot(g, world_y.xyz) * (dot(g, i.vp.xyz) > 0.0 ? -1.0 : 1.0);
+}
+float3 relight_place(VsOut i) {
+    const float3 m = float3(place_mul & 1023u, (place_mul >> 10u) & 1023u, (place_mul >> 20u) & 1023u) / 256.0;
+    const float up = relight_up(i);
+    // the light of a place comes from above and from round about: tops catch more of it than sides, undersides little
+    const float shape = 1.0 + place_share * (up > 0.0 ? lerp(-0.10, 0.16, up) : lerp(-0.10, -0.42, -up));
+    // where it meets the ground
+    const float h = saturate((world_y.w + dot(world_y.xyz, i.vp.xyz) - place_foot) * place_inv);
+    const float meet = place_inv > 0.0 ? 1.0 - (0.14 + 0.20 * place_share) * (1.0 - h) * (1.0 - h) * (1.0 - 0.7 * saturate(up)) : 1.0;
+    return m * (shape * meet);
+}
 // new / old shade of a vertex-shaded surface. nv.w = direct shade term, vp.w = ambient (or whole pre-lit) shade term.
 float relight_shade_factor(VsOut i, out float ambient) {
     ambient = i.vp.w;
@@ -510,7 +532,7 @@ float3 relight_plain_normal(VsOut i, float3 n) {
     return dot(p, n) < 0.0 ? -p : p;
 }
 float3 relight_rt_normal(float3 n, VsOut i) {
-    if (relight_lc[1].w <= 0.0 || rtclass != 1u || !relight_scene()) return n;
+    if (relight_lc[1].w <= 0.0 || (rtclass != 1u && place_mul == 0u) || !relight_scene()) return n;       // props with a place light: the same
     return normalize(lerp(n, relight_plain_normal(i, n), relight_lc[1].w));
 }
 float3 relight_rt_hue(VsOut i) {
@@ -521,8 +543,56 @@ float3 relight_rt_hue(VsOut i) {
     // the hue of a nearly black texel is noise: it fades in over the darkest few codes
     return lerp(1.0, l / peak, relight_lc[0].w * smoothstep(0.02, 0.08, peak));
 }
-float3 relight_shade(float3 c, VsOut i) { float amb; return c * relight_shade_factor(i, amb); }
-float relight_ambient(VsOut i) { float amb; relight_shade_factor(i, amb); return amb; }
+// the same for a prop with a place: rgb factor of the draw's colour, and the two shade terms of the G-buffer
+float3 relight_place_shade(VsOut i, out float ambient, out float direct) {
+    const float3 place = relight_place(i);
+    const float level = max(place.r, max(place.g, place.b));
+    float k = 1.0;
+    ambient = i.vp.w; direct = i.nv.w;
+    if (shademode == 1 || shademode == 3) {
+        ambient *= relight1.y;                      // as every game-lit surface: less of the flat share, the key light stays
+        k = min(direct + ambient, 1.0) / max(min(i.nv.w + i.vp.w, 1.0), 1e-3);
+    }
+    ambient *= level; direct *= level;
+    return place * k;
+}
+// What a texture is made of. The arcade drew its props without any light, so bone, plaster and rope are painted close to white
+// and straw in pure yellow. In the light of a place they reflect what the real thing does; the darker half of a texture stays as
+// it is. c: the colour that carries the texel `base` (lit colour, albedo). Props take it by their share, straw is straw in the
+// light-mapped world too (the hay cart of castle-a1 next to a heap of the same hay).
+float3 relight_matter(float3 c, float3 base) {
+    if (place_share <= 0.0 || relight_painted() || !relight_scene()) return c;
+    const float peak = max(max(base.r, max(base.g, base.b)), 1e-3), sat = 1.0 - min(base.r, min(base.g, base.b)) / peak;
+    const float prop = place_mul != 0u ? place_share : 0.0;       // light-mapped batches carry a share alone
+    c *= 1.0 - prop * lerp(1.0, 0.55, smoothstep(0.30, 0.75, sat)) * (0.72 * max(peak - 0.42, 0.0) / peak);
+    const float gr = base.g / max(base.r, 1e-3);
+    const float straw = smoothstep(0.55, 0.72, gr) * (1.0 - smoothstep(1.02, 1.20, gr)) * smoothstep(0.42, 0.75, sat) * smoothstep(0.20, 0.45, peak) * place_share;
+    return lerp(c, dot(c, float3(0.2126, 0.7152, 0.0722)) * float3(1.10, 0.98, 0.74), 0.46 * straw) * (1.0 - 0.14 * straw);
+}
+// The lamps and the moon of a place are in its baked light already, and a prop standing free takes a traced light square on, where
+// the floor catches it at a low angle: at full strength a barrel in the rain of castle-a1 stood out like a lamp. The things a
+// player looks for keep a high level of their own (a low share): the lighter they are already, the less is added.
+float relight_place_traced() {
+    if (place_mul == 0u || !relight_scene()) return 1.0;
+    const float level = max(place_mul & 1023u, max((place_mul >> 10u) & 1023u, (place_mul >> 20u) & 1023u)) / 256.0;
+    return lerp(1.0, 0.5, saturate(1.4 * place_share)) * (1.0 - 0.65 * saturate(level) * saturate(2.0 - 2.0 * place_share));
+}
+float3 relight_shade(float3 c, VsOut i, float3 base) {
+    float amb, direct;
+    [branch] if (place_mul != 0u && relight_scene()) return relight_matter(c, base) * relight_place_shade(i, amb, direct);
+    return relight_matter(c, base) * relight_shade_factor(i, amb);
+}
+float relight_ambient(VsOut i) {
+    float amb, direct;
+    [branch] if (place_mul != 0u && relight_scene()) relight_place_shade(i, amb, direct);
+    else relight_shade_factor(i, amb);
+    return amb;
+}
+float relight_direct(VsOut i) {
+    float amb, direct = i.nv.w;
+    [branch] if (place_mul != 0u && relight_scene()) relight_place_shade(i, amb, direct);
+    return direct;
+}
 // end of shade_pixel: rim on actors, unshadowed effect lights (frames without ray tracing), measurement view
 void relight_final(inout float3 c, float a, VsOut i, float3 base, float3 n) {
     if (relight0.w > 0.5) {
@@ -546,7 +616,8 @@ void relight_final(inout float3 c, float a, VsOut i, float3 base, float3 n) {
     // A world-locked moon key on architecture only. Use the broad surface
     // normal so fine stone relief doesn't shimmer during camera movement.
     // Keep the local lights additive over this colder, darker base.
-    if (rtclass == 1u && relight_lc[2].w > 0.0) {
+    const float open_air = rtclass == 1u ? 1.0 : place_mul != 0u && !relight_painted() ? 0.6 * place_share : 0.0;       // ... and less on the props in it: wood stays wood
+    if (open_air > 0.0 && relight_lc[2].w > 0.0) {
         const float3 moon = -0.54 * world_x.xyz + 0.72 * world_y.xyz + 0.435 * world_z.xyz;
         const float facing = saturate(dot(relight_plain_normal(i, n), moon));
         const float key = facing * facing;
@@ -555,7 +626,7 @@ void relight_final(inout float3 c, float a, VsOut i, float3 base, float3 n) {
         const float chroma = (peak - min(c.r, min(c.g, c.b))) / max(peak, 0.001);
         const float shade = (1.0 - smoothstep(0.36, 0.82, peak)) * (1.0 - smoothstep(0.65, 0.98, chroma));
         const float3 silver = lerp(c, y.xxx, 0.40) * (float3(0.48, 0.62, 0.85) + key * float3(0.32, 0.39, 0.50));
-        const float strength = saturate(1.35 * relight_lc[2].w) * clear * saturate(a);
+        const float strength = saturate(1.35 * relight_lc[2].w) * clear * saturate(a) * open_air;
         c = lerp(c, silver, strength * shade);
     }
     if (relight1.w > 0.0 && rtclass == 2u && !fitted_hero_surface()) {
@@ -563,7 +634,7 @@ void relight_final(inout float3 c, float a, VsOut i, float3 base, float3 n) {
         const float rim = pow(saturate(1.0 - dot(n, v)), 3.0);
         // Cool upper edge against warm floors, keeping the original rim on the feet.
         const float sky = saturate(0.5 + 0.5 * dot(world_y.xyz, n)) * relight_lc[2].w;
-        c += base * (rim * relight1.w * clear * a) * (1.0 + float3(-0.10, 0.24, 0.78) * sky);
+        c += base * (rim * relight1.w * clear * a * (place_mul != 0u ? 1.0 - 0.8 * place_share : 1.0)) * (1.0 + float3(-0.10, 0.24, 0.78) * sky);
     }
     const int count = (int)relight2.y;
     if (count > 0 && rtclass != 0u) {
@@ -580,16 +651,17 @@ void relight_final(inout float3 c, float a, VsOut i, float3 base, float3 n) {
         // albedo x light with a soft knee, into the headroom the picture leaves (a screen blend: no bleached pools)
         // through the draw's own colour path with a white texel: the game's shade, tint or fade to black applies to the added
         // light as well
-        float3 e = base * relight_rt_hue(i) * sum * relight2.z * voodoo_combine(float3(1.0, 1.0, 1.0), 1.0, i.col).rgb;   // [art-light2] hue
+        float3 e = relight_matter(base, base) * relight_rt_hue(i) * sum * relight2.z * voodoo_combine(float3(1.0, 1.0, 1.0), 1.0, i.col).rgb;   // [art-light2] hue
         e = e / (1.0 + dot(e, float3(0.2126, 0.7152, 0.0722)) * relight2.w);
         const float3 room = 1.0 - saturate(c);
         c += e * room * room * (clear * a);
     }
 }
 #define RELIGHT_LM(l) relight_lm(l)
-#define RELIGHT_SHADE(c, i) relight_shade(c, i)
+#define RELIGHT_SHADE(c, i, base) relight_shade(c, i, base)
 #define RELIGHT_AMBIENT(i) relight_ambient(i)
 #define RELIGHT_FINAL(c, a, i, base, n) relight_final(c, a, i, base, n)
+#define RELIGHT_OPEN_AIR (rtclass == 1u ? 1.0 : place_mul != 0u && !relight_painted() ? place_share : 0.0)
 )HLSL";
 
 // [art-light] Auto-exposure art per mood: the opening limit at darkness 1 (crypt); daylight keeps the mood's own limit.
@@ -610,6 +682,7 @@ inline const ExposureArt& exposure_art(int mood) {
 struct State {
     int mood = kArcade;
     bool debug = false;          // measurement view
+    bool props = false;          // the props take the light of their place (scene_prop_light.h; set by the renderer)
     bool forward_lights = true;  // unshadowed effect lights without ray tracing
     // [art-light2] gain 0.6 -> 0.8, reach 1.0 -> 1.3: without RT the living fog glows around torches, lava and spells while
     // the world beside them showed little of that light (Medium castle-a6 dungeon 42 against 52 arcade, its torch walls flat)
@@ -695,7 +768,9 @@ struct State {
         static const char* const al_line = "    o.al = float4(saturate(base * g_stain_mul + g_stain_add), 1.0 - rc.fog_s);\n";   // (text of scene_shaders.h PSRT since d507939f8)
         const size_t at_gb = source.find(gb_line, at), at_al = source.find(al_line, at);
         if (at_gb != std::string::npos && at_al != std::string::npos && at_al > at_gb) {
-            source.insert(at_al + std::strlen(al_line), "    o.al.rgb *= relight_rt_hue(i);   // lighting mood (scene_relight.h)\n");
+            source.insert(at_al + std::strlen(al_line), "    o.al.rgb *= relight_rt_hue(i);   // lighting mood (scene_relight.h)\n"
+                                                        "    o.al.rgb = relight_matter(o.al.rgb, base) * relight_place_traced();\n"
+                                                        "    if (place_mul != 0u) o.gb.z = cls * 4.0 + min(relight_direct(i), 3.99);\n");
             source.insert(at_gb, "    n = relight_rt_normal(n, i);     // lighting mood (scene_relight.h)\n");
         } else std::fprintf(stderr, "scene renderer: lighting mood G-buffer not available (scene shader anchor moved)\n");
         source.insert(at, code);
@@ -774,7 +849,7 @@ struct State {
     template <class R> void fill_rt(R& r, const Values& v, bool gameplay) const {
         r.specular = specular; r.specular_roughness = specular_roughness;
         if (!on() || !gameplay) return;
-        r.on = true;
+        r.on = true; r.props = props;
         r.curve[0] = v.s; r.curve[1] = v.p; r.curve[2] = v.floor;
         r.unshaded = v.unshaded; r.actor_ambient = v.actor_ambient; r.pre_scale = v.pre_scale;
         // lightfix: 0.92 / 0.75 / 0.85 / 0.90 took a shadowed or occluded piece of world down to a twelfth of its already

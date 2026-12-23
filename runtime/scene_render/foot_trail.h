@@ -1,4 +1,5 @@
 #pragma once
+#include <algorithm>
 #include <cmath>
 
 namespace gdl::scene_render {
@@ -26,6 +27,22 @@ struct FootTrail {
         }
         distance=std::fmod(distance+length,stride);
         x=px;z=pz;
+    }
+};
+// The wave step of the surface simulation (scene_ripples.h) is tuned for 60 steps per second: its wave speed and
+// the force of a footstep follow the step length, so stepping once per displayed frame left a footstep a fifth of
+// its height at 240 Hz and doubled the speed of every ripple. Steps are counted out of game time instead.
+struct RippleSteps {
+    static constexpr float kStep=1.f/60.f;
+    static constexpr unsigned kMax=3;     // the longest frame the renderer reports is 0.05 s
+    float owed=0;
+    unsigned advance(float dt,bool reset){
+        if(reset){owed=0;return 1;}
+        if(!(dt>0))return 0;
+        owed=std::min(owed+dt,kMax*kStep);
+        const unsigned n=std::min(kMax,static_cast<unsigned>(owed/kStep+1e-3f));
+        owed=std::max(0.f,owed-n*kStep);
+        return n;
     }
 };
 }

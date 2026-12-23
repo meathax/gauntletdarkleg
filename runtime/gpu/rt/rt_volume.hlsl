@@ -151,7 +151,7 @@ bool alpha_pass(uint inst_id, uint geo, uint prim, float2 b) {
     GeoRecord g = geos[inst_id + geo];
     if (g.tex == 0) return true;
     uint3 k = tri_indices(g, prim);
-    Texture2D t = ResourceDescriptorHeap[g.tex];
+    Texture2D t = ResourceDescriptorHeap[NonUniformResourceIndex(g.tex)];
     float a = t.SampleLevel(s_wrap, bary_uv(g, k, b), 0).a;
     return a > g.c0.y;
 }
@@ -718,7 +718,6 @@ CompOut PSContactSS(float4 pos : SV_Position) {
         const float3 dp = light_dir.xyz * (contact.y * 0.9 * inv_steps);
         float3 sp = sp_a + dp * 0.5;
         const float ramp_hi = bias + base * 3.0;
-        const float thick_lo = thickness * 0.6;
         float before = 1e9;
         bool inside = false;
         for (uint i = 0; i < steps && shadow > 0.02; ++i, sp += dp) {
@@ -733,7 +732,10 @@ CompOut PSContactSS(float4 pos : SV_Position) {
             }
             if (before <= bias) inside = true;
             float hit = smoothstep(bias, ramp_hi, diff);
-            if (!inside) hit *= 1.0 - smoothstep(thick_lo, thickness, diff);
+            // A surface the ray entered hides it up to the ray's own reach. Behind something much nearer to the camera (the weapon of the
+            // first-person view, a tall object's outline over the floor far below) the ray passed no surface: that is a silhouette.
+            const float behind = inside ? max(contact.y, thickness) : thickness;
+            hit *= 1.0 - smoothstep(behind * 0.6, behind, diff);
             before = diff;
             const float t = (i + 0.5) * inv_steps;
             shadow = min(shadow, 1.0 - hit * (1.0 - 0.6 * t * t));

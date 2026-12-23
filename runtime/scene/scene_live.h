@@ -109,6 +109,8 @@ public:
     void on_level_change();                     // forget node identities (MBInitTree / model table change)
     void set_include_culled(bool on) { include_culled_.store(on, std::memory_order_relaxed); }
     void set_enhancements(unsigned features) { enhancements_.store(features, std::memory_order_release); }
+    // Another motion for the heroes' bodies (hero_perform.h), stepped here on the guest thread. Set before the first event.
+    void set_motion(BodyMotion* motion) { capture_.set_motion(motion); }
     void set_gore_level(gdl::scene::GoreLevel level) {
         gore_level_.store(static_cast<uint8_t>(level), std::memory_order_release);
     }

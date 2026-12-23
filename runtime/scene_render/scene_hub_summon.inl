@@ -23,7 +23,7 @@
                         Visible& visible, float xs, unsigned sparks) {
         constexpr float pi = 3.14159265358979323846f;
         const float time = f.state.game_time;
-        const float dt = std::clamp(f.state.dt, 1.0f / 240.0f, 0.1f);
+        const float dt = gore_step;   // to the previous picture: motion vectors
         auto room = [&](size_t n) { return count + n <= capacity; };
         auto hot_of = [](const float* c, float* hot) { for (unsigned k = 0; k < 3; ++k) hot[k] = std::min(1.0f, c[k] * 0.5f + 0.5f); };
         // a screen-facing glow disc of a world radius (the glow tile gives the falloff)

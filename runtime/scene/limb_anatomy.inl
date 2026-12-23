@@ -121,6 +121,8 @@ struct AnatomyCache {
     std::deque<std::shared_ptr<const LimbAnalysis>> entries;    // oldest first
     struct Index { uint32_t lodrec, model; unsigned pieces; std::shared_ptr<const LimbAnalysis> a; };
     std::deque<Index> index;                                    // newest last
+    struct Kind { uint32_t lodrec, model, kind; uint16_t hint; };
+    std::deque<Kind> kinds;                                     // limb_note_kind, newest last
     uint64_t hits = 0, misses = 0;
 };
 AnatomyCache& anatomy_cache() { static AnatomyCache c; return c; }
@@ -134,6 +136,467 @@ void note_index(AnatomyCache& c, uint32_t lodrec, uint32_t model, unsigned piece
 }
 
 void limb_partition(const Mesh& mesh, unsigned pieces, std::vector<uint8_t>* assign, float (*centres)[4], float (*wounds)[4]);
+
+// ---- joints (LimbJoint) ----
+// The end of a closed shell: where a plane across it leaves the full thickness of the limb.
+struct ShellEnd {
+    bool ok = false;
+    float at[3], out[3], area = 0;
+    std::vector<uint8_t> gone;                    // per corner of the shell
+    std::vector<std::array<float, 6>> cut;        // the pieces of the outline
+};
+struct ShellEdges {                               // corners of a shell by number, with their neighbours
+    std::vector<std::array<float, 3>> p;
+    std::vector<std::array<uint16_t, 3>> tri;
+    std::vector<std::vector<uint16_t>> next;
+};
+ShellEdges shell_edges(const MeshTopology& topo, const MeshTopology::Shell& s, const WeldedMesh& w) {
+    ShellEdges e;
+    e.p.reserve(s.corners.size());
+    for (uint32_t c : s.corners) e.p.push_back(w.pos[c]);
+    e.next.resize(s.corners.size());
+    e.tri.reserve(s.tris.size());
+    for (uint32_t t : s.tris) {
+        std::array<uint16_t, 3> q;
+        for (int k = 0; k < 3; ++k) q[k] = static_cast<uint16_t>(std::lower_bound(s.corners.begin(), s.corners.end(), topo.tris[t].p[k]) - s.corners.begin());
+        for (int k = 0; k < 3; ++k) { e.next[q[k]].push_back(q[(k + 1) % 3]); e.next[q[k]].push_back(q[(k + 2) % 3]); }
+        e.tri.push_back(q);
+    }
+    return e;
+}
+
+// The part of the shell beyond the plane that hangs together with corner `seed`; false if there is none.
+bool section(const ShellEdges& e, uint16_t seed, const float at[3], const float out[3], ShellEnd& r, float centre[3]) {
+    const size_t n = e.p.size();
+    std::vector<float> h(n);
+    for (size_t i = 0; i < n; ++i) h[i] = (e.p[i][0] - at[0]) * out[0] + (e.p[i][1] - at[1]) * out[1] + (e.p[i][2] - at[2]) * out[2];
+    r.gone.assign(n, 0);
+    r.cut.clear();
+    r.area = 0;
+    if (!(h[seed] > 0.0f)) return false;
+    std::vector<uint16_t> list{seed};
+    r.gone[seed] = 1;
+    for (size_t i = 0; i < list.size(); ++i)
+        for (uint16_t o : e.next[list[i]]) if (!r.gone[o] && h[o] > 0.0f) { r.gone[o] = 1; list.push_back(o); }
+    float sum[3] = {}, mid[3] = {}, len = 0;
+    for (const auto& t : e.tri) {
+        const int g = r.gone[t[0]] + r.gone[t[1]] + r.gone[t[2]];
+        if (g == 0 || g == 3) continue;
+        int k = 0;                                // the corner on its own side
+        while (r.gone[t[k]] != (g == 1)) ++k;
+        std::array<float, 6> c;
+        for (int j = 0; j < 2; ++j) {             // j = 0: towards the next corner, 1: towards the one before
+            const uint16_t a = t[k], b = t[(k + 1 + j) % 3];
+            const float f = std::clamp(h[a] / (h[a] - h[b]), 0.0f, 1.0f);
+            const int at_ = g == 1 ? 3 * (1 - j) : 3 * j;
+            for (int i = 0; i < 3; ++i) c[at_ + i] = e.p[a][i] + f * (e.p[b][i] - e.p[a][i]) - at[i];
+        }
+        const float u[3] = {c[0], c[1], c[2]}, v[3] = {c[3], c[4], c[5]}, d[3] = {v[0] - u[0], v[1] - u[1], v[2] - u[2]}, l = len3(d);
+        float x[3];
+        cross3(u, v, x);
+        for (int i = 0; i < 3; ++i) { sum[i] += 0.5f * x[i]; mid[i] += 0.5f * l * (u[i] + v[i]); }
+        len += l;
+        for (int i = 0; i < 3; ++i) { c[i] += at[i]; c[3 + i] += at[i]; }
+        r.cut.push_back(c);
+    }
+    if (!(len > 0.0f)) return false;
+    r.area = std::fabs(dot3(sum, out));
+    for (int i = 0; i < 3; ++i) centre[i] = at[i] + mid[i] / len;
+    return r.area > 0.0f;
+}
+
+ShellEnd shell_end(const ShellEdges& e, const MeshTopology::Shell& s, const std::vector<uint16_t>& contact) {
+    ShellEnd r, trial;
+    float c[3] = {}, d[3];
+    for (uint16_t i : contact) for (int k = 0; k < 3; ++k) c[k] += e.p[i][k] / static_cast<float>(contact.size());
+    for (int k = 0; k < 3; ++k) d[k] = c[k] - s.com[k];
+    if (!unit3(d)) return r;
+    float lo = 1e30f, hi = -1e30f;
+    auto along = [&](const std::array<float, 3>& p) { return p[0] * d[0] + p[1] * d[1] + p[2] * d[2]; };
+    for (const auto& p : e.p) { lo = std::min(lo, along(p)); hi = std::max(hi, along(p)); }
+    const float L = hi - lo;
+    if (!(L > 0.0f) || hi - (c[0] * d[0] + c[1] * d[1] + c[2] * d[2]) > 0.42f * L) return r;      // touches with its side
+    uint16_t seed = contact[0];
+    for (uint16_t i : contact) if (along(e.p[i]) > along(e.p[seed])) seed = i;
+    const float top = along(e.p[seed]);
+    // the first level from the end where the limb is about as thick as it gets there
+    constexpr int kLevels = 10;
+    float area[kLevels] = {}, mid[kLevels][3] = {}, best = 0;
+    for (int k = 0; k < kLevels; ++k) {
+        const float level = top - L * (0.015f + 0.033f * static_cast<float>(k));
+        const float at[3] = {d[0] * level, d[1] * level, d[2] * level};
+        if (section(e, seed, at, d, trial, mid[k])) area[k] = trial.area;
+        best = std::max(best, area[k]);
+    }
+    int pick = 0;
+    while (pick < kLevels - 1 && area[pick] < 0.6f * best) ++pick;
+    if (!(area[pick] > 0.0f)) return r;
+    // square to the limb there, not to the line from its middle
+    const int deep = std::min(pick + 5, kLevels - 1);
+    float o[3] = {d[0], d[1], d[2]};
+    if (deep > pick && area[deep] > 0.0f) {
+        float v[3] = {mid[pick][0] - mid[deep][0], mid[pick][1] - mid[deep][1], mid[pick][2] - mid[deep][2]};
+        if (unit3(v) && dot3(v, d) > 0.6f) for (int k = 0; k < 3; ++k) o[k] += v[k];
+        unit3(o);
+    }
+    float centre[3];
+    if (!section(e, seed, mid[pick], o, r, centre) || r.area < 0.35f * area[pick] || r.area > 2.5f * area[pick]) {
+        std::copy_n(d, 3, o);
+        if (!section(e, seed, mid[pick], o, r, centre)) return r;
+    }
+    std::copy_n(centre, 3, r.at);
+    std::copy_n(o, 3, r.out);
+    const size_t gone = static_cast<size_t>(std::count(r.gone.begin(), r.gone.end(), uint8_t(1)));
+    r.ok = r.cut.size() >= 3 && gone * 10 <= 6 * r.gone.size();
+    return r;
+}
+
+// Convex outline of the pieces of a cut in its plane, a little inside of it, at most 10 corners.
+std::vector<float> hole_outline(const ShellEnd& e) {
+    float u[3], v[3], a[3] = {};
+    a[std::fabs(e.out[0]) < 0.6f ? 0 : 1] = 1.0f;
+    cross3(a, e.out, u);
+    unit3(u);
+    cross3(e.out, u, v);
+    std::vector<std::array<float, 2>> q, hull;
+    for (const auto& c : e.cut) for (int j = 0; j < 6; j += 3) {
+        const float d[3] = {c[j] - e.at[0], c[j + 1] - e.at[1], c[j + 2] - e.at[2]};
+        q.push_back({dot3(d, u), dot3(d, v)});
+    }
+    std::sort(q.begin(), q.end());
+    auto turn = [](const std::array<float, 2>& o, const std::array<float, 2>& a_, const std::array<float, 2>& b) { return (a_[0] - o[0]) * (b[1] - o[1]) - (a_[1] - o[1]) * (b[0] - o[0]); };
+    for (int pass = 0; pass < 2; ++pass) {
+        const size_t base = hull.size();
+        for (const auto& p : q) {
+            while (hull.size() >= base + 2 && turn(hull[hull.size() - 2], hull.back(), p) <= 0.0f) hull.pop_back();
+            hull.push_back(p);
+        }
+        hull.pop_back();
+        std::reverse(q.begin(), q.end());
+    }
+    while (hull.size() > 3) {                     // drop the corner that adds least
+        size_t least = 0;
+        float la = 1e30f, total = 0;
+        for (size_t i = 0; i < hull.size(); ++i) {
+            const float t = turn(hull[(i + hull.size() - 1) % hull.size()], hull[i], hull[(i + 1) % hull.size()]);
+            total += hull[i][0] * hull[(i + 1) % hull.size()][1] - hull[i][1] * hull[(i + 1) % hull.size()][0];
+            if (t < la) { la = t; least = i; }
+        }
+        if (hull.size() <= 10 && la > 0.02f * total) break;
+        hull.erase(hull.begin() + static_cast<ptrdiff_t>(least));
+    }
+    std::vector<float> out;
+    for (const auto& h : hull) for (int k = 0; k < 3; ++k) out.push_back(e.at[k] + 0.94f * (h[0] * u[k] + h[1] * v[k]));
+    return out;
+}
+
+// Is any of the triangle inside the prism of a convex outline along `out`?
+bool in_prism(const std::vector<float>& hole, const float out[3], const float* a, const float* b, const float* c) {
+    std::array<std::array<float, 3>, 16> poly, tmp;
+    size_t n = 3;
+    std::copy_n(a, 3, poly[0].data()); std::copy_n(b, 3, poly[1].data()); std::copy_n(c, 3, poly[2].data());
+    const size_t m = hole.size() / 3;
+    for (size_t i = 0; i < m; ++i) {
+        const float *h0 = &hole[3 * i], *h1 = &hole[3 * ((i + 1) % m)], e[3] = {h1[0] - h0[0], h1[1] - h0[1], h1[2] - h0[2]};
+        float in[3];
+        cross3(out, e, in);
+        size_t k = 0;
+        for (size_t j = 0; j < n; ++j) {
+            const auto &p = poly[j], &q = poly[(j + 1) % n];
+            const float dp = (p[0] - h0[0]) * in[0] + (p[1] - h0[1]) * in[1] + (p[2] - h0[2]) * in[2];
+            const float dq = (q[0] - h0[0]) * in[0] + (q[1] - h0[1]) * in[1] + (q[2] - h0[2]) * in[2];
+            if (dp >= 0.0f && k < tmp.size()) tmp[k++] = p;
+            if ((dp >= 0.0f) != (dq >= 0.0f) && k < tmp.size()) { const float f = dp / (dp - dq); tmp[k++] = {p[0] + f * (q[0] - p[0]), p[1] + f * (q[1] - p[1]), p[2] + f * (q[2] - p[2])}; }
+        }
+        if (k < 3) return false;
+        std::copy_n(tmp.begin(), k, poly.begin());
+        n = k;
+    }
+    return true;
+}
+
+// The triangles that a cut across the end of a shell takes away or shortens.
+void cut_end(const Mesh& mesh, const MeshTopology& topo, const MeshTopology::Shell& s, const ShellEdges& e, const ShellEnd& end, LimbJoint& joint) {
+    for (size_t i = 0; i < s.tris.size(); ++i) {
+        const MeshTopology::Tri& t = topo.tris[s.tris[i]];
+        const auto& q = e.tri[i];
+        const uint8_t g[3] = {end.gone[q[0]], end.gone[q[1]], end.gone[q[2]]};
+        if (!(g[0] | g[1] | g[2])) continue;
+        const MeshTri& m = mesh.tris[t.src];               // in the order of the mesh's own triangle
+        uint8_t bits = 0;
+        for (int k = 0; k < 3; ++k) if (g[k]) bits |= t.v[k] == m.i0 ? 1 : t.v[k] == m.i1 ? 2 : 4;
+        joint.limb_tris.push_back({t.src, bits});
+    }
+}
+
+// A part of an articulated rig turns about its own origin: that is where it was attached.
+void pivot_joint(const Mesh& mesh, const WeldedMesh& w, const std::vector<uint8_t>& piece, LimbAnalysis& a) {
+    const MeshTopology topo = mesh_topology(mesh.tris, piece, w, 2.5f);
+    const MeshTopology::Shell* s = nullptr;
+    for (const MeshTopology::Shell& c : topo.shells) if (c.solid && c.tris.size() >= 8 && (!s || c.area > s->area)) s = &c;
+    if (!s || s->hole_area > 0.02f * s->area) return;          // open already
+    const ShellEdges e = shell_edges(topo, *s, w);
+    uint16_t nearest = 0;
+    float best = 1e30f;
+    for (size_t i = 0; i < e.p.size(); ++i) { const float d = len3(e.p[i].data()); if (d < best) { best = d; nearest = static_cast<uint16_t>(i); } }
+    if (best > 0.25f * w.diag) return;
+    std::vector<uint16_t> contact{nearest};
+    for (size_t i = 0; i < e.p.size(); ++i) if (i != nearest && len3(e.p[i].data()) < best + 0.06f * w.diag) contact.push_back(static_cast<uint16_t>(i));
+    const ShellEnd end = shell_end(e, *s, contact);
+    if (!end.ok || std::sqrt(end.area / 3.14159265f) < 0.02f * w.diag) return;
+    LimbJoint joint;
+    std::copy_n(end.at, 3, joint.at);
+    std::copy_n(end.out, 3, joint.out);
+    cut_end(mesh, topo, *s, e, end, joint);
+    if (!joint.limb_tris.empty()) a.joints.push_back(std::move(joint));
+}
+
+// A piece that would show no wound (a boot under a skirt of plates, a robe, a bust in its breastplate): its end next to the rest
+// of the body is cut off.
+void force_wounds(const Mesh& mesh, const WeldedMesh& w, const MeshTopology& topo, LimbAnalysis& a) {
+    LimbRole roles[kLimbMaxPieces];
+    limb_piece_roles(mesh, a, roles);
+    for (unsigned c = 0; c < a.used; ++c) {
+        if (hard_part(roles[c])) continue;
+        bool has = false;
+        for (const LimbJoint& j : a.joints) has = has || (j.limb == c && !j.limb_tris.empty()) || (j.other == c && !j.other_tris.empty());
+        for (const MeshTopology::Ring& r : topo.rings) {
+            if (has) break;
+            const MeshTopology::Shell& s = topo.shells[r.shell];
+            if (s.piece != c || !s.solid || r.p.size() < 3) continue;
+            const RingShape q = ring_shape(w, r.p);
+            has = r.cuts * 4 >= r.p.size() ? q.ok && q.radius > 0.02f * w.diag : judge_hole(topo, r, q, w) == Hole::kWound;
+        }
+        if (has) continue;
+        const MeshTopology::Shell* main = nullptr;
+        float total = 0;
+        for (const MeshTopology::Shell& s : topo.shells) {
+            if (s.piece != c) continue;
+            total += s.area;
+            if ((s.solid || s.bowl) && s.tris.size() >= 6 && s.corners.size() < 1000 && (!main || s.area > main->area)) main = &s;
+        }
+        if (!main || main->area < 0.25f * total) continue;
+        // its corners next to another part of the body
+        std::vector<float> gap(main->corners.size(), 1e30f);
+        float least = 1e30f, to[3] = {};
+        int other = -1;
+        for (const MeshTopology::Shell& o : topo.shells) {
+            if (o.piece == c || o.piece >= a.used || hard_part(roles[o.piece]) || o.tris.size() < 4) continue;
+            for (size_t i = 0; i < gap.size(); ++i) for (uint32_t q : o.corners) {
+                const float* p = w.pos[main->corners[i]].data();
+                const float d[3] = {w.pos[q][0] - p[0], w.pos[q][1] - p[1], w.pos[q][2] - p[2]}, l = std::sqrt(dot3(d, d));
+                gap[i] = std::min(gap[i], l);
+                if (l < least) { least = l; other = o.piece; std::copy_n(w.pos[q].data(), 3, to); }
+            }
+        }
+        if (other < 0) continue;
+        const ShellEdges e = shell_edges(topo, *main, w);
+        ShellEnd end;
+        for (int turn = 0; turn < 2 && !end.ok; ++turn) {      // where it is near; else the end on that side
+            std::vector<uint16_t> at;
+            if (turn == 0) {
+                for (size_t i = 0; i < gap.size(); ++i) if (gap[i] < least + 0.04f * w.diag) at.push_back(static_cast<uint16_t>(i));
+            } else {
+                float d[3] = {to[0] - main->com[0], to[1] - main->com[1], to[2] - main->com[2]}, lo = 1e30f, hi = -1e30f;
+                const float* x = a.shape[c].axis;               // along the piece
+                if (const float k = dot3(d, x); std::fabs(k) > 0.4f * len3(d)) for (int i = 0; i < 3; ++i) d[i] = k > 0 ? x[i] : -x[i];
+                if (!unit3(d)) break;
+                for (const auto& p : e.p) { lo = std::min(lo, dot3(p.data(), d)); hi = std::max(hi, dot3(p.data(), d)); }
+                for (size_t i = 0; i < e.p.size(); ++i) if (dot3(e.p[i].data(), d) > hi - 0.08f * (hi - lo)) at.push_back(static_cast<uint16_t>(i));
+            }
+            if (!at.empty()) end = shell_end(e, *main, at);
+            if (end.ok && std::sqrt(end.area / 3.14159265f) < 0.012f * w.diag) end.ok = false;
+        }
+        if (!end.ok) continue;
+        LimbJoint joint;
+        joint.limb = static_cast<uint8_t>(c); joint.other = static_cast<uint8_t>(other);
+        std::copy_n(end.at, 3, joint.at);
+        std::copy_n(end.out, 3, joint.out);
+        cut_end(mesh, topo, *main, e, end, joint);
+        if (!joint.limb_tris.empty()) a.joints.push_back(std::move(joint));
+    }
+}
+
+void find_joints(const Mesh& mesh, const WeldedMesh& w, LimbAnalysis& a) {
+    std::vector<uint8_t> piece = a.assign;
+    for (size_t t = 0; t < piece.size(); ++t) if (a.second_layer[t]) piece[t] = MeshTopology::kNone;
+    if (a.pieces < 2) { pivot_joint(mesh, w, piece, a); return; }
+    if (a.used < 2) return;
+    const MeshTopology topo = mesh_topology(mesh.tris, piece, w);
+    const size_t ns = topo.shells.size();
+    if (ns > 200) return;
+    const float margin = 0.02f * w.diag;
+    std::vector<int> group(ns);                   // shells that hang together already
+    std::iota(group.begin(), group.end(), 0);
+    auto find = [&](int x) { while (group[x] != x) x = group[x] = group[group[x]]; return x; };
+    auto near_box = [&](const MeshTopology::Shell& s, const float* p, float m) {
+        for (int k = 0; k < 3; ++k) if (p[k] < s.lo[k] - m || p[k] > s.hi[k] + m) return false;
+        return true;
+    };
+    auto boxes = [&](const MeshTopology::Shell& s, const MeshTopology::Shell& t, float m) {
+        for (int k = 0; k < 3; ++k) if (s.lo[k] > t.hi[k] + m || t.lo[k] > s.hi[k] + m) return false;
+        return true;
+    };
+    for (size_t i = 0; i < ns; ++i) for (size_t j = i + 1; j < ns; ++j)
+        if (topo.shells[i].piece == topo.shells[j].piece && boxes(topo.shells[i], topo.shells[j], margin)) group[find(static_cast<int>(i))] = find(static_cast<int>(j));
+    struct RingAt { float c[3], r; int shell; };
+    std::vector<RingAt> open;                     // openings that are there already
+    for (const MeshTopology::Ring& r : topo.rings) {
+        if (!topo.shells[r.shell].solid || r.p.size() < 3) continue;
+        const RingShape s = ring_shape(w, r.p);
+        if (!s.ok || s.radius < 0.012f * w.diag) continue;
+        open.push_back({{s.c[0], s.c[1], s.c[2]}, s.radius, r.shell});
+        if (r.cuts * 4 >= r.p.size())             // cut from its neighbour: these two are joined
+            for (size_t i = 0; i < r.p.size(); ++i) {
+                if (r.beyond[i] == MeshTopology::kNone) continue;
+                for (size_t j = 0; j < ns; ++j)
+                    if (topo.shells[j].piece == r.beyond[i] && topo.shells[j].solid && std::binary_search(topo.shells[j].corners.begin(), topo.shells[j].corners.end(), r.p[i])) group[find(r.shell)] = find(static_cast<int>(j));
+            }
+    }
+    // inside: crossings of a line along x with the shell's surface, counted with their direction
+    auto contact = [&](const MeshTopology::Shell& s, const float* p, bool& inside) {
+        int wind = 0;
+        bool close = false;
+        float q[3];
+        const float y = p[1] + 1.7e-5f * w.diag, z = p[2] + 2.3e-5f * w.diag;
+        for (uint32_t ti : s.tris) {
+            const MeshTopology::Tri& t = topo.tris[ti];
+            const float *A = w.pos[t.p[0]].data(), *B = w.pos[t.p[1]].data(), *C = w.pos[t.p[2]].data();
+            const float h = (p[0] - A[0]) * t.n[0] + (p[1] - A[1]) * t.n[1] + (p[2] - A[2]) * t.n[2];
+            const float e0 = (B[1] - A[1]) * (z - A[2]) - (B[2] - A[2]) * (y - A[1]), e1 = (C[1] - B[1]) * (z - B[2]) - (C[2] - B[2]) * (y - B[1]), e2 = (A[1] - C[1]) * (z - C[2]) - (A[2] - C[2]) * (y - C[1]);
+            if ((e0 > 0 && e1 > 0 && e2 > 0) || (e0 < 0 && e1 < 0 && e2 < 0)) {      // the surface lies at larger x and faces +x: one out
+                if (h * t.n[0] < 0.0f) wind += t.n[0] > 0.0f ? 1 : -1;
+            }
+            if (!close && std::fabs(h) < margin) close = point_triangle_dist2(p, A, B, C, q) < margin * margin;
+        }
+        inside = wind > 0;
+        return inside || close;
+    };
+    struct Touch { int s, t; float weight; std::vector<uint16_t> at; };
+    std::vector<Touch> touches;
+    for (size_t i = 0; i < ns; ++i) {
+        const MeshTopology::Shell& s = topo.shells[i];
+        if (!s.solid || s.tris.size() < 6 || s.corners.size() > 4000) continue;
+        for (size_t j = 0; j < ns; ++j) {
+            const MeshTopology::Shell& t = topo.shells[j];
+            if (i == j || s.piece == t.piece || !t.solid || t.tris.size() < 6 || !boxes(s, t, margin)) continue;
+            Touch c{static_cast<int>(i), static_cast<int>(j), 0.0f, {}};
+            for (size_t k = 0; k < s.corners.size(); ++k) {
+                const float* p = w.pos[s.corners[k]].data();
+                bool inside = false;
+                if (!near_box(t, p, margin) || !contact(t, p, inside)) continue;
+                c.weight += inside ? 3.0f : 1.0f;
+                c.at.push_back(static_cast<uint16_t>(k));
+            }
+            if (!c.at.empty()) touches.push_back(std::move(c));
+        }
+    }
+    // the firmest contacts first; two parts that hang together otherwise merely lie against each other
+    std::stable_sort(touches.begin(), touches.end(), [&](const Touch& x, const Touch& y) { return x.weight > y.weight; });
+    std::vector<ShellEdges> edges(ns);
+    auto end_of = [&](const Touch& c) {
+        ShellEdges& e = edges[c.s];
+        if (e.p.empty()) e = shell_edges(topo, topo.shells[c.s], w);
+        return shell_end(e, topo.shells[c.s], c.at);
+    };
+    auto opening_near = [&](int shell, const float* at, float r) {
+        for (const RingAt& o : open) {
+            const float d[3] = {o.c[0] - at[0], o.c[1] - at[1], o.c[2] - at[2]};
+            if (o.shell == shell && len3(d) < 0.8f * (o.r + r)) return true;
+        }
+        return false;
+    };
+    auto join = [&](const Touch& c) {
+        if (find(c.s) == find(c.t)) return;
+        ShellEnd end = end_of(c);
+        int limb = c.s, other = c.t;
+        for (const Touch& b : touches) if (b.s == c.t && b.t == c.s) {            // both reach into each other: the thinner one is the limb
+            ShellEnd back = end_of(b);
+            if (back.ok && (!end.ok || back.area < end.area)) { end = std::move(back); limb = c.t; other = c.s; }
+        }
+        if (!end.ok) return;
+        const float r = std::sqrt(end.area / 3.14159265f);
+        if (r < 0.008f * w.diag) return;
+        group[find(c.s)] = find(c.t);
+        LimbJoint joint;
+        joint.limb = topo.shells[limb].piece; joint.other = topo.shells[other].piece;
+        std::copy_n(end.at, 3, joint.at);
+        std::copy_n(end.out, 3, joint.out);
+        if (!opening_near(limb, end.at, r)) cut_end(mesh, topo, topo.shells[limb], edges[limb], end, joint);
+        if (!opening_near(other, end.at, r)) {
+            joint.hole = hole_outline(end);
+            // where the limb goes in: the nearest side of the other shell that faces it
+            const MeshTopology::Shell& s = topo.shells[other];
+            int seed = -1;
+            float best = 0.75f * len3(std::array<float, 3>{topo.shells[limb].hi[0] - topo.shells[limb].lo[0], topo.shells[limb].hi[1] - topo.shells[limb].lo[1], topo.shells[limb].hi[2] - topo.shells[limb].lo[2]}.data());
+            for (size_t i = 0; i < s.tris.size(); ++i) {
+                const MeshTopology::Tri& t = topo.tris[s.tris[i]];
+                const float f = dot3(t.n, end.out);
+                if (f > -0.08f) continue;
+                float q[3];
+                const float d = std::sqrt(point_triangle_dist2(end.at, w.pos[t.p[0]].data(), w.pos[t.p[1]].data(), w.pos[t.p[2]].data(), q));
+                const float v[3] = {q[0] - end.at[0], q[1] - end.at[1], q[2] - end.at[2]}, along = dot3(v, end.out);
+                const float off = std::sqrt(std::max(0.0f, d * d - along * along)), score = std::fabs(along) + 3.0f * off;
+                if (score < best && in_prism(joint.hole, end.out, w.pos[t.p[0]].data(), w.pos[t.p[1]].data(), w.pos[t.p[2]].data())) { best = score; seed = static_cast<int>(i); }
+            }
+            if (seed >= 0) {
+                std::vector<uint8_t> state(s.tris.size(), 0);           // 1: taken, 2: no
+                std::vector<uint32_t> list{static_cast<uint32_t>(seed)};
+                state[seed] = 1;
+                for (size_t at = 0; at < list.size(); ++at) {
+                    const MeshTopology::Tri& t = topo.tris[s.tris[list[at]]];
+                    joint.other_tris.push_back(t.src);
+                    for (size_t i = 0; i < s.tris.size(); ++i) {
+                        if (state[i]) continue;
+                        const MeshTopology::Tri& o = topo.tris[s.tris[i]];
+                        int shared = 0;
+                        for (uint32_t p : o.p) shared += p == t.p[0] || p == t.p[1] || p == t.p[2];
+                        if (!shared) continue;
+                        if (dot3(o.n, end.out) > -0.05f || !in_prism(joint.hole, end.out, w.pos[o.p[0]].data(), w.pos[o.p[1]].data(), w.pos[o.p[2]].data())) { state[i] = 2; continue; }
+                        state[i] = 1;
+                        list.push_back(static_cast<uint32_t>(i));
+                    }
+                }
+            } else joint.hole.clear();
+        }
+        if (!joint.limb_tris.empty() || !joint.other_tris.empty()) a.joints.push_back(std::move(joint));
+    };
+    for (const Touch& c : touches) join(c);
+    // limbs that hang near the rest without touching it (a leg under a skirt of plates): the nearest ends, up to a hand's width away
+    for (int round = 0; round < 8; ++round) {
+        std::vector<float> area(ns, 0.0f);
+        for (size_t i = 0; i < ns; ++i) area[find(static_cast<int>(i))] += topo.shells[i].area;
+        const int core = static_cast<int>(std::max_element(area.begin(), area.end()) - area.begin());
+        Touch best{-1, -1, 0.0f, {}};
+        float gap = 0.11f * w.diag;
+        for (size_t i = 0; i < ns; ++i) {
+            const MeshTopology::Shell& s = topo.shells[i];
+            if (!s.solid || s.tris.size() < 8 || find(static_cast<int>(i)) == core) continue;
+            for (size_t j = 0; j < ns; ++j) {
+                const MeshTopology::Shell& t = topo.shells[j];
+                if (find(static_cast<int>(j)) != core || !t.solid || t.piece == s.piece || t.tris.size() < 6 || !boxes(s, t, gap)) continue;
+                for (size_t k = 0; k < s.corners.size(); ++k) {
+                    const float* p = w.pos[s.corners[k]].data();
+                    if (!near_box(t, p, gap)) continue;
+                    for (uint32_t ti : t.tris) {
+                        const MeshTopology::Tri& q = topo.tris[ti];
+                        float at[3];
+                        const float h = (p[0] - w.pos[q.p[0]][0]) * q.n[0] + (p[1] - w.pos[q.p[0]][1]) * q.n[1] + (p[2] - w.pos[q.p[0]][2]) * q.n[2];
+                        if (std::fabs(h) >= gap) continue;
+                        const float d = std::sqrt(point_triangle_dist2(p, w.pos[q.p[0]].data(), w.pos[q.p[1]].data(), w.pos[q.p[2]].data(), at));
+                        if (d < gap) { gap = d; best.s = static_cast<int>(i); best.t = static_cast<int>(j); best.at.assign(1, static_cast<uint16_t>(k)); }
+                    }
+                }
+            }
+        }
+        if (best.s < 0) break;
+        const size_t before = a.joints.size();
+        join(best);
+        if (find(best.s) != find(best.t)) group[find(best.s)] = find(best.t);       // no end there: leave it alone
+        if (a.joints.size() == before && best.at.empty()) break;
+    }
+    force_wounds(mesh, w, topo, a);
+}
 
 std::shared_ptr<LimbAnalysis> analyse_uncached(const Mesh& mesh, unsigned pieces, uint64_t hash) {
     auto a = std::make_shared<LimbAnalysis>();
@@ -177,6 +640,8 @@ std::shared_ptr<LimbAnalysis> analyse_uncached(const Mesh& mesh, unsigned pieces
         a->half_mass[k][1] = vb / (va + vb);
         a->breakable[k] = true;
     }
+    a->second_layer = second_layer(mesh, w);
+    find_joints(mesh, w, *a);
     return a;
 }
 
@@ -211,6 +676,43 @@ std::shared_ptr<const LimbAnalysis> limb_analysis_lookup(uint32_t lodrec, uint32
     for (auto it = c.index.rbegin(); it != c.index.rend(); ++it)
         if (it->lodrec == lodrec && it->model == model && it->pieces == pieces) return it->a;
     return nullptr;
+}
+
+void limb_note_kind(uint32_t lodrec, uint32_t model, uint32_t kind, uint16_t hint) {
+    if (!lodrec) return;
+    AnatomyCache& c = anatomy_cache();
+    std::lock_guard<std::mutex> lock(c.mu);
+    for (auto it = c.kinds.begin(); it != c.kinds.end(); ++it)
+        if (it->lodrec == lodrec && it->model == model) { c.kinds.erase(it); break; }
+    c.kinds.push_back({lodrec, model, kind, hint});
+    while (c.kinds.size() > kLimbCacheEntries) c.kinds.pop_front();
+}
+
+void limb_piece_roles(const Mesh& mesh, const LimbAnalysis& a, LimbRole* roles) {
+    std::fill_n(roles, kLimbMaxPieces, LimbRole::kUnknown);
+    if (a.used < 2) return;
+    uint32_t kind = 25;
+    uint16_t hint = 0;
+    bool known = false;
+    {
+        AnatomyCache& c = anatomy_cache();
+        std::lock_guard<std::mutex> lock(c.mu);
+        for (auto it = c.kinds.rbegin(); it != c.kinds.rend() && !known; ++it)
+            if (it->lodrec == mesh.lodrec && it->model == mesh.model) { kind = it->kind; hint = it->hint; known = true; }
+    }
+    const float h = std::max(a.bmax[1] - a.bmin[1], 1e-4f);
+    if (!known) kind = h > 0.8f * std::max(a.bmax[0] - a.bmin[0], a.bmax[2] - a.bmin[2]) ? 4u : 15u;     // read as a grunt or a wolf
+    LimbPieceIn in[kLimbMaxPieces];
+    float centre[3] = {}, total = 0;
+    for (unsigned k = 0; k < a.used; ++k) {
+        const LimbPieceShape& s = a.shape[k];
+        std::copy_n(s.com, 3, in[k].com); std::copy_n(s.axis, 3, in[k].axis); std::copy_n(s.ext, 3, in[k].ext);
+        in[k].mass = s.volume; in[k].from_split = true; in[k].split_torso = k == 0;
+        for (int i = 0; i < 3; ++i) centre[i] += s.com[i] * s.volume;
+        total += s.volume;
+    }
+    for (float& v : centre) v /= std::max(total, 1e-12f);
+    limb_classify(kind, in, a.used, a.bmin[1], h, centre, roles, hint);
 }
 
 LimbCacheStats limb_cache_stats() {

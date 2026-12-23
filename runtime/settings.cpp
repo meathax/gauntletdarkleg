@@ -675,7 +675,17 @@ PcSettings merge_menu_changes(const PcSettings &file,const PcSettings &session,c
     return merged;
 }
 
-PcSettings PcSettings::load(const std::string &path) {
+PcSettings PcSettings::load(const std::string &path){return load_file(path,nullptr);}
+PcSettings PcSettings::load_repaired(const std::string &path,std::vector<std::string> &skipped){return load_file(path,&skipped);}
+// skipped null: strict, one bad line refuses the file. Otherwise every line that is no setting, or whose value the program
+// does not accept, is left out (the option keeps its default) and named in `skipped`.
+PcSettings PcSettings::load_file(const std::string &path,std::vector<std::string> *skipped) {
+    const auto assign=[](PcSettings &to,const std::string &key,const std::string &value){
+        if(assign_setting(to,key,value))return;
+        // A key of another build. Keep the line; the last one wins, as for known keys.
+        auto old=std::find_if(to.unknown_keys.begin(),to.unknown_keys.end(),[&](const auto &entry){return entry.first==key;});
+        if(old!=to.unknown_keys.end())old->second=value;else to.unknown_keys.emplace_back(key,value);
+    };
     PcSettings s;const auto file=fs::u8path(path);std::ifstream in(file,std::ios::binary);
     if(!in) {
         std::error_code ec;const bool exists=fs::exists(file,ec);
@@ -707,13 +717,14 @@ PcSettings PcSettings::load(const std::string &path) {
             if(key=="code_characters_reviewed"){code_characters_reviewed=true;continue;}
             if(key=="fast_loading_reviewed"){fast_loading_reviewed=true;continue;}
             if(key=="pad_movement_reviewed"){pad_movement_reviewed=true;continue;}
-            if(!assign_setting(s,key,value)) {
-                // A key of another build. Keep the line; the last one wins,
-                // as for known keys.
-                auto old=std::find_if(s.unknown_keys.begin(),s.unknown_keys.end(),[&](const auto &entry){return entry.first==key;});
-                if(old!=s.unknown_keys.end())old->second=value;else s.unknown_keys.emplace_back(key,value);
+            if(!skipped)assign(s,key,value);
+            else {   // `s` stays valid line by line
+                PcSettings probe=s;assign(probe,key,value);
+                probe.hdr_peak=std::max(probe.hdr_peak,probe.hdr_paper_white);   // the one pair that is put right after the last line, below
+                probe.validate();assign(s,key,value);
             }
         }catch(const std::exception &e) {
+            if(skipped){skipped->push_back("line "+std::to_string(line_number)+": "+e.what());continue;}
             throw std::runtime_error("settings line "+std::to_string(line_number)+": "+e.what());
         }
     }
@@ -954,6 +965,22 @@ void apply_arcade_original(PcSettings &s) {
     s.audio_kill_sound="off";
 }
 
+void leave_arcade_original(PcSettings &s,const PcSettings &before) {
+    if(s.scene_source)return;   // only Arcade (or a file edited by hand) turns the 3D scene renderer off
+    const PcSettings base=before.scene_source?before:PcSettings{};
+    PcSettings arcade=s;apply_arcade_original(arcade);
+    const auto back=[&](auto... member){((s.*member==arcade.*member?void(s.*member=base.*member):void()),...);};
+    using P=PcSettings;
+    back(&P::internal_scale,&P::interpolation,&P::interpolation_latency,&P::frame_generation,&P::aa_mode,&P::anti_aliasing,
+         &P::texture_filter,&P::dither,&P::aspect_mode,&P::aspect_ratio,&P::widescreen,&P::integer_scaling,&P::ambient_light,
+         &P::hud_style,&P::hud_scale,&P::hud_filter,&P::hud_opacity,&P::crt_preset,&P::beam_simulation,&P::hdr,&P::gamma,
+         &P::sharpness,&P::saturation,&P::scanline_strength,&P::brightness,&P::contrast,&P::colour_assist,&P::motion_blur,
+         &P::adaptive_quality,&P::camera_fov,&P::floor_arrows,&P::audio_kill_sound,&P::dlss_preset,&P::hardware_fog,
+         &P::arcade_slowdown,&P::select_3d_models,&P::low_latency,&P::wide_gameplay,&P::crt_source,
+         &P::title_cinematic_camera);
+    s.scene_source=true;
+}
+
 bool matches_arcade_original(const PcSettings &settings) {
     PcSettings probe=settings;apply_arcade_original(probe);
     return probe==settings;
@@ -1073,7 +1100,7 @@ const std::vector<SettingInfo> &setting_catalog() {
         {"dynamic_weather","Surfaces","Dynamic realm weather","off, standard, high","off",S::Live,"GDL_SCENE_WEATHER (off, standard, high). Wind-driven rain, snow, ash and sand, moving cloud shadows and lightning. Enable sky for storm clouds and surface weathering for wet stone, ripples and runoff."},
         {"interactive_surfaces","Surfaces","Interactive water & trails","off, on","off",S::Live,"GDL_SCENE_INTERACTIVE_SURFACES (off, on). 2D world-anchored wave-equation water and puddle ripples driven by heroes, enemies and impacts, plus recessed persistent boot trails in snow, sand and mud."},
         {"surface_weathering","Surfaces","Surface weathering","off, low, high","off",S::Live,"GDL_SCENE_WEATHERING (off, low, high). World-space grime, damp, puddles, moss, dust and frost on the light-mapped world; characters, pickups, liquids and glowing surfaces are left alone (docs/NEXTGEN_OPTIONS_weathering.md)."},
-        {"geometry_detail","Surfaces","Geometry detail","original, smoothed, enhanced, ultra","original",S::Live,"GDL_SCENE_GEOMETRY (0, 1, 2, 3). Original uses the exact triangle list, Smoothed and Enhanced refine silhouettes on CPU, and Ultra adds adaptive GPU PN-triangle tessellation and high-budget surface displacement. Collision and gameplay stay unchanged."},
+        {"geometry_detail","Surfaces","Geometry detail","original, smoothed, enhanced, ultra","original",S::Live,"GDL_SCENE_GEOMETRY (0, 1, 2, 3). Original uses the exact triangle list, Smoothed refines the silhouettes of the models that carry normals. Enhanced and Ultra also draw round what the arcade built from a few flat plates (barrels, pillars, monsters, the ground), with even baked light; GDL_SCENE_ROUND=0 leaves that out. Ultra adds adaptive GPU PN-triangle tessellation and high-budget surface displacement. Collision and gameplay stay unchanged."},
         {"character_models","Surfaces","Character models","arcade, enhanced","enhanced",S::Live,"GDL_HD_HEROES (0, 1). Draws playable heroes with the fitted high-detail 3D models and animated cloth, hair and weapons instead of the original arcade meshes. Arcade keeps the original low-poly models. Gameplay collision and ray-tracing proxies stay unchanged. Switches on Apply."},
         {"hero_physics","Surfaces","Cloth & hair physics","on, off","on",S::Live,"GDL_SCENE_HERO_PHYSICS (0, 1). Capes, skirts, robes, hair and beards of the enhanced heroes swing, flow and react to wind and movement. The full solve runs 30 times a game second and every rendered frame in between carries the mesh with its bones, so the cost no longer grows with the frame rate. Off: they follow the body rigidly and nothing is simulated (runtime/scene_render/hero_physics_signal.h)."},
         {"character_shading","Surfaces","Character shading","off, enhanced, ultra","off",S::Live,"GDL_SCENE_CHARACTER_SHADING (off, enhanced, ultra). Heroes, enemies and bosses get a shading model per painted region instead of one generic surface: skin with soft scattering past the shadow line, metal armour with sharp highlights and reflections, cloth with a soft sheen, hair and fur with strand highlights, leather, and gems that glint (Ultra). A rim light follows the scene light and keeps characters readable in dark dungeons. Works with ray-traced lighting on or off. Costs under 0.1 ms on an RTX 4090 at 1440p; changing it recreates the scene renderer on Apply."},

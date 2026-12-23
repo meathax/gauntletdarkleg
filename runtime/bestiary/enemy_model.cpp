@@ -1,4 +1,5 @@
 #include "enemy_model.h"
+#include "gait.h"
 #include "../select3d/hero_rig.h"
 #include <algorithm>
 #include <cmath>
@@ -23,8 +24,9 @@ void remove_supply_pile(scene::Mesh& m,const Form& f) {
         };
         unsigned n=0;
         for(const auto& t:m.tris)if(matches(t)) {
+            // The pile is animated with the body and reaches 2.82 (LIZB).
             for(unsigned k:{t.i0,t.i1,t.i2})
-                if(k>=m.vertex_count() || m.pos[k*3+1]>2.3f)return;
+                if(k>=m.vertex_count() || m.pos[k*3+1]>3.2f)return;
             ++n;
         }
         if(n==(prop.top?26u:20u) && n<m.tris.size())std::erase_if(m.tris,matches);
@@ -40,7 +42,27 @@ struct Decoder {
     scene::TextureSource source;
     std::unordered_map<uint32_t,unsigned> indices;
     Model& out;
+    std::vector<std::array<float,2>> fallen;
     explicit Decoder(scene::FileSource& disk, Model& model) : source(&disk), out(model) {}
+
+    // Lay the end of the fall on its back. A clip that already turns the
+    // body needs less, or it would finish on its head.
+    void settle() {
+        const float tall=out.bottom-out.top;
+        float best=1e6f;
+        for(int step=0;step<=29;++step) {
+            const float angle=.05f*float(step);
+            const float s=std::sin(angle),c=std::cos(angle);
+            float low=1e6f,high=-1e6f;
+            for(const auto& p:fallen) {
+                const float y=(p[0]-out.top)*c+p[1]*s;
+                low=std::min(low,y);high=std::max(high,y);
+            }
+            if(step==0 && high<.6f*tall) {out.lies=true;return;}
+            const float cost=high-low+.5f*tall*(1.45f-angle);
+            if(cost<best) {best=cost;out.tip=angle;out.lift=-low;}
+        }
+    }
 
     unsigned geometry(const scene::SceneObject& obj) {
         auto it = indices.find(obj.lodrec);
@@ -66,16 +88,21 @@ struct Decoder {
         return index;
     }
 
-    void sequence(Motion motion, std::initializer_list<const char*> names) {
-        int q = -1;
+    int find(std::initializer_list<const char*> names) const {
         for (const char* name : names) {
-            const int candidate=rig.find_seq(name);
-            if (candidate>=0 && rig.seqs[size_t(candidate)].frames>0) { q=candidate; break; }
+            const int q=rig.find_seq(name);
+            if (q>=0 && rig.seqs[size_t(q)].frames>0) return q;
         }
+        return -1;
+    }
+    void sequence(Motion motion, std::initializer_list<const char*> names) {
+        const int q = find(names);
         if (q<0) throw std::runtime_error("missing motion " + std::to_string(int(motion)));
+        append(out.clips[size_t(motion)],q,motion);
+    }
+    void append(Clip& clip, int q, Motion motion) {
         const auto& seq = rig.seqs[size_t(q)];
         if (seq.frames<=0 || seq.frames>512 || seq.fps>240) throw std::runtime_error("invalid sequence " + seq.name);
-        Clip& clip = out.clips[size_t(motion)];
         if(clip.frames.empty()) {
             clip.sequence=seq.name;
             clip.fps=Clip::rate(seq.fps);
@@ -97,9 +124,15 @@ struct Decoder {
                 if (node==rig.nodes.end() || node->kind!=2 || (obj.flags & 0x1000)) continue;
                 const unsigned index = geometry(obj);
                 for(float x:obj.world) if(!(std::abs(x)<1e4f)) throw std::runtime_error("invalid bone transform");
-                f.parts.push_back({index,obj.world});
-                if (motion!=Motion::Idle) continue;
+                f.parts.push_back({index,obj.world,0,unsigned(node-rig.nodes.begin())});
                 const auto& mesh = out.meshes[index];
+                if (motion==Motion::Fall && n+1==seq.frames)
+                    for (const auto& tri:mesh.tris)for(unsigned v:{tri.i0,tri.i1,tri.i2}) {
+                        float p[3];
+                        scene::mat_xform(obj.world,mesh.pos.data()+3*v,p);
+                        fallen.push_back({p[1],p[2]});
+                    }
+                if (motion!=Motion::Idle) continue;
                 for (const auto& tri:mesh.tris)for(unsigned v:{tri.i0,tri.i1,tri.i2}) {
                     float p[3];
                     scene::mat_xform(obj.world,mesh.pos.data()+3*v,p);
@@ -112,18 +145,51 @@ struct Decoder {
             clip.frames.push_back(std::move(f));
         }
     }
+    // The monsters come out of a generator beside the spot they fight on. A
+    // companion arrives where its seat stands: keep only the height.
+    void arrive() {
+        auto& clip=out.clips[size_t(Motion::Enter)];
+        auto middle=[&](const Frame& f) {
+            std::array<float,2> low{1e6f,1e6f},high{-1e6f,-1e6f};
+            for(const auto& part:f.parts)gait::each_used(out.meshes[part.mesh],[&](unsigned v) {
+                float p[3];
+                scene::mat_xform(part.transform,&out.meshes[part.mesh].pos[v*3],p);
+                for(int k=0;k<2;++k) {low[k]=std::min(low[k],p[2*k]);high[k]=std::max(high[k],p[2*k]);}
+            });
+            return std::array{(low[0]+high[0])*.5f,(low[1]+high[1])*.5f};
+        };
+        const auto there=middle(out.clip(Motion::Idle).frames.front());
+        for(auto& f:clip.frames) {
+            const auto here=middle(f);
+            // An arm or a weapon that reaches out is no way travelled.
+            const float dx=there[0]-here[0],dz=there[1]-here[1],off=std::hypot(dx,dz);
+            if(off<1.2f)continue;
+            for(auto& part:f.parts) {part.transform[9]+=dx*(1-1.2f/off);part.transform[11]+=dz*(1-1.2f/off);}
+        }
+    }
+    // The bank draws the first Treefolk's ATTACK1 and ATTACK2 with the body of
+    // another tree. ATTACK3 is its own.
+    bool other_tree() const {return std::string_view(roster[out.id].key)=="TRE1";}
     void weapon_move() {
         const auto& f=roster[out.id];
         if(f.specialist()) {
             if(f.shot==Arrow)sequence(Motion::Weapon,{"THROW1","THROW2","ATTACK1"});
             else sequence(Motion::Weapon,{"THROW2","THROW1","ATTACK1"});
-        } else if(f.key[3]=='3')sequence(Motion::Weapon,{"ATTACK3","ATTACK2","ATTACK1","RUNATTACK1"});
+        } else if(f.key[3]=='3' || other_tree())sequence(Motion::Weapon,{"ATTACK3","ATTACK2","ATTACK1","RUNATTACK1"});
         else if(f.key[3]=='2')sequence(Motion::Weapon,{"ATTACK2","ATTACK1","ATTACK3","RUNATTACK1"});
         else sequence(Motion::Weapon,{"ATTACK1","ATTACK2","ATTACK3","RUNATTACK1"});
         auto& clip=out.clips[size_t(Motion::Weapon)];
         auto recovery=f.specialist()?std::string("THROWF"):clip.sequence+"R";
         const int q=rig.find_seq(recovery.c_str());
         if(q>=0 && rig.seqs[q].frames>0)sequence(Motion::Weapon,{recovery.c_str()});
+        // All of them, for the Turbos.
+        for(const char* name:{"ATTACK2","ATTACK3","ATTACK1","THROW2","THROW1"}) {
+            const int blow=find({name}),after=find({name[0]=='T'?"THROWF":(std::string(name)+"R").c_str()});
+            if(blow<0 || (other_tree() && std::string_view(name)!="ATTACK3"))continue;
+            auto& c=out.attacks.emplace_back();
+            append(c,blow,Motion::Special);
+            if(after>=0)append(c,after,Motion::Special);
+        }
     }
 };
 }
@@ -143,17 +209,27 @@ std::shared_ptr<Model> load(scene::FileSource& disk, int id, std::string& error)
         const int a=d.rig.find_seq("RUNATTACK1"), b=d.rig.find_seq("RUNATTACK2");
         const bool second=b>=0 && (a<0 || d.rig.seqs[b].frames>d.rig.seqs[a].frames);
         d.sequence(Motion::Move,{"WALK","RUN",second?"RUNATTACK2":"RUNATTACK1"});
-        d.sequence(Motion::Strike,{"ATTACK1","RUNATTACK2","THROW1"});
+        d.sequence(Motion::Strike,{d.other_tree()?"ATTACK3":"ATTACK1","RUNATTACK2","THROW1"});
         d.sequence(Motion::Shoot,{"THROW2","THROW1","ATTACK3"});
-        d.sequence(Motion::Special,{"ATTACK2","THROW2","ATTACK3"});
+        d.sequence(Motion::Special,{d.other_tree()?"ATTACK3":"ATTACK2","THROW2","ATTACK3"});
         d.sequence(Motion::Hurt,{"HIT1"});
-        d.sequence(Motion::Rise,{"GETUP","ATTTOREADY","READY"});
+        // HIT2 is the knockdown the game also uses for a kill.
+        d.sequence(Motion::Fall,{"HIT2","HIT1"});
+        d.settle();
+        const int up=d.rig.find_seq("GETUP");
+        if(out->lies && (up<0 || d.rig.seqs[size_t(up)].frames<=0)) {
+            auto& rise=out->clips[size_t(Motion::Rise)];
+            rise=out->clip(Motion::Fall);
+            std::reverse(rise.frames.begin(),rise.frames.end());
+        } else d.sequence(Motion::Rise,{"GETUP","READY"});
         d.sequence(Motion::Enter,{"START","READY"});
+        d.arrive();
         d.weapon_move();
-        if(def->specialist()) {
+        gait::fit(*out,body_scale(*out));
+        if(def->specialist() || def->casts()) {
             // Resolve the projectile from the same private bank, independent
             // of which enemy families the current level loaded into RAM.
-            const auto tree=std::string(def->key,3)+(def->shot==Arrow?"_ARROW":"_BOMB");
+            const auto tree=std::string(def->key,3)+(def->casts()?"_FBALL":def->shot==Arrow?"_ARROW":"_BOMB");
             if(!d.store.monster(disk,d.rig,def->type().dir,tree))throw std::runtime_error(d.rig.error);
             const auto& active=d.rig.seqs[d.rig.idle_seq];
             auto& clip=out->projectile;
@@ -167,7 +243,7 @@ std::shared_ptr<Model> load(scene::FileSource& disk, int id, std::string& error)
                 auto& frame=clip.frames.emplace_back();
                 for(const auto& part:parts)
                     if(part.path==scene::kPathMesh)
-                        frame.parts.push_back({d.geometry(part),part.world,(part.flags>>24)&15});
+                        frame.parts.push_back({d.geometry(part),part.world,(part.flags>>24)&15,0,(part.flags&0x80)!=0});
                 if(frame.parts.empty())throw std::runtime_error("missing projectile mesh "+tree);
             }
         }

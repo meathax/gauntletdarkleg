@@ -138,7 +138,7 @@ inline const std::vector<GraphicsOption> &graphics_options() {
          &PcSettings::parallax_relief,S,L,
          {{"off","Off",C::None},{"low","Low",C::Low},{"high","High",C::Medium}}},
         {"geometry_detail","materials","Geometry detail",
-         "Smooth curved models. Ultra adds extra surface detail.",
+         "Smooth curved models. Enhanced also rounds barrels, pillars, monsters and terrain. Ultra adds surface detail.",
          &PcSettings::geometry_detail,S,L,
          {{"original","Original",C::None},{"smoothed","Smoothed",C::Low},{"enhanced","Enhanced",C::Medium},{"ultra","Ultra",C::Medium}}},
         {"character_models","materials","Character models",

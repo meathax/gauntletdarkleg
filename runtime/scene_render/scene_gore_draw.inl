@@ -1,3 +1,6 @@
+    // Game time since the previous displayed picture (0: none, or the game stands still): how far everything in the air
+    // moved for the motion vectors. Not the game's own tick (f.state.dt), which lasts several pictures on a fast display.
+    float gore_step = 0.0f;
     void draw_gore(const GuestRam& ram, const SceneFrame& f, const ViewState& v, const ViewState& pv, float xs, float ys,
                    float cx, float cy, float pxs, float pys, float pcx, float pcy, bool fog_on,
                    const OutputTargets& out) {
@@ -5,6 +8,7 @@
         // projected decals take over the floor marks of the battle-marks enhancement
         const bool marks = (opt.enhancements & kBattleMarks) != 0 && !(opt.decals && fxr.gpu && fxr.gpu->has_decals());
         const bool remains = opt.gore_level != 0;
+        const bool solids = remains && !gore_gpu_on;       // pools, drops and chunks drawn here; else gore_gpu.inl has drawn them
         const bool summoning = (opt.enhancements & kSummoningEffects) != 0 && !opt.exact565 &&
                                !(f.gore.generators.empty() && f.gore.summons.empty());
         if (!(death_spectacle || marks || remains || summoning || (opt.enhancements & (kDamageReactions | kProjectileFeedback)))) return;
@@ -96,9 +100,9 @@
         // the silhouette never crawls while the camera or interpolation phase changes. Pools bleed
         // outwards after they are born; fresh pools catch a view-dependent wet specular glint.
         const uint32_t pool_vertices = static_cast<uint32_t>(
-            (remains ? (f.gore.pools.size() + (gfx ? fx_pools.size() : 0u)) * 78u + f.gore.drops.size() * 18u : 0u) +
+            (solids ? (f.gore.pools.size() + (gfx ? fx_pools.size() : 0u)) * 78u + f.gore.drops.size() * 18u : 0u) +
             (marks ? f.gore.marks.size() * 60u : 0u) +
-            ((remains || death_spectacle) ? f.gore.fragments.size() * 24u : 0u));
+            ((remains || death_spectacle) && !gore_gpu_on ? f.gore.fragments.size() * 24u : 0u));
         uint32_t first = 0;
         Vertex* pools = dyn(pool_vertices, first);
         uint32_t pool_count = 0;
@@ -210,9 +214,9 @@
             }
             ++stats.gore_pools;
         };
-        if (pools && remains) for (const auto& pool : f.gore.pools) draw_pool(pool, true);
+        if (pools && solids) for (const auto& pool : f.gore.pools) draw_pool(pool, true);
         if (pools && marks) for (const auto& pool : f.gore.marks) draw_pool(pool, false);
-        if (pools && remains && gfx) for (const auto& pool : fx_pools) draw_pool(pool, true);
+        if (pools && solids && gfx) for (const auto& pool : fx_pools) draw_pool(pool, true);
         const auto perf_now = [&] { return gore_perf ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{}; };
         const auto tp_pools = perf_now();
         // Single-pass fragment evaluation (avoids running the multi-hop bounce solver twice for shadows + 3D chunks).
@@ -272,7 +276,7 @@
         DebrisWaves waves;
         if (opt.gore_level >= 3) for (const auto& d : f.gore.deaths) waves.consider(d, time);
         std::vector<FragEval> visible_frags;
-        if (remains || death_spectacle) {
+        if ((remains || death_spectacle) && !gore_gpu_on) {
             visible_frags.reserve(f.gore.fragments.size());
             for (uint32_t fi = 0; fi < f.gore.fragments.size(); ++fi) {
                 const GoreFragment& fragment = f.gore.fragments[fi];
@@ -336,7 +340,7 @@
             pool_count += emit_fan(pools + pool_count, centre, ring, fan.uv, segments, black, 0.55f * strength, GoreMaterial::kGlow,
                                    0.0f, 1.0f, false);
         }
-        if (pools && remains) for (const GoreDrop& drop : f.gore.drops) {
+        if (pools && solids) for (const GoreDrop& drop : f.gore.drops) {
             const float landed = time - drop.born - drop.flight;
             const float drop_fade = gore_life_fade(landed, kGoreBloodLife, kGoreBloodFade);
             if (landed < 0.0f || drop.fall || drop_fade <= 0.0f) continue;
@@ -393,16 +397,17 @@
             }
         }
 
-        // Flying blood / slime teardrops + continuous whipping 3D arterial blood ribbons.
+        // Flying blood / slime teardrops + continuous whipping 3D arterial blood ribbons. Liquids belong to Blood & Guts:
+        // with it Off, "Spectacular deaths" throws its debris without blood (as the landed drops and pools above).
         uint32_t flying_first = 0;
         unsigned mist_left = 0;
         for (const auto& drop : f.gore.drops)
             if (drop.material == GoreMaterial::kFlesh && time >= drop.born && time < drop.born + drop.flight)
                 mist_left = std::min(1024u, mist_left + 3);
         const uint32_t flying_budget = static_cast<uint32_t>((f.gore.drops.size() + mist_left) * 6u + f.gore.ribbons.size() * 48u);
-        Vertex* flying = (remains || death_spectacle) && flying_budget ? dyn(flying_budget, flying_first) : nullptr;
+        Vertex* flying = solids && flying_budget ? dyn(flying_budget, flying_first) : nullptr;
         uint32_t flying_count = 0;
-        const float step = std::max(f.state.dt, 1.0f / 120.0f);
+        const float step = gore_step;
         if (flying) for (const GoreRibbon& rib : f.gore.ribbons) {
             const float age = time - rib.born;
             if (age <= 0.0f || age >= rib.flight + rib.duration) continue;
@@ -907,7 +912,7 @@
             const float life = burst.life > 0.0f ? burst.life : kGoreHitPuffLife;   // death puffs and mists last longer
             const float age = time - burst.born;
             if (age < 0.0f || age >= life) return;
-            const float step = std::max(f.state.dt, 1.0f / 120.0f);
+            const float step = gore_step;
             auto centre = [&](float a, float reach, float rise, float out[3]) {
                 const float p = std::clamp(a / life, 0.0f, 1.0f);
                 const float ease = 1.0f - (1.0f - p) * (1.0f - p) * (1.0f - p);
@@ -1023,6 +1028,7 @@
                 const float* p = cue.position;
                 if (!visible(p)) continue;
                 const float* colour = cue.colour.data();
+                if (cue.cue == CombatCue::Ring && blast_covers(p)) continue;      // the explosion has its own pressure wave
                 if (cue.cue == CombatCue::Ring || cue.cue == CombatCue::WeaponPulse) {
                     const bool potion = cue.cue == CombatCue::Ring;
                     const float t = std::clamp(cue.age / (potion ? .36f : .32f), 0.f, 1.f);

@@ -78,6 +78,7 @@ struct ColumnPose {
     float flare = 0;                 // 0..1 flourish when chosen
     bool victory = false;            // play the chosen flourish sequence (VICTORY) once
     double anim_time = 0;            // seconds into the hero's animation
+    double clock = 0;                // the caller's clock, running on when the animation changes
 };
 // Advances the timeline: cls = class under the cursor (-1 = column not shown), chosen = state 5, turn = that player's
 // right stick X (-1..1, host-only input; the dead zone is applied here). Heroes face the camera until turned.

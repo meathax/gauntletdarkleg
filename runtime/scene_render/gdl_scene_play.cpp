@@ -43,6 +43,7 @@
 #include "scene_weather.h"
 #include "scene_stream.h"
 #include "upscale_offline.h"
+#include "gpu/d3d_debug.h"
 #include "gpu/rt/rt_lighting.h"
 
 #include <algorithm>
@@ -212,12 +213,6 @@ int main(int argc, char** argv) {
             ro.jitter = true; ro.msaa = 1; ro.upscale_ratio = float(up_w) / float(ro.width);
         }
         if (render) {
-            if (std::getenv("GDL_SCENE_D3D_DEBUG")) {
-                // D3D12 debug layer (validation of the renderer's command lists); needs the Graphics Tools feature
-                ID3D12Debug* dbg = nullptr;
-                if (SUCCEEDED(D3D12GetDebugInterface(__uuidof(ID3D12Debug), reinterpret_cast<void**>(&dbg)))) { dbg->EnableDebugLayer(); dbg->Release(); }
-                else std::fprintf(stderr, "D3D12 debug layer not available\n");
-            }
             disk = std::make_unique<gdl::FsysDisk>(disk_path);
             files = std::make_unique<FsysFileSource>(*disk);
             textures = std::make_unique<TextureSource>(files.get());
@@ -578,30 +573,7 @@ int main(int argc, char** argv) {
                             static_cast<unsigned long long>(distinct), static_cast<unsigned long long>(compared), distinct / window_seconds, threshold, min_pixels);
             if (exported) std::printf("  exported %llu frame sets %s_fNNN.*\n", static_cast<unsigned long long>(exported), export_prefix.c_str());
             if (saved) std::printf("  wrote %llu pictures %s_NNNNN.png\n", static_cast<unsigned long long>(saved), frames_prefix.c_str());
-            ID3D12InfoQueue* iq = nullptr;
-            if (std::getenv("GDL_SCENE_D3D_DEBUG") && renderer &&
-                SUCCEEDED(renderer->device()->QueryInterface(__uuidof(ID3D12InfoQueue), reinterpret_cast<void**>(&iq)))) {
-                const UINT64 nm = iq->GetNumStoredMessages();
-                // every message is counted by severity; the first 40 and the first 10 later errors are listed
-                UINT64 errors = 0, listed_late_errors = 0;
-                std::vector<std::string> lines;
-                for (UINT64 k = 0; k < nm; ++k) {
-                    SIZE_T len = 0;
-                    iq->GetMessage(k, nullptr, &len);
-                    std::vector<char> buf(len);
-                    auto* m = reinterpret_cast<D3D12_MESSAGE*>(buf.data());
-                    if (FAILED(iq->GetMessage(k, m, &len))) continue;
-                    const bool is_error = m->Severity <= D3D12_MESSAGE_SEVERITY_ERROR;
-                    errors += is_error;
-                    if (k < 40 || (is_error && listed_late_errors < 10)) {
-                        listed_late_errors += is_error && k >= 40;
-                        lines.push_back("    [" + std::to_string(static_cast<int>(m->Severity)) + "] " + m->pDescription);
-                    }
-                }
-                std::printf("  D3D12 debug layer: %llu messages, %llu errors\n", static_cast<unsigned long long>(nm), static_cast<unsigned long long>(errors));
-                for (const std::string& line : lines) std::printf("%s\n", line.c_str());
-                iq->Release();
-            }
+            if (renderer) gdl::gpu::d3d_debug::report(renderer->device(), stdout);
         }
     } catch (const std::exception& e) {
         std::fprintf(stderr, "error: %s\n", e.what());

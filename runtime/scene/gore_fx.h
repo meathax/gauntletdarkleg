@@ -202,7 +202,7 @@ struct GoreFxFracture {
 struct GoreFx {
     static constexpr size_t kMaxFractures = 96;
     std::vector<GoreFxFracture> fractures;
-    static constexpr size_t kMaxSheets = 96, kMaxDroplets = 1024, kMaxMists = 192, kMaxPulses = 96, kMaxTrails = 256,
+    static constexpr size_t kMaxSheets = 192, kMaxDroplets = 1024, kMaxMists = 192, kMaxPulses = 96, kMaxTrails = 256,
                             kMaxSplashes = 192, kMaxDecals = 384, kMaxSmears = 192, kMaxDrips = 96, kMaxFootprints = 256,
                             kMaxActorStains = 48, kMaxStainAges = 2048, kMaxLights = 32;
     std::vector<GoreFxSheet> sheets;

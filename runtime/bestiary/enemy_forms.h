@@ -1,5 +1,6 @@
 #pragma once
 #include "enemy_model.h"
+#include "tactics.h"
 #include "../console_play.h"
 #include <atomic>
 #include <mutex>
@@ -28,18 +29,29 @@ class Party {
     mutable std::mutex lock_;
     std::array<Seat,4> seats_{};
     unsigned ai_=0;
+    bool network_=false; // written by the simulation thread, under the lock
     std::array<Body,4> defaults_{};
     std::atomic<unsigned> occupied_{0};
+    std::atomic<bool> playing_{false}; // the game was in a level at the last look
+    // Under the lock: the form of a seat, or the one that is about to go on.
+    const Body& worn(unsigned i) const {
+        static const Body none;
+        if(!(ai_&(1u<<i)))return none;
+        if(seats_[i].active)return seats_[i].active;
+        return change_.phase!=Phase::Idle && change_.seat==i?change_.body:seats_[i].pending;
+    }
     void publish() {
         unsigned bits=0;
         for(unsigned i=0;i<4;++i) {
-            if(seats_[i].active || seats_[i].requested || seats_[i].hero>=0 || defaults_[i]) bits|=1u<<i;
+            if(seats_[i].active || seats_[i].requested || seats_[i].hero>=0 || (defaults_[i] && !network_)) bits|=1u<<i;
             active_forms[i].store((ai_&(1u<<i)) && seats_[i].active?unsigned(seats_[i].active->id)+1:0,std::memory_order_relaxed);
+            named_forms[i].store(worn(i)?unsigned(worn(i)->id)+1:0,std::memory_order_relaxed);
         }
         occupied_.store(bits,std::memory_order_release);
     }
 public:
     bool any() const { return occupied_.load(std::memory_order_acquire)!=0; }
+    bool playing() const { return playing_.load(std::memory_order_relaxed); }
     void prepare(unsigned seat,Body body) {
         if(seat>=4 || (body && !form(body->id)))return;
         std::lock_guard guard(lock_);
@@ -58,23 +70,24 @@ public:
     Body visible(unsigned seat) const {
         if(seat>=4 || !(occupied_.load()&(1u<<seat)))return {};
         std::lock_guard guard(lock_);
-        if(!(ai_&(1u<<seat)))return {};
-        const auto& s=seats_[seat];
-        if(s.active)return s.active;
-        if(change_.phase!=Phase::Idle && change_.seat==seat)return change_.body;
-        return s.pending;
+        return worn(seat);
     }
     void reset() {
         std::lock_guard guard(lock_);
+        playing_=false;
         ai_=0;
         seats_={};
         change_={};
         publish();
     }
     void poll(const scene::GuestRam& ram, bool network,unsigned ai=0) {
-        if(!any()) return;
+        if(!any() && !network_) return;
         const unsigned state=ram.u32(0x8021CC00u);
         std::lock_guard guard(lock_);
+        playing_=state==0x400f;
+        // The UI thread owns the defaults. It prepares each one only once, so
+        // they must outlive an online launch that is called off.
+        network_=network;
         ai_=network?0:ai&15;
         if(change_.phase!=Phase::Idle){publish();return;}
         for(unsigned i=0;i<4;++i) {
@@ -82,7 +95,6 @@ public:
             const unsigned base=console::record(i);
             if(network || (state&0xf000)==0x8000 || (!ram.u32(base+0xc8) && !ram.u32(base+0xc))) {
                 seat={};
-                if(network)defaults_[i].reset();
                 continue;
             }
             // Stop rendering and driving the form immediately. Restore a
@@ -117,10 +129,12 @@ public:
             if(!(input>0 && input<=1))continue;
             const float drive=r.f32(p+0xf0)*r.f32(p+0x92c)*r.f32(p+0x924);
             // The per-kind table is in units per 60 Hz field. Ease into
-            // EnemyWalk's double-speed run when the party pulls away.
+            // EnemyWalk's double-speed run when the party pulls away. A hero
+            // runs faster than that, so past 8 units open up to the donor's
+            // own pace instead of dropping back until the party teleports.
             const float walk=60.f*r.f32(0x80153624+4*f->kind());
             if(!(walk>0 && drive>walk && std::isfinite(drive)))continue;
-            float nearest=8.f;
+            float nearest=1e6f;
             for(unsigned j=0;j<4;++j) {
                 const auto leader=console::record(j);
                 if((ai_&(1u<<j)) || r.u32(leader+0xc8)!=1 || !(r.f32(leader+0x758)>0))continue;
@@ -128,7 +142,11 @@ public:
                 const float dz=r.f32(leader+0x3c)-r.f32(p+0x3c);
                 nearest=std::min(nearest,std::sqrt(dx*dx+dz*dz));
             }
-            const float limit=walk*std::clamp(nearest*.25f,1.f,2.f)/drive;
+            if(nearest>=1e6f)nearest=8.f; // nobody to follow
+            // After a monster it runs like the monsters do in an attack.
+            if(lasts(hurry_until[i],r.f32(0x8021cf58),hurry_time))nearest=std::max(nearest,8.f);
+            const float run=walk*std::clamp(nearest*.25f,1.f,2.f);
+            const float limit=(run+std::max(0.f,drive-run)*std::clamp((nearest-8.f)/6.f,0.f,1.f))/drive;
             if(input>limit)r.put32(stick,std::bit_cast<uint32_t>(limit));
         }
     }

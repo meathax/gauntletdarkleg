@@ -102,14 +102,14 @@ struct DwarfFibres {
         auto row=[&](Vec d){return (1.51f+dot(d,up)/scale)*16.f;};
         if(plate)for(unsigned y=0;y<20;++y)for(unsigned x=20;x<=60;++x){
             Vec d=pos[plate+y*81+x]-origin;
-            int k=std::clamp(int(row(d)),1,30);
+            int k=int(std::min(30.f,std::max(1.f,row(d))));   // a non-finite point: row 1, not int(NaN)
             float z=dot(d,front)/scale;
             for(int i=k-1;i<=k+1;++i)depth[i]=std::max(depth[i],z);
         }
         auto drape=[&](Vec& p,float radius){
             Vec d=p-origin;
             float f=row(d);
-            if(f<=0||f>=31)return;
+            if(!(f>0&&f<31))return;
             int k=int(f);
             float lateral=dot(d,side)/scale;
             float surface=depth[k]+(depth[k+1]-depth[k])*(f-k);

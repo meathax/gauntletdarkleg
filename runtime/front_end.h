@@ -105,7 +105,7 @@ public:
     void set_join_context(JoinContext context){join_context_=std::move(context);}
     // The hero a player slot last played (empty: none). Shown on the title; lets "New Hero" appear.
     // The save (docs/save_game.md): Continue is offered left of New Game while the save has a last hero.
-    void set_continue(std::string name){continue_=std::move(name);}
+    void set_continue(std::string name);
     void set_companion_count(unsigned count,unsigned capacity=3){companion_count_=count;companion_capacity_=capacity;}
     void focus_play();
     // The controller that chose the last title item (0: keyboard or mouse); it becomes player 1.

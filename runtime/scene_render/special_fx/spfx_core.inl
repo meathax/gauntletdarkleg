@@ -140,6 +140,7 @@ void spfx_scan(const GuestRam& ram, const SceneFrame& f, const ViewState& v, flo
         sv.window[3] = static_cast<uint32_t>(std::max(0.0f, std::floor((384.0f - wy0) * ky + 0.5f)));
     }
     sv.game_time = f.state.game_time + fxr.test_dt * static_cast<float>(fxr.frame);
+    sv.later_pane = pane_slot > 1;
     gdl::spfx::SpfxHero heroes[4];
     if (f.heroes_valid)
         for (int p = 0; p < 4; ++p) {
@@ -244,6 +245,7 @@ void spfx_scan(const GuestRam& ram, const SceneFrame& f, const ViewState& v, flo
         DrawState ds;
         // the object's own name (class art sets name their props: WAR_PWRA..., COMBO_SPH, MP_FIRE...) classifies every batch
         const bool pickup_hidden = pfx_hides(o, *g);      // scene_pickup_fx draws this one (its own glow and light)
+        bool filmed = false;
         const gdl::spfx::ClassResult* oc = core.object_class_of(o.obj_id, object_names);   // (one lookup: nullptr for a model without effect art)
         lap(2);
         for (const Batch& b : gm.batches) {
@@ -269,6 +271,8 @@ void spfx_scan(const GuestRam& ram, const SceneFrame& f, const ViewState& v, flo
             in.depth_write = ds.zwrite;
             in.world = o.world.data();
             mat_xform(o.world, b.center, in.centre);
+            // the flat card of an explosion whose film is shown: the blast has its own light, glow, wave and mark (explosion_draw.inl)
+            if (blast_on && g->tris.size() <= 8 && (fx_batch_kind(ram, tid, b.tex) & 15u) == kFxExplosion && blast_covers(in.centre)) { filmed = true; continue; }
             in.radius = std::max(o.radius * std::max({o.scale[0], o.scale[1], o.scale[2], 0.05f}), 0.05f);
             const float alpha = ds.blend_src == 1 ? std::clamp(ds.c0[3], 0.0f, 1.0f) : 1.0f;
             in.brightness = (t.valid ? gdl::spfx::luma(t.avg) : 0.5f) * alpha;
@@ -283,7 +287,7 @@ void spfx_scan(const GuestRam& ram, const SceneFrame& f, const ViewState& v, flo
             lap(5);
         }
         lap(3);
-        if (core.adds() == adds0 && core.frame().emitter_count == emitters0 && core.tentative() == tentative0 && g && !g->tris.empty()) {
+        if (!filmed && core.adds() == adds0 && core.frame().emitter_count == emitters0 && core.tentative() == tentative0 && g && !g->tris.empty()) {
             if (spfx.plain.size() > 8192) { spfx.plain.clear(); std::fill(spfx.pos_plain.begin(), spfx.pos_plain.end(), static_cast<uint8_t>(0)); plain_cleared = true; }
             spfx.plain.insert(plain_key);
             spfx.pos_key[pk] = plain_key; spfx.pos_plain[pk] = 1;
@@ -380,6 +384,25 @@ void spfx_scan(const GuestRam& ram, const SceneFrame& f, const ViewState& v, flo
             g.band = std::max(1.6f, d.height * 0.36f);
             g.strength = d.intensity;
         }
+        // the pressure waves of the explosions, newest first, and the jolt a near one gives the picture (off with the flashes)
+        wf.blast_count = 0;
+        if (blast_on)
+            for (size_t i = blasts.items().size(); i-- > 0 && wf.blast_count < wf.blasts.size();) {
+                const Blast& b = blasts.items()[i];
+                const float age = fxr.now - b.born;
+                if (age < 0.0f || age > 0.2f) continue;
+                auto& dst = wf.blasts[wf.blast_count++];
+                std::copy_n(b.pos, 3, dst.pos); dst.age = age; dst.radius = b.radius;
+                float at[3], px, py;
+                gdl::spfx::post::to_view(sv, b.pos, at);
+                const float dist = std::sqrt(at[0] * at[0] + at[1] * at[1] + at[2] * at[2]);
+                const float jolt = 0.40f * std::exp(-age * 17.0f) * std::min(1.0f, b.radius / 3.3f) * std::clamp(1.6f - dist / 40.0f, 0.0f, 1.0f);
+                if (wf.flash_enabled && jolt > wf.kick && gdl::spfx::spfx_project(sv, at, px, py)) {
+                    const float swing = std::cos(age * 70.0f);
+                    wf.kick = jolt;
+                    wf.kick_dir[0] = swing * (px / std::max(1.0f, static_cast<float>(sv.width)) - 0.5f); wf.kick_dir[1] = swing * (py / std::max(1.0f, static_cast<float>(sv.height)) - 0.62f);
+                }
+            }
         // Enhanced Magic Potion attack sites for SpfxMagicLayer
         wf.magic_site_count = 0;
         for (const MagicSite& ms : magic_fx.sites()) {

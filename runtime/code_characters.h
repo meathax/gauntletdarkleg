@@ -33,6 +33,7 @@
 // holding the hooked instructions are refused only while some player's switch is on (runtime/recomp.h
 // gdl_block_hooked), so with every switch off the generated code runs exactly as before.
 #include "character_choices.h"
+#include "input_state.h"
 #include <array>
 #include <cstdint>
 #include <cstring>
@@ -109,6 +110,21 @@ inline bool enabled(uint8_t mask, int p) { return p >= 0 && p < 4 && ((mask >> p
 inline void allow(State &st, uint8_t mask) {
     for (int p = 0; p < 4; ++p)
         if (!enabled(mask, p)) st.code[size_t(p)] = -1;
+}
+
+// Online: the switches of one authoritative tick. Every synchronization (a start, a drop-in, a resync) begins with
+// neutral ticks, and the host repeats one for a player whose first input is late: a pad that says nothing at all is not
+// a player turning the switch off. Without this a drop-in took every player's code character away, and the hero came back
+// as the base class in the next level (PlayerLoad). Only the pad and the choice the checkpoint carries: the same on
+// every peer.
+inline uint8_t network_mask(const State &st, const std::array<PadState, 4> &pads) {
+    uint8_t mask = 0;
+    for (size_t p = 0; p < 4; ++p) {
+        const PadState &pad = pads[p];
+        const bool silent = !pad.flags && !pad.buttons && !pad.digital_buttons && !pad.x && !pad.y && !pad.eye_heading;
+        if ((pad.flags & kPadCodeCharacters) || (silent && st.code[p] >= 0)) mask |= uint8_t(1u << p);
+    }
+    return mask;
 }
 
 // The cursor at the clamp of player p: `s1` the choice the game computed, `latched` the player's latched switches,

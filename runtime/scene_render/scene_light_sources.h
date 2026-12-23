@@ -166,6 +166,7 @@ struct Cell {
     float area = 0, level = 0, peak = 0;   // world area, sum of level x area, brightest texel
     float pos[3] = {}, nrm[3] = {};        // sums x area
     float rgb[3] = {}, rgb_w = 0;          // linear colour of the unclipped texels x area
+    float shown[3] = {};                   // colour as stored (display space, all texels) x area: the light of a place (place_light)
 };
 inline uint64_t cell_key(int32_t x, int32_t y, int32_t z, uint32_t facing) {
     return (static_cast<uint64_t>(static_cast<uint32_t>(x + 131072) & 0x3FFFFu)) | (static_cast<uint64_t>(static_cast<uint32_t>(y + 131072) & 0x3FFFFu) << 18) |
@@ -490,7 +491,7 @@ public:
         if (job_.valid()) job_.wait();
         job_ = {};
         cells_.clear(); cell_at_.clear(); solid_.clear(); solid_list_.clear(); seen_.clear(); emitters_.clear(); runs_.clear();
-        tex_flags_.clear(); tex_names_.clear(); lights_.clear(); dirty_ = false; scan_behind_ = false; scanned_ = 0; texels_ = 0; scan_ms_ = 0; built_at_ = 0;
+        tex_flags_.clear(); tex_names_.clear(); lights_.clear(); dirty_ = false; scan_behind_ = false; level_read_ = false; scanned_ = 0; texels_ = 0; scan_ms_ = 0; built_at_ = 0;
         for (Hero& h : heroes_) h = Hero{};
         stats_ = BuildStats{};
         epoch_ = 0; builds_ = 0;
@@ -498,6 +499,69 @@ public:
     // a mesh the geometry cache freed without a flush (the renderer's forget_mesh): runs_ is keyed by its address, which
     // another mesh may get next
     void forget_mesh(const gdl::scene::Mesh* mesh) { runs_.erase(mesh); }
+
+    // The light maps of the level as a map of how light every place is (scene_prop_light.h: the props standing there). Called at the
+    // start of a frame, with or without ray tracing: reads what is new under the budget of the inventory above, which then finds
+    // nothing left to read in its own turn, so the maps are read once whoever needs them.
+    void read_level(const gdl::scene::GuestRam& ram, const gdl::scene::SceneFrame& f, const gdl::scene::ViewState& v, gdl::scene::GeometryCache& geo,
+                    gdl::scene::TextureSource* tsrc, bool unbudgeted) {
+        const float sxy = (v.xscale * v.yscale) < 0 ? -1.0f : 1.0f;
+        scan(ram, f, geo, tsrc, -sxy * (light_sources_detail::det3(v.view_matrix) < 0 ? -1.0f : 1.0f), unbudgeted && !force_budget_);
+        level_read_ = true;
+    }
+    size_t cells_read() const { return cells_.size(); }
+    bool paced() const { return force_budget_; }           // the offline tools are asked to read at the pace of the game
+
+    // The baked light at a point of the floor: the mean of the floor's own light map round `foot`, fading out over `reach` (world
+    // units). The floor is the highest up-facing surface under the foot (or just above it: a prop sunk into the ground), with the
+    // slope and the steps that belong to it; walls, ceilings, table tops above and storeys below never count, and texels the bake
+    // left black (floor under fittings and behind walls) hardly do. No such floor: false. rgb: as stored in the maps, 0..1.
+    struct PlaceLight { float rgb[3] = {1, 1, 1}, floor_y = 0; };
+    bool place_light(const float foot[3], float reach, PlaceLight& out) const {
+        using namespace light_sources_detail;
+        if (cells_.empty() || !(std::abs(foot[0]) < 3e5f && std::abs(foot[1]) < 3e5f && std::abs(foot[2]) < 3e5f)) return false;
+        constexpr float kBelow = 10.0f, kAbove = 4.0f, kStep = 2.5f;
+        const float G = tune_.cell, r = std::clamp(reach, 2.0f * G, 6.0f * G);
+        const int32_t cx = static_cast<int32_t>(std::floor(foot[0] / G)), cy = static_cast<int32_t>(std::floor(foot[1] / G)), cz = static_cast<int32_t>(std::floor(foot[2] / G));
+        const int32_t n = static_cast<int32_t>(std::ceil(r / G)), y0 = static_cast<int32_t>(std::floor((foot[1] - kBelow) / G)) - cy, y1 = static_cast<int32_t>(std::floor((foot[1] + kAbove) / G)) - cy;
+        struct Near { float w, y, rgb[3]; };
+        std::array<Near, 512> near_;
+        size_t count = 0;
+        float under = -1e9f, over = 1e9f;
+        for (int32_t dz = -n; dz <= n; ++dz) for (int32_t dx = -n; dx <= n; ++dx) {
+            const float hx = (std::abs(static_cast<float>(dx)) - 1.0f) * G, hz = (std::abs(static_cast<float>(dz)) - 1.0f) * G;
+            if (hx > 0 && hz > 0 && hx * hx + hz * hz > r * r) continue;
+            for (int32_t dy = y0; dy <= y1; ++dy) {
+                const auto it = cell_at_.find(cell_key(cx + dx, cy + dy, cz + dz, 2u));          // 2: facing up
+                if (it == cell_at_.end() || count == near_.size()) continue;
+                const Cell& c = cells_[it->second];
+                if (!(c.area > 0)) continue;
+                const float inv = 1.0f / c.area, px = c.pos[0] * inv - foot[0], py = c.pos[1] * inv - foot[1], pz = c.pos[2] * inv - foot[2];
+                const float h = 1.0f - (px * px + pz * pz) / (r * r);
+                if (h <= 0 || py < -kBelow || py > kAbove) continue;
+                Near& q = near_[count++];
+                for (int k = 0; k < 3; ++k) q.rgb[k] = c.shown[k] * inv;
+                const float lit = std::clamp((std::max({q.rgb[0], q.rgb[1], q.rgb[2]}) - 0.02f) / 0.08f, 0.0f, 1.0f);
+                q.y = py; q.w = std::min(c.area, 1.5f * G * G) * h * h * (0.05f + 0.95f * lit);
+                if (h > 0.25f) { if (py <= 1.5f) under = std::max(under, py); else over = std::min(over, py); }
+            }
+        }
+        const float floor_ = under > -1e8f ? under : over;
+        if (std::abs(floor_) > 1e8f) return false;
+        double sum = 0, rgb[3] = {}, y = 0;
+        for (size_t i = 0; i < count; ++i) {
+            const Near& q = near_[i];
+            const float u = 1.0f - (q.y - floor_) * (q.y - floor_) / (kStep * kStep);
+            if (u <= 0) continue;
+            const double w = static_cast<double>(q.w) * u;
+            sum += w; y += w * (q.y + foot[1]);
+            for (int k = 0; k < 3; ++k) rgb[k] += w * q.rgb[k];
+        }
+        if (sum < 1e-3) return false;
+        for (int k = 0; k < 3; ++k) out.rgb[k] = static_cast<float>(rgb[k] / sum);
+        out.floor_y = static_cast<float>(y / sum);
+        return true;
+    }
 
     // The hook: called once per ray-traced frame after the light list of the frame is complete. `luminous(tid, object)` is the
     // renderer's own verdict on a texture: 1 = a luminous name (finish_for(...).second), 2 = a lamp glow without one
@@ -596,7 +660,8 @@ public:
 
         // ---- the baked lights of the level
         if (baked_) {
-            scan(ram, f, geo, tsrc, facing_sign, unbudgeted);
+            if (!level_read_) scan(ram, f, geo, tsrc, facing_sign, unbudgeted);      // (read_level did it at the start of the frame)
+            level_read_ = false;
             rebuild(unbudgeted);
             baked_lights(v, p, limit, live_count, tag, ident, dt);
         }
@@ -672,7 +737,7 @@ private:
     };
 
     int baked_ = 0, hero_ = 0, flames_ = 0;
-    bool debug_ = false, dirty_ = false, force_budget_ = false, scan_behind_ = false;
+    bool debug_ = false, dirty_ = false, force_budget_ = false, scan_behind_ = false, level_read_ = false;
     uint64_t epoch_ = 0;          // frames since the level began (flush): what exists on the first one appears without a fade
     uint32_t builds_ = 0;         // inventories taken since then
     std::string dump_;
@@ -747,7 +812,7 @@ private:
         Cell& c = cells_[it->second];
         const float level = static_cast<float>(std::max({texel[0], texel[1], texel[2]})) * (1.0f / 255.0f);
         c.area += area; c.level += level * area; c.peak = std::max(c.peak, level);
-        for (int a = 0; a < 3; ++a) { c.pos[a] += pos[a] * area; c.nrm[a] += nrm[a] * area; }
+        for (int a = 0; a < 3; ++a) { c.pos[a] += pos[a] * area; c.nrm[a] += nrm[a] * area; c.shown[a] += static_cast<float>(texel[a]) * (area / 255.0f); }
         if (std::max({texel[0], texel[1], texel[2]}) < 250 || c.rgb_w <= 0) {
             static const std::array<float, 256> lut = [] { std::array<float, 256> t{}; for (int i = 0; i < 256; ++i) t[i] = srgb_linear(static_cast<float>(i) / 255.0f); return t; }();
             const float w = area * (0.05f + level);

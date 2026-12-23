@@ -151,6 +151,9 @@ public:
     // wait, the oldest are skipped so the picture is never more than that
     // many scanouts late.
     SourceImage* acquire(bool* fresh);
+    // Consumer: forget the waiting images and the one shown last. While source B is shown and the Voodoo renderer rests
+    // (presenter_picture.h b_suppresses_a) they only get older: minutes later the switch to source A would show them.
+    void discard();
     unsigned waiting();
     static constexpr unsigned slot_count=6,max_waiting=3;
     // Diagnostics: images published less than 8 ms after the previous one, deepest queue.

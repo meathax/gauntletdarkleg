@@ -49,6 +49,13 @@ static uint8_t fx_texture_kind(std::string_view name) {
 uint8_t fx_kind_of(const GuestRam& ram, uint32_t tid) {
     return tex_traits(ram, tid).fx_kind;
 }
+// Class of the art a batch shows. The later pictures of an animated explosion or flame have no name of their own: the model's texture tells.
+uint8_t fx_batch_kind(const GuestRam& ram, uint32_t shown, uint32_t own) {
+    const uint8_t kind = fx_kind_of(ram, shown);
+    if (kind || shown == own || own == kNoTexture) return kind;
+    const uint8_t first = fx_kind_of(ram, own);
+    return (first & 15u) == kFxExplosion || (first & 15u) == kFxFireHit ? first : kind;
+}
 
 void fx_init() {
     fxr.debug = std::getenv("GDL_SCENE_FX_DEBUG") != nullptr;
@@ -64,6 +71,7 @@ void fx_init() {
         const unsigned pool = (opt.gpu_fx >= 2 || weather_level >= 2) ? 24576u : (opt.gpu_fx >= 1 || weather_level >= 1) ? 12288u : 2048u;
         fxr.gpu = std::make_unique<GpuFx>(device.get(), opt.msaa, pool, opt.gpu_fx > 0 || fx_chimney() || weather_level > 0, opt.decals > 0, opt.shader_cache_dir);
         fxr.decals.set_capacity(opt.decals >= 2 ? 192 : 64);
+        blast_start();
         if (fxr.debug) std::fprintf(stderr, "fx: created in %.1f ms (pool %u, msaa %u)\n", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(), pool, opt.msaa);
     } catch (const std::exception& e) {
         std::fprintf(stderr, "scene renderer: GPU effects not available: %s\n", e.what());
@@ -92,9 +100,18 @@ void fx_begin_frame(const GuestRam& ram, const SceneFrame& f, const ViewState& v
         if (d < -1.0f || d > 2.0f) { fxr.reset_pool = true; fxr.book.clear(); fxr.feet.clear(); fxr.converted_marks.clear(); }
         else fxr.dt = std::clamp(d, 0.0f, 0.05f);
     } else fxr.reset_pool = true;
-    if (f.gore.epoch != fxr.epoch) {
+    const bool new_level = f.gore.epoch != fxr.epoch;
+    if (new_level) {
         fxr.epoch = f.gore.epoch;
         fxr.decals.clear(); fxr.converted_marks.clear(); fxr.feet.clear();
+    }
+    if (pane_slot <= 1) {   // the whole picture, or its first split-screen pane
+        ++fxr.pictures;
+        fxr.spawn_dt = fxr.dt;
+        fxr.prime_picture = fxr.reset_pool;
+        fxr.prime_weather = fxr.last_weather;
+        fxr.pane_focus_count = 0;
+        fxr.book.begin_picture(fxr.frame);
     }
     fxr.last_time = now;
     fxr.now = now;
@@ -107,12 +124,14 @@ void fx_begin_frame(const GuestRam& ram, const SceneFrame& f, const ViewState& v
         for (auto it = fxr.torch_age.begin(); it != fxr.torch_age.end();) it = (fxr.frame - it->second.second > 30u) ? fxr.torch_age.erase(it) : std::next(it);
     fxr.spawned = 0;
     fxr.ran[ctx_index] = 0;
+    blast_begin(fxr.reset_pool || new_level);
     fx_gather(ram, f, v);
+    blast_collect(f, v);
     fxr.last_weather = cur_weather.kind;
-    if (fxr.debug && (fxr.frame % 12) == 0) {
-        std::fprintf(stderr, "fx: t=%.2f groups %zu spawn %u decals %zu lights %u camera target %.1f %.1f %.1f\n", fxr.now, fxr.groups.size(), fxr.spawned, fxr.decals.size(), fxr.light_count,
+    if (fxr.debug && (fxr.pictures % 12) == 0) {   // every pane of the picture
+        std::fprintf(stderr, "fx: pane %u (%.1f apart) t=%.2f groups %zu spawn %u decals %zu lights %u camera target %.1f %.1f %.1f\n", pane_slot, fxr.pane_distance, fxr.now, fxr.groups.size(), fxr.spawned, fxr.decals.size(), fxr.light_count,
                      f.camera.target[0], f.camera.target[1], f.camera.target[2]);
-        if ((fxr.frame % 48) == 0)
+        if ((fxr.pictures % 48) == 0 && pane_slot <= 1)
             for (const DecalDesc& d : fxr.decals.items())
                 std::fprintf(stderr, "fx:   decal kind %d at %.1f %.1f %.1f radius %.2f born %.2f opacity %.2f\n", int(d.kind), d.pos[0], d.pos[1], d.pos[2], d.radius, d.born, d.opacity);
     }
@@ -129,7 +148,7 @@ DecalDesc fx_decal(DecalKind kind, const float pos[3], float radius, float now, 
     const float quiet = 1.0f;
     switch (kind) {
     case DecalKind::kScorch:    d.life = 150.0f * quiet; d.fade_out = 30.0f; d.fade_in = 0.9f;   // soot shows as the fireball dies, not under it (ray-traced frames draw decals after the fireball)
-                                d.rgb[0] = 0.11f; d.rgb[1] = 0.09f; d.rgb[2] = 0.08f; d.opacity = 0.88f; d.glow = 1.0f; break;
+                                d.rgb[0] = 0.20f; d.rgb[1] = 0.172f; d.rgb[2] = 0.152f; d.opacity = 0.92f; d.glow = 1.0f; break;     // the ground still shows through
     case DecalKind::kBlood:     d.life = kGoreBloodLife; d.fade_out = kGoreBloodFade; d.rgb[0] = 0.36f; d.rgb[1] = 0.04f; d.rgb[2] = 0.04f; d.opacity = 0.86f; d.wet = 1.0f; break;
     case DecalKind::kAcid:      d.life = 80.0f; d.fade_out = 25.0f; d.rgb[0] = 0.42f; d.rgb[1] = 0.66f; d.rgb[2] = 0.16f; d.opacity = 0.80f; d.glow = 0.8f; d.wet = 0.8f; break;
     case DecalKind::kCrack:     d.life = 400.0f; d.fade_out = 90.0f; d.rgb[0] = 0.26f; d.rgb[1] = 0.24f; d.rgb[2] = 0.23f; d.opacity = 0.92f; break;
@@ -140,7 +159,7 @@ DecalDesc fx_decal(DecalKind kind, const float pos[3], float radius, float now, 
     }
     // Soot appears as the fireball fades: from the first frame it would sit under the translucent explosion and read as a black pit
     // in place of the fireball (ray-traced frames: castle explosion at 69 s, vivid pixels 27130 -> 6917 with decals on)
-    if (kind == DecalKind::kScorch) d.born += 0.7f;
+    if (kind == DecalKind::kScorch) { d.born += 0.7f; d.radius *= 1.5f; }      // most of the pattern is thin rays, the dark part a third of it
     return d;
 }
 
@@ -151,16 +170,17 @@ struct FxEvent { float centre[3] = {}; float size = 0, speed = 0, rgb[3] = {}; u
 
 void fx_decal_from_event(const FxEvent& e) {
     const float now = fxr.now;
+    if (fxr.debug) std::fprintf(stderr, "fx: mark from particles, element %d count %u size %.2f speed %.2f at %.1f %.1f %.1f\n", int(e.element), e.count, e.size, e.speed, e.centre[0], e.centre[1], e.centre[2]);
     // (via int32: a negative world coordinate converted straight to uint32 is undefined; the value is the same on x64)
     const uint32_t seed = fx_hash(static_cast<uint32_t>(static_cast<int32_t>(e.centre[0] * 64.0f)), static_cast<uint32_t>(static_cast<int32_t>(e.centre[2] * 64.0f)), fxr.frame);
     float p[3] = {e.centre[0], e.centre[1], e.centre[2]};
     auto add = [&](DecalKind k, float radius) { fxr.decals.add(fx_decal(k, p, radius, now, seed), now); };
     switch (e.element) {
     case ParticleElement::kFire:
-        if (e.count >= 3 || e.size >= 1.0f) add(DecalKind::kScorch, std::clamp(e.size * 0.75f + 0.12f * e.count, 0.45f, 1.6f));
+        if (e.count >= 3 || e.size >= 1.0f) add(DecalKind::kScorch, std::clamp(e.size * 0.50f + 0.08f * e.count, 0.30f, 1.07f));
         break;
     case ParticleElement::kSpark:
-        if (e.count >= 4 && fx_unit(seed) < 0.55f) add(DecalKind::kScorch, std::clamp(0.30f + 0.04f * e.count, 0.35f, 0.8f));
+        if (e.count >= 4 && fx_unit(seed) < 0.55f) add(DecalKind::kScorch, std::clamp(0.20f + 0.027f * e.count, 0.24f, 0.54f));
         if (e.count >= 9 && e.speed > 0.5f) add(DecalKind::kCrack, std::clamp(0.6f + 0.05f * e.count, 0.8f, 1.5f));
         break;
     case ParticleElement::kBlood:
@@ -305,8 +325,10 @@ void fx_gather(const GuestRam& ram, const SceneFrame& f, const ViewState& v) {
     // blood, splash, spell light) also leave a decal the first frame their object appears.
     if (particles || want_decals) {
         const unsigned source_cap = high ? 80u : 44u;
+        struct FireCard { uint64_t key, card; float local[3], tint[3], radius; uint8_t cls; bool tinted; };
+        std::vector<FireCard> fire_cards;
         unsigned sources = 0;
-        auto effect = [&](uint64_t key, uint8_t cls, const float local_pos[3], float radius, const float tint_in[3], uint64_t replace_key, int wizard_palette = -1, bool fitted = false) {
+        auto effect = [&](uint64_t key, uint8_t cls, const float local_pos[3], float radius, const float tint_in[3], uint64_t replace_key, int wizard_palette = -1, bool fitted = false, int blast_kind = -1) {
             const uint8_t base = cls & 15u;
             const bool acid = (cls & 16u) != 0;
             const bool big_cls = (cls & 32u) != 0;
@@ -315,7 +337,7 @@ void fx_gather(const GuestRam& ram, const SceneFrame& f, const ViewState& v) {
             to_world(local_pos, world);
             ++sources;
             const bool first = fxr.book.first_sight(key, fxr.frame);
-            const float dt = fxr.dt;
+            const float dt = fxr.spawn_dt;
             const uint32_t seed = fx_hash(static_cast<uint32_t>(key), static_cast<uint32_t>(key >> 32), fxr.frame);
             const float su = std::clamp(radius * 0.5f, 0.2f, 2.5f);              // world size of one flame puff
             const float grey[3] = {0.30f, 0.27f, 0.25f};
@@ -361,17 +383,6 @@ void fx_gather(const GuestRam& ram, const SceneFrame& f, const ViewState& v) {
                 // no smoke from torches / flame jets / fireballs: lit by the flame's own point light the puffs blew out into a
                 // bright white cloud over every flame emitter (Valley flame traps, user 2026-12-02: remove it)
                 if (high) { const float ve[3] = {0, 1.45f * tsu, 0}; emit(kFxEmber, rate(0x33, 5.5f), 0.12f * tsu, ve, 1.15f * tsu, tint, 1.0f, 0.052f * tsu, 1.05f, 0.94f, 3u); }
-                // living air: subtle moths fluttering around outdoor/hall torches (and fireflies in forest/swamp)
-                if (full && base == kFxTorch) {
-                    const int rlm = sky_realm_of(ram, f);
-                    const bool moth_realm = (rlm == 1 || rlm == 4 || rlm == 5 || rlm == 7 || rlm <= 0);
-                    if (moth_realm) {
-                        const bool firefly = (rlm == 4);
-                        const float mcol[3] = {firefly ? 0.65f : 0.78f, firefly ? 1.0f : 0.64f, firefly ? 0.28f : 0.44f};
-                        const float mv[3] = {0.0f, 0.25f * tsu, 0.0f};
-                        emit(kFxMoth, rate(0x77, high ? 1.4f : 0.8f), 1.4f * tsu + 0.5f, mv, 0.65f, mcol, firefly ? 1.0f : 0.0f, firefly ? 0.11f : 0.14f, 3.2f, firefly ? 0.85f : 0.68f, 7u);
-                    }
-                }
                 break;
             }
             case kFxFireball: {
@@ -392,7 +403,7 @@ void fx_gather(const GuestRam& ram, const SceneFrame& f, const ViewState& v) {
                     emit(kFxFlame, high ? 12u : 6u, 0.28f * hsu, up, 0.75f * hsu, tint, 1.45f, 0.56f * hsu, 0.42f, 0.82f, 4u);
                     emit(kFxEmber, high ? 20u : 10u, 0.30f * hsu, ve, 2.2f * hsu, tint, 1.0f, 0.048f * hsu, 0.72f, 0.94f, 6u);
                     if (want_decals) {
-                        DecalDesc d = fx_decal(DecalKind::kScorch, world, std::clamp(radius * 0.45f, 0.55f, 1.40f), fxr.now, seed);
+                        DecalDesc d = fx_decal(DecalKind::kScorch, world, std::clamp(radius * 0.30f, 0.37f, 0.93f), fxr.now, seed);
                         d.below = std::clamp(radius * 0.7f, 2.2f, 4.0f);
                         fxr.decals.add(d, fxr.now);
                     }
@@ -400,93 +411,11 @@ void fx_gather(const GuestRam& ram, const SceneFrame& f, const ViewState& v) {
                 break;
             }
             case kFxExplosion: {
-                // Deep-pass cinematic explosions: red barrels (big fire), green barrels (big toxic acid),
-                // cold/arcane blue blasts, fireballs, generator blasts, and potion explosions!
-                const bool is_green_acid = acid && big_cls;
-                const bool is_cold_blue = acid && !big_cls;
-                const bool big = big_cls || radius > 4.5f;
-                const float esu = std::clamp(radius * (big ? 0.34f : 0.28f), big ? 0.58f : 0.30f, big ? 1.75f : 1.15f);
-                float blast_rgb[3] = {tint[0], tint[1], tint[2]};
-                float flash_rgb[3] = {1.0f, 0.82f, 0.42f};
-                if (is_green_acid) {
-                    blast_rgb[0] = 0.28f; blast_rgb[1] = 1.00f; blast_rgb[2] = 0.16f;
-                    flash_rgb[0] = 0.58f; flash_rgb[1] = 1.00f; flash_rgb[2] = 0.34f;
-                } else if (is_cold_blue) {
-                    blast_rgb[0] = 0.28f; blast_rgb[1] = 0.78f; blast_rgb[2] = 1.00f;
-                    flash_rgb[0] = 0.65f; flash_rgb[1] = 0.92f; flash_rgb[2] = 1.00f;
-                } else {
-                    // rich fiery red-orange-gold palette
-                    blast_rgb[0] = 1.00f; blast_rgb[1] = std::clamp(tint[1], 0.38f, 0.62f); blast_rgb[2] = std::min(tint[2], 0.14f);
-                }
-                const float zero[3] = {0, 0, 0};
-                const float up[3] = {0, (big ? 1.55f : 1.10f) * esu, 0};
-                const float smoke_up[3] = {0, (big ? 1.85f : 1.35f) * esu, 0};
-                const float spark_up[3] = {0, (big ? 2.80f : 1.90f) * esu, 0};
-                if (first) {
-                    // 1. Detonation core flash starburst
-                    emit(kFxFlash, big ? 2u : 1u, 0.08f * esu, zero, 0.0f, flash_rgb, big ? 1.25f : 1.08f, (big ? 1.95f : 1.35f) * esu, big ? 0.19f : 0.15f, big ? 0.72f : 0.80f, 11u);
-                    // 2. Ground-hugging expanding shockwave ring(s) sweeping across the dungeon floor
-                    const float floor_pos[3] = {world[0], f.gore.has_floor ? std::min(world[1], f.gore.floor_y + 0.35f) : (world[1] - 0.35f * esu), world[2]};
-                    if (particles && full) {
-                        const uint32_t sn = big ? 2u : 1u;
-                        fx_group(kFxShock, floor_pos, 0.05f, zero, 0.0f, flash_rgb, big ? 1.15f : 1.02f, (big ? 1.90f : 1.25f) * esu, big ? 0.38f : 0.30f, big ? 0.68f : 0.76f, 1u, seed ^ 12u);
-                        if (sn > 1u)
-                            fx_group(kFxShock, floor_pos, 0.08f, zero, 0.0f, blast_rgb, 0.95f, 2.45f * esu, 0.52f, 0.54f, 1u, seed ^ 13u);
-                        spent += sn;
-                    }
-                    // 3. Superheated fireball eruption
-                    emit(kFxFlame, big ? (high ? 22u : 12u) : (high ? 13u : 8u), (big ? 0.65f : 0.46f) * esu, up, (big ? 1.80f : 1.15f) * esu,
-                         blast_rgb, big ? 1.50f : 1.35f, (big ? 0.86f : 0.65f) * esu, big ? 0.58f : 0.44f, big ? 0.74f : 0.80f, 14u);
-                    // 4. Pyroclastic fire-lit dark smoke column (glows hot inside, rolls into dark soot)
-                    emit(kFxSmoke, big ? (high ? 10u : 5u) : (high ? 6u : 3u), (big ? 0.68f : 0.42f) * esu, smoke_up, (big ? 1.10f : 0.68f) * esu,
-                         blast_rgb, big ? 0.98f : 0.80f, (big ? 0.82f : 0.58f) * esu, big ? 1.70f : 1.35f, big ? 0.30f : 0.25f, 15u);
-                    // 5. High-velocity radial shower of incandescent sparks & bouncing embers
-                    emit(kFxEmber, big ? (high ? 28u : 14u) : (high ? 16u : 9u), (big ? 0.52f : 0.38f) * esu, spark_up, (big ? 4.20f : 2.80f) * esu,
-                         blast_rgb, 1.18f, (big ? 0.072f : 0.056f) * esu, big ? 1.05f : 0.82f, big ? 0.82f : 0.88f, 16u);
-                    if (is_green_acid && high) {
-                        // Extra toxic mist wisps bursting out of green barrels
-                        emit(kFxWisp, 7u, 0.72f * esu, up, 1.45f * esu, blast_rgb, 0.95f, 0.54f * esu, 0.85f, 0.52f, 17u);
-                    }
-                }
-                // Continuous aftermath while the explosion / acid pool remains active
-                if (is_green_acid) {
-                    // Bubbling toxic green fumes & popping acid droplets over the shattered green barrel pool
-                    const float fume_up[3] = {0, 0.72f * esu, 0};
-                    emit(kFxSmoke, rate(0x55, high ? 5.5f : 3.0f), 0.72f * esu, fume_up, 0.38f * esu, blast_rgb, 0.32f, 0.56f * esu, 1.45f, 0.20f, 5u);
-                    if (high) {
-                        emit(kFxWisp, rate(0x44, 6.0f), 0.80f * esu, fume_up, 0.45f * esu, blast_rgb, 0.85f, 0.38f * esu, 0.68f, 0.45f, 4u);
-                        emit(kFxEmber, rate(0x66, 6.0f), 0.72f * esu, up, 1.05f * esu, blast_rgb, 0.92f, 0.048f * esu, 0.62f, 0.72f, 6u);
-                    }
-                } else {
-                    emit(kFxFlame, rate(0x44, big ? (high ? 14.0f : 8.0f) : (high ? 11.0f : 6.0f)), 0.44f * esu, up, 0.90f * esu, blast_rgb, big ? 1.15f : 1.20f, 0.60f * esu, 0.42f, big ? 0.68f : 0.74f, 4u);
-                    emit(kFxSmoke, rate(0x55, big ? (high ? 5.5f : 3.0f) : (high ? 4.0f : 2.2f)), 0.44f * esu, smoke_up, 0.52f * esu, blast_rgb, big ? 0.46f : 0.52f, 0.60f * esu, 1.45f, big ? 0.22f : 0.24f, 5u);
-                    if (high) emit(kFxEmber, rate(0x66, big ? 14.0f : 10.0f), 0.44f * esu, spark_up, 2.2f * esu, blast_rgb, 1.02f, 0.056f * esu, 0.85f, big ? 0.78f : 0.85f, 6u);
-                }
-                if (first && want_decals) {
-                    if (is_green_acid) {
-                        DecalDesc a = fx_decal(DecalKind::kAcid, world, std::clamp(radius * 0.72f, 1.5f, 4.0f), fxr.now, seed);
-                        a.below = std::clamp(radius * 0.9f, 2.8f, 5.5f);
-                        a.glow = 1.00f;
-                        fxr.decals.add(a, fxr.now);
-                        DecalDesc c = fx_decal(DecalKind::kCrack, world, std::clamp(radius * 0.45f, 1.0f, 2.6f), fxr.now, seed ^ 0xA5u);
-                        c.below = a.below;
-                        fxr.decals.add(c, fxr.now);
-                    } else if (is_cold_blue) {
-                        DecalDesc fr = fx_decal(DecalKind::kFrost, world, std::clamp(radius * 0.65f, 1.2f, 3.4f), fxr.now, seed);
-                        fr.below = std::clamp(radius * 0.8f, 2.6f, 5.0f);
-                        fxr.decals.add(fr, fxr.now);
-                    } else {
-                        DecalDesc d = fx_decal(DecalKind::kScorch, world, std::clamp(radius * (big ? 0.74f : 0.60f), big ? 1.3f : 0.85f, big ? 3.8f : 2.8f), fxr.now, seed);
-                        d.below = std::clamp(radius * 0.9f, 2.8f, 5.5f);
-                        d.glow = big ? 1.20f : 1.05f;
-                        fxr.decals.add(d, fxr.now);
-                        if (big) {
-                            DecalDesc c = fx_decal(DecalKind::kCrack, world, std::clamp(radius * 0.52f, 1.1f, 3.1f), fxr.now, seed ^ 0xA5u);
-                            c.below = d.below;
-                            fxr.decals.add(c, fxr.now);
-                        }
-                    }
-                }
+                // filmed fire and smoke instead of the arcade's card (explosion_draw.inl); the card stays while the films are not there
+                const BlastKind kind = blast_kind >= 0 ? static_cast<BlastKind>(blast_kind) : acid ? (big_cls ? BlastKind::kAcid : BlastKind::kCold) :
+                                       big_cls ? BlastKind::kPotion : BlastKind::kSmall;
+                const bool wave = blast_kind == static_cast<int>(BlastKind::kPotion) || blast_kind == static_cast<int>(BlastKind::kAcid);
+                if (blast_see(ram, key, kind, world, radius, want_decals, wave) && replace_key) fxr.replaced.insert(replace_key);
                 break;
             }
             case kFxLava: {
@@ -504,13 +433,15 @@ void fx_gather(const GuestRam& ram, const SceneFrame& f, const ViewState& v) {
                 }
                 if (replace_key && particles && (cls & 32u)) fxr.replaced.insert(replace_key);
                 world[1] -= 0.35f * radius;                                  // the centre of a smoke column picture is mid-air: start at its foot
-                const float rise[3] = {0, 1.0f * su, 0};
-                // a chimney plume (the card it replaces) is denser and darker than the generic smoke source: a steady column of black puffs
+                // a chimney plume: coal smoke that leaves the pipe quick and narrow, leans with the wind, widens and comes apart. Many thin
+                // puffs, together about half opaque in the middle, so the deck and what stands on it stay visible (heat -1 marks it in the shader).
                 const bool plume = (cls & 32u) != 0;
-                const float soot[3] = {0.14f, 0.13f, 0.12f};
+                const SceneWind& air = scene_wind();
+                const float rise[3] = {plume ? air.dir[0] * 0.8f * su : 0.0f, (plume ? 2.2f : 1.0f) * su, plume ? air.dir[1] * 0.8f * su : 0.0f};
+                const float soot[3] = {0.19f, 0.18f, 0.17f};
                 const float green[3] = {0.15f, 0.24f, 0.11f};                // fog sources pass: GREENSMOKE is green smoke, not the blue-grey of cold mist
-                emit(kFxSmoke, rate(0x99, plume ? (high ? 16.0f : 11.0f) : (high ? 9.0f : 5.0f)), 0.3f * su, rise, 0.25f * su, acid ? (plume ? green : cool) : (plume ? soot : grey), 0.0f,
-                     (plume ? 1.0f : 0.8f) * su, plume ? 3.6f : 3.2f, plume ? 0.62f : 0.45f, 9u);
+                emit(kFxSmoke, rate(0x99, plume ? (high ? 26.0f : 18.0f) : (high ? 9.0f : 5.0f)), (plume ? 0.16f : 0.3f) * su, rise, 0.25f * su,
+                     acid ? (plume ? green : cool) : (plume ? soot : grey), plume ? -1.0f : 0.0f, (plume ? 0.62f : 0.8f) * su, plume ? 3.6f : 3.2f, plume ? 0.74f : 0.45f, 9u);
                 break;
             }
             case kFxMagic: {
@@ -605,7 +536,7 @@ void fx_gather(const GuestRam& ram, const SceneFrame& f, const ViewState& v) {
                 break;
             }
             case kFxBlood:
-                if (first && want_decals) fxr.decals.add(fx_decal(DecalKind::kBlood, world, std::clamp(radius * 0.5f, 0.5f, 3.0f), fxr.now, seed), fxr.now);
+                if (first && want_decals && !(gore_gpu_on && opt.gore_level)) fxr.decals.add(fx_decal(DecalKind::kBlood, world, std::clamp(radius * 0.5f, 0.5f, 3.0f), fxr.now, seed), fxr.now);
                 break;
             case kFxSplash:
                 if (first && want_decals) fxr.decals.add(fx_decal(DecalKind::kWet, world, std::clamp(radius * 0.5f, 0.6f, 3.0f), fxr.now, seed), fxr.now);
@@ -616,7 +547,7 @@ void fx_gather(const GuestRam& ram, const SceneFrame& f, const ViewState& v) {
         HeroHeldItem held_items[12];
         const size_t held_count = collect_hero_held_items(ram, held_items);
         for (auto index : f.draw_order) {
-            if (sources >= source_cap) break;
+            if (sources >= source_cap && !blast_on) break;          // an explosion counts wherever it is in the list: effect() drops the rest
             const auto& o = f.objects[index];
             if (o.radius <= 0.0f || o.radius > 60.0f) continue;
             const Mesh* mesh = geo.get(ram, o);
@@ -652,7 +583,7 @@ void fx_gather(const GuestRam& ram, const SceneFrame& f, const ViewState& v) {
                 if (local[2] >= 2.0f && local[2] <= 140.0f) {
                     const float acid_rgb[3] = {0.28f, 1.00f, 0.16f};
                     const uint64_t key = (static_cast<uint64_t>(o.node) << 24) ^ (static_cast<uint64_t>(o.generation) << 8) ^ 0xA2u ^ (static_cast<uint64_t>(kFxExplosion | 16 | 32) << 56);
-                    effect(key, kFxExplosion | 16 | 32, local, std::max(o.radius, 6.5f), acid_rgb, 0);
+                    effect(key, kFxExplosion | 16 | 32, local, std::max(o.radius, 6.5f), acid_rgb, 0, -1, false, static_cast<int>(BlastKind::kToxic));
                 }
             }
             const bool weapons_pack = ooze_model(ram, *mesh);
@@ -685,7 +616,7 @@ void fx_gather(const GuestRam& ram, const SceneFrame& f, const ViewState& v) {
                         continue;
                     }
                 }
-                uint8_t cls = traits.fx_kind;
+                uint8_t cls = fx_batch_kind(ram, tid, batch.tex);
                 // Object-level disambiguation on /weapons where multiple objects share one texture:
                 // - 0x51 EXPLOSIONCF (red exploding barrel BAREXP & kamikaze AI 0x12) uses FBALL_EXP -> promote to big explosion
                 // - 0x58 FW_SHLD_ACTIVEX, 0x9E MS_FIRENS_SHIEL, 0x00 AAAFIRE use POT_FIRE_EFX -> player fire shields, NOT explosions
@@ -726,9 +657,37 @@ void fx_gather(const GuestRam& ram, const SceneFrame& f, const ViewState& v) {
                 }
                 const float world_scale = std::sqrt(o.model_view[0] * o.model_view[0] + o.model_view[1] * o.model_view[1] + o.model_view[2] * o.model_view[2]);
                 const float effect_radius = std::max(o.radius, batch.effect_extent * (world_scale > 1e-4f ? world_scale : 1.0f));
-                effect(key, cls, local, effect_radius, t.valid ? t.emitter_rgb : nullptr, (static_cast<uint64_t>(o.node) << 8) | b);
-                if (sources >= source_cap) break;
+                // The flat card of an explosion gives way to the film; the modelled rings of a potion's area blast stay in the picture.
+                uint64_t replace_key = (static_cast<uint64_t>(o.node) << 8) | b;
+                int blast = -1;
+                if ((cls & 15u) == kFxExplosion) {
+                    if (mesh->tris.size() > 8) {
+                        replace_key = 0;
+                        if (cls & 32u) {
+                            blast = static_cast<int>(cls & 16u ? BlastKind::kAcid : BlastKind::kPotion);
+                            std::copy_n(&o.model_view[9], 3, local);                    // the origin of the wave: the middle of its lopsided meshes wanders
+                        }
+                    }
+                    else if (cls & 16u) blast = static_cast<int>(cls & 32u ? BlastKind::kToxic : BlastKind::kCold);
+                    else blast = static_cast<int>((weapons_pack && obj_idx == 0x51u) || ((cls & 32u) && effect_radius > 6.0f) ? BlastKind::kBarrel : BlastKind::kSmall);
+                }
+                // whether a flame burns inside an explosion is known when all of them have been seen
+                if (blast_on && (cls & 15u) == kFxFireHit) {
+                    FireCard& c = fire_cards.emplace_back();
+                    c.key = key; c.card = replace_key; c.radius = effect_radius; c.cls = cls; c.tinted = t.valid;
+                    std::copy_n(local, 3, c.local);
+                    if (t.valid) std::copy_n(t.emitter_rgb, 3, c.tint);
+                    continue;
+                }
+                effect(key, cls, local, effect_radius, t.valid ? t.emitter_rgb : nullptr, replace_key, -1, false, blast);
+                if (sources >= source_cap && !blast_on) break;
             }
+        }
+        for (const FireCard& c : fire_cards) {
+            float world[3];
+            to_world(c.local, world);
+            if (blast_takes(c.key, world)) fxr.replaced.insert(c.card);
+            else effect(c.key, c.cls, c.local, c.radius, c.tinted ? c.tint : nullptr, c.card);
         }
         for (const SpriteNode& sprite : f.sprites) {
             if (sources >= source_cap) break;
@@ -796,7 +755,7 @@ void fx_gather(const GuestRam& ram, const SceneFrame& f, const ViewState& v) {
         const float su = std::clamp(e.height * 0.24f, 0.25f, 1.0f);
         auto emit = [&](FxKind kind, float per_second, uint64_t salt, float spread_r, const float vel[3], float spread_v,
                         const float rgb[3], float heat, float size, float life, float opacity) {
-            uint32_t n = fxr.book.accumulate(key ^ salt, per_second * fade * scale, fxr.dt, fxr.frame);
+            uint32_t n = fxr.book.accumulate(key ^ salt, per_second * fade * scale, fxr.spawn_dt, fxr.frame);
             n = std::min(n, budget - spent);
             if (!n) return;
             spent += n;
@@ -821,7 +780,7 @@ void fx_gather(const GuestRam& ram, const SceneFrame& f, const ViewState& v) {
         case 4: if (age < 1.0f) {
             const float vapour[3] = {0.45f, 0.85f, 0.25f};
             const float low[3] = {e.position[0], e.position[1] - e.height * 0.35f, e.position[2]};
-            uint32_t n = fxr.book.accumulate(key ^ 7, 6.0f * fade * scale, fxr.dt, fxr.frame);
+            uint32_t n = fxr.book.accumulate(key ^ 7, 6.0f * fade * scale, fxr.spawn_dt, fxr.frame);
             n = std::min(n, budget - spent);
             if (n) { spent += n; fx_group(kFxSmoke, low, su * 0.85f, drift, 0.30f, vapour, 0.0f, su * 0.55f, 1.25f, 0.28f, n, fx_hash(e.seed, 7u, fxr.frame)); }
             break;
@@ -841,7 +800,10 @@ void fx_gather(const GuestRam& ram, const SceneFrame& f, const ViewState& v) {
             n = std::min(n, blood_cap - spent);
             if (!n) return;
             spent += n;
-            fx_group(kFxBloodMist, pos, rad, vel, spread_v, rgb, heat, size, life, opacity, n, seed);
+            // the drops themselves are drawn now (gore_gpu.inl gore_add_spray): a breath of colour between them, no cloud
+            const float grey = 0.30f * rgb[0] + 0.55f * rgb[1] + 0.15f * rgb[2], dull[3] = {(grey + (rgb[0] - grey) * 0.80f) * 0.72f, (grey + (rgb[1] - grey) * 0.80f) * 0.72f, (grey + (rgb[2] - grey) * 0.80f) * 0.72f};
+            if (gore_gpu_on) fx_group(kFxBloodMist, pos, rad, vel, spread_v, dull, heat, size * 0.75f, life * 0.50f, opacity * 0.45f, n, seed);
+            else fx_group(kFxBloodMist, pos, rad, vel, spread_v, rgb, heat, size, life, opacity, n, seed);
         };
         for (const GoreBurst& b : f.gore.bursts) {
             if (b.kind != kGoreMistBurst) continue;
@@ -892,9 +854,8 @@ void fx_gather(const GuestRam& ram, const SceneFrame& f, const ViewState& v) {
         }
     }
 
-    // ---- Kamikaze barrel-carrier (AI 0x12) detonation:
-    // detonation flash, expanding floor shockwaves, fireball eruption, pyroclastic smoke column,
-    // radial ember fountain, scorch/crack crater, and (when gore is on) a crimson mist aerosol cloud.
+    // ---- Kamikaze barrel-carrier (AI 0x12) detonation: the biggest blast (explosion_draw.inl) and, when gore is on, a crimson
+    // mist aerosol cloud and the blood he leaves.
     if (((full && particles) || want_decals) && f.state.game_state == 0x400fu && !f.gore.bursts.empty()) {
         const unsigned kami_cap = budget + blast_reserve + static_cast<unsigned>((high ? 220u : 120u) * scale);
         auto k_emit = [&](FxKind kind, const float pos[3], float rad, const float vel[3], float spread_v,
@@ -915,36 +876,12 @@ void fx_gather(const GuestRam& ram, const SceneFrame& f, const ViewState& v) {
                                            static_cast<uint32_t>(std::lround(b.origin[2] * 16.0f)),
                                            static_cast<uint32_t>(std::lround(b.origin[1] * 16.0f)) ^ 0xCA12u);
             const uint64_t key = 0xCA12000000000000ull ^ (static_cast<uint64_t>(bt) << 24) ^ h_pos;
+            blast_see(ram, key ^ 1u, BlastKind::kKamikaze, b.origin, b.radius, want_decals);
             if (!fxr.book.first_sight(key, fxr.frame)) continue;
 
             const uint32_t seed = fx_hash(h_pos, bt, fxr.frame);
             const float ksu = std::clamp(b.radius * 0.56f, 1.35f, 2.05f);
-            const float zero[3] = {0.0f, 0.0f, 0.0f};
-            const float core_flash[3] = {1.00f, 0.92f, 0.58f};
-            const float fire_rgb[3] = {1.00f, 0.46f, 0.08f};
-            const float deep_fire[3] = {1.00f, 0.24f, 0.04f};
             const float floor_pos[3] = {b.origin[0], f.gore.has_floor ? std::min(b.origin[1], f.gore.floor_y + 0.35f) : (b.origin[1] - 0.55f), b.origin[2]};
-
-            // 1. Detonation flash starburst
-            k_emit(kFxFlash, b.origin, 0.12f * ksu, zero, 0.0f, core_flash, 1.45f, 2.45f * ksu, 0.22f, 0.82f, 2u, seed ^ 0x101u);
-
-            // 2. Concentric ground-hugging shockwave rings
-            k_emit(kFxShock, floor_pos, 0.05f, zero, 0.0f, core_flash, 1.25f, 2.00f * ksu, 0.32f, 0.76f, 1u, seed ^ 0x102u);
-            k_emit(kFxShock, floor_pos, 0.08f, zero, 0.0f, fire_rgb,   1.05f, 2.95f * ksu, 0.48f, 0.62f, 1u, seed ^ 0x103u);
-
-            // 3. Superheated fireball eruption (inner core + outer orange-red blast)
-            const float fire_up[3] = {0.0f, 2.05f * ksu, 0.0f};
-            k_emit(kFxFlame, b.origin, 0.78f * ksu, fire_up, 2.35f * ksu, fire_rgb, 1.65f, 1.00f * ksu, 0.68f, 0.80f, high ? 28u : 16u, seed ^ 0x105u);
-            const float ring_up[3] = {0.0f, 1.15f * ksu, 0.0f};
-            k_emit(kFxFlame, floor_pos, 1.00f * ksu, ring_up, 2.75f * ksu, deep_fire, 1.42f, 0.85f * ksu, 0.54f, 0.72f, high ? 12u : 6u, seed ^ 0x106u);
-
-            // 4. Pyroclastic fire-lit dark smoke column
-            const float smoke_up[3] = {0.0f, 2.25f * ksu, 0.0f};
-            k_emit(kFxSmoke, b.origin, 0.85f * ksu, smoke_up, 1.45f * ksu, fire_rgb, 1.12f, 1.00f * ksu, 2.10f, 0.34f, high ? 14u : 8u, seed ^ 0x107u);
-
-            // 5. Radial fountain of incandescent sparks & bouncing embers
-            const float spark_up[3] = {0.0f, 3.40f * ksu, 0.0f};
-            k_emit(kFxEmber, b.origin, 0.62f * ksu, spark_up, 5.20f * ksu, core_flash, 1.28f, 0.075f * ksu, 1.25f, 0.88f, high ? 38u : 20u, seed ^ 0x108u);
 
             // 6. 360-degree crimson mist aerosol & lingering low mist haze over the crater
             if (opt.gore_level != 0 &&
@@ -956,21 +893,17 @@ void fx_gather(const GuestRam& ram, const SceneFrame& f, const ViewState& v) {
                     b.material == GoreMaterial::kEctoplasm ? 0.72f : 0.025f,
                 };
                 const float mist_up[3] = {0.0f, 1.40f * ksu, 0.0f};
-                k_emit(kFxBloodMist, b.origin, 0.72f * ksu, mist_up, 4.00f * ksu, mist_rgb, 0.0f, 0.62f * ksu, 1.35f, 0.30f, high ? 12u : 6u, seed ^ 0x109u);
                 const float low_mist[3] = {0.0f, 0.38f * ksu, 0.0f};
-                k_emit(kFxBloodMist, floor_pos, 0.98f * ksu, low_mist, 1.85f * ksu, mist_rgb, 1.0f, 0.78f * ksu, 2.05f, 0.22f, high ? 8u : 4u, seed ^ 0x10Au);
+                if (gore_gpu_on) {      // the blood itself is drawn (gore_gpu.inl): the finest of it hangs in the air for a moment, no cloud
+                    const float dull[3] = {mist_rgb[0] * 0.55f, mist_rgb[1] * 0.55f, mist_rgb[2] * 0.55f};
+                    k_emit(kFxBloodMist, b.origin, 0.60f * ksu, mist_up, 3.40f * ksu, dull, 0.0f, 0.42f * ksu, 0.42f, 0.20f, high ? 7u : 4u, seed ^ 0x109u);
+                } else k_emit(kFxBloodMist, b.origin, 0.72f * ksu, mist_up, 4.00f * ksu, mist_rgb, 0.0f, 0.62f * ksu, 1.35f, 0.30f, high ? 12u : 6u, seed ^ 0x109u);
+                if (!gore_gpu_on) k_emit(kFxBloodMist, floor_pos, 0.98f * ksu, low_mist, 1.85f * ksu, mist_rgb, 1.0f, 0.78f * ksu, 2.05f, 0.22f, high ? 8u : 4u, seed ^ 0x10Au);
             }
 
-            // 7. Scorch crater + shattered floor cracks + gore splatter ring
+            // blood on the scorch mark; the modelled gore (gore_gpu.inl) lays its own
             if (want_decals) {
-                DecalDesc sc = fx_decal(DecalKind::kScorch, b.origin, std::clamp(ksu * 1.65f, 2.2f, 3.6f), fxr.now, seed);
-                sc.below = 5.5f;
-                sc.glow = 1.25f;
-                fxr.decals.add(sc, fxr.now);
-                DecalDesc cr = fx_decal(DecalKind::kCrack, b.origin, std::clamp(ksu * 1.30f, 1.8f, 3.0f), fxr.now, seed ^ 0xA5u);
-                cr.below = 5.5f;
-                fxr.decals.add(cr, fxr.now);
-                if (opt.gore_level != 0 && b.material == GoreMaterial::kFlesh) {
+                if (opt.gore_level != 0 && b.material == GoreMaterial::kFlesh && !gore_gpu_on) {
                     DecalDesc bl = fx_decal(DecalKind::kBlood, b.origin, std::clamp(ksu * 1.45f, 2.0f, 3.2f), fxr.now, seed ^ 0x5Au);
                     bl.below = 5.5f;
                     fxr.decals.add(bl, fxr.now);
@@ -1007,7 +940,7 @@ void fx_gather(const GuestRam& ram, const SceneFrame& f, const ViewState& v) {
             const float ox = std::cos(orbit), oz = std::sin(orbit);
             const float tx = -oz, tz = ox;   // tangent around Death's cloak
             auto d_rate = [&](uint64_t salt, float per_sec) {
-                return fxr.book.accumulate(d.key ^ salt, per_sec * inten * scale, fxr.dt, fxr.frame);
+                return fxr.book.accumulate(d.key ^ salt, per_sec * inten * scale, fxr.spawn_dt, fxr.frame);
             };
 
             // Banishment / dying burst when enemy Death is vanquished
@@ -1138,7 +1071,7 @@ void fx_gather(const GuestRam& ram, const SceneFrame& f, const ViewState& v) {
             const float floor_pos[3] = {ts.pos[0], ts.pos[1] + 0.24f, ts.pos[2]};
             const float body_pos[3]  = {ts.pos[0], ts.pos[1] + h * 0.50f, ts.pos[2]};
             auto tp_rate = [&](uint64_t salt, float per_sec) {
-                return fxr.book.accumulate(ts.key ^ salt, per_sec * inten * scale, fxr.dt, fxr.frame);
+                return fxr.book.accumulate(ts.key ^ salt, per_sec * inten * scale, fxr.spawn_dt, fxr.frame);
             };
 
             // 0. Idle transporter pad (before standing on it): graceful white swirling teleporter mist + soft motes
@@ -1324,7 +1257,7 @@ void fx_gather(const GuestRam& ram, const SceneFrame& f, const ViewState& v) {
             const float mid_pos[3]  = {base_pos[0] + dx * 1.4f, base_pos[1] + dy * 1.4f, base_pos[2] + dz * 1.4f};
             const float r_sc = std::clamp(te.radius * 0.45f, 0.75f, 1.65f);
             auto tr_rate = [&](uint64_t salt, float per_sec) {
-                return fxr.book.accumulate(te.key ^ salt, per_sec * scale, fxr.dt, fxr.frame);
+                return fxr.book.accumulate(te.key ^ salt, per_sec * scale, fxr.spawn_dt, fxr.frame);
             };
 
             if (te.element == TrapElement::Fire) {
@@ -1422,6 +1355,9 @@ void fx_gather(const GuestRam& ram, const SceneFrame& f, const ViewState& v) {
             n = std::min(n, mg_cap - mg_spent);
             if (!n) return;
             mg_spent += n;
+            // The rings over the ground only tint it: at full strength they were white bands and discs, a quarter of the picture
+            // for a third of a second. The rings the game draws are the show.
+            if (kind == kFxShock) { heat = std::min(heat, 0.60f); opacity *= 0.32f; }
             fx_group(kind, pos, rad, vel, spread_v, rgb, heat, size, life, opacity, n,
                      fx_hash(static_cast<uint32_t>(key), static_cast<uint32_t>(salt), fxr.frame));
         };
@@ -1434,7 +1370,7 @@ void fx_gather(const GuestRam& ram, const SceneFrame& f, const ViewState& v) {
             const float floor_pos[3] = {ms.feet[0], ms.feet[1] + 0.30f, ms.feet[2]};
             const float body_pos[3]  = {ms.pos[0], std::max(ms.pos[1], ms.feet[1] + 2.2f), ms.pos[2]};
             auto mg_rate = [&](uint64_t salt, float per_sec) {
-                return fxr.book.accumulate(ms.key ^ salt, per_sec * std::max(inten, 0.25f) * scale, fxr.dt, fxr.frame);
+                return fxr.book.accumulate(ms.key ^ salt, per_sec * std::max(inten, 0.25f) * scale, fxr.spawn_dt, fxr.frame);
             };
             const float orbit = fxr.now * 5.8f + static_cast<float>(ms.key & 0xFFu) * 0.61f;
 
@@ -1448,19 +1384,23 @@ void fx_gather(const GuestRam& ram, const SceneFrame& f, const ViewState& v) {
             // ---- A. MAGIC AREA BLAST (Magic button / Thrown potion impact)
             if (ms.mode == MagicMode::Blast) {
                 const float r_sc = std::clamp(ms.area_radius / 22.0f, 0.70f, 1.45f);
+                // fire and acid potions go off in a film of their own, with flash, wave and smoke (explosion_draw.inl)
+                const bool filmed = blast_on && (ms.element == MagicElement::Fire || ms.element == MagicElement::Acid);
                 if (ms.onset) {
-                    // Instant detonation core flash + double expanding ground shockwave rings
-                    mg_emit(ms.key, 0x701u, kFxFlash, body_pos, 0.35f, zero_v, 0.0f, es.core_rgb, 1.80f, 5.2f * r_sc, 0.36f, 0.98f, 1u);
-                    mg_emit(ms.key, 0x702u, kFxShock, floor_pos, 0.08f, zero_v, 0.0f, es.primary_rgb, 1.65f, 8.8f * r_sc, 0.58f, 0.96f, 1u);
-                    mg_emit(ms.key, 0x703u, kFxShock, floor_pos, 0.08f, zero_v, 0.0f, char_col, 1.45f, 6.2f * r_sc, 0.78f, 0.88f, 1u);
+                    if (!filmed) {
+                        // Core flash + two expanding waves over the ground
+                        mg_emit(ms.key, 0x701u, kFxFlash, body_pos, 0.35f, zero_v, 0.0f, es.core_rgb, 0.80f, 3.4f * r_sc, 0.24f, 0.60f, 1u);
+                        mg_emit(ms.key, 0x702u, kFxShock, floor_pos, 0.08f, zero_v, 0.0f, es.primary_rgb, 1.65f, 8.8f * r_sc, 0.46f, 0.96f, 1u);
+                        mg_emit(ms.key, 0x703u, kFxShock, floor_pos, 0.08f, zero_v, 0.0f, char_col, 1.45f, 6.2f * r_sc, 0.60f, 0.88f, 1u);
+                    }
 
                     if (ms.element == MagicElement::Fire) {
                         const float up_v[3] = {0.0f, 5.6f * cs.blast_lift, 0.0f};
-                        const float low_v[3] = {0.0f, 1.6f, 0.0f};
-                        mg_emit(ms.key, 0x710u, kFxFlame, body_pos, 1.4f * r_sc, up_v, 11.5f, es.primary_rgb, 1.65f, 1.55f * r_sc, 0.95f, 0.96f, high ? 56u : 28u);
+                        const float low_v[3] = {0.0f, 1.6f, 0.0f}, ash[3] = {0.11f, 0.09f, 0.08f};      // in the colour of the fire the flakes were orange coins
+                        if (!filmed) mg_emit(ms.key, 0x710u, kFxFlame, body_pos, 1.4f * r_sc, up_v, 11.5f, es.primary_rgb, 1.65f, 1.55f * r_sc, 0.95f, 0.96f, high ? 56u : 28u);
                         mg_emit(ms.key, 0x711u, kFxEmber, body_pos, 1.2f * r_sc, up_v, 15.5f, es.core_rgb, 1.55f, 0.14f, 1.35f, 0.98f, high ? 72u : 36u);
-                        mg_emit(ms.key, 0x712u, kFxSmoke, body_pos, 1.8f * r_sc, up_v, 7.2f, es.rim_rgb, 0.95f, 1.85f * r_sc, 2.20f, 0.62f, high ? 32u : 16u);
-                        mg_emit(ms.key, 0x713u, kFxAsh,   floor_pos, 2.4f * r_sc, low_v, 9.5f, es.rim_rgb, 0.65f, 0.16f, 2.10f, 0.88f, high ? 34u : 18u);
+                        if (!filmed) mg_emit(ms.key, 0x712u, kFxSmoke, body_pos, 1.8f * r_sc, up_v, 7.2f, es.rim_rgb, 0.95f, 1.85f * r_sc, 2.20f, 0.62f, high ? 32u : 16u);
+                        mg_emit(ms.key, 0x713u, kFxAsh,   floor_pos, 2.4f * r_sc, low_v, 9.5f, ash, 0.65f, 0.12f, 2.10f, 0.88f, high ? 34u : 18u);
                     } else if (ms.element == MagicElement::Electric) {
                         const float up_v[3] = {0.0f, 4.4f * cs.blast_lift, 0.0f};
                         mg_emit(ms.key, 0x720u, kFxTeleportArc, body_pos, 1.5f * r_sc, up_v, 16.0f, es.core_rgb, 1.85f, 0.34f * r_sc, 0.68f, 0.98f, high ? 58u : 30u);
@@ -1474,8 +1414,8 @@ void fx_gather(const GuestRam& ram, const SceneFrame& f, const ViewState& v) {
                     } else { // Acid
                         const float boil_v[3] = {0.0f, 3.2f * cs.blast_lift, 0.0f};
                         const float spray_v[3] = {0.0f, 5.2f, 0.0f};
-                        mg_emit(ms.key, 0x740u, kFxTeleportMist, floor_pos, 2.4f * r_sc, boil_v, 10.5f, es.primary_rgb, 0.92f, 1.95f * r_sc, 2.15f, 0.74f, high ? 54u : 28u);
-                        mg_emit(ms.key, 0x741u, kFxSmoke, floor_pos, 2.2f * r_sc, boil_v, 8.2f, es.rim_rgb, 0.65f, 1.85f * r_sc, 2.45f, 0.58f, high ? 32u : 16u);
+                        mg_emit(ms.key, 0x740u, kFxTeleportMist, floor_pos, 2.4f * r_sc, boil_v, 10.5f, es.primary_rgb, 0.92f, 1.95f * r_sc, filmed ? 1.40f : 2.15f, filmed ? 0.40f : 0.74f, high ? 54u : 28u);
+                        if (!filmed) mg_emit(ms.key, 0x741u, kFxSmoke, floor_pos, 2.2f * r_sc, boil_v, 8.2f, es.rim_rgb, 0.65f, 1.85f * r_sc, 2.45f, 0.58f, high ? 32u : 16u);
                         mg_emit(ms.key, 0x742u, kFxEmber, body_pos, 1.5f * r_sc, spray_v, 14.0f, es.primary_rgb, 0.98f, 0.16f, 1.25f, 0.96f, high ? 68u : 34u);
                         mg_emit(ms.key, 0x743u, kFxMote,  floor_pos, 2.8f * r_sc, boil_v, 6.8f, es.core_rgb, 1.00f, 0.24f, 1.95f, 0.94f, high ? 48u : 24u);
                     }
@@ -1521,7 +1461,7 @@ void fx_gather(const GuestRam& ram, const SceneFrame& f, const ViewState& v) {
                         }
                     } else if (cls == 4) {
                         // Dwarf / Ogre: heavy tectonic forge-shatter shockwave + molten magma anvil sparks
-                        mg_emit(ms.key, 0x79Bu, kFxShock, floor_pos, 0.08f, zero_v, 0.0f, cs.accent_rgb, 1.60f, (cs.is_twin ? 10.5f : 8.5f) * r_sc, 0.72f, 0.92f, 1u);
+                        mg_emit(ms.key, 0x79Bu, kFxShock, floor_pos, 0.08f, zero_v, 0.0f, cs.accent_rgb, 1.60f, (cs.is_twin ? 10.5f : 8.5f) * r_sc, 0.56f, 0.92f, 1u);
                         const float slam_v[3] = {0.0f, 3.6f, 0.0f};
                         mg_emit(ms.key, 0x79Cu, kFxEmber, floor_pos, 2.6f * r_sc, slam_v, 14.0f, cs.accent_rgb, 1.75f, 0.20f, 1.25f, 0.98f, high ? 40u : 20u);
                     } else if (cls == 5) {
@@ -1558,10 +1498,11 @@ void fx_gather(const GuestRam& ram, const SceneFrame& f, const ViewState& v) {
 
                 // Sustained elemental crackling / boiling / ascending glow during active blast envelope
                 if (ms.age < 1.25f) {
+                    // of a filmed potion the thrown liquid burns on; these flames were white balls beside it
                     const float up_v[3] = {0.0f, ms.element == MagicElement::Light ? 5.2f : 3.2f, 0.0f};
                     const float disc_r = std::clamp(ms.area_radius * (0.18f + 0.32f * ms.phase), 2.5f, 9.5f);
                     if (ms.element == MagicElement::Fire) {
-                        mg_emit(ms.key, 0x750u, kFxFlame, floor_pos, disc_r, up_v, 4.2f, es.primary_rgb, 1.40f, 1.15f, 0.72f, 0.85f, mg_rate(0x750u, high ? 34.0f : 18.0f));
+                        if (!filmed) mg_emit(ms.key, 0x750u, kFxFlame, floor_pos, disc_r, up_v, 4.2f, es.primary_rgb, 1.40f, 1.15f, 0.72f, 0.85f, mg_rate(0x750u, high ? 34.0f : 18.0f));
                         mg_emit(ms.key, 0x751u, kFxEmber, floor_pos, disc_r, up_v, 6.8f, es.core_rgb, 1.45f, 0.11f, 1.05f, 0.92f, mg_rate(0x751u, high ? 38.0f : 20.0f));
                     } else if (ms.element == MagicElement::Electric) {
                         mg_emit(ms.key, 0x752u, kFxTeleportArc, body_pos, disc_r * 0.85f, up_v, 9.0f, es.core_rgb, 1.65f, 0.28f, 0.42f, 0.94f, mg_rate(0x752u, high ? 36.0f : 18.0f));
@@ -1656,7 +1597,7 @@ void fx_gather(const GuestRam& ram, const SceneFrame& f, const ViewState& v) {
             const float front_pos[3] = {body_pos[0] + fx * 2.4f, body_pos[1], body_pos[2] + fz * 2.4f};
             const float orbit = fxr.now * (4.6f + std::fabs(cs.spin_rate) * 1.4f) + static_cast<float>(ts.key & 0xFFu) * 0.53f;
             auto tb_rate = [&](uint64_t salt, float per_sec) {
-                return fxr.book.accumulate(ts.key ^ salt, per_sec * std::max(inten, 0.20f) * scale, fxr.dt, fxr.frame);
+                return fxr.book.accumulate(ts.key ^ salt, per_sec * std::max(inten, 0.20f) * scale, fxr.spawn_dt, fxr.frame);
             };
             const float* c_prim = cs.primary_rgb;
             const float* c_acc  = cs.is_twin ? cs.twin_rgb : cs.accent_rgb;
@@ -1891,24 +1832,41 @@ void fx_gather(const GuestRam& ram, const SceneFrame& f, const ViewState& v) {
             const float local_fwd[3] = {0.0f, 0.0f, 28.0f};
             to_world(local_fwd, focus);
         }
-        const float floor_y = f.gore.has_floor ? f.gore.floor_y : (focus[1] - 4.0f);
+        // Split screen: every pane has its own focus and its own accumulators; a pane near an earlier one adds only its share.
+        float pane_distance = std::numeric_limits<float>::infinity();
+        for (unsigned k = 0; k < fxr.pane_focus_count; ++k)
+            pane_distance = std::min(pane_distance, std::hypot(focus[0] - fxr.pane_focus[k][0], focus[2] - fxr.pane_focus[k][1]));
+        fxr.pane_distance = std::isfinite(pane_distance) ? pane_distance : 0.0f;
+        if (fxr.pane_focus_count < 4) {
+            fxr.pane_focus[fxr.pane_focus_count][0] = focus[0];
+            fxr.pane_focus[fxr.pane_focus_count++][1] = focus[2];
+        }
+        const uint64_t pane_salt = pane_slot > 1 ? static_cast<uint64_t>(pane_slot) << 24 : 0u;
+        float floor_y = f.gore.has_floor ? f.gore.floor_y : (focus[1] - 4.0f);
+        if (pane_slot) {   // split screen: the ground this pane's player stands on, not the party's
+            float nearest = 15.0f * 15.0f;
+            for (const SceneHero& h : f.heroes) {
+                const float dx = h.feet[0] - focus[0], dz = h.feet[2] - focus[2], d2 = dx * dx + dz * dz;
+                if (h.present && d2 < nearest && std::isfinite(h.feet[1])) { nearest = d2; floor_y = h.feet[1]; }
+            }
+        }
         scene_wind_ensure_realm(realm, f.state.game_time, focus[0], focus[2]);
         const SceneWind& w = scene_wind();
         const float gust = scene_wind_gust(f.state.game_time, focus[0], focus[2]);
         const float wx = w.dir[0] * w.speed * (0.55f + 0.95f * gust);
         const float wz = w.dir[1] * w.speed * (0.55f + 0.95f * gust);
         if (cur_weather.kind != weather::kDry && cur_weather.intensity > 0.05f) {
-            const bool prime = fxr.reset_pool || fxr.last_weather != cur_weather.kind;
+            const bool prime = fxr.prime_picture || fxr.prime_weather != cur_weather.kind;
             const bool detailed = weather_level >= 2;
             const float sweep = w.speed * (0.62f + 1.15f * cur_weather.gust);
             const float density = cur_weather.intensity * std::clamp(adaptive_scale_, 0.55f, 1.0f);
             // Start upwind of the action. Independent vertical spread keeps spray and spindrift low.
             auto wx_emit = [&](uint32_t salt, FxKind kind, float rate, float radius, float height, float half_height,
                                float wind, float rise, float spread, const float rgb[3], float heat, float size, float life, float opacity) {
-                if (fxr.groups.size() >= GpuFx::kMaxGroups || (!prime && fxr.dt <= 0.0f)) return;
-                rate *= density;
+                if (fxr.groups.size() >= GpuFx::kMaxGroups || (!prime && fxr.spawn_dt <= 0.0f)) return;
+                rate *= density * fx_pane_share(pane_distance, radius);
                 const uint32_t n = prime ? static_cast<uint32_t>(rate * life + 0.5f)
-                    : fxr.book.accumulate(0x5745415400000000ull ^ salt, rate, fxr.dt, fxr.frame);
+                    : fxr.book.accumulate(0x5745415400000000ull ^ pane_salt ^ salt, rate, fxr.spawn_dt, fxr.frame);
                 if (!n) return;
                 const float vel[3] = {w.dir[0] * sweep * wind, rise, w.dir[1] * sweep * wind};
                 const float lead = std::min(1.35f, 0.42f * life);
@@ -1925,7 +1883,7 @@ void fx_gather(const GuestRam& ram, const SceneFrame& f, const ViewState& v) {
                 const float veil[3] = {0.47f, 0.55f, 0.70f};
                 wx_emit(1, kFxRain, detailed ? 620.f : 440.f, 32.f, 24.f, 4.f, 2.15f, -16.f, 0.95f, fine, 1.f, 0.044f, 1.32f, 0.19f);
                 wx_emit(2, kFxRain, detailed ? 360.f : 210.f, 18.f, 17.f, 3.f, 1.65f, -20.f, 0.80f, heavy, 1.f, 0.056f, 0.89f, 0.23f);
-                wx_emit(8, kFxMote, detailed ? 140.f : 70.f, 18.f, 0.11f, 0.06f, 0.35f, 1.65f, 0.78f, heavy, 0.f, 0.052f, 0.28f, 0.34f);
+                wx_emit(8, kFxMote, detailed ? 420.f : 190.f, 20.f, 0.05f, 0.01f, 0.f, 0.f, 0.f, heavy, 0.f, 0.15f, 0.20f, 0.50f);   // splashes on the ground
                 if (detailed)
                     wx_emit(9, kFxSmoke, 9.f, 26.f, 1.f, 0.52f, 1.7f, 0.11f, 0.28f, veil, 0.f, 1.75f, 2.8f, 0.065f);
             } else if (cur_weather.kind == weather::kBlizzard) {
@@ -1940,82 +1898,47 @@ void fx_gather(const GuestRam& ram, const SceneFrame& f, const ViewState& v) {
                 wx_emit(4, kFxEmber, 85.f, 25.f, 2.7f, 2.2f, 1.45f, 3.2f, 1.7f, gold, 1.f, 0.064f, 3.0f, 0.52f);
                 if (detailed)
                     wx_emit(11, kFxEmber, 62.f, 20.f, 1.2f, 1.f, 1.85f, 2.1f, 1.6f, coal, 1.f, 0.045f, 2.5f, 0.48f);
-                wx_emit(5, kFxAsh, 88.f, 30.f, 9.f, 6.f, 1.20f, -1.3f, 0.85f, ash, 0.85f, 0.135f, 4.5f, 0.40f);
+                wx_emit(5, kFxAsh, 60.f, 30.f, 9.f, 6.f, 1.20f, -1.3f, 0.85f, ash, 0.85f, 0.135f, 4.5f, 0.34f);
             } else if (cur_weather.kind == weather::kSandstorm) {
                 const float dust[3] = {0.71f, 0.46f, 0.29f}, grit[3] = {0.93f, 0.70f, 0.42f};
                 wx_emit(6, kFxSmoke, detailed ? 18.f : 12.f, 31.f, 2.1f, 1.6f, 2.55f, 0.15f, 0.54f, dust, 0.f, 2.20f, 3.1f, 0.085f);
                 wx_emit(7, kFxRain, detailed ? 220.f : 145.f, 27.f, 4.8f, 4.f, 3.1f, -0.35f, 1.3f, grit, 0.35f, 0.052f, 2.4f, 0.20f);
             }
         }
-        if (full && air_scale > 0.001f && fxr.dt > 0.0f) {
+        if (full && air_scale > 0.001f && fxr.spawn_dt > 0.0f) {
             const float qual = (high ? 1.0f : 0.55f) * air_scale * std::clamp(adaptive_scale_, 0.35f, 1.0f);
             const bool outdoor = cur_weather.kind != weather::kDry;
             auto air_emit = [&](uint64_t salt, FxKind kind, float per_sec, float cx, float cy, float cz, float rad,
                                 const float vel[3], float spread, const float rgb[3], float heat, float size, float life, float opacity) {
-                // Windblown debris shares the weather tag and shelter test. Dust, moths, spores and
-                // torch sparks have local sources and can still appear indoors.
-                const bool debris = kind == kFxAsh || kind == kFxEmber;
-                if ((debris && !outdoor) || fxr.groups.size() >= GpuFx::kMaxGroups) return;
-                const uint32_t n = fxr.book.accumulate(0x4149520000000000ull ^ salt, per_sec * qual, fxr.dt, fxr.frame);
+                // Windblown debris shares the weather tag and shelter test: none of it indoors.
+                if (!outdoor || fxr.groups.size() >= GpuFx::kMaxGroups) return;
+                const uint32_t n = fxr.book.accumulate(0x4149520000000000ull ^ pane_salt ^ salt, per_sec * qual * fx_pane_share(pane_distance, rad), fxr.spawn_dt, fxr.frame);
                 if (!n) return;
                 const float pos[3] = {cx, cy, cz};
                 fx_group(kind, pos, rad, vel, spread, rgb, heat, size, life, opacity, std::min(n, 48u), fx_hash(fxr.frame, static_cast<uint32_t>(salt), 0xA17u));
-                if (debris) {
-                    fxr.groups.back().extra[2] = kind == kFxAsh ? 8.0f : 3.0f;
-                    fxr.groups.back().extra[3] = static_cast<float>(cur_weather.kind);
-                }
+                fxr.groups.back().extra[2] = kind == kFxAsh ? 8.0f : 3.0f;
+                fxr.groups.back().extra[3] = static_cast<float>(cur_weather.kind);
             };
-            const float drift_v[3] = {wx * 0.45f, 0.10f, wz * 0.45f};
+            // No floating dust, spores, glints or fireflies in any realm (2026-12-22): lit points of 2 to 6 pixels read as white dots
+            // over the playfield, not as air. What the wind carries is leaves, ash and cinders, outdoors only.
             const float fall_v[3]  = {wx * 0.95f, -0.55f, wz * 0.95f};
             const float rise_v[3]  = {wx * 0.70f, 1.85f,  wz * 0.70f};
             switch (realm) {
-            case 1: { // Castle & Dungeon: warm cathedral dust motes
-                const float dust[3] = {1.00f, 0.86f, 0.64f};
-                air_emit(1, kFxMote, 46.0f, focus[0], floor_y + 9.0f, focus[2], 42.0f, drift_v, 0.35f, dust, 0.0f, 0.16f, 5.2f, 0.72f);
+            case 2: { // Mountain: dead leaves on the cliffs. Volcanic ash comes from the weather layer.
+                if (level >= 3) break;
+                const float leaf[3] = {0.26f, 0.24f, 0.20f};
+                air_emit(2, kFxAsh, 24.0f, focus[0], floor_y + 17.0f, focus[2], 50.0f, fall_v, 0.75f, leaf, 0.0f, 0.19f, 4.8f, 0.58f);
                 break;
             }
-            case 2: { // Mountain: cliff dust and cave motes. Volcanic ash comes from the weather layer.
-                if (level >= 4) break;
-                if (level == 3) {
-                    const float mote[3] = {0.72f, 0.82f, 0.92f};
-                    air_emit(1, kFxMote, 42.0f, focus[0], floor_y + 10.0f, focus[2], 44.0f, drift_v, 0.35f, mote, 0.0f, 0.16f, 5.5f, 0.68f);
-                } else {
-                    const float dust[3] = {0.86f, 0.88f, 0.94f};
-                    const float leaf[3] = {0.26f, 0.24f, 0.20f};
-                    air_emit(1, kFxMote, 34.0f, focus[0], floor_y + 11.0f, focus[2], 48.0f, drift_v, 0.55f, dust, 0.0f, 0.15f, 4.5f, 0.62f);
-                    air_emit(2, kFxAsh, 24.0f, focus[0], floor_y + 17.0f, focus[2], 50.0f, fall_v, 0.75f, leaf, 0.0f, 0.19f, 4.8f, 0.58f);
-                }
-                break;
-            }
-            case 3: { // Desert: shimmering sunlit dust motes
-                const float mote[3] = {1.00f, 0.90f, 0.68f};
-                air_emit(2, kFxMote, 36.0f, focus[0], floor_y + 9.0f, focus[2], 46.0f, drift_v, 0.45f, mote, 0.0f, 0.16f, 4.8f, 0.65f);
-                break;
-            }
-            case 4: { // Forest & Swamp: bioluminescent spores, fireflies, falling autumn/moss leaves
+            case 4: { // Forest & Swamp: falling autumn/moss leaves
                 const bool swamp = (level == 0 || level == 3);
-                const float spore[3] = {swamp ? 0.52f : 0.80f, swamp ? 0.98f : 0.96f, swamp ? 0.38f : 0.52f};
-                const float firefly[3] = {0.72f, 1.00f, 0.34f};
                 const float leaf[3] = {0.28f, 0.22f, 0.14f};
-                air_emit(1, kFxMote, swamp ? 52.0f : 38.0f, focus[0], floor_y + 8.0f, focus[2], 44.0f, drift_v, 0.40f, spore, 0.85f, 0.16f, 5.4f, 0.72f);
-                air_emit(2, kFxMoth, swamp ? 14.0f : 10.0f, focus[0], floor_y + 5.5f, focus[2], 38.0f, drift_v, 0.55f, firefly, 1.0f, 0.14f, 4.8f, 0.86f);
                 air_emit(3, kFxAsh, swamp ? 16.0f : 30.0f, focus[0], floor_y + 18.0f, focus[2], 48.0f, fall_v, 0.55f, leaf, 0.0f, 0.21f, 5.6f, 0.64f);
                 break;
             }
-            case 5: { // Temple / Cathedral: dense golden sunlit dust motes
-                const float gold[3] = {1.00f, 0.86f, 0.54f};
-                air_emit(1, kFxMote, 62.0f, focus[0], floor_y + 11.0f, focus[2], 44.0f, drift_v, 0.25f, gold, 0.0f, 0.17f, 6.2f, 0.78f);
-                break;
-            }
-            case 6: break; // Hell: ash and cinders come from the weather layer.
-            case 7: { // Town / Sewers / Graveyard: blowing dead leaves, grave wisps
-                const bool grave = (level == 2);
-                const float mote[3] = {grave ? 0.68f : 0.90f, grave ? 0.82f : 0.84f, grave ? 1.00f : 0.72f};
-                air_emit(1, kFxMote, grave ? 48.0f : 34.0f, focus[0], floor_y + 8.5f, focus[2], 44.0f, drift_v, 0.38f, mote, grave ? 0.75f : 0.0f, 0.16f, 5.4f, 0.72f);
-                if (outdoor) {
-                    const float leaf[3] = {0.26f, 0.18f, 0.12f};
-                    air_emit(2, kFxAsh, grave ? 34.0f : 26.0f, focus[0], floor_y + 17.0f, focus[2], 48.0f, fall_v, 0.65f, leaf, 0.0f, 0.21f, 5.2f, 0.64f);
-                }
+            case 7: { // Town / Graveyard: blowing dead leaves
+                const float leaf[3] = {0.26f, 0.18f, 0.12f};
+                air_emit(2, kFxAsh, level == 2 ? 34.0f : 26.0f, focus[0], floor_y + 17.0f, focus[2], 48.0f, fall_v, 0.65f, leaf, 0.0f, 0.21f, 5.2f, 0.64f);
                 break;
             }
             case 8: { // Battlefield: thick gothic war-ashfall + wind-swept glowing embers
@@ -2025,24 +1948,7 @@ void fx_gather(const GuestRam& ram, const SceneFrame& f, const ViewState& v) {
                 air_emit(2, kFxEmber, 32.0f, focus[0], floor_y + 5.0f, focus[2], 48.0f, rise_v, 1.5f, emb, 1.0f, 0.09f, 3.0f, 0.88f);
                 break;
             }
-            case 9: { // Ice: glittering ice-crystal motes
-                const float glint[3] = {0.72f, 0.92f, 1.00f};
-                air_emit(2, kFxMote, 42.0f, focus[0], floor_y + 9.0f, focus[2], 44.0f, drift_v, 0.45f, glint, 0.0f, 0.14f, 4.6f, 0.74f);
-                break;
-            }
-            case 10: { // Dream: ethereal violet & silver floating arcane motes
-                const float vio[3] = {0.78f, 0.56f, 1.00f};
-                const float sil[3] = {0.92f, 0.88f, 1.00f};
-                air_emit(1, kFxMote, 48.0f, focus[0], floor_y + 10.0f, focus[2], 46.0f, drift_v, 0.40f, vio, 0.90f, 0.18f, 6.0f, 0.76f);
-                air_emit(2, kFxMote, 22.0f, focus[0], floor_y + 12.0f, focus[2], 46.0f, drift_v, 0.35f, sil, 0.75f, 0.13f, 5.5f, 0.65f);
-                break;
-            }
-            case 11: break; // Sky realm has no precipitation profile.
-            default: { // Tower hub & others: regal cathedral dust motes catching warm torchlight
-                const float dust[3] = {1.00f, 0.88f, 0.68f};
-                air_emit(1, kFxMote, 44.0f, focus[0], floor_y + 10.0f, focus[2], 42.0f, drift_v, 0.30f, dust, 0.0f, 0.16f, 5.6f, 0.74f);
-                break;
-            }
+            default: break; // Hell's ash and cinders come from the weather layer; the other realms carry nothing.
             }
         }
     }
@@ -2062,9 +1968,11 @@ void fx_gather(const GuestRam& ram, const SceneFrame& f, const ViewState& v) {
             case GoreMaterial::kEctoplasm: case GoreMaterial::kGlow: kind = DecalKind::kRune; break;
             default: break;
             }
-            DecalDesc d = fx_decal(kind, mark.center, std::max(mark.radius_x, mark.radius_z) * 1.5f, fxr.now, mark.seed);
+            if (gore_gpu_on && opt.gore_level && (kind == DecalKind::kBlood || mark.material == GoreMaterial::kIchor)) continue;      // the modelled pools lie there
+            DecalDesc d = fx_decal(kind, mark.center, std::max(mark.radius_x, mark.radius_z) * (kind == DecalKind::kScorch ? 1.0f : 1.5f), fxr.now, mark.seed);
             d.yaw = mark.angle;
             d.opacity = std::clamp(mark.alpha * 1.1f, 0.4f, 0.95f);
+            if (fxr.debug) std::fprintf(stderr, "fx: battle mark, material %d radius %.2f at %.1f %.1f %.1f\n", int(mark.material), d.radius, mark.center[0], mark.center[1], mark.center[2]);
             if (kind == DecalKind::kBlood || kind == DecalKind::kAcid) for (int k = 0; k < 3; ++k) d.rgb[k] = std::clamp(mark.colour[k] * 1.2f + 0.03f, 0.02f, 0.9f);
             fxr.decals.add(d, fxr.now);
         }
@@ -2181,10 +2089,31 @@ void fx_restore_main(const D3D12_CPU_DESCRIPTOR_HANDLE* targets, const D3D12_CPU
     bound_vb = -1;
 }
 
-// Projected decals: after the opaque scene (and the ray-traced lighting), before translucent draws.
-void fx_decals(const SceneFrame& f, const ViewState& v, float jx, float jy,
-               const D3D12_CPU_DESCRIPTOR_HANDLE* targets, const D3D12_CPU_DESCRIPTOR_HANDLE& dsv) {
-    if (!fx_active() || !opt.decals || !fxr.gpu->has_decals() || f.objects.empty()) return;
+// Projected decals. fx_decals: after the opaque scene (and the ray-traced lighting), before translucent draws. Soot and cracks are
+// part of the ground: fx_soot lays them before the modelled blood and pieces are drawn, so that those lie on top. A view that
+// draws no such gore has them in fx_decals.
+void fx_soot(const SceneFrame& f, const ViewState& v, float jx, float jy, const D3D12_CPU_DESCRIPTOR_HANDLE* targets, const D3D12_CPU_DESCRIPTOR_HANDLE& dsv) {
+    if (fxr.soot_frame == fxr.frame) return;
+    fxr.soot_frame = fxr.frame; fxr.soot_count = 0;
+    fxr.soot_count = fx_decal_pass(f, v, jx, jy, targets, dsv, 1);
+}
+void fx_decals(const SceneFrame& f, const ViewState& v, float jx, float jy, const D3D12_CPU_DESCRIPTOR_HANDLE* targets, const D3D12_CPU_DESCRIPTOR_HANDLE& dsv) {
+    fx_decal_pass(f, v, jx, jy, targets, dsv, fxr.soot_frame == fxr.frame ? 2 : 0);
+}
+// part: 0 all, 1 the ground's own marks, 2 the others and the embers of fresh soot. Returns how many it drew.
+uint32_t fx_decal_pass(const SceneFrame& f, const ViewState& v, float jx, float jy,
+                       const D3D12_CPU_DESCRIPTOR_HANDLE* targets, const D3D12_CPU_DESCRIPTOR_HANDLE& dsv, int part) {
+    if (!fx_active() || !opt.decals || !fxr.gpu->has_decals() || f.objects.empty()) return 0;
+    constexpr float kEmbers = 1.2f;                       // seconds a mark can still glow
+    const auto soot_at = [&](const DecalDesc& d) {        // how much soot lies where this decal is
+        float best = 0.0f;
+        for (const DecalDesc& s : fxr.decals.items()) {
+            if (s.kind != DecalKind::kScorch || std::fabs(s.pos[1] - d.pos[1]) > 3.5f) continue;
+            const float dx = s.pos[0] - d.pos[0], dz = s.pos[2] - d.pos[2];
+            best = std::max(best, decal_envelope(s, fxr.now) * std::clamp(1.35f - std::sqrt(dx * dx + dz * dz) / std::max(0.55f * s.radius, 0.1f), 0.0f, 1.0f));
+        }
+        return best;
+    };
     // visible decals, nearest first
     struct Item { float dist; const DecalDesc* d; };
     std::vector<Item> items;
@@ -2193,6 +2122,8 @@ void fx_decals(const SceneFrame& f, const ViewState& v, float jx, float jy,
     rows_from(v.view_matrix, rows);
     const float fade_start = opt.decals >= 2 ? 70.0f : 45.0f, fade_end = opt.decals >= 2 ? 120.0f : 80.0f;
     for (const DecalDesc& d : fxr.decals.items()) {
+        const bool ground = d.kind == DecalKind::kScorch || d.kind == DecalKind::kCrack;
+        if (part == 1 ? !ground : part == 2 && ground && !(d.kind == DecalKind::kScorch && fxr.now - d.born < kEmbers)) continue;
         const float p[4] = {d.pos[0], d.pos[1] + 0.5f * (d.above - d.below), d.pos[2], 1.0f};
         float c[3];
         for (int k = 0; k < 3; ++k) c[k] = rows[k][0] * p[0] + rows[k][1] * p[1] + rows[k][2] * p[2] + rows[k][3];
@@ -2208,7 +2139,7 @@ void fx_decals(const SceneFrame& f, const ViewState& v, float jx, float jy,
     }
     if (fxr.debug && (fxr.frame % 12) == 0)
         std::fprintf(stderr, "fx: decal pass: pool %zu visible %zu nearest %.1f\n", fxr.decals.size(), items.size(), items.empty() ? 0.0f : std::min_element(items.begin(), items.end(), [](const Item& x, const Item& y) { return x.dist < y.dist; })->dist);
-    if (items.empty()) return;
+    if (items.empty()) return 0;
     std::sort(items.begin(), items.end(), [](const Item& a, const Item& b) { return a.dist < b.dist; });
     const size_t limit = opt.decals >= 2 ? 128 : 48;
     if (items.size() > limit) items.resize(limit);
@@ -2237,10 +2168,13 @@ void fx_decals(const SceneFrame& f, const ViewState& v, float jx, float jy,
         g.prm[1] = d.kind == DecalKind::kRune ? std::clamp(age / std::max(d.life, 0.1f), 0.0f, 1.0f) : std::clamp(age / 8.0f, 0.0f, 1.0f);
         g.prm[2] = d.glow; g.prm[3] = d.wet;
         g.ext[0] = 1.0f; g.ext[1] = d.flip; g.ext[2] = 0.5f * (d.below - d.above);   // box centre up to the ground point
+        g.ext[3] = d.kind == DecalKind::kScorch ? static_cast<float>(part) : d.kind == DecalKind::kBlood ? soot_at(d) : 0.0f;
         fxr.decal_gpu.push_back(g);
     }
-    if (fxr.decal_gpu.empty()) return;
-    fxr.decals_drawn = static_cast<uint32_t>(fxr.decal_gpu.size());
+    if (fxr.decal_gpu.empty()) return 0;
+    uint32_t drawn = static_cast<uint32_t>(fxr.decal_gpu.size());
+    const uint32_t first = part == 2 ? fxr.soot_count : 0u;
+    fxr.decals_drawn = first + drawn;
     const FxConstants cb = fx_constants(f, v, jx, jy);
     FxViews views = fx_views();
     const D3D12_RESOURCE_STATES sr = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
@@ -2257,43 +2191,58 @@ void fx_decals(const SceneFrame& f, const ViewState& v, float jx, float jy,
     const D3D12_CPU_DESCRIPTOR_HANDLE colour_rtv = rtv(0);
     cmd->OMSetRenderTargets(1, &colour_rtv, FALSE, nullptr);
     cmd->ResourceBarrier(static_cast<UINT>(to_sr.size()), to_sr.data());
-    fxr.gpu->stamp(cmd.get(), 2);
-    fxr.gpu->draw_decals(cmd.get(), ctx_index, cb, fxr.decal_gpu, views);
-    fxr.gpu->stamp(cmd.get(), 3);
+    if (part != 1) fxr.gpu->stamp(cmd.get(), 2);
+    fxr.gpu->draw_decals(cmd.get(), ctx_index, cb, fxr.decal_gpu, views, first);
+    if (part == 1 && rt_frame && albedo) {
+        // the ray-traced light starts from the albedo, not from the colour drawn so far
+        for (FxDecalGpu& d : fxr.decal_gpu) d.ext[3] = 3.0f;
+        const D3D12_CPU_DESCRIPTOR_HANDLE albedo_rtv = targets[3];
+        cmd->OMSetRenderTargets(1, &albedo_rtv, FALSE, nullptr);
+        fxr.gpu->draw_decals(cmd.get(), ctx_index, cb, fxr.decal_gpu, views, drawn);
+        drawn *= 2u;
+    }
+    if (part != 1) fxr.gpu->stamp(cmd.get(), 3);
     cmd->ResourceBarrier(static_cast<UINT>(to_rt.size()), to_rt.data());
-    fxr.ran[ctx_index] |= 2;
+    if (part != 1) fxr.ran[ctx_index] |= 2;
     stats.fx_decals = fxr.decals_drawn;
     fx_restore_main(targets, dsv);
+    return drawn;
 }
 
-// Particles: simulation step, then the soft, lit quads over the finished scene (before the 2D layer).
+// Particles: simulation step, then the soft, lit quads over the finished scene (before the 2D layer), then the explosions.
 void fx_particles(const SceneFrame& f, const ViewState& v, float jx, float jy,
                   const D3D12_CPU_DESCRIPTOR_HANDLE* targets, const D3D12_CPU_DESCRIPTOR_HANDLE& dsv) {
     if (!fx_active() || !fxr.gpu->has_particles()) return;
-    const bool active = !fxr.groups.empty() || fxr.now < fxr.live_until;
+    const bool pooled = !fxr.groups.empty() || fxr.now < fxr.live_until || fxr.reset_pool, blast = blast_any();
     if (!fxr.groups.empty()) fxr.live_until = fxr.now + 7.5f;
-    if (!active && !fxr.reset_pool) return;
-    FxConstants cb = fx_constants(f, v, jx, jy);
-    // order groups by their first index
-    uint32_t total = 0;
-    for (FxGroup& g : fxr.groups) { g.kcfs[2] = total; total += g.kcfs[1]; }
-    const uint32_t pool = fxr.gpu->pool_size();
-    if (total > pool) total = pool;
+    if (!pooled && !blast) return;
     fxr.gpu->stamp(cmd.get(), 0);
-    fxr.gpu->simulate(cmd.get(), ctx_index, cb, fxr.groups, total, fxr.head, fxr.reset_pool);
-    fxr.head = (fxr.head + total) % pool;
-    stats.fx_groups = static_cast<uint32_t>(fxr.groups.size());
-    stats.fx_spawned = fxr.spawned;
+    if (pooled) {
+        FxConstants cb = fx_constants(f, v, jx, jy);
+        // smoke and flames that stand in front of the cloud of an explosion are drawn after it (the nearest four clouds)
+        if (blast) for (size_t k = 0, n = blast_draws.cards.size(); k < std::min<size_t>(n, 4); ++k) std::copy_n(blast_draws.cards[n - 1 - k].c, 4, cb.cloud[k]);
+        // order groups by their first index
+        uint32_t total = 0;
+        for (FxGroup& g : fxr.groups) { g.kcfs[2] = total; total += g.kcfs[1]; }
+        const uint32_t pool = fxr.gpu->pool_size();
+        if (total > pool) total = pool;
+        fxr.gpu->simulate(cmd.get(), ctx_index, cb, fxr.groups, total, fxr.head, fxr.reset_pool);
+        fxr.head = (fxr.head + total) % pool;
+        stats.fx_groups = static_cast<uint32_t>(fxr.groups.size());
+        stats.fx_spawned = fxr.spawned;
+    }
     const D3D12_RESOURCE_STATES sr = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
     D3D12_RESOURCE_BARRIER b = transition(depth.get(), D3D12_RESOURCE_STATE_DEPTH_WRITE, sr);
     const D3D12_CPU_DESCRIPTOR_HANDLE colour_rtv = rtv(0);
     cmd->OMSetRenderTargets(1, &colour_rtv, FALSE, nullptr);
     cmd->ResourceBarrier(1, &b);
-    fxr.gpu->draw_particles(cmd.get(), ctx_index, fx_views());
+    if (pooled) fxr.gpu->draw_particles(cmd.get(), ctx_index, fx_views());
+    if (blast) blast_record(f, v, jx, jy);
+    if (pooled && blast) fxr.gpu->draw_particles(cmd.get(), ctx_index, fx_views(), true);
     std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
     cmd->ResourceBarrier(1, &b);
     fxr.gpu->stamp(cmd.get(), 1);
-    fxr.ran[ctx_index] |= 1;
+    fxr.ran[ctx_index] |= pooled ? 1u | 4u : 1u;
     fx_restore_main(targets, dsv);
 }
 
@@ -2305,7 +2254,8 @@ void fx_particle_mask(const D3D12_CPU_DESCRIPTOR_HANDLE& mask_rtv) {
     D3D12_RESOURCE_BARRIER b = transition(depth.get(), D3D12_RESOURCE_STATE_DEPTH_WRITE, sr);
     cmd->OMSetRenderTargets(1, &mask_rtv, FALSE, nullptr);
     cmd->ResourceBarrier(1, &b);
-    fxr.gpu->draw_particle_mask(cmd.get(), ctx_index, fx_views());
+    if (fxr.ran[ctx_index] & 4u) fxr.gpu->draw_particle_mask(cmd.get(), ctx_index, fx_views());
+    if (blast_any()) blast_record_mask();
     std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
     cmd->ResourceBarrier(1, &b);
 }
@@ -2324,3 +2274,5 @@ void fx_read_stamps() {
     stats.fx_ms = (fxr.ran[ctx_index] & 1) ? p : 0.0;
     stats.fx_decal_ms = (fxr.ran[ctx_index] & 2) ? d : 0.0;
 }
+
+#include "explosion_draw.inl"

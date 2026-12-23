@@ -28,6 +28,7 @@
 #include <d3d12.h>
 #include <dxgi1_4.h>
 #include "../shader_disk_cache.h"     // (relative: the ray-tracing headers bring this file into targets without runtime/ on their path)
+#include "pso_samplers.h"             // why a stored pipeline is only good for one numbering of the static samplers
 
 #define GDL_PSO_STR2(x) #x
 #define GDL_PSO_STR(x) GDL_PSO_STR2(x)
@@ -192,6 +193,9 @@ public:
         if (dev_ == dev && lib_) return;
         save_locked();
         close_locked();
+        prime_static_samplers(dev);       // (already done where the game makes its devices)
+        SamplerProbe probe(dev, dir);
+        if (!probe.ok()) return;          // no way to tell whether stored pipelines fit this run: plain creation
         dev_ = dev;
         ID3D12Device1* dev1 = nullptr;
         if (FAILED(dev->QueryInterface(__uuidof(ID3D12Device1), reinterpret_cast<void**>(&dev1))) || !dev1) return;
@@ -205,6 +209,12 @@ public:
             const std::string& b = *blobs_.back();       // the library reads this memory for as long as it lives (kept in blobs_)
             loaded = SUCCEEDED(dev1_->CreatePipelineLibrary(b.data(), b.size(), __uuidof(ID3D12PipelineLibrary), reinterpret_cast<void**>(&lib_))) && lib_;
             if (!loaded) lib_ = nullptr;
+            if (loaded && !probe.agrees(lib_)) {      // compiled with other sampler numbers: not one pipeline of it may be used
+                std::fprintf(stderr, "scene renderer: stored pipelines are of another sampler order, filling the library again\n");
+                lib_->Release(); lib_ = nullptr;
+                blobs_.pop_back();
+                loaded = false;
+            }
             if (loaded) {
                 // Extra read-only library handles are created lazily per worker thread on first Load, so open() never
                 // pays 11 serial CreatePipelineLibrary calls and worker threads construct their own handles in parallel.
@@ -216,17 +226,18 @@ public:
         }
         if (!loaded) {
             if (FAILED(dev1_->CreatePipelineLibrary(nullptr, 0, __uuidof(ID3D12PipelineLibrary), reinterpret_cast<void**>(&lib_)))) lib_ = nullptr;
+            if (lib_ && !probe.store(lib_)) { lib_->Release(); lib_ = nullptr; }
         }
         on_.store(lib_ != nullptr);
         prune_old(dir);
     }
     bool active() const { return on_.load(std::memory_order_relaxed); }
-    HRESULT load_or_create(const D3D12_GRAPHICS_PIPELINE_STATE_DESC* d, uint64_t key, void** out, bool& hit) {
-        return go(key, out, hit, [&](ID3D12PipelineLibrary* l, const wchar_t* n, void** o) { return l->LoadGraphicsPipeline(n, d, __uuidof(ID3D12PipelineState), o); },
+    HRESULT load_or_create(const D3D12_GRAPHICS_PIPELINE_STATE_DESC* d, uint64_t key, const char* site, void** out, bool& hit) {
+        return go(key, site, out, hit, [&](ID3D12PipelineLibrary* l, const wchar_t* n, void** o) { return l->LoadGraphicsPipeline(n, d, __uuidof(ID3D12PipelineState), o); },
                   [&](void** o) { return dev_->CreateGraphicsPipelineState(d, __uuidof(ID3D12PipelineState), o); });
     }
-    HRESULT load_or_create(const D3D12_COMPUTE_PIPELINE_STATE_DESC* d, uint64_t key, void** out, bool& hit) {
-        return go(key, out, hit, [&](ID3D12PipelineLibrary* l, const wchar_t* n, void** o) { return l->LoadComputePipeline(n, d, __uuidof(ID3D12PipelineState), o); },
+    HRESULT load_or_create(const D3D12_COMPUTE_PIPELINE_STATE_DESC* d, uint64_t key, const char* site, void** out, bool& hit) {
+        return go(key, site, out, hit, [&](ID3D12PipelineLibrary* l, const wchar_t* n, void** o) { return l->LoadComputePipeline(n, d, __uuidof(ID3D12PipelineState), o); },
                   [&](void** o) { return dev_->CreateComputePipelineState(d, __uuidof(ID3D12PipelineState), o); });
     }
     // Writes the library when something was stored since the last write (atomic temp + rename; failures are ignored).
@@ -259,7 +270,8 @@ private:
     // (which made every update compile all pipelines again: about 30 s of start-up and first-scene work). Entries are named
     // by a hash of the whole pipeline description (shader bytecode and every state) and the driver compares the description
     // on each load, so pipelines the new build did not change load at once, changed ones miss and are compiled and stored
-    // as before, and a wrong pipeline can never be returned. Copied under a temporary name, then renamed: never half a file.
+    // as before. What the driver does not compare are its numbers of the static samplers: open() checks those with a probe
+    // (pso_samplers.h) and refuses the whole file. Copied under a temporary name, then renamed: never half a file.
     void seed_from_other_build(const std::string& dir) {
         const std::wstring mine_w = gdl::shader_cache_wide(file_), wdir = gdl::shader_cache_wide(dir);
         if (mine_w.empty() || wdir.empty() || GetFileAttributesW(mine_w.c_str()) != INVALID_FILE_ATTRIBUTES) return;
@@ -299,11 +311,32 @@ private:
         } while (FindNextFileW(h, &fd));
         FindClose(h);
     }
+    // The name of a pipeline does not cover its root signature (the API cannot read one back), and the same shaders are used
+    // with several: the static samplers of the scene follow the anisotropic filtering option (1 to 16, and without mip levels:
+    // six kinds), the sky's tables its cloud resolution. Such twins get numbered names: with one name for all of them only the
+    // first kind could ever be stored, and after a change of the option no start found its scene pipelines here (1301 of 1413
+    // were left to the driver's own cache, or compiled again without one).
+    static constexpr unsigned kTwins = 8;
+    static void pipeline_name(wchar_t (&out)[32], uint64_t key, unsigned twin) {
+        if (twin == 0) std::swprintf(out, 32, L"p%016llx", static_cast<unsigned long long>(key));
+        else std::swprintf(out, 32, L"p%016llx_%u", static_cast<unsigned long long>(key), twin);
+    }
+    // the driver compares the whole description, root signature included, so a twin's pipeline is never returned
+    template <class Load>
+    static HRESULT load_any(ID3D12PipelineLibrary* lib, uint64_t key, void** out, Load& load) {
+        HRESULT hr = E_INVALIDARG;
+        for (unsigned twin = 0; twin < kTwins && hr == E_INVALIDARG; ++twin) {     // E_INVALIDARG: no such name, or another description
+            wchar_t name[32];
+            pipeline_name(name, key, twin);
+            hr = load(lib, name, out);
+            if (SUCCEEDED(hr) && *out) return hr;
+            *out = nullptr;
+        }
+        return hr;
+    }
     template <class Load, class Make>
-    HRESULT go(uint64_t key, void** out, bool& hit, Load load, Make make) {
+    HRESULT go(uint64_t key, const char* site, void** out, bool& hit, Load load, Make make) {
         hit = false;
-        wchar_t name[24];
-        std::swprintf(name, 24, L"p%016llx", static_cast<unsigned long long>(key));
         // one slot per thread, handed out in turn: the threads of one parallel_for pool (12 at most) get slots of their own, where
         // a hash of the thread id put several on one lock (the large ray-query pipelines take ~40 ms each to load)
         static std::atomic<unsigned> next_slot{0};
@@ -324,7 +357,7 @@ private:
                         rd_[reader - 1] = nullptr;
                 }
                 if (rd_[reader - 1]) {
-                    const HRESULT hr = load(rd_[reader - 1], name, out);
+                    const HRESULT hr = load_any(rd_[reader - 1], key, out, load);
                     if (SUCCEEDED(hr) && *out) { hit = true; counters().lib_hits.fetch_add(1, std::memory_order_relaxed); return hr; }
                     *out = nullptr;
                 }
@@ -335,7 +368,7 @@ private:
             std::lock_guard<std::mutex> g(m_);
             counters().lock_wait_us.fetch_add(static_cast<uint64_t>(std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - w0).count()), std::memory_order_relaxed);
             if (lib_) {
-                const HRESULT hr = load(lib_, name, out);
+                const HRESULT hr = load_any(lib_, key, out, load);
                 if (SUCCEEDED(hr) && *out) { hit = true; counters().lib_hits.fetch_add(1, std::memory_order_relaxed); return hr; }
                 *out = nullptr;
                 if (hr == D3D12_ERROR_DRIVER_VERSION_MISMATCH || hr == D3D12_ERROR_ADAPTER_NOT_FOUND) reset_locked();   // the blob is for another driver
@@ -347,7 +380,15 @@ private:
             std::lock_guard<std::mutex> g(m_);
             if (lib_) {
                 ID3D12PipelineState* ps = static_cast<ID3D12PipelineState*>(*out);
-                if (SUCCEEDED(lib_->StorePipeline(name, ps))) dirty_ = true;      // E_INVALIDARG (name taken) leaves the library as it is
+                bool stored = false;
+                for (unsigned twin = 0; twin < kTwins && !stored; ++twin) {
+                    wchar_t name[32];
+                    pipeline_name(name, key, twin);
+                    if (SUCCEEDED(lib_->StorePipeline(name, ps))) { stored = dirty_ = true; break; }
+                    void* same = nullptr;             // the name is taken: by this very pipeline (another thread was first), or by a twin
+                    if (SUCCEEDED(load(lib_, name, &same)) && same) { static_cast<ID3D12PipelineState*>(same)->Release(); stored = true; }
+                }
+                if (!stored && log_on()) std::fprintf(stderr, "SCENE PSO not stored: %s key=%016llx\n", short_site(site), static_cast<unsigned long long>(key));
             }
         }
         return hr;
@@ -410,7 +451,7 @@ inline HRESULT create_graphics(ID3D12Device* dev, const D3D12_GRAPHICS_PIPELINE_
     counters().hash_us.fetch_add(static_cast<uint64_t>(std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count()), std::memory_order_relaxed);
     HRESULT hr;
     Library& lib = library();
-    if (lib.active() && lib.device() == dev) hr = lib.load_or_create(d, k, out, hit);
+    if (lib.active() && lib.device() == dev) hr = lib.load_or_create(d, k, site, out, hit);
     else hr = dev->CreateGraphicsPipelineState(d, __uuidof(ID3D12PipelineState), out);
     note(site, k, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(), hit);
     return hr;
@@ -421,7 +462,7 @@ inline HRESULT create_compute(ID3D12Device* dev, const D3D12_COMPUTE_PIPELINE_ST
     const uint64_t k = hash_desc(*d, site);
     HRESULT hr;
     Library& lib = library();
-    if (lib.active() && lib.device() == dev) hr = lib.load_or_create(d, k, out, hit);
+    if (lib.active() && lib.device() == dev) hr = lib.load_or_create(d, k, site, out, hit);
     else hr = dev->CreateComputePipelineState(d, __uuidof(ID3D12PipelineState), out);
     note(site, k, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(), hit);
     return hr;

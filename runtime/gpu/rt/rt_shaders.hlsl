@@ -65,7 +65,7 @@ cbuffer RtFrame : register(b0) {
     float4 pt4;          // bounce quality 0..3, bounce depth 1..4, translucent shadows level 0..2, light grid far z
     // Lighting mood and specular of the traced lights (scene_relight.h, docs/NEXTGEN_OPTIONS_relight.md). Always present in
     // the cbuffer layout so next-gen fields below keep fixed offsets across Rl and non-Rl variants.
-    float4 rl0;          // baked-light curve s, p, floor; w = 1 while the mood applies (moody / dark, gameplay frame)
+    float4 rl0;          // baked-light curve s, p, floor; w = 1 while the mood applies (moody / dark, gameplay frame), 2 with place light
     float4 rl1;          // level of surfaces without baked light, actor ambient share, far-occluder shadow strength, actor self-shadow floor
     float4 rl2;          // bounce share on the light-mapped world, specular gain (0 = off), specular bound, emitter size in the lobe
     float4 rl3;          // scale of the vertex shade after the curve, roughness override of the specular lobe (0 = the G-buffer's; test),
@@ -231,6 +231,7 @@ float4 fin4(float4 v) { return all(isfinite(v)) ? v : float4(0.0, 0.0, 0.0, 0.0)
 #ifdef GDL_RELIGHT
 // lighting mood: the baked level remapped as the scene shader does it (scene_relight.h relight_level / relight_lm)
 bool rl_on() { return rl0.w > 0.5; }
+bool rl_props() { return rl0.w > 1.5; }            // pre-lit props are drawn in the light of their place (scene_render/scene_prop_light.h)
 float rl_level(float y) {
     const float t = rl0.x * pow(max(y, 1e-4), rl0.y);
     const float fl = rl0.z * y;                    // lightfix: the floor keeps a share of the arcade level (scene_relight.h)
@@ -566,7 +567,7 @@ bool alpha_pass(uint inst_id, uint geo, uint prim, float2 b) {
     GeoRecord g = geos[inst_id + geo];
     if (g.tex == 0) return true;
     uint3 k = tri_indices(g, prim);
-    Texture2D t = ResourceDescriptorHeap[g.tex];
+    Texture2D t = ResourceDescriptorHeap[NonUniformResourceIndex(g.tex)];
     float a = t.SampleLevel(s_wrap, bary_uv(g, k, b), 0).a;
     return a > g.c0.y;
 }
@@ -601,7 +602,7 @@ float trace_visibility_soft(float3 o, float3 d, float tmax, uint mask) {
             GeoRecord g = geos[q.CandidateInstanceID() + q.CandidateGeometryIndex()];
             if (g.tex != 0) {
                 uint3 k = tri_indices(g, q.CandidatePrimitiveIndex());
-                Texture2D t = ResourceDescriptorHeap[g.tex];
+                Texture2D t = ResourceDescriptorHeap[NonUniformResourceIndex(g.tex)];
                 if (t.SampleLevel(s_wrap, bary_uv(g, k, q.CandidateTriangleBarycentrics()), 0).a <= g.c0.y) continue;
             }
             if (g.tint.w > 1.5) {
@@ -640,7 +641,7 @@ float trace_trans_rgb_only(float3 o, float3 d, float tmax, out float3 rgb_tint) 
             float3 tc = g.tint.rgb;
             if (g.tex != 0) {
                 uint3 k = tri_indices(g, q.CandidatePrimitiveIndex());
-                Texture2D t = ResourceDescriptorHeap[g.tex];
+                Texture2D t = ResourceDescriptorHeap[NonUniformResourceIndex(g.tex)];
                 float4 s = t.SampleLevel(s_wrap, bary_uv(g, k, q.CandidateTriangleBarycentrics()), 0);
                 if (s.a <= g.c0.y) continue;
                 tc = s.rgb;
@@ -671,7 +672,7 @@ float trace_visibility(float3 o, float3 d, float tmax, uint mask) {
             GeoRecord g = geos[q.CandidateInstanceID() + q.CandidateGeometryIndex()];
             if (g.tex != 0) {
                 uint3 k = tri_indices(g, q.CandidatePrimitiveIndex());
-                Texture2D t = ResourceDescriptorHeap[g.tex];
+                Texture2D t = ResourceDescriptorHeap[NonUniformResourceIndex(g.tex)];
                 if (t.SampleLevel(s_wrap, bary_uv(g, k, q.CandidateTriangleBarycentrics()), 0).a <= g.c0.y) continue;
             }
             if (soft && g.tint.w > 1.5) {
@@ -713,11 +714,11 @@ float3 shade_hit(GeoRecord g, uint primitive, float2 b, float3x4 transform, floa
         const float4 u1 = asfloat(vbuf.Load4(k.y * 44 + 12));
         const float4 u2 = asfloat(vbuf.Load4(k.z * 44 + 12));
         const float4 uv_all = u0 * w.x + u1 * w.y + u2 * w.z;
-        Texture2D t = ResourceDescriptorHeap[g.tex];
+        Texture2D t = ResourceDescriptorHeap[NonUniformResourceIndex(g.tex)];
         albedo = t.SampleLevel(s_wrap, (uv_all.xy * g.uvx.xy + g.uvx.zw) * g.uvs, 2).rgb;
         uv2 = uv_all.zw * g.lms;
     } else if (g.tex != 0) {
-        Texture2D t = ResourceDescriptorHeap[g.tex];
+        Texture2D t = ResourceDescriptorHeap[NonUniformResourceIndex(g.tex)];
         albedo = t.SampleLevel(s_wrap, bary_uv(g, k, b), 2).rgb;
     } else if (g.lm != 0) {
         uv2 = (vtx_uv2(k.x) * w.x + vtx_uv2(k.y) * w.y + vtx_uv2(k.z) * w.z) * g.lms;
@@ -743,8 +744,12 @@ float3 shade_hit(GeoRecord g, uint primitive, float2 b, float3x4 transform, floa
         if (dot(hit_n, d) > 0) hit_n = -hit_n;
     }
     float3 light_term;
+#ifdef GDL_RELIGHT
+    // lighting mood: a prop with a place light (scene_render/scene_prop_light.h) is as light as its place: c0.w = class + factor / 4
+    const float place = rl_on() ? frac(g.c0.w) * 4.0 : 0.0;
+#endif
     if (g.lm != 0) {
-        Texture2D l = ResourceDescriptorHeap[g.lm];
+        Texture2D l = ResourceDescriptorHeap[NonUniformResourceIndex(g.lm)];
         light_term = l.SampleLevel(s_clamp, uv2, 0).rgb;
 #ifdef GDL_RELIGHT
         if (rl_on()) light_term = rl_light(light_term);      // lighting mood: the bounce sees the compressed baked light
@@ -754,7 +759,8 @@ float3 shade_hit(GeoRecord g, uint primitive, float2 b, float3x4 transform, floa
         float v = mode == 4 ? sh * shadeg.z / 255.0 + shadeg.w + g.c0.x : shadeg.w + g.c0.x + shadeg.z * (1.0 - sh / 255.0);
         light_term = saturate(v / 255.0).xxx;
 #ifdef GDL_RELIGHT
-        if (rl_on() && g.material.w <= 0.0 && light_term.x < 0.98) light_term = (rl_level(light_term.x) * rl3.x).xxx;   // (full shade: skies, liquids)
+        if (place > 0.0) light_term = saturate(light_term * place);
+        else if (rl_on() && g.material.w <= 0.0 && light_term.x < 0.98) light_term = (rl_level(light_term.x) * rl3.x).xxx;   // (full shade: skies, liquids)
 #endif
     } else if (mode == 1 || mode == 3) {
         // the directional light, shadowed, plus the ambient offset
@@ -763,12 +769,12 @@ float3 shade_hit(GeoRecord g, uint primitive, float2 b, float3x4 transform, floa
         if (shadows && direct > 0.0 && counts.z > 0.5) direct *= trace_visibility(hit_p + hit_n * up_dir.w * 0.02, light_dir.xyz, radii.z, 0xFF);
         light_term = saturate(direct + (shadeg.y + g.c0.x) / 255.0).xxx;
 #ifdef GDL_RELIGHT
-        if (rl_on()) light_term = saturate(direct + (shadeg.y + g.c0.x) / 255.0 * rl1.y).xxx;
+        if (rl_on()) light_term = saturate((direct + (shadeg.y + g.c0.x) / 255.0 * rl1.y) * (place > 0.0 ? place : 1.0)).xxx;
 #endif
     } else {
         light_term = (0.75).xxx;
 #ifdef GDL_RELIGHT
-        if (rl_on() && g.material.w <= 0.0) light_term *= rl1.x;
+        if (rl_on() && g.material.w <= 0.0) light_term *= place > 0.0 ? place : rl1.x;
 #endif
     }
     return albedo * light_term;
@@ -2244,7 +2250,7 @@ float3 rl_specular(Surface s, int2 px, float3 e) {
         falloff *= falloff;
         const float3 incoming = ci.rgb * (ci.w * falloff) * ndotl;
         unshadowed += incoming;
-        const float wide = saturate(rough + rl2.w * radius * inv_dist);
+        const float wide = saturate(rough + rl2.w * radius * inv_dist * (s.material == 24u ? 0.22 : 1.0));   // a pool mirrors the flame, not its glow
         const float3 h = normalize(v + ldir);
         const float ndoth = max(dot(s.n, h), 0.0), vdoth = max(dot(v, h), 0.0);
         // Fresnel with a grazing limit that falls with the roughness: the plain Schlick term gave every rough wall seen at a
@@ -2258,6 +2264,7 @@ float3 rl_specular(Surface s, int2 px, float3 e) {
         const float g_vis = (PI * 0.25) / (max(ndotv * one_m_k + kk, 1e-5) * max(ndotl * one_m_k + kk, 1e-5));
         spec += incoming * fr * ms_comp * min(d * g_vis, rl2.z);
     }
+    if (s.material == 24u) spec *= 0.45 * saturate(1.25 - 1.7 * rough);      // spilt blood keeps its colour under a lamp, and dried it has no shine
     return spec * saturate(lum(e) / max(lum(unshadowed), 1e-4));
 }
 #endif
@@ -2347,6 +2354,9 @@ CompOut PSComposite(float4 pos : SV_Position) {
         float3 sh = lerp((1.0).xxx, vis * sh_tint, strength.w);
 #endif
         f = sh * lerp(1.0, ao, strength.x) * bounce;
+#ifdef GDL_RELIGHT
+        if (rl_props()) f = max(f, rl3.w);      // drawn at the level of its place now: the same floor as the world round it
+#endif
     }
     f = lerp(float3(1, 1, 1), f, s.vis);            // fogged surfaces keep their fog colour
     float3 reflected = 0.0;
@@ -2367,17 +2377,20 @@ CompOut PSComposite(float4 pos : SV_Position) {
                 const float3 f0 = s.material == 8u ? (0.024).xxx : lerp((0.04).xxx, s.albedo, s.metallic);
                 const float3 f_max = max((1.0 - rough).xxx, f0);
                 float3 fresnel = f0 + (f_max - f0) * pow5_1m(ndotv);
-                const bool puddle_like = s.cls == 1 && s.metallic < 0.15 && rough <= 0.14;
+                // spilt blood and other liquid (material 24, gore_gpu_shaders.h): a puddle while it is fresh, dull once it has dried
+                const float spilt = s.material == 24u ? saturate((0.46 - rough) * 3.0) : 0.0;
+                const bool puddle_like = s.cls == 1 && s.metallic < 0.15 && rough <= 0.14 && s.material != 24u;
                 if (puddle_like) fresnel = max(fresnel, float3(0.26, 0.26, 0.26));
+                fresnel = max(fresnel, (spilt * (s.cls == 1 ? 0.05 : 0.07)).xxx);      // dark from above, a mirror at a low angle
                 const float smooth_k = saturate(1.0 - rough);
                 const float rough_fade = (1.0 - smoothstep(r_cut * 0.45, r_cut, rough)) * (smooth_k * smooth_k);
-                float refl_scale = lerp(0.45, 0.96, smooth_k) * max(puddle_like ? 1.0 : rough_fade * 1.15, s.metallic * 0.90);
+                float refl_scale = lerp(0.45, 0.96, smooth_k) * max(puddle_like ? 1.0 : lerp(rough_fade * 1.15, 1.0, spilt), s.metallic * 0.90);
 #ifdef GDL_CHAR_COMPOSITE
                 if (s.cw > 0.0 && s.material == 7u) refl_scale *= s.cw * 0.72;
 #endif
                 const float3 weight = saturate(fresnel * refl_scale) * s.vis * (1.0 - saturate(s.emission));
                 reflected = rf.rgb * weight;
-                f *= saturate(1.0 - weight * (puddle_like ? 0.68 : 0.42));
+                f *= saturate(1.0 - weight * (puddle_like ? 0.68 : lerp(0.42, 0.68, spilt)));
             }
         }
     } else if ((s.material == 7u || s.material == 8u) && quality.z >= 3.0) {
@@ -2510,8 +2523,12 @@ CompOut PSComposite(float4 pos : SV_Position) {
             emitted = a * knee * s.vis * (1.0 - saturate(s.emission));
             lobe *= knee * s.vis * ((s.cls == 1 && s.material != 4u) ? 1.0 : 1.0 - saturate(s.emission));
             if (s.cls != 1) {
-                const float3 cur = saturate(s.albedo * (s.cls == 2 ? min(s.direct + s.amb, 1.0) : 1.0) * f);
-                emitted *= 0.55 * (1.0 - cur) * (1.0 - cur);
+                // the level the surface is drawn at. A pre-lit prop under the mood has the light of its place, not its full texture:
+                // the darker it stands, the nearer its share of the traced light comes to that of the world round it
+                const bool prelit = s.cls == 3 && rl_props();
+                const float own = s.cls == 2 || prelit ? min(s.direct + s.amb, 1.0) : 1.0;
+                const float3 cur = saturate(s.albedo * own * f);
+                emitted *= (prelit ? lerp(1.0, 0.55, smoothstep(0.10, 0.70, own)) : 0.55) * (1.0 - cur) * (1.0 - cur);
                 lobe *= 1.0 - cur;
             }
             emitted += lobe;

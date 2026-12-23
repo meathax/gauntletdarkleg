@@ -320,6 +320,9 @@ struct PcSettings {
     bool operator==(const PcSettings &other) const;
     bool operator!=(const PcSettings &other) const {return !(*this==other);}
     static PcSettings load(const std::string &path);
+    // For starting the game with a damaged or badly edited file: every line load() would refuse the file for is left out
+    // (that option keeps its default) and described in `skipped`. Still throws when the file exists but cannot be read.
+    static PcSettings load_repaired(const std::string &path,std::vector<std::string> &skipped);
     // One key of the settings file (the same names and value syntax). Throws for
     // an unknown key or unreadable value; call validate() afterwards.
     void set(const std::string &key,const std::string &value);
@@ -328,6 +331,7 @@ struct PcSettings {
     void save(const std::string &path,const OutputPathGuard *guard=nullptr) const;
 private:
     friend class ProfileStore;
+    static PcSettings load_file(const std::string &path,std::vector<std::string> *skipped);
     void save_with_header(const std::string &path,const OutputPathGuard *guard,const std::string &header) const;
 };
 // What "Apply & save" may write to the user's file. `session` is what the
@@ -381,6 +385,11 @@ EnhancementPreset matching_enhancement_preset(const PcSettings &settings);
 // no interpolation: the original arcade game. Window, vsync, audio, controls and start-up-only options are kept.
 void apply_arcade_original(PcSettings &settings);
 bool matches_arcade_original(const PcSettings &settings);
+// Before another preset is applied to settings that hold Arcade: the picture options Arcade set which no quality tier
+// sets (4:3, no interpolation, no ambient light, arcade floor arrows, no kill sound, the arcade renderer...) go back to
+// `before` (the player's saved settings) or, when those are Arcade too, to the defaults. An option the player changed
+// since keeps its value. Without it every tier chosen after Arcade kept the arcade's picture around it.
+void leave_arcade_original(PcSettings &settings,const PcSettings &before);
 
 // ---- What the port does with each setting today.
 enum class SettingStatus { Live,Bridged,Stored };

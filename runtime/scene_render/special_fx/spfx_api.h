@@ -314,6 +314,10 @@ struct SpfxFrame {
     uint8_t quality = 0;        // 0 standard, 1 high
     bool flash_enabled = true, distortion_enabled = true;   // settings, reduced motion folded in
     float game_time = 0.0f, dt = 0.0f;   // seconds; dt = 0 on a paused or repeated frame
+    // Split screen: dt is 0 in the later panes of a picture (its time passed in the first). Emission uses the picture's
+    // step instead, once per emitter and picture, so an effect only a later pane shows emits as well.
+    float spawn_dt = 0.0f;
+    uint64_t picture = 0;       // frame number of the picture's first pane
     float unit = 2.0f;          // world units per spfx unit ("u" of the budget table)
     uint64_t frame = 0;
     SpfxCapsUsed used;
@@ -361,6 +365,10 @@ struct SpfxFrame {
     };
     uint32_t magic_site_count = 0;
     std::array<MagicFxSite, 16> magic_sites{};
+    // Explosions (explosion_draw.inl): the pressure wave of the distortion layer
+    struct BlastSite { float pos[3] = {}; float age = 0.0f, radius = 4.0f; };
+    uint32_t blast_count = 0;
+    std::array<BlastSite, 6> blasts{};
     // Enhanced Turbo, Team Combo, Rage Aura & Power-Up attack sites (scene_turbo_fx.h) for SpfxTurboLayer.
     struct TurboFxSite {
         uint64_t key = 0;
@@ -416,6 +424,7 @@ struct SpfxView {
     uint32_t width = 0, height = 0;   // target size in pixels
     uint32_t window[4] = {};     // 3D window in target pixels
     float game_time = 0.0f, dt = 0.0f;
+    bool later_pane = false;     // split screen: pane 2..4 of the picture whose first pane came just before
 };
 // Project a view-space point like the renderer: returns false behind the near plane.
 inline bool spfx_project(const SpfxView& v, const float vp[3], float& px, float& py) {

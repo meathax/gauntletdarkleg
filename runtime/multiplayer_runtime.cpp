@@ -203,15 +203,19 @@ bool MultiplayerRuntime::receive(const std::string& peer,const std::vector<std::
     if(!session_)return fail("multiplayer session is inactive");
     if(is_batch(bytes)) {
         // Redundant copies: stale or duplicate frames are accepted silently by the session.
-        std::size_t at=6;const std::size_t count=bytes[5];
+        // One refused frame does not cost the others: when a dropped guest's seat has gone to another PC, the old PC's
+        // batches still repeat a few inputs of that seat in front of its own player's.
+        std::size_t at=6;const std::size_t count=bytes[5];bool accepted=true;std::string refused;
         for(std::size_t i=0;i<count;++i) {
             if(bytes.size()-at<2)return fail("malformed redundant input batch");
             const std::size_t size=std::size_t(bytes[at])|(std::size_t(bytes[at+1])<<8);at+=2;
             if(bytes.size()-at<size)return fail("malformed redundant input batch");
             const std::vector<std::uint8_t> frame(bytes.begin()+std::ptrdiff_t(at),bytes.begin()+std::ptrdiff_t(at+size));at+=size;
-            if(is_batch(frame)||!receive(peer,frame))return false;
+            if(is_batch(frame))return fail("malformed redundant input batch");
+            if(!receive(peer,frame)&&accepted){accepted=false;refused=last_error_;}
         }
-        return at==bytes.size()||fail("malformed redundant input batch");
+        if(at!=bytes.size())return fail("malformed redundant input batch");
+        return accepted||fail(refused);
     }
     std::string error;
     bool ok=false;

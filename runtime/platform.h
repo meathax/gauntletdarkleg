@@ -122,7 +122,7 @@ public:
     // Game facts the host reads from guest RAM for input routing and the menus
     // (bits: GameStatus). Any thread; the platform only reads it.
     enum GameStatus:uint32_t { StatusStartRoute=0x0Fu,StatusInPlay=0xF0u,StatusAttractReady=0x100u,StatusGameRunning=0x200u,
-                               StatusFreePlay=0x400u,StatusCreditsShift=16,StatusValid=0x80000000u };
+                               StatusFreePlay=0x400u,StatusBooting=0x800u,StatusCreditsShift=16,StatusValid=0x80000000u };   // Booting: the fast boot still runs
     void set_game_status(uint32_t status);
     // Player slot on the character select (LB / RB; runtime/profile_play.h move_player). Simulation thread: bits
     // 4p..4p+3 the state of player p's record, bits 16..19 who is in the game, bits 20..23 who is told to wait,

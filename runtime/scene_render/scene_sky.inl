@@ -197,6 +197,7 @@
             const float ref = std::clamp(focus, 4.0f, 2000.0f);
             frame_cb->bloom[1] = 3.0f * ref; frame_cb->bloom[2] = 5.0f * ref;
         }
+        if (fx && fx->cb_frame_p) reinterpret_cast<FrameCB*>(fx->cb_frame_p)->ocean_z[3] = lake_meets_mountains() ? kLakeEdge : 0.0f;
     }
 
     // After the clear (targets of the main pass bound): the background sky, then the main pass bindings again.
@@ -245,6 +246,26 @@
         bound_vb = -1;
     }
 
+    // Sky Dominion K1 / K2: the arcade ends the lake in its black clear colour. A ring of twelve flat cards just over the water (type 12, flags
+    // 0x81800, one quad each at y = 0, the water at -2.1) fades it to black from about 150 to 260 units out. Between the port's sky and its sea that was
+    // a wide black band. With both on the cards are not drawn: the sea takes the colour of the mountains' foot there (ocean_z.w, ocean_resolve).
+    static constexpr float kLakeEdge = 255.0f;      // the painted mountains stand here
+    bool lake_meets_mountains() const {
+        return sky && sky_ready && water_level > 0 && sky_frame.realm == 11 && sky_frame.level < 2;
+    }
+    bool lake_fade_card(const SceneObject& o, const Mesh& g) const {
+        if (!lake_meets_mountains() || !o.deferred || g.mesh_type != 12 || (o.flags & 0x81800u) != 0x81800u || g.tris.size() != 2) return false;
+        float lo = 1e30f, hi = -1e30f, reach = 1e30f;
+        const auto& w = o.world;
+        for (size_t i = 0; i + 2 < g.pos.size(); i += 3) {
+            const float x = g.pos[i], y = g.pos[i + 1], z = g.pos[i + 2];
+            const float wy = w[1] * x + w[4] * y + w[7] * z + w[10];
+            lo = std::min(lo, wy); hi = std::max(hi, wy);
+            reach = std::min(reach, std::hypot(w[0] * x + w[3] * y + w[6] * z + w[9], w[2] * x + w[5] * y + w[8] * z + w[11]));
+        }
+        return hi - lo < 0.5f && std::abs(hi) < 1.0f && reach > 100.0f;      // level, at the water, all of it far out
+    }
+
     // Sky decks (docs/NEXTGEN_OPTIONS_horizon.md, sixth pass): the cloud bowl round the decks is a translucent type-12 card (alpha-sorted,
     // flags 0x1800) spanning thousands of reference depths: the dark scalloped ring seen from raised and pulled-back cameras. It is
     // drawn after the atmosphere pass, so the card replacement there cannot reach it and it lay over the world below and the cloud
@@ -252,6 +273,7 @@
     // props and the small type-12 cards (lanterns, flags: a few reference depths at most) never match: the card must be wider than
     // 300 floor-to-cloud-sea depths (the bowls span over 1000; K3 and K4 other cards, distant cloud banks included, under 100). GDL_SCENE_SKY_BOWL=0 draws it as before.
     bool sky_skips_object(const SceneObject& o, const Mesh& g) const {
+        if (lake_fade_card(o, g)) return true;
         if (!sky || !sky_ready || !o.deferred || g.mesh_type != 12 || (o.flags & 0x1800u) != 0x1800u) return false;
         // K3 and K4 only: K1 / K2 are lakes, K5's green bowl is its acid (the art)
         if (sky_frame.realm != 11 || sky_frame.level < 2 || sky_frame.level > 3 || !sky_frame.void_known || !sky->deck_world_below()) return false;

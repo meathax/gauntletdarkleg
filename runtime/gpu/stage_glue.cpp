@@ -262,7 +262,7 @@ public:
     }
     bool frame_generation_active() override { return active_.load(); }
     bool generator_paces() override { std::lock_guard lock(mutex_); return effective_ == FrameGen::Dlss; }
-    void display_rate(double hz) override { if (hz > 1 && std::abs(hz - hz_) > 0.5) { hz_ = hz; reflex_dirty_ = true; } }
+    void display_rate(double hz) override { if (hz > 1 && std::abs(hz - hz_) > 0.01) { hz_ = hz; reflex_dirty_ = true; } }
     void frame_conditions(bool overlay_visible) override { overlay_.store(overlay_visible); }
     std::string status_text() override {
         std::lock_guard lock(mutex_);

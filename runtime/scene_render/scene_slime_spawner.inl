@@ -62,10 +62,11 @@ void ssp_scan(const GuestRam& ram, const SceneFrame& f, const ViewState& v, Fram
     if (!ssp_enabled() || f.state.game_state != 0x400fu) { ssp.tracks.clear(); return; }
     constexpr uint32_t G_ITEMS = 0x8021CDA8u, G_ITEM_COUNT = 0x8021CDA0u, kItemSize = 0xD8u;
     const float now = f.state.game_time;
-    const float dt = std::clamp(f.state.dt, 0.0f, 0.1f);
     // a level change or a jump in time: start over without effects for what vanished
     const uint32_t level_key = ram.u32(0x8021CBE8u) ^ (ram.u32(G_ITEMS) * 2654435761u);
     if (level_key != ssp.level_key || now < ssp.last_time - 0.5f || now > ssp.last_time + 2.0f) { ssp.tracks.clear(); ssp.level_key = level_key; }
+    // since the last picture; 0 for the later panes of a split screen (f.state.dt is the game's tick, not the picture's)
+    const float dt = std::clamp(now - ssp.last_time, 0.0f, 0.1f);
     ssp.last_time = now;
     ++ssp.frame;
     for (SspTrack& t : ssp.tracks) t.seen = false;

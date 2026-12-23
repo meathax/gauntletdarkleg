@@ -370,6 +370,7 @@ struct PostChain::Impl {
     Tex* owned = nullptr;
     uint32_t src_w = 0, src_h = 0;
     bool chain_dirty = true;       // the CRT chain has not run for the current image
+    OutputColorSpace chain_cs = OutputColorSpace::SDR;   // what it last ran for
     bool chain_ok = false;         // crt holds a valid picture
     bool chain_encodes_hdr = false;
     // beam simulator
@@ -610,12 +611,10 @@ struct PostChain::Impl {
         D3D12_GPU_DESCRIPTOR_HANDLE gpu = srv_heap->GetGPUDescriptorHandleForHeapStart();
         gpu.ptr += static_cast<UINT64>(slot) * srv_size;
         ID3D12Resource* srcs[3] = {a.src, a.src1 ? a.src1 : a.src, a.src2 ? a.src2 : a.src};
-        device->CreateShaderResourceView(srcs[0], nullptr, cpu);
-        for (int k = 1; k < 3; ++k) {
+        for (int k = 0; k < 3; ++k) {      // each written: a shader-visible heap cannot be the source of a descriptor copy
             D3D12_CPU_DESCRIPTOR_HANDLE d = cpu;
             d.ptr += static_cast<SIZE_T>(k) * srv_size;
-            if (srcs[k] == srcs[0]) device->CopyDescriptorsSimple(1, d, cpu, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-            else device->CreateShaderResourceView(srcs[k], nullptr, d);
+            device->CreateShaderResourceView(srcs[k], nullptr, d);
         }
         cpu.ptr += static_cast<SIZE_T>(3) * srv_size;
 
@@ -1197,10 +1196,15 @@ void PostChain::present(ID3D12GraphicsCommandList* cmd, const Output& out, const
     // CRT chain: once per game image, or once per display refresh behind the beam simulator.
     bool chain_ran = false;
     if (m.chain.handle) {
-        if (beam || m.chain_dirty || !m.chain_ok || m.crt.w == 0) {
+        // Also when the target changed under a held picture (window resized, HDR switched, while the game is paused): its
+        // mask and scanlines are made for one output size, and stretched to another they turn into moire.
+        const Rect cr = m.placement(out.width, out.height);
+        const bool other_target = m.crt.w != static_cast<uint32_t>(cr.x1 - cr.x0) || m.crt.h != static_cast<uint32_t>(cr.y1 - cr.y0) || m.chain_cs != s.color_space;
+        if (beam || m.chain_dirty || !m.chain_ok || other_target) {
             const uint64_t count = beam ? static_cast<uint64_t>(std::max<int64_t>(k, 0)) : (m.frame_count ? m.frame_count - 1 : 0);
             m.chain_ok = m.run_chain(cmd, pic->res.get(), out.width, out.height, count);
             m.chain_dirty = beam;   // after beam frames the plain picture must be redone
+            m.chain_cs = s.color_space;
         }
         if (m.chain_ok) { pic = &m.crt; chain_ran = true; }
         else m.chain_encodes_hdr = false;

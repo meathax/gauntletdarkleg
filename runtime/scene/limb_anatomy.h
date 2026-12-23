@@ -16,6 +16,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <utility>
 #include <vector>
 
 #include "scene_gore.h"
@@ -70,6 +71,17 @@ struct LimbPieceShape {
     bool flat() const { return ext[2] < 0.28f * ext[1]; }
 };
 
+// Most arms, legs and heads of the arcade's bodies are closed shells of their own, pushed into the torso: between them there
+// is no cut edge. A joint opens both sides when such a limb comes off: the limb across its end, the other piece along the
+// limb's outline.
+struct LimbJoint {
+    uint8_t limb = 0, other = 0;       // pieces
+    float at[3] = {}, out[3] = {};     // the plane of the limb's cut; out: from the limb into the other piece
+    std::vector<std::pair<uint32_t, uint8_t>> limb_tris;    // triangle of the limb, bit k: its corner k goes
+    std::vector<float> hole;           // outline in that plane (xyz, convex, counter-clockwise looking along -out) ...
+    std::vector<uint32_t> other_tris;  // ... cut into these triangles of the other piece, along out
+};
+
 struct LimbAnalysis {
     uint64_t hash = 0;          // mesh content (positions + topology + textures)
     uint32_t lodrec = 0, model = 0;
@@ -85,6 +97,8 @@ struct LimbAnalysis {
     float half_mass[kLimbMaxPieces][2] = {};   // fraction of the piece's volume in each half
     float bmin[3] = {}, bmax[3] = {};
     float total_volume = 0.0f;
+    std::vector<LimbJoint> joints;
+    std::vector<uint8_t> second_layer;   // per triangle: 1 = the same triangle again, turned round (left out of the pieces)
 };
 
 // Analysis of a mesh split into `pieces` (cached; the first call per mesh content and count runs limb_split's
@@ -94,6 +108,11 @@ std::shared_ptr<const LimbAnalysis> limb_analyse(const Mesh& mesh, unsigned piec
 // or null. The gore tracker analyses every dismembered mesh on the death capture, so the limb tracker finds it here
 // without decoding the mesh again.
 std::shared_ptr<const LimbAnalysis> limb_analysis_lookup(uint32_t lodrec, uint32_t model, unsigned pieces);
+// The enemy type of a body mesh, noted by the limb tracker on the death capture: limb_submesh, which only sees the mesh,
+// reads the roles of its pieces from it. Unknown bodies are read as a biped or a quadruped by their proportions.
+void limb_note_kind(uint32_t lodrec, uint32_t model, uint32_t enemy_kind, uint16_t anatomy_hint);
+// roles[kLimbMaxPieces]: the anatomical reading of an analysed mesh in its own object space.
+void limb_piece_roles(const Mesh& mesh, const LimbAnalysis& analysis, LimbRole* roles);
 struct LimbCacheStats { size_t entries = 0; uint64_t hits = 0, misses = 0; };
 LimbCacheStats limb_cache_stats();
 void limb_cache_clear();

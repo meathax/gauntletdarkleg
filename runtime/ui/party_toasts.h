@@ -1,7 +1,7 @@
 #pragma once
 // In-game multiplayer pop-ups: a player joined, dropped in, left or lost connection, the host
 // changed, or a party message. Large cards slide in at the top centre of the screen over the
-// game, in the colour of the player's arcade slot (1 red, 2 blue, 3 yellow, 4 green), with the
+// game, in the colour of the player's arcade slot (1 yellow, 2 blue, 3 red, 4 green), with the
 // player's name, and fade out after a few seconds. Drawn on the foreground list, so they show
 // over the game, the pause menu and the host screens alike.
 //
@@ -36,15 +36,15 @@ inline constexpr std::size_t kMaxShown = 4;
 
 inline ImU32 slot_color(int player, int alpha = 255) {
     switch (player) {
-    case 0: return IM_COL32(226, 64, 52, alpha);   // red
+    case 0: return IM_COL32(240, 200, 56, alpha);  // yellow (the game's own order: CS_HUD_TEXT_COLOURS, hero_roster.cpp)
     case 1: return IM_COL32(64, 128, 236, alpha);  // blue
-    case 2: return IM_COL32(240, 200, 56, alpha);  // yellow
+    case 2: return IM_COL32(226, 64, 52, alpha);   // red
     case 3: return IM_COL32(72, 190, 90, alpha);   // green
     default: return IM_COL32(224, 178, 82, alpha); // torch gold
     }
 }
 inline const char *slot_color_name(int player) {
-    static const char *names[] = {"Red", "Blue", "Yellow", "Green"};
+    static const char *names[] = {"Yellow", "Blue", "Red", "Green"};
     return player >= 0 && player < 4 ? names[player] : "";
 }
 inline const char *headline(Kind kind) {

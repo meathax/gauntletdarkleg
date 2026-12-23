@@ -115,16 +115,25 @@ int main(int argc, char** argv) {
             CHECK(slow.owner()==-1,"suspended eye still displayed");
             slow.update(source,0,10,1,1,orbit(1.2f));
             CHECK(slow.yaw()==yaw&&slow.pitch()==pitch,"lost orientation on resume");
-            CHECK(std::abs(slow.aim_offset(source)+std::tan(pitch)*400.f/384)<1e-5f,"attack horizon");
-            const std::array<float,3> point{-20*std::sin(yaw)*std::cos(pitch),
-                17+4.95f-20*std::sin(pitch),-20*std::cos(yaw)*std::cos(pitch)};
-            views[0].target(&point);
-            slow.publish_aim(source,683);
-            CHECK(std::abs(views[0].aim_x.load())<1e-5f&&std::abs(views[0].aim_offset.load())<1e-5f,
-                  "assisted target on optical axis should project to centre");
-            views[0].target(nullptr);
-            slow.publish_aim(source,683);
-            CHECK(views[0].aim_offset.load()==slow.aim_offset(source),"lost target should restore horizon");
+            FirstPersonCamera carried=slow;
+            carried.suspend();
+            carried.update(source,0,10,1,1,orbit(1.2f));
+            CHECK(carried.yaw()==yaw&&carried.pitch()==pitch,"a replacement renderer turned the view");
+            carried.reset();
+            carried.update(source,0,10,1,1,orbit(1.2f));
+            CHECK(std::fabs(std::remainder(carried.yaw()-1.2f-pi,2*pi))<1e-5f,"a new level kept the old heading %f",carried.yaw());
+            CHECK(carried.pitch()==.09f,"a new level kept the old pitch");
+            auto away=source;
+            auto teleported=carried;
+            away.heroes[0].feet[2]+=19;
+            teleported.update(away,0,10.02,0,0,still);
+            CHECK(!teleported.jumped(carried,20),"a run counted as a teleport");
+            away.heroes[0].feet[2]+=2;
+            teleported=carried;
+            teleported.update(away,0,10.02,0,0,still);
+            CHECK(teleported.jumped(carried,20),"missed a teleport");
+            CHECK(!teleported.jumped(FirstPersonCamera{},20),"entering counted as a teleport");
+            CHECK(views[0].cx.load()==.5f && views[0].cy.load()==.5f,"pitch shifted reticle");
             auto moving=source;
             moving.heroes[0].action=9;
             moving.heroes[0].feet[0]=1;
@@ -258,6 +267,30 @@ int main(int argc, char** argv) {
                 CHECK(mat_rotation_angle_deg(capture,f.view.cam_matrix)<.1f,"cull heading disagrees with eye");
                 CHECK(source.first_person_slot==-1 && !source.objects[8*k+1].first_person_arm,"mutated shared frame");
             }
+        }
+        // A teammate's camera can cut while the drawn one stays.
+        {
+            auto next=source;
+            CHECK(!split::pane_jumped(source,next,2,20,25),"still pane reset its history");
+            next.split_cam[2][9]+=19;
+            CHECK(!split::pane_jumped(source,next,2,20,25),"moving pane reset its history");
+            next.split_cam[2][9]+=2;
+            CHECK(split::pane_jumped(source,next,2,20,25) && !split::pane_jumped(source,next,1,20,25),"missed a pane's respawn");
+            next.split_cam[1]=orbit(1.2f);
+            CHECK(split::pane_jumped(source,next,1,20,25),"missed a pane's turn");
+            next.split_mask&=~4u;
+            CHECK(!split::pane_jumped(source,next,2,20,25),"a pane that left still counts");
+        }
+        // The reticle sits on the pane's projection centre in the window,
+        // including the bars around a picture of another shape.
+        for(auto [w,h]:{std::pair{1920.f,1080.f},{1280.f,1024.f},{1000.f,1000.f},{2560.f,1080.f}}){
+            const float aspect=16/9.f,pw=std::min(w,h*aspect),ph=std::min(h,w/aspect);
+            views[1].cx.store(.25f);views[1].cy.store(.75f);views[1].width.store(.5f);views[1].height.store(.5f);
+            const auto at=spot(views[1],w,h,aspect);
+            CHECK(std::fabs(at.x-((w-pw)/2+.25f*pw))<.01f && std::fabs(at.y-((h-ph)/2+.75f*ph))<.01f,"reticle off the pane at %gx%g",w,h);
+            CHECK(std::fabs(at.width-pw/2)<.01f && std::fabs(at.height-ph/2)<.01f,"reticle size at %gx%g",w,h);
+            const auto whole=spot(views[1],w,h,0);
+            CHECK(whole.x==.25f*w && whole.y==.75f*h,"no picture yet: the window");
         }
         // An online guest gets a full-screen pane even when someone else
         // owns the drawn camera. A second local seat splits this PC only.
@@ -442,6 +475,12 @@ int main(int argc, char** argv) {
         SceneFrame f;
         capture->capture(ram.data(),f);
         CHECK(f.split_depth[1]==24 && std::fabs(f.split_depth[3]-56.f)<1e-4f,"wrong per-player camera depth");
+        {   // effects in player 4's pane centre on player 4, not on the drawn camera's player
+            float at[3]={};
+            const auto far_cam=orbit(.8f);
+            CHECK(split::follow_target(f,3,at) && std::hypot(at[0]-far_cam[9]-56.f*far_cam[6],at[1]-far_cam[10]-56.f*far_cam[7],at[2]-far_cam[11]-56.f*far_cam[8])<1e-3f,"wrong follow target");
+            CHECK(!split::follow_target(f,0,at) && !split::follow_target(f,-1,at),"follow target of a player without a camera");
+        }
         for (unsigned flag : {0x21CC4Cu,0x157168u}) {
             write(flag,1u);
             capture->capture(ram.data(),f);
@@ -492,6 +531,17 @@ int main(int argc, char** argv) {
             if(hz==30)lag=r.cn[9];
             CHECK(std::fabs(lag-r.cn[9])<.03f,"camera lag at %d Hz: %.4f vs %.4f",hz,r.cn[9],lag);
         }
+    }
+    {   // ---- surface simulation: the same number of wave steps per second of game time at every display rate
+        for(int hz:{20,30,59,60,75,144,240,480}){
+            RippleSteps steps;unsigned total=0,most=0;
+            for(int i=0;i<4*hz;++i){const unsigned n=steps.advance(1.f/hz,false);total+=n;most=std::max(most,n);}
+            CHECK(total>=239 && total<=241,"ripple steps at %d Hz: %u in 4 s",hz,total);
+            CHECK(most<=RippleSteps::kMax,"ripple steps at %d Hz: %u in one frame",hz,most);
+        }
+        RippleSteps steps;
+        CHECK(steps.advance(0,false)==0 && steps.advance(.004f,true)==1 && steps.advance(.004f,false)==0,"a paused frame steps nothing, a reset steps once");
+        CHECK(steps.advance(5.f,false)==RippleSteps::kMax && steps.advance(.001f,false)==0,"a hitch is not caught up");
     }
     {   // ---- rest: nothing held, camera still: identity and no extra cull beyond the smoothing margin
         Sim s; s.rig.set_smoothing(0);
